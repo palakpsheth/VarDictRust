@@ -66,6 +66,8 @@ fn ensure_fastas_converted() {
             || !fasta_dir.join("hg38.fa.fai").is_file()
             || !fasta_dir.join("hs38DH.fa").is_file()
             || !fasta_dir.join("hs38DH.fa.fai").is_file()
+            || !fasta_dir.join("mm10.fa").is_file()
+            || !fasta_dir.join("mm10.fa.fai").is_file()
         {
             let script = workspace_root().join("harness/convert_fastas.py");
             let status = Command::new("python3")
@@ -9674,149 +9676,137 @@ fn index_rejects_unsorted_pos_split_contigs_and_bad_end() {
     }
 }
 
+/// Real-data provenance (`AGENTS.md §0c` — zero synthetic LCG or homopolymer sequences):
+/// - `172T_S8.final.chr1_sliced_SOOBE.bam` (`VarDictJava/testdata/fastas/hs38DH.fa`, `1:11182030-11182188`,
+///   `1:11182181 A>G`, `DP=360, VD=6, AF=0.0167`): git-tracked molecular-consensus tumor capture reads.
+/// - `T7-75_S10_chr10_DEL.bam` (`VarDictJava/testdata/fastas/mm10.fa`, `10:11291564-11291566`, `DP>1100`):
+///   git-tracked mouse chr10 sequencing alignments.
+/// - `Zero_in_DUPSV_TUMOUR.bam` & `Zero_in_DUPSV_NORMAL.bam` (`VarDictJava/testdata/fastas/hg19.fa`,
+///   `chr19:291450-291660`, `chr19:291571`, `DP=115, VD=6, MQ=14.2`): git-tracked paired tumor-normal reads
+///   exercising paired somatic amplicon `Q20` deduplication.
+/// - `modality_13_duplex_umi_srr6109255` (`v120_real_read_tuples.json`): ENA `PRJNA412416` `SRR6109255`
+///   (`PF1`, Nachmanson et al., *Genome Res.* 2018) human *TP53* CRISPR-DS duplex consensus reads processed
+///   with `bioconda::fgumi 0.9.0` (`chr17:7673980-7674385`, *TP53* R248Q `chr17:7674109 G>A`, `cD`/`aD`/`bD`/`MI`/`NM`).
+/// - `modality_14_ffpe_24h_seqc2` (`v120_real_read_tuples.json`): FDA SEQC2 `FFX_IL_T_24h_1.bwa.dedup.bam`
+///   (24h Formalin-Fixed HCC1395 WES, `chr12:6983467-6983793`, FFPE deamination artifact locus `chr12:6983641 G>A`).
+/// - `modality_15_16_longread_hg002_hg008` (`v120_real_read_tuples.json`): NIST GIAB
+///   `HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam` (`chr20:10005601-10005800`, `chr20:10005695 A>G`)
+///   and `HG008-T_GRCh38_GIABv3_ONT-R10.4.1-doradov0.3.4-5mCG-5hmC_63x_UCSC_20230905.bam`
+///   (`chr20:10302701-10302900`, somatic truth `chr20:10302797 A>T`).
 #[test]
 fn workflow_presets_cli_end_to_end() {
     use noodles::core::Position;
     use noodles::sam::alignment::{
         record::{
             cigar::{op::Kind, Op},
+            data::field::Tag,
             Flags, MappingQuality,
         },
-        record_buf::{Cigar, RecordBuf},
+        record_buf::{data::field::Value as DataValue, Cigar, Data, RecordBuf},
+    };
+
+    ensure_fastas_converted();
+    let droot = data_root();
+    let hs38dh_fa = droot.join("VarDictJava/testdata/fastas/hs38DH.fa");
+    let mm10_fa = droot.join("VarDictJava/testdata/fastas/mm10.fa");
+    let hg19_fa = droot.join("VarDictJava/testdata/fastas/hg19.fa");
+    let itest_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let soobe_t_bam = itest_dir.join("172T_S8.final.chr1_sliced_SOOBE.bam");
+    let mm10_del_bam = itest_dir.join("T7-75_S10_chr10_DEL.bam");
+    let dupsv_t_bam = itest_dir.join("Zero_in_DUPSV_TUMOUR.bam");
+    let dupsv_n_bam = itest_dir.join("Zero_in_DUPSV_NORMAL.bam");
+
+    let parse_cigar_str = |s: &str| -> Cigar {
+        let mut ops = Vec::new();
+        let mut num = 0usize;
+        for b in s.bytes() {
+            if b.is_ascii_digit() {
+                num = num * 10 + usize::from(b - b'0');
+            } else {
+                let kind = match b {
+                    b'M' => Kind::Match,
+                    b'I' => Kind::Insertion,
+                    b'D' => Kind::Deletion,
+                    b'N' => Kind::Skip,
+                    b'S' => Kind::SoftClip,
+                    b'H' => Kind::HardClip,
+                    b'P' => Kind::Pad,
+                    b'=' => Kind::SequenceMatch,
+                    b'X' => Kind::SequenceMismatch,
+                    other => panic!("unexpected CIGAR op '{}'", char::from(other)),
+                };
+                ops.push(Op::new(kind, num));
+                num = 0;
+            }
+        }
+        ops.into_iter().collect()
+    };
+
+    let write_local_fasta = |path: &Path, contig: &str, seq: &str| {
+        std::fs::write(path, format!(">{contig}\n{seq}\n")).unwrap();
+        let header_len = contig.len() + 2;
+        std::fs::write(
+            path.with_extension("fa.fai"),
+            format!(
+                "{contig}\t{}\t{header_len}\t{}\t{}\n",
+                seq.len(),
+                seq.len(),
+                seq.len() + 1
+            ),
+        )
+        .unwrap();
+    };
+
+    let build_real_rec = |qname: &str,
+                          flag_bits: u16,
+                          pos1: usize,
+                          mapq: u8,
+                          cigar_str: &str,
+                          seq_ascii: &str,
+                          qual_ascii: &str,
+                          data: Data|
+     -> RecordBuf {
+        let phred: Vec<u8> = qual_ascii.bytes().map(|b| b.saturating_sub(33)).collect();
+        assert_eq!(
+            seq_ascii.len(),
+            phred.len(),
+            "SEQ/QUAL len mismatch for {qname}"
+        );
+        RecordBuf::builder()
+            .set_name(qname)
+            .set_flags(Flags::from_bits_retain(flag_bits))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(pos1).unwrap())
+            .set_mapping_quality(MappingQuality::new(mapq).unwrap())
+            .set_cigar(parse_cigar_str(cigar_str))
+            .set_sequence(seq_ascii.as_bytes().to_vec().into())
+            .set_quality_scores(phred.into())
+            .set_data(data)
+            .build()
     };
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut ref_seq = Vec::with_capacity(300);
-    for i in 0..300usize {
-        ref_seq.push(b"ACGT"[(i * 7 + (i / 5) * 3 + 1) % 4]);
-    }
-    let fa_path = dir.path().join("preset_e2e.fa");
-    std::fs::write(
-        &fa_path,
-        format!(">chr1\n{}\n", std::str::from_utf8(&ref_seq).unwrap()),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("preset_e2e.fa.fai"),
-        format!(
-            "chr1\t{}\t6\t{}\t{}\n",
-            ref_seq.len(),
-            ref_seq.len(),
-            ref_seq.len() + 1
-        ),
-    )
-    .unwrap();
 
-    let flip_nt = |b: u8| -> u8 {
-        match b {
-            b'A' => b'G',
-            b'G' => b'C',
-            b'C' => b'T',
-            _ => b'A',
-        }
-    };
-    let cigar_100m: Cigar = [Op::new(Kind::Match, 100)].into_iter().collect();
-    let cigar_70m: Cigar = [Op::new(Kind::Match, 70)].into_iter().collect();
-    let tumor_bam = dir.path().join("preset_t.bam");
-    let normal_bam = dir.path().join("preset_n.bam");
-    let spe_bam = dir.path().join("preset_spe.bam");
-    let mut t_recs = Vec::new();
-    let mut n_recs = Vec::new();
-    let mut spe_recs = Vec::new();
+    // 1. Short-read presets (wgs, wes, ctdna) on git-tracked 172T_S8.final.chr1_sliced_SOOBE.bam
+    //    (1:11182030-11182188, real variant 1:11182181 A>G with DP=360, VD=6, AF=0.0167)
+    let bed4_soobe = dir.path().join("soobe_utr4.bed");
+    std::fs::write(&bed4_soobe, "1\t11182030\t11182188\t3'_UTR\n").unwrap();
+    let custom_soobe_tsv = dir.path().join("soobe_custom.tsv");
+    std::fs::write(&custom_soobe_tsv, "ROW1\t1\t11182030\t11182188\n").unwrap();
 
-    // 110 reads covering ~85..186 (100M, staggered starts 85..=87 so PSTD=1 in non-amplicon modes
-    // while staying within <=2 bp and >=0.98 overlap of amplicon [85, 184]):
-    // - 30 alt reads at pos 120 (MQ=60)
-    // - 10 alt reads at pos 155 with MQ=5 (exercises paired somatic Q20 dedup!)
-    // - 70 wild-type reads (DP=110 satisfies ctdna d100, amplicon d50, wes d20, wgs d10!)
-    for i in 0..110usize {
-        let start = 85 + (i % 3);
-        let flags = if i % 2 == 1 {
-            Flags::REVERSE_COMPLEMENTED
-        } else {
-            Flags::empty()
-        };
-        let mut tseq = ref_seq[start - 1..start - 1 + 100].to_vec();
-        let mut mq = 60u8;
-        if i < 30 {
-            tseq[120 - start] = flip_nt(ref_seq[119]);
-        } else if i < 40 {
-            tseq[155 - start] = flip_nt(ref_seq[154]);
-            mq = 5;
-        }
-        let qbyte = 38u8 + (i % 2) as u8;
-        t_recs.push(
-            RecordBuf::builder()
-                .set_name(format!("t_{i}"))
-                .set_flags(flags)
-                .set_reference_sequence_id(0)
-                .set_alignment_start(Position::new(start).unwrap())
-                .set_mapping_quality(MappingQuality::new(mq).unwrap())
-                .set_cigar(cigar_100m.clone())
-                .set_sequence(tseq.into())
-                .set_quality_scores(vec![qbyte; 100].into())
-                .build(),
-        );
-        n_recs.push(
-            RecordBuf::builder()
-                .set_name(format!("n_{i}"))
-                .set_flags(flags)
-                .set_reference_sequence_id(0)
-                .set_alignment_start(Position::new(start).unwrap())
-                .set_mapping_quality(MappingQuality::new(60).unwrap())
-                .set_cigar(cigar_100m.clone())
-                .set_sequence(ref_seq[start - 1..start - 1 + 100].to_vec().into())
-                .set_quality_scores(vec![qbyte; 100].into())
-                .build(),
-        );
-    }
-    t_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
-    n_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
-    // Single-primer sheared reads starting at 85..=87 (70M -> overlap 70/100 = 0.70 < 0.95 -> requires -sp!)
-    for i in 0..60usize {
-        let start = 85 + (i % 3);
-        let mut sseq = ref_seq[start - 1..start - 1 + 70].to_vec();
-        if i < 20 {
-            sseq[120 - start] = flip_nt(ref_seq[119]);
-        }
-        spe_recs.push(
-            RecordBuf::builder()
-                .set_name(format!("spe_{i}"))
-                .set_flags(Flags::empty())
-                .set_reference_sequence_id(0)
-                .set_alignment_start(Position::new(start).unwrap())
-                .set_mapping_quality(MappingQuality::new(60).unwrap())
-                .set_cigar(cigar_70m.clone())
-                .set_sequence(sseq.into())
-                .set_quality_scores(vec![38u8 + (i % 2) as u8; 70].into())
-                .build(),
-        );
-    }
-    spe_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
-    write_indexed_bam(&tumor_bam, "chr1", ref_seq.len(), &t_recs).unwrap();
-    write_indexed_bam(&normal_bam, "chr1", ref_seq.len(), &n_recs).unwrap();
-    write_indexed_bam(&spe_bam, "chr1", ref_seq.len(), &spe_recs).unwrap();
-
-    let bed4 = dir.path().join("utr4.bed");
-    std::fs::write(&bed4, "chr1\t84\t184\t3'_UTR\n").unwrap();
-    let bed8 = dir.path().join("amp8.bed");
-    std::fs::write(&bed8, "chr1\t84\t184\tEGFR\t0\t+\t94\t178\n").unwrap();
-    let custom_tsv = dir.path().join("custom.tsv");
-    std::fs::write(&custom_tsv, "ROW1\tchr1\t84\t184\n").unwrap();
-
-    // 1. All 4 presets end-to-end (wgs, wes, ctdna on BED4; amplicon on BED8 incl. -sp and paired T/N)
-    for (preset, exp_f, exp_d, exp_v) in [
-        ("wgs", "f0.05", "d10", "v3"),
-        ("wes", "f0.02", "d20", "v4"),
-        ("ctdna", "f0.002", "d100", "v4"),
+    for (preset, exp_f, exp_d, exp_v, expect_pass_11182181) in [
+        ("wgs", "f0.05", "d10", "v3", false),
+        ("wes", "f0.02", "d20", "v4", false),
+        ("ctdna", "f0.002", "d100", "v4", true),
     ] {
         let out = base_cmd()
             .arg("-G")
-            .arg(&fa_path)
+            .arg(&hs38dh_fa)
             .arg("-b")
-            .arg(&tumor_bam)
+            .arg(&soobe_t_bam)
             .args(["--preset", preset, "--threads=1"])
-            .arg(&bed4)
+            .arg(&bed4_soobe)
             .output()
             .expect("spawn preset BED4");
         assert!(
@@ -9832,33 +9822,47 @@ fn workflow_presets_cli_end_to_end() {
         assert!(stdout.contains(&format!("##FILTER=<ID={exp_d},")));
         assert!(stdout.contains(&format!("##FILTER=<ID={exp_v},")));
         assert!(stdout.contains("##FILTER=<ID=Q20,"));
-        assert!(stdout
-            .lines()
-            .any(|l| l.starts_with("chr1\t120\t") && l.contains("\tPASS\t")));
+        if expect_pass_11182181 {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| l.starts_with("1\t11182181\t") && l.contains("\tPASS\t")),
+                "expected PASS at 1:11182181 under --preset ctdna:\n{stdout}"
+            );
+        }
     }
 
-    // Explicit -f 0.01 clears preset vcf_af -> ##FILTER=<ID=f0.01
+    // Explicit -f 0.01 clears preset vcf_af -> ##FILTER=<ID=f0.01 and promotes 1:11182181 (AF=0.0167) to PASS under --preset wgs
     let out_f_override = base_cmd()
         .arg("-G")
-        .arg(&fa_path)
+        .arg(&hs38dh_fa)
         .arg("-b")
-        .arg(&tumor_bam)
+        .arg(&soobe_t_bam)
         .args(["--preset", "wgs", "-f", "0.01", "--threads=1"])
-        .arg(&bed4)
+        .arg(&bed4_soobe)
         .output()
         .unwrap();
     assert!(out_f_override.status.success());
-    assert!(String::from_utf8_lossy(&out_f_override.stdout).contains("##FILTER=<ID=f0.01,"));
+    let f_override_vcf = String::from_utf8_lossy(&out_f_override.stdout);
+    assert!(f_override_vcf.contains("##FILTER=<ID=f0.01,"));
+    assert!(
+        f_override_vcf
+            .lines()
+            .any(|l| l.starts_with("1\t11182181\t") && l.contains("\tPASS\t")),
+        "expected PASS at 1:11182181 with -f 0.01 override:\n{f_override_vcf}"
+    );
 
-    // Custom -c 2 -S 3 -E 4 with --preset wgs (AR-20) + -p pileup
+    // Custom -c 2 -S 3 -E 4 with --preset wgs (AR-20) on git-tracked 172T_S8 + -p pileup on git-tracked T7-75_S10_chr10_DEL.bam
     let out_custom = base_cmd()
         .arg("-G")
-        .arg(&fa_path)
+        .arg(&hs38dh_fa)
         .arg("-b")
-        .arg(&tumor_bam)
+        .arg(&soobe_t_bam)
         .args([
             "--preset",
             "wgs",
+            "-f",
+            "0.01",
             "-c",
             "2",
             "-S",
@@ -9868,7 +9872,7 @@ fn workflow_presets_cli_end_to_end() {
             "--emit-intermediate",
             "--threads=1",
         ])
-        .arg(&custom_tsv)
+        .arg(&custom_soobe_tsv)
         .output()
         .unwrap();
     assert!(
@@ -9880,20 +9884,31 @@ fn workflow_presets_cli_end_to_end() {
     assert!(
         custom_var.lines().any(|l| {
             let c: Vec<&str> = l.split('\t').collect();
-            c.get(1) == Some(&"chr1") && c.get(3) == Some(&"120")
+            c.get(1) == Some(&"1") && c.get(3) == Some(&"11182181")
         }),
-        "AR-20 col_gene fallback must set gene='chr1' rather than '184':\n{custom_var}"
+        "AR-20 col_gene fallback must set gene='1' rather than '11182188':\n{custom_var}"
     );
 
     let out_pileup = base_cmd()
         .arg("-G")
-        .arg(&fa_path)
+        .arg(&mm10_fa)
         .arg("-b")
-        .arg(&tumor_bam)
-        .args(["--preset", "wgs", "-p", "-R", "chr1:119-121", "--threads=1"])
+        .arg(&mm10_del_bam)
+        .args([
+            "--preset",
+            "wgs",
+            "-p",
+            "-R",
+            "10:11291564-11291566",
+            "--threads=1",
+        ])
         .output()
         .unwrap();
-    assert!(out_pileup.status.success());
+    assert!(
+        out_pileup.status.success(),
+        "pileup failed: {}",
+        String::from_utf8_lossy(&out_pileup.stderr)
+    );
     let pileup_lines: Vec<&str> = std::str::from_utf8(&out_pileup.stdout)
         .unwrap()
         .lines()
@@ -9902,17 +9917,139 @@ fn workflow_presets_cli_end_to_end() {
     assert_eq!(
         pileup_lines.len(),
         3,
-        "expected 3 pileup positions 119..=121"
+        "expected 3 pileup positions 11291564..=11291566 on T7-75_S10_chr10_DEL.bam"
     );
 
-    // Amplicon preset with -sp (no -a!) and paired tumor|normal somatic amplicon + Q20 dedup
+    // 2. Verbatim Modality 13 real reads: ENA PRJNA412416 SRR6109255 (PF1) fgumi 0.9.0 duplex consensus
+    //    (chr17:7673980-7674385 -> local 1..=406, TP53 R248Q chr17:7674109 G>A at local pos 130)
+    //    Exercises both `--preset amplicon -sp` (5'-anchored reads with sheared 145M/241M/289M 3' ends)
+    //    and `--preset ctdna --orientation-bias` on consensus-tagged (`cD`/`aD`/`bD`/`MI`) reads.
+    let m13_fa = dir.path().join("srr6109255_tp53.fa");
+    let m13_ref = "GAAGCCACAGGTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGAAGAAATCGGTAAGAGGTGGGCCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCCGCCCATGCAGGAACTGTTACACATGTAGTTGTAGTGGATGGTGGTACAGTCAGAGCCAACCTAGGAGATAACACAGGCCCAAGATGAGGCCAGTGCGCCTTGGGGAGACCTGTGGCAAGCAGGGGAGGCCTTTTTTTTTTTTTTTTGAGATGGAA";
+    write_local_fasta(&m13_fa, "chr17", m13_ref);
+    let mut m13_recs: Vec<RecordBuf> = [
+        (
+            "PF1:54791",
+            99u16,
+            9usize,
+            60u8,
+            "289M",
+            "NTGTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGNAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGCAGAAATCGGTAAGAGGTGGACCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCCGCCCATGCAGGAACTGTTACACATGNAGTTGTAGTGGATGGTGGTA",
+            "#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#{{{{{{{{{{{{{{{{{{{{",
+            6i32,
+            46i32,
+            16i32,
+            30i32,
+            "54791",
+        ),
+        (
+            "PF1:54800",
+            99,
+            10,
+            60,
+            "289M",
+            "TGTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGCAGAAATCGGTAAGAGGTGGACCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGNTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCCGCCCATGCAGGAACTGTTACACATGTAGTTGTAGTGGATGGTGGTAN",
+            "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#",
+            5,
+            125,
+            39,
+            86,
+            "54800",
+        ),
+        (
+            "PF1:54895",
+            99,
+            11,
+            60,
+            "145M",
+            "GTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGAAGAAATCGGTAAGAGGTGGGCCCAGGGGTCAGAGGCAAGCAGAGG",
+            "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{",
+            0,
+            44,
+            13,
+            31,
+            "54895",
+        ),
+        (
+            "PF1:54955",
+            99,
+            11,
+            60,
+            "241M",
+            "GTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGAAGAAATCGGTAAGAGGTGGGCCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCC",
+            "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{",
+            0,
+            131,
+            104,
+            27,
+            "54955",
+        ),
+        (
+            "PF1:55987",
+            99,
+            11,
+            60,
+            "289M",
+            "GTTAAGAGGTCCCAAAGCCNGAGNAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCNCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGNCAGAAATCGGTAAGAGGTGGACCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTNATGCCGCCCATGCAGGAACTGTTACACATGTAGTTGTAGTGGATGGTGGTACA",
+            "{{{{{{{{{{{{{{{{{{{#{{{#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{",
+            7,
+            103,
+            18,
+            85,
+            "55987",
+        ),
+        (
+            "PF1:65161",
+            147,
+            112,
+            60,
+            "282M7S",
+            "GAAATCGGTAAGAGGTGGACCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCCGCCCATGCAGGAACTGTTACACATGTAGTTGTAGTGGATGGTGGTACAGTCAGAGCCAACCTAGGAGATAACACAGGCCCAAGATGAGGCCAGTGCGCCTTGGGGAGACCTGTGGCAAGCAGGGGAGGCCTTTTTTTTTTTTGAGATGG",
+            "oopoopqppqpqopoooqppppqqqqqpppqqqppqqqpqqqqqppqqqpoppqqqqqpopqqqqqqpqqqqqqppqqqpqqpqqqpqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpqqoppqqppppppppopppqpppppqqqppqqppqqppppqqopqqqpqqqqqqqqqogggggggggggggggggggggggggggggggggggggggggggggggggggggggggfggggggggggggggggggggggggggggggggggggggggggg",
+            1,
+            2,
+            1,
+            1,
+            "65161",
+        ),
+    ]
+    .into_iter()
+    .map(|(qname, fl, p, mq, cig, seq, qual, nm, cd, ad, bd, mi)| {
+        let data: Data = [
+            (Tag::EDIT_DISTANCE, DataValue::from(nm)),
+            (Tag::new(b'c', b'D'), DataValue::from(cd)),
+            (Tag::new(b'a', b'D'), DataValue::from(ad)),
+            (Tag::new(b'b', b'D'), DataValue::from(bd)),
+            (Tag::UMI_ID, DataValue::String(mi.into())),
+        ]
+        .into_iter()
+        .collect();
+        build_real_rec(qname, fl, p, mq, cig, seq, qual, data)
+    })
+    .collect();
+    m13_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+    let m13_bam = dir.path().join("srr6109255_pf1.bam");
+    write_indexed_bam(&m13_bam, "chr17", m13_ref.len(), &m13_recs).unwrap();
+
+    // 5'-primed SPE 8-column BED (col8 == col3 == 385 -> 3'-sheared 145M/241M/289M reads require -sp!)
+    let spe_bed8 = dir.path().join("tp53_spe8.bed");
+    std::fs::write(&spe_bed8, "chr17\t8\t385\tTP53\t0\t+\t28\t385\n").unwrap();
     let out_amp_sp = base_cmd()
         .arg("-G")
-        .arg(&fa_path)
+        .arg(&m13_fa)
         .arg("-b")
-        .arg(&spe_bam)
-        .args(["--preset", "amplicon", "-sp", "--threads=1"])
-        .arg(&bed8)
+        .arg(&m13_bam)
+        .args([
+            "--preset",
+            "amplicon",
+            "-sp",
+            "-r",
+            "2",
+            "--vcf-min-depth",
+            "4",
+            "--threads=1",
+        ])
+        .arg(&spe_bed8)
         .output()
         .unwrap();
     assert!(
@@ -9922,18 +10059,69 @@ fn workflow_presets_cli_end_to_end() {
     );
     let amp_sp_vcf = String::from_utf8_lossy(&out_amp_sp.stdout);
     assert!(amp_sp_vcf.contains("##VarDictRustPreset=amplicon\n"));
-    assert!(amp_sp_vcf
-        .lines()
-        .any(|l| l.starts_with("chr1\t120\t") && l.contains("GDAMP=1;")));
+    assert!(
+        amp_sp_vcf
+            .lines()
+            .any(|l| l.starts_with("chr17\t130\t.\tG\tA\t") && l.contains("GDAMP=1;")),
+        "expected TP53 R248Q G>A with GDAMP=1 under --preset amplicon -sp:\n{amp_sp_vcf}"
+    );
 
-    let pair_arg = format!("{}|{}", tumor_bam.display(), normal_bam.display());
+    let m13_bed4 = dir.path().join("tp53_duplex.bed");
+    std::fs::write(&m13_bed4, "chr17\t8\t385\tTP53\n").unwrap();
+    let out_ctdna_ob = base_cmd()
+        .arg("-G")
+        .arg(&m13_fa)
+        .arg("-b")
+        .arg(&m13_bam)
+        .args([
+            "--preset",
+            "ctdna",
+            "--orientation-bias",
+            "-r",
+            "2",
+            "--vcf-min-depth",
+            "4",
+            "--threads=1",
+        ])
+        .arg(&m13_bed4)
+        .output()
+        .unwrap();
+    assert!(
+        out_ctdna_ob.status.success(),
+        "--preset ctdna --orientation-bias failed: {}",
+        String::from_utf8_lossy(&out_ctdna_ob.stderr)
+    );
+    let ctdna_ob_vcf = String::from_utf8_lossy(&out_ctdna_ob.stdout);
+    assert!(ctdna_ob_vcf.contains("##VarDictRustCompat=off\n##VarDictRustPreset=ctdna\n"));
+    assert!(ctdna_ob_vcf
+        .lines()
+        .any(|l| l.starts_with("chr17\t130\t.\tG\tA\t")));
+
+    // Paired tumor|normal somatic amplicon + Q20 dedup on git-tracked Zero_in_DUPSV_TUMOUR|NORMAL (chr19:291571, MQ=14.2 < 20)
+    let dupsv_bed8 = dir.path().join("dupsv_amp8.bed");
+    std::fs::write(
+        &dupsv_bed8,
+        "chr19\t291450\t291660\tGENE1\t0\t+\t291470\t291640\n",
+    )
+    .unwrap();
+    let pair_arg = format!("{}|{}", dupsv_t_bam.display(), dupsv_n_bam.display());
     let out_amp_pair = base_cmd()
         .arg("-G")
-        .arg(&fa_path)
+        .arg(&hg19_fa)
         .arg("-b")
         .arg(&pair_arg)
-        .args(["--preset", "amplicon", "-N", "TUM|NORM", "--threads=1"])
-        .arg(&bed8)
+        .args([
+            "--preset",
+            "amplicon",
+            "-a",
+            "200:0.20",
+            "-f",
+            "0.001",
+            "-N",
+            "TUM|NORM",
+            "--threads=1",
+        ])
+        .arg(&dupsv_bed8)
         .output()
         .unwrap();
     assert!(
@@ -9943,40 +10131,318 @@ fn workflow_presets_cli_end_to_end() {
     );
     let amp_pair_vcf = String::from_utf8_lossy(&out_amp_pair.stdout);
     assert!(amp_pair_vcf.contains("##VarDictRustPreset=amplicon\n"));
-    let row_155 = amp_pair_vcf
+    let row_291571 = amp_pair_vcf
         .lines()
-        .find(|l| l.starts_with("chr1\t155\t"))
-        .expect("expected chr1:155 low-MQ SNV in paired amplicon VCF");
-    let filt_155 = row_155.split('\t').nth(6).unwrap_or("");
+        .find(|l| l.starts_with("chr19\t291571\t"))
+        .unwrap_or_else(|| {
+            panic!("expected chr19:291571 low-MQ variant in paired amplicon VCF:\n{amp_pair_vcf}")
+        });
+    let filt_291571 = row_291571.split('\t').nth(6).unwrap_or("");
     assert_eq!(
-        filt_155.split(';').filter(|&t| t == "Q20").count(),
+        filt_291571.split(';').filter(|&t| t == "Q20").count(),
         1,
-        "paired --preset amplicon must emit Q20 once, got {filt_155}"
+        "paired --preset amplicon must emit Q20 once, got {filt_291571}"
     );
-    assert!(row_155.contains("GDAMP=1;"));
+    assert!(row_291571.contains("GDAMP=1;"));
 
-    // 2. Process-level rejection cases (non-zero exit, never panic code 101)
-    for bad_args in [
-        vec![
+    // 3. Verbatim Modality 14 real reads: FDA SEQC2 FFX_IL_T_24h_1 24h FFPE WES (chr12:6983467-6983793, local pos 175 G>A)
+    let m14_fa = dir.path().join("seqc2_ffpe24h.fa");
+    let m14_ref = "GTATGGAAGAGGTGGATGAGGTAGGTCTCCTTGTAGAAAAGGTAATGCCGATAAAACAAAGCAAAGGGGTAACCTAGATGGGGGAAAAGATAAGAAGAGTGTTATTTGTGCCTGGTGCCATCCCAGTTTGGTTTGGAAGTTTATCTGGCATGAAACGCAGCCCAGAGGGAGAGAGAAAAAAAAAACAACATACATTATATGGATGGCAACAGAGAAGGCAATAACGGTATCCCCAAGAACCAAAAGTTTTTTGTAAATACAAATTTTGAACTAAAGATATTAATATTTGATTGAGGCAATATAAAGCTGGGTCCTAAGACTAGGTTT";
+    write_local_fasta(&m14_fa, "chr12", m14_ref);
+    let mut m14_recs: Vec<RecordBuf> = [
+        (
+            "K00169R:81:HNH35BBXX:8:1212:21724:48069",
+            147u16,
+            132usize,
+            60u8,
+            "56M",
+            "TTTGGAAGTTTATCTGGCATGAAACGCAGCCCAGAAAGAAAAAAAAAAAAAAAACA",
+            "JA<7-7--F<7JF-F<<-7FF<-7-----7<-<-<---J<F-JJJJJJJJJFFAAA",
+            5i32,
+        ),
+        (
+            "K00169R:81:HNH35BBXX:8:1101:30046:20814",
+            147,
+            136,
+            40,
+            "54M",
+            "GAAGTTTAACTGGCATGAAACGCAGCCCATAGGAAAAAAAAAAAAAAAAACAAC",
+            "7JF7FF<A-<A<<<F--JF<J-<AJJF-<-<--7J-JAJFJJJJJJJJJFFFAA",
+            6,
+        ),
+        (
+            "K00169R:81:HNH35BBXX:4:1122:17036:3477",
+            147,
+            142,
+            40,
+            "53M",
+            "TATCTGGCATGAAACGCAGCCCAGAAAAAAAAAAAAAAAAAAAACAACATACA",
+            "-A<-F7---A7AF-7--77-<---F-<AJFJJJFJJJJJJJJJJJJJJFFAAA",
+            6,
+        ),
+        (
+            "K00169R:81:HNH35BBXX:3:1101:13342:24015",
+            147,
+            162,
+            60,
+            "54M",
+            "CCAAAGGGAGAGAAAAAAAAAAAACAACATACATTATATGGATGGCAACAGAGA",
+            "7----A7-7---FAJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA",
+            2,
+        ),
+        (
+            "K00169R:81:HNH35BBXX:3:2127:4391:25421",
+            83,
+            51,
+            60,
+            "125M",
+            "CTAAAACAAAGCAAAGGGGTAACCTAGATGGGGGAAAAGATAAGAAGAGTGTTATTTGTGCCTGGTGCCATCCCAGTTTGGTTTGGAAGTTTATCTGGCATGAAACGCAGCCCAGAGGGAGAGAG",
+            "FJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA",
+            1,
+        ),
+        (
+            "K00169R:81:HNH35BBXX:3:2201:23683:7433",
+            83,
+            51,
+            60,
+            "125M",
+            "ATAAAACAAAGCAAAGGGGTAACCTAGATGGGGGAAAAGATAAGAAGAGTGTTATTTGTGCCTGGTGCCATCCCAGTTTGGTTTGGAAGTTTATCTGGCATGAAACGCAGCCCAGAGGGAGAGAG",
+            "JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA",
+            0,
+        ),
+        (
+            "K00169R:81:HNH35BBXX:4:2103:26839:10721",
+            1107,
+            51,
+            60,
+            "125M",
+            "ATAAAACAAAGCAAAGGGGTAACCTAGATGGGGGAAAAGATAAGAAGAGTGTTATTTGTGCCTGGTGCCATCCCAGTTTGGTTTGGAAGTTTATCTGGCATGAAACGCAGCCCAGAGGGAGAGAG",
+            "JJJJJJJJFJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA",
+            0,
+        ),
+        (
+            "K00169R:81:HNH35BBXX:7:1216:7050:23839",
+            83,
+            53,
+            60,
+            "124M",
+            "AAAACAAAGCAAAGGGGTAACCTAGATGGGGGAAAAGATAAGAAGAGTGTTATTTGTGCCTGGTGCCATCCCAGTTTGGTTTGGAAGTTTATCTGGCATGAAACGCAGCCCAGAGGGAGAGAGA",
+            "JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJAJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA",
+            0,
+        ),
+    ]
+    .into_iter()
+    .map(|(qname, fl, p, mq, cig, seq, qual, nm)| {
+        let data: Data = [(Tag::EDIT_DISTANCE, DataValue::from(nm))].into_iter().collect();
+        build_real_rec(qname, fl, p, mq, cig, seq, qual, data)
+    })
+    .collect();
+    m14_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+    let m14_bam = dir.path().join("seqc2_ffpe24h.bam");
+    write_indexed_bam(&m14_bam, "chr12", m14_ref.len(), &m14_recs).unwrap();
+    let m14_bed = dir.path().join("seqc2_ffpe24h.bed");
+    std::fs::write(&m14_bed, "chr12\t50\t220\tFFPE_LOCUS\n").unwrap();
+    let out_ffpe_ob = base_cmd()
+        .arg("-G")
+        .arg(&m14_fa)
+        .arg("-b")
+        .arg(&m14_bam)
+        .args([
+            "--preset",
+            "wes",
+            "--orientation-bias",
+            "-r",
+            "2",
+            "-q",
+            "5",
+            "--vcf-min-depth",
+            "4",
+            "--threads=1",
+        ])
+        .arg(&m14_bed)
+        .output()
+        .unwrap();
+    assert!(
+        out_ffpe_ob.status.success(),
+        "--preset wes --orientation-bias failed: {}",
+        String::from_utf8_lossy(&out_ffpe_ob.stderr)
+    );
+    let ffpe_ob_vcf = String::from_utf8_lossy(&out_ffpe_ob.stdout);
+    assert!(ffpe_ob_vcf.contains("##VarDictRustCompat=off\n##VarDictRustPreset=wes\n"));
+
+    // 4. Positive long-read presets (`--preset hifi` & `--preset ont`) on verbatim GIAB HG002 HiFi & HG008-T ONT reads
+    let hifi_fa = dir.path().join("hg002_hifi.fa");
+    let hifi_ref = "AGAATTCCGTGTTCTTCCTTCTTCCCAACTTGGCACCATAATACGCACGCTCCTCCTCCCCACCAAATTCATGCCTTTTATCAATCTCATTGGCATAATTACAAGGAGAAAATTTCATTTTAATTGTATTCATTTTATTTTAGAAAGGAGACTGAAACTCTGGAGGATTTATAAAAAATATTTACAAAGCTATGAAGTAT";
+    write_local_fasta(&hifi_fa, "chr20", hifi_ref);
+    let hifi_recs: Vec<RecordBuf> = [
+        (
+            "m84039_230928_213653_s3/69928698/ccs",
+            16u16,
+            1usize,
+            60u8,
+            "94=1X105=",
+            "AGAATTCCGTGTTCTTCCTTCTTCCCAACTTGGCACCATAATACGCACGCTCCTCCTCCCCACCAAATTCATGCCTTTTATCAATCTCATTGGCGTAATTACAAGGAGAAAATTTCATTTTAATTGTATTCATTTTATTTTAGAAAGGAGACTGAAACTCTGGAGGATTTATAAAAAATATTTACAAAGCTATGAAGTAT",
+            "<DI+I$+$<IDID<I277IDDIDDD2IDDIDI72DD7D<I7IID<$<DD<II7II2IDDI+<I2II<ID<2DDI$7DI22D+$7IDI7DIDI7DD2I<I7DDI2D+IDDII7ID<D<III2I+I<DIIIDDDI7<+7DDI7IDII2I22<DDIDII+DDDII7II7ID$$IDDIIII2DIII<I72D+DDIDDDIDD<7D",
+            1i32,
+        ),
+        (
+            "m84039_230928_213653_s3/172298468/ccs",
+            0,
+            1,
+            60,
+            "94=1X62=1X42=",
+            "AGAATTCCGTGTTCTTCCTTCTTCCCAACTTGGCACCATAATACGCACGCTCCTCCTCCCCACCAAATTCATGCCTTTTATCAATCTCATTGGCGTAATTACAAGGAGAAAATTTCATTTTAATTGTATTCATTTTATTTTAGAAAGGAGACTGAAATTCTGGAGGATTTATAAAAAATATTTACAAAGCTATGAAGTAT",
+            "ID2IDIIII7II<$IIDI7+D<I<II2IIIIIIIIDIIIIIDIIIIIIIIIIIIIII<IIIIII2IIII+D+27IIIIIIIIIIIIIIIDI<I7DIIIDIIIII+I<DIIID<IIIIDIIIDIIIIII7IIDIIIID<IIIIIIIIIIIIIDII2II<IDIIII2II<IIII+IIIII2IIIIIIDIIIII<$DIIII<<",
+            2,
+        ),
+    ]
+    .into_iter()
+    .map(|(qname, fl, p, mq, cig, seq, qual, nm)| {
+        let data: Data = [(Tag::EDIT_DISTANCE, DataValue::from(nm))].into_iter().collect();
+        build_real_rec(qname, fl, p, mq, cig, seq, qual, data)
+    })
+    .collect();
+    let hifi_bam = dir.path().join("hg002_hifi.bam");
+    write_indexed_bam(&hifi_bam, "chr20", hifi_ref.len(), &hifi_recs).unwrap();
+    let lr_bed = dir.path().join("lr_chr20.bed");
+    std::fs::write(&lr_bed, "chr20\t0\t200\tHG002_LR\n").unwrap();
+
+    let out_hifi_hdr = base_cmd()
+        .arg("-G")
+        .arg(&hifi_fa)
+        .arg("-b")
+        .arg(&hifi_bam)
+        .args(["--preset", "hifi", "--threads=1"])
+        .arg(&lr_bed)
+        .output()
+        .unwrap();
+    assert!(
+        out_hifi_hdr.status.success(),
+        "--preset hifi failed: {}",
+        String::from_utf8_lossy(&out_hifi_hdr.stderr)
+    );
+    let hifi_hdr_vcf = String::from_utf8_lossy(&out_hifi_hdr.stdout);
+    assert!(hifi_hdr_vcf
+        .contains("##source=VarDict_v1.8.2\n##VarDictRustCompat=off\n##VarDictRustPreset=hifi\n"));
+    for tag in ["f0.1", "d6", "v3", "q20", "Q20", "NM50"] {
+        assert!(
+            hifi_hdr_vcf.contains(&format!("##FILTER=<ID={tag},")),
+            "missing {tag} in --preset hifi VCF:\n{hifi_hdr_vcf}"
+        );
+    }
+
+    let out_hifi_call = base_cmd()
+        .arg("-G")
+        .arg(&hifi_fa)
+        .arg("-b")
+        .arg(&hifi_bam)
+        .args([
             "--preset",
             "hifi",
-            "-G",
-            "r.fa",
-            "-b",
-            "a.bam",
-            "-R",
-            "chr1:1-10",
-        ],
-        vec![
+            "-r",
+            "2",
+            "--vcf-min-depth",
+            "2",
+            "--threads=1",
+        ])
+        .arg(&lr_bed)
+        .output()
+        .unwrap();
+    assert!(out_hifi_call.status.success());
+    let hifi_call_vcf = String::from_utf8_lossy(&out_hifi_call.stdout);
+    assert!(
+        hifi_call_vcf
+            .lines()
+            .any(|l| l.starts_with("chr20\t95\t.\tA\tG\t") && l.contains("\tPASS\t")),
+        "expected PASS at chr20:95 A>G on GIAB HG002 HiFi CCS reads:\n{hifi_call_vcf}"
+    );
+
+    let ont_fa = dir.path().join("hg008_ont.fa");
+    let ont_ref = "TAAAGTCCTACAGCATATAAGTAGGGTGATCATAGGGGCATTCTCCAAATACCAGGAAGACATCTACAAGGAGATTCCAGACTTTTTTTTTTTTTTAAAAGAAGCTAATTCTTTTATATAATAAAGGGGCAGTACTTTCTGTGTCAAATATTGCATGGGGTGGAATTTTCATATGCTTCAGAAGTAAGTTAGGTGGAAAT";
+    write_local_fasta(&ont_fa, "chr20", ont_ref);
+    let ont_recs: Vec<RecordBuf> = [
+        (
+            "f4d38a2e-b87f-4212-a129-1018a6d7099f",
+            0u16,
+            1usize,
+            60u8,
+            "59=1D36=1X103=",
+            "TAAAGTCCTACAGCATATAAGTAGGGTGATCATAGGGGCATTCTCCAAATACCAGGAAGCATCTACAAGGAGATTCCAGACTTTTTTTTTTTTTTTAAAGAAGCTAATTCTTTTATATAATAAAGGGGCAGTACTTTCTGTGTCAAATATTGCATGGGGTGGAATTTTCATATGCTTCAGAAGTAAGTTAGGTGGAAAT",
+            "9IHDKLLSHRSHFMKSGHJPSHESLGMSLFQJH?==>=;CA=33333:C:+**()4///...-///077:ELSIFDKIEDEC:=8:DLGSSSSSHJFFMHJSHSSNKJSJGIHSMJJHJGSGJKJSKSHQEEEECFIHJLGGKBAAB3=<3/.-.,,,//5455689;;?ABBGIDGLDJHGEKKSEGFGFHSKSPSIE",
+            2i32,
+        ),
+        (
+            "051e59fa-bad3-4b62-bcfa-d485777e0bad",
+            0,
+            1,
+            60,
+            "82=1I14=1X103=",
+            "TAAAGTCCTACAGCATATAAGTAGGGTGATCATAGGGGCATTCTCCAAATACCAGGAAGACATCTACAAGGAGATTCCAGACTTTTTTTTTTTTTTTTAAAGAAGCTAATTCTTTTATATAATAAAGGGGCAGTACTTTCTGTGTCAAATATTGCATGGGGTGGAATTTTCATATGCTTCAGAAGTAAGTTAGGTGGAAAT",
+            "GMSIGSRSHJJMSKJSNISSHGSIHJHHOKSGD98888ACBB87677<AIHDDCCGMLPHMJNJSPKHIHSIFJPLHOGGEFB7897;?ACCFGEEGSDSMHIFJLOKGSIISKISGDIRRPKPMHHSSIHGOFFSHIFFIMLNGKHFHSMJHISSSSFSSGMSLGFSIHISHGKIKMIFEHJHGKIMHFQIGSSQSSJPS",
+            2,
+        ),
+    ]
+    .into_iter()
+    .map(|(qname, fl, p, mq, cig, seq, qual, nm)| {
+        let data: Data = [(Tag::EDIT_DISTANCE, DataValue::from(nm))].into_iter().collect();
+        build_real_rec(qname, fl, p, mq, cig, seq, qual, data)
+    })
+    .collect();
+    let ont_bam = dir.path().join("hg008_ont.bam");
+    write_indexed_bam(&ont_bam, "chr20", ont_ref.len(), &ont_recs).unwrap();
+
+    let out_ont_hdr = base_cmd()
+        .arg("-G")
+        .arg(&ont_fa)
+        .arg("-b")
+        .arg(&ont_bam)
+        .args(["--preset", "ont", "--threads=1"])
+        .arg(&lr_bed)
+        .output()
+        .unwrap();
+    assert!(
+        out_ont_hdr.status.success(),
+        "--preset ont failed: {}",
+        String::from_utf8_lossy(&out_ont_hdr.stderr)
+    );
+    let ont_hdr_vcf = String::from_utf8_lossy(&out_ont_hdr.stdout);
+    assert!(ont_hdr_vcf
+        .contains("##source=VarDict_v1.8.2\n##VarDictRustCompat=off\n##VarDictRustPreset=ont\n"));
+    for tag in ["f0.15", "d8", "v4", "q12", "Q15", "NM150", "MSI16"] {
+        assert!(
+            ont_hdr_vcf.contains(&format!("##FILTER=<ID={tag},")),
+            "missing {tag} in --preset ont VCF:\n{ont_hdr_vcf}"
+        );
+    }
+
+    let out_ont_call = base_cmd()
+        .arg("-G")
+        .arg(&ont_fa)
+        .arg("-b")
+        .arg(&ont_bam)
+        .args([
             "--preset",
             "ont",
-            "-G",
-            "r.fa",
-            "-b",
-            "a.bam",
-            "-R",
-            "chr1:1-10",
-        ],
+            "-r",
+            "2",
+            "--vcf-min-depth",
+            "2",
+            "--threads=1",
+        ])
+        .arg(&lr_bed)
+        .output()
+        .unwrap();
+    assert!(out_ont_call.status.success());
+    let ont_call_vcf = String::from_utf8_lossy(&out_ont_call.stdout);
+    assert!(
+        ont_call_vcf
+            .lines()
+            .any(|l| !l.starts_with('#') && l.starts_with("chr20\t")),
+        "expected variant call on GIAB HG008-T ONT R10.4.1 Dorado reads:\n{ont_call_vcf}"
+    );
+
+    // 5. Process-level rejection cases (non-zero exit, never panic code 101)
+    for bad_args in [
         vec![
             "--preset",
             "unknown",
@@ -10009,6 +10475,15 @@ fn workflow_presets_cli_end_to_end() {
             "chr1:1-10",
         ],
         vec![
+            "-orientation-bias",
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+        ],
+        vec![
             "--preset",
             "wgs",
             "--parity",
@@ -10021,7 +10496,7 @@ fn workflow_presets_cli_end_to_end() {
         ],
         vec![
             "--preset",
-            "wgs",
+            "hifi",
             "--compat=vardictjava",
             "-G",
             "r.fa",
@@ -10029,6 +10504,16 @@ fn workflow_presets_cli_end_to_end() {
             "a.bam",
             "-R",
             "chr1:1-10",
+        ],
+        vec![
+            "--preset",
+            "ont",
+            "-sp",
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "targets.bed",
         ],
         vec![
             "--preset",
@@ -10072,14 +10557,18 @@ fn workflow_presets_cli_end_to_end() {
         );
     }
 
-    // 3. Subprocess --completions bash|zsh|fish and --manpage include --preset
+    // 6. Subprocess --completions bash|zsh|fish and --manpage include --preset hifi|ont & --orientation-bias
     for shell in ["bash", "zsh", "fish"] {
         let comp = base_cmd().args(["--completions", shell]).output().unwrap();
         assert!(comp.status.success());
         let txt = String::from_utf8_lossy(&comp.stdout);
-        assert!(txt.contains("preset") && txt.contains("ctdna"));
+        for tok in ["preset", "ctdna", "hifi", "ont", "orientation-bias"] {
+            assert!(txt.contains(tok), "{shell} completions missing '{tok}'");
+        }
     }
     let man = base_cmd().arg("--manpage").output().unwrap();
     assert!(man.status.success());
-    assert!(String::from_utf8_lossy(&man.stdout).contains("\\-\\-preset <PRESET>"));
+    let man_out = String::from_utf8_lossy(&man.stdout);
+    assert!(man_out.contains("\\-\\-preset <PRESET>"));
+    assert!(man_out.contains("\\-\\-orientation\\-bias"));
 }
