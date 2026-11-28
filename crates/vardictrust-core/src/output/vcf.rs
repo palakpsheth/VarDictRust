@@ -1220,7 +1220,22 @@ fn fisher_two_tailed_p(ref_f1r2: u32, ref_f2r1: u32, alt_f1r2: u32, alt_f2r1: u3
 }
 
 #[inline]
+fn single_alt_is_dot(v: &Variant, config: &Config) -> bool {
+    let dot_alt_compat = config.compat.strict_vcf_ad_number_r
+        || config.compat.omit_nonsv_vcf_end
+        || config.compat.canonical_vcf_gt;
+    v.ref_allele == v.var_allele || (dot_alt_compat && v.var_allele == ".")
+}
+
+#[inline]
 fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMetrics {
+    if single_alt_is_dot(v, config) {
+        return OrientationBiasMetrics {
+            sob_r: 0.0,
+            obp_r: 1.0,
+            fires: false,
+        };
+    }
     let exact = config.compat.exact_binary_half_even;
     let f1 = i64::from(v.f1r2.max(0));
     let f2 = i64::from(v.f2r1.max(0));
@@ -1252,7 +1267,7 @@ fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMet
 
 #[inline]
 fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
-    if !config.orientation_bias {
+    if !config.orientation_bias || single_alt_is_dot(v, config) {
         return false;
     }
     let exact = config.compat.exact_binary_half_even;
@@ -1578,13 +1593,9 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     };
 
     let exact_tie = config.compat.exact_binary_half_even;
-    let dot_alt_compat = config.compat.strict_vcf_ad_number_r
-        || config.compat.omit_nonsv_vcf_end
-        || config.compat.canonical_vcf_gt;
     // ref==alt (-p pileup reference calls) and (under Wave-5 VCF schema switches)
     // explicit "." var_allele become ALT ".", GT "0/0".
-    let alt_is_dot =
-        variant.ref_allele == variant.var_allele || (dot_alt_compat && variant.var_allele == ".");
+    let alt_is_dot = single_alt_is_dot(variant, config);
     let mut gt = if alt_is_dot {
         "0/0"
     } else {
@@ -1848,15 +1859,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     }
 
     if config.orientation_bias {
-        let ob = if alt_is_dot {
-            OrientationBiasMetrics {
-                sob_r: 0.0,
-                obp_r: 1.0,
-                fires: false,
-            }
-        } else {
-            evaluate_orientation_bias(variant, config)
-        };
+        let ob = evaluate_orientation_bias(variant, config);
         buf.push_str(";OBP=");
         push_stripped_compat(buf, ob.obp_r, 5, exact_tie);
         buf.push_str(";SOB=");
@@ -8958,7 +8961,7 @@ mod tests {
     ///   `modality_14_ffpe_24h_seqc2`):
     ///   1. Deamination artifact `chr12:6983641 G>A` (`DP=123, VD=4, AF=0.0325, ref_f1r2=12,
     ///      ref_f2r1=107, alt_f1r2=4, alt_f2r1=0, SOB=1.0, OBP=0.00020047...`,
-    ///      `LSEQ="ACGCAGCCCAGAGGGAGAGA"`, `RSEQ="AAAAAAAGATCGGAAGAGCA"`).
+    ///      `LSEQ="ACGCAGCCCAGAGGGAGAGA"`, `RSEQ="AAAAAAAAAACAACATACAT"`).
     ///   2. Balanced true somatic `chr12:7081700 C>T` (`DP=52, VD=20, AF=0.3846, ref_f1r2=10,
     ///      ref_f2r1=22, alt_f1r2=8, alt_f2r1=12, SOB=0.2, OBP=0.56051...`,
     ///      `LSEQ="GCTGGGTTTCGCCATGTTGG"`, `RSEQ="CAGGCTGGTCTCGAACTCCT"`).
@@ -8966,8 +8969,7 @@ mod tests {
     ///   `chr17:7669304 A>T` (`AF=0.0579`, `ref_f1r2=112, ref_f2r1=111`, duplex-balanced `alt=(7,6)`
     ///   vs raw `F1R2`-canonicalized `alt=(13,0)`).
     /// - Git-tracked `NA12889.chrom20.StrSomSamSpec.bam` (`20:43246964 G>T`, `DP=553, VD=2`, unpaired
-    ///   `alt_tot=0`), `T7-75_S10_chr10_DEL.bam` (`10:11291565 A>A` `-p` `ALT == "."`), and
-    ///   `HCC2218_C_position_bug.bam` (`chr2:179260547 G>A`, `DP=121, VD=5`).
+    ///   `alt_tot=0`) and `T7-75_S10_chr10_DEL.bam` (`10:11291565 A>A` `-p` `ALT == "."`).
     #[test]
     fn v120_orientation_bias_ffpe_duplex_unpaired_and_pileup_vcf_contract() {
         let contigs = vec![
@@ -9044,7 +9046,7 @@ mod tests {
         ffpe_art.hq_lq_ratio = 8.0;
         ffpe_art.nm = 1.0;
         ffpe_art.left_seq = "ACGCAGCCCAGAGGGAGAGA".to_string();
-        ffpe_art.right_seq = "AAAAAAAGATCGGAAGAGCA".to_string();
+        ffpe_art.right_seq = "AAAAAAAAAACAACATACAT".to_string();
         ffpe_art.ref_f1r2 = 12;
         ffpe_art.ref_f2r1 = 107;
         ffpe_art.f1r2 = 4;
@@ -9355,6 +9357,65 @@ mod tests {
             prec_pile.as_str().ends_with(":580:556"),
             "paired -p ALT='.' must emit single-value F1R2 and F2R1 matching AD, got: {}",
             prec_pile.as_str()
+        );
+
+        // 5. `-p` IUPAC-reduced `ref_allele == var_allele` (`R -> A` at `10:11291565`) and explicit `ALT == "."`
+        //    with `pos_coverage > 0` and skewed `f1r2/f2r1` must stay neutral (`OBP=1;SOB=0`, `PASS`, never `OrientationBias` / `Skip`).
+        let mut cfg_pile_low_f = cfg_pile.clone();
+        cfg_pile_low_f.af_threshold = 0.001;
+        let mut t7_iupac_eq = ffpe_art.clone();
+        t7_iupac_eq.description = "R".to_string();
+        t7_iupac_eq.start_pos = 11_291_565;
+        t7_iupac_eq.end_pos = 11_291_565;
+        t7_iupac_eq.ref_allele = "A".to_string();
+        t7_iupac_eq.var_allele = "A".to_string();
+        t7_iupac_eq.total_pos_cov = 1136;
+        t7_iupac_eq.pos_coverage = 4;
+        t7_iupac_eq.hicnt = 4;
+        t7_iupac_eq.hicov = 1136;
+        t7_iupac_eq.frequency = 0.0035;
+        t7_iupac_eq.hi_freq = 0.0035;
+        t7_iupac_eq.ref_fwd_cov = 611;
+        t7_iupac_eq.ref_rev_cov = 525;
+        t7_iupac_eq.ref_f1r2 = 12;
+        t7_iupac_eq.ref_f2r1 = 107;
+        t7_iupac_eq.f1r2 = 4;
+        t7_iupac_eq.f2r1 = 0;
+
+        let SingleVcfEvent::Record(rec_iupac_eq) = build_single_vcf_event(
+            &mut scratch,
+            &t7_iupac_eq,
+            &reg_chr10,
+            &cfg_pile_low_f,
+            None,
+        ) else {
+            panic!("expected Record for IUPAC-reduced ref==var -p row");
+        };
+        assert_eq!(rec_iupac_eq.as_str().split('\t').nth(4), Some("."));
+        assert_eq!(
+            rec_iupac_eq.filter_str(),
+            "PASS",
+            "ALT='.' -p row must never stamp OrientationBias"
+        );
+        assert!(rec_iupac_eq.as_str().contains(";OBP=1;SOB=0\t"));
+        assert!(filter_variant(&t7_iupac_eq, &cfg_pile_low_f, 0, None, 1.0, "0").is_empty());
+
+        let mut cfg_pile_pass = cfg_pile_low_f.clone();
+        cfg_pile_pass.vcf_pass_only = true;
+        let SingleVcfEvent::Record(rec_iupac_pass) =
+            build_single_vcf_event(&mut scratch, &t7_iupac_eq, &reg_chr10, &cfg_pile_pass, None)
+        else {
+            panic!("--pass-only must retain clean ALT='.' -p row without OrientationBias skip");
+        };
+        assert_eq!(rec_iupac_pass.filter_str(), "PASS");
+
+        let mut explicit_dot = t7_iupac_eq;
+        explicit_dot.var_allele = ".".to_string();
+        assert!(!orientation_bias_fires(&explicit_dot, &cfg_pile_low_f));
+        let dot_ob = evaluate_orientation_bias(&explicit_dot, &cfg_pile_low_f);
+        assert_eq!(
+            (dot_ob.sob_r, dot_ob.obp_r, dot_ob.fires),
+            (0.0, 1.0, false)
         );
     }
 }
