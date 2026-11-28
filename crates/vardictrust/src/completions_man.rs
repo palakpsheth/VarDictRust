@@ -211,7 +211,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(out, "        --preset)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"wgs wes amplicon ctdna\" -- \"${{cur}}\") )"
+        "            COMPREPLY=( $(compgen -W \"wgs wes amplicon ctdna hifi ont\" -- \"${{cur}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
@@ -282,7 +282,7 @@ fn zsh_value_spec(arg: &clap::Arg) -> String {
         "completions" => "(bash zsh fish)",
         "reference" | "bam" | "output" | "stats_json" => "_files",
         "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 off)",
-        "preset" => "(wgs wes amplicon ctdna)",
+        "preset" => "(wgs wes amplicon ctdna hifi ont)",
         "validation_stringency" => "(SILENT LENIENT)",
         "debug_print" => "(OUT ERR)",
         _ => " ",
@@ -402,7 +402,7 @@ fn write_fish_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
         match arg.get_id().as_str() {
             "completions" => line.push_str(" -f -a 'bash zsh fish'"),
             "compat" => line.push_str(" -f -a 'vardictjava vardictjava-1.8.3 1.8.3 off'"),
-            "preset" => line.push_str(" -f -a 'wgs wes amplicon ctdna'"),
+            "preset" => line.push_str(" -f -a 'wgs wes amplicon ctdna hifi ont'"),
             "validation_stringency" => line.push_str(" -f -a 'SILENT LENIENT'"),
             "debug_print" => line.push_str(" -f -a 'OUT ERR'"),
             "reference" | "bam" | "output" | "stats_json" => line.push_str(" -F"),
@@ -612,4 +612,54 @@ pub(crate) fn write_manpage<W: Write>(out: &mut W) -> io::Result<()> {
         )
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_cli_flags_use_canonical_help_headings() {
+        let cmd = Cli::command();
+        let mut non_pos = 0usize;
+        let mut saw_orientation_bias = false;
+        for arg in cmd.get_arguments() {
+            if arg.is_positional() {
+                continue;
+            }
+            non_pos += 1;
+            let heading = arg.get_help_heading().unwrap_or_else(|| {
+                panic!(
+                    "non-positional CLI flag '{}' is missing help_heading",
+                    arg.get_id()
+                )
+            });
+            assert!(
+                HELP_HEADINGS.contains(&heading),
+                "CLI flag '{}' uses non-canonical help_heading {heading:?}; expected one of {HELP_HEADINGS:?}",
+                arg.get_id()
+            );
+            if arg.get_long() == Some("orientation-bias") {
+                saw_orientation_bias = true;
+                assert_eq!(
+                    heading, HELP_HEADINGS[1],
+                    "--orientation-bias must belong to HELP_HEADINGS[1] ({:?})",
+                    HELP_HEADINGS[1]
+                );
+            }
+        }
+        assert!(saw_orientation_bias, "missing --orientation-bias on Cli");
+        assert_eq!(
+            non_pos, 92,
+            "expected 92 non-positional CLI flags + 1 positional BED = 93"
+        );
+
+        let mut man_buf = Vec::new();
+        write_manpage(&mut man_buf).unwrap();
+        let man_txt = String::from_utf8(man_buf).unwrap();
+        assert!(
+            man_txt.contains(r"\-\-orientation\-bias"),
+            "manpage missing --orientation-bias"
+        );
+    }
 }

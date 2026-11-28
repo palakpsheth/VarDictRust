@@ -20,7 +20,7 @@ Reference companion for [`.agents/skills/vardictrust-release/SKILL.md`](../SKILL
 | 8 | `packaging/nf-core/prepare_nfcore_pr.sh` | `VERSION="${1:-X.Y.Z}"` | Default version fallback for Phase 3B Nextflow script |
 | 9 | `harness/run_self_tests.sh` | `# VarDictRust vX.Y.Z — Harness Self-Test Runner` | Header version banner |
 | 10 | `docs/release/vX.Y.Z-pr.md` | `# Release vX.Y.Z:` | Release certification dossier (`FP`, `PERF_FP`, test counts, 4-channel checklist) |
-| 11 | `README.md` | `--tag vX.Y.Z`, `version = {X.Y.Z}`, `92`-row CLI parameter table, and `864` test breakdown (`629 + 110 + 49 + 2 + 3 + 36 + 35`) | Main repository landing page |
+| 11 | `README.md` | `--tag vX.Y.Z`, `version = {X.Y.Z}`, `93`-row CLI parameter table, and `864` test breakdown (`629 + 110 + 49 + 2 + 3 + 36 + 35`) | Main repository landing page |
 | 12 | `DIVERGENCES.md` | `Verified Parity Baseline (release/vX.Y.Z`, `##source=VarDict_v1.8.2`, `864 PASS` (`629 PASS` core lib), `3.24x speedup, 1.37x flat RSS`, `b18477ae0a7b07c1` | Empirical divergence & certification summary |
 | 13 | `CONTRIBUTING.md` | `864` workspace tests (`§5.4`), `aarch64-unknown-linux-musl` (`§9.1`), and `.agents/skills/` runbook links | Contributor & release guide |
 | 14 | `benchmarks/README.md` & `harness/README.md` | `Certified in \`vX.Y.Z\``, link to `docs/release/vX.Y.Z-pr.md`, `864` workspace tests, and `37` diagnostic test scripts | Benchmark scoreboard & harness overview |
@@ -35,7 +35,7 @@ In addition to the 18 pre-tag version surfaces above, `--phase pre-tag` enforces
 
 | Guard | Validated Surfaces | Invariant Enforced |
 | :--- | :--- | :--- |
-| `G1` | `crates/vardictrust/src/{cli.rs,completions_man.rs}`, `README.md`, `ROADMAP.md`, `docs/ecosystem-survey.md`, `docs/migration.md`, `zensical.toml`, & `wiki/_Sidebar.md` | Exact 1:1 short/long CLI flag parity across all `92` `Cli` arguments (`7` functional groups) vs `README.md`'s `92`-row table, plus `var2vcf_*.pl` and `--compat=off` migration guide checks |
+| `G1` | `crates/vardictrust/src/{cli.rs,completions_man.rs}`, `README.md`, `ROADMAP.md`, `docs/ecosystem-survey.md`, `docs/migration.md`, `zensical.toml`, & `wiki/_Sidebar.md` | Exact 1:1 short/long CLI flag parity across all `93` `Cli` arguments (`7` functional groups) vs `README.md`'s `93`-row table, `42` `CompatProfile` switches (`consensus_bam_compat`), and `var2vcf_*.pl` / `--compat=off` migration guide checks |
 | `G2` | `UPSTREAM.toml` | Immutable reference comparator pins (`VarDictJava` `1.8.3` commit `0886261`, `VarDict` scripts commit `009e017`, and advisory `vardictcpp` `3` build `hc52dbad_0`) |
 | `G3` | `.github/workflows/ci.yml` & `.agents/skills/vardictrust-release/references/version-surface-map.md` | Synchronized workspace test-count breakdown (`864` total: `629` `vardictrust-core` lib + `36` `vardictrust` bin + `89` integration + `110` `corpus_parity`) |
 
