@@ -3,8 +3,8 @@
 harness/verify_public_data.py
 
 Single-pass, Python 3 stdlib-only DAG omnibus verifier for VarDictRust public
-sequencing cohorts across Waves 1-6, clinical workflow presets, 38-switch
-CompatProfile ablation (only_1..38 & loo_1..38), Spill == Unspilled, and
+sequencing cohorts across Waves 1-7, clinical workflow presets, 41-switch
+CompatProfile ablation (only_1..41 & loo_1..41), Spill == Unspilled, and
 Tiled == Untiled conservation across all 12 real-world sequencing modalities.
 
 Key properties:
@@ -2904,7 +2904,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 38-Switch Real-Data CompatProfile Ablation (only_1..38 & loo_1..38)
+# Suite 6: 41-Switch Real-Data CompatProfile Ablation (only_1..41 & loo_1..41)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -2959,7 +2959,7 @@ def run_suite_ablation(
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
 ) -> None:
-    print("[Ablation] Compiling & running 38-switch real-data (only_1..38, loo_1..38) ablation driver...")
+    print("[Ablation] Compiling & running 41-switch real-data (only_1..41, loo_1..41) ablation driver...")
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
     core_path = (p.root_dir / "crates" / "vardictrust-core").as_posix()
@@ -2987,8 +2987,8 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
         }
     };
 
-    // 1. SEQC2 HCC1395|BL somatic slice + 2. GIAB HG002 germline -u + 3. BRCA2 adaptor + 4. Colo829 SV + 5. Illumina paired amplicon
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 5] = [
+    // 1. SEQC2 HCC1395|BL somatic slice + 2. GIAB HG002 germline -u + 3. BRCA2 adaptor + 4. Colo829 SV + 5. Illumina paired amplicon + 6. SEQC2 HCC1395 unspanned lgins30 slice
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 6] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -3035,6 +3035,15 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             Some(format!("{w4}/beds/ilm_twoprimer_grch38.amp8.bed")),
             false,
             true,
+            Vec::new(),
+        ),
+        (
+            grch38,
+            format!("{g4}/seqc2/HCC1395.bam"),
+            Some("chr9:137114380-137114540"),
+            None,
+            false,
+            false,
             Vec::new(),
         ),
     ];
@@ -3122,6 +3131,24 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
+        if sw_num == 39 {
+            assert!(
+                o_hash != vj_hash || l_hash != off_hash,
+                "Switch 39 (somatic_loh_homozygous_alt) must exhibit live real-BAM ablation delta"
+            );
+        }
+        if sw_num == 40 {
+            assert!(
+                o_hash != vj_hash && l_hash != off_hash,
+                "Switch 40 (mnp_exact_right_fold) must exhibit live real-BAM only_40 & loo_40 deltas"
+            );
+        }
+        if sw_num == 41 {
+            assert!(
+                o_hash != vj_hash && l_hash != off_hash,
+                "Switch 41 (strict_unspanned_lgins_stitch) must exhibit live real-BAM only_41 & loo_41 deltas"
+            );
+        }
     }
     println!(
         "{{\"switches\":{},\"vj_rows\":{},\"off_rows\":{},\"active_deltas\":{},\"loo_33_rows\":{},\"loo_37_rows\":{}}}",
@@ -3176,12 +3203,12 @@ fn main() {
         ).strip()
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
-    if ab_data["switches"] != 38 or ab_data["off_rows"] < 50 or ab_data["active_deltas"] < 15:
-        raise AssertionError(f"38-switch real-data ablation check failed: {ab_data}")
+    if ab_data["switches"] != 41 or ab_data["off_rows"] < 50 or ab_data["active_deltas"] < 18:
+        raise AssertionError(f"41-switch real-data ablation check failed: {ab_data}")
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] 38/38 only_1..38 & loo_1..38 masks green "
+        f"  [PASS Ablation] 41/41 only_1..41 & loo_1..41 masks green "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']})"
     )

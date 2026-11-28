@@ -4184,8 +4184,8 @@ pub fn realignlgins30(
             if !((cnt5 as f64) / (cnt3 as f64) >= 0.08 && (cnt5 as f64) / (cnt3 as f64) <= 12.0) {
                 continue;
             }
-            let match35 =
-                find_35_match_compat(seq5, seq3, config.verbose, config.compat.exact_35_overlap);
+            let (match35, actual_mismatch) =
+                find_35_match_inner(seq5, seq3, config.verbose, config.compat.exact_35_overlap);
             let bp5 = match35.matched_5_end as isize;
             let bp3 = match35.matched_3_end as isize;
             let score = match35.max_matched_length;
@@ -4202,6 +4202,23 @@ pub fn realignlgins30(
             let bp5_plus_sm = bp5.saturating_add(smscore);
             if bp5_plus_sm > 0 {
                 ins.extend_from_slice(&reverse(substr(seq5, 0, bp5_plus_sm)));
+            }
+            if config.compat.strict_unspanned_lgins_stitch {
+                let min_spanned_clip = ins.len().saturating_add(6);
+                let spanned_by_clip =
+                    seq3.len() >= min_spanned_clip || seq5.len() >= min_spanned_clip;
+                let p3_minus_p5 = p3.saturating_sub(p5);
+                let keep = if p3_minus_p5.saturating_abs() > 15 {
+                    spanned_by_clip && score >= 18
+                } else {
+                    spanned_by_clip
+                        || ((0..=15).contains(&p3_minus_p5)
+                            && score >= 20
+                            && !(p3_minus_p5 > 0 && actual_mismatch != 0 && score < 40))
+                };
+                if !keep {
+                    continue;
+                }
             }
             if crate::variations::util::is_low_complex_seq(&ins) {
                 if config.verbose {
@@ -5535,12 +5552,22 @@ fn load_u64_le(slice: &[u8], offset: usize) -> u64 {
 /// VarDictJava v1.8.3's out-of-bounds `rem5 < rem3` sentinel (`CompatProfile::exact_35_overlap`).
 ///
 /// Ports `VariationRealigner.java:2006-2042` (`#34` `PB-2`).
+#[inline]
 pub fn find_35_match_compat(
     seq5: &[u8],
     seq3: &[u8],
     verbose: bool,
     exact_35_overlap: bool,
 ) -> Match35 {
+    find_35_match_inner(seq5, seq3, verbose, exact_35_overlap).0
+}
+
+fn find_35_match_inner(
+    seq5: &[u8],
+    seq3: &[u8],
+    verbose: bool,
+    exact_35_overlap: bool,
+) -> (Match35, usize) {
     let long_mismatch = 2;
     let mut max_matched_length = 0;
     let mut b3 = 0;
@@ -5551,11 +5578,14 @@ pub fn find_35_match_compat(
 
     let min_len5 = if exact_35_overlap { 8 } else { 9 };
     if len5 <= min_len5 || len3 <= 9 {
-        return Match35 {
-            matched_5_end: 0,
-            matched_3_end: 0,
-            max_matched_length: 0,
-        };
+        return (
+            Match35 {
+                matched_5_end: 0,
+                matched_3_end: 0,
+                max_matched_length: 0,
+            },
+            0,
+        );
     }
 
     /// Maximum stack elements (`512` bytes for `rev3_stack`, `4 KiB` for `rev3_w0_stack`,
@@ -5646,6 +5676,7 @@ pub fn find_35_match_compat(
                     total_length += 1;
                 }
             }
+            let actual_mismatch = usize::try_from(number_of_mismatch).unwrap_or(0);
             if !exact_35_overlap && number_of_mismatch <= long_mismatch && rem5 < rem3 {
                 // Legacy while-loop sentinel iteration at i + total_length == len5
                 number_of_mismatch += 1;
@@ -5668,19 +5699,25 @@ pub fn find_35_match_compat(
                         len5, len3, total_length, number_of_mismatch, i, j
                     );
                 }
-                return Match35 {
-                    matched_5_end: b5,
-                    matched_3_end: b3,
-                    max_matched_length,
-                };
+                return (
+                    Match35 {
+                        matched_5_end: b5,
+                        matched_3_end: b3,
+                        max_matched_length,
+                    },
+                    actual_mismatch,
+                );
             }
         }
     }
-    Match35 {
-        matched_5_end: b5,
-        matched_3_end: b3,
-        max_matched_length,
-    }
+    (
+        Match35 {
+            matched_5_end: b5,
+            matched_3_end: b3,
+            max_matched_length,
+        },
+        0,
+    )
 }
 
 /// Finds overlap between 5' and 3' soft-clip consensus sequences under default VarDictJava v1.8.3 parity.
@@ -6328,6 +6365,47 @@ fn format_mnp_key_into(out: &mut String, raw_buf: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+#[inline]
+fn ctx_up_matches_mnt(
+    ctx: &crate::variations::MnpContextKey,
+    mnt_bytes: &[u8],
+    k: usize,
+    check_len: usize,
+) -> bool {
+    if check_len > k || k > mnt_bytes.len() || check_len > usize::from(ctx.up_len) {
+        return false;
+    }
+    for u in 0..check_len {
+        let Some(&obs_b) = ctx.up_seq.get(u) else {
+            return false;
+        };
+        let Some(&exp_b) = mnt_bytes.get(k - 1 - u) else {
+            return false;
+        };
+        if !obs_b.eq_ignore_ascii_case(&exp_b) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn ctx_has_hq_up_mismatch(
+    ctx: &crate::variations::MnpContextKey,
+    mnt_bytes: &[u8],
+    k: usize,
+) -> bool {
+    for u in 0..k {
+        let obs_b = ctx.up_seq.get(u).copied().unwrap_or(0);
+        let exp_b = mnt_bytes.get(k - 1 - u).copied().unwrap_or(0);
+        let bit = 1u16.checked_shl(u as u32).unwrap_or(0);
+        if !obs_b.eq_ignore_ascii_case(&exp_b) && (ctx.up_hq_mask & bit) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn adjust_mnp(
     reference: &Reference,
     chr: &str,
@@ -6337,10 +6415,12 @@ pub fn adjust_mnp(
     var_data: &mut crate::variations::VariationData,
 ) {
     if var_data.mnp.is_empty() {
+        var_data.mnp_obs = Default::default();
         return;
     }
     let tmp = fill_and_sort_tmp(&var_data.mnp);
     if tmp.is_empty() {
+        var_data.mnp_obs = Default::default();
         return;
     }
     // `AstraZeneca-NGS/VarDictJava#240`, `AstraZeneca-NGS/VarDictJava#241`,
@@ -6361,7 +6441,11 @@ pub fn adjust_mnp(
     };
     let mut left = String::new();
     let mut right = String::new();
+    let mut prefix_key = String::new();
+    let mut prefix_bytes = Vec::new();
     let mut raw_buf = Vec::new();
+    let mut up_sub_cnts: indexmap::IndexMap<(i32, String), i32, crate::variations::FxBuildHasher> =
+        indexmap::IndexMap::default();
 
     for tpl in tmp {
         let position = tpl.position;
@@ -6430,6 +6514,11 @@ pub fn adjust_mnp(
                     }
                     vars_on_pos.map.shift_remove(&left);
                 }
+                if config.compat.mnp_exact_right_fold {
+                    if let Some(pm) = var_data.mnp_obs.get_mut(&position) {
+                        pm.remove(left.as_str());
+                    }
+                }
             }
 
             // --- RIGHT CHECK ---
@@ -6456,15 +6545,90 @@ pub fn adjust_mnp(
                         tref_clone.cnt
                     );
                 }
+                let mut cov_inc_cnt = tref_clone.cnt;
+                up_sub_cnts.clear();
+                if config.compat.mnp_exact_right_fold {
+                    cov_inc_cnt = 0;
+                    let k = i + 1;
+                    if let Some(site_map) = var_data
+                        .mnp_obs
+                        .get(&right_pos)
+                        .and_then(|pm| pm.get(right.as_str()))
+                    {
+                        for (ck, &bkt_cnt) in site_map {
+                            if bkt_cnt <= 0 {
+                                continue;
+                            }
+                            let gap_u = ck.unwalked_cov_gap as usize;
+                            if gap_u < k {
+                                cov_inc_cnt = cov_inc_cnt.saturating_add(bkt_cnt);
+                            } else if k <= crate::variations::MNP_CTX_WINDOW
+                                && usize::from(ck.up_len) >= k
+                                && (ctx_up_matches_mnt(ck, mnt_bytes, k, k)
+                                    || !ctx_has_hq_up_mismatch(ck, mnt_bytes, k))
+                            {
+                                for u in 0..k {
+                                    let alen =
+                                        usize::from(ck.up_anchor_len.get(u).copied().unwrap_or(0));
+                                    if alen == 0 || alen > u + 1 {
+                                        continue;
+                                    }
+                                    let bit = 1u16.checked_shl(u as u32).unwrap_or(0);
+                                    if (ck.up_anchor_is_ref & bit) != 0 {
+                                        continue;
+                                    }
+                                    let target_p = right_pos
+                                        .saturating_sub(i32::try_from(u + 1).unwrap_or(i32::MAX));
+                                    prefix_bytes.clear();
+                                    for m in 0..alen {
+                                        if let Some(&pb) = ck.up_seq.get(u - m) {
+                                            prefix_bytes.push(pb);
+                                        }
+                                    }
+                                    format_mnp_key_into(
+                                        &mut prefix_key,
+                                        &mut raw_buf,
+                                        &prefix_bytes,
+                                    );
+                                    if !(target_p == position && prefix_key == vn) {
+                                        let acc = up_sub_cnts
+                                            .entry((target_p, prefix_key.clone()))
+                                            .or_default();
+                                        *acc = acc.saturating_add(bkt_cnt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(vars_on_pos) = var_data.non_insertion_variants.get_mut(&position) {
                     if let Some(vref_mut) = vars_on_pos.map.get_mut(&vn) {
                         crate::variations::util::adj_cnt(vref_mut, &tref_clone, None);
                         vref = vref_mut.clone();
                     }
                 }
-                inc_cnt(&mut var_data.ref_coverage, position, tref_clone.cnt);
+                if !config.compat.mnp_exact_right_fold || cov_inc_cnt > 0 {
+                    inc_cnt(&mut var_data.ref_coverage, position, cov_inc_cnt);
+                }
                 if let Some(right_vars) = var_data.non_insertion_variants.get_mut(&right_pos) {
                     right_vars.map.shift_remove(&right);
+                }
+                if config.compat.mnp_exact_right_fold {
+                    if let Some(pm) = var_data.mnp_obs.get_mut(&right_pos) {
+                        pm.remove(right.as_str());
+                    }
+                    for ((sub_pos, sub_key), sub_cnt) in up_sub_cnts.drain(..) {
+                        if let Some(pmap) = var_data.non_insertion_variants.get_mut(&sub_pos) {
+                            let drop_orphan =
+                                pmap.map.get(&sub_key).is_some_and(|pv| sub_cnt >= pv.cnt);
+                            if drop_orphan {
+                                pmap.map.shift_remove(&sub_key);
+                                if let Some(om) = var_data.mnp_obs.get_mut(&sub_pos) {
+                                    om.remove(sub_key.as_str());
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6567,6 +6731,7 @@ pub fn adjust_mnp(
             }
         }
     }
+    var_data.mnp_obs = Default::default();
 }
 
 /// Rescue some SNVs that are softly clipped due to being at the end of the read.
@@ -11641,6 +11806,414 @@ mod tests {
                 non_ins.get(&299).unwrap().sv.as_ref().unwrap().splits,
                 12,
                 "DUP sv.splits must equal 7 + 5 = 12"
+            );
+        }
+
+        /// Real-data provenance:
+        /// 1. `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.DUPDiscSV.bam`
+        ///    (`hg19.fa`, `chr20:47131019-47131329`, MNV `chr20:47131169 CCCA->TGCG`, trans read
+        ///    `K00172:44:H5LWLBBXX:1:2111:6228:20234` `150M` at `47131159` carrying wild-type `CCC`
+        ///    at `47131169..47131171` + `G` at `47131172`).
+        /// 2. `scratch/g4/seqc2/HCC1395.bam` (`GRCh38`, `chr9:137069850-137070150`, MNV
+        ///    `chr9:137069995 GGGC->CGGT`, reads `SRR7890879.27015314` `q=[41,12,41,41]` and
+        ///    `SRR7890879.35296795` `q=[41,27,41,41]` splitting into orphan prefix `G->C` at `146`
+        ///    and suffix `C->T` at `149`).
+        #[test]
+        fn adjust_mnp_mnp_exact_right_fold_prevents_dp_double_count_and_prunes_orphan_prefix() {
+            use crate::variations::{MnpContextKey, Variation, VariationData};
+
+            let chr = "chr9";
+            let seqc2_ref = b"GGAGAGCTACGAGGGTGCCCGGGGGCCGTCCGGAACTCACCTGCGTCCGCGCTGGAGCTCGGTTCCAGCGCCGCGCTCTGGGACCGCTCGGGCTCCGCGGGGCAGGGCGCCGCCTCAGCCGGGGCGCACAGCTGCTCCGGGCTGCGGGCGGCGGCGCTGGGACCGGCCAGAGGGGCGCGCACGCCCAGGGGCAGGGGCTTCCTCTCCAGGACCGTCCGCGGCTCGTCGGCCGGAGCGAACACCAGGCGCTGCGGCGGCGGCGGCGGCTGATCCCCGGGCCGGGCCGGGGCGCGCGTGGGGT";
+            let mut reference = crate::reference::Reference::new();
+            reference.loaded_regions.push(LoadedRegion {
+                chr: chr.to_string(),
+                sequence_start: 1,
+                sequence_end: seqc2_ref.len() as u32,
+            });
+            reference.region_sequences.push(seqc2_ref.to_vec());
+            reference
+                .reference_sequences
+                .insert(chr.to_string(), seqc2_ref.to_vec());
+
+            let region = crate::regions::Region {
+                chr: chr.to_string(),
+                start: crate::types::Pos1(1),
+                end: crate::types::Pos1(seqc2_ref.len() as u32),
+                gene: String::new(),
+                amplicon: None,
+            };
+
+            let build_var_data =
+                |extra_indep_c_cnt: i32, truncated_t_cnt: i32, cov_gap: u32| -> VariationData {
+                    let mut vd = VariationData::new();
+                    vd.ref_coverage.insert(146, 13);
+                    vd.mnp
+                        .entry(146)
+                        .or_default()
+                        .insert("C&GGT".to_string(), 6);
+
+                    let mut ref_g = Variation::new();
+                    ref_g.cnt = 5;
+                    ref_g.hicnt = 5;
+                    ref_g.fwd = 3;
+                    ref_g.rev = 2;
+                    ref_g.qmean = 205.0;
+                    ref_g.mqmean = 300.0;
+                    ref_g.pmean = 250.0;
+                    *super::get_variation(&mut vd.non_insertion_variants, 146, "G") = ref_g;
+
+                    let mut mnp_v = Variation::new();
+                    mnp_v.cnt = 6;
+                    mnp_v.hicnt = 6;
+                    mnp_v.fwd = 2;
+                    mnp_v.rev = 4;
+                    mnp_v.qmean = 246.0;
+                    mnp_v.mqmean = 360.0;
+                    mnp_v.pmean = 360.0;
+                    *super::get_variation(&mut vd.non_insertion_variants, 146, "C&GGT") = mnp_v;
+
+                    let mut pre_c = Variation::new();
+                    pre_c.cnt = 2 + extra_indep_c_cnt;
+                    pre_c.hicnt = 2 + extra_indep_c_cnt;
+                    pre_c.fwd = 2 + extra_indep_c_cnt;
+                    pre_c.qmean = 41.0 * f64::from(pre_c.cnt);
+                    pre_c.mqmean = 60.0 * f64::from(pre_c.cnt);
+                    pre_c.pmean = 55.0 * f64::from(pre_c.cnt);
+                    *super::get_variation(&mut vd.non_insertion_variants, 146, "C") = pre_c;
+
+                    let mut suf_t = Variation::new();
+                    suf_t.cnt = 2 + truncated_t_cnt;
+                    suf_t.hicnt = 2 + truncated_t_cnt;
+                    suf_t.fwd = 2 + truncated_t_cnt;
+                    suf_t.qmean = 41.0 * f64::from(suf_t.cnt);
+                    suf_t.mqmean = 60.0 * f64::from(suf_t.cnt);
+                    suf_t.pmean = 110.0 + f64::from(truncated_t_cnt);
+                    *super::get_variation(&mut vd.non_insertion_variants, 149, "T") = suf_t;
+
+                    let mut span_ck = MnpContextKey::default();
+                    span_ck.unwalked_cov_gap = cov_gap;
+                    span_ck.up_len = 3;
+                    span_ck.up_seq[0] = b'G';
+                    span_ck.up_seq[1] = b'G';
+                    span_ck.up_seq[2] = b'C';
+                    span_ck.up_hq_mask = 0b101;
+                    span_ck.up_anchor_is_ref = 0b011;
+                    span_ck.up_anchor_len[0] = 1;
+                    span_ck.up_anchor_len[1] = 1;
+                    span_ck.up_anchor_len[2] = 1;
+                    let site = vd
+                        .mnp_obs
+                        .entry(149)
+                        .or_default()
+                        .entry("T".to_string())
+                        .or_default();
+                    site.insert(span_ck, 2);
+
+                    if truncated_t_cnt > 0 {
+                        let mut trunc_ck = MnpContextKey::default();
+                        trunc_ck.unwalked_cov_gap = 0;
+                        trunc_ck.up_len = 0;
+                        site.insert(trunc_ck, truncated_t_cnt);
+                    }
+                    vd
+                };
+
+            // 1. Default `--compat=vardictjava`: double-counts `ref_coverage[146]` (`13 -> 15`) and leaves orphan `"C"`:
+            let cfg_vj = crate::config::Config {
+                compat: crate::config::COMPAT_VARDICTJAVA_1_8_3,
+                ..crate::config::Config::default()
+            };
+            let mut vd_vj = build_var_data(0, 0, 120);
+            super::adjust_mnp(
+                &reference,
+                chr,
+                seqc2_ref.len() as u32,
+                &region,
+                &cfg_vj,
+                &mut vd_vj,
+            );
+            assert_eq!(vd_vj.ref_coverage.get(&146).copied(), Some(15));
+            assert!(
+                vd_vj
+                    .non_insertion_variants
+                    .get(&146)
+                    .unwrap()
+                    .map
+                    .contains_key("C"),
+                "legacy --compat=vardictjava leaves orphan cis prefix C at 146"
+            );
+
+            // 2. `--compat=off` (`mnp_exact_right_fold`, testing >255 `u32` long-read `unwalked_cov_gap = 50_000`):
+            //    exact `ref_coverage[146] == 13`, prunes 100%-orphan `"C"`, and drops `mnp_obs` capacity:
+            let cfg_off = crate::config::Config {
+                compat: crate::config::COMPAT_OFF,
+                ..crate::config::Config::default()
+            };
+            let mut vd_off = build_var_data(0, 0, 50_000);
+            super::adjust_mnp(
+                &reference,
+                chr,
+                seqc2_ref.len() as u32,
+                &region,
+                &cfg_off,
+                &mut vd_off,
+            );
+            assert_eq!(
+                vd_off.ref_coverage.get(&146).copied(),
+                Some(13),
+                "spanning cis/trans reads (including u32 gap > 255) must NOT double-increment ref_coverage[146]"
+            );
+            assert_eq!(
+                vd_off
+                    .non_insertion_variants
+                    .get(&146)
+                    .unwrap()
+                    .map
+                    .get("C&GGT")
+                    .unwrap()
+                    .cnt,
+                8
+            );
+            assert!(
+                !vd_off
+                    .non_insertion_variants
+                    .get(&146)
+                    .unwrap()
+                    .map
+                    .contains_key("C"),
+                "100%-orphan cis prefix C (sub_cnt=2 >= pv.cnt=2) must be pruned under mnp_exact_right_fold"
+            );
+            assert_eq!(
+                vd_off.mnp_obs.capacity(),
+                0,
+                "adjust_mnp must drop mnp_obs heap capacity via Default::default()"
+            );
+
+            // 3. Co-existing independent `"C"` (`pv.cnt = 5 > sub_cnt = 2`) + 1 genuine 5'-truncated read (`gap = 0 < 3`):
+            let mut vd_coexist = build_var_data(3, 1, 120);
+            super::adjust_mnp(
+                &reference,
+                chr,
+                seqc2_ref.len() as u32,
+                &region,
+                &cfg_off,
+                &mut vd_coexist,
+            );
+            assert_eq!(
+                vd_coexist.ref_coverage.get(&146).copied(),
+                Some(14),
+                "only the single 5'-truncated read (unwalked_cov_gap=0 < k=3) increments ref_coverage[146]"
+            );
+            assert_eq!(
+                vd_coexist
+                    .non_insertion_variants
+                    .get(&146)
+                    .unwrap()
+                    .map
+                    .get("C")
+                    .unwrap()
+                    .cnt,
+                5,
+                "independently-supported SNV C (pv.cnt=5 > sub_cnt=2) must remain unmutated"
+            );
+        }
+
+        /// Real-data provenance:
+        /// 1. `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr10.LGINS30.bam`
+        ///    (`hg19.fa`, `chr10:127801200-127801600`, true `+27 bp` insertion `chr10:127801374 G -> GGAAACTCCTGAAACCCAGTGTCCTCCT`,
+        ///    3'-clipped `K00172:44:H5LWLBBXX:2:2127:11718:7099` `124M26S` at `p3 = 127801487` and
+        ///    5'-clipped `K00172:44:H5LWLBBXX:2:1119:21724:35936` `20S130M` at `p5 = 127801375`).
+        /// 2. `scratch/g4/seqc2/HCC1395.bam` (`SRP162370 / SRR7890879`, `GRCh38` `chr9:137114200-137114700`,
+        ///    false `+212 bp` TruSeq adapter chimera at `chr9:137114440`, reads `SRR7890879.29239503` and
+        ///    `SRR7890879.32386638` `79S71M` at `p5 = 137114441` / `71M79S` at `p3 = 137114512`).
+        #[test]
+        fn realignlgins30_strict_unspanned_lgins_stitch_preserves_colo829_tp_and_rejects_seqc2_chimera(
+        ) {
+            use crate::variations::{Sclip, VariationMap};
+            use std::collections::BTreeMap;
+
+            let mk_sclip = |seq_5_to_3: &[u8], is_5end: bool, cnt: i32| -> Sclip {
+                let mut sc = Sclip::new();
+                sc.variation.cnt = cnt;
+                sc.variation.fwd = cnt;
+                sc.variation.hicnt = cnt;
+                sc.variation.qmean = 38.0 * f64::from(cnt);
+                sc.variation.mqmean = 60.0 * f64::from(cnt);
+                sc.variation.pmean = 40.0 * f64::from(cnt);
+                let ordered: Vec<u8> = if is_5end {
+                    seq_5_to_3.iter().rev().copied().collect()
+                } else {
+                    seq_5_to_3.to_vec()
+                };
+                for (idx, &ch) in ordered.iter().enumerate() {
+                    let i32_idx = idx as i32;
+                    sc.nt.insert(i32_idx, BTreeMap::from([(ch, cnt)]));
+                    let mut bv = crate::variations::Variation::new();
+                    bv.cnt = cnt;
+                    bv.hicnt = cnt;
+                    bv.qmean = 38.0 * f64::from(cnt);
+                    sc.seq.insert(i32_idx, BTreeMap::from([(ch, bv)]));
+                }
+                sc
+            };
+
+            let run_lgins30 = |chr: &str,
+                               fasta: &[u8],
+                               p5: i32,
+                               sc5: Sclip,
+                               p3: i32,
+                               sc3: Sclip,
+                               compat: crate::config::CompatProfile|
+             -> crate::javamap::JavaHashMap<i32, VariationMap> {
+                let mut reference = crate::reference::Reference::new();
+                reference.loaded_regions.push(LoadedRegion {
+                    chr: chr.to_string(),
+                    sequence_start: 1,
+                    sequence_end: fasta.len() as u32,
+                });
+                let upper: Vec<u8> = fasta.iter().map(|b| b.to_ascii_uppercase()).collect();
+                reference.region_sequences.push(upper.clone());
+                reference.reference_sequences.insert(chr.to_string(), upper);
+
+                let region = crate::regions::Region {
+                    chr: chr.to_string(),
+                    start: crate::types::Pos1(1),
+                    end: crate::types::Pos1(fasta.len() as u32),
+                    gene: String::new(),
+                    amplicon: None,
+                };
+                let cfg = crate::config::Config {
+                    compat,
+                    ..crate::config::Config::default()
+                };
+                let mut non_ins = crate::javamap::JavaHashMap::new();
+                let mut ins_vars = crate::javamap::JavaHashMap::new();
+                let mut ref_cov = rustc_hash::FxHashMap::default();
+                let mut sc5_map = BTreeMap::new();
+                sc5_map.insert(p5, sc5);
+                let mut sc3_map = BTreeMap::new();
+                sc3_map.insert(p3, sc3);
+
+                super::realignlgins30(
+                    None,
+                    &mut reference,
+                    chr,
+                    fasta.len() as u32,
+                    &region,
+                    &cfg,
+                    &mut non_ins,
+                    &mut ins_vars,
+                    &mut ref_cov,
+                    &mut sc5_map,
+                    &mut sc3_map,
+                    150,
+                );
+                ins_vars
+            };
+
+            // 1. Real spanned TP (`Colo829.chr10.LGINS30.bam`, `chr10:127801200-127801600`, offset 127801200 -> 1):
+            //    `p5 = 127801375 -> 176` (`20S` from `K00172:44:H5LWLBBXX:2:1119:21724:35936`: `CTGAAACCCAGTGTCCTCCT`),
+            //    `p3 = 127801487 -> 288` (`26S` from `K00172:44:H5LWLBBXX:2:2127:11718:7099`: `GAAACCCAGTGTCTTCCTGAAACT` — 26S in read `AAACCCAGTGTCTTCCTGAAACT...` wait: read SEQ[124..150] = `CTGAAACCCAGTGTCTTCCTGAAACT`).
+            let colo_fa = b"ACTTAACTCAAGTTAGAAAAGCAAGTTGACATTGGGGCTATAATAAATCCTCATTGCAATTCTTTCTTCATATGGGTCAGACCATTTGTATAACatttattcatcccatgctatctaccagggatgctgtttgcactaggccctgtgtagggtgctggggatacagtgtggacaggaaactcatattcctgaaacccagtgtcctcctgaaactcatattccTGAAACCCAGTGTCCTCCTGAAACCCATATTCCTGAAACCCAGTGTCTTCCTGAAACTCATATTCAGGAAACCCATATTCGGGAAATCCAGTGTCCTCCTGAAACTCATATTCTGGTGGGGCCTGGGAGAAGGTGAGCCCATGCAGAATTAACGAAAGAAAGAGAGAGTCTGTGAAAAG";
+            let colo_sc5 = mk_sclip(b"CTGAAACCCAGTGTCCTCCT", true, 2);
+            let colo_sc3 = mk_sclip(b"CTGAAACCCAGTGTCTTCCTGAAACT", false, 1);
+            for prof in [
+                crate::config::COMPAT_VARDICTJAVA_1_8_3,
+                crate::config::CompatProfile::only_switch(40).unwrap(),
+                crate::config::COMPAT_OFF,
+            ] {
+                let ins_tp = run_lgins30(
+                    "chr10",
+                    colo_fa,
+                    176,
+                    colo_sc5.clone(),
+                    288,
+                    colo_sc3.clone(),
+                    prof,
+                );
+                assert!(
+                    !ins_tp.is_empty(),
+                    "Colo829.chr10.LGINS30.bam spanned +27bp insertion must be preserved under {prof:?}"
+                );
+            }
+
+            // 2. Real unspanned TruSeq adapter chimera FP (`SEQC2 HCC1395.bam`, `chr9:137114200-137114700`, offset 137114200 -> 1):
+            //    `p5 = 137114441 -> 242` (`79S` from `SRR7890879.29239503`), `p3 = 137114512 -> 313` (`79S` from `SRR7890879.29239503`).
+            let seqc2_fa = b"CACGTGCCCCGCGACCCCGCCCGCGACCCCGCCCGGCACCCACGTGCTCCGCGAAGACCAGTAGAGCCCCCCGCTCGGCCGCCAGCTCCGCGACGAAGGCCGAGTTGTTGGCGAAGGCCCACACGTCGCCCTCGTTCCCAGTGTAGAAGAAGATGGGCCCCTCGCCCCGGACCCAGAACCTGTCTGTGGGGAGGGCGGATGAGGCGAGGGTGCCGGGGGGCGGCGGGACGGCGGGGGCGGCCGGGCCGGGGCCGGGGTCTCACCCGACACCAGGAAGCGCTGAGGGAAGGTCTTGTTGCCGAAGCGCTCGAAGTTGAAGTGGTCCAGACGCTGCTGGAAGAAGCGCTCCTGGAAGCCGGGGTCCGGGGCCCTGCGGGCTGTGGGGGGACGCGAACCTCAGAGGCGGGGCCGGGACCGGGGAATGGGCCGGGGGGCGCCGCCACTCACCCCCCGCCTGGAGGCCGCGCAGCCCGAGCGCCAGCAGCAGGACCGGGGCCCAGG";
+            let seqc2_sc5 = mk_sclip(
+                b"AAAAAATTTTTTTCAAGCAGAAGACGGCATACGAGATTGCGTGAAGTGACTGGAGTTCAGACGTGTGCTCTTCCGATCT",
+                true,
+                2,
+            );
+            let seqc2_sc3 = mk_sclip(
+                b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTAGATCTCGGTGGTCGCCGTATCATTAAAAAAAAAATTTTTTTAAAC",
+                false,
+                2,
+            );
+            let ins_fp_vj = run_lgins30(
+                "chr9",
+                seqc2_fa,
+                242,
+                seqc2_sc5.clone(),
+                313,
+                seqc2_sc3.clone(),
+                crate::config::COMPAT_VARDICTJAVA_1_8_3,
+            );
+            assert!(
+                !ins_fp_vj.is_empty(),
+                "legacy --compat=vardictjava stitches unspanned SEQC2 TruSeq adapter chimera at chr9:241"
+            );
+            for prof in [
+                crate::config::CompatProfile::only_switch(40).unwrap(),
+                crate::config::COMPAT_OFF,
+            ] {
+                let ins_fp_off = run_lgins30(
+                    "chr9",
+                    seqc2_fa,
+                    242,
+                    seqc2_sc5.clone(),
+                    313,
+                    seqc2_sc3.clone(),
+                    prof,
+                );
+                assert!(
+                    ins_fp_off.is_empty(),
+                    "strict_unspanned_lgins_stitch must reject unspanned SEQC2 TruSeq chimera under {prof:?}"
+                );
+            }
+
+            // 3. Pre-sentinel `actual_mismatch == 0` under `only_switch(40)` (`exact_35_overlap == false`, `rem5 < rem3`, `p3 - p5 = 6`):
+            //    22-bp exact 0-mismatch overlap from `Colo829.chr10.LGINS30.bam` (`K00172:44:H5LWLBBXX:2:2127:11718:7099` `26S`
+            //    `CTGAAACCCAGTGTCTTCCTGA`, `len5 = 22`) vs `GAAACTCC` + overlap (`len3 = 30 > len5 = 22`, `rem5 < rem3`):
+            //    Java's sentinel adds `+1` mismatch (`score = 23 - 1 = 22 >= 20`), yet `actual_mismatch == 0` so standalone
+            //    `only_switch(40)` preserves the clean TSD!
+            let tsd_overlap = b"CTGAAACCCAGTGTCTTCCTGA";
+            let tsd_sc5 = mk_sclip(tsd_overlap, true, 3);
+            let mut tsd_s3_bytes = b"GAAACTCC".to_vec();
+            tsd_s3_bytes.extend_from_slice(tsd_overlap);
+            let tsd_sc3 = mk_sclip(&tsd_s3_bytes, false, 3);
+            let (_, pre_mm) = super::find_35_match_inner(
+                &super::reverse(tsd_overlap),
+                &tsd_s3_bytes,
+                false,
+                false,
+            );
+            assert_eq!(
+                pre_mm, 0,
+                "find_35_match_inner must return pre-sentinel actual_mismatch == 0 even when exact_35_overlap == false"
+            );
+            let ins_tsd_only40 = run_lgins30(
+                "chr10",
+                colo_fa,
+                176,
+                tsd_sc5,
+                182,
+                tsd_sc3,
+                crate::config::CompatProfile::only_switch(40).unwrap(),
+            );
+            assert!(
+                !ins_tsd_only40.is_empty(),
+                "only_switch(40) must preserve clean 0-mismatch TSD (p3 - p5 = 6) without sentinel mismatch poisoning"
             );
         }
     }

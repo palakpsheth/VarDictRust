@@ -1320,6 +1320,16 @@ fn emit_v2_loh_fallback<'a>(
     )
 }
 
+/// Ports `SomaticPostProcessModule.java:221, 238` with symmetric homozygous-alt LOH check under `CompatProfile::somatic_loh_homozygous_alt`.
+#[inline]
+fn is_fallback_likely_loh(config: &Config, t_freq: f64, n_freq: f64) -> bool {
+    t_freq < config.lofreq
+        || (config.compat.somatic_loh_homozygous_alt
+            && t_freq > 1.0 - config.lofreq
+            && n_freq > 0.2
+            && n_freq < 0.8)
+}
+
 fn emit_v2_loh_fallback_with_ref<'a>(
     config: &Config,
     v1: &Vars,
@@ -1361,7 +1371,7 @@ fn emit_v2_loh_fallback_with_ref<'a>(
             if v1nt.ref_allele == v1nt.var_allele {
                 continue;
             }
-            let type_str = if v1nt.frequency < config.lofreq {
+            let type_str = if is_fallback_likely_loh(config, v1nt.frequency, v2var.frequency) {
                 LIKELY_LOH
             } else {
                 GERMLINE
@@ -1465,7 +1475,11 @@ fn emit_v2_loh_fallback_with_ref<'a>(
                     config,
                     ref_ctx,
                 ) {
-                    let type_str = if v1_matched.frequency < config.lofreq {
+                    let type_str = if is_fallback_likely_loh(
+                        config,
+                        v1_matched.frequency,
+                        v2var_out.frequency,
+                    ) {
                         LIKELY_LOH
                     } else {
                         GERMLINE
@@ -6833,5 +6847,164 @@ mod tests {
             "S-02: somatic same-position Switch 29 collisions must deduplicate"
         );
         assert_eq!(out_s02[0].variant1.pos_coverage, 12);
+    }
+
+    /// Real-data provenance:
+    /// `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/TumorA.StrongLOH.chr21.bam` |
+    /// `NormalA.StrongLOH.chr21.bam` (`hg1k.fa`, `-Q 10 -f 0.01 -r 2 -V 0.05`):
+    /// 1. `21:11057949 T>C` (Tumor `ST-E00106:445:H7JN5CCXY:1:1101:27011:8833`: `DP=1, VD=1, AF=1.0`,
+    ///    Normal `ST-E00110:414:H7GWGCCXY:8:1101:26656:9730` + `4909:5774` pair: `DP=3, VD=2, AF=0.6667`).
+    /// 2. `21:11074966 T>C` (Tumor `DP=2, VD=2, AF=1.0, QUAL=20 < 22.5`, Normal `DP=4, VD=2, AF=0.5, QUAL=30`).
+    #[test]
+    fn somatic_loh_homozygous_alt_classifies_homozygous_tumor_het_normal_fallback_as_likely_loh() {
+        let mut cfg_vj = test_config();
+        cfg_vj.compat = crate::config::COMPAT_VARDICTJAVA_1_8_3;
+        cfg_vj.min_reads = 2;
+        cfg_vj.base_qual = 22.5;
+        cfg_vj.lofreq = 0.25;
+
+        let mut cfg_off = cfg_vj.clone();
+        cfg_off.compat = crate::config::COMPAT_OFF;
+
+        let region = crate::regions::Region {
+            chr: "21".to_string(),
+            start: crate::types::Pos1(11_057_800),
+            end: crate::types::Pos1(11_075_100),
+            gene: "StrongLOH".to_string(),
+            amplicon: None,
+        };
+        let splice = rustc_hash::FxHashSet::default();
+
+        // Locus 1 (`21:11057949 T>C`): Tumor VD=1 < min_reads=2 (AF=1.0), Normal VD=2 >= 2 (AF=0.6667)
+        let mut bam1 = crate::javamap::JavaHashMap::new();
+        let mut v1_a = Vars::new();
+        let mut t1 = make_good_variant("C", "T", "C", 1.0);
+        t1.start_pos = 11_057_949;
+        t1.end_pos = 11_057_949;
+        t1.total_pos_cov = 1;
+        t1.pos_coverage = 1;
+        t1.fwd = 0;
+        t1.rev = 1;
+        t1.hicnt = 1;
+        t1.hicov = 1;
+        v1_a.variants.push(t1);
+        bam1.insert(11_057_949, v1_a);
+
+        let mut bam2 = crate::javamap::JavaHashMap::new();
+        let mut v2_a = Vars::new();
+        let mut n1 = make_good_variant("C", "T", "C", 0.6667);
+        n1.start_pos = 11_057_949;
+        n1.end_pos = 11_057_949;
+        n1.total_pos_cov = 3;
+        n1.pos_coverage = 2;
+        n1.ref_fwd_cov = 0;
+        n1.ref_rev_cov = 1;
+        n1.fwd = 1;
+        n1.rev = 1;
+        n1.hicnt = 2;
+        n1.hicov = 2;
+        v2_a.variants.push(n1);
+        bam2.insert(11_057_949, v2_a);
+
+        // Locus 2 (`21:11074966 T>C`): Tumor QUAL=20.0 < 22.5 (AF=1.0), Normal QUAL=30.0 (AF=0.5)
+        let mut v1_b = Vars::new();
+        let mut t2 = make_good_variant("C", "T", "C", 1.0);
+        t2.start_pos = 11_074_966;
+        t2.end_pos = 11_074_966;
+        t2.total_pos_cov = 2;
+        t2.pos_coverage = 2;
+        t2.mean_quality = 20.0;
+        v1_b.variants.push(t2);
+        bam1.insert(11_074_966, v1_b);
+
+        let mut v2_b = Vars::new();
+        let mut n2 = make_good_variant("C", "T", "C", 0.5);
+        n2.start_pos = 11_074_966;
+        n2.end_pos = 11_074_966;
+        n2.total_pos_cov = 4;
+        n2.pos_coverage = 2;
+        n2.ref_fwd_cov = 1;
+        n2.ref_rev_cov = 1;
+        v2_b.variants.push(n2);
+        bam2.insert(11_074_966, v2_b);
+
+        // Negative control: Homozygous-alt Tumor (AF=1.0) AND Homozygous-alt Normal (AF=0.90 >= 0.8) stays Germline!
+        let mut v1_c = Vars::new();
+        let mut t3 = make_good_variant("C", "T", "C", 1.0);
+        t3.start_pos = 11_075_000;
+        t3.end_pos = 11_075_000;
+        t3.total_pos_cov = 1;
+        t3.pos_coverage = 1;
+        t3.hicnt = 1;
+        v1_c.variants.push(t3);
+        bam1.insert(11_075_000, v1_c);
+
+        let mut v2_c = Vars::new();
+        let mut n3 = make_good_variant("C", "T", "C", 0.90);
+        n3.start_pos = 11_075_000;
+        n3.end_pos = 11_075_000;
+        n3.total_pos_cov = 10;
+        n3.pos_coverage = 9;
+        n3.ref_fwd_cov = 1;
+        v2_c.variants.push(n3);
+        bam2.insert(11_075_000, v2_c);
+
+        // Reconciled split-description branch (`:1468`): Tumor `C&A` vs Normal `C` normalizing to `21:11075050 T>C`
+        let mut v1_d = Vars::new();
+        let mut t4 = make_good_variant("C&A", "TA", "CA", 1.0);
+        t4.start_pos = 11_075_050;
+        t4.end_pos = 11_075_051;
+        t4.total_pos_cov = 1;
+        t4.pos_coverage = 1;
+        t4.hicnt = 1;
+        t4.var_type = "MNV".to_string();
+        v1_d.variants.push(t4);
+        bam1.insert(11_075_050, v1_d);
+
+        let mut v2_d = Vars::new();
+        let mut n4 = make_good_variant("C", "T", "C", 0.5);
+        n4.start_pos = 11_075_050;
+        n4.end_pos = 11_075_050;
+        n4.total_pos_cov = 4;
+        n4.pos_coverage = 2;
+        n4.ref_fwd_cov = 2;
+        v2_d.variants.push(n4);
+        bam2.insert(11_075_050, v2_d);
+
+        let mut cfg_loo38 = cfg_vj.clone();
+        cfg_loo38.compat = crate::config::CompatProfile::without_switch(38).unwrap();
+
+        let res_vj = somatic_post_process_at(&cfg_vj, &region, &bam1, &bam2, &splice, None, 150);
+        let res_loo38 =
+            somatic_post_process_at(&cfg_loo38, &region, &bam1, &bam2, &splice, None, 150);
+        let res_off = somatic_post_process_at(&cfg_off, &region, &bam1, &bam2, &splice, None, 150);
+        assert_eq!(res_vj.len(), 4);
+        assert_eq!(res_loo38.len(), 4);
+        assert_eq!(res_off.len(), 4);
+
+        for (pos, want_vj, want_loo38, want_off) in [
+            (11_057_949, "Germline", "Germline", "LikelyLOH"),
+            (11_074_966, "Germline", "Germline", "LikelyLOH"),
+            (11_075_000, "Germline", "Germline", "Germline"),
+            (11_075_050, "StrongLOH", "Germline", "LikelyLOH"),
+        ] {
+            let got_vj = res_vj
+                .iter()
+                .find(|r| r.variant2.as_ref().is_some_and(|v| v.start_pos == pos))
+                .expect("vj row");
+            assert_eq!(got_vj.status, want_vj, "pos {pos} vj status");
+
+            let got_loo38 = res_loo38
+                .iter()
+                .find(|r| r.variant2.as_ref().is_some_and(|v| v.start_pos == pos))
+                .expect("loo38 row");
+            assert_eq!(got_loo38.status, want_loo38, "pos {pos} loo38 status");
+
+            let got_off = res_off
+                .iter()
+                .find(|r| r.variant2.as_ref().is_some_and(|v| v.start_pos == pos))
+                .expect("off row");
+            assert_eq!(got_off.status, want_off, "pos {pos} off status");
+        }
     }
 }
