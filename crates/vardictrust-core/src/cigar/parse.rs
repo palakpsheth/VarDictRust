@@ -3984,31 +3984,46 @@ impl<'a> CigarParser<'a> {
         }
         ctx.up_len = up_len as u8;
 
-        let pos_map = self.mnp_obs.entry(pos).or_default();
-        let site_map = if let Some(existing) = pos_map.get_mut(key_str) {
-            existing
-        } else {
-            pos_map.entry(key_str.to_owned()).or_default()
+        let fallback = crate::variations::MnpContextKey {
+            unwalked_cov_gap: quant_gap,
+            ..Default::default()
         };
-        if let Some(cnt) = site_map.get_mut(&ctx) {
-            *cnt = cnt.saturating_add(1);
-        } else if site_map.len() >= crate::variations::MAX_MNP_CTX_BUCKETS_PER_SITE
-            || self.mnp_obs_total_buckets >= crate::variations::MAX_MNP_OBS_TOTAL_BUCKETS
+        if let Some(site_map) = self
+            .mnp_obs
+            .get_mut(&pos)
+            .and_then(|pos_map| pos_map.get_mut(key_str))
         {
-            let fallback = crate::variations::MnpContextKey {
-                unwalked_cov_gap: quant_gap,
-                ..Default::default()
-            };
-            if let Some(cnt) = site_map.get_mut(&fallback) {
+            if let Some(cnt) = site_map.get_mut(&ctx) {
                 *cnt = cnt.saturating_add(1);
-            } else {
+                return;
+            }
+            let site_full_cap = crate::variations::MAX_MNP_CTX_BUCKETS_PER_SITE
+                - crate::variations::MNP_SITE_FALLBACK_RESERVE;
+            if site_map.len() < site_full_cap
+                && self.mnp_obs_total_buckets < crate::variations::MAX_MNP_OBS_TOTAL_BUCKETS
+            {
+                site_map.insert(ctx, 1);
+                self.mnp_obs_total_buckets = self.mnp_obs_total_buckets.saturating_add(1);
+            } else if let Some(cnt) = site_map.get_mut(&fallback) {
+                *cnt = cnt.saturating_add(1);
+            } else if site_map.len() < crate::variations::MAX_MNP_CTX_BUCKETS_PER_SITE
+                && self.mnp_obs_total_buckets < crate::variations::MAX_MNP_OBS_TOTAL_BUCKETS
+            {
                 site_map.insert(fallback, 1);
                 self.mnp_obs_total_buckets = self.mnp_obs_total_buckets.saturating_add(1);
             }
-        } else {
-            site_map.insert(ctx, 1);
-            self.mnp_obs_total_buckets = self.mnp_obs_total_buckets.saturating_add(1);
+            return;
         }
+        if self.mnp_obs_total_buckets >= crate::variations::MAX_MNP_OBS_TOTAL_BUCKETS {
+            return;
+        }
+        let mut site_map = crate::variations::MnpObsSiteMap::default();
+        site_map.insert(ctx, 1);
+        self.mnp_obs
+            .entry(pos)
+            .or_default()
+            .insert(key_str.to_owned(), site_map);
+        self.mnp_obs_total_buckets = self.mnp_obs_total_buckets.saturating_add(1);
     }
 
     fn find_offset(

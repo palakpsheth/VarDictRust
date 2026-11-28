@@ -27,6 +27,12 @@ const _: () = assert!(MNP_CTX_WINDOW <= 16 && MNP_CTX_WINDOW.is_power_of_two());
 /// overflow contexts into a gap-only fallback key (`O(1)` per-site memory under hostile fuzzing).
 pub const MAX_MNP_CTX_BUCKETS_PER_SITE: usize = 256;
 
+/// Number of per-site bucket slots reserved for [`quantize_mnp_cov_gap`] fallback keys (`0..=31`
+/// linear + `2^5..=2^31` powers of two = `59` distinct values) so fallback insertions stay strictly
+/// within [`MAX_MNP_CTX_BUCKETS_PER_SITE`].
+pub const MNP_SITE_FALLBACK_RESERVE: usize = 59;
+const _: () = assert!(MNP_SITE_FALLBACK_RESERVE < MAX_MNP_CTX_BUCKETS_PER_SITE);
+
 /// Parser-wide ceiling on distinct [`MnpContextKey`] map entries across all positions in a tile.
 pub const MAX_MNP_OBS_TOTAL_BUCKETS: usize = 262_144;
 

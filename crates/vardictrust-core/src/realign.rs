@@ -12734,6 +12734,77 @@ mod tests {
                 "all multi-offset cis prefix partials at 151 must be pruned, got keys: {:?}",
                 map_151.keys().collect::<Vec<_>>()
             );
+
+            // 4. Hard per-site (`MAX_MNP_CTX_BUCKETS_PER_SITE = 256` with 59 reserved fallback slots)
+            //    and parser-wide (`MAX_MNP_OBS_TOTAL_BUCKETS = 262_144`) cap enforcement before
+            //    allocating new position/allele maps, leaving global-cap overflow to `residual_right`:
+            let mut parser_cap =
+                CigarParser::new(&ref_colo, &reg_colo, &cfg_colo, false, 0, 0, 150);
+            parser_cap.mnp_obs_total_buckets = crate::variations::MAX_MNP_OBS_TOTAL_BUCKETS;
+            let cap_rec = SamRecord {
+                name: colo_reads[4].0.as_bytes().to_vec(),
+                flags: colo_reads[4].1,
+                reference_name: Some("chr20".to_string()),
+                alignment_start: Some(crate::types::Pos1(colo_reads[4].2)),
+                alignment_end: Some(crate::types::Pos1(colo_reads[4].2 + colo_reads[4].3 - 1)),
+                mapping_quality: Some(60),
+                cigar: vec![(colo_reads[4].3, CigarKind::Match)],
+                sequence: colo_reads[4].5.to_vec(),
+                quality_scores: colo_reads[4].6.to_vec(),
+                nm: Some(colo_reads[4].4),
+                ..SamRecord::default()
+            };
+            parser_cap
+                .parse_cigar(&cap_rec)
+                .expect("parse Colo829 read at global MNP cap");
+            assert_eq!(
+                parser_cap.mnp_obs_total_buckets,
+                crate::variations::MAX_MNP_OBS_TOTAL_BUCKETS,
+                "parser-wide cap must never be exceeded"
+            );
+            assert!(
+                parser_cap.mnp_obs.is_empty(),
+                "parser-wide cap must block allocating new position/allele maps"
+            );
+            let mut parser_site_cap =
+                CigarParser::new(&ref_colo, &reg_colo, &cfg_colo, false, 0, 0, 150);
+            {
+                let mut pre_site = crate::variations::MnpObsSiteMap::default();
+                for idx in 0..crate::variations::MAX_MNP_CTX_BUCKETS_PER_SITE {
+                    let mut k = crate::variations::MnpContextKey {
+                        up_len: 16,
+                        up_hq_mask: idx as u16,
+                        ..Default::default()
+                    };
+                    k.up_seq[0] = b'A';
+                    pre_site.insert(k, 1);
+                }
+                parser_site_cap.mnp_obs_total_buckets = pre_site.len();
+                parser_site_cap
+                    .mnp_obs
+                    .entry(154)
+                    .or_default()
+                    .insert("G".to_string(), pre_site);
+            }
+            parser_site_cap
+                .parse_cigar(&cap_rec)
+                .expect("parse verbatim Colo829 read at site MNP cap");
+            let site_154_len = parser_site_cap.mnp_obs[&154]["G"].len();
+            assert_eq!(
+                site_154_len,
+                crate::variations::MAX_MNP_CTX_BUCKETS_PER_SITE,
+                "per-site bucket count {site_154_len} must never exceed MAX_MNP_CTX_BUCKETS_PER_SITE"
+            );
+            let total_tracked_buckets: usize = parser_site_cap
+                .mnp_obs
+                .values()
+                .flat_map(|pm| pm.values())
+                .map(|sm| sm.len())
+                .sum();
+            assert_eq!(
+                parser_site_cap.mnp_obs_total_buckets, total_tracked_buckets,
+                "mnp_obs_total_buckets must equal exact sum of site_map lengths without counting dropped site-cap overflow at 154"
+            );
         }
     }
 }
