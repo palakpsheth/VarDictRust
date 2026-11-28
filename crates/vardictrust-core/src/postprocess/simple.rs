@@ -877,6 +877,10 @@ mod tests {
                 crispr,
                 sv,
                 null_record,
+                f1r2,
+                f2r1,
+                ref_f1r2,
+                ref_f2r1,
             } = a;
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
@@ -917,6 +921,10 @@ mod tests {
             assert_eq!(crispr, &b.crispr);
             assert_eq!(sv, &b.sv);
             assert_eq!(null_record, &b.null_record);
+            assert_eq!(f1r2, &b.f1r2);
+            assert_eq!(f2r1, &b.f2r1);
+            assert_eq!(ref_f1r2, &b.ref_f1r2);
+            assert_eq!(ref_f2r1, &b.ref_f2r1);
         }
 
         let mut parity_map = crate::javamap::JavaHashMap::new();

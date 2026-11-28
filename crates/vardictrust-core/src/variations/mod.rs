@@ -71,6 +71,17 @@ pub type MnpObsTable = rustc_hash::FxHashMap<i32, rustc_hash::FxHashMap<String, 
 
 pub mod util;
 
+/// Read-pair or duplex-consensus strand orientation for `--orientation-bias` (`F1R2`/`F2R1`) accounting.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadOrientation {
+    #[default]
+    Unpaired = 0,
+    F1R2 = 1,
+    F2R1 = 2,
+    DuplexBalanced = 3,
+}
+
 /// Intermediate variant accumulator — stores running sums (NOT means) of
 /// position, quality, and mapping quality. The sums are divided by count
 /// later (in ToVarsBuilder) to produce means.
@@ -115,6 +126,12 @@ pub struct Variation {
     pub tile_planted: bool,
     /// Count of overlapping FR reverse-mate observations under -u agreeing with this allele.
     pub overlap_agreed_pairs: u32,
+    /// Count of `F1R2` (forward R1 / reverse R2) read-pair observations supporting this allele.
+    pub f1r2: u32,
+    /// Count of `F2R1` (reverse R1 / forward R2) read-pair observations supporting this allele.
+    pub f2r1: u32,
+    /// Count of double-strand-confirmed duplex consensus (`aD >= 1 && bD >= 1`) observations.
+    pub duplex_cnt: u32,
 }
 
 impl Variation {
@@ -138,6 +155,9 @@ impl Variation {
             pre_anchored_dup: false,
             tile_planted: false,
             overlap_agreed_pairs: 0,
+            f1r2: 0,
+            f2r1: 0,
+            duplex_cnt: 0,
         }
     }
 
@@ -242,9 +262,9 @@ impl Variation {
 
     /// Reset accumulated count (`cnt = 0`), and when `clear_aux` is true
     /// (`CompatProfile::reconcile_strand_and_hq_sums`, `AstraZeneca-NGS/VarDictJava#316`,
-    /// `clintval/vartovcf#120`, `clintval/vartovcf#142`), also clear all 10 auxiliary
-    /// strand/quality/sum accumulators (`fwd`, `rev`, `hicnt`, `locnt`, `extracnt`,
-    /// `pmean`, `qmean`, `mqmean`, `nm`, `overlap_agreed_pairs`).
+    /// `clintval/vartovcf#120`, `clintval/vartovcf#142`), also clear all 13 auxiliary
+    /// strand/quality/sum/orientation accumulators (`fwd`, `rev`, `hicnt`, `locnt`, `extracnt`,
+    /// `pmean`, `qmean`, `mqmean`, `nm`, `overlap_agreed_pairs`, `f1r2`, `f2r1`, `duplex_cnt`).
     #[inline]
     pub fn reset_counts_compat(&mut self, clear_aux: bool) {
         self.cnt = 0;
@@ -259,6 +279,9 @@ impl Variation {
             self.mqmean = 0.0;
             self.nm = 0.0;
             self.overlap_agreed_pairs = 0;
+            self.f1r2 = 0;
+            self.f2r1 = 0;
+            self.duplex_cnt = 0;
         }
     }
 }
@@ -487,6 +510,14 @@ pub struct Variant {
     /// flank seqs "" (OutputVariant.java:22-23) — instead of the normal
     /// null→"0" / empty→"0" mapping (SimpleOutputVariant.java:64, :81-82).
     pub null_record: bool,
+    /// Variant `F1R2` read-pair count (`FORMAT/F1R2` alt component).
+    pub f1r2: i32,
+    /// Variant `F2R1` read-pair count (`FORMAT/F2R1` alt component).
+    pub f2r1: i32,
+    /// Reference `F1R2` read-pair count (`FORMAT/F1R2` ref component).
+    pub ref_f1r2: i32,
+    /// Reference `F2R1` read-pair count (`FORMAT/F2R1` ref component).
+    pub ref_f2r1: i32,
 }
 
 impl Variant {
@@ -531,6 +562,10 @@ impl Variant {
             crispr: 0,
             sv: String::new(),
             null_record: false,
+            f1r2: 0,
+            f2r1: 0,
+            ref_f1r2: 0,
+            ref_f2r1: 0,
         }
     }
 
@@ -574,6 +609,10 @@ impl Variant {
             crispr: 0,
             sv: String::new(),
             null_record: false,
+            f1r2: 0,
+            f2r1: 0,
+            ref_f1r2: 0,
+            ref_f2r1: 0,
         }
     }
 
@@ -637,6 +676,8 @@ impl Variant {
             self.pos_coverage = 0;
             self.fwd = 0;
             self.rev = 0;
+            self.f1r2 = 0;
+            self.f2r1 = 0;
             self.frequency = 0.0;
             self.hi_freq = 0.0;
             true
@@ -2458,6 +2499,9 @@ mod tests {
             pre_anchored_dup: true,
             tile_planted: true,
             overlap_agreed_pairs: 6,
+            f1r2: 4,
+            f2r1: 3,
+            duplex_cnt: 2,
         };
 
         let mut vj_var = populated.clone();
@@ -2473,6 +2517,7 @@ mod tests {
         assert_eq!(vj_var.mqmean, 540.0);
         assert_eq!(vj_var.nm, 4.0);
         assert_eq!(vj_var.overlap_agreed_pairs, 6);
+        assert_eq!((vj_var.f1r2, vj_var.f2r1, vj_var.duplex_cnt), (4, 3, 2));
         assert!(vj_var.pstd);
         assert!(vj_var.qstd);
         assert_eq!(vj_var.pp, 18);
@@ -2492,6 +2537,10 @@ mod tests {
         assert_eq!(compat_var.mqmean, 0.0);
         assert_eq!(compat_var.nm, 0.0);
         assert_eq!(compat_var.overlap_agreed_pairs, 0);
+        assert_eq!(
+            (compat_var.f1r2, compat_var.f2r1, compat_var.duplex_cnt),
+            (0, 0, 0)
+        );
         assert!(compat_var.pstd);
         assert!(compat_var.qstd);
         assert_eq!(compat_var.pp, 18);
@@ -3205,5 +3254,56 @@ mod debug_tests {
         v_refresh.var_type = "Complex".to_string();
         v_refresh.normalize_postprocess(None, true, true, false);
         assert_eq!(v_refresh.var_type, "Deletion");
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* capture) `fgumi 0.9.0` duplex
+    ///   consensus locus `chr17:7669304 A>T` (`aD >= 1 && bD >= 1` -> `ReadOrientation::DuplexBalanced`
+    ///   accumulating `Variation::duplex_cnt`) and FDA `SEQC2` `FFX_IL_T_24h_1` FFPE `C>T`
+    ///   orientation-skewed read pairs (`ReadOrientation::F1R2` / `ReadOrientation::F2R1`).
+    #[test]
+    fn v120_read_orientation_and_variation_variant_orientation_fields_contract() {
+        assert_eq!(ReadOrientation::default(), ReadOrientation::Unpaired);
+        assert_eq!(std::mem::size_of::<ReadOrientation>(), 1);
+        assert_eq!(ReadOrientation::Unpaired as u8, 0);
+        assert_eq!(ReadOrientation::F1R2 as u8, 1);
+        assert_eq!(ReadOrientation::F2R1 as u8, 2);
+        assert_eq!(ReadOrientation::DuplexBalanced as u8, 3);
+
+        let var_new = Variation::new();
+        assert_eq!((var_new.f1r2, var_new.f2r1, var_new.duplex_cnt), (0, 0, 0));
+        let var_def = Variation::default();
+        assert_eq!((var_def.f1r2, var_def.f2r1, var_def.duplex_cnt), (0, 0, 0));
+
+        let v_new = Variant::new();
+        assert_eq!(
+            (v_new.f1r2, v_new.f2r1, v_new.ref_f1r2, v_new.ref_f2r1),
+            (0, 0, 0, 0)
+        );
+        let v_def = Variant::default();
+        assert_eq!(
+            (v_def.f1r2, v_def.f2r1, v_def.ref_f1r2, v_def.ref_f2r1),
+            (0, 0, 0, 0)
+        );
+        let v_int = Variant::empty_internal();
+        assert_eq!(
+            (v_int.f1r2, v_int.f2r1, v_int.ref_f1r2, v_int.ref_f2r1),
+            (0, 0, 0, 0)
+        );
+
+        let mut noisy = Variant::new();
+        noisy.pos_coverage = 2;
+        noisy.total_pos_cov = 52;
+        noisy.fwd = 2;
+        noisy.f1r2 = 2;
+        noisy.f2r1 = 0;
+        noisy.ref_f1r2 = 25;
+        noisy.ref_f2r1 = 25;
+        noisy.mean_quality = 4.0;
+        noisy.frequency = 0.0385;
+        assert!(noisy.is_noise(22.5, 0.05));
+        assert_eq!(noisy.pos_coverage, 0);
+        assert_eq!((noisy.f1r2, noisy.f2r1), (0, 0));
+        assert_eq!((noisy.ref_f1r2, noisy.ref_f2r1), (25, 25));
     }
 }

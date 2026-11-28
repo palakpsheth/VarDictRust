@@ -85,12 +85,14 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
     let _ = CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT);
     let _ = CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT);
 
-    // Exercise `--preset {wgs,wes,amplicon,ctdna}` defaults + explicit `-r` / `-q` floor relaxation.
+    // Exercise `--preset {wgs,wes,amplicon,ctdna,hifi,ont}` defaults + explicit `-r` / `-q` floor relaxation.
     let presets = [
         WorkflowPreset::Wgs,
         WorkflowPreset::Wes,
         WorkflowPreset::Amplicon,
         WorkflowPreset::Ctdna,
+        WorkflowPreset::Hifi,
+        WorkflowPreset::Ont,
     ];
     let preset = presets[usize::from(data[0]) % presets.len()];
     let mut preset_cfg = Config::from_preset(preset);
@@ -129,12 +131,13 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
             ("wes", Some(WorkflowPreset::Wes)),
             ("amplicon", Some(WorkflowPreset::Amplicon)),
             ("ctdna", Some(WorkflowPreset::Ctdna)),
-            ("hifi", None),
-            ("ont", None),
+            ("hifi", Some(WorkflowPreset::Hifi)),
+            ("ont", Some(WorkflowPreset::Ont)),
+            ("invalid_preset", None),
         ] {
             match (parse_workflow_preset(tok), expected) {
                 (Ok(got), Some(exp)) => assert_eq!(got, exp),
-                (Err(VardictError::Unsupported(_)), None) => {}
+                (Err(VardictError::Parse(_)), None) => {}
                 other => panic!("unexpected parse_workflow_preset({tok:?}): {other:?}"),
             }
         }

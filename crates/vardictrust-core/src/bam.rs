@@ -24,6 +24,9 @@ pub struct SamRecord {
     pub sa: Option<String>,
     pub mc: Option<String>,
     pub mq: Option<u8>,
+    pub consensus_depth: Option<std::num::NonZeroU32>,
+    pub duplex_both_strands: bool,
+    pub consensus_mol_id: Option<u64>,
 }
 
 /// Ports HTSJDK `SequenceUtil.bamReadBaseLookup` (127-byte lookup table initialized with `'N'`
@@ -265,6 +268,9 @@ impl SamRecord {
             s.clear();
         }
         self.mq = None;
+        self.consensus_depth = None;
+        self.duplex_both_strands = false;
+        self.consensus_mol_id = None;
     }
 
     /// Refill `self` from `src`, reusing `Vec` and `String` capacities in place
@@ -298,6 +304,9 @@ impl SamRecord {
             sa,
             mc,
             mq,
+            consensus_depth,
+            duplex_both_strands,
+            consensus_mol_id,
         } = src;
         self.name.clear();
         self.name.extend_from_slice(name);
@@ -319,6 +328,9 @@ impl SamRecord {
         clone_opt_string(&mut self.sa, sa);
         clone_opt_string(&mut self.mc, mc);
         self.mq = *mq;
+        self.consensus_depth = *consensus_depth;
+        self.duplex_both_strands = *duplex_both_strands;
+        self.consensus_mol_id = *consensus_mol_id;
         debug_assert_eq!(self, src);
     }
 
@@ -5277,6 +5289,9 @@ fn cram_record_to_cached(
         sa,
         mc,
         mq,
+        consensus_depth: None,
+        duplex_both_strands: false,
+        consensus_mol_id: None,
     };
 
     #[cfg(test)]
@@ -7635,6 +7650,9 @@ mod tests {
                     sa: None,
                     mc: None,
                     mq: None,
+                    consensus_depth: None,
+                    duplex_both_strands: false,
+                    consensus_mol_id: None,
                 }
             }
             // Deliberately unsorted starts with repeats (dup accounting) and
@@ -7751,6 +7769,9 @@ mod tests {
                 sa: Some("STALE".to_string()),
                 mc: Some("STALE".to_string()),
                 mq: Some(99),
+                consensus_depth: std::num::NonZeroU32::new(99),
+                duplex_both_strands: true,
+                consensus_mol_id: Some(0xdead_beef_cafe_babe),
             };
             let mut refilled = Vec::new();
             while feed.next_into(&mut reused).unwrap() {
@@ -8412,6 +8433,9 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            consensus_depth: None,
+            duplex_both_strands: false,
+            consensus_mol_id: None,
         };
         assert!(!preprocessor.preprocess_record(&bad_record, &config));
     }
@@ -8437,6 +8461,9 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            consensus_depth: None,
+            duplex_both_strands: false,
+            consensus_mol_id: None,
         };
         assert!(!preprocessor.preprocess_record(&bad_record, &config));
     }

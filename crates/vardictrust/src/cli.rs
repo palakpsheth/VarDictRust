@@ -2140,6 +2140,7 @@ impl Cli {
             compat: compat_target.profile(),
             preset: resolved_preset,
             vcf_all_alleles: self.vcf_all_alleles || base.vcf_all_alleles,
+            orientation_bias: base.orientation_bias,
         };
         cfg.apply_pileup_overrides();
         cfg.validate_vcf_thresholds()?;

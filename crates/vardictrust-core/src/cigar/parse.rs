@@ -5521,6 +5521,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser.parse_cigar(&rec).unwrap();
         let hv = parser
@@ -5569,6 +5570,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         let record_indel_pass = SamRecord {
@@ -5588,6 +5590,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         assert!(parser.parse_cigar(&record_pass).is_ok());
@@ -5630,6 +5633,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -5683,6 +5687,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -5762,6 +5767,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -5824,6 +5830,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -5886,6 +5893,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -5937,6 +5945,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -5967,6 +5976,7 @@ mod tests {
             sa,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         }
     }
 
@@ -6097,6 +6107,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -6141,6 +6152,7 @@ mod tests {
             sa: None,
             mc,
             mq,
+            ..SamRecord::default()
         };
 
         // Own MAPQ 13 but no MQ tag: Java collects the pair.
@@ -6220,6 +6232,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -6290,6 +6303,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
 
         parser.parse_cigar(&record).unwrap();
@@ -6358,6 +6372,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser_accept.parse_cigar(&read_accept).unwrap();
         assert_eq!(
@@ -6388,6 +6403,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser_reject.parse_cigar(&read_reject).unwrap();
         assert!(
@@ -6467,6 +6483,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser_eqx.parse_cigar(&read_eqx).unwrap();
         assert!(
@@ -6575,6 +6592,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser.parse_cigar(&record).unwrap();
         // Because CigarModifier matched the 2S ("GC") against 1050..=1051 in `region_sequences[1]`,
@@ -6651,6 +6669,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser_spliced.parse_cigar(&spliced_record).unwrap();
         assert_eq!(
@@ -6715,6 +6734,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser.parse_cigar(&rec_empty_qual).unwrap();
 
@@ -6742,6 +6762,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser.parse_cigar(&rec_trunc_qual).unwrap();
         assert_eq!(qual_phred(&[10u8], 0), 0.0);
@@ -6968,6 +6989,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser.parse_cigar(&rec).unwrap();
         assert!(
@@ -7380,6 +7402,7 @@ mod tests {
                 sa: None,
                 mc: None,
                 mq: None,
+                ..SamRecord::default()
             };
             parser.parse_cigar(&ins_rec).unwrap();
             let ins_var = parser
@@ -7421,6 +7444,7 @@ mod tests {
                 sa: None,
                 mc: None,
                 mq: None,
+                ..SamRecord::default()
             };
             parser.parse_cigar(&del_rec).unwrap();
             let del_var = parser
@@ -7489,6 +7513,7 @@ mod tests {
             sa: None,
             mc: None,
             mq: None,
+            ..SamRecord::default()
         };
         parser.parse_cigar(&rec).unwrap();
     }

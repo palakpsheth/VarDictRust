@@ -51,7 +51,7 @@ pub enum CompatTarget {
     /// Exact VarDictJava v1.8.3 (`0886261`) + `var2vcf_*.pl` (`009e017`) output parity (`--compat=vardictjava`).
     #[default]
     VardictJava183,
-    /// Compatibility off (`--compat=off`): enables all 41 [`CompatProfile`] accuracy, scale, SV, amplicon, VCF schema, and `--eqx` fixes and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): enables all 42 [`CompatProfile`] accuracy, scale, SV, amplicon, VCF schema, `--eqx`, and consensus-BAM/CRAM fixes and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -75,7 +75,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (41 independent correctness, scale, SV, amplicon, VCF schema, and `--eqx` flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (42 independent correctness, scale, SV, amplicon, VCF schema, `--eqx`, and consensus-BAM/CRAM flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -162,9 +162,11 @@ pub struct CompatProfile {
     pub mnp_exact_right_fold: bool,
     /// VariationRealigner.java:1872-1960 / AstraZeneca-NGS/VarDictJava#363 / Issue #160 Item 10B: Require >= 6 bp flanking reference overhang or clean proximal TSD/blunt overlap in realignlgins30 so unspanned chimeric/adapter soft-clip dovetails are rejected while preserving spanned and realignlgins <DUP>/amplicon calls.
     pub strict_unspanned_lgins_stitch: bool,
+    /// Issue #96 (`fgumi` / `fgbio` consensus BAM/CRAM interop): Neutralize consensus-masked query `'N'`/`'n'` `NM` inflation on `cD >= 1` records, preserve distinct `MI` molecular consensus records under `-t` (`dedup`), and balance double-strand-confirmed duplex (`aD >= 1 && bD >= 1`) observations across `F1R2`/`F2R1`.
+    pub consensus_bam_compat: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 41 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 42 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -208,9 +210,10 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     somatic_loh_homozygous_alt: false,
     mnp_exact_right_fold: false,
     strict_unspanned_lgins_stitch: false,
+    consensus_bam_compat: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 41 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`), paired somatic amplicon, VCF schema, and `--eqx` fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 42 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`), paired somatic amplicon, VCF schema, `--eqx`, and consensus-BAM/CRAM fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -254,6 +257,7 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     somatic_loh_homozygous_alt: true,
     mnp_exact_right_fold: true,
     strict_unspanned_lgins_stitch: true,
+    consensus_bam_compat: true,
 };
 
 impl Default for CompatProfile {
@@ -263,8 +267,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=41`).
-pub const COMPAT_SWITCH_COUNT: usize = 41;
+/// Canonical count of [`CompatProfile`] switches (`1..=42`).
+pub const COMPAT_SWITCH_COUNT: usize = 42;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -277,7 +281,7 @@ pub struct CompatSwitchSpec {
 }
 
 impl CompatProfile {
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=41` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=42` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -326,6 +330,7 @@ impl CompatProfile {
             somatic_loh_homozygous_alt: _,
             mnp_exact_right_fold: _,
             strict_unspanned_lgins_stitch: _,
+            consensus_bam_compat: _,
         } = COMPAT_OFF;
 
         [
@@ -575,6 +580,12 @@ impl CompatProfile {
                 get: |p| p.strict_unspanned_lgins_stitch,
                 set: |p, v| p.strict_unspanned_lgins_stitch = v,
             },
+            CompatSwitchSpec {
+                index: 41,
+                name: "consensus_bam_compat",
+                get: |p| p.consensus_bam_compat,
+                set: |p, v| p.consensus_bam_compat = v,
+            },
         ]
     }
 
@@ -597,7 +608,7 @@ impl CompatProfile {
         Some(p)
     }
 
-    /// Construct a [`CompatProfile`] from a 41-bit bitmask (`bit i` controls switch `i`).
+    /// Construct a [`CompatProfile`] from a 42-bit bitmask (`bit i` controls switch `i`).
     pub fn from_mask(mask: u64) -> Self {
         let active_mask = mask & ((1u64 << COMPAT_SWITCH_COUNT) - 1);
         let mut p = COMPAT_VARDICTJAVA_1_8_3;
@@ -636,7 +647,13 @@ pub fn parse_compat_target(raw: &str) -> Result<CompatTarget, crate::types::Vard
     }
 }
 
-/// Clinical short-read workflow preset selector (`--preset <PRESET>`, Issue #94).
+/// Default region tile halo (`500 bp`, `M-DOCUMENTED-MAGIC`) for short-read and default calling.
+pub const SHORT_READ_TILE_HALO_BP: u32 = 500;
+
+/// Region tile halo (`25,000 bp`, `M-DOCUMENTED-MAGIC`) for long-read presets (`--preset hifi|ont`).
+pub const LONG_READ_TILE_HALO_BP: u32 = 25_000;
+
+/// Clinical short-read and long-read workflow preset selector (`--preset <PRESET>`, Issues #94, #96).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkflowPreset {
@@ -648,32 +665,54 @@ pub enum WorkflowPreset {
     Amplicon,
     /// 1,000x-50,000x liquid biopsy / cfDNA hybrid capture & UMI consensus (`--preset ctdna`).
     Ctdna,
+    /// PacBio HiFi Revio / Sequel IIe CCS long-read sequencing (`--preset hifi`).
+    Hifi,
+    /// Oxford Nanopore Simplex / Duplex R10.4.1 Dorado long-read sequencing (`--preset ont`).
+    Ont,
 }
 
-impl std::fmt::Display for WorkflowPreset {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl WorkflowPreset {
+    /// Canonical lowercase CLI token for this preset.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Wgs => f.write_str("wgs"),
-            Self::Wes => f.write_str("wes"),
-            Self::Amplicon => f.write_str("amplicon"),
-            Self::Ctdna => f.write_str("ctdna"),
+            Self::Wgs => "wgs",
+            Self::Wes => "wes",
+            Self::Amplicon => "amplicon",
+            Self::Ctdna => "ctdna",
+            Self::Hifi => "hifi",
+            Self::Ont => "ont",
         }
     }
 }
 
-/// Parse a `--preset <PRESET>` string into [`WorkflowPreset`] (`AR-11`).
+impl std::fmt::Display for WorkflowPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WorkflowPreset {
+    type Err = crate::types::VardictError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_workflow_preset(s)
+    }
+}
+
+/// Parse a `--preset <PRESET>` string into [`WorkflowPreset`] (`AR-11`, `Issue #96`).
 ///
 /// # Errors
 ///
-/// - Returns [`crate::types::VardictError::Unsupported`] for deferred long-read presets (`hifi`, `ont`).
 /// - Returns [`crate::types::VardictError::Parse`] if `raw` contains ASCII control characters
-///   (`< 0x20` or `0x7F`) or is not one of `wgs`, `wes`, `amplicon`, or `ctdna`.
+///   (`< 0x20` or `0x7F`) or is not one of `wgs`, `wes`, `amplicon`, `ctdna`, `hifi`, or `ont`.
 pub fn parse_workflow_preset(raw: &str) -> Result<WorkflowPreset, crate::types::VardictError> {
     let invalid_preset_err = |input: &str| {
         let sanitized =
             crate::util::SanitizedBytes(input.as_bytes().get(..64).unwrap_or(input.as_bytes()));
         crate::types::VardictError::Parse(format!(
-            "Invalid --preset '{sanitized}': expected 'wgs', 'wes', 'amplicon', or 'ctdna'"
+            "Invalid --preset '{sanitized}': expected 'wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'"
         ))
     };
     if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -688,12 +727,10 @@ pub fn parse_workflow_preset(raw: &str) -> Result<WorkflowPreset, crate::types::
         Ok(WorkflowPreset::Amplicon)
     } else if trimmed.eq_ignore_ascii_case("ctdna") {
         Ok(WorkflowPreset::Ctdna)
-    } else if trimmed.eq_ignore_ascii_case("hifi") || trimmed.eq_ignore_ascii_case("ont") {
-        let sanitized =
-            crate::util::SanitizedBytes(trimmed.as_bytes().get(..64).unwrap_or(trimmed.as_bytes()));
-        Err(crate::types::VardictError::Unsupported(format!(
-            "--preset {sanitized} not implemented in VarDictRust v1.x (supported: wgs, wes, amplicon, ctdna; PacBio HiFi and ONT long-read presets are tracked in Issue #96)"
-        )))
+    } else if trimmed.eq_ignore_ascii_case("hifi") {
+        Ok(WorkflowPreset::Hifi)
+    } else if trimmed.eq_ignore_ascii_case("ont") {
+        Ok(WorkflowPreset::Ont)
     } else {
         Err(invalid_preset_err(raw))
     }
@@ -893,10 +930,12 @@ pub struct Config {
     pub vcf_cluster_dist: Option<VcfThreshold<i32>>,
     /// Compatibility profile (`--compat=vardictjava|off`; default: [`COMPAT_VARDICTJAVA_1_8_3`]).
     pub compat: CompatProfile,
-    /// Optional clinical workflow preset (`--preset wgs|wes|amplicon|ctdna`).
+    /// Optional clinical workflow preset (`--preset wgs|wes|amplicon|ctdna|hifi|ont`).
     pub preset: Option<WorkflowPreset>,
     /// Emit all alleles passing filters at the same locus in VCF output (`--vcf-all-alleles` / `--all-alleles`, ports `var2vcf_valid.pl` / `var2vcf_paired.pl -A`).
     pub vcf_all_alleles: bool,
+    /// Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and apply `FILTER=OrientationBias` (`--orientation-bias`).
+    pub orientation_bias: bool,
 }
 
 impl Default for Config {
@@ -998,6 +1037,7 @@ impl Default for Config {
             compat: COMPAT_VARDICTJAVA_1_8_3,
             preset: None,
             vcf_all_alleles: false,
+            orientation_bias: false,
         }
     }
 }
@@ -1118,8 +1158,67 @@ impl Config {
                 cfg.vcf_min_vd = Some(VcfThreshold::new(4));
                 cfg.vcf_qmean = Some(VcfThreshold::new(25.0));
             }
+            WorkflowPreset::Hifi => {
+                cfg.freq = 0.10;
+                cfg.af_threshold = 0.10;
+                cfg.min_reads = 3;
+                cfg.vcf_min_vd = Some(VcfThreshold::new(3));
+                cfg.vcf_min_depth = Some(VcfThreshold::new(6));
+                cfg.base_qual = 20.0;
+                cfg.vcf_qmean = Some(VcfThreshold::new(20.0));
+                cfg.map_qual = Some(10);
+                cfg.max_mismatches = 200;
+                cfg.vcf_max_nm = Some(VcfThreshold::new(50.0));
+                cfg.indel_size = 2_000;
+                cfg.vcf_pstd_filter = false;
+            }
+            WorkflowPreset::Ont => {
+                cfg.freq = 0.15;
+                cfg.af_threshold = 0.15;
+                cfg.min_reads = 4;
+                cfg.vcf_min_vd = Some(VcfThreshold::new(4));
+                cfg.vcf_min_depth = Some(VcfThreshold::new(8));
+                cfg.base_qual = 12.0;
+                cfg.vcf_qmean = Some(VcfThreshold::new(12.0));
+                cfg.map_qual = Some(10);
+                cfg.vcf_mapq = Some(VcfThreshold::new(15.0));
+                cfg.max_mismatches = 500;
+                cfg.vcf_max_nm = Some(VcfThreshold::new(150.0));
+                cfg.vcf_msi = Some(VcfThreshold::new(16.0));
+                cfg.indel_size = 2_000;
+                cfg.vcf_pstd_filter = false;
+            }
         }
         cfg
+    }
+
+    /// True when `self.preset` selects a long-read workflow (`WorkflowPreset::Hifi` or `WorkflowPreset::Ont`).
+    #[inline]
+    pub const fn is_long_read_preset(&self) -> bool {
+        matches!(
+            self.preset,
+            Some(WorkflowPreset::Hifi | WorkflowPreset::Ont)
+        )
+    }
+
+    /// Tile overlap halo in bp (`25,000` on `Hifi | Ont`, else `500`).
+    #[inline]
+    pub const fn tile_halo_bp(&self) -> u32 {
+        if self.is_long_read_preset() {
+            LONG_READ_TILE_HALO_BP
+        } else {
+            SHORT_READ_TILE_HALO_BP
+        }
+    }
+
+    /// Effective local-realignment / SV search window capped at `10,000 bp` on long-read presets.
+    #[inline]
+    pub fn effective_realign_window(&self, max_read_length: i32) -> i32 {
+        if self.is_long_read_preset() {
+            max_read_length.min(10_000)
+        } else {
+            max_read_length
+        }
     }
 
     /// Apply pileup mode (`-p`) parameter overrides matching `Configuration.java:162-165`.
@@ -1603,6 +1702,11 @@ mod tests {
         assert!(!c.amplicon_single_primer);
         assert_eq!(c.vcf_min_splitreads, 1);
         assert!(!c.vcf_min_splitreads_explicit);
+        assert!(!c.orientation_bias);
+        assert!(!c.is_long_read_preset());
+        assert_eq!(c.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
+        assert_eq!(c.effective_realign_window(151), 151);
+        assert_eq!(c.effective_realign_window(18_432), 18_432);
 
         let core_desc = env!("CARGO_PKG_DESCRIPTION");
         assert!(
@@ -1708,9 +1812,10 @@ mod tests {
             somatic_loh_homozygous_alt,
             mnp_exact_right_fold,
             strict_unspanned_lgins_stitch,
+            consensus_bam_compat,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 41] = [
+        let vj_switches: [bool; 42] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -1752,6 +1857,7 @@ mod tests {
             somatic_loh_homozygous_alt,
             mnp_exact_right_fold,
             strict_unspanned_lgins_stitch,
+            consensus_bam_compat,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -1799,9 +1905,10 @@ mod tests {
             somatic_loh_homozygous_alt,
             mnp_exact_right_fold,
             strict_unspanned_lgins_stitch,
+            consensus_bam_compat,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 41] = [
+        let off_switches: [bool; 42] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -1843,6 +1950,7 @@ mod tests {
             somatic_loh_homozygous_alt,
             mnp_exact_right_fold,
             strict_unspanned_lgins_stitch,
+            consensus_bam_compat,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -2440,10 +2548,18 @@ mod tests {
         use crate::types::VardictError;
 
         assert_eq!(Config::default().preset, None);
+        assert_eq!(WorkflowPreset::Wgs.as_str(), "wgs");
+        assert_eq!(WorkflowPreset::Wes.as_str(), "wes");
+        assert_eq!(WorkflowPreset::Amplicon.as_str(), "amplicon");
+        assert_eq!(WorkflowPreset::Ctdna.as_str(), "ctdna");
+        assert_eq!(WorkflowPreset::Hifi.as_str(), "hifi");
+        assert_eq!(WorkflowPreset::Ont.as_str(), "ont");
         assert_eq!(WorkflowPreset::Wgs.to_string(), "wgs");
         assert_eq!(WorkflowPreset::Wes.to_string(), "wes");
         assert_eq!(WorkflowPreset::Amplicon.to_string(), "amplicon");
         assert_eq!(WorkflowPreset::Ctdna.to_string(), "ctdna");
+        assert_eq!(WorkflowPreset::Hifi.to_string(), "hifi");
+        assert_eq!(WorkflowPreset::Ont.to_string(), "ont");
 
         for (raw, exp) in [
             ("wgs", WorkflowPreset::Wgs),
@@ -2455,25 +2571,22 @@ mod tests {
             ("Amplicon", WorkflowPreset::Amplicon),
             ("ctdna", WorkflowPreset::Ctdna),
             ("ctDNA", WorkflowPreset::Ctdna),
+            ("hifi", WorkflowPreset::Hifi),
+            ("HiFi", WorkflowPreset::Hifi),
+            (" hifi ", WorkflowPreset::Hifi),
+            ("ont", WorkflowPreset::Ont),
+            ("ONT", WorkflowPreset::Ont),
+            (" ont ", WorkflowPreset::Ont),
         ] {
             assert_eq!(
                 parse_workflow_preset(raw).unwrap(),
                 exp,
                 "failed for {raw:?}"
             );
-        }
-
-        for long_read in ["hifi", "HiFi", " hifi ", "ont", "ONT"] {
-            let err = parse_workflow_preset(long_read)
-                .expect_err("long-read preset must return Unsupported");
-            assert!(
-                matches!(err, VardictError::Unsupported(_)),
-                "expected Unsupported for {long_read:?}, got {err:?}"
-            );
-            let msg = err.to_string();
-            assert!(
-                msg.contains("not implemented in VarDictRust v1.x") && msg.contains("Issue #96"),
-                "unexpected Unsupported msg: {msg}"
+            assert_eq!(
+                raw.parse::<WorkflowPreset>().unwrap(),
+                exp,
+                "FromStr failed for {raw:?}"
             );
         }
 
@@ -2494,6 +2607,7 @@ mod tests {
                 matches!(err, VardictError::Parse(_)),
                 "expected Parse for {bad:?}, got {err:?}"
             );
+            assert!(bad.parse::<WorkflowPreset>().is_err());
             let msg = err.to_string();
             assert!(
                 msg.contains("Invalid --preset") && !msg.bytes().any(|b| b < 0x20 || b == 0x7F),
@@ -2506,6 +2620,8 @@ mod tests {
             WorkflowPreset::Wes,
             WorkflowPreset::Amplicon,
             WorkflowPreset::Ctdna,
+            WorkflowPreset::Hifi,
+            WorkflowPreset::Ont,
         ] {
             let mut cfg = Config::from_preset(preset);
             assert_eq!(cfg.preset, Some(preset));
@@ -2553,9 +2669,10 @@ mod tests {
                 somatic_loh_homozygous_alt,
                 mnp_exact_right_fold,
                 strict_unspanned_lgins_stitch,
+                consensus_bam_compat,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 41] = [
+            let preset_switches: [bool; 42] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -2597,10 +2714,11 @@ mod tests {
                 somatic_loh_homozygous_alt,
                 mnp_exact_right_fold,
                 strict_unspanned_lgins_stitch,
+                consensus_bam_compat,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 41 CompatProfile switches enabled for preset {preset}"
+                "expected all 42 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -2672,11 +2790,10 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
+        assert_eq!(COMPAT_SWITCH_COUNT, 42);
         assert_eq!(specs[0].name, "sanitize_sample_info");
-        assert_eq!(
-            specs[COMPAT_SWITCH_COUNT - 1].name,
-            "strict_unspanned_lgins_stitch"
-        );
+        assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
+        assert_eq!(specs[COMPAT_SWITCH_COUNT - 1].name, "consensus_bam_compat");
 
         let mut seen_names = std::collections::HashSet::new();
         for (idx, spec) in specs.iter().enumerate() {
@@ -2751,5 +2868,101 @@ mod tests {
                 assert_eq!((spec.get)(&without), i != j);
             }
         }
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002` PacBio HiFi Revio CCS (`m84011_220902_175841_s1`, ~18.4 kbp mean read
+    ///   length, `Q20+` base accuracy) and Oxford Nanopore R10.4.1 Dorado Simplex/UL (`ONT-UL`
+    ///   reads >100 kbp, `Q12+` homopolymer floor, `MSI <= 16`) long-read calling parameters.
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* capture) processed with
+    ///   `bioconda::fgumi 0.9.0` (`cD:i >= 2`, `aD:i >= 1`, `bD:i >= 1`, `MI:Z:.../A`) activating
+    ///   Switch 42 (`CompatProfile::consensus_bam_compat`, `index = 41`).
+    #[test]
+    fn v120_switch42_consensus_bam_and_hifi_ont_presets_contract() {
+        assert_eq!(SHORT_READ_TILE_HALO_BP, 500);
+        assert_eq!(LONG_READ_TILE_HALO_BP, 25_000);
+
+        let only_42 = CompatProfile::only_switch(41).expect("Switch 42 (index 41) must exist");
+        assert!(only_42.consensus_bam_compat);
+        assert!(!only_42.strict_unspanned_lgins_stitch);
+        let loo_42 = CompatProfile::without_switch(41).expect("without_switch(41) must exist");
+        assert!(!loo_42.consensus_bam_compat);
+        assert!(loo_42.strict_unspanned_lgins_stitch);
+
+        for short_preset in [
+            WorkflowPreset::Wgs,
+            WorkflowPreset::Wes,
+            WorkflowPreset::Amplicon,
+            WorkflowPreset::Ctdna,
+        ] {
+            let short_cfg = Config::from_preset(short_preset);
+            assert!(!short_cfg.is_long_read_preset());
+            assert_eq!(short_cfg.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
+            assert_eq!(short_cfg.effective_realign_window(151), 151);
+            assert_eq!(short_cfg.effective_realign_window(25_000), 25_000);
+            assert!(!short_cfg.orientation_bias);
+            assert!(short_cfg.vcf_pstd_filter);
+        }
+
+        let hifi = Config::from_preset(WorkflowPreset::Hifi);
+        assert!(hifi.is_long_read_preset());
+        assert_eq!(hifi.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+        assert_eq!(hifi.effective_realign_window(8_500), 8_500);
+        assert_eq!(hifi.effective_realign_window(18_432), 10_000);
+        assert_eq!(hifi.column_for_chromosome, Some(0));
+        assert_eq!(hifi.col_gene, Some(3));
+        assert!((hifi.freq - 0.10).abs() < f64::EPSILON);
+        assert!((hifi.af_threshold - 0.10).abs() < f64::EPSILON);
+        assert_eq!(hifi.min_reads, 3);
+        assert_eq!(hifi.vcf_min_vd, Some(VcfThreshold::new(3)));
+        assert_eq!(hifi.vcf_min_depth, Some(VcfThreshold::new(6)));
+        assert!((hifi.base_qual - 20.0).abs() < f64::EPSILON);
+        assert_eq!(hifi.vcf_qmean, Some(VcfThreshold::new(20.0)));
+        assert_eq!(hifi.map_qual, Some(10));
+        assert_eq!(hifi.vcf_mapq, Some(VcfThreshold::new(20.0)));
+        assert_eq!(hifi.max_mismatches, 200);
+        assert_eq!(hifi.vcf_max_nm, Some(VcfThreshold::new(50.0)));
+        assert_eq!(hifi.vcf_msi, None);
+        assert_eq!(hifi.indel_size, 2_000);
+        assert!(!hifi.vcf_pstd_filter);
+        assert!(!hifi.orientation_bias);
+
+        let ont = Config::from_preset(WorkflowPreset::Ont);
+        assert!(ont.is_long_read_preset());
+        assert_eq!(ont.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+        assert_eq!(ont.effective_realign_window(4_200), 4_200);
+        assert_eq!(ont.effective_realign_window(112_640), 10_000);
+        assert_eq!(ont.column_for_chromosome, Some(0));
+        assert_eq!(ont.col_gene, Some(3));
+        assert!((ont.freq - 0.15).abs() < f64::EPSILON);
+        assert!((ont.af_threshold - 0.15).abs() < f64::EPSILON);
+        assert_eq!(ont.min_reads, 4);
+        assert_eq!(ont.vcf_min_vd, Some(VcfThreshold::new(4)));
+        assert_eq!(ont.vcf_min_depth, Some(VcfThreshold::new(8)));
+        assert!((ont.base_qual - 12.0).abs() < f64::EPSILON);
+        assert_eq!(ont.vcf_qmean, Some(VcfThreshold::new(12.0)));
+        assert_eq!(ont.map_qual, Some(10));
+        assert_eq!(ont.vcf_mapq, Some(VcfThreshold::new(15.0)));
+        assert_eq!(ont.max_mismatches, 500);
+        assert_eq!(ont.vcf_max_nm, Some(VcfThreshold::new(150.0)));
+        assert_eq!(ont.vcf_msi, Some(VcfThreshold::new(16.0)));
+        assert_eq!(ont.indel_size, 2_000);
+        assert!(!ont.vcf_pstd_filter);
+        assert!(!ont.orientation_bias);
+
+        let mut rec = crate::bam::SamRecord::default();
+        assert_eq!(rec.consensus_depth, None);
+        assert!(!rec.duplex_both_strands);
+        assert_eq!(rec.consensus_mol_id, None);
+        rec.consensus_depth = std::num::NonZeroU32::new(4);
+        rec.duplex_both_strands = true;
+        rec.consensus_mol_id = Some(0x4d49_5a00_0000_0001);
+        let mut cloned_rec = crate::bam::SamRecord::default();
+        cloned_rec.clone_from_record(&rec);
+        assert_eq!(cloned_rec, rec);
+        cloned_rec.clear();
+        assert_eq!(cloned_rec.consensus_depth, None);
+        assert!(!cloned_rec.duplex_both_strands);
+        assert_eq!(cloned_rec.consensus_mol_id, None);
     }
 }
