@@ -3,8 +3,8 @@
 harness/verify_public_data.py
 
 Single-pass, Python 3 stdlib-only DAG omnibus verifier for VarDictRust public
-sequencing cohorts across Waves 1-6, clinical workflow presets, 38-switch
-CompatProfile ablation (only_1..38 & loo_1..38), Spill == Unspilled, and
+sequencing cohorts across Waves 1-7, clinical workflow presets, 41-switch
+CompatProfile ablation (only_1..41 & loo_1..41), Spill == Unspilled, and
 Tiled == Untiled conservation across all 12 real-world sequencing modalities.
 
 Key properties:
@@ -2236,7 +2236,7 @@ def run_suite_wave6(
     *,
     include_exome: bool = False,
 ) -> None:
-    print("[Wave-6 & 12-Modality] Running 38-switch invariants & multi-cohort truth evaluations (0 rtg format)...")
+    print("[Wave-6 & 12-Modality] Running 41-switch invariants & multi-cohort truth evaluations (0 rtg format)...")
     g4 = str(p.g4_dir)
     w4 = str(p.wave4_dir)
 
@@ -2904,7 +2904,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 38-Switch Real-Data CompatProfile Ablation (only_1..38 & loo_1..38)
+# Suite 6: 41-Switch Real-Data CompatProfile Ablation (only_1..41 & loo_1..41)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -2959,7 +2959,7 @@ def run_suite_ablation(
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
 ) -> None:
-    print("[Ablation] Compiling & running 38-switch real-data (only_1..38, loo_1..38) ablation driver...")
+    print("[Ablation] Compiling & running 41-switch real-data (only_1..41, loo_1..41) ablation driver...")
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
     core_path = (p.root_dir / "crates" / "vardictrust-core").as_posix()
@@ -2977,7 +2977,7 @@ use vardictrust_core::config::{
     CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
 };
 
-fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, hg19: &str, vjb: &str, threads: usize) -> (usize, u64) {
+fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, hg19: &str, hg1k: &str, vjb: &str, threads: usize) -> (usize, u64) {
     let mut total_rows = 0usize;
     let mut hash: u64 = 0xcbf29ce484222325;
     let fnv = |h: &mut u64, bytes: &[u8]| {
@@ -2987,8 +2987,8 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
         }
     };
 
-    // 1. SEQC2 HCC1395|BL somatic slice + 2. GIAB HG002 germline -u + 3. BRCA2 adaptor + 4. Colo829 SV + 5. Illumina paired amplicon
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 5] = [
+    // 1. SEQC2 HCC1395|BL somatic slice + 2. GIAB HG002 germline -u + 3. BRCA2 adaptor + 4. Colo829 SV + 5. Illumina paired amplicon + 6. SEQC2 HCC1395 unspanned lgins30 slice + 7. StrongLOH chr21 somatic LOH slice
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 7] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -3037,6 +3037,24 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             true,
             Vec::new(),
         ),
+        (
+            grch38,
+            format!("{g4}/seqc2/HCC1395.bam"),
+            Some("chr9:137114380-137114540"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            hg1k,
+            format!("{vjb}/TumorA.StrongLOH.chr21.bam|{vjb}/NormalA.StrongLOH.chr21.bam"),
+            Some("21:11057800-11058100"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
@@ -3060,6 +3078,10 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             compat: prof,
             ..Config::default()
         };
+        if bam.contains("StrongLOH.chr21.bam") {
+            cfg.min_reads = 2;
+            cfg.map_qual = Some(10);
+        }
         if *is_amp && !prof.paired_somatic_amplicon {
             let mut sink = Vec::new();
             assert!(
@@ -3093,14 +3115,14 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    assert!(args.len() >= 7, "ablation_driver expected >= 6 arguments, got {}", args.len() - 1);
-    let (g4, w4, grch38, giab, hg19, vjb) = (&args[1], &args[2], &args[3], &args[4], &args[5], &args[6]);
-    let threads: usize = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
+    assert!(args.len() >= 8, "ablation_driver expected >= 7 arguments, got {}", args.len() - 1);
+    let (g4, w4, grch38, giab, hg19, hg1k, vjb) = (&args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7]);
+    let threads: usize = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
     let switches = CompatProfile::all_switches();
     assert_eq!(switches.len(), COMPAT_SWITCH_COUNT);
 
-    let (vj_rows, vj_hash) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, vjb, threads);
-    let (off_rows, off_hash) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, vjb, threads);
+    let (vj_rows, vj_hash) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
+    let (off_rows, off_hash) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
     assert_ne!(vj_hash, off_hash, "COMPAT_OFF must differ from COMPAT_VARDICTJAVA_1_8_3 on real data");
 
     let mut active_deltas = 0usize;
@@ -3111,8 +3133,8 @@ fn main() {
         let sw_num = idx + 1;
         let only_p = CompatProfile::only_switch(idx).expect("only_switch");
         let loo_p = CompatProfile::without_switch(idx).expect("without_switch");
-        let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, vjb, threads);
-        let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, vjb, threads);
+        let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
+        let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
         if o_hash != vj_hash || l_hash != off_hash {
             active_deltas += 1;
         }
@@ -3121,6 +3143,24 @@ fn main() {
         }
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
+        }
+        if sw_num == 39 {
+            assert!(
+                o_hash != vj_hash && l_hash != off_hash,
+                "Switch 39 (somatic_loh_homozygous_alt) must exhibit live real-BAM only_39 & loo_39 deltas"
+            );
+        }
+        if sw_num == 40 {
+            assert!(
+                o_hash != vj_hash && l_hash != off_hash,
+                "Switch 40 (mnp_exact_right_fold) must exhibit live real-BAM only_40 & loo_40 deltas"
+            );
+        }
+        if sw_num == 41 {
+            assert!(
+                o_hash != vj_hash && l_hash != off_hash,
+                "Switch 41 (strict_unspanned_lgins_stitch) must exhibit live real-BAM only_41 & loo_41 deltas"
+            );
         }
     }
     println!(
@@ -3168,6 +3208,7 @@ fn main() {
                 p.grch38_ref,
                 p.giab_ref,
                 p.fa_hg19,
+                p.fa_hg1k,
                 p.vj_bams,
                 str(cache.threads_per_job),
             ],
@@ -3176,12 +3217,12 @@ fn main() {
         ).strip()
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
-    if ab_data["switches"] != 38 or ab_data["off_rows"] < 50 or ab_data["active_deltas"] < 15:
-        raise AssertionError(f"38-switch real-data ablation check failed: {ab_data}")
+    if ab_data["switches"] != 41 or ab_data["off_rows"] < 50 or ab_data["active_deltas"] < 18:
+        raise AssertionError(f"41-switch real-data ablation check failed: {ab_data}")
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] 38/38 only_1..38 & loo_1..38 masks green "
+        f"  [PASS Ablation] 41/41 only_1..41 & loo_1..41 masks green "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']})"
     )

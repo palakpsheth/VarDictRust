@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (859 total:
-625 core lib + 110 corpus_parity + 48 engine_behavior + 2 amplicon_stream_mem
+Verifies that all version-bearing files, workspace test counts (864 total:
+629 core lib + 110 corpus_parity + 49 engine_behavior + 2 amplicon_stream_mem
 + 3 cram_stack + 36 CLI bin + 35 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
@@ -21,10 +21,10 @@ import sys
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 859,
-    "core_lib": 625,
+    "total_workspace": 864,
+    "core_lib": 629,
     "corpus_parity": 110,
-    "engine_behavior": 48,
+    "engine_behavior": 49,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
     "cli_bin": 36,
@@ -1087,7 +1087,7 @@ def check_pre_tag_surfaces(
     forbid_regex(
         repo_root,
         "harness/README.md",
-        r"\b427\b|\b664\b|25 diagnostic test scripts|25 test scripts|17 Shell Tests|8 Python Test Suites|4-target performance budget",
+        r"\b427\b|\b665\b|25 diagnostic test scripts|25 test scripts|17 Shell Tests|8 Python Test Suites|4-target performance budget",
         "harness/README.md stale test counts or 4-target budget",
         errors,
     )
@@ -1310,8 +1310,8 @@ def check_pre_tag_surfaces(
     forbid_regex(
         repo_root,
         surface_map_rel,
-        r"\b619\b|\b432\b|\b629\b|\b441\b",
-        f"{surface_map_rel} stale 619/432/629/441 test counts",
+        r"\b619\b|\b432\b|629`?\s+total|\b441\b",
+        f"{surface_map_rel} stale 619/432/629-total/441 test counts",
         errors,
     )
 

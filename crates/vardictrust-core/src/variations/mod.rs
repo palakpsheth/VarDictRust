@@ -18,6 +18,57 @@ pub type FxBuildHasher = std::hash::BuildHasherDefault<rustc_hash::FxHasher>;
 /// (`ToVarsBuilder.java:395-404`).
 const VAR_FLANK_SEQ_BP: i32 = 20;
 
+/// Maximum upstream contiguous `Match` base window tracked per non-reference variation for
+/// read-phased MNP `RIGHT CHECK` disambiguation (`CompatProfile::mnp_exact_right_fold`, Issue #160 Item 9).
+pub const MNP_CTX_WINDOW: usize = 16;
+const _: () = assert!(MNP_CTX_WINDOW <= 16 && MNP_CTX_WINDOW.is_power_of_two());
+
+/// Maximum distinct [`MnpContextKey`] buckets retained per `(pos, allele)` site before folding
+/// overflow contexts into a gap-only fallback key (`O(1)` per-site memory under hostile fuzzing).
+pub const MAX_MNP_CTX_BUCKETS_PER_SITE: usize = 256;
+
+/// Number of per-site bucket slots reserved for [`quantize_mnp_cov_gap`] fallback keys (`0..=31`
+/// linear + `2^5..=2^31` powers of two = `59` distinct values) so fallback insertions stay strictly
+/// within [`MAX_MNP_CTX_BUCKETS_PER_SITE`].
+pub const MNP_SITE_FALLBACK_RESERVE: usize = 59;
+const _: () = assert!(MNP_SITE_FALLBACK_RESERVE < MAX_MNP_CTX_BUCKETS_PER_SITE);
+
+/// Parser-wide ceiling on distinct [`MnpContextKey`] map entries across all positions in a tile.
+pub const MAX_MNP_OBS_TOTAL_BUCKETS: usize = 262_144;
+
+/// Quantize `raw_gap` strictly linearly below `32` (`> MNP_CTX_WINDOW`) and logarithmically
+/// (`2^floor(log2(raw_gap))`) at `>= 32` so staggered deep reads share `O(1)` context buckets.
+#[inline]
+pub fn quantize_mnp_cov_gap(raw_gap: u32) -> u32 {
+    if raw_gap < 32 {
+        raw_gap
+    } else {
+        1u32 << (31 - raw_gap.leading_zeros())
+    }
+}
+
+/// Read-level alignment context around a non-reference `Match` variation `(pos, key)`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MnpContextKey {
+    /// Quantized `pos - read_min_cov_pos` (`0` when read coverage starts at `pos`).
+    pub unwalked_cov_gap: u32,
+    /// Number of contiguous upstream `Match` bases stored in `up_seq` (`0..=MNP_CTX_WINDOW`).
+    pub up_len: u8,
+    /// Sanitized query bases (raw case preserved) at `pos - 1 - idx` for `idx in 0..up_len`.
+    pub up_seq: [u8; MNP_CTX_WINDOW],
+    /// Bit `idx` is `1` when single-base Phred quality at `pos - 1 - idx` is `>= base_qual`.
+    pub up_hq_mask: u16,
+    /// Bit `idx` is `1` when the read incremented `ref_coverage` at `pos - 1 - idx`.
+    pub up_cov_mask: u16,
+    /// Variation `qbases` anchored at `pos - 1 - idx` (`0` if none or interior to an earlier MNV).
+    pub up_anchor_len: [u8; MNP_CTX_WINDOW],
+    /// Bit `idx` is `1` when the variation anchored at `pos - 1 - idx` matched the reference base.
+    pub up_anchor_is_ref: u16,
+}
+
+pub type MnpObsSiteMap = IndexMap<MnpContextKey, i32, FxBuildHasher>;
+pub type MnpObsTable = rustc_hash::FxHashMap<i32, rustc_hash::FxHashMap<String, MnpObsSiteMap>>;
+
 pub mod util;
 
 /// Intermediate variant accumulator — stores running sums (NOT means) of
@@ -2039,6 +2090,8 @@ pub struct VariationData {
     /// Keys already present before the merge are native, never planted.
     /// Metadata only.
     pub merge_planted: BTreeSet<i32>,
+    /// Sparse per-site read-context counts for non-reference `Match` variations consumed by `adjust_mnp`.
+    pub mnp_obs: MnpObsTable,
 }
 
 impl VariationData {
