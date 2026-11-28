@@ -6854,7 +6854,16 @@ mod tests {
     /// `NormalA.StrongLOH.chr21.bam` (`hg1k.fa`, `-Q 10 -f 0.01 -r 2 -V 0.05`):
     /// 1. `21:11057949 T>C` (Tumor `ST-E00106:445:H7JN5CCXY:1:1101:27011:8833`: `DP=1, VD=1, AF=1.0`,
     ///    Normal `ST-E00110:414:H7GWGCCXY:8:1101:26656:9730` + `4909:5774` pair: `DP=3, VD=2, AF=0.6667`).
-    /// 2. `21:11074966 T>C` (Tumor `DP=2, VD=2, AF=1.0, QUAL=20 < 22.5`, Normal `DP=4, VD=2, AF=0.5, QUAL=30`).
+    /// 2. `21:11074966 T>C` (Tumor `ST-E00106:445:H7JN5CCXY:1:1101:15483:12244` + `14296:12578`:
+    ///    `DP=2, VD=2, AF=1.0, QUAL=20 < 22.5`, Normal `ST-E00110:414:H7GWGCCXY:8:1101:32228:14318` +
+    ///    `10429:9958` + `7456:16938` pair: `DP=4, VD=2, AF=0.5, QUAL=30`).
+    /// 3. `21:11052478 A>G` hom-alt negative control (Tumor `ST-E00106:445:H7JN5CCXY:2:1101:11891:11857`:
+    ///    `DP=1, VD=1, AF=1.0`, Normal `ST-E00110:414:H7GWGCCXY:8:1101:28970:6776` pair: `DP=2, VD=2, AF=1.0`,
+    ///    preserving `Germline` when Normal `AF = 1.0` is outside `(0.2, 0.8)`).
+    /// 4. `21:11150213 A>G` (`hg1k.fa` `21:11150213..11150214 = AC`, Tumor `ST-E00106:445:H7JN5CCXY:2:1101:18517:9765`
+    ///    carrying `GC` across `11150213..11150214`: `DP=1, VD=1, AF=1.0` represented as un-trimmed `"G&C"` `AC->GC`,
+    ///    Normal `ST-E00110:414:H7GWGCCXY:8:1101:16721:16779` pair + `4959:6319`: `DP=3, VD=2, AF=0.6667` `"G"` `A->G`,
+    ///    exercising the `:1478` split-reconciled `v1_matched` `LikelyLOH` fallback).
     #[test]
     fn somatic_loh_homozygous_alt_classifies_homozygous_tumor_het_normal_fallback_as_likely_loh() {
         let mut cfg_vj = test_config();
@@ -6868,8 +6877,8 @@ mod tests {
 
         let region = crate::regions::Region {
             chr: "21".to_string(),
-            start: crate::types::Pos1(11_057_800),
-            end: crate::types::Pos1(11_075_100),
+            start: crate::types::Pos1(11_052_400),
+            end: crate::types::Pos1(11_150_300),
             gene: "StrongLOH".to_string(),
             amplicon: None,
         };
@@ -6928,48 +6937,65 @@ mod tests {
         v2_b.variants.push(n2);
         bam2.insert(11_074_966, v2_b);
 
-        // Negative control: Homozygous-alt Tumor (AF=1.0) AND Homozygous-alt Normal (AF=0.90 >= 0.8) stays Germline!
+        // Locus 3 (`21:11052478 A>G` negative control): Tumor DP=1, VD=1, AF=1.0; Normal DP=2, VD=2, AF=1.0 >= 0.8 stays Germline!
         let mut v1_c = Vars::new();
-        let mut t3 = make_good_variant("C", "T", "C", 1.0);
-        t3.start_pos = 11_075_000;
-        t3.end_pos = 11_075_000;
+        let mut t3 = make_good_variant("G", "A", "G", 1.0);
+        t3.start_pos = 11_052_478;
+        t3.end_pos = 11_052_478;
         t3.total_pos_cov = 1;
         t3.pos_coverage = 1;
+        t3.fwd = 1;
+        t3.rev = 0;
         t3.hicnt = 1;
+        t3.hicov = 1;
         v1_c.variants.push(t3);
-        bam1.insert(11_075_000, v1_c);
+        bam1.insert(11_052_478, v1_c);
 
         let mut v2_c = Vars::new();
-        let mut n3 = make_good_variant("C", "T", "C", 0.90);
-        n3.start_pos = 11_075_000;
-        n3.end_pos = 11_075_000;
-        n3.total_pos_cov = 10;
-        n3.pos_coverage = 9;
-        n3.ref_fwd_cov = 1;
+        let mut n3 = make_good_variant("G", "A", "G", 1.0);
+        n3.start_pos = 11_052_478;
+        n3.end_pos = 11_052_478;
+        n3.total_pos_cov = 2;
+        n3.pos_coverage = 2;
+        n3.ref_fwd_cov = 0;
+        n3.ref_rev_cov = 0;
+        n3.fwd = 1;
+        n3.rev = 1;
+        n3.hicnt = 2;
+        n3.hicov = 2;
         v2_c.variants.push(n3);
-        bam2.insert(11_075_000, v2_c);
+        bam2.insert(11_052_478, v2_c);
 
-        // Reconciled split-description branch (`:1468`): Tumor `C&A` vs Normal `C` normalizing to `21:11075050 T>C`
+        // Locus 4 (`21:11150213 A>G` split-reconciled `:1478` branch): Tumor `"G&C"` (`AC->GC`, DP=1, VD=1, AF=1.0)
+        // vs Normal `"G"` (`A->G`, DP=3, VD=2, AF=0.6667) normalizing to `21:11150213 A>G`!
         let mut v1_d = Vars::new();
-        let mut t4 = make_good_variant("C&A", "TA", "CA", 1.0);
-        t4.start_pos = 11_075_050;
-        t4.end_pos = 11_075_051;
+        let mut t4 = make_good_variant("G&C", "AC", "GC", 1.0);
+        t4.start_pos = 11_150_213;
+        t4.end_pos = 11_150_214;
         t4.total_pos_cov = 1;
         t4.pos_coverage = 1;
+        t4.fwd = 0;
+        t4.rev = 1;
         t4.hicnt = 1;
+        t4.hicov = 1;
         t4.var_type = "MNV".to_string();
         v1_d.variants.push(t4);
-        bam1.insert(11_075_050, v1_d);
+        bam1.insert(11_150_213, v1_d);
 
         let mut v2_d = Vars::new();
-        let mut n4 = make_good_variant("C", "T", "C", 0.5);
-        n4.start_pos = 11_075_050;
-        n4.end_pos = 11_075_050;
-        n4.total_pos_cov = 4;
+        let mut n4 = make_good_variant("G", "A", "G", 0.6667);
+        n4.start_pos = 11_150_213;
+        n4.end_pos = 11_150_213;
+        n4.total_pos_cov = 3;
         n4.pos_coverage = 2;
-        n4.ref_fwd_cov = 2;
+        n4.ref_fwd_cov = 1;
+        n4.ref_rev_cov = 0;
+        n4.fwd = 1;
+        n4.rev = 1;
+        n4.hicnt = 2;
+        n4.hicov = 3;
         v2_d.variants.push(n4);
-        bam2.insert(11_075_050, v2_d);
+        bam2.insert(11_150_213, v2_d);
 
         let mut cfg_loo38 = cfg_vj.clone();
         cfg_loo38.compat = crate::config::CompatProfile::without_switch(38).unwrap();
@@ -6985,8 +7011,8 @@ mod tests {
         for (pos, want_vj, want_loo38, want_off) in [
             (11_057_949, "Germline", "Germline", "LikelyLOH"),
             (11_074_966, "Germline", "Germline", "LikelyLOH"),
-            (11_075_000, "Germline", "Germline", "Germline"),
-            (11_075_050, "StrongLOH", "Germline", "LikelyLOH"),
+            (11_052_478, "Germline", "Germline", "Germline"),
+            (11_150_213, "StrongLOH", "Germline", "LikelyLOH"),
         ] {
             let got_vj = res_vj
                 .iter()

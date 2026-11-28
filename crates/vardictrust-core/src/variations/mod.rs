@@ -27,34 +27,37 @@ const _: () = assert!(MNP_CTX_WINDOW <= 16 && MNP_CTX_WINDOW.is_power_of_two());
 /// overflow contexts into a gap-only fallback key (`O(1)` per-site memory under hostile fuzzing).
 pub const MAX_MNP_CTX_BUCKETS_PER_SITE: usize = 256;
 
+/// Parser-wide ceiling on distinct [`MnpContextKey`] map entries across all positions in a tile.
+pub const MAX_MNP_OBS_TOTAL_BUCKETS: usize = 262_144;
+
+/// Quantize `raw_gap` strictly linearly below `32` (`> MNP_CTX_WINDOW`) and logarithmically
+/// (`2^floor(log2(raw_gap))`) at `>= 32` so staggered deep reads share `O(1)` context buckets.
+#[inline]
+pub fn quantize_mnp_cov_gap(raw_gap: u32) -> u32 {
+    if raw_gap < 32 {
+        raw_gap
+    } else {
+        1u32 << (31 - raw_gap.leading_zeros())
+    }
+}
+
 /// Read-level alignment context around a non-reference `Match` variation `(pos, key)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MnpContextKey {
-    /// Saturated `pos - read_min_cov_pos` (`0` when read coverage starts at `pos`).
+    /// Quantized `pos - read_min_cov_pos` (`0` when read coverage starts at `pos`).
     pub unwalked_cov_gap: u32,
     /// Number of contiguous upstream `Match` bases stored in `up_seq` (`0..=MNP_CTX_WINDOW`).
     pub up_len: u8,
-    /// Uppercase query bases at `pos - 1 - idx` for `idx in 0..up_len`.
+    /// Sanitized query bases (raw case preserved) at `pos - 1 - idx` for `idx in 0..up_len`.
     pub up_seq: [u8; MNP_CTX_WINDOW],
     /// Bit `idx` is `1` when single-base Phred quality at `pos - 1 - idx` is `>= base_qual`.
     pub up_hq_mask: u16,
+    /// Bit `idx` is `1` when the read incremented `ref_coverage` at `pos - 1 - idx`.
+    pub up_cov_mask: u16,
     /// Variation `qbases` anchored at `pos - 1 - idx` (`0` if none or interior to an earlier MNV).
     pub up_anchor_len: [u8; MNP_CTX_WINDOW],
     /// Bit `idx` is `1` when the variation anchored at `pos - 1 - idx` matched the reference base.
     pub up_anchor_is_ref: u16,
-}
-
-impl Default for MnpContextKey {
-    fn default() -> Self {
-        Self {
-            unwalked_cov_gap: 0,
-            up_len: 0,
-            up_seq: [0u8; MNP_CTX_WINDOW],
-            up_hq_mask: 0,
-            up_anchor_len: [0u8; MNP_CTX_WINDOW],
-            up_anchor_is_ref: 0,
-        }
-    }
 }
 
 pub type MnpObsSiteMap = IndexMap<MnpContextKey, i32, FxBuildHasher>;

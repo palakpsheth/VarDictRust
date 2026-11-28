@@ -51,6 +51,7 @@ struct PosPileSlot {
     anchor_pos: i32,
     anchor_len: u8,
     is_ref: bool,
+    covered: bool,
     base: u8,
     is_hq_base: bool,
 }
@@ -164,6 +165,7 @@ pub struct CigarParser<'a> {
     pub splice: rustc_hash::FxHashSet<String>,
     pub mnp: BTreeMap<i32, rustc_hash::FxHashMap<String, i32>>,
     pub mnp_obs: crate::variations::MnpObsTable,
+    pub mnp_obs_total_buckets: usize,
     pub splice_count: rustc_hash::FxHashMap<String, [i32; 1]>,
     pub discordant_count: i32,
     pub total_reads: i32,
@@ -234,13 +236,17 @@ fn allele_key<'a>(base: u8, buf: &'a mut [u8; 4]) -> &'a str {
 }
 
 #[inline]
-fn push_ascii_base(dst: &mut String, b: u8) {
-    let ch = if b <= 0x20 || b >= 0x7F || matches!(b, b';' | b',') {
-        'N'
+fn sanitize_ascii_base(b: u8) -> u8 {
+    if b <= 0x20 || b >= 0x7F || matches!(b, b';' | b',') {
+        b'N'
     } else {
-        b as char
-    };
-    dst.push(ch);
+        b
+    }
+}
+
+#[inline]
+fn push_ascii_base(dst: &mut String, b: u8) {
+    dst.push(sanitize_ascii_base(b) as char);
 }
 
 #[inline]
@@ -394,6 +400,7 @@ impl<'a> CigarParser<'a> {
             splice: rustc_hash::FxHashSet::default(),
             mnp: BTreeMap::new(),
             mnp_obs: rustc_hash::FxHashMap::default(),
+            mnp_obs_total_buckets: 0,
             splice_count: rustc_hash::FxHashMap::default(),
             discordant_count: 0,
             total_reads,
@@ -942,11 +949,16 @@ impl<'a> CigarParser<'a> {
         let mut buf_s = std::mem::take(&mut self.scratch_s);
         let mut buf_ss = std::mem::take(&mut self.scratch_ss);
         let mut scratch_splice_key = std::mem::take(&mut self.scratch_splice_key);
-        let track_mnp_ctx = !self.svflag && self.config.compat.mnp_exact_right_fold;
-        let mut read_min_cov_pos = if has_pending_fwd && mate_alignment_start > 0 {
-            start_pos.min(mate_alignment_start)
-        } else {
-            start_pos
+        let track_mnp_ctx =
+            !self.svflag && !self.config.splice && self.config.compat.mnp_exact_right_fold;
+        let mut read_min_cov_pos: Option<i32> =
+            if has_pending_fwd && mate_alignment_start > 0 && start_pos <= read_start {
+                Some(mate_alignment_start.min(start_pos))
+            } else {
+                None
+            };
+        let upd_cov_min = |cur: &mut Option<i32>, p: i32| {
+            *cur = Some(cur.map_or(p, |m| m.min(p)));
         };
         let mut pos_ring = [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
 
@@ -980,6 +992,7 @@ impl<'a> CigarParser<'a> {
 
             match operator {
                 CigarKind::Skip => {
+                    read_min_cov_pos = None;
                     if track_mnp_ctx {
                         pos_ring = [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
                     }
@@ -1033,7 +1046,7 @@ impl<'a> CigarParser<'a> {
                         start_pos,
                         track_paired_rev,
                     ) {
-                        read_min_cov_pos = read_min_cov_pos.min(ws);
+                        upd_cov_min(&mut read_min_cov_pos, ws);
                     }
                     ci += 1;
                 }
@@ -1073,6 +1086,7 @@ impl<'a> CigarParser<'a> {
                     ci += 1;
                 }
                 CigarKind::Deletion => {
+                    read_min_cov_pos = None;
                     if track_mnp_ctx {
                         pos_ring = [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
                     }
@@ -1159,7 +1173,8 @@ impl<'a> CigarParser<'a> {
                                                 anchor_pos: 0,
                                                 anchor_len: 0,
                                                 is_ref,
-                                                base: qb.to_ascii_uppercase(),
+                                                covered: false,
+                                                base: sanitize_ascii_base(qb),
                                                 is_hq_base: qual_phred(&query_qual, sp_qidx)
                                                     >= self.config.base_qual,
                                             };
@@ -1206,6 +1221,28 @@ impl<'a> CigarParser<'a> {
                         if ch1 == b'N' || ch1 == b'n' {
                             if !in_u_rebalance && self.config.include_n {
                                 inc_cnt(&mut self.ref_coverage, start, 1);
+                                upd_cov_min(&mut read_min_cov_pos, start);
+                                if track_mnp_ctx {
+                                    if let Some(slot) = pos_ring.get_mut(
+                                        (start as usize) & (crate::variations::MNP_CTX_WINDOW - 1),
+                                    ) {
+                                        *slot = PosPileSlot {
+                                            ref_pos: start,
+                                            anchor_pos: 0,
+                                            anchor_len: 0,
+                                            is_ref: true,
+                                            covered: true,
+                                            base: sanitize_ascii_base(ch1),
+                                            is_hq_base: false,
+                                        };
+                                    }
+                                }
+                            } else {
+                                read_min_cov_pos = None;
+                                if track_mnp_ctx {
+                                    pos_ring =
+                                        [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
+                                }
                             }
                             start = start.saturating_add(1);
                             read_pos_inc += 1;
@@ -1545,11 +1582,13 @@ impl<'a> CigarParser<'a> {
                                                             anchor_pos: pos,
                                                             anchor_len: 1,
                                                             is_ref,
-                                                            base: ch1.to_ascii_uppercase(),
+                                                            covered: true,
+                                                            base: sanitize_ascii_base(ch1),
                                                             is_hq_base: is_hi,
                                                         };
                                                     }
                                                 }
+                                                upd_cov_min(&mut read_min_cov_pos, pos);
                                             } else {
                                                 self.add_variation_for_matching_part(
                                                     mapping_quality_i32,
@@ -1567,6 +1606,7 @@ impl<'a> CigarParser<'a> {
                                                     read_pos_exc as i32,
                                                     start,
                                                 );
+                                                upd_cov_min(&mut read_min_cov_pos, pos);
                                             }
                                         }
                                         if in_u_rebalance || track_paired_rev {
@@ -1601,45 +1641,82 @@ impl<'a> CigarParser<'a> {
                                             read_pos_exc as i32,
                                             start,
                                         );
-                                        if track_mnp_ctx && !grafted && !start_with_deletion {
-                                            self.record_mnp_ctx_obs(
-                                                pos,
-                                                &buf_s,
-                                                read_min_cov_pos,
-                                                &pos_ring,
-                                            );
-                                            let qb_usize = qbases.max(0) as usize;
-                                            let q_base_start = read_pos_inc
-                                                .saturating_add(1)
-                                                .saturating_sub(qb_usize);
-                                            let alen = qb_usize.min(255) as u8;
-                                            for off in qb_usize
-                                                .saturating_sub(crate::variations::MNP_CTX_WINDOW)
-                                                ..qb_usize
-                                            {
-                                                let cur_p = pos.saturating_add(
-                                                    i32::try_from(off).unwrap_or(i32::MAX),
+                                        if !grafted && !start_with_deletion {
+                                            if track_mnp_ctx {
+                                                self.record_mnp_ctx_obs(
+                                                    pos,
+                                                    &buf_s,
+                                                    read_min_cov_pos,
+                                                    &pos_ring,
                                                 );
-                                                let q_idx = q_base_start.saturating_add(off);
-                                                let qb =
-                                                    query_seq.get(q_idx).copied().unwrap_or(b'N');
-                                                let is_ref = u32::try_from(cur_p)
-                                                    .ok()
-                                                    .and_then(|p| self.get_ref_base(p))
-                                                    .is_some_and(|rb| rb == qb);
-                                                if let Some(slot) = pos_ring.get_mut(
-                                                    (cur_p as usize)
-                                                        & (crate::variations::MNP_CTX_WINDOW - 1),
-                                                ) {
-                                                    *slot = PosPileSlot {
-                                                        ref_pos: cur_p,
-                                                        anchor_pos: pos,
-                                                        anchor_len: alen,
-                                                        is_ref,
-                                                        base: qb.to_ascii_uppercase(),
-                                                        is_hq_base: qual_phred(&query_qual, q_idx)
-                                                            >= self.config.base_qual,
-                                                    };
+                                                let qb_usize = qbases.max(0) as usize;
+                                                let q_base_start = read_pos_inc
+                                                    .saturating_add(1)
+                                                    .saturating_sub(qb_usize);
+                                                let alen = qb_usize.min(255) as u8;
+                                                for off in qb_usize.saturating_sub(
+                                                    crate::variations::MNP_CTX_WINDOW,
+                                                )
+                                                    ..qb_usize
+                                                {
+                                                    let cur_p = pos.saturating_add(
+                                                        i32::try_from(off).unwrap_or(i32::MAX),
+                                                    );
+                                                    let q_idx = q_base_start.saturating_add(off);
+                                                    let qb = query_seq
+                                                        .get(q_idx)
+                                                        .copied()
+                                                        .unwrap_or(b'N');
+                                                    let is_ref = u32::try_from(cur_p)
+                                                        .ok()
+                                                        .and_then(|p| self.get_ref_base(p))
+                                                        .is_some_and(|rb| rb == qb);
+                                                    if let Some(slot) = pos_ring.get_mut(
+                                                        (cur_p as usize)
+                                                            & (crate::variations::MNP_CTX_WINDOW
+                                                                - 1),
+                                                    ) {
+                                                        *slot = PosPileSlot {
+                                                            ref_pos: cur_p,
+                                                            anchor_pos: pos,
+                                                            anchor_len: alen,
+                                                            is_ref,
+                                                            covered: true,
+                                                            base: sanitize_ascii_base(qb),
+                                                            is_hq_base: qual_phred(
+                                                                &query_qual,
+                                                                q_idx,
+                                                            ) >= self.config.base_qual,
+                                                        };
+                                                    }
+                                                }
+                                            }
+                                            upd_cov_min(&mut read_min_cov_pos, pos);
+                                        } else {
+                                            if track_mnp_ctx {
+                                                pos_ring = [PosPileSlot::default();
+                                                    crate::variations::MNP_CTX_WINDOW];
+                                            }
+                                            if start_with_deletion {
+                                                read_min_cov_pos = if moffset > 0 {
+                                                    Some(
+                                                        start
+                                                            .saturating_add(ddlen)
+                                                            .saturating_add(1),
+                                                    )
+                                                } else {
+                                                    None
+                                                };
+                                            } else {
+                                                let shift = if buf_s.starts_with('+')
+                                                    && buf_s.contains('&')
+                                                {
+                                                    1
+                                                } else {
+                                                    0
+                                                };
+                                                if qbases > shift {
+                                                    upd_cov_min(&mut read_min_cov_pos, pos);
                                                 }
                                             }
                                         }
@@ -1673,6 +1750,7 @@ impl<'a> CigarParser<'a> {
                                     let cov_pos = start.saturating_sub(qi).saturating_add(1);
                                     if cov_pos >= region_start && cov_pos <= region_end {
                                         inc_cnt(&mut self.ref_coverage, cov_pos, 1);
+                                        upd_cov_min(&mut read_min_cov_pos, cov_pos);
                                     }
                                 }
                                 if start_with_deletion {
@@ -1682,7 +1760,75 @@ impl<'a> CigarParser<'a> {
                                     if first <= last {
                                         self.record_deletion_ref_coverage(first, last);
                                     }
+                                    read_min_cov_pos = None;
+                                    if track_mnp_ctx {
+                                        pos_ring = [PosPileSlot::default();
+                                            crate::variations::MNP_CTX_WINDOW];
+                                    }
+                                } else if track_mnp_ctx && !grafted {
+                                    let qb_usize = qbases.max(0) as usize;
+                                    let q_base_start =
+                                        read_pos_inc.saturating_add(1).saturating_sub(qb_usize);
+                                    let alen = qb_usize.min(255) as u8;
+                                    for off in qb_usize
+                                        .saturating_sub(crate::variations::MNP_CTX_WINDOW)
+                                        ..qb_usize
+                                    {
+                                        let cur_p = pos
+                                            .saturating_add(i32::try_from(off).unwrap_or(i32::MAX));
+                                        let q_idx = q_base_start.saturating_add(off);
+                                        let qb = query_seq.get(q_idx).copied().unwrap_or(b'N');
+                                        let is_ref = u32::try_from(cur_p)
+                                            .ok()
+                                            .and_then(|p| self.get_ref_base(p))
+                                            .is_some_and(|rb| rb == qb);
+                                        if let Some(slot) = pos_ring.get_mut(
+                                            (cur_p as usize)
+                                                & (crate::variations::MNP_CTX_WINDOW - 1),
+                                        ) {
+                                            *slot = PosPileSlot {
+                                                ref_pos: cur_p,
+                                                anchor_pos: pos,
+                                                anchor_len: alen,
+                                                is_ref,
+                                                covered: cur_p >= region_start
+                                                    && cur_p <= region_end,
+                                                base: sanitize_ascii_base(qb),
+                                                is_hq_base: qual_phred(&query_qual, q_idx)
+                                                    >= self.config.base_qual,
+                                            };
+                                        }
+                                    }
                                 }
+                            } else if track_mnp_ctx
+                                && !in_u_rebalance
+                                && !grafted
+                                && buf_ss.is_empty()
+                                && pos >= 1
+                            {
+                                let is_ref = u32::try_from(pos)
+                                    .ok()
+                                    .and_then(|p| self.get_ref_base(p))
+                                    .is_some_and(|rb| rb == ch1);
+                                if let Some(slot) = pos_ring.get_mut(
+                                    (pos as usize) & (crate::variations::MNP_CTX_WINDOW - 1),
+                                ) {
+                                    *slot = PosPileSlot {
+                                        ref_pos: pos,
+                                        anchor_pos: 0,
+                                        anchor_len: 0,
+                                        is_ref,
+                                        covered: false,
+                                        base: sanitize_ascii_base(ch1),
+                                        is_hq_base: q >= self.config.base_qual,
+                                    };
+                                }
+                            }
+                        } else {
+                            read_min_cov_pos = None;
+                            if track_mnp_ctx {
+                                pos_ring =
+                                    [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
                             }
                         }
 
@@ -2812,7 +2958,7 @@ impl<'a> CigarParser<'a> {
         in_u_rebalance: bool,
         track_paired_rev: bool,
         mate_alignment_start: i32,
-        read_min_cov_pos: &mut i32,
+        read_min_cov_pos: &mut Option<i32>,
     ) -> usize {
         let cigar_element_len = cigar_elements.get(ci).map_or(0, |&(l, _)| l);
         if self.skip_indel_next_to_intron(cigar_elements, ci) {
@@ -2971,6 +3117,9 @@ impl<'a> CigarParser<'a> {
                                     1,
                                 );
                             }
+                            let cov_p = *start;
+                            *read_min_cov_pos =
+                                Some(read_min_cov_pos.map_or(cov_p, |m| m.min(cov_p)));
                         }
                     }
                 }
@@ -3181,7 +3330,10 @@ impl<'a> CigarParser<'a> {
                         ttref.pq = tmpq;
                         ttref.nm += adjusted_nm.saturating_sub(nmoff) as f64;
                         inc_cnt(&mut self.ref_coverage, insertion_position, 1);
-                        *read_min_cov_pos = (*read_min_cov_pos).min(insertion_position);
+                        *read_min_cov_pos = Some(
+                            read_min_cov_pos
+                                .map_or(insertion_position, |m| m.min(insertion_position)),
+                        );
                         if track_paired_rev
                             && ref_base_char != b'+'
                             && insertion_position >= region_start
@@ -3194,6 +3346,13 @@ impl<'a> CigarParser<'a> {
             }
         }
 
+        if multoffs > 0 {
+            *read_min_cov_pos = if !in_u_rebalance && *offset > 0 {
+                Some(start.saturating_add(i32::try_from(multoffs).unwrap_or(i32::MAX)))
+            } else {
+                None
+            };
+        }
         *read_pos_inc += cigar_element_len as usize + *offset as usize + multoffp;
         *read_pos_exc += cigar_element_len as usize + *offset as usize + multoffp;
         *start = start
@@ -3708,20 +3867,23 @@ impl<'a> CigarParser<'a> {
         &mut self,
         pos: i32,
         key_str: &str,
-        read_min_cov_pos: i32,
+        read_min_cov_pos: Option<i32>,
         pos_ring: &[PosPileSlot; crate::variations::MNP_CTX_WINDOW],
     ) {
-        let gap = i64::from(pos)
-            .saturating_sub(i64::from(read_min_cov_pos))
-            .clamp(0, i64::from(u32::MAX)) as u32;
+        let raw_gap = read_min_cov_pos.map_or(0, |m| {
+            i64::from(pos)
+                .saturating_sub(i64::from(m))
+                .clamp(0, i64::from(u32::MAX)) as u32
+        });
+        let quant_gap = crate::variations::quantize_mnp_cov_gap(raw_gap);
         let mut ctx = crate::variations::MnpContextKey {
-            unwalked_cov_gap: gap,
+            unwalked_cov_gap: quant_gap,
             ..Default::default()
         };
         let mut up_len = 0usize;
         for u in 0..crate::variations::MNP_CTX_WINDOW {
             let target_p = pos.saturating_sub((u + 1) as i32);
-            if target_p < read_min_cov_pos || target_p < 1 {
+            if target_p < 1 {
                 break;
             }
             let Some(slot) =
@@ -3736,6 +3898,9 @@ impl<'a> CigarParser<'a> {
                 *dst = slot.base;
             }
             let bit = 1u16.checked_shl(u as u32).unwrap_or(0);
+            if slot.covered {
+                ctx.up_cov_mask |= bit;
+            }
             if slot.is_hq_base {
                 ctx.up_hq_mask |= bit;
             }
@@ -3759,16 +3924,22 @@ impl<'a> CigarParser<'a> {
         };
         if let Some(cnt) = site_map.get_mut(&ctx) {
             *cnt = cnt.saturating_add(1);
-        } else if site_map.len() >= crate::variations::MAX_MNP_CTX_BUCKETS_PER_SITE {
+        } else if site_map.len() >= crate::variations::MAX_MNP_CTX_BUCKETS_PER_SITE
+            || self.mnp_obs_total_buckets >= crate::variations::MAX_MNP_OBS_TOTAL_BUCKETS
+        {
             let fallback = crate::variations::MnpContextKey {
-                unwalked_cov_gap: gap,
-                up_len: 0,
+                unwalked_cov_gap: quant_gap,
                 ..Default::default()
             };
-            let entry = site_map.entry(fallback).or_default();
-            *entry = entry.saturating_add(1);
+            if let Some(cnt) = site_map.get_mut(&fallback) {
+                *cnt = cnt.saturating_add(1);
+            } else {
+                site_map.insert(fallback, 1);
+                self.mnp_obs_total_buckets = self.mnp_obs_total_buckets.saturating_add(1);
+            }
         } else {
             site_map.insert(ctx, 1);
+            self.mnp_obs_total_buckets = self.mnp_obs_total_buckets.saturating_add(1);
         }
     }
 

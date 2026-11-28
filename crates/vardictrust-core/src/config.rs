@@ -599,7 +599,6 @@ impl CompatProfile {
 
     /// Construct a [`CompatProfile`] from a 41-bit bitmask (`bit i` controls switch `i`).
     pub fn from_mask(mask: u64) -> Self {
-        const { assert!(COMPAT_SWITCH_COUNT < 64) };
         let active_mask = mask & ((1u64 << COMPAT_SWITCH_COUNT) - 1);
         let mut p = COMPAT_VARDICTJAVA_1_8_3;
         p.target = if active_mask == 0 {

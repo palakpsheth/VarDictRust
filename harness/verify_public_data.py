@@ -2236,7 +2236,7 @@ def run_suite_wave6(
     *,
     include_exome: bool = False,
 ) -> None:
-    print("[Wave-6 & 12-Modality] Running 38-switch invariants & multi-cohort truth evaluations (0 rtg format)...")
+    print("[Wave-6 & 12-Modality] Running 41-switch invariants & multi-cohort truth evaluations (0 rtg format)...")
     g4 = str(p.g4_dir)
     w4 = str(p.wave4_dir)
 
@@ -2977,7 +2977,7 @@ use vardictrust_core::config::{
     CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
 };
 
-fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, hg19: &str, vjb: &str, threads: usize) -> (usize, u64) {
+fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, hg19: &str, hg1k: &str, vjb: &str, threads: usize) -> (usize, u64) {
     let mut total_rows = 0usize;
     let mut hash: u64 = 0xcbf29ce484222325;
     let fnv = |h: &mut u64, bytes: &[u8]| {
@@ -2987,8 +2987,8 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
         }
     };
 
-    // 1. SEQC2 HCC1395|BL somatic slice + 2. GIAB HG002 germline -u + 3. BRCA2 adaptor + 4. Colo829 SV + 5. Illumina paired amplicon + 6. SEQC2 HCC1395 unspanned lgins30 slice
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 6] = [
+    // 1. SEQC2 HCC1395|BL somatic slice + 2. GIAB HG002 germline -u + 3. BRCA2 adaptor + 4. Colo829 SV + 5. Illumina paired amplicon + 6. SEQC2 HCC1395 unspanned lgins30 slice + 7. StrongLOH chr21 somatic LOH slice
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 7] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -3046,6 +3046,15 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             false,
             Vec::new(),
         ),
+        (
+            hg1k,
+            format!("{vjb}/TumorA.StrongLOH.chr21.bam|{vjb}/NormalA.StrongLOH.chr21.bam"),
+            Some("21:11057800-11058100"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
@@ -3069,6 +3078,10 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             compat: prof,
             ..Config::default()
         };
+        if bam.contains("StrongLOH.chr21.bam") {
+            cfg.min_reads = 2;
+            cfg.map_qual = Some(10);
+        }
         if *is_amp && !prof.paired_somatic_amplicon {
             let mut sink = Vec::new();
             assert!(
@@ -3102,14 +3115,14 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    assert!(args.len() >= 7, "ablation_driver expected >= 6 arguments, got {}", args.len() - 1);
-    let (g4, w4, grch38, giab, hg19, vjb) = (&args[1], &args[2], &args[3], &args[4], &args[5], &args[6]);
-    let threads: usize = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
+    assert!(args.len() >= 8, "ablation_driver expected >= 7 arguments, got {}", args.len() - 1);
+    let (g4, w4, grch38, giab, hg19, hg1k, vjb) = (&args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7]);
+    let threads: usize = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
     let switches = CompatProfile::all_switches();
     assert_eq!(switches.len(), COMPAT_SWITCH_COUNT);
 
-    let (vj_rows, vj_hash) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, vjb, threads);
-    let (off_rows, off_hash) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, vjb, threads);
+    let (vj_rows, vj_hash) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
+    let (off_rows, off_hash) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
     assert_ne!(vj_hash, off_hash, "COMPAT_OFF must differ from COMPAT_VARDICTJAVA_1_8_3 on real data");
 
     let mut active_deltas = 0usize;
@@ -3120,8 +3133,8 @@ fn main() {
         let sw_num = idx + 1;
         let only_p = CompatProfile::only_switch(idx).expect("only_switch");
         let loo_p = CompatProfile::without_switch(idx).expect("without_switch");
-        let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, vjb, threads);
-        let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, vjb, threads);
+        let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
+        let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
         if o_hash != vj_hash || l_hash != off_hash {
             active_deltas += 1;
         }
@@ -3133,8 +3146,8 @@ fn main() {
         }
         if sw_num == 39 {
             assert!(
-                o_hash != vj_hash || l_hash != off_hash,
-                "Switch 39 (somatic_loh_homozygous_alt) must exhibit live real-BAM ablation delta"
+                o_hash != vj_hash && l_hash != off_hash,
+                "Switch 39 (somatic_loh_homozygous_alt) must exhibit live real-BAM only_39 & loo_39 deltas"
             );
         }
         if sw_num == 40 {
@@ -3195,6 +3208,7 @@ fn main() {
                 p.grch38_ref,
                 p.giab_ref,
                 p.fa_hg19,
+                p.fa_hg1k,
                 p.vj_bams,
                 str(cache.threads_per_job),
             ],

@@ -5,12 +5,12 @@ use vardictrust_core::config::{
     CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::realign::{
-    adj_snv, find_35_match, find_35_match_compat, find_bp, realign_indels,
+    adj_snv, adjust_mnp, find_35_match, find_35_match_compat, find_bp, realign_indels,
 };
 use vardictrust_core::reference::{LoadedRegion, Reference};
 use vardictrust_core::regions::Region;
 use vardictrust_core::types::Pos1;
-use vardictrust_core::variations::{Sclip, Variation, VariationData, VariationMap};
+use vardictrust_core::variations::{MnpContextKey, Sclip, Variation, VariationData, VariationMap};
 
 /// 12-byte header + 2 * 258 bp max overhang.
 const MAX_FUZZ_INPUT_BYTES: usize = 528;
@@ -38,7 +38,7 @@ fn populate_sclip(sclip: &mut Sclip, overhang: &[u8], tie_probe: bool) {
     sclip.variation.mqmean = 480.0;
     sclip.variation.pstd = true;
     sclip.variation.qstd = true;
-    for (idx, &raw) in overhang.iter().take(24).enumerate() {
+    for (idx, &raw) in overhang.iter().take(48).enumerate() {
         let pos_in_clip = idx as i32;
         let maj_base = match raw {
             b'A' | b'C' | b'G' | b'T' => raw,
@@ -172,11 +172,12 @@ fuzz_target!(|data: &[u8]| {
     vmap.map.insert((alt_b as char).to_string(), snv_var);
     vd.non_insertion_variants.insert(anchor, vmap);
 
-    // 3' soft-clip at `anchor`: 1-bp vs multi-bp overhang starting with `alt_b`
+    // 3' soft-clip at `anchor`: 1-bp vs multi-bp (up to 48 bp) overhang starting with `alt_b`
+    // so both `adj_snv` (`Switch 37`) and `realignlgins30` (`Switch 41`) are actively fuzzed.
     let sclip_len = if (mode_byte & 2) != 0 {
         1usize
     } else {
-        seq3.len().clamp(2, 16)
+        seq3.len().clamp(2, 48)
     };
     let mut clip3_bytes = Vec::with_capacity(sclip_len);
     clip3_bytes.push(alt_b);
@@ -193,15 +194,71 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut sc3 = Sclip::new();
     populate_sclip(&mut sc3, &clip3_bytes, tie_probe);
-    vd.soft_clips_3_end.insert(anchor, sc3);
+    let p3_sep = i32::from(data[1] as i8).clamp(-32, 32);
+    let p3 = anchor.saturating_add(p3_sep).clamp(1, chr_len as i32);
+    vd.soft_clips_3_end.insert(p3, sc3);
 
     if !seq5.is_empty() {
         let mut sc5 = Sclip::new();
         populate_sclip(&mut sc5, seq5, tie_probe);
-        vd.soft_clips_5_end
-            .insert(anchor.saturating_add(6).min(chr_len as i32), sc5);
+        vd.soft_clips_5_end.insert(anchor, sc5);
     }
 
+    // Seed a 3-bp MNP + partial prefix/suffix sub-variants and `mnp_obs` buckets so
+    // `adjust_mnp` (`Switch 40`, `mnp_exact_right_fold`) is actively fuzzed.
+    if anchor.saturating_add(3) <= chr_len as i32 {
+        let mnp_pos = anchor;
+        let suf_pos = anchor + 2;
+        vd.ref_coverage.entry(mnp_pos).or_insert(16);
+        vd.mnp
+            .entry(mnp_pos)
+            .or_default()
+            .insert("G&TG".to_string(), 5);
+        let mut mnp_v = Variation::new();
+        mnp_v.cnt = 5;
+        mnp_v.fwd = 3;
+        mnp_v.rev = 2;
+        mnp_v.hicnt = 5;
+        mnp_v.pmean = 100.0;
+        mnp_v.qmean = 185.0;
+        mnp_v.mqmean = 300.0;
+        vd.non_insertion_variants
+            .get_or_put_with(mnp_pos, VariationMap::new)
+            .map
+            .insert("G&TG".to_string(), mnp_v);
+
+        let mut suf_v = Variation::new();
+        suf_v.cnt = 2;
+        suf_v.fwd = 1;
+        suf_v.rev = 1;
+        suf_v.hicnt = 2;
+        suf_v.pmean = 20.0;
+        suf_v.qmean = 74.0;
+        suf_v.mqmean = 120.0;
+        vd.non_insertion_variants
+            .get_or_put_with(suf_pos, VariationMap::new)
+            .map
+            .insert("G".to_string(), suf_v);
+
+        if config.compat.mnp_exact_right_fold {
+            let mut ck = MnpContextKey::default();
+            ck.unwalked_cov_gap = u32::from(data[2] % 8);
+            ck.up_len = 2;
+            ck.up_seq[0] = b'T';
+            ck.up_seq[1] = b'G';
+            ck.up_cov_mask = u16::from(data[3] & 0b11);
+            ck.up_hq_mask = u16::from((data[3] >> 2) & 0b11);
+            ck.up_anchor_len[1] = 1;
+            vd.mnp_obs
+                .entry(suf_pos)
+                .or_default()
+                .entry("G".to_string())
+                .or_default()
+                .insert(ck, 2);
+        }
+    }
+
+    adjust_mnp(&reference, "chr1", chr_len, &region, &config, &mut vd);
     realign_indels(
         None,
         &mut reference,

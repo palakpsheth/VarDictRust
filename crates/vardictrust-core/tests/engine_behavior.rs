@@ -10481,7 +10481,7 @@ mod vcf_all_alleles_and_compat_off {
     }
 
     #[test]
-    fn compat_all_38_switches_four_law_isolation_matrix() {
+    fn compat_all_switches_four_law_isolation_matrix() {
         use std::time::{Duration, Instant};
         use vardictrust_core::config::{CompatProfile, COMPAT_SWITCH_COUNT};
         use vardictrust_core::types::round_half_even_compat;
@@ -12536,7 +12536,7 @@ mod vcf_all_alleles_and_compat_off {
                 ("SRR7890879.11836997_r", 147, 65, b"CCAGCGCCGCGCTCTGGGACCGCTCGGGCTCCGCGGGGCAGGGCGCCGCCTCAGCCGGGGCGCACAGCTGCTCCGGGCTGCCGGTGGCGGCGCTGGGACCGGCCAGAGGGGCGCGCACGCCCAGGGGCAGGGGCTTCCTCTCCAGGACCG", b"JJJJJJJJJJJFJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
                 ("SRR7890879.35296795", 99, 71, b"CCGCGCTCTGGGACCGCTCGGGCTCCGCGGGGCAGGGCGCCGCCTCAGCCGGGGCGCACAGCTGCTCCGGGCTGCCGGTGGCGGCGCTGGGACCGGCCAGAGGGGCGCGCACGCCCAGGGGCAGGGGCTTCCTCTCCAGGACCGTCCGCG", b"AAAFFJJJFFJJJJJJJJJJJJJJJJJJJJJJJJFJJJJFJFJJJJJJJJFJFAAJJJFJJJJJJJJJFFJJJJJJ<JJJJJJJJJJJJF<FJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJFJFJJJJJJFJJ<"),
                 ("SRR7890879.35296795_r", 147, 76, b"CTCTGGGACCGCTCGGGCTCCGCGGGGCAGGGCGCCGCCTCAGCCGGGGCGCACAGCTGCTCCGGGCTGCCGGTGGCGGCGCTGGGACCGGCCAGAGGGGCGCGCACGCCCAGGGGCAGGGGCTTCCTCTCCAGGACCGTCCGCGGCTCG", b"JJJJJF<JJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
-                ("SRR7890879.3715169_r", 147, 94, b"TCCGCGGGGCAGGGCGCCGCCTCAGCCGGGGCGCACAGCTGCTCCGGGCTGCGGGCGGCGGCGCTGGGACCGGCCAGAGGGGCGCGCACGCCCAGGGGCAGGGGCTTCCTCTCCAGGACCGTCCGCGGCTCGTCGGCCGGAGCGAACACC", b"FA-JFJJJJJJJJJJJJJJJF7JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+                ("SRR7890879.3715169_r", 147, 94, b"TCCGCGGGGCAGGGCGCCGCCTCAGCCGGGGCGCACAGCTGCTCCGGGCTGCGGGCGGCGGCGCTGGGACCGGCCAGAGGGGCGCGCACGCCCAGGGGCAGGGGCTTCCTCTCCAGGACCGTCCGCGGCTCGTCGGCCGGAGCGAACACC", b"FA-JFJJJJJJJJJJJJJJJF7JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
             ];
             let mut recs = Vec::with_capacity(real_seqc2_reads.len());
             for (qname, flag, start_1, seq, qual_ascii) in real_seqc2_reads {
@@ -12576,7 +12576,7 @@ mod vcf_all_alleles_and_compat_off {
                 ("SRR7890879.15693824", 99, 119, &[(150, Kind::Match)], b"CCACACGTCGCCCTCGTTCCCAGTGTAGAAGAAGATGGGCCCCTCGCCCCGGACCCAGAACCTGTCTGTGGGGAGGGCGGATGAGGCGAGGGTGCCGGGGGGCGGCGGGACGGCGGGGGCGGCCGGGCCGGGGCCGGGGTCTCACCCGAC", b"AAAFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJAJJJJFJJJJJJJJFJ"),
                 ("SRR7890879.15694276", 1123, 119, &[(150, Kind::Match)], b"CCACACGTCGCCCTCGTTCCCAGTGTAGAAGAAGATGGGCCCCTCGCCCCGGACCCAGAACCTGTCTGTGGGGAGGGCGGATGAGGCGAGGGTGCCGGGGGGCGGCGGGACGGCGGGGGCGGCCGGGCCGGGGCCGGGGTCTCACCCGAC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
                 ("SRR7890879.29239503", 163, 242, &[(71, Kind::Match), (79, Kind::SoftClip)], b"CGGGCCGGGGCCGGGGTCTCACCCGACACCAGGAAGCGCTGGGGGAAGGTCTTGTTGCCGAAGCGCTCGAAAGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTAGATCTCGGTGGTCGCCGTATCATTAAAAAAAAAATTTTTTTAAAC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ7-77-"),
-                ("SRR7890879.32386638", 1187, 242, &[(71, Kind::Match), (79, Kind::SoftClip)], b"CGGGCCGGGGCCGGGGTCTCACCCGACACCAGGAAGCGCTGGGGGAAGGTCTTGTTGCCGAAGCGCTCGAAAGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTAGATCTCGGTGGTCGCCGTATCATTAAAAAAAAAGAGTAATAGGCG", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJAJJAJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ---7--7--------"),
+                ("SRR7890879.32386638", 1187, 242, &[(71, Kind::Match), (79, Kind::SoftClip)], b"CGGGCCGGGGCCGGGGTCTCACCCGACACCAGGAAGCGCTGGGGGAAGGTCTTGTTGCCGAAGCGCTCGAAAGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGTAGATCTCGGTGGTCGCCGTATCATTAAAAAAAAAGAGTAATAGGCG", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJAJJAJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ---7--7--------"),
                 ("SRR7890879.35375301", 1123, 242, &[(138, Kind::Match), (12, Kind::SoftClip)], b"CGGGCCGGGGCCGGGGTCTCACCCGACACCAGGAAGCGCTGGGGGAAGGTCTTGTTGCCGAAGCGCTCGAAGTTGAAGTGGTCCAGACGCTGCTGGAAGAAGCGCTCCTGGAAGCCGGGGTCCGGGGCCCTGCGGGCTAGATCGGAAGAG", b"AAFAFJJJJJJJJJJJJJJJJJJJJJFJJJJJJJFJJJJ-FJJFJJJJJ<JJJJA<JAJJJFJJJJFJJJFJJJJJJJJFJJFJJJFAJJJJJFFFJFJJJJJJFJFFJFJ<FJJJJJJJ-A<JFJJJJFFJJFJJJJFJJJJJFFFJAF"),
                 ("SRR7890879.35375344", 99, 242, &[(138, Kind::Match), (12, Kind::SoftClip)], b"CGGGCCGGGGCCGGGGTCTCACCCGACACCAGGAAGCGCTGGGGGAAGGTCTTGTTGCCGAAGCGCTCGAAGTTGAAGTGGTCCAGACGCTGCTGGAAGAAGCGCTCCTGGAAGCCGGGGTCCGGGGCCCTGCGGGCTAGATCGGAAGAG", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJAJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
                 ("SRR7890879.35375709", 1123, 242, &[(138, Kind::Match), (12, Kind::SoftClip)], b"CGGGCCGGGGCCGGGGTCTCACCCGACACCAGGAAGCGCTGGGGGAAGGTCTTGTTGCCGAAGCGCTCGAAGTTGAAGTGGTCCAGACGCTGCTGGAAGAAGCGCTCCTGGAAGCCGGGGTCCGGGGCCCTGCGGGCTAGATCGGAAGAG", b"AAFFFJJJJJJJJJJJJJJJJJJJJAFJJFJJJFJJJJJJJJJJJJJJJFJ<FJJJJJJJJJJJJJJJJJJJJJJJJJJJJAFJJJJJJJFJJAJJJJJFFJJJJFJFFJJJJJJJJJJJAFJJJJJJJJJJJJJJJ7<JAJJJJFJJJJ"),
@@ -14715,7 +14715,8 @@ mod vcf_all_alleles_and_compat_off {
     /// 1. Switch 39 (`somatic_loh_homozygous_alt`): `TumorA.StrongLOH.chr21.bam|NormalA.StrongLOH.chr21.bam`
     ///    (`hg1k.fa`, `21:11057800-11075100`, `21:11057949 T>C` and `21:11074966 T>C`: `Germline -> LikelyLOH`).
     /// 2. Switch 40 (`mnp_exact_right_fold`): `Colo829.chr20.DUPDiscSV.bam` (`hg19.fa`, `chr20:47131019-47131329`,
-    ///    `chr20:47131169 CCCA->TGCG`: `DP=20 -> DP=19` on trans read `K00172:44:H5LWLBBXX:1:2111:6228:20234`).
+    ///    `chr20:47131169 CCCA->TGCG`: `DP=20 -> DP=19` on cis read `K00172:44:H5LWLBBXX:8:2104:9567:40121`,
+    ///    `flag=99`, `150M` at `47131090`, `TGCG` `q=[37,32,37,22]` splitting into `T&G` at `47131169` + `G` at `47131172`).
     /// 3. Switch 41 (`strict_unspanned_lgins_stitch`): `Colo829.chr10.LGINS30.bam` (`hg19.fa`,
     ///    `chr10:127800917-127802207`, `+27 bp` at `127801374`) and `HCC2218_BL_realigins.bam|HCC2218_C_realigins.bam`
     ///    (`hg19.fa`, `chrX:7811670-7811868`, `+45 bp` at `7811764`) preserved identically under `--compat=off`.
@@ -14764,7 +14765,8 @@ mod vcf_all_alleles_and_compat_off {
             ..loh_base
         })
         .expect("StrongLOH loo38");
-        for pos_str in ["21\t11057949\t.\tT\tC\t", "21\t11074966\t.\tT\tC\t"] {
+        let loh_targets = ["21\t11057949\t.\tT\tC\t", "21\t11074966\t.\tT\tC\t"];
+        for pos_str in loh_targets {
             assert!(
                 extract_variants(&loh_vj)
                     .iter()
@@ -14784,6 +14786,18 @@ mod vcf_all_alleles_and_compat_off {
                 "expected {pos_str} STATUS=LikelyLOH under --compat=off"
             );
         }
+        let loh_off_non_target: Vec<String> = extract_variants(&loh_off)
+            .into_iter()
+            .filter(|r| !loh_targets.iter().any(|t| r.starts_with(t)))
+            .collect();
+        let loh_loo38_non_target: Vec<String> = extract_variants(&loh_loo38)
+            .into_iter()
+            .filter(|r| !loh_targets.iter().any(|t| r.starts_with(t)))
+            .collect();
+        assert_eq!(
+            loh_off_non_target, loh_loo38_non_target,
+            "Switch 39 diff on StrongLOH must be strictly confined to target LOH loci"
+        );
 
         // 2. Switch 40 (`index 39`, `mnp_exact_right_fold`) on committed `Colo829.chr20.DUPDiscSV.bam`
         let dup_base = Config {
@@ -14815,27 +14829,40 @@ mod vcf_all_alleles_and_compat_off {
             ..dup_base
         })
         .expect("DUPDiscSV loo39");
+        let dup_target = "chr20\t47131169\t.\tCCCA\tTGCG\t";
         assert!(
             extract_variants(&dup_vj)
                 .iter()
-                .any(|r| r.starts_with("chr20\t47131169\t.\tCCCA\tTGCG\t") && r.contains(";DP=20;")),
+                .any(|r| r.starts_with(dup_target) && r.contains(";DP=20;")),
             "expected chr20:47131169 CCCA->TGCG DP=20 in --compat=vardictjava"
         );
         assert!(
             extract_variants(&dup_loo39)
                 .iter()
-                .any(|r| r.starts_with("chr20\t47131169\t.\tCCCA\tTGCG\t") && r.contains(";DP=20;")),
+                .any(|r| r.starts_with(dup_target) && r.contains(";DP=20;")),
             "expected chr20:47131169 CCCA->TGCG DP=20 in without_switch(39)"
         );
         assert!(
             extract_variants(&dup_off)
                 .iter()
-                .any(|r| r.starts_with("chr20\t47131169\t.\tCCCA\tTGCG\t") && r.contains(";DP=19;")),
+                .any(|r| r.starts_with(dup_target) && r.contains(";DP=19;")),
             "expected chr20:47131169 CCCA->TGCG DP=19 in --compat=off"
+        );
+        let dup_off_non_target: Vec<String> = extract_variants(&dup_off)
+            .into_iter()
+            .filter(|r| !r.starts_with("chr20\t47131169\t"))
+            .collect();
+        let dup_loo39_non_target: Vec<String> = extract_variants(&dup_loo39)
+            .into_iter()
+            .filter(|r| !r.starts_with("chr20\t47131169\t"))
+            .collect();
+        assert_eq!(
+            dup_off_non_target, dup_loo39_non_target,
+            "Switch 40 diff on DUPDiscSV must be strictly confined to chr20:47131169"
         );
 
         // 3. Switch 41 (`index 40`, `strict_unspanned_lgins_stitch`) preserves committed `LGINS30` (+27bp) and `HCC2218` (+45bp)
-        let lgins_off = run_core_vcf(&Config {
+        let lgins_base = Config {
             reference: ref_hg19.to_string_lossy().into_owned(),
             bam: vj_bams
                 .join("Colo829.chr10.LGINS30.bam")
@@ -14846,10 +14873,18 @@ mod vcf_all_alleles_and_compat_off {
             region: Some("chr10:127800917-127802207".to_string()),
             freq: 0.001,
             af_threshold: 0.001,
-            compat: COMPAT_OFF,
             ..Config::default()
+        };
+        let lgins_off = run_core_vcf(&Config {
+            compat: COMPAT_OFF,
+            ..lgins_base.clone()
         })
         .expect("LGINS30 off");
+        let lgins_loo40 = run_core_vcf(&Config {
+            compat: CompatProfile::without_switch(40).unwrap(),
+            ..lgins_base
+        })
+        .expect("LGINS30 loo40");
         assert!(
             extract_variants(&lgins_off).iter().any(|r| {
                 r.starts_with("chr10\t127801374\t.\tG\tGGAAACTCCTGAAACCCAGTGTCCTCCT\t")
@@ -14858,8 +14893,13 @@ mod vcf_all_alleles_and_compat_off {
             }),
             "Colo829.chr10.LGINS30.bam +27bp insertion must stay PASS VD=3 under --compat=off, got:\n{lgins_off}"
         );
+        assert_eq!(
+            extract_variants(&lgins_off),
+            extract_variants(&lgins_loo40),
+            "Switch 41 must preserve full callset equality on Colo829.chr10.LGINS30.bam"
+        );
 
-        let hcc_off = run_core_vcf(&Config {
+        let hcc_base = Config {
             reference: ref_hg19.to_string_lossy().into_owned(),
             bam: format!(
                 "{}|{}",
@@ -14871,10 +14911,18 @@ mod vcf_all_alleles_and_compat_off {
             region: Some("chrX:7811670-7811868".to_string()),
             freq: 0.001,
             af_threshold: 0.001,
-            compat: COMPAT_OFF,
             ..Config::default()
+        };
+        let hcc_off = run_core_vcf(&Config {
+            compat: COMPAT_OFF,
+            ..hcc_base.clone()
         })
         .expect("HCC2218 off");
+        let hcc_loo40 = run_core_vcf(&Config {
+            compat: CompatProfile::without_switch(40).unwrap(),
+            ..hcc_base
+        })
+        .expect("HCC2218 loo40");
         assert!(
             extract_variants(&hcc_off).iter().any(|r| {
                 r.starts_with(
@@ -14883,6 +14931,27 @@ mod vcf_all_alleles_and_compat_off {
                     && r.contains("STATUS=StrongLOH;")
             }),
             "HCC2218_C_realigins.bam +45bp insertion must stay PASS StrongLOH under --compat=off, got:\n{hcc_off}"
+        );
+        assert_eq!(
+            extract_variants(&hcc_off)
+                .into_iter()
+                .filter(|r| !r.starts_with("chrX\t7811821\t"))
+                .collect::<Vec<_>>(),
+            extract_variants(&hcc_loo40)
+                .into_iter()
+                .filter(|r| !r.starts_with("chrX\t7811821\t"))
+                .collect::<Vec<_>>(),
+            "Switch 41 diff on HCC2218_BL|HCC2218_C must be strictly confined to chrX:7811821 (where rejecting the unspanned 7811812..7811818 repeat stitch preserves BL VD=3 instead of false StrongLOH VD=0)"
+        );
+        assert!(
+            extract_variants(&hcc_loo40)
+                .iter()
+                .any(|r| r.starts_with("chrX\t7811821\t.\tC\tG\t")
+                    && r.contains("STATUS=StrongLOH;SAMPLE=HCC2218_BL;TYPE=SNV;DP=109;VD=0;"))
+                && extract_variants(&hcc_off).iter().any(|r| r
+                    .starts_with("chrX\t7811821\t.\tC\tG\t")
+                    && r.contains("STATUS=LikelySomatic;SAMPLE=HCC2218_BL;TYPE=SNV;DP=110;VD=3;")),
+            "Switch 41 must preserve HCC2218_BL VD=3 at chrX:7811821 C>G"
         );
     }
 }
