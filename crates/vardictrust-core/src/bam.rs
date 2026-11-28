@@ -662,6 +662,7 @@ impl SamRecord {
         let mut seen_mq = false;
         let mut nm_lower_val: Option<i32> = None;
         let mut nm_upper_val: Option<i32> = None;
+        let mut consensus_aux = ConsensusAuxState::default();
 
         for field_res in iter {
             let Ok((tag, val)) = field_res else {
@@ -711,9 +712,13 @@ impl SamRecord {
                         }
                     }
                 }
-            } else if tag == TAG_MQ && !seen_mq {
-                seen_mq = true;
-                self.mq = val.as_int().and_then(|x| u8::try_from(x).ok());
+            } else if tag == TAG_MQ {
+                if !seen_mq {
+                    seen_mq = true;
+                    self.mq = val.as_int().and_then(|x| u8::try_from(x).ok());
+                }
+            } else {
+                consensus_aux.observe(tag, &val);
             }
         }
 
@@ -735,6 +740,10 @@ impl SamRecord {
                 stash_capped_string(mc_stash, buf);
             }
         }
+        let (consensus_depth, duplex_both_strands, consensus_mol_id) = consensus_aux.finish();
+        self.consensus_depth = consensus_depth;
+        self.duplex_both_strands = duplex_both_strands;
+        self.consensus_mol_id = consensus_mol_id;
     }
 
     pub fn from_alignment_record<R>(
@@ -747,6 +756,112 @@ impl SamRecord {
         let mut rec = Self::default();
         rec.fill_from_alignment_record(record, header)?;
         Ok(rec)
+    }
+}
+
+#[inline]
+fn hash_mi_bytes(s: &[u8]) -> Option<u64> {
+    use std::hash::{Hash as _, Hasher as _};
+
+    if s.is_empty() {
+        return None;
+    }
+    let mut hasher = rustc_hash::FxHasher::default();
+    if let (Some(head), Some(tail)) = (
+        (s.len() > 256).then(|| s.get(..128)).flatten(),
+        (s.len() > 256)
+            .then(|| s.get(s.len().saturating_sub(128)..))
+            .flatten(),
+    ) {
+        (0x4d49_5a01_u32, s.len(), head, tail).hash(&mut hasher);
+    } else {
+        (0x4d49_5a00_u32, s.len(), s).hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+#[inline]
+fn decode_consensus_mol_id(
+    val: &noodles::sam::alignment::record::data::field::Value<'_>,
+) -> Option<u64> {
+    use noodles::sam::alignment::record::data::field::Value;
+    use std::hash::{Hash as _, Hasher as _};
+
+    match val {
+        Value::String(s) => hash_mi_bytes(s.as_ref()),
+        Value::Character(c) => hash_mi_bytes(std::slice::from_ref(c)),
+        _ => {
+            let v_u64 = val.as_int().and_then(|v| u64::try_from(v).ok())?;
+            let mut hasher = rustc_hash::FxHasher::default();
+            (0x4d49_6900_u32, v_u64).hash(&mut hasher);
+            Some(hasher.finish())
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConsensusAuxState {
+    seen_cd: bool,
+    seen_ad: bool,
+    seen_bd: bool,
+    seen_mi: bool,
+    consensus_depth: Option<std::num::NonZeroU32>,
+    ad_val: Option<u32>,
+    bd_val: Option<u32>,
+    consensus_mol_id: Option<u64>,
+}
+
+impl ConsensusAuxState {
+    #[inline]
+    fn observe(
+        &mut self,
+        tag: noodles::sam::alignment::record::data::field::Tag,
+        val: &noodles::sam::alignment::record::data::field::Value<'_>,
+    ) {
+        use noodles::sam::alignment::record::data::field::Tag;
+
+        const TAG_CD: Tag = Tag::new(b'c', b'D');
+        const TAG_AD: Tag = Tag::new(b'a', b'D');
+        const TAG_BD: Tag = Tag::new(b'b', b'D');
+        const TAG_MI: Tag = Tag::new(b'M', b'I');
+
+        if tag == TAG_CD {
+            if !self.seen_cd {
+                self.seen_cd = true;
+                self.consensus_depth = val
+                    .as_int()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .and_then(std::num::NonZeroU32::new);
+            }
+        } else if tag == TAG_AD {
+            if !self.seen_ad {
+                self.seen_ad = true;
+                self.ad_val = val
+                    .as_int()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&x| x >= 1);
+            }
+        } else if tag == TAG_BD {
+            if !self.seen_bd {
+                self.seen_bd = true;
+                self.bd_val = val
+                    .as_int()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&x| x >= 1);
+            }
+        } else if tag == TAG_MI && !self.seen_mi {
+            self.seen_mi = true;
+            self.consensus_mol_id = decode_consensus_mol_id(val);
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> (Option<std::num::NonZeroU32>, bool, Option<u64>) {
+        (
+            self.consensus_depth,
+            self.ad_val.is_some() && self.bd_val.is_some(),
+            self.consensus_mol_id,
+        )
     }
 }
 
@@ -5179,6 +5294,7 @@ fn cram_record_to_cached(
     let mut sa: Option<String> = None;
     let mut mc: Option<String> = None;
     let mut mq: Option<u8> = None;
+    let mut consensus_aux = ConsensusAuxState::default();
 
     let raw_data = record.data();
     if !raw_data.is_empty() {
@@ -5260,6 +5376,8 @@ fn cram_record_to_cached(
                 }
             } else if tag == TAG_MQ {
                 mq = val.as_int().and_then(|x| u8::try_from(x).ok());
+            } else {
+                consensus_aux.observe(tag, &val);
             }
         }
     }
@@ -5271,6 +5389,7 @@ fn cram_record_to_cached(
     } else {
         None
     };
+    let (consensus_depth, duplex_both_strands, consensus_mol_id) = consensus_aux.finish();
 
     let sam = SamRecord {
         name,
@@ -5289,9 +5408,9 @@ fn cram_record_to_cached(
         sa,
         mc,
         mq,
-        consensus_depth: None,
-        duplex_both_strands: false,
-        consensus_mol_id: None,
+        consensus_depth,
+        duplex_both_strands,
+        consensus_mol_id,
     };
 
     #[cfg(test)]
@@ -7159,8 +7278,8 @@ pub enum MateRefKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DupKey {
-    MatePos(i32, MateRefKey, i32),
-    UnmappedMateCigar(i32, Vec<(u32, CigarKind)>),
+    MatePos(i32, MateRefKey, i32, Option<u64>),
+    UnmappedMateCigar(i32, Vec<(u32, CigarKind)>, Option<u64>),
 }
 
 fn normalize_dup_cigar_strip_hp(mut cigar: &[(u32, CigarKind)]) -> Vec<(u32, CigarKind)> {
@@ -7200,12 +7319,15 @@ impl DupKey {
     /// Constructs a deduplication key for `record` (`RecordPreprocessor.java:108-127`).
     ///
     /// Strips outer positive `H`/`P` and interior positive `P` on `UnmappedMateCigar` when
-    /// `cigar_strip_outer_hard_clips` (`Switch 22`) is active, returning `None` on unkeyed
-    /// single-end reads or out-of-`i32` coordinates.
+    /// `cigar_strip_outer_hard_clips` (`Switch 22`) is active, preserves distinct `MI` molecular
+    /// consensus records (`mol_id ^ u64::from(flags & 0xd0)`) and skips untagged `cD >= 1`
+    /// consensus molecules when `consensus_bam_compat` (`Switch 42`) is active, and returns
+    /// `None` on unkeyed mapped paired-end (`PNEXT >= 10`) reads or out-of-`i32` coordinates.
     pub fn from_record(
         record: &SamRecord,
         eqx_cigar_read_length: bool,
         cigar_strip_outer_hard_clips: bool,
+        consensus_bam_compat: bool,
     ) -> Option<Self> {
         let alignment_start_val = record
             .alignment_start
@@ -7213,11 +7335,21 @@ impl DupKey {
         let mate_alignment_start_val = record
             .mate_alignment_start
             .map_or(Some(0), |p| i32::try_from(p.0).ok())?;
+        let mol_tag = if consensus_bam_compat {
+            match record.consensus_mol_id {
+                Some(mol_id) => Some(mol_id ^ u64::from(record.flags & 0xd0)),
+                None if record.consensus_depth.is_some() => return None,
+                None => None,
+            }
+        } else {
+            None
+        };
         if mate_alignment_start_val < 10 {
             Some(DupKey::MatePos(
                 alignment_start_val,
                 RecordPreprocessor::get_mate_ref_key(record),
                 mate_alignment_start_val,
+                mol_tag,
             ))
         } else {
             let is_paired = (record.flags & 0x1) != 0;
@@ -7231,7 +7363,7 @@ impl DupKey {
                 if eqx_cigar_read_length {
                     crate::cigar::parse::coalesce_eqx_into_match(&mut ops);
                 }
-                Some(DupKey::UnmappedMateCigar(alignment_start_val, ops))
+                Some(DupKey::UnmappedMateCigar(alignment_start_val, ops, mol_tag))
             } else {
                 None
             }
@@ -7242,13 +7374,14 @@ impl std::hash::Hash for DupKey {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
-            DupKey::MatePos(pos, mate_ref, mate_pos) => {
+            DupKey::MatePos(pos, mate_ref, mate_pos, mol_tag) => {
                 0u8.hash(state);
                 pos.hash(state);
                 mate_ref.hash(state);
                 mate_pos.hash(state);
+                mol_tag.hash(state);
             }
-            DupKey::UnmappedMateCigar(pos, ops) => {
+            DupKey::UnmappedMateCigar(pos, ops, mol_tag) => {
                 1u8.hash(state);
                 pos.hash(state);
                 ops.len().hash(state);
@@ -7256,6 +7389,7 @@ impl std::hash::Hash for DupKey {
                     len.hash(state);
                     cigar_kind_char(kind).hash(state);
                 }
+                mol_tag.hash(state);
             }
         }
     }
@@ -7399,6 +7533,7 @@ impl RecordPreprocessor {
                 record,
                 config.compat.eqx_cigar_read_length,
                 config.compat.cigar_strip_outer_hard_clips,
+                config.compat.consensus_bam_compat,
             ) {
                 if self.duplicates.contains(&key) {
                     self.duplicate_reads = self.duplicate_reads.saturating_add(1);
@@ -10812,7 +10947,7 @@ mod tests {
         );
         assert!(prep
             .duplicates
-            .contains(&DupKey::MatePos(100, MateRefKey::Same, 5)));
+            .contains(&DupKey::MatePos(100, MateRefKey::Same, 5, None)));
 
         // Branch (b): Unmapped mate with PNEXT < 10 (`MateRefKey::Unmapped`)
         let unmapped_pnext_low = SamRecord {
@@ -10828,7 +10963,7 @@ mod tests {
         assert!(!prep.preprocess_record(&unmapped_pnext_low, &config));
         assert!(prep
             .duplicates
-            .contains(&DupKey::MatePos(100, MateRefKey::Unmapped, 5)));
+            .contains(&DupKey::MatePos(100, MateRefKey::Unmapped, 5, None)));
 
         // Branch (c): Discordant mate contigs (`chr2` vs `chr3`) at the same POS=100 and PNEXT=5
         // (`MateRefKey::Other`), confirming `chr2` and `chr3` do NOT collide!
@@ -10852,12 +10987,14 @@ mod tests {
         assert!(prep.duplicates.contains(&DupKey::MatePos(
             100,
             MateRefKey::Other("chr2".into()),
-            5
+            5,
+            None,
         )));
         assert!(prep.duplicates.contains(&DupKey::MatePos(
             100,
             MateRefKey::Other("chr3".into()),
-            5
+            5,
+            None,
         )));
 
         // Branch (d): Paired unmapped mate with PNEXT >= 10 (`DupKey::UnmappedMateCigar`)
@@ -10885,7 +11022,8 @@ mod tests {
         );
         assert!(prep.duplicates.contains(&DupKey::UnmappedMateCigar(
             200,
-            vec![(50, CigarKind::Match)]
+            vec![(50, CigarKind::Match)],
+            None,
         )));
         assert_eq!(prep.total_reads, 11);
         assert_eq!(prep.duplicate_reads, 5);
@@ -15035,13 +15173,545 @@ mod tests {
             "5H50=2P100=3H and 150= must deduplicate identically when cigar_strip_outer_hard_clips is active"
         );
         assert_eq!(
-            DupKey::from_record(&r_hp_eq, false, true),
-            DupKey::from_record(&r_plain_eq, false, true)
+            DupKey::from_record(&r_hp_eq, false, true, false),
+            DupKey::from_record(&r_plain_eq, false, true, false)
         );
         assert_ne!(
-            DupKey::from_record(&r_hp_eq, false, false),
-            DupKey::from_record(&r_plain_eq, false, false)
+            DupKey::from_record(&r_hp_eq, false, false, false),
+            DupKey::from_record(&r_plain_eq, false, false, false)
         );
         assert_eq!(prep_s22.duplicate_reads, 1);
+    }
+
+    const SRR6109255_CHR17_TP53_REF_WIN_START1: usize = 7_673_791;
+    const SRR6109255_CHR17_TP53_REF_WIN_SEQ: &[u8] = b"AGGCACAAACACGCACCTCAAAGCTGTTCCGTCCCAGTAGATTACCACTACTCAGGATAGGAAAAGAGAAGCAAGAGGCAGTAAGGAAATCAGGTCCTACCTGTCCCATTTAAAAAACCAGGCTCCATCTACTCCCAACCACCCTTGTCCTTTCTGGAGCCTAAGCTCCAGCTCCAGGTAGGTGGAGGAGAAGCCACAGGTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGAAGAAATCGGTAAGAGGTGGGCCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCCGCCCATGCAGGAACTGTTACACATGTAGTTGTAGTGGATGGTGGTACAGTCAGAGCCAACCTAGGAGATAACACAGGCCCAAGATGAGGCCAGTGCGCCTTGGGGAGACCTGTGGCAAGCAGGGGAGGCCTTTTTTTTTTTTTTTTGAGATGGAATCTCGCTCTGTCGCCCAGGCTGGAGTGCAGTGGCGTGATCTCAGCTCA";
+    const SRR6109255_PF1_54791_SAM_LINE: &str = "PF1:54791\t99\tchr17\t7673988\t60\t289M\t=\t7674037\t338\tNTGTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGNAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGCAGAAATCGGTAAGAGGTGGACCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCCGCCCATGCAGGAACTGTTACACATGNAGTTGTAGTGGATGGTGGTA\t#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{#{{{{{{{{{{{{{{{{{{{{\tNM:i:6\tMD:Z:0A0G40G58A19G146T20\tMC:Z:289M\tMQ:i:60\tms:i:279\tMI:Z:54791\tRG:Z:A\taD:i:16\taE:f:0.000432807\taM:i:15\tac:Z:ATGTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGCAGAAATCGGTAAGAGGTGGACCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCCGCCCATGCAGGAACTGTTACACATGTAGTTGTAGTGGATGGTGGTA\tad:B:s,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,15,16,16,16,16,16,15,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,15,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16\tae:B:s,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\taq:Z:NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\tbD:i:30\tbE:f:0.00104106\tbM:i:28\tbc:Z:ATGTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGCAGAAATCGGTAAGAGGTGGACCCAGGGGTCAGAGGCAAGCAGAGGCTGGGGCACAGCAGGCCAGTGTGCAGGGTGGCAAGTGGCTCCTGACCTGGAGTCTTCCAGTGTGATGATGGTGAGGATGGGCCTCCGGTTCATGCCGCCCATGCAGGAACTGTTACACATGTAGTTGTAGTGGATGGTGGTA\tbd:B:s,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,29,29,29,29,29,30,29,29,28,29,29,28,29,30,30,29,30,29,29,29,29,29,29,30,28,28\tbe:B:s,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,1,0,0,0,0\tbq:Z:NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\tcD:i:46\tcE:f:0.000829187\tcM:i:44\tRX:Z:ATCCTCCTCT-GACGTGTCCG\tAS:i:277\tXS:i:21\tUQ:i:276";
+    const SRR6109255_PF1_54895_SAM_LINE: &str = "PF1:54895\t99\tchr17\t7673990\t60\t145M\t=\t7673990\t145\tGTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGAAGAAATCGGTAAGAGGTGGGCCCAGGGGTCAGAGGCAAGCAGAGG\t{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\tNM:i:0\tMD:Z:145\tMC:Z:145M\tMQ:i:60\tms:i:145\tMI:Z:54895\tRG:Z:A\taD:i:13\taE:f:0\taM:i:13\tac:Z:GTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGAAGAAATCGGTAAGAGGTGGGCCCAGGGGTCAGAGGCAAGCAGAGG\tad:B:s,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13\tae:B:s,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\taq:Z:NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\tbD:i:31\tbE:f:0\tbM:i:31\tbc:Z:GTTAAGAGGTCCCAAAGCCAGAGAAAAGAAAACTGAGTGGGAGCAGTAAGGAGATTCCCCGCCGGGGATGTGATGAGAGGTGGATGGGTAGTAGTATGGAAGAAATCGGTAAGAGGTGGGCCCAGGGGTCAGAGGCAAGCAGAGG\tbd:B:s,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31,31\tbe:B:s,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\tbq:Z:NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\tcD:i:44\tcE:f:0\tcM:i:44\tRX:Z:TCCTTTAACC-TCCCATCCTA\tAS:i:145\tXS:i:0\tUQ:i:0";
+
+    fn parse_sam_records_with_sq(
+        sq_list: &[(&str, usize)],
+        sam_lines: &[&str],
+    ) -> (
+        noodles::sam::Header,
+        Vec<noodles::sam::alignment::RecordBuf>,
+        Vec<SamRecord>,
+    ) {
+        let mut sam_src = String::from("@HD\tVN:1.6\tSO:coordinate\n@RG\tID:A\tSM:PF1\n");
+        for &(sn, ln) in sq_list {
+            sam_src.push_str(&format!("@SQ\tSN:{sn}\tLN:{ln}\n"));
+        }
+        for line in sam_lines {
+            sam_src.push_str(line);
+            sam_src.push('\n');
+        }
+        let mut reader = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_src.into_bytes()));
+        let header = reader.read_header().unwrap();
+        let mut rec_bufs = Vec::new();
+        let mut sam_recs = Vec::new();
+        for res in reader.records() {
+            let rec = res.unwrap();
+            sam_recs.push(SamRecord::from_alignment_record(&rec, &header).unwrap());
+            rec_bufs.push(
+                noodles::sam::alignment::RecordBuf::try_from_alignment_record(&header, &rec)
+                    .unwrap(),
+            );
+        }
+        (header, rec_bufs, sam_recs)
+    }
+
+    fn write_indexed_bam_and_cram_from_bufs(
+        dir: &Path,
+        stem: &str,
+        contig_name: &str,
+        contig_seq: &[u8],
+        header: &noodles::sam::Header,
+        rec_bufs: &[noodles::sam::alignment::RecordBuf],
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        use noodles::core::Position;
+        use noodles::sam::alignment::io::Write as _;
+        use std::io::Write as _;
+
+        let ref_fa = dir.join(format!("{stem}.fa"));
+        let ref_fai = dir.join(format!("{stem}.fa.fai"));
+        let bam_path = dir.join(format!("{stem}.bam"));
+        let cram_path = dir.join(format!("{stem}.cram"));
+        let contig_len = contig_seq.len();
+        let header_prefix = format!(">{contig_name}\n");
+        {
+            let mut fa = std::fs::File::create(&ref_fa).unwrap();
+            fa.write_all(header_prefix.as_bytes()).unwrap();
+            fa.write_all(contig_seq).unwrap();
+            fa.write_all(b"\n").unwrap();
+            let mut fai = std::fs::File::create(&ref_fai).unwrap();
+            writeln!(
+                fai,
+                "{contig_name}\t{contig_len}\t{}\t{contig_len}\t{}",
+                header_prefix.len(),
+                contig_len + 1
+            )
+            .unwrap();
+        }
+
+        {
+            let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            let mut bw = noodles::bam::io::Writer::from(bgzf);
+            bw.write_alignment_header(header).unwrap();
+            let mut indexer = noodles::csi::binning_index::Indexer::<
+                noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+            >::new(14, 5)
+            .unwrap();
+            for rec in rec_bufs {
+                let start_vp = bw.get_ref().virtual_position();
+                bw.write_alignment_record(header, rec).unwrap();
+                let end_vp = bw.get_ref().virtual_position();
+                let s = rec.alignment_start().unwrap();
+                let e = Position::new(s.get() + rec.cigar().alignment_span().saturating_sub(1))
+                    .unwrap();
+                indexer
+                    .add_record(
+                        Some((0, s, e, true)),
+                        noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                            start_vp, end_vp,
+                        ),
+                    )
+                    .unwrap();
+            }
+            bw.try_finish().unwrap();
+            noodles::bam::bai::io::Writer::new(
+                std::fs::File::create(bam_path.with_extension("bam.bai")).unwrap(),
+            )
+            .write_index(&indexer.build(1))
+            .unwrap();
+        }
+
+        {
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(header).unwrap();
+            for rec in rec_bufs {
+                cw.write_alignment_record(header, rec).unwrap();
+            }
+            cw.try_finish(header).unwrap();
+            let crai = noodles::cram::fs::index(&cram_path).unwrap();
+            noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+        }
+
+        (ref_fa, bam_path, cram_path)
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` peritoneal fluid CRISPR-DS human *TP53* capture,
+    ///   Nachmanson et al., *Genome Res.* 2018) processed with `bioconda::fgumi 0.9.0`: verbatim
+    ///   duplex consensus reads `PF1:54791` (`chr17:7673988`, `289M`, `cD:i:46`, `aD:i:16`,
+    ///   `bD:i:30`, `MI:Z:54791`) and `PF1:54895` (`chr17:7673990`, `145M`, `cD:i:44`, `aD:i:13`,
+    ///   `bD:i:31`, `MI:Z:54895`), plus verbatim GRCh38 `chr17:7673791-7674433` reference window.
+    #[test]
+    fn v120_switch42_srr6109255_duplex_bam_and_cram_aux_parity() {
+        use std::hash::{Hash as _, Hasher as _};
+
+        let contig_len = 7_674_500usize;
+        let mut chr17_seq = vec![b'A'; contig_len];
+        let win_start0 = SRR6109255_CHR17_TP53_REF_WIN_START1 - 1;
+        chr17_seq[win_start0..win_start0 + SRR6109255_CHR17_TP53_REF_WIN_SEQ.len()]
+            .copy_from_slice(SRR6109255_CHR17_TP53_REF_WIN_SEQ);
+
+        // Include a tagless copy of verbatim PF1:54895 (distinct QNAME so CRAM slice pairing does not link two R1s) to verify `next_into` clears consensus fields.
+        let tagless_pf1_54895: String = SRR6109255_PF1_54895_SAM_LINE
+            .replacen("PF1:54895\t", "PF1:54895_plain\t", 1)
+            .split('\t')
+            .take(11)
+            .collect::<Vec<_>>()
+            .join("\t")
+            + "\tNM:i:0";
+        let (header, rec_bufs, sam_recs) = parse_sam_records_with_sq(
+            &[("chr17", contig_len)],
+            &[
+                SRR6109255_PF1_54791_SAM_LINE,
+                SRR6109255_PF1_54895_SAM_LINE,
+                &tagless_pf1_54895,
+            ],
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ref_fa, bam_path, cram_path) = write_indexed_bam_and_cram_from_bufs(
+            dir.path(),
+            "srr6109255_duplex",
+            "chr17",
+            &chr17_seq,
+            &header,
+            &rec_bufs,
+        );
+        let cfg = Config {
+            reference: ref_fa.to_str().unwrap().to_string(),
+            ..Config::default()
+        };
+
+        let bam_recs =
+            query_region(&bam_path, "chr17", Pos0(7_673_980), Pos0(7_674_300), &cfg).unwrap();
+        let cram_recs =
+            query_region(&cram_path, "chr17", Pos0(7_673_980), Pos0(7_674_300), &cfg).unwrap();
+        assert_eq!(bam_recs.len(), 3);
+        assert_eq!(bam_recs, sam_recs);
+        assert_eq!(cram_recs, bam_recs);
+
+        let mut expected_hasher = rustc_hash::FxHasher::default();
+        (0x4d49_5a00_u32, 5usize, &b"54791"[..]).hash(&mut expected_hasher);
+        let expected_mi_54791 = expected_hasher.finish();
+
+        assert_eq!(bam_recs[0].consensus_depth, std::num::NonZeroU32::new(46));
+        assert!(bam_recs[0].duplex_both_strands);
+        assert_eq!(bam_recs[0].consensus_mol_id, Some(expected_mi_54791));
+
+        assert_eq!(bam_recs[1].consensus_depth, std::num::NonZeroU32::new(44));
+        assert!(bam_recs[1].duplex_both_strands);
+        assert!(bam_recs[1].consensus_mol_id.is_some());
+        assert_ne!(bam_recs[0].consensus_mol_id, bam_recs[1].consensus_mol_id);
+
+        assert_eq!(bam_recs[2].consensus_depth, None);
+        assert!(!bam_recs[2].duplex_both_strands);
+        assert_eq!(bam_recs[2].consensus_mol_id, None);
+
+        // Verify BamFeed::next_into and CramFeed::next_into buffer reuse clear consensus fields.
+        for path in [&bam_path, &cram_path] {
+            let mut feed =
+                query_region_iter(path, "chr17", Pos0(7_673_980), Pos0(7_674_300), &cfg).unwrap();
+            let mut reused = SamRecord::new();
+            let mut collected = Vec::new();
+            while feed.next_into(&mut reused).unwrap() {
+                collected.push(reused.clone());
+            }
+            assert_eq!(collected, bam_recs);
+        }
+
+        // First-seen tag wins when duplicate cD/aD/bD/MI tags appear on a raw SAM record,
+        // and integer MI:i:54791 uses domain-separated 0x4d49_6900_u32 digest.
+        let dup_tags_line =
+            format!("{SRR6109255_PF1_54791_SAM_LINE}\tcD:i:999\taD:i:0\tbD:i:0\tMI:Z:99999");
+        let int_mi_line = SRR6109255_PF1_54791_SAM_LINE.replace("MI:Z:54791", "MI:i:54791");
+        let (_, _, extra_sam) =
+            parse_sam_records_with_sq(&[("chr17", contig_len)], &[&dup_tags_line, &int_mi_line]);
+        assert_eq!(extra_sam[0].consensus_depth, std::num::NonZeroU32::new(46));
+        assert!(extra_sam[0].duplex_both_strands);
+        assert_eq!(extra_sam[0].consensus_mol_id, Some(expected_mi_54791));
+
+        let mut int_hasher = rustc_hash::FxHasher::default();
+        (0x4d49_6900_u32, 54_791_u64).hash(&mut int_hasher);
+        assert_eq!(extra_sam[1].consensus_mol_id, Some(int_hasher.finish()));
+        assert_ne!(extra_sam[1].consensus_mol_id, extra_sam[0].consensus_mol_id);
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS human *TP53* capture) verbatim duplex
+    ///   consensus read `PF1:54791` (`chr17:7673988`, `289M`, `MI:Z:54791`) mutated to
+    ///   single-strand fallback tag combinations (`aD:i:3, bD:i:0`, `aD:i:0, bD:i:3`, and missing
+    ///   `bD`/`aD`), since `fgumi filter --min-reads 2,1,1` retains zero `bD == 0` reads in the
+    ///   filtered `SRR6109255` BAM.
+    #[test]
+    fn v120_switch42_srr6109255_single_strand_fallback_not_duplex() {
+        let contig_len = 7_674_500usize;
+        let mut chr17_seq = vec![b'A'; contig_len];
+        let win_start0 = SRR6109255_CHR17_TP53_REF_WIN_START1 - 1;
+        chr17_seq[win_start0..win_start0 + SRR6109255_CHR17_TP53_REF_WIN_SEQ.len()]
+            .copy_from_slice(SRR6109255_CHR17_TP53_REF_WIN_SEQ);
+
+        let ad3_bd0 = SRR6109255_PF1_54791_SAM_LINE
+            .replacen("PF1:54791\t", "PF1:54791_ad3_bd0\t", 1)
+            .replace("aD:i:16", "aD:i:3")
+            .replace("bD:i:30", "bD:i:0")
+            .replace("cD:i:46", "cD:i:3");
+        let ad0_bd3 = SRR6109255_PF1_54791_SAM_LINE
+            .replacen("PF1:54791\t", "PF1:54791_ad0_bd3\t", 1)
+            .replace("aD:i:16", "aD:i:0")
+            .replace("bD:i:30", "bD:i:3")
+            .replace("cD:i:46", "cD:i:3");
+        let ad3_no_bd = SRR6109255_PF1_54791_SAM_LINE
+            .replacen("PF1:54791\t", "PF1:54791_ad3_nobd\t", 1)
+            .replace("aD:i:16", "aD:i:3")
+            .replace("\tbD:i:30", "")
+            .replace("cD:i:46", "cD:i:3");
+
+        let (header, rec_bufs, _) =
+            parse_sam_records_with_sq(&[("chr17", contig_len)], &[&ad3_bd0, &ad0_bd3, &ad3_no_bd]);
+        let dir = tempfile::tempdir().unwrap();
+        let (ref_fa, bam_path, cram_path) = write_indexed_bam_and_cram_from_bufs(
+            dir.path(),
+            "srr6109255_ss_fallback",
+            "chr17",
+            &chr17_seq,
+            &header,
+            &rec_bufs,
+        );
+        let cfg = Config {
+            reference: ref_fa.to_str().unwrap().to_string(),
+            ..Config::default()
+        };
+
+        let bam_recs =
+            query_region(&bam_path, "chr17", Pos0(7_673_980), Pos0(7_674_300), &cfg).unwrap();
+        let cram_recs =
+            query_region(&cram_path, "chr17", Pos0(7_673_980), Pos0(7_674_300), &cfg).unwrap();
+        assert_eq!(bam_recs.len(), 3);
+        assert_eq!(bam_recs, cram_recs);
+        for rec in &bam_recs {
+            assert_eq!(rec.consensus_depth, std::num::NonZeroU32::new(3));
+            assert!(
+                !rec.duplex_both_strands,
+                "single-strand fallback must NOT set duplex_both_strands"
+            );
+            assert!(rec.consensus_mol_id.is_some());
+        }
+    }
+
+    /// Real-data provenance:
+    /// - FDA SEQC2 ENA `SRP295113` `SRR13224675` (`SampleAC5_QGN1` 0.5-1% ctDNA QIAseq V3 SPE)
+    ///   processed with `bioconda::fgumi 0.9.0`: verbatim simplex consensus records
+    ///   `SRR13224675_QGN1:56395` & `SRR13224675_QGN1:56396` (`chr10:89010465`, `87M`/`95M`,
+    ///   `cD:i:1`, `MI:Z:56395`/`56396`), `SRR13224675_QGN1:112153` (`FLAG=161`, `chrM:16425`,
+    ///   `128M`, `PNEXT=1`, `cD:i:1`, `MI:Z:112153`), and `SRR13224675_QGN1:98776` (`FLAG=73`,
+    ///   `chr19:35732789`, `75M`, `PNEXT=35732789`, `cD:i:1`, `MI:Z:98776`).
+    #[test]
+    fn v120_switch42_srr13224675_simplex_umi_dupkey_preservation() {
+        // 1) SE (`FLAG=0`, `RNEXT=*`, `PNEXT=0 < 10` -> `DupKey::MatePos`) from verbatim PTEN SPE reads:
+        let se_56395 = "SRR13224675_QGN1:56395\t0\tchr10\t89010465\t60\t87M\t*\t0\t0\tACAAAGTGCCATTGAAAATTATAAAGGAATTATTCTGCCAGGCTTTTGAATTTCTCCTGTATTTTTTTTTCTAGATGTGAACATGGA\tDIIHHHIHIIIIIHHHHIIIIHHHHHCHHHHHIH6HCH6HHCIHC:ICHIIHH6I66IIIIIHIHIIHHI6HHHHHHIHCHIIIIII\tNM:i:0\tMD:Z:87\tcD:i:1\tMI:Z:56395\tRX:Z:TCTCTTCGCTTT";
+        let se_56396 = "SRR13224675_QGN1:56396\t0\tchr10\t89010465\t60\t95M\t*\t0\t0\tACAAAGTGCCATTGAAAATTATAAAGGAATTATTCTGCCAGGCTTTTGAATTTCTCCTGTATTTTTTTTTCTAGATGTGAACATGGAATCATCAA\tIIIIIIIIIIIIIIIIIIIIIIIHIIIHCIIIIIIIIIIHIIIIHIIIIIHHIHHIIHIIIIIIIIIIIIIHIIIIIIIIIIIIIIIHIIIIIII\tNM:i:0\tMD:Z:95\tcD:i:1\tMI:Z:56396\tRX:Z:GAGTGCTCAGTG";
+
+        // 2) Paired `PNEXT=1 < 10` (`DupKey::MatePos`) from verbatim SRR13224675_QGN1:112153:
+        let pnext1_112153 = "SRR13224675_QGN1:112153\t161\tchrM\t16425\t60\t128M\t=\t1\t-16304\tCCCGCACAAGAGTGCTACTCTCCTCGCTCCGGGCCCATAACACTTGGGGGTAGCTAAAGTGAACTGTATCCGACATCTGGTTCCTACTTCAGGTTCATAAAGCCTAAATAGCCCAAACGTTCCCCTTA\tDDDDDDDDD,DDD,DDD9D9DD,DD,DDD,D999,9DDDDDDD,DD,D,DDDDDDDDDD9DDD9DDDDDD,DDD,DDD9DDDD,DDDD9DDD,,9DDDDDDDD,D,9D9D,D9,D,DDDDDDDDDDD,\tNM:i:2\tMD:Z:93G21C12\tMC:Z:29S122M\tMQ:i:48\tcD:i:1\tMI:Z:112153\tRX:Z:GTTTCACTTAAT";
+        let pnext1_other_mi = pnext1_112153
+            .replace("SRR13224675_QGN1:112153", "SRR13224675_QGN1:121998")
+            .replace("MI:Z:112153", "MI:Z:121998");
+        let pnext1_same_mi_r1 = pnext1_112153.replacen("\t161\t", "\t97\t", 1);
+
+        // 3) Unmapped-mate `FLAG=73`, `PNEXT >= 10` (`DupKey::UnmappedMateCigar`) from verbatim SRR13224675_QGN1:98776:
+        let unmapped_98776 = "SRR13224675_QGN1:98776\t73\tchr19\t35732789\t60\t75M\t=\t35732789\t0\tCCAGGGCACGCCTCCTTCGGGGCCAGGAGTAGTCCGGGCAGGGGTCCTTGGGGCTGCAGGGGACAGGGCCCGGCC\tHHIHIIIHIIIHHHICIHDDDDDDDDDDDDDDDDDDDDDDDDDDDDD,DDDDD,DDDDDDDDDDDDDDDDDDDDD\tNM:i:0\tMD:Z:75\tcD:i:1\tMI:Z:98776\tRX:Z:CACCAAAGAAAC";
+        let unmapped_other_mi = unmapped_98776
+            .replace("SRR13224675_QGN1:98776", "SRR13224675_QGN1:56395")
+            .replace("MI:Z:98776", "MI:Z:56395");
+        let unmapped_cd_no_mi = unmapped_98776.replace("\tMI:Z:98776", "");
+        let pnext1_cd_no_mi = pnext1_112153.replace("\tMI:Z:112153", "");
+
+        let (_, _, recs) = parse_sam_records_with_sq(
+            &[
+                ("chr10", 133_797_422),
+                ("chrM", 16_569),
+                ("chr19", 58_617_616),
+            ],
+            &[
+                se_56395,
+                se_56396,
+                pnext1_112153,
+                &pnext1_other_mi,
+                &pnext1_same_mi_r1,
+                unmapped_98776,
+                &unmapped_other_mi,
+                &unmapped_cd_no_mi,
+                &pnext1_cd_no_mi,
+            ],
+        );
+
+        let cfg_vj = Config {
+            dedup: true,
+            compat: crate::config::COMPAT_VARDICTJAVA_1_8_3,
+            ..Config::default()
+        };
+        let cfg_s42 = Config {
+            dedup: true,
+            compat: crate::config::CompatProfile::only_switch(41).unwrap(),
+            ..Config::default()
+        };
+
+        // Default --compat=vardictjava collapses distinct MI molecules across all 3 DupKey branches.
+        let mut prep_vj = RecordPreprocessor::new();
+        assert!(prep_vj.preprocess_record(&recs[0], &cfg_vj));
+        assert!(!prep_vj.preprocess_record(&recs[1], &cfg_vj));
+        assert!(prep_vj.preprocess_record(&recs[2], &cfg_vj));
+        assert!(!prep_vj.preprocess_record(&recs[3], &cfg_vj));
+        assert!(!prep_vj.preprocess_record(&recs[4], &cfg_vj));
+        assert!(prep_vj.preprocess_record(&recs[5], &cfg_vj));
+        assert!(!prep_vj.preprocess_record(&recs[6], &cfg_vj));
+        assert_eq!(prep_vj.duplicate_reads, 4);
+
+        // Switch 42 preserves distinct MI molecules (and distinct R1/R2/strand flags & 0xd0)
+        // while deduplicating true technical duplicates of the same (MI, R1/R2, strand).
+        let mut prep_s42 = RecordPreprocessor::new();
+        assert!(prep_s42.preprocess_record(&recs[0], &cfg_s42));
+        assert!(prep_s42.preprocess_record(&recs[1], &cfg_s42));
+        assert!(
+            !prep_s42.preprocess_record(&recs[0], &cfg_s42),
+            "true technical duplicate of (MI:Z:56395, SE +) must still deduplicate"
+        );
+
+        assert!(prep_s42.preprocess_record(&recs[2], &cfg_s42));
+        assert!(prep_s42.preprocess_record(&recs[3], &cfg_s42));
+        assert!(
+            prep_s42.preprocess_record(&recs[4], &cfg_s42),
+            "R1 (+, 0x40) vs R2 (-, 0xa0) of same MI must have distinct mol_tag"
+        );
+        assert!(!prep_s42.preprocess_record(&recs[2], &cfg_s42));
+
+        assert!(prep_s42.preprocess_record(&recs[5], &cfg_s42));
+        assert!(prep_s42.preprocess_record(&recs[6], &cfg_s42));
+        assert!(!prep_s42.preprocess_record(&recs[5], &cfg_s42));
+        assert_eq!(prep_s42.duplicate_reads, 3);
+
+        // cD >= 1 without MI returns DupKey = None under Switch 42 (never collapses untagged consensus molecules),
+        // while --compat=vardictjava remains 100% byte-identical (Some(..., None)).
+        assert_eq!(DupKey::from_record(&recs[7], false, false, true), None);
+        assert_eq!(DupKey::from_record(&recs[8], false, false, true), None);
+        assert!(DupKey::from_record(&recs[7], false, false, false).is_some());
+        assert!(DupKey::from_record(&recs[8], false, false, false).is_some());
+
+        let mut prep_no_mi = RecordPreprocessor::new();
+        assert!(prep_no_mi.preprocess_record(&recs[7], &cfg_s42));
+        assert!(prep_no_mi.preprocess_record(&recs[7], &cfg_s42));
+        assert!(prep_no_mi.preprocess_record(&recs[8], &cfg_s42));
+        assert!(prep_no_mi.preprocess_record(&recs[8], &cfg_s42));
+        assert_eq!(prep_no_mi.duplicate_reads, 0);
+    }
+
+    /// Real-data provenance:
+    /// - Git-tracked `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/172T_S8.final.chr1_sliced_SOOBE.bam`
+    ///   (`fgbio` consensus reads `molecular_consensus:9068`..`9073` at `1:11182016`, `128M`,
+    ///   `cD:i:3`, `MI:Z:9068`), mutated with hostile tags (`cD:i:0`, `cD:i:-5`, `cD:Z:bad`,
+    ///   `cD:f:1.5`, empty `MI:Z:`, `MI:i:-7`, and `>256B` `MI:Z` payloads).
+    #[test]
+    fn v120_switch42_soobe_bam_hostile_consensus_tags_bounded() {
+        use std::hash::{Hash as _, Hasher as _};
+
+        let bam_path = vardict_java_test_bam(
+            "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/172T_S8.final.chr1_sliced_SOOBE.bam",
+        );
+        let cfg = Config::default();
+        let native_recs =
+            query_region(&bam_path, "1", Pos0(11_182_015), Pos0(11_182_200), &cfg).unwrap();
+        assert!(!native_recs.is_empty());
+        let first = &native_recs[0];
+        assert_eq!(first.name, b"molecular_consensus:9068");
+        assert_eq!(first.consensus_depth, std::num::NonZeroU32::new(3));
+        assert!(!first.duplex_both_strands);
+        assert!(first.consensus_mol_id.is_some());
+
+        let base_prefix = format!(
+            "{}\t{}\t{}\t{}\t{}\t128M\t=\t{}\t{}",
+            std::str::from_utf8(&first.name).unwrap(),
+            first.flags,
+            first.reference_name.as_deref().unwrap(),
+            first.alignment_start.unwrap().0,
+            first.mapping_quality.unwrap(),
+            first.mate_alignment_start.unwrap().0,
+            first.template_length,
+        );
+        let seq_str = std::str::from_utf8(&first.sequence).unwrap();
+        let qual_str = std::str::from_utf8(&first.quality_scores).unwrap();
+        let mk_sam = |aux: &str| format!("{base_prefix}\t{seq_str}\t{qual_str}\t{aux}");
+
+        let mi_256 = "A".repeat(256);
+        let mut mi_4096_bytes = vec![b'C'; 4096];
+        mi_4096_bytes[..8].copy_from_slice(b"HEAD9068");
+        mi_4096_bytes[4096 - 8..].copy_from_slice(b"TAIL9068");
+        let mi_4096_a = String::from_utf8(mi_4096_bytes.clone()).unwrap();
+
+        let mut mi_4096_mid_mut = mi_4096_bytes.clone();
+        mi_4096_mid_mut[500] = b'G'; // interior byte outside [..128] and [len - 128..]
+        let mi_4096_b = String::from_utf8(mi_4096_mid_mut).unwrap();
+
+        let mut mi_4096_tail_mut = mi_4096_bytes.clone();
+        mi_4096_tail_mut[4095] = b'T';
+        let mi_4096_c = String::from_utf8(mi_4096_tail_mut).unwrap();
+
+        let mut mi_4097_bytes = mi_4096_bytes.clone();
+        mi_4097_bytes.insert(500, b'C');
+        let mi_4097 = String::from_utf8(mi_4097_bytes).unwrap();
+
+        let lines = [
+            mk_sam("cD:i:0\tMI:Z:"),
+            mk_sam("cD:i:-5\tMI:i:-7"),
+            mk_sam("cD:Z:bad\tMI:f:1.5"),
+            mk_sam("cD:f:2.5\tMI:H:DEADBEEF"),
+            mk_sam(&format!("cD:i:3\tMI:Z:{mi_256}")),
+            mk_sam(&format!("cD:i:3\tMI:Z:{mi_4096_a}")),
+            mk_sam(&format!("cD:i:3\tMI:Z:{mi_4096_b}")),
+            mk_sam(&format!("cD:i:3\tMI:Z:{mi_4096_c}")),
+            mk_sam(&format!("cD:i:3\tMI:Z:{mi_4097}")),
+        ];
+        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let (header, rec_bufs, sam_recs) =
+            parse_sam_records_with_sq(&[("1", 249_250_621)], &line_refs);
+
+        // Roundtrip through binary BAM as well to verify fill_from_bam_record / BamFeed on >256B MI:Z and hostile tags.
+        let dir = tempfile::tempdir().unwrap();
+        let bam_mut = dir.path().join("hostile_soobe.bam");
+        {
+            use noodles::core::Position;
+            use noodles::sam::alignment::io::Write as _;
+            let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(&bam_mut).unwrap());
+            let mut bw = noodles::bam::io::Writer::from(bgzf);
+            bw.write_alignment_header(&header).unwrap();
+            let mut indexer = noodles::csi::binning_index::Indexer::<
+                noodles::csi::binning_index::index::reference_sequence::index::LinearIndex,
+            >::new(14, 5)
+            .unwrap();
+            for rec in &rec_bufs {
+                let svp = bw.get_ref().virtual_position();
+                bw.write_alignment_record(&header, rec).unwrap();
+                let evp = bw.get_ref().virtual_position();
+                let s = rec.alignment_start().unwrap();
+                let e = Position::new(s.get() + 127).unwrap();
+                indexer
+                    .add_record(
+                        Some((0, s, e, true)),
+                        noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                            svp, evp,
+                        ),
+                    )
+                    .unwrap();
+            }
+            bw.try_finish().unwrap();
+            noodles::bam::bai::io::Writer::new(
+                std::fs::File::create(bam_mut.with_extension("bam.bai")).unwrap(),
+            )
+            .write_index(&indexer.build(1))
+            .unwrap();
+        }
+        let bam_decoded =
+            query_region(&bam_mut, "1", Pos0(11_182_015), Pos0(11_182_200), &cfg).unwrap();
+        assert_eq!(bam_decoded, sam_recs);
+
+        for rec in &bam_decoded[..4] {
+            assert_eq!(rec.consensus_depth, None);
+            assert!(!rec.duplex_both_strands);
+            assert_eq!(rec.consensus_mol_id, None);
+        }
+
+        let mut h256 = rustc_hash::FxHasher::default();
+        (0x4d49_5a00_u32, 256usize, mi_256.as_bytes()).hash(&mut h256);
+        assert_eq!(bam_decoded[4].consensus_mol_id, Some(h256.finish()));
+
+        let mut h4096 = rustc_hash::FxHasher::default();
+        (
+            0x4d49_5a01_u32,
+            4096usize,
+            &mi_4096_bytes[..128],
+            &mi_4096_bytes[4096 - 128..],
+        )
+            .hash(&mut h4096);
+        let expected_4096 = h4096.finish();
+        assert_eq!(bam_decoded[5].consensus_mol_id, Some(expected_4096));
+        assert_eq!(
+            bam_decoded[6].consensus_mol_id,
+            Some(expected_4096),
+            ">256B MI:Z hashing must be O(1) bounded on [..128] and [len - 128..]"
+        );
+        assert_ne!(bam_decoded[7].consensus_mol_id, Some(expected_4096));
+        assert_ne!(bam_decoded[8].consensus_mol_id, Some(expected_4096));
     }
 }
