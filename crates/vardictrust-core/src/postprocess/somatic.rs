@@ -342,6 +342,9 @@ fn dispatch_somatic_position(
         && results.len().saturating_sub(pre_len) > 1
     {
         let mut pos_tail = results.split_off(pre_len);
+        if config.compat.somatic_reconcile_split_alleles {
+            accumulate_split_allele_orientations_slice(&mut pos_tail);
+        }
         dedup_somatic_same_class_slice(&mut pos_tail);
         results.extend(pos_tail);
     }
@@ -684,6 +687,8 @@ fn reconcile_variant_dp_with_tie(
             vp.rev = vp.rev.max(0);
             vp.hicnt = vp.hicnt.max(0);
             vp.hicov = vp.hicov.max(vp.hicnt);
+            vp.f1r2 = 0;
+            vp.f2r1 = 0;
         } else {
             let (vd, fwd, rev, hicnt, _) =
                 crate::tovars::reconcile_strand_and_hq(vp.pos_coverage, vp.fwd, vp.rev, vp.hicnt);
@@ -692,7 +697,14 @@ fn reconcile_variant_dp_with_tie(
             vp.rev = rev;
             vp.hicnt = hicnt;
             vp.hicov = vp.hicov.max(hicnt).max(0);
+            let (af1, af2) = crate::tovars::clamp_orientation_pair(vp.f1r2, vp.f2r1, vd);
+            vp.f1r2 = af1;
+            vp.f2r1 = af2;
         }
+        let rd_clamp = vp.ref_fwd_cov.max(0).saturating_add(vp.ref_rev_cov.max(0));
+        let (rf1, rf2) = crate::tovars::clamp_orientation_pair(vp.ref_f1r2, vp.ref_f2r1, rd_clamp);
+        vp.ref_f1r2 = rf1;
+        vp.ref_f2r1 = rf2;
     }
     if reconcile_vd_dp || reconcile_rd_vd_dp {
         vp.ref_fwd_cov = vp.ref_fwd_cov.max(0);
@@ -806,6 +818,117 @@ pub(crate) fn finalize_somatic_post_passes(
     *results = tagged.into_iter().map(|(_, sv)| sv).collect();
 }
 
+#[inline]
+fn clamp_variant_orientations_in_place(v: &mut Variant) {
+    let (af1, af2) = crate::tovars::clamp_orientation_pair(v.f1r2, v.f2r1, v.pos_coverage);
+    v.f1r2 = af1;
+    v.f2r1 = af2;
+    let rd = v.ref_fwd_cov.max(0).saturating_add(v.ref_rev_cov.max(0));
+    let (rf1, rf2) = crate::tovars::clamp_orientation_pair(v.ref_f1r2, v.ref_f2r1, rd);
+    v.ref_f1r2 = rf1;
+    v.ref_f2r1 = rf2;
+}
+
+/// Sums split-allele `(f1r2, f2r1)` across distinct `(origin_pos, description)` carriers
+/// sharing normalized `(start_pos, ref_allele, var_allele)` under `Switch 36`, clamping
+/// each carrier's summed orientation pair to `pos_coverage` (`VD`) and `ref_fwd + ref_rev` (`RD`).
+fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVariant)]) {
+    if results.len() <= 1 {
+        return;
+    }
+    let multi_groups: Vec<Vec<usize>> = {
+        let mut groups: indexmap::IndexMap<
+            (i32, &str, &str),
+            Vec<usize>,
+            crate::variations::FxBuildHasher,
+        > = indexmap::IndexMap::with_capacity_and_hasher(
+            results.len(),
+            crate::variations::FxBuildHasher::default(),
+        );
+        for (idx, (_, sv)) in results.iter().enumerate() {
+            if sv.variant1.null_record || sv.variant1.var_allele.contains('<') {
+                continue;
+            }
+            groups
+                .entry((
+                    sv.variant1.start_pos,
+                    sv.variant1.ref_allele.as_str(),
+                    sv.variant1.var_allele.as_str(),
+                ))
+                .or_default()
+                .push(idx);
+        }
+        groups.into_values().filter(|idxs| idxs.len() > 1).collect()
+    };
+    let mut seen_t: rustc_hash::FxHashSet<(i32, String)> = rustc_hash::FxHashSet::default();
+    let mut seen_n: rustc_hash::FxHashSet<(i32, String)> = rustc_hash::FxHashSet::default();
+    for idxs in multi_groups {
+        seen_t.clear();
+        seen_n.clear();
+        let mut t_f1: u64 = 0;
+        let mut t_f2: u64 = 0;
+        let mut n_f1: u64 = 0;
+        let mut n_f2: u64 = 0;
+        for &i in &idxs {
+            let Some((orig_pos, sv)) = results.get(i) else {
+                continue;
+            };
+            if sv.variant1.pos_coverage > 0
+                && !sv.variant1.description.is_empty()
+                && seen_t.insert((*orig_pos, sv.variant1.description.clone()))
+            {
+                t_f1 = t_f1.saturating_add(sv.variant1.f1r2.max(0) as u64);
+                t_f2 = t_f2.saturating_add(sv.variant1.f2r1.max(0) as u64);
+            }
+            if let Some(ref v2) = sv.variant2 {
+                if v2.pos_coverage > 0
+                    && !v2.description.is_empty()
+                    && seen_n.insert((*orig_pos, v2.description.clone()))
+                {
+                    n_f1 = n_f1.saturating_add(v2.f1r2.max(0) as u64);
+                    n_f2 = n_f2.saturating_add(v2.f2r1.max(0) as u64);
+                }
+            }
+        }
+        for &i in &idxs {
+            let Some((_, sv)) = results.get_mut(i) else {
+                continue;
+            };
+            if sv.variant1.pos_coverage > 0 && seen_t.len() > 1 {
+                let (af1, af2) =
+                    crate::tovars::clamp_orientation_pair_u64(t_f1, t_f2, sv.variant1.pos_coverage);
+                sv.variant1.f1r2 = af1;
+                sv.variant1.f2r1 = af2;
+            }
+            clamp_variant_orientations_in_place(&mut sv.variant1);
+            if let Some(ref mut v2) = sv.variant2 {
+                if v2.pos_coverage > 0 && seen_n.len() > 1 {
+                    let (af1, af2) =
+                        crate::tovars::clamp_orientation_pair_u64(n_f1, n_f2, v2.pos_coverage);
+                    v2.f1r2 = af1;
+                    v2.f2r1 = af2;
+                }
+                clamp_variant_orientations_in_place(v2);
+            }
+        }
+    }
+}
+
+fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
+    if results.len() <= 1 {
+        return;
+    }
+    let mut tagged: Vec<(i32, SomaticVariant)> = results
+        .iter()
+        .cloned()
+        .map(|sv| (sv.variant1.start_pos, sv))
+        .collect();
+    accumulate_split_allele_orientations_tagged(&mut tagged);
+    for (dst, (_, src)) in results.iter_mut().zip(tagged) {
+        *dst = src;
+    }
+}
+
 pub(crate) fn finalize_somatic_post_passes_tagged(
     config: &Config,
     splice: &rustc_hash::FxHashSet<String>,
@@ -813,6 +936,10 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
 ) {
     if results.len() <= 1 || config.pileup {
         return;
+    }
+
+    if config.compat.somatic_reconcile_split_alleles {
+        accumulate_split_allele_orientations_tagged(results);
     }
 
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
@@ -988,6 +1115,8 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
                         splice,
                     )
                 };
+                clamp_variant_orientations_in_place(&mut v1_matched);
+                clamp_variant_orientations_in_place(&mut v2_matched);
                 if let Some(slot) = results.get_mut(keep_idx) {
                     *slot = (
                         merged_orig,
@@ -2306,6 +2435,16 @@ fn combine_analysis_with_bounds(
             .max(0);
         var2.fwd = combined_var.fwd.saturating_sub(variant1.fwd).max(0);
         var2.rev = combined_var.rev.saturating_sub(variant1.rev).max(0);
+        var2.ref_f1r2 = combined_var
+            .ref_f1r2
+            .saturating_sub(variant1.ref_f1r2)
+            .max(0);
+        var2.ref_f2r1 = combined_var
+            .ref_f2r1
+            .saturating_sub(variant1.ref_f2r1)
+            .max(0);
+        var2.f1r2 = combined_var.f1r2.saturating_sub(variant1.f1r2).max(0);
+        var2.f2r1 = combined_var.f2r1.saturating_sub(variant1.f2r1).max(0);
 
         if var2.pos_coverage != 0 {
             // Weighted mean subtraction formula (:439-444)
@@ -2535,6 +2674,8 @@ fn build_var_for_print_from_v2_compat(
         } else {
             0
         };
+        var_for_print.ref_f1r2 = v2r.ref_f1r2.max(0);
+        var_for_print.ref_f2r1 = v2r.ref_f2r1.max(0);
         Some(var_for_print)
     } else {
         v2.ref_variant.clone()
@@ -2573,10 +2714,17 @@ fn build_var_for_print_from_v1_compat(
         _ => 0,
     };
 
-    let (fwd, rev, genotype) = if let Some(ref v1ref) = v1.ref_variant {
+    let (fwd, rev, ref_f1r2, ref_f2r1, genotype) = if let Some(ref v1ref) = v1.ref_variant {
+        let (rf1, rf2) = if v1ref.ref_f1r2 != 0 || v1ref.ref_f2r1 != 0 {
+            (v1ref.ref_f1r2, v1ref.ref_f2r1)
+        } else {
+            (v1ref.f1r2, v1ref.f2r1)
+        };
         (
             v1ref.fwd,
             v1ref.rev,
+            rf1.max(0),
+            rf2.max(0),
             if let Some(v1var) = v1_first {
                 v1var.genotype.clone()
             } else {
@@ -2585,6 +2733,8 @@ fn build_var_for_print_from_v1_compat(
         )
     } else {
         (
+            0,
+            0,
             0,
             0,
             if let Some(v1var) = v1_first {
@@ -2599,6 +2749,8 @@ fn build_var_for_print_from_v1_compat(
     var_for_print.total_pos_cov = tcov;
     var_for_print.ref_fwd_cov = fwd;
     var_for_print.ref_rev_cov = rev;
+    var_for_print.ref_f1r2 = ref_f1r2;
+    var_for_print.ref_f2r1 = ref_f2r1;
     reconcile_variant_dp_with_tie(
         &mut var_for_print,
         reconcile_vd_dp,
@@ -7040,5 +7192,144 @@ mod tests {
                 .expect("off row");
             assert_eq!(got_off.status, want_off, "pos {pos} off status");
         }
+    }
+
+    /// Real-data provenance:
+    /// - FDA `SEQC2` `FFX_IL_T_24h_1` / `FFX_IL_N_24h_2` 24h FFPE WES loci:
+    ///   `chr12:6983641 G>A` (`DP=123, VD=4, ref_f1r2=12, ref_f2r1=107, alt_f1r2=4, alt_f2r1=0`,
+    ///   `LSEQ="ACGCAGCCCAGAGGGAGAGA"`, `RSEQ="AAAAAAAGATCGGAAGAGCA"`) and
+    ///   `chr12:7081700 C>T` (`DP=52, VD=20, ref_f1r2=10, ref_f2r1=22, alt_f1r2=8, alt_f2r1=12`,
+    ///   `LSEQ="GCTGGGTTTCGCCATGTTGG"`, `RSEQ="CAGGCTGGTCTCGAACTCCT"`).
+    #[test]
+    fn v120_somatic_orientation_counts_reconcile_switch24_switch36_and_var_columns() {
+        let mut cfg = test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        let region = Region {
+            chr: "chr12".to_string(),
+            start: Pos1(6_983_500),
+            end: Pos1(7_081_900),
+            gene: "SEQC2_FFPE".to_string(),
+            amplicon: None,
+        };
+        let splice = rustc_hash::FxHashSet::default();
+
+        // 1. Switch 24 clamping in `reconcile_variant_dp_with_tie`: over-counted f1r2/f2r1 and ref_f1r2/ref_f2r1 clamp to VD and RD
+        let mut over = make_good_variant("A", "G", "A", 0.0325);
+        over.start_pos = 6_983_641;
+        over.end_pos = 6_983_641;
+        over.total_pos_cov = 123;
+        over.pos_coverage = 4;
+        over.fwd = 0;
+        over.rev = 4;
+        over.ref_fwd_cov = 12;
+        over.ref_rev_cov = 107;
+        over.f1r2 = 9;
+        over.f2r1 = 0;
+        over.ref_f1r2 = 20;
+        over.ref_f2r1 = 120;
+        reconcile_variant_dp_with_tie(&mut over, true, true, true, true);
+        assert_eq!((over.f1r2, over.f2r1), (4, 0));
+        assert!(over.ref_f1r2 + over.ref_f2r1 <= 119);
+
+        // 2. Switch 36 split-allele reconciliation sums split tumor f1r2/f2r1 and clamps to VD
+        let mut bam1 = JavaHashMap::new();
+        let mut v1_7081700 = Vars::new();
+        let mut t_snv = make_good_variant("T", "C", "T", 0.3846);
+        t_snv.start_pos = 7_081_700;
+        t_snv.end_pos = 7_081_700;
+        t_snv.total_pos_cov = 52;
+        t_snv.pos_coverage = 20;
+        t_snv.fwd = 8;
+        t_snv.rev = 12;
+        t_snv.ref_fwd_cov = 10;
+        t_snv.ref_rev_cov = 22;
+        t_snv.f1r2 = 8;
+        t_snv.f2r1 = 0;
+        t_snv.ref_f1r2 = 10;
+        t_snv.ref_f2r1 = 22;
+        t_snv.left_seq = "GCTGGGTTTCGCCATGTTGG".to_string();
+        t_snv.right_seq = "CAGGCTGGTCTCGAACTCCT".to_string();
+        v1_7081700.variants.push(t_snv);
+
+        let mut t_split = make_good_variant("T&C", "CC", "TC", 0.2308);
+        t_split.start_pos = 7_081_700;
+        t_split.end_pos = 7_081_701;
+        t_split.var_type = "Complex".to_string();
+        t_split.total_pos_cov = 52;
+        t_split.pos_coverage = 12;
+        t_split.fwd = 0;
+        t_split.rev = 12;
+        t_split.ref_fwd_cov = 10;
+        t_split.ref_rev_cov = 22;
+        t_split.f1r2 = 0;
+        t_split.f2r1 = 12;
+        t_split.ref_f1r2 = 10;
+        t_split.ref_f2r1 = 22;
+        t_split.left_seq = "GCTGGGTTTCGCCATGTTGG".to_string();
+        t_split.right_seq = "AGGCTGGTCTCGAACTCCTG".to_string();
+        v1_7081700.variants.push(t_split);
+        bam1.insert(7_081_700, v1_7081700);
+
+        let mut bam2 = JavaHashMap::new();
+        let mut v2_7081700 = Vars::new();
+        let mut n_wt = Variant::new();
+        n_wt.start_pos = 7_081_700;
+        n_wt.end_pos = 7_081_700;
+        n_wt.ref_allele = "C".to_string();
+        n_wt.var_allele = "C".to_string();
+        n_wt.total_pos_cov = 65;
+        n_wt.ref_fwd_cov = 30;
+        n_wt.ref_rev_cov = 35;
+        n_wt.ref_f1r2 = 28;
+        n_wt.ref_f2r1 = 37;
+        let mut n_split = make_good_variant("T&C", "CC", "TC", 0.3077);
+        n_split.start_pos = 7_081_700;
+        n_split.end_pos = 7_081_701;
+        n_split.var_type = "Complex".to_string();
+        n_split.total_pos_cov = 65;
+        n_split.pos_coverage = 20;
+        n_split.fwd = 10;
+        n_split.rev = 10;
+        n_split.ref_fwd_cov = 20;
+        n_split.ref_rev_cov = 25;
+        n_split.f1r2 = 9;
+        n_split.f2r1 = 11;
+        n_split.ref_f1r2 = 20;
+        n_split.ref_f2r1 = 25;
+        v2_7081700.ref_variant = Some(n_wt);
+        v2_7081700.variants.push(n_split);
+        bam2.insert(7_081_700, v2_7081700);
+
+        let out = somatic_post_process_at(&cfg, &region, &bam1, &bam2, &splice, None, 125);
+        assert_eq!(out.len(), 1);
+        let merged = &out[0];
+        assert_eq!((merged.variant1.f1r2, merged.variant1.f2r1), (8, 12));
+        assert!(merged.variant1.f1r2 + merged.variant1.f2r1 <= merged.variant1.pos_coverage);
+        let v2_out = merged.variant2.as_ref().expect("reconciled normal");
+        assert_eq!((v2_out.f1r2, v2_out.f2r1), (9, 11));
+
+        // `.var` somatic 55/61 column counts remain untouched
+        let row55 = crate::output::table::somatic_55(
+            &merged.variant1,
+            merged.variant2.as_ref(),
+            &region,
+            "FFX_T",
+            &merged.status,
+            &merged.sv1,
+            &merged.sv2,
+            merged.end_is_variant2,
+        );
+        let row61 = crate::output::table::somatic_61(
+            &merged.variant1,
+            merged.variant2.as_ref(),
+            &region,
+            "FFX_T",
+            &merged.status,
+            &merged.sv1,
+            &merged.sv2,
+            merged.end_is_variant2,
+        );
+        assert_eq!(row55.split('\t').count(), 55);
+        assert_eq!(row61.split('\t').count(), 61);
     }
 }

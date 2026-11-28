@@ -249,6 +249,81 @@ pub(crate) fn find_conseq_sets(
     .to_vec()
 }
 
+/// Increment paired-end / duplex orientation counter on `var`.
+#[inline]
+pub fn inc_orientation(var: &mut Variation, orient: crate::variations::ReadOrientation) {
+    match orient {
+        crate::variations::ReadOrientation::Unpaired => {}
+        crate::variations::ReadOrientation::F1R2 => {
+            var.f1r2 = var.f1r2.saturating_add(1);
+        }
+        crate::variations::ReadOrientation::F2R1 => {
+            var.f2r1 = var.f2r1.saturating_add(1);
+        }
+        crate::variations::ReadOrientation::DuplexBalanced => {
+            var.duplex_cnt = var.duplex_cnt.saturating_add(1);
+        }
+    }
+}
+
+/// Decrement paired-end / duplex orientation counter on `var`.
+#[inline]
+pub fn dec_orientation(var: &mut Variation, orient: crate::variations::ReadOrientation) {
+    match orient {
+        crate::variations::ReadOrientation::Unpaired => {}
+        crate::variations::ReadOrientation::F1R2 => {
+            var.f1r2 = var.f1r2.saturating_sub(1);
+        }
+        crate::variations::ReadOrientation::F2R1 => {
+            var.f2r1 = var.f2r1.saturating_sub(1);
+        }
+        crate::variations::ReadOrientation::DuplexBalanced => {
+            var.duplex_cnt = var.duplex_cnt.saturating_sub(1);
+        }
+    }
+}
+
+/// Add a read's contribution and [`crate::variations::ReadOrientation`] to `var`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn add_cnt(
+    var: &mut Variation,
+    is_reverse: bool,
+    read_pos: i32,
+    base_qual: f64,
+    map_qual: i32,
+    nm: f64,
+    goodq: f64,
+    orient: crate::variations::ReadOrientation,
+) {
+    var.add_cnt(is_reverse, read_pos, base_qual, map_qual, nm, goodq);
+    inc_orientation(var, orient);
+}
+
+/// Subtract a read's contribution and [`crate::variations::ReadOrientation`] from `var`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn sub_cnt(
+    var: &mut Variation,
+    is_reverse: bool,
+    read_pos: i32,
+    base_qual: f64,
+    map_qual: i32,
+    nm: f64,
+    goodq: f64,
+    orient: crate::variations::ReadOrientation,
+) {
+    var.sub_cnt(is_reverse, read_pos, base_qual, map_qual, nm, goodq);
+    dec_orientation(var, orient);
+}
+
+#[inline]
+fn scale_sub_u32(val: u32, factor_f: f64) -> u32 {
+    i64::from(val)
+        .saturating_sub((factor_f * f64::from(val)) as i64)
+        .clamp(0, i64::from(u32::MAX)) as u32
+}
+
 /// Correct counts for negative values.
 ///
 /// Ports `VariationUtils.correctCnt`.
@@ -304,6 +379,9 @@ pub fn adj_cnt(
     var_to_add.overlap_agreed_pairs = var_to_add
         .overlap_agreed_pairs
         .saturating_add(variant.overlap_agreed_pairs);
+    var_to_add.f1r2 = var_to_add.f1r2.saturating_add(variant.f1r2);
+    var_to_add.f2r1 = var_to_add.f2r1.saturating_add(variant.f2r1);
+    var_to_add.duplex_cnt = var_to_add.duplex_cnt.saturating_add(variant.duplex_cnt);
 
     if let Some(ref_var) = reference_var {
         ref_var.cnt = ref_var.cnt.saturating_sub(variant.cnt);
@@ -318,6 +396,9 @@ pub fn adj_cnt(
         ref_var.overlap_agreed_pairs = ref_var
             .overlap_agreed_pairs
             .saturating_sub(variant.overlap_agreed_pairs);
+        ref_var.f1r2 = ref_var.f1r2.saturating_sub(variant.f1r2);
+        ref_var.f2r1 = ref_var.f2r1.saturating_sub(variant.f2r1);
+        ref_var.duplex_cnt = ref_var.duplex_cnt.saturating_sub(variant.duplex_cnt);
         correct_cnt(ref_var);
     }
 }
@@ -362,9 +443,10 @@ pub fn adj_ref_factor(ref_var: &mut Variation, mut factor_f: f64) {
     ref_var.nm -= factor_f * ref_var.nm;
     ref_var.sub_dir(true, (factor_f * (ref_var.get_dir(true) as f64)) as i32);
     ref_var.sub_dir(false, (factor_f * (ref_var.get_dir(false) as f64)) as i32);
-    ref_var.overlap_agreed_pairs = i64::from(ref_var.overlap_agreed_pairs)
-        .saturating_sub((factor_f * f64::from(ref_var.overlap_agreed_pairs)) as i64)
-        .clamp(0, i64::from(u32::MAX)) as u32;
+    ref_var.overlap_agreed_pairs = scale_sub_u32(ref_var.overlap_agreed_pairs, factor_f);
+    ref_var.f1r2 = scale_sub_u32(ref_var.f1r2, factor_f);
+    ref_var.f2r1 = scale_sub_u32(ref_var.f2r1, factor_f);
+    ref_var.duplex_cnt = scale_sub_u32(ref_var.duplex_cnt, factor_f);
 
     correct_cnt(ref_var);
 }
@@ -398,6 +480,11 @@ pub fn adj_ref_cnt(tv: &Variation, ref_var: &mut Variation, len: i32) {
     ref_var.overlap_agreed_pairs = ref_var
         .overlap_agreed_pairs
         .saturating_sub((f * f64::from(tv.overlap_agreed_pairs)) as u32);
+    ref_var.f1r2 = ref_var.f1r2.saturating_sub((f * f64::from(tv.f1r2)) as u32);
+    ref_var.f2r1 = ref_var.f2r1.saturating_sub((f * f64::from(tv.f2r1)) as u32);
+    ref_var.duplex_cnt = ref_var
+        .duplex_cnt
+        .saturating_sub((f * f64::from(tv.duplex_cnt)) as u32);
     correct_cnt(ref_var);
 }
 
@@ -1464,5 +1551,124 @@ pub(crate) mod tests {
             find_conseq_sets(&mut sc_tie_lex, 0, &adapt, &adapt, true),
             b"CAAAAAAAAA"
         );
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* capture processed with `fgumi 0.9.0`)
+    ///   duplex consensus locus `chr17:7669304 A>T` (`PF1:40562` `aD=11,bD=9`, `PF1:40577` `aD=10,bD=9`,
+    ///   `alt_duplex_cnt=13`, `ref_duplex_cnt=223` in `v120_real_read_tuples.json`).
+    /// - FDA `SEQC2` `FFX_IL_T_24h_1` 24h FFPE WES locus `chr12:6983641 G>A`
+    ///   (`K00169R:81:HNH35BBXX:8:1212:21724:48069` `FLAG=147`, `alt_f1r2=4, alt_f2r1=0`,
+    ///   `ref_f1r2=12, ref_f2r1=107`).
+    #[test]
+    fn v120_orientation_counts_propagate_across_add_sub_adj_and_ref_factor() {
+        use crate::variations::ReadOrientation;
+
+        let mut ffpe_alt = Variation::new();
+        for read_pos in [44, 40, 34, 14] {
+            add_cnt(
+                &mut ffpe_alt,
+                true,
+                read_pos,
+                38.0,
+                60,
+                1.0,
+                22.5,
+                ReadOrientation::F1R2,
+            );
+        }
+        add_cnt(
+            &mut ffpe_alt,
+            false,
+            18,
+            38.0,
+            60,
+            1.0,
+            22.5,
+            ReadOrientation::F2R1,
+        );
+        sub_cnt(
+            &mut ffpe_alt,
+            false,
+            18,
+            38.0,
+            60,
+            1.0,
+            22.5,
+            ReadOrientation::F2R1,
+        );
+        assert_eq!(ffpe_alt.cnt, 4);
+        assert_eq!(
+            (ffpe_alt.f1r2, ffpe_alt.f2r1, ffpe_alt.duplex_cnt),
+            (4, 0, 0)
+        );
+
+        let mut ffpe_ref = Variation::new();
+        ffpe_ref.cnt = 123;
+        ffpe_ref.hicnt = 123;
+        ffpe_ref.fwd = 12;
+        ffpe_ref.rev = 111;
+        ffpe_ref.f1r2 = 16;
+        ffpe_ref.f2r1 = 107;
+
+        let mut realigned_dst = Variation::new();
+        adj_cnt(&mut realigned_dst, &ffpe_alt, Some(&mut ffpe_ref));
+        assert_eq!(realigned_dst.cnt, 4);
+        assert_eq!(
+            (
+                realigned_dst.f1r2,
+                realigned_dst.f2r1,
+                realigned_dst.duplex_cnt
+            ),
+            (4, 0, 0)
+        );
+        assert_eq!(ffpe_ref.cnt, 119);
+        assert_eq!(
+            (ffpe_ref.f1r2, ffpe_ref.f2r1, ffpe_ref.duplex_cnt),
+            (12, 107, 0)
+        );
+
+        let mut duplex_tv = Variation::new();
+        for _ in 0..10 {
+            add_cnt(
+                &mut duplex_tv,
+                false,
+                20,
+                60.0,
+                60,
+                0.0,
+                22.5,
+                ReadOrientation::DuplexBalanced,
+            );
+        }
+        let mut duplex_ref = Variation::new();
+        duplex_ref.cnt = 223;
+        duplex_ref.hicnt = 223;
+        duplex_ref.fwd = 223;
+        duplex_ref.pmean = 4460.0;
+        duplex_ref.f1r2 = 20;
+        duplex_ref.f2r1 = 10;
+        duplex_ref.duplex_cnt = 200;
+
+        // tv mean pos = 20.0, len = 11 -> f = (20 - 11 + 1) / 20 = 0.5
+        adj_ref_cnt(&duplex_tv, &mut duplex_ref, 11);
+        assert_eq!(duplex_ref.duplex_cnt, 195);
+
+        adj_ref_factor(&mut duplex_ref, 0.2);
+        assert_eq!(duplex_ref.f1r2, 16);
+        assert_eq!(duplex_ref.f2r1, 8);
+        assert_eq!(duplex_ref.duplex_cnt, 156);
+
+        let mut sat_ref = Variation::new();
+        sat_ref.f1r2 = u32::MAX;
+        sat_ref.f2r1 = u32::MAX;
+        sat_ref.duplex_cnt = u32::MAX;
+        adj_ref_factor(&mut sat_ref, -1.0);
+        assert_eq!(
+            (sat_ref.f1r2, sat_ref.f2r1, sat_ref.duplex_cnt),
+            (u32::MAX, u32::MAX, u32::MAX)
+        );
+        adj_ref_factor(&mut sat_ref, f64::INFINITY);
+        assert_eq!((sat_ref.f1r2, sat_ref.f2r1, sat_ref.duplex_cnt), (0, 0, 0));
     }
 }

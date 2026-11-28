@@ -143,12 +143,76 @@ pub(crate) fn reconcile_strand_and_hq(
     (vd, fwd_eff, rev_eff, hicnt_eff, locnt_eff)
 }
 
+/// Proportionally clamps `(f1, f2)` (`u64`) into `0 <= out_f1 + out_f2 <= cap.max(0)`,
+/// preserving relative balance via `u128` largest-remainder scaling (ties go to `f1`).
+#[inline]
+pub(crate) fn clamp_orientation_pair_u64(f1: u64, f2: u64, cap: i32) -> (i32, i32) {
+    if cap <= 0 {
+        return (0, 0);
+    }
+    let cap_u64 = cap as u64;
+    let tot = f1.saturating_add(f2);
+    if tot <= cap_u64 {
+        return (f1 as i32, f2 as i32);
+    }
+    let tot128 = u128::from(tot);
+    let cap128 = u128::from(cap_u64);
+    let p1 = u128::from(f1) * cap128;
+    let p2 = u128::from(f2) * cap128;
+    let mut q1 = (p1 / tot128) as u64;
+    let mut q2 = (p2 / tot128) as u64;
+    if q1 + q2 < cap_u64 {
+        if (p1 % tot128) >= (p2 % tot128) {
+            q1 += 1;
+        } else {
+            q2 += 1;
+        }
+    }
+    (q1 as i32, q2 as i32)
+}
+
+/// Proportionally clamps signed `(f1r2, f2r1)` into `0 <= out_f1r2 + out_f2r1 <= cap.max(0)`.
+#[inline]
+pub(crate) fn clamp_orientation_pair(f1r2: i32, f2r1: i32, cap: i32) -> (i32, i32) {
+    clamp_orientation_pair_u64(f1r2.max(0) as u64, f2r1.max(0) as u64, cap)
+}
+
+/// Order-independently distributes `duplex_cnt` across `(f1r2, f2r1)` (`u64` math) onto
+/// `min(f1r2, f2r1)` first (`add_to_min = duplex_cnt.min(max - min)`), then splits any
+/// remainder `rem` as `rem.div_ceil(2)` to `f1r2` and `rem / 2` to `f2r1` (`Tiled == Untiled`),
+/// proportionally clamping `0 <= out_f1r2 + out_f2r1 <= cap.max(0)`.
+#[inline]
+pub(crate) fn resolve_orientation_counts(
+    f1r2: u32,
+    f2r1: u32,
+    duplex_cnt: u32,
+    cap: i32,
+) -> (i32, i32) {
+    if cap <= 0 {
+        return (0, 0);
+    }
+    let mut f1 = u64::from(f1r2);
+    let mut f2 = u64::from(f2r1);
+    let dup = u64::from(duplex_cnt);
+    let add_to_min = dup.min(f1.abs_diff(f2));
+    if f1 <= f2 {
+        f1 += add_to_min;
+    } else {
+        f2 += add_to_min;
+    }
+    let rem = dup - add_to_min;
+    f1 += rem.div_ceil(2);
+    f2 += rem / 2;
+    clamp_orientation_pair_u64(f1, f2, cap)
+}
+
 #[derive(Clone, Copy)]
 struct CommonFieldFlags {
     exact_binary_half_even: bool,
     reconcile_dp: bool,
     reconcile_strand_hq: bool,
     nonnegative_subtracted_means: bool,
+    is_ref_allele: bool,
 }
 
 /// Fill the fields shared by every create_variant/create_insertion record
@@ -262,6 +326,14 @@ fn fill_common_fields(
             0.0
         };
     }
+    let orient_cap = if flags.is_ref_allele {
+        fwd.max(0).saturating_add(rev.max(0))
+    } else {
+        tvref.pos_coverage.max(0)
+    };
+    let (f1, f2) = resolve_orientation_counts(cnt.f1r2, cnt.f2r1, cnt.duplex_cnt, orient_cap);
+    tvref.f1r2 = f1;
+    tvref.f2r1 = f2;
 }
 
 enum SortedKeySlice<'a> {
@@ -338,6 +410,8 @@ struct NonInsBuildCtx {
 struct RefSiteCounts {
     fwd: i32,
     rev: i32,
+    f1r2: i32,
+    f2r1: i32,
     extracnt: i32,
 }
 
@@ -398,6 +472,9 @@ fn merge_variation_into_ref(
     dst.overlap_agreed_pairs = dst
         .overlap_agreed_pairs
         .saturating_add(src.overlap_agreed_pairs);
+    dst.f1r2 = dst.f1r2.saturating_add(src.f1r2);
+    dst.f2r1 = dst.f2r1.saturating_add(src.f2r1);
+    dst.duplex_cnt = dst.duplex_cnt.saturating_add(src.duplex_cnt);
 }
 
 fn merge_iupac_ref_alleles_in_place(
@@ -1456,6 +1533,7 @@ impl<'a> ToVarsBuilder<'a> {
                 reconcile_dp,
                 reconcile_strand_hq,
                 nonnegative_subtracted_means: self.config.compat.nonnegative_subtracted_means,
+                is_ref_allele,
             },
         );
         tvref
@@ -1481,6 +1559,8 @@ impl<'a> ToVarsBuilder<'a> {
             cnt.hicnt
         };
         let mut tvref = self.build_variant_from_cnt(sole_key, cnt, total_cov, hicov, duprate, true);
+        let ref_f1r2 = tvref.f1r2;
+        let ref_f2r1 = tvref.f2r1;
         self.update_ref_variant(
             position,
             total_cov,
@@ -1488,6 +1568,8 @@ impl<'a> ToVarsBuilder<'a> {
             RefSiteCounts {
                 fwd: cnt.fwd,
                 rev: cnt.rev,
+                f1r2: ref_f1r2,
+                f2r1: ref_f2r1,
                 extracnt: cnt.extracnt,
             },
             duprate,
@@ -1658,6 +1740,10 @@ impl<'a> ToVarsBuilder<'a> {
                                         next_var.fwd = next_var.fwd.saturating_sub(cnt.fwd);
                                         next_var.rev = next_var.rev.saturating_sub(cnt.rev);
                                     }
+                                    next_var.f1r2 = next_var.f1r2.saturating_sub(cnt.f1r2);
+                                    next_var.f2r1 = next_var.f2r1.saturating_sub(cnt.f2r1);
+                                    next_var.duplex_cnt =
+                                        next_var.duplex_cnt.saturating_sub(cnt.duplex_cnt);
                                 }
                             }
                         }
@@ -1830,6 +1916,7 @@ impl<'a> ToVarsBuilder<'a> {
                                 .config
                                 .compat
                                 .nonnegative_subtracted_means,
+                            is_ref_allele: false,
                         },
                     );
 
@@ -1945,14 +2032,20 @@ impl<'a> ToVarsBuilder<'a> {
 
         let mut reference_forward_coverage = 0;
         let mut reference_reverse_coverage = 0;
+        let mut reference_f1r2 = 0;
+        let mut reference_f2r1 = 0;
 
         if let Some(ref ref_var) = variations_at_pos.ref_variant {
             reference_forward_coverage = ref_var.fwd;
             reference_reverse_coverage = ref_var.rev;
+            reference_f1r2 = ref_var.f1r2;
+            reference_f2r1 = ref_var.f2r1;
         }
 
         let mut reference_forward_coverage_adj = reference_forward_coverage;
         let mut reference_reverse_coverage_adj = reference_reverse_coverage;
+        let mut reference_f1r2_adj = reference_f1r2;
+        let mut reference_f2r1_adj = reference_f2r1;
         let mut total_pos_coverage_adj = total_pos_coverage;
 
         if total_pos_coverage_adj > ref_coverage.get(&position).copied().unwrap_or(0) {
@@ -1964,26 +2057,49 @@ impl<'a> ToVarsBuilder<'a> {
                         if let Some(tpref) = next_ov.map.get(ref_base_next_str) {
                             reference_forward_coverage_adj = tpref.fwd;
                             reference_reverse_coverage_adj = tpref.rev;
+                            let rd_next = tpref.fwd.max(0).saturating_add(tpref.rev.max(0));
+                            (reference_f1r2_adj, reference_f2r1_adj) = resolve_orientation_counts(
+                                tpref.f1r2,
+                                tpref.f2r1,
+                                tpref.duplex_cnt,
+                                rd_next,
+                            );
                         }
                     } else if let Some(orig_next) = orig_non_ins.get(&next_pos) {
                         if self.config.compat.sanitize_iupac_alt_alleles {
                             let mut sum_f: i32 = 0;
                             let mut sum_r: i32 = 0;
+                            let mut sum_f1: u32 = 0;
+                            let mut sum_f2: u32 = 0;
+                            let mut sum_dup: u32 = 0;
                             let mut any = false;
                             for (k, v) in &orig_next.map {
                                 if is_sw26_iupac_ref_key(k, ref_base_next) {
                                     sum_f = sum_f.saturating_add(v.fwd);
                                     sum_r = sum_r.saturating_add(v.rev);
+                                    sum_f1 = sum_f1.saturating_add(v.f1r2);
+                                    sum_f2 = sum_f2.saturating_add(v.f2r1);
+                                    sum_dup = sum_dup.saturating_add(v.duplex_cnt);
                                     any = true;
                                 }
                             }
                             if any {
                                 reference_forward_coverage_adj = sum_f;
                                 reference_reverse_coverage_adj = sum_r;
+                                let rd_next = sum_f.max(0).saturating_add(sum_r.max(0));
+                                (reference_f1r2_adj, reference_f2r1_adj) =
+                                    resolve_orientation_counts(sum_f1, sum_f2, sum_dup, rd_next);
                             }
                         } else if let Some(tpref) = orig_next.map.get(ref_base_next_str) {
                             reference_forward_coverage_adj = tpref.fwd;
                             reference_reverse_coverage_adj = tpref.rev;
+                            let rd_next = tpref.fwd.max(0).saturating_add(tpref.rev.max(0));
+                            (reference_f1r2_adj, reference_f2r1_adj) = resolve_orientation_counts(
+                                tpref.f1r2,
+                                tpref.f2r1,
+                                tpref.duplex_cnt,
+                                rd_next,
+                            );
                         }
                     }
                 }
@@ -2795,6 +2911,8 @@ impl<'a> ToVarsBuilder<'a> {
                 vref.genotype = Some(genotype);
                 vref.ref_fwd_cov = reference_forward_coverage_adj;
                 vref.ref_rev_cov = reference_reverse_coverage_adj;
+                vref.ref_f1r2 = reference_f1r2_adj;
+                vref.ref_f2r1 = reference_f2r1_adj;
 
                 let ref_bias = variations_at_pos
                     .ref_variant
@@ -2857,6 +2975,8 @@ impl<'a> ToVarsBuilder<'a> {
                 RefSiteCounts {
                     fwd: reference_forward_coverage_adj,
                     rev: reference_reverse_coverage_adj,
+                    f1r2: reference_f1r2_adj,
+                    f2r1: reference_f2r1_adj,
                     extracnt: raw_extracnt,
                 },
                 duprate,
@@ -2902,6 +3022,8 @@ impl<'a> ToVarsBuilder<'a> {
                     RefSiteCounts {
                         fwd: reference_forward_coverage_adj,
                         rev: reference_reverse_coverage_adj,
+                        f1r2: reference_f1r2_adj,
+                        f2r1: reference_f2r1_adj,
                         extracnt: raw_extracnt,
                     },
                     duprate,
@@ -2961,6 +3083,15 @@ impl<'a> ToVarsBuilder<'a> {
         }
         vref.fwd = 0;
         vref.rev = 0;
+        vref.f1r2 = 0;
+        vref.f2r1 = 0;
+        let rd_cap = vref
+            .ref_fwd_cov
+            .max(0)
+            .saturating_add(vref.ref_rev_cov.max(0));
+        let (rf1, rf2) = clamp_orientation_pair(ref_counts.f1r2, ref_counts.f2r1, rd_cap);
+        vref.ref_f1r2 = rf1;
+        vref.ref_f2r1 = rf2;
         vref.msi = 0.0;
         vref.msint = 0;
         if !vref.bias.contains(';') {
@@ -3007,6 +3138,18 @@ impl<'a> ToVarsBuilder<'a> {
         if vref.rev < 0 {
             vref.rev = 0;
         }
+        if vref.f1r2 < 0 {
+            vref.f1r2 = 0;
+        }
+        if vref.f2r1 < 0 {
+            vref.f2r1 = 0;
+        }
+        if vref.ref_f1r2 < 0 {
+            vref.ref_f1r2 = 0;
+        }
+        if vref.ref_f2r1 < 0 {
+            vref.ref_f2r1 = 0;
+        }
         if self.config.compat.reconcile_strand_and_hq_sums {
             let (vd, fwd, rev, hicnt, locnt) =
                 reconcile_strand_and_hq(vref.pos_coverage, vref.fwd, vref.rev, vref.hicnt);
@@ -3014,6 +3157,16 @@ impl<'a> ToVarsBuilder<'a> {
             vref.fwd = fwd;
             vref.rev = rev;
             vref.hicnt = hicnt;
+            let (af1, af2) = clamp_orientation_pair(vref.f1r2, vref.f2r1, vd);
+            vref.f1r2 = af1;
+            vref.f2r1 = af2;
+            let rd = vref
+                .ref_fwd_cov
+                .max(0)
+                .saturating_add(vref.ref_rev_cov.max(0));
+            let (rf1, rf2) = clamp_orientation_pair(vref.ref_f1r2, vref.ref_f2r1, rd);
+            vref.ref_f1r2 = rf1;
+            vref.ref_f2r1 = rf2;
             vref.hq_lq_ratio = hicnt as f64 / if locnt != 0 { locnt as f64 } else { 0.5 };
             vref.hicov = vref.hicov.max(hicnt).max(0);
             vref.hi_freq = if vref.hicov > 0 && hicnt > 0 {
@@ -9044,5 +9197,149 @@ mod tests {
         let v120_off = &aligned_off.get(&120).unwrap().variants[0];
         assert_eq!(v120_off.var_allele, "<DUP>");
         assert_eq!(v120_off.end_pos - v120_off.start_pos, 80);
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* capture processed with `fgumi 0.9.0`)
+    ///   duplex consensus locus `chr17:7669304 A>T` (`DP=236`, `alt_duplex=13`, `ref_duplex=223`,
+    ///   verbatim `GRCh38` `chr17:7669244-7669380` reference slice from `v120_real_read_tuples.json`).
+    /// - FDA `SEQC2` `FFX_IL_T_24h_1` 24h FFPE WES locus `chr12:6983641 G>A` (`DP=123`, `VD=4`,
+    ///   `alt_f1r2=4, alt_f2r1=0`, `ref_f1r2=12, ref_f2r1=107`).
+    #[test]
+    fn v120_resolve_orientation_counts_duplex_order_independence_and_tovars_propagation() {
+        // 1. Order-independent duplex balancing on SRR6109255 chr17:7669304 A>T (13 ALT, 223 REF)
+        assert_eq!(resolve_orientation_counts(0, 0, 13, 13), (7, 6));
+        assert_eq!(resolve_orientation_counts(0, 0, 223, 223), (112, 111));
+        assert_eq!(resolve_orientation_counts(2, 5, 4, 11), (6, 5));
+        assert_eq!(resolve_orientation_counts(5, 2, 4, 11), (6, 5));
+        assert_eq!(resolve_orientation_counts(12, 0, 0, 4), (4, 0));
+        assert_eq!(resolve_orientation_counts(7, 6, 0, 10), (5, 5));
+        assert_eq!(resolve_orientation_counts(5, 5, 5, 0), (0, 0));
+        assert_eq!(resolve_orientation_counts(5, 5, 5, -3), (0, 0));
+        let (max_f1, max_f2) = resolve_orientation_counts(u32::MAX, u32::MAX, u32::MAX, i32::MAX);
+        assert_eq!(i64::from(max_f1) + i64::from(max_f2), i64::from(i32::MAX));
+
+        // 2. Verbatim GRCh38 chr17:7669244-7669383 slice around 7669304 ('A')
+        let ref_slice = b"AAAATTCAACAGTGAGGGACAGCTTCCCTGGTTAGTACGGTGAAGTGGGCCCCTACCTAGAATGTGGCTGATTGTAAACTAACCCTTAACTGCAAGAACATTTCTTACATCTCCCAAACATCCCTCACAGTAAAAACCTT";
+        let start1 = 7_669_244u32;
+        let end1 = start1 + (ref_slice.len() as u32) - 1;
+        let mut ref_genome = Reference::new();
+        ref_genome
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr17".to_string(),
+                sequence_start: start1,
+                sequence_end: end1,
+            });
+        ref_genome.region_sequences.push(ref_slice.to_vec());
+        let chr_lengths = HashMap::from([("chr17".to_string(), 83_257_441usize)]);
+        let region = Region {
+            chr: "chr17".to_string(),
+            start: Pos1(start1),
+            end: Pos1(end1),
+            gene: "TP53".to_string(),
+            amplicon: None,
+        };
+
+        let mut vd = VariationData::new();
+        let pos = 7_669_304i32;
+        vd.ref_coverage.insert(pos, 236);
+        let mut vm = VariationMap::new();
+        let mut ref_var = Variation::new();
+        ref_var.cnt = 223;
+        ref_var.hicnt = 223;
+        ref_var.fwd = 223;
+        ref_var.qmean = 60.0 * 223.0;
+        ref_var.mqmean = 60.0 * 223.0;
+        ref_var.pmean = 45.0 * 223.0;
+        ref_var.pstd = true;
+        ref_var.qstd = true;
+        ref_var.duplex_cnt = 223;
+        vm.map.insert("A".to_string(), ref_var.clone());
+
+        let mut alt_var = Variation::new();
+        alt_var.cnt = 13;
+        alt_var.hicnt = 13;
+        alt_var.fwd = 13;
+        alt_var.qmean = 60.0 * 13.0;
+        alt_var.mqmean = 60.0 * 13.0;
+        alt_var.pmean = 42.0 * 13.0;
+        alt_var.pstd = true;
+        alt_var.qstd = true;
+        alt_var.duplex_cnt = 13;
+        vm.map.insert("T".to_string(), alt_var);
+        vd.non_insertion_variants.insert(pos, vm);
+
+        // Also test insertion overlay subtraction at 7669310 -> 7669311 (`G` at 7669310, `C` at 7669311)
+        let ins_pos = 7_669_310i32;
+        vd.ref_coverage.insert(ins_pos, 10);
+        vd.ref_coverage.insert(ins_pos + 1, 50);
+        vd.non_insertion_variants
+            .insert(ins_pos, VariationMap::new());
+        let mut vm_next = VariationMap::new();
+        let mut ref_next = Variation::new();
+        ref_next.cnt = 50;
+        ref_next.hicnt = 50;
+        ref_next.fwd = 25;
+        ref_next.rev = 25;
+        ref_next.qmean = 38.0 * 50.0;
+        ref_next.mqmean = 60.0 * 50.0;
+        ref_next.pmean = 30.0 * 50.0;
+        ref_next.f1r2 = 20;
+        ref_next.f2r1 = 30;
+        vm_next.map.insert("C".to_string(), ref_next);
+        vd.non_insertion_variants.insert(ins_pos + 1, vm_next);
+
+        let mut ins_map = VariationMap::new();
+        let mut ins_cnt = Variation::new();
+        ins_cnt.cnt = 12;
+        ins_cnt.hicnt = 12;
+        ins_cnt.fwd = 6;
+        ins_cnt.rev = 6;
+        ins_cnt.qmean = 38.0 * 12.0;
+        ins_cnt.mqmean = 60.0 * 12.0;
+        ins_cnt.pmean = 28.0 * 12.0;
+        ins_cnt.pstd = true;
+        ins_cnt.qstd = true;
+        ins_cnt.f1r2 = 5;
+        ins_cnt.f2r1 = 7;
+        ins_map.map.insert("+A".to_string(), ins_cnt);
+        vd.insertion_variants.insert(ins_pos, ins_map);
+
+        let cfg = Config {
+            compat: crate::config::COMPAT_OFF,
+            ..Config::default()
+        };
+        let builder = ToVarsBuilder::new(&ref_genome, &region, &chr_lengths, &cfg);
+        let aligned = builder.build_aligned_variants(&vd);
+        let v_snv = &aligned.get(&pos).expect("7669304 vars").variants[0];
+        assert_eq!((v_snv.f1r2, v_snv.f2r1), (7, 6));
+        assert_eq!((v_snv.ref_f1r2, v_snv.ref_f2r1), (112, 111));
+
+        // `.var` intermediate columns (36 and 38) remain 100% untouched
+        let row36 = crate::output::table::simple_36(v_snv, &region, "PF1", "");
+        let row38 = crate::output::table::simple_38(v_snv, &region, "PF1", "");
+        assert_eq!(row36.split('\t').count(), 36);
+        assert_eq!(row38.split('\t').count(), 38);
+
+        let v_ins = &aligned.get(&ins_pos).expect("7669310 ins").variants[0];
+        assert_eq!((v_ins.f1r2, v_ins.f2r1), (5, 7));
+        assert_eq!(
+            (v_ins.ref_f1r2, v_ins.ref_f2r1),
+            (15, 23),
+            "&-insertion overlay must subtract insertion f1r2/f2r1 from next_pos reference"
+        );
+
+        let hydrated = builder.hydrate_compact_ref_site(
+            pos,
+            &CompactRefSite {
+                total_cov: 223,
+                duprate: 0.0,
+                cnt: ref_var,
+            },
+        );
+        let href = hydrated.ref_variant.as_ref().expect("hydrated ref_variant");
+        assert_eq!((href.f1r2, href.f2r1), (0, 0));
+        assert_eq!((href.ref_f1r2, href.ref_f2r1), (112, 111));
     }
 }
