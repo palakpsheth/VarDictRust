@@ -6603,13 +6603,14 @@ pub fn adjust_mnp(
                                 continue;
                             }
                             tracked_obs_cnt = tracked_obs_cnt.saturating_add(bkt_cnt);
-                            let did_not_cover_pos =
-                                if ck.up_len > 0 && k <= crate::variations::MNP_CTX_WINDOW {
-                                    let bit = 1u16.checked_shl((k - 1) as u32).unwrap_or(0);
-                                    (ck.up_cov_mask & bit) == 0
-                                } else {
-                                    (ck.unwalked_cov_gap as usize) < k
-                                };
+                            let did_not_cover_pos = if usize::from(ck.up_len) >= k
+                                && k <= crate::variations::MNP_CTX_WINDOW
+                            {
+                                let bit = 1u16.checked_shl((k - 1) as u32).unwrap_or(0);
+                                (ck.up_cov_mask & bit) == 0
+                            } else {
+                                (ck.unwalked_cov_gap as usize) < k
+                            };
                             if did_not_cover_pos {
                                 cov_inc_cnt = cov_inc_cnt.saturating_add(bkt_cnt);
                             } else if k <= crate::variations::MNP_CTX_WINDOW
@@ -6664,13 +6665,14 @@ pub fn adjust_mnp(
                             if bkt_cnt <= 0 {
                                 continue;
                             }
-                            let did_not_cover_pos =
-                                if ck.up_len > 0 && k <= crate::variations::MNP_CTX_WINDOW {
-                                    let bit = 1u16.checked_shl((k - 1) as u32).unwrap_or(0);
-                                    (ck.up_cov_mask & bit) == 0
-                                } else {
-                                    (ck.unwalked_cov_gap as usize) < k
-                                };
+                            let did_not_cover_pos = if usize::from(ck.up_len) >= k
+                                && k <= crate::variations::MNP_CTX_WINDOW
+                            {
+                                let bit = 1u16.checked_shl((k - 1) as u32).unwrap_or(0);
+                                (ck.up_cov_mask & bit) == 0
+                            } else {
+                                (ck.unwalked_cov_gap as usize) < k
+                            };
                             let quant_shifted_gap = if did_not_cover_pos {
                                 0
                             } else {
@@ -12311,20 +12313,30 @@ mod tests {
 
         /// Real-data provenance:
         /// 1. `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NAP1L1.NegativeRRC.bam`
-        ///    (`hg38.fa` `chr12:76053092-76053334`, spliced read `A00250:14:H33J2DSXX:3:1348:25626:32565`
-        ///    `flag=83`, `19M94N130M1S` at `76053092`, post-intron exon starting at local `114` with `G>T` at `120`).
-        /// 2. `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.DUPDiscSV.bam`
-        ///    (`hg19.fa` `chr20:47131019-47131329`, `chr20:47131169 CCCA->TGCG` at local `151..=154`, 6 full HQ `TGCG` reads
-        ///    `K00172:44:H5LWLBBXX:1:2224:3244:19425`, `2:1205:10277:16172`, `1:1110:16102:13113`, `8:2126:3742:29958`,
-        ///    `1:2201:2189:17315`, `1:1113:7233:46873`, plus multi-offset cis-split reads `8:2104:9567:40121` `flag=99`
-        ///    `q=[37,32,37,22]` `i=2` and `8:2104:9567:40121` `flag=147` `q=[12,22,27,27]` `i=0` + `i=2`).
+        ///    (`hg38.fa`: spliced read `A00250:14:H33J2DSXX:3:1348:25626:32565` `flag=83`, `19M94N130M1S`, `NM:i:6` at `chr12:76053092-76053334`;
+        ///    and post-`3636N` covered fold `-k 0 -q 20 -F 0x104` at `chr12:76056121-76060170` across `76059798..76059800 CGA->TGG` from
+        ///    `A00250:14:H33J2DSXX:3:2112:7211:27038` `flag=99` `38M3636N81M259N31M` `NM:i:4`,
+        ///    `A00250:14:H33J2DSXX:3:2112:7337:26757` `flag=1123` `38M3636N81M259N31M` `NM:i:3`, and
+        ///    `A00250:14:H33J2DSXX:3:2260:20645:17456` `flag=99` `1S41M3636N81M259N27M` `NM:i:1`).
+        /// 2. `scratch/g4/seqc2/HCC1395.bam` (`SRP162370 / SRR7890879`, `GRCh38.d1.vd1.fa` `chr1:3587740-3587960`,
+        ///    `-k 0 -q 28 -m 20 -F 0x104`: MNP reads `SRR7890879.23500652` `flag=99` `150M` `NM:i:3` and
+        ///    `SRR7890879.23502225` `flag=1123` `150M` `NM:i:3` at `3587744` carrying `chr1:3587883..3587886 TGGC->GGGA`,
+        ///    paired with deletion read `SRR7890879.13127561` `flag=83` `mapq=51` `6S41M3D103M` `NM:i:20` at `3587841`
+        ///    whose `3D` skips `3587882..3587884` before `3587885 G` + `3587886 C->A`).
+        /// 3. `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.DUPDiscSV.bam`
+        ///    (`hg19.fa` `chr20:47131019-47131329`, `-m 20`, `chr20:47131169 CCCA->TGCG` at local `151..=154`, 6 full HQ `TGCG` reads
+        ///    `K00172:44:H5LWLBBXX:1:2224:3244:19425` `NM:i:3`, `2:1205:10277:16172` `NM:i:3`, `1:1110:16102:13113` `NM:i:3`,
+        ///    `8:2126:3742:29958` `NM:i:3`, `1:2201:2189:17315` `NM:i:3`, `1:1113:7233:46873` `NM:i:3`, plus multi-offset
+        ///    cis-split reads `8:2104:9567:40121` `flag=99` `NM:i:4` `q=[37,32,37,22]` `i=2` and `8:2104:9567:40121` `flag=147`
+        ///    `NM:i:19` `q=[12,22,27,27]` `i=0` + `i=2`).
         #[test]
         fn cigar_parse_and_adjust_mnp_up_cov_mask_across_intron_skip_and_multi_offset_cis_split() {
             use crate::bam::SamRecord;
             use crate::cigar::parse::CigarParser;
             use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+            use std::path::Path;
 
-            // 1. Spliced `94N` intron skip (`NAP1L1.NegativeRRC.bam` `A00250:14:H33J2DSXX:3:1348:25626:32565`):
+            // 1a. Spliced `94N` intron skip (`NAP1L1.NegativeRRC.bam` `A00250:14:H33J2DSXX:3:1348:25626:32565`):
             let nap_fa = b"AGATCTCCACTCTCAGGAACTGCAAAATTGAGAAAAGAAATTACAATGAATAAGAAGCTAAGCAATGCTTTTTATAAAACAACCGTTAATACTCAAGCTAAAACATTATTTACCTTCAGGAGGGGCAAAAAAGTTAAAGAAAGAGTCATTGGAAACTGTTTTAGTCACAGTACGAACTGTCCCACGTCCCTTGTGTTTCTGCTTCTTCTTAATAGTTTTCAAAGTGACATTCTTTCCTTTTTT";
             let mut ref_nap = crate::reference::Reference::new();
             ref_nap.loaded_regions.push(LoadedRegion {
@@ -12380,71 +12392,260 @@ mod tests {
                 "94N skip must reset upstream coverage so local 120 sees exactly 6 post-intron covered bases (114..=119)"
             );
 
-            // Folding local 120 `"T"` across the `94N` boundary into an MNP at `112` (`k = 8`, bit 7 == 0)
-            // must increment `ref_coverage[112]`, whereas folding into `114` (`k = 6`, bit 5 == 1) must NOT!
-            let mut vd_across_n = parser_nap.into_variation_data_unrebalanced();
-            let mut vd_post_n = vd_across_n.clone();
-
-            vd_across_n.ref_coverage.insert(112, 4);
-            vd_across_n
-                .mnp
-                .entry(112)
-                .or_default()
-                .insert("A&TCTTCAGT".to_string(), 4);
-            let mut mnp_112 = crate::variations::Variation::new();
-            mnp_112.cnt = 4;
-            mnp_112.hicnt = 4;
-            mnp_112.fwd = 2;
-            mnp_112.rev = 2;
-            mnp_112.qmean = 148.0;
-            mnp_112.mqmean = 240.0;
-            mnp_112.pmean = 80.0;
-            *super::get_variation(&mut vd_across_n.non_insertion_variants, 112, "A&TCTTCAGT") =
-                mnp_112;
-            super::adjust_mnp(
-                &ref_nap,
-                "chr12",
-                nap_fa.len() as u32,
-                &reg_nap,
-                &cfg_off,
-                &mut vd_across_n,
+            // 1b. Post-`3636N` covered fold (`did_not_cover_pos == false`, `up_len == 2 >= k == 2`, `(up_cov_mask & 0b10) != 0`)
+            //     parsed 100% from verbatim `NAP1L1.NegativeRRC.bam` reads against `VarDictJava/testdata/fastas/hg38.fa`:
+            let hg38_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../VarDictJava/testdata/fastas/hg38.fa");
+            let reg_nap_mnp = crate::regions::Region {
+                chr: "chr12".to_string(),
+                start: crate::types::Pos1(76_056_121),
+                end: crate::types::Pos1(76_060_170),
+                gene: String::new(),
+                amplicon: None,
+            };
+            let cfg_nap_vj = crate::config::Config {
+                reference: hg38_path.to_string_lossy().into_owned(),
+                realign: 0,
+                base_qual: 20.0,
+                flag_filter: 0x104,
+                compat: crate::config::COMPAT_VARDICTJAVA_1_8_3,
+                ..crate::config::Config::default()
+            };
+            let cfg_nap_off = crate::config::Config {
+                compat: crate::config::COMPAT_OFF,
+                ..cfg_nap_vj.clone()
+            };
+            let mut ref_nap_mnp = crate::reference::Reference::new();
+            crate::reference::get_reference_with_chr_len(
+                &reg_nap_mnp,
+                100,
+                133_275_309,
+                &cfg_nap_off,
+                &mut ref_nap_mnp,
+            )
+            .expect("load hg38.fa chr12:76056121-76060170");
+            let nap_mnp_recs = [
+                SamRecord {
+                    name: b"A00250:14:H33J2DSXX:3:2260:20645:17456".to_vec(),
+                    flags: 99,
+                    reference_name: Some("chr12".to_string()),
+                    alignment_start: Some(crate::types::Pos1(76_056_121)),
+                    alignment_end: Some(crate::types::Pos1(76_060_164)),
+                    mapping_quality: Some(60),
+                    cigar: vec![
+                        (1, CigarKind::SoftClip),
+                        (41, CigarKind::Match),
+                        (3636, CigarKind::Skip),
+                        (81, CigarKind::Match),
+                        (259, CigarKind::Skip),
+                        (27, CigarKind::Match),
+                    ],
+                    sequence: b"CTTTTTCTCATCTTCAATCTTGGCCTTTTCTTTCAATTCCTCCGGAATCTCATCTTCTTCATCTGGTTTCCATTCACATTCTTCTTCCGTAGGTTCATAAATTGCATTAATAATTTCAAATCGCTTATCAAATAGAGGCTGATAGAGAAC".to_vec(),
+                    quality_scores: b"FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFFFFFFF:FFFFFFFFFF:FFFFFFF:FFFFFFF:FF,F,F,F:FFFFFFFFF".to_vec(),
+                    nm: Some(1),
+                    ..SamRecord::default()
+                },
+                SamRecord {
+                    name: b"A00250:14:H33J2DSXX:3:2112:7337:26757".to_vec(),
+                    flags: 1123,
+                    reference_name: Some("chr12".to_string()),
+                    alignment_start: Some(crate::types::Pos1(76_056_124)),
+                    alignment_end: Some(crate::types::Pos1(76_060_168)),
+                    mapping_quality: Some(60),
+                    cigar: vec![
+                        (38, CigarKind::Match),
+                        (3636, CigarKind::Skip),
+                        (81, CigarKind::Match),
+                        (259, CigarKind::Skip),
+                        (31, CigarKind::Match),
+                    ],
+                    sequence: b"TTCTCATCTTCAATCTTGGCCTTTTCTTTCAATTCCTTTGGAATCTCATCTTCTTCATCTGGTTTCCATTCACATTCTTCTTCCGTAGGTTCATAAATTGCATTAATAATTTCAAATCGCTTATCAAATAGAGGCTGATAGAGAACAGCA".to_vec(),
+                    quality_scores: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F:FFFFF:F,FFFFFF:FFFFFFFFFFF:FFFFFFF:FFFFFFFFFF,FFFF,F:FFF:FFFFF,:,:F:FFF:FFF:FFFFF:F,FF,FFFFFFFF,F,::FFF:F,F:FFFFF:F".to_vec(),
+                    nm: Some(3),
+                    ..SamRecord::default()
+                },
+                SamRecord {
+                    name: b"A00250:14:H33J2DSXX:3:2112:7211:27038".to_vec(),
+                    flags: 99,
+                    reference_name: Some("chr12".to_string()),
+                    alignment_start: Some(crate::types::Pos1(76_056_124)),
+                    alignment_end: Some(crate::types::Pos1(76_060_168)),
+                    mapping_quality: Some(60),
+                    cigar: vec![
+                        (38, CigarKind::Match),
+                        (3636, CigarKind::Skip),
+                        (81, CigarKind::Match),
+                        (259, CigarKind::Skip),
+                        (31, CigarKind::Match),
+                    ],
+                    sequence: b"TTCTCATCTTCAATCTTGGCCTTTTCTTTCAATTCCTTTGGAATCTCATCTTCTTCATCTGGTTTCCATTCACATTCTTCTTCCGTAGGTTCATAAATTGCATTAATAATTTCAAATCGCTTATCAAATATAGGCTGATAGAGAACAGCA".to_vec(),
+                    quality_scores: b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FF:FFFFFFFFFFFFFFFFFFFFFFFF,FFFFF:FFFFFF:FFF,FFFFFFFFFFFFFFFFFFFFFFFFFF:F,FFF:,F:FFFFFFFFFF,:F,FF:FFF,FFFF:F::F".to_vec(),
+                    nm: Some(4),
+                    ..SamRecord::default()
+                },
+            ];
+            let run_nap_mnp = |cfg: &crate::config::Config| -> crate::variations::VariationData {
+                let mut p = CigarParser::new(&ref_nap_mnp, &reg_nap_mnp, cfg, false, 0, 0, 150);
+                for rec in &nap_mnp_recs {
+                    p.parse_cigar(rec).expect("parse NAP1L1 MNP read");
+                }
+                let mut vd = p.into_variation_data_unrebalanced();
+                super::adjust_mnp(
+                    &ref_nap_mnp,
+                    "chr12",
+                    80_000_000,
+                    &reg_nap_mnp,
+                    cfg,
+                    &mut vd,
+                );
+                vd
+            };
+            let vd_nap_vj = run_nap_mnp(&cfg_nap_vj);
+            let vd_nap_off = run_nap_mnp(&cfg_nap_off);
+            assert_eq!(
+                vd_nap_off
+                    .non_insertion_variants
+                    .get(&76_059_798)
+                    .unwrap()
+                    .map
+                    .get("T&GG")
+                    .unwrap()
+                    .cnt,
+                3,
+                "post-3636N 76059800 A>G read (20645:17456) must fold into 76059798 T&GG (2 -> 3)"
             );
             assert_eq!(
-                vd_across_n.ref_coverage.get(&112).copied(),
-                Some(5),
-                "MNP anchored at skipped intron base 112 (k=8, up_cov_mask bit 7 == 0) must increment ref_coverage[112]"
+                (
+                    vd_nap_vj.ref_coverage.get(&76_059_798).copied(),
+                    vd_nap_off.ref_coverage.get(&76_059_798).copied(),
+                ),
+                (Some(4), Some(3)),
+                "post-3636N exon starting at 76059798 (up_len=2, up_cov_mask=0b11) already covered 76059798 and must NOT double-increment ref_coverage under --compat=off"
             );
 
-            vd_post_n
-                .mnp
-                .entry(114)
-                .or_default()
-                .insert("A&TCAGT".to_string(), 4);
-            let cov_114_before = vd_post_n.ref_coverage.get(&114).copied().unwrap_or(0);
-            let mut mnp_114 = crate::variations::Variation::new();
-            mnp_114.cnt = 4;
-            mnp_114.hicnt = 4;
-            mnp_114.fwd = 2;
-            mnp_114.rev = 2;
-            mnp_114.qmean = 148.0;
-            mnp_114.mqmean = 240.0;
-            mnp_114.pmean = 80.0;
-            *super::get_variation(&mut vd_post_n.non_insertion_variants, 114, "A&TCAGT") = mnp_114;
+            // 2. Across-gap skipped fold (`did_not_cover_pos == true`, `0 < up_len = 1 < k = 3` and `unwalked_cov_gap = 1 < 3`)
+            //    from verbatim `HCC1395.bam` reads (`GRCh38.d1.vd1.fa` `chr1:3587740-3587960`, offset 3587740 -> 1):
+            let hcc_gap_fa = b"CCATCGCAACACCTCCCTGCAGACTCAAAGCCTGCGCAGGCCATGGATTTCCTGAGAATGTGTTTGTCCTCCCTGGACAGCTCAGCATCCCCCAGGTAGCAAGGGGACAGGAGGGGCCAGGAGGGGACAGGAGTGGCCAGGAGTGGCCAGGAGGGGGCAGGAGTGGCCAGGAGGGGGCAGGAGAGGCCAGGAGGGGGCAGGAGGGGGCAGGAGGGGGCAGG";
+            let mut ref_hcc_gap = crate::reference::Reference::new();
+            ref_hcc_gap.loaded_regions.push(LoadedRegion {
+                chr: "chr1".to_string(),
+                sequence_start: 1,
+                sequence_end: hcc_gap_fa.len() as u32,
+            });
+            ref_hcc_gap.region_sequences.push(hcc_gap_fa.to_vec());
+            ref_hcc_gap
+                .reference_sequences
+                .insert("chr1".to_string(), hcc_gap_fa.to_vec());
+            // Region starts at MNP anchor local `144` (`chr1:3587883`) so `13127561`'s `3D` anchored at local `143`
+            // (`3587882 < region.start`) does not add deletion coverage at `144`, leaving `ref_coverage[144] == 2` pre-fold.
+            let reg_hcc_gap = crate::regions::Region {
+                chr: "chr1".to_string(),
+                start: crate::types::Pos1(144),
+                end: crate::types::Pos1(hcc_gap_fa.len() as u32),
+                gene: String::new(),
+                amplicon: None,
+            };
+            let cfg_hcc_gap = crate::config::Config {
+                realign: 0,
+                base_qual: 28.0,
+                max_mismatches: 20,
+                flag_filter: 0x104,
+                compat: crate::config::COMPAT_OFF,
+                ..crate::config::Config::default()
+            };
+            let hcc_gap_recs = [
+                SamRecord {
+                    name: b"SRR7890879.23500652".to_vec(),
+                    flags: 99,
+                    reference_name: Some("chr1".to_string()),
+                    alignment_start: Some(crate::types::Pos1(5)),
+                    alignment_end: Some(crate::types::Pos1(154)),
+                    mapping_quality: Some(60),
+                    cigar: vec![(150, CigarKind::Match)],
+                    sequence: b"CGCAACACCTCCCTGCAGACTCAAAGCCTGCGCAGGCCATGGATTTCCTGAGAATGTGTTTGTCCTCCCTGGACAGCTCAGCATCCCCCAGGTAGCAAGGGGACAGGAGGGGCCAGGAGGGGACAGGAGTGGCCAGGAGGGGACAGGAGT".to_vec(),
+                    quality_scores: b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJFJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJFJJJJJJF".to_vec(),
+                    nm: Some(3),
+                    ..SamRecord::default()
+                },
+                SamRecord {
+                    name: b"SRR7890879.23502225".to_vec(),
+                    flags: 1123,
+                    reference_name: Some("chr1".to_string()),
+                    alignment_start: Some(crate::types::Pos1(5)),
+                    alignment_end: Some(crate::types::Pos1(154)),
+                    mapping_quality: Some(60),
+                    cigar: vec![(150, CigarKind::Match)],
+                    sequence: b"CGCAACACCTCCCTGCAGACTCAAAGCCTGCGCAGGCCATGGATTTCCTGAGAATGTGTTTGTCCTCCCTGGACAGCTCAGCATCCCCCAGGTAGCAAGGGGACAGGAGGGGCCAGGAGGGGACAGGAGTGGCCAGGAGGGGACAGGAGT".to_vec(),
+                    quality_scores: b"AAFFFJJFFFJJJJJJJJJJJJJJ<JJFJJJJ<<FJJJJJJJJJJJJJJJ<FFFJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJAAJJJJF<77FJJJJFJFJJJJ7JJJJ7JJJJJJFJJJJJJJJFJJJJJJJJJJF".to_vec(),
+                    nm: Some(3),
+                    ..SamRecord::default()
+                },
+                SamRecord {
+                    name: b"SRR7890879.13127561".to_vec(),
+                    flags: 83,
+                    reference_name: Some("chr1".to_string()),
+                    alignment_start: Some(crate::types::Pos1(102)),
+                    alignment_end: Some(crate::types::Pos1(248)),
+                    mapping_quality: Some(51),
+                    cigar: vec![
+                        (6, CigarKind::SoftClip),
+                        (41, CigarKind::Match),
+                        (3, CigarKind::Deletion),
+                        (103, CigarKind::Match),
+                    ],
+                    sequence: b"GACAGGAGGGGACAGAAGGAGACAGGAGGGGACAGGAGTGGACAGGAGACAGGAGGGGACAGGAATGGCCAAGAGGGGACAGGAGTGGCCAGGAGGGGGCAGAAGTGGCCAGGAGTGGGCAGGAGGGGGCAGGACAGGCCAGGAGGAGGC".to_vec(),
+                    quality_scores: b"A7-<<A7<77-A-FAAAFAA7-7A7FAJFFAA-AFFAF-JAA-FFAA<AAAJJJJJJJJFJJJJFJJFJAJFFAJJJFJJJJJFJ<JFJFJF7JJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA".to_vec(),
+                    nm: Some(20),
+                    ..SamRecord::default()
+                },
+            ];
+            let mut parser_hcc_gap =
+                CigarParser::new(&ref_hcc_gap, &reg_hcc_gap, &cfg_hcc_gap, false, 0, 0, 150);
+            for rec in &hcc_gap_recs {
+                parser_hcc_gap
+                    .parse_cigar(rec)
+                    .expect("parse HCC1395 gap read");
+            }
+            let site_147 = parser_hcc_gap
+                .mnp_obs
+                .get(&147)
+                .and_then(|pm| pm.get("A"))
+                .expect("expected post-3D mismatch A at local 147");
+            let (&gap_ck, &gap_cnt) = site_147.iter().next().expect("site_147 bucket");
+            assert_eq!(
+                (gap_cnt, gap_ck.up_len, gap_ck.up_cov_mask, gap_ck.unwalked_cov_gap),
+                (1, 1, 0b1, 1),
+                "post-3D 103M starting at 146 must record up_len=1, up_cov_mask=0b1, unwalked_cov_gap=1 at local 147"
+            );
+            let mut vd_hcc_gap = parser_hcc_gap.into_variation_data_unrebalanced();
+            assert_eq!(vd_hcc_gap.ref_coverage.get(&144).copied(), Some(2));
             super::adjust_mnp(
-                &ref_nap,
-                "chr12",
-                nap_fa.len() as u32,
-                &reg_nap,
-                &cfg_off,
-                &mut vd_post_n,
+                &ref_hcc_gap,
+                "chr1",
+                hcc_gap_fa.len() as u32,
+                &reg_hcc_gap,
+                &cfg_hcc_gap,
+                &mut vd_hcc_gap,
             );
             assert_eq!(
-                vd_post_n.ref_coverage.get(&114).copied(),
-                Some(cov_114_before),
-                "MNP anchored at covered post-intron base 114 (k=6, up_cov_mask bit 5 == 1) must NOT double-increment ref_coverage[114]"
+                vd_hcc_gap
+                    .non_insertion_variants
+                    .get(&144)
+                    .unwrap()
+                    .map
+                    .get("G&GGA")
+                    .unwrap()
+                    .cnt,
+                3,
+                "post-3D suffix A at 147 must fold into MNP G&GGA at 144 (2 -> 3)"
+            );
+            assert_eq!(
+                vd_hcc_gap.ref_coverage.get(&144).copied(),
+                Some(3),
+                "across-3D fold (up_len=1 < k=3, unwalked_cov_gap=1 < 3) must increment ref_coverage[144] (2 -> 3)"
             );
 
-            // 2. Multi-offset (`i = 0` and `i = 2`) cis splits on `Colo829.chr20.DUPDiscSV.bam` `chr20:47131169 CCCA->TGCG` (local `151..=154`):
+            // 3. Multi-offset (`i = 0` and `i = 2`) cis splits on `Colo829.chr20.DUPDiscSV.bam` `chr20:47131169 CCCA->TGCG` (local `151..=154`):
             let colo_mnp_fa = b"GCCTAGGGCTCCAGCTGCAGAACCCACAGATGTAAACGATGGCACCGGCTCTTCCCAGGATCTCCAGCGCCACTACCCTCAAACTAAAACAGCAGCACCAGCTCCTTTCTGGTTCTCCAGTTCCATAACACTCAGGCATGAACAGCAGCACCCACTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGcaaaaccggttcctccctggatctccagctaaatgactctcagactggaaaggcagcaccagctcctccgtggatctccggctccacgacactcaaaacaacacggctcctcc";
             let colo_upper: Vec<u8> = colo_mnp_fa.iter().map(|b| b.to_ascii_uppercase()).collect();
             let mut ref_colo = crate::reference::Reference::new();
@@ -12464,20 +12665,25 @@ mod tests {
                 gene: String::new(),
                 amplicon: None,
             };
-            type RealMatchRead<'a> = (&'a str, u16, u32, u32, &'a [u8], &'a [u8]);
+            let cfg_colo = crate::config::Config {
+                max_mismatches: 20,
+                compat: crate::config::COMPAT_OFF,
+                ..crate::config::Config::default()
+            };
+            type RealMatchRead<'a> = (&'a str, u16, u32, u32, i32, &'a [u8], &'a [u8]);
             let colo_reads: [RealMatchRead<'_>; 8] = [
-                ("K00172:44:H5LWLBBXX:1:2224:3244:19425", 83, 28, 150, b"AGATGTAAACGATGGCACCGGCTCTTCCCAGGATCTCCAGCGCCACTACCCTCAAACTAAAACAGCAGCACCAGCTCCTTTCTGGTTCTCCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTC", b"<JFJJJJ<FJJFJJJJJJJJJJJJJJJJJJFJAJJFJJJJJJJFFJJFJJJJJJJFJJJF<AJAFJJJJ<JJFAJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
-                ("K00172:44:H5LWLBBXX:2:1205:10277:16172", 99, 60, 150, b"ATCTCCAGCGCCACTACCCTCAAACTAAAACAGCAGCACCAGCTCCTTTCTGGTTCTCCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTT", b"AAFFFJJJJJJJJJFJJJJFJJAJJFJJJJJJJJJJJFJJJJJAJJJFAJJFFFFJ<FJJFAFJFJ<JAF<FFJJJAAA<JJJJAFJJJJJ<JFJJAFJ<FJFAFJJJJFFFJJJFJFAFAFJJFFF<F<FFFFJFJJFJAF-<JA<F-)"),
-                ("K00172:44:H5LWLBBXX:8:2104:9567:40121", 99, 72, 150, b"ACTACCCTCAAACTAAAACAGCAGCACCAGCTCCTTTCTGGTTCTCCAGTTCCATAACACCCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ<7FAF-FAF-FFF----FFJ<F7JA-77--7<-7-<7A77J7AFFAF7<JF<FFJFJJJF<<7A<AJJ7-7F<<FAA<-AJJJJJJJAFFFJJJJJJJAJFA<JFJJJJJJJFJF"),
-                ("K00172:44:H5LWLBBXX:1:1110:16102:13113", 163, 113, 150, b"TTCTCCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATCTCCAGCTAAATGACTCTCAGACTGGAAAGGCAGCACCAGCT", b"AAFFFJJJJJJFFJFJJJJJJJJJJJJJJJJJJJJJFFFJFJJJJJJJJJJJJJFJAFFJJFJJJFJFJJJJJJJJFJJJJJJJJJJJJAFJJJJJJJJJJJJJJJJJJJJJJJJAFJJ<AJJFJJJJFJJJJAJJJJJJJJJJJJ<FJ)"),
-                ("K00172:44:H5LWLBBXX:8:2104:9567:40121_r", 147, 117, 150, b"CCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCTAGATTCTCTGCCCTCCGCCGAGTACTGCAATCTCGGTCCCTCCCTGGCTCTCCCGCTCTATGACCCTCAGACTGGAAAGGCAGCACCAGCTCCTC", b"<A7JJJFA<A-<<--<A7JJAFJJA7FFAA-<A7-7<<AJA<F)AFA)---7A---<F7-7-----7--7---7-<A--<--FA7----7------7A-7-F-JF7-7-F-F--<--7A-JJFF7JJJAFJJ-FJJJJJJJFFJJFFFAA"),
-                ("K00172:44:H5LWLBBXX:8:2126:3742:29958", 83, 117, 150, b"CCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATCTCCAGCTAAATGACTCTCAGACTGGAAAGGCAGCACCAGCTCCTC", b"JA<JJJJJJ<7-<-<FF-JJJJJJFAJFFJ<JJJJJJJJJJJJJJJ<JJJJJJFAAF<JJFJJF-JJJJJFJJJFJJJJAJJJJJAFJJJJJJJJJJJJJJFFAJJJFFJJAJJFJF7JJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
-                ("K00172:44:H5LWLBBXX:1:2201:2189:17315", 99, 128, 150, b"ACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATCTCCAGCTAAATGACTCTCAGACTGGAAAGGCAGCACCAGCTCCTCCGTGGATCTCC", b"AAFFFJJFJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJAFJFJJJJAJFJJJJJJJJFJJ<JJFJ<FFJJJJJJJJFJJJFJFJJJJJJFJJJJJJJJJJJJJJJJJJJJJJFFFFFJJJJJAJFJJJJJJJJFJFJFJJJFJJJJJFJJ"),
-                ("K00172:44:H5LWLBBXX:1:1113:7233:46873", 99, 131, 150, b"CTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATCTCCAGCTAAATGACTCTCAGACTGGAAAGGCAGCACCAGCTCCTCCGTGGATCTCCGGC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJFJ7FJJFFAFAJJJJJJJJ<A<<FJAAFFAFJJJJFJJJJJJJFJJFJF7FFFJFFJFFAJJFJFJFFJ<JJJJFJFJJJJJ<)<AJF77FAJJ"),
+                ("K00172:44:H5LWLBBXX:1:2224:3244:19425", 83, 28, 150, 3, b"AGATGTAAACGATGGCACCGGCTCTTCCCAGGATCTCCAGCGCCACTACCCTCAAACTAAAACAGCAGCACCAGCTCCTTTCTGGTTCTCCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTC", b"<JFJJJJ<FJJFJJJJJJJJJJJJJJJJJJFJAJJFJJJJJJJFFJJFJJJJJJJFJJJF<AJAFJJJJ<JJFAJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+                ("K00172:44:H5LWLBBXX:2:1205:10277:16172", 99, 60, 150, 3, b"ATCTCCAGCGCCACTACCCTCAAACTAAAACAGCAGCACCAGCTCCTTTCTGGTTCTCCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTT", b"AAFFFJJJJJJJJJFJJJJFJJAJJFJJJJJJJJJJJFJJJJJAJJJFAJJFFFFJ<FJJFAFJFJ<JAF<FFJJJAAA<JJJJAFJJJJJ<JFJJAFJ<FJFAFJJJJFFFJJJFJFAFAFJJFFF<F<FFFFJFJJFJAF-<JA<F-)"),
+                ("K00172:44:H5LWLBBXX:8:2104:9567:40121", 99, 72, 150, 4, b"ACTACCCTCAAACTAAAACAGCAGCACCAGCTCCTTTCTGGTTCTCCAGTTCCATAACACCCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ<7FAF-FAF-FFF----FFJ<F7JA-77--7<-7-<7A77J7AFFAF7<JF<FFJFJJJF<<7A<AJJ7-7F<<FAA<-AJJJJJJJAFFFJJJJJJJAJFA<JFJJJJJJJFJF"),
+                ("K00172:44:H5LWLBBXX:1:1110:16102:13113", 163, 113, 150, 3, b"TTCTCCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATCTCCAGCTAAATGACTCTCAGACTGGAAAGGCAGCACCAGCT", b"AAFFFJJJJJJFFJFJJJJJJJJJJJJJJJJJJJJJFFFJFJJJJJJJJJJJJJFJAFFJJFJJJFJFJJJJJJJJFJJJJJJJJJJJJAFJJJJJJJJJJJJJJJJJJJJJJJJAFJJ<AJJFJJJJFJJJJAJJJJJJJJJJJJ<FJ)"),
+                ("K00172:44:H5LWLBBXX:8:2104:9567:40121", 147, 117, 150, 19, b"CCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCTAGATTCTCTGCCCTCCGCCGAGTACTGCAATCTCGGTCCCTCCCTGGCTCTCCCGCTCTATGACCCTCAGACTGGAAAGGCAGCACCAGCTCCTC", b"<A7JJJFA<A-<<--<A7JJAFJJA7FFAA-<A7-7<<AJA<F)AFA)---7A---<F7-7-----7--7---7-<A--<--FA7----7------7A-7-F-JF7-7-F-F--<--7A-JJFF7JJJAFJJ-FJJJJJJJFFJJFFFAA"),
+                ("K00172:44:H5LWLBBXX:8:2126:3742:29958", 83, 117, 150, 3, b"CCAGTTCCATAACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATCTCCAGCTAAATGACTCTCAGACTGGAAAGGCAGCACCAGCTCCTC", b"JA<JJJJJJ<7-<-<FF-JJJJJJFAJFFJ<JJJJJJJJJJJJJJJ<JJJJJJFAAF<JJFJJF-JJJJJFJJJFJJJJAJJJJJAFJJJJJJJJJJJJJJFFAJJJFFJJAJJFJF7JJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+                ("K00172:44:H5LWLBBXX:1:2201:2189:17315", 99, 128, 150, 3, b"ACACTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATCTCCAGCTAAATGACTCTCAGACTGGAAAGGCAGCACCAGCTCCTCCGTGGATCTCC", b"AAFFFJJFJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJAFJFJJJJAJFJJJJJJJJFJJ<JJFJ<FFJJJJJJJJFJJJFJFJJJJJJFJJJJJJJJJJJJJJJJJJJJJJFFFFFJJJJJAJFJJJJJJJJFJFJFJJJFJJJJJFJJ"),
+                ("K00172:44:H5LWLBBXX:1:1113:7233:46873", 99, 131, 150, 3, b"CTCAGGCATGAACAGCAGCATGCGCTCCTCCTTCCGGCTCAAGATTCACTACCCTCAGACTAGTACAGCAAAACCGGTTCCTCCCTGGATCTCCAGCTAAATGACTCTCAGACTGGAAAGGCAGCACCAGCTCCTCCGTGGATCTCCGGC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJFJ7FJJFFAFAJJJJJJJJ<A<<FJAAFFAFJJJJFJJJJJJJFJJFJF7FFFJFFJFFAJJFJFJFFJ<JJJJFJFJJJJJ<)<AJF77FAJJ"),
             ];
             let mut parser_colo =
-                CigarParser::new(&ref_colo, &reg_colo, &cfg_off, false, 0, 0, 150);
-            for (qn, flg, st, mlen, seq, qual) in colo_reads {
+                CigarParser::new(&ref_colo, &reg_colo, &cfg_colo, false, 0, 0, 150);
+            for (qn, flg, st, mlen, nm_val, seq, qual) in colo_reads {
                 let rec = SamRecord {
                     name: qn.as_bytes().to_vec(),
                     flags: flg,
@@ -12488,7 +12694,7 @@ mod tests {
                     cigar: vec![(mlen, CigarKind::Match)],
                     sequence: seq.to_vec(),
                     quality_scores: qual.to_vec(),
-                    nm: Some(3),
+                    nm: Some(nm_val),
                     ..SamRecord::default()
                 };
                 parser_colo
@@ -12512,7 +12718,7 @@ mod tests {
                 "chr20",
                 colo_mnp_fa.len() as u32,
                 &reg_colo,
-                &cfg_off,
+                &cfg_colo,
                 &mut vd_colo,
             );
             assert_eq!(

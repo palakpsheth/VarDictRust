@@ -60,6 +60,7 @@ struct PendingOverlapMate {
     qname: Vec<u8>,
     is_skipped_fwd: bool,
     expected_mate_pos: i32,
+    fwd_min_cov_pos: Option<i32>,
     snvs: Vec<(i32, u8)>,
     descs: Vec<(i32, bool, usize, usize)>,
     desc_buf: String,
@@ -71,6 +72,7 @@ impl PendingOverlapMate {
             qname: Vec::new(),
             is_skipped_fwd: false,
             expected_mate_pos: 0,
+            fwd_min_cov_pos: None,
             snvs: Vec::new(),
             descs: Vec::new(),
             desc_buf: String::new(),
@@ -79,6 +81,7 @@ impl PendingOverlapMate {
 
     fn clear(&mut self) {
         self.qname.clear();
+        self.fwd_min_cov_pos = None;
         self.snvs.clear();
         self.descs.clear();
         self.desc_buf.clear();
@@ -906,18 +909,23 @@ impl<'a> CigarParser<'a> {
             0
         };
         let pair_key = (pair_lo_pos, pair_hi_pos, qname_hash);
-        let has_pending_fwd = rebalance_u_enabled
+        let pending_fwd_min_cov: Option<Option<i32>> = if rebalance_u_enabled
             && direction
             && paired_same_chr
             && !self.pending_overlap_mates.is_empty()
-            && self
-                .pending_overlap_mates
+        {
+            self.pending_overlap_mates
                 .get(&pair_key)
-                .is_some_and(|bucket| {
+                .and_then(|bucket| {
                     bucket
                         .iter()
-                        .any(|m| m.is_skipped_fwd && m.qname == record.name)
-                });
+                        .rfind(|m| m.is_skipped_fwd && m.qname == record.name)
+                        .map(|m| m.fwd_min_cov_pos)
+                })
+        } else {
+            None
+        };
+        let has_pending_fwd = pending_fwd_min_cov.is_some();
         let has_pending_rev = rebalance_u_enabled
             && overlap_u
             && mate_alignment_start < read_start
@@ -951,12 +959,12 @@ impl<'a> CigarParser<'a> {
         let mut scratch_splice_key = std::mem::take(&mut self.scratch_splice_key);
         let track_mnp_ctx =
             !self.svflag && !self.config.splice && self.config.compat.mnp_exact_right_fold;
-        let mut read_min_cov_pos: Option<i32> =
-            if has_pending_fwd && mate_alignment_start > 0 && start_pos <= read_start {
-                Some(mate_alignment_start.min(start_pos))
-            } else {
-                None
-            };
+        let mut read_min_cov_pos: Option<i32> = if start_pos <= read_start {
+            pending_fwd_min_cov.flatten()
+        } else {
+            None
+        };
+        let mut fwd_cov_at_overlap: Option<i32> = None;
         let upd_cov_min = |cur: &mut Option<i32>, p: i32| {
             *cur = Some(cur.map_or(p, |m| m.min(p)));
         };
@@ -973,6 +981,9 @@ impl<'a> CigarParser<'a> {
                 }
                 if overlap_u && start >= mate_alignment_start {
                     if allow_u_rebalance {
+                        if !in_u_rebalance {
+                            fwd_cov_at_overlap = read_min_cov_pos;
+                        }
                         in_u_rebalance = true;
                     } else {
                         break;
@@ -1150,6 +1161,7 @@ impl<'a> CigarParser<'a> {
                                 .min((indel_prox_start.min(cigar_element_len) - i) as usize)
                                 .min(query_seq.len().saturating_sub(read_pos_inc));
                             if skip > 0 {
+                                read_min_cov_pos = None;
                                 i += skip as u32;
                                 start = start.saturating_add(skip as i32);
                                 read_pos_inc += skip;
@@ -1195,6 +1207,11 @@ impl<'a> CigarParser<'a> {
                             let skip = ((indel_prox_start.min(cigar_element_len) - i) as usize)
                                 .min(query_seq.len().saturating_sub(read_pos_inc));
                             if skip > 0 {
+                                read_min_cov_pos = None;
+                                if track_mnp_ctx {
+                                    pos_ring =
+                                        [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
+                                }
                                 i += skip as u32;
                                 start =
                                     start.saturating_add(i32::try_from(skip).unwrap_or(i32::MAX));
@@ -1622,6 +1639,12 @@ impl<'a> CigarParser<'a> {
                                                 }
                                             }
                                         }
+                                    } else {
+                                        read_min_cov_pos = None;
+                                        if track_mnp_ctx {
+                                            pos_ring = [PosPileSlot::default();
+                                                crate::variations::MNP_CTX_WINDOW];
+                                        }
                                     }
                                 } else if !buf_s.contains('N') && !buf_s.contains('n') {
                                     if !in_u_rebalance {
@@ -1641,7 +1664,10 @@ impl<'a> CigarParser<'a> {
                                             read_pos_exc as i32,
                                             start,
                                         );
-                                        if !grafted && !start_with_deletion {
+                                        if !grafted
+                                            && !start_with_deletion
+                                            && !buf_s.starts_with('+')
+                                        {
                                             if track_mnp_ctx {
                                                 self.record_mnp_ctx_obs(
                                                     pos,
@@ -1715,8 +1741,12 @@ impl<'a> CigarParser<'a> {
                                                 } else {
                                                     0
                                                 };
-                                                if qbases > shift {
-                                                    upd_cov_min(&mut read_min_cov_pos, pos);
+                                                let shift_pos = pos.saturating_add(shift);
+                                                if !grafted && shift > 0 {
+                                                    read_min_cov_pos =
+                                                        (qbases > shift).then_some(shift_pos);
+                                                } else if qbases > shift {
+                                                    upd_cov_min(&mut read_min_cov_pos, shift_pos);
                                                 }
                                             }
                                         }
@@ -1730,6 +1760,12 @@ impl<'a> CigarParser<'a> {
                                                 &buf_s,
                                             );
                                         }
+                                    }
+                                } else {
+                                    read_min_cov_pos = None;
+                                    if track_mnp_ctx {
+                                        pos_ring = [PosPileSlot::default();
+                                            crate::variations::MNP_CTX_WINDOW];
                                     }
                                 }
                             } else if !in_u_rebalance
@@ -1746,6 +1782,9 @@ impl<'a> CigarParser<'a> {
                                 } else {
                                     0
                                 };
+                                if pos.saturating_add(shift) < region_start || shift > 0 {
+                                    read_min_cov_pos = None;
+                                }
                                 for qi in 1..=qbases.saturating_sub(shift) {
                                     let cov_pos = start.saturating_sub(qi).saturating_add(1);
                                     if cov_pos >= region_start && cov_pos <= region_end {
@@ -1760,12 +1799,16 @@ impl<'a> CigarParser<'a> {
                                     if first <= last {
                                         self.record_deletion_ref_coverage(first, last);
                                     }
-                                    read_min_cov_pos = None;
+                                    read_min_cov_pos = if moffset > 0 {
+                                        Some(start.saturating_add(ddlen).saturating_add(1))
+                                    } else {
+                                        None
+                                    };
                                     if track_mnp_ctx {
                                         pos_ring = [PosPileSlot::default();
                                             crate::variations::MNP_CTX_WINDOW];
                                     }
-                                } else if track_mnp_ctx && !grafted {
+                                } else if track_mnp_ctx && !grafted && !buf_s.starts_with('+') {
                                     let qb_usize = qbases.max(0) as usize;
                                     let q_base_start =
                                         read_pos_inc.saturating_add(1).saturating_sub(qb_usize);
@@ -1799,6 +1842,9 @@ impl<'a> CigarParser<'a> {
                                             };
                                         }
                                     }
+                                } else if track_mnp_ctx {
+                                    pos_ring =
+                                        [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
                                 }
                             } else if track_mnp_ctx
                                 && !in_u_rebalance
@@ -1806,6 +1852,7 @@ impl<'a> CigarParser<'a> {
                                 && buf_ss.is_empty()
                                 && pos >= 1
                             {
+                                read_min_cov_pos = None;
                                 let is_ref = u32::try_from(pos)
                                     .ok()
                                     .and_then(|p| self.get_ref_base(p))
@@ -1823,6 +1870,17 @@ impl<'a> CigarParser<'a> {
                                         is_hq_base: q >= self.config.base_qual,
                                     };
                                 }
+                            } else {
+                                if track_mnp_ctx {
+                                    pos_ring =
+                                        [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
+                                }
+                                read_min_cov_pos =
+                                    if !in_u_rebalance && start_with_deletion && moffset > 0 {
+                                        Some(start.saturating_add(ddlen).saturating_add(1))
+                                    } else {
+                                        None
+                                    };
                             }
                         } else {
                             read_min_cov_pos = None;
@@ -1856,6 +1914,9 @@ impl<'a> CigarParser<'a> {
                             }
                             if overlap_u && start >= mate_alignment_start {
                                 if allow_u_rebalance {
+                                    if !in_u_rebalance {
+                                        fwd_cov_at_overlap = read_min_cov_pos;
+                                    }
                                     in_u_rebalance = true;
                                 } else {
                                     should_break = true;
@@ -1901,6 +1962,7 @@ impl<'a> CigarParser<'a> {
                 !direction,
                 pair_key,
                 mate_alignment_start,
+                fwd_cov_at_overlap,
             );
         }
 
@@ -2416,6 +2478,7 @@ impl<'a> CigarParser<'a> {
         is_skipped_fwd: bool,
         pair_key: (i32, i32, u64),
         mate_alignment_start: i32,
+        fwd_cov_at_overlap: Option<i32>,
     ) {
         let snv_len = self.scratch_overlap_snv.len();
         for idx in 0..snv_len {
@@ -2581,6 +2644,11 @@ impl<'a> CigarParser<'a> {
             mate.qname.extend_from_slice(&record.name);
             mate.is_skipped_fwd = is_skipped_fwd;
             mate.expected_mate_pos = mate_alignment_start;
+            mate.fwd_min_cov_pos = if is_skipped_fwd {
+                fwd_cov_at_overlap
+            } else {
+                None
+            };
             std::mem::swap(&mut mate.snvs, &mut self.scratch_clean_snv);
             std::mem::swap(&mut mate.descs, &mut self.scratch_overlap_desc);
             std::mem::swap(&mut mate.desc_buf, &mut self.scratch_overlap_desc_buf);

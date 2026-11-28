@@ -255,7 +255,8 @@ fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
             }
             let mut seq = ref_seq[start_1 - 1..start_1 - 1 + read_len].to_vec();
             let mut nm = 0i32;
-            let edit_kind = chunk.get(1).copied().unwrap_or(0) % 4;
+            let mut quals = vec![35u8; read_len];
+            let edit_kind = chunk.get(1).copied().unwrap_or(0) % 6;
             let cigar: CigarBuf = match edit_kind {
                 0 => {
                     // Clean reference or single SNV read (`36M` or spec-valid `=`/`X`)
@@ -327,6 +328,50 @@ fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
                     .into_iter()
                     .collect()
                 }
+                3 => {
+                    // 3-bp MNV (`36M`) with optional interior low-Q split for `mnp_exact_right_fold`
+                    let off = 4 + (usize::from(chunk.get(3).copied().unwrap_or(8)) % 24);
+                    seq[off] = if seq[off] == b'A' { b'G' } else { b'A' };
+                    seq[off + 2] = if seq[off + 2] == b'C' { b'T' } else { b'C' };
+                    if (chunk.get(2).copied().unwrap_or(0) & 1) != 0 {
+                        quals[off + 1] = 10;
+                    }
+                    nm = 2;
+                    [CigarOp::new(CigarKind::Match, read_len)]
+                        .into_iter()
+                        .collect()
+                }
+                4 => {
+                    // `>= 20 bp` soft-clip (`20S16M` or `16M20S`) for `strict_unspanned_lgins_stitch`
+                    if start_1 + 16 > ref_len {
+                        continue;
+                    }
+                    let sc_seed = usize::from(chunk.get(2).copied().unwrap_or(0));
+                    seq.clear();
+                    if (chunk.get(3).copied().unwrap_or(0) & 1) == 0 {
+                        for k in 0..20usize {
+                            seq.push(bases[(sc_seed + k * 3 + 1) % 4]);
+                        }
+                        seq.extend_from_slice(&ref_seq[start_1 - 1..start_1 - 1 + 16]);
+                        [
+                            CigarOp::new(CigarKind::SoftClip, 20),
+                            CigarOp::new(CigarKind::Match, 16),
+                        ]
+                        .into_iter()
+                        .collect()
+                    } else {
+                        seq.extend_from_slice(&ref_seq[start_1 - 1..start_1 - 1 + 16]);
+                        for k in 0..20usize {
+                            seq.push(bases[(sc_seed + k * 3 + 1) % 4]);
+                        }
+                        [
+                            CigarOp::new(CigarKind::Match, 16),
+                            CigarOp::new(CigarKind::SoftClip, 20),
+                        ]
+                        .into_iter()
+                        .collect()
+                    }
+                }
                 _ => {
                     // Outer hard-clip + soft-clip (`4H6S30M2H` -> query=36, ref=30)
                     if start_1 + 30 > ref_len {
@@ -367,7 +412,7 @@ fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
                 .set_mapping_quality(mq)
                 .set_cigar(cigar)
                 .set_sequence(seq.into())
-                .set_quality_scores(vec![35u8; read_len].into())
+                .set_quality_scores(quals.into())
                 .set_data(data_buf)
                 .build();
             out.push((start_1, rec));
