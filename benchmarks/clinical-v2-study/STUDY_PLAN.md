@@ -20,11 +20,12 @@
 ## Locked Owner Decisions & `/grill-me` Design Tree Resolutions
 
 > [!IMPORTANT]
-> **Two-Stage Execution Contract (`Task 0` Update on Draft PR `#170` Now vs `Tasks 1–7` Pre-`v2.0.0` on `feat/clinical-v2-study`):**
-> - **Immediate Action Upon Approval (`Task 0` ONLY — Sync Expanded `16`-Claim / `48`-Cohort Plan to Open Draft PR `#170`):** Clicking **Proceed** on this updated plan executes **only `Task 0`**: syncs this expanded `16`-claim / `48`-cohort study plan into `/mnt/media_backups/VarDictRust-clinical-v2-study/benchmarks/clinical-v2-study/STUDY_PLAN.md` (leaving `/mnt/media_backups/VarDictRust` 100% untouched), passes `TestMarkdownStaticHygiene` + `zensical build --clean --strict` + `check_release_consistency.py` + `gitleaks`, commits and pushes to `origin/feat/clinical-v2-study`, updates the Draft PR [#170](https://github.com/palakpsheth/VarDictRust/pull/170) description, and **stops cleanly**.
-> - **Deferred Study Execution (`Tasks 1–7` — Run After `v1.2.0` PR 3 Lands / Before Cutting `v2.0.0` on `feat/clinical-v2-study`):** All future study implementation and execution happens directly on `feat/clinical-v2-study`, starting with `git fetch origin && git rebase origin/main` so `Tasks 1–7` evaluate the post-`v1.2.0` `origin/main` HEAD (and any subsequent pre-`v2.0.0` merges).
+> **Staged Execution Contract (`Task 0` Complete $\to$ `Task 0.5` Background `Tier 0 + Sub-Batch A1` Pre-Stage Now vs `Tasks 1–7` Deferred Until Post-`v1.2.0`):**
+> - **Completed (`Task 0` @ `4b22898`):** Synced this `16`-claim / `48`-cohort study plan onto `origin/feat/clinical-v2-study` (Draft PR [#170](https://github.com/palakpsheth/VarDictRust/pull/170)).
+> - **Immediate Action Upon Approval (`Task 0.5` ONLY — Polite Background Download of `Tier 0 + Full Sub-Batch A1` Network-Only Assets):** Clicking **Proceed** implements, unit-tests, commits to `feat/clinical-v2-study` (leaving `/mnt/media_backups/VarDictRust` 100% untouched), and launches a **detached, single-instance (`flock`), checkpoint-resumable pure-stdlib background pre-stager (`benchmarks/clinical-v2-study/scripts/prestage_tier0_and_a1.py`)** inside `system.slice` (`SYSSCOPE_MEM_MAX=2G SYSSCOPE_SWAP_MAX=512M`, `nice -n 19 ionice -c 3`, `<= 25 MB/s` cap, `MIN_FREE_MEDIA_BACKUPS_GB=350`, automatic `03:35–05:20` nightly-backup blackout sleep/resume, and zero `bwa`/`minimap2` CPU) writing strictly to `/mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/` (`~345 GiB` total, leaving `~562 GiB` free on `/mnt/media_backups` and saving `6–12 h` of WAN wait), verifies live daemon telemetry (`status.json`), and **stops cleanly**.
+> - **Deferred Study Execution (`Tasks 1–7` — Run After `v1.2.0` Merges Into `main` / Before Cutting `v2.0.0` on `feat/clinical-v2-study`):** All variant calling, FASTQ alignment, `rust_ablator`, RCA, and ceiling tasks (`Tasks 1–7`) remain deferred until `v1.2.0` lands on `main`, starting with `git fetch origin && git rebase origin/main` while consuming the already-verified `Tier 0 + Sub-Batch A1` cache in-place (`Sub-Batches A2..C2` are **never** downloaded until `A1` finishes compute + `G1–G3` golden harvest + `evict-bulk`).
 >
-> **All 14 Locked Study & `/grill-me` Decisions (Owner-Confirmed 2026-11-28):**
+> **All 15 Locked Study & `/grill-me` Decisions (Owner-Confirmed 2026-11-28):**
 > 1. **Expanded `16`-Claim × `3`-Dataset Scope (`48` Globally Unique Cohorts Matching Post-`v1.2.0` `main`):** Covers all `12` `v1.1.x` claims (`C01–C12`, enriched with Wave-7 `#160` switches `39..41`: `somatic_loh_homozygous_alt`, `mnp_exact_right_fold`, `strict_unspanned_lgins_stitch`) **plus** `4` dedicated 3-cohort claims for the `v1.2.0` `#96` trio: **`C13` Streaming Simplex & Duplex UMI (`--umi-tag`, `--umi-duplex`)**, **`C14` Read-Pair `F1R2`/`F2R1` Orientation Bias (`--orientation-bias`, `OBP`/`SOB`)**, **`C15` PacBio HiFi Long-Read (`--preset hifi`)**, and **`C16` Oxford Nanopore & Ultra-Long `ONT-UL` (`--preset ont`)**.
 > 2. **Parallel SDD Worker Cap (`SDD_MAX_WORKERS = 5`):** Plane-2 cognitive/RCA/visualization waves run at **`5` concurrent SDD subagents** across `4` waves (`Wave 1: C01–C05`, `Wave 2: C06–C10`, `Wave 3: C11–C15`, `Wave 4: C16` + cross-claim multi-platform synthesis), all using `Model: "inherit"` (`Gemini 4 Carbon (High)`).
 > 3. **Disk Isolation & 7-Sub-Batch Byte-Verified Co-Resident Staging Strictly on `/mnt/media_backups` (`<= 558 GiB` Total Peak, `>= 283 GiB` Free Headroom):** Live HTTP/FTP `Content-Length` auditing proves the `48` cohorts + `HPC-1..5` sum to `~5.18 TiB` raw BAM (`~3.48 TiB` `CRAM 3.1`), which would overflow `911.23 GiB` `/mnt/media_backups` (`661.23 GiB` usable above `250 GiB` floor) under a 3-batch layout. Instead, `cohort_stager.py` reuses `/mnt/media_backups/VarDictRust/scratch/g4` read-only in-place (`169 GiB` already present: `GRCh38.d1.vd1`, `GRCh38_GIABv3`, `HCC1395/BL` WES, `HG002 2×250` BAM), pipes remote WGS `.bam` streams directly into lossless `CRAM 3.1` (`0 GiB` raw `.bam` disk spike except `C12-D1..D3` twins, evicted immediately post-check), generates somatic WGS dilutions (`C03-D2`, `C03-D3`) ephemerally **one chromosome at a time in `$TMPDIR` (`< 4 GiB` peak vs `402 GiB` whole-genome bloat)**, and executes **7 co-resident sub-batches (`A1` `28` panels/WES/RNA/UMI/FFPE+`HPC-1..5`, `A2` `5` `HG002` multi-platform+`NA12878`, `A3` `5` `HG003/004/005`+`HCC1395` WGS, `A4` `3` `COLO829` SNV+SV+`HG008` ILMN anchor, `B1` `4` `HG008` `NovaSeqX`/`Axelios`/`Onso`/`AVITI`+anchor, `C1` `1` `HG008` `Ultima`+anchor, `C2` `2` `HG008` `HiFi`+`ONT-UL`+anchor)**—zero depth capping or dataset compromises.
@@ -39,6 +40,7 @@
 > 12. **Uncapped Auto-Published Per-Mechanism GitHub Issues, `v2.0.0` Go/No-Go Gates, & Comprehensive `45–55` Slide Deck:** Posts every distinct root-cause mechanism as a standalone GitHub issue (**zero artificial cap**, deduplicated by `<!-- vardictrust-clinical-v2-study-id: <slug> -->`), evaluates explicit **`v2.0.0` Go/No-Go & Pareto tiering gates**, and compiles a **`45–55` slide** `.pptx`/`.odp`/`.pdf` deck covering all `16` claims.
 > 13. **Pre-Eviction 4-Tier Golden, Benchmark-Slice, & CI-Portable Test Retention (`G1`–`G4`, Equivalence-Gated Before `evict-bulk`):** Before any batch's bulk CRAMs/BAMs are evicted, `golden_fixture_harvester.py` extracts, pins, and verifies **slice-vs-full-contig call equivalence** across 4 permanent golden/test tiers (`<= 22 GiB` total persistent disk): **`G1`** self-contained `<50 KiB` local-`ref.fa` CI micro-fixtures (`BAM/CRAM` + `.bed` + `.var`/`.vcf` across `VarDictJava v1.8.3` & `VarDictRust` `Arm A/B1/B2` + `truth.vcf.gz` + `golden/PROVENANCE` stanza + Rust `engine_behavior.rs` stub), **`G2`** `48`-cohort `10–100 kbp` multimodal slices pinned in a `harness/golden_store.py` schema-v2 store (`VarDictJava` + `vardictcpp` + `VarDictRust` `.var`/`.vcf` + `slices_v2_48.tsv`), **`G3`** permanent BGZF full-cohort `.vcf.gz` + `rtg`/`truvari` `{tp,fp,fn}` `Tier-3` site-list goldens, and **`G4`** `promote_to_repo_tests.py` zero-hand-edit repo promoter.
 > 14. **4-Layer Clinical Pipeline Separation, 3-Hook Evidence-Pure Hybrid (`--force-alleles` + `--hotspot` + `--pon`), & Two-Tier `Gate D` Fragmentomics (`Section 3.8`):** `VarDictRust v2.0.0` owns **Layer 1 (Variant Calling, Local Realignment, & Read-Backed Phasing)** and **Layer 2 (Technical/Statistical Artifact Soft-Filtering & Molecule Genotyping)**, and **hard-stops before Layer 3 (Functional/Database Annotation) and Layer 4 (Composite Biomarkers & Clinical Reportability)**. External coordinate inputs use an **Evidence-Pure 3-Hook Hybrid** (`--force-alleles <tracked.vcf.gz>` [`VD >= 0` longitudinal MRD], `--hotspot <hotspots.vcf.gz>` [`VD >= 1` sub-threshold pileup retention + `Tier-A` filter thresholds, `0` rows at `VD == 0`], and `--pon <pon.vcf.gz>` [soft `FILTER=PON`]) that **never mutates `QUAL`/`AF`/`SSF` with database priors** while preserving `100%` of `Ceiling C2` via downstream Bayes log-odds additivity ($\text{LogOdds}_{\text{post}} = \text{LLR}_{\text{reads}} + \text{LogOdds}_{\text{prior}}$). Under **`Gate D`**, `v2.0.0` targets lightweight `<24 B`/`Variation` Layer-1 molecule-geometry tags (`INFO/UFEC`, `INFO/FMED_ALT`, `INFO/FMED_REF`) in `vardictrust-core`, keeping biological ctDNA-vs-WBC `FLLR`/`EMLR`/`CHIP` scoring downstream unless `Gate D` proves massive core-only lift unachievable from emitted VCF tags.
+> 15. **Engine-Independent Background Pre-Staging (`Task 0.5`: `Tier 0` Static Assets + Full `Sub-Batch A1` Network-Only, `~345 GiB`, `>= 560 GiB` Free):** While `v1.2.0` (`feat-v120-f1r2-longread-fgumi`) completes in its sibling worktree, `prestage_tier0_and_a1.py` pre-stages **only** engine-independent `Tier 0` static truth/reference/clinical-DB assets (`~18 GiB`, persistent across all waves) + `Sub-Batch A1` pre-aligned `HTTP/FTP -> CRAM 3.1` streams (`~57 GiB`) + `Sub-Batch A1` raw ENA `.fastq.gz` archives (`~270 GiB`, deferring `bwa mem`/`minimap2` CPU to `Task 2`), running detached in `system.slice` (`MemoryMax=2G`, `nice -n 19 ionice -c 3`, `<= 25 MB/s` cap, `MIN_FREE_MEDIA_BACKUPS_GB=350`, automatic `03:35–05:20` backup sleep/resume, atomic `.part` + MD5/EOF/`samtools quickcheck` verification).
 
 > [!WARNING]
 > **Live-Audited `8.56 GiB` `MemAvailable` Safety (`systemd-oomd` + `courtesy.sh` `MIN_AVAIL_GB=6`), `PSSD T7` `usb-storage` BOT Pacing, & `/mnt/media_backups` Headroom:**
@@ -454,6 +456,8 @@ Standalone Cargo binary reflecting all `CompatProfile` boolean switches (`41+` p
 48-cohort registry (`C01–C16 × D1..D3`, `sub_batch={A1,A2,A3,A4,B1,C1,C2}`, `sex_karyotype={XX,XY}`, `alt_contig_regime={ALT_UNLIFTED,NO_ALT_GIABV3_MASKED,GRCH37}`, `oncotree_histology`, `fragmentation_physics={IN_VIVO_CFDNA,MNASE_CFDNA,SHEARED_GDNA_FFPE,AMPLICON_SPE,LONG_READ}`, `sequencer_chemistry`, `library_prep`, `qscore_binning_regime`, `regulatory_metric_class={SENS_SPEC,PPA_NPA}`), `IMP-*`/`REG-*`/`GAP-*` taxonomy mapped to `ceiling_tier={C1,C2,C3,FLOOR}` and `remediation_class={REM1,REM2,REM3A,REM3B,REFERENCE_TRUTH_FLOOR}`, and declarative **Exploratory Error-Mode Hypothesis Registry** (`HP-01` GC/skew, `HP-02` motif/`G4`/hairpin/entropy, `HP-03` platform/chemistry biases, `HP-04` `MANE v1.5` + `OncoKB`/`CIViC`/`ClinVar`/`CancerHotspots`, `HP-05` OncoTree cancer-type prevalence, `HP-06` oncology `CHIP`/`t-CH`/`TIL`/`TiN`, `HP-07` `gnomAD` germline `TMB`, `HP-08` `HLA`/`MHC`, `KIR`, `PAR1`/`PAR2`/`XTR` sex ploidy, `ALT`-decoys & `CMRG` paralogs, `HP-09A..09E` 5-pillar fragmentomics, `HP-10` `TC-NER`/splice/CNV, `HP-11` clinical `MSI-H / dMMR` vs `INFO/MSI` & `*MET* ex14` RNA, **`HP-12` suspect truth-set imperfection & lot-drift orthogonal adjudication**, + extensible `HP-13..HP-NN` slots).
 #### [NEW] `benchmarks/clinical-v2-study/lib/{engine_introspector.py, resource_governor.py, cohort_stager.py, caller_arms.py, confusion_eval.py, forensics_extractor.py, fragmentomics_engine.py, golden_fixture_harvester.py, promote_to_repo_tests.py, render_pileup.py, hypothesis_probes.py, rca_classifier.py, ceiling_estimator.py, multiplatform_prototype.py, run_claim_shard.py, issue_generator.py, build_slide_deck.py}`
 Modular Python 3.13 pipeline implementing `/mnt/media_backups`-isolated 7-sub-batch (`A1..A4, B1, C1..C2`, `<=558 GiB` peak) streaming-CRAM staging, unmasked full-autosome calling across all `16` modalities, **5-pillar streaming fragmentomics & UMI/OB synergy engine (`fragmentomics_engine.py`)**, **pre-eviction `G1–G4` golden/slice/micro-fixture harvesting (`golden_fixture_harvester.py` + `promote_to_repo_tests.py`)**, FDA/CLSI + `Youden's J` + `LoB/LoD95/LoQ` + `TMB` + Passing–Bablok/Bland–Altman/CCC metrics, 4-track 300-DPI pileups (with fragmentomic density/motif/WPS tracks), `HP-01..NN` probes (incl. blinded `HG002 v4.2.1->v5.0q`-calibrated `HP-12` truth adjudication), `REM-1..3B` `C1/C2/C3` ceilings, `Gates A–D` verdicts, uncapped GitHub issues, and the `45–55` slide `.pptx`/`.odp`/`.pdf` deck.
+#### [NEW] `benchmarks/clinical-v2-study/scripts/prestage_tier0_and_a1.py` & `benchmarks/clinical-v2-study/config/prestage_a1_manifest.json` & `benchmarks/clinical-v2-study/tests/test_prestage_daemon.py`
+Zero-dependency pure-stdlib Python 3 background pre-stager (`start`, `run-worker`, `status`, `stop`, `verify`) + live-verified URL/MD5/byte-size manifest (`49+` ENA accessions + `25+` GIAB/SEQC2/NCBI/CIViC/cBioPortal endpoints ordered across `Waves P0..P4`) pre-populating `/mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/` under `system.slice` (`MemoryMax=2G`, `nice -n 19 ionice -c 3`, `<=25 MB/s` cap, `MIN_FREE_MEDIA_BACKUPS_GB=350`, `03:35–05:20` blackout auto-sleep, atomic `.part` + `samtools quickcheck`/BGZF-EOF/MD5 verification, and `flock` single-instance guard).
 #### [NEW] `benchmarks/clinical-v2-study/reproduce_study.sh` & `benchmarks/clinical-v2-study/README.md` & `benchmarks/clinical-v2-study/tests/test_*.py`
 Turnkey orchestrator (`--bootstrap`, `--stage prefetch --batch {A1,A2,A3,A4,B1,C1,C2}`, `--stage compute --batch {A1,A2,A3,A4,B1,C1,C2}`, `--stage harvest-goldens --batch {A1,A2,A3,A4,B1,C1,C2}`, `--stage evict-bulk --batch {A1,A2,A3,A4,B1,C1,C2}`, `--stage rca`, `--stage publish-issues`, `--stage slides`, `--verify-only`) + Red-Green TDD pytest suites strictly on real git-tracked `VarDictJava` integration BAMs and verbatim real-data-provenance tuples (`0` synthetic `fixtures/micro/` reads).
 
@@ -461,7 +465,7 @@ Turnkey orchestrator (`--bootstrap`, `--stage prefetch --batch {A1,A2,A3,A4,B1,C
 
 ## 5. Task-by-Task SDD Implementation Plan
 
-### Task 0 (IMMEDIATE ACTION ON APPROVAL — STOP AFTER THIS TASK): Sync Expanded `16`-Claim / `48`-Cohort Plan onto Open Draft PR `#170` (`feat/clinical-v2-study`)
+### Task 0 (COMPLETED @ `4b22898`): Sync Expanded `16`-Claim / `48`-Cohort Plan onto Open Draft PR `#170` (`feat/clinical-v2-study`)
 
 **Files (in existing isolated external worktree `/mnt/media_backups/VarDictRust-clinical-v2-study`):**
 - Modify: `benchmarks/clinical-v2-study/STUDY_PLAN.md` (repo-link-normalized, KaTeX- & angle-bracket-escaped copy of this expanded `16`-claim / `48`-cohort study plan)
@@ -469,7 +473,7 @@ Turnkey orchestrator (`--bootstrap`, `--stage prefetch --batch {A1,A2,A3,A4,B1,C
 **Interfaces:**
 - Updates: Live remote branch `origin/feat/clinical-v2-study` + open **GitHub Draft Pull Request [#170](https://github.com/palakpsheth/VarDictRust/pull/170)** title & body on `palakpsheth/VarDictRust`.
 
-- [ ] **Step 1: Sync normalized `benchmarks/clinical-v2-study/STUDY_PLAN.md` in `/mnt/media_backups/VarDictRust-clinical-v2-study` and run docs/consistency/hygiene gates**
+- [x] **Step 1: Sync normalized `benchmarks/clinical-v2-study/STUDY_PLAN.md` in `/mnt/media_backups/VarDictRust-clinical-v2-study` and run docs/consistency/hygiene gates**
 
 Run:
 ```bash
@@ -485,7 +489,7 @@ python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py 
 ```
 Expected: `0` errors across `TestMarkdownStaticHygiene`, `zensical build --clean --strict`, `TestZensicalBuiltSiteHtml`, and `check_release_consistency.py`.
 
-- [ ] **Step 2: Commit atomically (zero `Co-Authored-By` trailers), push `feat/clinical-v2-study`, update Draft PR `#170` title & body via `gh api`, and stop cleanly**
+- [x] **Step 2: Commit atomically (zero `Co-Authored-By` trailers), push `feat/clinical-v2-study`, update Draft PR `#170` title & body via `gh api`, and stop cleanly**
 
 Run:
 ```bash
@@ -497,7 +501,53 @@ gh api -X PATCH repos/palakpsheth/VarDictRust/pulls/170 \
   -F body=@"$PR_BODY_SCRATCH_FILE" < /dev/null
 git -C "/mnt/media_backups/VarDictRust" status --porcelain
 ```
-Expected: Pre-commit & pre-push hooks pass; Draft PR `#170` updated cleanly on GitHub; `/mnt/media_backups/VarDictRust` `git status --porcelain` empty. **STOP HERE until the owner triggers deferred pre-`v2.0.0` study execution (`Tasks 1–7`) after `v1.2.0` PR 3 merges.**
+Expected: Pre-commit & pre-push hooks pass; Draft PR `#170` updated cleanly on GitHub; `/mnt/media_backups/VarDictRust` `git status --porcelain` empty.
+
+---
+
+### Task 0.5 (IMMEDIATE ACTION ON APPROVAL — STOP AFTER LAUNCHING DAEMON): Engine-Independent Background Pre-Stager for `Tier 0` Static Assets + Full `Sub-Batch A1` Network-Only (`~345 GiB`, `>= 560 GiB` Free)
+
+**Files (in existing isolated external worktree `/mnt/media_backups/VarDictRust-clinical-v2-study`):**
+- Modify: `benchmarks/clinical-v2-study/STUDY_PLAN.md`
+- Create: `benchmarks/clinical-v2-study/.gitignore`
+- Create: `benchmarks/clinical-v2-study/config/prestage_a1_manifest.json`
+- Create: `benchmarks/clinical-v2-study/scripts/prestage_tier0_and_a1.py`
+- Test: `benchmarks/clinical-v2-study/tests/test_prestage_daemon.py`
+
+**Interfaces & 5-Wave Priority Order (`Waves P0..P4`, Zero `bwa`/`minimap2` Alignment CPU):**
+- Produces pure-stdlib CLI `prestage_tier0_and_a1.py {start,run-worker,status,stop,verify}` managing `/mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/` (`static/`, `a1_cram/`, `a1_fastq/`, `tmp/`, `logs/prestage_a1.log`, `prestage_ledger.jsonl`, `status.json`, `prestage.lock`):
+  1. **`Wave P0` (`0 GiB`, `<5s` — In-Place `scratch/g4` Symlinks):** Verifies and symlinks existing read-only assets (`GRCh38.d1.vd1.fa`+`.fai`, `GRCh38_GIABv3.fasta`+`.fai`, `C04-D1` `HCC1395{,BL}.bam`, `HG002.GRCh38.2x250.bam`, `HG002 v4.2.1` benchmark VCFs, `v120` `SRR6109255` *TP53* Duplex) with `0` byte copies.
+  2. **`Wave P1` (`~18 GiB`, `~20–35 min` — `Tier 0` Never-Evicted Static Assets):** `hs37d5.fa.gz`+`.fai`, `NIST HG002 v5.0q` (`smvar`+`stvar`), `CMRG v1.00`, `HG002 chrXY v1.0`, `NIST v4.2.1` (`HG001/003/004/005` GRCh38 + `HG005` GRCh37), `FDA SEQC2 v1.2.1` (`sSNV`+`sINDEL`+`HC BED`), `SEQC2 Oncopanel` Figshare (`KnownPositives`/`KnownNegatives`/8-col BEDs), `NIST HG008 v0.4 smvar` + `V0.6 stvar/CNV`, `NYGC COLO829` + `Zenodo 7515830` SV truth, `GA4GH v3.5` stratifications (`MHC.bed.gz`, homopolymers, `SegDup`), `MANE.GRCh38.v1.5.{ensembl,refseq}_genomic.gff.gz`, `ClinVar` (`GRCh38` & `GRCh37`), `CIViC` nightly VCF/TSVs, `OncoKB cancerGeneList.txt`, `MSK CancerHotspots v2`, `cBioPortal` Datahub tarballs (`msk_met_2021`, `msk_impact_2017`, `aml_ohsu_2022`, `ccle_broad_2019`), `REDIportal`, and `UCSC liftover` chains.
+  3. **`Wave P2` (`~57 GiB`, `~1.5–2.5 h` — `Sub-Batch A1` Pre-Aligned HTTP/FTP `BAM -> CRAM 3.1` Streams & Region Slices):** Streams `C05-D3` (`AmpliSeq`), `C04-D2` (`WES_FD`), `C02-D3` (`HG005` WES), `C10-D1..D3` (GIAB `HG002/004/005` mRNA), `C14-D1` (`FFX_IL` `1h/2h/6h/24h`), and `C14-D2` (`FFX_GZ` `24h`) via `curl --limit-rate 25M | samtools view -@ 2 -C -T <ref> --write-index -o <out.cram.part> -`, plus `HPC-1` (`ERR3989060`, `ERR3989410`, `ERR3988823`) & `HPC-2` (`LUAD`/`BRCA`) targeted `MANE CDS + MHC + KIR + CYP2D6` remote region slices (`~3.5 GiB` each vs `43 GiB` full-WGS).
+  4. **`Wave P3` (`~115 GiB`, `~3–5 h` — `Sub-Batch A1` Compact ENA Runs `<= 10 GiB`):** Sequential `aria2c -x 2 -s 2 --max-overall-download-limit=25M` (fallback `curl -C - --limit-rate 25M`) for `C13-D1..D3`, `C06-D2` (`HD829`), `C07-D1` (`HD776–780`), `C08-D3` (`FiLT3r`), `C09-D1..D3` (`CRISPR`), `C14-D3` (`24h` FFPE panel), `C05-D1/D2`, `C07-D3`, `C02-D1/D2` (`DRR792289`, `DRR1045491`), `PRJNA504037` (`HCC1395/BL` RNA), `PRJNA714799` (`6` CRC `FFPE+Plasma+PBMC` triads), `HPC-3` (`4` `PRJNA982135/982129` `UEB-*` `cfWGS` pairs), and `HPC-5` (`HCT116`, `LOVO`, `KM12`, `HS746T` DNA).
+  5. **`Wave P4` (`~155 GiB`, `~4–6 h` — `Sub-Batch A1` Large Deep-Panel ENA Runs `> 10 GiB`):** `C06-D1` (`QIAseq SPE`), `C06-D3` (`AccuGenomics SPE`), `C07-D2` (`SampleAC5_RO`), `C04-D3` (`ROC1`), and `HPC-5` `HS746T` RNA (`SRR8615322`).
+- **Hard Courtesy & Integrity Invariants Enforced Per File:**
+  - Detached inside `system.slice` (`SYSSCOPE_MEM_MAX=2G SYSSCOPE_SWAP_MAX=512M bash harness/sysscope.sh nice -n 19 ionice -c 3`) so `systemd-oomd` on `user@1000.service` is isolated and sibling `v1.2.0` Rust builds/tests suffer zero CPU/RAM/USB contention;
+  - Pre-item headroom gate (`free_disk_gb >= 350.0` on `/mnt/media_backups`, `mem_avail_gb >= 3.0`) + automatic **`03:35–05:20` nightly-backup blackout sleep/resume**;
+  - Atomic `<target>.part` $\to$ verified (`MD5`/byte-size + `samtools quickcheck -v` on `.bam`/`.cram` + gzip/BGZF EOF check on `.gz`) $\to$ `os.replace` + `fsync` ledger append (`Sub-Batches A2..C2` strictly excluded).
+
+- [ ] **Step 1: Write Red-Green unit tests (`tests/test_prestage_daemon.py` testing `flock` single-instance, `350 GiB` floor pause, `03:35–05:20` blackout calculation, corrupt `.part` rejection, and `Wave P0` symlink resolution), implement `prestage_tier0_and_a1.py` + `prestage_a1_manifest.json`, verify tests + docs/hygiene gates, commit & push to `feat/clinical-v2-study`, and launch the detached background daemon**
+
+Run:
+```bash
+WT_DIR="/mnt/media_backups/VarDictRust-clinical-v2-study"
+STUDY_CACHE_DIR="/mnt/media_backups/vardictrust-clinical-v2-study-cache"
+cd "$WT_DIR"
+python3 -m unittest benchmarks/clinical-v2-study/tests/test_prestage_daemon.py -v
+python3 -m unittest harness.tests.test_docs_ui.TestMarkdownStaticHygiene harness.tests.test_stdlib_purity.TestStdlibPurity
+git add benchmarks/clinical-v2-study/
+git commit -m "feat(benchmarks): add polite Tier 0 + Sub-Batch A1 background pre-stager (#170)"
+git push origin feat/clinical-v2-study
+python3 benchmarks/clinical-v2-study/scripts/prestage_tier0_and_a1.py start \
+  --cache-dir "$STUDY_CACHE_DIR/prestage" \
+  --min-free-gb 350 \
+  --max-rate-mbps 25
+sleep 5
+python3 benchmarks/clinical-v2-study/scripts/prestage_tier0_and_a1.py status \
+  --cache-dir "$STUDY_CACHE_DIR/prestage"
+git -C "/mnt/media_backups/VarDictRust" status --porcelain
+```
+Expected: Unit tests + pre-commit/pre-push gates PASS; `status` prints live detached worker `PID` in `system.slice`, `Wave P0` complete, `Wave P1` actively downloading at `<= 25 MB/s` with `~907 GiB` free on `/mnt/media_backups`; `/mnt/media_backups/VarDictRust` `git status --porcelain` empty. **STOP HERE while background pre-staging runs quietly until `v1.2.0` merges and `Tasks 1–7` are triggered.**
 
 ---
 
