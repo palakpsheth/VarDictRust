@@ -736,6 +736,93 @@ pub fn parse_workflow_preset(raw: &str) -> Result<WorkflowPreset, crate::types::
     }
 }
 
+/// Configuration for `F1R2`/`F2R1` read-pair orientation-bias VCF annotation and filtering
+/// (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`, `Issue #96`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrientationBiasConfig {
+    /// Exclusive upper `AF` threshold (`af_r < max_af`; default: `0.10`).
+    pub max_af: f64,
+    /// Inclusive lower symmetric orientation-bias threshold (`sob_r >= min_sob`; default: `0.80`).
+    pub min_sob: f64,
+    /// Exclusive upper Fisher two-sided `OBP` threshold (`obp_r < max_obp`; default: `0.01`).
+    pub max_obp: f64,
+    /// When `true`, emit `##FILTER=<ID=OrientationBias,...>` and apply `FILTER=OrientationBias`;
+    /// when `false` (`--orientation-bias=annotate`), annotate `OBP`/`SOB`/`F1R2`/`F2R1` only.
+    pub filter_enabled: bool,
+}
+
+impl Default for OrientationBiasConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_af: 0.10,
+            min_sob: 0.80,
+            max_obp: 0.01,
+            filter_enabled: true,
+        }
+    }
+}
+
+impl OrientationBiasConfig {
+    /// Annotation-only configuration (`--orientation-bias=annotate`): emits `OBP`, `SOB`,
+    /// `F1R2`, and `F2R1` without stamping `FILTER=OrientationBias`.
+    #[inline]
+    pub const fn annotate() -> Self {
+        Self {
+            max_af: 0.10,
+            min_sob: 0.80,
+            max_obp: 0.01,
+            filter_enabled: false,
+        }
+    }
+}
+
+/// Parse a `--orientation-bias[=SPEC]` argument into [`OrientationBiasConfig`].
+///
+/// Accepts case-insensitive `"annotate"` or exact 3-part `"MAX_AF:MIN_SOB:MAX_OBP"` where
+/// each component is a finite `f64` in `[0.0, 1.0]`.
+///
+/// # Errors
+///
+/// Returns [`crate::types::VardictError::Parse`] on empty, control-character, malformed,
+/// non-finite (`NaN`/`inf`), or out-of-range (`< 0.0` or `> 1.0`) inputs.
+pub fn parse_orientation_bias_spec(
+    s: &str,
+) -> Result<OrientationBiasConfig, crate::types::VardictError> {
+    let invalid_err = |input: &str| {
+        let sanitized =
+            crate::util::SanitizedBytes(input.as_bytes().get(..64).unwrap_or(input.as_bytes()));
+        crate::types::VardictError::Parse(format!(
+            "Invalid --orientation-bias '{sanitized}': expected 'MAX_AF:MIN_SOB:MAX_OBP' with finite values in [0.0, 1.0] or 'annotate'"
+        ))
+    };
+    if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(invalid_err(s));
+    }
+    if s.eq_ignore_ascii_case("annotate") {
+        return Ok(OrientationBiasConfig::annotate());
+    }
+    let mut parts = s.split(':');
+    let (Some(p_af), Some(p_sob), Some(p_obp), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid_err(s));
+    };
+    let parse_unit = |tok: &str| -> Result<f64, crate::types::VardictError> {
+        let (val, _) = validate_vcf_nonneg_float_token(tok).map_err(|_| invalid_err(s))?;
+        if val > 1.0 {
+            return Err(invalid_err(s));
+        }
+        Ok(val)
+    };
+    Ok(OrientationBiasConfig {
+        max_af: parse_unit(p_af)?,
+        min_sob: parse_unit(p_sob)?,
+        max_obp: parse_unit(p_obp)?,
+        filter_enabled: true,
+    })
+}
+
 /// Central engine and `var2vcf` post-filter configuration struct.
 ///
 /// Preserves all VarDictJava v1.8.3 (`Configuration.java`) and `var2vcf_*.pl` defaults;
@@ -934,8 +1021,8 @@ pub struct Config {
     pub preset: Option<WorkflowPreset>,
     /// Emit all alleles passing filters at the same locus in VCF output (`--vcf-all-alleles` / `--all-alleles`, ports `var2vcf_valid.pl` / `var2vcf_paired.pl -A`).
     pub vcf_all_alleles: bool,
-    /// Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and apply `FILTER=OrientationBias` (`--orientation-bias`).
-    pub orientation_bias: bool,
+    /// Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and optionally apply `FILTER=OrientationBias` (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`).
+    pub orientation_bias: Option<OrientationBiasConfig>,
 }
 
 impl Default for Config {
@@ -1037,7 +1124,7 @@ impl Default for Config {
             compat: COMPAT_VARDICTJAVA_1_8_3,
             preset: None,
             vcf_all_alleles: false,
-            orientation_bias: false,
+            orientation_bias: None,
         }
     }
 }
@@ -1221,6 +1308,34 @@ impl Config {
         }
     }
 
+    /// Effective substitution-mismatch ceiling (`NM - (I + D)`) for `ref_span_bp`.
+    /// On `--preset ont` (when `self.max_mismatches >= 500`) and `--preset hifi` (when
+    /// `self.max_mismatches >= 100`), scales proportionally with ultra-long aligned span
+    /// (`10%` on ONT-UL above `5 kbp`, `2%` on HiFi above `5 kbp`) while honoring explicit
+    /// stricter `-m` overrides and preserving `self.max_mismatches` verbatim everywhere else.
+    #[inline]
+    pub const fn effective_max_mismatches(&self, ref_span_bp: u32) -> u32 {
+        match self.preset {
+            Some(WorkflowPreset::Ont) if self.max_mismatches >= 500 => {
+                let scaled = ref_span_bp / 10;
+                if scaled > self.max_mismatches {
+                    scaled
+                } else {
+                    self.max_mismatches
+                }
+            }
+            Some(WorkflowPreset::Hifi) if self.max_mismatches >= 100 => {
+                let scaled = ref_span_bp / 50;
+                if scaled > self.max_mismatches {
+                    scaled
+                } else {
+                    self.max_mismatches
+                }
+            }
+            _ => self.max_mismatches,
+        }
+    }
+
     /// Apply pileup mode (`-p`) parameter overrides matching `Configuration.java:162-165`.
     pub fn apply_pileup_overrides(&mut self) {
         if self.pileup {
@@ -1316,6 +1431,23 @@ impl Config {
             }
             if *gt_freq == 0.0 {
                 *gt_freq = 0.0;
+            }
+        }
+
+        if let Some(ref mut ob) = self.orientation_bias {
+            for (field, val) in [
+                ("orientation_bias.max_af", &mut ob.max_af),
+                ("orientation_bias.min_sob", &mut ob.min_sob),
+                ("orientation_bias.max_obp", &mut ob.max_obp),
+            ] {
+                if !val.is_finite() || !(0.0..=1.0).contains(val) {
+                    return Err(crate::types::VardictError::Parse(format!(
+                        "Invalid {field} '{val}': must be a finite number in [0.0, 1.0]"
+                    )));
+                }
+                if *val == 0.0 {
+                    *val = 0.0;
+                }
             }
         }
 
@@ -1702,7 +1834,7 @@ mod tests {
         assert!(!c.amplicon_single_primer);
         assert_eq!(c.vcf_min_splitreads, 1);
         assert!(!c.vcf_min_splitreads_explicit);
-        assert!(!c.orientation_bias);
+        assert!(c.orientation_bias.is_none());
         assert!(!c.is_long_read_preset());
         assert_eq!(c.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
         assert_eq!(c.effective_realign_window(151), 151);
@@ -2900,7 +3032,7 @@ mod tests {
             assert_eq!(short_cfg.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
             assert_eq!(short_cfg.effective_realign_window(151), 151);
             assert_eq!(short_cfg.effective_realign_window(25_000), 25_000);
-            assert!(!short_cfg.orientation_bias);
+            assert!(short_cfg.orientation_bias.is_none());
             assert!(short_cfg.vcf_pstd_filter);
         }
 
@@ -2925,7 +3057,7 @@ mod tests {
         assert_eq!(hifi.vcf_msi, None);
         assert_eq!(hifi.indel_size, 2_000);
         assert!(!hifi.vcf_pstd_filter);
-        assert!(!hifi.orientation_bias);
+        assert!(hifi.orientation_bias.is_none());
 
         let ont = Config::from_preset(WorkflowPreset::Ont);
         assert!(ont.is_long_read_preset());
@@ -2948,7 +3080,96 @@ mod tests {
         assert_eq!(ont.vcf_msi, Some(VcfThreshold::new(16.0)));
         assert_eq!(ont.indel_size, 2_000);
         assert!(!ont.vcf_pstd_filter);
-        assert!(!ont.orientation_bias);
+        assert!(ont.orientation_bias.is_none());
+
+        // OrientationBiasConfig & parse_orientation_bias_spec contract
+        let ob_def = OrientationBiasConfig::default();
+        assert_eq!(
+            ob_def,
+            OrientationBiasConfig {
+                max_af: 0.10,
+                min_sob: 0.80,
+                max_obp: 0.01,
+                filter_enabled: true,
+            }
+        );
+        let ob_ann = OrientationBiasConfig::annotate();
+        assert_eq!(
+            ob_ann,
+            OrientationBiasConfig {
+                max_af: 0.10,
+                min_sob: 0.80,
+                max_obp: 0.01,
+                filter_enabled: false,
+            }
+        );
+        assert_eq!(
+            parse_orientation_bias_spec("0.10:0.80:0.01").unwrap(),
+            ob_def
+        );
+        assert_eq!(parse_orientation_bias_spec("annotate").unwrap(), ob_ann);
+        assert_eq!(parse_orientation_bias_spec("ANNOTATE").unwrap(), ob_ann);
+        assert_eq!(parse_orientation_bias_spec("Annotate").unwrap(), ob_ann);
+        assert_eq!(
+            parse_orientation_bias_spec("0.20:0.75:0.05").unwrap(),
+            OrientationBiasConfig {
+                max_af: 0.20,
+                min_sob: 0.75,
+                max_obp: 0.05,
+                filter_enabled: true,
+            }
+        );
+        assert_eq!(
+            parse_orientation_bias_spec("0.0:0.0:0.0").unwrap(),
+            OrientationBiasConfig {
+                max_af: 0.0,
+                min_sob: 0.0,
+                max_obp: 0.0,
+                filter_enabled: true,
+            }
+        );
+        assert_eq!(
+            parse_orientation_bias_spec("1.0:1.0:1.0").unwrap(),
+            OrientationBiasConfig {
+                max_af: 1.0,
+                min_sob: 1.0,
+                max_obp: 1.0,
+                filter_enabled: true,
+            }
+        );
+        for bad_spec in [
+            "",
+            "bad",
+            "0.10:0.80",
+            "0.10:0.80:0.01:0.5",
+            "1.5:0.80:0.01",
+            "0.10:1.2:0.01",
+            "0.10:0.80:1.5",
+            "-0.1:0.80:0.01",
+            "NaN:0.80:0.01",
+            "inf:0.80:0.01",
+            "0.10:0.80:\x070.01",
+        ] {
+            let err = parse_orientation_bias_spec(bad_spec)
+                .expect_err(&format!("expected Parse error on {bad_spec:?}"));
+            assert!(
+                matches!(err, crate::types::VardictError::Parse(_)),
+                "expected VardictError::Parse for {bad_spec:?}, got {err:?}"
+            );
+            assert!(
+                !err.to_string().bytes().any(|b| b < 0x20 && b != b'\n'),
+                "error string must sanitize ASCII control bytes for {bad_spec:?}: {err}"
+            );
+        }
+
+        let mut bad_prog_cfg = Config::default();
+        bad_prog_cfg.orientation_bias = Some(OrientationBiasConfig {
+            max_af: f64::NAN,
+            min_sob: 0.80,
+            max_obp: 0.01,
+            filter_enabled: true,
+        });
+        assert!(bad_prog_cfg.validate_vcf_thresholds().is_err());
 
         let mut rec = crate::bam::SamRecord::default();
         assert_eq!(rec.consensus_depth, None);

@@ -718,7 +718,42 @@ const ORIENTATION_BIAS_FORMAT_HEADERS: &[&str] = &[
     r#"##FORMAT=<ID=F2R1,Number=R,Type=Integer,Description="Count of F2R1 (reverse R1 / forward R2) read pairs supporting REF and ALT alleles">"#,
 ];
 
-const ORIENTATION_BIAS_FILTER_HEADER: &str = r#"##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.10, SOB >= 0.80, OBP < 0.01)">"#;
+fn format_ob_header_threshold(
+    val: f64,
+    default_val: f64,
+    default_str: &'static str,
+) -> std::borrow::Cow<'static, str> {
+    if val.to_bits() == default_val.to_bits() {
+        return std::borrow::Cow::Borrowed(default_str);
+    }
+    if val == 0.0 {
+        return std::borrow::Cow::Borrowed("0");
+    }
+    if val == 1.0 {
+        return std::borrow::Cow::Borrowed("1");
+    }
+    let s = format!("{val}");
+    if s.contains(['e', 'E']) {
+        let dec = format!("{val:.10}");
+        let trimmed = dec.trim_end_matches('0').trim_end_matches('.');
+        std::borrow::Cow::Owned(trimmed.to_string())
+    } else {
+        std::borrow::Cow::Owned(s)
+    }
+}
+
+fn write_orientation_bias_filter_header<W: Write>(
+    w: &mut W,
+    ob: crate::config::OrientationBiasConfig,
+) -> io::Result<()> {
+    let max_af = format_ob_header_threshold(ob.max_af, 0.10, "0.10");
+    let min_sob = format_ob_header_threshold(ob.min_sob, 0.80, "0.80");
+    let max_obp = format_ob_header_threshold(ob.max_obp, 0.01, "0.01");
+    writeln!(
+        w,
+        "##FILTER=<ID=OrientationBias,Description=\"F1R2/F2R1 read-pair orientation artifact (AF < {max_af}, SOB >= {min_sob}, OBP < {max_obp})\">"
+    )
+}
 
 const CANONICAL_SV_INFO_HEADERS: &[&str] = &[
     r#"##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS">"#,
@@ -789,7 +824,7 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         w,
         r#"##INFO=<ID=DUPRATE,Number=1,Type=Float,Description="Duplication rate in fraction">"#
     )?;
-    if config.orientation_bias {
+    if config.orientation_bias.is_some() {
         for line in ORIENTATION_BIAS_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
@@ -834,14 +869,16 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         "##FILTER=<ID=LongMSI,Description=\"The somatic variant is flanked by long A/T (>=14)\">"
     )?;
     writeln!(w, "{AMPLICON_FILTER_HEADER}")?;
-    if config.orientation_bias {
-        writeln!(w, "{ORIENTATION_BIAS_FILTER_HEADER}")?;
+    if let Some(ob) = config.orientation_bias {
+        if ob.filter_enabled {
+            write_orientation_bias_filter_header(w, ob)?;
+        }
     }
 
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(SINGLE_FORMAT_TAIL) {
         writeln!(w, "{line}")?;
     }
-    if config.orientation_bias {
+    if config.orientation_bias.is_some() {
         for line in ORIENTATION_BIAS_FORMAT_HEADERS {
             writeln!(w, "{line}")?;
         }
@@ -1257,7 +1294,9 @@ fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMet
     let af_r = crate::types::round_half_even_compat(v.frequency, 4, exact);
     let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
     let obp_r = crate::types::round_half_even_compat(obp_raw, 5, exact);
-    let fires = config.orientation_bias && af_r < 0.10 && sob_r >= 0.80 && obp_r < 0.01;
+    let fires = config.orientation_bias.is_some_and(|ob| {
+        ob.filter_enabled && af_r < ob.max_af && sob_r >= ob.min_sob && obp_r < ob.max_obp
+    });
     OrientationBiasMetrics {
         sob_r,
         obp_r,
@@ -1267,7 +1306,10 @@ fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMet
 
 #[inline]
 fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
-    if !config.orientation_bias || single_alt_is_dot(v, config) {
+    let Some(ob) = config.orientation_bias else {
+        return false;
+    };
+    if !ob.filter_enabled || single_alt_is_dot(v, config) {
         return false;
     }
     let exact = config.compat.exact_binary_half_even;
@@ -1278,12 +1320,12 @@ fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
         return false;
     }
     let af_r = crate::types::round_half_even_compat(v.frequency, 4, exact);
-    if af_r >= 0.10 {
+    if af_r >= ob.max_af {
         return false;
     }
     let sob_raw = (f1 - f2).unsigned_abs() as f64 / (alt_tot as f64);
     let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
-    if sob_r < 0.80 {
+    if sob_r < ob.min_sob {
         return false;
     }
     let obp_raw = fisher_two_tailed_p(
@@ -1293,7 +1335,7 @@ fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
         v.f2r1.max(0) as u32,
     );
     let obp_r = crate::types::round_half_even_compat(obp_raw, 5, exact);
-    obp_r < 0.01
+    obp_r < ob.max_obp
 }
 
 #[inline]
@@ -1858,7 +1900,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         }
     }
 
-    if config.orientation_bias {
+    if config.orientation_bias.is_some() {
         let ob = evaluate_orientation_bias(variant, config);
         buf.push_str(";OBP=");
         push_stripped_compat(buf, ob.obp_r, 5, exact_tie);
@@ -1867,7 +1909,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     }
 
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
-    if config.orientation_bias {
+    if config.orientation_bias.is_some() {
         buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1\t");
     } else {
         buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD\t");
@@ -1903,7 +1945,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     crate::util::push_i32(buf, variant.fwd);
     buf.push(',');
     crate::util::push_i32(buf, variant.rev);
-    if config.orientation_bias {
+    if config.orientation_bias.is_some() {
         buf.push(':');
         crate::util::push_i32(buf, variant.ref_f1r2.max(0));
         if emit_vd_ad {
@@ -2742,7 +2784,7 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
-    if config.orientation_bias {
+    if config.orientation_bias.is_some() {
         for line in ORIENTATION_BIAS_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
@@ -2818,15 +2860,17 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     if paired_amp_hdr {
         writeln!(w, "{AMPLICON_FILTER_HEADER}")?;
     }
-    if config.orientation_bias {
-        writeln!(w, "{ORIENTATION_BIAS_FILTER_HEADER}")?;
+    if let Some(ob) = config.orientation_bias {
+        if ob.filter_enabled {
+            write_orientation_bias_filter_header(w, ob)?;
+        }
     }
 
     // ports var2vcf_paired.pl:94-112
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(PAIRED_FORMAT_TAIL) {
         writeln!(w, "{line}")?;
     }
-    if config.orientation_bias {
+    if config.orientation_bias.is_some() {
         for line in ORIENTATION_BIAS_FORMAT_HEADERS {
             writeln!(w, "{line}")?;
         }
@@ -3471,7 +3515,7 @@ pub fn format_paired_vcf_record(
     if compute_ampbias(amp_tuple) {
         filters.push(FilterTag::Text("AMPBIAS"));
     }
-    let paired_ob = if config.orientation_bias {
+    let paired_ob = if config.orientation_bias.is_some() {
         let ob = if alt_is_dot {
             OrientationBiasMetrics {
                 sob_r: 0.0,
@@ -3637,7 +3681,7 @@ pub fn format_paired_vcf_record(
         push_stripped_compat(&mut line, ob.sob_r, 4, exact_tie);
     }
 
-    if config.orientation_bias {
+    if config.orientation_bias.is_some() {
         line.push_str(
             "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:F1R2:F2R1\t",
         );
@@ -3650,7 +3694,7 @@ pub fn format_paired_vcf_record(
         fisher: config.fisher,
         exact_binary_half_even: exact_tie,
         emit_vd_ad: !(config.compat.strict_vcf_ad_number_r && alt_is_dot),
-        orientation_bias: config.orientation_bias,
+        orientation_bias: config.orientation_bias.is_some(),
     };
     push_paired_sample_field(&mut line, v1, gt, p1, &or1, sample_opts);
     line.push('\t');
@@ -8983,11 +9027,11 @@ mod tests {
             freq: 0.01,
             af_threshold: 0.01,
             compat: crate::config::COMPAT_OFF,
-            orientation_bias: true,
+            orientation_bias: Some(crate::config::OrientationBiasConfig::default()),
             ..Config::default()
         };
 
-        // 1. Headers: exact 5 lines when `orientation_bias == true`, zero `##VarDictRustUmi`, absent when `false`
+        // 1. Headers: exact 5 lines when `orientation_bias == Some(default)`, zero `##VarDictRustUmi`, absent when `None`
         let mut single_hdr = Vec::new();
         print_vcf_header_with_contigs(&mut single_hdr, &cfg_ob, &contigs).unwrap();
         let single_hdr_s = String::from_utf8(single_hdr).unwrap();
@@ -9003,7 +9047,7 @@ mod tests {
             assert!(!hdr.contains("VarDictRustUmi"));
         }
         let mut cfg_default = cfg_ob.clone();
-        cfg_default.orientation_bias = false;
+        cfg_default.orientation_bias = None;
         let mut def_hdr = Vec::new();
         print_vcf_header_with_contigs(&mut def_hdr, &cfg_default, &contigs).unwrap();
         let def_hdr_s = String::from_utf8(def_hdr).unwrap();
@@ -9416,6 +9460,72 @@ mod tests {
         assert_eq!(
             (dot_ob.sob_r, dot_ob.obp_r, dot_ob.fires),
             (0.0, 1.0, false)
+        );
+
+        // 6. `--orientation-bias=annotate` (`OrientationBiasConfig::annotate()`):
+        //    emits OBP/SOB/F1R2/F2R1 in headers & records, omits ##FILTER=<ID=OrientationBias,...>,
+        //    and NEVER stamps OrientationBias in single or paired VCFs!
+        let mut cfg_ann = cfg_ob.clone();
+        cfg_ann.orientation_bias = Some(crate::config::OrientationBiasConfig::annotate());
+        let mut ann_single_hdr = Vec::new();
+        print_vcf_header_with_contigs(&mut ann_single_hdr, &cfg_ann, &contigs).unwrap();
+        let ann_single_hdr_s = String::from_utf8(ann_single_hdr).unwrap();
+        let mut ann_paired_hdr = Vec::new();
+        print_paired_vcf_header_with_contigs(&mut ann_paired_hdr, &cfg_ann, &contigs).unwrap();
+        let ann_paired_hdr_s = String::from_utf8(ann_paired_hdr).unwrap();
+        for hdr in [&ann_single_hdr_s, &ann_paired_hdr_s] {
+            assert!(hdr.contains("##INFO=<ID=OBP,"));
+            assert!(hdr.contains("##INFO=<ID=SOB,"));
+            assert!(hdr.contains("##FORMAT=<ID=F1R2,"));
+            assert!(hdr.contains("##FORMAT=<ID=F2R1,"));
+            assert!(
+                !hdr.contains("##FILTER=<ID=OrientationBias"),
+                "annotate mode must omit ##FILTER=<ID=OrientationBias,...>, got:\n{hdr}"
+            );
+        }
+        let mut cfg_ann_single = cfg_ann.clone();
+        cfg_ann_single.sample = "FFX_IL_T_24h_1".to_string();
+        let SingleVcfEvent::Record(rec_ann_ffpe) =
+            build_single_vcf_event(&mut scratch, &ffpe_art, &reg_chr12, &cfg_ann_single, None)
+        else {
+            panic!("expected Record for FFPE artifact in annotate mode");
+        };
+        assert_eq!(rec_ann_ffpe.filter_str(), "PASS");
+        assert!(rec_ann_ffpe.as_str().contains(";OBP=0.0002;SOB=1\t"));
+        assert!(rec_ann_ffpe.as_str().ends_with(":12,4:107,0"));
+        let prec_ann = format_paired_vcf_record(&sv_ffpe_vd0, "chr12", &cfg_ann);
+        assert_eq!(prec_ann.filter_str(), "PASS");
+        assert!(prec_ann.as_str().contains(";OBP=0.0002;SOB=1\t"));
+
+        // 7. Custom thresholds `--orientation-bias=0.20:0.75:0.05` dynamic header & firing boundary:
+        let mut cfg_custom = cfg_single.clone();
+        cfg_custom.orientation_bias = Some(
+            crate::config::parse_orientation_bias_spec("0.20:0.75:0.05")
+                .expect("valid custom orientation-bias spec"),
+        );
+        let mut custom_hdr = Vec::new();
+        print_vcf_header_with_contigs(&mut custom_hdr, &cfg_custom, &contigs).unwrap();
+        let custom_hdr_s = String::from_utf8(custom_hdr).unwrap();
+        assert!(
+            custom_hdr_s.contains(r#"##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.2, SOB >= 0.75, OBP < 0.05)">"#),
+            "unexpected custom header:\n{custom_hdr_s}"
+        );
+        let mut custom_hit = ffpe_art.clone();
+        custom_hit.frequency = 0.15; // >= default 0.10 (PASS under default), < custom 0.20 (fires under custom!)
+        custom_hit.hi_freq = 0.15;
+        assert_eq!(
+            match build_single_vcf_event(&mut scratch, &custom_hit, &reg_chr12, &cfg_single, None) {
+                SingleVcfEvent::Record(r) => r.filter_str().to_string(),
+                other => panic!("unexpected {other:?}"),
+            },
+            "PASS"
+        );
+        assert_eq!(
+            match build_single_vcf_event(&mut scratch, &custom_hit, &reg_chr12, &cfg_custom, None) {
+                SingleVcfEvent::Record(r) => r.filter_str().to_string(),
+                other => panic!("unexpected {other:?}"),
+            },
+            "OrientationBias"
         );
     }
 }

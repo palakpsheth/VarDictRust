@@ -18,7 +18,8 @@ use noodles::sam::Header;
 use vardictrust_core::bam::{clear_bam_caches, SamRecord};
 use vardictrust_core::cigar::parse::CigarParser;
 use vardictrust_core::config::{
-    CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
+    CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
+    COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::postprocess::simple::simple_post_process;
 use vardictrust_core::realign::{adj_snv, adjust_mnp, realign_indels};
@@ -396,15 +397,34 @@ fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
             };
             let pos = noodles::core::Position::try_from(start_1).ok()?;
             let mq = MappingQuality::try_from(60u8).ok()?;
-            let flags = if (chunk.get(4).copied().unwrap_or(0) & 1) != 0 {
-                Flags::REVERSE_COMPLEMENTED
-            } else {
-                Flags::empty()
+            let flag_sel = chunk.get(4).copied().unwrap_or(0);
+            let flags = match flag_sel & 3 {
+                0 => Flags::empty(),
+                1 => Flags::REVERSE_COMPLEMENTED,
+                2 => {
+                    Flags::SEGMENTED
+                        | Flags::PROPERLY_SEGMENTED
+                        | Flags::MATE_REVERSE_COMPLEMENTED
+                        | Flags::FIRST_SEGMENT
+                }
+                _ => {
+                    Flags::SEGMENTED
+                        | Flags::PROPERLY_SEGMENTED
+                        | Flags::REVERSE_COMPLEMENTED
+                        | Flags::FIRST_SEGMENT
+                }
             };
-            let data_buf: DataBuf = [(Tag::EDIT_DISTANCE, BufValue::from(nm))]
-                .into_iter()
-                .collect();
-            let rec = RecordBuf::builder()
+            let mut data_fields = vec![(Tag::EDIT_DISTANCE, BufValue::from(nm))];
+            if (flag_sel & 4) != 0 {
+                data_fields.push((Tag::new(b'c', b'D'), BufValue::from(24i32)));
+                if (flag_sel & 8) != 0 {
+                    data_fields.push((Tag::new(b'a', b'D'), BufValue::from(12i32)));
+                    data_fields.push((Tag::new(b'b', b'D'), BufValue::from(12i32)));
+                }
+                data_fields.push((Tag::new(b'M', b'I'), BufValue::from(format!("{idx}/A"))));
+            }
+            let data_buf: DataBuf = data_fields.into_iter().collect();
+            let mut builder = RecordBuf::builder()
                 .set_name(format!("s{salt}_r{idx}"))
                 .set_flags(flags)
                 .set_reference_sequence_id(0)
@@ -413,8 +433,14 @@ fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
                 .set_cigar(cigar)
                 .set_sequence(seq.into())
                 .set_quality_scores(quals.into())
-                .set_data(data_buf)
-                .build();
+                .set_data(data_buf);
+            if flags.is_segmented() {
+                builder = builder
+                    .set_mate_reference_sequence_id(0)
+                    .set_mate_alignment_start(pos)
+                    .set_template_length(36);
+            }
+            let rec = builder.build();
             out.push((start_1, rec));
         }
         Some(out)
@@ -468,6 +494,8 @@ fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
         vcf_all_alleles: (ctrl_byte & 32) != 0,
         emit_intermediate: emit_inter,
         compat: base_cfg.compat,
+        preset: if is_amplicon { None } else { base_cfg.preset },
+        orientation_bias: base_cfg.orientation_bias,
         tile_size: None,
         ..Config::default()
     };
@@ -620,6 +648,18 @@ fuzz_target!(|data: &[u8]| {
     config.three_prime = (extra_param & 4) != 0;
     config.vcf_all_alleles = (extra_param & 8) != 0;
     config.pileup = (extra_param & 16) != 0;
+    config.orientation_bias = match (extra_bits >> 6) & 3 {
+        0 => None,
+        1 => Some(OrientationBiasConfig::default()),
+        _ => Some(OrientationBiasConfig::annotate()),
+    };
+    if config.compat == COMPAT_OFF && config.amplicon.is_none() {
+        config.preset = match (mode_bits >> 3) & 3 {
+            1 => Some(WorkflowPreset::Hifi),
+            2 => Some(WorkflowPreset::Ont),
+            _ => None,
+        };
+    }
     if config.pileup {
         config.apply_pileup_overrides();
     }
@@ -692,7 +732,9 @@ fuzz_target!(|data: &[u8]| {
     ];
 
     let mut pre = vardictrust_core::bam::RecordPreprocessor::new();
-    let mut parser = CigarParser::new(&reference, &region, &config, false, 0, 0, seed_max_rl);
+    let mut parser =
+        CigarParser::new_mut(&mut reference, &region, &config, false, 0, 0, seed_max_rl);
+    parser.set_chr_len(base_end);
     let mut raw_records: Vec<SamRecord> = Vec::with_capacity(10);
     for (rec_idx, chunk) in payload.chunks(24).take(8).enumerate() {
         if chunk.len() < 6 {
@@ -742,7 +784,13 @@ fuzz_target!(|data: &[u8]| {
         let aln_end = aln_start
             .saturating_add(rlen.saturating_sub(1))
             .min(i32::MAX as u32);
-        let flags = u16::from(chunk[0] & 0x1b);
+        let flags = match chunk[0] & 3 {
+            0 => u16::from(chunk[0] & 0x1b),
+            1 => 0x1 | 0x2 | 0x20 | 0x40,        // F1R2
+            2 => 0x1 | 0x2 | 0x10 | 0x40,        // F2R1
+            _ => 0x1 | 0x2 | 0x10 | 0x20 | 0x40, // RR (Unpaired)
+        };
+        let has_cons = (chunk[4] & 1) != 0;
         let rec = SamRecord {
             name: format!("r{rec_idx}").into_bytes(),
             flags,
@@ -753,7 +801,7 @@ fuzz_target!(|data: &[u8]| {
             cigar,
             sequence: seq,
             quality_scores: quals,
-            nm: Some(i32::from(chunk[2] % 12)),
+            nm: Some(i32::from(chunk[2] % 16)),
             mate_reference_name: Some("=".to_string()),
             mate_alignment_start: Some(Pos1(if (extra_bits & 128) != 0 {
                 base_start.max(10)
@@ -761,6 +809,11 @@ fuzz_target!(|data: &[u8]| {
                 u32::from(chunk[2] % 9).saturating_add(1)
             })),
             template_length: i32::from(chunk[3] as i8) * 10,
+            consensus_depth: has_cons
+                .then(|| std::num::NonZeroU32::new(u32::from(chunk[5]).saturating_add(1)))
+                .flatten(),
+            duplex_both_strands: has_cons && (chunk[4] & 2) != 0,
+            consensus_mol_id: has_cons.then(|| rec_idx as u64 + 1),
             ..SamRecord::default()
         };
         raw_records.push(rec);
@@ -826,7 +879,11 @@ fuzz_target!(|data: &[u8]| {
                 .saturating_add(k);
             let rb = ref_seq.get(r_idx).copied().unwrap_or(b'A');
             let mb = if k < 3 {
-                if rb == b'C' { b'T' } else { b'C' }
+                if rb == b'C' {
+                    b'T'
+                } else {
+                    b'C'
+                }
             } else {
                 rb
             };

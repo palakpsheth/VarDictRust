@@ -447,7 +447,7 @@ The CLI surface (`93` CLI flags across 7 functional groups) combines full VarDic
 | — | `--vcf-gt-freq` | Homozygous-alt genotype gap `<FLOAT>` in `[0, 1]` (`GT` is `1/1` if `1 - AF < <FLOAT>`, else `1/0` if `AF >= 0.5`, else `0/1` if `AF >= --vcf-af`/`-f`, else `0/0`; ports `var2vcf_valid.pl` / `var2vcf_paired.pl -F`) | `0.2` | `parity-exempt` |
 | — | `--vcf-msi` | Non-monomer microsatellite (`MSILEN > 1`) repeat threshold `<FLOAT>` for VCF `MSI<FLOAT>` filter (ports `var2vcf_valid.pl` / `var2vcf_paired.pl -I`) | `12` | `parity-exempt` |
 | — | `--vcf-cluster-dist` | Variant cluster window `<INT>` in bp for VCF `Cluster<INT>bp` filter across single-sample, amplicon, and paired somatic streams (ports `var2vcf_valid.pl` / `var2vcf_paired.pl -c`) | `0` | `parity-exempt` |
-| — | `--orientation-bias` | Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and apply `FILTER=OrientationBias` to low-AF FFPE/8-oxoG artifacts (`AF < 0.10`, `SOB >= 0.80`, `OBP < 0.01`; double-strand `fgumi`/`fgbio` duplex `aD >= 1 && bD >= 1` observations balanced under `--compat=off`) | off | `parity-exempt` |
+| — | `--orientation-bias` | Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and optionally apply `FILTER=OrientationBias` via `--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|annotate]` (`0.10:0.80:0.01` when bare; `=annotate` emits `OBP`/`SOB`/`F1R2`/`F2R1` without filtering; double-strand `fgumi`/`fgbio` duplex `aD >= 1 && bD >= 1` observations balanced under `--compat=off`) | off | `parity-exempt` |
 
 ### 3. Coordinate & BED Column Mapping
 

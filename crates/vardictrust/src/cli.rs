@@ -1177,12 +1177,16 @@ pub struct Cli {
     )]
     pub vcf_cluster_dist: Vec<vardictrust_core::config::VcfThreshold<i32>>,
 
-    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and apply FILTER=OrientationBias to low-AF FFPE/8-oxoG artifacts (AF < 0.10, SOB >= 0.80, OBP < 0.01)
+    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and optionally apply FILTER=OrientationBias [default: 0.10:0.80:0.01; =annotate disables filtering]
     #[arg(
         long = "orientation-bias",
+        value_name = "MAX_AF:MIN_SOB:MAX_OBP|annotate",
+        num_args = 0..=1,
+        default_missing_value = "0.10:0.80:0.01",
+        require_equals = true,
         help_heading = "VCF Post-Filtering (var2vcf)"
     )]
-    pub orientation_bias: bool,
+    pub orientation_bias: Vec<String>,
 
     // ── 3. Coordinate & BED Column Mapping ───────────────────────────────────
     /// BED column for chromosome (1-based).
@@ -2134,7 +2138,16 @@ impl Cli {
             compat: compat_target.profile(),
             preset: resolved_preset,
             vcf_all_alleles: self.vcf_all_alleles || base.vcf_all_alleles,
-            orientation_bias: self.orientation_bias || base.orientation_bias,
+            orientation_bias: {
+                let mut first_ob = None;
+                for raw_ob in &self.orientation_bias {
+                    let parsed = vardictrust_core::config::parse_orientation_bias_spec(raw_ob)?;
+                    if first_ob.is_none() {
+                        first_ob = Some(parsed);
+                    }
+                }
+                first_ob.or(base.orientation_bias)
+            },
         };
         cfg.apply_pileup_overrides();
         cfg.validate_vcf_thresholds()?;
@@ -4662,8 +4675,10 @@ mod tests {
             );
         }
 
-        // --orientation-bias sets cfg.orientation_bias = true (default false), and -N -orientation-bias stays a sample name
-        assert!(!vj_cli_cfg.orientation_bias);
+        // --orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]: bare sets default, =annotate disables filter,
+        // first-wins on multiple occurrences, bare --orientation-bias does NOT swallow trailing <BED>,
+        // and -N -orientation-bias stays a sample name.
+        assert!(vj_cli_cfg.orientation_bias.is_none());
         let cfg_ob = parse_cfg(&[
             "-G",
             "ref.fa",
@@ -4674,7 +4689,54 @@ mod tests {
             "--orientation-bias",
         ])
         .expect("--orientation-bias must parse cleanly");
-        assert!(cfg_ob.orientation_bias);
+        assert_eq!(
+            cfg_ob.orientation_bias,
+            Some(vardictrust_core::config::OrientationBiasConfig::default())
+        );
+
+        let cfg_ob_bed = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "--orientation-bias",
+            "targets.bed",
+        ])
+        .expect("bare --orientation-bias before positional BED must not swallow BED");
+        assert_eq!(
+            cfg_ob_bed.orientation_bias,
+            Some(vardictrust_core::config::OrientationBiasConfig::default())
+        );
+        assert_eq!(cfg_ob_bed.bed.as_deref(), Some("targets.bed"));
+
+        let cfg_ob_first_wins = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--orientation-bias=annotate",
+            "--orientation-bias=0.20:0.75:0.05",
+        ])
+        .expect("--orientation-bias first-wins must parse cleanly");
+        assert_eq!(
+            cfg_ob_first_wins.orientation_bias,
+            Some(vardictrust_core::config::OrientationBiasConfig::annotate())
+        );
+
+        assert!(parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--orientation-bias=annotate",
+            "--orientation-bias=bad",
+        ])
+        .is_err());
+
         let cfg_sample_ob = parse_cfg(&[
             "-G",
             "ref.fa",
@@ -4687,7 +4749,7 @@ mod tests {
         ])
         .expect("-N -orientation-bias must remain a sample name");
         assert_eq!(cfg_sample_ob.sample, "-orientation-bias");
-        assert!(!cfg_sample_ob.orientation_bias);
+        assert!(cfg_sample_ob.orientation_bias.is_none());
 
         // 6. --vcf-all-alleles and --all-alleles set cfg.vcf_all_alleles = true while -A stays sv_min_af
         for allele_flag in ["--vcf-all-alleles", "--all-alleles"] {

@@ -95,13 +95,13 @@ pub const MAX_TILE_SIZE: u32 = 500_000_000;
 /// whole-chromosome split runs without an arbitrary row-count cutoff.
 const SPLIT_VAR_RETENTION_WINDOW_BP: i32 = 200_000;
 
-/// Coordinate seam halo (`32,768 bp`, `M-DOCUMENTED-MAGIC`) buffered across contiguous
-/// `100 kbp` split sub-tiles of a `> 1 Mbp` parent region when `Switch 35`
+/// Coordinate seam halo (`163,840 bp` = `160 kbp`, `M-DOCUMENTED-MAGIC`) buffered across
+/// contiguous `100 kbp` split sub-tiles of a `> 1 Mbp` parent region when `Switch 35`
 /// (`canonical_vcf_complex_left_align`) or `Switch 36` (`somatic_reconcile_split_alleles`)
-/// is active so cross-seam left-aligned indels (including `20 kbp+` homopolymer/repeat rolls)
-/// and split tumor/normal alleles reconcile and deduplicate identically to an untiled
+/// is active (and across ultra-long `HiFi`/`ONT` alignments) so cross-seam left-aligned
+/// indels and split tumor/normal alleles reconcile and deduplicate identically to an untiled
 /// single-region run (`AGENTS.md §10`).
-const SPLIT_TILE_SEAM_HALO_BP: i32 = 32_768;
+const SPLIT_TILE_SEAM_HALO_BP: i32 = 163_840;
 
 /// Bounded upstream FASTA chunk size (`16,384 bp`, `M-DOCUMENTED-MAGIC`) fetched on demand
 /// by [`ensure_left_align_ref_chunks`] when a `Switch 35` (`canonical_vcf_complex_left_align`)
@@ -1170,7 +1170,7 @@ fn run_pipeline_on_records_ext(
     }
 
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
-    let mut parser = crate::cigar::parse::CigarParser::new(
+    let mut parser = crate::cigar::parse::CigarParser::new_mut(
         reference,
         pileup_region,
         config,
@@ -1179,7 +1179,11 @@ fn run_pipeline_on_records_ext(
         0,
         seed_max_read_length,
     );
+    parser.set_chr_len(
+        u32::try_from(chromosomes_lengths.get(chr).copied().unwrap_or(0)).unwrap_or(u32::MAX),
+    );
     parser.split_parent_start = parent_original_start;
+    parser.split_parent_end = parent_original_end;
     if let Some(seed_splice) = initial_splice {
         parser.splice = seed_splice;
     }
@@ -1245,40 +1249,64 @@ fn run_pipeline_on_records_ext(
             // Issue F Part C (`> 1 Mbp` tile boundary `-t` / `dedup` continuity):
             // `RecordPreprocessor.duplicates` is scoped to the current `alignment_start`
             // (`first_matching_position`). When a non-initial tile starts at `pileup_region.start > orig_start`
-            // and its first overlapping read starts at `first_pos < pileup_region.start`, an earlier read
-            // at the same `first_pos` whose alignment ended `< pileup_region.start` would have been seen
-            // by the untiled parent-region query and seeded `duplicates` at `first_pos`. Re-opening from
-            // `first_pos.max(orig_start)` visits the complete same-start group at `first_pos` (and any
-            // read ending `<= pileup_region.start` returns immediately from `parse_cigar`).
-            let mut switched_feed = false;
-            if config.dedup {
-                if let (Some(orig_start), Some(first_pos), Some(bam_path)) =
-                    (parent_original_start, r.alignment_start, bam_paths.get(idx))
-                {
-                    if pileup_region.start.0 > orig_start.0 && first_pos.0 < pileup_region.start.0 {
-                        let ext_start_1 = first_pos.0.max(orig_start.0);
-                        let ext_query_start = crate::types::Pos1(ext_start_1).to_zero_based();
-                        let mut ext_feed = crate::bam::query_region_iter(
-                            Path::new(bam_path),
-                            chr,
-                            ext_query_start,
-                            query_end,
-                            config,
-                        )?;
-                        while ext_feed.next_into(&mut r)? {
-                            if r.alignment_start.is_some_and(|p| p.0 < first_pos.0) {
-                                continue;
+            // and an overlapping read starts at `target_pos < pileup_region.start`, an earlier read
+            // at the same `target_pos` whose alignment ended `< pileup_region.start` would have been seen
+            // by the untiled parent-region query and seeded `duplicates` at `target_pos`. Re-opening from
+            // `target_pos.max(orig_start)` visits the complete same-start group at `target_pos` and breaks
+            // immediately once `alignment_start > Some(target_pos)`, so a `25 kbp` long-read halo never
+            // scans non-overlapping reads past `target_pos` on sorted BAMs.
+            let mut r_ext = crate::bam::SamRecord::new();
+            let mut hydrated_pre_pos: Option<u32> = None;
+            loop {
+                let mut handled_via_ext = false;
+                if config.dedup {
+                    if let (Some(orig_start), Some(first_pos), Some(bam_path)) =
+                        (parent_original_start, r.alignment_start, bam_paths.get(idx))
+                    {
+                        if pileup_region.start.0 > orig_start.0
+                            && first_pos.0 < pileup_region.start.0
+                        {
+                            if hydrated_pre_pos == Some(first_pos.0) {
+                                handled_via_ext = true;
+                            } else {
+                                let ext_start_1 = first_pos.0.max(orig_start.0);
+                                let ext_query_start =
+                                    crate::types::Pos1(ext_start_1).to_zero_based();
+                                let mut ext_feed = crate::bam::query_region_iter(
+                                    Path::new(bam_path),
+                                    chr,
+                                    ext_query_start,
+                                    query_end,
+                                    config,
+                                )?;
+                                while ext_feed.next_into(&mut r_ext)? {
+                                    let Some(p) = r_ext.alignment_start else {
+                                        break;
+                                    };
+                                    if p.0 < first_pos.0 {
+                                        continue;
+                                    }
+                                    if p.0 > first_pos.0 {
+                                        break;
+                                    }
+                                    handle_record(
+                                        &r_ext,
+                                        &mut preprocessor,
+                                        &mut parser,
+                                        &mut any_passed,
+                                    )?;
+                                }
+                                hydrated_pre_pos = Some(first_pos.0);
+                                handled_via_ext = true;
                             }
-                            handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
                         }
-                        switched_feed = true;
                     }
                 }
-            }
-            if !switched_feed {
-                handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
-                while feed.next_into(&mut r)? {
+                if !handled_via_ext {
                     handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
+                }
+                if !feed.next_into(&mut r)? {
+                    break;
                 }
             }
         }
@@ -1984,6 +2012,7 @@ fn replay_prescan_candidate(
     r_start_u32: u32,
     read_end: i32,
     insertion_deletion_length: u32,
+    exempt_consensus_n: bool,
     orig_cigar: &[(u32, noodles::sam::alignment::record::cigar::op::Kind)],
     sequence: &mut Vec<u8>,
     quality_scores: &mut Vec<u8>,
@@ -2022,9 +2051,10 @@ fn replay_prescan_candidate(
         cigar_str.clear();
         crate::bam::push_cigar_string(cigar_str, cigar_elements);
         let max_snap = *cur_max;
+        let eff_max_snap = config.effective_realign_window(max_snap);
         let mut seed_err: Option<VardictError> = None;
         let mut seed_lookup = |rc_seed: &[u8]| -> Option<u32> {
-            match scanner.unique_seed12_pos(rc_seed, read_start, span_end, qlen, max_snap) {
+            match scanner.unique_seed12_pos(rc_seed, read_start, span_end, qlen, eff_max_snap) {
                 Ok(pos) => pos,
                 Err(e) => {
                     if seed_err.is_none() {
@@ -2045,7 +2075,8 @@ fn replay_prescan_candidate(
             insertion_deletion_length as i32,
             max_snap,
             config,
-        );
+        )
+        .with_exempt_query_n(exempt_consensus_n);
         let mod_res = modifier.modify_cigar();
         if let Some(e) = seed_err {
             return Err(e);
@@ -2070,7 +2101,7 @@ fn replay_prescan_candidate(
     if strip_outer_hp {
         crate::cigar::parse::strip_outer_positive_hard_clips_and_pads(cigar_elements);
     }
-    if cigar_elements.len() >= 2 {
+    if !config.is_long_read_preset() && cigar_elements.len() >= 2 {
         if let (Some(&(len_first, CigarKind::SoftClip)), Some(&(len_last, CigarKind::SoftClip))) =
             (cigar_elements.first(), cigar_elements.last())
         {
@@ -2197,12 +2228,26 @@ fn stream_band_sequential(
         if !overlaps_reg {
             continue;
         }
+        let exempt_consensus_n =
+            config.compat.consensus_bam_compat && !config.include_n && r.consensus_depth.is_some();
         let insertion_deletion_length =
             crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
         if let Some(nm_val) = r.nm {
-            let total_mismatches =
+            let mut total_mismatches =
                 nm_val.saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX));
-            if total_mismatches > i32::try_from(config.max_mismatches).unwrap_or(i32::MAX) {
+            if exempt_consensus_n && total_mismatches > 0 {
+                total_mismatches = total_mismatches
+                    .saturating_sub(crate::cigar::parse::count_aligned_query_ns(
+                        &r.cigar,
+                        &r.sequence,
+                        total_mismatches,
+                    ))
+                    .max(0);
+            }
+            let eff_max_mm = config.effective_max_mismatches(
+                u32::try_from(read_end.saturating_sub(read_start).max(0)).unwrap_or(0),
+            );
+            if total_mismatches > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
                 same_start_ends.push(read_end);
                 continue;
             }
@@ -2216,6 +2261,7 @@ fn stream_band_sequential(
             r_start_u32,
             read_end,
             insertion_deletion_length,
+            exempt_consensus_n,
             &r.cigar,
             &mut r.sequence,
             &mut r.quality_scores,
@@ -2245,6 +2291,7 @@ struct BandCandidate {
     read_start: u32,
     read_end: i32,
     insertion_deletion_length: u32,
+    exempt_consensus_n: bool,
     cigar: Vec<(u32, noodles::sam::alignment::record::cigar::op::Kind)>,
     sequence: Vec<u8>,
     quality_scores: Vec<u8>,
@@ -2457,12 +2504,26 @@ fn scan_band_candidates(
             continue;
         }
 
+        let exempt_consensus_n =
+            config.compat.consensus_bam_compat && !config.include_n && r.consensus_depth.is_some();
         let insertion_deletion_length =
             crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
         if let Some(nm_val) = r.nm {
-            let total_mismatches =
+            let mut total_mismatches =
                 nm_val.saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX));
-            if total_mismatches > i32::try_from(config.max_mismatches).unwrap_or(i32::MAX) {
+            if exempt_consensus_n && total_mismatches > 0 {
+                total_mismatches = total_mismatches
+                    .saturating_sub(crate::cigar::parse::count_aligned_query_ns(
+                        &r.cigar,
+                        &r.sequence,
+                        total_mismatches,
+                    ))
+                    .max(0);
+            }
+            let eff_max_mm = config.effective_max_mismatches(
+                u32::try_from(read_end.saturating_sub(read_start).max(0)).unwrap_or(0),
+            );
+            if total_mismatches > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
                 if !push_same_start_end(&mut cur_same_start_ends, read_end, candidate_bytes) {
                     return Ok(BandScan::FallbackSequential);
                 }
@@ -2546,6 +2607,7 @@ fn scan_band_candidates(
             read_start: r_start_u32,
             read_end,
             insertion_deletion_length,
+            exempt_consensus_n,
             cigar: r.cigar.clone(),
             sequence: if config.realign == 1 {
                 std::mem::take(&mut r.sequence)
@@ -2855,6 +2917,7 @@ fn scan_multi_regions_max_read_lengths(
                                     cand.read_start,
                                     cand.read_end,
                                     cand.insertion_deletion_length,
+                                    cand.exempt_consensus_n,
                                     &cand.cigar,
                                     &mut cand.sequence,
                                     &mut cand.quality_scores,
@@ -3042,12 +3105,27 @@ fn scan_multi_tile_max_read_lengths(
                 continue;
             }
 
+            let exempt_consensus_n = config.compat.consensus_bam_compat
+                && !config.include_n
+                && r.consensus_depth.is_some();
             let insertion_deletion_length =
                 crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
             if let Some(nm_val) = r.nm {
-                let total_mismatches = nm_val
+                let mut total_mismatches = nm_val
                     .saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX));
-                if total_mismatches > i32::try_from(config.max_mismatches).unwrap_or(i32::MAX) {
+                if exempt_consensus_n && total_mismatches > 0 {
+                    total_mismatches = total_mismatches
+                        .saturating_sub(crate::cigar::parse::count_aligned_query_ns(
+                            &r.cigar,
+                            &r.sequence,
+                            total_mismatches,
+                        ))
+                        .max(0);
+                }
+                let eff_max_mm = config.effective_max_mismatches(
+                    u32::try_from(read_end.saturating_sub(read_start).max(0)).unwrap_or(0),
+                );
+                if total_mismatches > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
                     same_start_ends.push(read_end);
                     continue;
                 }
@@ -3062,6 +3140,7 @@ fn scan_multi_tile_max_read_lengths(
                 r_start_u32,
                 read_end,
                 insertion_deletion_length,
+                exempt_consensus_n,
                 &r.cigar,
                 &mut r.sequence,
                 &mut r.quality_scores,
@@ -5446,7 +5525,7 @@ fn resolve_effective_config(
 
     if effective.amplicon_single_primer && effective.amplicon.is_none() {
         let msg = if effective.preset.is_some() && !has_region {
-            "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna requires explicit -a (or use --preset amplicon)"
+            "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna|hifi|ont requires explicit -a (or use --preset amplicon)"
         } else {
             "--amplicon-single-primer (-sp) requires amplicon mode (-a or an 8-column amplicon BED)"
         };
@@ -6583,7 +6662,7 @@ fn prepare_tiles_and_prescan(
     let flat_regions: Vec<crate::regions::Region> = regions.into_iter().flatten().collect();
     validate_total_tiles_ceiling(&flat_regions, config.tile_size)?;
     let tile_size = config.tile_size.unwrap_or(DEFAULT_TILE_SIZE);
-    let halo = 500;
+    let halo = config.tile_halo_bp();
     let reg_tiles_list: Vec<Vec<crate::regions::Tile>> = flat_regions
         .iter()
         .map(|reg| crate::regions::tile(reg, effective_tile_size(reg, config.tile_size), halo))
@@ -15535,6 +15614,7 @@ mod tests {
             120,
             255,
             0,
+            false,
             &orig_cigar,
             &mut replay_seq,
             &mut replay_qual,
@@ -16424,6 +16504,7 @@ mod tests {
                 50,
                 200,
                 0,
+                false,
                 &hp_soft_cigar,
                 &mut seq,
                 &mut qual,
@@ -16465,6 +16546,7 @@ mod tests {
             50,
             190,
             0,
+            false,
             &zero_h_cigar,
             &mut z_seq,
             &mut z_qual,
@@ -16496,6 +16578,7 @@ mod tests {
             50,
             190,
             0,
+            false,
             &pos_hp_cigar,
             &mut p_seq,
             &mut p_qual,

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use libfuzzer_sys::fuzz_target;
 use vardictrust_core::config::{
-    AmpliconConcordance, CompatProfile, Config, VcfThreshold, COMPAT_OFF, COMPAT_SWITCH_COUNT,
-    COMPAT_VARDICTJAVA_1_8_3,
+    AmpliconConcordance, CompatProfile, Config, OrientationBiasConfig, VcfThreshold, COMPAT_OFF,
+    COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::output::table::{
     amplicon_row_into_compat, simple_row_into_compat, somatic_row_into_compat,
@@ -559,6 +559,21 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         }
     }
 
+    // Orientation-bias invariants (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`):
+    if let Some(ob) = config.orientation_bias {
+        assert!(
+            info_after_sample.contains(";OBP=") && info_after_sample.contains(";SOB="),
+            "{kind} missing INFO/OBP or SOB when orientation_bias is enabled: {info:?}"
+        );
+        if !ob.filter_enabled {
+            let filter_col = cols.get(6).copied().unwrap_or("");
+            assert!(
+                !filter_col.split(';').any(|f| f == "OrientationBias"),
+                "{kind} stamped FILTER=OrientationBias in annotate-only mode: {line:?}"
+            );
+        }
+    }
+
     if !config.compat.sanitize_sample_info {
         return;
     }
@@ -602,6 +617,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         "{kind} INFO key immediately after SAMPLE= must be TYPE=: {info:?}"
     );
 
+    let ob_extra = usize::from(config.orientation_bias.is_some()) * 2;
     let expected_keys = if expected_cols == 10 {
         let emit_end = if config.compat.omit_nonsv_vcf_end {
             is_symbolic_sv_alt(alt) && !config.vcf_no_end_explicit
@@ -615,7 +631,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             let amp_sv_extra =
                 usize::from(config.compat.canonical_sv_vcf_anchoring && is_symbolic_sv_alt(alt))
                     * 2;
-            base_end + 4 + amp_sv_extra
+            base_end + 4 + amp_sv_extra + ob_extra
         } else {
             let has_crispr = usize::from(matches!(config.crispr_cutting_site, Some(n) if n != 0));
             let sv_extra = if alt != "." && alt.contains('<') {
@@ -623,7 +639,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             } else {
                 0
             };
-            base_end + 3 + has_crispr + sv_extra
+            base_end + 3 + has_crispr + sv_extra + ob_extra
         }
     } else {
         let amp_extra = if entries.iter().any(|kv| kv.starts_with("GDAMP=")) {
@@ -640,7 +656,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             config.vcf_paired_strict
                 && matches!(entries.last().copied(), Some("P0.01Likely" | "InDelLikely")),
         );
-        13 + amp_extra + sv_extra + flag_extra
+        13 + amp_extra + sv_extra + flag_extra + ob_extra
     };
     assert_eq!(
         entries.len(),
@@ -656,6 +672,7 @@ fn assert_vcf_header(
     expected_chrom_cols: usize,
     compat_non_default: bool,
     preset: Option<vardictrust_core::config::WorkflowPreset>,
+    orientation_bias: Option<OrientationBiasConfig>,
 ) {
     let hdr_str = std::str::from_utf8(hdr_bytes).expect("VCF header must be valid UTF-8");
     assert!(
@@ -731,6 +748,15 @@ fn assert_vcf_header(
             "{kind} must not emit ##VarDictRustPreset= under COMPAT_VARDICTJAVA_1_8_3"
         );
     }
+    let has_ob_info = lines.iter().any(|l| l.starts_with("##INFO=<ID=OBP,"));
+    let has_ob_filter = lines
+        .iter()
+        .any(|l| l.starts_with("##FILTER=<ID=OrientationBias,"));
+    assert_eq!(has_ob_info, orientation_bias.is_some());
+    assert_eq!(
+        has_ob_filter,
+        orientation_bias.is_some_and(|ob| ob.filter_enabled)
+    );
 }
 
 fn synth_variant(
@@ -878,6 +904,10 @@ fn synth_variant(
     v.crispr = cur.i32();
     v.null_record = (cur.u8() & 7) == 0;
     v.debug = cur.utf8_capped(24, false);
+    v.f1r2 = i32::from(cur.u16() % count_mod);
+    v.f2r1 = i32::from(cur.u16() % count_mod);
+    v.ref_f1r2 = i32::from(cur.u16() % count_mod);
+    v.ref_f2r1 = i32::from(cur.u16() % count_mod);
 
     // Mirror upstream `ToVarsBuilder` / `Variant::normalize_postprocess` invariants on direct
     // VCF formatter inputs when the corresponding switches are active (while Part 6 below
@@ -928,15 +958,28 @@ fuzz_target!(|data: &[u8]| {
     };
     let fuzz_preset = if fuzz_compat != COMPAT_VARDICTJAVA_1_8_3 {
         use vardictrust_core::config::WorkflowPreset;
-        match cur.u8() % 5 {
+        match cur.u8() % 7 {
             0 => None,
             1 => Some(WorkflowPreset::Wgs),
             2 => Some(WorkflowPreset::Wes),
             3 => Some(WorkflowPreset::Amplicon),
-            _ => Some(WorkflowPreset::Ctdna),
+            4 => Some(WorkflowPreset::Ctdna),
+            5 => Some(WorkflowPreset::Hifi),
+            _ => Some(WorkflowPreset::Ont),
         }
     } else {
         None
+    };
+    let fuzz_orientation_bias = match cur.u8() % 4 {
+        0 => None,
+        1 => Some(OrientationBiasConfig::default()),
+        2 => Some(OrientationBiasConfig::annotate()),
+        _ => Some(OrientationBiasConfig {
+            max_af: cur.metric_f64(1.0).clamp(0.0, 1.0),
+            min_sob: cur.metric_f64(1.0).clamp(0.0, 1.0),
+            max_obp: cur.metric_f64(1.0).clamp(0.0, 1.0),
+            filter_enabled: cur.bool(),
+        }),
     };
 
     let config = Config {
@@ -1002,6 +1045,7 @@ fuzz_target!(|data: &[u8]| {
         compat: fuzz_compat,
         preset: fuzz_preset,
         vcf_all_alleles: cur.bool(),
+        orientation_bias: fuzz_orientation_bias,
         ..Default::default()
     };
 
@@ -1401,6 +1445,7 @@ fuzz_target!(|data: &[u8]| {
             10,
             compat_non_default,
             hdr_cfg.preset,
+            hdr_cfg.orientation_bias,
         );
     }
     hdr_buf.clear();
@@ -1417,6 +1462,7 @@ fuzz_target!(|data: &[u8]| {
             11,
             compat_non_default,
             hdr_cfg.preset,
+            hdr_cfg.orientation_bias,
         );
     }
 
@@ -1490,6 +1536,9 @@ fuzz_target!(|data: &[u8]| {
             ref_var.pmean = f64::from(ref_var.cnt.max(1) * 15);
             ref_var.qmean = f64::from(ref_var.cnt.max(1) * 35);
             ref_var.mqmean = f64::from(ref_var.cnt.max(1) * 60);
+            ref_var.f1r2 = u32::from(cur.u8() % 16);
+            ref_var.f2r1 = u32::from(cur.u8() % 16);
+            ref_var.duplex_cnt = u32::from(cur.u8() % 8);
             vmap.map.insert(ref_ch.to_string(), ref_var);
 
             let mut alt_var = vardictrust_core::variations::Variation::new();
@@ -1500,6 +1549,9 @@ fuzz_target!(|data: &[u8]| {
             alt_var.rev = arev;
             alt_var.hicnt = alt_var.cnt;
             alt_var.extracnt = i32::from(cur.u8() % (alt_var.cnt as u8).max(1));
+            alt_var.f1r2 = u32::from(cur.u8() % 20);
+            alt_var.f2r1 = u32::from(cur.u8() % 20);
+            alt_var.duplex_cnt = u32::from(cur.u8() % 8);
             if (cur.u8() & 7) == 0 {
                 alt_var.pmean = -5.0;
                 alt_var.qmean = -10.0;

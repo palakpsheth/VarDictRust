@@ -10270,6 +10270,174 @@ fn workflow_presets_cli_end_to_end() {
     let ffpe_ob_vcf = String::from_utf8_lossy(&out_ffpe_ob.stdout);
     assert!(ffpe_ob_vcf.contains("##VarDictRustCompat=off\n##VarDictRustPreset=wes\n"));
 
+    // 3b. Full 126-read SEQC2 FFX_IL_T_24h_1 FFPE deamination artifact locus (chr12:6983641 G>A,
+    //     local pos 292 in chr12:6983350-6983820): verify bare `--orientation-bias`,
+    //     custom `--orientation-bias=0.20:0.75:0.05`, `--orientation-bias=annotate`,
+    //     first-wins `--orientation-bias=annotate --orientation-bias=0.20:0.75:0.05`,
+    //     and invalid `--orientation-bias=bad` / `--orientation-bias=1.5:0.8:0.01`.
+    {
+        use std::io::Read as _;
+        let gz_bytes = include_bytes!("../../vardictrust-core/tests/common/v120_real_loci.tsv.gz");
+        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut raw_tsv = String::new();
+        decoder.read_to_string(&mut raw_tsv).unwrap();
+
+        let mut ffpe_ref_seq = String::new();
+        let mut ffpe_start1 = 0usize;
+        let mut ffpe_sam_lines: Vec<&str> = Vec::new();
+        for line in raw_tsv.lines() {
+            if let Some(rest) = line.strip_prefix("REF\tseqc2_ffpe_6983641\t") {
+                let parts: Vec<&str> = rest.split('\t').collect();
+                ffpe_start1 = parts[1].parse().unwrap();
+                ffpe_ref_seq = parts[3].to_string();
+            } else if let Some(sam) = line.strip_prefix("SAM\tseqc2_ffpe_6983641\t") {
+                ffpe_sam_lines.push(sam);
+            }
+        }
+        assert_eq!(ffpe_sam_lines.len(), 126);
+        let ffpe_full_fa = dir.path().join("seqc2_ffpe_full.fa");
+        write_local_fasta(&ffpe_full_fa, "chr12", &ffpe_ref_seq);
+
+        let offset = ffpe_start1 - 1;
+        let ref_len = ffpe_ref_seq.len();
+        let mut sam_doc = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr12\tLN:{ref_len}\n@RG\tID:FFX_IL_T_24h_1\tSM:FFX_IL_T_24h_1\n"
+        );
+        let mut shifted: Vec<(usize, String)> = ffpe_sam_lines
+            .iter()
+            .map(|&l| {
+                let mut cols: Vec<String> = l.split('\t').map(str::to_string).collect();
+                let pos_l = cols[3].parse::<usize>().unwrap() - offset;
+                cols[3] = pos_l.to_string();
+                let pnext_g: usize = cols[7].parse().unwrap_or(0);
+                if pnext_g > 0 {
+                    cols[7] = pnext_g.saturating_sub(offset).clamp(1, ref_len).to_string();
+                }
+                (pos_l, cols.join("\t"))
+            })
+            .collect();
+        shifted.sort_by_key(|(p, _)| *p);
+        for (_, r) in &shifted {
+            sam_doc.push_str(r);
+            sam_doc.push('\n');
+        }
+        let mut sam_rdr = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_doc.into_bytes()));
+        let sam_hdr = sam_rdr.read_header().unwrap();
+        let full_recs: Vec<RecordBuf> = sam_rdr.record_bufs(&sam_hdr).map(|r| r.unwrap()).collect();
+        let ffpe_full_bam = dir.path().join("seqc2_ffpe_full.bam");
+        write_indexed_bam(&ffpe_full_bam, "chr12", ref_len, &full_recs).unwrap();
+        let ffpe_full_bed = dir.path().join("seqc2_ffpe_full.bed");
+        std::fs::write(&ffpe_full_bed, "chr12\t200\t360\tSEQC2_FFPE\n").unwrap();
+
+        let run_ffpe_cli = |ob_flags: &[&str]| -> String {
+            let out = base_cmd()
+                .arg("-G")
+                .arg(&ffpe_full_fa)
+                .arg("-b")
+                .arg(&ffpe_full_bam)
+                .args([
+                    "--preset",
+                    "wes",
+                    "--vcf-min-vd",
+                    "2",
+                    "-f",
+                    "0.01",
+                    "--threads=1",
+                ])
+                .args(ob_flags)
+                .arg(&ffpe_full_bed)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "FFPE CLI {ob_flags:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // (i) Bare `--orientation-bias` (must NOT swallow trailing `ffpe_full_bed`!):
+        let vcf_bare = run_ffpe_cli(&["--orientation-bias"]);
+        assert!(vcf_bare.contains(
+            r#"##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.10, SOB >= 0.80, OBP < 0.01)">"#
+        ));
+        let row_bare = vcf_bare
+            .lines()
+            .find(|l| l.starts_with("chr12\t292\t.\tG\tA\t"))
+            .unwrap_or_else(|| {
+                panic!("missing chr12:292 G>A in bare --orientation-bias:\n{vcf_bare}")
+            });
+        assert!(
+            row_bare.split('\t').nth(6).unwrap_or("").contains("OrientationBias"),
+            "bare --orientation-bias must stamp OrientationBias on SEQC2 FFPE artifact, got: {row_bare}"
+        );
+        assert!(row_bare.contains(";OBP="));
+        assert!(row_bare.contains(";SOB="));
+        assert!(row_bare.contains("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1\t"));
+
+        // (ii) Custom `--orientation-bias=0.20:0.75:0.05`:
+        let vcf_custom = run_ffpe_cli(&["--orientation-bias=0.20:0.75:0.05"]);
+        assert!(vcf_custom.contains(
+            r#"##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.2, SOB >= 0.75, OBP < 0.05)">"#
+        ));
+        let row_custom = vcf_custom
+            .lines()
+            .find(|l| l.starts_with("chr12\t292\t.\tG\tA\t"))
+            .unwrap();
+        assert!(row_custom
+            .split('\t')
+            .nth(6)
+            .unwrap_or("")
+            .contains("OrientationBias"));
+
+        // (iii) `--orientation-bias=annotate`: omits ##FILTER=<ID=OrientationBias,...> and never stamps OrientationBias!
+        let vcf_ann = run_ffpe_cli(&["--orientation-bias=annotate"]);
+        assert!(!vcf_ann.contains("##FILTER=<ID=OrientationBias"));
+        assert!(vcf_ann.contains("##INFO=<ID=OBP,"));
+        assert!(vcf_ann.contains("##FORMAT=<ID=F1R2,"));
+        let row_ann = vcf_ann
+            .lines()
+            .find(|l| l.starts_with("chr12\t292\t.\tG\tA\t"))
+            .unwrap();
+        assert_eq!(row_ann.split('\t').nth(6), Some("PASS"));
+        assert!(row_ann.contains(";OBP="));
+
+        // (iv) First-wins `--orientation-bias=annotate --orientation-bias=0.20:0.75:0.05`:
+        let vcf_first = run_ffpe_cli(&[
+            "--orientation-bias=annotate",
+            "--orientation-bias=0.20:0.75:0.05",
+        ]);
+        assert!(!vcf_first.contains("##FILTER=<ID=OrientationBias"));
+        let row_first = vcf_first
+            .lines()
+            .find(|l| l.starts_with("chr12\t292\t.\tG\tA\t"))
+            .unwrap();
+        assert_eq!(row_first.split('\t').nth(6), Some("PASS"));
+
+        // (v) Invalid `--orientation-bias=bad` and `--orientation-bias=1.5:0.8:0.01`:
+        for bad_ob in ["--orientation-bias=bad", "--orientation-bias=1.5:0.8:0.01"] {
+            let bad_res = base_cmd()
+                .arg("-G")
+                .arg(&ffpe_full_fa)
+                .arg("-b")
+                .arg(&ffpe_full_bam)
+                .args(["--preset", "wes", bad_ob])
+                .arg(&ffpe_full_bed)
+                .output()
+                .unwrap();
+            assert!(
+                !bad_res.status.success() && bad_res.status.code() != Some(101),
+                "expected clean error on {bad_ob}, got status={:?}",
+                bad_res.status
+            );
+            let bad_err = String::from_utf8_lossy(&bad_res.stderr);
+            assert!(
+                bad_err.contains("Invalid --orientation-bias"),
+                "expected actionable error for {bad_ob}, got: {bad_err}"
+            );
+        }
+    }
+
     // 4. Positive long-read presets (`--preset hifi` & `--preset ont`) on verbatim GIAB HG002 HiFi & HG008-T ONT reads
     let hifi_fa = dir.path().join("hg002_hifi.fa");
     let hifi_ref = "AGAATTCCGTGTTCTTCCTTCTTCCCAACTTGGCACCATAATACGCACGCTCCTCCTCCCCACCAAATTCATGCCTTTTATCAATCTCATTGGCATAATTACAAGGAGAAAATTTCATTTTAATTGTATTCATTTTATTTTAGAAAGGAGACTGAAACTCTGGAGGATTTATAAAAAATATTTACAAAGCTATGAAGTAT";

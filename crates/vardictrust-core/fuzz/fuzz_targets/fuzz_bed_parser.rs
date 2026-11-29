@@ -6,8 +6,9 @@ use std::io::Cursor;
 use libfuzzer_sys::fuzz_target;
 use vardictrust_core::config::{
     java_integer_decode, parse_compat_target, parse_java_number_f64, parse_java_number_i32,
-    parse_workflow_preset, validate_sample_regexp, CompatProfile, Config, VcfThreshold,
-    WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
+    parse_orientation_bias_spec, parse_workflow_preset, validate_sample_regexp, CompatProfile,
+    Config, OrientationBiasConfig, VcfThreshold, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
+    COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::regions::{
     parse_bed_from_reader, parse_region_flag, resolve_preset_col_gene,
@@ -139,7 +140,28 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
             assert!(q_thr.value >= 0.0 && q_thr.value <= cur_qmean);
         }
     }
+    preset_cfg.orientation_bias = match data.get(3).copied().unwrap_or(0) % 4 {
+        0 => None,
+        1 => Some(OrientationBiasConfig::default()),
+        2 => Some(OrientationBiasConfig::annotate()),
+        _ => Some(OrientationBiasConfig {
+            max_af: f64::from(data.get(4).copied().unwrap_or(10) % 101) / 100.0,
+            min_sob: f64::from(data.get(5).copied().unwrap_or(80) % 101) / 100.0,
+            max_obp: f64::from(data.get(6).copied().unwrap_or(1) % 101) / 100.0,
+            filter_enabled: (data.get(7).copied().unwrap_or(1) & 1) != 0,
+        }),
+    };
     assert!(preset_cfg.validate_vcf_thresholds().is_ok());
+
+    // Also exercise out-of-range / NaN `OrientationBiasConfig` rejection in `validate_vcf_thresholds`.
+    let mut bad_ob_cfg = preset_cfg.clone();
+    bad_ob_cfg.orientation_bias = Some(OrientationBiasConfig {
+        max_af: if (data[0] & 1) == 0 { 1.5 } else { f64::NAN },
+        min_sob: 0.80,
+        max_obp: 0.01,
+        filter_enabled: true,
+    });
+    assert!(bad_ob_cfg.validate_vcf_thresholds().is_err());
 
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -159,6 +181,15 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
             }
         }
         assert_eq!(
+            parse_orientation_bias_spec("0.10:0.80:0.01").ok(),
+            Some(OrientationBiasConfig::default())
+        );
+        assert_eq!(
+            parse_orientation_bias_spec("ANNOTATE").ok(),
+            Some(OrientationBiasConfig::annotate())
+        );
+        assert!(parse_orientation_bias_spec("bad_spec").is_err());
+        assert_eq!(
             parse_compat_target("vardictjava").ok(),
             Some(COMPAT_VARDICTJAVA_1_8_3.target)
         );
@@ -169,6 +200,7 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
         let first_line = tok.lines().next().unwrap_or(tok);
         let _ = parse_compat_target(first_line);
         let _ = parse_workflow_preset(first_line);
+        let _ = parse_orientation_bias_spec(first_line);
         let _ = java_integer_decode(first_line);
         let _ = parse_java_number_f64(first_line);
         let _ = parse_java_number_i32(first_line);

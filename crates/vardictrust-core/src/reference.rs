@@ -1435,6 +1435,13 @@ impl Reference {
     /// `LoadedRegion` matching `chr`.
     #[inline]
     pub fn primary_region_slice(&self, chr: &str) -> Option<(&[u8], u32)> {
+        let (idx, start, max_len) = self.primary_region_index_and_bounds(chr)?;
+        Some((self.slice_for_idx(idx, chr, max_len), start))
+    }
+
+    /// Returns `(region_idx, sequence_start, exposed_len)` for the first `LoadedRegion` on `chr`.
+    #[inline]
+    pub(crate) fn primary_region_index_and_bounds(&self, chr: &str) -> Option<(usize, u32, u32)> {
         let (idx, lr) = self
             .loaded_regions
             .iter()
@@ -1447,7 +1454,36 @@ impl Reference {
         let max_len = (lr.sequence_end.saturating_sub(lr.sequence_start) as usize)
             .saturating_add(1)
             .min(slice.len());
-        Some((slice.get(..max_len)?, lr.sequence_start))
+        Some((
+            idx,
+            lr.sequence_start,
+            u32::try_from(max_len).unwrap_or(u32::MAX),
+        ))
+    }
+
+    /// Returns the stored slice for `idx` on `chr` bounded to `max_len` bytes.
+    #[inline]
+    pub(crate) fn slice_for_idx(&self, idx: usize, chr: &str, max_len: u32) -> &[u8] {
+        self.seq_for_idx(idx, chr)
+            .and_then(|s| s.get(..(max_len as usize).min(s.len())))
+            .unwrap_or(&[])
+    }
+
+    /// Returns the 1-based inclusive `(start, end)` exposed base intervals across all
+    /// `LoadedRegion`s on `chr` (excluding any unexposed `SEED_1` lookahead tail).
+    pub fn exposed_region_spans(&self, chr: &str) -> Vec<(u32, u32)> {
+        self.loaded_regions
+            .iter()
+            .enumerate()
+            .filter(|(_, lr)| lr.chr == chr)
+            .filter_map(|(idx, lr)| {
+                let stored_len =
+                    u32::try_from(self.seq_for_idx(idx, chr).map_or(0, <[u8]>::len)).ok()?;
+                stored_len
+                    .checked_sub(1)
+                    .map(|last| (lr.sequence_start, lr.sequence_start.saturating_add(last)))
+            })
+            .collect()
     }
 
     /// Safely gets the base at a 1-based chromosome position.
@@ -1537,6 +1573,109 @@ impl Reference {
             .or(overlap_match)
             .or(first_match)
             .unwrap_or((&[], 1))
+    }
+
+    /// Returns a contiguous `(slice, ref_start)` covering `[ext_start..=ext_end]` without copying
+    /// whenever a single `LoadedRegion` covers the clamped span, or stitches across adjacent
+    /// non-overlapping `LoadedRegion`s into `scratch` when a long read straddles an overhang seam.
+    pub(crate) fn contiguous_or_stitched_slice<'a>(
+        &'a self,
+        chr: &str,
+        read_start: i32,
+        read_end: i32,
+        ext_start: i32,
+        ext_end: i32,
+        scratch: &'a mut Vec<u8>,
+    ) -> (&'a [u8], i32) {
+        if self.loaded_regions.len() <= 1 {
+            return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
+        }
+        let mut env: Option<(u32, u32)> = None;
+        for (idx, lr) in self.loaded_regions.iter().enumerate() {
+            if lr.chr != chr {
+                continue;
+            }
+            let Some(seq) = self.seq_for_idx(idx, chr) else {
+                continue;
+            };
+            let Some(last_off) = seq.len().checked_sub(1).and_then(|d| u32::try_from(d).ok())
+            else {
+                continue;
+            };
+            let s = lr.sequence_start;
+            let e = s.saturating_add(last_off);
+            if ext_start >= (s as i32) && ext_end <= (e as i32) {
+                return (seq, s as i32);
+            }
+            env = Some(match env {
+                Some((lo, hi)) => (lo.min(s), hi.max(e)),
+                None => (s, e),
+            });
+        }
+        let Some((env_lo, env_hi)) = env else {
+            return (&[], 1);
+        };
+        let req_lo = u32::try_from(ext_start.min(read_start).max(1))
+            .unwrap_or(1)
+            .max(env_lo);
+        let req_hi = u32::try_from(ext_end.max(read_end).max(1))
+            .unwrap_or(1)
+            .min(env_hi);
+        if req_lo > req_hi {
+            return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
+        }
+        for (idx, lr) in self.loaded_regions.iter().enumerate() {
+            if lr.chr != chr {
+                continue;
+            }
+            let Some(seq) = self.seq_for_idx(idx, chr) else {
+                continue;
+            };
+            let Some(last_off) = seq.len().checked_sub(1).and_then(|d| u32::try_from(d).ok())
+            else {
+                continue;
+            };
+            let s = lr.sequence_start;
+            let e = s.saturating_add(last_off);
+            if req_lo >= s && req_hi <= e {
+                return (seq, s as i32);
+            }
+        }
+        const MAX_SEAM_STITCH_BP: usize = 16 * 1024 * 1024;
+        let stitch_len = (req_hi.saturating_sub(req_lo) as usize).saturating_add(1);
+        if stitch_len > MAX_SEAM_STITCH_BP {
+            return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
+        }
+        scratch.clear();
+        scratch.resize(stitch_len, b'N');
+        for (idx, lr) in self.loaded_regions.iter().enumerate() {
+            if lr.chr != chr {
+                continue;
+            }
+            let Some(seq) = self.seq_for_idx(idx, chr) else {
+                continue;
+            };
+            let Some(last_off) = seq.len().checked_sub(1).and_then(|d| u32::try_from(d).ok())
+            else {
+                continue;
+            };
+            let s = lr.sequence_start;
+            let e = s.saturating_add(last_off);
+            let ov_lo = req_lo.max(s);
+            let ov_hi = req_hi.min(e);
+            if ov_lo <= ov_hi {
+                let src_start = (ov_lo - s) as usize;
+                let dst_start = (ov_lo - req_lo) as usize;
+                let copy_len = (ov_hi - ov_lo) as usize + 1;
+                if let (Some(src), Some(dst)) = (
+                    seq.get(src_start..src_start.saturating_add(copy_len)),
+                    scratch.get_mut(dst_start..dst_start.saturating_add(copy_len)),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        (scratch.as_slice(), req_lo as i32)
     }
 
     /// Returns the `(min(sequence_start), max(sequence_end))` 1-based inclusive envelope
@@ -1685,6 +1824,185 @@ pub fn get_reference_with_chr_len(
         .push(RegionSpanSlot::Shared(shared_bases, site_end));
 
     Ok(())
+}
+
+/// Minimum quantized non-overlapping FASTA fetch quantum (`64 KiB` = `65,536 bp`) for
+/// long-read / `ONT-UL` alignment overhangs extending beyond a tile's preloaded window.
+pub const OVERHANG_QUANTUM_BP: u32 = 65_536;
+
+/// Resolves the 1-based contig length for `chr` from the cached `.fai` index of
+/// `config.reference` first (falling back to `fallback_chr_len` only when `.fai` is absent).
+pub(crate) fn resolve_contig_len(chr: &str, fallback_chr_len: u32, config: &Config) -> u32 {
+    if !config.reference.is_empty() {
+        let fasta_path = Path::new(&config.reference);
+        let cached_hit = FASTA_READER_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            cache
+                .get(fasta_path)
+                .and_then(|c| c.meta.fai_lengths.get(chr.as_bytes()).copied())
+        });
+        if let Some(len) = cached_hit {
+            return u32::try_from(len).unwrap_or(u32::MAX);
+        }
+        if let Some(len) = load_or_cache_shared_fasta_meta(fasta_path)
+            .ok()
+            .and_then(|(_, _, meta)| meta.fai_lengths.get(chr.as_bytes()).copied())
+        {
+            return u32::try_from(len).unwrap_or(u32::MAX);
+        }
+    }
+    fallback_chr_len
+}
+
+/// Ensures `[need_start..=need_end]` (clamped to `[1, contig_len]`) is covered by exposed
+/// `LoadedRegion` spans on `chr` by subtracting already-loaded intervals and fetching ONLY
+/// uncovered overhang intervals in **quantized non-overlapping `>= 64 KiB` (`65_536 bp`) chunks**
+/// (with trailing `SEED_1 = 17` k-mer lookahead clamped to `contig_len`).
+///
+/// Returns `Ok(true)` iff one or more new overhang chunks were appended to `reference`.
+pub fn ensure_overhang_reference_loaded(
+    chr: &str,
+    need_start: u32,
+    need_end: u32,
+    fallback_chr_len: u32,
+    config: &Config,
+    reference: &mut Reference,
+) -> Result<bool, VardictError> {
+    if config.reference.is_empty() || need_end == 0 {
+        return Ok(false);
+    }
+    let contig_len = resolve_contig_len(chr, fallback_chr_len, config);
+    if contig_len == 0 {
+        return Ok(false);
+    }
+    let req_lo = need_start.max(1).min(contig_len);
+    let req_hi = need_end.max(req_lo).min(contig_len);
+
+    let mut exposed = reference.exposed_region_spans(chr);
+    exposed.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(exposed.len());
+    for (s, e) in exposed {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    if merged.iter().any(|&(s, e)| req_lo >= s && req_hi <= e) {
+        return Ok(false);
+    }
+
+    // Enumerate maximal unloaded gaps `[bound_lo, bound_hi]` in `[1, contig_len]`
+    // and intersect each with `[req_lo, req_hi]`.
+    let mut gaps: Vec<(u32, u32)> = Vec::with_capacity(merged.len().saturating_add(1));
+    if merged.is_empty() {
+        gaps.push((1, contig_len));
+    } else {
+        if let Some(&(first_s, _)) = merged.first() {
+            if first_s > 1 {
+                gaps.push((1, first_s - 1));
+            }
+        }
+        for pair in merged.windows(2) {
+            if let [(_, prev_e), (next_s, _)] = *pair {
+                if prev_e.saturating_add(1) < next_s {
+                    gaps.push((prev_e + 1, next_s - 1));
+                }
+            }
+        }
+        if let Some(&(_, last_e)) = merged.last() {
+            if last_e < contig_len {
+                gaps.push((last_e + 1, contig_len));
+            }
+        }
+    }
+
+    const SEED1_LEN: u32 = 17;
+    let quantum = u64::from(OVERHANG_QUANTUM_BP);
+    let fasta_path = Path::new(&config.reference);
+    let mut loaded_any = false;
+
+    for (bound_lo, bound_hi) in gaps {
+        if bound_hi < req_lo || bound_lo > req_hi {
+            continue;
+        }
+        let g_lo = u64::from(req_lo.max(bound_lo));
+        let g_hi = u64::from(req_hi.min(bound_hi));
+        let b_lo = u64::from(bound_lo);
+        let b_hi = u64::from(bound_hi);
+
+        let (chunk_lo_u64, chunk_hi_u64) = if bound_lo == 1 && bound_hi < contig_len {
+            // 5' overhang upstream of an already-loaded tile: grid-align leftward from `bound_hi`.
+            let right_skip = ((b_hi - g_hi) / quantum) * quantum;
+            let c_hi = b_hi - right_skip;
+            let span = c_hi - g_lo + 1;
+            let quant_len = span.div_ceil(quantum) * quantum;
+            let mut c_lo = (c_hi + 1).saturating_sub(quant_len).max(b_lo);
+            let mut c_hi_final = c_hi;
+            if c_hi_final - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
+                c_hi_final = (c_lo + quantum - 1).min(b_hi);
+                c_lo = (c_hi_final + 1).saturating_sub(quantum).max(b_lo);
+            }
+            (c_lo, c_hi_final)
+        } else {
+            // 3' overhang downstream of an already-loaded tile (or interior/initial gap):
+            // grid-align rightward from `bound_lo`.
+            let left_skip = ((g_lo - b_lo) / quantum) * quantum;
+            let mut c_lo = b_lo + left_skip;
+            let span = g_hi - c_lo + 1;
+            let quant_len = span.div_ceil(quantum) * quantum;
+            let c_hi = (c_lo + quant_len - 1).min(b_hi);
+            if c_hi - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
+                c_lo = (b_hi + 1).saturating_sub(quantum).max(b_lo);
+            }
+            (c_lo, c_hi)
+        };
+
+        let chunk_lo = chunk_lo_u64 as u32;
+        let chunk_hi = chunk_hi_u64 as u32;
+        let fetch_end = chunk_hi.saturating_add(SEED1_LEN).min(contig_len);
+        let mut bases = fetch_subsequence(fasta_path, chr, Pos1(chunk_lo), Pos1(fetch_end))?;
+        for b in &mut bases {
+            b.make_ascii_uppercase();
+            if *b <= 0x20 || *b >= 0x7F || matches!(*b, b';' | b'=' | b',') {
+                *b = b'N';
+            }
+        }
+
+        let prev_loaded_len = reference.loaded_regions.len();
+        reference.sync_untracked_slots(prev_loaded_len);
+        let prev_bounds = reference.exposed_region_spans(chr);
+        let site_end = ((chunk_hi - chunk_lo) as usize)
+            .saturating_add(1)
+            .min(bases.len());
+        let shared_bases: std::sync::Arc<[u8]> = bases.into();
+
+        reference.loaded_regions.push(LoadedRegion {
+            chr: chr.to_string(),
+            sequence_start: chunk_lo,
+            sequence_end: fetch_end,
+        });
+        reference.seed.enqueue_chunk(PendingSeedChunk {
+            bases: std::sync::Arc::clone(&shared_bases),
+            sequence_start: chunk_lo,
+            sequence_end: fetch_end,
+            chr_len: if chunk_hi == contig_len {
+                contig_len
+            } else {
+                contig_len.max(fetch_end.saturating_add(1))
+            },
+            prev_bounds,
+        });
+        reference
+            .shared_region_spans
+            .push(RegionSpanSlot::Shared(shared_bases, site_end));
+        loaded_any = true;
+    }
+
+    Ok(loaded_any)
 }
 
 #[cfg(test)]

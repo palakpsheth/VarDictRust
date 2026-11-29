@@ -305,11 +305,27 @@ pub fn find_bp(
     let chr_len_i32 = i32::try_from(chr_len).unwrap_or(i32::MAX);
     let mut bp = 0;
     let mut score = 0;
+    let long_indel_mode = indel_size > 500;
+    let search_cap = if long_indel_mode {
+        indel_size.min(2_000)
+    } else {
+        // For `n >= 400`, `maxmm - n / 100 <= 3 - 4 = -1`, so `mm <= maxmm - n / 100`
+        // is impossible (`mm >= 0`). Capping at 400 preserves 100% identical output
+        // while preventing `-I 2147483647` (`indel_size == i32::MAX`) from spinning 2.1B times.
+        indel_size.min(400)
+    };
 
-    // For `n >= 400`, `maxmm - n / 100 <= 3 - 4 = -1`, so `mm <= maxmm - n / 100`
-    // is impossible (`mm >= 0`). Capping at 400 preserves 100% identical output
-    // while preventing `-I 2147483647` (`indel_size == i32::MAX`) from spinning 2.1B times.
-    for n in 0..indel_size.min(400) {
+    for n in 0..search_cap {
+        let allowed_mm = if long_indel_mode {
+            (maxmm - n / 500).max(1)
+        } else {
+            maxmm - n / 100
+        };
+        let min_anchor_len = if long_indel_mode {
+            8 + (n / 10).min(40)
+        } else {
+            8 + n / 10
+        };
         let mut mm = 0;
         let mut i = 0;
         let mut m = crate::cigar::modify::ByteSet::new();
@@ -342,7 +358,7 @@ pub fn find_bp(
                 mm += 1;
             }
 
-            if mm > maxmm - n / 100 {
+            if mm > allowed_mm {
                 break;
             }
             i += 1;
@@ -352,9 +368,9 @@ pub fn find_bp(
             continue;
         }
 
-        if mm <= maxmm - n / 100
+        if mm <= allowed_mm
             && i as i32 >= (sequence.len() as i32) - 2
-            && i as i32 >= 8 + n / 10
+            && i as i32 >= min_anchor_len
             && i > 0
             && (mm as f64) / (i as f64) < 0.12
         {
@@ -1983,6 +1999,7 @@ pub fn realigndel(
     soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
     max_read_length: i32,
 ) {
+    let max_read_length = config.effective_realign_window(max_read_length);
     if position_to_deletion_count.is_empty() {
         return;
     }
@@ -2215,6 +2232,9 @@ pub fn realigndel(
                         lref.overlap_agreed_pairs = lref
                             .overlap_agreed_pairs
                             .saturating_sub(tv.overlap_agreed_pairs);
+                        lref.f1r2 = lref.f1r2.saturating_sub(tv.f1r2);
+                        lref.f2r1 = lref.f2r1.saturating_sub(tv.f2r1);
+                        lref.duplex_cnt = lref.duplex_cnt.saturating_sub(tv.duplex_cnt);
                         crate::variations::util::correct_cnt(lref);
                     }
                 }
@@ -2425,6 +2445,10 @@ pub fn realigndel(
                             lref.nm -= tv.variation.nm;
                             lref.sub_dir(true, tv.variation.get_dir(true));
                             lref.sub_dir(false, tv.variation.get_dir(false));
+                            lref.f1r2 = lref.f1r2.saturating_sub(tv.variation.f1r2);
+                            lref.f2r1 = lref.f2r1.saturating_sub(tv.variation.f2r1);
+                            lref.duplex_cnt =
+                                lref.duplex_cnt.saturating_sub(tv.variation.duplex_cnt);
                             crate::variations::util::correct_cnt(&mut lref);
                             if let Some(ref_base) = reference.get_base(chr, p as u32) {
                                 if let Some(lref_mut) = get_variation_maybe_mut(
@@ -2489,6 +2513,9 @@ pub fn realigndel(
                                     h_mut.rev = 0;
                                     h_mut.fwd = 0;
                                     h_mut.overlap_agreed_pairs = 0;
+                                    h_mut.f1r2 = 0;
+                                    h_mut.f2r1 = 0;
+                                    h_mut.duplex_cnt = 0;
                                     crate::variations::util::correct_cnt(h_mut);
                                 }
                             }
@@ -2571,6 +2598,7 @@ pub fn realignins(
     soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
     max_read_length: i32,
 ) -> String {
+    let max_read_length = config.effective_realign_window(max_read_length);
     if position_to_insertion_count.is_empty() {
         return String::new();
     }
@@ -3198,6 +3226,7 @@ fn realignlgdel_with_split_origin(
     splice: &mut rustc_hash::FxHashSet<String>,
     split_parent_start: Option<crate::types::Pos1>,
 ) {
+    let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
     let min_reads = i32::try_from(config.min_reads).unwrap_or(i32::MAX);
     let indel_size = i32::try_from(config.indel_size).unwrap_or(i32::MAX);
@@ -3567,6 +3596,11 @@ fn realignlgdel_with_split_origin(
                         ref_var.nm -= sclip.variation.nm;
                         ref_var.sub_dir(true, sclip.variation.get_dir(true));
                         ref_var.sub_dir(false, sclip.variation.get_dir(false));
+                        ref_var.f1r2 = ref_var.f1r2.saturating_sub(sclip.variation.f1r2);
+                        ref_var.f2r1 = ref_var.f2r1.saturating_sub(sclip.variation.f2r1);
+                        ref_var.duplex_cnt = ref_var
+                            .duplex_cnt
+                            .saturating_sub(sclip.variation.duplex_cnt);
                         crate::variations::util::correct_cnt(ref_var);
                     }
                 }
@@ -4044,6 +4078,7 @@ pub fn realignlgins30(
     soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
     max_read_length: i32,
 ) {
+    let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
     let extension = 5000;
     let region_start_i32 = i32::try_from(region.start.0).unwrap_or(i32::MAX);
@@ -4499,6 +4534,9 @@ pub fn realignlgins30(
                     mvref.nm -= sc3v_var.nm;
                     mvref.sub_dir(true, sc3v_var.get_dir(true));
                     mvref.sub_dir(false, sc3v_var.get_dir(false));
+                    mvref.f1r2 = mvref.f1r2.saturating_sub(sc3v_var.f1r2);
+                    mvref.f2r1 = mvref.f2r1.saturating_sub(sc3v_var.f2r1);
+                    mvref.duplex_cnt = mvref.duplex_cnt.saturating_sub(sc3v_var.duplex_cnt);
                     crate::variations::util::correct_cnt(mvref);
                 }
 
@@ -4552,6 +4590,7 @@ pub fn realignlgins(
     svrdup: &mut Vec<Sclip>,
     splice: &mut rustc_hash::FxHashSet<String>,
 ) {
+    let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
     let (conseq_dir5, conseq_dir3) = if config.compat.adaptor_all_consensus_dirs {
         (5, 3)
@@ -5302,7 +5341,7 @@ pub fn realign_indels(
     var_data: &mut crate::variations::VariationData,
 ) {
     if !config.no_sv {
-        crate::sv::filter_all_sv_structures(var_data);
+        crate::sv::filter_all_sv_structures_with_config(var_data, config);
     }
 
     if config.verbose {
@@ -5878,6 +5917,9 @@ fn rm_cnt(vref: &mut crate::variations::Variation, tv: &crate::variations::Varia
     vref.overlap_agreed_pairs = vref
         .overlap_agreed_pairs
         .saturating_sub(tv.overlap_agreed_pairs);
+    vref.f1r2 = vref.f1r2.saturating_sub(tv.f1r2);
+    vref.f2r1 = vref.f2r1.saturating_sub(tv.f2r1);
+    vref.duplex_cnt = vref.duplex_cnt.saturating_sub(tv.duplex_cnt);
     crate::variations::util::correct_cnt(vref);
 }
 
@@ -5900,6 +5942,15 @@ fn add_var_factor(vref: &mut crate::variations::Variation, factor_f: f64) {
     vref.rev = vref.rev.saturating_add((factor_f * vref.rev as f64) as i32);
     vref.overlap_agreed_pairs = i64::from(vref.overlap_agreed_pairs)
         .saturating_add((factor_f * f64::from(vref.overlap_agreed_pairs)) as i64)
+        .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.f1r2 = i64::from(vref.f1r2)
+        .saturating_add((factor_f * f64::from(vref.f1r2)) as i64)
+        .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.f2r1 = i64::from(vref.f2r1)
+        .saturating_add((factor_f * f64::from(vref.f2r1)) as i64)
+        .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.duplex_cnt = i64::from(vref.duplex_cnt)
+        .saturating_add((factor_f * f64::from(vref.duplex_cnt)) as i64)
         .clamp(0, i64::from(u32::MAX)) as u32;
 }
 
@@ -5943,6 +5994,9 @@ pub(crate) fn merge_sclip(dest: &mut Sclip, src: Sclip) {
     d.hicnt = d.hicnt.saturating_add(src.variation.hicnt);
     d.locnt = d.locnt.saturating_add(src.variation.locnt);
     d.extracnt = d.extracnt.saturating_add(src.variation.extracnt);
+    d.f1r2 = d.f1r2.saturating_add(src.variation.f1r2);
+    d.f2r1 = d.f2r1.saturating_add(src.variation.f2r1);
+    d.duplex_cnt = d.duplex_cnt.saturating_add(src.variation.duplex_cnt);
     if src.variation.pstd {
         d.pstd = true;
     }
@@ -6000,6 +6054,9 @@ pub(crate) fn merge_sclip(dest: &mut Sclip, src: Sclip) {
             dv.hicnt = dv.hicnt.saturating_add(var.hicnt);
             dv.locnt = dv.locnt.saturating_add(var.locnt);
             dv.extracnt = dv.extracnt.saturating_add(var.extracnt);
+            dv.f1r2 = dv.f1r2.saturating_add(var.f1r2);
+            dv.f2r1 = dv.f2r1.saturating_add(var.f2r1);
+            dv.duplex_cnt = dv.duplex_cnt.saturating_add(var.duplex_cnt);
             if var.pstd {
                 dv.pstd = true;
             }
@@ -6109,7 +6166,7 @@ fn partial_pipeline(
     chr: &str,
     tts: i32,
     tte: i32,
-    reference: &Reference,
+    reference: &mut Reference,
     config: &crate::config::Config,
     region: &crate::regions::Region,
     non_insertion_variants: &mut crate::javamap::JavaHashMap<i32, VariationMap>,
@@ -6146,7 +6203,7 @@ fn partial_pipeline_inner(
     tts: i32,
     tte: i32,
     key_bounds_1based: Option<(i32, i32)>,
-    reference: &Reference,
+    reference: &mut Reference,
     config: &crate::config::Config,
     region: &crate::regions::Region,
     non_insertion_variants: &mut crate::javamap::JavaHashMap<i32, VariationMap>,
@@ -6186,7 +6243,7 @@ fn partial_pipeline_inner(
     // Streaming counterpart of the old query_region-Vec + pileup shape: one
     // lazy pass per BAM, BAM1-then-BAM2, through a single preprocessor into a
     // single parser. Peak memory stays flat in candidate-window depth.
-    let mut parser = crate::cigar::parse::CigarParser::new(
+    let mut parser = crate::cigar::parse::CigarParser::new_mut(
         reference,
         &pileup_region,
         config,
@@ -6282,6 +6339,9 @@ fn partial_pipeline_inner(
                 v.overlap_agreed_pairs = v
                     .overlap_agreed_pairs
                     .saturating_add(var.overlap_agreed_pairs);
+                v.f1r2 = v.f1r2.saturating_add(var.f1r2);
+                v.f2r1 = v.f2r1.saturating_add(var.f2r1);
+                v.duplex_cnt = v.duplex_cnt.saturating_add(var.duplex_cnt);
             } else {
                 dest.map.insert(allele, var);
             }
@@ -6329,6 +6389,9 @@ fn partial_pipeline_inner(
                 v.overlap_agreed_pairs = v
                     .overlap_agreed_pairs
                     .saturating_add(var.overlap_agreed_pairs);
+                v.f1r2 = v.f1r2.saturating_add(var.f1r2);
+                v.f2r1 = v.f2r1.saturating_add(var.f2r1);
+                v.duplex_cnt = v.duplex_cnt.saturating_add(var.duplex_cnt);
             } else {
                 dest.map.insert(allele, var);
             }
@@ -8796,7 +8859,7 @@ mod tests {
             "chr1",
             1,
             100,
-            &reference,
+            &mut reference,
             &config,
             &region,
             &mut non_ins,

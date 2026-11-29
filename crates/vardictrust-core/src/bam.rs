@@ -15319,7 +15319,7 @@ mod tests {
         use std::hash::{Hash as _, Hasher as _};
 
         let contig_len = 7_674_500usize;
-        let mut chr17_seq = vec![b'A'; contig_len];
+        let mut chr17_seq = vec![b'N'; contig_len];
         let win_start0 = SRR6109255_CHR17_TP53_REF_WIN_START1 - 1;
         chr17_seq[win_start0..win_start0 + SRR6109255_CHR17_TP53_REF_WIN_SEQ.len()]
             .copy_from_slice(SRR6109255_CHR17_TP53_REF_WIN_SEQ);
@@ -15418,7 +15418,7 @@ mod tests {
     #[test]
     fn v120_switch42_srr6109255_single_strand_fallback_not_duplex() {
         let contig_len = 7_674_500usize;
-        let mut chr17_seq = vec![b'A'; contig_len];
+        let mut chr17_seq = vec![b'N'; contig_len];
         let win_start0 = SRR6109255_CHR17_TP53_REF_WIN_START1 - 1;
         chr17_seq[win_start0..win_start0 + SRR6109255_CHR17_TP53_REF_WIN_SEQ.len()]
             .copy_from_slice(SRR6109255_CHR17_TP53_REF_WIN_SEQ);
@@ -15615,6 +15615,10 @@ mod tests {
         let mk_sam = |aux: &str| format!("{base_prefix}\t{seq_str}\t{qual_str}\t{aux}");
 
         let mi_256 = "A".repeat(256);
+        let mut mi_257_bytes = vec![b'T'; 257];
+        mi_257_bytes[..8].copy_from_slice(b"HEAD0257");
+        mi_257_bytes[257 - 8..].copy_from_slice(b"TAIL0257");
+        let mi_257 = String::from_utf8(mi_257_bytes.clone()).unwrap();
         let mut mi_4096_bytes = vec![b'C'; 4096];
         mi_4096_bytes[..8].copy_from_slice(b"HEAD9068");
         mi_4096_bytes[4096 - 8..].copy_from_slice(b"TAIL9068");
@@ -15637,7 +15641,9 @@ mod tests {
             mk_sam("cD:i:-5\tMI:i:-7"),
             mk_sam("cD:Z:bad\tMI:f:1.5"),
             mk_sam("cD:f:2.5\tMI:H:DEADBEEF"),
+            mk_sam("cD:i:3\tMI:A:X"),
             mk_sam(&format!("cD:i:3\tMI:Z:{mi_256}")),
+            mk_sam(&format!("cD:i:3\tMI:Z:{mi_257}")),
             mk_sam(&format!("cD:i:3\tMI:Z:{mi_4096_a}")),
             mk_sam(&format!("cD:i:3\tMI:Z:{mi_4096_b}")),
             mk_sam(&format!("cD:i:3\tMI:Z:{mi_4096_c}")),
@@ -15692,9 +15698,27 @@ mod tests {
             assert_eq!(rec.consensus_mol_id, None);
         }
 
+        let mut h_char = rustc_hash::FxHasher::default();
+        (0x4d49_5a00_u32, 1usize, &b"X"[..]).hash(&mut h_char);
+        assert_eq!(bam_decoded[4].consensus_mol_id, Some(h_char.finish()));
+
         let mut h256 = rustc_hash::FxHasher::default();
         (0x4d49_5a00_u32, 256usize, mi_256.as_bytes()).hash(&mut h256);
-        assert_eq!(bam_decoded[4].consensus_mol_id, Some(h256.finish()));
+        assert_eq!(bam_decoded[5].consensus_mol_id, Some(h256.finish()));
+
+        let mut h257 = rustc_hash::FxHasher::default();
+        (
+            0x4d49_5a01_u32,
+            257usize,
+            &mi_257_bytes[..128],
+            &mi_257_bytes[257 - 128..],
+        )
+            .hash(&mut h257);
+        assert_eq!(bam_decoded[6].consensus_mol_id, Some(h257.finish()));
+        assert_ne!(
+            bam_decoded[6].consensus_mol_id,
+            bam_decoded[5].consensus_mol_id
+        );
 
         let mut h4096 = rustc_hash::FxHasher::default();
         (
@@ -15705,13 +15729,13 @@ mod tests {
         )
             .hash(&mut h4096);
         let expected_4096 = h4096.finish();
-        assert_eq!(bam_decoded[5].consensus_mol_id, Some(expected_4096));
+        assert_eq!(bam_decoded[7].consensus_mol_id, Some(expected_4096));
         assert_eq!(
-            bam_decoded[6].consensus_mol_id,
+            bam_decoded[8].consensus_mol_id,
             Some(expected_4096),
             ">256B MI:Z hashing must be O(1) bounded on [..128] and [len - 128..]"
         );
-        assert_ne!(bam_decoded[7].consensus_mol_id, Some(expected_4096));
-        assert_ne!(bam_decoded[8].consensus_mol_id, Some(expected_4096));
+        assert_ne!(bam_decoded[9].consensus_mol_id, Some(expected_4096));
+        assert_ne!(bam_decoded[10].consensus_mol_id, Some(expected_4096));
     }
 }

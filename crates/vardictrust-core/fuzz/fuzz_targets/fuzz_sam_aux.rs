@@ -6,7 +6,8 @@ use libfuzzer_sys::fuzz_target;
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use vardictrust_core::bam::{RecordPreprocessor, SamRecord};
 use vardictrust_core::config::{
-    CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
+    CompatProfile, Config, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
+    COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::types::Pos1;
 
@@ -71,6 +72,30 @@ fn exercise_dup_key_switches(config: &Config, seed_byte: u8) {
         );
         assert_eq!(pre.duplicate_reads, 1);
     }
+
+    // Exercise Switch 42 (`consensus_bam_compat`) consensus-tag exemption from `-t` coordinate dedup.
+    let mut rec_cons_a = SamRecord {
+        name: b"umi_mol_a".to_vec(),
+        consensus_depth: std::num::NonZeroU32::new(u32::from(seed_byte).saturating_add(1)),
+        duplex_both_strands: (seed_byte & 1) != 0,
+        consensus_mol_id: Some(100u64),
+        ..rec_plain.clone()
+    };
+    let mut rec_cons_b = rec_cons_a.clone();
+    rec_cons_b.name = b"umi_mol_b".to_vec();
+    rec_cons_b.consensus_mol_id = Some(101u64);
+    rec_cons_a.flags = 0x1 | 0x2 | 0x20 | 0x40;
+    rec_cons_b.flags = 0x1 | 0x2 | 0x20 | 0x40;
+    let mut pre_cons = RecordPreprocessor::new();
+    assert!(pre_cons.preprocess_record(&rec_cons_a, &dedup_cfg));
+    let kept_cons_b = pre_cons.preprocess_record(&rec_cons_b, &dedup_cfg);
+    if dedup_cfg.compat.consensus_bam_compat {
+        assert!(
+            kept_cons_b,
+            "Switch 42 must exempt cD-tagged consensus molecules from -t coordinate deduplication"
+        );
+        assert_eq!(pre_cons.duplicate_reads, 0);
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -96,6 +121,13 @@ fuzz_target!(|data: &[u8]| {
     }
     if (ctrl & 4) != 0 {
         config.map_qual = Some(u32::from(ctrl & 0x1f));
+    }
+    if config.compat != COMPAT_VARDICTJAVA_1_8_3 {
+        config.preset = match (ctrl >> 2) & 3 {
+            1 => Some(WorkflowPreset::Hifi),
+            2 => Some(WorkflowPreset::Ont),
+            _ => None,
+        };
     }
 
     exercise_dup_key_switches(&config, ctrl);
