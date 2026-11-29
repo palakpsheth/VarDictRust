@@ -1432,6 +1432,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_p = pathlib.Path(td)
             for rel_copy in (
+                "crates/vardictrust-core/src/lib.rs",
                 "crates/vardictrust-core/src/config.rs",
                 "crates/vardictrust/src/cli.rs",
                 "crates/vardictrust/src/completions_man.rs",
@@ -1460,6 +1461,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
 
             for stale_snippet in (
                 "activates `41` `CompatProfile` switches",
+                "all 41 [`config::CompatProfile` switches",
                 "all `41` switches in `--compat=off`",
                 "`41`-switch ablation matrix",
                 "`41` correctness switches",
@@ -1472,8 +1474,20 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 crc_mod.check_cli_and_migration_surfaces(td_p, probe_errs)
                 self.assertTrue(
                     any("stale 41 CompatProfile switch count" in e for e in probe_errs),
-                    f"Expected backticked `{stale_snippet}` to be rejected, got {probe_errs}",
+                    f"Expected `{stale_snippet}` to be rejected, got {probe_errs}",
                 )
+            (td_p / "docs" / "migration.md").write_text(migration, encoding="utf-8")
+            orig_lib_rs = (REPO_ROOT / "crates/vardictrust-core/src/lib.rs").read_text(encoding="utf-8")
+            (td_p / "crates/vardictrust-core/src/lib.rs").write_text(
+                orig_lib_rs + "\n//! all 41 [`config::CompatProfile`] switches\n",
+                encoding="utf-8",
+            )
+            lib_probe_errs: list[str] = []
+            crc_mod.check_cli_and_migration_surfaces(td_p, lib_probe_errs)
+            self.assertTrue(
+                any("crates/vardictrust-core/src/lib.rs" in e and "stale 41 CompatProfile switch count" in e for e in lib_probe_errs),
+                f"Expected lib.rs stale 41 config::CompatProfile doc comment to be rejected, got {lib_probe_errs}",
+            )
 
 
 # ---------------------------------------------------------------------------

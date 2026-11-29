@@ -231,19 +231,136 @@ class AuditStats:
             self.index_queries += idx_q
 
 
+_MANDATORY_NEXT_TOKEN_FLAGS = frozenset({
+    "--reference",
+    "--bam",
+    "--af-threshold",
+    "--name",
+    "--region",
+    "--tile-size",
+    "-insert-size",
+    "--insert-size",
+    "-insert-std",
+    "--insert-std",
+    "-ref-extension",
+    "--ref-extension",
+    "-mfreq",
+    "--mfreq",
+    "-nmfreq",
+    "--nmfreq",
+    "-crispr",
+    "--crispr",
+    "-adaptor",
+    "--adaptor",
+    "--output",
+    "--stats-json",
+    "--vcf-pval",
+    "--min-splitreads",
+    "--vcf-af",
+    "--vcf-min-depth",
+    "--vcf-min-vd",
+    "--vcf-qmean",
+    "--vcf-mapq",
+    "--vcf-pmean",
+    "--vcf-sn",
+    "--vcf-max-nm",
+    "--vcf-gt-freq",
+    "--vcf-msi",
+    "--vcf-cluster-dist",
+    "-trim",
+    "--trim",
+    "-VS",
+    "--VS",
+    "-downsample",
+    "--downsample",
+})
+_SINGLE_DASH_BOOL_OR_OPT_LONG_FLAGS = frozenset({
+    "-th",
+    "-UN",
+    "-sp",
+    "-fisher",
+    "-chimeric",
+    "-deldupvar",
+    "-nosv",
+    "-splice",
+    "-header",
+    "-dedup",
+    "-debug",
+    "-verbose",
+    "-amplicon",
+    "-DP",
+    "-default-printer",
+    "-defaultPrinter",
+    "-pass-only",
+    "-vcfpass",
+    "-paired-strict",
+    "-vcf-all-alleles",
+    "-all-alleles",
+    "-vcfall",
+    "-orientation-bias",
+    "-no-pstd-filter",
+    "-no-end",
+    "-noend",
+    "-vcf",
+    "-amplicon-single-primer",
+    "-tbi",
+    "-csi",
+    "-index",
+    "-parity",
+    "-compat",
+    "-preset",
+    "-completions",
+    "-manpage",
+    "-threads",
+    "-emit-intermediate",
+    "-version",
+    "-help",
+})
+_BOOL_SHORT_CHARS = frozenset("H?hvipDt3KuUy")
+_VALUE_SHORT_CHARS = frozenset("GbfNRcSEsegrqQPmMVLxXBoOIFwWAYJjdnTZ")
+
+
+def _flag_consumes_next_token(arg: str, next_tok: str | None) -> bool:
+    if "=" in arg or next_tok is None:
+        return False
+    if arg in ("--compat", "--completions", "--preset"):
+        return not next_tok.startswith("-")
+    if arg in _MANDATORY_NEXT_TOKEN_FLAGS:
+        return True
+    if (
+        not arg.startswith("-")
+        or len(arg) < 2
+        or arg.startswith("--")
+        or arg in _SINGLE_DASH_BOOL_OR_OPT_LONG_FLAGS
+        or (arg.startswith("-th") and arg[3:].isdigit())
+    ):
+        return False
+    rest = arg[1:]
+    for idx, ch in enumerate(rest):
+        if ch in _VALUE_SHORT_CHARS:
+            return idx == len(rest) - 1
+        if ch in ("z", "k", "a"):
+            return False
+        if ch in _BOOL_SHORT_CHARS:
+            continue
+        return False
+    return False
+
+
 def detect_ob_mode(args: tuple[str, ...] | list[str]) -> str | None:
-    mode: str | None = None
     i = 0
-    while i < len(args):
+    n = len(args)
+    while i < n:
         a = args[i]
+        if a == "--":
+            break
         if a == "--orientation-bias":
-            mode = "filter"
-        elif a == "--orientation-bias=annotate":
-            mode = "annotate"
-        elif a.startswith("--orientation-bias="):
-            mode = "filter"
-        i += 1
-    return mode
+            return "filter"
+        if a.startswith("--orientation-bias="):
+            return "annotate" if a.split("=", 1)[1].lower() == "annotate" else "filter"
+        nxt = args[i + 1] if i + 1 < n else None
+        i += 2 if _flag_consumes_next_token(a, nxt) else 1
+    return None
 
 
 def audit_compat_off_vcf(
@@ -3017,7 +3134,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 41-Switch Real-Data CompatProfile Ablation (only_1..41 & loo_1..41)
+# Suite 6: 42-Switch Real-Data CompatProfile Ablation (only_1..42 & loo_1..42)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -3205,6 +3322,32 @@ def run_suite_v120(
     if strong_som_tp53 < 2:
         raise AssertionError(f"Modality 13 expected >= 2 PASS StrongSomatic TP53 calls, got {strong_som_tp53}")
 
+    # Compare staged uncollapsed .tp53_raw.bam vs fgumi .tp53_duplex.bam consensus error suppression
+    raw_dup_pair = f"{umi_dir / 'SRR6109255.tp53_raw.bam'}|{umi_dir / 'SRR6109262.tp53_raw.bam'}"
+    dup_raw_txt = cache.run_text(
+        "mod13_duplex_raw_som",
+        p.grch38_ref,
+        raw_dup_pair,
+        ["-N", "PF1|B7", "--preset", "ctdna", "--orientation-bias", "--fisher", dup_bed],
+        kind="somatic",
+    )
+    raw_dup_map = _index_vcf_by_key(dup_raw_txt)
+    raw_som_pass = sum(
+        1
+        for cols in raw_dup_map.values()
+        if cols[6] == "PASS" and ("STATUS=StrongSomatic" in cols[7] or "STATUS=LikelySomatic" in cols[7])
+    )
+    dup_som_pass = sum(
+        1
+        for cols in s42_dup_map.values()
+        if cols[6] == "PASS" and ("STATUS=StrongSomatic" in cols[7] or "STATUS=LikelySomatic" in cols[7])
+    )
+    if len(s42_dup_map) * 5 >= len(raw_dup_map) or dup_som_pass * 5 >= raw_som_pass:
+        raise AssertionError(
+            f"Modality 13 duplex consensus error suppression check failed: duplex={len(s42_dup_map)} ({dup_som_pass} som PASS) "
+            f"vs raw={len(raw_dup_map)} ({raw_som_pass} som PASS)"
+        )
+
     # Low-VAF cut-site duplex loci chr17:7669304 A>T & chr17:7673490 A>T: balanced F1R2/F2R1 via duplex_cnt (NOT false-filtered by OrientationBias!)
     dup_cut_txt = cache.run_text(
         "mod13_duplex_cut_ob",
@@ -3230,16 +3373,34 @@ def run_suite_v120(
     spe_bed = str(umi_dir / "qiaseq_spe_grch38.amp8.bed")
     spe_samples = ("SampleA_QGN1", "SampleB_QGN1", "SampleAC5_QGN1")
     spe_mi_rescued_total = 0
+    spe_raw_suppressed_total = 0
     for smp_name in spe_samples:
         umi_bam = str(umi_dir / f"{smp_name}.umi.bam")
-        # 1) Direct staged consensus BAM execution + Universal Auditor
-        _ = cache.run_text(
+        raw_bam = str(umi_dir / f"{smp_name}.raw.bam")
+        # 1) Direct staged consensus BAM vs staged .raw.bam execution + Universal Auditor
+        direct_umi_txt = cache.run_text(
             f"mod13_spe_direct_{smp_name}",
             p.grch38_ref,
             umi_bam,
             ["-N", smp_name, "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", spe_bed],
             kind="amplicon",
         )
+        direct_raw_txt = cache.run_text(
+            f"mod13_spe_raw_{smp_name}",
+            p.grch38_ref,
+            raw_bam,
+            ["-N", smp_name, "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", spe_bed],
+            kind="amplicon",
+        )
+        direct_umi_map = _index_vcf_by_key(direct_umi_txt)
+        direct_raw_map = _index_vcf_by_key(direct_raw_txt)
+        direct_umi_pass = sum(1 for c in direct_umi_map.values() if c[6] == "PASS")
+        if len(direct_umi_map) < 40 or direct_umi_pass < 40 or len(direct_umi_map) >= len(direct_raw_map):
+            raise AssertionError(
+                f"Modality 13 {smp_name} direct .umi.bam vs .raw.bam check failed: "
+                f"umi={len(direct_umi_map)} ({direct_umi_pass} PASS) vs raw={len(direct_raw_map)}"
+            )
+        spe_raw_suppressed_total += len(direct_raw_map) - len(direct_umi_map)
         # 2) SE R1 consensus projection exercising -t MI-keyed molecular family retention vs Switch 42=false coordinate collapse
         se_bam = os.path.join(p.work_tmp, f"{smp_name}.r1_se.bam")
         _project_r1_se_consensus_bam(umi_bam, se_bam)
@@ -3278,11 +3439,12 @@ def run_suite_v120(
         spe_mi_rescued_total += rescued_here
 
     # -------------------------------------------------------------------------
-    # Modality 14 (ffpe — FDA SEQC2 24h Formalin-Fixed HCC1395 WES)
+    # Modality 14 (ffpe — FDA SEQC2 24h Formalin-Fixed HCC1395 WES & PRJNA730887)
     # -------------------------------------------------------------------------
     ffpe_dir = v120 / "ffpe"
     ffpe_pair = f"{ffpe_dir / 'FFX_IL_T_24h_1.slice.bam'}|{ffpe_dir / 'FFX_IL_N_24h_2.slice.bam'}"
     ffpe_bed = str(ffpe_dir / "slices.bed")
+    ffpe_eval_bed = str(ffpe_dir / "eval.bed")
 
     ffpe_ob_gz = cache.run_vcf_gz(
         "mod14_ffpe_ob",
@@ -3299,9 +3461,11 @@ def run_suite_v120(
         kind="somatic",
     )
     with gzip.open(ffpe_ob_gz, "rt", encoding="utf-8") as fh:
-        ffpe_ob_map = _index_vcf_by_key(fh.read())
+        ffpe_ob_raw_txt = fh.read()
     with gzip.open(ffpe_ann_gz, "rt", encoding="utf-8") as fh:
-        ffpe_ann_map = _index_vcf_by_key(fh.read())
+        ffpe_ann_raw_txt = fh.read()
+    ffpe_ob_map = _index_vcf_by_key(ffpe_ob_raw_txt)
+    ffpe_ann_map = _index_vcf_by_key(ffpe_ann_raw_txt)
 
     ffpe_art_key = ("chr12", 6983641, "G", "A")
     ffpe_true_key = ("chr12", 7081700, "C", "T")
@@ -3320,6 +3484,86 @@ def run_suite_v120(
     ffpe_ob_flagged = sum(1 for c in ffpe_ob_map.values() if "OrientationBias" in c[6].split(";"))
     if ffpe_ob_flagged < 5:
         raise AssertionError(f"Modality 14 expected >= 5 OrientationBias-flagged records, got {ffpe_ob_flagged}")
+
+    # Exercise staged SampleB_FFPE_ILM_24h.bam (SRR15202213 24h FFPE Illumina Oncopanel)
+    ffpe_sampleb_bam = str(ffpe_dir / "SampleB_FFPE_ILM_24h.bam")
+    sb_reg = "chr6:41941000-41941500"
+    _ = cache.run_text(
+        "mod14_sampleb_ffpe_def_ob",
+        p.grch38_ref,
+        ffpe_sampleb_bam,
+        ["-N", "SampleB_FFPE", "--preset", "wes", "--orientation-bias", "-R", sb_reg],
+    )
+    sb_ob_txt = cache.run_text(
+        "mod14_sampleb_ffpe_ob05",
+        p.grch38_ref,
+        ffpe_sampleb_bam,
+        ["-N", "SampleB_FFPE", "--preset", "wes", "--orientation-bias=0.10:0.80:0.05", "-R", sb_reg],
+    )
+    sb_ann_txt = cache.run_text(
+        "mod14_sampleb_ffpe_ann",
+        p.grch38_ref,
+        ffpe_sampleb_bam,
+        ["-N", "SampleB_FFPE", "--preset", "wes", "--orientation-bias=annotate", "-R", sb_reg],
+    )
+    sb_ob_map = _index_vcf_by_key(sb_ob_txt)
+    sb_ann_map = _index_vcf_by_key(sb_ann_txt)
+    sb_art_key = ("chr6", 41941262, "G", "A")
+    if (
+        sb_art_key not in sb_ob_map
+        or sb_art_key not in sb_ann_map
+        or sb_ob_map[sb_art_key][6] != "OrientationBias"
+        or sb_ann_map[sb_art_key][6] != "PASS"
+    ):
+        raise AssertionError(
+            f"Modality 14 SampleB_FFPE_ILM_24h chr6:41941262 G>A check failed: "
+            f"ob={sb_ob_map.get(sb_art_key)}, ann={sb_ann_map.get(sb_art_key)}"
+        )
+
+    # rtg vcfeval on FFX_IL_T_24h_1|FFX_IL_N_24h_2 against SEQC2 somatic truth restricted to staged ffpe/eval.bed
+    ffpe_truth_gz = rtg_eval.prepare_somatic_truth_gz(
+        "mod14_ffpe_truth",
+        p.grch38_ref,
+        os.path.join(str(p.g4_dir), "seqc2", "truth", "truth.vcf.gz"),
+        ffpe_eval_bed,
+    )
+
+    def _write_somatic_pass_gz(tag_name: str, src_vcf_txt: str) -> str:
+        som_p = os.path.join(p.work_tmp, f"{tag_name}_som_pass.vcf")
+        with open(som_p, "w", encoding="utf-8") as out:
+            for ln in src_vcf_txt.splitlines():
+                if ln.startswith("#"):
+                    out.write(ln + "\n")
+                elif ln.strip():
+                    sp = ln.split("\t")
+                    if sp[6] == "PASS" and ("STATUS=StrongSomatic" in sp[7] or "STATUS=LikelySomatic" in sp[7]):
+                        out.write(ln + "\n")
+        subprocess.run(["bgzip", "-f", som_p], check=True)
+        subprocess.run(["tabix", "-f", "-p", "vcf", som_p + ".gz"], check=True)
+        return som_p + ".gz"
+
+    ffpe_ob_som_gz = _write_somatic_pass_gz("mod14_ffpe_ob", ffpe_ob_raw_txt)
+    ffpe_ann_som_gz = _write_somatic_pass_gz("mod14_ffpe_ann", ffpe_ann_raw_txt)
+    ffpe_rtg_ob, _, _, _ = rtg_eval.run_vcfeval(
+        "mod14_ffpe_ob", ffpe_truth_gz, ffpe_ob_som_gz, ffpe_eval_bed, p.sdf_d1vd1,
+        squash_ploidy=True, sample_arg="TUMOR,FFX_T",
+    )
+    ffpe_rtg_ann, _, _, _ = rtg_eval.run_vcfeval(
+        "mod14_ffpe_ann", ffpe_truth_gz, ffpe_ann_som_gz, ffpe_eval_bed, p.sdf_d1vd1,
+        squash_ploidy=True, sample_arg="TUMOR,FFX_T",
+    )
+    prec_ob = ffpe_rtg_ob[0] / max(1, ffpe_rtg_ob[0] + ffpe_rtg_ob[1])
+    prec_ann = ffpe_rtg_ann[0] / max(1, ffpe_rtg_ann[0] + ffpe_rtg_ann[1])
+    if (
+        ffpe_rtg_ob[0] < 40
+        or ffpe_rtg_ob[0] != ffpe_rtg_ann[0]
+        or ffpe_rtg_ob[1] >= ffpe_rtg_ann[1]
+        or prec_ob < prec_ann
+    ):
+        raise AssertionError(
+            f"Modality 14 FFPE rtg vcfeval check failed: ob={ffpe_rtg_ob} (prec={prec_ob:.4f}) "
+            f"vs no_ob={ffpe_rtg_ann} (prec={prec_ann:.4f})"
+        )
 
     # -------------------------------------------------------------------------
     # Modality 15 (hifi — NIST GIAB HG002 PacBio Revio HiFi)
@@ -3369,11 +3613,11 @@ def run_suite_v120(
         os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz"),
         hifi_eval_bed,
     )
-    hifi_gt, _, _, _ = rtg_eval.run_vcfeval(
+    hifi_gt, hifi_snp, _, _ = rtg_eval.run_vcfeval(
         "mod15_hifi_gt", hifi_truth_gz, hifi_pass_gz, hifi_eval_bed, p.sdf_giab, squash_ploidy=False
     )
-    if hifi_gt[0] < 1700 or hifi_gt[3] < 0.80:
-        raise AssertionError(f"Modality 15 HiFi GIAB diploid GT concordance below floor: {hifi_gt}")
+    if hifi_gt[0] < 2100 or hifi_gt[3] < 0.89 or hifi_snp is None or hifi_snp[3] < 0.985:
+        raise AssertionError(f"Modality 15 HiFi GIAB diploid GT concordance below floor: gt={hifi_gt}, snp={hifi_snp}")
 
     # -------------------------------------------------------------------------
     # Modality 16 (ont — NIST GIAB HG008-T|N Somatic ONT & HG002 ONT-UL)
@@ -3381,8 +3625,10 @@ def run_suite_v120(
     ont_dir = v120 / "ont"
     ont_pair = f"{ont_dir / 'HG008-T.ont.chr20_10_11p5M.bam'}|{ont_dir / 'HG008-N.ont.chr20_10_11p5M.bam'}"
     ont_som_bed = str(ont_dir / "hg008_ont_chr20.bed")
+    ont_v04_eval_bed = str(ont_dir / "hg008_v04_eval.bed")
     ont_ul_bam = str(ont_dir / "HG002.ont_ul.chr20_10_11p5M.bam")
     ont_ul_bed = str(ont_dir / "hg002_ont_ul_chr20.bed")
+    ont_ul_eval_bed = str(ont_dir / "hg002_eval.bed")
 
     ont_som_out = os.path.join(p.work_tmp, "mod16_hg008_ont_15m.vcf")
     ont_som_rss_mib = _run_vdr_with_peak_rss_mib(
@@ -3405,13 +3651,46 @@ def run_suite_v120(
         stats=cache.audit_stats,
     )
     ont_som_map = _index_vcf_by_key(ont_som_txt)
+    som_snv_key = ("chr20", 11233604, "T", "C")
+    som_ind_key = ("chr20", 11278708, "A", "AT")
     if (
         ont_som_rss_mib > 1536.0
         or ("chr20", 10302797, "A", "T") not in ont_som_map
-        or ("chr20", 11233604, "T", "C") not in ont_som_map
+        or som_snv_key not in ont_som_map
+        or som_ind_key not in ont_som_map
     ):
         raise AssertionError(
             f"Modality 16 HG008 ONT 1.5 Mbp check failed: rss={ont_som_rss_mib} MiB, n_recs={len(ont_som_map)}"
+        )
+    for req_som_key in (som_snv_key, som_ind_key):
+        rec_c = ont_som_map[req_som_key]
+        rec_kv = dict(x.split("=", 1) for x in rec_c[7].split(";") if "=" in x)
+        if rec_c[6] != "PASS" or rec_kv.get("STATUS") not in ("StrongSomatic", "LikelySomatic"):
+            raise AssertionError(
+                f"Modality 16 HG008 ONT {req_som_key} expected PASS StrongSomatic/LikelySomatic, "
+                f"got FILTER={rec_c[6]!r}, STATUS={rec_kv.get('STATUS')!r}"
+            )
+
+    ont_som_pass_gz = _write_somatic_pass_gz("mod16_hg008_ont", ont_som_txt)
+    ont_v04_truth_gz = rtg_eval.prepare_somatic_truth_gz(
+        "mod16_hg008_v04_truth",
+        p.giab_ref,
+        os.path.join(str(p.g4_dir), "hg008", "truth", "HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz"),
+        ont_v04_eval_bed,
+    )
+    ont_som_rtg, ont_som_snp, ont_som_ind, _ = rtg_eval.run_vcfeval(
+        "mod16_hg008_ont_v04", ont_v04_truth_gz, ont_som_pass_gz, ont_v04_eval_bed, p.sdf_giab,
+        squash_ploidy=True, sample_arg="TUMOR,TUMOR",
+    )
+    if (
+        ont_som_rtg[0] < 2
+        or ont_som_snp is None
+        or ont_som_snp[0] < 1
+        or ont_som_ind is None
+        or ont_som_ind[0] < 1
+    ):
+        raise AssertionError(
+            f"Modality 16 HG008 ONT v0.4 rtg vcfeval below floor: all={ont_som_rtg}, snp={ont_som_snp}, ind={ont_som_ind}"
         )
 
     ont_som_tiled = cache.run_text(
@@ -3454,9 +3733,35 @@ def run_suite_v120(
         preset_name="ont",
         stats=cache.audit_stats,
     )
-    if ont_ul_rss_mib > 1536.0 or len(ont_ul_all_recs) < 3000:
+    ont_ul_pass_cnt = sum(1 for ln in ont_ul_all_recs if ln.split("\t")[6] == "PASS")
+    if ont_ul_rss_mib > 1536.0 or ont_ul_pass_cnt <= 3000:
         raise AssertionError(
-            f"Modality 16 HG002 ONT-UL 1.5 Mbp check failed: rss={ont_ul_rss_mib} MiB, recs={len(ont_ul_all_recs)}"
+            f"Modality 16 HG002 ONT-UL 1.5 Mbp check failed: rss={ont_ul_rss_mib} MiB, "
+            f"pass_recs={ont_ul_pass_cnt} (total={len(ont_ul_all_recs)})"
+        )
+
+    ont_ul_pass_vcf = os.path.join(p.work_tmp, "mod16_hg002_ont_ul_pass.vcf")
+    with open(ont_ul_pass_vcf, "w", encoding="utf-8") as out:
+        for ln in ont_ul_txt.splitlines():
+            if ln.startswith("#"):
+                out.write(ln + "\n")
+            elif ln.strip() and ln.split("\t")[6] == "PASS":
+                out.write(ln + "\n")
+    subprocess.run(["bgzip", "-f", ont_ul_pass_vcf], check=True)
+    subprocess.run(["tabix", "-f", "-p", "vcf", ont_ul_pass_vcf + ".gz"], check=True)
+    ont_ul_truth_gz = rtg_eval.prepare_germline_truth_gz(
+        "mod16_ont_ul_truth",
+        p.giab_ref,
+        os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz"),
+        ont_ul_eval_bed,
+    )
+    ont_ul_gt, ont_ul_snp, _, _ = rtg_eval.run_vcfeval(
+        "mod16_ont_ul_gt", ont_ul_truth_gz, ont_ul_pass_vcf + ".gz", ont_ul_eval_bed, p.sdf_giab,
+        squash_ploidy=False,
+    )
+    if ont_ul_gt[0] < 750 or ont_ul_snp is None or ont_ul_snp[0] < 700:
+        raise AssertionError(
+            f"Modality 16 HG002 ONT-UL rtg vcfeval below floor: gt={ont_ul_gt}, snp={ont_ul_snp}"
         )
 
     ul_tiled = cache.run_text(
@@ -3482,21 +3787,29 @@ def run_suite_v120(
         metrics["v120"] = {
             "mod13_r248q_vd_s42": vd_r248q_s42,
             "mod13_r248q_vd_vj": vd_r248q_vj,
+            "mod13_duplex_raw_som_pass": raw_som_pass,
+            "mod13_duplex_cons_som_pass": dup_som_pass,
+            "mod13_spe_raw_suppressed_calls": spe_raw_suppressed_total,
             "mod13_spe_mi_rescued_loci": spe_mi_rescued_total,
             "mod14_ffpe_ob_flagged": ffpe_ob_flagged,
+            "mod14_ffpe_rtg_ob": ffpe_rtg_ob,
+            "mod14_ffpe_rtg_ann": ffpe_rtg_ann,
             "mod15_hifi_variants": len(hifi_tiled_recs),
             "mod15_hifi_large_indels": hifi_large_indels,
             "mod15_hifi_gt_tp": hifi_gt[0],
             "mod15_hifi_gt_f1": hifi_gt[3],
             "mod16_ont_som_rss_mib": ont_som_rss_mib,
+            "mod16_ont_som_rtg_tp": ont_som_rtg[0],
             "mod16_ont_ul_rss_mib": ont_ul_rss_mib,
             "mod16_ont_ul_variants": len(ont_ul_all_recs),
+            "mod16_ont_ul_pass_variants": ont_ul_pass_cnt,
+            "mod16_ont_ul_gt_tp": ont_ul_gt[0],
         }
     print(
-        f"  [PASS v1.2.0 Modalities 13-16] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, SPE +{spe_mi_rescued_total} MI loci) | "
-        f"FFPE({ffpe_ob_flagged} OrientationBias, 6983641 OB->PASS) | "
-        f"HiFi({len(hifi_tiled_recs)} Tiled==Untiled, {hifi_large_indels} >50bp indels, F1={hifi_gt[3]:.4f}) | "
-        f"ONT/ONT-UL(Tiled==Untiled, peak RSS={ont_som_rss_mib:.1f}/{ont_ul_rss_mib:.1f} MiB)"
+        f"  [PASS v1.2.0 Modalities 13-16] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, duplex {raw_som_pass}->{dup_som_pass} som PASS, SPE -{spe_raw_suppressed_total} raw / +{spe_mi_rescued_total} MI loci) | "
+        f"FFPE({ffpe_ob_flagged} OB, FFX FP {ffpe_rtg_ann[1]}->{ffpe_rtg_ob[1]} @ {ffpe_rtg_ob[0]} TP, SampleB OB->PASS) | "
+        f"HiFi({len(hifi_tiled_recs)} Tiled==Untiled, {hifi_gt[0]} TP, F1={hifi_gt[3]:.4f}) | "
+        f"ONT/ONT-UL(HG008 {ont_som_rtg[0]} TP PASS, ONT-UL {ont_ul_pass_cnt} PASS / {ont_ul_gt[0]} TP, RSS={ont_som_rss_mib:.1f}/{ont_ul_rss_mib:.1f} MiB)"
     )
 
 

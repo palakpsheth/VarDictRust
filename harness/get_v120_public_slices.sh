@@ -328,7 +328,7 @@ import concurrent.futures, hashlib, os, shutil, subprocess, sys, time
 https_url, want_sha, dest, want_size_s = sys.argv[1:5]
 want_size = int(want_size_s)
 ftp_url = https_url.replace("https://", "ftp://", 1)
-curl_bin = "/usr/bin/curl" if os.path.isfile("/usr/bin/curl") else (shutil.which("curl") or "curl")
+curl_bin = shutil.which("curl") or ("/usr/bin/curl" if os.path.isfile("/usr/bin/curl") else "curl")
 chunk_sz = 8 * 1024 * 1024
 cdir = os.path.join(os.path.dirname(dest), f".chunks_{os.path.basename(dest)}")
 os.makedirs(cdir, exist_ok=True)

@@ -1,9 +1,44 @@
 import os
+import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT / "harness") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "harness"))
+
+from verify_public_data import detect_ob_mode  # noqa: E402
+
+
+def _resolve_vardictjava_data_root() -> pathlib.Path:
+    if (REPO_ROOT / "VarDictJava" / "src" / "test" / "resources").is_dir():
+        droot = REPO_ROOT
+    else:
+        droot = REPO_ROOT
+        try:
+            common = subprocess.check_output(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "--git-common-dir"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if common:
+                cand = (REPO_ROOT / common).resolve().parent
+                if (cand / "VarDictJava" / "src" / "test" / "resources").is_dir():
+                    droot = cand
+        except Exception:
+            pass
+    hg19_fa = droot / "VarDictJava" / "testdata" / "fastas" / "hg19.fa"
+    if not hg19_fa.is_file() or not (droot / "VarDictJava" / "testdata" / "fastas" / "hg19.fa.fai").is_file():
+        subprocess.run(
+            [sys.executable, str(REPO_ROOT / "harness" / "convert_fastas.py"), "--data-root", str(droot)],
+            cwd=str(droot),
+            check=True,
+        )
+    return droot
 
 
 class TestVcfHeaderParity(unittest.TestCase):
@@ -81,25 +116,54 @@ class TestVcfHeaderParity(unittest.TestCase):
         return dbg
 
     def test_v120_orientation_bias_preset_and_no_umi_headers(self):
+        # Real-data provenance (AGENTS.md §0c): git-tracked COLO829 paired-end sequencing alignments
+        # (Colo829-18_S3-sort.bam tumor & Colo829-19_S4-sort.bam normal on hg19.fa + harness/slices/s3.bed
+        # chr1:755917-756517 SAMD11 exon) so genuine F1R2/F2R1 read pairs are non-vacuously exercised.
         vdr = self._resolve_vdr_bin()
-        ref = "fixtures/micro/micro.ref.fa"
-        bam = "fixtures/micro/micro.bam"
-        bed = "fixtures/micro/micro.bed"
+        droot = _resolve_vardictjava_data_root()
+        ref = str(droot / "VarDictJava" / "testdata" / "fastas" / "hg19.fa")
+        vj_bams = droot / "VarDictJava" / "src" / "test" / "resources" / "com" / "astrazeneca" / "vardict" / "integrationtests"
+        tumor_bam = str(vj_bams / "Colo829-18_S3-sort.bam")
+        normal_bam = str(vj_bams / "Colo829-19_S4-sort.bam")
+        bed = str(REPO_ROOT / "harness" / "slices" / "s3.bed")
 
-        def run_hdrs(extra_args, bam_arg=bam):
+        def run_vcf(extra_args, bam_arg=tumor_bam):
             out = subprocess.check_output(
                 [
                     vdr, "-G", ref, "-b", bam_arg,
-                    "-N", ("T|N" if "|" in bam_arg else "SAMPLE"),
-                    "-c", "1", "-S", "2", "-E", "3", "-g", "4",
+                    "-N", ("T|N" if "|" in bam_arg else "COLO829"),
+                    "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z",
                     *extra_args, bed,
                 ],
                 text=True,
             )
-            return [ln for ln in out.splitlines() if ln.startswith("#")]
+            lines = out.splitlines()
+            hdrs = [ln for ln in lines if ln.startswith("#")]
+            recs = [ln.split("\t") for ln in lines if ln and not ln.startswith("#")]
+            return hdrs, recs
+
+        def assert_nonzero_f1r2_f2r1(recs, is_paired=False):
+            self.assertGreater(len(recs), 0, "expected non-empty VCF calls on real COLO829 exon slice")
+            total_oriented = 0
+            for cols in recs:
+                fmt_keys = cols[8].split(":")
+                self.assertIn("F1R2", fmt_keys)
+                self.assertIn("F2R1", fmt_keys)
+                f1_idx = fmt_keys.index("F1R2")
+                f2_idx = fmt_keys.index("F2R1")
+                sample_cols = (cols[9], cols[10]) if is_paired else (cols[9],)
+                for scol in sample_cols:
+                    svals = scol.split(":")
+                    f1 = [int(x) for x in svals[f1_idx].split(",")]
+                    f2 = [int(x) for x in svals[f2_idx].split(",")]
+                    self.assertEqual(len(f1), 2)
+                    self.assertEqual(len(f2), 2)
+                    total_oriented += sum(f1) + sum(f2)
+            self.assertGreater(total_oriented, 20, "expected real F1R2/F2R1 pair counts > 20")
 
         # 1. Default --orientation-bias emits OBP, SOB, F1R2, F2R1, and OrientationBias (0.10:0.80:0.01)
-        ob_hdrs = run_hdrs(["--orientation-bias"])
+        ob_hdrs, ob_recs = run_vcf(["--orientation-bias"])
+        assert_nonzero_f1r2_f2r1(ob_recs)
         self.assertTrue(any(h.startswith("##INFO=<ID=OBP,Number=1,Type=Float,") for h in ob_hdrs))
         self.assertTrue(any(h.startswith("##INFO=<ID=SOB,Number=1,Type=Float,") for h in ob_hdrs))
         self.assertTrue(any(h.startswith("##FORMAT=<ID=F1R2,Number=R,Type=Integer,") for h in ob_hdrs))
@@ -110,16 +174,22 @@ class TestVcfHeaderParity(unittest.TestCase):
         )
         self.assertFalse(any(h.startswith("##VarDictRustUmi") for h in ob_hdrs))
 
-        # 2. Custom thresholds --orientation-bias=0.20:0.75:0.05 format dynamically
-        custom_hdrs = run_hdrs(["--orientation-bias=0.20:0.75:0.05"])
+        # 2. Custom thresholds --orientation-bias=0.25:0.75:0.05 format dynamically & fire on real COLO829 chr1:755940 C>T (AF=0.2308, SOB=1, OBP=0.01399)
+        custom_hdrs, custom_recs = run_vcf(["--orientation-bias=0.25:0.75:0.05"])
+        assert_nonzero_f1r2_f2r1(custom_recs)
         self.assertIn(
-            '##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.2, SOB >= 0.75, OBP < 0.05)">',
+            '##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.25, SOB >= 0.75, OBP < 0.05)">',
             custom_hdrs,
+        )
+        self.assertTrue(
+            any("OrientationBias" in c[6].split(";") for c in custom_recs),
+            f"expected >= 1 real COLO829 record flagged OrientationBias under 0.25:0.75:0.05: {[c[:7] for c in custom_recs]}",
         )
 
         # 3. --orientation-bias=annotate (single & paired) emits OBP/SOB/F1R2/F2R1 and omits ##FILTER=<ID=OrientationBias,...>
-        for bam_spec, extra in ((bam, []), (f"{bam}|{bam}", ["--fisher"])):
-            ann_hdrs = run_hdrs(["--orientation-bias=annotate", *extra], bam_arg=bam_spec)
+        for bam_spec, extra in ((tumor_bam, []), (f"{tumor_bam}|{normal_bam}", ["--fisher"])):
+            ann_hdrs, ann_recs = run_vcf(["--orientation-bias=annotate", *extra], bam_arg=bam_spec)
+            assert_nonzero_f1r2_f2r1(ann_recs, is_paired=("|" in bam_spec))
             self.assertTrue(any(h.startswith("##INFO=<ID=OBP,") for h in ann_hdrs))
             self.assertTrue(any(h.startswith("##INFO=<ID=SOB,") for h in ann_hdrs))
             self.assertTrue(any(h.startswith("##FORMAT=<ID=F1R2,Number=R,") for h in ann_hdrs))
@@ -128,14 +198,72 @@ class TestVcfHeaderParity(unittest.TestCase):
                 any(h.startswith("##FILTER=<ID=OrientationBias") for h in ann_hdrs),
                 f"annotate mode must omit ##FILTER=<ID=OrientationBias,...>: {ann_hdrs}",
             )
+            self.assertFalse(any("OrientationBias" in c[6].split(";") for c in ann_recs))
             self.assertFalse(any(h.startswith("##VarDictRustUmi") for h in ann_hdrs))
 
-        # 4. --preset hifi, --preset ont, and --preset ctdna stamp ##VarDictRustCompat=off & ##VarDictRustPreset=<p> and zero ##VarDictRustUmi
+        # 4. --preset hifi, --preset ont, and --preset ctdna stamp ##VarDictRustCompat=off & ##VarDictRustPreset=<p>,
+        # omit static ##FILTER=<ID=NM...> on hifi/ont unless --vcf-max-nm is passed, and emit zero ##VarDictRustUmi
         for preset in ("hifi", "ont", "ctdna"):
-            p_hdrs = run_hdrs(["--preset", preset, "--orientation-bias"])
+            p_hdrs, p_recs = run_vcf(["--preset", preset, "--orientation-bias"])
+            assert_nonzero_f1r2_f2r1(p_recs)
             self.assertIn("##VarDictRustCompat=off", p_hdrs)
             self.assertIn(f"##VarDictRustPreset={preset}", p_hdrs)
             self.assertFalse(any(h.startswith("##VarDictRustUmi") for h in p_hdrs))
+            if preset in ("hifi", "ont"):
+                self.assertFalse(
+                    any(h.startswith("##FILTER=<ID=NM") for h in p_hdrs),
+                    f"--preset {preset} must omit static ##FILTER=<ID=NM...> when --vcf-max-nm is unset: {p_hdrs}",
+                )
+            else:
+                self.assertTrue(any(h.startswith("##FILTER=<ID=NM5.25,") for h in p_hdrs))
+
+        hifi_nm_hdrs, _ = run_vcf(["--preset", "hifi", "--vcf-max-nm", "40", "--orientation-bias"])
+        self.assertIn('##FILTER=<ID=NM40,Description="Mean mismatches in reads >= 40, thus likely false positive">', hifi_nm_hdrs)
+
+    def test_detect_ob_mode_first_wins_case_insensitivity_and_double_dash(self):
+        self.assertIsNone(detect_ob_mode(["-G", "ref.fa", "-b", "in.bam", "targets.bed"]))
+        # First-wins matching cli.rs Commons-CLI duplicate semantics
+        self.assertEqual(
+            detect_ob_mode(["--orientation-bias=annotate", "--orientation-bias=0.20:0.75:0.05"]),
+            "annotate",
+        )
+        self.assertEqual(
+            detect_ob_mode(["--orientation-bias", "--orientation-bias=annotate"]),
+            "filter",
+        )
+        self.assertEqual(
+            detect_ob_mode(["--orientation-bias=0.10:0.80:0.01", "--orientation-bias=annotate"]),
+            "filter",
+        )
+        # Case-insensitive =annotate matching parse_orientation_bias_spec
+        self.assertEqual(detect_ob_mode(["--orientation-bias=ANNOTATE"]), "annotate")
+        self.assertEqual(detect_ob_mode(["--orientation-bias=Annotate"]), "annotate")
+        # "--" terminates option scanning so positional BED filenames never spoof flags
+        self.assertIsNone(detect_ob_mode(["-c", "1", "--", "--orientation-bias"]))
+        self.assertIsNone(detect_ob_mode(["--", "--orientation-bias=annotate"]))
+        self.assertEqual(
+            detect_ob_mode(["--orientation-bias=Annotate", "--", "--orientation-bias"]),
+            "annotate",
+        )
+        # Value-taking short/long/clustered flags consume their operand token
+        for val_flag in (
+            "-N", "--name", "-G", "--reference", "-b", "--bam",
+            "-R", "--region", "-c", "-S", "-E", "-g", "--output",
+            "--stats-json", "-pN", "-uR",
+        ):
+            self.assertIsNone(
+                detect_ob_mode([val_flag, "--orientation-bias", "targets.bed"]),
+                f"{val_flag} must consume '--orientation-bias' as its value operand",
+            )
+            self.assertIsNone(
+                detect_ob_mode([val_flag, "--orientation-bias=annotate", "targets.bed"]),
+                f"{val_flag} must consume '--orientation-bias=annotate' as its value operand",
+            )
+        # After skipping a value-taking flag's operand, subsequent --orientation-bias is still detected
+        self.assertEqual(
+            detect_ob_mode(["-N", "SAMPLE_1", "--preset", "wes", "--orientation-bias=ANNOTATE", "--orientation-bias"]),
+            "annotate",
+        )
 
 
 if __name__ == "__main__":

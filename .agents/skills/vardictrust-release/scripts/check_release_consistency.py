@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (884 total:
-643 core lib + 110 corpus_parity + 53 engine_behavior + 2 amplicon_stream_mem
+Verifies that all version-bearing files, workspace test counts (890 total:
+649 core lib + 110 corpus_parity + 53 engine_behavior + 2 amplicon_stream_mem
 + 3 cram_stack + 38 CLI bin + 35 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
@@ -21,8 +21,8 @@ import sys
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 884,
-    "core_lib": 643,
+    "total_workspace": 890,
+    "core_lib": 649,
     "corpus_parity": 110,
     "engine_behavior": 53,
     "amplicon_stream_mem": 2,
@@ -496,9 +496,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
 
     # 42-switch CompatProfile & consensus_bam_compat synchronization across docs
     stale_41_switch_re = (
-        r"(?<![0-9–-])`?41`?\s+`?(?:CompatProfile|COMPAT_OFF)`?"
+        r"(?<![0-9–-])`?41`?\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
         r"|(?<![0-9–-])`?41`?-switch\b"
-        r"|\ball\s+\*{0,2}`?41`?\*{0,2}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy)"
+        r"|\ball\s+\*{0,2}`?41`?\*{0,2}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?(?:config::)?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy)"
         r"|\bactivates\s+`?41`?\s+(?:verified|accuracy|correctness)"
         r"|(?<![0-9–-])`?41`?\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
     )
@@ -528,6 +528,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     for extra_switch_doc in (
         "docs/testing/test-matrix-and-ci-audit.md",
         "harness/README.md",
+        "crates/vardictrust-core/src/lib.rs",
+        "crates/vardictrust-core/src/config.rs",
     ):
         forbid_regex(
             repo_root,

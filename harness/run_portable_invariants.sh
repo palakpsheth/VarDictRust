@@ -663,7 +663,7 @@ def gate5_v120_umi_ffpe_longread() -> str:
     if m_s42[k_r248q][6] != "PASS" or int(f_s42["VD"]) <= int(f_vj["VD"]) or float(f_s42["NM"]) >= float(f_vj["NM"]):
         raise AssertionError(f"Gate 5 Switch 42 N-masked duplex rescue failed: {f_s42} vs {f_vj}")
 
-    # 2) SRR6109255 canonicalized /A duplex: duplex_cnt balancing under --orientation-bias & =annotate
+    # 2) SRR6109255 double-strand duplex: duplex_cnt balancing under --orientation-bias & =annotate
     fa_766, bam_766, chr_766, off_766 = compile_shifted_bam("tp53_766", "tp53_7669304", "tp53_7669304")
     reg_766 = f"{chr_766}:1-{len(refs['tp53_7669304'][3])}"
     ob_766 = subprocess.check_output(
@@ -744,10 +744,18 @@ def gate5_v120_umi_ffpe_longread() -> str:
             text=True, timeout=60,
         )
         audit_universal(f"g5_{lr_stem}", t_out, fa_lr, "simple")
-        t_rows = [l for l in t_out.splitlines() if not l.startswith("#")]
-        u_rows = [l for l in u_out.splitlines() if not l.startswith("#")]
-        if not t_rows or t_rows != u_rows or f"##VarDictRustPreset={lr_preset}" not in t_out:
-            raise AssertionError(f"Gate 5 {lr_stem} (--preset {lr_preset}) Tiled != Untiled ({len(t_rows)} vs {len(u_rows)})")
+        t_rows = [l for l in t_out.splitlines() if l and not l.startswith("#")]
+        u_rows = [l for l in u_out.splitlines() if l and not l.startswith("#")]
+        if (
+            not t_rows
+            or t_rows != u_rows
+            or f"##VarDictRustPreset={lr_preset}" not in t_out
+            or "##FILTER=<ID=NM" in t_out
+            or not all(r.split("\t")[6] == "PASS" for r in t_rows)
+        ):
+            raise AssertionError(
+                f"Gate 5 {lr_stem} (--preset {lr_preset}) Tiled==Untiled / PASS check failed ({len(t_rows)} vs {len(u_rows)})"
+            )
 
     return "Gate 5 PASS (fgumi-free Switch 42 duplex/MI-SE, 24h FFPE OrientationBias/annotate, & HiFi/ONT/ONT-UL Tiled==Untiled)"
 
