@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (864 total:
-629 core lib + 110 corpus_parity + 49 engine_behavior + 2 amplicon_stream_mem
-+ 3 cram_stack + 36 CLI bin + 35 CLI integration binary tests), engine
+Verifies that all version-bearing files, workspace test counts (884 total:
+643 core lib + 110 corpus_parity + 53 engine_behavior + 2 amplicon_stream_mem
++ 3 cram_stack + 38 CLI bin + 35 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
 """
@@ -21,13 +21,13 @@ import sys
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 864,
-    "core_lib": 629,
+    "total_workspace": 884,
+    "core_lib": 643,
     "corpus_parity": 110,
-    "engine_behavior": 49,
+    "engine_behavior": 53,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
-    "cli_bin": 36,
+    "cli_bin": 38,
     "cli_integration": 35,
     "harness_self_tests": 37,
 }
@@ -495,6 +495,13 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     )
 
     # 42-switch CompatProfile & consensus_bam_compat synchronization across docs
+    stale_41_switch_re = (
+        r"(?<![0-9–-])`?41`?\s+`?(?:CompatProfile|COMPAT_OFF)`?"
+        r"|(?<![0-9–-])`?41`?-switch\b"
+        r"|\ball\s+\*{0,2}`?41`?\*{0,2}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy)"
+        r"|\bactivates\s+`?41`?\s+(?:verified|accuracy|correctness)"
+        r"|(?<![0-9–-])`?41`?\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
+    )
     for compat_doc in (
         "README.md",
         "ROADMAP.md",
@@ -514,8 +521,19 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         forbid_regex(
             repo_root,
             compat_doc,
-            r"\b41\s+`?CompatProfile`?|`41`-switch\s+`CompatProfile`|all\s+41\s+(?:`VarDictRust`\s+)?`?\[?`?CompatProfile|activates\s+41\s+verified|41\s+correctness\s+switches",
+            stale_41_switch_re,
             f"{compat_doc} stale 41 CompatProfile switch count (expected {n_switches})",
+            errors,
+        )
+    for extra_switch_doc in (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "harness/README.md",
+    ):
+        forbid_regex(
+            repo_root,
+            extra_switch_doc,
+            stale_41_switch_re,
+            f"{extra_switch_doc} stale 41 CompatProfile switch count (expected {n_switches})",
             errors,
         )
     require_regex(
@@ -528,7 +546,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        r"\b41\s+correctness\s+switches\b|all\s+41\b",
+        stale_41_switch_re + r"|\ball\s+`?41`?\b",
         f"wiki/Home.md stale 41 CompatProfile switch count (expected {n_switches})",
         errors,
     )

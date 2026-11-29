@@ -15559,7 +15559,7 @@ mod vcf_all_alleles_and_compat_off {
                 parser.parse_cigar(rec).expect("parse ONT-UL read");
             }
             let vd_ul = parser.into_variation_data();
-            // Verify MAX_LONG_READ_SCLIP_BASES == 2_048 on 2a72e0e2's 40,364-bp 3' soft-clip!
+            // Verify all ONT-UL Sclip structures stay bounded by MAX_LONG_READ_SCLIP_BASES (2,048)
             for sc in vd_ul
                 .soft_clips_3_end
                 .values()

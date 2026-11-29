@@ -65,6 +65,78 @@ class TestVcfHeaderParity(unittest.TestCase):
         # Assert all header lines match verbatim between Java and Rust
         self.assertEqual(j_filtered, r_filtered)
 
+    @staticmethod
+    def _resolve_vdr_bin() -> str:
+        cand = (
+            os.environ.get("VARDICTRUST_BIN")
+            or os.environ.get("VARDICT_BIN")
+            or os.path.abspath("target/release/vardictrust")
+        )
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+        dbg = os.path.abspath("target/debug/vardictrust")
+        if os.path.isfile(dbg) and os.access(dbg, os.X_OK):
+            return dbg
+        subprocess.run(["cargo", "build", "-q", "-p", "vardictrust"], check=True)
+        return dbg
+
+    def test_v120_orientation_bias_preset_and_no_umi_headers(self):
+        vdr = self._resolve_vdr_bin()
+        ref = "fixtures/micro/micro.ref.fa"
+        bam = "fixtures/micro/micro.bam"
+        bed = "fixtures/micro/micro.bed"
+
+        def run_hdrs(extra_args, bam_arg=bam):
+            out = subprocess.check_output(
+                [
+                    vdr, "-G", ref, "-b", bam_arg,
+                    "-N", ("T|N" if "|" in bam_arg else "SAMPLE"),
+                    "-c", "1", "-S", "2", "-E", "3", "-g", "4",
+                    *extra_args, bed,
+                ],
+                text=True,
+            )
+            return [ln for ln in out.splitlines() if ln.startswith("#")]
+
+        # 1. Default --orientation-bias emits OBP, SOB, F1R2, F2R1, and OrientationBias (0.10:0.80:0.01)
+        ob_hdrs = run_hdrs(["--orientation-bias"])
+        self.assertTrue(any(h.startswith("##INFO=<ID=OBP,Number=1,Type=Float,") for h in ob_hdrs))
+        self.assertTrue(any(h.startswith("##INFO=<ID=SOB,Number=1,Type=Float,") for h in ob_hdrs))
+        self.assertTrue(any(h.startswith("##FORMAT=<ID=F1R2,Number=R,Type=Integer,") for h in ob_hdrs))
+        self.assertTrue(any(h.startswith("##FORMAT=<ID=F2R1,Number=R,Type=Integer,") for h in ob_hdrs))
+        self.assertIn(
+            '##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.10, SOB >= 0.80, OBP < 0.01)">',
+            ob_hdrs,
+        )
+        self.assertFalse(any(h.startswith("##VarDictRustUmi") for h in ob_hdrs))
+
+        # 2. Custom thresholds --orientation-bias=0.20:0.75:0.05 format dynamically
+        custom_hdrs = run_hdrs(["--orientation-bias=0.20:0.75:0.05"])
+        self.assertIn(
+            '##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.2, SOB >= 0.75, OBP < 0.05)">',
+            custom_hdrs,
+        )
+
+        # 3. --orientation-bias=annotate (single & paired) emits OBP/SOB/F1R2/F2R1 and omits ##FILTER=<ID=OrientationBias,...>
+        for bam_spec, extra in ((bam, []), (f"{bam}|{bam}", ["--fisher"])):
+            ann_hdrs = run_hdrs(["--orientation-bias=annotate", *extra], bam_arg=bam_spec)
+            self.assertTrue(any(h.startswith("##INFO=<ID=OBP,") for h in ann_hdrs))
+            self.assertTrue(any(h.startswith("##INFO=<ID=SOB,") for h in ann_hdrs))
+            self.assertTrue(any(h.startswith("##FORMAT=<ID=F1R2,Number=R,") for h in ann_hdrs))
+            self.assertTrue(any(h.startswith("##FORMAT=<ID=F2R1,Number=R,") for h in ann_hdrs))
+            self.assertFalse(
+                any(h.startswith("##FILTER=<ID=OrientationBias") for h in ann_hdrs),
+                f"annotate mode must omit ##FILTER=<ID=OrientationBias,...>: {ann_hdrs}",
+            )
+            self.assertFalse(any(h.startswith("##VarDictRustUmi") for h in ann_hdrs))
+
+        # 4. --preset hifi, --preset ont, and --preset ctdna stamp ##VarDictRustCompat=off & ##VarDictRustPreset=<p> and zero ##VarDictRustUmi
+        for preset in ("hifi", "ont", "ctdna"):
+            p_hdrs = run_hdrs(["--preset", preset, "--orientation-bias"])
+            self.assertIn("##VarDictRustCompat=off", p_hdrs)
+            self.assertIn(f"##VarDictRustPreset={preset}", p_hdrs)
+            self.assertFalse(any(h.startswith("##VarDictRustUmi") for h in p_hdrs))
+
 
 if __name__ == "__main__":
     unittest.main()

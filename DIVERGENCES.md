@@ -25,9 +25,9 @@ Verified Parity Baseline (release/v1.1.0, commit 9a1322b):
 - Scaling Budget:     PASS (3.24x speedup, 1.37x flat RSS scaling across 249 Mbp chromosome 1)
 - Final Acceptance:   8/8 PASS under release engine fingerprint `b18477ae0a7b07c1`
 
-Current Workspace Test Suite (main / pre-v1.1.1):
-- Core Library Tests: 629 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
-- Total Workspace:    864 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
+Current Workspace Test Suite (main / pre-v1.2.0):
+- Core Library Tests: 643 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
+- Total Workspace:    884 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
 ```
 
 <a id="the-four-canonical-parity-classes-rewritesbio-5-8-11"></a>

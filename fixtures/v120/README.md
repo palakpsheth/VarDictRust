@@ -4,9 +4,10 @@ Verbatim public-data reference windows (`REF`) and alignment records (`SAM`) ext
 
 ## Contents (`v120_real_loci.tsv.gz`)
 
-1. **Modality 13 — Duplex UMI Consensus (`SRR6109255`, `fgumi 0.9.0` on `GRCh38.d1.vd1` `chr17` `TP53`):**
+1. **Modality 13 — Duplex & Simplex UMI Consensus (`SRR6109255` & `SRR13224675`, `fgumi 0.9.0` on `GRCh38.d1.vd1`):**
    - `tp53_r248q` (`chr17:7673791-7674433`): `tp53_r248q_tumor` (`PF1`, `20` duplex reads at `chr17:7674109 G>A` including `'N'`-masked consensus alignments with `NM > 8` due solely to low-depth consensus `'N'` bases) and `tp53_r248q_normal` (`B7`, `15` matched normal duplex reads including `B7:68641` with sub-3-bp leading `'N'` at local `62`).
    - `tp53_7669304` (`chr17:7669244-7669844`): `20` canonicalized `/A` `flag=99`/`147` duplex consensus reads (`aD:i >= 1`, `bD:i >= 1`) at `chr17:7669304 A>T`.
+   - `srr13224675_pten` (`chr10:89010405-89010697`): `16` verbatim `SRR13224675_QGN1` `MI`-tagged simplex QIAseq SPE consensus reads sharing `5'` GSP start `chr10:89010465` across distinct `MI:Z:` molecular families (`56395`–`56402`).
 2. **Modality 14 — Formalin-Fixed (24h FFPE) WES (`FDA SEQC2 HCC1395 / HCC1395BL` on `GRCh38.d1.vd1` `chr12`):**
    - `seqc2_ffpe_6983641` (`chr12:6983350-6983820`): `126` verbatim `FFX_IL_T_24h_1` reads spanning `chr12:6983641 G>A` (`F1R2`-skewed cytosine deamination artifact).
    - `seqc2_som_7081700` (`chr12:7081490-7082150`): `52` `FFX_IL_T_24h_1` tumor reads + `65` `FFX_IL_N_24h_2` normal reads spanning balanced true somatic SNV `chr12:7081700 C>T`.
