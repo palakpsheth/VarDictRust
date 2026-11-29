@@ -73,28 +73,49 @@ fn exercise_dup_key_switches(config: &Config, seed_byte: u8) {
         assert_eq!(pre.duplicate_reads, 1);
     }
 
-    // Exercise Switch 42 (`consensus_bam_compat`) consensus-tag exemption from `-t` coordinate dedup.
-    let mut rec_cons_a = SamRecord {
-        name: b"umi_mol_a".to_vec(),
-        consensus_depth: std::num::NonZeroU32::new(u32::from(seed_byte).saturating_add(1)),
-        duplex_both_strands: (seed_byte & 1) != 0,
-        consensus_mol_id: Some(100u64),
-        ..rec_plain.clone()
-    };
-    let mut rec_cons_b = rec_cons_a.clone();
-    rec_cons_b.name = b"umi_mol_b".to_vec();
-    rec_cons_b.consensus_mol_id = Some(101u64);
-    rec_cons_a.flags = 0x1 | 0x2 | 0x20 | 0x40;
-    rec_cons_b.flags = 0x1 | 0x2 | 0x20 | 0x40;
-    let mut pre_cons = RecordPreprocessor::new();
-    assert!(pre_cons.preprocess_record(&rec_cons_a, &dedup_cfg));
-    let kept_cons_b = pre_cons.preprocess_record(&rec_cons_b, &dedup_cfg);
-    if dedup_cfg.compat.consensus_bam_compat {
-        assert!(
-            kept_cons_b,
-            "Switch 42 must exempt cD-tagged consensus molecules from -t coordinate deduplication"
-        );
-        assert_eq!(pre_cons.duplicate_reads, 0);
+    // Exercise Switch 42 (`consensus_bam_compat`) MI-keyed `-t` deduplication across both
+    // `DupKey::UnmappedMateCigar` (`0x1 | 0x8 | 0x40`, `PNEXT >= 100`) and `DupKey::MatePos` (`SE`).
+    for (flags_probe, mate_pos_probe) in [(0x1 | 0x8 | 0x40, Some(Pos1(aln_start))), (0u16, None)] {
+        let mut rec_cons_a = SamRecord {
+            name: b"umi_mol_a".to_vec(),
+            flags: flags_probe,
+            mate_alignment_start: mate_pos_probe,
+            consensus_depth: std::num::NonZeroU32::new(u32::from(seed_byte).saturating_add(1)),
+            duplex_both_strands: (seed_byte & 1) != 0,
+            consensus_mol_id: Some(100u64),
+            ..rec_plain.clone()
+        };
+        if mate_pos_probe.is_none() {
+            rec_cons_a.mate_reference_name = None;
+        }
+        let mut rec_cons_b = rec_cons_a.clone();
+        rec_cons_b.name = b"umi_mol_b".to_vec();
+        rec_cons_b.consensus_mol_id = Some(101u64);
+        let mut rec_cons_a_dup = rec_cons_a.clone();
+        rec_cons_a_dup.name = b"umi_mol_a_pcr_dup".to_vec();
+
+        let mut pre_cons = RecordPreprocessor::new();
+        assert!(pre_cons.preprocess_record(&rec_cons_a, &dedup_cfg));
+        let kept_cons_b = pre_cons.preprocess_record(&rec_cons_b, &dedup_cfg);
+        if dedup_cfg.compat.consensus_bam_compat {
+            assert!(
+                kept_cons_b,
+                "Switch 42 must retain distinct MI consensus molecules under -t deduplication"
+            );
+            assert_eq!(pre_cons.duplicate_reads, 0);
+            let kept_same_mi = pre_cons.preprocess_record(&rec_cons_a_dup, &dedup_cfg);
+            assert!(
+                !kept_same_mi,
+                "Switch 42 must still collapse identical MI + strand consensus duplicates under -t"
+            );
+            assert_eq!(pre_cons.duplicate_reads, 1);
+        } else {
+            assert!(
+                !kept_cons_b,
+                "Without Switch 42, identical-coordinate SE / unmapped-mate reads collapse under -t"
+            );
+            assert_eq!(pre_cons.duplicate_reads, 1);
+        }
     }
 }
 
