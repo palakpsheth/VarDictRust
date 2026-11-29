@@ -199,7 +199,7 @@ readme_file.write_text(readme_txt, encoding="utf-8")
 PY
 }
 
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.2.0}"
 if [ "${1:-}" = "--hermetic-sync" ]; then
   if [ $# -ne 6 ]; then
     echo "Usage: prepare_nfcore_pr.sh --hermetic-sync <VERSION> <ENV_YML> <META_YML> <MAIN_NF> <README_MD>" >&2
@@ -263,7 +263,7 @@ print(f"Verified bioconda::vardictrust={ver} available for {sorted(subdirs)}.")
   exit 1
 fi
 
-if [[ ! -d "$NFCORE_MODULES_DIR/.git" ]]; then
+if [[ ! -e "$NFCORE_MODULES_DIR/.git" ]]; then
   echo "ERROR: nf-core/modules clone not found at $NFCORE_MODULES_DIR" >&2
   echo "Set NFCORE_MODULES_DIR=/path/to/nf-core-modules and re-run." >&2
   exit 1
@@ -271,6 +271,11 @@ fi
 
 if [[ -n "$(git -C "$NFCORE_MODULES_DIR" status --porcelain)" ]]; then
   echo "ERROR: $NFCORE_MODULES_DIR has uncommitted changes. Commit or stash first." >&2
+  exit 1
+fi
+
+if [[ ! -f "$IN_TREE_MODULE_DIR/main.nf" || ! -f "$IN_TREE_MODULE_DIR/meta.yml" ]]; then
+  echo "ERROR: In-tree nf-core module files missing in $IN_TREE_MODULE_DIR (expected main.nf and meta.yml)." >&2
   exit 1
 fi
 

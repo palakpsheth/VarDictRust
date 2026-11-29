@@ -3,7 +3,7 @@
 # packaging/bioconda/prepare_bioconda_pr.sh
 # Automates preparing a pull request to github.com/bioconda/bioconda-recipes.
 # Computes the release tarball SHA256 checksum and updates meta.yaml
-# (including the v1.1.0+ pure-MIT license & 32-switch/preset metadata update).
+# (including the v1.1.0+ pure-MIT license & v1.2.0+ 42-switch/preset/orientation-bias metadata update).
 # Fails loudly per Rule 0/0b if the tag does not exist on GitHub.
 # =============================================================================
 set -euo pipefail
@@ -17,7 +17,7 @@ META_YAML="$RECIPE_DIR/meta.yaml"
 if [[ "${1:-}" == -* ]]; then
   set -- "" "$@"
 fi
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.2.0}"
 if [ $# -gt 0 ]; then
   shift
 fi
@@ -107,7 +107,32 @@ replacements = [
     (r"(?m)^([ \t]*number:[ \t]*)[0-9]+", rf"\g<1>{build_num}", "build.number"),
 ]
 
-if ver_tuple >= (1, 1, 0):
+if ver_tuple >= (1, 2, 0):
+    v12_description = (
+        "\\g<1>"
+        "    VarDictRust is a fast, memory-safe Rust somatic and germline variant caller\n"
+        "    that consolidates the VarDictJava v1.8.3 + R + Perl pipeline into a single\n"
+        "    MIT-licensed binary with bounded-memory WGS tiling, default byte-identical\n"
+        "    VarDictJava v1.8.3 parity on valid inputs (--compat=vardictjava), native\n"
+        "    multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off correctness,\n"
+        "    SV, SAM =/X (--eqx), and fgumi/fgbio consensus-BAM/CRAM interop fixes\n"
+        "    (42 switches), short- and long-read workflow presets\n"
+        "    (--preset wgs|wes|amplicon|ctdna|hifi|ont), --orientation-bias FFPE/8-oxoG\n"
+        "    filtering, --amplicon-single-primer support, and 18/18 var2vcf\n"
+        "    post-filtering including --vcf-all-alleles multi-allelic VCF output.\n"
+    )
+    replacements.extend(
+        [
+            (r"(?m)^([ \t]*license:[ \t]*).+$", r"\g<1>MIT", "about.license"),
+            (r"(?m)^([ \t]*license_family:[ \t]*).+$", r"\g<1>MIT", "about.license_family"),
+            (
+                r"(?ms)^([ \t]*description:[ \t]*\|[ \t]*\n)(?:[ \t]{4,}[^\n]*\n)+",
+                v12_description,
+                "about.description",
+            ),
+        ]
+    )
+elif ver_tuple >= (1, 1, 0):
     v11_description = (
         "\\g<1>"
         "    VarDictRust is a fast, memory-safe Rust somatic and germline variant caller\n"

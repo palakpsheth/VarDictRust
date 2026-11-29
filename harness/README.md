@@ -1,6 +1,6 @@
 # VarDictRust Differential Testing & Benchmarking Harness
 
-This directory contains the testing, benchmarking, oracle comparison, and verification harness for **VarDictRust**, built under the [rewrites.bio](https://rewrites.bio) manifesto.
+This directory contains the testing, benchmarking, oracle comparison, and verification harness for **VarDictRust**, built under the [rewrites.bio](https://rewrites.bio) manifesto (certified in `v1.2.0` — see [`docs/release/v1.2.0-pr.md`](../docs/release/v1.2.0-pr.md)).
 
 The primary mission of the harness is **uncompromising fidelity verification**: proving byte-for-byte variant equivalence and float concordance ($\varepsilon = 10^{-6}$) against **VarDictJava v1.8.3** on valid inputs by default (`--compat=vardictjava` / `--parity`), enforcing targeted diff-confinement under opt-in `--compat=off`, and certifying execution speedup and bounded memory usage across deep sequencing datasets.
 

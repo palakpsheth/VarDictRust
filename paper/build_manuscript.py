@@ -200,6 +200,7 @@ def _load_repo_release_and_engine_macros(repo_root: Path) -> dict[str, str]:
     out["harness_self_test_count"] = f"{int(tc['harness_self_tests']):,}"
     out["cli_flag_count"] = f"{int(consistency_mod.EXPECTED_CLI_FLAG_COUNT):,}"
     out["cli_group_count"] = str(len(consistency_mod.EXPECTED_CLI_HEADINGS))
+    out["compat_switch_count"] = str(int(consistency_mod.EXPECTED_COMPAT_SWITCH_COUNT))
 
     div_txt = (repo_root / "DIVERGENCES.md").read_text(encoding="utf-8")
     rel_block_m = re.search(
@@ -217,6 +218,19 @@ def _load_repo_release_and_engine_macros(repo_root: Path) -> dict[str, str]:
         )
     out["release_core_lib_test_count"] = f"{int(rel_core_m.group(1)):,}"
     out["release_workspace_test_count"] = f"{int(rel_ws_m.group(1)):,}"
+    if (
+        out["release_workspace_test_count"] == out["workspace_test_count"]
+        and out["release_core_lib_test_count"] == out["core_lib_test_count"]
+    ):
+        out["workspace_test_snapshot_clause"] = (
+            f"`{out['release_core_lib_test_count']}` core library unit tests"
+        )
+    else:
+        out["workspace_test_snapshot_clause"] = (
+            f"`{out['release_core_lib_test_count']}` core library unit tests; "
+            f"expanded to `{out['workspace_test_count']}` workspace / "
+            f"`{out['core_lib_test_count']}` core library unit tests in the current workspace snapshot"
+        )
 
     lib_rs = (repo_root / "crates" / "vardictrust-core" / "src" / "lib.rs").read_text(encoding="utf-8")
     bam_rs = (repo_root / "crates" / "vardictrust-core" / "src" / "bam.rs").read_text(encoding="utf-8")
