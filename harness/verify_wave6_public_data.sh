@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # harness/verify_wave6_public_data.sh
-# Compatibility shim delegating Wave-6 41-switch public truth-set & invariant
+# Compatibility shim delegating Wave-6 42-switch public truth-set & invariant
 # verification (--suite wave6) to the single-pass omnibus harness/verify_public_data.py.
 # Provenance: Tan et al., Bioinformatics 2015 (DOI: 10.1093/bioinformatics/btv112);
 # Fang et al., Nat. Biotechnol. 2021 (DOI: 10.1038/s41587-021-00993-6).

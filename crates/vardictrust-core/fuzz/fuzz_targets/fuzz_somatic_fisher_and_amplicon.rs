@@ -6,7 +6,8 @@ use std::sync::Once;
 
 use libfuzzer_sys::fuzz_target;
 use vardictrust_core::config::{
-    CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
+    CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
+    COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::javamap::JavaHashMap;
 use vardictrust_core::output::vcf::{
@@ -327,6 +328,10 @@ fn synth_variant_at(cur: &mut ByteCursor<'_>, anchor_pos: i32, compat: &CompatPr
         i32::from(cur.u8() % 16)
     };
     v.hicov = v.total_pos_cov.max(v.hicnt);
+    v.f1r2 = i32::from(cur.u8() % 32);
+    v.f2r1 = i32::from(cur.u8() % 32);
+    v.ref_f1r2 = i32::from(cur.u8() % 40);
+    v.ref_f2r1 = i32::from(cur.u8() % 40);
 
     // Bias towards passing is_good_var while frequently injecting noise-level normal rows (#45)
     // with non-zero `extra_freq`/`hi_freq` so `is_noise` + `reconcile_variant_dp_with_tie` is tested.
@@ -849,6 +854,18 @@ fn assert_wave5_vcf_line_invariants(line: &str, config: &Config, paired: bool) {
             "omit_nonsv_vcf_end leaked non-SV END= in VCF: {line}"
         );
     }
+    if let Some(ob) = config.orientation_bias {
+        assert!(
+            info.contains(";OBP=") && info.contains(";SOB="),
+            "missing INFO/OBP or SOB when orientation_bias is active: {line}"
+        );
+        if !ob.filter_enabled {
+            assert!(
+                !cols[6].split(';').any(|f| f == "OrientationBias"),
+                "FILTER=OrientationBias emitted under annotate mode: {line}"
+            );
+        }
+    }
     let fmt_keys: Vec<&str> = cols[8].split(':').collect();
     let dp_idx = fmt_keys.iter().position(|&k| k == "DP").unwrap_or(1);
     let vd_idx = fmt_keys.iter().position(|&k| k == "VD").unwrap_or(2);
@@ -972,6 +989,24 @@ fuzz_target!(|data: &[u8]| {
         }
     };
     base_cfg.omit_end_tag = cur.bool();
+    base_cfg.orientation_bias = match cur.u8() % 4 {
+        0 => None,
+        1 => Some(OrientationBiasConfig::default()),
+        2 => Some(OrientationBiasConfig::annotate()),
+        _ => Some(OrientationBiasConfig {
+            max_af: cur.f64_bounded(1.0).clamp(0.0, 1.0),
+            min_sob: cur.f64_bounded(1.0).clamp(0.0, 1.0),
+            max_obp: cur.f64_bounded(1.0).clamp(0.0, 1.0),
+            filter_enabled: cur.bool(),
+        }),
+    };
+    if base_cfg.compat == COMPAT_OFF && !base_cfg.amplicon_single_primer {
+        base_cfg.preset = match cur.u8() % 4 {
+            1 => Some(WorkflowPreset::Hifi),
+            2 => Some(WorkflowPreset::Ont),
+            _ => None,
+        };
+    }
 
     // Direct `Variant::is_noise` invariant probe (`VD == 0 => AF == 0 && HIAF == 0 && fwd == 0 && rev == 0`).
     {

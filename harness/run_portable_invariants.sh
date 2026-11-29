@@ -4,7 +4,7 @@
 # Fast (<12s), zero-JVM, zero-scratch/g4 portable CI invariant gate executing
 # strictly against git-tracked VarDictJava test resources & harness/slices/*.bed.
 #
-# Enforces 4 end-to-end invariants on every PR and differential.yml run:
+# Enforces 5 end-to-end invariants on every PR and differential.yml run:
 #   1. --compat=off --vcf-all-alleles --output out.vcf.gz --csi +
 #      --preset {wgs,wes,amplicon,ctdna} + Universal .var/.vcf schema &
 #      depth/ALD accounting + bcftools norm --check-ref e + tabix/bcftools view -r
@@ -15,6 +15,9 @@
 #      modes under both --compat=vardictjava and --compat=off
 #   4. --vcf-all-alleles vs Perl var2vcf_valid.pl -A / var2vcf_paired.pl -A
 #      under --compat=vardictjava (piping vardictrust --emit-intermediate)
+#   5. fgumi-free v1.2.0 consensus UMI (Switch 42 NM neutralization, duplex_cnt
+#      balancing, -t MI retention), 24h FFPE --orientation-bias[=annotate], and
+#      --preset hifi|ont Tiled == Untiled equivalence via samtools view -b
 # =============================================================================
 set -euo pipefail
 
@@ -154,6 +157,8 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
             recs.append(line)
     if len(hdrs) < 4 or hdrs[0] != "##fileformat=VCFv4.2" or "##VarDictRustCompat=off" not in hdrs[:5]:
         raise AssertionError(f"{label}: missing VCFv4.2 / ##VarDictRustCompat=off header")
+    if any(h.startswith("##VarDictRustUmi") for h in hdrs):
+        raise AssertionError(f"{label}: unexpected ##VarDictRustUmi header")
     if not recs:
         raise AssertionError(f"{label}: expected >= 1 VCF record")
 
@@ -191,6 +196,11 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
 
         fmt_keys = fmt_s.split(":")
         n_alt = 0 if alt_a == "." else len(alt_a.split(","))
+        has_ob = "OBP" in kv or "SOB" in kv or "F1R2" in fmt_keys or "F2R1" in fmt_keys
+        if has_ob:
+            obp_v, sob_v = float(kv["OBP"]), float(kv["SOB"])
+            if not (0.0 <= obp_v <= 1.0) or not (0.0 <= sob_v <= 1.0):
+                raise AssertionError(f"{label}: OBP/SOB out of [0,1] in {line}")
         any_vd, any_gt1 = False, False
         for smp in cols[9:]:
             vals = dict(zip(fmt_keys, smp.split(":")))
@@ -203,6 +213,17 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
                 raise AssertionError(f"{label}: non-canonical 1/0 GT in {line}")
             if len(ad) != (1 + n_alt):
                 raise AssertionError(f"{label}: invalid AD arity in {line}")
+            if has_ob:
+                f1r2 = [int(x) for x in vals["F1R2"].split(",")]
+                f2r1 = [int(x) for x in vals["F2R1"].split(",")]
+                rd_p = [int(x) for x in vals["RD"].split(",")]
+                if len(f1r2) != (1 + n_alt) or len(f2r1) != (1 + n_alt) or min(f1r2) < 0 or min(f2r1) < 0:
+                    raise AssertionError(f"{label}: invalid F1R2/F2R1 Number=R arity in {line}")
+                if f1r2[0] + f2r1[0] > sum(rd_p):
+                    raise AssertionError(f"{label}: ref F1R2+F2R1 > RD in {line}")
+                for j_i, ad_j in enumerate(ad):
+                    if f1r2[j_i] + f2r1[j_i] > ad_j:
+                        raise AssertionError(f"{label}: allele F1R2+F2R1 > AD in {line}")
             if vd > 0:
                 any_vd = True
             if "1" in vals["GT"]:
@@ -549,17 +570,208 @@ def gate4_perl_all_alleles_parity() -> str:
     return f"Gate 4 PASS (4/4 single, amplicon & paired --vcf-all-alleles == var2vcf_*.pl -A, {total_compared} alleles)"
 
 
-max_workers = min(4, max(1, (os.cpu_count() or 2) // 2))
+def gate5_v120_umi_ffpe_longread() -> str:
+    tsv_gz = os.path.join(root_dir, "fixtures", "v120", "v120_real_loci.tsv.gz")
+    if not os.path.isfile(tsv_gz):
+        raise AssertionError(f"Missing real-data v1.2.0 fixture {tsv_gz}")
+    refs: dict[str, tuple[str, int, int, str]] = {}
+    sams: dict[str, list[str]] = {}
+    with gzip.open(tsv_gz, "rt", encoding="utf-8") as fh:
+        for raw_ln in fh:
+            ln = raw_ln.rstrip("\n")
+            if not ln or ln.startswith("#"):
+                continue
+            if ln.startswith("REF\t"):
+                _, grp, chrom, s1, e1, seq = ln.split("\t", 5)
+                refs[grp] = (chrom, int(s1), int(e1), seq)
+            elif ln.startswith("SAM\t"):
+                _, grp, sam_ln = ln.split("\t", 2)
+                sams.setdefault(grp, []).append(sam_ln)
+
+    def compile_shifted_bam(stem: str, ref_key: str, sam_key: str, *, project_r1_se: bool = False) -> tuple[str, str, str, int]:
+        chrom, start1, _end1, seq = refs[ref_key]
+        ref_len = len(seq)
+        offset = start1 - 1
+        fa_p = os.path.join(tmp, f"g5_{stem}.fa")
+        if not os.path.isfile(fa_p):
+            with open(fa_p, "w", encoding="utf-8") as out_fa:
+                out_fa.write(f">{chrom}\n{seq}\n")
+            subprocess.run(["samtools", "faidx", fa_p], check=True)
+        hdr = [f"@HD\tVN:1.6\tSO:coordinate", f"@SQ\tSN:{chrom}\tLN:{ref_len}"]
+        seen_rgs: set[str] = set()
+        rows: list[tuple[int, str]] = []
+        for s_ln in sams[sam_key]:
+            cols = s_ln.split("\t")
+            orig_flag = int(cols[1])
+            if project_r1_se:
+                if (orig_flag & 0x40) == 0:
+                    continue
+                cols[1] = str(orig_flag & 0x10)
+                cols[6] = "*"
+                cols[7] = "0"
+                cols[8] = "0"
+            else:
+                pnext_g = int(cols[7])
+                if pnext_g > 0:
+                    cols[7] = str(max(1, min(ref_len, pnext_g - offset)))
+            pos_local = int(cols[3]) - offset
+            cols[3] = str(pos_local)
+            for tok in cols[11:]:
+                if tok.startswith("RG:Z:"):
+                    rg_id = tok[5:]
+                    if rg_id not in seen_rgs:
+                        seen_rgs.add(rg_id)
+                        hdr.append(f"@RG\tID:{rg_id}\tSM:{stem}")
+            rows.append((pos_local, "\t".join(cols)))
+        rows.sort(key=lambda x: x[0])
+        sam_txt = "\n".join(hdr + [r for _, r in rows]) + "\n"
+        unsorted = os.path.join(tmp, f"g5_{stem}.unsorted.bam")
+        bam_p = os.path.join(tmp, f"g5_{stem}.bam")
+        subprocess.run(["samtools", "view", "-b", "-o", unsorted, "-"], input=sam_txt, text=True, check=True)
+        subprocess.run(["samtools", "sort", "-o", bam_p, unsorted], check=True)
+        os.remove(unsorted)
+        subprocess.run(["samtools", "index", bam_p], check=True)
+        return fa_p, bam_p, chrom, offset
+
+    def idx_vcf(txt: str) -> dict[tuple[str, int, str, str], list[str]]:
+        return {
+            (c[0], int(c[1]), c[3], c[4]): c
+            for ln in txt.splitlines()
+            if ln and not ln.startswith("#")
+            for c in [ln.split("\t")]
+        }
+
+    # 1) SRR6109255 N-masked duplex somatic: Switch 42 NM neutralization & VD rescue
+    fa_r248q, bam_r248q_t, chr_r248q, off_r248q = compile_shifted_bam("tp53_t", "tp53_r248q", "tp53_r248q_tumor")
+    _, bam_r248q_n, _, _ = compile_shifted_bam("tp53_n", "tp53_r248q", "tp53_r248q_normal")
+    r248q_reg = f"{chr_r248q}:1-{len(refs['tp53_r248q'][3])}"
+    r248q_s42 = subprocess.check_output(
+        [vdr, "-G", fa_r248q, "-b", f"{bam_r248q_t}|{bam_r248q_n}", "-N", "PF1|B7",
+         "--preset", "ctdna", "--vcf-min-depth", "5", "--orientation-bias", "--fisher", "-R", r248q_reg, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_tp53_r248q_s42", r248q_s42, fa_r248q, "somatic")
+    r248q_vj = subprocess.check_output(
+        [vdr, "-G", fa_r248q, "-b", f"{bam_r248q_t}|{bam_r248q_n}", "-N", "PF1|B7",
+         "--compat=vardictjava", "-f", "0.002", "-r", "3", "-q", "25", "--vcf-min-depth", "5", "--fisher", "-R", r248q_reg, "-th", "2"],
+        text=True, timeout=60,
+    )
+    k_r248q = (chr_r248q, 7674109 - off_r248q, "G", "A")
+    m_s42, m_vj = idx_vcf(r248q_s42), idx_vcf(r248q_vj)
+    f_s42 = dict(zip(m_s42[k_r248q][8].split(":"), m_s42[k_r248q][9].split(":")))
+    f_vj = dict(zip(m_vj[k_r248q][8].split(":"), m_vj[k_r248q][9].split(":")))
+    if m_s42[k_r248q][6] != "PASS" or int(f_s42["VD"]) <= int(f_vj["VD"]) or float(f_s42["NM"]) >= float(f_vj["NM"]):
+        raise AssertionError(f"Gate 5 Switch 42 N-masked duplex rescue failed: {f_s42} vs {f_vj}")
+
+    # 2) SRR6109255 double-strand duplex: duplex_cnt balancing under --orientation-bias & =annotate
+    fa_766, bam_766, chr_766, off_766 = compile_shifted_bam("tp53_766", "tp53_7669304", "tp53_7669304")
+    reg_766 = f"{chr_766}:1-{len(refs['tp53_7669304'][3])}"
+    ob_766 = subprocess.check_output(
+        [vdr, "-G", fa_766, "-b", bam_766, "-N", "PF1", "--preset", "ctdna", "--vcf-min-depth", "10",
+         "-k", "0", "-P", "0", "--vcf-pmean", "0", "--no-pstd-filter", "--orientation-bias", "-R", reg_766, "-th", "2"],
+        text=True, timeout=60,
+    )
+    ann_766 = subprocess.check_output(
+        [vdr, "-G", fa_766, "-b", bam_766, "-N", "PF1", "--preset", "ctdna", "--vcf-min-depth", "10",
+         "-k", "0", "-P", "0", "--vcf-pmean", "0", "--no-pstd-filter", "--orientation-bias=annotate", "-R", reg_766, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_tp53_766_ob", ob_766, fa_766, "simple")
+    audit_universal("g5_tp53_766_ann", ann_766, fa_766, "simple")
+    k_766 = (chr_766, 7669304 - off_766, "A", "T")
+    if idx_vcf(ob_766)[k_766][6] != "PASS" or "##FILTER=<ID=OrientationBias," in ann_766:
+        raise AssertionError("Gate 5 duplex_cnt balancing / annotate header check failed")
+
+    # 3) SRR13224675 MI-tagged SE consensus: -t MI retention vs coordinate collapse
+    fa_pten, bam_pten_se, chr_pten, _ = compile_shifted_bam("pten_se", "srr13224675_pten", "srr13224675_pten", project_r1_se=True)
+    reg_pten = f"{chr_pten}:1-{len(refs['srr13224675_pten'][3])}"
+    pten_off = subprocess.check_output(
+        [vdr, "-G", fa_pten, "-b", bam_pten_se, "-N", "QGN1", "--compat=off", "-t", "-r", "1", "-f", "0.01", "-R", reg_pten, "-th", "2"],
+        text=True, timeout=60,
+    )
+    pten_vj = subprocess.check_output(
+        [vdr, "-G", fa_pten, "-b", bam_pten_se, "-N", "QGN1", "--compat=vardictjava", "-t", "-r", "1", "-f", "0.01", "-R", reg_pten, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_pten_mi_se", pten_off, fa_pten, "simple")
+    m_pten_off, m_pten_vj = idx_vcf(pten_off), idx_vcf(pten_vj)
+    if len(m_pten_off) <= len(m_pten_vj) or max(int(dict(zip(c[8].split(":"), c[9].split(":")))["DP"]) for c in m_pten_off.values()) < 8:
+        raise AssertionError(f"Gate 5 SRR13224675 -t MI retention failed: off={len(m_pten_off)} vs vj={len(m_pten_vj)}")
+
+    # 4) SEQC2 24h FFPE artifact (OrientationBias -> PASS under =annotate) + balanced somatic PASS
+    fa_ffpe, bam_ffpe, chr_ffpe, off_ffpe = compile_shifted_bam("ffpe_art", "seqc2_ffpe_6983641", "seqc2_ffpe_6983641")
+    reg_ffpe = f"{chr_ffpe}:50-420"
+    ffpe_ob = subprocess.check_output(
+        [vdr, "-G", fa_ffpe, "-b", bam_ffpe, "-N", "FFX_T", "--preset", "wes", "--vcf-af", "0.01", "--vcf-min-vd", "2", "--orientation-bias", "-R", reg_ffpe, "-th", "2"],
+        text=True, timeout=60,
+    )
+    ffpe_ann = subprocess.check_output(
+        [vdr, "-G", fa_ffpe, "-b", bam_ffpe, "-N", "FFX_T", "--preset", "wes", "--vcf-af", "0.01", "--vcf-min-vd", "2", "--orientation-bias=annotate", "-R", reg_ffpe, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_ffpe_ob", ffpe_ob, fa_ffpe, "simple")
+    audit_universal("g5_ffpe_ann", ffpe_ann, fa_ffpe, "simple")
+    k_ffpe = (chr_ffpe, 6983641 - off_ffpe, "G", "A")
+    if idx_vcf(ffpe_ob)[k_ffpe][6] != "OrientationBias" or idx_vcf(ffpe_ann)[k_ffpe][6] != "PASS" or "##FILTER=<ID=OrientationBias," in ffpe_ann:
+        raise AssertionError("Gate 5 SEQC2 24h FFPE OrientationBias vs annotate check failed")
+
+    fa_som, bam_som_t, chr_som, off_som = compile_shifted_bam("som_t", "seqc2_som_7081700", "seqc2_som_7081700_tumor")
+    _, bam_som_n, _, _ = compile_shifted_bam("som_n", "seqc2_som_7081700", "seqc2_som_7081700_normal")
+    reg_som = f"{chr_som}:1-{len(refs['seqc2_som_7081700'][3])}"
+    som_ob = subprocess.check_output(
+        [vdr, "-G", fa_som, "-b", f"{bam_som_t}|{bam_som_n}", "-N", "T|N", "--preset", "wes", "--orientation-bias", "--fisher", "-R", reg_som, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_som_7081700", som_ob, fa_som, "somatic")
+    if idx_vcf(som_ob)[(chr_som, 7081700 - off_som, "C", "T")][6] != "PASS":
+        raise AssertionError("Gate 5 balanced somatic chr12:7081700 C>T must remain PASS")
+
+    # 5) HG002 HiFi & HG008/HG002 ONT (--preset hifi|ont Tiled == Untiled equivalence)
+    for lr_stem, lr_key, lr_preset, lr_tile in (
+        ("hifi", "hg002_hifi", "hifi", "3000"),
+        ("ont", "hg008_ont", "ont", "5000"),
+        ("ont_ul", "hg002_ont_ul", "ont", "30000"),
+    ):
+        fa_lr, bam_lr, chr_lr, _ = compile_shifted_bam(lr_stem, lr_key, lr_key)
+        reg_lr = f"{chr_lr}:1-{len(refs[lr_key][3])}"
+        lr_extra = ["-r", "1", "-f", "0.05", "--vcf-min-vd", "1", "--vcf-min-depth", "1"]
+        t_out = subprocess.check_output(
+            [vdr, "-G", fa_lr, "-b", bam_lr, "-N", lr_stem, "--preset", lr_preset, *lr_extra, "--tile-size", lr_tile, "-R", reg_lr, "-th", "2"],
+            text=True, timeout=60,
+        )
+        u_out = subprocess.check_output(
+            [vdr, "-G", fa_lr, "-b", bam_lr, "-N", lr_stem, "--preset", lr_preset, *lr_extra, "--tile-size", "50000000", "-R", reg_lr, "-th", "2"],
+            text=True, timeout=60,
+        )
+        audit_universal(f"g5_{lr_stem}", t_out, fa_lr, "simple")
+        t_rows = [l for l in t_out.splitlines() if l and not l.startswith("#")]
+        u_rows = [l for l in u_out.splitlines() if l and not l.startswith("#")]
+        if (
+            not t_rows
+            or t_rows != u_rows
+            or f"##VarDictRustPreset={lr_preset}" not in t_out
+            or "##FILTER=<ID=NM" in t_out
+            or not all(r.split("\t")[6] == "PASS" for r in t_rows)
+        ):
+            raise AssertionError(
+                f"Gate 5 {lr_stem} (--preset {lr_preset}) Tiled==Untiled / PASS check failed ({len(t_rows)} vs {len(u_rows)})"
+            )
+
+    return "Gate 5 PASS (fgumi-free Switch 42 duplex/MI-SE, 24h FFPE OrientationBias/annotate, & HiFi/ONT/ONT-UL Tiled==Untiled)"
+
+
+max_workers = min(5, max(1, (os.cpu_count() or 2) // 2))
 with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
     futs = [
         pool.submit(gate1_compat_off_and_presets),
         pool.submit(gate2_tiled_vs_untiled),
         pool.submit(gate3_portable_bam_vs_cram),
         pool.submit(gate4_perl_all_alleles_parity),
+        pool.submit(gate5_v120_umi_ffpe_longread),
     ]
     for fut in futs:
         print("  " + fut.result())
 PY
 
 ELAPSED_MS=$(( $(now_ms) - T0_MS ))
-echo "PASS run_portable_invariants: all 4 portable invariant gates green (${ELAPSED_MS}ms)"
+echo "PASS run_portable_invariants: all 5 portable invariant gates green (${ELAPSED_MS}ms)"

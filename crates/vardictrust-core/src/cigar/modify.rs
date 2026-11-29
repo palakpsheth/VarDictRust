@@ -1085,6 +1085,7 @@ pub(crate) fn count_start_mismatch_clip(
     query_seq: &[u8],
     reference: &[u8],
     ref_start: i32,
+    exempt_query_n: bool,
 ) -> i32 {
     let mut rn = 0i32;
     let mut rrn = 0i32;
@@ -1100,7 +1101,10 @@ pub(crate) fn count_start_mismatch_clip(
         };
         let q_idx = query_offset.saturating_add(rrn);
         if let Some(&q_base) = usize::try_from(q_idx).ok().and_then(|i| query_seq.get(i)) {
-            if ref_base != q_base {
+            if exempt_query_n && matches!(q_base, b'N' | b'n') {
+                // Switch 42 (`consensus_bam_compat`): low-depth consensus `'N'` bases are
+                // neither counted as mismatches (`rn`) nor toward the 3-match anchor (`rmch`).
+            } else if ref_base != q_base {
                 rn = rrn.saturating_add(1);
                 rmch = 0;
             } else {
@@ -1128,6 +1132,7 @@ pub(crate) fn count_end_mismatch_clip(
     query_seq: &[u8],
     reference: &[u8],
     ref_start: i32,
+    exempt_query_n: bool,
 ) -> i32 {
     let mut rn = 0i32;
     let mut rrn = 0i32;
@@ -1144,7 +1149,10 @@ pub(crate) fn count_end_mismatch_clip(
         if rrn < rdoff {
             let q_idx = rdoff.saturating_sub(rrn).saturating_sub(1);
             if let Some(&q_base) = usize::try_from(q_idx).ok().and_then(|i| query_seq.get(i)) {
-                if ref_base != q_base {
+                if exempt_query_n && matches!(q_base, b'N' | b'n') {
+                    // Switch 42 (`consensus_bam_compat`): low-depth consensus `'N'` bases are
+                    // neither counted as mismatches (`rn`) nor toward the 3-match anchor (`rmch`).
+                } else if ref_base != q_base {
                     rn = rrn.saturating_add(1);
                     rmch = 0;
                 } else {
@@ -1172,13 +1180,42 @@ pub fn modify_single_match_in_place(
     reference: &[u8],
     ref_start: i32,
 ) -> Result<(), crate::types::VardictError> {
+    modify_single_match_in_place_ext(
+        position,
+        orig_mch,
+        cigar_elements,
+        query_seq,
+        reference,
+        ref_start,
+        false,
+    )
+}
+
+/// Extended single-`M` CIGAR modifier supporting `Switch 42` (`exempt_query_n`).
+pub fn modify_single_match_in_place_ext(
+    position: &mut i32,
+    orig_mch: i32,
+    cigar_elements: &mut Vec<(u32, noodles::sam::alignment::record::cigar::op::Kind)>,
+    query_seq: &[u8],
+    reference: &[u8],
+    ref_start: i32,
+    exempt_query_n: bool,
+) -> Result<(), crate::types::VardictError> {
     use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 
     let pos = *position;
 
     // Step A: 3' endpoint mismatch -> soft-clip (`capture_mis_softly_3mismatches("", orig_mch)`)
     let refoff = pos.saturating_add(orig_mch);
-    let rn3 = count_end_mismatch_clip(refoff, orig_mch, orig_mch, query_seq, reference, ref_start);
+    let rn3 = count_end_mismatch_clip(
+        refoff,
+        orig_mch,
+        orig_mch,
+        query_seq,
+        reference,
+        ref_start,
+        exempt_query_n,
+    );
     let (mch_after_3, clip3) = if (1..=3).contains(&rn3) {
         (orig_mch.saturating_sub(rn3), rn3 as u32)
     } else {
@@ -1186,7 +1223,15 @@ pub fn modify_single_match_in_place(
     };
 
     // Step B: 5' endpoint mismatch -> soft-clip (`combine_begin_dig_m(mch_after_3)`)
-    let rn5 = count_start_mismatch_clip(pos, mch_after_3, 0, query_seq, reference, ref_start);
+    let rn5 = count_start_mismatch_clip(
+        pos,
+        mch_after_3,
+        0,
+        query_seq,
+        reference,
+        ref_start,
+        exempt_query_n,
+    );
     let (final_mch, clip5) = if (1..=3).contains(&rn5) {
         (mch_after_3.saturating_sub(rn5), rn5 as u32)
     } else {
@@ -1235,6 +1280,10 @@ pub(crate) enum PureSmOutcome {
 /// Note that `refoff` and `rdoff` intentionally do NOT advance across Phase 1 rescue into
 /// Phase 2 rescue or terminal mismatch clipping, matching `CigarModifier.java:422-462`.
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "numeric 3' soft-clip core passes disjoint slices and Switch 42 flag without allocation"
+)]
 pub(crate) fn step_capture_mis_softly_ms(
     refoff: i32,
     rdoff: i32,
@@ -1244,6 +1293,7 @@ pub(crate) fn step_capture_mis_softly_ms(
     query_qual: &[u8],
     reference: &[u8],
     ref_start: i32,
+    exempt_query_n: bool,
 ) -> (i32, i32, bool) {
     let mut rn = 0i32;
     let mut rn_set = ByteSet::new();
@@ -1305,7 +1355,15 @@ pub(crate) fn step_capture_mis_softly_ms(
             changed = true;
         }
         if rn == 0 {
-            rn = count_end_mismatch_clip(refoff, rdoff, mch, query_seq, reference, ref_start);
+            rn = count_end_mismatch_clip(
+                refoff,
+                rdoff,
+                mch,
+                query_seq,
+                reference,
+                ref_start,
+                exempt_query_n,
+            );
             if rn > 0 && rn < mch {
                 soft = soft.saturating_add(rn);
                 mch -= rn;
@@ -1322,6 +1380,10 @@ pub(crate) fn step_capture_mis_softly_ms(
 /// `DIG_S_DIG_M` no-op behavior when Phase 2 rescues `soft` down to `0` (`cigar_soft == 0`)
 /// and Phase 3 (`rn == 0`) still advances `position` (`CigarModifier.java:318-349`).
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "numeric 5' soft-clip core passes disjoint slices and Switch 42 flag without allocation"
+)]
 pub(crate) fn step_combine_dig_s_dig_m(
     mut pos: i32,
     mut soft: i32,
@@ -1330,6 +1392,7 @@ pub(crate) fn step_combine_dig_s_dig_m(
     query_qual: &[u8],
     reference: &[u8],
     ref_start: i32,
+    exempt_query_n: bool,
 ) -> (i32, i32, i32, bool) {
     let mut rn = 0i32;
     let mut rn_set = ByteSet::new();
@@ -1404,7 +1467,15 @@ pub(crate) fn step_combine_dig_s_dig_m(
             pos = pos.saturating_sub(rn + 1);
         }
         if rn == 0 {
-            rn = count_start_mismatch_clip(pos, mch, soft, query_seq, reference, ref_start);
+            rn = count_start_mismatch_clip(
+                pos,
+                mch,
+                soft,
+                query_seq,
+                reference,
+                ref_start,
+                exempt_query_n,
+            );
             if rn > 0 && rn < mch {
                 soft = soft.saturating_add(rn);
                 mch -= rn;
@@ -1456,6 +1527,7 @@ fn replace_cigar_range(
 
 /// Zero-copy in-place CIGAR modifier for 2-op (`[S, M]`, `[M, S]`) and 3-op (`[S, M, S]`) reads
 /// whose `query_seq` and `query_qual` are guaranteed untouched by `CigarModifier.java:61-243`.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "in-place pure-SM CIGAR modifier borrows disjoint CigarParser fields without allocation"
@@ -1471,7 +1543,40 @@ pub(crate) fn modify_pure_sm_in_place(
     max_read_length: i32,
     config: &Config,
 ) -> Result<PureSmOutcome, crate::types::VardictError> {
+    modify_pure_sm_in_place_ext(
+        position,
+        cigar_elements,
+        query_seq,
+        query_qual,
+        reference,
+        ref_start,
+        seed,
+        max_read_length,
+        config,
+        false,
+    )
+}
+
+/// Extended in-place pure-SM CIGAR modifier supporting `Switch 42` (`exempt_query_n`) and
+/// `Config::effective_realign_window`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "in-place pure-SM CIGAR modifier borrows disjoint CigarParser fields without allocation"
+)]
+pub(crate) fn modify_pure_sm_in_place_ext(
+    position: &mut i32,
+    cigar_elements: &mut Vec<(u32, noodles::sam::alignment::record::cigar::op::Kind)>,
+    query_seq: &[u8],
+    query_qual: &[u8],
+    reference: &[u8],
+    ref_start: i32,
+    seed: &SeedMap,
+    max_read_length: i32,
+    config: &Config,
+    exempt_query_n: bool,
+) -> Result<PureSmOutcome, crate::types::VardictError> {
     use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+    let eff_max_read_length = config.effective_realign_window(max_read_length);
 
     let (s5, mch, s3, has_s5, has_s3) = match *cigar_elements.as_slice() {
         [(s5_u32, CigarKind::SoftClip), (m_u32, CigarKind::Match)] => {
@@ -1551,7 +1656,7 @@ pub(crate) fn modify_pure_sm_in_place(
                     .get((s5_usize - SEED_2)..s5_usize)
                     .and_then(reverse_complement_bytes::<SEED_2>)
                     .and_then(|rc_seed| unique_seed_map_pos(seed, &rc_seed));
-                if is_chimeric_seed_hit(seed_pos, pos0, max_read_length) {
+                if is_chimeric_seed_hit(seed_pos, pos0, eff_max_read_length) {
                     return Ok(PureSmOutcome::Fallback);
                 }
             }
@@ -1563,7 +1668,7 @@ pub(crate) fn modify_pure_sm_in_place(
                 .and_then(|s| s.get(..SEED_2))
                 .and_then(reverse_complement_bytes::<SEED_2>)
                 .and_then(|rc_seed| unique_seed_map_pos(seed, &rc_seed));
-            if is_chimeric_seed_hit(seed_pos, pos0, max_read_length) {
+            if is_chimeric_seed_hit(seed_pos, pos0, eff_max_read_length) {
                 return Ok(PureSmOutcome::Fallback);
             }
         }
@@ -1579,12 +1684,28 @@ pub(crate) fn modify_pure_sm_in_place(
     let rdoff = cur_s5.saturating_add(cur_mch);
     if has_s3 {
         let (m3, s3_out, _) = step_capture_mis_softly_ms(
-            refoff, rdoff, cur_mch, cur_s3, query_seq, query_qual, reference, ref_start,
+            refoff,
+            rdoff,
+            cur_mch,
+            cur_s3,
+            query_seq,
+            query_qual,
+            reference,
+            ref_start,
+            exempt_query_n,
         );
         cur_mch = m3;
         cur_s3 = s3_out;
     } else {
-        let rn3 = count_end_mismatch_clip(refoff, rdoff, cur_mch, query_seq, reference, ref_start);
+        let rn3 = count_end_mismatch_clip(
+            refoff,
+            rdoff,
+            cur_mch,
+            query_seq,
+            reference,
+            ref_start,
+            exempt_query_n,
+        );
         if (1..=3).contains(&rn3) {
             cur_mch -= rn3;
             cur_s3 = rn3;
@@ -1594,13 +1715,28 @@ pub(crate) fn modify_pure_sm_in_place(
     // Step 2 (5' start SECOND — CigarModifier.java:237-242):
     if has_s5 {
         let (new_pos, s5_out, m5_out, _) = step_combine_dig_s_dig_m(
-            pos, cur_s5, cur_mch, query_seq, query_qual, reference, ref_start,
+            pos,
+            cur_s5,
+            cur_mch,
+            query_seq,
+            query_qual,
+            reference,
+            ref_start,
+            exempt_query_n,
         );
         pos = new_pos;
         cur_s5 = s5_out;
         cur_mch = m5_out;
     } else {
-        let rn5 = count_start_mismatch_clip(pos, cur_mch, 0, query_seq, reference, ref_start);
+        let rn5 = count_start_mismatch_clip(
+            pos,
+            cur_mch,
+            0,
+            query_seq,
+            reference,
+            ref_start,
+            exempt_query_n,
+        );
         if (1..=3).contains(&rn5) {
             cur_mch = cur_mch.saturating_sub(rn5);
             cur_s5 = rn5;
@@ -1656,6 +1792,7 @@ pub struct CigarModifier<'a> {
     seed: SeedBackend<'a>,
     indel: i32,
     max_read_length: i32,
+    exempt_query_n: bool,
     config: &'a Config,
 }
 
@@ -1673,6 +1810,7 @@ impl<'a> CigarModifier<'a> {
         max_read_length: i32,
         config: &'a Config,
     ) -> Self {
+        let eff_max_read_length = config.effective_realign_window(max_read_length);
         CigarModifier {
             position,
             cigar_str: cigar_str.into(),
@@ -1682,7 +1820,8 @@ impl<'a> CigarModifier<'a> {
             ref_start,
             seed: SeedBackend::Map(seed),
             indel,
-            max_read_length,
+            max_read_length: eff_max_read_length,
+            exempt_query_n: false,
             config,
         }
     }
@@ -1700,6 +1839,7 @@ impl<'a> CigarModifier<'a> {
         max_read_length: i32,
         config: &'a Config,
     ) -> Self {
+        let eff_max_read_length = config.effective_realign_window(max_read_length);
         CigarModifier {
             position,
             cigar_str: cigar_str.into(),
@@ -1709,9 +1849,16 @@ impl<'a> CigarModifier<'a> {
             ref_start,
             seed: SeedBackend::Closure(seed_fn),
             indel,
-            max_read_length,
+            max_read_length: eff_max_read_length,
+            exempt_query_n: false,
             config,
         }
+    }
+
+    #[inline]
+    pub(crate) fn with_exempt_query_n(mut self, exempt_query_n: bool) -> Self {
+        self.exempt_query_n = exempt_query_n;
+        self
     }
 
     #[inline]
@@ -2469,6 +2616,7 @@ impl<'a> CigarModifier<'a> {
             &self.query_seq,
             self.reference,
             self.ref_start,
+            self.exempt_query_n,
         );
         if rn > 0 && rn <= 3 {
             mch = mch.saturating_sub(rn);
@@ -2488,6 +2636,7 @@ impl<'a> CigarModifier<'a> {
             &self.query_seq,
             self.reference,
             self.ref_start,
+            self.exempt_query_n,
         );
         if rn > 0 && rn <= 3 {
             mch = mch.saturating_sub(rn);
@@ -2507,6 +2656,7 @@ impl<'a> CigarModifier<'a> {
             &self.query_qual,
             self.reference,
             self.ref_start,
+            self.exempt_query_n,
         );
         self.position = new_pos;
         if changed {
@@ -2541,6 +2691,7 @@ impl<'a> CigarModifier<'a> {
             &self.query_qual,
             self.reference,
             self.ref_start,
+            self.exempt_query_n,
         );
         self.position = new_pos;
         if changed {
@@ -2574,6 +2725,7 @@ impl<'a> CigarModifier<'a> {
             &self.query_seq,
             self.reference,
             self.ref_start,
+            self.exempt_query_n,
         );
         mch -= rn;
         if rn > 0 && rn <= 3 {
@@ -2601,6 +2753,7 @@ impl<'a> CigarModifier<'a> {
             &self.query_seq,
             self.reference,
             self.ref_start,
+            self.exempt_query_n,
         );
         mch -= rn;
         if rn > 0 && rn <= 3 {
@@ -2630,6 +2783,7 @@ impl<'a> CigarModifier<'a> {
             &self.query_qual,
             self.reference,
             self.ref_start,
+            self.exempt_query_n,
         );
         if changed {
             let end = self.cigar_str.len();
@@ -2663,6 +2817,7 @@ impl<'a> CigarModifier<'a> {
             &self.query_qual,
             self.reference,
             self.ref_start,
+            self.exempt_query_n,
         );
         if changed {
             if new_soft > 0 {
@@ -3394,12 +3549,14 @@ impl<'a> CigarModifier<'a> {
 
         while tn < mlen {
             if let Some(&q_base) = self.query_seq.get(tslen.saturating_add(tn) as usize) {
-                if is_has_and_not_equals_char(
-                    q_base,
-                    self.reference,
-                    self.position.saturating_add(tn),
-                    self.ref_start,
-                ) {
+                if !(self.exempt_query_n && matches!(q_base, b'N' | b'n'))
+                    && is_has_and_not_equals_char(
+                        q_base,
+                        self.reference,
+                        self.position.saturating_add(tn),
+                        self.ref_start,
+                    )
+                {
                     tn += 1;
                 } else {
                     break;
@@ -3433,12 +3590,14 @@ impl<'a> CigarModifier<'a> {
 
         while tn < mlen {
             if let Some(&q_base) = self.query_seq.get(tslen.saturating_add(tn) as usize) {
-                if is_has_and_not_equals_char(
-                    q_base,
-                    self.reference,
-                    self.position.saturating_add(tn),
-                    self.ref_start,
-                ) {
+                if !(self.exempt_query_n && matches!(q_base, b'N' | b'n'))
+                    && is_has_and_not_equals_char(
+                        q_base,
+                        self.reference,
+                        self.position.saturating_add(tn),
+                        self.ref_start,
+                    )
+                {
                     tn += 1;
                 } else {
                     break;

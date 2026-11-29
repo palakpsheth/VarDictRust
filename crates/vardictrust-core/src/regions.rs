@@ -73,6 +73,44 @@ pub const AMP_BED_ROW_FORMAT: BedRowFormat = BedRowFormat {
     gene_column: 3,
 };
 
+/// Resolves the 0-based BED gene column (`col_gene`) for CLI and preset configurations (`AR-20`).
+///
+/// Non-amplicon workflow presets (`Wgs | Wes | Ctdna | Hifi | Ont`) seed standard 4-column BED
+/// `col_gene = Some(3)` (1-based column 4, with graceful 3-column fallback to `chr` in
+/// [`parse_bed_from_reader`]). When custom coordinate flags switch away from standard BED columns
+/// `(0, 1, 2)` or assign column 4 (`index 3`) to a segment bound without an explicit `-g` flag,
+/// this helper falls back to `Configuration.java`'s 13-column UCSC `refGene` default (`Some(12)`).
+pub fn resolve_preset_col_gene(
+    preset: Option<crate::config::WorkflowPreset>,
+    explicit_col_gene_1based: Option<usize>,
+    resolved_coords_0based: (usize, usize, usize),
+    resolved_col_seg_start: usize,
+    resolved_col_seg_end: usize,
+    base_col_gene: Option<usize>,
+) -> Option<usize> {
+    use crate::config::WorkflowPreset;
+
+    match explicit_col_gene_1based {
+        Some(g) => (g > 0).then(|| g.saturating_sub(1)),
+        None if matches!(
+            preset,
+            Some(
+                WorkflowPreset::Wgs
+                    | WorkflowPreset::Wes
+                    | WorkflowPreset::Ctdna
+                    | WorkflowPreset::Hifi
+                    | WorkflowPreset::Ont
+            )
+        ) && (resolved_coords_0based != (0, 1, 2)
+            || resolved_col_seg_start == 3
+            || resolved_col_seg_end == 3) =>
+        {
+            Config::default().col_gene
+        }
+        None => base_col_gene,
+    }
+}
+
 /// Corrects chromosome name according to active chromosomes in the BAM header.
 pub fn correct_chromosome(chromosomes_lengths: &HashMap<String, usize>, chr: &str) -> String {
     if chromosomes_lengths.contains_key(chr) {
@@ -2568,5 +2606,83 @@ Y\t59042860\t59047860\tY_59042860_5\t0\t.\t59042860\t59047860
             2
         )
         .is_err());
+    }
+
+    /// Real-data provenance: NIST GIAB HG002 GRCh38_GIABv3 chr20:10005600-10005800 target interval.
+    #[test]
+    fn preset_hifi_and_ont_bed_column_and_gene_resolution() {
+        use crate::config::WorkflowPreset;
+
+        let mut chr_lengths = HashMap::new();
+        chr_lengths.insert("chr20".to_string(), 64_444_167);
+
+        for preset in [WorkflowPreset::Hifi, WorkflowPreset::Ont] {
+            let cfg = Config::from_preset(preset);
+            assert_eq!(cfg.col_gene, Some(3));
+            assert_eq!(cfg.column_for_chromosome, Some(0));
+            assert!(cfg.zero_based);
+
+            // Standard (0, 1, 2) BED columns keep col_gene = Some(3); custom columns fall back to Some(12).
+            assert_eq!(
+                resolve_preset_col_gene(Some(preset), None, (0, 1, 2), 1, 2, cfg.col_gene),
+                Some(3)
+            );
+            assert_eq!(
+                resolve_preset_col_gene(Some(preset), None, (1, 2, 3), 2, 3, cfg.col_gene),
+                Some(12)
+            );
+            assert_eq!(
+                resolve_preset_col_gene(Some(preset), None, (0, 1, 2), 3, 4, cfg.col_gene),
+                Some(12)
+            );
+            assert_eq!(
+                resolve_preset_col_gene(Some(preset), Some(5), (1, 2, 3), 2, 3, cfg.col_gene),
+                Some(4)
+            );
+            assert_eq!(
+                resolve_preset_col_gene(Some(preset), Some(0), (0, 1, 2), 1, 2, cfg.col_gene),
+                None
+            );
+
+            // 4-column BED preserves col 4 gene name (including apostrophes) with 0-based -> 1-based conversion.
+            let bed4 = parse_bed_from_reader(
+                "chr20\t10005600\t10005800\t3'_UTR\n".as_bytes(),
+                &cfg,
+                &chr_lengths,
+                None,
+            )
+            .unwrap();
+            assert_eq!(bed4.len(), 1);
+            assert_eq!(bed4[0][0].chr, "chr20");
+            assert_eq!(bed4[0][0].start, Pos1(10005601));
+            assert_eq!(bed4[0][0].end, Pos1(10005800));
+            assert_eq!(bed4[0][0].gene, "3'_UTR");
+            assert!(bed4[0][0].amplicon.is_none());
+
+            // 3-column BED gracefully falls back to chromosome name when col 4 is absent.
+            let bed3 = parse_bed_from_reader(
+                "chr20\t10005600\t10005800\n".as_bytes(),
+                &cfg,
+                &chr_lengths,
+                None,
+            )
+            .unwrap();
+            assert_eq!(bed3.len(), 1);
+            assert_eq!(bed3[0][0].start, Pos1(10005601));
+            assert_eq!(bed3[0][0].end, Pos1(10005800));
+            assert_eq!(bed3[0][0].gene, "chr20");
+
+            // 8-column UCSC BED stays in non-amplicon SimpleMode under --preset hifi|ont.
+            let bed8 = parse_bed_from_reader(
+                "chr20\t10005600\t10005800\tGENE1\t0\t+\t10005610\t10005790\n".as_bytes(),
+                &cfg,
+                &chr_lengths,
+                None,
+            )
+            .unwrap();
+            assert_eq!(bed8.len(), 1);
+            assert_eq!(bed8[0][0].gene, "GENE1");
+            assert!(bed8[0][0].amplicon.is_none());
+        }
     }
 }

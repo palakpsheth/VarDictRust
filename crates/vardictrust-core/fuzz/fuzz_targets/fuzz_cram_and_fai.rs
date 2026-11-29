@@ -8,7 +8,8 @@ use std::sync::OnceLock;
 use libfuzzer_sys::fuzz_target;
 use vardictrust_core::bam::{clear_bam_caches, query_region_iter, RecordPreprocessor, SamRecord};
 use vardictrust_core::config::{
-    CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
+    CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
+    COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::reference::fetch_subsequence;
 use vardictrust_core::run_with_writer;
@@ -159,13 +160,22 @@ fn init_templates() -> Option<FuzzTemplates> {
             .into_iter()
             .collect(),
         };
-        let data: Data = [
-            (Tag::EDIT_DISTANCE, BufValue::from(1i32)),
+        let mut fields = vec![
+            (
+                Tag::EDIT_DISTANCE,
+                BufValue::from(1i32 + i32::from(idx == 0)),
+            ),
             (Tag::new(b'M', b'C'), BufValue::from("40M")),
             (Tag::new(b'M', b'Q'), BufValue::from(60i32)),
-        ]
-        .into_iter()
-        .collect();
+        ];
+        if idx == 0 {
+            seq[0] = b'N';
+            fields.push((Tag::new(b'c', b'D'), BufValue::from(30i32)));
+            fields.push((Tag::new(b'a', b'D'), BufValue::from(15i32)));
+            fields.push((Tag::new(b'b', b'D'), BufValue::from(15i32)));
+            fields.push((Tag::new(b'M', b'I'), BufValue::from("42/A")));
+        }
+        let data: Data = fields.into_iter().collect();
         let pos = noodles::core::Position::try_from(start_1).ok()?;
         let mate_pos = noodles::core::Position::try_from(start_1 + 80).ok()?;
         let mq = MappingQuality::try_from(60u8).ok()?;
@@ -385,6 +395,18 @@ fn exercise_alignment_and_runner(
     };
     config.debug = (sub_mode & 0x40) != 0;
     config.vcf_all_alleles = (sub_mode & 0x80) != 0;
+    config.orientation_bias = match (sub_mode >> 2) & 3 {
+        0 => None,
+        1 => Some(OrientationBiasConfig::default()),
+        _ => Some(OrientationBiasConfig::annotate()),
+    };
+    if config.compat != COMPAT_VARDICTJAVA_1_8_3 && (ctrl & 3) != 3 {
+        config.preset = match sub_mode & 3 {
+            1 => Some(WorkflowPreset::Hifi),
+            2 => Some(WorkflowPreset::Ont),
+            _ => None,
+        };
+    }
 
     let q_start = Pos1(start_1.max(1)).to_zero_based();
     let q_end_val = q_start.0.saturating_add(end_1.saturating_sub(start_1));

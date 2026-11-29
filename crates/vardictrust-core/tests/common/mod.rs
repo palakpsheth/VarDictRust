@@ -408,3 +408,172 @@ pub fn sha256_hex(input: &[u8]) -> String {
     }
     out
 }
+
+#[derive(Clone, Debug)]
+pub struct RealLocusRef {
+    pub chrom: String,
+    pub start1: usize,
+    pub end1: usize,
+    pub seq: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct V120RealLoci {
+    pub refs: HashMap<String, RealLocusRef>,
+    pub sam_groups: HashMap<String, Vec<String>>,
+}
+
+pub fn v120_real_loci() -> &'static V120RealLoci {
+    static LOCI: std::sync::OnceLock<V120RealLoci> = std::sync::OnceLock::new();
+    LOCI.get_or_init(|| {
+        use std::io::Read as _;
+        let fixture_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let gz_file = File::open(&fixture_path)
+            .unwrap_or_else(|e| panic!("open {}: {e}", fixture_path.display()));
+        let mut decoder = flate2::read::GzDecoder::new(gz_file);
+        let mut raw = String::new();
+        decoder
+            .read_to_string(&mut raw)
+            .expect("decompress v120_real_loci.tsv.gz");
+        let mut out = V120RealLoci::default();
+        for line in raw.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("REF\t") {
+                let parts: Vec<&str> = rest.splitn(5, '\t').collect();
+                assert_eq!(parts.len(), 5, "malformed REF line");
+                let start1: usize = parts[2].parse().expect("start1");
+                let end1: usize = parts[3].parse().expect("end1");
+                let seq = parts[4].as_bytes().to_vec();
+                assert_eq!(seq.len(), end1 - start1 + 1, "REF length mismatch");
+                out.refs.insert(
+                    parts[0].to_string(),
+                    RealLocusRef {
+                        chrom: parts[1].to_string(),
+                        start1,
+                        end1,
+                        seq,
+                    },
+                );
+            } else if let Some(rest) = line.strip_prefix("SAM\t") {
+                let (grp, sam_line) = rest.split_once('\t').expect("SAM group\\tline");
+                out.sam_groups
+                    .entry(grp.to_string())
+                    .or_default()
+                    .push(sam_line.to_string());
+            }
+        }
+        out
+    })
+}
+
+/// Shift verbatim SAM records from genomic coordinates `[ref_win.start1..=ref_win.end1]`
+/// onto local 1-based `[1..=ref_win.seq.len()]` (`local_pos = genomic_pos - (start1 - 1)`),
+/// preserving every base, quality score, CIGAR operator, flag, TLEN, and aux tag (`NM`, `cD`,
+/// `aD`, `bD`, `MI`, `MD`, `AS`) verbatim, and write an indexed single-line FASTA + `.fai`
+/// and sorted BAM + `.bai`.
+pub fn write_v120_shifted_fasta_and_bam(
+    dir: &Path,
+    stem: &str,
+    ref_win: &RealLocusRef,
+    sam_lines: &[&str],
+) -> (PathBuf, PathBuf) {
+    let fa_path = dir.join(format!("{stem}.fa"));
+    let fai_path = dir.join(format!("{stem}.fa.fai"));
+    let ref_len = ref_win.seq.len();
+    let mut fa_bytes = Vec::with_capacity(ref_win.chrom.len() + ref_len + 4);
+    fa_bytes.push(b'>');
+    fa_bytes.extend_from_slice(ref_win.chrom.as_bytes());
+    fa_bytes.push(b'\n');
+    fa_bytes.extend_from_slice(&ref_win.seq);
+    fa_bytes.push(b'\n');
+    std::fs::write(&fa_path, &fa_bytes).expect("write shifted FASTA");
+    std::fs::write(
+        &fai_path,
+        format!(
+            "{}\t{ref_len}\t{}\t{ref_len}\t{}\n",
+            ref_win.chrom,
+            ref_win.chrom.len() + 2,
+            ref_len + 1
+        ),
+    )
+    .expect("write shifted FAI");
+
+    let offset = ref_win.start1 - 1;
+    let mut sam_text = format!(
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:{}\tLN:{ref_len}\n",
+        ref_win.chrom
+    );
+    // Collect @RG IDs referenced by RG:Z: tags so noodles SAM reader validates cleanly.
+    let mut seen_rgs = std::collections::BTreeSet::new();
+    for &line in sam_lines {
+        for tok in line.split('\t').skip(11) {
+            if let Some(rg_id) = tok.strip_prefix("RG:Z:") {
+                if seen_rgs.insert(rg_id.to_string()) {
+                    sam_text.push_str(&format!("@RG\tID:{rg_id}\tSM:SAMPLE\n"));
+                }
+            }
+        }
+    }
+    let mut shifted_rows: Vec<(usize, String)> = Vec::with_capacity(sam_lines.len());
+    for &line in sam_lines {
+        let mut cols: Vec<String> = line.split('\t').map(str::to_string).collect();
+        let pos_g: usize = cols[3].parse().expect("SAM POS");
+        assert!(
+            pos_g > offset && pos_g - offset <= ref_len,
+            "SAM POS {pos_g} outside reference window {}..={}",
+            ref_win.start1,
+            ref_win.end1
+        );
+        let pos_local = pos_g - offset;
+        cols[3] = pos_local.to_string();
+        let pnext_g: usize = cols[7].parse().unwrap_or(0);
+        if pnext_g > 0 {
+            let pnext_local = pnext_g.saturating_sub(offset).clamp(1, ref_len);
+            cols[7] = pnext_local.to_string();
+        }
+        shifted_rows.push((pos_local, cols.join("\t")));
+    }
+    shifted_rows.sort_by_key(|(p, _)| *p);
+    for (_, row) in &shifted_rows {
+        sam_text.push_str(row);
+        sam_text.push('\n');
+    }
+
+    let mut sam_reader = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_text.into_bytes()));
+    let header = sam_reader.read_header().expect("parse SAM header");
+    let mut rec_bufs = Vec::with_capacity(shifted_rows.len());
+    for res in sam_reader.record_bufs(&header) {
+        rec_bufs.push(res.expect("parse SAM RecordBuf"));
+    }
+
+    let bam_path = dir.join(format!("{stem}.bam"));
+    let bgzf = noodles::bgzf::io::Writer::new(File::create(&bam_path).expect("create BAM"));
+    let mut bw = noodles::bam::io::Writer::from(bgzf);
+    bw.write_alignment_header(&header)
+        .expect("write BAM header");
+    let mut indexer = Indexer::<LinearIndex>::new(14, 5).expect("valid BAI params");
+    for rec in &rec_bufs {
+        let start_vp = bw.get_ref().virtual_position();
+        bw.write_alignment_record(&header, rec)
+            .expect("write BAM record");
+        let end_vp = bw.get_ref().virtual_position();
+        if let Some(s) = rec.alignment_start() {
+            let span = rec.cigar().alignment_span().max(1);
+            let e = Position::new(s.get() + span - 1).expect("valid end pos");
+            indexer
+                .add_record(Some((0, s, e, true)), Chunk::new(start_vp, end_vp))
+                .expect("index BAM record");
+        }
+    }
+    bw.try_finish().expect("finish BAM");
+    let mut bai_path = PathBuf::from(&bam_path);
+    bai_path.set_extension("bam.bai");
+    bai::io::Writer::new(File::create(bai_path).expect("create BAI"))
+        .write_index(&indexer.build(1))
+        .expect("write BAI");
+
+    (fa_path, bam_path)
+}

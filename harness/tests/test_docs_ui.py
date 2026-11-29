@@ -1378,6 +1378,117 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             "Broken relative markdown links or anchors found:\n" + "\n".join(f"  - {e}" for e in errors),
         )
 
+    def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
+        """Verify 93 CLI flags across 7 groups, 42 CompatProfile switches, --orientation-bias, --preset hifi|ont, and fgumi docs."""
+        cfg_src = (REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs").read_text(encoding="utf-8")
+        self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 42;", cfg_src)
+        self.assertIn('"consensus_bam_compat"', cfg_src)
+
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        cli_sec_start = readme.index("## CLI Parameter Reference")
+        cli_sec_end = readme.index("*Commons-CLI Single-Dash", cli_sec_start)
+        cli_sec = readme[cli_sec_start:cli_sec_end]
+        group_headings = re.findall(r"^### \d+\. .+$", cli_sec, flags=re.MULTILINE)
+        self.assertEqual(len(group_headings), 7, f"Expected 7 CLI parameter groups, got {group_headings}")
+        flag_rows = [
+            ln for ln in cli_sec.splitlines()
+            if ln.startswith("| ") and not ln.startswith("| Short ") and not ln.startswith("| :---")
+        ]
+        self.assertEqual(len(flag_rows), 93, f"Expected 93 CLI flag rows across 7 groups in README.md, got {len(flag_rows)}")
+        self.assertIn(r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|annotate]", cli_sec)
+        self.assertIn("`--preset`", cli_sec)
+        for preset_tok in ("wgs", "wes", "amplicon", "ctdna", "hifi", "ont"):
+            self.assertIn(preset_tok, cli_sec)
+
+        roadmap = (REPO_ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+        migration = (REPO_ROOT / "docs" / "migration.md").read_text(encoding="utf-8")
+        wiki_home = (REPO_ROOT / "wiki" / "Home.md").read_text(encoding="utf-8")
+        self.assertIn("--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]", roadmap)
+        self.assertIn("--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]", wiki_home)
+
+        for rel_name, doc_text in (
+            ("README.md", readme),
+            ("ROADMAP.md", roadmap),
+            ("docs/migration.md", migration),
+        ):
+            self.assertIn("42", doc_text, f"{rel_name} missing 42 CompatProfile switch count")
+            self.assertIn("consensus_bam_compat", doc_text, f"{rel_name} missing consensus_bam_compat")
+            self.assertIn("--orientation-bias", doc_text, f"{rel_name} missing --orientation-bias")
+            self.assertIn("fgumi", doc_text, f"{rel_name} missing fgumi consensus-BAM documentation")
+            self.assertIn("hifi", doc_text, f"{rel_name} missing hifi preset")
+            self.assertIn("ont", doc_text, f"{rel_name} missing ont preset")
+            self.assertNotIn("##VarDictRustUmi", doc_text, f"{rel_name} must not mention ##VarDictRustUmi")
+
+        # Verify check_release_consistency.py rejects backticked `41` switch-count regressions
+        crc_path = REPO_ROOT / ".agents" / "skills" / "vardictrust-release" / "scripts" / "check_release_consistency.py"
+        spec = importlib.util.spec_from_file_location("check_release_consistency_mod", crc_path)
+        self.assertIsNotNone(spec)
+        crc_mod = importlib.util.module_from_spec(spec)
+        sys.modules["check_release_consistency_mod"] = crc_mod
+        assert spec.loader is not None
+        spec.loader.exec_module(crc_mod)
+        crc_src = crc_path.read_text(encoding="utf-8")
+        self.assertIn("`?41`?", crc_src)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            for rel_copy in (
+                "crates/vardictrust-core/src/lib.rs",
+                "crates/vardictrust-core/src/config.rs",
+                "crates/vardictrust/src/cli.rs",
+                "crates/vardictrust/src/completions_man.rs",
+                "README.md",
+                "ROADMAP.md",
+                "AGENTS.md",
+                "CHANGELOG.md",
+                "UPSTREAM.toml",
+                "DIVERGENCES.md",
+                "docs/migration.md",
+                "docs/upstream-bugs.md",
+                "docs/ecosystem-survey.md",
+                "docs/testing/test-matrix-and-ci-audit.md",
+                "harness/README.md",
+                "harness/verify_wave4_public_data.sh",
+                "zensical.toml",
+                "wiki/Home.md",
+                "wiki/_Sidebar.md",
+            ):
+                dst = td_p / rel_copy
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text((REPO_ROOT / rel_copy).read_text(encoding="utf-8"), encoding="utf-8")
+            clean_errs: list[str] = []
+            crc_mod.check_cli_and_migration_surfaces(td_p, clean_errs)
+            self.assertEqual(clean_errs, [])
+
+            for stale_snippet in (
+                "activates `41` `CompatProfile` switches",
+                "all 41 [`config::CompatProfile` switches",
+                "all `41` switches in `--compat=off`",
+                "`41`-switch ablation matrix",
+                "`41` correctness switches",
+            ):
+                (td_p / "docs" / "migration.md").write_text(
+                    migration + f"\n\n<!-- regression probe: {stale_snippet} -->\n",
+                    encoding="utf-8",
+                )
+                probe_errs: list[str] = []
+                crc_mod.check_cli_and_migration_surfaces(td_p, probe_errs)
+                self.assertTrue(
+                    any("stale 41 CompatProfile switch count" in e for e in probe_errs),
+                    f"Expected `{stale_snippet}` to be rejected, got {probe_errs}",
+                )
+            (td_p / "docs" / "migration.md").write_text(migration, encoding="utf-8")
+            orig_lib_rs = (REPO_ROOT / "crates/vardictrust-core/src/lib.rs").read_text(encoding="utf-8")
+            (td_p / "crates/vardictrust-core/src/lib.rs").write_text(
+                orig_lib_rs + "\n//! all 41 [`config::CompatProfile`] switches\n",
+                encoding="utf-8",
+            )
+            lib_probe_errs: list[str] = []
+            crc_mod.check_cli_and_migration_surfaces(td_p, lib_probe_errs)
+            self.assertTrue(
+                any("crates/vardictrust-core/src/lib.rs" in e and "stale 41 CompatProfile switch count" in e for e in lib_probe_errs),
+                f"Expected lib.rs stale 41 config::CompatProfile doc comment to be rejected, got {lib_probe_errs}",
+            )
+
 
 # ---------------------------------------------------------------------------
 # 2. Pure-Stdlib HTML Inspection of Built Zensical Site (site/)
@@ -1732,6 +1843,7 @@ code {{ font-family: monospace; background-color: rgba(175, 184, 193, 0.2); padd
                     "https://github.com/bioinform/somaticseq",
                     "https://github.com/sigven/pcgr/",
                     "https://github.com/EBIvariation/vcf-validator/",
+                    "https://github.com/fulcrumgenomics/",
                     "https://github.com/Kennedy-Lab-UW/VarDictJava/",
                     "https://github.com/hedera-dx/VarDictJava/",
                     "https://github.com/fengqing-dong/VarDictJava",

@@ -22,6 +22,7 @@ benchmarks/gcp-prereg.md
 docs/validation/gcp-study-protocol.md
 docs/validation/scale-recalibration-proposal.md
 docs/validation/provenance/task-*.md
+fixtures/v120/README.md
 paper/tables/*.md
 """
 

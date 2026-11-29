@@ -10488,8 +10488,8 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 41);
-        assert_eq!(specs.len(), 41);
+        assert_eq!(COMPAT_SWITCH_COUNT, 42);
+        assert_eq!(specs.len(), 42);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
         }
@@ -12611,8 +12611,28 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam40, &[("chr9", ref40.len())], recs).expect("m_w40");
         }
 
+        // Switch 42 (index 41, `consensus_bam_compat` — `palakpsheth/VarDictRust#96` / `SAMtags §1.5`):
+        // Real-data provenance: ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS human *TP53* duplex
+        // capture processed with `fgumi 0.9.0`, `GRCh38` `chr17:7673791-7674433`, local `319` ==
+        // `chr17:7674109 G>A` *TP53* R248Q), replaying verbatim `PF1:54895` & `PF1:54955` wild-type
+        // duplex reads plus the 4 verbatim `'N'`-masked `NM > 8` duplex ALT reads (`PF1:56062` `NM=11,
+        // ns=9`, `PF1:56787` `NM=11, ns=9`, `PF1:55987` `NM=10, ns=8`, `PF1:56216` `NM=10, ns=9`).
+        let (fa41, bam41) = {
+            let loci = common::v120_real_loci();
+            let r248q_ref = loci.refs.get("tp53_r248q").expect("tp53_r248q ref");
+            let r248q_sams = loci
+                .sam_groups
+                .get("tp53_r248q_tumor")
+                .expect("tp53_r248q_tumor sams");
+            let selected: Vec<&str> = [2usize, 3, 4, 5, 7, 9, 13, 15]
+                .into_iter()
+                .map(|idx| r248q_sams[idx].as_str())
+                .collect();
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "m_w41", r248q_ref, &selected)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 41 switches across the 4 laws!
+        // Exhaustively execute all 42 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -13058,6 +13078,17 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                41 => Config {
+                    reference: fa41.to_string_lossy().into_owned(),
+                    bam: bam41.to_string_lossy().into_owned(),
+                    sample: "S_W41".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr17:300-340".to_string()),
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -13285,6 +13316,9 @@ mod vcf_all_alleles_and_compat_off {
                         !rows.iter().any(|r| r.contains(";TYPE=Insertion;"))
                             && rows.iter().any(|r| r.starts_with("chr9\t283\t.\tA\tG\t"))
                     }
+                    41 => rows.iter().any(|r| {
+                        r.starts_with("chr17\t319\t.\tG\tA\t") && r.contains(";DP=8;VD=4;")
+                    }),
                     _ => unreachable!(),
                 }
             };
@@ -13299,7 +13333,7 @@ mod vcf_all_alleles_and_compat_off {
             );
             assert!(
                 target_holds(&var_off, &vcf_off),
-                "{sw_label}: Law 3 COMPAT_OFF must preserve target invariant with all 41 switches active, got:\nVAR:\n{var_off}\nVCF:\n{vcf_off}"
+                "{sw_label}: Law 3 COMPAT_OFF must preserve target invariant with all {COMPAT_SWITCH_COUNT} switches active, got:\nVAR:\n{var_off}\nVCF:\n{vcf_off}"
             );
 
             // Law 4 (`without_switch(i)` / `loo_i`):
@@ -13307,8 +13341,8 @@ mod vcf_all_alleles_and_compat_off {
             //   are intentionally subsumed by later-wave superset switches when those supersets stay active:
             //   verify `only_switch(13)` stopped at `DP=10 < RD+VD=12` (distinct from `24`!), `loo_i` runs
             //   cleanly with universal invariants intact, AND disabling the exact superset pair while keeping
-            //   the other 35/36 switches active reverts the target behavior!
-            // - All other 36 switches must revert strictly under `without_switch(i)` alone!
+            //   the other `COMPAT_SWITCH_COUNT - 3` / `COMPAT_SWITCH_COUNT - 2` switches active reverts the target behavior!
+            // - All other switches must revert strictly under `without_switch(i)` alone!
             if i == 1 {
                 assert!(
                     target_holds(&var_loo, &vcf_loo),
@@ -13323,7 +13357,8 @@ mod vcf_all_alleles_and_compat_off {
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
                     vcf_cl.contains("##VarDictRustCompat=off\n") && !target_holds(&var_cl, &vcf_cl),
-                    "{sw_label}: disabling superset closure {{1, 19, 26}} must revert to <dup-20> with 35 switches active"
+                    "{sw_label}: disabling superset closure {{1, 19, 26}} must revert to <dup-20> with {} switches active",
+                    COMPAT_SWITCH_COUNT - 3
                 );
             } else if i == 13 {
                 assert!(
@@ -13343,10 +13378,11 @@ mod vcf_all_alleles_and_compat_off {
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
                     vcf_cl.contains("##VarDictRustCompat=off\n") && !target_holds(&var_cl, &vcf_cl),
-                    "{sw_label}: disabling superset closure {{13, 24}} must revert to DP=6 < VD=10 with 36 switches active"
+                    "{sw_label}: disabling superset closure {{13, 24}} must revert to DP=6 < VD=10 with {} switches active",
+                    COMPAT_SWITCH_COUNT - 2
                 );
             } else if i == 29 {
-                // Verify pure `without_switch(29)` (`37` switches active, ONLY Switch 29 disabled!) strictly
+                // Verify pure `without_switch(29)` (`COMPAT_SWITCH_COUNT - 1` switches active, ONLY Switch 29 disabled!) strictly
                 // reverts `Number=R` on paired `-p` `ALT=.` (`AD="0"` -> `AD="0,0"`), AND disabling `{25, 29}`
                 // reverts single-sample IUPAC `ALT=.` (`AD` back to `"4,6"`):
                 let mut paired_p_off = Config {
@@ -13379,7 +13415,8 @@ mod vcf_all_alleles_and_compat_off {
                                 && c[4] == "."
                                 && c[9].split(':').nth(5) == Some("0,0")
                         }),
-                    "{sw_label}: Law 4 without_switch(29) alone (37 switches active) must revert paired -p ALT=. AD to 0,0, got:\n{vcf_ploo}"
+                    "{sw_label}: Law 4 without_switch(29) alone ({} switches active) must revert paired -p ALT=. AD to 0,0, got:\n{vcf_ploo}",
+                    COMPAT_SWITCH_COUNT - 1
                 );
                 let closure_loo =
                     CompatProfile::from_mask(full_mask & !((1u64 << 25) | (1u64 << 29)));
@@ -13391,19 +13428,20 @@ mod vcf_all_alleles_and_compat_off {
             } else {
                 assert!(
                     !target_holds(&var_loo, &vcf_loo),
-                    "{sw_label}: Law 4 without_switch({i}) must revert target behavior while 40 other switches stay active, got:\nVAR:\n{var_loo}\nVCF:\n{vcf_loo}"
+                    "{sw_label}: Law 4 without_switch({i}) must revert target behavior while {} other switches stay active, got:\nVAR:\n{var_loo}\nVCF:\n{vcf_loo}",
+                    COMPAT_SWITCH_COUNT - 1
                 );
             }
         }
 
         assert!(
             exercised.iter().all(|&b| b),
-            "every switch 0..41 must be exercised with zero skips: {exercised:?}"
+            "every switch 0..{COMPAT_SWITCH_COUNT} must be exercised with zero skips: {exercised:?}"
         );
         let elapsed = t0.elapsed();
         assert!(
             elapsed < Duration::from_secs(120),
-            "41-switch 4-law matrix hung (> 120s): {elapsed:?}"
+            "{COMPAT_SWITCH_COUNT}-switch 4-law matrix hung (> 120s): {elapsed:?}"
         );
     }
 
@@ -14952,6 +14990,952 @@ mod vcf_all_alleles_and_compat_off {
                     .starts_with("chrX\t7811821\t.\tC\tG\t")
                     && r.contains("STATUS=LikelySomatic;SAMPLE=HCC2218_BL;TYPE=SNV;DP=110;VD=3;")),
             "Switch 41 must preserve HCC2218_BL VD=3 at chrX:7811821 C>G"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* duplex capture) & `SRR6109262` (`B7`
+    ///   matched normal) processed with `bioconda::fgumi 0.9.0`, extracted in `v120_real_read_tuples.json`:
+    ///   1) `tp53_r248q_n_masked_locus` (`GRCh38` `chr17:7673791-7674433`, local `319` ==
+    ///      `chr17:7674109 G>A` *TP53* R248Q): 20 verbatim duplex tumor reads (`PF1:54791` leading
+    ///      `'N'` at local `198`, `PF1:54800` trailing `'N'` at local `487`, plus 4 reads with
+    ///      `NM in {10, 11}` due to `8..9` aligned consensus `'N'`s) and 6 matched normal reads.
+    ///   2) `low_vaf_f1r2_canonicalized_locus_7669304` (`GRCh38` `chr17:7669244-7669844`, local `61`
+    ///      == `chr17:7669304 A>T`): 20 verbatim `FLAG=99` (`F1R2`-canonicalized) duplex reads
+    ///      with `aD >= 1 && bD >= 1`.
+    #[test]
+    fn v120_switch42_srr6109255_nm_neutralization_terminal_n_and_duplex_orientation_rescue() {
+        use vardictrust_core::config::{CompatProfile, OrientationBiasConfig};
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // Part 1: SRR6109255 chr17:7674109 G>A (`local 319`) — NM neutralization, -K interaction,
+        //         terminal 'N' preservation in modify_cigar, and Tiled == Untiled prescan parity.
+        let r248q_ref = loci.refs.get("tp53_r248q").expect("tp53_r248q ref");
+        let r248q_t: Vec<&str> = loci
+            .sam_groups
+            .get("tp53_r248q_tumor")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let r248q_n: Vec<&str> = loci
+            .sam_groups
+            .get("tp53_r248q_normal")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_r248q, bam_r248q_t) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "srr_r248q_t",
+            r248q_ref,
+            &r248q_t,
+        );
+        let (_, bam_r248q_n) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "srr_r248q_n",
+            r248q_ref,
+            &r248q_n,
+        );
+
+        let base_r248q = Config {
+            reference: fa_r248q.to_string_lossy().into_owned(),
+            bam: bam_r248q_t.to_string_lossy().into_owned(),
+            sample: "PF1".to_string(),
+            sample_explicit: true,
+            region: Some("chr17:195-495".to_string()),
+            min_reads: 2,
+            freq: 0.01,
+            af_threshold: 0.01,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        };
+
+        let vcf_loo41 = run_core_vcf(&Config {
+            compat: CompatProfile::without_switch(41).unwrap(),
+            ..base_r248q.clone()
+        })
+        .expect("loo41 VCF");
+        let vcf_off = run_core_vcf(&Config {
+            compat: COMPAT_OFF,
+            ..base_r248q.clone()
+        })
+        .expect("off VCF");
+        let row_loo41 = extract_variants(&vcf_loo41)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
+            .expect("chr17:319 G>A under loo41");
+        let row_off = extract_variants(&vcf_off)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
+            .expect("chr17:319 G>A under COMPAT_OFF");
+        assert!(
+            row_loo41.contains(";DP=16;VD=12;") && row_off.contains(";DP=20;VD=16;"),
+            "Switch 42 must rescue all 4 NM>8 'N'-masked duplex ALT reads (VD 12 -> 16):\nloo41={row_loo41}\noff={row_off}"
+        );
+        // Verify INFO/NM under Switch 42 is NOT inflated by consensus 'N' bases:
+        let parse_info_nm = |row: &str| -> f64 {
+            row.split('\t')
+                .nth(7)
+                .unwrap()
+                .split(';')
+                .find_map(|kv| kv.strip_prefix("NM="))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert!(
+            parse_info_nm(&row_off) < parse_info_nm(&row_loo41) && parse_info_nm(&row_off) <= 2.0,
+            "Switch 42 must neutralize consensus 'N' NM inflation in INFO/NM: off={}, loo41={}",
+            parse_info_nm(&row_off),
+            parse_info_nm(&row_loo41)
+        );
+        // When `-K` (`include_n = true`) is set, 'N' bases ARE counted as alleles, so Switch 42 does NOT subtract them from NM:
+        let vcf_inc_n = run_core_vcf(&Config {
+            compat: COMPAT_OFF,
+            include_n: true,
+            ..base_r248q.clone()
+        })
+        .expect("include_n VCF");
+        let row_inc_n = extract_variants(&vcf_inc_n)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
+            .expect("chr17:319 G>A under include_n");
+        assert!(
+            row_inc_n.contains(";VD=12;"),
+            "-K (include_n=true) must disable 'N' NM subtraction (reverting VD to 12), got: {row_inc_n}"
+        );
+
+        // Terminal 'N' exemption in modify_cigar (isolated from NM via max_mismatches = 20):
+        // B7:68641 (NM:i:15, cD:i:40) in srr_r248q_n starts at local 61 with "AN..." against
+        // reference "AA..." (`61: A==A`, `62: N vs A`, followed by matches).
+        // Without Switch 42 (`exempt_query_n = false`), `count_start_mismatch_clip` hits `62: N != A`
+        // before reaching 3 consecutive matches (`rmch == 1 < 3`), soft-clipping `61..=62` (`2S`) and
+        // dropping local 61 coverage to 0. Under Switch 42 (`exempt_query_n = true`), `62: N` is exempt
+        // so `61: A` stays aligned (`DP = 1` in `.var` pileup)!
+        let run_pileup_61 = |compat: CompatProfile| -> String {
+            let cfg = Config {
+                reference: fa_r248q.to_string_lossy().into_owned(),
+                bam: bam_r248q_n.to_string_lossy().into_owned(),
+                sample: "B7".to_string(),
+                sample_explicit: true,
+                region: Some("chr17:61-61".to_string()),
+                pileup: true,
+                max_mismatches: 20,
+                compat,
+                ..Config::default()
+            };
+            let mut buf = Vec::new();
+            vardictrust_core::run_with_writer(&cfg, &mut buf).expect("run .var pileup 61");
+            String::from_utf8(buf).expect("utf8 .var")
+        };
+        let var_61_loo = run_pileup_61(CompatProfile::without_switch(41).unwrap());
+        let var_61_off = run_pileup_61(COMPAT_OFF);
+        assert!(
+            extract_variants(&var_61_loo).is_empty()
+                && extract_variants(&var_61_off)
+                    .iter()
+                    .any(|r| r.starts_with("chr17\t61\t.\tG\t.\t") && r.contains(";DP=1;")),
+            "Switch 42 must exempt B7:68641 'N' at local 62 so modify_cigar preserves 61 G:\nloo={var_61_loo}\noff={var_61_off}"
+        );
+
+        // Paired somatic + Tiled (tile_size = 128) == Untiled parity under Switch 42:
+        let paired_untiled = Config {
+            bam: format!("{}|{}", bam_r248q_t.display(), bam_r248q_n.display()),
+            sample: "PF1|B7".to_string(),
+            compat: COMPAT_OFF,
+            fisher: true,
+            tile_size: None,
+            ..base_r248q
+        };
+        let mut paired_tiled = paired_untiled.clone();
+        paired_tiled.tile_size = Some(128);
+        assert_eq!(
+            run_core_vcf(&paired_tiled).expect("tiled Switch 42 VCF"),
+            run_core_vcf(&paired_untiled).expect("untiled Switch 42 VCF"),
+            "Switch 42 Tiled (tile_size=128) must equal Untiled byte-for-byte"
+        );
+
+        // Part 2: SRR6109255 chr17:7669304 A>T (`local 61`) — DuplexBalanced rescues canonicalized F1R2 duplex reads from OrientationBias!
+        let l7669_ref = loci.refs.get("tp53_7669304").expect("tp53_7669304 ref");
+        let l7669_sams: Vec<&str> = loci
+            .sam_groups
+            .get("tp53_7669304")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_7669, bam_7669) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "srr_7669",
+            l7669_ref,
+            &l7669_sams,
+        );
+        let cfg_7669_base = Config {
+            reference: fa_7669.to_string_lossy().into_owned(),
+            bam: bam_7669.to_string_lossy().into_owned(),
+            sample: "PF1_7669".to_string(),
+            sample_explicit: true,
+            region: Some("chr17:50-80".to_string()),
+            realign: 0,
+            read_pos: 0.0,
+            vcf_pstd_filter: false,
+            min_reads: 2,
+            freq: 0.01,
+            af_threshold: 0.01,
+            orientation_bias: Some(OrientationBiasConfig {
+                max_af: 0.80,
+                min_sob: 0.80,
+                max_obp: 0.05,
+                filter_enabled: true,
+            }),
+            ..Config::default()
+        };
+        let vcf_7669_loo = run_core_vcf(&Config {
+            compat: CompatProfile::without_switch(41).unwrap(),
+            ..cfg_7669_base.clone()
+        })
+        .expect("7669 loo41");
+        let row_7669_loo = extract_variants(&vcf_7669_loo)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t61\t.\tA\tT\t"))
+            .expect("chr17:61 A>T under without_switch(41)");
+        assert!(
+            row_7669_loo.contains(";SOB=1\t") || row_7669_loo.contains(";SOB=1;"),
+            "without Switch 42, canonicalized fgumi flag=99 duplex reads appear 100% F1R2 (SOB=1): {row_7669_loo}"
+        );
+        let vcf_7669_off = run_core_vcf(&Config {
+            compat: COMPAT_OFF,
+            ..cfg_7669_base
+        })
+        .expect("7669 off");
+        let row_7669_off = extract_variants(&vcf_7669_off)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t61\t.\tA\tT\t"))
+            .expect("chr17:61 A>T under COMPAT_OFF");
+        assert!(
+            row_7669_off.contains(";OBP=1;SOB=0\t") || row_7669_off.contains(";OBP=1;SOB=0;"),
+            "DuplexBalanced (aD>=1 && bD>=1) under Switch 42 must split F1R2/F2R1 to OBP=1;SOB=0: {row_7669_off}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - FDA SEQC2 `FFX_IL_T_24h_1` & `FFX_IL_N_24h_2` (24-hour formalin-fixed WES on HCC1395 /
+    ///   HCC1395BL, `v120_real_read_tuples.json` `modality_14_ffpe_24h_seqc2`):
+    ///   1) `chr12:6983641 G>A` (`local 292` in `GRCh38.d1.vd1` `chr12:6983350-6983820`, `126`
+    ///      verbatim reads including dovetailed short FR fragments): `F1R2`-skewed FFPE cytosine
+    ///      deamination artifact (`FILTER=OrientationBias` under default `--orientation-bias`,
+    ///      `FILTER=PASS` under `--orientation-bias=annotate`).
+    ///   2) `chr12:7081700 C>T` (`local 211` in `GRCh38.d1.vd1` `chr12:7081490-7082150`, `52`
+    ///      verbatim tumor reads + `65` verbatim normal reads): balanced high-confidence somatic
+    ///      SNV (`STATUS=StrongSomatic`, `FILTER=PASS`).
+    #[test]
+    fn v120_seqc2_ffpe_24h_orientation_bias_and_balanced_somatic_e2e() {
+        use vardictrust_core::config::OrientationBiasConfig;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // 1. FFPE deamination artifact at chr12:6983641 G>A (`local 292`)
+        let ffpe_ref = loci.refs.get("seqc2_ffpe_6983641").unwrap();
+        let ffpe_sams: Vec<&str> = loci
+            .sam_groups
+            .get("seqc2_ffpe_6983641")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_ffpe, bam_ffpe) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "seqc2_ffpe",
+            ffpe_ref,
+            &ffpe_sams,
+        );
+
+        let cfg_ffpe = Config {
+            reference: fa_ffpe.to_string_lossy().into_owned(),
+            bam: bam_ffpe.to_string_lossy().into_owned(),
+            sample: "FFX_IL_T_24h_1".to_string(),
+            sample_explicit: true,
+            region: Some("chr12:50-420".to_string()),
+            min_reads: 2,
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat: COMPAT_OFF,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        };
+        let vcf_ffpe = run_core_vcf(&cfg_ffpe).expect("SEQC2 FFPE VCF");
+        let row_ffpe = extract_variants(&vcf_ffpe)
+            .into_iter()
+            .find(|r| r.starts_with("chr12\t292\t.\tG\tA\t"))
+            .unwrap_or_else(|| panic!("expected chr12:292 G>A in:\n{vcf_ffpe}"));
+        assert!(
+            row_ffpe
+                .split('\t')
+                .nth(6)
+                .unwrap_or("")
+                .split(';')
+                .any(|f| f == "OrientationBias"),
+            "SEQC2 FFPE artifact must trigger FILTER=OrientationBias end-to-end, got: {row_ffpe}"
+        );
+        assert!(
+            row_ffpe.contains(";SOB=1\t") || row_ffpe.contains(";SOB=1;"),
+            "expected SOB=1 on pure-F1R2 FFPE artifact, got: {row_ffpe}"
+        );
+
+        let vcf_ffpe_ann = run_core_vcf(&Config {
+            orientation_bias: Some(OrientationBiasConfig::annotate()),
+            ..cfg_ffpe
+        })
+        .expect("SEQC2 FFPE annotate VCF");
+        let row_ffpe_ann = extract_variants(&vcf_ffpe_ann)
+            .into_iter()
+            .find(|r| r.starts_with("chr12\t292\t.\tG\tA\t"))
+            .unwrap();
+        assert_eq!(row_ffpe_ann.split('\t').nth(6), Some("PASS"));
+
+        // 2. Balanced true somatic SNV at chr12:7081700 C>T (`local 211`)
+        let som_ref = loci.refs.get("seqc2_som_7081700").unwrap();
+        let som_t: Vec<&str> = loci
+            .sam_groups
+            .get("seqc2_som_7081700_tumor")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let som_n: Vec<&str> = loci
+            .sam_groups
+            .get("seqc2_som_7081700_normal")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_som, bam_som_t) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "seqc2_som_t", som_ref, &som_t);
+        let (_, bam_som_n) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "seqc2_som_n", som_ref, &som_n);
+
+        let cfg_som = Config {
+            reference: fa_som.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_som_t.display(), bam_som_n.display()),
+            sample: "FFX_IL_T_24h_1|FFX_IL_N_24h_2".to_string(),
+            sample_explicit: true,
+            region: Some("chr12:180-250".to_string()),
+            min_reads: 3,
+            freq: 0.01,
+            af_threshold: 0.01,
+            fisher: true,
+            compat: COMPAT_OFF,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        };
+        let vcf_som = run_core_vcf(&cfg_som).expect("SEQC2 paired somatic VCF");
+        let row_som = extract_variants(&vcf_som)
+            .into_iter()
+            .find(|r| r.starts_with("chr12\t211\t.\tC\tT\t"))
+            .unwrap_or_else(|| panic!("expected chr12:211 C>T in:\n{vcf_som}"));
+        assert_eq!(row_som.split('\t').nth(6), Some("PASS"));
+        assert!(
+            row_som.contains("STATUS=StrongSomatic;") || row_som.contains("STATUS=LikelySomatic;"),
+            "expected Somatic STATUS on chr12:211 C>T, got: {row_som}"
+        );
+        assert!(!row_som.ends_with(":0,0:0,0"));
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002` PacBio HiFi Revio CCS (`GRCh38_GIABv3` `chr20:9996363-10014383`, `17.8 kbp`
+    ///   & `13.6 kbp` `--eqx` CCS reads).
+    /// - NIST GIAB `HG008-T` ONT R10.4.1 Dorado v0.3.4 (`GRCh38_GIABv3` `chr20:10279131-10305249`,
+    ///   `25.9 kbp` `37S..11S` and `10.0 kbp` `35S..21S` dual-soft-clipped reads carrying somatic
+    ///   truth `chr20:10302797 A>T` == `local 23667 A>T`).
+    /// - NIST GIAB `HG002` PromethION ONT-UL (`GRCh38_GIABv3` `chr20:9996000-10120000`, `124,001 bp`,
+    ///   verbatim reads `2a72e0e2` `82S..40364S`, `36670939` `61.9 kbp`, and `b8244edc` `107.3 kbp`).
+    #[test]
+    fn v120_longread_hifi_ont_and_ont_ul_quantized_overhang_e2e() {
+        use std::collections::HashMap;
+        use vardictrust_core::bam::query_region;
+        use vardictrust_core::cigar::parse::CigarParser;
+        use vardictrust_core::config::WorkflowPreset;
+        use vardictrust_core::realign::find_bp;
+        use vardictrust_core::reference::{get_reference, Reference};
+        use vardictrust_core::regions::Region;
+        use vardictrust_core::types::{Pos0, Pos1};
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // 1. HG002 PacBio HiFi Revio (`--preset hifi`, `Tiled == Untiled`):
+        let hifi_ref = loci.refs.get("hg002_hifi").unwrap();
+        let hifi_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_hifi, bam_hifi) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hg002_hifi",
+            hifi_ref,
+            &hifi_sams,
+        );
+        let mut cfg_hifi = Config::from_preset(WorkflowPreset::Hifi);
+        cfg_hifi.reference = fa_hifi.to_string_lossy().into_owned();
+        cfg_hifi.bam = bam_hifi.to_string_lossy().into_owned();
+        cfg_hifi.sample = "HG002_HIFI".to_string();
+        cfg_hifi.sample_explicit = true;
+        cfg_hifi.region = Some("chr20:1000-14000".to_string());
+        cfg_hifi.min_reads = 2;
+        cfg_hifi.vcf_min_vd = Some(vardictrust_core::config::VcfThreshold::new(2));
+        cfg_hifi.vcf_min_depth = Some(vardictrust_core::config::VcfThreshold::new(2));
+
+        let vcf_hifi_untiled = run_core_vcf(&cfg_hifi).expect("HiFi untiled");
+        let mut cfg_hifi_tiled = cfg_hifi.clone();
+        cfg_hifi_tiled.tile_size = Some(4_096);
+        let vcf_hifi_tiled = run_core_vcf(&cfg_hifi_tiled).expect("HiFi tiled");
+        assert!(
+            extract_variants(&vcf_hifi_untiled)
+                .iter()
+                .any(|r| r.split('\t').nth(6) == Some("PASS")),
+            "HG002 HiFi must emit FILTER=PASS real germline calls, got:\n{vcf_hifi_untiled}"
+        );
+        assert_eq!(
+            vcf_hifi_tiled, vcf_hifi_untiled,
+            "--preset hifi Tiled (tile_size=4096) must equal Untiled byte-for-byte"
+        );
+
+        // 1b. Non-vacuous `MAX_LONG_READ_SCLIP_BASES == 2_048` cap on verbatim HG002 PacBio HiFi
+        // Revio read `m84039_230928_213653_s3/150738165/ccs` (`chr20:10000650`, `2885S` with
+        // `2,765` Q23+ soft-clipped bases inside `chr20:9996363-10014383`):
+        let hifi_sclip2885_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_sclip2885")
+            .expect("hg002_hifi_sclip2885 SAM group")
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (_fa_sclip2885, bam_sclip2885) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hg002_hifi_sclip2885",
+            hifi_ref,
+            &hifi_sclip2885_sams,
+        );
+        let mut hifi_chr_lens = HashMap::new();
+        hifi_chr_lens.insert("chr20".to_string(), hifi_ref.seq.len());
+        let hifi_full_reg = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(1),
+            end: Pos1(hifi_ref.seq.len() as u32),
+            gene: "HIFI_SCLIP2885".to_string(),
+            amplicon: None,
+        };
+        let mut hifi_ref_tracker = Reference::new();
+        get_reference(
+            &hifi_full_reg,
+            500,
+            &hifi_chr_lens,
+            &cfg_hifi,
+            &mut hifi_ref_tracker,
+        )
+        .expect("load hifi_ref_tracker");
+        let sclip2885_recs = query_region(
+            &bam_sclip2885,
+            "chr20",
+            Pos0(0),
+            Pos0(hifi_ref.seq.len() as u32),
+            &cfg_hifi,
+        )
+        .expect("query hg002_hifi_sclip2885");
+        assert_eq!(sclip2885_recs.len(), 1);
+        let mut hifi_parser = CigarParser::new_mut(
+            &mut hifi_ref_tracker,
+            &hifi_full_reg,
+            &cfg_hifi,
+            false,
+            0,
+            0,
+            0,
+        );
+        hifi_parser.set_chr_len(hifi_ref.seq.len() as u32);
+        hifi_parser
+            .parse_cigar(&sclip2885_recs[0])
+            .expect("parse m84039_230928_213653_s3/150738165/ccs");
+        let vd_sclip2885 = hifi_parser.into_variation_data();
+        let capped_sc = vd_sclip2885
+            .soft_clips_3_end
+            .values()
+            .find(|sc| sc.nt.len() == 2_048)
+            .expect("2885S HiFi read must record a 3' Sclip capped at exactly 2048 bases");
+        assert!(
+            capped_sc.nt.len() == 2_048
+                && capped_sc.seq.len() == 2_048
+                && capped_sc.variation.cnt >= 1,
+            "expected sc.nt.len()==2048 && sc.seq.len()==2048 && cnt>=1, got nt={}, seq={}, cnt={}",
+            capped_sc.nt.len(),
+            capped_sc.seq.len(),
+            capped_sc.variation.cnt
+        );
+
+        // 2. HG008-T ONT R10.4.1 (`37S..11S` + `35S..21S` dual-soft-clip bypass + `Tiled == Untiled`):
+        let ont8_ref = loci.refs.get("hg008_ont").unwrap();
+        let ont8_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_ont")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_ont8, bam_ont8) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "hg008_ont", ont8_ref, &ont8_sams);
+        let mut cfg_ont8 = Config::from_preset(WorkflowPreset::Ont);
+        cfg_ont8.reference = fa_ont8.to_string_lossy().into_owned();
+        cfg_ont8.bam = bam_ont8.to_string_lossy().into_owned();
+        cfg_ont8.sample = "HG008_T".to_string();
+        cfg_ont8.sample_explicit = true;
+        cfg_ont8.region = Some("chr20:15000-25000".to_string());
+        cfg_ont8.min_reads = 2;
+        cfg_ont8.vcf_min_vd = Some(vardictrust_core::config::VcfThreshold::new(2));
+        cfg_ont8.vcf_min_depth = Some(vardictrust_core::config::VcfThreshold::new(2));
+
+        let vcf_ont8_untiled = run_core_vcf(&cfg_ont8).expect("HG008 ONT untiled");
+        let mut cfg_ont8_tiled = cfg_ont8.clone();
+        cfg_ont8_tiled.tile_size = Some(4_096);
+        let vcf_ont8_tiled = run_core_vcf(&cfg_ont8_tiled).expect("HG008 ONT tiled");
+        // Without is_long_read_preset() `(10..=99)S .. >=10S` bypass, BOTH 37S..11S and 35S..21S reads are dropped!
+        assert!(
+            extract_variants(&vcf_ont8_untiled)
+                .iter()
+                .any(|r| r.starts_with("chr20\t23667\t.\tA\tT\t")
+                    && r.split('\t').nth(6) == Some("PASS")),
+            "--preset ont must bypass short-read (10..=99)S..>=10S filter and emit FILTER=PASS on somatic truth chr20:10302797 A>T (local 23667), got:\n{vcf_ont8_untiled}"
+        );
+        assert_eq!(
+            vcf_ont8_tiled, vcf_ont8_untiled,
+            "--preset ont Tiled (tile_size=4096) must equal Untiled byte-for-byte"
+        );
+
+        // 3. HG002 PromethION ONT-UL: quantized >= 64 KiB interval-subtracted overhang FASTA chunks,
+        //    MAX_LONG_READ_SCLIP_BASES = 2_048 on a real 40,364-bp soft-clip, and Tiled == Untiled!
+        let ul_ref = loci.refs.get("hg002_ont_ul").unwrap();
+        let ul_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_ont_ul")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_ul, bam_ul) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "hg002_ont_ul", ul_ref, &ul_sams);
+
+        let mut cfg_ul = Config::from_preset(WorkflowPreset::Ont);
+        cfg_ul.reference = fa_ul.to_string_lossy().into_owned();
+        cfg_ul.bam = bam_ul.to_string_lossy().into_owned();
+        cfg_ul.sample = "HG002_UL".to_string();
+        cfg_ul.sample_explicit = true;
+        cfg_ul.min_reads = 1;
+        cfg_ul.vcf_min_vd = Some(vardictrust_core::config::VcfThreshold::new(1));
+        cfg_ul.vcf_min_depth = Some(vardictrust_core::config::VcfThreshold::new(1));
+
+        // Direct CigarParser verification on tile [1, 16_000] (preloaded with 500 bp extension -> [1, 16_500]):
+        // staggered ONT-UL reads extend to ~72 kbp and ~122 kbp, spanning two 64 KiB overhang blocks!
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert("chr20".to_string(), ul_ref.seq.len());
+        let tile_reg = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(1),
+            end: Pos1(16_000),
+            gene: "UL_TILE".to_string(),
+            amplicon: None,
+        };
+        let mut ref_tracker = Reference::new();
+        get_reference(&tile_reg, 500, &chr_lens, &cfg_ul, &mut ref_tracker)
+            .expect("initial tile get_reference");
+        assert_eq!(ref_tracker.loaded_regions.len(), 1);
+
+        let ul_records = query_region(&bam_ul, "chr20", Pos0(0), Pos0(16_000), &cfg_ul)
+            .expect("query ONT-UL BAM");
+        assert_eq!(ul_records.len(), 3);
+        {
+            let mut parser =
+                CigarParser::new_mut(&mut ref_tracker, &tile_reg, &cfg_ul, false, 0, 0, 0);
+            parser.set_chr_len(ul_ref.seq.len() as u32);
+            for rec in &ul_records {
+                parser.parse_cigar(rec).expect("parse ONT-UL read");
+            }
+            let vd_ul = parser.into_variation_data();
+            // Verify all ONT-UL Sclip structures stay bounded by MAX_LONG_READ_SCLIP_BASES (2,048)
+            for sc in vd_ul
+                .soft_clips_3_end
+                .values()
+                .chain(vd_ul.soft_clips_5_end.values())
+            {
+                assert!(
+                    sc.nt.len() <= 2_048 && sc.seq.len() <= 2_048,
+                    "long-read Sclip recording must cap at MAX_LONG_READ_SCLIP_BASES (2048), got nt={}, seq={}",
+                    sc.nt.len(),
+                    sc.seq.len()
+                );
+            }
+        }
+        // Verify overhang fetches were quantized into non-overlapping >= 64 KiB (or contig-end clamped) intervals!
+        assert!(
+            ref_tracker.loaded_regions.len() >= 2 && ref_tracker.loaded_regions.len() <= 3,
+            "staggered 62 kbp + 107 kbp ONT-UL reads must load at most 2 quantized overhang chunks (not per-read duplicates), got: {:?}",
+            ref_tracker.loaded_regions
+        );
+        let contig_len_u32 = ul_ref.seq.len() as u32;
+        for pair in ref_tracker.loaded_regions.windows(2) {
+            let prev_exposed_end = if pair[0].sequence_end < contig_len_u32 {
+                pair[0].sequence_end.saturating_sub(17)
+            } else {
+                pair[0].sequence_end
+            };
+            assert_eq!(
+                pair[1].sequence_start,
+                prev_exposed_end + 1,
+                "quantized overhang chunks must subtract already-exposed intervals without overlap or seam gap: {:?}",
+                ref_tracker.loaded_regions
+            );
+        }
+        for lr in ref_tracker.loaded_regions.iter().skip(1) {
+            let exposed_end = if lr.sequence_end < contig_len_u32 {
+                lr.sequence_end.saturating_sub(17)
+            } else {
+                lr.sequence_end
+            };
+            let exposed_len = exposed_end
+                .saturating_sub(lr.sequence_start)
+                .saturating_add(1);
+            assert!(
+                exposed_len >= 65_536 || lr.sequence_end == contig_len_u32,
+                "non-terminal overhang chunk must be >= 64 KiB (65,536 bp), got exposed_len={exposed_len} on {lr:?}"
+            );
+        }
+
+        // Verify end-to-end ONT-UL `Tiled (tile_size = 32_768) == Untiled` (with dedup=false and dedup=true)!
+        for dedup_flag in [false, true] {
+            let mut ul_untiled = cfg_ul.clone();
+            ul_untiled.dedup = dedup_flag;
+            ul_untiled.region = Some("chr20:10000-90000".to_string());
+            let mut ul_tiled = ul_untiled.clone();
+            ul_tiled.tile_size = Some(32_768);
+            let ul_vcf_untiled = run_core_vcf(&ul_untiled).expect("ONT-UL untiled VCF");
+            let ul_vcf_tiled = run_core_vcf(&ul_tiled).expect("ONT-UL tiled VCF");
+            assert!(
+                extract_variants(&ul_vcf_untiled)
+                    .iter()
+                    .any(|r| r.split('\t').nth(6) == Some("PASS")),
+                "100+ kbp ONT-UL calls must emit FILTER=PASS without false static NM150 rejection, got:\n{ul_vcf_untiled}"
+            );
+            assert_eq!(
+                ul_vcf_tiled, ul_vcf_untiled,
+                "ONT-UL Tiled (tile_size=32768, dedup={dedup_flag}) must equal Untiled byte-for-byte"
+            );
+        }
+
+        // 4. `realign::find_bp` preserves exact v1.8.3 `<= 400 bp` cap even when `indel_size > 500`
+        //    under `--compat=vardictjava` / short-read `--compat=off`:
+        let mut ref_bp = Reference::new();
+        get_reference(
+            &Region {
+                chr: "chr20".to_string(),
+                start: Pos1(1),
+                end: Pos1(4_000),
+                gene: "BP".to_string(),
+                amplicon: None,
+            },
+            100,
+            &chr_lens,
+            &cfg_ul,
+            &mut ref_bp,
+        )
+        .expect("load chr20 for find_bp");
+        let target_60 = &ul_ref.seq[2_200..2_260];
+        assert_eq!(
+            find_bp(target_60, 1_000, &ref_bp, 1, "chr20", 50, contig_len_u32),
+            0,
+            "short-read indel_size=50 must stop at <=400 bp and return 0"
+        );
+        assert_eq!(
+            find_bp(target_60, 1_000, &ref_bp, 1, "chr20", 2_000, contig_len_u32),
+            0,
+            "public find_bp(..., indel_size=2000) must preserve exact v1.8.3 search_cap=400 and return 0"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Git-tracked `Colo829.chr20.DUPDiscSV.bam` (`VarDictJava/testdata/fastas/hg19.fa`,
+    ///   `chr20:47124929-47131802`), `Colo829.chr20.INVSV.bam` (`chr20:46841555-46845755`),
+    ///   and `NA21144.chrom11.INV5Disc.bam` (`VarDictJava/testdata/fastas/hs38DH.fa`,
+    ///   `11:57970876-57971275`).
+    ///
+    /// Verifies:
+    /// 1. `sv::find_dup_disc` / `find_dup_disc_paths` propagates non-zero `(f1r2, f2r1, duplex_cnt)`
+    ///    both when refining breakpoints via `current_sclip3` / `current_sclip5` on unmodified
+    ///    `Colo829.chr20.DUPDiscSV.bam` and on unrefined discordant `<DUP>` (`SVLEN=842/843`) when
+    ///    reads carry `fgumi` duplex consensus tags (`cD:i:4`, `aD:i:2`, `bD:i:2`).
+    /// 2. `sv::find_inv_disc` / `find_inv_disc_paths` propagates non-zero `(f1r2, f2r1, duplex_cnt)`
+    ///    from `invf.variation` + `invr.variation` into `<INV>` VCF records alongside split-read
+    ///    `<INV>` on `Colo829.chr20.INVSV.bam`.
+    /// 3. `-t` (`dedup: true`) pre-tile `ext_feed` reuses a single `query_region_iter` stream across
+    ///    distinct pre-tile `first_pos` reads within `16,384 bp` on `Colo829.chr20.DUPDiscSV.bam`
+    ///    while preserving byte-for-byte `Tiled == Untiled` parity.
+    #[test]
+    fn v120_fix_r1_sv_dup_and_inv_disc_propagate_f1r2_f2r1_and_dedup_ext_feed_reuse() {
+        use std::collections::HashMap;
+        use std::path::Path;
+        use tempfile::TempDir;
+        use vardictrust_core::bam::query_region;
+        use vardictrust_core::cigar::parse::CigarParser;
+        use vardictrust_core::config::{OrientationBiasConfig, COMPAT_OFF};
+        use vardictrust_core::reference::{get_reference, Reference};
+        use vardictrust_core::regions::Region;
+        use vardictrust_core::sv::find_dup_disc;
+        use vardictrust_core::types::{Pos0, Pos1};
+
+        common::ensure_fastas_converted();
+        let ws = common::data_root();
+        let hg19_fa = ws.join("VarDictJava/testdata/fastas/hg19.fa");
+        let hs38_fa = ws.join("VarDictJava/testdata/fastas/hs38DH.fa");
+        let bam_dir =
+            ws.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+        let dup_bam = bam_dir.join("Colo829.chr20.DUPDiscSV.bam");
+        let inv_bam = bam_dir.join("Colo829.chr20.INVSV.bam");
+        let inv5_bam = bam_dir.join("NA21144.chrom11.INV5Disc.bam");
+        if !hg19_fa.is_file() || !hs38_fa.is_file() || !dup_bam.is_file() || !inv_bam.is_file() {
+            return;
+        }
+
+        // Helper: copy a real git-tracked BAM slice and attach `fgumi` duplex consensus tags
+        // (`cD:i:4`, `aD:i:2`, `bD:i:2`) to every mapped record while keeping sequences, CIGARs,
+        // flags, mates, and coordinates 100% verbatim.
+        let write_duplex_tagged_bam_copy = |src_bam: &Path, dst_bam: &Path| {
+            use noodles::bam;
+            use noodles::sam::alignment::io::Write as AlignmentWrite;
+            use noodles::sam::alignment::record::data::field::Tag;
+            use noodles::sam::alignment::record_buf::data::field::Value as BufValue;
+
+            let mut reader = bam::io::reader::Builder.build_from_path(src_bam).unwrap();
+            let header = reader.read_header().unwrap();
+            let mut writer = bam::io::writer::Builder.build_from_path(dst_bam).unwrap();
+            writer.write_header(&header).unwrap();
+            let mut rec_buf = noodles::sam::alignment::RecordBuf::default();
+            while reader.read_record_buf(&header, &mut rec_buf).unwrap() > 0 {
+                rec_buf
+                    .data_mut()
+                    .insert(Tag::new(b'c', b'D'), BufValue::from(4i32));
+                rec_buf
+                    .data_mut()
+                    .insert(Tag::new(b'a', b'D'), BufValue::from(2i32));
+                rec_buf
+                    .data_mut()
+                    .insert(Tag::new(b'b', b'D'), BufValue::from(2i32));
+                writer.write_alignment_record(&header, &rec_buf).unwrap();
+            }
+            writer.try_finish().unwrap();
+            drop(writer);
+            let bam::Index::Bai(bai) = bam::fs::index(dst_bam).unwrap() else {
+                panic!("expected BAI index");
+            };
+            let bai_path = dst_bam.with_extension("bam.bai");
+            bam::bai::fs::write(&bai_path, &bai).unwrap();
+        };
+
+        let parse_sv_f1r2_f2r1 = |vcf: &str, svtype: &str| -> Vec<(String, u32, u32)> {
+            let mut out = Vec::new();
+            for line in vcf.lines().filter(|l| !l.starts_with('#')) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() < 10 || !cols[7].contains(&format!("SVTYPE={svtype}")) {
+                    continue;
+                }
+                let fmt_keys: Vec<&str> = cols[8].split(':').collect();
+                let fmt_vals: Vec<&str> = cols[9].split(':').collect();
+                let idx_f1r2 = fmt_keys.iter().position(|&k| k == "F1R2").unwrap();
+                let idx_f2r1 = fmt_keys.iter().position(|&k| k == "F2R1").unwrap();
+                let alt_f1r2: u32 = fmt_vals[idx_f1r2]
+                    .split(',')
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let alt_f2r1: u32 = fmt_vals[idx_f2r1]
+                    .split(',')
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                out.push((format!("{}:{}", cols[0], cols[1]), alt_f1r2, alt_f2r1));
+            }
+            out
+        };
+
+        let dir = TempDir::new().unwrap();
+        let dup_duplex_bam = dir.path().join("Colo829.chr20.DUPDiscSV.duplex.bam");
+        let inv5_duplex_bam = dir.path().join("NA21144.chrom11.INV5Disc.duplex.bam");
+        write_duplex_tagged_bam_copy(&dup_bam, &dup_duplex_bam);
+        write_duplex_tagged_bam_copy(&inv5_bam, &inv5_duplex_bam);
+
+        // Part 1: Direct `find_dup_disc` on real `Colo829.chr20.DUPDiscSV` reads carrying
+        // `fgumi` duplex consensus tags (`cD:i:4`, `aD:i:2`, `bD:i:2`):
+        let mut cfg_dup = Config {
+            reference: hg19_fa.to_string_lossy().into_owned(),
+            bam: dup_duplex_bam.to_string_lossy().into_owned(),
+            compat: COMPAT_OFF,
+            sv_min_len: 500,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        };
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert("chr20".to_string(), 63_025_520usize);
+        let dup_reg = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(47_124_930),
+            end: Pos1(47_131_802),
+            gene: "DUPDISC".to_string(),
+            amplicon: None,
+        };
+        let mut ref_dup = Reference::new();
+        get_reference(&dup_reg, 500, &chr_lens, &cfg_dup, &mut ref_dup).unwrap();
+        let dup_recs = query_region(
+            &dup_duplex_bam,
+            "chr20",
+            Pos0(47_124_929),
+            Pos0(47_131_802),
+            &cfg_dup,
+        )
+        .unwrap();
+        let mut dup_parser = CigarParser::new_mut(&mut ref_dup, &dup_reg, &cfg_dup, false, 0, 0, 0);
+        dup_parser.set_chr_len(63_025_520);
+        for rec in &dup_recs {
+            dup_parser.parse_cigar(rec).unwrap();
+        }
+        let mut vd_dup = dup_parser.into_variation_data();
+        vardictrust_core::sv::filter_all_sv_structures_with_config(&mut vd_dup, &cfg_dup);
+        find_dup_disc(
+            &mut vd_dup,
+            &dup_duplex_bam,
+            &mut ref_dup,
+            "chr20",
+            &cfg_dup,
+            &chr_lens,
+        )
+        .unwrap();
+        let refined_dup_vars: Vec<_> = vd_dup
+            .insertion_variants
+            .iter()
+            .flat_map(|(_, vm)| vm.map.iter())
+            .filter(|(k, _)| k.contains("<dup"))
+            .collect();
+        assert!(
+            !refined_dup_vars.is_empty()
+                && refined_dup_vars
+                    .iter()
+                    .all(|(_, v)| (v.f1r2 + v.f2r1 + v.duplex_cnt) > 0 && v.duplex_cnt > 0),
+            "find_dup_disc must propagate non-zero orientation/duplex_cnt into <dup> Variation, got: {:?}",
+            refined_dup_vars
+                .iter()
+                .map(|(k, v)| (k, v.cnt, v.f1r2, v.f2r1, v.duplex_cnt))
+                .collect::<Vec<_>>()
+        );
+
+        // Part 2: End-to-end VCF on Colo829.chr20.INVSV.bam + duplex-tagged Colo829.chr20.DUPDiscSV.bam
+        // & NA21144.chrom11.INV5Disc.bam exercising both `find_dup_disc_paths` and `find_inv_disc_paths`:
+        let vcf_colo_inv = run_core_vcf(&Config {
+            reference: hg19_fa.to_string_lossy().into_owned(),
+            bam: inv_bam.to_string_lossy().into_owned(),
+            region: Some("chr20:46841555-46845755".to_string()),
+            zero_based: true,
+            zero_based_defined: true,
+            freq: 0.001,
+            af_threshold: 0.001,
+            compat: COMPAT_OFF,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        })
+        .unwrap();
+        let colo_inv_f1r2 = parse_sv_f1r2_f2r1(&vcf_colo_inv, "INV");
+        assert!(
+            colo_inv_f1r2.iter().any(|(_, f1, f2)| *f1 > 0 && *f2 > 0),
+            "Colo829.chr20.INVSV.bam <INV> must emit non-zero F1R2/F2R1, got {colo_inv_f1r2:?}"
+        );
+
+        cfg_dup.bam = dup_duplex_bam.to_string_lossy().into_owned();
+        cfg_dup.region = Some("chr20:47124929-47131802".to_string());
+        cfg_dup.zero_based = true;
+        cfg_dup.zero_based_defined = true;
+        cfg_dup.freq = 0.001;
+        cfg_dup.af_threshold = 0.001;
+        cfg_dup.sv_min_len = 500;
+        cfg_dup.vcf_min_splitreads = 0;
+        cfg_dup.vcf_min_splitreads_explicit = true;
+        let vcf_dup_disc = run_core_vcf(&cfg_dup).unwrap();
+        let dup_disc_f1r2 = parse_sv_f1r2_f2r1(&vcf_dup_disc, "DUP");
+        assert!(
+            !dup_disc_f1r2.is_empty()
+                && dup_disc_f1r2.iter().all(|(_, f1, f2)| *f1 > 0 && *f2 > 0),
+            "find_dup_disc_paths <DUP> on duplex-tagged Colo829.chr20.DUPDiscSV.bam must propagate non-zero F1R2/F2R1, got {dup_disc_f1r2:?}"
+        );
+
+        let vcf_inv5_disc = run_core_vcf(&Config {
+            reference: hs38_fa.to_string_lossy().into_owned(),
+            bam: inv5_duplex_bam.to_string_lossy().into_owned(),
+            region: Some("11:57970876-57971275".to_string()),
+            zero_based: true,
+            zero_based_defined: true,
+            freq: 0.001,
+            af_threshold: 0.001,
+            compat: COMPAT_OFF,
+            vcf_min_splitreads: 0,
+            vcf_min_splitreads_explicit: true,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        })
+        .unwrap();
+        let inv5_disc_f1r2 = parse_sv_f1r2_f2r1(&vcf_inv5_disc, "INV");
+        assert!(
+            !inv5_disc_f1r2.is_empty()
+                && inv5_disc_f1r2.iter().all(|(_, f1, f2)| *f1 > 0 && *f2 > 0),
+            "find_inv_disc_paths <INV> on duplex-tagged NA21144.chrom11.INV5Disc.bam must propagate non-zero F1R2/F2R1, got {inv5_disc_f1r2:?}"
+        );
+
+        // Part 3: `-t` (`dedup: true`) pre-tile `ext_feed` reuse across multiple pre-tile `first_pos`
+        // groups on `Colo829.chr20.DUPDiscSV.bam` (`chr20:47124929-47131802`, `tile_size = 2_000`):
+        let dedup_untiled = Config {
+            reference: hg19_fa.to_string_lossy().into_owned(),
+            bam: dup_bam.to_string_lossy().into_owned(),
+            region: Some("chr20:47124929-47131802".to_string()),
+            zero_based: true,
+            zero_based_defined: true,
+            freq: 0.001,
+            af_threshold: 0.001,
+            dedup: true,
+            no_sv: true,
+            threads: 1,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let mut dedup_tiled = dedup_untiled.clone();
+        dedup_tiled.tile_size = Some(2_000);
+        #[cfg(feature = "profile-counters")]
+        let before_q = vardictrust_core::counters::snapshot()
+            .get(vardictrust_core::counters::Ctr::QueryRegionCalls);
+        let vcf_dedup_tiled = run_core_vcf(&dedup_tiled).unwrap();
+        #[cfg(feature = "profile-counters")]
+        let tiled_query_calls = vardictrust_core::counters::snapshot()
+            .get(vardictrust_core::counters::Ctr::QueryRegionCalls)
+            .saturating_sub(before_q);
+        let vcf_dedup_untiled = run_core_vcf(&dedup_untiled).unwrap();
+        assert_eq!(
+            vcf_dedup_tiled, vcf_dedup_untiled,
+            "dedup=true Tiled (tile_size=2000) must equal Untiled byte-for-byte"
+        );
+        #[cfg(feature = "profile-counters")]
+        assert!(
+            tiled_query_calls <= 12,
+            "dedup=true across 4 tiles must reuse ext_feed per tile instead of re-opening O(K) times per pre-tile read (got QueryRegionCalls={tiled_query_calls})"
         );
     }
 }

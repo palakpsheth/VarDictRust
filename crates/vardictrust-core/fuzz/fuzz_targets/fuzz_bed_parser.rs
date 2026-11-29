@@ -6,10 +6,13 @@ use std::io::Cursor;
 use libfuzzer_sys::fuzz_target;
 use vardictrust_core::config::{
     java_integer_decode, parse_compat_target, parse_java_number_f64, parse_java_number_i32,
-    parse_workflow_preset, validate_sample_regexp, CompatProfile, Config, VcfThreshold,
-    WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
+    parse_orientation_bias_spec, parse_workflow_preset, validate_sample_regexp, CompatProfile,
+    Config, OrientationBiasConfig, VcfThreshold, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
+    COMPAT_VARDICTJAVA_1_8_3,
 };
-use vardictrust_core::regions::{parse_bed_from_reader, parse_region_flag};
+use vardictrust_core::regions::{
+    parse_bed_from_reader, parse_region_flag, resolve_preset_col_gene,
+};
 use vardictrust_core::types::VardictError;
 
 /// Maximum accepted libFuzzer input payload (`8 KiB`) to bound per-iteration runtime.
@@ -85,17 +88,32 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
     let _ = CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT);
     let _ = CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT);
 
-    // Exercise `--preset {wgs,wes,amplicon,ctdna}` defaults + explicit `-r` / `-q` floor relaxation.
-    let presets = [
-        WorkflowPreset::Wgs,
-        WorkflowPreset::Wes,
-        WorkflowPreset::Amplicon,
-        WorkflowPreset::Ctdna,
+    // Exercise `None` + all 6 `--preset {wgs,wes,amplicon,ctdna,hifi,ont}` modes (`% 7`)
+    // plus explicit `-r` / `-q` floor relaxation.
+    let preset_choices: [Option<WorkflowPreset>; 7] = [
+        None,
+        Some(WorkflowPreset::Wgs),
+        Some(WorkflowPreset::Wes),
+        Some(WorkflowPreset::Amplicon),
+        Some(WorkflowPreset::Ctdna),
+        Some(WorkflowPreset::Hifi),
+        Some(WorkflowPreset::Ont),
     ];
-    let preset = presets[usize::from(data[0]) % presets.len()];
-    let mut preset_cfg = Config::from_preset(preset);
-    assert_eq!(preset_cfg.compat, COMPAT_OFF);
-    assert_eq!(preset_cfg.preset, Some(preset));
+    let maybe_preset = preset_choices[usize::from(data[0]) % preset_choices.len()];
+    let mut preset_cfg = match maybe_preset {
+        Some(preset) => {
+            let cfg = Config::from_preset(preset);
+            assert_eq!(cfg.compat, COMPAT_OFF);
+            assert_eq!(cfg.preset, Some(preset));
+            cfg
+        }
+        None => {
+            let cfg = Config::default();
+            assert_eq!(cfg.compat, COMPAT_VARDICTJAVA_1_8_3);
+            assert_eq!(cfg.preset, None);
+            cfg
+        }
+    };
 
     let orig_vd = preset_cfg.vcf_min_vd.as_ref().map(|t| t.value);
     let explicit_min_reads = u32::from(data.get(1).copied().unwrap_or(1) % 8);
@@ -103,24 +121,47 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
     preset_cfg.min_reads = explicit_min_reads;
     preset_cfg.base_qual = explicit_base_qual;
 
-    let explicit_vd = i32::try_from(explicit_min_reads).unwrap_or(i32::MAX);
-    if let Some(cur_vd) = orig_vd {
-        if explicit_vd < cur_vd {
-            preset_cfg.vcf_min_vd = Some(VcfThreshold::new(explicit_vd));
+    if maybe_preset.is_some() {
+        let explicit_vd = i32::try_from(explicit_min_reads).unwrap_or(i32::MAX);
+        if let Some(cur_vd) = orig_vd {
+            if explicit_vd < cur_vd {
+                preset_cfg.vcf_min_vd = Some(VcfThreshold::new(explicit_vd));
+            }
+        }
+        let cur_qmean = preset_cfg.vcf_qmean.as_ref().map_or(22.5, |t| t.value);
+        let clamped_q = explicit_base_qual.max(0.0);
+        if clamped_q < cur_qmean {
+            preset_cfg.vcf_qmean = Some(VcfThreshold::new(clamped_q));
+        }
+        if let (Some(ref vd_thr), Some(cur_vd)) = (&preset_cfg.vcf_min_vd, orig_vd) {
+            assert!(vd_thr.value >= 0 && vd_thr.value <= cur_vd && vd_thr.value <= explicit_vd);
+        }
+        if let Some(ref q_thr) = preset_cfg.vcf_qmean {
+            assert!(q_thr.value >= 0.0 && q_thr.value <= cur_qmean);
         }
     }
-    let cur_qmean = preset_cfg.vcf_qmean.as_ref().map_or(22.5, |t| t.value);
-    let clamped_q = explicit_base_qual.max(0.0);
-    if clamped_q < cur_qmean {
-        preset_cfg.vcf_qmean = Some(VcfThreshold::new(clamped_q));
-    }
+    preset_cfg.orientation_bias = match data.get(3).copied().unwrap_or(0) % 4 {
+        0 => None,
+        1 => Some(OrientationBiasConfig::default()),
+        2 => Some(OrientationBiasConfig::annotate()),
+        _ => Some(OrientationBiasConfig {
+            max_af: f64::from(data.get(4).copied().unwrap_or(10) % 101) / 100.0,
+            min_sob: f64::from(data.get(5).copied().unwrap_or(80) % 101) / 100.0,
+            max_obp: f64::from(data.get(6).copied().unwrap_or(1) % 101) / 100.0,
+            filter_enabled: (data.get(7).copied().unwrap_or(1) & 1) != 0,
+        }),
+    };
     assert!(preset_cfg.validate_vcf_thresholds().is_ok());
-    if let (Some(ref vd_thr), Some(cur_vd)) = (&preset_cfg.vcf_min_vd, orig_vd) {
-        assert!(vd_thr.value >= 0 && vd_thr.value <= cur_vd && vd_thr.value <= explicit_vd);
-    }
-    if let Some(ref q_thr) = preset_cfg.vcf_qmean {
-        assert!(q_thr.value >= 0.0 && q_thr.value <= cur_qmean);
-    }
+
+    // Also exercise out-of-range / NaN `OrientationBiasConfig` rejection in `validate_vcf_thresholds`.
+    let mut bad_ob_cfg = preset_cfg.clone();
+    bad_ob_cfg.orientation_bias = Some(OrientationBiasConfig {
+        max_af: if (data[0] & 1) == 0 { 1.5 } else { f64::NAN },
+        min_sob: 0.80,
+        max_obp: 0.01,
+        filter_enabled: true,
+    });
+    assert!(bad_ob_cfg.validate_vcf_thresholds().is_err());
 
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -129,15 +170,25 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
             ("wes", Some(WorkflowPreset::Wes)),
             ("amplicon", Some(WorkflowPreset::Amplicon)),
             ("ctdna", Some(WorkflowPreset::Ctdna)),
-            ("hifi", None),
-            ("ont", None),
+            ("hifi", Some(WorkflowPreset::Hifi)),
+            ("ont", Some(WorkflowPreset::Ont)),
+            ("invalid_preset", None),
         ] {
             match (parse_workflow_preset(tok), expected) {
                 (Ok(got), Some(exp)) => assert_eq!(got, exp),
-                (Err(VardictError::Unsupported(_)), None) => {}
+                (Err(VardictError::Parse(_)), None) => {}
                 other => panic!("unexpected parse_workflow_preset({tok:?}): {other:?}"),
             }
         }
+        assert_eq!(
+            parse_orientation_bias_spec("0.10:0.80:0.01").ok(),
+            Some(OrientationBiasConfig::default())
+        );
+        assert_eq!(
+            parse_orientation_bias_spec("ANNOTATE").ok(),
+            Some(OrientationBiasConfig::annotate())
+        );
+        assert!(parse_orientation_bias_spec("bad_spec").is_err());
         assert_eq!(
             parse_compat_target("vardictjava").ok(),
             Some(COMPAT_VARDICTJAVA_1_8_3.target)
@@ -149,6 +200,7 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
         let first_line = tok.lines().next().unwrap_or(tok);
         let _ = parse_compat_target(first_line);
         let _ = parse_workflow_preset(first_line);
+        let _ = parse_orientation_bias_spec(first_line);
         let _ = java_integer_decode(first_line);
         let _ = parse_java_number_f64(first_line);
         let _ = parse_java_number_i32(first_line);
@@ -163,10 +215,25 @@ fuzz_target!(|data: &[u8]| {
 
     fuzz_cli_and_preset_config(data);
 
-    let mut config = Config::default();
-    config.zero_based = (data[0] & 1) != 0;
-    if (data[0] & 2) != 0 {
-        config.amplicon = Some("10:0.95".to_string());
+    let preset_choices: [Option<WorkflowPreset>; 7] = [
+        None,
+        Some(WorkflowPreset::Wgs),
+        Some(WorkflowPreset::Wes),
+        Some(WorkflowPreset::Amplicon),
+        Some(WorkflowPreset::Ctdna),
+        Some(WorkflowPreset::Hifi),
+        Some(WorkflowPreset::Ont),
+    ];
+    let selected_preset = preset_choices[usize::from(data[0]) % preset_choices.len()];
+    let mut config = match selected_preset {
+        Some(p) => Config::from_preset(p),
+        None => Config::default(),
+    };
+    if selected_preset.is_none() {
+        config.zero_based = (data[0] & 1) != 0;
+        if (data[0] & 2) != 0 {
+            config.amplicon = Some("10:0.95".to_string());
+        }
     }
     config.extension = ((data[0] >> 2) as i32) - 16;
     if data.len() >= 12 {
@@ -187,8 +254,18 @@ fuzz_target!(|data: &[u8]| {
     chromosomes_lengths.insert("chrX".to_string(), 156_040_895usize);
 
     let (payload, zero_override) = if data.len() >= 5 && (data[1] & 1) != 0 {
+        let base_gene = config.col_gene;
         let cols = ColumnIndices::from_selector(data[1], data[2], data[3]);
         cols.apply_to(&mut config);
+        let explicit_gene = ((data[1] >> 4) & 0x0f > 0).then(|| usize::from((data[1] >> 4) & 0x0f));
+        config.col_gene = resolve_preset_col_gene(
+            selected_preset,
+            explicit_gene,
+            (config.col_chr, config.col_start, config.col_end),
+            config.col_seg_start,
+            config.col_seg_end,
+            base_gene,
+        );
         config.zero_based_defined = (data[3] & 0x80) != 0;
         let z_ovr = match (data[1] >> 6) & 0x03 {
             0 => None,

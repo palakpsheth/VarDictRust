@@ -17,6 +17,7 @@ manual_flatten = "allow"
 unnecessary_mut_passed = "allow"
 
 [dependencies]
+flate2 = "1"
 libfuzzer-sys = "0.4"
 noodles = { version = "0.119", features = ["bam", "cram", "sam", "fasta", "bgzf", "csi", "core"] }
 noodles-bgzf = "0.52.0"

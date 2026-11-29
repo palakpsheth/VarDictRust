@@ -759,6 +759,50 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
 
             // Apply complex variant adjustment + Switch 35 / Switch 38 normalization
             let mut out_variant = max_var.clone();
+            if gvs.is_empty() {
+                let mut sum_rf1: u64 = 0;
+                let mut sum_rf2: u64 = 0;
+                for rv in &ref_vars {
+                    sum_rf1 = sum_rf1.saturating_add(rv.ref_f1r2.max(0) as u64);
+                    sum_rf2 = sum_rf2.saturating_add(rv.ref_f2r1.max(0) as u64);
+                }
+                out_variant.f1r2 = 0;
+                out_variant.f2r1 = 0;
+                let rd = out_variant
+                    .ref_fwd_cov
+                    .max(0)
+                    .saturating_add(out_variant.ref_rev_cov.max(0));
+                let (rf1, rf2) = crate::tovars::clamp_orientation_pair_u64(sum_rf1, sum_rf2, rd);
+                out_variant.ref_f1r2 = rf1;
+                out_variant.ref_f2r1 = rf2;
+            } else {
+                let mut sum_f1: u64 = 0;
+                let mut sum_f2: u64 = 0;
+                let mut sum_rf1: u64 = 0;
+                let mut sum_rf2: u64 = 0;
+                for &(gv, _) in &gvs {
+                    if same_amplicon_allele(gv, max_var) {
+                        sum_f1 = sum_f1.saturating_add(gv.f1r2.max(0) as u64);
+                        sum_f2 = sum_f2.saturating_add(gv.f2r1.max(0) as u64);
+                        sum_rf1 = sum_rf1.saturating_add(gv.ref_f1r2.max(0) as u64);
+                        sum_rf2 = sum_rf2.saturating_add(gv.ref_f2r1.max(0) as u64);
+                    }
+                }
+                let (af1, af2) = crate::tovars::clamp_orientation_pair_u64(
+                    sum_f1,
+                    sum_f2,
+                    out_variant.pos_coverage,
+                );
+                out_variant.f1r2 = af1;
+                out_variant.f2r1 = af2;
+                let rd = out_variant
+                    .ref_fwd_cov
+                    .max(0)
+                    .saturating_add(out_variant.ref_rev_cov.max(0));
+                let (rf1, rf2) = crate::tovars::clamp_orientation_pair_u64(sum_rf1, sum_rf2, rd);
+                out_variant.ref_f1r2 = rf1;
+                out_variant.ref_f2r1 = rf2;
+            }
             out_variant.var_type = out_variant.var_type();
             out_variant.normalize_postprocess(
                 ref_ctx,
@@ -820,6 +864,24 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
             if !pos_out.is_empty() && !pos_out.iter().any(|av| av.variant.start_pos == position) {
                 if let Some(&top_ref) = ref_vars.iter().find(|rv| rv.start_pos == position) {
                     let mut ref_out = top_ref.clone();
+                    let mut sum_rf1: u64 = 0;
+                    let mut sum_rf2: u64 = 0;
+                    for rv in &ref_vars {
+                        if rv.start_pos == position {
+                            sum_rf1 = sum_rf1.saturating_add(rv.ref_f1r2.max(0) as u64);
+                            sum_rf2 = sum_rf2.saturating_add(rv.ref_f2r1.max(0) as u64);
+                        }
+                    }
+                    ref_out.f1r2 = 0;
+                    ref_out.f2r1 = 0;
+                    let rd = ref_out
+                        .ref_fwd_cov
+                        .max(0)
+                        .saturating_add(ref_out.ref_rev_cov.max(0));
+                    let (rf1, rf2) =
+                        crate::tovars::clamp_orientation_pair_u64(sum_rf1, sum_rf2, rd);
+                    ref_out.ref_f1r2 = rf1;
+                    ref_out.ref_f2r1 = rf2;
                     ref_out.var_type = String::new();
                     pos_out.push(AmpliconVariant {
                         variant: ref_out,
@@ -1450,6 +1512,18 @@ fn upsert_concordance_entry(
         .or_insert((nocov, current_flag));
 }
 
+#[derive(Clone, Copy)]
+struct AggregatedDescCandidate<'a> {
+    var: &'a Variant,
+    af_4dp: f64,
+    total_cov: i32,
+    is_good: bool,
+    sum_f1: u64,
+    sum_f2: u64,
+    sum_rf1: u64,
+    sum_rf2: u64,
+}
+
 fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>>(
     config: &Config,
     vars_per_amplicon: &[crate::javamap::JavaHashMap<i32, Vars>],
@@ -1478,7 +1552,7 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
     let mut good_variants_on_amp: BTreeMap<usize, Vec<&Variant>> = BTreeMap::new();
     let mut best_by_desc: indexmap::IndexMap<
         &str,
-        (&Variant, f64, i32, bool),
+        AggregatedDescCandidate<'_>,
         crate::variations::FxBuildHasher,
     > = indexmap::IndexMap::default();
 
@@ -1494,6 +1568,8 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
 
         let mut maxcov: i32 = 0;
         let mut best_ref: Option<&Variant> = None;
+        let mut ref_sum_f1: u64 = 0;
+        let mut ref_sum_f2: u64 = 0;
         let mut best_skipped_eq: Option<&Variant> = None;
         let mut fallback_sv: Option<&str> = None;
         let mut top_sv: Option<&str> = None;
@@ -1513,6 +1589,13 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                 .and_then(|v| v.ref_variant.as_ref())
                 .filter(|rv| !variant_overlaps_primer(rv, amp_reg, canonical_sv_anchoring));
             if let Some(rv) = ref_amp {
+                let (rv_rf1, rv_rf2) = if rv.ref_f1r2 != 0 || rv.ref_f2r1 != 0 {
+                    (rv.ref_f1r2, rv.ref_f2r1)
+                } else {
+                    (rv.f1r2, rv.f2r1)
+                };
+                ref_sum_f1 = ref_sum_f1.saturating_add(rv_rf1.max(0) as u64);
+                ref_sum_f2 = ref_sum_f2.saturating_add(rv_rf2.max(0) as u64);
                 if best_ref.is_none_or(|cur| rv.total_pos_cov > cur.total_pos_cov) {
                     best_ref = Some(rv);
                 }
@@ -1548,32 +1631,70 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                         good_vars.push(tv);
                     }
                     let af_4dp = crate::types::round_half_even_compat(tv.frequency, 4, exact_tie);
+                    let tv_f1 = tv.f1r2.max(0) as u64;
+                    let tv_f2 = tv.f2r1.max(0) as u64;
+                    let tv_rf1 = tv.ref_f1r2.max(0) as u64;
+                    let tv_rf2 = tv.ref_f2r1.max(0) as u64;
                     match best_by_desc.entry(tv.description.as_str()) {
                         indexmap::map::Entry::Vacant(e) => {
-                            e.insert((tv, af_4dp, tv.total_pos_cov, is_good));
+                            e.insert(AggregatedDescCandidate {
+                                var: tv,
+                                af_4dp,
+                                total_cov: tv.total_pos_cov,
+                                is_good,
+                                sum_f1: tv_f1,
+                                sum_f2: tv_f2,
+                                sum_rf1: tv_rf1,
+                                sum_rf2: tv_rf2,
+                            });
                             if top_sv.is_none() && !vt.sv.is_empty() {
                                 top_sv = Some(vt.sv.as_str());
                             }
                         }
                         indexmap::map::Entry::Occupied(mut e) => {
                             let cur = e.get_mut();
-                            let merged_good = cur.3 || is_good;
+                            let (sum_f1, sum_f2, sum_rf1, sum_rf2) = if is_good && !cur.is_good {
+                                (tv_f1, tv_f2, tv_rf1, tv_rf2)
+                            } else if !is_good && cur.is_good {
+                                (cur.sum_f1, cur.sum_f2, cur.sum_rf1, cur.sum_rf2)
+                            } else {
+                                (
+                                    cur.sum_f1.saturating_add(tv_f1),
+                                    cur.sum_f2.saturating_add(tv_f2),
+                                    cur.sum_rf1.saturating_add(tv_rf1),
+                                    cur.sum_rf2.saturating_add(tv_rf2),
+                                )
+                            };
+                            let merged_good = cur.is_good || is_good;
                             let better = is_good
-                                .cmp(&cur.3)
+                                .cmp(&cur.is_good)
                                 .then_with(|| {
                                     af_4dp
-                                        .partial_cmp(&cur.1)
+                                        .partial_cmp(&cur.af_4dp)
                                         .unwrap_or(std::cmp::Ordering::Equal)
                                 })
-                                .then_with(|| tv.total_pos_cov.cmp(&cur.2))
+                                .then_with(|| tv.total_pos_cov.cmp(&cur.total_cov))
                                 == std::cmp::Ordering::Greater;
                             if better {
-                                *cur = (tv, af_4dp, tv.total_pos_cov, merged_good);
+                                *cur = AggregatedDescCandidate {
+                                    var: tv,
+                                    af_4dp,
+                                    total_cov: tv.total_pos_cov,
+                                    is_good: merged_good,
+                                    sum_f1,
+                                    sum_f2,
+                                    sum_rf1,
+                                    sum_rf2,
+                                };
                                 if !vt.sv.is_empty() {
                                     top_sv = Some(vt.sv.as_str());
                                 }
                             } else {
-                                cur.3 = merged_good;
+                                cur.is_good = merged_good;
+                                cur.sum_f1 = sum_f1;
+                                cur.sum_f2 = sum_f2;
+                                cur.sum_rf1 = sum_rf1;
+                                cur.sum_rf2 = sum_rf2;
                             }
                         }
                     }
@@ -1646,7 +1767,8 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
             .position_baseline
             .insert(position, (nocov, current_flag));
 
-        for &(rep_var, _, _, _) in best_by_desc.values() {
+        for cand in best_by_desc.values() {
+            let rep_var = cand.var;
             let gdamp = count_variant_on_amplicons(rep_var, &good_variants_on_amp);
             let rep_eff_start = paired_amp_effective_start(
                 rep_var.start_pos,
@@ -1737,7 +1859,24 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
         if best_ref.is_some() || best_skipped_eq.is_some() || !best_by_desc.is_empty() {
             let mut out_vars = Vars::new();
             out_vars.ref_variant = match best_ref {
-                Some(rv) if rv.total_pos_cov > 0 || best_skipped_eq.is_none() => Some(rv.clone()),
+                Some(rv) if rv.total_pos_cov > 0 || best_skipped_eq.is_none() => {
+                    let mut rv_out = rv.clone();
+                    rv_out.f1r2 = 0;
+                    rv_out.f2r1 = 0;
+                    let rd = if rv_out.ref_fwd_cov > 0 || rv_out.ref_rev_cov > 0 {
+                        rv_out
+                            .ref_fwd_cov
+                            .max(0)
+                            .saturating_add(rv_out.ref_rev_cov.max(0))
+                    } else {
+                        rv_out.fwd.max(0).saturating_add(rv_out.rev.max(0))
+                    };
+                    let (rf1, rf2) =
+                        crate::tovars::clamp_orientation_pair_u64(ref_sum_f1, ref_sum_f2, rd);
+                    rv_out.ref_f1r2 = rf1;
+                    rv_out.ref_f2r1 = rf2;
+                    Some(rv_out)
+                }
                 _ => best_skipped_eq.map(|eq| {
                     let mut rv = Variant::new();
                     rv.start_pos = position;
@@ -1747,9 +1886,15 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     rv.var_allele.clone_from(&eq.var_allele);
                     let rf = eq.ref_fwd_cov.saturating_add(eq.fwd);
                     let rr = eq.ref_rev_cov.saturating_add(eq.rev);
+                    let rf1 = eq.ref_f1r2.max(0).saturating_add(eq.f1r2.max(0));
+                    let rf2 = eq.ref_f2r1.max(0).saturating_add(eq.f2r1.max(0));
+                    let rd = rf.max(0).saturating_add(rr.max(0));
+                    let (cl_rf1, cl_rf2) = crate::tovars::clamp_orientation_pair(rf1, rf2, rd);
                     rv.total_pos_cov = eq.total_pos_cov;
                     rv.ref_fwd_cov = rf;
                     rv.ref_rev_cov = rr;
+                    rv.ref_f1r2 = cl_rf1;
+                    rv.ref_f2r1 = cl_rf2;
                     rv.genotype = eq
                         .genotype
                         .clone()
@@ -1774,17 +1919,38 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                 }),
             };
             if !best_by_desc.is_empty() {
-                let mut ordered: Vec<(&Variant, f64, i32, bool)> =
+                let mut ordered: Vec<AggregatedDescCandidate<'_>> =
                     best_by_desc.values().copied().collect();
                 ordered.sort_by(|a, b| {
-                    b.3.cmp(&a.3)
-                        .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-                        .then_with(|| b.2.cmp(&a.2))
-                        .then_with(|| a.0.description.cmp(&b.0.description))
+                    b.is_good
+                        .cmp(&a.is_good)
+                        .then_with(|| {
+                            b.af_4dp
+                                .partial_cmp(&a.af_4dp)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| b.total_cov.cmp(&a.total_cov))
+                        .then_with(|| a.var.description.cmp(&b.var.description))
                 });
                 out_vars.variants.reserve(ordered.len());
-                for (v, _, _, _) in ordered {
-                    out_vars.variants.push(v.clone());
+                for cand in ordered {
+                    let mut out_v = cand.var.clone();
+                    let (af1, af2) = crate::tovars::clamp_orientation_pair_u64(
+                        cand.sum_f1,
+                        cand.sum_f2,
+                        out_v.pos_coverage,
+                    );
+                    out_v.f1r2 = af1;
+                    out_v.f2r1 = af2;
+                    let rd = out_v
+                        .ref_fwd_cov
+                        .max(0)
+                        .saturating_add(out_v.ref_rev_cov.max(0));
+                    let (rf1, rf2) =
+                        crate::tovars::clamp_orientation_pair_u64(cand.sum_rf1, cand.sum_rf2, rd);
+                    out_v.ref_f1r2 = rf1;
+                    out_v.ref_f2r1 = rf2;
+                    out_vars.variants.push(out_v);
                 }
             }
             if let Some(sv_str) = top_sv.or(fallback_sv) {
@@ -4483,5 +4649,215 @@ mod tests {
         let c350 = conc.resolve(99, 350, "C", "<DUP>", &seg_vec);
         assert_eq!((c200.gdamp, c200.tlamp), (2, 2));
         assert_eq!((c350.gdamp, c350.tlamp), (1, 2));
+    }
+
+    /// Real-data provenance:
+    /// - FDA `SEQC2` `FFX_IL_T_24h_1` locus `chr12:7081700 C>T` (`DP=52, VD=20, ref_f1r2=10, ref_f2r1=22,
+    ///   alt_f1r2=8, alt_f2r1=12`, `LSEQ="GCTGGGTTTCGCCATGTTGG"`, `RSEQ="CAGGCTGGTCTCGAACTCCT"`).
+    /// - Git-tracked `T7-75_S10_chr10_DEL.bam` `-p` reference pileup locus `chr10:11291565 A>A`
+    ///   (`DP=1136, VD=0, ref_fwd=611, ref_rev=525`).
+    #[test]
+    fn v120_amplicon_orientation_counts_aggregate_and_clamp_cleanly() {
+        let mut cfg = make_test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        let splice = rustc_hash::FxHashSet::default();
+
+        let amp0 = Region {
+            chr: "chr12".to_string(),
+            start: Pos1(7_081_600),
+            end: Pos1(7_081_760),
+            gene: "SEQC2_AMP0".to_string(),
+            amplicon: Some(AmpliconInfo {
+                insert_start: Pos1(7_081_620),
+                insert_end: Pos1(7_081_740),
+            }),
+        };
+        let amp1 = Region {
+            chr: "chr12".to_string(),
+            start: Pos1(7_081_650),
+            end: Pos1(7_081_810),
+            gene: "SEQC2_AMP1".to_string(),
+            amplicon: Some(AmpliconInfo {
+                insert_start: Pos1(7_081_670),
+                insert_end: Pos1(7_081_790),
+            }),
+        };
+
+        let mut v0 = make_good_variant(7_081_700, "C", "T", 0.3846);
+        v0.description = "T".to_string();
+        v0.total_pos_cov = 52;
+        v0.pos_coverage = 20;
+        v0.fwd = 20;
+        v0.rev = 0;
+        v0.ref_fwd_cov = 32;
+        v0.ref_rev_cov = 0;
+        v0.f1r2 = 20;
+        v0.f2r1 = 0;
+        v0.ref_f1r2 = 32;
+        v0.ref_f2r1 = 0;
+        v0.left_seq = "GCTGGGTTTCGCCATGTTGG".to_string();
+        v0.right_seq = "CAGGCTGGTCTCGAACTCCT".to_string();
+
+        let mut v1 = v0.clone();
+        v1.frequency = 0.3700;
+        v1.fwd = 0;
+        v1.rev = 20;
+        v1.ref_fwd_cov = 0;
+        v1.ref_rev_cov = 32;
+        v1.f1r2 = 0;
+        v1.f2r1 = 20;
+        v1.ref_f1r2 = 0;
+        v1.ref_f2r1 = 32;
+
+        let mut m0 = crate::javamap::JavaHashMap::new();
+        let mut vars0 = Vars::new();
+        vars0.variants.push(v0);
+        m0.insert(7_081_700, vars0);
+
+        let mut m1 = crate::javamap::JavaHashMap::new();
+        let mut vars1 = Vars::new();
+        vars1.variants.push(v1);
+        m1.insert(7_081_700, vars1);
+
+        let mut amps_on_pos = BTreeMap::new();
+        amps_on_pos.insert(7_081_700, vec![(0usize, &amp0), (1usize, &amp1)]);
+
+        let out = amplicon_post_process(
+            &cfg,
+            &amp0,
+            &[m0.clone(), m1.clone()],
+            &amps_on_pos,
+            &splice,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        let av = &out[0];
+        // Summed (20, 20) across amp0+amp1 proportionally clamped to VD=20 -> (10, 10); ref (32, 32) -> (16, 16)
+        assert_eq!((av.variant.f1r2, av.variant.f2r1), (10, 10));
+        assert_eq!((av.variant.ref_f1r2, av.variant.ref_f2r1), (16, 16));
+
+        let row38 = crate::output::table::amplicon_38(av, &amp0, "FFX_T", false);
+        let row40 = crate::output::table::amplicon_40(av, &amp0, "FFX_T", false);
+        assert_eq!(row38.split('\t').count(), 38);
+        assert_eq!(row40.split('\t').count(), 40);
+
+        let seg = vec![amp0.clone(), amp1.clone()];
+        let (agg_map, _) = aggregate_sample_amplicon_vars(&cfg, &seg, vec![m0, m1], &splice);
+        let agg_v = &agg_map.get(&7_081_700).expect("agg pos").variants[0];
+        assert_eq!((agg_v.f1r2, agg_v.f2r1), (10, 10));
+        assert_eq!((agg_v.ref_f1r2, agg_v.ref_f2r1), (16, 16));
+
+        // 2. Un-updated `vt.ref_variant` (`!config.pileup` when `vt.variants` is non-empty, where
+        //    `ToVarsBuilder` leaves reference counts in `fwd`/`rev` and `f1r2`/`f2r1` with `ref_* == 0`)
+        //    AND bad-amplicon (`is_good == false`) noise isolation in `aggregate_sample_amplicon_positions`:
+        let mut unupdated_ref0 = Variant::new();
+        unupdated_ref0.start_pos = 7_081_700;
+        unupdated_ref0.end_pos = 7_081_700;
+        unupdated_ref0.description = "C".to_string();
+        unupdated_ref0.total_pos_cov = 52;
+        unupdated_ref0.pos_coverage = 32;
+        unupdated_ref0.fwd = 10;
+        unupdated_ref0.rev = 22;
+        unupdated_ref0.f1r2 = 10;
+        unupdated_ref0.f2r1 = 22;
+
+        let mut unupdated_ref1 = unupdated_ref0.clone();
+        unupdated_ref1.total_pos_cov = 50;
+        unupdated_ref1.fwd = 12;
+        unupdated_ref1.rev = 20;
+        unupdated_ref1.f1r2 = 12;
+        unupdated_ref1.f2r1 = 20;
+
+        let mut good_v = make_good_variant(7_081_700, "C", "T", 0.3846);
+        good_v.description = "T".to_string();
+        good_v.total_pos_cov = 52;
+        good_v.pos_coverage = 20;
+        good_v.fwd = 8;
+        good_v.rev = 12;
+        good_v.ref_fwd_cov = 10;
+        good_v.ref_rev_cov = 22;
+        good_v.f1r2 = 8;
+        good_v.f2r1 = 12;
+        good_v.ref_f1r2 = 10;
+        good_v.ref_f2r1 = 22;
+
+        let mut bad_noise = good_v.clone();
+        bad_noise.total_pos_cov = 50;
+        bad_noise.pos_coverage = 4;
+        bad_noise.hicnt = 0;
+        bad_noise.mean_quality = 12.0;
+        bad_noise.frequency = 0.0800;
+        bad_noise.f1r2 = 4;
+        bad_noise.f2r1 = 0;
+        bad_noise.ref_f1r2 = 32;
+        bad_noise.ref_f2r1 = 0;
+
+        // Case A: `good` in amp0 first, `bad` in amp1 second
+        let mut ma0 = crate::javamap::JavaHashMap::new();
+        let mut va0 = Vars::new();
+        va0.ref_variant = Some(unupdated_ref0.clone());
+        va0.variants.push(good_v.clone());
+        ma0.insert(7_081_700, va0);
+
+        let mut ma1 = crate::javamap::JavaHashMap::new();
+        let mut va1 = Vars::new();
+        va1.ref_variant = Some(unupdated_ref1.clone());
+        va1.variants.push(bad_noise.clone());
+        ma1.insert(7_081_700, va1);
+
+        let (agg_good_first, _) =
+            aggregate_sample_amplicon_vars(&cfg, &seg, vec![ma0, ma1], &splice);
+        let entry_gf = agg_good_first.get(&7_081_700).expect("good-first pos");
+        let rv_gf = entry_gf
+            .ref_variant
+            .as_ref()
+            .expect("unupdated ref_variant");
+        assert_eq!((rv_gf.f1r2, rv_gf.f2r1), (0, 0));
+        assert_eq!(
+            (rv_gf.ref_f1r2, rv_gf.ref_f2r1),
+            (11, 21),
+            "un-updated ref_variant orientation counts must sum (10+12, 22+20) and clamp to rd=32 -> (11, 21)"
+        );
+        assert_eq!(
+            (entry_gf.variants[0].f1r2, entry_gf.variants[0].f2r1),
+            (8, 12),
+            "bad amplicon (is_good=false) must not pollute winning good amplicon alt orientation counts"
+        );
+        assert_eq!(
+            (entry_gf.variants[0].ref_f1r2, entry_gf.variants[0].ref_f2r1),
+            (10, 22),
+            "bad amplicon (is_good=false) must not pollute winning good amplicon ref orientation counts"
+        );
+
+        // Case B: `bad` in amp0 first, `good` in amp1 second (`is_good && !cur.is_good` reset)
+        let mut mb0 = crate::javamap::JavaHashMap::new();
+        let mut vb0 = Vars::new();
+        vb0.ref_variant = Some(unupdated_ref1);
+        vb0.variants.push(bad_noise);
+        mb0.insert(7_081_700, vb0);
+
+        let mut mb1 = crate::javamap::JavaHashMap::new();
+        let mut vb1 = Vars::new();
+        vb1.ref_variant = Some(unupdated_ref0);
+        vb1.variants.push(good_v);
+        mb1.insert(7_081_700, vb1);
+
+        let (agg_bad_first, _) =
+            aggregate_sample_amplicon_vars(&cfg, &seg, vec![mb0, mb1], &splice);
+        let entry_bf = agg_bad_first.get(&7_081_700).expect("bad-first pos");
+        let rv_bf = entry_bf
+            .ref_variant
+            .as_ref()
+            .expect("unupdated ref_variant");
+        assert_eq!((rv_bf.ref_f1r2, rv_bf.ref_f2r1), (11, 21));
+        assert_eq!(
+            (entry_bf.variants[0].f1r2, entry_bf.variants[0].f2r1),
+            (8, 12),
+            "good amplicon arriving after bad amplicon must reset orientation sums to good tier"
+        );
+        assert_eq!(
+            (entry_bf.variants[0].ref_f1r2, entry_bf.variants[0].ref_f2r1),
+            (10, 22)
+        );
     }
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (864 total:
-629 core lib + 110 corpus_parity + 49 engine_behavior + 2 amplicon_stream_mem
-+ 3 cram_stack + 36 CLI bin + 35 CLI integration binary tests), engine
+Verifies that all version-bearing files, workspace test counts (890 total:
+649 core lib + 110 corpus_parity + 53 engine_behavior + 2 amplicon_stream_mem
++ 3 cram_stack + 38 CLI bin + 35 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
 """
@@ -21,13 +21,13 @@ import sys
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 864,
-    "core_lib": 629,
+    "total_workspace": 890,
+    "core_lib": 649,
     "corpus_parity": 110,
-    "engine_behavior": 49,
+    "engine_behavior": 53,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
-    "cli_bin": 36,
+    "cli_bin": 38,
     "cli_integration": 35,
     "harness_self_tests": 37,
 }
@@ -285,12 +285,14 @@ EXPECTED_CLI_HEADINGS = (
     "6. Structural Variants & Complex Indels",
     "7. Performance & Concurrency",
 )
-EXPECTED_CLI_FLAG_COUNT = 92
+EXPECTED_CLI_FLAG_COUNT = 93
+EXPECTED_COMPAT_SWITCH_COUNT = 42
 
 
 def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None:
     n_flags = EXPECTED_CLI_FLAG_COUNT
     n_groups = len(EXPECTED_CLI_HEADINGS)
+    n_switches = EXPECTED_COMPAT_SWITCH_COUNT
 
     require_regex(
         repo_root,
@@ -302,8 +304,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "README.md",
-        r"`(?:87|89|90|91)` CLI flags|(?:89|90|91) CLI flags|(?:87|89|90|91)-flag|6 functional groups",
-        "README.md stale 87/89/90/91 CLI flags or 6 functional groups",
+        r"`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|(?:87|89|90|91|92)-flag|6 functional groups",
+        "README.md stale 87/89/90/91/92 CLI flags or 6 functional groups",
         errors,
     )
 
@@ -413,8 +415,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "ROADMAP.md",
-        r"`(?:87|89|90|91)`-flag CLI surface|`(?:87|89|90|91)` total CLI flags|`(?:87|89|90|91)` CLI flags|(?:89|90|91) CLI flags|(?:87|89|90|91)-flag|6 functional groups",
-        "ROADMAP.md stale 87/89/90/91-flag CLI surface or 6 functional groups",
+        r"`(?:87|89|90|91|92)`-flag CLI surface|`(?:87|89|90|91|92)` total CLI flags|`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|(?:87|89|90|91|92)-flag|6 functional groups",
+        "ROADMAP.md stale 87/89/90/91/92-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -457,8 +459,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/ecosystem-survey.md",
-        r"(?:87|89|90|91)-flag|`(?:87|89|90|91)` CLI flags|(?:89|90|91) CLI flags|6 functional groups",
-        "docs/ecosystem-survey.md stale 87/89/90/91-flag or 6 functional groups",
+        r"(?:87|89|90|91|92)-flag|`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|6 functional groups",
+        "docs/ecosystem-survey.md stale 87/89/90/91/92-flag or 6 functional groups",
         errors,
     )
 
@@ -472,8 +474,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        r"(?:87|89|90|91)-flag CLI surface|`(?:87|89|90|91)` CLI flags|(?:89|90|91) CLI flags|(?:87|89|90|91)-flag|6 functional groups",
-        "test-matrix-and-ci-audit.md stale 87/89/90/91-flag CLI surface or 6 functional groups",
+        r"(?:87|89|90|91|92)-flag CLI surface|`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|(?:87|89|90|91|92)-flag|6 functional groups",
+        "test-matrix-and-ci-audit.md stale 87/89/90/91/92-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -487,8 +489,67 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        r"(?:87|89|90|91)-flag|`(?:87|89|90|91)` CLI flags|(?:89|90|91) CLI flags|6 functional groups",
-        "wiki/Home.md stale 87/89/90/91-flag or 6 functional groups",
+        r"(?:87|89|90|91|92)-flag|`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|6 functional groups",
+        "wiki/Home.md stale 87/89/90/91/92-flag or 6 functional groups",
+        errors,
+    )
+
+    # 42-switch CompatProfile & consensus_bam_compat synchronization across docs
+    stale_41_switch_re = (
+        r"(?<![0-9–-])`?41`?\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
+        r"|(?<![0-9–-])`?41`?-switch\b"
+        r"|\ball\s+\*{0,2}`?41`?\*{0,2}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?(?:config::)?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy)"
+        r"|\bactivates\s+`?41`?\s+(?:verified|accuracy|correctness)"
+        r"|(?<![0-9–-])`?41`?\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
+    )
+    for compat_doc in (
+        "README.md",
+        "ROADMAP.md",
+        "AGENTS.md",
+        "DIVERGENCES.md",
+        "docs/migration.md",
+        "docs/upstream-bugs.md",
+        "docs/ecosystem-survey.md",
+    ):
+        require_regex(
+            repo_root,
+            compat_doc,
+            r"\bconsensus_bam_compat\b",
+            f"{compat_doc} documents Switch {n_switches} consensus_bam_compat",
+            errors,
+        )
+        forbid_regex(
+            repo_root,
+            compat_doc,
+            stale_41_switch_re,
+            f"{compat_doc} stale 41 CompatProfile switch count (expected {n_switches})",
+            errors,
+        )
+    for extra_switch_doc in (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "harness/README.md",
+        "crates/vardictrust-core/src/lib.rs",
+        "crates/vardictrust-core/src/config.rs",
+    ):
+        forbid_regex(
+            repo_root,
+            extra_switch_doc,
+            stale_41_switch_re,
+            f"{extra_switch_doc} stale 41 CompatProfile switch count (expected {n_switches})",
+            errors,
+        )
+    require_regex(
+        repo_root,
+        "wiki/Home.md",
+        rf"\b{n_switches}\s+correctness\s+switches\b",
+        f"wiki/Home.md cites {n_switches} CompatProfile correctness switches",
+        errors,
+    )
+    forbid_regex(
+        repo_root,
+        "wiki/Home.md",
+        stale_41_switch_re + r"|\ball\s+`?41`?\b",
+        f"wiki/Home.md stale 41 CompatProfile switch count (expected {n_switches})",
         errors,
     )
 
@@ -1217,7 +1278,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 92-flag / 7-group & Migration Guide surfaces
+    # G1. CLI 93-flag / 7-group, 42-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins

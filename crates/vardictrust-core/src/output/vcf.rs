@@ -708,6 +708,56 @@ const AMPLICON_INFO_HEADERS: &[&str] = &[
 const AMPLICON_FILTER_HEADER: &str =
     r#"##FILTER=<ID=AMPBIAS,Description="Indicate the variant has amplicon bias.">"#;
 
+const ORIENTATION_BIAS_INFO_HEADERS: &[&str] = &[
+    r#"##INFO=<ID=OBP,Number=1,Type=Float,Description="Fisher's exact test p-value for F1R2/F2R1 read-pair orientation bias">"#,
+    r#"##INFO=<ID=SOB,Number=1,Type=Float,Description="Symmetric read-pair orientation bias score |F1R2-F2R1|/(F1R2+F2R1) for ALT allele">"#,
+];
+
+const ORIENTATION_BIAS_FORMAT_HEADERS: &[&str] = &[
+    r#"##FORMAT=<ID=F1R2,Number=R,Type=Integer,Description="Count of F1R2 (forward R1 / reverse R2) read pairs supporting REF and ALT alleles">"#,
+    r#"##FORMAT=<ID=F2R1,Number=R,Type=Integer,Description="Count of F2R1 (reverse R1 / forward R2) read pairs supporting REF and ALT alleles">"#,
+];
+
+fn format_ob_header_threshold(
+    val: f64,
+    default_val: f64,
+    default_str: &'static str,
+) -> std::borrow::Cow<'static, str> {
+    if val.to_bits() == default_val.to_bits() {
+        return std::borrow::Cow::Borrowed(default_str);
+    }
+    if val == 0.0 {
+        return std::borrow::Cow::Borrowed("0");
+    }
+    if val == 1.0 {
+        return std::borrow::Cow::Borrowed("1");
+    }
+    let dec = format!("{val:.10}");
+    let trimmed = dec.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "0" || trimmed == "-0" {
+        return std::borrow::Cow::Owned(format!("{val:e}"));
+    }
+    let s = format!("{val}");
+    if s.contains(['e', 'E']) {
+        std::borrow::Cow::Owned(trimmed.to_string())
+    } else {
+        std::borrow::Cow::Owned(s)
+    }
+}
+
+fn write_orientation_bias_filter_header<W: Write>(
+    w: &mut W,
+    ob: crate::config::OrientationBiasConfig,
+) -> io::Result<()> {
+    let max_af = format_ob_header_threshold(ob.max_af, 0.10, "0.10");
+    let min_sob = format_ob_header_threshold(ob.min_sob, 0.80, "0.80");
+    let max_obp = format_ob_header_threshold(ob.max_obp, 0.01, "0.01");
+    writeln!(
+        w,
+        "##FILTER=<ID=OrientationBias,Description=\"F1R2/F2R1 read-pair orientation artifact (AF < {max_af}, SOB >= {min_sob}, OBP < {max_obp})\">"
+    )
+}
+
 const CANONICAL_SV_INFO_HEADERS: &[&str] = &[
     r#"##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS">"#,
     r#"##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="The length of SV in bp">"#,
@@ -777,6 +827,11 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         w,
         r#"##INFO=<ID=DUPRATE,Number=1,Type=Float,Description="Duplication rate in fraction">"#
     )?;
+    if config.orientation_bias.is_some() {
+        for line in ORIENTATION_BIAS_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
 
     let mut s_q = crate::types::StackBuf::<64>::new();
     let mut s_mapq = crate::types::StackBuf::<64>::new();
@@ -785,7 +840,6 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     let mut s_d = crate::types::StackBuf::<64>::new();
     let mut s_v = crate::types::StackBuf::<64>::new();
     let mut s_msi = crate::types::StackBuf::<64>::new();
-    let mut s_nm = crate::types::StackBuf::<64>::new();
     let mut s_c = crate::types::StackBuf::<64>::new();
 
     let qmean = header_float_label(config.vcf_qmean.as_ref(), "22.5", 22.5, &mut s_q);
@@ -795,13 +849,16 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     let total_depth = header_int_label(config.vcf_min_depth.as_ref(), "3", 3, &mut s_d);
     let var_depth = header_int_label(config.vcf_min_vd.as_ref(), "2", 2, &mut s_v);
     let opt_i = header_float_label(config.vcf_msi.as_ref(), "12", 12.0, &mut s_msi);
-    let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", 5.25, &mut s_nm);
     let opt_c = header_int_label(config.vcf_cluster_dist.as_ref(), "0", 0, &mut s_c);
 
     write_common_vcf_filter_prefix(w, qmean, map_qual_val, pmean_val, sn_val)?;
     write_common_vcf_depth_af_filters(w, config, total_depth, var_depth, false)?;
     writeln!(w, "##FILTER=<ID=MSI{},Description=\"Variant in MSI region with {} non-monomer MSI or 13 monomer MSI\">", opt_i, opt_i)?;
-    writeln!(w, "##FILTER=<ID=NM{},Description=\"Mean mismatches in reads >= {}, thus likely false positive\">", opt_m, opt_m)?;
+    if !config.is_long_read_preset() || config.vcf_max_nm.is_some() {
+        let mut s_nm = crate::types::StackBuf::<64>::new();
+        let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", 5.25, &mut s_nm);
+        writeln!(w, "##FILTER=<ID=NM{},Description=\"Mean mismatches in reads >= {}, thus likely false positive\">", opt_m, opt_m)?;
+    }
     writeln!(w, "##FILTER=<ID=InGap,Description=\"The variant is in the deletion gap, thus likely false positive\">")?;
     writeln!(
         w,
@@ -817,9 +874,19 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         "##FILTER=<ID=LongMSI,Description=\"The somatic variant is flanked by long A/T (>=14)\">"
     )?;
     writeln!(w, "{AMPLICON_FILTER_HEADER}")?;
+    if let Some(ob) = config.orientation_bias {
+        if ob.filter_enabled {
+            write_orientation_bias_filter_header(w, ob)?;
+        }
+    }
 
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(SINGLE_FORMAT_TAIL) {
         writeln!(w, "{line}")?;
+    }
+    if config.orientation_bias.is_some() {
+        for line in ORIENTATION_BIAS_FORMAT_HEADERS {
+            writeln!(w, "{line}")?;
+        }
     }
     if config.compat.canonical_sv_vcf_anchoring {
         for line in CANONICAL_SV_ALT_HEADERS {
@@ -911,7 +978,7 @@ fn format_int_threshold_filter_tag<'a>(
 }
 
 struct StackFilterList<'a> {
-    tags: [FilterTag<'a>; 16],
+    tags: [FilterTag<'a>; 20],
     len: usize,
 }
 
@@ -919,7 +986,7 @@ impl<'a> StackFilterList<'a> {
     #[inline]
     const fn new() -> Self {
         Self {
-            tags: [FilterTag::Text(""); 16],
+            tags: [FilterTag::Text(""); 20],
             len: 0,
         }
     }
@@ -1077,7 +1144,7 @@ struct ValidThresholds<'a> {
     qmean: f64,
     mapq: f64,
     sn: f64,
-    max_nm: f64,
+    max_nm: Option<f64>,
     msi: f64,
     gt_freq: f64,
     opt_c: i32,
@@ -1114,10 +1181,11 @@ impl<'a> ValidThresholds<'a> {
                 .vcf_sn
                 .as_ref()
                 .map_or(1.5, |t| sanitize_nonneg_f64(t.value, 1.5)),
-            max_nm: config
-                .vcf_max_nm
-                .as_ref()
-                .map_or(5.25, |t| sanitize_nonneg_f64(t.value, 5.25)),
+            max_nm: match config.vcf_max_nm.as_ref() {
+                Some(t) => Some(sanitize_nonneg_f64(t.value, 5.25)),
+                None if config.is_long_read_preset() => None,
+                None => Some(5.25),
+            },
             msi: config
                 .vcf_msi
                 .as_ref()
@@ -1157,7 +1225,7 @@ fn has_non_fisher_valid_filter(
         || qmean < thr.qmean
         || (mapq < thr.mapq && af < 0.8)
         || sn < thr.sn
-        || nm > thr.max_nm
+        || thr.max_nm.is_some_and(|max_nm| nm > max_nm)
     {
         return true;
     }
@@ -1172,7 +1240,111 @@ fn has_non_fisher_valid_filter(
             return true;
         }
     }
+    if orientation_bias_fires(variant, config) {
+        return true;
+    }
     false
+}
+
+#[derive(Clone, Copy)]
+struct OrientationBiasMetrics {
+    sob_r: f64,
+    obp_r: f64,
+    fires: bool,
+}
+
+#[inline]
+fn fisher_two_tailed_p(ref_f1r2: u32, ref_f2r1: u32, alt_f1r2: u32, alt_f2r1: u32) -> f64 {
+    let rf1 = i32::try_from(ref_f1r2).unwrap_or(i32::MAX);
+    let rf2 = i32::try_from(ref_f2r1).unwrap_or(i32::MAX);
+    let af1 = i32::try_from(alt_f1r2).unwrap_or(i32::MAX);
+    let af2 = i32::try_from(alt_f2r1).unwrap_or(i32::MAX);
+    crate::stats::FisherExact::new(rf1, rf2, af1, af2).get_p_value()
+}
+
+#[inline]
+fn single_alt_is_dot(v: &Variant, config: &Config) -> bool {
+    let dot_alt_compat = config.compat.strict_vcf_ad_number_r
+        || config.compat.omit_nonsv_vcf_end
+        || config.compat.canonical_vcf_gt;
+    v.ref_allele == v.var_allele || (dot_alt_compat && v.var_allele == ".")
+}
+
+#[inline]
+fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMetrics {
+    if single_alt_is_dot(v, config) {
+        return OrientationBiasMetrics {
+            sob_r: 0.0,
+            obp_r: 1.0,
+            fires: false,
+        };
+    }
+    let exact = config.compat.exact_binary_half_even;
+    let f1 = i64::from(v.f1r2.max(0));
+    let f2 = i64::from(v.f2r1.max(0));
+    let alt_tot = f1 + f2;
+    if alt_tot == 0 {
+        return OrientationBiasMetrics {
+            sob_r: 0.0,
+            obp_r: 1.0,
+            fires: false,
+        };
+    }
+    let sob_raw = (f1 - f2).unsigned_abs() as f64 / (alt_tot as f64);
+    let obp_raw = fisher_two_tailed_p(
+        v.ref_f1r2.max(0) as u32,
+        v.ref_f2r1.max(0) as u32,
+        v.f1r2.max(0) as u32,
+        v.f2r1.max(0) as u32,
+    );
+    let af_r = crate::types::round_half_even_compat(v.frequency, 4, exact);
+    let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
+    let obp_r = crate::types::round_half_even_compat(obp_raw, 5, exact);
+    let fires = config.orientation_bias.is_some_and(|ob| {
+        ob.filter_enabled && af_r < ob.max_af && sob_r >= ob.min_sob && obp_r < ob.max_obp
+    });
+    OrientationBiasMetrics {
+        sob_r,
+        obp_r,
+        fires,
+    }
+}
+
+#[inline]
+fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
+    let Some(ob) = config.orientation_bias else {
+        return false;
+    };
+    if !ob.filter_enabled || single_alt_is_dot(v, config) {
+        return false;
+    }
+    let exact = config.compat.exact_binary_half_even;
+    let f1 = i64::from(v.f1r2.max(0));
+    let f2 = i64::from(v.f2r1.max(0));
+    let alt_tot = f1 + f2;
+    if alt_tot == 0 {
+        return false;
+    }
+    let af_r = crate::types::round_half_even_compat(v.frequency, 4, exact);
+    if af_r.partial_cmp(&ob.max_af) != Some(std::cmp::Ordering::Less) {
+        return false;
+    }
+    let sob_raw = (f1 - f2).unsigned_abs() as f64 / (alt_tot as f64);
+    let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
+    if matches!(
+        sob_r.partial_cmp(&ob.min_sob),
+        None | Some(std::cmp::Ordering::Less)
+    ) {
+        return false;
+    }
+    let obp_raw = fisher_two_tailed_p(
+        v.ref_f1r2.max(0) as u32,
+        v.ref_f2r1.max(0) as u32,
+        v.f1r2.max(0) as u32,
+        v.f2r1.max(0) as u32,
+    );
+    let obp_r = crate::types::round_half_even_compat(obp_raw, 5, exact);
+    obp_r < ob.max_obp
 }
 
 #[inline]
@@ -1225,6 +1397,7 @@ fn collect_valid_filters_into<'a>(
     amp: Option<(i32, i32, i32, bool)>,
     sbf: f64,
     oddratio_str: &str,
+    precomputed_ob: Option<OrientationBiasMetrics>,
 ) -> (bool, bool) {
     let [s_f, s_p, s_q, s_mapq, s_sn, s_nm, s_msi, _s_pval] = &mut tag_scratch.slots;
     let [s_d, s_v, s_cluster] = &mut tag_scratch.int_slots;
@@ -1298,7 +1471,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if nm > thr.max_nm {
+    if thr.max_nm.is_some_and(|max_nm| nm > max_nm) {
         let tag = match config.vcf_max_nm.as_ref() {
             Some(t) => format_float_filter_tag(s_nm, "NM", t, 5.25),
             None => FilterTag::Text("NM5.25"),
@@ -1328,6 +1501,16 @@ fn collect_valid_filters_into<'a>(
         && ((hiaf <= 0.275 && msi >= 13.0) || (hiaf <= 0.2 && msi >= 8.0 && variant.msint > 1))
     {
         filters.push(FilterTag::Text("LongMSI"));
+    }
+
+    let ob_fires = match precomputed_ob {
+        Some(ob) => ob.fires,
+        None => {
+            config.orientation_bias.is_some() && evaluate_orientation_bias(variant, config).fires
+        }
+    };
+    if ob_fires {
+        filters.push(FilterTag::Text("OrientationBias"));
     }
 
     let pre_cluster_non_amp_empty = filters.is_empty();
@@ -1378,6 +1561,7 @@ pub fn filter_variant(
         amp,
         sbf,
         oddratio_str,
+        None,
     );
     filters.to_vec_strings()
 }
@@ -1455,6 +1639,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     oddratio_str: &str,
     // Amplicon columns 37-40 (GDAMP, TLAMP, NCAMP, AMPFLAG); None = simple mode.
     amp: Option<(i32, i32, i32, bool)>,
+    precomputed_ob: Option<OrientationBiasMetrics>,
     write_filter: F,
 ) -> (usize, usize) {
     buf.clear();
@@ -1468,13 +1653,9 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     };
 
     let exact_tie = config.compat.exact_binary_half_even;
-    let dot_alt_compat = config.compat.strict_vcf_ad_number_r
-        || config.compat.omit_nonsv_vcf_end
-        || config.compat.canonical_vcf_gt;
     // ref==alt (-p pileup reference calls) and (under Wave-5 VCF schema switches)
     // explicit "." var_allele become ALT ".", GT "0/0".
-    let alt_is_dot =
-        variant.ref_allele == variant.var_allele || (dot_alt_compat && variant.var_allele == ".");
+    let alt_is_dot = single_alt_is_dot(variant, config);
     let mut gt = if alt_is_dot {
         "0/0"
     } else {
@@ -1737,8 +1918,20 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         }
     }
 
+    if config.orientation_bias.is_some() {
+        let ob = precomputed_ob.unwrap_or_else(|| evaluate_orientation_bias(variant, config));
+        buf.push_str(";OBP=");
+        push_stripped_compat(buf, ob.obp_r, 5, exact_tie);
+        buf.push_str(";SOB=");
+        push_stripped_compat(buf, ob.sob_r, 4, exact_tie);
+    }
+
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
-    buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD\t");
+    if config.orientation_bias.is_some() {
+        buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1\t");
+    } else {
+        buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD\t");
+    }
     buf.push_str(gt);
     buf.push(':');
     crate::util::push_i32(buf, variant.total_pos_cov);
@@ -1770,6 +1963,20 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     crate::util::push_i32(buf, variant.fwd);
     buf.push(',');
     crate::util::push_i32(buf, variant.rev);
+    if config.orientation_bias.is_some() {
+        buf.push(':');
+        crate::util::push_i32(buf, variant.ref_f1r2.max(0));
+        if emit_vd_ad {
+            buf.push(',');
+            crate::util::push_i32(buf, variant.f1r2.max(0));
+        }
+        buf.push(':');
+        crate::util::push_i32(buf, variant.ref_f2r1.max(0));
+        if emit_vd_ad {
+            buf.push(',');
+            crate::util::push_i32(buf, variant.f2r1.max(0));
+        }
+    }
     (filter_start, filter_end)
 }
 
@@ -1802,6 +2009,7 @@ pub fn format_vcf_record_into(
         sbf,
         oddratio_str,
         amp,
+        None,
         |out| {
             if filters.is_empty() {
                 out.push_str("PASS");
@@ -1858,6 +2066,9 @@ fn format_filtered_vcf_record_into(
     // Amplicon columns 37-40 (GDAMP, TLAMP, NCAMP, AMPFLAG); None = simple mode.
     amp: Option<(i32, i32, i32, bool)>,
 ) {
+    let pre_ob = config
+        .orientation_bias
+        .map(|_| evaluate_orientation_bias(variant, config));
     let thr = ValidThresholds::from_config(config);
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
@@ -1871,6 +2082,7 @@ fn format_filtered_vcf_record_into(
         amp,
         sbf,
         oddratio_str,
+        pre_ob,
     );
     let _ = format_vcf_record_with_filter(
         buf,
@@ -1882,6 +2094,7 @@ fn format_filtered_vcf_record_into(
         sbf,
         oddratio_str,
         amp,
+        pre_ob,
         |out| filters.write_vcf_filter_field(out),
     );
 }
@@ -1904,6 +2117,9 @@ fn try_format_filtered_vcf_record_into(
     // Amplicon columns 37-40 (GDAMP, TLAMP, NCAMP, AMPFLAG); None = simple mode.
     amp: Option<(i32, i32, i32, bool)>,
 ) -> bool {
+    let pre_ob = config
+        .orientation_bias
+        .map(|_| evaluate_orientation_bias(variant, config));
     let thr = ValidThresholds::from_config(config);
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
@@ -1917,6 +2133,7 @@ fn try_format_filtered_vcf_record_into(
         amp,
         sbf,
         oddratio_str,
+        pre_ob,
     );
     if config.vcf_pass_only && !filters.is_empty() {
         buf.clear();
@@ -1932,6 +2149,7 @@ fn try_format_filtered_vcf_record_into(
         sbf,
         oddratio_str,
         amp,
+        pre_ob,
         |out| filters.write_vcf_filter_field(out),
     );
     true
@@ -2175,6 +2393,7 @@ pub fn build_single_vcf_event(
             sbf,
             oddratio_str.as_str(),
             amp,
+            None,
             |out| out.push_str("PASS"),
         );
         let line = String::from(scratch.as_str());
@@ -2226,6 +2445,9 @@ pub fn build_single_vcf_event(
     );
     let sbf = fisher.get_p_value();
     let oddratio_str = fisher.odds_ratio_buf();
+    let pre_ob = config
+        .orientation_bias
+        .map(|_| evaluate_orientation_bias(variant, config));
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
     let (pre_cluster_non_amp_empty, has_ampbias) = collect_valid_filters_into(
@@ -2238,6 +2460,7 @@ pub fn build_single_vcf_event(
         amp,
         sbf,
         oddratio_str.as_str(),
+        pre_ob,
     );
 
     let (filter_start, filter_end) = format_vcf_record_with_filter(
@@ -2250,6 +2473,7 @@ pub fn build_single_vcf_event(
         sbf,
         oddratio_str.as_str(),
         amp,
+        pre_ob,
         |out| filters.write_vcf_filter_field(out),
     );
     let line = String::from(scratch.as_str());
@@ -2595,6 +2819,11 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
+    if config.orientation_bias.is_some() {
+        for line in ORIENTATION_BIAS_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
 
     // ports var2vcf_paired.pl:76-93 (zero heap String allocations)
     let mut s_q = crate::types::StackBuf::<64>::new();
@@ -2604,7 +2833,6 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     let mut s_d = crate::types::StackBuf::<64>::new();
     let mut s_v = crate::types::StackBuf::<64>::new();
     let mut s_msi = crate::types::StackBuf::<64>::new();
-    let mut s_nm = crate::types::StackBuf::<64>::new();
     let mut s_c = crate::types::StackBuf::<64>::new();
     let mut s_pval = crate::types::StackBuf::<64>::new();
 
@@ -2620,7 +2848,6 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     );
     let min_vd = header_int_label(config.vcf_min_vd.as_ref(), "3", PAIRED_VAR_DEPTH, &mut s_v);
     let opt_i = header_float_label(config.vcf_msi.as_ref(), "12", PAIRED_OPT_I, &mut s_msi);
-    let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", PAIRED_OPT_M, &mut s_nm);
     let opt_c = header_int_label(config.vcf_cluster_dist.as_ref(), "0", 0, &mut s_c);
     write_vcf_pval_label(&mut s_pval, config);
     let pval_lbl = s_pval.as_str();
@@ -2643,10 +2870,14 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
         w,
         r#"##FILTER=<ID=MSI{opt_i},Description="Variant in MSI region with {opt_i} non-monomer MSI or 12 monomer MSI">"#
     )?;
-    writeln!(
-        w,
-        r#"##FILTER=<ID=NM{opt_m},Description="Mean mismatches in reads >= {opt_m}, thus likely false positive">"#
-    )?;
+    if !config.is_long_read_preset() || config.vcf_max_nm.is_some() {
+        let mut s_nm = crate::types::StackBuf::<64>::new();
+        let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", PAIRED_OPT_M, &mut s_nm);
+        writeln!(
+            w,
+            r#"##FILTER=<ID=NM{opt_m},Description="Mean mismatches in reads >= {opt_m}, thus likely false positive">"#
+        )?;
+    }
     writeln!(
         w,
         r#"##FILTER=<ID=InGap,Description="The somatic variant is in the deletion gap, thus likely false positive">"#
@@ -2666,10 +2897,20 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     if paired_amp_hdr {
         writeln!(w, "{AMPLICON_FILTER_HEADER}")?;
     }
+    if let Some(ob) = config.orientation_bias {
+        if ob.filter_enabled {
+            write_orientation_bias_filter_header(w, ob)?;
+        }
+    }
 
     // ports var2vcf_paired.pl:94-112
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(PAIRED_FORMAT_TAIL) {
         writeln!(w, "{line}")?;
+    }
+    if config.orientation_bias.is_some() {
+        for line in ORIENTATION_BIAS_FORMAT_HEADERS {
+            writeln!(w, "{line}")?;
+        }
     }
     if config.compat.canonical_sv_vcf_anchoring {
         for line in CANONICAL_SV_ALT_HEADERS {
@@ -2856,6 +3097,7 @@ struct PairedSampleFmtOpts {
     fisher: bool,
     exact_binary_half_even: bool,
     emit_vd_ad: bool,
+    orientation_bias: bool,
 }
 
 /// Append one per-sample FORMAT column directly into `buf` without clearing it.
@@ -2924,6 +3166,20 @@ fn push_paired_sample_field(
     } else {
         buf.push('0');
     }
+    if opts.orientation_bias {
+        buf.push(':');
+        crate::util::push_i32(buf, v.ref_f1r2.max(0));
+        if opts.emit_vd_ad {
+            buf.push(',');
+            crate::util::push_i32(buf, v.f1r2.max(0));
+        }
+        buf.push(':');
+        crate::util::push_i32(buf, v.ref_f2r1.max(0));
+        if opts.emit_vd_ad {
+            buf.push(',');
+            crate::util::push_i32(buf, v.f2r1.max(0));
+        }
+    }
 }
 
 /// Per-sample FORMAT string, written into `buf` (cleared first).
@@ -2951,6 +3207,7 @@ fn paired_sample_field_into(
             fisher,
             exact_binary_half_even: false,
             emit_vd_ad: true,
+            orientation_bias: false,
         },
     );
 }
@@ -3078,10 +3335,11 @@ pub fn format_paired_vcf_record(
         .vcf_sn
         .as_ref()
         .map_or(PAIRED_SN, |t| sanitize_nonneg_f64(t.value, PAIRED_SN));
-    let eff_nm = config
-        .vcf_max_nm
-        .as_ref()
-        .map_or(PAIRED_OPT_M, |t| sanitize_nonneg_f64(t.value, PAIRED_OPT_M));
+    let eff_nm: Option<f64> = match config.vcf_max_nm.as_ref() {
+        Some(t) => Some(sanitize_nonneg_f64(t.value, PAIRED_OPT_M)),
+        None if config.is_long_read_preset() => None,
+        None => Some(PAIRED_OPT_M),
+    };
     let eff_msi = config
         .vcf_msi
         .as_ref()
@@ -3103,11 +3361,13 @@ pub fn format_paired_vcf_record(
             || crate::types::round_half_even_compat(v2.mean_mapping_quality, 1, exact_tie)
                 < eff_mapq
             || crate::types::round_half_even_compat(v2.hq_lq_ratio, 3, exact_tie) < eff_sn
-            || crate::types::round_half_even_compat(
-                if v2.nm > 0.0 { v2.nm } else { 0.0 },
-                1,
-                exact_tie,
-            ) >= eff_nm);
+            || eff_nm.is_some_and(|max_nm| {
+                crate::types::round_half_even_compat(
+                    if v2.nm > 0.0 { v2.nm } else { 0.0 },
+                    1,
+                    exact_tie,
+                ) >= max_nm
+            }));
 
     let dot_alt_compat = config.compat.strict_vcf_ad_number_r
         || config.compat.omit_nonsv_vcf_end
@@ -3212,7 +3472,7 @@ pub fn format_paired_vcf_record(
                 filters.push(FilterTag::Text("SN1.5"));
             }
         }
-        if nm1 >= eff_nm {
+        if eff_nm.is_some_and(|max_nm| nm1 >= max_nm) {
             if let Some(ref nm_thr) = config.vcf_max_nm {
                 filters.push(format_float_filter_tag(s_nm, "NM", nm_thr, PAIRED_OPT_M));
             } else {
@@ -3295,6 +3555,23 @@ pub fn format_paired_vcf_record(
     if compute_ampbias(amp_tuple) {
         filters.push(FilterTag::Text("AMPBIAS"));
     }
+    let paired_ob = if config.orientation_bias.is_some() {
+        let ob = if alt_is_dot {
+            OrientationBiasMetrics {
+                sob_r: 0.0,
+                obp_r: 1.0,
+                fires: false,
+            }
+        } else {
+            evaluate_orientation_bias(v1, config)
+        };
+        if !alt_is_dot && status.contains("Somatic") && ob.fires {
+            filters.push(FilterTag::Text("OrientationBias"));
+        }
+        Some(ob)
+    } else {
+        None
+    };
 
     let (mut gt, mut gtm) = if alt_is_dot {
         ("0/0", "0/0")
@@ -3437,14 +3714,27 @@ pub fn format_paired_vcf_record(
     if indel_likely {
         line.push_str(";InDelLikely");
     }
+    if let Some(ob) = paired_ob {
+        line.push_str(";OBP=");
+        push_stripped_compat(&mut line, ob.obp_r, 5, exact_tie);
+        line.push_str(";SOB=");
+        push_stripped_compat(&mut line, ob.sob_r, 4, exact_tie);
+    }
 
-    line.push_str(
-        "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM\t",
-    );
+    if config.orientation_bias.is_some() {
+        line.push_str(
+            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:F1R2:F2R1\t",
+        );
+    } else {
+        line.push_str(
+            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM\t",
+        );
+    }
     let sample_opts = PairedSampleFmtOpts {
         fisher: config.fisher,
         exact_binary_half_even: exact_tie,
         emit_vd_ad: !(config.compat.strict_vcf_ad_number_r && alt_is_dot),
+        orientation_bias: config.orientation_bias.is_some(),
     };
     push_paired_sample_field(&mut line, v1, gt, p1, &or1, sample_opts);
     line.push('\t');
@@ -6110,6 +6400,7 @@ mod tests {
                 *amp,
                 sbf,
                 odd_buf.as_str(),
+                None,
             );
             let var_type = if variant.var_type.is_empty() {
                 "REF"
@@ -8747,6 +9038,548 @@ mod tests {
         assert!(
             paired_str.contains("##source=VarDict_v1.8.2\n##VarDictRustCompat=off\n"),
             "paired VCF header must stamp ##VarDictRustCompat=off when any compat switch differs from COMPAT_VARDICTJAVA_1_8_3:\n{paired_str}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - FDA `SEQC2` `FFX_IL_T_24h_1` / `FFX_IL_N_24h_2` 24h FFPE WES (`v120_real_read_tuples.json`
+    ///   `modality_14_ffpe_24h_seqc2`):
+    ///   1. Deamination artifact `chr12:6983641 G>A` (`DP=123, VD=4, AF=0.0325, ref_f1r2=12,
+    ///      ref_f2r1=107, alt_f1r2=4, alt_f2r1=0, SOB=1.0, OBP=0.00020047...`,
+    ///      `LSEQ="ACGCAGCCCAGAGGGAGAGA"`, `RSEQ="AAAAAAAAAACAACATACAT"`).
+    ///   2. Balanced true somatic `chr12:7081700 C>T` (`DP=52, VD=20, AF=0.3846, ref_f1r2=10,
+    ///      ref_f2r1=22, alt_f1r2=8, alt_f2r1=12, SOB=0.2, OBP=0.56051...`,
+    ///      `LSEQ="GCTGGGTTTCGCCATGTTGG"`, `RSEQ="CAGGCTGGTCTCGAACTCCT"`).
+    /// - ENA `PRJNA412416` `SRR6109255` CRISPR-DS *TP53* `fgumi 0.9.0` duplex consensus locus
+    ///   `chr17:7669304 A>T` (`AF=0.0579`, `ref_f1r2=112, ref_f2r1=111`, duplex-balanced `alt=(7,6)`
+    ///   vs raw `F1R2`-canonicalized `alt=(13,0)`).
+    /// - Git-tracked `NA12889.chrom20.StrSomSamSpec.bam` (`20:43246964 G>T`, `DP=553, VD=2`, unpaired
+    ///   `alt_tot=0`) and `T7-75_S10_chr10_DEL.bam` (`10:11291565 A>A` `-p` `ALT == "."`).
+    #[test]
+    fn v120_orientation_bias_ffpe_duplex_unpaired_and_pileup_vcf_contract() {
+        let contigs = vec![
+            ("chr12".to_string(), Some(133_275_309u64)),
+            ("chr17".to_string(), Some(83_257_441u64)),
+            ("20".to_string(), Some(64_444_167u64)),
+            ("10".to_string(), Some(130_694_993u64)),
+        ];
+        let cfg_ob = Config {
+            sample: "FFX_IL_T_24h_1|FFX_IL_N_24h_2".to_string(),
+            freq: 0.01,
+            af_threshold: 0.01,
+            compat: crate::config::COMPAT_OFF,
+            orientation_bias: Some(crate::config::OrientationBiasConfig::default()),
+            ..Config::default()
+        };
+
+        // 1. Headers: exact 5 lines when `orientation_bias == Some(default)`, zero `##VarDictRustUmi`, absent when `None`
+        let mut single_hdr = Vec::new();
+        print_vcf_header_with_contigs(&mut single_hdr, &cfg_ob, &contigs).unwrap();
+        let single_hdr_s = String::from_utf8(single_hdr).unwrap();
+        let mut paired_hdr = Vec::new();
+        print_paired_vcf_header_with_contigs(&mut paired_hdr, &cfg_ob, &contigs).unwrap();
+        let paired_hdr_s = String::from_utf8(paired_hdr).unwrap();
+        for hdr in [&single_hdr_s, &paired_hdr_s] {
+            assert!(hdr.contains(r#"##INFO=<ID=OBP,Number=1,Type=Float,Description="Fisher's exact test p-value for F1R2/F2R1 read-pair orientation bias">"#));
+            assert!(hdr.contains(r#"##INFO=<ID=SOB,Number=1,Type=Float,Description="Symmetric read-pair orientation bias score |F1R2-F2R1|/(F1R2+F2R1) for ALT allele">"#));
+            assert!(hdr.contains(r#"##FORMAT=<ID=F1R2,Number=R,Type=Integer,Description="Count of F1R2 (forward R1 / reverse R2) read pairs supporting REF and ALT alleles">"#));
+            assert!(hdr.contains(r#"##FORMAT=<ID=F2R1,Number=R,Type=Integer,Description="Count of F2R1 (reverse R1 / forward R2) read pairs supporting REF and ALT alleles">"#));
+            assert!(hdr.contains(r#"##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.10, SOB >= 0.80, OBP < 0.01)">"#));
+            assert!(!hdr.contains("VarDictRustUmi"));
+        }
+        let mut cfg_default = cfg_ob.clone();
+        cfg_default.orientation_bias = None;
+        let mut def_hdr = Vec::new();
+        print_vcf_header_with_contigs(&mut def_hdr, &cfg_default, &contigs).unwrap();
+        let def_hdr_s = String::from_utf8(def_hdr).unwrap();
+        assert!(!def_hdr_s.contains("ID=OBP"));
+        assert!(!def_hdr_s.contains("ID=SOB"));
+        assert!(!def_hdr_s.contains("ID=F1R2"));
+        assert!(!def_hdr_s.contains("OrientationBias"));
+
+        // 2. SEQC2 FFPE C>T (G>A) artifact at chr12:6983641 vs balanced somatic at chr12:7081700
+        let reg_chr12 = Region {
+            chr: "chr12".to_string(),
+            start: crate::types::Pos1(6_983_500),
+            end: crate::types::Pos1(7_081_800),
+            gene: "SEQC2".to_string(),
+            amplicon: None,
+        };
+        let mut ffpe_art = Variant::new();
+        ffpe_art.description = "A".to_string();
+        ffpe_art.var_type = "SNV".to_string();
+        ffpe_art.start_pos = 6_983_641;
+        ffpe_art.end_pos = 6_983_641;
+        ffpe_art.ref_allele = "G".to_string();
+        ffpe_art.var_allele = "A".to_string();
+        ffpe_art.total_pos_cov = 123;
+        ffpe_art.pos_coverage = 4;
+        ffpe_art.hicnt = 4;
+        ffpe_art.hicov = 123;
+        ffpe_art.fwd = 2;
+        ffpe_art.rev = 2;
+        ffpe_art.ref_fwd_cov = 60;
+        ffpe_art.ref_rev_cov = 59;
+        ffpe_art.bias = "2;2".to_string();
+        ffpe_art.frequency = 0.0325;
+        ffpe_art.hi_freq = 0.0325;
+        ffpe_art.mean_position = 28.0;
+        ffpe_art.pstd = true;
+        ffpe_art.mean_quality = 38.0;
+        ffpe_art.qstd = true;
+        ffpe_art.mean_mapping_quality = 60.0;
+        ffpe_art.hq_lq_ratio = 8.0;
+        ffpe_art.nm = 1.0;
+        ffpe_art.left_seq = "ACGCAGCCCAGAGGGAGAGA".to_string();
+        ffpe_art.right_seq = "AAAAAAAAAACAACATACAT".to_string();
+        ffpe_art.ref_f1r2 = 12;
+        ffpe_art.ref_f2r1 = 107;
+        ffpe_art.f1r2 = 4;
+        ffpe_art.f2r1 = 0;
+
+        let mut cfg_single = cfg_ob.clone();
+        cfg_single.sample = "FFX_IL_T_24h_1".to_string();
+        let mut scratch = String::new();
+        let ev_ffpe =
+            build_single_vcf_event(&mut scratch, &ffpe_art, &reg_chr12, &cfg_single, None);
+        let SingleVcfEvent::Record(rec_ffpe) = ev_ffpe else {
+            panic!("expected Record for FFPE artifact");
+        };
+        assert_eq!(rec_ffpe.filter_str(), "OrientationBias");
+        assert!(!rec_ffpe.pre_cluster_empty());
+        assert!(rec_ffpe.as_str().contains(";OBP=0.0002;SOB=1\t"));
+        assert!(rec_ffpe
+            .as_str()
+            .contains("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1\t"));
+        assert!(rec_ffpe.as_str().ends_with(":12,4:107,0"));
+
+        // Under `--pass-only`, FFPE artifact is skipped (`SingleVcfEvent::Skip`)
+        let mut cfg_single_pass = cfg_single.clone();
+        cfg_single_pass.vcf_pass_only = true;
+        assert_eq!(
+            build_single_vcf_event(&mut scratch, &ffpe_art, &reg_chr12, &cfg_single_pass, None),
+            SingleVcfEvent::Skip
+        );
+
+        // Paired somatic: triggers `OrientationBias` even when normal `VD == 0` AND even when `normal_clean == true`!
+        let mut norm_wt = Variant::new();
+        norm_wt.start_pos = 6_983_641;
+        norm_wt.end_pos = 6_983_641;
+        norm_wt.ref_allele = "G".to_string();
+        norm_wt.var_allele = "G".to_string();
+        norm_wt.total_pos_cov = 95;
+        norm_wt.pos_coverage = 0;
+        norm_wt.ref_fwd_cov = 48;
+        norm_wt.ref_rev_cov = 47;
+        norm_wt.ref_f1r2 = 45;
+        norm_wt.ref_f2r1 = 50;
+        let sv_ffpe_vd0 = crate::postprocess::somatic::SomaticVariant {
+            variant1: ffpe_art.clone(),
+            variant2: Some(norm_wt),
+            status: "StrongSomatic".to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let prec_vd0 = format_paired_vcf_record(&sv_ffpe_vd0, "chr12", &cfg_ob);
+        assert_eq!(prec_vd0.filter_str(), "OrientationBias");
+        assert!(prec_vd0.as_str().contains(";OBP=0.0002;SOB=1\t"));
+        assert!(prec_vd0.as_str().contains(":F1R2:F2R1\t"));
+        assert!(prec_vd0.as_str().contains(":12,4:107,0\t"));
+        assert!(prec_vd0.as_str().ends_with(":45,0:50,0"));
+        assert!(
+            finish_paired_records_with_pass_only(vec![prec_vd0], 0, true).is_empty(),
+            "--pass-only must drop paired OrientationBias record"
+        );
+
+        // Paired somatic with `normal_clean == true` (`--vcf-min-vd 0 -f 0`) and `LikelySomatic`:
+        // `OrientationBias` is evaluated OUTSIDE `if !normal_clean`, so it MUST NOT be rescued to PASS!
+        let mut cfg_ob_clean_norm = cfg_ob.clone();
+        cfg_ob_clean_norm.af_threshold = 0.0;
+        cfg_ob_clean_norm.vcf_min_vd = Some(crate::config::VcfThreshold::new(0));
+        cfg_ob_clean_norm.vcf_min_depth = Some(crate::config::VcfThreshold::new(0));
+        let mut clean_n = ffpe_art.clone();
+        clean_n.pos_coverage = 0;
+        clean_n.frequency = 0.0;
+        clean_n.f1r2 = 0;
+        clean_n.f2r1 = 0;
+        let sv_ffpe_clean_n = crate::postprocess::somatic::SomaticVariant {
+            variant1: ffpe_art.clone(),
+            variant2: Some(clean_n),
+            status: "LikelySomatic".to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let prec_clean_n = format_paired_vcf_record(&sv_ffpe_clean_n, "chr12", &cfg_ob_clean_norm);
+        assert_eq!(
+            prec_clean_n.filter_str(),
+            "OrientationBias",
+            "normal_clean rescue must NOT clear OrientationBias on Somatic status"
+        );
+
+        // Paired somatic missing-sample `None` fallback (`ZERO_VARIANT`) emits `:0,0:0,0`
+        let sv_missing_n = crate::postprocess::somatic::SomaticVariant {
+            variant1: ffpe_art.clone(),
+            variant2: None,
+            status: "SampleSpecific".to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let prec_missing_n = format_paired_vcf_record(&sv_missing_n, "chr12", &cfg_ob);
+        assert!(prec_missing_n.as_str().ends_with(":0,0:0,0"));
+
+        // Balanced somatic locus chr12:7081700 C>T -> PASS (`SOB=0.2, OBP=0.56051`)
+        let mut bal_som = ffpe_art.clone();
+        bal_som.description = "T".to_string();
+        bal_som.start_pos = 7_081_700;
+        bal_som.end_pos = 7_081_700;
+        bal_som.ref_allele = "C".to_string();
+        bal_som.var_allele = "T".to_string();
+        bal_som.total_pos_cov = 52;
+        bal_som.pos_coverage = 20;
+        bal_som.hicnt = 20;
+        bal_som.hicov = 52;
+        bal_som.fwd = 8;
+        bal_som.rev = 12;
+        bal_som.ref_fwd_cov = 10;
+        bal_som.ref_rev_cov = 22;
+        bal_som.frequency = 0.3846;
+        bal_som.hi_freq = 0.3846;
+        bal_som.left_seq = "GCTGGGTTTCGCCATGTTGG".to_string();
+        bal_som.right_seq = "CAGGCTGGTCTCGAACTCCT".to_string();
+        bal_som.ref_f1r2 = 10;
+        bal_som.ref_f2r1 = 22;
+        bal_som.f1r2 = 8;
+        bal_som.f2r1 = 12;
+        let sv_bal = crate::postprocess::somatic::SomaticVariant {
+            variant1: bal_som,
+            variant2: None,
+            status: "StrongSomatic".to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let prec_bal = format_paired_vcf_record(&sv_bal, "chr12", &cfg_ob);
+        assert_eq!(prec_bal.filter_str(), "PASS");
+        assert!(prec_bal.as_str().contains(";OBP=0.56051;SOB=0.2\t"));
+
+        // 3. SRR6109255 chr17:7669304 A>T (`AF=0.0579`): duplex-balanced `(7, 6)` -> PASS vs raw `F1R2` `(13, 0)` -> OrientationBias
+        let reg_chr17 = Region {
+            chr: "chr17".to_string(),
+            start: crate::types::Pos1(7_669_244),
+            end: crate::types::Pos1(7_669_844),
+            gene: "TP53".to_string(),
+            amplicon: None,
+        };
+        let mut srr_dup = ffpe_art.clone();
+        srr_dup.description = "T".to_string();
+        srr_dup.start_pos = 7_669_304;
+        srr_dup.end_pos = 7_669_304;
+        srr_dup.ref_allele = "A".to_string();
+        srr_dup.var_allele = "T".to_string();
+        srr_dup.total_pos_cov = 236;
+        srr_dup.pos_coverage = 13;
+        srr_dup.hicnt = 13;
+        srr_dup.hicov = 236;
+        srr_dup.fwd = 13;
+        srr_dup.rev = 0;
+        srr_dup.ref_fwd_cov = 223;
+        srr_dup.ref_rev_cov = 0;
+        srr_dup.bias = "0;0".to_string();
+        srr_dup.frequency = 0.0579;
+        srr_dup.hi_freq = 0.0579;
+        srr_dup.left_seq = "GAAGTGGGCCCCTACCTAGA".to_string();
+        srr_dup.right_seq = "ATGTGGCTGATTGTAAACTA".to_string();
+        srr_dup.ref_f1r2 = 112;
+        srr_dup.ref_f2r1 = 111;
+        srr_dup.f1r2 = 7;
+        srr_dup.f2r1 = 6;
+        let SingleVcfEvent::Record(rec_dup_bal) =
+            build_single_vcf_event(&mut scratch, &srr_dup, &reg_chr17, &cfg_single, None)
+        else {
+            panic!("expected Record for SRR6109255 duplex");
+        };
+        assert_eq!(rec_dup_bal.filter_str(), "PASS");
+        assert!(rec_dup_bal.as_str().contains(";OBP=1;SOB=0.0769\t"));
+
+        let mut srr_raw_f1r2 = srr_dup.clone();
+        srr_raw_f1r2.f1r2 = 13;
+        srr_raw_f1r2.f2r1 = 0;
+        let SingleVcfEvent::Record(rec_dup_unbal) =
+            build_single_vcf_event(&mut scratch, &srr_raw_f1r2, &reg_chr17, &cfg_single, None)
+        else {
+            panic!("expected Record for un-balanced F1R2");
+        };
+        assert_eq!(rec_dup_unbal.filter_str(), "OrientationBias");
+        assert!(
+            rec_dup_unbal.as_str().contains(";OBP=0.00023;SOB=1\t"),
+            "expected two-sided hypergeometric OBP=0.00023, got: {}",
+            rec_dup_unbal.as_str()
+        );
+
+        // Rounding boundary agreement: `AF = 0.09996` rounds at 4dp to `0.1`, so `INFO/AF=0.1`
+        // and `FILTER=PASS` agree without boundary contradiction (`af_r < 0.10` is false).
+        let mut srr_af_bound = srr_raw_f1r2;
+        srr_af_bound.frequency = 0.09996;
+        let SingleVcfEvent::Record(rec_af_bound) =
+            build_single_vcf_event(&mut scratch, &srr_af_bound, &reg_chr17, &cfg_single, None)
+        else {
+            panic!("expected Record at AF=0.09996 boundary");
+        };
+        assert_eq!(rec_af_bound.filter_str(), "PASS");
+        assert!(rec_af_bound.as_str().contains(";AF=0.1;"));
+
+        // 4. Unpaired NA12889 (`alt_tot == 0 -> SOB=0, OBP=1`) & `-p` `ALT == "."` `T7-75` single-value `F1R2`/`F2R1`
+        let reg_chr20 = Region {
+            chr: "20".to_string(),
+            start: crate::types::Pos1(43_246_927),
+            end: crate::types::Pos1(43_280_248),
+            gene: "testbed".to_string(),
+            amplicon: None,
+        };
+        let mut na12889_unpaired = ffpe_art.clone();
+        na12889_unpaired.description = "T".to_string();
+        na12889_unpaired.start_pos = 43_246_964;
+        na12889_unpaired.end_pos = 43_246_964;
+        na12889_unpaired.ref_allele = "G".to_string();
+        na12889_unpaired.var_allele = "T".to_string();
+        na12889_unpaired.total_pos_cov = 553;
+        na12889_unpaired.pos_coverage = 2;
+        na12889_unpaired.hicnt = 2;
+        na12889_unpaired.hicov = 553;
+        na12889_unpaired.ref_fwd_cov = 194;
+        na12889_unpaired.ref_rev_cov = 352;
+        na12889_unpaired.fwd = 1;
+        na12889_unpaired.rev = 1;
+        na12889_unpaired.frequency = 0.0200;
+        na12889_unpaired.hi_freq = 0.0200;
+        na12889_unpaired.left_seq = "GCGCCCCAGACAAGGAAGCT".to_string();
+        na12889_unpaired.right_seq = "GCAACCAGCCCCAGAGCAGC".to_string();
+        na12889_unpaired.ref_f1r2 = 0;
+        na12889_unpaired.ref_f2r1 = 0;
+        na12889_unpaired.f1r2 = 0;
+        na12889_unpaired.f2r1 = 0;
+        let SingleVcfEvent::Record(rec_unpaired) = build_single_vcf_event(
+            &mut scratch,
+            &na12889_unpaired,
+            &reg_chr20,
+            &cfg_single,
+            None,
+        ) else {
+            panic!("expected Record for unpaired NA12889");
+        };
+        assert_eq!(rec_unpaired.filter_str(), "PASS");
+        assert!(rec_unpaired.as_str().contains(";OBP=1;SOB=0\t"));
+        assert!(rec_unpaired.as_str().ends_with(":0,0:0,0"));
+
+        // `-p` `ALT == "."` on T7-75_S10_chr10_DEL.bam (`10:11291565 A>A`): single-value `F1R2`/`F2R1` matching `AD`!
+        let reg_chr10 = Region {
+            chr: "10".to_string(),
+            start: crate::types::Pos1(11_291_401),
+            end: crate::types::Pos1(11_295_220),
+            gene: "testbed".to_string(),
+            amplicon: None,
+        };
+        let mut cfg_pile = cfg_single.clone();
+        cfg_pile.pileup = true;
+        let mut t7_ref = Variant::new();
+        t7_ref.start_pos = 11_291_565;
+        t7_ref.end_pos = 11_291_565;
+        t7_ref.ref_allele = "A".to_string();
+        t7_ref.var_allele = "A".to_string();
+        t7_ref.total_pos_cov = 1136;
+        t7_ref.pos_coverage = 0;
+        t7_ref.ref_fwd_cov = 611;
+        t7_ref.ref_rev_cov = 525;
+        t7_ref.ref_f1r2 = 580;
+        t7_ref.ref_f2r1 = 556;
+        t7_ref.f1r2 = 0;
+        t7_ref.f2r1 = 0;
+        let SingleVcfEvent::Record(rec_pile) =
+            build_single_vcf_event(&mut scratch, &t7_ref, &reg_chr10, &cfg_pile, None)
+        else {
+            panic!("expected Record for -p reference row");
+        };
+        assert_eq!(rec_pile.as_str().split('\t').nth(4), Some("."));
+        assert!(
+            rec_pile
+                .as_str()
+                .ends_with("0/0:1136:0:1136:0:611,525:0,0:580:556"),
+            "single -p ALT='.' must emit single-value F1R2 and F2R1 matching AD, got: {}",
+            rec_pile.as_str()
+        );
+
+        let mut cfg_paired_pile = cfg_ob.clone();
+        cfg_paired_pile.pileup = true;
+        let sv_pile = crate::postprocess::somatic::SomaticVariant {
+            variant1: t7_ref.clone(),
+            variant2: Some(t7_ref),
+            status: "Germline".to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: true,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let prec_pile = format_paired_vcf_record(&sv_pile, "10", &cfg_paired_pile);
+        assert_eq!(prec_pile.as_str().split('\t').nth(4), Some("."));
+        assert!(
+            prec_pile.as_str().ends_with(":580:556"),
+            "paired -p ALT='.' must emit single-value F1R2 and F2R1 matching AD, got: {}",
+            prec_pile.as_str()
+        );
+
+        // 5. `-p` IUPAC-reduced `ref_allele == var_allele` (`R -> A` at `10:11291565`) and explicit `ALT == "."`
+        //    with `pos_coverage > 0` and skewed `f1r2/f2r1` must stay neutral (`OBP=1;SOB=0`, `PASS`, never `OrientationBias` / `Skip`).
+        let mut cfg_pile_low_f = cfg_pile.clone();
+        cfg_pile_low_f.af_threshold = 0.001;
+        let mut t7_iupac_eq = ffpe_art.clone();
+        t7_iupac_eq.description = "R".to_string();
+        t7_iupac_eq.start_pos = 11_291_565;
+        t7_iupac_eq.end_pos = 11_291_565;
+        t7_iupac_eq.ref_allele = "A".to_string();
+        t7_iupac_eq.var_allele = "A".to_string();
+        t7_iupac_eq.total_pos_cov = 1136;
+        t7_iupac_eq.pos_coverage = 4;
+        t7_iupac_eq.hicnt = 4;
+        t7_iupac_eq.hicov = 1136;
+        t7_iupac_eq.frequency = 0.0035;
+        t7_iupac_eq.hi_freq = 0.0035;
+        t7_iupac_eq.ref_fwd_cov = 611;
+        t7_iupac_eq.ref_rev_cov = 525;
+        t7_iupac_eq.ref_f1r2 = 12;
+        t7_iupac_eq.ref_f2r1 = 107;
+        t7_iupac_eq.f1r2 = 4;
+        t7_iupac_eq.f2r1 = 0;
+
+        let SingleVcfEvent::Record(rec_iupac_eq) = build_single_vcf_event(
+            &mut scratch,
+            &t7_iupac_eq,
+            &reg_chr10,
+            &cfg_pile_low_f,
+            None,
+        ) else {
+            panic!("expected Record for IUPAC-reduced ref==var -p row");
+        };
+        assert_eq!(rec_iupac_eq.as_str().split('\t').nth(4), Some("."));
+        assert_eq!(
+            rec_iupac_eq.filter_str(),
+            "PASS",
+            "ALT='.' -p row must never stamp OrientationBias"
+        );
+        assert!(rec_iupac_eq.as_str().contains(";OBP=1;SOB=0\t"));
+        assert!(filter_variant(&t7_iupac_eq, &cfg_pile_low_f, 0, None, 1.0, "0").is_empty());
+
+        let mut cfg_pile_pass = cfg_pile_low_f.clone();
+        cfg_pile_pass.vcf_pass_only = true;
+        let SingleVcfEvent::Record(rec_iupac_pass) =
+            build_single_vcf_event(&mut scratch, &t7_iupac_eq, &reg_chr10, &cfg_pile_pass, None)
+        else {
+            panic!("--pass-only must retain clean ALT='.' -p row without OrientationBias skip");
+        };
+        assert_eq!(rec_iupac_pass.filter_str(), "PASS");
+
+        let mut explicit_dot = t7_iupac_eq;
+        explicit_dot.var_allele = ".".to_string();
+        assert!(!orientation_bias_fires(&explicit_dot, &cfg_pile_low_f));
+        let dot_ob = evaluate_orientation_bias(&explicit_dot, &cfg_pile_low_f);
+        assert_eq!(
+            (dot_ob.sob_r, dot_ob.obp_r, dot_ob.fires),
+            (0.0, 1.0, false)
+        );
+
+        // 6. `--orientation-bias=annotate` (`OrientationBiasConfig::annotate()`):
+        //    emits OBP/SOB/F1R2/F2R1 in headers & records, omits ##FILTER=<ID=OrientationBias,...>,
+        //    and NEVER stamps OrientationBias in single or paired VCFs!
+        let mut cfg_ann = cfg_ob.clone();
+        cfg_ann.orientation_bias = Some(crate::config::OrientationBiasConfig::annotate());
+        let mut ann_single_hdr = Vec::new();
+        print_vcf_header_with_contigs(&mut ann_single_hdr, &cfg_ann, &contigs).unwrap();
+        let ann_single_hdr_s = String::from_utf8(ann_single_hdr).unwrap();
+        let mut ann_paired_hdr = Vec::new();
+        print_paired_vcf_header_with_contigs(&mut ann_paired_hdr, &cfg_ann, &contigs).unwrap();
+        let ann_paired_hdr_s = String::from_utf8(ann_paired_hdr).unwrap();
+        for hdr in [&ann_single_hdr_s, &ann_paired_hdr_s] {
+            assert!(hdr.contains("##INFO=<ID=OBP,"));
+            assert!(hdr.contains("##INFO=<ID=SOB,"));
+            assert!(hdr.contains("##FORMAT=<ID=F1R2,"));
+            assert!(hdr.contains("##FORMAT=<ID=F2R1,"));
+            assert!(
+                !hdr.contains("##FILTER=<ID=OrientationBias"),
+                "annotate mode must omit ##FILTER=<ID=OrientationBias,...>, got:\n{hdr}"
+            );
+        }
+        let mut cfg_ann_single = cfg_ann.clone();
+        cfg_ann_single.sample = "FFX_IL_T_24h_1".to_string();
+        let SingleVcfEvent::Record(rec_ann_ffpe) =
+            build_single_vcf_event(&mut scratch, &ffpe_art, &reg_chr12, &cfg_ann_single, None)
+        else {
+            panic!("expected Record for FFPE artifact in annotate mode");
+        };
+        assert_eq!(rec_ann_ffpe.filter_str(), "PASS");
+        assert!(rec_ann_ffpe.as_str().contains(";OBP=0.0002;SOB=1\t"));
+        assert!(rec_ann_ffpe.as_str().ends_with(":12,4:107,0"));
+        let prec_ann = format_paired_vcf_record(&sv_ffpe_vd0, "chr12", &cfg_ann);
+        assert_eq!(prec_ann.filter_str(), "PASS");
+        assert!(prec_ann.as_str().contains(";OBP=0.0002;SOB=1\t"));
+
+        // 7. Custom thresholds `--orientation-bias=0.20:0.75:0.05` dynamic header & firing boundary:
+        let mut cfg_custom = cfg_single.clone();
+        cfg_custom.orientation_bias = Some(
+            crate::config::parse_orientation_bias_spec("0.20:0.75:0.05")
+                .expect("valid custom orientation-bias spec"),
+        );
+        let mut custom_hdr = Vec::new();
+        print_vcf_header_with_contigs(&mut custom_hdr, &cfg_custom, &contigs).unwrap();
+        let custom_hdr_s = String::from_utf8(custom_hdr).unwrap();
+        assert!(
+            custom_hdr_s.contains(r#"##FILTER=<ID=OrientationBias,Description="F1R2/F2R1 read-pair orientation artifact (AF < 0.2, SOB >= 0.75, OBP < 0.05)">"#),
+            "unexpected custom header:\n{custom_hdr_s}"
+        );
+        let mut custom_hit = ffpe_art.clone();
+        custom_hit.frequency = 0.15; // >= default 0.10 (PASS under default), < custom 0.20 (fires under custom!)
+        custom_hit.hi_freq = 0.15;
+        assert_eq!(
+            match build_single_vcf_event(&mut scratch, &custom_hit, &reg_chr12, &cfg_single, None) {
+                SingleVcfEvent::Record(r) => r.filter_str().to_string(),
+                other => panic!("unexpected {other:?}"),
+            },
+            "PASS"
+        );
+        assert_eq!(
+            match build_single_vcf_event(&mut scratch, &custom_hit, &reg_chr12, &cfg_custom, None) {
+                SingleVcfEvent::Record(r) => r.filter_str().to_string(),
+                other => panic!("unexpected {other:?}"),
+            },
+            "OrientationBias"
+        );
+
+        let mut cfg_sci = cfg_single.clone();
+        cfg_sci.orientation_bias = Some(
+            crate::config::parse_orientation_bias_spec("1e-12:0.80:1e-15")
+                .expect("scientific orientation-bias spec"),
+        );
+        let mut sci_hdr = Vec::new();
+        print_vcf_header_with_contigs(&mut sci_hdr, &cfg_sci, &contigs).unwrap();
+        let sci_hdr_s = String::from_utf8(sci_hdr).unwrap();
+        assert!(
+            sci_hdr_s.contains("AF < 1e-12, SOB >= 0.80, OBP < 1e-15"),
+            "sub-1e-10 non-zero thresholds must preserve scientific notation (never '0'):\n{sci_hdr_s}"
         );
     }
 }

@@ -1,6 +1,6 @@
 //! CLI argument parser - drop-in compatible with VarDictJava v1.8.3 and
 //! `var2vcf_*.pl` flags, dual-mode `--compat=vardictjava|off` profiles,
-//! `--preset` clinical workflow presets (`92` CLI options), and native
+//! `--preset` clinical workflow presets (`93` CLI options), and native
 //! BGZF/Tabix/CSI streaming options.
 //!
 //! ports Main.java / CmdParser.java / var2vcf_valid.pl / var2vcf_paired.pl
@@ -38,6 +38,7 @@ const GNU_ONLY_LONG_FLAGS_SINGLE_DASH: &[&str] = &[
     "-vcf-all-alleles",
     "-all-alleles",
     "-vcfall",
+    "-orientation-bias",
     "-vcf-pval",
     "-min-splitreads",
     "-no-pstd-filter",
@@ -941,7 +942,7 @@ pub struct Cli {
     #[arg(long = "parity", help_heading = "Core Inputs & Outputs")]
     pub parity: bool,
 
-    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, or 'off' to enable 41 CompatProfile accuracy/scale/SV/amplicon/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], and strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363]; stamps ##VarDictRustCompat=off). [default: vardictjava]
+    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, or 'off' to enable 42 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], and consensus_bam_compat [palakpsheth/VarDictRust#96]; stamps ##VarDictRustCompat=off). [default: vardictjava]
     #[arg(
         long = "compat",
         value_name = "TARGET",
@@ -950,7 +951,7 @@ pub struct Cli {
     )]
     pub compat: Vec<String>,
 
-    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', or 'ctdna'): enables --compat=off (stamping ##VarDictRustCompat=off and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults).
+    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'): enables --compat=off (stamping ##VarDictRustCompat=off and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults).
     #[arg(
         long = "preset",
         value_name = "PRESET",
@@ -1175,6 +1176,17 @@ pub struct Cli {
         help_heading = "VCF Post-Filtering (var2vcf)"
     )]
     pub vcf_cluster_dist: Vec<vardictrust_core::config::VcfThreshold<i32>>,
+
+    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and optionally apply FILTER=OrientationBias [default: 0.10:0.80:0.01; =annotate disables filtering]
+    #[arg(
+        long = "orientation-bias",
+        value_name = "MAX_AF:MIN_SOB:MAX_OBP|annotate",
+        num_args = 0..=1,
+        default_missing_value = "0.10:0.80:0.01",
+        require_equals = true,
+        help_heading = "VCF Post-Filtering (var2vcf)"
+    )]
+    pub orientation_bias: Vec<String>,
 
     // ── 3. Coordinate & BED Column Mapping ───────────────────────────────────
     /// BED column for chromosome (1-based).
@@ -1858,28 +1870,14 @@ impl Cli {
             .map(|e| e.saturating_sub(1))
             .or_else(|| col_end.map(|e| e.saturating_sub(1)))
             .unwrap_or(base.col_seg_end);
-        // M-DOCUMENTED-MAGIC: Non-amplicon presets seed standard BED4 gene column 4 (0-based 3).
-        // When custom coordinate flags switch away from standard BED columns (0, 1, 2) or assign
-        // column 4 (index 3) to a segment bound without explicit `-g`, fall back to
-        // Configuration.java's 13-column UCSC refGene geneName2 default (`Some(12)`).
-        let resolved_col_gene = match col_gene {
-            Some(g) => (g > 0).then(|| g.saturating_sub(1)),
-            None if matches!(
-                resolved_preset,
-                Some(
-                    vardictrust_core::config::WorkflowPreset::Wgs
-                        | vardictrust_core::config::WorkflowPreset::Wes
-                        | vardictrust_core::config::WorkflowPreset::Ctdna
-                )
-            ) && ((resolved_col_chr, resolved_col_start, resolved_col_end)
-                != (0, 1, 2)
-                || resolved_col_seg_start == 3
-                || resolved_col_seg_end == 3) =>
-            {
-                vardictrust_core::config::Config::default().col_gene
-            }
-            None => base.col_gene,
-        };
+        let resolved_col_gene = vardictrust_core::regions::resolve_preset_col_gene(
+            resolved_preset,
+            col_gene,
+            (resolved_col_chr, resolved_col_start, resolved_col_end),
+            resolved_col_seg_start,
+            resolved_col_seg_end,
+            base.col_gene,
+        );
         let resolved_column_for_chromosome = col_chr
             .map(|c| c.saturating_sub(1))
             .or(base.column_for_chromosome);
@@ -1904,7 +1902,7 @@ impl Cli {
             && region_opt.is_none()
         {
             return Err(vardictrust_core::types::VardictError::Parse(
-                "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna requires explicit -a (or use --preset amplicon)"
+                "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna|hifi|ont requires explicit -a (or use --preset amplicon)"
                     .to_string(),
             ));
         }
@@ -2003,6 +2001,7 @@ impl Cli {
                 .first()
                 .copied()
                 .unwrap_or(base.max_mismatches),
+            max_mismatches_explicit: !self.max_mismatches.is_empty(),
             minmatch: self.minmatch.first().copied().unwrap_or(base.minmatch),
             lofreq: self.min_normal_af.first().copied().unwrap_or(base.lofreq),
             no_sv: self.no_sv || base.no_sv,
@@ -2140,6 +2139,16 @@ impl Cli {
             compat: compat_target.profile(),
             preset: resolved_preset,
             vcf_all_alleles: self.vcf_all_alleles || base.vcf_all_alleles,
+            orientation_bias: {
+                let mut first_ob = None;
+                for raw_ob in &self.orientation_bias {
+                    let parsed = vardictrust_core::config::parse_orientation_bias_spec(raw_ob)?;
+                    if first_ob.is_none() {
+                        first_ob = Some(parsed);
+                    }
+                }
+                first_ob.or(base.orientation_bias)
+            },
         };
         cfg.apply_pileup_overrides();
         cfg.validate_vcf_thresholds()?;
@@ -2350,7 +2359,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
 
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 92);
+        assert_eq!(cmd.get_arguments().count(), 93);
         let short_about = cmd
             .get_about()
             .expect("Cli::command() must define short about")
@@ -2373,13 +2382,14 @@ mod tests {
             "expected --compat=off in short help:\n{rendered_help}"
         );
         assert!(
-            rendered_help.contains("41 CompatProfile")
+            rendered_help.contains("42 CompatProfile")
+                && !rendered_help.contains("41 CompatProfile")
                 && !rendered_help.contains("38 CompatProfile")
                 && !rendered_help.contains("32 CompatProfile")
                 && !rendered_help.contains("21 CompatProfile")
                 && !rendered_help.contains("17 CompatProfile")
                 && !rendered_help.contains("13 CompatProfile"),
-            "expected 41 CompatProfile switches in short help:\n{rendered_help}"
+            "expected 42 CompatProfile switches in short help:\n{rendered_help}"
         );
         assert!(
             rendered_help.contains("-h / --header"),
@@ -2387,13 +2397,14 @@ mod tests {
         );
         let rendered_long_help = cmd.render_long_help().to_string();
         assert!(
-            rendered_long_help.contains("41 CompatProfile")
+            rendered_long_help.contains("42 CompatProfile")
+                && !rendered_long_help.contains("41 CompatProfile")
                 && !rendered_long_help.contains("38 CompatProfile")
                 && !rendered_long_help.contains("32 CompatProfile")
                 && !rendered_long_help.contains("21 CompatProfile")
                 && !rendered_long_help.contains("17 CompatProfile")
                 && !rendered_long_help.contains("13 CompatProfile"),
-            "expected 41 CompatProfile switches in long help:\n{rendered_long_help}"
+            "expected 42 CompatProfile switches in long help:\n{rendered_long_help}"
         );
         assert!(
             rendered_long_help.contains("18/18 var2vcf"),
@@ -2402,6 +2413,10 @@ mod tests {
         assert!(
             rendered_long_help.contains("--vcf-all-alleles"),
             "expected --vcf-all-alleles in long help:\n{rendered_long_help}"
+        );
+        assert!(
+            rendered_long_help.contains("--orientation-bias"),
+            "expected --orientation-bias in long help:\n{rendered_long_help}"
         );
         for heading in [
             "Core Inputs & Outputs",
@@ -2524,8 +2539,9 @@ mod tests {
             r"\-\-vcf\-cluster\-dist",
             r"\-\-vcf\-all\-alleles",
             r"\-\-all\-alleles",
+            r"\-\-orientation\-bias",
             r"\-\-compat=off",
-            "41 CompatProfile",
+            "42 CompatProfile",
             r"\-\-completions",
             r"\-H",
             r"\-h",
@@ -2553,6 +2569,8 @@ mod tests {
             "17 CompatProfile",
             "21 CompatProfile",
             "32 CompatProfile",
+            "38 CompatProfile",
+            "41 CompatProfile",
         ] {
             assert!(
                 !man_text.contains(forbidden),
@@ -4351,7 +4369,7 @@ mod tests {
         ])
         .expect("--compat=vardictjava must succeed");
         assert_eq!(vj_cli_cfg.compat, COMPAT_VARDICTJAVA_1_8_3);
-        let vj_all_41: [bool; 41] = [
+        let vj_all_42: [bool; 42] = [
             vj_cli_cfg.compat.sanitize_sample_info,
             vj_cli_cfg.compat.standard_dup_symbolic_alt,
             vj_cli_cfg.compat.shift3_3prime_alleles,
@@ -4393,8 +4411,9 @@ mod tests {
             vj_cli_cfg.compat.somatic_loh_homozygous_alt,
             vj_cli_cfg.compat.mnp_exact_right_fold,
             vj_cli_cfg.compat.strict_unspanned_lgins_stitch,
+            vj_cli_cfg.compat.consensus_bam_compat,
         ];
-        assert_eq!(vj_all_41, [false; 41]);
+        assert_eq!(vj_all_42, [false; 42]);
 
         let off_cli_cfg = parse_cfg(&[
             "-G",
@@ -4407,7 +4426,7 @@ mod tests {
         ])
         .expect("--compat=off must succeed");
         assert_eq!(off_cli_cfg.compat, COMPAT_OFF);
-        let off_all_41: [bool; 41] = [
+        let off_all_42: [bool; 42] = [
             off_cli_cfg.compat.sanitize_sample_info,
             off_cli_cfg.compat.standard_dup_symbolic_alt,
             off_cli_cfg.compat.shift3_3prime_alleles,
@@ -4449,8 +4468,9 @@ mod tests {
             off_cli_cfg.compat.somatic_loh_homozygous_alt,
             off_cli_cfg.compat.mnp_exact_right_fold,
             off_cli_cfg.compat.strict_unspanned_lgins_stitch,
+            off_cli_cfg.compat.consensus_bam_compat,
         ];
-        assert_eq!(off_all_41, [true; 41]);
+        assert_eq!(off_all_42, [true; 42]);
 
         // Positional BED alongside `--compat off` must not miscount `"off"` as a positional BED
         let bed_off_cfg = parse_cfg(&[
@@ -4632,10 +4652,11 @@ mod tests {
             );
         }
 
-        // 5. -vcf-all-alleles and -all-alleles rejected as GNU-only single-dash flags
+        // 5. -vcf-all-alleles, -all-alleles, and -orientation-bias rejected as GNU-only single-dash flags
         for (typo, suggestion) in [
             ("-vcf-all-alleles", "did you mean '--vcf-all-alleles'?"),
             ("-all-alleles", "did you mean '--all-alleles'?"),
+            ("-orientation-bias", "did you mean '--orientation-bias'?"),
         ] {
             let norm_typo = normalize_args(&args(&[
                 "-G",
@@ -4654,6 +4675,82 @@ mod tests {
                 "expected '{suggestion}' in '{err_typo}'"
             );
         }
+
+        // --orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]: bare sets default, =annotate disables filter,
+        // first-wins on multiple occurrences, bare --orientation-bias does NOT swallow trailing <BED>,
+        // and -N -orientation-bias stays a sample name.
+        assert!(vj_cli_cfg.orientation_bias.is_none());
+        let cfg_ob = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--orientation-bias",
+        ])
+        .expect("--orientation-bias must parse cleanly");
+        assert_eq!(
+            cfg_ob.orientation_bias,
+            Some(vardictrust_core::config::OrientationBiasConfig::default())
+        );
+
+        let cfg_ob_bed = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "--orientation-bias",
+            "targets.bed",
+        ])
+        .expect("bare --orientation-bias before positional BED must not swallow BED");
+        assert_eq!(
+            cfg_ob_bed.orientation_bias,
+            Some(vardictrust_core::config::OrientationBiasConfig::default())
+        );
+        assert_eq!(cfg_ob_bed.bed.as_deref(), Some("targets.bed"));
+
+        let cfg_ob_first_wins = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--orientation-bias=annotate",
+            "--orientation-bias=0.20:0.75:0.05",
+        ])
+        .expect("--orientation-bias first-wins must parse cleanly");
+        assert_eq!(
+            cfg_ob_first_wins.orientation_bias,
+            Some(vardictrust_core::config::OrientationBiasConfig::annotate())
+        );
+
+        assert!(parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--orientation-bias=annotate",
+            "--orientation-bias=bad",
+        ])
+        .is_err());
+
+        let cfg_sample_ob = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "-N",
+            "-orientation-bias",
+        ])
+        .expect("-N -orientation-bias must remain a sample name");
+        assert_eq!(cfg_sample_ob.sample, "-orientation-bias");
+        assert!(cfg_sample_ob.orientation_bias.is_none());
 
         // 6. --vcf-all-alleles and --all-alleles set cfg.vcf_all_alleles = true while -A stays sv_min_af
         for allele_flag in ["--vcf-all-alleles", "--all-alleles"] {
@@ -4688,7 +4785,7 @@ mod tests {
         use clap::CommandFactory;
         use vardictrust_core::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-        assert_eq!(Cli::command().get_arguments().count(), 92);
+        assert_eq!(Cli::command().get_arguments().count(), 93);
 
         let parse_cfg = |raw_flags: &[&str]| -> vardictrust_core::config::Config {
             let norm = normalize_args(&args(raw_flags));
@@ -4906,9 +5003,9 @@ mod tests {
             "8-col amplicon BED must auto-satisfy -sp without -a, got: {run_err_8}"
         );
 
-        // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 92
+        // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 93
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 92);
+        assert_eq!(cmd.get_arguments().count(), 93);
         let short_help = cmd.render_help().to_string();
         let long_help = cmd.render_long_help().to_string();
         for hidden_alias in ["--vcfall", "--noend", "--vcfpass"] {
@@ -4930,6 +5027,8 @@ mod tests {
             "AstraZeneca-NGS/VarDictJava#398",
             "paired_somatic_amplicon",
             "AstraZeneca-NGS/VarDictJava#378",
+            "consensus_bam_compat",
+            "palakpsheth/VarDictRust#96",
         ] {
             assert!(
                 short_help.contains(switch_citation),
@@ -5207,6 +5306,33 @@ mod tests {
         assert_eq!(ctdna.vcf_min_depth, Some(VcfThreshold::new(100)));
         assert_eq!(ctdna.vcf_qmean, Some(VcfThreshold::new(25.0)));
 
+        let hifi = parse_res(&["-G", "r.fa", "-b", "a.bam", "--preset=HiFi", "hifi.bed"]).unwrap();
+        assert_eq!(hifi.preset, Some(WorkflowPreset::Hifi));
+        assert_eq!(hifi.compat, COMPAT_OFF);
+        assert!(hifi.zero_based);
+        assert_eq!(hifi.col_gene, Some(3));
+        assert_eq!(hifi.column_for_chromosome, Some(0));
+        assert!((hifi.freq - 0.10).abs() < f64::EPSILON);
+        assert_eq!(hifi.min_reads, 3);
+        assert_eq!(hifi.max_mismatches, 200);
+        assert_eq!(hifi.indel_size, 2_000);
+        assert!(!hifi.vcf_pstd_filter);
+        assert_eq!(hifi.vcf_max_nm, None);
+
+        let ont = parse_res(&["-G", "r.fa", "-b", "a.bam", "--preset", "ONT", "ont.bed"]).unwrap();
+        assert_eq!(ont.preset, Some(WorkflowPreset::Ont));
+        assert_eq!(ont.compat, COMPAT_OFF);
+        assert!(ont.zero_based);
+        assert_eq!(ont.col_gene, Some(3));
+        assert_eq!(ont.column_for_chromosome, Some(0));
+        assert!((ont.freq - 0.15).abs() < f64::EPSILON);
+        assert_eq!(ont.min_reads, 4);
+        assert_eq!(ont.max_mismatches, 500);
+        assert_eq!(ont.indel_size, 2_000);
+        assert!(!ont.vcf_pstd_filter);
+        assert_eq!(ont.vcf_max_nm, None);
+        assert_eq!(ont.vcf_msi, Some(VcfThreshold::new(16.0)));
+
         // 2. Explicit -f clears preset vcf_af unless --vcf-af is also explicitly passed (AR-10)
         let wgs_f = parse_res(&[
             "-G",
@@ -5328,23 +5454,44 @@ mod tests {
         .unwrap();
         assert_eq!(redundant_bed_cols.col_gene, Some(3));
 
-        let ctdna_sp_err = parse_res(&[
-            "-G",
-            "r.fa",
-            "-b",
-            "a.bam",
-            "--preset",
-            "ctdna",
-            "-sp",
-            "qiaseq.amp8.bed",
-        ])
-        .unwrap_err();
-        assert!(
-            ctdna_sp_err
-                .to_string()
-                .contains("requires explicit -a (or use --preset amplicon)"),
-            "unexpected error: {ctdna_sp_err}"
-        );
+        for non_amp_preset in ["wgs", "wes", "ctdna", "hifi", "ont"] {
+            let sp_err = parse_res(&[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "--preset",
+                non_amp_preset,
+                "-sp",
+                "qiaseq.amp8.bed",
+            ])
+            .unwrap_err();
+            assert!(
+                sp_err
+                    .to_string()
+                    .contains("--preset wgs|wes|ctdna|hifi|ont requires explicit -a (or use --preset amplicon)"),
+                "unexpected error for {non_amp_preset}: {sp_err}"
+            );
+        }
+        for lr_preset in ["hifi", "ont"] {
+            let lr_custom_cols = parse_res(&[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "--preset",
+                lr_preset,
+                "-c",
+                "2",
+                "-S",
+                "3",
+                "-E",
+                "4",
+                "custom.tsv",
+            ])
+            .unwrap();
+            assert_eq!(lr_custom_cols.col_gene, Some(12));
+        }
 
         let wgs_reg_1b = parse_res(&[
             "-G",
@@ -5375,7 +5522,7 @@ mod tests {
         assert!(wgs_reg_0b.zero_based);
         assert!(wgs_reg_0b.zero_based_defined);
 
-        // 5. Rejections: -preset, --preset -G, hifi/ont, --parity, --compat=vardictjava, conflicting presets, amplicon + -R / -i
+        // 5. Rejections: -preset, --preset -G, unknown preset, --parity, --compat=vardictjava, conflicting presets, amplicon + -R / -i
         let single_dash_err =
             parse_res(&["-G", "r.fa", "-b", "a.bam", "-preset", "wgs"]).unwrap_err();
         assert!(single_dash_err
@@ -5398,7 +5545,7 @@ mod tests {
             parse_res(&["--preset", "-G", "r.fa", "-b", "a.bam", "-R", "chr1:1-10"]).unwrap_err();
         assert!(matches!(missing_val_err, VardictError::Parse(_)));
 
-        let hifi_err = parse_res(&[
+        let unknown_preset_err = parse_res(&[
             "-G",
             "r.fa",
             "-b",
@@ -5406,10 +5553,11 @@ mod tests {
             "-R",
             "chr1:1-10",
             "--preset",
-            "hifi",
+            "pacbio",
         ])
         .unwrap_err();
-        assert!(matches!(hifi_err, VardictError::Unsupported(_)));
+        assert!(matches!(unknown_preset_err, VardictError::Parse(_)));
+        assert!(unknown_preset_err.to_string().contains("'hifi', or 'ont'"));
 
         for bad_combo in [
             &[
@@ -5431,7 +5579,18 @@ mod tests {
                 "-R",
                 "chr1:1-10",
                 "--preset",
-                "wgs",
+                "hifi",
+                "--parity",
+            ][..],
+            &[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr1:1-10",
+                "--preset",
+                "ont",
                 "--compat=vardictjava",
             ][..],
             &[
@@ -5471,12 +5630,13 @@ mod tests {
             assert!(matches!(err, VardictError::Parse(_)), "got {err:?}");
         }
 
-        // 6. Completions & manpage include --preset and wgs wes amplicon ctdna
+        // 6. Completions & manpage include --preset and wgs wes amplicon ctdna hifi ont
         let mut bash_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Bash, &mut bash_buf).unwrap();
         let bash_txt = String::from_utf8(bash_buf).unwrap();
         assert!(
-            bash_txt.contains("--preset)") && bash_txt.contains("\"wgs wes amplicon ctdna\""),
+            bash_txt.contains("--preset)")
+                && bash_txt.contains("\"wgs wes amplicon ctdna hifi ont\""),
             "bash completions missing --preset arm:\n{bash_txt}"
         );
 
@@ -5484,7 +5644,8 @@ mod tests {
         completions_man::write_completions(CompletionShell::Zsh, &mut zsh_buf).unwrap();
         let zsh_txt = String::from_utf8(zsh_buf).unwrap();
         assert!(
-            zsh_txt.contains("--preset[") && zsh_txt.contains(":PRESET:(wgs wes amplicon ctdna)"),
+            zsh_txt.contains("--preset[")
+                && zsh_txt.contains(":PRESET:(wgs wes amplicon ctdna hifi ont)"),
             "zsh completions missing --preset spec:\n{zsh_txt}"
         );
 
@@ -5492,7 +5653,7 @@ mod tests {
         completions_man::write_completions(CompletionShell::Fish, &mut fish_buf).unwrap();
         let fish_txt = String::from_utf8(fish_buf).unwrap();
         assert!(
-            fish_txt.contains("-l preset -r -f -a 'wgs wes amplicon ctdna'"),
+            fish_txt.contains("-l preset -r -f -a 'wgs wes amplicon ctdna hifi ont'"),
             "fish completions missing --preset spec:\n{fish_txt}"
         );
 
@@ -5520,13 +5681,15 @@ mod tests {
                 cli.to_config()
             };
 
-        // 1. Explicit -r 1 and -r 2 clamp preset vcf_min_vd downward across all 4 presets
+        // 1. Explicit -r 1 and -r 2 clamp preset vcf_min_vd downward across all 6 presets
         //    (without resetting to None, which would fall back to v2/v3!).
         for (preset_str, exp_preset) in [
             ("wgs", WorkflowPreset::Wgs),
             ("wes", WorkflowPreset::Wes),
             ("amplicon", WorkflowPreset::Amplicon),
             ("ctdna", WorkflowPreset::Ctdna),
+            ("hifi", WorkflowPreset::Hifi),
+            ("ont", WorkflowPreset::Ont),
         ] {
             let r1 = parse_res(&[
                 "-G",
@@ -5567,8 +5730,8 @@ mod tests {
                 "--preset {preset_str} -r 2 must clamp vcf_min_vd to Some(2)"
             );
 
-            // 2. Explicit -q 15 clamps vcf_qmean downward across all 4 presets
-            let q15 = parse_res(&[
+            // 2. Explicit -q 10 clamps vcf_qmean downward across all 6 presets (including ont q12)
+            let q10 = parse_res(&[
                 "-G",
                 "r.fa",
                 "-b",
@@ -5576,15 +5739,15 @@ mod tests {
                 "--preset",
                 preset_str,
                 "-q",
-                "15",
+                "10",
                 "targets.bed",
             ])
             .unwrap();
-            assert!((q15.base_qual - 15.0).abs() < f64::EPSILON);
+            assert!((q10.base_qual - 10.0).abs() < f64::EPSILON);
             assert_eq!(
-                q15.vcf_qmean,
-                Some(VcfThreshold::new(15.0)),
-                "--preset {preset_str} -q 15 must clamp vcf_qmean to Some(15.0)"
+                q10.vcf_qmean,
+                Some(VcfThreshold::new(10.0)),
+                "--preset {preset_str} -q 10 must clamp vcf_qmean to Some(10.0)"
             );
         }
 
@@ -5687,5 +5850,55 @@ mod tests {
         ])
         .is_err());
         assert!(parse_res(&["-G", "r.fa", "-b", "a.bam", "-Z", "0.5", "t.bed"]).is_err());
+    }
+
+    /// Real-data provenance: exercises `Config::effective_max_mismatches` at real `HG002`
+    /// `PacBio HiFi` (`14 kbp`) / `ONT-UL` (`62-107 kbp`) read lengths from `fixtures/v120/`.
+    /// Verifies explicit `-m` CLI flags (`--preset hifi -m 150`, `--preset ont -m 500`) set
+    /// `max_mismatches_explicit = true` and are enforced verbatim without length scaling.
+    #[test]
+    fn v120_fix_r1_explicit_max_mismatches_overrides_long_read_scaling() {
+        let parse_cfg = |args: &[&str]| -> vardictrust_core::config::Config {
+            let mut full = vec![
+                "vardictrust",
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr20:1-100",
+            ];
+            full.extend_from_slice(args);
+            let cli = Cli::try_parse_from(full).expect("parse CLI");
+            cli.to_config().expect("to_config")
+        };
+
+        let hifi_default = parse_cfg(&["--preset", "hifi"]);
+        assert!(!hifi_default.max_mismatches_explicit);
+        assert_eq!(hifi_default.max_mismatches, 200);
+        assert_eq!(hifi_default.effective_max_mismatches(100_000), 2_000);
+
+        let hifi_explicit_150 = parse_cfg(&["--preset", "hifi", "-m", "150"]);
+        assert!(hifi_explicit_150.max_mismatches_explicit);
+        assert_eq!(hifi_explicit_150.max_mismatches, 150);
+        assert_eq!(hifi_explicit_150.effective_max_mismatches(100_000), 150);
+
+        let hifi_explicit_200 = parse_cfg(&["--preset", "hifi", "-m", "200"]);
+        assert!(hifi_explicit_200.max_mismatches_explicit);
+        assert_eq!(hifi_explicit_200.effective_max_mismatches(100_000), 200);
+
+        let ont_default = parse_cfg(&["--preset", "ont"]);
+        assert!(!ont_default.max_mismatches_explicit);
+        assert_eq!(ont_default.max_mismatches, 500);
+        assert_eq!(ont_default.effective_max_mismatches(100_000), 10_000);
+
+        let ont_explicit_500 = parse_cfg(&["--preset", "ont", "-m", "500"]);
+        assert!(ont_explicit_500.max_mismatches_explicit);
+        assert_eq!(ont_explicit_500.max_mismatches, 500);
+        assert_eq!(ont_explicit_500.effective_max_mismatches(100_000), 500);
+
+        let ont_explicit_600 = parse_cfg(&["--preset", "ont", "-m", "600"]);
+        assert!(ont_explicit_600.max_mismatches_explicit);
+        assert_eq!(ont_explicit_600.effective_max_mismatches(100_000), 600);
     }
 }

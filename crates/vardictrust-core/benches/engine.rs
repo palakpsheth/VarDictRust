@@ -69,6 +69,9 @@ fn make_records() -> Vec<SamRecord> {
             sa: None,
             mc: None,
             mq: None,
+            consensus_depth: None,
+            duplex_both_strands: false,
+            consensus_mol_id: None,
         });
     }
     recs

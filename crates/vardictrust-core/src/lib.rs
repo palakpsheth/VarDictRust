@@ -11,12 +11,12 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 41 [`config::CompatProfile`] accuracy,
+//!   ([`config::CompatTarget::Off`]) enables all 42 [`config::CompatProfile`] accuracy,
 //!   bounded-scale, `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
-//!   overlap/`dlen` matching, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`), and `=`/`X` (`--eqx`)
-//!   CIGAR fixes, and stamps `##VarDictRustCompat=off` in the VCF header; full 18/18 `var2vcf`
-//!   post-filtering (including multi-allelic emission via [`config::Config::vcf_all_alleles`] /
-//!   `--vcf-all-alleles`) works under both profiles.
+//!   overlap/`dlen` matching, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`), `=`/`X` (`--eqx`) CIGAR,
+//!   and UMI consensus BAM (`consensus_bam_compat`) fixes, and stamps `##VarDictRustCompat=off`
+//!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
+//!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.
 //!
 //! # Safety
 //! This crate forbids unsafe code: `#![forbid(unsafe_code)]`.
@@ -95,13 +95,9 @@ pub const MAX_TILE_SIZE: u32 = 500_000_000;
 /// whole-chromosome split runs without an arbitrary row-count cutoff.
 const SPLIT_VAR_RETENTION_WINDOW_BP: i32 = 200_000;
 
-/// Coordinate seam halo (`32,768 bp`, `M-DOCUMENTED-MAGIC`) buffered across contiguous
-/// `100 kbp` split sub-tiles of a `> 1 Mbp` parent region when `Switch 35`
-/// (`canonical_vcf_complex_left_align`) or `Switch 36` (`somatic_reconcile_split_alleles`)
-/// is active so cross-seam left-aligned indels (including `20 kbp+` homopolymer/repeat rolls)
-/// and split tumor/normal alleles reconcile and deduplicate identically to an untiled
-/// single-region run (`AGENTS.md §10`).
-const SPLIT_TILE_SEAM_HALO_BP: i32 = 32_768;
+/// Maximum forward gap (`16,384 bp`, `M-DOCUMENTED-MAGIC`) across which pre-tile `-t` (`dedup`)
+/// `ext_feed` reuses an already-open [`crate::bam::RecordFeed`] before re-seeking via `.bai`/`.crai`.
+const EXT_FEED_REUSE_MAX_GAP_BP: u32 = 16_384;
 
 /// Bounded upstream FASTA chunk size (`16,384 bp`, `M-DOCUMENTED-MAGIC`) fetched on demand
 /// by [`ensure_left_align_ref_chunks`] when a `Switch 35` (`canonical_vcf_complex_left_align`)
@@ -1170,7 +1166,7 @@ fn run_pipeline_on_records_ext(
     }
 
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
-    let mut parser = crate::cigar::parse::CigarParser::new(
+    let mut parser = crate::cigar::parse::CigarParser::new_mut(
         reference,
         pileup_region,
         config,
@@ -1179,7 +1175,11 @@ fn run_pipeline_on_records_ext(
         0,
         seed_max_read_length,
     );
+    parser.set_chr_len(
+        u32::try_from(chromosomes_lengths.get(chr).copied().unwrap_or(0)).unwrap_or(u32::MAX),
+    );
     parser.split_parent_start = parent_original_start;
+    parser.split_parent_end = parent_original_end;
     if let Some(seed_splice) = initial_splice {
         parser.splice = seed_splice;
     }
@@ -1245,40 +1245,146 @@ fn run_pipeline_on_records_ext(
             // Issue F Part C (`> 1 Mbp` tile boundary `-t` / `dedup` continuity):
             // `RecordPreprocessor.duplicates` is scoped to the current `alignment_start`
             // (`first_matching_position`). When a non-initial tile starts at `pileup_region.start > orig_start`
-            // and its first overlapping read starts at `first_pos < pileup_region.start`, an earlier read
-            // at the same `first_pos` whose alignment ended `< pileup_region.start` would have been seen
-            // by the untiled parent-region query and seeded `duplicates` at `first_pos`. Re-opening from
-            // `first_pos.max(orig_start)` visits the complete same-start group at `first_pos` (and any
-            // read ending `<= pileup_region.start` returns immediately from `parse_cigar`).
-            let mut switched_feed = false;
-            if config.dedup {
-                if let (Some(orig_start), Some(first_pos), Some(bam_path)) =
-                    (parent_original_start, r.alignment_start, bam_paths.get(idx))
-                {
-                    if pileup_region.start.0 > orig_start.0 && first_pos.0 < pileup_region.start.0 {
-                        let ext_start_1 = first_pos.0.max(orig_start.0);
-                        let ext_query_start = crate::types::Pos1(ext_start_1).to_zero_based();
-                        let mut ext_feed = crate::bam::query_region_iter(
-                            Path::new(bam_path),
-                            chr,
-                            ext_query_start,
-                            query_end,
-                            config,
-                        )?;
-                        while ext_feed.next_into(&mut r)? {
-                            if r.alignment_start.is_some_and(|p| p.0 < first_pos.0) {
-                                continue;
+            // and an overlapping read starts at `target_pos < pileup_region.start`, an earlier read
+            // at the same `target_pos` whose alignment ended `< pileup_region.start` would have been seen
+            // by the untiled parent-region query and seeded `duplicates` at `target_pos`. Re-opening from
+            // `target_pos.max(orig_start)` visits the complete same-start group at `target_pos` and breaks
+            // immediately once `alignment_start > Some(target_pos)`, so a `25 kbp` long-read halo never
+            // scans non-overlapping reads past `target_pos` on sorted BAMs.
+            let mut r_ext = crate::bam::SamRecord::new();
+            let mut hydrated_pre_pos: Option<u32> = None;
+            let mut max_hydrated_pre_pos: u32 = 0;
+            let mut ext_feed_opt: Option<crate::bam::RecordFeed> = None;
+            let mut peeked_ext: Option<crate::bam::SamRecord> = None;
+            loop {
+                let mut handled_via_ext = false;
+                if config.dedup {
+                    if let (Some(orig_start), Some(first_pos), Some(bam_path)) =
+                        (parent_original_start, r.alignment_start, bam_paths.get(idx))
+                    {
+                        if pileup_region.start.0 > orig_start.0
+                            && first_pos.0 < pileup_region.start.0
+                        {
+                            if hydrated_pre_pos == Some(first_pos.0) {
+                                handled_via_ext = true;
+                            } else if first_pos.0 <= max_hydrated_pre_pos {
+                                ext_feed_opt = None;
+                                peeked_ext = None;
+                                hydrated_pre_pos = None;
+                            } else {
+                                let reuse_open = match (
+                                    ext_feed_opt.is_some(),
+                                    peeked_ext.as_ref().and_then(|pr| pr.alignment_start),
+                                ) {
+                                    (true, Some(cur_p)) => {
+                                        cur_p.0 <= first_pos.0
+                                            && first_pos.0 - cur_p.0 <= EXT_FEED_REUSE_MAX_GAP_BP
+                                    }
+                                    _ => false,
+                                };
+                                if !reuse_open {
+                                    let ext_start_1 = first_pos.0.max(orig_start.0);
+                                    let ext_query_start =
+                                        crate::types::Pos1(ext_start_1).to_zero_based();
+                                    let ext_query_end = crate::types::Pos0(
+                                        pileup_region.start.0.saturating_sub(1).max(ext_start_1),
+                                    );
+                                    ext_feed_opt = Some(crate::bam::query_region_iter(
+                                        Path::new(bam_path),
+                                        chr,
+                                        ext_query_start,
+                                        ext_query_end,
+                                        config,
+                                    )?);
+                                    peeked_ext = None;
+                                }
+                                let mut stop_at_gt = false;
+                                let mut seen_eq = false;
+                                if let Some(pr) = peeked_ext.take() {
+                                    match pr.alignment_start {
+                                        Some(p) if p.0 < first_pos.0 => {}
+                                        Some(p) if p.0 == first_pos.0 => {
+                                            seen_eq = true;
+                                            handle_record(
+                                                &pr,
+                                                &mut preprocessor,
+                                                &mut parser,
+                                                &mut any_passed,
+                                            )?;
+                                        }
+                                        Some(_) => {
+                                            peeked_ext = Some(pr);
+                                            stop_at_gt = true;
+                                        }
+                                        None => {
+                                            ext_feed_opt = None;
+                                            stop_at_gt = true;
+                                        }
+                                    }
+                                }
+                                if !stop_at_gt {
+                                    if let Some(ext_feed) = ext_feed_opt.as_mut() {
+                                        let mut hit_eof = true;
+                                        let mut broke_unsorted = false;
+                                        while ext_feed.next_into(&mut r_ext)? {
+                                            let Some(p) = r_ext.alignment_start else {
+                                                break;
+                                            };
+                                            if seen_eq && p.0 != first_pos.0 {
+                                                if p.0 > first_pos.0 {
+                                                    peeked_ext = Some(std::mem::replace(
+                                                        &mut r_ext,
+                                                        crate::bam::SamRecord::new(),
+                                                    ));
+                                                    hit_eof = false;
+                                                } else {
+                                                    broke_unsorted = true;
+                                                }
+                                                break;
+                                            }
+                                            if p.0 < first_pos.0 {
+                                                continue;
+                                            }
+                                            if p.0 > first_pos.0 {
+                                                peeked_ext = Some(std::mem::replace(
+                                                    &mut r_ext,
+                                                    crate::bam::SamRecord::new(),
+                                                ));
+                                                hit_eof = false;
+                                                break;
+                                            }
+                                            seen_eq = true;
+                                            handle_record(
+                                                &r_ext,
+                                                &mut preprocessor,
+                                                &mut parser,
+                                                &mut any_passed,
+                                            )?;
+                                        }
+                                        if hit_eof || broke_unsorted {
+                                            ext_feed_opt = None;
+                                            if broke_unsorted {
+                                                peeked_ext = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                hydrated_pre_pos = Some(first_pos.0);
+                                max_hydrated_pre_pos = max_hydrated_pre_pos.max(first_pos.0);
+                                handled_via_ext = seen_eq;
                             }
-                            handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
+                        } else if hydrated_pre_pos.is_some() {
+                            hydrated_pre_pos = None;
+                            ext_feed_opt = None;
+                            peeked_ext = None;
                         }
-                        switched_feed = true;
                     }
                 }
-            }
-            if !switched_feed {
-                handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
-                while feed.next_into(&mut r)? {
+                if !handled_via_ext {
                     handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
+                }
+                if !feed.next_into(&mut r)? {
+                    break;
                 }
             }
         }
@@ -1419,11 +1525,13 @@ struct BoundedParentRefScanner {
     total_ext: u32,
     reg_start: u32,
     reg_end: u32,
+    is_long_read: bool,
     fasta_path: std::path::PathBuf,
     loaded_intervals: Vec<LoadedIntervalMeta>,
     window_interval_idx: Option<usize>,
     window_start: u32,
     window_end: u32,
+    window_last_indexed: u32,
     window_bases: std::sync::Arc<[u8]>,
     seed12_memo: rustc_hash::FxHashMap<[u8; 12], (usize, Seed12Multiplicity)>,
     parent_misses: u32,
@@ -1436,8 +1544,9 @@ impl BoundedParentRefScanner {
         chromosomes_lengths: &HashMap<String, usize>,
         config: &config::Config,
     ) -> Self {
-        let chr_len = u32::try_from(chromosomes_lengths.get(&reg.chr).copied().unwrap_or(0))
+        let fallback_len = u32::try_from(chromosomes_lengths.get(&reg.chr).copied().unwrap_or(0))
             .unwrap_or(u32::MAX);
+        let chr_len = crate::reference::resolve_contig_len(&reg.chr, fallback_len, config);
         let total_ext = (config.extension.max(0) as u32).saturating_add(config.max_region_len);
         Self {
             chr: reg.chr.clone(),
@@ -1445,11 +1554,13 @@ impl BoundedParentRefScanner {
             total_ext,
             reg_start: reg.start.0,
             reg_end: reg.end.0,
+            is_long_read: config.is_long_read_preset(),
             fasta_path: std::path::PathBuf::from(&config.reference),
             loaded_intervals: Vec::new(),
             window_interval_idx: None,
             window_start: 0,
             window_end: 0,
+            window_last_indexed: 0,
             window_bases: std::sync::Arc::from(&b""[..]),
             seed12_memo: rustc_hash::FxHashMap::default(),
             parent_misses: 0,
@@ -1468,6 +1579,7 @@ impl BoundedParentRefScanner {
         self.window_interval_idx = None;
         self.window_start = 0;
         self.window_end = 0;
+        self.window_last_indexed = 0;
         self.window_bases = std::sync::Arc::from(&b""[..]);
     }
 
@@ -1514,6 +1626,107 @@ impl BoundedParentRefScanner {
         });
     }
 
+    fn ensure_long_read_overhang_intervals_loaded(&mut self, need_start: u32, need_end: u32) {
+        if !self.is_long_read || self.chr_len == 0 || need_end == 0 {
+            return;
+        }
+        let req_lo = need_start.max(1).min(self.chr_len);
+        let req_hi = need_end.max(req_lo).min(self.chr_len);
+
+        let mut exposed: Vec<(u32, u32)> = self
+            .loaded_intervals
+            .iter()
+            .filter(|iv| iv.stored_end >= iv.sequence_start)
+            .map(|iv| (iv.sequence_start, iv.stored_end))
+            .collect();
+        exposed.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(exposed.len());
+        for (s, e) in exposed {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        if merged.iter().any(|&(s, e)| req_lo >= s && req_hi <= e) {
+            return;
+        }
+
+        let mut gaps: Vec<(u32, u32)> = Vec::with_capacity(merged.len().saturating_add(1));
+        if merged.is_empty() {
+            gaps.push((1, self.chr_len));
+        } else {
+            if let Some(&(first_s, _)) = merged.first() {
+                if first_s > 1 {
+                    gaps.push((1, first_s - 1));
+                }
+            }
+            for pair in merged.windows(2) {
+                if let [(_, prev_e), (next_s, _)] = *pair {
+                    if prev_e.saturating_add(1) < next_s {
+                        gaps.push((prev_e + 1, next_s - 1));
+                    }
+                }
+            }
+            if let Some(&(_, last_e)) = merged.last() {
+                if last_e < self.chr_len {
+                    gaps.push((last_e + 1, self.chr_len));
+                }
+            }
+        }
+
+        let quantum = u64::from(crate::reference::OVERHANG_QUANTUM_BP);
+        for (bound_lo, bound_hi) in gaps {
+            if bound_hi < req_lo || bound_lo > req_hi {
+                continue;
+            }
+            let g_lo = u64::from(req_lo.max(bound_lo));
+            let g_hi = u64::from(req_hi.min(bound_hi));
+            let b_lo = u64::from(bound_lo);
+            let b_hi = u64::from(bound_hi);
+
+            let (chunk_lo_u64, chunk_hi_u64) = if bound_lo == 1 && bound_hi < self.chr_len {
+                let right_skip = ((b_hi - g_hi) / quantum) * quantum;
+                let c_hi = b_hi - right_skip;
+                let span = c_hi - g_lo + 1;
+                let quant_len = span.div_ceil(quantum) * quantum;
+                let mut c_lo = (c_hi + 1).saturating_sub(quant_len).max(b_lo);
+                let mut c_hi_final = c_hi;
+                if c_hi_final - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
+                    c_hi_final = (c_lo + quantum - 1).min(b_hi);
+                    c_lo = (c_hi_final + 1).saturating_sub(quantum).max(b_lo);
+                }
+                (c_lo, c_hi_final)
+            } else {
+                let left_skip = ((g_lo - b_lo) / quantum) * quantum;
+                let mut c_lo = b_lo + left_skip;
+                let span = g_hi - c_lo + 1;
+                let quant_len = span.div_ceil(quantum) * quantum;
+                let c_hi = (c_lo + quant_len - 1).min(b_hi);
+                if c_hi - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
+                    c_lo = (b_hi + 1).saturating_sub(quantum).max(b_lo);
+                }
+                (c_lo, c_hi)
+            };
+
+            let chunk_lo = chunk_lo_u64 as u32;
+            let chunk_hi = chunk_hi_u64 as u32;
+            let sequence_end = chunk_hi.saturating_add(17).min(self.chr_len);
+            let stored_end = if sequence_end == self.chr_len {
+                sequence_end
+            } else {
+                chunk_hi
+            };
+            self.loaded_intervals.push(LoadedIntervalMeta {
+                sequence_start: chunk_lo,
+                sequence_end,
+                stored_end,
+            });
+        }
+    }
+
     fn slice_for_read(
         &mut self,
         read_start: i32,
@@ -1524,6 +1737,16 @@ impl BoundedParentRefScanner {
         if self.loaded_intervals.is_empty() {
             self.ensure_interval_loaded(self.reg_start, self.reg_end);
         }
+        if self.is_long_read && !self.fasta_path.as_os_str().is_empty() {
+            let need_lo = u32::try_from(ext_start_i32.min(read_start).max(1))
+                .unwrap_or(1)
+                .saturating_sub(16)
+                .max(1);
+            let need_hi = u32::try_from(ext_end_i32.max(span_end).max(1))
+                .unwrap_or(1)
+                .saturating_add(16);
+            self.ensure_long_read_overhang_intervals_loaded(need_lo, need_hi);
+        }
 
         let candidates = || {
             self.loaded_intervals.iter().enumerate().map(|(idx, iv)| {
@@ -1532,40 +1755,89 @@ impl BoundedParentRefScanner {
                 (idx, *iv, lr_start, lr_end)
             })
         };
-        let chosen = candidates()
-            .find(|&(_, _, lr_start, lr_end)| ext_start_i32 >= lr_start && ext_end_i32 <= lr_end)
-            .or_else(|| {
-                candidates()
-                    .find(|&(_, _, lr_start, lr_end)| read_start >= lr_start && span_end <= lr_end)
-            })
-            .or_else(|| {
-                candidates()
-                    .find(|&(_, _, lr_start, lr_end)| span_end > lr_start && read_start < lr_end)
-            })
-            .or_else(|| candidates().next());
-
-        let Some((iv_idx, iv, _, _)) = chosen else {
-            return Ok((std::sync::Arc::from(&b""[..]), 1));
+        let single_hit = candidates()
+            .find(|&(_, _, lr_start, lr_end)| ext_start_i32 >= lr_start && ext_end_i32 <= lr_end);
+        let (iv_idx, bound_lo, bound_hi, last_indexed) = if let Some((idx, iv, _, _)) = single_hit {
+            if iv.stored_end < iv.sequence_start {
+                return Ok((std::sync::Arc::from(&b""[..]), iv.sequence_start as i32));
+            }
+            (
+                idx,
+                iv.sequence_start,
+                iv.stored_end,
+                self.last_indexed_pos(&iv),
+            )
+        } else if self.is_long_read && self.loaded_intervals.len() > 1 {
+            let mut exposed: Vec<(u32, u32)> = self
+                .loaded_intervals
+                .iter()
+                .filter(|iv| iv.stored_end >= iv.sequence_start)
+                .map(|iv| (iv.sequence_start, iv.stored_end))
+                .collect();
+            exposed.sort_unstable_by_key(|&(s, _)| s);
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(exposed.len());
+            for (s, e) in exposed {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.1.saturating_add(1) {
+                        last.1 = last.1.max(e);
+                        continue;
+                    }
+                }
+                merged.push((s, e));
+            }
+            let r_lo = u32::try_from(read_start.max(1)).unwrap_or(1);
+            let r_hi = u32::try_from(span_end.max(read_start).max(1)).unwrap_or(1);
+            let Some(&(c_lo, c_hi)) = merged
+                .iter()
+                .find(|&&(s, e)| s <= r_hi && e >= r_lo)
+                .or_else(|| merged.first())
+            else {
+                return Ok((std::sync::Arc::from(&b""[..]), 1));
+            };
+            let c_last_idx = if c_hi == self.chr_len {
+                c_hi.saturating_sub(16)
+            } else {
+                c_hi
+            };
+            (usize::MAX, c_lo, c_hi, c_last_idx)
+        } else {
+            let chosen = candidates()
+                .find(|&(_, _, lr_start, lr_end)| read_start >= lr_start && span_end <= lr_end)
+                .or_else(|| {
+                    candidates().find(|&(_, _, lr_start, lr_end)| {
+                        span_end > lr_start && read_start < lr_end
+                    })
+                })
+                .or_else(|| candidates().next());
+            let Some((idx, iv, _, _)) = chosen else {
+                return Ok((std::sync::Arc::from(&b""[..]), 1));
+            };
+            if iv.stored_end < iv.sequence_start {
+                return Ok((std::sync::Arc::from(&b""[..]), iv.sequence_start as i32));
+            }
+            (
+                idx,
+                iv.sequence_start,
+                iv.stored_end,
+                self.last_indexed_pos(&iv),
+            )
         };
-        if iv.stored_end < iv.sequence_start {
-            return Ok((std::sync::Arc::from(&b""[..]), iv.sequence_start as i32));
-        }
 
-        let req_start = (ext_start_i32.saturating_sub(self.total_ext as i32))
-            .max(iv.sequence_start as i32) as u32;
+        let req_start =
+            (ext_start_i32.saturating_sub(self.total_ext as i32)).max(bound_lo as i32) as u32;
         let req_end =
-            (ext_end_i32.saturating_add(self.total_ext as i32)).min(iv.stored_end as i32) as u32;
-        let req_end = req_end.max(req_start).min(iv.stored_end);
+            (ext_end_i32.saturating_add(self.total_ext as i32)).min(bound_hi as i32) as u32;
+        let req_end = req_end.max(req_start).min(bound_hi);
 
         if self.window_interval_idx != Some(iv_idx)
             || req_start < self.window_start
             || req_end > self.window_end
         {
-            let w_start = req_start.saturating_sub(4096).max(iv.sequence_start);
+            let w_start = req_start.saturating_sub(4096).max(bound_lo);
             let w_end = w_start
                 .saturating_add(REF_SCAN_WINDOW_BP - 1)
                 .max(req_end.saturating_add(4096))
-                .min(iv.stored_end);
+                .min(bound_hi);
             let mut bases = crate::reference::fetch_subsequence(
                 &self.fasta_path,
                 &self.chr,
@@ -1578,6 +1850,7 @@ impl BoundedParentRefScanner {
             self.window_interval_idx = Some(iv_idx);
             self.window_start = w_start;
             self.window_end = w_end;
+            self.window_last_indexed = last_indexed;
             self.window_bases = std::sync::Arc::from(bases);
         }
 
@@ -1766,25 +2039,23 @@ impl BoundedParentRefScanner {
         local_lo: u32,
         band_hi: u32,
     ) -> Result<Option<u32>, VardictError> {
-        if let Some(win_iv_idx) = self.window_interval_idx {
-            if let Some(win_iv) = self.loaded_intervals.get(win_iv_idx) {
-                let win_last_idx = self.last_indexed_pos(win_iv);
-                if local_lo >= self.window_start && band_hi.saturating_add(11) <= self.window_end {
-                    let eff_hi = band_hi.min(win_last_idx);
-                    if local_lo <= eff_hi {
-                        let start_off = (local_lo - self.window_start) as usize;
-                        let end_off = (eff_hi - self.window_start) as usize + 12;
-                        if let Some(sub) = self.window_bases.get(start_off..end_off) {
-                            for (off, w) in sub.windows(12).enumerate() {
-                                if w == seed12 {
-                                    return Ok(Some(local_lo + off as u32));
-                                }
-                            }
+        if self.window_interval_idx.is_some()
+            && local_lo >= self.window_start
+            && band_hi.saturating_add(11) <= self.window_end
+        {
+            let eff_hi = band_hi.min(self.window_last_indexed);
+            if local_lo <= eff_hi {
+                let start_off = (local_lo - self.window_start) as usize;
+                let end_off = (eff_hi - self.window_start) as usize + 12;
+                if let Some(sub) = self.window_bases.get(start_off..end_off) {
+                    for (off, w) in sub.windows(12).enumerate() {
+                        if w == seed12 {
+                            return Ok(Some(local_lo + off as u32));
                         }
                     }
-                    return Ok(None);
                 }
             }
+            return Ok(None);
         }
         for (iv_idx, &iv) in self.loaded_intervals.iter().enumerate() {
             let last_indexed_pos = self.last_indexed_pos(&iv);
@@ -1862,34 +2133,33 @@ impl BoundedParentRefScanner {
             .saturating_sub(cur_max.saturating_mul(2))
             .max(1) as u32;
         let band_hi = span_end.saturating_add(cur_max.saturating_mul(2)).max(1) as u32;
-        if let Some(win_iv_idx) = self.window_interval_idx {
-            if let Some(win_iv) = self.loaded_intervals.get(win_iv_idx) {
-                let win_last_idx = self.last_indexed_pos(win_iv);
-                if local_lo >= self.window_start && band_hi.saturating_add(11) <= self.window_end {
-                    let max_end_off = win_last_idx
-                        .saturating_sub(self.window_start)
-                        .saturating_add(12) as usize;
-                    let win_slice = self
-                        .window_bases
-                        .get(..max_end_off.min(self.window_bases.len()))
-                        .unwrap_or(&self.window_bases);
-                    let mut local_hits = 0u32;
-                    for w in win_slice.windows(12) {
-                        if w == seed12 {
-                            local_hits += 1;
-                            if local_hits >= 2 {
-                                break;
-                            }
-                        }
-                    }
-                    if local_hits == 0 {
-                        return Ok(None);
-                    }
+        if self.window_interval_idx.is_some()
+            && local_lo >= self.window_start
+            && band_hi.saturating_add(11) <= self.window_end
+        {
+            let max_end_off = self
+                .window_last_indexed
+                .saturating_sub(self.window_start)
+                .saturating_add(12) as usize;
+            let win_slice = self
+                .window_bases
+                .get(..max_end_off.min(self.window_bases.len()))
+                .unwrap_or(&self.window_bases);
+            let mut local_hits = 0u32;
+            for w in win_slice.windows(12) {
+                if w == seed12 {
+                    local_hits += 1;
                     if local_hits >= 2 {
-                        self.memoize_seed12(seed12, n_intervals, Seed12Multiplicity::Multiple);
-                        return Ok(None);
+                        break;
                     }
                 }
+            }
+            if local_hits == 0 {
+                return Ok(None);
+            }
+            if local_hits >= 2 {
+                self.memoize_seed12(seed12, n_intervals, Seed12Multiplicity::Multiple);
+                return Ok(None);
             }
         }
 
@@ -1984,6 +2254,7 @@ fn replay_prescan_candidate(
     r_start_u32: u32,
     read_end: i32,
     insertion_deletion_length: u32,
+    exempt_consensus_n: bool,
     orig_cigar: &[(u32, noodles::sam::alignment::record::cigar::op::Kind)],
     sequence: &mut Vec<u8>,
     quality_scores: &mut Vec<u8>,
@@ -2022,9 +2293,10 @@ fn replay_prescan_candidate(
         cigar_str.clear();
         crate::bam::push_cigar_string(cigar_str, cigar_elements);
         let max_snap = *cur_max;
+        let eff_max_snap = config.effective_realign_window(max_snap);
         let mut seed_err: Option<VardictError> = None;
         let mut seed_lookup = |rc_seed: &[u8]| -> Option<u32> {
-            match scanner.unique_seed12_pos(rc_seed, read_start, span_end, qlen, max_snap) {
+            match scanner.unique_seed12_pos(rc_seed, read_start, span_end, qlen, eff_max_snap) {
                 Ok(pos) => pos,
                 Err(e) => {
                     if seed_err.is_none() {
@@ -2045,7 +2317,8 @@ fn replay_prescan_candidate(
             insertion_deletion_length as i32,
             max_snap,
             config,
-        );
+        )
+        .with_exempt_query_n(exempt_consensus_n);
         let mod_res = modifier.modify_cigar();
         if let Some(e) = seed_err {
             return Err(e);
@@ -2070,7 +2343,7 @@ fn replay_prescan_candidate(
     if strip_outer_hp {
         crate::cigar::parse::strip_outer_positive_hard_clips_and_pads(cigar_elements);
     }
-    if cigar_elements.len() >= 2 {
+    if !config.is_long_read_preset() && cigar_elements.len() >= 2 {
         if let (Some(&(len_first, CigarKind::SoftClip)), Some(&(len_last, CigarKind::SoftClip))) =
             (cigar_elements.first(), cigar_elements.last())
         {
@@ -2197,12 +2470,26 @@ fn stream_band_sequential(
         if !overlaps_reg {
             continue;
         }
+        let exempt_consensus_n =
+            config.compat.consensus_bam_compat && !config.include_n && r.consensus_depth.is_some();
         let insertion_deletion_length =
             crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
         if let Some(nm_val) = r.nm {
-            let total_mismatches =
+            let mut total_mismatches =
                 nm_val.saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX));
-            if total_mismatches > i32::try_from(config.max_mismatches).unwrap_or(i32::MAX) {
+            if exempt_consensus_n && total_mismatches > 0 {
+                total_mismatches = total_mismatches
+                    .saturating_sub(crate::cigar::parse::count_aligned_query_ns(
+                        &r.cigar,
+                        &r.sequence,
+                        total_mismatches,
+                    ))
+                    .max(0);
+            }
+            let eff_max_mm = config.effective_max_mismatches(
+                u32::try_from(read_end.saturating_sub(read_start).max(0)).unwrap_or(0),
+            );
+            if total_mismatches > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
                 same_start_ends.push(read_end);
                 continue;
             }
@@ -2216,6 +2503,7 @@ fn stream_band_sequential(
             r_start_u32,
             read_end,
             insertion_deletion_length,
+            exempt_consensus_n,
             &r.cigar,
             &mut r.sequence,
             &mut r.quality_scores,
@@ -2245,6 +2533,7 @@ struct BandCandidate {
     read_start: u32,
     read_end: i32,
     insertion_deletion_length: u32,
+    exempt_consensus_n: bool,
     cigar: Vec<(u32, noodles::sam::alignment::record::cigar::op::Kind)>,
     sequence: Vec<u8>,
     quality_scores: Vec<u8>,
@@ -2457,12 +2746,26 @@ fn scan_band_candidates(
             continue;
         }
 
+        let exempt_consensus_n =
+            config.compat.consensus_bam_compat && !config.include_n && r.consensus_depth.is_some();
         let insertion_deletion_length =
             crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
         if let Some(nm_val) = r.nm {
-            let total_mismatches =
+            let mut total_mismatches =
                 nm_val.saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX));
-            if total_mismatches > i32::try_from(config.max_mismatches).unwrap_or(i32::MAX) {
+            if exempt_consensus_n && total_mismatches > 0 {
+                total_mismatches = total_mismatches
+                    .saturating_sub(crate::cigar::parse::count_aligned_query_ns(
+                        &r.cigar,
+                        &r.sequence,
+                        total_mismatches,
+                    ))
+                    .max(0);
+            }
+            let eff_max_mm = config.effective_max_mismatches(
+                u32::try_from(read_end.saturating_sub(read_start).max(0)).unwrap_or(0),
+            );
+            if total_mismatches > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
                 if !push_same_start_end(&mut cur_same_start_ends, read_end, candidate_bytes) {
                     return Ok(BandScan::FallbackSequential);
                 }
@@ -2546,6 +2849,7 @@ fn scan_band_candidates(
             read_start: r_start_u32,
             read_end,
             insertion_deletion_length,
+            exempt_consensus_n,
             cigar: r.cigar.clone(),
             sequence: if config.realign == 1 {
                 std::mem::take(&mut r.sequence)
@@ -2855,6 +3159,7 @@ fn scan_multi_regions_max_read_lengths(
                                     cand.read_start,
                                     cand.read_end,
                                     cand.insertion_deletion_length,
+                                    cand.exempt_consensus_n,
                                     &cand.cigar,
                                     &mut cand.sequence,
                                     &mut cand.quality_scores,
@@ -3042,12 +3347,27 @@ fn scan_multi_tile_max_read_lengths(
                 continue;
             }
 
+            let exempt_consensus_n = config.compat.consensus_bam_compat
+                && !config.include_n
+                && r.consensus_depth.is_some();
             let insertion_deletion_length =
                 crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
             if let Some(nm_val) = r.nm {
-                let total_mismatches = nm_val
+                let mut total_mismatches = nm_val
                     .saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX));
-                if total_mismatches > i32::try_from(config.max_mismatches).unwrap_or(i32::MAX) {
+                if exempt_consensus_n && total_mismatches > 0 {
+                    total_mismatches = total_mismatches
+                        .saturating_sub(crate::cigar::parse::count_aligned_query_ns(
+                            &r.cigar,
+                            &r.sequence,
+                            total_mismatches,
+                        ))
+                        .max(0);
+                }
+                let eff_max_mm = config.effective_max_mismatches(
+                    u32::try_from(read_end.saturating_sub(read_start).max(0)).unwrap_or(0),
+                );
+                if total_mismatches > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
                     same_start_ends.push(read_end);
                     continue;
                 }
@@ -3062,6 +3382,7 @@ fn scan_multi_tile_max_read_lengths(
                 r_start_u32,
                 read_end,
                 insertion_deletion_length,
+                exempt_consensus_n,
                 &r.cigar,
                 &mut r.sequence,
                 &mut r.quality_scores,
@@ -5446,7 +5767,7 @@ fn resolve_effective_config(
 
     if effective.amplicon_single_primer && effective.amplicon.is_none() {
         let msg = if effective.preset.is_some() && !has_region {
-            "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna requires explicit -a (or use --preset amplicon)"
+            "--amplicon-single-primer (-sp) with --preset wgs|wes|ctdna|hifi|ont requires explicit -a (or use --preset amplicon)"
         } else {
             "--amplicon-single-primer (-sp) requires amplicon mode (-a or an 8-column amplicon BED)"
         };
@@ -6583,7 +6904,7 @@ fn prepare_tiles_and_prescan(
     let flat_regions: Vec<crate::regions::Region> = regions.into_iter().flatten().collect();
     validate_total_tiles_ceiling(&flat_regions, config.tile_size)?;
     let tile_size = config.tile_size.unwrap_or(DEFAULT_TILE_SIZE);
-    let halo = 500;
+    let halo = config.tile_halo_bp();
     let reg_tiles_list: Vec<Vec<crate::regions::Tile>> = flat_regions
         .iter()
         .map(|reg| crate::regions::tile(reg, effective_tile_size(reg, config.tile_size), halo))
@@ -7446,7 +7767,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                         )?;
                     } else {
                         let raw_hold_from =
-                            (tile_end.0 as i32).saturating_sub(SPLIT_TILE_SEAM_HALO_BP);
+                            (tile_end.0 as i32).saturating_sub(config.seam_halo_bp());
                         let hold_from = combined
                             .iter()
                             .filter(|item| {
@@ -9333,7 +9654,7 @@ fn run_somatic<W: EngineWriter>(
                         )?;
                     } else {
                         let raw_hold_from =
-                            (tile_end.0 as i32).saturating_sub(SPLIT_TILE_SEAM_HALO_BP);
+                            (tile_end.0 as i32).saturating_sub(config.seam_halo_bp());
                         let hold_from = combined
                             .iter()
                             .filter(|item| {
@@ -9369,6 +9690,14 @@ fn run_somatic<W: EngineWriter>(
                         )?;
                         if next_held.is_empty() {
                             merged_splice.clear();
+                        } else {
+                            let hold_from_i64 = i64::from(hold_from);
+                            merged_splice.retain(|entry| {
+                                entry
+                                    .rsplit_once('-')
+                                    .and_then(|(_, hi)| hi.parse::<i64>().ok())
+                                    .is_none_or(|hi| hi >= hold_from_i64)
+                            });
                         }
                         somatic_seam = Some((region, next_held, merged_splice, tile_start));
                     }
@@ -15535,6 +15864,7 @@ mod tests {
             120,
             255,
             0,
+            false,
             &orig_cigar,
             &mut replay_seq,
             &mut replay_qual,
@@ -16424,6 +16754,7 @@ mod tests {
                 50,
                 200,
                 0,
+                false,
                 &hp_soft_cigar,
                 &mut seq,
                 &mut qual,
@@ -16465,6 +16796,7 @@ mod tests {
             50,
             190,
             0,
+            false,
             &zero_h_cigar,
             &mut z_seq,
             &mut z_qual,
@@ -16496,6 +16828,7 @@ mod tests {
             50,
             190,
             0,
+            false,
             &pos_hp_cigar,
             &mut p_seq,
             &mut p_qual,
@@ -18487,6 +18820,319 @@ mod tests {
         assert_eq!(
             som_var_tiled, som_var_untiled,
             "Somatic .var at tile_size=40000 must match untiled sort order and STATUS=Germline"
+        );
+
+        // 3. Non-vacuity check on Tile 1 `[1, 40_000]`: `raw_hold_from = 40_000 - seam_halo_bp (32_768) = 7_232`,
+        //    `hold_from = min(7_232, 7_214) = 7_214 > 1`, so an upstream Tile-1 call at `pos = 1_000 < 7_214`
+        //    MUST be flushed immediately in `ready` (`!ready.is_empty()`) before Tile 2 runs!
+        {
+            let mut t_nonvac = t_reads.clone();
+            for i in 0..8usize {
+                t_nonvac.push(mk_snv(
+                    &format!("t_early_{i}"),
+                    975 + (i % 4),
+                    55,
+                    1_000,
+                    if ref_seq[999] == b'A' { b'T' } else { b'A' },
+                ));
+            }
+            for i in 0..12usize {
+                t_nonvac.push(mk_ref(&format!("t_wt0_{i}"), 975 + (i % 4), 55));
+            }
+            t_nonvac.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let cfg_check = crate::config::Config {
+                compat: crate::config::COMPAT_OFF,
+                tile_size: Some(40_000),
+                ..Default::default()
+            };
+            let raw_hold_from_t1 = 40_000i32.saturating_sub(cfg_check.seam_halo_bp());
+            assert_eq!(
+                raw_hold_from_t1, 7_232,
+                "short-read seam halo must be 32_768 so Tile 1 raw_hold_from == 7_232 (non-vacuous ready partition)"
+            );
+            let early_bam = dir.path().join("r3_early.bam");
+            write_test_bam(&early_bam, "chr1", ref_len, &t_nonvac);
+            assert_eq!(
+                run_case(early_bam.to_string_lossy().into_owned(), false, 40_000),
+                run_case(early_bam.to_string_lossy().into_owned(), false, 500_000),
+                "non-empty ready flush on Tile 1 (pos 1000 < hold_from 7214) must match untiled"
+            );
+        }
+    }
+
+    /// Real-data provenance: ENA `PRJNA412416` `SRR6109255` (`PF1` *TP53* R248Q duplex reads in
+    /// `fixtures/v120/v120_real_loci.tsv.gz` `tp53_r248q_tumor` + `tp53_r248q`).
+    /// Verifies unsorted / out-of-order pre-tile halo reads (`[P1, P2, P1]`) under `-t` (`dedup: true`)
+    /// never re-open `ext_feed` (which would double-count earlier reads at `P1`) and never drop
+    /// the trailing `P1` read (`Tiled == Untiled`).
+    #[test]
+    fn v120_wb_fix_unsorted_ext_feed_halo_reads_never_double_count_or_drop() {
+        use flate2::read::GzDecoder;
+        use noodles::csi::binning_index::index::reference_sequence::{
+            bin::Chunk, index::LinearIndex,
+        };
+        use noodles::csi::binning_index::Indexer;
+        use noodles::sam::alignment::io::Write as _;
+        use std::io::{BufRead, BufReader};
+
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let file = std::fs::File::open(&gz_path).expect("open v120_real_loci.tsv.gz");
+        let reader = BufReader::new(GzDecoder::new(file));
+        let mut ref_seq: Option<String> = None;
+        let mut ref_start_1: u32 = 0;
+        let mut sams: Vec<String> = Vec::new();
+        for line in reader.lines() {
+            let line = line.expect("read line");
+            if let Some(rest) = line.strip_prefix("REF\ttp53_r248q\t") {
+                let cols: Vec<&str> = rest.split('\t').collect();
+                ref_start_1 = cols[1].parse().unwrap();
+                ref_seq = Some(cols[3].to_string());
+            } else if let Some(rest) = line.strip_prefix("SAM\ttp53_r248q_tumor\t") {
+                sams.push(rest.to_string());
+            }
+        }
+        let ref_seq = ref_seq.expect("tp53_r248q REF");
+        let ref_len = ref_seq.len();
+        let offset = ref_start_1 - 1;
+
+        // Pick a real WT read (`p1_wt`) and a real ALT `G>A` read (`p1_alt`) sharing `P1 < 250`,
+        // interleaved around a real `P2 > P1` read (`[WT@P1, ALT@P2, ALT@P1]`):
+        // Under the pre-fix bug, Read 3 (`ALT@P1`) re-opened `ext_feed` from `P1`, re-fed `WT@P1`
+        // a second time, hit `P2 > P1` and broke out — dropping `ALT@P1` (`VD=1` instead of `VD=2`)!
+        let mut norm_sams: Vec<(u32, Vec<String>)> = sams
+            .iter()
+            .map(|raw| {
+                let mut cols: Vec<String> = raw.split('\t').map(String::from).collect();
+                let pos_local = cols[3].parse::<u32>().unwrap() - offset;
+                let pnext_local = (cols[7].parse::<u32>().unwrap().saturating_sub(offset))
+                    .clamp(1, ref_len as u32);
+                cols[3] = pos_local.to_string();
+                cols[7] = pnext_local.to_string();
+                cols.retain(|c| !c.starts_with("RG:Z:") && !c.starts_with("MI:Z:"));
+                (pos_local, cols)
+            })
+            .filter(|(p, c)| {
+                let m_len = c[5]
+                    .strip_suffix('M')
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                *p < 245 && *p + m_len > 325
+            })
+            .collect();
+        norm_sams.sort_by_key(|(p, _)| *p);
+        let base_at_319 =
+            |p: u32, cols: &[String]| -> u8 { cols[9].as_bytes()[(319 - p) as usize] };
+        let (wt_orig_p, mut wt_cols) = norm_sams
+            .iter()
+            .find(|(p, c)| base_at_319(*p, c) == b'G')
+            .expect("real WT G read spanning 319 in tp53_r248q_tumor")
+            .clone();
+        let (alt_orig_p, mut alt_cols) = norm_sams
+            .iter()
+            .find(|(p, c)| base_at_319(*p, c) == b'A')
+            .expect("real ALT A read spanning 319 in tp53_r248q_tumor")
+            .clone();
+        // Align both `wt_cols` and `alt_cols` to `p1_val = max(wt_orig_p, alt_orig_p)` by 5'-clipping the earlier start cleanly:
+        let p1_val = wt_orig_p.max(alt_orig_p);
+        let trim_to_start = |orig_p: u32, cols: &mut Vec<String>, target_p: u32| {
+            let trim = (target_p - orig_p) as usize;
+            if trim > 0 {
+                cols[3] = target_p.to_string();
+                let m: usize = cols[5].strip_suffix('M').unwrap().parse().unwrap();
+                cols[5] = format!("{}M", m - trim);
+                cols[9] = cols[9][trim..].to_string();
+                cols[10] = cols[10][trim..].to_string();
+            }
+        };
+        trim_to_start(wt_orig_p, &mut wt_cols, p1_val);
+        trim_to_start(alt_orig_p, &mut alt_cols, p1_val);
+        // Ensure distinct mate positions so `-t` treats both `P1` reads as distinct molecules:
+        if wt_cols[7] == alt_cols[7] {
+            alt_cols[7] = (alt_cols[7].parse::<u32>().unwrap() + 19)
+                .min(ref_len as u32)
+                .to_string();
+        }
+        let p2_cols = norm_sams
+            .iter()
+            .find(|(p, c)| *p > p1_val && base_at_319(*p, c) == b'A')
+            .map(|(_, c)| c.clone())
+            .unwrap_or_else(|| {
+                let mut c = alt_cols.clone();
+                c[0] = format!("{}_p2", c[0]);
+                trim_to_start(p1_val, &mut c, p1_val + 5);
+                c
+            });
+        let p1_rec0 = wt_cols.join("\t");
+        let p2_line = p2_cols.join("\t");
+        let p1_rec1 = alt_cols.join("\t");
+        let ordered_unsorted = [&p1_rec0, &p2_line, &p1_rec1];
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("unsorted_halo.fa");
+        let ref_fai = dir.path().join("unsorted_halo.fa.fai");
+        std::fs::write(&ref_fa, format!(">chr17\n{ref_seq}\n")).unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!("chr17\t{ref_len}\t7\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        let mut sam_txt = format!("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr17\tLN:{ref_len}\n");
+        for ln in ordered_unsorted {
+            sam_txt.push_str(ln);
+            sam_txt.push('\n');
+        }
+        let mut sam_reader =
+            noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let header = sam_reader.read_header().unwrap();
+        let bam_path = dir.path().join("unsorted_halo.bam");
+        let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+        let mut bw = noodles::bam::io::Writer::from(bgzf);
+        bw.write_alignment_header(&header).unwrap();
+        let mut indexer = Indexer::<LinearIndex>::new(14, 5).unwrap();
+        let mut rec = noodles::sam::Record::default();
+        let first_vp = bw.get_ref().virtual_position();
+        let mut min_s = usize::MAX;
+        let mut max_e = 1usize;
+        while sam_reader.read_record(&mut rec).unwrap() > 0 {
+            let rb = noodles::sam::alignment::RecordBuf::try_from_alignment_record(&header, &rec)
+                .unwrap();
+            bw.write_alignment_record(&header, &rb).unwrap();
+            let s = rb.alignment_start().unwrap().get();
+            let e = s + rb.cigar().alignment_span() - 1;
+            min_s = min_s.min(s);
+            max_e = max_e.max(e);
+        }
+        let last_vp = bw.get_ref().virtual_position();
+        indexer
+            .add_record(
+                Some((
+                    0,
+                    noodles::core::Position::new(min_s).unwrap(),
+                    noodles::core::Position::new(max_e).unwrap(),
+                    true,
+                )),
+                Chunk::new(first_vp, last_vp),
+            )
+            .unwrap();
+        bw.try_finish().unwrap();
+        noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &indexer.build(1))
+            .unwrap();
+
+        let run_vcf = |tile_sz: Option<u32>| -> String {
+            let mut cfg = crate::config::Config {
+                bam: bam_path.to_string_lossy().into_owned(),
+                reference: ref_fa.to_string_lossy().into_owned(),
+                region: Some("chr17:100-450".to_string()),
+                compat: crate::config::COMPAT_OFF,
+                dedup: true,
+                min_reads: 1,
+                freq: 0.01,
+                tile_size: tile_sz,
+                threads: 1,
+                ..Default::default()
+            };
+            cfg.af_threshold = 0.01;
+            let mut out = Vec::new();
+            run_with_writer(&cfg, &mut out).unwrap();
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let untiled = run_vcf(None);
+        let tiled = run_vcf(Some(150)); // Tile 1: 100..=249, Tile 2: 250..=399 (variant 319 in Tile 2; reads start < 250!)
+        assert!(
+            untiled.contains("chr17\t319\t.\tG\tA\t") && untiled.contains(";DP=3;"),
+            "untiled must observe exact 3 reads at chr17:319 G>A, got:\n{untiled}"
+        );
+        assert_eq!(
+            tiled, untiled,
+            "unsorted [P1, P2, P1] pre-tile halo under -t (dedup=true) must match untiled without double-counting P1"
+        );
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` PromethION `ONT-UL` `GRCh38_GIABv3` `chr20:9996000-10120000`
+    /// (`124,001 bp` in `fixtures/v120/v120_real_loci.tsv.gz` `hg002_ont_ul`).
+    /// Verifies `BoundedParentRefScanner` lazily appends quantized `65,536 bp` overhang intervals
+    /// and indexes their 12-mers when `config.is_long_read_preset()` is active while keeping
+    /// short-read `loaded_intervals` strictly bounded to the single parent interval.
+    #[test]
+    fn v120_wb_fix_bounded_parent_ref_scanner_long_read_overhang_chunks_and_seed12() {
+        use flate2::read::GzDecoder;
+        use std::io::{BufRead, BufReader};
+
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let file = std::fs::File::open(&gz_path).expect("open v120_real_loci.tsv.gz");
+        let reader = BufReader::new(GzDecoder::new(file));
+        let mut ul_seq: Option<String> = None;
+        for line in reader.lines() {
+            let line = line.expect("read line");
+            if let Some(rest) = line.strip_prefix("REF\thg002_ont_ul\t") {
+                let cols: Vec<&str> = rest.split('\t').collect();
+                ul_seq = Some(cols[3].to_string());
+                break;
+            }
+        }
+        let ul_seq = ul_seq.expect("hg002_ont_ul REF");
+        let chr_len = ul_seq.len();
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("ul_scanner.fa");
+        let fai_path = dir.path().join("ul_scanner.fa.fai");
+        std::fs::write(&fa_path, format!(">chr20\n{ul_seq}\n")).unwrap();
+        std::fs::write(
+            &fai_path,
+            format!("chr20\t{chr_len}\t7\t{chr_len}\t{}\n", chr_len + 1),
+        )
+        .unwrap();
+
+        let mut chr_lengths = HashMap::new();
+        chr_lengths.insert("chr20".to_string(), chr_len);
+        let reg = crate::regions::Region {
+            chr: "chr20".to_string(),
+            start: crate::types::Pos1(1_000),
+            end: crate::types::Pos1(10_000),
+            gene: "UL_SCAN".to_string(),
+            amplicon: None,
+        };
+
+        let mut short_cfg = crate::config::Config::default();
+        short_cfg.reference = fa_path.to_string_lossy().into_owned();
+        let mut short_scanner = BoundedParentRefScanner::new(&reg, &chr_lengths, &short_cfg);
+        assert!(!short_scanner.is_long_read);
+        short_scanner
+            .slice_for_read(5_000, 95_000, 4_900, 95_100)
+            .unwrap();
+        assert_eq!(short_scanner.loaded_intervals.len(), 1);
+
+        let mut lr_cfg = crate::config::Config::from_preset(crate::config::WorkflowPreset::Ont);
+        lr_cfg.reference = fa_path.to_string_lossy().into_owned();
+        let mut lr_scanner = BoundedParentRefScanner::new(&reg, &chr_lengths, &lr_cfg);
+        assert!(lr_scanner.is_long_read);
+        let (win_arc, win_start) = lr_scanner
+            .slice_for_read(5_000, 95_000, 4_900, 95_100)
+            .unwrap();
+        assert!(
+            lr_scanner.loaded_intervals.len() >= 2,
+            "long-read scanner must append quantized >=65,536-bp overhang chunks: {:?}",
+            lr_scanner.loaded_intervals
+        );
+        assert!(win_start <= 4_900 && (win_start as usize + win_arc.len() - 1) >= 95_000);
+        // Verify 12-mer indexing covers overhang chunk coordinates > 50,000:
+        lr_scanner.ensure_seed12_indexed().unwrap();
+        assert_eq!(
+            lr_scanner
+                .seed12_index
+                .as_ref()
+                .unwrap()
+                .indexed_intervals_len,
+            lr_scanner.loaded_intervals.len()
         );
     }
 }
