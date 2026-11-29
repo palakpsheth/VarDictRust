@@ -969,7 +969,7 @@ def check_pre_tag_surfaces(
     forbid_regex(
         repo_root,
         "CHANGELOG.md",
-        r"dirty_decay_ms:5000,\s*muzzy_decay_ms:5000|--max-ref-cache-mb|SingleRefSequenceProvider|round_half_even_f64_val|SmallVec<\[\(usize, usize\); 2\]>|dirty_decay_ms:0,narenas:4|harness/lib/oracle_platform\.sh|JavaHashMap<K:|m2f2",
+        r"dirty_decay_ms:5000,\s*muzzy_decay_ms:5000|--max-ref-cache-mb|SingleRefSequenceProvider|round_half_even_f64_val|SmallVec<\[\(usize, usize\); 2\]>|dirty_decay_ms:0,narenas:4|harness/lib/oracle_platform\.sh|JavaHashMap<K:|m2f2|ConsensusReadMeta|pbinom_two_sided_half",
         "stale MALLOC_CONF or superseded PR draft symbols in CHANGELOG.md",
         errors,
     )
@@ -1035,7 +1035,7 @@ def check_pre_tag_surfaces(
     forbid_regex(
         repo_root,
         f"docs/release/v{version}-pr.md",
-        r"--max-ref-cache-mb|SingleRefSequenceProvider|round_half_even_f64_val|SmallVec<\[\(usize, usize\); 2\]>|dirty_decay_ms:0,narenas:4|harness/lib/oracle_platform\.sh|JavaHashMap<K:|m2f2",
+        r"--max-ref-cache-mb|SingleRefSequenceProvider|round_half_even_f64_val|SmallVec<\[\(usize, usize\); 2\]>|dirty_decay_ms:0,narenas:4|harness/lib/oracle_platform\.sh|JavaHashMap<K:|m2f2|ConsensusReadMeta|pbinom_two_sided_half",
         f"docs/release/v{version}-pr.md superseded PR draft symbols",
         errors,
     )

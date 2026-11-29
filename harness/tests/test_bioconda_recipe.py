@@ -695,8 +695,14 @@ class TestBiocondaRecipe(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(r_def.returncode, 0, f"Leading-flag prepare_bioconda_pr.sh failed:\n{r_def.stderr}")
-            self.assertIn(f'{{% set version = "{default_ver}" %}}', tmp_meta.read_text(encoding="utf-8"))
-            self.assertIn(f"sha256: {'d4' * 32}", tmp_meta.read_text(encoding="utf-8"))
+            txt_def = tmp_meta.read_text(encoding="utf-8")
+            self.assertIn(f'{{% set version = "{default_ver}" %}}', txt_def)
+            self.assertIn(f"sha256: {'d4' * 32}", txt_def)
+            self.assertIn("  license: MIT\n", txt_def)
+            self.assertIn("42 switches", txt_def)
+            self.assertIn("fgumi/fgbio consensus-BAM/CRAM interop", txt_def)
+            self.assertIn("--preset wgs|wes|amplicon|ctdna|hifi|ont", txt_def)
+            self.assertIn("--orientation-bias", txt_def)
 
             # 2) 1.1.0 transitions cleanly to pure MIT + 32 switches + presets + -sp
             r11 = subprocess.run(

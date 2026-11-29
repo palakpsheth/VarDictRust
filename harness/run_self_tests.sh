@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
-# VarDictRust v1.1.0 — Harness Self-Test Runner (harness/run_self_tests.sh)
-# Automated Tier 6 Harness Diagnostic Runner for VarDictRust v1.1.0.
+# VarDictRust v1.2.0 — Harness Self-Test Runner (harness/run_self_tests.sh)
+# Automated Tier 6 Harness Diagnostic Runner for VarDictRust v1.2.0.
 #
 # Discovers and executes all 37 harness diagnostic scripts (25 shell tests
 # and 12 python test suites in harness/tests/), reporting unified status.
@@ -17,12 +17,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TESTS_DIR="$SCRIPT_DIR/tests"
 source "$SCRIPT_DIR/lib/portable.sh"
+cd "$ROOT_DIR"
 
 COMMON_GIT_DIR="$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
 if [[ -n "$COMMON_GIT_DIR" && -d "$(dirname "$COMMON_GIT_DIR")/VarDictJava" ]]; then
   DATA_ROOT="$(cd "$(dirname "$COMMON_GIT_DIR")" && pwd)"
+  mkdir -p "$ROOT_DIR/VarDictJava"
   for sub in testdata src; do
     if [[ ! -e "$ROOT_DIR/VarDictJava/$sub" && -e "$DATA_ROOT/VarDictJava/$sub" ]]; then
+      [[ -L "$ROOT_DIR/VarDictJava/$sub" ]] && rm -f "$ROOT_DIR/VarDictJava/$sub"
       ln -s "$DATA_ROOT/VarDictJava/$sub" "$ROOT_DIR/VarDictJava/$sub"
     fi
   done
@@ -50,7 +53,7 @@ done < <(find "$TESTS_DIR" -maxdepth 1 -type f -name "test_*.py" | sort)
 TOTAL_TESTS=$(( ${#SH_TESTS[@]} + ${#PY_TESTS[@]} ))
 
 echo "================================================================================"
-echo " VarDictRust v1.1.0 Harness Diagnostic Self-Test Suite"
+echo " VarDictRust v1.2.0 Harness Diagnostic Self-Test Suite"
 echo " Discovered $TOTAL_TESTS Diagnostic Tests in $TESTS_DIR"
 echo "================================================================================"
 

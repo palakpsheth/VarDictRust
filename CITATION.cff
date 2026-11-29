@@ -7,12 +7,14 @@ abstract: >-
   into a single statically-compiled binary with bounded whole-genome memory and
   native multithreaded BGZF, Tabix (.tbi), and CSI (.csi) indexing. It delivers
   byte-identical output to VarDictJava v1.8.3 by default (--compat=vardictjava /
-  --parity), while adding opt-in --compat=off (32 CompatProfile switches),
-  --preset <wgs|wes|amplicon|ctdna> clinical workflow presets,
+  --parity), while adding opt-in --compat=off (42 CompatProfile switches
+  including fgumi/fgbio consensus-BAM/CRAM interop), --preset
+  <wgs|wes|amplicon|ctdna|hifi|ont> clinical and long-read workflow presets,
+  --orientation-bias F1R2/F2R1 FFPE/8-oxoG filtering,
   --amplicon-single-primer (-sp), and --vcf-all-alleles multi-allelic VCF
   emission.
-version: 1.1.0
-date-released: "2026-11-25"
+version: 1.2.0
+date-released: "2026-11-29"
 license: MIT
 repository-code: "https://github.com/palakpsheth/VarDictRust"
 keywords:

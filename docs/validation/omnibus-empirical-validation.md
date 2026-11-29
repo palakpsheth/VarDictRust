@@ -1,8 +1,8 @@
 # VarDictRust Omnibus Empirical Validation Report
 
-**Authoritative Technical Report — VarDictRust v1.1.0 Release Parity Suite**  
+**Authoritative Technical Report — VarDictRust v1.2.0 Release Parity Suite**  
 **Governing Standard:** [rewrites.bio](https://rewrites.bio) Manifesto (§0 Evidence Before Completion, §0b Integrity — Never Fake a Pass, §5 Default `--compat=vardictjava` Parity on Valid Inputs + Opt-In `--compat=off` Governance)  
-**Certified Release Engine Fingerprint:** `b18477ae0a7b07c1`  
+**Certified Release Engine Fingerprint:** `729cf0f46bd30c4b`  
 **Differential Target Oracle:** AstraZeneca VarDictJava v1.8.3 (`0886261`, Perl submodule `009e017`)  
 **Target Architecture:** Rust 2021 Edition (`crates/vardictrust-core`, `crates/vardictrust`)  
 **Binary Distribution:** Standalone `x86_64-unknown-linux-musl` static PIE binary (zero external shared libraries)  
@@ -27,7 +27,7 @@ To provide definitive, reproducible proof of compliance, VarDictRust was evaluat
 4. **NIST GIAB HG008 Somatic PDAC Tumor/Normal (Pillar 4)** [Tier-2 Parity, Format-Invariance & Tier-3 Truth]: High-depth paired WGS (195× tumor / 169× normal), 18,426 variants; 100% parity (0 diffs) and CRAM twin decode byte parity against BAM.
 5. **Targeted Clinical Amplicon Panels (Pillar 5)** [Tier-2 Parity]: Ultra-deep targeted amplicon sequencing (>1,000× depth, *EGFR* L861Q, *MRE11a*), testing 8-column BED primer trimming and bidirectional strand bias (`AMPBIAS`); 100% parity (0 diffs).
 6. **Upstream Micro-Regression Corpus (Pillar 6)** [Tier-1 Intermediate Parity]: All 92 integration fixtures from VarDictJava (`testdata/integrationtestcases/`) covering edge-case indels, tri-allelic sites, and complex soft-clipping; 100% live oracle parity under Tier-1 intermediate table assertions (91 PASS / 1 XFAIL expected fixture defect UB-4).
-7. **Whole Chromosome 1 Scale Benchmark (Pillar 7)** [Level 5 Scale & Bounded Memory]: Full-scale chromosome 1 processing (1 Mbp to 249 Mbp, 2,840,119 variants); **3.24×** parallel speedup at 8 threads on chromosome 1 (3-run median) with flat memory scaling (**1.37×** (`1.366×`) RSS ratio: 0.92 GiB at 10 Mb vs 1.26 GiB at 249 Mb).
+7. **Whole Chromosome 1 Scale Benchmark (Pillar 7)** [Level 5 Scale & Bounded Memory]: Full-scale chromosome 1 processing (1 Mbp to 249 Mbp, 2,840,119 variants); **3.04×** parallel speedup at 8 threads on chromosome 1 (3-run median) with flat memory scaling (**1.27×** (`1.265×`) RSS ratio: 1.10 GiB at 10 Mb vs 1.39 GiB at 249 Mb).
 8. **Seventeen Extended Operational Modalities Suite (Pillar 8)** [Tier-2 Parity across 17 Modalities]: Full-coverage evaluation of RNA splicing (`-i`), structural variant inversions (`<INV>`), duplications (`<DUP>`), CRISPR cut-site offsets (`-J -j`), paired unique read deduplication (`-u -UN`), adapter clipping (`--adaptor`), realignment suppression (`-k 0`), structural variant bypass (`-U`), ambiguous base counting (`-K`), read deduplication (`-t`), 3'-indel shift (`-3`), output MAPQ filter (`-O`), region extension (`-x`), segment column mapping (`-s -e`), minimum match length (`-M`), del/dup variant handling (`--deldupvar`), and default printer redirect (`--DP ERR`); 100% parity (0 diffs across all 17 modes, 4,993 variants).
 9. **Multi-Slice Multi-Modal Public Dataset Expansion Suite (Pillar 9)** [Tier-2 Multi-Cohort Parity & Tier-3 Multi-Ancestry Truth]: 18 non-overlapping slices across 6 independent public cohorts (HG005 Han Chinese, SEQC2 Exome, HG002 WGS, HG008 Somatic, NA24385 b37 deep WGS, RNA Transcriptome) spanning 9 chromosomes and 1,129 variants; 100% parity (0 diffs).
 
@@ -41,7 +41,7 @@ To provide definitive, reproducible proof of compliance, VarDictRust was evaluat
 | **4** | **GIAB HG008 Somatic** | Somatic WGS (195×/169×)| PDAC High-Depth Slices (GRCh38)| 18,426 | **Tier-2 & Tier-3** | **MATCH (0 diffs)** | **EQUAL (0 site diffs)** | advisory [MISMATCH (CPP-9)](../upstream-bugs.md#cpp-9); cpp F1 0.3858 ([CPP-6](../upstream-bugs.md#cpp-6)) |
 | **5** | **Targeted Amplicon** | Amplicon Panel (`-a`) | EGFR L861Q & MRE11a (hg19) | 2 | **Tier-2** | **MATCH (0 diffs)** | **N/A (Synthetic/Assay)** | advisory [SKIP (CPP-3)](../upstream-bugs.md#cpp-3): `-a` is TSV-only; see evidence |
 | **6** | **Upstream Corpus** | Micro-Fixtures (92) | Genome-wide Edge Cases | 92 fixtures | **Tier-1** | **100% Live Oracle MATCH**| **N/A (Integration)** | advisory per-fixture MATCH/SKIP lines; concat-flags [SKIP (CPP-4)](../upstream-bugs.md#cpp-4); see evidence |
-| **7** | **Chromosome 1 Scale** | Full WGS Scaling | chr1: 1 Mbp to 249 Mbp (GRCh38)| 2,840,119 | **Level 5 Scale** | **MATCH (0 diffs)** | **3.24× speedup, 1.37× flat RSS** | advisory 24.34 GiB unchunked `-R` RSS / 182.80 s BED wall ([CPP-5](../upstream-bugs.md#cpp-5)) |
+| **7** | **Chromosome 1 Scale** | Full WGS Scaling | chr1: 1 Mbp to 249 Mbp (GRCh38)| 2,840,119 | **Level 5 Scale** | **MATCH (0 diffs)** | **3.04× speedup, 1.27× flat RSS** | advisory 24.34 GiB unchunked `-R` RSS / 182.80 s BED wall ([CPP-5](../upstream-bugs.md#cpp-5)) |
 | **8** | **Extended Modalities** | 17 Operational Modes | chr8, chr20 (hg19, hg38, GRCh37, GRCh38)| 4,993 | **Tier-2** | **MATCH (0 diffs, 17/17)** | **N/A (Flag Parity)** | advisory M1 SKIP (-i); M2–M3, M5–M16 [MISMATCH (CPP-1)](../upstream-bugs.md#cpp-1)/[CPP-7](../upstream-bugs.md#cpp-7)/[CPP-8](../upstream-bugs.md#cpp-8); M4 [MISMATCH (CPP-2)](../upstream-bugs.md#cpp-2); M17 [MISMATCH (CPP-10)](../upstream-bugs.md#cpp-10) |
 | **9** | **Multi-Slice Suite** | 6 Public Cohorts | 18 slices, 9 chrs (GRCh38, b37)| 1,129 | **Tier-2 & Tier-3** | **MATCH (0 diffs, 18/18)**| **EQUAL (HG005 $F_1 = 0.9667$ at `QUAL >= 226`; b37 $F_1 = 1.0000$ at `QUAL >= 160`)** | advisory 3 RNA SKIP (-i); 12/15 slices call-identical ([CPP-1](../upstream-bugs.md#cpp-1) only); 3 slices [CPP-9](../upstream-bugs.md#cpp-9); cpp F1 raw HG005 0.9508, b37 0.1099 ([CPP-6](../upstream-bugs.md#cpp-6)) |
 
@@ -63,7 +63,7 @@ To guarantee computational fidelity to the upstream reference implementation, al
 flowchart TD
     subgraph Track1 ["Track 1: Differential Oracle Verification (Tier-1 & Tier-2)"]
         D1["Raw BAM/CRAM + Target BED"] --> VDJ["VarDictJava v1.8.3\n(Java + R + Perl)"]
-        D1 --> VDR["VarDictRust v1.1.0<br/>Single Static Binary"]
+        D1 --> VDR["VarDictRust v1.2.0<br/>Single Static Binary"]
         VDJ --> VAR_J["Tier-1 Intermediate Table\n(.var 36/38/55/61 cols)"]
         VDR --> VAR_R["Tier-1 Intermediate Table\n(.var 36/38/55/61 cols)"]
         VAR_J & VAR_R --> CMP_VAR{"harness/compare_var.py\n(Engine Parity)"}
@@ -505,12 +505,12 @@ All benchmarks were recorded on an isolated GCP `n2-standard-32` host (Intel Xeo
 
 | Workload / Benchmark | Threads | VarDictJava Wall Time | vardictcpp Wall Time¹ | VarDictRust Wall Time | Speedup (vs Java) | VarDictJava Peak RSS | vardictcpp Peak RSS¹ | VarDictRust Peak RSS | Memory Scaling (vs Java) | Evidence Artifact | vardictcpp vs Java Parity¹ |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| **Targeted Amplicon** (`amplicon-tier2`) | `-a -nosv -th 8` | `0:02.05` | `0:03.75` | **`0:00.03`** | **68.3× faster** | `118.9 MiB` | `88.9 MiB` | **`10.3 MiB`** | **11.5× less** | [`amplicon-tier2.json`](../../benchmarks/evidence/amplicon-tier2.json) | **[SKIP (`CPP-3`)](../upstream-bugs.md#cpp-3)** |
-| **GIAB HG002** (`hg002-tier2`, 500 regions) | `-th 8` | `1:31.72` | `0:18.87` | **`0:09.36`** | **9.8× faster** | `4.02 GiB` | `853.1 MiB` | **`201.3 MiB`** | **20.5× less** | [`hg002-tier2.json`](../../benchmarks/evidence/hg002-tier2.json) | **[MISMATCH (`CPP-9`)](../upstream-bugs.md#cpp-9)** · **[`CPP-1`](../upstream-bugs.md#cpp-1)** |
-| **SEQC2 HCC1395 /BL** (`seqc2-exome-tier2`) | `-th 4`² | `51:10.05` | `7:11.99` | **`2:30.20`** | **20.4× faster** | `3.70 GiB` | `2.15 GiB` | **`455.3 MiB`** | **8.3× less** | [`seqc2-exome-tier2.json`](../../benchmarks/evidence/seqc2-exome-tier2.json) | **[MISMATCH (`CPP-9`)](../upstream-bugs.md#cpp-9)** |
-| **GIAB HG008 T/N** (`hg008-tier2`) | `-th 4`² | `1:19.70` | `0:21.96` | **`0:14.45`** | **5.5× faster** | `3.34 GiB` | `303.6 MiB` | **`178.3 MiB`** | **19.2× less** | [`hg008-tier2.json`](../../benchmarks/evidence/hg008-tier2.json) | **[MISMATCH (`CPP-9`)](../upstream-bugs.md#cpp-9)** |
-| **GIAB HG008 CRAM Twin** (`hg008-cram-twin`) | `-th 4`² | `0:11.18` (Rust BAM) | — | **`0:25.60` (Rust CRAM)** | **2.29× CRAM/BAM** | `175.1 MiB` (BAM) | — | **`1.02 GiB` (CRAM)** | **Bounded `512 MiB` cache** | [`hg008-cram-twin.json`](../../benchmarks/evidence/hg008-cram-twin.json) | **MATCH (`18,426` Rust; `18,425` Cpp CRAM==BAM)** |
-| **Whole Chromosome 1 Scale (249 Mbp)** | `1 → 8` threads | `3:53.18` (1 core Rust) | `3:02.80` (BED `-th 8`) | **`1:11.97` (8 cores)** | **3.24× parallel** | `OOM (> 31 GiB at -th 8)` | `24.34 GiB` (`-R`) | **`1.26 GiB`** (`0.92 GiB` at 10 Mbp) | **1.37× flat RSS scaling** | [`scale.json`](../../benchmarks/evidence/scale.json) | **[`CPP-5` (`24.34 GiB` unchunked)](../upstream-bugs.md#cpp-5)** |
+| **Targeted Amplicon** (`amplicon-tier2`) | `-a -nosv -th 8` | `0:02.05` | `0:03.75` | **`0:00.04`** | **51.2× faster** | `118.9 MiB` | `88.9 MiB` | **`11.6 MiB`** | **10.3× less** | [`amplicon-tier2.json`](../../benchmarks/evidence/amplicon-tier2.json) | **[SKIP (`CPP-3`)](../upstream-bugs.md#cpp-3)** |
+| **GIAB HG002** (`hg002-tier2`, 500 regions) | `-th 8` | `1:31.72` | `0:18.87` | **`0:09.69`** | **9.5× faster** | `4.02 GiB` | `853.1 MiB` | **`196.1 MiB`** | **21.0× less** | [`hg002-tier2.json`](../../benchmarks/evidence/hg002-tier2.json) | **[MISMATCH (`CPP-9`)](../upstream-bugs.md#cpp-9)** · **[`CPP-1`](../upstream-bugs.md#cpp-1)** |
+| **SEQC2 HCC1395 /BL** (`seqc2-exome-tier2`) | `-th 4`² | `51:10.05` | `7:11.99` | **`3:18.35`** | **15.5× faster** | `3.70 GiB` | `2.15 GiB` | **`438.1 MiB`** | **8.6× less** | [`seqc2-exome-tier2.json`](../../benchmarks/evidence/seqc2-exome-tier2.json) | **[MISMATCH (`CPP-9`)](../upstream-bugs.md#cpp-9)** |
+| **GIAB HG008 T/N** (`hg008-tier2`) | `-th 4`² | `1:19.70` | `0:21.96` | **`0:12.86`** | **6.2× faster** | `3.34 GiB` | `303.6 MiB` | **`181.0 MiB`** | **18.9× less** | [`hg008-tier2.json`](../../benchmarks/evidence/hg008-tier2.json) | **[MISMATCH (`CPP-9`)](../upstream-bugs.md#cpp-9)** |
+| **GIAB HG008 CRAM Twin** (`hg008-cram-twin`) | `-th 4`² | `0:11.60` (Rust BAM) | — | **`0:27.33` (Rust CRAM)** | **2.36× CRAM/BAM** | `190.7 MiB` (BAM) | — | **`1.05 GiB` (CRAM)** | **Bounded `512 MiB` cache** | [`hg008-cram-twin.json`](../../benchmarks/evidence/hg008-cram-twin.json) | **MATCH (`18,426` Rust; `18,425` Cpp CRAM==BAM)** |
+| **Whole Chromosome 1 Scale (249 Mbp)** | `1 → 8` threads | `4:21.06` (1 core Rust) | `3:02.80` (BED `-th 8`) | **`1:25.94` (8 cores)** | **3.04× parallel** | `OOM (> 31 GiB at -th 8)` | `24.34 GiB` (`-R`) | **`1.39 GiB`** (`1.10 GiB` at 10 Mbp) | **1.27× flat RSS scaling** | [`scale.json`](../../benchmarks/evidence/scale.json) | **[`CPP-5` (`24.34 GiB` unchunked)](../upstream-bugs.md#cpp-5)** |
 
 ¹ Cpp runs beside each arm above under the same pins (`-th 8`, `LC_ALL=C /usr/bin/time -v`, taskset-recorded). `--chunk` deliberately unpinned on BED comparators (cpp default rewrites the `Seg` column). Per-cell cpp wall/RSS above are transcribed from the linked evidence `extra` (`cpp_wall_s`, `cpp_maxrss_kb`). Full ratios live in evidence.
 ² hg008/seqc2-exome at `-th 4`: Java `-th 8` is OOM-killed on 31G hosts (bisected 1✓/4✓/8✗); exact cmds in evidence.
@@ -522,9 +522,9 @@ VarDictJava holds entire regional chromosome structures in JVM heap collections,
 3. **Per-Position Pileup Maps (`InitialData.java:14-27`)**: Five `HashMap<Integer, ...>` maps (`nonInsertionVariants`, `insertionVariants`, `refCoverage`, `softClips5End`, `softClips3End`) remain live across the entire BED interval ($\approx 200\text{–}300\text{ B/bp}$ at $50\times$ depth, totaling $\approx 450\text{–}600\text{ B/bp}$ of live JVM heap per active interval).
 
 By contrast, VarDictRust subdivides multi-megabase intervals ($> 1\text{ Mbp}$, `DEFAULT_UNTILED_SPAN_MAX = 1_000_000`) into **bounded $100\text{ kbp}$ tiles (`DEFAULT_TILE_SIZE = 100_000`) with $500\text{ bp}$ halo intervals (`halo = 500`)** while executing intervals $\le 1\text{ Mbp}$ as single untiled windows (`crates/vardictrust-core/src/lib.rs:51-75`), backed by flat `&[u8]` reference byte slices ($1\text{ B/bp}$), lazy `OnceCell` `SeedMap` indexing (`reference.rs:116-242`), bounded `SplitVarDeduper` (`200 kbp` cross-tile `.var` boundary retention window) and `SpillableVcfAccumulator` (`8 MiB` disk-backed whole-stream VCF spill bound), and immediate RAII drop after each tile. As demonstrated in [`scale.json`](../../benchmarks/evidence/scale.json):
-- Slicing 10 Mbp of chromosome 1 uses **0.92 GiB** (965,932 KB) peak RSS.
-- Slicing all 249 Mbp of human chromosome 1 uses **1.26 GiB** (1,319,916 KB) peak RSS.
-- The memory scaling ratio across a 25-fold increase in genomic span is only **$1.37\times$ (`1.366\times`)**, proving bounded $O(1)$ memory consumption regardless of whether input intervals are un-chunked chromosomes or pre-tiled BED windows.
+- Slicing 10 Mbp of chromosome 1 uses **1.10 GiB** (1,155,908 KB) peak RSS.
+- Slicing all 249 Mbp of human chromosome 1 uses **1.39 GiB** (1,462,384 KB) peak RSS.
+- The memory scaling ratio across a 25-fold increase in genomic span is only **$1.27\times$ (`1.265\times`)**, proving bounded $O(1)$ memory consumption regardless of whether input intervals are un-chunked chromosomes or pre-tiled BED windows.
 
 ---
 
@@ -534,22 +534,22 @@ Every claim in this omnibus report is backed by a permanent, machine-readable ev
 
 | Evidence File | Release Fingerprint | SHA-256 Checksum | Validation Role & Scope |
 | :--- | :---: | :--- | :--- |
-| [`amplicon-tier2.json`](../../benchmarks/evidence/amplicon-tier2.json) | `b18477ae0a7b07c1` | `4c5ba5b9a18c4cebbb94ce20a45f66510f6c047addb886f5b04655dc994ef083` | Pillar 5: Targeted amplicon panel dual-engine differential parity (0 diffs). |
-| [`extended-coverage-tier2.json`](../../benchmarks/evidence/extended-coverage-tier2.json) | `b18477ae0a7b07c1` | `fc420458b0ed43c8a60957e53c6067b8a2db668fdb93d28738ba8beed5644051` | Pillar 8: 17 extended operational modalities (RNA `-i`, SVs, all supported flags; 0 diffs). |
-| [`hg002-tier2.json`](../../benchmarks/evidence/hg002-tier2.json) | `b18477ae0a7b07c1` | `0b5fa708c562a4af74baca6057917b7593a7a9ee63768c7267e9439946fc936d` | Pillar 1: GIAB HG002 20 Mbp WGS dual-engine differential parity (0 diffs). |
-| [`hg002-truth.json`](../../benchmarks/evidence/hg002-truth.json) | `b18477ae0a7b07c1` | `61f9742f065232e0de67fe810e6556e56e23b2879d7180a6e449bfe1fca4516a` | Pillar 1: NIST v4.2.1 truth concordance (Rust vs Java EQUAL, $F_1 = 0.9699$). |
-| [`hg005-truth.json`](../../benchmarks/evidence/hg005-truth.json) | `b18477ae0a7b07c1` | `2fc56d3ba3f1b5be37a730cea61ffe833ad71af891f221c498334f5f6d38b26e` | Pillar 9: NIST v4.2.1 HG005 truth concordance (Rust vs Java EQUAL, $F_1 = 0.9667$). |
-| [`hg008-cram-twin.json`](../../benchmarks/evidence/hg008-cram-twin.json) | `b18477ae0a7b07c1` | `6c1066341eeb609f73277574ffb16967658d5e9832aa8448b6b691e94839139c` | Pillar 4: CRAM twin decode byte parity against BAM reference. |
-| [`hg008-tier2.json`](../../benchmarks/evidence/hg008-tier2.json) | `b18477ae0a7b07c1` | `b6d430a31b0516afd0e7e7cb4e9828f010408d55cdff1a4d165c1774951c6e1f` | Pillar 4: GIAB HG008 somatic PDAC dual-engine differential parity (0 diffs). |
-| [`hg008-truth.json`](../../benchmarks/evidence/hg008-truth.json) | `b18477ae0a7b07c1` | `2878e893cb27ed593fbbabf69863cdb1cc6caca623829f0bf919b894324fc01a` | Pillar 4: NIST Draft v0.3 somatic truth concordance (Rust vs Java EQUAL). |
-| [`multimodal-slices-tier2.json`](../../benchmarks/evidence/multimodal-slices-tier2.json) | `b18477ae0a7b07c1` | `98be727d6026f476bb8d7deea1915a19180a943f1095c55192483457c758fe3a` | Pillar 9: 18 multi-slice multi-cohort evaluations across 9 chrs (0 diffs). |
-| [`musl-ci.json`](../../benchmarks/evidence/musl-ci.json) | `b18477ae0a7b07c1` | `bfe0d1e016bc27c06429ae207f41f86cfce4a8cbc3432d49467c782021adfd6d` | Fully static `x86_64-unknown-linux-musl` target compilation and binary certification. |
-| [`na24385-b37-truth.json`](../../benchmarks/evidence/na24385-b37-truth.json) | `b18477ae0a7b07c1` | `0a0f156dda4bd304f67d75cd9c785d1f8b8439bef75c24b299ef4c66b7ad5342` | Pillar 9: NIST v4.2.1 NA24385 b37 truth concordance (Rust vs Java EQUAL, $F_1 = 1.0$). |
-| [`perf-budget.json`](../../benchmarks/evidence/perf-budget.json) | `b18477ae0a7b07c1` | `ca0da8197402e9e161b6c44f678362185bc6c347d26fca3516388a536a83e237` | 5-target performance budget verification (amplicon, HG002, SEQC2, HG008, HG008 CRAM twin). |
-| [`scale.json`](../../benchmarks/evidence/scale.json) | `b18477ae0a7b07c1` | `f862e44bcd3600141ad6b8b8b6bf7d60dc61937f30010ad9bcd54fbbff5c6c77` | Pillar 7: Chromosome 1 (249 Mbp) bounded memory scaling & parallel speedup. |
-| [`seqc2-exome-tier2.json`](../../benchmarks/evidence/seqc2-exome-tier2.json) | `b18477ae0a7b07c1` | `690b1693feda06e16c79149d6b4c9304fb19dca0265488a188e5382dedd6f93d` | Pillar 2: SEQC2 somatic whole exome dual-engine differential parity (0 diffs). |
-| [`seqc2-slices-tier2.json`](../../benchmarks/evidence/seqc2-slices-tier2.json) | `b18477ae0a7b07c1` | `8709a8988afd8f610f2ff740879c52b7f95d2c69f622411dc18757dfba398bd4` | Pillar 3: SEQC2 somatic multi-chromosome slices dual-engine differential parity (0 diffs). |
-| [`seqc2-truth.json`](../../benchmarks/evidence/seqc2-truth.json) | `b18477ae0a7b07c1` | `db6fa38a6af1317e865b64204205be9c86b50cfec1c2bfd26071bfab8c463e9f` | Pillar 2: SEQC2 v1.2.1 somatic truth concordance (Rust vs Java EQUAL). |
+| [`amplicon-tier2.json`](../../benchmarks/evidence/amplicon-tier2.json) | `729cf0f46bd30c4b` | `1109ab657ccd2156d5cf677fd1cf5e9a53d8d4aad7952039b18c4d2c85e80c01` | Pillar 5: Targeted amplicon panel dual-engine differential parity (0 diffs). |
+| [`extended-coverage-tier2.json`](../../benchmarks/evidence/extended-coverage-tier2.json) | `729cf0f46bd30c4b` | `f66e52f9e491c551d9d522324f967b295be7624cee293c4a97802b4921dad57d` | Pillar 8: 17 extended operational modalities (RNA `-i`, SVs, all supported flags; 0 diffs). |
+| [`hg002-tier2.json`](../../benchmarks/evidence/hg002-tier2.json) | `729cf0f46bd30c4b` | `fb37c70d72cfe84ffbb29bdb155081871d840f7f3f3a1ad7e4c0f4eb19da7f56` | Pillar 1: GIAB HG002 20 Mbp WGS dual-engine differential parity (0 diffs). |
+| [`hg002-truth.json`](../../benchmarks/evidence/hg002-truth.json) | `729cf0f46bd30c4b` | `8028050575fb4a562d6b03bc1b2486d378db0de9c22408f21705e61624f6e79c` | Pillar 1: NIST v4.2.1 truth concordance (Rust vs Java EQUAL, $F_1 = 0.9699$). |
+| [`hg005-truth.json`](../../benchmarks/evidence/hg005-truth.json) | `729cf0f46bd30c4b` | `a18f4b7c7829341d24147b428369d8cae9be93fc7f3ea93c397cba6b938a8588` | Pillar 9: NIST v4.2.1 HG005 truth concordance (Rust vs Java EQUAL, $F_1 = 0.9667$). |
+| [`hg008-cram-twin.json`](../../benchmarks/evidence/hg008-cram-twin.json) | `729cf0f46bd30c4b` | `2ab326bf62ad3b0330f6317ca960918967e0f1b7e6d4ca3845d6e6e514eb0cd7` | Pillar 4: CRAM twin decode byte parity against BAM reference. |
+| [`hg008-tier2.json`](../../benchmarks/evidence/hg008-tier2.json) | `729cf0f46bd30c4b` | `3ff37be82bc7c89bf175918fba9dc82b3b2c3963318a17f22c00fc3042864465` | Pillar 4: GIAB HG008 somatic PDAC dual-engine differential parity (0 diffs). |
+| [`hg008-truth.json`](../../benchmarks/evidence/hg008-truth.json) | `729cf0f46bd30c4b` | `2654ef192924a13599c1ca71defd01b468ab53d1e000642dace945909fb8d94b` | Pillar 4: NIST Draft v0.3 somatic truth concordance (Rust vs Java EQUAL). |
+| [`multimodal-slices-tier2.json`](../../benchmarks/evidence/multimodal-slices-tier2.json) | `729cf0f46bd30c4b` | `ca469e18ebfaf283ec405ab7cf5fc2b77bc4bc57a130501c7ed0dedd899738e1` | Pillar 9: 18 multi-slice multi-cohort evaluations across 9 chrs (0 diffs). |
+| [`musl-ci.json`](../../benchmarks/evidence/musl-ci.json) | `729cf0f46bd30c4b` | `813611846cfbd26c448da54ab6e7fc8c94869edea756d7700eb21ca722e7287c` | Fully static `x86_64-unknown-linux-musl` target compilation and binary certification. |
+| [`na24385-b37-truth.json`](../../benchmarks/evidence/na24385-b37-truth.json) | `729cf0f46bd30c4b` | `e1b36eaf2b720725287593965bbdf742dad55d7084a788037e2d256432ea4794` | Pillar 9: NIST v4.2.1 NA24385 b37 truth concordance (Rust vs Java EQUAL, $F_1 = 1.0$). |
+| [`perf-budget.json`](../../benchmarks/evidence/perf-budget.json) | `729cf0f46bd30c4b` | `5a3e54fc364800a9cb3ca0546a3fb821a1e9ce5d1720a88500d4b8522e12334b` | 5-target performance budget verification (amplicon, HG002, SEQC2, HG008, HG008 CRAM twin). |
+| [`scale.json`](../../benchmarks/evidence/scale.json) | `729cf0f46bd30c4b` | `4925d1caeb83f35f934fe37779719b680c308afd3c5c1fa397f92bf7250fc41c` | Pillar 7: Chromosome 1 (249 Mbp) bounded memory scaling & parallel speedup. |
+| [`seqc2-exome-tier2.json`](../../benchmarks/evidence/seqc2-exome-tier2.json) | `729cf0f46bd30c4b` | `3c2db4b96f170a2b514891f77db369c554305085f66f2561afa4c915f9a7cde4` | Pillar 2: SEQC2 somatic whole exome dual-engine differential parity (0 diffs). |
+| [`seqc2-slices-tier2.json`](../../benchmarks/evidence/seqc2-slices-tier2.json) | `729cf0f46bd30c4b` | `021c6ff5ac4f5dcd1e47b46263bd5658315b60c769b46d45e92f2e7539b71564` | Pillar 3: SEQC2 somatic multi-chromosome slices dual-engine differential parity (0 diffs). |
+| [`seqc2-truth.json`](../../benchmarks/evidence/seqc2-truth.json) | `729cf0f46bd30c4b` | `f8cadba47b56db1ae1ded0324689dbd7d4eeecdd7d8997128a97c645ade8ad47` | Pillar 2: SEQC2 v1.2.1 somatic truth concordance (Rust vs Java EQUAL). |
 
 ---
 

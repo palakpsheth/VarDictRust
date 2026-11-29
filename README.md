@@ -12,11 +12,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](.github/SECURITY.md)
 
-**VarDictRust** is a fast, memory-safe Rust NGS variant caller that delivers byte-identical results to [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3 by default (`--compat=vardictjava` / `--parity`)—with opt-in `--compat=off` accuracy, SV/mate-pileup, and SAM `=`/`X`-aligner fixes plus `--vcf-all-alleles` multi-allelic VCF emission—while running **5.5×–38.1× faster on WGS/WES** (up to **68.3× faster** on amplicons) in **8.3×–20.5× less memory**. It consolidates the Java → R → Perl pipeline (plus native multithreaded BGZF and `.tbi`/`.csi` indexing) into a **single binary**, eliminating JVM crashes, WGS out-of-memory errors, and runtime dependency friction.
+**VarDictRust** is a fast, memory-safe Rust NGS variant caller that delivers byte-identical results to [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3 by default (`--compat=vardictjava` / `--parity`)—with opt-in `--compat=off` accuracy, SV/mate-pileup, and SAM `=`/`X`-aligner fixes plus `--vcf-all-alleles` multi-allelic VCF emission—while running **6.2×–25.4× faster on WGS/WES** (up to **51.2× faster** on amplicons) in **8.6×–21.0× less memory**. It consolidates the Java → R → Perl pipeline (plus native multithreaded BGZF and `.tbi`/`.csi` indexing) into a **single binary**, eliminating JVM crashes, WGS out-of-memory errors, and runtime dependency friction.
 
 - **Dual-Mode Parity & Opt-In Accuracy (`--compat=vardictjava|off` & `--preset`):** Bitwise identical variant calls, `FILTER` tags, and somatic `STATUS` decisions to VarDictJava v1.8.3 by default (`--compat=vardictjava` / `--parity`, $\varepsilon = 10^{-6}$, 0 diffs), with opt-in `--compat=off` activating 42 accuracy, SV/mate-pileup, somatic multi-allelic/amplicon, consensus-BAM/CRAM (`fgumi`/`fgbio`), VCF schema, and `=`/`X`-aligner fixes (`##VarDictRustCompat=off`) plus `--preset wgs|wes|amplicon|ctdna|hifi|ont` clinical workflow presets (`##VarDictRustPreset=<PRESET>`), `--orientation-bias` `F1R2`/`F2R1` FFPE/8-oxoG filtering, `--vcf-all-alleles` multi-allelic emission, and `--amplicon-single-primer` (`-sp`) single-primer panel support.
-- **High-Throughput Speed:** **5.5×–38.1× faster** on WGS/WES, **68.3× faster** on amplicon panels, and **3.24× parallel scaling** on 8 threads across full chromosomes (`3:53.18` $\to$ `1:11.97` on `chr1`, where VarDictJava OOM-crashes on 31 GiB hosts).
-- **Bounded $O(1)$ Memory:** Flat RSS scaling ($1.37\times$ from 10 Mbp to 249 Mbp on Chr1, `0.92` $\to$ `1.26 GiB`), using **8.3×–20.5× less RAM** than VarDictJava on WGS/WES and **19.3× less RAM** than unchunked `vardictcpp` (`24.34 GiB`) on whole-chromosome 1.
+- **High-Throughput Speed:** **6.2×–25.4× faster** on WGS/WES, **51.2× faster** on amplicon panels, and **3.04× parallel scaling** on 8 threads across full chromosomes (`4:21.06` $\to$ `1:25.94` on `chr1`, where VarDictJava OOM-crashes on 31 GiB hosts).
+- **Bounded $O(1)$ Memory:** Flat RSS scaling ($1.27\times$ from 10 Mbp to 249 Mbp on Chr1, `1.10` $\to$ `1.39 GiB`), using **8.6×–21.0× less RAM** than VarDictJava on WGS/WES and **17.5× less RAM** than unchunked `vardictcpp` (`24.34 GiB`) on whole-chromosome 1.
 - **Zero External Runtimes:** Prebuilt static Linux (`x86_64`/`aarch64` `musl`) and native Linux (`x86_64` `gnu`) / macOS (`arm64`/`x86_64`) binaries—no JVM, R, or Perl.
 - **Robust by Construction:** `#![forbid(unsafe_code)]`. Malformed CIGARs, missing indexes, and corrupt records return actionable errors instead of crashing.
 
@@ -64,18 +64,18 @@ Evaluated on an isolated GCP `n2-standard-32` host (Intel Xeon @ 2.80 GHz, Linux
 
 | Workload / Benchmark | Threads | VarDictJava Wall Time | vardictcpp Wall Time¹ | VarDictRust Wall Time | Speedup (vs Java) | VarDictJava Peak RSS | vardictcpp Peak RSS¹ | VarDictRust Peak RSS | Memory Use (vs Java) | Evidence Artifact |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
-| **Targeted Amplicon Panel** | `8` (`-th 8`) | `0:02.05` | `0:03.75` ([`CPP-3`](docs/upstream-bugs.md#cpp-3)) | **`0:00.03`** | **68.3× faster** | `118.9 MiB` | `88.9 MiB` | **`10.3 MiB`** | **11.5× less** | [`amplicon-tier2.json`](benchmarks/evidence/amplicon-tier2.json) |
-| **GIAB HG002 (chr20:10M–30M, 30×)** | `8` (`-th 8`) | `1:31.72` | `0:18.87` ([`CPP-9`](docs/upstream-bugs.md#cpp-9)) | **`0:09.36`** | **9.8× faster** | `4.02 GiB` | `853.1 MiB` | **`201.3 MiB`** | **20.5× less** | [`hg002-tier2.json`](benchmarks/evidence/hg002-tier2.json) |
-| **SEQC2 HCC1395 Somatic Exome** | `4` (`-th 4`²) | `51:10.05` | `7:11.99` ([`CPP-9`](docs/upstream-bugs.md#cpp-9)) | **`2:30.20`** | **20.4× faster** | `3.70 GiB` | `2.15 GiB` | **`455.3 MiB`** | **8.3× less** | [`seqc2-exome-tier2.json`](benchmarks/evidence/seqc2-exome-tier2.json) |
-| **SEQC2 HCC1395 Somatic Slices** | `8` (`-th 8`) | `0:27.44` | `0:06.14` ([`CPP-1`](docs/upstream-bugs.md#cpp-1)) | **`0:00.72`** | **38.1× faster** | `2.29 GiB` | `247.1 MiB` | **`199.6 MiB`** | **11.7× less** | [`seqc2-slices-tier2.json`](benchmarks/evidence/seqc2-slices-tier2.json) |
-| **GIAB HG008 Somatic PDAC** | `4` (`-th 4`²) | `1:19.70` | `0:21.96` ([`CPP-9`](docs/upstream-bugs.md#cpp-9)) | **`0:14.45`** | **5.5× faster** | `3.34 GiB` | `303.6 MiB` | **`178.3 MiB`** | **19.2× less** | [`hg008-tier2.json`](benchmarks/evidence/hg008-tier2.json) |
-| **GIAB HG008 CRAM-vs-BAM Twin** | `4` (`-th 4`²) | `0:11.18` (Rust BAM) | — | **`0:25.60` (Rust CRAM)** | **2.29× CRAM/BAM** | `175.1 MiB` (BAM) | — | **`1.02 GiB` (CRAM)** | **Bounded `512 MiB` cache** | [`hg008-cram-twin.json`](benchmarks/evidence/hg008-cram-twin.json) |
-| **Whole Chromosome 1 Scale (249 Mbp)** | `1 → 8` (`-th 8`³) | `3:53.18` (Rust `-th 1`³; Java `OOM`) | `3:02.80` ([`CPP-5`](docs/upstream-bugs.md#cpp-5)) | **`1:11.97`** | **3.24× parallel** | `>31.0 GiB` (`OOM`³) | `24.34 GiB` ([`CPP-5`](docs/upstream-bugs.md#cpp-5)) | **`1.26 GiB`** | **1.37× flat RSS**⁴ | [`scale.json`](benchmarks/evidence/scale.json) |
+| **Targeted Amplicon Panel** | `8` (`-th 8`) | `0:02.05` | `0:03.75` ([`CPP-3`](docs/upstream-bugs.md#cpp-3)) | **`0:00.04`** | **51.2× faster** | `118.9 MiB` | `88.9 MiB` | **`11.6 MiB`** | **10.3× less** | [`amplicon-tier2.json`](benchmarks/evidence/amplicon-tier2.json) |
+| **GIAB HG002 (chr20:10M–30M, 30×)** | `8` (`-th 8`) | `1:31.72` | `0:18.87` ([`CPP-9`](docs/upstream-bugs.md#cpp-9)) | **`0:09.69`** | **9.5× faster** | `4.02 GiB` | `853.1 MiB` | **`196.1 MiB`** | **21.0× less** | [`hg002-tier2.json`](benchmarks/evidence/hg002-tier2.json) |
+| **SEQC2 HCC1395 Somatic Exome** | `4` (`-th 4`²) | `51:10.05` | `7:11.99` ([`CPP-9`](docs/upstream-bugs.md#cpp-9)) | **`3:18.35`** | **15.5× faster** | `3.70 GiB` | `2.15 GiB` | **`438.1 MiB`** | **8.6× less** | [`seqc2-exome-tier2.json`](benchmarks/evidence/seqc2-exome-tier2.json) |
+| **SEQC2 HCC1395 Somatic Slices** | `8` (`-th 8`) | `0:27.44` | `0:06.14` ([`CPP-1`](docs/upstream-bugs.md#cpp-1)) | **`0:01.08`** | **25.4× faster** | `2.29 GiB` | `247.1 MiB` | **`221.5 MiB`** | **10.6× less** | [`seqc2-slices-tier2.json`](benchmarks/evidence/seqc2-slices-tier2.json) |
+| **GIAB HG008 Somatic PDAC** | `4` (`-th 4`²) | `1:19.70` | `0:21.96` ([`CPP-9`](docs/upstream-bugs.md#cpp-9)) | **`0:12.86`** | **6.2× faster** | `3.34 GiB` | `303.6 MiB` | **`181.0 MiB`** | **18.9× less** | [`hg008-tier2.json`](benchmarks/evidence/hg008-tier2.json) |
+| **GIAB HG008 CRAM-vs-BAM Twin** | `4` (`-th 4`²) | `0:11.60` (Rust BAM) | — | **`0:27.33` (Rust CRAM)** | **2.36× CRAM/BAM** | `190.7 MiB` (BAM) | — | **`1.05 GiB` (CRAM)** | **Bounded `512 MiB` cache** | [`hg008-cram-twin.json`](benchmarks/evidence/hg008-cram-twin.json) |
+| **Whole Chromosome 1 Scale (249 Mbp)** | `1 → 8` (`-th 8`³) | `4:21.06` (Rust `-th 1`³; Java `OOM`) | `3:02.80` ([`CPP-5`](docs/upstream-bugs.md#cpp-5)) | **`1:25.94`** | **3.04× parallel** | `>31.0 GiB` (`OOM`³) | `24.34 GiB` ([`CPP-5`](docs/upstream-bugs.md#cpp-5)) | **`1.39 GiB`** | **1.27× flat RSS**⁴ | [`scale.json`](benchmarks/evidence/scale.json) |
 
 ¹ **`vardictcpp` comparison (`vardictcpp 3 hc52dbad_0`, bioconda).** Runs beside each benchmark under identical thread and timer constraints (`LC_ALL=C /usr/bin/time -v`). Release acceptance gates strictly on `VarDictRust == VarDictJava v1.8.3`; linked `CPP-*` codes document where `vardictcpp` diverges from `VarDictJava` (e.g., [`CPP-3`](docs/upstream-bugs.md#cpp-3) TSV-only `-a`, [`CPP-5`](docs/upstream-bugs.md#cpp-5) `24.34 GiB` unchunked `-R` RSS vs `815.7 MiB` with `--chunk 50000`, [`CPP-9`](docs/upstream-bugs.md#cpp-9) caller variant deltas).
 ² `hg008-tier2` and `seqc2-exome-tier2` run at `-th 4` because `VarDictJava` at `-th 8` is OOM-killed on 31 GiB hosts (bisected `1✓ / 4✓ / 8✗`); exact commands in evidence.
-³ On `Whole Chromosome 1 Scale`, `VarDictJava` at `-th 8` OOMs on 31 GiB hosts (completed in `57:16.00` on an 8-core Ryzen host; see the [`Omnibus Empirical Validation Report`](docs/validation/omnibus-empirical-validation.md)); `3:53.18` (`233.18 s`) → **`1:11.97`** (`71.97 s`) reports the 3-run median 1-core vs 8-core `VarDictRust` parallel scaling on `chr1`.
-⁴ **Flat $O(1)$ memory ratio ([Issues #197 and #384](https://github.com/AstraZeneca-NGS/VarDictJava/issues/197)):** Bounded halo-tile RAII streaming keeps peak RSS at `1.26 GiB` (`1,319,916 KB`) across all 249 Mbp of `chr1` vs `0.92 GiB` (`965,932 KB`) on a 10 Mbp slice (**1.37× RSS ratio** across a 25× span increase; pre-registered gate $\le 1.50\times$).
+³ On `Whole Chromosome 1 Scale`, `VarDictJava` at `-th 8` OOMs on 31 GiB hosts (completed in `57:16.00` on an 8-core Ryzen host; see the [`Omnibus Empirical Validation Report`](docs/validation/omnibus-empirical-validation.md)); `4:21.06` (`261.06 s`) → **`1:25.94`** (`85.94 s`) reports the 3-run median 1-core vs 8-core `VarDictRust` parallel scaling on `chr1`.
+⁴ **Flat $O(1)$ memory ratio ([Issues #197 and #384](https://github.com/AstraZeneca-NGS/VarDictJava/issues/197)):** Bounded halo-tile RAII streaming keeps peak RSS at `1.39 GiB` (`1,462,384 KB`) across all 249 Mbp of `chr1` vs `1.10 GiB` (`1,155,908 KB`) on a 10 Mbp slice (**1.27× RSS ratio** across a 25× span increase; pre-registered gate $\le 1.50\times$).
 
 ---
 
@@ -108,7 +108,7 @@ Requires a Rust stable toolchain (`rustc >= 1.91.0`):
 cargo install vardictrust
 
 # Or build the latest tagged release from source
-cargo install --git https://github.com/palakpsheth/VarDictRust.git --tag v1.1.0
+cargo install --git https://github.com/palakpsheth/VarDictRust.git --tag v1.2.0
 ```
 
 ### 3. Containerized Execution (Docker, Podman, Apptainer via Seqera Wave)
@@ -595,7 +595,7 @@ If you use VarDictRust in published research, cite both Lai et al. (2016) and th
   author    = {Sheth, Palak},
   title     = {{VarDictRust: Memory-Safe, High-Performance Variant Calling for NGS}},
   year      = {2026},
-  version   = {1.1.0},
+  version   = {1.2.0},
   url       = {https://github.com/palakpsheth/VarDictRust}
 }
 ```

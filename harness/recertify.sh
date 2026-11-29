@@ -17,31 +17,37 @@ fi
 DATA_ROOT="$(resolve_data_root "$ROOT_DIR")"
 export DATA_ROOT
 
-if [[ "$DATA_ROOT" != "$ROOT_DIR" ]]; then
+if [[ "$DATA_ROOT" != "$ROOT_DIR" ]] \
+   && [[ ! ( "$ROOT_DIR/scratch" -ef "$DATA_ROOT/scratch" || "$ROOT_DIR/scratch/g4" -ef "$DATA_ROOT/scratch/g4" ) ]]; then
+    link_if_missing() {
+        local src="$1" dst="$2"
+        if [[ ! -e "$dst" ]]; then
+            [[ -L "$dst" ]] && rm -f "$dst"
+            ln -s "$src" "$dst"
+        fi
+    }
     mkdir -p "$ROOT_DIR/scratch/g4"
-    [[ -e "$ROOT_DIR/scratch/golden-store" || ! -d "$DATA_ROOT/scratch/golden-store" ]] \
-      || ln -s "$DATA_ROOT/scratch/golden-store" "$ROOT_DIR/scratch/golden-store"
-    for sub in ref multimodal truth_cache; do
-        [[ -e "$ROOT_DIR/scratch/g4/$sub" || ! -e "$DATA_ROOT/scratch/g4/$sub" ]] \
-          || ln -s "$DATA_ROOT/scratch/g4/$sub" "$ROOT_DIR/scratch/g4/$sub"
+    [[ ! -d "$DATA_ROOT/scratch/golden-store" ]] \
+      || link_if_missing "$DATA_ROOT/scratch/golden-store" "$ROOT_DIR/scratch/golden-store"
+    for sub in ref multimodal truth_cache wave4 v120; do
+        [[ ! -e "$DATA_ROOT/scratch/g4/$sub" ]] \
+          || link_if_missing "$DATA_ROOT/scratch/g4/$sub" "$ROOT_DIR/scratch/g4/$sub"
     done
     for sub in amplicon hg002 hg008 seqc2; do
-        if [[ -d "$DATA_ROOT/scratch/g4/$sub" ]]; then
+        if [[ -d "$DATA_ROOT/scratch/g4/$sub" ]] && [[ ! "$ROOT_DIR/scratch/g4/$sub" -ef "$DATA_ROOT/scratch/g4/$sub" ]]; then
             mkdir -p "$ROOT_DIR/scratch/g4/$sub"
             for item in "$DATA_ROOT/scratch/g4/$sub"/*; do
                 [[ -e "$item" ]] || continue
                 base_item="$(basename "$item")"
                 [[ "$base_item" == "cmp"* || "$base_item" == "truth" ]] && continue
-                [[ -e "$ROOT_DIR/scratch/g4/$sub/$base_item" ]] \
-                  || ln -s "$item" "$ROOT_DIR/scratch/g4/$sub/$base_item"
+                link_if_missing "$item" "$ROOT_DIR/scratch/g4/$sub/$base_item"
             done
-            if [[ -d "$DATA_ROOT/scratch/g4/$sub/truth" ]]; then
+            if [[ -d "$DATA_ROOT/scratch/g4/$sub/truth" ]] && [[ ! "$ROOT_DIR/scratch/g4/$sub/truth" -ef "$DATA_ROOT/scratch/g4/$sub/truth" ]]; then
                 mkdir -p "$ROOT_DIR/scratch/g4/$sub/truth"
                 for titem in "$DATA_ROOT/scratch/g4/$sub/truth"/*.vcf.gz*; do
                     [[ -e "$titem" ]] || continue
                     tbase="$(basename "$titem")"
-                    [[ -e "$ROOT_DIR/scratch/g4/$sub/truth/$tbase" ]] \
-                      || ln -s "$titem" "$ROOT_DIR/scratch/g4/$sub/truth/$tbase"
+                    link_if_missing "$titem" "$ROOT_DIR/scratch/g4/$sub/truth/$tbase"
                 done
             fi
         fi

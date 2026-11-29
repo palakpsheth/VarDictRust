@@ -13,7 +13,7 @@
   ],
   "compare_head": [],
   "cpp_time": null,
-  "date": "2026-11-25T19:14:47-08:00",
+  "date": "2026-11-29T00:14:51-08:00",
   "extra": {
     "cpp_f1": 0.3858,
     "cpp_f1_normalized": 0.3858,
@@ -37,8 +37,8 @@
       "tp_call": 575
     }
   },
-  "fingerprint": "b18477ae0a7b07c1",
-  "head": "8222e3f8e0d10d725c05029a69580c1c7e9a7eb0",
+  "fingerprint": "729cf0f46bd30c4b",
+  "head": "4be76b8c4b1c5fe95899682f99735ca83ce53b63",
   "inputs": [
     {
       "path": "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_tumorvariants.vcf.gz",
