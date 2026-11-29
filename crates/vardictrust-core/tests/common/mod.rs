@@ -427,8 +427,11 @@ pub fn v120_real_loci() -> &'static V120RealLoci {
     static LOCI: std::sync::OnceLock<V120RealLoci> = std::sync::OnceLock::new();
     LOCI.get_or_init(|| {
         use std::io::Read as _;
-        let gz_bytes = include_bytes!("v120_real_loci.tsv.gz");
-        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let fixture_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let gz_file = File::open(&fixture_path)
+            .unwrap_or_else(|e| panic!("open {}: {e}", fixture_path.display()));
+        let mut decoder = flate2::read::GzDecoder::new(gz_file);
         let mut raw = String::new();
         decoder
             .read_to_string(&mut raw)

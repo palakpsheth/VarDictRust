@@ -1576,8 +1576,9 @@ impl Reference {
     }
 
     /// Returns a contiguous `(slice, ref_start)` covering `[ext_start..=ext_end]` without copying
-    /// whenever a single `LoadedRegion` covers the clamped span, or stitches across adjacent
-    /// non-overlapping `LoadedRegion`s into `scratch` when a long read straddles an overhang seam.
+    /// whenever a single `LoadedRegion` covers the clamped span, or stitches strictly within the
+    /// single contiguous merged component of overlapping/touching `LoadedRegion`s overlapping
+    /// `read_start..=read_end` (never stitching across disjoint unloaded gaps or padding `b'N'`).
     pub(crate) fn contiguous_or_stitched_slice<'a>(
         &'a self,
         chr: &str,
@@ -1590,7 +1591,7 @@ impl Reference {
         if self.loaded_regions.len() <= 1 {
             return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
         }
-        let mut env: Option<(u32, u32)> = None;
+        let mut spans: Vec<(u32, u32, usize)> = Vec::with_capacity(self.loaded_regions.len());
         for (idx, lr) in self.loaded_regions.iter().enumerate() {
             if lr.chr != chr {
                 continue;
@@ -1607,73 +1608,95 @@ impl Reference {
             if ext_start >= (s as i32) && ext_end <= (e as i32) {
                 return (seq, s as i32);
             }
-            env = Some(match env {
-                Some((lo, hi)) => (lo.min(s), hi.max(e)),
-                None => (s, e),
-            });
+            spans.push((s, e, idx));
         }
-        let Some((env_lo, env_hi)) = env else {
-            return (&[], 1);
+        if spans.len() <= 1 {
+            return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
+        }
+        spans.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then(a.2.cmp(&b.2))
+        });
+
+        let r_lo = u32::try_from(read_start.max(1)).unwrap_or(1);
+        let r_hi = u32::try_from(read_end.max(read_start).max(1)).unwrap_or(1);
+
+        let mut matched_comp: Option<(u32, u32, usize, usize)> = None;
+        let mut comp_start_idx = 0usize;
+        let Some(&(mut comp_lo, mut comp_hi, _)) = spans.first() else {
+            return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
         };
+        for (k, &(s, e, _)) in spans.iter().enumerate().skip(1) {
+            if s <= comp_hi.saturating_add(1) {
+                comp_hi = comp_hi.max(e);
+            } else {
+                if comp_lo <= r_hi && comp_hi >= r_lo {
+                    matched_comp = Some((comp_lo, comp_hi, comp_start_idx, k));
+                    break;
+                }
+                comp_start_idx = k;
+                comp_lo = s;
+                comp_hi = e;
+            }
+        }
+        if matched_comp.is_none() && comp_lo <= r_hi && comp_hi >= r_lo {
+            matched_comp = Some((comp_lo, comp_hi, comp_start_idx, spans.len()));
+        }
+        let Some((comp_lo, comp_hi, idx_lo, idx_hi)) = matched_comp else {
+            return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
+        };
+        let comp_spans = match spans.get(idx_lo..idx_hi) {
+            Some(s) if !s.is_empty() => s,
+            _ => return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end),
+        };
+
         let req_lo = u32::try_from(ext_start.min(read_start).max(1))
             .unwrap_or(1)
-            .max(env_lo);
+            .max(comp_lo);
         let req_hi = u32::try_from(ext_end.max(read_end).max(1))
             .unwrap_or(1)
-            .min(env_hi);
+            .min(comp_hi);
         if req_lo > req_hi {
             return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
         }
-        for (idx, lr) in self.loaded_regions.iter().enumerate() {
-            if lr.chr != chr {
-                continue;
-            }
-            let Some(seq) = self.seq_for_idx(idx, chr) else {
-                continue;
-            };
-            let Some(last_off) = seq.len().checked_sub(1).and_then(|d| u32::try_from(d).ok())
-            else {
-                continue;
-            };
-            let s = lr.sequence_start;
-            let e = s.saturating_add(last_off);
+        for &(s, e, idx) in comp_spans {
             if req_lo >= s && req_hi <= e {
-                return (seq, s as i32);
+                if let Some(seq) = self.seq_for_idx(idx, chr) {
+                    return (seq, s as i32);
+                }
             }
         }
+
         const MAX_SEAM_STITCH_BP: usize = 16 * 1024 * 1024;
         let stitch_len = (req_hi.saturating_sub(req_lo) as usize).saturating_add(1);
         if stitch_len > MAX_SEAM_STITCH_BP {
             return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
         }
         scratch.clear();
-        scratch.resize(stitch_len, b'N');
-        for (idx, lr) in self.loaded_regions.iter().enumerate() {
-            if lr.chr != chr {
+        scratch.reserve(stitch_len);
+        let mut cursor = req_lo;
+        for &(s, e, idx) in comp_spans {
+            if cursor > req_hi {
+                break;
+            }
+            if e < cursor || s > cursor {
                 continue;
             }
             let Some(seq) = self.seq_for_idx(idx, chr) else {
                 continue;
             };
-            let Some(last_off) = seq.len().checked_sub(1).and_then(|d| u32::try_from(d).ok())
-            else {
-                continue;
-            };
-            let s = lr.sequence_start;
-            let e = s.saturating_add(last_off);
-            let ov_lo = req_lo.max(s);
-            let ov_hi = req_hi.min(e);
-            if ov_lo <= ov_hi {
-                let src_start = (ov_lo - s) as usize;
-                let dst_start = (ov_lo - req_lo) as usize;
-                let copy_len = (ov_hi - ov_lo) as usize + 1;
-                if let (Some(src), Some(dst)) = (
-                    seq.get(src_start..src_start.saturating_add(copy_len)),
-                    scratch.get_mut(dst_start..dst_start.saturating_add(copy_len)),
-                ) {
-                    dst.copy_from_slice(src);
-                }
+            let copy_hi = req_hi.min(e);
+            let src_start = (cursor - s) as usize;
+            let copy_len = (copy_hi - cursor) as usize + 1;
+            if let Some(src) = seq.get(src_start..src_start.saturating_add(copy_len)) {
+                scratch.extend_from_slice(src);
+                cursor = copy_hi.saturating_add(1);
             }
+        }
+        if scratch.len() != stitch_len {
+            scratch.clear();
+            return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
         }
         (scratch.as_slice(), req_lo as i32)
     }
@@ -1989,11 +2012,7 @@ pub fn ensure_overhang_reference_loaded(
             bases: std::sync::Arc::clone(&shared_bases),
             sequence_start: chunk_lo,
             sequence_end: fetch_end,
-            chr_len: if chunk_hi == contig_len {
-                contig_len
-            } else {
-                contig_len.max(fetch_end.saturating_add(1))
-            },
+            chr_len: contig_len,
             prev_bounds,
         });
         reference
@@ -3963,5 +3982,119 @@ mod tests {
                 other => panic!("expected VardictError::Parse for past-end region, got {other:?}"),
             }
         }
+    }
+
+    /// Real-data provenance: verbatim `HG002` `GRCh38` `chr20:10000-120000` (`hg002_ont_ul`)
+    /// and `chr20:9996363-10014383` (`hg002_hifi`) reference slices from
+    /// `fixtures/v120/v120_real_loci.tsv.gz`.
+    /// Verifies `Reference::contiguous_or_stitched_slice` never stitches across disjoint
+    /// `LoadedRegion`s (`[10_000..20_000]` + SV mate window `[4_999_700..5_000_300]`) or fills
+    /// unloaded gaps with synthetic `b'N'` bytes, while still stitching touching/overlapping
+    /// components (`[10_000..15_000]` + `[15_001..20_000]`) cleanly.
+    #[test]
+    fn v120_fix_r1_contiguous_or_stitched_slice_never_stitches_disjoint_mate_window() {
+        use flate2::read::GzDecoder;
+        use std::io::{BufRead, BufReader};
+        use std::path::Path;
+
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let file = std::fs::File::open(&gz_path).expect("open v120_real_loci.tsv.gz");
+        let reader = BufReader::new(GzDecoder::new(file));
+        let mut ul_seq: Option<Vec<u8>> = None;
+        let mut hifi_seq: Option<Vec<u8>> = None;
+        for line in reader.lines() {
+            let line = line.expect("read line");
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.first().copied() == Some("REF") {
+                match cols.get(1).copied() {
+                    Some("hg002_ont_ul") => ul_seq = Some(cols[5].as_bytes().to_vec()),
+                    Some("hg002_hifi") => hifi_seq = Some(cols[5].as_bytes().to_vec()),
+                    _ => {}
+                }
+            }
+        }
+        let ul_seq = ul_seq.expect("hg002_ont_ul REF");
+        let hifi_seq = hifi_seq.expect("hg002_hifi REF");
+        assert!(!ul_seq[..10_001].contains(&b'N'));
+        assert!(!hifi_seq[..601].contains(&b'N'));
+
+        // Case 1: Single primary tile `[10_000..20_000]` + disjoint SV mate window `[4_999_700..5_000_300]`.
+        let mut ref_disjoint = Reference::new();
+        ref_disjoint
+            .reference_sequences
+            .insert("chr20".to_string(), ul_seq[0..10_001].to_vec());
+        ref_disjoint.loaded_regions.push(LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 10_000,
+            sequence_end: 20_000,
+        });
+        ref_disjoint
+            .region_sequences
+            .push(hifi_seq[0..601].to_vec());
+        ref_disjoint.loaded_regions.push(LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 4_999_700,
+            sequence_end: 5_000_300,
+        });
+
+        let mut scratch = Vec::new();
+        let (slice, slice_start) = ref_disjoint.contiguous_or_stitched_slice(
+            "chr20",
+            19_950,
+            20_050,
+            19_940,
+            20_060,
+            &mut scratch,
+        );
+        assert_eq!(slice_start, 10_000);
+        assert_eq!(slice.len(), 10_001);
+        assert!(
+            !slice.contains(&b'N'),
+            "disjoint LoadedRegions must never introduce synthetic 'N' bytes"
+        );
+        assert!(
+            scratch.is_empty(),
+            "disjoint LoadedRegions must never allocate/stitch a 4.99 Mbp gap into scratch (got {} bytes)",
+            scratch.len()
+        );
+
+        // Case 2: Touching `[10_000..15_000]` + `[15_001..20_000]` component PLUS disjoint `[4_999_700..5_000_300]`.
+        let mut ref_mixed = Reference::new();
+        ref_mixed
+            .reference_sequences
+            .insert("chr20".to_string(), ul_seq[0..5_001].to_vec());
+        ref_mixed.loaded_regions.push(LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 10_000,
+            sequence_end: 15_000,
+        });
+        ref_mixed.region_sequences.push(hifi_seq[0..601].to_vec());
+        ref_mixed.loaded_regions.push(LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 4_999_700,
+            sequence_end: 5_000_300,
+        });
+        ref_mixed
+            .region_sequences
+            .push(ul_seq[5_001..10_001].to_vec());
+        ref_mixed.loaded_regions.push(LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 15_001,
+            sequence_end: 20_000,
+        });
+
+        let (stitched, stitched_start) = ref_mixed.contiguous_or_stitched_slice(
+            "chr20",
+            14_950,
+            15_050,
+            14_900,
+            20_100,
+            &mut scratch,
+        );
+        assert_eq!(stitched_start, 14_900);
+        assert_eq!(stitched.len(), 5_101);
+        assert_eq!(stitched, &ul_seq[4_900..10_001]);
+        assert!(!stitched.contains(&b'N'));
     }
 }

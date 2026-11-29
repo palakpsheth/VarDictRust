@@ -2001,6 +2001,7 @@ impl Cli {
                 .first()
                 .copied()
                 .unwrap_or(base.max_mismatches),
+            max_mismatches_explicit: !self.max_mismatches.is_empty(),
             minmatch: self.minmatch.first().copied().unwrap_or(base.minmatch),
             lofreq: self.min_normal_af.first().copied().unwrap_or(base.lofreq),
             no_sv: self.no_sv || base.no_sv,
@@ -5849,5 +5850,55 @@ mod tests {
         ])
         .is_err());
         assert!(parse_res(&["-G", "r.fa", "-b", "a.bam", "-Z", "0.5", "t.bed"]).is_err());
+    }
+
+    /// Real-data provenance: exercises `Config::effective_max_mismatches` at real `HG002`
+    /// `PacBio HiFi` (`14 kbp`) / `ONT-UL` (`62-107 kbp`) read lengths from `fixtures/v120/`.
+    /// Verifies explicit `-m` CLI flags (`--preset hifi -m 150`, `--preset ont -m 500`) set
+    /// `max_mismatches_explicit = true` and are enforced verbatim without length scaling.
+    #[test]
+    fn v120_fix_r1_explicit_max_mismatches_overrides_long_read_scaling() {
+        let parse_cfg = |args: &[&str]| -> vardictrust_core::config::Config {
+            let mut full = vec![
+                "vardictrust",
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr20:1-100",
+            ];
+            full.extend_from_slice(args);
+            let cli = Cli::try_parse_from(full).expect("parse CLI");
+            cli.to_config().expect("to_config")
+        };
+
+        let hifi_default = parse_cfg(&["--preset", "hifi"]);
+        assert!(!hifi_default.max_mismatches_explicit);
+        assert_eq!(hifi_default.max_mismatches, 200);
+        assert_eq!(hifi_default.effective_max_mismatches(100_000), 2_000);
+
+        let hifi_explicit_150 = parse_cfg(&["--preset", "hifi", "-m", "150"]);
+        assert!(hifi_explicit_150.max_mismatches_explicit);
+        assert_eq!(hifi_explicit_150.max_mismatches, 150);
+        assert_eq!(hifi_explicit_150.effective_max_mismatches(100_000), 150);
+
+        let hifi_explicit_200 = parse_cfg(&["--preset", "hifi", "-m", "200"]);
+        assert!(hifi_explicit_200.max_mismatches_explicit);
+        assert_eq!(hifi_explicit_200.effective_max_mismatches(100_000), 200);
+
+        let ont_default = parse_cfg(&["--preset", "ont"]);
+        assert!(!ont_default.max_mismatches_explicit);
+        assert_eq!(ont_default.max_mismatches, 500);
+        assert_eq!(ont_default.effective_max_mismatches(100_000), 10_000);
+
+        let ont_explicit_500 = parse_cfg(&["--preset", "ont", "-m", "500"]);
+        assert!(ont_explicit_500.max_mismatches_explicit);
+        assert_eq!(ont_explicit_500.max_mismatches, 500);
+        assert_eq!(ont_explicit_500.effective_max_mismatches(100_000), 500);
+
+        let ont_explicit_600 = parse_cfg(&["--preset", "ont", "-m", "600"]);
+        assert!(ont_explicit_600.max_mismatches_explicit);
+        assert_eq!(ont_explicit_600.effective_max_mismatches(100_000), 600);
     }
 }

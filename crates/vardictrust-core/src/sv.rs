@@ -4128,7 +4128,7 @@ fn find_inv_disc_paths(
     let n_svfinv5 = var_data.sv_structures.svfinv5.len();
     let n_svrinv5 = var_data.sv_structures.svrinv5.len();
     for i in 0..n_svfinv5 {
-        let (cnt, me, ms, end, start, nm, pmean, qmean, Qmean) = {
+        let (cnt, me, ms, end, start, nm, pmean, qmean, Qmean, f1r2_f, f2r1_f, dup_f) = {
             let Some(invf) = var_data.sv_structures.svfinv5.get(i) else {
                 continue;
             };
@@ -4145,6 +4145,9 @@ fn find_inv_disc_paths(
                 invf.variation.pmean,
                 invf.variation.qmean,
                 invf.variation.mqmean,
+                invf.variation.f1r2,
+                invf.variation.f2r1,
+                invf.variation.duplex_cnt,
             )
         };
 
@@ -4153,7 +4156,7 @@ fn find_inv_disc_paths(
         }
 
         for j in 0..n_svrinv5 {
-            let (rcnt, rstart, rms, rme, rnm, rpmean, rqmean, rQmean) = {
+            let (rcnt, rstart, rms, rme, rnm, rpmean, rqmean, rQmean, f1r2_r, f2r1_r, dup_r) = {
                 let Some(invr) = var_data.sv_structures.svrinv5.get(j) else {
                     continue;
                 };
@@ -4169,6 +4172,9 @@ fn find_inv_disc_paths(
                     invr.variation.pmean,
                     invr.variation.qmean,
                     invr.variation.mqmean,
+                    invr.variation.f1r2,
+                    invr.variation.f2r1,
+                    invr.variation.duplex_cnt,
                 )
             };
 
@@ -4295,6 +4301,9 @@ fn find_inv_disc_paths(
                 tmp.pmean = pmean + rpmean;
                 tmp.mqmean = Qmean + rQmean;
                 tmp.nm = nm + rnm;
+                tmp.f1r2 = f1r2_f.saturating_add(f1r2_r);
+                tmp.f2r1 = f2r1_f.saturating_add(f2r1_r);
+                tmp.duplex_cnt = dup_f.saturating_add(dup_r);
                 crate::variations::util::adj_cnt(vref, &tmp, None);
 
                 let sv = crate::variations::VariationMap::get_sv(
@@ -4334,7 +4343,7 @@ fn find_inv_disc_paths(
     let n_svfinv3 = var_data.sv_structures.svfinv3.len();
     let n_svrinv3 = var_data.sv_structures.svrinv3.len();
     for i in 0..n_svfinv3 {
-        let (cnt, ms, me, end, nm, pmean, qmean, Qmean) = {
+        let (cnt, ms, me, end, nm, pmean, qmean, Qmean, f1r2_f, f2r1_f, dup_f) = {
             let Some(invf) = var_data.sv_structures.svfinv3.get(i) else {
                 continue;
             };
@@ -4356,11 +4365,14 @@ fn find_inv_disc_paths(
                 invf.variation.pmean,
                 invf.variation.qmean,
                 invf.variation.mqmean,
+                invf.variation.f1r2,
+                invf.variation.f2r1,
+                invf.variation.duplex_cnt,
             )
         };
 
         for j in 0..n_svrinv3 {
-            let (rcnt, rstart, rms, rme, rnm, rpmean, rqmean, rQmean) = {
+            let (rcnt, rstart, rms, rme, rnm, rpmean, rqmean, rQmean, f1r2_r, f2r1_r, dup_r) = {
                 let Some(invr) = var_data.sv_structures.svrinv3.get(j) else {
                     continue;
                 };
@@ -4376,6 +4388,9 @@ fn find_inv_disc_paths(
                     invr.variation.pmean,
                     invr.variation.qmean,
                     invr.variation.mqmean,
+                    invr.variation.f1r2,
+                    invr.variation.f2r1,
+                    invr.variation.duplex_cnt,
                 )
             };
 
@@ -4502,6 +4517,9 @@ fn find_inv_disc_paths(
                 tmp.pmean = pmean + rpmean;
                 tmp.mqmean = Qmean + rQmean;
                 tmp.nm = nm + rnm;
+                tmp.f1r2 = f1r2_f.saturating_add(f1r2_r);
+                tmp.f2r1 = f2r1_f.saturating_add(f2r1_r);
+                tmp.duplex_cnt = dup_f.saturating_add(dup_r);
                 crate::variations::util::adj_cnt(vref, &tmp, None);
 
                 let sv = crate::variations::VariationMap::get_sv(
@@ -4618,7 +4636,20 @@ fn find_dup_disc_paths(
 
     let n_svfdup = var_data.sv_structures.svfdup.len();
     for idx in 0..n_svfdup {
-        let (vars_count, start, mut end, mstart, mend, qmean, Qmean, pmean, nm) = {
+        let (
+            vars_count,
+            start,
+            mut end,
+            mstart,
+            mend,
+            qmean,
+            Qmean,
+            pmean,
+            nm,
+            dup_f1r2,
+            dup_f2r1,
+            dup_duplex,
+        ) = {
             let Some(dup) = var_data.sv_structures.svfdup.get(idx) else {
                 continue;
             };
@@ -4639,6 +4670,9 @@ fn find_dup_disc_paths(
                 dup.variation.mqmean,
                 dup.variation.pmean,
                 dup.variation.nm,
+                dup.variation.f1r2,
+                dup.variation.f2r1,
+                dup.variation.duplex_cnt,
             )
         };
 
@@ -4674,6 +4708,12 @@ fn find_dup_disc_paths(
         let mut pmeanr = pmean;
         let mut nmf = nm;
         let mut nmr = nm;
+        let mut f1r2f = dup_f1r2;
+        let mut f1r2r = dup_f1r2;
+        let mut f2r1f = dup_f2r1;
+        let mut f2r1r = dup_f2r1;
+        let mut dup_cnt_f = dup_duplex;
+        let mut dup_cnt_r = dup_duplex;
 
         let best_soft = var_data
             .sv_structures
@@ -4701,6 +4741,9 @@ fn find_dup_disc_paths(
                 Qmeanf = current_sclip3.variation.mqmean;
                 pmeanf = current_sclip3.variation.pmean;
                 nmf = current_sclip3.variation.nm;
+                f1r2f = current_sclip3.variation.f1r2;
+                f2r1f = current_sclip3.variation.f2r1;
+                dup_cnt_f = current_sclip3.variation.duplex_cnt;
 
                 let seq = crate::variations::util::find_conseq_slice(
                     current_sclip3,
@@ -4749,6 +4792,9 @@ fn find_dup_disc_paths(
                     Qmeanr = current_sclip5.variation.mqmean;
                     pmeanr = current_sclip5.variation.pmean;
                     nmr = current_sclip5.variation.nm;
+                    f1r2r = current_sclip5.variation.f1r2;
+                    f2r1r = current_sclip5.variation.f2r1;
+                    dup_cnt_r = current_sclip5.variation.duplex_cnt;
                 }
             }
         }
@@ -4843,6 +4889,9 @@ fn find_dup_disc_paths(
         tmp.pmean = pmeanf + pmeanr;
         tmp.mqmean = Qmeanf + Qmeanr;
         tmp.nm = nmf + nmr;
+        tmp.f1r2 = f1r2f.saturating_add(f1r2r);
+        tmp.f2r1 = f2r1f.saturating_add(f2r1r);
+        tmp.duplex_cnt = dup_cnt_f.saturating_add(dup_cnt_r);
 
         let vref_mut =
             crate::variations::get_variation(&mut var_data.insertion_variants, anchor, &plus_ins);
@@ -4920,7 +4969,16 @@ fn find_dup_disc_paths(
 
         let mut cntf = vars_count;
         let mut cntr = vars_count;
-        let (mut qmeanf, mut Qmeanf, mut pmeanf, mut nmf, best_soft) = {
+        let (
+            mut qmeanf,
+            mut Qmeanf,
+            mut pmeanf,
+            mut nmf,
+            mut f1r2f,
+            mut f2r1f,
+            mut dup_cnt_f,
+            best_soft,
+        ) = {
             let Some(dup) = var_data.sv_structures.svrdup.get(idx) else {
                 continue;
             };
@@ -4930,6 +4988,9 @@ fn find_dup_disc_paths(
                 dup.variation.mqmean,
                 dup.variation.pmean,
                 dup.variation.nm,
+                dup.variation.f1r2,
+                dup.variation.f2r1,
+                dup.variation.duplex_cnt,
                 best,
             )
         };
@@ -4937,6 +4998,9 @@ fn find_dup_disc_paths(
         let mut Qmeanr = Qmeanf;
         let mut pmeanr = pmeanf;
         let mut nmr = nmf;
+        let mut f1r2r = f1r2f;
+        let mut f2r1r = f2r1f;
+        let mut dup_cnt_r = dup_cnt_f;
 
         let mut split_refined = false;
 
@@ -4957,6 +5021,9 @@ fn find_dup_disc_paths(
                 Qmeanr = current_sclip5.variation.mqmean;
                 pmeanr = current_sclip5.variation.pmean;
                 nmr = current_sclip5.variation.nm;
+                f1r2r = current_sclip5.variation.f1r2;
+                f2r1r = current_sclip5.variation.f2r1;
+                dup_cnt_r = current_sclip5.variation.duplex_cnt;
 
                 let seq = crate::variations::util::find_conseq_slice(
                     current_sclip5,
@@ -4999,6 +5066,9 @@ fn find_dup_disc_paths(
                         Qmeanf = current_sclip3.variation.mqmean;
                         pmeanf = current_sclip3.variation.pmean;
                         nmf = current_sclip3.variation.nm;
+                        f1r2f = current_sclip3.variation.f1r2;
+                        f2r1f = current_sclip3.variation.f2r1;
+                        dup_cnt_f = current_sclip3.variation.duplex_cnt;
                     }
                 }
             }
@@ -5102,6 +5172,9 @@ fn find_dup_disc_paths(
         tmp.pmean = pmeanf + pmeanr;
         tmp.mqmean = Qmeanf + Qmeanr;
         tmp.nm = nmf + nmr;
+        tmp.f1r2 = f1r2f.saturating_add(f1r2r);
+        tmp.f2r1 = f2r1f.saturating_add(f2r1r);
+        tmp.duplex_cnt = dup_cnt_f.saturating_add(dup_cnt_r);
 
         let vref_mut =
             crate::variations::get_variation(&mut var_data.insertion_variants, anchor, &plus_ins);

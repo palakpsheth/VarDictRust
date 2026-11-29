@@ -15401,6 +15401,78 @@ mod vcf_all_alleles_and_compat_off {
             "--preset hifi Tiled (tile_size=4096) must equal Untiled byte-for-byte"
         );
 
+        // 1b. Non-vacuous `MAX_LONG_READ_SCLIP_BASES == 2_048` cap on verbatim HG002 PacBio HiFi
+        // Revio read `m84039_230928_213653_s3/150738165/ccs` (`chr20:10000650`, `2885S` with
+        // `2,765` Q23+ soft-clipped bases inside `chr20:9996363-10014383`):
+        let hifi_sclip2885_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_sclip2885")
+            .expect("hg002_hifi_sclip2885 SAM group")
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (_fa_sclip2885, bam_sclip2885) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hg002_hifi_sclip2885",
+            hifi_ref,
+            &hifi_sclip2885_sams,
+        );
+        let mut hifi_chr_lens = HashMap::new();
+        hifi_chr_lens.insert("chr20".to_string(), hifi_ref.seq.len());
+        let hifi_full_reg = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(1),
+            end: Pos1(hifi_ref.seq.len() as u32),
+            gene: "HIFI_SCLIP2885".to_string(),
+            amplicon: None,
+        };
+        let mut hifi_ref_tracker = Reference::new();
+        get_reference(
+            &hifi_full_reg,
+            500,
+            &hifi_chr_lens,
+            &cfg_hifi,
+            &mut hifi_ref_tracker,
+        )
+        .expect("load hifi_ref_tracker");
+        let sclip2885_recs = query_region(
+            &bam_sclip2885,
+            "chr20",
+            Pos0(0),
+            Pos0(hifi_ref.seq.len() as u32),
+            &cfg_hifi,
+        )
+        .expect("query hg002_hifi_sclip2885");
+        assert_eq!(sclip2885_recs.len(), 1);
+        let mut hifi_parser = CigarParser::new_mut(
+            &mut hifi_ref_tracker,
+            &hifi_full_reg,
+            &cfg_hifi,
+            false,
+            0,
+            0,
+            0,
+        );
+        hifi_parser.set_chr_len(hifi_ref.seq.len() as u32);
+        hifi_parser
+            .parse_cigar(&sclip2885_recs[0])
+            .expect("parse m84039_230928_213653_s3/150738165/ccs");
+        let vd_sclip2885 = hifi_parser.into_variation_data();
+        let capped_sc = vd_sclip2885
+            .soft_clips_3_end
+            .values()
+            .find(|sc| sc.nt.len() == 2_048)
+            .expect("2885S HiFi read must record a 3' Sclip capped at exactly 2048 bases");
+        assert!(
+            capped_sc.nt.len() == 2_048
+                && capped_sc.seq.len() == 2_048
+                && capped_sc.variation.cnt >= 1,
+            "expected sc.nt.len()==2048 && sc.seq.len()==2048 && cnt>=1, got nt={}, seq={}, cnt={}",
+            capped_sc.nt.len(),
+            capped_sc.seq.len(),
+            capped_sc.variation.cnt
+        );
+
         // 2. HG008-T ONT R10.4.1 (`37S..11S` + `35S..21S` dual-soft-clip bypass + `Tiled == Untiled`):
         let ont8_ref = loci.refs.get("hg008_ont").unwrap();
         let ont8_sams: Vec<&str> = loci
@@ -15577,6 +15649,279 @@ mod vcf_all_alleles_and_compat_off {
             find_bp(target_60, 1_000, &ref_bp, 1, "chr20", 2_000, contig_len_u32),
             2_201,
             "long-read indel_size=2000 must locate exact 1,200-bp deletion breakpoint at 2201"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Git-tracked `Colo829.chr20.DUPDiscSV.bam` (`VarDictJava/testdata/fastas/hg19.fa`,
+    ///   `chr20:47124929-47131802`), `Colo829.chr20.INVSV.bam` (`chr20:46841555-46845755`),
+    ///   and `NA21144.chrom11.INV5Disc.bam` (`VarDictJava/testdata/fastas/hs38DH.fa`,
+    ///   `11:57970876-57971275`).
+    ///
+    /// Verifies:
+    /// 1. `sv::find_dup_disc` / `find_dup_disc_paths` propagates non-zero `(f1r2, f2r1, duplex_cnt)`
+    ///    both when refining breakpoints via `current_sclip3` / `current_sclip5` on unmodified
+    ///    `Colo829.chr20.DUPDiscSV.bam` and on unrefined discordant `<DUP>` (`SVLEN=842/843`) when
+    ///    reads carry `fgumi` duplex consensus tags (`cD:i:4`, `aD:i:2`, `bD:i:2`).
+    /// 2. `sv::find_inv_disc` / `find_inv_disc_paths` propagates non-zero `(f1r2, f2r1, duplex_cnt)`
+    ///    from `invf.variation` + `invr.variation` into `<INV>` VCF records alongside split-read
+    ///    `<INV>` on `Colo829.chr20.INVSV.bam`.
+    /// 3. `-t` (`dedup: true`) pre-tile `ext_feed` reuses a single `query_region_iter` stream across
+    ///    distinct pre-tile `first_pos` reads within `16,384 bp` on `Colo829.chr20.DUPDiscSV.bam`
+    ///    while preserving byte-for-byte `Tiled == Untiled` parity.
+    #[test]
+    fn v120_fix_r1_sv_dup_and_inv_disc_propagate_f1r2_f2r1_and_dedup_ext_feed_reuse() {
+        use std::collections::HashMap;
+        use std::path::Path;
+        use tempfile::TempDir;
+        use vardictrust_core::bam::query_region;
+        use vardictrust_core::cigar::parse::CigarParser;
+        use vardictrust_core::config::{OrientationBiasConfig, COMPAT_OFF};
+        use vardictrust_core::reference::{get_reference, Reference};
+        use vardictrust_core::regions::Region;
+        use vardictrust_core::sv::find_dup_disc;
+        use vardictrust_core::types::{Pos0, Pos1};
+
+        common::ensure_fastas_converted();
+        let ws = common::data_root();
+        let hg19_fa = ws.join("VarDictJava/testdata/fastas/hg19.fa");
+        let hs38_fa = ws.join("VarDictJava/testdata/fastas/hs38DH.fa");
+        let bam_dir =
+            ws.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+        let dup_bam = bam_dir.join("Colo829.chr20.DUPDiscSV.bam");
+        let inv_bam = bam_dir.join("Colo829.chr20.INVSV.bam");
+        let inv5_bam = bam_dir.join("NA21144.chrom11.INV5Disc.bam");
+        if !hg19_fa.is_file() || !hs38_fa.is_file() || !dup_bam.is_file() || !inv_bam.is_file() {
+            return;
+        }
+
+        // Helper: copy a real git-tracked BAM slice and attach `fgumi` duplex consensus tags
+        // (`cD:i:4`, `aD:i:2`, `bD:i:2`) to every mapped record while keeping sequences, CIGARs,
+        // flags, mates, and coordinates 100% verbatim.
+        let write_duplex_tagged_bam_copy = |src_bam: &Path, dst_bam: &Path| {
+            use noodles::bam;
+            use noodles::sam::alignment::io::Write as AlignmentWrite;
+            use noodles::sam::alignment::record::data::field::Tag;
+            use noodles::sam::alignment::record_buf::data::field::Value as BufValue;
+
+            let mut reader = bam::io::reader::Builder.build_from_path(src_bam).unwrap();
+            let header = reader.read_header().unwrap();
+            let mut writer = bam::io::writer::Builder.build_from_path(dst_bam).unwrap();
+            writer.write_header(&header).unwrap();
+            let mut rec_buf = noodles::sam::alignment::RecordBuf::default();
+            while reader.read_record_buf(&header, &mut rec_buf).unwrap() > 0 {
+                rec_buf
+                    .data_mut()
+                    .insert(Tag::new(b'c', b'D'), BufValue::from(4i32));
+                rec_buf
+                    .data_mut()
+                    .insert(Tag::new(b'a', b'D'), BufValue::from(2i32));
+                rec_buf
+                    .data_mut()
+                    .insert(Tag::new(b'b', b'D'), BufValue::from(2i32));
+                writer.write_alignment_record(&header, &rec_buf).unwrap();
+            }
+            writer.try_finish().unwrap();
+            drop(writer);
+            let bam::Index::Bai(bai) = bam::fs::index(dst_bam).unwrap() else {
+                panic!("expected BAI index");
+            };
+            let bai_path = dst_bam.with_extension("bam.bai");
+            bam::bai::fs::write(&bai_path, &bai).unwrap();
+        };
+
+        let parse_sv_f1r2_f2r1 = |vcf: &str, svtype: &str| -> Vec<(String, u32, u32)> {
+            let mut out = Vec::new();
+            for line in vcf.lines().filter(|l| !l.starts_with('#')) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() < 10 || !cols[7].contains(&format!("SVTYPE={svtype}")) {
+                    continue;
+                }
+                let fmt_keys: Vec<&str> = cols[8].split(':').collect();
+                let fmt_vals: Vec<&str> = cols[9].split(':').collect();
+                let idx_f1r2 = fmt_keys.iter().position(|&k| k == "F1R2").unwrap();
+                let idx_f2r1 = fmt_keys.iter().position(|&k| k == "F2R1").unwrap();
+                let alt_f1r2: u32 = fmt_vals[idx_f1r2]
+                    .split(',')
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let alt_f2r1: u32 = fmt_vals[idx_f2r1]
+                    .split(',')
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                out.push((format!("{}:{}", cols[0], cols[1]), alt_f1r2, alt_f2r1));
+            }
+            out
+        };
+
+        let dir = TempDir::new().unwrap();
+        let dup_duplex_bam = dir.path().join("Colo829.chr20.DUPDiscSV.duplex.bam");
+        let inv5_duplex_bam = dir.path().join("NA21144.chrom11.INV5Disc.duplex.bam");
+        write_duplex_tagged_bam_copy(&dup_bam, &dup_duplex_bam);
+        write_duplex_tagged_bam_copy(&inv5_bam, &inv5_duplex_bam);
+
+        // Part 1: Direct `find_dup_disc` on real `Colo829.chr20.DUPDiscSV` reads carrying
+        // `fgumi` duplex consensus tags (`cD:i:4`, `aD:i:2`, `bD:i:2`):
+        let mut cfg_dup = Config {
+            reference: hg19_fa.to_string_lossy().into_owned(),
+            bam: dup_duplex_bam.to_string_lossy().into_owned(),
+            compat: COMPAT_OFF,
+            sv_min_len: 500,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        };
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert("chr20".to_string(), 63_025_520usize);
+        let dup_reg = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(47_124_930),
+            end: Pos1(47_131_802),
+            gene: "DUPDISC".to_string(),
+            amplicon: None,
+        };
+        let mut ref_dup = Reference::new();
+        get_reference(&dup_reg, 500, &chr_lens, &cfg_dup, &mut ref_dup).unwrap();
+        let dup_recs = query_region(
+            &dup_duplex_bam,
+            "chr20",
+            Pos0(47_124_929),
+            Pos0(47_131_802),
+            &cfg_dup,
+        )
+        .unwrap();
+        let mut dup_parser = CigarParser::new_mut(&mut ref_dup, &dup_reg, &cfg_dup, false, 0, 0, 0);
+        dup_parser.set_chr_len(63_025_520);
+        for rec in &dup_recs {
+            dup_parser.parse_cigar(rec).unwrap();
+        }
+        let mut vd_dup = dup_parser.into_variation_data();
+        vardictrust_core::sv::filter_all_sv_structures_with_config(&mut vd_dup, &cfg_dup);
+        find_dup_disc(
+            &mut vd_dup,
+            &dup_duplex_bam,
+            &mut ref_dup,
+            "chr20",
+            &cfg_dup,
+            &chr_lens,
+        )
+        .unwrap();
+        let refined_dup_vars: Vec<_> = vd_dup
+            .insertion_variants
+            .iter()
+            .flat_map(|(_, vm)| vm.map.iter())
+            .filter(|(k, _)| k.contains("<dup"))
+            .collect();
+        assert!(
+            !refined_dup_vars.is_empty()
+                && refined_dup_vars
+                    .iter()
+                    .all(|(_, v)| (v.f1r2 + v.f2r1 + v.duplex_cnt) > 0 && v.duplex_cnt > 0),
+            "find_dup_disc must propagate non-zero orientation/duplex_cnt into <dup> Variation, got: {:?}",
+            refined_dup_vars
+                .iter()
+                .map(|(k, v)| (k, v.cnt, v.f1r2, v.f2r1, v.duplex_cnt))
+                .collect::<Vec<_>>()
+        );
+
+        // Part 2: End-to-end VCF on Colo829.chr20.INVSV.bam + duplex-tagged Colo829.chr20.DUPDiscSV.bam
+        // & NA21144.chrom11.INV5Disc.bam exercising both `find_dup_disc_paths` and `find_inv_disc_paths`:
+        let vcf_colo_inv = run_core_vcf(&Config {
+            reference: hg19_fa.to_string_lossy().into_owned(),
+            bam: inv_bam.to_string_lossy().into_owned(),
+            region: Some("chr20:46841555-46845755".to_string()),
+            zero_based: true,
+            zero_based_defined: true,
+            freq: 0.001,
+            af_threshold: 0.001,
+            compat: COMPAT_OFF,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        })
+        .unwrap();
+        let colo_inv_f1r2 = parse_sv_f1r2_f2r1(&vcf_colo_inv, "INV");
+        assert!(
+            colo_inv_f1r2.iter().any(|(_, f1, f2)| *f1 > 0 && *f2 > 0),
+            "Colo829.chr20.INVSV.bam <INV> must emit non-zero F1R2/F2R1, got {colo_inv_f1r2:?}"
+        );
+
+        cfg_dup.bam = dup_duplex_bam.to_string_lossy().into_owned();
+        cfg_dup.region = Some("chr20:47124929-47131802".to_string());
+        cfg_dup.zero_based = true;
+        cfg_dup.zero_based_defined = true;
+        cfg_dup.freq = 0.001;
+        cfg_dup.af_threshold = 0.001;
+        cfg_dup.sv_min_len = 500;
+        cfg_dup.vcf_min_splitreads = 0;
+        cfg_dup.vcf_min_splitreads_explicit = true;
+        let vcf_dup_disc = run_core_vcf(&cfg_dup).unwrap();
+        let dup_disc_f1r2 = parse_sv_f1r2_f2r1(&vcf_dup_disc, "DUP");
+        assert!(
+            !dup_disc_f1r2.is_empty()
+                && dup_disc_f1r2.iter().all(|(_, f1, f2)| *f1 > 0 && *f2 > 0),
+            "find_dup_disc_paths <DUP> on duplex-tagged Colo829.chr20.DUPDiscSV.bam must propagate non-zero F1R2/F2R1, got {dup_disc_f1r2:?}"
+        );
+
+        let vcf_inv5_disc = run_core_vcf(&Config {
+            reference: hs38_fa.to_string_lossy().into_owned(),
+            bam: inv5_duplex_bam.to_string_lossy().into_owned(),
+            region: Some("11:57970876-57971275".to_string()),
+            zero_based: true,
+            zero_based_defined: true,
+            freq: 0.001,
+            af_threshold: 0.001,
+            compat: COMPAT_OFF,
+            vcf_min_splitreads: 0,
+            vcf_min_splitreads_explicit: true,
+            orientation_bias: Some(OrientationBiasConfig::default()),
+            ..Config::default()
+        })
+        .unwrap();
+        let inv5_disc_f1r2 = parse_sv_f1r2_f2r1(&vcf_inv5_disc, "INV");
+        assert!(
+            !inv5_disc_f1r2.is_empty()
+                && inv5_disc_f1r2.iter().all(|(_, f1, f2)| *f1 > 0 && *f2 > 0),
+            "find_inv_disc_paths <INV> on duplex-tagged NA21144.chrom11.INV5Disc.bam must propagate non-zero F1R2/F2R1, got {inv5_disc_f1r2:?}"
+        );
+
+        // Part 3: `-t` (`dedup: true`) pre-tile `ext_feed` reuse across multiple pre-tile `first_pos`
+        // groups on `Colo829.chr20.DUPDiscSV.bam` (`chr20:47124929-47131802`, `tile_size = 2_000`):
+        let dedup_untiled = Config {
+            reference: hg19_fa.to_string_lossy().into_owned(),
+            bam: dup_bam.to_string_lossy().into_owned(),
+            region: Some("chr20:47124929-47131802".to_string()),
+            zero_based: true,
+            zero_based_defined: true,
+            freq: 0.001,
+            af_threshold: 0.001,
+            dedup: true,
+            no_sv: true,
+            threads: 1,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+        let mut dedup_tiled = dedup_untiled.clone();
+        dedup_tiled.tile_size = Some(2_000);
+        #[cfg(feature = "profile-counters")]
+        let before_q = vardictrust_core::counters::snapshot()
+            .get(vardictrust_core::counters::Ctr::QueryRegionCalls);
+        let vcf_dedup_tiled = run_core_vcf(&dedup_tiled).unwrap();
+        #[cfg(feature = "profile-counters")]
+        let tiled_query_calls = vardictrust_core::counters::snapshot()
+            .get(vardictrust_core::counters::Ctr::QueryRegionCalls)
+            .saturating_sub(before_q);
+        let vcf_dedup_untiled = run_core_vcf(&dedup_untiled).unwrap();
+        assert_eq!(
+            vcf_dedup_tiled, vcf_dedup_untiled,
+            "dedup=true Tiled (tile_size=2000) must equal Untiled byte-for-byte"
+        );
+        #[cfg(feature = "profile-counters")]
+        assert!(
+            tiled_query_calls <= 12,
+            "dedup=true across 4 tiles must reuse ext_feed per tile instead of re-opening O(K) times per pre-tile read (got QueryRegionCalls={tiled_query_calls})"
         );
     }
 }

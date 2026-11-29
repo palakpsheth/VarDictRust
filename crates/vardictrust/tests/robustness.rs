@@ -10277,8 +10277,11 @@ fn workflow_presets_cli_end_to_end() {
     //     and invalid `--orientation-bias=bad` / `--orientation-bias=1.5:0.8:0.01`.
     {
         use std::io::Read as _;
-        let gz_bytes = include_bytes!("../../vardictrust-core/tests/common/v120_real_loci.tsv.gz");
-        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let fixture_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let gz_file = std::fs::File::open(&fixture_path)
+            .unwrap_or_else(|e| panic!("open {}: {e}", fixture_path.display()));
+        let mut decoder = flate2::read::GzDecoder::new(gz_file);
         let mut raw_tsv = String::new();
         decoder.read_to_string(&mut raw_tsv).unwrap();
 

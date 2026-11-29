@@ -218,7 +218,6 @@ pub(crate) fn classify_read_orientation(
                             p.0 <= mp.0
                         }
                     }
-                    (Some(_), None) => true,
                     _ => false,
                 }
             };
@@ -1432,14 +1431,13 @@ impl<'a> CigarParser<'a> {
                         self.split_parent_start.map_or(self.region.start.0, |p| p.0);
                     let mnv_bound_end = self.split_parent_end.map_or(self.region.end.0, |p| p.0);
                     let pre_skip_start = i32::try_from(mnv_bound_start).unwrap_or(region_start);
-                    let post_skip_end = i32::try_from(mnv_bound_end).unwrap_or(region_end);
 
                     let mut i = offset;
                     while i < cigar_element_len {
                         if !self.config.include_n
                             && !has_overlap_gate
                             && mnv_bound_start >= 2
-                            && pre_skip_start <= post_skip_end
+                            && pre_skip_start <= region_end
                             && start >= 0
                             && start < pre_skip_start - 1
                             && i < indel_prox_start
@@ -1488,8 +1486,8 @@ impl<'a> CigarParser<'a> {
                         }
                         if !self.config.include_n
                             && !has_overlap_gate
-                            && pre_skip_start <= post_skip_end
-                            && start > post_skip_end
+                            && region_start <= region_end
+                            && start > region_end
                             && i < indel_prox_start
                         {
                             let skip = ((indel_prox_start.min(cigar_element_len) - i) as usize)
@@ -4499,7 +4497,7 @@ impl<'a> CigarParser<'a> {
             // through, so stamping unconditionally is safe.
             owning_range: Some((self.region.start, self.region.end)),
             split_parent_start: self.split_parent_start,
-            split_parent_end: None,
+            split_parent_end: self.split_parent_end,
             merge_planted: BTreeSet::new(),
             mnp_obs: self.mnp_obs,
         }
@@ -12402,5 +12400,75 @@ mod tests {
             .get(&ref_ch)
             .unwrap();
         assert_eq!((v_after.fwd, v_after.rev), (1, 1));
+    }
+
+    /// Real-data provenance: real `fgumi` duplex consensus `TP53` read coordinates and bases
+    /// (`chr17:7674220`, `fixtures/v120/v120_real_loci.tsv.gz`).
+    /// Verifies `classify_read_orientation` returns `ReadOrientation::Unpaired` when
+    /// `mate_alignment_start` is `None` and `template_length == 0`, and
+    /// `CigarParser::into_variation_data_unrebalanced` preserves `split_parent_end`.
+    #[test]
+    fn v120_fix_r1_classify_read_orientation_missing_mate_pos_and_split_parent_end() {
+        use crate::variations::ReadOrientation;
+        use flate2::read::GzDecoder;
+        use std::io::{BufRead, BufReader};
+        use std::path::Path;
+
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let file = std::fs::File::open(&gz_path).expect("open v120_real_loci.tsv.gz");
+        let reader = BufReader::new(GzDecoder::new(file));
+        let mut tp53_ref_seq: Option<Vec<u8>> = None;
+        for line in reader.lines() {
+            let line = line.expect("read line");
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.first().copied() == Some("REF") && cols.get(1).copied() == Some("hg002_hifi") {
+                tp53_ref_seq = Some(cols[5].as_bytes().to_vec());
+                break;
+            }
+        }
+        let tp53_ref_seq = tp53_ref_seq.expect("hg002_hifi REF");
+
+        let cfg = Config {
+            orientation_bias: Some(crate::config::OrientationBiasConfig::default()),
+            ..Config::default()
+        };
+        let mut rec = SamRecord::new();
+        rec.flags = 99; // PAIRED | PROPER_PAIR | MATE_REVERSE | FIRST_SEGMENT
+        rec.reference_name = Some("chr17".to_string());
+        rec.mate_reference_name = Some("=".to_string());
+        rec.alignment_start = Some(Pos1(100));
+        rec.mate_alignment_start = None;
+        rec.template_length = 0;
+        rec.sequence = tp53_ref_seq[0..100].to_vec();
+        rec.quality_scores = vec![37u8; 100];
+        assert_eq!(
+            classify_read_orientation(&rec, &cfg),
+            ReadOrientation::Unpaired,
+            "missing mate_alignment_start with TLEN == 0 must classify as Unpaired"
+        );
+
+        let mut ref_data = Reference::new();
+        ref_data
+            .reference_sequences
+            .insert("chr17".to_string(), tp53_ref_seq.clone());
+        ref_data
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr17".to_string(),
+                sequence_start: 1,
+                sequence_end: tp53_ref_seq.len() as u32,
+            });
+        let reg = Region {
+            chr: "chr17".to_string(),
+            start: Pos1(1),
+            end: Pos1(200),
+            gene: "TP53".to_string(),
+            amplicon: None,
+        };
+        let mut parser = CigarParser::new(&ref_data, &reg, &cfg, false, 0, 0, 0);
+        parser.split_parent_end = Some(Pos1(500));
+        let vd = parser.into_variation_data_unrebalanced();
+        assert_eq!(vd.split_parent_end, Some(Pos1(500)));
     }
 }

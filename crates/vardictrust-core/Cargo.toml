@@ -12,6 +12,7 @@ authors.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories = ["science::bioinformatics"]
+exclude = ["tests/**", "benches/**", "fuzz/**"]
 
 [dependencies]
 thiserror.workspace = true

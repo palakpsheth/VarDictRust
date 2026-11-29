@@ -1257,6 +1257,8 @@ fn run_pipeline_on_records_ext(
             // scans non-overlapping reads past `target_pos` on sorted BAMs.
             let mut r_ext = crate::bam::SamRecord::new();
             let mut hydrated_pre_pos: Option<u32> = None;
+            let mut ext_feed_opt: Option<crate::bam::RecordFeed> = None;
+            let mut peeked_ext: Option<crate::bam::SamRecord> = None;
             loop {
                 let mut handled_via_ext = false;
                 if config.dedup {
@@ -1269,32 +1271,82 @@ fn run_pipeline_on_records_ext(
                             if hydrated_pre_pos == Some(first_pos.0) {
                                 handled_via_ext = true;
                             } else {
-                                let ext_start_1 = first_pos.0.max(orig_start.0);
-                                let ext_query_start =
-                                    crate::types::Pos1(ext_start_1).to_zero_based();
-                                let mut ext_feed = crate::bam::query_region_iter(
-                                    Path::new(bam_path),
-                                    chr,
-                                    ext_query_start,
-                                    query_end,
-                                    config,
-                                )?;
-                                while ext_feed.next_into(&mut r_ext)? {
-                                    let Some(p) = r_ext.alignment_start else {
-                                        break;
-                                    };
-                                    if p.0 < first_pos.0 {
-                                        continue;
+                                let reuse_open = match (
+                                    ext_feed_opt.is_some(),
+                                    peeked_ext.as_ref().and_then(|pr| pr.alignment_start),
+                                ) {
+                                    (true, Some(cur_p)) => {
+                                        cur_p.0 <= first_pos.0 && first_pos.0 - cur_p.0 <= 16_384
                                     }
-                                    if p.0 > first_pos.0 {
-                                        break;
+                                    _ => false,
+                                };
+                                if !reuse_open {
+                                    let ext_start_1 = first_pos.0.max(orig_start.0);
+                                    let ext_query_start =
+                                        crate::types::Pos1(ext_start_1).to_zero_based();
+                                    let ext_query_end = crate::types::Pos0(
+                                        pileup_region.start.0.saturating_sub(1).max(ext_start_1),
+                                    );
+                                    ext_feed_opt = Some(crate::bam::query_region_iter(
+                                        Path::new(bam_path),
+                                        chr,
+                                        ext_query_start,
+                                        ext_query_end,
+                                        config,
+                                    )?);
+                                    peeked_ext = None;
+                                }
+                                let mut stop_at_gt = false;
+                                if let Some(pr) = peeked_ext.take() {
+                                    match pr.alignment_start {
+                                        Some(p) if p.0 < first_pos.0 => {}
+                                        Some(p) if p.0 == first_pos.0 => {
+                                            handle_record(
+                                                &pr,
+                                                &mut preprocessor,
+                                                &mut parser,
+                                                &mut any_passed,
+                                            )?;
+                                        }
+                                        Some(_) => {
+                                            peeked_ext = Some(pr);
+                                            stop_at_gt = true;
+                                        }
+                                        None => {
+                                            ext_feed_opt = None;
+                                            stop_at_gt = true;
+                                        }
                                     }
-                                    handle_record(
-                                        &r_ext,
-                                        &mut preprocessor,
-                                        &mut parser,
-                                        &mut any_passed,
-                                    )?;
+                                }
+                                if !stop_at_gt {
+                                    if let Some(ext_feed) = ext_feed_opt.as_mut() {
+                                        let mut hit_eof = true;
+                                        while ext_feed.next_into(&mut r_ext)? {
+                                            let Some(p) = r_ext.alignment_start else {
+                                                break;
+                                            };
+                                            if p.0 < first_pos.0 {
+                                                continue;
+                                            }
+                                            if p.0 > first_pos.0 {
+                                                peeked_ext = Some(std::mem::replace(
+                                                    &mut r_ext,
+                                                    crate::bam::SamRecord::new(),
+                                                ));
+                                                hit_eof = false;
+                                                break;
+                                            }
+                                            handle_record(
+                                                &r_ext,
+                                                &mut preprocessor,
+                                                &mut parser,
+                                                &mut any_passed,
+                                            )?;
+                                        }
+                                        if hit_eof {
+                                            ext_feed_opt = None;
+                                        }
+                                    }
                                 }
                                 hydrated_pre_pos = Some(first_pos.0);
                                 handled_via_ext = true;

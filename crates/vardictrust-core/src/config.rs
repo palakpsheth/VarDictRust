@@ -870,6 +870,8 @@ pub struct Config {
     pub read_pos: f64,
     /// Max mismatches (default: 8).
     pub max_mismatches: u32,
+    /// True when `-m` / `--max-mismatches` was explicitly passed on the CLI (`false` in `Config::default()`).
+    pub max_mismatches_explicit: bool,
     /// Minimum match+insertion read length; reads shorter are ignored (Java -M, default: 0).
     pub minmatch: u32,
     /// Low frequency threshold for somatic STATUS determination (default: 0.05, -V flag).
@@ -1054,6 +1056,7 @@ impl Default for Config {
             map_qual: None,
             read_pos: 5.0,
             max_mismatches: 8,
+            max_mismatches_explicit: false,
             minmatch: 0,
             lofreq: 0.05,
             no_sv: false,
@@ -1309,14 +1312,16 @@ impl Config {
     }
 
     /// Effective substitution-mismatch ceiling (`NM - (I + D)`) for `ref_span_bp`.
-    /// On `--preset ont` (when `self.max_mismatches >= 500`) and `--preset hifi` (when
-    /// `self.max_mismatches >= 100`), scales proportionally with ultra-long aligned span
-    /// (`10%` on ONT-UL above `5 kbp`, `2%` on HiFi above `5 kbp`) while honoring explicit
-    /// stricter `-m` overrides and preserving `self.max_mismatches` verbatim everywhere else.
+    /// Returns `self.max_mismatches` verbatim whenever `-m` was explicitly supplied on the CLI
+    /// (`self.max_mismatches_explicit`); otherwise scales default preset ceilings (`200` on
+    /// `--preset hifi`, `500` on `--preset ont`) proportionally with ultra-long aligned span.
     #[inline]
     pub const fn effective_max_mismatches(&self, ref_span_bp: u32) -> u32 {
+        if self.max_mismatches_explicit {
+            return self.max_mismatches;
+        }
         match self.preset {
-            Some(WorkflowPreset::Ont) if self.max_mismatches >= 500 => {
+            Some(WorkflowPreset::Ont) if self.max_mismatches == 500 => {
                 let scaled = ref_span_bp / 10;
                 if scaled > self.max_mismatches {
                     scaled
@@ -1324,7 +1329,7 @@ impl Config {
                     self.max_mismatches
                 }
             }
-            Some(WorkflowPreset::Hifi) if self.max_mismatches >= 100 => {
+            Some(WorkflowPreset::Hifi) if self.max_mismatches == 200 => {
                 let scaled = ref_span_bp / 50;
                 if scaled > self.max_mismatches {
                     scaled
