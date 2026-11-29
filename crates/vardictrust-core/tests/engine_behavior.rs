@@ -13333,7 +13333,7 @@ mod vcf_all_alleles_and_compat_off {
             );
             assert!(
                 target_holds(&var_off, &vcf_off),
-                "{sw_label}: Law 3 COMPAT_OFF must preserve target invariant with all 41 switches active, got:\nVAR:\n{var_off}\nVCF:\n{vcf_off}"
+                "{sw_label}: Law 3 COMPAT_OFF must preserve target invariant with all {COMPAT_SWITCH_COUNT} switches active, got:\nVAR:\n{var_off}\nVCF:\n{vcf_off}"
             );
 
             // Law 4 (`without_switch(i)` / `loo_i`):
@@ -13341,8 +13341,8 @@ mod vcf_all_alleles_and_compat_off {
             //   are intentionally subsumed by later-wave superset switches when those supersets stay active:
             //   verify `only_switch(13)` stopped at `DP=10 < RD+VD=12` (distinct from `24`!), `loo_i` runs
             //   cleanly with universal invariants intact, AND disabling the exact superset pair while keeping
-            //   the other 35/36 switches active reverts the target behavior!
-            // - All other 36 switches must revert strictly under `without_switch(i)` alone!
+            //   the other `COMPAT_SWITCH_COUNT - 3` / `COMPAT_SWITCH_COUNT - 2` switches active reverts the target behavior!
+            // - All other switches must revert strictly under `without_switch(i)` alone!
             if i == 1 {
                 assert!(
                     target_holds(&var_loo, &vcf_loo),
@@ -13357,7 +13357,8 @@ mod vcf_all_alleles_and_compat_off {
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
                     vcf_cl.contains("##VarDictRustCompat=off\n") && !target_holds(&var_cl, &vcf_cl),
-                    "{sw_label}: disabling superset closure {{1, 19, 26}} must revert to <dup-20> with 35 switches active"
+                    "{sw_label}: disabling superset closure {{1, 19, 26}} must revert to <dup-20> with {} switches active",
+                    COMPAT_SWITCH_COUNT - 3
                 );
             } else if i == 13 {
                 assert!(
@@ -13377,10 +13378,11 @@ mod vcf_all_alleles_and_compat_off {
                 let (var_cl, vcf_cl) = run_pair(closure_loo);
                 assert!(
                     vcf_cl.contains("##VarDictRustCompat=off\n") && !target_holds(&var_cl, &vcf_cl),
-                    "{sw_label}: disabling superset closure {{13, 24}} must revert to DP=6 < VD=10 with 36 switches active"
+                    "{sw_label}: disabling superset closure {{13, 24}} must revert to DP=6 < VD=10 with {} switches active",
+                    COMPAT_SWITCH_COUNT - 2
                 );
             } else if i == 29 {
-                // Verify pure `without_switch(29)` (`37` switches active, ONLY Switch 29 disabled!) strictly
+                // Verify pure `without_switch(29)` (`COMPAT_SWITCH_COUNT - 1` switches active, ONLY Switch 29 disabled!) strictly
                 // reverts `Number=R` on paired `-p` `ALT=.` (`AD="0"` -> `AD="0,0"`), AND disabling `{25, 29}`
                 // reverts single-sample IUPAC `ALT=.` (`AD` back to `"4,6"`):
                 let mut paired_p_off = Config {
@@ -13413,7 +13415,8 @@ mod vcf_all_alleles_and_compat_off {
                                 && c[4] == "."
                                 && c[9].split(':').nth(5) == Some("0,0")
                         }),
-                    "{sw_label}: Law 4 without_switch(29) alone (37 switches active) must revert paired -p ALT=. AD to 0,0, got:\n{vcf_ploo}"
+                    "{sw_label}: Law 4 without_switch(29) alone ({} switches active) must revert paired -p ALT=. AD to 0,0, got:\n{vcf_ploo}",
+                    COMPAT_SWITCH_COUNT - 1
                 );
                 let closure_loo =
                     CompatProfile::from_mask(full_mask & !((1u64 << 25) | (1u64 << 29)));
@@ -13425,19 +13428,20 @@ mod vcf_all_alleles_and_compat_off {
             } else {
                 assert!(
                     !target_holds(&var_loo, &vcf_loo),
-                    "{sw_label}: Law 4 without_switch({i}) must revert target behavior while 40 other switches stay active, got:\nVAR:\n{var_loo}\nVCF:\n{vcf_loo}"
+                    "{sw_label}: Law 4 without_switch({i}) must revert target behavior while {} other switches stay active, got:\nVAR:\n{var_loo}\nVCF:\n{vcf_loo}",
+                    COMPAT_SWITCH_COUNT - 1
                 );
             }
         }
 
         assert!(
             exercised.iter().all(|&b| b),
-            "every switch 0..41 must be exercised with zero skips: {exercised:?}"
+            "every switch 0..{COMPAT_SWITCH_COUNT} must be exercised with zero skips: {exercised:?}"
         );
         let elapsed = t0.elapsed();
         assert!(
             elapsed < Duration::from_secs(120),
-            "41-switch 4-law matrix hung (> 120s): {elapsed:?}"
+            "{COMPAT_SWITCH_COUNT}-switch 4-law matrix hung (> 120s): {elapsed:?}"
         );
     }
 
@@ -14997,7 +15001,7 @@ mod vcf_all_alleles_and_compat_off {
     ///      `'N'` at local `198`, `PF1:54800` trailing `'N'` at local `487`, plus 4 reads with
     ///      `NM in {10, 11}` due to `8..9` aligned consensus `'N'`s) and 6 matched normal reads.
     ///   2) `low_vaf_f1r2_canonicalized_locus_7669304` (`GRCh38` `chr17:7669244-7669844`, local `61`
-    ///      == `chr17:7669304 A>T`): 20 verbatim `/A` `FLAG=99` (`F1R2`-canonicalized) duplex reads
+    ///      == `chr17:7669304 A>T`): 20 verbatim `FLAG=99` (`F1R2`-canonicalized) duplex reads
     ///      with `aD >= 1 && bD >= 1`.
     #[test]
     fn v120_switch42_srr6109255_nm_neutralization_terminal_n_and_duplex_orientation_rescue() {
@@ -15154,7 +15158,7 @@ mod vcf_all_alleles_and_compat_off {
             "Switch 42 Tiled (tile_size=128) must equal Untiled byte-for-byte"
         );
 
-        // Part 2: SRR6109255 chr17:7669304 A>T (`local 61`) — DuplexBalanced rescues canonicalized /A F1R2 reads from OrientationBias!
+        // Part 2: SRR6109255 chr17:7669304 A>T (`local 61`) — DuplexBalanced rescues canonicalized F1R2 duplex reads from OrientationBias!
         let l7669_ref = loci.refs.get("tp53_7669304").expect("tp53_7669304 ref");
         let l7669_sams: Vec<&str> = loci
             .sam_groups
@@ -15393,8 +15397,10 @@ mod vcf_all_alleles_and_compat_off {
         cfg_hifi_tiled.tile_size = Some(4_096);
         let vcf_hifi_tiled = run_core_vcf(&cfg_hifi_tiled).expect("HiFi tiled");
         assert!(
-            !extract_variants(&vcf_hifi_untiled).is_empty(),
-            "HG002 HiFi must call real germline variants"
+            extract_variants(&vcf_hifi_untiled)
+                .iter()
+                .any(|r| r.split('\t').nth(6) == Some("PASS")),
+            "HG002 HiFi must emit FILTER=PASS real germline calls, got:\n{vcf_hifi_untiled}"
         );
         assert_eq!(
             vcf_hifi_tiled, vcf_hifi_untiled,
@@ -15502,8 +15508,9 @@ mod vcf_all_alleles_and_compat_off {
         assert!(
             extract_variants(&vcf_ont8_untiled)
                 .iter()
-                .any(|r| r.starts_with("chr20\t23667\t.\tA\tT\t")),
-            "--preset ont must bypass short-read (10..=99)S..>=10S filter and call somatic truth chr20:10302797 A>T (local 23667), got:\n{vcf_ont8_untiled}"
+                .any(|r| r.starts_with("chr20\t23667\t.\tA\tT\t")
+                    && r.split('\t').nth(6) == Some("PASS")),
+            "--preset ont must bypass short-read (10..=99)S..>=10S filter and emit FILTER=PASS on somatic truth chr20:10302797 A>T (local 23667), got:\n{vcf_ont8_untiled}"
         );
         assert_eq!(
             vcf_ont8_tiled, vcf_ont8_untiled,
@@ -15615,14 +15622,22 @@ mod vcf_all_alleles_and_compat_off {
             ul_untiled.region = Some("chr20:10000-90000".to_string());
             let mut ul_tiled = ul_untiled.clone();
             ul_tiled.tile_size = Some(32_768);
+            let ul_vcf_untiled = run_core_vcf(&ul_untiled).expect("ONT-UL untiled VCF");
+            let ul_vcf_tiled = run_core_vcf(&ul_tiled).expect("ONT-UL tiled VCF");
+            assert!(
+                extract_variants(&ul_vcf_untiled)
+                    .iter()
+                    .any(|r| r.split('\t').nth(6) == Some("PASS")),
+                "100+ kbp ONT-UL calls must emit FILTER=PASS without false static NM150 rejection, got:\n{ul_vcf_untiled}"
+            );
             assert_eq!(
-                run_core_vcf(&ul_tiled).expect("ONT-UL tiled VCF"),
-                run_core_vcf(&ul_untiled).expect("ONT-UL untiled VCF"),
+                ul_vcf_tiled, ul_vcf_untiled,
                 "ONT-UL Tiled (tile_size=32768, dedup={dedup_flag}) must equal Untiled byte-for-byte"
             );
         }
 
-        // 4. `realign::find_bp` scaling when `indel_size > 500` on real GRCh38 chr20 bases:
+        // 4. `realign::find_bp` preserves exact v1.8.3 `<= 400 bp` cap even when `indel_size > 500`
+        //    under `--compat=vardictjava` / short-read `--compat=off`:
         let mut ref_bp = Reference::new();
         get_reference(
             &Region {
@@ -15638,7 +15653,6 @@ mod vcf_all_alleles_and_compat_off {
             &mut ref_bp,
         )
         .expect("load chr20 for find_bp");
-        // Take a 60-bp real GRCh38 chr20 segment at local 2_201..=2_260 (`1,200 bp` downstream of pos 1_000):
         let target_60 = &ul_ref.seq[2_200..2_260];
         assert_eq!(
             find_bp(target_60, 1_000, &ref_bp, 1, "chr20", 50, contig_len_u32),
@@ -15647,8 +15661,8 @@ mod vcf_all_alleles_and_compat_off {
         );
         assert_eq!(
             find_bp(target_60, 1_000, &ref_bp, 1, "chr20", 2_000, contig_len_u32),
-            2_201,
-            "long-read indel_size=2000 must locate exact 1,200-bp deletion breakpoint at 2201"
+            0,
+            "public find_bp(..., indel_size=2000) must preserve exact v1.8.3 search_cap=400 and return 0"
         );
     }
 

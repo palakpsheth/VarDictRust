@@ -2,7 +2,11 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use flate2::read::GzDecoder;
 use libfuzzer_sys::fuzz_target;
 use noodles::csi::binning_index::index::reference_sequence::{bin::Chunk, index::LinearIndex};
 use noodles::csi::binning_index::Indexer;
@@ -23,7 +27,7 @@ use vardictrust_core::config::{
 };
 use vardictrust_core::postprocess::simple::simple_post_process;
 use vardictrust_core::realign::{adj_snv, adjust_mnp, realign_indels};
-use vardictrust_core::reference::{LoadedRegion, Reference};
+use vardictrust_core::reference::{get_reference, LoadedRegion, Reference};
 use vardictrust_core::regions::Region;
 use vardictrust_core::run_with_writer;
 use vardictrust_core::sv::find_all_sv_paths;
@@ -40,6 +44,66 @@ impl Drop for CacheClearGuard {
     fn drop(&mut self) {
         clear_bam_caches();
     }
+}
+
+/// Cached `80,000 bp` (`>= 70 kbp`) indexed real-reference FASTA built once per fuzzer process
+/// by concatenating real `REF` windows from `fixtures/v120/v120_real_loci.tsv.gz` (`AGENTS.md §0c`).
+const LONG_READ_FUZZ_REF_BP: usize = 80_000;
+
+struct CachedLongReadRef {
+    _dir: tempfile::TempDir,
+    fa_path: PathBuf,
+    bases: Vec<u8>,
+}
+
+static LONG_READ_FASTA_CACHE: OnceLock<Option<CachedLongReadRef>> = OnceLock::new();
+
+fn cached_long_read_fasta() -> Option<(&'static Path, &'static [u8])> {
+    let entry = LONG_READ_FASTA_CACHE
+        .get_or_init(|| {
+            let gz_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../fixtures/v120/v120_real_loci.tsv.gz");
+            let file = File::open(gz_path).ok()?;
+            let reader = BufReader::new(GzDecoder::new(file));
+            let mut concat = Vec::with_capacity(LONG_READ_FUZZ_REF_BP + 4096);
+            for line in reader.lines() {
+                let line = line.ok()?;
+                if let Some(rest) = line.strip_prefix("REF\t") {
+                    let seq_col = rest.split('\t').nth(4)?;
+                    concat.extend_from_slice(seq_col.as_bytes());
+                    if concat.len() >= LONG_READ_FUZZ_REF_BP {
+                        break;
+                    }
+                }
+            }
+            if concat.len() < LONG_READ_FUZZ_REF_BP {
+                return None;
+            }
+            concat.truncate(LONG_READ_FUZZ_REF_BP);
+            for b in &mut concat {
+                b.make_ascii_uppercase();
+            }
+            let dir = create_fuzz_tempdir()?;
+            let fa_path = dir.path().join("v120_long_ref.fa");
+            let fai_path = dir.path().join("v120_long_ref.fa.fai");
+            let mut fa_bytes = Vec::with_capacity(LONG_READ_FUZZ_REF_BP + 8);
+            fa_bytes.extend_from_slice(b">chr1\n");
+            fa_bytes.extend_from_slice(&concat);
+            fa_bytes.push(b'\n');
+            let fai_txt = format!(
+                "chr1\t{LONG_READ_FUZZ_REF_BP}\t6\t{LONG_READ_FUZZ_REF_BP}\t{}\n",
+                LONG_READ_FUZZ_REF_BP + 1
+            );
+            fs::write(&fa_path, &fa_bytes).ok()?;
+            fs::write(&fai_path, fai_txt.as_bytes()).ok()?;
+            Some(CachedLongReadRef {
+                _dir: dir,
+                fa_path,
+                bases: concat,
+            })
+        })
+        .as_ref()?;
+    Some((entry.fa_path.as_path(), entry.bases.as_slice()))
 }
 
 fn create_fuzz_tempdir() -> Option<tempfile::TempDir> {
@@ -220,6 +284,195 @@ fn write_indexed_bam_bufs(
     noodles::bam::bai::fs::write(&bai_path, &indexer.build(1)).ok()
 }
 
+fn write_unsorted_single_chunk_bam_bufs(
+    bam_path: &std::path::Path,
+    chr_len: usize,
+    raw_recs: &[(usize, RecordBuf)],
+) -> Option<()> {
+    if raw_recs.is_empty() {
+        return None;
+    }
+    let nz_len = std::num::NonZeroUsize::new(chr_len)?;
+    let rs = HeaderMap::<RefSeqMap>::builder()
+        .set_length(nz_len)
+        .build()
+        .ok()?;
+    let header = Header::builder().add_reference_sequence("chr1", rs).build();
+    let bai_path = bam_path.with_extension("bam.bai");
+
+    let bgzf = noodles::bgzf::io::Writer::new(File::create(bam_path).ok()?);
+    let mut bam_writer = noodles::bam::io::Writer::from(bgzf);
+    bam_writer.write_alignment_header(&header).ok()?;
+    let mut indexer = Indexer::<LinearIndex>::new(14, 5)?;
+    let first_vp = bam_writer.get_ref().virtual_position();
+    let mut min_s = usize::MAX;
+    let mut max_e = 1usize;
+    for (_, rec) in raw_recs {
+        bam_writer.write_alignment_record(&header, rec).ok()?;
+        let s = rec.alignment_start()?.get();
+        let span = rec.cigar().alignment_span().max(1);
+        let e = s + span - 1;
+        min_s = min_s.min(s);
+        max_e = max_e.max(e);
+    }
+    let last_vp = bam_writer.get_ref().virtual_position();
+    indexer
+        .add_record(
+            Some((
+                0,
+                noodles::core::Position::new(min_s)?,
+                noodles::core::Position::new(max_e)?,
+                true,
+            )),
+            Chunk::new(first_vp, last_vp),
+        )
+        .ok()?;
+    bam_writer.try_finish().ok()?;
+    noodles::bam::bai::fs::write(&bai_path, &indexer.build(1)).ok()
+}
+
+fn exercise_long_read_overhang_and_ext_feed(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
+    let Some((cached_fa, cached_bases)) = cached_long_read_fasta() else {
+        return;
+    };
+    clear_bam_caches();
+    let Some(temp_dir) = create_fuzz_tempdir() else {
+        return;
+    };
+    let _guard = CacheClearGuard;
+    let dir = temp_dir.path();
+    let chr_len = cached_bases.len();
+
+    // Build real-reference long reads spanning across a 32,768-bp tile boundary and `>= 65,536-bp`
+    // overhang chunk, including `> 2,048S` soft-clips and pre-tile `-t` (`dedup`) halo reads
+    // (both sorted and unsorted `[P1, P2, P1]`).
+    let sclip_len = 2_060usize + (usize::from(payload[0]) % 256); // 2,060..=2,315 (> 2,048S!)
+    let p1 = 32_600usize + (usize::from(payload.get(1).copied().unwrap_or(0)) % 80);
+    let p2 = p1 + 8;
+    let aln_span = 36_000usize; // extends from ~32.6 kbp to ~68.6 kbp across two 32 kbp tiles + 64 KiB overhang!
+    if p2 + aln_span + sclip_len > chr_len {
+        return;
+    }
+
+    let mk_lr = |name: &str,
+                 start_1: usize,
+                 mate_off: usize,
+                 with_big_sclip: bool,
+                 alt_at_33000: bool|
+     -> Option<(usize, RecordBuf)> {
+        let mut seq = Vec::with_capacity(aln_span + if with_big_sclip { sclip_len } else { 0 });
+        seq.extend_from_slice(&cached_bases[start_1 - 1..start_1 - 1 + aln_span]);
+        let mut nm = 0i32;
+        if alt_at_33000 && 33_000 >= start_1 && 33_000 < start_1 + aln_span {
+            let rel = 33_000 - start_1;
+            seq[rel] = if seq[rel] == b'A' { b'G' } else { b'A' };
+            nm = 1;
+        }
+        let cigar: CigarBuf = if with_big_sclip {
+            seq.extend_from_slice(
+                &cached_bases[start_1 - 1 + aln_span..start_1 - 1 + aln_span + sclip_len],
+            );
+            [
+                CigarOp::new(CigarKind::Match, aln_span),
+                CigarOp::new(CigarKind::SoftClip, sclip_len),
+            ]
+            .into_iter()
+            .collect()
+        } else {
+            [CigarOp::new(CigarKind::Match, aln_span)]
+                .into_iter()
+                .collect()
+        };
+        let qlen = seq.len();
+        let pos = noodles::core::Position::try_from(start_1).ok()?;
+        let mate_pos = noodles::core::Position::try_from((start_1 + mate_off).min(chr_len)).ok()?;
+        let mq = MappingQuality::try_from(60u8).ok()?;
+        let data: DataBuf = [(Tag::EDIT_DISTANCE, BufValue::from(nm))]
+            .into_iter()
+            .collect();
+        let rec = RecordBuf::builder()
+            .set_name(name)
+            .set_flags(Flags::SEGMENTED | Flags::PROPERLY_SEGMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(pos)
+            .set_mapping_quality(mq)
+            .set_cigar(cigar)
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(mate_pos)
+            .set_template_length(300)
+            .set_sequence(seq.into())
+            .set_quality_scores(vec![30u8; qlen].into())
+            .set_data(data)
+            .build();
+        Some((start_1, rec))
+    };
+
+    let Some(r_wt_p1) = mk_lr("lr_wt_p1", p1, 100, false, false) else {
+        return;
+    };
+    let Some(r_alt_p2) = mk_lr("lr_alt_p2", p2, 140, true, true) else {
+        return;
+    };
+    let Some(r_alt_p1) = mk_lr("lr_alt_p1", p1, 180, true, true) else {
+        return;
+    };
+    let Some(r_alt2_p2) = mk_lr("lr_alt2_p2", p2, 220, false, true) else {
+        return;
+    };
+
+    let unsorted_mode = (ctrl_byte & 64) != 0;
+    let bam_path = dir.join("lr_fuzz.bam");
+    let wrote = if unsorted_mode {
+        write_unsorted_single_chunk_bam_bufs(
+            &bam_path,
+            chr_len,
+            &[r_wt_p1, r_alt_p2, r_alt_p1, r_alt2_p2],
+        )
+    } else {
+        write_indexed_bam_bufs(
+            &bam_path,
+            chr_len,
+            vec![r_wt_p1, r_alt_p1, r_alt_p2, r_alt2_p2],
+        )
+    };
+    if wrote.is_none() {
+        return;
+    }
+
+    let preset = if (ctrl_byte & 1) == 0 {
+        WorkflowPreset::Hifi
+    } else {
+        WorkflowPreset::Ont
+    };
+    let mut untiled_cfg = Config::from_preset(preset);
+    untiled_cfg.reference = cached_fa.to_string_lossy().into_owned();
+    untiled_cfg.bam = bam_path.to_string_lossy().into_owned();
+    untiled_cfg.sample = "LR_FUZZ".to_string();
+    untiled_cfg.sample_explicit = true;
+    untiled_cfg.region = Some("chr1:1000-66000:LR".to_string());
+    untiled_cfg.zero_based = false;
+    untiled_cfg.zero_based_defined = true;
+    untiled_cfg.threads = 1;
+    untiled_cfg.dedup = base_cfg.dedup || unsorted_mode;
+    untiled_cfg.realign = base_cfg.realign;
+    untiled_cfg.min_reads = 2;
+    untiled_cfg.vcf_min_vd = Some(vardictrust_core::config::VcfThreshold::new(2));
+    untiled_cfg.vcf_min_depth = Some(vardictrust_core::config::VcfThreshold::new(2));
+
+    let mut tiled_cfg = untiled_cfg.clone();
+    tiled_cfg.tile_size = Some(32_768);
+
+    let mut u_buf = Vec::new();
+    let mut t_buf = Vec::new();
+    run_with_writer(&untiled_cfg, &mut u_buf).expect("long-read untiled run_with_writer");
+    run_with_writer(&tiled_cfg, &mut t_buf).expect("long-read tiled run_with_writer");
+    assert_eq!(
+        String::from_utf8(t_buf).unwrap(),
+        String::from_utf8(u_buf).unwrap(),
+        "Long-read overhang + -t ext_feed Tiled (32768, unsorted={unsorted_mode}) != Untiled"
+    );
+}
+
 fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
     clear_bam_caches();
     let Some(temp_dir) = create_fuzz_tempdir() else {
@@ -228,12 +481,17 @@ fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
     let _guard = CacheClearGuard;
     let dir = temp_dir.path();
 
-    // Build a 320-bp single-line FASTA + .fai so `tile_size = Some(64)` splits `chr1:16-272` into 4 tiles.
+    // Build a 320-bp single-line FASTA + .fai sliced from real `fixtures/v120/v120_real_loci.tsv.gz`
+    // reference bases so `tile_size = Some(64)` splits `chr1:16-272` into 4 tiles (`AGENTS.md §0c`).
     let ref_len = 320usize;
     let bases = [b'A', b'C', b'G', b'T'];
-    let ref_seq: Vec<u8> = (0..ref_len)
-        .map(|i| bases[(usize::from(payload[i % payload.len()]) + i * 3) % 4])
-        .collect();
+    let Some((_, real_bases)) = cached_long_read_fasta() else {
+        return;
+    };
+    let slice_off = usize::from(payload[0])
+        .saturating_mul(197)
+        .min(real_bases.len().saturating_sub(ref_len));
+    let ref_seq: Vec<u8> = real_bases[slice_off..slice_off + ref_len].to_vec();
     let fa_path = dir.join("ref.fa");
     let fai_path = dir.join("ref.fa.fai");
     let mut fa_bytes = Vec::with_capacity(ref_len + 8);
@@ -690,21 +948,6 @@ fuzz_target!(|data: &[u8]| {
             config.adaptor.push("AGATCGGAAGAGC".to_string());
         }
     }
-    let ref_seq: Vec<u8> = (0..eff_len)
-        .map(|i| bases[usize::from(payload[i % payload.len()]) % bases.len()])
-        .collect();
-
-    let mut reference = Reference::new();
-    reference.loaded_regions.push(LoadedRegion {
-        chr: "chr1".to_string(),
-        sequence_start: base_start,
-        sequence_end: base_end,
-    });
-    reference.region_sequences.push(ref_seq.clone());
-    reference
-        .seed
-        .index_sequence(&ref_seq, base_start, base_end, base_end);
-
     let sub_off = usize::from(data[8]) % eff_len;
     let reg_start = base_start.saturating_add(sub_off as u32).min(base_end);
     let reg_end = base_end.max(reg_start);
@@ -716,8 +959,39 @@ fuzz_target!(|data: &[u8]| {
         amplicon: None,
     };
 
+    let mut reference = Reference::new();
+    let mut parser_chr_len = base_end;
     let mut chr_lengths = HashMap::new();
-    chr_lengths.insert("chr1".to_string(), base_end as usize);
+    if config.is_long_read_preset() && !high_coord_mode {
+        if let Some((cached_fa, cached_bases)) = cached_long_read_fasta() {
+            config.reference = cached_fa.to_string_lossy().into_owned();
+            parser_chr_len = cached_bases.len() as u32;
+            chr_lengths.insert("chr1".to_string(), cached_bases.len());
+            let _ = get_reference(&region, 500, &chr_lengths, &config, &mut reference);
+        }
+    }
+    if reference.loaded_regions.is_empty() {
+        let ref_seq: Vec<u8> = (0..eff_len)
+            .map(|i| bases[usize::from(payload[i % payload.len()]) % bases.len()])
+            .collect();
+        reference.loaded_regions.push(LoadedRegion {
+            chr: "chr1".to_string(),
+            sequence_start: base_start,
+            sequence_end: base_end,
+        });
+        reference.region_sequences.push(ref_seq.clone());
+        reference
+            .seed
+            .index_sequence(&ref_seq, base_start, base_end, base_end);
+        chr_lengths.insert("chr1".to_string(), base_end as usize);
+    }
+    let ref_seq: Vec<u8> = (0..eff_len)
+        .map(|i| {
+            reference
+                .get_base("chr1", base_start.saturating_add(i as u32))
+                .unwrap_or(bases[usize::from(payload[i % payload.len()]) % bases.len()])
+        })
+        .collect();
 
     let cigar_kinds = [
         CigarKind::Match,
@@ -734,7 +1008,7 @@ fuzz_target!(|data: &[u8]| {
     let mut pre = vardictrust_core::bam::RecordPreprocessor::new();
     let mut parser =
         CigarParser::new_mut(&mut reference, &region, &config, false, 0, 0, seed_max_rl);
-    parser.set_chr_len(base_end);
+    parser.set_chr_len(parser_chr_len);
     let mut raw_records: Vec<SamRecord> = Vec::with_capacity(10);
     for (rec_idx, chunk) in payload.chunks(24).take(8).enumerate() {
         if chunk.len() < 6 {
@@ -936,6 +1210,42 @@ fuzz_target!(|data: &[u8]| {
         });
     }
 
+    // When long-read preset is wired to the cached >=70 kbp real FASTA, inject an overhang read
+    // with a `> 2,048S` soft-clip spanning across a `65,536-bp` quantum boundary so
+    // `ensure_overhang_reference_loaded`, multi-chunk `contiguous_or_stitched_slice_cached`,
+    // and `MAX_LONG_READ_SCLIP_BASES == 2,048` are exercised in-process on every long-read input.
+    if config.is_long_read_preset() && !high_coord_mode && !config.reference.is_empty() {
+        if let Some((_, cached_bases)) = cached_long_read_fasta() {
+            let lr_start = reg_start.clamp(1, 3_500) as usize;
+            let lr_m = 66_000usize.min(cached_bases.len().saturating_sub(lr_start + 2_300));
+            let lr_sc = 2_100usize + (usize::from(payload[0]) % 150);
+            if lr_m >= 1_024 && lr_start - 1 + lr_m + lr_sc <= cached_bases.len() {
+                let mut lr_seq = Vec::with_capacity(lr_m + lr_sc);
+                lr_seq.extend_from_slice(&cached_bases[lr_start - 1..lr_start - 1 + lr_m]);
+                lr_seq.extend_from_slice(
+                    &cached_bases[lr_start - 1 + lr_m..lr_start - 1 + lr_m + lr_sc],
+                );
+                let lr_qlen = lr_seq.len();
+                raw_records.push(SamRecord {
+                    name: b"lr_overhang_sclip".to_vec(),
+                    flags: 0,
+                    reference_name: Some("chr1".to_string()),
+                    alignment_start: Some(Pos1(lr_start as u32)),
+                    alignment_end: Some(Pos1((lr_start + lr_m - 1) as u32)),
+                    mapping_quality: Some(60),
+                    cigar: vec![
+                        (lr_m as u32, CigarKind::Match),
+                        (lr_sc as u32, CigarKind::SoftClip),
+                    ],
+                    sequence: lr_seq,
+                    quality_scores: vec![b'I'; lr_qlen],
+                    nm: Some(0),
+                    ..SamRecord::default()
+                });
+            }
+        }
+    }
+
     raw_records.sort_by_key(|r| r.alignment_start.map_or(0, |p| p.0));
     for rec in &raw_records {
         if pre.preprocess_record(rec, &config) {
@@ -947,13 +1257,27 @@ fuzz_target!(|data: &[u8]| {
     // run `adjust_mnp` -> `realign_indels` -> `find_all_sv_paths` -> `adj_snv`, then finalize
     // `-u` mate-overlap strand rebalancing ONCE after all `sub_dir` subtractions finish.
     let mut var_data = parser.into_variation_data_unrebalanced();
+    if config.is_long_read_preset() {
+        for sc in var_data
+            .soft_clips_3_end
+            .values()
+            .chain(var_data.soft_clips_5_end.values())
+        {
+            assert!(
+                sc.nt.len() <= 2_048 && sc.seq.len() <= 2_048,
+                "long-read Sclip exceeded MAX_LONG_READ_SCLIP_BASES (2048): nt={}, seq={}",
+                sc.nt.len(),
+                sc.seq.len()
+            );
+        }
+    }
     if small_max_rl_mode {
         var_data.max_read_length = seed_max_rl; // force 0..=20 into realign_indels & find_all_sv_paths
     }
     adjust_mnp(
         &mut reference,
         "chr1",
-        base_end,
+        parser_chr_len,
         &region,
         &config,
         &mut var_data,
@@ -963,7 +1287,7 @@ fuzz_target!(|data: &[u8]| {
             None,
             &mut reference,
             "chr1",
-            base_end,
+            parser_chr_len,
             &region,
             &config,
             &mut var_data,
@@ -974,7 +1298,7 @@ fuzz_target!(|data: &[u8]| {
         &[],
         &mut reference,
         "chr1",
-        base_end,
+        parser_chr_len,
         &region,
         &config,
         &chr_lengths,
@@ -1051,5 +1375,12 @@ fuzz_target!(|data: &[u8]| {
         && !config.splice
     {
         exercise_tiled_vs_untiled(&config, payload, extra_param);
+    }
+    if (payload.last().copied().unwrap_or(0) & 0x0f) == 1
+        && !high_coord_mode
+        && !config.splice
+        && (config.is_long_read_preset() || config.dedup)
+    {
+        exercise_long_read_overhang_and_ext_feed(&config, payload, extra_param);
     }
 });

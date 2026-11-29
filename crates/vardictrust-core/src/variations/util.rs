@@ -285,7 +285,10 @@ pub fn dec_orientation(var: &mut Variation, orient: crate::variations::ReadOrien
 
 /// Add a read's contribution and [`crate::variations::ReadOrientation`] to `var`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ports VariationUtils.addCnt scalar parameters plus ReadOrientation without heap allocation"
+)]
 pub fn add_cnt(
     var: &mut Variation,
     is_reverse: bool,
@@ -302,7 +305,10 @@ pub fn add_cnt(
 
 /// Subtract a read's contribution and [`crate::variations::ReadOrientation`] from `var`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ports VariationUtils.subCnt scalar parameters plus ReadOrientation without heap allocation"
+)]
 pub fn sub_cnt(
     var: &mut Variation,
     is_reverse: bool,

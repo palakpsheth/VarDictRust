@@ -73,7 +73,7 @@ pub mod util;
 
 /// Read-pair or duplex-consensus strand orientation for `--orientation-bias` (`F1R2`/`F2R1`) accounting.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReadOrientation {
     #[default]
     Unpaired = 0,

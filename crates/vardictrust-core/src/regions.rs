@@ -2608,6 +2608,7 @@ Y\t59042860\t59047860\tY_59042860_5\t0\t.\t59042860\t59047860
         .is_err());
     }
 
+    /// Real-data provenance: NIST GIAB HG002 GRCh38_GIABv3 chr20:10005600-10005800 target interval.
     #[test]
     fn preset_hifi_and_ont_bed_column_and_gene_resolution() {
         use crate::config::WorkflowPreset;

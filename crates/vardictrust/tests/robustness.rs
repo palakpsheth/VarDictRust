@@ -10441,7 +10441,9 @@ fn workflow_presets_cli_end_to_end() {
         }
     }
 
-    // 4. Positive long-read presets (`--preset hifi` & `--preset ont`) on verbatim GIAB HG002 HiFi & HG008-T ONT reads
+    // 4. Positive long-read presets (`--preset hifi` & `--preset ont`) on 200-bp regional sub-slice
+    //    projections of real GIAB HG002 PacBio HiFi CCS (`chr20:10005601-10005800` -> local `1-200`)
+    //    and GIAB HG008-T ONT R10.4.1 Dorado (`chr20:10302701-10302900` -> local `1-200`) alignments:
     let hifi_fa = dir.path().join("hg002_hifi.fa");
     let hifi_ref = "AGAATTCCGTGTTCTTCCTTCTTCCCAACTTGGCACCATAATACGCACGCTCCTCCTCCCCACCAAATTCATGCCTTTTATCAATCTCATTGGCATAATTACAAGGAGAAAATTTCATTTTAATTGTATTCATTTTATTTTAGAAAGGAGACTGAAACTCTGGAGGATTTATAAAAAATATTTACAAAGCTATGAAGTAT";
     write_local_fasta(&hifi_fa, "chr20", hifi_ref);
@@ -10495,12 +10497,30 @@ fn workflow_presets_cli_end_to_end() {
     let hifi_hdr_vcf = String::from_utf8_lossy(&out_hifi_hdr.stdout);
     assert!(hifi_hdr_vcf
         .contains("##source=VarDict_v1.8.2\n##VarDictRustCompat=off\n##VarDictRustPreset=hifi\n"));
-    for tag in ["f0.1", "d6", "v3", "q20", "Q20", "NM50"] {
+    for tag in ["f0.1", "d6", "v3", "q20", "Q20"] {
         assert!(
             hifi_hdr_vcf.contains(&format!("##FILTER=<ID={tag},")),
             "missing {tag} in --preset hifi VCF:\n{hifi_hdr_vcf}"
         );
     }
+    assert!(
+        !hifi_hdr_vcf.contains("##FILTER=<ID=NM"),
+        "--preset hifi must keep vcf_max_nm == None unless --vcf-max-nm is passed:\n{hifi_hdr_vcf}"
+    );
+    let out_hifi_explicit_nm = base_cmd()
+        .arg("-G")
+        .arg(&hifi_fa)
+        .arg("-b")
+        .arg(&hifi_bam)
+        .args(["--preset", "hifi", "--vcf-max-nm", "40", "--threads=1"])
+        .arg(&lr_bed)
+        .output()
+        .unwrap();
+    assert!(out_hifi_explicit_nm.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_hifi_explicit_nm.stdout).contains("##FILTER=<ID=NM40,"),
+        "explicit --vcf-max-nm 40 must re-enable ##FILTER=<ID=NM40, on --preset hifi"
+    );
 
     let out_hifi_call = base_cmd()
         .arg("-G")
@@ -10528,6 +10548,7 @@ fn workflow_presets_cli_end_to_end() {
         "expected PASS at chr20:95 A>G on GIAB HG002 HiFi CCS reads:\n{hifi_call_vcf}"
     );
 
+    // 200-bp regional sub-slice projection of real GIAB HG008-T ONT R10.4.1 Dorado reads (`chr20:10302701-10302900` -> local `1-200`):
     let ont_fa = dir.path().join("hg008_ont.fa");
     let ont_ref = "TAAAGTCCTACAGCATATAAGTAGGGTGATCATAGGGGCATTCTCCAAATACCAGGAAGACATCTACAAGGAGATTCCAGACTTTTTTTTTTTTTTAAAAGAAGCTAATTCTTTTATATAATAAAGGGGCAGTACTTTCTGTGTCAAATATTGCATGGGGTGGAATTTTCATATGCTTCAGAAGTAAGTTAGGTGGAAAT";
     write_local_fasta(&ont_fa, "chr20", ont_ref);
@@ -10579,12 +10600,16 @@ fn workflow_presets_cli_end_to_end() {
     let ont_hdr_vcf = String::from_utf8_lossy(&out_ont_hdr.stdout);
     assert!(ont_hdr_vcf
         .contains("##source=VarDict_v1.8.2\n##VarDictRustCompat=off\n##VarDictRustPreset=ont\n"));
-    for tag in ["f0.15", "d8", "v4", "q12", "Q15", "NM150", "MSI16"] {
+    for tag in ["f0.15", "d8", "v4", "q12", "Q15", "MSI16"] {
         assert!(
             ont_hdr_vcf.contains(&format!("##FILTER=<ID={tag},")),
             "missing {tag} in --preset ont VCF:\n{ont_hdr_vcf}"
         );
     }
+    assert!(
+        !ont_hdr_vcf.contains("##FILTER=<ID=NM"),
+        "--preset ont must keep vcf_max_nm == None unless --vcf-max-nm is passed:\n{ont_hdr_vcf}"
+    );
 
     let out_ont_call = base_cmd()
         .arg("-G")
@@ -10608,8 +10633,8 @@ fn workflow_presets_cli_end_to_end() {
     assert!(
         ont_call_vcf
             .lines()
-            .any(|l| !l.starts_with('#') && l.starts_with("chr20\t")),
-        "expected variant call on GIAB HG008-T ONT R10.4.1 Dorado reads:\n{ont_call_vcf}"
+            .any(|l| l.starts_with("chr20\t97\t.\tA\tT\t") && l.contains("\tPASS\t")),
+        "expected PASS at chr20:97 A>T on GIAB HG008-T ONT R10.4.1 Dorado sub-slice:\n{ont_call_vcf}"
     );
 
     // 5. Process-level rejection cases (non-zero exit, never panic code 101)

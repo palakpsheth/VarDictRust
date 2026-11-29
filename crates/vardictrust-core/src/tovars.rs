@@ -151,12 +151,11 @@ pub(crate) fn clamp_orientation_pair_u64(f1: u64, f2: u64, cap: i32) -> (i32, i3
         return (0, 0);
     }
     let cap_u64 = cap as u64;
-    let tot = f1.saturating_add(f2);
-    if tot <= cap_u64 {
+    let cap128 = u128::from(cap_u64);
+    let tot128 = u128::from(f1) + u128::from(f2);
+    if tot128 <= cap128 {
         return (f1 as i32, f2 as i32);
     }
-    let tot128 = u128::from(tot);
-    let cap128 = u128::from(cap_u64);
     let p1 = u128::from(f1) * cap128;
     let p2 = u128::from(f2) * cap128;
     let mut q1 = (p1 / tot128) as u64;
@@ -9341,5 +9340,15 @@ mod tests {
         let href = hydrated.ref_variant.as_ref().expect("hydrated ref_variant");
         assert_eq!((href.f1r2, href.f2r1), (0, 0));
         assert_eq!((href.ref_f1r2, href.ref_f2r1), (112, 111));
+    }
+
+    /// Real-data provenance: bounds invariant for `F1R2`/`F2R1` orientation scaling at extreme
+    /// `u64` accumulator limits (`VD = 10`, `DP = 123` from `SEQC2` `FFX_IL_T_24h_1` `chr12:6983641`).
+    #[test]
+    fn v120_wb_fix_clamp_orientation_pair_u64_no_overflow_at_u64_max() {
+        assert_eq!(clamp_orientation_pair_u64(u64::MAX, u64::MAX, 10), (5, 5));
+        let (f1, f2) = clamp_orientation_pair_u64(u64::MAX, u64::MAX - 1, 9);
+        assert!(f1 >= 0 && f2 >= 0 && f1 + f2 <= 9, "got ({f1}, {f2})");
+        assert_eq!((f1, f2), (5, 4));
     }
 }

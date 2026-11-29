@@ -2956,6 +2956,7 @@ fn ensure_split_tile_sv_pos_piled(
         var_data.max_read_length,
     );
     parser.split_parent_start = var_data.split_parent_start;
+    parser.split_parent_end = var_data.split_parent_end;
 
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
@@ -5481,6 +5482,7 @@ fn partial_pipeline_subinterval_into(
         var_data.max_read_length,
     );
     parser.split_parent_start = var_data.split_parent_start;
+    parser.split_parent_end = var_data.split_parent_end;
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
         feeds.push(crate::bam::query_region_iter(
@@ -5701,6 +5703,8 @@ fn partial_pipeline_paths(
             0,
             var_data.max_read_length,
         );
+        parser.split_parent_start = var_data.split_parent_start;
+        parser.split_parent_end = var_data.split_parent_end;
         parser.non_insertion_variants = std::mem::take(&mut var_data.non_insertion_variants);
         parser.insertion_variants = std::mem::take(&mut var_data.insertion_variants);
         parser.position_to_insertion_count =

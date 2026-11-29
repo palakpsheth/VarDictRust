@@ -732,10 +732,13 @@ fn format_ob_header_threshold(
     if val == 1.0 {
         return std::borrow::Cow::Borrowed("1");
     }
+    let dec = format!("{val:.10}");
+    let trimmed = dec.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "0" || trimmed == "-0" {
+        return std::borrow::Cow::Owned(format!("{val:e}"));
+    }
     let s = format!("{val}");
     if s.contains(['e', 'E']) {
-        let dec = format!("{val:.10}");
-        let trimmed = dec.trim_end_matches('0').trim_end_matches('.');
         std::borrow::Cow::Owned(trimmed.to_string())
     } else {
         std::borrow::Cow::Owned(s)
@@ -837,7 +840,6 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     let mut s_d = crate::types::StackBuf::<64>::new();
     let mut s_v = crate::types::StackBuf::<64>::new();
     let mut s_msi = crate::types::StackBuf::<64>::new();
-    let mut s_nm = crate::types::StackBuf::<64>::new();
     let mut s_c = crate::types::StackBuf::<64>::new();
 
     let qmean = header_float_label(config.vcf_qmean.as_ref(), "22.5", 22.5, &mut s_q);
@@ -847,13 +849,16 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     let total_depth = header_int_label(config.vcf_min_depth.as_ref(), "3", 3, &mut s_d);
     let var_depth = header_int_label(config.vcf_min_vd.as_ref(), "2", 2, &mut s_v);
     let opt_i = header_float_label(config.vcf_msi.as_ref(), "12", 12.0, &mut s_msi);
-    let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", 5.25, &mut s_nm);
     let opt_c = header_int_label(config.vcf_cluster_dist.as_ref(), "0", 0, &mut s_c);
 
     write_common_vcf_filter_prefix(w, qmean, map_qual_val, pmean_val, sn_val)?;
     write_common_vcf_depth_af_filters(w, config, total_depth, var_depth, false)?;
     writeln!(w, "##FILTER=<ID=MSI{},Description=\"Variant in MSI region with {} non-monomer MSI or 13 monomer MSI\">", opt_i, opt_i)?;
-    writeln!(w, "##FILTER=<ID=NM{},Description=\"Mean mismatches in reads >= {}, thus likely false positive\">", opt_m, opt_m)?;
+    if !config.is_long_read_preset() || config.vcf_max_nm.is_some() {
+        let mut s_nm = crate::types::StackBuf::<64>::new();
+        let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", 5.25, &mut s_nm);
+        writeln!(w, "##FILTER=<ID=NM{},Description=\"Mean mismatches in reads >= {}, thus likely false positive\">", opt_m, opt_m)?;
+    }
     writeln!(w, "##FILTER=<ID=InGap,Description=\"The variant is in the deletion gap, thus likely false positive\">")?;
     writeln!(
         w,
@@ -1139,7 +1144,7 @@ struct ValidThresholds<'a> {
     qmean: f64,
     mapq: f64,
     sn: f64,
-    max_nm: f64,
+    max_nm: Option<f64>,
     msi: f64,
     gt_freq: f64,
     opt_c: i32,
@@ -1176,10 +1181,11 @@ impl<'a> ValidThresholds<'a> {
                 .vcf_sn
                 .as_ref()
                 .map_or(1.5, |t| sanitize_nonneg_f64(t.value, 1.5)),
-            max_nm: config
-                .vcf_max_nm
-                .as_ref()
-                .map_or(5.25, |t| sanitize_nonneg_f64(t.value, 5.25)),
+            max_nm: match config.vcf_max_nm.as_ref() {
+                Some(t) => Some(sanitize_nonneg_f64(t.value, 5.25)),
+                None if config.is_long_read_preset() => None,
+                None => Some(5.25),
+            },
             msi: config
                 .vcf_msi
                 .as_ref()
@@ -1219,7 +1225,7 @@ fn has_non_fisher_valid_filter(
         || qmean < thr.qmean
         || (mapq < thr.mapq && af < 0.8)
         || sn < thr.sn
-        || nm > thr.max_nm
+        || thr.max_nm.is_some_and(|max_nm| nm > max_nm)
     {
         return true;
     }
@@ -1320,12 +1326,15 @@ fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
         return false;
     }
     let af_r = crate::types::round_half_even_compat(v.frequency, 4, exact);
-    if af_r >= ob.max_af {
+    if af_r.partial_cmp(&ob.max_af) != Some(std::cmp::Ordering::Less) {
         return false;
     }
     let sob_raw = (f1 - f2).unsigned_abs() as f64 / (alt_tot as f64);
     let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
-    if sob_r < ob.min_sob {
+    if matches!(
+        sob_r.partial_cmp(&ob.min_sob),
+        None | Some(std::cmp::Ordering::Less)
+    ) {
         return false;
     }
     let obp_raw = fisher_two_tailed_p(
@@ -1388,6 +1397,7 @@ fn collect_valid_filters_into<'a>(
     amp: Option<(i32, i32, i32, bool)>,
     sbf: f64,
     oddratio_str: &str,
+    precomputed_ob: Option<OrientationBiasMetrics>,
 ) -> (bool, bool) {
     let [s_f, s_p, s_q, s_mapq, s_sn, s_nm, s_msi, _s_pval] = &mut tag_scratch.slots;
     let [s_d, s_v, s_cluster] = &mut tag_scratch.int_slots;
@@ -1461,7 +1471,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if nm > thr.max_nm {
+    if thr.max_nm.is_some_and(|max_nm| nm > max_nm) {
         let tag = match config.vcf_max_nm.as_ref() {
             Some(t) => format_float_filter_tag(s_nm, "NM", t, 5.25),
             None => FilterTag::Text("NM5.25"),
@@ -1493,7 +1503,13 @@ fn collect_valid_filters_into<'a>(
         filters.push(FilterTag::Text("LongMSI"));
     }
 
-    if orientation_bias_fires(variant, config) {
+    let ob_fires = match precomputed_ob {
+        Some(ob) => ob.fires,
+        None => {
+            config.orientation_bias.is_some() && evaluate_orientation_bias(variant, config).fires
+        }
+    };
+    if ob_fires {
         filters.push(FilterTag::Text("OrientationBias"));
     }
 
@@ -1545,6 +1561,7 @@ pub fn filter_variant(
         amp,
         sbf,
         oddratio_str,
+        None,
     );
     filters.to_vec_strings()
 }
@@ -1622,6 +1639,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     oddratio_str: &str,
     // Amplicon columns 37-40 (GDAMP, TLAMP, NCAMP, AMPFLAG); None = simple mode.
     amp: Option<(i32, i32, i32, bool)>,
+    precomputed_ob: Option<OrientationBiasMetrics>,
     write_filter: F,
 ) -> (usize, usize) {
     buf.clear();
@@ -1901,7 +1919,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     }
 
     if config.orientation_bias.is_some() {
-        let ob = evaluate_orientation_bias(variant, config);
+        let ob = precomputed_ob.unwrap_or_else(|| evaluate_orientation_bias(variant, config));
         buf.push_str(";OBP=");
         push_stripped_compat(buf, ob.obp_r, 5, exact_tie);
         buf.push_str(";SOB=");
@@ -1991,6 +2009,7 @@ pub fn format_vcf_record_into(
         sbf,
         oddratio_str,
         amp,
+        None,
         |out| {
             if filters.is_empty() {
                 out.push_str("PASS");
@@ -2047,6 +2066,9 @@ fn format_filtered_vcf_record_into(
     // Amplicon columns 37-40 (GDAMP, TLAMP, NCAMP, AMPFLAG); None = simple mode.
     amp: Option<(i32, i32, i32, bool)>,
 ) {
+    let pre_ob = config
+        .orientation_bias
+        .map(|_| evaluate_orientation_bias(variant, config));
     let thr = ValidThresholds::from_config(config);
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
@@ -2060,6 +2082,7 @@ fn format_filtered_vcf_record_into(
         amp,
         sbf,
         oddratio_str,
+        pre_ob,
     );
     let _ = format_vcf_record_with_filter(
         buf,
@@ -2071,6 +2094,7 @@ fn format_filtered_vcf_record_into(
         sbf,
         oddratio_str,
         amp,
+        pre_ob,
         |out| filters.write_vcf_filter_field(out),
     );
 }
@@ -2093,6 +2117,9 @@ fn try_format_filtered_vcf_record_into(
     // Amplicon columns 37-40 (GDAMP, TLAMP, NCAMP, AMPFLAG); None = simple mode.
     amp: Option<(i32, i32, i32, bool)>,
 ) -> bool {
+    let pre_ob = config
+        .orientation_bias
+        .map(|_| evaluate_orientation_bias(variant, config));
     let thr = ValidThresholds::from_config(config);
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
@@ -2106,6 +2133,7 @@ fn try_format_filtered_vcf_record_into(
         amp,
         sbf,
         oddratio_str,
+        pre_ob,
     );
     if config.vcf_pass_only && !filters.is_empty() {
         buf.clear();
@@ -2121,6 +2149,7 @@ fn try_format_filtered_vcf_record_into(
         sbf,
         oddratio_str,
         amp,
+        pre_ob,
         |out| filters.write_vcf_filter_field(out),
     );
     true
@@ -2364,6 +2393,7 @@ pub fn build_single_vcf_event(
             sbf,
             oddratio_str.as_str(),
             amp,
+            None,
             |out| out.push_str("PASS"),
         );
         let line = String::from(scratch.as_str());
@@ -2415,6 +2445,9 @@ pub fn build_single_vcf_event(
     );
     let sbf = fisher.get_p_value();
     let oddratio_str = fisher.odds_ratio_buf();
+    let pre_ob = config
+        .orientation_bias
+        .map(|_| evaluate_orientation_bias(variant, config));
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
     let (pre_cluster_non_amp_empty, has_ampbias) = collect_valid_filters_into(
@@ -2427,6 +2460,7 @@ pub fn build_single_vcf_event(
         amp,
         sbf,
         oddratio_str.as_str(),
+        pre_ob,
     );
 
     let (filter_start, filter_end) = format_vcf_record_with_filter(
@@ -2439,6 +2473,7 @@ pub fn build_single_vcf_event(
         sbf,
         oddratio_str.as_str(),
         amp,
+        pre_ob,
         |out| filters.write_vcf_filter_field(out),
     );
     let line = String::from(scratch.as_str());
@@ -2798,7 +2833,6 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     let mut s_d = crate::types::StackBuf::<64>::new();
     let mut s_v = crate::types::StackBuf::<64>::new();
     let mut s_msi = crate::types::StackBuf::<64>::new();
-    let mut s_nm = crate::types::StackBuf::<64>::new();
     let mut s_c = crate::types::StackBuf::<64>::new();
     let mut s_pval = crate::types::StackBuf::<64>::new();
 
@@ -2814,7 +2848,6 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     );
     let min_vd = header_int_label(config.vcf_min_vd.as_ref(), "3", PAIRED_VAR_DEPTH, &mut s_v);
     let opt_i = header_float_label(config.vcf_msi.as_ref(), "12", PAIRED_OPT_I, &mut s_msi);
-    let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", PAIRED_OPT_M, &mut s_nm);
     let opt_c = header_int_label(config.vcf_cluster_dist.as_ref(), "0", 0, &mut s_c);
     write_vcf_pval_label(&mut s_pval, config);
     let pval_lbl = s_pval.as_str();
@@ -2837,10 +2870,14 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
         w,
         r#"##FILTER=<ID=MSI{opt_i},Description="Variant in MSI region with {opt_i} non-monomer MSI or 12 monomer MSI">"#
     )?;
-    writeln!(
-        w,
-        r#"##FILTER=<ID=NM{opt_m},Description="Mean mismatches in reads >= {opt_m}, thus likely false positive">"#
-    )?;
+    if !config.is_long_read_preset() || config.vcf_max_nm.is_some() {
+        let mut s_nm = crate::types::StackBuf::<64>::new();
+        let opt_m = header_float_label(config.vcf_max_nm.as_ref(), "5.25", PAIRED_OPT_M, &mut s_nm);
+        writeln!(
+            w,
+            r#"##FILTER=<ID=NM{opt_m},Description="Mean mismatches in reads >= {opt_m}, thus likely false positive">"#
+        )?;
+    }
     writeln!(
         w,
         r#"##FILTER=<ID=InGap,Description="The somatic variant is in the deletion gap, thus likely false positive">"#
@@ -3298,10 +3335,11 @@ pub fn format_paired_vcf_record(
         .vcf_sn
         .as_ref()
         .map_or(PAIRED_SN, |t| sanitize_nonneg_f64(t.value, PAIRED_SN));
-    let eff_nm = config
-        .vcf_max_nm
-        .as_ref()
-        .map_or(PAIRED_OPT_M, |t| sanitize_nonneg_f64(t.value, PAIRED_OPT_M));
+    let eff_nm: Option<f64> = match config.vcf_max_nm.as_ref() {
+        Some(t) => Some(sanitize_nonneg_f64(t.value, PAIRED_OPT_M)),
+        None if config.is_long_read_preset() => None,
+        None => Some(PAIRED_OPT_M),
+    };
     let eff_msi = config
         .vcf_msi
         .as_ref()
@@ -3323,11 +3361,13 @@ pub fn format_paired_vcf_record(
             || crate::types::round_half_even_compat(v2.mean_mapping_quality, 1, exact_tie)
                 < eff_mapq
             || crate::types::round_half_even_compat(v2.hq_lq_ratio, 3, exact_tie) < eff_sn
-            || crate::types::round_half_even_compat(
-                if v2.nm > 0.0 { v2.nm } else { 0.0 },
-                1,
-                exact_tie,
-            ) >= eff_nm);
+            || eff_nm.is_some_and(|max_nm| {
+                crate::types::round_half_even_compat(
+                    if v2.nm > 0.0 { v2.nm } else { 0.0 },
+                    1,
+                    exact_tie,
+                ) >= max_nm
+            }));
 
     let dot_alt_compat = config.compat.strict_vcf_ad_number_r
         || config.compat.omit_nonsv_vcf_end
@@ -3432,7 +3472,7 @@ pub fn format_paired_vcf_record(
                 filters.push(FilterTag::Text("SN1.5"));
             }
         }
-        if nm1 >= eff_nm {
+        if eff_nm.is_some_and(|max_nm| nm1 >= max_nm) {
             if let Some(ref nm_thr) = config.vcf_max_nm {
                 filters.push(format_float_filter_tag(s_nm, "NM", nm_thr, PAIRED_OPT_M));
             } else {
@@ -6360,6 +6400,7 @@ mod tests {
                 *amp,
                 sbf,
                 odd_buf.as_str(),
+                None,
             );
             let var_type = if variant.var_type.is_empty() {
                 "REF"
@@ -9526,6 +9567,19 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             },
             "OrientationBias"
+        );
+
+        let mut cfg_sci = cfg_single.clone();
+        cfg_sci.orientation_bias = Some(
+            crate::config::parse_orientation_bias_spec("1e-12:0.80:1e-15")
+                .expect("scientific orientation-bias spec"),
+        );
+        let mut sci_hdr = Vec::new();
+        print_vcf_header_with_contigs(&mut sci_hdr, &cfg_sci, &contigs).unwrap();
+        let sci_hdr_s = String::from_utf8(sci_hdr).unwrap();
+        assert!(
+            sci_hdr_s.contains("AF < 1e-12, SOB >= 0.80, OBP < 1e-15"),
+            "sub-1e-10 non-zero thresholds must preserve scientific notation (never '0'):\n{sci_hdr_s}"
         );
     }
 }

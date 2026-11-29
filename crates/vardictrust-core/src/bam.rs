@@ -759,6 +759,22 @@ impl SamRecord {
     }
 }
 
+/// Maximum `MI:Z:` byte length (`256 B`, `M-DOCUMENTED-MAGIC`) hashed verbatim before switching
+/// to bounded `O(1)` head+tail (`128 B + 128 B`) hashing.
+const MI_TAG_HEAD_TAIL_THRESHOLD_BYTES: usize = 256;
+
+/// Prefix/suffix slice width (`128 B`, `M-DOCUMENTED-MAGIC`) hashed when `|MI:Z:| > 256 B`.
+const MI_TAG_HEAD_TAIL_SLICE_BYTES: usize = 128;
+
+/// Domain-separation prefix (`"MIZ\x00"`, `M-DOCUMENTED-MAGIC`) for full-string `MI:Z:`/`MI:A:` hashing.
+const MI_HASH_DOMAIN_STR_FULL: u32 = 0x4d49_5a00;
+
+/// Domain-separation prefix (`"MIZ\x01"`, `M-DOCUMENTED-MAGIC`) for `> 256 B` head+tail `MI:Z:` hashing.
+const MI_HASH_DOMAIN_STR_LONG: u32 = 0x4d49_5a01;
+
+/// Domain-separation prefix (`"MIi\x00"`, `M-DOCUMENTED-MAGIC`) for integer `MI:i:` hashing.
+const MI_HASH_DOMAIN_INT: u32 = 0x4d49_6900;
+
 #[inline]
 fn hash_mi_bytes(s: &[u8]) -> Option<u64> {
     use std::hash::{Hash as _, Hasher as _};
@@ -768,14 +784,16 @@ fn hash_mi_bytes(s: &[u8]) -> Option<u64> {
     }
     let mut hasher = rustc_hash::FxHasher::default();
     if let (Some(head), Some(tail)) = (
-        (s.len() > 256).then(|| s.get(..128)).flatten(),
-        (s.len() > 256)
-            .then(|| s.get(s.len().saturating_sub(128)..))
+        (s.len() > MI_TAG_HEAD_TAIL_THRESHOLD_BYTES)
+            .then(|| s.get(..MI_TAG_HEAD_TAIL_SLICE_BYTES))
+            .flatten(),
+        (s.len() > MI_TAG_HEAD_TAIL_THRESHOLD_BYTES)
+            .then(|| s.get(s.len().saturating_sub(MI_TAG_HEAD_TAIL_SLICE_BYTES)..))
             .flatten(),
     ) {
-        (0x4d49_5a01_u32, s.len(), head, tail).hash(&mut hasher);
+        (MI_HASH_DOMAIN_STR_LONG, s.len(), head, tail).hash(&mut hasher);
     } else {
-        (0x4d49_5a00_u32, s.len(), s).hash(&mut hasher);
+        (MI_HASH_DOMAIN_STR_FULL, s.len(), s).hash(&mut hasher);
     }
     Some(hasher.finish())
 }
@@ -793,7 +811,7 @@ fn decode_consensus_mol_id(
         _ => {
             let v_u64 = val.as_int().and_then(|v| u64::try_from(v).ok())?;
             let mut hasher = rustc_hash::FxHasher::default();
-            (0x4d49_6900_u32, v_u64).hash(&mut hasher);
+            (MI_HASH_DOMAIN_INT, v_u64).hash(&mut hasher);
             Some(hasher.finish())
         }
     }
@@ -850,6 +868,46 @@ impl ConsensusAuxState {
                     .filter(|&x| x >= 1);
             }
         } else if tag == TAG_MI && !self.seen_mi {
+            self.seen_mi = true;
+            self.consensus_mol_id = decode_consensus_mol_id(val);
+        }
+    }
+
+    /// Last-seen-wins tag observer for CRAM container decoding, matching
+    /// `noodles::sam::alignment::RecordBuf::try_from_alignment_record` when duplicate
+    /// auxiliary tags appear in a single CRAM record.
+    #[inline]
+    fn observe_overwrite(
+        &mut self,
+        tag: noodles::sam::alignment::record::data::field::Tag,
+        val: &noodles::sam::alignment::record::data::field::Value<'_>,
+    ) {
+        use noodles::sam::alignment::record::data::field::Tag;
+
+        const TAG_CD: Tag = Tag::new(b'c', b'D');
+        const TAG_AD: Tag = Tag::new(b'a', b'D');
+        const TAG_BD: Tag = Tag::new(b'b', b'D');
+        const TAG_MI: Tag = Tag::new(b'M', b'I');
+
+        if tag == TAG_CD {
+            self.seen_cd = true;
+            self.consensus_depth = val
+                .as_int()
+                .and_then(|v| u32::try_from(v).ok())
+                .and_then(std::num::NonZeroU32::new);
+        } else if tag == TAG_AD {
+            self.seen_ad = true;
+            self.ad_val = val
+                .as_int()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&x| x >= 1);
+        } else if tag == TAG_BD {
+            self.seen_bd = true;
+            self.bd_val = val
+                .as_int()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&x| x >= 1);
+        } else if tag == TAG_MI {
             self.seen_mi = true;
             self.consensus_mol_id = decode_consensus_mol_id(val);
         }
@@ -5377,7 +5435,7 @@ fn cram_record_to_cached(
             } else if tag == TAG_MQ {
                 mq = val.as_int().and_then(|x| u8::try_from(x).ok());
             } else {
-                consensus_aux.observe(tag, &val);
+                consensus_aux.observe_overwrite(tag, &val);
             }
         }
     }
@@ -15472,15 +15530,17 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// - FDA SEQC2 ENA `SRP295113` `SRR13224675` (`SampleAC5_QGN1` 0.5-1% ctDNA QIAseq V3 SPE)
-    ///   processed with `bioconda::fgumi 0.9.0`: verbatim simplex consensus records
-    ///   `SRR13224675_QGN1:56395` & `SRR13224675_QGN1:56396` (`chr10:89010465`, `87M`/`95M`,
-    ///   `cD:i:1`, `MI:Z:56395`/`56396`), `SRR13224675_QGN1:112153` (`FLAG=161`, `chrM:16425`,
-    ///   `128M`, `PNEXT=1`, `cD:i:1`, `MI:Z:112153`), and `SRR13224675_QGN1:98776` (`FLAG=73`,
-    ///   `chr19:35732789`, `75M`, `PNEXT=35732789`, `cD:i:1`, `MI:Z:98776`).
+    /// - FDA SEQC2 ENA `SRP295113` `SRR13224675` (`SampleAC5_QGN1` 0.5-1% ctDNA QIAseq V3 SPE,
+    ///   `SampleAC5_QGN1.umi.bam`) processed with `bioconda::fgumi 0.9.0`: real R1 simplex
+    ///   consensus records `SRR13224675_QGN1:56395` & `SRR13224675_QGN1:56396` (`chr10:89010465`,
+    ///   `87M`/`95M`, `cD:i:1`, `MI:Z:56395`/`56396`) projected onto SE flags (`FLAG=0`,
+    ///   `RNEXT="*"`, `PNEXT=0`, `TLEN=0`) to exercise `DupKey::MatePos`, alongside verbatim
+    ///   `SRR13224675_QGN1:112153` (`FLAG=161`, `chrM:16425`, `128M`, `PNEXT=1`, `cD:i:1`,
+    ///   `MI:Z:112153`) and `SRR13224675_QGN1:98776` (`FLAG=73`, `chr19:35732789`, `75M`,
+    ///   `PNEXT=35732789`, `cD:i:1`, `MI:Z:98776`).
     #[test]
     fn v120_switch42_srr13224675_simplex_umi_dupkey_preservation() {
-        // 1) SE (`FLAG=0`, `RNEXT=*`, `PNEXT=0 < 10` -> `DupKey::MatePos`) from verbatim PTEN SPE reads:
+        // 1) Real `SampleAC5_QGN1.umi.bam` R1 consensus records projected onto SE (`FLAG=0`, `RNEXT=*`, `PNEXT=0 < 10` -> `DupKey::MatePos`):
         let se_56395 = "SRR13224675_QGN1:56395\t0\tchr10\t89010465\t60\t87M\t*\t0\t0\tACAAAGTGCCATTGAAAATTATAAAGGAATTATTCTGCCAGGCTTTTGAATTTCTCCTGTATTTTTTTTTCTAGATGTGAACATGGA\tDIIHHHIHIIIIIHHHHIIIIHHHHHCHHHHHIH6HCH6HHCIHC:ICHIIHH6I66IIIIIHIHIIHHI6HHHHHHIHCHIIIIII\tNM:i:0\tMD:Z:87\tcD:i:1\tMI:Z:56395\tRX:Z:TCTCTTCGCTTT";
         let se_56396 = "SRR13224675_QGN1:56396\t0\tchr10\t89010465\t60\t95M\t*\t0\t0\tACAAAGTGCCATTGAAAATTATAAAGGAATTATTCTGCCAGGCTTTTGAATTTCTCCTGTATTTTTTTTTCTAGATGTGAACATGGAATCATCAA\tIIIIIIIIIIIIIIIIIIIIIIIHIIIHCIIIIIIIIIIHIIIIHIIIIIHHIHHIIHIIIIIIIIIIIIIHIIIIIIIIIIIIIIIHIIIIIII\tNM:i:0\tMD:Z:95\tcD:i:1\tMI:Z:56396\tRX:Z:GAGTGCTCAGTG";
 
@@ -15737,5 +15797,102 @@ mod tests {
         );
         assert_ne!(bam_decoded[9].consensus_mol_id, Some(expected_4096));
         assert_ne!(bam_decoded[10].consensus_mol_id, Some(expected_4096));
+    }
+
+    /// Real-data provenance: FDA SEQC2 ENA `SRP295113` `SRR13224675_QGN1:56395` (`chr10:89010465`,
+    /// `fixtures/v120/v120_real_loci.tsv.gz` `srr13224675_pten`), encoded into CRAM with duplicate
+    /// `cD`/`aD`/`bD`/`MI` auxiliary tags to verify `cram_record_to_cached` matches `RecordBuf`
+    /// last-seen-wins semantics (`check_sam == expected_sam`).
+    #[test]
+    fn v120_wb_fix_cram_duplicate_consensus_tags_last_seen_wins() {
+        use flate2::read::GzDecoder;
+        use noodles::sam::alignment::io::Write as _;
+        use std::hash::{Hash as _, Hasher as _};
+        use std::io::{BufRead, BufReader};
+
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let file = std::fs::File::open(&gz_path).expect("open v120_real_loci.tsv.gz");
+        let reader = BufReader::new(GzDecoder::new(file));
+        let mut pten_ref: Option<String> = None;
+        let mut pten_sam: Option<String> = None;
+        for line in reader.lines() {
+            let line = line.expect("read line");
+            if let Some(rest) = line.strip_prefix("REF\tsrr13224675_pten\t") {
+                let cols: Vec<&str> = rest.split('\t').collect();
+                pten_ref = Some(cols[3].to_string());
+            } else if let Some(rest) = line.strip_prefix("SAM\tsrr13224675_pten\t") {
+                if pten_sam.is_none() {
+                    pten_sam = Some(rest.to_string());
+                }
+            }
+        }
+        let pten_ref = pten_ref.expect("srr13224675_pten REF");
+        let pten_sam = pten_sam.expect("srr13224675_pten SAM");
+        let ref_len = pten_ref.len();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ref_fa = dir.path().join("pten_dup_cram.fa");
+        let ref_fai = dir.path().join("pten_dup_cram.fa.fai");
+        std::fs::write(&ref_fa, format!(">chr10\n{pten_ref}\n")).unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!("chr10\t{ref_len}\t7\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        // Shift genomic start (89010465 - 89010404 = 61) into local `[1, ref_len]` and append
+        // duplicate `cD`, `aD`, `bD`, and `MI` tags whose trailing values overwrite the initial ones.
+        let mut sam_cols: Vec<String> = pten_sam.split('\t').map(String::from).collect();
+        sam_cols.retain(|c| !c.starts_with("RG:Z:"));
+        sam_cols[1] = "0".to_string();
+        sam_cols[3] = "61".to_string();
+        sam_cols[6] = "*".to_string();
+        sam_cols[7] = "0".to_string();
+        sam_cols[8] = "0".to_string();
+        sam_cols.push("aD:i:2".to_string());
+        sam_cols.push("bD:i:0".to_string());
+        sam_cols.push("cD:i:9".to_string());
+        sam_cols.push("bD:i:4".to_string());
+        sam_cols.push("MI:Z:56396".to_string());
+        let dup_sam_line = sam_cols.join("\t");
+
+        let sam_txt = format!("@HD\tVN:1.6\n@SQ\tSN:chr10\tLN:{ref_len}\n{dup_sam_line}\n");
+        let mut sam_reader =
+            noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let header = sam_reader.read_header().unwrap();
+        let mut raw_sam_rec = noodles::sam::Record::default();
+        assert!(sam_reader.read_record(&mut raw_sam_rec).unwrap() > 0);
+
+        let cram_path = dir.path().join("pten_dup.cram");
+        let fasta_reader = noodles::fasta::io::IndexedReader::new(
+            std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+            noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+        );
+        let repo = noodles::fasta::Repository::new(
+            noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+        );
+        let mut cw = noodles::cram::io::writer::Builder::default()
+            .set_reference_sequence_repository(repo)
+            .build_from_path(&cram_path)
+            .unwrap();
+        cw.write_alignment_header(&header).unwrap();
+        cw.write_alignment_record(&header, &raw_sam_rec).unwrap();
+        cw.try_finish(&header).unwrap();
+        let crai = noodles::cram::fs::index(&cram_path).unwrap();
+        noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+
+        let cfg = Config {
+            bam: cram_path.to_string_lossy().into_owned(),
+            reference: ref_fa.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let recs = query_region(&cram_path, "chr10", Pos0(50), Pos0(160), &cfg).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].consensus_depth, std::num::NonZeroU32::new(9));
+        assert!(recs[0].duplex_both_strands);
+        let mut h_exp = rustc_hash::FxHasher::default();
+        (0x4d49_5a00_u32, 5usize, &b"56396"[..]).hash(&mut h_exp);
+        assert_eq!(recs[0].consensus_mol_id, Some(h_exp.finish()));
     }
 }

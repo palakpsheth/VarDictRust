@@ -653,6 +653,14 @@ pub const SHORT_READ_TILE_HALO_BP: u32 = 500;
 /// Region tile halo (`25,000 bp`, `M-DOCUMENTED-MAGIC`) for long-read presets (`--preset hifi|ont`).
 pub const LONG_READ_TILE_HALO_BP: u32 = 25_000;
 
+/// Split-tile coordinate seam holdback halo (`32,768 bp`, `M-DOCUMENTED-MAGIC`) for short-read
+/// calling (`Switch 35` / `Switch 36` cross-seam indel roll and split-allele reconciliation).
+pub const SHORT_READ_SPLIT_TILE_SEAM_HALO_BP: i32 = 32_768;
+
+/// Split-tile coordinate seam holdback halo (`163,840 bp` = `160 kbp`, `M-DOCUMENTED-MAGIC`)
+/// for long-read presets (`--preset hifi|ont`).
+pub const LONG_READ_SPLIT_TILE_SEAM_HALO_BP: i32 = 163_840;
+
 /// Clinical short-read and long-read workflow preset selector (`--preset <PRESET>`, Issues #94, #96).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -774,6 +782,27 @@ impl OrientationBiasConfig {
             max_obp: 0.01,
             filter_enabled: false,
         }
+    }
+}
+
+impl std::fmt::Display for OrientationBiasConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.filter_enabled {
+            f.write_str("annotate")
+        } else if *self == Self::default() {
+            f.write_str("0.10:0.80:0.01")
+        } else {
+            write!(f, "{}:{}:{}", self.max_af, self.min_sob, self.max_obp)
+        }
+    }
+}
+
+impl std::str::FromStr for OrientationBiasConfig {
+    type Err = crate::types::VardictError;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_orientation_bias_spec(s)
     }
 }
 
@@ -1258,7 +1287,6 @@ impl Config {
                 cfg.vcf_qmean = Some(VcfThreshold::new(20.0));
                 cfg.map_qual = Some(10);
                 cfg.max_mismatches = 200;
-                cfg.vcf_max_nm = Some(VcfThreshold::new(50.0));
                 cfg.indel_size = 2_000;
                 cfg.vcf_pstd_filter = false;
             }
@@ -1273,7 +1301,6 @@ impl Config {
                 cfg.map_qual = Some(10);
                 cfg.vcf_mapq = Some(VcfThreshold::new(15.0));
                 cfg.max_mismatches = 500;
-                cfg.vcf_max_nm = Some(VcfThreshold::new(150.0));
                 cfg.vcf_msi = Some(VcfThreshold::new(16.0));
                 cfg.indel_size = 2_000;
                 cfg.vcf_pstd_filter = false;
@@ -1298,6 +1325,16 @@ impl Config {
             LONG_READ_TILE_HALO_BP
         } else {
             SHORT_READ_TILE_HALO_BP
+        }
+    }
+
+    /// Split-tile coordinate seam holdback halo in bp (`163,840` on `Hifi | Ont`, else `32,768`).
+    #[inline]
+    pub const fn seam_halo_bp(&self) -> i32 {
+        if self.is_long_read_preset() {
+            LONG_READ_SPLIT_TILE_SEAM_HALO_BP
+        } else {
+            SHORT_READ_SPLIT_TILE_SEAM_HALO_BP
         }
     }
 
@@ -2970,7 +3007,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..41) and without_switch(0..41) + out-of-range None
+        // only_switch(0..42) and without_switch(0..42) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -2988,13 +3025,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..41 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..42 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..41 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..42 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);
@@ -3012,12 +3049,15 @@ mod tests {
     ///   length, `Q20+` base accuracy) and Oxford Nanopore R10.4.1 Dorado Simplex/UL (`ONT-UL`
     ///   reads >100 kbp, `Q12+` homopolymer floor, `MSI <= 16`) long-read calling parameters.
     /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* capture) processed with
-    ///   `bioconda::fgumi 0.9.0` (`cD:i >= 2`, `aD:i >= 1`, `bD:i >= 1`, `MI:Z:.../A`) activating
+    ///   `bioconda::fgumi 0.9.0` (`cD:i >= 2`, `aD:i >= 1`, `bD:i >= 1`, `MI:Z:...`) activating
     ///   Switch 42 (`CompatProfile::consensus_bam_compat`, `index = 41`).
     #[test]
     fn v120_switch42_consensus_bam_and_hifi_ont_presets_contract() {
         assert_eq!(SHORT_READ_TILE_HALO_BP, 500);
         assert_eq!(LONG_READ_TILE_HALO_BP, 25_000);
+        assert_eq!(SHORT_READ_SPLIT_TILE_SEAM_HALO_BP, 32_768);
+        assert_eq!(LONG_READ_SPLIT_TILE_SEAM_HALO_BP, 163_840);
+        assert_eq!(Config::default().seam_halo_bp(), 32_768);
 
         let only_42 = CompatProfile::only_switch(41).expect("Switch 42 (index 41) must exist");
         assert!(only_42.consensus_bam_compat);
@@ -3035,6 +3075,7 @@ mod tests {
             let short_cfg = Config::from_preset(short_preset);
             assert!(!short_cfg.is_long_read_preset());
             assert_eq!(short_cfg.tile_halo_bp(), SHORT_READ_TILE_HALO_BP);
+            assert_eq!(short_cfg.seam_halo_bp(), SHORT_READ_SPLIT_TILE_SEAM_HALO_BP);
             assert_eq!(short_cfg.effective_realign_window(151), 151);
             assert_eq!(short_cfg.effective_realign_window(25_000), 25_000);
             assert!(short_cfg.orientation_bias.is_none());
@@ -3044,6 +3085,7 @@ mod tests {
         let hifi = Config::from_preset(WorkflowPreset::Hifi);
         assert!(hifi.is_long_read_preset());
         assert_eq!(hifi.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+        assert_eq!(hifi.seam_halo_bp(), LONG_READ_SPLIT_TILE_SEAM_HALO_BP);
         assert_eq!(hifi.effective_realign_window(8_500), 8_500);
         assert_eq!(hifi.effective_realign_window(18_432), 10_000);
         assert_eq!(hifi.column_for_chromosome, Some(0));
@@ -3058,7 +3100,7 @@ mod tests {
         assert_eq!(hifi.map_qual, Some(10));
         assert_eq!(hifi.vcf_mapq, Some(VcfThreshold::new(20.0)));
         assert_eq!(hifi.max_mismatches, 200);
-        assert_eq!(hifi.vcf_max_nm, Some(VcfThreshold::new(50.0)));
+        assert_eq!(hifi.vcf_max_nm, None);
         assert_eq!(hifi.vcf_msi, None);
         assert_eq!(hifi.indel_size, 2_000);
         assert!(!hifi.vcf_pstd_filter);
@@ -3067,6 +3109,7 @@ mod tests {
         let ont = Config::from_preset(WorkflowPreset::Ont);
         assert!(ont.is_long_read_preset());
         assert_eq!(ont.tile_halo_bp(), LONG_READ_TILE_HALO_BP);
+        assert_eq!(ont.seam_halo_bp(), LONG_READ_SPLIT_TILE_SEAM_HALO_BP);
         assert_eq!(ont.effective_realign_window(4_200), 4_200);
         assert_eq!(ont.effective_realign_window(112_640), 10_000);
         assert_eq!(ont.column_for_chromosome, Some(0));
@@ -3081,7 +3124,7 @@ mod tests {
         assert_eq!(ont.map_qual, Some(10));
         assert_eq!(ont.vcf_mapq, Some(VcfThreshold::new(15.0)));
         assert_eq!(ont.max_mismatches, 500);
-        assert_eq!(ont.vcf_max_nm, Some(VcfThreshold::new(150.0)));
+        assert_eq!(ont.vcf_max_nm, None);
         assert_eq!(ont.vcf_msi, Some(VcfThreshold::new(16.0)));
         assert_eq!(ont.indel_size, 2_000);
         assert!(!ont.vcf_pstd_filter);
@@ -3107,6 +3150,16 @@ mod tests {
                 max_obp: 0.01,
                 filter_enabled: false,
             }
+        );
+        assert_eq!(ob_def.to_string(), "0.10:0.80:0.01");
+        assert_eq!(
+            ob_def.to_string().parse::<OrientationBiasConfig>().unwrap(),
+            ob_def
+        );
+        assert_eq!(ob_ann.to_string(), "annotate");
+        assert_eq!(
+            ob_ann.to_string().parse::<OrientationBiasConfig>().unwrap(),
+            ob_ann
         );
         assert_eq!(
             parse_orientation_bias_spec("0.10:0.80:0.01").unwrap(),

@@ -301,11 +301,36 @@ pub fn find_bp(
     indel_size: i32,
     chr_len: u32,
 ) -> i32 {
+    find_bp_with_mode(
+        sequence,
+        start_position,
+        reference,
+        direction,
+        chr,
+        indel_size,
+        chr_len,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ports VariationRealigner.findbp parameters plus explicit long-read indel scaling gate"
+)]
+pub(crate) fn find_bp_with_mode(
+    sequence: &[u8],
+    start_position: i32,
+    reference: &Reference,
+    direction: i32,
+    chr: &str,
+    indel_size: i32,
+    chr_len: u32,
+    long_indel_mode: bool,
+) -> i32 {
     let maxmm = 3;
     let chr_len_i32 = i32::try_from(chr_len).unwrap_or(i32::MAX);
     let mut bp = 0;
     let mut score = 0;
-    let long_indel_mode = indel_size > 500;
     let search_cap = if long_indel_mode {
         indel_size.min(2_000)
     } else {
@@ -3204,6 +3229,7 @@ pub fn realignlgdel(
         svrdel,
         splice,
         None,
+        None,
     );
 }
 
@@ -3225,6 +3251,7 @@ fn realignlgdel_with_split_origin(
     svrdel: &mut Vec<Sclip>,
     splice: &mut rustc_hash::FxHashSet<String>,
     split_parent_start: Option<crate::types::Pos1>,
+    split_parent_end: Option<crate::types::Pos1>,
 ) {
     let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
@@ -3290,7 +3317,7 @@ fn realignlgdel_with_split_origin(
             );
         }
 
-        let mut bp = find_bp(
+        let mut bp = find_bp_with_mode(
             &seq,
             p.saturating_sub(5),
             reference,
@@ -3298,6 +3325,7 @@ fn realignlgdel_with_split_origin(
             chr,
             indel_size,
             chr_len,
+            config.is_long_read_preset() && indel_size > 500,
         );
         let mut extra = Vec::new();
         let mut extra_str = Vec::new();
@@ -3418,6 +3446,7 @@ fn realignlgdel_with_split_origin(
             ensure_split_overhang_bp_piled(
                 bp,
                 orig_start,
+                split_parent_end,
                 from_find_match,
                 &mut piled_split_overhang_spans,
                 bams,
@@ -3754,7 +3783,7 @@ fn realignlgdel_with_split_origin(
             );
         }
 
-        let mut bp = find_bp(
+        let mut bp = find_bp_with_mode(
             &seq,
             p.saturating_add(5),
             reference,
@@ -3762,6 +3791,7 @@ fn realignlgdel_with_split_origin(
             chr,
             indel_size,
             chr_len,
+            config.is_long_read_preset() && indel_size > 500,
         );
         let mut extra = Vec::new();
         let mut extra_str = Vec::new();
@@ -3915,6 +3945,7 @@ fn realignlgdel_with_split_origin(
                 ensure_split_overhang_bp_piled(
                     bp,
                     orig_start,
+                    split_parent_end,
                     from_find_match,
                     &mut piled_split_overhang_spans,
                     bams,
@@ -5397,6 +5428,7 @@ pub fn realign_indels(
         &mut var_data.sv_structures.svrdel,
         &mut var_data.splice,
         var_data.split_parent_start,
+        var_data.split_parent_end,
     );
 
     // 4. realignlgins30
@@ -6077,6 +6109,7 @@ pub(crate) fn merge_sclip(dest: &mut Sclip, src: Sclip) {
 fn ensure_split_overhang_bp_piled(
     bp: i32,
     orig_start: Pos1,
+    orig_end: Option<Pos1>,
     from_find_match: bool,
     piled_split_overhang_spans: &mut Vec<(i32, i32)>,
     bams: Option<&[String]>,
@@ -6139,6 +6172,7 @@ fn ensure_split_overhang_bp_piled(
             tts,
             tte,
             Some((sub_lo, sub_hi)),
+            (Some(orig_start), orig_end),
             reference,
             config,
             region,
@@ -6183,6 +6217,7 @@ fn partial_pipeline(
         tts,
         tte,
         None,
+        (None, None),
         reference,
         config,
         region,
@@ -6203,6 +6238,7 @@ fn partial_pipeline_inner(
     tts: i32,
     tte: i32,
     key_bounds_1based: Option<(i32, i32)>,
+    split_parent_bounds: (Option<Pos1>, Option<Pos1>),
     reference: &mut Reference,
     config: &crate::config::Config,
     region: &crate::regions::Region,
@@ -6220,7 +6256,7 @@ fn partial_pipeline_inner(
     };
     if bams.is_empty() {
         return Ok(());
-    }
+    };
 
     let (start_1based, end_1based) = match key_bounds_1based {
         Some((sub_lo, sub_hi)) => (sub_lo.max(1) as u32, sub_hi.max(1) as u32),
@@ -6252,6 +6288,8 @@ fn partial_pipeline_inner(
         0,
         max_read_length,
     );
+    parser.split_parent_start = split_parent_bounds.0;
+    parser.split_parent_end = split_parent_bounds.1;
     for (idx, bam) in bams.iter().enumerate() {
         preprocessor.reset_for_next_bam();
         parser.reset_for_next_bam();
@@ -12869,5 +12907,78 @@ mod tests {
                 "mnp_obs_total_buckets must equal exact sum of site_map lengths without counting dropped site-cap overflow at 154"
             );
         }
+    }
+
+    /// Real-data provenance: verbatim `NIST GIAB HG002` `GRCh38_GIABv3` `chr20:9996000-10120000`
+    /// (`hg002_ont_ul`) reference slice from `fixtures/v120/v120_real_loci.tsv.gz`.
+    /// Verifies `find_bp` preserves exact VarDictJava v1.8.3 behavior (`search_cap = 400`,
+    /// `maxmm - n/100`, `8 + n/10`) even when `-I 600 > 500` under default `--compat=vardictjava`
+    /// and short-read `--compat=off`.
+    #[test]
+    fn v120_wb_fix_find_bp_default_parity_above_500_vs_long_read_mode() {
+        use flate2::read::GzDecoder;
+        use std::io::{BufRead, BufReader};
+        use std::path::Path;
+
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let file = std::fs::File::open(&gz_path).expect("open v120_real_loci.tsv.gz");
+        let reader = BufReader::new(GzDecoder::new(file));
+        let mut ul_seq: Option<Vec<u8>> = None;
+        for line in reader.lines() {
+            let line = line.expect("read line");
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.first().copied() == Some("REF") && cols.get(1).copied() == Some("hg002_ont_ul")
+            {
+                ul_seq = Some(cols[5].as_bytes().to_vec());
+                break;
+            }
+        }
+        let ul_seq = ul_seq.expect("hg002_ont_ul REF");
+        let slice_len = 4_000usize;
+        let mut ref_bp = Reference::new();
+        ref_bp
+            .reference_sequences
+            .insert("chr20".to_string(), ul_seq[..slice_len].to_vec());
+        ref_bp.loaded_regions.push(crate::reference::LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 1,
+            sequence_end: slice_len as u32,
+        });
+
+        // Segment at 1-based 1_551..=1_610 (`550 bp` downstream of 1_000, > v1.8.3's 400-bp cap):
+        let target_60 = &ul_seq[1_550..1_610];
+        assert_eq!(
+            find_bp(target_60, 1_000, &ref_bp, 1, "chr20", 600, slice_len as u32),
+            0,
+            "public find_bp(..., indel_size=600) must preserve v1.8.3 search_cap=400 and return 0"
+        );
+        assert_eq!(
+            find_bp_with_mode(
+                target_60,
+                1_000,
+                &ref_bp,
+                1,
+                "chr20",
+                600,
+                slice_len as u32,
+                false
+            ),
+            0
+        );
+        assert_eq!(
+            find_bp_with_mode(
+                target_60,
+                1_000,
+                &ref_bp,
+                1,
+                "chr20",
+                600,
+                slice_len as u32,
+                true
+            ),
+            1_551,
+            "find_bp_with_mode(..., indel_size=600, true) must activate long-read scaling and locate 1551"
+        );
     }
 }

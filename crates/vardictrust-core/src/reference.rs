@@ -1461,6 +1461,16 @@ impl Reference {
         ))
     }
 
+    /// Returns the shared `Arc<[u8]>` backing `idx` when FASTA-loaded via [`RegionSpanSlot::Shared`],
+    /// enabling direct zero-indirection slice indexing on [`crate::cigar::parse::CigarParser`].
+    #[inline]
+    pub(crate) fn shared_arc_for_idx(&self, idx: usize) -> Option<std::sync::Arc<[u8]>> {
+        match self.shared_region_spans.get(idx) {
+            Some(RegionSpanSlot::Shared(arc, _)) => Some(std::sync::Arc::clone(arc)),
+            _ => None,
+        }
+    }
+
     /// Returns the stored slice for `idx` on `chr` bounded to `max_len` bytes.
     #[inline]
     pub(crate) fn slice_for_idx(&self, idx: usize, chr: &str, max_len: u32) -> &[u8] {
@@ -1484,6 +1494,30 @@ impl Reference {
                     .map(|last| (lr.sequence_start, lr.sequence_start.saturating_add(last)))
             })
             .collect()
+    }
+
+    /// Returns the merged contiguous `(lo, hi)` exposed span on `chr` covering `[need_lo, need_hi]`.
+    pub(crate) fn contiguous_exposed_span_covering(
+        &self,
+        chr: &str,
+        need_lo: u32,
+        need_hi: u32,
+    ) -> Option<(u32, u32)> {
+        let mut exposed = self.exposed_region_spans(chr);
+        exposed.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(exposed.len());
+        for (s, e) in exposed {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
+            .into_iter()
+            .find(|&(s, e)| need_lo >= s && need_hi <= e)
     }
 
     /// Safely gets the base at a 1-based chromosome position.
@@ -1579,6 +1613,7 @@ impl Reference {
     /// whenever a single `LoadedRegion` covers the clamped span, or stitches strictly within the
     /// single contiguous merged component of overlapping/touching `LoadedRegion`s overlapping
     /// `read_start..=read_end` (never stitching across disjoint unloaded gaps or padding `b'N'`).
+    #[cfg(test)]
     pub(crate) fn contiguous_or_stitched_slice<'a>(
         &'a self,
         chr: &str,
@@ -1588,10 +1623,40 @@ impl Reference {
         ext_end: i32,
         scratch: &'a mut Vec<u8>,
     ) -> (&'a [u8], i32) {
+        let mut seam_cache = (1u32, 0u32, 0usize);
+        self.contiguous_or_stitched_slice_cached(
+            chr,
+            read_start,
+            read_end,
+            ext_start,
+            ext_end,
+            &mut seam_cache,
+            scratch,
+        )
+    }
+
+    /// Cached counterpart of [`Self::contiguous_or_stitched_slice`] storing `(seam_lo, seam_hi, seam_loaded_len)`
+    /// alongside `scratch` so consecutive seam-straddling `ONT-UL` reads reuse the stitched component in `O(1)`
+    /// without per-read `Vec` allocation or `memcpy`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "passes scalar span bounds plus parser-owned seam cache and scratch buffer without allocation"
+    )]
+    pub(crate) fn contiguous_or_stitched_slice_cached<'a>(
+        &'a self,
+        chr: &str,
+        read_start: i32,
+        read_end: i32,
+        ext_start: i32,
+        ext_end: i32,
+        seam_cache: &mut (u32, u32, usize),
+        scratch: &'a mut Vec<u8>,
+    ) -> (&'a [u8], i32) {
         if self.loaded_regions.len() <= 1 {
             return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
         }
-        let mut spans: Vec<(u32, u32, usize)> = Vec::with_capacity(self.loaded_regions.len());
+        // Zero-allocation single-region containment check BEFORE `Vec::with_capacity` so
+        // short-read `partial_pipeline` reads never heap-allocate.
         for (idx, lr) in self.loaded_regions.iter().enumerate() {
             if lr.chr != chr {
                 continue;
@@ -1608,6 +1673,51 @@ impl Reference {
             if ext_start >= (s as i32) && ext_end <= (e as i32) {
                 return (seq, s as i32);
             }
+        }
+
+        let r_lo = u32::try_from(read_start.max(1)).unwrap_or(1);
+        let r_hi = u32::try_from(read_end.max(read_start).max(1)).unwrap_or(1);
+
+        // O(1) reuse of already-stitched full connected component `[seam_lo..=seam_hi]` when
+        // `self.loaded_regions.len()` is unchanged and the read overlaps that component.
+        if seam_cache.2 == self.loaded_regions.len()
+            && !scratch.is_empty()
+            && seam_cache.0 <= seam_cache.1
+            && seam_cache.0 <= r_hi
+            && seam_cache.1 >= r_lo
+        {
+            let req_lo = u32::try_from(ext_start.min(read_start).max(1))
+                .unwrap_or(1)
+                .max(seam_cache.0);
+            let req_hi = u32::try_from(ext_end.max(read_end).max(1))
+                .unwrap_or(1)
+                .min(seam_cache.1);
+            if req_lo <= req_hi {
+                let off_lo = (req_lo - seam_cache.0) as usize;
+                let off_hi = (req_hi - seam_cache.0) as usize + 1;
+                if off_lo <= off_hi && off_hi <= scratch.len() {
+                    return (
+                        scratch.as_slice().get(off_lo..off_hi).unwrap_or(&[]),
+                        req_lo as i32,
+                    );
+                }
+            }
+        }
+
+        let mut spans: Vec<(u32, u32, usize)> = Vec::with_capacity(self.loaded_regions.len());
+        for (idx, lr) in self.loaded_regions.iter().enumerate() {
+            if lr.chr != chr {
+                continue;
+            }
+            let Some(seq) = self.seq_for_idx(idx, chr) else {
+                continue;
+            };
+            let Some(last_off) = seq.len().checked_sub(1).and_then(|d| u32::try_from(d).ok())
+            else {
+                continue;
+            };
+            let s = lr.sequence_start;
+            let e = s.saturating_add(last_off);
             spans.push((s, e, idx));
         }
         if spans.len() <= 1 {
@@ -1618,9 +1728,6 @@ impl Reference {
                 .then_with(|| b.1.cmp(&a.1))
                 .then(a.2.cmp(&b.2))
         });
-
-        let r_lo = u32::try_from(read_start.max(1)).unwrap_or(1);
-        let r_hi = u32::try_from(read_end.max(read_start).max(1)).unwrap_or(1);
 
         let mut matched_comp: Option<(u32, u32, usize, usize)> = None;
         let mut comp_start_idx = 0usize;
@@ -1668,16 +1775,23 @@ impl Reference {
             }
         }
 
+        const MAX_CACHED_FULL_COMP_BP: usize = 4 * 1024 * 1024;
         const MAX_SEAM_STITCH_BP: usize = 16 * 1024 * 1024;
-        let stitch_len = (req_hi.saturating_sub(req_lo) as usize).saturating_add(1);
+        let comp_len = (comp_hi.saturating_sub(comp_lo) as usize).saturating_add(1);
+        let (stitch_lo, stitch_hi, cacheable_full) = if comp_len <= MAX_CACHED_FULL_COMP_BP {
+            (comp_lo, comp_hi, true)
+        } else {
+            (req_lo, req_hi, false)
+        };
+        let stitch_len = (stitch_hi.saturating_sub(stitch_lo) as usize).saturating_add(1);
         if stitch_len > MAX_SEAM_STITCH_BP {
             return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
         }
         scratch.clear();
         scratch.reserve(stitch_len);
-        let mut cursor = req_lo;
+        let mut cursor = stitch_lo;
         for &(s, e, idx) in comp_spans {
-            if cursor > req_hi {
+            if cursor > stitch_hi {
                 break;
             }
             if e < cursor || s > cursor {
@@ -1686,7 +1800,7 @@ impl Reference {
             let Some(seq) = self.seq_for_idx(idx, chr) else {
                 continue;
             };
-            let copy_hi = req_hi.min(e);
+            let copy_hi = stitch_hi.min(e);
             let src_start = (cursor - s) as usize;
             let copy_len = (copy_hi - cursor) as usize + 1;
             if let Some(src) = seq.get(src_start..src_start.saturating_add(copy_len)) {
@@ -1696,9 +1810,23 @@ impl Reference {
         }
         if scratch.len() != stitch_len {
             scratch.clear();
+            *seam_cache = (1, 0, 0);
             return self.region_slice_for_span(chr, read_start, read_end, ext_start, ext_end);
         }
-        (scratch.as_slice(), req_lo as i32)
+        if cacheable_full {
+            *seam_cache = (comp_lo, comp_hi, self.loaded_regions.len());
+            let off_lo = (req_lo - comp_lo) as usize;
+            let off_hi = (req_hi - comp_lo) as usize + 1;
+            if off_lo <= off_hi && off_hi <= scratch.len() {
+                return (
+                    scratch.as_slice().get(off_lo..off_hi).unwrap_or(&[]),
+                    req_lo as i32,
+                );
+            }
+        } else {
+            *seam_cache = (1, 0, 0);
+        }
+        (scratch.as_slice(), stitch_lo as i32)
     }
 
     /// Returns the `(min(sequence_start), max(sequence_end))` 1-based inclusive envelope
@@ -1883,6 +2011,10 @@ pub(crate) fn resolve_contig_len(chr: &str, fallback_chr_len: u32, config: &Conf
 /// (with trailing `SEED_1 = 17` k-mer lookahead clamped to `contig_len`).
 ///
 /// Returns `Ok(true)` iff one or more new overhang chunks were appended to `reference`.
+///
+/// # Errors
+///
+/// Returns [`VardictError`] if reading or indexing `config.reference` fails during subsequence fetch.
 pub fn ensure_overhang_reference_loaded(
     chr: &str,
     need_start: u32,
@@ -1998,9 +2130,13 @@ pub fn ensure_overhang_reference_loaded(
         let prev_loaded_len = reference.loaded_regions.len();
         reference.sync_untracked_slots(prev_loaded_len);
         let prev_bounds = reference.exposed_region_spans(chr);
-        let site_end = ((chunk_hi - chunk_lo) as usize)
-            .saturating_add(1)
-            .min(bases.len());
+        let site_end = if fetch_end == contig_len {
+            bases.len()
+        } else {
+            ((chunk_hi - chunk_lo) as usize)
+                .saturating_add(1)
+                .min(bases.len())
+        };
         let shared_bases: std::sync::Arc<[u8]> = bases.into();
 
         reference.loaded_regions.push(LoadedRegion {

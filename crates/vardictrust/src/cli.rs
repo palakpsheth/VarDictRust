@@ -5317,7 +5317,7 @@ mod tests {
         assert_eq!(hifi.max_mismatches, 200);
         assert_eq!(hifi.indel_size, 2_000);
         assert!(!hifi.vcf_pstd_filter);
-        assert_eq!(hifi.vcf_max_nm, Some(VcfThreshold::new(50.0)));
+        assert_eq!(hifi.vcf_max_nm, None);
 
         let ont = parse_res(&["-G", "r.fa", "-b", "a.bam", "--preset", "ONT", "ont.bed"]).unwrap();
         assert_eq!(ont.preset, Some(WorkflowPreset::Ont));
@@ -5330,7 +5330,7 @@ mod tests {
         assert_eq!(ont.max_mismatches, 500);
         assert_eq!(ont.indel_size, 2_000);
         assert!(!ont.vcf_pstd_filter);
-        assert_eq!(ont.vcf_max_nm, Some(VcfThreshold::new(150.0)));
+        assert_eq!(ont.vcf_max_nm, None);
         assert_eq!(ont.vcf_msi, Some(VcfThreshold::new(16.0)));
 
         // 2. Explicit -f clears preset vcf_af unless --vcf-af is also explicitly passed (AR-10)
@@ -5454,7 +5454,7 @@ mod tests {
         .unwrap();
         assert_eq!(redundant_bed_cols.col_gene, Some(3));
 
-        for non_amp_preset in ["ctdna", "hifi", "ont"] {
+        for non_amp_preset in ["wgs", "wes", "ctdna", "hifi", "ont"] {
             let sp_err = parse_res(&[
                 "-G",
                 "r.fa",

@@ -918,14 +918,90 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
     if results.len() <= 1 {
         return;
     }
-    let mut tagged: Vec<(i32, SomaticVariant)> = results
-        .iter()
-        .cloned()
-        .map(|sv| (sv.variant1.start_pos, sv))
-        .collect();
-    accumulate_split_allele_orientations_tagged(&mut tagged);
-    for (dst, (_, src)) in results.iter_mut().zip(tagged) {
-        *dst = src;
+    let multi_groups: Vec<Vec<usize>> = {
+        let mut groups: indexmap::IndexMap<
+            (u8, i32, &str, &str),
+            Vec<usize>,
+            crate::variations::FxBuildHasher,
+        > = indexmap::IndexMap::with_capacity_and_hasher(
+            results.len(),
+            crate::variations::FxBuildHasher::default(),
+        );
+        for (idx, sv) in results.iter().enumerate() {
+            if sv.variant1.null_record || sv.variant1.var_allele.contains('<') {
+                continue;
+            }
+            let has_t = sv.variant1.pos_coverage > 0;
+            let has_n = sv.variant2.as_ref().is_some_and(|v2| v2.pos_coverage > 0);
+            let presence_class: u8 = match (has_t, has_n) {
+                (true, true) => 0,
+                (true, false) => 1,
+                _ => 2,
+            };
+            groups
+                .entry((
+                    presence_class,
+                    sv.variant1.start_pos,
+                    sv.variant1.ref_allele.as_str(),
+                    sv.variant1.var_allele.as_str(),
+                ))
+                .or_default()
+                .push(idx);
+        }
+        groups.into_values().filter(|idxs| idxs.len() > 1).collect()
+    };
+    let mut seen_t: rustc_hash::FxHashSet<(i32, String)> = rustc_hash::FxHashSet::default();
+    let mut seen_n: rustc_hash::FxHashSet<(i32, String)> = rustc_hash::FxHashSet::default();
+    for idxs in multi_groups {
+        seen_t.clear();
+        seen_n.clear();
+        let mut t_f1: u64 = 0;
+        let mut t_f2: u64 = 0;
+        let mut n_f1: u64 = 0;
+        let mut n_f2: u64 = 0;
+        for &i in &idxs {
+            let Some(sv) = results.get(i) else {
+                continue;
+            };
+            let orig_pos = sv.variant1.start_pos;
+            if sv.variant1.pos_coverage > 0
+                && !sv.variant1.description.is_empty()
+                && seen_t.insert((orig_pos, sv.variant1.description.clone()))
+            {
+                t_f1 = t_f1.saturating_add(sv.variant1.f1r2.max(0) as u64);
+                t_f2 = t_f2.saturating_add(sv.variant1.f2r1.max(0) as u64);
+            }
+            if let Some(ref v2) = sv.variant2 {
+                if v2.pos_coverage > 0
+                    && !v2.description.is_empty()
+                    && seen_n.insert((orig_pos, v2.description.clone()))
+                {
+                    n_f1 = n_f1.saturating_add(v2.f1r2.max(0) as u64);
+                    n_f2 = n_f2.saturating_add(v2.f2r1.max(0) as u64);
+                }
+            }
+        }
+        for &i in &idxs {
+            let Some(sv) = results.get_mut(i) else {
+                continue;
+            };
+            if sv.variant1.pos_coverage > 0 && seen_t.len() > 1 {
+                let (af1, af2) =
+                    crate::tovars::clamp_orientation_pair_u64(t_f1, t_f2, sv.variant1.pos_coverage);
+                sv.variant1.f1r2 = af1;
+                sv.variant1.f2r1 = af2;
+            }
+            clamp_variant_orientations_in_place(&mut sv.variant1);
+            if let Some(ref mut v2) = sv.variant2 {
+                if v2.pos_coverage > 0 && seen_n.len() > 1 {
+                    let (af1, af2) =
+                        crate::tovars::clamp_orientation_pair_u64(n_f1, n_f2, v2.pos_coverage);
+                    v2.f1r2 = af1;
+                    v2.f2r1 = af2;
+                }
+                clamp_variant_orientations_in_place(v2);
+            }
+        }
     }
 }
 
@@ -7197,7 +7273,7 @@ mod tests {
     /// Real-data provenance:
     /// - FDA `SEQC2` `FFX_IL_T_24h_1` / `FFX_IL_N_24h_2` 24h FFPE WES loci:
     ///   `chr12:6983641 G>A` (`DP=123, VD=4, ref_f1r2=12, ref_f2r1=107, alt_f1r2=4, alt_f2r1=0`,
-    ///   `LSEQ="ACGCAGCCCAGAGGGAGAGA"`, `RSEQ="AAAAAAAGATCGGAAGAGCA"`) and
+    ///   `LSEQ="ACGCAGCCCAGAGGGAGAGA"`, `RSEQ="AAAAAAAAAACAACATACAT"`) and
     ///   `chr12:7081700 C>T` (`DP=52, VD=20, ref_f1r2=10, ref_f2r1=22, alt_f1r2=8, alt_f2r1=12`,
     ///   `LSEQ="GCTGGGTTTCGCCATGTTGG"`, `RSEQ="CAGGCTGGTCTCGAACTCCT"`).
     #[test]
@@ -7331,5 +7407,97 @@ mod tests {
         );
         assert_eq!(row55.split('\t').count(), 55);
         assert_eq!(row61.split('\t').count(), 61);
+    }
+
+    /// Real-data provenance: FDA `SEQC2` `FFX_IL_T_24h_1` / `FFX_IL_N_24h_2` `chr12:7081700 C>T`
+    /// locus (`DP=52, VD=20`), exercising `accumulate_split_allele_orientations_slice` followed
+    /// by `finalize_somatic_post_passes` when `canonical_vcf_complex_left_align` is disabled
+    /// while `recompute_vartype_after_adj_complex` and `somatic_reconcile_split_alleles` are active.
+    #[test]
+    fn v120_wb_fix_somatic_cross_class_split_allele_orientations_not_double_summed() {
+        let mut cfg = test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        cfg.compat.canonical_vcf_complex_left_align = false;
+        let splice = rustc_hash::FxHashSet::default();
+
+        // Row 0: paired row (`presence_class = 0`) at chr12:7081700 C>T with tumor desc `"T"` (`f1r2=4, f2r1=5, VD=20`).
+        let mut t_paired = make_good_variant("T", "C", "T", 0.3846);
+        t_paired.start_pos = 7_081_700;
+        t_paired.end_pos = 7_081_700;
+        t_paired.total_pos_cov = 52;
+        t_paired.pos_coverage = 20;
+        t_paired.fwd = 10;
+        t_paired.rev = 10;
+        t_paired.hicnt = 20;
+        t_paired.hicov = 52;
+        t_paired.ref_fwd_cov = 16;
+        t_paired.ref_rev_cov = 16;
+        t_paired.f1r2 = 4;
+        t_paired.f2r1 = 5;
+        t_paired.ref_f1r2 = 16;
+        t_paired.ref_f2r1 = 16;
+
+        let mut n_paired = make_good_variant("T", "C", "T", 0.05);
+        n_paired.start_pos = 7_081_700;
+        n_paired.end_pos = 7_081_700;
+        n_paired.total_pos_cov = 60;
+        n_paired.pos_coverage = 3;
+        n_paired.fwd = 2;
+        n_paired.rev = 1;
+        n_paired.hicnt = 3;
+        n_paired.hicov = 60;
+        n_paired.ref_fwd_cov = 28;
+        n_paired.ref_rev_cov = 29;
+        n_paired.f1r2 = 2;
+        n_paired.f2r1 = 1;
+        n_paired.ref_f1r2 = 28;
+        n_paired.ref_f2r1 = 29;
+
+        // Row 1: tumor-only row (`presence_class = 1`) normalizing to the same `(7_081_700, "C", "T")`
+        // from distinct tumor description `"-1^T"` (`f1r2=3, f2r1=2, VD=5`).
+        let mut t_only = t_paired.clone();
+        t_only.description = "-1^T".to_string();
+        t_only.pos_coverage = 5;
+        t_only.fwd = 3;
+        t_only.rev = 2;
+        t_only.hicnt = 5;
+        t_only.f1r2 = 3;
+        t_only.f2r1 = 2;
+
+        let mut pos_tail = vec![
+            SomaticVariant {
+                variant1: t_paired,
+                variant2: Some(n_paired),
+                status: "StrongSomatic".to_string(),
+                sv1: String::new(),
+                sv2: String::new(),
+                end_is_variant2: false,
+                tumor_amplicon: None,
+                normal_amplicon: None,
+                v2_ref_variant: None,
+            },
+            SomaticVariant {
+                variant1: t_only,
+                variant2: None,
+                status: "StrongSomatic".to_string(),
+                sv1: String::new(),
+                sv2: String::new(),
+                end_is_variant2: false,
+                tumor_amplicon: None,
+                normal_amplicon: None,
+                v2_ref_variant: None,
+            },
+        ];
+
+        accumulate_split_allele_orientations_slice(&mut pos_tail);
+        dedup_somatic_same_class_slice(&mut pos_tail);
+        finalize_somatic_post_passes(&cfg, &splice, &mut pos_tail);
+
+        assert_eq!(pos_tail.len(), 1);
+        assert_eq!(
+            (pos_tail[0].variant1.f1r2, pos_tail[0].variant1.f2r1),
+            (7, 7),
+            "cross-class rows must sum once (4+3=7, 5+2=7), never double-sum to (14, 14)"
+        );
     }
 }
