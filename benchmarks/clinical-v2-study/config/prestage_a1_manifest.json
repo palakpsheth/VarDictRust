@@ -72,6 +72,38 @@
       "est_bytes": 0
     },
     {
+      "id": "P0_C18D1_SRR6109262_duplex_bai",
+      "wave": "P0",
+      "kind": "symlink",
+      "dest": "a1_local/C18-D1_SRR6109262.tp53_duplex.bam.bai",
+      "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/v120/umi/SRR6109262.tp53_duplex.bam.bai",
+      "est_bytes": 0
+    },
+    {
+      "id": "P0_C18D1_SRR6109262_duplex_bam",
+      "wave": "P0",
+      "kind": "symlink",
+      "dest": "a1_local/C18-D1_SRR6109262.tp53_duplex.bam",
+      "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/v120/umi/SRR6109262.tp53_duplex.bam",
+      "est_bytes": 0
+    },
+    {
+      "id": "P0_C18D1_SRR6109262_r1_fq",
+      "wave": "P0",
+      "kind": "symlink",
+      "dest": "a1_fastq/C18-D1/SRR6109262_1.fastq.gz",
+      "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/v120/raw/ena/SRR6109262_1.fastq.gz",
+      "est_bytes": 0
+    },
+    {
+      "id": "P0_C18D1_SRR6109262_r2_fq",
+      "wave": "P0",
+      "kind": "symlink",
+      "dest": "a1_fastq/C18-D1/SRR6109262_2.fastq.gz",
+      "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/v120/raw/ena/SRR6109262_2.fastq.gz",
+      "est_bytes": 0
+    },
+    {
       "id": "P0_HG002_2x250_bam",
       "wave": "P0",
       "kind": "symlink",
@@ -205,6 +237,14 @@
       "kind": "symlink",
       "dest": "static/truth/HG008_v0.4_smvar.vcf.gz",
       "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz",
+      "est_bytes": 0
+    },
+    {
+      "id": "P0_SEQC2_AGL_hg19_bed",
+      "wave": "P0",
+      "kind": "symlink",
+      "dest": "static/truth/SEQC2_AGL_hg19.bed",
+      "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/wave4/bed_zip/BED/AGL_hg19.bed",
       "est_bytes": 0
     },
     {
@@ -954,6 +994,15 @@
       "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG004_NA24143_mother/Google_Illumina/mRNA/alignments/hg004_gm24143.mrna.grch38.bam",
       "ref_fasta": "/mnt/media_backups/VarDictRust/scratch/g4/ref/giabv3/GRCh38_GIABv3.fasta",
       "est_bytes": 5925063661
+    },
+    {
+      "id": "P2_C17D1_HG002_GM26105_mRNA",
+      "wave": "P2",
+      "kind": "bam_to_cram",
+      "dest": "a1_cram/C17-D1_HG002_gm26105.mrna.grch38.cram",
+      "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG002_NA24385_son/Google_Illumina/mRNA/alignments/hg002_gm26105.mrna.grch38.bam",
+      "ref_fasta": "/mnt/media_backups/VarDictRust/scratch/g4/ref/giabv3/GRCh38_GIABv3.fasta",
+      "est_bytes": 7886665468
     },
     {
       "id": "P2_C02D3_HG005_Oslo_bam",
@@ -1774,6 +1823,15 @@
       "est_bytes": 248186429
     },
     {
+      "id": "P3_C18-D1_SRR6109259_1.fastq.gz",
+      "wave": "P3",
+      "kind": "http",
+      "dest": "a1_fastq/C18-D1/SRR6109259_1.fastq.gz",
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR610/009/SRR6109259/SRR6109259_1.fastq.gz",
+      "md5": "57376506449e1272f6c62dded33e1fc1",
+      "est_bytes": 249025707
+    },
+    {
       "id": "P3_C08-D3_SRR15006376_2.fastq.gz",
       "wave": "P3",
       "kind": "http",
@@ -1835,6 +1893,15 @@
       "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR248/041/SRR24885441/SRR24885441_2.fastq.gz",
       "md5": "cd0d38fd2dce98a6a5dcdf7de8ee833a",
       "est_bytes": 321727406
+    },
+    {
+      "id": "P3_C18-D1_SRR6109259_2.fastq.gz",
+      "wave": "P3",
+      "kind": "http",
+      "dest": "a1_fastq/C18-D1/SRR6109259_2.fastq.gz",
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR610/009/SRR6109259/SRR6109259_2.fastq.gz",
+      "md5": "0f5ca9694f9832c95a9f4f3c849a4ec6",
+      "est_bytes": 328337357
     },
     {
       "id": "P3_HP06-CRC-MB014_SRR13973823_1.fastq.gz",
@@ -1954,6 +2021,15 @@
       "est_bytes": 405006663
     },
     {
+      "id": "P3_C18-D1_SRR6109260_1.fastq.gz",
+      "wave": "P3",
+      "kind": "http",
+      "dest": "a1_fastq/C18-D1/SRR6109260_1.fastq.gz",
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR610/000/SRR6109260/SRR6109260_1.fastq.gz",
+      "md5": "ac9ab9e34308d2790c9aba38a067ccbc",
+      "est_bytes": 407542615
+    },
+    {
       "id": "P3_HPC5-MSIH-LOVO_SRR8657177_2.fastq.gz",
       "wave": "P3",
       "kind": "http",
@@ -2042,6 +2118,15 @@
       "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR152/015/SRR15202015/SRR15202015_1.fastq.gz",
       "md5": "4fb7fb578d12e4311279ade5901ebc5e",
       "est_bytes": 525149051
+    },
+    {
+      "id": "P3_C18-D1_SRR6109260_2.fastq.gz",
+      "wave": "P3",
+      "kind": "http",
+      "dest": "a1_fastq/C18-D1/SRR6109260_2.fastq.gz",
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR610/000/SRR6109260/SRR6109260_2.fastq.gz",
+      "md5": "f1202f7f08dc09dee5e96ee73df04054",
+      "est_bytes": 525701060
     },
     {
       "id": "P3_HPC5-MET-HS746T-DNA_SRR8657589_2.fastq.gz",
@@ -2665,6 +2750,24 @@
       "est_bytes": 8348648402
     },
     {
+      "id": "P4_C18-D2_SRR13189048_1.fastq.gz",
+      "wave": "P4",
+      "kind": "http",
+      "dest": "a1_fastq/C18-D2/SRR13189048_1.fastq.gz",
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR131/048/SRR13189048/SRR13189048_1.fastq.gz",
+      "md5": "bd58d2b14252211013522b1b6577df65",
+      "est_bytes": 10229320772
+    },
+    {
+      "id": "P4_C18-D2_SRR13189048_2.fastq.gz",
+      "wave": "P4",
+      "kind": "http",
+      "dest": "a1_fastq/C18-D2/SRR13189048_2.fastq.gz",
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR131/048/SRR13189048/SRR13189048_2.fastq.gz",
+      "md5": "d471c40a4a727657cf3486edd52441e0",
+      "est_bytes": 10249361560
+    },
+    {
       "id": "P4_C06-D3_SRR13224714_1.fastq.gz",
       "wave": "P4",
       "kind": "http",
@@ -2735,6 +2838,24 @@
       "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR133/027/SRR13386727/SRR13386727_2.fastq.gz",
       "md5": "91bf23d67a25463671f10885226ded7f",
       "est_bytes": 17640556922
+    },
+    {
+      "id": "P4_C18-D2_SRR13189011_1.fastq.gz",
+      "wave": "P4",
+      "kind": "http",
+      "dest": "a1_fastq/C18-D2/SRR13189011_1.fastq.gz",
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR131/011/SRR13189011/SRR13189011_1.fastq.gz",
+      "md5": "1bc54c17668f925b01e20ee6cf632a64",
+      "est_bytes": 19484735851
+    },
+    {
+      "id": "P4_C18-D2_SRR13189011_2.fastq.gz",
+      "wave": "P4",
+      "kind": "http",
+      "dest": "a1_fastq/C18-D2/SRR13189011_2.fastq.gz",
+      "url": "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR131/011/SRR13189011/SRR13189011_2.fastq.gz",
+      "md5": "e6304904af6565885fd4e11ae3dc0544",
+      "est_bytes": 19512693827
     }
   ]
 }

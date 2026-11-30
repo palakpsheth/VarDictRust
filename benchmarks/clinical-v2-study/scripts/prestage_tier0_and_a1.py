@@ -232,25 +232,48 @@ def _is_already_staged(dest_path: pathlib.Path, item: dict[str, Any], done_ids: 
     return False
 
 
-def _download_http(url: str, part_path: pathlib.Path, max_rate_mbps: int) -> tuple[bool, str]:
+def _cleanup_part_files(part_path: pathlib.Path) -> None:
+    """Remove partial payload and any aria2c control state before retrying or falling back."""
+    aria2_ctrl = pathlib.Path(str(part_path) + ".aria2")
+    for candidate in (part_path, aria2_ctrl):
+        if candidate.exists() or candidate.is_symlink():
+            candidate.unlink()
+
+
+def _download_http(
+    url: str,
+    part_path: pathlib.Path,
+    max_rate_mbps: int,
+    ena_pause_sec: float = 0.0,
+    retry_delays: tuple[float, ...] = (30.0, 90.0, 240.0),
+) -> tuple[bool, str]:
     part_path.parent.mkdir(parents=True, exist_ok=True)
+    _cleanup_part_files(part_path)
+    aria2_ctrl = pathlib.Path(str(part_path) + ".aria2")
+
+    is_ebi = "://ftp.sra.ebi.ac.uk/" in url
+    if is_ebi and ena_pause_sec > 0.0:
+        time.sleep(ena_pause_sec)
+
     aria2 = shutil.which("aria2c")
     use_aria = (
         aria2 is not None
+        and url.startswith(("http://", "https://"))
         and not url.startswith("http://127.0.0.1")
         and not url.startswith("http://localhost")
         and "web.archive.org" not in url
     )
     if use_aria:
+        conns = "1" if is_ebi else "2"
         cmd = [
             aria2,
             "--allow-overwrite=true",
             "--auto-file-renaming=false",
             "--continue=true",
             "-x",
-            "2",
+            conns,
             "-s",
-            "2",
+            conns,
             f"--max-overall-download-limit={max_rate_mbps}M",
             "--file-allocation=none",
             "--retry-wait=5",
@@ -264,14 +287,13 @@ def _download_http(url: str, part_path: pathlib.Path, max_rate_mbps: int) -> tup
             url,
         ]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-        if res.returncode == 0 and part_path.exists():
+        if res.returncode == 0 and part_path.exists() and not aria2_ctrl.exists():
             return True, "aria2c OK"
+        _cleanup_part_files(part_path)
 
     curl_cmd = [
         "curl",
-        "-fSL",
-        "-C",
-        "-",
+        "-fsSL",
         "--retry",
         "5",
         "--retry-delay",
@@ -285,9 +307,39 @@ def _download_http(url: str, part_path: pathlib.Path, max_rate_mbps: int) -> tup
         url,
     ]
     res = subprocess.run(curl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-    if res.returncode != 0:
-        return False, f"curl exit {res.returncode}: {res.stderr.strip()[-300:]}"
-    return True, "curl OK"
+    if res.returncode == 0 and part_path.exists():
+        return True, "curl OK"
+
+    _cleanup_part_files(part_path)
+
+    # Automatic EBI HTTP -> passive FTP fallback with bounded exponential backoff on rate-limit/reset
+    if is_ebi and res.returncode in (18, 22, 28, 35, 56):
+        ftp_url = "ftp://ftp.sra.ebi.ac.uk/" + url.split("://ftp.sra.ebi.ac.uk/", 1)[1]
+        for attempt_idx, delay_s in enumerate(retry_delays, start=1):
+            if delay_s > 0.0:
+                time.sleep(delay_s)
+            _cleanup_part_files(part_path)
+            ftp_cmd = [
+                "curl",
+                "-fsSL",
+                "--ftp-pasv",
+                "--retry",
+                "5",
+                "--retry-delay",
+                "5",
+                "--limit-rate",
+                f"{max_rate_mbps}M",
+                "-o",
+                str(part_path),
+                ftp_url,
+            ]
+            ftp_res = subprocess.run(ftp_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            if ftp_res.returncode == 0 and part_path.exists():
+                return True, f"curl ftp fallback OK (attempt {attempt_idx})"
+            _cleanup_part_files(part_path)
+            res = ftp_res
+
+    return False, f"curl exit {res.returncode}: {res.stderr.strip()[-300:]}"
 
 
 def _stream_bam_to_cram(
@@ -461,7 +513,13 @@ def run_prestage_worker(
 
             if kind == "http":
                 part_path = tmp_dir / f"{iid}__{dest_path.name}.part"
-                dl_ok, dl_msg = _download_http(item["url"], part_path, max_rate_mbps=max_rate_mbps)
+                ena_pause = 2.0 if min_free_gb >= 1.0 else 0.0
+                dl_ok, dl_msg = _download_http(
+                    item["url"],
+                    part_path,
+                    max_rate_mbps=max_rate_mbps,
+                    ena_pause_sec=ena_pause,
+                )
                 if not dl_ok:
                     failed += 1
                     log(f"FAIL {iid}: {dl_msg}")

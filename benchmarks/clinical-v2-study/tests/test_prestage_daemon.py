@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 STUDY_DIR = pathlib.Path(__file__).resolve().parent.parent
 REPO_ROOT = STUDY_DIR.parent.parent
@@ -249,7 +250,83 @@ class TestPrestageDaemon(unittest.TestCase):
         waves = {it["wave"] for it in items}
         self.assertEqual(waves, {"P0", "P1", "P2", "P3", "P4"})
         total_gb = sum(int(it.get("est_bytes") or 0) for it in items) / 1024**3
-        self.assertLessEqual(total_gb, 500.0)
+        self.assertLessEqual(total_gb, 558.0)
+
+    def test_download_http_cleans_stale_aria2_part_before_curl_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            part_path = pathlib.Path(td) / "item__sample.fastq.gz.part"
+            aria2_ctrl = pathlib.Path(str(part_path) + ".aria2")
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                if cmd[0].endswith("aria2c"):
+                    part_path.write_bytes(b"CORRUPT_SPARSE_PARTIAL")
+                    aria2_ctrl.write_bytes(b"ARIA2_CONTROL_STATE")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="aria2 transient error")
+                self.assertEqual(cmd[0], "curl")
+                self.assertFalse(part_path.exists(), "Stale .part must be unlinked before curl fallback")
+                self.assertFalse(aria2_ctrl.exists(), "Stale .part.aria2 must be unlinked before curl fallback")
+                self.assertNotIn("-C", cmd, "curl fallback after failed aria2c must start clean without -C resume")
+                part_path.write_bytes(b"\x1f\x8bCLEAN_CURL_PAYLOAD")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/aria2c"), mock.patch.object(
+                self.mod.subprocess, "run", side_effect=fake_run
+            ):
+                ok, msg = self.mod._download_http(
+                    "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/sample.fastq.gz",
+                    part_path,
+                    max_rate_mbps=25,
+                )
+
+            self.assertTrue(ok, msg)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(part_path.read_bytes(), b"\x1f\x8bCLEAN_CURL_PAYLOAD")
+            self.assertFalse(aria2_ctrl.exists())
+
+    def test_download_http_falls_back_to_ebi_ftp_on_http_403(self):
+        with tempfile.TemporaryDirectory() as td:
+            part_path = pathlib.Path(td) / "C18_SRR6109259_1.fastq.gz.part"
+            aria2_ctrl = pathlib.Path(str(part_path) + ".aria2")
+            calls = []
+            sleeps = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                if cmd[0].endswith("aria2c"):
+                    part_path.write_bytes(b"ARIA2_403_STUB")
+                    aria2_ctrl.write_bytes(b"CTRL")
+                    return subprocess.CompletedProcess(cmd, 22, stdout="", stderr="HTTP 403")
+                url_arg = cmd[-1]
+                if url_arg.startswith("http://ftp.sra.ebi.ac.uk/"):
+                    part_path.write_bytes(b"HTTP_403_PARTIAL")
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        22,
+                        stdout="",
+                        stderr="curl: (22) The requested URL returned error: 403",
+                    )
+                self.assertTrue(url_arg.startswith("ftp://ftp.sra.ebi.ac.uk/"), f"Expected ftp:// URL, got {url_arg}")
+                self.assertIn("--ftp-pasv", cmd)
+                self.assertFalse(part_path.exists(), "Partial HTTP file must be cleaned before FTP retry")
+                part_path.write_bytes(b"\x1f\x8bVALID_FTP_FASTQ")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/aria2c"), mock.patch.object(
+                self.mod.subprocess, "run", side_effect=fake_run
+            ), mock.patch.object(self.mod.time, "sleep", side_effect=sleeps.append):
+                ok, msg = self.mod._download_http(
+                    "http://ftp.sra.ebi.ac.uk/vol1/fastq/SRR610/009/SRR6109259/SRR6109259_1.fastq.gz",
+                    part_path,
+                    max_rate_mbps=25,
+                    ena_pause_sec=2.0,
+                )
+
+            self.assertTrue(ok, msg)
+            self.assertIn("ftp", msg.lower())
+            self.assertEqual(sleeps, [2.0, 30.0])
+            self.assertEqual(part_path.read_bytes(), b"\x1f\x8bVALID_FTP_FASTQ")
 
 
 if __name__ == "__main__":
