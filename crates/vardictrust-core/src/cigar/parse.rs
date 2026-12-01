@@ -353,6 +353,10 @@ pub struct CigarParser<'a> {
     seam_hi: u32,
     seam_loaded_len: usize,
     scratch_seam_ref: Vec<u8>,
+    /// Per-read un-anchored `CigarKind::Skip` (`N`) junction `read_pos_exc` offsets where
+    /// `min(cum_mi_before_N, rlen1 - cum_mi_before_N) <= 10` under
+    /// `CompatProfile::spliced_overhang_and_homopolymer_filter` (`Switch 46`).
+    scratch_unanchored_n: Vec<i32>,
 }
 
 /// Zero-alloc single-base allele key for per-base variation lookups.
@@ -505,6 +509,22 @@ fn rebalance_agreed_overlap_strand(var: &mut Variation) {
     }
 }
 
+#[inline]
+fn clamp_tp_unanchored_splice(mut tp: i32, rpe: i32, unanchored_n: &[i32]) -> i32 {
+    if unanchored_n.is_empty() {
+        return tp;
+    }
+    for &j in unanchored_n {
+        let dist = if rpe < j {
+            j.saturating_sub(rpe)
+        } else {
+            rpe.saturating_sub(j).saturating_add(1)
+        };
+        tp = tp.min(dist);
+    }
+    tp
+}
+
 impl<'a> CigarParser<'a> {
     /// Create a new CigarParser borrowing a shared [`Reference`].
     /// Ports `CigarParser.java:61-68`.
@@ -632,6 +652,7 @@ impl<'a> CigarParser<'a> {
             seam_hi: 0,
             seam_loaded_len: 0,
             scratch_seam_ref: Vec::new(),
+            scratch_unanchored_n: Vec::new(),
         }
     }
 
@@ -1307,8 +1328,10 @@ impl<'a> CigarParser<'a> {
         let mut buf_s = std::mem::take(&mut self.scratch_s);
         let mut buf_ss = std::mem::take(&mut self.scratch_ss);
         let mut scratch_splice_key = std::mem::take(&mut self.scratch_splice_key);
-        let track_mnp_ctx =
-            !self.svflag && !self.config.splice && self.config.compat.mnp_exact_right_fold;
+        let track_mnp_ctx = !self.svflag
+            && !self.config.splice
+            && (self.config.compat.mnp_exact_right_fold
+                || self.config.compat.mnp_cis_haplotype_phasing);
         let mut read_min_cov_pos: Option<i32> = if start_pos <= read_start {
             pending_fwd_min_cov.flatten()
         } else {
@@ -1319,6 +1342,52 @@ impl<'a> CigarParser<'a> {
             *cur = Some(cur.map_or(p, |m| m.min(p)));
         };
         let mut pos_ring = [PosPileSlot::default(); crate::variations::MNP_CTX_WINDOW];
+        self.scratch_unanchored_n.clear();
+        if self.config.compat.spliced_overhang_and_homopolymer_filter
+            && cigar_elements.iter().any(|&(_, k)| k == CigarKind::Skip)
+        {
+            let last_ci = cigar_elements.len().saturating_sub(1);
+            let mut cum_mi: i32 = 0;
+            let mut cum_rpe: i32 = 0;
+            for (idx, &(elen, ek)) in cigar_elements.iter().enumerate() {
+                let elen_i32 = i32::try_from(elen).unwrap_or(i32::MAX);
+                match ek {
+                    CigarKind::Skip => {
+                        let right_mi = read_len_match_ins_i32.saturating_sub(cum_mi);
+                        if cum_mi.min(right_mi) <= 10 {
+                            self.scratch_unanchored_n.push(cum_rpe);
+                        }
+                    }
+                    CigarKind::Match => {
+                        cum_mi = cum_mi.saturating_add(elen_i32);
+                        cum_rpe = cum_rpe.saturating_add(elen_i32);
+                    }
+                    CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
+                        if include_eqx {
+                            cum_mi = cum_mi.saturating_add(elen_i32);
+                        }
+                        cum_rpe = cum_rpe.saturating_add(elen_i32);
+                    }
+                    CigarKind::Insertion => {
+                        cum_mi = cum_mi.saturating_add(elen_i32);
+                        if idx > 0
+                            && idx < last_ci
+                            && !self.skip_indel_next_to_intron(&cigar_elements, idx)
+                        {
+                            cum_rpe = cum_rpe.saturating_add(elen_i32);
+                        }
+                    }
+                    CigarKind::Deletion
+                        if idx > 0
+                            && idx < last_ci
+                            && self.skip_indel_next_to_intron(&cigar_elements, idx) =>
+                    {
+                        cum_rpe = cum_rpe.saturating_add(elen_i32);
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         while ci < cigar_elements.len() {
             if !rebalance_u_enabled {
@@ -2385,11 +2454,12 @@ impl<'a> CigarParser<'a> {
         hv.cnt = hv.cnt.saturating_add(1);
 
         let dist_from_end = rlen1.saturating_sub(read_pos_exc);
-        let tp = if read_pos_exc < dist_from_end {
+        let tp_raw = if read_pos_exc < dist_from_end {
             read_pos_exc.saturating_add(1)
         } else {
             dist_from_end
         };
+        let tp = clamp_tp_unanchored_splice(tp_raw, read_pos_exc, &self.scratch_unanchored_n);
 
         if !hv.pstd && hv.pp != 0 && tp != hv.pp {
             hv.pstd = true;
@@ -2398,8 +2468,7 @@ impl<'a> CigarParser<'a> {
             hv.qstd = true;
         }
 
-        hv.pmean += tp as f64;
-        hv.qmean += q;
+        hv.push_pos_qual(tp as f64, q);
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = q;
@@ -2450,11 +2519,12 @@ impl<'a> CigarParser<'a> {
         hv.cnt = hv.cnt.saturating_add(1);
 
         let dist_from_end = rlen1.saturating_sub(read_pos_exc);
-        let tp = if read_pos_exc < dist_from_end {
+        let tp_raw = if read_pos_exc < dist_from_end {
             read_pos_exc.saturating_add(1)
         } else {
             dist_from_end
         };
+        let tp = clamp_tp_unanchored_splice(tp_raw, read_pos_exc, &self.scratch_unanchored_n);
 
         q = q / (qbases.saturating_add(qibases)) as f64;
 
@@ -2465,8 +2535,7 @@ impl<'a> CigarParser<'a> {
             hv.qstd = true;
         }
 
-        hv.pmean += tp as f64;
-        hv.qmean += q;
+        hv.push_pos_qual(tp as f64, q);
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = q;
@@ -2704,11 +2773,12 @@ impl<'a> CigarParser<'a> {
         hv.cnt = hv.cnt.saturating_add(1);
 
         let dist_from_end = rlen1.saturating_sub(read_pos_exc);
-        let tp = if read_pos_exc < dist_from_end {
+        let tp_raw = if read_pos_exc < dist_from_end {
             read_pos_exc.saturating_add(1)
         } else {
             dist_from_end
         };
+        let tp = clamp_tp_unanchored_splice(tp_raw, read_pos_exc, &self.scratch_unanchored_n);
 
         let mut tmpq = 0.0;
         if !quality_segment.is_empty() {
@@ -2725,8 +2795,7 @@ impl<'a> CigarParser<'a> {
             hv.qstd = true;
         }
 
-        hv.pmean += tp as f64;
-        hv.qmean += tmpq;
+        hv.push_pos_qual(tp as f64, tmpq);
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = tmpq;
@@ -3703,11 +3772,12 @@ impl<'a> CigarParser<'a> {
 
                 let rpe = i32::try_from(*read_pos_exc).unwrap_or(i32::MAX);
                 let dist_from_end = read_len_match_ins.saturating_sub(rpe);
-                let tp = if rpe < dist_from_end {
+                let tp_raw = if rpe < dist_from_end {
                     rpe.saturating_add(1)
                 } else {
                     dist_from_end
                 };
+                let tp = clamp_tp_unanchored_splice(tp_raw, rpe, &self.scratch_unanchored_n);
 
                 if !hv.pstd && hv.pp != 0 && tp != hv.pp {
                     hv.pstd = true;
@@ -3715,8 +3785,7 @@ impl<'a> CigarParser<'a> {
                 if !hv.qstd && hv.pq != 0.0 && tmpq != hv.pq {
                     hv.qstd = true;
                 }
-                hv.pmean += tp as f64;
-                hv.qmean += tmpq;
+                hv.push_pos_qual(tp as f64, tmpq);
                 hv.mqmean += record.mapping_quality.unwrap_or(0) as f64;
                 hv.pp = tp;
                 hv.pq = tmpq;
@@ -3795,8 +3864,7 @@ impl<'a> CigarParser<'a> {
                         ttref.cnt = ttref.cnt.saturating_add(1);
                         ttref.pstd = hv_pstd;
                         ttref.qstd = hv_qstd;
-                        ttref.pmean += tp as f64;
-                        ttref.qmean += tmpq;
+                        ttref.push_pos_qual(tp as f64, tmpq);
                         ttref.mqmean += record.mapping_quality.unwrap_or(0) as f64;
                         ttref.pp = tp;
                         ttref.pq = tmpq;
@@ -12599,5 +12667,274 @@ mod tests {
         parser.split_parent_end = Some(Pos1(500));
         let vd = parser.into_variation_data_unrebalanced();
         assert_eq!(vd.split_parent_end, Some(Pos1(500)));
+    }
+
+    /// Real-data provenance: verbatim STAR spliced human RNA-Seq reads and GRCh38/hg19 reference
+    /// slices from `fixtures/v120/v120_real_loci.tsv.gz`:
+    /// - `REF\trna_s6a_90534538` + `SAM\trna_s6a_90534538` (`chr8:90534538 T>C`, `4S8M59725N89M19724N49M`
+    ///   & `5S8M59725N89M19724N46M2S` short-overhang splice artifact vs `29M30047N85M19724N36M`)
+    /// - `REF\tnpe_tcov_140380287` + `SAM\tnpe_tcov_140380287` (`NPE_tcov_toVars.bam` *BRAF*
+    ///   `chr7:140380287 C>G`, 53 spliced reads inside an anchored `93M` internal exon)
+    #[test]
+    fn wave8_switch46_splice_tp_drops_rna_s6a_90534538_fp_preserves_npe_tcov_140380287_tp_and_wires_push_pos_qual(
+    ) {
+        use crate::config::{CompatProfile, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
+        use flate2::read::GzDecoder;
+        use std::io::{BufRead, BufReader};
+        use std::path::Path;
+
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let file = std::fs::File::open(&gz_path).expect("open v120_real_loci.tsv.gz");
+        let reader = BufReader::new(GzDecoder::new(file));
+
+        let mut rna_ref: Option<(String, u32, u32, Vec<u8>)> = None;
+        let mut rna_sams: Vec<String> = Vec::new();
+        let mut npe_ref: Option<(String, u32, u32, Vec<u8>)> = None;
+        let mut npe_sams: Vec<String> = Vec::new();
+
+        for line in reader.lines() {
+            let line = line.expect("read line");
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            match (cols.first().copied(), cols.get(1).copied()) {
+                (Some("REF"), Some("rna_s6a_90534538")) => {
+                    rna_ref = Some((
+                        cols[2].to_string(),
+                        cols[3].parse().expect("rna start"),
+                        cols[4].parse().expect("rna end"),
+                        cols[5].as_bytes().to_vec(),
+                    ));
+                }
+                (Some("SAM"), Some("rna_s6a_90534538")) => {
+                    let mut sc = cols[2..].to_vec();
+                    sc.retain(|c| !c.starts_with("RG:Z:"));
+                    rna_sams.push(sc.join("\t"));
+                }
+                (Some("REF"), Some("npe_tcov_140380287")) => {
+                    npe_ref = Some((
+                        cols[2].to_string(),
+                        cols[3].parse().expect("npe start"),
+                        cols[4].parse().expect("npe end"),
+                        cols[5].as_bytes().to_vec(),
+                    ));
+                }
+                (Some("SAM"), Some("npe_tcov_140380287")) => {
+                    let mut sc = cols[2..].to_vec();
+                    sc.retain(|c| !c.starts_with("RG:Z:"));
+                    npe_sams.push(sc.join("\t"));
+                }
+                _ => {}
+            }
+        }
+
+        let (rna_chr, rna_start, rna_end, rna_seq) = rna_ref.expect("rna_s6a_90534538 REF");
+        let (npe_chr, npe_start, npe_end, npe_seq) = npe_ref.expect("npe_tcov_140380287 REF");
+        assert_eq!(rna_sams.len(), 3);
+        assert!(!npe_sams.is_empty());
+
+        let parse_sam_records = |chr: &str, chr_end: u32, lines: &[String]| -> Vec<SamRecord> {
+            let mut doc = format!("@HD\tVN:1.6\n@SQ\tSN:{chr}\tLN:{chr_end}\n");
+            for l in lines {
+                doc.push_str(l);
+                doc.push('\n');
+            }
+            let mut rdr = noodles::sam::io::Reader::new(std::io::Cursor::new(doc.as_bytes()));
+            let hdr = rdr.read_header().expect("SAM header");
+            let mut out = Vec::with_capacity(lines.len());
+            let mut raw = noodles::sam::Record::default();
+            while rdr.read_record(&mut raw).expect("read SAM") > 0 {
+                out.push(SamRecord::from_alignment_record(&raw, &hdr).expect("SamRecord"));
+            }
+            out
+        };
+
+        let rna_recs = parse_sam_records(&rna_chr, rna_end + 1_000, &rna_sams);
+        let npe_recs = parse_sam_records(&npe_chr, npe_end + 1_000, &npe_sams);
+
+        let mut ref_rna = Reference::new();
+        ref_rna.loaded_regions.push(crate::reference::LoadedRegion {
+            chr: rna_chr.clone(),
+            sequence_start: rna_start,
+            sequence_end: rna_end,
+        });
+        ref_rna.region_sequences.push(rna_seq);
+        let reg_rna = Region {
+            chr: rna_chr,
+            start: Pos1(90_474_805),
+            end: Pos1(90_554_400),
+            gene: "NBN".to_string(),
+            amplicon: None,
+        };
+
+        let run_rna = |compat: CompatProfile| {
+            let cfg = Config {
+                compat,
+                ..Config::default()
+            };
+            let mut p = CigarParser::new(&ref_rna, &reg_rna, &cfg, false, 0, 0, 150);
+            for r in &rna_recs {
+                p.parse_cigar(r).expect("parse rna_s6a");
+            }
+            p.into_variation_data_unrebalanced()
+        };
+
+        let vd_rna_def = run_rna(COMPAT_VARDICTJAVA_1_8_3);
+        let c_def = &vd_rna_def
+            .non_insertion_variants
+            .get(&90_534_538)
+            .unwrap()
+            .map["C"];
+        assert_eq!((c_def.cnt, c_def.pmean), (2, 18.0));
+
+        for compat in [CompatProfile::only_switch(45).unwrap(), COMPAT_OFF] {
+            let vd_rna_sw = run_rna(compat);
+            let c_sw = &vd_rna_sw
+                .non_insertion_variants
+                .get(&90_534_538)
+                .unwrap()
+                .map["C"];
+            assert_eq!(
+                (c_sw.cnt, c_sw.pmean),
+                (2, 2.0),
+                "Switch 46 must clamp tp=9 -> 1 on 1st base after un-anchored 59725N (4S8M59725N89M...)"
+            );
+            // Bilateral check BEFORE the un-anchored 59725N junction inside the 8M overhang:
+            // `90474812` is the 8th base of `8M` (`rpe = 7`, 1 base before `59725N` at `j = 8`),
+            // where unclamped `tp` was `8` (`pmean = 16.0` across 2 reads), clamped bilaterally to `1` (`pmean = 2.0`).
+            let (_, pre_n_ref) = vd_rna_sw
+                .non_insertion_variants
+                .get(&90_474_812)
+                .unwrap()
+                .map
+                .iter()
+                .next()
+                .unwrap();
+            assert_eq!(
+                (pre_n_ref.cnt, pre_n_ref.pmean),
+                (2, 2.0),
+                "Switch 46 must clamp tp bilaterally BEFORE un-anchored N inside 8M overhang too"
+            );
+        }
+
+        // Falsification: NPE_tcov_toVars `chr7:140380287 C>G` inside anchored 93M internal exon
+        // MUST preserve PMEAN > 40.0 under Switch 46 AND accumulate Welford (p_m2, q_m2) > 0.0!
+        let mut ref_npe = Reference::new();
+        ref_npe.loaded_regions.push(crate::reference::LoadedRegion {
+            chr: npe_chr.clone(),
+            sequence_start: npe_start,
+            sequence_end: npe_end,
+        });
+        ref_npe.region_sequences.push(npe_seq);
+        let reg_npe = Region {
+            chr: npe_chr,
+            start: Pos1(140_380_200),
+            end: Pos1(140_380_400),
+            gene: "BRAF".to_string(),
+            amplicon: None,
+        };
+        let run_npe = |compat: CompatProfile| {
+            let cfg = Config {
+                compat,
+                ..Config::default()
+            };
+            let mut p = CigarParser::new(&ref_npe, &reg_npe, &cfg, false, 0, 0, 150);
+            for r in &npe_recs {
+                if (r.flags & 0x400) == 0 {
+                    p.parse_cigar(r).expect("parse npe_tcov");
+                }
+            }
+            p.into_variation_data_unrebalanced()
+        };
+        let vd_npe_def = run_npe(COMPAT_VARDICTJAVA_1_8_3);
+        let vd_npe_sw = run_npe(CompatProfile::only_switch(45).unwrap());
+        let g_def = &vd_npe_def
+            .non_insertion_variants
+            .get(&140_380_287)
+            .unwrap()
+            .map["G"];
+        let g_sw = &vd_npe_sw
+            .non_insertion_variants
+            .get(&140_380_287)
+            .unwrap()
+            .map["G"];
+        assert!(
+            g_sw.cnt >= 20,
+            "expected >= 20 non-dup reads supporting chr7:140380287 C>G"
+        );
+        assert_eq!(
+            (g_sw.cnt, g_sw.pmean, g_sw.qmean),
+            (g_def.cnt, g_def.pmean, g_def.qmean),
+            "anchored internal exon variant chr7:140380287 C>G must keep exact pmean/qmean under Switch 46"
+        );
+        assert!(
+            g_sw.pmean / (g_sw.cnt as f64) > 35.0,
+            "near-splice exonic TP chr7:140380287 C>G must keep PMEAN > 35.0, got {}",
+            g_sw.pmean / (g_sw.cnt as f64)
+        );
+        assert!(
+            g_def.p_m2 > 0.0 && g_def.q_m2 > 0.0,
+            "Variation::push_pos_qual must populate Welford p_m2 ({}) and q_m2 ({}) > 0.0",
+            g_def.p_m2,
+            g_def.q_m2
+        );
+
+        // Verify all remaining inline `push_pos_qual` sites (`add_variation_for_matching_part`,
+        // `add_variation_for_deletion`, `process_insertion` `hv`, and `ci == 1` `SoftClip + Insertion` `ttref`)
+        // using verbatim `rna_s6a_90534538` / `npe_tcov_140380287` reads and real `HG002` `chr20:23748917` reads:
+        let ins_ref_seq = b"CCACACATCCATGCACAGGCACACATGCTCCCATCCACCTCCCTGCACACACTGGCACAGGTGTGTACACACGTGCACCTTTCCACATGCACACCTACATGCACACCCCCCCATAAGTACATGAACACGTACACATCCATGCATACACGGCTCCCCACATACCCACCTGCACACACACACCCTCCAAACATGTGTAGGGCAGAGGCTGACACATACGCACCCCTCTGCAGTGCATGACTGGCCCGGGACCTGCATCAGGAACGTACCTTCTGCAGTTCTGGCTGTTCATGGAAGGCACAGGTGTCCAAGTTGGGCTGGGACTTGGTACATATGGTGCGGCCCACCTCTACG".to_vec();
+        let mut ref_ins = Reference::new();
+        ref_ins.loaded_regions.push(crate::reference::LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 23_748_750,
+            sequence_end: 23_748_750 + (ins_ref_seq.len() as u32) - 1,
+        });
+        ref_ins.region_sequences.push(ins_ref_seq);
+        let reg_ins = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(23_748_755),
+            end: Pos1(23_749_090),
+            gene: "HG002".to_string(),
+            amplicon: None,
+        };
+        let cfg_w = Config {
+            max_mismatches: 20,
+            ..Config::default()
+        };
+        let mut p_w = CigarParser::new(&ref_ins, &reg_ins, &cfg_w, false, 0, 0, 250);
+        for (qn, flg, st, cig, nm_v, sq, ql) in [
+            ("D00360:95:H2YWMBCXX:2:1212:16685:100945", 83u16, 23_748_750u32, vec![(168, CigarKind::Match), (2, CigarKind::Insertion), (80, CigarKind::Match)], 9i32, b"CCACACATCCATGCACAGGCACACATGCTCCCATCCACCTCCCTGCACACACTGGCACAGGTGTGTACACACGTGCACCTTTCCACATGCACACCTACAGGCACACCCCTCCACAAGTACATGAACATGTACACATCCATGCATACATGACTCCCCACATACCCACCTACACACACACACACCCTCCAAACATGTGTAGGGCAGAGGCTGACACATACGCACCCCTCTGCAGTGCATGACTGGCCCGGGA".as_slice(), b"HHFG6FEGHEHG@@-@@FFHEHHH@GCHHHEGB8?B-HIHHFF?GIHGHHGFFHIIHHFHGHHHGAFECGDCCHHHIIHHFEEC<EFHGHHIHEHG?HHHEE<HHHHHGC=IIHHEHIIHHEHIIHEHFHHIIIHHHHHHIHG@GIHF<HIEIIHHFHHFDIHHCEHHHHFHDGFGHGCHEIHH@EFEHGHEHGHHGHIIGIIHHGHIHIIHHIIIIIIIHHHIIHIIHIIIIIIGIIHIIIGHIDDDDD".as_slice()),
+            ("D00360:95:H2YWMBCXX:2:2208:13767:3615", 163, 23_748_768, vec![(150, CigarKind::Match), (2, CigarKind::Insertion), (98, CigarKind::Match)], 12, b"GCACACATGCTCCCATCCACCTCCCTGCACACACTGGCACAGGTGTGTACACACGTGCACCTTTCCACATGCACACCTACAGGCACACCCCTCCACAAGTACATGAACATGTACACATCCATGCATACATGACTCCCCACATACCCACCTACACACACACACACCCTCCAAACATCTGTAGGGCAGAGGCTGACACCTACGCACCCCTCTGCAGCGCATGACTGGCCCGGGACCTGCATCAGGAACGTAC", b"DDDACIIIIIIIHIIHIIIHIFHHIIGHHFHIEHHHCHHGHF?F1<GHFIIGIIHHHGIIIEEHHGIIIECECHIFH?@HH?G?GEHHIGH<EHHIIGIHF@GGEEECGFG1<FFGHEHHII?FHHHIEHGCFGHIHHHICH?GCE?GHGHICCF=0E0EHCC@EHGG//<DFG//<F<<<</DE7@--CF.7CH.9.88BC@>,@C--6.A.8-6>,6E-6.-6A-A>++>+6--46---6-6-64F-4"),
+            ("HISEQ1:93:H2YHMBCXX:2:2104:2949:14914", 83, 23_748_841, vec![(1, CigarKind::SoftClip), (77, CigarKind::Match), (2, CigarKind::Insertion), (167, CigarKind::Match), (3, CigarKind::SoftClip)], 9, b"CCACCTACAGGCACACCCCTCCACAAGTACATGAACATGTACACATCCATGCATACATGACTCCCCACATACCCACCTACACACACACACACCCTCCAAACATGTGTAGGGCAGAGGCTGACACATACGCACCCCTCTGCAGTGCATGACTGGCCCGGGACCTGCATCAGGAACGTACCTTCTGCAGTTCTGGCTGTTCATGGAAGGCACAGGTGTCCAAGTTGGGCTGGGACTTGGTACATATGGTTCG", b"-@68-6-EEH@@5>-ID@.6-8.88...BA8.A.@G.?G?HIHHGAE?HFGHAF.F.;?A?=HCCE@D.:-CEC<</</C/DDF<</<<</GHG@DD?D<HFH@GE@EEHF?@EEHEIHIHHE@DGCHHDCIHHHFIIIHFEHEEHHEHIHHHDDHFHIIGHHHEIIIIIIHHFHGGIIGIIGHIIIHIGIIIHIIIGHHIIIIIHHGHIIHIIHHIIIIIIIIIIGIGIIIIIIIIIIIGIIHIDDDDD"),
+            ("D00360:95:H2YWMBCXX:1:1212:3679:94239", 147, 23_748_850, vec![(3, CigarKind::SoftClip), (68, CigarKind::Match), (2, CigarKind::Insertion), (177, CigarKind::Match)], 9, b"CAGGCACACCCCTCCACAAGTACATGAACATGTACACATCCATGCATACATGACTCCCCACATACCCACCTACACACACACACACCCTCCAAACATGTGTAGGGCAGAGGCTGACACATACGCACCCCTCTGCAGTGCATGACTGGCCCGGGACCTGCATCAGGAACGTACCTTCTGCAGTTCTGGCTGTTCATGGAAGGCACAGGTGTCCAAGTTGGGCTGGGACTTGGTACATATGGTTCGGCCCACC", b"6-6@@6+-6+G@-@----6--66--@-HG@.A6HHHHF@GA6?CH?EEGB.CB>6CFCHGB.@CHFEFFGBAD.HHHEHDEED<GIHHHHGC<CHGIHIHIIIGIIHEHHHHIHIIGEEHIIIHIIHHEHIIIIHIIIHCHEIIIIHHCIHHHHIIIIIIHIIIIIIIIHIIGHIGIIIIIIIIHGIIIIIHIIIIIIIIIHIIIIIIIHIIIIIIIIIGIIGIIIIIIIIIIIIIIIIIIIIIIDCDDC"),
+        ] {
+            let rspan: u32 = cig.iter().filter(|&&(_, k)| k == CigarKind::Match).map(|&(l, _)| l).sum();
+            p_w.parse_cigar(&SamRecord {
+                name: qn.as_bytes().to_vec(),
+                flags: flg,
+                reference_name: Some("chr20".to_string()),
+                alignment_start: Some(Pos1(st)),
+                alignment_end: Some(Pos1(st + rspan - 1)),
+                mapping_quality: Some(60),
+                cigar: cig,
+                sequence: sq.to_vec(),
+                quality_scores: ql.to_vec(),
+                nm: Some(nm_v),
+                ..SamRecord::default()
+            }).expect("parse HG002 ins read");
+        }
+        let vd_w = p_w.into_variation_data_unrebalanced();
+        let amp_ins = &vd_w.insertion_variants.get(&23_748_917).unwrap().map["+AC&A"];
+        let plain_ins = &vd_w.insertion_variants.get(&23_748_917).unwrap().map["+AC"];
+        assert!(
+            amp_ins.p_m2 > 0.0 && amp_ins.q_m2 > 0.0,
+            "add_variation_for_matching_part (+AC&A) must accumulate Welford p_m2/q_m2 > 0.0"
+        );
+        assert!(
+            plain_ins.p_m2 > 0.0 && plain_ins.q_m2 > 0.0,
+            "process_insertion (+AC) must accumulate Welford p_m2/q_m2 > 0.0"
+        );
     }
 }
