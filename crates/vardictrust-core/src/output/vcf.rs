@@ -2,33 +2,15 @@
 //! Ports var2vcf_valid.pl.
 
 use crate::config::Config;
-use crate::output::table::{push_java_rounded_compat, push_keep_compat, push_stripped_compat};
+use crate::output::table::{
+    clean_nonneg_sd, push_java_rounded_compat, push_keep_compat, push_stripped_compat,
+    push_vcf_rounded,
+};
 use crate::regions::Region;
 use crate::variations::Variant;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-
-/// Push a rounded float into `buf` matching the active pipeline:
-/// - With `--fisher` (`fisher == true`), `var2vcf_*.pl` consumes Java's
-///   `Utils.getRoundedValueToPrint` strings directly without an intermediate R step
-///   (preserving trailing `.` on fractional values that round to integers, e.g. `"2."`).
-/// - Without `--fisher` (`fisher == false`), `teststrandbias.R` / `testsomatic.R`
-///   parses numeric columns and `write.table` strips both trailing zeros and trailing `.`.
-#[inline]
-fn push_vcf_rounded(
-    buf: &mut String,
-    fisher: bool,
-    value: f64,
-    digits: i32,
-    exact_binary_half_even: bool,
-) {
-    if fisher {
-        push_java_rounded_compat(buf, value, digits, exact_binary_half_even);
-    } else {
-        push_stripped_compat(buf, value, digits, exact_binary_half_even);
-    }
-}
 
 fn validate_vcf_header_inputs(config: &Config) -> io::Result<()> {
     if config.preset.is_some() && config.compat.target != crate::config::CompatTarget::Off {
@@ -1232,9 +1214,12 @@ fn has_non_fisher_valid_filter(
 
     let len_diff = variant.ref_allele.len().abs_diff(variant.var_allele.len());
     if usize::try_from(variant.msint).ok() == Some(len_diff) {
+        let long_msi_c1 = hiaf <= 0.275
+            && msi >= 13.0
+            && (!config.compat.insertion_hicov_and_local_amp_dp || variant.msint == 1);
         if (msi > thr.msi && variant.msint > 1 && af < 0.2)
             || (msi >= 13.0 && variant.msint == 1 && af <= 0.275)
-            || (hiaf <= 0.275 && msi >= 13.0)
+            || long_msi_c1
             || (hiaf <= 0.2 && msi >= 8.0 && variant.msint > 1)
         {
             return true;
@@ -1497,9 +1482,10 @@ fn collect_valid_filters_into<'a>(
         filters.push(FilterTag::Text("Bias"));
     }
 
-    if len_matches_msint
-        && ((hiaf <= 0.275 && msi >= 13.0) || (hiaf <= 0.2 && msi >= 8.0 && variant.msint > 1))
-    {
+    let long_msi_c1 = hiaf <= 0.275
+        && msi >= 13.0
+        && (!config.compat.insertion_hicov_and_local_amp_dp || variant.msint == 1);
+    if len_matches_msint && (long_msi_c1 || (hiaf <= 0.2 && msi >= 8.0 && variant.msint > 1)) {
         filters.push(FilterTag::Text("LongMSI"));
     }
 
@@ -1764,10 +1750,32 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     crate::util::push_i32(buf, variant.rev);
     buf.push_str(";PMEAN=");
     push_vcf_rounded(buf, config.fisher, variant.mean_position, 1, exact_tie);
-    buf.push_str(if variant.pstd { ";PSTD=1" } else { ";PSTD=0" });
+    if config.compat.continuous_pstd_qstd {
+        buf.push_str(";PSTD=");
+        push_vcf_rounded(
+            buf,
+            config.fisher,
+            clean_nonneg_sd(variant.pstd_sd),
+            1,
+            exact_tie,
+        );
+    } else {
+        buf.push_str(if variant.pstd { ";PSTD=1" } else { ";PSTD=0" });
+    }
     buf.push_str(";QUAL=");
     push_vcf_rounded(buf, config.fisher, variant.mean_quality, 1, exact_tie);
-    buf.push_str(if variant.qstd { ";QSTD=1" } else { ";QSTD=0" });
+    if config.compat.continuous_pstd_qstd {
+        buf.push_str(";QSTD=");
+        push_vcf_rounded(
+            buf,
+            config.fisher,
+            clean_nonneg_sd(variant.qstd_sd),
+            1,
+            exact_tie,
+        );
+    } else {
+        buf.push_str(if variant.qstd { ";QSTD=1" } else { ";QSTD=0" });
+    }
     buf.push_str(";SBF=");
     push_vcf_rounded(buf, config.fisher, sbf, 5, exact_tie);
     // ports var2vcf_valid.pl:147-151 + :236 interpolation: "Inf" → 0; a value in
@@ -3096,6 +3104,7 @@ fn paired_qual_col(vd1: i32, qual1: f64, vd2: i32, qual2: f64, nonnegative_means
 struct PairedSampleFmtOpts {
     fisher: bool,
     exact_binary_half_even: bool,
+    continuous_pstd_qstd: bool,
     emit_vd_ad: bool,
     orientation_bias: bool,
 }
@@ -3143,11 +3152,31 @@ fn push_paired_sample_field(
     buf.push(':');
     push_vcf_rounded(buf, fisher, v.mean_position, 1, exact_binary_half_even);
     buf.push(':');
-    buf.push(if v.pstd { '1' } else { '0' });
+    if opts.continuous_pstd_qstd {
+        push_vcf_rounded(
+            buf,
+            fisher,
+            clean_nonneg_sd(v.pstd_sd),
+            1,
+            exact_binary_half_even,
+        );
+    } else {
+        buf.push(if v.pstd { '1' } else { '0' });
+    }
     buf.push(':');
     push_vcf_rounded(buf, fisher, v.mean_quality, 1, exact_binary_half_even);
     buf.push(':');
-    buf.push(if v.qstd { '1' } else { '0' });
+    if opts.continuous_pstd_qstd {
+        push_vcf_rounded(
+            buf,
+            fisher,
+            clean_nonneg_sd(v.qstd_sd),
+            1,
+            exact_binary_half_even,
+        );
+    } else {
+        buf.push(if v.qstd { '1' } else { '0' });
+    }
     buf.push(':');
     push_vcf_rounded(buf, fisher, sbf, 5, exact_binary_half_even);
     buf.push(':');
@@ -3206,6 +3235,7 @@ fn paired_sample_field_into(
         PairedSampleFmtOpts {
             fisher,
             exact_binary_half_even: false,
+            continuous_pstd_qstd: false,
             emit_vd_ad: true,
             orientation_bias: false,
         },
@@ -3733,6 +3763,7 @@ pub fn format_paired_vcf_record(
     let sample_opts = PairedSampleFmtOpts {
         fisher: config.fisher,
         exact_binary_half_even: exact_tie,
+        continuous_pstd_qstd: config.compat.continuous_pstd_qstd,
         emit_vd_ad: !(config.compat.strict_vcf_ad_number_r && alt_is_dot),
         orientation_bias: config.orientation_bias.is_some(),
     };
@@ -9581,5 +9612,176 @@ mod tests {
             sci_hdr_s.contains("AF < 1e-12, SOB >= 0.80, OBP < 1e-15"),
             "sub-1e-10 non-zero thresholds must preserve scientific notation (never '0'):\n{sci_hdr_s}"
         );
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` `chr20:19263033` `T>TTG` (`MSILEN=2, MSI=20,
+    /// HIAF=0.2295, AF=0.2121`) and `Colo829_DUPDiscSV` `chr20:47131663 <DUP>` / realigned indel
+    /// (`pstd = true`, synthetic `pstd_sd = 0.0`).
+    #[test]
+    fn wave8_switch43_longmsi_msint1_and_switch48_continuous_pstd_qstd_with_realigned_sv_guard() {
+        let reg = Region {
+            chr: "chr20".to_string(),
+            start: crate::types::Pos1(19_263_000),
+            end: crate::types::Pos1(19_263_080),
+            gene: "HG002".to_string(),
+            amplicon: None,
+        };
+
+        // 1. Switch 43 LongMSI Clause 1 restriction to msint == 1:
+        // HG002 chr20:19263033 T>TTG has msint=2 == len_diff=2, msi=20.0 >= 13.0, hiaf=0.2295 <= 0.275 (> 0.20), af=0.2121 >= 0.20
+        let mut hg002_str = p2_variant();
+        hg002_str.start_pos = 19_263_033;
+        hg002_str.end_pos = 19_263_033;
+        hg002_str.ref_allele = "T".to_string();
+        hg002_str.var_allele = "TTG".to_string();
+        hg002_str.var_type = "Insertion".to_string();
+        hg002_str.total_pos_cov = 66;
+        hg002_str.pos_coverage = 14;
+        hg002_str.hicnt = 14;
+        hg002_str.hicov = 61;
+        hg002_str.frequency = 0.2121;
+        hg002_str.hi_freq = 0.2295;
+        hg002_str.msi = 20.0;
+        hg002_str.msint = 2;
+        hg002_str.left_seq = "TCCATCACCCACTCCAGCCT".to_string();
+        hg002_str.right_seq = "TGTGTGTGTGTGTGTGTGTG".to_string();
+        hg002_str.pstd = true;
+        hg002_str.qstd = true;
+        hg002_str.pstd_sd = 10.42;
+        hg002_str.qstd_sd = 0.47;
+
+        let mut scratch = String::new();
+        let cfg_vj = Config::default();
+        assert_eq!(
+            filter_variant(&hg002_str, &cfg_vj, 0, None, 1.0, "1.0"),
+            vec!["LongMSI"]
+        );
+        let mut pass_only_vj = cfg_vj.clone();
+        pass_only_vj.vcf_pass_only = true;
+        assert!(matches!(
+            build_single_vcf_event(&mut scratch, &hg002_str, &reg, &pass_only_vj, None),
+            SingleVcfEvent::Skip
+        ));
+
+        for compat in [
+            crate::config::CompatProfile::only_switch(42).unwrap(),
+            crate::config::COMPAT_OFF,
+        ] {
+            let mut cfg = Config {
+                compat,
+                ..Config::default()
+            };
+            assert!(
+                filter_variant(&hg002_str, &cfg, 0, None, 1.0, "1.0").is_empty(),
+                "HG002 chr20:19263033 T>TTG (msint=2, hiaf=0.2295 > 0.20) must PASS under Switch 43"
+            );
+            cfg.vcf_pass_only = true;
+            assert!(matches!(
+                build_single_vcf_event(&mut scratch, &hg002_str, &reg, &cfg, None),
+                SingleVcfEvent::Record(_)
+            ));
+        }
+
+        // Monomer homopolymer (msint == 1, msi == 13.0, hiaf == 0.2295, af == 0.28) MUST still fire LongMSI!
+        let mut monomer = hg002_str.clone();
+        monomer.var_allele = "TT".to_string();
+        monomer.msint = 1;
+        monomer.msi = 13.0;
+        monomer.frequency = 0.28; // > 0.275 so MSI12 doesn't fire, isolating LongMSI Clause 1
+        let cfg_off = Config {
+            compat: crate::config::COMPAT_OFF,
+            ..Config::default()
+        };
+        assert_eq!(
+            filter_variant(&monomer, &cfg_off, 0, None, 1.0, "1.0"),
+            vec!["LongMSI"]
+        );
+
+        // 2. Switch 48 Falsification Guard: Realigned SV / indel with `pstd = true, pstd_sd = 0.0`
+        // (`af = 0.15 < 0.35`, `vd = 3 < 5`) emits `PSTD=0` while `FILTER` stays `PASS` (NEVER `pSTD`)!
+        let mut realigned_sv = p2_variant();
+        realigned_sv.start_pos = 47_131_663;
+        realigned_sv.end_pos = 47_132_100;
+        realigned_sv.ref_allele = "G".to_string();
+        realigned_sv.var_allele = "<DUP>".to_string();
+        realigned_sv.var_type = "Duplication".to_string();
+        realigned_sv.sv = "4-12-1".to_string();
+        realigned_sv.total_pos_cov = 20;
+        realigned_sv.pos_coverage = 3;
+        realigned_sv.hicnt = 3;
+        realigned_sv.hicov = 20;
+        realigned_sv.frequency = 0.15;
+        realigned_sv.hi_freq = 0.15;
+        realigned_sv.pstd = true;
+        realigned_sv.qstd = true;
+        realigned_sv.pstd_sd = 0.0;
+        realigned_sv.qstd_sd = 0.0;
+
+        assert!(
+            filter_variant(&realigned_sv, &cfg_off, 0, None, 1.0, "1.0").is_empty(),
+            "realigned SV with pstd=true, pstd_sd=0.0 must NEVER get FILTER=pSTD"
+        );
+        let sv_line = format_vcf_record(&realigned_sv, &reg, &cfg_off, &[], 1.0, "1.0", None);
+        assert!(sv_line.contains("\tPASS\t"), "{sv_line}");
+        assert!(sv_line.contains(";PSTD=0;"), "{sv_line}");
+        assert!(sv_line.contains(";QSTD=0;"), "{sv_line}");
+
+        // Genuine single-position artifact (pstd = false, pstd_sd = 0.0, af = 0.15 < 0.35) MUST still fire pSTD!
+        let mut true_pstd0 = realigned_sv.clone();
+        true_pstd0.var_allele = "A".to_string();
+        true_pstd0.var_type = "SNV".to_string();
+        true_pstd0.sv.clear();
+        true_pstd0.pstd = false;
+        assert_eq!(
+            filter_variant(&true_pstd0, &cfg_off, 0, None, 1.0, "1.0"),
+            vec!["pSTD"]
+        );
+
+        // Paired somatic realigned indel (vd1 = 3 < 5, pstd = true, pstd_sd = 0.0) also stays PASS
+        let paired_realigned = somatic_sv(realigned_sv, Some(clean_normal()), "StrongSomatic");
+        let prec_sv = format_paired_vcf_record(&paired_realigned, "chr20", &cfg_off);
+        assert_eq!(prec_sv.filter_str(), "PASS", "{}", prec_sv.as_str());
+
+        // 3. Switch 48 continuous formatting in single INFO & paired FORMAT (R-mode vs --fisher)
+        let mut cont_t = hg002_str.clone();
+        cont_t.pstd_sd = 14.24;
+        cont_t.qstd_sd = 2.04;
+        let mut cont_n = clean_normal();
+        cont_n.pstd_sd = 9.0;
+        cont_n.qstd_sd = 1.56;
+        let cont_sv = somatic_sv(cont_t.clone(), Some(cont_n), "Germline");
+
+        for (fisher, want_q_t) in [(false, "2"), (true, "2.")] {
+            let mut cfg_sw48 = Config {
+                compat: crate::config::CompatProfile::only_switch(47).unwrap(),
+                fisher,
+                ..Config::default()
+            };
+            let srec = format_vcf_record(&cont_t, &reg, &cfg_sw48, &[], 1.0, "1.0", None);
+            assert!(
+                srec.contains(&format!(";PSTD=14.2;QUAL=35.5;QSTD={want_q_t};")),
+                "{srec}"
+            );
+            let prec = format_paired_vcf_record(&cont_sv, "chr20", &cfg_sw48);
+            let cols: Vec<&str> = prec.as_str().split('\t').collect();
+            assert!(
+                cols[9].contains(&format!(":14.2:35.5:{want_q_t}:")),
+                "tumor FORMAT: {}",
+                cols[9]
+            );
+            assert!(
+                cols[10].contains(":9:35:1.6:"),
+                "normal FORMAT: {}",
+                cols[10]
+            );
+
+            // Without Switch 48, boolean 1/0 is preserved byte-identically
+            cfg_sw48.compat = crate::config::CompatProfile::without_switch(47).unwrap();
+            let srec_bool = format_vcf_record(&cont_t, &reg, &cfg_sw48, &[], 1.0, "1.0", None);
+            assert!(
+                srec_bool.contains(";PSTD=1;QUAL=35.5;QSTD=1;"),
+                "{srec_bool}"
+            );
+        }
     }
 }

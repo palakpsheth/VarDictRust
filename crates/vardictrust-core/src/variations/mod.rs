@@ -193,6 +193,40 @@ impl Variation {
         self.qmean = new_qmean;
     }
 
+    /// Remove one `(pos, qual)` observation from running sums `(pmean, qmean)` and
+    /// Welford sum-of-squares `(p_m2, q_m2)` **after** `self.cnt` has already been decremented
+    /// from `old_cnt` by `1` (exact inverse of [`Self::push_pos_qual`]).
+    #[inline]
+    pub fn pop_pos_qual(&mut self, pos: f64, qual: f64, old_cnt: i32) {
+        let old_pmean = self.pmean;
+        let old_qmean = self.qmean;
+        let new_pmean = old_pmean - pos;
+        let new_qmean = old_qmean - qual;
+        if self.cnt > 1 && old_cnt > 2 {
+            let n_old = f64::from(old_cnt);
+            let n_new = f64::from(self.cnt);
+            let dp = (pos - (old_pmean / n_old)) * (pos - (new_pmean / n_new));
+            if dp.is_finite() {
+                self.p_m2 = (self.p_m2 - dp).max(0.0);
+            }
+            if !self.p_m2.is_finite() {
+                self.p_m2 = 0.0;
+            }
+            let dq = (qual - (old_qmean / n_old)) * (qual - (new_qmean / n_new));
+            if dq.is_finite() {
+                self.q_m2 = (self.q_m2 - dq).max(0.0);
+            }
+            if !self.q_m2.is_finite() {
+                self.q_m2 = 0.0;
+            }
+        } else {
+            self.p_m2 = 0.0;
+            self.q_m2 = 0.0;
+        }
+        self.pmean = new_pmean;
+        self.qmean = new_qmean;
+    }
+
     /// Increment direction counter.
     /// `is_reverse`: true → increment reverse, false → increment forward.
     /// Ports `Variation.incDir(boolean)`.
@@ -278,10 +312,10 @@ impl Variation {
         nm: f64,
         goodq: f64,
     ) {
+        let old_cnt = self.cnt;
         self.cnt = self.cnt.saturating_sub(1);
         self.dec_dir(is_reverse);
-        self.pmean -= f64::from(read_pos);
-        self.qmean -= base_qual;
+        self.pop_pos_qual(f64::from(read_pos), base_qual, old_cnt);
         self.mqmean -= f64::from(map_qual);
         self.nm -= nm;
         if base_qual >= goodq {
@@ -3525,5 +3559,50 @@ mod debug_tests {
             assert_eq!(parsed, rows.len());
             assert!(spliced > 0, "expected spliced Skip (N) reads in {sam_key}");
         }
+    }
+
+    /// Real-data provenance: GIAB `HG002` GRCh38 `2x250` `chr20:19263033` `+TG` read-position
+    /// and Phred-quality observations (`(tp, qual)` tuples `(42, 37.0)`, `(78, 39.0)`,
+    /// `(96, 38.0)`, `(115, 39.0)`).
+    #[test]
+    fn wave8_switch48_sub_cnt_inverse_welford_downdate() {
+        let obs: [(i32, f64); 4] = [(42, 37.0), (78, 39.0), (96, 38.0), (115, 39.0)];
+        let mut var = Variation::new();
+        for &(tp, q) in &obs {
+            var.add_cnt(false, tp, q, 70, 1.0, 22.5);
+        }
+
+        // Remove interior observation (78, 39.0) -> remaining [(42, 37.0), (96, 38.0), (115, 39.0)]
+        var.sub_cnt(false, 78, 39.0, 70, 1.0, 22.5);
+        let rem3: [(f64, f64); 3] = [(42.0, 37.0), (96.0, 38.0), (115.0, 39.0)];
+        let mean_p3 = rem3.iter().map(|&(p, _)| p).sum::<f64>() / 3.0;
+        let mean_q3 = rem3.iter().map(|&(_, q)| q).sum::<f64>() / 3.0;
+        let want_pm2_3: f64 = rem3.iter().map(|&(p, _)| (p - mean_p3).powi(2)).sum();
+        let want_qm2_3: f64 = rem3.iter().map(|&(_, q)| (q - mean_q3).powi(2)).sum();
+        assert_eq!(var.cnt, 3);
+        assert!(
+            (var.p_m2 - want_pm2_3).abs() < 1e-10,
+            "got p_m2={}, want {want_pm2_3}",
+            var.p_m2
+        );
+        assert!(
+            (var.q_m2 - want_qm2_3).abs() < 1e-10,
+            "got q_m2={}, want {want_qm2_3}",
+            var.q_m2
+        );
+
+        // Remove (115, 39.0) -> remaining [(42, 37.0), (96, 38.0)]
+        var.sub_cnt(false, 115, 39.0, 70, 1.0, 22.5);
+        let want_pm2_2 = (42.0_f64 - 69.0).powi(2) + (96.0_f64 - 69.0).powi(2);
+        let want_qm2_2 = (37.0_f64 - 37.5).powi(2) + (38.0_f64 - 37.5).powi(2);
+        assert_eq!(var.cnt, 2);
+        assert!((var.p_m2 - want_pm2_2).abs() < 1e-10);
+        assert!((var.q_m2 - want_qm2_2).abs() < 1e-10);
+
+        // Removing down to cnt == 1 and cnt == 0 must clamp p_m2 and q_m2 to exact 0.0
+        var.sub_cnt(false, 96, 38.0, 70, 1.0, 22.5);
+        assert_eq!((var.cnt, var.p_m2, var.q_m2), (1, 0.0, 0.0));
+        var.sub_cnt(false, 42, 37.0, 70, 1.0, 22.5);
+        assert_eq!((var.cnt, var.p_m2, var.q_m2), (0, 0.0, 0.0));
     }
 }

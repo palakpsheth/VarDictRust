@@ -147,11 +147,13 @@ impl TableModeStyle {
 }
 
 /// `.var` row formatting configuration pairing the column schema (`TableModeStyle`)
-/// with the rounding tie mode (`exact_binary_half_even`).
+/// with the rounding tie mode (`exact_binary_half_even`) and continuous Welford `PStd`/`QStd`
+/// switch (`continuous_pstd_qstd`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TableFmt {
     style: TableModeStyle,
     exact_binary_half_even: bool,
+    continuous_pstd_qstd: bool,
 }
 
 impl TableFmt {
@@ -160,12 +162,37 @@ impl TableFmt {
         Self {
             style,
             exact_binary_half_even,
+            continuous_pstd_qstd: false,
+        }
+    }
+
+    #[inline]
+    const fn with_compat(style: TableModeStyle, compat: &crate::config::CompatProfile) -> Self {
+        Self {
+            style,
+            exact_binary_half_even: compat.exact_binary_half_even,
+            continuous_pstd_qstd: compat.continuous_pstd_qstd,
         }
     }
 
     #[inline]
     const fn is_fisher(self) -> bool {
         self.style.is_fisher()
+    }
+
+    #[inline]
+    fn push_pstd_qstd(self, buf: &mut String, flag: bool, sd: f64) {
+        if self.continuous_pstd_qstd {
+            push_vcf_rounded(
+                buf,
+                self.is_fisher(),
+                clean_nonneg_sd(sd),
+                1,
+                self.exact_binary_half_even,
+            );
+        } else {
+            buf.push(if flag { '1' } else { '0' });
+        }
     }
 
     #[inline]
@@ -350,11 +377,11 @@ fn push_single_core(
     buf.push('\t');
     fmt.push_float(buf, variant.mean_position, 1);
     buf.push('\t');
-    buf.push(if variant.pstd { '1' } else { '0' });
+    fmt.push_pstd_qstd(buf, variant.pstd, variant.pstd_sd);
     buf.push('\t');
     fmt.push_float(buf, variant.mean_quality, 1);
     buf.push('\t');
-    buf.push(if variant.qstd { '1' } else { '0' });
+    fmt.push_pstd_qstd(buf, variant.qstd, variant.qstd_sd);
     buf.push('\t');
     if fmt.is_fisher() {
         let fisher = crate::stats::FisherExact::new_java(
@@ -817,6 +844,33 @@ pub(crate) fn push_stripped(buf: &mut String, value: f64, digits: i32) {
     push_stripped_compat(buf, value, digits, false);
 }
 
+#[inline]
+pub(crate) fn clean_nonneg_sd(sd: f64) -> f64 {
+    if sd.is_finite() && sd > 0.0 {
+        sd
+    } else {
+        0.0
+    }
+}
+
+/// Push a rounded float into `buf` matching the active Java (`--fisher`) vs R (no-`--fisher`) pipeline:
+/// - With `--fisher` (`fisher == true`), emits `Utils.getRoundedValueToPrint` strings directly.
+/// - Without `--fisher` (`fisher == false`), strips trailing zeros and trailing decimal point.
+#[inline]
+pub(crate) fn push_vcf_rounded(
+    buf: &mut String,
+    fisher: bool,
+    value: f64,
+    digits: i32,
+    exact_binary_half_even: bool,
+) {
+    if fisher {
+        push_java_rounded_compat(buf, value, digits, exact_binary_half_even);
+    } else {
+        push_stripped_compat(buf, value, digits, exact_binary_half_even);
+    }
+}
+
 /// NM cell parameterized by `exact_binary_half_even`: keep-mode 1dp when positive, `"0"` otherwise.
 pub(crate) fn push_nm_compat(buf: &mut String, v: f64, exact_binary_half_even: bool) {
     if v > 0.0 {
@@ -844,11 +898,11 @@ fn push_somatic_sample_cols(buf: &mut String, v: &Variant, fmt: TableFmt) {
     buf.push('\t');
     fmt.push_float(buf, v.mean_position, 1);
     buf.push('\t');
-    buf.push(if v.pstd { '1' } else { '0' });
+    fmt.push_pstd_qstd(buf, v.pstd, v.pstd_sd);
     buf.push('\t');
     fmt.push_float(buf, v.mean_quality, 1);
     buf.push('\t');
-    buf.push(if v.qstd { '1' } else { '0' });
+    fmt.push_pstd_qstd(buf, v.qstd, v.qstd_sd);
     buf.push('\t');
     fmt.push_float(buf, v.mean_mapping_quality, 1);
     buf.push('\t');
@@ -1289,6 +1343,149 @@ pub fn somatic_row_into_compat(
         end_is_variant2,
         fisher,
         exact_binary_half_even,
+    );
+}
+
+pub(crate) fn simple_row_append_with_compat(
+    buf: &mut String,
+    variant: &Variant,
+    region: &Region,
+    sample_name: &str,
+    sv: &str,
+    fisher: bool,
+    compat: &crate::config::CompatProfile,
+) {
+    let style = if fisher {
+        TableModeStyle::Simple38
+    } else {
+        TableModeStyle::Simple36
+    };
+    simple_append_styled(
+        buf,
+        variant,
+        region,
+        sample_name,
+        sv,
+        TableFmt::with_compat(style, compat),
+    );
+}
+
+pub(crate) fn simple_row_into_with_compat(
+    buf: &mut String,
+    variant: &Variant,
+    region: &Region,
+    sample_name: &str,
+    sv: &str,
+    fisher: bool,
+    compat: &crate::config::CompatProfile,
+) {
+    buf.clear();
+    simple_row_append_with_compat(buf, variant, region, sample_name, sv, fisher, compat);
+}
+
+pub(crate) fn amplicon_row_append_with_compat(
+    buf: &mut String,
+    av: &crate::postprocess::amplicon::AmpliconVariant,
+    region: &Region,
+    sample_name: &str,
+    debug: bool,
+    fisher: bool,
+    compat: &crate::config::CompatProfile,
+) {
+    let style = if fisher {
+        TableModeStyle::Amplicon40
+    } else {
+        TableModeStyle::Amplicon38
+    };
+    amplicon_append_styled(
+        buf,
+        av,
+        region,
+        sample_name,
+        debug,
+        TableFmt::with_compat(style, compat),
+    );
+}
+
+pub(crate) fn amplicon_row_into_with_compat(
+    buf: &mut String,
+    av: &crate::postprocess::amplicon::AmpliconVariant,
+    region: &Region,
+    sample_name: &str,
+    debug: bool,
+    fisher: bool,
+    compat: &crate::config::CompatProfile,
+) {
+    buf.clear();
+    amplicon_row_append_with_compat(buf, av, region, sample_name, debug, fisher, compat);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paired somatic row formatter mirrors SomaticOutputVariant 55/61-column arguments plus fisher/compat selectors"
+)]
+pub(crate) fn somatic_row_append_with_compat(
+    buf: &mut String,
+    tumor: &Variant,
+    normal: Option<&Variant>,
+    region: &Region,
+    sample_name: &str,
+    status: &str,
+    sv1: &str,
+    sv2: &str,
+    end_is_variant2: bool,
+    fisher: bool,
+    compat: &crate::config::CompatProfile,
+) {
+    let style = if fisher {
+        TableModeStyle::Somatic61
+    } else {
+        TableModeStyle::Somatic55
+    };
+    somatic_append_styled(
+        buf,
+        tumor,
+        normal,
+        region,
+        sample_name,
+        status,
+        sv1,
+        sv2,
+        end_is_variant2,
+        TableFmt::with_compat(style, compat),
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "paired somatic row formatter mirrors SomaticOutputVariant 55/61-column arguments plus fisher/compat selectors"
+)]
+pub(crate) fn somatic_row_into_with_compat(
+    buf: &mut String,
+    tumor: &Variant,
+    normal: Option<&Variant>,
+    region: &Region,
+    sample_name: &str,
+    status: &str,
+    sv1: &str,
+    sv2: &str,
+    end_is_variant2: bool,
+    fisher: bool,
+    compat: &crate::config::CompatProfile,
+) {
+    buf.clear();
+    somatic_row_append_with_compat(
+        buf,
+        tumor,
+        normal,
+        region,
+        sample_name,
+        status,
+        sv1,
+        sv2,
+        end_is_variant2,
+        fisher,
+        compat,
     );
 }
 
@@ -2627,6 +2824,112 @@ mod tests {
                 "paired somatic amplicon header must emit Somatic columns, got: {h_off_str}"
             );
             assert!(!h_off_str.contains("Ampflag"));
+        }
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` `chr20:19263033` `T>TTGTGTGTGTG` (`PSTD_SD=14.24`,
+    /// `QSTD_SD=2.04`) and FDA `SEQC2` `HCC1395|HCC1395BL` `chr7:151351916` paired somatic row.
+    #[test]
+    fn wave8_switch48_table_fmt_continuous_pstd_qstd_across_all_six_schemas() {
+        let reg = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(19_263_000),
+            end: Pos1(19_263_080),
+            gene: "HG002".to_string(),
+            amplicon: None,
+        };
+        let mut v = Variant::new();
+        v.start_pos = 19_263_033;
+        v.end_pos = 19_263_033;
+        v.ref_allele = "T".to_string();
+        v.var_allele = "TTGTGTGTGTG".to_string();
+        v.var_type = "Insertion".to_string();
+        v.total_pos_cov = 66;
+        v.pos_coverage = 27;
+        v.ref_fwd_cov = 11;
+        v.ref_rev_cov = 12;
+        v.fwd = 14;
+        v.rev = 13;
+        v.genotype = Some("T/+10".to_string());
+        v.frequency = 0.4091;
+        v.bias = "2;2".to_string();
+        v.mean_position = 92.4;
+        v.pstd = true;
+        v.pstd_sd = 14.24;
+        v.mean_quality = 37.2;
+        v.qstd = true;
+        v.qstd_sd = 2.04;
+        v.mean_mapping_quality = 70.0;
+        v.hq_lq_ratio = 54.0;
+        v.hi_freq = 0.4426;
+        v.hicnt = 27;
+        v.hicov = 61;
+
+        let mut n = v.clone();
+        n.pstd_sd = 9.0;
+        n.qstd_sd = 1.56;
+
+        let av = AmpliconVariant {
+            variant: v.clone(),
+            gdamp: 2,
+            tlamp: 2,
+            ncamp: 0,
+            ampflag: false,
+            region: "chr20:19263000-19263080".to_string(),
+            good_variants: Vec::new(),
+            bad_variants: Vec::new(),
+        };
+
+        let compat_vj = crate::config::COMPAT_VARDICTJAVA_1_8_3;
+        let compat_sw48 = crate::config::CompatProfile::only_switch(47).unwrap();
+        let mut buf = String::new();
+
+        for (fisher, want_q) in [(false, "2"), (true, "2.")] {
+            buf.clear();
+            simple_row_append_with_compat(&mut buf, &v, &reg, "HG002", "", fisher, &compat_vj);
+            let cols_vj: Vec<&str> = buf.split('\t').collect();
+            assert_eq!((cols_vj[17], cols_vj[19]), ("1", "1"));
+
+            buf.clear();
+            simple_row_append_with_compat(&mut buf, &v, &reg, "HG002", "", fisher, &compat_sw48);
+            let cols_sw: Vec<&str> = buf.split('\t').collect();
+            assert_eq!(cols_sw.len(), if fisher { 38 } else { 36 });
+            assert_eq!((cols_sw[17], cols_sw[19]), ("14.2", want_q));
+
+            buf.clear();
+            amplicon_row_append_with_compat(
+                &mut buf,
+                &av,
+                &reg,
+                "HG002",
+                false,
+                fisher,
+                &compat_sw48,
+            );
+            let acols: Vec<&str> = buf.split('\t').collect();
+            assert_eq!(acols.len(), if fisher { 40 } else { 38 });
+            assert_eq!((acols[17], acols[19]), ("14.2", want_q));
+
+            buf.clear();
+            somatic_row_append_with_compat(
+                &mut buf,
+                &v,
+                Some(&n),
+                &reg,
+                "SEQC2",
+                "Germline",
+                "",
+                "",
+                false,
+                fisher,
+                &compat_sw48,
+            );
+            let scols: Vec<&str> = buf.split('\t').collect();
+            assert_eq!(scols.len(), if fisher { 61 } else { 55 });
+            assert_eq!((scols[17], scols[19]), ("14.2", want_q));
+            let n_pstd_idx = if fisher { 37 } else { 35 };
+            let n_qstd_idx = if fisher { 39 } else { 37 };
+            assert_eq!((scols[n_pstd_idx], scols[n_qstd_idx]), ("9", "1.6"));
         }
     }
 }

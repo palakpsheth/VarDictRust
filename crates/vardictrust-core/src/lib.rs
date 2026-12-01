@@ -7223,14 +7223,14 @@ fn run_with_writer_inner<W: EngineWriter>(
                 let ids = build_simple_seam_split_var_identities(&variants);
                 for ((_, v), id) in variants.into_iter().zip(ids) {
                     let mut line = String::new();
-                    crate::output::table::simple_row_into_compat(
+                    crate::output::table::simple_row_into_with_compat(
                         &mut line,
                         &v,
                         region,
                         &config.sample,
                         &v.sv,
                         config.fisher,
-                        exact_tie,
+                        &config.compat,
                     );
                     if config.crispr_cutting_site.unwrap_or(0) != 0 {
                         line.push('\t');
@@ -7522,18 +7522,17 @@ fn run_with_writer_inner<W: EngineWriter>(
                 && (config_clone.compat.canonical_sv_vcf_anchoring
                     || config_clone.compat.standard_dup_symbolic_alt);
             if config_clone.emit_intermediate {
-                let exact_tie = config_clone.compat.exact_binary_half_even;
                 if !is_split_tile {
                     let mut block = String::with_capacity(variants.len().saturating_mul(256));
                     for v in variants {
-                        crate::output::table::simple_row_append_compat(
+                        crate::output::table::simple_row_append_with_compat(
                             &mut block,
                             &v,
                             &builder_region,
                             &config_clone.sample,
                             &v.sv,
                             config_clone.fisher,
-                            exact_tie,
+                            &config_clone.compat,
                         );
                         if config_clone.crispr_cutting_site.unwrap_or(0) != 0 {
                             block.push('\t');
@@ -7552,14 +7551,14 @@ fn run_with_writer_inner<W: EngineWriter>(
                     let ids = build_simple_split_var_identities(&variants, is_split_tile);
                     for (v, id) in variants.into_iter().zip(ids) {
                         let mut line = String::new();
-                        crate::output::table::simple_row_into_compat(
+                        crate::output::table::simple_row_into_with_compat(
                             &mut line,
                             &v,
                             &builder_region,
                             &config_clone.sample,
                             &v.sv,
                             config_clone.fisher,
-                            exact_tie,
+                            &config_clone.compat,
                         );
                         if config_clone.crispr_cutting_site.unwrap_or(0) != 0 {
                             line.push('\t');
@@ -8335,14 +8334,14 @@ fn run_amplicon<W: EngineWriter>(
             if config_clone.emit_intermediate {
                 let mut block = String::with_capacity(results.len().saturating_mul(256));
                 for av in results {
-                    crate::output::table::amplicon_row_append_compat(
+                    crate::output::table::amplicon_row_append_with_compat(
                         &mut block,
                         &av,
                         current_region,
                         &config_clone.sample,
                         config_clone.debug,
                         config_clone.fisher,
-                        exact_tie,
+                        &config_clone.compat,
                     );
                     block.push('\n');
                 }
@@ -8457,14 +8456,14 @@ fn run_amplicon<W: EngineWriter>(
                                         return Ok(());
                                     }
                                 }
-                                crate::output::table::amplicon_row_into_compat(
+                                crate::output::table::amplicon_row_into_with_compat(
                                     &mut row_buf,
                                     &av,
                                     current_region,
                                     &config.sample,
                                     config.debug,
                                     config.fisher,
-                                    exact_tie,
+                                    &config.compat,
                                 );
                                 write_output_line(writer, &row_buf)
                             },
@@ -8768,7 +8767,7 @@ fn run_somatic<W: EngineWriter>(
             let mut rows = Vec::with_capacity(somatic_variants.len());
             for (origin_pos, sv) in somatic_variants {
                 let mut line = String::new();
-                crate::output::table::somatic_row_into_compat(
+                crate::output::table::somatic_row_into_with_compat(
                     &mut line,
                     &sv.variant1,
                     sv.variant2.as_ref(),
@@ -8779,7 +8778,7 @@ fn run_somatic<W: EngineWriter>(
                     &sv.sv2,
                     sv.end_is_variant2,
                     config.fisher,
-                    exact_tie,
+                    &config.compat,
                 );
                 if config.debug {
                     line.push('\t');
@@ -9431,7 +9430,7 @@ fn run_somatic<W: EngineWriter>(
                     let mut rows = Vec::with_capacity(somatic_variants.len());
                     for sv in somatic_variants {
                         let mut line = String::new();
-                        crate::output::table::somatic_row_into_compat(
+                        crate::output::table::somatic_row_into_with_compat(
                             &mut line,
                             &sv.variant1,
                             sv.variant2.as_ref(),
@@ -9442,7 +9441,7 @@ fn run_somatic<W: EngineWriter>(
                             &sv.sv2,
                             sv.end_is_variant2,
                             config_clone.fisher,
-                            exact_tie,
+                            &config_clone.compat,
                         );
                         // ports SomaticOutputVariant.java:80, 193-194 (DEBUG = beginVariant.DEBUG)
                         if config_clone.debug {
@@ -9815,10 +9814,9 @@ fn format_unsplit_somatic_var_block(
     region: &crate::regions::Region,
     config: &config::Config,
 ) -> String {
-    let exact_tie = config.compat.exact_binary_half_even;
     let mut block = String::with_capacity(somatic_variants.len().saturating_mul(384));
     for sv in somatic_variants {
-        crate::output::table::somatic_row_append_compat(
+        crate::output::table::somatic_row_append_with_compat(
             &mut block,
             &sv.variant1,
             sv.variant2.as_ref(),
@@ -9829,7 +9827,7 @@ fn format_unsplit_somatic_var_block(
             &sv.sv2,
             sv.end_is_variant2,
             config.fisher,
-            exact_tie,
+            &config.compat,
         );
         // ports SomaticOutputVariant.java:80, 193-194 (DEBUG = beginVariant.DEBUG)
         if config.debug {

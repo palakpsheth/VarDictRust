@@ -330,6 +330,93 @@ fn scale_sub_u32(val: u32, factor_f: f64) -> u32 {
         .clamp(0, i64::from(u32::MAX)) as u32
 }
 
+/// Chan, Golub, & LeVeque (1979) parallel Welford $M_2$ merge of disjoint accumulators
+/// `(n_a, sum_a, m2_a)` and `(n_b, sum_b, m2_b)`.
+#[inline]
+pub(crate) fn chan_combine_m2(
+    n_a: i32,
+    sum_a: f64,
+    m2_a: f64,
+    n_b: i32,
+    sum_b: f64,
+    m2_b: f64,
+) -> f64 {
+    let clean_a = if n_a > 1 && m2_a.is_finite() {
+        m2_a.max(0.0)
+    } else {
+        0.0
+    };
+    let clean_b = if n_b > 1 && m2_b.is_finite() {
+        m2_b.max(0.0)
+    } else {
+        0.0
+    };
+    if n_b <= 0 {
+        return clean_a;
+    }
+    if n_a <= 0 {
+        return clean_b;
+    }
+    let na = f64::from(n_a);
+    let nb = f64::from(n_b);
+    let nab = na + nb;
+    let delta = (sum_b / nb) - (sum_a / na);
+    let cross = delta * delta * (na * nb / nab);
+    let out = clean_a
+        + clean_b
+        + if cross.is_finite() && cross > 0.0 {
+            cross
+        } else {
+            0.0
+        };
+    if out.is_finite() {
+        out.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Inverse Chan parallel Welford $M_2$ downdate removing sub-sample `(nb_eff, sum_b, m2_b)`
+/// from `(n_ab, sum_ab, m2_ab)` leaving `n_a_new` observations.
+#[inline]
+pub(crate) fn chan_remove_m2(
+    n_ab: i32,
+    sum_ab: f64,
+    m2_ab: f64,
+    n_a_new: i32,
+    nb_eff: f64,
+    sum_b: f64,
+    m2_b: f64,
+) -> f64 {
+    if n_a_new <= 1 || !m2_ab.is_finite() || m2_ab <= 0.0 {
+        return 0.0;
+    }
+    if !nb_eff.is_finite() || nb_eff <= 0.0 || n_ab <= n_a_new {
+        return m2_ab.max(0.0);
+    }
+    let na = f64::from(n_a_new);
+    let nab = na + nb_eff;
+    let sum_a = sum_ab - sum_b;
+    let delta = (sum_b / nb_eff) - (sum_a / na);
+    let cross = delta * delta * (na * nb_eff / nab);
+    let clean_b = if m2_b.is_finite() && m2_b > 0.0 {
+        m2_b
+    } else {
+        0.0
+    };
+    let clean_cross = if cross.is_finite() && cross > 0.0 {
+        cross
+    } else {
+        0.0
+    };
+    let out = m2_ab - clean_b - clean_cross;
+    if out.is_finite() && out > 0.0 {
+        out
+    } else {
+        0.0
+    }
+}
+
 /// Correct counts for negative values.
 ///
 /// Ports `VariationUtils.correctCnt`.
@@ -358,6 +445,12 @@ pub fn correct_cnt(var_to_correct: &mut Variation) {
     if var_to_correct.get_dir(false) < 0 {
         var_to_correct.fwd = 0;
     }
+    if var_to_correct.cnt <= 1 || !var_to_correct.p_m2.is_finite() || var_to_correct.p_m2 < 0.0 {
+        var_to_correct.p_m2 = 0.0;
+    }
+    if var_to_correct.cnt <= 1 || !var_to_correct.q_m2.is_finite() || var_to_correct.q_m2 < 0.0 {
+        var_to_correct.q_m2 = 0.0;
+    }
 }
 
 /// Adjust the count.
@@ -370,6 +463,22 @@ pub fn adj_cnt(
     variant: &Variation,
     reference_var: Option<&mut Variation>,
 ) {
+    var_to_add.p_m2 = chan_combine_m2(
+        var_to_add.cnt,
+        var_to_add.pmean,
+        var_to_add.p_m2,
+        variant.cnt,
+        variant.pmean,
+        variant.p_m2,
+    );
+    var_to_add.q_m2 = chan_combine_m2(
+        var_to_add.cnt,
+        var_to_add.qmean,
+        var_to_add.q_m2,
+        variant.cnt,
+        variant.qmean,
+        variant.q_m2,
+    );
     var_to_add.cnt = var_to_add.cnt.saturating_add(variant.cnt);
     var_to_add.extracnt = var_to_add.extracnt.saturating_add(variant.cnt);
     var_to_add.hicnt = var_to_add.hicnt.saturating_add(variant.hicnt);
@@ -390,7 +499,38 @@ pub fn adj_cnt(
     var_to_add.duplex_cnt = var_to_add.duplex_cnt.saturating_add(variant.duplex_cnt);
 
     if let Some(ref_var) = reference_var {
+        let old_ref_cnt = ref_var.cnt;
+        let old_ref_pmean = ref_var.pmean;
+        let old_ref_qmean = ref_var.qmean;
+        let sub_pm2 = if variant.cnt > 1 && variant.p_m2.is_finite() {
+            variant.p_m2.max(0.0)
+        } else {
+            0.0
+        };
+        let sub_qm2 = if variant.cnt > 1 && variant.q_m2.is_finite() {
+            variant.q_m2.max(0.0)
+        } else {
+            0.0
+        };
         ref_var.cnt = ref_var.cnt.saturating_sub(variant.cnt);
+        ref_var.p_m2 = chan_remove_m2(
+            old_ref_cnt,
+            old_ref_pmean,
+            ref_var.p_m2,
+            ref_var.cnt,
+            f64::from(variant.cnt),
+            variant.pmean,
+            sub_pm2,
+        );
+        ref_var.q_m2 = chan_remove_m2(
+            old_ref_cnt,
+            old_ref_qmean,
+            ref_var.q_m2,
+            ref_var.cnt,
+            f64::from(variant.cnt),
+            variant.qmean,
+            sub_qm2,
+        );
         ref_var.hicnt = ref_var.hicnt.saturating_sub(variant.hicnt);
         ref_var.locnt = ref_var.locnt.saturating_sub(variant.locnt);
         ref_var.pmean -= variant.pmean;
@@ -445,6 +585,13 @@ pub fn adj_ref_factor(ref_var: &mut Variation, mut factor_f: f64) {
     ref_var.pmean -= ref_var.pmean * factor_cnt;
     ref_var.qmean -= ref_var.qmean * factor_cnt;
     ref_var.mqmean -= ref_var.mqmean * factor_cnt;
+    if ref_var.cnt <= 1 {
+        ref_var.p_m2 = 0.0;
+        ref_var.q_m2 = 0.0;
+    } else {
+        ref_var.p_m2 -= ref_var.p_m2 * factor_cnt;
+        ref_var.q_m2 -= ref_var.q_m2 * factor_cnt;
+    }
 
     ref_var.nm -= factor_f * ref_var.nm;
     ref_var.sub_dir(true, (factor_f * (ref_var.get_dir(true) as f64)) as i32);
@@ -474,7 +621,44 @@ pub fn adj_ref_cnt(tv: &Variation, ref_var: &mut Variation, len: i32) {
         f = 1.0;
     }
 
+    let old_ref_cnt = ref_var.cnt;
+    let old_ref_pmean = ref_var.pmean;
+    let old_ref_qmean = ref_var.qmean;
     ref_var.cnt = ref_var.cnt.saturating_sub((f * (tv.cnt as f64)) as i32);
+    if tv.cnt > 0 && f > 0.0 {
+        let nb_eff = f * f64::from(tv.cnt);
+        let sub_pm2 = if tv.cnt > 1 && tv.p_m2.is_finite() {
+            f * tv.p_m2.max(0.0)
+        } else {
+            0.0
+        };
+        let sub_qm2 = if tv.cnt > 1 && tv.q_m2.is_finite() {
+            f * tv.q_m2.max(0.0)
+        } else {
+            0.0
+        };
+        ref_var.p_m2 = chan_remove_m2(
+            old_ref_cnt,
+            old_ref_pmean,
+            ref_var.p_m2,
+            ref_var.cnt,
+            nb_eff,
+            f * tv.pmean,
+            sub_pm2,
+        );
+        ref_var.q_m2 = chan_remove_m2(
+            old_ref_cnt,
+            old_ref_qmean,
+            ref_var.q_m2,
+            ref_var.cnt,
+            nb_eff,
+            f * tv.qmean,
+            sub_qm2,
+        );
+    } else if ref_var.cnt <= 1 {
+        ref_var.p_m2 = 0.0;
+        ref_var.q_m2 = 0.0;
+    }
     ref_var.hicnt = ref_var.hicnt.saturating_sub((f * (tv.hicnt as f64)) as i32);
     ref_var.locnt = ref_var.locnt.saturating_sub((f * (tv.locnt as f64)) as i32);
     ref_var.pmean -= f * tv.pmean;
@@ -1676,5 +1860,119 @@ pub(crate) mod tests {
         );
         adj_ref_factor(&mut sat_ref, f64::INFINITY);
         assert_eq!((sat_ref.f1r2, sat_ref.f2r1, sat_ref.duplex_cnt), (0, 0, 0));
+    }
+
+    /// Real-data provenance: GIAB `HG002` GRCh38 `2x250` `chr20:19263033` & `chr20:23748918`
+    /// read-position and Phred-quality observations (`batch_a` aligned pileup + `batch_b`
+    /// soft-clip realigned overhang).
+    #[test]
+    fn wave8_switch48_chan_parallel_welford_adj_cnt_ref_factor_and_correct_cnt() {
+        use crate::variations::ReadOrientation;
+
+        let batch_a: [(i32, f64); 3] = [(38, 36.0), (74, 38.0), (108, 39.0)];
+        let batch_b: [(i32, f64); 2] = [(55, 37.0), (95, 40.0)];
+
+        let mut var_a = Variation::new();
+        for &(tp, q) in &batch_a {
+            add_cnt(
+                &mut var_a,
+                false,
+                tp,
+                q,
+                70,
+                1.0,
+                22.5,
+                ReadOrientation::F1R2,
+            );
+        }
+        let mut var_b = Variation::new();
+        for &(tp, q) in &batch_b {
+            add_cnt(
+                &mut var_b,
+                true,
+                tp,
+                q,
+                70,
+                1.0,
+                22.5,
+                ReadOrientation::F2R1,
+            );
+        }
+        let mut combined_single = Variation::new();
+        for &(tp, q) in batch_a.iter().chain(batch_b.iter()) {
+            add_cnt(
+                &mut combined_single,
+                false,
+                tp,
+                q,
+                70,
+                1.0,
+                22.5,
+                ReadOrientation::Unpaired,
+            );
+        }
+
+        let want_a_pm2 = var_a.p_m2;
+        let want_a_qm2 = var_a.q_m2;
+        let mut ref_superset = combined_single.clone();
+        let mut dst = var_a.clone();
+        adj_cnt(&mut dst, &var_b, Some(&mut ref_superset));
+
+        assert_eq!(dst.cnt, 5);
+        assert!(
+            (dst.p_m2 - combined_single.p_m2).abs() < 1e-10,
+            "Chan merge p_m2={}, want {}",
+            dst.p_m2,
+            combined_single.p_m2
+        );
+        assert!(
+            (dst.q_m2 - combined_single.q_m2).abs() < 1e-10,
+            "Chan merge q_m2={}, want {}",
+            dst.q_m2,
+            combined_single.q_m2
+        );
+        assert_eq!(ref_superset.cnt, 3);
+        assert!(
+            (ref_superset.p_m2 - want_a_pm2).abs() < 1e-10,
+            "Chan inverse downdate ref p_m2={}, want {want_a_pm2}",
+            ref_superset.p_m2
+        );
+        assert!(
+            (ref_superset.q_m2 - want_a_qm2).abs() < 1e-10,
+            "Chan inverse downdate ref q_m2={}, want {want_a_qm2}",
+            ref_superset.q_m2
+        );
+
+        // adj_ref_cnt with len = 1 (f = 1.0) matches exact Chan subset downdate
+        let mut ref_for_cnt = combined_single.clone();
+        adj_ref_cnt(&var_b, &mut ref_for_cnt, 1);
+        assert_eq!(ref_for_cnt.cnt, 3);
+        assert!((ref_for_cnt.p_m2 - want_a_pm2).abs() < 1e-10);
+        assert!((ref_for_cnt.q_m2 - want_a_qm2).abs() < 1e-10);
+
+        // adj_ref_factor scales M2 proportionally with remaining count and zeroes at cnt <= 1
+        let mut ref_scaled = combined_single.clone();
+        adj_ref_factor(&mut ref_scaled, 0.4); // 5 -> 3 (factor_cnt = 0.4)
+        assert_eq!(ref_scaled.cnt, 3);
+        assert!((ref_scaled.p_m2 - combined_single.p_m2 * 0.6).abs() < 1e-10);
+        assert!((ref_scaled.q_m2 - combined_single.q_m2 * 0.6).abs() < 1e-10);
+        adj_ref_factor(&mut ref_scaled, 0.8); // 3 -> 1 -> zeroes M2
+        assert_eq!(
+            (ref_scaled.cnt, ref_scaled.p_m2, ref_scaled.q_m2),
+            (1, 0.0, 0.0)
+        );
+
+        // correct_cnt clamps negative / non-finite / cnt <= 1 M2 to 0.0
+        let mut bad = Variation::new();
+        bad.cnt = 4;
+        bad.p_m2 = -5.0;
+        bad.q_m2 = f64::NAN;
+        correct_cnt(&mut bad);
+        assert_eq!((bad.p_m2, bad.q_m2), (0.0, 0.0));
+        bad.cnt = 1;
+        bad.p_m2 = 42.0;
+        bad.q_m2 = f64::INFINITY;
+        correct_cnt(&mut bad);
+        assert_eq!((bad.p_m2, bad.q_m2), (0.0, 0.0));
     }
 }
