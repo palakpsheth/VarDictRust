@@ -5330,9 +5330,7 @@ pub fn realignlgins(
             }
 
             if config.compat.complex_indel_and_lgins_concordance
-                && !lgins_bi0_template_concordant_3(
-                    &seq, &extra, p, bi, orig_bi, shift5, reference, chr,
-                )
+                && !lgins_bi0_template_concordant_3(&seq, &extra, orig_bi, reference, chr)
             {
                 continue;
             }
@@ -5889,17 +5887,10 @@ fn lgins_bi0_template_concordant_5(
     compared == 0 || (mm <= 3 && (mm as f64) < 0.15 * (compared as f64))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "checks 3' bi==0 full-clip template concordance across shift5, extra, and partner breakpoint"
-)]
 fn lgins_bi0_template_concordant_3(
     seq: &[u8],
     extra: &[u8],
-    p: i32,
-    bi: i32,
     orig_bi: i32,
-    shift5: i32,
     reference: &Reference,
     chr: &str,
 ) -> bool {
@@ -5909,61 +5900,21 @@ fn lgins_bi0_template_concordant_3(
     }
     let mut compared: u32 = 0;
     let mut mm: u32 = 0;
-    if shift5 > 0 && !extra.is_empty() {
-        let tmpl_at = |idx: usize| -> Option<u8> {
-            if let Some(&eb) = extra.get(idx) {
-                Some(eb)
-            } else {
-                let off = i32::try_from(idx.saturating_sub(extra.len())).ok()?;
-                let rpos = u32::try_from(bi.checked_add(off)?).ok()?;
-                reference.get_base(chr, rpos)
-            }
+    for (k, &sb) in keep.iter().enumerate() {
+        let Ok(ki) = i32::try_from(k) else {
+            break;
         };
-        for s in 0..(shift5.max(0) as usize) {
-            let Some(p_off) = i32::try_from(s)
-                .ok()
-                .and_then(|so| p.checked_add(so))
-                .and_then(|rp| u32::try_from(rp).ok())
-            else {
-                break;
-            };
-            if let (Some(actual), Some(expected)) = (reference.get_base(chr, p_off), tmpl_at(s)) {
-                if actual != b'N' && actual != b'n' && expected != b'N' && expected != b'n' {
-                    compared = compared.saturating_add(1);
-                    if !actual.eq_ignore_ascii_case(&expected) {
-                        mm = mm.saturating_add(1);
-                    }
-                }
-            }
-        }
-        let sh_u = shift5.max(0) as usize;
-        for (k, &sb) in seq.iter().enumerate() {
-            if let Some(expected) = tmpl_at(sh_u.saturating_add(k)) {
-                if sb != b'N' && sb != b'n' && expected != b'N' && expected != b'n' {
-                    compared = compared.saturating_add(1);
-                    if !sb.eq_ignore_ascii_case(&expected) {
-                        mm = mm.saturating_add(1);
-                    }
-                }
-            }
-        }
-    } else {
-        for (k, &sb) in keep.iter().enumerate() {
-            let Ok(ki) = i32::try_from(k) else {
-                break;
-            };
-            let Some(rpos) = orig_bi
-                .checked_add(ki)
-                .and_then(|rp| u32::try_from(rp).ok())
-            else {
-                break;
-            };
-            if let Some(rb) = reference.get_base(chr, rpos) {
-                if rb != b'N' && rb != b'n' && sb != b'N' && sb != b'n' {
-                    compared = compared.saturating_add(1);
-                    if !rb.eq_ignore_ascii_case(&sb) {
-                        mm = mm.saturating_add(1);
-                    }
+        let Some(rpos) = orig_bi
+            .checked_add(ki)
+            .and_then(|rp| u32::try_from(rp).ok())
+        else {
+            break;
+        };
+        if let Some(rb) = reference.get_base(chr, rpos) {
+            if rb != b'N' && rb != b'n' && sb != b'N' && sb != b'n' {
+                compared = compared.saturating_add(1);
+                if !rb.eq_ignore_ascii_case(&sb) {
+                    mm = mm.saturating_add(1);
                 }
             }
         }
@@ -7041,15 +6992,19 @@ pub fn adjust_mnp(
                                 continue;
                             }
                             tracked_left = tracked_left.saturating_add(bkt_cnt);
-                            let dst_ck = crate::variations::MnpContextKey {
-                                unwalked_cov_gap: ck.unwalked_cov_gap,
-                                ..Default::default()
+                            let dst_ck = if config.compat.mnp_cis_haplotype_phasing {
+                                ck
+                            } else {
+                                crate::variations::MnpContextKey {
+                                    unwalked_cov_gap: ck.unwalked_cov_gap,
+                                    ..Default::default()
+                                }
                             };
                             let entry = dst_site.entry(dst_ck).or_default();
                             *entry = entry.saturating_add(bkt_cnt);
                         }
                     }
-                    let residual_left = tref_clone.cnt.saturating_sub(tracked_left);
+                    let residual_left = tref_clone.cnt.saturating_sub(tracked_left).max(0);
                     if residual_left > 0 {
                         let dst_ck = crate::variations::MnpContextKey::default();
                         let entry = dst_site.entry(dst_ck).or_default();
@@ -7150,17 +7105,8 @@ pub fn adjust_mnp(
                                         }
                                     }
                                 }
-                                let quant_shifted_gap = if did_not_cover_pos {
-                                    0
-                                } else {
-                                    crate::variations::quantize_mnp_cov_gap(
-                                        ck.unwalked_cov_gap.saturating_sub(k as u32),
-                                    )
-                                };
-                                let dst_ck = crate::variations::MnpContextKey {
-                                    unwalked_cov_gap: quant_shifted_gap,
-                                    ..Default::default()
-                                };
+                                let dst_ck =
+                                    shift_mnp_context_key_upstream(ck, k, did_not_cover_pos);
                                 let entry = folded_obs.entry(dst_ck).or_default();
                                 *entry = entry.saturating_add(bkt_cnt);
                             } else {
@@ -7170,7 +7116,7 @@ pub fn adjust_mnp(
                         }
                     }
 
-                    let residual_right = tref_clone.cnt.saturating_sub(tracked_obs_cnt);
+                    let residual_right = tref_clone.cnt.saturating_sub(tracked_obs_cnt).max(0);
                     let fold_cnt = fold_tracked_cnt.saturating_add(residual_right);
                     cov_inc_cnt = cov_inc_cnt.saturating_add(residual_right);
 
@@ -7242,9 +7188,17 @@ pub fn adjust_mnp(
                         if let Some(right_vars) =
                             var_data.non_insertion_variants.get_mut(&right_pos)
                         {
-                            if let Some(slot) = right_vars.map.get_mut(&right) {
+                            if rem_part.cnt == 0 {
+                                right_vars.map.shift_remove(&right);
+                            } else if let Some(slot) = right_vars.map.get_mut(&right) {
                                 *slot = rem_part;
                             }
+                        }
+                    } else if tref_clone.cnt == 0 {
+                        if let Some(right_vars) =
+                            var_data.non_insertion_variants.get_mut(&right_pos)
+                        {
+                            right_vars.map.shift_remove(&right);
                         }
                     }
                 } else {
@@ -7997,11 +7951,60 @@ fn push_stripping_caret_digits_and_markers(dst: &mut String, s: &str) {
     }
 }
 
-/// Splits `total` into `(fold_part, rem_part)` for `0 < fold_cnt < total.cnt` with exact
+/// Shifts `ck` from `right_pos` upstream by `k` (`position = right_pos - k`) when folding a
+/// cis `RIGHT CHECK` bucket into `(position, vn)` (`Switch 44`,
+/// `CompatProfile::mnp_cis_haplotype_phasing`).
+fn shift_mnp_context_key_upstream(
+    ck: crate::variations::MnpContextKey,
+    k: usize,
+    did_not_cover_pos: bool,
+) -> crate::variations::MnpContextKey {
+    let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
+    let quant_shifted_gap = if did_not_cover_pos {
+        0
+    } else {
+        crate::variations::quantize_mnp_cov_gap(ck.unwalked_cov_gap.saturating_sub(k_u32))
+    };
+    if !did_not_cover_pos && k <= crate::variations::MNP_CTX_WINDOW && usize::from(ck.up_len) >= k {
+        let new_len = usize::from(ck.up_len)
+            .saturating_sub(k)
+            .min(crate::variations::MNP_CTX_WINDOW);
+        let mut up_seq = [0u8; crate::variations::MNP_CTX_WINDOW];
+        let mut up_anchor_len = [0u8; crate::variations::MNP_CTX_WINDOW];
+        for u in 0..new_len {
+            if let (Some(dst), Some(&src)) = (up_seq.get_mut(u), ck.up_seq.get(u + k)) {
+                *dst = src;
+            }
+            if let (Some(dst), Some(&src)) = (up_anchor_len.get_mut(u), ck.up_anchor_len.get(u + k))
+            {
+                *dst = src;
+            }
+        }
+        crate::variations::MnpContextKey {
+            unwalked_cov_gap: quant_shifted_gap,
+            up_len: u8::try_from(new_len).unwrap_or(0),
+            up_seq,
+            up_hq_mask: ck.up_hq_mask.checked_shr(k_u32).unwrap_or(0),
+            up_cov_mask: ck.up_cov_mask.checked_shr(k_u32).unwrap_or(0),
+            up_anchor_len,
+            up_anchor_is_ref: ck.up_anchor_is_ref.checked_shr(k_u32).unwrap_or(0),
+        }
+    } else {
+        crate::variations::MnpContextKey {
+            unwalked_cov_gap: quant_shifted_gap,
+            ..Default::default()
+        }
+    }
+}
+
+/// Splits `total` into `(fold_part, rem_part)` for `0 < fold_cnt <= total.cnt` with exact
 /// remainder conservation (`fold_part + rem_part == total`) across counts, strand/HQ sums,
 /// orientation/duplex counts, means, and Welford `(p_m2, q_m2)` (`Switch 44`).
 fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variation) {
-    let total_cnt = total.cnt.max(1);
+    if total.cnt <= 0 {
+        return (Variation::new(), Variation::new());
+    }
+    let total_cnt = total.cnt;
     let fold_c = fold_cnt.clamp(0, total_cnt);
     let rem_c = total_cnt.saturating_sub(fold_c);
     let n = i64::from(total_cnt);
@@ -8013,7 +8016,7 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
 
     let (fold_fwd, fold_rev, rem_fwd, rem_rev) =
         if total.fwd >= 0 && total.rev >= 0 && total.fwd.saturating_add(total.rev) == total_cnt {
-            let lo = i64::from(fold_c.saturating_sub(total.rev));
+            let lo = i64::from(fold_c.saturating_sub(total.rev).max(0));
             let hi = i64::from(total.fwd.min(fold_c));
             let ff = ((i64::from(total.fwd).saturating_mul(f).saturating_add(n / 2)) / n)
                 .clamp(lo, hi) as i32;
@@ -8039,7 +8042,7 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         && total.locnt >= 0
         && total.hicnt.saturating_add(total.locnt) == total_cnt
     {
-        let lo = i64::from(fold_c.saturating_sub(total.locnt));
+        let lo = i64::from(fold_c.saturating_sub(total.locnt).max(0));
         let hi = i64::from(total.hicnt.min(fold_c));
         let fh = ((i64::from(total.hicnt)
             .saturating_mul(f)
@@ -13811,13 +13814,20 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// 1. `NIST GIAB HG008-T` (`GRCh38_GIABv3`):
+    /// 1. `NIST GIAB HG008-T` & `HG008-N` (`GRCh38_GIABv3`):
+    ///    - `chr5:82908680-82909020` (`chr5:82908839`: `hap1` `82908839 C&G` vs `hap2` `82908839 T>C`
+    ///      rescued from false trans-inflated `C&G` when `82908840 A>G` read `2664:2311:18740` carries
+    ///      `82908839='T'` Q37 REF),
     ///    - `chr8:75015540-75015850` (`chr8:75015695 AT>CC` MNP: 4 verbatim `151M` `CIS_HQ` reads
     ///      plus 1 verbatim `CIS_SPLIT` read `A00529:715:HM2CNDSX7:2:1312:24099:18270` vs 2 verbatim
     ///      `NM=1` trans `75015696 T>C` reads `A00593:751:HVWWFDSX7:2:1121:18023:34554` &
     ///      `A00593:751:HVWWFDSX7:2:1402:22571:29997`),
     ///    - `chr9:136792090-136792400` (`chr9:136792245 CC>TT` UV MNV: 5 `CIS_HQ` `(37,37)` reads
-    ///      plus 2 `+5.0` Phred `CIS_SPLIT` `(25,37)` reads).
+    ///      plus 2 `+5.0` Phred `CIS_SPLIT` `(25,37)` reads),
+    ///    - `chr8:133540780-133541100` (`chr8:133540930..133540934 TAGAC->GACAT` 5-bp cis MNV chained
+    ///      across `LEFT CHECK` and `RIGHT CHECK` via intermediate `(133540932, "C&AT")` and `(133540934, "T")`).
+    /// 2. `Colo829.chr20.INVSV.bam` (`hg19` `chr20:47132050-47132380`, `COLO829` melanoma UV dimer
+    ///    `chr20:47132214 GG>AA` / reverse-strand `CC>TT` with HQ + `+5.0` Phred cis-split reads).
     #[test]
     fn wave8_switch44_cis_mnv_phasing_rescues_hg008_trans_snvs_and_preserves_colo829_hg008_cis_mnvs(
     ) {
@@ -14024,13 +14034,413 @@ mod tests {
                 "cis-split right T at 136792246 must fold completely into T&T"
             );
         }
+
+        // --- Part A2: Verbatim HG008-N chr5:82908839 trans rescue (hap1 82908839 C&G vs hap2 82908839 T>C + trans 82908840 A>G) ---
+        let ref_c5_seq = b"CAGGAGGCTGGGAGAATCGCTTGAACTCAGGAGGCAGATGTTGCAGTGAGCCGAGATTGTGCCACTGCACTCCAGCCTGGGTGACAGAGCGAGACTCCATCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTATATATATATATATATATATATATATATATATATGTGTATATATATATATATATGTATATATATATATGAGCATTTTATGCCTATTCTTTGCTTTGTGATGTTTATCAGTTATGGTACCTGGCATCTAGTTACTAAATGTAGTTTGAATGAAATTAACACACATATTTGCTAGATCCTTAGTCACTGATGAAGATTAGACT".to_vec();
+        let mut ref_c5 = Reference::new();
+        ref_c5.loaded_regions.push(LoadedRegion {
+            chr: "chr5".to_string(),
+            sequence_start: 82_908_680,
+            sequence_end: 82_908_680 + (ref_c5_seq.len() as u32) - 1,
+        });
+        ref_c5.region_sequences.push(ref_c5_seq);
+        let reg_c5 = Region {
+            chr: "chr5".to_string(),
+            start: Pos1(82_908_800),
+            end: Pos1(82_908_900),
+            gene: "HG008_C5".to_string(),
+            amplicon: None,
+        };
+        let mk_cigar_rec = |chr: &str,
+                            qn: &str,
+                            flg: u16,
+                            pos: u32,
+                            mq: u8,
+                            cig: Vec<(u32, CigarKind)>,
+                            nm_v: i32,
+                            sq: &[u8],
+                            ql: &[u8]| {
+            let rspan: u32 = cig
+                .iter()
+                .filter(|&&(_, k)| matches!(k, CigarKind::Match | CigarKind::Deletion))
+                .map(|&(l, _)| l)
+                .sum();
+            SamRecord {
+                name: qn.as_bytes().to_vec(),
+                flags: flg,
+                reference_name: Some(chr.to_string()),
+                alignment_start: Some(Pos1(pos)),
+                alignment_end: Some(Pos1(pos + rspan - 1)),
+                mapping_quality: Some(mq),
+                cigar: cig,
+                mate_reference_name: Some(if flg == 2193 { "chr6" } else { chr }.to_string()),
+                mate_alignment_start: Some(Pos1(if flg == 2193 {
+                    123_911_475
+                } else if (flg & 0x10) != 0 {
+                    pos.saturating_sub(300)
+                } else {
+                    pos.saturating_add(300)
+                })),
+                sequence: sq.to_vec(),
+                quality_scores: ql.to_vec(),
+                nm: Some(nm_v),
+                ..SamRecord::default()
+            }
+        };
+        let run_c5 = |compat: CompatProfile| {
+            let cfg = Config {
+                compat,
+                realign: 0,
+                flag_filter: 0,
+                max_mismatches: 20,
+                ..Config::default()
+            };
+            let mut p = CigarParser::new(&ref_c5, &reg_c5, &cfg, false, 0, 0, 151);
+            // 3 verbatim hap1 `82908839 C&G` reads:
+            for rec in [
+                mk_cigar_rec("chr5", "A00733:738:HV5TMDSX7:1:1321:7084:2080", 83, 82_908_824, 60, vec![(31, CigarKind::Match), (6, CigarKind::Deletion), (120, CigarKind::Match)], 10, b"ACATATATATATATACGTATATATATATATGTATATATATATATGTATATATATATATGAGCATTTTATGCCTATTCTTTGCTTTGTGATGTTTATCAGTTATGGTACCGGGCATCTAGTTACTAAATGTAGTTTGAATGAAATTAACACA", b"FF:FFFF:FF:FF:FFFFFFFFFFFFFFFFF:FFFFFFFF:FFFFFFFFFFFFFFF,FFFFFFF::F:FFFFFFFFF::FFFFFFFFFFFFFF:FFFFFFF:FFF:FFF,FFFF:FF:FFFFFF:F:FF:FF,F:FFFFFFF,FFFFF:FF"),
+                mk_cigar_rec("chr5", "A00733:738:HV5TMDSX7:1:2321:22381:26600", 163, 82_908_833, 60, vec![(22, CigarKind::Match), (6, CigarKind::Deletion), (129, CigarKind::Match)], 8, b"TATATACGTATATATATATATGTATATATATATATGTATATATATATATGAGCATTTTATGCCTATTCTTTGCTTTGTGATGTTTATCAGTTATGGTACCTGGCATCTAGTTACTAAATGTAGTTTGAATGAAATTAACACACATATTTGC", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F,FFFFF:FFFFFFFFFFFFFFFFF:FFFFF,FFFF:FFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFF:FFFFFFFF:F,FFFFFF::FFFFF,FFFFFFFFFFF:"),
+                mk_cigar_rec("chr5", "A00733:738:HV5TMDSX7:1:2628:27118:3082", 147, 82_908_835, 60, vec![(20, CigarKind::Match), (6, CigarKind::Deletion), (131, CigarKind::Match)], 8, b"TATACGTATATATATATATGTATATATATATATGTATATATATATATGAGCATTTTATGCCTATTCTTTGCTTTGTGATGTTTATCAGTTATGGTACCTGGCATCTAGTTACTAAATGTAGTTTGAATGAAATTAACACACATATTTGCTA", b"FFFFFFFFFFFFFF,FFFFFFF,FFF:FFFFF:FFFFFFFFFFF::FFFFFFF::FF:FFFFFFFFFF:FFFFFFFFFFFFF:FFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+            ] {
+                p.parse_cigar(&rec).expect("parse HG008-N hap1 C&G");
+            }
+            // 4 verbatim hap2 `82908839 T>C` reads:
+            for rec in [
+                mk_cigar_rec("chr5", "A00733:738:HV5TMDSX7:1:1278:10809:11537", 99, 82_908_719, 60, vec![(60, CigarKind::Match), (8, CigarKind::Deletion), (84, CigarKind::Match), (7, CigarKind::SoftClip)], 12, b"GTTGCAGTGAGCCGAGATTGTGCCACTGCACTCCAGCCTGGGTGACAGAGCGAGACTCCATCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTATATATATATATATATATATACATATATATATATATACGTATATATATATATAATTATAT", b"F,FFFFFFFFFFFF:FF,FFFFFFFFFFFF::FFFFFFFFF:FFFFFFF:FFFFF:FFF,F:F:F:FFFFFFF:FFF:FFFFFFFFFFFFFFFFF:FFFFFFFFFFFFF::,:FF::FF:F:FFF,:F:,FFF,FFF:FFF:FF,,:FF,F"),
+                mk_cigar_rec("chr5", "A00733:738:HV5TMDSX7:1:1278:10809:11538", 99, 82_908_719, 60, vec![(60, CigarKind::Match), (8, CigarKind::Deletion), (84, CigarKind::Match), (7, CigarKind::SoftClip)], 12, b"GTTGCAGTGAGCCGAGATTGTGCCACTGCACTCCAGCCTGGGTGACAGAGCGAGACTCCATCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTATATATATATATATATATATACATATATATATATATACGTATATATATATATAATTATAT", b"F,FFFFFFFFFFFF:FF,FFFFFFFFFFFF::FFFFFFFFF:FFFFFFF:FFFFF:FFF,F:F:F:FFFFFFF:FFF:FFFFFFFFFFFFFFFFF:FFFFFFFFFFFFF::,:FF::FF:F:FFF,:F:,FFF,FFF:FFF:FF,,:FF,F"),
+                mk_cigar_rec("chr5", "A00733:738:HV5TMDSX7:1:1278:10809:11539", 99, 82_908_719, 60, vec![(60, CigarKind::Match), (8, CigarKind::Deletion), (84, CigarKind::Match), (7, CigarKind::SoftClip)], 12, b"GTTGCAGTGAGCCGAGATTGTGCCACTGCACTCCAGCCTGGGTGACAGAGCGAGACTCCATCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTATATATATATATATATATATACATATATATATATATACGTATATATATATATAATTATAT", b"F,FFFFFFFFFFFF:FF,FFFFFFFFFFFF::FFFFFFFFF:FFFFFFF:FFFFF:FFF,F:F:F:FFFFFFF:FFF:FFFFFFFFFFFFFFFFF:FFFFFFFFFFFFF::,:FF::FF:F:FFF,:F:,FFF,FFF:FFF:FF,,:FF,F"),
+                mk_cigar_rec("chr5", "A00733:738:HV5TMDSX7:1:2114:13666:12602", 99, 82_908_747, 16, vec![(31, CigarKind::Match), (8, CigarKind::Deletion), (99, CigarKind::Match), (21, CigarKind::SoftClip)], 15, b"CACTCCAGCCTGGGTGACAGAGCGAGACTCCGTCTCTCTCTCTCTCTCTCTCTCTCTCTCTCTATATATATATATATATATATACATATATATATATATACGTATATATATATATAAATATATATATATACGTATATATATATATGTATAT", b"F:FFFFFFFFFFFFFFFFFFFFFF,F,:FF:,F:,,,:::FFF:FFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFF:FFF,:FFFFFFFFFFFFFF,FFFFFFFFFFFFF,:FFFFFFFFFFFFF,F,FFF"),
+            ] {
+                p.parse_cigar(&rec).expect("parse HG008-N hap2 T>C");
+            }
+            // 2 verbatim trans `82908840 A>G` reads (`82908839='T'` Q37 REF, `82908840='G'` Q37 ALT):
+            for idx in 0..2 {
+                p.parse_cigar(&mk_cigar_rec(
+                    "chr5",
+                    &format!("A00733:738:HV5TMDSX7:1:2664:2311:1874{idx}"),
+                    2193,
+                    82_908_820,
+                    0,
+                    vec![
+                        (50, CigarKind::HardClip),
+                        (68, CigarKind::Match),
+                        (33, CigarKind::HardClip),
+                    ],
+                    2,
+                    b"ATATATATTTATATATATATGTATATATATATATGTGTATATATATATATATATGTATATATATATAT",
+                    b"FF:F:F,F::,FF:FF,FFFFFFFFF,F,F,FFFFFFFF,:FFFFF:FFFFFFFFFFF:FFFFFF:FF",
+                ))
+                .expect("parse HG008-N trans 82908840 G");
+            }
+            let mut vd = p.into_variation_data_unrebalanced();
+            let pre_g840 = vd.non_insertion_variants.get(&82_908_840).map(|m| {
+                m.map
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.cnt))
+                    .collect::<Vec<_>>()
+            });
+            let pre_m839 = vd.non_insertion_variants.get(&82_908_839).map(|m| {
+                m.map
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.cnt))
+                    .collect::<Vec<_>>()
+            });
+            super::adjust_mnp(&ref_c5, "chr5", 181_538_259, &reg_c5, &cfg, &mut vd);
+            (vd, pre_m839, pre_g840)
+        };
+        let compat_hclip_no44 = CompatProfile {
+            cigar_strip_outer_hard_clips: true,
+            ..COMPAT_VARDICTJAVA_1_8_3
+        };
+        let compat_hclip_sw44 = CompatProfile {
+            cigar_strip_outer_hard_clips: true,
+            mnp_cis_haplotype_phasing: true,
+            ..COMPAT_VARDICTJAVA_1_8_3
+        };
+        let (vd_c5_no44, _, _) = run_c5(compat_hclip_no44);
+        let m839_no44 = &vd_c5_no44
+            .non_insertion_variants
+            .get(&82_908_839)
+            .unwrap()
+            .map;
+        assert!(
+            m839_no44["C&G"].cnt == 5 && m839_no44["C&G"].cnt > m839_no44["C"].cnt,
+            "without Switch 44, C&G falsely folds trans 82908840 G reads (3 -> 5 > 4), overtaking hap2 chr5:82908839 T>C"
+        );
+        for compat in [compat_hclip_sw44, COMPAT_OFF] {
+            let (vd_c5, _, _) = run_c5(compat);
+            let m839 = &vd_c5.non_insertion_variants.get(&82_908_839).unwrap().map;
+            assert!(
+                m839["C"].cnt > m839["C&G"].cnt && m839["C"].cnt == 4 && m839["C&G"].cnt == 3,
+                "Switch 44 rescues HG008 hap2 chr5:82908839 T>C (cnt={} > C&G cnt={}) by refusing trans 82908840 G fold",
+                m839["C"].cnt,
+                m839["C&G"].cnt
+            );
+            assert_eq!(
+                vd_c5.non_insertion_variants.get(&82_908_840).unwrap().map["G"].cnt,
+                2,
+                "Switch 44 retains trans 82908840 A>G reads on right"
+            );
+        }
+
+        // --- Part B: Verbatim COLO829 UV dimer (`Colo829.chr20.INVSV.bam` chr20:47132214 GG>AA / reverse-strand CC>TT) ---
+        let ref_colo_uv_seq = b"CAAAATTGCTCCTCCCTGGGTCTGCAGCTCCACGACCTTCACACCAGAACAAGACCTCTCCTCCCTGGGTCGCCAGCTTCCGGACCCTCCAATTACAACAACATTGCTCCTCCCTGGTTCGGCAGCTCCACGACCCTCAAACTAGAACAAGACCTCTCCTCCCTGGGTCTCCAGCTTCCAGACCCTCGAATTACAACAAAATTGCTCCTCCATGGGTCTGCAGCTCCACGACCCTCAAACTAGAACAAGACCTCTCCTCCCTGGGTCGCCAGCTTCCTGACCCTCGAACTGCAACAAAATTGCTCCTCCCTGGTCGGCAGCTCCACGAGCC".to_vec();
+        let mut ref_colo_uv = Reference::new();
+        ref_colo_uv.loaded_regions.push(LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 47_132_050,
+            sequence_end: 47_132_050 + (ref_colo_uv_seq.len() as u32) - 1,
+        });
+        ref_colo_uv.region_sequences.push(ref_colo_uv_seq);
+        let reg_colo_uv = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(47_132_060),
+            end: Pos1(47_132_360),
+            gene: "COLO829_UV".to_string(),
+            amplicon: None,
+        };
+        for compat in [CompatProfile::only_switch(43).unwrap(), COMPAT_OFF] {
+            let cfg_colo = Config {
+                compat,
+                max_mismatches: 20,
+                ..Config::default()
+            };
+            let mut p_colo =
+                CigarParser::new(&ref_colo_uv, &reg_colo_uv, &cfg_colo, false, 0, 0, 150);
+            for rec in [
+                mk_cigar_rec("chr20", "K00172:44:H5LWLBBXX:1:2224:10490:20410", 99, 47_132_188, 49, vec![(149, CigarKind::Match)], 15, b"AATCTAGAACAAGACCTCTCCTCCCTAAGTCTCCAGCTTCCAGATCCTCGAATTGCAACAACCTTGCTCCTGCCTGGGTCTTCAGCTCCACAAAAATCAATCTAGAACAAGACCTCTCCTCCCTGGGTCGCCAGCTTCCTGACCCTCGA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJFJJJJJFJFJJJJJJFAJJJJJJJJJJJJJJJFJFFFFFFJJJJJFJ7FJJJFJJJJFAJJAAJJAFJF"),
+                mk_cigar_rec("chr20", "K00172:44:H5LWLBBXX:2:1223:14539:47190", 163, 47_132_189, 31, vec![(150, CigarKind::Match)], 14, b"AACTAGAACAAGACGTCCCCTCCCTAAGTCTCCAGCTTCCGGATCCTCGAATTGCAACAACGTTGCTCCTGCCTGGGTCTGCAGCTCCACGAACATCAAACTAGAACAAGACCTCTCCTCCCTGGGTCGCCAGCTTCCTGACCCTCGCAC", b"AAFFFJFFJFFJJJFAJ-AF-F<FJFFFJJFJJJFFJAFJFAFJFJ<FAJJF-FJJJJF-A7JJ7FJJFJAFJ7<<A-F-AA<FJ<FF7FF--AF-F<AAF--<<AJF-F-<F7F-AAJJJJ)A))7A-<<)<<A7FFA77FJJ)A7-))"),
+                mk_cigar_rec("chr20", "K00172:44:H5LWLBBXX:8:1116:16559:28920", 163, 47_132_191, 33, vec![(149, CigarKind::Match)], 14, b"CTAGAACAAGACCTCTCCTCCCTAAGTCTCCAGCTTCCAGATCCTCGAATTGCAACAACCTTGCTCCTGCCTGGGTCTTCAGCTCCACAAAAATCAATCTAGAACAAGACCTCTCCTCCCTGGGTCGCCAGCTTCCTGACCCTCGAACT", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJ<FJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ)AJFAJJJJJJJJ7FFJJJJ"),
+                mk_cigar_rec("chr20", "K00172:44:H5LWLBBXX:2:1108:3001:16225", 163, 47_132_205, 52, vec![(150, CigarKind::Match)], 16, b"CTCCTCCCTAAGTCTCCAGCTTCCAGATCCTCGAATTGCAACAACCTTGCTTCTGCCTGGGTCTTCAGCTCCACAAAAATCAATCTAGAACAAGACCTCTCCTCCCTGGGTCGCCAGCTTCCTGACCCTCGAACTACAACAAAATTGCTC", b"AAAFFJJJJJJJJJJJJJAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJAFJAJFJJJJJFAJJJJJJJJJJFJFJ-<FJJFFJJJFFAJJAF7AFAF<FFFJJJJJFFFAF7-AFJFJFJ-AF<F-FFJFFJ---<7<"),
+                mk_cigar_rec("chr20", "K00172:44:H5LWLBBXX:2:2216:24606:3618", 83, 47_132_191, 25, vec![(7, CigarKind::SoftClip), (112, CigarKind::Match), (3, CigarKind::Deletion), (31, CigarKind::Match)], 15, b"AATCAATCTAGAACAAGACCTCTCCTCCCTAAGTCTCCAGCTTCCAGATCCTCGAATTGCAACAAAATTGCTCCTCCCTGGGTCGGCAGCTCCACGACCCTCAAACGCCAACAAGACCTCTCCCTGCATCGCCAGCTTTCTGACCCTCGA", b"-FFJ<--JJJFFAFF<A7<F<JJFJFJJJFF7<FJFJFF<F<AFFA7JFJFJFJJJJJFAFFAF--JJAJFJFFJJFAAJAFJJJJJJJJJJJJJJJJJFAFJF-F-JJJJFFJJFJF7JJJJJJJJJFJJJJJJJFJJJJJFJFFFFAA"),
+                // +5.0 Phred cis-split read (`q=(22, 27)` at 47132214..47132215 -> emits right `47132215 A` with `up_seq[0]=b'A'`):
+                mk_cigar_rec("chr20", "K00172:44:H5LWLBBXX:8:1108:8308:29114", 163, 47_132_171, 17, vec![(4, CigarKind::SoftClip), (146, CigarKind::Match)], 16, b"GTCTGCAGCTCCACGACCCTGAAACTAGAACAAGACGTCTCCTCCCTAAGTCTCCAGCTTCCGGATCCTCAAATTGCAACAACCTTGCTCCTGCCTGGGTCCGCAGCTCCACAACCCTCAAGCTAGAACAAGACCTCTCCTCCCTGGGCC", b"AAFFFJJJJJJJJJJJJJJJ<JJJJJJJJJJJJJJJFJJJJJFJJJJ7<FJJ-JJJJJJJJJJJJ-FJJJ7JJJJ-AJJJJJJ-FJJJJJJJJJJFJJJJJ))AFJJJJJJJJJ7-)AFJJ-<FJ-FFJJAJJJJF--))-))))7)<-)"),
+            ] {
+                p_colo.parse_cigar(&rec).expect("parse COLO829 UV read");
+            }
+            let mut vd_colo = p_colo.into_variation_data_unrebalanced();
+            assert_eq!(
+                vd_colo.non_insertion_variants.get(&47_132_215).unwrap().map["A"].cnt,
+                2,
+                "pre-adjust_mnp COLO829 cis-split reads start on right 47132215 A"
+            );
+            super::adjust_mnp(
+                &ref_colo_uv,
+                "chr20",
+                63_025_520,
+                &reg_colo_uv,
+                &cfg_colo,
+                &mut vd_colo,
+            );
+            assert_eq!(
+                vd_colo.non_insertion_variants.get(&47_132_214).unwrap().map["A&A"].cnt,
+                6,
+                "Switch 44 must preserve 100% of COLO829 UV dimer reads including cis-split right A (5 + 1 = 6)"
+            );
+            assert!(
+                !vd_colo
+                    .non_insertion_variants
+                    .get(&47_132_215)
+                    .is_some_and(|m| m.map.contains_key("A")),
+                "COLO829 cis-split right A must fold completely into 47132214 A&A"
+            );
+        }
+
+        // --- Part D: Chained 5-bp cis-MNV context preservation across LEFT CHECK & RIGHT CHECK (HG008-T chr8:133540930 TAGAC->GACAT) ---
+        let ref_chain_seq = b"CATATATATATATAGACATATATATAGAGAGACATATATATATAGACATATATATAGAGAGACATATATATAGAGACATATATATAGAGACATATATATAGAGACATATATATAGACATATATATAGACATATATATAGACATATATATATAGACATATATAGACATATATATAGACATATATATAGACATATATATGCAGACATATATATAGACATATATATATAGACATATATATGCAGACATATATATAGACATATATAGACATATATATAGACATATATATATAGACATATATATAGACATATATATATAAACATAT".to_vec();
+        let mut ref_chain = Reference::new();
+        ref_chain.loaded_regions.push(LoadedRegion {
+            chr: "chr8".to_string(),
+            sequence_start: 133_540_780,
+            sequence_end: 133_540_780 + (ref_chain_seq.len() as u32) - 1,
+        });
+        ref_chain.region_sequences.push(ref_chain_seq);
+        let reg_chain = Region {
+            chr: "chr8".to_string(),
+            start: Pos1(133_540_880),
+            end: Pos1(133_541_060),
+            gene: "HG008_CHAIN5".to_string(),
+            amplicon: None,
+        };
+        let cfg_chain = Config {
+            compat: COMPAT_OFF,
+            base_qual: 24.0,
+            max_mismatches: 12,
+            ..Config::default()
+        };
+        let mut p_chain = CigarParser::new(&ref_chain, &reg_chain, &cfg_chain, false, 0, 0, 151);
+        // 5 verbatim full `133540930 G&ACAT` reads (`q=[37,37,37,37,37]`):
+        for r in [
+            ("A00593:751:HVWWFDSX7:2:2157:26784:32878", 83u16, 133_540_919u32, 3i32, &b"ACATATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATGCAGACATATATATAGACATATATATATAGACATATATATGCAGACATATATATAGACATATATAGACATATATATAGACATATATATATAGA"[..], &b"FFF:FF:,FFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFF:FFFFFFF:F::F:FFFFFF:FFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFF,:,FFFFFFF,FFFFFFFFFF,FFFFF,FFF,FF,FFFFFFFF:"[..]),
+            ("A00593:751:HVWWFDSX7:2:2157:26784:32879", 83, 133_540_919, 3, b"ACATATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATGCAGACATATATATAGACATATATATATAGACATATATATGCAGACATATATATAGACATATATAGACATATATATAGACATATATATATAGA", b"FFF:FF:,FFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFF:FFFFFFF:F::F:FFFFFF:FFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFF,:,FFFFFFF,FFFFFFFFFF,FFFFF,FFF,FF,FFFFFFFF:"),
+            ("A00433:815:HM22JDSX7:2:1542:8648:7451", 99, 133_540_920, 3, b"CATATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATGCAGACATATATATAGACATATATATATAGACATATATATGCAGACATATATATAGACATATATAGACATATATATAGACATATATATATAGAC", b"FFFFFFF:FFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFF:FF,FFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFFFFFFFFFFFFF:FFFFF,FFF,FFFFFFFFFFFF:FFFFFFFFFFFFFFF"),
+            ("A00593:751:HVWWFDSX7:2:1241:1787:26663", 99, 133_540_920, 3, b"CATATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATGCAGACATATATATAGACATATATATATAGACATATATATGCAGACATATATATAGACATATATAGACATATATATAGACATATATATATAGAC", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFF:F:::FFFFFFFFFFF:FFFFFFFFFFFFFF:FFFF"),
+            ("A00593:751:HVWWFDSX7:2:2640:19768:36292", 163, 133_540_886, 6, b"TATATATAGACATATATATATAGACATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATGCAGACATATATATAGACATATATATATAGACATATATATGCAGACATATATATAGACAT", b"F,F,FFF:FFFFFFFF,FFF:FFFFFF,FFFFFFFFFFF,F:F:FFFFFFFFF::F:,FF,FFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:,FFF:FFF:FFFFFF:FFF"),
+        ] {
+            p_chain.parse_cigar(&mk_rec("chr8", r)).expect("parse full G&ACAT");
+        }
+        // 6 verbatim intermediate `(133540932, "C&AT")` cis reads (`1178:23619:32409` `q=[11,37,25,37,37]` -> `930` `q=11<24` skipped, `932` `q=25>=24` + `934` `q=37>=24` -> `"C&AT"` with `up_seq[0..2]=[b'A',b'G']`):
+        for idx in 0..6 {
+            p_chain.parse_cigar(&mk_rec(
+                "chr8",
+                (
+                    &format!("A00593:751:HVWWFDSX7:2:1178:23619:3240{idx}"),
+                    99,
+                    133_540_911,
+                    3,
+                    b"ATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATGCAGACATATATATAGACATATATATATAGACATATATATGCAGACATATATATAGACATATATAGACATATATATAGACATATA",
+                    b",FF,FF:FFFFFFFFF:FF,F:FFFFFFFFF,FFF,FFF,FFFFFFFF:FF:FFF,FFFFFFFFFFFFFFFFFFFFF:F:FFFFFF:F:FFFFFF,FFFFFFFFF:FF:F:FFFF,::FFFFFFFF,FF:FFFFFFFFFFF,FFFFFFFFF",
+                ),
+            )).expect("parse intermediate C&AT");
+        }
+        let mut vd_chain = p_chain.into_variation_data_unrebalanced();
+        // Parse 1 verbatim tail `(133540934, "T")` cis read (`1248:2672:17049` `q=[25,37,11,37,37]` at `base_qual=26.0` -> `"T"` with `up_seq[0..4]=[b'A',b'C',b'A',b'G']`):
+        {
+            let cfg_tail = Config {
+                base_qual: 26.0,
+                ..cfg_chain.clone()
+            };
+            let mut p_tail = CigarParser::new(&ref_chain, &reg_chain, &cfg_tail, false, 0, 0, 151);
+            p_tail.parse_cigar(&mk_rec(
+                "chr8",
+                (
+                    "A00433:815:HM22JDSX7:2:1248:2672:17049",
+                    147,
+                    133_540_885,
+                    6,
+                    b"ATATATATAGACATATATATATAGACATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATAGACATATATATGCAGACATATATATAGACATATATATATAGACATATATATGCAGACATATATATAGACA",
+                    b"FF:FFFFFF,FFFFFFFF:FFFFFFFFFFFFFF:,,FFFFFF:F::F,FFF:FFF,:F::FFFFFFFFFFFFF,FFFFFFFFF:FFFF:,FFFFFF,:FFF:F,FFF:FFF:FFF:FFFF:FF,FFF:FFFFFF::,F:FFFFF,FFFFFF",
+                ),
+            )).expect("parse tail T");
+            let vd_tail = p_tail.into_variation_data_unrebalanced();
+            let tail_t = vd_tail
+                .non_insertion_variants
+                .get(&133_540_934)
+                .unwrap()
+                .map["T"]
+                .clone();
+            vd_chain
+                .non_insertion_variants
+                .get_or_put_with(133_540_934, VariationMap::new)
+                .map
+                .insert("T".to_string(), tail_t);
+            for (ck, c) in &vd_tail.mnp_obs[&133_540_934]["T"] {
+                *vd_chain
+                    .mnp_obs
+                    .entry(133_540_934)
+                    .or_default()
+                    .entry("T".to_string())
+                    .or_default()
+                    .entry(*ck)
+                    .or_default() += *c;
+            }
+            let ck_932 = *vd_chain.mnp_obs[&133_540_932]["C&AT"]
+                .keys()
+                .next()
+                .unwrap();
+            let mut left_c = Variation::new();
+            left_c.cnt = 1;
+            left_c.hicnt = 1;
+            left_c.fwd = 1;
+            left_c.pmean = 1.0;
+            left_c.qmean = 37.0;
+            vd_chain
+                .non_insertion_variants
+                .get_mut(&133_540_932)
+                .unwrap()
+                .map
+                .insert("C".to_string(), left_c);
+            vd_chain
+                .mnp_obs
+                .get_mut(&133_540_932)
+                .unwrap()
+                .entry("C".to_string())
+                .or_default()
+                .insert(ck_932, 1);
+
+            let mut left_g = Variation::new();
+            left_g.cnt = 4;
+            left_g.hicnt = 4;
+            left_g.fwd = 4;
+            left_g.pmean = 4.0;
+            left_g.qmean = 148.0;
+            vd_chain
+                .non_insertion_variants
+                .get_mut(&133_540_930)
+                .unwrap()
+                .map
+                .insert("G".to_string(), left_g);
+        }
+        super::adjust_mnp(
+            &ref_chain,
+            "chr8",
+            145_138_636,
+            &reg_chain,
+            &cfg_chain,
+            &mut vd_chain,
+        );
+        assert_eq!(
+            vd_chain
+                .non_insertion_variants
+                .get(&133_540_930)
+                .unwrap()
+                .map["G&ACAT"]
+                .cnt,
+            17,
+            "chained cis-MNV must preserve MnpContextKey across LEFT CHECK (+1) and shift upstream by k across RIGHT CHECK (+1) so all 8 intermediate C&AT cis reads fold into G&ACAT (9 + 8 = 17)"
+        );
+        assert!(
+            !vd_chain
+                .non_insertion_variants
+                .get(&133_540_932)
+                .is_some_and(|m| m.map.contains_key("C&AT")),
+            "intermediate C&AT cis reads must not be stranded as a false trans variant"
+        );
+
+        // Also verify `rem_part.cnt == 0` removes `right` from `right_vars.map` instead of
+        // leaving a zero-count Variation entry when `keep_cnt > 0` and `tref.cnt <= fold_cnt`:
+        let vd_rem0_in = {
+            let cfg = Config {
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let mut p = CigarParser::new(&ref_c8, &reg_c8, &cfg, false, 0, 0, 151);
+            for &r in &c8_cis_hq {
+                p.parse_cigar(&mk_rec("chr8", r)).unwrap();
+            }
+            p.parse_cigar(&mk_rec("chr8", c8_cis_split)).unwrap();
+            p.parse_cigar(&mk_rec("chr8", c8_pure_trans[0])).unwrap();
+            let mut vd = p.into_variation_data_unrebalanced();
+            // Simulate an upstream downdate having reduced `tref.cnt` to `1` (`== fold_cnt`) while
+            // `mnp_obs` still tracks 1 cis + 1 trans bucket (`keep_cnt = 1, fold_cnt = 1 -> rem_part.cnt = 0`):
+            vd.non_insertion_variants
+                .get_mut(&75_015_696)
+                .unwrap()
+                .map
+                .get_mut("C")
+                .unwrap()
+                .cnt = 1;
+            super::adjust_mnp(&ref_c8, "chr8", 145_138_636, &reg_c8, &cfg, &mut vd);
+            vd
+        };
+        assert!(
+            !vd_rem0_in
+                .non_insertion_variants
+                .get(&75_015_696)
+                .is_some_and(|m| m.map.contains_key("C")),
+            "rem_part.cnt == 0 must shift_remove right allele instead of leaving cnt == 0 entry"
+        );
     }
 
     /// Real-data provenance:
     /// 1. `Colo829.chr20.DUPDiscSV.bam` (`hg19` `chr20:47131600-47132100`, `chr20:47131663 <DUP>`
     ///    with `sc5` at `47131664`, `pairs > 0`, and `sc3` empty),
-    /// 2. `NIST GIAB HG008-T` (`GRCh38_GIABv3` `chr3:101680550-101680950`, `66 bp` ITD at
-    ///    `chr3:101680713` with `sc5` at `101680714` and `sc3` at `101680785`, `pairs == 0`),
+    /// 2. `NIST GIAB HG008-T` (`GRCh38_GIABv3`):
+    ///    - `chr3:101680550-101680950` (`66 bp` ITD at `chr3:101680713` with `sc5` at `101680714`
+    ///      and `sc3` at `101680785`, `pairs == 0`),
+    ///    - `chr18:78280850-78281150` (`3'` `bi == 0` tandem duplication with `sc3` at `78281043`,
+    ///      `orig_bi = 78280912`, non-templated junction `extra = "GC"`, `shift5 = 1`, and opposing
+    ///      `sc5` at `78280912`),
     /// 3. `NIST GIAB HG002` (`GRCh38_GIABv3`):
     ///    - `chr20:24415600-24416060` (`chr20:24415810` `24 bp` bilateral-clip TP),
     ///    - `chr20:11877400-11877660` & `chr20:21261900-21262120` (`chr20:11877503` & `chr20:21261984`
@@ -14517,6 +14927,62 @@ mod tests {
             run_del_caret_and_n2(CompatProfile::only_switch(44).unwrap()),
             (11, false),
             "Switch 45 must strip ^3 before & (sc3 8+3=11) AND prune find_mm5 n2>2 secondary SNV at misp5"
+        );
+
+        // --- 5. HG008-T chr18:78280912..78281043 3' `bi==0` duplication with non-templated `extra="GC"` & `shift5=1` ---
+        let ref_c18_seq = b"TTGTTGTTTGCTCAAGAGTTATTCAGAAGCAAGTGGTTCAGTTTTCATATTTTTGTGTAGTTGTGAGAGATCTTCTTGGTGTTGATATCTATTTATACTACACTGTGTTCCAAGAGTGTGGTTGGTATGATTTAAATGTTTTTGGATGTATCGAGCCTTGCTTTATGGCTGAGCATGTGCTTGACCTTAGAGTATGTTCTGTGTGCCGATGAGAGGAATGTAAAATTCGTGGTTGTTGAGTGGAGGACTCTATAGATCTCAACTAGGTCCATTTGTTCAAGTCTTGAGTTTAAGGTTCCAC";
+        let mut ref_c18 = mk_ref("chr18", 78_280_850, ref_c18_seq);
+        let reg_c18 = Region {
+            chr: "chr18".to_string(),
+            start: Pos1(78_280_880),
+            end: Pos1(78_281_100),
+            gene: "HG008_C18_3P_EXTRA".to_string(),
+            amplicon: None,
+        };
+        let mut p_c18 = CigarParser::new(&ref_c18, &reg_c18, &cfg_sw45, false, 0, 0, 151);
+        for (qn, flg, st, cig, nm_v, sq, ql) in [
+            ("A00593:751:HVWWFDSX7:2:1668:15854:7185", 99u16, 78_280_940u32, vec![(103, CigarKind::Match), (48, CigarKind::SoftClip)], 0i32, &b"ATTTATACTACACTGTGTTCCAAGAGTGTGGTTGGTATGATTTAAATGTTTTTGGATGTATCGAGCCTTGCTTTATGGCTGAGCATGTGCTTGACCTTAGAGTGCGTGAGAGATCTTCTTGGTATTGATATCTATTTATACTACACTGTGT"[..], &b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:F:FF:FFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFF:FFFFF:FFFFFFFFFFFFFFFFFFFFF"[..]),
+            ("A00593:751:HVWWFDSX7:2:2574:1036:27305", 147, 78_280_941, vec![(102, CigarKind::Match), (49, CigarKind::SoftClip)], 1, b"TTTATACTACACTGTGGTCCAAGAGTGTGGTTGGTATGATTTAAATGTTTTTGGATGTATCGAGCCTTGCTTTATGGCTGAGCATGTGCTTGACCTTAGAGTGCGTGAGAGATCTTCTTGGTATTGATATCTATTTATACTACACTGTGTT", b"F::FFFFFF:,F,:FF,F:FFFFF::FFFF,F:FF:FFFFFF,FF:FFFFFFFFFFFFF,FFFFFF,FFFF:F:FF:FFFF:F:F::,FF::F,FF,FFFFFFFFFF:FFF:FF:FF:FFFFFF:FFFFFFFF:FF:F:F,FF,F:F,F,F"),
+            ("A00433:815:HM22JDSX7:2:2105:7744:31751", 147, 78_280_943, vec![(100, CigarKind::Match), (51, CigarKind::SoftClip)], 0, b"TATACTACACTGTGTTCCAAGAGTGTGGTTGGTATGATTTAAATGTTTTTGGATGTATCGAGCCTTGCTTTATGGCTGAGCATGTGCTTGACCTTAGAGTGCGTGAGAGATCTTCTTGGTATTGATATCTATTTATACTACACTGTGTTCT", b"F:FFF,:F,,:FF,,FFF:,::FFFFFF:FFFF,F:FFFF,FFF,FFFF,FFFFFFFF:FFF,:,F:FFFFF:FF:F:FFFFFFFF:FFF:FF:FFFF,FFFFF:F,FFFFFFF:FFFF,FFF:F::FF,F::FF::,F:,F:F,F::F,,"),
+            // 1 opposing 5' clip at `78280912` (`cnt = 1 < min_reads = 2` so 5' loop skips, leaving 3' loop to assemble at `78281043` with bilateral anchor `cnt > 0`):
+            ("A00433:815:HM22JDSX7:2:1463:15962:15295", 163, 78_280_912, vec![(47, CigarKind::SoftClip), (104, CigarKind::Match)], 1, b"TATCGAGCCTTGCTTTATGGCTGAGCATGTGCTTGACCTTAGAGTGCGTGAGAGATCTTCTTGGTATTGATATCTATTTATACTACACTGTGTTCCAAGAGTGTGGTTGGTATGATTTAAATGTTTTTGGATGTATCGAGCCTTGCTTTAT", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFF,FFFFFFF:FFFFFFFFFFFFF:FFFFFFFF:FFFFFFFFFFFFF"),
+        ] {
+            let rspan: u32 = cig.iter().filter(|&&(_, k)| k == CigarKind::Match).map(|&(l, _)| l).sum();
+            p_c18.parse_cigar(&SamRecord {
+                name: qn.as_bytes().to_vec(),
+                flags: flg,
+                reference_name: Some("chr18".to_string()),
+                alignment_start: Some(Pos1(st)),
+                alignment_end: Some(Pos1(st + rspan - 1)),
+                mapping_quality: Some(60),
+                cigar: cig,
+                sequence: sq.to_vec(),
+                quality_scores: ql.to_vec(),
+                nm: Some(nm_v),
+                ..SamRecord::default()
+            }).expect("parse HG008 chr18 3p extra+shift5 read");
+        }
+        let mut vd_c18 = p_c18.into_variation_data_unrebalanced();
+        super::realignlgins(
+            Some(&empty_bams),
+            &mut ref_c18,
+            "chr18",
+            80_373_285,
+            &reg_c18,
+            &cfg_sw45,
+            &mut vd_c18.non_insertion_variants,
+            &mut vd_c18.insertion_variants,
+            &mut vd_c18.ref_coverage,
+            &mut vd_c18.soft_clips_5_end,
+            &mut vd_c18.soft_clips_3_end,
+            151,
+            &mut vd_c18.sv_structures.svfdup,
+            &mut vd_c18.sv_structures.svrdup,
+            &mut vd_c18.splice,
+        );
+        assert!(
+            vd_c18.insertion_variants.contains_key(&78_280_910),
+            "3' bi==0 tandem dup with non-templated junction extra='GC' and shift5=1 must align keep=seq[extra.len()..] against ref[orig_bi..] and be preserved"
         );
     }
 }
