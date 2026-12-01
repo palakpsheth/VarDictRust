@@ -2,10 +2,11 @@
 # =============================================================================
 # harness/get_v120_public_slices.sh
 # Idempotent, SHA-256-pinned ingestion, inline UMI extraction, alignment, and
-# bounded range-streaming of all 4 real public v1.2.0 sequencing cohorts
-# (Modalities 13-16: Duplex/Simplex UMI, FDA SEQC2 24h FFPE WES, NIST GIAB
-# HG002 PacBio HiFi Revio, and NIST GIAB HG008/HG002 Oxford Nanopore R10.4.1 &
-# ONT-UL) into scratch/g4/v120/ (zero binary fixtures staged in git).
+# bounded range-streaming of all 5 real public v1.2.0 sequencing cohorts
+# (Modalities 13-17: Duplex/Simplex UMI, FDA SEQC2 24h FFPE WES, NIST GIAB
+# HG002 PacBio HiFi Revio, NIST GIAB HG008/HG002 Oxford Nanopore R10.4.1 &
+# ONT-UL, and NIST GIAB HG002 GM24385/GM26105 STAR Spliced mRNA-Seq) into
+# scratch/g4/v120/ (zero binary fixtures staged in git).
 #
 # Clinical & Reference Provenance Registry:
 # 1. Modality 13 — Real Clinical Duplex & Simplex UMI via Fulcrum fgumi 0.9.0 (v120/umi/):
@@ -40,6 +41,11 @@
 #      NIST v0.4 somatic SNV+INDEL truth calls), plus HG002 UCSC PromethION
 #      ONT-UL (HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam) with >50 kbp reads
 #      overhanging 50 kbp tile boundaries.
+# 5. Modality 17 — NIST GIAB HG002 STAR Spliced mRNA-Seq (v120/rnaseq/):
+#    - GM24385 (LCL) & GM26105 (iPSC) Google/Illumina STAR GRCh38 mRNA-Seq
+#      (hg002_gm24385.mrna.grch38.bam & hg002_gm26105.mrna.grch38.bam) streamed
+#      on chr20:10000000-11500000 (1.5 Mbp) with expressed exonic rnaseq_eval.bed
+#      and splice-flank near_splice_eval.bed intersected against GIAB v4.2.1 HC.
 # =============================================================================
 set -euo pipefail
 
@@ -115,12 +121,13 @@ UMI_DIR="$OUT_DIR/umi"
 FFPE_DIR="$OUT_DIR/ffpe"
 HIFI_DIR="$OUT_DIR/hifi"
 ONT_DIR="$OUT_DIR/ont"
+RNASEQ_DIR="$OUT_DIR/rnaseq"
 
 GRCH38_REF="$G4_DIR/ref/d1vd1/GRCh38.d1.vd1.fa"
 GRCH38_DICT="${GRCH38_REF%.fa}.dict"
 GIAB_REF="$G4_DIR/ref/giabv3/GRCh38_GIABv3.fa"
 
-V120_SCHEMA_VERSION="v1.2.0-4modalities-fgumi-r2"
+V120_SCHEMA_VERSION="v1.2.0-5modalities-fgumi-rnaseq-r1"
 DONE_STAMP="$OUT_DIR/.done"
 MANIFEST_FILE="$OUT_DIR/.v120_manifest.sha256"
 T0_MS="$(now_ms)"
@@ -209,6 +216,12 @@ required_nonempty = [
     "ont/hg008_v04_eval.bed",
     "ont/hg002_ont_ul_chr20.bed",
     "ont/hg002_eval.bed",
+    "rnaseq/GM24385.star.chr20_slice.bam",
+    "rnaseq/GM24385.star.chr20_slice.bam.bai",
+    "rnaseq/GM26105.star.chr20_slice.bam",
+    "rnaseq/GM26105.star.chr20_slice.bam.bai",
+    "rnaseq/rnaseq_eval.bed",
+    "rnaseq/near_splice_eval.bed",
 ]
 for rel in required_nonempty:
     p = os.path.join(out_dir, rel)
@@ -263,23 +276,23 @@ PY
     then
         T1_MS="$(now_ms)"
         ELAPSED_MS=$(( T1_MS - T0_MS ))
-        echo "[cached] v1.2.0 4-modality public cohorts verified at $OUT_DIR (${ELAPSED_MS} ms)"
+        echo "[cached] v1.2.0 5-modality public cohorts verified at $OUT_DIR (${ELAPSED_MS} ms)"
         exit 0
     fi
 fi
 
 mkdir -p "$RAW_DIR" "$ENA_DIR" "$FASTQ_DIR" "$BAI_CACHE_DIR" \
-         "$UMI_DIR" "$FFPE_DIR" "$HIFI_DIR" "$ONT_DIR"
+         "$UMI_DIR" "$FFPE_DIR" "$HIFI_DIR" "$ONT_DIR" "$RNASEQ_DIR"
 
 echo "================================================================================"
-echo " Staging v1.2.0 4-Modality Real Public Sequencing Cohorts (Modalities 13-16)"
+echo " Staging v1.2.0 5-Modality Real Public Sequencing Cohorts (Modalities 13-17)"
 echo " Destination: $OUT_DIR"
 echo "================================================================================"
 
 # -----------------------------------------------------------------------------
 # Step 0: Reference Verification (GRCh38.d1.vd1.fa + .dict + BWA & GRCh38_GIABv3.fa)
 # -----------------------------------------------------------------------------
-echo "[0/5] Verifying on-disk GRCh38.d1.vd1.fa (.dict) and GRCh38_GIABv3.fa references..."
+echo "[0/6] Verifying on-disk GRCh38.d1.vd1.fa (.dict) and GRCh38_GIABv3.fa references..."
 for _ext in "" ".fai" ".amb" ".ann" ".bwt" ".pac" ".sa"; do
     if [ ! -s "${GRCH38_REF}${_ext}" ]; then
         echo "ERROR: missing required reference file ${GRCH38_REF}${_ext}" >&2
@@ -429,7 +442,7 @@ reuse_or_fetch_range() {
 # -----------------------------------------------------------------------------
 # Modality 13: Real Clinical Duplex & Simplex UMI via fgumi 0.9.0 (v120/umi/)
 # -----------------------------------------------------------------------------
-echo "[1/5] Staging Modality 13 — fgumi 0.9.0 Duplex-Seq (PRJNA412416 PF1 & B7 TP53) & QIAseq V3 SPE Simplex UMI..."
+echo "[1/6] Staging Modality 13 — fgumi 0.9.0 Duplex-Seq (PRJNA412416 PF1 & B7 TP53) & QIAseq V3 SPE Simplex UMI..."
 
 rm -f "$UMI_DIR"/SRR6109273.tp53_* "$ENA_DIR"/SRR6109273_*.fastq.gz
 
@@ -808,7 +821,7 @@ PY
 # -----------------------------------------------------------------------------
 # Modality 14: Official FDA SEQC2 24h Formalin-Fixed (FFPE) WES (v120/ffpe/)
 # -----------------------------------------------------------------------------
-echo "[2/5] Staging Modality 14 — FDA SEQC2 24h FFPE WES (FFX_IL_T_24h_1 & FFX_IL_N_24h_2) + PRJNA730887..."
+echo "[2/6] Staging Modality 14 — FDA SEQC2 24h FFPE WES (FFX_IL_T_24h_1 & FFX_IL_N_24h_2) + PRJNA730887..."
 
 if [ -s "$G4_DIR/seqc2/slices.bed" ]; then
     cp -f "$G4_DIR/seqc2/slices.bed" "$FFPE_DIR/slices.bed"
@@ -1065,7 +1078,7 @@ PY
 # -----------------------------------------------------------------------------
 # Modality 15: NIST GIAB HG002 PacBio HiFi Revio 48x (v120/hifi/)
 # -----------------------------------------------------------------------------
-echo "[3/5] Staging Modality 15 — NIST GIAB HG002 PacBio HiFi Revio 48x (chr20:10000000-11500000)..."
+echo "[3/6] Staging Modality 15 — NIST GIAB HG002 PacBio HiFi Revio 48x (chr20:10000000-11500000)..."
 
 HIFI_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031"
 HIFI_BAM_NAME="HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam"
@@ -1130,7 +1143,7 @@ PY
 # -----------------------------------------------------------------------------
 # Modality 16: NIST GIAB Oxford Nanopore R10.4.1 Dorado & ONT-UL (v120/ont/)
 # -----------------------------------------------------------------------------
-echo "[4/5] Staging Modality 16 — NIST GIAB HG008 ONT R10.4.1 Dorado + HG002 ONT-UL (chr20:10000000-11500000)..."
+echo "[4/6] Staging Modality 16 — NIST GIAB HG008 ONT R10.4.1 Dorado + HG002 ONT-UL (chr20:10000000-11500000)..."
 
 HG008_T_ONT_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/UCSC_ONT_20231003"
 HG008_T_ONT_NAME="HG008-T_GRCh38_GIABv3_ONT-R10.4.1-doradov0.3.4-5mCG-5hmC_63x_UCSC_20230905.bam"
@@ -1242,11 +1255,205 @@ print(
 PY
 
 # -----------------------------------------------------------------------------
-# Step 5: Write Pinned SHA-256 Manifest & Completion Stamp
+# Modality 17: NIST GIAB HG002 STAR Spliced mRNA-Seq (v120/rnaseq/)
 # -----------------------------------------------------------------------------
-echo "[5/5] Writing pinned SHA-256 manifest ($MANIFEST_FILE) & completion stamp..."
+echo "[5/6] Staging Modality 17 — NIST GIAB HG002 STAR Spliced mRNA-Seq (GM24385 & GM26105, chr20:10000000-11500000)..."
+
+RNASEQ_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_RNAseq/AshkenazimTrio/HG002_NA24385_son/Google_Illumina/mRNA/alignments"
+GM24385_BAM_NAME="hg002_gm24385.mrna.grch38.bam"
+GM24385_BAI_SHA="e7a64836ce21c1a112d5b1598e791dd6721a586cebec325149604d2e0b1f801e"
+GM26105_BAM_NAME="hg002_gm26105.mrna.grch38.bam"
+GM26105_BAI_SHA="ea84ab3a045a45c91c0a7b94a1ddf32fa2a7b201402301a6c037e933887e7910"
+
+stream_verified_bam_slice --threads 4 \
+    "HG002_GM24385_STAR_mRNA_chr20_10_11p5M" \
+    "$RNASEQ_BASE/$GM24385_BAM_NAME" \
+    "$RNASEQ_BASE/${GM24385_BAM_NAME}.bai" \
+    "$GM24385_BAI_SHA" \
+    "$BAI_CACHE_DIR/${GM24385_BAM_NAME}.bai" \
+    "$LR_REGION" \
+    "$RNASEQ_DIR/GM24385.star.chr20_slice.bam"
+
+stream_verified_bam_slice --threads 4 \
+    "HG002_GM26105_STAR_mRNA_chr20_10_11p5M" \
+    "$RNASEQ_BASE/$GM26105_BAM_NAME" \
+    "$RNASEQ_BASE/${GM26105_BAM_NAME}.bai" \
+    "$GM26105_BAI_SHA" \
+    "$BAI_CACHE_DIR/${GM26105_BAM_NAME}.bai" \
+    "$LR_REGION" \
+    "$RNASEQ_DIR/GM26105.star.chr20_slice.bam"
+
+python3 - \
+    "$RNASEQ_DIR/GM24385.star.chr20_slice.bam" \
+    "$RNASEQ_DIR/GM26105.star.chr20_slice.bam" \
+    "$HIFI_DIR/eval.bed" \
+    "$GIAB_REF" \
+    "$RNASEQ_DIR/rnaseq_eval.bed" \
+    "$RNASEQ_DIR/near_splice_eval.bed" <<'PY'
+import re, subprocess, sys
+from collections import Counter
+
+gm24385_bam, gm26105_bam, hc_eval_bed, giab_ref, rnaseq_eval_out, near_splice_out = sys.argv[1:7]
+cigar_re = re.compile(r"(\d+)([MIDNSHP=X])")
+SLICE_START0 = 10000000
+SLICE_END0 = 11500000
+
+for b in (gm24385_bam, gm26105_bam):
+    hdr = subprocess.check_output(["samtools", "view", "-H", b], text=True)
+    if not any(ln.startswith("@SQ\t") and "SN:chr20" in ln and "LN:64444167" in ln for ln in hdr.splitlines()):
+        raise RuntimeError(f"@SQ chr20 LN:64444167 check failed on {b}")
+    if not any(ln.startswith("@PG\t") and "STAR" in ln for ln in hdr.splitlines()):
+        raise RuntimeError(f"@PG STAR aligner provenance check failed on {b}")
+
+def scan_rnaseq_bam(bam_p):
+    cov10 = Counter()
+    introns = Counter()
+    tot_reads = 0
+    spliced_reads = 0
+    proc = subprocess.Popen(
+        ["samtools", "view", "-F", "2308", bam_p, f"chr20:{SLICE_START0 + 1}-{SLICE_END0}"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    for ln in proc.stdout:
+        tot_reads += 1
+        f = ln.split("\t")
+        mapq = int(f[4])
+        rpos1 = int(f[3])
+        has_n = False
+        for n_s, op in cigar_re.findall(f[5]):
+            n = int(n_s)
+            if op in "M=X":
+                if mapq >= 20:
+                    s0 = max(SLICE_START0, rpos1 - 1)
+                    e0 = min(SLICE_END0, rpos1 - 1 + n)
+                    if s0 < e0:
+                        for b_idx in range(s0 // 10, ((e0 - 1) // 10) + 1):
+                            cov10[b_idx] += 1
+                rpos1 += n
+            elif op == "D":
+                rpos1 += n
+            elif op == "N":
+                has_n = True
+                # STAR SJ.out.tab cols 2-3: 1-based closed [intron_start1, intron_end1]
+                # (VarDict -i emits (intron_start1 - 1)-intron_end1, i.e. exon5p_end-intron_end1).
+                intron_start1 = rpos1
+                intron_end1 = rpos1 + n - 1
+                if SLICE_START0 < intron_start1 <= intron_end1 <= SLICE_END0:
+                    introns[(intron_start1, intron_end1)] += 1
+                rpos1 += n
+        if has_n:
+            spliced_reads += 1
+    if proc.wait() != 0:
+        raise RuntimeError(f"samtools view failed on {bam_p}")
+    return tot_reads, spliced_reads, cov10, introns
+
+tot_24385, sp_24385, cov_24385, intr_24385 = scan_rnaseq_bam(gm24385_bam)
+tot_26105, sp_26105, cov_26105, intr_26105 = scan_rnaseq_bam(gm26105_bam)
+if tot_24385 < 5000 or sp_24385 < 1000 or tot_26105 < 5000 or sp_26105 < 1000:
+    raise RuntimeError(
+        f"GIAB STAR mRNA-Seq read/splice counts below floor: "
+        f"GM24385=({tot_24385},{sp_24385}) GM26105=({tot_26105},{sp_26105})"
+    )
+
+# Verify canonical GT-AG / CT-AC splice donor-acceptor motifs on STAR 1-based closed introns
+ref_slice = "".join(
+    ln.strip().upper()
+    for ln in subprocess.check_output(
+        ["samtools", "faidx", giab_ref, f"chr20:{SLICE_START0 + 1}-{SLICE_END0}"], text=True
+    ).splitlines()
+    if not ln.startswith(">")
+)
+combined_introns = intr_24385 + intr_26105
+hc_introns = [(s1, e1, c) for (s1, e1), c in sorted(combined_introns.items()) if c >= 3 and (e1 - s1 + 1) >= 20]
+canonical_motifs = 0
+for s1, e1, _ in hc_introns:
+    off_s = s1 - (SLICE_START0 + 1)
+    off_e = e1 - (SLICE_START0 + 1)
+    donor = ref_slice[off_s : off_s + 2]
+    acceptor = ref_slice[off_e - 1 : off_e + 1]
+    if (donor == "GT" and acceptor == "AG") or (donor == "CT" and acceptor == "AC") or (donor == "GC" and acceptor == "AG") or (donor == "CT" and acceptor == "GC"):
+        canonical_motifs += 1
+if not hc_introns or canonical_motifs / len(hc_introns) < 0.90:
+    raise RuntimeError(
+        f"STAR SJ.out.tab 1-based closed intron motif check failed: canonical={canonical_motifs}/{len(hc_introns)}"
+    )
+
+def merge_intervals(ivs, gap=0):
+    if not ivs:
+        return []
+    ivs_s = sorted(ivs)
+    out = [[ivs_s[0][0], ivs_s[0][1]]]
+    for s, e in ivs_s[1:]:
+        if s <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(s, e) for s, e in out if s < e]
+
+def intersect_sorted(a_ivs, b_ivs):
+    res = []
+    j = 0
+    for s1, e1 in a_ivs:
+        while j < len(b_ivs) and b_ivs[j][1] <= s1:
+            j += 1
+        k = j
+        while k < len(b_ivs) and b_ivs[k][0] < e1:
+            s, e = max(s1, b_ivs[k][0]), min(e1, b_ivs[k][1])
+            if s < e:
+                res.append((s, e))
+            k += 1
+    return res
+
+hc_ivs = merge_intervals([
+    (int(p[1]), int(p[2]))
+    for ln in open(hc_eval_bed, "r", encoding="utf-8")
+    if ln.strip() and not ln.startswith("#")
+    for p in [ln.rstrip("\n").split("\t")]
+    if p[0] == "chr20"
+])
+
+# Expressed exonic windows shared across GIAB HG002 STAR mRNA-Seq (DP >= 10 in both GM24385 & GM26105)
+expr_bins = sorted(b for b in (set(cov_24385) & set(cov_26105)) if cov_24385[b] >= 10 and cov_26105[b] >= 10)
+expr_ivs = [(s, e) for s, e in merge_intervals([(b * 10, (b + 1) * 10) for b in expr_bins], gap=20) if (e - s) >= 30]
+rnaseq_eval_ivs = intersect_sorted(hc_ivs, expr_ivs)
+
+# Exonic +-25 bp splice-boundary windows around observed STAR junctions intersected with rnaseq_eval_ivs
+flank_raw = []
+for s1, e1, _ in hc_introns:
+    # 5' exon end is s1 - 1 (0-based [s1 - 26, s1 - 1]); 3' exon start is e1 + 1 (0-based [e1, e1 + 25])
+    flank_raw.append((max(SLICE_START0, s1 - 26), max(SLICE_START0, s1 - 1)))
+    flank_raw.append((min(SLICE_END0, e1), min(SLICE_END0, e1 + 25)))
+near_splice_ivs = intersect_sorted(rnaseq_eval_ivs, merge_intervals(flank_raw))
+
+if len(rnaseq_eval_ivs) < 20 or len(near_splice_ivs) < 15:
+    raise RuntimeError(
+        f"Modality 17 eval BED generation too sparse: rnaseq_eval={len(rnaseq_eval_ivs)}, near_splice={len(near_splice_ivs)}"
+    )
+
+with open(rnaseq_eval_out, "w", encoding="utf-8") as out:
+    for s, e in rnaseq_eval_ivs:
+        out.write(f"chr20\t{s}\t{e}\n")
+with open(near_splice_out, "w", encoding="utf-8") as out:
+    for s, e in near_splice_ivs:
+        out.write(f"chr20\t{s}\t{e}\n")
+
+rnaseq_bp = sum(e - s for s, e in rnaseq_eval_ivs)
+near_bp = sum(e - s for s, e in near_splice_ivs)
+print(
+    f"    GIAB STAR mRNA-Seq verified: GM24385 reads={tot_24385} (spliced={sp_24385}), "
+    f"GM26105 reads={tot_26105} (spliced={sp_26105}), canonical_SJ={canonical_motifs}/{len(hc_introns)}, "
+    f"rnaseq_eval={len(rnaseq_eval_ivs)} ivs ({rnaseq_bp} bp), near_splice_eval={len(near_splice_ivs)} ivs ({near_bp} bp)"
+)
+PY
+
+# -----------------------------------------------------------------------------
+# Step 6: Write Pinned SHA-256 Manifest & Completion Stamp
+# -----------------------------------------------------------------------------
+echo "[6/6] Writing pinned SHA-256 manifest ($MANIFEST_FILE) & completion stamp..."
 cat > "${MANIFEST_FILE}.tmp" <<EOF
-# v1.2.0 4-Modality Real Public Sequencing Cohorts Pinned SHA-256 Manifest (${V120_SCHEMA_VERSION})
+# v1.2.0 5-Modality Real Public Sequencing Cohorts Pinned SHA-256 Manifest (${V120_SCHEMA_VERSION})
 ${SRR6109255_R1_SHA}	raw/ena/SRR6109255_1.fastq.gz
 ${SRR6109255_R2_SHA}	raw/ena/SRR6109255_2.fastq.gz
 ${SRR6109262_R1_SHA}	raw/ena/SRR6109262_1.fastq.gz
@@ -1265,6 +1472,8 @@ ${HIFI_BAI_SHA}	.bai_cache/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.ba
 ${HG008_T_ONT_BAI_SHA}	.bai_cache/HG008-T_GRCh38_GIABv3_ONT-R10.4.1-doradov0.3.4-5mCG-5hmC_63x_UCSC_20230905.bam.bai
 ${HG008_N_ONT_BAI_SHA}	.bai_cache/HG008-N-P_GRCh38-GIABv3_ONT-R1041-dorado_0.5.3_5mC_5hmC_41x.bam.bai
 ${HG002_UL_BAI_SHA}	.bai_cache/HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam.bai
+${GM24385_BAI_SHA}	.bai_cache/hg002_gm24385.mrna.grch38.bam.bai
+${GM26105_BAI_SHA}	.bai_cache/hg002_gm26105.mrna.grch38.bam.bai
 EOF
 mv -f "${MANIFEST_FILE}.tmp" "$MANIFEST_FILE"
 printf '%s\n' "$V120_SCHEMA_VERSION" > "$DONE_STAMP"
@@ -1272,5 +1481,5 @@ printf '%s\n' "$V120_SCHEMA_VERSION" > "$DONE_STAMP"
 T1_MS="$(now_ms)"
 ELAPSED_MS=$(( T1_MS - T0_MS ))
 echo "================================================================================"
-echo " v1.2.0 4-Modality Public Cohorts Ready ($OUT_DIR, ${ELAPSED_MS} ms)"
+echo " v1.2.0 5-Modality Public Cohorts Ready ($OUT_DIR, ${ELAPSED_MS} ms)"
 echo "================================================================================"

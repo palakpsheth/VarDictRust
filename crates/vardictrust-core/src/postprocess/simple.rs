@@ -881,6 +881,9 @@ mod tests {
                 f2r1,
                 ref_f1r2,
                 ref_f2r1,
+                pstd_sd,
+                qstd_sd,
+                duplex_cnt,
             } = a;
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
@@ -925,6 +928,9 @@ mod tests {
             assert_eq!(f2r1, &b.f2r1);
             assert_eq!(ref_f1r2, &b.ref_f1r2);
             assert_eq!(ref_f2r1, &b.ref_f2r1);
+            assert_eq!(pstd_sd.to_bits(), b.pstd_sd.to_bits());
+            assert_eq!(qstd_sd.to_bits(), b.qstd_sd.to_bits());
+            assert_eq!(duplex_cnt, &b.duplex_cnt);
         }
 
         let mut parity_map = crate::javamap::JavaHashMap::new();
