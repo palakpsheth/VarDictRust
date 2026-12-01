@@ -661,5 +661,9 @@ mod tests {
             man_txt.contains(r"\-\-orientation\-bias"),
             "manpage missing --orientation-bias"
         );
+        assert!(
+            man_txt.contains("48 CompatProfile"),
+            "manpage missing 48 CompatProfile switch count"
+        );
     }
 }

@@ -699,7 +699,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn(f'{{% set version = "{default_ver}" %}}', txt_def)
             self.assertIn(f"sha256: {'d4' * 32}", txt_def)
             self.assertIn("  license: MIT\n", txt_def)
-            self.assertIn("42 switches", txt_def)
+            self.assertIn("48 switches", txt_def)
             self.assertIn("fgumi/fgbio consensus-BAM/CRAM interop", txt_def)
             self.assertIn("--preset wgs|wes|amplicon|ctdna|hifi|ont", txt_def)
             self.assertIn("--orientation-bias", txt_def)

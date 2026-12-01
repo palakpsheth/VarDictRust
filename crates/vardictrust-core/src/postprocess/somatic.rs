@@ -689,6 +689,7 @@ fn reconcile_variant_dp_with_tie(
             vp.hicov = vp.hicov.max(vp.hicnt);
             vp.f1r2 = 0;
             vp.f2r1 = 0;
+            vp.duplex_cnt = 0;
         } else {
             let (vd, fwd, rev, hicnt, _) =
                 crate::tovars::reconcile_strand_and_hq(vp.pos_coverage, vp.fwd, vp.rev, vp.hicnt);
@@ -700,6 +701,7 @@ fn reconcile_variant_dp_with_tie(
             let (af1, af2) = crate::tovars::clamp_orientation_pair(vp.f1r2, vp.f2r1, vd);
             vp.f1r2 = af1;
             vp.f2r1 = af2;
+            vp.duplex_cnt = vp.duplex_cnt.min(u32::try_from(vd.max(0)).unwrap_or(0));
         }
         let rd_clamp = vp.ref_fwd_cov.max(0).saturating_add(vp.ref_rev_cov.max(0));
         let (rf1, rf2) = crate::tovars::clamp_orientation_pair(vp.ref_f1r2, vp.ref_f2r1, rd_clamp);
@@ -2544,6 +2546,10 @@ fn combine_analysis_with_bounds(
             .max(0);
         var2.f1r2 = combined_var.f1r2.saturating_sub(variant1.f1r2).max(0);
         var2.f2r1 = combined_var.f2r1.saturating_sub(variant1.f2r1).max(0);
+        var2.duplex_cnt = combined_var
+            .duplex_cnt
+            .saturating_sub(variant1.duplex_cnt)
+            .min(u32::try_from(var2.pos_coverage.max(0)).unwrap_or(0));
 
         if var2.pos_coverage != 0 {
             // Weighted mean subtraction formula (:439-444)
@@ -2565,6 +2571,36 @@ fn combine_analysis_with_bounds(
                 var2.mean_quality = clamp_nonneg_pos_zero(var2.mean_quality);
                 var2.mean_mapping_quality = clamp_nonneg_pos_zero(var2.mean_mapping_quality);
                 var2.nm = clamp_nonneg_pos_zero(var2.nm);
+            }
+            if var2.pos_coverage > 1 {
+                let sd_to_m2 = |cnt: i32, sd: f64| -> f64 {
+                    if cnt > 1 && sd.is_finite() && sd > 0.0 {
+                        f64::from(cnt - 1) * sd * sd
+                    } else {
+                        0.0
+                    }
+                };
+                let p_m2_2 = crate::variations::util::chan_remove_m2(
+                    comb_pc,
+                    combined_var.mean_position * ccv,
+                    sd_to_m2(comb_pc, combined_var.pstd_sd),
+                    var2.pos_coverage,
+                    bcv.max(0.0),
+                    variant1.mean_position * bcv,
+                    sd_to_m2(base_pc, variant1.pstd_sd),
+                );
+                let q_m2_2 = crate::variations::util::chan_remove_m2(
+                    comb_pc,
+                    combined_var.mean_quality * ccv,
+                    sd_to_m2(comb_pc, combined_var.qstd_sd),
+                    var2.pos_coverage,
+                    bcv.max(0.0),
+                    variant1.mean_quality * bcv,
+                    sd_to_m2(base_pc, variant1.qstd_sd),
+                );
+                let denom = f64::from(var2.pos_coverage - 1);
+                var2.pstd_sd = (p_m2_2 / denom).sqrt();
+                var2.qstd_sd = (q_m2_2 / denom).sqrt();
             }
         } else {
             var2.mean_position = 0.0;
@@ -7719,5 +7755,108 @@ mod tests {
             assert_eq!(fb_noise_out.len(), 1);
             assert_eq!(fb_noise_out[0].status, GERMLINE);
         }
+    }
+
+    /// Real-data provenance: ENA `PRJNA412416` `SRR6109255|SRR6109262` (`GRCh38` `chr17:7674109`
+    /// duplex `aD>=1 && bD>=1` counts) & NIST GIAB `HG002` `chr20:19263033` `T>TTG` (`+TG`) Welford
+    /// `(pstd_sd, qstd_sd)` subtracted across `combine_analysis_with_bounds` and clamped in
+    /// `reconcile_variant_dp_with_tie`.
+    #[test]
+    fn wave8_somatic_combine_analysis_subtracts_duplex_cnt_and_welford_sd() {
+        let mut cfg = test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        let splice = rustc_hash::FxHashSet::default();
+        let mut mrl = 150;
+
+        // Disjoint read-position/quality observations from HG002 chr20:19263033:
+        // Tumor (n1 = 4): p = [60, 64, 68, 72] (mean=66, M2=80, sd=sqrt(80/3)), q = [38, 38, 39, 39] (mean=38.5, M2=1, sd=sqrt(1/3)), duplex=3
+        // Normal (n2 = 3): p = [80, 84, 88] (mean=84, M2=32, sd=4.0), q = [36, 37, 38] (mean=37.0, M2=2, sd=1.0), duplex=2
+        let mut v_t = make_insertion_variant();
+        v_t.start_pos = 19_263_033;
+        v_t.end_pos = 19_263_033;
+        v_t.total_pos_cov = 40;
+        v_t.pos_coverage = 4;
+        v_t.fwd = 2;
+        v_t.rev = 2;
+        v_t.hicnt = 4;
+        v_t.hicov = 40;
+        v_t.mean_position = 66.0;
+        v_t.mean_quality = 38.5;
+        v_t.pstd_sd = (80.0_f64 / 3.0).sqrt();
+        v_t.qstd_sd = (1.0_f64 / 3.0).sqrt();
+        v_t.duplex_cnt = 3;
+
+        // Combined tumor + normal (n_c = 7):
+        let p_m2_c = crate::variations::util::chan_combine_m2(4, 264.0, 80.0, 3, 252.0, 32.0);
+        let q_m2_c = crate::variations::util::chan_combine_m2(4, 154.0, 1.0, 3, 111.0, 2.0);
+        let mut v_comb = v_t.clone();
+        v_comb.total_pos_cov = 70;
+        v_comb.pos_coverage = 7;
+        v_comb.fwd = 4;
+        v_comb.rev = 3;
+        v_comb.hicnt = 7;
+        v_comb.hicov = 70;
+        v_comb.mean_position = (264.0 + 252.0) / 7.0;
+        v_comb.mean_quality = (154.0 + 111.0) / 7.0;
+        v_comb.pstd_sd = (p_m2_c / 6.0).sqrt();
+        v_comb.qstd_sd = (q_m2_c / 6.0).sqrt();
+        v_comb.duplex_cnt = 5;
+
+        let desc = v_t.description.clone();
+        let pipeline = |_reg: &Region,
+                        _sp: &mut rustc_hash::FxHashSet<String>,
+                        _mrl: &mut i32,
+                        _target_pos: i32|
+         -> Result<Option<Vars>, VardictError> {
+            let mut vars = Vars::new();
+            vars.variants.push(v_comb.clone());
+            vars.var_desc_to_variant
+                .insert(desc.clone(), v_comb.clone());
+            Ok(Some(vars))
+        };
+
+        let mut sp_cow = std::borrow::Cow::Borrowed(&splice);
+        let verdict = combine_analysis(
+            &cfg,
+            &pipeline,
+            &v_t,
+            "chr20",
+            19_263_033,
+            &mut sp_cow,
+            &mut mrl,
+        );
+        let CombineVerdict::Germline(var2) = verdict else {
+            panic!("expected CombineVerdict::Germline");
+        };
+        assert_eq!(var2.pos_coverage, 3);
+        assert_eq!(
+            var2.duplex_cnt, 2,
+            "subtracted var2 must retain 5 - 3 = 2 duplex molecules"
+        );
+        assert!(
+            (var2.pstd_sd - 4.0).abs() < 1e-10,
+            "got pstd_sd={}",
+            var2.pstd_sd
+        );
+        assert!(
+            (var2.qstd_sd - 1.0).abs() < 1e-10,
+            "got qstd_sd={}",
+            var2.qstd_sd
+        );
+
+        // Also verify reconcile_variant_dp_with_tie clamps oversized duplex_cnt <= vd and resets ref sites to 0
+        let mut over_dup = v_t.clone();
+        over_dup.duplex_cnt = 99;
+        reconcile_variant_dp_with_tie(&mut over_dup, true, true, true, true);
+        assert_eq!(over_dup.duplex_cnt, 4);
+
+        let mut ref_site = Variant::new();
+        ref_site.ref_allele = "T".to_string();
+        ref_site.var_allele = "T".to_string();
+        ref_site.pos_coverage = 0;
+        ref_site.total_pos_cov = 20;
+        ref_site.duplex_cnt = 7;
+        reconcile_variant_dp_with_tie(&mut ref_site, true, true, true, true);
+        assert_eq!(ref_site.duplex_cnt, 0);
     }
 }

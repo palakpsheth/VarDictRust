@@ -116,7 +116,7 @@ if ver_tuple >= (1, 2, 0):
         "    VarDictJava v1.8.3 parity on valid inputs (--compat=vardictjava), native\n"
         "    multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off correctness,\n"
         "    SV, SAM =/X (--eqx), and fgumi/fgbio consensus-BAM/CRAM interop fixes\n"
-        "    (42 switches), short- and long-read workflow presets\n"
+        "    (48 switches), short- and long-read workflow presets\n"
         "    (--preset wgs|wes|amplicon|ctdna|hifi|ont), --orientation-bias FFPE/8-oxoG\n"
         "    filtering, --amplicon-single-primer support, and 18/18 var2vcf\n"
         "    post-filtering including --vcf-all-alleles multi-allelic VCF output.\n"
