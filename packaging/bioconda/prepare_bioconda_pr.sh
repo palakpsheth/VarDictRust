@@ -3,7 +3,7 @@
 # packaging/bioconda/prepare_bioconda_pr.sh
 # Automates preparing a pull request to github.com/bioconda/bioconda-recipes.
 # Computes the release tarball SHA256 checksum and updates meta.yaml
-# (including the v1.1.0+ pure-MIT license & v1.2.0+ 48-switch/preset/orientation-bias metadata update).
+# (including the v1.1.0+ pure-MIT license & v1.2.0 42-switch / v1.2.1+ 48-switch/preset/orientation-bias metadata update).
 # Fails loudly per Rule 0/0b if the tag does not exist on GitHub.
 # =============================================================================
 set -euo pipefail
@@ -108,6 +108,7 @@ replacements = [
 ]
 
 if ver_tuple >= (1, 2, 0):
+    n_switches = 48 if ver_tuple >= (1, 2, 1) else 42
     v12_description = (
         "\\g<1>"
         "    VarDictRust is a fast, memory-safe Rust somatic and germline variant caller\n"
@@ -116,7 +117,7 @@ if ver_tuple >= (1, 2, 0):
         "    VarDictJava v1.8.3 parity on valid inputs (--compat=vardictjava), native\n"
         "    multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off correctness,\n"
         "    SV, SAM =/X (--eqx), and fgumi/fgbio consensus-BAM/CRAM interop fixes\n"
-        "    (48 switches), short- and long-read workflow presets\n"
+        f"    ({n_switches} switches), short- and long-read workflow presets\n"
         "    (--preset wgs|wes|amplicon|ctdna|hifi|ont), --orientation-bias FFPE/8-oxoG\n"
         "    filtering, --amplicon-single-primer support, and 18/18 var2vcf\n"
         "    post-filtering including --vcf-all-alleles multi-allelic VCF output.\n"
