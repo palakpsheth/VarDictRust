@@ -60,6 +60,7 @@ pub mod cigar;
 pub mod config;
 pub mod counters;
 pub mod javamap;
+pub mod methylation;
 pub mod output;
 pub mod postprocess;
 pub mod realign;

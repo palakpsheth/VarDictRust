@@ -249,6 +249,58 @@ pub(crate) fn find_conseq_sets(
     .to_vec()
 }
 
+/// Per-read, per-locus auxiliary observations (`HP:i`, `PS:i`, and `±200 bp` cis-CpG sums).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadLocusTags {
+    pub hp: u8,
+    pub ps: u32,
+    pub meth_sum: u64,
+    pub meth_cnt: u64,
+}
+
+impl ReadLocusTags {
+    pub const NONE: Self = Self {
+        hp: 0,
+        ps: 0,
+        meth_sum: 0,
+        meth_cnt: 0,
+    };
+}
+
+/// Apply one read's [`ReadLocusTags`] onto `var`.
+#[inline]
+pub fn apply_locus_tags(var: &mut Variation, tags: ReadLocusTags) {
+    match tags.hp {
+        1 => var.hp1 = var.hp1.saturating_add(1),
+        2 => var.hp2 = var.hp2.saturating_add(1),
+        _ => {}
+    }
+    if tags.ps > 0 {
+        var.ps.observe(tags.ps);
+    }
+    if tags.meth_cnt > 0 {
+        var.meth_prob_sum = var.meth_prob_sum.saturating_add(tags.meth_sum);
+        var.meth_cnt = var.meth_cnt.saturating_add(tags.meth_cnt);
+    }
+}
+
+/// Undo one read's [`ReadLocusTags`] from `var` (`sub_cnt`).
+#[inline]
+pub fn unapply_locus_tags(var: &mut Variation, tags: ReadLocusTags) {
+    match tags.hp {
+        1 => var.hp1 = var.hp1.saturating_sub(1),
+        2 => var.hp2 = var.hp2.saturating_sub(1),
+        _ => {}
+    }
+    if tags.ps > 0 {
+        var.ps.unobserve(tags.ps);
+    }
+    if tags.meth_cnt > 0 {
+        var.meth_prob_sum = var.meth_prob_sum.saturating_sub(tags.meth_sum);
+        var.meth_cnt = var.meth_cnt.saturating_sub(tags.meth_cnt);
+    }
+}
+
 /// Increment paired-end / duplex orientation counter on `var`.
 #[inline]
 pub fn inc_orientation(var: &mut Variation, orient: crate::variations::ReadOrientation) {
@@ -328,6 +380,22 @@ fn scale_sub_u32(val: u32, factor_f: f64) -> u32 {
     i64::from(val)
         .saturating_sub((factor_f * f64::from(val)) as i64)
         .clamp(0, i64::from(u32::MAX)) as u32
+}
+
+#[inline]
+fn scale_sub_u64(val: u64, factor_f: f64) -> u64 {
+    if val == 0 {
+        return 0;
+    }
+    let delta = factor_f * (val as f64);
+    if !delta.is_finite() {
+        return val;
+    }
+    if delta >= 0.0 {
+        val.saturating_sub(delta as u64)
+    } else {
+        val.saturating_add((-delta) as u64)
+    }
 }
 
 /// Chan, Golub, & LeVeque (1979) parallel Welford $M_2$ merge of disjoint accumulators
@@ -485,6 +553,11 @@ pub(crate) fn merge_variation_accum(dst: &mut Variation, src: &Variation) {
     dst.f1r2 = dst.f1r2.saturating_add(src.f1r2);
     dst.f2r1 = dst.f2r1.saturating_add(src.f2r1);
     dst.duplex_cnt = dst.duplex_cnt.saturating_add(src.duplex_cnt);
+    dst.hp1 = dst.hp1.saturating_add(src.hp1);
+    dst.hp2 = dst.hp2.saturating_add(src.hp2);
+    dst.ps.merge(&src.ps);
+    dst.meth_prob_sum = dst.meth_prob_sum.saturating_add(src.meth_prob_sum);
+    dst.meth_cnt = dst.meth_cnt.saturating_add(src.meth_cnt);
 }
 
 /// Subtract `sub_var` counts, sums, orientations, and Welford `(p_m2, q_m2)` (via
@@ -540,6 +613,11 @@ pub(crate) fn sub_variation_from_ref(ref_var: &mut Variation, sub_var: &Variatio
     ref_var.f1r2 = ref_var.f1r2.saturating_sub(sub_var.f1r2);
     ref_var.f2r1 = ref_var.f2r1.saturating_sub(sub_var.f2r1);
     ref_var.duplex_cnt = ref_var.duplex_cnt.saturating_sub(sub_var.duplex_cnt);
+    ref_var.hp1 = ref_var.hp1.saturating_sub(sub_var.hp1);
+    ref_var.hp2 = ref_var.hp2.saturating_sub(sub_var.hp2);
+    ref_var.ps.sub(&sub_var.ps);
+    ref_var.meth_prob_sum = ref_var.meth_prob_sum.saturating_sub(sub_var.meth_prob_sum);
+    ref_var.meth_cnt = ref_var.meth_cnt.saturating_sub(sub_var.meth_cnt);
     correct_cnt(ref_var);
 }
 
@@ -587,6 +665,13 @@ pub fn adj_cnt(
     var_to_add.f1r2 = var_to_add.f1r2.saturating_add(variant.f1r2);
     var_to_add.f2r1 = var_to_add.f2r1.saturating_add(variant.f2r1);
     var_to_add.duplex_cnt = var_to_add.duplex_cnt.saturating_add(variant.duplex_cnt);
+    var_to_add.hp1 = var_to_add.hp1.saturating_add(variant.hp1);
+    var_to_add.hp2 = var_to_add.hp2.saturating_add(variant.hp2);
+    var_to_add.ps.merge(&variant.ps);
+    var_to_add.meth_prob_sum = var_to_add
+        .meth_prob_sum
+        .saturating_add(variant.meth_prob_sum);
+    var_to_add.meth_cnt = var_to_add.meth_cnt.saturating_add(variant.meth_cnt);
 
     if let Some(ref_var) = reference_var {
         sub_variation_from_ref(ref_var, variant, true);
@@ -644,6 +729,11 @@ pub fn adj_ref_factor(ref_var: &mut Variation, mut factor_f: f64) {
     ref_var.f1r2 = scale_sub_u32(ref_var.f1r2, factor_f);
     ref_var.f2r1 = scale_sub_u32(ref_var.f2r1, factor_f);
     ref_var.duplex_cnt = scale_sub_u32(ref_var.duplex_cnt, factor_f);
+    ref_var.hp1 = scale_sub_u32(ref_var.hp1, factor_f);
+    ref_var.hp2 = scale_sub_u32(ref_var.hp2, factor_f);
+    ref_var.ps.scale_sub(factor_f);
+    ref_var.meth_prob_sum = scale_sub_u64(ref_var.meth_prob_sum, factor_f);
+    ref_var.meth_cnt = scale_sub_u64(ref_var.meth_cnt, factor_f);
 
     correct_cnt(ref_var);
 }
@@ -719,6 +809,15 @@ pub fn adj_ref_cnt(tv: &Variation, ref_var: &mut Variation, len: i32) {
     ref_var.duplex_cnt = ref_var
         .duplex_cnt
         .saturating_sub((f * f64::from(tv.duplex_cnt)) as u32);
+    ref_var.hp1 = ref_var.hp1.saturating_sub((f * f64::from(tv.hp1)) as u32);
+    ref_var.hp2 = ref_var.hp2.saturating_sub((f * f64::from(tv.hp2)) as u32);
+    ref_var.ps.sub_scaled(&tv.ps, f);
+    ref_var.meth_prob_sum = ref_var
+        .meth_prob_sum
+        .saturating_sub((f * (tv.meth_prob_sum as f64)) as u64);
+    ref_var.meth_cnt = ref_var
+        .meth_cnt
+        .saturating_sub((f * (tv.meth_cnt as f64)) as u64);
     correct_cnt(ref_var);
 }
 

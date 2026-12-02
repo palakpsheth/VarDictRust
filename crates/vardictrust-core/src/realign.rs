@@ -2576,6 +2576,11 @@ pub fn realigndel(
                                     h_mut.f1r2 = 0;
                                     h_mut.f2r1 = 0;
                                     h_mut.duplex_cnt = 0;
+                                    h_mut.hp1 = 0;
+                                    h_mut.hp2 = 0;
+                                    h_mut.ps = crate::variations::PhaseSetCounts::new();
+                                    h_mut.meth_prob_sum = 0;
+                                    h_mut.meth_cnt = 0;
                                     crate::variations::util::correct_cnt(h_mut);
                                 }
                             }
@@ -6208,6 +6213,19 @@ fn add_var_factor(vref: &mut crate::variations::Variation, factor_f: f64) {
     vref.duplex_cnt = i64::from(vref.duplex_cnt)
         .saturating_add((factor_f * f64::from(vref.duplex_cnt)) as i64)
         .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.hp1 = i64::from(vref.hp1)
+        .saturating_add((factor_f * f64::from(vref.hp1)) as i64)
+        .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.hp2 = i64::from(vref.hp2)
+        .saturating_add((factor_f * f64::from(vref.hp2)) as i64)
+        .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.ps.scale_add(factor_f);
+    vref.meth_prob_sum = (vref.meth_prob_sum as i128)
+        .saturating_add((factor_f * vref.meth_prob_sum as f64) as i128)
+        .clamp(0, i128::from(u64::MAX)) as u64;
+    vref.meth_cnt = (vref.meth_cnt as i128)
+        .saturating_add((factor_f * vref.meth_cnt as f64) as i128)
+        .clamp(0, i128::from(u64::MAX)) as u64;
 }
 
 fn ensure_reference_loaded(
@@ -7874,6 +7892,17 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
     let fold_extra = scale_i32(total.extracnt).min(fold_c);
     let fold_dup = scale_u32(total.duplex_cnt).min(fold_c_u32);
     let fold_ov = scale_u32(total.overlap_agreed_pairs).min(fold_c_u32);
+    let fold_hp1 = scale_u32(total.hp1).min(fold_c_u32);
+    let fold_hp2 = scale_u32(total.hp2).min(fold_c_u32.saturating_sub(fold_hp1));
+    let (fold_ps, rem_ps) = total.ps.split_proportional(f, n);
+    let scale_u64 = |val: u64| -> u64 {
+        let v = u128::from(val);
+        let f_u = u128::try_from(f.max(0)).unwrap_or(0);
+        let n_u = u128::try_from(n.max(1)).unwrap_or(1);
+        ((v.saturating_mul(f_u).saturating_add(n_u / 2)) / n_u).min(v) as u64
+    };
+    let fold_meth_sum = scale_u64(total.meth_prob_sum);
+    let fold_meth_cnt = scale_u64(total.meth_cnt);
 
     let frac = (fold_c as f64) / (total_cnt as f64);
     let fp_mean = total.pmean * frac;
@@ -7906,6 +7935,11 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         f1r2: fold_f1r2,
         f2r1: fold_f2r1,
         duplex_cnt: fold_dup,
+        hp1: fold_hp1,
+        hp2: fold_hp2,
+        ps: fold_ps,
+        meth_prob_sum: fold_meth_sum,
+        meth_cnt: fold_meth_cnt,
     };
     let rem_part = Variation {
         cnt: rem_c,
@@ -7930,6 +7964,11 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         f1r2: total.f1r2.saturating_sub(fold_f1r2),
         f2r1: total.f2r1.saturating_sub(fold_f2r1),
         duplex_cnt: total.duplex_cnt.saturating_sub(fold_dup),
+        hp1: total.hp1.saturating_sub(fold_hp1),
+        hp2: total.hp2.saturating_sub(fold_hp2),
+        ps: rem_ps,
+        meth_prob_sum: total.meth_prob_sum.saturating_sub(fold_meth_sum),
+        meth_cnt: total.meth_cnt.saturating_sub(fold_meth_cnt),
     };
     (fold_part, rem_part)
 }

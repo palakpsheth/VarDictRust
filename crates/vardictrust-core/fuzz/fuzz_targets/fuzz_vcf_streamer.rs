@@ -656,6 +656,92 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         }
     }
 
+    if let Some(hap_val) = info_after_sample
+        .split(';')
+        .find_map(|kv| kv.strip_prefix("HAP="))
+    {
+        assert!(
+            config.is_long_read_preset() && alt != ".",
+            "{kind} emitted INFO/HAP when long-read preset inactive or alt='.': {line:?}"
+        );
+        let (h1_s, h2_s) = hap_val
+            .split_once(',')
+            .unwrap_or_else(|| panic!("{kind} malformed INFO/HAP={hap_val:?}"));
+        let h1: i64 = h1_s.parse().expect("HAP[0] int");
+        let h2: i64 = h2_s.parse().expect("HAP[1] int");
+        assert!(h1 >= 0 && h2 >= 0);
+    }
+    if let Some(hps_val) = info_after_sample
+        .split(';')
+        .find_map(|kv| kv.strip_prefix("HPS="))
+    {
+        assert!(
+            config.is_long_read_preset() && alt != ".",
+            "{kind} emitted INFO/HPS when long-read preset inactive or alt='.': {line:?}"
+        );
+        let hps: u32 = hps_val.parse().expect("HPS u32");
+        assert!(hps > 0);
+    }
+    if config.methylation {
+        if let Some(dm_str) = info_after_sample
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("DMETH="))
+        {
+            assert_ne!(alt, ".", "{kind} emitted INFO/DMETH on alt='.': {line:?}");
+            let dm: f64 = dm_str.parse().expect("DMETH float");
+            assert!(
+                dm.is_finite() && (-1.0..=1.0).contains(&dm),
+                "{kind} INFO/DMETH out of [-1, 1]: {dm} in {info:?}"
+            );
+        }
+        let fmt_fields: Vec<&str> = cols.get(8).copied().unwrap_or("").split(':').collect();
+        let meth_idx = fmt_fields
+            .iter()
+            .position(|&k| k == "METH")
+            .expect("FORMAT/METH");
+        let n_alt = if alt == "." {
+            0usize
+        } else {
+            alt.split(',').count()
+        };
+        let expected_r_len = 1 + n_alt;
+        let sample_indices: &[usize] = if expected_cols == 10 { &[9] } else { &[9, 10] };
+        for &s_col in sample_indices {
+            let sample_str = cols.get(s_col).copied().unwrap_or("");
+            let s_fields: Vec<&str> = sample_str.split(':').collect();
+            let shift = s_fields.len().saturating_sub(fmt_fields.len());
+            let meth_tokens: Vec<&str> = s_fields
+                .get(meth_idx + shift)
+                .copied()
+                .unwrap_or("")
+                .split(',')
+                .collect();
+            if config.compat.strict_vcf_ad_number_r {
+                assert_eq!(
+                    meth_tokens.len(),
+                    expected_r_len,
+                    "{kind} FORMAT/METH Number=R mismatch at col {s_col} (alt={alt:?}): got {meth_tokens:?}"
+                );
+            }
+            for &tok in &meth_tokens {
+                if tok != "." {
+                    let mv: f64 = tok.parse().unwrap_or_else(|e| {
+                        panic!("{kind} invalid METH float {tok:?}: {e} in {sample_str:?}")
+                    });
+                    assert!(
+                        mv.is_finite() && (0.0..=1.0).contains(&mv),
+                        "{kind} METH out of [0, 1]: {mv} in {sample_str:?}"
+                    );
+                }
+            }
+        }
+    } else {
+        assert!(
+            !info_after_sample.split(';').any(|kv| kv.starts_with("DMETH=")),
+            "{kind} leaked INFO/DMETH when methylation=false: {info:?}"
+        );
+    }
+
     if !config.compat.sanitize_sample_info {
         return;
     }
@@ -700,6 +786,9 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
     );
 
     let ob_extra = usize::from(config.orientation_bias.is_some()) * 2;
+    let hap_meth_extra = usize::from(entries.iter().any(|kv| kv.starts_with("HAP=")))
+        + usize::from(entries.iter().any(|kv| kv.starts_with("HPS=")))
+        + usize::from(entries.iter().any(|kv| kv.starts_with("DMETH=")));
     let expected_keys = if expected_cols == 10 {
         let emit_end = if config.compat.omit_nonsv_vcf_end {
             is_symbolic_sv_alt(alt) && !config.vcf_no_end_explicit
@@ -713,7 +802,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             let amp_sv_extra =
                 usize::from(config.compat.canonical_sv_vcf_anchoring && is_symbolic_sv_alt(alt))
                     * 2;
-            base_end + 4 + amp_sv_extra + ob_extra
+            base_end + 4 + amp_sv_extra + ob_extra + hap_meth_extra
         } else {
             let has_crispr = usize::from(matches!(config.crispr_cutting_site, Some(n) if n != 0));
             let sv_extra = if alt != "." && alt.contains('<') {
@@ -721,7 +810,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             } else {
                 0
             };
-            base_end + 3 + has_crispr + sv_extra + ob_extra
+            base_end + 3 + has_crispr + sv_extra + ob_extra + hap_meth_extra
         }
     } else {
         let amp_extra = if entries.iter().any(|kv| kv.starts_with("GDAMP=")) {
@@ -745,7 +834,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
                     .iter()
                     .any(|&e| matches!(e, "P0.01Likely" | "InDelLikely")),
         );
-        13 + amp_extra + sv_extra + split_span_extra + flag_extra + ob_extra
+        13 + amp_extra + sv_extra + split_span_extra + flag_extra + ob_extra + hap_meth_extra
     };
     assert_eq!(
         entries.len(),
@@ -762,6 +851,7 @@ fn assert_vcf_header(
     compat_non_default: bool,
     preset: Option<vardictrust_core::config::WorkflowPreset>,
     orientation_bias: Option<OrientationBiasConfig>,
+    methylation: bool,
 ) {
     let hdr_str = std::str::from_utf8(hdr_bytes).expect("VCF header must be valid UTF-8");
     assert!(
@@ -845,6 +935,27 @@ fn assert_vcf_header(
     assert_eq!(
         has_ob_filter,
         orientation_bias.is_some_and(|ob| ob.filter_enabled)
+    );
+    let is_lr = matches!(
+        preset,
+        Some(
+            vardictrust_core::config::WorkflowPreset::Hifi
+                | vardictrust_core::config::WorkflowPreset::Ont
+        )
+    );
+    assert_eq!(lines.iter().any(|l| l.starts_with("##INFO=<ID=HAP,")), is_lr);
+    assert_eq!(lines.iter().any(|l| l.starts_with("##INFO=<ID=HPS,")), is_lr);
+    assert_eq!(
+        lines.iter().any(|l| l.starts_with("##FILTER=<ID=HapBias,")),
+        is_lr && expected_chrom_cols == 10
+    );
+    assert_eq!(
+        lines.iter().any(|l| l.starts_with("##INFO=<ID=DMETH,")),
+        methylation
+    );
+    assert_eq!(
+        lines.iter().any(|l| l.starts_with("##FORMAT=<ID=METH,")),
+        methylation
     );
 }
 
@@ -1008,6 +1119,22 @@ fn synth_variant(
     v.duplex_cnt = u32::from(cur.u16() % count_mod).min(vd_cap as u32);
     v.ref_f1r2 = i32::from(cur.u16() % count_mod);
     v.ref_f2r1 = i32::from(cur.u16() % count_mod);
+    v.alt_hp1 = i32::from(cur.u8() % 32).min(vd_cap);
+    v.alt_hp2 = i32::from(cur.u8() % 32).min(vd_cap - v.alt_hp1);
+    v.ref_hp1 = i32::from(cur.u8() % 32);
+    v.ref_hp2 = i32::from(cur.u8() % 32);
+    v.hps = if cur.bool() { u32::from(cur.u16()) } else { 0 };
+    v.dom_ps = if v.hps > 0 {
+        f64::from(cur.u8()) / 255.0
+    } else {
+        0.0
+    };
+    let am_cnt = u64::from(cur.u8() % 16);
+    v.alt_meth_cnt = am_cnt;
+    v.alt_meth_sum = am_cnt.saturating_mul(u64::from(cur.u8()));
+    let rm_cnt = u64::from(cur.u8() % 16);
+    v.ref_meth_cnt = rm_cnt;
+    v.ref_meth_sum = rm_cnt.saturating_mul(u64::from(cur.u8()));
 
     // Mirror upstream `ToVarsBuilder` / `Variant::normalize_postprocess` invariants on direct
     // VCF formatter inputs when the corresponding switches are active (while Part 6 below
@@ -1147,6 +1274,7 @@ fuzz_target!(|data: &[u8]| {
         preset: fuzz_preset,
         vcf_all_alleles: cur.bool(),
         orientation_bias: fuzz_orientation_bias,
+        methylation: fuzz_compat != COMPAT_VARDICTJAVA_1_8_3 && cur.bool(),
         ..Default::default()
     };
 
@@ -1546,6 +1674,7 @@ fuzz_target!(|data: &[u8]| {
             compat_non_default,
             hdr_cfg.preset,
             hdr_cfg.orientation_bias,
+            hdr_cfg.methylation,
         );
     }
     hdr_buf.clear();
@@ -1563,6 +1692,7 @@ fuzz_target!(|data: &[u8]| {
             compat_non_default,
             hdr_cfg.preset,
             hdr_cfg.orientation_bias,
+            hdr_cfg.methylation,
         );
     }
 

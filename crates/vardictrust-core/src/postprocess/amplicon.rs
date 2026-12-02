@@ -762,13 +762,25 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
             if gvs.is_empty() {
                 let mut sum_rf1: u64 = 0;
                 let mut sum_rf2: u64 = 0;
+                let mut sum_rhp1: u64 = 0;
+                let mut sum_rhp2: u64 = 0;
+                let mut sum_rm_sum: u64 = 0;
+                let mut sum_rm_cnt: u64 = 0;
                 for rv in &ref_vars {
                     sum_rf1 = sum_rf1.saturating_add(rv.ref_f1r2.max(0) as u64);
                     sum_rf2 = sum_rf2.saturating_add(rv.ref_f2r1.max(0) as u64);
+                    sum_rhp1 = sum_rhp1.saturating_add(rv.ref_hp1.max(0) as u64);
+                    sum_rhp2 = sum_rhp2.saturating_add(rv.ref_hp2.max(0) as u64);
+                    sum_rm_sum = sum_rm_sum.saturating_add(rv.ref_meth_sum);
+                    sum_rm_cnt = sum_rm_cnt.saturating_add(rv.ref_meth_cnt);
                 }
                 out_variant.f1r2 = 0;
                 out_variant.f2r1 = 0;
                 out_variant.duplex_cnt = 0;
+                out_variant.alt_hp1 = 0;
+                out_variant.alt_hp2 = 0;
+                out_variant.alt_meth_sum = 0;
+                out_variant.alt_meth_cnt = 0;
                 let rd = out_variant
                     .ref_fwd_cov
                     .max(0)
@@ -776,12 +788,30 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 let (rf1, rf2) = crate::tovars::clamp_orientation_pair_u64(sum_rf1, sum_rf2, rd);
                 out_variant.ref_f1r2 = rf1;
                 out_variant.ref_f2r1 = rf2;
+                let (rh1, rh2) = crate::tovars::clamp_orientation_pair_u64(sum_rhp1, sum_rhp2, rd);
+                out_variant.ref_hp1 = rh1;
+                out_variant.ref_hp2 = rh2;
+                if rd > 0 {
+                    out_variant.ref_meth_sum = sum_rm_sum;
+                    out_variant.ref_meth_cnt = sum_rm_cnt;
+                } else {
+                    out_variant.ref_meth_sum = 0;
+                    out_variant.ref_meth_cnt = 0;
+                }
             } else {
                 let mut sum_f1: u64 = 0;
                 let mut sum_f2: u64 = 0;
                 let mut sum_dup: u64 = 0;
                 let mut sum_rf1: u64 = 0;
                 let mut sum_rf2: u64 = 0;
+                let mut sum_ahp1: u64 = 0;
+                let mut sum_ahp2: u64 = 0;
+                let mut sum_rhp1: u64 = 0;
+                let mut sum_rhp2: u64 = 0;
+                let mut sum_am_sum: u64 = 0;
+                let mut sum_am_cnt: u64 = 0;
+                let mut sum_rm_sum: u64 = 0;
+                let mut sum_rm_cnt: u64 = 0;
                 for &(gv, _) in &gvs {
                     if same_amplicon_allele(gv, max_var) {
                         sum_f1 = sum_f1.saturating_add(gv.f1r2.max(0) as u64);
@@ -789,6 +819,14 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                         sum_dup = sum_dup.saturating_add(u64::from(gv.duplex_cnt));
                         sum_rf1 = sum_rf1.saturating_add(gv.ref_f1r2.max(0) as u64);
                         sum_rf2 = sum_rf2.saturating_add(gv.ref_f2r1.max(0) as u64);
+                        sum_ahp1 = sum_ahp1.saturating_add(gv.alt_hp1.max(0) as u64);
+                        sum_ahp2 = sum_ahp2.saturating_add(gv.alt_hp2.max(0) as u64);
+                        sum_rhp1 = sum_rhp1.saturating_add(gv.ref_hp1.max(0) as u64);
+                        sum_rhp2 = sum_rhp2.saturating_add(gv.ref_hp2.max(0) as u64);
+                        sum_am_sum = sum_am_sum.saturating_add(gv.alt_meth_sum);
+                        sum_am_cnt = sum_am_cnt.saturating_add(gv.alt_meth_cnt);
+                        sum_rm_sum = sum_rm_sum.saturating_add(gv.ref_meth_sum);
+                        sum_rm_cnt = sum_rm_cnt.saturating_add(gv.ref_meth_cnt);
                     }
                 }
                 let (af1, af2) = crate::tovars::clamp_orientation_pair_u64(
@@ -800,6 +838,20 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 out_variant.f2r1 = af2;
                 let vd_u64 = u64::try_from(out_variant.pos_coverage.max(0)).unwrap_or(0);
                 out_variant.duplex_cnt = sum_dup.min(vd_u64) as u32;
+                let (ah1, ah2) = crate::tovars::clamp_orientation_pair_u64(
+                    sum_ahp1,
+                    sum_ahp2,
+                    out_variant.pos_coverage,
+                );
+                out_variant.alt_hp1 = ah1;
+                out_variant.alt_hp2 = ah2;
+                if out_variant.pos_coverage > 0 {
+                    out_variant.alt_meth_sum = sum_am_sum;
+                    out_variant.alt_meth_cnt = sum_am_cnt;
+                } else {
+                    out_variant.alt_meth_sum = 0;
+                    out_variant.alt_meth_cnt = 0;
+                }
                 let rd = out_variant
                     .ref_fwd_cov
                     .max(0)
@@ -807,6 +859,16 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 let (rf1, rf2) = crate::tovars::clamp_orientation_pair_u64(sum_rf1, sum_rf2, rd);
                 out_variant.ref_f1r2 = rf1;
                 out_variant.ref_f2r1 = rf2;
+                let (rh1, rh2) = crate::tovars::clamp_orientation_pair_u64(sum_rhp1, sum_rhp2, rd);
+                out_variant.ref_hp1 = rh1;
+                out_variant.ref_hp2 = rh2;
+                if rd > 0 {
+                    out_variant.ref_meth_sum = sum_rm_sum;
+                    out_variant.ref_meth_cnt = sum_rm_cnt;
+                } else {
+                    out_variant.ref_meth_sum = 0;
+                    out_variant.ref_meth_cnt = 0;
+                }
             }
             out_variant.var_type = out_variant.var_type();
             out_variant.normalize_postprocess(
@@ -871,14 +933,26 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                     let mut ref_out = top_ref.clone();
                     let mut sum_rf1: u64 = 0;
                     let mut sum_rf2: u64 = 0;
+                    let mut sum_rhp1: u64 = 0;
+                    let mut sum_rhp2: u64 = 0;
+                    let mut sum_rm_sum: u64 = 0;
+                    let mut sum_rm_cnt: u64 = 0;
                     for rv in &ref_vars {
                         if rv.start_pos == position {
                             sum_rf1 = sum_rf1.saturating_add(rv.ref_f1r2.max(0) as u64);
                             sum_rf2 = sum_rf2.saturating_add(rv.ref_f2r1.max(0) as u64);
+                            sum_rhp1 = sum_rhp1.saturating_add(rv.ref_hp1.max(0) as u64);
+                            sum_rhp2 = sum_rhp2.saturating_add(rv.ref_hp2.max(0) as u64);
+                            sum_rm_sum = sum_rm_sum.saturating_add(rv.ref_meth_sum);
+                            sum_rm_cnt = sum_rm_cnt.saturating_add(rv.ref_meth_cnt);
                         }
                     }
                     ref_out.f1r2 = 0;
                     ref_out.f2r1 = 0;
+                    ref_out.alt_hp1 = 0;
+                    ref_out.alt_hp2 = 0;
+                    ref_out.alt_meth_sum = 0;
+                    ref_out.alt_meth_cnt = 0;
                     let rd = ref_out
                         .ref_fwd_cov
                         .max(0)
@@ -887,6 +961,17 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                         crate::tovars::clamp_orientation_pair_u64(sum_rf1, sum_rf2, rd);
                     ref_out.ref_f1r2 = rf1;
                     ref_out.ref_f2r1 = rf2;
+                    let (rh1, rh2) =
+                        crate::tovars::clamp_orientation_pair_u64(sum_rhp1, sum_rhp2, rd);
+                    ref_out.ref_hp1 = rh1;
+                    ref_out.ref_hp2 = rh2;
+                    if rd > 0 {
+                        ref_out.ref_meth_sum = sum_rm_sum;
+                        ref_out.ref_meth_cnt = sum_rm_cnt;
+                    } else {
+                        ref_out.ref_meth_sum = 0;
+                        ref_out.ref_meth_cnt = 0;
+                    }
                     ref_out.var_type = String::new();
                     pos_out.push(AmpliconVariant {
                         variant: ref_out,
@@ -1528,6 +1613,14 @@ struct AggregatedDescCandidate<'a> {
     sum_dup: u64,
     sum_rf1: u64,
     sum_rf2: u64,
+    sum_ahp1: u64,
+    sum_ahp2: u64,
+    sum_rhp1: u64,
+    sum_rhp2: u64,
+    sum_am_sum: u64,
+    sum_am_cnt: u64,
+    sum_rm_sum: u64,
+    sum_rm_cnt: u64,
 }
 
 fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>>(
@@ -1576,6 +1669,10 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
         let mut best_ref: Option<&Variant> = None;
         let mut ref_sum_f1: u64 = 0;
         let mut ref_sum_f2: u64 = 0;
+        let mut ref_sum_hp1: u64 = 0;
+        let mut ref_sum_hp2: u64 = 0;
+        let mut ref_sum_msum: u64 = 0;
+        let mut ref_sum_mcnt: u64 = 0;
         let mut best_skipped_eq: Option<&Variant> = None;
         let mut fallback_sv: Option<&str> = None;
         let mut top_sv: Option<&str> = None;
@@ -1600,8 +1697,22 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                 } else {
                     (rv.f1r2, rv.f2r1)
                 };
+                let (rv_rhp1, rv_rhp2) = if rv.ref_hp1 != 0 || rv.ref_hp2 != 0 {
+                    (rv.ref_hp1, rv.ref_hp2)
+                } else {
+                    (rv.alt_hp1, rv.alt_hp2)
+                };
+                let (rv_msum, rv_mcnt) = if rv.ref_meth_cnt != 0 {
+                    (rv.ref_meth_sum, rv.ref_meth_cnt)
+                } else {
+                    (rv.alt_meth_sum, rv.alt_meth_cnt)
+                };
                 ref_sum_f1 = ref_sum_f1.saturating_add(rv_rf1.max(0) as u64);
                 ref_sum_f2 = ref_sum_f2.saturating_add(rv_rf2.max(0) as u64);
+                ref_sum_hp1 = ref_sum_hp1.saturating_add(rv_rhp1.max(0) as u64);
+                ref_sum_hp2 = ref_sum_hp2.saturating_add(rv_rhp2.max(0) as u64);
+                ref_sum_msum = ref_sum_msum.saturating_add(rv_msum);
+                ref_sum_mcnt = ref_sum_mcnt.saturating_add(rv_mcnt);
                 if best_ref.is_none_or(|cur| rv.total_pos_cov > cur.total_pos_cov) {
                     best_ref = Some(rv);
                 }
@@ -1642,6 +1753,14 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     let tv_dup = u64::from(tv.duplex_cnt);
                     let tv_rf1 = tv.ref_f1r2.max(0) as u64;
                     let tv_rf2 = tv.ref_f2r1.max(0) as u64;
+                    let tv_ahp1 = tv.alt_hp1.max(0) as u64;
+                    let tv_ahp2 = tv.alt_hp2.max(0) as u64;
+                    let tv_rhp1 = tv.ref_hp1.max(0) as u64;
+                    let tv_rhp2 = tv.ref_hp2.max(0) as u64;
+                    let tv_am_sum = tv.alt_meth_sum;
+                    let tv_am_cnt = tv.alt_meth_cnt;
+                    let tv_rm_sum = tv.ref_meth_sum;
+                    let tv_rm_cnt = tv.ref_meth_cnt;
                     match best_by_desc.entry(tv.description.as_str()) {
                         indexmap::map::Entry::Vacant(e) => {
                             e.insert(AggregatedDescCandidate {
@@ -1654,6 +1773,14 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                 sum_dup: tv_dup,
                                 sum_rf1: tv_rf1,
                                 sum_rf2: tv_rf2,
+                                sum_ahp1: tv_ahp1,
+                                sum_ahp2: tv_ahp2,
+                                sum_rhp1: tv_rhp1,
+                                sum_rhp2: tv_rhp2,
+                                sum_am_sum: tv_am_sum,
+                                sum_am_cnt: tv_am_cnt,
+                                sum_rm_sum: tv_rm_sum,
+                                sum_rm_cnt: tv_rm_cnt,
                             });
                             if top_sv.is_none() && !vt.sv.is_empty() {
                                 top_sv = Some(vt.sv.as_str());
@@ -1661,26 +1788,58 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                         }
                         indexmap::map::Entry::Occupied(mut e) => {
                             let cur = e.get_mut();
-                            let (sum_f1, sum_f2, sum_dup, sum_rf1, sum_rf2) =
-                                if is_good && !cur.is_good {
-                                    (tv_f1, tv_f2, tv_dup, tv_rf1, tv_rf2)
-                                } else if !is_good && cur.is_good {
-                                    (
-                                        cur.sum_f1,
-                                        cur.sum_f2,
-                                        cur.sum_dup,
-                                        cur.sum_rf1,
-                                        cur.sum_rf2,
-                                    )
-                                } else {
-                                    (
-                                        cur.sum_f1.saturating_add(tv_f1),
-                                        cur.sum_f2.saturating_add(tv_f2),
-                                        cur.sum_dup.saturating_add(tv_dup),
-                                        cur.sum_rf1.saturating_add(tv_rf1),
-                                        cur.sum_rf2.saturating_add(tv_rf2),
-                                    )
-                                };
+                            let (
+                                sum_f1,
+                                sum_f2,
+                                sum_dup,
+                                sum_rf1,
+                                sum_rf2,
+                                sum_ahp1,
+                                sum_ahp2,
+                                sum_rhp1,
+                                sum_rhp2,
+                                sum_am_sum,
+                                sum_am_cnt,
+                                sum_rm_sum,
+                                sum_rm_cnt,
+                            ) = if is_good && !cur.is_good {
+                                (
+                                    tv_f1, tv_f2, tv_dup, tv_rf1, tv_rf2, tv_ahp1, tv_ahp2,
+                                    tv_rhp1, tv_rhp2, tv_am_sum, tv_am_cnt, tv_rm_sum, tv_rm_cnt,
+                                )
+                            } else if !is_good && cur.is_good {
+                                (
+                                    cur.sum_f1,
+                                    cur.sum_f2,
+                                    cur.sum_dup,
+                                    cur.sum_rf1,
+                                    cur.sum_rf2,
+                                    cur.sum_ahp1,
+                                    cur.sum_ahp2,
+                                    cur.sum_rhp1,
+                                    cur.sum_rhp2,
+                                    cur.sum_am_sum,
+                                    cur.sum_am_cnt,
+                                    cur.sum_rm_sum,
+                                    cur.sum_rm_cnt,
+                                )
+                            } else {
+                                (
+                                    cur.sum_f1.saturating_add(tv_f1),
+                                    cur.sum_f2.saturating_add(tv_f2),
+                                    cur.sum_dup.saturating_add(tv_dup),
+                                    cur.sum_rf1.saturating_add(tv_rf1),
+                                    cur.sum_rf2.saturating_add(tv_rf2),
+                                    cur.sum_ahp1.saturating_add(tv_ahp1),
+                                    cur.sum_ahp2.saturating_add(tv_ahp2),
+                                    cur.sum_rhp1.saturating_add(tv_rhp1),
+                                    cur.sum_rhp2.saturating_add(tv_rhp2),
+                                    cur.sum_am_sum.saturating_add(tv_am_sum),
+                                    cur.sum_am_cnt.saturating_add(tv_am_cnt),
+                                    cur.sum_rm_sum.saturating_add(tv_rm_sum),
+                                    cur.sum_rm_cnt.saturating_add(tv_rm_cnt),
+                                )
+                            };
                             let merged_good = cur.is_good || is_good;
                             let better = is_good
                                 .cmp(&cur.is_good)
@@ -1702,6 +1861,14 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                     sum_dup,
                                     sum_rf1,
                                     sum_rf2,
+                                    sum_ahp1,
+                                    sum_ahp2,
+                                    sum_rhp1,
+                                    sum_rhp2,
+                                    sum_am_sum,
+                                    sum_am_cnt,
+                                    sum_rm_sum,
+                                    sum_rm_cnt,
                                 };
                                 if !vt.sv.is_empty() {
                                     top_sv = Some(vt.sv.as_str());
@@ -1713,6 +1880,14 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                 cur.sum_dup = sum_dup;
                                 cur.sum_rf1 = sum_rf1;
                                 cur.sum_rf2 = sum_rf2;
+                                cur.sum_ahp1 = sum_ahp1;
+                                cur.sum_ahp2 = sum_ahp2;
+                                cur.sum_rhp1 = sum_rhp1;
+                                cur.sum_rhp2 = sum_rhp2;
+                                cur.sum_am_sum = sum_am_sum;
+                                cur.sum_am_cnt = sum_am_cnt;
+                                cur.sum_rm_sum = sum_rm_sum;
+                                cur.sum_rm_cnt = sum_rm_cnt;
                             }
                         }
                     }
@@ -1882,6 +2057,10 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     rv_out.f1r2 = 0;
                     rv_out.f2r1 = 0;
                     rv_out.duplex_cnt = 0;
+                    rv_out.alt_hp1 = 0;
+                    rv_out.alt_hp2 = 0;
+                    rv_out.alt_meth_sum = 0;
+                    rv_out.alt_meth_cnt = 0;
                     let rd = if rv_out.ref_fwd_cov > 0 || rv_out.ref_rev_cov > 0 {
                         rv_out
                             .ref_fwd_cov
@@ -1894,6 +2073,17 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                         crate::tovars::clamp_orientation_pair_u64(ref_sum_f1, ref_sum_f2, rd);
                     rv_out.ref_f1r2 = rf1;
                     rv_out.ref_f2r1 = rf2;
+                    let (rh1, rh2) =
+                        crate::tovars::clamp_orientation_pair_u64(ref_sum_hp1, ref_sum_hp2, rd);
+                    rv_out.ref_hp1 = rh1;
+                    rv_out.ref_hp2 = rh2;
+                    if rd > 0 {
+                        rv_out.ref_meth_sum = ref_sum_msum;
+                        rv_out.ref_meth_cnt = ref_sum_mcnt;
+                    } else {
+                        rv_out.ref_meth_sum = 0;
+                        rv_out.ref_meth_cnt = 0;
+                    }
                     Some(rv_out)
                 }
                 _ => best_skipped_eq.map(|eq| {
@@ -1907,13 +2097,22 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     let rr = eq.ref_rev_cov.saturating_add(eq.rev);
                     let rf1 = eq.ref_f1r2.max(0).saturating_add(eq.f1r2.max(0));
                     let rf2 = eq.ref_f2r1.max(0).saturating_add(eq.f2r1.max(0));
+                    let rhp1 = eq.ref_hp1.max(0).saturating_add(eq.alt_hp1.max(0));
+                    let rhp2 = eq.ref_hp2.max(0).saturating_add(eq.alt_hp2.max(0));
                     let rd = rf.max(0).saturating_add(rr.max(0));
                     let (cl_rf1, cl_rf2) = crate::tovars::clamp_orientation_pair(rf1, rf2, rd);
+                    let (cl_rhp1, cl_rhp2) = crate::tovars::clamp_orientation_pair(rhp1, rhp2, rd);
                     rv.total_pos_cov = eq.total_pos_cov;
                     rv.ref_fwd_cov = rf;
                     rv.ref_rev_cov = rr;
                     rv.ref_f1r2 = cl_rf1;
                     rv.ref_f2r1 = cl_rf2;
+                    rv.ref_hp1 = cl_rhp1;
+                    rv.ref_hp2 = cl_rhp2;
+                    if rd > 0 {
+                        rv.ref_meth_sum = eq.ref_meth_sum.saturating_add(eq.alt_meth_sum);
+                        rv.ref_meth_cnt = eq.ref_meth_cnt.saturating_add(eq.alt_meth_cnt);
+                    }
                     rv.genotype = eq
                         .genotype
                         .clone()
@@ -1963,6 +2162,20 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     out_v.f2r1 = af2;
                     let vd_u64 = u64::try_from(out_v.pos_coverage.max(0)).unwrap_or(0);
                     out_v.duplex_cnt = cand.sum_dup.min(vd_u64) as u32;
+                    let (ah1, ah2) = crate::tovars::clamp_orientation_pair_u64(
+                        cand.sum_ahp1,
+                        cand.sum_ahp2,
+                        out_v.pos_coverage,
+                    );
+                    out_v.alt_hp1 = ah1;
+                    out_v.alt_hp2 = ah2;
+                    if out_v.pos_coverage > 0 {
+                        out_v.alt_meth_sum = cand.sum_am_sum;
+                        out_v.alt_meth_cnt = cand.sum_am_cnt;
+                    } else {
+                        out_v.alt_meth_sum = 0;
+                        out_v.alt_meth_cnt = 0;
+                    }
                     let rd = out_v
                         .ref_fwd_cov
                         .max(0)
@@ -1971,6 +2184,17 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                         crate::tovars::clamp_orientation_pair_u64(cand.sum_rf1, cand.sum_rf2, rd);
                     out_v.ref_f1r2 = rf1;
                     out_v.ref_f2r1 = rf2;
+                    let (rh1, rh2) =
+                        crate::tovars::clamp_orientation_pair_u64(cand.sum_rhp1, cand.sum_rhp2, rd);
+                    out_v.ref_hp1 = rh1;
+                    out_v.ref_hp2 = rh2;
+                    if rd > 0 {
+                        out_v.ref_meth_sum = cand.sum_rm_sum;
+                        out_v.ref_meth_cnt = cand.sum_rm_cnt;
+                    } else {
+                        out_v.ref_meth_sum = 0;
+                        out_v.ref_meth_cnt = 0;
+                    }
                     out_vars.variants.push(out_v);
                 }
             }

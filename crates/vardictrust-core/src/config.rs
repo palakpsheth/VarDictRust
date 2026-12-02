@@ -1131,6 +1131,8 @@ pub struct Config {
     pub vcf_all_alleles: bool,
     /// Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and optionally apply `FILTER=OrientationBias` (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`).
     pub orientation_bias: Option<OrientationBiasConfig>,
+    /// Opt-in cis-CpG epigenetic annotation (`--methylation`, default: `false`), scanning `MM:Z`/`ML:B:C` tags within `±200 bp` of candidate variants to emit `FORMAT/METH` and `INFO/DMETH`.
+    pub methylation: bool,
 }
 
 impl Default for Config {
@@ -1234,6 +1236,7 @@ impl Default for Config {
             preset: None,
             vcf_all_alleles: false,
             orientation_bias: None,
+            methylation: false,
         }
     }
 }

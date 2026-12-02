@@ -942,6 +942,11 @@ pub struct PairsData {
     pub f1r2: u32,
     pub f2r1: u32,
     pub duplex_cnt: u32,
+    pub hp1: u32,
+    pub hp2: u32,
+    pub ps: crate::variations::PhaseSetCounts,
+    pub meth_prob_sum: u64,
+    pub meth_cnt: u64,
 }
 
 /// Check discordant pair mapping evidence for structural variants.
@@ -963,6 +968,11 @@ pub fn check_pairs(
         f1r2: 0,
         f2r1: 0,
         duplex_cnt: 0,
+        hp1: 0,
+        hp2: 0,
+        ps: crate::variations::PhaseSetCounts::new(),
+        meth_prob_sum: 0,
+        meth_cnt: 0,
     };
 
     for sv_cluster in sv {
@@ -988,6 +998,11 @@ pub fn check_pairs(
                     f1r2: svr.variation.f1r2,
                     f2r1: svr.variation.f2r1,
                     duplex_cnt: svr.variation.duplex_cnt,
+                    hp1: svr.variation.hp1,
+                    hp2: svr.variation.hp2,
+                    ps: svr.variation.ps,
+                    meth_prob_sum: svr.variation.meth_prob_sum,
+                    meth_cnt: svr.variation.meth_cnt,
                 };
                 pairs = svr.variation.cnt;
             }
@@ -2303,6 +2318,11 @@ fn find_del_paths(
             tv.f1r2 = del_variation.f1r2;
             tv.f2r1 = del_variation.f2r1;
             tv.duplex_cnt = del_variation.duplex_cnt;
+            tv.hp1 = del_variation.hp1;
+            tv.hp2 = del_variation.hp2;
+            tv.ps = del_variation.ps;
+            tv.meth_prob_sum = del_variation.meth_prob_sum;
+            tv.meth_cnt = del_variation.meth_cnt;
             tv.qmean = del_variation.qmean * (mcnt as f64) / (vars_count as f64);
             tv.pmean = del_variation.pmean * (mcnt as f64) / (vars_count as f64);
             tv.mqmean = del_variation.mqmean * (mcnt as f64) / (vars_count as f64);
@@ -2449,6 +2469,11 @@ fn find_del_paths(
                 tv.f1r2 = del_variation.f1r2;
                 tv.f2r1 = del_variation.f2r1;
                 tv.duplex_cnt = del_variation.duplex_cnt;
+                tv.hp1 = del_variation.hp1;
+                tv.hp2 = del_variation.hp2;
+                tv.ps = del_variation.ps;
+                tv.meth_prob_sum = del_variation.meth_prob_sum;
+                tv.meth_cnt = del_variation.meth_cnt;
                 tv.qmean = del_variation.qmean * (mcnt as f64) / (vars_count as f64);
                 tv.pmean = del_variation.pmean * (mcnt as f64) / (vars_count as f64);
                 tv.mqmean = del_variation.mqmean * (mcnt as f64) / (vars_count as f64);
@@ -2627,6 +2652,11 @@ fn find_del_paths(
             tv.f1r2 = del_variation.f1r2;
             tv.f2r1 = del_variation.f2r1;
             tv.duplex_cnt = del_variation.duplex_cnt;
+            tv.hp1 = del_variation.hp1;
+            tv.hp2 = del_variation.hp2;
+            tv.ps = del_variation.ps;
+            tv.meth_prob_sum = del_variation.meth_prob_sum;
+            tv.meth_cnt = del_variation.meth_cnt;
             tv.qmean = del_variation.qmean * (mcnt as f64) / (vars_count as f64);
             tv.pmean = del_variation.pmean * (mcnt as f64) / (vars_count as f64);
             tv.mqmean = del_variation.mqmean * (mcnt as f64) / (vars_count as f64);
@@ -2777,6 +2807,11 @@ fn find_del_paths(
                 tv.f1r2 = del_variation.f1r2;
                 tv.f2r1 = del_variation.f2r1;
                 tv.duplex_cnt = del_variation.duplex_cnt;
+                tv.hp1 = del_variation.hp1;
+                tv.hp2 = del_variation.hp2;
+                tv.ps = del_variation.ps;
+                tv.meth_prob_sum = del_variation.meth_prob_sum;
+                tv.meth_cnt = del_variation.meth_cnt;
                 tv.qmean = del_variation.qmean * (mcnt as f64) / (vars_count as f64);
                 tv.pmean = del_variation.pmean * (mcnt as f64) / (vars_count as f64);
                 tv.mqmean = del_variation.mqmean * (mcnt as f64) / (vars_count as f64);
@@ -3695,6 +3730,38 @@ fn complement_seq(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
+#[derive(Clone, Copy, Default)]
+struct SvAuxAcc {
+    hp1: u32,
+    hp2: u32,
+    ps: crate::variations::PhaseSetCounts,
+    meth_prob_sum: u64,
+    meth_cnt: u64,
+}
+
+impl SvAuxAcc {
+    #[inline]
+    fn from_var(v: &Variation) -> Self {
+        Self {
+            hp1: v.hp1,
+            hp2: v.hp2,
+            ps: v.ps,
+            meth_prob_sum: v.meth_prob_sum,
+            meth_cnt: v.meth_cnt,
+        }
+    }
+
+    #[inline]
+    fn apply_sum(self, other: Self, dst: &mut Variation) {
+        dst.hp1 = self.hp1.saturating_add(other.hp1);
+        dst.hp2 = self.hp2.saturating_add(other.hp2);
+        dst.ps = self.ps;
+        dst.ps.merge(&other.ps);
+        dst.meth_prob_sum = self.meth_prob_sum.saturating_add(other.meth_prob_sum);
+        dst.meth_cnt = self.meth_cnt.saturating_add(other.meth_cnt);
+    }
+}
+
 fn tv_adj_vals(tv: &mut Variation, pairs_data: PairsData) {
     tv.hicnt = pairs_data.pairs;
     tv.rev = pairs_data.pairs.saturating_sub(tv.fwd);
@@ -3705,6 +3772,11 @@ fn tv_adj_vals(tv: &mut Variation, pairs_data: PairsData) {
     tv.f1r2 = pairs_data.f1r2;
     tv.f2r1 = pairs_data.f2r1;
     tv.duplex_cnt = pairs_data.duplex_cnt;
+    tv.hp1 = pairs_data.hp1;
+    tv.hp2 = pairs_data.hp2;
+    tv.ps = pairs_data.ps;
+    tv.meth_prob_sum = pairs_data.meth_prob_sum;
+    tv.meth_cnt = pairs_data.meth_cnt;
 }
 
 /// Find deletion structural variants from discordant pairs only.
@@ -3876,6 +3948,12 @@ fn find_del_disc_paths(
             tv.f1r2 = del.variation.f1r2.saturating_mul(2);
             tv.f2r1 = del.variation.f2r1.saturating_mul(2);
             tv.duplex_cnt = del.variation.duplex_cnt.saturating_mul(2);
+            tv.hp1 = del.variation.hp1.saturating_mul(2);
+            tv.hp2 = del.variation.hp2.saturating_mul(2);
+            tv.ps = del.variation.ps;
+            tv.ps.merge(&del.variation.ps);
+            tv.meth_prob_sum = del.variation.meth_prob_sum.saturating_mul(2);
+            tv.meth_cnt = del.variation.meth_cnt.saturating_mul(2);
         }
         let vref_mut =
             crate::variations::get_variation(&mut var_data.non_insertion_variants, softp, del_key);
@@ -4016,6 +4094,12 @@ fn find_del_disc_paths(
             tv.f1r2 = del.variation.f1r2.saturating_mul(2);
             tv.f2r1 = del.variation.f2r1.saturating_mul(2);
             tv.duplex_cnt = del.variation.duplex_cnt.saturating_mul(2);
+            tv.hp1 = del.variation.hp1.saturating_mul(2);
+            tv.hp2 = del.variation.hp2.saturating_mul(2);
+            tv.ps = del.variation.ps;
+            tv.ps.merge(&del.variation.ps);
+            tv.meth_prob_sum = del.variation.meth_prob_sum.saturating_mul(2);
+            tv.meth_cnt = del.variation.meth_cnt.saturating_mul(2);
         }
         let vref_mut =
             crate::variations::get_variation(&mut var_data.non_insertion_variants, softp, del_key);
@@ -4109,7 +4193,7 @@ fn find_inv_disc_paths(
     let n_svfinv5 = var_data.sv_structures.svfinv5.len();
     let n_svrinv5 = var_data.sv_structures.svrinv5.len();
     for i in 0..n_svfinv5 {
-        let (cnt, me, ms, end, start, nm, pmean, qmean, Qmean, f1r2_f, f2r1_f, dup_f) = {
+        let (cnt, me, ms, end, start, nm, pmean, qmean, Qmean, f1r2_f, f2r1_f, dup_f, aux_f) = {
             let Some(invf) = var_data.sv_structures.svfinv5.get(i) else {
                 continue;
             };
@@ -4129,6 +4213,7 @@ fn find_inv_disc_paths(
                 invf.variation.f1r2,
                 invf.variation.f2r1,
                 invf.variation.duplex_cnt,
+                SvAuxAcc::from_var(&invf.variation),
             )
         };
 
@@ -4137,7 +4222,7 @@ fn find_inv_disc_paths(
         }
 
         for j in 0..n_svrinv5 {
-            let (rcnt, rstart, rms, rme, rnm, rpmean, rqmean, rQmean, f1r2_r, f2r1_r, dup_r) = {
+            let (rcnt, rstart, rms, rme, rnm, rpmean, rqmean, rQmean, f1r2_r, f2r1_r, dup_r, aux_r) = {
                 let Some(invr) = var_data.sv_structures.svrinv5.get(j) else {
                     continue;
                 };
@@ -4156,6 +4241,7 @@ fn find_inv_disc_paths(
                     invr.variation.f1r2,
                     invr.variation.f2r1,
                     invr.variation.duplex_cnt,
+                    SvAuxAcc::from_var(&invr.variation),
                 )
             };
 
@@ -4285,6 +4371,7 @@ fn find_inv_disc_paths(
                 tmp.f1r2 = f1r2_f.saturating_add(f1r2_r);
                 tmp.f2r1 = f2r1_f.saturating_add(f2r1_r);
                 tmp.duplex_cnt = dup_f.saturating_add(dup_r);
+                aux_f.apply_sum(aux_r, &mut tmp);
                 crate::variations::util::adj_cnt(vref, &tmp, None);
 
                 let sv = crate::variations::VariationMap::get_sv(
@@ -4324,7 +4411,7 @@ fn find_inv_disc_paths(
     let n_svfinv3 = var_data.sv_structures.svfinv3.len();
     let n_svrinv3 = var_data.sv_structures.svrinv3.len();
     for i in 0..n_svfinv3 {
-        let (cnt, ms, me, end, nm, pmean, qmean, Qmean, f1r2_f, f2r1_f, dup_f) = {
+        let (cnt, ms, me, end, nm, pmean, qmean, Qmean, f1r2_f, f2r1_f, dup_f, aux_f) = {
             let Some(invf) = var_data.sv_structures.svfinv3.get(i) else {
                 continue;
             };
@@ -4349,11 +4436,12 @@ fn find_inv_disc_paths(
                 invf.variation.f1r2,
                 invf.variation.f2r1,
                 invf.variation.duplex_cnt,
+                SvAuxAcc::from_var(&invf.variation),
             )
         };
 
         for j in 0..n_svrinv3 {
-            let (rcnt, rstart, rms, rme, rnm, rpmean, rqmean, rQmean, f1r2_r, f2r1_r, dup_r) = {
+            let (rcnt, rstart, rms, rme, rnm, rpmean, rqmean, rQmean, f1r2_r, f2r1_r, dup_r, aux_r) = {
                 let Some(invr) = var_data.sv_structures.svrinv3.get(j) else {
                     continue;
                 };
@@ -4372,6 +4460,7 @@ fn find_inv_disc_paths(
                     invr.variation.f1r2,
                     invr.variation.f2r1,
                     invr.variation.duplex_cnt,
+                    SvAuxAcc::from_var(&invr.variation),
                 )
             };
 
@@ -4501,6 +4590,7 @@ fn find_inv_disc_paths(
                 tmp.f1r2 = f1r2_f.saturating_add(f1r2_r);
                 tmp.f2r1 = f2r1_f.saturating_add(f2r1_r);
                 tmp.duplex_cnt = dup_f.saturating_add(dup_r);
+                aux_f.apply_sum(aux_r, &mut tmp);
                 crate::variations::util::adj_cnt(vref, &tmp, None);
 
                 let sv = crate::variations::VariationMap::get_sv(
@@ -4630,13 +4720,14 @@ fn find_dup_disc_paths(
             dup_f1r2,
             dup_f2r1,
             dup_duplex,
+            dup_aux,
         ) = {
             let Some(dup) = var_data.sv_structures.svfdup.get(idx) else {
                 continue;
             };
             if dup.used || i64::from(dup.variation.cnt) < min_reads_plus_5 {
                 continue;
-            }
+            };
             if dup.variation.cnt <= 0 || !(dup.variation.mqmean / (dup.variation.cnt as f64) > 35.0)
             {
                 continue;
@@ -4654,6 +4745,7 @@ fn find_dup_disc_paths(
                 dup.variation.f1r2,
                 dup.variation.f2r1,
                 dup.variation.duplex_cnt,
+                SvAuxAcc::from_var(&dup.variation),
             )
         };
 
@@ -4695,6 +4787,8 @@ fn find_dup_disc_paths(
         let mut f2r1r = dup_f2r1;
         let mut dup_cnt_f = dup_duplex;
         let mut dup_cnt_r = dup_duplex;
+        let mut auxf = dup_aux;
+        let mut auxr = dup_aux;
 
         let best_soft = var_data
             .sv_structures
@@ -4725,6 +4819,7 @@ fn find_dup_disc_paths(
                 f1r2f = current_sclip3.variation.f1r2;
                 f2r1f = current_sclip3.variation.f2r1;
                 dup_cnt_f = current_sclip3.variation.duplex_cnt;
+                auxf = SvAuxAcc::from_var(&current_sclip3.variation);
 
                 let seq = crate::variations::util::find_conseq_slice(
                     current_sclip3,
@@ -4776,6 +4871,7 @@ fn find_dup_disc_paths(
                     f1r2r = current_sclip5.variation.f1r2;
                     f2r1r = current_sclip5.variation.f2r1;
                     dup_cnt_r = current_sclip5.variation.duplex_cnt;
+                    auxr = SvAuxAcc::from_var(&current_sclip5.variation);
                 }
             }
         }
@@ -4873,6 +4969,7 @@ fn find_dup_disc_paths(
         tmp.f1r2 = f1r2f.saturating_add(f1r2r);
         tmp.f2r1 = f2r1f.saturating_add(f2r1r);
         tmp.duplex_cnt = dup_cnt_f.saturating_add(dup_cnt_r);
+        auxf.apply_sum(auxr, &mut tmp);
 
         let vref_mut =
             crate::variations::get_variation(&mut var_data.insertion_variants, anchor, &plus_ins);
@@ -4958,6 +5055,7 @@ fn find_dup_disc_paths(
             mut f1r2f,
             mut f2r1f,
             mut dup_cnt_f,
+            mut auxf,
             best_soft,
         ) = {
             let Some(dup) = var_data.sv_structures.svrdup.get(idx) else {
@@ -4972,6 +5070,7 @@ fn find_dup_disc_paths(
                 dup.variation.f1r2,
                 dup.variation.f2r1,
                 dup.variation.duplex_cnt,
+                SvAuxAcc::from_var(&dup.variation),
                 best,
             )
         };
@@ -4982,6 +5081,7 @@ fn find_dup_disc_paths(
         let mut f1r2r = f1r2f;
         let mut f2r1r = f2r1f;
         let mut dup_cnt_r = dup_cnt_f;
+        let mut auxr = auxf;
 
         let mut split_refined = false;
 
@@ -5005,6 +5105,7 @@ fn find_dup_disc_paths(
                 f1r2r = current_sclip5.variation.f1r2;
                 f2r1r = current_sclip5.variation.f2r1;
                 dup_cnt_r = current_sclip5.variation.duplex_cnt;
+                auxr = SvAuxAcc::from_var(&current_sclip5.variation);
 
                 let seq = crate::variations::util::find_conseq_slice(
                     current_sclip5,
@@ -5050,6 +5151,7 @@ fn find_dup_disc_paths(
                         f1r2f = current_sclip3.variation.f1r2;
                         f2r1f = current_sclip3.variation.f2r1;
                         dup_cnt_f = current_sclip3.variation.duplex_cnt;
+                        auxf = SvAuxAcc::from_var(&current_sclip3.variation);
                     }
                 }
             }
@@ -5156,6 +5258,7 @@ fn find_dup_disc_paths(
         tmp.f1r2 = f1r2f.saturating_add(f1r2r);
         tmp.f2r1 = f2r1f.saturating_add(f2r1r);
         tmp.duplex_cnt = dup_cnt_f.saturating_add(dup_cnt_r);
+        auxf.apply_sum(auxr, &mut tmp);
 
         let vref_mut =
             crate::variations::get_variation(&mut var_data.insertion_variants, anchor, &plus_ins);
@@ -5443,9 +5546,9 @@ pub struct SaSvCandidate {
     qname_hashes: Vec<u64>,
     bp_votes: Vec<((i32, i32, i32), u32)>,
     /// Records belonging to supporting `QNAME`s whose own aligned span `[r_start..=r_end]`
-    /// covered `bp_lo` (keyed by `(record_r_start, qname_hash, is_rev)` so pileup `ref_base`
+    /// covered `bp_lo` (keyed by `(record_r_start, qname_hash, is_rev, hp)` so pileup `ref_base`
     /// counts at `bp_lo` can be reconciled without double-counting the same BAM record).
-    bp_lo_self_records: Vec<(i32, u64, bool)>,
+    bp_lo_self_records: Vec<(i32, u64, bool, u8)>,
 }
 
 impl SaSvCandidate {
@@ -5474,32 +5577,44 @@ impl SaSvCandidate {
         rec_r_end: i32,
         qname_hash: u64,
         is_rev: bool,
+        hp: u8,
     ) {
         if rec_r_start <= self.bp_lo
             && self.bp_lo <= rec_r_end
             && self.bp_lo_self_records.len() < MAX_SA_VOTE_FILTER_ENTRIES
         {
-            let key = (rec_r_start, qname_hash, is_rev);
-            if let Err(pos) = self.bp_lo_self_records.binary_search(&key) {
-                self.bp_lo_self_records.insert(pos, key);
+            let search_key = (rec_r_start, qname_hash, is_rev);
+            if let Err(pos) = self
+                .bp_lo_self_records
+                .binary_search_by_key(&search_key, |&(rs, qh, ir, _)| (rs, qh, ir))
+            {
+                self.bp_lo_self_records
+                    .insert(pos, (rec_r_start, qname_hash, is_rev, hp));
             }
         }
     }
 
     #[inline]
-    fn self_cov_counts_at_bp_lo(&self) -> (i32, i32, i32) {
+    fn self_cov_counts_at_bp_lo(&self) -> (i32, i32, i32, u32, u32) {
         let mut tot = 0i32;
         let mut fwd = 0i32;
         let mut rev = 0i32;
-        for &(_, _, is_rev) in &self.bp_lo_self_records {
+        let mut hp1 = 0u32;
+        let mut hp2 = 0u32;
+        for &(_, _, is_rev, hp) in &self.bp_lo_self_records {
             tot = tot.saturating_add(1);
             if is_rev {
                 rev = rev.saturating_add(1);
             } else {
                 fwd = fwd.saturating_add(1);
             }
+            match hp {
+                1 => hp1 = hp1.saturating_add(1),
+                2 => hp2 = hp2.saturating_add(1),
+                _ => {}
+            }
         }
-        (tot, fwd, rev)
+        (tot, fwd, rev, hp1, hp2)
     }
 }
 
@@ -5912,6 +6027,12 @@ pub fn collect_sa_split_candidates(
                         <= i64::from(SA_CLUSTER_TOL_BP.max(c.svlen / 5)))
         });
 
+        let rec_hp = if config.is_long_read_preset() {
+            record.hp.unwrap_or(0)
+        } else {
+            0
+        };
+
         if let Some(c_idx) = existing_idx {
             if let Some(cand) = candidates.get_mut(c_idx) {
                 if enters_pileup {
@@ -5920,6 +6041,7 @@ pub fn collect_sa_split_candidates(
                         self_seg.r_end,
                         qname_hash,
                         rec_is_rev,
+                        rec_hp,
                     );
                 }
                 if cand.qname_hashes.binary_search(&qname_hash).is_ok() {
@@ -5949,6 +6071,21 @@ pub fn collect_sa_split_candidates(
                         cand.qname_hashes.insert(ins_pos, qname_hash);
                     }
                 }
+                let rec_hp = if config.is_long_read_preset() {
+                    record.hp.unwrap_or(0)
+                } else {
+                    0
+                };
+                let sa_tags = if config.is_long_read_preset() {
+                    crate::variations::util::ReadLocusTags {
+                        hp: rec_hp,
+                        ps: record.ps.unwrap_or(0),
+                        meth_sum: 0,
+                        meth_cnt: 0,
+                    }
+                } else {
+                    crate::variations::util::ReadLocusTags::NONE
+                };
                 cand.record_bp_vote(bp_lo, bp_hi, svlen);
                 if enters_pileup {
                     cand.note_self_record_covering_bp_lo(
@@ -5956,6 +6093,7 @@ pub fn collect_sa_split_candidates(
                         self_seg.r_end,
                         qname_hash,
                         rec_is_rev,
+                        rec_hp,
                     );
                 }
                 crate::variations::util::add_cnt(
@@ -5968,9 +6106,25 @@ pub fn collect_sa_split_candidates(
                     config.base_qual,
                     orient,
                 );
+                crate::variations::util::apply_locus_tags(&mut cand.variation, sa_tags);
                 cand.variation.tile_planted = true;
             }
         } else if candidates.len() < MAX_SA_VOTE_FILTER_ENTRIES {
+            let rec_hp = if config.is_long_read_preset() {
+                record.hp.unwrap_or(0)
+            } else {
+                0
+            };
+            let sa_tags = if config.is_long_read_preset() {
+                crate::variations::util::ReadLocusTags {
+                    hp: rec_hp,
+                    ps: record.ps.unwrap_or(0),
+                    meth_sum: 0,
+                    meth_cnt: 0,
+                }
+            } else {
+                crate::variations::util::ReadLocusTags::NONE
+            };
             let mut var = Variation::new();
             var.reset_counts_compat(config.compat.reconcile_strand_and_hq_sums);
             crate::variations::util::add_cnt(
@@ -5983,6 +6137,7 @@ pub fn collect_sa_split_candidates(
                 config.base_qual,
                 orient,
             );
+            crate::variations::util::apply_locus_tags(&mut var, sa_tags);
             var.tile_planted = true;
             let mut cand = SaSvCandidate {
                 svtype,
@@ -6000,6 +6155,7 @@ pub fn collect_sa_split_candidates(
                     self_seg.r_end,
                     qname_hash,
                     rec_is_rev,
+                    rec_hp,
                 );
             }
             candidates.push(cand);
@@ -6013,7 +6169,9 @@ fn subtract_self_ref_at_bp_lo(
     ref_base_opt: Option<u8>,
     sub_tot: i32,
     sub_fwd: i32,
-    sub_rev: i32,
+    _sub_rev: i32,
+    sub_hp1: u32,
+    sub_hp2: u32,
 ) {
     if sub_tot <= 0 {
         return;
@@ -6047,6 +6205,12 @@ fn subtract_self_ref_at_bp_lo(
             rv.nm *= ratio;
             rv.p_m2 *= ratio;
             rv.q_m2 *= ratio;
+            let cap_u32 = new_cnt as u32;
+            rv.hp1 = rv.hp1.saturating_sub(sub_hp1).min(cap_u32);
+            rv.hp2 = rv
+                .hp2
+                .saturating_sub(sub_hp2)
+                .min(cap_u32.saturating_sub(rv.hp1));
         }
     }
     if remove_empty {
@@ -6249,6 +6413,12 @@ fn plant_sa_split_candidates(
                         scaled_var.nm *= ratio;
                         scaled_var.p_m2 *= ratio;
                         scaled_var.q_m2 *= ratio;
+                        let cap_u32 = net_new_del_sa as u32;
+                        scaled_var.hp1 =
+                            ((f64::from(scaled_var.hp1) * ratio).round() as u32).min(cap_u32);
+                        scaled_var.hp2 = ((f64::from(scaled_var.hp2) * ratio).round() as u32)
+                            .min(cap_u32.saturating_sub(scaled_var.hp1));
+                        scaled_var.ps.scale_sub(1.0 - ratio);
                     }
                     let vref = crate::variations::get_variation(
                         &mut var_data.non_insertion_variants,
@@ -6285,7 +6455,8 @@ fn plant_sa_split_candidates(
                 }
             }
             SaSvType::Inv => {
-                let (self_tot, self_fwd, self_rev) = cand.self_cov_counts_at_bp_lo();
+                let (self_tot, self_fwd, self_rev, self_hp1, self_hp2) =
+                    cand.self_cov_counts_at_bp_lo();
                 subtract_self_ref_at_bp_lo(
                     var_data,
                     cand.bp_lo,
@@ -6293,6 +6464,8 @@ fn plant_sa_split_candidates(
                     self_tot,
                     self_fwd,
                     self_rev,
+                    self_hp1,
+                    self_hp2,
                 );
                 let delta_cov = sa_cnt.saturating_sub(self_tot);
                 let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
@@ -6328,7 +6501,8 @@ fn plant_sa_split_candidates(
                 }
             }
             SaSvType::Dup => {
-                let (self_tot, self_fwd, self_rev) = cand.self_cov_counts_at_bp_lo();
+                let (self_tot, self_fwd, self_rev, self_hp1, self_hp2) =
+                    cand.self_cov_counts_at_bp_lo();
                 subtract_self_ref_at_bp_lo(
                     var_data,
                     cand.bp_lo,
@@ -6336,6 +6510,8 @@ fn plant_sa_split_candidates(
                     self_tot,
                     self_fwd,
                     self_rev,
+                    self_hp1,
+                    self_hp2,
                 );
                 let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
                 *cov_slot = (*cov_slot + sa_cnt - self_tot).max(sa_cnt);
@@ -6371,7 +6547,8 @@ fn plant_sa_split_candidates(
                 }
             }
             SaSvType::Ins => {
-                let (self_tot, self_fwd, self_rev) = cand.self_cov_counts_at_bp_lo();
+                let (self_tot, self_fwd, self_rev, self_hp1, self_hp2) =
+                    cand.self_cov_counts_at_bp_lo();
                 subtract_self_ref_at_bp_lo(
                     var_data,
                     cand.bp_lo,
@@ -6379,6 +6556,8 @@ fn plant_sa_split_candidates(
                     self_tot,
                     self_fwd,
                     self_rev,
+                    self_hp1,
+                    self_hp2,
                 );
                 let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
                 *cov_slot = (*cov_slot + sa_cnt - self_tot).max(sa_cnt);
@@ -6431,7 +6610,7 @@ pub fn build_normal_sa_vetoes(
         if n_vd <= 0 {
             continue;
         }
-        let (self_tot, _, _) = cand.self_cov_counts_at_bp_lo();
+        let (self_tot, _, _, _, _) = cand.self_cov_counts_at_bp_lo();
         let raw_cov_lo = var_data2
             .ref_coverage
             .get(&cand.bp_lo)

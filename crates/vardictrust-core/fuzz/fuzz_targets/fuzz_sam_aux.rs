@@ -136,6 +136,7 @@ fuzz_target!(|data: &[u8]| {
     let mut config = Config::default();
     config.compat = decode_compat(ctrl >> 4, mask64);
     config.dedup = (ctrl & 1) != 0;
+    config.methylation = (ctrl & 8) != 0;
     if (ctrl & 2) != 0 {
         config.flag_filter = 0;
         config.samfilter_raw = "0".to_string();
@@ -168,11 +169,40 @@ fuzz_target!(|data: &[u8]| {
     let mut sam_rec = SamRecord::new();
     let mut sa_seen = vardictrust_core::sv::SaVoteFilterSet::default();
     let mut sa_cands = Vec::new();
+    let mut cpg_idx = vardictrust_core::methylation::ReadCisCpGIndex::empty();
+    let meth_ref = if config.methylation {
+        let mut r = vardictrust_core::reference::Reference::new();
+        r.loaded_regions
+            .push(vardictrust_core::reference::LoadedRegion {
+                chr: "chr1".to_string(),
+                sequence_start: 1,
+                sequence_end: 2_048,
+            });
+        r.region_sequences.push(b"CGATCGAT".repeat(256));
+        Some(r)
+    } else {
+        None
+    };
 
     for result in reader.records().take(16) {
         if let Ok(record) = result {
-            if sam_rec.fill_from_alignment_record(&record, &header).is_ok() {
+            if sam_rec
+                .fill_from_alignment_record_with_methylation(&record, &header, config.methylation)
+                .is_ok()
+            {
                 assert!(sam_rec.sa.as_ref().is_none_or(|s| s.len() <= 65_536));
+                assert!(sam_rec.hp.is_none_or(|hp| hp == 1 || hp == 2));
+                assert!(sam_rec.ps.is_none_or(|ps| ps > 0));
+                if !config.methylation {
+                    assert!(sam_rec.mm.is_none() && sam_rec.ml.is_none());
+                } else if let Some(ref r) = meth_ref {
+                    cpg_idx.populate_from_record(&sam_rec, r, "chr1", 1, 2_048);
+                    let pos_probe = sam_rec.alignment_start.map_or(100i32, |p| {
+                        i32::try_from(p.0).unwrap_or(100).clamp(1, 2_048)
+                    });
+                    let (msum, mcnt) = cpg_idx.query_cis_window(pos_probe, &sam_rec, r, "chr1");
+                    assert!(msum <= mcnt.saturating_mul(255));
+                }
                 if preprocessor.preprocess_record(&sam_rec, &config)
                     && config.is_long_read_preset()
                 {

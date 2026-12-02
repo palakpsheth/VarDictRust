@@ -2149,6 +2149,7 @@ impl Cli {
                 }
                 first_ob.or(base.orientation_bias)
             },
+            methylation: base.methylation,
         };
         cfg.apply_pileup_overrides();
         cfg.validate_vcf_thresholds()?;

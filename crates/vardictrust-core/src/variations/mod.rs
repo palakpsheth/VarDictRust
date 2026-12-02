@@ -87,6 +87,268 @@ pub enum ReadOrientation {
 /// later (in ToVarsBuilder) to produce means.
 ///
 /// Ports `variations/Variation.java`.
+/// Exact order-independent phase-set (`PS:i`) accumulator for up to 3 distinct phase sets
+/// at a single locus, plus `total` count of `PS:i`-tagged reads (`M-SMALL-DATA`, `0` heap bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseSetCounts {
+    /// Non-zero `(ps_id, count)` pairs sorted ascending by `ps_id`, followed by `(0, 0)` unused slots.
+    pub slots: [(u32, u32); 3],
+    /// Total `PS:i`-tagged observations accumulated into this locus/variation.
+    pub total: u32,
+}
+
+impl PhaseSetCounts {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            slots: [(0, 0); 3],
+            total: 0,
+        }
+    }
+
+    #[inline]
+    fn normalize_slots(&mut self) {
+        let [mut a, mut b, mut c] = self.slots;
+        if a.1 == 0 {
+            a.0 = 0;
+        }
+        if b.1 == 0 {
+            b.0 = 0;
+        }
+        if c.1 == 0 {
+            c.0 = 0;
+        }
+        let key = |(id, _): (u32, u32)| if id == 0 { u64::MAX } else { u64::from(id) };
+        if key(a) > key(b) {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if key(b) > key(c) {
+            std::mem::swap(&mut b, &mut c);
+        }
+        if key(a) > key(b) {
+            std::mem::swap(&mut a, &mut b);
+        }
+        self.slots = [a, b, c];
+    }
+
+    #[inline]
+    pub fn observe(&mut self, ps: u32) {
+        if ps == 0 {
+            return;
+        }
+        self.total = self.total.saturating_add(1);
+        for slot in &mut self.slots {
+            if slot.0 == ps {
+                slot.1 = slot.1.saturating_add(1);
+                return;
+            }
+        }
+        for slot in &mut self.slots {
+            if slot.0 == 0 {
+                *slot = (ps, 1);
+                self.normalize_slots();
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn unobserve(&mut self, ps: u32) {
+        if ps == 0 {
+            return;
+        }
+        self.total = self.total.saturating_sub(1);
+        for slot in &mut self.slots {
+            if slot.0 == ps {
+                slot.1 = slot.1.saturating_sub(1);
+                self.normalize_slots();
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: &Self) {
+        if other.total == 0 {
+            return;
+        }
+        self.total = self.total.saturating_add(other.total);
+        for &(ps, cnt) in &other.slots {
+            if ps == 0 || cnt == 0 {
+                continue;
+            }
+            let mut matched = false;
+            for slot in &mut self.slots {
+                if slot.0 == ps {
+                    slot.1 = slot.1.saturating_add(cnt);
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                for slot in &mut self.slots {
+                    if slot.0 == 0 {
+                        *slot = (ps, cnt);
+                        self.normalize_slots();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn sub(&mut self, other: &Self) {
+        if other.total == 0 {
+            return;
+        }
+        self.total = self.total.saturating_sub(other.total);
+        for &(ps, cnt) in &other.slots {
+            if ps == 0 || cnt == 0 {
+                continue;
+            }
+            for slot in &mut self.slots {
+                if slot.0 == ps {
+                    slot.1 = slot.1.saturating_sub(cnt);
+                    break;
+                }
+            }
+        }
+        self.normalize_slots();
+    }
+
+    #[inline]
+    pub fn scale_sub(&mut self, factor_f: f64) {
+        if self.total == 0 {
+            return;
+        }
+        let scale_one = |val: u32| -> u32 {
+            i64::from(val)
+                .saturating_sub((factor_f * f64::from(val)) as i64)
+                .clamp(0, i64::from(u32::MAX)) as u32
+        };
+        self.total = scale_one(self.total);
+        for slot in &mut self.slots {
+            if slot.0 != 0 {
+                slot.1 = scale_one(slot.1);
+            }
+        }
+        self.normalize_slots();
+    }
+
+    #[inline]
+    pub fn scale_add(&mut self, factor_f: f64) {
+        if self.total == 0 {
+            return;
+        }
+        let scale_one = |val: u32| -> u32 {
+            i64::from(val)
+                .saturating_add((factor_f * f64::from(val)) as i64)
+                .clamp(0, i64::from(u32::MAX)) as u32
+        };
+        self.total = scale_one(self.total);
+        for slot in &mut self.slots {
+            if slot.0 != 0 {
+                slot.1 = scale_one(slot.1);
+            }
+        }
+        self.normalize_slots();
+    }
+
+    #[inline]
+    pub fn sub_scaled(&mut self, other: &Self, f: f64) {
+        if other.total == 0 || f <= 0.0 {
+            return;
+        }
+        self.total = self
+            .total
+            .saturating_sub((f * f64::from(other.total)) as u32);
+        for &(ps, cnt) in &other.slots {
+            if ps == 0 || cnt == 0 {
+                continue;
+            }
+            for slot in &mut self.slots {
+                if slot.0 == ps {
+                    slot.1 = slot.1.saturating_sub((f * f64::from(cnt)) as u32);
+                    break;
+                }
+            }
+        }
+        self.normalize_slots();
+    }
+
+    #[inline]
+    pub fn split_proportional(&self, f: i64, n: i64) -> (Self, Self) {
+        if self.total == 0 || n <= 0 {
+            return (Self::new(), *self);
+        }
+        let scale_u32 = |val: u32| -> u32 {
+            let v = i64::from(val);
+            ((v.saturating_mul(f).saturating_add(n / 2)) / n).clamp(0, v) as u32
+        };
+        let mut lhs = Self {
+            slots: [(0, 0); 3],
+            total: scale_u32(self.total),
+        };
+        let mut rhs = Self {
+            slots: [(0, 0); 3],
+            total: self.total.saturating_sub(lhs.total),
+        };
+        for ((l_slot, r_slot), &(ps, cnt)) in lhs
+            .slots
+            .iter_mut()
+            .zip(rhs.slots.iter_mut())
+            .zip(self.slots.iter())
+        {
+            if ps != 0 && cnt != 0 {
+                let lc = scale_u32(cnt);
+                let rc = cnt.saturating_sub(lc);
+                if lc > 0 {
+                    *l_slot = (ps, lc);
+                }
+                if rc > 0 {
+                    *r_slot = (ps, rc);
+                }
+            }
+        }
+        lhs.normalize_slots();
+        rhs.normalize_slots();
+        (lhs, rhs)
+    }
+
+    /// Resolves `(dominant_ps_id, dom_ps_fraction)` across combined `alt` + `ref` phase sets.
+    ///
+    /// When `PS:i` tags are present (`total > 0`), returns `(best_id, best_cnt / total)` with
+    /// ties broken deterministically by smaller `ps_id`. When `HP:i` tags are present without
+    /// `PS:i` (`total == 0 && total_hp_reads > 0`), returns `(0, 1.0)`. Unphased loci return `(0, 0.0)`.
+    #[inline]
+    pub fn resolve_dominant(&self, total_hp_reads: u32) -> (u32, f64) {
+        if self.total == 0 {
+            return if total_hp_reads > 0 {
+                (0, 1.0)
+            } else {
+                (0, 0.0)
+            };
+        }
+        let mut best_id = 0u32;
+        let mut best_cnt = 0u32;
+        for &(ps, cnt) in &self.slots {
+            if ps != 0 && (cnt > best_cnt || (cnt == best_cnt && (best_id == 0 || ps < best_id))) {
+                best_id = ps;
+                best_cnt = cnt;
+            }
+        }
+        if best_id == 0 {
+            (0, 0.0)
+        } else {
+            (
+                best_id,
+                (f64::from(best_cnt) / f64::from(self.total)).clamp(0.0, 1.0),
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Variation {
     /// Variant count.
@@ -136,6 +398,16 @@ pub struct Variation {
     pub p_m2: f64,
     /// Welford sum of squared base-quality deviations ($\sum (q_i - \bar{q})^2$) for `Switch 48`.
     pub q_m2: f64,
+    /// Phased `HP:i:1` read count supporting this variation (`--preset hifi|ont`).
+    pub hp1: u32,
+    /// Phased `HP:i:2` read count supporting this variation (`--preset hifi|ont`).
+    pub hp2: u32,
+    /// Order-independent `PS:i` phase-set counts supporting this variation (`--preset hifi|ont`).
+    pub ps: PhaseSetCounts,
+    /// Exact integer sum of `u8` (`0..=255`) 5mC+5hmC cis-CpG probabilities (`±200 bp`) for `--methylation`.
+    pub meth_prob_sum: u64,
+    /// Exact integer count of cis-CpG observations (`±200 bp`) accumulated into `meth_prob_sum`.
+    pub meth_cnt: u64,
 }
 
 impl Variation {
@@ -164,6 +436,11 @@ impl Variation {
             duplex_cnt: 0,
             p_m2: 0.0,
             q_m2: 0.0,
+            hp1: 0,
+            hp2: 0,
+            ps: PhaseSetCounts::new(),
+            meth_prob_sum: 0,
+            meth_cnt: 0,
         }
     }
 
@@ -350,6 +627,11 @@ impl Variation {
             self.duplex_cnt = 0;
             self.p_m2 = 0.0;
             self.q_m2 = 0.0;
+            self.hp1 = 0;
+            self.hp2 = 0;
+            self.ps = PhaseSetCounts::new();
+            self.meth_prob_sum = 0;
+            self.meth_cnt = 0;
         }
     }
 }
@@ -592,6 +874,26 @@ pub struct Variant {
     pub qstd_sd: f64,
     /// Count of double-strand-confirmed duplex consensus (`aD >= 1 && bD >= 1`) observations.
     pub duplex_cnt: u32,
+    /// Phased ALT read count on haplotype 1 (`HP:i:1`, `INFO/HAP` first element).
+    pub alt_hp1: i32,
+    /// Phased ALT read count on haplotype 2 (`HP:i:2`, `INFO/HAP` second element).
+    pub alt_hp2: i32,
+    /// True wild-type REF read count on haplotype 1 (`HP:i:1`, excluding competing ALT alleles).
+    pub ref_hp1: i32,
+    /// True wild-type REF read count on haplotype 2 (`HP:i:2`, excluding competing ALT alleles).
+    pub ref_hp2: i32,
+    /// Dominant phase set identifier (`PS:i`, `INFO/HPS`; `0` when absent).
+    pub hps: u32,
+    /// Dominant phase set concordance fraction (`0.0..=1.0`, `>= 0.85` required for `HapBias` & `GT` Lock).
+    pub dom_ps: f64,
+    /// Exact integer sum of `u8` (`0..=255`) 5mC+5hmC cis-CpG probabilities (`±200 bp`) for ALT reads.
+    pub alt_meth_sum: u64,
+    /// Exact integer count of cis-CpG observations (`±200 bp`) for ALT reads.
+    pub alt_meth_cnt: u64,
+    /// Exact integer sum of `u8` (`0..=255`) 5mC+5hmC cis-CpG probabilities (`±200 bp`) for REF reads.
+    pub ref_meth_sum: u64,
+    /// Exact integer count of cis-CpG observations (`±200 bp`) for REF reads.
+    pub ref_meth_cnt: u64,
 }
 
 impl Variant {
@@ -643,6 +945,16 @@ impl Variant {
             pstd_sd: 0.0,
             qstd_sd: 0.0,
             duplex_cnt: 0,
+            alt_hp1: 0,
+            alt_hp2: 0,
+            ref_hp1: 0,
+            ref_hp2: 0,
+            hps: 0,
+            dom_ps: 0.0,
+            alt_meth_sum: 0,
+            alt_meth_cnt: 0,
+            ref_meth_sum: 0,
+            ref_meth_cnt: 0,
         }
     }
 
@@ -693,6 +1005,16 @@ impl Variant {
             pstd_sd: 0.0,
             qstd_sd: 0.0,
             duplex_cnt: 0,
+            alt_hp1: 0,
+            alt_hp2: 0,
+            ref_hp1: 0,
+            ref_hp2: 0,
+            hps: 0,
+            dom_ps: 0.0,
+            alt_meth_sum: 0,
+            alt_meth_cnt: 0,
+            ref_meth_sum: 0,
+            ref_meth_cnt: 0,
         }
     }
 
@@ -759,6 +1081,10 @@ impl Variant {
             self.f1r2 = 0;
             self.f2r1 = 0;
             self.duplex_cnt = 0;
+            self.alt_hp1 = 0;
+            self.alt_hp2 = 0;
+            self.alt_meth_sum = 0;
+            self.alt_meth_cnt = 0;
             self.frequency = 0.0;
             self.hi_freq = 0.0;
             true
@@ -2585,6 +2911,14 @@ mod tests {
             duplex_cnt: 2,
             p_m2: 50.0,
             q_m2: 12.5,
+            hp1: 5,
+            hp2: 4,
+            ps: PhaseSetCounts {
+                slots: [(8903002, 9), (0, 0), (0, 0)],
+                total: 9,
+            },
+            meth_prob_sum: 1724,
+            meth_cnt: 9,
         };
 
         let mut vj_var = populated.clone();

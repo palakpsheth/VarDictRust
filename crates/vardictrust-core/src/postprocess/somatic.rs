@@ -690,6 +690,10 @@ fn reconcile_variant_dp_with_tie(
             vp.f1r2 = 0;
             vp.f2r1 = 0;
             vp.duplex_cnt = 0;
+            vp.alt_hp1 = 0;
+            vp.alt_hp2 = 0;
+            vp.alt_meth_sum = 0;
+            vp.alt_meth_cnt = 0;
         } else {
             let (vd, fwd, rev, hicnt, _) =
                 crate::tovars::reconcile_strand_and_hq(vp.pos_coverage, vp.fwd, vp.rev, vp.hicnt);
@@ -702,11 +706,25 @@ fn reconcile_variant_dp_with_tie(
             vp.f1r2 = af1;
             vp.f2r1 = af2;
             vp.duplex_cnt = vp.duplex_cnt.min(u32::try_from(vd.max(0)).unwrap_or(0));
+            let (ah1, ah2) = crate::tovars::clamp_orientation_pair(vp.alt_hp1, vp.alt_hp2, vd);
+            vp.alt_hp1 = ah1;
+            vp.alt_hp2 = ah2;
+            if vd <= 0 {
+                vp.alt_meth_sum = 0;
+                vp.alt_meth_cnt = 0;
+            }
         }
         let rd_clamp = vp.ref_fwd_cov.max(0).saturating_add(vp.ref_rev_cov.max(0));
         let (rf1, rf2) = crate::tovars::clamp_orientation_pair(vp.ref_f1r2, vp.ref_f2r1, rd_clamp);
         vp.ref_f1r2 = rf1;
         vp.ref_f2r1 = rf2;
+        let (rh1, rh2) = crate::tovars::clamp_orientation_pair(vp.ref_hp1, vp.ref_hp2, rd_clamp);
+        vp.ref_hp1 = rh1;
+        vp.ref_hp2 = rh2;
+        if rd_clamp <= 0 {
+            vp.ref_meth_sum = 0;
+            vp.ref_meth_cnt = 0;
+        }
     }
     if reconcile_vd_dp || reconcile_rd_vd_dp {
         vp.ref_fwd_cov = vp.ref_fwd_cov.max(0);
@@ -828,10 +846,24 @@ fn clamp_variant_orientations_in_place(v: &mut Variant) {
     v.duplex_cnt = v
         .duplex_cnt
         .min(u32::try_from(v.pos_coverage.max(0)).unwrap_or(0));
+    let (ah1, ah2) = crate::tovars::clamp_orientation_pair(v.alt_hp1, v.alt_hp2, v.pos_coverage);
+    v.alt_hp1 = ah1;
+    v.alt_hp2 = ah2;
+    if v.pos_coverage <= 0 {
+        v.alt_meth_sum = 0;
+        v.alt_meth_cnt = 0;
+    }
     let rd = v.ref_fwd_cov.max(0).saturating_add(v.ref_rev_cov.max(0));
     let (rf1, rf2) = crate::tovars::clamp_orientation_pair(v.ref_f1r2, v.ref_f2r1, rd);
     v.ref_f1r2 = rf1;
     v.ref_f2r1 = rf2;
+    let (rh1, rh2) = crate::tovars::clamp_orientation_pair(v.ref_hp1, v.ref_hp2, rd);
+    v.ref_hp1 = rh1;
+    v.ref_hp2 = rh2;
+    if rd <= 0 {
+        v.ref_meth_sum = 0;
+        v.ref_meth_cnt = 0;
+    }
 }
 
 /// Sums split-allele `(f1r2, f2r1, duplex_cnt)` across distinct `(origin_pos, description)` carriers
@@ -873,9 +905,17 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
         let mut t_f1: u64 = 0;
         let mut t_f2: u64 = 0;
         let mut t_dup: u64 = 0;
+        let mut t_hp1: u64 = 0;
+        let mut t_hp2: u64 = 0;
+        let mut t_msum: u64 = 0;
+        let mut t_mcnt: u64 = 0;
         let mut n_f1: u64 = 0;
         let mut n_f2: u64 = 0;
         let mut n_dup: u64 = 0;
+        let mut n_hp1: u64 = 0;
+        let mut n_hp2: u64 = 0;
+        let mut n_msum: u64 = 0;
+        let mut n_mcnt: u64 = 0;
         for &i in &idxs {
             let Some((orig_pos, sv)) = results.get(i) else {
                 continue;
@@ -887,6 +927,10 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                 t_f1 = t_f1.saturating_add(sv.variant1.f1r2.max(0) as u64);
                 t_f2 = t_f2.saturating_add(sv.variant1.f2r1.max(0) as u64);
                 t_dup = t_dup.saturating_add(u64::from(sv.variant1.duplex_cnt));
+                t_hp1 = t_hp1.saturating_add(sv.variant1.alt_hp1.max(0) as u64);
+                t_hp2 = t_hp2.saturating_add(sv.variant1.alt_hp2.max(0) as u64);
+                t_msum = t_msum.saturating_add(sv.variant1.alt_meth_sum);
+                t_mcnt = t_mcnt.saturating_add(sv.variant1.alt_meth_cnt);
             }
             if let Some(ref v2) = sv.variant2 {
                 if v2.pos_coverage > 0
@@ -896,6 +940,10 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                     n_f1 = n_f1.saturating_add(v2.f1r2.max(0) as u64);
                     n_f2 = n_f2.saturating_add(v2.f2r1.max(0) as u64);
                     n_dup = n_dup.saturating_add(u64::from(v2.duplex_cnt));
+                    n_hp1 = n_hp1.saturating_add(v2.alt_hp1.max(0) as u64);
+                    n_hp2 = n_hp2.saturating_add(v2.alt_hp2.max(0) as u64);
+                    n_msum = n_msum.saturating_add(v2.alt_meth_sum);
+                    n_mcnt = n_mcnt.saturating_add(v2.alt_meth_cnt);
                 }
             }
         }
@@ -910,6 +958,15 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                 sv.variant1.f2r1 = af2;
                 let vd_u64 = u64::try_from(sv.variant1.pos_coverage.max(0)).unwrap_or(0);
                 sv.variant1.duplex_cnt = t_dup.min(vd_u64) as u32;
+                let (ah1, ah2) = crate::tovars::clamp_orientation_pair_u64(
+                    t_hp1,
+                    t_hp2,
+                    sv.variant1.pos_coverage,
+                );
+                sv.variant1.alt_hp1 = ah1;
+                sv.variant1.alt_hp2 = ah2;
+                sv.variant1.alt_meth_sum = t_msum;
+                sv.variant1.alt_meth_cnt = t_mcnt;
             }
             clamp_variant_orientations_in_place(&mut sv.variant1);
             if let Some(ref mut v2) = sv.variant2 {
@@ -920,6 +977,12 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                     v2.f2r1 = af2;
                     let vd_u64 = u64::try_from(v2.pos_coverage.max(0)).unwrap_or(0);
                     v2.duplex_cnt = n_dup.min(vd_u64) as u32;
+                    let (ah1, ah2) =
+                        crate::tovars::clamp_orientation_pair_u64(n_hp1, n_hp2, v2.pos_coverage);
+                    v2.alt_hp1 = ah1;
+                    v2.alt_hp2 = ah2;
+                    v2.alt_meth_sum = n_msum;
+                    v2.alt_meth_cnt = n_mcnt;
                 }
                 clamp_variant_orientations_in_place(v2);
             }
@@ -971,9 +1034,17 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
         let mut t_f1: u64 = 0;
         let mut t_f2: u64 = 0;
         let mut t_dup: u64 = 0;
+        let mut t_hp1: u64 = 0;
+        let mut t_hp2: u64 = 0;
+        let mut t_msum: u64 = 0;
+        let mut t_mcnt: u64 = 0;
         let mut n_f1: u64 = 0;
         let mut n_f2: u64 = 0;
         let mut n_dup: u64 = 0;
+        let mut n_hp1: u64 = 0;
+        let mut n_hp2: u64 = 0;
+        let mut n_msum: u64 = 0;
+        let mut n_mcnt: u64 = 0;
         for &i in &idxs {
             let Some(sv) = results.get(i) else {
                 continue;
@@ -986,6 +1057,10 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                 t_f1 = t_f1.saturating_add(sv.variant1.f1r2.max(0) as u64);
                 t_f2 = t_f2.saturating_add(sv.variant1.f2r1.max(0) as u64);
                 t_dup = t_dup.saturating_add(u64::from(sv.variant1.duplex_cnt));
+                t_hp1 = t_hp1.saturating_add(sv.variant1.alt_hp1.max(0) as u64);
+                t_hp2 = t_hp2.saturating_add(sv.variant1.alt_hp2.max(0) as u64);
+                t_msum = t_msum.saturating_add(sv.variant1.alt_meth_sum);
+                t_mcnt = t_mcnt.saturating_add(sv.variant1.alt_meth_cnt);
             }
             if let Some(ref v2) = sv.variant2 {
                 if v2.pos_coverage > 0
@@ -995,6 +1070,10 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                     n_f1 = n_f1.saturating_add(v2.f1r2.max(0) as u64);
                     n_f2 = n_f2.saturating_add(v2.f2r1.max(0) as u64);
                     n_dup = n_dup.saturating_add(u64::from(v2.duplex_cnt));
+                    n_hp1 = n_hp1.saturating_add(v2.alt_hp1.max(0) as u64);
+                    n_hp2 = n_hp2.saturating_add(v2.alt_hp2.max(0) as u64);
+                    n_msum = n_msum.saturating_add(v2.alt_meth_sum);
+                    n_mcnt = n_mcnt.saturating_add(v2.alt_meth_cnt);
                 }
             }
         }
@@ -1009,6 +1088,15 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                 sv.variant1.f2r1 = af2;
                 let vd_u64 = u64::try_from(sv.variant1.pos_coverage.max(0)).unwrap_or(0);
                 sv.variant1.duplex_cnt = t_dup.min(vd_u64) as u32;
+                let (ah1, ah2) = crate::tovars::clamp_orientation_pair_u64(
+                    t_hp1,
+                    t_hp2,
+                    sv.variant1.pos_coverage,
+                );
+                sv.variant1.alt_hp1 = ah1;
+                sv.variant1.alt_hp2 = ah2;
+                sv.variant1.alt_meth_sum = t_msum;
+                sv.variant1.alt_meth_cnt = t_mcnt;
             }
             clamp_variant_orientations_in_place(&mut sv.variant1);
             if let Some(ref mut v2) = sv.variant2 {
@@ -1019,6 +1107,12 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                     v2.f2r1 = af2;
                     let vd_u64 = u64::try_from(v2.pos_coverage.max(0)).unwrap_or(0);
                     v2.duplex_cnt = n_dup.min(vd_u64) as u32;
+                    let (ah1, ah2) =
+                        crate::tovars::clamp_orientation_pair_u64(n_hp1, n_hp2, v2.pos_coverage);
+                    v2.alt_hp1 = ah1;
+                    v2.alt_hp2 = ah2;
+                    v2.alt_meth_sum = n_msum;
+                    v2.alt_meth_cnt = n_mcnt;
                 }
                 clamp_variant_orientations_in_place(v2);
             }
@@ -2577,6 +2671,26 @@ fn combine_analysis_with_bounds(
             .duplex_cnt
             .saturating_sub(variant1.duplex_cnt)
             .min(u32::try_from(var2.pos_coverage.max(0)).unwrap_or(0));
+        var2.ref_hp1 = combined_var.ref_hp1.saturating_sub(variant1.ref_hp1).max(0);
+        var2.ref_hp2 = combined_var.ref_hp2.saturating_sub(variant1.ref_hp2).max(0);
+        var2.alt_hp1 = combined_var.alt_hp1.saturating_sub(variant1.alt_hp1).max(0);
+        var2.alt_hp2 = combined_var.alt_hp2.saturating_sub(variant1.alt_hp2).max(0);
+        var2.ref_meth_sum = combined_var
+            .ref_meth_sum
+            .saturating_sub(variant1.ref_meth_sum);
+        var2.ref_meth_cnt = combined_var
+            .ref_meth_cnt
+            .saturating_sub(variant1.ref_meth_cnt);
+        var2.alt_meth_sum = combined_var
+            .alt_meth_sum
+            .saturating_sub(variant1.alt_meth_sum);
+        var2.alt_meth_cnt = combined_var
+            .alt_meth_cnt
+            .saturating_sub(variant1.alt_meth_cnt);
+        if var2.pos_coverage <= 0 {
+            var2.alt_meth_sum = 0;
+            var2.alt_meth_cnt = 0;
+        }
 
         if var2.pos_coverage != 0 {
             // Weighted mean subtraction formula (:439-444)
@@ -2843,6 +2957,12 @@ fn build_var_for_print_from_v2_compat(
         };
         var_for_print.ref_f1r2 = v2r.ref_f1r2.max(0);
         var_for_print.ref_f2r1 = v2r.ref_f2r1.max(0);
+        var_for_print.ref_hp1 = v2r.ref_hp1.max(0);
+        var_for_print.ref_hp2 = v2r.ref_hp2.max(0);
+        var_for_print.hps = v2r.hps;
+        var_for_print.dom_ps = v2r.dom_ps;
+        var_for_print.ref_meth_sum = v2r.ref_meth_sum;
+        var_for_print.ref_meth_cnt = v2r.ref_meth_cnt;
         Some(var_for_print)
     } else {
         v2.ref_variant.clone()
@@ -2881,17 +3001,45 @@ fn build_var_for_print_from_v1_compat(
         _ => 0,
     };
 
-    let (fwd, rev, ref_f1r2, ref_f2r1, genotype) = if let Some(ref v1ref) = v1.ref_variant {
+    let (
+        fwd,
+        rev,
+        ref_f1r2,
+        ref_f2r1,
+        ref_hp1,
+        ref_hp2,
+        hps,
+        dom_ps,
+        ref_meth_sum,
+        ref_meth_cnt,
+        genotype,
+    ) = if let Some(ref v1ref) = v1.ref_variant {
         let (rf1, rf2) = if v1ref.ref_f1r2 != 0 || v1ref.ref_f2r1 != 0 {
             (v1ref.ref_f1r2, v1ref.ref_f2r1)
         } else {
             (v1ref.f1r2, v1ref.f2r1)
+        };
+        let (rh1, rh2) = if v1ref.ref_hp1 != 0 || v1ref.ref_hp2 != 0 {
+            (v1ref.ref_hp1, v1ref.ref_hp2)
+        } else {
+            (v1ref.alt_hp1, v1ref.alt_hp2)
+        };
+        let (rm_sum, rm_cnt) = if v1ref.ref_meth_cnt != 0 {
+            (v1ref.ref_meth_sum, v1ref.ref_meth_cnt)
+        } else {
+            (v1ref.alt_meth_sum, v1ref.alt_meth_cnt)
         };
         (
             v1ref.fwd,
             v1ref.rev,
             rf1.max(0),
             rf2.max(0),
+            rh1.max(0),
+            rh2.max(0),
+            v1ref.hps,
+            v1ref.dom_ps,
+            rm_sum,
+            rm_cnt,
             if let Some(v1var) = v1_first {
                 v1var.genotype.clone()
             } else {
@@ -2902,6 +3050,12 @@ fn build_var_for_print_from_v1_compat(
         (
             0,
             0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0.0,
             0,
             0,
             if let Some(v1var) = v1_first {
@@ -2918,6 +3072,12 @@ fn build_var_for_print_from_v1_compat(
     var_for_print.ref_rev_cov = rev;
     var_for_print.ref_f1r2 = ref_f1r2;
     var_for_print.ref_f2r1 = ref_f2r1;
+    var_for_print.ref_hp1 = ref_hp1;
+    var_for_print.ref_hp2 = ref_hp2;
+    var_for_print.hps = hps;
+    var_for_print.dom_ps = dom_ps;
+    var_for_print.ref_meth_sum = ref_meth_sum;
+    var_for_print.ref_meth_cnt = ref_meth_cnt;
     reconcile_variant_dp_with_tie(
         &mut var_for_print,
         reconcile_vd_dp,
@@ -4365,6 +4525,16 @@ mod tests {
                 pstd_sd,
                 qstd_sd,
                 duplex_cnt,
+                alt_hp1,
+                alt_hp2,
+                ref_hp1,
+                ref_hp2,
+                hps,
+                dom_ps,
+                alt_meth_sum,
+                alt_meth_cnt,
+                ref_meth_sum,
+                ref_meth_cnt,
             } = a;
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
@@ -4412,6 +4582,16 @@ mod tests {
             assert_eq!(pstd_sd.to_bits(), b.pstd_sd.to_bits());
             assert_eq!(qstd_sd.to_bits(), b.qstd_sd.to_bits());
             assert_eq!(duplex_cnt, &b.duplex_cnt);
+            assert_eq!(alt_hp1, &b.alt_hp1);
+            assert_eq!(alt_hp2, &b.alt_hp2);
+            assert_eq!(ref_hp1, &b.ref_hp1);
+            assert_eq!(ref_hp2, &b.ref_hp2);
+            assert_eq!(hps, &b.hps);
+            assert_eq!(dom_ps.to_bits(), b.dom_ps.to_bits());
+            assert_eq!(alt_meth_sum, &b.alt_meth_sum);
+            assert_eq!(alt_meth_cnt, &b.alt_meth_cnt);
+            assert_eq!(ref_meth_sum, &b.ref_meth_sum);
+            assert_eq!(ref_meth_cnt, &b.ref_meth_cnt);
         }
 
         fn assert_somatic_eq(a: &[SomaticVariant], b: &[SomaticVariant]) {
