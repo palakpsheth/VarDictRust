@@ -616,8 +616,11 @@ pub(crate) fn sub_variation_from_ref(ref_var: &mut Variation, sub_var: &Variatio
     ref_var.hp1 = ref_var.hp1.saturating_sub(sub_var.hp1);
     ref_var.hp2 = ref_var.hp2.saturating_sub(sub_var.hp2);
     ref_var.ps.sub(&sub_var.ps);
-    ref_var.meth_prob_sum = ref_var.meth_prob_sum.saturating_sub(sub_var.meth_prob_sum);
     ref_var.meth_cnt = ref_var.meth_cnt.saturating_sub(sub_var.meth_cnt);
+    ref_var.meth_prob_sum = ref_var
+        .meth_prob_sum
+        .saturating_sub(sub_var.meth_prob_sum)
+        .min(ref_var.meth_cnt.saturating_mul(255));
     correct_cnt(ref_var);
 }
 
@@ -732,8 +735,21 @@ pub fn adj_ref_factor(ref_var: &mut Variation, mut factor_f: f64) {
     ref_var.hp1 = scale_sub_u32(ref_var.hp1, factor_f);
     ref_var.hp2 = scale_sub_u32(ref_var.hp2, factor_f);
     ref_var.ps.scale_sub(factor_f);
-    ref_var.meth_prob_sum = scale_sub_u64(ref_var.meth_prob_sum, factor_f);
-    ref_var.meth_cnt = scale_sub_u64(ref_var.meth_cnt, factor_f);
+    let old_meth_cnt = ref_var.meth_cnt;
+    ref_var.meth_cnt = scale_sub_u64(old_meth_cnt, factor_f);
+    ref_var.meth_prob_sum = if ref_var.meth_cnt == 0 || old_meth_cnt == 0 {
+        0
+    } else if ref_var.meth_cnt == old_meth_cnt {
+        ref_var
+            .meth_prob_sum
+            .min(ref_var.meth_cnt.saturating_mul(255))
+    } else {
+        let v = u128::from(ref_var.meth_prob_sum);
+        let nc = u128::from(ref_var.meth_cnt);
+        let oc = u128::from(old_meth_cnt);
+        (((v.saturating_mul(nc).saturating_add(oc / 2)) / oc) as u64)
+            .min(ref_var.meth_cnt.saturating_mul(255))
+    };
 
     correct_cnt(ref_var);
 }
@@ -812,12 +828,13 @@ pub fn adj_ref_cnt(tv: &Variation, ref_var: &mut Variation, len: i32) {
     ref_var.hp1 = ref_var.hp1.saturating_sub((f * f64::from(tv.hp1)) as u32);
     ref_var.hp2 = ref_var.hp2.saturating_sub((f * f64::from(tv.hp2)) as u32);
     ref_var.ps.sub_scaled(&tv.ps, f);
-    ref_var.meth_prob_sum = ref_var
-        .meth_prob_sum
-        .saturating_sub((f * (tv.meth_prob_sum as f64)) as u64);
     ref_var.meth_cnt = ref_var
         .meth_cnt
         .saturating_sub((f * (tv.meth_cnt as f64)) as u64);
+    ref_var.meth_prob_sum = ref_var
+        .meth_prob_sum
+        .saturating_sub((f * (tv.meth_prob_sum as f64)) as u64)
+        .min(ref_var.meth_cnt.saturating_mul(255));
     correct_cnt(ref_var);
 }
 

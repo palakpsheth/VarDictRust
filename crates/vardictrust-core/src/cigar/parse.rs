@@ -663,7 +663,7 @@ impl<'a> CigarParser<'a> {
             seam_loaded_len: 0,
             scratch_seam_ref: Vec::new(),
             scratch_unanchored_n: Vec::new(),
-            sa_seen_votes: rustc_hash::FxHashSet::default(),
+            sa_seen_votes: crate::sv::SaVoteFilterSet::default(),
             sa_candidates: Vec::new(),
             cur_read_hp: 0,
             cur_read_ps: 0,
@@ -710,6 +710,103 @@ impl<'a> CigarParser<'a> {
             std::mem::take(&mut self.sa_candidates),
             std::mem::take(&mut self.sa_seen_votes),
         )
+    }
+
+    /// Pre-scan a split-tile left-seam `[ts - 64 .. ts)` record (`read_end <= region.start`,
+    /// before Tile `ts`'s `CigarParser` pass) applying the exact same CIGAR span, `adjusted_nm`
+    /// (`effective_max_mismatches` + `consensus_bam_compat`), and `minmatch` gates as `parse_cigar`
+    /// without mutating pileup state (`Tiled == Untiled` on `ALD`/`BIAS`/`SBF`/`QUAL`/`NM`).
+    pub(crate) fn collect_pre_seam_sa_record(&mut self, record: &SamRecord) {
+        if !self.config.is_long_read_preset()
+            || self.config.no_sv
+            || self.svflag
+            || record.sa.is_none()
+            || (record.flags & 0x4) != 0
+            || record.cigar.is_empty()
+        {
+            return;
+        }
+        let Some(pos1) = record.alignment_start else {
+            return;
+        };
+        let read_start_u64 = u64::from(pos1.0);
+        let mut ref_span_u64 = 0u64;
+        let mut query_len_u64 = 0u64;
+        let mut insertion_deletion_length = 0u32;
+        for &(len, op) in &record.cigar {
+            let len_u64 = u64::from(len);
+            match op {
+                CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
+                    ref_span_u64 = ref_span_u64.saturating_add(len_u64);
+                    query_len_u64 = query_len_u64.saturating_add(len_u64);
+                }
+                CigarKind::Deletion => {
+                    ref_span_u64 = ref_span_u64.saturating_add(len_u64);
+                    insertion_deletion_length = insertion_deletion_length.saturating_add(len);
+                }
+                CigarKind::Skip => {
+                    ref_span_u64 = ref_span_u64.saturating_add(len_u64);
+                }
+                CigarKind::Insertion => {
+                    query_len_u64 = query_len_u64.saturating_add(len_u64);
+                    insertion_deletion_length = insertion_deletion_length.saturating_add(len);
+                }
+                CigarKind::SoftClip => {
+                    query_len_u64 = query_len_u64.saturating_add(len_u64);
+                }
+                CigarKind::HardClip | CigarKind::Pad => {}
+            }
+        }
+        if ref_span_u64 > i32::MAX as u64
+            || read_start_u64
+                .saturating_sub(1)
+                .saturating_add(ref_span_u64)
+                > i32::MAX as u64
+            || query_len_u64 > record.sequence.len() as u64
+        {
+            return;
+        }
+        let read_start = i32::try_from(pos1.0).unwrap_or(i32::MAX);
+        let read_end = read_start.saturating_add(i32::try_from(ref_span_u64).unwrap_or(i32::MAX));
+        let region_start = i32::try_from(self.region.start.0).unwrap_or(i32::MAX);
+        // Only pre-collect reads ending strictly before `region_start`; overlapping reads (`read_end > region_start`)
+        // are visited in coordinate order by the tile's main `feed`.
+        if read_end > region_start {
+            return;
+        }
+        let exempt_consensus_n = self.config.compat.consensus_bam_compat
+            && !self.config.include_n
+            && record.consensus_depth.is_some();
+        let mut adjusted_nm = record.nm.map_or(0, |n| {
+            n.saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX))
+        });
+        if exempt_consensus_n && adjusted_nm > 0 {
+            let n_cnt = count_aligned_query_ns(&record.cigar, &record.sequence, adjusted_nm);
+            adjusted_nm = adjusted_nm.saturating_sub(n_cnt).max(0);
+        }
+        if record.nm.is_some() {
+            let eff_max_mm = self
+                .config
+                .effective_max_mismatches(u32::try_from(ref_span_u64).unwrap_or(u32::MAX));
+            if adjusted_nm > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
+                return;
+            }
+        }
+        let include_eqx = self.config.compat.eqx_cigar_read_length;
+        let read_len_match_ins = get_match_insertion_length_compat(&record.cigar, include_eqx);
+        if self.config.minmatch != 0 && read_len_match_ins < self.config.minmatch {
+            return;
+        }
+        let sa_orient = classify_read_orientation(record, self.config);
+        crate::sv::collect_sa_split_candidates(
+            record,
+            &self.region.chr,
+            sa_orient,
+            adjusted_nm,
+            &mut self.sa_seen_votes,
+            &mut self.sa_candidates,
+            self.config,
+        );
     }
 
     /// Supplies a known 1-based contig length to avoid `.fai` lookup on overhang checks.

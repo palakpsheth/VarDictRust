@@ -1293,6 +1293,18 @@ fn has_non_fisher_valid_filter(
     thr: &ValidThresholds<'_>,
     amp: Option<(i32, i32, i32, bool)>,
 ) -> bool {
+    let mut unused_nm = None;
+    has_non_fisher_valid_filter_with_nm(variant, config, thr, amp, &mut unused_nm)
+}
+
+#[inline]
+fn has_non_fisher_valid_filter_with_nm(
+    variant: &Variant,
+    config: &Config,
+    thr: &ValidThresholds<'_>,
+    amp: Option<(i32, i32, i32, bool)>,
+    cached_nm: &mut Option<crate::noise::PolymerNoiseMetrics>,
+) -> bool {
     let exact_tie = config.compat.exact_binary_half_even;
     let dp = variant.total_pos_cov;
     let hicnt = variant.hicnt;
@@ -1349,11 +1361,16 @@ fn has_non_fisher_valid_filter(
     if hap_bias_fires(variant, config) {
         return true;
     }
-    if config.noise_model.is_some_and(|nm| !nm.annotate_only)
-        && crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
-            .fires
-    {
-        return true;
+    if config.noise_model.is_some_and(|nm| !nm.annotate_only) {
+        let nm_metrics = crate::noise::evaluate_polymer_noise(
+            variant,
+            config,
+            single_alt_is_dot(variant, config),
+        );
+        *cached_nm = Some(nm_metrics);
+        if nm_metrics.fires {
+            return true;
+        }
     }
     false
 }
@@ -1634,6 +1651,7 @@ fn collect_valid_filters_into<'a>(
     sbf: f64,
     oddratio_str: &str,
     precomputed_ob: Option<OrientationBiasMetrics>,
+    precomputed_nm: Option<crate::noise::PolymerNoiseMetrics>,
 ) -> (bool, bool) {
     let [s_f, s_p, s_q, s_mapq, s_sn, s_nm, s_msi, _s_pval] = &mut tag_scratch.slots;
     let [s_d, s_v, s_cluster] = &mut tag_scratch.int_slots;
@@ -1762,10 +1780,19 @@ fn collect_valid_filters_into<'a>(
     if hap_bias_fires(variant, config) {
         filters.push(FilterTag::Text("HapBias"));
     }
-    if config.noise_model.is_some_and(|nm| !nm.annotate_only)
-        && crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
-            .fires
-    {
+    let nm_fires = match precomputed_nm {
+        Some(nm) => nm.fires,
+        None => {
+            config.noise_model.is_some_and(|nm| !nm.annotate_only)
+                && crate::noise::evaluate_polymer_noise(
+                    variant,
+                    config,
+                    single_alt_is_dot(variant, config),
+                )
+                .fires
+        }
+    };
+    if nm_fires {
         filters.push(FilterTag::Text("PolymerNoise"));
     }
 
@@ -1817,6 +1844,7 @@ pub fn filter_variant(
         amp,
         sbf,
         oddratio_str,
+        None,
         None,
     );
     filters.to_vec_strings()
@@ -1896,6 +1924,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     // Amplicon columns 37-40 (GDAMP, TLAMP, NCAMP, AMPFLAG); None = simple mode.
     amp: Option<(i32, i32, i32, bool)>,
     precomputed_ob: Option<OrientationBiasMetrics>,
+    precomputed_nm: Option<crate::noise::PolymerNoiseMetrics>,
     write_filter: F,
 ) -> (usize, usize) {
     buf.clear();
@@ -2250,7 +2279,8 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         );
     }
     if config.noise_model.is_some() {
-        let nm = crate::noise::evaluate_polymer_noise(variant, config, alt_is_dot);
+        let nm = precomputed_nm
+            .unwrap_or_else(|| crate::noise::evaluate_polymer_noise(variant, config, alt_is_dot));
         buf.push_str(";ERRP=");
         push_stripped_compat(buf, nm.errp_r, 6, exact_tie);
     }
@@ -2341,6 +2371,7 @@ pub fn format_vcf_record_into(
         oddratio_str,
         amp,
         None,
+        None,
         |out| {
             if filters.is_empty() {
                 out.push_str("PASS");
@@ -2400,6 +2431,9 @@ fn format_filtered_vcf_record_into(
     let pre_ob = config
         .orientation_bias
         .map(|_| evaluate_orientation_bias(variant, config));
+    let pre_nm = config.noise_model.map(|_| {
+        crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+    });
     let thr = ValidThresholds::from_config(config);
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
@@ -2414,6 +2448,7 @@ fn format_filtered_vcf_record_into(
         sbf,
         oddratio_str,
         pre_ob,
+        pre_nm,
     );
     let _ = format_vcf_record_with_filter(
         buf,
@@ -2426,6 +2461,7 @@ fn format_filtered_vcf_record_into(
         oddratio_str,
         amp,
         pre_ob,
+        pre_nm,
         |out| filters.write_vcf_filter_field(out),
     );
 }
@@ -2451,6 +2487,9 @@ fn try_format_filtered_vcf_record_into(
     let pre_ob = config
         .orientation_bias
         .map(|_| evaluate_orientation_bias(variant, config));
+    let pre_nm = config.noise_model.map(|_| {
+        crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+    });
     let thr = ValidThresholds::from_config(config);
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
@@ -2465,6 +2504,7 @@ fn try_format_filtered_vcf_record_into(
         sbf,
         oddratio_str,
         pre_ob,
+        pre_nm,
     );
     if config.vcf_pass_only && !filters.is_empty() {
         buf.clear();
@@ -2481,6 +2521,7 @@ fn try_format_filtered_vcf_record_into(
         oddratio_str,
         amp,
         pre_ob,
+        pre_nm,
         |out| filters.write_vcf_filter_field(out),
     );
     true
@@ -2647,7 +2688,8 @@ pub fn build_single_vcf_event(
     let is_dropped_sv = sv_dropped_by_splitreads(variant, config, amp);
 
     if config.vcf_pass_only {
-        if has_non_fisher_valid_filter(variant, config, &thr, amp) {
+        let mut cached_nm = None;
+        if has_non_fisher_valid_filter_with_nm(variant, config, &thr, amp, &mut cached_nm) {
             scratch.clear();
             return SingleVcfEvent::Skip;
         }
@@ -2725,6 +2767,7 @@ pub fn build_single_vcf_event(
             oddratio_str.as_str(),
             amp,
             None,
+            cached_nm,
             |out| out.push_str("PASS"),
         );
         let line = String::from(scratch.as_str());
@@ -2779,6 +2822,9 @@ pub fn build_single_vcf_event(
     let pre_ob = config
         .orientation_bias
         .map(|_| evaluate_orientation_bias(variant, config));
+    let pre_nm = config.noise_model.map(|_| {
+        crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+    });
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
     let (pre_cluster_non_amp_empty, has_ampbias) = collect_valid_filters_into(
@@ -2792,6 +2838,7 @@ pub fn build_single_vcf_event(
         sbf,
         oddratio_str.as_str(),
         pre_ob,
+        pre_nm,
     );
 
     let (filter_start, filter_end) = format_vcf_record_with_filter(
@@ -2805,6 +2852,7 @@ pub fn build_single_vcf_event(
         oddratio_str.as_str(),
         amp,
         pre_ob,
+        pre_nm,
         |out| filters.write_vcf_filter_field(out),
     );
     let line = String::from(scratch.as_str());
@@ -6875,6 +6923,7 @@ mod tests {
                 *amp,
                 sbf,
                 odd_buf.as_str(),
+                None,
                 None,
             );
             let var_type = if variant.var_type.is_empty() {

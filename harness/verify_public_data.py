@@ -3280,7 +3280,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 48-Switch Real-Data CompatProfile Ablation (only_1..48 & loo_1..48)
+# Suite 6: 49-Switch Real-Data CompatProfile Ablation (only_1..49 & loo_1..49)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -3734,12 +3734,16 @@ def _verify_v06_somatic_sv_and_switch49_interop(
     if shutil.which("truvari") is not None:
         truv_out = os.path.join(p.work_tmp, f"{tag_prefix}_truvari")
         shutil.rmtree(truv_out, ignore_errors=True)
-        subprocess.run(
+        truv_res = subprocess.run(
             ["truvari", "bench", "-b", v06_truth_gz, "-c", vdr_sv_gz, "-f", p.giab_ref, "-o", truv_out],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
             check=False,
         )
+        if truv_res.returncode != 0:
+            raise AssertionError(
+                f"{tag_prefix} truvari bench exited with code {truv_res.returncode}: {truv_res.stderr!r}"
+            )
     return matched_svs
 
 
@@ -4302,14 +4306,6 @@ def run_suite_v120(
         kind="somatic",
         audit=False,
     )
-
-    def _index_vcf_by_key(vcf_txt: str) -> dict[tuple[str, int, str, str], list[str]]:
-        out_map: dict[tuple[str, int, str, str], list[str]] = {}
-        for ln in vcf_txt.splitlines():
-            if ln and not ln.startswith("#"):
-                c = ln.split("\t")
-                out_map[(c[0], int(c[1]), c[3], c[4])] = c
-        return out_map
 
     s42_dup_map = _index_vcf_by_key(dup_s42_txt)
     vj_dup_map = _index_vcf_by_key(dup_vj_txt)

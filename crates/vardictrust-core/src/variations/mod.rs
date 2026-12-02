@@ -107,6 +107,26 @@ impl PhaseSetCounts {
     }
 
     #[inline]
+    pub(crate) fn from_dominant_vote(hps: u32, dom_ps: f64, phased_reads: u32) -> Self {
+        if phased_reads == 0 {
+            return Self::new();
+        }
+        let dom_cnt = if hps != 0 && dom_ps.is_finite() && dom_ps > 0.0 {
+            ((f64::from(phased_reads) * dom_ps).round() as u32).min(phased_reads)
+        } else {
+            0
+        };
+        Self {
+            slots: [
+                if dom_cnt > 0 { (hps, dom_cnt) } else { (0, 0) },
+                (0, 0),
+                (0, 0),
+            ],
+            total: phased_reads,
+        }
+    }
+
+    #[inline]
     fn normalize_slots(&mut self) {
         let [mut a, mut b, mut c] = self.slots;
         if a.1 == 0 {
@@ -144,11 +164,30 @@ impl PhaseSetCounts {
             }
         }
         for slot in &mut self.slots {
-            if slot.0 == 0 {
+            if slot.0 == 0 || slot.1 == 0 {
                 *slot = (ps, 1);
                 self.normalize_slots();
                 return;
             }
+        }
+        // Misra–Gries / min-slot eviction: pick the lowest-count slot (tie-broken by highest
+        // `ps_id`); replace immediately if `min_cnt <= 1`, else decrement by `1` so no minority
+        // phase set is ever over-estimated while any `>= 85%` dominant `PS:i` retains majority.
+        let mut min_idx = 0usize;
+        for idx in 1..self.slots.len() {
+            if let (Some(&cur), Some(&best)) = (self.slots.get(idx), self.slots.get(min_idx)) {
+                if (cur.1, std::cmp::Reverse(cur.0)) < (best.1, std::cmp::Reverse(best.0)) {
+                    min_idx = idx;
+                }
+            }
+        }
+        if let Some(slot) = self.slots.get_mut(min_idx) {
+            if slot.1 <= 1 {
+                *slot = (ps, 1);
+            } else {
+                slot.1 = slot.1.saturating_sub(1);
+            }
+            self.normalize_slots();
         }
     }
 
@@ -173,28 +212,36 @@ impl PhaseSetCounts {
             return;
         }
         self.total = self.total.saturating_add(other.total);
-        for &(ps, cnt) in &other.slots {
+        let mut combined = [(0u32, 0u32); 6];
+        let mut len = 0usize;
+        for &(ps, cnt) in self.slots.iter().chain(other.slots.iter()) {
             if ps == 0 || cnt == 0 {
                 continue;
             }
-            let mut matched = false;
-            for slot in &mut self.slots {
-                if slot.0 == ps {
-                    slot.1 = slot.1.saturating_add(cnt);
-                    matched = true;
+            let mut found = false;
+            for item in combined.iter_mut().take(len) {
+                if item.0 == ps {
+                    item.1 = item.1.saturating_add(cnt);
+                    found = true;
                     break;
                 }
             }
-            if !matched {
-                for slot in &mut self.slots {
-                    if slot.0 == 0 {
-                        *slot = (ps, cnt);
-                        self.normalize_slots();
-                        break;
-                    }
+            if !found {
+                if let Some(dst) = combined.get_mut(len) {
+                    *dst = (ps, cnt);
+                    len += 1;
                 }
             }
         }
+        if let Some(active) = combined.get_mut(..len) {
+            active.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        self.slots = [
+            combined.first().copied().unwrap_or((0, 0)),
+            combined.get(1).copied().unwrap_or((0, 0)),
+            combined.get(2).copied().unwrap_or((0, 0)),
+        ];
+        self.normalize_slots();
     }
 
     #[inline]
@@ -894,12 +941,61 @@ pub struct Variant {
     pub ref_meth_sum: u64,
     /// Exact integer count of cis-CpG observations (`±200 bp`) for REF reads.
     pub ref_meth_cnt: u64,
-    /// True when the variant matches a curated recurrent oncogenic hotspot locus (`--hotspot`),
-    /// exempting it from `FILTER=PolymerNoise`.
+    /// Internal reserved exemption hook for recurrent hotspot loci (default: `false`);
+    /// when `true`, exempts the candidate from `FILTER=PolymerNoise`.
     pub is_hotspot: bool,
 }
 
 impl Variant {
+    /// Parse symbolic `<INS>` `SVLEN` from `genotype` (`"{ref}/<INS{len}>"`) or `description`
+    /// (`"+<ins{len}>"` / `"<ins{len}>"`), returning `None` when absent.
+    #[inline]
+    pub fn parse_symbolic_ins_svlen(genotype: Option<&str>, description: &str) -> Option<i32> {
+        if let Some(gt) = genotype {
+            let g2 = gt.rsplit_once('/').map_or(gt, |(_, r)| r);
+            if let Some(rest) = g2
+                .strip_prefix("<INS")
+                .or_else(|| g2.strip_prefix("<ins"))
+                .and_then(|r| r.strip_suffix('>'))
+            {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(len) = rest.parse::<i32>() {
+                        return Some(len);
+                    }
+                }
+            }
+        }
+        let d_trimmed = description.strip_prefix('+').unwrap_or(description);
+        if let Some(rest) = d_trimmed
+            .strip_prefix("<ins")
+            .or_else(|| d_trimmed.strip_prefix("<INS"))
+            .and_then(|r| r.strip_suffix('>'))
+        {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(len) = rest.parse::<i32>() {
+                    return Some(len);
+                }
+            }
+        }
+        None
+    }
+
+    /// Return the discriminant coordinate/length for symbolic `<...>` SV alleles:
+    /// for `<INS>` (where `end_pos == start_pos` regardless of insertion size), returns
+    /// `-svlen` when `<INS{svlen}>` is present so distinct-length `<INS>` alleles at the same
+    /// anchor never collide with each other or with `end_pos`; otherwise returns `self.end_pos`.
+    #[inline]
+    pub fn symbolic_sv_discriminant(&self) -> i32 {
+        if self.var_allele.eq_ignore_ascii_case("<INS>") {
+            if let Some(svlen) =
+                Self::parse_symbolic_ins_svlen(self.genotype.as_deref(), &self.description)
+            {
+                return svlen.saturating_neg();
+            }
+        }
+        self.end_pos
+    }
+
     /// Create a new Variant with default values.
     pub fn new() -> Self {
         let mut bias = String::with_capacity(4);
@@ -3943,5 +4039,48 @@ mod debug_tests {
         assert_eq!((var.cnt, var.p_m2, var.q_m2), (1, 0.0, 0.0));
         var.sub_cnt(false, 42, 37.0, 70, 1.0, 22.5);
         assert_eq!((var.cnt, var.p_m2, var.q_m2), (0, 0.0, 0.0));
+    }
+
+    /// Real-data provenance: Wave C `PhaseSetCounts` commutativity & Misra–Gries / min-slot eviction
+    /// on NIST GIAB `HG002` HiFi phase block `PS=8903002` (`hg002_hifi_hp_10990681` in
+    /// `fixtures/v120/v120_real_loci.tsv.gz`) preceded by 3 singleton chimeric phase sets.
+    #[test]
+    fn wavec_phase_set_counts_merge_commutativity_and_observe_dominant_retention() {
+        // 1. `observe`: 3 singleton phase sets followed by 20 reads of `PS=8903002` must retain `8903002`
+        //    with `dom_ps >= 0.85`!
+        let mut ps_stream = PhaseSetCounts::new();
+        for noisy_ps in [10u32, 20, 30] {
+            ps_stream.observe(noisy_ps);
+        }
+        for _ in 0..20 {
+            ps_stream.observe(8_903_002);
+        }
+        let (hps_s, dom_s) = ps_stream.resolve_dominant(23);
+        assert_eq!(hps_s, 8_903_002);
+        assert!(
+            dom_s >= 0.85,
+            "20/23 reads at PS=8903002 after 3 singletons must resolve dom_ps >= 0.85, got {dom_s}"
+        );
+
+        // 2. `merge`: must be strictly commutative (`a.merge(&b) == b.merge(&a)`) even across 4+ distinct PS IDs!
+        let mut a = PhaseSetCounts::new();
+        a.observe(10);
+        a.observe(20);
+        a.observe(30);
+        let mut b = PhaseSetCounts::new();
+        for _ in 0..20 {
+            b.observe(8_903_002);
+        }
+        let mut ab = a;
+        ab.merge(&b);
+        let mut ba = b;
+        ba.merge(&a);
+        assert_eq!(ab, ba, "PhaseSetCounts::merge must be commutative");
+        let (hps_m, dom_m) = ab.resolve_dominant(23);
+        assert_eq!(hps_m, 8_903_002);
+        assert!(
+            dom_m >= 0.85,
+            "merged dom_ps must stay >= 0.85, got {dom_m}"
+        );
     }
 }

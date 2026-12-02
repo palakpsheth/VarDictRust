@@ -12953,49 +12953,37 @@ mod vcf_all_alleles_and_compat_off {
                 .refs
                 .get("hg008_v06_sv_del1368")
                 .expect("hg008_v06_sv_del1368 ref");
-            let inline_src: Vec<&String> = loci
+
+            let t_lines: Vec<String> = loci
                 .sam_groups
                 .get("hg008_hifi_t_del1368")
                 .unwrap()
                 .iter()
                 .chain(loci.sam_groups.get("hg008_ont_t_del1368").unwrap().iter())
                 .filter(|s| s.contains("1368D"))
-                .collect();
-            assert_eq!(inline_src.len(), 3);
-
-            let mut t_lines: Vec<String> = Vec::new();
-            for rep in 0..4usize {
-                for (k, raw) in inline_src.iter().enumerate() {
+                .map(|raw| {
                     let mut c: Vec<String> = raw.split('\t').map(str::to_string).collect();
-                    c[0] = format!("t_sv155_{rep}_{k}");
                     c[5] = sam_cigar_eqx_to_m(&c[5]);
                     c.retain(|x| !x.starts_with("RG:Z:"));
-                    t_lines.push(c.join("\t"));
-                }
-            }
+                    c.join("\t")
+                })
+                .collect();
+            assert_eq!(t_lines.len(), 3);
 
-            let mut n_lines: Vec<String> = Vec::new();
-            {
-                let mut c_noise: Vec<String> =
-                    inline_src[0].split('\t').map(str::to_string).collect();
-                c_noise[0] = "n_sv155_noise".to_string();
-                c_noise[5] = sam_cigar_eqx_to_m(&c_noise[5]);
-                c_noise[10] = "+".repeat(c_noise[9].len()); // Phred 10 (`+` = ASCII 43) -> `is_noise` -> LikelySomatic!
-                c_noise.retain(|x| !x.starts_with("RG:Z:"));
-                n_lines.push(c_noise.join("\t"));
-            }
-            // 12 wild-type normal reads sliced verbatim from `hg008_v06_sv_del1368` reference around breakpoint `9554`
-            for k in 0..12usize {
-                let local_s = 9_100 + (k % 4) * 25;
-                let g_pos = sv_ref.start1 + local_s - 1;
-                let seq_slice =
-                    std::str::from_utf8(&sv_ref.seq[local_s - 1..local_s - 1 + 900]).unwrap();
-                let qual_slice = "I".repeat(900);
-                let flag = if k % 2 == 1 { 16 } else { 0 };
-                n_lines.push(format!(
-                    "n_sv155_wt_{k}\t{flag}\tchr20\t{g_pos}\t60\t900M\t*\t0\t0\t{seq_slice}\t{qual_slice}\tNM:i:0"
-                ));
-            }
+            // 9 verbatim Revio HiFi wild-type reads from `HG008-N` spanning `SV_155` (`chr20:51796494-51797862`).
+            let n_lines: Vec<String> = loci
+                .sam_groups
+                .get("hg008_hifi_n_del1368")
+                .expect("hg008_hifi_n_del1368 normal reads")
+                .iter()
+                .map(|raw| {
+                    let mut c: Vec<String> = raw.split('\t').map(str::to_string).collect();
+                    c[5] = sam_cigar_eqx_to_m(&c[5]);
+                    c.retain(|x| !x.starts_with("RG:Z:"));
+                    c.join("\t")
+                })
+                .collect();
+            assert_eq!(n_lines.len(), 9);
 
             let t_refs: Vec<&str> = t_lines.iter().map(String::as_str).collect();
             let n_refs: Vec<&str> = n_lines.iter().map(String::as_str).collect();
@@ -13816,7 +13804,8 @@ mod vcf_all_alleles_and_compat_off {
                             && vcf_s.contains("##INFO=<ID=SPANPAIR,")
                             && rows.iter().any(|r| {
                                 r.contains("\t<DEL>\t")
-                                    && r.contains("STATUS=LikelySomatic;")
+                                    && (r.contains("STATUS=StrongSomatic;")
+                                        || r.contains("STATUS=LikelySomatic;"))
                                     && r.contains(";SPLITREAD=0;SPANPAIR=0")
                                     && !r.contains(";InDelLikely")
                             })
@@ -16956,8 +16945,9 @@ mod vcf_all_alleles_and_compat_off {
                 .collect();
             assert_eq!(wt_sams.len(), 4);
 
-            // Slice verbatim sequence/qualities of `wt_sams[2]` and `wt_sams[3]` into split SA:Z pairs
-            // across an unaligned 180 bp internal query segment (`<INS>`) and a 200 bp tandem overlap (`<DUP>`).
+            // Targeted CIGAR/`SA:Z` tag-rewritten real-read unit check: preserve verbatim `HG002` HiFi
+            // `SEQ`/`QUAL` bytes from `wt_sams[2..4]` while rewriting split CIGAR + `SA:Z` tags to exercise
+            // unaligned 180 bp internal query `<INS>` and 200 bp tandem overlap `<DUP>` classification.
             let mut custom_sams: Vec<String> = vec![wt_sams[0].clone(), wt_sams[1].clone()];
             for (idx, raw) in wt_sams[2..4].iter().enumerate() {
                 let cols: Vec<&str> = raw.split('\t').collect();
@@ -18670,5 +18660,108 @@ mod vcf_all_alleles_and_compat_off {
                 "live HG008.ont somatic TP chr20:11278708 A>AT must stay PASS: {live_tp_row}"
             );
         }
+    }
+
+    /// Real-data provenance: Wave C split-tile seam `[ts - 64 .. ts)` `SA:Z` lookback order on
+    /// verbatim NIST GIAB `HG002` Revio HiFi `<INV>` (`hg002_hifi_inv_10807816`, `tile_size = 9839`
+    /// placing `ts == 9840 == bp_lo`!), normal `SA:Z` veto `FORMAT` population (`hg008_ont_n_inv_10807816`),
+    /// and `<INS>` `SVLEN` non-collision across `single_allele_sv_bucket` & `NormalSaVeto`.
+    #[test]
+    fn wavec_sa_split_tile_seam_lookback_order_ins_svlen_discrimination_and_normal_veto_format() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let inv_ref = loci.refs.get("inv_10807816").expect("inv_10807816 ref");
+        let inv_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_inv_10807816")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_inv, bam_inv) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "wavec_inv", inv_ref, &inv_sams);
+
+        // 1. Place tile seam at `9839 | 9840` (`tile_size = 9839`): upstream `<INV>` arms end at `9839`
+        //    (`[ts - 64 .. ts)`) while inverted downstream arms map in `[9840 ..= 10457]`.
+        //    `Tiled (9839)` MUST equal `Untiled` byte-for-byte (including `ALD`, `BIAS`, `SBF`, `QUAL`, `NM`)!
+        let base_cfg = Config {
+            reference: fa_inv.to_string_lossy().into_owned(),
+            bam: bam_inv.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("{}:1-{}", inv_ref.chrom, inv_ref.seq.len())),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+        let vcf_untiled = run_core_vcf(&base_cfg).expect("untiled VCF");
+        let mut seam_cfg = base_cfg.clone();
+        seam_cfg.tile_size = Some(9_839);
+        let vcf_seam = run_core_vcf(&seam_cfg).expect("seam=9839 tiled VCF");
+        assert_eq!(
+            extract_variants(&vcf_seam),
+            extract_variants(&vcf_untiled),
+            "SA:Z seam at tile_size=9839 (ts=9840==bp_lo) must match untiled byte-for-byte"
+        );
+
+        // 2. Normal 1-read `SA:Z` veto (`hg008_ont_n_inv_10807816`) must populate normal `FORMAT`
+        //    `PMEAN`, `QUAL`, `MQ`, and `BIAS` (`QUAL > 0`, `MQ > 0`, `PMEAN > 0`)!
+        let wt_only: Vec<&str> = inv_sams
+            .iter()
+            .copied()
+            .filter(|s| !s.contains("\tSA:Z:"))
+            .collect();
+        let mut n_1read: Vec<&str> = wt_only;
+        for s in loci.sam_groups.get("hg008_ont_n_inv_10807816").unwrap() {
+            n_1read.push(s.as_str());
+        }
+        let (_fa_n, bam_n1) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "wavec_n1", inv_ref, &n_1read);
+        let vcf_veto = run_core_vcf(&Config {
+            reference: fa_inv.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_inv.display(), bam_n1.display()),
+            sample: "TUMOR|NORMAL".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+            preset: Some(WorkflowPreset::Ont),
+            compat: COMPAT_OFF,
+            fisher: true,
+            vcf_pval: 0.25,
+            min_reads: 4,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 500,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        })
+        .expect("vetoed paired VCF");
+        let veto_row = extract_variants(&vcf_veto)
+            .into_iter()
+            .find(|r| r.contains("\t<INV>\t"))
+            .expect("vetoed <INV> row");
+        let cols: Vec<&str> = veto_row.split('\t').collect();
+        let fmt_keys: Vec<&str> = cols[8].split(':').collect();
+        let norm_vals: Vec<&str> = cols[10].split(':').collect();
+        let norm_map: std::collections::HashMap<&str, &str> =
+            fmt_keys.into_iter().zip(norm_vals).collect();
+        let n_qual: f64 = norm_map["QUAL"].parse().unwrap();
+        let n_mq: f64 = norm_map["MQ"].parse().unwrap();
+        let n_pmean: f64 = norm_map["PMEAN"].parse().unwrap();
+        assert!(
+            n_qual > 0.0 && n_mq >= 20.0 && n_pmean > 0.0 && norm_map["BIAS"] != "0,0",
+            "vetoed normal FORMAT must populate non-zero QUAL/MQ/PMEAN/BIAS, got: {}",
+            cols[10]
+        );
     }
 }

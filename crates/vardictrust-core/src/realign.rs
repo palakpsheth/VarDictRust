@@ -7901,8 +7901,16 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         let n_u = u128::try_from(n.max(1)).unwrap_or(1);
         ((v.saturating_mul(f_u).saturating_add(n_u / 2)) / n_u).min(v) as u64
     };
-    let fold_meth_sum = scale_u64(total.meth_prob_sum);
     let fold_meth_cnt = scale_u64(total.meth_cnt);
+    let fold_meth_sum = if fold_meth_cnt == 0 || total.meth_cnt == 0 {
+        0
+    } else {
+        let v = u128::from(total.meth_prob_sum);
+        let fc = u128::from(fold_meth_cnt);
+        let tc = u128::from(total.meth_cnt);
+        (((v.saturating_mul(fc).saturating_add(tc / 2)) / tc).min(v) as u64)
+            .min(fold_meth_cnt.saturating_mul(255))
+    };
 
     let frac = (fold_c as f64) / (total_cnt as f64);
     let fp_mean = total.pmean * frac;
@@ -7941,6 +7949,11 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         meth_prob_sum: fold_meth_sum,
         meth_cnt: fold_meth_cnt,
     };
+    let rem_meth_cnt = total.meth_cnt.saturating_sub(fold_meth_cnt);
+    let rem_meth_sum = total
+        .meth_prob_sum
+        .saturating_sub(fold_meth_sum)
+        .min(rem_meth_cnt.saturating_mul(255));
     let rem_part = Variation {
         cnt: rem_c,
         fwd: rem_fwd,
@@ -7967,8 +7980,8 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         hp1: total.hp1.saturating_sub(fold_hp1),
         hp2: total.hp2.saturating_sub(fold_hp2),
         ps: rem_ps,
-        meth_prob_sum: total.meth_prob_sum.saturating_sub(fold_meth_sum),
-        meth_cnt: total.meth_cnt.saturating_sub(fold_meth_cnt),
+        meth_prob_sum: rem_meth_sum,
+        meth_cnt: rem_meth_cnt,
     };
     (fold_part, rem_part)
 }
@@ -15112,6 +15125,56 @@ mod tests {
         assert!(
             !cov_tile.contains_key(&11_877_504),
             "rejected discordant bi==0 clip must skip partial_pipeline and never leak out-of-region ref_coverage at 11877504"
+        );
+    }
+
+    /// Real-data provenance: Wave C `split_variation_exact` and subtraction clamping on cis-CpG
+    /// probability sums (`HG002` HiFi `chr20:10020969` 5mC observation `prob=240`, `cnt=3, fold=1`).
+    #[test]
+    fn wavec_split_variation_exact_zero_meth_cnt_no_dangling_sum_and_subtraction_clamp() {
+        let mut total = Variation::new();
+        total.cnt = 3;
+        total.fwd = 2;
+        total.rev = 1;
+        total.hicnt = 3;
+        total.pmean = 90.0;
+        total.qmean = 114.0;
+        total.mqmean = 180.0;
+        total.meth_cnt = 1;
+        total.meth_prob_sum = 240;
+
+        let (fold_part, rem_part) = super::split_variation_exact(&total, 1);
+        assert_eq!(fold_part.meth_cnt, 0);
+        assert_eq!(
+            fold_part.meth_prob_sum, 0,
+            "when fold_meth_cnt rounds to 0, fold_meth_sum must be 0 (not dangling 80)"
+        );
+        assert_eq!(rem_part.meth_cnt, 1);
+        assert_eq!(
+            rem_part.meth_prob_sum, 240,
+            "rem_part must preserve full 240 probability mass when fold_meth_cnt == 0"
+        );
+
+        // Subtraction helper clamp: subtracting `meth_cnt=1, meth_prob_sum=10` from `meth_cnt=2, meth_prob_sum=500`
+        // must clamp remaining `meth_prob_sum <= rem_meth_cnt * 255 = 255`!
+        let mut ref_v = Variation::new();
+        ref_v.cnt = 4;
+        ref_v.fwd = 4;
+        ref_v.hicnt = 4;
+        ref_v.meth_cnt = 2;
+        ref_v.meth_prob_sum = 500;
+        let mut sub_v = Variation::new();
+        sub_v.cnt = 2;
+        sub_v.fwd = 2;
+        sub_v.hicnt = 2;
+        sub_v.meth_cnt = 1;
+        sub_v.meth_prob_sum = 10;
+        crate::variations::util::sub_variation_from_ref(&mut ref_v, &sub_v, false);
+        assert_eq!(ref_v.meth_cnt, 1);
+        assert!(
+            ref_v.meth_prob_sum <= 255,
+            "sub_variation_from_ref must clamp meth_prob_sum <= meth_cnt * 255, got {}",
+            ref_v.meth_prob_sum
         );
     }
 }

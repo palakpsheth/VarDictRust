@@ -5329,7 +5329,7 @@ pub fn find_all_sv_paths(
     chromosomes_lengths: &HashMap<String, usize>,
 ) -> Result<(), VardictError> {
     let mut empty_sa = Vec::new();
-    let mut empty_votes = rustc_hash::FxHashSet::default();
+    let mut empty_votes = SaVoteFilterSet::default();
     find_all_sv_paths_with_sa(
         var_data,
         &mut empty_sa,
@@ -5350,10 +5350,10 @@ pub fn find_all_sv_paths(
     clippy::too_many_arguments,
     reason = "threads per-tile SA:Z candidates and deduplication set alongside find_all_sv_paths"
 )]
-pub fn find_all_sv_paths_with_sa(
+pub(crate) fn find_all_sv_paths_with_sa(
     var_data: &mut crate::variations::VariationData,
-    sa_candidates: &mut Vec<SaSvCandidate>,
-    sa_seen_votes: &mut SaVoteFilterSet,
+    sa_candidates: &mut [SaSvCandidate],
+    _sa_seen_votes: &mut SaVoteFilterSet,
     bam_paths: &[String],
     reference: &mut Reference,
     chr: &str,
@@ -5461,24 +5461,57 @@ pub fn find_all_sv_paths_with_sa(
     )?;
 
     if config.is_long_read_preset() {
-        plant_sa_split_candidates(
-            var_data,
-            sa_candidates,
-            sa_seen_votes,
-            bam_paths,
-            reference,
-            chr,
-            chr_len,
-            config,
-        )?;
+        plant_sa_split_candidates(var_data, sa_candidates, reference, chr, chr_len, config)?;
     }
 
     Ok(())
 }
 
 /// Per-tile membership filter `(qname_hash, svtype_code, bp_bucket)` (`<= 4,096` entries;
-/// strictly membership-only, never iterated into output per `AGENTS.md §8`).
-pub type SaVoteFilterSet = rustc_hash::FxHashSet<(u64, u8, i32)>;
+/// strictly membership-only newtype hiding `FxHashSet` so iteration cannot reach output per `AGENTS.md §8`).
+#[derive(Default, Clone)]
+pub struct SaVoteFilterSet(rustc_hash::FxHashSet<(u64, u8, i32)>);
+
+impl std::fmt::Debug for SaVoteFilterSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaVoteFilterSet")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+impl SaVoteFilterSet {
+    /// Construct an empty per-tile `SA:Z` `QNAME` vote membership filter.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn contains(&self, key: &(u64, u8, i32)) -> bool {
+        self.0.contains(key)
+    }
+
+    /// Number of deduplicated `(qname_hash, svtype_code, bp_bucket)` entries retained (`<= 4,096`).
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` when no `SA:Z` vote keys have been recorded.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: (u64, u8, i32)) -> bool {
+        self.0.insert(key)
+    }
+}
 
 /// Maximum entries retained in [`SaVoteFilterSet`] and per-candidate `QNAME` deduplication lists.
 const MAX_SA_VOTE_FILTER_ENTRIES: usize = 4_096;
@@ -5496,11 +5529,11 @@ const MAX_SA_JUNCTION_DQ_BP: i64 = 64;
 const MIN_SA_SV_LEN_BP: i64 = 50;
 
 /// Breakpoint clustering tolerance (`50 bp`, `M-DOCUMENTED-MAGIC`) across split long reads.
-const SA_CLUSTER_TOL_BP: i32 = 50;
+pub(crate) const SA_CLUSTER_TOL_BP: i32 = 50;
 
 /// Left-seam lookback window (`64 bp`, `M-DOCUMENTED-MAGIC`) on split sub-tiles so reads whose
 /// upstream segment ends at `bp_lo - 1 == tile.start - 1` are observed by the `bp_lo`-owning tile.
-const SA_SPLIT_TILE_LEFT_LOOKBACK_BP: u32 = 64;
+pub(crate) const SA_SPLIT_TILE_LEFT_LOOKBACK_BP: u32 = 64;
 
 /// Intra-contig `SA:Z` symbolic structural variant category (`Task 2.2`).
 #[repr(u8)]
@@ -5619,15 +5652,24 @@ impl SaSvCandidate {
 }
 
 /// Normal-sample `SA:Z` split-read veto descriptor (`Guard 6`: `N_sa_vd >= 2 || N_sa_af >= 0.02 -> Germline`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NormalSaVeto {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NormalSaVeto {
     pub svtype: SaSvType,
     pub vcf_pos: i32,
     pub vcf_end: i32,
+    pub svlen: i32,
     pub n_vd: i32,
     pub n_fwd: i32,
     pub n_rev: i32,
     pub n_dp: i32,
+    pub n_hicnt: i32,
+    pub n_locnt: i32,
+    pub n_pmean: f64,
+    pub n_qmean: f64,
+    pub n_mqmean: f64,
+    pub n_nm: f64,
+    pub n_pstd: bool,
+    pub n_qstd: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5938,14 +5980,14 @@ pub fn collect_sa_split_candidates(
         return;
     };
 
-    let mut segments: Vec<SaSegment> = Vec::with_capacity(4);
-    segments.push(self_seg);
+    let mut seg_buf = [self_seg; MAX_SA_SEGMENTS_PER_READ];
+    let mut seg_len = 1usize;
 
     for raw_entry in sa_str.split(';') {
         if raw_entry.is_empty() {
             continue;
         }
-        if segments.len() >= MAX_SA_SEGMENTS_PER_READ {
+        if seg_len >= MAX_SA_SEGMENTS_PER_READ {
             break;
         }
         let mut fields = raw_entry.splitn(6, ',');
@@ -5975,35 +6017,70 @@ pub fn collect_sa_split_candidates(
             continue;
         };
         if let Some(seg_b) = segment_from_sa_cigar_str(pos_b, is_rev_b, mq_b, cig_s) {
-            segments.push(seg_b);
+            if let Some(dst) = seg_buf.get_mut(seg_len) {
+                *dst = seg_b;
+                seg_len += 1;
+            }
         }
     }
 
-    if segments.len() < 2 {
+    if seg_len < 2 {
         return;
     }
-    segments.sort_unstable_by_key(|s| (s.q_start, s.q_end, s.r_start, s.r_end, !s.is_self));
-    segments.dedup_by(|a, b| {
-        let same = a.q_start == b.q_start
-            && a.q_end == b.q_end
-            && a.r_start == b.r_start
-            && a.r_end == b.r_end
-            && a.is_rev == b.is_rev;
+    let Some(active_segs) = seg_buf.get_mut(..seg_len) else {
+        return;
+    };
+    active_segs.sort_unstable_by_key(|s| (s.q_start, s.q_end, s.r_start, s.r_end, !s.is_self));
+    let mut write_idx = 0usize;
+    for read_idx in 1..active_segs.len() {
+        let Some(&cur) = active_segs.get(read_idx) else {
+            continue;
+        };
+        let same = active_segs.get(write_idx).is_some_and(|prev| {
+            prev.q_start == cur.q_start
+                && prev.q_end == cur.q_end
+                && prev.r_start == cur.r_start
+                && prev.r_end == cur.r_end
+                && prev.is_rev == cur.is_rev
+        });
         if same {
-            let merged_self = a.is_self || b.is_self;
-            a.is_self = merged_self;
-            b.is_self = merged_self;
+            if let Some(prev) = active_segs.get_mut(write_idx) {
+                prev.is_self |= cur.is_self;
+            }
+        } else {
+            write_idx += 1;
+            if let Some(dst) = active_segs.get_mut(write_idx) {
+                *dst = cur;
+            }
         }
-        same
-    });
-    if segments.len() < 2 {
+    }
+    let dedup_len = write_idx + 1;
+    if dedup_len < 2 {
         return;
     }
+    let Some(segments) = active_segs.get(..dedup_len) else {
+        return;
+    };
 
     let qname_hash = fxhash_qname(&record.name);
     let read_qmean = mean_record_phred(&record.quality_scores);
     let nm_clean = adjusted_nm.max(0);
     let enters_pileup = !config.skip_secondary_and_supplementary() || (record.flags & 0x800) == 0;
+    let rec_hp = if config.is_long_read_preset() {
+        record.hp.unwrap_or(0)
+    } else {
+        0
+    };
+    let sa_tags = if config.is_long_read_preset() {
+        crate::variations::util::ReadLocusTags {
+            hp: rec_hp,
+            ps: record.ps.unwrap_or(0),
+            meth_sum: 0,
+            meth_cnt: 0,
+        }
+    } else {
+        crate::variations::util::ReadLocusTags::NONE
+    };
 
     for pair in segments.windows(2) {
         let (Some(&s1), Some(&s2)) = (pair.first(), pair.get(1)) else {
@@ -6026,12 +6103,6 @@ pub fn collect_sa_split_candidates(
                     || (i64::from(c.svlen) - i64::from(svlen)).abs()
                         <= i64::from(SA_CLUSTER_TOL_BP.max(c.svlen / 5)))
         });
-
-        let rec_hp = if config.is_long_read_preset() {
-            record.hp.unwrap_or(0)
-        } else {
-            0
-        };
 
         if let Some(c_idx) = existing_idx {
             if let Some(cand) = candidates.get_mut(c_idx) {
@@ -6071,21 +6142,6 @@ pub fn collect_sa_split_candidates(
                         cand.qname_hashes.insert(ins_pos, qname_hash);
                     }
                 }
-                let rec_hp = if config.is_long_read_preset() {
-                    record.hp.unwrap_or(0)
-                } else {
-                    0
-                };
-                let sa_tags = if config.is_long_read_preset() {
-                    crate::variations::util::ReadLocusTags {
-                        hp: rec_hp,
-                        ps: record.ps.unwrap_or(0),
-                        meth_sum: 0,
-                        meth_cnt: 0,
-                    }
-                } else {
-                    crate::variations::util::ReadLocusTags::NONE
-                };
                 cand.record_bp_vote(bp_lo, bp_hi, svlen);
                 if enters_pileup {
                     cand.note_self_record_covering_bp_lo(
@@ -6110,21 +6166,6 @@ pub fn collect_sa_split_candidates(
                 cand.variation.tile_planted = true;
             }
         } else if candidates.len() < MAX_SA_VOTE_FILTER_ENTRIES {
-            let rec_hp = if config.is_long_read_preset() {
-                record.hp.unwrap_or(0)
-            } else {
-                0
-            };
-            let sa_tags = if config.is_long_read_preset() {
-                crate::variations::util::ReadLocusTags {
-                    hp: rec_hp,
-                    ps: record.ps.unwrap_or(0),
-                    meth_sum: 0,
-                    meth_cnt: 0,
-                }
-            } else {
-                crate::variations::util::ReadLocusTags::NONE
-            };
             let mut var = Variation::new();
             var.reset_counts_compat(config.compat.reconcile_strand_and_hq_sums);
             crate::variations::util::add_cnt(
@@ -6239,14 +6280,10 @@ fn find_existing_inline_del(
                 continue;
             }
             if let Some(rest) = desc.strip_prefix('-') {
-                let d_digits: String = rest
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit())
-                    .map(|b| b as char)
-                    .collect();
-                if !d_digits.is_empty() {
-                    if let Ok(d_len) = d_digits.parse::<i32>() {
-                        if (d_len - svlen).abs() <= SA_CLUSTER_TOL_BP
+                let n_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                if n_digits > 0 {
+                    if let Some(Ok(d_len)) = rest.get(..n_digits).map(str::parse::<i32>) {
+                        if d_len.abs_diff(svlen) <= SA_CLUSTER_TOL_BP as u32
                             && best.as_ref().is_none_or(|(_, _, (bc, _))| var.cnt > *bc)
                         {
                             best = Some((
@@ -6263,69 +6300,14 @@ fn find_existing_inline_del(
     best
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "plants SA:Z candidates with split-tile left-seam lookback and overhang FASTA loading"
-)]
 fn plant_sa_split_candidates(
     var_data: &mut crate::variations::VariationData,
-    sa_candidates: &mut Vec<SaSvCandidate>,
-    sa_seen_votes: &mut SaVoteFilterSet,
-    bam_paths: &[String],
+    sa_candidates: &mut [SaSvCandidate],
     reference: &mut Reference,
     chr: &str,
     chr_len: u32,
     config: &Config,
 ) -> Result<(), VardictError> {
-    // On split sub-tiles (`ts > os`), scan `[ts - 64 .. ts)` across `bam_paths` so any split read
-    // whose upstream segment ended at `bp_lo - 1 == ts - 1` is captured by the `bp_lo`-owning tile.
-    if let (Some((ts, _te)), Some(os), Some(_oe)) = (
-        var_data.owning_range,
-        var_data.split_parent_start,
-        var_data.split_parent_end,
-    ) {
-        if ts.0 > os.0 {
-            let look_lo_1 = Pos1(
-                ts.0.saturating_sub(SA_SPLIT_TILE_LEFT_LOOKBACK_BP)
-                    .max(os.0),
-            );
-            let look_q_start = look_lo_1.to_zero_based();
-            let look_q_end = ts.to_zero_based();
-            if look_q_start.0 < look_q_end.0 {
-                let mut preproc = crate::bam::RecordPreprocessor::new();
-                let mut rec = crate::bam::SamRecord::new();
-                for path_str in bam_paths {
-                    let mut feed = crate::bam::query_region_iter(
-                        std::path::Path::new(path_str),
-                        chr,
-                        look_q_start,
-                        look_q_end,
-                        config,
-                    )?;
-                    while feed.next_into(&mut rec)? {
-                        if !preproc.preprocess_record(&rec, config) {
-                            continue;
-                        }
-                        if rec.sa.is_none() {
-                            continue;
-                        }
-                        let orient = crate::cigar::parse::classify_read_orientation(&rec, config);
-                        let adj_nm = rec.nm.unwrap_or(0).max(0);
-                        collect_sa_split_candidates(
-                            &rec,
-                            chr,
-                            orient,
-                            adj_nm,
-                            sa_seen_votes,
-                            sa_candidates,
-                            config,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     if sa_candidates.is_empty() {
         return Ok(());
     }
@@ -6614,10 +6596,12 @@ fn plant_sa_split_candidates(
 
 /// Build Guard (6) normal `SA:Z` somatic vetoes (`N_sa_vd >= 2 || N_sa_af >= 0.02 -> Germline`)
 /// from `BAM2` (normal) `SaSvCandidate`s before `var_data2` is dropped.
-pub fn build_normal_sa_vetoes(
+pub(crate) fn build_normal_sa_vetoes(
     normal_candidates: &[SaSvCandidate],
     var_data2: &crate::variations::VariationData,
+    config: &Config,
 ) -> Vec<NormalSaVeto> {
+    let minr = i32::try_from(config.min_reads).unwrap_or(i32::MAX);
     let mut vetoes = Vec::new();
     for cand in normal_candidates {
         let n_vd = cand.variation.cnt;
@@ -6639,7 +6623,7 @@ pub fn build_normal_sa_vetoes(
             SaSvType::Del => {
                 raw_cov_lo
                     .max(raw_cov_prev)
-                    .saturating_add(if n_vd < 2 { n_vd } else { 0 })
+                    .saturating_add(if n_vd < minr { n_vd } else { 0 })
             }
             SaSvType::Inv | SaSvType::Dup | SaSvType::Ins => {
                 (raw_cov_lo.saturating_sub(self_tot).saturating_add(n_vd)).max(raw_cov_prev)
@@ -6654,14 +6638,24 @@ pub fn build_normal_sa_vetoes(
                 }
                 SaSvType::Ins => (cand.bp_lo, cand.bp_lo),
             };
+            let vd_f = f64::from(n_vd.max(1));
             vetoes.push(NormalSaVeto {
                 svtype: cand.svtype,
                 vcf_pos,
                 vcf_end,
+                svlen: cand.svlen,
                 n_vd,
                 n_fwd: cand.variation.fwd,
                 n_rev: cand.variation.rev,
                 n_dp,
+                n_hicnt: cand.variation.hicnt.clamp(0, n_vd),
+                n_locnt: cand.variation.locnt.max(0),
+                n_pmean: (cand.variation.pmean / vd_f).max(0.0),
+                n_qmean: (cand.variation.qmean / vd_f).max(0.0),
+                n_mqmean: (cand.variation.mqmean / vd_f).max(0.0),
+                n_nm: (cand.variation.nm / vd_f).max(0.0),
+                n_pstd: cand.variation.pstd || n_vd >= 2,
+                n_qstd: cand.variation.qstd || n_vd >= 2,
             });
         }
     }
@@ -6670,14 +6664,16 @@ pub fn build_normal_sa_vetoes(
 
 /// Apply Guard (6) normal `SA:Z` somatic vetoes (`StrongSomatic`/`LikelySomatic` $\to$ `Germline`)
 /// on matching symbolic SV calls (`<DEL>`, `<DUP>`, `<INV>`, `<INS>`).
-pub fn apply_normal_sa_somatic_vetoes(
+pub(crate) fn apply_normal_sa_somatic_vetoes(
     somatic_variants: &mut [crate::postprocess::somatic::SomaticVariant],
     vetoes: &[NormalSaVeto],
-    exact_tie: bool,
+    config: &Config,
 ) {
     if vetoes.is_empty() {
         return;
     }
+    let exact_tie = config.compat.exact_binary_half_even;
+    let min_reads_bias = i32::try_from(config.min_reads_bias).unwrap_or(i32::MAX);
     for sv in somatic_variants.iter_mut() {
         if sv.status != "StrongSomatic" && sv.status != "LikelySomatic" {
             continue;
@@ -6685,12 +6681,24 @@ pub fn apply_normal_sa_somatic_vetoes(
         let Some(t_svtype) = SaSvType::from_vcf_alt(&sv.variant1.var_allele) else {
             continue;
         };
+        let t_ins_svlen = if t_svtype == SaSvType::Ins {
+            crate::variations::Variant::parse_symbolic_ins_svlen(
+                sv.variant1.genotype.as_deref(),
+                &sv.variant1.description,
+            )
+        } else {
+            None
+        };
         let Some(veto) = vetoes.iter().find(|v| {
             v.svtype == t_svtype
                 && (i64::from(sv.variant1.start_pos) - i64::from(v.vcf_pos)).abs()
                     <= i64::from(SA_CLUSTER_TOL_BP)
                 && (i64::from(sv.variant1.end_pos) - i64::from(v.vcf_end)).abs()
                     <= i64::from(SA_CLUSTER_TOL_BP)
+                && (t_svtype != SaSvType::Ins
+                    || t_ins_svlen.is_none_or(|t_len| {
+                        t_len.abs_diff(v.svlen) <= SA_CLUSTER_TOL_BP.max(v.svlen / 5) as u32
+                    }))
         }) else {
             continue;
         };
@@ -6699,10 +6707,10 @@ pub fn apply_normal_sa_somatic_vetoes(
             .variant2
             .get_or_insert_with(crate::variations::Variant::new);
         if v2.pos_coverage < veto.n_vd {
+            let rd2 = v2.ref_fwd_cov.max(0).saturating_add(v2.ref_rev_cov.max(0));
             v2.pos_coverage = veto.n_vd;
             v2.fwd = veto.n_fwd;
             v2.rev = veto.n_rev;
-            let rd2 = v2.ref_fwd_cov.max(0).saturating_add(v2.ref_rev_cov.max(0));
             v2.total_pos_cov = v2
                 .total_pos_cov
                 .max(veto.n_dp)
@@ -6712,6 +6720,39 @@ pub fn apply_normal_sa_somatic_vetoes(
                 4,
                 exact_tie,
             );
+            v2.mean_position = crate::types::round_half_even_compat(veto.n_pmean, 1, exact_tie);
+            v2.mean_quality = crate::types::round_half_even_compat(veto.n_qmean, 1, exact_tie);
+            v2.mean_mapping_quality =
+                crate::types::round_half_even_compat(veto.n_mqmean, 1, exact_tie);
+            v2.nm = crate::types::round_half_even_compat(veto.n_nm, 1, exact_tie);
+            v2.pstd = veto.n_pstd;
+            v2.qstd = veto.n_qstd;
+            v2.hicnt = veto.n_hicnt;
+            v2.hicov = v2.hicov.max(rd2.saturating_add(veto.n_hicnt));
+            v2.hi_freq = crate::types::round_half_even_compat(
+                f64::from(v2.hicnt) / f64::from(v2.hicov.max(1)),
+                4,
+                exact_tie,
+            );
+            v2.hq_lq_ratio = crate::types::round_half_even_compat(
+                if veto.n_locnt == 0 {
+                    f64::from(veto.n_hicnt.saturating_mul(2))
+                } else {
+                    f64::from(veto.n_hicnt) / f64::from(veto.n_locnt)
+                },
+                3,
+                exact_tie,
+            );
+            let ref_sb = crate::variations::util::strand_bias(
+                v2.ref_fwd_cov.max(0),
+                v2.ref_rev_cov.max(0),
+                0.05,
+                min_reads_bias,
+            );
+            let var_sb =
+                crate::variations::util::strand_bias(veto.n_fwd, veto.n_rev, 0.05, min_reads_bias);
+            v2.bias.clear();
+            let _ = std::fmt::Write::write_fmt(&mut v2.bias, format_args!("{ref_sb};{var_sb}"));
         }
     }
 }
@@ -13419,5 +13460,119 @@ mod tests {
         assert_eq!(ref_var.cnt, 2);
         assert!((ref_var.p_m2 - want_ref.p_m2).abs() < 1e-10);
         assert!((ref_var.q_m2 - want_ref.q_m2).abs() < 1e-10);
+    }
+
+    /// Real-data provenance: Wave C Guard (6) `build_normal_sa_vetoes` & `apply_normal_sa_somatic_vetoes`
+    /// `<INS>` `svlen` discrimination (`SVLEN=90` normal `<INS>` must not cross-veto `SVLEN=360` tumor `<INS>`),
+    /// `n_vd < min_reads` (`min_reads=4` on `--preset ont` with `n_vd=3`) `n_dp` accounting, and `v2`
+    /// `QUAL`/`PMEAN`/`MQ`/`HIAF`/`BIAS` population.
+    #[test]
+    fn wavec_normal_sa_veto_ins_svlen_discrimination_and_min_reads_dp() {
+        let mut cfg = crate::config::Config::from_preset(crate::config::WorkflowPreset::Ont);
+        assert_eq!(cfg.min_reads, 4);
+        cfg.bam = "t.bam|n.bam".to_string();
+
+        // 1. `SaSvType::Del` with `n_vd = 3 < min_reads = 4` (unplanted in `var_data2.ref_coverage` = 17)
+        //    must compute `n_dp = 17 + 3 = 20` (not `17`, because `3 < min_reads = 4` was never planted)!
+        let mut vd2 = crate::variations::VariationData::new();
+        vd2.ref_coverage.insert(5_000, 17);
+        let mut del_var = Variation::new();
+        del_var.add_cnt(false, 80, 34.0, 60, 1.0, 15.0);
+        del_var.add_cnt(true, 90, 36.0, 60, 1.0, 15.0);
+        del_var.add_cnt(false, 85, 35.0, 60, 1.0, 15.0);
+        let del_cand = SaSvCandidate {
+            svtype: SaSvType::Del,
+            bp_lo: 5_000,
+            bp_hi: 5_600,
+            svlen: 600,
+            variation: del_var,
+            qname_hashes: vec![1, 2, 3],
+            bp_votes: vec![((5_000, 5_600, 600), 3)],
+            bp_lo_self_records: Vec::new(),
+        };
+        let mut ins90_var = Variation::new();
+        ins90_var.add_cnt(false, 70, 32.0, 60, 0.0, 15.0);
+        ins90_var.add_cnt(true, 75, 34.0, 60, 0.0, 15.0);
+        let ins90_cand = SaSvCandidate {
+            svtype: SaSvType::Ins,
+            bp_lo: 8_000,
+            bp_hi: 8_000,
+            svlen: 90,
+            variation: ins90_var,
+            qname_hashes: vec![10, 11],
+            bp_votes: vec![((8_000, 8_000, 90), 2)],
+            bp_lo_self_records: Vec::new(),
+        };
+        vd2.ref_coverage.insert(8_000, 18);
+
+        let vetoes = build_normal_sa_vetoes(&[del_cand, ins90_cand], &vd2, &cfg);
+        assert_eq!(vetoes.len(), 2);
+        assert_eq!(
+            vetoes[0].n_dp, 20,
+            "unplanted Del with n_vd=3 < min_reads=4 must add n_vd to raw_cov_lo (17 + 3 = 20)"
+        );
+
+        // 2. Unrelated tumor `<INS360>` at `8_010` (`|360 - 90| = 270 > 72`) must stay `StrongSomatic`,
+        //    whereas matching tumor `<INS95>` at `8_010` IS vetoed to `Germline` AND populates `v2` stats!
+        let mk_som_ins = |svlen: i32| {
+            let mut v1 = crate::variations::Variant::new();
+            v1.start_pos = 8_010;
+            v1.end_pos = 8_010;
+            v1.ref_allele = "A".to_string();
+            v1.var_allele = "<INS>".to_string();
+            v1.genotype = Some(format!("A/<INS{svlen}>"));
+            v1.description = format!("+<ins{svlen}>");
+            v1.var_type = "Insertion".to_string();
+            v1.pos_coverage = 8;
+            v1.fwd = 4;
+            v1.rev = 4;
+            v1.hicnt = 8;
+            v1.total_pos_cov = 20;
+            v1.hicov = 20;
+            v1.frequency = 0.40;
+            v1.hi_freq = 0.40;
+            v1.mean_quality = 35.0;
+            v1.mean_mapping_quality = 60.0;
+            v1.mean_position = 100.0;
+            let mut v2 = crate::variations::Variant::new();
+            v2.start_pos = 8_010;
+            v2.end_pos = 8_010;
+            v2.ref_allele = "A".to_string();
+            v2.var_allele = "A".to_string();
+            v2.ref_fwd_cov = 9;
+            v2.ref_rev_cov = 9;
+            v2.total_pos_cov = 18;
+            v2.hicov = 18;
+            crate::postprocess::somatic::SomaticVariant {
+                variant1: v1,
+                variant2: Some(v2),
+                status: "StrongSomatic".to_string(),
+                sv1: format!("{}-{}-1", 8_010, 8_010),
+                sv2: String::new(),
+                end_is_variant2: false,
+                tumor_amplicon: None,
+                normal_amplicon: None,
+                v2_ref_variant: None,
+            }
+        };
+        let mut som_list = vec![mk_som_ins(360), mk_som_ins(95)];
+        apply_normal_sa_somatic_vetoes(&mut som_list, &vetoes, &cfg);
+        assert_eq!(
+            som_list[0].status, "StrongSomatic",
+            "unrelated SVLEN=360 <INS> must NOT be cross-vetoed by normal SVLEN=90 <INS>"
+        );
+        assert_eq!(
+            som_list[1].status, "Germline",
+            "concordant SVLEN=95 <INS> must be vetoed by normal SVLEN=90 <INS>"
+        );
+        let v2_vetoed = som_list[1].variant2.as_ref().unwrap();
+        assert!(
+            v2_vetoed.mean_quality > 30.0
+                && v2_vetoed.mean_mapping_quality >= 60.0
+                && v2_vetoed.mean_position > 0.0
+                && v2_vetoed.hicnt == 2
+                && v2_vetoed.bias == "2;2",
+            "vetoed v2 must populate mean_quality/MQ/PMEAN/hicnt/bias, got {v2_vetoed:?}"
+        );
     }
 }

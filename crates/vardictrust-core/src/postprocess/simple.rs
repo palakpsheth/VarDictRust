@@ -472,8 +472,7 @@ fn simple_post_process_core<'a>(
         let mut buckets: BTreeMap<crate::SingleAlleleBucketKey, (i32, Variant)> = BTreeMap::new();
         for (orig_pos, v) in vrefs {
             let v_af = crate::types::round_half_even_compat(v.frequency, 4, exact_tie);
-            let bkey =
-                crate::single_allele_bucket_key(v.start_pos, v.end_pos, &v.var_allele, multi_sv);
+            let bkey = crate::single_allele_bucket_key_for_variant(&v, multi_sv);
             match buckets.entry(bkey) {
                 std::collections::btree_map::Entry::Vacant(e) => {
                     e.insert((orig_pos, v));

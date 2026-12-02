@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (926 total:
-673 core lib + 110 corpus_parity + 64 engine_behavior + 2 amplicon_stream_mem
+Verifies that all version-bearing files, workspace test counts (934 total:
+680 core lib + 110 corpus_parity + 65 engine_behavior + 2 amplicon_stream_mem
 + 3 cram_stack + 38 CLI bin + 36 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
@@ -21,10 +21,10 @@ import sys
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 926,
-    "core_lib": 673,
+    "total_workspace": 934,
+    "core_lib": 680,
     "corpus_parity": 110,
-    "engine_behavior": 64,
+    "engine_behavior": 65,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
     "cli_bin": 38,
@@ -415,8 +415,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "ROADMAP.md",
-        r"`(?:87|89|90|91|92)`-flag CLI surface|`(?:87|89|90|91|92)` total CLI flags|`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|(?:87|89|90|91|92)-flag|6 functional groups",
-        "ROADMAP.md stale 87/89/90/91/92-flag CLI surface or 6 functional groups",
+        r"`(?:87|89|90|91|92|93)`-flag CLI surface|`(?:87|89|90|91|92|93)` total CLI flags|`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|(?:87|89|90|91|92|93)-flag|6 functional groups",
+        "ROADMAP.md stale 87/89/90/91/92/93-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -459,8 +459,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/ecosystem-survey.md",
-        r"(?:87|89|90|91|92)-flag|`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|6 functional groups",
-        "docs/ecosystem-survey.md stale 87/89/90/91/92-flag or 6 functional groups",
+        r"(?:87|89|90|91|92|93)-flag|`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|6 functional groups",
+        "docs/ecosystem-survey.md stale 87/89/90/91/92/93-flag or 6 functional groups",
         errors,
     )
 
@@ -474,8 +474,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        r"(?:87|89|90|91|92)-flag CLI surface|`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|(?:87|89|90|91|92)-flag|6 functional groups",
-        "test-matrix-and-ci-audit.md stale 87/89/90/91/92-flag CLI surface or 6 functional groups",
+        r"(?:87|89|90|91|92|93)-flag CLI surface|`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|(?:87|89|90|91|92|93)-flag|6 functional groups",
+        "test-matrix-and-ci-audit.md stale 87/89/90/91/92/93-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -489,8 +489,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        r"(?:87|89|90|91|92)-flag|`(?:87|89|90|91|92)` CLI flags|(?:89|90|91|92) CLI flags|6 functional groups",
-        "wiki/Home.md stale 87/89/90/91/92-flag or 6 functional groups",
+        r"(?:87|89|90|91|92|93)-flag|`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|6 functional groups",
+        "wiki/Home.md stale 87/89/90/91/92/93-flag or 6 functional groups",
         errors,
     )
 
@@ -1279,7 +1279,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 93-flag / 7-group, 48-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 95-flag / 7-group, 49-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins

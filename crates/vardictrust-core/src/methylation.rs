@@ -56,7 +56,7 @@ fn pop_next_delta<'a>(rem: &mut &'a [u8]) -> Option<usize> {
     let mut idx = 0usize;
     while let Some(&b) = cur.get(idx) {
         if b == b',' {
-            if idx == 0 {
+            if idx == 0 || idx + 1 == cur.len() {
                 return None;
             }
             *rem = cur.get(idx + 1..).unwrap_or(&[]);
@@ -242,16 +242,28 @@ impl<'a> ParsedModSeries<'a> {
             out.len += 1;
             match kind {
                 TargetBaseKind::SeqCytosine => {
-                    out.has_c_series = true;
-                    out.has_c_dot |= is_dot;
+                    if !out.has_c_series {
+                        out.has_c_series = true;
+                        out.has_c_dot = is_dot;
+                    } else {
+                        out.has_c_dot &= is_dot;
+                    }
                 }
                 TargetBaseKind::OppGuanine => {
-                    out.has_g_series = true;
-                    out.has_g_dot |= is_dot;
+                    if !out.has_g_series {
+                        out.has_g_series = true;
+                        out.has_g_dot = is_dot;
+                    } else {
+                        out.has_g_dot &= is_dot;
+                    }
                 }
                 TargetBaseKind::WildcardN => {
-                    out.has_n_series = true;
-                    out.has_n_dot |= is_dot;
+                    if !out.has_n_series {
+                        out.has_n_series = true;
+                        out.has_n_dot = is_dot;
+                    } else {
+                        out.has_n_dot &= is_dot;
+                    }
                 }
             }
         }
@@ -585,6 +597,18 @@ pub struct ReadCisCpGIndex {
     complete: bool,
     window_lo: i32,
     window_hi: i32,
+}
+
+impl std::fmt::Debug for ReadCisCpGIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadCisCpGIndex")
+            .field("len", &self.len)
+            .field("complete", &self.complete)
+            .field("window_lo", &self.window_lo)
+            .field("window_hi", &self.window_hi)
+            .field("positions", &self.positions.get(..self.len).unwrap_or(&[]))
+            .finish()
+    }
 }
 
 impl Default for ReadCisCpGIndex {
@@ -1008,6 +1032,40 @@ mod tests {
             idx.query_cis_window(10_020_969, &preceded_a, &asm_ref, "chr20"),
             orig_idx.query_cis_window(10_020_969, &orig_rec, &asm_ref, "chr20"),
             "preceding A+a? series must advance ML offset by exact delta count"
+        );
+    }
+
+    /// Real-data provenance: Wave C malformed trailing-comma `MM:Z` (`C+m?,0,;`) and mixed `?`/`.`
+    /// series (`C+m?,999;C+h.;`) on verbatim `HG002` Revio HiFi read `m84039_231005_222902_s1/76288297/ccs`
+    /// (`hg002_hifi_asm_10020969` in `fixtures/v120/v120_real_loci.tsv.gz`).
+    #[test]
+    fn wavec_trailing_comma_and_mixed_qmark_dot_series_rejected_or_isolated() {
+        let (refs, sams) = load_real_loci();
+        let (asm_s, asm_e, ref asm_seq) = refs["hg002_hifi_asm_10020969"];
+        let asm_ref = make_reference("chr20", asm_s, asm_e, asm_seq);
+        let mut idx = ReadCisCpGIndex::empty();
+
+        // 1. Trailing comma in `MM:Z` delta list (`C+m?,0,;`) is invalid per SAMtags §1.7 -> `(0, 0)`!
+        let mut trailing_comma = parse_sam_line_to_record(&sams["hg002_hifi_asm_10020969"][0]);
+        trailing_comma.mm = Some(b"C+m?,0,;".to_vec());
+        trailing_comma.ml = Some(vec![220u8]);
+        idx.populate_from_record(&trailing_comma, &asm_ref, "chr20", 10_007_648, 10_022_000);
+        assert_eq!(
+            idx.query_cis_window(10_020_969, &trailing_comma, &asm_ref, "chr20"),
+            (0, 0),
+            "trailing-comma MM:Z delta list must be rejected cleanly"
+        );
+
+        // 2. Mixed `C+m?;C+h.;` where `C+m?` has NO call in `[10020769..=10021169]` and `C+h.` lists 0 calls:
+        //    unlisted CpGs have UNKNOWN (`?`) 5mC state, so `C+h.` must NOT fabricate `0` 5mC+5hmC observations!
+        let mut mixed_qm_dot = parse_sam_line_to_record(&sams["hg002_hifi_asm_10020969"][0]);
+        mixed_qm_dot.mm = Some(b"C+m?;C+h.;".to_vec());
+        mixed_qm_dot.ml = Some(Vec::new());
+        idx.populate_from_record(&mixed_qm_dot, &asm_ref, "chr20", 10_020_700, 10_021_200);
+        assert_eq!(
+            idx.query_cis_window(10_020_969, &mixed_qm_dot, &asm_ref, "chr20"),
+            (0, 0),
+            "mixed C+m?;C+h.; must not fabricate implicit 0 methylation when a C+ series is ?-mode"
         );
     }
 }

@@ -812,6 +812,8 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 let mut sum_am_cnt: u64 = 0;
                 let mut sum_rm_sum: u64 = 0;
                 let mut sum_rm_cnt: u64 = 0;
+                let mut merged_ps = crate::variations::PhaseSetCounts::new();
+                let mut sum_hp_reads: u32 = 0;
                 for &(gv, _) in &gvs {
                     if same_amplicon_allele(gv, max_var) {
                         sum_f1 = sum_f1.saturating_add(gv.f1r2.max(0) as u64);
@@ -827,6 +829,14 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                         sum_am_cnt = sum_am_cnt.saturating_add(gv.alt_meth_cnt);
                         sum_rm_sum = sum_rm_sum.saturating_add(gv.ref_meth_sum);
                         sum_rm_cnt = sum_rm_cnt.saturating_add(gv.ref_meth_cnt);
+                        let gv_hp = (gv.alt_hp1.max(0) as u32)
+                            .saturating_add(gv.alt_hp2.max(0) as u32)
+                            .saturating_add(gv.ref_hp1.max(0) as u32)
+                            .saturating_add(gv.ref_hp2.max(0) as u32);
+                        sum_hp_reads = sum_hp_reads.saturating_add(gv_hp);
+                        merged_ps.merge(&crate::variations::PhaseSetCounts::from_dominant_vote(
+                            gv.hps, gv.dom_ps, gv_hp,
+                        ));
                     }
                 }
                 let (af1, af2) = crate::tovars::clamp_orientation_pair_u64(
@@ -846,7 +856,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 out_variant.alt_hp1 = ah1;
                 out_variant.alt_hp2 = ah2;
                 if out_variant.pos_coverage > 0 {
-                    out_variant.alt_meth_sum = sum_am_sum;
+                    out_variant.alt_meth_sum = sum_am_sum.min(sum_am_cnt.saturating_mul(255));
                     out_variant.alt_meth_cnt = sum_am_cnt;
                 } else {
                     out_variant.alt_meth_sum = 0;
@@ -862,8 +872,11 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 let (rh1, rh2) = crate::tovars::clamp_orientation_pair_u64(sum_rhp1, sum_rhp2, rd);
                 out_variant.ref_hp1 = rh1;
                 out_variant.ref_hp2 = rh2;
+                let (hps_m, dom_m) = merged_ps.resolve_dominant(sum_hp_reads);
+                out_variant.hps = hps_m;
+                out_variant.dom_ps = dom_m;
                 if rd > 0 {
-                    out_variant.ref_meth_sum = sum_rm_sum;
+                    out_variant.ref_meth_sum = sum_rm_sum.min(sum_rm_cnt.saturating_mul(255));
                     out_variant.ref_meth_cnt = sum_rm_cnt;
                 } else {
                     out_variant.ref_meth_sum = 0;
@@ -1182,7 +1195,7 @@ fn amplicon_select_vcf_rows_inner(
             crate::types::round_half_even_compat(av.variant.frequency, 4, exact_binary_half_even);
         let bkey = crate::single_allele_bucket_key(
             av.variant.start_pos,
-            av.variant.end_pos,
+            av.variant.symbolic_sv_discriminant(),
             &av.variant.var_allele,
             multi_sv,
         );
@@ -1214,7 +1227,8 @@ fn amplicon_select_vcf_rows_inner(
 fn same_amplicon_allele(a: &Variant, b: &Variant) -> bool {
     a.ref_allele == b.ref_allele
         && a.var_allele == b.var_allele
-        && (!b.var_allele.starts_with('<') || a.end_pos == b.end_pos)
+        && (!b.var_allele.starts_with('<')
+            || a.symbolic_sv_discriminant() == b.symbolic_sv_discriminant())
 }
 
 /// Fill vref_list from good variants, deduplicating by ref_allele + var_allele (and end_pos for symbolic SVs).
@@ -1381,6 +1395,23 @@ pub struct SampleAmpliconConcordance {
 }
 
 impl SampleAmpliconConcordance {
+    /// Resolve [`crate::config::AmpliconConcordance`] for `variant` against `segment`,
+    /// discriminating symbolic `<INS>` entries by `SVLEN` (`Variant::symbolic_sv_discriminant`).
+    pub fn resolve_variant(
+        &self,
+        variant: &Variant,
+        segment: &[Region],
+    ) -> crate::config::AmpliconConcordance {
+        self.resolve_with_sv_disc(
+            variant.start_pos,
+            variant.end_pos,
+            variant.symbolic_sv_discriminant(),
+            &variant.ref_allele,
+            &variant.var_allele,
+            segment,
+        )
+    }
+
     /// Resolve [`crate::config::AmpliconConcordance`] for `(start_pos, end_pos, ref_allele, var_allele)`
     /// against `segment` with zero heap allocations, falling back to `(gdamp: 0, tlamp, ncamp, ampflag)`
     /// when the allele had zero in-insert candidate reads in this sample.
@@ -1392,8 +1423,20 @@ impl SampleAmpliconConcordance {
         var_allele: &str,
         segment: &[Region],
     ) -> crate::config::AmpliconConcordance {
+        self.resolve_with_sv_disc(start_pos, end_pos, end_pos, ref_allele, var_allele, segment)
+    }
+
+    fn resolve_with_sv_disc(
+        &self,
+        start_pos: i32,
+        end_pos: i32,
+        sv_disc: i32,
+        ref_allele: &str,
+        var_allele: &str,
+        segment: &[Region],
+    ) -> crate::config::AmpliconConcordance {
         if var_allele.starts_with('<') {
-            if let Some(entries) = self.sv_allele_concordance.get(&(start_pos, end_pos)) {
+            if let Some(entries) = self.sv_allele_concordance.get(&(start_pos, sv_disc)) {
                 for (r, a, conc) in entries {
                     if r.as_ref() == ref_allele && a.as_ref() == var_allele {
                         return *conc;
@@ -1621,6 +1664,8 @@ struct AggregatedDescCandidate<'a> {
     sum_am_cnt: u64,
     sum_rm_sum: u64,
     sum_rm_cnt: u64,
+    merged_ps: crate::variations::PhaseSetCounts,
+    sum_hp_reads: u32,
 }
 
 fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>>(
@@ -1761,6 +1806,13 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     let tv_am_cnt = tv.alt_meth_cnt;
                     let tv_rm_sum = tv.ref_meth_sum;
                     let tv_rm_cnt = tv.ref_meth_cnt;
+                    let tv_hp = (tv.alt_hp1.max(0) as u32)
+                        .saturating_add(tv.alt_hp2.max(0) as u32)
+                        .saturating_add(tv.ref_hp1.max(0) as u32)
+                        .saturating_add(tv.ref_hp2.max(0) as u32);
+                    let tv_ps = crate::variations::PhaseSetCounts::from_dominant_vote(
+                        tv.hps, tv.dom_ps, tv_hp,
+                    );
                     match best_by_desc.entry(tv.description.as_str()) {
                         indexmap::map::Entry::Vacant(e) => {
                             e.insert(AggregatedDescCandidate {
@@ -1781,6 +1833,8 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                 sum_am_cnt: tv_am_cnt,
                                 sum_rm_sum: tv_rm_sum,
                                 sum_rm_cnt: tv_rm_cnt,
+                                merged_ps: tv_ps,
+                                sum_hp_reads: tv_hp,
                             });
                             if top_sv.is_none() && !vt.sv.is_empty() {
                                 top_sv = Some(vt.sv.as_str());
@@ -1802,10 +1856,13 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                 sum_am_cnt,
                                 sum_rm_sum,
                                 sum_rm_cnt,
+                                merged_ps,
+                                sum_hp_reads,
                             ) = if is_good && !cur.is_good {
                                 (
                                     tv_f1, tv_f2, tv_dup, tv_rf1, tv_rf2, tv_ahp1, tv_ahp2,
                                     tv_rhp1, tv_rhp2, tv_am_sum, tv_am_cnt, tv_rm_sum, tv_rm_cnt,
+                                    tv_ps, tv_hp,
                                 )
                             } else if !is_good && cur.is_good {
                                 (
@@ -1822,8 +1879,12 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                     cur.sum_am_cnt,
                                     cur.sum_rm_sum,
                                     cur.sum_rm_cnt,
+                                    cur.merged_ps,
+                                    cur.sum_hp_reads,
                                 )
                             } else {
+                                let mut mp = cur.merged_ps;
+                                mp.merge(&tv_ps);
                                 (
                                     cur.sum_f1.saturating_add(tv_f1),
                                     cur.sum_f2.saturating_add(tv_f2),
@@ -1838,6 +1899,8 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                     cur.sum_am_cnt.saturating_add(tv_am_cnt),
                                     cur.sum_rm_sum.saturating_add(tv_rm_sum),
                                     cur.sum_rm_cnt.saturating_add(tv_rm_cnt),
+                                    mp,
+                                    cur.sum_hp_reads.saturating_add(tv_hp),
                                 )
                             };
                             let merged_good = cur.is_good || is_good;
@@ -1869,6 +1932,8 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                     sum_am_cnt,
                                     sum_rm_sum,
                                     sum_rm_cnt,
+                                    merged_ps,
+                                    sum_hp_reads,
                                 };
                                 if !vt.sv.is_empty() {
                                     top_sv = Some(vt.sv.as_str());
@@ -1888,6 +1953,8 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                 cur.sum_am_cnt = sum_am_cnt;
                                 cur.sum_rm_sum = sum_rm_sum;
                                 cur.sum_rm_cnt = sum_rm_cnt;
+                                cur.merged_ps = merged_ps;
+                                cur.sum_hp_reads = sum_hp_reads;
                             }
                         }
                     }
@@ -2015,10 +2082,15 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                 ncamp: nocov,
                 ampflag: current_flag,
             };
+            let key_sv_disc = if key_var.as_ref().eq_ignore_ascii_case("<INS>") {
+                rep_var.symbolic_sv_discriminant()
+            } else {
+                key_end
+            };
             upsert_concordance_entry(
                 &mut concordance,
                 key_start,
-                key_end,
+                key_sv_disc,
                 key_ref.as_ref(),
                 key_var.as_ref(),
                 cand_conc,
@@ -2038,7 +2110,7 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     upsert_concordance_entry(
                         &mut concordance,
                         la_tmp.start_pos,
-                        la_tmp.end_pos,
+                        la_tmp.symbolic_sv_discriminant(),
                         &la_tmp.ref_allele,
                         &la_tmp.var_allele,
                         cand_conc,
@@ -2188,8 +2260,12 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                         crate::tovars::clamp_orientation_pair_u64(cand.sum_rhp1, cand.sum_rhp2, rd);
                     out_v.ref_hp1 = rh1;
                     out_v.ref_hp2 = rh2;
+                    let (hps_m, dom_m) = cand.merged_ps.resolve_dominant(cand.sum_hp_reads);
+                    out_v.hps = hps_m;
+                    out_v.dom_ps = dom_m;
                     if rd > 0 {
-                        out_v.ref_meth_sum = cand.sum_rm_sum;
+                        out_v.ref_meth_sum =
+                            cand.sum_rm_sum.min(cand.sum_rm_cnt.saturating_mul(255));
                         out_v.ref_meth_cnt = cand.sum_rm_cnt;
                     } else {
                         out_v.ref_meth_sum = 0;
@@ -5125,7 +5201,7 @@ mod tests {
                 insert_end: Pos1(ins_e),
             }),
         };
-        let seg = vec![
+        let seg = [
             mk_amp_reg(7_673_950, 7_674_180, 7_673_970, 7_674_160),
             mk_amp_reg(7_674_020, 7_674_250, 7_674_040, 7_674_230),
         ];
@@ -5193,6 +5269,77 @@ mod tests {
         assert_eq!(
             agg_v.duplex_cnt, 3,
             "paired amplicon aggregation must sum duplex_cnt (2 + 3) and clamp <= pos_coverage (3)"
+        );
+    }
+
+    /// Real-data provenance: Wave C overlapping-amplicon `hps`/`dom_ps` consensus merge across
+    /// `TP53` (`chr17:7674109`) amplicons and distinct-`SVLEN` `<INS>` concordance discrimination.
+    #[test]
+    fn wavec_overlapping_amplicon_merge_aggregates_dom_ps_and_ins_svlen_key() {
+        let mut cfg = make_test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        cfg.preset = Some(crate::config::WorkflowPreset::Hifi);
+        let mk_amp_reg = |s: u32, e: u32, ins_s: u32, ins_e: u32| Region {
+            chr: "chr17".to_string(),
+            start: Pos1(s),
+            end: Pos1(e),
+            gene: "TP53".to_string(),
+            amplicon: Some(AmpliconInfo {
+                insert_start: Pos1(ins_s),
+                insert_end: Pos1(ins_e),
+            }),
+        };
+        let seg = [
+            mk_amp_reg(7_673_950, 7_674_180, 7_673_970, 7_674_160),
+            mk_amp_reg(7_674_020, 7_674_250, 7_674_040, 7_674_230),
+        ];
+        let mk_phased = |vd: i32, ps_id: u32, dom: f64| {
+            let mut v = Variant::new();
+            v.start_pos = 7_674_109;
+            v.end_pos = 7_674_109;
+            v.ref_allele = "C".to_string();
+            v.var_allele = "T".to_string();
+            v.description = "T".to_string();
+            v.genotype = Some("C/T".to_string());
+            v.var_type = "SNV".to_string();
+            v.hq_lq_ratio = 20.0;
+            v.pos_coverage = vd;
+            v.fwd = vd;
+            v.hicnt = vd;
+            v.total_pos_cov = 20;
+            v.hicov = 20;
+            v.ref_fwd_cov = 20 - vd;
+            v.frequency = f64::from(vd) / 20.0;
+            v.hi_freq = v.frequency;
+            v.mean_position = 30.0;
+            v.mean_quality = 38.0;
+            v.mean_mapping_quality = 60.0;
+            v.pstd = true;
+            v.qstd = true;
+            v.alt_hp1 = vd;
+            v.ref_hp2 = 20 - vd;
+            v.hps = ps_id;
+            v.dom_ps = dom;
+            v
+        };
+        // Amplicon 0 (`max_var`, `vd=6`) has `PS=100` (`dom_ps=1.0`), Amplicon 1 (`vd=5`) has `PS=200` (`dom_ps=1.0`):
+        // across merged reads (`20 + 20 = 40`), neither phase set reaches `0.85` (`~0.50` each)!
+        let mut m0 = crate::javamap::JavaHashMap::new();
+        let mut vars0 = Vars::new();
+        vars0.variants.push(mk_phased(6, 100, 1.0));
+        m0.insert(7_674_109, vars0);
+        let mut m1 = crate::javamap::JavaHashMap::new();
+        let mut vars1 = Vars::new();
+        vars1.variants.push(mk_phased(5, 200, 1.0));
+        m1.insert(7_674_109, vars1);
+        let mut amp_on_pos = BTreeMap::new();
+        amp_on_pos.insert(7_674_109, vec![(0, seg[0].clone()), (1, seg[1].clone())]);
+        let splice = rustc_hash::FxHashSet::default();
+        let out = amplicon_post_process(&cfg, &seg[0], &[m0, m1], &amp_on_pos, &splice).unwrap();
+        assert!(
+            out[0].variant.dom_ps < 0.85,
+            "conflicting PS=100 vs PS=200 across overlapping amplicons must reduce dom_ps < 0.85, got {}",
+            out[0].variant.dom_ps
         );
     }
 }

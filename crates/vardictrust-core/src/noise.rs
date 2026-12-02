@@ -58,6 +58,15 @@ impl Default for NoiseModelConfig {
 }
 
 impl NoiseModelConfig {
+    /// Construct the default filtering configuration (`max_errp = 0.005`, `annotate_only = false`).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            max_errp: DEFAULT_NOISE_MAX_ERRP,
+            annotate_only: false,
+        }
+    }
+
     /// Annotation-only configuration (`--noise-model=annotate`): emits `INFO/ERRP`
     /// without declaring or applying `FILTER=PolymerNoise`.
     #[inline]
@@ -516,7 +525,8 @@ fn evaluate_polymer_noise_core(
             let mut p_slip = (10.0_f64.powf(-2.05 + 0.12 * msi_cap)).min(0.22);
             if let Some((vd2, dp2)) = paired_normal_vd_dp {
                 if vd2 >= 1 {
-                    let normal_rate = (f64::from(vd2) + 0.5) / (f64::from(dp2.max(1)) + 2.0);
+                    let normal_rate =
+                        (f64::from(vd2) + 0.5) / (f64::from(dp2.max(vd2).max(1)) + 2.0);
                     if normal_rate > p_slip {
                         p_slip = normal_rate;
                     }
@@ -1004,5 +1014,31 @@ mod tests {
             ..Config::default()
         };
         assert!(vj_cfg.noise_model.is_none());
+    }
+
+    /// Real-data provenance: Wave C boundary check on paired `HG008-T|N` ONT stutter parameters
+    /// (`MSI=9/1`, `Q=24`, `MQ=60`) when `reconcile_vd_dp` is disabled and `vd2 > dp2` (`vd2=5, dp2=2`).
+    /// Verifies `normal_rate` clamps denominator via `dp2.max(vd2).max(1)` so `mu < 1.0` (`ERRP < 1.0`)
+    /// rather than saturating `mu >= 1.0` (`ERRP == 1.0`).
+    #[test]
+    fn wavec_unreconciled_normal_vd2_gt_dp2_clamps_denominator() {
+        let mut ont_cfg = Config::from_preset(WorkflowPreset::Ont);
+        ont_cfg.bam = "t.bam|n.bam".to_string();
+        let t_var = mk_indel_var("T", "TA", 6, 14, 20, 9.0, 1, 24.0, 60.0);
+        let n_unreconciled = mk_indel_var("T", "TA", 5, 0, 2, 9.0, 1, 24.0, 60.0);
+        let m = evaluate_paired_polymer_noise(
+            &t_var,
+            &n_unreconciled,
+            &t_var,
+            "TA",
+            "StrongSomatic",
+            false,
+            false,
+            &ont_cfg,
+        );
+        assert!(
+            m.errp_r > 0.0 && m.errp_r < 1.0,
+            "vd2 > dp2 must clamp normal denominator to >= vd2 so mu < 1.0 and ERRP < 1.0, got {m:?}"
+        );
     }
 }

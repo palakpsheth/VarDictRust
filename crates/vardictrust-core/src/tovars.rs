@@ -1894,10 +1894,12 @@ impl<'a> ToVarsBuilder<'a> {
                                     next_var.hp1 = next_var.hp1.saturating_sub(cnt.hp1);
                                     next_var.hp2 = next_var.hp2.saturating_sub(cnt.hp2);
                                     next_var.ps.sub(&cnt.ps);
-                                    next_var.meth_prob_sum =
-                                        next_var.meth_prob_sum.saturating_sub(cnt.meth_prob_sum);
                                     next_var.meth_cnt =
                                         next_var.meth_cnt.saturating_sub(cnt.meth_cnt);
+                                    next_var.meth_prob_sum = next_var
+                                        .meth_prob_sum
+                                        .saturating_sub(cnt.meth_prob_sum)
+                                        .min(next_var.meth_cnt.saturating_mul(255));
                                 }
                             }
                         }

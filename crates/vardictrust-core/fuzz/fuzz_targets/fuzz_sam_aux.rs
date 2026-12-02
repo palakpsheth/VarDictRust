@@ -18,39 +18,55 @@ use vardictrust_core::types::Pos1;
 /// Maximum accepted libFuzzer input payload (`8 KiB`) to bound per-iteration runtime.
 const MAX_FUZZ_INPUT_BYTES: usize = 8192;
 
-/// Cached verbatim GRCh38 CpG-island & HiFi ASM reference bytes loaded once from
-/// `fixtures/v120/v120_real_loci.tsv.gz` (`hg008_ont_meth_dmr` + `hg002_hifi_asm_10020969`,
-/// `AGENTS.md §0c`).
-static CACHED_REAL_CPG_REF: OnceLock<Vec<u8>> = OnceLock::new();
+/// Cached verbatim GRCh38 CpG-island & HiFi ASM reference bytes + real `srr13224675_pten` QUAL
+/// loaded once from `fixtures/v120/v120_real_loci.tsv.gz` (`AGENTS.md §0c`).
+static CACHED_REAL_CPG_REF: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
 
 fn cached_real_cpg_ref() -> &'static [u8] {
-    CACHED_REAL_CPG_REF.get_or_init(|| {
-        let gz_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../fixtures/v120/v120_real_loci.tsv.gz");
-        let mut out = Vec::with_capacity(20_480);
-        if let Ok(file) = File::open(gz_path) {
-            let reader = BufReader::new(GzDecoder::new(file));
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(rest) = line.strip_prefix("REF\thg008_ont_meth_dmr\t") {
-                    if let Some(seq_col) = rest.split('\t').nth(3) {
-                        out.extend_from_slice(seq_col.as_bytes());
+    &CACHED_REAL_CPG_REF
+        .get_or_init(|| {
+            let gz_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../fixtures/v120/v120_real_loci.tsv.gz");
+            let mut out = Vec::with_capacity(20_480);
+            let mut qual_out = Vec::with_capacity(128);
+            if let Ok(file) = File::open(gz_path) {
+                let reader = BufReader::new(GzDecoder::new(file));
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(rest) = line.strip_prefix("REF\thg008_ont_meth_dmr\t") {
+                        if let Some(seq_col) = rest.split('\t').nth(3) {
+                            out.extend_from_slice(seq_col.as_bytes());
+                        }
+                    } else if let Some(rest) = line.strip_prefix("REF\thg002_hifi_asm_10020969\t") {
+                        if let Some(seq_col) = rest.split('\t').nth(3) {
+                            out.extend_from_slice(seq_col.as_bytes());
+                        }
+                    } else if qual_out.len() < 30 {
+                        if let Some(rest) = line.strip_prefix("SAM\tsrr13224675_pten\t") {
+                            if let Some(q_col) = rest.split('\t').nth(10) {
+                                qual_out.extend_from_slice(q_col.as_bytes());
+                            }
+                        }
                     }
-                } else if let Some(rest) = line.strip_prefix("REF\thg002_hifi_asm_10020969\t") {
-                    if let Some(seq_col) = rest.split('\t').nth(3) {
-                        out.extend_from_slice(seq_col.as_bytes());
+                    if out.len() >= 4_096 && qual_out.len() >= 30 {
+                        break;
                     }
-                }
-                if out.len() >= 4_096 {
-                    break;
                 }
             }
-        }
-        assert!(
-            out.len() >= 2_048,
-            "fixtures/v120/v120_real_loci.tsv.gz missing hg008_ont_meth_dmr / hg002_hifi_asm_10020969 REF"
-        );
-        out
-    })
+            assert!(
+                out.len() >= 2_048 && qual_out.len() >= 30,
+                "fixtures/v120/v120_real_loci.tsv.gz missing hg008_ont_meth_dmr / srr13224675_pten"
+            );
+            (out, qual_out)
+        })
+        .0
+}
+
+fn cached_real_qual30() -> &'static [u8] {
+    let _ = cached_real_cpg_ref();
+    &CACHED_REAL_CPG_REF
+        .get()
+        .map(|(_, q)| &q[..30])
+        .unwrap_or(&[])
 }
 
 fn decode_compat(mode: u8, mask64: u64) -> CompatProfile {
@@ -88,7 +104,7 @@ fn exercise_dup_key_switches(config: &Config, seed_byte: u8) {
             (hp_len_r, CigarKind::HardClip),
         ],
         sequence: cached_real_cpg_ref()[..30].to_vec(),
-        quality_scores: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIII".to_vec(),
+        quality_scores: cached_real_qual30().to_vec(),
         mate_reference_name: Some("chr1".to_string()),
         mate_alignment_start: Some(Pos1(aln_start)),
         ..SamRecord::default()

@@ -384,6 +384,12 @@ impl SamRecord {
         self.fill_from_alignment_record_with_methylation(record, header, false)
     }
 
+    /// Populate `self` from any `noodles::sam::alignment::Record`, reusing buffer capacities
+    /// in place and optionally decoding `MM:Z`/`ML:B:C` tags (`decode_methylation`).
+    ///
+    /// # Errors
+    /// Returns [`std::io::Error`] if `record`'s sequence, quality, CIGAR, or auxiliary fields
+    /// fail alignment record decoding against `header`.
     pub fn fill_from_alignment_record_with_methylation<R>(
         &mut self,
         record: &R,
@@ -921,6 +927,11 @@ impl SamRecord {
         Self::from_alignment_record_with_methylation(record, header, false)
     }
 
+    /// Construct a [`SamRecord`] from any `noodles::sam::alignment::Record`, optionally
+    /// decoding `MM:Z`/`ML:B:C` tags when `decode_methylation` is `true`.
+    ///
+    /// # Errors
+    /// Returns [`std::io::Error`] if `record` fails alignment record decoding against `header`.
     pub fn from_alignment_record_with_methylation<R>(
         record: &R,
         header: &noodles::sam::Header,
@@ -944,9 +955,8 @@ const MAX_MM_ML_TAG_BYTES: usize = 1_048_576;
 /// Extracts the first `ML` (or legacy `Ml`) `B:C` byte slice directly from raw BAM auxiliary data
 /// in `O(number of aux tags)` (`memcpy`, zero `Box<dyn Iterator>` allocation).
 ///
-/// Returns `Some(Some(slice))` when the first `ML`/`Ml` tag is a valid `B:C` array, `Some(None)`
-/// when the first `ML`/`Ml` tag has another type/subtype (preserving first-seen-wins semantics),
-/// and `None` when no `ML`/`Ml` tag is present.
+/// Returns `Some(slice)` when the first `ML`/`Ml` tag is a valid `B:C` array within
+/// [`MAX_MM_ML_TAG_BYTES`], and `None` when absent, malformed, or preceded by a non-`B:C` `ML`/`Ml` tag.
 #[inline]
 fn extract_bam_raw_ml_slice(mut src: &[u8]) -> Option<&[u8]> {
     while !src.is_empty() {
@@ -5701,10 +5711,7 @@ fn cram_record_to_cached(
                     seen_sa = true;
                     match val {
                         Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
-                            let bytes: &[u8] = s.as_ref();
-                            let buf = sa.get_or_insert_with(String::new);
-                            buf.clear();
-                            buf.push_str(&String::from_utf8_lossy(bytes));
+                            sa = Some(String::from_utf8_lossy(s.as_ref()).into_owned());
                         }
                         _ => {
                             sa = None;
@@ -5806,11 +5813,49 @@ fn cram_record_to_cached(
             }
             _ => None,
         };
-        expected_sam.hp = hp;
-        expected_sam.ps = ps;
+        const TAG_HP: Tag = Tag::new(b'H', b'P');
+        const TAG_PS: Tag = Tag::new(b'P', b'S');
+        expected_sam.hp = match record.data().get(&TAG_HP).transpose()? {
+            Some(v) => v
+                .as_int()
+                .and_then(|x| (x == 1 || x == 2).then_some(x as u8)),
+            None => None,
+        };
+        expected_sam.ps = match record.data().get(&TAG_PS).transpose()? {
+            Some(v) => v
+                .as_int()
+                .and_then(|x| (x > 0).then(|| u32::try_from(x).ok()).flatten()),
+            None => None,
+        };
         if decode_methylation {
-            expected_sam.mm.clone_from(&sam.mm);
-            expected_sam.ml.clone_from(&sam.ml);
+            let mut exp_mm = None;
+            let mut exp_ml = None;
+            let mut seen_exp_mm = false;
+            let mut seen_exp_ml = false;
+            for item in record.data().iter() {
+                let (t, v) = item?;
+                if !seen_exp_mm && (t == TAG_MM || t == TAG_MM_LEGACY) {
+                    seen_exp_mm = true;
+                    if let Value::String(s) = v {
+                        if s.len() <= MAX_MM_ML_TAG_BYTES {
+                            exp_mm = Some(AsRef::<[u8]>::as_ref(s).to_vec());
+                        }
+                    }
+                } else if !seen_exp_ml && (t == TAG_ML || t == TAG_ML_LEGACY) {
+                    seen_exp_ml = true;
+                    if let Value::Array(Array::UInt8(arr)) = v {
+                        if arr.len() <= MAX_MM_ML_TAG_BYTES {
+                            let mut b = Vec::with_capacity(arr.len());
+                            for elem in arr.iter() {
+                                b.push(elem?);
+                            }
+                            exp_ml = Some(b);
+                        }
+                    }
+                }
+            }
+            expected_sam.mm = exp_mm;
+            expected_sam.ml = exp_ml;
         }
         let mut check_sam = sam.clone();
         check_sam.reference_name = reference_name.as_deref().map(str::to_owned);
@@ -6941,6 +6986,9 @@ fn fetch_cram_container_in_opts(
 ) -> Result<Option<CachedCramBlock>, crate::types::VardictError> {
     use std::io::{Read as _, Seek as _, SeekFrom};
 
+    // POSIX `off_t` file offsets are signed non-negative (`<= i64::MAX == 0x7FFF_FFFF_FFFF_FFFF`),
+    // so bit 63 is guaranteed 0 on valid `container_offset`s and cleanly partitions
+    // `decode_methylation == false` vs `decode_methylation == true` cached blocks.
     let key = (
         meta.id,
         container_offset | (u64::from(decode_methylation) << 63),

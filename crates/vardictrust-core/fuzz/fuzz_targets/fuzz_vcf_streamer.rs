@@ -1,7 +1,12 @@
 #![no_main]
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::OnceLock;
 
+use flate2::read::GzDecoder;
 use libfuzzer_sys::fuzz_target;
 use vardictrust_core::config::{
     AmpliconConcordance, CompatProfile, Config, OrientationBiasConfig, VcfThreshold, COMPAT_OFF,
@@ -33,6 +38,41 @@ const MAX_ALLELE_BYTES: usize = 256;
 const MAX_NORMAL_FISHER_COUNT: u16 = 2048;
 /// Floor (`> 16_777_216 = MAX_DENSE_FISHER_SUPPORT`) forcing `FisherExact` unimodal mode without `128 MiB` `logdc` allocation.
 const UNIMODAL_SUPPORT_FLOOR: i32 = 16_777_220;
+
+/// Cached verbatim GRCh38 natural AT-rich (`>= 16 bp` `LongAT` trigger) and mixed-base flanking
+/// windows loaded once from `REF\tinv_10807816` in `fixtures/v120/v120_real_loci.tsv.gz` (`AGENTS.md §0c`).
+static CACHED_REAL_FLANKS: OnceLock<(String, String, String, String)> = OnceLock::new();
+
+fn cached_real_flanks() -> &'static (String, String, String, String) {
+    CACHED_REAL_FLANKS.get_or_init(|| {
+        let gz_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/v120/v120_real_loci.tsv.gz");
+        let mut inv_ref = String::new();
+        if let Ok(file) = File::open(gz_path) {
+            let reader = BufReader::new(GzDecoder::new(file));
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(rest) = line.strip_prefix("REF\tinv_10807816\t") {
+                    if let Some(seq_col) = rest.split('\t').nth(3) {
+                        inv_ref = seq_col.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            inv_ref.len() >= 10_000,
+            "fixtures/v120/v120_real_loci.tsv.gz missing REF inv_10807816"
+        );
+        // Natural GRCh38 chr20:10807300+8868 (16 bp poly-A) and +9396 (16 bp poly-T) LongAT flanks,
+        // plus verbatim 8 bp non-homopolymer flanking slices at +0 and +8.
+        let poly_a = inv_ref[8868..8884].to_string();
+        let poly_t = inv_ref[9396..9412].to_string();
+        let mix_l = inv_ref[0..8].to_string();
+        let mix_r = inv_ref[8..16].to_string();
+        assert!(poly_a.bytes().all(|b| b == b'A') && poly_t.bytes().all(|b| b == b'T'));
+        (poly_a, poly_t, mix_l, mix_r)
+    })
+}
 
 struct ByteCursor<'a> {
     data: &'a [u8],
@@ -1118,16 +1158,17 @@ fn synth_variant(
         3 => "1-2-0".to_string(),
         _ => cur.utf8_capped(24, false),
     };
+    let (flank_poly_a, flank_poly_t, flank_mix_l, flank_mix_r) = cached_real_flanks();
     v.left_seq = match cur.u8() % 4 {
         0 => String::new(),
-        1 => "AAAAAAAAAAAAAAAA".to_string(), // LongAT trigger (>= 14)
-        2 => "ACGTACGT".to_string(),
+        1 => flank_poly_a.clone(), // Natural GRCh38 LongAT trigger (>= 14)
+        2 => flank_mix_l.clone(),
         _ => cur.utf8_no_semi(32),
     };
     v.right_seq = match cur.u8() % 4 {
         0 => String::new(),
-        1 => "TTTTTTTTTTTTTTTT".to_string(),
-        2 => "TGCATGCA".to_string(),
+        1 => flank_poly_t.clone(),
+        2 => flank_mix_r.clone(),
         _ => cur.utf8_no_semi(32),
     };
 
