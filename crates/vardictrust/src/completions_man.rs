@@ -623,6 +623,8 @@ mod tests {
         let cmd = Cli::command();
         let mut non_pos = 0usize;
         let mut saw_orientation_bias = false;
+        let mut saw_noise_model = false;
+        let mut saw_methylation = false;
         for arg in cmd.get_arguments() {
             if arg.is_positional() {
                 continue;
@@ -647,23 +649,43 @@ mod tests {
                     HELP_HEADINGS[1]
                 );
             }
+            if arg.get_long() == Some("noise-model") {
+                saw_noise_model = true;
+                assert_eq!(
+                    heading, HELP_HEADINGS[1],
+                    "--noise-model must belong to HELP_HEADINGS[1] ({:?})",
+                    HELP_HEADINGS[1]
+                );
+            }
+            if arg.get_long() == Some("methylation") {
+                saw_methylation = true;
+                assert_eq!(
+                    heading, HELP_HEADINGS[1],
+                    "--methylation must belong to HELP_HEADINGS[1] ({:?})",
+                    HELP_HEADINGS[1]
+                );
+            }
         }
         assert!(saw_orientation_bias, "missing --orientation-bias on Cli");
+        assert!(saw_noise_model, "missing --noise-model on Cli");
+        assert!(saw_methylation, "missing --methylation on Cli");
         assert_eq!(
-            non_pos, 92,
-            "expected 92 non-positional CLI flags + 1 positional BED = 93"
+            non_pos, 94,
+            "expected 94 non-positional CLI flags + 1 positional BED = 95"
         );
 
         let mut man_buf = Vec::new();
         write_manpage(&mut man_buf).unwrap();
         let man_txt = String::from_utf8(man_buf).unwrap();
         assert!(
-            man_txt.contains(r"\-\-orientation\-bias"),
-            "manpage missing --orientation-bias"
+            man_txt.contains(r"\-\-orientation\-bias")
+                && man_txt.contains(r"\-\-noise\-model")
+                && man_txt.contains(r"\-\-methylation"),
+            "manpage missing --orientation-bias, --noise-model, or --methylation"
         );
         assert!(
-            man_txt.contains("48 CompatProfile"),
-            "manpage missing 48 CompatProfile switch count"
+            man_txt.contains("49 CompatProfile"),
+            "manpage missing 49 CompatProfile switch count"
         );
     }
 }

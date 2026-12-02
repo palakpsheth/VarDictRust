@@ -894,6 +894,9 @@ pub struct Variant {
     pub ref_meth_sum: u64,
     /// Exact integer count of cis-CpG observations (`±200 bp`) for REF reads.
     pub ref_meth_cnt: u64,
+    /// True when the variant matches a curated recurrent oncogenic hotspot locus (`--hotspot`),
+    /// exempting it from `FILTER=PolymerNoise`.
+    pub is_hotspot: bool,
 }
 
 impl Variant {
@@ -955,6 +958,7 @@ impl Variant {
             alt_meth_cnt: 0,
             ref_meth_sum: 0,
             ref_meth_cnt: 0,
+            is_hotspot: false,
         }
     }
 
@@ -1015,6 +1019,7 @@ impl Variant {
             alt_meth_cnt: 0,
             ref_meth_sum: 0,
             ref_meth_cnt: 0,
+            is_hotspot: false,
         }
     }
 

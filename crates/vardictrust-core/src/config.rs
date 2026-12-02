@@ -51,7 +51,7 @@ pub enum CompatTarget {
     /// Exact VarDictJava v1.8.3 (`0886261`) + `var2vcf_*.pl` (`009e017`) output parity (`--compat=vardictjava`).
     #[default]
     VardictJava183,
-    /// Compatibility off (`--compat=off`): enables all 48 [`CompatProfile`] accuracy, scale, SV, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): enables all 49 [`CompatProfile`] accuracy, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -75,7 +75,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (48 independent correctness, scale, SV, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 `Issue #160` flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (49 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 `Issue #160` flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -309,7 +309,7 @@ pub struct CompatSwitchSpec {
 }
 
 impl CompatProfile {
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=48` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=49` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -685,7 +685,7 @@ impl CompatProfile {
         Some(p)
     }
 
-    /// Construct a [`CompatProfile`] from a 48-bit bitmask (`bit i` controls switch `i`).
+    /// Construct a [`CompatProfile`] from a 49-bit bitmask (`bit i` controls switch `i`).
     pub fn from_mask(mask: u64) -> Self {
         let active_mask = mask & ((1u64 << COMPAT_SWITCH_COUNT) - 1);
         let mut p = COMPAT_VARDICTJAVA_1_8_3;
@@ -1133,6 +1133,8 @@ pub struct Config {
     pub orientation_bias: Option<OrientationBiasConfig>,
     /// Opt-in cis-CpG epigenetic annotation (`--methylation`, default: `false`), scanning `MM:Z`/`ML:B:C` tags within `±200 bp` of candidate variants to emit `FORMAT/METH` and `INFO/DMETH`.
     pub methylation: bool,
+    /// Calibrated Beta-Binomial polymer-stutter VCF annotation (`INFO/ERRP`) and filtering (`FILTER=PolymerNoise`; `--noise-model[=MAX_ERRP|annotate|off]`, enabled by default in `Config::from_preset(Hifi | Ont)`).
+    pub noise_model: Option<crate::noise::NoiseModelConfig>,
 }
 
 impl Default for Config {
@@ -1237,6 +1239,7 @@ impl Default for Config {
             vcf_all_alleles: false,
             orientation_bias: None,
             methylation: false,
+            noise_model: None,
         }
     }
 }
@@ -1369,6 +1372,7 @@ impl Config {
                 cfg.max_mismatches = 200;
                 cfg.indel_size = 2_000;
                 cfg.vcf_pstd_filter = false;
+                cfg.noise_model = Some(crate::noise::NoiseModelConfig::default());
             }
             WorkflowPreset::Ont => {
                 cfg.freq = 0.15;
@@ -1384,6 +1388,7 @@ impl Config {
                 cfg.vcf_msi = Some(VcfThreshold::new(16.0));
                 cfg.indel_size = 2_000;
                 cfg.vcf_pstd_filter = false;
+                cfg.noise_model = Some(crate::noise::NoiseModelConfig::default());
             }
         }
         cfg
@@ -1570,6 +1575,18 @@ impl Config {
                 if *val == 0.0 {
                     *val = 0.0;
                 }
+            }
+        }
+
+        if let Some(ref mut nm) = self.noise_model {
+            if !nm.max_errp.is_finite() || !(0.0..=1.0).contains(&nm.max_errp) {
+                return Err(crate::types::VardictError::Parse(format!(
+                    "Invalid noise_model.max_errp '{}': must be a finite number in [0.0, 1.0]",
+                    nm.max_errp
+                )));
+            }
+            if nm.max_errp == 0.0 {
+                nm.max_errp = 0.0;
             }
         }
 
@@ -3139,7 +3156,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..48) and without_switch(0..48) + out-of-range None
+        // only_switch(0..49) and without_switch(0..49) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3157,13 +3174,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..48 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..49 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..48 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..49 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);
@@ -3211,6 +3228,7 @@ mod tests {
             assert_eq!(short_cfg.effective_realign_window(151), 151);
             assert_eq!(short_cfg.effective_realign_window(25_000), 25_000);
             assert!(short_cfg.orientation_bias.is_none());
+            assert!(short_cfg.noise_model.is_none());
             assert!(short_cfg.vcf_pstd_filter);
         }
 
@@ -3237,6 +3255,10 @@ mod tests {
         assert_eq!(hifi.indel_size, 2_000);
         assert!(!hifi.vcf_pstd_filter);
         assert!(hifi.orientation_bias.is_none());
+        assert_eq!(
+            hifi.noise_model,
+            Some(crate::noise::NoiseModelConfig::default())
+        );
 
         let ont = Config::from_preset(WorkflowPreset::Ont);
         assert!(ont.is_long_read_preset());
@@ -3261,6 +3283,16 @@ mod tests {
         assert_eq!(ont.indel_size, 2_000);
         assert!(!ont.vcf_pstd_filter);
         assert!(ont.orientation_bias.is_none());
+        assert_eq!(
+            ont.noise_model,
+            Some(crate::noise::NoiseModelConfig::default())
+        );
+        let mut bad_nm = ont.clone();
+        bad_nm.noise_model = Some(crate::noise::NoiseModelConfig {
+            max_errp: 1.5,
+            annotate_only: false,
+        });
+        assert!(bad_nm.validate_vcf_thresholds().is_err());
 
         // OrientationBiasConfig & parse_orientation_bias_spec contract
         let ob_def = OrientationBiasConfig::default();

@@ -1,6 +1,6 @@
 //! CLI argument parser - drop-in compatible with VarDictJava v1.8.3 and
 //! `var2vcf_*.pl` flags, dual-mode `--compat=vardictjava|off` profiles,
-//! `--preset` clinical workflow presets (`93` CLI options), and native
+//! `--preset` clinical workflow presets (`95` CLI options), and native
 //! BGZF/Tabix/CSI streaming options.
 //!
 //! ports Main.java / CmdParser.java / var2vcf_valid.pl / var2vcf_paired.pl
@@ -39,6 +39,8 @@ const GNU_ONLY_LONG_FLAGS_SINGLE_DASH: &[&str] = &[
     "-all-alleles",
     "-vcfall",
     "-orientation-bias",
+    "-noise-model",
+    "-methylation",
     "-vcf-pval",
     "-min-splitreads",
     "-no-pstd-filter",
@@ -942,7 +944,7 @@ pub struct Cli {
     #[arg(long = "parity", help_heading = "Core Inputs & Outputs")]
     pub parity: bool,
 
-    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, or 'off' to enable 48 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, and continuous_pstd_qstd [palakpsheth/VarDictRust#160]; stamps ##VarDictRustCompat=off). [default: vardictjava]
+    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, or 'off' to enable 49 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, and sv_downstream_vcf_interop [palakpsheth/VarDictRust#160]; stamps ##VarDictRustCompat=off). [default: vardictjava]
     #[arg(
         long = "compat",
         value_name = "TARGET",
@@ -1187,6 +1189,21 @@ pub struct Cli {
         help_heading = "VCF Post-Filtering (var2vcf)"
     )]
     pub orientation_bias: Vec<String>,
+
+    /// Annotate repeat-unit polymer stutter p-value INFO/ERRP and optionally apply FILTER=PolymerNoise (enabled by default in --preset hifi|ont; =annotate disables filtering; =off disables both) [default: 0.005]
+    #[arg(
+        long = "noise-model",
+        value_name = "MAX_ERRP|annotate|off",
+        num_args = 0..=1,
+        default_missing_value = "0.005",
+        require_equals = true,
+        help_heading = "VCF Post-Filtering (var2vcf)"
+    )]
+    pub noise_model: Vec<String>,
+
+    /// Annotate 5mC+5hmC cis-CpG epigenetic fractions within 200 bp (FORMAT/METH and INFO/DMETH) from SAM MM:Z and ML:B:C tags.
+    #[arg(long = "methylation", help_heading = "VCF Post-Filtering (var2vcf)")]
+    pub methylation: bool,
 
     // ── 3. Coordinate & BED Column Mapping ───────────────────────────────────
     /// BED column for chromosome (1-based).
@@ -2149,7 +2166,17 @@ impl Cli {
                 }
                 first_ob.or(base.orientation_bias)
             },
-            methylation: base.methylation,
+            methylation: self.methylation || base.methylation,
+            noise_model: {
+                let mut first_nm: Option<Option<vardictrust_core::noise::NoiseModelConfig>> = None;
+                for raw_nm in &self.noise_model {
+                    let parsed = vardictrust_core::noise::parse_noise_model_spec(raw_nm)?;
+                    if first_nm.is_none() {
+                        first_nm = Some(parsed);
+                    }
+                }
+                first_nm.unwrap_or(base.noise_model)
+            },
         };
         cfg.apply_pileup_overrides();
         cfg.validate_vcf_thresholds()?;
@@ -2360,7 +2387,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
 
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 93);
+        assert_eq!(cmd.get_arguments().count(), 95);
         let short_about = cmd
             .get_about()
             .expect("Cli::command() must define short about")
@@ -2383,7 +2410,8 @@ mod tests {
             "expected --compat=off in short help:\n{rendered_help}"
         );
         assert!(
-            rendered_help.contains("48 CompatProfile")
+            rendered_help.contains("49 CompatProfile")
+                && !rendered_help.contains("48 CompatProfile")
                 && !rendered_help.contains("42 CompatProfile")
                 && !rendered_help.contains("41 CompatProfile")
                 && !rendered_help.contains("38 CompatProfile")
@@ -2391,7 +2419,7 @@ mod tests {
                 && !rendered_help.contains("21 CompatProfile")
                 && !rendered_help.contains("17 CompatProfile")
                 && !rendered_help.contains("13 CompatProfile"),
-            "expected 48 CompatProfile switches in short help:\n{rendered_help}"
+            "expected 49 CompatProfile switches in short help:\n{rendered_help}"
         );
         assert!(
             rendered_help.contains("-h / --header"),
@@ -2399,7 +2427,8 @@ mod tests {
         );
         let rendered_long_help = cmd.render_long_help().to_string();
         assert!(
-            rendered_long_help.contains("48 CompatProfile")
+            rendered_long_help.contains("49 CompatProfile")
+                && !rendered_long_help.contains("48 CompatProfile")
                 && !rendered_long_help.contains("42 CompatProfile")
                 && !rendered_long_help.contains("41 CompatProfile")
                 && !rendered_long_help.contains("38 CompatProfile")
@@ -2407,7 +2436,7 @@ mod tests {
                 && !rendered_long_help.contains("21 CompatProfile")
                 && !rendered_long_help.contains("17 CompatProfile")
                 && !rendered_long_help.contains("13 CompatProfile"),
-            "expected 48 CompatProfile switches in long help:\n{rendered_long_help}"
+            "expected 49 CompatProfile switches in long help:\n{rendered_long_help}"
         );
         assert!(
             rendered_long_help.contains("18/18 var2vcf"),
@@ -2418,8 +2447,10 @@ mod tests {
             "expected --vcf-all-alleles in long help:\n{rendered_long_help}"
         );
         assert!(
-            rendered_long_help.contains("--orientation-bias"),
-            "expected --orientation-bias in long help:\n{rendered_long_help}"
+            rendered_long_help.contains("--orientation-bias")
+                && rendered_long_help.contains("--noise-model")
+                && rendered_long_help.contains("--methylation"),
+            "expected --orientation-bias, --noise-model, and --methylation in long help:\n{rendered_long_help}"
         );
         for heading in [
             "Core Inputs & Outputs",
@@ -2543,8 +2574,10 @@ mod tests {
             r"\-\-vcf\-all\-alleles",
             r"\-\-all\-alleles",
             r"\-\-orientation\-bias",
+            r"\-\-noise\-model",
+            r"\-\-methylation",
             r"\-\-compat=off",
-            "48 CompatProfile",
+            "49 CompatProfile",
             r"\-\-completions",
             r"\-H",
             r"\-h",
@@ -4372,7 +4405,7 @@ mod tests {
         ])
         .expect("--compat=vardictjava must succeed");
         assert_eq!(vj_cli_cfg.compat, COMPAT_VARDICTJAVA_1_8_3);
-        let vj_all_48: [bool; 48] = [
+        let vj_all_49: [bool; 49] = [
             vj_cli_cfg.compat.sanitize_sample_info,
             vj_cli_cfg.compat.standard_dup_symbolic_alt,
             vj_cli_cfg.compat.shift3_3prime_alleles,
@@ -4421,8 +4454,9 @@ mod tests {
             vj_cli_cfg.compat.spliced_overhang_and_homopolymer_filter,
             vj_cli_cfg.compat.somatic_multiallelic_loh_rescue,
             vj_cli_cfg.compat.continuous_pstd_qstd,
+            vj_cli_cfg.compat.sv_downstream_vcf_interop,
         ];
-        assert_eq!(vj_all_48, [false; 48]);
+        assert_eq!(vj_all_49, [false; 49]);
 
         let off_cli_cfg = parse_cfg(&[
             "-G",
@@ -4435,7 +4469,7 @@ mod tests {
         ])
         .expect("--compat=off must succeed");
         assert_eq!(off_cli_cfg.compat, COMPAT_OFF);
-        let off_all_48: [bool; 48] = [
+        let off_all_49: [bool; 49] = [
             off_cli_cfg.compat.sanitize_sample_info,
             off_cli_cfg.compat.standard_dup_symbolic_alt,
             off_cli_cfg.compat.shift3_3prime_alleles,
@@ -4484,8 +4518,9 @@ mod tests {
             off_cli_cfg.compat.spliced_overhang_and_homopolymer_filter,
             off_cli_cfg.compat.somatic_multiallelic_loh_rescue,
             off_cli_cfg.compat.continuous_pstd_qstd,
+            off_cli_cfg.compat.sv_downstream_vcf_interop,
         ];
-        assert_eq!(off_all_48, [true; 48]);
+        assert_eq!(off_all_49, [true; 49]);
 
         // Positional BED alongside `--compat off` must not miscount `"off"` as a positional BED
         let bed_off_cfg = parse_cfg(&[
@@ -4667,11 +4702,13 @@ mod tests {
             );
         }
 
-        // 5. -vcf-all-alleles, -all-alleles, and -orientation-bias rejected as GNU-only single-dash flags
+        // 5. -vcf-all-alleles, -all-alleles, -orientation-bias, -noise-model, and -methylation rejected as GNU-only single-dash flags
         for (typo, suggestion) in [
             ("-vcf-all-alleles", "did you mean '--vcf-all-alleles'?"),
             ("-all-alleles", "did you mean '--all-alleles'?"),
             ("-orientation-bias", "did you mean '--orientation-bias'?"),
+            ("-noise-model", "did you mean '--noise-model'?"),
+            ("-methylation", "did you mean '--methylation'?"),
         ] {
             let norm_typo = normalize_args(&args(&[
                 "-G",
@@ -4767,6 +4804,89 @@ mod tests {
         assert_eq!(cfg_sample_ob.sample, "-orientation-bias");
         assert!(cfg_sample_ob.orientation_bias.is_none());
 
+        // --noise-model[=MAX_ERRP|annotate|off] and --methylation:
+        // default off on parity/short-read, default Some(0.005) on --preset hifi|ont,
+        // overrideable via --noise-model=off / =annotate / =0.02, first-wins, and never swallows <BED>.
+        assert!(vj_cli_cfg.noise_model.is_none());
+        assert!(!vj_cli_cfg.methylation);
+
+        let cfg_nm_meth_bed = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "--noise-model",
+            "--methylation",
+            "targets.bed",
+        ])
+        .expect("bare --noise-model and --methylation before positional BED must not swallow BED");
+        assert_eq!(
+            cfg_nm_meth_bed.noise_model,
+            Some(vardictrust_core::noise::NoiseModelConfig::default())
+        );
+        assert!(cfg_nm_meth_bed.methylation);
+        assert_eq!(cfg_nm_meth_bed.bed.as_deref(), Some("targets.bed"));
+
+        let cfg_hifi_nm_default = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--preset",
+            "hifi",
+        ])
+        .expect("--preset hifi must enable default noise_model");
+        assert_eq!(
+            cfg_hifi_nm_default.noise_model,
+            Some(vardictrust_core::noise::NoiseModelConfig::default())
+        );
+
+        let cfg_hifi_nm_off = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--preset",
+            "hifi",
+            "--noise-model=off",
+            "--noise-model=0.02",
+        ])
+        .expect("--preset hifi --noise-model=off first-wins must disable noise_model");
+        assert!(cfg_hifi_nm_off.noise_model.is_none());
+
+        let cfg_ont_nm_ann = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--preset",
+            "ont",
+            "--noise-model=annotate",
+        ])
+        .expect("--preset ont --noise-model=annotate must set annotate_only");
+        assert_eq!(
+            cfg_ont_nm_ann.noise_model,
+            Some(vardictrust_core::noise::NoiseModelConfig::annotate())
+        );
+
+        assert!(parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--noise-model=off",
+            "--noise-model=bad",
+        ])
+        .is_err());
+
         // 6. --vcf-all-alleles and --all-alleles set cfg.vcf_all_alleles = true while -A stays sv_min_af
         for allele_flag in ["--vcf-all-alleles", "--all-alleles"] {
             let cfg_a = parse_cfg(&[
@@ -4800,7 +4920,7 @@ mod tests {
         use clap::CommandFactory;
         use vardictrust_core::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-        assert_eq!(Cli::command().get_arguments().count(), 93);
+        assert_eq!(Cli::command().get_arguments().count(), 95);
 
         let parse_cfg = |raw_flags: &[&str]| -> vardictrust_core::config::Config {
             let norm = normalize_args(&args(raw_flags));
@@ -5020,7 +5140,7 @@ mod tests {
 
         // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 93
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 93);
+        assert_eq!(cmd.get_arguments().count(), 95);
         let short_help = cmd.render_help().to_string();
         let long_help = cmd.render_long_help().to_string();
         for hidden_alias in ["--vcfall", "--noend", "--vcfpass"] {

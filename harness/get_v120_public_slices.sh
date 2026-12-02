@@ -1321,14 +1321,16 @@ python3 - \
     "$HIFI_DIR/HG008-T.hifi.chr20_10_11p5M.bam" \
     "$HIFI_DIR/HG008-N.hifi.chr20_10_11p5M.bam" \
     "$HIFI_DIR/HG008-T.hifi.v06_sv_chr20.bam" \
-    "$HIFI_DIR/HG008-N.hifi.v06_sv_chr20.bam" <<'PY'
+    "$HIFI_DIR/HG008-N.hifi.v06_sv_chr20.bam" \
+    "$ONT_DIR/hg008_v06_sv_chr20.bed" <<'PY'
 import gzip, statistics, subprocess, sys
 
 (
     hg002_bam, eval_bed, cmrg_bam, cmrg_vcf,
     hg003_bam, hg003_eval, hg003_vcf,
     hg008_t_bam, hg008_n_bam, hg008_t_sv, hg008_n_sv,
-) = sys.argv[1:12]
+    v06_win_bed,
+) = sys.argv[1:13]
 
 def check_hifi_bam(bam_p, min_reads, min_med):
     hdr = subprocess.check_output(["samtools", "view", "-H", bam_p], text=True)
@@ -1357,6 +1359,18 @@ n_008t_r, med_008t = check_hifi_bam(hg008_t_bam, 1000, 10000)
 n_008n_r, med_008n = check_hifi_bam(hg008_n_bam, 500, 10000)
 n_008tsv_r, _ = check_hifi_bam(hg008_t_sv, 200, 10000)
 n_008nsv_r, _ = check_hifi_bam(hg008_n_sv, 50, 10000)
+
+hifi_sv_win_counts = []
+for ln in open(v06_win_bed, "r", encoding="utf-8"):
+    if not ln.strip():
+        continue
+    c, s, e, nm = ln.rstrip("\n").split("\t")[:4]
+    reg = f"{c}:{int(s) + 1}-{e}"
+    nt = int(subprocess.check_output(["samtools", "view", "-c", "-F", "260", hg008_t_sv, reg], text=True).strip())
+    nn = int(subprocess.check_output(["samtools", "view", "-c", "-F", "260", hg008_n_sv, reg], text=True).strip())
+    if nt < 20 or nn < 20:
+        raise RuntimeError(f"HiFi V0.6 SV window {nm} ({reg}) insufficient reads: T={nt}, N={nn}")
+    hifi_sv_win_counts.append(f"{nm}:{nt}/{nn}")
 
 n_eval = sum(1 for ln in open(eval_bed, "r", encoding="utf-8") if ln.strip())
 n_003_eval = sum(1 for ln in open(hg003_eval, "r", encoding="utf-8") if ln.strip())

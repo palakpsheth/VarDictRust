@@ -7,6 +7,7 @@ use vardictrust_core::config::{
     AmpliconConcordance, CompatProfile, Config, OrientationBiasConfig, VcfThreshold, COMPAT_OFF,
     COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
 };
+use vardictrust_core::noise::NoiseModelConfig;
 use vardictrust_core::output::table::{
     amplicon_row_into_with_compat, simple_row_into_with_compat, somatic_row_into_with_compat,
 };
@@ -741,6 +742,39 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             "{kind} leaked INFO/DMETH when methylation=false: {info:?}"
         );
     }
+    if let Some(nm) = config.noise_model {
+        let Some(errp_str) = info_after_sample
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("ERRP="))
+        else {
+            panic!("{kind} missing INFO/ERRP when noise_model is active: {info:?}");
+        };
+        let errp: f64 = errp_str.parse().expect("ERRP float");
+        assert!(
+            errp.is_finite() && (0.0..=1.0).contains(&errp),
+            "{kind} INFO/ERRP out of [0, 1]: {errp} in {info:?}"
+        );
+        if alt == "." {
+            assert_eq!(errp, 0.0, "{kind} INFO/ERRP must be 0 on alt='.': {line:?}");
+        }
+        if nm.annotate_only {
+            let filter_col = cols.get(6).copied().unwrap_or("");
+            assert!(
+                !filter_col.split(';').any(|f| f == "PolymerNoise"),
+                "{kind} stamped FILTER=PolymerNoise in annotate-only mode: {line:?}"
+            );
+        }
+    } else {
+        assert!(
+            !info_after_sample.split(';').any(|kv| kv.starts_with("ERRP=")),
+            "{kind} leaked INFO/ERRP when noise_model=None: {info:?}"
+        );
+        let filter_col = cols.get(6).copied().unwrap_or("");
+        assert!(
+            !filter_col.split(';').any(|f| f == "PolymerNoise"),
+            "{kind} leaked FILTER=PolymerNoise when noise_model=None: {line:?}"
+        );
+    }
 
     if !config.compat.sanitize_sample_info {
         return;
@@ -788,7 +822,8 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
     let ob_extra = usize::from(config.orientation_bias.is_some()) * 2;
     let hap_meth_extra = usize::from(entries.iter().any(|kv| kv.starts_with("HAP=")))
         + usize::from(entries.iter().any(|kv| kv.starts_with("HPS=")))
-        + usize::from(entries.iter().any(|kv| kv.starts_with("DMETH=")));
+        + usize::from(entries.iter().any(|kv| kv.starts_with("DMETH=")))
+        + usize::from(config.noise_model.is_some());
     let expected_keys = if expected_cols == 10 {
         let emit_end = if config.compat.omit_nonsv_vcf_end {
             is_symbolic_sv_alt(alt) && !config.vcf_no_end_explicit
@@ -852,6 +887,7 @@ fn assert_vcf_header(
     preset: Option<vardictrust_core::config::WorkflowPreset>,
     orientation_bias: Option<OrientationBiasConfig>,
     methylation: bool,
+    noise_model: Option<NoiseModelConfig>,
 ) {
     let hdr_str = std::str::from_utf8(hdr_bytes).expect("VCF header must be valid UTF-8");
     assert!(
@@ -956,6 +992,16 @@ fn assert_vcf_header(
     assert_eq!(
         lines.iter().any(|l| l.starts_with("##FORMAT=<ID=METH,")),
         methylation
+    );
+    assert_eq!(
+        lines.iter().any(|l| l.starts_with("##INFO=<ID=ERRP,")),
+        noise_model.is_some()
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("##FILTER=<ID=PolymerNoise,")),
+        noise_model.is_some_and(|nm| !nm.annotate_only)
     );
 }
 
@@ -1074,13 +1120,13 @@ fn synth_variant(
     };
     v.left_seq = match cur.u8() % 4 {
         0 => String::new(),
-        1 => "A".repeat(16), // LongAT trigger (>= 14)
+        1 => "AAAAAAAAAAAAAAAA".to_string(), // LongAT trigger (>= 14)
         2 => "ACGTACGT".to_string(),
         _ => cur.utf8_no_semi(32),
     };
     v.right_seq = match cur.u8() % 4 {
         0 => String::new(),
-        1 => "T".repeat(16),
+        1 => "TTTTTTTTTTTTTTTT".to_string(),
         2 => "TGCATGCA".to_string(),
         _ => cur.utf8_no_semi(32),
     };
@@ -1135,6 +1181,7 @@ fn synth_variant(
     let rm_cnt = u64::from(cur.u8() % 16);
     v.ref_meth_cnt = rm_cnt;
     v.ref_meth_sum = rm_cnt.saturating_mul(u64::from(cur.u8()));
+    v.is_hotspot = cur.bool();
 
     // Mirror upstream `ToVarsBuilder` / `Variant::normalize_postprocess` invariants on direct
     // VCF formatter inputs when the corresponding switches are active (while Part 6 below
@@ -1169,7 +1216,7 @@ fuzz_target!(|data: &[u8]| {
     let unimodal_target_row = usize::from(cur.u8()) % num_rows;
 
     // Exercise pure `COMPAT_VARDICTJAVA_1_8_3`, pure `COMPAT_OFF`, single-switch, leave-one-out,
-    // and full 48-bit `CompatProfile::from_mask(mask64)` across all 48 switches (`0..48`).
+    // and full 49-bit `CompatProfile::from_mask(mask64)` across all 49 switches (`0..49`).
     let fuzz_compat = {
         let sel = cur.u8();
         let mask64 = cur.u64();
@@ -1275,6 +1322,15 @@ fuzz_target!(|data: &[u8]| {
         vcf_all_alleles: cur.bool(),
         orientation_bias: fuzz_orientation_bias,
         methylation: fuzz_compat != COMPAT_VARDICTJAVA_1_8_3 && cur.bool(),
+        noise_model: match cur.u8() % 4 {
+            0 => None,
+            1 => Some(NoiseModelConfig::default()),
+            2 => Some(NoiseModelConfig::annotate()),
+            _ => Some(NoiseModelConfig {
+                max_errp: sanitize_unit(cur.metric_f64(1.0)),
+                annotate_only: cur.bool(),
+            }),
+        },
         ..Default::default()
     };
 
@@ -1675,6 +1731,7 @@ fuzz_target!(|data: &[u8]| {
             hdr_cfg.preset,
             hdr_cfg.orientation_bias,
             hdr_cfg.methylation,
+            hdr_cfg.noise_model,
         );
     }
     hdr_buf.clear();
@@ -1693,11 +1750,12 @@ fuzz_target!(|data: &[u8]| {
             hdr_cfg.preset,
             hdr_cfg.orientation_bias,
             hdr_cfg.methylation,
+            hdr_cfg.noise_model,
         );
     }
 
     // 6. End-to-end `ToVarsBuilder` -> `simple_post_process` -> `SingleRecordStreamer` +
-    //    `simple_row_into_with_compat` invariants across all 48 `CompatProfile` switches (injecting
+    //    `simple_row_into_with_compat` invariants across all 49 `CompatProfile` switches (injecting
     //    real IUPAC ambiguity alleles, homopolymer runs for `SHIFT3`, and negative means).
     {
         let span_u32 = reg_end.saturating_sub(reg_start).clamp(16, 512);

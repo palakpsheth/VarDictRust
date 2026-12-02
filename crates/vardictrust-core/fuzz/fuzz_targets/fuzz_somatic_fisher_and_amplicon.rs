@@ -9,6 +9,7 @@ use vardictrust_core::config::{
     CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
     COMPAT_VARDICTJAVA_1_8_3,
 };
+use vardictrust_core::noise::NoiseModelConfig;
 use vardictrust_core::javamap::JavaHashMap;
 use vardictrust_core::output::vcf::{
     build_single_vcf_event, format_paired_vcf_record, SingleVcfEvent,
@@ -884,6 +885,23 @@ fn assert_wave5_vcf_line_invariants(line: &str, config: &Config, paired: bool) {
             );
         }
     }
+    if let Some(nm) = config.noise_model {
+        assert!(
+            info.contains(";ERRP="),
+            "missing INFO/ERRP when noise_model is active: {line}"
+        );
+        if nm.annotate_only {
+            assert!(
+                !cols[6].split(';').any(|f| f == "PolymerNoise"),
+                "FILTER=PolymerNoise emitted under annotate mode: {line}"
+            );
+        }
+    } else {
+        assert!(
+            !info.contains(";ERRP=") && !cols[6].split(';').any(|f| f == "PolymerNoise"),
+            "ERRP/PolymerNoise leaked when noise_model=None: {line}"
+        );
+    }
     let fmt_keys: Vec<&str> = cols[8].split(':').collect();
     let dp_idx = fmt_keys.iter().position(|&k| k == "DP").unwrap_or(1);
     let vd_idx = fmt_keys.iter().position(|&k| k == "VD").unwrap_or(2);
@@ -1044,6 +1062,15 @@ fuzz_target!(|data: &[u8]| {
             _ => None,
         };
     }
+    base_cfg.noise_model = match cur.u8() % 4 {
+        0 => None,
+        1 => Some(NoiseModelConfig::default()),
+        2 => Some(NoiseModelConfig::annotate()),
+        _ => Some(NoiseModelConfig {
+            max_errp: cur.f64_bounded(1.0).clamp(0.0, 1.0),
+            annotate_only: cur.bool(),
+        }),
+    };
 
     // Direct `Variant::is_noise` invariant probe (`VD == 0 => AF == 0 && HIAF == 0 && fwd == 0 && rev == 0`).
     {

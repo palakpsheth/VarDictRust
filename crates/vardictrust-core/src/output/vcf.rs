@@ -711,6 +711,8 @@ const DMETH_INFO_HEADER: &str = r#"##INFO=<ID=DMETH,Number=1,Type=Float,Descript
 
 const METH_FORMAT_HEADER: &str = r#"##FORMAT=<ID=METH,Number=R,Type=Float,Description="Mean 5mC+5hmC cis-CpG methylation fraction within 200 bp for REF and ALT alleles">"#;
 
+const ERRP_INFO_HEADER: &str = r#"##INFO=<ID=ERRP,Number=1,Type=Float,Description="Beta-Binomial upper-tail p-value for repeat-unit polymer stutter error">"#;
+
 fn format_ob_header_threshold(
     val: f64,
     default_val: f64,
@@ -748,6 +750,17 @@ fn write_orientation_bias_filter_header<W: Write>(
     writeln!(
         w,
         "##FILTER=<ID=OrientationBias,Description=\"F1R2/F2R1 read-pair orientation artifact (AF < {max_af}, SOB >= {min_sob}, OBP < {max_obp})\">"
+    )
+}
+
+fn write_polymer_noise_filter_header<W: Write>(
+    w: &mut W,
+    nm: crate::noise::NoiseModelConfig,
+) -> io::Result<()> {
+    let max_errp = format_ob_header_threshold(nm.max_errp, 0.005, "0.005");
+    writeln!(
+        w,
+        "##FILTER=<ID=PolymerNoise,Description=\"Repeat-unit polymer stutter artifact (ERRP >= {max_errp})\">"
     )
 }
 
@@ -850,6 +863,9 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     if config.methylation {
         writeln!(w, "{DMETH_INFO_HEADER}")?;
     }
+    if config.noise_model.is_some() {
+        writeln!(w, "{ERRP_INFO_HEADER}")?;
+    }
 
     let mut s_q = crate::types::StackBuf::<64>::new();
     let mut s_mapq = crate::types::StackBuf::<64>::new();
@@ -899,6 +915,11 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     }
     if config.is_long_read_preset() {
         writeln!(w, "{HAP_BIAS_FILTER_HEADER}")?;
+    }
+    if let Some(nm) = config.noise_model {
+        if !nm.annotate_only {
+            write_polymer_noise_filter_header(w, nm)?;
+        }
     }
 
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(SINGLE_FORMAT_TAIL) {
@@ -1004,8 +1025,8 @@ fn format_int_threshold_filter_tag<'a>(
     FilterTag::Text(slot.as_str())
 }
 
-const STACK_FILTER_LIST_CAP: usize = 20;
-const _: () = assert!(STACK_FILTER_LIST_CAP >= 16);
+const STACK_FILTER_LIST_CAP: usize = 24;
+const _: () = assert!(STACK_FILTER_LIST_CAP >= 18);
 
 struct StackFilterList<'a> {
     tags: [FilterTag<'a>; STACK_FILTER_LIST_CAP],
@@ -1326,6 +1347,12 @@ fn has_non_fisher_valid_filter(
         return true;
     }
     if hap_bias_fires(variant, config) {
+        return true;
+    }
+    if config.noise_model.is_some_and(|nm| !nm.annotate_only)
+        && crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+            .fires
+    {
         return true;
     }
     false
@@ -1734,6 +1761,12 @@ fn collect_valid_filters_into<'a>(
     }
     if hap_bias_fires(variant, config) {
         filters.push(FilterTag::Text("HapBias"));
+    }
+    if config.noise_model.is_some_and(|nm| !nm.annotate_only)
+        && crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+            .fires
+    {
+        filters.push(FilterTag::Text("PolymerNoise"));
     }
 
     let pre_cluster_non_amp_empty = filters.is_empty();
@@ -2215,6 +2248,11 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
             vd > 0,
             exact_tie,
         );
+    }
+    if config.noise_model.is_some() {
+        let nm = crate::noise::evaluate_polymer_noise(variant, config, alt_is_dot);
+        buf.push_str(";ERRP=");
+        push_stripped_compat(buf, nm.errp_r, 6, exact_tie);
     }
 
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
@@ -3137,6 +3175,9 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     if config.methylation {
         writeln!(w, "{DMETH_INFO_HEADER}")?;
     }
+    if config.noise_model.is_some() {
+        writeln!(w, "{ERRP_INFO_HEADER}")?;
+    }
 
     // ports var2vcf_paired.pl:76-93 (zero heap String allocations)
     let mut s_q = crate::types::StackBuf::<64>::new();
@@ -3213,6 +3254,11 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     if let Some(ob) = config.orientation_bias {
         if ob.filter_enabled {
             write_orientation_bias_filter_header(w, ob)?;
+        }
+    }
+    if let Some(nm) = config.noise_model {
+        if !nm.annotate_only {
+            write_polymer_noise_filter_header(w, nm)?;
         }
     }
 
@@ -3930,6 +3976,24 @@ pub fn format_paired_vcf_record(
     } else {
         None
     };
+    let paired_nm = if config.noise_model.is_some() {
+        let nm = crate::noise::evaluate_paired_polymer_noise(
+            v1,
+            v2,
+            end_var,
+            v1_var_allele,
+            status,
+            normal_clean,
+            alt_is_dot,
+            config,
+        );
+        if nm.fires {
+            filters.push(FilterTag::Text("PolymerNoise"));
+        }
+        Some(nm)
+    } else {
+        None
+    };
 
     let (mut gt, mut gtm) = if alt_is_dot {
         ("0/0", "0/0")
@@ -4119,6 +4183,10 @@ pub fn format_paired_vcf_record(
         push_dmeth_info(
             &mut line, ref_msum, ref_mcnt, ref_pos, alt_msum, alt_mcnt, alt_pos, exact_tie,
         );
+    }
+    if let Some(nm) = paired_nm {
+        line.push_str(";ERRP=");
+        push_stripped_compat(&mut line, nm.errp_r, 6, exact_tie);
     }
 
     match (config.orientation_bias.is_some(), config.methylation) {

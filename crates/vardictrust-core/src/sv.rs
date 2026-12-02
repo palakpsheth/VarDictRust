@@ -6211,6 +6211,10 @@ fn subtract_self_ref_at_bp_lo(
                 .hp2
                 .saturating_sub(sub_hp2)
                 .min(cap_u32.saturating_sub(rv.hp1));
+            rv.ps.scale_sub(1.0 - ratio);
+            rv.meth_cnt = ((rv.meth_cnt as f64) * ratio).round() as u64;
+            rv.meth_prob_sum = (((rv.meth_prob_sum as f64) * ratio).round() as u64)
+                .min(rv.meth_cnt.saturating_mul(255));
         }
     }
     if remove_empty {
@@ -6419,6 +6423,10 @@ fn plant_sa_split_candidates(
                         scaled_var.hp2 = ((f64::from(scaled_var.hp2) * ratio).round() as u32)
                             .min(cap_u32.saturating_sub(scaled_var.hp1));
                         scaled_var.ps.scale_sub(1.0 - ratio);
+                        scaled_var.meth_cnt = ((scaled_var.meth_cnt as f64) * ratio).round() as u64;
+                        scaled_var.meth_prob_sum = (((scaled_var.meth_prob_sum as f64) * ratio)
+                            .round() as u64)
+                            .min(scaled_var.meth_cnt.saturating_mul(255));
                     }
                     let vref = crate::variations::get_variation(
                         &mut var_data.non_insertion_variants,
@@ -6469,7 +6477,7 @@ fn plant_sa_split_candidates(
                 );
                 let delta_cov = sa_cnt.saturating_sub(self_tot);
                 let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
-                *cov_slot = (*cov_slot + delta_cov).max(sa_cnt);
+                *cov_slot = cov_slot.saturating_add(delta_cov).max(sa_cnt);
 
                 let desc_key = format!("-{}<inv{}>", cand.svlen, cand.svlen - 100);
                 let existing = var_data
@@ -6514,7 +6522,10 @@ fn plant_sa_split_candidates(
                     self_hp2,
                 );
                 let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
-                *cov_slot = (*cov_slot + sa_cnt - self_tot).max(sa_cnt);
+                *cov_slot = cov_slot
+                    .saturating_add(sa_cnt)
+                    .saturating_sub(self_tot)
+                    .max(sa_cnt);
 
                 let desc_key = format!("+<dup{}>", cand.svlen - 100);
                 let existing = var_data
@@ -6560,7 +6571,10 @@ fn plant_sa_split_candidates(
                     self_hp2,
                 );
                 let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
-                *cov_slot = (*cov_slot + sa_cnt - self_tot).max(sa_cnt);
+                *cov_slot = cov_slot
+                    .saturating_add(sa_cnt)
+                    .saturating_sub(self_tot)
+                    .max(sa_cnt);
 
                 let desc_key = format!("+<ins{}>", cand.svlen);
                 let existing = var_data

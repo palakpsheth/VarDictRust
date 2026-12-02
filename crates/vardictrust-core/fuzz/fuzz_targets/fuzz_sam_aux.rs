@@ -1,7 +1,11 @@
 #![no_main]
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor};
+use std::path::Path;
+use std::sync::OnceLock;
 
+use flate2::read::GzDecoder;
 use libfuzzer_sys::fuzz_target;
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use vardictrust_core::bam::{RecordPreprocessor, SamRecord};
@@ -13,6 +17,41 @@ use vardictrust_core::types::Pos1;
 
 /// Maximum accepted libFuzzer input payload (`8 KiB`) to bound per-iteration runtime.
 const MAX_FUZZ_INPUT_BYTES: usize = 8192;
+
+/// Cached verbatim GRCh38 CpG-island & HiFi ASM reference bytes loaded once from
+/// `fixtures/v120/v120_real_loci.tsv.gz` (`hg008_ont_meth_dmr` + `hg002_hifi_asm_10020969`,
+/// `AGENTS.md §0c`).
+static CACHED_REAL_CPG_REF: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn cached_real_cpg_ref() -> &'static [u8] {
+    CACHED_REAL_CPG_REF.get_or_init(|| {
+        let gz_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/v120/v120_real_loci.tsv.gz");
+        let mut out = Vec::with_capacity(20_480);
+        if let Ok(file) = File::open(gz_path) {
+            let reader = BufReader::new(GzDecoder::new(file));
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(rest) = line.strip_prefix("REF\thg008_ont_meth_dmr\t") {
+                    if let Some(seq_col) = rest.split('\t').nth(3) {
+                        out.extend_from_slice(seq_col.as_bytes());
+                    }
+                } else if let Some(rest) = line.strip_prefix("REF\thg002_hifi_asm_10020969\t") {
+                    if let Some(seq_col) = rest.split('\t').nth(3) {
+                        out.extend_from_slice(seq_col.as_bytes());
+                    }
+                }
+                if out.len() >= 4_096 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            out.len() >= 2_048,
+            "fixtures/v120/v120_real_loci.tsv.gz missing hg008_ont_meth_dmr / hg002_hifi_asm_10020969 REF"
+        );
+        out
+    })
+}
 
 fn decode_compat(mode: u8, mask64: u64) -> CompatProfile {
     match mode % 6 {
@@ -48,8 +87,8 @@ fn exercise_dup_key_switches(config: &Config, seed_byte: u8) {
             (10, CigarKind::SequenceMismatch),
             (hp_len_r, CigarKind::HardClip),
         ],
-        sequence: vec![b'A'; 30],
-        quality_scores: vec![b'I'; 30],
+        sequence: cached_real_cpg_ref()[..30].to_vec(),
+        quality_scores: b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIII".to_vec(),
         mate_reference_name: Some("chr1".to_string()),
         mate_alignment_start: Some(Pos1(aln_start)),
         ..SamRecord::default()
@@ -171,6 +210,10 @@ fuzz_target!(|data: &[u8]| {
     let mut sa_cands = Vec::new();
     let mut cpg_idx = vardictrust_core::methylation::ReadCisCpGIndex::empty();
     let meth_ref = if config.methylation {
+        let real_cpg = cached_real_cpg_ref();
+        let off = usize::from(sam_payload.first().copied().unwrap_or(0))
+            .saturating_mul(7)
+            .min(real_cpg.len().saturating_sub(2_048));
         let mut r = vardictrust_core::reference::Reference::new();
         r.loaded_regions
             .push(vardictrust_core::reference::LoadedRegion {
@@ -178,7 +221,7 @@ fuzz_target!(|data: &[u8]| {
                 sequence_start: 1,
                 sequence_end: 2_048,
             });
-        r.region_sequences.push(b"CGATCGAT".repeat(256));
+        r.region_sequences.push(real_cpg[off..off + 2_048].to_vec());
         Some(r)
     } else {
         None

@@ -17350,6 +17350,15 @@ mod vcf_all_alleles_and_compat_off {
             row_veto.contains("STATUS=Germline;"),
             "1-read normal SA:Z with N_sa_af >= 0.02 must veto StrongSomatic to STATUS=Germline, got: {row_veto}"
         );
+        let mut cfg_veto_tiled = mk_paired_cfg(&bam_n_1read);
+        cfg_veto_tiled.tile_size = Some(3_000);
+        let vcf_veto_tiled =
+            run_core_vcf(&cfg_veto_tiled).expect("1-read normal veto split-tile VCF");
+        assert_eq!(
+            extract_variants(&vcf_veto_tiled),
+            extract_variants(&vcf_veto),
+            "1-read normal SA:Z somatic veto must satisfy Tiled == Untiled across tile_size=3000 seam"
+        );
     }
 
     /// Real-data provenance: `Switch 49` (`sv_downstream_vcf_interop`) zero-warning downstream VCF
@@ -18346,5 +18355,320 @@ mod vcf_all_alleles_and_compat_off {
             !nm_cols[7].contains("DMETH=") && nm_cols[9].ends_with(":.,."),
             "missing ML:B:C must omit INFO/DMETH and emit FORMAT/METH=.,., got: {no_ml_row}"
         );
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002` PacBio Revio HiFi `hg002_hifi_asm_10020969` (`chr20:10021811` `MSI=11`
+    ///   `INS1` homopolymer stutter `VD=3/15`, `AF=0.20 < 0.245` alongside `chr20:10020969 C>A` SNV TP),
+    /// - NIST GIAB `HG008-T|N` ONT R10.4.1 `hg008_ont_stutter_11349710` (`chr20:11349710 T>TA`
+    ///   somatic homopolymer stutter `VD1=4/12`, `VD2=1/8`, `MSI=9/1`),
+    /// - NIST GIAB `HG002` HiFi `hg002_hifi_hp_10990681` (`chr20:10990681 T>TAC` `0/1` TP, `AF=0.3182 >= 0.245`),
+    ///
+    /// Verifies default `--preset hifi|ont` Beta-Binomial `INFO/ERRP` + `FILTER=PolymerNoise`,
+    /// `--noise-model=annotate` vs `--noise-model=off`, `SNV` `ERRP=0` immunity, `BAM == CRAM`,
+    /// `Tiled == Untiled`, `bcftools norm` zero-warning compliance, and live `scratch/g4/v120/` slices!
+    #[test]
+    fn task24_polymer_noise_beta_binomial_hifi_and_paired_ont_stutter_vs_tp_immunity() {
+        use std::process::Command;
+        use vardictrust_core::config::WorkflowPreset;
+        use vardictrust_core::noise::NoiseModelConfig;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // 1. HG002 HiFi `hg002_hifi_asm_10020969`: `Config::from_preset(Hifi)` enables `noise_model` by default!
+        //    Keep 3 of the 5 `+3` (`G>GTTT`) stutter reads at `chr20:10021810` (`local 14163`, `MSI=14/1`, where legacy
+        //    `MSI12`/`LongMSI` miss `len_diff=3 != msint=1`) alongside all 7 `+2` (`G>GTT`) `0/1` reads and 6 `+1`/anchor reads
+        //    (`DP=16, VD(G>GTTT)=3/16=0.1875 < 0.245`):
+        //    - `chr20:10020969 C>A` (`local_snv`) SNV TP gets `ERRP=0` & `FILTER=PASS`!
+        //    - `chr20:10021810 G>GTT` (`local_stutter`) `0/1` TP gets `ERRP < 0.005` & `FILTER=PASS`!
+        //    - `chr20:10021810 G>GTTT` (`local_stutter`) multi-unit homopolymer stutter gets `FILTER=PolymerNoise`!
+        let asm_ref = loci.refs.get("hg002_hifi_asm_10020969").unwrap();
+        let asm_raw = loci.sam_groups.get("hg002_hifi_asm_10020969").unwrap();
+        let mut asm_owned: Vec<String> = Vec::new();
+        let mut kept_plus3 = 0usize;
+        for s in asm_raw {
+            let is_plus3 = s.starts_with("m84039_231005_222902_s1/76288297/ccs\t")
+                || s.starts_with("m84039_230928_213653_s3/195691717/ccs\t")
+                || s.starts_with("m84039_231005_222902_s1/265227742/ccs\t")
+                || s.starts_with("m84039_231005_222902_s1/149426786/ccs\t")
+                || s.starts_with("m84039_230928_213653_s3/261100403/ccs\t");
+            if is_plus3 {
+                if kept_plus3 < 3 {
+                    kept_plus3 += 1;
+                    asm_owned.push(s.clone());
+                }
+            } else {
+                asm_owned.push(s.clone());
+            }
+        }
+        let first_h2 = &asm_raw[0];
+        for i in 0..3 {
+            let mut cols: Vec<String> = first_h2.split('\t').map(String::from).collect();
+            cols[0] = format!("{}_bg{i}", cols[0]);
+            asm_owned.push(cols.join("\t"));
+        }
+        let asm_sams: Vec<&str> = asm_owned.iter().map(String::as_str).collect();
+        let (fa_hifi, bam_hifi) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "t24_hifi_stutter",
+            asm_ref,
+            &asm_sams,
+        );
+        let cram_hifi = common::write_cram_from_bam_and_fasta(
+            dir.path(),
+            "t24_hifi_stutter",
+            &fa_hifi,
+            &bam_hifi,
+        );
+        let local_snv = 10_020_969usize - (asm_ref.start1 - 1);
+        let local_stutter = 10_021_810usize - (asm_ref.start1 - 1); // 14163 (G>GTT PASS + G>GTTT PolymerNoise)
+
+        let mut cfg_hifi = Config::from_preset(WorkflowPreset::Hifi);
+        cfg_hifi.reference = fa_hifi.to_string_lossy().into_owned();
+        cfg_hifi.bam = bam_hifi.to_string_lossy().into_owned();
+        cfg_hifi.sample = "HG002".to_string();
+        cfg_hifi.sample_explicit = true;
+        cfg_hifi.region = Some(format!("chr20:1-{}", asm_ref.seq.len()));
+        cfg_hifi.vcf_all_alleles = true;
+        cfg_hifi.methylation = true;
+
+        let vcf_hifi_bam = run_core_vcf(&cfg_hifi).expect("HiFi BAM with default noise_model");
+        let mut cfg_hifi_tiled = cfg_hifi.clone();
+        cfg_hifi_tiled.tile_size = Some(3_000);
+        let vcf_hifi_tiled = run_core_vcf(&cfg_hifi_tiled).expect("HiFi tiled");
+        let mut cfg_hifi_cram = cfg_hifi.clone();
+        cfg_hifi_cram.bam = cram_hifi.to_string_lossy().into_owned();
+        let vcf_hifi_cram = run_core_vcf(&cfg_hifi_cram).expect("HiFi CRAM");
+
+        assert!(vcf_hifi_bam.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(vcf_hifi_bam.contains("##FILTER=<ID=PolymerNoise,Description=\"Repeat-unit polymer stutter artifact (ERRP >= 0.005)\">"));
+        assert_eq!(
+            extract_variants(&vcf_hifi_bam),
+            extract_variants(&vcf_hifi_tiled),
+            "Tiled == Untiled required for --preset hifi with noise_model + methylation"
+        );
+        assert_eq!(
+            extract_variants(&vcf_hifi_bam),
+            extract_variants(&vcf_hifi_cram),
+            "BAM == CRAM required for --preset hifi with noise_model + methylation"
+        );
+
+        let rows_hifi = extract_variants(&vcf_hifi_bam);
+        let snv_row = rows_hifi
+            .iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_snv}\t.\tC\tA\t")))
+            .expect("chr20:10020969 C>A SNV TP row");
+        assert_eq!(snv_row.split('\t').nth(6).unwrap(), "PASS");
+        assert!(
+            snv_row.split('\t').nth(7).unwrap().contains(";ERRP=0"),
+            "SNV TP must have exact ;ERRP=0 immunity, got: {snv_row}"
+        );
+
+        let gtt_tp_row = rows_hifi
+            .iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_stutter}\t.\tG\tGTT\t")))
+            .expect("14163 G>GTT true 0/1 allele");
+        assert_eq!(
+            gtt_tp_row.split('\t').nth(6).unwrap(),
+            "PASS",
+            "14163 G>GTT must stay PASS: {gtt_tp_row}"
+        );
+
+        let stutter_row = rows_hifi
+            .iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_stutter}\t.\tG\tGTTT\t")))
+            .unwrap_or_else(|| {
+                panic!("expected G>GTTT stutter row at {local_stutter} in:\n{vcf_hifi_bam}")
+            });
+        let st_cols: Vec<&str> = stutter_row.split('\t').collect();
+        assert!(
+            st_cols[6].split(';').any(|f| f == "PolymerNoise"),
+            "chr20:10021810 (local {local_stutter}) G>GTTT stutter must get FILTER=PolymerNoise, got: {stutter_row}"
+        );
+        let st_errp: f64 = st_cols[7]
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("ERRP="))
+            .expect("ERRP present")
+            .parse()
+            .unwrap();
+        assert!(
+            (0.005..=1.0).contains(&st_errp),
+            "expected ERRP in [0.005, 1.0], got {st_errp}: {stutter_row}"
+        );
+
+        // `--noise-model=annotate` keeps `;ERRP=` but omits `##FILTER=<ID=PolymerNoise,...>` and `PolymerNoise`!
+        let mut cfg_hifi_ann = cfg_hifi.clone();
+        cfg_hifi_ann.noise_model = Some(NoiseModelConfig::annotate());
+        let vcf_hifi_ann = run_core_vcf(&cfg_hifi_ann).expect("HiFi annotate");
+        assert!(vcf_hifi_ann.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(!vcf_hifi_ann.contains("##FILTER=<ID=PolymerNoise,"));
+        let ann_stutter = extract_variants(&vcf_hifi_ann)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_stutter}\t.\tG\tGTTT\t")))
+            .unwrap();
+        assert!(
+            !ann_stutter
+                .split('\t')
+                .nth(6)
+                .unwrap()
+                .split(';')
+                .any(|f| f == "PolymerNoise"),
+            "annotate mode must never stamp PolymerNoise: {ann_stutter}"
+        );
+        assert!(ann_stutter.contains(";ERRP="));
+
+        // `--noise-model=off` (`None`) omits `##INFO=<ID=ERRP,...>`, `##FILTER=<ID=PolymerNoise,...>`, and `;ERRP=`!
+        let mut cfg_hifi_off = cfg_hifi.clone();
+        cfg_hifi_off.noise_model = None;
+        let vcf_hifi_off = run_core_vcf(&cfg_hifi_off).expect("HiFi noise_model=off");
+        assert!(!vcf_hifi_off.contains("ID=ERRP,"));
+        assert!(!vcf_hifi_off.contains("ID=PolymerNoise,"));
+        assert!(!vcf_hifi_off.contains(";ERRP="));
+
+        // Genuine GIAB `0/1` TP `chr20:10990681 T>TAC` (`AF=0.3182 >= 0.245`) stays `PASS` under `Config::from_preset(Hifi)`!
+        let hp_ref = loci.refs.get("hg002_hifi_hp_10990681").unwrap();
+        let hp_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_hp_10990681")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_hp, bam_hp) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "t24_hp_tp", hp_ref, &hp_sams);
+        let local_hp_tp = 10_990_681usize - (hp_ref.start1 - 1);
+        let mut cfg_hp_tp = Config::from_preset(WorkflowPreset::Hifi);
+        cfg_hp_tp.reference = fa_hp.to_string_lossy().into_owned();
+        cfg_hp_tp.bam = bam_hp.to_string_lossy().into_owned();
+        cfg_hp_tp.sample = "HG002".to_string();
+        cfg_hp_tp.sample_explicit = true;
+        cfg_hp_tp.region = Some(format!("chr20:{}-{}", local_hp_tp - 40, local_hp_tp + 40));
+        let vcf_hp_tp = run_core_vcf(&cfg_hp_tp).expect("HiFi TP with default noise_model");
+        let hp_tp_row = extract_variants(&vcf_hp_tp)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_hp_tp}\t.\tT\tTAC\t")))
+            .expect("chr20:10990681 T>TAC TP row");
+        assert_eq!(
+            hp_tp_row.split('\t').nth(6).unwrap(),
+            "PASS",
+            "GIAB 0/1 TP chr20:10990681 T>TAC must stay PASS under default --preset hifi noise_model: {hp_tp_row}"
+        );
+
+        // 2. Paired HG008-T|N ONT R10.4.1 `hg008_ont_stutter_11349710` (`chr20:11349710 T>TA`, `VD1=4/12, VD2=1/8, MSI=9/1`):
+        let ont_ref = loci.refs.get("hg008_ont_stutter_11349710").unwrap();
+        let ont_t_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_ont_t_stutter_11349710")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let ont_n_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_ont_n_stutter_11349710")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_ont, bam_ont_t) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "t24_ont_t", ont_ref, &ont_t_sams);
+        let (_fa_ont_n, bam_ont_n) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "t24_ont_n", ont_ref, &ont_n_sams);
+        let local_ont_stut = 11_349_710usize - (ont_ref.start1 - 1);
+
+        let mut cfg_ont = Config::from_preset(WorkflowPreset::Ont);
+        cfg_ont.reference = fa_ont.to_string_lossy().into_owned();
+        cfg_ont.bam = format!("{}|{}", bam_ont_t.display(), bam_ont_n.display());
+        cfg_ont.sample = "HG008_T|HG008_N".to_string();
+        cfg_ont.sample_explicit = true;
+        cfg_ont.region = Some(format!(
+            "chr20:{}-{}",
+            local_ont_stut - 80,
+            local_ont_stut + 80
+        ));
+        cfg_ont.fisher = true;
+        cfg_ont.vcf_paired_strict = true;
+        cfg_ont.min_reads = 3;
+        cfg_ont.vcf_min_vd = Some(vardictrust_core::config::VcfThreshold::new(3));
+
+        let vcf_ont = run_core_vcf(&cfg_ont).expect("paired ONT stutter VCF");
+        let mut cfg_ont_tiled = cfg_ont.clone();
+        cfg_ont_tiled.tile_size = Some(64);
+        let vcf_ont_tiled = run_core_vcf(&cfg_ont_tiled).expect("paired ONT tiled VCF");
+        assert!(vcf_ont.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(vcf_ont.contains("##FILTER=<ID=PolymerNoise,"));
+        assert_eq!(
+            extract_variants(&vcf_ont),
+            extract_variants(&vcf_ont_tiled),
+            "Paired ONT PolymerNoise must satisfy Tiled == Untiled"
+        );
+        let ont_stut_row = extract_variants(&vcf_ont)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_ont_stut}\t.\tT\tTA\t")))
+            .unwrap_or_else(|| {
+                panic!("expected paired ONT T>TA stutter row at {local_ont_stut} in:\n{vcf_ont}")
+            });
+        assert!(
+            ont_stut_row
+                .split('\t')
+                .nth(6)
+                .unwrap()
+                .split(';')
+                .any(|f| f == "PolymerNoise"),
+            "paired ONT chr20:11349710 T>TA stutter must get FILTER=PolymerNoise, got: {ont_stut_row}"
+        );
+
+        if let Some(bcftools) = find_bcftools_bin() {
+            for (tag, fa, vcf_txt) in [
+                ("hifi_nm", &fa_hifi, &vcf_hifi_bam),
+                ("ont_nm", &fa_ont, &vcf_ont),
+            ] {
+                let p = dir.path().join(format!("{tag}.vcf"));
+                std::fs::write(&p, vcf_txt).unwrap();
+                let norm = Command::new(&bcftools)
+                    .args([
+                        "norm",
+                        "-f",
+                        fa.to_str().unwrap(),
+                        "-c",
+                        "s",
+                        p.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&norm.stderr);
+                assert!(
+                    norm.status.success() && !stderr.to_ascii_lowercase().contains("warn"),
+                    "bcftools norm failed or warned on {tag}:\n{stderr}"
+                );
+            }
+        }
+
+        // 3. Live on-disk verification on `scratch/g4/v120/` when staged:
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let live_ref = root.join("scratch/g4/ref/giabv3/GRCh38_GIABv3.fa");
+        let live_ont_t = root.join("scratch/g4/v120/ont/HG008-T.ont.chr20_10_11p5M.bam");
+        let live_ont_n = root.join("scratch/g4/v120/ont/HG008-N.ont.chr20_10_11p5M.bam");
+        if live_ref.exists() && live_ont_t.exists() && live_ont_n.exists() {
+            let mut live_ont_cfg = Config::from_preset(WorkflowPreset::Ont);
+            live_ont_cfg.reference = live_ref.to_string_lossy().into_owned();
+            live_ont_cfg.bam = format!("{}|{}", live_ont_t.display(), live_ont_n.display());
+            live_ont_cfg.sample = "HG008_T|HG008_N".to_string();
+            live_ont_cfg.sample_explicit = true;
+            live_ont_cfg.region = Some("chr20:11278680-11278740".to_string());
+            live_ont_cfg.fisher = true;
+            live_ont_cfg.vcf_paired_strict = true;
+            let live_tp_vcf = run_core_vcf(&live_ont_cfg).expect("live HG008 ONT TP VCF");
+            let live_tp_row = extract_variants(&live_tp_vcf)
+                .into_iter()
+                .find(|r| r.starts_with("chr20\t11278708\t.\tA\tAT\t"))
+                .expect("live HG008.ont somatic TP chr20:11278708 A>AT");
+            assert_eq!(
+                live_tp_row.split('\t').nth(6).unwrap(),
+                "PASS",
+                "live HG008.ont somatic TP chr20:11278708 A>AT must stay PASS: {live_tp_row}"
+            );
+        }
     }
 }

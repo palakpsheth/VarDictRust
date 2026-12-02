@@ -700,13 +700,13 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn(f"sha256: {'d4' * 32}", txt_def)
             self.assertIn("  license: MIT\n", txt_def)
             default_ver_tuple = tuple(int(x) for x in default_ver.split("."))
-            expected_def_switches = "48 switches" if default_ver_tuple >= (1, 2, 1) else "42 switches"
+            expected_def_switches = "49 switches" if default_ver_tuple >= (1, 2, 1) else "42 switches"
             self.assertIn(expected_def_switches, txt_def)
             self.assertIn("fgumi/fgbio consensus-BAM/CRAM interop", txt_def)
             self.assertIn("--preset wgs|wes|amplicon|ctdna|hifi|ont", txt_def)
             self.assertIn("--orientation-bias", txt_def)
 
-            # 1c) Explicit 1.2.0 keeps 42 switches (certified v1.2.0 dossier) while >= 1.2.1 emits 48 switches (Wave-8)
+            # 1c) Explicit 1.2.0 keeps 42 switches (certified v1.2.0 dossier) while >= 1.2.1 emits 49 switches (Wave-8 + Phase-2)
             r120 = subprocess.run(
                 [
                     "bash",
@@ -725,7 +725,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertEqual(r120.returncode, 0, f"prepare_bioconda_pr.sh 1.2.0 failed:\n{r120.stderr}")
             txt120 = tmp_meta.read_text(encoding="utf-8")
             self.assertIn("42 switches", txt120)
-            self.assertNotIn("48 switches", txt120)
+            self.assertNotIn("49 switches", txt120)
 
             r121 = subprocess.run(
                 [
@@ -744,7 +744,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             )
             self.assertEqual(r121.returncode, 0, f"prepare_bioconda_pr.sh 1.2.1 failed:\n{r121.stderr}")
             txt121 = tmp_meta.read_text(encoding="utf-8")
-            self.assertIn("48 switches", txt121)
+            self.assertIn("49 switches", txt121)
             self.assertNotIn("42 switches", txt121)
 
             # 2) 1.1.0 transitions cleanly to pure MIT + 32 switches + presets + -sp

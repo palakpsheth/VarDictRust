@@ -894,6 +894,7 @@ mod tests {
                 alt_meth_cnt,
                 ref_meth_sum,
                 ref_meth_cnt,
+                is_hotspot,
             } = a;
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
@@ -951,6 +952,7 @@ mod tests {
             assert_eq!(alt_meth_cnt, &b.alt_meth_cnt);
             assert_eq!(ref_meth_sum, &b.ref_meth_sum);
             assert_eq!(ref_meth_cnt, &b.ref_meth_cnt);
+            assert_eq!(is_hotspot, &b.is_hotspot);
         }
 
         let mut parity_map = crate::javamap::JavaHashMap::new();
