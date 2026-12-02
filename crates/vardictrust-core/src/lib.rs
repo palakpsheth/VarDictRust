@@ -812,7 +812,7 @@ fn build_simple_split_var_identities(
             if v0.null_record && v1.start_pos == 0 && v1.end_pos == 0 && !v1.null_record {
                 let origin_pos = v0.start_pos;
                 let s_pos = v2.start_pos;
-                let e_pos = v2.end_pos;
+                let e_pos = v2.symbolic_sv_discriminant();
                 let r_all = &v2.ref_allele;
                 let v_all = &v2.var_allele;
                 for kind in [1u8, 2u8, 0u8] {
@@ -834,7 +834,7 @@ fn build_simple_split_var_identities(
             out.push(SplitVarIdentity {
                 origin_pos: v.start_pos,
                 start_pos: v.start_pos,
-                end_pos: v.end_pos,
+                end_pos: v.symbolic_sv_discriminant(),
                 ref_allele: v.ref_allele.clone(),
                 var_allele: v.var_allele.clone(),
                 null_record: v.null_record,
@@ -854,7 +854,7 @@ fn build_simple_seam_split_var_identities(
         .map(|(origin_pos, v)| SplitVarIdentity {
             origin_pos: *origin_pos,
             start_pos: v.start_pos,
-            end_pos: v.end_pos,
+            end_pos: v.symbolic_sv_discriminant(),
             ref_allele: v.ref_allele.clone(),
             var_allele: v.var_allele.clone(),
             null_record: v.null_record,
@@ -1530,7 +1530,7 @@ fn run_pipeline_on_records_ext_with_sa(
             parser.set_live_read_counts(preprocessor.total_reads, preprocessor.duplicate_reads);
         }
     }
-    let (mut sa_candidates, mut sa_seen_votes) = parser.take_sa_state();
+    let (mut sa_candidates, _sa_seen_votes) = parser.take_sa_state();
     let mut var_data = parser.into_variation_data_unrebalanced();
     var_data.split_parent_end = parent_original_end;
     if let Some(post_max) = post_pileup_max_read_length {
@@ -1563,7 +1563,6 @@ fn run_pipeline_on_records_ext_with_sa(
             crate::sv::find_all_sv_paths_with_sa(
                 &mut var_data,
                 &mut sa_candidates,
-                &mut sa_seen_votes,
                 bam_paths,
                 reference,
                 chr,
@@ -7417,7 +7416,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                         let sv_disc = v.symbolic_sv_discriminant();
                         let all_alleles = if config.vcf_all_alleles {
                             Some(AllAllelesMeta::from_owned_boxed(
-                                v.end_pos,
+                                sv_disc,
                                 v.ref_allele,
                                 v.var_allele,
                                 0,
@@ -7748,7 +7747,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                         let sv_disc = v.symbolic_sv_discriminant();
                         let all_alleles = if config_clone.vcf_all_alleles {
                             Some(AllAllelesMeta::from_owned_boxed(
-                                v.end_pos,
+                                sv_disc,
                                 v.ref_allele,
                                 v.var_allele,
                                 0,
@@ -7800,7 +7799,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                     let sv_disc = v.symbolic_sv_discriminant();
                     let all_alleles = if config_clone.vcf_all_alleles {
                         Some(AllAllelesMeta::from_owned_boxed(
-                            v.end_pos,
+                            sv_disc,
                             v.ref_allele,
                             v.var_allele,
                             0,
@@ -8508,7 +8507,7 @@ fn run_amplicon<W: EngineWriter>(
                     let sv_disc = av.variant.symbolic_sv_discriminant();
                     let all_alleles = if config_clone.vcf_all_alleles {
                         Some(AllAllelesMeta::from_owned_boxed(
-                            av.variant.end_pos,
+                            sv_disc,
                             av.variant.ref_allele,
                             av.variant.var_allele,
                             0,
@@ -8646,7 +8645,7 @@ fn run_amplicon<W: EngineWriter>(
                                 let sv_disc = av.variant.symbolic_sv_discriminant();
                                 let all_alleles = if config.vcf_all_alleles {
                                     Some(AllAllelesMeta::from_owned_boxed(
-                                        av.variant.end_pos,
+                                        sv_disc,
                                         av.variant.ref_allele,
                                         av.variant.var_allele,
                                         0,
@@ -8930,7 +8929,7 @@ fn run_somatic<W: EngineWriter>(
                 let id = SplitVarIdentity {
                     origin_pos,
                     start_pos: sv.variant1.start_pos,
-                    end_pos: sv.variant1.end_pos,
+                    end_pos: sv.variant1.symbolic_sv_discriminant(),
                     ref_allele: sv.variant1.ref_allele.clone(),
                     var_allele: sv.variant1.var_allele.clone(),
                     null_record: sv.variant1.null_record,
@@ -8957,10 +8956,11 @@ fn run_somatic<W: EngineWriter>(
         } else {
             let mut rows = Vec::with_capacity(somatic_variants.len());
             for (origin_pos, sv) in somatic_variants {
+                let sv_disc = sv.variant1.symbolic_sv_discriminant();
                 let id = SplitVarIdentity {
                     origin_pos,
                     start_pos: sv.variant1.start_pos,
-                    end_pos: sv.variant1.end_pos,
+                    end_pos: sv_disc,
                     ref_allele: sv.variant1.ref_allele.clone(),
                     var_allele: sv.variant1.var_allele.clone(),
                     null_record: sv.variant1.null_record,
@@ -8988,10 +8988,9 @@ fn run_somatic<W: EngineWriter>(
                             config,
                         ))
                     };
-                    let sv_disc = sv.variant1.symbolic_sv_discriminant();
                     let all_alleles = if config.vcf_all_alleles {
                         Some(AllAllelesMeta::from_owned_boxed(
-                            sv.variant1.end_pos,
+                            sv_disc,
                             sv.variant1.ref_allele,
                             sv.variant1.var_allele,
                             0,
@@ -9612,7 +9611,7 @@ fn run_somatic<W: EngineWriter>(
                         let id = SplitVarIdentity {
                             origin_pos: sv.variant1.start_pos,
                             start_pos: sv.variant1.start_pos,
-                            end_pos: sv.variant1.end_pos,
+                            end_pos: sv.variant1.symbolic_sv_discriminant(),
                             ref_allele: sv.variant1.ref_allele.clone(),
                             var_allele: sv.variant1.var_allele.clone(),
                             null_record: sv.variant1.null_record,
@@ -9639,10 +9638,11 @@ fn run_somatic<W: EngineWriter>(
             } else if is_split_tile {
                 let mut rows = Vec::with_capacity(somatic_variants.len());
                 for sv in somatic_variants {
+                    let sv_disc = sv.variant1.symbolic_sv_discriminant();
                     let id = SplitVarIdentity {
                         origin_pos: sv.variant1.start_pos,
                         start_pos: sv.variant1.start_pos,
-                        end_pos: sv.variant1.end_pos,
+                        end_pos: sv_disc,
                         ref_allele: sv.variant1.ref_allele.clone(),
                         var_allele: sv.variant1.var_allele.clone(),
                         null_record: sv.variant1.null_record,
@@ -9674,10 +9674,9 @@ fn run_somatic<W: EngineWriter>(
                                 &config_clone,
                             ))
                         };
-                        let sv_disc = sv.variant1.symbolic_sv_discriminant();
                         let all_alleles = if config_clone.vcf_all_alleles {
                             Some(AllAllelesMeta::from_owned_boxed(
-                                sv.variant1.end_pos,
+                                sv_disc,
                                 sv.variant1.ref_allele,
                                 sv.variant1.var_allele,
                                 0,
@@ -10047,8 +10046,9 @@ fn build_unsplit_somatic_vcf_candidates(
             let record = Some(crate::output::vcf::format_paired_vcf_record(
                 &sv, chr, config,
             ));
+            let sv_disc = sv.variant1.symbolic_sv_discriminant();
             let all_alleles = Some(AllAllelesMeta::from_owned_boxed(
-                sv.variant1.end_pos,
+                sv_disc,
                 sv.variant1.ref_allele,
                 sv.variant1.var_allele,
                 0,

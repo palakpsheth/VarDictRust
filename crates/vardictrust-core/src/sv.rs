@@ -5329,11 +5329,9 @@ pub fn find_all_sv_paths(
     chromosomes_lengths: &HashMap<String, usize>,
 ) -> Result<(), VardictError> {
     let mut empty_sa = Vec::new();
-    let mut empty_votes = SaVoteFilterSet::default();
     find_all_sv_paths_with_sa(
         var_data,
         &mut empty_sa,
-        &mut empty_votes,
         bam_paths,
         reference,
         chr,
@@ -5348,12 +5346,11 @@ pub fn find_all_sv_paths(
 /// `SA:Z` split-read chaining (`Task 2.2`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "threads per-tile SA:Z candidates and deduplication set alongside find_all_sv_paths"
+    reason = "threads per-tile SA:Z candidates alongside find_all_sv_paths"
 )]
 pub(crate) fn find_all_sv_paths_with_sa(
     var_data: &mut crate::variations::VariationData,
     sa_candidates: &mut [SaSvCandidate],
-    _sa_seen_votes: &mut SaVoteFilterSet,
     bam_paths: &[String],
     reference: &mut Reference,
     chr: &str,

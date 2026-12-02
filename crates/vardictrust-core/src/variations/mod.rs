@@ -1825,7 +1825,8 @@ where
             for &idx in slot.as_slice() {
                 if let Some(cur) = out.get(idx) {
                     if let Some((_, cur_allele, cur_score)) = classify(cur) {
-                        if cur_allele.end_pos == cand_allele.end_pos
+                        if cur_allele.symbolic_sv_discriminant()
+                            == cand_allele.symbolic_sv_discriminant()
                             && cur_allele.ref_allele == cand_allele.ref_allele
                             && cur_allele.var_allele == cand_allele.var_allele
                         {

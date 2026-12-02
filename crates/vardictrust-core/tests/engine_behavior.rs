@@ -18763,5 +18763,114 @@ mod vcf_all_alleles_and_compat_off {
             "vetoed normal FORMAT must populate non-zero QUAL/MQ/PMEAN/BIAS, got: {}",
             cols[10]
         );
+
+        // 3. Co-localized `<INS>` alleles of distinct `SVLEN` (`120 bp` vs `360 bp`) at the exact same
+        //    anchor (`local 9000`) must BOTH survive under `--vcf-all-alleles` (`AllAllelesMeta` /
+        //    `SpillableVcfAccumulator`) AND across split-tile `.var` deduplication (`SplitVarDeduper`),
+        //    both in single-sample and paired somatic modes!
+        let wt_rows: Vec<&str> = inv_sams
+            .iter()
+            .copied()
+            .filter(|s| !s.contains("\tSA:Z:"))
+            .collect();
+        let mut two_ins_sams: Vec<String> = vec![wt_rows[0].to_string(), wt_rows[1].to_string()];
+        let g_anchor = inv_ref.start1 + 8_999; // local 9000
+        let g_left = g_anchor - 999;
+        let g_right = g_anchor + 1;
+        for (ins_len, n_copies, tag) in [(120usize, 3usize, "ins120"), (360usize, 4usize, "ins360")]
+        {
+            for copy_idx in 0..n_copies {
+                let raw = wt_rows[2 + (copy_idx % 2)];
+                let rcols: Vec<&str> = raw.split('\t').collect();
+                let seq = rcols[9];
+                let qual = rcols[10];
+                let qname = format!("{}_{tag}_{copy_idx}", rcols[0]);
+                let tail_s = seq.len() - 1_000;
+                let lead_s = 1_000 + ins_len;
+                let trail_s = seq.len() - (2_000 + ins_len);
+                let cig_a = format!("1000M{tail_s}S");
+                let cig_b = format!("{lead_s}S1000M{trail_s}S");
+                two_ins_sams.push(format!(
+                    "{qname}\t0\tchr20\t{g_left}\t60\t{cig_a}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_right},+,{cig_b},60,0;"
+                ));
+                two_ins_sams.push(format!(
+                    "{qname}\t2048\tchr20\t{g_right}\t60\t{cig_b}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_left},+,{cig_a},60,0;"
+                ));
+            }
+        }
+        let two_ins_refs: Vec<&str> = two_ins_sams.iter().map(String::as_str).collect();
+        let (fa_2i, bam_2i) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "wavec_2ins",
+            inv_ref,
+            &two_ins_refs,
+        );
+        let cfg_2ins_all = Config {
+            reference: fa_2i.to_string_lossy().into_owned(),
+            bam: bam_2i.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+            tile_size: Some(8_500),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            vcf_all_alleles: true,
+            min_reads: 3,
+            freq: 0.05,
+            af_threshold: 0.05,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+        let vcf_2ins_all = run_core_vcf(&cfg_2ins_all).expect("vcf_all_alleles 2 <INS>");
+        let ins_vcf_rows: Vec<String> = extract_variants(&vcf_2ins_all)
+            .into_iter()
+            .filter(|r| r.contains("\t<INS>\t"))
+            .collect();
+        assert!(
+            ins_vcf_rows.iter().any(|r| r.contains(";SVLEN=120;"))
+                && ins_vcf_rows.iter().any(|r| r.contains(";SVLEN=360;")),
+            "--vcf-all-alleles must retain BOTH co-localized <INS> SVLEN=120 and SVLEN=360, got: {ins_vcf_rows:?}"
+        );
+        let var_2ins_tiled = run_core_var(&cfg_2ins_all).expect("tiled .var 2 <INS>");
+        let ins_var_rows: Vec<&str> = var_2ins_tiled
+            .lines()
+            .filter(|l| l.contains("\t<INS>\t"))
+            .collect();
+        assert_eq!(
+            ins_var_rows.len(),
+            2,
+            "SplitVarDeduper must retain BOTH co-localized <INS> rows across split tiles, got: {ins_var_rows:?}"
+        );
+
+        let (_fa_wt, bam_wt) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "wavec_2ins_n", inv_ref, &wt_rows);
+        let mut cfg_2ins_paired = cfg_2ins_all.clone();
+        cfg_2ins_paired.bam = format!("{}|{}", bam_2i.display(), bam_wt.display());
+        cfg_2ins_paired.sample = "TUMOR|NORMAL".to_string();
+        cfg_2ins_paired.fisher = true;
+        let vcf_2ins_paired =
+            run_core_vcf(&cfg_2ins_paired).expect("paired vcf_all_alleles 2 <INS>");
+        let ins_paired_vcf: Vec<String> = extract_variants(&vcf_2ins_paired)
+            .into_iter()
+            .filter(|r| r.contains("\t<INS>\t"))
+            .collect();
+        assert!(
+            ins_paired_vcf.iter().any(|r| r.contains(";SVLEN=120;"))
+                && ins_paired_vcf.iter().any(|r| r.contains(";SVLEN=360;")),
+            "paired --vcf-all-alleles must retain BOTH co-localized <INS> SVLEN=120 and SVLEN=360, got: {ins_paired_vcf:?}"
+        );
+        let var_2ins_paired = run_core_var(&cfg_2ins_paired).expect("paired tiled .var 2 <INS>");
+        let ins_paired_var: Vec<&str> = var_2ins_paired
+            .lines()
+            .filter(|l| l.contains("\t<INS>\t"))
+            .collect();
+        assert_eq!(
+            ins_paired_var.len(),
+            2,
+            "paired SplitVarDeduper must retain BOTH co-localized <INS> rows across split tiles, got: {ins_paired_var:?}"
+        );
     }
 }

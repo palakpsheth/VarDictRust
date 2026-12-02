@@ -2242,7 +2242,8 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     out_v.alt_hp1 = ah1;
                     out_v.alt_hp2 = ah2;
                     if out_v.pos_coverage > 0 {
-                        out_v.alt_meth_sum = cand.sum_am_sum;
+                        out_v.alt_meth_sum =
+                            cand.sum_am_sum.min(cand.sum_am_cnt.saturating_mul(255));
                         out_v.alt_meth_cnt = cand.sum_am_cnt;
                     } else {
                         out_v.alt_meth_sum = 0;
