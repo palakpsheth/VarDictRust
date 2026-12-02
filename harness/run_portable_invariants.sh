@@ -646,12 +646,23 @@ def gate5_v120_umi_ffpe_longread() -> str:
                     cols[7] = str(max(1, min(ref_len, pnext_g - offset)))
             pos_local = int(cols[3]) - offset
             cols[3] = str(pos_local)
-            for tok in cols[11:]:
+            for ti in range(11, len(cols)):
+                tok = cols[ti]
                 if tok.startswith("RG:Z:"):
                     rg_id = tok[5:]
                     if rg_id not in seen_rgs:
                         seen_rgs.add(rg_id)
                         hdr.append(f"@RG\tID:{rg_id}\tSM:{stem}")
+                elif tok.startswith("SA:Z:"):
+                    sa_segs: list[str] = []
+                    for seg in tok[5:].split(";"):
+                        if not seg:
+                            continue
+                        sp = seg.split(",")
+                        if len(sp) >= 6 and sp[0] == chrom:
+                            sp[1] = str(max(1, int(sp[1]) - offset))
+                        sa_segs.append(",".join(sp))
+                    cols[ti] = "SA:Z:" + ";".join(sa_segs) + (";" if sa_segs else "")
             rows.append((pos_local, "\t".join(cols)))
         rows.sort(key=lambda x: x[0])
         sam_txt = "\n".join(hdr + [r for _, r in rows]) + "\n"
@@ -864,8 +875,10 @@ def gate5_v120_umi_ffpe_longread() -> str:
     )
     audit_universal("g5_hifi_inv", inv_txt, fa_inv, "simple")
     k_inv = (chr_inv, 10807816 - off_inv, "T", "<INV>")
-    if idx_vcf(inv_txt)[k_inv][6] != "PASS":
-        raise AssertionError("Gate 5 SA:Z chr20:10807816 <INV> PASS recall failed")
+    inv_row_c = idx_vcf(inv_txt)[k_inv]
+    exp_end_inv = 10808434 - off_inv
+    if inv_row_c[6] != "PASS" or f";END={exp_end_inv};" not in inv_row_c[7] or ";SVLEN=618;" not in inv_row_c[7]:
+        raise AssertionError(f"Gate 5 SA:Z chr20:10807816 <INV> local END={exp_end_inv} / SVLEN=618 check failed: {inv_row_c}")
     inv_vcf_p = os.path.join(tmp, "g5_inv.vcf")
     bnd_vcf_p = os.path.join(tmp, "g5_sv196_bnd.vcf")
     sv196_row = next(r for r in vcfs["hg008_v06_sv_chr20"] if "\tSV_196\t" in r).split("\t")[:8]
