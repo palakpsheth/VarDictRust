@@ -2576,6 +2576,11 @@ pub fn realigndel(
                                     h_mut.f1r2 = 0;
                                     h_mut.f2r1 = 0;
                                     h_mut.duplex_cnt = 0;
+                                    h_mut.hp1 = 0;
+                                    h_mut.hp2 = 0;
+                                    h_mut.ps = crate::variations::PhaseSetCounts::new();
+                                    h_mut.meth_prob_sum = 0;
+                                    h_mut.meth_cnt = 0;
                                     crate::variations::util::correct_cnt(h_mut);
                                 }
                             }
@@ -6208,6 +6213,19 @@ fn add_var_factor(vref: &mut crate::variations::Variation, factor_f: f64) {
     vref.duplex_cnt = i64::from(vref.duplex_cnt)
         .saturating_add((factor_f * f64::from(vref.duplex_cnt)) as i64)
         .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.hp1 = i64::from(vref.hp1)
+        .saturating_add((factor_f * f64::from(vref.hp1)) as i64)
+        .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.hp2 = i64::from(vref.hp2)
+        .saturating_add((factor_f * f64::from(vref.hp2)) as i64)
+        .clamp(0, i64::from(u32::MAX)) as u32;
+    vref.ps.scale_add(factor_f);
+    vref.meth_prob_sum = (vref.meth_prob_sum as i128)
+        .saturating_add((factor_f * vref.meth_prob_sum as f64) as i128)
+        .clamp(0, i128::from(u64::MAX)) as u64;
+    vref.meth_cnt = (vref.meth_cnt as i128)
+        .saturating_add((factor_f * vref.meth_cnt as f64) as i128)
+        .clamp(0, i128::from(u64::MAX)) as u64;
 }
 
 fn ensure_reference_loaded(
@@ -7874,6 +7892,25 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
     let fold_extra = scale_i32(total.extracnt).min(fold_c);
     let fold_dup = scale_u32(total.duplex_cnt).min(fold_c_u32);
     let fold_ov = scale_u32(total.overlap_agreed_pairs).min(fold_c_u32);
+    let fold_hp1 = scale_u32(total.hp1).min(fold_c_u32);
+    let fold_hp2 = scale_u32(total.hp2).min(fold_c_u32.saturating_sub(fold_hp1));
+    let (fold_ps, rem_ps) = total.ps.split_proportional(f, n);
+    let scale_u64 = |val: u64| -> u64 {
+        let v = u128::from(val);
+        let f_u = u128::try_from(f.max(0)).unwrap_or(0);
+        let n_u = u128::try_from(n.max(1)).unwrap_or(1);
+        ((v.saturating_mul(f_u).saturating_add(n_u / 2)) / n_u).min(v) as u64
+    };
+    let fold_meth_cnt = scale_u64(total.meth_cnt);
+    let fold_meth_sum = if fold_meth_cnt == 0 || total.meth_cnt == 0 {
+        0
+    } else {
+        let v = u128::from(total.meth_prob_sum);
+        let fc = u128::from(fold_meth_cnt);
+        let tc = u128::from(total.meth_cnt);
+        (((v.saturating_mul(fc).saturating_add(tc / 2)) / tc).min(v) as u64)
+            .min(fold_meth_cnt.saturating_mul(255))
+    };
 
     let frac = (fold_c as f64) / (total_cnt as f64);
     let fp_mean = total.pmean * frac;
@@ -7906,7 +7943,17 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         f1r2: fold_f1r2,
         f2r1: fold_f2r1,
         duplex_cnt: fold_dup,
+        hp1: fold_hp1,
+        hp2: fold_hp2,
+        ps: fold_ps,
+        meth_prob_sum: fold_meth_sum,
+        meth_cnt: fold_meth_cnt,
     };
+    let rem_meth_cnt = total.meth_cnt.saturating_sub(fold_meth_cnt);
+    let rem_meth_sum = total
+        .meth_prob_sum
+        .saturating_sub(fold_meth_sum)
+        .min(rem_meth_cnt.saturating_mul(255));
     let rem_part = Variation {
         cnt: rem_c,
         fwd: rem_fwd,
@@ -7930,6 +7977,11 @@ fn split_variation_exact(total: &Variation, fold_cnt: i32) -> (Variation, Variat
         f1r2: total.f1r2.saturating_sub(fold_f1r2),
         f2r1: total.f2r1.saturating_sub(fold_f2r1),
         duplex_cnt: total.duplex_cnt.saturating_sub(fold_dup),
+        hp1: total.hp1.saturating_sub(fold_hp1),
+        hp2: total.hp2.saturating_sub(fold_hp2),
+        ps: rem_ps,
+        meth_prob_sum: rem_meth_sum,
+        meth_cnt: rem_meth_cnt,
     };
     (fold_part, rem_part)
 }
@@ -15073,6 +15125,56 @@ mod tests {
         assert!(
             !cov_tile.contains_key(&11_877_504),
             "rejected discordant bi==0 clip must skip partial_pipeline and never leak out-of-region ref_coverage at 11877504"
+        );
+    }
+
+    /// Real-data provenance: Wave C `split_variation_exact` and subtraction clamping on cis-CpG
+    /// probability sums (`HG002` HiFi `chr20:10020969` 5mC observation `prob=240`, `cnt=3, fold=1`).
+    #[test]
+    fn wavec_split_variation_exact_zero_meth_cnt_no_dangling_sum_and_subtraction_clamp() {
+        let mut total = Variation::new();
+        total.cnt = 3;
+        total.fwd = 2;
+        total.rev = 1;
+        total.hicnt = 3;
+        total.pmean = 90.0;
+        total.qmean = 114.0;
+        total.mqmean = 180.0;
+        total.meth_cnt = 1;
+        total.meth_prob_sum = 240;
+
+        let (fold_part, rem_part) = super::split_variation_exact(&total, 1);
+        assert_eq!(fold_part.meth_cnt, 0);
+        assert_eq!(
+            fold_part.meth_prob_sum, 0,
+            "when fold_meth_cnt rounds to 0, fold_meth_sum must be 0 (not dangling 80)"
+        );
+        assert_eq!(rem_part.meth_cnt, 1);
+        assert_eq!(
+            rem_part.meth_prob_sum, 240,
+            "rem_part must preserve full 240 probability mass when fold_meth_cnt == 0"
+        );
+
+        // Subtraction helper clamp: subtracting `meth_cnt=1, meth_prob_sum=10` from `meth_cnt=2, meth_prob_sum=500`
+        // must clamp remaining `meth_prob_sum <= rem_meth_cnt * 255 = 255`!
+        let mut ref_v = Variation::new();
+        ref_v.cnt = 4;
+        ref_v.fwd = 4;
+        ref_v.hicnt = 4;
+        ref_v.meth_cnt = 2;
+        ref_v.meth_prob_sum = 500;
+        let mut sub_v = Variation::new();
+        sub_v.cnt = 2;
+        sub_v.fwd = 2;
+        sub_v.hicnt = 2;
+        sub_v.meth_cnt = 1;
+        sub_v.meth_prob_sum = 10;
+        crate::variations::util::sub_variation_from_ref(&mut ref_v, &sub_v, false);
+        assert_eq!(ref_v.meth_cnt, 1);
+        assert!(
+            ref_v.meth_prob_sum <= 255,
+            "sub_variation_from_ref must clamp meth_prob_sum <= meth_cnt * 255, got {}",
+            ref_v.meth_prob_sum
         );
     }
 }

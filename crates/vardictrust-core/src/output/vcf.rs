@@ -700,6 +700,19 @@ const ORIENTATION_BIAS_FORMAT_HEADERS: &[&str] = &[
     r#"##FORMAT=<ID=F2R1,Number=R,Type=Integer,Description="Count of F2R1 (reverse R1 / forward R2) read pairs supporting REF and ALT alleles">"#,
 ];
 
+const HAPLOTYPE_INFO_HEADERS: &[&str] = &[
+    r#"##INFO=<ID=HAP,Number=2,Type=Integer,Description="Phased ALT read counts on haplotype 1 and haplotype 2 (HP:i:1,HP:i:2)">"#,
+    r#"##INFO=<ID=HPS,Number=1,Type=Integer,Description="Dominant phase set identifier (PS:i)">"#,
+];
+
+const HAP_BIAS_FILTER_HEADER: &str = r#"##FILTER=<ID=HapBias,Description="Unphased homopolymer/repeat indel artifact contradicting local HP:i haplotype structure">"#;
+
+const DMETH_INFO_HEADER: &str = r#"##INFO=<ID=DMETH,Number=1,Type=Float,Description="Allele-specific cis-CpG methylation difference (ALT - REF) within 200 bp">"#;
+
+const METH_FORMAT_HEADER: &str = r#"##FORMAT=<ID=METH,Number=R,Type=Float,Description="Mean 5mC+5hmC cis-CpG methylation fraction within 200 bp for REF and ALT alleles">"#;
+
+const ERRP_INFO_HEADER: &str = r#"##INFO=<ID=ERRP,Number=1,Type=Float,Description="Beta-Binomial upper-tail p-value for repeat-unit polymer stutter error">"#;
+
 fn format_ob_header_threshold(
     val: f64,
     default_val: f64,
@@ -740,9 +753,27 @@ fn write_orientation_bias_filter_header<W: Write>(
     )
 }
 
-const CANONICAL_SV_INFO_HEADERS: &[&str] = &[
-    r#"##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS">"#,
-    r#"##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="The length of SV in bp">"#,
+fn write_polymer_noise_filter_header<W: Write>(
+    w: &mut W,
+    nm: crate::noise::NoiseModelConfig,
+) -> io::Result<()> {
+    let max_errp = format_ob_header_threshold(nm.max_errp, 0.005, "0.005");
+    writeln!(
+        w,
+        "##FILTER=<ID=PolymerNoise,Description=\"Repeat-unit polymer stutter artifact (ERRP >= {max_errp})\">"
+    )
+}
+
+const SVTYPE_INFO_HEADER: &str =
+    r#"##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS">"#;
+const SVLEN_INFO_HEADER_LEGACY: &str =
+    r#"##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="The length of SV in bp">"#;
+const SVLEN_INFO_HEADER_INTEROP: &str =
+    r#"##INFO=<ID=SVLEN,Number=A,Type=Integer,Description="The length of SV in bp">"#;
+
+const PAIRED_SV_SUPPORT_INFO_HEADERS: &[&str] = &[
+    r#"##INFO=<ID=SPLITREAD,Number=1,Type=Integer,Description="No. of split reads supporting SV">"#,
+    r#"##INFO=<ID=SPANPAIR,Number=1,Type=Integer,Description="No. of pairs supporting SV">"#,
 ];
 
 const CANONICAL_SV_ALT_HEADERS: &[&str] = &[
@@ -750,6 +781,7 @@ const CANONICAL_SV_ALT_HEADERS: &[&str] = &[
     r#"##ALT=<ID=DUP,Description="Duplication">"#,
     r#"##ALT=<ID=INV,Description="Inversion">"#,
 ];
+const INS_SV_ALT_HEADER: &str = r#"##ALT=<ID=INS,Description="Insertion">"#;
 
 const COMMON_FORMAT_PREFIX_4: &[&str] = &[
     r#"##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">"#,
@@ -801,10 +833,19 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         .iter()
         .chain(AMPLICON_INFO_HEADERS)
         .chain(SINGLE_INFO_SV_TAIL)
-        .chain(CANONICAL_SV_INFO_HEADERS)
     {
         writeln!(w, "{line}")?;
     }
+    writeln!(w, "{SVTYPE_INFO_HEADER}")?;
+    writeln!(
+        w,
+        "{}",
+        if config.compat.sv_downstream_vcf_interop {
+            SVLEN_INFO_HEADER_INTEROP
+        } else {
+            SVLEN_INFO_HEADER_LEGACY
+        }
+    )?;
     writeln!(
         w,
         r#"##INFO=<ID=DUPRATE,Number=1,Type=Float,Description="Duplication rate in fraction">"#
@@ -813,6 +854,17 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         for line in ORIENTATION_BIAS_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
+    }
+    if config.is_long_read_preset() {
+        for line in HAPLOTYPE_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
+    if config.methylation {
+        writeln!(w, "{DMETH_INFO_HEADER}")?;
+    }
+    if config.noise_model.is_some() {
+        writeln!(w, "{ERRP_INFO_HEADER}")?;
     }
 
     let mut s_q = crate::types::StackBuf::<64>::new();
@@ -861,6 +913,14 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
             write_orientation_bias_filter_header(w, ob)?;
         }
     }
+    if config.is_long_read_preset() {
+        writeln!(w, "{HAP_BIAS_FILTER_HEADER}")?;
+    }
+    if let Some(nm) = config.noise_model {
+        if !nm.annotate_only {
+            write_polymer_noise_filter_header(w, nm)?;
+        }
+    }
 
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(SINGLE_FORMAT_TAIL) {
         writeln!(w, "{line}")?;
@@ -870,9 +930,15 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
-    if config.compat.canonical_sv_vcf_anchoring {
+    if config.methylation {
+        writeln!(w, "{METH_FORMAT_HEADER}")?;
+    }
+    if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
         for line in CANONICAL_SV_ALT_HEADERS {
             writeln!(w, "{line}")?;
+        }
+        if config.compat.sv_downstream_vcf_interop {
+            writeln!(w, "{INS_SV_ALT_HEADER}")?;
         }
     }
 
@@ -959,8 +1025,11 @@ fn format_int_threshold_filter_tag<'a>(
     FilterTag::Text(slot.as_str())
 }
 
+const STACK_FILTER_LIST_CAP: usize = 24;
+const _: () = assert!(STACK_FILTER_LIST_CAP >= 18);
+
 struct StackFilterList<'a> {
-    tags: [FilterTag<'a>; 20],
+    tags: [FilterTag<'a>; STACK_FILTER_LIST_CAP],
     len: usize,
 }
 
@@ -968,7 +1037,7 @@ impl<'a> StackFilterList<'a> {
     #[inline]
     const fn new() -> Self {
         Self {
-            tags: [FilterTag::Text(""); 20],
+            tags: [FilterTag::Text(""); STACK_FILTER_LIST_CAP],
             len: 0,
         }
     }
@@ -1017,25 +1086,30 @@ impl<'a> StackFilterList<'a> {
     }
 }
 
-/// Extract `<INV{len}>` from `Variant.genotype` (`"{genotype1}/{genotype2}"`, where
-/// `ToVarsBuilder` formats `genotype2` as `"<INV{deletion_length}>"`).
+/// Extract `<INV{len}>` or `<INS{len}>` / `+{len}` from `Variant.genotype` (`"{genotype1}/{genotype2}"`).
 #[inline]
 fn parse_genotype_inv_len_str(genotype: &str) -> Option<i64> {
     let candidate = genotype.rsplit_once('/').map_or(genotype, |(_, g2)| g2);
     if let Some(rest) = candidate
         .strip_prefix("<INV")
         .or_else(|| candidate.strip_prefix("<inv"))
+        .or_else(|| candidate.strip_prefix("<INS"))
+        .or_else(|| candidate.strip_prefix("<ins"))
     {
         if let Some(digits) = rest.strip_suffix('>') {
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                 return digits.parse::<i64>().ok();
             }
         }
+    } else if let Some(digits) = candidate.strip_prefix('+') {
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return digits.parse::<i64>().ok();
+        }
     }
     None
 }
 
-/// Extract symbolic SV token `DEL` / `DUP` / `INV` from `<TYPE>` (excluding `<R,R>`).
+/// Extract symbolic SV token `DEL` / `DUP` / `INV` / `INS` from `<TYPE>` (excluding `<R,R>`).
 #[inline]
 fn symbolic_sv_type_token(alt: &str) -> Option<&str> {
     let inner = alt.strip_prefix('<')?.strip_suffix('>')?;
@@ -1053,6 +1127,7 @@ fn symbolic_sv_type_token(alt: &str) -> Option<&str> {
 /// - `<DEL>` with `end_pos > start_pos`: negative `-(end_pos - start_pos)`.
 /// - `<INV>`: omits `var2vcf_valid.pl`'s `+1` when `start_pos` was shifted (`end_pos - start_pos == inv_len`),
 ///   preserving `inv_len` when unshifted at `POS = 1` or unloaded/`'N'` `bp - 1`.
+/// - `<INS>`: positive `ins_len` (`end_pos == start_pos && svlen > 0`).
 /// - `<DUP>` / other symbolic SVs: `end_pos - start_pos`.
 #[inline]
 fn compute_canonical_svlen(
@@ -1067,6 +1142,12 @@ fn compute_canonical_svlen(
             -span
         } else {
             span
+        }
+    } else if var_allele == "<INS>" {
+        match inv_len_hint {
+            Some(ins_len) if ins_len > 0 => ins_len,
+            _ if span > 0 => span,
+            _ => 1,
         }
     } else if var_allele.contains("INV") {
         match inv_len_hint {
@@ -1212,6 +1293,18 @@ fn has_non_fisher_valid_filter(
     thr: &ValidThresholds<'_>,
     amp: Option<(i32, i32, i32, bool)>,
 ) -> bool {
+    let mut unused_nm = None;
+    has_non_fisher_valid_filter_with_nm(variant, config, thr, amp, &mut unused_nm)
+}
+
+#[inline]
+fn has_non_fisher_valid_filter_with_nm(
+    variant: &Variant,
+    config: &Config,
+    thr: &ValidThresholds<'_>,
+    amp: Option<(i32, i32, i32, bool)>,
+    cached_nm: &mut Option<crate::noise::PolymerNoiseMetrics>,
+) -> bool {
     let exact_tie = config.compat.exact_binary_half_even;
     let dp = variant.total_pos_cov;
     let hicnt = variant.hicnt;
@@ -1265,7 +1358,145 @@ fn has_non_fisher_valid_filter(
     if orientation_bias_fires(variant, config) {
         return true;
     }
+    if hap_bias_fires(variant, config) {
+        return true;
+    }
+    if config.noise_model.is_some_and(|nm| !nm.annotate_only) {
+        let nm_metrics = crate::noise::evaluate_polymer_noise(
+            variant,
+            config,
+            single_alt_is_dot(variant, config),
+        );
+        *cached_nm = Some(nm_metrics);
+        if nm_metrics.fires {
+            return true;
+        }
+    }
     false
+}
+
+#[inline]
+fn hap_bias_fires(variant: &Variant, config: &Config) -> bool {
+    if config.bam.contains('|') {
+        return false;
+    }
+    let (min_rh, max_af, max_hp_af) = match config.preset {
+        Some(crate::config::WorkflowPreset::Hifi) => (3i32, 0.35f64, 0.40f64),
+        Some(crate::config::WorkflowPreset::Ont) => (5i32, 0.30f64, 0.30f64),
+        _ => return false,
+    };
+    if single_alt_is_dot(variant, config)
+        || symbolic_sv_type_token(&variant.var_allele).is_some()
+        || variant.var_type == "SNV"
+        || variant.var_type.is_empty()
+        || config.freq < 0.10
+    {
+        return false;
+    }
+    let exact_tie = config.compat.exact_binary_half_even;
+    let ah1 = variant.alt_hp1.max(0);
+    let ah2 = variant.alt_hp2.max(0);
+    let rh1 = variant.ref_hp1.max(0);
+    let rh2 = variant.ref_hp2.max(0);
+    let af = crate::types::round_half_even_compat(variant.frequency, 4, exact_tie);
+    let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
+    variant.dom_ps >= 0.85
+        && ah1 >= 2
+        && ah2 >= 2
+        && rh1 >= min_rh
+        && rh2 >= min_rh
+        && af < max_af
+        && msi >= 5.0
+        && (f64::from(ah1) / f64::from(ah1.saturating_add(rh1))) < max_hp_af
+        && (f64::from(ah2) / f64::from(ah2.saturating_add(rh2))) < max_hp_af
+}
+
+#[inline]
+fn push_haplotype_info(buf: &mut String, v: &Variant) {
+    let ah1 = v.alt_hp1.max(0);
+    let ah2 = v.alt_hp2.max(0);
+    let rh1 = v.ref_hp1.max(0);
+    let rh2 = v.ref_hp2.max(0);
+    if ah1 > 0 || ah2 > 0 || rh1 > 0 || rh2 > 0 {
+        buf.push_str(";HAP=");
+        crate::util::push_i32(buf, ah1);
+        buf.push(',');
+        crate::util::push_i32(buf, ah2);
+    }
+    if v.hps > 0 {
+        buf.push_str(";HPS=");
+        let _ = write!(buf, "{}", v.hps);
+    }
+}
+
+#[inline]
+fn mean_meth_fraction(sum: u64, cnt: u64) -> Option<f64> {
+    if cnt == 0 {
+        None
+    } else {
+        Some(((sum as f64) / ((cnt as f64) * 256.0)).clamp(0.0, 1.0))
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes scalar REF/ALT cis-CpG sums and counts without intermediate tuple allocation"
+)]
+fn push_dmeth_info(
+    buf: &mut String,
+    ref_sum: u64,
+    ref_cnt: u64,
+    ref_reads_pos: bool,
+    alt_sum: u64,
+    alt_cnt: u64,
+    alt_reads_pos: bool,
+    exact_tie: bool,
+) {
+    if !ref_reads_pos || !alt_reads_pos {
+        return;
+    }
+    let (Some(ref_f), Some(alt_f)) = (
+        mean_meth_fraction(ref_sum, ref_cnt),
+        mean_meth_fraction(alt_sum, alt_cnt),
+    ) else {
+        return;
+    };
+    let mut dmeth = crate::types::round_half_even_compat(alt_f - ref_f, 4, exact_tie);
+    if dmeth == 0.0 {
+        dmeth = 0.0;
+    }
+    buf.push_str(";DMETH=");
+    push_stripped_compat(buf, dmeth, 4, exact_tie);
+}
+
+#[inline]
+fn push_sample_meth_field(buf: &mut String, v: &Variant, emit_vd_ad: bool, exact_tie: bool) {
+    buf.push(':');
+    let rd = i64::from(v.ref_fwd_cov) + i64::from(v.ref_rev_cov);
+    match (rd > 0)
+        .then(|| mean_meth_fraction(v.ref_meth_sum, v.ref_meth_cnt))
+        .flatten()
+    {
+        Some(rf) => {
+            let r = crate::types::round_half_even_compat(rf, 4, exact_tie);
+            push_stripped_compat(buf, if r == 0.0 { 0.0 } else { r }, 4, exact_tie);
+        }
+        None => buf.push('.'),
+    }
+    if emit_vd_ad {
+        buf.push(',');
+        match (v.pos_coverage > 0)
+            .then(|| mean_meth_fraction(v.alt_meth_sum, v.alt_meth_cnt))
+            .flatten()
+        {
+            Some(af) => {
+                let r = crate::types::round_half_even_compat(af, 4, exact_tie);
+                push_stripped_compat(buf, if r == 0.0 { 0.0 } else { r }, 4, exact_tie);
+            }
+            None => buf.push('.'),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1420,6 +1651,7 @@ fn collect_valid_filters_into<'a>(
     sbf: f64,
     oddratio_str: &str,
     precomputed_ob: Option<OrientationBiasMetrics>,
+    precomputed_nm: Option<crate::noise::PolymerNoiseMetrics>,
 ) -> (bool, bool) {
     let [s_f, s_p, s_q, s_mapq, s_sn, s_nm, s_msi, _s_pval] = &mut tag_scratch.slots;
     let [s_d, s_v, s_cluster] = &mut tag_scratch.int_slots;
@@ -1545,6 +1777,24 @@ fn collect_valid_filters_into<'a>(
     if ob_fires {
         filters.push(FilterTag::Text("OrientationBias"));
     }
+    if hap_bias_fires(variant, config) {
+        filters.push(FilterTag::Text("HapBias"));
+    }
+    let nm_fires = match precomputed_nm {
+        Some(nm) => nm.fires,
+        None => {
+            config.noise_model.is_some_and(|nm| !nm.annotate_only)
+                && crate::noise::evaluate_polymer_noise(
+                    variant,
+                    config,
+                    single_alt_is_dot(variant, config),
+                )
+                .fires
+        }
+    };
+    if nm_fires {
+        filters.push(FilterTag::Text("PolymerNoise"));
+    }
 
     let pre_cluster_non_amp_empty = filters.is_empty();
 
@@ -1594,6 +1844,7 @@ pub fn filter_variant(
         amp,
         sbf,
         oddratio_str,
+        None,
         None,
     );
     filters.to_vec_strings()
@@ -1673,6 +1924,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     // Amplicon columns 37-40 (GDAMP, TLAMP, NCAMP, AMPFLAG); None = simple mode.
     amp: Option<(i32, i32, i32, bool)>,
     precomputed_ob: Option<OrientationBiasMetrics>,
+    precomputed_nm: Option<crate::noise::PolymerNoiseMetrics>,
     write_filter: F,
 ) -> (usize, usize) {
     buf.clear();
@@ -1711,6 +1963,34 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         // canonicalize unphased `1/0 -> 0/1` and promote concrete non-dot `0/0`
         // carriers (`vd > 0`) to `0/1`.
         gt = "0/1";
+    }
+    if config.is_long_read_preset()
+        && !config.bam.contains('|')
+        && config.vcf_gt_freq.is_none()
+        && !alt_is_dot
+        && symbolic_sv_type_token(&variant.var_allele).is_none()
+    {
+        let ah1 = variant.alt_hp1.max(0);
+        let ah2 = variant.alt_hp2.max(0);
+        let rh1 = variant.ref_hp1.max(0);
+        let rh2 = variant.ref_hp2.max(0);
+        let phased_dp = ah1
+            .saturating_add(ah2)
+            .saturating_add(rh1)
+            .saturating_add(rh2);
+        let af = crate::types::round_half_even_compat(variant.frequency, 4, exact_tie);
+        if variant.dom_ps >= 0.85 && phased_dp >= 8 {
+            if ah1 >= 3
+                && ah2 >= 3
+                && ah1 >= rh1.saturating_mul(2)
+                && ah2 >= rh2.saturating_mul(2)
+                && af >= 0.55
+            {
+                gt = "1/1";
+            } else if (ah1 >= 3 && ah2 <= 1 && rh2 >= 3) || (ah2 >= 3 && ah1 <= 1 && rh1 >= 3) {
+                gt = "0/1";
+            }
+        }
     }
 
     let qual_val = if variant.pos_coverage <= 1 {
@@ -1923,7 +2203,8 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
             // `AstraZeneca-NGS/VarDictJava#342` mid-allele `<dup-N>` when `--min-splitreads 0`);
             // under `canonical_sv_vcf_anchoring` (`clintval/vartovcf#107`), `<DEL>` negates
             // `SVLEN` and shifted `<INV>` omits `+1` (`SVLEN == END - POS`).
-            let svlen = if config.compat.canonical_sv_vcf_anchoring {
+            let svlen = if config.compat.canonical_sv_vcf_anchoring || variant.var_allele == "<INS>"
+            {
                 let inv_hint = variant
                     .genotype
                     .as_deref()
@@ -1980,12 +2261,36 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         buf.push_str(";SOB=");
         push_stripped_compat(buf, ob.sob_r, 4, exact_tie);
     }
+    if config.is_long_read_preset() && !alt_is_dot {
+        push_haplotype_info(buf, variant);
+    }
+    let rd = i64::from(variant.ref_fwd_cov) + i64::from(variant.ref_rev_cov);
+    let vd = variant.pos_coverage;
+    if config.methylation && !alt_is_dot {
+        push_dmeth_info(
+            buf,
+            variant.ref_meth_sum,
+            variant.ref_meth_cnt,
+            rd > 0,
+            variant.alt_meth_sum,
+            variant.alt_meth_cnt,
+            vd > 0,
+            exact_tie,
+        );
+    }
+    if config.noise_model.is_some() {
+        let nm = precomputed_nm
+            .unwrap_or_else(|| crate::noise::evaluate_polymer_noise(variant, config, alt_is_dot));
+        buf.push_str(";ERRP=");
+        push_stripped_compat(buf, nm.errp_r, 6, exact_tie);
+    }
 
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
-    if config.orientation_bias.is_some() {
-        buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1\t");
-    } else {
-        buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD\t");
+    match (config.orientation_bias.is_some(), config.methylation) {
+        (false, false) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD\t"),
+        (true, false) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1\t"),
+        (false, true) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:METH\t"),
+        (true, true) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1:METH\t"),
     }
     buf.push_str(gt);
     buf.push(':');
@@ -1993,8 +2298,6 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     buf.push(':');
     crate::util::push_i32(buf, variant.pos_coverage);
     buf.push(':');
-    let rd = i64::from(variant.ref_fwd_cov) + i64::from(variant.ref_rev_cov);
-    let vd = variant.pos_coverage;
     crate::util::push_i64(buf, rd);
     // Switch 30 (`clintval/vartovcf#101`, `AstraZeneca-NGS/VarDict#75`,
     // `AstraZeneca-NGS/VarDict#76`, `EBIvariation/vcf-validator#99`):
@@ -2032,6 +2335,9 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
             crate::util::push_i32(buf, variant.f2r1.max(0));
         }
     }
+    if config.methylation {
+        push_sample_meth_field(buf, variant, emit_vd_ad, exact_tie);
+    }
     (filter_start, filter_end)
 }
 
@@ -2064,6 +2370,7 @@ pub fn format_vcf_record_into(
         sbf,
         oddratio_str,
         amp,
+        None,
         None,
         |out| {
             if filters.is_empty() {
@@ -2124,6 +2431,9 @@ fn format_filtered_vcf_record_into(
     let pre_ob = config
         .orientation_bias
         .map(|_| evaluate_orientation_bias(variant, config));
+    let pre_nm = config.noise_model.map(|_| {
+        crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+    });
     let thr = ValidThresholds::from_config(config);
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
@@ -2138,6 +2448,7 @@ fn format_filtered_vcf_record_into(
         sbf,
         oddratio_str,
         pre_ob,
+        pre_nm,
     );
     let _ = format_vcf_record_with_filter(
         buf,
@@ -2150,6 +2461,7 @@ fn format_filtered_vcf_record_into(
         oddratio_str,
         amp,
         pre_ob,
+        pre_nm,
         |out| filters.write_vcf_filter_field(out),
     );
 }
@@ -2175,6 +2487,9 @@ fn try_format_filtered_vcf_record_into(
     let pre_ob = config
         .orientation_bias
         .map(|_| evaluate_orientation_bias(variant, config));
+    let pre_nm = config.noise_model.map(|_| {
+        crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+    });
     let thr = ValidThresholds::from_config(config);
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
@@ -2189,6 +2504,7 @@ fn try_format_filtered_vcf_record_into(
         sbf,
         oddratio_str,
         pre_ob,
+        pre_nm,
     );
     if config.vcf_pass_only && !filters.is_empty() {
         buf.clear();
@@ -2205,6 +2521,7 @@ fn try_format_filtered_vcf_record_into(
         oddratio_str,
         amp,
         pre_ob,
+        pre_nm,
         |out| filters.write_vcf_filter_field(out),
     );
     true
@@ -2371,7 +2688,8 @@ pub fn build_single_vcf_event(
     let is_dropped_sv = sv_dropped_by_splitreads(variant, config, amp);
 
     if config.vcf_pass_only {
-        if has_non_fisher_valid_filter(variant, config, &thr, amp) {
+        let mut cached_nm = None;
+        if has_non_fisher_valid_filter_with_nm(variant, config, &thr, amp, &mut cached_nm) {
             scratch.clear();
             return SingleVcfEvent::Skip;
         }
@@ -2449,6 +2767,7 @@ pub fn build_single_vcf_event(
             oddratio_str.as_str(),
             amp,
             None,
+            cached_nm,
             |out| out.push_str("PASS"),
         );
         let line = String::from(scratch.as_str());
@@ -2503,6 +2822,9 @@ pub fn build_single_vcf_event(
     let pre_ob = config
         .orientation_bias
         .map(|_| evaluate_orientation_bias(variant, config));
+    let pre_nm = config.noise_model.map(|_| {
+        crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
+    });
     let mut tag_scratch = VcfFloatTagScratch::new();
     let mut filters = StackFilterList::new();
     let (pre_cluster_non_amp_empty, has_ampbias) = collect_valid_filters_into(
@@ -2516,6 +2838,7 @@ pub fn build_single_vcf_event(
         sbf,
         oddratio_str.as_str(),
         pre_ob,
+        pre_nm,
     );
 
     let (filter_start, filter_end) = format_vcf_record_with_filter(
@@ -2529,6 +2852,7 @@ pub fn build_single_vcf_event(
         oddratio_str.as_str(),
         amp,
         pre_ob,
+        pre_nm,
         |out| filters.write_vcf_filter_field(out),
     );
     let line = String::from(scratch.as_str());
@@ -2868,16 +3192,39 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
-    if config.compat.canonical_sv_vcf_anchoring {
-        // Note: `##INFO=<ID=END,...>` is already emitted by `write_common_vcf_header_prefix`.
-        for line in CANONICAL_SV_INFO_HEADERS {
+    if config.compat.sv_downstream_vcf_interop && !paired_amp_hdr {
+        for line in PAIRED_SV_SUPPORT_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
+    }
+    if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
+        // Note: `##INFO=<ID=END,...>` is already emitted by `write_common_vcf_header_prefix`.
+        writeln!(w, "{SVTYPE_INFO_HEADER}")?;
+        writeln!(
+            w,
+            "{}",
+            if config.compat.sv_downstream_vcf_interop {
+                SVLEN_INFO_HEADER_INTEROP
+            } else {
+                SVLEN_INFO_HEADER_LEGACY
+            }
+        )?;
     }
     if config.orientation_bias.is_some() {
         for line in ORIENTATION_BIAS_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
+    }
+    if config.is_long_read_preset() {
+        for line in HAPLOTYPE_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
+    if config.methylation {
+        writeln!(w, "{DMETH_INFO_HEADER}")?;
+    }
+    if config.noise_model.is_some() {
+        writeln!(w, "{ERRP_INFO_HEADER}")?;
     }
 
     // ports var2vcf_paired.pl:76-93 (zero heap String allocations)
@@ -2957,6 +3304,11 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
             write_orientation_bias_filter_header(w, ob)?;
         }
     }
+    if let Some(nm) = config.noise_model {
+        if !nm.annotate_only {
+            write_polymer_noise_filter_header(w, nm)?;
+        }
+    }
 
     // ports var2vcf_paired.pl:94-112
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(PAIRED_FORMAT_TAIL) {
@@ -2967,9 +3319,15 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
-    if config.compat.canonical_sv_vcf_anchoring {
+    if config.methylation {
+        writeln!(w, "{METH_FORMAT_HEADER}")?;
+    }
+    if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
         for line in CANONICAL_SV_ALT_HEADERS {
             writeln!(w, "{line}")?;
+        }
+        if config.compat.sv_downstream_vcf_interop {
+            writeln!(w, "{INS_SV_ALT_HEADER}")?;
         }
     }
 
@@ -3154,6 +3512,7 @@ struct PairedSampleFmtOpts {
     continuous_pstd_qstd: bool,
     emit_vd_ad: bool,
     orientation_bias: bool,
+    methylation: bool,
 }
 
 /// Append one per-sample FORMAT column directly into `buf` without clearing it.
@@ -3256,6 +3615,9 @@ fn push_paired_sample_field(
             crate::util::push_i32(buf, v.f2r1.max(0));
         }
     }
+    if opts.methylation {
+        push_sample_meth_field(buf, v, opts.emit_vd_ad, exact_binary_half_even);
+    }
 }
 
 /// Per-sample FORMAT string, written into `buf` (cleared first).
@@ -3285,6 +3647,7 @@ fn paired_sample_field_into(
             continuous_pstd_qstd: false,
             emit_vd_ad: true,
             orientation_bias: false,
+            methylation: false,
         },
     );
 }
@@ -3631,6 +3994,8 @@ pub fn format_paired_vcf_record(
             } else if status.contains("Likely")
                 && var_type != "SNV"
                 && !(v1.ref_allele.len() <= 2 && v1_var_allele.len() <= 2)
+                && (!config.compat.sv_downstream_vcf_interop
+                    || symbolic_sv_type_token(v1_var_allele).is_none())
             {
                 indel_likely = true;
             }
@@ -3656,6 +4021,24 @@ pub fn format_paired_vcf_record(
             filters.push(FilterTag::Text("OrientationBias"));
         }
         Some(ob)
+    } else {
+        None
+    };
+    let paired_nm = if config.noise_model.is_some() {
+        let nm = crate::noise::evaluate_paired_polymer_noise(
+            v1,
+            v2,
+            end_var,
+            v1_var_allele,
+            status,
+            normal_clean,
+            alt_is_dot,
+            config,
+        );
+        if nm.fires {
+            filters.push(FilterTag::Text("PolymerNoise"));
+        }
+        Some(nm)
     } else {
         None
     };
@@ -3772,27 +4155,44 @@ pub fn format_paired_vcf_record(
             ";AMPFLAG=0"
         });
     }
-    if config.compat.canonical_sv_vcf_anchoring && !alt_is_dot {
+    if !alt_is_dot
+        && (config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop)
+    {
         if let Some(svtype) = symbolic_sv_type_token(v1_var_allele) {
-            let inv_hint = v1
-                .genotype
-                .as_deref()
-                .and_then(parse_genotype_inv_len_str)
-                .or_else(|| {
-                    end_var
-                        .genotype
-                        .as_deref()
-                        .and_then(parse_genotype_inv_len_str)
-                });
-            let svlen = compute_canonical_svlen(v1.start_pos, v1.end_pos, v1_var_allele, inv_hint);
-            if !config.vcf_no_end_explicit {
-                line.push_str(";END=");
-                crate::util::push_i32(&mut line, v1.end_pos);
+            if config.compat.canonical_sv_vcf_anchoring {
+                let inv_hint = v1
+                    .genotype
+                    .as_deref()
+                    .and_then(parse_genotype_inv_len_str)
+                    .or_else(|| {
+                        end_var
+                            .genotype
+                            .as_deref()
+                            .and_then(parse_genotype_inv_len_str)
+                    });
+                let svlen =
+                    compute_canonical_svlen(v1.start_pos, v1.end_pos, v1_var_allele, inv_hint);
+                if !config.vcf_no_end_explicit {
+                    line.push_str(";END=");
+                    crate::util::push_i32(&mut line, v1.end_pos);
+                }
+                line.push_str(";SVTYPE=");
+                line.push_str(svtype);
+                line.push_str(";SVLEN=");
+                crate::util::push_i64(&mut line, svlen);
             }
-            line.push_str(";SVTYPE=");
-            line.push_str(svtype);
-            line.push_str(";SVLEN=");
-            crate::util::push_i64(&mut line, svlen);
+            if config.compat.sv_downstream_vcf_interop && active_amp.is_none() {
+                let raw_sv1 = if !sv.sv1.is_empty() {
+                    sv.sv1.as_str()
+                } else {
+                    v1.sv.as_str()
+                };
+                let (sr1, sp1) = parse_sv_counts(raw_sv1);
+                line.push_str(";SPLITREAD=");
+                crate::util::push_i32(&mut line, sr1);
+                line.push_str(";SPANPAIR=");
+                crate::util::push_i32(&mut line, sp1);
+            }
         }
     }
     if p_likely {
@@ -3807,15 +4207,49 @@ pub fn format_paired_vcf_record(
         line.push_str(";SOB=");
         push_stripped_compat(&mut line, ob.sob_r, 4, exact_tie);
     }
+    if config.is_long_read_preset() && !alt_is_dot {
+        let hap_carrier = if vd1 > 0 { v1 } else { end_var };
+        push_haplotype_info(&mut line, hap_carrier);
+    }
+    if config.methylation && !alt_is_dot {
+        let rd1 = i64::from(v1.ref_fwd_cov) + i64::from(v1.ref_rev_cov);
+        let rd2 = i64::from(v2.ref_fwd_cov) + i64::from(v2.ref_rev_cov);
+        let (ref_msum, ref_mcnt, ref_pos) = if rd1 > 0 && v1.ref_meth_cnt > 0 {
+            (v1.ref_meth_sum, v1.ref_meth_cnt, true)
+        } else if rd2 > 0 && v2.ref_meth_cnt > 0 {
+            (v2.ref_meth_sum, v2.ref_meth_cnt, true)
+        } else {
+            (0, 0, false)
+        };
+        let (alt_msum, alt_mcnt, alt_pos) = if vd1 > 0 && v1.alt_meth_cnt > 0 {
+            (v1.alt_meth_sum, v1.alt_meth_cnt, true)
+        } else if vd2 > 0 && v2.alt_meth_cnt > 0 {
+            (v2.alt_meth_sum, v2.alt_meth_cnt, true)
+        } else {
+            (0, 0, false)
+        };
+        push_dmeth_info(
+            &mut line, ref_msum, ref_mcnt, ref_pos, alt_msum, alt_mcnt, alt_pos, exact_tie,
+        );
+    }
+    if let Some(nm) = paired_nm {
+        line.push_str(";ERRP=");
+        push_stripped_compat(&mut line, nm.errp_r, 6, exact_tie);
+    }
 
-    if config.orientation_bias.is_some() {
-        line.push_str(
-            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:F1R2:F2R1\t",
-        );
-    } else {
-        line.push_str(
+    match (config.orientation_bias.is_some(), config.methylation) {
+        (false, false) => line.push_str(
             "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM\t",
-        );
+        ),
+        (true, false) => line.push_str(
+            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:F1R2:F2R1\t",
+        ),
+        (false, true) => line.push_str(
+            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:METH\t",
+        ),
+        (true, true) => line.push_str(
+            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:F1R2:F2R1:METH\t",
+        ),
     }
     let sample_opts = PairedSampleFmtOpts {
         fisher: config.fisher,
@@ -3823,6 +4257,7 @@ pub fn format_paired_vcf_record(
         continuous_pstd_qstd: config.compat.continuous_pstd_qstd,
         emit_vd_ad: !(config.compat.strict_vcf_ad_number_r && alt_is_dot),
         orientation_bias: config.orientation_bias.is_some(),
+        methylation: config.methylation,
     };
     push_paired_sample_field(&mut line, v1, gt, p1, &or1, sample_opts);
     line.push('\t');
@@ -6489,6 +6924,7 @@ mod tests {
                 sbf,
                 odd_buf.as_str(),
                 None,
+                None,
             );
             let var_type = if variant.var_type.is_empty() {
                 "REF"
@@ -7812,8 +8248,8 @@ mod tests {
         assert!(
             p_del_off
                 .as_str()
-                .contains(";END=1250;SVTYPE=DEL;SVLEN=-250\tGT:"),
-            "paired <DEL> under Config::default() + COMPAT_OFF must emit ;END=1250;SVTYPE=DEL;SVLEN=-250: {}",
+                .contains(";END=1250;SVTYPE=DEL;SVLEN=-250;SPLITREAD=0;SPANPAIR=0\tGT:"),
+            "paired <DEL> under Config::default() + COMPAT_OFF must emit ;END=1250;SVTYPE=DEL;SVLEN=-250;SPLITREAD=0;SPANPAIR=0: {}",
             p_del_off.as_str()
         );
 
@@ -7828,7 +8264,7 @@ mod tests {
         assert!(!p_del_no_end.as_str().contains(";END="));
         assert!(p_del_no_end
             .as_str()
-            .contains(";SVTYPE=DEL;SVLEN=-250\tGT:"));
+            .contains(";SVTYPE=DEL;SVLEN=-250;SPLITREAD=0;SPANPAIR=0\tGT:"));
 
         let mut p_dup = clean_normal();
         p_dup.start_pos = 2000;

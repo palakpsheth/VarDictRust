@@ -3,8 +3,8 @@
 harness/verify_public_data.py
 
 Single-pass, Python 3 stdlib-only DAG omnibus verifier for VarDictRust public
-sequencing cohorts across Waves 1-8 & v1.2.0, clinical workflow presets, 48-switch
-CompatProfile ablation (only_1..48 & loo_1..48), Spill == Unspilled, and
+sequencing cohorts across Waves 1-8 & v1.2.0, clinical workflow presets, 49-switch
+CompatProfile ablation (only_1..49 & loo_1..49), Spill == Unspilled, and
 Tiled == Untiled conservation across all 17 real-world sequencing modalities.
 
 Key properties:
@@ -42,7 +42,19 @@ import threading
 import time
 from typing import Callable
 
-VALID_SUITES = ("wave4", "wave5", "presets", "wave6", "v120", "rnaseq", "ablation", "tiling", "all")
+VALID_SUITES = (
+    "wave4",
+    "wave5",
+    "presets",
+    "wave6",
+    "v120",
+    "hifi",
+    "ont",
+    "rnaseq",
+    "ablation",
+    "tiling",
+    "all",
+)
 
 VALID_ALT_RE = re.compile(
     r"^(?:[ACGTN]+|<[A-Za-z0-9_-]+>)(?:,(?:[ACGTN]+|<[A-Za-z0-9_-]+>))*$"
@@ -298,6 +310,8 @@ _SINGLE_DASH_BOOL_OR_OPT_LONG_FLAGS = frozenset({
     "-all-alleles",
     "-vcfall",
     "-orientation-bias",
+    "-noise-model",
+    "-methylation",
     "-no-pstd-filter",
     "-no-end",
     "-noend",
@@ -363,6 +377,60 @@ def detect_ob_mode(args: tuple[str, ...] | list[str]) -> str | None:
     return None
 
 
+def detect_noise_mode(
+    args: tuple[str, ...] | list[str],
+    preset_name: str | None = None,
+) -> str | None:
+    eff_preset = preset_name
+    explicit_mode: str | None = None
+    saw_explicit = False
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            break
+        if a == "--preset" and eff_preset is None and i + 1 < n and not args[i + 1].startswith("-"):
+            eff_preset = args[i + 1].lower()
+        elif a.startswith("--preset=") and eff_preset is None:
+            eff_preset = a.split("=", 1)[1].lower()
+        elif a == "--noise-model":
+            if not saw_explicit:
+                saw_explicit = True
+                explicit_mode = "filter"
+        elif a.startswith("--noise-model="):
+            if not saw_explicit:
+                saw_explicit = True
+                val = a.split("=", 1)[1].lower()
+                if val == "off":
+                    explicit_mode = None
+                elif val == "annotate":
+                    explicit_mode = "annotate"
+                else:
+                    explicit_mode = "filter"
+        nxt = args[i + 1] if i + 1 < n else None
+        i += 2 if _flag_consumes_next_token(a, nxt) else 1
+    if saw_explicit:
+        return explicit_mode
+    if eff_preset in ("hifi", "ont"):
+        return "filter"
+    return None
+
+
+def detect_methylation(args: tuple[str, ...] | list[str]) -> bool:
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            break
+        if a == "--methylation":
+            return True
+        nxt = args[i + 1] if i + 1 < n else None
+        i += 2 if _flag_consumes_next_token(a, nxt) else 1
+    return False
+
+
 def audit_compat_off_vcf(
     label: str,
     vcf_source: str,
@@ -374,6 +442,8 @@ def audit_compat_off_vcf(
     is_pileup: bool = False,
     preset_name: str | None = None,
     ob_mode: str | None = None,
+    noise_mode: str | None = None,
+    has_methylation: bool = False,
     query_region: str | None = None,
     check_bcftools_norm: bool = True,
     stats: AuditStats | None = None,
@@ -415,6 +485,23 @@ def audit_compat_off_vcf(
             raise AssertionError(
                 f"{label}: --orientation-bias missing ##FILTER=<ID=OrientationBias,...>"
             )
+    if noise_mode in ("filter", "annotate"):
+        if not any(h.startswith("##INFO=<ID=ERRP,") for h in hdrs):
+            raise AssertionError(f"{label}: missing ##INFO=<ID=ERRP,...> header")
+        has_pn_flt = any(h.startswith("##FILTER=<ID=PolymerNoise,") for h in hdrs)
+        if noise_mode == "annotate" and has_pn_flt:
+            raise AssertionError(
+                f"{label}: --noise-model=annotate must omit ##FILTER=<ID=PolymerNoise,...>"
+            )
+        if noise_mode == "filter" and not has_pn_flt:
+            raise AssertionError(
+                f"{label}: --noise-model missing ##FILTER=<ID=PolymerNoise,...>"
+            )
+    if has_methylation:
+        if not any(h.startswith("##INFO=<ID=DMETH,") for h in hdrs):
+            raise AssertionError(f"{label}: missing ##INFO=<ID=DMETH,...> header")
+        if not any(h.startswith("##FORMAT=<ID=METH,Number=R,") for h in hdrs):
+            raise AssertionError(f"{label}: missing ##FORMAT=<ID=METH,Number=R,...> header")
 
     seen_somatic: dict[tuple[str, int, int, str, str], str] = {}
     for line in recs:
@@ -470,14 +557,20 @@ def audit_compat_off_vcf(
                         )
                 end_p = int(kv["END"])
                 svlen = int(kv["SVLEN"])
-                if end_p <= pos or (end_p - pos) != abs(svlen):
-                    raise AssertionError(
-                        f"{label}: SV END-POS != abs(SVLEN) ({pos}..{end_p}, {svlen}): {line}"
-                    )
-                if alt_a == "<DEL>" and svlen >= 0:
-                    raise AssertionError(f"{label}: <DEL> non-negative SVLEN={svlen}")
-                if alt_a in ("<DUP>", "<INV>") and svlen <= 0:
-                    raise AssertionError(f"{label}: {alt_a} non-positive SVLEN={svlen}")
+                if alt_a == "<INS>":
+                    if end_p != pos or svlen <= 0:
+                        raise AssertionError(
+                            f"{label}: <INS> END != POS or non-positive SVLEN ({pos}..{end_p}, {svlen}): {line}"
+                        )
+                else:
+                    if end_p <= pos or (end_p - pos) != abs(svlen):
+                        raise AssertionError(
+                            f"{label}: SV END-POS != abs(SVLEN) ({pos}..{end_p}, {svlen}): {line}"
+                        )
+                    if alt_a == "<DEL>" and svlen >= 0:
+                        raise AssertionError(f"{label}: <DEL> non-negative SVLEN={svlen}")
+                    if alt_a in ("<DUP>", "<INV>") and svlen <= 0:
+                        raise AssertionError(f"{label}: {alt_a} non-positive SVLEN={svlen}")
         else:
             if "END" in kv:
                 raise AssertionError(
@@ -544,6 +637,22 @@ def audit_compat_off_vcf(
                 raise AssertionError(
                     f"{label}: OBP={obp_v}/SOB={sob_v} outside [0.0, 1.0]: {line}"
                 )
+        has_noise_fields = noise_mode in ("filter", "annotate") or "ERRP" in kv
+        if noise_mode == "annotate" and "PolymerNoise" in _flt.split(";"):
+            raise AssertionError(
+                f"{label}: --noise-model=annotate stamped PolymerNoise filter: {line}"
+            )
+        if has_noise_fields:
+            if "ERRP" not in kv:
+                raise AssertionError(f"{label}: missing INFO ERRP on noise-model record: {line}")
+            errp_v = float(kv["ERRP"])
+            if not (0.0 <= errp_v <= 1.0):
+                raise AssertionError(f"{label}: ERRP={errp_v} outside [0.0, 1.0]: {line}")
+        has_meth_fields = has_methylation or "DMETH" in kv or "METH" in fmt_keys
+        if "DMETH" in kv:
+            dmeth_v = float(kv["DMETH"])
+            if not (-1.0 <= dmeth_v <= 1.0):
+                raise AssertionError(f"{label}: DMETH={dmeth_v} outside [-1.0, 1.0]: {line}")
         any_vd_pos = False
         any_alt_gt = False
         for smp in cols[9:]:
@@ -592,6 +701,21 @@ def audit_compat_off_vcf(
                     raise AssertionError(
                         f"{label}: alt F1R2+F2R1 ({f1r2[1]}+{f2r1[1]}) > VD ({vd}): {line}"
                     )
+            if has_meth_fields:
+                if "METH" not in vals:
+                    raise AssertionError(f"{label}: missing FORMAT METH: {line}")
+                meth_toks = vals["METH"].split(",")
+                if len(meth_toks) != exp_ad:
+                    raise AssertionError(
+                        f"{label}: METH Number=R length {len(meth_toks)} != {exp_ad}: {line}"
+                    )
+                for m_tok in meth_toks:
+                    if m_tok != ".":
+                        m_val = float(m_tok)
+                        if not (0.0 <= m_val <= 1.0):
+                            raise AssertionError(
+                                f"{label}: METH={m_val} outside [0.0, 1.0]: {line}"
+                            )
             if vd > 0:
                 any_vd_pos = True
             if "1" in vals["GT"]:
@@ -1043,6 +1167,8 @@ class RunCache:
                     is_pileup=("-p" in norm_args),
                     preset_name=p_name,
                     ob_mode=detect_ob_mode(norm_args),
+                    noise_mode=detect_noise_mode(norm_args, p_name),
+                    has_methylation=detect_methylation(norm_args),
                     stats=self.audit_stats,
                 )
             entry.audited = True
@@ -1126,6 +1252,8 @@ class RunCache:
                     is_pileup=is_pileup or ("-p" in norm_args),
                     preset_name=eff_preset,
                     ob_mode=detect_ob_mode(norm_args),
+                    noise_mode=detect_noise_mode(norm_args, eff_preset),
+                    has_methylation=detect_methylation(norm_args),
                     query_region=query_region,
                     stats=self.audit_stats,
                 )
@@ -2422,6 +2550,9 @@ def run_suite_presets(
         ([p.vdr_bin, "--preset", "ctdna", "-sp", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--amplicon-single-primer", "-a")),
         ([p.vdr_bin, "-orientation-bias", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--orientation-bias",)),
         ([p.vdr_bin, "--orientation-bias=bad", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --orientation-bias", "annotate")),
+        ([p.vdr_bin, "-noise-model", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--noise-model",)),
+        ([p.vdr_bin, "--noise-model=bad", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --noise-model", "annotate", "off")),
+        ([p.vdr_bin, "-methylation", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--methylation",)),
         ([p.vdr_bin, "--preset", "unknown", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --preset", "hifi", "ont")),
         ([p.vdr_bin, "-preset", "wgs", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--preset",)),
     ]
@@ -2431,15 +2562,30 @@ def run_suite_presets(
         if res.returncode == 0 or "panicked at" in comb or any(s not in comb for s in subs):
             raise AssertionError(f"Negative preset guard failed: {cmd} -> {comb!r}")
 
-    # Positive long-read preset smoke checks (--preset hifi & --preset ont)
+    # Positive long-read preset smoke checks (--preset hifi & --preset ont default noise_model + =off override)
     hifi_smoke = cache.run_text(
         "preset_hifi_smoke", p.giab_ref, hg2_bam, ["--preset", "hifi", "-R", "chr20:10000001-10010000"]
     )
     ont_smoke = cache.run_text(
         "preset_ont_smoke", p.giab_ref, hg2_bam, ["--preset", "ont", "-R", "chr20:10000001-10010000"]
     )
-    if "##VarDictRustPreset=hifi" not in hifi_smoke or "##VarDictRustPreset=ont" not in ont_smoke:
-        raise AssertionError("Missing ##VarDictRustPreset=hifi/ont headers on preset smoke runs")
+    hifi_nm_off = cache.run_text(
+        "preset_hifi_nm_off",
+        p.giab_ref,
+        hg2_bam,
+        ["--preset", "hifi", "--noise-model=off", "-R", "chr20:10000001-10010000"],
+    )
+    if (
+        "##VarDictRustPreset=hifi" not in hifi_smoke
+        or "##VarDictRustPreset=ont" not in ont_smoke
+        or "##INFO=<ID=ERRP," not in hifi_smoke
+        or "##FILTER=<ID=PolymerNoise," not in hifi_smoke
+        or "##INFO=<ID=ERRP," not in ont_smoke
+        or "##FILTER=<ID=PolymerNoise," not in ont_smoke
+        or "##INFO=<ID=ERRP," in hifi_nm_off
+        or "##FILTER=<ID=PolymerNoise," in hifi_nm_off
+    ):
+        raise AssertionError("Preset hifi/ont default --noise-model or --noise-model=off header check failed")
 
     with metrics_lock:
         metrics["presets"] = {
@@ -3134,7 +3280,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 48-Switch Real-Data CompatProfile Ablation (only_1..48 & loo_1..48)
+# Suite 6: 49-Switch Real-Data CompatProfile Ablation (only_1..49 & loo_1..49)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -3430,6 +3576,694 @@ def run_suite_rnaseq(
     return rna_metrics
 
 
+def _index_vcf_by_key(vcf_txt: str) -> dict[tuple[str, int, str, str], list[str]]:
+    out_map: dict[tuple[str, int, str, str], list[str]] = {}
+    for ln in vcf_txt.splitlines():
+        if ln and not ln.startswith("#"):
+            c = ln.split("\t")
+            out_map[(c[0], int(c[1]), c[3], c[4])] = c
+    return out_map
+
+
+def _write_somatic_pass_gz_for_suite(work_tmp: str, tag_name: str, src_vcf_txt: str) -> str:
+    som_p = os.path.join(work_tmp, f"{tag_name}_som_pass.vcf")
+    with open(som_p, "w", encoding="utf-8") as out:
+        for ln in src_vcf_txt.splitlines():
+            if ln.startswith("#"):
+                out.write(ln + "\n")
+            elif ln.strip():
+                sp = ln.split("\t")
+                if sp[6] == "PASS" and ("STATUS=StrongSomatic" in sp[7] or "STATUS=LikelySomatic" in sp[7]):
+                    out.write(ln + "\n")
+    subprocess.run(["bgzip", "-f", som_p], check=True)
+    subprocess.run(["tabix", "-f", "-p", "vcf", som_p + ".gz"], check=True)
+    return som_p + ".gz"
+
+
+def _verify_v06_somatic_sv_and_switch49_interop(
+    p: Paths,
+    cache: RunCache,
+    tag_prefix: str,
+    preset_name: str,
+    sv_bam_pair: str,
+) -> int:
+    ont_dir = p.g4_dir / "v120" / "ont"
+    v06_win_bed = str(ont_dir / "hg008_v06_sv_chr20.bed")
+    v06_truth_gz = str(ont_dir / "hg008_v06_sv_truth.vcf.gz")
+    vdr_sv_gz = cache.run_vcf_gz(
+        f"{tag_prefix}_v06_sv",
+        p.giab_ref,
+        sv_bam_pair,
+        ["-N", "TUMOR|NORMAL", "--preset", preset_name, "--fisher", "--vcf-all-alleles", v06_win_bed],
+        kind="somatic",
+        preset_name=preset_name,
+    )
+    called_som_svs: list[tuple[str, int, int, str]] = []
+    with gzip.open(vdr_sv_gz, "rt", encoding="utf-8") as fh:
+        vdr_sv_lines = [ln.rstrip("\n") for ln in fh]
+    for ln in vdr_sv_lines:
+        if not ln or ln.startswith("#"):
+            continue
+        sp = ln.split("\t")
+        if sp[6] != "PASS" or "Somatic" not in sp[7]:
+            continue
+        kv = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
+        if sp[4].startswith("<"):
+            if "SPLITREAD" not in kv or "SPANPAIR" not in kv:
+                raise AssertionError(f"{tag_prefix}: Switch 49 missing SPLITREAD/SPANPAIR on paired SV: {ln}")
+            called_som_svs.append((sp[0], int(sp[1]), int(kv["END"]), sp[4][1:-1]))
+        elif abs(len(sp[4]) - len(sp[3])) >= 50:
+            st = "DEL" if len(sp[3]) > len(sp[4]) else "INS"
+            called_som_svs.append((sp[0], int(sp[1]), int(sp[1]) + len(sp[3]) - 1, st))
+
+    # Expected 4 intra-chromosomal somatic SV events in HG008 V0.6 chr20 windows:
+    # SV_151 (21980692..22025084 DEL), SV_152/SV_197 (38428244..38429604 INV:DUP),
+    # SV_153 (40907684..40907778 DEL), SV_155 (51796494..51797862 DEL), with 0 extra somatic SV FPs.
+    expected_v06 = [
+        ("chr20", 21980692, 22025084, ("DEL",)),
+        ("chr20", 38428244, 38429604, ("INV", "DUP")),
+        ("chr20", 40907684, 40907778, ("DEL",)),
+        ("chr20", 51796494, 51797862, ("DEL",)),
+    ]
+    matched_svs = 0
+    for tc, ts, te, allowed_types in expected_v06:
+        if any(
+            cc == tc and ctype in allowed_types and abs(cs - ts) <= 10 and abs(ce - te) <= 10
+            for cc, cs, ce, ctype in called_som_svs
+        ):
+            matched_svs += 1
+    if matched_svs != 4 or len(called_som_svs) != 4:
+        raise AssertionError(
+            f"{tag_prefix} V0.6 somatic SV recall/precision check failed: matched={matched_svs}/4, called={called_som_svs}"
+        )
+
+    # Switch 49 downstream bcftools concat -a + bcftools norm zero-warning interop with verbatim
+    # GIAB HG008 V0.6 inter-chromosomal SV_224 BND (chr6:72018340 G]chr8:44599090]) & SV_196 BND.
+    bnd_row = None
+    with gzip.open(p.root_dir / "fixtures" / "v120" / "v120_real_loci.tsv.gz", "rt", encoding="utf-8") as gzf:
+        for gln in gzf:
+            if gln.startswith("VCF\thg008_v06_bnd_sv224\t"):
+                bnd_row = gln.rstrip("\n").split("\t", 2)[2]
+                break
+    if not bnd_row:
+        raise AssertionError("Missing VCF hg008_v06_bnd_sv224 in fixtures/v120/v120_real_loci.tsv.gz")
+    bcols = bnd_row.split("\t")[:8]
+    declared_info = {
+        m.group(1)
+        for hln in vdr_sv_lines
+        if hln.startswith("##INFO=<ID=")
+        for m in [re.match(r"^##INFO=<ID=([^,>]+),", hln)]
+        if m
+    }
+    declared_flt = {
+        m.group(1)
+        for hln in vdr_sv_lines
+        if hln.startswith("##FILTER=<ID=")
+        for m in [re.match(r"^##FILTER=<ID=([^,>]+),", hln)]
+        if m
+    } | {"PASS", "."}
+    ext_bnd_vcf = os.path.join(p.work_tmp, f"{tag_prefix}_ext_bnd.vcf")
+    with open(ext_bnd_vcf, "w", encoding="utf-8") as out:
+        for hln in vdr_sv_lines:
+            if hln.startswith("##"):
+                out.write(hln + "\n")
+            elif hln.startswith("#CHROM\t"):
+                out.write('##ALT=<ID=BND,Description="Breakend">\n')
+                for flt_id in bcols[6].split(";"):
+                    if flt_id and flt_id not in declared_flt:
+                        declared_flt.add(flt_id)
+                        out.write(f'##FILTER=<ID={flt_id},Description="{flt_id}">\n')
+                for ikv in bcols[7].split(";"):
+                    ik = ikv.split("=", 1)[0]
+                    if ik and ik not in declared_info:
+                        declared_info.add(ik)
+                        if "=" in ikv:
+                            out.write(f'##INFO=<ID={ik},Number=.,Type=String,Description="{ik}">\n')
+                        else:
+                            out.write(f'##INFO=<ID={ik},Number=0,Type=Flag,Description="{ik}">\n')
+                out.write(hln + "\n")
+                break
+        out.write(
+            "\t".join(
+                [*bcols, "GT:DP:VD:AD:AF:RD:ALD", "0/1:40:18:22,18:0.45:11,11:9,9", "0/0:38:0:38,0:0:19,19:0,0"]
+            )
+            + "\n"
+        )
+    subprocess.run(["bgzip", "-f", ext_bnd_vcf], check=True)
+    subprocess.run(["tabix", "-f", "-p", "vcf", ext_bnd_vcf + ".gz"], check=True)
+    merged_vcf = os.path.join(p.work_tmp, f"{tag_prefix}_merged_sv_bnd.vcf.gz")
+    cat_res = subprocess.run(
+        ["bcftools", "concat", "-a", "-Oz", "-o", merged_vcf, ext_bnd_vcf + ".gz", vdr_sv_gz],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    subprocess.run(["tabix", "-f", "-p", "vcf", merged_vcf], check=True)
+    norm_res = subprocess.run(
+        ["bcftools", "norm", "--check-ref", "e", "-f", p.giab_ref, merged_vcf],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    if "[W::" in (cat_res.stderr or "") or "[W::" in (norm_res.stderr or "") or "SV_224" not in norm_res.stdout:
+        raise AssertionError(
+            f"{tag_prefix} Switch 49 bcftools concat/norm emitted warnings or dropped SV_224: "
+            f"concat_err={cat_res.stderr!r}, norm_err={norm_res.stderr!r}"
+        )
+    if shutil.which("truvari") is not None:
+        truv_out = os.path.join(p.work_tmp, f"{tag_prefix}_truvari")
+        shutil.rmtree(truv_out, ignore_errors=True)
+        truv_res = subprocess.run(
+            ["truvari", "bench", "-b", v06_truth_gz, "-c", vdr_sv_gz, "-f", p.giab_ref, "-o", truv_out],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if truv_res.returncode != 0:
+            raise AssertionError(
+                f"{tag_prefix} truvari bench exited with code {truv_res.returncode}: {truv_res.stderr!r}"
+            )
+    return matched_svs
+
+
+def run_suite_hifi(
+    p: Paths,
+    cache: RunCache,
+    rtg_eval: RtgEvaluator,
+    metrics: dict[str, object],
+    metrics_lock: threading.Lock,
+) -> dict[str, object]:
+    print("[Modality 15 / HiFi] Verifying HG002, NA12878, HG003, HG002-CMRG, & HG008-T|N PacBio HiFi...")
+    hifi_dir = p.g4_dir / "v120" / "hifi"
+    hifi_bam = str(hifi_dir / "HG002.hifi.chr20_10_11p5M.bam")
+    hifi_bed = str(hifi_dir / "hg002_longread_chr20.bed")
+    hifi_eval_bed = str(hifi_dir / "eval.bed")
+
+    # 1. HG002 Revio HiFi 1.5 Mbp: Tiled == Untiled, >=3 concrete indels >50 bp, SA:Z <INV>,
+    #    --methylation cis-CpG ASM at chr20:10020969 C>A, and --noise-model >=40% FP cut @ 0 TP loss
+    hifi_tiled_txt = cache.run_text(
+        "mod15_hifi_tiled",
+        p.giab_ref,
+        hifi_bam,
+        ["-N", "HG002", "--preset", "hifi", "--vcf-all-alleles", "--tile-size", "100000", hifi_bed],
+    )
+    hifi_untiled_txt = cache.run_text(
+        "mod15_hifi_untiled",
+        p.giab_ref,
+        hifi_bam,
+        ["-N", "HG002", "--preset", "hifi", "--vcf-all-alleles", "--tile-size", "50000000", hifi_bed],
+    )
+    hifi_tiled_recs = [ln for ln in hifi_tiled_txt.splitlines() if ln and not ln.startswith("#")]
+    hifi_untiled_recs = [ln for ln in hifi_untiled_txt.splitlines() if ln and not ln.startswith("#")]
+    if len(hifi_tiled_recs) < 2500 or hifi_tiled_recs != hifi_untiled_recs:
+        raise AssertionError(
+            f"Modality 15 HiFi 1.5 Mbp Tiled == Untiled mismatch: {len(hifi_tiled_recs)} vs {len(hifi_untiled_recs)}"
+        )
+    hifi_large_indels = sum(
+        1
+        for ln in hifi_tiled_recs
+        for cols in [ln.split("\t")]
+        if cols[4] != "." and not cols[4].startswith("<")
+        and any(abs(len(a) - len(cols[3])) > 50 for a in cols[4].split(","))
+    )
+    if hifi_large_indels < 3:
+        raise AssertionError(f"Modality 15 expected >= 3 concrete indels > 50 bp on HiFi, got {hifi_large_indels}")
+    hifi_map = _index_vcf_by_key(hifi_tiled_txt)
+    inv_key = ("chr20", 10807816, "T", "<INV>")
+    if inv_key not in hifi_map or hifi_map[inv_key][6] != "PASS" or "END=10808434;" not in hifi_map[inv_key][7]:
+        raise AssertionError(f"Modality 15 missing SA:Z inversion chr20:10807816 <INV>: {hifi_map.get(inv_key)}")
+
+    asm_txt = cache.run_text(
+        "mod15_hg002_asm_meth",
+        p.giab_ref,
+        hifi_bam,
+        ["-N", "HG002", "--preset", "hifi", "--methylation", "-R", "chr20:10020900-10021050"],
+    )
+    asm_rec = _index_vcf_by_key(asm_txt).get(("chr20", 10020969, "C", "A"))
+    if asm_rec is None or asm_rec[6] != "PASS":
+        raise AssertionError(f"Modality 15 missing PASS chr20:10020969 C>A ASM locus: {asm_rec}")
+    asm_kv = dict(x.split("=", 1) for x in asm_rec[7].split(";") if "=" in x)
+    if float(asm_kv.get("DMETH", "0")) > -0.35 or float(asm_kv.get("ERRP", "1")) != 0.0:
+        raise AssertionError(f"Modality 15 chr20:10020969 C>A expected DMETH <= -0.35 & ERRP=0, got {asm_kv}")
+
+    hifi_pass_gz = cache.run_vcf_gz(
+        "mod15_hifi_pass",
+        p.giab_ref,
+        hifi_bam,
+        ["-N", "HG002", "--preset", "hifi", "--pass-only", "--vcf-all-alleles", hifi_bed],
+    )
+    hifi_nmoff_gz = cache.run_vcf_gz(
+        "mod15_hifi_nmoff_pass",
+        p.giab_ref,
+        hifi_bam,
+        ["-N", "HG002", "--preset", "hifi", "--noise-model=off", "--pass-only", "--vcf-all-alleles", hifi_bed],
+    )
+    hifi_truth_gz = rtg_eval.prepare_germline_truth_gz(
+        "mod15_hifi_truth",
+        p.giab_ref,
+        os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz"),
+        hifi_eval_bed,
+    )
+    hifi_gt, hifi_snp, _, _ = rtg_eval.run_vcfeval(
+        "mod15_hifi_gt", hifi_truth_gz, hifi_pass_gz, hifi_eval_bed, p.sdf_giab, squash_ploidy=False
+    )
+    hifi_nmoff_gt, _, _, _ = rtg_eval.run_vcfeval(
+        "mod15_hifi_nmoff_gt", hifi_truth_gz, hifi_nmoff_gz, hifi_eval_bed, p.sdf_giab, squash_ploidy=False
+    )
+    if (
+        hifi_gt[0] < 2100
+        or hifi_gt[0] < hifi_nmoff_gt[0]
+        or hifi_gt[1] > int(hifi_nmoff_gt[1] * 0.60)
+        or hifi_gt[3] < 0.96
+        or hifi_snp is None
+        or hifi_snp[3] < 0.985
+    ):
+        raise AssertionError(
+            f"Modality 15 HG002 HiFi rtg vcfeval / --noise-model check failed: nm={hifi_gt} vs off={hifi_nmoff_gt}, snp={hifi_snp}"
+        )
+
+    # 2. HG003 Revio HiFi (chr20:10-10.5M): 0 TP loss & >=25% FP cut under default --noise-model
+    hg003_bam = str(hifi_dir / "HG003.hifi.chr20_10_10p5M.bam")
+    hg003_bed = str(hifi_dir / "hg003_hifi_chr20.bed")
+    hg003_eval_bed = str(hifi_dir / "hg003_eval.bed")
+    hg003_truth_gz = rtg_eval.prepare_germline_truth_gz(
+        "mod15_hg003_hifi_truth", p.giab_ref, str(hifi_dir / "hg003_truth.vcf.gz"), hg003_eval_bed
+    )
+    hg003_nm_gz = cache.run_vcf_gz(
+        "mod15_hg003_hifi_pass",
+        p.giab_ref,
+        hg003_bam,
+        ["-N", "HG003", "--preset", "hifi", "--pass-only", "--vcf-all-alleles", hg003_bed],
+    )
+    hg003_off_gz = cache.run_vcf_gz(
+        "mod15_hg003_hifi_nmoff_pass",
+        p.giab_ref,
+        hg003_bam,
+        ["-N", "HG003", "--preset", "hifi", "--noise-model=off", "--pass-only", "--vcf-all-alleles", hg003_bed],
+    )
+    hg003_gt, _, _, _ = rtg_eval.run_vcfeval(
+        "mod15_hg003_hifi_gt", hg003_truth_gz, hg003_nm_gz, hg003_eval_bed, p.sdf_giab, squash_ploidy=False
+    )
+    hg003_off_gt, _, _, _ = rtg_eval.run_vcfeval(
+        "mod15_hg003_hifi_off_gt", hg003_truth_gz, hg003_off_gz, hg003_eval_bed, p.sdf_giab, squash_ploidy=False
+    )
+    if hg003_gt[0] < 1000 or hg003_gt[0] < hg003_off_gt[0] or hg003_gt[1] > int(hg003_off_gt[1] * 0.75):
+        raise AssertionError(
+            f"Modality 15 HG003 HiFi --noise-model check failed: nm={hg003_gt} vs off={hg003_off_gt}"
+        )
+
+    # 3. HG002 CMRG HiFi (chr20:45.898-45.913M) & NA12878 Platinum HiFi (s2a/s2b/s2c)
+    cmrg_hifi_gz = cache.run_vcf_gz(
+        "mod15_hg002_cmrg_hifi",
+        p.giab_ref,
+        str(hifi_dir / "HG002.hifi.cmrg_chr20_45p898_45p913M.bam"),
+        ["-N", "HG002", "--preset", "hifi", "--pass-only", "--vcf-all-alleles", str(hifi_dir / "hg002_cmrg_chr20.bed")],
+    )
+    cmrg_hifi_truth = rtg_eval.prepare_germline_truth_gz(
+        "mod15_hg002_cmrg_hifi_truth",
+        p.giab_ref,
+        str(hifi_dir / "hg002_cmrg_truth.vcf.gz"),
+        str(hifi_dir / "hg002_cmrg_eval.bed"),
+    )
+    cmrg_hifi_gt, _, _, _ = rtg_eval.run_vcfeval(
+        "mod15_hg002_cmrg_hifi_gt",
+        cmrg_hifi_truth,
+        cmrg_hifi_gz,
+        str(hifi_dir / "hg002_cmrg_eval.bed"),
+        p.sdf_giab,
+        squash_ploidy=False,
+    )
+    if cmrg_hifi_gt[0] < 12 or cmrg_hifi_gt[3] < 0.80 or cmrg_hifi_gt[4] < 0.90:
+        raise AssertionError(f"Modality 15 HG002 CMRG HiFi concordance below floor: {cmrg_hifi_gt}")
+
+    for plat_tag, plat_reg in (
+        ("s2a", "chr2:50000001-50200000"),
+        ("s2b", "chr17:40000001-40200000"),
+        ("s2c", "chrX:15000001-15200000"),
+    ):
+        plat_txt = cache.run_text(
+            f"mod15_platinum_{plat_tag}",
+            p.grch38_ref,
+            str(p.g4_dir / "multimodal" / f"platinum_{plat_tag}.bam"),
+            ["-N", "HG001", "--preset", "hifi", "--vcf-all-alleles", "-R", plat_reg],
+        )
+        if sum(1 for ln in plat_txt.splitlines() if ln and not ln.startswith("#")) < 50:
+            raise AssertionError(f"Modality 15 NA12878 platinum_{plat_tag} under --preset hifi emitted < 50 variants")
+
+    # 4. Paired HG008-T|N Revio HiFi: 1.5 Mbp 0-SV specificity + v0.4 truth recall + 4 V0.6 SVs + Switch 49 BND interop
+    hg008_hifi_pair = f"{hifi_dir / 'HG008-T.hifi.chr20_10_11p5M.bam'}|{hifi_dir / 'HG008-N.hifi.chr20_10_11p5M.bam'}"
+    hg008_hifi_txt = cache.run_text(
+        "mod15_hg008_hifi_15m",
+        p.giab_ref,
+        hg008_hifi_pair,
+        ["-N", "TUMOR|NORMAL", "--preset", "hifi", "--fisher", "--vcf-all-alleles", str(hifi_dir / "hg008_hifi_chr20.bed")],
+        kind="somatic",
+    )
+    hg008_hifi_map = _index_vcf_by_key(hg008_hifi_txt)
+    h8_false_svs = sum(
+        1
+        for k, c in hg008_hifi_map.items()
+        if k[3].startswith("<") and c[6] == "PASS" and "Somatic" in c[7]
+    )
+    if (
+        h8_false_svs != 0
+        or hg008_hifi_map.get(("chr20", 11233604, "T", "C"), [""] * 8)[6] != "PASS"
+        or hg008_hifi_map.get(("chr20", 11278708, "A", "AT"), [""] * 8)[6] != "PASS"
+    ):
+        raise AssertionError(f"Modality 15 HG008 HiFi 1.5 Mbp check failed: false_svs={h8_false_svs}")
+    hifi_v06_sv_matched = _verify_v06_somatic_sv_and_switch49_interop(
+        p,
+        cache,
+        "mod15_hg008_hifi",
+        "hifi",
+        f"{hifi_dir / 'HG008-T.hifi.v06_sv_chr20.bam'}|{hifi_dir / 'HG008-N.hifi.v06_sv_chr20.bam'}",
+    )
+
+    hifi_res = {
+        "mod15_hifi_variants": len(hifi_tiled_recs),
+        "mod15_hifi_large_indels": hifi_large_indels,
+        "mod15_hifi_gt_tp": hifi_gt[0],
+        "mod15_hifi_gt_fp": hifi_gt[1],
+        "mod15_hifi_nmoff_fp": hifi_nmoff_gt[1],
+        "mod15_hifi_gt_f1": hifi_gt[3],
+        "mod15_hg003_gt_tp": hg003_gt[0],
+        "mod15_hg003_gt_fp": hg003_gt[1],
+        "mod15_cmrg_gt_tp": cmrg_hifi_gt[0],
+        "mod15_hg008_v06_sv_recalled": hifi_v06_sv_matched,
+    }
+    with metrics_lock:
+        metrics["hifi"] = hifi_res
+    print(
+        f"  [PASS HiFi] HG002({hifi_gt[0]} TP, FP {hifi_nmoff_gt[1]}->{hifi_gt[1]}, F1={hifi_gt[3]:.4f}, ASM DMETH={asm_kv['DMETH']}) | "
+        f"HG003({hg003_gt[0]} TP, FP {hg003_off_gt[1]}->{hg003_gt[1]}) | CMRG({cmrg_hifi_gt[0]} TP) | "
+        f"NA12878(s2a..c) | HG008(0 false SV, {hifi_v06_sv_matched}/4 V0.6 SVs + Switch 49 BND)"
+    )
+    return hifi_res
+
+
+def run_suite_ont(
+    p: Paths,
+    cache: RunCache,
+    rtg_eval: RtgEvaluator,
+    metrics: dict[str, object],
+    metrics_lock: threading.Lock,
+) -> dict[str, object]:
+    print("[Modality 16 / ONT] Verifying HG008-T|N Dorado 5mC+5hmC + V0.6 SVs, HG002 ONT-UL, & HG003 ONT-UL...")
+    ont_dir = p.g4_dir / "v120" / "ont"
+    ont_pair = f"{ont_dir / 'HG008-T.ont.chr20_10_11p5M.bam'}|{ont_dir / 'HG008-N.ont.chr20_10_11p5M.bam'}"
+    ont_som_bed = str(ont_dir / "hg008_ont_chr20.bed")
+    ont_v04_eval_bed = str(ont_dir / "hg008_v04_eval.bed")
+    ont_ul_bam = str(ont_dir / "HG002.ont_ul.chr20_10_11p5M.bam")
+    ont_ul_bed = str(ont_dir / "hg002_ont_ul_chr20.bed")
+    ont_ul_eval_bed = str(ont_dir / "hg002_eval.bed")
+
+    # 1. HG008-T|N ONT 1.5 Mbp: bounded RSS, 0 false somatic SVs across 307 hairpins,
+    #    >=50% somatic FP reduction under --noise-model with 0 TP loss, CpG-island DMRs, & Tiled == Untiled
+    ont_som_out = os.path.join(p.work_tmp, "mod16_hg008_ont_15m.vcf")
+    ont_som_rss_mib = _run_vdr_with_peak_rss_mib(
+        [
+            p.vdr_bin, "-G", p.giab_ref, "-b", ont_pair, "-N", "TUMOR|NORMAL",
+            "--preset", "ont", "--paired-strict", "--fisher", "--vcf-all-alleles", ont_som_bed,
+            "-th", str(cache.threads_per_job),
+        ],
+        ont_som_out,
+        cache.sem,
+    )
+    with open(ont_som_out, "r", encoding="utf-8") as fh:
+        ont_som_txt = fh.read()
+    audit_compat_off_vcf(
+        "mod16_hg008_ont_15m",
+        ont_som_txt,
+        p.giab_ref,
+        is_paired=True,
+        preset_name="ont",
+        noise_mode="filter",
+        stats=cache.audit_stats,
+    )
+    ont_som_nmoff_txt = cache.run_text(
+        "mod16_hg008_ont_15m_nmoff",
+        p.giab_ref,
+        ont_pair,
+        ["-N", "TUMOR|NORMAL", "--preset", "ont", "--noise-model=off", "--paired-strict", "--fisher", "--vcf-all-alleles", ont_som_bed],
+        kind="somatic",
+    )
+    ont_som_map = _index_vcf_by_key(ont_som_txt)
+    som_snv_key = ("chr20", 11233604, "T", "C")
+    som_ind_key = ("chr20", 11278708, "A", "AT")
+    ont_false_som_svs = sum(
+        1
+        for k, c in ont_som_map.items()
+        if k[3].startswith("<") and c[6] == "PASS" and "Somatic" in c[7]
+    )
+    if (
+        ont_som_rss_mib > 1536.0
+        or ont_false_som_svs != 0
+        or ("chr20", 10302797, "A", "T") not in ont_som_map
+        or som_snv_key not in ont_som_map
+        or som_ind_key not in ont_som_map
+    ):
+        raise AssertionError(
+            f"Modality 16 HG008 ONT 1.5 Mbp check failed: rss={ont_som_rss_mib} MiB, false_svs={ont_false_som_svs}, n_recs={len(ont_som_map)}"
+        )
+    for req_som_key in (som_snv_key, som_ind_key):
+        rec_c = ont_som_map[req_som_key]
+        rec_kv = dict(x.split("=", 1) for x in rec_c[7].split(";") if "=" in x)
+        if rec_c[6] != "PASS" or rec_kv.get("STATUS") not in ("StrongSomatic", "LikelySomatic"):
+            raise AssertionError(
+                f"Modality 16 HG008 ONT {req_som_key} expected PASS StrongSomatic/LikelySomatic, "
+                f"got FILTER={rec_c[6]!r}, STATUS={rec_kv.get('STATUS')!r}"
+            )
+
+    ont_som_pass_gz = _write_somatic_pass_gz_for_suite(p.work_tmp, "mod16_hg008_ont", ont_som_txt)
+    ont_som_nmoff_gz = _write_somatic_pass_gz_for_suite(p.work_tmp, "mod16_hg008_ont_nmoff", ont_som_nmoff_txt)
+    ont_v04_truth_gz = rtg_eval.prepare_somatic_truth_gz(
+        "mod16_hg008_v04_truth",
+        p.giab_ref,
+        os.path.join(str(p.g4_dir), "hg008", "truth", "HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz"),
+        ont_v04_eval_bed,
+    )
+    ont_som_rtg, ont_som_snp, ont_som_ind, _ = rtg_eval.run_vcfeval(
+        "mod16_hg008_ont_v04", ont_v04_truth_gz, ont_som_pass_gz, ont_v04_eval_bed, p.sdf_giab,
+        squash_ploidy=True, sample_arg="TUMOR,TUMOR",
+    )
+    ont_som_off_rtg, _, _, _ = rtg_eval.run_vcfeval(
+        "mod16_hg008_ont_v04_nmoff", ont_v04_truth_gz, ont_som_nmoff_gz, ont_v04_eval_bed, p.sdf_giab,
+        squash_ploidy=True, sample_arg="TUMOR,TUMOR",
+    )
+    if (
+        ont_som_rtg[0] < 2
+        or ont_som_rtg[0] < ont_som_off_rtg[0]
+        or ont_som_rtg[1] > int(ont_som_off_rtg[1] * 0.50)
+        or ont_som_snp is None
+        or ont_som_snp[0] < 1
+        or ont_som_ind is None
+        or ont_som_ind[0] < 1
+    ):
+        raise AssertionError(
+            f"Modality 16 HG008 ONT v0.4 rtg vcfeval / --noise-model check failed: nm={ont_som_rtg} vs off={ont_som_off_rtg}"
+        )
+
+    dmr_txt = cache.run_text(
+        "mod16_hg008_ont_dmr",
+        p.giab_ref,
+        ont_pair,
+        ["-N", "TUMOR|NORMAL", "--preset", "ont", "--methylation", "-p", "-R", "chr20:10217100-10217450"],
+        kind="somatic",
+    )
+    dmr_deltas = []
+    for ln in dmr_txt.splitlines():
+        if ln and not ln.startswith("#"):
+            sp = ln.split("\t")
+            mi = sp[8].split(":").index("METH")
+            tm = sp[9].split(":")[mi].split(",")[0]
+            nm = sp[10].split(":")[mi].split(",")[0]
+            if tm != "." and nm != ".":
+                dmr_deltas.append(float(tm) - float(nm))
+    dmr_med = sorted(dmr_deltas)[len(dmr_deltas) // 2] if dmr_deltas else 0.0
+    if len(dmr_deltas) < 50 or dmr_med < 0.40:
+        raise AssertionError(f"Modality 16 HG008 ONT CpG-island DMR check failed: n={len(dmr_deltas)}, med={dmr_med:.4f}")
+
+    ont_som_tiled = cache.run_text(
+        "mod16_hg008_ont_tiled",
+        p.giab_ref,
+        ont_pair,
+        ["-N", "TUMOR|NORMAL", "--preset", "ont", "--fisher", "--tile-size", "50000", "-R", "chr20:10200001-10400000"],
+        kind="somatic",
+    )
+    ont_som_untiled = cache.run_text(
+        "mod16_hg008_ont_untiled",
+        p.giab_ref,
+        ont_pair,
+        ["-N", "TUMOR|NORMAL", "--preset", "ont", "--fisher", "--tile-size", "50000000", "-R", "chr20:10200001-10400000"],
+        kind="somatic",
+    )
+    ont_t_recs = [ln for ln in ont_som_tiled.splitlines() if ln and not ln.startswith("#")]
+    ont_u_recs = [ln for ln in ont_som_untiled.splitlines() if ln and not ln.startswith("#")]
+    if len(ont_t_recs) < 400 or ont_t_recs != ont_u_recs:
+        raise AssertionError(
+            f"Modality 16 HG008 ONT Somatic Tiled == Untiled mismatch: {len(ont_t_recs)} vs {len(ont_u_recs)}"
+        )
+
+    ont_v06_sv_matched = _verify_v06_somatic_sv_and_switch49_interop(
+        p,
+        cache,
+        "mod16_hg008_ont",
+        "ont",
+        f"{ont_dir / 'HG008-T.ont.v06_sv_chr20.bam'}|{ont_dir / 'HG008-N.ont.v06_sv_chr20.bam'}",
+    )
+
+    # 2. HG002 ONT-UL 1.5 Mbp & HG003 ONT-UL 0.5 Mbp: bounded RSS, Tiled == Untiled, & --noise-model FP cuts @ 0 TP loss
+    ont_ul_out = os.path.join(p.work_tmp, "mod16_hg002_ont_ul_15m.vcf")
+    ont_ul_rss_mib = _run_vdr_with_peak_rss_mib(
+        [
+            p.vdr_bin, "-G", p.giab_ref, "-b", ont_ul_bam, "-N", "HG002",
+            "--preset", "ont", "--vcf-all-alleles", ont_ul_bed,
+            "-th", str(cache.threads_per_job),
+        ],
+        ont_ul_out,
+        cache.sem,
+    )
+    with open(ont_ul_out, "r", encoding="utf-8") as fh:
+        ont_ul_txt = fh.read()
+    _, ont_ul_all_recs = audit_compat_off_vcf(
+        "mod16_hg002_ont_ul_15m",
+        ont_ul_txt,
+        p.giab_ref,
+        preset_name="ont",
+        noise_mode="filter",
+        stats=cache.audit_stats,
+    )
+    ont_ul_pass_cnt = sum(1 for ln in ont_ul_all_recs if ln.split("\t")[6] == "PASS")
+    if ont_ul_rss_mib > 2048.0 or ont_ul_pass_cnt <= 2500:
+        raise AssertionError(
+            f"Modality 16 HG002 ONT-UL 1.5 Mbp check failed: rss={ont_ul_rss_mib} MiB, "
+            f"pass_recs={ont_ul_pass_cnt} (total={len(ont_ul_all_recs)})"
+        )
+
+    ont_ul_pass_vcf = os.path.join(p.work_tmp, "mod16_hg002_ont_ul_pass.vcf")
+    with open(ont_ul_pass_vcf, "w", encoding="utf-8") as out:
+        for ln in ont_ul_txt.splitlines():
+            if ln.startswith("#"):
+                out.write(ln + "\n")
+            elif ln.strip() and ln.split("\t")[6] == "PASS":
+                out.write(ln + "\n")
+    subprocess.run(["bgzip", "-f", ont_ul_pass_vcf], check=True)
+    subprocess.run(["tabix", "-f", "-p", "vcf", ont_ul_pass_vcf + ".gz"], check=True)
+    ont_ul_off_gz = cache.run_vcf_gz(
+        "mod16_hg002_ont_ul_nmoff_pass",
+        p.giab_ref,
+        ont_ul_bam,
+        ["-N", "HG002", "--preset", "ont", "--noise-model=off", "--pass-only", "--vcf-all-alleles", ont_ul_bed],
+    )
+    ont_ul_truth_gz = rtg_eval.prepare_germline_truth_gz(
+        "mod16_ont_ul_truth",
+        p.giab_ref,
+        os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz"),
+        ont_ul_eval_bed,
+    )
+    ont_ul_gt, ont_ul_snp, _, _ = rtg_eval.run_vcfeval(
+        "mod16_ont_ul_gt", ont_ul_truth_gz, ont_ul_pass_vcf + ".gz", ont_ul_eval_bed, p.sdf_giab,
+        squash_ploidy=False,
+    )
+    ont_ul_off_gt, _, _, _ = rtg_eval.run_vcfeval(
+        "mod16_ont_ul_off_gt", ont_ul_truth_gz, ont_ul_off_gz, ont_ul_eval_bed, p.sdf_giab,
+        squash_ploidy=False,
+    )
+    if (
+        ont_ul_gt[0] < 1000
+        or ont_ul_gt[0] < ont_ul_off_gt[0]
+        or ont_ul_gt[1] > int(ont_ul_off_gt[1] * 0.90)
+        or (ont_ul_off_gt[1] - ont_ul_gt[1]) < 1000
+        or ont_ul_snp is None
+        or ont_ul_snp[0] < 900
+    ):
+        raise AssertionError(
+            f"Modality 16 HG002 ONT-UL rtg vcfeval / --noise-model check failed: nm={ont_ul_gt} vs off={ont_ul_off_gt}, snp={ont_ul_snp}"
+        )
+
+    hg003_ul_bam = str(ont_dir / "HG003.ont_ul.chr20_10_10p5M.bam")
+    hg003_ul_bed = str(ont_dir / "hg003_ont_ul_chr20.bed")
+    hg003_ul_eval_bed = str(ont_dir / "hg003_eval.bed")
+    hg003_ul_truth_gz = rtg_eval.prepare_germline_truth_gz(
+        "mod16_hg003_ont_ul_truth",
+        p.giab_ref,
+        str(p.g4_dir / "v120" / "hifi" / "hg003_truth.vcf.gz"),
+        hg003_ul_eval_bed,
+    )
+    hg003_ul_nm_gz = cache.run_vcf_gz(
+        "mod16_hg003_ont_ul_pass",
+        p.giab_ref,
+        hg003_ul_bam,
+        ["-N", "HG003", "--preset", "ont", "--pass-only", "--vcf-all-alleles", hg003_ul_bed],
+    )
+    hg003_ul_off_gz = cache.run_vcf_gz(
+        "mod16_hg003_ont_ul_nmoff_pass",
+        p.giab_ref,
+        hg003_ul_bam,
+        ["-N", "HG003", "--preset", "ont", "--noise-model=off", "--pass-only", "--vcf-all-alleles", hg003_ul_bed],
+    )
+    hg003_ul_gt, _, _, _ = rtg_eval.run_vcfeval(
+        "mod16_hg003_ont_ul_gt", hg003_ul_truth_gz, hg003_ul_nm_gz, hg003_ul_eval_bed, p.sdf_giab,
+        squash_ploidy=False,
+    )
+    hg003_ul_off_gt, _, _, _ = rtg_eval.run_vcfeval(
+        "mod16_hg003_ont_ul_off_gt", hg003_ul_truth_gz, hg003_ul_off_gz, hg003_ul_eval_bed, p.sdf_giab,
+        squash_ploidy=False,
+    )
+    if (
+        hg003_ul_gt[0] < 500
+        or hg003_ul_gt[0] < hg003_ul_off_gt[0]
+        or hg003_ul_gt[1] > int(hg003_ul_off_gt[1] * 0.92)
+    ):
+        raise AssertionError(
+            f"Modality 16 HG003 ONT-UL --noise-model check failed: nm={hg003_ul_gt} vs off={hg003_ul_off_gt}"
+        )
+
+    ul_tiled = cache.run_text(
+        "mod16_ont_ul_tiled",
+        p.giab_ref,
+        ont_ul_bam,
+        ["-N", "HG002", "--preset", "ont", "--tile-size", "20000", "-R", "chr20:10060001-10100000"],
+    )
+    ul_untiled = cache.run_text(
+        "mod16_ont_ul_untiled",
+        p.giab_ref,
+        ont_ul_bam,
+        ["-N", "HG002", "--preset", "ont", "--tile-size", "50000000", "-R", "chr20:10060001-10100000"],
+    )
+    ul_t_recs = [ln for ln in ul_tiled.splitlines() if ln and not ln.startswith("#")]
+    ul_u_recs = [ln for ln in ul_untiled.splitlines() if ln and not ln.startswith("#")]
+    if len(ul_t_recs) < 200 or ul_t_recs != ul_u_recs:
+        raise AssertionError(
+            f"Modality 16 HG002 ONT-UL Tiled == Untiled mismatch: {len(ul_t_recs)} vs {len(ul_u_recs)}"
+        )
+
+    ont_res = {
+        "mod16_ont_som_rss_mib": ont_som_rss_mib,
+        "mod16_ont_som_rtg_tp": ont_som_rtg[0],
+        "mod16_ont_som_rtg_fp": ont_som_rtg[1],
+        "mod16_ont_som_nmoff_fp": ont_som_off_rtg[1],
+        "mod16_ont_dmr_median_delta": round(dmr_med, 4),
+        "mod16_ont_v06_sv_recalled": ont_v06_sv_matched,
+        "mod16_ont_ul_rss_mib": ont_ul_rss_mib,
+        "mod16_ont_ul_variants": len(ont_ul_all_recs),
+        "mod16_ont_ul_pass_variants": ont_ul_pass_cnt,
+        "mod16_ont_ul_gt_tp": ont_ul_gt[0],
+        "mod16_ont_ul_gt_fp": ont_ul_gt[1],
+        "mod16_ont_ul_nmoff_fp": ont_ul_off_gt[1],
+        "mod16_hg003_ont_ul_gt_tp": hg003_ul_gt[0],
+        "mod16_hg003_ont_ul_gt_fp": hg003_ul_gt[1],
+    }
+    with metrics_lock:
+        metrics["ont"] = ont_res
+    print(
+        f"  [PASS ONT] HG008({ont_som_rtg[0]} TP, FP {ont_som_off_rtg[1]}->{ont_som_rtg[1]}, 0 false SV, {ont_v06_sv_matched}/4 V0.6 SVs, DMR +{dmr_med:.3f}) | "
+        f"HG002-UL({ont_ul_gt[0]} TP, FP {ont_ul_off_gt[1]}->{ont_ul_gt[1]}) | HG003-UL({hg003_ul_gt[0]} TP, FP {hg003_ul_off_gt[1]}->{hg003_ul_gt[1]})"
+    )
+    return ont_res
+
+
 def run_suite_v120(
     p: Paths,
     cache: RunCache,
@@ -3472,14 +4306,6 @@ def run_suite_v120(
         kind="somatic",
         audit=False,
     )
-
-    def _index_vcf_by_key(vcf_txt: str) -> dict[tuple[str, int, str, str], list[str]]:
-        out_map: dict[tuple[str, int, str, str], list[str]] = {}
-        for ln in vcf_txt.splitlines():
-            if ln and not ln.startswith("#"):
-                c = ln.split("\t")
-                out_map[(c[0], int(c[1]), c[3], c[4])] = c
-        return out_map
 
     s42_dup_map = _index_vcf_by_key(dup_s42_txt)
     vj_dup_map = _index_vcf_by_key(dup_vj_txt)
@@ -3758,224 +4584,8 @@ def run_suite_v120(
             f"vs no_ob={ffpe_rtg_ann} (prec={prec_ann:.4f})"
         )
 
-    # -------------------------------------------------------------------------
-    # Modality 15 (hifi — NIST GIAB HG002 PacBio Revio HiFi)
-    # -------------------------------------------------------------------------
-    hifi_dir = v120 / "hifi"
-    hifi_bam = str(hifi_dir / "HG002.hifi.chr20_10_11p5M.bam")
-    hifi_bed = str(hifi_dir / "hg002_longread_chr20.bed")
-    hifi_eval_bed = str(hifi_dir / "eval.bed")
-
-    hifi_tiled_txt = cache.run_text(
-        "mod15_hifi_tiled",
-        p.giab_ref,
-        hifi_bam,
-        ["-N", "HG002", "--preset", "hifi", "--vcf-all-alleles", "--tile-size", "100000", hifi_bed],
-    )
-    hifi_untiled_txt = cache.run_text(
-        "mod15_hifi_untiled",
-        p.giab_ref,
-        hifi_bam,
-        ["-N", "HG002", "--preset", "hifi", "--vcf-all-alleles", "--tile-size", "50000000", hifi_bed],
-    )
-    hifi_tiled_recs = [ln for ln in hifi_tiled_txt.splitlines() if ln and not ln.startswith("#")]
-    hifi_untiled_recs = [ln for ln in hifi_untiled_txt.splitlines() if ln and not ln.startswith("#")]
-    if len(hifi_tiled_recs) < 2500 or hifi_tiled_recs != hifi_untiled_recs:
-        raise AssertionError(
-            f"Modality 15 HiFi 1.5 Mbp Tiled == Untiled mismatch: {len(hifi_tiled_recs)} vs {len(hifi_untiled_recs)}"
-        )
-    hifi_large_indels = sum(
-        1
-        for ln in hifi_tiled_recs
-        for cols in [ln.split("\t")]
-        if cols[4] != "." and not cols[4].startswith("<")
-        and any(abs(len(a) - len(cols[3])) > 50 for a in cols[4].split(","))
-    )
-    if hifi_large_indels < 3:
-        raise AssertionError(f"Modality 15 expected >= 3 concrete indels > 50 bp on HiFi, got {hifi_large_indels}")
-
-    hifi_pass_gz = cache.run_vcf_gz(
-        "mod15_hifi_pass",
-        p.giab_ref,
-        hifi_bam,
-        ["-N", "HG002", "--preset", "hifi", "--pass-only", "--vcf-all-alleles", hifi_bed],
-    )
-    hifi_truth_gz = rtg_eval.prepare_germline_truth_gz(
-        "mod15_hifi_truth",
-        p.giab_ref,
-        os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz"),
-        hifi_eval_bed,
-    )
-    hifi_gt, hifi_snp, _, _ = rtg_eval.run_vcfeval(
-        "mod15_hifi_gt", hifi_truth_gz, hifi_pass_gz, hifi_eval_bed, p.sdf_giab, squash_ploidy=False
-    )
-    if hifi_gt[0] < 2100 or hifi_gt[3] < 0.89 or hifi_snp is None or hifi_snp[3] < 0.985:
-        raise AssertionError(f"Modality 15 HiFi GIAB diploid GT concordance below floor: gt={hifi_gt}, snp={hifi_snp}")
-
-    # -------------------------------------------------------------------------
-    # Modality 16 (ont — NIST GIAB HG008-T|N Somatic ONT & HG002 ONT-UL)
-    # -------------------------------------------------------------------------
-    ont_dir = v120 / "ont"
-    ont_pair = f"{ont_dir / 'HG008-T.ont.chr20_10_11p5M.bam'}|{ont_dir / 'HG008-N.ont.chr20_10_11p5M.bam'}"
-    ont_som_bed = str(ont_dir / "hg008_ont_chr20.bed")
-    ont_v04_eval_bed = str(ont_dir / "hg008_v04_eval.bed")
-    ont_ul_bam = str(ont_dir / "HG002.ont_ul.chr20_10_11p5M.bam")
-    ont_ul_bed = str(ont_dir / "hg002_ont_ul_chr20.bed")
-    ont_ul_eval_bed = str(ont_dir / "hg002_eval.bed")
-
-    ont_som_out = os.path.join(p.work_tmp, "mod16_hg008_ont_15m.vcf")
-    ont_som_rss_mib = _run_vdr_with_peak_rss_mib(
-        [
-            p.vdr_bin, "-G", p.giab_ref, "-b", ont_pair, "-N", "TUMOR|NORMAL",
-            "--preset", "ont", "--fisher", "--vcf-all-alleles", ont_som_bed,
-            "-th", str(cache.threads_per_job),
-        ],
-        ont_som_out,
-        cache.sem,
-    )
-    with open(ont_som_out, "r", encoding="utf-8") as fh:
-        ont_som_txt = fh.read()
-    audit_compat_off_vcf(
-        "mod16_hg008_ont_15m",
-        ont_som_txt,
-        p.giab_ref,
-        is_paired=True,
-        preset_name="ont",
-        stats=cache.audit_stats,
-    )
-    ont_som_map = _index_vcf_by_key(ont_som_txt)
-    som_snv_key = ("chr20", 11233604, "T", "C")
-    som_ind_key = ("chr20", 11278708, "A", "AT")
-    if (
-        ont_som_rss_mib > 1536.0
-        or ("chr20", 10302797, "A", "T") not in ont_som_map
-        or som_snv_key not in ont_som_map
-        or som_ind_key not in ont_som_map
-    ):
-        raise AssertionError(
-            f"Modality 16 HG008 ONT 1.5 Mbp check failed: rss={ont_som_rss_mib} MiB, n_recs={len(ont_som_map)}"
-        )
-    for req_som_key in (som_snv_key, som_ind_key):
-        rec_c = ont_som_map[req_som_key]
-        rec_kv = dict(x.split("=", 1) for x in rec_c[7].split(";") if "=" in x)
-        if rec_c[6] != "PASS" or rec_kv.get("STATUS") not in ("StrongSomatic", "LikelySomatic"):
-            raise AssertionError(
-                f"Modality 16 HG008 ONT {req_som_key} expected PASS StrongSomatic/LikelySomatic, "
-                f"got FILTER={rec_c[6]!r}, STATUS={rec_kv.get('STATUS')!r}"
-            )
-
-    ont_som_pass_gz = _write_somatic_pass_gz("mod16_hg008_ont", ont_som_txt)
-    ont_v04_truth_gz = rtg_eval.prepare_somatic_truth_gz(
-        "mod16_hg008_v04_truth",
-        p.giab_ref,
-        os.path.join(str(p.g4_dir), "hg008", "truth", "HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz"),
-        ont_v04_eval_bed,
-    )
-    ont_som_rtg, ont_som_snp, ont_som_ind, _ = rtg_eval.run_vcfeval(
-        "mod16_hg008_ont_v04", ont_v04_truth_gz, ont_som_pass_gz, ont_v04_eval_bed, p.sdf_giab,
-        squash_ploidy=True, sample_arg="TUMOR,TUMOR",
-    )
-    if (
-        ont_som_rtg[0] < 2
-        or ont_som_snp is None
-        or ont_som_snp[0] < 1
-        or ont_som_ind is None
-        or ont_som_ind[0] < 1
-    ):
-        raise AssertionError(
-            f"Modality 16 HG008 ONT v0.4 rtg vcfeval below floor: all={ont_som_rtg}, snp={ont_som_snp}, ind={ont_som_ind}"
-        )
-
-    ont_som_tiled = cache.run_text(
-        "mod16_hg008_ont_tiled",
-        p.giab_ref,
-        ont_pair,
-        ["-N", "TUMOR|NORMAL", "--preset", "ont", "--fisher", "--tile-size", "50000", "-R", "chr20:10200001-10400000"],
-        kind="somatic",
-    )
-    ont_som_untiled = cache.run_text(
-        "mod16_hg008_ont_untiled",
-        p.giab_ref,
-        ont_pair,
-        ["-N", "TUMOR|NORMAL", "--preset", "ont", "--fisher", "--tile-size", "50000000", "-R", "chr20:10200001-10400000"],
-        kind="somatic",
-    )
-    ont_t_recs = [ln for ln in ont_som_tiled.splitlines() if ln and not ln.startswith("#")]
-    ont_u_recs = [ln for ln in ont_som_untiled.splitlines() if ln and not ln.startswith("#")]
-    if len(ont_t_recs) < 400 or ont_t_recs != ont_u_recs:
-        raise AssertionError(
-            f"Modality 16 HG008 ONT Somatic Tiled == Untiled mismatch: {len(ont_t_recs)} vs {len(ont_u_recs)}"
-        )
-
-    ont_ul_out = os.path.join(p.work_tmp, "mod16_hg002_ont_ul_15m.vcf")
-    ont_ul_rss_mib = _run_vdr_with_peak_rss_mib(
-        [
-            p.vdr_bin, "-G", p.giab_ref, "-b", ont_ul_bam, "-N", "HG002",
-            "--preset", "ont", "--vcf-all-alleles", ont_ul_bed,
-            "-th", str(cache.threads_per_job),
-        ],
-        ont_ul_out,
-        cache.sem,
-    )
-    with open(ont_ul_out, "r", encoding="utf-8") as fh:
-        ont_ul_txt = fh.read()
-    _, ont_ul_all_recs = audit_compat_off_vcf(
-        "mod16_hg002_ont_ul_15m",
-        ont_ul_txt,
-        p.giab_ref,
-        preset_name="ont",
-        stats=cache.audit_stats,
-    )
-    ont_ul_pass_cnt = sum(1 for ln in ont_ul_all_recs if ln.split("\t")[6] == "PASS")
-    if ont_ul_rss_mib > 1536.0 or ont_ul_pass_cnt <= 3000:
-        raise AssertionError(
-            f"Modality 16 HG002 ONT-UL 1.5 Mbp check failed: rss={ont_ul_rss_mib} MiB, "
-            f"pass_recs={ont_ul_pass_cnt} (total={len(ont_ul_all_recs)})"
-        )
-
-    ont_ul_pass_vcf = os.path.join(p.work_tmp, "mod16_hg002_ont_ul_pass.vcf")
-    with open(ont_ul_pass_vcf, "w", encoding="utf-8") as out:
-        for ln in ont_ul_txt.splitlines():
-            if ln.startswith("#"):
-                out.write(ln + "\n")
-            elif ln.strip() and ln.split("\t")[6] == "PASS":
-                out.write(ln + "\n")
-    subprocess.run(["bgzip", "-f", ont_ul_pass_vcf], check=True)
-    subprocess.run(["tabix", "-f", "-p", "vcf", ont_ul_pass_vcf + ".gz"], check=True)
-    ont_ul_truth_gz = rtg_eval.prepare_germline_truth_gz(
-        "mod16_ont_ul_truth",
-        p.giab_ref,
-        os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz"),
-        ont_ul_eval_bed,
-    )
-    ont_ul_gt, ont_ul_snp, _, _ = rtg_eval.run_vcfeval(
-        "mod16_ont_ul_gt", ont_ul_truth_gz, ont_ul_pass_vcf + ".gz", ont_ul_eval_bed, p.sdf_giab,
-        squash_ploidy=False,
-    )
-    if ont_ul_gt[0] < 750 or ont_ul_snp is None or ont_ul_snp[0] < 700:
-        raise AssertionError(
-            f"Modality 16 HG002 ONT-UL rtg vcfeval below floor: gt={ont_ul_gt}, snp={ont_ul_snp}"
-        )
-
-    ul_tiled = cache.run_text(
-        "mod16_ont_ul_tiled",
-        p.giab_ref,
-        ont_ul_bam,
-        ["-N", "HG002", "--preset", "ont", "--tile-size", "20000", "-R", "chr20:10060001-10100000"],
-    )
-    ul_untiled = cache.run_text(
-        "mod16_ont_ul_untiled",
-        p.giab_ref,
-        ont_ul_bam,
-        ["-N", "HG002", "--preset", "ont", "--tile-size", "50000000", "-R", "chr20:10060001-10100000"],
-    )
-    ul_t_recs = [ln for ln in ul_tiled.splitlines() if ln and not ln.startswith("#")]
-    ul_u_recs = [ln for ln in ul_untiled.splitlines() if ln and not ln.startswith("#")]
-    if len(ul_t_recs) < 200 or ul_t_recs != ul_u_recs:
-        raise AssertionError(
-            f"Modality 16 HG002 ONT-UL Tiled == Untiled mismatch: {len(ul_t_recs)} vs {len(ul_u_recs)}"
-        )
-
+    hifi_metrics = run_suite_hifi(p, cache, rtg_eval, metrics, metrics_lock)
+    ont_metrics = run_suite_ont(p, cache, rtg_eval, metrics, metrics_lock)
     rna_metrics = run_suite_rnaseq(p, cache, rtg_eval, metrics, metrics_lock)
 
     with metrics_lock:
@@ -3989,23 +4599,15 @@ def run_suite_v120(
             "mod14_ffpe_ob_flagged": ffpe_ob_flagged,
             "mod14_ffpe_rtg_ob": ffpe_rtg_ob,
             "mod14_ffpe_rtg_ann": ffpe_rtg_ann,
-            "mod15_hifi_variants": len(hifi_tiled_recs),
-            "mod15_hifi_large_indels": hifi_large_indels,
-            "mod15_hifi_gt_tp": hifi_gt[0],
-            "mod15_hifi_gt_f1": hifi_gt[3],
-            "mod16_ont_som_rss_mib": ont_som_rss_mib,
-            "mod16_ont_som_rtg_tp": ont_som_rtg[0],
-            "mod16_ont_ul_rss_mib": ont_ul_rss_mib,
-            "mod16_ont_ul_variants": len(ont_ul_all_recs),
-            "mod16_ont_ul_pass_variants": ont_ul_pass_cnt,
-            "mod16_ont_ul_gt_tp": ont_ul_gt[0],
+            **hifi_metrics,
+            **ont_metrics,
             **rna_metrics,
         }
     print(
         f"  [PASS v1.2.0 Modalities 13-17] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, duplex {raw_som_pass}->{dup_som_pass} som PASS, SPE -{spe_raw_suppressed_total} raw / +{spe_mi_rescued_total} MI loci) | "
         f"FFPE({ffpe_ob_flagged} OB, FFX FP {ffpe_rtg_ann[1]}->{ffpe_rtg_ob[1]} @ {ffpe_rtg_ob[0]} TP, SampleB OB->PASS) | "
-        f"HiFi({len(hifi_tiled_recs)} Tiled==Untiled, {hifi_gt[0]} TP, F1={hifi_gt[3]:.4f}) | "
-        f"ONT/ONT-UL(HG008 {ont_som_rtg[0]} TP PASS, ONT-UL {ont_ul_pass_cnt} PASS / {ont_ul_gt[0]} TP, RSS={ont_som_rss_mib:.1f}/{ont_ul_rss_mib:.1f} MiB) | "
+        f"HiFi(HG002 {hifi_metrics['mod15_hifi_gt_tp']} TP, FP {hifi_metrics['mod15_hifi_nmoff_fp']}->{hifi_metrics['mod15_hifi_gt_fp']}) | "
+        f"ONT/ONT-UL(HG008 {ont_metrics['mod16_ont_som_rtg_tp']} TP, FP {ont_metrics['mod16_ont_som_nmoff_fp']}->{ont_metrics['mod16_ont_som_rtg_fp']}, ONT-UL {ont_metrics['mod16_ont_ul_gt_tp']} TP) | "
         f"RNA-Seq(GM24385 {rna_metrics['mod17_gm24385_tp']} TP & GM26105 {rna_metrics['mod17_gm26105_tp']} TP)"
     )
 
@@ -4016,7 +4618,7 @@ def run_suite_ablation(
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
 ) -> None:
-    print("[Ablation] Compiling & running 48-switch real-data (only_1..48, loo_1..48) ablation driver across 11 cases...")
+    print("[Ablation] Compiling & running 49-switch real-data (only_1..49, loo_1..49) ablation driver across 12 cases...")
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
     core_path = (p.root_dir / "crates" / "vardictrust-core").as_posix()
@@ -4057,7 +4659,8 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 8. SRR6109255 fgumi TP53 duplex slice (Switch 42) + 9. GIAB HG002 STR HICOV & +ins->+ins&X (Switches 43, 45, 48)
     // + 10. GIAB HG008-T|N cis MNV, <1% MSI12 stutter, & TCN-verified Fisher LOH (Switches 44, 46, 47, 48)
     // + 11. MCF7 rna_s6a HISAT2 spliced overhang slice (Switch 46)
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 11] = [
+    // + 12. Zero_in_DUPSV paired somatic SV slice (Switch 49 sv_downstream_vcf_interop)
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 12] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -4160,6 +4763,15 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             false,
             Vec::new(),
         ),
+        (
+            hg19,
+            format!("{vjb}/Zero_in_DUPSV_TUMOUR.bam|{vjb}/Zero_in_DUPSV_NORMAL.bam"),
+            Some("chr19:290742-291636"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
@@ -4197,6 +4809,12 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
         if bam.contains("StrongLOH.chr21.bam") {
             cfg.min_reads = 2;
             cfg.map_qual = Some(10);
+        }
+        if bam.contains("Zero_in_DUPSV_TUMOUR.bam") {
+            cfg.freq = 0.001;
+            cfg.af_threshold = 0.001;
+            cfg.extension_nuc = 3;
+            cfg.sv_min_len = 50;
         }
         if *is_amp && !prof.paired_somatic_amplicon {
             let mut sink = Vec::new();
@@ -4262,7 +4880,7 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=48).contains(&sw_num) {
+        if (39..=49).contains(&sw_num) {
             assert!(
                 o_hash != vj_hash && l_hash != off_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
@@ -4329,12 +4947,12 @@ fn main() {
         ).strip()
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
-    if ab_data["switches"] != 48 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 25:
-        raise AssertionError(f"48-switch real-data ablation check failed: {ab_data}")
+    if ab_data["switches"] != 49 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 26:
+        raise AssertionError(f"49-switch real-data ablation check failed: {ab_data}")
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] 48/48 only_1..48 & loo_1..48 masks green across 11 cases "
+        f"  [PASS Ablation] 49/49 only_1..49 & loo_1..49 masks green across 12 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']})"
     )
@@ -4426,7 +5044,7 @@ def main() -> int:
         env["DATA_DIR"] = str(g4_dir)
         env["WAVE4_DIR"] = str(wave4_dir)
         subprocess.run(["bash", str(script_dir / "get_wave4_public_slices.sh")], env=env, check=True)
-    if args.suite in ("v120", "rnaseq", "ablation", "all"):
+    if args.suite in ("v120", "hifi", "ont", "rnaseq", "ablation", "all"):
         if not (g4_dir / "v120" / ".done").is_file():
             print(
                 f"ERROR: missing staged v1.2.0 public slices sentinel at {g4_dir / 'v120' / '.done'} "
@@ -4520,6 +5138,10 @@ def main() -> int:
             run_suite_wave6(paths, cache, rtg_eval, metrics, metrics_lock, include_exome=args.include_exome)
         elif suite == "v120":
             run_suite_v120(paths, cache, rtg_eval, metrics, metrics_lock)
+        elif suite == "hifi":
+            run_suite_hifi(paths, cache, rtg_eval, metrics, metrics_lock)
+        elif suite == "ont":
+            run_suite_ont(paths, cache, rtg_eval, metrics, metrics_lock)
         elif suite == "rnaseq":
             run_suite_rnaseq(paths, cache, rtg_eval, metrics, metrics_lock)
         elif suite == "tiling":

@@ -357,6 +357,16 @@ pub struct CigarParser<'a> {
     /// `min(cum_mi_before_N, rlen1 - cum_mi_before_N) <= 10` under
     /// `CompatProfile::spliced_overhang_and_homopolymer_filter` (`Switch 46`).
     scratch_unanchored_n: Vec<i32>,
+    /// Per-tile `(qname_hash, svtype, bp_bucket)` membership filter (`<= 4,096` entries;
+    /// never iterated into output) and clustered intra-contig `SA:Z` SV candidates (`Task 2.2`).
+    sa_seen_votes: crate::sv::SaVoteFilterSet,
+    sa_candidates: Vec<crate::sv::SaSvCandidate>,
+    /// Current read's `HP:i` haplotype (`1`, `2`, or `0` when absent/inactive; `Task 2.3`).
+    cur_read_hp: u8,
+    /// Current read's `PS:i` phase set (`> 0`, or `0` when absent/inactive; `Task 2.3`).
+    cur_read_ps: u32,
+    /// Per-tile reusable cis-CpG index (`Some` only when `config.methylation == true`; `Task 2.3`).
+    cur_read_cpgs: Option<Box<crate::methylation::ReadCisCpGIndex>>,
 }
 
 /// Zero-alloc single-base allele key for per-base variation lookups.
@@ -653,7 +663,150 @@ impl<'a> CigarParser<'a> {
             seam_loaded_len: 0,
             scratch_seam_ref: Vec::new(),
             scratch_unanchored_n: Vec::new(),
+            sa_seen_votes: crate::sv::SaVoteFilterSet::default(),
+            sa_candidates: Vec::new(),
+            cur_read_hp: 0,
+            cur_read_ps: 0,
+            cur_read_cpgs: config
+                .methylation
+                .then(|| Box::new(crate::methylation::ReadCisCpGIndex::empty())),
         }
+    }
+
+    #[inline]
+    fn read_locus_tags(
+        &self,
+        pos: i32,
+        record_opt: Option<&SamRecord>,
+    ) -> crate::variations::util::ReadLocusTags {
+        let hp = self.cur_read_hp;
+        let ps = self.cur_read_ps;
+        let (meth_sum, meth_cnt) = match self.cur_read_cpgs.as_deref() {
+            None => (0, 0),
+            Some(cpg_idx) => match cpg_idx.query_indexed(pos) {
+                Some(hit) => hit,
+                None => match record_opt {
+                    Some(rec) => {
+                        cpg_idx.query_cis_window(pos, rec, &self.reference, &self.region.chr)
+                    }
+                    None => (0, 0),
+                },
+            },
+        };
+        crate::variations::util::ReadLocusTags {
+            hp,
+            ps,
+            meth_sum,
+            meth_cnt,
+        }
+    }
+
+    /// Extract accumulated intra-contig `SA:Z` SV candidates and per-tile deduplication set.
+    #[inline]
+    pub(crate) fn take_sa_state(
+        &mut self,
+    ) -> (Vec<crate::sv::SaSvCandidate>, crate::sv::SaVoteFilterSet) {
+        (
+            std::mem::take(&mut self.sa_candidates),
+            std::mem::take(&mut self.sa_seen_votes),
+        )
+    }
+
+    /// Pre-scan a split-tile left-seam `[ts - 64 .. ts)` record (`read_end <= region.start`,
+    /// before Tile `ts`'s `CigarParser` pass) applying the exact same CIGAR span, `adjusted_nm`
+    /// (`effective_max_mismatches` + `consensus_bam_compat`), and `minmatch` gates as `parse_cigar`
+    /// without mutating pileup state (`Tiled == Untiled` on `ALD`/`BIAS`/`SBF`/`QUAL`/`NM`).
+    pub(crate) fn collect_pre_seam_sa_record(&mut self, record: &SamRecord) {
+        if !self.config.is_long_read_preset()
+            || self.config.no_sv
+            || self.svflag
+            || record.sa.is_none()
+            || (record.flags & 0x4) != 0
+            || record.cigar.is_empty()
+        {
+            return;
+        }
+        let Some(pos1) = record.alignment_start else {
+            return;
+        };
+        let read_start_u64 = u64::from(pos1.0);
+        let mut ref_span_u64 = 0u64;
+        let mut query_len_u64 = 0u64;
+        let mut insertion_deletion_length = 0u32;
+        for &(len, op) in &record.cigar {
+            let len_u64 = u64::from(len);
+            match op {
+                CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
+                    ref_span_u64 = ref_span_u64.saturating_add(len_u64);
+                    query_len_u64 = query_len_u64.saturating_add(len_u64);
+                }
+                CigarKind::Deletion => {
+                    ref_span_u64 = ref_span_u64.saturating_add(len_u64);
+                    insertion_deletion_length = insertion_deletion_length.saturating_add(len);
+                }
+                CigarKind::Skip => {
+                    ref_span_u64 = ref_span_u64.saturating_add(len_u64);
+                }
+                CigarKind::Insertion => {
+                    query_len_u64 = query_len_u64.saturating_add(len_u64);
+                    insertion_deletion_length = insertion_deletion_length.saturating_add(len);
+                }
+                CigarKind::SoftClip => {
+                    query_len_u64 = query_len_u64.saturating_add(len_u64);
+                }
+                CigarKind::HardClip | CigarKind::Pad => {}
+            }
+        }
+        if ref_span_u64 > i32::MAX as u64
+            || read_start_u64
+                .saturating_sub(1)
+                .saturating_add(ref_span_u64)
+                > i32::MAX as u64
+            || query_len_u64 > record.sequence.len() as u64
+        {
+            return;
+        }
+        let read_start = i32::try_from(pos1.0).unwrap_or(i32::MAX);
+        let read_end = read_start.saturating_add(i32::try_from(ref_span_u64).unwrap_or(i32::MAX));
+        let region_start = i32::try_from(self.region.start.0).unwrap_or(i32::MAX);
+        // Only pre-collect reads ending strictly before `region_start`; overlapping reads (`read_end > region_start`)
+        // are visited in coordinate order by the tile's main `feed`.
+        if read_end > region_start {
+            return;
+        }
+        let exempt_consensus_n = self.config.compat.consensus_bam_compat
+            && !self.config.include_n
+            && record.consensus_depth.is_some();
+        let mut adjusted_nm = record.nm.map_or(0, |n| {
+            n.saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX))
+        });
+        if exempt_consensus_n && adjusted_nm > 0 {
+            let n_cnt = count_aligned_query_ns(&record.cigar, &record.sequence, adjusted_nm);
+            adjusted_nm = adjusted_nm.saturating_sub(n_cnt).max(0);
+        }
+        if record.nm.is_some() {
+            let eff_max_mm = self
+                .config
+                .effective_max_mismatches(u32::try_from(ref_span_u64).unwrap_or(u32::MAX));
+            if adjusted_nm > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
+                return;
+            }
+        }
+        let include_eqx = self.config.compat.eqx_cigar_read_length;
+        let read_len_match_ins = get_match_insertion_length_compat(&record.cigar, include_eqx);
+        if self.config.minmatch != 0 && read_len_match_ins < self.config.minmatch {
+            return;
+        }
+        let sa_orient = classify_read_orientation(record, self.config);
+        crate::sv::collect_sa_split_candidates(
+            record,
+            &self.region.chr,
+            sa_orient,
+            adjusted_nm,
+            &mut self.sa_seen_votes,
+            &mut self.sa_candidates,
+            self.config,
+        );
     }
 
     /// Supplies a known 1-based contig length to avoid `.fai` lookup on overhang checks.
@@ -1158,6 +1311,23 @@ impl<'a> CigarParser<'a> {
             self.max_read_length = total_length_including_soft_clipped;
         }
 
+        if self.config.is_long_read_preset()
+            && !self.config.no_sv
+            && !self.svflag
+            && record.sa.is_some()
+        {
+            let sa_orient = classify_read_orientation(record, self.config);
+            crate::sv::collect_sa_split_candidates(
+                record,
+                &self.region.chr,
+                sa_orient,
+                adjusted_nm,
+                &mut self.sa_seen_votes,
+                &mut self.sa_candidates,
+                self.config,
+            );
+        }
+
         // If supplementary alignment is present and flag filter is enabled, ignore it
         // Ports CigarParser.java:307-315: supplementary check runs AFTER updating maxReadLength.
         if self.config.skip_secondary_and_supplementary() && (record.flags & 0x800) != 0 {
@@ -1205,6 +1375,22 @@ impl<'a> CigarParser<'a> {
         let mapping_quality = record.mapping_quality.unwrap_or(0);
         let mapping_quality_i32 = i32::from(mapping_quality);
         let orient = classify_read_orientation(record, self.config);
+        if self.config.is_long_read_preset() {
+            self.cur_read_hp = record.hp.unwrap_or(0);
+            self.cur_read_ps = record.ps.unwrap_or(0);
+        } else {
+            self.cur_read_hp = 0;
+            self.cur_read_ps = 0;
+        }
+        if let Some(ref mut cpg_idx) = self.cur_read_cpgs {
+            cpg_idx.populate_from_record(
+                record,
+                &self.reference,
+                &self.region.chr,
+                region_start,
+                region_end,
+            );
+        }
         if !(paired && mate_unmapped) {
             if mapping_quality > 10 && !self.config.no_sv {
                 self.prepare_sv_structures_for_analysis(
@@ -2011,12 +2197,14 @@ impl<'a> CigarParser<'a> {
                                         .unwrap_or("N");
                                     if s != "N" {
                                         if !in_u_rebalance {
+                                            let tags = self.read_locus_tags(pos, Some(record));
                                             if ch1 != b'+' {
                                                 self.add_single_base_match_variation(
                                                     mapping_quality_i32,
                                                     adjusted_nm,
                                                     direction,
                                                     orient,
+                                                    tags,
                                                     read_len_match_ins_i32,
                                                     nmoff,
                                                     s,
@@ -2061,6 +2249,7 @@ impl<'a> CigarParser<'a> {
                                                     adjusted_nm,
                                                     direction,
                                                     orient,
+                                                    tags,
                                                     read_len_match_ins_i32,
                                                     nmoff,
                                                     s,
@@ -2098,11 +2287,13 @@ impl<'a> CigarParser<'a> {
                                     }
                                 } else if !buf_s.contains('N') && !buf_s.contains('n') {
                                     if !in_u_rebalance {
+                                        let tags = self.read_locus_tags(pos, Some(record));
                                         self.add_variation_for_matching_part(
                                             mapping_quality_i32,
                                             adjusted_nm,
                                             direction,
                                             orient,
+                                            tags,
                                             read_len_match_ins_i32,
                                             nmoff,
                                             &buf_s,
@@ -2442,6 +2633,7 @@ impl<'a> CigarParser<'a> {
         nm: i32,
         dir: bool,
         orient: crate::variations::ReadOrientation,
+        tags: crate::variations::util::ReadLocusTags,
         rlen1: i32,
         nmoff: i32,
         s: &str,
@@ -2452,6 +2644,7 @@ impl<'a> CigarParser<'a> {
         let hv = get_variation(&mut self.non_insertion_variants, pos, s);
         hv.inc_dir(dir);
         crate::variations::util::inc_orientation(hv, orient);
+        crate::variations::util::apply_locus_tags(hv, tags);
         hv.cnt = hv.cnt.saturating_add(1);
 
         let dist_from_end = rlen1.saturating_sub(read_pos_exc);
@@ -2493,6 +2686,7 @@ impl<'a> CigarParser<'a> {
         nm: i32,
         dir: bool,
         orient: crate::variations::ReadOrientation,
+        tags: crate::variations::util::ReadLocusTags,
         rlen1: i32,
         nmoff: i32,
         s: &str,
@@ -2517,6 +2711,7 @@ impl<'a> CigarParser<'a> {
 
         hv.inc_dir(dir);
         crate::variations::util::inc_orientation(hv, orient);
+        crate::variations::util::apply_locus_tags(hv, tags);
         hv.cnt = hv.cnt.saturating_add(1);
 
         let dist_from_end = rlen1.saturating_sub(read_pos_exc);
@@ -2758,6 +2953,7 @@ impl<'a> CigarParser<'a> {
         nm: i32,
         dir: bool,
         orient: crate::variations::ReadOrientation,
+        tags: crate::variations::util::ReadLocusTags,
         rlen1: i32,
         desc_string: &str,
         quality_segment: &[u8],
@@ -2771,6 +2967,7 @@ impl<'a> CigarParser<'a> {
 
         hv.inc_dir(dir);
         crate::variations::util::inc_orientation(hv, orient);
+        crate::variations::util::apply_locus_tags(hv, tags);
         hv.cnt = hv.cnt.saturating_add(1);
 
         let dist_from_end = rlen1.saturating_sub(read_pos_exc);
@@ -3417,11 +3614,13 @@ impl<'a> CigarParser<'a> {
         let region_end = i32::try_from(self.region.end.0).unwrap_or(i32::MAX);
         if *start >= region_start && *start <= region_end {
             if !in_u_rebalance {
+                let tags = self.read_locus_tags(*start, Some(record));
                 self.add_variation_for_deletion(
                     record.mapping_quality.unwrap_or(0) as i32,
                     adjusted_nm,
                     direction,
                     orient,
+                    tags,
                     read_len_match_ins,
                     &desc_string,
                     &quality_of_segment,
@@ -3756,6 +3955,7 @@ impl<'a> CigarParser<'a> {
                     }
                 }
             } else {
+                let ins_tags = self.read_locus_tags(insertion_position, Some(record));
                 increment(
                     &mut self.position_to_insertion_count,
                     insertion_position,
@@ -3769,6 +3969,7 @@ impl<'a> CigarParser<'a> {
                 );
                 hv.inc_dir(direction);
                 crate::variations::util::inc_orientation(hv, orient);
+                crate::variations::util::apply_locus_tags(hv, ins_tags);
                 hv.cnt = hv.cnt.saturating_add(1);
 
                 let rpe = i32::try_from(*read_pos_exc).unwrap_or(i32::MAX);
@@ -3833,6 +4034,7 @@ impl<'a> CigarParser<'a> {
                                             self.config.base_qual,
                                             orient,
                                         );
+                                        crate::variations::util::unapply_locus_tags(tv, ins_tags);
                                         if track_paired_rev && sub_base != b'+' {
                                             self.record_overlap_snv(
                                                 insertion_position,
@@ -3862,6 +4064,7 @@ impl<'a> CigarParser<'a> {
                         );
                         ttref.inc_dir(direction);
                         crate::variations::util::inc_orientation(ttref, orient);
+                        crate::variations::util::apply_locus_tags(ttref, ins_tags);
                         ttref.cnt = ttref.cnt.saturating_add(1);
                         ttref.pstd = hv_pstd;
                         ttref.qstd = hv_qstd;
@@ -3977,6 +4180,7 @@ impl<'a> CigarParser<'a> {
         number_of_mismatches: i32,
         dir: bool,
         orient: crate::variations::ReadOrientation,
+        tags: crate::variations::util::ReadLocusTags,
         sum_of_read_qualities: i64,
         number_of_high_quality_bases: i32,
         number_of_low_quality_bases: i32,
@@ -4026,6 +4230,7 @@ impl<'a> CigarParser<'a> {
                     self.config.base_qual,
                     orient,
                 );
+                crate::variations::util::apply_locus_tags(seq_variation, tags);
                 si -= 1;
             }
             crate::variations::util::add_cnt(
@@ -4038,6 +4243,7 @@ impl<'a> CigarParser<'a> {
                 self.config.base_qual,
                 orient,
             );
+            crate::variations::util::apply_locus_tags(&mut sclip.variation, tags);
         }
     }
 
@@ -4053,6 +4259,7 @@ impl<'a> CigarParser<'a> {
         number_of_mismatches: i32,
         dir: bool,
         orient: crate::variations::ReadOrientation,
+        tags: crate::variations::util::ReadLocusTags,
         sum_of_read_qualities: i64,
         number_of_high_quality_bases: i32,
         number_of_low_quality_bases: i32,
@@ -4098,6 +4305,7 @@ impl<'a> CigarParser<'a> {
                     self.config.base_qual,
                     orient,
                 );
+                crate::variations::util::apply_locus_tags(seq_variation, tags);
             }
             crate::variations::util::add_cnt(
                 &mut sclip.variation,
@@ -4109,6 +4317,7 @@ impl<'a> CigarParser<'a> {
                 self.config.base_qual,
                 orient,
             );
+            crate::variations::util::apply_locus_tags(&mut sclip.variation, tags);
         }
     }
 
@@ -4211,6 +4420,7 @@ impl<'a> CigarParser<'a> {
                     .unwrap_or(33)
                     .saturating_sub(33);
                 if q_base == ref_base && base_qual > 10 {
+                    let walk_tags = self.read_locus_tags(*start - 1, Some(record));
                     let mut buf = [0u8; 4];
                     let ref_base_str = allele_key(ref_base, &mut buf);
                     let variation =
@@ -4225,6 +4435,7 @@ impl<'a> CigarParser<'a> {
                         self.config.base_qual,
                         orient,
                     );
+                    crate::variations::util::apply_locus_tags(variation, walk_tags);
                     inc_cnt(&mut self.ref_coverage, *start - 1, 1);
                     if track_paired_rev
                         && ref_base != b'+'
@@ -4270,6 +4481,7 @@ impl<'a> CigarParser<'a> {
                     number_of_high_quality_bases = number_of_high_quality_bases.saturating_add(1);
                     si -= 1;
                 }
+                let sclip5_tags = self.read_locus_tags(*start, Some(record));
                 self.sclip5_high_quality_processing(
                     query_seq,
                     record.mapping_quality.unwrap_or(0) as i32,
@@ -4277,6 +4489,7 @@ impl<'a> CigarParser<'a> {
                     adjusted_nm,
                     direction,
                     orient,
+                    sclip5_tags,
                     sum_of_read_qualities,
                     number_of_high_quality_bases,
                     number_of_low_quality_bases,
@@ -4356,6 +4569,7 @@ impl<'a> CigarParser<'a> {
                     .unwrap_or(33)
                     .saturating_sub(33);
                 if q_base == ref_base && base_qual > 10 {
+                    let walk_tags = self.read_locus_tags(*start, Some(record));
                     let mut buf = [0u8; 4];
                     let ref_base_str = allele_key(ref_base, &mut buf);
                     let variation =
@@ -4371,6 +4585,7 @@ impl<'a> CigarParser<'a> {
                         self.config.base_qual,
                         orient,
                     );
+                    crate::variations::util::apply_locus_tags(variation, walk_tags);
                     inc_cnt(&mut self.ref_coverage, *start, 1);
                     if track_paired_rev
                         && ref_base != b'+'
@@ -4417,6 +4632,7 @@ impl<'a> CigarParser<'a> {
                     number_of_high_quality_bases = number_of_high_quality_bases.saturating_add(1);
                     si += 1;
                 }
+                let sclip3_tags = self.read_locus_tags(*start, Some(record));
                 self.sclip3_high_quality_processing(
                     query_seq,
                     record.mapping_quality.unwrap_or(0) as i32,
@@ -4424,6 +4640,7 @@ impl<'a> CigarParser<'a> {
                     adjusted_nm,
                     direction,
                     orient,
+                    sclip3_tags,
                     sum_of_read_qualities,
                     number_of_high_quality_bases,
                     number_of_low_quality_bases,
@@ -4691,6 +4908,7 @@ impl<'a> CigarParser<'a> {
         total_length_including_soft_clipped: i32,
         cigar_elements: &[(u32, CigarKind)],
     ) {
+        let sv_tags = self.read_locus_tags(start, Some(record));
         let mate_start = record
             .mate_alignment_start
             .map_or(0, |p| i32::try_from(p.0).unwrap_or(i32::MAX));
@@ -4769,6 +4987,7 @@ impl<'a> CigarParser<'a> {
                                 mend,
                                 read_dir_num,
                                 orient,
+                                sv_tags,
                                 total_length_including_soft_clipped,
                                 mlen_i32,
                                 soft3,
@@ -4799,6 +5018,7 @@ impl<'a> CigarParser<'a> {
                                 mend,
                                 read_dir_num,
                                 orient,
+                                sv_tags,
                                 total_length_including_soft_clipped,
                                 mlen_i32,
                                 soft5,
@@ -4901,6 +5121,7 @@ impl<'a> CigarParser<'a> {
                             mend,
                             read_dir_num,
                             orient,
+                            sv_tags,
                             total_length_including_soft_clipped,
                             mlen_i32,
                             soft3,
@@ -4931,6 +5152,7 @@ impl<'a> CigarParser<'a> {
                             mend,
                             read_dir_num,
                             orient,
+                            sv_tags,
                             total_length_including_soft_clipped,
                             mlen_i32,
                             soft5,
@@ -5031,6 +5253,7 @@ impl<'a> CigarParser<'a> {
                                     mend,
                                     read_dir_num,
                                     orient,
+                                    sv_tags,
                                     total_length_including_soft_clipped,
                                     mlen_i32,
                                     soft3,
@@ -5062,6 +5285,7 @@ impl<'a> CigarParser<'a> {
                                     mend,
                                     read_dir_num,
                                     orient,
+                                    sv_tags,
                                     total_length_including_soft_clipped,
                                     mlen_i32,
                                     soft3,
@@ -5094,6 +5318,7 @@ impl<'a> CigarParser<'a> {
                                 mend,
                                 read_dir_num,
                                 orient,
+                                sv_tags,
                                 total_length_including_soft_clipped,
                                 mlen_i32,
                                 soft5,
@@ -5125,6 +5350,7 @@ impl<'a> CigarParser<'a> {
                                 mend,
                                 read_dir_num,
                                 orient,
+                                sv_tags,
                                 total_length_including_soft_clipped,
                                 mlen_i32,
                                 soft5,
@@ -5224,6 +5450,7 @@ impl<'a> CigarParser<'a> {
                                 mend,
                                 read_dir_num,
                                 orient,
+                                sv_tags,
                                 total_length_including_soft_clipped,
                                 0,
                                 soft3,
@@ -5268,6 +5495,7 @@ impl<'a> CigarParser<'a> {
                                 mend,
                                 read_dir_num,
                                 orient,
+                                sv_tags,
                                 total_length_including_soft_clipped,
                                 0,
                                 soft5,
@@ -5427,6 +5655,7 @@ fn add_sv(
     mate_end_me: i32,
     dir: i32,
     orient: crate::variations::ReadOrientation,
+    tags: crate::variations::util::ReadLocusTags,
     rlen: i32,
     mlen: i32,
     softp: i32,
@@ -5439,6 +5668,7 @@ fn add_sv(
     sdref.variation.cnt = sdref.variation.cnt.saturating_add(1);
     sdref.variation.inc_dir(dir != 1);
     crate::variations::util::inc_orientation(&mut sdref.variation, orient);
+    crate::variations::util::apply_locus_tags(&mut sdref.variation, tags);
 
     if qmean >= goodq {
         sdref.variation.hicnt = sdref.variation.hicnt.saturating_add(1);
@@ -8571,6 +8801,7 @@ mod tests {
             0,
             false,
             crate::variations::ReadOrientation::Unpaired,
+            crate::variations::util::ReadLocusTags::NONE,
             100,
             "-268435455",
             b"I",
@@ -8618,6 +8849,7 @@ mod tests {
             0,
             false,
             crate::variations::ReadOrientation::Unpaired,
+            crate::variations::util::ReadLocusTags::NONE,
             100,
             "-268435455",
             b"I",
@@ -9244,6 +9476,7 @@ mod tests {
             0,
             false,
             crate::variations::ReadOrientation::Unpaired,
+            crate::variations::util::ReadLocusTags::NONE,
             150,
             "-100000000",
             b"I",
@@ -9258,6 +9491,7 @@ mod tests {
             0,
             false,
             crate::variations::ReadOrientation::Unpaired,
+            crate::variations::util::ReadLocusTags::NONE,
             150,
             0,
             "-100000000&A",
@@ -9311,6 +9545,7 @@ mod tests {
             0,
             false,
             crate::variations::ReadOrientation::Unpaired,
+            crate::variations::util::ReadLocusTags::NONE,
             150,
             "-60000",
             b"I",
@@ -9350,6 +9585,7 @@ mod tests {
             0,
             false,
             crate::variations::ReadOrientation::Unpaired,
+            crate::variations::util::ReadLocusTags::NONE,
             150,
             "-500",
             b"I",

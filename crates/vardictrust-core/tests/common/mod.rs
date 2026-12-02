@@ -421,6 +421,7 @@ pub struct RealLocusRef {
 pub struct V120RealLoci {
     pub refs: HashMap<String, RealLocusRef>,
     pub sam_groups: HashMap<String, Vec<String>>,
+    pub vcf_groups: HashMap<String, Vec<String>>,
 }
 
 pub fn v120_real_loci() -> &'static V120RealLoci {
@@ -463,17 +464,58 @@ pub fn v120_real_loci() -> &'static V120RealLoci {
                     .entry(grp.to_string())
                     .or_default()
                     .push(sam_line.to_string());
+            } else if let Some(rest) = line.strip_prefix("VCF\t") {
+                let (grp, vcf_line) = rest.split_once('\t').expect("VCF group\\tline");
+                out.vcf_groups
+                    .entry(grp.to_string())
+                    .or_default()
+                    .push(vcf_line.to_string());
             }
         }
         out
     })
 }
 
+fn shift_sa_tag_for_window(sa_val: &str, target_chrom: &str, offset: usize) -> String {
+    let mut out = String::with_capacity(sa_val.len());
+    for entry in sa_val.split(';') {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut fields = entry.splitn(6, ',');
+        let (Some(rname), Some(pos_s), Some(strand), Some(cigar), Some(mapq), Some(nm)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            out.push_str(entry);
+            out.push(';');
+            continue;
+        };
+        if rname == target_chrom {
+            if let Ok(pos_g) = pos_s.parse::<usize>() {
+                let pos_local = pos_g.saturating_sub(offset).max(1);
+                out.push_str(&format!(
+                    "{rname},{pos_local},{strand},{cigar},{mapq},{nm};"
+                ));
+                continue;
+            }
+        }
+        out.push_str(entry);
+        out.push(';');
+    }
+    out
+}
+
 /// Shift verbatim SAM records from genomic coordinates `[ref_win.start1..=ref_win.end1]`
 /// onto local 1-based `[1..=ref_win.seq.len()]` (`local_pos = genomic_pos - (start1 - 1)`),
 /// preserving every base, quality score, CIGAR operator, flag, TLEN, and aux tag (`NM`, `cD`,
-/// `aD`, `bD`, `MI`, `MD`, `AS`) verbatim, and write an indexed single-line FASTA + `.fai`
-/// and sorted BAM + `.bai`.
+/// `aD`, `bD`, `MI`, `MD`, `AS`, `SA`) verbatim (shifting intra-contig `SA:Z:` coordinates
+/// by `-offset` while leaving inter-chromosomal `SA:Z:` coordinates untouched), and write an
+/// indexed single-line FASTA + `.fai` and sorted BAM + `.bai`.
 pub fn write_v120_shifted_fasta_and_bam(
     dir: &Path,
     stem: &str,
@@ -534,6 +576,12 @@ pub fn write_v120_shifted_fasta_and_bam(
             let pnext_local = pnext_g.saturating_sub(offset).clamp(1, ref_len);
             cols[7] = pnext_local.to_string();
         }
+        for aux in cols.iter_mut().skip(11) {
+            if let Some(sa_raw) = aux.strip_prefix("SA:Z:") {
+                let shifted_sa = shift_sa_tag_for_window(sa_raw, &ref_win.chrom, offset);
+                *aux = format!("SA:Z:{shifted_sa}");
+            }
+        }
         shifted_rows.push((pos_local, cols.join("\t")));
     }
     shifted_rows.sort_by_key(|(p, _)| *p);
@@ -576,4 +624,50 @@ pub fn write_v120_shifted_fasta_and_bam(
         .expect("write BAI");
 
     (fa_path, bam_path)
+}
+
+/// Transcode an existing indexed BAM + FASTA pair into an indexed CRAM + `.cram.crai` in pure Rust.
+pub fn write_cram_from_bam_and_fasta(
+    dir: &Path,
+    stem: &str,
+    fa_path: &Path,
+    bam_path: &Path,
+) -> PathBuf {
+    let mut fai_path = PathBuf::from(fa_path);
+    let mut fname = fai_path.file_name().expect("fa file_name").to_os_string();
+    fname.push(".fai");
+    fai_path.set_file_name(fname);
+
+    let mut bam_reader = noodles::bam::io::reader::Builder
+        .build_from_path(bam_path)
+        .expect("open BAM for CRAM transcode");
+    let header = bam_reader.read_header().expect("read BAM header");
+    let mut rec_bufs = Vec::new();
+    for res in bam_reader.record_bufs(&header) {
+        rec_bufs.push(res.expect("decode BAM RecordBuf"));
+    }
+
+    let fasta_reader = noodles::fasta::io::IndexedReader::new(
+        std::io::BufReader::new(File::open(fa_path).expect("open FASTA for CRAM")),
+        noodles::fasta::fai::fs::read(&fai_path).expect("read FAI for CRAM"),
+    );
+    let repo = noodles::fasta::Repository::new(
+        noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+    );
+    let cram_path = dir.join(format!("{stem}.cram"));
+    let mut cw = noodles::cram::io::writer::Builder::default()
+        .set_reference_sequence_repository(repo)
+        .build_from_path(&cram_path)
+        .expect("build CRAM writer");
+    cw.write_alignment_header(&header)
+        .expect("write CRAM header");
+    for rec in &rec_bufs {
+        cw.write_alignment_record(&header, rec)
+            .expect("write CRAM record");
+    }
+    cw.try_finish(&header).expect("finish CRAM");
+    let crai = noodles::cram::fs::index(&cram_path).expect("index CRAM");
+    noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai)
+        .expect("write CRAI");
+    cram_path
 }

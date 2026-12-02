@@ -51,7 +51,7 @@ pub enum CompatTarget {
     /// Exact VarDictJava v1.8.3 (`0886261`) + `var2vcf_*.pl` (`009e017`) output parity (`--compat=vardictjava`).
     #[default]
     VardictJava183,
-    /// Compatibility off (`--compat=off`): enables all 48 [`CompatProfile`] accuracy, scale, SV, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): enables all 49 [`CompatProfile`] accuracy, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -75,7 +75,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (48 independent correctness, scale, SV, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 `Issue #160` flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (49 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 `Issue #160` flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -176,9 +176,11 @@ pub struct CompatProfile {
     pub somatic_multiallelic_loh_rescue: bool,
     /// Issue #160 Wave-8 (`Switch 48`): Emit continuous sample standard deviations `PSTD` and `QSTD` via Chan's parallel Welford `(p_m2, q_m2)` accumulators across `INFO`, paired `FORMAT`, and `.var` while preserving boolean `Variant::pstd` as the sole `FILTER=pSTD` predicate.
     pub continuous_pstd_qstd: bool,
+    /// Task 2.2 (`Switch 49`): Emit VCFv4.2-compliant `##INFO=<ID=SVLEN,Number=A,Type=Integer,...>` and `##ALT=<ID=INS,Description="Insertion">` in single and paired headers, declare and stamp paired somatic `;SPLITREAD=;SPANPAIR=` on symbolic SVs, and exclude symbolic `<...>` SVs from false `;InDelLikely` stamping for zero-warning `bcftools` / `htsjdk` / `SURVIVOR` / `Truvari` interoperability with external `BND`/SV callers.
+    pub sv_downstream_vcf_interop: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 48 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 49 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -229,9 +231,10 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     spliced_overhang_and_homopolymer_filter: false,
     somatic_multiallelic_loh_rescue: false,
     continuous_pstd_qstd: false,
+    sv_downstream_vcf_interop: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 48 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 49 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), and SV downstream interop fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -282,6 +285,7 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     spliced_overhang_and_homopolymer_filter: true,
     somatic_multiallelic_loh_rescue: true,
     continuous_pstd_qstd: true,
+    sv_downstream_vcf_interop: true,
 };
 
 impl Default for CompatProfile {
@@ -291,8 +295,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=48`).
-pub const COMPAT_SWITCH_COUNT: usize = 48;
+/// Canonical count of [`CompatProfile`] switches (`1..=49`).
+pub const COMPAT_SWITCH_COUNT: usize = 49;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -305,7 +309,7 @@ pub struct CompatSwitchSpec {
 }
 
 impl CompatProfile {
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=48` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=49` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -361,6 +365,7 @@ impl CompatProfile {
             spliced_overhang_and_homopolymer_filter: _,
             somatic_multiallelic_loh_rescue: _,
             continuous_pstd_qstd: _,
+            sv_downstream_vcf_interop: _,
         } = COMPAT_OFF;
 
         [
@@ -652,6 +657,12 @@ impl CompatProfile {
                 get: |p| p.continuous_pstd_qstd,
                 set: |p, v| p.continuous_pstd_qstd = v,
             },
+            CompatSwitchSpec {
+                index: 48,
+                name: "sv_downstream_vcf_interop",
+                get: |p| p.sv_downstream_vcf_interop,
+                set: |p, v| p.sv_downstream_vcf_interop = v,
+            },
         ]
     }
 
@@ -674,7 +685,7 @@ impl CompatProfile {
         Some(p)
     }
 
-    /// Construct a [`CompatProfile`] from a 48-bit bitmask (`bit i` controls switch `i`).
+    /// Construct a [`CompatProfile`] from a 49-bit bitmask (`bit i` controls switch `i`).
     pub fn from_mask(mask: u64) -> Self {
         let active_mask = mask & ((1u64 << COMPAT_SWITCH_COUNT) - 1);
         let mut p = COMPAT_VARDICTJAVA_1_8_3;
@@ -1120,6 +1131,10 @@ pub struct Config {
     pub vcf_all_alleles: bool,
     /// Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and optionally apply `FILTER=OrientationBias` (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`).
     pub orientation_bias: Option<OrientationBiasConfig>,
+    /// Opt-in cis-CpG epigenetic annotation (`--methylation`, default: `false`), scanning `MM:Z`/`ML:B:C` tags within `±200 bp` of candidate variants to emit `FORMAT/METH` and `INFO/DMETH`.
+    pub methylation: bool,
+    /// Calibrated Beta-Binomial polymer-stutter VCF annotation (`INFO/ERRP`) and filtering (`FILTER=PolymerNoise`; `--noise-model[=MAX_ERRP|annotate|off]`, enabled by default in `Config::from_preset(Hifi | Ont)`).
+    pub noise_model: Option<crate::noise::NoiseModelConfig>,
 }
 
 impl Default for Config {
@@ -1223,6 +1238,8 @@ impl Default for Config {
             preset: None,
             vcf_all_alleles: false,
             orientation_bias: None,
+            methylation: false,
+            noise_model: None,
         }
     }
 }
@@ -1355,6 +1372,7 @@ impl Config {
                 cfg.max_mismatches = 200;
                 cfg.indel_size = 2_000;
                 cfg.vcf_pstd_filter = false;
+                cfg.noise_model = Some(crate::noise::NoiseModelConfig::default());
             }
             WorkflowPreset::Ont => {
                 cfg.freq = 0.15;
@@ -1370,6 +1388,7 @@ impl Config {
                 cfg.vcf_msi = Some(VcfThreshold::new(16.0));
                 cfg.indel_size = 2_000;
                 cfg.vcf_pstd_filter = false;
+                cfg.noise_model = Some(crate::noise::NoiseModelConfig::default());
             }
         }
         cfg
@@ -1556,6 +1575,18 @@ impl Config {
                 if *val == 0.0 {
                     *val = 0.0;
                 }
+            }
+        }
+
+        if let Some(ref mut nm) = self.noise_model {
+            if !nm.max_errp.is_finite() || !(0.0..=1.0).contains(&nm.max_errp) {
+                return Err(crate::types::VardictError::Parse(format!(
+                    "Invalid noise_model.max_errp '{}': must be a finite number in [0.0, 1.0]",
+                    nm.max_errp
+                )));
+            }
+            if nm.max_errp == 0.0 {
+                nm.max_errp = 0.0;
             }
         }
 
@@ -2059,9 +2090,10 @@ mod tests {
             spliced_overhang_and_homopolymer_filter,
             somatic_multiallelic_loh_rescue,
             continuous_pstd_qstd,
+            sv_downstream_vcf_interop,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 48] = [
+        let vj_switches: [bool; 49] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2110,6 +2142,7 @@ mod tests {
             spliced_overhang_and_homopolymer_filter,
             somatic_multiallelic_loh_rescue,
             continuous_pstd_qstd,
+            sv_downstream_vcf_interop,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -2164,9 +2197,10 @@ mod tests {
             spliced_overhang_and_homopolymer_filter,
             somatic_multiallelic_loh_rescue,
             continuous_pstd_qstd,
+            sv_downstream_vcf_interop,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 48] = [
+        let off_switches: [bool; 49] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2215,6 +2249,7 @@ mod tests {
             spliced_overhang_and_homopolymer_filter,
             somatic_multiallelic_loh_rescue,
             continuous_pstd_qstd,
+            sv_downstream_vcf_interop,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -2940,9 +2975,10 @@ mod tests {
                 spliced_overhang_and_homopolymer_filter,
                 somatic_multiallelic_loh_rescue,
                 continuous_pstd_qstd,
+                sv_downstream_vcf_interop,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 48] = [
+            let preset_switches: [bool; 49] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -2991,10 +3027,11 @@ mod tests {
                 spliced_overhang_and_homopolymer_filter,
                 somatic_multiallelic_loh_rescue,
                 continuous_pstd_qstd,
+                sv_downstream_vcf_interop,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 48 CompatProfile switches enabled for preset {preset}"
+                "expected all 49 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -3066,7 +3103,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 48);
+        assert_eq!(COMPAT_SWITCH_COUNT, 49);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -3075,7 +3112,11 @@ mod tests {
         assert_eq!(specs[44].name, "complex_indel_and_lgins_concordance");
         assert_eq!(specs[45].name, "spliced_overhang_and_homopolymer_filter");
         assert_eq!(specs[46].name, "somatic_multiallelic_loh_rescue");
-        assert_eq!(specs[COMPAT_SWITCH_COUNT - 1].name, "continuous_pstd_qstd");
+        assert_eq!(specs[47].name, "continuous_pstd_qstd");
+        assert_eq!(
+            specs[COMPAT_SWITCH_COUNT - 1].name,
+            "sv_downstream_vcf_interop"
+        );
 
         let mut seen_names = std::collections::HashSet::new();
         for (idx, spec) in specs.iter().enumerate() {
@@ -3115,7 +3156,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..48) and without_switch(0..48) + out-of-range None
+        // only_switch(0..49) and without_switch(0..49) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3133,13 +3174,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..48 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..49 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..48 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..49 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);
@@ -3187,6 +3228,7 @@ mod tests {
             assert_eq!(short_cfg.effective_realign_window(151), 151);
             assert_eq!(short_cfg.effective_realign_window(25_000), 25_000);
             assert!(short_cfg.orientation_bias.is_none());
+            assert!(short_cfg.noise_model.is_none());
             assert!(short_cfg.vcf_pstd_filter);
         }
 
@@ -3213,6 +3255,10 @@ mod tests {
         assert_eq!(hifi.indel_size, 2_000);
         assert!(!hifi.vcf_pstd_filter);
         assert!(hifi.orientation_bias.is_none());
+        assert_eq!(
+            hifi.noise_model,
+            Some(crate::noise::NoiseModelConfig::default())
+        );
 
         let ont = Config::from_preset(WorkflowPreset::Ont);
         assert!(ont.is_long_read_preset());
@@ -3237,6 +3283,16 @@ mod tests {
         assert_eq!(ont.indel_size, 2_000);
         assert!(!ont.vcf_pstd_filter);
         assert!(ont.orientation_bias.is_none());
+        assert_eq!(
+            ont.noise_model,
+            Some(crate::noise::NoiseModelConfig::default())
+        );
+        let mut bad_nm = ont.clone();
+        bad_nm.noise_model = Some(crate::noise::NoiseModelConfig {
+            max_errp: 1.5,
+            annotate_only: false,
+        });
+        assert!(bad_nm.validate_vcf_thresholds().is_err());
 
         // OrientationBiasConfig & parse_orientation_bias_spec contract
         let ob_def = OrientationBiasConfig::default();

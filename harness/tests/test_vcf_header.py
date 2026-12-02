@@ -11,7 +11,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT / "harness") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "harness"))
 
-from verify_public_data import detect_ob_mode  # noqa: E402
+from verify_public_data import detect_methylation, detect_noise_mode, detect_ob_mode  # noqa: E402
 
 
 def _resolve_vardictjava_data_root() -> pathlib.Path:
@@ -214,11 +214,35 @@ class TestVcfHeaderParity(unittest.TestCase):
                     any(h.startswith("##FILTER=<ID=NM") for h in p_hdrs),
                     f"--preset {preset} must omit static ##FILTER=<ID=NM...> when --vcf-max-nm is unset: {p_hdrs}",
                 )
+                self.assertTrue(any(h.startswith("##INFO=<ID=ERRP,") for h in p_hdrs))
+                self.assertTrue(any(h.startswith("##FILTER=<ID=PolymerNoise,") for h in p_hdrs))
             else:
                 self.assertTrue(any(h.startswith("##FILTER=<ID=NM5.25,") for h in p_hdrs))
+                self.assertFalse(any(h.startswith("##INFO=<ID=ERRP,") for h in p_hdrs))
+                self.assertFalse(any(h.startswith("##FILTER=<ID=PolymerNoise,") for h in p_hdrs))
 
         hifi_nm_hdrs, _ = run_vcf(["--preset", "hifi", "--vcf-max-nm", "40", "--orientation-bias"])
         self.assertIn('##FILTER=<ID=NM40,Description="Mean mismatches in reads >= 40, thus likely false positive">', hifi_nm_hdrs)
+
+        # 5. --noise-model[=MAX_ERRP|annotate|off] and --methylation headers (single & paired)
+        nm_ann_hdrs, nm_ann_recs = run_vcf(["--preset", "hifi", "--noise-model=annotate"])
+        self.assertTrue(any(h.startswith("##INFO=<ID=ERRP,") for h in nm_ann_hdrs))
+        self.assertFalse(any(h.startswith("##FILTER=<ID=PolymerNoise,") for h in nm_ann_hdrs))
+        self.assertTrue(all(";ERRP=" in c[7] and "PolymerNoise" not in c[6].split(";") for c in nm_ann_recs))
+
+        nm_off_hdrs, nm_off_recs = run_vcf(["--preset", "hifi", "--noise-model=off"])
+        self.assertFalse(any(h.startswith("##INFO=<ID=ERRP,") for h in nm_off_hdrs))
+        self.assertFalse(any(h.startswith("##FILTER=<ID=PolymerNoise,") for h in nm_off_hdrs))
+        self.assertTrue(all(";ERRP=" not in c[7] for c in nm_off_recs))
+
+        meth_hdrs, meth_recs = run_vcf(["--compat=off", "--noise-model=0.01", "--methylation"], bam_arg=f"{tumor_bam}|{normal_bam}")
+        self.assertTrue(any(h.startswith("##INFO=<ID=DMETH,Number=1,Type=Float,") for h in meth_hdrs))
+        self.assertTrue(any(h.startswith("##FORMAT=<ID=METH,Number=R,Type=Float,") for h in meth_hdrs))
+        self.assertIn(
+            '##FILTER=<ID=PolymerNoise,Description="Repeat-unit polymer stutter artifact (ERRP >= 0.01)">',
+            meth_hdrs,
+        )
+        self.assertTrue(all("METH" in c[8].split(":") and ";ERRP=" in c[7] for c in meth_recs))
 
     def test_detect_ob_mode_first_wins_case_insensitivity_and_double_dash(self):
         self.assertIsNone(detect_ob_mode(["-G", "ref.fa", "-b", "in.bam", "targets.bed"]))
@@ -264,6 +288,22 @@ class TestVcfHeaderParity(unittest.TestCase):
             detect_ob_mode(["-N", "SAMPLE_1", "--preset", "wes", "--orientation-bias=ANNOTATE", "--orientation-bias"]),
             "annotate",
         )
+
+    def test_detect_noise_mode_and_methylation_precedence_and_double_dash(self):
+        self.assertIsNone(detect_noise_mode(["-G", "ref.fa", "-b", "in.bam", "targets.bed"]))
+        self.assertEqual(detect_noise_mode(["--preset", "hifi", "targets.bed"]), "filter")
+        self.assertEqual(detect_noise_mode(["--preset=ont", "targets.bed"]), "filter")
+        self.assertIsNone(detect_noise_mode(["--preset", "wes", "targets.bed"]))
+        self.assertIsNone(detect_noise_mode(["--preset", "hifi", "--noise-model=off", "targets.bed"]))
+        self.assertEqual(detect_noise_mode(["--preset", "hifi", "--noise-model=ANNOTATE"]), "annotate")
+        self.assertEqual(
+            detect_noise_mode(["--noise-model=annotate", "--noise-model=0.001"]),
+            "annotate",
+        )
+        self.assertIsNone(detect_noise_mode(["-N", "--noise-model", "targets.bed"]))
+        self.assertIsNone(detect_noise_mode(["--", "--noise-model"]))
+        self.assertFalse(detect_methylation(["-N", "--methylation", "--", "--methylation"]))
+        self.assertTrue(detect_methylation(["-N", "S1", "--methylation", "targets.bed"]))
 
 
 if __name__ == "__main__":

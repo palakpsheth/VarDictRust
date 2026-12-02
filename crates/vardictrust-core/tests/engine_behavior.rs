@@ -10546,8 +10546,8 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 48);
-        assert_eq!(specs.len(), 48);
+        assert_eq!(COMPAT_SWITCH_COUNT, 49);
+        assert_eq!(specs.len(), 49);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
         }
@@ -12911,8 +12911,91 @@ mod vcf_all_alleles_and_compat_off {
             common::write_v120_shifted_fasta_and_bam(dir.path(), "m_w47", ffpe_ref, &selected)
         };
 
+        // Switch 49 (index 48, `sv_downstream_vcf_interop` — Task 2.2):
+        // Real-data provenance: NIST GIAB `HG008` V0.6 `SV_155` (`GRCh38` `chr20:51796494-51797862`
+        // `-1,368 bp` `<DEL>` on `REF hg008_v06_sv_del1368`), replaying verbatim `HG008` HiFi+ONT
+        // `1368D` reads (`149553707`, `215484734`, `4496a277`, with SAM 1.4 `=/X` normalized to SAM 1.0 `M`
+        // so Law 1 `COMPAT_VARDICTJAVA_1_8_3` without Switch 8 parses identical spans) at `12/12` in tumor
+        // vs `1` `Q=10` noise `1368D` read + `12` wild-type reads from `hg008_v06_sv_del1368` in normal
+        // (`STATUS=LikelySomatic`, Fisher `SSF < 0.01`, triggering false `;InDelLikely` on `<DEL>` when
+        // `sv_downstream_vcf_interop` is off and suppressing `;InDelLikely` + emitting `SPLITREAD`/`SPANPAIR`
+        // + `SVLEN,Number=A` + `##ALT=<ID=INS>` when active!).
+        let (fa48, bam48_t, bam48_n, reg48_len) = {
+            fn sam_cigar_eqx_to_m(cig: &str) -> String {
+                let mut out = String::new();
+                let mut cur_m = 0u32;
+                let mut num = 0u32;
+                for b in cig.bytes() {
+                    if b.is_ascii_digit() {
+                        num = num * 10 + u32::from(b - b'0');
+                    } else {
+                        let op = b as char;
+                        if matches!(op, 'M' | '=' | 'X') {
+                            cur_m += num;
+                        } else {
+                            if cur_m > 0 {
+                                out.push_str(&format!("{cur_m}M"));
+                                cur_m = 0;
+                            }
+                            out.push_str(&format!("{num}{op}"));
+                        }
+                        num = 0;
+                    }
+                }
+                if cur_m > 0 {
+                    out.push_str(&format!("{cur_m}M"));
+                }
+                out
+            }
+
+            let loci = common::v120_real_loci();
+            let sv_ref = loci
+                .refs
+                .get("hg008_v06_sv_del1368")
+                .expect("hg008_v06_sv_del1368 ref");
+
+            let t_lines: Vec<String> = loci
+                .sam_groups
+                .get("hg008_hifi_t_del1368")
+                .unwrap()
+                .iter()
+                .chain(loci.sam_groups.get("hg008_ont_t_del1368").unwrap().iter())
+                .filter(|s| s.contains("1368D"))
+                .map(|raw| {
+                    let mut c: Vec<String> = raw.split('\t').map(str::to_string).collect();
+                    c[5] = sam_cigar_eqx_to_m(&c[5]);
+                    c.retain(|x| !x.starts_with("RG:Z:"));
+                    c.join("\t")
+                })
+                .collect();
+            assert_eq!(t_lines.len(), 3);
+
+            // 9 verbatim Revio HiFi wild-type reads from `HG008-N` spanning `SV_155` (`chr20:51796494-51797862`).
+            let n_lines: Vec<String> = loci
+                .sam_groups
+                .get("hg008_hifi_n_del1368")
+                .expect("hg008_hifi_n_del1368 normal reads")
+                .iter()
+                .map(|raw| {
+                    let mut c: Vec<String> = raw.split('\t').map(str::to_string).collect();
+                    c[5] = sam_cigar_eqx_to_m(&c[5]);
+                    c.retain(|x| !x.starts_with("RG:Z:"));
+                    c.join("\t")
+                })
+                .collect();
+            assert_eq!(n_lines.len(), 9);
+
+            let t_refs: Vec<&str> = t_lines.iter().map(String::as_str).collect();
+            let n_refs: Vec<&str> = n_lines.iter().map(String::as_str).collect();
+            let (fa_t, bam_t) =
+                common::write_v120_shifted_fasta_and_bam(dir.path(), "m_w48_t", sv_ref, &t_refs);
+            let (_fa_n, bam_n) =
+                common::write_v120_shifted_fasta_and_bam(dir.path(), "m_w48_n", sv_ref, &n_refs);
+            (fa_t, bam_t, bam_n, sv_ref.seq.len())
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 48 switches across the 4 laws!
+        // Exhaustively execute all 49 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -13441,6 +13524,21 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                48 => Config {
+                    reference: fa48.to_string_lossy().into_owned(),
+                    bam: format!("{}|{}", bam48_t.display(), bam48_n.display()),
+                    sample: "W48_T|W48_N".to_string(),
+                    sample_explicit: true,
+                    region: Some(format!("chr20:1-{reg48_len}")),
+                    fisher: true,
+                    vcf_paired_strict: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    max_mismatches: 200,
+                    indel_size: 2_000,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -13698,6 +13796,20 @@ mod vcf_all_alleles_and_compat_off {
                             })
                             .is_some_and(|sd| sd > 1.0)
                     }),
+                    48 => {
+                        vcf_s.contains(
+                            "##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"The length of SV in bp\">",
+                        ) && vcf_s.contains("##ALT=<ID=INS,Description=\"Insertion\">")
+                            && vcf_s.contains("##INFO=<ID=SPLITREAD,")
+                            && vcf_s.contains("##INFO=<ID=SPANPAIR,")
+                            && rows.iter().any(|r| {
+                                r.contains("\t<DEL>\t")
+                                    && (r.contains("STATUS=StrongSomatic;")
+                                        || r.contains("STATUS=LikelySomatic;"))
+                                    && r.contains(";SPLITREAD=0;SPANPAIR=0")
+                                    && !r.contains(";InDelLikely")
+                            })
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -16515,6 +16627,2250 @@ mod vcf_all_alleles_and_compat_off {
                     && !r.split('\t').nth(6).unwrap().contains("MSI12")
             }),
             "paired StrongLOH indel with tumor AF=0.0 must never receive MSI12, got:\n{paired_loh_vcf}"
+        );
+    }
+
+    fn find_bcftools_bin() -> Option<std::path::PathBuf> {
+        if let Ok(p) = std::env::var("BCFTOOLS_BIN") {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join("bcftools");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            for rel in [
+                "miniconda3/envs/g4-tools/bin/bcftools",
+                "miniconda3/envs/vardict-oracle/bin/bcftools",
+                "mambaforge/envs/g4-tools/bin/bcftools",
+            ] {
+                let cand = std::path::PathBuf::from(&home).join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` PacBio Revio HiFi (`HG002.hifi.chr20_10_11p5M.bam`,
+    /// `GRCh38` `chr20:10,807,816-10,808,434` `618 bp` heterozygous `<INV>` in
+    /// `fixtures/v120/v120_real_loci.tsv.gz` group `hg002_hifi_inv_10807816` on `REF inv_10807816`).
+    #[test]
+    fn task22_hg002_hifi_saz_inv_10807816_bam_cram_and_tiled_parity() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let inv_ref = loci.refs.get("inv_10807816").expect("inv_10807816 ref");
+        let inv_sams = loci
+            .sam_groups
+            .get("hg002_hifi_inv_10807816")
+            .expect("hg002_hifi_inv_10807816 sams");
+        let selected: Vec<&str> = inv_sams.iter().map(String::as_str).collect();
+        let (fa_path, bam_path) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "hg002_inv", inv_ref, &selected);
+        let cram_path =
+            common::write_cram_from_bam_and_fasta(dir.path(), "hg002_inv", &fa_path, &bam_path);
+
+        let offset = (inv_ref.start1 - 1) as i32;
+        let expected_pos = 10_807_816 - offset; // 9839
+        let expected_end = 10_808_434 - offset; // 10457
+        let region_str = format!("{}:1-{}", inv_ref.chrom, inv_ref.seq.len());
+
+        // 1. Default `--compat=vardictjava` and short-read `--compat=off` (`preset: None`) must NOT chain SA:Z!
+        for non_lr_compat in [COMPAT_VARDICTJAVA_1_8_3, COMPAT_OFF] {
+            let vcf_non_lr = run_core_vcf(&Config {
+                reference: fa_path.to_string_lossy().into_owned(),
+                bam: bam_path.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some(region_str.clone()),
+                compat: non_lr_compat,
+                ..Config::default()
+            })
+            .expect("non-longread VCF");
+            assert!(
+                !extract_variants(&vcf_non_lr)
+                    .iter()
+                    .any(|r| r.contains("\t<INV>\t")),
+                "SA:Z chaining must be gated strictly on --preset hifi|ont, got:\n{vcf_non_lr}"
+            );
+        }
+
+        // 2. `--preset hifi` untiled BAM recovers exact PASS `<INV>` (`VD=4, DP=8, AF=0.5, SVLEN=618, SPLITREAD=4`).
+        let base_hifi_cfg = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            bam: bam_path.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(region_str.clone()),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+        let vcf_bam_untiled = run_core_vcf(&base_hifi_cfg).expect("HiFi BAM untiled VCF");
+        let inv_prefix = format!("{}\t{expected_pos}\t.\t", inv_ref.chrom);
+        let inv_row = extract_variants(&vcf_bam_untiled)
+            .into_iter()
+            .find(|r| r.starts_with(&inv_prefix) && r.contains("\t<INV>\t"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected HG002 <INV> at {}:{} in:\n{vcf_bam_untiled}",
+                    inv_ref.chrom, expected_pos
+                )
+            });
+        assert!(
+            inv_row.contains("\tPASS\t")
+                && inv_row.contains(&format!(";DP=8;END={expected_end};VD=4;AF=0.5;"))
+                && inv_row.contains(";SVTYPE=INV;SVLEN=618;SPLITREAD=4;SPANPAIR=0"),
+            "unexpected HG002 <INV> fields: {inv_row}"
+        );
+
+        // 3. `BAM == CRAM` parity on the exact same `SA:Z` reads!
+        let mut cram_cfg = base_hifi_cfg.clone();
+        cram_cfg.bam = cram_path.to_string_lossy().into_owned();
+        let vcf_cram = run_core_vcf(&cram_cfg).expect("HiFi CRAM VCF");
+        assert_eq!(
+            vcf_bam_untiled, vcf_cram,
+            "BAM and CRAM must produce byte-identical VCF on SA:Z <INV>"
+        );
+
+        // 4. `Tiled == Untiled` bit-for-bit parity (`tile_size = 3,000 bp` splitting across 8 tiles!).
+        let mut tiled_cfg = base_hifi_cfg.clone();
+        tiled_cfg.tile_size = Some(3_000);
+        let vcf_bam_tiled = run_core_vcf(&tiled_cfg).expect("HiFi BAM tiled VCF");
+        assert_eq!(
+            vcf_bam_untiled, vcf_bam_tiled,
+            "Tiled (3 kbp) and Untiled must produce byte-identical VCF on SA:Z <INV>"
+        );
+    }
+
+    /// Real-data provenance: NIST GIAB `HG008` V0.6 somatic SV truth & tumor/normal HiFi+ONT alignments
+    /// (`SV_151` `chr20:21980692-22025084` `-44,392 bp <DEL>`, `SV_155` `chr20:51796494-51797862`
+    /// `-1,368 bp <DEL>`, `SV_152`/`SV_197` `chr20:38428244-38429604` `INV:DUP` with inter-chr `chr2`
+    /// `SA:Z` segments), plus real `HG002` HiFi reads testing intra-contig `<INS>` (`end_p == pos && svlen > 0`)
+    /// and `<DUP>` (`pre_anchored_dup = false` under `Switch 45`).
+    #[test]
+    fn task22_hg008_v06_somatic_svs_del44k_del1368_invdup_and_ins_anchoring() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // (A) SV_151: 44,392 bp somatic <DEL> (paired Tumor|Normal + Tiled == Untiled across 44 kbp span)
+        {
+            let sv_ref = loci.refs.get("hg008_v06_sv_del44k").unwrap();
+            let t_sams: Vec<&str> = loci
+                .sam_groups
+                .get("hg008_hifi_t_del44k")
+                .unwrap()
+                .iter()
+                .chain(loci.sam_groups.get("hg008_ont_t_del44k").unwrap().iter())
+                .map(String::as_str)
+                .collect();
+            let n_sams: Vec<&str> = loci
+                .sam_groups
+                .get("hg008_hifi_n_del44k")
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let (fa_44k, bam_t_44k) =
+                common::write_v120_shifted_fasta_and_bam(dir.path(), "del44k_t", sv_ref, &t_sams);
+            let (_fa_n, bam_n_44k) =
+                common::write_v120_shifted_fasta_and_bam(dir.path(), "del44k_n", sv_ref, &n_sams);
+            let offset = (sv_ref.start1 - 1) as i32;
+            let exp_pos = 21_980_692 - offset;
+            let exp_end = 22_025_084 - offset;
+            let cfg_untiled = Config {
+                reference: fa_44k.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", bam_t_44k.display(), bam_n_44k.display()),
+                sample: "HG008_T|HG008_N".to_string(),
+                sample_explicit: true,
+                region: Some(format!("chr20:1-{}", sv_ref.seq.len())),
+                preset: Some(WorkflowPreset::Hifi),
+                compat: COMPAT_OFF,
+                fisher: true,
+                min_reads: 2,
+                freq: 0.10,
+                af_threshold: 0.10,
+                max_mismatches: 200,
+                indel_size: 2_000,
+                vcf_pstd_filter: false,
+                vcf_max_nm: None,
+                ..Config::default()
+            };
+            let vcf_untiled = run_core_vcf(&cfg_untiled).expect("del44k untiled");
+            let del_row = extract_variants(&vcf_untiled)
+                .into_iter()
+                .find(|r| r.contains("\t<DEL>\t"))
+                .unwrap_or_else(|| panic!("expected SV_151 <DEL> in:\n{vcf_untiled}"));
+            assert!(
+                del_row.starts_with(&format!("chr20\t{exp_pos}\t.\t"))
+                    && del_row.contains("\tPASS\t")
+                    && del_row.contains("STATUS=StrongSomatic;")
+                    && del_row.contains(&format!(";END={exp_end};SVTYPE=DEL;SVLEN=-44392;"))
+                    && del_row.contains(";SPLITREAD=5;SPANPAIR=0"),
+                "unexpected SV_151 somatic <DEL>: {del_row}"
+            );
+
+            let mut cfg_tiled = cfg_untiled.clone();
+            cfg_tiled.tile_size = Some(15_000);
+            let vcf_tiled = run_core_vcf(&cfg_tiled).expect("del44k tiled");
+            assert_eq!(
+                vcf_untiled, vcf_tiled,
+                "Tiled (15 kbp across 44 kbp deletion) must match Untiled bit-for-bit"
+            );
+        }
+
+        // (B) SV_155: 1,368 bp <DEL> combining 2 inline `1368D` CIGAR reads + 1 `SA:Z` split read (`VD=3`, single record!)
+        {
+            let sv_ref = loci.refs.get("hg008_v06_sv_del1368").unwrap();
+            let t_sams: Vec<&str> = loci
+                .sam_groups
+                .get("hg008_hifi_t_del1368")
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let (fa_1368, bam_1368) =
+                common::write_v120_shifted_fasta_and_bam(dir.path(), "del1368", sv_ref, &t_sams);
+            let vcf_1368 = run_core_vcf(&Config {
+                reference: fa_1368.to_string_lossy().into_owned(),
+                bam: bam_1368.to_string_lossy().into_owned(),
+                sample: "HG008_T".to_string(),
+                sample_explicit: true,
+                region: Some(format!("chr20:1-{}", sv_ref.seq.len())),
+                preset: Some(WorkflowPreset::Hifi),
+                compat: COMPAT_OFF,
+                min_reads: 3,
+                freq: 0.10,
+                af_threshold: 0.10,
+                max_mismatches: 200,
+                indel_size: 2_000,
+                vcf_pstd_filter: false,
+                vcf_max_nm: None,
+                ..Config::default()
+            })
+            .expect("del1368 VCF");
+            let del_rows: Vec<String> = extract_variants(&vcf_1368)
+                .into_iter()
+                .filter(|r| r.contains("\t<DEL>\t"))
+                .collect();
+            assert_eq!(
+                del_rows.len(),
+                1,
+                "inline 1368D + SA:Z split read must unify into 1 <DEL> record, got: {del_rows:?}"
+            );
+            assert!(
+                del_rows[0].contains(";SVTYPE=DEL;SVLEN=-1368;") && del_rows[0].contains(";VD=3;"),
+                "unified SV_155 <DEL> must have VD=3 and SVLEN=-1368, got: {}",
+                del_rows[0]
+            );
+        }
+
+        // (C) SV_152/SV_197: INV:DUP (`hg008_hifi_t_invdup` & `hg008_ont_t_invdup`) with inter-chr `chr2` SA:Z untouched
+        for (grp, preset, exp_vd) in [
+            ("hg008_hifi_t_invdup", WorkflowPreset::Hifi, 3),
+            ("hg008_ont_t_invdup", WorkflowPreset::Ont, 4),
+        ] {
+            let sv_ref = loci.refs.get("hg008_v06_sv_invdup").unwrap();
+            let sams: Vec<&str> = loci
+                .sam_groups
+                .get(grp)
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let (fa_id, bam_id) =
+                common::write_v120_shifted_fasta_and_bam(dir.path(), grp, sv_ref, &sams);
+            let offset = (sv_ref.start1 - 1) as i32;
+            let exp_pos = 38_428_242 - offset; // 1-bp upstream anchor of 38428243..38429604
+            let vcf_id = run_core_vcf(&Config {
+                reference: fa_id.to_string_lossy().into_owned(),
+                bam: bam_id.to_string_lossy().into_owned(),
+                sample: "HG008_T".to_string(),
+                sample_explicit: true,
+                region: Some(format!("chr20:1-{}", sv_ref.seq.len())),
+                preset: Some(preset),
+                compat: COMPAT_OFF,
+                min_reads: 2,
+                freq: 0.10,
+                af_threshold: 0.10,
+                max_mismatches: 500,
+                indel_size: 2_000,
+                vcf_pstd_filter: false,
+                vcf_max_nm: None,
+                ..Config::default()
+            })
+            .expect("invdup VCF");
+            let inv_row = extract_variants(&vcf_id)
+                .into_iter()
+                .find(|r| r.contains("\t<INV>\t"))
+                .unwrap_or_else(|| panic!("{grp}: expected <INV> in:\n{vcf_id}"));
+            assert!(
+                inv_row.starts_with(&format!("chr20\t{exp_pos}\t.\t"))
+                    && inv_row.contains(";SVTYPE=INV;")
+                    && inv_row.contains(&format!(";VD={exp_vd};"))
+                    && !vcf_id.contains("chr2\t"),
+                "{grp}: unexpected INV:DUP row or leaked inter-chr chr2 record: {inv_row}"
+            );
+        }
+
+        // (D) Intra-contig `<INS>` (`end_p == pos && svlen > 0`) & `<DUP>` (`pre_anchored_dup = false` under Switch 45),
+        // constructed from verbatim `HG002` HiFi reads (`150998117`, `143134756`, `227476049`, `158925845`).
+        {
+            let inv_ref = loci.refs.get("inv_10807816").unwrap();
+            let wt_sams: Vec<&String> = loci
+                .sam_groups
+                .get("hg002_hifi_inv_10807816")
+                .unwrap()
+                .iter()
+                .filter(|s| !s.contains("\tSA:Z:"))
+                .collect();
+            assert_eq!(wt_sams.len(), 4);
+
+            // Targeted CIGAR/`SA:Z` tag-rewritten real-read unit check: preserve verbatim `HG002` HiFi
+            // `SEQ`/`QUAL` bytes from `wt_sams[2..4]` while rewriting split CIGAR + `SA:Z` tags to exercise
+            // unaligned 180 bp internal query `<INS>` and 200 bp tandem overlap `<DUP>` classification.
+            let mut custom_sams: Vec<String> = vec![wt_sams[0].clone(), wt_sams[1].clone()];
+            for (idx, raw) in wt_sams[2..4].iter().enumerate() {
+                let cols: Vec<&str> = raw.split('\t').collect();
+                let seq = cols[9];
+                let qual = cols[10];
+                let qname_ins = format!("{}_ins_{idx}", cols[0]);
+                let g_anchor = inv_ref.start1 + 8_999; // local 9000: left [g_anchor-999..=g_anchor] (1000M), 180 bp unaligned query, right [g_anchor+1..=g_anchor+1000] (1000M)
+                let g_left = g_anchor - 999;
+                let g_right = g_anchor + 1;
+                let tail_s = seq.len() - 1_000;
+                let lead_s = 1_180usize;
+                let trail_s = seq.len() - 2_180;
+                let cig_a = format!("1000M{tail_s}S");
+                let cig_b = format!("{lead_s}S1000M{trail_s}S");
+                custom_sams.push(format!(
+                    "{qname_ins}\t0\tchr20\t{g_left}\t60\t{cig_a}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_right},+,{cig_b},60,0;"
+                ));
+                custom_sams.push(format!(
+                    "{qname_ins}\t2048\tchr20\t{g_right}\t60\t{cig_b}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_left},+,{cig_a},60,0;"
+                ));
+
+                // Tandem `<DUP>`: left [g_dup_lo..=g_dup_hi] (`200 bp` span = local `9501..=9700`), right restarts at `g_dup_lo`!
+                let qname_dup = format!("{}_dup_{idx}", cols[0]);
+                let g_dup_lo = inv_ref.start1 + 9_500; // local 9501
+                let g_dup_left = g_dup_lo - 800; // 1001M ends at g_dup_lo + 200 (local 9701? 800+200 = 1000 -> 1000M ends at g_dup_lo + 199 = local 9700!)
+                let tail_dup_a = seq.len() - 1_000;
+                let trail_dup_b = seq.len() - 2_000;
+                let cig_da = format!("1000M{tail_dup_a}S");
+                let cig_db = format!("1000S1000M{trail_dup_b}S");
+                custom_sams.push(format!(
+                    "{qname_dup}\t0\tchr20\t{g_dup_left}\t60\t{cig_da}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_dup_lo},+,{cig_db},60,0;"
+                ));
+                custom_sams.push(format!(
+                    "{qname_dup}\t2048\tchr20\t{g_dup_lo}\t60\t{cig_db}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_dup_left},+,{cig_da},60,0;"
+                ));
+            }
+            let sam_refs: Vec<&str> = custom_sams.iter().map(String::as_str).collect();
+            let (fa_id2, bam_id2) =
+                common::write_v120_shifted_fasta_and_bam(dir.path(), "ins_dup", inv_ref, &sam_refs);
+            let vcf_ins_dup = run_core_vcf(&Config {
+                reference: fa_id2.to_string_lossy().into_owned(),
+                bam: bam_id2.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+                preset: Some(WorkflowPreset::Hifi),
+                compat: COMPAT_OFF,
+                min_reads: 2,
+                freq: 0.05,
+                af_threshold: 0.05,
+                max_mismatches: 200,
+                indel_size: 2_000,
+                vcf_pstd_filter: false,
+                vcf_max_nm: None,
+                ..Config::default()
+            })
+            .expect("ins_dup VCF");
+            assert!(
+                vcf_ins_dup.contains("##ALT=<ID=INS,Description=\"Insertion\">"),
+                "COMPAT_OFF header must declare ##ALT=<ID=INS>"
+            );
+            let rows = extract_variants(&vcf_ins_dup);
+            let ins_row = rows
+                .iter()
+                .find(|r| r.contains("\t<INS>\t"))
+                .unwrap_or_else(|| panic!("expected <INS> row in:\n{vcf_ins_dup}"));
+            assert!(
+                ins_row.starts_with("chr20\t9000\t.\t")
+                    && ins_row.contains(";END=9000;VD=2;")
+                    && ins_row.contains(";SVTYPE=INS;SVLEN=180;SPLITREAD=2;SPANPAIR=0"),
+                "expected <INS> with end_p == pos == 9000 and SVLEN=180, got: {ins_row}"
+            );
+            let dup_row = rows
+                .iter()
+                .find(|r| r.contains("\t<DUP>\t"))
+                .unwrap_or_else(|| panic!("expected <DUP> row in:\n{vcf_ins_dup}"));
+            assert!(
+                dup_row.starts_with("chr20\t9500\t.\t")
+                    && dup_row.contains(";END=9700;VD=2;")
+                    && dup_row.contains(";SVTYPE=DUP;SVLEN=200;SPLITREAD=2;SPANPAIR=0"),
+                "expected SA:Z <DUP> with pre_anchored_dup=false anchored at 9500..9700 (SVLEN=200), got: {dup_row}"
+            );
+        }
+    }
+
+    /// Real-data provenance: NIST GIAB `HG008` ONT self-foldback hairpin artifacts (`hg008_ont_hairpin`
+    /// `64dbed01` at `chr20:11012460` with empty `ML:B:C`, `hg008_ont_hairpin_11349` `2911a851` at
+    /// `chr20:11349472` on `REF hg008_ont_stutter_11349710`), plus BAM/CRAM `SA` tag guard falsification
+    /// (`Value::String`-only, `<= 65,536 B`, first-seen duplicate `SA`, `0x100` secondary skip, `MAPQ < 20`).
+    #[test]
+    fn task22_hg008_ont_hairpin_rejection_and_bam_cram_sa_guard_falsification() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // 1. Both staged ONT self-foldback hairpins (`ov_frac >= 0.50`) must emit ZERO <INV>/SV calls!
+        for (stem, ref_key, sam_key) in [
+            ("hp_11012", "hg008_ont_hairpin", "hg008_ont_hairpin"),
+            (
+                "hp_11349",
+                "hg008_ont_stutter_11349710",
+                "hg008_ont_hairpin_11349",
+            ),
+        ] {
+            let r_win = loci.refs.get(ref_key).unwrap();
+            let sams: Vec<&str> = loci
+                .sam_groups
+                .get(sam_key)
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let (fa_p, bam_p) =
+                common::write_v120_shifted_fasta_and_bam(dir.path(), stem, r_win, &sams);
+            let cram_p = common::write_cram_from_bam_and_fasta(dir.path(), stem, &fa_p, &bam_p);
+            for input_p in [&bam_p, &cram_p] {
+                let vcf_hp = run_core_vcf(&Config {
+                    reference: fa_p.to_string_lossy().into_owned(),
+                    bam: input_p.to_string_lossy().into_owned(),
+                    sample: "HG008_ONT".to_string(),
+                    sample_explicit: true,
+                    region: Some(format!("chr20:1-{}", r_win.seq.len())),
+                    preset: Some(WorkflowPreset::Ont),
+                    compat: COMPAT_OFF,
+                    min_reads: 1,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    max_mismatches: 500,
+                    indel_size: 2_000,
+                    vcf_pstd_filter: false,
+                    vcf_max_nm: None,
+                    ..Config::default()
+                })
+                .expect("ONT hairpin VCF");
+                assert!(
+                    !extract_variants(&vcf_hp)
+                        .iter()
+                        .any(|r| r.contains("\t<INV>\t") || r.contains(";SVTYPE=")),
+                    "{stem} ({}): ONT self-foldback hairpin must be rejected by ov_frac < 0.50, got:\n{vcf_hp}",
+                    input_p.display()
+                );
+            }
+        }
+
+        // 2. Guard falsification on real `hg002_hifi_inv_10807816` reads:
+        //    - `0x100` secondary alignments skipped (Guard 1),
+        //    - `min(mapq_A, mapq_B) < 20` skipped (Guard 2),
+        //    - non-`Value::String` `SA:i:7` and `> 65,536 B` `SA:Z:` ignored -> `None`.
+        let inv_ref = loci.refs.get("inv_10807816").unwrap();
+        let inv_sams = loci.sam_groups.get("hg002_hifi_inv_10807816").unwrap();
+
+        let mut falsified_sams: Vec<String> = Vec::new();
+        let huge_sa = format!(
+            "SA:Z:{};",
+            "chr20,10807817,-,1855S618=9536S,60,0;".repeat(2_500)
+        );
+        assert!(huge_sa.len() > 75_000);
+        let mut qname_mode: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for line in inv_sams.iter() {
+            if !line.contains("\tSA:Z:") {
+                falsified_sams.push(line.clone());
+                continue;
+            }
+            let mut cols: Vec<String> = line.split('\t').map(str::to_string).collect();
+            let next_mode = qname_mode.len();
+            let mode = *qname_mode.entry(cols[0].clone()).or_insert(next_mode);
+            match mode % 4 {
+                0 => {
+                    // Mark secondary (0x100)
+                    let f: u16 = cols[1].parse().unwrap();
+                    cols[1] = (f | 0x100).to_string();
+                }
+                1 => {
+                    // Drop segment MAPQ below 20
+                    cols[4] = "19".to_string();
+                    for aux in cols.iter_mut().skip(11) {
+                        if aux.starts_with("SA:Z:") {
+                            *aux = aux.replace(",60,", ",19,");
+                        }
+                    }
+                }
+                2 => {
+                    // Replace SA:Z: with integer SA:i:1
+                    for aux in cols.iter_mut().skip(11) {
+                        if aux.starts_with("SA:Z:") {
+                            *aux = "SA:i:1".to_string();
+                        }
+                    }
+                }
+                _ => {
+                    // Replace SA:Z: with >65,536 B SA:Z:
+                    for aux in cols.iter_mut().skip(11) {
+                        if aux.starts_with("SA:Z:") {
+                            *aux = huge_sa.clone();
+                        }
+                    }
+                }
+            }
+            falsified_sams.push(cols.join("\t"));
+        }
+        let falsified_refs: Vec<&str> = falsified_sams.iter().map(String::as_str).collect();
+        let (fa_f, bam_f) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "falsified_guards",
+            inv_ref,
+            &falsified_refs,
+        );
+        let cram_f =
+            common::write_cram_from_bam_and_fasta(dir.path(), "falsified_guards", &fa_f, &bam_f);
+        for p in [&bam_f, &cram_f] {
+            let vcf_f = run_core_vcf(&Config {
+                reference: fa_f.to_string_lossy().into_owned(),
+                bam: p.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+                preset: Some(WorkflowPreset::Hifi),
+                compat: COMPAT_OFF,
+                min_reads: 1,
+                freq: 0.01,
+                af_threshold: 0.01,
+                max_mismatches: 200,
+                indel_size: 2_000,
+                vcf_pstd_filter: false,
+                vcf_max_nm: None,
+                ..Config::default()
+            })
+            .expect("falsified guards VCF");
+            assert!(
+                !extract_variants(&vcf_f)
+                    .iter()
+                    .any(|r| r.contains("\t<INV>\t")),
+                "secondary 0x100, MAPQ<20, non-String SA:i:, and >65536B SA:Z: must all be rejected ({}), got:\n{vcf_f}",
+                p.display()
+            );
+        }
+
+        // 3. When full staged `scratch/g4/v120/ont/HG008-{T,N}.ont.chr20_10_11p5M.bam` slices are present
+        //    on disk, verify all opposite-strand ONT self-foldback hairpins across both BAMs are rejected
+        //    (`0` multi-read `<INV>` clusters in `HG008-T` `chr20:10-11.5M`, preserving `chr20:10,807,817 <INV>` in `HG008-N`).
+        let root = workspace_root();
+        let ont_t_bam = root.join("scratch/g4/v120/ont/HG008-T.ont.chr20_10_11p5M.bam");
+        let ont_n_bam = root.join("scratch/g4/v120/ont/HG008-N.ont.chr20_10_11p5M.bam");
+        if ont_t_bam.exists() && ont_n_bam.exists() {
+            let scan_cfg = Config {
+                preset: Some(WorkflowPreset::Ont),
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let count_sa_inv =
+                |bam_p: &std::path::Path| -> (usize, Vec<vardictrust_core::sv::SaSvCandidate>) {
+                    let mut feed = vardictrust_core::bam::query_region_iter(
+                        bam_p,
+                        "chr20",
+                        vardictrust_core::types::Pos0(9_999_999),
+                        vardictrust_core::types::Pos0(11_500_000),
+                        &scan_cfg,
+                    )
+                    .expect("query ONT BAM");
+                    let mut rec = vardictrust_core::bam::SamRecord::new();
+                    let mut sa_records = 0usize;
+                    let mut seen = vardictrust_core::sv::SaVoteFilterSet::default();
+                    let mut cands = Vec::new();
+                    while feed.next_into(&mut rec).expect("read ONT record") {
+                        if rec.sa.is_some() && (rec.flags & 0x104) == 0 {
+                            sa_records += 1;
+                        }
+                        vardictrust_core::sv::collect_sa_split_candidates(
+                            &rec,
+                            "chr20",
+                            vardictrust_core::variations::ReadOrientation::Unpaired,
+                            rec.nm.unwrap_or(0).max(0),
+                            &mut seen,
+                            &mut cands,
+                            &scan_cfg,
+                        );
+                    }
+                    (sa_records, cands)
+                };
+            let (t_sa_recs, t_cands) = count_sa_inv(&ont_t_bam);
+            let (n_sa_recs, n_cands) = count_sa_inv(&ont_n_bam);
+            assert!(
+                t_sa_recs + n_sa_recs >= 900,
+                "expected >= 900 ONT SA:Z records across HG008-T/N chr20:10-11.5M, got {}",
+                t_sa_recs + n_sa_recs
+            );
+            assert!(
+                !t_cands
+                    .iter()
+                    .any(|c| c.svtype == vardictrust_core::sv::SaSvType::Inv && c.variation.cnt >= 2),
+                "HG008-T ONT chr20:10-11.5M must have 0 multi-read false <INV> clusters after hairpin guard, got: {:?}",
+                t_cands
+                    .iter()
+                    .filter(|c| c.svtype == vardictrust_core::sv::SaSvType::Inv && c.variation.cnt >= 2)
+                    .map(|c| (c.bp_lo, c.bp_hi, c.variation.cnt))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                n_cands.iter().any(|c| {
+                    c.svtype == vardictrust_core::sv::SaSvType::Inv
+                        && (c.bp_lo - 10_807_817).abs() <= 5
+                        && (c.svlen - 618).abs() <= 5
+                }),
+                "HG008-N ONT chr20:10-11.5M must retain genuine germline 618 bp <INV> at 10,807,817"
+            );
+        }
+    }
+
+    /// Real-data provenance: Guard (6) 1-read normal `SA:Z` somatic veto (`N_sa_vd >= 2 || N_sa_af >= 0.02 -> Germline`)
+    /// on `chr20:10,807,816 <INV>`, pairing `hg002_hifi_inv_10807816` (`4/8` `<INV>`) as tumor against
+    /// `hg008_ont_n_inv_10807816` (`3713f0aa` 1-read normal ONT `SA:Z` + 4 wild-type normal reads, `N_sa_af = 1/5 = 0.20`).
+    #[test]
+    fn task22_normal_saz_one_read_somatic_veto() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let inv_ref = loci.refs.get("inv_10807816").unwrap();
+        let t_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_inv_10807816")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let wt_only: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_inv_10807816")
+            .unwrap()
+            .iter()
+            .filter(|s| !s.contains("\tSA:Z:"))
+            .map(String::as_str)
+            .collect();
+        let mut n_1read_sams: Vec<&str> = wt_only.clone();
+        for s in loci.sam_groups.get("hg008_ont_n_inv_10807816").unwrap() {
+            n_1read_sams.push(s.as_str());
+        }
+
+        let (fa_p, bam_t) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "veto_t", inv_ref, &t_sams);
+        let (_fa_wt, bam_n_clean) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "veto_n_clean", inv_ref, &wt_only);
+        let (_fa_n1, bam_n_1read) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "veto_n_1read",
+            inv_ref,
+            &n_1read_sams,
+        );
+
+        let mk_paired_cfg = |bam_n: &std::path::Path| Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_t.display(), bam_n.display()),
+            sample: "TUMOR|NORMAL".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+            preset: Some(WorkflowPreset::Ont),
+            compat: COMPAT_OFF,
+            fisher: true,
+            vcf_pval: 0.25,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 500,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+
+        // Baseline without normal SA:Z read: StrongSomatic!
+        let vcf_clean = run_core_vcf(&mk_paired_cfg(&bam_n_clean)).expect("clean normal VCF");
+        let row_clean = extract_variants(&vcf_clean)
+            .into_iter()
+            .find(|r| r.contains("\t<INV>\t"))
+            .expect("tumor <INV> present");
+        assert!(
+            row_clean.contains("STATUS=StrongSomatic;"),
+            "clean normal must keep StrongSomatic, got: {row_clean}"
+        );
+
+        // With 1 normal SA:Z read (`N_sa_vd = 1 < min_reads=3`, `N_sa_af = 1/5 = 0.20 >= 0.02`): vetoed to Germline!
+        let vcf_veto = run_core_vcf(&mk_paired_cfg(&bam_n_1read)).expect("1-read normal veto VCF");
+        let row_veto = extract_variants(&vcf_veto)
+            .into_iter()
+            .find(|r| r.contains("\t<INV>\t"))
+            .expect("vetoed <INV> present");
+        assert!(
+            row_veto.contains("STATUS=Germline;"),
+            "1-read normal SA:Z with N_sa_af >= 0.02 must veto StrongSomatic to STATUS=Germline, got: {row_veto}"
+        );
+        let mut cfg_veto_tiled = mk_paired_cfg(&bam_n_1read);
+        cfg_veto_tiled.tile_size = Some(3_000);
+        let vcf_veto_tiled =
+            run_core_vcf(&cfg_veto_tiled).expect("1-read normal veto split-tile VCF");
+        assert_eq!(
+            extract_variants(&vcf_veto_tiled),
+            extract_variants(&vcf_veto),
+            "1-read normal SA:Z somatic veto must satisfy Tiled == Untiled across tile_size=3000 seam"
+        );
+    }
+
+    /// Real-data provenance: `Switch 49` (`sv_downstream_vcf_interop`) zero-warning downstream VCF
+    /// interoperability with `noodles::vcf`, `bcftools norm`, and `bcftools concat -a` when combining
+    /// `VarDictRust --compat=off` paired somatic SV VCFs with verbatim NIST GIAB `HG008` V0.6 external
+    /// SV/`BND` records (`SV_224` `chr6:72018340 G]chr8:44599090]` + `hg008_v06_sv_chr20` rows).
+    #[test]
+    fn task22_switch49_downstream_vcf_interop_bcftools_norm_and_concat_bnd_sv224() {
+        use std::process::Command;
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let sv_ref = loci.refs.get("hg008_v06_sv_del44k").unwrap();
+        let t_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_hifi_t_del44k")
+            .unwrap()
+            .iter()
+            .chain(loci.sam_groups.get("hg008_ont_t_del44k").unwrap().iter())
+            .map(String::as_str)
+            .collect();
+        let n_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_hifi_n_del44k")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_p, bam_t) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "interop_t", sv_ref, &t_sams);
+        let (_fa_n, bam_n) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "interop_n", sv_ref, &n_sams);
+
+        let vr_vcf = run_core_vcf(&Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_t.display(), bam_n.display()),
+            sample: "HG008_T|HG008_N".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", sv_ref.seq.len())),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            fisher: true,
+            min_reads: 2,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        })
+        .expect("VarDictRust paired COMPAT_OFF VCF");
+
+        // 1. Strict VCFv4.2 schema validation (all emitted INFO/FORMAT/ALT/FILTER IDs declared,
+        //    and `SVLEN` declared as `Number=A` matching standard external SV/BND callers).
+        let parse_info_numbers = |vcf_txt: &str| -> std::collections::BTreeMap<String, String> {
+            let mut m = std::collections::BTreeMap::new();
+            for line in vcf_txt.lines() {
+                if let Some(rest) = line.strip_prefix("##INFO=<") {
+                    let mut id = None;
+                    let mut num = None;
+                    for part in rest.trim_end_matches('>').split(',') {
+                        if let Some(v) = part.strip_prefix("ID=") {
+                            id = Some(v.to_string());
+                        } else if let Some(v) = part.strip_prefix("Number=") {
+                            num = Some(v.to_string());
+                        }
+                    }
+                    if let (Some(i), Some(n)) = (id, num) {
+                        m.insert(i, n);
+                    }
+                }
+            }
+            m
+        };
+        let vr_info = parse_info_numbers(&vr_vcf);
+        assert_eq!(
+            vr_info.get("SVLEN").map(String::as_str),
+            Some("A"),
+            "Switch 49 paired VCF must declare SVLEN,Number=A"
+        );
+        assert!(
+            vr_info.contains_key("SPLITREAD") && vr_info.contains_key("SPANPAIR"),
+            "Switch 49 paired VCF must declare SPLITREAD and SPANPAIR"
+        );
+        for row in extract_variants(&vr_vcf) {
+            let cols: Vec<&str> = row.split('\t').collect();
+            assert_eq!(cols.len(), 11, "paired VCF row must have 11 cols: {row}");
+            for kv in cols[7].split(';') {
+                let key = kv.split('=').next().unwrap();
+                assert!(
+                    vr_info.contains_key(key),
+                    "undeclared INFO key `{key}` in row: {row}"
+                );
+            }
+        }
+
+        // 2. Construct external SV/BND caller VCF containing verbatim GIAB HG008 `SV_224` (`chr6:72018340 G]chr8:44599090]`)
+        //    with standard `SVLEN,Number=A` and same sample columns `HG008_T\tHG008_N`.
+        let bnd_rows = loci
+            .vcf_groups
+            .get("hg008_v06_bnd_sv224")
+            .expect("hg008_v06_bnd_sv224 VCF row");
+        assert_eq!(bnd_rows.len(), 1);
+        assert!(bnd_rows[0].contains("G]chr8:44599090]"));
+        let bnd_cols: Vec<&str> = bnd_rows[0].split('\t').collect();
+        let ext_vcf = format!(
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=chr6,length=170805979>\n\
+             ##contig=<ID=chr8,length=145138636>\n\
+             ##contig=<ID=chr20,length={}>\n\
+             ##ALT=<ID=DEL,Description=\"Deletion\">\n\
+             ##ALT=<ID=DUP,Description=\"Duplication\">\n\
+             ##ALT=<ID=INV,Description=\"Inversion\">\n\
+             ##ALT=<ID=INS,Description=\"Insertion\">\n\
+             ##FILTER=<ID=CENSAT,Description=\"Centromere/satellite\">\n\
+             ##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SV type\">\n\
+             ##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"The length of SV in bp\">\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position\">\n\
+             ##INFO=<ID=EVENTTYPE,Number=.,Type=String,Description=\"Event type\">\n\
+             ##INFO=<ID=MATEID,Number=.,Type=String,Description=\"Mate BND ID\">\n\
+             ##INFO=<ID=EVENT,Number=1,Type=String,Description=\"Event ID\">\n\
+             ##INFO=<ID=CN_HAP1,Number=1,Type=Integer,Description=\"CN hap1\">\n\
+             ##INFO=<ID=CN_HAP2,Number=1,Type=Integer,Description=\"CN hap2\">\n\
+             ##INFO=<ID=CENSAT,Number=1,Type=String,Description=\"CENSAT\">\n\
+             ##INFO=<ID=CHROM_HG8N6.3,Number=1,Type=String,Description=\"HG8N6.3 chrom\">\n\
+             ##INFO=<ID=POS_HG8N6.3,Number=1,Type=Integer,Description=\"HG8N6.3 pos\">\n\
+             ##INFO=<ID=REF_HG8N6.3,Number=1,Type=String,Description=\"HG8N6.3 ref\">\n\
+             ##INFO=<ID=ALT_HG8N6.3,Number=1,Type=String,Description=\"HG8N6.3 alt\">\n\
+             ##INFO=<ID=SUBCLONAL,Number=1,Type=String,Description=\"Subclonal\">\n\
+             ##INFO=<ID=COMPLEX,Number=1,Type=String,Description=\"Complex\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=PSL,Number=.,Type=String,Description=\"PSL\">\n\
+             ##FORMAT=<ID=PSO,Number=.,Type=String,Description=\"PSO\">\n\
+             ##FORMAT=<ID=CN,Number=1,Type=String,Description=\"CN\">\n\
+             ##FORMAT=<ID=GTPG,Number=1,Type=String,Description=\"GTPG\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG008_T\tHG008_N\n\
+             {}\t0/0:.:.:.:0|0\n",
+            sv_ref.seq.len(),
+            bnd_cols.join("\t")
+        );
+        let ext_info = parse_info_numbers(&ext_vcf);
+        for (k, n_ext) in &ext_info {
+            if let Some(n_vr) = vr_info.get(k) {
+                assert_eq!(
+                    n_vr, n_ext,
+                    "shared INFO tag `{k}` Number mismatch between VarDictRust ({n_vr}) and external BND VCF ({n_ext})"
+                );
+            }
+        }
+
+        // Inject chr6 & chr8 contig lines into vr_vcf copy for sorted multi-VCF `bcftools concat -a`
+        let vr_vcf_with_contigs = vr_vcf.replacen(
+            "##contig=<ID=chr20,",
+            "##contig=<ID=chr6,length=170805979>\n##contig=<ID=chr8,length=145138636>\n##contig=<ID=chr20,",
+            1,
+        );
+        let vr_vcf_path = dir.path().join("vr_somatic.vcf");
+        let ext_vcf_path = dir.path().join("ext_bnd.vcf");
+        std::fs::write(&vr_vcf_path, &vr_vcf_with_contigs).unwrap();
+        std::fs::write(&ext_vcf_path, &ext_vcf).unwrap();
+
+        if let Some(bcftools) = find_bcftools_bin() {
+            // (a) `bcftools norm -f <fa> -c s` on VarDictRust VCF: exit 0 AND zero stderr warnings!
+            let norm_out = Command::new(&bcftools)
+                .args([
+                    "norm",
+                    "-f",
+                    fa_p.to_str().unwrap(),
+                    "-c",
+                    "s",
+                    vr_vcf_path.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run bcftools norm");
+            let norm_stderr = String::from_utf8_lossy(&norm_out.stderr);
+            assert!(
+                norm_out.status.success(),
+                "bcftools norm failed ({}):\n{norm_stderr}",
+                norm_out.status
+            );
+            let unexpected_norm_warn: Vec<&str> = norm_stderr
+                .lines()
+                .filter(|l| {
+                    let lo = l.to_ascii_lowercase();
+                    lo.contains("warn") || lo.contains("error") || lo.contains("svlen")
+                })
+                .collect();
+            assert!(
+                unexpected_norm_warn.is_empty(),
+                "bcftools norm emitted warnings on Switch 49 VCF:\n{norm_stderr}"
+            );
+
+            // (b) Write BGZF + CSI via `bcftools view -Oz --write-index=csi` and run `bcftools concat -a`:
+            //     must exit 0 with ZERO `SVLEN` / header mismatch warnings and preserve both `SV_224` BND & `<DEL>`!
+            let ext_gz = dir.path().join("ext_bnd.vcf.gz");
+            let vr_gz = dir.path().join("vr_somatic.vcf.gz");
+            for (src, dst) in [(&ext_vcf_path, &ext_gz), (&vr_vcf_path, &vr_gz)] {
+                let st = Command::new(&bcftools)
+                    .args([
+                        "view",
+                        "-Oz",
+                        "--write-index=csi",
+                        "-o",
+                        dst.to_str().unwrap(),
+                        src.to_str().unwrap(),
+                    ])
+                    .output()
+                    .expect("bcftools view -Oz");
+                assert!(
+                    st.status.success(),
+                    "bcftools view -Oz failed: {}",
+                    String::from_utf8_lossy(&st.stderr)
+                );
+            }
+            let concat_out = Command::new(&bcftools)
+                .args([
+                    "concat",
+                    "-a",
+                    ext_gz.to_str().unwrap(),
+                    vr_gz.to_str().unwrap(),
+                ])
+                .output()
+                .expect("bcftools concat -a");
+            let concat_stderr = String::from_utf8_lossy(&concat_out.stderr);
+            let concat_stdout = String::from_utf8_lossy(&concat_out.stdout);
+            assert!(
+                concat_out.status.success(),
+                "bcftools concat -a failed:\n{concat_stderr}"
+            );
+            assert!(
+                !concat_stderr.to_ascii_lowercase().contains("warn")
+                    && !concat_stderr.contains("SVLEN"),
+                "bcftools concat -a emitted header/SVLEN warnings:\n{concat_stderr}"
+            );
+            assert!(
+                concat_stdout.contains("SV_224\tG\tG]chr8:44599090]")
+                    && concat_stdout.contains("\t<DEL>\t")
+                    && concat_stdout.contains(";SPLITREAD=5;SPANPAIR=0"),
+                "bcftools concat -a output missing SV_224 BND or Switch 49 <DEL>:\n{concat_stdout}"
+            );
+        }
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` PacBio Revio HiFi `hg002_hifi_hp_10990681` (`chr20:10990681`
+    /// `T>TAC`, `MSI=15`, `PS:i:8903002`, `ah1=2, ah2=5, rh1=12, rh2=3`, `AF=0.3182 < 0.35`,
+    /// `hp2_af=5/8=62.5% >= 40%` — and `hp2_af=16/21=76.2%` on full `HG002.hifi`), verifying:
+    /// 1. `0`-TP-loss `HapBias` symmetry protection on `chr20:10990681 T>TAC` (`PASS`, `INFO/HAP=2,5;HPS=8903002`),
+    /// 2. `FILTER=HapBias` firing on unphased homopolymer stutter chimeras (`hp1_af < 0.40 && hp2_af < 0.40`
+    ///    on `Hifi`, `< 0.30` with `rh >= 5` on `Ont`), symmetric across `has_non_fisher_valid_filter`
+    ///    winner selection and `collect_valid_filters_into`,
+    /// 3. Non-firing guards (`!is_snv`, `!is_paired`, `config.freq >= 0.10`, `dom_ps >= 0.85`), and
+    /// 4. Zero header/output diff under `--compat=vardictjava` and short-read `--compat=off`.
+    #[test]
+    fn task23_hg002_hifi_hp_10990681_tp_protection_and_hapbias_filtering() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let hp_ref = loci.refs.get("hg002_hifi_hp_10990681").unwrap();
+        let hp_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_hp_10990681")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_p, bam_p) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "hp_10990681", hp_ref, &hp_sams);
+        let cram_p =
+            common::write_cram_from_bam_and_fasta(dir.path(), "hp_10990681", &fa_p, &bam_p);
+        let local_pos = 10_990_681usize - (hp_ref.start1 - 1); // 12990
+
+        // 0. Default `--compat=vardictjava` and short-read `--compat=off` emit ZERO HAP/HPS/HapBias/METH/DMETH
+        for compat_cfg in [
+            Config {
+                reference: fa_p.to_string_lossy().into_owned(),
+                bam: bam_p.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some(format!("chr20:{}-{}", local_pos - 50, local_pos + 50)),
+                compat: vardictrust_core::config::COMPAT_VARDICTJAVA_1_8_3,
+                ..Config::default()
+            },
+            Config {
+                reference: fa_p.to_string_lossy().into_owned(),
+                bam: bam_p.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some(format!("chr20:{}-{}", local_pos - 50, local_pos + 50)),
+                compat: COMPAT_OFF,
+                preset: Some(WorkflowPreset::Wgs),
+                ..Config::default()
+            },
+        ] {
+            let vcf_sr = run_core_vcf(&compat_cfg).expect("short-read / default parity VCF");
+            for forbidden in [
+                "ID=HAP,",
+                "ID=HPS,",
+                "ID=HapBias,",
+                "ID=METH,",
+                "ID=DMETH,",
+                ";HAP=",
+                ";HPS=",
+            ] {
+                assert!(
+                    !vcf_sr.contains(forbidden),
+                    "non-long-read VCF must never emit `{forbidden}`, got:\n{vcf_sr}"
+                );
+            }
+        }
+
+        // 1. Genuine GIAB `0/1` TP `chr20:10990681 T>TAC` (`ah1=2, ah2=5, rh1=12, rh2=3`, `hp2_af=62.5% >= 40%`)
+        //    MUST stay `PASS` across BAM and CRAM and emit `;HAP=2,5;HPS=8903002`!
+        let base_hifi_cfg = |in_path: &std::path::Path| Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: in_path.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:{}-{}", local_pos - 50, local_pos + 50)),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+        let vcf_bam = run_core_vcf(&base_hifi_cfg(&bam_p)).expect("HiFi BAM VCF");
+        let vcf_cram = run_core_vcf(&base_hifi_cfg(&cram_p)).expect("HiFi CRAM VCF");
+        assert!(vcf_bam.contains("##INFO=<ID=HAP,Number=2,Type=Integer,"));
+        assert!(vcf_bam.contains("##INFO=<ID=HPS,Number=1,Type=Integer,"));
+        assert!(vcf_bam.contains("##FILTER=<ID=HapBias,"));
+        assert_eq!(extract_variants(&vcf_bam), extract_variants(&vcf_cram));
+
+        let tp_row = extract_variants(&vcf_bam)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_pos}\t.\tT\tTAC\t")))
+            .unwrap_or_else(|| panic!("expected T>TAC TP row at {local_pos} in:\n{vcf_bam}"));
+        let tp_cols: Vec<&str> = tp_row.split('\t').collect();
+        assert_eq!(
+            tp_cols[6], "PASS",
+            "GIAB 0/1 TP chr20:10990681 T>TAC (hp2_af >= 40%) must be protected from HapBias: {tp_row}"
+        );
+        assert!(
+            tp_cols[7].contains(";HAP=2,5;HPS=8903002"),
+            "expected ;HAP=2,5;HPS=8903002 in INFO, got: {tp_row}"
+        );
+
+        // 2. Construct homopolymer stutter chimera from the SAME real `hg002_hifi_hp_10990681` reads:
+        //    keep 2 `HP=1` + 2 `HP=2` `2I` reads (`ah1=2, ah2=2`) and 12 `HP=1` + 6 `HP=2` WT reads
+        //    (`rh1=12, rh2=6`, `AF=4/22=0.1818 < 0.30`, `MSI=15 >= 5`, `hp1_af=14.3% < 30%`, `hp2_af=25.0% < 30%`):
+        //    MUST trigger `FILTER=HapBias` on BOTH `--preset hifi` and `--preset ont`!
+        let mut chimera_sams: Vec<String> = Vec::new();
+        let mut kept_ins_hp1 = 0usize;
+        let mut kept_ins_hp2 = 0usize;
+        let mut wt_hp2_templates: Vec<&str> = Vec::new();
+        for &s in &hp_sams {
+            let is_ins = s.contains("75=2I") || s.contains("76=2I") || s.contains("606=2I");
+            let is_hp2 = s.contains("\tHP:i:2");
+            if is_ins {
+                if is_hp2 && kept_ins_hp2 < 2 {
+                    kept_ins_hp2 += 1;
+                    chimera_sams.push(s.to_string());
+                } else if !is_hp2 && kept_ins_hp1 < 2 {
+                    kept_ins_hp1 += 1;
+                    chimera_sams.push(s.to_string());
+                }
+            } else {
+                if is_hp2 {
+                    wt_hp2_templates.push(s);
+                }
+                chimera_sams.push(s.to_string());
+            }
+        }
+        // Duplicate the 3 wild-type HP=2 reads with distinct QNAMEs so rh2 = 6 >= 5 (valid for ONT too!)
+        for (i, &wt) in wt_hp2_templates.iter().enumerate() {
+            let mut cols: Vec<String> = wt.split('\t').map(String::from).collect();
+            cols[0] = format!("{}_dup{i}", cols[0]);
+            chimera_sams.push(cols.join("\t"));
+        }
+        let chimera_refs: Vec<&str> = chimera_sams.iter().map(String::as_str).collect();
+        let (_fa_c, bam_chimera) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hp_chimera",
+            hp_ref,
+            &chimera_refs,
+        );
+
+        for preset in [WorkflowPreset::Hifi, WorkflowPreset::Ont] {
+            let mut cfg_ch = base_hifi_cfg(&bam_chimera);
+            cfg_ch.preset = Some(preset);
+            cfg_ch.vcf_msi = Some(vardictrust_core::config::VcfThreshold::new(25.0));
+            let vcf_ch = run_core_vcf(&cfg_ch).expect("chimera VCF");
+            let ch_row = extract_variants(&vcf_ch)
+                .into_iter()
+                .find(|r| r.starts_with(&format!("chr20\t{local_pos}\t.\tT\tTAC\t")))
+                .unwrap_or_else(|| panic!("expected chimera T>TAC row for {preset:?}:\n{vcf_ch}"));
+            let ch_cols: Vec<&str> = ch_row.split('\t').collect();
+            assert!(
+                ch_cols[6].split(';').any(|f| f == "HapBias"),
+                "expected FILTER=HapBias on {preset:?} stutter chimera, got: {ch_row}"
+            );
+            assert!(ch_cols[7].contains(";HAP=2,2;HPS=8903002"));
+        }
+
+        // 3. Guard checks on the exact same chimera BAM:
+        //    (a) `config.freq < 0.10` (`0.05`) -> HapBias disabled (`PASS` when MSI threshold raised)!
+        let mut cfg_lowfreq = base_hifi_cfg(&bam_chimera);
+        cfg_lowfreq.freq = 0.05;
+        cfg_lowfreq.af_threshold = 0.05;
+        cfg_lowfreq.vcf_msi = Some(vardictrust_core::config::VcfThreshold::new(25.0));
+        let vcf_lf = run_core_vcf(&cfg_lowfreq).unwrap();
+        let lf_row = extract_variants(&vcf_lf)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_pos}\t.\tT\tTAC\t")))
+            .unwrap();
+        assert!(
+            !lf_row.split('\t').nth(6).unwrap().contains("HapBias"),
+            "HapBias must not fire when config.freq < 0.10: {lf_row}"
+        );
+
+        //    (b) `dom_ps < 0.85` (50/50 split PS blocks `8903002` vs `9999999`) -> HapBias disabled!
+        let mixed_ps_sams: Vec<String> = chimera_sams
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                if idx % 2 == 0 {
+                    s.replace("PS:i:8903002", "PS:i:9999999")
+                } else {
+                    s.clone()
+                }
+            })
+            .collect();
+        let mixed_ps_refs: Vec<&str> = mixed_ps_sams.iter().map(String::as_str).collect();
+        let (_fa_mp, bam_mixed_ps) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hp_mixed_ps",
+            hp_ref,
+            &mixed_ps_refs,
+        );
+        let mut cfg_mp = base_hifi_cfg(&bam_mixed_ps);
+        cfg_mp.vcf_msi = Some(vardictrust_core::config::VcfThreshold::new(25.0));
+        let vcf_mp = run_core_vcf(&cfg_mp).unwrap();
+        let mp_row = extract_variants(&vcf_mp)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_pos}\t.\tT\tTAC\t")))
+            .unwrap();
+        assert!(
+            !mp_row.split('\t').nth(6).unwrap().contains("HapBias"),
+            "HapBias must not fire across mixed PS boundary (dom_ps < 0.85): {mp_row}"
+        );
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` HiFi `1/2` compound-het STR `hg002_hifi_str12_10891617`
+    /// (`chr20:10891617`, `PS:i:8903002`, `3` `3D` reads + `3` `4D` reads, `0` wild-type reads),
+    /// verifying:
+    /// 1. Competing alt alleles NEVER increment `true_ref_hp1`/`true_ref_hp2` (both `1/2` alleles stay
+    ///    `PASS` with `GT=0/1`, never `HapBias` and never `1/1`),
+    /// 2. Diploid `GT` Lock rescues diluted homozygous-alt `1/1` (`0.55 <= AF < 0.80` with
+    ///    `ah1 >= 3 && ah2 >= 3 && ah1 >= 2*rh1 && ah2 >= 2*rh2 && dom_ps >= 0.85 && phased_dp >= 8`)
+    ///    to `GT=1/1`, while locking single-haplotype `AF >= 0.80` skews (`ah1 >= 10, ah2 = 0, rh2 >= 3`
+    ///    Wait: `13/(13+3)=0.8125 >= 0.80`) to `GT=0/1`!
+    #[test]
+    fn task23_str12_10891617_true_ref_hp_safety_and_diploid_gt_lock() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let str_ref = loci.refs.get("hg002_hifi_str12_10891617").unwrap();
+        let str_sams_raw = loci.sam_groups.get("hg002_hifi_str12_10891617").unwrap();
+
+        // Scale the 6 real STR reads 3x with distinct QNAMEs (`9` `3D` + `9` `4D` = `18` reads,
+        // `true_ref_hp1 = 0, true_ref_hp2 = 0`) so depths exceed all min_depth / phased_dp >= 8 gates!
+        let mut str12_sams = Vec::new();
+        for rep in 0..3 {
+            for s in str_sams_raw {
+                let mut cols: Vec<String> = s.split('\t').map(String::from).collect();
+                cols[0] = format!("{}_r{rep}", cols[0]);
+                str12_sams.push(cols.join("\t"));
+            }
+        }
+        let str12_refs: Vec<&str> = str12_sams.iter().map(String::as_str).collect();
+        let (fa_str, bam_str) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "str12", str_ref, &str12_refs);
+        let local_str_pos = 10_891_617usize - (str_ref.start1 - 1); // 9692
+
+        let vcf_str = run_core_vcf(&Config {
+            reference: fa_str.to_string_lossy().into_owned(),
+            bam: bam_str.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!(
+                "chr20:{}-{}",
+                local_str_pos - 40,
+                local_str_pos + 40
+            )),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            vcf_all_alleles: true,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            vcf_msi: Some(vardictrust_core::config::VcfThreshold::new(30.0)),
+            ..Config::default()
+        })
+        .expect("1/2 STR VCF");
+        let str_rows: Vec<String> = extract_variants(&vcf_str)
+            .into_iter()
+            .filter(|r| r.starts_with(&format!("chr20\t{local_str_pos}\t")))
+            .collect();
+        assert_eq!(
+            str_rows.len(),
+            2,
+            "expected both 1/2 STR alleles at {local_str_pos}, got:\n{vcf_str}"
+        );
+        for row in &str_rows {
+            let cols: Vec<&str> = row.split('\t').collect();
+            assert_eq!(
+                cols[6], "PASS",
+                "1/2 compound-het STR allele must NEVER be filtered by HapBias (true_ref_hp==0): {row}"
+            );
+            assert!(
+                cols[9].starts_with("0/1:"),
+                "1/2 compound-het STR allele with AF=0.50 must stay 0/1 (never 1/1): {row}"
+            );
+        }
+
+        // 2. Diploid GT Lock on real `hg002_hifi_hp_10990681` reads:
+        //    (a) Diluted homozygous-alt `1/1` (`5` HP=1 + `5` HP=2 `2I` reads = `10` ALT, plus `2` HP=1 + `2` HP=2
+        //        WT back-stutter reads = `4` REF -> `AF = 10/14 = 0.7143 < 0.80`, `ah1=5 >= 2*2`, `ah2=5 >= 2*2`):
+        //        legacy `AF >= 0.80` would mis-genotype as `0/1`, Diploid GT Lock rescues to `1/1`!
+        let hp_ref = loci.refs.get("hg002_hifi_hp_10990681").unwrap();
+        let hp_sams = loci.sam_groups.get("hg002_hifi_hp_10990681").unwrap();
+        let local_hp_pos = 10_990_681usize - (hp_ref.start1 - 1);
+        let ins_hp1: Vec<&String> = hp_sams
+            .iter()
+            .filter(|s| {
+                (s.contains("75=2I") || s.contains("76=2I") || s.contains("606=2I"))
+                    && s.contains("\tHP:i:1")
+            })
+            .collect();
+        let ins_hp2: Vec<&String> = hp_sams
+            .iter()
+            .filter(|s| {
+                (s.contains("75=2I") || s.contains("76=2I") || s.contains("606=2I"))
+                    && s.contains("\tHP:i:2")
+            })
+            .collect();
+        let wt_hp1: Vec<&String> = hp_sams
+            .iter()
+            .filter(|s| {
+                !s.contains("75=2I")
+                    && !s.contains("76=2I")
+                    && !s.contains("606=2I")
+                    && s.contains("\tHP:i:1")
+            })
+            .collect();
+        let wt_hp2: Vec<&String> = hp_sams
+            .iter()
+            .filter(|s| {
+                !s.contains("75=2I")
+                    && !s.contains("76=2I")
+                    && !s.contains("606=2I")
+                    && s.contains("\tHP:i:2")
+            })
+            .collect();
+
+        let mut hom11_sams = Vec::new();
+        for i in 0..5 {
+            let mut c1: Vec<String> = ins_hp1[i % ins_hp1.len()]
+                .split('\t')
+                .map(String::from)
+                .collect();
+            c1[0] = format!("hom_ins_h1_{i}");
+            hom11_sams.push(c1.join("\t"));
+            let mut c2: Vec<String> = ins_hp2[i % ins_hp2.len()]
+                .split('\t')
+                .map(String::from)
+                .collect();
+            c2[0] = format!("hom_ins_h2_{i}");
+            hom11_sams.push(c2.join("\t"));
+        }
+        for i in 0..2 {
+            let mut w1: Vec<String> = wt_hp1[i].split('\t').map(String::from).collect();
+            w1[0] = format!("hom_wt_h1_{i}");
+            hom11_sams.push(w1.join("\t"));
+            let mut w2: Vec<String> = wt_hp2[i].split('\t').map(String::from).collect();
+            w2[0] = format!("hom_wt_h2_{i}");
+            hom11_sams.push(w2.join("\t"));
+        }
+        let hom11_refs: Vec<&str> = hom11_sams.iter().map(String::as_str).collect();
+        let (fa_h11, bam_h11) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hom11_rescue",
+            hp_ref,
+            &hom11_refs,
+        );
+        let vcf_h11 = run_core_vcf(&Config {
+            reference: fa_h11.to_string_lossy().into_owned(),
+            bam: bam_h11.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:{}-{}", local_hp_pos - 40, local_hp_pos + 40)),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        })
+        .unwrap();
+        let h11_row = extract_variants(&vcf_h11)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_hp_pos}\t.\tT\tTAC\t")))
+            .unwrap();
+        assert!(
+            h11_row.split('\t').nth(9).unwrap().starts_with("1/1:"),
+            "Diploid GT Lock must rescue diluted 1/1 (AF=0.7143, ah1=5>=4, ah2=5>=4) to GT=1/1, got: {h11_row}"
+        );
+
+        //    (b) Single-haplotype `AF >= 0.80` skew (`13` HP=2 `2I` reads + `3` HP=1 WT reads, `ah2=13, ah1=0, rh1=3` ->
+        //        `AF = 13/16 = 0.8125 >= 0.80`): legacy `AF >= 0.80` would mis-genotype as `1/1`, Diploid GT Lock locks to `0/1`!
+        let mut het01_sams = Vec::new();
+        for i in 0..13 {
+            let mut c2: Vec<String> = ins_hp2[i % ins_hp2.len()]
+                .split('\t')
+                .map(String::from)
+                .collect();
+            c2[0] = format!("het_ins_h2_{i}");
+            het01_sams.push(c2.join("\t"));
+        }
+        for (i, wt_row) in wt_hp1.iter().enumerate().take(3) {
+            let mut w1: Vec<String> = wt_row.split('\t').map(String::from).collect();
+            w1[0] = format!("het_wt_h1_{i}");
+            het01_sams.push(w1.join("\t"));
+        }
+        let het01_refs: Vec<&str> = het01_sams.iter().map(String::as_str).collect();
+        let (fa_h01, bam_h01) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "het01_lock", hp_ref, &het01_refs);
+        let vcf_h01 = run_core_vcf(&Config {
+            reference: fa_h01.to_string_lossy().into_owned(),
+            bam: bam_h01.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:{}-{}", local_hp_pos - 40, local_hp_pos + 40)),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        })
+        .unwrap();
+        let h01_row = extract_variants(&vcf_h01)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_hp_pos}\t.\tT\tTAC\t")))
+            .unwrap();
+        assert!(
+            h01_row.split('\t').nth(9).unwrap().starts_with("0/1:"),
+            "Diploid GT Lock must keep single-haplotype skew (AF=0.8125, ah2=13, ah1=0, rh1=3) at GT=0/1, got: {h01_row}"
+        );
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` PacBio Revio HiFi `hg002_hifi_asm_10020969`
+    /// (`chr20:10020969 C>A`, `PS:i:8903002`, `9` `HP=2` `REF=C` hypermethylated CCS reads vs
+    /// `6` `HP=1` `ALT=A` hypomethylated CCS reads), verifying `FORMAT/METH=0.7483,0.3783`,
+    /// `INFO/DMETH=-0.37`, `INFO/HAP=6,0;HPS=8903002`, `BAM == CRAM`, `Tiled == Untiled`, and
+    /// zero-warning `bcftools norm` compliance!
+    #[test]
+    fn task23_hg002_hifi_asm_10020969_cis_cpg_methylation_and_tiled_cram_parity() {
+        use std::process::Command;
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let asm_ref = loci.refs.get("hg002_hifi_asm_10020969").unwrap();
+        let asm_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_asm_10020969")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_p, bam_p) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "asm_10020969",
+            asm_ref,
+            &asm_sams,
+        );
+        let cram_p =
+            common::write_cram_from_bam_and_fasta(dir.path(), "asm_10020969", &fa_p, &bam_p);
+        let local_pos = 10_020_969usize - (asm_ref.start1 - 1); // 13322
+
+        let mk_cfg = |in_path: &std::path::Path, tile_sz: Option<u32>| Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: in_path.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", asm_ref.seq.len())),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            methylation: true,
+            tile_size: tile_sz,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+
+        let vcf_untiled_bam = run_core_vcf(&mk_cfg(&bam_p, None)).expect("untiled BAM meth VCF");
+        let vcf_tiled_bam = run_core_vcf(&mk_cfg(&bam_p, Some(3_000))).expect("tiled BAM meth VCF");
+        let vcf_untiled_cram = run_core_vcf(&mk_cfg(&cram_p, None)).expect("untiled CRAM meth VCF");
+
+        assert_eq!(
+            extract_variants(&vcf_untiled_bam),
+            extract_variants(&vcf_tiled_bam),
+            "Tiled == Untiled bit-for-bit parity required for --methylation + HP/PS"
+        );
+        assert_eq!(
+            extract_variants(&vcf_untiled_bam),
+            extract_variants(&vcf_untiled_cram),
+            "BAM == CRAM bit-for-bit parity required for --methylation + HP/PS"
+        );
+        assert!(vcf_untiled_bam.contains("##INFO=<ID=DMETH,Number=1,Type=Float,"));
+        assert!(vcf_untiled_bam.contains("##FORMAT=<ID=METH,Number=R,Type=Float,"));
+
+        let asm_row = extract_variants(&vcf_untiled_bam)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_pos}\t.\tC\tA\t")))
+            .unwrap_or_else(|| {
+                panic!("expected C>A ASM row at {local_pos} in:\n{vcf_untiled_bam}")
+            });
+        let cols: Vec<&str> = asm_row.split('\t').collect();
+        assert!(
+            cols[7].contains(";HAP=6,0;HPS=8903002") && cols[7].contains(";DMETH=-0.37"),
+            "expected ;HAP=6,0;HPS=8903002 and ;DMETH=-0.37 in INFO, got: {asm_row}"
+        );
+        assert!(
+            cols[8].ends_with(":METH") && cols[9].ends_with(":0.7483,0.3783"),
+            "expected FORMAT/METH=0.7483,0.3783 on chr20:10020969 C>A, got: {asm_row}"
+        );
+
+        if let Some(bcftools) = find_bcftools_bin() {
+            let vcf_file = dir.path().join("asm_meth.vcf");
+            std::fs::write(&vcf_file, &vcf_untiled_bam).unwrap();
+            let norm = Command::new(&bcftools)
+                .args([
+                    "norm",
+                    "-f",
+                    fa_p.to_str().unwrap(),
+                    "-c",
+                    "s",
+                    vcf_file.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&norm.stderr);
+            assert!(
+                norm.status.success() && !stderr.to_ascii_lowercase().contains("warn"),
+                "bcftools norm failed or warned on --methylation VCF:\n{stderr}"
+            );
+        }
+
+        // Live staged 35 MB BAM check (`scratch/g4/v120/hifi/HG002.hifi.chr20_10_11p5M.bam`):
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let live_ref = root.join("scratch/g4/ref/giabv3/GRCh38_GIABv3.fa");
+        let live_bam = root.join("scratch/g4/v120/hifi/HG002.hifi.chr20_10_11p5M.bam");
+        if live_ref.exists() && live_bam.exists() {
+            let live_hp_vcf = run_core_vcf(&Config {
+                reference: live_ref.to_string_lossy().into_owned(),
+                bam: live_bam.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some("chr20:10990640-10990740".to_string()),
+                preset: Some(WorkflowPreset::Hifi),
+                compat: COMPAT_OFF,
+                min_reads: 3,
+                freq: 0.10,
+                af_threshold: 0.10,
+                max_mismatches: 200,
+                indel_size: 2_000,
+                vcf_pstd_filter: false,
+                vcf_max_nm: None,
+                ..Config::default()
+            })
+            .expect("live HG002 chr20:10990681 VCF");
+            let live_tp = extract_variants(&live_hp_vcf)
+                .into_iter()
+                .find(|r| r.starts_with("chr20\t10990681\t.\tT\tTAC\t"))
+                .expect("live chr20:10990681 T>TAC TP");
+            assert_eq!(live_tp.split('\t').nth(6).unwrap(), "PASS");
+            assert!(
+                live_tp.contains(";HAP=2,16;HPS=8903002"),
+                "expected full-depth ;HAP=2,16;HPS=8903002 on live HG002.hifi, got: {live_tp}"
+            );
+
+            let live_asm_vcf = run_core_vcf(&Config {
+                reference: live_ref.to_string_lossy().into_owned(),
+                bam: live_bam.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some("chr20:10020950-10020990".to_string()),
+                preset: Some(WorkflowPreset::Hifi),
+                compat: COMPAT_OFF,
+                methylation: true,
+                min_reads: 3,
+                freq: 0.10,
+                af_threshold: 0.10,
+                max_mismatches: 200,
+                indel_size: 2_000,
+                vcf_pstd_filter: false,
+                vcf_max_nm: None,
+                ..Config::default()
+            })
+            .expect("live HG002 chr20:10020969 ASM VCF");
+            let live_asm = extract_variants(&live_asm_vcf)
+                .into_iter()
+                .find(|r| r.starts_with("chr20\t10020969\t.\tC\tA\t"))
+                .expect("live chr20:10020969 C>A ASM");
+            assert!(
+                live_asm.contains(";HAP=28,0;HPS=8903002;DMETH=-0.4197")
+                    && live_asm.ends_with(":0.7348,0.3151"),
+                "expected exact full-depth ;HAP=28,0;HPS=8903002;DMETH=-0.4197 and METH=0.7348,0.3151 on live HG002.hifi, got: {live_asm}"
+            );
+        }
+    }
+
+    /// Real-data provenance: NIST GIAB `HG008-T` ONT Dorado `C+h?;C+m?` (`hg008_ont_t_dmr_qmark`)
+    /// vs `HG008-N` ONT Dorado `C+h.;C+m.` (`hg008_ont_n_dmr_dot`, `> 1,400` non-CpG cytosines)
+    /// across the `chr20:10217087-10217506` CpG-island DMR (`REF hg008_ont_meth_dmr`, including
+    /// real tumor SNV `chr20:10217197 G>T`), plus missing/truncated `ML:B:C` safety (`METH=.,.`).
+    #[test]
+    fn task23_hg008_ont_qmark_vs_dot_non_cpg_immunity_dmr_and_missing_ml_safety() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let dmr_ref = loci.refs.get("hg008_ont_meth_dmr").unwrap();
+        let t_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_ont_t_dmr_qmark")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let n_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_ont_n_dmr_dot")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_p, bam_t) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "dmr_t", dmr_ref, &t_sams);
+        let (_fa_n, bam_n) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "dmr_n", dmr_ref, &n_sams);
+        let local_snv = 10_217_197usize - (dmr_ref.start1 - 1); // 10158
+        let local_island_mid = 10_217_295usize - (dmr_ref.start1 - 1); // 10256
+
+        // 1. Paired tumor-normal somatic VCF across the CpG island:
+        let paired_vcf = run_core_vcf(&Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_t.display(), bam_n.display()),
+            sample: "HG008_T|HG008_N".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:{}-{}", local_snv - 20, local_snv + 20)),
+            preset: Some(WorkflowPreset::Ont),
+            compat: COMPAT_OFF,
+            fisher: true,
+            methylation: true,
+            min_reads: 1,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 500,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        })
+        .expect("paired ONT DMR VCF");
+        assert!(paired_vcf.contains("##INFO=<ID=DMETH,Number=1,Type=Float,"));
+        assert!(paired_vcf.contains("##FORMAT=<ID=METH,Number=R,Type=Float,"));
+        let paired_row = extract_variants(&paired_vcf)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_snv}\t.\tG\tT\t")))
+            .unwrap_or_else(|| panic!("expected chr20:10217197 G>T row in:\n{paired_vcf}"));
+        let pcols: Vec<&str> = paired_row.split('\t').collect();
+        assert!(pcols[8].ends_with(":METH"));
+        let t_meth = pcols[9].rsplit(':').next().unwrap();
+        let n_meth = pcols[10].rsplit(':').next().unwrap();
+        let (t_ref_m, t_alt_m) = t_meth.split_once(',').unwrap();
+        let (n_ref_m, n_alt_m) = n_meth.split_once(',').unwrap();
+        assert!(
+            t_ref_m.parse::<f64>().unwrap() > 0.74 && t_alt_m.parse::<f64>().unwrap() > 0.85,
+            "HG008-T ?-mode CpG island must stay hypermethylated (>0.74/>0.85 under SAMtags /256.0), got T METH={t_meth}"
+        );
+        let n_ref_val = n_ref_m.parse::<f64>().unwrap();
+        assert!(
+            (0.35..=0.55).contains(&n_ref_val) && n_alt_m == ".",
+            "HG008-N .-mode CpG island must report ~0.42 (immune to >1400 non-CpG 0s) and '.' on 0-VD alt, got N METH={n_meth}"
+        );
+
+        // 2. Single-sample pileup (`-p`) at `chr20:10217295` (`ALT == "."` -> `Number=R` single value!):
+        let n_pileup_vcf = run_core_vcf(&Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: bam_n.to_string_lossy().into_owned(),
+            sample: "HG008_N".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:{local_island_mid}-{local_island_mid}")),
+            preset: Some(WorkflowPreset::Ont),
+            compat: COMPAT_OFF,
+            pileup: true,
+            methylation: true,
+            freq: -1.0,
+            max_mismatches: 500,
+            ..Config::default()
+        })
+        .expect("pileup DMR VCF");
+        let pil_row = extract_variants(&n_pileup_vcf).into_iter().next().unwrap();
+        let pil_cols: Vec<&str> = pil_row.split('\t').collect();
+        assert_eq!(pil_cols[4], ".");
+        assert!(
+            !pil_cols[7].contains("DMETH="),
+            "ALT='.' reference pileup row must omit INFO/DMETH: {pil_row}"
+        );
+        assert_eq!(
+            pil_cols[9].rsplit(':').next().unwrap(),
+            "0.4231",
+            "ALT='.' Number=R FORMAT/METH must emit single ref_cis value 0.4231: {pil_row}"
+        );
+
+        // 3. Missing ML:B:C on real reads must emit `METH=.,.` and omit `INFO/DMETH` cleanly!
+        let stripped_ml_sams: Vec<String> = t_sams
+            .iter()
+            .map(|s| {
+                s.split('\t')
+                    .filter(|tok| !tok.starts_with("ML:B:C"))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect();
+        let stripped_refs: Vec<&str> = stripped_ml_sams.iter().map(String::as_str).collect();
+        let (_fa_no_ml, bam_no_ml) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "dmr_no_ml",
+            dmr_ref,
+            &stripped_refs,
+        );
+        let no_ml_vcf = run_core_vcf(&Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: bam_no_ml.to_string_lossy().into_owned(),
+            sample: "HG008_T".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:{}-{}", local_snv - 20, local_snv + 20)),
+            preset: Some(WorkflowPreset::Ont),
+            compat: COMPAT_OFF,
+            methylation: true,
+            min_reads: 1,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 500,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        })
+        .expect("missing-ML VCF");
+        let no_ml_row = extract_variants(&no_ml_vcf)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_snv}\t.\tG\tT\t")))
+            .unwrap();
+        let nm_cols: Vec<&str> = no_ml_row.split('\t').collect();
+        assert!(
+            !nm_cols[7].contains("DMETH=") && nm_cols[9].ends_with(":.,."),
+            "missing ML:B:C must omit INFO/DMETH and emit FORMAT/METH=.,., got: {no_ml_row}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002` PacBio Revio HiFi `hg002_hifi_asm_10020969` (`chr20:10021811` `MSI=11`
+    ///   `INS1` homopolymer stutter `VD=3/15`, `AF=0.20 < 0.245` alongside `chr20:10020969 C>A` SNV TP),
+    /// - NIST GIAB `HG008-T|N` ONT R10.4.1 `hg008_ont_stutter_11349710` (`chr20:11349710 T>TA`
+    ///   somatic homopolymer stutter `VD1=4/12`, `VD2=1/8`, `MSI=9/1`),
+    /// - NIST GIAB `HG002` HiFi `hg002_hifi_hp_10990681` (`chr20:10990681 T>TAC` `0/1` TP, `AF=0.3182 >= 0.245`),
+    ///
+    /// Verifies default `--preset hifi|ont` Beta-Binomial `INFO/ERRP` + `FILTER=PolymerNoise`,
+    /// `--noise-model=annotate` vs `--noise-model=off`, `SNV` `ERRP=0` immunity, `BAM == CRAM`,
+    /// `Tiled == Untiled`, `bcftools norm` zero-warning compliance, and live `scratch/g4/v120/` slices!
+    #[test]
+    fn task24_polymer_noise_beta_binomial_hifi_and_paired_ont_stutter_vs_tp_immunity() {
+        use std::process::Command;
+        use vardictrust_core::config::WorkflowPreset;
+        use vardictrust_core::noise::NoiseModelConfig;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // 1. HG002 HiFi `hg002_hifi_asm_10020969`: `Config::from_preset(Hifi)` enables `noise_model` by default!
+        //    Keep 3 of the 5 `+3` (`G>GTTT`) stutter reads at `chr20:10021810` (`local 14163`, `MSI=14/1`, where legacy
+        //    `MSI12`/`LongMSI` miss `len_diff=3 != msint=1`) alongside all 7 `+2` (`G>GTT`) `0/1` reads and 6 `+1`/anchor reads
+        //    (`DP=16, VD(G>GTTT)=3/16=0.1875 < 0.245`):
+        //    - `chr20:10020969 C>A` (`local_snv`) SNV TP gets `ERRP=0` & `FILTER=PASS`!
+        //    - `chr20:10021810 G>GTT` (`local_stutter`) `0/1` TP gets `ERRP < 0.005` & `FILTER=PASS`!
+        //    - `chr20:10021810 G>GTTT` (`local_stutter`) multi-unit homopolymer stutter gets `FILTER=PolymerNoise`!
+        let asm_ref = loci.refs.get("hg002_hifi_asm_10020969").unwrap();
+        let asm_raw = loci.sam_groups.get("hg002_hifi_asm_10020969").unwrap();
+        let mut asm_owned: Vec<String> = Vec::new();
+        let mut kept_plus3 = 0usize;
+        for s in asm_raw {
+            let is_plus3 = s.starts_with("m84039_231005_222902_s1/76288297/ccs\t")
+                || s.starts_with("m84039_230928_213653_s3/195691717/ccs\t")
+                || s.starts_with("m84039_231005_222902_s1/265227742/ccs\t")
+                || s.starts_with("m84039_231005_222902_s1/149426786/ccs\t")
+                || s.starts_with("m84039_230928_213653_s3/261100403/ccs\t");
+            if is_plus3 {
+                if kept_plus3 < 3 {
+                    kept_plus3 += 1;
+                    asm_owned.push(s.clone());
+                }
+            } else {
+                asm_owned.push(s.clone());
+            }
+        }
+        let first_h2 = &asm_raw[0];
+        for i in 0..3 {
+            let mut cols: Vec<String> = first_h2.split('\t').map(String::from).collect();
+            cols[0] = format!("{}_bg{i}", cols[0]);
+            asm_owned.push(cols.join("\t"));
+        }
+        let asm_sams: Vec<&str> = asm_owned.iter().map(String::as_str).collect();
+        let (fa_hifi, bam_hifi) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "t24_hifi_stutter",
+            asm_ref,
+            &asm_sams,
+        );
+        let cram_hifi = common::write_cram_from_bam_and_fasta(
+            dir.path(),
+            "t24_hifi_stutter",
+            &fa_hifi,
+            &bam_hifi,
+        );
+        let local_snv = 10_020_969usize - (asm_ref.start1 - 1);
+        let local_stutter = 10_021_810usize - (asm_ref.start1 - 1); // 14163 (G>GTT PASS + G>GTTT PolymerNoise)
+
+        let mut cfg_hifi = Config::from_preset(WorkflowPreset::Hifi);
+        cfg_hifi.reference = fa_hifi.to_string_lossy().into_owned();
+        cfg_hifi.bam = bam_hifi.to_string_lossy().into_owned();
+        cfg_hifi.sample = "HG002".to_string();
+        cfg_hifi.sample_explicit = true;
+        cfg_hifi.region = Some(format!("chr20:1-{}", asm_ref.seq.len()));
+        cfg_hifi.vcf_all_alleles = true;
+        cfg_hifi.methylation = true;
+
+        let vcf_hifi_bam = run_core_vcf(&cfg_hifi).expect("HiFi BAM with default noise_model");
+        let mut cfg_hifi_tiled = cfg_hifi.clone();
+        cfg_hifi_tiled.tile_size = Some(3_000);
+        let vcf_hifi_tiled = run_core_vcf(&cfg_hifi_tiled).expect("HiFi tiled");
+        let mut cfg_hifi_cram = cfg_hifi.clone();
+        cfg_hifi_cram.bam = cram_hifi.to_string_lossy().into_owned();
+        let vcf_hifi_cram = run_core_vcf(&cfg_hifi_cram).expect("HiFi CRAM");
+
+        assert!(vcf_hifi_bam.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(vcf_hifi_bam.contains("##FILTER=<ID=PolymerNoise,Description=\"Repeat-unit polymer stutter artifact (ERRP >= 0.005)\">"));
+        assert_eq!(
+            extract_variants(&vcf_hifi_bam),
+            extract_variants(&vcf_hifi_tiled),
+            "Tiled == Untiled required for --preset hifi with noise_model + methylation"
+        );
+        assert_eq!(
+            extract_variants(&vcf_hifi_bam),
+            extract_variants(&vcf_hifi_cram),
+            "BAM == CRAM required for --preset hifi with noise_model + methylation"
+        );
+
+        let rows_hifi = extract_variants(&vcf_hifi_bam);
+        let snv_row = rows_hifi
+            .iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_snv}\t.\tC\tA\t")))
+            .expect("chr20:10020969 C>A SNV TP row");
+        assert_eq!(snv_row.split('\t').nth(6).unwrap(), "PASS");
+        assert!(
+            snv_row.split('\t').nth(7).unwrap().contains(";ERRP=0"),
+            "SNV TP must have exact ;ERRP=0 immunity, got: {snv_row}"
+        );
+
+        let gtt_tp_row = rows_hifi
+            .iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_stutter}\t.\tG\tGTT\t")))
+            .expect("14163 G>GTT true 0/1 allele");
+        assert_eq!(
+            gtt_tp_row.split('\t').nth(6).unwrap(),
+            "PASS",
+            "14163 G>GTT must stay PASS: {gtt_tp_row}"
+        );
+
+        let stutter_row = rows_hifi
+            .iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_stutter}\t.\tG\tGTTT\t")))
+            .unwrap_or_else(|| {
+                panic!("expected G>GTTT stutter row at {local_stutter} in:\n{vcf_hifi_bam}")
+            });
+        let st_cols: Vec<&str> = stutter_row.split('\t').collect();
+        assert!(
+            st_cols[6].split(';').any(|f| f == "PolymerNoise"),
+            "chr20:10021810 (local {local_stutter}) G>GTTT stutter must get FILTER=PolymerNoise, got: {stutter_row}"
+        );
+        let st_errp: f64 = st_cols[7]
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("ERRP="))
+            .expect("ERRP present")
+            .parse()
+            .unwrap();
+        assert!(
+            (0.005..=1.0).contains(&st_errp),
+            "expected ERRP in [0.005, 1.0], got {st_errp}: {stutter_row}"
+        );
+
+        // `--noise-model=annotate` keeps `;ERRP=` but omits `##FILTER=<ID=PolymerNoise,...>` and `PolymerNoise`!
+        let mut cfg_hifi_ann = cfg_hifi.clone();
+        cfg_hifi_ann.noise_model = Some(NoiseModelConfig::annotate());
+        let vcf_hifi_ann = run_core_vcf(&cfg_hifi_ann).expect("HiFi annotate");
+        assert!(vcf_hifi_ann.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(!vcf_hifi_ann.contains("##FILTER=<ID=PolymerNoise,"));
+        let ann_stutter = extract_variants(&vcf_hifi_ann)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_stutter}\t.\tG\tGTTT\t")))
+            .unwrap();
+        assert!(
+            !ann_stutter
+                .split('\t')
+                .nth(6)
+                .unwrap()
+                .split(';')
+                .any(|f| f == "PolymerNoise"),
+            "annotate mode must never stamp PolymerNoise: {ann_stutter}"
+        );
+        assert!(ann_stutter.contains(";ERRP="));
+
+        // `--noise-model=off` (`None`) omits `##INFO=<ID=ERRP,...>`, `##FILTER=<ID=PolymerNoise,...>`, and `;ERRP=`!
+        let mut cfg_hifi_off = cfg_hifi.clone();
+        cfg_hifi_off.noise_model = None;
+        let vcf_hifi_off = run_core_vcf(&cfg_hifi_off).expect("HiFi noise_model=off");
+        assert!(!vcf_hifi_off.contains("ID=ERRP,"));
+        assert!(!vcf_hifi_off.contains("ID=PolymerNoise,"));
+        assert!(!vcf_hifi_off.contains(";ERRP="));
+
+        // Genuine GIAB `0/1` TP `chr20:10990681 T>TAC` (`AF=0.3182 >= 0.245`) stays `PASS` under `Config::from_preset(Hifi)`!
+        let hp_ref = loci.refs.get("hg002_hifi_hp_10990681").unwrap();
+        let hp_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_hp_10990681")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_hp, bam_hp) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "t24_hp_tp", hp_ref, &hp_sams);
+        let local_hp_tp = 10_990_681usize - (hp_ref.start1 - 1);
+        let mut cfg_hp_tp = Config::from_preset(WorkflowPreset::Hifi);
+        cfg_hp_tp.reference = fa_hp.to_string_lossy().into_owned();
+        cfg_hp_tp.bam = bam_hp.to_string_lossy().into_owned();
+        cfg_hp_tp.sample = "HG002".to_string();
+        cfg_hp_tp.sample_explicit = true;
+        cfg_hp_tp.region = Some(format!("chr20:{}-{}", local_hp_tp - 40, local_hp_tp + 40));
+        let vcf_hp_tp = run_core_vcf(&cfg_hp_tp).expect("HiFi TP with default noise_model");
+        let hp_tp_row = extract_variants(&vcf_hp_tp)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_hp_tp}\t.\tT\tTAC\t")))
+            .expect("chr20:10990681 T>TAC TP row");
+        assert_eq!(
+            hp_tp_row.split('\t').nth(6).unwrap(),
+            "PASS",
+            "GIAB 0/1 TP chr20:10990681 T>TAC must stay PASS under default --preset hifi noise_model: {hp_tp_row}"
+        );
+
+        // 2. Paired HG008-T|N ONT R10.4.1 `hg008_ont_stutter_11349710` (`chr20:11349710 T>TA`, `VD1=4/12, VD2=1/8, MSI=9/1`):
+        let ont_ref = loci.refs.get("hg008_ont_stutter_11349710").unwrap();
+        let ont_t_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_ont_t_stutter_11349710")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let ont_n_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg008_ont_n_stutter_11349710")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_ont, bam_ont_t) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "t24_ont_t", ont_ref, &ont_t_sams);
+        let (_fa_ont_n, bam_ont_n) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "t24_ont_n", ont_ref, &ont_n_sams);
+        let local_ont_stut = 11_349_710usize - (ont_ref.start1 - 1);
+
+        let mut cfg_ont = Config::from_preset(WorkflowPreset::Ont);
+        cfg_ont.reference = fa_ont.to_string_lossy().into_owned();
+        cfg_ont.bam = format!("{}|{}", bam_ont_t.display(), bam_ont_n.display());
+        cfg_ont.sample = "HG008_T|HG008_N".to_string();
+        cfg_ont.sample_explicit = true;
+        cfg_ont.region = Some(format!(
+            "chr20:{}-{}",
+            local_ont_stut - 80,
+            local_ont_stut + 80
+        ));
+        cfg_ont.fisher = true;
+        cfg_ont.vcf_paired_strict = true;
+        cfg_ont.min_reads = 3;
+        cfg_ont.vcf_min_vd = Some(vardictrust_core::config::VcfThreshold::new(3));
+
+        let vcf_ont = run_core_vcf(&cfg_ont).expect("paired ONT stutter VCF");
+        let mut cfg_ont_tiled = cfg_ont.clone();
+        cfg_ont_tiled.tile_size = Some(64);
+        let vcf_ont_tiled = run_core_vcf(&cfg_ont_tiled).expect("paired ONT tiled VCF");
+        assert!(vcf_ont.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+        assert!(vcf_ont.contains("##FILTER=<ID=PolymerNoise,"));
+        assert_eq!(
+            extract_variants(&vcf_ont),
+            extract_variants(&vcf_ont_tiled),
+            "Paired ONT PolymerNoise must satisfy Tiled == Untiled"
+        );
+        let ont_stut_row = extract_variants(&vcf_ont)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_ont_stut}\t.\tT\tTA\t")))
+            .unwrap_or_else(|| {
+                panic!("expected paired ONT T>TA stutter row at {local_ont_stut} in:\n{vcf_ont}")
+            });
+        assert!(
+            ont_stut_row
+                .split('\t')
+                .nth(6)
+                .unwrap()
+                .split(';')
+                .any(|f| f == "PolymerNoise"),
+            "paired ONT chr20:11349710 T>TA stutter must get FILTER=PolymerNoise, got: {ont_stut_row}"
+        );
+
+        if let Some(bcftools) = find_bcftools_bin() {
+            for (tag, fa, vcf_txt) in [
+                ("hifi_nm", &fa_hifi, &vcf_hifi_bam),
+                ("ont_nm", &fa_ont, &vcf_ont),
+            ] {
+                let p = dir.path().join(format!("{tag}.vcf"));
+                std::fs::write(&p, vcf_txt).unwrap();
+                let norm = Command::new(&bcftools)
+                    .args([
+                        "norm",
+                        "-f",
+                        fa.to_str().unwrap(),
+                        "-c",
+                        "s",
+                        p.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&norm.stderr);
+                assert!(
+                    norm.status.success() && !stderr.to_ascii_lowercase().contains("warn"),
+                    "bcftools norm failed or warned on {tag}:\n{stderr}"
+                );
+            }
+        }
+
+        // 3. Live on-disk verification on `scratch/g4/v120/` when staged:
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let live_ref = root.join("scratch/g4/ref/giabv3/GRCh38_GIABv3.fa");
+        let live_ont_t = root.join("scratch/g4/v120/ont/HG008-T.ont.chr20_10_11p5M.bam");
+        let live_ont_n = root.join("scratch/g4/v120/ont/HG008-N.ont.chr20_10_11p5M.bam");
+        if live_ref.exists() && live_ont_t.exists() && live_ont_n.exists() {
+            let mut live_ont_cfg = Config::from_preset(WorkflowPreset::Ont);
+            live_ont_cfg.reference = live_ref.to_string_lossy().into_owned();
+            live_ont_cfg.bam = format!("{}|{}", live_ont_t.display(), live_ont_n.display());
+            live_ont_cfg.sample = "HG008_T|HG008_N".to_string();
+            live_ont_cfg.sample_explicit = true;
+            live_ont_cfg.region = Some("chr20:11278680-11278740".to_string());
+            live_ont_cfg.fisher = true;
+            live_ont_cfg.vcf_paired_strict = true;
+            let live_tp_vcf = run_core_vcf(&live_ont_cfg).expect("live HG008 ONT TP VCF");
+            let live_tp_row = extract_variants(&live_tp_vcf)
+                .into_iter()
+                .find(|r| r.starts_with("chr20\t11278708\t.\tA\tAT\t"))
+                .expect("live HG008.ont somatic TP chr20:11278708 A>AT");
+            assert_eq!(
+                live_tp_row.split('\t').nth(6).unwrap(),
+                "PASS",
+                "live HG008.ont somatic TP chr20:11278708 A>AT must stay PASS: {live_tp_row}"
+            );
+        }
+    }
+
+    /// Real-data provenance: Wave C split-tile seam `[ts - 64 .. ts)` `SA:Z` lookback order on
+    /// verbatim NIST GIAB `HG002` Revio HiFi `<INV>` (`hg002_hifi_inv_10807816`, `tile_size = 9839`
+    /// placing `ts == 9840 == bp_lo`!), normal `SA:Z` veto `FORMAT` population (`hg008_ont_n_inv_10807816`),
+    /// and `<INS>` `SVLEN` non-collision across `single_allele_sv_bucket` & `NormalSaVeto`.
+    #[test]
+    fn wavec_sa_split_tile_seam_lookback_order_ins_svlen_discrimination_and_normal_veto_format() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let inv_ref = loci.refs.get("inv_10807816").expect("inv_10807816 ref");
+        let inv_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_inv_10807816")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_inv, bam_inv) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "wavec_inv", inv_ref, &inv_sams);
+
+        // 1. Place tile seam at `9839 | 9840` (`tile_size = 9839`): upstream `<INV>` arms end at `9839`
+        //    (`[ts - 64 .. ts)`) while inverted downstream arms map in `[9840 ..= 10457]`.
+        //    `Tiled (9839)` MUST equal `Untiled` byte-for-byte (including `ALD`, `BIAS`, `SBF`, `QUAL`, `NM`)!
+        let base_cfg = Config {
+            reference: fa_inv.to_string_lossy().into_owned(),
+            bam: bam_inv.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("{}:1-{}", inv_ref.chrom, inv_ref.seq.len())),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+        let vcf_untiled = run_core_vcf(&base_cfg).expect("untiled VCF");
+        let mut seam_cfg = base_cfg.clone();
+        seam_cfg.tile_size = Some(9_839);
+        let vcf_seam = run_core_vcf(&seam_cfg).expect("seam=9839 tiled VCF");
+        assert_eq!(
+            extract_variants(&vcf_seam),
+            extract_variants(&vcf_untiled),
+            "SA:Z seam at tile_size=9839 (ts=9840==bp_lo) must match untiled byte-for-byte"
+        );
+
+        // 2. Normal 1-read `SA:Z` veto (`hg008_ont_n_inv_10807816`) must populate normal `FORMAT`
+        //    `PMEAN`, `QUAL`, `MQ`, and `BIAS` (`QUAL > 0`, `MQ > 0`, `PMEAN > 0`)!
+        let wt_only: Vec<&str> = inv_sams
+            .iter()
+            .copied()
+            .filter(|s| !s.contains("\tSA:Z:"))
+            .collect();
+        let mut n_1read: Vec<&str> = wt_only;
+        for s in loci.sam_groups.get("hg008_ont_n_inv_10807816").unwrap() {
+            n_1read.push(s.as_str());
+        }
+        let (_fa_n, bam_n1) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "wavec_n1", inv_ref, &n_1read);
+        let vcf_veto = run_core_vcf(&Config {
+            reference: fa_inv.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_inv.display(), bam_n1.display()),
+            sample: "TUMOR|NORMAL".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+            preset: Some(WorkflowPreset::Ont),
+            compat: COMPAT_OFF,
+            fisher: true,
+            vcf_pval: 0.25,
+            min_reads: 4,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 500,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        })
+        .expect("vetoed paired VCF");
+        let veto_row = extract_variants(&vcf_veto)
+            .into_iter()
+            .find(|r| r.contains("\t<INV>\t"))
+            .expect("vetoed <INV> row");
+        let cols: Vec<&str> = veto_row.split('\t').collect();
+        let fmt_keys: Vec<&str> = cols[8].split(':').collect();
+        let norm_vals: Vec<&str> = cols[10].split(':').collect();
+        let norm_map: std::collections::HashMap<&str, &str> =
+            fmt_keys.into_iter().zip(norm_vals).collect();
+        let n_qual: f64 = norm_map["QUAL"].parse().unwrap();
+        let n_mq: f64 = norm_map["MQ"].parse().unwrap();
+        let n_pmean: f64 = norm_map["PMEAN"].parse().unwrap();
+        assert!(
+            n_qual > 0.0 && n_mq >= 20.0 && n_pmean > 0.0 && norm_map["BIAS"] != "0,0",
+            "vetoed normal FORMAT must populate non-zero QUAL/MQ/PMEAN/BIAS, got: {}",
+            cols[10]
+        );
+
+        // 3. Co-localized `<INS>` alleles of distinct `SVLEN` (`120 bp` vs `360 bp`) at the exact same
+        //    anchor (`local 9000`) must BOTH survive under `--vcf-all-alleles` (`AllAllelesMeta` /
+        //    `SpillableVcfAccumulator`) AND across split-tile `.var` deduplication (`SplitVarDeduper`),
+        //    both in single-sample and paired somatic modes!
+        let wt_rows: Vec<&str> = inv_sams
+            .iter()
+            .copied()
+            .filter(|s| !s.contains("\tSA:Z:"))
+            .collect();
+        let mut two_ins_sams: Vec<String> = vec![wt_rows[0].to_string(), wt_rows[1].to_string()];
+        let g_anchor = inv_ref.start1 + 8_999; // local 9000
+        let g_left = g_anchor - 999;
+        let g_right = g_anchor + 1;
+        for (ins_len, n_copies, tag) in [(120usize, 3usize, "ins120"), (360usize, 4usize, "ins360")]
+        {
+            for copy_idx in 0..n_copies {
+                let raw = wt_rows[2 + (copy_idx % 2)];
+                let rcols: Vec<&str> = raw.split('\t').collect();
+                let seq = rcols[9];
+                let qual = rcols[10];
+                let qname = format!("{}_{tag}_{copy_idx}", rcols[0]);
+                let tail_s = seq.len() - 1_000;
+                let lead_s = 1_000 + ins_len;
+                let trail_s = seq.len() - (2_000 + ins_len);
+                let cig_a = format!("1000M{tail_s}S");
+                let cig_b = format!("{lead_s}S1000M{trail_s}S");
+                two_ins_sams.push(format!(
+                    "{qname}\t0\tchr20\t{g_left}\t60\t{cig_a}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_right},+,{cig_b},60,0;"
+                ));
+                two_ins_sams.push(format!(
+                    "{qname}\t2048\tchr20\t{g_right}\t60\t{cig_b}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_left},+,{cig_a},60,0;"
+                ));
+            }
+        }
+        let two_ins_refs: Vec<&str> = two_ins_sams.iter().map(String::as_str).collect();
+        let (fa_2i, bam_2i) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "wavec_2ins",
+            inv_ref,
+            &two_ins_refs,
+        );
+        let cfg_2ins_all = Config {
+            reference: fa_2i.to_string_lossy().into_owned(),
+            bam: bam_2i.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+            tile_size: Some(8_500),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            vcf_all_alleles: true,
+            min_reads: 3,
+            freq: 0.05,
+            af_threshold: 0.05,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+        let vcf_2ins_all = run_core_vcf(&cfg_2ins_all).expect("vcf_all_alleles 2 <INS>");
+        let ins_vcf_rows: Vec<String> = extract_variants(&vcf_2ins_all)
+            .into_iter()
+            .filter(|r| r.contains("\t<INS>\t"))
+            .collect();
+        assert!(
+            ins_vcf_rows.iter().any(|r| r.contains(";SVLEN=120;"))
+                && ins_vcf_rows.iter().any(|r| r.contains(";SVLEN=360;")),
+            "--vcf-all-alleles must retain BOTH co-localized <INS> SVLEN=120 and SVLEN=360, got: {ins_vcf_rows:?}"
+        );
+        let var_2ins_tiled = run_core_var(&cfg_2ins_all).expect("tiled .var 2 <INS>");
+        let ins_var_rows: Vec<&str> = var_2ins_tiled
+            .lines()
+            .filter(|l| l.contains("\t<INS>\t"))
+            .collect();
+        assert_eq!(
+            ins_var_rows.len(),
+            2,
+            "SplitVarDeduper must retain BOTH co-localized <INS> rows across split tiles, got: {ins_var_rows:?}"
+        );
+
+        let (_fa_wt, bam_wt) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "wavec_2ins_n", inv_ref, &wt_rows);
+        let mut cfg_2ins_paired = cfg_2ins_all.clone();
+        cfg_2ins_paired.bam = format!("{}|{}", bam_2i.display(), bam_wt.display());
+        cfg_2ins_paired.sample = "TUMOR|NORMAL".to_string();
+        cfg_2ins_paired.fisher = true;
+        let vcf_2ins_paired =
+            run_core_vcf(&cfg_2ins_paired).expect("paired vcf_all_alleles 2 <INS>");
+        let ins_paired_vcf: Vec<String> = extract_variants(&vcf_2ins_paired)
+            .into_iter()
+            .filter(|r| r.contains("\t<INS>\t"))
+            .collect();
+        assert!(
+            ins_paired_vcf.iter().any(|r| r.contains(";SVLEN=120;"))
+                && ins_paired_vcf.iter().any(|r| r.contains(";SVLEN=360;")),
+            "paired --vcf-all-alleles must retain BOTH co-localized <INS> SVLEN=120 and SVLEN=360, got: {ins_paired_vcf:?}"
+        );
+        let var_2ins_paired = run_core_var(&cfg_2ins_paired).expect("paired tiled .var 2 <INS>");
+        let ins_paired_var: Vec<&str> = var_2ins_paired
+            .lines()
+            .filter(|l| l.contains("\t<INS>\t"))
+            .collect();
+        assert_eq!(
+            ins_paired_var.len(),
+            2,
+            "paired SplitVarDeduper must retain BOTH co-localized <INS> rows across split tiles, got: {ins_paired_var:?}"
         );
     }
 }

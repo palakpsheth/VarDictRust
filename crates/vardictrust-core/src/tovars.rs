@@ -350,6 +350,22 @@ fn fill_common_fields(
     tvref.f1r2 = f1;
     tvref.f2r1 = f2;
     tvref.duplex_cnt = cnt.duplex_cnt;
+    let (hp1, hp2) = clamp_orientation_pair_u64(u64::from(cnt.hp1), u64::from(cnt.hp2), orient_cap);
+    let hp_reads = (hp1.max(0) as u32).saturating_add(hp2.max(0) as u32);
+    let (hps, dom_ps) = cnt.ps.resolve_dominant(hp_reads);
+    tvref.hps = hps;
+    tvref.dom_ps = dom_ps;
+    if flags.is_ref_allele {
+        tvref.ref_hp1 = hp1;
+        tvref.ref_hp2 = hp2;
+        tvref.ref_meth_sum = cnt.meth_prob_sum;
+        tvref.ref_meth_cnt = cnt.meth_cnt;
+    } else {
+        tvref.alt_hp1 = hp1;
+        tvref.alt_hp2 = hp2;
+        tvref.alt_meth_sum = cnt.meth_prob_sum;
+        tvref.alt_meth_cnt = cnt.meth_cnt;
+    }
 }
 
 enum SortedKeySlice<'a> {
@@ -428,7 +444,25 @@ struct RefSiteCounts {
     rev: i32,
     f1r2: i32,
     f2r1: i32,
+    hp1: i32,
+    hp2: i32,
+    ps: crate::variations::PhaseSetCounts,
+    meth_sum: u64,
+    meth_cnt: u64,
     extracnt: i32,
+}
+
+#[derive(Clone, Copy)]
+struct NextPosRefCounts {
+    fwd: i32,
+    rev: i32,
+    f1r2: i32,
+    f2r1: i32,
+    hp1: i32,
+    hp2: i32,
+    ps: crate::variations::PhaseSetCounts,
+    meth_sum: u64,
+    meth_cnt: u64,
 }
 
 #[inline]
@@ -503,6 +537,11 @@ fn merge_variation_into_ref(
     dst.f1r2 = dst.f1r2.saturating_add(src.f1r2);
     dst.f2r1 = dst.f2r1.saturating_add(src.f2r1);
     dst.duplex_cnt = dst.duplex_cnt.saturating_add(src.duplex_cnt);
+    dst.hp1 = dst.hp1.saturating_add(src.hp1);
+    dst.hp2 = dst.hp2.saturating_add(src.hp2);
+    dst.ps.merge(&src.ps);
+    dst.meth_prob_sum = dst.meth_prob_sum.saturating_add(src.meth_prob_sum);
+    dst.meth_cnt = dst.meth_cnt.saturating_add(src.meth_cnt);
 }
 
 fn merge_iupac_ref_alleles_in_place(
@@ -557,6 +596,61 @@ fn lookup_raw_ref_extracnt(
         }
     }
     lookup_raw_extracnt(position, desc, insertion_variants, orig_non_ins, overlay)
+}
+
+#[inline]
+fn lookup_raw_ps(
+    position: i32,
+    desc: &str,
+    insertion_variants: &crate::javamap::JavaHashMap<i32, crate::variations::VariationMap>,
+    orig_non_ins: &crate::javamap::JavaHashMap<i32, crate::variations::VariationMap>,
+    overlay: &rustc_hash::FxHashMap<i32, crate::variations::VariationMap>,
+) -> crate::variations::PhaseSetCounts {
+    insertion_variants
+        .get(&position)
+        .and_then(|m| m.map.get(desc))
+        .or_else(|| {
+            overlay
+                .get(&position)
+                .or_else(|| orig_non_ins.get(&position))
+                .and_then(|m| m.map.get(desc))
+        })
+        .map_or(crate::variations::PhaseSetCounts::new(), |c| c.ps)
+}
+
+#[inline]
+fn lookup_raw_ref_ps(
+    position: i32,
+    desc: &str,
+    eff_ref_base: Option<u8>,
+    sanitize_iupac: bool,
+    insertion_variants: &crate::javamap::JavaHashMap<i32, crate::variations::VariationMap>,
+    orig_non_ins: &crate::javamap::JavaHashMap<i32, crate::variations::VariationMap>,
+    overlay: &rustc_hash::FxHashMap<i32, crate::variations::VariationMap>,
+) -> crate::variations::PhaseSetCounts {
+    if sanitize_iupac {
+        if let Some(eff_ref) = eff_ref_base {
+            if is_sw26_iupac_ref_key(desc, eff_ref) {
+                if let Some(ov) = overlay.get(&position) {
+                    return ov
+                        .map
+                        .get(desc)
+                        .map_or(crate::variations::PhaseSetCounts::new(), |c| c.ps);
+                }
+                if let Some(orig) = orig_non_ins.get(&position) {
+                    let mut sum = crate::variations::PhaseSetCounts::new();
+                    for (k, v) in &orig.map {
+                        if is_sw26_iupac_ref_key(k, eff_ref) {
+                            sum.merge(&v.ps);
+                        }
+                    }
+                    return sum;
+                }
+                return crate::variations::PhaseSetCounts::new();
+            }
+        }
+    }
+    lookup_raw_ps(position, desc, insertion_variants, orig_non_ins, overlay)
 }
 
 #[inline]
@@ -1607,6 +1701,8 @@ impl<'a> ToVarsBuilder<'a> {
         let mut tvref = self.build_variant_from_cnt(sole_key, cnt, total_cov, hicov, duprate, true);
         let ref_f1r2 = tvref.f1r2;
         let ref_f2r1 = tvref.f2r1;
+        let ref_hp1 = tvref.ref_hp1;
+        let ref_hp2 = tvref.ref_hp2;
         self.update_ref_variant(
             position,
             total_cov,
@@ -1616,6 +1712,11 @@ impl<'a> ToVarsBuilder<'a> {
                 rev: cnt.rev,
                 f1r2: ref_f1r2,
                 f2r1: ref_f2r1,
+                hp1: ref_hp1,
+                hp2: ref_hp2,
+                ps: cnt.ps,
+                meth_sum: cnt.meth_prob_sum,
+                meth_cnt: cnt.meth_cnt,
                 extracnt: cnt.extracnt,
             },
             duprate,
@@ -1790,6 +1891,15 @@ impl<'a> ToVarsBuilder<'a> {
                                     next_var.f2r1 = next_var.f2r1.saturating_sub(cnt.f2r1);
                                     next_var.duplex_cnt =
                                         next_var.duplex_cnt.saturating_sub(cnt.duplex_cnt);
+                                    next_var.hp1 = next_var.hp1.saturating_sub(cnt.hp1);
+                                    next_var.hp2 = next_var.hp2.saturating_sub(cnt.hp2);
+                                    next_var.ps.sub(&cnt.ps);
+                                    next_var.meth_cnt =
+                                        next_var.meth_cnt.saturating_sub(cnt.meth_cnt);
+                                    next_var.meth_prob_sum = next_var
+                                        .meth_prob_sum
+                                        .saturating_sub(cnt.meth_prob_sum)
+                                        .min(next_var.meth_cnt.saturating_mul(255));
                                 }
                             }
                         }
@@ -2095,7 +2205,7 @@ impl<'a> ToVarsBuilder<'a> {
         position: i32,
         orig_non_ins: &crate::javamap::JavaHashMap<i32, crate::variations::VariationMap>,
         overlay: &rustc_hash::FxHashMap<i32, crate::variations::VariationMap>,
-    ) -> Option<(i32, i32, i32, i32)> {
+    ) -> Option<NextPosRefCounts> {
         let next_pos = position.checked_add(1)?;
         let ref_base_next = self.effective_ref_base_i32(next_pos)?;
         let mut buf = [0u8; 4];
@@ -2105,7 +2215,19 @@ impl<'a> ToVarsBuilder<'a> {
             let rd_next = tpref.fwd.max(0).saturating_add(tpref.rev.max(0));
             let (rf1, rf2) =
                 resolve_orientation_counts(tpref.f1r2, tpref.f2r1, tpref.duplex_cnt, rd_next);
-            return Some((tpref.fwd, tpref.rev, rf1, rf2));
+            let (rhp1, rhp2) =
+                clamp_orientation_pair_u64(u64::from(tpref.hp1), u64::from(tpref.hp2), rd_next);
+            return Some(NextPosRefCounts {
+                fwd: tpref.fwd,
+                rev: tpref.rev,
+                f1r2: rf1,
+                f2r1: rf2,
+                hp1: rhp1,
+                hp2: rhp2,
+                ps: tpref.ps,
+                meth_sum: tpref.meth_prob_sum,
+                meth_cnt: tpref.meth_cnt,
+            });
         }
         let orig_next = orig_non_ins.get(&next_pos)?;
         if self.config.compat.sanitize_iupac_alt_alleles {
@@ -2114,6 +2236,11 @@ impl<'a> ToVarsBuilder<'a> {
             let mut sum_f1: u32 = 0;
             let mut sum_f2: u32 = 0;
             let mut sum_dup: u32 = 0;
+            let mut sum_hp1: u32 = 0;
+            let mut sum_hp2: u32 = 0;
+            let mut sum_ps = crate::variations::PhaseSetCounts::new();
+            let mut sum_meth_prob: u64 = 0;
+            let mut sum_meth_cnt: u64 = 0;
             let mut any = false;
             for (k, v) in &orig_next.map {
                 if is_sw26_iupac_ref_key(k, ref_base_next) {
@@ -2122,13 +2249,30 @@ impl<'a> ToVarsBuilder<'a> {
                     sum_f1 = sum_f1.saturating_add(v.f1r2);
                     sum_f2 = sum_f2.saturating_add(v.f2r1);
                     sum_dup = sum_dup.saturating_add(v.duplex_cnt);
+                    sum_hp1 = sum_hp1.saturating_add(v.hp1);
+                    sum_hp2 = sum_hp2.saturating_add(v.hp2);
+                    sum_ps.merge(&v.ps);
+                    sum_meth_prob = sum_meth_prob.saturating_add(v.meth_prob_sum);
+                    sum_meth_cnt = sum_meth_cnt.saturating_add(v.meth_cnt);
                     any = true;
                 }
             }
             if any {
                 let rd_next = sum_f.max(0).saturating_add(sum_r.max(0));
                 let (rf1, rf2) = resolve_orientation_counts(sum_f1, sum_f2, sum_dup, rd_next);
-                return Some((sum_f, sum_r, rf1, rf2));
+                let (rhp1, rhp2) =
+                    clamp_orientation_pair_u64(u64::from(sum_hp1), u64::from(sum_hp2), rd_next);
+                return Some(NextPosRefCounts {
+                    fwd: sum_f,
+                    rev: sum_r,
+                    f1r2: rf1,
+                    f2r1: rf2,
+                    hp1: rhp1,
+                    hp2: rhp2,
+                    ps: sum_ps,
+                    meth_sum: sum_meth_prob,
+                    meth_cnt: sum_meth_cnt,
+                });
             }
             None
         } else {
@@ -2136,7 +2280,19 @@ impl<'a> ToVarsBuilder<'a> {
             let rd_next = tpref.fwd.max(0).saturating_add(tpref.rev.max(0));
             let (rf1, rf2) =
                 resolve_orientation_counts(tpref.f1r2, tpref.f2r1, tpref.duplex_cnt, rd_next);
-            Some((tpref.fwd, tpref.rev, rf1, rf2))
+            let (rhp1, rhp2) =
+                clamp_orientation_pair_u64(u64::from(tpref.hp1), u64::from(tpref.hp2), rd_next);
+            Some(NextPosRefCounts {
+                fwd: tpref.fwd,
+                rev: tpref.rev,
+                f1r2: rf1,
+                f2r1: rf2,
+                hp1: rhp1,
+                hp2: rhp2,
+                ps: tpref.ps,
+                meth_sum: tpref.meth_prob_sum,
+                meth_cnt: tpref.meth_cnt,
+            })
         }
     }
 
@@ -2167,28 +2323,56 @@ impl<'a> ToVarsBuilder<'a> {
         let mut reference_reverse_coverage = 0;
         let mut reference_f1r2 = 0;
         let mut reference_f2r1 = 0;
+        let mut reference_hp1 = 0;
+        let mut reference_hp2 = 0;
+        let mut reference_ps = crate::variations::PhaseSetCounts::new();
+        let mut reference_meth_sum = 0u64;
+        let mut reference_meth_cnt = 0u64;
 
         if let Some(ref ref_var) = variations_at_pos.ref_variant {
             reference_forward_coverage = ref_var.fwd;
             reference_reverse_coverage = ref_var.rev;
             reference_f1r2 = ref_var.f1r2;
             reference_f2r1 = ref_var.f2r1;
+            reference_hp1 = ref_var.ref_hp1;
+            reference_hp2 = ref_var.ref_hp2;
+            reference_meth_sum = ref_var.ref_meth_sum;
+            reference_meth_cnt = ref_var.ref_meth_cnt;
+            let eff_ref_base = self.effective_ref_base_i32(position);
+            reference_ps = lookup_raw_ref_ps(
+                position,
+                ref_var.description.as_str(),
+                eff_ref_base,
+                self.config.compat.sanitize_iupac_alt_alleles,
+                insertion_variants,
+                orig_non_ins,
+                overlay,
+            );
         }
 
         let mut reference_forward_coverage_adj = reference_forward_coverage;
         let mut reference_reverse_coverage_adj = reference_reverse_coverage;
         let mut reference_f1r2_adj = reference_f1r2;
         let mut reference_f2r1_adj = reference_f2r1;
+        let mut reference_hp1_adj = reference_hp1;
+        let mut reference_hp2_adj = reference_hp2;
+        let mut reference_ps_adj = reference_ps;
+        let mut reference_meth_sum_adj = reference_meth_sum;
+        let mut reference_meth_cnt_adj = reference_meth_cnt;
         let mut total_pos_coverage_adj = total_pos_coverage;
 
         if total_pos_coverage_adj > ref_coverage.get(&position).copied().unwrap_or(0) {
-            if let Some((nf, nr, nf1, nf2)) =
-                self.lookup_next_pos_ref_counts(position, orig_non_ins, overlay)
+            if let Some(next_ref) = self.lookup_next_pos_ref_counts(position, orig_non_ins, overlay)
             {
-                reference_forward_coverage_adj = nf;
-                reference_reverse_coverage_adj = nr;
-                reference_f1r2_adj = nf1;
-                reference_f2r1_adj = nf2;
+                reference_forward_coverage_adj = next_ref.fwd;
+                reference_reverse_coverage_adj = next_ref.rev;
+                reference_f1r2_adj = next_ref.f1r2;
+                reference_f2r1_adj = next_ref.f2r1;
+                reference_hp1_adj = next_ref.hp1;
+                reference_hp2_adj = next_ref.hp2;
+                reference_ps_adj = next_ref.ps;
+                reference_meth_sum_adj = next_ref.meth_sum;
+                reference_meth_cnt_adj = next_ref.meth_cnt;
             }
         }
 
@@ -2266,6 +2450,13 @@ impl<'a> ToVarsBuilder<'a> {
             let chr_len = self.chr_len;
 
             for vref in &mut variations_at_pos.variants {
+                let alt_ps = lookup_raw_ps(
+                    position,
+                    vref.description.as_str(),
+                    insertion_variants,
+                    orig_non_ins,
+                    overlay,
+                );
                 let mut genotype1_current_inner: std::borrow::Cow<'_, str> =
                     std::borrow::Cow::Borrowed(genotype1_current.as_ref());
                 let mut gt2_buf = crate::types::StackBuf::<24>::new();
@@ -2304,6 +2495,7 @@ impl<'a> ToVarsBuilder<'a> {
                     if !description_string.contains('&')
                         && !description_string.contains('#')
                         && !description_string.contains("<dup")
+                        && !description_string.contains("<ins")
                     {
                         (msi, shift3, msint_len) = self.proceed_vref_is_insertion(
                             position,
@@ -2349,7 +2541,17 @@ impl<'a> ToVarsBuilder<'a> {
                     let parse_neg_dup = standard_dup_symbolic_alt
                         || canonical_sv_vcf_anchoring
                         || sv_respect_min_len;
-                    if parse_neg_dup {
+                    if let Some(ins_val) = get_ins_num_compat(&varallele) {
+                        let ins_span = i64::from(ins_val.max(1));
+                        let anchor_base =
+                            self.effective_ref_base_i32(start_position).unwrap_or(b'N');
+                        refallele.clear();
+                        refallele.push(anchor_base as char);
+                        end_position = start_position;
+                        genotype2 = std::borrow::Cow::Owned(format!("<INS{ins_span}>"));
+                        varallele = "<INS>".to_string();
+                        canonical_symbolic_sv_locked = true;
+                    } else if parse_neg_dup {
                         if let Some(dup_val) = get_dup_num_compat(&varallele, parse_neg_dup) {
                             let dup_span = ((2 * SV_FLANK_BP) + i64::from(dup_val)).max(1);
                             if canonical_sv_vcf_anchoring {
@@ -2909,21 +3111,61 @@ impl<'a> ToVarsBuilder<'a> {
                     && position
                         .checked_add(1)
                         .is_some_and(|np| ref_coverage.contains_key(&np));
-                let (var_ref_fwd, var_ref_rev, var_ref_f1r2, var_ref_f2r1, var_base_dp) =
-                    if is_amp_ins_next {
-                        let (nf, nr, nf1, nf2) = self
-                            .lookup_next_pos_ref_counts(position, orig_non_ins, overlay)
-                            .unwrap_or((0, 0, 0, 0));
-                        (nf, nr, nf1, nf2, vref.total_pos_cov)
+                let (
+                    var_ref_fwd,
+                    var_ref_rev,
+                    var_ref_f1r2,
+                    var_ref_f2r1,
+                    var_ref_hp1,
+                    var_ref_hp2,
+                    var_ref_ps,
+                    var_ref_meth_sum,
+                    var_ref_meth_cnt,
+                    var_base_dp,
+                ) = if is_amp_ins_next {
+                    if let Some(next_ref) =
+                        self.lookup_next_pos_ref_counts(position, orig_non_ins, overlay)
+                    {
+                        (
+                            next_ref.fwd,
+                            next_ref.rev,
+                            next_ref.f1r2,
+                            next_ref.f2r1,
+                            next_ref.hp1,
+                            next_ref.hp2,
+                            next_ref.ps,
+                            next_ref.meth_sum,
+                            next_ref.meth_cnt,
+                            vref.total_pos_cov,
+                        )
                     } else {
                         (
-                            reference_forward_coverage_adj,
-                            reference_reverse_coverage_adj,
-                            reference_f1r2_adj,
-                            reference_f2r1_adj,
-                            total_pos_coverage_adj,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            crate::variations::PhaseSetCounts::new(),
+                            0,
+                            0,
+                            vref.total_pos_cov,
                         )
-                    };
+                    }
+                } else {
+                    (
+                        reference_forward_coverage_adj,
+                        reference_reverse_coverage_adj,
+                        reference_f1r2_adj,
+                        reference_f2r1_adj,
+                        reference_hp1_adj,
+                        reference_hp2_adj,
+                        reference_ps_adj,
+                        reference_meth_sum_adj,
+                        reference_meth_cnt_adj,
+                        total_pos_coverage_adj,
+                    )
+                };
 
                 let exact_binary_half_even = self.config.compat.exact_binary_half_even;
                 if self.config.compat.reconcile_vd_dp || self.config.compat.reconcile_rd_vd_dp {
@@ -3022,6 +3264,10 @@ impl<'a> ToVarsBuilder<'a> {
                 vref.ref_rev_cov = var_ref_rev;
                 vref.ref_f1r2 = var_ref_f1r2;
                 vref.ref_f2r1 = var_ref_f2r1;
+                vref.ref_hp1 = var_ref_hp1;
+                vref.ref_hp2 = var_ref_hp2;
+                vref.ref_meth_sum = var_ref_meth_sum;
+                vref.ref_meth_cnt = var_ref_meth_cnt;
 
                 let ref_bias = variations_at_pos
                     .ref_variant
@@ -3045,6 +3291,15 @@ impl<'a> ToVarsBuilder<'a> {
                 };
 
                 self.adjust_variant_counts(position, vref);
+                let mut locus_ps = alt_ps;
+                locus_ps.merge(&var_ref_ps);
+                let total_hp_reads = (vref.alt_hp1.max(0) as u32)
+                    .saturating_add(vref.alt_hp2.max(0) as u32)
+                    .saturating_add(vref.ref_hp1.max(0) as u32)
+                    .saturating_add(vref.ref_hp2.max(0) as u32);
+                let (hps, dom_ps) = locus_ps.resolve_dominant(total_hp_reads);
+                vref.hps = hps;
+                vref.dom_ps = dom_ps;
 
                 if start_position != position && self.config.pileup {
                     changed_ref_variant_at_pos = true;
@@ -3086,6 +3341,11 @@ impl<'a> ToVarsBuilder<'a> {
                     rev: reference_reverse_coverage_adj,
                     f1r2: reference_f1r2_adj,
                     f2r1: reference_f2r1_adj,
+                    hp1: reference_hp1_adj,
+                    hp2: reference_hp2_adj,
+                    ps: reference_ps_adj,
+                    meth_sum: reference_meth_sum_adj,
+                    meth_cnt: reference_meth_cnt_adj,
                     extracnt: raw_extracnt,
                 },
                 duprate,
@@ -3133,6 +3393,11 @@ impl<'a> ToVarsBuilder<'a> {
                         rev: reference_reverse_coverage_adj,
                         f1r2: reference_f1r2_adj,
                         f2r1: reference_f2r1_adj,
+                        hp1: reference_hp1_adj,
+                        hp2: reference_hp2_adj,
+                        ps: reference_ps_adj,
+                        meth_sum: reference_meth_sum_adj,
+                        meth_cnt: reference_meth_cnt_adj,
                         extracnt: raw_extracnt,
                     },
                     duprate,
@@ -3195,6 +3460,10 @@ impl<'a> ToVarsBuilder<'a> {
         vref.f1r2 = 0;
         vref.f2r1 = 0;
         vref.duplex_cnt = 0;
+        vref.alt_hp1 = 0;
+        vref.alt_hp2 = 0;
+        vref.alt_meth_sum = 0;
+        vref.alt_meth_cnt = 0;
         let rd_cap = vref
             .ref_fwd_cov
             .max(0)
@@ -3202,6 +3471,20 @@ impl<'a> ToVarsBuilder<'a> {
         let (rf1, rf2) = clamp_orientation_pair(ref_counts.f1r2, ref_counts.f2r1, rd_cap);
         vref.ref_f1r2 = rf1;
         vref.ref_f2r1 = rf2;
+        let (rhp1, rhp2) = clamp_orientation_pair(ref_counts.hp1, ref_counts.hp2, rd_cap);
+        vref.ref_hp1 = rhp1;
+        vref.ref_hp2 = rhp2;
+        if rd_cap > 0 {
+            vref.ref_meth_sum = ref_counts.meth_sum;
+            vref.ref_meth_cnt = ref_counts.meth_cnt;
+        } else {
+            vref.ref_meth_sum = 0;
+            vref.ref_meth_cnt = 0;
+        }
+        let ref_hp_reads = (rhp1.max(0) as u32).saturating_add(rhp2.max(0) as u32);
+        let (hps, dom_ps) = ref_counts.ps.resolve_dominant(ref_hp_reads);
+        vref.hps = hps;
+        vref.dom_ps = dom_ps;
         vref.msi = 0.0;
         vref.msint = 0;
         if !vref.bias.contains(';') {
@@ -3260,6 +3543,18 @@ impl<'a> ToVarsBuilder<'a> {
         if vref.ref_f2r1 < 0 {
             vref.ref_f2r1 = 0;
         }
+        if vref.alt_hp1 < 0 {
+            vref.alt_hp1 = 0;
+        }
+        if vref.alt_hp2 < 0 {
+            vref.alt_hp2 = 0;
+        }
+        if vref.ref_hp1 < 0 {
+            vref.ref_hp1 = 0;
+        }
+        if vref.ref_hp2 < 0 {
+            vref.ref_hp2 = 0;
+        }
         if self.config.compat.reconcile_strand_and_hq_sums {
             let (vd, fwd, rev, hicnt, locnt) =
                 reconcile_strand_and_hq(vref.pos_coverage, vref.fwd, vref.rev, vref.hicnt);
@@ -3271,6 +3566,13 @@ impl<'a> ToVarsBuilder<'a> {
             vref.f1r2 = af1;
             vref.f2r1 = af2;
             vref.duplex_cnt = vref.duplex_cnt.min(u32::try_from(vd.max(0)).unwrap_or(0));
+            let (ahp1, ahp2) = clamp_orientation_pair(vref.alt_hp1, vref.alt_hp2, vd);
+            vref.alt_hp1 = ahp1;
+            vref.alt_hp2 = ahp2;
+            if vd <= 0 {
+                vref.alt_meth_sum = 0;
+                vref.alt_meth_cnt = 0;
+            }
             let rd = vref
                 .ref_fwd_cov
                 .max(0)
@@ -3278,6 +3580,13 @@ impl<'a> ToVarsBuilder<'a> {
             let (rf1, rf2) = clamp_orientation_pair(vref.ref_f1r2, vref.ref_f2r1, rd);
             vref.ref_f1r2 = rf1;
             vref.ref_f2r1 = rf2;
+            let (rhp1, rhp2) = clamp_orientation_pair(vref.ref_hp1, vref.ref_hp2, rd);
+            vref.ref_hp1 = rhp1;
+            vref.ref_hp2 = rhp2;
+            if rd <= 0 {
+                vref.ref_meth_sum = 0;
+                vref.ref_meth_cnt = 0;
+            }
             vref.hq_lq_ratio = hicnt as f64 / if locnt != 0 { locnt as f64 } else { 0.5 };
             vref.hicov = vref.hicov.max(hicnt).max(0);
             vref.hi_freq = if vref.hicov > 0 && hicnt > 0 {
@@ -3341,6 +3650,9 @@ fn format_plus_genotype1<'b>(
     sv_respect_min_len: bool,
     sv_min_len: u32,
 ) -> std::borrow::Cow<'b, str> {
+    if let Some(ins_val) = get_ins_num_compat(desc) {
+        return format_plus_genotype(buf, ins_val.max(1));
+    }
     let parse_neg_dup =
         standard_dup_symbolic_alt || canonical_sv_vcf_anchoring || sv_respect_min_len;
     if parse_neg_dup {
@@ -3435,7 +3747,7 @@ fn validate_ref_allele_compat_in_place(ref_allele: &mut String, sanitize_iupac: 
 /// skipping closed `<...>` symbolic tokens (`<DUP>`, `<DEL>`, `<INV>`, `<dup-5>`, etc.) while
 /// still reducing malformed unclosed `'<'` prefixes.
 fn validate_alt_allele_in_place(alt_allele: &mut String) {
-    if matches!(alt_allele.as_str(), "<DUP>" | "<DEL>" | "<INV>") {
+    if matches!(alt_allele.as_str(), "<DUP>" | "<DEL>" | "<INV>" | "<INS>") {
         return;
     }
     if !alt_allele.bytes().any(|b| reduce_iupac_byte_sw26(b) != b) {
@@ -3624,6 +3936,11 @@ fn get_tagged_sv_num_compat(s: &str, tag: &str, allow_negative: bool) -> Option<
 #[inline]
 fn get_dup_num_compat(s: &str, allow_negative: bool) -> Option<i32> {
     get_tagged_sv_num_compat(s, "<dup", allow_negative)
+}
+
+#[inline]
+fn get_ins_num_compat(s: &str) -> Option<i32> {
+    get_tagged_sv_num_compat(s, "<ins", false)
 }
 
 fn get_dup_num(s: &str) -> Option<i32> {
@@ -4856,6 +5173,16 @@ mod tests {
             assert_eq!(a.crispr, b.crispr, "{ctx}: crispr");
             assert_eq!(a.sv, b.sv, "{ctx}: sv");
             assert_eq!(a.null_record, b.null_record, "{ctx}: null_record");
+            assert_eq!(a.alt_hp1, b.alt_hp1, "{ctx}: alt_hp1");
+            assert_eq!(a.alt_hp2, b.alt_hp2, "{ctx}: alt_hp2");
+            assert_eq!(a.ref_hp1, b.ref_hp1, "{ctx}: ref_hp1");
+            assert_eq!(a.ref_hp2, b.ref_hp2, "{ctx}: ref_hp2");
+            assert_eq!(a.hps, b.hps, "{ctx}: hps");
+            assert_eq!(a.dom_ps.to_bits(), b.dom_ps.to_bits(), "{ctx}: dom_ps");
+            assert_eq!(a.alt_meth_sum, b.alt_meth_sum, "{ctx}: alt_meth_sum");
+            assert_eq!(a.alt_meth_cnt, b.alt_meth_cnt, "{ctx}: alt_meth_cnt");
+            assert_eq!(a.ref_meth_sum, b.ref_meth_sum, "{ctx}: ref_meth_sum");
+            assert_eq!(a.ref_meth_cnt, b.ref_meth_cnt, "{ctx}: ref_meth_cnt");
         };
 
         // Build a somatic fixture with IUPAC R (pos 6) and Y (pos 7), extracnt > 0 ttcov
@@ -5445,6 +5772,16 @@ mod tests {
             assert_eq!(a.crispr, b.crispr, "{ctx}: crispr");
             assert_eq!(a.sv, b.sv, "{ctx}: sv");
             assert_eq!(a.null_record, b.null_record, "{ctx}: null_record");
+            assert_eq!(a.alt_hp1, b.alt_hp1, "{ctx}: alt_hp1");
+            assert_eq!(a.alt_hp2, b.alt_hp2, "{ctx}: alt_hp2");
+            assert_eq!(a.ref_hp1, b.ref_hp1, "{ctx}: ref_hp1");
+            assert_eq!(a.ref_hp2, b.ref_hp2, "{ctx}: ref_hp2");
+            assert_eq!(a.hps, b.hps, "{ctx}: hps");
+            assert_eq!(a.dom_ps.to_bits(), b.dom_ps.to_bits(), "{ctx}: dom_ps");
+            assert_eq!(a.alt_meth_sum, b.alt_meth_sum, "{ctx}: alt_meth_sum");
+            assert_eq!(a.alt_meth_cnt, b.alt_meth_cnt, "{ctx}: alt_meth_cnt");
+            assert_eq!(a.ref_meth_sum, b.ref_meth_sum, "{ctx}: ref_meth_sum");
+            assert_eq!(a.ref_meth_cnt, b.ref_meth_cnt, "{ctx}: ref_meth_cnt");
         };
 
         let assert_vars_opt_eq = |actual: &Option<crate::variations::Vars>,

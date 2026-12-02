@@ -10760,12 +10760,20 @@ fn workflow_presets_cli_end_to_end() {
         );
     }
 
-    // 6. Subprocess --completions bash|zsh|fish and --manpage include --preset hifi|ont & --orientation-bias
+    // 6. Subprocess --completions bash|zsh|fish and --manpage include --preset hifi|ont, --orientation-bias, --noise-model & --methylation
     for shell in ["bash", "zsh", "fish"] {
         let comp = base_cmd().args(["--completions", shell]).output().unwrap();
         assert!(comp.status.success());
         let txt = String::from_utf8_lossy(&comp.stdout);
-        for tok in ["preset", "ctdna", "hifi", "ont", "orientation-bias"] {
+        for tok in [
+            "preset",
+            "ctdna",
+            "hifi",
+            "ont",
+            "orientation-bias",
+            "noise-model",
+            "methylation",
+        ] {
             assert!(txt.contains(tok), "{shell} completions missing '{tok}'");
         }
     }
@@ -10774,4 +10782,202 @@ fn workflow_presets_cli_end_to_end() {
     let man_out = String::from_utf8_lossy(&man.stdout);
     assert!(man_out.contains("\\-\\-preset <PRESET>"));
     assert!(man_out.contains("\\-\\-orientation\\-bias"));
+    assert!(man_out.contains("\\-\\-noise\\-model"));
+    assert!(man_out.contains("\\-\\-methylation"));
+}
+
+/// Real-data provenance: NIST GIAB `HG002` PacBio Revio HiFi `hg002_hifi_asm_10020969`
+/// (`chr20:10020969 C>A` cis-CpG ASM + `chr20:10021810` poly-T stutter) verifying subprocess CLI
+/// wiring of `--noise-model[=MAX_ERRP|annotate|off]` and `--methylation` across `vardictrust`.
+#[test]
+fn cli_noise_model_and_methylation_subprocess_e2e_and_parity_silence() {
+    use std::io::Read as _;
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let gz_path = workspace_root().join("fixtures/v120/v120_real_loci.tsv.gz");
+    let mut decoder = flate2::read::GzDecoder::new(std::fs::File::open(&gz_path).unwrap());
+    let mut tsv = String::new();
+    decoder.read_to_string(&mut tsv).unwrap();
+
+    let mut ref_start1 = 0usize;
+    let mut ref_seq = String::new();
+    let mut sams: Vec<String> = Vec::new();
+    for line in tsv.lines() {
+        if let Some(rest) = line.strip_prefix("REF\thg002_hifi_asm_10020969\t") {
+            let mut it = rest.split('\t');
+            let _chr = it.next().unwrap();
+            ref_start1 = it.next().unwrap().parse().unwrap();
+            let _ref_end1 = it.next().unwrap();
+            ref_seq = it.next().unwrap().to_string();
+        } else if let Some(rest) = line.strip_prefix("SAM\thg002_hifi_asm_10020969\t") {
+            sams.push(rest.to_string());
+        }
+    }
+    assert!(!ref_seq.is_empty() && sams.len() == 15);
+
+    let fa_path = dir.path().join("asm_cli.fa");
+    let fai_path = dir.path().join("asm_cli.fa.fai");
+    std::fs::write(&fa_path, format!(">chr20\n{ref_seq}\n")).unwrap();
+    std::fs::write(
+        &fai_path,
+        format!(
+            "chr20\t{}\t7\t{}\t{}\n",
+            ref_seq.len(),
+            ref_seq.len(),
+            ref_seq.len() + 1
+        ),
+    )
+    .unwrap();
+
+    // Shift SAM records to local coordinates 1..=ref_seq.len() and write indexed BAM via noodles
+    let shift = ref_start1 - 1;
+    let mut sam_txt = format!(
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr20\tLN:{}\n",
+        ref_seq.len()
+    );
+    let mut shifted_rows: Vec<(usize, String)> = Vec::new();
+    for s in &sams {
+        let mut cols: Vec<String> = s.split('\t').map(String::from).collect();
+        let orig_pos: usize = cols[3].parse().unwrap();
+        let new_pos = orig_pos - shift;
+        cols[3] = new_pos.to_string();
+        if cols[6] == "=" || cols[6] == "chr20" {
+            if let Ok(pnext) = cols[7].parse::<usize>() {
+                if pnext > shift {
+                    cols[7] = (pnext - shift).to_string();
+                }
+            }
+        }
+        shifted_rows.push((new_pos, cols.join("\t")));
+    }
+    shifted_rows.sort_by_key(|(p, _)| *p);
+    for (_, row) in &shifted_rows {
+        sam_txt.push_str(row);
+        sam_txt.push('\n');
+    }
+
+    let bam_path = dir.path().join("asm_cli.bam");
+    {
+        use noodles::sam;
+        let mut sam_reader = sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let header = sam_reader.read_header().unwrap();
+        let recs: Vec<sam::alignment::record_buf::RecordBuf> = sam_reader
+            .record_bufs(&header)
+            .map(|r| r.unwrap())
+            .collect();
+        write_indexed_bam(&bam_path, "chr20", ref_seq.len(), &recs).unwrap();
+    }
+
+    let local_snv = 10_020_969usize - shift;
+    let reg = format!("chr20:{}-{}", local_snv - 25, local_snv + 25);
+
+    // 1. Default `--compat=vardictjava` run emits ZERO ERRP/PolymerNoise/DMETH/METH headers or tags
+    let parity_out = base_cmd()
+        .arg("-G")
+        .arg(&fa_path)
+        .arg("-b")
+        .arg(&bam_path)
+        .args(["-R", &reg, "-m", "200", "-th", "1"])
+        .output()
+        .unwrap();
+    assert!(parity_out.status.success());
+    let parity_vcf = String::from_utf8(parity_out.stdout).unwrap();
+    for forbidden in [
+        "ID=ERRP,",
+        "ID=PolymerNoise,",
+        "ID=DMETH,",
+        "ID=METH,",
+        ";ERRP=",
+        ";DMETH=",
+    ] {
+        assert!(!parity_vcf.contains(forbidden), "parity leaked {forbidden}");
+    }
+
+    // 2. `--preset hifi --methylation` enables BOTH default `noise_model` (`ERRP` + `PolymerNoise`) and `METH`/`DMETH`!
+    let hifi_out = base_cmd()
+        .arg("-G")
+        .arg(&fa_path)
+        .arg("-b")
+        .arg(&bam_path)
+        .args(["-R", &reg, "--preset", "hifi", "--methylation", "-th", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        hifi_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&hifi_out.stderr)
+    );
+    let hifi_vcf = String::from_utf8(hifi_out.stdout).unwrap();
+    assert!(hifi_vcf.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+    assert!(hifi_vcf.contains("##FILTER=<ID=PolymerNoise,Description=\"Repeat-unit polymer stutter artifact (ERRP >= 0.005)\">"));
+    assert!(hifi_vcf.contains("##INFO=<ID=DMETH,Number=1,Type=Float,"));
+    assert!(hifi_vcf.contains("##FORMAT=<ID=METH,Number=R,Type=Float,"));
+    assert!(hifi_vcf.contains(";DMETH=-0.37;ERRP=0\t"));
+    assert!(hifi_vcf.contains(":0.7483,0.3783\n"));
+
+    // 3. `--preset hifi --noise-model=annotate` omits `##FILTER=<ID=PolymerNoise,...>`, and `--noise-model=off` omits `ERRP` too!
+    let ann_out = base_cmd()
+        .arg("-G")
+        .arg(&fa_path)
+        .arg("-b")
+        .arg(&bam_path)
+        .args([
+            "-R",
+            &reg,
+            "--preset",
+            "hifi",
+            "--noise-model=annotate",
+            "-th",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(ann_out.status.success());
+    let ann_vcf = String::from_utf8(ann_out.stdout).unwrap();
+    assert!(ann_vcf.contains("##INFO=<ID=ERRP,Number=1,Type=Float,"));
+    assert!(!ann_vcf.contains("##FILTER=<ID=PolymerNoise,"));
+
+    let off_out = base_cmd()
+        .arg("-G")
+        .arg(&fa_path)
+        .arg("-b")
+        .arg(&bam_path)
+        .args([
+            "-R",
+            &reg,
+            "--preset",
+            "hifi",
+            "--noise-model=off",
+            "-th",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(off_out.status.success());
+    let off_vcf = String::from_utf8(off_out.stdout).unwrap();
+    assert!(!off_vcf.contains("ID=ERRP,"));
+    assert!(!off_vcf.contains("ID=PolymerNoise,"));
+    assert!(!off_vcf.contains(";ERRP="));
+
+    // 4. Invalid `--noise-model` values and single-dash `-noise-model` / `-methylation` fail cleanly (no panic)
+    for bad in [
+        "--noise-model=bad",
+        "--noise-model=-0.1",
+        "--noise-model=1.5",
+        "-noise-model",
+        "-methylation",
+    ] {
+        let bad_run = base_cmd()
+            .arg("-G")
+            .arg(&fa_path)
+            .arg("-b")
+            .arg(&bam_path)
+            .args(["-R", &reg, bad])
+            .output()
+            .unwrap();
+        assert!(
+            !bad_run.status.success() && bad_run.status.code() != Some(101),
+            "expected clean error on {bad}"
+        );
+    }
 }

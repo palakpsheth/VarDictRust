@@ -9,6 +9,7 @@ use vardictrust_core::config::{
     CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
     COMPAT_VARDICTJAVA_1_8_3,
 };
+use vardictrust_core::noise::NoiseModelConfig;
 use vardictrust_core::javamap::JavaHashMap;
 use vardictrust_core::output::vcf::{
     build_single_vcf_event, format_paired_vcf_record, SingleVcfEvent,
@@ -453,6 +454,24 @@ fn synth_variant_at(cur: &mut ByteCursor<'_>, anchor_pos: i32, compat: &CompatPr
         v.mean_mapping_quality = clamp_nonneg(v.mean_mapping_quality);
         v.nm = clamp_nonneg(v.nm);
     }
+    let vd_cap = v.pos_coverage.max(0);
+    let rd_cap = v.ref_fwd_cov.max(0).saturating_add(v.ref_rev_cov.max(0));
+    v.alt_hp1 = i32::from(cur.u8() % 32).min(vd_cap);
+    v.alt_hp2 = i32::from(cur.u8() % 32).min(vd_cap - v.alt_hp1);
+    v.ref_hp1 = i32::from(cur.u8() % 32).min(rd_cap);
+    v.ref_hp2 = i32::from(cur.u8() % 32).min(rd_cap - v.ref_hp1);
+    v.hps = if cur.bool() { u32::from(cur.u16()) } else { 0 };
+    v.dom_ps = if v.hps > 0 {
+        f64::from(cur.u8()) / 255.0
+    } else {
+        0.0
+    };
+    let am_cnt = if vd_cap > 0 { u64::from(cur.u8() % 16) } else { 0 };
+    v.alt_meth_cnt = am_cnt;
+    v.alt_meth_sum = am_cnt.saturating_mul(u64::from(cur.u8()));
+    let rm_cnt = if rd_cap > 0 { u64::from(cur.u8() % 16) } else { 0 };
+    v.ref_meth_cnt = rm_cnt;
+    v.ref_meth_sum = rm_cnt.saturating_mul(u64::from(cur.u8()));
     v
 }
 
@@ -866,6 +885,23 @@ fn assert_wave5_vcf_line_invariants(line: &str, config: &Config, paired: bool) {
             );
         }
     }
+    if let Some(nm) = config.noise_model {
+        assert!(
+            info.contains(";ERRP="),
+            "missing INFO/ERRP when noise_model is active: {line}"
+        );
+        if nm.annotate_only {
+            assert!(
+                !cols[6].split(';').any(|f| f == "PolymerNoise"),
+                "FILTER=PolymerNoise emitted under annotate mode: {line}"
+            );
+        }
+    } else {
+        assert!(
+            !info.contains(";ERRP=") && !cols[6].split(';').any(|f| f == "PolymerNoise"),
+            "ERRP/PolymerNoise leaked when noise_model=None: {line}"
+        );
+    }
     let fmt_keys: Vec<&str> = cols[8].split(':').collect();
     let dp_idx = fmt_keys.iter().position(|&k| k == "DP").unwrap_or(1);
     let vd_idx = fmt_keys.iter().position(|&k| k == "VD").unwrap_or(2);
@@ -912,6 +948,24 @@ fn assert_wave5_vcf_line_invariants(line: &str, config: &Config, paired: bool) {
                 ald_sum, vd,
                 "reconcile_strand_and_hq_sums violated sum(ALD) ({ald_sum}) == VD ({vd}): {line}"
             );
+        }
+        if config.methylation {
+            let meth_idx = fmt_keys.iter().position(|&k| k == "METH").expect("METH");
+            let meth_parts: Vec<&str> = vals[meth_idx].split(',').collect();
+            if config.compat.strict_vcf_ad_number_r {
+                let n_alt = if alt == "." {
+                    0
+                } else {
+                    alt.split(',').count()
+                };
+                assert_eq!(meth_parts.len(), 1 + n_alt);
+            }
+            for &mt in &meth_parts {
+                if mt != "." {
+                    let mv: f64 = mt.parse().expect("METH float");
+                    assert!(mv.is_finite() && (0.0..=1.0).contains(&mv));
+                }
+            }
         }
     }
 }
@@ -989,6 +1043,7 @@ fuzz_target!(|data: &[u8]| {
         }
     };
     base_cfg.omit_end_tag = cur.bool();
+    base_cfg.methylation = base_cfg.compat != COMPAT_VARDICTJAVA_1_8_3 && cur.bool();
     base_cfg.orientation_bias = match cur.u8() % 4 {
         0 => None,
         1 => Some(OrientationBiasConfig::default()),
@@ -1007,6 +1062,15 @@ fuzz_target!(|data: &[u8]| {
             _ => None,
         };
     }
+    base_cfg.noise_model = match cur.u8() % 4 {
+        0 => None,
+        1 => Some(NoiseModelConfig::default()),
+        2 => Some(NoiseModelConfig::annotate()),
+        _ => Some(NoiseModelConfig {
+            max_errp: cur.f64_bounded(1.0).clamp(0.0, 1.0),
+            annotate_only: cur.bool(),
+        }),
+    };
 
     // Direct `Variant::is_noise` invariant probe (`VD == 0 => AF == 0 && HIAF == 0 && fwd == 0 && rev == 0`).
     {

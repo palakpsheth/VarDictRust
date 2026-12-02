@@ -180,7 +180,10 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
         is_sv = alt_a.startswith("<")
         if is_sv:
             end_p, svlen = int(kv["END"]), int(kv["SVLEN"])
-            if len(ref_a) != 1 or end_p <= pos or (end_p - pos) != abs(svlen):
+            if alt_a == "<INS>":
+                if len(ref_a) != 1 or end_p != pos or svlen <= 0:
+                    raise AssertionError(f"{label}: malformed <INS> anchoring in {line}")
+            elif len(ref_a) != 1 or end_p <= pos or (end_p - pos) != abs(svlen):
                 raise AssertionError(f"{label}: malformed symbolic SV anchoring in {line}")
         else:
             if "END" in kv:
@@ -203,6 +206,15 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
             obp_v, sob_v = float(kv["OBP"]), float(kv["SOB"])
             if not (0.0 <= obp_v <= 1.0) or not (0.0 <= sob_v <= 1.0):
                 raise AssertionError(f"{label}: OBP/SOB out of [0,1] in {line}")
+        if "ERRP" in kv:
+            errp_v = float(kv["ERRP"])
+            if not (0.0 <= errp_v <= 1.0):
+                raise AssertionError(f"{label}: ERRP out of [0,1] in {line}")
+        if "DMETH" in kv:
+            dmeth_v = float(kv["DMETH"])
+            if not (-1.0 <= dmeth_v <= 1.0):
+                raise AssertionError(f"{label}: DMETH out of [-1,1] in {line}")
+        has_meth = "METH" in fmt_keys
         any_vd, any_gt1 = False, False
         for smp in cols[9:]:
             vals = dict(zip(fmt_keys, smp.split(":")))
@@ -226,6 +238,13 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
                 for j_i, ad_j in enumerate(ad):
                     if f1r2[j_i] + f2r1[j_i] > ad_j:
                         raise AssertionError(f"{label}: allele F1R2+F2R1 > AD in {line}")
+            if has_meth:
+                meth_p = vals["METH"].split(",")
+                if len(meth_p) != (1 + n_alt):
+                    raise AssertionError(f"{label}: invalid METH Number=R arity in {line}")
+                for m_tok in meth_p:
+                    if m_tok != "." and not (0.0 <= float(m_tok) <= 1.0):
+                        raise AssertionError(f"{label}: METH out of [0,1] in {line}")
             if vd > 0:
                 any_vd = True
             if "1" in vals["GT"]:
@@ -583,6 +602,7 @@ def gate5_v120_umi_ffpe_longread() -> str:
         raise AssertionError(f"Missing real-data v1.2.0 fixture {tsv_gz}")
     refs: dict[str, tuple[str, int, int, str]] = {}
     sams: dict[str, list[str]] = {}
+    vcfs: dict[str, list[str]] = {}
     with gzip.open(tsv_gz, "rt", encoding="utf-8") as fh:
         for raw_ln in fh:
             ln = raw_ln.rstrip("\n")
@@ -594,6 +614,9 @@ def gate5_v120_umi_ffpe_longread() -> str:
             elif ln.startswith("SAM\t"):
                 _, grp, sam_ln = ln.split("\t", 2)
                 sams.setdefault(grp, []).append(sam_ln)
+            elif ln.startswith("VCF\t"):
+                _, grp, vcf_ln = ln.split("\t", 2)
+                vcfs.setdefault(grp, []).append(vcf_ln)
 
     def compile_shifted_bam(stem: str, ref_key: str, sam_key: str, *, project_r1_se: bool = False) -> tuple[str, str, str, int]:
         chrom, start1, _end1, seq = refs[ref_key]
@@ -623,12 +646,23 @@ def gate5_v120_umi_ffpe_longread() -> str:
                     cols[7] = str(max(1, min(ref_len, pnext_g - offset)))
             pos_local = int(cols[3]) - offset
             cols[3] = str(pos_local)
-            for tok in cols[11:]:
+            for ti in range(11, len(cols)):
+                tok = cols[ti]
                 if tok.startswith("RG:Z:"):
                     rg_id = tok[5:]
                     if rg_id not in seen_rgs:
                         seen_rgs.add(rg_id)
                         hdr.append(f"@RG\tID:{rg_id}\tSM:{stem}")
+                elif tok.startswith("SA:Z:"):
+                    sa_segs: list[str] = []
+                    for seg in tok[5:].split(";"):
+                        if not seg:
+                            continue
+                        sp = seg.split(",")
+                        if len(sp) >= 6 and sp[0] == chrom:
+                            sp[1] = str(max(1, int(sp[1]) - offset))
+                        sa_segs.append(",".join(sp))
+                    cols[ti] = "SA:Z:" + ";".join(sa_segs) + (";" if sa_segs else "")
             rows.append((pos_local, "\t".join(cols)))
         rows.sort(key=lambda x: x[0])
         sam_txt = "\n".join(hdr + [r for _, r in rows]) + "\n"
@@ -758,7 +792,8 @@ def gate5_v120_umi_ffpe_longread() -> str:
             or t_rows != u_rows
             or f"##VarDictRustPreset={lr_preset}" not in t_out
             or "##FILTER=<ID=NM" in t_out
-            or not all(r.split("\t")[6] == "PASS" for r in t_rows)
+            or not any(r.split("\t")[6] == "PASS" for r in t_rows)
+            or not all(set(r.split("\t")[6].split(";")) <= {"PASS", "PolymerNoise"} for r in t_rows)
         ):
             raise AssertionError(
                 f"Gate 5 {lr_stem} (--preset {lr_preset}) Tiled==Untiled / PASS check failed ({len(t_rows)} vs {len(u_rows)})"
@@ -831,7 +866,92 @@ def gate5_v120_umi_ffpe_longread() -> str:
         if not sp_rows or any(r[0] != giab_smp or r[1] != chr_gr or r[2] not in exp_introns for r in sp_rows):
             raise AssertionError(f"Gate 5 {giab_smp} -i (intron_start1 - 1)-intron_end1 check failed: {sp_rows}")
 
-    return "Gate 5 PASS (fgumi-free Switch 42, 24h FFPE OB, HiFi/ONT Tiled==Untiled, & Wave-8 Modality 17 RNA-Seq/Switch 46/48)"
+    # 7) Phase-2 Long-Read SA:Z <INV> + Switch 49 BND interop, --methylation cis-ASM, & --noise-model PolymerNoise
+    fa_inv, bam_inv, chr_inv, off_inv = compile_shifted_bam("hifi_inv", "inv_10807816", "hg002_hifi_inv_10807816")
+    reg_inv = f"{chr_inv}:1-{len(refs['inv_10807816'][3])}"
+    inv_txt = subprocess.check_output(
+        [vdr, "-G", fa_inv, "-b", bam_inv, "-N", "HG002", "--preset", "hifi", "-R", reg_inv, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_hifi_inv", inv_txt, fa_inv, "simple")
+    k_inv = (chr_inv, 10807816 - off_inv, "T", "<INV>")
+    inv_row_c = idx_vcf(inv_txt)[k_inv]
+    exp_end_inv = 10808434 - off_inv
+    if inv_row_c[6] != "PASS" or f";END={exp_end_inv};" not in inv_row_c[7] or ";SVLEN=618;" not in inv_row_c[7]:
+        raise AssertionError(f"Gate 5 SA:Z chr20:10807816 <INV> local END={exp_end_inv} / SVLEN=618 check failed: {inv_row_c}")
+    inv_vcf_p = os.path.join(tmp, "g5_inv.vcf")
+    bnd_vcf_p = os.path.join(tmp, "g5_sv196_bnd.vcf")
+    sv196_row = next(r for r in vcfs["hg008_v06_sv_chr20"] if "\tSV_196\t" in r).split("\t")[:8]
+    ref_b0 = refs["inv_10807816"][3][0]
+    sv196_row[0], sv196_row[1], sv196_row[3], sv196_row[4], sv196_row[6] = (
+        chr_inv, "1", ref_b0, f"{ref_b0}]{chr_inv}:11]", "PASS"
+    )
+    declared_info = {
+        m.group(1)
+        for hln in inv_txt.splitlines()
+        for m in [re.match(r"^##INFO=<ID=([^,>]+),", hln)]
+        if m
+    }
+    with open(inv_vcf_p, "w", encoding="utf-8") as out_i:
+        out_i.write(inv_txt)
+    with open(bnd_vcf_p, "w", encoding="utf-8") as out_b:
+        for hln in inv_txt.splitlines():
+            if hln.startswith("##"):
+                out_b.write(hln + "\n")
+            elif hln.startswith("#CHROM\t"):
+                out_b.write('##ALT=<ID=BND,Description="Breakend">\n')
+                for ikv in sv196_row[7].split(";"):
+                    ik = ikv.split("=", 1)[0]
+                    if ik and ik not in declared_info:
+                        declared_info.add(ik)
+                        if "=" in ikv:
+                            out_b.write(f'##INFO=<ID={ik},Number=.,Type=String,Description="{ik}">\n')
+                        else:
+                            out_b.write(f'##INFO=<ID={ik},Number=0,Type=Flag,Description="{ik}">\n')
+                out_b.write(hln + "\n")
+                break
+        out_b.write("\t".join([*sv196_row, "GT:DP:VD:AD:AF:RD:ALD", "0/1:30:12:18,12:0.4:9,9:6,6"]) + "\n")
+    for vp in (inv_vcf_p, bnd_vcf_p):
+        subprocess.run(["bgzip", "-f", vp], check=True)
+        subprocess.run(["tabix", "-f", "-p", "vcf", vp + ".gz"], check=True)
+    cat_p = os.path.join(tmp, "g5_merged_sv_bnd.vcf.gz")
+    cat_r = subprocess.run(["bcftools", "concat", "-a", "-Oz", "-o", cat_p, bnd_vcf_p + ".gz", inv_vcf_p + ".gz"], capture_output=True, text=True, check=True)
+    subprocess.run(["tabix", "-f", "-p", "vcf", cat_p], check=True)
+    nrm_r = subprocess.run(["bcftools", "norm", "--check-ref", "e", "-f", fa_inv, cat_p], capture_output=True, text=True, check=True)
+    if "[W::" in (cat_r.stderr or "") or "[W::" in (nrm_r.stderr or "") or "SV_196" not in nrm_r.stdout:
+        raise AssertionError(f"Gate 5 Switch 49 bcftools concat/norm warning: {cat_r.stderr!r} / {nrm_r.stderr!r}")
+
+    fa_asm, bam_asm, chr_asm, off_asm = compile_shifted_bam("hifi_asm", "hg002_hifi_asm_10020969", "hg002_hifi_asm_10020969")
+    pos_asm = 10020969 - off_asm
+    asm_txt = subprocess.check_output(
+        [vdr, "-G", fa_asm, "-b", bam_asm, "-N", "HG002", "--preset", "hifi", "--methylation", "-R", f"{chr_asm}:{pos_asm - 30}-{pos_asm + 30}", "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_hifi_asm", asm_txt, fa_asm, "simple")
+    asm_c = idx_vcf(asm_txt)[(chr_asm, pos_asm, "C", "A")]
+    asm_kv = dict(x.split("=", 1) for x in asm_c[7].split(";") if "=" in x)
+    if asm_c[6] != "PASS" or float(asm_kv["DMETH"]) > -0.30 or float(asm_kv["ERRP"]) != 0.0:
+        raise AssertionError(f"Gate 5 HiFi cis-CpG ASM / ERRP=0 check failed: {asm_c}")
+
+    fa_st, bam_st_t, chr_st, off_st = compile_shifted_bam("ont_st_t", "hg008_ont_stutter_11349710", "hg008_ont_t_stutter_11349710")
+    _, bam_st_n, _, _ = compile_shifted_bam("ont_st_n", "hg008_ont_stutter_11349710", "hg008_ont_n_stutter_11349710")
+    pos_st = 11349710 - off_st
+    reg_st = f"{chr_st}:{pos_st - 40}-{pos_st + 40}"
+    st_flt = subprocess.check_output(
+        [vdr, "-G", fa_st, "-b", f"{bam_st_t}|{bam_st_n}", "-N", "T|N", "--preset", "ont", "-r", "3", "--vcf-min-vd", "3", "--fisher", "-R", reg_st, "-th", "2"],
+        text=True, timeout=60,
+    )
+    st_ann = subprocess.check_output(
+        [vdr, "-G", fa_st, "-b", f"{bam_st_t}|{bam_st_n}", "-N", "T|N", "--preset", "ont", "--noise-model=annotate", "-r", "3", "--vcf-min-vd", "3", "--fisher", "-R", reg_st, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_ont_stutter_flt", st_flt, fa_st, "somatic")
+    audit_universal("g5_ont_stutter_ann", st_ann, fa_st, "somatic")
+    k_st = (chr_st, pos_st, "T", "TA")
+    if "PolymerNoise" not in idx_vcf(st_flt)[k_st][6].split(";") or idx_vcf(st_ann)[k_st][6] != "PASS":
+        raise AssertionError("Gate 5 ONT PolymerNoise vs --noise-model=annotate check failed")
+
+    return "Gate 5 PASS (fgumi-free Switch 42, 24h FFPE OB, SA:Z <INV>, --methylation ASM, --noise-model PolymerNoise, & Modality 17 RNA-Seq)"
 
 
 max_workers = min(5, max(1, (os.cpu_count() or 2) // 2))

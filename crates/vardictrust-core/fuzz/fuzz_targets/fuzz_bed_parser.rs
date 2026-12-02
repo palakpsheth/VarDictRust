@@ -10,6 +10,7 @@ use vardictrust_core::config::{
     Config, OrientationBiasConfig, VcfThreshold, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
     COMPAT_VARDICTJAVA_1_8_3,
 };
+use vardictrust_core::noise::{parse_noise_model_spec, NoiseModelConfig};
 use vardictrust_core::regions::{
     parse_bed_from_reader, parse_region_flag, resolve_preset_col_gene,
 };
@@ -162,6 +163,12 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
         filter_enabled: true,
     });
     assert!(bad_ob_cfg.validate_vcf_thresholds().is_err());
+    let mut bad_nm_cfg = preset_cfg.clone();
+    bad_nm_cfg.noise_model = Some(NoiseModelConfig {
+        max_errp: if (data[0] & 2) == 0 { -0.01 } else { f64::NAN },
+        annotate_only: false,
+    });
+    assert!(bad_nm_cfg.validate_vcf_thresholds().is_err());
 
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -190,6 +197,16 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
         );
         assert!(parse_orientation_bias_spec("bad_spec").is_err());
         assert_eq!(
+            parse_noise_model_spec("0.005").ok(),
+            Some(Some(NoiseModelConfig::default()))
+        );
+        assert_eq!(
+            parse_noise_model_spec("ANNOTATE").ok(),
+            Some(Some(NoiseModelConfig::annotate()))
+        );
+        assert_eq!(parse_noise_model_spec("off").ok(), Some(None));
+        assert!(parse_noise_model_spec("bad_spec").is_err());
+        assert_eq!(
             parse_compat_target("vardictjava").ok(),
             Some(COMPAT_VARDICTJAVA_1_8_3.target)
         );
@@ -201,6 +218,7 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
         let _ = parse_compat_target(first_line);
         let _ = parse_workflow_preset(first_line);
         let _ = parse_orientation_bias_spec(first_line);
+        let _ = parse_noise_model_spec(first_line);
         let _ = java_integer_decode(first_line);
         let _ = parse_java_number_f64(first_line);
         let _ = parse_java_number_i32(first_line);

@@ -472,8 +472,7 @@ fn simple_post_process_core<'a>(
         let mut buckets: BTreeMap<crate::SingleAlleleBucketKey, (i32, Variant)> = BTreeMap::new();
         for (orig_pos, v) in vrefs {
             let v_af = crate::types::round_half_even_compat(v.frequency, 4, exact_tie);
-            let bkey =
-                crate::single_allele_bucket_key(v.start_pos, v.end_pos, &v.var_allele, multi_sv);
+            let bkey = crate::single_allele_bucket_key_for_variant(&v, multi_sv);
             match buckets.entry(bkey) {
                 std::collections::btree_map::Entry::Vacant(e) => {
                     e.insert((orig_pos, v));
@@ -884,6 +883,17 @@ mod tests {
                 pstd_sd,
                 qstd_sd,
                 duplex_cnt,
+                alt_hp1,
+                alt_hp2,
+                ref_hp1,
+                ref_hp2,
+                hps,
+                dom_ps,
+                alt_meth_sum,
+                alt_meth_cnt,
+                ref_meth_sum,
+                ref_meth_cnt,
+                is_hotspot,
             } = a;
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
@@ -931,6 +941,17 @@ mod tests {
             assert_eq!(pstd_sd.to_bits(), b.pstd_sd.to_bits());
             assert_eq!(qstd_sd.to_bits(), b.qstd_sd.to_bits());
             assert_eq!(duplex_cnt, &b.duplex_cnt);
+            assert_eq!(alt_hp1, &b.alt_hp1);
+            assert_eq!(alt_hp2, &b.alt_hp2);
+            assert_eq!(ref_hp1, &b.ref_hp1);
+            assert_eq!(ref_hp2, &b.ref_hp2);
+            assert_eq!(hps, &b.hps);
+            assert_eq!(dom_ps.to_bits(), b.dom_ps.to_bits());
+            assert_eq!(alt_meth_sum, &b.alt_meth_sum);
+            assert_eq!(alt_meth_cnt, &b.alt_meth_cnt);
+            assert_eq!(ref_meth_sum, &b.ref_meth_sum);
+            assert_eq!(ref_meth_cnt, &b.ref_meth_cnt);
+            assert_eq!(is_hotspot, &b.is_hotspot);
         }
 
         let mut parity_map = crate::javamap::JavaHashMap::new();

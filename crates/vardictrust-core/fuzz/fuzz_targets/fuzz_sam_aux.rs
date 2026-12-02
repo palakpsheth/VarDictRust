@@ -1,7 +1,11 @@
 #![no_main]
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor};
+use std::path::Path;
+use std::sync::OnceLock;
 
+use flate2::read::GzDecoder;
 use libfuzzer_sys::fuzz_target;
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use vardictrust_core::bam::{RecordPreprocessor, SamRecord};
@@ -13,6 +17,57 @@ use vardictrust_core::types::Pos1;
 
 /// Maximum accepted libFuzzer input payload (`8 KiB`) to bound per-iteration runtime.
 const MAX_FUZZ_INPUT_BYTES: usize = 8192;
+
+/// Cached verbatim GRCh38 CpG-island & HiFi ASM reference bytes + real `srr13224675_pten` QUAL
+/// loaded once from `fixtures/v120/v120_real_loci.tsv.gz` (`AGENTS.md §0c`).
+static CACHED_REAL_CPG_REF: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+
+fn cached_real_cpg_ref() -> &'static [u8] {
+    &CACHED_REAL_CPG_REF
+        .get_or_init(|| {
+            let gz_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../fixtures/v120/v120_real_loci.tsv.gz");
+            let mut out = Vec::with_capacity(20_480);
+            let mut qual_out = Vec::with_capacity(128);
+            if let Ok(file) = File::open(gz_path) {
+                let reader = BufReader::new(GzDecoder::new(file));
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(rest) = line.strip_prefix("REF\thg008_ont_meth_dmr\t") {
+                        if let Some(seq_col) = rest.split('\t').nth(3) {
+                            out.extend_from_slice(seq_col.as_bytes());
+                        }
+                    } else if let Some(rest) = line.strip_prefix("REF\thg002_hifi_asm_10020969\t") {
+                        if let Some(seq_col) = rest.split('\t').nth(3) {
+                            out.extend_from_slice(seq_col.as_bytes());
+                        }
+                    } else if qual_out.len() < 30 {
+                        if let Some(rest) = line.strip_prefix("SAM\tsrr13224675_pten\t") {
+                            if let Some(q_col) = rest.split('\t').nth(10) {
+                                qual_out.extend_from_slice(q_col.as_bytes());
+                            }
+                        }
+                    }
+                    if out.len() >= 4_096 && qual_out.len() >= 30 {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                out.len() >= 2_048 && qual_out.len() >= 30,
+                "fixtures/v120/v120_real_loci.tsv.gz missing hg008_ont_meth_dmr / srr13224675_pten"
+            );
+            (out, qual_out)
+        })
+        .0
+}
+
+fn cached_real_qual30() -> &'static [u8] {
+    let _ = cached_real_cpg_ref();
+    &CACHED_REAL_CPG_REF
+        .get()
+        .map(|(_, q)| &q[..30])
+        .unwrap_or(&[])
+}
 
 fn decode_compat(mode: u8, mask64: u64) -> CompatProfile {
     match mode % 6 {
@@ -48,8 +103,8 @@ fn exercise_dup_key_switches(config: &Config, seed_byte: u8) {
             (10, CigarKind::SequenceMismatch),
             (hp_len_r, CigarKind::HardClip),
         ],
-        sequence: vec![b'A'; 30],
-        quality_scores: vec![b'I'; 30],
+        sequence: cached_real_cpg_ref()[..30].to_vec(),
+        quality_scores: cached_real_qual30().to_vec(),
         mate_reference_name: Some("chr1".to_string()),
         mate_alignment_start: Some(Pos1(aln_start)),
         ..SamRecord::default()
@@ -136,6 +191,7 @@ fuzz_target!(|data: &[u8]| {
     let mut config = Config::default();
     config.compat = decode_compat(ctrl >> 4, mask64);
     config.dedup = (ctrl & 1) != 0;
+    config.methylation = (ctrl & 8) != 0;
     if (ctrl & 2) != 0 {
         config.flag_filter = 0;
         config.samfilter_raw = "0".to_string();
@@ -166,13 +222,62 @@ fuzz_target!(|data: &[u8]| {
 
     let mut preprocessor = RecordPreprocessor::new();
     let mut sam_rec = SamRecord::new();
+    let mut sa_seen = vardictrust_core::sv::SaVoteFilterSet::default();
+    let mut sa_cands = Vec::new();
+    let mut cpg_idx = vardictrust_core::methylation::ReadCisCpGIndex::empty();
+    let meth_ref = if config.methylation {
+        let real_cpg = cached_real_cpg_ref();
+        let off = usize::from(sam_payload.first().copied().unwrap_or(0))
+            .saturating_mul(7)
+            .min(real_cpg.len().saturating_sub(2_048));
+        let mut r = vardictrust_core::reference::Reference::new();
+        r.loaded_regions
+            .push(vardictrust_core::reference::LoadedRegion {
+                chr: "chr1".to_string(),
+                sequence_start: 1,
+                sequence_end: 2_048,
+            });
+        r.region_sequences.push(real_cpg[off..off + 2_048].to_vec());
+        Some(r)
+    } else {
+        None
+    };
 
     for result in reader.records().take(16) {
         if let Ok(record) = result {
-            if sam_rec.fill_from_alignment_record(&record, &header).is_ok() {
-                let _ = preprocessor.preprocess_record(&sam_rec, &config);
+            if sam_rec
+                .fill_from_alignment_record_with_methylation(&record, &header, config.methylation)
+                .is_ok()
+            {
+                assert!(sam_rec.sa.as_ref().is_none_or(|s| s.len() <= 65_536));
+                assert!(sam_rec.hp.is_none_or(|hp| hp == 1 || hp == 2));
+                assert!(sam_rec.ps.is_none_or(|ps| ps > 0));
+                if !config.methylation {
+                    assert!(sam_rec.mm.is_none() && sam_rec.ml.is_none());
+                } else if let Some(ref r) = meth_ref {
+                    cpg_idx.populate_from_record(&sam_rec, r, "chr1", 1, 2_048);
+                    let pos_probe = sam_rec.alignment_start.map_or(100i32, |p| {
+                        i32::try_from(p.0).unwrap_or(100).clamp(1, 2_048)
+                    });
+                    let (msum, mcnt) = cpg_idx.query_cis_window(pos_probe, &sam_rec, r, "chr1");
+                    assert!(msum <= mcnt.saturating_mul(255));
+                }
+                if preprocessor.preprocess_record(&sam_rec, &config)
+                    && config.is_long_read_preset()
+                {
+                    vardictrust_core::sv::collect_sa_split_candidates(
+                        &sam_rec,
+                        "chr1",
+                        vardictrust_core::variations::ReadOrientation::Unpaired,
+                        sam_rec.nm.unwrap_or(0).max(0),
+                        &mut sa_seen,
+                        &mut sa_cands,
+                        &config,
+                    );
+                }
             }
         }
     }
+    assert!(sa_seen.len() <= 4_096);
     assert!(preprocessor.duplicate_reads <= preprocessor.total_reads);
 });
