@@ -32,15 +32,23 @@
 #    - FFX_IL_T_24h_1.bwa.dedup.bam & FFX_IL_N_24h_2.bwa.dedup.bam streamed
 #      across SEQC2 slices.bed with pinned .bwa.dedup.bai SHA-256 digests, plus
 #      PRJNA730887 SRR15202213 24h FFPE Illumina oncopanel SampleB slice.
-# 3. Modality 15 — NIST GIAB HG002 PacBio HiFi Revio 48x (v120/hifi/):
-#    - HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam streamed on
-#      chr20:10000000-11500000 (1.5 Mbp) against GRCh38_GIABv3.fa + v4.2.1 truth.
-# 4. Modality 16 — NIST GIAB Oxford Nanopore R10.4.1 Dorado & ONT-UL (v120/ont/):
+# 3. Modality 15 — Multi-Individual NIST GIAB PacBio HiFi Revio (v120/hifi/, N=4 individuals):
+#    - HG002 PacBio HiFi Revio 48x (chr20:10000000-11500000 against v4.2.1 truth)
+#      plus HG002 CMRG v1.00 window (chr20:45898000-45913000 + CMRG truth VCF/BED).
+#    - HG003 PacBio HiFi Revio 46x (chr20:10000000-10500000 + GIAB v4.2.1 truth VCF/BED).
+#    - Paired HG008-T 116x | HG008-N-P 35x PacBio HiFi Revio (chr20:10000000-11500000
+#      somatic smvar/0-SV specificity window + 4 positive GIAB V0.6 somatic SV windows).
+#    - Paired with NA12878 (HG001) HiFi in scratch/g4/multimodal/platinum_s2{a,b,c}.bam.
+# 4. Modality 16 — Multi-Individual NIST GIAB ONT R10.4.1 Dorado & ONT-UL (v120/ont/, N=3 individuals):
 #    - HG008-T 63x UCSC ONT R10.4.1 Dorado + matched HG008-N-P 41x Northeastern
 #      ONT R10.4.1 Dorado streamed on chr20:10000000-11500000 (1.5 Mbp, covering
-#      NIST v0.4 somatic SNV+INDEL truth calls), plus HG002 UCSC PromethION
-#      ONT-UL (HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam) with >50 kbp reads
-#      overhanging 50 kbp tile boundaries.
+#      NIST v0.4 somatic SNV+INDEL truth calls & 0-SV specificity), plus 4 positive
+#      NIST GIAB V0.6 somatic SV windows (chr20:21975000-22030000, 38425000-38435000,
+#      40905000-40910000, 51790000-51805000 + V0.6 SV truth VCF/BED).
+#    - HG002 UCSC PromethION ONT-UL (HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam,
+#      chr20:10000000-11500000) with >50 kbp reads overhanging 50 kbp tile boundaries.
+#    - HG003 UCSC PromethION ONT-UL (HG003_GRCh38_ONT-UL_UCSC_20200508.bam,
+#      chr20:10000000-10500000 against GIAB v4.2.1 HG003 truth).
 # 5. Modality 17 — NIST GIAB HG002 STAR Spliced mRNA-Seq (v120/rnaseq/):
 #    - GM24385 (LCL) & GM26105 (iPSC) Google/Illumina STAR GRCh38 mRNA-Seq
 #      (hg002_gm24385.mrna.grch38.bam & hg002_gm26105.mrna.grch38.bam) streamed
@@ -127,7 +135,7 @@ GRCH38_REF="$G4_DIR/ref/d1vd1/GRCh38.d1.vd1.fa"
 GRCH38_DICT="${GRCH38_REF%.fa}.dict"
 GIAB_REF="$G4_DIR/ref/giabv3/GRCh38_GIABv3.fa"
 
-V120_SCHEMA_VERSION="v1.2.0-5modalities-fgumi-rnaseq-r1"
+V120_SCHEMA_VERSION="v1.2.0-5modalities-fgumi-rnaseq-longread-r2"
 DONE_STAMP="$OUT_DIR/.done"
 MANIFEST_FILE="$OUT_DIR/.v120_manifest.sha256"
 T0_MS="$(now_ms)"
@@ -206,16 +214,50 @@ required_nonempty = [
     "hifi/HG002.hifi.chr20_10_11p5M.bam.bai",
     "hifi/hg002_longread_chr20.bed",
     "hifi/eval.bed",
+    "hifi/HG002.hifi.cmrg_chr20_45p898_45p913M.bam",
+    "hifi/HG002.hifi.cmrg_chr20_45p898_45p913M.bam.bai",
+    "hifi/hg002_cmrg_chr20.bed",
+    "hifi/hg002_cmrg_eval.bed",
+    "hifi/hg002_cmrg_truth.vcf.gz",
+    "hifi/hg002_cmrg_truth.vcf.gz.tbi",
+    "hifi/HG003.hifi.chr20_10_10p5M.bam",
+    "hifi/HG003.hifi.chr20_10_10p5M.bam.bai",
+    "hifi/hg003_hifi_chr20.bed",
+    "hifi/hg003_eval.bed",
+    "hifi/hg003_truth.vcf.gz",
+    "hifi/hg003_truth.vcf.gz.tbi",
+    "hifi/HG008-T.hifi.chr20_10_11p5M.bam",
+    "hifi/HG008-T.hifi.chr20_10_11p5M.bam.bai",
+    "hifi/HG008-N.hifi.chr20_10_11p5M.bam",
+    "hifi/HG008-N.hifi.chr20_10_11p5M.bam.bai",
+    "hifi/HG008-T.hifi.v06_sv_chr20.bam",
+    "hifi/HG008-T.hifi.v06_sv_chr20.bam.bai",
+    "hifi/HG008-N.hifi.v06_sv_chr20.bam",
+    "hifi/HG008-N.hifi.v06_sv_chr20.bam.bai",
+    "hifi/hg008_hifi_chr20.bed",
+    "hifi/hg008_v04_eval.bed",
     "ont/HG008-T.ont.chr20_10_11p5M.bam",
     "ont/HG008-T.ont.chr20_10_11p5M.bam.bai",
     "ont/HG008-N.ont.chr20_10_11p5M.bam",
     "ont/HG008-N.ont.chr20_10_11p5M.bam.bai",
     "ont/HG002.ont_ul.chr20_10_11p5M.bam",
     "ont/HG002.ont_ul.chr20_10_11p5M.bam.bai",
+    "ont/HG003.ont_ul.chr20_10_10p5M.bam",
+    "ont/HG003.ont_ul.chr20_10_10p5M.bam.bai",
+    "ont/HG008-T.ont.v06_sv_chr20.bam",
+    "ont/HG008-T.ont.v06_sv_chr20.bam.bai",
+    "ont/HG008-N.ont.v06_sv_chr20.bam",
+    "ont/HG008-N.ont.v06_sv_chr20.bam.bai",
     "ont/hg008_ont_chr20.bed",
     "ont/hg008_v04_eval.bed",
     "ont/hg002_ont_ul_chr20.bed",
     "ont/hg002_eval.bed",
+    "ont/hg003_ont_ul_chr20.bed",
+    "ont/hg003_eval.bed",
+    "ont/hg008_v06_sv_chr20.bed",
+    "ont/hg008_v06_sv_eval.bed",
+    "ont/hg008_v06_sv_truth.vcf.gz",
+    "ont/hg008_v06_sv_truth.vcf.gz.tbi",
     "rnaseq/GM24385.star.chr20_slice.bam",
     "rnaseq/GM24385.star.chr20_slice.bam.bai",
     "rnaseq/GM26105.star.chr20_slice.bam",
@@ -1076,14 +1118,16 @@ print(f"    SEQC2 24h FFPE verified: {ffpe_artifacts} C>T/G>A orientation-biased
 PY
 
 # -----------------------------------------------------------------------------
-# Modality 15: NIST GIAB HG002 PacBio HiFi Revio 48x (v120/hifi/)
+# Modality 15: Multi-Individual NIST GIAB PacBio HiFi Revio (v120/hifi/, N=4)
 # -----------------------------------------------------------------------------
-echo "[3/6] Staging Modality 15 — NIST GIAB HG002 PacBio HiFi Revio 48x (chr20:10000000-11500000)..."
+echo "[3/6] Staging Modality 15 — Multi-Individual NIST GIAB PacBio HiFi Revio (HG002 + CMRG, HG003, HG008-T|N)..."
 
 HIFI_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031"
 HIFI_BAM_NAME="HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam"
 HIFI_BAI_SHA="cbf3d4260a6d7acd7b9bcbfb2fa056a1fe7b367254ebdf17cf2f8cf5f422b63b"
 LR_REGION="chr20:10000000-11500000"
+LR_HG003_REGION="chr20:10000000-10500000"
+CMRG_REGION="chr20:45898000-45913000"
 
 stream_verified_bam_slice --threads 4 \
     "HG002_PacBio_HiFi_Revio_chr20_10_11p5M" \
@@ -1112,38 +1156,229 @@ awk '$1 == "chr20" && $3 > 10000000 && $2 < 11500000 {
     if (s < e) printf "%s\t%d\t%d\n", $1, s, e;
 }' "$HG002_BENCH_BED" > "$HIFI_DIR/eval.bed"
 
-python3 - "$HIFI_DIR/HG002.hifi.chr20_10_11p5M.bam" "$HIFI_DIR/eval.bed" <<'PY'
-import statistics, subprocess, sys
+# HG002 CMRG v1.00 challenging medically relevant genes window (chr20:45,898,000-45,913,000)
+stream_verified_bam_slice --threads 4 \
+    "HG002_PacBio_HiFi_Revio_CMRG_chr20" \
+    "$HIFI_BASE/$HIFI_BAM_NAME" \
+    "$HIFI_BASE/${HIFI_BAM_NAME}.bai" \
+    "$HIFI_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HIFI_BAM_NAME}.bai" \
+    "$CMRG_REGION" \
+    "$HIFI_DIR/HG002.hifi.cmrg_chr20_45p898_45p913M.bam"
 
-bam_path, eval_bed = sys.argv[1:3]
-hdr = subprocess.check_output(["samtools", "view", "-H", bam_path], text=True)
-chr20_ok = any(ln.startswith("@SQ\t") and "SN:chr20" in ln and "LN:64444167" in ln for ln in hdr.splitlines())
-if not chr20_ok:
-    raise RuntimeError("HG002 HiFi @SQ chr20 LN:64444167 check failed")
+printf 'chr20\t45898000\t45913000\tHG002_CMRG_CHR20_45P898_45P913M\n' > "$HIFI_DIR/hg002_cmrg_chr20.bed"
 
-lens = []
-proc = subprocess.Popen(["samtools", "view", "-F", "2308", bam_path], stdout=subprocess.PIPE, text=True)
-assert proc.stdout is not None
-for idx, ln in enumerate(proc.stdout):
-    f = ln.split("\t")
-    if f[9] != "*":
-        lens.append(len(f[9]))
-    if idx >= 1999:
-        break
-proc.stdout.close()
-proc.wait()
+CMRG_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/CMRG_v1.00/GRCh38/SmallVariant"
+CMRG_BED_SHA="dc77803bb474802fd3213d2f3649076dc14675d3b3c0ae3284036be09d2813f7"
+CMRG_VCF_SHA="80f18efa283d953cfc615d30dd01b1ff80debcc46f52042b942da783acd48da2"
+CMRG_TBI_SHA="d3ddfd35884bf9d8dcde4fdba0ae10edbb539b87207df5d4e5db2f7aec925231"
 
-med_len = statistics.median(lens) if lens else 0
+CMRG_BED="$G4_DIR/wave4/hg002_cmrg_mosaic/HG002_GRCh38_CMRG_smallvar_v1.00.bed"
+if [ ! -f "$CMRG_BED" ] || [ "$(portable_sha256 "$CMRG_BED")" != "$CMRG_BED_SHA" ]; then
+    stage_verified_sha256 "$CMRG_BASE/HG002_GRCh38_CMRG_smallvar_v1.00.bed" "$CMRG_BED_SHA" \
+        "$RAW_DIR/HG002_GRCh38_CMRG_smallvar_v1.00.bed"
+    CMRG_BED="$RAW_DIR/HG002_GRCh38_CMRG_smallvar_v1.00.bed"
+fi
+CMRG_VCF="$G4_DIR/wave4/hg002_cmrg_mosaic/HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz"
+if [ ! -f "$CMRG_VCF" ] || [ "$(portable_sha256 "$CMRG_VCF")" != "$CMRG_VCF_SHA" ] \
+   || [ ! -f "${CMRG_VCF}.tbi" ] || [ "$(portable_sha256 "${CMRG_VCF}.tbi")" != "$CMRG_TBI_SHA" ]; then
+    stage_verified_sha256 "$CMRG_BASE/HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz" "$CMRG_VCF_SHA" \
+        "$RAW_DIR/HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz"
+    stage_verified_sha256 "$CMRG_BASE/HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz.tbi" "$CMRG_TBI_SHA" \
+        "$RAW_DIR/HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz.tbi"
+    CMRG_VCF="$RAW_DIR/HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz"
+fi
+
+awk '$1 == "chr20" && $3 > 45898000 && $2 < 45913000 {
+    s = ($2 < 45898000 ? 45898000 : $2);
+    e = ($3 > 45913000 ? 45913000 : $3);
+    if (s < e) printf "%s\t%d\t%d\n", $1, s, e;
+}' "$CMRG_BED" > "$HIFI_DIR/hg002_cmrg_eval.bed"
+
+if [ "${FORCE_RESTAGE:-0}" = "1" ] || [ ! -s "$HIFI_DIR/hg002_cmrg_truth.vcf.gz" ] || [ ! -s "$HIFI_DIR/hg002_cmrg_truth.vcf.gz.tbi" ]; then
+    bcftools view -Oz -o "$HIFI_DIR/hg002_cmrg_truth.vcf.gz.tmp" "$CMRG_VCF" "$CMRG_REGION"
+    mv -f "$HIFI_DIR/hg002_cmrg_truth.vcf.gz.tmp" "$HIFI_DIR/hg002_cmrg_truth.vcf.gz"
+    bcftools index -f -t "$HIFI_DIR/hg002_cmrg_truth.vcf.gz"
+fi
+
+# HG003 PacBio HiFi Revio 46x (chr20:10,000,000-10,500,000 + GIAB v4.2.1 truth VCF/BED)
+HG003_HIFI_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG003_NA24149_father/PacBio_HiFi-Revio_20231031"
+HG003_HIFI_BAM_NAME="HG003_PacBio-HiFi-Revio_20231031_46x_GRCh38-GIABv3.bam"
+HG003_HIFI_BAI_SHA="d342aaeedc681e926309ef7ecadc88ab6e8b33e0f71f79ba93b1608d66384349"
+
+stream_verified_bam_slice --threads 4 \
+    "HG003_PacBio_HiFi_Revio_chr20_10_10p5M" \
+    "$HG003_HIFI_BASE/$HG003_HIFI_BAM_NAME" \
+    "$HG003_HIFI_BASE/${HG003_HIFI_BAM_NAME}.bai" \
+    "$HG003_HIFI_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HG003_HIFI_BAM_NAME}.bai" \
+    "$LR_HG003_REGION" \
+    "$HIFI_DIR/HG003.hifi.chr20_10_10p5M.bam"
+
+printf 'chr20\t10000000\t10500000\tHG003_CHR20_10_10P5M\n' > "$HIFI_DIR/hg003_hifi_chr20.bed"
+
+HG003_TRUTH_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG003_NA24149_father/NISTv4.2.1/GRCh38"
+HG003_BENCH_BED_SHA="652afd3046705af3200f9c87c255fef11bb212dd76c75a19999c9b2df8a3180c"
+HG003_TRUTH_TBI_SHA="989305947e5af2e81ca8ad1087262a12cc87499b36163c49a7878dc9e18fcaa5"
+HG003_BENCH_BED="$RAW_DIR/HG003_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+HG003_TRUTH_TBI="$RAW_DIR/HG003_GRCh38_1_22_v4.2.1_benchmark.vcf.gz.tbi"
+
+stage_verified_sha256 \
+    "$HG003_TRUTH_BASE/HG003_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed" \
+    "$HG003_BENCH_BED_SHA" "$HG003_BENCH_BED"
+stage_verified_sha256 \
+    "$HG003_TRUTH_BASE/HG003_GRCh38_1_22_v4.2.1_benchmark.vcf.gz.tbi" \
+    "$HG003_TRUTH_TBI_SHA" "$HG003_TRUTH_TBI"
+
+awk '$1 == "chr20" && $3 > 10000000 && $2 < 10500000 {
+    s = ($2 < 10000000 ? 10000000 : $2);
+    e = ($3 > 10500000 ? 10500000 : $3);
+    if (s < e) printf "%s\t%d\t%d\n", $1, s, e;
+}' "$HG003_BENCH_BED" > "$HIFI_DIR/hg003_eval.bed"
+
+if [ "${FORCE_RESTAGE:-0}" = "1" ] || [ ! -s "$HIFI_DIR/hg003_truth.vcf.gz" ] || [ ! -s "$HIFI_DIR/hg003_truth.vcf.gz.tbi" ]; then
+    _vcf_ok=0
+    for _att in 1 2 3; do
+        rm -f "$HIFI_DIR/hg003_truth.vcf.gz.tmp"
+        if bcftools view -Oz -o "$HIFI_DIR/hg003_truth.vcf.gz.tmp" \
+            "${HG003_TRUTH_BASE}/HG003_GRCh38_1_22_v4.2.1_benchmark.vcf.gz##idx##${HG003_TRUTH_TBI}" \
+            "$LR_HG003_REGION"; then
+            mv -f "$HIFI_DIR/hg003_truth.vcf.gz.tmp" "$HIFI_DIR/hg003_truth.vcf.gz"
+            bcftools index -f -t "$HIFI_DIR/hg003_truth.vcf.gz"
+            _vcf_ok=1
+            break
+        fi
+        sleep $(( _att * 2 ))
+    done
+    if [ "$_vcf_ok" -ne 1 ]; then
+        echo "ERROR: failed to stream HG003 v4.2.1 truth VCF slice ($LR_HG003_REGION)" >&2
+        exit 1
+    fi
+    unset _vcf_ok _att
+fi
+
+# Shared 4-window NIST GIAB HG008 V0.6 positive somatic SV BED (used by both HiFi & ONT paired slices)
+cat > "$ONT_DIR/hg008_v06_sv_chr20.bed" <<'EOF'
+chr20	21975000	22030000	HG008_V06_SV_DEL44K
+chr20	38425000	38435000	HG008_V06_SV_INVDUP
+chr20	40905000	40910000	HG008_V06_SV_DEL94
+chr20	51790000	51805000	HG008_V06_SV_DEL1368
+EOF
+
+# Paired HG008-T (116x) | HG008-N-P (35x) PacBio HiFi Revio (1.5 Mbp v0.4/0-SV + 4 V0.6 somatic SV windows)
+HG008_HIFI_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/PacBio_Revio_20240125"
+HG008_T_HIFI_NAME="HG008-T_PacBio-HiFi-Revio_20240125_116x_GRCh38-GIABv3.bam"
+HG008_T_HIFI_BAI_SHA="5a9ba30e8bb05379bfd99d97a2212fc7648cd428fb7b8a6fd45c56242266f23a"
+HG008_N_HIFI_NAME="HG008-N-P_PacBio-HiFi-Revio_20240125_35x_GRCh38-GIABv3.bam"
+HG008_N_HIFI_BAI_SHA="60c82e1a6df9cf3ed359f43fa5dc19f29ba01dd5aa3798c0e48572d4f75673aa"
+
+stream_verified_bam_slice --threads 4 \
+    "HG008-T_PacBio_HiFi_Revio_chr20_10_11p5M" \
+    "$HG008_HIFI_BASE/$HG008_T_HIFI_NAME" \
+    "$HG008_HIFI_BASE/${HG008_T_HIFI_NAME}.bai" \
+    "$HG008_T_HIFI_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HG008_T_HIFI_NAME}.bai" \
+    "$LR_REGION" \
+    "$HIFI_DIR/HG008-T.hifi.chr20_10_11p5M.bam"
+
+stream_verified_bam_slice --threads 4 \
+    "HG008-N_PacBio_HiFi_Revio_chr20_10_11p5M" \
+    "$HG008_HIFI_BASE/$HG008_N_HIFI_NAME" \
+    "$HG008_HIFI_BASE/${HG008_N_HIFI_NAME}.bai" \
+    "$HG008_N_HIFI_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HG008_N_HIFI_NAME}.bai" \
+    "$LR_REGION" \
+    "$HIFI_DIR/HG008-N.hifi.chr20_10_11p5M.bam"
+
+stream_verified_bam_slice --bed "$ONT_DIR/hg008_v06_sv_chr20.bed" --threads 4 \
+    "HG008-T_PacBio_HiFi_Revio_v06_sv_chr20" \
+    "$HG008_HIFI_BASE/$HG008_T_HIFI_NAME" \
+    "$HG008_HIFI_BASE/${HG008_T_HIFI_NAME}.bai" \
+    "$HG008_T_HIFI_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HG008_T_HIFI_NAME}.bai" \
+    "" \
+    "$HIFI_DIR/HG008-T.hifi.v06_sv_chr20.bam"
+
+stream_verified_bam_slice --bed "$ONT_DIR/hg008_v06_sv_chr20.bed" --threads 4 \
+    "HG008-N_PacBio_HiFi_Revio_v06_sv_chr20" \
+    "$HG008_HIFI_BASE/$HG008_N_HIFI_NAME" \
+    "$HG008_HIFI_BASE/${HG008_N_HIFI_NAME}.bai" \
+    "$HG008_N_HIFI_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HG008_N_HIFI_NAME}.bai" \
+    "" \
+    "$HIFI_DIR/HG008-N.hifi.v06_sv_chr20.bam"
+
+printf 'chr20\t10000000\t11500000\tHG008_HIFI_CHR20_10_11P5M\n' > "$HIFI_DIR/hg008_hifi_chr20.bed"
+
+python3 - \
+    "$HIFI_DIR/HG002.hifi.chr20_10_11p5M.bam" \
+    "$HIFI_DIR/eval.bed" \
+    "$HIFI_DIR/HG002.hifi.cmrg_chr20_45p898_45p913M.bam" \
+    "$HIFI_DIR/hg002_cmrg_truth.vcf.gz" \
+    "$HIFI_DIR/HG003.hifi.chr20_10_10p5M.bam" \
+    "$HIFI_DIR/hg003_eval.bed" \
+    "$HIFI_DIR/hg003_truth.vcf.gz" \
+    "$HIFI_DIR/HG008-T.hifi.chr20_10_11p5M.bam" \
+    "$HIFI_DIR/HG008-N.hifi.chr20_10_11p5M.bam" \
+    "$HIFI_DIR/HG008-T.hifi.v06_sv_chr20.bam" \
+    "$HIFI_DIR/HG008-N.hifi.v06_sv_chr20.bam" <<'PY'
+import gzip, statistics, subprocess, sys
+
+(
+    hg002_bam, eval_bed, cmrg_bam, cmrg_vcf,
+    hg003_bam, hg003_eval, hg003_vcf,
+    hg008_t_bam, hg008_n_bam, hg008_t_sv, hg008_n_sv,
+) = sys.argv[1:12]
+
+def check_hifi_bam(bam_p, min_reads, min_med):
+    hdr = subprocess.check_output(["samtools", "view", "-H", bam_p], text=True)
+    if not any(ln.startswith("@SQ\t") and "SN:chr20" in ln and "LN:64444167" in ln for ln in hdr.splitlines()):
+        raise RuntimeError(f"@SQ chr20 LN:64444167 check failed on {bam_p}")
+    lens = []
+    proc = subprocess.Popen(["samtools", "view", "-F", "2308", bam_p], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout is not None
+    for idx, ln in enumerate(proc.stdout):
+        f = ln.split("\t")
+        if f[9] != "*":
+            lens.append(len(f[9]))
+        if idx >= 1999:
+            break
+    proc.stdout.close()
+    proc.wait()
+    med_len = int(statistics.median(lens)) if lens else 0
+    if len(lens) < min_reads or med_len < min_med:
+        raise RuntimeError(f"HiFi validation failed on {bam_p}: sampled={len(lens)}, median_len={med_len}")
+    return len(lens), med_len
+
+_, med_002 = check_hifi_bam(hg002_bam, 500, 12000)
+n_cmrg_r, med_cmrg = check_hifi_bam(cmrg_bam, 20, 10000)
+n_003_r, med_003 = check_hifi_bam(hg003_bam, 500, 12000)
+n_008t_r, med_008t = check_hifi_bam(hg008_t_bam, 1000, 10000)
+n_008n_r, med_008n = check_hifi_bam(hg008_n_bam, 500, 10000)
+n_008tsv_r, _ = check_hifi_bam(hg008_t_sv, 200, 10000)
+n_008nsv_r, _ = check_hifi_bam(hg008_n_sv, 50, 10000)
+
 n_eval = sum(1 for ln in open(eval_bed, "r", encoding="utf-8") if ln.strip())
-if len(lens) < 500 or med_len < 12000 or n_eval < 100:
-    raise RuntimeError(f"HG002 HiFi validation failed: sampled={len(lens)}, median_len={med_len}, eval_intervals={n_eval}")
-print(f"    HG002 PacBio HiFi Revio verified: median_read_len={int(med_len)} bp, eval.bed={n_eval} intervals")
+n_003_eval = sum(1 for ln in open(hg003_eval, "r", encoding="utf-8") if ln.strip())
+n_cmrg_vars = sum(1 for ln in gzip.open(cmrg_vcf, "rt", encoding="utf-8") if ln and not ln.startswith("#"))
+n_003_vars = sum(1 for ln in gzip.open(hg003_vcf, "rt", encoding="utf-8") if ln and not ln.startswith("#"))
+if n_eval < 100 or n_cmrg_vars < 15 or n_003_eval < 50 or n_003_vars < 1000:
+    raise RuntimeError(
+        f"Modality 15 truth validation failed: hg002_eval={n_eval}, cmrg_vars={n_cmrg_vars}, "
+        f"hg003_eval={n_003_eval}, hg003_vars={n_003_vars}"
+    )
+print(
+    f"    Modality 15 HiFi verified: HG002 med={med_002}bp (eval={n_eval}), "
+    f"HG002-CMRG={n_cmrg_r}r/{med_cmrg}bp ({n_cmrg_vars} truth vars), "
+    f"HG003 med={med_003}bp ({n_003_vars} truth vars), "
+    f"HG008-T|N med={med_008t}/{med_008n}bp (V0.6 SV={n_008tsv_r}/{n_008nsv_r} sampled)"
+)
 PY
 
 # -----------------------------------------------------------------------------
-# Modality 16: NIST GIAB Oxford Nanopore R10.4.1 Dorado & ONT-UL (v120/ont/)
+# Modality 16: Multi-Individual NIST GIAB ONT R10.4.1 Dorado & ONT-UL (v120/ont/, N=3)
 # -----------------------------------------------------------------------------
-echo "[4/6] Staging Modality 16 — NIST GIAB HG008 ONT R10.4.1 Dorado + HG002 ONT-UL (chr20:10000000-11500000)..."
+echo "[4/6] Staging Modality 16 — Multi-Individual NIST GIAB ONT (HG008-T|N 1.5M + V0.6 Somatic SV Windows, HG002 & HG003 ONT-UL)..."
 
 HG008_T_ONT_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/UCSC_ONT_20231003"
 HG008_T_ONT_NAME="HG008-T_GRCh38_GIABv3_ONT-R10.4.1-doradov0.3.4-5mCG-5hmC_63x_UCSC_20230905.bam"
@@ -1156,6 +1391,10 @@ HG008_N_ONT_BAI_SHA="9d85e3f67569cc0799517d9b890e2fcf31c78dff3f1d4f4c5c27a3ee4aa
 HG002_UL_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/UCSC_Ultralong_OxfordNanopore_Promethion"
 HG002_UL_NAME="HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam"
 HG002_UL_BAI_SHA="bcc723a6f8467005a75591a22fd148e036311b4d48990ecfe38cd5e37d214368"
+
+HG003_UL_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG003_NA24149_father/UCSC_Ultralong_OxfordNanopore_Promethion"
+HG003_UL_NAME="HG003_GRCh38_ONT-UL_UCSC_20200508.bam"
+HG003_UL_BAI_SHA="00c483d222d995ec9ba251a68e025a3002f734094b942e44ffceb0ec937f8b67"
 
 stream_verified_bam_slice --threads 4 \
     "HG008-T_ONT_R1041_chr20_10_11p5M" \
@@ -1184,9 +1423,38 @@ stream_verified_bam_slice --threads 4 \
     "$LR_REGION" \
     "$ONT_DIR/HG002.ont_ul.chr20_10_11p5M.bam"
 
+stream_verified_bam_slice --threads 4 \
+    "HG003_ONT_UL_chr20_10_10p5M" \
+    "$HG003_UL_BASE/$HG003_UL_NAME" \
+    "$HG003_UL_BASE/${HG003_UL_NAME}.bai" \
+    "$HG003_UL_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HG003_UL_NAME}.bai" \
+    "$LR_HG003_REGION" \
+    "$ONT_DIR/HG003.ont_ul.chr20_10_10p5M.bam"
+
+stream_verified_bam_slice --bed "$ONT_DIR/hg008_v06_sv_chr20.bed" --threads 4 \
+    "HG008-T_ONT_R1041_v06_sv_chr20" \
+    "$HG008_T_ONT_BASE/$HG008_T_ONT_NAME" \
+    "$HG008_T_ONT_BASE/${HG008_T_ONT_NAME}.bai" \
+    "$HG008_T_ONT_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HG008_T_ONT_NAME}.bai" \
+    "" \
+    "$ONT_DIR/HG008-T.ont.v06_sv_chr20.bam"
+
+stream_verified_bam_slice --bed "$ONT_DIR/hg008_v06_sv_chr20.bed" --threads 4 \
+    "HG008-N_ONT_R1041_v06_sv_chr20" \
+    "$HG008_N_ONT_BASE/$HG008_N_ONT_NAME" \
+    "$HG008_N_ONT_BASE/${HG008_N_ONT_NAME}.bai" \
+    "$HG008_N_ONT_BAI_SHA" \
+    "$BAI_CACHE_DIR/${HG008_N_ONT_NAME}.bai" \
+    "" \
+    "$ONT_DIR/HG008-N.ont.v06_sv_chr20.bam"
+
 printf 'chr20\t10000000\t11500000\tHG008_CHR20_10_11P5M\n' > "$ONT_DIR/hg008_ont_chr20.bed"
 printf 'chr20\t10000000\t11500000\tHG002_ONT_UL_CHR20_10_11P5M\n' > "$ONT_DIR/hg002_ont_ul_chr20.bed"
+printf 'chr20\t10000000\t10500000\tHG003_ONT_UL_CHR20_10_10P5M\n' > "$ONT_DIR/hg003_ont_ul_chr20.bed"
 cp -f "$HIFI_DIR/eval.bed" "$ONT_DIR/hg002_eval.bed"
+cp -f "$HIFI_DIR/hg003_eval.bed" "$ONT_DIR/hg003_eval.bed"
 
 HG008_V04_BED="$G4_DIR/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed"
 HG008_V04_BED_SHA="fb4a5600bb8abc61e2394aa4f5b5abe7e5c5c199a0a2dc2a94bf9a5e8fd616c4"
@@ -1203,14 +1471,81 @@ awk '$1 == "chr20" && $3 > 10000000 && $2 < 11500000 {
     e = ($3 > 11500000 ? 11500000 : $3);
     if (s < e) printf "%s\t%d\t%d\n", $1, s, e;
 }' "$HG008_V04_BED" > "$ONT_DIR/hg008_v04_eval.bed"
+cp -f "$ONT_DIR/hg008_v04_eval.bed" "$HIFI_DIR/hg008_v04_eval.bed"
 
-python3 - "$ONT_DIR/HG008-T.ont.chr20_10_11p5M.bam" "$ONT_DIR/HG002.ont_ul.chr20_10_11p5M.bam" "$ONT_DIR/hg008_v04_eval.bed" <<'PY'
-import re, subprocess, sys
+# NIST GIAB HG008-T V0.6 Somatic SV/BND Draft Benchmark truth VCF & BED for the 4 positive chr20 windows
+HG008_V06_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/analysis/NIST_HG008-T_somatic-stvar-CNV_DraftBenchmark_V0.6-20261006/GRCh38"
+HG008_V06_SV_VCF_SHA="a04b03e291ea42a97a6d9c7b809af27fd7358b1c9b65ed6ac5026c2ab60ff194"
+HG008_V06_SV_TBI_SHA="6d54519cf7a3b9fb576b4424d6c3b6dcf9abc1985cd1e74d3104ef0bc9025a4b"
+HG008_V06_SV_BED_SHA="bf4ae15c4860cb1aab553ad72b9694f8b0c8762fafcd27d03af07c4472c90f77"
 
-hg008_bam, ul_bam, v04_bed = sys.argv[1:4]
+HG008_V06_VCF="$G4_DIR/hg008/truth/GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz"
+if [ ! -f "$HG008_V06_VCF" ] || [ "$(portable_sha256 "$HG008_V06_VCF")" != "$HG008_V06_SV_VCF_SHA" ] \
+   || [ ! -f "${HG008_V06_VCF}.tbi" ] || [ "$(portable_sha256 "${HG008_V06_VCF}.tbi")" != "$HG008_V06_SV_TBI_SHA" ]; then
+    stage_verified_sha256 "$HG008_V06_BASE/GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz" \
+        "$HG008_V06_SV_VCF_SHA" "$RAW_DIR/GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz"
+    stage_verified_sha256 "$HG008_V06_BASE/GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz.tbi" \
+        "$HG008_V06_SV_TBI_SHA" "$RAW_DIR/GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz.tbi"
+    HG008_V06_VCF="$RAW_DIR/GRCh38_HG008-T-V0.6_somatic-stvar_PASS.draftbenchmark.vcf.gz"
+fi
+HG008_V06_BED="$G4_DIR/hg008/truth/GRCh38_HG008-T-V0.6_somatic-stvar-clonal_and_subclonal.draftbenchmark.bed"
+if [ ! -f "$HG008_V06_BED" ] || [ "$(portable_sha256 "$HG008_V06_BED")" != "$HG008_V06_SV_BED_SHA" ]; then
+    stage_verified_sha256 "$HG008_V06_BASE/GRCh38_HG008-T-V0.6_somatic-stvar-clonal_and_subclonal.draftbenchmark.bed" \
+        "$HG008_V06_SV_BED_SHA" "$RAW_DIR/GRCh38_HG008-T-V0.6_somatic-stvar-clonal_and_subclonal.draftbenchmark.bed"
+    HG008_V06_BED="$RAW_DIR/GRCh38_HG008-T-V0.6_somatic-stvar-clonal_and_subclonal.draftbenchmark.bed"
+fi
+
+python3 - "$ONT_DIR/hg008_v06_sv_chr20.bed" "$HG008_V06_BED" "$ONT_DIR/hg008_v06_sv_eval.bed" <<'PY'
+import sys
+
+win_bed, bench_bed, out_bed = sys.argv[1:4]
+wins = [
+    (p[0], int(p[1]), int(p[2]))
+    for ln in open(win_bed, "r", encoding="utf-8")
+    if ln.strip() and not ln.startswith("#")
+    for p in [ln.rstrip("\n").split("\t")]
+]
+bench = [
+    (p[0], int(p[1]), int(p[2]))
+    for ln in open(bench_bed, "r", encoding="utf-8")
+    if ln.strip() and not ln.startswith("#")
+    for p in [ln.rstrip("\n").split("\t")]
+    if p[0] == "chr20"
+]
+with open(out_bed, "w", encoding="utf-8") as out:
+    for wc, ws, we in wins:
+        for bc, bs, be in bench:
+            if bc == wc:
+                s, e = max(ws, bs), min(we, be)
+                if s < e:
+                    out.write(f"{wc}\t{s}\t{e}\n")
+PY
+
+if [ "${FORCE_RESTAGE:-0}" = "1" ] || [ ! -s "$ONT_DIR/hg008_v06_sv_truth.vcf.gz" ] || [ ! -s "$ONT_DIR/hg008_v06_sv_truth.vcf.gz.tbi" ]; then
+    bcftools view -Oz -R "$ONT_DIR/hg008_v06_sv_chr20.bed" \
+        -o "$ONT_DIR/hg008_v06_sv_truth.vcf.gz.tmp" "$HG008_V06_VCF"
+    mv -f "$ONT_DIR/hg008_v06_sv_truth.vcf.gz.tmp" "$ONT_DIR/hg008_v06_sv_truth.vcf.gz"
+    bcftools index -f -t "$ONT_DIR/hg008_v06_sv_truth.vcf.gz"
+fi
+
+python3 - \
+    "$ONT_DIR/HG008-T.ont.chr20_10_11p5M.bam" \
+    "$ONT_DIR/HG002.ont_ul.chr20_10_11p5M.bam" \
+    "$ONT_DIR/HG003.ont_ul.chr20_10_10p5M.bam" \
+    "$ONT_DIR/HG008-T.ont.v06_sv_chr20.bam" \
+    "$ONT_DIR/HG008-N.ont.v06_sv_chr20.bam" \
+    "$ONT_DIR/hg008_v04_eval.bed" \
+    "$ONT_DIR/hg008_v06_sv_chr20.bed" \
+    "$ONT_DIR/hg008_v06_sv_truth.vcf.gz" <<'PY'
+import gzip, re, subprocess, sys
+
+(
+    hg008_bam, ul_bam, hg003_ul_bam, hg008_t_sv_bam, hg008_n_sv_bam,
+    v04_bed, v06_win_bed, v06_truth_vcf,
+) = sys.argv[1:9]
 cigar_re = re.compile(r"(\d+)([MIDNSHP=X])")
 
-for b in (hg008_bam, ul_bam):
+for b in (hg008_bam, ul_bam, hg003_ul_bam, hg008_t_sv_bam, hg008_n_sv_bam):
     hdr = subprocess.check_output(["samtools", "view", "-H", b], text=True)
     if not any(ln.startswith("@SQ\t") and "SN:chr20" in ln and "LN:64444167" in ln for ln in hdr.splitlines()):
         raise RuntimeError(f"@SQ chr20 LN:64444167 check failed on {b}")
@@ -1248,9 +1583,48 @@ if ul_gt50k < 100 or ul_tile_overhangs < 100:
     raise RuntimeError(
         f"HG002 ONT-UL >50 kbp tile-overhang check failed: gt50k={ul_gt50k}, overhangs={ul_tile_overhangs}"
     )
+
+# Verify HG003 ONT-UL reads & >=50 kbp presence
+hg003_ul_tot = 0
+hg003_ul_gt50k = 0
+proc3 = subprocess.Popen(["samtools", "view", "-F", "2308", hg003_ul_bam], stdout=subprocess.PIPE, text=True)
+assert proc3.stdout is not None
+for ln in proc3.stdout:
+    hg003_ul_tot += 1
+    f = ln.split("\t")
+    alen = sum(int(n) for n, op in cigar_re.findall(f[5]) if op in "MDN=X")
+    if alen >= 50000:
+        hg003_ul_gt50k += 1
+if proc3.wait() != 0 or hg003_ul_tot < 200 or hg003_ul_gt50k < 20:
+    raise RuntimeError(f"HG003 ONT-UL check failed: total={hg003_ul_tot}, gt50k={hg003_ul_gt50k}")
+
+# Verify all 4 positive HG008 V0.6 somatic SV windows carry reads in both Tumor & Normal + truth SV IDs
+sv_win_counts = []
+for ln in open(v06_win_bed, "r", encoding="utf-8"):
+    if not ln.strip():
+        continue
+    c, s, e, nm = ln.rstrip("\n").split("\t")[:4]
+    reg = f"{c}:{int(s) + 1}-{e}"
+    nt = int(subprocess.check_output(["samtools", "view", "-c", "-F", "260", hg008_t_sv_bam, reg], text=True).strip())
+    nn = int(subprocess.check_output(["samtools", "view", "-c", "-F", "260", hg008_n_sv_bam, reg], text=True).strip())
+    if nt < 20 or nn < 20:
+        raise RuntimeError(f"HG008 V0.6 SV window {nm} ({reg}) read count too low: T={nt}, N={nn}")
+    sv_win_counts.append(f"{nm}:{nt}/{nn}")
+
+sv_ids = {
+    ln.split("\t")[2]
+    for ln in gzip.open(v06_truth_vcf, "rt", encoding="utf-8")
+    if ln and not ln.startswith("#")
+}
+want_sv_ids = {"SV_151", "SV_152", "SV_197", "SV_153", "SV_155"}
+if not want_sv_ids.issubset(sv_ids):
+    raise RuntimeError(f"HG008 V0.6 somatic SV truth missing expected IDs: got={sorted(sv_ids)}")
+
 print(
-    f"    ONT R10.4.1 & ONT-UL verified: hg008_v04_eval={v04_bp} bp, "
-    f"ONT-UL >=50kbp reads={ul_gt50k}, 50kbp-seam overhangs={ul_tile_overhangs}, max_aln={max_aln} bp"
+    f"    Modality 16 ONT verified: hg008_v04_eval={v04_bp} bp, "
+    f"HG002 ONT-UL >=50kbp={ul_gt50k} (overhangs={ul_tile_overhangs}, max={max_aln}bp), "
+    f"HG003 ONT-UL={hg003_ul_tot}r (>=50kbp={hg003_ul_gt50k}), "
+    f"HG008 V0.6 SV windows=[{', '.join(sv_win_counts)}] ({len(sv_ids)} truth SVs)"
 )
 PY
 
@@ -1469,9 +1843,15 @@ ${SRR15202213_R2_SHA}	raw/ena/SRR15202213_2.range_0_8388607.fastq.gz
 ${FFX_T_BAI_SHA}	.bai_cache/FFX_IL_T_24h_1.bwa.dedup.bai
 ${FFX_N_BAI_SHA}	.bai_cache/FFX_IL_N_24h_2.bwa.dedup.bai
 ${HIFI_BAI_SHA}	.bai_cache/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam.bai
+${HG003_HIFI_BAI_SHA}	.bai_cache/HG003_PacBio-HiFi-Revio_20231031_46x_GRCh38-GIABv3.bam.bai
+${HG008_T_HIFI_BAI_SHA}	.bai_cache/HG008-T_PacBio-HiFi-Revio_20240125_116x_GRCh38-GIABv3.bam.bai
+${HG008_N_HIFI_BAI_SHA}	.bai_cache/HG008-N-P_PacBio-HiFi-Revio_20240125_35x_GRCh38-GIABv3.bam.bai
 ${HG008_T_ONT_BAI_SHA}	.bai_cache/HG008-T_GRCh38_GIABv3_ONT-R10.4.1-doradov0.3.4-5mCG-5hmC_63x_UCSC_20230905.bam.bai
 ${HG008_N_ONT_BAI_SHA}	.bai_cache/HG008-N-P_GRCh38-GIABv3_ONT-R1041-dorado_0.5.3_5mC_5hmC_41x.bam.bai
 ${HG002_UL_BAI_SHA}	.bai_cache/HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam.bai
+${HG003_UL_BAI_SHA}	.bai_cache/HG003_GRCh38_ONT-UL_UCSC_20200508.bam.bai
+${HG003_BENCH_BED_SHA}	raw/HG003_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed
+${HG003_TRUTH_TBI_SHA}	raw/HG003_GRCh38_1_22_v4.2.1_benchmark.vcf.gz.tbi
 ${GM24385_BAI_SHA}	.bai_cache/hg002_gm24385.mrna.grch38.bam.bai
 ${GM26105_BAI_SHA}	.bai_cache/hg002_gm26105.mrna.grch38.bam.bai
 EOF
