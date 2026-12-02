@@ -7556,10 +7556,18 @@ mod vcf_all_alleles_and_compat_off {
             extract_variants(&run_core_vcf(&micro_s20).expect("micro s20")),
             "Switch 20 negative control must have 0-byte variant diff on non-SV micro.bam"
         );
+        let micro_off_vars = extract_variants(&run_core_vcf(&micro_off).expect("micro COMPAT_OFF"));
+        assert!(
+            micro_vj_vars[0].contains(";PSTD=1;") && micro_off_vars[0].contains(";PSTD=8.7;"),
+            "Switch 48 must upgrade binary PSTD=1 to continuous sample SD PSTD=8.7 on micro.bam: vj={micro_vj_vars:?}, off={micro_off_vars:?}"
+        );
         assert_eq!(
-            micro_vj_vars,
-            extract_variants(&run_core_vcf(&micro_off).expect("micro COMPAT_OFF")),
-            "Full COMPAT_OFF must have 0-byte variant diff on clean non-SV micro.bam"
+            micro_vj_vars
+                .iter()
+                .map(|r| r.replacen(";PSTD=1;", ";PSTD=8.7;", 1))
+                .collect::<Vec<_>>(),
+            micro_off_vars,
+            "Full COMPAT_OFF must have 0 non-PSTD variant diff on clean non-SV micro.bam"
         );
 
         // =========================================================================
@@ -9908,13 +9916,13 @@ mod vcf_all_alleles_and_compat_off {
         let uins_off_rows = extract_variants(&run_core_vcf(&cfg_uins_off).expect("uins off"));
         assert_eq!(
             uins_loo_rows.len(),
-            2,
-            "expected insertion@145 + MNP@175 in loo34: {uins_loo_rows:?}"
+            3,
+            "expected insertion@145 + cis MNP@175 + trans SNV@176 in loo34 (Switch 44 active): {uins_loo_rows:?}"
         );
         assert_eq!(
             uins_off_rows.len(),
-            2,
-            "expected insertion@145 + MNP@175 in off: {uins_off_rows:?}"
+            3,
+            "expected insertion@145 + cis MNP@175 + trans SNV@176 in off (Switch 44 active): {uins_off_rows:?}"
         );
         // Check Locus 1 (`pos = 145` `+C` insertion borrowing `ref_coverage[146]`):
         let loo_smp: Vec<&str> = uins_loo_rows[0]
@@ -9943,7 +9951,7 @@ mod vcf_all_alleles_and_compat_off {
             "Switch 34 must rebalance insertion ALD from 0,8 to 3,5 while conserving exact AD: {}",
             uins_off_rows[0]
         );
-        // Check Locus 2 (`pos = 175` 2-bp MNP with absorbed left-SNV via `adjust_mnp` / `adj_cnt`):
+        // Check Locus 2 (`pos = 175` cis MNP `VD=4 -> ALD 2,2`) & Locus 3 (`pos = 176` trans SNV `VD=2 -> ALD 1,1`) under Switch 44:
         let loo_mnp: Vec<&str> = uins_loo_rows[1]
             .split('\t')
             .nth(9)
@@ -9956,11 +9964,61 @@ mod vcf_all_alleles_and_compat_off {
             .unwrap()
             .split(':')
             .collect();
+        let loo_trans: Vec<&str> = uins_loo_rows[2]
+            .split('\t')
+            .nth(9)
+            .unwrap()
+            .split(':')
+            .collect();
+        let off_trans: Vec<&str> = uins_off_rows[2]
+            .split('\t')
+            .nth(9)
+            .unwrap()
+            .split(':')
+            .collect();
         assert_eq!(
             (loo_mnp[2], off_mnp[2], loo_mnp[6], off_mnp[6]),
+            ("4", "4", "0,4", "2,2"),
+            "Switch 34 + Switch 44 must rebalance cis MNP@175 (VD=4 -> ALD 2,2): {}",
+            uins_off_rows[1]
+        );
+        assert_eq!(
+            (loo_trans[2], off_trans[2], loo_trans[6], off_trans[6]),
+            ("2", "2", "0,2", "1,1"),
+            "Switch 34 + Switch 44 must rebalance preserved trans SNV@176 (VD=2 -> ALD 1,1): {}",
+            uins_off_rows[2]
+        );
+        // Also verify `adjust_mnp` `adj_cnt` `overlap_agreed_pairs` propagation (`4 + 2 = 6 -> ALD 3,3`) when Switch 44 is off:
+        let mut cfg_uins_no44_loo34 = cfg_uins_loo34.clone();
+        cfg_uins_no44_loo34.compat.mnp_cis_haplotype_phasing = false;
+        let mut cfg_uins_no44_off = cfg_uins_off.clone();
+        cfg_uins_no44_off.compat.mnp_cis_haplotype_phasing = false;
+        let no44_loo_rows =
+            extract_variants(&run_core_vcf(&cfg_uins_no44_loo34).expect("no44 loo34"));
+        let no44_off_rows = extract_variants(&run_core_vcf(&cfg_uins_no44_off).expect("no44 off"));
+        assert_eq!((no44_loo_rows.len(), no44_off_rows.len()), (2, 2));
+        let no44_loo_mnp: Vec<&str> = no44_loo_rows[1]
+            .split('\t')
+            .nth(9)
+            .unwrap()
+            .split(':')
+            .collect();
+        let no44_off_mnp: Vec<&str> = no44_off_rows[1]
+            .split('\t')
+            .nth(9)
+            .unwrap()
+            .split(':')
+            .collect();
+        assert_eq!(
+            (
+                no44_loo_mnp[2],
+                no44_off_mnp[2],
+                no44_loo_mnp[6],
+                no44_off_mnp[6]
+            ),
             ("6", "6", "0,6", "3,3"),
             "adjust_mnp adj_cnt must propagate overlap_agreed_pairs (4 + 2 = 6 -> ALD 3,3): {}",
-            uins_off_rows[1]
+            no44_off_rows[1]
         );
         // Check non-`-u` (`unique_mode_alignment_enabled = false`) zero-diff confinement:
         let mut cfg_nou_loo34 = cfg_uins_loo34.clone();
@@ -10488,8 +10546,8 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 42);
-        assert_eq!(specs.len(), 42);
+        assert_eq!(COMPAT_SWITCH_COUNT, 48);
+        assert_eq!(specs.len(), 48);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
         }
@@ -12631,8 +12689,230 @@ mod vcf_all_alleles_and_compat_off {
             common::write_v120_shifted_fasta_and_bam(dir.path(), "m_w41", r248q_ref, &selected)
         };
 
+        // Switch 43 (index 42, `insertion_hicov_and_local_amp_dp` — Issue #160 Wave-8):
+        // Real-data provenance: NIST GIAB `HG002` `2x250` (`scratch/g4/hg002/HG002.chr20.bam`,
+        // `GRCh38` `chr20:19262960-19263280`, local `74` == `chr20:19263033` `1/2` compound-het STR
+        // `T>TTG` `+TG` & `T>TTGTGTGTGTG` `+TGTGTGTGTG`), replaying 4 verbatim `D00360` Illumina
+        // reads (`D00360:97:H2YVMBCXX:2:1105:15798:33766` `12M2I126M`, `D00360:96:H2YLYBCXX:2:2201:5106:53656`
+        // `6M2I240M`, `D00360:96:H2YLYBCXX:1:2106:8499:61913` `65M10I151M24S`, and
+        // `D00360:96:H2YLYBCXX:2:2107:9307:32273` `63M10I149M28S`).
+        let ref42: &[u8] = b"GTATGGGATTCCAGAAGAGACAGACACGCCCCTTTGTTCCTAGAATCCCTCGCTCCATCACCCACTCCAGCCTTTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTTTTCTGTTGACCCCCCCACGTTTGTTCCTGTTTCTTTCACTTTTAGAAACAATGGAAAAGGATTTTCTTTCTGGCTTCCCATCAGATGACTTGCTGACCTTGGCTGGTAGTGGCTGCAATGAGCAGGGTAGCTCACAGCATTGAGAAGGGAACAGTCTCATGTGGCTTTGGAGAGAGAATGTGGGCTGGAGAGAAGGAAGCAGAAAGC";
+        let fa42 = write_multi_contig_fasta(dir.path(), "m_w42", &[("chr20", ref42)]);
+        let bam42 = dir.path().join("m_w42.bam");
+        {
+            type RealCigRead<'a> = (&'a str, u16, usize, &'a [(usize, Kind)], &'a [u8], &'a [u8]);
+            let reads42: [RealCigRead<'_>; 4] = [
+                ("D00360:96:H2YLYBCXX:1:2106:8499:61913", 163, 10, &[(65, Kind::Match), (10, Kind::Insertion), (151, Kind::Match), (24, Kind::SoftClip)], b"TCCAGAAGAGACAGACACGCCCCTTTGTTCCTAGAATCCCTCGCTCCATCACCCACTCCAGCCTTTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTTTTCTGTTGACCCGCCCACGTTTGTTCCTGTTTCTTTCACTTTTAGAAACAATGAAAAAGTATTTTCTTTCTGGCTTCCCCTCAGTTGTCGTGCTGAACTTGGCTGGTAGTGTCGGCAATGGGGTGGGTATCTCAC", b"CDDDDHIIHHIIHIHIIIIIIIIIIIIGIIHIIHIIIIIIIIIIIIIIIIIIIIHHHHIIIGIGHHIHEHFHHE@<FCG@HIHHEHHHHHIIIIHIHIIIIHHHIIIIIIHIGHIEC@<11D?1<<C<<<<0</D1C0<<00D<F?EC@0<@//D@G@//<<F//<<</<CFF///<D/F@G@.8.:..7./:...-96.9..9-6--68...8.....8-6..-.6--+5++6----,+6+6@--6-66"),
+                ("D00360:96:H2YLYBCXX:2:2107:9307:32273", 163, 12, &[(63, Kind::Match), (10, Kind::Insertion), (149, Kind::Match), (28, Kind::SoftClip)], b"CAGAAGAGACAGACACGCCCCTTTGTTCCTAGAATCCCTCGCTCCATCACCCACTCCAGCCTTTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTTTTGTGTTGACCCCCCCACGTTTGTTCCTGTTTCTTTCACTTTTAGACAAAATGGAAAAGGATTTTCTTTCTGGCTTCCCATCAGCTGTCTTGCTGACCTTGGCGGGTAGGCGCTGCTGTGCGCAGGGGCGCTCACGG", b"DDDCDHHHGHHIIHIIIIIIIIIIIHIHHHIGHHIHEHIHIIHIIHHIEHHIHHIIHEHIIEHEDDEFGGHHH<FHHFH1CDGFHCFGH?FCCHGHHFHHEHHIIIIIIG11<1<1<1<1111<@GD/C/<<C0</////</D/<////<//<@//<DE/<//<<..;F@....7D?..F.B6.....6.9AAG.66.8..8......8.6.6.6.++,7+5--+++,+---6--+++5++333+46---"),
+                ("D00360:97:H2YVMBCXX:2:1105:15798:33766", 83, 63, &[(12, Kind::Match), (2, Kind::Insertion), (126, Kind::Match)], b"CACTCCAGCCTTTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTTTTCTGTTGACCCCCCCACGTTTGTTCCTGTTTCTTTCACTTTTAGAAACAATGGAAAAGGATTTTCTTTCTGGCTTCCCATCAGAT", b"D0HGEG?ECCHHHGHIIIHIIIHHIIHCIIHGHHHIHHEHDHFGIIIIIIIHHIIIIIHIHHEIGIIIHHHIIIIIHGIHIIIIIIIIIHHHIIHHGHIIIIIIIIIGIIIIIIIIIIIIIIIIIIIHHIIIIHGDDDDD"),
+                ("D00360:96:H2YLYBCXX:2:2201:5106:53656", 99, 69, &[(6, Kind::Match), (2, Kind::Insertion), (240, Kind::Match)], b"AGCCTTTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTTTTCTGTTGACCCCCCCACGTTTGTTCCTGTTTCTTTCACTTTTAGAAACAATGGAAAAGGATTTTCTTTCTGGCTTCCCATCAGATGACTTGCTGACCTTGGCTGGTAGTGGCTGCAATGAGCAGGGTAGCTCACAGCATTGAGAAGGGAACAGTCTCATGTGGCTTTGGAGAGAGAATGTGGGCTGGAGAGAAGGAAGC", b"DDDDDIIGCHHIHHIIIIIIHIIIIIIIGHIFHIIHHIIIIGHIIIID<G@DEHH?HDGHHIDH<HCEEHCHGHII?HCCHI1@FF@<@GCEHHGGIG1CFD@D<<CCCGGCGEH@CEC@?1C<GCH1C@FEEH1FEECGHEH?FCF@FEEEH=<DEFE/CECE@EHHDE?CC/<</@FCGFH@CCE.::CCE...9..AB?BBFF.BG?GEE6B.FHBB.B-6-68F.6FEB.8@AF.6--8@G-@-"),
+            ];
+            let mut recs = Vec::with_capacity(reads42.len());
+            for (qname, flag, start_1, cigar_ops, seq, qual_ascii) in reads42 {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                let flags = if (flag & 0x10) != 0 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs.push(mk_contig_rec(
+                    qname,
+                    0,
+                    flags,
+                    start_1,
+                    cigar_ops,
+                    seq.to_vec(),
+                    phred,
+                    None,
+                ));
+            }
+            recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            write_multi_contig_bam(&bam42, &[("chr20", ref42.len())], recs).expect("m_w42");
+        }
+
+        // Switch 44 (index 43, `mnp_cis_haplotype_phasing` — Issue #160 Wave-8):
+        // Real-data provenance: NIST GIAB `HG008-T` (`GRCh38` `chr8:75015540-75015855`, local
+        // `156` == `chr8:75015695 AT>CC` & local `157` == `chr8:75015696 T>C`), replaying 7 verbatim
+        // `A00593` / `A00529` / `A00900` NovaSeq reads (`4` `AT>CC` HQ + `1` `AT>CC` cis-split +
+        // `2` pure trans `75015696 T>C`).
+        let ref43: &[u8] = b"ACTTGTGCATTCAAGTGAACATTTTTTACTGCCTTGTACTTTTTTCTTGATGACTAAAAGAGGAATAATGTAGACGAAGTGTATTAGGAAATATTTGAACAATTGCAGCCCTTTTTTAGTGCTCATAATGACACGTGTCTTTTTTTCCCTTAATGATGCATTAACTAAAATGAGTAGACAAGAAGTGCCCATATATGTCCCTCTGTTGTGTAAGCCATTTTAAAATTCCTAGAAGCGTTTGCAGCATTTTTTCCTTGTGTGGGTGTTTTTCATATTCTCTGTGTCCAAACCTCCAACCTACCTGCCTCTTC";
+        let fa43 = write_multi_contig_fasta(dir.path(), "m_w43", &[("chr8", ref43)]);
+        let bam43 = dir.path().join("m_w43.bam");
+        {
+            let reads43 = [
+                ("A00593:751:HVWWFDSX7:2:2450:1841:3396", 147u16, 21usize, b"ATTTTTTACTGCCTTGTACTTTTTTCTTGATGACTAAAAGAGGAATAATGTAGACGAAGTGTATTAGGAAATATTTGAACAATTGCAGCCCTTTTTTAGTGCTCATAATGACACGTGTCTTTTTTTCCCTTAATGCCGCATTAACTAAAAT".as_slice(), b"FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFF:FFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".as_slice()),
+                ("A00593:751:HVWWFDSX7:2:2477:10601:24831", 83, 22, b"TTTTTTACTGCCTTGTACTTTTTTCTTGATGACTAAAAGAGGAATAATGTAGACGAAGTGTATTAGGAAATATTTGAACAATTGCAGCCCTTTTTTAGTGCTCATAATGACACGTGTCTTTTTTTCCCTTAATGCCGCATTAACTAAAATG", b":FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:F:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+                ("A00593:751:HVWWFDSX7:2:1121:18023:34554", 99, 22, b"TTTTTTACTGCCTTGTACTTTTTTCTTGATGACTAAAAGAGGAATAATGTAGACGAAGTGTATTAGGAAATATTTGAACAATTGCAGCCCTTTTTTAGTGCTCATAATGACACGTGTCTTTTTTTCCCTTAATGACGCATTAACTAAAATG", b"FFFFFFFFFFF:FFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+                ("A00593:751:HVWWFDSX7:2:1402:22571:29997", 99, 27, b"TACTGCCTTGTACTTTTTTCTTGATGACTAAAAGAGGAATAATGTAGACGAAGTGTATTAGGAAATATTTGAACAATTGCAGCCCTTTTTTAGTGCTCATAATGACACGTGTCTTTTTTTCCCTTAATGACGCATTAACTAAAATGAGTAG", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF::FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FF:FFFFFFFFF,:FF,FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFF,"),
+                ("A00529:715:HM2CNDSX7:2:1312:24532:4492", 99, 30, b"TGCCTTGTACTTTTTTCTTGATGACTAAAAGAGGAATAATGTAGACGAAGTGTATTAGGAAATATTTGAACAATTGCAGCCCTTTTTTAGTGCTCATAATGACACGTGTCTTTTTTTCCCTTAATGCCGCATTAACTAAAATGAGTAGACA", b"FFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFF,F:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFF"),
+                ("A00529:715:HM2CNDSX7:2:1312:24099:18270", 99, 30, b"TGCCTTGTACTTTTTTCTTGATGACTAAAAGAGGAATAATGTAGACGAAGTGTATTAGGAAATATTTGAACAATTGCAGCCCTTTTTTAGTGCTCATAATGACACGTGTCTTTTTTTCCCTTAATGCCGCATTAACTAAAATGAGTAGACA", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFF:FFFFFF:FFF"),
+                ("A00900:594:HJVHNDSX7:1:1217:18774:1564", 99, 34, b"TTGTACTTTTTTCTTGATGACTAAAAGAGGAATAATGTAGACGAAGTGTATTAGGAAATATTTGAACAATTGCAGCCCTTTTTTAGTGCTCATAATGACACGTGTCTTTTTTTCCCTTAATGCCGCATTAACTAAAATGAGTAGACAAGAA", b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+            ];
+            let mut recs = Vec::with_capacity(reads43.len());
+            for (qname, flag, start_1, seq, qual_ascii) in reads43 {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                recs.push(mk_contig_rec(
+                    qname,
+                    0,
+                    if (flag & 0x10) != 0 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    start_1,
+                    &[(seq.len(), Kind::Match)],
+                    seq.to_vec(),
+                    phred,
+                    None,
+                ));
+            }
+            recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            write_multi_contig_bam(&bam43, &[("chr8", ref43.len())], recs).expect("m_w43");
+        }
+
+        // Switch 45 (index 44, `complex_indel_and_lgins_concordance` — Issue #160 Wave-8):
+        // Real-data provenance: NIST GIAB `HG002` `2x250` (`scratch/g4/hg002/HG002.chr20.bam`,
+        // `GRCh38` `chr20:11877350-11877656`, local `154` == `chr20:11877503` unilateral `bi==0`
+        // `realignlgins` FP), replaying verbatim `D00360:97:H2YVMBCXX:2:2207:10078:69019` &
+        // `D00360:94:H2YT5BCXX:2:1205:16379:52302` spanning wild-type reads plus the `183M66S`
+        // unilateral soft-clip alignment `D00360:96:H2YLYBCXX:2:1104:3246:91831`.
+        let ref44: &[u8] = b"TAAGTGAAAGTAATATGATGTGATAAAAATGTGGTTGTTTTATGAAGAGTTGACACTCTGTGTCTTCATTGCTGAACTAGTAAATTATGATCTCTGAGTTTTAGCTTTCTCGTTTTAAAAATGGGGATAATGCTATCTGTTCTGTCTATTTATATGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTAAATGTATACACATGGAAGTTATCCTTATTGGAACAAAAGCAAAAGAGGATTTTCATTTTAATTTTTAAGTGATTTTGCACTGTTAAGGAATA";
+        let fa44 = write_multi_contig_fasta(dir.path(), "m_w44", &[("chr20", ref44)]);
+        let bam44 = dir.path().join("m_w44.bam");
+        {
+            type RealCigRead44<'a> = (&'a str, u16, usize, &'a [(usize, Kind)], &'a [u8], &'a [u8]);
+            let reads44: [RealCigRead44<'_>; 4] = [
+                ("D00360:97:H2YVMBCXX:2:2207:10078:69019", 83, 13, &[(250, Kind::Match)], b"ATATGATGTGATAAAAATGTGGTTGTTTTATGAAGAGTTGACACTCTGTGTCTTCATTGCTGAACTAGTAAATTATGATCTCTGAGTTTTAGCTTTCTCGTTTTAAAAATGGGGATAATGCTATCTGTTCTGTCTATTTATATGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTAAATGTATACACATGGAAGTTATCCTTATTGGAACAAAAGCAAA", b"@IHHHIHHG?GAA.GHFHHGCFHHHIIHIHHHHFIIIHGIHHGEHFGFGHHHHFIHHHIIIHIHHFGHHHHIHIIHHHHHEFHEEGIIIHHHHGHHECDHEHIIIIIIIIHIHHIIIIIHHIIIHH?IIIIHIHHIIHIIIIIIHHIIHIIIIIHHHEIIIIIIHIIIHHHHIIHHCHHDHIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD"),
+                ("D00360:94:H2YT5BCXX:2:1205:16379:52302", 147, 22, &[(250, Kind::Match)], b"GATAAAAATGTGGTTGTTTTATGAAGAGTTGACACTCTGTGTCTTCATTGCTGAACTAGTAAATTATGATCTCTGAGTTTTAGCTTTCTCGTTTTAAAAATGGGGATAATGCTATCTGTTCTGTCTATTTATATGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTAAATGTATACACATGGAAGTTATCCTTATTGGAACAAAAGCAAAAGAGGATTT", b"-@ECEAA-@HHEHAA.F@?HHHFAHEHGHHG@DCGEIIHC/EHFC?H?HG?GCHGEHHHCHHHGHE<0HHHHFHCC0HIHEHHIIIHHFHGHHHHIIIHIHHHEFIGIIHHEIIGIIGIIIIHHCHIHIIIHIHGHGIIIIHIIIIIHHHIIIIIIIIIIHHEIIIIHIGIIHHIIIIIIIHIIIHIIHHHIHIIIIIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIHIIIIIIIIIIDDDDD"),
+                ("D00360:96:H2YLYBCXX:2:1104:3246:91831_a", 163, 48, &[(183, Kind::Match), (66, Kind::SoftClip)], b"AGTTGACACTCTGTGTCTTCATTGCTGAACTAGTAAATTATGATCTCTGAGTTTTAGCTTTCTCGTTTTAAAAATGGGGATAATGCTATCTGTTCTGTCTATTTATATGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTAAATGTATACACTTGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTA", b"DDCBAHIIIIIIIGHIIGIGIIIHIIHHHIIHIHHHHIIIIIGHGIIIHHIIIIHHHIIHHHHHIEE?GHHFEFHIIIIGIGIIIIIIIIGEHIIIIIIII?GEHIEHEHHIGGIIIHHHIIIGHIFHHGIGEFHIIHIIIEHIHEHGHHIIIIIIHIGIIHHGHIFHHIIEHHEHEH?HHGHF@HHEEC?G<FHFIFIIIC?G@FHFEHHIIEE/DEE@GCE?ECHDDGEECFH@CHIE?A64GHHHF"),
+                ("D00360:96:H2YLYBCXX:2:1104:3246:91831_b", 163, 48, &[(183, Kind::Match), (66, Kind::SoftClip)], b"AGTTGACACTCTGTGTCTTCATTGCTGAACTAGTAAATTATGATCTCTGAGTTTTAGCTTTCTCGTTTTAAAAATGGGGATAATGCTATCTGTTCTGTCTATTTATATGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTAAATGTATACACTTGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTA", b"DDCBAHIIIIIIIGHIIGIGIIIHIIHHHIIHIHHHHIIIIIGHGIIIHHIIIIHHHIIHHHHHIEE?GHHFEFHIIIIGIGIIIIIIIIGEHIIIIIIII?GEHIEHEHHIGGIIIHHHIIIGHIFHHGIGEFHIIHIIIEHIHEHGHHIIIIIIHIGIIHHGHIFHHIIEHHEHEH?HHGHF@HHEEC?G<FHFIFIIIC?G@FHFEHHIIEE/DEE@GCE?ECHDDGEECFH@CHIE?A64GHHHF"),
+            ];
+            let mut recs = Vec::with_capacity(reads44.len());
+            for (qname, flag, start_1, cigar_ops, seq, qual_ascii) in reads44 {
+                let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                recs.push(mk_contig_rec(
+                    qname,
+                    0,
+                    if (flag & 0x10) != 0 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    start_1,
+                    cigar_ops,
+                    seq.to_vec(),
+                    phred,
+                    None,
+                ));
+            }
+            recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            write_multi_contig_bam(&bam44, &[("chr20", ref44.len())], recs).expect("m_w44");
+        }
+
+        // Switch 46 (index 45, `spliced_overhang_and_homopolymer_filter` — Issue #160 Wave-8):
+        // Real-data provenance: MCF7 `rna_s6a.bam` / `Tcov_zero_SV_DEL_candidate3.bam` (`GRCh38`
+        // `chr8:90474800-90554410`, local `59739` == `chr8:90534538 T>C` un-anchored `4S8M59725N89M`
+        // & `5S8M59725N89M19724N46M2S` short-overhang splice artifact in `fixtures/v120/v120_real_loci.tsv.gz`).
+        let (fa45, bam45) = {
+            let loci = common::v120_real_loci();
+            let rna_ref = loci
+                .refs
+                .get("rna_s6a_90534538")
+                .expect("rna_s6a_90534538 ref");
+            let rna_sams = loci
+                .sam_groups
+                .get("rna_s6a_90534538")
+                .expect("rna_s6a_90534538 sams");
+            let selected: Vec<&str> = rna_sams.iter().map(String::as_str).collect();
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "m_w45", rna_ref, &selected)
+        };
+
+        // Switch 47 (index 46, `somatic_multiallelic_loh_rescue` — Issue #160 Wave-8):
+        // Real-data provenance: FDA SEQC2 `HCC1395.bam | HCC1395BL.bam` (`SRP162370`, `GRCh38`
+        // `chr7:151351780-151352100`, local `137` == `chr7:151351916` `1/2` STR `A>AAC` & `A>ATCACACAC`
+        // sub-homozygous LOH), replaying 14 verbatim `SRR7890879.*` tumor reads (`2` `2I` + `12` `8I`)
+        // and 12 verbatim `SRR7890880.*` normal reads (`7` `2I` + `4` `8I` + `1` `150M`).
+        let ref46: &[u8] = b"ATACAAGCAGGAGACACCTGGTACTCACTAGCTCATTAGTTTTGAATTACTATTTTTTTTCCCTAATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACGTTTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTTTTAAAATGGTGTTTGGAGCACCTCCAGGGCTAGCTAGCGGGTGTATTTCTTCAGCTGATTTTTCTCATTTCCTTCTTTGGTCTACATCAGGGCTGTCA";
+        let fa46 = write_multi_contig_fasta(dir.path(), "m_w46", &[("chr7", ref46)]);
+        let bam46_t = dir.path().join("m_w46_t.bam");
+        let bam46_n = dir.path().join("m_w46_n.bam");
+        {
+            type RealCigRead46<'a> = (&'a str, u16, usize, &'a [(usize, Kind)], &'a [u8], &'a [u8]);
+            let t_reads46: [RealCigRead46<'_>; 14] = [
+                ("SRR7890879.15158049_2", 163, 27, &[(111, Kind::Match), (8, Kind::Insertion), (31, Kind::Match)], b"ACTAGCTCATTAGTTTTGAATTACTATTTTTTTTCCCTAATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACAT", b"AAFFFJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJ<FJJJJJJFJJAJJJJJJJJJJJJJJJJJJJFFAFJJJFJJJJJJJJJ7AAJJJ7<AAJAAAJ)AJA"),
+                ("SRR7890879.12867702_2", 163, 36, &[(102, Kind::Match), (8, Kind::Insertion), (40, Kind::Match)], b"TTAGTTTTGAATTACTATTTTTTTTCCCTAATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJFFJJJJJJJJJJJJFJAFJAFFJJJJJJJJJJJF<7AJJJJJJFAJFJJJFJJAJFJ7JJJJFJJFFJJJJJJJJJJJJFJJJFFAFFJFFFJFFAFJF7AF7<AJ)<A-A<FAFJJJJ"),
+                ("SRR7890879.24698211_2", 163, 36, &[(102, Kind::Match), (8, Kind::Insertion), (40, Kind::Match)], b"TTAGTTTTGAATTACTATTTTTTTTCCCTAATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAA", b"AAFFFFJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJFJJJJJFFJJJJJJJJJJJJJJJFJJJJJJ7JJFFJFJJJJJJJJJJFJJFJJJJJJJFJFF<<7<A<7AFJ)7AFJJA<FJJJJAFAJFFJ"),
+                ("SRR7890879.1967170_2", 163, 37, &[(101, Kind::Match), (8, Kind::Insertion), (41, Kind::Match)], b"TAGTTTTGAATTACTATTTTTTTTCCCTAATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATAACAAACACACAAACACACACACACACGTCTGCCACATACTAGTGAAA", b"AA-A<F-FJJJJJJJJJJJJJJJJF-<FJFA-FJJFFJJJJAAJJ-FJJFAF-FF<J<FJF<-AFA7<JJJJ-<FJ7FJJJJJJJFJJ-AJFJJJJAFAJ-F-A<F---7F-7A-A-F<--7A<AJFJJ)A)7-<7)77-A-<-<----7"),
+                ("SRR7890879.7327144_1", 83, 46, &[(92, Kind::Match), (2, Kind::Insertion), (56, Kind::Match)], b"ATTACTATTTTTTTTCCCTAATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGAT", b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFJJFJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+                ("SRR7890879.1642496_1", 99, 65, &[(73, Kind::Match), (8, Kind::Insertion), (69, Kind::Match)], b"AATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATT", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJFJJJFJJ"),
+                ("SRR7890879.30965491_1", 99, 68, &[(70, Kind::Match), (8, Kind::Insertion), (72, Kind::Match)], b"GTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCA", b"AAFFFJJJJJJJFJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJFJFJJFJJJJJJJFJJJJJJFJJJJJJJJJJJJJJJJJJJFAFJFJJ"),
+                ("SRR7890879.19396743_2", 163, 73, &[(65, Kind::Match), (2, Kind::Insertion), (83, Kind::Match)], b"AATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTAT", b"<AFAFJJJJAAFJJJJJJJJFJFJ7<JFJJJJJAJJJJJFJFJJJJJ<F<JJA7F<<AJJJJFFJJFFFFJJAFJJJJJJJJJJJFAJJ-FJ-7<AFJFFJFJJJJJJJ-7AA<7AAFJAFFJAA<FJJ7AAF7FJJJJJJJJ-AFFJAA"),
+                ("SRR7890879.1967170_1", 83, 74, &[(64, Kind::Match), (8, Kind::Insertion), (78, Kind::Match)], b"ATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCT", b"JFJJJJJJJFJJFJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJAFFFAA"),
+                ("SRR7890879.24698211_1", 83, 74, &[(64, Kind::Match), (8, Kind::Insertion), (78, Kind::Match)], b"ATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCT", b"JJF7JJJJJJJJJFJJJJJJJJJJJJJJJFJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJFJJJJJJJJJJJJJJJFJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+                ("SRR7890879.26595200_2", 163, 78, &[(60, Kind::Match), (8, Kind::Insertion), (82, Kind::Match)], b"CTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTA", b"AAFFFJJJJJJJJJJJFJJJFJJJJJJJJJJJAAJFJJJJFFJJJJFJJJJJJJJJJFFJJJJJJJJJFJJJJJJJJJJJJJAAJJJJJJJJJJJJJJ-<AAF-FFFJFJJFJJJJJJFJF7--AAJJJ7AFAAFAFA-7A<F<AJ<-AF"),
+                ("SRR7890879.26595200_1", 83, 89, &[(49, Kind::Match), (8, Kind::Insertion), (93, Kind::Match)], b"CTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTTTTAAAAT", b"<JJJFJJJJJJJJJFJJFJJJJJJJFA<JJFJJJFJJAJJ<FFJJJJJFJJJJJFJFJJJJFJJJJFA<AFAJJA<JFJFJJJJJJJJFJJJJJJJJJJJJJJFJJJJFJFJJJJJJJJJJJJJJJJAF7JJJJJJJJJJJJJJJFAFAA"),
+                ("SRR7890879.2019662_2", 163, 99, &[(39, Kind::Match), (8, Kind::Insertion), (103, Kind::Match)], b"GTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTTTTAAAATGGTGTTTGGA", b"AAFFFJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJ<-AAAJFJJJJJ<JAJJJJFFJFFJJJJ-FJJJFJAFJJJJJJFJJFFJJJ7A<<-AJA-AFFFFJJAA<-<---<77--<"),
+                ("SRR7890879.15647239_1", 83, 103, &[(35, Kind::Match), (8, Kind::Insertion), (107, Kind::Match)], b"TCTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTTTTAAAATGGTGTTTGGAGCAC", b"FFJAJJF7JFJFJJJJJJJJJFJJJJJJJFJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+            ];
+            let n_reads46: [RealCigRead46<'_>; 12] = [
+                ("SRR7890880.19528005_2", 147, 39, &[(99, Kind::Match), (2, Kind::Insertion), (49, Kind::Match)], b"GTTTTGAATTACTATTTTTTTTCCCTAATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACT", b"JJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+                ("SRR7890880.4114032_2", 163, 59, &[(79, Kind::Match), (2, Kind::Insertion), (69, Kind::Match)], b"TTCCCTAATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATT", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJAJJJJJFJJJJJJJJJJFJFJFJJ"),
+                ("SRR7890880.707630_2", 163, 66, &[(72, Kind::Match), (8, Kind::Insertion), (70, Kind::Match)], b"ATGTATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTT", b"A<A-<-FFA7A<F<A7JAJAFFFJ-FFJJFFAF<JJJ7AFFFJFJF<7JFFJ7F-FA<A<JAJA-FJ<FJJFJFJJ<AAAJFFJAJJJA-7-<FFFF<AFJA<-7J7FJ<7<F<AJFJJJ7-7<77<<A<<-A7A<FF<-AF--)7A<-<"),
+                ("SRR7890880.30582820_1", 99, 70, &[(150, Kind::Match)], b"ATTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJ"),
+                ("SRR7890880.28619276_2", 163, 71, &[(67, Kind::Match), (8, Kind::Insertion), (75, Kind::Match)], b"TTAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTTTTTCATCT", b"AAFFFFFJJJJJJFJJFFJJJJJJJJJJJJJJJJJJJJJFFJJJJJJJJJJJJJFJJFJJFJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJFJJJFFFFAA7FJJ<-7-7FFJJJFAFFAFFAFJFA<J<J--<FFFAF7"),
+                ("SRR7890880.10660859_1", 99, 72, &[(66, Kind::Match), (2, Kind::Insertion), (82, Kind::Match)], b"TAATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ"),
+                ("SRR7890880.3687461_2", 163, 74, &[(64, Kind::Match), (8, Kind::Insertion), (78, Kind::Match)], b"ATAGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCT", b"AAFFFJJJJFJJFJJJJJJJJJFJJJJJJJJJFAJJJJJJJJJJJJJJJJFFJJJJJJJJJJJJJFJFJJFFFFJJJJFJJJJFFJJJJJFAA7<J<---FFFJJFJ7--<7FJJF<JFAJJJ<F-7-7<-<F-)-)<7A<AFJJJJFA-"),
+                ("SRR7890880.26440104_1", 99, 76, &[(62, Kind::Match), (2, Kind::Insertion), (86, Kind::Match)], b"AGCTTGCTATGACCTTCAGCACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTT", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJAAAJJJJJJJJJJJJJJJJJJJ"),
+                ("SRR7890880.12535580_2", 163, 95, &[(43, Kind::Match), (8, Kind::Insertion), (99, Kind::Match)], b"CACGGTGTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAATCACACACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTTTTAAAATGGTGTT", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJFJJJJJJJJFJJJJJFJJJJJJJJJJJ<JJFJJAFFJJJJJJJJFJJJ-FJJA<FJJF<FJJJJJJJJJJ<-AAFFFJJJF"),
+                ("SRR7890880.26051804_2", 163, 101, &[(37, Kind::Match), (2, Kind::Insertion), (111, Kind::Match)], b"GTTTTATCTGATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTTTTAAAATGGTGTTTGGAGCACCTCC", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJFJJJFFFFFJJJJJJJJJJJJJJJJJFFJJJJJJFJJJJJJJJJ"),
+                ("SRR7890880.10660859_2", 147, 110, &[(28, Kind::Match), (2, Kind::Insertion), (120, Kind::Match)], b"GATTTCAGGCTGTTGGCCCATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTTTTAAAATGGTGTTTGGAGCACCTCCAGGGCTAGC", b"JJJJJJJJJJJJFJJJJAJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJFFFAA"),
+                ("SRR7890880.26485337_2", 163, 129, &[(9, Kind::Match), (2, Kind::Insertion), (139, Kind::Match)], b"ATCTGTAAAACACACACACACACACACACACGTCTGCCACATACTAGTGAAATCCTAACTTTGAGATCTGGTGGGTTATTTCATCTCCTTGTATGTTTTAAAATGGTGTTTGGAGCACCTCCAGGGCTAGCTAGCGGGTGTATTTCTTCA", b"AAFFFJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJAJFJJAJJJJJJJFJAAJJJJJJJJJJ"),
+            ];
+            let build_bam46 = |out_p: &std::path::Path, src: &[RealCigRead46<'_>]| {
+                let mut recs = Vec::with_capacity(src.len());
+                for &(qname, flag, start_1, cigar_ops, seq, qual_ascii) in src {
+                    let phred: Vec<u8> = qual_ascii.iter().map(|b| b.saturating_sub(33)).collect();
+                    recs.push(mk_contig_rec(
+                        qname,
+                        0,
+                        if (flag & 0x10) != 0 {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        start_1,
+                        cigar_ops,
+                        seq.to_vec(),
+                        phred,
+                        None,
+                    ));
+                }
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(out_p, &[("chr7", ref46.len())], recs).expect("m_w46");
+            };
+            build_bam46(&bam46_t, &t_reads46);
+            build_bam46(&bam46_n, &n_reads46);
+        }
+
+        // Switch 48 (index 47, `continuous_pstd_qstd` — Issue #160 Wave-8):
+        // Real-data provenance: FDA SEQC2 `FFX_IL_T_24h_1` (`GRCh38` `chr12:6983350-6983820`,
+        // local `292` == `chr12:6983641 G>A` in `fixtures/v120/v120_real_loci.tsv.gz`).
+        let (fa47, bam47) = {
+            let loci = common::v120_real_loci();
+            let ffpe_ref = loci
+                .refs
+                .get("seqc2_ffpe_6983641")
+                .expect("seqc2_ffpe_6983641 ref");
+            let ffpe_sams = loci
+                .sam_groups
+                .get("seqc2_ffpe_6983641")
+                .expect("seqc2_ffpe_6983641 sams");
+            let selected: Vec<&str> = ffpe_sams.iter().map(String::as_str).collect();
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "m_w47", ffpe_ref, &selected)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 42 switches across the 4 laws!
+        // Exhaustively execute all 48 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -13089,6 +13369,78 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                42 => Config {
+                    reference: fa42.to_string_lossy().into_owned(),
+                    bam: bam42.to_string_lossy().into_owned(),
+                    sample: "S_W42".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr20:65-95".to_string()),
+                    vcf_all_alleles: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                43 => Config {
+                    reference: fa43.to_string_lossy().into_owned(),
+                    bam: bam43.to_string_lossy().into_owned(),
+                    sample: "S_W43".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr8:145-170".to_string()),
+                    vcf_all_alleles: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                44 => Config {
+                    reference: fa44.to_string_lossy().into_owned(),
+                    bam: bam44.to_string_lossy().into_owned(),
+                    sample: "S_W44".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr20:40-260".to_string()),
+                    vcf_all_alleles: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                45 => Config {
+                    reference: fa45.to_string_lossy().into_owned(),
+                    bam: bam45.to_string_lossy().into_owned(),
+                    sample: "S_W45".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr8:59730-59750".to_string()),
+                    min_reads: 1,
+                    read_pos: 0.0,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                46 => Config {
+                    reference: fa46.to_string_lossy().into_owned(),
+                    bam: format!("{}|{}", bam46_t.display(), bam46_n.display()),
+                    sample: "W46_T|W46_N".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr7:130-150".to_string()),
+                    vcf_all_alleles: true,
+                    fisher: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                47 => Config {
+                    reference: fa47.to_string_lossy().into_owned(),
+                    bam: bam47.to_string_lossy().into_owned(),
+                    sample: "S_W47".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr12:280-310".to_string()),
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -13318,6 +13670,33 @@ mod vcf_all_alleles_and_compat_off {
                     }
                     41 => rows.iter().any(|r| {
                         r.starts_with("chr17\t319\t.\tG\tA\t") && r.contains(";DP=8;VD=4;")
+                    }),
+                    42 => rows.iter().any(|r| {
+                        r.starts_with("chr20\t74\t.\tT\tTTG\t") && r.contains(";HICNT=2;HICOV=4;")
+                    }),
+                    43 => {
+                        rows.iter().any(|r| r.starts_with("chr8\t156\t.\tAT\tCC\t"))
+                            && rows.iter().any(|r| r.starts_with("chr8\t157\t.\tT\tC\t"))
+                    }
+                    44 => !rows.iter().any(|r| r.contains(";TYPE=Insertion;")),
+                    45 => rows.iter().any(|r| {
+                        r.starts_with("chr8\t59739\t.\tT\tC\t")
+                            && r.split('\t')
+                                .nth(6)
+                                .is_some_and(|flt| flt.split(';').any(|f| f == "p8"))
+                    }),
+                    46 => rows
+                        .iter()
+                        .any(|r| r.starts_with("chr7\t137\t") && r.contains("STATUS=LikelyLOH;")),
+                    47 => rows.iter().any(|r| {
+                        r.split('\t')
+                            .nth(7)
+                            .and_then(|info| {
+                                info.split(';')
+                                    .find_map(|kv| kv.strip_prefix("PSTD="))
+                                    .and_then(|v| v.parse::<f64>().ok())
+                            })
+                            .is_some_and(|sd| sd > 1.0)
                     }),
                     _ => unreachable!(),
                 }
@@ -15936,6 +16315,206 @@ mod vcf_all_alleles_and_compat_off {
         assert!(
             tiled_query_calls <= 12,
             "dedup=true across 4 tiles must reuse ext_feed per tile instead of re-opening O(K) times per pre-tile read (got QueryRegionCalls={tiled_query_calls})"
+        );
+    }
+
+    /// Real-data provenance: NIST GIAB `HG008-T` (`GRCh38` `chr3:127561340-127561660`, local `157` ==
+    /// `chr3:127561496 C>CA`, `MSI=12.0, MSILEN=1`), replaying verbatim `A00529` forward (`134M1I16M`)
+    /// and reverse (`43M1I107M`) stutter reads + `A00593` `151M` wild-type reads (`AF = 2/212 = 0.0094 < 0.01`)
+    /// across end-to-end single-sample, duplex-tagged (`aD:i:2, bD:i:2`), and paired somatic / LOH VCF runs.
+    #[test]
+    fn wave8_switch46_end_to_end_vcf_msi12_stutter_and_paired_loh_preservation() {
+        use noodles::sam::alignment::record::data::field::Tag;
+        use noodles::sam::alignment::record_buf::data::field::Value;
+        use vardictrust_core::config::{CompatProfile, VcfThreshold};
+
+        let dir = TempDir::new().expect("tempdir");
+        let ref_c3: &[u8] = b"AAAAAATTAGCCGGGCGAGGTGGCGGGTGCCTGTAGTCCCAGCTAGCTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCTGGGAGGCAGAGCTTGCAGCGAGCCAAGATTGTGCCACTGCACTCCAGCCTAGGCGACAGAGTGAGACTCTGTCAAAAAAAAAAAGAAGAAGGAGAATCTGCAGAAGGAGTGAGAATTCAGGTTCTGTGATGTCACCTCACCGTTCCCAATGCAATGCTGATTTTCCCCTTAGGTGTGCCTGCTCTGTGGAGCCACCACTGTCTATTACAGTTTTAGGAACCCAGCTGCTCCCCAGGC";
+        let fa_c3 = write_multi_contig_fasta(dir.path(), "sw46_c3", &[("chr3", ref_c3)]);
+
+        let wt_fwd = (
+            "A00593:751:HVWWFDSX7:2:1256:23366:33786",
+            0u16,
+            43usize,
+            b"CTAGCTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCTGGGAGGCAGAGCTTGCAGCGAGCCAAGATTGTGCCACTGCACTCCAGCCTAGGCGACAGAGTGAGACTCTGTCAAAAAAAAAAAGAAGAAGGAGAATCTGCAGAAGGAG".as_slice(),
+            b"F,FFFFFF,FFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFF,FFF:FFFFFFFFFFFFFFF:F:F:FFFF,FF,FF,:FFFF:F:FFF:F:FFF,F,FFFFFFFFF:FFFFFFFF,:,,FFFF,FFF,FFF".as_slice(),
+        );
+        let wt_rev = (
+            "A00593:751:HVWWFDSX7:2:2429:9444:20259",
+            16u16,
+            41usize,
+            b"AGCTAGCTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCTGGGAGGCAGAGCTTGCAGCGAGCCAAGATTGTGCCACTGCACTCCAGCCTAGGCGACAGAGTGAGACTCTGTCAAAAAAAAAAAGAAGAAGGAGAATCTGCAGAAGG".as_slice(),
+            b"F,FF:,FF:FF,FFF,F::FFFFF,FFFFF:,F:F:FFF,FFFF:F::,FFF:FFFFFFFFF:F,FFFFFFFFFFFF:FFFF::FFF,FF:FFFFFFF:FFF,FFF:FF::FFFFF,FFFFFFFFFFFFFFFFFFFFFF,:FFFFFFFFFF".as_slice(),
+        );
+        let ins_fwd = (
+            "A00529:715:HM2CNDSX7:2:2130:2184:30671",
+            99u16,
+            24usize,
+            &[(134usize, Kind::Match), (1, Kind::Insertion), (16, Kind::Match)][..],
+            b"CGGGTGCCTGTAGTCCCAGCTAGCTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCTGGGAGGCAGAGCTTGCAGCGAGCCAAGATTGTGCCACTGCACTCCAGCCTAGGCGACAGAGTGAGACTCTGTCAAAAAAAAAAAAGAAGA".as_slice(),
+            b"FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF,FFFFFFFF,F:,F:,".as_slice(),
+        );
+        let ins_rev = (
+            "A00529:715:HM2CNDSX7:2:1210:10610:31328",
+            147u16,
+            115usize,
+            &[(43usize, Kind::Match), (1, Kind::Insertion), (107, Kind::Match)][..],
+            b"GTTCCACTGCAATCCAGCCTAGGCGAAAGATTGATACTCTGTCAAAAAAAAAAAAGAAGAAGGAGAATCTGCAGAAGGAGTGAGAATTCAGGTTCTGTGATGTCACCTCACCGTTCCCAATGCAATGCTGATTTTCCCCTTAGGTGTGCCT".as_slice(),
+            b",F,:FF,,FF,,,:F,,:F,:,F:,,,F,,,,F,,,:,F,:F,FFFFFFFFFFFFFFFF:FFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".as_slice(),
+        );
+
+        let build_stutter_bam =
+            |stem: &str, with_duplex: bool, n_ins_copies: usize, n_wt_pairs: usize| {
+                let p = dir.path().join(format!("{stem}.bam"));
+                let mut recs = Vec::new();
+                for k in 0..n_wt_pairs {
+                    for &(qn, flg, st, sq, ql) in &[wt_fwd, wt_rev] {
+                        let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                        recs.push(mk_contig_rec(
+                            &format!("{qn}_{k}"),
+                            0,
+                            if (flg & 0x10) != 0 {
+                                Flags::REVERSE_COMPLEMENTED
+                            } else {
+                                Flags::empty()
+                            },
+                            st,
+                            &[(sq.len(), Kind::Match)],
+                            sq.to_vec(),
+                            phred,
+                            None,
+                        ));
+                    }
+                }
+                for c_idx in 0..n_ins_copies {
+                    for &(qn, flg, st, cig, sq, ql) in &[ins_fwd, ins_rev] {
+                        let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                        let mut r = mk_contig_rec(
+                            &format!("{qn}_{c_idx}"),
+                            0,
+                            if (flg & 0x10) != 0 {
+                                Flags::REVERSE_COMPLEMENTED
+                            } else {
+                                Flags::empty()
+                            },
+                            st,
+                            cig,
+                            sq.to_vec(),
+                            phred,
+                            None,
+                        );
+                        if with_duplex {
+                            r.data_mut().insert(Tag::new(b'c', b'D'), Value::Int32(4));
+                            r.data_mut().insert(Tag::new(b'a', b'D'), Value::Int32(2));
+                            r.data_mut().insert(Tag::new(b'b', b'D'), Value::Int32(2));
+                        }
+                        recs.push(r);
+                    }
+                }
+                recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+                write_multi_contig_bam(&p, &[("chr3", ref_c3.len())], recs)
+                    .expect("write stutter bam");
+                p
+            };
+
+        // 105 WT pairs (210 reads) + 1 ins pair (2 reads) => DP = 212, VD = 2, AF = 0.0094 < 0.01
+        let bam_stutter = build_stutter_bam("stutter_nodup", false, 1, 105);
+        let bam_duplex = build_stutter_bam("stutter_dup", true, 1, 105);
+        // Pure WT BAM (20 reads, VD = 0) & het BAM (8 ins + 12 WT = 20 reads, VD = 8, AF = 0.40)
+        let bam_wt = build_stutter_bam("wt_only", false, 0, 10);
+        let bam_het = build_stutter_bam("het_norm", false, 4, 6);
+
+        let single_cfg = |bam_p: &std::path::Path, compat: CompatProfile| Config {
+            reference: fa_c3.to_string_lossy().into_owned(),
+            bam: bam_p.to_string_lossy().into_owned(),
+            sample: "HG008".to_string(),
+            sample_explicit: true,
+            region: Some("chr3:145-175".to_string()),
+            min_reads: 2,
+            freq: 0.005,
+            af_threshold: 0.005,
+            vcf_af: Some(VcfThreshold::new(0.005)),
+            vcf_min_vd: Some(VcfThreshold::new(2)),
+            compat,
+            ..Config::default()
+        };
+
+        // Single-sample non-duplex: PASS in vardictjava, MSI12 under Switch 46 & COMPAT_OFF
+        let vcf_vj = run_core_vcf(&single_cfg(&bam_stutter, COMPAT_VARDICTJAVA_1_8_3)).unwrap();
+        assert!(
+            extract_variants(&vcf_vj)
+                .iter()
+                .any(|r| r.starts_with("chr3\t157\t.\tC\tCA\t") && r.contains("\tPASS\t")),
+            "default parity must keep PASS on <1% MSI=12 stutter, got:\n{vcf_vj}"
+        );
+        for compat in [CompatProfile::only_switch(45).unwrap(), COMPAT_OFF] {
+            let vcf_s46 = run_core_vcf(&single_cfg(&bam_stutter, compat)).unwrap();
+            assert!(
+                extract_variants(&vcf_s46)
+                    .iter()
+                    .any(|r| r.starts_with("chr3\t157\t.\tC\tCA\t") && r.contains("\tMSI12\t")),
+                "Switch 46 must filter <1% MSI=12 non-duplex stutter with MSI12, got:\n{vcf_s46}"
+            );
+        }
+
+        // Single-sample duplex-confirmed (Switch 42 + Switch 46 in COMPAT_OFF): PASS preserved!
+        let vcf_dup = run_core_vcf(&single_cfg(&bam_duplex, COMPAT_OFF)).unwrap();
+        assert!(
+            extract_variants(&vcf_dup)
+                .iter()
+                .any(|r| r.starts_with("chr3\t157\t.\tC\tCA\t") && r.contains("\tPASS\t")),
+            "duplex_cnt >= 1 under COMPAT_OFF must preserve PASS on sub-1% duplex indel, got:\n{vcf_dup}"
+        );
+
+        // Paired somatic stutter (`bam_stutter | bam_wt`): MSI12 under COMPAT_OFF
+        let paired_som_vcf = run_core_vcf(&Config {
+            reference: fa_c3.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_stutter.display(), bam_wt.display()),
+            sample: "T|N".to_string(),
+            sample_explicit: true,
+            region: Some("chr3:145-175".to_string()),
+            fisher: true,
+            min_reads: 2,
+            freq: 0.005,
+            af_threshold: 0.005,
+            vcf_af: Some(VcfThreshold::new(0.005)),
+            vcf_min_vd: Some(VcfThreshold::new(2)),
+            compat: COMPAT_OFF,
+            ..Config::default()
+        })
+        .unwrap();
+        assert!(
+            extract_variants(&paired_som_vcf)
+                .iter()
+                .any(|r| r.starts_with("chr3\t157\t.\tC\tCA\t") && r.contains("\tMSI12\t")),
+            "paired somatic <1% MSI=12 stutter must receive MSI12 under COMPAT_OFF, got:\n{paired_som_vcf}"
+        );
+
+        // Paired germline LOH (`bam_wt | bam_het`, tumor VD=0 / AF=0.0, normal AF=0.40, StrongLOH under --paired-strict):
+        // MUST NOT receive MSI12!
+        let paired_loh_vcf = run_core_vcf(&Config {
+            reference: fa_c3.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_wt.display(), bam_het.display()),
+            sample: "T|N".to_string(),
+            sample_explicit: true,
+            region: Some("chr3:145-175".to_string()),
+            fisher: true,
+            vcf_paired_strict: true,
+            min_reads: 2,
+            freq: 0.005,
+            af_threshold: 0.005,
+            compat: COMPAT_OFF,
+            ..Config::default()
+        })
+        .unwrap();
+        let loh_rows = extract_variants(&paired_loh_vcf);
+        assert!(
+            loh_rows.iter().any(|r| {
+                r.starts_with("chr3\t157\t.\tC\tCA\t")
+                    && r.contains("STATUS=StrongLOH;")
+                    && !r.split('\t').nth(6).unwrap().contains("MSI12")
+            }),
+            "paired StrongLOH indel with tumor AF=0.0 must never receive MSI12, got:\n{paired_loh_vcf}"
         );
     }
 }

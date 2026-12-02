@@ -214,6 +214,20 @@ struct CommonFieldFlags {
     is_ref_allele: bool,
 }
 
+#[inline]
+fn sample_sd_from_m2(m2: f64, cnt: i32) -> f64 {
+    if cnt <= 1 || !m2.is_finite() || m2 <= 0.0 {
+        0.0
+    } else {
+        let sd = (m2 / f64::from(cnt - 1)).max(0.0).sqrt();
+        if sd.is_finite() {
+            sd
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Fill the fields shared by every create_variant/create_insertion record
 /// (ToVarsBuilder.java's common tvref initialization).
 #[allow(clippy::too_many_arguments)]
@@ -251,8 +265,10 @@ fn fill_common_fields(
     }
     tvref.mean_position = pmean;
     tvref.pstd = cnt.pstd;
+    tvref.pstd_sd = sample_sd_from_m2(cnt.p_m2, cnt.cnt);
     tvref.mean_quality = qmean;
     tvref.qstd = cnt.qstd;
+    tvref.qstd_sd = sample_sd_from_m2(cnt.q_m2, cnt.cnt);
     tvref.mean_mapping_quality = mqmean;
     tvref.hq_lq_ratio = hicnt as f64 / if locnt != 0 { locnt as f64 } else { 0.5 };
     tvref.shift3 = 0;
@@ -333,6 +349,7 @@ fn fill_common_fields(
     let (f1, f2) = resolve_orientation_counts(cnt.f1r2, cnt.f2r1, cnt.duplex_cnt, orient_cap);
     tvref.f1r2 = f1;
     tvref.f2r1 = f2;
+    tvref.duplex_cnt = cnt.duplex_cnt;
 }
 
 enum SortedKeySlice<'a> {
@@ -452,12 +469,24 @@ fn merge_variation_into_ref(
 ) {
     if dst.cnt == 0 && dst.extracnt == 0 && dst.fwd == 0 && dst.rev == 0 {
         *dst = src.clone();
+        if dst.cnt <= 1 || !dst.p_m2.is_finite() || dst.p_m2 < 0.0 {
+            dst.p_m2 = 0.0;
+        }
+        if dst.cnt <= 1 || !dst.q_m2.is_finite() || dst.q_m2 < 0.0 {
+            dst.q_m2 = 0.0;
+        }
         return;
     }
     if src.cnt > 0 {
         dst.pstd = dst.pstd || src.pstd || dst.pp != src.pp;
         dst.qstd = dst.qstd || src.qstd || dst.pq != src.pq;
     }
+    dst.p_m2 = crate::variations::util::chan_combine_m2(
+        dst.cnt, dst.pmean, dst.p_m2, src.cnt, src.pmean, src.p_m2,
+    );
+    dst.q_m2 = crate::variations::util::chan_combine_m2(
+        dst.cnt, dst.qmean, dst.q_m2, src.cnt, src.qmean, src.q_m2,
+    );
     dst.cnt = dst.cnt.saturating_add(src.cnt);
     dst.fwd = dst.fwd.saturating_add(src.fwd);
     dst.rev = dst.rev.saturating_add(src.rev);
@@ -1271,7 +1300,7 @@ impl<'a> ToVarsBuilder<'a> {
 
     fn calc_hicov(
         &self,
-        _insertion_variations: Option<&crate::variations::VariationMap>,
+        insertion_variations: Option<&crate::variations::VariationMap>,
         non_insertion_variations: &crate::variations::VariationMap,
     ) -> i32 {
         let reconcile_strand_hq = self.config.compat.reconcile_strand_and_hq_sums;
@@ -1291,6 +1320,24 @@ impl<'a> ToVarsBuilder<'a> {
                 val.hicnt
             };
             hicov = hicov.saturating_add(h);
+        }
+        if self.config.compat.insertion_hicov_and_local_amp_dp {
+            if let Some(ins_vars) = insertion_variations {
+                for (key, val) in &ins_vars.map {
+                    if key.strip_prefix('+').unwrap_or(key).is_empty() {
+                        continue;
+                    }
+                    let h = if reconcile_strand_hq {
+                        let vd = val.cnt.max(0);
+                        val.hicnt.max(0).min(vd)
+                    } else if clamp_nonneg {
+                        val.hicnt.max(0)
+                    } else {
+                        val.hicnt
+                    };
+                    hicov = hicov.saturating_add(h);
+                }
+            }
         }
         hicov
     }
@@ -1783,23 +1830,35 @@ impl<'a> ToVarsBuilder<'a> {
                 if cnt.cnt == 0 || (only_tile_planted && !cnt.tile_planted) {
                     continue;
                 }
+                let local_amp = self.config.compat.insertion_hicov_and_local_amp_dp
+                    && description_string.contains('&');
+                let mut ins_pos_cov = total_pos_coverage;
                 let mut ttcov = total_pos_coverage;
                 if description_string.contains('&') {
                     if let Some(&cov_next) = position
                         .checked_add(1)
                         .and_then(|next_pos| ref_coverage.get(&next_pos))
                     {
-                        total_pos_coverage = cov_next;
+                        if local_amp {
+                            ins_pos_cov = cov_next;
+                        } else {
+                            total_pos_coverage = cov_next;
+                        }
                         ttcov = cov_next;
                     }
                 }
+                let cov_slot = if local_amp {
+                    &mut ins_pos_cov
+                } else {
+                    &mut total_pos_coverage
+                };
                 let _ = self.adjust_insertion_coverage_and_next_ref(
                     orig_non_ins,
                     overlay,
                     ref_coverage,
                     position,
                     cnt,
-                    &mut total_pos_coverage,
+                    cov_slot,
                     ttcov,
                 );
             }
@@ -1824,6 +1883,7 @@ impl<'a> ToVarsBuilder<'a> {
         if let Some(insertion_variations) = insertion_variants.get(&position) {
             let insertion_description_strings =
                 SortedKeySlice::new(insertion_variations.map.keys(), None);
+            let local_ins_hicov = self.config.compat.insertion_hicov_and_local_amp_dp;
 
             for &description_string in insertion_description_strings.as_slice() {
                 if description_string
@@ -1837,13 +1897,19 @@ impl<'a> ToVarsBuilder<'a> {
                     if cnt.cnt == 0 || (only_tile_planted && !cnt.tile_planted) {
                         continue;
                     }
+                    let local_amp = local_ins_hicov && description_string.contains('&');
+                    let mut ins_pos_cov = total_pos_coverage;
                     let mut ttcov = total_pos_coverage;
                     if description_string.contains('&') {
                         if let Some(&cov_next) = position
                             .checked_add(1)
                             .and_then(|next_pos| ref_coverage.get(&next_pos))
                         {
-                            total_pos_coverage = cov_next;
+                            if local_amp {
+                                ins_pos_cov = cov_next;
+                            } else {
+                                total_pos_coverage = cov_next;
+                            }
                             ttcov = cov_next;
                         }
                     }
@@ -1875,22 +1941,36 @@ impl<'a> ToVarsBuilder<'a> {
                         exact_binary_half_even,
                     );
 
+                    let cov_slot = if local_amp {
+                        &mut ins_pos_cov
+                    } else {
+                        &mut total_pos_coverage
+                    };
                     ttcov = self.adjust_insertion_coverage_and_next_ref(
                         orig_non_ins,
                         overlay,
                         ref_coverage,
                         position,
                         cnt,
-                        &mut total_pos_coverage,
+                        cov_slot,
                         ttcov,
                     );
 
-                    if hicov < hicnt {
-                        hicov = hicnt;
-                    }
-                    if reconcile_dp || reconcile_strand_hq {
-                        hicov = hicov.max(0);
-                    }
+                    let var_hicov = if local_ins_hicov {
+                        let mut hc = hicov.max(hicnt);
+                        if reconcile_dp || reconcile_strand_hq {
+                            hc = hc.max(0);
+                        }
+                        hc
+                    } else {
+                        if hicov < hicnt {
+                            hicov = hicnt;
+                        }
+                        if reconcile_dp || reconcile_strand_hq {
+                            hicov = hicov.max(0);
+                        }
+                        hicov
+                    };
 
                     let mut tvref = Variant::empty_internal();
                     fill_common_fields(
@@ -1905,7 +1985,7 @@ impl<'a> ToVarsBuilder<'a> {
                         mapping_quality,
                         hicnt,
                         locnt,
-                        hicov,
+                        var_hicov,
                         duprate,
                         CommonFieldFlags {
                             exact_binary_half_even,
@@ -1918,6 +1998,9 @@ impl<'a> ToVarsBuilder<'a> {
                             is_ref_allele: false,
                         },
                     );
+                    if local_amp && !reconcile_dp {
+                        tvref.total_pos_cov = ttcov;
+                    }
 
                     if self.config.debug {
                         // ports Variant.debugVariantsContentInsertion (Variant.java:261-266)
@@ -2006,6 +2089,57 @@ impl<'a> ToVarsBuilder<'a> {
         });
     }
 
+    #[inline]
+    fn lookup_next_pos_ref_counts(
+        &self,
+        position: i32,
+        orig_non_ins: &crate::javamap::JavaHashMap<i32, crate::variations::VariationMap>,
+        overlay: &rustc_hash::FxHashMap<i32, crate::variations::VariationMap>,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let next_pos = position.checked_add(1)?;
+        let ref_base_next = self.effective_ref_base_i32(next_pos)?;
+        let mut buf = [0u8; 4];
+        let ref_base_next_str: &str = (ref_base_next as char).encode_utf8(&mut buf);
+        if let Some(next_ov) = overlay.get(&next_pos) {
+            let tpref = next_ov.map.get(ref_base_next_str)?;
+            let rd_next = tpref.fwd.max(0).saturating_add(tpref.rev.max(0));
+            let (rf1, rf2) =
+                resolve_orientation_counts(tpref.f1r2, tpref.f2r1, tpref.duplex_cnt, rd_next);
+            return Some((tpref.fwd, tpref.rev, rf1, rf2));
+        }
+        let orig_next = orig_non_ins.get(&next_pos)?;
+        if self.config.compat.sanitize_iupac_alt_alleles {
+            let mut sum_f: i32 = 0;
+            let mut sum_r: i32 = 0;
+            let mut sum_f1: u32 = 0;
+            let mut sum_f2: u32 = 0;
+            let mut sum_dup: u32 = 0;
+            let mut any = false;
+            for (k, v) in &orig_next.map {
+                if is_sw26_iupac_ref_key(k, ref_base_next) {
+                    sum_f = sum_f.saturating_add(v.fwd);
+                    sum_r = sum_r.saturating_add(v.rev);
+                    sum_f1 = sum_f1.saturating_add(v.f1r2);
+                    sum_f2 = sum_f2.saturating_add(v.f2r1);
+                    sum_dup = sum_dup.saturating_add(v.duplex_cnt);
+                    any = true;
+                }
+            }
+            if any {
+                let rd_next = sum_f.max(0).saturating_add(sum_r.max(0));
+                let (rf1, rf2) = resolve_orientation_counts(sum_f1, sum_f2, sum_dup, rd_next);
+                return Some((sum_f, sum_r, rf1, rf2));
+            }
+            None
+        } else {
+            let tpref = orig_next.map.get(ref_base_next_str)?;
+            let rd_next = tpref.fwd.max(0).saturating_add(tpref.rev.max(0));
+            let (rf1, rf2) =
+                resolve_orientation_counts(tpref.f1r2, tpref.f2r1, tpref.duplex_cnt, rd_next);
+            Some((tpref.fwd, tpref.rev, rf1, rf2))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_reference_variants(
         &self,
@@ -2048,60 +2182,13 @@ impl<'a> ToVarsBuilder<'a> {
         let mut total_pos_coverage_adj = total_pos_coverage;
 
         if total_pos_coverage_adj > ref_coverage.get(&position).copied().unwrap_or(0) {
-            if let Some(next_pos) = position.checked_add(1) {
-                if let Some(ref_base_next) = self.effective_ref_base_i32(next_pos) {
-                    let mut buf = [0u8; 4];
-                    let ref_base_next_str: &str = (ref_base_next as char).encode_utf8(&mut buf);
-                    if let Some(next_ov) = overlay.get(&next_pos) {
-                        if let Some(tpref) = next_ov.map.get(ref_base_next_str) {
-                            reference_forward_coverage_adj = tpref.fwd;
-                            reference_reverse_coverage_adj = tpref.rev;
-                            let rd_next = tpref.fwd.max(0).saturating_add(tpref.rev.max(0));
-                            (reference_f1r2_adj, reference_f2r1_adj) = resolve_orientation_counts(
-                                tpref.f1r2,
-                                tpref.f2r1,
-                                tpref.duplex_cnt,
-                                rd_next,
-                            );
-                        }
-                    } else if let Some(orig_next) = orig_non_ins.get(&next_pos) {
-                        if self.config.compat.sanitize_iupac_alt_alleles {
-                            let mut sum_f: i32 = 0;
-                            let mut sum_r: i32 = 0;
-                            let mut sum_f1: u32 = 0;
-                            let mut sum_f2: u32 = 0;
-                            let mut sum_dup: u32 = 0;
-                            let mut any = false;
-                            for (k, v) in &orig_next.map {
-                                if is_sw26_iupac_ref_key(k, ref_base_next) {
-                                    sum_f = sum_f.saturating_add(v.fwd);
-                                    sum_r = sum_r.saturating_add(v.rev);
-                                    sum_f1 = sum_f1.saturating_add(v.f1r2);
-                                    sum_f2 = sum_f2.saturating_add(v.f2r1);
-                                    sum_dup = sum_dup.saturating_add(v.duplex_cnt);
-                                    any = true;
-                                }
-                            }
-                            if any {
-                                reference_forward_coverage_adj = sum_f;
-                                reference_reverse_coverage_adj = sum_r;
-                                let rd_next = sum_f.max(0).saturating_add(sum_r.max(0));
-                                (reference_f1r2_adj, reference_f2r1_adj) =
-                                    resolve_orientation_counts(sum_f1, sum_f2, sum_dup, rd_next);
-                            }
-                        } else if let Some(tpref) = orig_next.map.get(ref_base_next_str) {
-                            reference_forward_coverage_adj = tpref.fwd;
-                            reference_reverse_coverage_adj = tpref.rev;
-                            let rd_next = tpref.fwd.max(0).saturating_add(tpref.rev.max(0));
-                            (reference_f1r2_adj, reference_f2r1_adj) = resolve_orientation_counts(
-                                tpref.f1r2,
-                                tpref.f2r1,
-                                tpref.duplex_cnt,
-                                rd_next,
-                            );
-                        }
-                    }
-                }
+            if let Some((nf, nr, nf1, nf2)) =
+                self.lookup_next_pos_ref_counts(position, orig_non_ins, overlay)
+            {
+                reference_forward_coverage_adj = nf;
+                reference_reverse_coverage_adj = nr;
+                reference_f1r2_adj = nf1;
+                reference_f2r1_adj = nf2;
             }
         }
 
@@ -2815,6 +2902,29 @@ impl<'a> ToVarsBuilder<'a> {
                 drop(genotype1_current_inner);
                 drop(genotype2);
 
+                let is_amp_ins_next = self.config.compat.insertion_hicov_and_local_amp_dp
+                    && vref.description.starts_with('+')
+                    && vref.description.contains('&')
+                    && !canonical_symbolic_sv_locked
+                    && position
+                        .checked_add(1)
+                        .is_some_and(|np| ref_coverage.contains_key(&np));
+                let (var_ref_fwd, var_ref_rev, var_ref_f1r2, var_ref_f2r1, var_base_dp) =
+                    if is_amp_ins_next {
+                        let (nf, nr, nf1, nf2) = self
+                            .lookup_next_pos_ref_counts(position, orig_non_ins, overlay)
+                            .unwrap_or((0, 0, 0, 0));
+                        (nf, nr, nf1, nf2, vref.total_pos_cov)
+                    } else {
+                        (
+                            reference_forward_coverage_adj,
+                            reference_reverse_coverage_adj,
+                            reference_f1r2_adj,
+                            reference_f2r1_adj,
+                            total_pos_coverage_adj,
+                        )
+                    };
+
                 let exact_binary_half_even = self.config.compat.exact_binary_half_even;
                 if self.config.compat.reconcile_vd_dp || self.config.compat.reconcile_rd_vd_dp {
                     if vref.pos_coverage < 0 {
@@ -2823,14 +2933,14 @@ impl<'a> ToVarsBuilder<'a> {
                     if vref.hicnt < 0 {
                         vref.hicnt = 0;
                     }
-                    let mut final_dp = total_pos_coverage_adj
+                    let mut final_dp = var_base_dp
                         .max(vref.total_pos_cov)
                         .max(vref.pos_coverage)
                         .max(0);
                     if self.config.compat.reconcile_rd_vd_dp {
-                        let rd_vd_sum = reference_forward_coverage_adj
+                        let rd_vd_sum = var_ref_fwd
                             .max(0)
-                            .saturating_add(reference_reverse_coverage_adj.max(0))
+                            .saturating_add(var_ref_rev.max(0))
                             .saturating_add(vref.pos_coverage.max(0));
                         final_dp = final_dp.max(rd_vd_sum);
                     }
@@ -2885,7 +2995,7 @@ impl<'a> ToVarsBuilder<'a> {
                     vref.frequency =
                         round_half_even_compat(vref.frequency, 4, exact_binary_half_even);
                     vref.hi_freq = round_half_even_compat(vref.hi_freq, 4, exact_binary_half_even);
-                    vref.total_pos_cov = total_pos_coverage_adj;
+                    vref.total_pos_cov = var_base_dp;
                 }
                 validate_ref_allele_compat_in_place(
                     &mut refallele,
@@ -2908,10 +3018,10 @@ impl<'a> ToVarsBuilder<'a> {
                 vref.ref_allele = refallele;
                 vref.var_allele = varallele;
                 vref.genotype = Some(genotype);
-                vref.ref_fwd_cov = reference_forward_coverage_adj;
-                vref.ref_rev_cov = reference_reverse_coverage_adj;
-                vref.ref_f1r2 = reference_f1r2_adj;
-                vref.ref_f2r1 = reference_f2r1_adj;
+                vref.ref_fwd_cov = var_ref_fwd;
+                vref.ref_rev_cov = var_ref_rev;
+                vref.ref_f1r2 = var_ref_f1r2;
+                vref.ref_f2r1 = var_ref_f2r1;
 
                 let ref_bias = variations_at_pos
                     .ref_variant
@@ -3084,6 +3194,7 @@ impl<'a> ToVarsBuilder<'a> {
         vref.rev = 0;
         vref.f1r2 = 0;
         vref.f2r1 = 0;
+        vref.duplex_cnt = 0;
         let rd_cap = vref
             .ref_fwd_cov
             .max(0)
@@ -3159,6 +3270,7 @@ impl<'a> ToVarsBuilder<'a> {
             let (af1, af2) = clamp_orientation_pair(vref.f1r2, vref.f2r1, vd);
             vref.f1r2 = af1;
             vref.f2r1 = af2;
+            vref.duplex_cnt = vref.duplex_cnt.min(u32::try_from(vd.max(0)).unwrap_or(0));
             let rd = vref
                 .ref_fwd_cov
                 .max(0)
@@ -6961,6 +7073,23 @@ mod tests {
             0.0
         );
 
+        let mut cfg_no43 = cfg_leg.clone();
+        cfg_no43.compat = crate::config::CompatProfile {
+            insertion_hicov_and_local_amp_dp: false,
+            ..crate::config::COMPAT_OFF
+        };
+        let aligned_no43 = ToVarsBuilder::new(&ref_genome, &region, &chr_lengths, &cfg_no43)
+            .build_aligned_variants(&vd);
+        let no43_snv = aligned_no43
+            .get(&10)
+            .unwrap()
+            .variants
+            .iter()
+            .find(|v| v.description == "G")
+            .unwrap();
+        assert_eq!(no43_snv.hicov, 20_000);
+        assert_eq!(no43_snv.hi_freq, 0.0001);
+
         let mut cfg_off = cfg_leg.clone();
         cfg_off.compat = crate::config::COMPAT_OFF;
         let aligned_off = ToVarsBuilder::new(&ref_genome, &region, &chr_lengths, &cfg_off)
@@ -6977,9 +7106,13 @@ mod tests {
             .find(|v| v.description == "+T")
             .unwrap();
         assert_eq!(off_snv.frequency, 0.0001);
-        assert_eq!(off_snv.hi_freq, 0.0001);
+        // Under Switch 43, calc_hicov sums A (19_999) + G (1) + +T (1) = 20_001 -> 1/20_001 < 5e-5.
+        assert_eq!(off_snv.hicov, 20_001);
+        assert_eq!(off_snv.hi_freq, 0.0);
         assert_eq!(off_snv.extra_freq, 0.0001);
         assert_eq!(off_ins.frequency, 0.0001);
+        assert_eq!(off_ins.hicov, 20_001);
+        assert_eq!(off_ins.hi_freq, 0.0);
         assert!(off_snv.debug.contains("G:1:F-1:R-0:0.0001:"));
         assert!(off_snv.debug.contains("I+T:1:F-1:R-0:0.0001:"));
         assert_eq!(
@@ -7275,11 +7408,29 @@ mod tests {
             assert_eq!(rv.extra_freq, 0.4667);
         }
 
-        // Un-updated ref_variant on pos 75 (when !pileup) also clamps hicnt >= 0 and hicov >= hicnt,
-        // and negative ref hicnt (-1) does not deflate SNV "G"'s hicov below 4!
+        // Un-updated ref_variant on pos 75 (when !pileup) also clamps hicnt >= 0 and hicov >= hicnt;
+        // without Switch 43 hicov == 4 (SNV "G" only), while under COMPAT_OFF (Switch 43 active)
+        // calc_hicov sums clamped ref (0) + SNV "G" (4) + insertion "+AT" (11) = 15!
+        let mut no43_som_cfg = off_som_cfg.clone();
+        no43_som_cfg.compat = crate::config::CompatProfile {
+            insertion_hicov_and_local_amp_dp: false,
+            ..crate::config::COMPAT_OFF
+        };
+        let no43_keep = ToVarsBuilder::new(&ref_genome, &region, &chr_lengths, &no43_som_cfg)
+            .build_aligned_variants_with_ref_mode(&ref_vd, RefSiteMode::KeepAll);
+        let no43_snv75 = no43_keep
+            .get(&75)
+            .unwrap()
+            .variants
+            .iter()
+            .find(|v| v.description == "G")
+            .unwrap();
+        assert_eq!(no43_snv75.hicov, 4);
+        assert_eq!(no43_snv75.hi_freq, 1.0);
+
         let off_rv75_unupdated = off_keep.get(&75).unwrap().ref_variant.as_ref().unwrap();
         assert_eq!(off_rv75_unupdated.hicnt, 0);
-        assert_eq!(off_rv75_unupdated.hicov, 4);
+        assert_eq!(off_rv75_unupdated.hicov, 15);
         assert_eq!(off_rv75_unupdated.hi_freq, 0.0);
         let off_snv75 = off_keep
             .get(&75)
@@ -7288,9 +7439,19 @@ mod tests {
             .iter()
             .find(|v| v.description == "G")
             .unwrap();
+        let off_ins75 = off_keep
+            .get(&75)
+            .unwrap()
+            .variants
+            .iter()
+            .find(|v| v.description == "+AT")
+            .unwrap();
         assert_eq!(off_snv75.hicnt, 4);
-        assert_eq!(off_snv75.hicov, 4);
-        assert_eq!(off_snv75.hi_freq, 1.0);
+        assert_eq!(off_snv75.hicov, 15);
+        assert_eq!(off_snv75.hi_freq, 0.2667);
+        assert_eq!(off_ins75.hicnt, 11);
+        assert_eq!(off_ins75.hicov, 15);
+        assert_eq!(off_ins75.hi_freq, 0.7333);
 
         // -p pileup + Amplicon (`collect_reference_variants:2107`) reconciles ref_variant DP to 25
         // and recomputes extra_freq losslessly from raw_extracnt = 15 -> 15 / 25 = 0.6!
@@ -7307,7 +7468,7 @@ mod tests {
         assert_eq!(pa_rv75.ref_fwd_cov, 7);
         assert_eq!(pa_rv75.ref_rev_cov, 7);
         assert_eq!(pa_rv75.hicnt, 0);
-        assert_eq!(pa_rv75.hicov, 4);
+        assert_eq!(pa_rv75.hicov, 15);
         assert_eq!(pa_rv75.hi_freq, 0.0);
         assert_eq!(pa_rv75.extra_freq, 0.6);
 
@@ -9350,5 +9511,296 @@ mod tests {
         let (f1, f2) = clamp_orientation_pair_u64(u64::MAX, u64::MAX - 1, 9);
         assert!(f1 >= 0 && f2 >= 0 && f1 + f2 <= 9, "got ({f1}, {f2})");
         assert_eq!((f1, f2), (5, 4));
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` GRCh38 `2x250` `chr20:19262980-19263110`
+    /// (`chr20:19263033` `T>TTGTGTGTGTG` `+TGTGTGTGTG` & `T>TTG` `+TG` STR) and
+    /// `chr20:23748865-23748990` (`chr20:23748917` `T>TAC` `+AC` & `chr20:23748918` `G>ACA`
+    /// `+AC&A`), plus `SRR6109255` `duplex_cnt`.
+    #[test]
+    fn wave8_switch43_and_48_hg002_19263033_hicov_23748918_amp_dp_welford_sd_and_duplex_cnt() {
+        let seq_19263033 = b"CAGACACGCCCCTTTGTTCCTAGAATCCCTCGCTCCATCACCCACTCCAGCCTTTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTGTTTTCTGTTGACCCCCCCACGTTTGTTCCTGTTTCTTTC";
+        let mut ref_g1 = Reference::new();
+        ref_g1.loaded_regions.push(crate::reference::LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 19_262_980,
+            sequence_end: 19_263_110,
+        });
+        ref_g1
+            .reference_sequences
+            .insert("chr20".to_string(), seq_19263033.to_vec());
+        ref_g1.region_sequences.push(seq_19263033.to_vec());
+        let chr_lengths = HashMap::from([("chr20".to_string(), 64_444_167usize)]);
+        let reg1 = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(19_263_000),
+            end: Pos1(19_263_080),
+            gene: "HG002".to_string(),
+            amplicon: None,
+        };
+
+        let pos1 = 19_263_033i32;
+        let mut vd1 = VariationData::new();
+        vd1.ref_coverage.insert(pos1, 66);
+        let mut vm1 = VariationMap::new();
+        let mut ref1 = Variation::new();
+        ref1.cnt = 23;
+        ref1.hicnt = 20;
+        ref1.locnt = 3;
+        ref1.fwd = 11;
+        ref1.rev = 12;
+        ref1.pmean = 84.0 * 23.0;
+        ref1.qmean = 36.0 * 23.0;
+        ref1.mqmean = 70.0 * 23.0;
+        ref1.pstd = true;
+        ref1.qstd = true;
+        ref1.duplex_cnt = 4;
+        vm1.map.insert("T".to_string(), ref1);
+        // Also add an IUPAC 'W'->'T' ref alias on a separate locus to verify merge_variation_into_ref Welford merge
+        vd1.non_insertion_variants.insert(pos1, vm1);
+
+        let mut ins1 = VariationMap::new();
+        let mut ins_short = Variation::new();
+        for &(tp, q) in &[
+            (60, 38.0),
+            (64, 38.0),
+            (68, 38.0),
+            (70, 38.0),
+            (72, 39.0),
+            (75, 39.0),
+            (78, 38.0),
+            (80, 38.0),
+            (82, 38.0),
+            (84, 39.0),
+            (86, 38.0),
+            (88, 39.0),
+            (90, 38.0),
+            (92, 38.0),
+        ] {
+            ins_short.add_cnt(true, tp, q, 70, 1.7, 22.5);
+        }
+        ins_short.fwd = 2;
+        ins_short.rev = 12;
+        ins_short.pstd = true;
+        ins_short.qstd = true;
+        ins_short.duplex_cnt = 3;
+        let want_short_psd = (ins_short.p_m2 / 13.0).sqrt();
+        let want_short_qsd = (ins_short.q_m2 / 13.0).sqrt();
+
+        let mut ins_long = Variation::new();
+        ins_long.cnt = 27;
+        ins_long.hicnt = 27;
+        ins_long.fwd = 14;
+        ins_long.rev = 13;
+        ins_long.pmean = 92.4 * 27.0;
+        ins_long.qmean = 37.2 * 27.0;
+        ins_long.mqmean = 70.0 * 27.0;
+        ins_long.pstd = true;
+        ins_long.qstd = true;
+        ins_long.duplex_cnt = 6;
+        ins1.map.insert("+TG".to_string(), ins_short);
+        ins1.map.insert("+TGTGTGTGTG".to_string(), ins_long);
+        vd1.insertion_variants.insert(pos1, ins1);
+
+        // Default --compat=vardictjava: calc_hicov skips insertions (20) and mutates hicov to 27 on +TGTGTGTGTG
+        let cfg_vj1 = Config::default();
+        let b_vj1 = ToVarsBuilder::new(&ref_g1, &reg1, &chr_lengths, &cfg_vj1);
+        let al_vj1 = b_vj1.build_aligned_variants(&vd1);
+        let vj1_vars = &al_vj1.get(&pos1).unwrap().variants;
+        let vj_short = vj1_vars.iter().find(|v| v.var_allele == "TTG").unwrap();
+        let vj_long = vj1_vars
+            .iter()
+            .find(|v| v.var_allele == "TTGTGTGTGTG")
+            .unwrap();
+        assert_eq!((vj_short.hicov, vj_short.hi_freq), (20, 0.7));
+        assert_eq!((vj_long.hicov, vj_long.hi_freq), (27, 1.0));
+
+        // Switch 43 isolated (only_switch(42)) and full COMPAT_OFF: HICOV = 20 + 14 + 27 = 61 on both alleles
+        for compat in [
+            crate::config::CompatProfile::only_switch(42).unwrap(),
+            crate::config::COMPAT_OFF,
+        ] {
+            let cfg = Config {
+                compat,
+                ..Config::default()
+            };
+            let b = ToVarsBuilder::new(&ref_g1, &reg1, &chr_lengths, &cfg);
+            let al = b.build_aligned_variants(&vd1);
+            let vars = &al.get(&pos1).unwrap().variants;
+            let sw_short = vars.iter().find(|v| v.var_allele == "TTG").unwrap();
+            let sw_long = vars.iter().find(|v| v.var_allele == "TTGTGTGTGTG").unwrap();
+            assert_eq!(sw_short.hicov, 61);
+            assert_eq!(sw_short.hi_freq, 0.2295);
+            assert_eq!(sw_long.hicov, 61);
+            assert_eq!(sw_long.hi_freq, 0.4426);
+            assert_eq!(sw_short.duplex_cnt, 3);
+            assert_eq!(sw_long.duplex_cnt, 6);
+            assert!((sw_short.pstd_sd - want_short_psd).abs() < 1e-12);
+            assert!((sw_short.qstd_sd - want_short_qsd).abs() < 1e-12);
+        }
+
+        // Locus 2: HG002 chr20:23748917 (+AC) + chr20:23748918 (+AC&A -> G>ACA)
+        let seq_23748918 = b"AGTACATGAACACGTACACATCCATGCATACACGGCTCCCCACATACCCACCTGCACACACACACCCTCCAAACATGTGTAGGGCAGAGGCTGACACATACGCACCCCTCTGCAGTGCATGACTGG";
+        let mut ref_g2 = Reference::new();
+        ref_g2.loaded_regions.push(crate::reference::LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 23_748_865,
+            sequence_end: 23_748_990,
+        });
+        ref_g2
+            .reference_sequences
+            .insert("chr20".to_string(), seq_23748918.to_vec());
+        ref_g2.region_sequences.push(seq_23748918.to_vec());
+        let reg2 = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(23_748_880),
+            end: Pos1(23_748_960),
+            gene: "HG002".to_string(),
+            amplicon: None,
+        };
+
+        let pos2 = 23_748_917i32;
+        let mut vd2 = VariationData::new();
+        vd2.ref_coverage.insert(pos2, 90);
+        vd2.ref_coverage.insert(pos2 + 1, 85);
+
+        let mut vm2 = VariationMap::new();
+        let mut ref2 = Variation::new();
+        ref2.cnt = 12;
+        ref2.hicnt = 8;
+        ref2.locnt = 4;
+        ref2.fwd = 3;
+        ref2.rev = 9;
+        ref2.f1r2 = 5;
+        ref2.f2r1 = 7;
+        ref2.pmean = 50.0 * 12.0;
+        ref2.qmean = 32.0 * 12.0;
+        ref2.mqmean = 70.0 * 12.0;
+        vm2.map.insert("T".to_string(), ref2);
+        vd2.non_insertion_variants.insert(pos2, vm2);
+
+        let mut vm2_next = VariationMap::new();
+        let mut snv_next = Variation::new();
+        snv_next.cnt = 16;
+        snv_next.hicnt = 4;
+        snv_next.locnt = 12;
+        snv_next.fwd = 2;
+        snv_next.rev = 14;
+        snv_next.pmean = 51.9 * 16.0;
+        snv_next.qmean = 17.9 * 16.0;
+        snv_next.mqmean = 70.0 * 16.0;
+        vm2_next.map.insert("A".to_string(), snv_next);
+        vd2.non_insertion_variants.insert(pos2 + 1, vm2_next);
+
+        let mut ins2 = VariationMap::new();
+        let mut ins_ac = Variation::new();
+        ins_ac.cnt = 9;
+        ins_ac.hicnt = 9;
+        ins_ac.rev = 9;
+        ins_ac.pmean = 47.8 * 9.0;
+        ins_ac.qmean = 27.6 * 9.0;
+        ins_ac.mqmean = 70.0 * 9.0;
+        ins_ac.pstd = true;
+        ins_ac.qstd = true;
+
+        let mut ins_amp = Variation::new();
+        ins_amp.cnt = 71;
+        ins_amp.hicnt = 71;
+        ins_amp.extracnt = 2;
+        ins_amp.fwd = 34;
+        ins_amp.rev = 37;
+        ins_amp.pmean = 57.1 * 71.0;
+        ins_amp.qmean = 37.6 * 71.0;
+        ins_amp.mqmean = 70.0 * 71.0;
+        ins_amp.pstd = true;
+        ins_amp.qstd = true;
+        ins_amp.duplex_cnt = 5;
+        ins2.map.insert("+AC".to_string(), ins_ac);
+        ins2.map.insert("+AC&A".to_string(), ins_amp);
+        vd2.insertion_variants.insert(pos2, ins2);
+
+        for compat in [
+            crate::config::CompatProfile::only_switch(42).unwrap(),
+            crate::config::COMPAT_OFF,
+        ] {
+            let cfg = Config {
+                compat,
+                ..Config::default()
+            };
+            let b = ToVarsBuilder::new(&ref_g2, &reg2, &chr_lengths, &cfg);
+            let al = b.build_aligned_variants(&vd2);
+            let vars = &al.get(&pos2).unwrap().variants;
+            let v_ac = vars.iter().find(|v| v.var_allele == "TAC").unwrap();
+            let v_aca = vars.iter().find(|v| v.var_allele == "ACA").unwrap();
+
+            assert_eq!(
+                (
+                    v_ac.start_pos,
+                    v_ac.total_pos_cov,
+                    v_ac.frequency,
+                    v_ac.ref_fwd_cov,
+                    v_ac.ref_rev_cov
+                ),
+                (pos2, 90, 0.1, 3, 9),
+                "non-& insertion +AC at 23748917 must retain DP=90 and 23748917 ref counts (3, 9)"
+            );
+            assert_eq!(
+                (
+                    v_aca.start_pos,
+                    v_aca.total_pos_cov,
+                    v_aca.frequency,
+                    v_aca.ref_fwd_cov,
+                    v_aca.ref_rev_cov,
+                    v_aca.ref_f1r2,
+                    v_aca.ref_f2r1,
+                    v_aca.duplex_cnt,
+                ),
+                (pos2 + 1, 85, 0.8353, 0, 0, 0, 0, 5),
+                "&-insertion +AC&A shifted to 23748918 must keep DP=85 and 23748918 ref counts (0, 0)"
+            );
+
+            // Single-position builder (apply_prev_insertion_overlay) must match full-map build
+            for check_p in [pos2, pos2 + 1] {
+                let s = b
+                    .build_vars_at_position_with_ref_mode(&vd2, check_p, RefSiteMode::DropAll)
+                    .unwrap();
+                let m = al.get(&check_p).unwrap();
+                assert_eq!(s.variants.len(), m.variants.len());
+                for (sv, mv) in s.variants.iter().zip(m.variants.iter()) {
+                    assert_eq!(sv.total_pos_cov, mv.total_pos_cov);
+                    assert_eq!(sv.ref_fwd_cov, mv.ref_fwd_cov);
+                    assert_eq!(sv.ref_rev_cov, mv.ref_rev_cov);
+                    assert_eq!(sv.hicov, mv.hicov);
+                }
+            }
+        }
+
+        // Also verify merge_variation_into_ref Chan parallel Welford merge on IUPAC 'W' -> 'T'
+        let mut ref_t = Variation::new();
+        for &(tp, q) in &[(40, 35.0), (80, 37.0), (110, 39.0)] {
+            ref_t.add_cnt(false, tp, q, 70, 0.0, 22.5);
+        }
+        let mut alias_w = Variation::new();
+        for &(tp, q) in &[(60, 36.0), (100, 40.0)] {
+            alias_w.add_cnt(true, tp, q, 70, 0.0, 22.5);
+        }
+        let mut all_five = Variation::new();
+        for &(tp, q) in &[(40, 35.0), (80, 37.0), (110, 39.0), (60, 36.0), (100, 40.0)] {
+            all_five.add_cnt(false, tp, q, 70, 0.0, 22.5);
+        }
+        merge_variation_into_ref(&mut ref_t, &alias_w);
+        assert_eq!(ref_t.cnt, 5);
+        assert!(
+            (ref_t.p_m2 - all_five.p_m2).abs() < 1e-10,
+            "merge_variation_into_ref p_m2={}, want {}",
+            ref_t.p_m2,
+            all_five.p_m2
+        );
+        assert!(
+            (ref_t.q_m2 - all_five.q_m2).abs() < 1e-10,
+            "merge_variation_into_ref q_m2={}, want {}",
+            ref_t.q_m2,
+            all_five.q_m2
+        );
     }
 }

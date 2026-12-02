@@ -2,33 +2,15 @@
 //! Ports var2vcf_valid.pl.
 
 use crate::config::Config;
-use crate::output::table::{push_java_rounded_compat, push_keep_compat, push_stripped_compat};
+use crate::output::table::{
+    clean_nonneg_sd, push_java_rounded_compat, push_keep_compat, push_stripped_compat,
+    push_vcf_rounded,
+};
 use crate::regions::Region;
 use crate::variations::Variant;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-
-/// Push a rounded float into `buf` matching the active pipeline:
-/// - With `--fisher` (`fisher == true`), `var2vcf_*.pl` consumes Java's
-///   `Utils.getRoundedValueToPrint` strings directly without an intermediate R step
-///   (preserving trailing `.` on fractional values that round to integers, e.g. `"2."`).
-/// - Without `--fisher` (`fisher == false`), `teststrandbias.R` / `testsomatic.R`
-///   parses numeric columns and `write.table` strips both trailing zeros and trailing `.`.
-#[inline]
-fn push_vcf_rounded(
-    buf: &mut String,
-    fisher: bool,
-    value: f64,
-    digits: i32,
-    exact_binary_half_even: bool,
-) {
-    if fisher {
-        push_java_rounded_compat(buf, value, digits, exact_binary_half_even);
-    } else {
-        push_stripped_compat(buf, value, digits, exact_binary_half_even);
-    }
-}
 
 fn validate_vcf_header_inputs(config: &Config) -> io::Result<()> {
     if config.preset.is_some() && config.compat.target != crate::config::CompatTarget::Off {
@@ -1196,6 +1178,33 @@ impl<'a> ValidThresholds<'a> {
     }
 }
 
+/// Monomer homopolymer repeat-unit count window (`8.0..=12.0`) targeted by `Switch 46` `MSI12` stutter filtering.
+const STUTTER_MONOMER_MSI_RANGE: std::ops::RangeInclusive<f64> = 8.0..=12.0;
+/// Maximum rounded allele frequency (`< 0.01`) for non-duplex monomer stutter filtering (`Switch 46`).
+const STUTTER_MONOMER_MAX_AF: f64 = 0.01;
+
+#[inline]
+fn sw46_monomer_stutter_msi12(
+    config: &Config,
+    msint: i32,
+    msi_rounded: f64,
+    af_rounded: f64,
+    ref_allele: &str,
+    var_allele: &str,
+    duplex_cnt: u32,
+) -> bool {
+    let ref_len = ref_allele.len();
+    let var_len = var_allele.len();
+    config.compat.spliced_overhang_and_homopolymer_filter
+        && msint == 1
+        && STUTTER_MONOMER_MSI_RANGE.contains(&msi_rounded)
+        && af_rounded < STUTTER_MONOMER_MAX_AF
+        && duplex_cnt == 0
+        && ref_len.abs_diff(var_len) == 1
+        && ref_len.min(var_len) == 1
+        && (var_allele.starts_with(ref_allele) || ref_allele.starts_with(var_allele))
+}
+
 #[inline]
 fn has_non_fisher_valid_filter(
     variant: &Variant,
@@ -1232,9 +1241,22 @@ fn has_non_fisher_valid_filter(
 
     let len_diff = variant.ref_allele.len().abs_diff(variant.var_allele.len());
     if usize::try_from(variant.msint).ok() == Some(len_diff) {
+        let long_msi_c1 = hiaf <= 0.275
+            && msi >= 13.0
+            && (!config.compat.insertion_hicov_and_local_amp_dp || variant.msint == 1);
+        let sw46_msi12 = sw46_monomer_stutter_msi12(
+            config,
+            variant.msint,
+            msi,
+            af,
+            &variant.ref_allele,
+            &variant.var_allele,
+            variant.duplex_cnt,
+        );
         if (msi > thr.msi && variant.msint > 1 && af < 0.2)
             || (msi >= 13.0 && variant.msint == 1 && af <= 0.275)
-            || (hiaf <= 0.275 && msi >= 13.0)
+            || sw46_msi12
+            || long_msi_c1
             || (hiaf <= 0.2 && msi >= 8.0 && variant.msint > 1)
         {
             return true;
@@ -1483,7 +1505,17 @@ fn collect_valid_filters_into<'a>(
     let len_matches_msint = usize::try_from(variant.msint).ok() == Some(len_diff);
     let msi_check1 = msi > thr.msi && variant.msint > 1 && af < 0.2 && len_matches_msint;
     let msi_check2 = msi >= 13.0 && variant.msint == 1 && af <= 0.275 && len_matches_msint;
-    if msi_check1 || msi_check2 {
+    let msi_check3 = len_matches_msint
+        && sw46_monomer_stutter_msi12(
+            config,
+            variant.msint,
+            msi,
+            af,
+            &variant.ref_allele,
+            &variant.var_allele,
+            variant.duplex_cnt,
+        );
+    if msi_check1 || msi_check2 || msi_check3 {
         let tag = match config.vcf_msi.as_ref() {
             Some(t) => format_float_filter_tag(s_msi, "MSI", t, 12.0),
             None => FilterTag::Text("MSI12"),
@@ -1497,9 +1529,10 @@ fn collect_valid_filters_into<'a>(
         filters.push(FilterTag::Text("Bias"));
     }
 
-    if len_matches_msint
-        && ((hiaf <= 0.275 && msi >= 13.0) || (hiaf <= 0.2 && msi >= 8.0 && variant.msint > 1))
-    {
+    let long_msi_c1 = hiaf <= 0.275
+        && msi >= 13.0
+        && (!config.compat.insertion_hicov_and_local_amp_dp || variant.msint == 1);
+    if len_matches_msint && (long_msi_c1 || (hiaf <= 0.2 && msi >= 8.0 && variant.msint > 1)) {
         filters.push(FilterTag::Text("LongMSI"));
     }
 
@@ -1764,10 +1797,32 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     crate::util::push_i32(buf, variant.rev);
     buf.push_str(";PMEAN=");
     push_vcf_rounded(buf, config.fisher, variant.mean_position, 1, exact_tie);
-    buf.push_str(if variant.pstd { ";PSTD=1" } else { ";PSTD=0" });
+    if config.compat.continuous_pstd_qstd {
+        buf.push_str(";PSTD=");
+        push_vcf_rounded(
+            buf,
+            config.fisher,
+            clean_nonneg_sd(variant.pstd_sd),
+            1,
+            exact_tie,
+        );
+    } else {
+        buf.push_str(if variant.pstd { ";PSTD=1" } else { ";PSTD=0" });
+    }
     buf.push_str(";QUAL=");
     push_vcf_rounded(buf, config.fisher, variant.mean_quality, 1, exact_tie);
-    buf.push_str(if variant.qstd { ";QSTD=1" } else { ";QSTD=0" });
+    if config.compat.continuous_pstd_qstd {
+        buf.push_str(";QSTD=");
+        push_vcf_rounded(
+            buf,
+            config.fisher,
+            clean_nonneg_sd(variant.qstd_sd),
+            1,
+            exact_tie,
+        );
+    } else {
+        buf.push_str(if variant.qstd { ";QSTD=1" } else { ";QSTD=0" });
+    }
     buf.push_str(";SBF=");
     push_vcf_rounded(buf, config.fisher, sbf, 5, exact_tie);
     // ports var2vcf_valid.pl:147-151 + :236 interpolation: "Inf" → 0; a value in
@@ -3096,6 +3151,7 @@ fn paired_qual_col(vd1: i32, qual1: f64, vd2: i32, qual2: f64, nonnegative_means
 struct PairedSampleFmtOpts {
     fisher: bool,
     exact_binary_half_even: bool,
+    continuous_pstd_qstd: bool,
     emit_vd_ad: bool,
     orientation_bias: bool,
 }
@@ -3143,11 +3199,31 @@ fn push_paired_sample_field(
     buf.push(':');
     push_vcf_rounded(buf, fisher, v.mean_position, 1, exact_binary_half_even);
     buf.push(':');
-    buf.push(if v.pstd { '1' } else { '0' });
+    if opts.continuous_pstd_qstd {
+        push_vcf_rounded(
+            buf,
+            fisher,
+            clean_nonneg_sd(v.pstd_sd),
+            1,
+            exact_binary_half_even,
+        );
+    } else {
+        buf.push(if v.pstd { '1' } else { '0' });
+    }
     buf.push(':');
     push_vcf_rounded(buf, fisher, v.mean_quality, 1, exact_binary_half_even);
     buf.push(':');
-    buf.push(if v.qstd { '1' } else { '0' });
+    if opts.continuous_pstd_qstd {
+        push_vcf_rounded(
+            buf,
+            fisher,
+            clean_nonneg_sd(v.qstd_sd),
+            1,
+            exact_binary_half_even,
+        );
+    } else {
+        buf.push(if v.qstd { '1' } else { '0' });
+    }
     buf.push(':');
     push_vcf_rounded(buf, fisher, sbf, 5, exact_binary_half_even);
     buf.push(':');
@@ -3206,6 +3282,7 @@ fn paired_sample_field_into(
         PairedSampleFmtOpts {
             fisher,
             exact_binary_half_even: false,
+            continuous_pstd_qstd: false,
             emit_vd_ad: true,
             orientation_bias: false,
         },
@@ -3512,6 +3589,16 @@ pub fn format_paired_vcf_record(
         if usize::try_from(end_var.msint).ok() == Some(len_diff) && !has_msi {
             if (msi > eff_msi && msilen > 1.0 && af1 < 0.35 && af2 < 0.35)
                 || (msi > 12.0 && msilen == 1.0 && af1 < 0.35 && af2 < 0.35)
+                || (status.contains("Somatic")
+                    && sw46_monomer_stutter_msi12(
+                        config,
+                        end_var.msint,
+                        msi,
+                        af1,
+                        &v1.ref_allele,
+                        v1_var_allele,
+                        v1.duplex_cnt,
+                    ))
             {
                 push_msi = true;
             }
@@ -3733,6 +3820,7 @@ pub fn format_paired_vcf_record(
     let sample_opts = PairedSampleFmtOpts {
         fisher: config.fisher,
         exact_binary_half_even: exact_tie,
+        continuous_pstd_qstd: config.compat.continuous_pstd_qstd,
         emit_vd_ad: !(config.compat.strict_vcf_ad_number_r && alt_is_dot),
         orientation_bias: config.orientation_bias.is_some(),
     };
@@ -9580,6 +9668,520 @@ mod tests {
         assert!(
             sci_hdr_s.contains("AF < 1e-12, SOB >= 0.80, OBP < 1e-15"),
             "sub-1e-10 non-zero thresholds must preserve scientific notation (never '0'):\n{sci_hdr_s}"
+        );
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` `chr20:19263033` `T>TTG` (`MSILEN=2, MSI=20,
+    /// HIAF=0.2295, AF=0.2121`) and `Colo829_DUPDiscSV` `chr20:47131663 <DUP>` / realigned indel
+    /// (`pstd = true`, synthetic `pstd_sd = 0.0`).
+    #[test]
+    fn wave8_switch43_longmsi_msint1_and_switch48_continuous_pstd_qstd_with_realigned_sv_guard() {
+        let reg = Region {
+            chr: "chr20".to_string(),
+            start: crate::types::Pos1(19_263_000),
+            end: crate::types::Pos1(19_263_080),
+            gene: "HG002".to_string(),
+            amplicon: None,
+        };
+
+        // 1. Switch 43 LongMSI Clause 1 restriction to msint == 1:
+        // HG002 chr20:19263033 T>TTG has msint=2 == len_diff=2, msi=20.0 >= 13.0, hiaf=0.2295 <= 0.275 (> 0.20), af=0.2121 >= 0.20
+        let mut hg002_str = p2_variant();
+        hg002_str.start_pos = 19_263_033;
+        hg002_str.end_pos = 19_263_033;
+        hg002_str.ref_allele = "T".to_string();
+        hg002_str.var_allele = "TTG".to_string();
+        hg002_str.var_type = "Insertion".to_string();
+        hg002_str.total_pos_cov = 66;
+        hg002_str.pos_coverage = 14;
+        hg002_str.hicnt = 14;
+        hg002_str.hicov = 61;
+        hg002_str.frequency = 0.2121;
+        hg002_str.hi_freq = 0.2295;
+        hg002_str.msi = 20.0;
+        hg002_str.msint = 2;
+        hg002_str.left_seq = "TCCATCACCCACTCCAGCCT".to_string();
+        hg002_str.right_seq = "TGTGTGTGTGTGTGTGTGTG".to_string();
+        hg002_str.pstd = true;
+        hg002_str.qstd = true;
+        hg002_str.pstd_sd = 10.42;
+        hg002_str.qstd_sd = 0.47;
+
+        let mut scratch = String::new();
+        let cfg_vj = Config::default();
+        assert_eq!(
+            filter_variant(&hg002_str, &cfg_vj, 0, None, 1.0, "1.0"),
+            vec!["LongMSI"]
+        );
+        let mut pass_only_vj = cfg_vj.clone();
+        pass_only_vj.vcf_pass_only = true;
+        assert!(matches!(
+            build_single_vcf_event(&mut scratch, &hg002_str, &reg, &pass_only_vj, None),
+            SingleVcfEvent::Skip
+        ));
+
+        for compat in [
+            crate::config::CompatProfile::only_switch(42).unwrap(),
+            crate::config::COMPAT_OFF,
+        ] {
+            let mut cfg = Config {
+                compat,
+                ..Config::default()
+            };
+            assert!(
+                filter_variant(&hg002_str, &cfg, 0, None, 1.0, "1.0").is_empty(),
+                "HG002 chr20:19263033 T>TTG (msint=2, hiaf=0.2295 > 0.20) must PASS under Switch 43"
+            );
+            cfg.vcf_pass_only = true;
+            assert!(matches!(
+                build_single_vcf_event(&mut scratch, &hg002_str, &reg, &cfg, None),
+                SingleVcfEvent::Record(_)
+            ));
+        }
+
+        // Monomer homopolymer (msint == 1, msi == 13.0, hiaf == 0.2295, af == 0.28) MUST still fire LongMSI!
+        let mut monomer = hg002_str.clone();
+        monomer.var_allele = "TT".to_string();
+        monomer.msint = 1;
+        monomer.msi = 13.0;
+        monomer.frequency = 0.28; // > 0.275 so MSI12 doesn't fire, isolating LongMSI Clause 1
+        let cfg_off = Config {
+            compat: crate::config::COMPAT_OFF,
+            ..Config::default()
+        };
+        assert_eq!(
+            filter_variant(&monomer, &cfg_off, 0, None, 1.0, "1.0"),
+            vec!["LongMSI"]
+        );
+
+        // 2. Switch 48 Falsification Guard: Realigned SV / indel with `pstd = true, pstd_sd = 0.0`
+        // (`af = 0.15 < 0.35`, `vd = 3 < 5`) emits `PSTD=0` while `FILTER` stays `PASS` (NEVER `pSTD`)!
+        let mut realigned_sv = p2_variant();
+        realigned_sv.start_pos = 47_131_663;
+        realigned_sv.end_pos = 47_132_100;
+        realigned_sv.ref_allele = "G".to_string();
+        realigned_sv.var_allele = "<DUP>".to_string();
+        realigned_sv.var_type = "Duplication".to_string();
+        realigned_sv.sv = "4-12-1".to_string();
+        realigned_sv.total_pos_cov = 20;
+        realigned_sv.pos_coverage = 3;
+        realigned_sv.hicnt = 3;
+        realigned_sv.hicov = 20;
+        realigned_sv.frequency = 0.15;
+        realigned_sv.hi_freq = 0.15;
+        realigned_sv.pstd = true;
+        realigned_sv.qstd = true;
+        realigned_sv.pstd_sd = 0.0;
+        realigned_sv.qstd_sd = 0.0;
+
+        assert!(
+            filter_variant(&realigned_sv, &cfg_off, 0, None, 1.0, "1.0").is_empty(),
+            "realigned SV with pstd=true, pstd_sd=0.0 must NEVER get FILTER=pSTD"
+        );
+        let sv_line = format_vcf_record(&realigned_sv, &reg, &cfg_off, &[], 1.0, "1.0", None);
+        assert!(sv_line.contains("\tPASS\t"), "{sv_line}");
+        assert!(sv_line.contains(";PSTD=0;"), "{sv_line}");
+        assert!(sv_line.contains(";QSTD=0;"), "{sv_line}");
+
+        // Genuine single-position artifact (pstd = false, pstd_sd = 0.0, af = 0.15 < 0.35) MUST still fire pSTD!
+        let mut true_pstd0 = realigned_sv.clone();
+        true_pstd0.var_allele = "A".to_string();
+        true_pstd0.var_type = "SNV".to_string();
+        true_pstd0.sv.clear();
+        true_pstd0.pstd = false;
+        assert_eq!(
+            filter_variant(&true_pstd0, &cfg_off, 0, None, 1.0, "1.0"),
+            vec!["pSTD"]
+        );
+
+        // Paired somatic realigned indel (vd1 = 3 < 5, pstd = true, pstd_sd = 0.0) also stays PASS
+        let paired_realigned = somatic_sv(realigned_sv, Some(clean_normal()), "StrongSomatic");
+        let prec_sv = format_paired_vcf_record(&paired_realigned, "chr20", &cfg_off);
+        assert_eq!(prec_sv.filter_str(), "PASS", "{}", prec_sv.as_str());
+
+        // 3. Switch 48 continuous formatting in single INFO & paired FORMAT (R-mode vs --fisher)
+        let mut cont_t = hg002_str.clone();
+        cont_t.pstd_sd = 14.24;
+        cont_t.qstd_sd = 2.04;
+        let mut cont_n = clean_normal();
+        cont_n.pstd_sd = 9.0;
+        cont_n.qstd_sd = 1.56;
+        let cont_sv = somatic_sv(cont_t.clone(), Some(cont_n), "Germline");
+
+        for (fisher, want_q_t) in [(false, "2"), (true, "2.")] {
+            let mut cfg_sw48 = Config {
+                compat: crate::config::CompatProfile::only_switch(47).unwrap(),
+                fisher,
+                ..Config::default()
+            };
+            let srec = format_vcf_record(&cont_t, &reg, &cfg_sw48, &[], 1.0, "1.0", None);
+            assert!(
+                srec.contains(&format!(";PSTD=14.2;QUAL=35.5;QSTD={want_q_t};")),
+                "{srec}"
+            );
+            let prec = format_paired_vcf_record(&cont_sv, "chr20", &cfg_sw48);
+            let cols: Vec<&str> = prec.as_str().split('\t').collect();
+            assert!(
+                cols[9].contains(&format!(":14.2:35.5:{want_q_t}:")),
+                "tumor FORMAT: {}",
+                cols[9]
+            );
+            assert!(
+                cols[10].contains(":9:35:1.6:"),
+                "normal FORMAT: {}",
+                cols[10]
+            );
+
+            // Without Switch 48, boolean 1/0 is preserved byte-identically
+            cfg_sw48.compat = crate::config::CompatProfile::without_switch(47).unwrap();
+            let srec_bool = format_vcf_record(&cont_t, &reg, &cfg_sw48, &[], 1.0, "1.0", None);
+            assert!(
+                srec_bool.contains(";PSTD=1;QUAL=35.5;QSTD=1;"),
+                "{srec_bool}"
+            );
+        }
+    }
+
+    /// Real-data provenance:
+    /// 1. NIST GIAB `HG008-T` (`GRCh38` `chr3:127561496 C>CA`, `DP=217, VD=2, AF=0.0092, MSI=12.0,
+    ///    MSILEN=1, SHIFT3=11, LSEQ=GCGACAGAGTGAGACTCTGT, RSEQ=AAAAAAAAAAAGAAGAAGGA`) & paired
+    ///    `HG008-T|N` (`chr2:81146251 GT>G`, `STATUS=StrongSomatic, T: DP=218, VD=2, AF=0.0092`
+    ///    vs `N: DP=141, VD=0, AF=0.0, MSI=10.0, MSILEN=1, LSEQ=AAAAAAAAAGAGGGGGGGGG,
+    ///    RSEQ=TTTCTTTTCTACTGCATCAT`) `<1%` monomer `8 <= MSI <= 12` 1-bp stutter FPs;
+    /// 2. ENA `PRJNA412416` `SRR6109255` (`aD >= 1 && bD >= 1`, `duplex_cnt >= 1`) double-strand
+    ///    duplex confirmation immunity;
+    /// 3. FDA `SEQC2 HCC1395|HCC1395BL` (`chr22:50461328 GG>C`, `MSI=11.0, MSILEN=1`) `2bp -> 1bp`
+    ///    complex substitution immunity (`!starts_with`);
+    /// 4. FDA `SEQC2 HCC1395|HCC1395BL` (`chr7:151349026 CT>C` `STATUS=StrongLOH, T: DP=21, VD=0,
+    ///    AF=0.0` vs `N: DP=19, VD=3, AF=0.1579, MSI=11.0, MSILEN=1`, `chr7:151291925 CT>C`
+    ///    `STATUS=Deletion, MSI=12.0`, and `Germline`) paired LOH / germline preservation.
+    #[test]
+    fn wave8_switch46_vcf_msi12_monomer_stutter_filter_duplex_complex_and_loh_guards() {
+        let reg_c3 = Region {
+            chr: "chr3".to_string(),
+            start: crate::types::Pos1(127_561_400),
+            end: crate::types::Pos1(127_561_600),
+            gene: "HG008".to_string(),
+            amplicon: None,
+        };
+        let mut hg008_stutter_single = Variant::new();
+        hg008_stutter_single.start_pos = 127_561_496;
+        hg008_stutter_single.end_pos = 127_561_496;
+        hg008_stutter_single.ref_allele = "C".to_string();
+        hg008_stutter_single.var_allele = "CA".to_string();
+        hg008_stutter_single.var_type = "Insertion".to_string();
+        hg008_stutter_single.total_pos_cov = 217;
+        hg008_stutter_single.pos_coverage = 2;
+        hg008_stutter_single.ref_fwd_cov = 92;
+        hg008_stutter_single.ref_rev_cov = 107;
+        hg008_stutter_single.fwd = 1;
+        hg008_stutter_single.rev = 1;
+        hg008_stutter_single.hicnt = 2;
+        hg008_stutter_single.hicov = 190;
+        hg008_stutter_single.frequency = 0.0092;
+        hg008_stutter_single.hi_freq = 0.0105;
+        hg008_stutter_single.hq_lq_ratio = 4.0;
+        hg008_stutter_single.mean_position = 29.0;
+        hg008_stutter_single.mean_quality = 37.0;
+        hg008_stutter_single.mean_mapping_quality = 60.0;
+        hg008_stutter_single.nm = 2.7;
+        hg008_stutter_single.pstd = true;
+        hg008_stutter_single.qstd = false;
+        hg008_stutter_single.msi = 12.0;
+        hg008_stutter_single.msint = 1;
+        hg008_stutter_single.shift3 = 11;
+        hg008_stutter_single.bias = "2;2".to_string();
+        hg008_stutter_single.left_seq = "GCGACAGAGTGAGACTCTGT".to_string();
+        hg008_stutter_single.right_seq = "AAAAAAAAAAAGAAGAAGGA".to_string();
+        hg008_stutter_single.duplex_cnt = 0;
+
+        let base_single_cfg = Config {
+            freq: 0.005,
+            af_threshold: 0.005,
+            vcf_af: Some(crate::config::VcfThreshold::new(0.005)),
+            vcf_min_vd: Some(crate::config::VcfThreshold::new(2)),
+            ..Config::default()
+        };
+        let thr_vj = ValidThresholds::from_config(&base_single_cfg);
+
+        // 1. Default --compat=vardictjava & without_switch(45): PASS in both collect & has_non_fisher
+        for compat in [
+            crate::config::COMPAT_VARDICTJAVA_1_8_3,
+            crate::config::CompatProfile::without_switch(45).unwrap(),
+        ] {
+            let mut cfg = base_single_cfg.clone();
+            cfg.compat = compat;
+            assert!(
+                filter_variant(&hg008_stutter_single, &cfg, 0, None, 1.0, "1.16").is_empty(),
+                "without Switch 46, <1% MSI=12 monomer stutter stays PASS"
+            );
+            assert!(!has_non_fisher_valid_filter(
+                &hg008_stutter_single,
+                &cfg,
+                &thr_vj,
+                None
+            ));
+        }
+
+        // 2. Switch 46 (only_switch(45)) & COMPAT_OFF: fires MSI12 symmetrically in both single-sample paths & --pass-only
+        for compat in [
+            crate::config::CompatProfile::only_switch(45).unwrap(),
+            crate::config::COMPAT_OFF,
+        ] {
+            let mut cfg = base_single_cfg.clone();
+            cfg.compat = compat;
+            let thr = ValidThresholds::from_config(&cfg);
+            assert_eq!(
+                filter_variant(&hg008_stutter_single, &cfg, 0, None, 1.0, "1.16"),
+                vec!["MSI12"],
+                "Switch 46 must stamp MSI12 on <1% monomer 8<=MSI<=12 pure 1-bp stutter indel"
+            );
+            assert!(
+                has_non_fisher_valid_filter(&hg008_stutter_single, &cfg, &thr, None),
+                "has_non_fisher_valid_filter must match collect_valid_filters_into under --pass-only"
+            );
+            let mut cfg_pass = cfg.clone();
+            cfg_pass.vcf_pass_only = true;
+            let mut scratch = String::new();
+            assert!(matches!(
+                build_single_vcf_event(
+                    &mut scratch,
+                    &hg008_stutter_single,
+                    &reg_c3,
+                    &cfg_pass,
+                    None
+                ),
+                SingleVcfEvent::Skip
+            ));
+
+            // Boundary MSI = 8.0 also fires MSI12; MSI = 7.0 stays PASS; AF = 0.0100 stays PASS
+            let mut msi8 = hg008_stutter_single.clone();
+            msi8.msi = 8.0;
+            assert_eq!(
+                filter_variant(&msi8, &cfg, 0, None, 1.0, "1.16"),
+                vec!["MSI12"]
+            );
+            assert!(has_non_fisher_valid_filter(&msi8, &cfg, &thr, None));
+
+            let mut msi7 = hg008_stutter_single.clone();
+            msi7.msi = 7.0;
+            assert!(filter_variant(&msi7, &cfg, 0, None, 1.0, "1.16").is_empty());
+            assert!(!has_non_fisher_valid_filter(&msi7, &cfg, &thr, None));
+
+            let mut af_one_pct = hg008_stutter_single.clone();
+            af_one_pct.frequency = 0.01;
+            assert!(filter_variant(&af_one_pct, &cfg, 0, None, 1.0, "1.16").is_empty());
+            assert!(!has_non_fisher_valid_filter(&af_one_pct, &cfg, &thr, None));
+
+            // 3. Double-strand duplex confirmation (`duplex_cnt >= 1`) is 100% immune
+            let mut duplex_confirmed = hg008_stutter_single.clone();
+            duplex_confirmed.duplex_cnt = 1;
+            assert!(
+                filter_variant(&duplex_confirmed, &cfg, 0, None, 1.0, "1.16").is_empty(),
+                "duplex_cnt >= 1 must exempt real sub-1% duplex indel from MSI12"
+            );
+            assert!(!has_non_fisher_valid_filter(
+                &duplex_confirmed,
+                &cfg,
+                &thr,
+                None
+            ));
+
+            // 4. 2bp -> 1bp complex substitution (`GG>C`, len_diff == 1, min == 1, !starts_with) is 100% immune
+            let mut complex_gg_c = hg008_stutter_single.clone();
+            complex_gg_c.start_pos = 50_461_328;
+            complex_gg_c.end_pos = 50_461_329;
+            complex_gg_c.ref_allele = "GG".to_string();
+            complex_gg_c.var_allele = "C".to_string();
+            complex_gg_c.var_type = "Complex".to_string();
+            complex_gg_c.msi = 11.0;
+            complex_gg_c.msint = 1;
+            assert!(
+                filter_variant(&complex_gg_c, &cfg, 0, None, 1.0, "1.16").is_empty(),
+                "2bp->1bp complex GG>C must never be misclassified as a pure 1-bp monomer stutter indel"
+            );
+            assert!(!has_non_fisher_valid_filter(
+                &complex_gg_c,
+                &cfg,
+                &thr,
+                None
+            ));
+        }
+
+        // 5. Paired somatic mode: HG008-T|N chr2:81146251 GT>G (`StrongSomatic`, AF=0.0092, MSI=10.0)
+        //    fires MSI12 under Switch 46, stays PASS when duplex_cnt >= 1 or complex GG>C, and
+        //    100% preserves SEQC2 germline LOH / Deletion indels (`v1.frequency == 0.0`)!
+        let mut hg008_som_t = Variant::new();
+        hg008_som_t.start_pos = 81_146_251;
+        hg008_som_t.end_pos = 81_146_252;
+        hg008_som_t.ref_allele = "GT".to_string();
+        hg008_som_t.var_allele = "G".to_string();
+        hg008_som_t.var_type = "Deletion".to_string();
+        hg008_som_t.total_pos_cov = 218;
+        hg008_som_t.pos_coverage = 2;
+        hg008_som_t.ref_fwd_cov = 101;
+        hg008_som_t.ref_rev_cov = 113;
+        hg008_som_t.fwd = 2;
+        hg008_som_t.rev = 0;
+        hg008_som_t.hicnt = 2;
+        hg008_som_t.hicov = 163;
+        hg008_som_t.frequency = 0.0092;
+        hg008_som_t.hi_freq = 0.0123;
+        hg008_som_t.hq_lq_ratio = 4.0;
+        hg008_som_t.mean_position = 37.0;
+        hg008_som_t.mean_quality = 37.0;
+        hg008_som_t.mean_mapping_quality = 60.0;
+        hg008_som_t.nm = 0.5;
+        hg008_som_t.pstd = true;
+        hg008_som_t.qstd = true;
+        hg008_som_t.msi = 10.0;
+        hg008_som_t.msint = 1;
+        hg008_som_t.shift3 = 3;
+        hg008_som_t.bias = "2;0".to_string();
+        hg008_som_t.left_seq = "AAAAAAAAAGAGGGGGGGGG".to_string();
+        hg008_som_t.right_seq = "TTTCTTTTCTACTGCATCAT".to_string();
+
+        let mut hg008_som_n = Variant::new();
+        hg008_som_n.start_pos = 81_146_251;
+        hg008_som_n.end_pos = 81_146_251;
+        hg008_som_n.ref_allele = "G".to_string();
+        hg008_som_n.var_allele = "G".to_string();
+        hg008_som_n.total_pos_cov = 141;
+        hg008_som_n.pos_coverage = 0;
+        hg008_som_n.ref_fwd_cov = 60;
+        hg008_som_n.ref_rev_cov = 78;
+        hg008_som_n.bias = "2;0".to_string();
+
+        let paired_cfg_base = Config {
+            freq: 0.005,
+            af_threshold: 0.005,
+            vcf_af: Some(crate::config::VcfThreshold::new(0.005)),
+            vcf_min_vd: Some(crate::config::VcfThreshold::new(2)),
+            ..Config::default()
+        };
+        let som_stutter_sv = somatic_sv(
+            hg008_som_t.clone(),
+            Some(hg008_som_n.clone()),
+            "StrongSomatic",
+        );
+        assert_eq!(
+            format_paired_vcf_record(&som_stutter_sv, "chr2", &paired_cfg_base).filter_str(),
+            "PASS"
+        );
+
+        let mut paired_sw46 = paired_cfg_base.clone();
+        paired_sw46.compat = crate::config::CompatProfile::only_switch(45).unwrap();
+        assert_eq!(
+            format_paired_vcf_record(&som_stutter_sv, "chr2", &paired_sw46).filter_str(),
+            "MSI12",
+            "paired somatic <1% monomer 8<=MSI<=12 1-bp stutter FP must fire MSI12 under Switch 46"
+        );
+
+        // Paired duplex_cnt >= 1 immunity
+        let mut hg008_som_dup = hg008_som_t.clone();
+        hg008_som_dup.duplex_cnt = 2;
+        assert_eq!(
+            format_paired_vcf_record(
+                &somatic_sv(hg008_som_dup, Some(hg008_som_n.clone()), "StrongSomatic"),
+                "chr2",
+                &paired_sw46
+            )
+            .filter_str(),
+            "PASS"
+        );
+
+        // Paired 2bp->1bp GG>C complex immunity
+        let mut hg008_som_ggc = hg008_som_t.clone();
+        hg008_som_ggc.ref_allele = "GG".to_string();
+        hg008_som_ggc.var_allele = "C".to_string();
+        hg008_som_ggc.var_type = "Complex".to_string();
+        assert_eq!(
+            format_paired_vcf_record(
+                &somatic_sv(hg008_som_ggc, Some(hg008_som_n), "StrongSomatic"),
+                "chr2",
+                &paired_sw46
+            )
+            .filter_str(),
+            "PASS"
+        );
+
+        // Paired LOH / Germline / Deletion preservation (`v1.frequency == 0.0 < 0.01`, `!normal_clean`):
+        // SEQC2 HCC1395|BL `chr7:151349026 CT>C` (`T: DP=21, VD=0, AF=0.0` vs `N: DP=19, VD=3, AF=0.1579, MSI=11.0, MSILEN=1`)
+        let mut loh_t = Variant::new();
+        loh_t.start_pos = 151_349_026;
+        loh_t.end_pos = 151_349_027;
+        loh_t.ref_allele = "CT".to_string();
+        loh_t.var_allele = "C".to_string();
+        loh_t.var_type = "Deletion".to_string();
+        loh_t.total_pos_cov = 21;
+        loh_t.pos_coverage = 0;
+        loh_t.ref_fwd_cov = 14;
+        loh_t.ref_rev_cov = 7;
+        loh_t.frequency = 0.0;
+        loh_t.mean_position = 19.9;
+        loh_t.mean_quality = 40.8;
+        loh_t.mean_mapping_quality = 60.0;
+        loh_t.hq_lq_ratio = 42.0;
+        loh_t.nm = 0.5;
+        loh_t.pstd = true;
+        loh_t.qstd = true;
+        loh_t.msi = 11.0;
+        loh_t.msint = 1;
+        loh_t.bias = "2;0".to_string();
+
+        let mut loh_n = Variant::new();
+        loh_n.start_pos = 151_349_026;
+        loh_n.end_pos = 151_349_027;
+        loh_n.ref_allele = "CT".to_string();
+        loh_n.var_allele = "C".to_string();
+        loh_n.var_type = "Deletion".to_string();
+        loh_n.total_pos_cov = 19;
+        loh_n.pos_coverage = 2; // <PAIRED_VAR_DEPTH (3) => !normal_clean!
+        loh_n.ref_fwd_cov = 9;
+        loh_n.ref_rev_cov = 8;
+        loh_n.fwd = 1;
+        loh_n.rev = 1;
+        loh_n.hicnt = 2;
+        loh_n.hicov = 19;
+        loh_n.frequency = 0.1053;
+        loh_n.mean_position = 29.0;
+        loh_n.mean_quality = 41.0;
+        loh_n.mean_mapping_quality = 60.0;
+        loh_n.hq_lq_ratio = 4.0;
+        loh_n.pstd = true;
+        loh_n.qstd = false;
+        loh_n.msi = 11.0;
+        loh_n.msint = 1;
+        loh_n.bias = "2;2".to_string();
+
+        let mut paired_off = Config {
+            compat: crate::config::COMPAT_OFF,
+            ..Config::default()
+        };
+        for non_somatic_status in ["StrongLOH", "LikelyLOH", "Germline", "Deletion"] {
+            let mut sv_loh = somatic_sv(loh_t.clone(), Some(loh_n.clone()), non_somatic_status);
+            sv_loh.end_is_variant2 = true;
+            let rec_loh = format_paired_vcf_record(&sv_loh, "chr7", &paired_off);
+            assert!(
+                !rec_loh.filter_str().contains("MSI12"),
+                "paired {non_somatic_status} indel with tumor AF=0.0 must NEVER receive MSI12, got FILTER={}",
+                rec_loh.filter_str()
+            );
+        }
+        // Also verify under --paired-strict (-M) where clean-normalStrongLOH enters `!normal_clean`
+        paired_off.vcf_paired_strict = true;
+        loh_n.pos_coverage = 8;
+        loh_n.fwd = 4;
+        loh_n.rev = 4;
+        loh_n.hicnt = 8;
+        loh_n.frequency = 8.0 / 19.0;
+        let mut sv_strict_loh = somatic_sv(loh_t, Some(loh_n), "StrongLOH");
+        sv_strict_loh.end_is_variant2 = true;
+        let rec_strict_loh = format_paired_vcf_record(&sv_strict_loh, "chr7", &paired_off);
+        assert!(
+            !rec_strict_loh.filter_str().contains("MSI12"),
+            "--paired-strict StrongLOH indel must NEVER receive MSI12, got FILTER={}",
+            rec_strict_loh.filter_str()
         );
     }
 }

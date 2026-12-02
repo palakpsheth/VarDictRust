@@ -1379,10 +1379,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
 
     def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
-        """Verify 93 CLI flags across 7 groups, 42 CompatProfile switches, --orientation-bias, --preset hifi|ont, and fgumi docs."""
+        """Verify 93 CLI flags across 7 groups, 48 CompatProfile switches, --orientation-bias, --preset hifi|ont, and fgumi docs."""
         cfg_src = (REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs").read_text(encoding="utf-8")
-        self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 42;", cfg_src)
+        self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 48;", cfg_src)
         self.assertIn('"consensus_bam_compat"', cfg_src)
+        self.assertIn('"continuous_pstd_qstd"', cfg_src)
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         cli_sec_start = readme.index("## CLI Parameter Reference")
@@ -1411,15 +1412,16 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             ("ROADMAP.md", roadmap),
             ("docs/migration.md", migration),
         ):
-            self.assertIn("42", doc_text, f"{rel_name} missing 42 CompatProfile switch count")
+            self.assertIn("48", doc_text, f"{rel_name} missing 48 CompatProfile switch count")
             self.assertIn("consensus_bam_compat", doc_text, f"{rel_name} missing consensus_bam_compat")
+            self.assertIn("continuous_pstd_qstd", doc_text, f"{rel_name} missing continuous_pstd_qstd")
             self.assertIn("--orientation-bias", doc_text, f"{rel_name} missing --orientation-bias")
             self.assertIn("fgumi", doc_text, f"{rel_name} missing fgumi consensus-BAM documentation")
             self.assertIn("hifi", doc_text, f"{rel_name} missing hifi preset")
             self.assertIn("ont", doc_text, f"{rel_name} missing ont preset")
             self.assertNotIn("##VarDictRustUmi", doc_text, f"{rel_name} must not mention ##VarDictRustUmi")
 
-        # Verify check_release_consistency.py rejects backticked `41` switch-count regressions
+        # Verify check_release_consistency.py rejects backticked `41` and `42` switch-count regressions
         crc_path = REPO_ROOT / ".agents" / "skills" / "vardictrust-release" / "scripts" / "check_release_consistency.py"
         spec = importlib.util.spec_from_file_location("check_release_consistency_mod", crc_path)
         self.assertIsNotNone(spec)
@@ -1428,7 +1430,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         assert spec.loader is not None
         spec.loader.exec_module(crc_mod)
         crc_src = crc_path.read_text(encoding="utf-8")
-        self.assertIn("`?41`?", crc_src)
+        self.assertIn("`?(?:41|42)`?", crc_src)
         with tempfile.TemporaryDirectory() as td:
             td_p = pathlib.Path(td)
             for rel_copy in (
@@ -1461,10 +1463,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
 
             for stale_snippet in (
                 "activates `41` `CompatProfile` switches",
-                "all 41 [`config::CompatProfile` switches",
-                "all `41` switches in `--compat=off`",
-                "`41`-switch ablation matrix",
-                "`41` correctness switches",
+                "activates `42` `CompatProfile` switches",
+                "all 42 [`config::CompatProfile` switches",
+                "all `42` switches in `--compat=off`",
+                "`42`-switch ablation matrix",
+                "`42` correctness switches",
             ):
                 (td_p / "docs" / "migration.md").write_text(
                     migration + f"\n\n<!-- regression probe: {stale_snippet} -->\n",
@@ -1473,20 +1476,20 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 probe_errs: list[str] = []
                 crc_mod.check_cli_and_migration_surfaces(td_p, probe_errs)
                 self.assertTrue(
-                    any("stale 41 CompatProfile switch count" in e for e in probe_errs),
+                    any("stale 41/42 CompatProfile switch count" in e for e in probe_errs),
                     f"Expected `{stale_snippet}` to be rejected, got {probe_errs}",
                 )
             (td_p / "docs" / "migration.md").write_text(migration, encoding="utf-8")
             orig_lib_rs = (REPO_ROOT / "crates/vardictrust-core/src/lib.rs").read_text(encoding="utf-8")
             (td_p / "crates/vardictrust-core/src/lib.rs").write_text(
-                orig_lib_rs + "\n//! all 41 [`config::CompatProfile`] switches\n",
+                orig_lib_rs + "\n//! all 42 [`config::CompatProfile`] switches\n",
                 encoding="utf-8",
             )
             lib_probe_errs: list[str] = []
             crc_mod.check_cli_and_migration_surfaces(td_p, lib_probe_errs)
             self.assertTrue(
-                any("crates/vardictrust-core/src/lib.rs" in e and "stale 41 CompatProfile switch count" in e for e in lib_probe_errs),
-                f"Expected lib.rs stale 41 config::CompatProfile doc comment to be rejected, got {lib_probe_errs}",
+                any("crates/vardictrust-core/src/lib.rs" in e and "stale 41/42 CompatProfile switch count" in e for e in lib_probe_errs),
+                f"Expected lib.rs stale 42 config::CompatProfile doc comment to be rejected, got {lib_probe_errs}",
             )
 
 

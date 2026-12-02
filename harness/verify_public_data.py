@@ -3,9 +3,9 @@
 harness/verify_public_data.py
 
 Single-pass, Python 3 stdlib-only DAG omnibus verifier for VarDictRust public
-sequencing cohorts across Waves 1-7 & v1.2.0, clinical workflow presets, 42-switch
-CompatProfile ablation (only_1..42 & loo_1..42), Spill == Unspilled, and
-Tiled == Untiled conservation across all 16 real-world sequencing modalities.
+sequencing cohorts across Waves 1-8 & v1.2.0, clinical workflow presets, 48-switch
+CompatProfile ablation (only_1..48 & loo_1..48), Spill == Unspilled, and
+Tiled == Untiled conservation across all 17 real-world sequencing modalities.
 
 Key properties:
   - 100% Python 3 standard library (zero PyPI dependencies).
@@ -42,7 +42,7 @@ import threading
 import time
 from typing import Callable
 
-VALID_SUITES = ("wave4", "wave5", "presets", "wave6", "v120", "ablation", "tiling", "all")
+VALID_SUITES = ("wave4", "wave5", "presets", "wave6", "v120", "rnaseq", "ablation", "tiling", "all")
 
 VALID_ALT_RE = re.compile(
     r"^(?:[ACGTN]+|<[A-Za-z0-9_-]+>)(?:,(?:[ACGTN]+|<[A-Za-z0-9_-]+>))*$"
@@ -3134,7 +3134,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 42-Switch Real-Data CompatProfile Ablation (only_1..42 & loo_1..42)
+# Suite 6: 48-Switch Real-Data CompatProfile Ablation (only_1..48 & loo_1..48)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -3184,7 +3184,7 @@ def _write_locked_ablation_cargo_lock(
 
 
 # =============================================================================
-# Suite 5b: v1.2.0 Modalities 13-16 (fgumi Duplex/Simplex UMI, FFPE, HiFi, ONT/ONT-UL)
+# Suite 5b: v1.2.0 Modalities 13-17 (fgumi Duplex/Simplex UMI, FFPE, HiFi, ONT/ONT-UL, & STAR/HISAT2 RNA-Seq)
 # =============================================================================
 def _run_vdr_with_peak_rss_mib(cmd: list[str], out_vcf_path: str, sem: threading.Semaphore) -> float:
     runner_code = (
@@ -3237,6 +3237,199 @@ def _project_r1_se_consensus_bam(src_bam: str, dst_bam: str) -> None:
     subprocess.run(["samtools", "index", dst_bam], check=True)
 
 
+def run_suite_rnaseq(
+    p: Paths,
+    cache: RunCache,
+    rtg_eval: RtgEvaluator,
+    metrics: dict[str, object],
+    metrics_lock: threading.Lock,
+) -> dict[str, object]:
+    print("[Modality 17 RNA-Seq] Running GIAB HG002 STAR (GM24385 LCL & GM26105 iPSC) + HISAT2/STAR splice & Switch 46 gates...")
+    v120 = p.g4_dir / "v120"
+    if not (v120 / ".done").is_file():
+        raise AssertionError(f"Missing staged v1.2.0 sentinel: {v120 / '.done'}")
+    rnaseq_dir = v120 / "rnaseq"
+    rnaseq_eval_bed = str(rnaseq_dir / "rnaseq_eval.bed")
+    near_splice_bed = str(rnaseq_dir / "near_splice_eval.bed")
+    hg002_truth_src = os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz")
+    rnaseq_truth_gz = rtg_eval.prepare_germline_truth_gz(
+        "mod17_rnaseq_truth", p.giab_ref, hg002_truth_src, rnaseq_eval_bed
+    )
+    near_truth_gz = rtg_eval.prepare_germline_truth_gz(
+        "mod17_near_splice_truth", p.giab_ref, hg002_truth_src, near_splice_bed
+    )
+
+    rna_metrics: dict[str, object] = {}
+    for smp in ("GM24385", "GM26105"):
+        bam_p = str(rnaseq_dir / f"{smp}.star.chr20_slice.bam")
+        tiled_txt = cache.run_text(
+            f"mod17_{smp}_tiled",
+            p.giab_ref,
+            bam_p,
+            ["-N", smp, "-c", "1", "-S", "2", "-E", "3", "-z", "-f", "0.10", "-r", "2", "--compat=off", "--vcf-all-alleles", "--tile-size", "20000", rnaseq_eval_bed],
+        )
+        untiled_txt = cache.run_text(
+            f"mod17_{smp}_untiled",
+            p.giab_ref,
+            bam_p,
+            ["-N", smp, "-c", "1", "-S", "2", "-E", "3", "-z", "-f", "0.10", "-r", "2", "--compat=off", "--vcf-all-alleles", "--tile-size", "50000000", rnaseq_eval_bed],
+        )
+        t_recs = [ln for ln in tiled_txt.splitlines() if ln and not ln.startswith("#")]
+        u_recs = [ln for ln in untiled_txt.splitlines() if ln and not ln.startswith("#")]
+        if len(t_recs) < 12 or t_recs != u_recs:
+            raise AssertionError(f"Modality 17 {smp} Tiled == Untiled mismatch: {len(t_recs)} vs {len(u_recs)}")
+
+        pass_gz = cache.run_vcf_gz(
+            f"mod17_{smp}_pass",
+            p.giab_ref,
+            bam_p,
+            ["-N", smp, "-c", "1", "-S", "2", "-E", "3", "-z", "-f", "0.10", "-r", "2", "--compat=off", "--vcf-all-alleles", "--pass-only", rnaseq_eval_bed],
+        )
+        all_m, snp_m, _, _ = rtg_eval.run_vcfeval(
+            f"mod17_{smp}_eval", rnaseq_truth_gz, pass_gz, rnaseq_eval_bed, p.sdf_giab, squash_ploidy=True
+        )
+        near_m, _, _, _ = rtg_eval.run_vcfeval(
+            f"mod17_{smp}_near", near_truth_gz, pass_gz, near_splice_bed, p.sdf_giab, squash_ploidy=True
+        )
+        if all_m[0] < 12 or all_m[2] > 0 or all_m[3] < 0.85 or snp_m is None or snp_m[3] < 0.88:
+            raise AssertionError(f"Modality 17 {smp} rnaseq_eval rtg vcfeval below floor: all={all_m}, snp={snp_m}")
+        if near_m[0] < 1 or near_m[1] != 0 or near_m[2] != 0 or near_m[3] < 1.0:
+            raise AssertionError(f"Modality 17 {smp} near_splice_eval TP preservation failed: {near_m}")
+
+        # Verify VarDict -i (--splice) emits sample\tchrom\t(intron_start1 - 1)-intron_end1\tcount
+        # (1 bp upstream of STAR SJ.out.tab 1-based closed intron_start1) matching BAM CIGAR N junctions!
+        sp_txt = cache.run_text(
+            f"mod17_{smp}_splice_i",
+            p.giab_ref,
+            bam_p,
+            ["-N", smp, "-R", "chr20:10405000-10460000", "-i"],
+            audit=False,
+        )
+        sp_rows = [ln.split("\t") for ln in sp_txt.splitlines() if ln.strip()]
+        sam_view = subprocess.check_output(
+            ["samtools", "view", "-F", "0xD04", bam_p, "chr20:10405000-10460000"], text=True
+        )
+        bam_intron_keys: set[str] = set()
+        for sln in sam_view.splitlines():
+            sc = sln.split("\t")
+            rpos = int(sc[3])
+            for n_s, op_ch in CIGAR_RE.findall(sc[5]):
+                nv = int(n_s)
+                if op_ch in ("M", "D", "=", "X"):
+                    rpos += nv
+                elif op_ch == "N":
+                    # STAR SJ.out.tab intron is [rpos, rpos + nv - 1]; VarDict -i emits (rpos - 1)-(rpos + nv - 1)
+                    bam_intron_keys.add(f"{rpos - 1}-{rpos + nv - 1}")
+                    rpos += nv
+        if len(sp_rows) < 15 or any(
+            len(r) != 4 or r[0] != smp or r[1] != "chr20" or r[2] not in bam_intron_keys or int(r[3]) < 1
+            for r in sp_rows
+        ):
+            raise AssertionError(
+                f"Modality 17 {smp} -i (--splice) (intron_start1 - 1)-intron_end1 check failed: rows={len(sp_rows)}"
+            )
+        rna_metrics[f"mod17_{smp.lower()}_tp"] = all_m[0]
+        rna_metrics[f"mod17_{smp.lower()}_f1"] = all_m[3]
+        rna_metrics[f"mod17_{smp.lower()}_near_tp"] = near_m[0]
+        rna_metrics[f"mod17_{smp.lower()}_splice_rows"] = len(sp_rows)
+
+    # Switch 46 positive + falsification gates across MCF7 HISAT2 (rna_s6a..c) & STAR (Tcov_zero, NPE_tcov, NAP1L1)
+    mm_dir = p.g4_dir / "multimodal"
+    for s6_tag, s6_bam in (
+        ("rna_s6a", str(mm_dir / "rna_s6a.bam")),
+        ("rna_s6b", str(mm_dir / "rna_s6b.bam")),
+        ("tcov_zero", os.path.join(p.vj_bams, "Tcov_zero_SV_DEL_candidate3.bam")),
+    ):
+        vj_s6 = cache.run_text(
+            f"mod17_{s6_tag}_vj",
+            p.fa_hg38,
+            s6_bam,
+            ["-N", s6_tag, "-R", "chr8:90534450-90534650", "-f", "0.05", "--compat=vardictjava"],
+            audit=False,
+        )
+        off_s6 = cache.run_text(
+            f"mod17_{s6_tag}_off",
+            p.fa_hg38,
+            s6_bam,
+            ["-N", s6_tag, "-R", "chr8:90534450-90534650", "-f", "0.05", "--compat=off"],
+            audit=False,
+        )
+        off_p0_s6 = cache.run_text(
+            f"mod17_{s6_tag}_off_p0",
+            p.fa_hg38,
+            s6_bam,
+            ["-N", s6_tag, "-R", "chr8:90534450-90534650", "-f", "0.05", "-P", "0", "--compat=off"],
+        )
+        vj_pass = [ln for ln in vj_s6.splitlines() if ln.startswith("chr8\t90534538\t") and "\tPASS\t" in ln]
+        off_any = [ln for ln in off_s6.splitlines() if ln and not ln.startswith("#")]
+        off_p8 = [ln for ln in off_p0_s6.splitlines() if ln.startswith("chr8\t90534538\t") and "\tp8" in ln]
+        if len(vj_pass) != 1 or off_any or len(off_p8) != 1:
+            raise AssertionError(
+                f"Modality 17 {s6_tag} Switch 46 un-anchored overhang artifact check failed: "
+                f"vj_pass={len(vj_pass)}, off_any={len(off_any)}, off_p8={len(off_p8)}"
+            )
+
+    s6c_vj = cache.run_text(
+        "mod17_rna_s6c_vj",
+        p.fa_hg38,
+        str(mm_dir / "rna_s6c.bam"),
+        ["-N", "rna_s6c", "-R", "chr8:90596050-90619550", "-f", "0.05", "--compat=vardictjava"],
+        audit=False,
+    )
+    s6c_off = cache.run_text(
+        "mod17_rna_s6c_off",
+        p.fa_hg38,
+        str(mm_dir / "rna_s6c.bam"),
+        ["-N", "rna_s6c", "-R", "chr8:90596050-90619550", "-f", "0.05", "--compat=off"],
+    )
+    s6c_vj_r = [ln for ln in s6c_vj.splitlines() if ln and not ln.startswith("#")]
+    s6c_off_r = [ln for ln in s6c_off.splitlines() if ln and not ln.startswith("#")]
+    if len(s6c_off_r) < 5 or len(s6c_off_r) >= len(s6c_vj_r):
+        raise AssertionError(
+            f"Modality 17 rna_s6c Switch 46 check failed: vj={len(s6c_vj_r)} vs off={len(s6c_off_r)}"
+        )
+
+    # Falsification: anchored internal exon TPs in NPE_tcov_toVars & NAP1L1.NegativeRRC MUST remain PASS!
+    npe_off = cache.run_text(
+        "mod17_npe_tcov_off",
+        p.grch38_ref,
+        os.path.join(p.vj_bams, "NPE_tcov_toVars.bam"),
+        ["-N", "NPE_TCOV", "-R", "chr7:140380200-140380350", "-f", "0.05", "--compat=off"],
+    )
+    if not any(ln.startswith("chr7\t140380287\t.\tC\tG\t") and "\tPASS\t" in ln for ln in npe_off.splitlines()):
+        raise AssertionError("Modality 17 NPE_tcov_toVars anchored exon TP chr7:140380287 C>G lost PASS under Switch 46")
+
+    nap_vj = cache.run_text(
+        "mod17_nap1l1_vj",
+        p.grch38_ref,
+        os.path.join(p.vj_bams, "NAP1L1.NegativeRRC.bam"),
+        ["-N", "NAP1L1", "-R", "chr12:76045000-76050000", "-f", "0.05", "--compat=vardictjava"],
+        audit=False,
+    )
+    nap_off = cache.run_text(
+        "mod17_nap1l1_off",
+        p.grch38_ref,
+        os.path.join(p.vj_bams, "NAP1L1.NegativeRRC.bam"),
+        ["-N", "NAP1L1", "-R", "chr12:76045000-76050000", "-f", "0.05", "--compat=off"],
+    )
+    nap_vj_pass = sum(1 for ln in nap_vj.splitlines() if ln and not ln.startswith("#") and ln.split("\t")[6] == "PASS")
+    nap_pass = sum(1 for ln in nap_off.splitlines() if ln and not ln.startswith("#") and ln.split("\t")[6] == "PASS")
+    if nap_pass < 5 or nap_pass != nap_vj_pass:
+        raise AssertionError(f"Modality 17 NAP1L1 anchored exon PASS preservation failed: off={nap_pass} vs vj={nap_vj_pass}")
+    rna_metrics["mod17_nap1l1_pass"] = nap_pass
+
+    with metrics_lock:
+        metrics["rnaseq"] = dict(rna_metrics)
+    print(
+        f"  [PASS Modality 17 RNA-Seq] GM24385({rna_metrics['mod17_gm24385_tp']} TP, F1={rna_metrics['mod17_gm24385_f1']:.4f}, "
+        f"near_splice={rna_metrics['mod17_gm24385_near_tp']}/1, -i={rna_metrics['mod17_gm24385_splice_rows']}) | "
+        f"GM26105({rna_metrics['mod17_gm26105_tp']} TP, F1={rna_metrics['mod17_gm26105_f1']:.4f}, "
+        f"near_splice={rna_metrics['mod17_gm26105_near_tp']}/1, -i={rna_metrics['mod17_gm26105_splice_rows']}) | "
+        f"Switch 46(rna_s6a..c & Tcov_zero overhang FPs removed, NPE_tcov & {nap_pass} NAP1L1 anchored TPs PASS)"
+    )
+    return rna_metrics
+
+
 def run_suite_v120(
     p: Paths,
     cache: RunCache,
@@ -3244,7 +3437,7 @@ def run_suite_v120(
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
 ) -> None:
-    print("[v1.2.0 Modalities 13-16] Running fgumi UMI, SEQC2 24h FFPE, GIAB HiFi, and GIAB ONT/ONT-UL gates...")
+    print("[v1.2.0 Modalities 13-17] Running fgumi UMI, SEQC2 24h FFPE, GIAB HiFi, GIAB ONT/ONT-UL, and STAR/HISAT2 RNA-Seq gates...")
     v120 = p.g4_dir / "v120"
     if not (v120 / ".done").is_file():
         raise AssertionError(f"Missing staged v1.2.0 sentinel: {v120 / '.done'}")
@@ -3783,6 +3976,8 @@ def run_suite_v120(
             f"Modality 16 HG002 ONT-UL Tiled == Untiled mismatch: {len(ul_t_recs)} vs {len(ul_u_recs)}"
         )
 
+    rna_metrics = run_suite_rnaseq(p, cache, rtg_eval, metrics, metrics_lock)
+
     with metrics_lock:
         metrics["v120"] = {
             "mod13_r248q_vd_s42": vd_r248q_s42,
@@ -3804,12 +3999,14 @@ def run_suite_v120(
             "mod16_ont_ul_variants": len(ont_ul_all_recs),
             "mod16_ont_ul_pass_variants": ont_ul_pass_cnt,
             "mod16_ont_ul_gt_tp": ont_ul_gt[0],
+            **rna_metrics,
         }
     print(
-        f"  [PASS v1.2.0 Modalities 13-16] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, duplex {raw_som_pass}->{dup_som_pass} som PASS, SPE -{spe_raw_suppressed_total} raw / +{spe_mi_rescued_total} MI loci) | "
+        f"  [PASS v1.2.0 Modalities 13-17] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, duplex {raw_som_pass}->{dup_som_pass} som PASS, SPE -{spe_raw_suppressed_total} raw / +{spe_mi_rescued_total} MI loci) | "
         f"FFPE({ffpe_ob_flagged} OB, FFX FP {ffpe_rtg_ann[1]}->{ffpe_rtg_ob[1]} @ {ffpe_rtg_ob[0]} TP, SampleB OB->PASS) | "
         f"HiFi({len(hifi_tiled_recs)} Tiled==Untiled, {hifi_gt[0]} TP, F1={hifi_gt[3]:.4f}) | "
-        f"ONT/ONT-UL(HG008 {ont_som_rtg[0]} TP PASS, ONT-UL {ont_ul_pass_cnt} PASS / {ont_ul_gt[0]} TP, RSS={ont_som_rss_mib:.1f}/{ont_ul_rss_mib:.1f} MiB)"
+        f"ONT/ONT-UL(HG008 {ont_som_rtg[0]} TP PASS, ONT-UL {ont_ul_pass_cnt} PASS / {ont_ul_gt[0]} TP, RSS={ont_som_rss_mib:.1f}/{ont_ul_rss_mib:.1f} MiB) | "
+        f"RNA-Seq(GM24385 {rna_metrics['mod17_gm24385_tp']} TP & GM26105 {rna_metrics['mod17_gm26105_tp']} TP)"
     )
 
 
@@ -3819,10 +4016,17 @@ def run_suite_ablation(
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
 ) -> None:
-    print("[Ablation] Compiling & running 42-switch real-data (only_1..42, loo_1..42) ablation driver...")
+    print("[Ablation] Compiling & running 48-switch real-data (only_1..48, loo_1..48) ablation driver across 11 cases...")
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
     core_path = (p.root_dir / "crates" / "vardictrust-core").as_posix()
+
+    hg002_w8_bed = os.path.join(drv_dir, "hg002_wave8.bed")
+    with open(hg002_w8_bed, "w", encoding="utf-8") as fh:
+        fh.write("chr20\t19262980\t19263110\tw8_str\nchr20\t23748800\t23749000\tw8_amp\n")
+    hg008_w8_bed = os.path.join(drv_dir, "hg008_wave8.bed")
+    with open(hg008_w8_bed, "w", encoding="utf-8") as fh:
+        fh.write("chr1\t56757650\t56757980\tw8_loh\nchr2\t81146200\t81146320\tw8_msi\nchr5\t82908780\t82908920\tw8_mnv\n")
 
     manifest_path = os.path.join(drv_dir, "Cargo.toml")
     with open(manifest_path, "w", encoding="utf-8") as fh:
@@ -3834,10 +4038,11 @@ def run_suite_ablation(
     rust_src = r"""
 use std::env;
 use vardictrust_core::config::{
-    CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
+    CompatProfile, Config, VcfThreshold, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
 };
 
-fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, hg19: &str, hg1k: &str, vjb: &str, threads: usize) -> (usize, u64) {
+#[allow(clippy::too_many_arguments)]
+fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, hg19: &str, hg1k: &str, hg38: &str, vjb: &str, hg002_w8_bed: &str, hg008_w8_bed: &str, threads: usize) -> (usize, u64) {
     let mut total_rows = 0usize;
     let mut hash: u64 = 0xcbf29ce484222325;
     let fnv = |h: &mut u64, bytes: &[u8]| {
@@ -3847,8 +4052,12 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
         }
     };
 
-    // 1. SEQC2 HCC1395|BL somatic slice + 2. GIAB HG002 germline -u + 3. BRCA2 adaptor + 4. Colo829 SV + 5. Illumina paired amplicon + 6. SEQC2 HCC1395 unspanned lgins30 slice + 7. StrongLOH chr21 somatic LOH slice + 8. SRR6109255 fgumi TP53 duplex slice (Switch 42)
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 8] = [
+    // 1. SEQC2 HCC1395|BL somatic slice + 2. GIAB HG002 germline -u + 3. BRCA2 adaptor + 4. Colo829 SV
+    // + 5. Illumina paired amplicon + 6. SEQC2 HCC1395 unspanned lgins30 slice + 7. StrongLOH chr21 somatic LOH slice
+    // + 8. SRR6109255 fgumi TP53 duplex slice (Switch 42) + 9. GIAB HG002 STR HICOV & +ins->+ins&X (Switches 43, 45, 48)
+    // + 10. GIAB HG008-T|N cis MNV, <1% MSI12 stutter, & TCN-verified Fisher LOH (Switches 44, 46, 47, 48)
+    // + 11. MCF7 rna_s6a HISAT2 spliced overhang slice (Switch 46)
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 11] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -3924,9 +4133,37 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             false,
             Vec::new(),
         ),
+        (
+            giab,
+            format!("{g4}/hg002/HG002.chr20.bam"),
+            None,
+            Some(hg002_w8_bed.to_string()),
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            giab,
+            format!("{g4}/hg008/HG008-T.slice.bam|{g4}/hg008/HG008-N.slice.bam"),
+            None,
+            Some(hg008_w8_bed.to_string()),
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            hg38,
+            format!("{g4}/multimodal/rna_s6a.bam"),
+            Some("chr8:90534450-90534650"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
+        let is_hg008_w8 = bed.as_deref().is_some_and(|b| b.ends_with("hg008_wave8.bed"));
         let mut cfg = Config {
             reference: (*rfa).to_string(),
             bam: bam.clone(),
@@ -3936,8 +4173,9 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             bed: bed.clone(),
             zero_based: true,
             zero_based_defined: true,
-            freq: 0.01,
-            af_threshold: 0.01,
+            freq: if is_hg008_w8 { 0.005 } else { 0.01 },
+            af_threshold: if is_hg008_w8 { 0.005 } else { 0.01 },
+            vcf_af: is_hg008_w8.then(|| VcfThreshold::new(0.005)),
             fisher: true,
             vcf_all_alleles: true,
             unique_mode_alignment_enabled: *u_mode,
@@ -3947,6 +4185,15 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             compat: prof,
             ..Config::default()
         };
+        if bed.is_some() && !*is_amp {
+            cfg.col_chr = 0;
+            cfg.col_start = 1;
+            cfg.col_end = 2;
+            cfg.col_seg_start = 1;
+            cfg.col_seg_end = 2;
+            cfg.col_gene = Some(3);
+            cfg.column_for_chromosome = Some(0);
+        }
         if bam.contains("StrongLOH.chr21.bam") {
             cfg.min_reads = 2;
             cfg.map_qual = Some(10);
@@ -3984,14 +4231,16 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    assert!(args.len() >= 8, "ablation_driver expected >= 7 arguments, got {}", args.len() - 1);
-    let (g4, w4, grch38, giab, hg19, hg1k, vjb) = (&args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7]);
-    let threads: usize = args.get(8).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
+    assert!(args.len() >= 11, "ablation_driver expected >= 10 arguments, got {}", args.len() - 1);
+    let (g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed) = (
+        &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9], &args[10],
+    );
+    let threads: usize = args.get(11).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
     let switches = CompatProfile::all_switches();
     assert_eq!(switches.len(), COMPAT_SWITCH_COUNT);
 
-    let (vj_rows, vj_hash) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
-    let (off_rows, off_hash) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
+    let (vj_rows, vj_hash) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+    let (off_rows, off_hash) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed, threads);
     assert_ne!(vj_hash, off_hash, "COMPAT_OFF must differ from COMPAT_VARDICTJAVA_1_8_3 on real data");
 
     let mut active_deltas = 0usize;
@@ -4002,8 +4251,8 @@ fn main() {
         let sw_num = idx + 1;
         let only_p = CompatProfile::only_switch(idx).expect("only_switch");
         let loo_p = CompatProfile::without_switch(idx).expect("without_switch");
-        let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
-        let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, hg1k, vjb, threads);
+        let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+        let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed, threads);
         if o_hash != vj_hash || l_hash != off_hash {
             active_deltas += 1;
         }
@@ -4013,28 +4262,13 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if sw_num == 39 {
+        if (39..=48).contains(&sw_num) {
             assert!(
                 o_hash != vj_hash && l_hash != off_hash,
-                "Switch 39 (somatic_loh_homozygous_alt) must exhibit live real-BAM only_39 & loo_39 deltas"
-            );
-        }
-        if sw_num == 40 {
-            assert!(
-                o_hash != vj_hash && l_hash != off_hash,
-                "Switch 40 (mnp_exact_right_fold) must exhibit live real-BAM only_40 & loo_40 deltas"
-            );
-        }
-        if sw_num == 41 {
-            assert!(
-                o_hash != vj_hash && l_hash != off_hash,
-                "Switch 41 (strict_unspanned_lgins_stitch) must exhibit live real-BAM only_41 & loo_41 deltas"
-            );
-        }
-        if sw_num == 42 {
-            assert!(
-                o_hash != vj_hash && l_hash != off_hash,
-                "Switch 42 (consensus_bam_compat) must exhibit live real-BAM only_42 & loo_42 deltas"
+                "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
+                spec.name,
+                o_hash != vj_hash,
+                l_hash != off_hash,
             );
         }
     }
@@ -4084,7 +4318,10 @@ fn main() {
                 p.giab_ref,
                 p.fa_hg19,
                 p.fa_hg1k,
+                p.fa_hg38,
                 p.vj_bams,
+                hg002_w8_bed,
+                hg008_w8_bed,
                 str(cache.threads_per_job),
             ],
             env=env,
@@ -4092,12 +4329,12 @@ fn main() {
         ).strip()
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
-    if ab_data["switches"] != 42 or ab_data["off_rows"] < 50 or ab_data["active_deltas"] < 19:
-        raise AssertionError(f"42-switch real-data ablation check failed: {ab_data}")
+    if ab_data["switches"] != 48 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 25:
+        raise AssertionError(f"48-switch real-data ablation check failed: {ab_data}")
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] 42/42 only_1..42 & loo_1..42 masks green "
+        f"  [PASS Ablation] 48/48 only_1..48 & loo_1..48 masks green across 11 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']})"
     )
@@ -4189,7 +4426,7 @@ def main() -> int:
         env["DATA_DIR"] = str(g4_dir)
         env["WAVE4_DIR"] = str(wave4_dir)
         subprocess.run(["bash", str(script_dir / "get_wave4_public_slices.sh")], env=env, check=True)
-    if args.suite in ("v120", "ablation", "all"):
+    if args.suite in ("v120", "rnaseq", "ablation", "all"):
         if not (g4_dir / "v120" / ".done").is_file():
             print(
                 f"ERROR: missing staged v1.2.0 public slices sentinel at {g4_dir / 'v120' / '.done'} "
@@ -4283,6 +4520,8 @@ def main() -> int:
             run_suite_wave6(paths, cache, rtg_eval, metrics, metrics_lock, include_exome=args.include_exome)
         elif suite == "v120":
             run_suite_v120(paths, cache, rtg_eval, metrics, metrics_lock)
+        elif suite == "rnaseq":
+            run_suite_rnaseq(paths, cache, rtg_eval, metrics, metrics_lock)
         elif suite == "tiling":
             run_suite_tiling(paths, cache, metrics, metrics_lock)
         elif suite == "ablation":

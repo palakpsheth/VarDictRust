@@ -51,7 +51,7 @@ pub enum CompatTarget {
     /// Exact VarDictJava v1.8.3 (`0886261`) + `var2vcf_*.pl` (`009e017`) output parity (`--compat=vardictjava`).
     #[default]
     VardictJava183,
-    /// Compatibility off (`--compat=off`): enables all 42 [`CompatProfile`] accuracy, scale, SV, amplicon, VCF schema, `--eqx`, and consensus-BAM/CRAM fixes and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): enables all 48 [`CompatProfile`] accuracy, scale, SV, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -75,7 +75,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (42 independent correctness, scale, SV, amplicon, VCF schema, `--eqx`, and consensus-BAM/CRAM flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (48 independent correctness, scale, SV, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 `Issue #160` flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -164,9 +164,21 @@ pub struct CompatProfile {
     pub strict_unspanned_lgins_stitch: bool,
     /// Issue #96 (`fgumi` / `fgbio` consensus BAM/CRAM interop): Neutralize consensus-masked query `'N'`/`'n'` `NM` inflation on `cD >= 1` records, preserve distinct `MI` molecular consensus records under `-t` (`dedup`), and balance double-strand-confirmed duplex (`aD >= 1 && bD >= 1`) observations across `F1R2`/`F2R1`.
     pub consensus_bam_compat: bool,
+    /// Issue #160 Wave-8 (`Switch 43`): Include `insertion_variations` `hicnt` in `calc_hicov`, keep `var_hicov`/`ins_pos_cov` non-mutating across insertion overlays, seed `&`-insertion `DP`/strand/orientation from `position + 1`, and restrict `LongMSI` Clause 1 to `msint == 1`.
+    pub insertion_hicov_and_local_amp_dp: bool,
+    /// Issue #160 Wave-8 (`Switch 44`): Fold cis-phased or 5'-truncated `MnpContextKey` buckets in `adjust_mnp` while retaining trans-haplotype read support on downstream SNVs with exact remainder conservation.
+    pub mnp_cis_haplotype_phasing: bool,
+    /// Issue #160 Wave-8 (`Switch 45`): Fix `find_mm5_compact` `n2` scanning, strip internal/trailing `^\d+` deletion lengths before `&` in `realigndel`, fold low-Q-stranded `+ins` matching dominant `+ins&X` in `realignins`, and enforce template/mate/bilateral-clip concordance on `realignlgins` `bi == 0`.
+    pub complex_indel_and_lgins_concordance: bool,
+    /// Issue #160 Wave-8 (`Switch 46`): Clamp `tp` bilaterally across un-anchored `CigarKind::Skip` (`N`) junctions (`<= 10 bp` exonic anchor) and filter `< 1%` non-duplex `8 <= MSI <= 12` 1-bp monomer stutter indels (`MSI12`).
+    pub spliced_overhang_and_homopolymer_filter: bool,
+    /// Issue #160 Wave-8 (`Switch 47`): Rescue un-emitted normal germline alleles at multi-allelic `1/2` somatic sites and require `t_dp >= 10 && n_dp >= 8 && Fisher < 0.05` for sub-homozygous LOH rescue (`0.80..=1.0-lofreq` and `lofreq..=0.20` on quality-passing tumor alleles in `determinate_type`, plus `0.80..=1.0-lofreq` in `is_fallback_likely_loh` when `v1` failed `is_good_var`).
+    pub somatic_multiallelic_loh_rescue: bool,
+    /// Issue #160 Wave-8 (`Switch 48`): Emit continuous sample standard deviations `PSTD` and `QSTD` via Chan's parallel Welford `(p_m2, q_m2)` accumulators across `INFO`, paired `FORMAT`, and `.var` while preserving boolean `Variant::pstd` as the sole `FILTER=pSTD` predicate.
+    pub continuous_pstd_qstd: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 42 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 48 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -211,9 +223,15 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     mnp_exact_right_fold: false,
     strict_unspanned_lgins_stitch: false,
     consensus_bam_compat: false,
+    insertion_hicov_and_local_amp_dp: false,
+    mnp_cis_haplotype_phasing: false,
+    complex_indel_and_lgins_concordance: false,
+    spliced_overhang_and_homopolymer_filter: false,
+    somatic_multiallelic_loh_rescue: false,
+    continuous_pstd_qstd: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 42 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`), paired somatic amplicon, VCF schema, `--eqx`, and consensus-BAM/CRAM fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 48 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -258,6 +276,12 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     mnp_exact_right_fold: true,
     strict_unspanned_lgins_stitch: true,
     consensus_bam_compat: true,
+    insertion_hicov_and_local_amp_dp: true,
+    mnp_cis_haplotype_phasing: true,
+    complex_indel_and_lgins_concordance: true,
+    spliced_overhang_and_homopolymer_filter: true,
+    somatic_multiallelic_loh_rescue: true,
+    continuous_pstd_qstd: true,
 };
 
 impl Default for CompatProfile {
@@ -267,8 +291,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=42`).
-pub const COMPAT_SWITCH_COUNT: usize = 42;
+/// Canonical count of [`CompatProfile`] switches (`1..=48`).
+pub const COMPAT_SWITCH_COUNT: usize = 48;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -281,7 +305,7 @@ pub struct CompatSwitchSpec {
 }
 
 impl CompatProfile {
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=42` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=48` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -331,6 +355,12 @@ impl CompatProfile {
             mnp_exact_right_fold: _,
             strict_unspanned_lgins_stitch: _,
             consensus_bam_compat: _,
+            insertion_hicov_and_local_amp_dp: _,
+            mnp_cis_haplotype_phasing: _,
+            complex_indel_and_lgins_concordance: _,
+            spliced_overhang_and_homopolymer_filter: _,
+            somatic_multiallelic_loh_rescue: _,
+            continuous_pstd_qstd: _,
         } = COMPAT_OFF;
 
         [
@@ -586,6 +616,42 @@ impl CompatProfile {
                 get: |p| p.consensus_bam_compat,
                 set: |p, v| p.consensus_bam_compat = v,
             },
+            CompatSwitchSpec {
+                index: 42,
+                name: "insertion_hicov_and_local_amp_dp",
+                get: |p| p.insertion_hicov_and_local_amp_dp,
+                set: |p, v| p.insertion_hicov_and_local_amp_dp = v,
+            },
+            CompatSwitchSpec {
+                index: 43,
+                name: "mnp_cis_haplotype_phasing",
+                get: |p| p.mnp_cis_haplotype_phasing,
+                set: |p, v| p.mnp_cis_haplotype_phasing = v,
+            },
+            CompatSwitchSpec {
+                index: 44,
+                name: "complex_indel_and_lgins_concordance",
+                get: |p| p.complex_indel_and_lgins_concordance,
+                set: |p, v| p.complex_indel_and_lgins_concordance = v,
+            },
+            CompatSwitchSpec {
+                index: 45,
+                name: "spliced_overhang_and_homopolymer_filter",
+                get: |p| p.spliced_overhang_and_homopolymer_filter,
+                set: |p, v| p.spliced_overhang_and_homopolymer_filter = v,
+            },
+            CompatSwitchSpec {
+                index: 46,
+                name: "somatic_multiallelic_loh_rescue",
+                get: |p| p.somatic_multiallelic_loh_rescue,
+                set: |p, v| p.somatic_multiallelic_loh_rescue = v,
+            },
+            CompatSwitchSpec {
+                index: 47,
+                name: "continuous_pstd_qstd",
+                get: |p| p.continuous_pstd_qstd,
+                set: |p, v| p.continuous_pstd_qstd = v,
+            },
         ]
     }
 
@@ -608,7 +674,7 @@ impl CompatProfile {
         Some(p)
     }
 
-    /// Construct a [`CompatProfile`] from a 42-bit bitmask (`bit i` controls switch `i`).
+    /// Construct a [`CompatProfile`] from a 48-bit bitmask (`bit i` controls switch `i`).
     pub fn from_mask(mask: u64) -> Self {
         let active_mask = mask & ((1u64 << COMPAT_SWITCH_COUNT) - 1);
         let mut p = COMPAT_VARDICTJAVA_1_8_3;
@@ -1987,9 +2053,15 @@ mod tests {
             mnp_exact_right_fold,
             strict_unspanned_lgins_stitch,
             consensus_bam_compat,
+            insertion_hicov_and_local_amp_dp,
+            mnp_cis_haplotype_phasing,
+            complex_indel_and_lgins_concordance,
+            spliced_overhang_and_homopolymer_filter,
+            somatic_multiallelic_loh_rescue,
+            continuous_pstd_qstd,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 42] = [
+        let vj_switches: [bool; 48] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2032,6 +2104,12 @@ mod tests {
             mnp_exact_right_fold,
             strict_unspanned_lgins_stitch,
             consensus_bam_compat,
+            insertion_hicov_and_local_amp_dp,
+            mnp_cis_haplotype_phasing,
+            complex_indel_and_lgins_concordance,
+            spliced_overhang_and_homopolymer_filter,
+            somatic_multiallelic_loh_rescue,
+            continuous_pstd_qstd,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -2080,9 +2158,15 @@ mod tests {
             mnp_exact_right_fold,
             strict_unspanned_lgins_stitch,
             consensus_bam_compat,
+            insertion_hicov_and_local_amp_dp,
+            mnp_cis_haplotype_phasing,
+            complex_indel_and_lgins_concordance,
+            spliced_overhang_and_homopolymer_filter,
+            somatic_multiallelic_loh_rescue,
+            continuous_pstd_qstd,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 42] = [
+        let off_switches: [bool; 48] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2125,6 +2209,12 @@ mod tests {
             mnp_exact_right_fold,
             strict_unspanned_lgins_stitch,
             consensus_bam_compat,
+            insertion_hicov_and_local_amp_dp,
+            mnp_cis_haplotype_phasing,
+            complex_indel_and_lgins_concordance,
+            spliced_overhang_and_homopolymer_filter,
+            somatic_multiallelic_loh_rescue,
+            continuous_pstd_qstd,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -2844,9 +2934,15 @@ mod tests {
                 mnp_exact_right_fold,
                 strict_unspanned_lgins_stitch,
                 consensus_bam_compat,
+                insertion_hicov_and_local_amp_dp,
+                mnp_cis_haplotype_phasing,
+                complex_indel_and_lgins_concordance,
+                spliced_overhang_and_homopolymer_filter,
+                somatic_multiallelic_loh_rescue,
+                continuous_pstd_qstd,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 42] = [
+            let preset_switches: [bool; 48] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -2889,10 +2985,16 @@ mod tests {
                 mnp_exact_right_fold,
                 strict_unspanned_lgins_stitch,
                 consensus_bam_compat,
+                insertion_hicov_and_local_amp_dp,
+                mnp_cis_haplotype_phasing,
+                complex_indel_and_lgins_concordance,
+                spliced_overhang_and_homopolymer_filter,
+                somatic_multiallelic_loh_rescue,
+                continuous_pstd_qstd,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 42 CompatProfile switches enabled for preset {preset}"
+                "expected all 48 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -2964,10 +3066,16 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 42);
+        assert_eq!(COMPAT_SWITCH_COUNT, 48);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
-        assert_eq!(specs[COMPAT_SWITCH_COUNT - 1].name, "consensus_bam_compat");
+        assert_eq!(specs[41].name, "consensus_bam_compat");
+        assert_eq!(specs[42].name, "insertion_hicov_and_local_amp_dp");
+        assert_eq!(specs[43].name, "mnp_cis_haplotype_phasing");
+        assert_eq!(specs[44].name, "complex_indel_and_lgins_concordance");
+        assert_eq!(specs[45].name, "spliced_overhang_and_homopolymer_filter");
+        assert_eq!(specs[46].name, "somatic_multiallelic_loh_rescue");
+        assert_eq!(specs[COMPAT_SWITCH_COUNT - 1].name, "continuous_pstd_qstd");
 
         let mut seen_names = std::collections::HashSet::new();
         for (idx, spec) in specs.iter().enumerate() {
@@ -3007,7 +3115,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..42) and without_switch(0..42) + out-of-range None
+        // only_switch(0..48) and without_switch(0..48) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3025,13 +3133,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..42 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..48 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..42 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..48 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);

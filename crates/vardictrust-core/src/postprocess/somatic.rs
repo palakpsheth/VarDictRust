@@ -689,6 +689,7 @@ fn reconcile_variant_dp_with_tie(
             vp.hicov = vp.hicov.max(vp.hicnt);
             vp.f1r2 = 0;
             vp.f2r1 = 0;
+            vp.duplex_cnt = 0;
         } else {
             let (vd, fwd, rev, hicnt, _) =
                 crate::tovars::reconcile_strand_and_hq(vp.pos_coverage, vp.fwd, vp.rev, vp.hicnt);
@@ -700,6 +701,7 @@ fn reconcile_variant_dp_with_tie(
             let (af1, af2) = crate::tovars::clamp_orientation_pair(vp.f1r2, vp.f2r1, vd);
             vp.f1r2 = af1;
             vp.f2r1 = af2;
+            vp.duplex_cnt = vp.duplex_cnt.min(u32::try_from(vd.max(0)).unwrap_or(0));
         }
         let rd_clamp = vp.ref_fwd_cov.max(0).saturating_add(vp.ref_rev_cov.max(0));
         let (rf1, rf2) = crate::tovars::clamp_orientation_pair(vp.ref_f1r2, vp.ref_f2r1, rd_clamp);
@@ -823,15 +825,18 @@ fn clamp_variant_orientations_in_place(v: &mut Variant) {
     let (af1, af2) = crate::tovars::clamp_orientation_pair(v.f1r2, v.f2r1, v.pos_coverage);
     v.f1r2 = af1;
     v.f2r1 = af2;
+    v.duplex_cnt = v
+        .duplex_cnt
+        .min(u32::try_from(v.pos_coverage.max(0)).unwrap_or(0));
     let rd = v.ref_fwd_cov.max(0).saturating_add(v.ref_rev_cov.max(0));
     let (rf1, rf2) = crate::tovars::clamp_orientation_pair(v.ref_f1r2, v.ref_f2r1, rd);
     v.ref_f1r2 = rf1;
     v.ref_f2r1 = rf2;
 }
 
-/// Sums split-allele `(f1r2, f2r1)` across distinct `(origin_pos, description)` carriers
+/// Sums split-allele `(f1r2, f2r1, duplex_cnt)` across distinct `(origin_pos, description)` carriers
 /// sharing normalized `(start_pos, ref_allele, var_allele)` under `Switch 36`, clamping
-/// each carrier's summed orientation pair to `pos_coverage` (`VD`) and `ref_fwd + ref_rev` (`RD`).
+/// each carrier's summed orientation/duplex counts to `pos_coverage` (`VD`) and `ref_fwd + ref_rev` (`RD`).
 fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVariant)]) {
     if results.len() <= 1 {
         return;
@@ -867,8 +872,10 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
         seen_n.clear();
         let mut t_f1: u64 = 0;
         let mut t_f2: u64 = 0;
+        let mut t_dup: u64 = 0;
         let mut n_f1: u64 = 0;
         let mut n_f2: u64 = 0;
+        let mut n_dup: u64 = 0;
         for &i in &idxs {
             let Some((orig_pos, sv)) = results.get(i) else {
                 continue;
@@ -879,6 +886,7 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
             {
                 t_f1 = t_f1.saturating_add(sv.variant1.f1r2.max(0) as u64);
                 t_f2 = t_f2.saturating_add(sv.variant1.f2r1.max(0) as u64);
+                t_dup = t_dup.saturating_add(u64::from(sv.variant1.duplex_cnt));
             }
             if let Some(ref v2) = sv.variant2 {
                 if v2.pos_coverage > 0
@@ -887,6 +895,7 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                 {
                     n_f1 = n_f1.saturating_add(v2.f1r2.max(0) as u64);
                     n_f2 = n_f2.saturating_add(v2.f2r1.max(0) as u64);
+                    n_dup = n_dup.saturating_add(u64::from(v2.duplex_cnt));
                 }
             }
         }
@@ -899,6 +908,8 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                     crate::tovars::clamp_orientation_pair_u64(t_f1, t_f2, sv.variant1.pos_coverage);
                 sv.variant1.f1r2 = af1;
                 sv.variant1.f2r1 = af2;
+                let vd_u64 = u64::try_from(sv.variant1.pos_coverage.max(0)).unwrap_or(0);
+                sv.variant1.duplex_cnt = t_dup.min(vd_u64) as u32;
             }
             clamp_variant_orientations_in_place(&mut sv.variant1);
             if let Some(ref mut v2) = sv.variant2 {
@@ -907,6 +918,8 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                         crate::tovars::clamp_orientation_pair_u64(n_f1, n_f2, v2.pos_coverage);
                     v2.f1r2 = af1;
                     v2.f2r1 = af2;
+                    let vd_u64 = u64::try_from(v2.pos_coverage.max(0)).unwrap_or(0);
+                    v2.duplex_cnt = n_dup.min(vd_u64) as u32;
                 }
                 clamp_variant_orientations_in_place(v2);
             }
@@ -957,8 +970,10 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
         seen_n.clear();
         let mut t_f1: u64 = 0;
         let mut t_f2: u64 = 0;
+        let mut t_dup: u64 = 0;
         let mut n_f1: u64 = 0;
         let mut n_f2: u64 = 0;
+        let mut n_dup: u64 = 0;
         for &i in &idxs {
             let Some(sv) = results.get(i) else {
                 continue;
@@ -970,6 +985,7 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
             {
                 t_f1 = t_f1.saturating_add(sv.variant1.f1r2.max(0) as u64);
                 t_f2 = t_f2.saturating_add(sv.variant1.f2r1.max(0) as u64);
+                t_dup = t_dup.saturating_add(u64::from(sv.variant1.duplex_cnt));
             }
             if let Some(ref v2) = sv.variant2 {
                 if v2.pos_coverage > 0
@@ -978,6 +994,7 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                 {
                     n_f1 = n_f1.saturating_add(v2.f1r2.max(0) as u64);
                     n_f2 = n_f2.saturating_add(v2.f2r1.max(0) as u64);
+                    n_dup = n_dup.saturating_add(u64::from(v2.duplex_cnt));
                 }
             }
         }
@@ -990,6 +1007,8 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                     crate::tovars::clamp_orientation_pair_u64(t_f1, t_f2, sv.variant1.pos_coverage);
                 sv.variant1.f1r2 = af1;
                 sv.variant1.f2r1 = af2;
+                let vd_u64 = u64::try_from(sv.variant1.pos_coverage.max(0)).unwrap_or(0);
+                sv.variant1.duplex_cnt = t_dup.min(vd_u64) as u32;
             }
             clamp_variant_orientations_in_place(&mut sv.variant1);
             if let Some(ref mut v2) = sv.variant2 {
@@ -998,6 +1017,8 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                         crate::tovars::clamp_orientation_pair_u64(n_f1, n_f2, v2.pos_coverage);
                     v2.f1r2 = af1;
                     v2.f2r1 = af2;
+                    let vd_u64 = u64::try_from(v2.pos_coverage.max(0)).unwrap_or(0);
+                    v2.duplex_cnt = n_dup.min(vd_u64) as u32;
                 }
                 clamp_variant_orientations_in_place(v2);
             }
@@ -1174,9 +1195,14 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
                 let type_str = if t_idx == n_idx {
                     t_sv.status.clone()
                 } else if !n_end_is_variant2 || v2_matched.ref_allele.is_empty() {
-                    if v1_matched.frequency > 1.0 - config.lofreq
-                        && v2_matched.frequency < 0.8
-                        && v2_matched.frequency > 0.2
+                    let t_freq = v1_matched.frequency;
+                    let n_het = v2_matched.frequency > 0.2 && v2_matched.frequency < 0.8;
+                    if n_het
+                        && (t_freq > 1.0 - config.lofreq
+                            || (config.compat.somatic_multiallelic_loh_rescue
+                                && ((0.80..=(1.0 - config.lofreq)).contains(&t_freq)
+                                    || (config.lofreq..=0.20).contains(&t_freq))
+                                && somatic_fisher_loh_passes(&v1_matched, &v2_matched)))
                     {
                         LIKELY_LOH.to_string()
                     } else {
@@ -1525,14 +1551,43 @@ fn emit_v2_loh_fallback<'a>(
     )
 }
 
-/// Ports `SomaticPostProcessModule.java:221, 238` with symmetric homozygous-alt LOH check under `CompatProfile::somatic_loh_homozygous_alt`.
+/// Minimum tumor read depth (`10`) required for sub-homozygous Fisher LOH rescue (`Switch 47`).
+const SOMATIC_LOH_MIN_TUMOR_DP: i32 = 10;
+/// Minimum normal read depth (`8`) required for sub-homozygous Fisher LOH rescue (`Switch 47`).
+const SOMATIC_LOH_MIN_NORMAL_DP: i32 = 8;
+/// Two-sided Fisher exact $p$-value ceiling (`< 0.05`) separating germline `TCN=2` VAF wobble
+/// from sub-homozygous LOH shifts (`Switch 47`).
+const SOMATIC_LOH_FISHER_MAX_P: f64 = 0.05;
+
 #[inline]
-fn is_fallback_likely_loh(config: &Config, t_freq: f64, n_freq: f64) -> bool {
+fn somatic_fisher_loh_passes(t_var: &Variant, n_var: &Variant) -> bool {
+    let t_dp = t_var.total_pos_cov;
+    let n_dp = n_var.total_pos_cov;
+    if t_dp < SOMATIC_LOH_MIN_TUMOR_DP || n_dp < SOMATIC_LOH_MIN_NORMAL_DP {
+        return false;
+    }
+    let t_vd = t_var.pos_coverage.max(0);
+    let n_vd = n_var.pos_coverage.max(0);
+    let t_rd = (i64::from(t_dp) - i64::from(t_vd)).clamp(0, i64::from(i32::MAX)) as i32;
+    let n_rd = (i64::from(n_dp) - i64::from(n_vd)).clamp(0, i64::from(i32::MAX)) as i32;
+    crate::stats::FisherExact::new(t_rd, t_vd, n_rd, n_vd).get_p_value() < SOMATIC_LOH_FISHER_MAX_P
+}
+
+/// Ports `SomaticPostProcessModule.java:221, 238` with symmetric homozygous-alt LOH check under `CompatProfile::somatic_loh_homozygous_alt` and Fisher-verified sub-homozygous LOH under `CompatProfile::somatic_multiallelic_loh_rescue`.
+#[inline]
+fn is_fallback_likely_loh(config: &Config, t_var: &Variant, n_var: &Variant) -> bool {
+    let t_freq = t_var.frequency;
+    let n_freq = n_var.frequency;
     t_freq < config.lofreq
         || (config.compat.somatic_loh_homozygous_alt
             && t_freq > 1.0 - config.lofreq
             && n_freq > 0.2
             && n_freq < 0.8)
+        || (config.compat.somatic_multiallelic_loh_rescue
+            && (0.80..=(1.0 - config.lofreq)).contains(&t_freq)
+            && n_freq > 0.2
+            && n_freq < 0.8
+            && somatic_fisher_loh_passes(t_var, n_var))
 }
 
 fn emit_v2_loh_fallback_with_ref<'a>(
@@ -1576,7 +1631,7 @@ fn emit_v2_loh_fallback_with_ref<'a>(
             if v1nt.ref_allele == v1nt.var_allele {
                 continue;
             }
-            let type_str = if is_fallback_likely_loh(config, v1nt.frequency, v2var.frequency) {
+            let type_str = if is_fallback_likely_loh(config, v1nt, &v2var) {
                 LIKELY_LOH
             } else {
                 GERMLINE
@@ -1680,11 +1735,7 @@ fn emit_v2_loh_fallback_with_ref<'a>(
                     config,
                     ref_ctx,
                 ) {
-                    let type_str = if is_fallback_likely_loh(
-                        config,
-                        v1_matched.frequency,
-                        v2var_out.frequency,
-                    ) {
+                    let type_str = if is_fallback_likely_loh(config, &v1_matched, &v2var_out) {
                         LIKELY_LOH
                     } else {
                         GERMLINE
@@ -1821,6 +1872,7 @@ fn print_variations_from_first_sample_inner_with_ref(
     called_from_first_sample: &mut rustc_hash::FxHashSet<String>,
 ) {
     let continue_after_bad = config.compat.somatic_continue_after_bad_var;
+    let rescue_trailing_v2 = continue_after_bad || config.compat.somatic_multiallelic_loh_rescue;
     let reconcile_split = config.compat.somatic_reconcile_split_alleles;
     let skip_eq_non_pileup = !config.pileup && config.compat.sanitize_iupac_alt_alleles;
     let refresh_vt = config.compat.recompute_vartype_after_adj_complex;
@@ -1873,7 +1925,7 @@ fn print_variations_from_first_sample_inner_with_ref(
     // When `run_trailing_v2` is true (`joachimwolff/VarDictJava#4`), keep `v1` borrowed
     // across the `v1` loop so `emit_v2_loh_fallback` still has `v1.variant_by_desc` and
     // `v1.ref_variant` (`build_var_for_print_from_v1_compat`).
-    let run_trailing_v2 = continue_after_bad && !v2.variants.is_empty();
+    let run_trailing_v2 = rescue_trailing_v2 && !v2.variants.is_empty();
     let mut v1_slot = Some(v1);
     let start_idx = results.len();
     {
@@ -1929,16 +1981,16 @@ fn print_variations_from_first_sample_inner_with_ref(
             if skip_eq_non_pileup && vref.ref_allele == vref.var_allele {
                 continue;
             }
-            if continue_after_bad {
+            if rescue_trailing_v2 {
                 called_from_first_sample.insert(vref.description.clone());
             }
             let has_more_v1 = idx + 1 < v1_len;
             let nt = vref.description.as_str();
 
             // Single-allele Cow::Owned fast-path on v2: when no further v1 variants follow,
-            // `somatic_continue_after_bad_var` is off, v2 is Owned, var_desc_to_variant is
+            // trailing v2 rescue is off, v2 is Owned, var_desc_to_variant is
             // empty, and v2.variants holds solely `nt`, pop `v2`'s Variant without cloning.
-            let popped_v2nt = if !has_more_v1 && !continue_after_bad && !reconcile_split {
+            let popped_v2nt = if !has_more_v1 && !rescue_trailing_v2 && !reconcile_split {
                 match v2 {
                     std::borrow::Cow::Owned(ref mut v2_owned)
                         if v2_owned.var_desc_to_variant.is_empty()
@@ -2131,7 +2183,7 @@ fn print_variations_from_first_sample_inner_with_ref(
                     let var_for_print = match v2 {
                         std::borrow::Cow::Owned(ref mut v2_owned)
                             if !has_more_v1
-                                && !continue_after_bad
+                                && !rescue_trailing_v2
                                 && v2_owned.variants.is_empty() =>
                         {
                             let mut rv = v2_owned.ref_variant.take();
@@ -2521,6 +2573,10 @@ fn combine_analysis_with_bounds(
             .max(0);
         var2.f1r2 = combined_var.f1r2.saturating_sub(variant1.f1r2).max(0);
         var2.f2r1 = combined_var.f2r1.saturating_sub(variant1.f2r1).max(0);
+        var2.duplex_cnt = combined_var
+            .duplex_cnt
+            .saturating_sub(variant1.duplex_cnt)
+            .min(u32::try_from(var2.pos_coverage.max(0)).unwrap_or(0));
 
         if var2.pos_coverage != 0 {
             // Weighted mean subtraction formula (:439-444)
@@ -2542,6 +2598,36 @@ fn combine_analysis_with_bounds(
                 var2.mean_quality = clamp_nonneg_pos_zero(var2.mean_quality);
                 var2.mean_mapping_quality = clamp_nonneg_pos_zero(var2.mean_mapping_quality);
                 var2.nm = clamp_nonneg_pos_zero(var2.nm);
+            }
+            if var2.pos_coverage > 1 {
+                let sd_to_m2 = |cnt: i32, sd: f64| -> f64 {
+                    if cnt > 1 && sd.is_finite() && sd > 0.0 {
+                        f64::from(cnt - 1) * sd * sd
+                    } else {
+                        0.0
+                    }
+                };
+                let p_m2_2 = crate::variations::util::chan_remove_m2(
+                    comb_pc,
+                    combined_var.mean_position * ccv,
+                    sd_to_m2(comb_pc, combined_var.pstd_sd),
+                    var2.pos_coverage,
+                    bcv.max(0.0),
+                    variant1.mean_position * bcv,
+                    sd_to_m2(base_pc, variant1.pstd_sd),
+                );
+                let q_m2_2 = crate::variations::util::chan_remove_m2(
+                    comb_pc,
+                    combined_var.mean_quality * ccv,
+                    sd_to_m2(comb_pc, combined_var.qstd_sd),
+                    var2.pos_coverage,
+                    bcv.max(0.0),
+                    variant1.mean_quality * bcv,
+                    sd_to_m2(base_pc, variant1.qstd_sd),
+                );
+                let denom = f64::from(var2.pos_coverage - 1);
+                var2.pstd_sd = (p_m2_2 / denom).sqrt();
+                var2.qstd_sd = (q_m2_2 / denom).sqrt();
             }
         } else {
             var2.mean_position = 0.0;
@@ -2675,9 +2761,14 @@ fn determinate_type(
     let vartype = &standard_variant.var_type;
 
     let type_str = if vtc.is_good_var(v2_ref_variant, vartype, splice, config) {
-        if standard_variant.frequency > (1.0 - config.lofreq)
-            && vtc.frequency < 0.8
-            && vtc.frequency > 0.2
+        let t_freq = standard_variant.frequency;
+        let n_het = vtc.frequency < 0.8 && vtc.frequency > 0.2;
+        if n_het
+            && (t_freq > (1.0 - config.lofreq)
+                || (config.compat.somatic_multiallelic_loh_rescue
+                    && ((0.80..=(1.0 - config.lofreq)).contains(&t_freq)
+                        || (config.lofreq..=0.20).contains(&t_freq))
+                    && somatic_fisher_loh_passes(standard_variant, vtc)))
         {
             LIKELY_LOH
         } else if vtc.frequency < config.lofreq || vtc.pos_coverage <= 1 {
@@ -4271,6 +4362,9 @@ mod tests {
                 f2r1,
                 ref_f1r2,
                 ref_f2r1,
+                pstd_sd,
+                qstd_sd,
+                duplex_cnt,
             } = a;
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
@@ -4315,6 +4409,9 @@ mod tests {
             assert_eq!(f2r1, &b.f2r1);
             assert_eq!(ref_f1r2, &b.ref_f1r2);
             assert_eq!(ref_f2r1, &b.ref_f2r1);
+            assert_eq!(pstd_sd.to_bits(), b.pstd_sd.to_bits());
+            assert_eq!(qstd_sd.to_bits(), b.qstd_sd.to_bits());
+            assert_eq!(duplex_cnt, &b.duplex_cnt);
         }
 
         fn assert_somatic_eq(a: &[SomaticVariant], b: &[SomaticVariant]) {
@@ -7499,5 +7596,371 @@ mod tests {
             (7, 7),
             "cross-class rows must sum once (4+3=7, 5+2=7), never double-sum to (14, 14)"
         );
+    }
+
+    /// Real-data provenance: FDA `SEQC2` `HCC1395|HCC1395BL` `chr7:151351895-151351990`
+    /// (`chr7:151351916 A>AAC` `+AC`, Tumor `5/52 = 0.0962`, Normal `13/25 = 0.52`,
+    /// `FisherExact(47, 5, 12, 13) = 0.00010 < 0.05` + co-occurring `+TCACACAC` `A>ATCACACAC`
+    /// multi-allelic STR) and `HG008-T|N` `TCN=2` diploid `8/10 vs 6/10` binomial-noise control
+    /// (`FisherExact(2, 8, 4, 6) = 0.6285 >= 0.05`).
+    #[test]
+    fn wave8_switch47_seqc2_151351916_fisher_loh_tcn2_noise_rejection_and_multiallelic_rescue() {
+        let splice = rustc_hash::FxHashSet::default();
+        let mk_ins = |desc: &str, var_a: &str, dp: i32, vd: i32, fwd: i32, rev: i32| -> Variant {
+            let mut v = Variant::new();
+            v.description = desc.to_string();
+            v.start_pos = 151_351_916;
+            v.end_pos = 151_351_916;
+            v.ref_allele = "A".to_string();
+            v.var_allele = var_a.to_string();
+            v.var_type = "Insertion".to_string();
+            v.total_pos_cov = dp;
+            v.pos_coverage = vd;
+            v.fwd = fwd;
+            v.rev = rev;
+            v.hicnt = vd;
+            v.hicov = dp;
+            v.frequency = (vd as f64) / (dp as f64);
+            v.hi_freq = v.frequency;
+            v.hq_lq_ratio = (vd * 2) as f64;
+            v.mean_position = 42.8;
+            v.mean_quality = 39.3;
+            v.mean_mapping_quality = 60.0;
+            v.pstd = true;
+            v.qstd = true;
+            v.msi = 11.0;
+            v.msint = 2;
+            v.left_seq = "GGCTGTTGGCCCATCTGTAA".to_string();
+            v.right_seq = "ACACACACACACACACACAC".to_string();
+            v
+        };
+
+        // 1. SEQC2 chr7:151351916 A>AAC: T 5/52 (0.0962 in [0.05..=0.20]) vs N 13/25 (0.52), p = 0.00010 < 0.05
+        let t_aac = mk_ins("+AC", "AAC", 52, 5, 3, 2);
+        let mut n_aac = mk_ins("+AC", "AAC", 25, 13, 8, 5);
+
+        let cfg_vj = test_config();
+        assert_eq!(
+            determinate_type(&cfg_vj, None, &t_aac, &mut n_aac.clone(), &splice),
+            GERMLINE
+        );
+        let mut cfg_without47 = test_config();
+        cfg_without47.compat = crate::config::CompatProfile::without_switch(46).unwrap();
+        assert_eq!(
+            determinate_type(&cfg_without47, None, &t_aac, &mut n_aac.clone(), &splice),
+            GERMLINE
+        );
+
+        for compat in [
+            crate::config::CompatProfile::only_switch(46).unwrap(),
+            crate::config::COMPAT_OFF,
+        ] {
+            let mut cfg = test_config();
+            cfg.compat = compat;
+            assert_eq!(
+                determinate_type(&cfg, None, &t_aac, &mut n_aac, &splice),
+                LIKELY_LOH,
+                "SEQC2 chr7:151351916 5/52 vs 13/25 must be LikelyLOH under Switch 47"
+            );
+
+            // 2. Upper sub-homozygous LOH band 0.80 <= t_freq <= 0.95 (43/50 = 0.86 vs 20/40 = 0.50, p = 0.00046 < 0.05)
+            let t_hi = mk_ins("+AC", "AAC", 50, 43, 22, 21);
+            let mut n_hi = mk_ins("+AC", "AAC", 40, 20, 10, 10);
+            assert_eq!(
+                determinate_type(&cfg, None, &t_hi, &mut n_hi, &splice),
+                LIKELY_LOH
+            );
+
+            // 3. Falsification: 8/10 (0.80) vs 6/10 (0.60) diploid TCN=2 binomial noise (Fisher p = 0.6285 >= 0.05) -> Germline!
+            let t_noise = mk_ins("+AC", "AAC", 10, 8, 4, 4);
+            let mut n_noise = mk_ins("+AC", "AAC", 10, 6, 3, 3);
+            assert_eq!(
+                determinate_type(&cfg, None, &t_noise, &mut n_noise, &splice),
+                GERMLINE,
+                "8/10 vs 6/10 TCN=2 binomial noise must be rejected by Fisher < 0.05"
+            );
+
+            // Shallow depth guards: t_dp = 9 < 10 or n_dp = 7 < 8 must also stay Germline
+            let t_shallow = mk_ins("+AC", "AAC", 9, 8, 4, 4); // 8/9 = 0.8889
+            let mut n_deep = mk_ins("+AC", "AAC", 40, 10, 5, 5); // 10/40 = 0.25
+            assert_eq!(
+                determinate_type(&cfg, None, &t_shallow, &mut n_deep, &splice),
+                GERMLINE
+            );
+            let t_deep = mk_ins("+AC", "AAC", 40, 36, 18, 18); // 36/40 = 0.90
+            let mut n_shallow = mk_ins("+AC", "AAC", 7, 2, 1, 1); // 2/7 = 0.2857
+            assert_eq!(
+                determinate_type(&cfg, None, &t_deep, &mut n_shallow, &splice),
+                GERMLINE
+            );
+
+            // 4. Multi-allelic 1/2 somatic rescue under isolated only_switch(46) (continue_after_bad == false):
+            // Tumor emits somatic +TCACACAC (31/52) while normal carries distinct +AC (13/25) absent in tumor!
+            let mut v1_site = Vars::new();
+            v1_site
+                .variants
+                .push(mk_ins("+TCACACAC", "ATCACACAC", 52, 31, 19, 12));
+            let mut v2_site = Vars::new();
+            v2_site.variants.push(mk_ins("+AC", "AAC", 25, 13, 8, 5));
+
+            let mut out = Vec::new();
+            let mut sp_cow = std::borrow::Cow::Borrowed(&splice);
+            let mut mrl = 150;
+            print_variations_from_first_sample(
+                &cfg,
+                151_351_916,
+                std::borrow::Cow::Owned(v1_site.clone()),
+                std::borrow::Cow::Owned(v2_site.clone()),
+                "chr7",
+                &mut sp_cow,
+                &mut out,
+                None,
+                &mut mrl,
+                None,
+            );
+            assert_eq!(
+                out.len(),
+                2,
+                "Switch 47 must rescue normal's distinct +AC allele alongside tumor's somatic +TCACACAC"
+            );
+            assert_eq!(
+                (&out[0].variant1.var_allele, out[0].status.as_str()),
+                (&"ATCACACAC".to_string(), STRONG_SOMATIC)
+            );
+            assert_eq!(
+                (&out[1].variant1.var_allele, out[1].status.as_str()),
+                (&"AAC".to_string(), STRONG_LOH)
+            );
+
+            // Also verify emit_v2_loh_fallback 0.80..=0.95 sub-homozygous LOH vs 8/10 noise rejection
+            let mut t_fb_hi = t_hi;
+            t_fb_hi.mean_quality = 10.0; // failed v1 is_good_var, evaluated in emit_v2_loh_fallback
+            let mut v1_fb_hi = Vars::new();
+            v1_fb_hi
+                .variants
+                .push(mk_ins("+TCACACAC", "ATCACACAC", 50, 7, 4, 3));
+            v1_fb_hi.variants.push(t_fb_hi.clone());
+            v1_fb_hi
+                .var_desc_to_variant
+                .insert("+AC".to_string(), t_fb_hi);
+            let mut fb_out = Vec::new();
+            let mut v2_fb_hi = Vars::new();
+            v2_fb_hi.variants.push(mk_ins("+AC", "AAC", 40, 20, 10, 10));
+            print_variations_from_first_sample(
+                &cfg,
+                151_351_916,
+                std::borrow::Cow::Owned(v1_fb_hi),
+                std::borrow::Cow::Owned(v2_fb_hi),
+                "chr7",
+                &mut sp_cow,
+                &mut fb_out,
+                None,
+                &mut mrl,
+                None,
+            );
+            assert_eq!(fb_out.len(), 2);
+            assert_eq!(fb_out[1].status, LIKELY_LOH);
+
+            let mut t_fb_noise = mk_ins("+AC", "AAC", 10, 8, 4, 4);
+            t_fb_noise.mean_quality = 10.0;
+            let mut v1_fb_noise = Vars::new();
+            v1_fb_noise.variants.push(t_fb_noise.clone());
+            v1_fb_noise
+                .var_desc_to_variant
+                .insert("+AC".to_string(), t_fb_noise);
+            let mut fb_noise_out = Vec::new();
+            let mut v2_fb_noise = Vars::new();
+            v2_fb_noise.variants.push(mk_ins("+AC", "AAC", 10, 6, 3, 3));
+            let _ = emit_v2_loh_fallback(
+                &cfg,
+                &v1_fb_noise,
+                std::borrow::Cow::Owned(v2_fb_noise),
+                &splice,
+                None,
+                &mut fb_noise_out,
+            );
+            assert_eq!(fb_noise_out.len(), 1);
+            assert_eq!(fb_noise_out[0].status, GERMLINE);
+        }
+    }
+
+    /// Real-data provenance: ENA `PRJNA412416` `SRR6109255|SRR6109262` (`GRCh38` `chr17:7674109`
+    /// duplex `aD>=1 && bD>=1` counts) & NIST GIAB `HG002` `chr20:19263033` `T>TTG` (`+TG`) Welford
+    /// `(pstd_sd, qstd_sd)` subtracted across `combine_analysis_with_bounds` and clamped in
+    /// `reconcile_variant_dp_with_tie`.
+    #[test]
+    fn wave8_somatic_combine_analysis_subtracts_duplex_cnt_and_welford_sd() {
+        let mut cfg = test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        let splice = rustc_hash::FxHashSet::default();
+        let mut mrl = 150;
+
+        // Disjoint read-position/quality observations from HG002 chr20:19263033:
+        // Tumor (n1 = 4): p = [60, 64, 68, 72] (mean=66, M2=80, sd=sqrt(80/3)), q = [38, 38, 39, 39] (mean=38.5, M2=1, sd=sqrt(1/3)), duplex=3
+        // Normal (n2 = 3): p = [80, 84, 88] (mean=84, M2=32, sd=4.0), q = [36, 37, 38] (mean=37.0, M2=2, sd=1.0), duplex=2
+        let mut v_t = make_insertion_variant();
+        v_t.start_pos = 19_263_033;
+        v_t.end_pos = 19_263_033;
+        v_t.total_pos_cov = 40;
+        v_t.pos_coverage = 4;
+        v_t.fwd = 2;
+        v_t.rev = 2;
+        v_t.hicnt = 4;
+        v_t.hicov = 40;
+        v_t.mean_position = 66.0;
+        v_t.mean_quality = 38.5;
+        v_t.pstd_sd = (80.0_f64 / 3.0).sqrt();
+        v_t.qstd_sd = (1.0_f64 / 3.0).sqrt();
+        v_t.duplex_cnt = 3;
+
+        // Combined tumor + normal (n_c = 7):
+        let p_m2_c = crate::variations::util::chan_combine_m2(4, 264.0, 80.0, 3, 252.0, 32.0);
+        let q_m2_c = crate::variations::util::chan_combine_m2(4, 154.0, 1.0, 3, 111.0, 2.0);
+        let mut v_comb = v_t.clone();
+        v_comb.total_pos_cov = 70;
+        v_comb.pos_coverage = 7;
+        v_comb.fwd = 4;
+        v_comb.rev = 3;
+        v_comb.hicnt = 7;
+        v_comb.hicov = 70;
+        v_comb.mean_position = (264.0 + 252.0) / 7.0;
+        v_comb.mean_quality = (154.0 + 111.0) / 7.0;
+        v_comb.pstd_sd = (p_m2_c / 6.0).sqrt();
+        v_comb.qstd_sd = (q_m2_c / 6.0).sqrt();
+        v_comb.duplex_cnt = 5;
+
+        let desc = v_t.description.clone();
+        let pipeline = |_reg: &Region,
+                        _sp: &mut rustc_hash::FxHashSet<String>,
+                        _mrl: &mut i32,
+                        _target_pos: i32|
+         -> Result<Option<Vars>, VardictError> {
+            let mut vars = Vars::new();
+            vars.variants.push(v_comb.clone());
+            vars.var_desc_to_variant
+                .insert(desc.clone(), v_comb.clone());
+            Ok(Some(vars))
+        };
+
+        let mut sp_cow = std::borrow::Cow::Borrowed(&splice);
+        let verdict = combine_analysis(
+            &cfg,
+            &pipeline,
+            &v_t,
+            "chr20",
+            19_263_033,
+            &mut sp_cow,
+            &mut mrl,
+        );
+        let CombineVerdict::Germline(var2) = verdict else {
+            panic!("expected CombineVerdict::Germline");
+        };
+        assert_eq!(var2.pos_coverage, 3);
+        assert_eq!(
+            var2.duplex_cnt, 2,
+            "subtracted var2 must retain 5 - 3 = 2 duplex molecules"
+        );
+        assert!(
+            (var2.pstd_sd - 4.0).abs() < 1e-10,
+            "got pstd_sd={}",
+            var2.pstd_sd
+        );
+        assert!(
+            (var2.qstd_sd - 1.0).abs() < 1e-10,
+            "got qstd_sd={}",
+            var2.qstd_sd
+        );
+
+        // Also verify reconcile_variant_dp_with_tie clamps oversized duplex_cnt <= vd and resets ref sites to 0
+        let mut over_dup = v_t.clone();
+        over_dup.duplex_cnt = 99;
+        reconcile_variant_dp_with_tie(&mut over_dup, true, true, true, true);
+        assert_eq!(over_dup.duplex_cnt, 4);
+
+        let mut ref_site = Variant::new();
+        ref_site.ref_allele = "T".to_string();
+        ref_site.var_allele = "T".to_string();
+        ref_site.pos_coverage = 0;
+        ref_site.total_pos_cov = 20;
+        ref_site.duplex_cnt = 7;
+        reconcile_variant_dp_with_tie(&mut ref_site, true, true, true, true);
+        assert_eq!(ref_site.duplex_cnt, 0);
+    }
+
+    /// Real-data provenance: ENA `PRJNA412416` `SRR6109255|SRR6109262` (`fgumi` duplex `aD>=1 && bD>=1`)
+    /// & NIST GIAB `HG008-T` `chr3:127561496` `A>AT` (`MSI=9, MSINT=1` `< 1%` monomer stutter site)
+    /// split sub-alleles reconciled under `Switch 36`.
+    #[test]
+    fn wave8_split_allele_orientation_sum_accumulates_and_clamps_duplex_cnt() {
+        let mut cfg = test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        let splice = rustc_hash::FxHashSet::default();
+
+        let mk_sub = |desc: &str, f1: i32, f2: i32, dup: u32| -> Variant {
+            let mut v = make_insertion_variant();
+            v.start_pos = 127_561_496;
+            v.end_pos = 127_561_496;
+            v.ref_allele = "A".to_string();
+            v.var_allele = "AT".to_string();
+            v.description = desc.to_string();
+            v.total_pos_cov = 400;
+            v.pos_coverage = 3;
+            v.fwd = 2;
+            v.rev = 1;
+            v.hicnt = 3;
+            v.hicov = 400;
+            v.frequency = 3.0 / 400.0;
+            v.f1r2 = f1;
+            v.f2r1 = f2;
+            v.duplex_cnt = dup;
+            v
+        };
+
+        let mk_sv = |vt: Variant, vn: Variant| -> SomaticVariant {
+            SomaticVariant {
+                variant1: vt,
+                variant2: Some(vn),
+                status: "StrongSomatic".to_string(),
+                sv1: String::new(),
+                sv2: String::new(),
+                end_is_variant2: false,
+                tumor_amplicon: None,
+                normal_amplicon: None,
+                v2_ref_variant: None,
+            }
+        };
+
+        // Tagged path: sub0 has duplex_cnt=0, sub1 has duplex_cnt=2 -> reconciled carrier gets duplex_cnt=2
+        let mut tagged = vec![
+            (
+                127_561_496,
+                mk_sv(mk_sub("+T", 1, 0, 0), mk_sub("+T", 1, 0, 2)),
+            ),
+            (
+                127_561_497,
+                mk_sv(mk_sub("+T&A", 1, 1, 2), mk_sub("+T&A", 1, 1, 3)),
+            ),
+        ];
+        finalize_somatic_post_passes_tagged(&cfg, &splice, &mut tagged);
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(
+            tagged[0].1.variant1.duplex_cnt, 2,
+            "tagged split-allele reconciliation must sum tumor duplex_cnt (0 + 2 = 2)"
+        );
+        assert_eq!(
+            tagged[0].1.variant2.as_ref().unwrap().duplex_cnt,
+            3,
+            "tagged split-allele reconciliation must clamp summed normal duplex_cnt (2 + 3) <= pos_coverage (3)"
+        );
+
+        // Slice path (`finalize_somatic_post_passes`):
+        let mut slice_res = vec![
+            mk_sv(mk_sub("+T", 1, 0, 0), mk_sub("+T", 1, 0, 0)),
+            mk_sv(mk_sub("+T&A", 1, 1, 1), mk_sub("+T&A", 1, 1, 2)),
+        ];
+        slice_res[1].variant1.start_pos = 127_561_496;
+        finalize_somatic_post_passes(&cfg, &splice, &mut slice_res);
+        assert_eq!(slice_res[0].variant1.duplex_cnt, 1);
+        assert_eq!(slice_res[0].variant2.as_ref().unwrap().duplex_cnt, 2);
     }
 }

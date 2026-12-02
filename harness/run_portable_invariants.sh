@@ -16,8 +16,10 @@
 #   4. --vcf-all-alleles vs Perl var2vcf_valid.pl -A / var2vcf_paired.pl -A
 #      under --compat=vardictjava (piping vardictrust --emit-intermediate)
 #   5. fgumi-free v1.2.0 consensus UMI (Switch 42 NM neutralization, duplex_cnt
-#      balancing, -t MI retention), 24h FFPE --orientation-bias[=annotate], and
-#      --preset hifi|ont Tiled == Untiled equivalence via samtools view -b
+#      balancing, -t MI retention), 24h FFPE --orientation-bias[=annotate],
+#      --preset hifi|ont Tiled == Untiled, and Wave-8 Modality 17 RNA-Seq
+#      (Switch 46 splice overhang vs anchored exon TP, -i splice coordinates,
+#      and Switch 48 continuous PSTD/QSTD) via samtools view -b
 # =============================================================================
 set -euo pipefail
 
@@ -410,8 +412,13 @@ def gate2_tiled_vs_untiled() -> str:
             u = subprocess.check_output([vdr, "-G", fa, "-b", bam, compat, "--tile-size", "50000000", "-th", "1", *args], text=True, timeout=120)
             t = subprocess.check_output([vdr, "-G", fa, "-b", bam, compat, "--tile-size", ts, "-th", "2", *args], text=True, timeout=120)
             rows = [l for l in u.splitlines() if l.strip() and not l.startswith("#")]
-            if len(rows) < min_rows:
-                raise AssertionError(f"Gate 2 {name} ({compat}): expected >= {min_rows} rows, got {len(rows)}")
+            eff_min = 3 if (name == "amplicon_a" and compat == "--compat=off") else min_rows
+            if len(rows) < eff_min:
+                raise AssertionError(f"Gate 2 {name} ({compat}): expected >= {eff_min} rows, got {len(rows)}")
+            if name == "amplicon_a":
+                has_934123 = any(r.startswith("chr1\t934123\t") for r in rows)
+                if (compat == "--compat=vardictjava") != has_934123:
+                    raise AssertionError(f"Gate 2 amplicon_a ({compat}): unexpected Switch 45 bi==0 state at chr1:934123")
             if u != t:
                 raise AssertionError(f"Gate 2 {name} ({compat}): Tiled (--tile-size {ts}) != Untiled")
             checked += 1
@@ -757,7 +764,74 @@ def gate5_v120_umi_ffpe_longread() -> str:
                 f"Gate 5 {lr_stem} (--preset {lr_preset}) Tiled==Untiled / PASS check failed ({len(t_rows)} vs {len(u_rows)})"
             )
 
-    return "Gate 5 PASS (fgumi-free Switch 42 duplex/MI-SE, 24h FFPE OrientationBias/annotate, & HiFi/ONT/ONT-UL Tiled==Untiled)"
+    # 6) Wave-8 Modality 17 spliced RNA-Seq: Switch 46 overhang drop vs anchored exon TP,
+    #    GIAB STAR GM24385 & GM26105 Tiled==Untiled + -i (intron_start1 - 1)-intron_end1, & Switch 48 PSTD
+    fa_s6a, bam_s6a, chr_s6a, off_s6a = compile_shifted_bam("rna_s6a", "rna_s6a_90534538", "rna_s6a_90534538")
+    pos_s6a = 90534538 - off_s6a
+    reg_s6a = f"{chr_s6a}:{pos_s6a - 50}-{pos_s6a + 50}"
+    s6a_vj = subprocess.check_output(
+        [vdr, "-G", fa_s6a, "-b", bam_s6a, "-N", "rna_s6a", "--compat=vardictjava", "-f", "0.05", "-R", reg_s6a, "-th", "2"],
+        text=True, timeout=60,
+    )
+    s6a_off = subprocess.check_output(
+        [vdr, "-G", fa_s6a, "-b", bam_s6a, "-N", "rna_s6a", "--compat=off", "-f", "0.05", "-P", "0", "-R", reg_s6a, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_rna_s6a_off", s6a_off, fa_s6a, "simple")
+    k_s6a = (chr_s6a, pos_s6a, "T", "C")
+    if idx_vcf(s6a_vj)[k_s6a][6] != "PASS" or "p8" not in idx_vcf(s6a_off)[k_s6a][6].split(";"):
+        raise AssertionError("Gate 5 Switch 46 rna_s6a un-anchored splice overhang check failed")
+
+    fa_npe, bam_npe, chr_npe, off_npe = compile_shifted_bam("npe_tcov", "npe_tcov_140380287", "npe_tcov_140380287")
+    pos_npe = 140380287 - off_npe
+    reg_npe = f"{chr_npe}:{pos_npe - 40}-{pos_npe + 40}"
+    npe_off = subprocess.check_output(
+        [vdr, "-G", fa_npe, "-b", bam_npe, "-N", "npe_tcov", "--compat=off", "-f", "0.05", "-R", reg_npe, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_npe_tcov_off", npe_off, fa_npe, "simple")
+    npe_rec = idx_vcf(npe_off)[(chr_npe, pos_npe, "C", "G")]
+    npe_kv = dict(x.split("=", 1) for x in npe_rec[7].split(";") if "=" in x)
+    if npe_rec[6] != "PASS" or float(npe_kv["PSTD"]) <= 1.0:
+        raise AssertionError(f"Gate 5 NPE_tcov anchored exon PASS / Switch 48 continuous PSTD check failed: {npe_rec}")
+
+    cigar_re_g5 = re.compile(r"(\d+)([MIDNSHP=X])")
+    for giab_smp, sam_grp in (("GM24385", "gm24385_rnaseq_10623102"), ("GM26105", "gm26105_rnaseq_10623102")):
+        fa_gr, bam_gr, chr_gr, off_gr = compile_shifted_bam(giab_smp.lower(), "hg002_star_rnaseq", sam_grp)
+        pos_gr = 10623102 - off_gr
+        reg_gr = f"{chr_gr}:{max(1, pos_gr - 2500)}-{pos_gr + 2500}"
+        gr_t = subprocess.check_output(
+            [vdr, "-G", fa_gr, "-b", bam_gr, "-N", giab_smp, "--compat=off", "-f", "0.05", "--tile-size", "1000", "-R", reg_gr, "-th", "2"],
+            text=True, timeout=60,
+        )
+        gr_u = subprocess.check_output(
+            [vdr, "-G", fa_gr, "-b", bam_gr, "-N", giab_smp, "--compat=off", "-f", "0.05", "--tile-size", "50000000", "-R", reg_gr, "-th", "2"],
+            text=True, timeout=60,
+        )
+        audit_universal(f"g5_{giab_smp}", gr_t, fa_gr, "simple")
+        if gr_t != gr_u:
+            raise AssertionError(f"Gate 5 {giab_smp} STAR RNA-Seq Tiled != Untiled")
+        sp_out = subprocess.check_output(
+            [vdr, "-G", fa_gr, "-b", bam_gr, "-N", giab_smp, "-R", reg_gr, "-i", "-th", "1"],
+            text=True, timeout=60,
+        )
+        sp_rows = [l.split("\t") for l in sp_out.splitlines() if l.strip()]
+        sam_gr = subprocess.check_output(["samtools", "view", bam_gr], text=True)
+        exp_introns = set()
+        for sln in sam_gr.splitlines():
+            sc = sln.split("\t")
+            rp = int(sc[3])
+            for ns, op in cigar_re_g5.findall(sc[5]):
+                nv = int(ns)
+                if op in ("M", "D", "=", "X"):
+                    rp += nv
+                elif op == "N":
+                    exp_introns.add(f"{rp - 1}-{rp + nv - 1}")
+                    rp += nv
+        if not sp_rows or any(r[0] != giab_smp or r[1] != chr_gr or r[2] not in exp_introns for r in sp_rows):
+            raise AssertionError(f"Gate 5 {giab_smp} -i (intron_start1 - 1)-intron_end1 check failed: {sp_rows}")
+
+    return "Gate 5 PASS (fgumi-free Switch 42, 24h FFPE OB, HiFi/ONT Tiled==Untiled, & Wave-8 Modality 17 RNA-Seq/Switch 46/48)"
 
 
 max_workers = min(5, max(1, (os.cpu_count() or 2) // 2))

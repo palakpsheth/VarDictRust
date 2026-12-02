@@ -1868,20 +1868,11 @@ fn find_inv_sub_paths(
                     let ref_base_str: &str = (ref_base as char).encode_utf8(&mut ch_buf);
                     if let Some(entry) = var_data.non_insertion_variants.get_mut(&softp) {
                         if let Some(ref_var) = entry.map.get_mut(ref_base_str) {
-                            ref_var.cnt = ref_var.cnt.saturating_sub(scv_variation.cnt);
-                            ref_var.hicnt = ref_var.hicnt.saturating_sub(scv_variation.hicnt);
-                            ref_var.locnt = ref_var.locnt.saturating_sub(scv_variation.locnt);
-                            ref_var.pmean -= scv_variation.pmean;
-                            ref_var.qmean -= scv_variation.qmean;
-                            ref_var.mqmean -= scv_variation.mqmean;
-                            ref_var.nm -= scv_variation.nm;
-                            ref_var.sub_dir(true, scv_variation.get_dir(true));
-                            ref_var.sub_dir(false, scv_variation.get_dir(false));
-                            ref_var.f1r2 = ref_var.f1r2.saturating_sub(scv_variation.f1r2);
-                            ref_var.f2r1 = ref_var.f2r1.saturating_sub(scv_variation.f2r1);
-                            ref_var.duplex_cnt =
-                                ref_var.duplex_cnt.saturating_sub(scv_variation.duplex_cnt);
-                            crate::variations::util::correct_cnt(ref_var);
+                            crate::variations::util::sub_variation_from_ref(
+                                ref_var,
+                                &scv_variation,
+                                true,
+                            );
                         }
                     }
                 }
@@ -2295,20 +2286,9 @@ fn find_del_paths(
                     let ref_base_str: &str = (ref_base as char).encode_utf8(&mut ch_buf);
                     if let Some(entry) = var_data.non_insertion_variants.get_mut(&softp) {
                         if let Some(ref_var) = entry.map.get_mut(ref_base_str) {
-                            ref_var.cnt = ref_var.cnt.saturating_sub(scv_var.cnt);
-                            ref_var.hicnt = ref_var.hicnt.saturating_sub(scv_var.hicnt);
-                            ref_var.locnt = ref_var.locnt.saturating_sub(scv_var.locnt);
-                            ref_var.pmean -= scv_var.pmean;
-                            ref_var.qmean -= scv_var.qmean;
-                            ref_var.mqmean -= scv_var.mqmean;
-                            ref_var.nm -= scv_var.nm;
-                            ref_var.sub_dir(true, scv_var.get_dir(true));
-                            ref_var.sub_dir(false, scv_var.get_dir(false));
-                            ref_var.f1r2 = ref_var.f1r2.saturating_sub(scv_var.f1r2);
-                            ref_var.f2r1 = ref_var.f2r1.saturating_sub(scv_var.f2r1);
-                            ref_var.duplex_cnt =
-                                ref_var.duplex_cnt.saturating_sub(scv_var.duplex_cnt);
-                            crate::variations::util::correct_cnt(ref_var);
+                            crate::variations::util::sub_variation_from_ref(
+                                ref_var, &scv_var, true,
+                            );
                         }
                     }
                 }
@@ -5421,32 +5401,7 @@ fn merge_variation_entry(
     var: crate::variations::Variation,
 ) {
     if let Some(v) = dest_map.get_mut(&allele) {
-        v.cnt = v.cnt.saturating_add(var.cnt);
-        v.fwd = v.fwd.saturating_add(var.fwd);
-        v.rev = v.rev.saturating_add(var.rev);
-        v.pmean += var.pmean;
-        v.qmean += var.qmean;
-        v.mqmean += var.mqmean;
-        v.nm += var.nm;
-        v.hicnt = v.hicnt.saturating_add(var.hicnt);
-        v.locnt = v.locnt.saturating_add(var.locnt);
-        v.extracnt = v.extracnt.saturating_add(var.extracnt);
-        if var.pstd {
-            v.pstd = true;
-        }
-        if var.qstd {
-            v.qstd = true;
-        }
-        v.pp = v.pp.saturating_add(var.pp);
-        v.pq += var.pq;
-        v.pre_anchored_dup |= var.pre_anchored_dup;
-        v.tile_planted |= var.tile_planted;
-        v.overlap_agreed_pairs = v
-            .overlap_agreed_pairs
-            .saturating_add(var.overlap_agreed_pairs);
-        v.f1r2 = v.f1r2.saturating_add(var.f1r2);
-        v.f2r1 = v.f2r1.saturating_add(var.f2r1);
-        v.duplex_cnt = v.duplex_cnt.saturating_add(var.duplex_cnt);
+        crate::variations::util::merge_variation_accum(v, &var);
     } else {
         dest_map.insert(allele, var);
     }
@@ -12021,5 +11976,58 @@ mod tests {
             assert_eq!(v_fsv5.var_allele, "<INV>");
             assert_eq!(v_fsv5.ref_allele.len(), 1);
         }
+    }
+
+    /// Real-data provenance: NIST GIAB `HG002` GRCh38 `2x250` `chr20:19263033` `+TG` read-position
+    /// and Phred-quality observations (`(42, 37.0)`, `(78, 39.0)`, `(96, 38.0)`, `(115, 39.0)`),
+    /// plus `Colo829` `chr20:47131663` soft-clip ref-subtraction downdates (`find_inv` / `find_del`).
+    #[test]
+    fn wave8_sv_merge_variation_entry_and_ref_sub_preserve_welford_m2() {
+        let obs = [(42_i32, 37.0_f64), (78, 39.0), (96, 38.0), (115, 39.0)];
+        let mut full = Variation::new();
+        for &(tp, q) in &obs {
+            full.add_cnt(false, tp, q, 60, 0.0, 22.5);
+        }
+
+        let mut part_a = Variation::new();
+        for &(tp, q) in &obs[..2] {
+            part_a.add_cnt(false, tp, q, 60, 0.0, 22.5);
+        }
+        let mut part_b = Variation::new();
+        for &(tp, q) in &obs[2..] {
+            part_b.add_cnt(false, tp, q, 60, 0.0, 22.5);
+        }
+
+        let mut dest_map = crate::variations::VariationEntries::default();
+        merge_variation_entry(&mut dest_map, "+TG".to_string(), part_a);
+        merge_variation_entry(&mut dest_map, "+TG".to_string(), part_b);
+        let merged = dest_map.get("+TG").expect("merged +TG");
+        assert_eq!(merged.cnt, full.cnt);
+        assert!(
+            (merged.p_m2 - full.p_m2).abs() < 1e-10,
+            "merge_variation_entry dropped Welford p_m2: got {}, expected {}",
+            merged.p_m2,
+            full.p_m2
+        );
+        assert!(
+            (merged.q_m2 - full.q_m2).abs() < 1e-10,
+            "merge_variation_entry dropped Welford q_m2: got {}, expected {}",
+            merged.q_m2,
+            full.q_m2
+        );
+
+        let mut ref_var = full;
+        let mut scv_sub = Variation::new();
+        for &(tp, q) in &obs[2..] {
+            scv_sub.add_cnt(false, tp, q, 60, 0.0, 22.5);
+        }
+        let mut want_ref = Variation::new();
+        for &(tp, q) in &obs[..2] {
+            want_ref.add_cnt(false, tp, q, 60, 0.0, 22.5);
+        }
+        crate::variations::util::sub_variation_from_ref(&mut ref_var, &scv_sub, true);
+        assert_eq!(ref_var.cnt, 2);
+        assert!((ref_var.p_m2 - want_ref.p_m2).abs() < 1e-10);
+        assert!((ref_var.q_m2 - want_ref.q_m2).abs() < 1e-10);
     }
 }

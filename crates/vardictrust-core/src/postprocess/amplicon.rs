@@ -768,6 +768,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 }
                 out_variant.f1r2 = 0;
                 out_variant.f2r1 = 0;
+                out_variant.duplex_cnt = 0;
                 let rd = out_variant
                     .ref_fwd_cov
                     .max(0)
@@ -778,12 +779,14 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
             } else {
                 let mut sum_f1: u64 = 0;
                 let mut sum_f2: u64 = 0;
+                let mut sum_dup: u64 = 0;
                 let mut sum_rf1: u64 = 0;
                 let mut sum_rf2: u64 = 0;
                 for &(gv, _) in &gvs {
                     if same_amplicon_allele(gv, max_var) {
                         sum_f1 = sum_f1.saturating_add(gv.f1r2.max(0) as u64);
                         sum_f2 = sum_f2.saturating_add(gv.f2r1.max(0) as u64);
+                        sum_dup = sum_dup.saturating_add(u64::from(gv.duplex_cnt));
                         sum_rf1 = sum_rf1.saturating_add(gv.ref_f1r2.max(0) as u64);
                         sum_rf2 = sum_rf2.saturating_add(gv.ref_f2r1.max(0) as u64);
                     }
@@ -795,6 +798,8 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 );
                 out_variant.f1r2 = af1;
                 out_variant.f2r1 = af2;
+                let vd_u64 = u64::try_from(out_variant.pos_coverage.max(0)).unwrap_or(0);
+                out_variant.duplex_cnt = sum_dup.min(vd_u64) as u32;
                 let rd = out_variant
                     .ref_fwd_cov
                     .max(0)
@@ -1520,6 +1525,7 @@ struct AggregatedDescCandidate<'a> {
     is_good: bool,
     sum_f1: u64,
     sum_f2: u64,
+    sum_dup: u64,
     sum_rf1: u64,
     sum_rf2: u64,
 }
@@ -1633,6 +1639,7 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     let af_4dp = crate::types::round_half_even_compat(tv.frequency, 4, exact_tie);
                     let tv_f1 = tv.f1r2.max(0) as u64;
                     let tv_f2 = tv.f2r1.max(0) as u64;
+                    let tv_dup = u64::from(tv.duplex_cnt);
                     let tv_rf1 = tv.ref_f1r2.max(0) as u64;
                     let tv_rf2 = tv.ref_f2r1.max(0) as u64;
                     match best_by_desc.entry(tv.description.as_str()) {
@@ -1644,6 +1651,7 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                 is_good,
                                 sum_f1: tv_f1,
                                 sum_f2: tv_f2,
+                                sum_dup: tv_dup,
                                 sum_rf1: tv_rf1,
                                 sum_rf2: tv_rf2,
                             });
@@ -1653,18 +1661,26 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                         }
                         indexmap::map::Entry::Occupied(mut e) => {
                             let cur = e.get_mut();
-                            let (sum_f1, sum_f2, sum_rf1, sum_rf2) = if is_good && !cur.is_good {
-                                (tv_f1, tv_f2, tv_rf1, tv_rf2)
-                            } else if !is_good && cur.is_good {
-                                (cur.sum_f1, cur.sum_f2, cur.sum_rf1, cur.sum_rf2)
-                            } else {
-                                (
-                                    cur.sum_f1.saturating_add(tv_f1),
-                                    cur.sum_f2.saturating_add(tv_f2),
-                                    cur.sum_rf1.saturating_add(tv_rf1),
-                                    cur.sum_rf2.saturating_add(tv_rf2),
-                                )
-                            };
+                            let (sum_f1, sum_f2, sum_dup, sum_rf1, sum_rf2) =
+                                if is_good && !cur.is_good {
+                                    (tv_f1, tv_f2, tv_dup, tv_rf1, tv_rf2)
+                                } else if !is_good && cur.is_good {
+                                    (
+                                        cur.sum_f1,
+                                        cur.sum_f2,
+                                        cur.sum_dup,
+                                        cur.sum_rf1,
+                                        cur.sum_rf2,
+                                    )
+                                } else {
+                                    (
+                                        cur.sum_f1.saturating_add(tv_f1),
+                                        cur.sum_f2.saturating_add(tv_f2),
+                                        cur.sum_dup.saturating_add(tv_dup),
+                                        cur.sum_rf1.saturating_add(tv_rf1),
+                                        cur.sum_rf2.saturating_add(tv_rf2),
+                                    )
+                                };
                             let merged_good = cur.is_good || is_good;
                             let better = is_good
                                 .cmp(&cur.is_good)
@@ -1683,6 +1699,7 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                     is_good: merged_good,
                                     sum_f1,
                                     sum_f2,
+                                    sum_dup,
                                     sum_rf1,
                                     sum_rf2,
                                 };
@@ -1693,6 +1710,7 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                                 cur.is_good = merged_good;
                                 cur.sum_f1 = sum_f1;
                                 cur.sum_f2 = sum_f2;
+                                cur.sum_dup = sum_dup;
                                 cur.sum_rf1 = sum_rf1;
                                 cur.sum_rf2 = sum_rf2;
                             }
@@ -1863,6 +1881,7 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     let mut rv_out = rv.clone();
                     rv_out.f1r2 = 0;
                     rv_out.f2r1 = 0;
+                    rv_out.duplex_cnt = 0;
                     let rd = if rv_out.ref_fwd_cov > 0 || rv_out.ref_rev_cov > 0 {
                         rv_out
                             .ref_fwd_cov
@@ -1942,6 +1961,8 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                     );
                     out_v.f1r2 = af1;
                     out_v.f2r1 = af2;
+                    let vd_u64 = u64::try_from(out_v.pos_coverage.max(0)).unwrap_or(0);
+                    out_v.duplex_cnt = cand.sum_dup.min(vd_u64) as u32;
                     let rd = out_v
                         .ref_fwd_cov
                         .max(0)
@@ -4858,6 +4879,96 @@ mod tests {
         assert_eq!(
             (entry_bf.variants[0].ref_f1r2, entry_bf.variants[0].ref_f2r1),
             (10, 22)
+        );
+    }
+
+    /// Real-data provenance: ENA `PRJNA412416` `SRR6109255` (`fgumi` duplex `aD>=1 && bD>=1` *TP53*
+    /// `chr17:7674109`) & `FDA SEQC2` `chr12:7081700` overlapping amplicon pair (`amp0` `duplex_cnt=0`,
+    /// `amp1` `duplex_cnt=2`) across both `amplicon_post_process` and `aggregate_sample_amplicon_vars`.
+    #[test]
+    fn wave8_amplicon_consensus_sums_and_clamps_duplex_cnt() {
+        let mut cfg = make_test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        let splice = rustc_hash::FxHashSet::default();
+
+        let mk_amp_reg = |s: u32, e: u32, ins_s: u32, ins_e: u32| Region {
+            chr: "chr17".to_string(),
+            start: Pos1(s),
+            end: Pos1(e),
+            gene: "TP53".to_string(),
+            amplicon: Some(AmpliconInfo {
+                insert_start: Pos1(ins_s),
+                insert_end: Pos1(ins_e),
+            }),
+        };
+        let seg = vec![
+            mk_amp_reg(7_673_950, 7_674_180, 7_673_970, 7_674_160),
+            mk_amp_reg(7_674_020, 7_674_250, 7_674_040, 7_674_230),
+        ];
+
+        let mk_v = |dup: u32, dp: i32| -> Variant {
+            let mut v = Variant::new();
+            v.start_pos = 7_674_109;
+            v.end_pos = 7_674_109;
+            v.ref_allele = "G".to_string();
+            v.var_allele = "GA".to_string();
+            v.description = "+A".to_string();
+            v.total_pos_cov = dp;
+            v.pos_coverage = 3;
+            v.fwd = 2;
+            v.rev = 1;
+            v.hicnt = 3;
+            v.hicov = dp;
+            v.frequency = 3.0 / (dp as f64);
+            v.mean_position = 25.0;
+            v.mean_quality = 37.0;
+            v.mean_mapping_quality = 60.0;
+            v.hq_lq_ratio = 20.0;
+            v.pstd = true;
+            v.qstd = true;
+            v.f1r2 = 1;
+            v.f2r1 = 1;
+            v.duplex_cnt = dup;
+            v
+        };
+
+        let mut m0 = crate::javamap::JavaHashMap::new();
+        let mut vars0 = Vars::new();
+        vars0.variants.push(mk_v(0, 100));
+        m0.insert(7_674_109, vars0);
+
+        let mut m1 = crate::javamap::JavaHashMap::new();
+        let mut vars1 = Vars::new();
+        vars1.variants.push(mk_v(2, 120));
+        m1.insert(7_674_109, vars1);
+
+        // 1. Single-sample `amplicon_post_process`:
+        let mut amp_on_pos = BTreeMap::new();
+        amp_on_pos.insert(7_674_109, vec![(0, seg[0].clone()), (1, seg[1].clone())]);
+        let single_out = amplicon_post_process(
+            &cfg,
+            &seg[0],
+            &[m0.clone(), m1.clone()],
+            &amp_on_pos,
+            &splice,
+        )
+        .unwrap();
+        assert_eq!(single_out.len(), 1);
+        assert_eq!(
+            single_out[0].variant.duplex_cnt, 2,
+            "single-sample amplicon consensus must sum duplex_cnt (0 + 2 = 2) across same_amplicon_allele"
+        );
+
+        // 2. Paired `aggregate_sample_amplicon_vars` (including clamp <= pos_coverage):
+        let mut m2 = crate::javamap::JavaHashMap::new();
+        let mut vars2 = Vars::new();
+        vars2.variants.push(mk_v(3, 120));
+        m2.insert(7_674_109, vars2);
+        let (agg, _) = aggregate_sample_amplicon_vars(&cfg, &seg, vec![m1, m2], &splice);
+        let agg_v = &agg.get(&7_674_109).unwrap().variants[0];
+        assert_eq!(
+            agg_v.duplex_cnt, 3,
+            "paired amplicon aggregation must sum duplex_cnt (2 + 3) and clamp <= pos_coverage (3)"
         );
     }
 }

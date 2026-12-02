@@ -8309,8 +8309,8 @@ fn wave4_vardictcpp_cli_aliases_and_paired_amplicon_cram_tbi_csi_stats_e2e() {
 
     // 1b. CLI `-c 1 -S 2 -E 3 -z` `fixtures/micro/micro.bed` diff-confinement:
     //     `-E 3` keeps `omit_end_tag = true` on non-symbolic SNVs/indels under `--compat=off`
-    //     (`chr1:101 T>A` is byte-identical, while `Switch 35` canonically 5' left-aligns
-    //     `chr2:150 GCGG>G` to `chr2:149 AGCG>A`).
+    //     (`chr1:101 T>A` differs solely in `Switch 48` `PSTD=1 -> PSTD=8.7` continuous sample SD,
+    //     while `Switch 35` canonically 5' left-aligns `chr2:150 GCGG>G` to `chr2:149 AGCG>A`).
     let micro_bed = "fixtures/micro/micro.bed";
     let micro_bed_vj = base_cmd()
         .args([
@@ -8366,9 +8366,16 @@ fn wave4_vardictcpp_cli_aliases_and_paired_amplicon_cram_tbi_csi_stats_e2e() {
         micro_off_data.iter().all(|l| !l.contains(";END=")),
         "-E 3 must omit ;END= on non-symbolic variants under --compat=off: {micro_off_data:?}"
     );
+    assert!(
+        micro_vj_data[0].contains(";PSTD=1;") && micro_off_data[0].contains(";PSTD=8.7;"),
+        "Switch 48 must upgrade binary PSTD=1 to continuous sample SD PSTD=8.7 under --compat=off: vj={}, off={}",
+        micro_vj_data[0],
+        micro_off_data[0]
+    );
     assert_eq!(
-        micro_vj_data[0], micro_off_data[0],
-        "-c 1 -S 2 -E 3 -z micro.bed chr1:101 T>A must produce 0 diffs under --compat=off"
+        micro_vj_data[0].replacen(";PSTD=1;", ";PSTD=8.7;", 1),
+        micro_off_data[0],
+        "-c 1 -S 2 -E 3 -z micro.bed chr1:101 T>A must produce 0 non-PSTD diffs under --compat=off"
     );
     assert!(
         micro_vj_data[1].starts_with("chr2\t150\t.\tGCGG\tG\t")

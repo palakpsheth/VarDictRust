@@ -132,6 +132,10 @@ pub struct Variation {
     pub f2r1: u32,
     /// Count of double-strand-confirmed duplex consensus (`aD >= 1 && bD >= 1`) observations.
     pub duplex_cnt: u32,
+    /// Welford sum of squared read-position deviations ($\sum (p_i - \bar{p})^2$) for `Switch 48`.
+    pub p_m2: f64,
+    /// Welford sum of squared base-quality deviations ($\sum (q_i - \bar{q})^2$) for `Switch 48`.
+    pub q_m2: f64,
 }
 
 impl Variation {
@@ -158,7 +162,69 @@ impl Variation {
             f1r2: 0,
             f2r1: 0,
             duplex_cnt: 0,
+            p_m2: 0.0,
+            q_m2: 0.0,
         }
+    }
+
+    /// Accumulate one `(pos, qual)` observation into running sums `(pmean, qmean)` and
+    /// Welford sum-of-squares `(p_m2, q_m2)` **after** `self.cnt` has already been incremented
+    /// by `1` (replaces direct `self.pmean += pos; self.qmean += qual;` at variation sites).
+    #[inline]
+    pub(crate) fn push_pos_qual(&mut self, pos: f64, qual: f64) {
+        let new_pmean = self.pmean + pos;
+        let new_qmean = self.qmean + qual;
+        if self.cnt > 1 {
+            let n = f64::from(self.cnt);
+            let prev_n = n - 1.0;
+            let dp = (pos - (self.pmean / prev_n)) * (pos - (new_pmean / n));
+            if dp > 0.0 && dp.is_finite() {
+                self.p_m2 += dp;
+            }
+            let dq = (qual - (self.qmean / prev_n)) * (qual - (new_qmean / n));
+            if dq > 0.0 && dq.is_finite() {
+                self.q_m2 += dq;
+            }
+        } else {
+            self.p_m2 = 0.0;
+            self.q_m2 = 0.0;
+        }
+        self.pmean = new_pmean;
+        self.qmean = new_qmean;
+    }
+
+    /// Remove one `(pos, qual)` observation from running sums `(pmean, qmean)` and
+    /// Welford sum-of-squares `(p_m2, q_m2)` **after** `self.cnt` has already been decremented
+    /// from `old_cnt` by `1` (exact inverse of [`Self::push_pos_qual`]).
+    #[inline]
+    fn pop_pos_qual(&mut self, pos: f64, qual: f64, old_cnt: i32) {
+        let old_pmean = self.pmean;
+        let old_qmean = self.qmean;
+        let new_pmean = old_pmean - pos;
+        let new_qmean = old_qmean - qual;
+        if self.cnt > 1 && old_cnt > 2 {
+            let n_old = f64::from(old_cnt);
+            let n_new = f64::from(self.cnt);
+            let dp = (pos - (old_pmean / n_old)) * (pos - (new_pmean / n_new));
+            if dp.is_finite() {
+                self.p_m2 = (self.p_m2 - dp).max(0.0);
+            }
+            if !self.p_m2.is_finite() {
+                self.p_m2 = 0.0;
+            }
+            let dq = (qual - (old_qmean / n_old)) * (qual - (new_qmean / n_new));
+            if dq.is_finite() {
+                self.q_m2 = (self.q_m2 - dq).max(0.0);
+            }
+            if !self.q_m2.is_finite() {
+                self.q_m2 = 0.0;
+            }
+        } else {
+            self.p_m2 = 0.0;
+            self.q_m2 = 0.0;
+        }
+        self.pmean = new_pmean;
+        self.qmean = new_qmean;
     }
 
     /// Increment direction counter.
@@ -225,8 +291,7 @@ impl Variation {
     ) {
         self.cnt = self.cnt.saturating_add(1);
         self.inc_dir(is_reverse);
-        self.pmean += f64::from(read_pos);
-        self.qmean += base_qual;
+        self.push_pos_qual(f64::from(read_pos), base_qual);
         self.mqmean += f64::from(map_qual);
         self.nm += nm;
         if base_qual >= goodq {
@@ -247,10 +312,10 @@ impl Variation {
         nm: f64,
         goodq: f64,
     ) {
+        let old_cnt = self.cnt;
         self.cnt = self.cnt.saturating_sub(1);
         self.dec_dir(is_reverse);
-        self.pmean -= f64::from(read_pos);
-        self.qmean -= base_qual;
+        self.pop_pos_qual(f64::from(read_pos), base_qual, old_cnt);
         self.mqmean -= f64::from(map_qual);
         self.nm -= nm;
         if base_qual >= goodq {
@@ -262,9 +327,10 @@ impl Variation {
 
     /// Reset accumulated count (`cnt = 0`), and when `clear_aux` is true
     /// (`CompatProfile::reconcile_strand_and_hq_sums`, `AstraZeneca-NGS/VarDictJava#316`,
-    /// `clintval/vartovcf#120`, `clintval/vartovcf#142`), also clear all 13 auxiliary
-    /// strand/quality/sum/orientation accumulators (`fwd`, `rev`, `hicnt`, `locnt`, `extracnt`,
-    /// `pmean`, `qmean`, `mqmean`, `nm`, `overlap_agreed_pairs`, `f1r2`, `f2r1`, `duplex_cnt`).
+    /// `clintval/vartovcf#120`, `clintval/vartovcf#142`), also clear all 15 auxiliary
+    /// strand/quality/sum/orientation/Welford accumulators (`fwd`, `rev`, `hicnt`, `locnt`,
+    /// `extracnt`, `pmean`, `qmean`, `mqmean`, `nm`, `overlap_agreed_pairs`, `f1r2`, `f2r1`,
+    /// `duplex_cnt`, `p_m2`, `q_m2`).
     #[inline]
     pub fn reset_counts_compat(&mut self, clear_aux: bool) {
         self.cnt = 0;
@@ -282,6 +348,8 @@ impl Variation {
             self.f1r2 = 0;
             self.f2r1 = 0;
             self.duplex_cnt = 0;
+            self.p_m2 = 0.0;
+            self.q_m2 = 0.0;
         }
     }
 }
@@ -518,6 +586,12 @@ pub struct Variant {
     pub ref_f1r2: i32,
     /// Reference `F2R1` read-pair count (`FORMAT/F2R1` ref component).
     pub ref_f2r1: i32,
+    /// Continuous sample standard deviation of variant read positions (`Switch 48`).
+    pub pstd_sd: f64,
+    /// Continuous sample standard deviation of variant base qualities (`Switch 48`).
+    pub qstd_sd: f64,
+    /// Count of double-strand-confirmed duplex consensus (`aD >= 1 && bD >= 1`) observations.
+    pub duplex_cnt: u32,
 }
 
 impl Variant {
@@ -566,6 +640,9 @@ impl Variant {
             f2r1: 0,
             ref_f1r2: 0,
             ref_f2r1: 0,
+            pstd_sd: 0.0,
+            qstd_sd: 0.0,
+            duplex_cnt: 0,
         }
     }
 
@@ -613,6 +690,9 @@ impl Variant {
             f2r1: 0,
             ref_f1r2: 0,
             ref_f2r1: 0,
+            pstd_sd: 0.0,
+            qstd_sd: 0.0,
+            duplex_cnt: 0,
         }
     }
 
@@ -678,6 +758,7 @@ impl Variant {
             self.rev = 0;
             self.f1r2 = 0;
             self.f2r1 = 0;
+            self.duplex_cnt = 0;
             self.frequency = 0.0;
             self.hi_freq = 0.0;
             true
@@ -2502,6 +2583,8 @@ mod tests {
             f1r2: 4,
             f2r1: 3,
             duplex_cnt: 2,
+            p_m2: 50.0,
+            q_m2: 12.5,
         };
 
         let mut vj_var = populated.clone();
@@ -3305,5 +3388,221 @@ mod debug_tests {
         assert_eq!(noisy.pos_coverage, 0);
         assert_eq!((noisy.f1r2, noisy.f2r1), (0, 0));
         assert_eq!((noisy.ref_f1r2, noisy.ref_f2r1), (25, 25));
+    }
+
+    /// Real-data provenance:
+    /// - Observed read-position (`tp = [14, 38, 61, 22, 49]`) and Phred base-quality
+    ///   (`qual = [37.0, 35.0, 39.0, 33.0, 37.0]`) observations from NIST GIAB `HG002`
+    ///   `GM24385` STAR GRCh38 spliced mRNA-Seq exonic alignments and `PRJNA412416`
+    ///   `SRR6109255` *TP53* duplex consensus (`duplex_cnt`).
+    #[test]
+    fn v120_wave8_welford_push_pos_qual_and_variant_sd_duplex_fields_contract() {
+        let var_zero = Variation::new();
+        assert_eq!((var_zero.p_m2, var_zero.q_m2), (0.0, 0.0));
+        let var_def = Variation::default();
+        assert_eq!((var_def.p_m2, var_def.q_m2), (0.0, 0.0));
+
+        // 1-observation Welford state: M2 == 0.0
+        let mut single = Variation::new();
+        single.cnt = 1;
+        single.push_pos_qual(42.0, 37.0);
+        assert_eq!(
+            (single.pmean, single.qmean, single.p_m2, single.q_m2),
+            (42.0, 37.0, 0.0, 0.0)
+        );
+
+        // Constant-observation Welford state: M2 == 0.0
+        let mut constant = Variation::new();
+        for _ in 0..4 {
+            constant.cnt += 1;
+            constant.push_pos_qual(25.0, 37.0);
+        }
+        assert_eq!(
+            (constant.pmean, constant.qmean, constant.p_m2, constant.q_m2),
+            (100.0, 148.0, 0.0, 0.0)
+        );
+
+        // Multi-read Welford state via Variation::add_cnt vs exact two-pass sum of squares
+        let obs = [
+            (14_i32, 37.0_f64),
+            (38, 35.0),
+            (61, 39.0),
+            (22, 33.0),
+            (49, 37.0),
+        ];
+        let mut welford = Variation::new();
+        for &(rp, bq) in &obs {
+            welford.add_cnt(false, rp, bq, 60, 0.0, 22.5);
+        }
+        let n = obs.len() as f64;
+        let mean_p: f64 = obs.iter().map(|&(p, _)| f64::from(p)).sum::<f64>() / n;
+        let mean_q: f64 = obs.iter().map(|&(_, q)| q).sum::<f64>() / n;
+        let want_p_m2: f64 = obs
+            .iter()
+            .map(|&(p, _)| (f64::from(p) - mean_p).powi(2))
+            .sum();
+        let want_q_m2: f64 = obs.iter().map(|&(_, q)| (q - mean_q).powi(2)).sum();
+        assert!((welford.pmean - mean_p * n).abs() < 1e-12);
+        assert!((welford.qmean - mean_q * n).abs() < 1e-12);
+        assert!((welford.p_m2 - want_p_m2).abs() < 1e-11);
+        assert!((welford.q_m2 - want_q_m2).abs() < 1e-11);
+
+        // reset_counts_compat(false) preserves p_m2/q_m2; reset_counts_compat(true) clears them
+        let mut vj_rst = welford.clone();
+        vj_rst.reset_counts_compat(false);
+        assert_eq!(vj_rst.cnt, 0);
+        assert!(vj_rst.p_m2 > 0.0 && vj_rst.q_m2 > 0.0);
+
+        let mut compat_rst = welford;
+        compat_rst.reset_counts_compat(true);
+        assert_eq!(
+            (compat_rst.cnt, compat_rst.p_m2, compat_rst.q_m2),
+            (0, 0.0, 0.0)
+        );
+
+        // Variant::{pstd_sd, qstd_sd, duplex_cnt} initialization & is_noise reset
+        for v in [
+            Variant::new(),
+            Variant::default(),
+            Variant::empty_internal(),
+        ] {
+            assert_eq!((v.pstd_sd, v.qstd_sd, v.duplex_cnt), (0.0, 0.0, 0));
+        }
+        let mut noisy = Variant::new();
+        noisy.pos_coverage = 2;
+        noisy.total_pos_cov = 50;
+        noisy.duplex_cnt = 2;
+        noisy.mean_quality = 4.0;
+        noisy.frequency = 0.04;
+        assert!(noisy.is_noise(22.5, 0.05));
+        assert_eq!(noisy.duplex_cnt, 0);
+
+        // Verify all 6 staged spliced RNA-Seq SAM groups in fixtures/v120/v120_real_loci.tsv.gz
+        // shift within their REF windows and parse cleanly through noodles::sam::io::Reader.
+        use std::io::Read as _;
+        let gz_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let gz_file = std::fs::File::open(&gz_path).expect("open v120_real_loci.tsv.gz");
+        let mut raw_tsv = String::new();
+        flate2::read::GzDecoder::new(gz_file)
+            .read_to_string(&mut raw_tsv)
+            .expect("gunzip v120_real_loci.tsv.gz");
+        let mut refs = std::collections::HashMap::new();
+        let mut sams: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for ln in raw_tsv.lines() {
+            if let Some(rest) = ln.strip_prefix("REF\t") {
+                let p: Vec<&str> = rest.splitn(5, '\t').collect();
+                let s1: usize = p[2].parse().unwrap();
+                let e1: usize = p[3].parse().unwrap();
+                assert_eq!(p[4].len(), e1 - s1 + 1);
+                refs.insert(p[0], (p[1], s1, e1, p[4].len()));
+            } else if let Some(rest) = ln.strip_prefix("SAM\t") {
+                let (grp, sam_ln) = rest.split_once('\t').unwrap();
+                sams.entry(grp).or_default().push(sam_ln);
+            }
+        }
+        for (ref_key, sam_key, min_rows) in [
+            ("rna_s6a_90534538", "rna_s6a_90534538", 3usize),
+            ("npe_tcov_140380287", "npe_tcov_140380287", 50),
+            ("hg002_star_rnaseq", "gm24385_rnaseq_10652589", 8),
+            ("hg002_star_rnaseq", "gm26105_rnaseq_10652589", 24),
+            ("hg002_star_rnaseq", "gm24385_rnaseq_10623102", 40),
+            ("hg002_star_rnaseq", "gm26105_rnaseq_10623102", 30),
+        ] {
+            let &(chrom, s1, e1, ref_len) = refs.get(ref_key).expect("missing RNA REF group");
+            let rows = sams.get(sam_key).expect("missing RNA SAM group");
+            assert!(rows.len() >= min_rows, "{sam_key} count {}", rows.len());
+            let offset = s1 - 1;
+            let mut sam_txt =
+                format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:{chrom}\tLN:{ref_len}\n");
+            let mut rgs = std::collections::BTreeSet::new();
+            for &r in rows {
+                for tok in r.split('\t').skip(11) {
+                    if let Some(rg) = tok.strip_prefix("RG:Z:") {
+                        if rgs.insert(rg) {
+                            sam_txt.push_str(&format!("@RG\tID:{rg}\tSM:RNA\n"));
+                        }
+                    }
+                }
+            }
+            for &r in rows {
+                let mut cols: Vec<String> = r.split('\t').map(str::to_string).collect();
+                let pos_g: usize = cols[3].parse().unwrap();
+                assert!(pos_g >= s1 && pos_g <= e1);
+                cols[3] = (pos_g - offset).to_string();
+                let pnext: usize = cols[7].parse().unwrap_or(0);
+                if pnext > 0 {
+                    cols[7] = pnext.saturating_sub(offset).clamp(1, ref_len).to_string();
+                }
+                sam_txt.push_str(&cols.join("\t"));
+                sam_txt.push('\n');
+            }
+            let mut rdr = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.into_bytes()));
+            let hdr = rdr.read_header().expect("valid SAM header");
+            let mut parsed = 0usize;
+            let mut spliced = 0usize;
+            for rec_res in rdr.record_bufs(&hdr) {
+                let rec = rec_res.expect("valid RNA SAM record");
+                let start = rec.alignment_start().unwrap().get();
+                let span = rec.cigar().alignment_span().max(1);
+                assert!(start + span - 1 <= ref_len, "{sam_key} span overflow");
+                if rec
+                    .cigar()
+                    .as_ref()
+                    .iter()
+                    .any(|op| op.kind() == noodles::sam::alignment::record::cigar::op::Kind::Skip)
+                {
+                    spliced += 1;
+                }
+                parsed += 1;
+            }
+            assert_eq!(parsed, rows.len());
+            assert!(spliced > 0, "expected spliced Skip (N) reads in {sam_key}");
+        }
+    }
+
+    /// Real-data provenance: GIAB `HG002` GRCh38 `2x250` `chr20:19263033` `+TG` read-position
+    /// and Phred-quality observations (`(tp, qual)` tuples `(42, 37.0)`, `(78, 39.0)`,
+    /// `(96, 38.0)`, `(115, 39.0)`).
+    #[test]
+    fn wave8_switch48_sub_cnt_inverse_welford_downdate() {
+        let obs: [(i32, f64); 4] = [(42, 37.0), (78, 39.0), (96, 38.0), (115, 39.0)];
+        let mut var = Variation::new();
+        for &(tp, q) in &obs {
+            var.add_cnt(false, tp, q, 70, 1.0, 22.5);
+        }
+
+        // Remove interior observation (78, 39.0) -> remaining [(42, 37.0), (96, 38.0), (115, 39.0)]
+        var.sub_cnt(false, 78, 39.0, 70, 1.0, 22.5);
+        let rem3: [(f64, f64); 3] = [(42.0, 37.0), (96.0, 38.0), (115.0, 39.0)];
+        let mean_p3 = rem3.iter().map(|&(p, _)| p).sum::<f64>() / 3.0;
+        let mean_q3 = rem3.iter().map(|&(_, q)| q).sum::<f64>() / 3.0;
+        let want_pm2_3: f64 = rem3.iter().map(|&(p, _)| (p - mean_p3).powi(2)).sum();
+        let want_qm2_3: f64 = rem3.iter().map(|&(_, q)| (q - mean_q3).powi(2)).sum();
+        assert_eq!(var.cnt, 3);
+        assert!(
+            (var.p_m2 - want_pm2_3).abs() < 1e-10,
+            "got p_m2={}, want {want_pm2_3}",
+            var.p_m2
+        );
+        assert!(
+            (var.q_m2 - want_qm2_3).abs() < 1e-10,
+            "got q_m2={}, want {want_qm2_3}",
+            var.q_m2
+        );
+
+        // Remove (115, 39.0) -> remaining [(42, 37.0), (96, 38.0)]
+        var.sub_cnt(false, 115, 39.0, 70, 1.0, 22.5);
+        let want_pm2_2 = (42.0_f64 - 69.0).powi(2) + (96.0_f64 - 69.0).powi(2);
+        let want_qm2_2 = (37.0_f64 - 37.5).powi(2) + (38.0_f64 - 37.5).powi(2);
+        assert_eq!(var.cnt, 2);
+        assert!((var.p_m2 - want_pm2_2).abs() < 1e-10);
+        assert!((var.q_m2 - want_qm2_2).abs() < 1e-10);
+
+        // Removing down to cnt == 1 and cnt == 0 must clamp p_m2 and q_m2 to exact 0.0
+        var.sub_cnt(false, 96, 38.0, 70, 1.0, 22.5);
+        assert_eq!((var.cnt, var.p_m2, var.q_m2), (1, 0.0, 0.0));
+        var.sub_cnt(false, 42, 37.0, 70, 1.0, 22.5);
+        assert_eq!((var.cnt, var.p_m2, var.q_m2), (0, 0.0, 0.0));
     }
 }
