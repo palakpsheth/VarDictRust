@@ -2304,41 +2304,7 @@ pub fn realigndel(
                     if let Some(lref) =
                         get_variation_maybe_mut(non_insertion_variants, p, Some(ref_base))
                     {
-                        let next_lref_cnt = lref.cnt.saturating_sub(tv.cnt);
-                        lref.p_m2 = crate::variations::util::chan_remove_m2(
-                            lref.cnt,
-                            lref.pmean,
-                            lref.p_m2,
-                            next_lref_cnt,
-                            f64::from(tv.cnt),
-                            tv.pmean,
-                            tv.p_m2,
-                        );
-                        lref.q_m2 = crate::variations::util::chan_remove_m2(
-                            lref.cnt,
-                            lref.qmean,
-                            lref.q_m2,
-                            next_lref_cnt,
-                            f64::from(tv.cnt),
-                            tv.qmean,
-                            tv.q_m2,
-                        );
-                        lref.cnt = next_lref_cnt;
-                        lref.hicnt = lref.hicnt.saturating_sub(tv.hicnt);
-                        lref.locnt = lref.locnt.saturating_sub(tv.locnt);
-                        lref.pmean -= tv.pmean;
-                        lref.qmean -= tv.qmean;
-                        lref.mqmean -= tv.mqmean;
-                        lref.nm -= tv.nm;
-                        lref.sub_dir(true, tv.get_dir(true));
-                        lref.sub_dir(false, tv.get_dir(false));
-                        lref.overlap_agreed_pairs = lref
-                            .overlap_agreed_pairs
-                            .saturating_sub(tv.overlap_agreed_pairs);
-                        lref.f1r2 = lref.f1r2.saturating_sub(tv.f1r2);
-                        lref.f2r1 = lref.f2r1.saturating_sub(tv.f2r1);
-                        lref.duplex_cnt = lref.duplex_cnt.saturating_sub(tv.duplex_cnt);
-                        crate::variations::util::correct_cnt(lref);
+                        crate::variations::util::sub_variation_from_ref(lref, &tv, true);
                     }
                 }
             }
@@ -2539,39 +2505,11 @@ pub fn realigndel(
                         crate::variations::util::adj_cnt(vref, &tv.variation, None);
 
                         if let Some(mut lref) = lref_owned {
-                            let next_lref_cnt = lref.cnt.saturating_sub(tv.variation.cnt);
-                            lref.p_m2 = crate::variations::util::chan_remove_m2(
-                                lref.cnt,
-                                lref.pmean,
-                                lref.p_m2,
-                                next_lref_cnt,
-                                f64::from(tv.variation.cnt),
-                                tv.variation.pmean,
-                                tv.variation.p_m2,
+                            crate::variations::util::sub_variation_from_ref(
+                                &mut lref,
+                                &tv.variation,
+                                true,
                             );
-                            lref.q_m2 = crate::variations::util::chan_remove_m2(
-                                lref.cnt,
-                                lref.qmean,
-                                lref.q_m2,
-                                next_lref_cnt,
-                                f64::from(tv.variation.cnt),
-                                tv.variation.qmean,
-                                tv.variation.q_m2,
-                            );
-                            lref.cnt = next_lref_cnt;
-                            lref.hicnt = lref.hicnt.saturating_sub(tv.variation.hicnt);
-                            lref.locnt = lref.locnt.saturating_sub(tv.variation.locnt);
-                            lref.pmean -= tv.variation.pmean;
-                            lref.qmean -= tv.variation.qmean;
-                            lref.mqmean -= tv.variation.mqmean;
-                            lref.nm -= tv.variation.nm;
-                            lref.sub_dir(true, tv.variation.get_dir(true));
-                            lref.sub_dir(false, tv.variation.get_dir(false));
-                            lref.f1r2 = lref.f1r2.saturating_sub(tv.variation.f1r2);
-                            lref.f2r1 = lref.f2r1.saturating_sub(tv.variation.f2r1);
-                            lref.duplex_cnt =
-                                lref.duplex_cnt.saturating_sub(tv.variation.duplex_cnt);
-                            crate::variations::util::correct_cnt(&mut lref);
                             if let Some(ref_base) = reference.get_base(chr, p as u32) {
                                 if let Some(lref_mut) = get_variation_maybe_mut(
                                     non_insertion_variants,
@@ -3356,7 +3294,7 @@ pub fn realignins(
 
             let Some(tv) = insertion_variants
                 .get_mut(&p)
-                .and_then(|entry| entry.map.swap_remove(tn))
+                .and_then(|entry| entry.map.shift_remove(tn))
             else {
                 continue;
             };
@@ -3371,7 +3309,7 @@ pub fn realignins(
                     .get(&extra_mnp_key)
                     .is_some_and(|v| v.hicnt == 0 && v.cnt <= tv.cnt);
                 if drop_lowq_tail {
-                    nentry.map.swap_remove(&extra_mnp_key);
+                    nentry.map.shift_remove(&extra_mnp_key);
                     if nentry.map.is_empty() && nentry.sv.is_none() {
                         non_insertion_variants.remove(&p_next);
                     }
@@ -3805,21 +3743,11 @@ fn realignlgdel_with_split_origin(
                         bp,
                         ref_base_ch,
                     ) {
-                        ref_var.cnt = ref_var.cnt.saturating_sub(sclip.variation.cnt);
-                        ref_var.hicnt = ref_var.hicnt.saturating_sub(sclip.variation.hicnt);
-                        ref_var.locnt = ref_var.locnt.saturating_sub(sclip.variation.locnt);
-                        ref_var.pmean -= sclip.variation.pmean;
-                        ref_var.qmean -= sclip.variation.qmean;
-                        ref_var.mqmean -= sclip.variation.mqmean;
-                        ref_var.nm -= sclip.variation.nm;
-                        ref_var.sub_dir(true, sclip.variation.get_dir(true));
-                        ref_var.sub_dir(false, sclip.variation.get_dir(false));
-                        ref_var.f1r2 = ref_var.f1r2.saturating_sub(sclip.variation.f1r2);
-                        ref_var.f2r1 = ref_var.f2r1.saturating_sub(sclip.variation.f2r1);
-                        ref_var.duplex_cnt = ref_var
-                            .duplex_cnt
-                            .saturating_sub(sclip.variation.duplex_cnt);
-                        crate::variations::util::correct_cnt(ref_var);
+                        crate::variations::util::sub_variation_from_ref(
+                            ref_var,
+                            &sclip.variation,
+                            true,
+                        );
                     }
                 }
 
@@ -4745,19 +4673,7 @@ pub fn realignlgins30(
                 crate::variations::util::adj_cnt(vref, &sc5v_var, None);
 
                 if let Some(mvref) = get_variation_maybe_mut(non_insertion_variants, bi, ref_base) {
-                    mvref.cnt = mvref.cnt.saturating_sub(sc3v_var.cnt);
-                    mvref.hicnt = mvref.hicnt.saturating_sub(sc3v_var.hicnt);
-                    mvref.locnt = mvref.locnt.saturating_sub(sc3v_var.locnt);
-                    mvref.pmean -= sc3v_var.pmean;
-                    mvref.qmean -= sc3v_var.qmean;
-                    mvref.mqmean -= sc3v_var.mqmean;
-                    mvref.nm -= sc3v_var.nm;
-                    mvref.sub_dir(true, sc3v_var.get_dir(true));
-                    mvref.sub_dir(false, sc3v_var.get_dir(false));
-                    mvref.f1r2 = mvref.f1r2.saturating_sub(sc3v_var.f1r2);
-                    mvref.f2r1 = mvref.f2r1.saturating_sub(sc3v_var.f2r1);
-                    mvref.duplex_cnt = mvref.duplex_cnt.saturating_sub(sc3v_var.duplex_cnt);
-                    crate::variations::util::correct_cnt(mvref);
+                    crate::variations::util::sub_variation_from_ref(mvref, &sc3v_var, true);
                 }
 
                 let vref = get_variation(non_insertion_variants, bi, &ins_str);
@@ -4896,7 +4812,7 @@ pub fn realignlgins(
                 continue;
             }
 
-            if bi > region_end_i32 {
+            let out_of_region_win = if bi > region_end_i32 {
                 let mut tts = bi.saturating_sub(max_read_length);
                 let tte = bi.saturating_add(max_read_length);
                 if tts <= region_end_i32 {
@@ -4913,6 +4829,18 @@ pub fn realignlgins(
                 ) {
                     log::warn!("ensure_reference_loaded failed: {:?}", e);
                 }
+                Some((tts, tte))
+            } else {
+                None
+            };
+
+            if config.compat.complex_indel_and_lgins_concordance
+                && !lgins_bi0_template_concordant(&seq, &extra, bi, -1, reference, chr)
+            {
+                continue;
+            }
+
+            if let Some((tts, tte)) = out_of_region_win {
                 if let Err(e) = partial_pipeline(
                     bams,
                     chr,
@@ -4931,12 +4859,6 @@ pub fn realignlgins(
                 ) {
                     log::warn!("partial_pipeline failed: {:?}", e);
                 }
-            }
-
-            if config.compat.complex_indel_and_lgins_concordance
-                && !lgins_bi0_template_concordant_5(&seq, &extra, bi, reference, chr)
-            {
-                continue;
             }
 
             const SVFLANK: i32 = 50;
@@ -4997,7 +4919,7 @@ pub fn realignlgins(
                 && clusters == 0
                 && !config.amplicon_single_primer
             {
-                let tol = (extra.len().min(10_000) as i32).saturating_add(15);
+                let tol = (extra.len().min(10_000) as i32).saturating_add(LGINS_OPP_CLIP_PAD_BP);
                 let has_opp_clip = btree_range_inclusive(
                     soft_clips_3_end,
                     bi.saturating_sub(tol),
@@ -5265,7 +5187,7 @@ pub fn realignlgins(
                 continue;
             }
 
-            if bi < region_start_i32 {
+            let out_of_region_win = if bi < region_start_i32 {
                 let tts = bi.saturating_sub(max_read_length);
                 let mut tte = bi.saturating_add(max_read_length);
                 if tte >= region_start_i32 {
@@ -5282,6 +5204,19 @@ pub fn realignlgins(
                 ) {
                     log::warn!("ensure_reference_loaded failed: {:?}", e);
                 }
+                Some((tts, tte))
+            } else {
+                None
+            };
+
+            let orig_bi = bi;
+            if config.compat.complex_indel_and_lgins_concordance
+                && !lgins_bi0_template_concordant(&seq, &extra, orig_bi, 1, reference, chr)
+            {
+                continue;
+            }
+
+            if let Some((tts, tte)) = out_of_region_win {
                 if let Err(e) = partial_pipeline(
                     bams,
                     chr,
@@ -5302,7 +5237,6 @@ pub fn realignlgins(
                 }
             }
 
-            let orig_bi = bi;
             let mut shift5: i32 = 0;
             loop {
                 let ref_p_minus_1 = p
@@ -5327,12 +5261,6 @@ pub fn realignlgins(
                 } else {
                     break;
                 }
-            }
-
-            if config.compat.complex_indel_and_lgins_concordance
-                && !lgins_bi0_template_concordant_3(&seq, &extra, orig_bi, reference, chr)
-            {
-                continue;
             }
 
             const SVFLANK: i32 = 50;
@@ -5402,7 +5330,7 @@ pub fn realignlgins(
             {
                 let tol = (extra.len().min(10_000) as i32)
                     .saturating_add(shift5)
-                    .saturating_add(15);
+                    .saturating_add(LGINS_OPP_CLIP_PAD_BP);
                 let has_opp_clip = btree_range_inclusive(
                     soft_clips_5_end,
                     bi.saturating_sub(tol),
@@ -5855,47 +5783,27 @@ fn join_ref_for_3_lgins(
     sb
 }
 
-fn lgins_bi0_template_concordant_5(
-    seq: &[u8],
-    extra: &[u8],
-    bi: i32,
-    reference: &Reference,
-    chr: &str,
-) -> bool {
-    let keep = seq.get(extra.len()..).unwrap_or(&[]);
-    if keep.len() < 12 {
-        return false;
-    }
-    let mut compared: u32 = 0;
-    let mut mm: u32 = 0;
-    for (k, &sb) in keep.iter().enumerate() {
-        let Ok(ki) = i32::try_from(k) else {
-            break;
-        };
-        let Some(rpos) = bi.checked_sub(ki).and_then(|rp| u32::try_from(rp).ok()) else {
-            break;
-        };
-        if let Some(rb) = reference.get_base(chr, rpos) {
-            if rb != b'N' && rb != b'n' && sb != b'N' && sb != b'n' {
-                compared = compared.saturating_add(1);
-                if !rb.eq_ignore_ascii_case(&sb) {
-                    mm = mm.saturating_add(1);
-                }
-            }
-        }
-    }
-    compared == 0 || (mm <= 3 && (mm as f64) < 0.15 * (compared as f64))
-}
+/// Minimum soft-clip template suffix length (`keep = seq[extra.len()..]`) required for
+/// `realignlgins` `bi == 0` 17-mer anchor concordance (`Switch 45`).
+const LGINS_BI0_MIN_KEEP_BP: usize = 12;
+/// Maximum non-`N` mismatches tolerated along `keep` in `lgins_bi0_template_concordant` (`Switch 45`).
+const LGINS_BI0_MAX_MM: u32 = 3;
+/// Maximum mismatch fraction (`< 15%`) tolerated along `keep` in `lgins_bi0_template_concordant` (`Switch 45`).
+const LGINS_BI0_MAX_MM_FRAC: f64 = 0.15;
+/// Positional microhomology/wobble pad (`15 bp`) around `bi` when scanning for opposing-strand
+/// soft-clips on `pairs == 0 && clusters == 0` `bi == 0` duplication candidates (`Switch 45`).
+const LGINS_OPP_CLIP_PAD_BP: i32 = 15;
 
-fn lgins_bi0_template_concordant_3(
+fn lgins_bi0_template_concordant(
     seq: &[u8],
     extra: &[u8],
-    orig_bi: i32,
+    anchor_bi: i32,
+    step_dir: i32,
     reference: &Reference,
     chr: &str,
 ) -> bool {
     let keep = seq.get(extra.len()..).unwrap_or(&[]);
-    if keep.len() < 12 {
+    if keep.len() < LGINS_BI0_MIN_KEEP_BP {
         return false;
     }
     let mut compared: u32 = 0;
@@ -5904,8 +5812,9 @@ fn lgins_bi0_template_concordant_3(
         let Ok(ki) = i32::try_from(k) else {
             break;
         };
-        let Some(rpos) = orig_bi
-            .checked_add(ki)
+        let Some(rpos) = ki
+            .checked_mul(step_dir)
+            .and_then(|d| anchor_bi.checked_add(d))
             .and_then(|rp| u32::try_from(rp).ok())
         else {
             break;
@@ -5919,7 +5828,8 @@ fn lgins_bi0_template_concordant_3(
             }
         }
     }
-    compared == 0 || (mm <= 3 && (mm as f64) < 0.15 * (compared as f64))
+    compared == 0
+        || (mm <= LGINS_BI0_MAX_MM && (mm as f64) < LGINS_BI0_MAX_MM_FRAC * (compared as f64))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6249,22 +6159,8 @@ fn inc_ref_coverage_bounded(
 }
 
 fn rm_cnt(vref: &mut crate::variations::Variation, tv: &crate::variations::Variation) {
-    vref.cnt = vref.cnt.saturating_sub(tv.cnt);
-    vref.hicnt = vref.hicnt.saturating_sub(tv.hicnt);
-    vref.locnt = vref.locnt.saturating_sub(tv.locnt);
-    vref.pmean -= tv.pmean;
-    vref.qmean -= tv.qmean;
-    vref.mqmean -= tv.mqmean;
     // ports VariationRealigner.java:2732 (rmCnt does not subtract nm)
-    vref.sub_dir(true, tv.get_dir(true));
-    vref.sub_dir(false, tv.get_dir(false));
-    vref.overlap_agreed_pairs = vref
-        .overlap_agreed_pairs
-        .saturating_sub(tv.overlap_agreed_pairs);
-    vref.f1r2 = vref.f1r2.saturating_sub(tv.f1r2);
-    vref.f2r1 = vref.f2r1.saturating_sub(tv.f2r1);
-    vref.duplex_cnt = vref.duplex_cnt.saturating_sub(tv.duplex_cnt);
-    crate::variations::util::correct_cnt(vref);
+    crate::variations::util::sub_variation_from_ref(vref, tv, false);
 }
 
 fn add_var_factor(vref: &mut crate::variations::Variation, factor_f: f64) {
@@ -6281,6 +6177,22 @@ fn add_var_factor(vref: &mut crate::variations::Variation, factor_f: f64) {
     vref.pmean += factor_f * vref.pmean;
     vref.qmean += factor_f * vref.qmean;
     vref.mqmean += factor_f * vref.mqmean;
+    if vref.cnt <= 1 || !factor_f.is_finite() {
+        vref.p_m2 = 0.0;
+        vref.q_m2 = 0.0;
+    } else {
+        let scale = (1.0 + factor_f).max(0.0);
+        vref.p_m2 = if vref.p_m2.is_finite() && vref.p_m2 > 0.0 {
+            vref.p_m2 * scale
+        } else {
+            0.0
+        };
+        vref.q_m2 = if vref.q_m2.is_finite() && vref.q_m2 > 0.0 {
+            vref.q_m2 * scale
+        } else {
+            0.0
+        };
+    }
     vref.nm += factor_f * vref.nm;
     vref.fwd = vref.fwd.saturating_add((factor_f * vref.fwd as f64) as i32);
     vref.rev = vref.rev.saturating_add((factor_f * vref.rev as f64) as i32);
@@ -6327,46 +6239,7 @@ fn ensure_reference_loaded(
 }
 
 pub(crate) fn merge_sclip(dest: &mut Sclip, src: Sclip) {
-    let d = &mut dest.variation;
-    d.p_m2 = crate::variations::util::chan_combine_m2(
-        d.cnt,
-        d.pmean,
-        d.p_m2,
-        src.variation.cnt,
-        src.variation.pmean,
-        src.variation.p_m2,
-    );
-    d.q_m2 = crate::variations::util::chan_combine_m2(
-        d.cnt,
-        d.qmean,
-        d.q_m2,
-        src.variation.cnt,
-        src.variation.qmean,
-        src.variation.q_m2,
-    );
-    d.cnt = d.cnt.saturating_add(src.variation.cnt);
-    d.fwd = d.fwd.saturating_add(src.variation.fwd);
-    d.rev = d.rev.saturating_add(src.variation.rev);
-    d.pmean += src.variation.pmean;
-    d.qmean += src.variation.qmean;
-    d.mqmean += src.variation.mqmean;
-    d.nm += src.variation.nm;
-    d.hicnt = d.hicnt.saturating_add(src.variation.hicnt);
-    d.locnt = d.locnt.saturating_add(src.variation.locnt);
-    d.extracnt = d.extracnt.saturating_add(src.variation.extracnt);
-    d.f1r2 = d.f1r2.saturating_add(src.variation.f1r2);
-    d.f2r1 = d.f2r1.saturating_add(src.variation.f2r1);
-    d.duplex_cnt = d.duplex_cnt.saturating_add(src.variation.duplex_cnt);
-    if src.variation.pstd {
-        d.pstd = true;
-    }
-    if src.variation.qstd {
-        d.qstd = true;
-    }
-    // pp/pq are last-seen trackers (not sums); no consumer reads them on a
-    // merged sclip, so accumulating them here is inert.
-    d.pp = d.pp.saturating_add(src.variation.pp);
-    d.pq += src.variation.pq;
+    crate::variations::util::merge_variation_accum(&mut dest.variation, &src.variation);
 
     // SV fields: Java's partialPipeline re-parses into the SAME live Sclip
     // entries via CigarParser.addSV/addadddisccnt (CigarParser.java:2295-2341),
@@ -6403,34 +6276,11 @@ pub(crate) fn merge_sclip(dest: &mut Sclip, src: Sclip) {
     for (idx, bases) in src.seq {
         let dest_bases = dest.seq.entry(idx).or_default();
         for (base, var) in bases {
-            let dv = dest_bases.entry(base).or_insert_with(Variation::new);
-            dv.p_m2 = crate::variations::util::chan_combine_m2(
-                dv.cnt, dv.pmean, dv.p_m2, var.cnt, var.pmean, var.p_m2,
-            );
-            dv.q_m2 = crate::variations::util::chan_combine_m2(
-                dv.cnt, dv.qmean, dv.q_m2, var.cnt, var.qmean, var.q_m2,
-            );
-            dv.cnt = dv.cnt.saturating_add(var.cnt);
-            dv.fwd = dv.fwd.saturating_add(var.fwd);
-            dv.rev = dv.rev.saturating_add(var.rev);
-            dv.pmean += var.pmean;
-            dv.qmean += var.qmean;
-            dv.mqmean += var.mqmean;
-            dv.nm += var.nm;
-            dv.hicnt = dv.hicnt.saturating_add(var.hicnt);
-            dv.locnt = dv.locnt.saturating_add(var.locnt);
-            dv.extracnt = dv.extracnt.saturating_add(var.extracnt);
-            dv.f1r2 = dv.f1r2.saturating_add(var.f1r2);
-            dv.f2r1 = dv.f2r1.saturating_add(var.f2r1);
-            dv.duplex_cnt = dv.duplex_cnt.saturating_add(var.duplex_cnt);
-            if var.pstd {
-                dv.pstd = true;
+            if let Some(dv) = dest_bases.get_mut(&base) {
+                crate::variations::util::merge_variation_accum(dv, &var);
+            } else {
+                dest_bases.insert(base, var);
             }
-            if var.qstd {
-                dv.qstd = true;
-            }
-            dv.pp = dv.pp.saturating_add(var.pp);
-            dv.pq += var.pq;
         }
     }
     // VariationUtils.findconseq caches the consensus on the Sclip
@@ -6688,38 +6538,7 @@ fn partial_pipeline_inner(
         }
         for (allele, var) in var_map.map {
             if let Some(v) = dest.map.get_mut(&allele) {
-                v.p_m2 = crate::variations::util::chan_combine_m2(
-                    v.cnt, v.pmean, v.p_m2, var.cnt, var.pmean, var.p_m2,
-                );
-                v.q_m2 = crate::variations::util::chan_combine_m2(
-                    v.cnt, v.qmean, v.q_m2, var.cnt, var.qmean, var.q_m2,
-                );
-                v.cnt = v.cnt.saturating_add(var.cnt);
-                v.fwd = v.fwd.saturating_add(var.fwd);
-                v.rev = v.rev.saturating_add(var.rev);
-                v.pmean += var.pmean;
-                v.qmean += var.qmean;
-                v.mqmean += var.mqmean;
-                v.nm += var.nm;
-                v.hicnt = v.hicnt.saturating_add(var.hicnt);
-                v.locnt = v.locnt.saturating_add(var.locnt);
-                v.extracnt = v.extracnt.saturating_add(var.extracnt);
-                if var.pstd {
-                    v.pstd = true;
-                }
-                if var.qstd {
-                    v.qstd = true;
-                }
-                v.pp = v.pp.saturating_add(var.pp);
-                v.pq += var.pq;
-                v.pre_anchored_dup |= var.pre_anchored_dup;
-                v.tile_planted |= var.tile_planted;
-                v.overlap_agreed_pairs = v
-                    .overlap_agreed_pairs
-                    .saturating_add(var.overlap_agreed_pairs);
-                v.f1r2 = v.f1r2.saturating_add(var.f1r2);
-                v.f2r1 = v.f2r1.saturating_add(var.f2r1);
-                v.duplex_cnt = v.duplex_cnt.saturating_add(var.duplex_cnt);
+                crate::variations::util::merge_variation_accum(v, &var);
             } else {
                 dest.map.insert(allele, var);
             }
@@ -6744,38 +6563,7 @@ fn partial_pipeline_inner(
         }
         for (allele, var) in var_map.map {
             if let Some(v) = dest.map.get_mut(&allele) {
-                v.p_m2 = crate::variations::util::chan_combine_m2(
-                    v.cnt, v.pmean, v.p_m2, var.cnt, var.pmean, var.p_m2,
-                );
-                v.q_m2 = crate::variations::util::chan_combine_m2(
-                    v.cnt, v.qmean, v.q_m2, var.cnt, var.qmean, var.q_m2,
-                );
-                v.cnt = v.cnt.saturating_add(var.cnt);
-                v.fwd = v.fwd.saturating_add(var.fwd);
-                v.rev = v.rev.saturating_add(var.rev);
-                v.pmean += var.pmean;
-                v.qmean += var.qmean;
-                v.mqmean += var.mqmean;
-                v.nm += var.nm;
-                v.hicnt = v.hicnt.saturating_add(var.hicnt);
-                v.locnt = v.locnt.saturating_add(var.locnt);
-                v.extracnt = v.extracnt.saturating_add(var.extracnt);
-                if var.pstd {
-                    v.pstd = true;
-                }
-                if var.qstd {
-                    v.qstd = true;
-                }
-                v.pp = v.pp.saturating_add(var.pp);
-                v.pq += var.pq;
-                v.pre_anchored_dup |= var.pre_anchored_dup;
-                v.tile_planted |= var.tile_planted;
-                v.overlap_agreed_pairs = v
-                    .overlap_agreed_pairs
-                    .saturating_add(var.overlap_agreed_pairs);
-                v.f1r2 = v.f1r2.saturating_add(var.f1r2);
-                v.f2r1 = v.f2r1.saturating_add(var.f2r1);
-                v.duplex_cnt = v.duplex_cnt.saturating_add(var.duplex_cnt);
+                crate::variations::util::merge_variation_accum(v, &var);
             } else {
                 dest.map.insert(allele, var);
             }
@@ -6901,8 +6689,12 @@ pub fn adjust_mnp(
     let mut prefix_key = String::new();
     let mut prefix_bytes = Vec::new();
     let mut raw_buf = Vec::new();
-    let mut up_sub_cnts: indexmap::IndexMap<(i32, String), i32, crate::variations::FxBuildHasher> =
-        indexmap::IndexMap::default();
+    let mut up_sub_cnts: indexmap::IndexMap<
+        i32,
+        indexmap::IndexMap<String, i32, crate::variations::FxBuildHasher>,
+        crate::variations::FxBuildHasher,
+    > = indexmap::IndexMap::default();
+    let mut folded_obs = crate::variations::MnpObsSiteMap::default();
 
     for tpl in tmp {
         let position = tpl.position;
@@ -7047,7 +6839,7 @@ pub fn adjust_mnp(
                     let mut fold_tracked_cnt: i32 = 0;
                     let mut keep_cnt: i32 = 0;
                     let mut cov_inc_cnt: i32 = 0;
-                    let mut folded_obs = crate::variations::MnpObsSiteMap::default();
+                    folded_obs.clear();
                     let mut retained_obs = crate::variations::MnpObsSiteMap::default();
 
                     if let Some(site_map) = right_obs {
@@ -7056,14 +6848,7 @@ pub fn adjust_mnp(
                                 continue;
                             }
                             tracked_obs_cnt = tracked_obs_cnt.saturating_add(bkt_cnt);
-                            let did_not_cover_pos = if usize::from(ck.up_len) >= k
-                                && k <= crate::variations::MNP_CTX_WINDOW
-                            {
-                                let bit = 1u16.checked_shl((k - 1) as u32).unwrap_or(0);
-                                (ck.up_cov_mask & bit) == 0
-                            } else {
-                                (ck.unwalked_cov_gap as usize) < k
-                            };
+                            let did_not_cover_pos = mnp_ctx_did_not_cover(&ck, k);
                             if did_not_cover_pos || ctx_up_matches_mnt(&ck, mnt_bytes, k) {
                                 fold_tracked_cnt = fold_tracked_cnt.saturating_add(bkt_cnt);
                                 if did_not_cover_pos {
@@ -7072,38 +6857,18 @@ pub fn adjust_mnp(
                                     && k <= crate::variations::MNP_CTX_WINDOW
                                     && usize::from(ck.up_len) >= k
                                 {
-                                    for u in 0..k {
-                                        let alen = usize::from(
-                                            ck.up_anchor_len.get(u).copied().unwrap_or(0),
-                                        );
-                                        if alen == 0 || alen > u + 1 {
-                                            continue;
-                                        }
-                                        let bit = 1u16.checked_shl(u as u32).unwrap_or(0);
-                                        if (ck.up_anchor_is_ref & bit) != 0 {
-                                            continue;
-                                        }
-                                        let target_p = right_pos.saturating_sub(
-                                            i32::try_from(u + 1).unwrap_or(i32::MAX),
-                                        );
-                                        prefix_bytes.clear();
-                                        for m in 0..alen {
-                                            if let Some(&pb) = ck.up_seq.get(u - m) {
-                                                prefix_bytes.push(pb);
-                                            }
-                                        }
-                                        format_mnp_key_into(
-                                            &mut prefix_key,
-                                            &mut raw_buf,
-                                            &prefix_bytes,
-                                        );
-                                        if !(target_p == position && prefix_key == vn) {
-                                            let acc = up_sub_cnts
-                                                .entry((target_p, prefix_key.clone()))
-                                                .or_default();
-                                            *acc = acc.saturating_add(bkt_cnt);
-                                        }
-                                    }
+                                    record_mnp_orphan_prefix_subs(
+                                        &ck,
+                                        k,
+                                        bkt_cnt,
+                                        right_pos,
+                                        position,
+                                        &vn,
+                                        &mut prefix_bytes,
+                                        &mut prefix_key,
+                                        &mut raw_buf,
+                                        &mut up_sub_cnts,
+                                    );
                                 }
                                 let dst_ck =
                                     shift_mnp_context_key_upstream(ck, k, did_not_cover_pos);
@@ -7134,7 +6899,7 @@ pub fn adjust_mnp(
                             .or_default()
                             .entry(vn.clone())
                             .or_default();
-                        for (dst_ck, bkt_cnt) in folded_obs {
+                        for (dst_ck, bkt_cnt) in folded_obs.drain(..) {
                             let entry = dst_site.entry(dst_ck).or_default();
                             *entry = entry.saturating_add(bkt_cnt);
                         }
@@ -7221,14 +6986,7 @@ pub fn adjust_mnp(
                                     continue;
                                 }
                                 tracked_obs_cnt = tracked_obs_cnt.saturating_add(bkt_cnt);
-                                let did_not_cover_pos = if usize::from(ck.up_len) >= k
-                                    && k <= crate::variations::MNP_CTX_WINDOW
-                                {
-                                    let bit = 1u16.checked_shl((k - 1) as u32).unwrap_or(0);
-                                    (ck.up_cov_mask & bit) == 0
-                                } else {
-                                    (ck.unwalked_cov_gap as usize) < k
-                                };
+                                let did_not_cover_pos = mnp_ctx_did_not_cover(ck, k);
                                 if did_not_cover_pos {
                                     cov_inc_cnt = cov_inc_cnt.saturating_add(bkt_cnt);
                                 } else if k <= crate::variations::MNP_CTX_WINDOW
@@ -7236,38 +6994,18 @@ pub fn adjust_mnp(
                                     && (ctx_up_matches_mnt(ck, mnt_bytes, k)
                                         || !ctx_has_hq_up_mismatch(ck, mnt_bytes, k))
                                 {
-                                    for u in 0..k {
-                                        let alen = usize::from(
-                                            ck.up_anchor_len.get(u).copied().unwrap_or(0),
-                                        );
-                                        if alen == 0 || alen > u + 1 {
-                                            continue;
-                                        }
-                                        let bit = 1u16.checked_shl(u as u32).unwrap_or(0);
-                                        if (ck.up_anchor_is_ref & bit) != 0 {
-                                            continue;
-                                        }
-                                        let target_p = right_pos.saturating_sub(
-                                            i32::try_from(u + 1).unwrap_or(i32::MAX),
-                                        );
-                                        prefix_bytes.clear();
-                                        for m in 0..alen {
-                                            if let Some(&pb) = ck.up_seq.get(u - m) {
-                                                prefix_bytes.push(pb);
-                                            }
-                                        }
-                                        format_mnp_key_into(
-                                            &mut prefix_key,
-                                            &mut raw_buf,
-                                            &prefix_bytes,
-                                        );
-                                        if !(target_p == position && prefix_key == vn) {
-                                            let acc = up_sub_cnts
-                                                .entry((target_p, prefix_key.clone()))
-                                                .or_default();
-                                            *acc = acc.saturating_add(bkt_cnt);
-                                        }
-                                    }
+                                    record_mnp_orphan_prefix_subs(
+                                        ck,
+                                        k,
+                                        bkt_cnt,
+                                        right_pos,
+                                        position,
+                                        &vn,
+                                        &mut prefix_bytes,
+                                        &mut prefix_key,
+                                        &mut raw_buf,
+                                        &mut up_sub_cnts,
+                                    );
                                 }
                             }
                         }
@@ -7285,14 +7023,7 @@ pub fn adjust_mnp(
                                 if bkt_cnt <= 0 {
                                     continue;
                                 }
-                                let did_not_cover_pos = if usize::from(ck.up_len) >= k
-                                    && k <= crate::variations::MNP_CTX_WINDOW
-                                {
-                                    let bit = 1u16.checked_shl((k - 1) as u32).unwrap_or(0);
-                                    (ck.up_cov_mask & bit) == 0
-                                } else {
-                                    (ck.unwalked_cov_gap as usize) < k
-                                };
+                                let did_not_cover_pos = mnp_ctx_did_not_cover(&ck, k);
                                 let quant_shifted_gap = if did_not_cover_pos {
                                     0
                                 } else {
@@ -7330,13 +7061,16 @@ pub fn adjust_mnp(
             }
         }
         if config.compat.mnp_exact_right_fold {
-            for ((sub_pos, sub_key), sub_cnt) in up_sub_cnts.drain(..) {
+            for (sub_pos, mut sub_map) in up_sub_cnts.drain(..) {
                 if let Some(pmap) = var_data.non_insertion_variants.get_mut(&sub_pos) {
-                    let drop_orphan = pmap.map.get(&sub_key).is_some_and(|pv| sub_cnt >= pv.cnt);
-                    if drop_orphan {
-                        pmap.map.shift_remove(&sub_key);
-                        if let Some(om) = var_data.mnp_obs.get_mut(&sub_pos) {
-                            om.remove(sub_key.as_str());
+                    for (sub_key, sub_cnt) in sub_map.drain(..) {
+                        let drop_orphan =
+                            pmap.map.get(&sub_key).is_some_and(|pv| sub_cnt >= pv.cnt);
+                        if drop_orphan {
+                            pmap.map.shift_remove(&sub_key);
+                            if let Some(om) = var_data.mnp_obs.get_mut(&sub_pos) {
+                                om.remove(sub_key.as_str());
+                            }
                         }
                     }
                 }
@@ -7940,6 +7674,11 @@ fn push_stripping_caret_digits_and_markers(dst: &mut String, s: &str) {
             i += 1;
             continue;
         }
+        if b.is_ascii() {
+            dst.push(b as char);
+            i += 1;
+            continue;
+        }
         if let Some(sub) = s.get(i..) {
             if let Some(ch) = sub.chars().next() {
                 dst.push(ch);
@@ -7948,6 +7687,64 @@ fn push_stripping_caret_digits_and_markers(dst: &mut String, s: &str) {
             }
         }
         i += 1;
+    }
+}
+
+#[inline]
+fn mnp_ctx_did_not_cover(ck: &crate::variations::MnpContextKey, k: usize) -> bool {
+    if usize::from(ck.up_len) >= k && k <= crate::variations::MNP_CTX_WINDOW {
+        let bit = 1u16.checked_shl((k - 1) as u32).unwrap_or(0);
+        (ck.up_cov_mask & bit) == 0
+    } else {
+        (ck.unwalked_cov_gap as usize) < k
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses caller-hoisted scratch buffers across MNP RIGHT CHECK prefix-subtraction passes"
+)]
+fn record_mnp_orphan_prefix_subs(
+    ck: &crate::variations::MnpContextKey,
+    k: usize,
+    bkt_cnt: i32,
+    right_pos: i32,
+    position: i32,
+    vn: &str,
+    prefix_bytes: &mut Vec<u8>,
+    prefix_key: &mut String,
+    raw_buf: &mut Vec<u8>,
+    up_sub_cnts: &mut indexmap::IndexMap<
+        i32,
+        indexmap::IndexMap<String, i32, crate::variations::FxBuildHasher>,
+        crate::variations::FxBuildHasher,
+    >,
+) {
+    for u in 0..k {
+        let alen = usize::from(ck.up_anchor_len.get(u).copied().unwrap_or(0));
+        if alen == 0 || alen > u + 1 {
+            continue;
+        }
+        let bit = 1u16.checked_shl(u as u32).unwrap_or(0);
+        if (ck.up_anchor_is_ref & bit) != 0 {
+            continue;
+        }
+        let target_p = right_pos.saturating_sub(i32::try_from(u + 1).unwrap_or(i32::MAX));
+        prefix_bytes.clear();
+        for m in 0..alen {
+            if let Some(&pb) = ck.up_seq.get(u - m) {
+                prefix_bytes.push(pb);
+            }
+        }
+        format_mnp_key_into(prefix_key, raw_buf, prefix_bytes);
+        if !(target_p == position && prefix_key == vn) {
+            let pos_map = up_sub_cnts.entry(target_p).or_default();
+            if let Some(acc) = pos_map.get_mut(prefix_key.as_str()) {
+                *acc = acc.saturating_add(bkt_cnt);
+            } else {
+                pos_map.insert(prefix_key.clone(), bkt_cnt);
+            }
+        }
     }
 }
 
@@ -14983,6 +14780,299 @@ mod tests {
         assert!(
             vd_c18.insertion_variants.contains_key(&78_280_910),
             "3' bi==0 tandem dup with non-templated junction extra='GC' and shift5=1 must align keep=seq[extra.len()..] against ref[orig_bi..] and be preserved"
+        );
+    }
+
+    /// Real-data provenance:
+    /// 1. NIST GIAB `HG002` `2x250` `chr20:19263033` observations `[(42, 37.0), (78, 39.0), (96, 38.0), (115, 39.0)]`
+    ///    exercising `add_var_factor` (`svcov > tv_cnt`) and `rm_cnt` Welford `(p_m2, q_m2)` propagation,
+    /// 2. NIST GIAB `HG002` `chr20:23748917` (`+AC`, `+AC&A`, trailing `+ACAC` and `A`, `C`, `G`)
+    ///    verifying `IndexMap::shift_remove` preserves trailing allele insertion order,
+    /// 3. NIST GIAB `HG002` `chr20:11877397..11877640` (`D00360:96:H2YLYBCXX:2:1104:3246:91830`)
+    ///    verifying `realignlgins` runs `lgins_bi0_template_concordant` BEFORE `partial_pipeline` on
+    ///    out-of-region `bi == 0` soft-clips so rejected candidates do not leak out-of-region pileup state.
+    #[test]
+    fn wave8_realign_welford_add_var_factor_rm_cnt_shift_remove_and_bi0_pre_gate() {
+        use crate::config::{CompatProfile, Config};
+        use crate::regions::Region;
+        use crate::types::Pos1;
+        use noodles::bam;
+        use noodles::bam::bai;
+        use noodles::bgzf::VirtualPosition;
+        use noodles::core::Position;
+        use noodles::csi::binning_index::index::reference_sequence::bin::Chunk;
+        use noodles::csi::binning_index::index::reference_sequence::index::LinearIndex;
+        use noodles::csi::binning_index::Indexer;
+        use noodles::sam::alignment::io::Write as _;
+        use noodles::sam::alignment::record::cigar::op::{Kind as CigarKind, Op};
+        use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::map::ReferenceSequence;
+        use noodles::sam::header::record::value::Map;
+        use noodles::sam::Header;
+
+        // --- 1. `add_var_factor` scales `(p_m2, q_m2)` by `(1.0 + factor_f)` & `rm_cnt` downdates `(p_m2, q_m2)` without subtracting `nm` ---
+        let obs = [(42_i32, 37.0_f64), (78, 39.0), (96, 38.0), (115, 39.0)];
+        let mut alt_del = Variation::new();
+        for &(tp, q) in &obs {
+            alt_del.add_cnt(false, tp, q, 60, 1.0, 22.5);
+        }
+        let orig_pm2 = alt_del.p_m2;
+        let orig_qm2 = alt_del.q_m2;
+        super::add_var_factor(&mut alt_del, 1.0);
+        assert_eq!(alt_del.cnt, 8);
+        assert!(
+            (alt_del.p_m2 - 2.0 * orig_pm2).abs() < 1e-10
+                && (alt_del.q_m2 - 2.0 * orig_qm2).abs() < 1e-10,
+            "add_var_factor(1.0) must scale p_m2/q_m2 by 2.0, got ({}, {}) vs expected ({}, {})",
+            alt_del.p_m2,
+            alt_del.q_m2,
+            2.0 * orig_pm2,
+            2.0 * orig_qm2
+        );
+        let mut single_del = Variation::new();
+        single_del.add_cnt(false, 42, 37.0, 60, 1.0, 22.5);
+        single_del.p_m2 = 9.0;
+        super::add_var_factor(&mut single_del, -0.5);
+        assert_eq!(
+            (single_del.cnt, single_del.p_m2, single_del.q_m2),
+            (1, 0.0, 0.0)
+        );
+
+        let mut ref_full = Variation::new();
+        for &(tp, q) in &obs {
+            ref_full.add_cnt(false, tp, q, 60, 2.0, 22.5);
+        }
+        let mut sub_tail = Variation::new();
+        for &(tp, q) in &obs[2..] {
+            sub_tail.add_cnt(false, tp, q, 60, 2.0, 22.5);
+        }
+        let mut want_rem = Variation::new();
+        for &(tp, q) in &obs[..2] {
+            want_rem.add_cnt(false, tp, q, 60, 2.0, 22.5);
+        }
+        super::rm_cnt(&mut ref_full, &sub_tail);
+        assert_eq!(ref_full.cnt, 2);
+        assert!(
+            (ref_full.nm - 8.0).abs() < 1e-12,
+            "rm_cnt must preserve VariationRealigner.java:2732 non-nm subtraction"
+        );
+        assert!(
+            (ref_full.p_m2 - want_rem.p_m2).abs() < 1e-10
+                && (ref_full.q_m2 - want_rem.q_m2).abs() < 1e-10,
+            "rm_cnt must downdate p_m2/q_m2 via chan_remove_m2: got ({}, {}) vs ({}, {})",
+            ref_full.p_m2,
+            ref_full.q_m2,
+            want_rem.p_m2,
+            want_rem.q_m2
+        );
+
+        // --- 2. `realignins` Switch 45 preserves trailing `IndexMap` order via `shift_remove` ---
+        let ins_ref_seq = b"CCACACATCCATGCACAGGCACACATGCTCCCATCCACCTCCCTGCACACACTGGCACAGGTGTGTACACACGTGCACCTTTCCACATGCACACCTACATGCACACCCCCCCATAAGTACATGAACACGTACACATCCATGCATACACGGCTCCCCACATACCCACCTGCACACACACACCCTCCAAACATGTGTAGGGCAGAGGCTGACACATACGCACCCCTCTGCAGTGCATGACTGGCCCGGGACCTGCATCAGGAACGTACCTTCTGCAGTTCTGGCTGTTCATGGAAGGCACAGGTGTCCAAGTTGGGCTGGGACTTGGTACATATGGTGCGGCCCACCTCTACG";
+        let mut ref_ins = Reference::new();
+        ref_ins.loaded_regions.push(LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 23_748_750,
+            sequence_end: 23_748_750 + (ins_ref_seq.len() as u32) - 1,
+        });
+        ref_ins.region_sequences.push(ins_ref_seq.to_vec());
+        let cfg_sw45 = Config {
+            compat: CompatProfile::only_switch(44).unwrap(),
+            ..Config::default()
+        };
+        let mut ins_vars = crate::javamap::JavaHashMap::new();
+        let mut non_ins_vars = crate::javamap::JavaHashMap::new();
+        let mut ins_cnts: BTreeMap<i32, rustc_hash::FxHashMap<String, i32>> = BTreeMap::new();
+        let mut ref_cov = rustc_hash::FxHashMap::default();
+        let mut sc5 = BTreeMap::new();
+        let mut sc3 = BTreeMap::new();
+        {
+            let imap = &mut ins_vars.get_or_put_with(23_748_917, VariationMap::new).map;
+            let mut v_ac = Variation::new();
+            v_ac.cnt = 2;
+            v_ac.locnt = 2;
+            v_ac.pmean = 4.0;
+            v_ac.qmean = 30.0;
+            let mut v_aca = Variation::new();
+            v_aca.cnt = 6;
+            v_aca.hicnt = 6;
+            v_aca.pmean = 180.0;
+            v_aca.qmean = 222.0;
+            let mut v_acac = Variation::new();
+            v_acac.cnt = 3;
+            v_acac.hicnt = 3;
+            v_acac.pmean = 90.0;
+            v_acac.qmean = 111.0;
+            imap.insert("+AC".to_string(), v_ac);
+            imap.insert("+AC&A".to_string(), v_aca);
+            imap.insert("+ACAC".to_string(), v_acac);
+            let ic = ins_cnts.entry(23_748_917).or_default();
+            ic.insert("+AC".to_string(), 2);
+            ic.insert("+AC&A".to_string(), 6);
+            ic.insert("+ACAC".to_string(), 3);
+
+            let nmap = &mut non_ins_vars
+                .get_or_put_with(23_748_918, VariationMap::new)
+                .map;
+            let mut v_a = Variation::new();
+            v_a.cnt = 2;
+            v_a.locnt = 2;
+            v_a.qmean = 20.0;
+            let mut v_c = Variation::new();
+            v_c.cnt = 10;
+            v_c.hicnt = 10;
+            let mut v_g = Variation::new();
+            v_g.cnt = 4;
+            v_g.hicnt = 4;
+            nmap.insert("A".to_string(), v_a);
+            nmap.insert("C".to_string(), v_c);
+            nmap.insert("G".to_string(), v_g);
+        }
+        super::realignins(
+            None,
+            &ins_cnts,
+            &ref_ins,
+            "chr20",
+            64_444_167,
+            &cfg_sw45,
+            &mut ins_vars,
+            &mut non_ins_vars,
+            &mut ref_cov,
+            &mut sc5,
+            &mut sc3,
+            250,
+        );
+        let ins_keys: Vec<&str> = ins_vars.get(&23_748_917).unwrap().map.keys().collect();
+        assert_eq!(
+            ins_keys,
+            vec!["+AC&A", "+ACAC"],
+            "shift_remove must preserve trailing IndexMap order on insertion_variants"
+        );
+        let non_ins_keys: Vec<&str> = non_ins_vars.get(&23_748_918).unwrap().map.keys().collect();
+        assert_eq!(
+            non_ins_keys,
+            vec!["C", "G"],
+            "shift_remove must preserve trailing IndexMap order on non_insertion_variants"
+        );
+
+        // --- 3. Out-of-region discordant `bi == 0` clip skips `partial_pipeline` ---
+        let fp1_ref_seq = b"TAAGTGAAAGTAATATGATGTGATAAAAATGTGGTTGTTTTATGAAGAGTTGACACTCTGTGTCTTCATTGCTGAACTAGTAAATTATGATCTCTGAGTTTTAGCTTTCTCGTTTTAAAAATGGGGATAATGCTATCTGTTCTGTCTATTTATATGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTAAATGTATACACATGGAAGTTATCCTTATTGGAACAAAAGCAAAAGAGGATTTTCATTTTAATTTTTAAGTGATTTTGCACTGTTAAGGAATA";
+        let mut ref_fp1 = Reference::new();
+        ref_fp1.loaded_regions.push(LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 11_877_350,
+            sequence_end: 11_877_350 + (fp1_ref_seq.len() as u32) - 1,
+        });
+        ref_fp1.region_sequences.push(fp1_ref_seq.to_vec());
+        for klen in [12usize, 17usize] {
+            let mut kmers: rustc_hash::FxHashMap<&[u8], Vec<u32>> =
+                rustc_hash::FxHashMap::default();
+            for (idx, win) in fp1_ref_seq.windows(klen).enumerate() {
+                kmers
+                    .entry(win)
+                    .or_default()
+                    .push(11_877_350 + (idx as u32));
+            }
+            for (k, pos_vec) in kmers {
+                ref_fp1.seed.insert_for_test(k, pos_vec);
+            }
+        }
+        // Write verbatim HG002 read `D00360:96:H2YLYBCXX:2:1104:3246:91830` (`11_877_397`, `183M66S`) into temp indexed BAM:
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let bam_path = tmp_dir.path().join("hg002_fp1.bam");
+        {
+            let rs = Map::<ReferenceSequence>::builder()
+                .set_length(64_444_167usize.try_into().unwrap())
+                .build()
+                .unwrap();
+            let hd = Header::builder()
+                .add_reference_sequence("chr20", rs)
+                .build();
+            let bgzf = noodles::bgzf::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            let mut w = bam::io::Writer::from(bgzf);
+            w.write_alignment_header(&hd).unwrap();
+            let mut indexer = Indexer::<LinearIndex>::new(14, 5).unwrap();
+            let seq_bytes = b"AGTTGACACTCTGTGTCTTCATTGCTGAACTAGTAAATTATGATCTCTGAGTTTTAGCTTTCTCGTTTTAAAAATGGGGATAATGCTATCTGTTCTGTCTATTTATATGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTAAATGTATACACTTGGTTAATTTAAAAATCAAGTGAGTTAATGGGCATTATAAAAAAAGAAGCTCTGTAAACGGTGTA";
+            let qual_bytes: Vec<u8> = b"DDCBAHIIIIIIIGHIIGIGIIIHIIHHHIIHIHHHHIIIIIGHGIIIHHIIIIHHHIIHHHHHIEE?GHHFEFHIIIIGIGIIIIIIIIGEHIIIIIIII?GEHIEHEHHIGGIIIHHHIIIGHIFHHGIGEFHIIHIIIEHIHEHGHHIIIIIIHIGIIHHGHIFHHIIEHHEHEH?HHGHF@HHEEC?G<FHFIFIIIC?G@FHFEHHIIEE/DEE@GCE?ECHDDGEECFH@CHIE?A64GHHHF"
+                .iter()
+                .map(|b| b - 33)
+                .collect();
+            let s_pos = Position::try_from(11_877_397usize).unwrap();
+            let rec = RecordBuf::builder()
+                .set_name("D00360:96:H2YLYBCXX:2:1104:3246:91830")
+                .set_reference_sequence_id(0)
+                .set_alignment_start(s_pos)
+                .set_mapping_quality(
+                    noodles::sam::alignment::record::MappingQuality::try_from(60).unwrap(),
+                )
+                .set_cigar(Cigar::from(vec![
+                    Op::new(CigarKind::Match, 183),
+                    Op::new(CigarKind::SoftClip, 66),
+                ]))
+                .set_sequence(Sequence::from(seq_bytes.to_vec()))
+                .set_quality_scores(QualityScores::from(qual_bytes))
+                .build();
+            let start_vp: VirtualPosition = w.get_ref().virtual_position();
+            w.write_alignment_record(&hd, &rec).unwrap();
+            let end_vp: VirtualPosition = w.get_ref().virtual_position();
+            let e_pos = Position::try_from(11_877_397usize + 183).unwrap();
+            indexer
+                .add_record(Some((0, s_pos, e_pos, true)), Chunk::new(start_vp, end_vp))
+                .unwrap();
+            w.try_finish().unwrap();
+            let mut bai_path = bam_path.clone();
+            bai_path.set_extension("bam.bai");
+            bai::io::Writer::new(std::fs::File::create(&bai_path).unwrap())
+                .write_index(&indexer.build(1))
+                .unwrap();
+        }
+        // Region starts at 11_877_550, while discordant 3' soft-clip at 11_877_580 seeds `bi = 11_877_504 < 11_877_550`
+        // (`17 bp` match from `11877504..=11877520` followed by discordant real HG002 `11877397..11877445` tail):
+        let reg_tile = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(11_877_550),
+            end: Pos1(11_877_640),
+            gene: "HG002_TILE".to_string(),
+            amplicon: None,
+        };
+        let mut disc_clip = Vec::new();
+        disc_clip
+            .extend_from_slice(&fp1_ref_seq[(11_877_504 - 11_877_350)..(11_877_521 - 11_877_350)]);
+        disc_clip
+            .extend_from_slice(&fp1_ref_seq[(11_877_397 - 11_877_350)..(11_877_446 - 11_877_350)]);
+        let mut sc3_map = BTreeMap::new();
+        let mut sc3_cand = Sclip::new();
+        sc3_cand.variation.cnt = 3;
+        sc3_cand.variation.hicnt = 3;
+        sc3_cand.sequence = Some(disc_clip);
+        sc3_map.insert(11_877_580, sc3_cand);
+        let mut non_ins_tile = crate::javamap::JavaHashMap::new();
+        let mut ins_tile = crate::javamap::JavaHashMap::new();
+        let mut cov_tile = rustc_hash::FxHashMap::default();
+        let mut sc5_tile = BTreeMap::new();
+        let mut svfdup = Vec::new();
+        let mut svrdup = Vec::new();
+        let mut splice = rustc_hash::FxHashSet::default();
+        let bam_str = bam_path.to_string_lossy().into_owned();
+        super::realignlgins(
+            Some(std::slice::from_ref(&bam_str)),
+            &mut ref_fp1,
+            "chr20",
+            64_444_167,
+            &reg_tile,
+            &cfg_sw45,
+            &mut non_ins_tile,
+            &mut ins_tile,
+            &mut cov_tile,
+            &mut sc5_tile,
+            &mut sc3_map,
+            250,
+            &mut svfdup,
+            &mut svrdup,
+            &mut splice,
+        );
+        assert!(
+            !cov_tile.contains_key(&11_877_504),
+            "rejected discordant bi==0 clip must skip partial_pipeline and never leak out-of-region ref_coverage at 11877504"
         );
     }
 }

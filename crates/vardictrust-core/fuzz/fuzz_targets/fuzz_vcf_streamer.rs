@@ -8,7 +8,7 @@ use vardictrust_core::config::{
     COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::output::table::{
-    amplicon_row_into_compat, simple_row_into_compat, somatic_row_into_compat,
+    amplicon_row_into_with_compat, simple_row_into_with_compat, somatic_row_into_with_compat,
 };
 use vardictrust_core::output::vcf::{
     build_single_vcf_event, effective_vcf_cluster_dist, format_paired_vcf_record,
@@ -972,8 +972,10 @@ fn synth_variant(
     v.frequency = cur.metric_f64(1.05);
     v.mean_position = cur.metric_f64(50.0);
     v.pstd = cur.bool();
+    v.pstd_sd = cur.metric_f64(50.0);
     v.mean_quality = cur.metric_f64(45.0);
     v.qstd = cur.bool();
+    v.qstd_sd = cur.metric_f64(25.0);
     v.mean_mapping_quality = cur.metric_f64(60.0);
     v.hq_lq_ratio = cur.metric_f64(20.0);
     v.hi_freq = cur.metric_f64(1.05);
@@ -998,6 +1000,7 @@ fn synth_variant(
         v.f1r2 = raw_f1.min(vd_cap);
         v.f2r1 = raw_f2.min(vd_cap - v.f1r2);
     }
+    v.duplex_cnt = u32::from(cur.u16() % count_mod).min(vd_cap as u32);
     v.ref_f1r2 = i32::from(cur.u16() % count_mod);
     v.ref_f2r1 = i32::from(cur.u16() % count_mod);
 
@@ -1207,27 +1210,26 @@ fuzz_target!(|data: &[u8]| {
         );
         let sv_str = v1.sv.clone();
 
-        let exact_tie = config.compat.exact_binary_half_even;
         // 1. Simple .var formatters (exact 36 and 38 columns).
-        simple_row_into_compat(
+        simple_row_into_with_compat(
             &mut table_buf,
             &v1,
             &table_region,
             &table_sample,
             &sv_str,
             false,
-            exact_tie,
+            &config.compat,
         );
         assert_tsv_cols("simple_36", &table_buf, 36);
 
-        simple_row_into_compat(
+        simple_row_into_with_compat(
             &mut table_buf,
             &v1,
             &table_region,
             &table_sample,
             &sv_str,
             true,
-            exact_tie,
+            &config.compat,
         );
         assert_tsv_cols("simple_38", &table_buf, 38);
 
@@ -1256,48 +1258,48 @@ fuzz_target!(|data: &[u8]| {
             },
         };
 
-        amplicon_row_into_compat(
+        amplicon_row_into_with_compat(
             &mut table_buf,
             &av,
             &table_region,
             &table_sample,
             false,
             false,
-            exact_tie,
+            &config.compat,
         );
         assert_tsv_cols("amplicon_38", &table_buf, 38);
 
-        amplicon_row_into_compat(
+        amplicon_row_into_with_compat(
             &mut table_buf,
             &av,
             &table_region,
             &table_sample,
             false,
             true,
-            exact_tie,
+            &config.compat,
         );
         assert_tsv_cols("amplicon_40", &table_buf, 40);
 
         if row_idx == 0 {
             let extra_debug_cols = 1 + av.good_variants.len() + av.bad_variants.len();
-            amplicon_row_into_compat(
+            amplicon_row_into_with_compat(
                 &mut table_buf,
                 &av,
                 &table_region,
                 &table_sample,
                 true,
                 false,
-                exact_tie,
+                &config.compat,
             );
             assert_tsv_cols("amplicon_38_debug", &table_buf, 38 + extra_debug_cols);
-            amplicon_row_into_compat(
+            amplicon_row_into_with_compat(
                 &mut table_buf,
                 &av,
                 &table_region,
                 &table_sample,
                 true,
                 true,
-                exact_tie,
+                &config.compat,
             );
             assert_tsv_cols("amplicon_40_debug", &table_buf, 40 + extra_debug_cols);
         }
@@ -1407,7 +1409,7 @@ fuzz_target!(|data: &[u8]| {
         };
         let end_is_variant2 = cur.bool();
 
-        somatic_row_into_compat(
+        somatic_row_into_with_compat(
             &mut table_buf,
             &v1,
             v2_opt.as_ref(),
@@ -1418,11 +1420,11 @@ fuzz_target!(|data: &[u8]| {
             &sv2_str,
             end_is_variant2,
             false,
-            exact_tie,
+            &config.compat,
         );
         assert_tsv_cols("somatic_55", &table_buf, 55);
 
-        somatic_row_into_compat(
+        somatic_row_into_with_compat(
             &mut table_buf,
             &v1,
             v2_opt.as_ref(),
@@ -1433,7 +1435,7 @@ fuzz_target!(|data: &[u8]| {
             &sv2_str,
             end_is_variant2,
             true,
-            exact_tie,
+            &config.compat,
         );
         assert_tsv_cols("somatic_61", &table_buf, 61);
 
@@ -1560,7 +1562,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // 6. End-to-end `ToVarsBuilder` -> `simple_post_process` -> `SingleRecordStreamer` +
-    //    `simple_row_into_compat` invariants across all 48 `CompatProfile` switches (injecting
+    //    `simple_row_into_with_compat` invariants across all 48 `CompatProfile` switches (injecting
     //    real IUPAC ambiguity alleles, homopolymer runs for `SHIFT3`, and negative means).
     {
         let span_u32 = reg_end.saturating_sub(reg_start).clamp(16, 512);
@@ -1657,6 +1659,8 @@ fuzz_target!(|data: &[u8]| {
             }
             alt_var.pstd = true;
             alt_var.qstd = true;
+            alt_var.p_m2 = cur.metric_f64(250.0);
+            alt_var.q_m2 = cur.metric_f64(120.0);
             vmap.map.insert(alt_ch.to_string(), alt_var);
             vd.non_insertion_variants.insert(pos_i32, vmap);
         }
@@ -1719,14 +1723,14 @@ fuzz_target!(|data: &[u8]| {
             if w_cfg.compat.reconcile_vd_dp || w_cfg.compat.reconcile_rd_vd_dp {
                 check_reconciled(v, v.var_type.is_empty());
             }
-            simple_row_into_compat(
+            simple_row_into_with_compat(
                 &mut table_buf,
                 v,
                 &w_region,
                 "W_SMPL",
                 &v.sv,
                 false,
-                w_cfg.compat.exact_binary_half_even,
+                &w_cfg.compat,
             );
             assert_tsv_cols("w_simple_36", &table_buf, 36);
             if w_cfg.compat.coordinate_sorted_vars {

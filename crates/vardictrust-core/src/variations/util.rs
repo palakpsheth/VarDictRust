@@ -453,6 +453,96 @@ pub fn correct_cnt(var_to_correct: &mut Variation) {
     }
 }
 
+/// Merge `src` pileup/sub-interval accumulators into `dst`, combining Welford `(p_m2, q_m2)`
+/// via [`chan_combine_m2`] **before** `cnt.saturating_add`.
+#[inline]
+pub(crate) fn merge_variation_accum(dst: &mut Variation, src: &Variation) {
+    dst.p_m2 = chan_combine_m2(dst.cnt, dst.pmean, dst.p_m2, src.cnt, src.pmean, src.p_m2);
+    dst.q_m2 = chan_combine_m2(dst.cnt, dst.qmean, dst.q_m2, src.cnt, src.qmean, src.q_m2);
+    dst.cnt = dst.cnt.saturating_add(src.cnt);
+    dst.fwd = dst.fwd.saturating_add(src.fwd);
+    dst.rev = dst.rev.saturating_add(src.rev);
+    dst.pmean += src.pmean;
+    dst.qmean += src.qmean;
+    dst.mqmean += src.mqmean;
+    dst.nm += src.nm;
+    dst.hicnt = dst.hicnt.saturating_add(src.hicnt);
+    dst.locnt = dst.locnt.saturating_add(src.locnt);
+    dst.extracnt = dst.extracnt.saturating_add(src.extracnt);
+    if src.pstd {
+        dst.pstd = true;
+    }
+    if src.qstd {
+        dst.qstd = true;
+    }
+    dst.pp = dst.pp.saturating_add(src.pp);
+    dst.pq += src.pq;
+    dst.pre_anchored_dup |= src.pre_anchored_dup;
+    dst.tile_planted |= src.tile_planted;
+    dst.overlap_agreed_pairs = dst
+        .overlap_agreed_pairs
+        .saturating_add(src.overlap_agreed_pairs);
+    dst.f1r2 = dst.f1r2.saturating_add(src.f1r2);
+    dst.f2r1 = dst.f2r1.saturating_add(src.f2r1);
+    dst.duplex_cnt = dst.duplex_cnt.saturating_add(src.duplex_cnt);
+}
+
+/// Subtract `sub_var` counts, sums, orientations, and Welford `(p_m2, q_m2)` (via
+/// [`chan_remove_m2`] **before** `cnt.saturating_sub`) from `ref_var`, then clamp via
+/// [`correct_cnt`]. When `sub_nm` is `false` (`VariationRealigner.rmCnt`), `ref_var.nm` is preserved.
+pub(crate) fn sub_variation_from_ref(ref_var: &mut Variation, sub_var: &Variation, sub_nm: bool) {
+    let old_ref_cnt = ref_var.cnt;
+    let old_ref_pmean = ref_var.pmean;
+    let old_ref_qmean = ref_var.qmean;
+    let next_ref_cnt = old_ref_cnt.saturating_sub(sub_var.cnt);
+    let sub_pm2 = if sub_var.cnt > 1 && sub_var.p_m2.is_finite() {
+        sub_var.p_m2.max(0.0)
+    } else {
+        0.0
+    };
+    let sub_qm2 = if sub_var.cnt > 1 && sub_var.q_m2.is_finite() {
+        sub_var.q_m2.max(0.0)
+    } else {
+        0.0
+    };
+    ref_var.p_m2 = chan_remove_m2(
+        old_ref_cnt,
+        old_ref_pmean,
+        ref_var.p_m2,
+        next_ref_cnt,
+        f64::from(sub_var.cnt),
+        sub_var.pmean,
+        sub_pm2,
+    );
+    ref_var.q_m2 = chan_remove_m2(
+        old_ref_cnt,
+        old_ref_qmean,
+        ref_var.q_m2,
+        next_ref_cnt,
+        f64::from(sub_var.cnt),
+        sub_var.qmean,
+        sub_qm2,
+    );
+    ref_var.cnt = next_ref_cnt;
+    ref_var.hicnt = ref_var.hicnt.saturating_sub(sub_var.hicnt);
+    ref_var.locnt = ref_var.locnt.saturating_sub(sub_var.locnt);
+    ref_var.pmean -= sub_var.pmean;
+    ref_var.qmean -= sub_var.qmean;
+    ref_var.mqmean -= sub_var.mqmean;
+    if sub_nm {
+        ref_var.nm -= sub_var.nm;
+    }
+    ref_var.sub_dir(true, sub_var.get_dir(true));
+    ref_var.sub_dir(false, sub_var.get_dir(false));
+    ref_var.overlap_agreed_pairs = ref_var
+        .overlap_agreed_pairs
+        .saturating_sub(sub_var.overlap_agreed_pairs);
+    ref_var.f1r2 = ref_var.f1r2.saturating_sub(sub_var.f1r2);
+    ref_var.f2r1 = ref_var.f2r1.saturating_sub(sub_var.f2r1);
+    ref_var.duplex_cnt = ref_var.duplex_cnt.saturating_sub(sub_var.duplex_cnt);
+    correct_cnt(ref_var);
+}
+
 /// Adjust the count.
 /// If `reference_var` is not None, the count for reference is also adjusted.
 /// Variant counts of `variant` are added to `var_to_add` and removed from `reference_var`.
@@ -499,53 +589,7 @@ pub fn adj_cnt(
     var_to_add.duplex_cnt = var_to_add.duplex_cnt.saturating_add(variant.duplex_cnt);
 
     if let Some(ref_var) = reference_var {
-        let old_ref_cnt = ref_var.cnt;
-        let old_ref_pmean = ref_var.pmean;
-        let old_ref_qmean = ref_var.qmean;
-        let sub_pm2 = if variant.cnt > 1 && variant.p_m2.is_finite() {
-            variant.p_m2.max(0.0)
-        } else {
-            0.0
-        };
-        let sub_qm2 = if variant.cnt > 1 && variant.q_m2.is_finite() {
-            variant.q_m2.max(0.0)
-        } else {
-            0.0
-        };
-        ref_var.cnt = ref_var.cnt.saturating_sub(variant.cnt);
-        ref_var.p_m2 = chan_remove_m2(
-            old_ref_cnt,
-            old_ref_pmean,
-            ref_var.p_m2,
-            ref_var.cnt,
-            f64::from(variant.cnt),
-            variant.pmean,
-            sub_pm2,
-        );
-        ref_var.q_m2 = chan_remove_m2(
-            old_ref_cnt,
-            old_ref_qmean,
-            ref_var.q_m2,
-            ref_var.cnt,
-            f64::from(variant.cnt),
-            variant.qmean,
-            sub_qm2,
-        );
-        ref_var.hicnt = ref_var.hicnt.saturating_sub(variant.hicnt);
-        ref_var.locnt = ref_var.locnt.saturating_sub(variant.locnt);
-        ref_var.pmean -= variant.pmean;
-        ref_var.qmean -= variant.qmean;
-        ref_var.mqmean -= variant.mqmean;
-        ref_var.nm -= variant.nm;
-        ref_var.sub_dir(true, variant.get_dir(true));
-        ref_var.sub_dir(false, variant.get_dir(false));
-        ref_var.overlap_agreed_pairs = ref_var
-            .overlap_agreed_pairs
-            .saturating_sub(variant.overlap_agreed_pairs);
-        ref_var.f1r2 = ref_var.f1r2.saturating_sub(variant.f1r2);
-        ref_var.f2r1 = ref_var.f2r1.saturating_sub(variant.f2r1);
-        ref_var.duplex_cnt = ref_var.duplex_cnt.saturating_sub(variant.duplex_cnt);
-        correct_cnt(ref_var);
+        sub_variation_from_ref(ref_var, variant, true);
     }
 }
 

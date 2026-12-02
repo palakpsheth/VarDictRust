@@ -172,7 +172,7 @@ pub struct CompatProfile {
     pub complex_indel_and_lgins_concordance: bool,
     /// Issue #160 Wave-8 (`Switch 46`): Clamp `tp` bilaterally across un-anchored `CigarKind::Skip` (`N`) junctions (`<= 10 bp` exonic anchor) and filter `< 1%` non-duplex `8 <= MSI <= 12` 1-bp monomer stutter indels (`MSI12`).
     pub spliced_overhang_and_homopolymer_filter: bool,
-    /// Issue #160 Wave-8 (`Switch 47`): Rescue un-emitted normal germline alleles at multi-allelic `1/2` somatic sites and require `t_dp >= 10 && n_dp >= 8 && Fisher < 0.05` across sub-homozygous LOH boundary bands (`0.80..=1.0-lofreq` and `lofreq..=0.20`).
+    /// Issue #160 Wave-8 (`Switch 47`): Rescue un-emitted normal germline alleles at multi-allelic `1/2` somatic sites and require `t_dp >= 10 && n_dp >= 8 && Fisher < 0.05` for sub-homozygous LOH rescue (`0.80..=1.0-lofreq` and `lofreq..=0.20` on quality-passing tumor alleles in `determinate_type`, plus `0.80..=1.0-lofreq` in `is_fallback_likely_loh` when `v1` failed `is_good_var`).
     pub somatic_multiallelic_loh_rescue: bool,
     /// Issue #160 Wave-8 (`Switch 48`): Emit continuous sample standard deviations `PSTD` and `QSTD` via Chan's parallel Welford `(p_m2, q_m2)` accumulators across `INFO`, paired `FORMAT`, and `.var` while preserving boolean `Variant::pstd` as the sole `FILTER=pSTD` predicate.
     pub continuous_pstd_qstd: bool,
@@ -3115,7 +3115,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..42) and without_switch(0..42) + out-of-range None
+        // only_switch(0..48) and without_switch(0..48) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3133,13 +3133,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..42 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..48 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..42 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..48 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);

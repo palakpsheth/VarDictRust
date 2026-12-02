@@ -825,15 +825,18 @@ fn clamp_variant_orientations_in_place(v: &mut Variant) {
     let (af1, af2) = crate::tovars::clamp_orientation_pair(v.f1r2, v.f2r1, v.pos_coverage);
     v.f1r2 = af1;
     v.f2r1 = af2;
+    v.duplex_cnt = v
+        .duplex_cnt
+        .min(u32::try_from(v.pos_coverage.max(0)).unwrap_or(0));
     let rd = v.ref_fwd_cov.max(0).saturating_add(v.ref_rev_cov.max(0));
     let (rf1, rf2) = crate::tovars::clamp_orientation_pair(v.ref_f1r2, v.ref_f2r1, rd);
     v.ref_f1r2 = rf1;
     v.ref_f2r1 = rf2;
 }
 
-/// Sums split-allele `(f1r2, f2r1)` across distinct `(origin_pos, description)` carriers
+/// Sums split-allele `(f1r2, f2r1, duplex_cnt)` across distinct `(origin_pos, description)` carriers
 /// sharing normalized `(start_pos, ref_allele, var_allele)` under `Switch 36`, clamping
-/// each carrier's summed orientation pair to `pos_coverage` (`VD`) and `ref_fwd + ref_rev` (`RD`).
+/// each carrier's summed orientation/duplex counts to `pos_coverage` (`VD`) and `ref_fwd + ref_rev` (`RD`).
 fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVariant)]) {
     if results.len() <= 1 {
         return;
@@ -869,8 +872,10 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
         seen_n.clear();
         let mut t_f1: u64 = 0;
         let mut t_f2: u64 = 0;
+        let mut t_dup: u64 = 0;
         let mut n_f1: u64 = 0;
         let mut n_f2: u64 = 0;
+        let mut n_dup: u64 = 0;
         for &i in &idxs {
             let Some((orig_pos, sv)) = results.get(i) else {
                 continue;
@@ -881,6 +886,7 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
             {
                 t_f1 = t_f1.saturating_add(sv.variant1.f1r2.max(0) as u64);
                 t_f2 = t_f2.saturating_add(sv.variant1.f2r1.max(0) as u64);
+                t_dup = t_dup.saturating_add(u64::from(sv.variant1.duplex_cnt));
             }
             if let Some(ref v2) = sv.variant2 {
                 if v2.pos_coverage > 0
@@ -889,6 +895,7 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                 {
                     n_f1 = n_f1.saturating_add(v2.f1r2.max(0) as u64);
                     n_f2 = n_f2.saturating_add(v2.f2r1.max(0) as u64);
+                    n_dup = n_dup.saturating_add(u64::from(v2.duplex_cnt));
                 }
             }
         }
@@ -901,6 +908,8 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                     crate::tovars::clamp_orientation_pair_u64(t_f1, t_f2, sv.variant1.pos_coverage);
                 sv.variant1.f1r2 = af1;
                 sv.variant1.f2r1 = af2;
+                let vd_u64 = u64::try_from(sv.variant1.pos_coverage.max(0)).unwrap_or(0);
+                sv.variant1.duplex_cnt = t_dup.min(vd_u64) as u32;
             }
             clamp_variant_orientations_in_place(&mut sv.variant1);
             if let Some(ref mut v2) = sv.variant2 {
@@ -909,6 +918,8 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
                         crate::tovars::clamp_orientation_pair_u64(n_f1, n_f2, v2.pos_coverage);
                     v2.f1r2 = af1;
                     v2.f2r1 = af2;
+                    let vd_u64 = u64::try_from(v2.pos_coverage.max(0)).unwrap_or(0);
+                    v2.duplex_cnt = n_dup.min(vd_u64) as u32;
                 }
                 clamp_variant_orientations_in_place(v2);
             }
@@ -959,8 +970,10 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
         seen_n.clear();
         let mut t_f1: u64 = 0;
         let mut t_f2: u64 = 0;
+        let mut t_dup: u64 = 0;
         let mut n_f1: u64 = 0;
         let mut n_f2: u64 = 0;
+        let mut n_dup: u64 = 0;
         for &i in &idxs {
             let Some(sv) = results.get(i) else {
                 continue;
@@ -972,6 +985,7 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
             {
                 t_f1 = t_f1.saturating_add(sv.variant1.f1r2.max(0) as u64);
                 t_f2 = t_f2.saturating_add(sv.variant1.f2r1.max(0) as u64);
+                t_dup = t_dup.saturating_add(u64::from(sv.variant1.duplex_cnt));
             }
             if let Some(ref v2) = sv.variant2 {
                 if v2.pos_coverage > 0
@@ -980,6 +994,7 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                 {
                     n_f1 = n_f1.saturating_add(v2.f1r2.max(0) as u64);
                     n_f2 = n_f2.saturating_add(v2.f2r1.max(0) as u64);
+                    n_dup = n_dup.saturating_add(u64::from(v2.duplex_cnt));
                 }
             }
         }
@@ -992,6 +1007,8 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                     crate::tovars::clamp_orientation_pair_u64(t_f1, t_f2, sv.variant1.pos_coverage);
                 sv.variant1.f1r2 = af1;
                 sv.variant1.f2r1 = af2;
+                let vd_u64 = u64::try_from(sv.variant1.pos_coverage.max(0)).unwrap_or(0);
+                sv.variant1.duplex_cnt = t_dup.min(vd_u64) as u32;
             }
             clamp_variant_orientations_in_place(&mut sv.variant1);
             if let Some(ref mut v2) = sv.variant2 {
@@ -1000,6 +1017,8 @@ fn accumulate_split_allele_orientations_slice(results: &mut [SomaticVariant]) {
                         crate::tovars::clamp_orientation_pair_u64(n_f1, n_f2, v2.pos_coverage);
                     v2.f1r2 = af1;
                     v2.f2r1 = af2;
+                    let vd_u64 = u64::try_from(v2.pos_coverage.max(0)).unwrap_or(0);
+                    v2.duplex_cnt = n_dup.min(vd_u64) as u32;
                 }
                 clamp_variant_orientations_in_place(v2);
             }
@@ -1532,18 +1551,26 @@ fn emit_v2_loh_fallback<'a>(
     )
 }
 
+/// Minimum tumor read depth (`10`) required for sub-homozygous Fisher LOH rescue (`Switch 47`).
+const SOMATIC_LOH_MIN_TUMOR_DP: i32 = 10;
+/// Minimum normal read depth (`8`) required for sub-homozygous Fisher LOH rescue (`Switch 47`).
+const SOMATIC_LOH_MIN_NORMAL_DP: i32 = 8;
+/// Two-sided Fisher exact $p$-value ceiling (`< 0.05`) separating germline `TCN=2` VAF wobble
+/// from sub-homozygous LOH shifts (`Switch 47`).
+const SOMATIC_LOH_FISHER_MAX_P: f64 = 0.05;
+
 #[inline]
 fn somatic_fisher_loh_passes(t_var: &Variant, n_var: &Variant) -> bool {
     let t_dp = t_var.total_pos_cov;
     let n_dp = n_var.total_pos_cov;
-    if t_dp < 10 || n_dp < 8 {
+    if t_dp < SOMATIC_LOH_MIN_TUMOR_DP || n_dp < SOMATIC_LOH_MIN_NORMAL_DP {
         return false;
     }
     let t_vd = t_var.pos_coverage.max(0);
     let n_vd = n_var.pos_coverage.max(0);
     let t_rd = (i64::from(t_dp) - i64::from(t_vd)).clamp(0, i64::from(i32::MAX)) as i32;
     let n_rd = (i64::from(n_dp) - i64::from(n_vd)).clamp(0, i64::from(i32::MAX)) as i32;
-    crate::stats::FisherExact::new(t_rd, t_vd, n_rd, n_vd).get_p_value() < 0.05
+    crate::stats::FisherExact::new(t_rd, t_vd, n_rd, n_vd).get_p_value() < SOMATIC_LOH_FISHER_MAX_P
 }
 
 /// Ports `SomaticPostProcessModule.java:221, 238` with symmetric homozygous-alt LOH check under `CompatProfile::somatic_loh_homozygous_alt` and Fisher-verified sub-homozygous LOH under `CompatProfile::somatic_multiallelic_loh_rescue`.
@@ -7858,5 +7885,82 @@ mod tests {
         ref_site.duplex_cnt = 7;
         reconcile_variant_dp_with_tie(&mut ref_site, true, true, true, true);
         assert_eq!(ref_site.duplex_cnt, 0);
+    }
+
+    /// Real-data provenance: ENA `PRJNA412416` `SRR6109255|SRR6109262` (`fgumi` duplex `aD>=1 && bD>=1`)
+    /// & NIST GIAB `HG008-T` `chr3:127561496` `A>AT` (`MSI=9, MSINT=1` `< 1%` monomer stutter site)
+    /// split sub-alleles reconciled under `Switch 36`.
+    #[test]
+    fn wave8_split_allele_orientation_sum_accumulates_and_clamps_duplex_cnt() {
+        let mut cfg = test_config();
+        cfg.compat = crate::config::COMPAT_OFF;
+        let splice = rustc_hash::FxHashSet::default();
+
+        let mk_sub = |desc: &str, f1: i32, f2: i32, dup: u32| -> Variant {
+            let mut v = make_insertion_variant();
+            v.start_pos = 127_561_496;
+            v.end_pos = 127_561_496;
+            v.ref_allele = "A".to_string();
+            v.var_allele = "AT".to_string();
+            v.description = desc.to_string();
+            v.total_pos_cov = 400;
+            v.pos_coverage = 3;
+            v.fwd = 2;
+            v.rev = 1;
+            v.hicnt = 3;
+            v.hicov = 400;
+            v.frequency = 3.0 / 400.0;
+            v.f1r2 = f1;
+            v.f2r1 = f2;
+            v.duplex_cnt = dup;
+            v
+        };
+
+        let mk_sv = |vt: Variant, vn: Variant| -> SomaticVariant {
+            SomaticVariant {
+                variant1: vt,
+                variant2: Some(vn),
+                status: "StrongSomatic".to_string(),
+                sv1: String::new(),
+                sv2: String::new(),
+                end_is_variant2: false,
+                tumor_amplicon: None,
+                normal_amplicon: None,
+                v2_ref_variant: None,
+            }
+        };
+
+        // Tagged path: sub0 has duplex_cnt=0, sub1 has duplex_cnt=2 -> reconciled carrier gets duplex_cnt=2
+        let mut tagged = vec![
+            (
+                127_561_496,
+                mk_sv(mk_sub("+T", 1, 0, 0), mk_sub("+T", 1, 0, 2)),
+            ),
+            (
+                127_561_497,
+                mk_sv(mk_sub("+T&A", 1, 1, 2), mk_sub("+T&A", 1, 1, 3)),
+            ),
+        ];
+        finalize_somatic_post_passes_tagged(&cfg, &splice, &mut tagged);
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(
+            tagged[0].1.variant1.duplex_cnt, 2,
+            "tagged split-allele reconciliation must sum tumor duplex_cnt (0 + 2 = 2)"
+        );
+        assert_eq!(
+            tagged[0].1.variant2.as_ref().unwrap().duplex_cnt,
+            3,
+            "tagged split-allele reconciliation must clamp summed normal duplex_cnt (2 + 3) <= pos_coverage (3)"
+        );
+
+        // Slice path (`finalize_somatic_post_passes`):
+        let mut slice_res = vec![
+            mk_sv(mk_sub("+T", 1, 0, 0), mk_sub("+T", 1, 0, 0)),
+            mk_sv(mk_sub("+T&A", 1, 1, 1), mk_sub("+T&A", 1, 1, 2)),
+        ];
+        slice_res[1].variant1.start_pos = 127_561_496;
+        finalize_somatic_post_passes(&cfg, &splice, &mut slice_res);
+        assert_eq!(slice_res[0].variant1.duplex_cnt, 1);
+        assert_eq!(slice_res[0].variant2.as_ref().unwrap().duplex_cnt, 2);
     }
 }

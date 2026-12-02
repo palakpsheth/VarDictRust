@@ -1346,6 +1346,9 @@ impl<'a> CigarParser<'a> {
         if self.config.compat.spliced_overhang_and_homopolymer_filter
             && cigar_elements.iter().any(|&(_, k)| k == CigarKind::Skip)
         {
+            /// Maximum exonic `Match + Insertion` anchor length (`10 bp`) on either side of a
+            /// `Skip` (`N`) splice junction classified as an un-anchored splice overhang (`Switch 46`).
+            const UNANCHORED_SPLICE_ANCHOR_MAX_BP: i32 = 10;
             let last_ci = cigar_elements.len().saturating_sub(1);
             let mut cum_mi: i32 = 0;
             let mut cum_rpe: i32 = 0;
@@ -1354,7 +1357,9 @@ impl<'a> CigarParser<'a> {
                 match ek {
                     CigarKind::Skip => {
                         let right_mi = read_len_match_ins_i32.saturating_sub(cum_mi);
-                        if cum_mi.min(right_mi) <= 10 {
+                        if cum_mi.min(right_mi) <= UNANCHORED_SPLICE_ANCHOR_MAX_BP
+                            && self.scratch_unanchored_n.last() != Some(&cum_rpe)
+                        {
                             self.scratch_unanchored_n.push(cum_rpe);
                         }
                     }
@@ -1377,11 +1382,7 @@ impl<'a> CigarParser<'a> {
                             cum_rpe = cum_rpe.saturating_add(elen_i32);
                         }
                     }
-                    CigarKind::Deletion
-                        if idx > 0
-                            && idx < last_ci
-                            && self.skip_indel_next_to_intron(&cigar_elements, idx) =>
-                    {
+                    CigarKind::Deletion if self.skip_indel_next_to_intron(&cigar_elements, idx) => {
                         cum_rpe = cum_rpe.saturating_add(elen_i32);
                     }
                     _ => {}
@@ -12935,6 +12936,125 @@ mod tests {
         assert!(
             plain_ins.p_m2 > 0.0 && plain_ins.q_m2 > 0.0,
             "process_insertion (+AC) must accumulate Welford p_m2/q_m2 > 0.0"
+        );
+    }
+
+    /// Real-data provenance: `fixtures/v120/v120_real_loci.tsv.gz` `rna_s6a_90534538`
+    /// (`MCF7` HISAT2 `chr8:90474805..90554400` spliced alignment spanning `chr8:90534538 T>C`).
+    #[test]
+    fn wave8_switch46_cum_rpe_deduplicates_consecutive_skips_and_counts_outer_deletion_next_to_intron(
+    ) {
+        use crate::config::COMPAT_OFF;
+        use flate2::read::GzDecoder;
+        use std::io::{BufRead, BufReader};
+        use std::path::Path;
+
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let reader = BufReader::new(GzDecoder::new(std::fs::File::open(&gz_path).unwrap()));
+        let mut rna_ref: Option<(String, u32, u32, Vec<u8>)> = None;
+        let mut rna_sam_line: Option<String> = None;
+        for line in reader.lines() {
+            let line = line.unwrap();
+            let cols: Vec<&str> = line.split('\t').collect();
+            match (cols.first().copied(), cols.get(1).copied()) {
+                (Some("REF"), Some("rna_s6a_90534538")) => {
+                    rna_ref = Some((
+                        cols[2].to_string(),
+                        cols[3].parse().unwrap(),
+                        cols[4].parse().unwrap(),
+                        cols[5].as_bytes().to_vec(),
+                    ));
+                }
+                (Some("SAM"), Some("rna_s6a_90534538")) if rna_sam_line.is_none() => {
+                    let mut sc = cols[2..].to_vec();
+                    sc.retain(|c| !c.starts_with("RG:Z:"));
+                    rna_sam_line = Some(sc.join("\t"));
+                }
+                _ => {}
+            }
+        }
+        let (chr, s1, e1, seq) = rna_ref.unwrap();
+        let sam_doc = format!(
+            "@HD\tVN:1.6\n@SQ\tSN:{chr}\tLN:{}\n{}\n",
+            e1 + 1_000,
+            rna_sam_line.unwrap()
+        );
+        let mut rdr = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_doc.as_bytes()));
+        let hdr = rdr.read_header().unwrap();
+        let mut raw = noodles::sam::Record::default();
+        assert!(rdr.read_record(&mut raw).unwrap() > 0);
+        let base_rec = SamRecord::from_alignment_record(&raw, &hdr).unwrap();
+
+        let mut ref_rna = Reference::new();
+        ref_rna.loaded_regions.push(crate::reference::LoadedRegion {
+            chr: chr.clone(),
+            sequence_start: s1,
+            sequence_end: e1,
+        });
+        ref_rna.region_sequences.push(seq);
+        let reg_rna = Region {
+            chr,
+            start: Pos1(90_474_805),
+            end: Pos1(90_554_400),
+            gene: "NBN".to_string(),
+            amplicon: None,
+        };
+        let cfg = Config {
+            compat: COMPAT_OFF,
+            ..Config::default()
+        };
+
+        // (a) Consecutive `Skip` ops (`30000N` + `29725N` replacing `59725N`) must push `cum_rpe = 8` ONCE:
+        let mut multi_skip_rec = base_rec.clone();
+        multi_skip_rec.cigar = vec![
+            (4, CigarKind::SoftClip),
+            (8, CigarKind::Match),
+            (30_000, CigarKind::Skip),
+            (29_725, CigarKind::Skip),
+            (89, CigarKind::Match),
+            (19_724, CigarKind::Skip),
+            (46, CigarKind::Match),
+            (2, CigarKind::SoftClip),
+        ];
+        let mut p_multi = CigarParser::new(&ref_rna, &reg_rna, &cfg, false, 0, 0, 150);
+        p_multi.parse_cigar(&multi_skip_rec).unwrap();
+        assert_eq!(
+            p_multi.scratch_unanchored_n,
+            vec![8],
+            "consecutive Skip ops must deduplicate identical cum_rpe entries"
+        );
+
+        // (b) Under `-k 0` (`realign: 0`), a leading `Deletion` (`idx == 0`) adjacent to `Skip`
+        // (`2D59725N89M19724N46M2S`) reaches `process_deletion` untouched and advances `read_pos_exc`
+        // by 2, so `cum_rpe` must record `2` (clamping 1st base of 89M at `90534538` to `tp = 1`):
+        let cfg_k0 = Config { realign: 0, ..cfg };
+        let mut lead_del_rec = base_rec;
+        lead_del_rec.alignment_start = Some(Pos1(90_474_813));
+        lead_del_rec.sequence = lead_del_rec.sequence[12..].to_vec();
+        lead_del_rec.quality_scores = lead_del_rec.quality_scores[12..].to_vec();
+        lead_del_rec.cigar = vec![
+            (2, CigarKind::Deletion),
+            (59_725, CigarKind::Skip),
+            (89, CigarKind::Match),
+            (19_724, CigarKind::Skip),
+            (46, CigarKind::Match),
+            (2, CigarKind::SoftClip),
+        ];
+        let mut p_del = CigarParser::new(&ref_rna, &reg_rna, &cfg_k0, false, 0, 0, 150);
+        p_del.parse_cigar(&lead_del_rec).unwrap();
+        assert_eq!(
+            p_del.scratch_unanchored_n,
+            vec![2],
+            "leading Deletion next to Skip must advance cum_rpe by dlen=2"
+        );
+        let vd_del = p_del.into_variation_data_unrebalanced();
+        let c_lead = &vd_del.non_insertion_variants.get(&90_534_538).unwrap().map["C"];
+        assert_eq!(
+            (c_lead.cnt, c_lead.pmean),
+            (1, 1.0),
+            "1st base after 2D59725N must clamp tp to 1.0, got {}",
+            c_lead.pmean
         );
     }
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (903 total:
-661 core lib + 110 corpus_parity + 54 engine_behavior + 2 amplicon_stream_mem
+Verifies that all version-bearing files, workspace test counts (908 total:
+666 core lib + 110 corpus_parity + 54 engine_behavior + 2 amplicon_stream_mem
 + 3 cram_stack + 38 CLI bin + 35 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
@@ -21,8 +21,8 @@ import sys
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 903,
-    "core_lib": 661,
+    "total_workspace": 908,
+    "core_lib": 666,
     "corpus_parity": 110,
     "engine_behavior": 54,
     "amplicon_stream_mem": 2,
@@ -1279,7 +1279,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 93-flag / 7-group, 42-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 93-flag / 7-group, 48-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins

@@ -1,6 +1,6 @@
 # v1.2.0 Real-Data Sequencing Fixtures (`fixtures/v120/`)
 
-Verbatim public-data reference windows (`REF`) and alignment records (`SAM`) extracted for deterministic integration testing of `Switch 42` (`consensus_bam_compat`), `--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`, and `--preset hifi|ont` (`AGENTS.md §0c`).
+Verbatim public-data reference windows (`REF`) and alignment records (`SAM`) extracted for deterministic integration testing of `Switches 42–48` (`consensus_bam_compat` through `continuous_pstd_qstd`), `--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`, `--preset hifi|ont`, and spliced mRNA-Seq (`AGENTS.md §0c`).
 
 ## Contents (`v120_real_loci.tsv.gz`)
 
@@ -15,3 +15,7 @@ Verbatim public-data reference windows (`REF`) and alignment records (`SAM`) ext
    - `hg002_hifi` (`chr20:9996363-10014383`): `2` verbatim PacBio HiFi Revio `--eqx` CCS reads (`HG002.hifi.chr20_10_11p5M.bam`), plus `hg002_hifi_sclip2885` (`1` verbatim read `m84039_230928_213653_s3/150738165/ccs` at `chr20:10000650` carrying a `2,885-bp` Q20+ 3' soft-clip exercising `MAX_LONG_READ_SCLIP_BASES = 2,048`).
    - `hg008_ont` (`chr20:10279131-10305249`): `2` verbatim `HG008-T` ONT R10.4.1 Dorado v0.3.4 reads (`37S..11S` and `35S..21S` dual-soft-clipped reads spanning somatic truth `chr20:10302797 A>T`).
    - `hg002_ont_ul` (`chr20:9996000-10120000`): `3` verbatim `HG002` PromethION ONT-UL ultra-long reads (`61.9 kbp`–`107.3 kbp`) exercising quantized `>= 64 KiB` interval-subtracted overhang FASTA loading and `Tiled == Untiled` parity.
+4. **Modality 17 — Spliced mRNA-Seq (`MCF7 HISAT2`, `BRAF STAR`, & `NIST GIAB HG002 GM24385 / GM26105 STAR` on `GRCh38`):**
+   - `rna_s6a_90534538` (`chr8:90474805-90554400`): `3` verbatim MCF7 HISAT2 spliced reads spanning `chr8:90534538 T>C` (`<= 10 bp` un-anchored `4S8M59725N89M...` / `5S8M59725N89M...` splice-overhang artifact dropped under `Switch 46`).
+   - `npe_tcov_140380287` (`chr7:140379900-140381600`): `53` verbatim STAR spliced reads (`NPE_tcov_toVars.bam`) spanning anchored internal-exon *BRAF* `chr7:140380287 C>G` (`PASS` preserved under `Switch 46`).
+   - `hg002_star_rnaseq` (`chr20:10620000-10655000`): verbatim NIST GIAB `HG002` (`GM24385` & `GM26105`) STAR mRNA-Seq spliced alignments (`gm24385_rnaseq_10652589`, `gm26105_rnaseq_10652589`, `gm24385_rnaseq_10623102`, `gm26105_rnaseq_10623102`) across near-splice truth exons.

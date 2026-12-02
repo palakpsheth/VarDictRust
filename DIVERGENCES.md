@@ -26,8 +26,8 @@ Verified Parity Baseline (release/v1.2.0, commit f0dd0e2):
 - Final Acceptance:   8/8 PASS under release engine fingerprint `729cf0f46bd30c4b`
 
 Current Workspace Test Suite (main / pre-v1.2.1):
-- Core Library Tests: 661 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
-- Total Workspace:    903 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
+- Core Library Tests: 666 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
+- Total Workspace:    908 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
 ```
 
 <a id="the-four-canonical-parity-classes-rewritesbio-5-8-11"></a>

@@ -1346,7 +1346,8 @@ pub fn somatic_row_into_compat(
     );
 }
 
-pub(crate) fn simple_row_append_with_compat(
+#[doc(hidden)]
+pub fn simple_row_append_with_compat(
     buf: &mut String,
     variant: &Variant,
     region: &Region,
@@ -1370,7 +1371,8 @@ pub(crate) fn simple_row_append_with_compat(
     );
 }
 
-pub(crate) fn simple_row_into_with_compat(
+#[doc(hidden)]
+pub fn simple_row_into_with_compat(
     buf: &mut String,
     variant: &Variant,
     region: &Region,
@@ -1383,7 +1385,8 @@ pub(crate) fn simple_row_into_with_compat(
     simple_row_append_with_compat(buf, variant, region, sample_name, sv, fisher, compat);
 }
 
-pub(crate) fn amplicon_row_append_with_compat(
+#[doc(hidden)]
+pub fn amplicon_row_append_with_compat(
     buf: &mut String,
     av: &crate::postprocess::amplicon::AmpliconVariant,
     region: &Region,
@@ -1407,7 +1410,8 @@ pub(crate) fn amplicon_row_append_with_compat(
     );
 }
 
-pub(crate) fn amplicon_row_into_with_compat(
+#[doc(hidden)]
+pub fn amplicon_row_into_with_compat(
     buf: &mut String,
     av: &crate::postprocess::amplicon::AmpliconVariant,
     region: &Region,
@@ -1420,11 +1424,12 @@ pub(crate) fn amplicon_row_into_with_compat(
     amplicon_row_append_with_compat(buf, av, region, sample_name, debug, fisher, compat);
 }
 
+#[doc(hidden)]
 #[expect(
     clippy::too_many_arguments,
     reason = "paired somatic row formatter mirrors SomaticOutputVariant 55/61-column arguments plus fisher/compat selectors"
 )]
-pub(crate) fn somatic_row_append_with_compat(
+pub fn somatic_row_append_with_compat(
     buf: &mut String,
     tumor: &Variant,
     normal: Option<&Variant>,
@@ -1456,11 +1461,12 @@ pub(crate) fn somatic_row_append_with_compat(
     );
 }
 
+#[doc(hidden)]
 #[expect(
     clippy::too_many_arguments,
     reason = "paired somatic row formatter mirrors SomaticOutputVariant 55/61-column arguments plus fisher/compat selectors"
 )]
-pub(crate) fn somatic_row_into_with_compat(
+pub fn somatic_row_into_with_compat(
     buf: &mut String,
     tumor: &Variant,
     normal: Option<&Variant>,

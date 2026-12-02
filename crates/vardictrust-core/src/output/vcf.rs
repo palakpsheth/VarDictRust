@@ -1178,6 +1178,11 @@ impl<'a> ValidThresholds<'a> {
     }
 }
 
+/// Monomer homopolymer repeat-unit count window (`8.0..=12.0`) targeted by `Switch 46` `MSI12` stutter filtering.
+const STUTTER_MONOMER_MSI_RANGE: std::ops::RangeInclusive<f64> = 8.0..=12.0;
+/// Maximum rounded allele frequency (`< 0.01`) for non-duplex monomer stutter filtering (`Switch 46`).
+const STUTTER_MONOMER_MAX_AF: f64 = 0.01;
+
 #[inline]
 fn sw46_monomer_stutter_msi12(
     config: &Config,
@@ -1192,8 +1197,8 @@ fn sw46_monomer_stutter_msi12(
     let var_len = var_allele.len();
     config.compat.spliced_overhang_and_homopolymer_filter
         && msint == 1
-        && (8.0..=12.0).contains(&msi_rounded)
-        && af_rounded < 0.01
+        && STUTTER_MONOMER_MSI_RANGE.contains(&msi_rounded)
+        && af_rounded < STUTTER_MONOMER_MAX_AF
         && duplex_cnt == 0
         && ref_len.abs_diff(var_len) == 1
         && ref_len.min(var_len) == 1

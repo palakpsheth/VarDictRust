@@ -171,7 +171,7 @@ impl Variation {
     /// Welford sum-of-squares `(p_m2, q_m2)` **after** `self.cnt` has already been incremented
     /// by `1` (replaces direct `self.pmean += pos; self.qmean += qual;` at variation sites).
     #[inline]
-    pub fn push_pos_qual(&mut self, pos: f64, qual: f64) {
+    pub(crate) fn push_pos_qual(&mut self, pos: f64, qual: f64) {
         let new_pmean = self.pmean + pos;
         let new_qmean = self.qmean + qual;
         if self.cnt > 1 {
@@ -197,7 +197,7 @@ impl Variation {
     /// Welford sum-of-squares `(p_m2, q_m2)` **after** `self.cnt` has already been decremented
     /// from `old_cnt` by `1` (exact inverse of [`Self::push_pos_qual`]).
     #[inline]
-    pub fn pop_pos_qual(&mut self, pos: f64, qual: f64, old_cnt: i32) {
+    fn pop_pos_qual(&mut self, pos: f64, qual: f64, old_cnt: i32) {
         let old_pmean = self.pmean;
         let old_qmean = self.qmean;
         let new_pmean = old_pmean - pos;
