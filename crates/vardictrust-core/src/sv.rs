@@ -5220,7 +5220,41 @@ pub fn find_all_sv_paths(
     bam_paths: &[String],
     reference: &mut Reference,
     chr: &str,
-    _chr_len: u32,
+    chr_len: u32,
+    pileup_region: &crate::regions::Region,
+    config: &Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+) -> Result<(), VardictError> {
+    let mut empty_sa = Vec::new();
+    let mut empty_votes = rustc_hash::FxHashSet::default();
+    find_all_sv_paths_with_sa(
+        var_data,
+        &mut empty_sa,
+        &mut empty_votes,
+        bam_paths,
+        reference,
+        chr,
+        chr_len,
+        pileup_region,
+        config,
+        chromosomes_lengths,
+    )
+}
+
+/// Structural variant calling entry point including `--preset hifi|ont` 6-guard intra-contig
+/// `SA:Z` split-read chaining (`Task 2.2`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads per-tile SA:Z candidates and deduplication set alongside find_all_sv_paths"
+)]
+pub fn find_all_sv_paths_with_sa(
+    var_data: &mut crate::variations::VariationData,
+    sa_candidates: &mut Vec<SaSvCandidate>,
+    sa_seen_votes: &mut SaVoteFilterSet,
+    bam_paths: &[String],
+    reference: &mut Reference,
+    chr: &str,
+    chr_len: u32,
     pileup_region: &crate::regions::Region,
     config: &Config,
     chromosomes_lengths: &HashMap<String, usize>,
@@ -5323,7 +5357,1170 @@ pub fn find_all_sv_paths(
         &mut bam_piled_spans,
     )?;
 
+    if config.is_long_read_preset() {
+        plant_sa_split_candidates(
+            var_data,
+            sa_candidates,
+            sa_seen_votes,
+            bam_paths,
+            reference,
+            chr,
+            chr_len,
+            config,
+        )?;
+    }
+
     Ok(())
+}
+
+/// Per-tile membership filter `(qname_hash, svtype_code, bp_bucket)` (`<= 4,096` entries;
+/// strictly membership-only, never iterated into output per `AGENTS.md §8`).
+pub type SaVoteFilterSet = rustc_hash::FxHashSet<(u64, u8, i32)>;
+
+/// Maximum entries retained in [`SaVoteFilterSet`] and per-candidate `QNAME` deduplication lists.
+const MAX_SA_VOTE_FILTER_ENTRIES: usize = 4_096;
+
+/// Maximum supplementary segments parsed per chimeric molecule (`O(1)` per-read work ceiling).
+const MAX_SA_SEGMENTS_PER_READ: usize = 64;
+
+/// Minimum segment `MAPQ` (`20`, `M-DOCUMENTED-MAGIC`) required on both arms of an `SA:Z` transition.
+const MIN_SA_SEGMENT_MAPQ: u8 = 20;
+
+/// Maximum query gap / microhomology overlap (`|dq| <= 64 bp`, `M-DOCUMENTED-MAGIC`) on `<DEL>`/`<DUP>`/`<INV>`.
+const MAX_SA_JUNCTION_DQ_BP: i64 = 64;
+
+/// Minimum `SA:Z` structural variant span (`50 bp`, `M-DOCUMENTED-MAGIC`).
+const MIN_SA_SV_LEN_BP: i64 = 50;
+
+/// Breakpoint clustering tolerance (`50 bp`, `M-DOCUMENTED-MAGIC`) across split long reads.
+const SA_CLUSTER_TOL_BP: i32 = 50;
+
+/// Left-seam lookback window (`64 bp`, `M-DOCUMENTED-MAGIC`) on split sub-tiles so reads whose
+/// upstream segment ends at `bp_lo - 1 == tile.start - 1` are observed by the `bp_lo`-owning tile.
+const SA_SPLIT_TILE_LEFT_LOOKBACK_BP: u32 = 64;
+
+/// Intra-contig `SA:Z` symbolic structural variant category (`Task 2.2`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SaSvType {
+    Del = 1,
+    Dup = 2,
+    Inv = 3,
+    Ins = 4,
+}
+
+impl SaSvType {
+    #[inline]
+    fn sv_tag_str(self) -> &'static str {
+        match self {
+            Self::Del => "DEL",
+            Self::Dup => "DUP",
+            Self::Inv => "INV",
+            Self::Ins => "INS",
+        }
+    }
+
+    #[inline]
+    fn from_vcf_alt(alt: &str) -> Option<Self> {
+        match alt {
+            "<DEL>" => Some(Self::Del),
+            "<DUP>" => Some(Self::Dup),
+            "<INV>" => Some(Self::Inv),
+            "<INS>" => Some(Self::Ins),
+            _ => None,
+        }
+    }
+}
+
+/// Clustered intra-contig `SA:Z` structural variant candidate accumulated during `CigarParser`.
+#[derive(Debug, Clone)]
+pub struct SaSvCandidate {
+    pub svtype: SaSvType,
+    pub bp_lo: i32,
+    pub bp_hi: i32,
+    pub svlen: i32,
+    pub variation: Variation,
+    qname_hashes: Vec<u64>,
+    bp_votes: Vec<((i32, i32, i32), u32)>,
+    /// Records belonging to supporting `QNAME`s whose own aligned span `[r_start..=r_end]`
+    /// covered `bp_lo` (keyed by `(record_r_start, qname_hash, is_rev)` so pileup `ref_base`
+    /// counts at `bp_lo` can be reconciled without double-counting the same BAM record).
+    bp_lo_self_records: Vec<(i32, u64, bool)>,
+}
+
+impl SaSvCandidate {
+    fn record_bp_vote(&mut self, bp_lo: i32, bp_hi: i32, svlen: i32) {
+        let triple = (bp_lo, bp_hi, svlen);
+        if let Some(entry) = self.bp_votes.iter_mut().find(|(t, _)| *t == triple) {
+            entry.1 = entry.1.saturating_add(1);
+        } else if self.bp_votes.len() < 16 {
+            self.bp_votes.push((triple, 1));
+        }
+        // Canonical breakpoint election: highest vote count, ties broken by lowest `(bp_lo, bp_hi, svlen)`.
+        if let Some(&((best_lo, best_hi, best_len), _)) = self
+            .bp_votes
+            .iter()
+            .max_by(|(t_a, c_a), (t_b, c_b)| c_a.cmp(c_b).then_with(|| t_b.cmp(t_a)))
+        {
+            self.bp_lo = best_lo;
+            self.bp_hi = best_hi;
+            self.svlen = best_len;
+        }
+    }
+
+    fn note_self_record_covering_bp_lo(
+        &mut self,
+        rec_r_start: i32,
+        rec_r_end: i32,
+        qname_hash: u64,
+        is_rev: bool,
+    ) {
+        if rec_r_start <= self.bp_lo
+            && self.bp_lo <= rec_r_end
+            && self.bp_lo_self_records.len() < MAX_SA_VOTE_FILTER_ENTRIES
+        {
+            let key = (rec_r_start, qname_hash, is_rev);
+            if let Err(pos) = self.bp_lo_self_records.binary_search(&key) {
+                self.bp_lo_self_records.insert(pos, key);
+            }
+        }
+    }
+
+    #[inline]
+    fn self_cov_counts_at_bp_lo(&self) -> (i32, i32, i32) {
+        let mut tot = 0i32;
+        let mut fwd = 0i32;
+        let mut rev = 0i32;
+        for &(_, _, is_rev) in &self.bp_lo_self_records {
+            tot = tot.saturating_add(1);
+            if is_rev {
+                rev = rev.saturating_add(1);
+            } else {
+                fwd = fwd.saturating_add(1);
+            }
+        }
+        (tot, fwd, rev)
+    }
+}
+
+/// Normal-sample `SA:Z` split-read veto descriptor (`Guard 6`: `N_sa_vd >= 2 || N_sa_af >= 0.02 -> Germline`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalSaVeto {
+    pub svtype: SaSvType,
+    pub vcf_pos: i32,
+    pub vcf_end: i32,
+    pub n_vd: i32,
+    pub n_fwd: i32,
+    pub n_rev: i32,
+    pub n_dp: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SaSegment {
+    q_start: u32,
+    q_end: u32,
+    q_total: u32,
+    r_start: i32,
+    r_end: i32,
+    is_rev: bool,
+    mapq: u8,
+    is_self: bool,
+}
+
+#[inline]
+fn fxhash_qname(name: &[u8]) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(name);
+    h.finish()
+}
+
+fn segment_from_record_cigar(
+    pos1: i32,
+    is_rev: bool,
+    mapq: u8,
+    cigar: &[(u32, noodles::sam::alignment::record::cigar::op::Kind)],
+) -> Option<SaSegment> {
+    use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+    if pos1 < 1 || cigar.is_empty() {
+        return None;
+    }
+    let mut lead_clip = 0u32;
+    for &(len, kind) in cigar {
+        match kind {
+            CigarKind::SoftClip | CigarKind::HardClip => lead_clip = lead_clip.saturating_add(len),
+            CigarKind::Pad => {}
+            _ => break,
+        }
+    }
+    let mut trail_clip = 0u32;
+    let mut saw_body = false;
+    for &(len, kind) in cigar.iter().rev() {
+        match kind {
+            CigarKind::SoftClip | CigarKind::HardClip => {
+                trail_clip = trail_clip.saturating_add(len);
+            }
+            CigarKind::Pad => {}
+            _ => {
+                saw_body = true;
+                break;
+            }
+        }
+    }
+    if !saw_body {
+        return None;
+    }
+    let mut q_aln = 0u32;
+    let mut r_aln = 0u32;
+    for &(len, kind) in cigar {
+        match kind {
+            CigarKind::Match | CigarKind::SequenceMatch | CigarKind::SequenceMismatch => {
+                q_aln = q_aln.saturating_add(len);
+                r_aln = r_aln.saturating_add(len);
+            }
+            CigarKind::Insertion => {
+                q_aln = q_aln.saturating_add(len);
+            }
+            CigarKind::Deletion | CigarKind::Skip => {
+                r_aln = r_aln.saturating_add(len);
+            }
+            CigarKind::SoftClip | CigarKind::HardClip | CigarKind::Pad => {}
+        }
+    }
+    if q_aln == 0 || r_aln == 0 {
+        return None;
+    }
+    let r_end = i64::from(pos1) + i64::from(r_aln) - 1;
+    if r_end > i64::from(i32::MAX) {
+        return None;
+    }
+    let q_start = if is_rev { trail_clip } else { lead_clip };
+    let q_end = q_start.saturating_add(q_aln);
+    let q_total = lead_clip.saturating_add(q_aln).saturating_add(trail_clip);
+    Some(SaSegment {
+        q_start,
+        q_end,
+        q_total,
+        r_start: pos1,
+        r_end: r_end as i32,
+        is_rev,
+        mapq,
+        is_self: true,
+    })
+}
+
+fn segment_from_sa_cigar_str(
+    pos1: i32,
+    is_rev: bool,
+    mapq: u8,
+    cigar_str: &str,
+) -> Option<SaSegment> {
+    if pos1 < 1 || cigar_str.is_empty() || cigar_str == "*" {
+        return None;
+    }
+    let bytes = cigar_str.as_bytes();
+    let mut idx = 0usize;
+    let mut lead_clip = 0u32;
+    let mut trail_clip = 0u32;
+    let mut in_leading = true;
+    let mut q_aln = 0u32;
+    let mut r_aln = 0u32;
+
+    while idx < bytes.len() {
+        let num_start = idx;
+        while let Some(&b) = bytes.get(idx) {
+            if b.is_ascii_digit() {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx == num_start {
+            return None;
+        }
+        let len: u32 = cigar_str.get(num_start..idx)?.parse().ok()?;
+        let &op = bytes.get(idx)?;
+        idx += 1;
+        match op {
+            b'S' | b'H' => {
+                if in_leading {
+                    lead_clip = lead_clip.saturating_add(len);
+                } else {
+                    trail_clip = trail_clip.saturating_add(len);
+                }
+            }
+            b'P' => {}
+            b'M' | b'=' | b'X' => {
+                in_leading = false;
+                trail_clip = 0;
+                q_aln = q_aln.saturating_add(len);
+                r_aln = r_aln.saturating_add(len);
+            }
+            b'I' => {
+                in_leading = false;
+                trail_clip = 0;
+                q_aln = q_aln.saturating_add(len);
+            }
+            b'D' | b'N' => {
+                in_leading = false;
+                trail_clip = 0;
+                r_aln = r_aln.saturating_add(len);
+            }
+            _ => return None,
+        }
+    }
+    if q_aln == 0 || r_aln == 0 {
+        return None;
+    }
+    let r_end = i64::from(pos1) + i64::from(r_aln) - 1;
+    if r_end > i64::from(i32::MAX) {
+        return None;
+    }
+    let q_start = if is_rev { trail_clip } else { lead_clip };
+    let q_end = q_start.saturating_add(q_aln);
+    let q_total = lead_clip.saturating_add(q_aln).saturating_add(trail_clip);
+    Some(SaSegment {
+        q_start,
+        q_end,
+        q_total,
+        r_start: pos1,
+        r_end: r_end as i32,
+        is_rev,
+        mapq,
+        is_self: false,
+    })
+}
+
+fn classify_sa_pair(s1: SaSegment, s2: SaSegment) -> Option<(SaSvType, i32, i32, i32)> {
+    // Guard (2): `min(mapq_A, mapq_B) >= 20`.
+    if s1.mapq.min(s2.mapq) < MIN_SA_SEGMENT_MAPQ {
+        return None;
+    }
+    let dq = i64::from(s2.q_start) - i64::from(s1.q_end);
+    if s1.is_rev == s2.is_rev {
+        let (left, right) = if !s1.is_rev { (s1, s2) } else { (s2, s1) };
+        let dr = i64::from(right.r_start) - i64::from(left.r_end) - 1;
+        // Guard (4): `|dq| <= 64 && |dr - dq| >= 50` (`|dr| <= 50 && dq >= 50` for `<INS>`).
+        if dq.abs() <= MAX_SA_JUNCTION_DQ_BP
+            && dr >= MIN_SA_SV_LEN_BP
+            && (dr - dq) >= MIN_SA_SV_LEN_BP
+        {
+            let bp_lo =
+                (i64::from(left.r_end) + 1 + dq.min(0)).clamp(1, i64::from(i32::MAX)) as i32;
+            let bp_hi =
+                (i64::from(right.r_start) - 1).clamp(i64::from(bp_lo), i64::from(i32::MAX)) as i32;
+            let svlen = bp_hi.saturating_sub(bp_lo).saturating_add(1);
+            if i64::from(svlen) >= MIN_SA_SV_LEN_BP {
+                return Some((SaSvType::Del, bp_lo, bp_hi, svlen));
+            }
+        } else if dq.abs() <= MAX_SA_JUNCTION_DQ_BP
+            && dr <= -MIN_SA_SV_LEN_BP
+            && (dq - dr) >= MIN_SA_SV_LEN_BP
+        {
+            let bp_lo = right.r_start.max(1);
+            let bp_hi = left.r_end.max(bp_lo);
+            let svlen = bp_hi.saturating_sub(bp_lo).saturating_add(1);
+            if i64::from(svlen) >= MIN_SA_SV_LEN_BP {
+                return Some((SaSvType::Dup, bp_lo, bp_hi, svlen));
+            }
+        } else if dr.abs() <= MIN_SA_SV_LEN_BP && dq >= MIN_SA_SV_LEN_BP {
+            let pos = left.r_end.max(1);
+            let svlen = (dq - dr.max(0))
+                .max(MIN_SA_SV_LEN_BP)
+                .min(i64::from(i32::MAX)) as i32;
+            return Some((SaSvType::Ins, pos, pos, svlen));
+        }
+        None
+    } else {
+        if dq.abs() > MAX_SA_JUNCTION_DQ_BP {
+            return None;
+        }
+        // Guard (3): anti-foldback `ov_frac < 0.50` on opposite-strand transitions
+        // (`rov / union_span < 0.50`, rejecting ONT self-foldback hairpins while preserving `INV:DUP`).
+        let ov_lo = s1.r_start.max(s2.r_start);
+        let ov_hi = s1.r_end.min(s2.r_end);
+        let rov = if ov_hi >= ov_lo {
+            i64::from(ov_hi) - i64::from(ov_lo) + 1
+        } else {
+            0
+        };
+        let union_lo = s1.r_start.min(s2.r_start);
+        let union_hi = s1.r_end.max(s2.r_end);
+        let union_span = (i64::from(union_hi) - i64::from(union_lo) + 1).max(1);
+        if rov.saturating_mul(2) >= union_span {
+            return None;
+        }
+        let (inv_lo, inv_hi) = if !s1.is_rev && s2.is_rev {
+            let a = s1.r_end;
+            let b = s2.r_end;
+            (a.min(b).saturating_add(1), a.max(b))
+        } else {
+            let a = s1.r_start;
+            let b = s2.r_start;
+            (a.min(b).max(1), a.max(b).saturating_sub(1))
+        };
+        if inv_hi < inv_lo {
+            return None;
+        }
+        let dr = i64::from(inv_hi) - i64::from(inv_lo) + 1;
+        if dr < MIN_SA_SV_LEN_BP || (dr - dq.abs()) < MIN_SA_SV_LEN_BP || rov >= dr {
+            return None;
+        }
+        let svlen = i32::try_from(dr).unwrap_or(i32::MAX);
+        Some((SaSvType::Inv, inv_lo, inv_hi, svlen))
+    }
+}
+
+#[inline]
+fn mean_record_phred(quality_scores: &[u8]) -> f64 {
+    if quality_scores.is_empty() {
+        return 30.0;
+    }
+    let sum: u64 = quality_scores
+        .iter()
+        .map(|&b| u64::from(b.saturating_sub(33)))
+        .sum();
+    (sum as f64) / (quality_scores.len() as f64)
+}
+
+/// Collect intra-contig `SA:Z` split-read SV candidates on `--preset hifi|ont` (`Task 2.2`).
+///
+/// Enforces:
+/// 1. Skip `0x100` secondary alignments + 1 vote per `(QNAME_hash, svtype, bp_bucket)` (`<= 4,096`-entry `FxHashSet` + per-candidate `QNAME` dedup).
+/// 2. `min(mapq_A, mapq_B) >= 20`.
+/// 3. Anti-foldback `ov_frac < 0.50` on opposite-strand transitions.
+/// 4. `|dq| <= 64 && |dr - dq| >= 50` (`|dr| <= 50 && dq >= 50` for `<INS>`).
+pub fn collect_sa_split_candidates(
+    record: &crate::bam::SamRecord,
+    chr: &str,
+    orient: crate::variations::ReadOrientation,
+    adjusted_nm: i32,
+    sa_seen_votes: &mut SaVoteFilterSet,
+    candidates: &mut Vec<SaSvCandidate>,
+    config: &Config,
+) {
+    // Guard (1): skip unmapped (`0x4`) and secondary (`0x100`) alignments.
+    if (record.flags & 0x104) != 0 {
+        return;
+    }
+    let Some(sa_str) = record.sa.as_deref() else {
+        return;
+    };
+    if sa_str.is_empty() {
+        return;
+    }
+    let Some(pos_u32) = record.alignment_start.map(|p| p.0) else {
+        return;
+    };
+    let Ok(rec_pos1) = i32::try_from(pos_u32) else {
+        return;
+    };
+    let rec_is_rev = (record.flags & 0x10) != 0;
+    let rec_mapq = record.mapping_quality.unwrap_or(0);
+    let Some(self_seg) = segment_from_record_cigar(rec_pos1, rec_is_rev, rec_mapq, &record.cigar)
+    else {
+        return;
+    };
+
+    let mut segments: Vec<SaSegment> = Vec::with_capacity(4);
+    segments.push(self_seg);
+
+    for raw_entry in sa_str.split(';') {
+        if raw_entry.is_empty() {
+            continue;
+        }
+        if segments.len() >= MAX_SA_SEGMENTS_PER_READ {
+            break;
+        }
+        let mut fields = raw_entry.splitn(6, ',');
+        let (Some(sa_chr), Some(pos_s), Some(strand_s), Some(cig_s), Some(mq_s), Some(_nm_s)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        // Strictly intra-contig (`sa_chr == chr`); inter-chromosomal `BND`s left untouched.
+        if sa_chr != chr {
+            continue;
+        }
+        let is_rev_b = match strand_s {
+            "+" => false,
+            "-" => true,
+            _ => continue,
+        };
+        let Ok(pos_b) = pos_s.parse::<i32>() else {
+            continue;
+        };
+        let Ok(mq_b) = mq_s.parse::<u8>() else {
+            continue;
+        };
+        if let Some(seg_b) = segment_from_sa_cigar_str(pos_b, is_rev_b, mq_b, cig_s) {
+            segments.push(seg_b);
+        }
+    }
+
+    if segments.len() < 2 {
+        return;
+    }
+    segments.sort_unstable_by_key(|s| (s.q_start, s.q_end, s.r_start, s.r_end, !s.is_self));
+    segments.dedup_by(|a, b| {
+        let same = a.q_start == b.q_start
+            && a.q_end == b.q_end
+            && a.r_start == b.r_start
+            && a.r_end == b.r_end
+            && a.is_rev == b.is_rev;
+        if same {
+            let merged_self = a.is_self || b.is_self;
+            a.is_self = merged_self;
+            b.is_self = merged_self;
+        }
+        same
+    });
+    if segments.len() < 2 {
+        return;
+    }
+
+    let qname_hash = fxhash_qname(&record.name);
+    let read_qmean = mean_record_phred(&record.quality_scores);
+    let nm_clean = adjusted_nm.max(0);
+    let enters_pileup = !config.skip_secondary_and_supplementary() || (record.flags & 0x800) == 0;
+
+    for pair in segments.windows(2) {
+        let (Some(&s1), Some(&s2)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        if !s1.is_self && !s2.is_self {
+            continue;
+        }
+        let Some((svtype, bp_lo, bp_hi, svlen)) = classify_sa_pair(s1, s2) else {
+            continue;
+        };
+
+        let existing_idx = candidates.iter().position(|c| {
+            c.svtype == svtype
+                && (i64::from(c.bp_lo) - i64::from(bp_lo)).abs() <= i64::from(SA_CLUSTER_TOL_BP)
+                && (svtype == SaSvType::Ins
+                    || (i64::from(c.bp_hi) - i64::from(bp_hi)).abs()
+                        <= i64::from(SA_CLUSTER_TOL_BP))
+                && (svtype != SaSvType::Ins
+                    || (i64::from(c.svlen) - i64::from(svlen)).abs()
+                        <= i64::from(SA_CLUSTER_TOL_BP.max(c.svlen / 5)))
+        });
+
+        if let Some(c_idx) = existing_idx {
+            if let Some(cand) = candidates.get_mut(c_idx) {
+                if enters_pileup {
+                    cand.note_self_record_covering_bp_lo(
+                        self_seg.r_start,
+                        self_seg.r_end,
+                        qname_hash,
+                        rec_is_rev,
+                    );
+                }
+                if cand.qname_hashes.binary_search(&qname_hash).is_ok() {
+                    continue;
+                }
+            }
+        }
+
+        let bp_bucket = bp_lo >> 6;
+        let vote_key = (qname_hash, svtype as u8, bp_bucket);
+        if sa_seen_votes.contains(&vote_key) {
+            continue;
+        }
+        if sa_seen_votes.len() < MAX_SA_VOTE_FILTER_ENTRIES {
+            sa_seen_votes.insert(vote_key);
+        }
+
+        let min_mq = s1.mapq.min(s2.mapq);
+        let q_tot = s1.q_total.max(s2.q_total).max(s1.q_end);
+        let rp =
+            i32::try_from(s1.q_end.min(q_tot.saturating_sub(s1.q_end)).max(1)).unwrap_or(i32::MAX);
+
+        if let Some(c_idx) = existing_idx {
+            if let Some(cand) = candidates.get_mut(c_idx) {
+                if let Err(ins_pos) = cand.qname_hashes.binary_search(&qname_hash) {
+                    if cand.qname_hashes.len() < MAX_SA_VOTE_FILTER_ENTRIES {
+                        cand.qname_hashes.insert(ins_pos, qname_hash);
+                    }
+                }
+                cand.record_bp_vote(bp_lo, bp_hi, svlen);
+                if enters_pileup {
+                    cand.note_self_record_covering_bp_lo(
+                        self_seg.r_start,
+                        self_seg.r_end,
+                        qname_hash,
+                        rec_is_rev,
+                    );
+                }
+                crate::variations::util::add_cnt(
+                    &mut cand.variation,
+                    rec_is_rev,
+                    rp,
+                    read_qmean,
+                    i32::from(min_mq),
+                    f64::from(nm_clean),
+                    config.base_qual,
+                    orient,
+                );
+                cand.variation.tile_planted = true;
+            }
+        } else if candidates.len() < MAX_SA_VOTE_FILTER_ENTRIES {
+            let mut var = Variation::new();
+            var.reset_counts_compat(config.compat.reconcile_strand_and_hq_sums);
+            crate::variations::util::add_cnt(
+                &mut var,
+                rec_is_rev,
+                rp,
+                read_qmean,
+                i32::from(min_mq),
+                f64::from(nm_clean),
+                config.base_qual,
+                orient,
+            );
+            var.tile_planted = true;
+            let mut cand = SaSvCandidate {
+                svtype,
+                bp_lo,
+                bp_hi,
+                svlen,
+                variation: var,
+                qname_hashes: vec![qname_hash],
+                bp_votes: vec![((bp_lo, bp_hi, svlen), 1)],
+                bp_lo_self_records: Vec::new(),
+            };
+            if enters_pileup {
+                cand.note_self_record_covering_bp_lo(
+                    self_seg.r_start,
+                    self_seg.r_end,
+                    qname_hash,
+                    rec_is_rev,
+                );
+            }
+            candidates.push(cand);
+        }
+    }
+}
+
+fn subtract_self_ref_at_bp_lo(
+    var_data: &mut crate::variations::VariationData,
+    bp_lo: i32,
+    ref_base_opt: Option<u8>,
+    sub_tot: i32,
+    sub_fwd: i32,
+    sub_rev: i32,
+) {
+    if sub_tot <= 0 {
+        return;
+    }
+    let Some(rb) = ref_base_opt else {
+        return;
+    };
+    let key_buf = [rb.to_ascii_uppercase()];
+    let Ok(ref_key) = std::str::from_utf8(&key_buf) else {
+        return;
+    };
+    let Some(vm) = var_data.non_insertion_variants.get_mut(&bp_lo) else {
+        return;
+    };
+    let mut remove_empty = false;
+    if let Some(rv) = vm.map.get_mut(ref_key) {
+        let old_cnt = rv.cnt.max(1);
+        let new_cnt = rv.cnt.saturating_sub(sub_tot).max(0);
+        if new_cnt == 0 {
+            remove_empty = true;
+        } else {
+            let ratio = f64::from(new_cnt) / f64::from(old_cnt);
+            rv.cnt = new_cnt;
+            rv.fwd = rv.fwd.saturating_sub(sub_fwd).max(0).min(new_cnt);
+            rv.rev = new_cnt.saturating_sub(rv.fwd);
+            rv.hicnt = rv.hicnt.min(new_cnt);
+            rv.locnt = new_cnt.saturating_sub(rv.hicnt);
+            rv.pmean *= ratio;
+            rv.qmean *= ratio;
+            rv.mqmean *= ratio;
+            rv.nm *= ratio;
+            rv.p_m2 *= ratio;
+            rv.q_m2 *= ratio;
+        }
+    }
+    if remove_empty {
+        vm.map.shift_remove(ref_key);
+    }
+}
+
+fn find_existing_inline_del(
+    var_data: &crate::variations::VariationData,
+    bp_lo: i32,
+    svlen: i32,
+) -> Option<(i32, String, (i32, i32))> {
+    let lo = bp_lo.saturating_sub(SA_CLUSTER_TOL_BP).max(1);
+    let hi = bp_lo.saturating_add(SA_CLUSTER_TOL_BP);
+    let mut best: Option<(i32, String, (i32, i32))> = None;
+    for pos in lo..=hi {
+        let Some(vm) = var_data.non_insertion_variants.get(&pos) else {
+            continue;
+        };
+        for (desc, var) in vm.map.iter() {
+            if desc.contains('<') || desc.contains('^') {
+                continue;
+            }
+            if let Some(rest) = desc.strip_prefix('-') {
+                let d_digits: String = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .map(|b| b as char)
+                    .collect();
+                if !d_digits.is_empty() {
+                    if let Ok(d_len) = d_digits.parse::<i32>() {
+                        if (d_len - svlen).abs() <= SA_CLUSTER_TOL_BP
+                            && best.as_ref().is_none_or(|(_, _, (bc, _))| var.cnt > *bc)
+                        {
+                            best = Some((
+                                pos,
+                                desc.to_string(),
+                                (var.cnt.max(0), var.extracnt.max(0)),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "plants SA:Z candidates with split-tile left-seam lookback and overhang FASTA loading"
+)]
+fn plant_sa_split_candidates(
+    var_data: &mut crate::variations::VariationData,
+    sa_candidates: &mut Vec<SaSvCandidate>,
+    sa_seen_votes: &mut SaVoteFilterSet,
+    bam_paths: &[String],
+    reference: &mut Reference,
+    chr: &str,
+    chr_len: u32,
+    config: &Config,
+) -> Result<(), VardictError> {
+    // On split sub-tiles (`ts > os`), scan `[ts - 64 .. ts)` across `bam_paths` so any split read
+    // whose upstream segment ended at `bp_lo - 1 == ts - 1` is captured by the `bp_lo`-owning tile.
+    if let (Some((ts, _te)), Some(os), Some(_oe)) = (
+        var_data.owning_range,
+        var_data.split_parent_start,
+        var_data.split_parent_end,
+    ) {
+        if ts.0 > os.0 {
+            let look_lo_1 = Pos1(
+                ts.0.saturating_sub(SA_SPLIT_TILE_LEFT_LOOKBACK_BP)
+                    .max(os.0),
+            );
+            let look_q_start = look_lo_1.to_zero_based();
+            let look_q_end = ts.to_zero_based();
+            if look_q_start.0 < look_q_end.0 {
+                let mut preproc = crate::bam::RecordPreprocessor::new();
+                let mut rec = crate::bam::SamRecord::new();
+                for path_str in bam_paths {
+                    let mut feed = crate::bam::query_region_iter(
+                        std::path::Path::new(path_str),
+                        chr,
+                        look_q_start,
+                        look_q_end,
+                        config,
+                    )?;
+                    while feed.next_into(&mut rec)? {
+                        if !preproc.preprocess_record(&rec, config) {
+                            continue;
+                        }
+                        if rec.sa.is_none() {
+                            continue;
+                        }
+                        let orient = crate::cigar::parse::classify_read_orientation(&rec, config);
+                        let adj_nm = rec.nm.unwrap_or(0).max(0);
+                        collect_sa_split_candidates(
+                            &rec,
+                            chr,
+                            orient,
+                            adj_nm,
+                            sa_seen_votes,
+                            sa_candidates,
+                            config,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if sa_candidates.is_empty() {
+        return Ok(());
+    }
+
+    // Deterministic ordering across positions and SV types (`AGENTS.md §8`).
+    sa_candidates.sort_by_key(|c| (c.bp_lo, c.svtype, c.bp_hi, c.svlen));
+
+    let minr = i32::try_from(config.min_reads).unwrap_or(i32::MAX);
+    let reconcile = config.compat.reconcile_strand_and_hq_sums;
+
+    for cand in sa_candidates.iter() {
+        // Guard (5): canonical `bp_lo` owner election on split sub-tiles (`Tiled == Untiled`).
+        if let (Some((ts, te)), Some(os), Some(oe)) = (
+            var_data.owning_range,
+            var_data.split_parent_start,
+            var_data.split_parent_end,
+        ) {
+            let owned = (ts == os || cand.bp_lo >= i32::try_from(ts.0).unwrap_or(i32::MAX))
+                && (te == oe || cand.bp_lo <= i32::try_from(te.0).unwrap_or(i32::MAX));
+            if !owned {
+                continue;
+            }
+        }
+        let inline_del_match = if cand.svtype == SaSvType::Del {
+            find_existing_inline_del(var_data, cand.bp_lo, cand.svlen)
+        } else {
+            None
+        };
+        let (existing_cnt, existing_extracnt) = inline_del_match
+            .as_ref()
+            .map_or((0, 0), |&(_, _, (c, ec))| (c, ec));
+        let net_new_del_sa = cand
+            .variation
+            .cnt
+            .saturating_sub(existing_extracnt.clamp(0, cand.variation.cnt));
+        let combined_cnt = if cand.svtype == SaSvType::Del {
+            existing_cnt.saturating_add(net_new_del_sa)
+        } else {
+            cand.variation.cnt
+        };
+        if combined_cnt < minr {
+            continue;
+        }
+
+        // Ensure anchor flanking reference bases around `bp_lo` and `bp_hi` are loaded.
+        if !config.reference.is_empty() {
+            let lo_u = u32::try_from(cand.bp_lo.saturating_sub(32).max(1)).unwrap_or(1);
+            let hi_u = u32::try_from(cand.bp_lo.saturating_add(32).max(1)).unwrap_or(u32::MAX);
+            let _ = crate::reference::ensure_overhang_reference_loaded(
+                chr, lo_u, hi_u, chr_len, config, reference,
+            )?;
+            let end_lo_u = u32::try_from(cand.bp_hi.saturating_sub(32).max(1)).unwrap_or(1);
+            let end_hi_u = u32::try_from(cand.bp_hi.saturating_add(32).max(1)).unwrap_or(u32::MAX);
+            let _ = crate::reference::ensure_overhang_reference_loaded(
+                chr, end_lo_u, end_hi_u, chr_len, config, reference,
+            )?;
+        }
+
+        let sa_cnt = cand.variation.cnt;
+        let ref_base_at_bp_lo = u32::try_from(cand.bp_lo)
+            .ok()
+            .and_then(|pu| reference.get_base(chr, pu));
+
+        match cand.svtype {
+            SaSvType::Del => {
+                let (target_pos, desc_key) = if let Some((epos, edesc, _)) = inline_del_match {
+                    (epos, edesc)
+                } else {
+                    (cand.bp_lo, format!("-{}", cand.svlen))
+                };
+                let existing = var_data
+                    .non_insertion_variants
+                    .get(&target_pos)
+                    .and_then(|vm| vm.map.get(&desc_key))
+                    .is_some();
+                if net_new_del_sa > 0 {
+                    let mut scaled_var = cand.variation.clone();
+                    if net_new_del_sa < sa_cnt && sa_cnt > 0 {
+                        let ratio = f64::from(net_new_del_sa) / f64::from(sa_cnt);
+                        scaled_var.cnt = net_new_del_sa;
+                        scaled_var.fwd = ((f64::from(scaled_var.fwd) * ratio).round() as i32)
+                            .clamp(0, net_new_del_sa);
+                        scaled_var.rev = net_new_del_sa.saturating_sub(scaled_var.fwd);
+                        scaled_var.hicnt = scaled_var.hicnt.min(net_new_del_sa);
+                        scaled_var.locnt = net_new_del_sa.saturating_sub(scaled_var.hicnt);
+                        scaled_var.pmean *= ratio;
+                        scaled_var.qmean *= ratio;
+                        scaled_var.mqmean *= ratio;
+                        scaled_var.nm *= ratio;
+                        scaled_var.p_m2 *= ratio;
+                        scaled_var.q_m2 *= ratio;
+                    }
+                    let vref = crate::variations::get_variation(
+                        &mut var_data.non_insertion_variants,
+                        target_pos,
+                        &desc_key,
+                    );
+                    if !existing {
+                        vref.reset_counts_compat(reconcile);
+                    }
+                    crate::variations::util::adj_cnt(vref, &scaled_var, None);
+                    vref.pstd = vref.pstd || scaled_var.pstd || vref.cnt >= 2;
+                    vref.qstd = vref.qstd || scaled_var.qstd || vref.cnt >= 2;
+                    vref.tile_planted = true;
+
+                    let cov_slot = var_data.ref_coverage.entry(target_pos).or_insert(0);
+                    *cov_slot = cov_slot.saturating_add(net_new_del_sa);
+                } else if existing {
+                    let vref = crate::variations::get_variation(
+                        &mut var_data.non_insertion_variants,
+                        target_pos,
+                        &desc_key,
+                    );
+                    vref.tile_planted = true;
+                }
+
+                let sv = crate::variations::VariationMap::get_sv(
+                    &mut var_data.non_insertion_variants,
+                    target_pos,
+                );
+                sv.r#type = SaSvType::Del.sv_tag_str().to_string();
+                sv.splits = sv.splits.saturating_add(sa_cnt);
+                if sv.clusters == 0 {
+                    sv.clusters = 1;
+                }
+            }
+            SaSvType::Inv => {
+                let (self_tot, self_fwd, self_rev) = cand.self_cov_counts_at_bp_lo();
+                subtract_self_ref_at_bp_lo(
+                    var_data,
+                    cand.bp_lo,
+                    ref_base_at_bp_lo,
+                    self_tot,
+                    self_fwd,
+                    self_rev,
+                );
+                let delta_cov = sa_cnt.saturating_sub(self_tot);
+                let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
+                *cov_slot = (*cov_slot + delta_cov).max(sa_cnt);
+
+                let desc_key = format!("-{}<inv{}>", cand.svlen, cand.svlen - 100);
+                let existing = var_data
+                    .non_insertion_variants
+                    .get(&cand.bp_lo)
+                    .and_then(|vm| vm.map.get(&desc_key))
+                    .is_some();
+                let vref = crate::variations::get_variation(
+                    &mut var_data.non_insertion_variants,
+                    cand.bp_lo,
+                    &desc_key,
+                );
+                if !existing {
+                    vref.reset_counts_compat(reconcile);
+                }
+                crate::variations::util::adj_cnt(vref, &cand.variation, None);
+                vref.pstd = cand.variation.pstd || vref.cnt >= 2;
+                vref.qstd = cand.variation.qstd || vref.cnt >= 2;
+                vref.tile_planted = true;
+
+                let sv = crate::variations::VariationMap::get_sv(
+                    &mut var_data.non_insertion_variants,
+                    cand.bp_lo,
+                );
+                sv.r#type = SaSvType::Inv.sv_tag_str().to_string();
+                sv.splits = sv.splits.saturating_add(sa_cnt);
+                if sv.clusters == 0 {
+                    sv.clusters = 1;
+                }
+            }
+            SaSvType::Dup => {
+                let (self_tot, self_fwd, self_rev) = cand.self_cov_counts_at_bp_lo();
+                subtract_self_ref_at_bp_lo(
+                    var_data,
+                    cand.bp_lo,
+                    ref_base_at_bp_lo,
+                    self_tot,
+                    self_fwd,
+                    self_rev,
+                );
+                let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
+                *cov_slot = (*cov_slot + sa_cnt - self_tot).max(sa_cnt);
+
+                let desc_key = format!("+<dup{}>", cand.svlen - 100);
+                let existing = var_data
+                    .insertion_variants
+                    .get(&cand.bp_lo)
+                    .and_then(|vm| vm.map.get(&desc_key))
+                    .is_some();
+                let vref = crate::variations::get_variation(
+                    &mut var_data.insertion_variants,
+                    cand.bp_lo,
+                    &desc_key,
+                );
+                if !existing {
+                    vref.reset_counts_compat(reconcile);
+                }
+                crate::variations::util::adj_cnt(vref, &cand.variation, None);
+                vref.pre_anchored_dup = false;
+                vref.pstd = cand.variation.pstd || vref.cnt >= 2;
+                vref.qstd = cand.variation.qstd || vref.cnt >= 2;
+                vref.tile_planted = true;
+
+                let sv = crate::variations::VariationMap::get_sv(
+                    &mut var_data.non_insertion_variants,
+                    cand.bp_lo,
+                );
+                sv.r#type = SaSvType::Dup.sv_tag_str().to_string();
+                sv.splits = sv.splits.saturating_add(sa_cnt);
+                if sv.clusters == 0 {
+                    sv.clusters = 1;
+                }
+            }
+            SaSvType::Ins => {
+                let (self_tot, self_fwd, self_rev) = cand.self_cov_counts_at_bp_lo();
+                subtract_self_ref_at_bp_lo(
+                    var_data,
+                    cand.bp_lo,
+                    ref_base_at_bp_lo,
+                    self_tot,
+                    self_fwd,
+                    self_rev,
+                );
+                let cov_slot = var_data.ref_coverage.entry(cand.bp_lo).or_insert(0);
+                *cov_slot = (*cov_slot + sa_cnt - self_tot).max(sa_cnt);
+
+                let desc_key = format!("+<ins{}>", cand.svlen);
+                let existing = var_data
+                    .insertion_variants
+                    .get(&cand.bp_lo)
+                    .and_then(|vm| vm.map.get(&desc_key))
+                    .is_some();
+                let vref = crate::variations::get_variation(
+                    &mut var_data.insertion_variants,
+                    cand.bp_lo,
+                    &desc_key,
+                );
+                if !existing {
+                    vref.reset_counts_compat(reconcile);
+                }
+                crate::variations::util::adj_cnt(vref, &cand.variation, None);
+                vref.pre_anchored_dup = false;
+                vref.pstd = cand.variation.pstd || vref.cnt >= 2;
+                vref.qstd = cand.variation.qstd || vref.cnt >= 2;
+                vref.tile_planted = true;
+
+                let sv = crate::variations::VariationMap::get_sv(
+                    &mut var_data.non_insertion_variants,
+                    cand.bp_lo,
+                );
+                sv.r#type = SaSvType::Ins.sv_tag_str().to_string();
+                sv.splits = sv.splits.saturating_add(sa_cnt);
+                if sv.clusters == 0 {
+                    sv.clusters = 1;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Build Guard (6) normal `SA:Z` somatic vetoes (`N_sa_vd >= 2 || N_sa_af >= 0.02 -> Germline`)
+/// from `BAM2` (normal) `SaSvCandidate`s before `var_data2` is dropped.
+pub fn build_normal_sa_vetoes(
+    normal_candidates: &[SaSvCandidate],
+    var_data2: &crate::variations::VariationData,
+) -> Vec<NormalSaVeto> {
+    let mut vetoes = Vec::new();
+    for cand in normal_candidates {
+        let n_vd = cand.variation.cnt;
+        if n_vd <= 0 {
+            continue;
+        }
+        let (self_tot, _, _) = cand.self_cov_counts_at_bp_lo();
+        let raw_cov_lo = var_data2
+            .ref_coverage
+            .get(&cand.bp_lo)
+            .copied()
+            .unwrap_or(0);
+        let raw_cov_prev = var_data2
+            .ref_coverage
+            .get(&cand.bp_lo.saturating_sub(1))
+            .copied()
+            .unwrap_or(0);
+        let n_dp = match cand.svtype {
+            SaSvType::Del => {
+                raw_cov_lo
+                    .max(raw_cov_prev)
+                    .saturating_add(if n_vd < 2 { n_vd } else { 0 })
+            }
+            SaSvType::Inv | SaSvType::Dup | SaSvType::Ins => {
+                (raw_cov_lo.saturating_sub(self_tot).saturating_add(n_vd)).max(raw_cov_prev)
+            }
+        }
+        .max(n_vd);
+        let n_af = f64::from(n_vd) / f64::from(n_dp.max(1));
+        if n_vd >= 2 || n_af >= 0.02 {
+            let (vcf_pos, vcf_end) = match cand.svtype {
+                SaSvType::Del | SaSvType::Dup | SaSvType::Inv => {
+                    (cand.bp_lo.saturating_sub(1).max(1), cand.bp_hi)
+                }
+                SaSvType::Ins => (cand.bp_lo, cand.bp_lo),
+            };
+            vetoes.push(NormalSaVeto {
+                svtype: cand.svtype,
+                vcf_pos,
+                vcf_end,
+                n_vd,
+                n_fwd: cand.variation.fwd,
+                n_rev: cand.variation.rev,
+                n_dp,
+            });
+        }
+    }
+    vetoes
+}
+
+/// Apply Guard (6) normal `SA:Z` somatic vetoes (`StrongSomatic`/`LikelySomatic` $\to$ `Germline`)
+/// on matching symbolic SV calls (`<DEL>`, `<DUP>`, `<INV>`, `<INS>`).
+pub fn apply_normal_sa_somatic_vetoes(
+    somatic_variants: &mut [crate::postprocess::somatic::SomaticVariant],
+    vetoes: &[NormalSaVeto],
+    exact_tie: bool,
+) {
+    if vetoes.is_empty() {
+        return;
+    }
+    for sv in somatic_variants.iter_mut() {
+        if sv.status != "StrongSomatic" && sv.status != "LikelySomatic" {
+            continue;
+        }
+        let Some(t_svtype) = SaSvType::from_vcf_alt(&sv.variant1.var_allele) else {
+            continue;
+        };
+        let Some(veto) = vetoes.iter().find(|v| {
+            v.svtype == t_svtype
+                && (i64::from(sv.variant1.start_pos) - i64::from(v.vcf_pos)).abs()
+                    <= i64::from(SA_CLUSTER_TOL_BP)
+                && (i64::from(sv.variant1.end_pos) - i64::from(v.vcf_end)).abs()
+                    <= i64::from(SA_CLUSTER_TOL_BP)
+        }) else {
+            continue;
+        };
+        sv.status = "Germline".to_string();
+        let v2 = sv
+            .variant2
+            .get_or_insert_with(crate::variations::Variant::new);
+        if v2.pos_coverage < veto.n_vd {
+            v2.pos_coverage = veto.n_vd;
+            v2.fwd = veto.n_fwd;
+            v2.rev = veto.n_rev;
+            let rd2 = v2.ref_fwd_cov.max(0).saturating_add(v2.ref_rev_cov.max(0));
+            v2.total_pos_cov = v2
+                .total_pos_cov
+                .max(veto.n_dp)
+                .max(rd2.saturating_add(veto.n_vd));
+            v2.frequency = crate::types::round_half_even_compat(
+                f64::from(veto.n_vd) / f64::from(v2.total_pos_cov.max(1)),
+                4,
+                exact_tie,
+            );
+        }
+    }
 }
 
 fn verbose_log(config: &Config) -> bool {

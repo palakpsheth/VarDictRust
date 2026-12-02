@@ -166,13 +166,29 @@ fuzz_target!(|data: &[u8]| {
 
     let mut preprocessor = RecordPreprocessor::new();
     let mut sam_rec = SamRecord::new();
+    let mut sa_seen = vardictrust_core::sv::SaVoteFilterSet::default();
+    let mut sa_cands = Vec::new();
 
     for result in reader.records().take(16) {
         if let Ok(record) = result {
             if sam_rec.fill_from_alignment_record(&record, &header).is_ok() {
-                let _ = preprocessor.preprocess_record(&sam_rec, &config);
+                assert!(sam_rec.sa.as_ref().is_none_or(|s| s.len() <= 65_536));
+                if preprocessor.preprocess_record(&sam_rec, &config)
+                    && config.is_long_read_preset()
+                {
+                    vardictrust_core::sv::collect_sa_split_candidates(
+                        &sam_rec,
+                        "chr1",
+                        vardictrust_core::variations::ReadOrientation::Unpaired,
+                        sam_rec.nm.unwrap_or(0).max(0),
+                        &mut sa_seen,
+                        &mut sa_cands,
+                        &config,
+                    );
+                }
             }
         }
     }
+    assert!(sa_seen.len() <= 4_096);
     assert!(preprocessor.duplicate_reads <= preprocessor.total_reads);
 });

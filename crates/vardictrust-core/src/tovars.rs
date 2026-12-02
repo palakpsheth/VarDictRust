@@ -2304,6 +2304,7 @@ impl<'a> ToVarsBuilder<'a> {
                     if !description_string.contains('&')
                         && !description_string.contains('#')
                         && !description_string.contains("<dup")
+                        && !description_string.contains("<ins")
                     {
                         (msi, shift3, msint_len) = self.proceed_vref_is_insertion(
                             position,
@@ -2349,7 +2350,17 @@ impl<'a> ToVarsBuilder<'a> {
                     let parse_neg_dup = standard_dup_symbolic_alt
                         || canonical_sv_vcf_anchoring
                         || sv_respect_min_len;
-                    if parse_neg_dup {
+                    if let Some(ins_val) = get_ins_num_compat(&varallele) {
+                        let ins_span = i64::from(ins_val.max(1));
+                        let anchor_base =
+                            self.effective_ref_base_i32(start_position).unwrap_or(b'N');
+                        refallele.clear();
+                        refallele.push(anchor_base as char);
+                        end_position = start_position;
+                        genotype2 = std::borrow::Cow::Owned(format!("<INS{ins_span}>"));
+                        varallele = "<INS>".to_string();
+                        canonical_symbolic_sv_locked = true;
+                    } else if parse_neg_dup {
                         if let Some(dup_val) = get_dup_num_compat(&varallele, parse_neg_dup) {
                             let dup_span = ((2 * SV_FLANK_BP) + i64::from(dup_val)).max(1);
                             if canonical_sv_vcf_anchoring {
@@ -3341,6 +3352,9 @@ fn format_plus_genotype1<'b>(
     sv_respect_min_len: bool,
     sv_min_len: u32,
 ) -> std::borrow::Cow<'b, str> {
+    if let Some(ins_val) = get_ins_num_compat(desc) {
+        return format_plus_genotype(buf, ins_val.max(1));
+    }
     let parse_neg_dup =
         standard_dup_symbolic_alt || canonical_sv_vcf_anchoring || sv_respect_min_len;
     if parse_neg_dup {
@@ -3435,7 +3449,7 @@ fn validate_ref_allele_compat_in_place(ref_allele: &mut String, sanitize_iupac: 
 /// skipping closed `<...>` symbolic tokens (`<DUP>`, `<DEL>`, `<INV>`, `<dup-5>`, etc.) while
 /// still reducing malformed unclosed `'<'` prefixes.
 fn validate_alt_allele_in_place(alt_allele: &mut String) {
-    if matches!(alt_allele.as_str(), "<DUP>" | "<DEL>" | "<INV>") {
+    if matches!(alt_allele.as_str(), "<DUP>" | "<DEL>" | "<INV>" | "<INS>") {
         return;
     }
     if !alt_allele.bytes().any(|b| reduce_iupac_byte_sw26(b) != b) {
@@ -3624,6 +3638,11 @@ fn get_tagged_sv_num_compat(s: &str, tag: &str, allow_negative: bool) -> Option<
 #[inline]
 fn get_dup_num_compat(s: &str, allow_negative: bool) -> Option<i32> {
     get_tagged_sv_num_compat(s, "<dup", allow_negative)
+}
+
+#[inline]
+fn get_ins_num_compat(s: &str) -> Option<i32> {
+    get_tagged_sv_num_compat(s, "<ins", false)
 }
 
 fn get_dup_num(s: &str) -> Option<i32> {

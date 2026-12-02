@@ -357,6 +357,10 @@ pub struct CigarParser<'a> {
     /// `min(cum_mi_before_N, rlen1 - cum_mi_before_N) <= 10` under
     /// `CompatProfile::spliced_overhang_and_homopolymer_filter` (`Switch 46`).
     scratch_unanchored_n: Vec<i32>,
+    /// Per-tile `(qname_hash, svtype, bp_bucket)` membership filter (`<= 4,096` entries;
+    /// never iterated into output) and clustered intra-contig `SA:Z` SV candidates (`Task 2.2`).
+    sa_seen_votes: crate::sv::SaVoteFilterSet,
+    sa_candidates: Vec<crate::sv::SaSvCandidate>,
 }
 
 /// Zero-alloc single-base allele key for per-base variation lookups.
@@ -653,7 +657,20 @@ impl<'a> CigarParser<'a> {
             seam_loaded_len: 0,
             scratch_seam_ref: Vec::new(),
             scratch_unanchored_n: Vec::new(),
+            sa_seen_votes: rustc_hash::FxHashSet::default(),
+            sa_candidates: Vec::new(),
         }
+    }
+
+    /// Extract accumulated intra-contig `SA:Z` SV candidates and per-tile deduplication set.
+    #[inline]
+    pub(crate) fn take_sa_state(
+        &mut self,
+    ) -> (Vec<crate::sv::SaSvCandidate>, crate::sv::SaVoteFilterSet) {
+        (
+            std::mem::take(&mut self.sa_candidates),
+            std::mem::take(&mut self.sa_seen_votes),
+        )
     }
 
     /// Supplies a known 1-based contig length to avoid `.fai` lookup on overhang checks.
@@ -1156,6 +1173,23 @@ impl<'a> CigarParser<'a> {
         let total_length_including_soft_clipped = i32::try_from(total_len_mis).unwrap_or(i32::MAX);
         if total_length_including_soft_clipped > self.max_read_length {
             self.max_read_length = total_length_including_soft_clipped;
+        }
+
+        if self.config.is_long_read_preset()
+            && !self.config.no_sv
+            && !self.svflag
+            && record.sa.is_some()
+        {
+            let sa_orient = classify_read_orientation(record, self.config);
+            crate::sv::collect_sa_split_candidates(
+                record,
+                &self.region.chr,
+                sa_orient,
+                adjusted_nm,
+                &mut self.sa_seen_votes,
+                &mut self.sa_candidates,
+                self.config,
+            );
         }
 
         // If supplementary alignment is present and flag filter is enabled, ignore it

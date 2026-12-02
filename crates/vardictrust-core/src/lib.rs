@@ -1117,6 +1117,10 @@ pub(crate) fn record_overlaps_region(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline wrapper forwarding per-tile pre-scan state"
+)]
 fn run_pipeline_on_records_ext(
     bam_paths: &[String],
     chr: &str,
@@ -1136,6 +1140,54 @@ fn run_pipeline_on_records_ext(
     parent_original_end: Option<crate::types::Pos1>,
     parent_active_bam_limit: Option<usize>,
     parent_live_read_counts: Option<(u64, u64)>,
+) -> Result<crate::variations::VariationData, VardictError> {
+    run_pipeline_on_records_ext_with_sa(
+        bam_paths,
+        chr,
+        query_start,
+        query_end,
+        ref_region,
+        reference,
+        pileup_region,
+        tail,
+        config,
+        chromosomes_lengths,
+        seed_max_read_length,
+        initial_splice,
+        max_rl_steps,
+        post_pileup_max_read_length,
+        parent_original_start,
+        parent_original_end,
+        parent_active_bam_limit,
+        parent_live_read_counts,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline implementation threading SA:Z split-read candidates"
+)]
+fn run_pipeline_on_records_ext_with_sa(
+    bam_paths: &[String],
+    chr: &str,
+    query_start: crate::types::Pos0,
+    query_end: crate::types::Pos0,
+    ref_region: Option<&crate::regions::Region>,
+    reference: &mut crate::reference::Reference,
+    pileup_region: &crate::regions::Region,
+    tail: PipelineTail,
+    config: &config::Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+    seed_max_read_length: i32,
+    initial_splice: Option<rustc_hash::FxHashSet<String>>,
+    max_rl_steps: &[MaxRlStep],
+    post_pileup_max_read_length: Option<i32>,
+    parent_original_start: Option<crate::types::Pos1>,
+    parent_original_end: Option<crate::types::Pos1>,
+    parent_active_bam_limit: Option<usize>,
+    parent_live_read_counts: Option<(u64, u64)>,
+    out_sa_candidates: Option<&mut Vec<crate::sv::SaSvCandidate>>,
 ) -> Result<crate::variations::VariationData, VardictError> {
     // Task 4 (streaming feed): one lazy pass per BAM, BAM1-then-BAM2, through
     // a single sequential preprocessor into a single CigarParser. Records are
@@ -1403,6 +1455,7 @@ fn run_pipeline_on_records_ext(
             parser.set_live_read_counts(preprocessor.total_reads, preprocessor.duplicate_reads);
         }
     }
+    let (mut sa_candidates, mut sa_seen_votes) = parser.take_sa_state();
     let mut var_data = parser.into_variation_data_unrebalanced();
     var_data.split_parent_end = parent_original_end;
     if let Some(post_max) = post_pileup_max_read_length {
@@ -1432,8 +1485,10 @@ fn run_pipeline_on_records_ext(
                     &mut var_data,
                 );
             }
-            crate::sv::find_all_sv_paths(
+            crate::sv::find_all_sv_paths_with_sa(
                 &mut var_data,
+                &mut sa_candidates,
+                &mut sa_seen_votes,
                 bam_paths,
                 reference,
                 chr,
@@ -1444,6 +1499,9 @@ fn run_pipeline_on_records_ext(
             )?;
             crate::realign::adj_snv(reference, chr, config, &mut var_data);
         }
+    }
+    if let Some(dst) = out_sa_candidates {
+        *dst = sa_candidates;
     }
     var_data.finalize_overlap_strand_rebalance();
     Ok(var_data)
@@ -8645,6 +8703,7 @@ fn run_somatic<W: EngineWriter>(
             region: crate::regions::Region,
             somatic_variants: Vec<(i32, crate::postprocess::somatic::SomaticVariant)>,
             splice: rustc_hash::FxHashSet<String>,
+            normal_sa_vetoes: Vec<crate::sv::NormalSaVeto>,
             tile_start: crate::types::Pos1,
             tile_end: crate::types::Pos1,
             original_start: crate::types::Pos1,
@@ -8739,6 +8798,7 @@ fn run_somatic<W: EngineWriter>(
         crate::regions::Region,
         Vec<(bool, i32, crate::postprocess::somatic::SomaticVariant)>,
         rustc_hash::FxHashSet<String>,
+        Vec<crate::sv::NormalSaVeto>,
         crate::types::Pos1,
     );
     let mut somatic_seam: Option<SomaticSeamState> = None;
@@ -9040,7 +9100,8 @@ fn run_somatic<W: EngineWriter>(
             // is reused (no second get_reference).
             let seed_bam2 = post1.map_or(max_read_length_bam1, |f1| f1.max(max_read_length_bam1));
             let post_bam2 = post2.map(|f2| f2.max(max_read_length_bam1));
-            let mut var_data2 = run_pipeline_on_records_ext(
+            let mut bam2_sa_candidates: Vec<crate::sv::SaSvCandidate> = Vec::new();
+            let mut var_data2 = run_pipeline_on_records_ext_with_sa(
                 &bam2_bams,
                 &builder_region.chr,
                 region_for_pileup.start.to_zero_based(),
@@ -9059,11 +9120,20 @@ fn run_somatic<W: EngineWriter>(
                 parent_orig_end,
                 active2,
                 counts2,
+                config_clone
+                    .is_long_read_preset()
+                    .then_some(&mut bam2_sa_candidates),
             )?;
 
             // Use max of both BAMs' maxReadLength (SomaticPostProcessModule.java:64)
             let combined_max_rl = max_read_length_bam1.max(var_data2.max_read_length);
             let splice = std::mem::take(&mut var_data2.splice);
+            let normal_sa_vetoes = if config_clone.is_long_read_preset() {
+                crate::sv::build_normal_sa_vetoes(&bam2_sa_candidates, &var_data2)
+            } else {
+                Vec::new()
+            };
+            drop(bam2_sa_candidates);
 
             // Build aligned variants for BAM2 (aligned1 already built above).
             let builder2 = crate::tovars::ToVarsBuilder::new(
@@ -9377,8 +9447,9 @@ fn run_somatic<W: EngineWriter>(
                     &chromosomes_lengths_clone,
                 )?;
             }
+            let exact_tie = config_clone.compat.exact_binary_half_even;
             if seam_reconcile_somatic && is_split_tile {
-                let somatic_variants =
+                let mut somatic_variants =
                     crate::postprocess::somatic::somatic_post_process_owned_unfinalized_with_bounds_and_ref(
                         &config_clone,
                         &builder_region,
@@ -9390,17 +9461,27 @@ fn run_somatic<W: EngineWriter>(
                         chr_strict_slice,
                         Some((&reference, chr_len_i32)),
                     );
+                if !normal_sa_vetoes.is_empty() {
+                    for (_, sv_mut) in &mut somatic_variants {
+                        crate::sv::apply_normal_sa_somatic_vetoes(
+                            std::slice::from_mut(sv_mut),
+                            &normal_sa_vetoes,
+                            exact_tie,
+                        );
+                    }
+                }
                 return Ok(SomaticTileOutput::SeamSplit {
                     region: builder_region,
                     somatic_variants,
                     splice,
+                    normal_sa_vetoes,
                     tile_start: tile.start,
                     tile_end: tile.end,
                     original_start: tile.original_start,
                     original_end: tile.original_end,
                 });
             }
-            let somatic_variants =
+            let mut somatic_variants =
                 crate::postprocess::somatic::somatic_post_process_owned_with_bounds_and_ref(
                     &config_clone,
                     &builder_region,
@@ -9412,10 +9493,14 @@ fn run_somatic<W: EngineWriter>(
                     chr_strict_slice,
                     Some((&reference, chr_len_i32)),
                 );
+            crate::sv::apply_normal_sa_somatic_vetoes(
+                &mut somatic_variants,
+                &normal_sa_vetoes,
+                exact_tie,
+            );
 
             // Output 55-column format (or 61-column with --fisher), or the
             // paired VCF (var2vcf_paired.pl) when not in intermediate mode.
-            let exact_tie = config_clone.compat.exact_binary_half_even;
             let multi_sv = !config_clone.vcf_all_alleles
                 && (config_clone.compat.canonical_sv_vcf_anchoring
                     || config_clone.compat.standard_dup_symbolic_alt);
@@ -9560,8 +9645,19 @@ fn run_somatic<W: EngineWriter>(
         },
         |output| {
             if !matches!(output, SomaticTileOutput::SeamSplit { .. }) {
-                if let Some((prev_reg, prev_held, prev_sp, prev_ts)) = somatic_seam.take() {
-                    let flushed = finalize_somatic_seam_owned_vec(config, &prev_sp, prev_held);
+                if let Some((prev_reg, prev_held, prev_sp, prev_vetoes, prev_ts)) =
+                    somatic_seam.take()
+                {
+                    let mut flushed = finalize_somatic_seam_owned_vec(config, &prev_sp, prev_held);
+                    if !prev_vetoes.is_empty() {
+                        for (_, sv_mut) in &mut flushed {
+                            crate::sv::apply_normal_sa_somatic_vetoes(
+                                std::slice::from_mut(sv_mut),
+                                &prev_vetoes,
+                                config.compat.exact_binary_half_even,
+                            );
+                        }
+                    }
                     emit_somatic_seam_batch(
                         &prev_reg,
                         flushed,
@@ -9582,6 +9678,7 @@ fn run_somatic<W: EngineWriter>(
                     region,
                     somatic_variants,
                     splice,
+                    normal_sa_vetoes,
                     tile_start,
                     tile_end,
                     original_start,
@@ -9590,11 +9687,22 @@ fn run_somatic<W: EngineWriter>(
                     if tile_start == original_start
                         || somatic_seam
                             .as_ref()
-                            .is_some_and(|(pr, _, _, _)| pr != &region)
+                            .is_some_and(|(pr, _, _, _, _)| pr != &region)
                     {
-                        if let Some((prev_reg, prev_held, prev_sp, prev_ts)) = somatic_seam.take() {
-                            let flushed =
+                        if let Some((prev_reg, prev_held, prev_sp, prev_vetoes, prev_ts)) =
+                            somatic_seam.take()
+                        {
+                            let mut flushed =
                                 finalize_somatic_seam_owned_vec(config, &prev_sp, prev_held);
+                            if !prev_vetoes.is_empty() {
+                                for (_, sv_mut) in &mut flushed {
+                                    crate::sv::apply_normal_sa_somatic_vetoes(
+                                        std::slice::from_mut(sv_mut),
+                                        &prev_vetoes,
+                                        config.compat.exact_binary_half_even,
+                                    );
+                                }
+                            }
                             emit_somatic_seam_batch(
                                 &prev_reg,
                                 flushed,
@@ -9620,12 +9728,21 @@ fn run_somatic<W: EngineWriter>(
                         );
                         (owned, origin_pos, sv)
                     });
-                    let (combined, prev_splice) = match somatic_seam.take() {
-                        Some((_, mut held, prev_sp, _)) => {
+                    let (combined, prev_splice, mut merged_vetoes) = match somatic_seam.take() {
+                        Some((_, mut held, prev_sp, mut prev_vt, _)) => {
                             held.extend(tagged_tile);
-                            (held, prev_sp)
+                            for v in normal_sa_vetoes {
+                                if !prev_vt.contains(&v) {
+                                    prev_vt.push(v);
+                                }
+                            }
+                            (held, prev_sp, prev_vt)
                         }
-                        None => (tagged_tile.collect(), rustc_hash::FxHashSet::default()),
+                        None => (
+                            tagged_tile.collect(),
+                            rustc_hash::FxHashSet::default(),
+                            normal_sa_vetoes,
+                        ),
                     };
                     let mut merged_splice = if prev_splice.is_empty() {
                         splice
@@ -9637,8 +9754,17 @@ fn run_somatic<W: EngineWriter>(
                         m
                     };
                     if tile_end == original_end {
-                        let finalized =
+                        let mut finalized =
                             finalize_somatic_seam_owned_vec(config, &merged_splice, combined);
+                        if !merged_vetoes.is_empty() {
+                            for (_, sv_mut) in &mut finalized {
+                                crate::sv::apply_normal_sa_somatic_vetoes(
+                                    std::slice::from_mut(sv_mut),
+                                    &merged_vetoes,
+                                    config.compat.exact_binary_half_even,
+                                );
+                            }
+                        }
                         emit_somatic_seam_batch(
                             &region,
                             finalized,
@@ -9673,8 +9799,17 @@ fn run_somatic<W: EngineWriter>(
                                 ready.push(item);
                             }
                         }
-                        let finalized_ready =
+                        let mut finalized_ready =
                             finalize_somatic_seam_owned_vec(config, &merged_splice, ready);
+                        if !merged_vetoes.is_empty() {
+                            for (_, sv_mut) in &mut finalized_ready {
+                                crate::sv::apply_normal_sa_somatic_vetoes(
+                                    std::slice::from_mut(sv_mut),
+                                    &merged_vetoes,
+                                    config.compat.exact_binary_half_even,
+                                );
+                            }
+                        }
                         emit_somatic_seam_batch(
                             &region,
                             finalized_ready,
@@ -9690,6 +9825,7 @@ fn run_somatic<W: EngineWriter>(
                         )?;
                         if next_held.is_empty() {
                             merged_splice.clear();
+                            merged_vetoes.clear();
                         } else {
                             let hold_from_i64 = i64::from(hold_from);
                             merged_splice.retain(|entry| {
@@ -9698,8 +9834,10 @@ fn run_somatic<W: EngineWriter>(
                                     .and_then(|(_, hi)| hi.parse::<i64>().ok())
                                     .is_none_or(|hi| hi >= hold_from_i64)
                             });
+                            merged_vetoes.retain(|v| i64::from(v.vcf_pos) + 64 >= hold_from_i64);
                         }
-                        somatic_seam = Some((region, next_held, merged_splice, tile_start));
+                        somatic_seam =
+                            Some((region, next_held, merged_splice, merged_vetoes, tile_start));
                     }
                 }
                 SomaticTileOutput::UnSplitVarBlock(block) => {
@@ -9781,8 +9919,17 @@ fn run_somatic<W: EngineWriter>(
         },
         SomaticTileOutput::approx_heap_bytes,
     )?;
-    if let Some((prev_reg, prev_held, prev_sp, prev_ts)) = somatic_seam.take() {
-        let flushed = finalize_somatic_seam_owned_vec(config, &prev_sp, prev_held);
+    if let Some((prev_reg, prev_held, prev_sp, prev_vetoes, prev_ts)) = somatic_seam.take() {
+        let mut flushed = finalize_somatic_seam_owned_vec(config, &prev_sp, prev_held);
+        if !prev_vetoes.is_empty() {
+            for (_, sv_mut) in &mut flushed {
+                crate::sv::apply_normal_sa_somatic_vetoes(
+                    std::slice::from_mut(sv_mut),
+                    &prev_vetoes,
+                    config.compat.exact_binary_half_even,
+                );
+            }
+        }
         emit_somatic_seam_batch(
             &prev_reg,
             flushed,

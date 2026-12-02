@@ -734,13 +734,18 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         } else {
             0
         };
+        let split_span_extra = if entries.iter().any(|kv| kv.starts_with("SPLITREAD=")) {
+            2
+        } else {
+            0
+        };
         let flag_extra = usize::from(
             config.vcf_paired_strict
                 && entries
                     .iter()
                     .any(|&e| matches!(e, "P0.01Likely" | "InDelLikely")),
         );
-        13 + amp_extra + sv_extra + flag_extra + ob_extra
+        13 + amp_extra + sv_extra + split_span_extra + flag_extra + ob_extra
     };
     assert_eq!(
         entries.len(),

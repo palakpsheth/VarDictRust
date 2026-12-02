@@ -685,15 +685,18 @@ impl SamRecord {
             } else if tag == TAG_SA {
                 if !seen_sa {
                     seen_sa = true;
-                    let buf = self.sa.get_or_insert_with(|| std::mem::take(sa_stash));
-                    buf.clear();
                     match val {
-                        Value::String(s) => {
-                            buf.push_str(&String::from_utf8_lossy(s.as_ref()));
+                        Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
+                            let bytes: &[u8] = s.as_ref();
+                            let buf = self.sa.get_or_insert_with(|| std::mem::take(sa_stash));
+                            buf.clear();
+                            buf.push_str(&String::from_utf8_lossy(bytes));
                         }
                         _ => {
-                            use std::fmt::Write as _;
-                            let _ = write!(buf, "{val:?}");
+                            if let Some(mut buf) = self.sa.take() {
+                                buf.clear();
+                                *sa_stash = buf;
+                            }
                         }
                     }
                 }
@@ -758,6 +761,9 @@ impl SamRecord {
         Ok(rec)
     }
 }
+
+/// Maximum byte length (`64 KiB`, `M-DOCUMENTED-MAGIC`) accepted for `SA:Z` supplementary alignment tags.
+const MAX_SA_TAG_BYTES: usize = 65_536;
 
 /// Maximum `MI:Z:` byte length (`256 B`, `M-DOCUMENTED-MAGIC`) hashed verbatim before switching
 /// to bounded `O(1)` head+tail (`128 B + 128 B`) hashing.
@@ -5347,6 +5353,7 @@ fn cram_record_to_cached(
 
     let mut seen_nm_lower = false;
     let mut seen_nm_upper = false;
+    let mut seen_sa = false;
     let mut nm_lower_val: Option<i32> = None;
     let mut nm_upper_val: Option<i32> = None;
     let mut sa: Option<String> = None;
@@ -5409,15 +5416,18 @@ fn cram_record_to_cached(
                     .as_int()
                     .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             } else if tag == TAG_SA {
-                let buf = sa.get_or_insert_with(String::new);
-                buf.clear();
-                match val {
-                    Value::String(s) => buf.push_str(&String::from_utf8_lossy(s.as_ref())),
-                    _ => {
-                        let buf_val =
-                            noodles::sam::alignment::record_buf::data::field::Value::try_from(val)?;
-                        use std::fmt::Write as _;
-                        let _ = write!(buf, "{buf_val:?}");
+                if !seen_sa {
+                    seen_sa = true;
+                    match val {
+                        Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
+                            let bytes: &[u8] = s.as_ref();
+                            let buf = sa.get_or_insert_with(String::new);
+                            buf.clear();
+                            buf.push_str(&String::from_utf8_lossy(bytes));
+                        }
+                        _ => {
+                            sa = None;
+                        }
                     }
                 }
             } else if tag == TAG_MC {
@@ -5475,7 +5485,13 @@ fn cram_record_to_cached(
     {
         let rec_buf =
             noodles::sam::alignment::RecordBuf::try_from_alignment_record(header, record)?;
-        let expected_sam = SamRecord::from_alignment_record(&rec_buf, header)?;
+        let mut expected_sam = SamRecord::from_alignment_record(&rec_buf, header)?;
+        expected_sam.sa = match record.data().get(&TAG_SA).transpose()? {
+            Some(Value::String(s)) if s.len() <= MAX_SA_TAG_BYTES => {
+                Some(String::from_utf8_lossy(s.as_ref()).into_owned())
+            }
+            _ => None,
+        };
         let mut check_sam = sam.clone();
         check_sam.reference_name = reference_name.as_deref().map(str::to_owned);
         check_sam.mate_reference_name = mate_reference_name.as_deref().map(str::to_owned);
@@ -8787,20 +8803,15 @@ mod tests {
                 ))
                 .and_then(|r| r.ok())
             {
-                Some(val) => {
+                Some(noodles::sam::alignment::record::data::field::Value::String(s))
+                    if s.len() <= MAX_SA_TAG_BYTES =>
+                {
+                    let bytes: &[u8] = s.as_ref();
                     let buf = self.sa.get_or_insert_with(String::new);
                     buf.clear();
-                    match val {
-                        noodles::sam::alignment::record::data::field::Value::String(s) => {
-                            buf.push_str(&String::from_utf8_lossy(s.as_ref()));
-                        }
-                        _ => {
-                            use std::fmt::Write as _;
-                            let _ = write!(buf, "{val:?}");
-                        }
-                    }
+                    buf.push_str(&String::from_utf8_lossy(bytes));
                 }
-                None => self.sa = None,
+                _ => self.sa = None,
             }
 
             match record
@@ -9432,6 +9443,9 @@ mod tests {
             assert_eq!(rec.sa.as_deref(), Some("first"));
             assert_eq!(rec.mc.as_deref(), Some("mc1"));
             assert_eq!(rec.mq, Some(0x10));
+            // #5: non-String `SA:C:42` -> None; `MC:A:x` -> "{val:?}"
+            rec.fill_from_bam_record(&corpus[5], &header).unwrap();
+            assert_eq!(rec.sa, None);
             // #6: malformed aux AFTER wanted tags -> kept
             rec.fill_from_bam_record(&corpus[6], &header).unwrap();
             assert_eq!(rec.nm, Some(6));
@@ -15894,5 +15908,153 @@ mod tests {
         let mut h_exp = rustc_hash::FxHasher::default();
         (0x4d49_5a00_u32, 5usize, &b"56396"[..]).hash(&mut h_exp);
         assert_eq!(recs[0].consensus_mol_id, Some(h_exp.finish()));
+    }
+
+    #[test]
+    fn sa_tag_bam_and_cram_string_only_first_seen_and_64kib_ceiling() {
+        use flate2::read::GzDecoder;
+        use noodles::sam::alignment::io::Write as _;
+        use std::io::Read as _;
+
+        // Real-data provenance: `srr13224675_pten` reference and read from `fixtures/v120/v120_real_loci.tsv.gz`.
+        let gz_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let mut tsv_text = String::new();
+        GzDecoder::new(std::fs::File::open(&gz_path).expect("v120_real_loci.tsv.gz"))
+            .read_to_string(&mut tsv_text)
+            .expect("gunzip v120_real_loci");
+        let mut pten_ref: Option<String> = None;
+        let mut pten_sam: Option<String> = None;
+        for line in tsv_text.lines() {
+            if let Some(rest) = line.strip_prefix("REF\tsrr13224675_pten\t") {
+                let cols: Vec<&str> = rest.split('\t').collect();
+                pten_ref = Some(cols[3].to_string());
+            } else if let Some(rest) = line.strip_prefix("SAM\tsrr13224675_pten\t") {
+                if pten_sam.is_none() {
+                    pten_sam = Some(rest.to_string());
+                }
+            }
+        }
+        let pten_ref = pten_ref.expect("srr13224675_pten REF");
+        let pten_sam = pten_sam.expect("srr13224675_pten SAM");
+        let ref_len = pten_ref.len();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ref_fa = dir.path().join("pten_sa.fa");
+        let ref_fai = dir.path().join("pten_sa.fa.fai");
+        std::fs::write(&ref_fa, format!(">chr10\n{pten_ref}\n")).unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!("chr10\t{ref_len}\t7\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        let mut base_cols: Vec<String> = pten_sam.split('\t').take(11).map(String::from).collect();
+        base_cols[1] = "0".to_string();
+        base_cols[3] = "61".to_string();
+        base_cols[6] = "*".to_string();
+        base_cols[7] = "0".to_string();
+        base_cols[8] = "0".to_string();
+
+        let exact_64k = "A".repeat(MAX_SA_TAG_BYTES);
+        let over_64k = "A".repeat(MAX_SA_TAG_BYTES + 1);
+
+        let mk_line = |qname: &str, pos: usize, aux: &[&str]| -> String {
+            let mut c = base_cols.clone();
+            c[0] = qname.to_string();
+            c[3] = pos.to_string();
+            for a in aux {
+                c.push((*a).to_string());
+            }
+            c.join("\t")
+        };
+
+        let r_dup = mk_line(
+            "r_dup_sa",
+            61,
+            &["SA:Z:chr10,120,+,50M,60,0;", "SA:Z:chr10,200,-,50M,60,0;"],
+        );
+        let r_int = mk_line("r_int_sa", 62, &["SA:i:42"]);
+        let r_64k = mk_line("r_exact_64k", 63, &[&format!("SA:Z:{exact_64k}")]);
+        let r_64k1 = mk_line("r_over_64k", 64, &[&format!("SA:Z:{over_64k}")]);
+
+        let sam_txt = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr10\tLN:{ref_len}\n{r_dup}\n{r_int}\n{r_64k}\n{r_64k1}\n"
+        );
+        let mut sam_reader =
+            noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let header = sam_reader.read_header().unwrap();
+        let mut raw_recs = Vec::new();
+        for res in sam_reader.records() {
+            raw_recs.push(res.unwrap());
+        }
+        assert_eq!(raw_recs.len(), 4);
+
+        // 1. Legacy AlignmentRecord path (`fill_from_alignment_record_legacy`)
+        {
+            let mut sr = SamRecord::new();
+            sr.fill_from_alignment_record(&raw_recs[0], &header)
+                .unwrap();
+            assert_eq!(sr.sa.as_deref(), Some("chr10,120,+,50M,60,0;"));
+            sr.fill_from_alignment_record(&raw_recs[1], &header)
+                .unwrap();
+            assert_eq!(sr.sa, None);
+            sr.fill_from_alignment_record(&raw_recs[2], &header)
+                .unwrap();
+            assert_eq!(sr.sa.as_ref().map(String::len), Some(MAX_SA_TAG_BYTES));
+            sr.fill_from_alignment_record(&raw_recs[3], &header)
+                .unwrap();
+            assert_eq!(sr.sa, None);
+        }
+
+        // 2. Indexed BAM (`fill_aux_from_iter_with_stashes`) and CRAM (`cram_record_to_cached`)
+        let bam_path = dir.path().join("pten_sa.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            bw.write_header(&header).unwrap();
+            for r in &raw_recs {
+                bw.write_alignment_record(&header, r).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+                panic!("expected BAI index");
+            };
+            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+        let cram_path = dir.path().join("pten_sa.cram");
+        {
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for r in &raw_recs {
+                cw.write_alignment_record(&header, r).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+            let crai = noodles::cram::fs::index(&cram_path).unwrap();
+            noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+        }
+
+        for p in [&bam_path, &cram_path] {
+            let cfg = Config {
+                bam: p.to_string_lossy().into_owned(),
+                reference: ref_fa.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let recs = query_region(p, "chr10", Pos0(50), Pos0(200), &cfg).unwrap();
+            assert_eq!(recs.len(), 4);
+            assert_eq!(recs[0].sa.as_deref(), Some("chr10,120,+,50M,60,0;"));
+            assert_eq!(recs[1].sa, None);
+            assert_eq!(recs[2].sa.as_ref().map(String::len), Some(MAX_SA_TAG_BYTES));
+            assert_eq!(recs[3].sa, None);
+        }
     }
 }

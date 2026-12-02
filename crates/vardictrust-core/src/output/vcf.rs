@@ -740,9 +740,16 @@ fn write_orientation_bias_filter_header<W: Write>(
     )
 }
 
-const CANONICAL_SV_INFO_HEADERS: &[&str] = &[
-    r#"##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS">"#,
-    r#"##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="The length of SV in bp">"#,
+const SVTYPE_INFO_HEADER: &str =
+    r#"##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type: INV DUP DEL INS FUS">"#;
+const SVLEN_INFO_HEADER_LEGACY: &str =
+    r#"##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="The length of SV in bp">"#;
+const SVLEN_INFO_HEADER_INTEROP: &str =
+    r#"##INFO=<ID=SVLEN,Number=A,Type=Integer,Description="The length of SV in bp">"#;
+
+const PAIRED_SV_SUPPORT_INFO_HEADERS: &[&str] = &[
+    r#"##INFO=<ID=SPLITREAD,Number=1,Type=Integer,Description="No. of split reads supporting SV">"#,
+    r#"##INFO=<ID=SPANPAIR,Number=1,Type=Integer,Description="No. of pairs supporting SV">"#,
 ];
 
 const CANONICAL_SV_ALT_HEADERS: &[&str] = &[
@@ -750,6 +757,7 @@ const CANONICAL_SV_ALT_HEADERS: &[&str] = &[
     r#"##ALT=<ID=DUP,Description="Duplication">"#,
     r#"##ALT=<ID=INV,Description="Inversion">"#,
 ];
+const INS_SV_ALT_HEADER: &str = r#"##ALT=<ID=INS,Description="Insertion">"#;
 
 const COMMON_FORMAT_PREFIX_4: &[&str] = &[
     r#"##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">"#,
@@ -801,10 +809,19 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         .iter()
         .chain(AMPLICON_INFO_HEADERS)
         .chain(SINGLE_INFO_SV_TAIL)
-        .chain(CANONICAL_SV_INFO_HEADERS)
     {
         writeln!(w, "{line}")?;
     }
+    writeln!(w, "{SVTYPE_INFO_HEADER}")?;
+    writeln!(
+        w,
+        "{}",
+        if config.compat.sv_downstream_vcf_interop {
+            SVLEN_INFO_HEADER_INTEROP
+        } else {
+            SVLEN_INFO_HEADER_LEGACY
+        }
+    )?;
     writeln!(
         w,
         r#"##INFO=<ID=DUPRATE,Number=1,Type=Float,Description="Duplication rate in fraction">"#
@@ -870,9 +887,12 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
-    if config.compat.canonical_sv_vcf_anchoring {
+    if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
         for line in CANONICAL_SV_ALT_HEADERS {
             writeln!(w, "{line}")?;
+        }
+        if config.compat.sv_downstream_vcf_interop {
+            writeln!(w, "{INS_SV_ALT_HEADER}")?;
         }
     }
 
@@ -1017,25 +1037,30 @@ impl<'a> StackFilterList<'a> {
     }
 }
 
-/// Extract `<INV{len}>` from `Variant.genotype` (`"{genotype1}/{genotype2}"`, where
-/// `ToVarsBuilder` formats `genotype2` as `"<INV{deletion_length}>"`).
+/// Extract `<INV{len}>` or `<INS{len}>` / `+{len}` from `Variant.genotype` (`"{genotype1}/{genotype2}"`).
 #[inline]
 fn parse_genotype_inv_len_str(genotype: &str) -> Option<i64> {
     let candidate = genotype.rsplit_once('/').map_or(genotype, |(_, g2)| g2);
     if let Some(rest) = candidate
         .strip_prefix("<INV")
         .or_else(|| candidate.strip_prefix("<inv"))
+        .or_else(|| candidate.strip_prefix("<INS"))
+        .or_else(|| candidate.strip_prefix("<ins"))
     {
         if let Some(digits) = rest.strip_suffix('>') {
             if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
                 return digits.parse::<i64>().ok();
             }
         }
+    } else if let Some(digits) = candidate.strip_prefix('+') {
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return digits.parse::<i64>().ok();
+        }
     }
     None
 }
 
-/// Extract symbolic SV token `DEL` / `DUP` / `INV` from `<TYPE>` (excluding `<R,R>`).
+/// Extract symbolic SV token `DEL` / `DUP` / `INV` / `INS` from `<TYPE>` (excluding `<R,R>`).
 #[inline]
 fn symbolic_sv_type_token(alt: &str) -> Option<&str> {
     let inner = alt.strip_prefix('<')?.strip_suffix('>')?;
@@ -1053,6 +1078,7 @@ fn symbolic_sv_type_token(alt: &str) -> Option<&str> {
 /// - `<DEL>` with `end_pos > start_pos`: negative `-(end_pos - start_pos)`.
 /// - `<INV>`: omits `var2vcf_valid.pl`'s `+1` when `start_pos` was shifted (`end_pos - start_pos == inv_len`),
 ///   preserving `inv_len` when unshifted at `POS = 1` or unloaded/`'N'` `bp - 1`.
+/// - `<INS>`: positive `ins_len` (`end_pos == start_pos && svlen > 0`).
 /// - `<DUP>` / other symbolic SVs: `end_pos - start_pos`.
 #[inline]
 fn compute_canonical_svlen(
@@ -1067,6 +1093,12 @@ fn compute_canonical_svlen(
             -span
         } else {
             span
+        }
+    } else if var_allele == "<INS>" {
+        match inv_len_hint {
+            Some(ins_len) if ins_len > 0 => ins_len,
+            _ if span > 0 => span,
+            _ => 1,
         }
     } else if var_allele.contains("INV") {
         match inv_len_hint {
@@ -1923,7 +1955,8 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
             // `AstraZeneca-NGS/VarDictJava#342` mid-allele `<dup-N>` when `--min-splitreads 0`);
             // under `canonical_sv_vcf_anchoring` (`clintval/vartovcf#107`), `<DEL>` negates
             // `SVLEN` and shifted `<INV>` omits `+1` (`SVLEN == END - POS`).
-            let svlen = if config.compat.canonical_sv_vcf_anchoring {
+            let svlen = if config.compat.canonical_sv_vcf_anchoring || variant.var_allele == "<INS>"
+            {
                 let inv_hint = variant
                     .genotype
                     .as_deref()
@@ -2868,11 +2901,23 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
-    if config.compat.canonical_sv_vcf_anchoring {
-        // Note: `##INFO=<ID=END,...>` is already emitted by `write_common_vcf_header_prefix`.
-        for line in CANONICAL_SV_INFO_HEADERS {
+    if config.compat.sv_downstream_vcf_interop && !paired_amp_hdr {
+        for line in PAIRED_SV_SUPPORT_INFO_HEADERS {
             writeln!(w, "{line}")?;
         }
+    }
+    if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
+        // Note: `##INFO=<ID=END,...>` is already emitted by `write_common_vcf_header_prefix`.
+        writeln!(w, "{SVTYPE_INFO_HEADER}")?;
+        writeln!(
+            w,
+            "{}",
+            if config.compat.sv_downstream_vcf_interop {
+                SVLEN_INFO_HEADER_INTEROP
+            } else {
+                SVLEN_INFO_HEADER_LEGACY
+            }
+        )?;
     }
     if config.orientation_bias.is_some() {
         for line in ORIENTATION_BIAS_INFO_HEADERS {
@@ -2967,9 +3012,12 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
             writeln!(w, "{line}")?;
         }
     }
-    if config.compat.canonical_sv_vcf_anchoring {
+    if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
         for line in CANONICAL_SV_ALT_HEADERS {
             writeln!(w, "{line}")?;
+        }
+        if config.compat.sv_downstream_vcf_interop {
+            writeln!(w, "{INS_SV_ALT_HEADER}")?;
         }
     }
 
@@ -3631,6 +3679,8 @@ pub fn format_paired_vcf_record(
             } else if status.contains("Likely")
                 && var_type != "SNV"
                 && !(v1.ref_allele.len() <= 2 && v1_var_allele.len() <= 2)
+                && (!config.compat.sv_downstream_vcf_interop
+                    || symbolic_sv_type_token(v1_var_allele).is_none())
             {
                 indel_likely = true;
             }
@@ -3772,27 +3822,44 @@ pub fn format_paired_vcf_record(
             ";AMPFLAG=0"
         });
     }
-    if config.compat.canonical_sv_vcf_anchoring && !alt_is_dot {
+    if !alt_is_dot
+        && (config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop)
+    {
         if let Some(svtype) = symbolic_sv_type_token(v1_var_allele) {
-            let inv_hint = v1
-                .genotype
-                .as_deref()
-                .and_then(parse_genotype_inv_len_str)
-                .or_else(|| {
-                    end_var
-                        .genotype
-                        .as_deref()
-                        .and_then(parse_genotype_inv_len_str)
-                });
-            let svlen = compute_canonical_svlen(v1.start_pos, v1.end_pos, v1_var_allele, inv_hint);
-            if !config.vcf_no_end_explicit {
-                line.push_str(";END=");
-                crate::util::push_i32(&mut line, v1.end_pos);
+            if config.compat.canonical_sv_vcf_anchoring {
+                let inv_hint = v1
+                    .genotype
+                    .as_deref()
+                    .and_then(parse_genotype_inv_len_str)
+                    .or_else(|| {
+                        end_var
+                            .genotype
+                            .as_deref()
+                            .and_then(parse_genotype_inv_len_str)
+                    });
+                let svlen =
+                    compute_canonical_svlen(v1.start_pos, v1.end_pos, v1_var_allele, inv_hint);
+                if !config.vcf_no_end_explicit {
+                    line.push_str(";END=");
+                    crate::util::push_i32(&mut line, v1.end_pos);
+                }
+                line.push_str(";SVTYPE=");
+                line.push_str(svtype);
+                line.push_str(";SVLEN=");
+                crate::util::push_i64(&mut line, svlen);
             }
-            line.push_str(";SVTYPE=");
-            line.push_str(svtype);
-            line.push_str(";SVLEN=");
-            crate::util::push_i64(&mut line, svlen);
+            if config.compat.sv_downstream_vcf_interop && active_amp.is_none() {
+                let raw_sv1 = if !sv.sv1.is_empty() {
+                    sv.sv1.as_str()
+                } else {
+                    v1.sv.as_str()
+                };
+                let (sr1, sp1) = parse_sv_counts(raw_sv1);
+                line.push_str(";SPLITREAD=");
+                crate::util::push_i32(&mut line, sr1);
+                line.push_str(";SPANPAIR=");
+                crate::util::push_i32(&mut line, sp1);
+            }
         }
     }
     if p_likely {
@@ -7812,8 +7879,8 @@ mod tests {
         assert!(
             p_del_off
                 .as_str()
-                .contains(";END=1250;SVTYPE=DEL;SVLEN=-250\tGT:"),
-            "paired <DEL> under Config::default() + COMPAT_OFF must emit ;END=1250;SVTYPE=DEL;SVLEN=-250: {}",
+                .contains(";END=1250;SVTYPE=DEL;SVLEN=-250;SPLITREAD=0;SPANPAIR=0\tGT:"),
+            "paired <DEL> under Config::default() + COMPAT_OFF must emit ;END=1250;SVTYPE=DEL;SVLEN=-250;SPLITREAD=0;SPANPAIR=0: {}",
             p_del_off.as_str()
         );
 
@@ -7828,7 +7895,7 @@ mod tests {
         assert!(!p_del_no_end.as_str().contains(";END="));
         assert!(p_del_no_end
             .as_str()
-            .contains(";SVTYPE=DEL;SVLEN=-250\tGT:"));
+            .contains(";SVTYPE=DEL;SVLEN=-250;SPLITREAD=0;SPANPAIR=0\tGT:"));
 
         let mut p_dup = clean_normal();
         p_dup.start_pos = 2000;

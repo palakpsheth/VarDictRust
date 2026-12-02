@@ -176,9 +176,11 @@ pub struct CompatProfile {
     pub somatic_multiallelic_loh_rescue: bool,
     /// Issue #160 Wave-8 (`Switch 48`): Emit continuous sample standard deviations `PSTD` and `QSTD` via Chan's parallel Welford `(p_m2, q_m2)` accumulators across `INFO`, paired `FORMAT`, and `.var` while preserving boolean `Variant::pstd` as the sole `FILTER=pSTD` predicate.
     pub continuous_pstd_qstd: bool,
+    /// Task 2.2 (`Switch 49`): Emit VCFv4.2-compliant `##INFO=<ID=SVLEN,Number=A,Type=Integer,...>` and `##ALT=<ID=INS,Description="Insertion">` in single and paired headers, declare and stamp paired somatic `;SPLITREAD=;SPANPAIR=` on symbolic SVs, and exclude symbolic `<...>` SVs from false `;InDelLikely` stamping for zero-warning `bcftools` / `htsjdk` / `SURVIVOR` / `Truvari` interoperability with external `BND`/SV callers.
+    pub sv_downstream_vcf_interop: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 48 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 49 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -229,9 +231,10 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     spliced_overhang_and_homopolymer_filter: false,
     somatic_multiallelic_loh_rescue: false,
     continuous_pstd_qstd: false,
+    sv_downstream_vcf_interop: false,
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 48 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 49 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), and SV downstream interop fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -282,6 +285,7 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     spliced_overhang_and_homopolymer_filter: true,
     somatic_multiallelic_loh_rescue: true,
     continuous_pstd_qstd: true,
+    sv_downstream_vcf_interop: true,
 };
 
 impl Default for CompatProfile {
@@ -291,8 +295,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=48`).
-pub const COMPAT_SWITCH_COUNT: usize = 48;
+/// Canonical count of [`CompatProfile`] switches (`1..=49`).
+pub const COMPAT_SWITCH_COUNT: usize = 49;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -361,6 +365,7 @@ impl CompatProfile {
             spliced_overhang_and_homopolymer_filter: _,
             somatic_multiallelic_loh_rescue: _,
             continuous_pstd_qstd: _,
+            sv_downstream_vcf_interop: _,
         } = COMPAT_OFF;
 
         [
@@ -651,6 +656,12 @@ impl CompatProfile {
                 name: "continuous_pstd_qstd",
                 get: |p| p.continuous_pstd_qstd,
                 set: |p, v| p.continuous_pstd_qstd = v,
+            },
+            CompatSwitchSpec {
+                index: 48,
+                name: "sv_downstream_vcf_interop",
+                get: |p| p.sv_downstream_vcf_interop,
+                set: |p, v| p.sv_downstream_vcf_interop = v,
             },
         ]
     }
@@ -2059,9 +2070,10 @@ mod tests {
             spliced_overhang_and_homopolymer_filter,
             somatic_multiallelic_loh_rescue,
             continuous_pstd_qstd,
+            sv_downstream_vcf_interop,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 48] = [
+        let vj_switches: [bool; 49] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2110,6 +2122,7 @@ mod tests {
             spliced_overhang_and_homopolymer_filter,
             somatic_multiallelic_loh_rescue,
             continuous_pstd_qstd,
+            sv_downstream_vcf_interop,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -2164,9 +2177,10 @@ mod tests {
             spliced_overhang_and_homopolymer_filter,
             somatic_multiallelic_loh_rescue,
             continuous_pstd_qstd,
+            sv_downstream_vcf_interop,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 48] = [
+        let off_switches: [bool; 49] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2215,6 +2229,7 @@ mod tests {
             spliced_overhang_and_homopolymer_filter,
             somatic_multiallelic_loh_rescue,
             continuous_pstd_qstd,
+            sv_downstream_vcf_interop,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -2940,9 +2955,10 @@ mod tests {
                 spliced_overhang_and_homopolymer_filter,
                 somatic_multiallelic_loh_rescue,
                 continuous_pstd_qstd,
+                sv_downstream_vcf_interop,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 48] = [
+            let preset_switches: [bool; 49] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -2991,10 +3007,11 @@ mod tests {
                 spliced_overhang_and_homopolymer_filter,
                 somatic_multiallelic_loh_rescue,
                 continuous_pstd_qstd,
+                sv_downstream_vcf_interop,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 48 CompatProfile switches enabled for preset {preset}"
+                "expected all 49 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -3066,7 +3083,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 48);
+        assert_eq!(COMPAT_SWITCH_COUNT, 49);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -3075,7 +3092,11 @@ mod tests {
         assert_eq!(specs[44].name, "complex_indel_and_lgins_concordance");
         assert_eq!(specs[45].name, "spliced_overhang_and_homopolymer_filter");
         assert_eq!(specs[46].name, "somatic_multiallelic_loh_rescue");
-        assert_eq!(specs[COMPAT_SWITCH_COUNT - 1].name, "continuous_pstd_qstd");
+        assert_eq!(specs[47].name, "continuous_pstd_qstd");
+        assert_eq!(
+            specs[COMPAT_SWITCH_COUNT - 1].name,
+            "sv_downstream_vcf_interop"
+        );
 
         let mut seen_names = std::collections::HashSet::new();
         for (idx, spec) in specs.iter().enumerate() {
