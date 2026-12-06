@@ -5448,7 +5448,7 @@ fn main() {
     st_seqc2_10m = os.path.join(drv_dir, "seqc2_10m.stats.json")
     st_r1m_100k = os.path.join(drv_dir, "r1m_100k.stats.json")
     st_r1m_10m = os.path.join(drv_dir, "r1m_10m.stats.json")
-    probe_th = str(max(4, cache.threads_per_job))
+    probe_th = str(cache.threads_per_job)
     with cache.sem:
         subprocess.run(
             [p.vdr_bin, "-G", p.grch38_ref, "-b", seqc2_pair, "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z",
