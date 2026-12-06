@@ -2688,6 +2688,10 @@ pub struct VariationData {
     /// Keys already present before the merge are native, never planted.
     /// Metadata only.
     pub merge_planted: BTreeSet<i32>,
+    /// 1-based inclusive split-seam overhang sub-intervals outside `owning_range` already
+    /// piled into this tile during `realign::realign_indels`, carried into
+    /// `sv::find_all_sv_paths_with_sa` so overlapping mate windows are not double-piled.
+    pub piled_split_overhang_spans: Vec<(i32, i32)>,
     /// Sparse per-site read-context counts for non-reference `Match` variations consumed by `adjust_mnp`.
     pub mnp_obs: MnpObsTable,
 }

@@ -4135,7 +4135,7 @@ fn bam_alignment_end(
 /// 32-byte BAM record header (`SAM/BAM Format Specification v1.6 §4.2`;
 /// Li et al., *Bioinformatics* 2009, `doi:10.1093/bioinformatics/btp352`),
 /// following the undecoded BAM header pre-filtering pattern of `oarfish`
-/// (Jousheghani, Singh & Patro, *Bioinformatics* 2025,
+/// (Zare Jousheghani, Singh & Patro, *Bioinformatics* 2025,
 /// `doi:10.1093/bioinformatics/btaf240`).
 ///
 /// # Parity Invariants
@@ -4170,11 +4170,7 @@ impl BamPreFilter {
     /// checks of [`RecordPreprocessor::preprocess_record`] for `config`.
     #[inline]
     pub fn from_config(config: &crate::config::Config) -> Self {
-        let mut flag_mask = if config.flag_filter != 0 {
-            (config.flag_filter & 0xFFFF) as u16
-        } else {
-            0
-        };
+        let mut flag_mask = (config.flag_filter & 0xFFFF) as u16;
         if config.skip_secondary_and_supplementary() {
             flag_mask |= 0x0100;
         }
@@ -4286,9 +4282,29 @@ fn decode_raw_bam_cigar_op(word: u32) -> Result<(u32, CigarKind), std::io::Error
     Ok((word >> 4, kind))
 }
 
+#[inline]
+fn accumulate_cigar_span(
+    span: &mut usize,
+    op_len: u32,
+    kind: CigarKind,
+) -> Result<(), std::io::Error> {
+    if kind.consumes_reference() {
+        *span = usize::try_from(op_len)
+            .ok()
+            .and_then(|n| span.checked_add(n))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "BAM CIGAR alignment_span overflow",
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// Ports noodles-bam 0.96 `io::reader::query::intersects` over raw 4-byte LE
 /// CIGAR words (`SAM/BAM v1.6 §4.2`, `op_len << 4 | op`), evaluating `prefilter`
-/// before materializing `cigar_scratch` while preserving exact `InvalidData`
+/// up front in a single CIGAR pass while preserving exact `InvalidData`
 /// validation on corrupt `alignment_start`, raw CIGAR ops, and span overflow.
 fn intersects_record(
     record: &noodles::bam::Record,
@@ -4315,11 +4331,16 @@ fn intersects_record(
         return Ok(None);
     }
 
+    let keep = prefilter.matches(record);
     let raw_cigar = record.cigar();
     let raw_cigar_bytes: &[u8] = raw_cigar.as_ref();
+    let (cigar_words, cigar_rem) = raw_cigar_bytes.as_chunks::<4>();
     let mut span = 0usize;
     let mut cigar_err = false;
-    if !raw_cigar_bytes.len().is_multiple_of(4) {
+    if keep {
+        cigar_scratch.clear();
+    }
+    if !cigar_rem.is_empty() {
         if !unbounded {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -4327,21 +4348,28 @@ fn intersects_record(
             ));
         }
         cigar_err = true;
-    } else {
-        for chunk in raw_cigar_bytes.chunks_exact(4) {
-            let &[b0, b1, b2, b3] = chunk else {
-                continue;
-            };
-            match decode_raw_bam_cigar_op(u32::from_le_bytes([b0, b1, b2, b3])) {
+    } else if keep {
+        cigar_scratch.reserve(cigar_words.len());
+        for &word_bytes in cigar_words {
+            match decode_raw_bam_cigar_op(u32::from_le_bytes(word_bytes)) {
                 Ok((op_len, kind)) => {
-                    if kind.consumes_reference() {
-                        span = span.checked_add(op_len as usize).ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "BAM CIGAR alignment_span overflow",
-                            )
-                        })?;
+                    accumulate_cigar_span(&mut span, op_len, kind)?;
+                    cigar_scratch.push((op_len, kind));
+                }
+                Err(e) => {
+                    if !unbounded {
+                        return Err(e);
                     }
+                    cigar_err = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        for &word_bytes in cigar_words {
+            match decode_raw_bam_cigar_op(u32::from_le_bytes(word_bytes)) {
+                Ok((op_len, kind)) => {
+                    accumulate_cigar_span(&mut span, op_len, kind)?;
                 }
                 Err(e) => {
                     if !unbounded {
@@ -4370,20 +4398,8 @@ fn intersects_record(
         }
     };
 
-    if !prefilter.matches(record) {
+    if !keep {
         return Ok(None);
-    }
-
-    cigar_scratch.clear();
-    cigar_scratch.reserve(raw_cigar_bytes.len() / 4);
-    for chunk in raw_cigar_bytes.chunks_exact(4) {
-        let &[b0, b1, b2, b3] = chunk else {
-            continue;
-        };
-        match decode_raw_bam_cigar_op(u32::from_le_bytes([b0, b1, b2, b3])) {
-            Ok(op) => cigar_scratch.push(op),
-            Err(_) => break,
-        }
     }
 
     Ok(Some(bounds))
@@ -8548,8 +8564,9 @@ pub fn query_region_iter(
 
 /// Streaming region query with an explicit [`BamPreFilter`] applied on raw
 /// undecoded `noodles::bam::Record` headers (`SAM/BAM v1.6 §4.2`;
-/// Jousheghani, Singh & Patro 2025 `doi:10.1093/bioinformatics/btaf240`)
-/// before materializing `cigar_scratch` or decoding `SEQ`/`QUAL`/`QNAME`/aux.
+/// Zare Jousheghani, Singh & Patro 2025 `doi:10.1093/bioinformatics/btaf240`)
+/// before materializing `cigar_scratch` or decoding `SEQ`/`QUAL`/`QNAME`/aux
+/// (on CRAM paths, columnar container slices decode directly into `CramFeed`).
 ///
 /// Callers that subsequently filter every yielded record through
 /// [`RecordPreprocessor::preprocess_record`] with the same `config` pass
@@ -8560,7 +8577,7 @@ pub fn query_region_iter(
 /// # Errors
 /// Returns [`crate::types::VardictError`] if the alignment file, index, or
 /// region specification is missing or invalid.
-pub fn query_region_iter_with_prefilter(
+pub(crate) fn query_region_iter_with_prefilter(
     bam_path: &Path,
     chr: &str,
     start: Pos0,

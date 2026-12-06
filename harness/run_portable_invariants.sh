@@ -485,6 +485,9 @@ def gate2_tiled_vs_untiled() -> str:
                 st_js = json.load(fh)
             if st_js.get("tiles_count") != want_tiles:
                 raise AssertionError(f"Gate 2 {sw_name} ({compat}): expected tiles_count={want_tiles}, got {st_js}")
+            auto_rows = [ln for ln in auto_out.splitlines() if ln.strip() and not ln.startswith("#")]
+            if not auto_rows:
+                raise AssertionError(f"Gate 2 {sw_name} ({compat}): produced 0 variant rows")
             if want_tiles > 1:
                 unt_out = subprocess.check_output(
                     [vdr, "-G", sw_fa, "-b", sw_bam, compat, "--tile-size", "10000000", "-th", "2", *sw_args],

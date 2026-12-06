@@ -841,11 +841,11 @@ fn fast_ref_base(
 /// Architecture-independent 8-byte raw ASCII SWAR forward exact-match scanner
 /// (`u64::from_le_bytes`, `(w_seq ^ w_ref).trailing_zeros() / 8`).
 ///
-/// Uses SWAR word-parallel zero-byte/mismatch lane detection (Lamport, *Commun. ACM* 1975;
-/// Warren, *Hacker's Delight*, 2nd ed. 2012, §6-1) over raw ASCII bases, preserving
-/// exact 16-symbol NC-IUB/IUPAC byte equality (`'N' == 'N'`, `'R' == 'R'`, `'R' != 'N'`;
-/// Cornish-Bowden, *Nucleic Acids Res.* 1985, `doi:10.1093/nar/13.9.3021`) and falling
-/// back cleanly to scalar [`Reference::get_base`] outside `prim_ref` or `< 8` bytes.
+/// Uses SWAR word-parallel zero-byte/mismatch lane detection (Warren, *Hacker's Delight*,
+/// 2nd ed. 2012, §6-1) over raw ASCII bases, preserving exact 16-symbol NC-IUB/IUPAC byte
+/// equality (`'N' == 'N'`, `'R' == 'R'`, `'R' != 'N'`; Cornish-Bowden, *Nucleic Acids Res.*
+/// 1985, `doi:10.1093/nar/13.9.3021`) and falling back cleanly to scalar
+/// [`Reference::get_base`] outside `prim_ref`.
 #[inline]
 fn forward_swar_match_len(
     seq: &[u8],
@@ -855,41 +855,43 @@ fn forward_swar_match_len(
     chr: &str,
     ref_start_pos: i32,
 ) -> usize {
-    if ref_start_pos < 0 || seq_start_idx >= seq.len() {
+    let Some(seq_tail) = seq.get(seq_start_idx..) else {
+        return 0;
+    };
+    if ref_start_pos < 0 || seq_tail.is_empty() {
         return 0;
     }
     let mut matched = 0usize;
-    if let Some((prim_slice, prim_start)) = prim_ref {
-        let prim_start_i64 = i64::from(prim_start);
-        let ref_start_i64 = i64::from(ref_start_pos);
-        while let (Some(s_start), Ok(matched_i64)) =
-            (seq_start_idx.checked_add(matched), i64::try_from(matched))
+    if let (Some((prim_slice, prim_start)), Ok(ref_start_u32)) =
+        (prim_ref, u32::try_from(ref_start_pos))
+    {
+        if let Some(ref_tail) = ref_start_u32
+            .checked_sub(prim_start)
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|r_off| prim_slice.get(r_off..))
         {
-            let Some(seq_8) = s_start.checked_add(8).and_then(|e| seq.get(s_start..e)) else {
-                break;
-            };
-            let Some(r_pos_i64) = ref_start_i64.checked_add(matched_i64) else {
-                break;
-            };
-            if r_pos_i64 < prim_start_i64 || r_pos_i64 + 7 > i64::from(i32::MAX) {
-                break;
+            let max_i32_span =
+                usize::try_from((i32::MAX as u32) - ref_start_u32 + 1).unwrap_or(usize::MAX);
+            let overlap_len = seq_tail.len().min(ref_tail.len()).min(max_i32_span);
+            if let (Some(seq_sub), Some(ref_sub)) =
+                (seq_tail.get(..overlap_len), ref_tail.get(..overlap_len))
+            {
+                let (seq_words, seq_rem) = seq_sub.as_chunks::<8>();
+                let (ref_words, ref_rem) = ref_sub.as_chunks::<8>();
+                for (&s_arr, &r_arr) in seq_words.iter().zip(ref_words.iter()) {
+                    let diff = u64::from_le_bytes(s_arr) ^ u64::from_le_bytes(r_arr);
+                    if diff != 0 {
+                        return matched + (diff.trailing_zeros() / 8) as usize;
+                    }
+                    matched += 8;
+                }
+                for (&sb, &rb) in seq_rem.iter().zip(ref_rem.iter()) {
+                    if sb != rb {
+                        return matched;
+                    }
+                    matched += 1;
+                }
             }
-            let Ok(r_off) = usize::try_from(r_pos_i64 - prim_start_i64) else {
-                break;
-            };
-            let Some(ref_8) = r_off.checked_add(8).and_then(|e| prim_slice.get(r_off..e)) else {
-                break;
-            };
-            let (Ok(s_arr), Ok(r_arr)) = (<[u8; 8]>::try_from(seq_8), <[u8; 8]>::try_from(ref_8))
-            else {
-                break;
-            };
-            let diff = u64::from_le_bytes(s_arr) ^ u64::from_le_bytes(r_arr);
-            if diff == 0 {
-                matched += 8;
-                continue;
-            }
-            return matched + (diff.trailing_zeros() / 8) as usize;
         }
     }
     while let Some(&c_seq) = seq_start_idx.checked_add(matched).and_then(|i| seq.get(i)) {
@@ -912,10 +914,10 @@ fn forward_swar_match_len(
 /// (`u64::from_le_bytes`, `(w_seq ^ w_ref).leading_zeros() / 8`).
 ///
 /// Uses SWAR word-parallel mismatch lane detection from the highest byte lane
-/// (Lamport, *Commun. ACM* 1975; Warren, *Hacker's Delight*, 2nd ed. 2012, §6-1),
-/// preserving exact 16-symbol NC-IUB/IUPAC byte equality (`'N' == 'N'`, `'R' == 'R'`,
-/// `'R' != 'N'`; Cornish-Bowden, *Nucleic Acids Res.* 1985, `doi:10.1093/nar/13.9.3021`)
-/// and falling back cleanly to scalar [`Reference::get_base`] outside `prim_ref` or `< 8` bytes.
+/// (Warren, *Hacker's Delight*, 2nd ed. 2012, §6-1), preserving exact 16-symbol
+/// NC-IUB/IUPAC byte equality (`'N' == 'N'`, `'R' == 'R'`, `'R' != 'N'`;
+/// Cornish-Bowden, *Nucleic Acids Res.* 1985, `doi:10.1093/nar/13.9.3021`) and
+/// falling back cleanly to scalar [`Reference::get_base`] outside `prim_ref`.
 #[inline]
 fn reverse_swar_match_len(
     seq: &[u8],
@@ -925,45 +927,42 @@ fn reverse_swar_match_len(
     chr: &str,
     ref_right_pos: i32,
 ) -> usize {
-    if ref_right_pos < 0 || seq_right_idx >= seq.len() {
+    let Some(seq_head) = seq.get(..=seq_right_idx) else {
+        return 0;
+    };
+    if ref_right_pos < 0 || seq_head.is_empty() {
         return 0;
     }
     let mut matched = 0usize;
-    if let Some((prim_slice, prim_start)) = prim_ref {
-        let prim_start_i64 = i64::from(prim_start);
-        let ref_right_i64 = i64::from(ref_right_pos);
-        while let (Some(s_idx), Ok(matched_i64)) =
-            (seq_right_idx.checked_sub(matched), i64::try_from(matched))
+    if let (Some((prim_slice, prim_start)), Ok(ref_right_u32)) =
+        (prim_ref, u32::try_from(ref_right_pos))
+    {
+        if let Some(ref_head) = ref_right_u32
+            .checked_sub(prim_start)
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|r_off| prim_slice.get(..=r_off))
         {
-            let Some(s_start) = s_idx.checked_sub(7) else {
-                break;
-            };
-            let Some(seq_8) = seq.get(s_start..=s_idx) else {
-                break;
-            };
-            let r_pos_i64 = ref_right_i64 - matched_i64;
-            if r_pos_i64 - 7 < prim_start_i64 {
-                break;
+            let overlap_len = seq_head.len().min(ref_head.len());
+            if let (Some(seq_sub), Some(ref_sub)) = (
+                seq_head.get(seq_head.len() - overlap_len..),
+                ref_head.get(ref_head.len() - overlap_len..),
+            ) {
+                let (seq_rem, seq_words) = seq_sub.as_rchunks::<8>();
+                let (ref_rem, ref_words) = ref_sub.as_rchunks::<8>();
+                for (&s_arr, &r_arr) in seq_words.iter().rev().zip(ref_words.iter().rev()) {
+                    let diff = u64::from_le_bytes(s_arr) ^ u64::from_le_bytes(r_arr);
+                    if diff != 0 {
+                        return matched + (diff.leading_zeros() / 8) as usize;
+                    }
+                    matched += 8;
+                }
+                for (&sb, &rb) in seq_rem.iter().rev().zip(ref_rem.iter().rev()) {
+                    if sb != rb {
+                        return matched;
+                    }
+                    matched += 1;
+                }
             }
-            let Ok(r_off) = usize::try_from(r_pos_i64 - prim_start_i64) else {
-                break;
-            };
-            let Some(r_start) = r_off.checked_sub(7) else {
-                break;
-            };
-            let Some(ref_8) = prim_slice.get(r_start..=r_off) else {
-                break;
-            };
-            let (Ok(s_arr), Ok(r_arr)) = (<[u8; 8]>::try_from(seq_8), <[u8; 8]>::try_from(ref_8))
-            else {
-                break;
-            };
-            let diff = u64::from_le_bytes(s_arr) ^ u64::from_le_bytes(r_arr);
-            if diff == 0 {
-                matched += 8;
-                continue;
-            }
-            return matched + (diff.leading_zeros() / 8) as usize;
         }
     }
     while let Some(s_idx) = seq_right_idx.checked_sub(matched) {
@@ -986,7 +985,7 @@ fn reverse_swar_match_len(
 }
 
 /// Ports `VariationRealigner.findMM5` using 8-byte raw ASCII SWAR (`u64::from_le_bytes`,
-/// `(w_seq ^ w_ref).leading_zeros() / 8`; Lamport 1975 / Warren 2012 *Hacker's Delight* §6-1)
+/// `(w_seq ^ w_ref).leading_zeros() / 8`; Warren 2012 *Hacker's Delight* §6-1)
 /// over [`Reference::primary_region_slice`], preserving exact 16-symbol NC-IUB/IUPAC byte
 /// equality (Cornish-Bowden 1985, `doi:10.1093/nar/13.9.3021`).
 fn find_mm5_compact(
@@ -1009,10 +1008,9 @@ fn find_mm5_compact(
     let mut mm_len = 0usize;
     let mut sc5p = CompactScp::default();
 
+    let clean_len_i32 = i32::try_from(clean_seq2.len()).unwrap_or(i32::MAX);
     loop {
-        let seq_idx = (clean_seq2.len() as i32)
-            .saturating_sub(1)
-            .saturating_sub(n);
+        let seq_idx = clean_len_i32.saturating_sub(1).saturating_sub(n);
         let Some(&c_seq) = usize::try_from(seq_idx)
             .ok()
             .and_then(|idx| clean_seq2.get(idx))
@@ -1046,9 +1044,7 @@ fn find_mm5_compact(
     let mut misp = 0;
     let mut misnt: Option<u8> = None;
     if mm_len == 1 {
-        let seq_idx = (clean_seq2.len() as i32)
-            .saturating_sub(1)
-            .saturating_sub(n);
+        let seq_idx = clean_len_i32.saturating_sub(1).saturating_sub(n);
         if let (Ok(s_right), Some(r_right)) = (usize::try_from(seq_idx), position.checked_sub(n)) {
             let run =
                 reverse_swar_match_len(&clean_seq2, s_right, prim_ref, reference, chr, r_right);
@@ -1132,7 +1128,7 @@ pub fn find_mm5(
 }
 
 /// Ports `VariationRealigner.findMM3` using 8-byte raw ASCII SWAR (`u64::from_le_bytes`,
-/// `(w_seq ^ w_ref).trailing_zeros() / 8`; Lamport 1975 / Warren 2012 *Hacker's Delight* §6-1)
+/// `(w_seq ^ w_ref).trailing_zeros() / 8`; Warren 2012 *Hacker's Delight* §6-1)
 /// over [`Reference::primary_region_slice`], preserving exact 16-symbol NC-IUB/IUPAC byte
 /// equality (Cornish-Bowden 1985, `doi:10.1093/nar/13.9.3021`).
 fn find_mm3_compact(
@@ -3521,7 +3517,6 @@ fn realignlgdel_with_split_origin(
     let min_clip_pos = region_start_i32.saturating_sub(extension);
     let max_clip_pos = region_end_i32.saturating_add(extension);
     let internal_split_orig_start = split_parent_start.filter(|orig| region.start.0 > orig.0);
-    let is_split_tile = split_parent_start.is_some() || split_parent_end.is_some();
 
     // Work on 5' clipped reads
 
@@ -4092,7 +4087,6 @@ fn realignlgdel_with_split_origin(
                     log::warn!("ensure_reference_loaded failed: {:?}", e);
                 }
                 partial_pipeline_split_aware(
-                    is_split_tile,
                     (split_parent_start, split_parent_end),
                     piled_split_overhang_spans,
                     bams,
@@ -4879,7 +4873,10 @@ pub fn realignlgins(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ports VariationRealigner.realignlgins parameters plus split-tile parent bounds"
+)]
 fn realignlgins_with_split_origin(
     bams: Option<&[String]>,
     reference: &mut Reference,
@@ -4900,7 +4897,6 @@ fn realignlgins_with_split_origin(
     split_parent_end: Option<crate::types::Pos1>,
     piled_split_overhang_spans: &mut Vec<(i32, i32)>,
 ) {
-    let is_split_tile = split_parent_start.is_some() || split_parent_end.is_some();
     let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
     let (conseq_dir5, conseq_dir3) = if config.compat.adaptor_all_consensus_dirs {
@@ -5017,7 +5013,6 @@ fn realignlgins_with_split_origin(
 
             if let Some((tts, tte)) = out_of_region_win {
                 partial_pipeline_split_aware(
-                    is_split_tile,
                     (split_parent_start, split_parent_end),
                     piled_split_overhang_spans,
                     bams,
@@ -5394,7 +5389,6 @@ fn realignlgins_with_split_origin(
 
             if let Some((tts, tte)) = out_of_region_win {
                 partial_pipeline_split_aware(
-                    is_split_tile,
                     (split_parent_start, split_parent_end),
                     piled_split_overhang_spans,
                     bams,
@@ -5760,8 +5754,6 @@ pub fn realign_indels(
         var_data.max_read_length,
     );
 
-    let mut piled_split_overhang_spans: Vec<(i32, i32)> = Vec::new();
-
     // 3. realignlgdel
     realignlgdel_with_split_origin(
         bams,
@@ -5781,7 +5773,7 @@ pub fn realign_indels(
         &mut var_data.splice,
         var_data.split_parent_start,
         var_data.split_parent_end,
-        &mut piled_split_overhang_spans,
+        &mut var_data.piled_split_overhang_spans,
     );
 
     // 4. realignlgins30
@@ -5819,7 +5811,7 @@ pub fn realign_indels(
         &mut var_data.splice,
         var_data.split_parent_start,
         var_data.split_parent_end,
-        &mut piled_split_overhang_spans,
+        &mut var_data.piled_split_overhang_spans,
     );
 
     if config.verbose {
@@ -6485,6 +6477,20 @@ pub(crate) fn merge_sclip(dest: &mut Sclip, src: Sclip) {
     dest.sequence = None;
 }
 
+fn subtract_split_seam_subspans(
+    lo: i32,
+    hi: i32,
+    region_start_i32: i32,
+    region_end_i32: i32,
+    piled_split_overhang_spans: &[(i32, i32)],
+) -> Vec<(i32, i32)> {
+    let mut covered = piled_split_overhang_spans.to_vec();
+    if region_start_i32 <= region_end_i32 {
+        covered.push((region_start_i32, region_end_i32));
+    }
+    crate::subtract_i32_intervals(lo, hi, &covered)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ensure_split_overhang_bp_piled(
     bp: i32,
@@ -6533,11 +6539,13 @@ fn ensure_split_overhang_bp_piled(
     if q_lo > q_hi {
         return;
     }
-    let mut covered = piled_split_overhang_spans.clone();
-    if region_start_i32 <= region_end_i32 {
-        covered.push((region_start_i32, region_end_i32));
-    }
-    let sub_spans = crate::subtract_i32_intervals(q_lo, q_hi, &covered);
+    let sub_spans = subtract_split_seam_subspans(
+        q_lo,
+        q_hi,
+        region_start_i32,
+        region_end_i32,
+        piled_split_overhang_spans,
+    );
     for (sub_lo, sub_hi) in sub_spans {
         let tts = sub_lo.saturating_sub(1);
         let tte = sub_hi;
@@ -6546,7 +6554,7 @@ fn ensure_split_overhang_bp_piled(
         {
             log::warn!("ensure_reference_loaded failed: {:?}", e);
         }
-        if let Err(e) = partial_pipeline_inner(
+        match partial_pipeline_inner(
             bams,
             chr,
             tts,
@@ -6564,9 +6572,9 @@ fn ensure_split_overhang_bp_piled(
             splice,
             max_read_length,
         ) {
-            log::warn!("partial_pipeline_split_overhang failed: {:?}", e);
+            Ok(()) => piled_split_overhang_spans.push((sub_lo, sub_hi)),
+            Err(e) => log::warn!("partial_pipeline_split_overhang failed: {:?}", e),
         }
-        piled_split_overhang_spans.push((sub_lo, sub_hi));
     }
     if !piled_split_overhang_spans.is_empty() {
         *piled_split_overhang_spans =
@@ -6574,9 +6582,11 @@ fn ensure_split_overhang_bp_piled(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads live realignment maps and split-tile seam spans into partial_pipeline_inner"
+)]
 fn partial_pipeline_split_aware(
-    is_split_tile: bool,
     split_parent_bounds: (Option<Pos1>, Option<Pos1>),
     piled_split_overhang_spans: &mut Vec<(i32, i32)>,
     bams: Option<&[String]>,
@@ -6596,18 +6606,36 @@ fn partial_pipeline_split_aware(
 ) {
     let region_start_i32 = i32::try_from(region.start.0).unwrap_or(i32::MAX);
     let region_end_i32 = i32::try_from(region.end.0).unwrap_or(i32::MAX);
-    let hits_internal_split_seam = is_split_tile
-        && ((tts > region_end_i32
-            && split_parent_bounds.1.is_some_and(|orig_e| {
+    let seam_split = if tts > region_end_i32 {
+        split_parent_bounds
+            .1
+            .filter(|orig_e| region.end.0 < orig_e.0)
+            .and_then(|orig_e| {
                 let oe = i32::try_from(orig_e.0).unwrap_or(i32::MAX);
-                region_end_i32 < oe && tts <= oe
-            }))
-            || (tte < region_start_i32
-                && split_parent_bounds.0.is_some_and(|orig_s| {
-                    let os = i32::try_from(orig_s.0).unwrap_or(1);
-                    region_start_i32 > os && tte >= os
-                })));
-    if !hits_internal_split_seam {
+                (tts <= oe).then(|| {
+                    let seam_lo = tts.max(1);
+                    let seam_hi = tte.min(oe);
+                    let outer = (tte > oe).then_some((oe.saturating_add(1), tte));
+                    (seam_lo, seam_hi, outer, false)
+                })
+            })
+    } else if tte < region_start_i32 {
+        split_parent_bounds
+            .0
+            .filter(|orig_s| region.start.0 > orig_s.0)
+            .and_then(|orig_s| {
+                let os = i32::try_from(orig_s.0).unwrap_or(i32::MAX);
+                (tte >= os).then(|| {
+                    let seam_lo = tts.max(os).max(1);
+                    let seam_hi = tte;
+                    let outer = (tts < os && os > 1).then_some((tts, os.saturating_sub(1)));
+                    (seam_lo, seam_hi, outer, true)
+                })
+            })
+    } else {
+        None
+    };
+    let Some((seam_lo, seam_hi, outer_tail, outer_first)) = seam_split else {
         if let Err(e) = partial_pipeline(
             bams,
             chr,
@@ -6627,35 +6655,48 @@ fn partial_pipeline_split_aware(
             log::warn!("partial_pipeline failed: {:?}", e);
         }
         return;
-    }
-    let req_lo = tts.max(1);
-    let req_hi = tte.max(1);
-    if req_lo > req_hi {
+    };
+    if tte < 1 || seam_lo > seam_hi {
         return;
     }
-    let mut covered = piled_split_overhang_spans.clone();
-    if region_start_i32 <= region_end_i32 {
-        covered.push((region_start_i32, region_end_i32));
+    if outer_first {
+        if let Some((out_tts, out_tte)) = outer_tail {
+            if let Err(e) = partial_pipeline(
+                bams,
+                chr,
+                out_tts,
+                out_tte,
+                reference,
+                config,
+                region,
+                non_insertion_variants,
+                insertion_variants,
+                ref_coverage,
+                soft_clips_5_end,
+                soft_clips_3_end,
+                splice,
+                max_read_length,
+            ) {
+                log::warn!("partial_pipeline failed: {:?}", e);
+            }
+        }
     }
-    let sub_spans = crate::subtract_i32_intervals(req_lo, req_hi, &covered);
+    let sub_spans = subtract_split_seam_subspans(
+        seam_lo,
+        seam_hi,
+        region_start_i32,
+        region_end_i32,
+        piled_split_overhang_spans,
+    );
     for (sub_lo, sub_hi) in sub_spans {
-        let sub_tts = if sub_lo == req_lo {
-            tts
-        } else {
-            sub_lo.saturating_sub(1)
-        };
+        let sub_tts = sub_lo.saturating_sub(1);
         let sub_tte = sub_hi;
-        let bounds = if sub_lo == req_lo && sub_hi == req_hi {
-            None
-        } else {
-            Some((sub_lo, sub_hi))
-        };
-        if let Err(e) = partial_pipeline_inner(
+        match partial_pipeline_inner(
             bams,
             chr,
             sub_tts,
             sub_tte,
-            bounds,
+            Some((sub_lo, sub_hi)),
             split_parent_bounds,
             reference,
             config,
@@ -6668,13 +6709,35 @@ fn partial_pipeline_split_aware(
             splice,
             max_read_length,
         ) {
-            log::warn!("partial_pipeline_split_aware failed: {:?}", e);
+            Ok(()) => piled_split_overhang_spans.push((sub_lo, sub_hi)),
+            Err(e) => log::warn!("partial_pipeline_split_aware failed: {:?}", e),
         }
-        piled_split_overhang_spans.push((sub_lo, sub_hi));
     }
     if !piled_split_overhang_spans.is_empty() {
         *piled_split_overhang_spans =
             crate::merge_i32_intervals(std::mem::take(piled_split_overhang_spans));
+    }
+    if !outer_first {
+        if let Some((out_tts, out_tte)) = outer_tail {
+            if let Err(e) = partial_pipeline(
+                bams,
+                chr,
+                out_tts,
+                out_tte,
+                reference,
+                config,
+                region,
+                non_insertion_variants,
+                insertion_variants,
+                ref_coverage,
+                soft_clips_5_end,
+                soft_clips_3_end,
+                splice,
+                max_read_length,
+            ) {
+                log::warn!("partial_pipeline failed: {:?}", e);
+            }
+        }
     }
 }
 
@@ -16378,5 +16441,175 @@ mod tests {
         let got_iupac_ne = find_mm3(&iupac_ref, "chr17", 1, &q_r_vs_n, &mut BTreeMap::new());
         assert_eq!(got_iupac_ne.nm, exp_iupac_ne.nm);
         assert_eq!(got_iupac_ne.scp, exp_iupac_ne.scp);
+
+        // --- Part C: `partial_pipeline_split_aware` `Pos0`/`Pos1` boundary (`sub_lo == req_lo`,
+        //     `tts == tte`, `Err` non-poisoning), unconditional `Some((sub_lo, sub_hi))` bounds,
+        //     and `[orig_start, orig_end]` parent-BED clamping ---
+        let write_tp53_read_at = |name: &str, start1: usize, len: usize| -> String {
+            let mut cols: Vec<String> = mq0_line.split('\t').take(11).map(String::from).collect();
+            cols[2] = "chr17".to_string();
+            cols[3] = start1.to_string();
+            cols[4] = "60".to_string();
+            cols[5] = format!("{len}M");
+            cols[6] = "*".to_string();
+            cols[7] = "0".to_string();
+            cols[9] = String::from_utf8(ref_bytes[(start1 - 1)..(start1 - 1 + len)].to_vec())
+                .expect("ascii ref");
+            cols[10] = cols[10].chars().cycle().take(len).collect();
+            let sam_txt = format!(
+                "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr17\tLN:{ref_len}\n{}\n",
+                cols.join("\t")
+            );
+            let mut rdr = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+            let hdr = rdr.read_header().unwrap();
+            let path = dir.path().join(name);
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&path).unwrap());
+            bw.write_header(&hdr).unwrap();
+            for res in rdr.records() {
+                let rec = res.unwrap();
+                bw.write_alignment_record(&hdr, &rec).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&path).unwrap() else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(path.with_extension("bam.bai"), &bai).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+
+        // Read spanning 1-based `101..=200` (ending at exact `sub_lo = 200`):
+        let end200_bam = write_tp53_read_at("tp53_end_at_200.bam", 101, 100);
+        let tile_reg = crate::regions::Region {
+            chr: "chr17".to_string(),
+            start: Pos1(1),
+            end: Pos1(190),
+            gene: "TP53".to_string(),
+            amplicon: None,
+        };
+        let cfg_include_n = crate::config::Config {
+            include_n: true,
+            ..crate::config::Config::default()
+        };
+
+        // 1) Missing BAM (`Err`) must NOT poison `piled_split_overhang_spans`:
+        let mut spans_err = Vec::new();
+        let missing_bam = vec![dir
+            .path()
+            .join("does_not_exist.bam")
+            .to_string_lossy()
+            .into_owned()];
+        partial_pipeline_split_aware(
+            (Some(Pos1(1)), Some(Pos1(300))),
+            &mut spans_err,
+            Some(&missing_bam),
+            "chr17",
+            200,
+            220,
+            &mut ref_for_pp,
+            &cfg_include_n,
+            &tile_reg,
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut rustc_hash::FxHashMap::default(),
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut rustc_hash::FxHashSet::default(),
+            100,
+        );
+        assert!(
+            spans_err.is_empty(),
+            "failed partial_pipeline_inner must not poison piled_split_overhang_spans, got {spans_err:?}"
+        );
+
+        // 2) Single-point `tts == tte == 200` must query 1-based `[200, 200]` (`Pos0(199)..Pos0(200)`):
+        let mut spans_pt = Vec::new();
+        let mut cov_pt = rustc_hash::FxHashMap::default();
+        partial_pipeline_split_aware(
+            (Some(Pos1(1)), Some(Pos1(300))),
+            &mut spans_pt,
+            Some(std::slice::from_ref(&end200_bam)),
+            "chr17",
+            200,
+            200,
+            &mut ref_for_pp,
+            &cfg_include_n,
+            &tile_reg,
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut cov_pt,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut rustc_hash::FxHashSet::default(),
+            100,
+        );
+        assert_eq!(
+            cov_pt.get(&200).copied(),
+            Some(1),
+            "tts == tte == 200 must cover 1-based pos 200 on read 101..=200"
+        );
+        assert!(
+            !cov_pt.contains_key(&199) && !cov_pt.contains_key(&185),
+            "first-call Some((sub_lo, sub_hi)) bounds must block include_n ref_coverage leak outside [200, 200], got {cov_pt:?}"
+        );
+
+        // 3) Call 1 (`200..=220`) followed by overlapping Call 2 (`191..=210`) + straddling `orig_end = 225`:
+        let span240_bam = write_tp53_read_at("tp53_180_240.bam", 180, 61); // 1-based 180..=240
+        let both_tp53 = vec![end200_bam, span240_bam];
+        let mut spans_seq = Vec::new();
+        let mut cov_seq = rustc_hash::FxHashMap::default();
+        partial_pipeline_split_aware(
+            (Some(Pos1(1)), Some(Pos1(225))),
+            &mut spans_seq,
+            Some(&both_tp53),
+            "chr17",
+            200,
+            235,
+            &mut ref_for_pp,
+            &cfg_include_n,
+            &tile_reg,
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut cov_seq,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut rustc_hash::FxHashSet::default(),
+            100,
+        );
+        assert_eq!(
+            spans_seq,
+            vec![(200, 225)],
+            "piled_split_overhang_spans must clamp strictly to [orig_start, orig_end] (200..=225)"
+        );
+        partial_pipeline_split_aware(
+            (Some(Pos1(1)), Some(Pos1(225))),
+            &mut spans_seq,
+            Some(&both_tp53),
+            "chr17",
+            191,
+            210,
+            &mut ref_for_pp,
+            &cfg_include_n,
+            &tile_reg,
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut cov_seq,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut rustc_hash::FxHashSet::default(),
+            100,
+        );
+        assert_eq!(spans_seq, vec![(191, 225)]);
+        // At pos 200, BOTH `101..=200` and `180..=240` cover pos 200 -> exact 1x sum == 2!
+        assert_eq!(
+            cov_seq.get(&200).copied(),
+            Some(2),
+            "pos 200 must include read 101..=200 from Call 1 without skip or double-pile"
+        );
+        // At pos 195, BOTH reads cover 195 -> exact 1x sum == 2 (not 4 from first-call leak)!
+        assert_eq!(
+            cov_seq.get(&195).copied(),
+            Some(2),
+            "pos 195 must not be double-counted across Call 1 and Call 2"
+        );
     }
 }

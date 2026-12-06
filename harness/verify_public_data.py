@@ -3411,7 +3411,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 49-Switch Real-Data CompatProfile Ablation (only_1..49 & loo_1..49)
+# Suite 6: 50-Switch Real-Data CompatProfile Ablation (only_1..50 & loo_1..50)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -5455,22 +5455,26 @@ fn main() {
              "-f", "0.01", "--fisher", "--compat=off", "-th", probe_th, "--stats-json", st_seqc2_100k,
              "--output", "/dev/null", seqc2_bed],
             check=True,
+            timeout=300,
         )
         subprocess.run(
             [p.vdr_bin, "-G", p.grch38_ref, "-b", seqc2_pair, "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z",
              "-f", "0.01", "--fisher", "--compat=off", "--tile-size", "10000000", "-th", probe_th,
              "--stats-json", st_seqc2_10m, "--output", "/dev/null", seqc2_bed],
             check=True,
+            timeout=300,
         )
         subprocess.run(
             [p.vdr_bin, "-G", p.fa_b37, "-b", r1m_bam, "-R", "1:1-1000000", "-f", "0.01", "--compat=off",
              "-th", "1", "--stats-json", st_r1m_100k, "--output", "/dev/null"],
             check=True,
+            timeout=300,
         )
         subprocess.run(
             [p.vdr_bin, "-G", p.fa_b37, "-b", r1m_bam, "-R", "1:1-1000000", "-f", "0.01", "--compat=off",
              "--tile-size", "10000000", "-th", "1", "--stats-json", st_r1m_10m, "--output", "/dev/null"],
             check=True,
+            timeout=300,
         )
     with open(st_seqc2_100k, encoding="utf-8") as fh:
         js_s_100k = json.load(fh)
@@ -5480,11 +5484,15 @@ fn main() {
         js_r_100k = json.load(fh)
     with open(st_r1m_10m, encoding="utf-8") as fh:
         js_r_10m = json.load(fh)
+    r1m_rss_100k = js_r_100k.get("peak_rss_kb", 0)
+    r1m_rss_10m = js_r_10m.get("peak_rss_kb", 0)
     if (
         js_s_100k["tiles_count"] <= js_s_10m["tiles_count"]
         or js_r_100k["tiles_count"] != 10
         or js_r_10m["tiles_count"] != 1
-        or js_r_100k.get("peak_rss_kb", 0) >= js_r_10m.get("peak_rss_kb", 0)
+        or r1m_rss_100k <= 0
+        or r1m_rss_10m <= 0
+        or r1m_rss_100k >= r1m_rss_10m
     ):
         raise AssertionError(
             f"Switch 50 tiles_count/RSS check failed: seqc2={js_s_100k['tiles_count']} vs {js_s_10m['tiles_count']}, "

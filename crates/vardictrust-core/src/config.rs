@@ -1608,25 +1608,24 @@ impl Config {
     /// SVs straddling `100 kbp` tile seams retain both breakpoints inside the owning tile).
     #[inline]
     pub const fn tile_halo_bp(&self) -> u32 {
+        const _: () = assert!(crate::sv::MAX_EXPLICIT_SV_SEQ_BP >= 0);
         const MAX_SV_HALO_SPAN_BP: u32 = crate::sv::MAX_EXPLICIT_SV_SEQ_BP as u32;
-        let sv_halo = if self.compat.tile_span_100k {
-            let clamped = if self.sv_min_len < MAX_SV_HALO_SPAN_BP {
-                self.sv_min_len
-            } else {
-                MAX_SV_HALO_SPAN_BP
-            };
-            clamped.saturating_add(SHORT_READ_TILE_HALO_BP)
+        let base_halo = if self.is_long_read_preset() {
+            LONG_READ_TILE_HALO_BP
         } else {
-            0
-        };
-        if self.is_long_read_preset() {
-            if LONG_READ_TILE_HALO_BP > sv_halo {
-                LONG_READ_TILE_HALO_BP
-            } else {
-                sv_halo
-            }
-        } else if SHORT_READ_TILE_HALO_BP > sv_halo {
             SHORT_READ_TILE_HALO_BP
+        };
+        if !self.compat.tile_span_100k {
+            return base_halo;
+        }
+        let clamped = if self.sv_min_len < MAX_SV_HALO_SPAN_BP {
+            self.sv_min_len
+        } else {
+            MAX_SV_HALO_SPAN_BP
+        };
+        let sv_halo = clamped.saturating_add(SHORT_READ_TILE_HALO_BP);
+        if base_halo > sv_halo {
+            base_halo
         } else {
             sv_halo
         }
@@ -3411,7 +3410,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..49) and without_switch(0..49) + out-of-range None
+        // only_switch(0..50) and without_switch(0..50) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3429,13 +3428,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..49 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..50 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..49 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..50 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);

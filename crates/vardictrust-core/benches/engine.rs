@@ -1,6 +1,6 @@
 //! Engine hot-path benches (T147-lite + Issue N): pileup/parse_cigar, find_bp,
 //! find_35_match, javamap/get_or_put, javamap_stride_collisions, round_half_even,
-//! modify_cigar, and fisher.
+//! modify_cigar, fisher, bam_prefilter, and swar_overhang.
 //! Fixtures are built in-code — no committed external genomic data required.
 
 use std::hint::black_box;
@@ -356,9 +356,10 @@ fn bench_bam_prefilter(c: &mut Criterion) {
     let prefilter = BamPreFilter::from_config(&cfg);
     c.bench_function("bam_prefilter/128_raw_records", |b| {
         b.iter(|| {
+            let pf = black_box(prefilter);
             let mut kept = 0usize;
             for rec in black_box(&raw_records) {
-                if prefilter.matches(rec) {
+                if pf.matches(rec) {
                     kept += 1;
                 }
             }

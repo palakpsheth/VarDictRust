@@ -20421,8 +20421,10 @@ mod vcf_all_alleles_and_compat_off {
     ///   2) Dynamic `Config::tile_halo_bp()` (`max(500, min(sv_min_len, 32_768) + 500)`) guarantees
     ///      `100 kbp == 10 Mbp` bit-for-bit VCF and `.var` invariance with `0` seam drops on `< -L`
     ///      explicit-sequence deletions and tandem duplications straddling the `100_000 | 100_001`
-    ///      tile seam (`99_750..=100_600` `850 bp < -L 1000`, and `99_500..=103_000` `3,500 bp < -L 5000`),
-    ///      whose 3' breakpoints lie strictly past the legacy `500 bp` static short-read halo.
+    ///      tile seam (`99_750..=100_599` / `99_800..=100_649` `850 bp < -L 1000`, and
+    ///      `99_750..=104_699` `4,950 bp` / `99_800..=104_649` `4,850 bp < -L 5000`),
+    ///      whose 3' breakpoints lie strictly past the legacy `500 bp` static short-read halo,
+    ///      plus `>= -L` paired split-read + discordant SVs whose 3' mate windows lie past `halo_end`.
     #[test]
     fn task42_switch50_tile_span_100k_and_dynamic_sv_halo_zero_seam_drops() {
         use crate::vcf_all_alleles_and_compat_off::{
@@ -20485,8 +20487,8 @@ mod vcf_all_alleles_and_compat_off {
                 104_649usize,
             ),
         ] {
-            // Non-vacuity: 3' breakpoints (`100_600` and `103_000`) lie strictly beyond the static
-            // `500 bp` short-read halo (`100_500`) of Tile 0 `[1, 100_000]`.
+            // Non-vacuity: 3' breakpoints (`100_599`/`100_649` and `104_699`/`104_649`) lie strictly beyond
+            // the static `500 bp` short-read halo (`100_500`) of Tile 0 `[1, 100_000]`.
             assert!(del_start <= 100_000 && del_end > 100_500);
             assert!(dup_start <= 100_000 && dup_end > 100_500);
 
@@ -20682,6 +20684,148 @@ mod vcf_all_alleles_and_compat_off {
                     "non-vacuity: static 500bp halo must drop 4,950bp < -L 5000 DEL past 101,700, got:\n{vcf_static_500}"
                 );
             }
+        }
+
+        // 1b. Paired split-read + discordant `>= -L 1000` SVs straddling `100_000 | 100_001`
+        //     with 3' mate window (`102_450..=102_580`) strictly past `halo_end` (`101_500`) inside
+        //     `1:1-200000`: `realign::realign_indels` (`realignlgdel` on Event A `97_500..=102_449`)
+        //     MUST propagate `VariationData::piled_split_overhang_spans` into
+        //     `sv::find_all_sv_paths_with_sa` so Event B (`99_800..=102_499` `<DEL>` with discordant FR
+        //     pairs + 13-bp `< SEED_1` 3' clip) and Event C (`99_550..=102_480` discordant `<DUP>`)
+        //     match `10 Mbp` untiled byte-for-byte (`1x` mate depth, zero double-pile):
+        {
+            let ref_200k = &chr1_full.as_bytes()[..200_000];
+            let fa_200k =
+                write_multi_contig_fasta(dir.path(), "sw50_sv_handoff", &[("1", ref_200k)]);
+            let raw_phred_100: Vec<u8> = real_qual_100
+                .iter()
+                .map(|&q| q.saturating_sub(33).clamp(25, 40))
+                .collect();
+            let mut sv_recs: Vec<RecordBuf> = Vec::new();
+
+            // Wild-type spanning coverage across `97_450..=99_880` and `102_400..=102_580`:
+            for anchor in [97_460usize, 99_520, 99_760, 102_420, 102_470] {
+                for k in 0..6usize {
+                    let s1 = anchor + k * 5;
+                    let fl = if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    sv_recs.push(mk_contig_rec(
+                        &format!("wt_sv_{anchor}_{k}"),
+                        0,
+                        fl,
+                        s1,
+                        &[(100, Kind::Match)],
+                        ref_200k[s1 - 1..s1 - 1 + 100].to_vec(),
+                        raw_phred_100.clone(),
+                        None,
+                    ));
+                }
+            }
+
+            // Event A (`97_500..=102_449`, 4,950-bp `<DEL>`):
+            // 35-bp 3' soft-clips (`>= SEED_1 = 17`) + 4 discordant FR reads (`SPLITREAD=6;SPANPAIR=4`)
+            // handled in `realignlgdel`, triggering `partial_pipeline_split_aware` over `102_350..=102_550`:
+            let a_p = 97_500usize;
+            let a_bp = 102_450usize;
+            for k in 0..6usize {
+                let s5 = a_p - 65 + k;
+                let m5 = a_p - s5;
+                let sc3 = 100 - m5;
+                let mut seq_a = ref_200k[s5 - 1..a_p - 1].to_vec();
+                seq_a.extend_from_slice(&ref_200k[a_bp - 1..a_bp - 1 + sc3]);
+                let fl = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                sv_recs.push(mk_contig_rec(
+                    &format!("ev_a_del_{k}"),
+                    0,
+                    fl,
+                    s5,
+                    &[(m5, Kind::Match), (sc3, Kind::SoftClip)],
+                    seq_a,
+                    raw_phred_100.clone(),
+                    None,
+                ));
+            }
+            for k in 0..4usize {
+                let a_r1 = a_p - 115 + k * 2;
+                let a_r2 = a_bp + 5 + k * 2;
+                let a_tlen = (a_r2 + 100 - a_r1) as i32;
+                sv_recs.push(mk_contig_rec(
+                    &format!("ev_a_fdel_{k}"),
+                    0,
+                    Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::MATE_REVERSE_COMPLEMENTED,
+                    a_r1,
+                    &[(100, Kind::Match)],
+                    ref_200k[a_r1 - 1..a_r1 - 1 + 100].to_vec(),
+                    raw_phred_100.clone(),
+                    Some((0, a_r2, a_tlen)),
+                ));
+            }
+
+            // Event B (`99_550..=102_480` discordant `<DEL>`, 8 FR reads in `svfdel` whose 3' mate
+            // endpoint `102_470` lies inside `[102_350, 102_550]` already piled by Event A in
+            // `realign::realign_indels`, exercising `piled_split_overhang_spans` handoff into `sv.rs`):
+            for k in 0..8usize {
+                let disc_r1 = 99_550 + k * 2;
+                let disc_r2 = 102_470 + k * 2;
+                let disc_tlen = (disc_r2 + 100 - disc_r1) as i32;
+                sv_recs.push(mk_contig_rec(
+                    &format!("ev_b_fdel_{k}"),
+                    0,
+                    Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::MATE_REVERSE_COMPLEMENTED,
+                    disc_r1,
+                    &[(100, Kind::Match)],
+                    ref_200k[disc_r1 - 1..disc_r1 - 1 + 100].to_vec(),
+                    raw_phred_100.clone(),
+                    Some((0, disc_r2, disc_tlen)),
+                ));
+            }
+
+            sv_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let bam_handoff = dir.path().join("sw50_sv_handoff.bam");
+            write_multi_contig_bam(&bam_handoff, &[("1", ref_200k.len())], sv_recs)
+                .expect("write sv handoff bam");
+
+            let handoff_100k_cfg = Config {
+                reference: fa_200k.to_string_lossy().into_owned(),
+                bam: bam_handoff.to_string_lossy().into_owned(),
+                sample: "SW50_HANDOFF".to_string(),
+                sample_explicit: true,
+                region: Some("1:1-200000".to_string()),
+                sv_min_len: 1_000,
+                min_reads: 2,
+                freq: 0.01,
+                af_threshold: 0.01,
+                threads: 2,
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let mut handoff_10m_cfg = handoff_100k_cfg.clone();
+            handoff_10m_cfg.tile_size = Some(10_000_000);
+
+            let vcf_handoff_100k = run_core_vcf(&handoff_100k_cfg).expect("100k sv handoff VCF");
+            let vcf_handoff_10m = run_core_vcf(&handoff_10m_cfg).expect("10m sv handoff VCF");
+            assert_eq!(
+                vcf_handoff_100k, vcf_handoff_10m,
+                "paired split+discordant > halo SVs across 100 kbp seam must match 10 Mbp untiled VCF (1x mate pileup)"
+            );
+            assert!(
+                vcf_handoff_100k.contains("SPLITREAD=6;SPANPAIR=4")
+                    && vcf_handoff_100k.contains("SPLITREAD=0;SPANPAIR=8"),
+                "expected Event A <DEL> (SPLITREAD=6;SPANPAIR=4) and Event B <DEL> (SPLITREAD=0;SPANPAIR=8) across 100 kbp seam, got:\n{vcf_handoff_100k}"
+            );
+            let var_handoff_100k = run_core_var(&handoff_100k_cfg).expect("100k sv handoff .var");
+            let var_handoff_10m = run_core_var(&handoff_10m_cfg).expect("10m sv handoff .var");
+            assert_eq!(
+                var_handoff_100k, var_handoff_10m,
+                "paired split+discordant > halo SVs across 100 kbp seam must match 10 Mbp untiled .var (1x mate pileup)"
+            );
         }
 
         // 2. Git-tracked multi-hundred-kbp real BAMs (`NA24631_sorted.chr1.1000k.bam` `499.7 kbp` &

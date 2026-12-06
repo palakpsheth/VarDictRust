@@ -1317,7 +1317,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 95-flag / 7-group, 49-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 96-flag / 7-group, 50-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins

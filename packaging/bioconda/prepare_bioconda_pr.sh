@@ -3,7 +3,7 @@
 # packaging/bioconda/prepare_bioconda_pr.sh
 # Automates preparing a pull request to github.com/bioconda/bioconda-recipes.
 # Computes the release tarball SHA256 checksum and updates meta.yaml
-# (including the v1.1.0+ pure-MIT license & v1.2.0 42-switch / v1.2.1+ 49-switch/preset/orientation-bias metadata update).
+# (including the v1.1.0+ pure-MIT license & v1.2.0 42-switch / v1.2.1+ 50-switch/preset/orientation-bias metadata update).
 # Fails loudly per Rule 0/0b if the tag does not exist on GitHub.
 # =============================================================================
 set -euo pipefail

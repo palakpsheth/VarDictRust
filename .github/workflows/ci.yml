@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Harden GitHub Actions Runner
+        if: runner.os == 'Linux' && runner.arch == 'X64'
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
@@ -240,7 +241,8 @@ jobs:
           fa_hg1k = "VarDictJava/testdata/fastas/hg1k.fa"
           fa_hg19 = "VarDictJava/testdata/fastas/hg19.fa"
 
-          hs_src = open("crates/vardictrust-core/src/hotspot_builtin.rs", encoding="utf-8").read()
+          with open("crates/vardictrust-core/src/hotspot_builtin.rs", encoding="utf-8") as hs_fh:
+              hs_src = hs_fh.read()
           lens = {
               int(c): int(l.replace("_", ""))
               for c, l in re.findall(r"\((\d+),\s*([0-9_]+)\)", hs_src.split("GRCH37_CONTIG_LENGTHS")[1].split("];")[0])
@@ -261,7 +263,7 @@ jobs:
                   if len(parts) == 4 and parts[0] == "chr7":
                       chr7_patches.append((int(parts[1]), parts[3].encode()))
 
-          sparse_fa = "/tmp/vdr_cross_arch_grch37_sparse.fa"
+          sparse_fa = os.path.join(os.environ["RUNNER_TEMP"], "vdr_cross_arch_grch37_sparse.fa")
           with open(sparse_fa, "wb") as fa_fh, open(sparse_fa + ".fai", "w", encoding="utf-8") as fai_fh:
               off = 0
               for cid in range(1, 14):
@@ -335,6 +337,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Harden GitHub Actions Runner
+        if: runner.os == 'Linux' && runner.arch == 'X64'
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit

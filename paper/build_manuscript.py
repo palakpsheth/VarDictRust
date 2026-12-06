@@ -204,12 +204,31 @@ def _load_repo_release_and_engine_macros(repo_root: Path) -> dict[str, str]:
 
     div_txt = (repo_root / "DIVERGENCES.md").read_text(encoding="utf-8")
     rel_block_m = re.search(
-        r"Verified Parity Baseline \(release/v[^)]+\):([\s\S]+?)(?:\n\n|\n```)",
+        r"Verified Parity Baseline \(release/v(\d+\.\d+\.\d+)[^)]*\):([\s\S]+?)(?:\n\n|\n```)",
         div_txt,
     )
     if not rel_block_m:
         raise ValueError("Could not locate Verified Parity Baseline block in DIVERGENCES.md")
-    rel_block = rel_block_m.group(1)
+    certified_rel_ver = rel_block_m.group(1)
+    rel_block = rel_block_m.group(2)
+    out["certified_release_version"] = certified_rel_ver
+    rel_dossier_path = repo_root / "docs" / "release" / f"v{certified_rel_ver}-pr.md"
+    if not rel_dossier_path.is_file():
+        raise FileNotFoundError(
+            f"Missing certified release dossier {rel_dossier_path} for release/v{certified_rel_ver}"
+        )
+    rel_dossier_txt = rel_dossier_path.read_text(encoding="utf-8")
+    rel_sw_m = re.search(
+        r"`(\d+)`-Switch `CompatProfile`|\(`(\d+)` total switches under `--compat=off`\)",
+        rel_dossier_txt,
+    )
+    if not rel_sw_m:
+        raise ValueError(
+            f"Could not extract certified CompatProfile switch count from {rel_dossier_path}"
+        )
+    certified_sw_count = rel_sw_m.group(1) or rel_sw_m.group(2)
+    out["certified_compat_switches"] = certified_sw_count
+    out["v120_certified_compat_switches"] = certified_sw_count
     rel_core_m = re.search(r"Core Library Tests:\s*(\d+)\s+PASS", rel_block)
     rel_ws_m = re.search(r"Total Workspace:\s*(\d+)\s+PASS", rel_block)
     if not rel_core_m or not rel_ws_m:
@@ -258,7 +277,6 @@ def _load_repo_release_and_engine_macros(repo_root: Path) -> dict[str, str]:
             f"COMPAT_UNTILED_SPAN_MAX ({compat_span_bp}) is not a positive multiple of 1000 bp"
         )
     out["compat_untiled_kbp"] = str(compat_span_bp // 1000)
-    out["v120_certified_compat_switches"] = "42"
     out["cram_container_cap_mib"] = _extract_mib_const(
         bam_rs, "MAX_CACHED_CRAM_CONTAINER_BYTES", "crates/vardictrust-core/src/bam.rs"
     )

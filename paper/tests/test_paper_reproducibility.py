@@ -579,7 +579,16 @@ class TestPaperReproducibility(unittest.TestCase):
 
         # render_pdf.py must not split 0/1 or 34/41 with &#8203; and must protect short code hyphens
         sys.path.insert(0, str(ROOT / "paper"))
+        import build_manuscript as bm  # type: ignore[import-not-found]
         import render_pdf as rp  # type: ignore[import-not-found]
+
+        repo_macros = bm._load_repo_release_and_engine_macros(ROOT)
+        self.assertEqual(repo_macros["certified_release_version"], "1.2.0")
+        self.assertEqual(repo_macros["certified_compat_switches"], "42")
+        self.assertNotIn(
+            'out["v120_certified_compat_switches"] = "42"',
+            BUILD_SCRIPT.read_text(encoding="utf-8"),
+        )
 
         rendered = rp._postprocess_body_html(
             "<td>0/1 and 1/0 and N/N and 34/41 and path_one/path_two</td><p><code>--compat=off</code></p>"
