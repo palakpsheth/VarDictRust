@@ -769,4 +769,331 @@ bash harness/gcp_paper_runner.sh --plan-check
   year      = {2015},
   doi       = {10.1101/023754}
 }
+
+@article{tan2015unified,
+  author    = {Tan, Adrian and Abecasis, Gon{\c{c}}alo R. and Kang, Hyun Min},
+  title     = {{Unified representation of genetic variants}},
+  journal   = {Bioinformatics},
+  volume    = {31},
+  number    = {13},
+  pages     = {2202--2204},
+  year      = {2015},
+  doi       = {10.1093/bioinformatics/btv112}
+}
+
+@article{welford1962variance,
+  author    = {Welford, B. P.},
+  title     = {{Note on a method for calculating corrected sums of squares and products}},
+  journal   = {Technometrics},
+  volume    = {4},
+  number    = {3},
+  pages     = {419--420},
+  year      = {1962},
+  doi       = {10.1080/00401706.1962.10490022}
+}
+
+@article{chan1983variance,
+  author    = {Chan, Tony F. and Golub, Gene H. and LeVeque, Randall J.},
+  title     = {{Algorithms for computing the sample variance: analysis and recommendations}},
+  journal   = {The American Statistician},
+  volume    = {37},
+  number    = {3},
+  pages     = {242--247},
+  year      = {1983},
+  doi       = {10.1080/00031305.1983.10483115}
+}
+
+@techreport{loader2000binomial,
+  author      = {Loader, Catherine},
+  title       = {{Fast and Accurate Computation of Binomial Probabilities}},
+  institution = {Bell Laboratories},
+  year        = {2000}
+}
+
+@article{costello2013oxog,
+  author    = {Costello, Maura and Pugh, Trevor J. and Fennell, Timothy J. and Stewart, Chip and Lichtenstein, Lee and Meldrim, James C. and others},
+  title     = {{Discovery and characterization of artifactual mutations in deep coverage targeted capture sequencing data due to oxidative DNA damage during sample preparation}},
+  journal   = {Nucleic Acids Research},
+  volume    = {41},
+  number    = {6},
+  pages     = {e67},
+  year      = {2013},
+  doi       = {10.1093/nar/gks1443}
+}
+
+@article{chen2017dnadamage,
+  author    = {Chen, Lixin and Liu, Pingfang and Evans, Thomas C. and Ettwiller, Laurence M.},
+  title     = {{DNA damage is a pervasive cause of sequencing errors, directly confounding variant identification}},
+  journal   = {Science},
+  volume    = {355},
+  number    = {6326},
+  pages     = {752--756},
+  year      = {2017},
+  doi       = {10.1126/science.aai8690}
+}
+
+@article{benjamin2019mutect2,
+  author    = {Benjamin, David and Sato, Takuto and Cibulskis, Kristian and Getz, Gad and Stewart, Chip and Lichtenstein, Lee},
+  title     = {{Calling somatic SNVs and indels with Mutect2}},
+  journal   = {bioRxiv},
+  year      = {2019},
+  doi       = {10.1101/861054}
+}
+
+@article{alexandrov2020signatures,
+  author    = {Alexandrov, Ludmil B. and Kim, Jaegil and Haradhvala, Nicholas J. and Huang, Mi Ni and Tian Ng, Alvin Wei and Wu, Yang and others},
+  title     = {{The repertoire of mutational signatures in human cancer}},
+  journal   = {Nature},
+  volume    = {578},
+  number    = {7793},
+  pages     = {94--101},
+  year      = {2020},
+  doi       = {10.1038/s41586-020-1943-3}
+}
+
+@article{xiao2021seqc2ffpe,
+  author    = {Xiao, Wenming and Ren, Luyao and Chen, Zhong and Fang, Li Tai and Zhao, Yongmei and Lack, Justin and others},
+  title     = {{Toward best practice in cancer mutation detection with whole-genome and whole-exome sequencing}},
+  journal   = {Nature Biotechnology},
+  volume    = {39},
+  number    = {9},
+  pages     = {1141--1150},
+  year      = {2021},
+  doi       = {10.1038/s41587-021-00994-5}
+}
+
+@article{zhang2022ffpe,
+  author    = {Zhang, Yifan and Blomquist, Thomas M. and Kusko, Rebecca and Stetson, Daniel and Zhang, Zhihong and Yin, Lihui and others},
+  title     = {{Deep oncopanel sequencing reveals within block position-dependent quality degradation in FFPE processed samples}},
+  journal   = {Genome Biology},
+  volume    = {23},
+  pages     = {141},
+  year      = {2022},
+  doi       = {10.1186/s13059-022-02709-8}
+}
+
+@article{prentice1986betabinomial,
+  author    = {Prentice, Ross L.},
+  title     = {{Binary regression using an extended beta-binomial distribution, with discussion of correlation induced by covariate measurement errors}},
+  journal   = {Journal of the American Statistical Association},
+  volume    = {81},
+  number    = {394},
+  pages     = {321--327},
+  year      = {1986},
+  doi       = {10.1080/01621459.1986.10478275}
+}
+
+@article{wenger2019hifi,
+  author    = {Wenger, Aaron M. and Peluso, Paul and Rowell, William J. and Chang, Pi-Chuan and Hall, Richard J. and Concepcion, Gregory T. and others},
+  title     = {{Accurate circular consensus long-read sequencing improves variant detection and assembly of a human genome}},
+  journal   = {Nature Biotechnology},
+  volume    = {37},
+  number    = {10},
+  pages     = {1155--1162},
+  year      = {2019},
+  doi       = {10.1038/s41587-019-0217-9}
+}
+
+@article{sereika2022ontr104,
+  author    = {Sereika, Mantas and Kirkegaard, Rasmus Hansen and Karst, S{\o}ren Michael and Michaelsen, Thomas Yssing and S{\o}rensen, Emil Aarre and Wollenberg, Rasmus Dam and Albertsen, Mads},
+  title     = {{Oxford Nanopore R10.4 long-read sequencing enables the generation of near-finished bacterial genomes from pure cultures and metagenomes without short-read or reference polishing}},
+  journal   = {Nature Methods},
+  volume    = {19},
+  number    = {7},
+  pages     = {823--826},
+  year      = {2022},
+  doi       = {10.1038/s41592-022-01539-7}
+}
+
+@article{li2018minimap2,
+  author    = {Li, Heng},
+  title     = {{Minimap2: pairwise alignment for nucleotide sequences}},
+  journal   = {Bioinformatics},
+  volume    = {34},
+  number    = {18},
+  pages     = {3094--3100},
+  year      = {2018},
+  doi       = {10.1093/bioinformatics/bty191}
+}
+
+@article{martin2016whatshap,
+  author    = {Martin, Marcel and Patterson, Murray and Garg, Shilpa and Fischer, Sarah O. and Pisanti, Nadia and Klau, Gunnar W. and others},
+  title     = {{WhatsHap: fast and accurate read-based phasing}},
+  journal   = {bioRxiv},
+  year      = {2016},
+  doi       = {10.1101/085050}
+}
+
+@article{holt2024hiphase,
+  author    = {Holt, James M. and Saunders, Christopher T. and Rowell, William J. and Kronenberg, Zev and Wenger, Aaron M. and Eberle, Michael A.},
+  title     = {{HiPhase: jointly phasing small, structural, and tandem repeat variants from HiFi sequencing}},
+  journal   = {Bioinformatics},
+  volume    = {40},
+  number    = {2},
+  pages     = {btae042},
+  year      = {2024},
+  doi       = {10.1093/bioinformatics/btae042}
+}
+
+@article{danecek2021bcftools,
+  author    = {Danecek, Petr and Bonfield, James K. and Liddle, Jennifer and Marshall, John and Ohan, Valeriu and Pollard, Martin O. and others},
+  title     = {{Twelve years of SAMtools and BCFtools}},
+  journal   = {GigaScience},
+  volume    = {10},
+  number    = {2},
+  pages     = {giab008},
+  year      = {2021},
+  doi       = {10.1093/gigascience/giab008}
+}
+
+@article{english2022truvari,
+  author    = {English, Adam C. and Menon, Vipin K. and Gibbs, Richard A. and Metcalf, Ginger A. and Sedlazeck, Fritz J.},
+  title     = {{Truvari: refined structural variant comparison preserves allelic diversity}},
+  journal   = {Genome Biology},
+  volume    = {23},
+  pages     = {271},
+  year      = {2022},
+  doi       = {10.1186/s13059-022-02840-6}
+}
+
+@article{schmitt2012duplex,
+  author    = {Schmitt, Michael W. and Kennedy, Scott R. and Salk, Jesse J. and Fox, Edward J. and Hiatt, Joseph B. and Loeb, Lawrence A.},
+  title     = {{Detection of ultra-rare mutations by next-generation sequencing}},
+  journal   = {Proceedings of the National Academy of Sciences},
+  volume    = {109},
+  number    = {36},
+  pages     = {14508--14513},
+  year      = {2012},
+  doi       = {10.1073/pnas.1208715109}
+}
+
+@article{nachmanson2018crisprds,
+  author    = {Nachmanson, Daniela and Lian, Shigeki and Schmidt, Elizabeth K. and Hipp,MJ and Baker, Kathryn T. and Zhang, Y and others},
+  title     = {{Targeted genome fragmentation with CRISPR/Cas9 enables fast and efficient enrichment of small genomic regions and ultra-accurate sequencing with low DNA input (CRISPR-DS)}},
+  journal   = {Genome Research},
+  volume    = {28},
+  number    = {10},
+  pages     = {1589--1599},
+  year      = {2018},
+  doi       = {10.1101/gr.235291.118}
+}
+
+@article{smith2017umitools,
+  author    = {Smith, Tom and Heger, Andreas and Sudbery, Ian},
+  title     = {{UMI-tools: modeling sequencing errors in Unique Molecular Identifiers to improve quantification accuracy}},
+  journal   = {Genome Research},
+  volume    = {27},
+  number    = {3},
+  pages     = {491--499},
+  year      = {2017},
+  doi       = {10.1101/gr.209601.116}
+}
+
+@article{behera2024dragen,
+  author    = {Behera, Shubham and Catreux, Sebastien and Rossi, Michael and Truong, Sang and Huang, Zhuoyi and Ruehle, Michael and others},
+  title     = {{Comprehensive genome analysis and variant detection at scale using DRAGEN}},
+  journal   = {Nature Biotechnology},
+  volume    = {43},
+  pages     = {1177--1191},
+  year      = {2024},
+  doi       = {10.1038/s41587-024-02382-1}
+}
+
+@article{gong2022qiaseq,
+  author    = {Gong, Binsheng and Kusko, Rebecca and Jones, Wendell and Tong, Weida and Xu, Joshua},
+  title     = {{Ultra-deep multi-oncopanel sequencing of benchmarking samples with a wide range of variant allele frequencies}},
+  journal   = {Scientific Data},
+  volume    = {9},
+  number    = {1},
+  pages     = {288},
+  year      = {2022},
+  doi       = {10.1038/s41597-022-01359-6}
+}
+
+@article{chang2016hotspots,
+  author    = {Chang, Matthew T. and Asthana, Saurabh and Gao, Sizhi Paul and Lee, Byron H. and Chapman, Jonathan S. and Kandoth, Cyriac and others},
+  title     = {{Identifying recurrent mutations in cancer reveals widespread lineage diversity and mutational specificity}},
+  journal   = {Nature Biotechnology},
+  volume    = {34},
+  number    = {2},
+  pages     = {155--163},
+  year      = {2016},
+  doi       = {10.1038/nbt.3391}
+}
+
+@article{chang2018hotspots,
+  author    = {Chang, Matthew T. and Bhattarai, Tripti S. and Schram, Alison M. and Bielski, Craig M. and Donoghue, Mark T. A. and Jonsson, Philip and others},
+  title     = {{Accelerating discovery of functional mutant alleles in cancer}},
+  journal   = {Cancer Discovery},
+  volume    = {8},
+  number    = {2},
+  pages     = {174--183},
+  year      = {2018},
+  doi       = {10.1158/2159-8290.CD-17-0321}
+}
+
+@article{gao2017hotspots3d,
+  author    = {Gao, Jianjiong and Chang, Matthew T. and Johnsen, Hans C. and Gao, Sizhi Paul and Sylvester, Brooke E. and Sumer, Selcuk Onur and others},
+  title     = {{3D clusters of somatic mutations in cancer reveal numerous rare mutations as functional targets}},
+  journal   = {Genome Medicine},
+  volume    = {9},
+  pages     = {4},
+  year      = {2017},
+  doi       = {10.1186/s13073-016-0393-x}
+}
+
+@article{griffith2017civic,
+  author    = {Griffith, Malachi and Spies, Nicholas C. and Krysiak, Kilannin and McMichael, Joshua F. and Coffman, Adam C. and Danos, Arpad M. and others},
+  title     = {{CIViC is a community knowledgebase for expert crowdsourcing the clinical interpretation of variants in cancer}},
+  journal   = {Nature Genetics},
+  volume    = {49},
+  number    = {2},
+  pages     = {170--174},
+  year      = {2017},
+  doi       = {10.1038/ng.3774}
+}
+
+@article{landrum2020clinvar,
+  author    = {Landrum, Melissa J. and Chitipiralla, Shanmuga and Brown, Garth R. and Chen, Chao and Gu, Baoshan and Hart, Jennifer and others},
+  title     = {{ClinVar: improvements to accessing data}},
+  journal   = {Nucleic Acids Research},
+  volume    = {48},
+  number    = {D1},
+  pages     = {D835--D844},
+  year      = {2020},
+  doi       = {10.1093/nar/gkz972}
+}
+
+@article{ainscough2016docm,
+  author    = {Ainscough, Benjamin J. and Griffith, Malachi and Coffman, Adam C. and Wagner, Alex H. and Kunisaki, Jason and Choudhary, Mayank N. K. and others},
+  title     = {{DoCM: a database of curated mutations in cancer}},
+  journal   = {Nature Methods},
+  volume    = {13},
+  number    = {10},
+  pages     = {806--807},
+  year      = {2016},
+  doi       = {10.1038/nmeth.4000}
+}
+
+@article{jaiswal2014chip,
+  author    = {Jaiswal, Siddhartha and Fontanillas, Pierre and Flannick, Jason and Manning, Alisa and Grauman, Peter V. and Mar, Brenton G. and others},
+  title     = {{Age-related clonal hematopoiesis associated with adverse outcomes}},
+  journal   = {New England Journal of Medicine},
+  volume    = {371},
+  number    = {26},
+  pages     = {2488--2498},
+  year      = {2014},
+  doi       = {10.1056/NEJMoa1408617}
+}
+
+@article{bick2020chip,
+  author    = {Bick, Alexander G. and Weinstock, Joshua S. and Nandakumar, Satish K. and Fulco, Charles P. and Bao, Erik L. and Zekavat, Seyedeh M. and others},
+  title     = {{Inherited causes of clonal haematopoiesis in 97,691 whole genomes}},
+  journal   = {Nature},
+  volume    = {586},
+  number    = {7831},
+  pages     = {763--768},
+  year      = {2020},
+  doi       = {10.1038/s41586-020-2819-2}
+}
 ```

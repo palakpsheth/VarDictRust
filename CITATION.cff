@@ -7,12 +7,13 @@ abstract: >-
   into a single statically-compiled binary with bounded whole-genome memory and
   native multithreaded BGZF, Tabix (.tbi), and CSI (.csi) indexing. It delivers
   byte-identical output to VarDictJava v1.8.3 by default (--compat=vardictjava /
-  --parity), while adding opt-in --compat=off (42 CompatProfile switches
-  including fgumi/fgbio consensus-BAM/CRAM interop), --preset
-  <wgs|wes|amplicon|ctdna|hifi|ont> clinical and long-read workflow presets,
-  --orientation-bias F1R2/F2R1 FFPE/8-oxoG filtering,
-  --amplicon-single-primer (-sp), and --vcf-all-alleles multi-allelic VCF
-  emission.
+  --parity), while adding opt-in --compat=v1.1|v1.2|off (49 CompatProfile switches
+  including fgumi/fgbio, DRAGEN, and UMI-tools consensus-BAM/CRAM interop),
+  --preset <wgs|wes|amplicon|ctdna|hifi|ont> clinical and long-read workflow
+  presets, --hotspot Policy B somatic hotspot rescue, --orientation-bias NetAsym
+  MAP EM and F1R2/F2R1 FFPE/8-oxoG filtering, --noise-model polymer-stutter
+  filtering, --methylation cis-CpG annotation, --amplicon-single-primer (-sp),
+  and --vcf-all-alleles multi-allelic VCF emission.
 version: 1.2.0
 date-released: "2026-11-29"
 license: MIT
@@ -105,4 +106,481 @@ references:
     pages: "1347-1355"
     year: 2020
     doi: "10.1038/s41587-020-0538-8"
+  - type: article
+    authors:
+      - family-names: "Tan"
+        given-names: "Adrian"
+      - family-names: "Abecasis"
+        given-names: "Gonçalo R."
+      - family-names: "Kang"
+        given-names: "Hyun Min"
+    title: "Unified representation of genetic variants"
+    journal: "Bioinformatics"
+    volume: 31
+    issue: 13
+    pages: "2202-2204"
+    year: 2015
+    doi: "10.1093/bioinformatics/btv112"
+  - type: article
+    authors:
+      - family-names: "Welford"
+        given-names: "B. P."
+    title: "Note on a method for calculating corrected sums of squares and products"
+    journal: "Technometrics"
+    volume: 4
+    issue: 3
+    pages: "419-420"
+    year: 1962
+    doi: "10.1080/00401706.1962.10490022"
+  - type: article
+    authors:
+      - family-names: "Chan"
+        given-names: "Tony F."
+      - family-names: "Golub"
+        given-names: "Gene H."
+      - family-names: "LeVeque"
+        given-names: "Randall J."
+    title: "Algorithms for computing the sample variance: analysis and recommendations"
+    journal: "The American Statistician"
+    volume: 37
+    issue: 3
+    pages: "242-247"
+    year: 1983
+    doi: "10.1080/00031305.1983.10483115"
+  - type: report
+    authors:
+      - family-names: "Loader"
+        given-names: "Catherine"
+    title: "Fast and Accurate Computation of Binomial Probabilities"
+    institution: "Bell Laboratories"
+    year: 2000
+  - type: article
+    authors:
+      - family-names: "Costello"
+        given-names: "Maura"
+      - family-names: "Pugh"
+        given-names: "Trevor J."
+      - family-names: "Fennell"
+        given-names: "Timothy J."
+      - family-names: "Stewart"
+        given-names: "Chip"
+      - family-names: "Lichtenstein"
+        given-names: "Lee"
+      - family-names: "Getz"
+        given-names: "Gad"
+    title: "Discovery and characterization of artifactual mutations in deep coverage targeted capture sequencing data due to oxidative DNA damage during sample preparation"
+    journal: "Nucleic Acids Research"
+    volume: 41
+    issue: 6
+    pages: "e67"
+    year: 2013
+    doi: "10.1093/nar/gks1443"
+  - type: article
+    authors:
+      - family-names: "Chen"
+        given-names: "Lixin"
+      - family-names: "Liu"
+        given-names: "pingfang"
+      - family-names: "Evans"
+        given-names: "Thomas C."
+      - family-names: "Ettwiller"
+        given-names: "Laurence M."
+    title: "DNA damage is a pervasive cause of sequencing errors, directly confounding variant identification"
+    journal: "Science"
+    volume: 355
+    issue: 6326
+    pages: "752-756"
+    year: 2017
+    doi: "10.1126/science.aai8690"
+  - type: article
+    authors:
+      - family-names: "Benjamin"
+        given-names: "David"
+      - family-names: "Sato"
+        given-names: "Takuto"
+      - family-names: "Cibulskis"
+        given-names: "Kristian"
+      - family-names: "Getz"
+        given-names: "Gad"
+      - family-names: "Stewart"
+        given-names: "Chip"
+      - family-names: "Lichtenstein"
+        given-names: "Lee"
+    title: "Calling somatic SNVs and indels with Mutect2"
+    journal: "bioRxiv"
+    year: 2019
+    doi: "10.1101/861054"
+  - type: article
+    authors:
+      - family-names: "Alexandrov"
+        given-names: "Ludmil B."
+      - family-names: "Kim"
+        given-names: "Jaegil"
+      - family-names: "Haradhvala"
+        given-names: "Nicholas J."
+      - family-names: "Stratton"
+        given-names: "Michael R."
+    title: "The repertoire of mutational signatures in human cancer"
+    journal: "Nature"
+    volume: 578
+    issue: 7793
+    pages: "94-101"
+    year: 2020
+    doi: "10.1038/s41586-020-1943-3"
+  - type: article
+    authors:
+      - family-names: "Xiao"
+        given-names: "Wenming"
+      - family-names: "Ren"
+        given-names: "Luyao"
+      - family-names: "Chen"
+        given-names: "Zhong"
+      - family-names: "Fang"
+        given-names: "Li Tai"
+      - family-names: "Zhao"
+        given-names: "Yongmei"
+      - family-names: "Shi"
+        given-names: "Leming"
+    title: "Toward best practice in cancer mutation detection with whole-genome and whole-exome sequencing"
+    journal: "Nature Biotechnology"
+    volume: 39
+    issue: 9
+    pages: "1141-1150"
+    year: 2021
+    doi: "10.1038/s41587-021-00994-5"
+  - type: article
+    authors:
+      - family-names: "Zhang"
+        given-names: "Yifan"
+      - family-names: "Blomquist"
+        given-names: "Thomas M."
+      - family-names: "Kusko"
+        given-names: "Rebecca"
+      - family-names: "Xu"
+        given-names: "Joshua"
+    title: "Deep oncopanel sequencing reveals within block position-dependent quality degradation in FFPE processed samples"
+    journal: "Genome Biology"
+    volume: 23
+    pages: "141"
+    year: 2022
+    doi: "10.1186/s13059-022-02709-8"
+  - type: article
+    authors:
+      - family-names: "Prentice"
+        given-names: "Ross L."
+    title: "Binary regression using an extended beta-binomial distribution, with discussion of correlation induced by covariate measurement errors"
+    journal: "Journal of the American Statistical Association"
+    volume: 81
+    issue: 394
+    pages: "321-327"
+    year: 1986
+    doi: "10.1080/01621459.1986.10478275"
+  - type: article
+    authors:
+      - family-names: "Wenger"
+        given-names: "Aaron M."
+      - family-names: "Peluso"
+        given-names: "Paul"
+      - family-names: "Rowell"
+        given-names: "William J."
+      - family-names: "Hunkapiller"
+        given-names: "Michael W."
+    title: "Accurate circular consensus long-read sequencing improves variant detection and assembly of a human genome"
+    journal: "Nature Biotechnology"
+    volume: 37
+    issue: 10
+    pages: "1155-1162"
+    year: 2019
+    doi: "10.1038/s41587-019-0217-9"
+  - type: article
+    authors:
+      - family-names: "Sereika"
+        given-names: "Mantas"
+      - family-names: "Kirkegaard"
+        given-names: "Rasmus Hansen"
+      - family-names: "Karst"
+        given-names: "Søren Michael"
+      - family-names: "Albertsen"
+        given-names: "Mads"
+    title: "Oxford Nanopore R10.4 long-read sequencing enables the generation of near-finished bacterial genomes from pure cultures and metagenomes without short-read or reference polishing"
+    journal: "Nature Methods"
+    volume: 19
+    issue: 7
+    pages: "823-826"
+    year: 2022
+    doi: "10.1038/s41592-022-01539-7"
+  - type: article
+    authors:
+      - family-names: "Li"
+        given-names: "Heng"
+    title: "Minimap2: pairwise alignment for nucleotide sequences"
+    journal: "Bioinformatics"
+    volume: 34
+    issue: 18
+    pages: "3094-3100"
+    year: 2018
+    doi: "10.1093/bioinformatics/bty191"
+  - type: article
+    authors:
+      - family-names: "Martin"
+        given-names: "Marcel"
+      - family-names: "Patterson"
+        given-names: "Murray"
+      - family-names: "Garg"
+        given-names: "Shilpa"
+      - family-names: "Marschall"
+        given-names: "Tobias"
+    title: "WhatsHap: fast and accurate read-based phasing"
+    journal: "bioRxiv"
+    year: 2016
+    doi: "10.1101/085050"
+  - type: article
+    authors:
+      - family-names: "Holt"
+        given-names: "James M."
+      - family-names: "Saunders"
+        given-names: "Christopher T."
+      - family-names: "Rowell"
+        given-names: "William J."
+      - family-names: "Eberle"
+        given-names: "Michael A."
+    title: "HiPhase: jointly phasing small, structural, and tandem repeat variants from HiFi sequencing"
+    journal: "Bioinformatics"
+    volume: 40
+    issue: 2
+    pages: "btae042"
+    year: 2024
+    doi: "10.1093/bioinformatics/btae042"
+  - type: article
+    authors:
+      - family-names: "Danecek"
+        given-names: "Petr"
+      - family-names: "Bonfield"
+        given-names: "James K."
+      - family-names: "Li"
+        given-names: "Heng"
+    title: "Twelve years of SAMtools and BCFtools"
+    journal: "GigaScience"
+    volume: 10
+    issue: 2
+    pages: "giab008"
+    year: 2021
+    doi: "10.1093/gigascience/giab008"
+  - type: article
+    authors:
+      - family-names: "English"
+        given-names: "Adam C."
+      - family-names: "Menon"
+        given-names: "Vipin K."
+      - family-names: "Gibbs"
+        given-names: "Richard A."
+      - family-names: "Sedlazeck"
+        given-names: "Fritz J."
+    title: "Truvari: refined structural variant comparison preserves allelic diversity"
+    journal: "Genome Biology"
+    volume: 23
+    pages: "271"
+    year: 2022
+    doi: "10.1186/s13059-022-02840-6"
+  - type: article
+    authors:
+      - family-names: "Schmitt"
+        given-names: "Michael W."
+      - family-names: "Kennedy"
+        given-names: "Scott R."
+      - family-names: "Salk"
+        given-names: "Jesse J."
+      - family-names: "Loeb"
+        given-names: "Lawrence A."
+    title: "Detection of ultra-rare mutations by next-generation sequencing"
+    journal: "Proceedings of the National Academy of Sciences"
+    volume: 109
+    issue: 36
+    pages: "14508-14513"
+    year: 2012
+    doi: "10.1073/pnas.1208715109"
+  - type: article
+    authors:
+      - family-names: "Nachmanson"
+        given-names: "Daniela"
+      - family-names: "Lian"
+        given-names: "Shigeki"
+      - family-names: "Schmidt"
+        given-names: "Elizabeth K."
+      - family-names: "Risques"
+        given-names: "Rosa Ana"
+    title: "Targeted genome fragmentation with CRISPR/Cas9 enables fast and efficient enrichment of small genomic regions and ultra-accurate sequencing with low DNA input (CRISPR-DS)"
+    journal: "Genome Research"
+    volume: 28
+    issue: 10
+    pages: "1589-1599"
+    year: 2018
+    doi: "10.1101/gr.235291.118"
+  - type: article
+    authors:
+      - family-names: "Smith"
+        given-names: "Tom"
+      - family-names: "Heger"
+        given-names: "Andreas"
+      - family-names: "Sudbery"
+        given-names: "Ian"
+    title: "UMI-tools: modeling sequencing errors in Unique Molecular Identifiers to improve quantification accuracy"
+    journal: "Genome Research"
+    volume: 27
+    issue: 3
+    pages: "491-499"
+    year: 2017
+    doi: "10.1101/gr.209601.116"
+  - type: article
+    authors:
+      - family-names: "Behera"
+        given-names: "Shubham"
+      - family-names: "Catreux"
+        given-names: "Sebastien"
+      - family-names: "Sedlazeck"
+        given-names: "Fritz J."
+    title: "Comprehensive genome analysis and variant detection at scale using DRAGEN"
+    journal: "Nature Biotechnology"
+    volume: 43
+    pages: "1177-1191"
+    year: 2024
+    doi: "10.1038/s41587-024-02382-1"
+  - type: article
+    authors:
+      - family-names: "Gong"
+        given-names: "Binsheng"
+      - family-names: "Kusko"
+        given-names: "Rebecca"
+      - family-names: "Jones"
+        given-names: "Wendell"
+      - family-names: "Tong"
+        given-names: "Weida"
+      - family-names: "Xu"
+        given-names: "Joshua"
+    title: "Ultra-deep multi-oncopanel sequencing of benchmarking samples with a wide range of variant allele frequencies"
+    journal: "Scientific Data"
+    volume: 9
+    issue: 1
+    pages: "288"
+    year: 2022
+    doi: "10.1038/s41597-022-01359-6"
+  - type: article
+    authors:
+      - family-names: "Chang"
+        given-names: "Matthew T."
+      - family-names: "Asthana"
+        given-names: "Saurabh"
+      - family-names: "Taylor"
+        given-names: "Barry S."
+    title: "Identifying recurrent mutations in cancer reveals widespread lineage diversity and mutational specificity"
+    journal: "Nature Biotechnology"
+    volume: 34
+    issue: 2
+    pages: "155-163"
+    year: 2016
+    doi: "10.1038/nbt.3391"
+  - type: article
+    authors:
+      - family-names: "Chang"
+        given-names: "Matthew T."
+      - family-names: "Bhattarai"
+        given-names: "Tripti S."
+      - family-names: "Taylor"
+        given-names: "Barry S."
+    title: "Accelerating discovery of functional mutant alleles in cancer"
+    journal: "Cancer Discovery"
+    volume: 8
+    issue: 2
+    pages: "174-183"
+    year: 2018
+    doi: "10.1158/2159-8290.CD-17-0321"
+  - type: article
+    authors:
+      - family-names: "Gao"
+        given-names: "Jianjiong"
+      - family-names: "Chang"
+        given-names: "Matthew T."
+      - family-names: "Schultz"
+        given-names: "Nikolaus"
+    title: "3D clusters of somatic mutations in cancer reveal numerous rare mutations as functional targets"
+    journal: "Genome Medicine"
+    volume: 9
+    pages: "4"
+    year: 2017
+    doi: "10.1186/s13073-016-0393-x"
+  - type: article
+    authors:
+      - family-names: "Griffith"
+        given-names: "Malachi"
+      - family-names: "Spies"
+        given-names: "Nicholas C."
+      - family-names: "Griffith"
+        given-names: "Obi L."
+    title: "CIViC is a community knowledgebase for expert crowdsourcing the clinical interpretation of variants in cancer"
+    journal: "Nature Genetics"
+    volume: 49
+    issue: 2
+    pages: "170-174"
+    year: 2017
+    doi: "10.1038/ng.3774"
+  - type: article
+    authors:
+      - family-names: "Landrum"
+        given-names: "Melissa J."
+      - family-names: "Chitipiralla"
+        given-names: "Shanmuga"
+      - family-names: "Kattman"
+        given-names: "Brandi L."
+    title: "ClinVar: improvements to accessing data"
+    journal: "Nucleic Acids Research"
+    volume: 48
+    issue: "D1"
+    pages: "D835-D844"
+    year: 2020
+    doi: "10.1093/nar/gkz972"
+  - type: article
+    authors:
+      - family-names: "Ainscough"
+        given-names: "Benjamin J."
+      - family-names: "Griffith"
+        given-names: "Malachi"
+      - family-names: "Griffith"
+        given-names: "Obi L."
+    title: "DoCM: a database of curated mutations in cancer"
+    journal: "Nature Methods"
+    volume: 13
+    issue: 10
+    pages: "806-807"
+    year: 2016
+    doi: "10.1038/nmeth.4000"
+  - type: article
+    authors:
+      - family-names: "Jaiswal"
+        given-names: "Siddhartha"
+      - family-names: "Fontanillas"
+        given-names: "Pierre"
+      - family-names: "Ebert"
+        given-names: "Benjamin L."
+    title: "Age-related clonal hematopoiesis associated with adverse outcomes"
+    journal: "New England Journal of Medicine"
+    volume: 371
+    issue: 26
+    pages: "2488-2498"
+    year: 2014
+    doi: "10.1056/NEJMoa1408617"
+  - type: article
+    authors:
+      - family-names: "Bick"
+        given-names: "Alexander G."
+      - family-names: "Weinstock"
+        given-names: "Joshua S."
+      - family-names: "Natarajan"
+        given-names: "Pradeep"
+    title: "Inherited causes of clonal haematopoiesis in 97,691 whole genomes"
+    journal: "Nature"
+    volume: 586
+    issue: 7831
+    pages: "763-768"
+    year: 2020
+    doi: "10.1038/s41586-020-2819-2"
 

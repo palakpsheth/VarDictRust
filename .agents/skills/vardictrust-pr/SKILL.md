@@ -37,12 +37,14 @@ git checkout -b <type>/<slug> origin/main
 - **Commit hygiene (`AGENTS.md` §18):** Atomic commits (`git commit -m "<type>: <short desc>"`). **Never** include `Co-Authored-By` trailers.
 - **Validation statement (`AGENTS.md` §15.5):** Engine commits/PRs must state:
   `validated vs VarDictJava 1.8.3, dataset <name>, cmd <…>` (and include targeted `--compat=off` diff-confinement tests in `engine_behavior.rs` / `robustness.rs` when modifying `CompatProfile` paths).
+- **Scholarly, specification & dataset citations (`AGENTS.md` §15.10):** Whenever a PR adds or modifies algorithms, statistical/noise/orientation models, SAM/VCF specifications, curated catalogs, or benchmark datasets, synchronize DOI-verified citations across `README.md`, `CITATION.cff`, `docs/`, and `paper/` while keeping `Lai et al. 2016` (`doi:10.1093/nar/gkw227`) first and primary.
 
 ### 2. Pre-PR Verification Sequence
 Commit your changes first, then run:
 ```bash
-# 1. Run all 37 harness self-tests and strict Zensical build check
+# 1. Run all 37 harness self-tests, release/citation consistency guard, and strict Zensical build check
 bash harness/run_self_tests.sh
+python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py --phase pre-tag --verify-cargo-list
 python3 harness/prepare_docs_site.py && zensical build --clean --strict && rm -rf .docs_staged site .cache
 
 # 2. Tier A (Every PR): Run 6-stage pre-PR compound gate (<25s, --no-record on Tier-2 suites)
@@ -131,6 +133,7 @@ Every PR in `VarDictRust` **must** complete both the multi-skill review gate and
 | "I only bumped `Cargo.toml` and `harness/tests/*`, so I'll mark the engine checkboxes `N/A` in the PR body." | `.githooks/pre-push` classifies `Cargo.*` and `harness/` as `CODE_CHANGES`. Run `bash harness/pr_check.sh` (6/6) and check `[x]` the Tier A engine checkboxes (marking the Tier B Release Recertification checkbox `N/A — deferred to release cut per two-tier testing policy` on routine PRs, or running `recertify.sh` + `acceptance.sh` on `release/vX.Y.Z` PRs). |
 | "I'll post one top-level PR comment instead of replying to each inline review comment." | Reply directly to each inline review thread (`/pulls/<PR>/comments/<id>/replies`) and resolve every review thread via `resolveReviewThread` so reviewers and auditors can trace every resolution. |
 | "All 11 CI checks are green, so I can merge right away without waiting for Copilot or running the review skills." | **Forbidden (`AGENTS.md` §15.8).** Every PR must run `/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines`, wait for `copilot-pull-request-reviewer[bot]` to complete its review, refute/fix + reply inline to every comment, and resolve all review threads (`resolveReviewThread`) before squash-merging. |
+| "I cited the paper in a Rust doc-comment, so `CITATION.cff`, `README.md`, `docs/`, and `paper/` can wait until the next release." | **Forbidden (`AGENTS.md` §15.10).** Every PR introducing or modifying algorithms, models, specifications, curated catalogs, or benchmark datasets must synchronize DOI-verified citations across `README.md`, `CITATION.cff` (`abstract:` switch count + `references:`), `docs/`, and `paper/` before merge, preserving `Lai et al. 2016` (`doi:10.1093/nar/gkw227`) attribution primacy. |
 
 ## Red Flags — STOP Immediately If You Catch Yourself
 

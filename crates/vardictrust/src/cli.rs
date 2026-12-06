@@ -1,6 +1,6 @@
 //! CLI argument parser - drop-in compatible with VarDictJava v1.8.3 and
-//! `var2vcf_*.pl` flags, dual-mode `--compat=vardictjava|off` profiles,
-//! `--preset` clinical workflow presets (`95` CLI options), and native
+//! `var2vcf_*.pl` flags, version-pinned `--compat=vardictjava|v1.1|v1.2|off` profiles,
+//! `--preset` clinical workflow presets (`96` CLI options), and native
 //! BGZF/Tabix/CSI streaming options.
 //!
 //! ports Main.java / CmdParser.java / var2vcf_valid.pl / var2vcf_paired.pl
@@ -41,6 +41,7 @@ const GNU_ONLY_LONG_FLAGS_SINGLE_DASH: &[&str] = &[
     "-orientation-bias",
     "-noise-model",
     "-methylation",
+    "-hotspot",
     "-vcf-pval",
     "-min-splitreads",
     "-no-pstd-filter",
@@ -811,7 +812,7 @@ pub fn check_unsupported(args: &[String]) -> Result<(), vardictrust_core::types:
         "License: MIT"
     ),
     about,
-    long_about = "VarDictRust consolidates the VarDictJava v1.8.3 + R (teststrandbias.R / testsomatic.R) + Perl (var2vcf_valid.pl / var2vcf_paired.pl) variant-calling pipeline into a single memory-safe binary with bounded-memory WGS tiling, native BAM/CRAM and BGZF FASTA/BED support, direct BGZF + Tabix (.tbi) / CSI (.csi) VCF 4.2 (VCFv4.2) emission, 18/18 var2vcf post-filters (including --vcf-all-alleles), and dual-mode compatibility (--compat=vardictjava default 100% parity; --compat=off opt-in accuracy, scale, and --eqx fixes).",
+    long_about = "VarDictRust consolidates the VarDictJava v1.8.3 + R (teststrandbias.R / testsomatic.R) + Perl (var2vcf_valid.pl / var2vcf_paired.pl) variant-calling pipeline into a single memory-safe binary with bounded-memory WGS tiling, native BAM/CRAM and BGZF FASTA/BED support, direct BGZF + Tabix (.tbi) / CSI (.csi) VCF 4.2 (VCFv4.2) emission, 18/18 var2vcf post-filters (including --vcf-all-alleles), and version-pinned compatibility (--compat=vardictjava default 100% parity; --compat=v1.1|v1.2|off opt-in accuracy, scale, and --eqx fixes).",
     after_help = "Note: -h / --header prints the intermediate .var column header (matching VarDictJava); use -H, -?, or --help for CLI help.",
     disable_version_flag = true,
     // `-h` belongs to Java's column header (CmdParser.java:223, 67), so clap
@@ -944,7 +945,7 @@ pub struct Cli {
     #[arg(long = "parity", help_heading = "Core Inputs & Outputs")]
     pub parity: bool,
 
-    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, or 'off' to enable 49 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, and sv_downstream_vcf_interop [palakpsheth/VarDictRust#160]; stamps ##VarDictRustCompat=off). [default: vardictjava]
+    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, 'v1.1' [alias: '1.1'] to pin immutable v1.1.0 switches (1..=32; stamps ##VarDictRustCompat=v1.1), 'v1.2' [alias: '1.2'] to pin immutable v1.2.x switches (1..=49; stamps ##VarDictRustCompat=v1.2), or 'off' to enable 49 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, and sv_downstream_vcf_interop [palakpsheth/VarDictRust#160]; stamps ##VarDictRustCompat=off). [default: vardictjava]
     #[arg(
         long = "compat",
         value_name = "TARGET",
@@ -953,7 +954,7 @@ pub struct Cli {
     )]
     pub compat: Vec<String>,
 
-    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'): enables --compat=off (stamping ##VarDictRustCompat=off and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults).
+    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'): enables --compat=off by default (or accepts explicit --compat=v1.1|v1.2; stamps ##VarDictRustCompat=<TARGET> and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults).
     #[arg(
         long = "preset",
         value_name = "PRESET",
@@ -1179,10 +1180,10 @@ pub struct Cli {
     )]
     pub vcf_cluster_dist: Vec<vardictrust_core::config::VcfThreshold<i32>>,
 
-    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and optionally apply FILTER=OrientationBias [default: 0.10:0.80:0.01; =annotate disables filtering]
+    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and optionally apply FILTER=OrientationBias (enabled as =learn by default in --preset wes|ctdna; bare flag uses fixed 0.10:0.80:0.01; =learn[:MAX_FDR] trains 12-channel NetAsym MAP EM prior [default MAX_FDR: 0.05]; =annotate disables filtering; =off disables both) [default: 0.10:0.80:0.01]
     #[arg(
         long = "orientation-bias",
-        value_name = "MAX_AF:MIN_SOB:MAX_OBP|annotate",
+        value_name = "PRIOR|learn[:FDR]|annotate|off",
         num_args = 0..=1,
         default_missing_value = "0.10:0.80:0.01",
         require_equals = true,
@@ -1204,6 +1205,17 @@ pub struct Cli {
     /// Annotate 5mC+5hmC cis-CpG epigenetic fractions within 200 bp (FORMAT/METH and INFO/DMETH) from SAM MM:Z and ML:B:C tags.
     #[arg(long = "methylation", help_heading = "VCF Post-Filtering (var2vcf)")]
     pub methylation: bool,
+
+    /// Rescue recurrent somatic hotspot alleles under Policy B (per-base duplex VD>=1 or simplex VD>=2 at AF>=0.0005) and stamp INFO/HOTSPOT using the dual-assembly GRCh38/GRCh37 built-in catalog or a custom BED/TSV/VCF/.vcf.gz file (=off disables) [default: builtin]
+    #[arg(
+        long = "hotspot",
+        value_name = "FILE|builtin[:MIN_AF:MIN_VD]",
+        num_args = 0..=1,
+        default_missing_value = "builtin",
+        require_equals = true,
+        help_heading = "VCF Post-Filtering (var2vcf)"
+    )]
+    pub hotspot: Vec<String>,
 
     // ── 3. Coordinate & BED Column Mapping ───────────────────────────────────
     /// BED column for chromosome (1-based).
@@ -1692,40 +1704,62 @@ impl Cli {
             }
         }
 
-        let mut saw_vardictjava = false;
-        let mut saw_off = false;
+        let compat_rank = |t: vardictrust_core::config::CompatTarget| -> u8 {
+            match t {
+                vardictrust_core::config::CompatTarget::VardictJava183 => 0,
+                vardictrust_core::config::CompatTarget::V1_1 => 1,
+                vardictrust_core::config::CompatTarget::V1_2 => 2,
+                vardictrust_core::config::CompatTarget::Off => 3,
+                _ => 4,
+            }
+        };
+        let mut resolved_compat: Option<vardictrust_core::config::CompatTarget> = None;
+        let mut compat_conflict: Option<(
+            vardictrust_core::config::CompatTarget,
+            vardictrust_core::config::CompatTarget,
+        )> = None;
         for raw_target in &self.compat {
             let parsed = vardictrust_core::config::parse_compat_target(raw_target)?;
-            if parsed == vardictrust_core::config::CompatTarget::Off {
-                saw_off = true;
+            if let Some(prev) = resolved_compat {
+                if prev != parsed && compat_conflict.is_none() {
+                    let pair = if compat_rank(prev) <= compat_rank(parsed) {
+                        (prev, parsed)
+                    } else {
+                        (parsed, prev)
+                    };
+                    compat_conflict = Some(pair);
+                }
             } else {
-                saw_vardictjava = true;
+                resolved_compat = Some(parsed);
             }
         }
-        if saw_vardictjava && saw_off {
-            return Err(vardictrust_core::types::VardictError::Parse(
-                "Conflicting --compat targets: cannot combine 'vardictjava' and 'off'".to_string(),
-            ));
+        if let Some((first, second)) = compat_conflict {
+            return Err(vardictrust_core::types::VardictError::Parse(format!(
+                "Conflicting --compat targets: cannot combine '{first}' and '{second}'"
+            )));
         }
-        let mut compat_target = if saw_off {
-            vardictrust_core::config::CompatTarget::Off
-        } else {
-            vardictrust_core::config::CompatTarget::VardictJava183
-        };
-        if self.parity && compat_target == vardictrust_core::config::CompatTarget::Off {
-            return Err(vardictrust_core::types::VardictError::Parse(
-                "Conflicting flags: --parity cannot be combined with --compat off".to_string(),
-            ));
+        if self.parity {
+            if let Some(non_parity) = resolved_compat
+                .filter(|&t| t != vardictrust_core::config::CompatTarget::VardictJava183)
+            {
+                return Err(vardictrust_core::types::VardictError::Parse(format!(
+                    "Conflicting flags: --parity cannot be combined with --compat {non_parity}"
+                )));
+            }
         }
-        if resolved_preset.is_some() {
-            if saw_vardictjava || self.parity {
+        let compat_target = if resolved_preset.is_some() {
+            if self.parity
+                || resolved_compat == Some(vardictrust_core::config::CompatTarget::VardictJava183)
+            {
                 return Err(vardictrust_core::types::VardictError::Parse(
                     "Conflicting flags: --preset cannot be combined with --parity or --compat=vardictjava"
                         .to_string(),
                 ));
             }
-            compat_target = vardictrust_core::config::CompatTarget::Off;
-        }
+            resolved_compat.unwrap_or(vardictrust_core::config::CompatTarget::Off)
+        } else {
+            resolved_compat.unwrap_or(vardictrust_core::config::CompatTarget::VardictJava183)
+        };
 
         let base = resolved_preset.map_or_else(
             vardictrust_core::config::Config::default,
@@ -2177,7 +2211,16 @@ impl Cli {
                 }
                 first_nm.unwrap_or(base.noise_model)
             },
-            hotspot: base.hotspot,
+            hotspot: {
+                let mut first_hs: Option<Option<vardictrust_core::hotspot::HotspotConfig>> = None;
+                for raw_hs in &self.hotspot {
+                    let parsed = vardictrust_core::hotspot::parse_hotspot_spec(raw_hs)?;
+                    if first_hs.is_none() {
+                        first_hs = Some(parsed);
+                    }
+                }
+                first_hs.unwrap_or(base.hotspot)
+            },
             hotspot_catalog: base.hotspot_catalog,
         };
         cfg.apply_pileup_overrides();
@@ -2389,7 +2432,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
 
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 95);
+        assert_eq!(cmd.get_arguments().count(), 96);
         let short_about = cmd
             .get_about()
             .expect("Cli::command() must define short about")
@@ -2451,8 +2494,9 @@ mod tests {
         assert!(
             rendered_long_help.contains("--orientation-bias")
                 && rendered_long_help.contains("--noise-model")
-                && rendered_long_help.contains("--methylation"),
-            "expected --orientation-bias, --noise-model, and --methylation in long help:\n{rendered_long_help}"
+                && rendered_long_help.contains("--methylation")
+                && rendered_long_help.contains("--hotspot"),
+            "expected --orientation-bias, --noise-model, --methylation, and --hotspot in long help:\n{rendered_long_help}"
         );
         for heading in [
             "Core Inputs & Outputs",
@@ -2504,7 +2548,8 @@ mod tests {
                 "--vcf-cluster-dist",
                 "--vcf-all-alleles",
                 "--all-alleles",
-                "vardictjava vardictjava-1.8.3 1.8.3 off",
+                "--hotspot",
+                "vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off",
                 "--completions",
                 "-H",
                 "-h",
@@ -4711,6 +4756,7 @@ mod tests {
             ("-orientation-bias", "did you mean '--orientation-bias'?"),
             ("-noise-model", "did you mean '--noise-model'?"),
             ("-methylation", "did you mean '--methylation'?"),
+            ("-hotspot", "did you mean '--hotspot'?"),
         ] {
             let norm_typo = normalize_args(&args(&[
                 "-G",
@@ -4922,7 +4968,7 @@ mod tests {
         use clap::CommandFactory;
         use vardictrust_core::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-        assert_eq!(Cli::command().get_arguments().count(), 95);
+        assert_eq!(Cli::command().get_arguments().count(), 96);
 
         let parse_cfg = |raw_flags: &[&str]| -> vardictrust_core::config::Config {
             let norm = normalize_args(&args(raw_flags));
@@ -5142,7 +5188,7 @@ mod tests {
 
         // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 93
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 95);
+        assert_eq!(cmd.get_arguments().count(), 96);
         let short_help = cmd.render_help().to_string();
         let long_help = cmd.render_long_help().to_string();
         for hidden_alias in ["--vcfall", "--noend", "--vcfpass"] {
@@ -6044,5 +6090,328 @@ mod tests {
         let ont_explicit_600 = parse_cfg(&["--preset", "ont", "-m", "600"]);
         assert!(ont_explicit_600.max_mismatches_explicit);
         assert_eq!(ont_explicit_600.effective_max_mismatches(100_000), 600);
+    }
+
+    #[test]
+    fn v120_pr3_cli_hotspot_compat_pins_and_learned_ob_contract() {
+        use std::path::PathBuf;
+        use vardictrust_core::config::{
+            CompatTarget, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_V1_1,
+            COMPAT_V1_2,
+        };
+        use vardictrust_core::hotspot::{HotspotConfig, HotspotSource};
+        use vardictrust_core::types::VardictError;
+
+        let parse_res =
+            |raw_flags: &[&str]| -> Result<vardictrust_core::config::Config, VardictError> {
+                let norm = normalize_args(&args(raw_flags));
+                check_unsupported(&norm)?;
+                let cli =
+                    Cli::try_parse_from(&norm).map_err(|e| VardictError::Parse(e.to_string()))?;
+                cli.to_config()
+            };
+
+        // 1. --compat=v1.1 / 1.1 and --compat=v1.2 / 1.2 (standalone + under --preset)
+        for v11_tok in ["v1.1", "1.1", "V1.1"] {
+            let cfg_v11 = parse_res(&[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr17:1-100",
+                "--compat",
+                v11_tok,
+            ])
+            .unwrap();
+            assert_eq!(cfg_v11.compat, COMPAT_V1_1);
+            assert_eq!(cfg_v11.compat.target, CompatTarget::V1_1);
+            assert!(!cfg_v11.compat.consensus_bam_compat);
+            assert!(!cfg_v11.compat.continuous_pstd_qstd);
+            assert!(cfg_v11.compat.omit_nonsv_vcf_end);
+        }
+        for v12_tok in ["v1.2", "1.2", "V1.2"] {
+            let cfg_v12 = parse_res(&[
+                "-G",
+                "r.fa",
+                "-b",
+                "a.bam",
+                "-R",
+                "chr17:1-100",
+                "--compat",
+                v12_tok,
+            ])
+            .unwrap();
+            assert_eq!(cfg_v12.compat, COMPAT_V1_2);
+            assert_eq!(cfg_v12.compat.target, CompatTarget::V1_2);
+            assert!(cfg_v12.compat.consensus_bam_compat);
+            assert!(cfg_v12.compat.continuous_pstd_qstd);
+            assert!(cfg_v12.compat.sv_downstream_vcf_interop);
+        }
+
+        // --preset defaults to CompatTarget::Off, allows explicit v1.1|v1.2|off, rejects vardictjava/--parity
+        let preset_default =
+            parse_res(&["-G", "r.fa", "-b", "a.bam", "--preset", "wes", "exome.bed"]).unwrap();
+        assert_eq!(preset_default.preset, Some(WorkflowPreset::Wes));
+        assert_eq!(preset_default.compat, COMPAT_OFF);
+        assert_eq!(
+            preset_default.orientation_bias,
+            Some(OrientationBiasConfig::learned())
+        );
+
+        let preset_v11 = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "wes",
+            "--compat=v1.1",
+            "exome.bed",
+        ])
+        .unwrap();
+        assert_eq!(preset_v11.preset, Some(WorkflowPreset::Wes));
+        assert_eq!(preset_v11.compat, COMPAT_V1_1);
+
+        let preset_v12 = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "ctdna",
+            "--compat=v1.2",
+            "cfdna.bed",
+        ])
+        .unwrap();
+        assert_eq!(preset_v12.preset, Some(WorkflowPreset::Ctdna));
+        assert_eq!(preset_v12.compat, COMPAT_V1_2);
+        assert_eq!(
+            preset_v12.orientation_bias,
+            Some(OrientationBiasConfig::learned())
+        );
+
+        // Conflicting --compat & --parity combinations return VardictError::Parse
+        for (bad_flags, exp_sub) in [
+            (
+                &[
+                    "-G",
+                    "r.fa",
+                    "-b",
+                    "a.bam",
+                    "-R",
+                    "chr1:1-10",
+                    "--compat=v1.1",
+                    "--compat=v1.2",
+                ][..],
+                "Conflicting --compat targets: cannot combine 'v1.1' and 'v1.2'",
+            ),
+            (
+                &[
+                    "-G",
+                    "r.fa",
+                    "-b",
+                    "a.bam",
+                    "-R",
+                    "chr1:1-10",
+                    "--compat=off",
+                    "--compat=v1.1",
+                ][..],
+                "Conflicting --compat targets: cannot combine 'v1.1' and 'off'",
+            ),
+            (
+                &[
+                    "-G",
+                    "r.fa",
+                    "-b",
+                    "a.bam",
+                    "-R",
+                    "chr1:1-10",
+                    "--compat=vardictjava",
+                    "--compat=v1.2",
+                ][..],
+                "Conflicting --compat targets: cannot combine 'vardictjava' and 'v1.2'",
+            ),
+            (
+                &[
+                    "-G",
+                    "r.fa",
+                    "-b",
+                    "a.bam",
+                    "-R",
+                    "chr1:1-10",
+                    "--parity",
+                    "--compat=v1.1",
+                ][..],
+                "Conflicting flags: --parity cannot be combined with --compat v1.1",
+            ),
+            (
+                &[
+                    "-G",
+                    "r.fa",
+                    "-b",
+                    "a.bam",
+                    "-R",
+                    "chr1:1-10",
+                    "--parity",
+                    "--compat=v1.2",
+                ][..],
+                "Conflicting flags: --parity cannot be combined with --compat v1.2",
+            ),
+        ] {
+            let err = parse_res(bad_flags).expect_err("expected Parse conflict");
+            assert!(matches!(err, VardictError::Parse(_)), "got {err:?}");
+            assert!(
+                err.to_string().contains(exp_sub),
+                "expected '{exp_sub}' in '{err}'"
+            );
+        }
+
+        // 2. --orientation-bias=learn[:MAX_FDR]|off|annotate|<PRIOR> (bare stays Fixed)
+        let ob_learn = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--orientation-bias=learn",
+        ])
+        .unwrap();
+        assert_eq!(
+            ob_learn.orientation_bias,
+            Some(OrientationBiasConfig::learned())
+        );
+
+        let ob_learn_fdr = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--orientation-bias=learn:0.02",
+        ])
+        .unwrap();
+        assert_eq!(
+            ob_learn_fdr.orientation_bias,
+            Some(OrientationBiasConfig::learned_with_fdr(0.02))
+        );
+
+        let wes_ob_off = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "wes",
+            "--orientation-bias=off",
+            "exome.bed",
+        ])
+        .unwrap();
+        assert!(
+            wes_ob_off.orientation_bias.is_none(),
+            "--preset wes --orientation-bias=off must clear orientation_bias"
+        );
+
+        let wes_ob_bare = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "--preset",
+            "wes",
+            "--orientation-bias",
+            "exome.bed",
+        ])
+        .unwrap();
+        assert_eq!(
+            wes_ob_bare.orientation_bias,
+            Some(OrientationBiasConfig::default()),
+            "bare --orientation-bias must stay Fixed 0.10:0.80:0.01 even under --preset wes"
+        );
+
+        assert!(parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "--orientation-bias=learn:1.5",
+        ])
+        .is_err());
+
+        // 3. --hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]] + first-wins + positional BED non-swallowing
+        let hs_bare = parse_res(&["-G", "r.fa", "-b", "a.bam", "--hotspot", "targets.bed"])
+            .expect("bare --hotspot before positional BED must not swallow BED");
+        assert_eq!(hs_bare.hotspot, Some(HotspotConfig::builtin()));
+        assert_eq!(hs_bare.bed.as_deref(), Some("targets.bed"));
+
+        let hs_custom = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr17:1-100",
+            "--hotspot=panel_hotspots.vcf.gz:0.001:2",
+            "--hotspot=off",
+        ])
+        .unwrap();
+        assert_eq!(
+            hs_custom.hotspot,
+            Some(HotspotConfig {
+                source: HotspotSource::File(PathBuf::from("panel_hotspots.vcf.gz")),
+                min_af: 0.001,
+                min_vd_override: Some(2),
+            })
+        );
+
+        let hs_off = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr17:1-100",
+            "--hotspot=off",
+            "--hotspot=builtin",
+        ])
+        .unwrap();
+        assert!(hs_off.hotspot.is_none());
+
+        for bad_hs in [
+            "--hotspot=builtin:bad:1",
+            "--hotspot=builtin:0.0:1",
+            "--hotspot=builtin:0.01:0",
+            "--hotspot=:0.001:1",
+        ] {
+            assert!(
+                parse_res(&["-G", "r.fa", "-b", "a.bam", "-R", "chr17:1-100", bad_hs]).is_err(),
+                "expected Err on {bad_hs}"
+            );
+        }
+
+        // 4. Completions across Bash, Zsh, Fish include --hotspot file completion + v1.1/v1.2 + learn
+        let mut bash_buf = Vec::new();
+        completions_man::write_completions(CompletionShell::Bash, &mut bash_buf).unwrap();
+        let bash_txt = String::from_utf8(bash_buf).unwrap();
+        assert!(bash_txt.contains("-G|--reference|-b|--bam|--output|--stats-json|--hotspot)"));
+        assert!(bash_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off"));
+
+        let mut zsh_buf = Vec::new();
+        completions_man::write_completions(CompletionShell::Zsh, &mut zsh_buf).unwrap();
+        let zsh_txt = String::from_utf8(zsh_buf).unwrap();
+        assert!(zsh_txt.contains("--hotspot=-") && zsh_txt.contains(":_files'"));
+        assert!(zsh_txt.contains("(vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off)"));
+        assert!(zsh_txt.contains("(0.10:0.80:0.01 learn annotate off)"));
+
+        let mut fish_buf = Vec::new();
+        completions_man::write_completions(CompletionShell::Fish, &mut fish_buf).unwrap();
+        let fish_txt = String::from_utf8(fish_buf).unwrap();
+        assert!(fish_txt.contains("-l hotspot -F"));
+        assert!(fish_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off"));
+        assert!(fish_txt.contains("0.10:0.80:0.01 learn annotate off"));
     }
 }

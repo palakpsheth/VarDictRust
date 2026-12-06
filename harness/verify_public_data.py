@@ -312,6 +312,7 @@ _SINGLE_DASH_BOOL_OR_OPT_LONG_FLAGS = frozenset({
     "-orientation-bias",
     "-noise-model",
     "-methylation",
+    "-hotspot",
     "-no-pstd-filter",
     "-no-end",
     "-noend",
@@ -361,19 +362,119 @@ def _flag_consumes_next_token(arg: str, next_tok: str | None) -> bool:
     return False
 
 
-def detect_ob_mode(args: tuple[str, ...] | list[str]) -> str | None:
+def _scan_ob_flag(
+    args: tuple[str, ...] | list[str],
+    preset_name: str | None = None,
+) -> tuple[str | None, bool]:
+    eff_preset = preset_name.lower() if preset_name is not None else None
+    explicit_mode: str | None = None
+    explicit_learned = False
+    saw_explicit = False
     i = 0
     n = len(args)
     while i < n:
         a = args[i]
         if a == "--":
             break
-        if a == "--orientation-bias":
-            return "filter"
-        if a.startswith("--orientation-bias="):
-            return "annotate" if a.split("=", 1)[1].lower() == "annotate" else "filter"
+        if a == "--preset" and eff_preset is None and i + 1 < n and not args[i + 1].startswith("-"):
+            eff_preset = args[i + 1].lower()
+        elif a.startswith("--preset=") and eff_preset is None:
+            eff_preset = a.split("=", 1)[1].lower()
+        elif a == "--orientation-bias":
+            if not saw_explicit:
+                saw_explicit = True
+                explicit_mode = "filter"
+                explicit_learned = False
+        elif a.startswith("--orientation-bias="):
+            if not saw_explicit:
+                saw_explicit = True
+                val = a.split("=", 1)[1].lower()
+                if val == "off":
+                    explicit_mode = None
+                    explicit_learned = False
+                elif val == "annotate":
+                    explicit_mode = "annotate"
+                    explicit_learned = False
+                elif val == "learn" or val.startswith("learn:"):
+                    explicit_mode = "filter"
+                    explicit_learned = True
+                else:
+                    explicit_mode = "filter"
+                    explicit_learned = False
         nxt = args[i + 1] if i + 1 < n else None
         i += 2 if _flag_consumes_next_token(a, nxt) else 1
+    if saw_explicit:
+        return explicit_mode, explicit_learned
+    if eff_preset in ("wes", "ctdna"):
+        return "filter", True
+    return None, False
+
+
+def detect_ob_mode(
+    args: tuple[str, ...] | list[str],
+    preset_name: str | None = None,
+) -> str | None:
+    return _scan_ob_flag(args, preset_name)[0]
+
+
+def detect_learned_ob(
+    args: tuple[str, ...] | list[str],
+    preset_name: str | None = None,
+) -> bool:
+    return _scan_ob_flag(args, preset_name)[1]
+
+
+def detect_hotspot(args: tuple[str, ...] | list[str]) -> bool:
+    saw_explicit = False
+    active = False
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            break
+        if a == "--hotspot":
+            if not saw_explicit:
+                saw_explicit = True
+                active = True
+        elif a.startswith("--hotspot="):
+            if not saw_explicit:
+                saw_explicit = True
+                val = a.split("=", 1)[1].lower()
+                active = val not in ("off", "none", "false")
+        nxt = args[i + 1] if i + 1 < n else None
+        i += 2 if _flag_consumes_next_token(a, nxt) else 1
+    return active
+
+
+def detect_compat_target(
+    args: tuple[str, ...] | list[str],
+    preset_name: str | None = None,
+) -> str | None:
+    eff_preset = preset_name
+    explicit_compat: str | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            break
+        if a == "--preset" and eff_preset is None and i + 1 < n and not args[i + 1].startswith("-"):
+            eff_preset = args[i + 1].lower()
+        elif a.startswith("--preset=") and eff_preset is None:
+            eff_preset = a.split("=", 1)[1].lower()
+        elif a == "--compat" and explicit_compat is None and i + 1 < n and not args[i + 1].startswith("-"):
+            raw = args[i + 1].lower()
+            explicit_compat = f"v{raw}" if raw in ("1.1", "1.2") else raw
+        elif a.startswith("--compat=") and explicit_compat is None:
+            raw = a.split("=", 1)[1].lower()
+            explicit_compat = f"v{raw}" if raw in ("1.1", "1.2") else raw
+        nxt = args[i + 1] if i + 1 < n else None
+        i += 2 if _flag_consumes_next_token(a, nxt) else 1
+    if explicit_compat in ("off", "v1.1", "v1.2"):
+        return explicit_compat
+    if eff_preset is not None and explicit_compat is None:
+        return "off"
     return None
 
 
@@ -440,10 +541,13 @@ def audit_compat_off_vcf(
     is_paired: bool = False,
     allow_noend: bool = False,
     is_pileup: bool = False,
+    compat_target: str = "off",
     preset_name: str | None = None,
     ob_mode: str | None = None,
+    has_learned_ob: bool = False,
     noise_mode: str | None = None,
     has_methylation: bool = False,
+    has_hotspot: bool = False,
     query_region: str | None = None,
     check_bcftools_norm: bool = True,
     stats: AuditStats | None = None,
@@ -459,12 +563,24 @@ def audit_compat_off_vcf(
     recs = [ln for ln in all_lines if ln and not ln.startswith("#")]
     if len(hdrs) < 4 or hdrs[0] != "##fileformat=VCFv4.2":
         raise AssertionError(f"{label}: invalid VCFv4.2 header: {hdrs[:3]}")
-    if "##VarDictRustCompat=off" not in hdrs[:5]:
-        raise AssertionError(f"{label}: missing ##VarDictRustCompat=off header")
+    if f"##VarDictRustCompat={compat_target}" not in hdrs[:5]:
+        raise AssertionError(f"{label}: missing ##VarDictRustCompat={compat_target} header")
     if preset_name is not None and f"##VarDictRustPreset={preset_name}" not in hdrs[:6]:
         raise AssertionError(
             f"{label}: missing ##VarDictRustPreset={preset_name} header"
         )
+    if has_learned_ob and not any(
+        h.startswith("##VarDictRustOrientationPrior=model=NetAsym12;") for h in hdrs[:7]
+    ):
+        raise AssertionError(
+            f"{label}: missing ##VarDictRustOrientationPrior=model=NetAsym12;... header"
+        )
+    if not has_learned_ob and any(h.startswith("##VarDictRustOrientationPrior=") for h in hdrs):
+        raise AssertionError(f"{label}: unexpected ##VarDictRustOrientationPrior= header")
+    if has_hotspot and not any(
+        h.startswith("##INFO=<ID=HOTSPOT,Number=0,Type=Flag,") for h in hdrs
+    ):
+        raise AssertionError(f"{label}: missing ##INFO=<ID=HOTSPOT,Number=0,Type=Flag,...> header")
     if any(h.startswith("##VarDictRustUmi") for h in hdrs):
         raise AssertionError(f"{label}: unexpected ##VarDictRustUmi header line emitted")
     if ob_mode in ("filter", "annotate"):
@@ -583,29 +699,30 @@ def audit_compat_off_vcf(
                     raise AssertionError(
                         f"{label}: non-pileup REF == ALT ({ref_a}): {line}"
                     )
-                if len(ref_a) != len(single_alt):
-                    if (
-                        len(ref_a) > 1
-                        and len(single_alt) > 1
-                        and ref_a[0] == single_alt[0]
-                    ):
-                        raise AssertionError(
-                            f"{label}: redundant 5' prefix {ref_a}->{single_alt}: {line}"
-                        )
-                    if (
-                        pos > 1
-                        and len(ref_a) > 1
-                        and len(single_alt) > 1
-                        and ref_a[-1] == single_alt[-1]
-                    ):
-                        raise AssertionError(
-                            f"{label}: untrimmed 3' suffix {ref_a}->{single_alt}: {line}"
-                        )
-                elif "," not in alt_a:
-                    if int(kv.get("SHIFT3", "0")) > 0:
-                        raise AssertionError(
-                            f"{label}: substitution leaked SHIFT3>0: {line}"
-                        )
+                if compat_target != "v1.1":
+                    if len(ref_a) != len(single_alt):
+                        if (
+                            len(ref_a) > 1
+                            and len(single_alt) > 1
+                            and ref_a[0] == single_alt[0]
+                        ):
+                            raise AssertionError(
+                                f"{label}: redundant 5' prefix {ref_a}->{single_alt}: {line}"
+                            )
+                        if (
+                            pos > 1
+                            and len(ref_a) > 1
+                            and len(single_alt) > 1
+                            and ref_a[-1] == single_alt[-1]
+                        ):
+                            raise AssertionError(
+                                f"{label}: untrimmed 3' suffix {ref_a}->{single_alt}: {line}"
+                            )
+                    elif "," not in alt_a:
+                        if int(kv.get("SHIFT3", "0")) > 0:
+                            raise AssertionError(
+                                f"{label}: substitution leaked SHIFT3>0: {line}"
+                            )
             if "," not in alt_a and alt_a != "." and "TYPE" in kv:
                 exp_t = expected_vartype(ref_a, alt_a)
                 if kv["TYPE"] != exp_t:
@@ -725,7 +842,7 @@ def audit_compat_off_vcf(
                 f"{label}: unobserved ALT (all GT=0/0 with VD>0): {line}"
             )
 
-        if is_paired:
+        if is_paired and compat_target != "v1.1":
             status = kv.get("STATUS", "")
             for single_alt in alt_a.split(","):
                 end_k = int(kv.get("END", pos)) if single_alt.startswith("<") else pos
@@ -791,7 +908,7 @@ def audit_compat_off_vcf(
             raise AssertionError(
                 f"{label}: bcftools norm record count mismatch (total {len(split_recs)} vs {len(norm_recs)}, concrete {len(c_split)} vs {len(c_norm)})"
             )
-        for s_cols, n_cols in zip(c_split, c_norm):
+        for s_cols, n_cols in (zip(c_split, c_norm) if compat_target != "v1.1" else ()):
             s_chr, s_pos_s, _, s_ref, s_alt = s_cols
             n_chr, n_pos_s, _, n_ref, n_alt = n_cols
             t_pos = int(s_pos_s)
@@ -1133,9 +1250,9 @@ class RunCache:
         kind: str,
         txt: str,
     ) -> None:
-        is_compat_off = "--compat=off" in norm_args or "--preset" in norm_args
+        compat_tgt = detect_compat_target(norm_args)
         is_splice = "-i" in norm_args
-        if not is_compat_off or is_splice or entry.audited:
+        if compat_tgt is None or is_splice or entry.audited:
             return
         with entry.audit_lock:
             if entry.audited:
@@ -1165,10 +1282,14 @@ class RunCache:
                     is_paired=("|" in bam_spec),
                     allow_noend=("--noend" in norm_args or "--no-end" in norm_args),
                     is_pileup=("-p" in norm_args),
+                    compat_target=compat_tgt,
                     preset_name=p_name,
-                    ob_mode=detect_ob_mode(norm_args),
+                    ob_mode=detect_ob_mode(norm_args, p_name),
+                    has_learned_ob=detect_learned_ob(norm_args, p_name),
                     noise_mode=detect_noise_mode(norm_args, p_name),
                     has_methylation=detect_methylation(norm_args),
+                    has_hotspot=detect_hotspot(norm_args),
+                    check_bcftools_norm=(compat_tgt != "v1.1"),
                     stats=self.audit_stats,
                 )
             entry.audited = True
@@ -1231,18 +1352,19 @@ class RunCache:
                 with self._lock:
                     self.unique_spawns += 1
                 subprocess.run(cmd, check=True)
-            is_compat_off = "--compat=off" in norm_args or "--preset" in norm_args
-            if is_compat_off:
-                p_idx = (
-                    norm_args.index("--preset") + 1
-                    if "--preset" in norm_args
-                    else -1
-                )
-                eff_preset = (
-                    preset_name
-                    if preset_name is not None
-                    else (norm_args[p_idx] if 0 < p_idx < len(norm_args) else None)
-                )
+            p_idx = (
+                norm_args.index("--preset") + 1
+                if "--preset" in norm_args
+                else -1
+            )
+            eff_preset = (
+                preset_name
+                if preset_name is not None
+                else (norm_args[p_idx] if 0 < p_idx < len(norm_args) else None)
+            )
+            compat_tgt = detect_compat_target(norm_args, eff_preset)
+            is_compat_off = compat_tgt is not None
+            if compat_tgt is not None:
                 audit_compat_off_vcf(
                     label,
                     out_gz,
@@ -1250,11 +1372,15 @@ class RunCache:
                     is_gz_path=True,
                     is_paired=("|" in bam_spec),
                     is_pileup=is_pileup or ("-p" in norm_args),
+                    compat_target=compat_tgt,
                     preset_name=eff_preset,
-                    ob_mode=detect_ob_mode(norm_args),
+                    ob_mode=detect_ob_mode(norm_args, eff_preset),
+                    has_learned_ob=detect_learned_ob(norm_args, eff_preset),
                     noise_mode=detect_noise_mode(norm_args, eff_preset),
                     has_methylation=detect_methylation(norm_args),
+                    has_hotspot=detect_hotspot(norm_args),
                     query_region=query_region,
+                    check_bcftools_norm=(compat_tgt != "v1.1"),
                     stats=self.audit_stats,
                 )
             entry = CachedRun(out_path=out_gz, audited=is_compat_off)
@@ -2549,7 +2675,12 @@ def run_suite_presets(
         ([p.vdr_bin, "--preset", "amplicon", "-i", "-G", p.fa_hg19, "-b", amp_bam, amp_bed], ("--preset amplicon", "-i")),
         ([p.vdr_bin, "--preset", "ctdna", "-sp", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--amplicon-single-primer", "-a")),
         ([p.vdr_bin, "-orientation-bias", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--orientation-bias",)),
-        ([p.vdr_bin, "--orientation-bias=bad", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --orientation-bias", "annotate")),
+        ([p.vdr_bin, "--orientation-bias=bad", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --orientation-bias", "annotate", "learn", "off")),
+        ([p.vdr_bin, "--orientation-bias=learn:1.5", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --orientation-bias",)),
+        ([p.vdr_bin, "-hotspot", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--hotspot",)),
+        ([p.vdr_bin, "--hotspot=builtin:bad:1", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --hotspot",)),
+        ([p.vdr_bin, "--compat=v1.1", "--compat=v1.2", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Conflicting --compat targets", "v1.1", "v1.2")),
+        ([p.vdr_bin, "--parity", "--compat=v1.2", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Conflicting flags", "--parity", "v1.2")),
         ([p.vdr_bin, "-noise-model", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--noise-model",)),
         ([p.vdr_bin, "--noise-model=bad", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --noise-model", "annotate", "off")),
         ([p.vdr_bin, "-methylation", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--methylation",)),
@@ -3619,22 +3750,34 @@ def _verify_v06_somatic_sv_and_switch49_interop(
         preset_name=preset_name,
     )
     called_som_svs: list[tuple[str, int, int, str]] = []
+    explicit_sub_l_svs = 0
     with gzip.open(vdr_sv_gz, "rt", encoding="utf-8") as fh:
         vdr_sv_lines = [ln.rstrip("\n") for ln in fh]
     for ln in vdr_sv_lines:
         if not ln or ln.startswith("#"):
             continue
         sp = ln.split("\t")
+        kv_any = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
+        if sp[4].startswith("<") and sp[4] in ("<DEL>", "<DUP>", "<INS>", "<INV>"):
+            if abs(int(kv_any.get("SVLEN", "0"))) < 1000:
+                raise AssertionError(
+                    f"{tag_prefix}: Falsification 6 (< -L SA:Z non-symbolic): symbolic {sp[4]} leaked below -L 1000: {ln}"
+                )
         if sp[6] != "PASS" or "Somatic" not in sp[7]:
             continue
-        kv = dict(x.split("=", 1) for x in sp[7].split(";") if "=" in x)
+        kv = kv_any
         if sp[4].startswith("<"):
             if "SPLITREAD" not in kv or "SPANPAIR" not in kv:
                 raise AssertionError(f"{tag_prefix}: Switch 49 missing SPLITREAD/SPANPAIR on paired SV: {ln}")
             called_som_svs.append((sp[0], int(sp[1]), int(kv["END"]), sp[4][1:-1]))
         elif abs(len(sp[4]) - len(sp[3])) >= 50:
+            explicit_sub_l_svs += 1
             st = "DEL" if len(sp[3]) > len(sp[4]) else "INS"
             called_som_svs.append((sp[0], int(sp[1]), int(sp[1]) + len(sp[3]) - 1, st))
+    if explicit_sub_l_svs < 1:
+        raise AssertionError(
+            f"{tag_prefix}: Falsification 6 (< -L SA:Z non-symbolic): expected >= 1 explicit ACGT REF/ALT somatic event (50..999 bp, e.g. SV_153 94-bp DEL)"
+        )
 
     # Expected 4 intra-chromosomal somatic SV events in HG008 V0.6 chr20 windows:
     # SV_151 (21980692..22025084 DEL), SV_152/SV_197 (38428244..38429604 INV:DUP),
@@ -3789,10 +3932,22 @@ def run_suite_hifi(
     )
     if hifi_large_indels < 3:
         raise AssertionError(f"Modality 15 expected >= 3 concrete indels > 50 bp on HiFi, got {hifi_large_indels}")
-    hifi_map = _index_vcf_by_key(hifi_tiled_txt)
-    inv_key = ("chr20", 10807816, "T", "<INV>")
-    if inv_key not in hifi_map or hifi_map[inv_key][6] != "PASS" or "END=10808434;" not in hifi_map[inv_key][7]:
-        raise AssertionError(f"Modality 15 missing SA:Z inversion chr20:10807816 <INV>: {hifi_map.get(inv_key)}")
+    if any(
+        cols[4].startswith("<") and abs(int(dict(x.split("=", 1) for x in cols[7].split(";") if "=" in x).get("SVLEN", "0"))) < 1000
+        for ln in hifi_tiled_recs
+        for cols in [ln.split("\t")]
+    ):
+        raise AssertionError("Modality 15 Falsification 6: symbolic SV < -L 1000 leaked on HG002 Revio HiFi")
+    if not any(
+        10807815 <= int(cols[1]) <= 10807820
+        and len(cols[3]) == 618
+        and len(cols[4]) == 618
+        and cols[6] == "PASS"
+        and ";SPLITREAD=" in cols[7]
+        for ln in hifi_tiled_recs
+        for cols in [ln.split("\t")]
+    ):
+        raise AssertionError("Modality 15 missing explicit 618-bp SA:Z inversion (< -L 1000) near chr20:10807816")
 
     asm_txt = cache.run_text(
         "mod15_hg002_asm_meth",
@@ -4588,24 +4743,349 @@ def run_suite_v120(
     ont_metrics = run_suite_ont(p, cache, rtg_eval, metrics, metrics_lock)
     rna_metrics = run_suite_rnaseq(p, cache, rtg_eval, metrics, metrics_lock)
 
+    # -------------------------------------------------------------------------
+    # PR 3 Multi-Sample Positive & 6 Wild-Type Negative-Control Falsification Gates
+    # (`--hotspot` Policy B, `--orientation-bias=learn` NetAsym MAP EM, `--compat=v1.1|v1.2`)
+    # -------------------------------------------------------------------------
+    # Falsification 1: `SRR6109262` (`B7` WT duplex normal) 0 single-strand overhang / WT PASS FPs
+    # + paired `SRR6109255|SRR6109262` positive `VD=1` *TP53* R175H (`chr17:7675088 C>T`) rescue
+    b7_base_txt = cache.run_text(
+        "pr3_b7_wt_no_hs",
+        p.grch38_ref,
+        dup_normal,
+        ["-N", "B7", "--preset", "ctdna", "--orientation-bias", dup_bed],
+    )
+    b7_hs_txt = cache.run_text(
+        "pr3_b7_wt_hs_builtin",
+        p.grch38_ref,
+        dup_normal,
+        ["-N", "B7", "--preset", "ctdna", "--orientation-bias", "--hotspot=builtin", dup_bed],
+    )
+    b7_pass_base = {k for k, c in _index_vcf_by_key(b7_base_txt).items() if c[6] == "PASS"}
+    b7_hs_map = _index_vcf_by_key(b7_hs_txt)
+    b7_pass_hs = {k for k, c in b7_hs_map.items() if c[6] == "PASS"}
+    b7_vd_le2_pass = [
+        k for k, c in b7_hs_map.items()
+        if c[6] == "PASS" and int(dict(zip(c[8].split(":"), c[9].split(":")))["VD"]) <= 2
+    ]
+    if b7_pass_hs != b7_pass_base or b7_vd_le2_pass:
+        raise AssertionError(
+            f"Falsification 1 (SRR6109262 WT normal) failed: base_pass={b7_pass_base}, hs_pass={b7_pass_hs}, vd_le2_pass={b7_vd_le2_pass}"
+        )
+    pf1_hs_txt = cache.run_text(
+        "pr3_pf1_pair_hs_builtin",
+        p.grch38_ref,
+        dup_pair,
+        ["-N", "PF1|B7", "--preset", "ctdna", "--orientation-bias", "--hotspot=builtin", "--fisher", dup_bed],
+        kind="somatic",
+    )
+    pf1_hs_map = _index_vcf_by_key(pf1_hs_txt)
+    r175h_key = ("chr17", 7675088, "C", "T")
+    if (
+        r175h_key not in pf1_hs_map
+        or pf1_hs_map[r175h_key][6] != "PASS"
+        or "STATUS=StrongSomatic;" not in pf1_hs_map[r175h_key][7]
+        or ";VD=1;" not in pf1_hs_map[r175h_key][7]
+        or not (";HOTSPOT" in pf1_hs_map[r175h_key][7] or pf1_hs_map[r175h_key][7].startswith("HOTSPOT;"))
+    ):
+        raise AssertionError(
+            f"Modality 13 positive VD=1 *TP53* R175H rescue failed: {pf1_hs_map.get(r175h_key)}"
+        )
+
+    # Falsification 2: `SampleB_QGN1` WT non-duplex (`SampleB_QGN1.raw.bam`) 0 `VD=1` hotspot PASS FPs
+    # + `SampleB_QGN1.umi.bam` 0 extra `KnownNegatives_hg38.bed.gz` (`AF < 0.10`) hotspot PASS FPs
+    sb_raw_hs_txt = cache.run_text(
+        "pr3_sampleb_raw_hs",
+        p.grch38_ref,
+        str(umi_dir / "SampleB_QGN1.raw.bam"),
+        ["-N", "SampleB_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "--hotspot=builtin", spe_bed],
+        kind="amplicon",
+    )
+    sb_raw_vd1_pass = [
+        k for k, c in _index_vcf_by_key(sb_raw_hs_txt).items()
+        if c[6] == "PASS" and int(dict(zip(c[8].split(":"), c[9].split(":")))["VD"]) == 1
+    ]
+    if sb_raw_vd1_pass:
+        raise AssertionError(
+            f"Falsification 2 (SampleB_QGN1.raw.bam non-duplex WT) leaked VD=1 hotspot PASS calls: {sb_raw_vd1_pass[:5]}"
+        )
+    sb_umi_no_hs_txt = cache.run_text(
+        "pr3_sampleb_umi_no_hs",
+        p.grch38_ref,
+        str(umi_dir / "SampleB_QGN1.umi.bam"),
+        ["-N", "SampleB_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", spe_bed],
+        kind="amplicon",
+    )
+    sb_umi_hs_txt = cache.run_text(
+        "pr3_sampleb_umi_hs",
+        p.grch38_ref,
+        str(umi_dir / "SampleB_QGN1.umi.bam"),
+        ["-N", "SampleB_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", "--hotspot=builtin", spe_bed],
+        kind="amplicon",
+    )
+    kn_v120: dict[str, list[tuple[int, int]]] = {}
+    with gzip.open(os.path.join(str(p.wave4_dir), "raw", "KnownNegatives_hg38.bed.gz"), "rt", encoding="utf-8") as fh:
+        for ln in fh:
+            if not ln.startswith("#") and ln.strip():
+                sp = ln.rstrip("\n").split("\t")
+                kn_v120.setdefault(sp[0], []).append((int(sp[1]), int(sp[2])))
+    for c_k in kn_v120:
+        kn_v120[c_k].sort()
+
+    def _in_kn_v120(chrom: str, pos1: int) -> bool:
+        ivs = kn_v120.get(chrom, [])
+        idx = bisect.bisect_left(ivs, (pos1, -1))
+        return any(
+            ivs[j][0] < pos1 <= ivs[j][1]
+            for j in range(max(0, idx - 2), min(len(ivs), idx + 3))
+        )
+
+    sb_kn_base = {
+        k for k, c in _index_vcf_by_key(sb_umi_no_hs_txt).items()
+        if c[6] == "PASS" and float(dict(x.split("=", 1) for x in c[7].split(";") if "=" in x)["AF"]) < 0.10 and _in_kn_v120(k[0], k[1])
+    }
+    sb_kn_hs = {
+        k for k, c in _index_vcf_by_key(sb_umi_hs_txt).items()
+        if c[6] == "PASS" and float(dict(x.split("=", 1) for x in c[7].split(";") if "=" in x)["AF"]) < 0.10 and _in_kn_v120(k[0], k[1])
+    }
+    if sb_kn_hs - sb_kn_base:
+        raise AssertionError(
+            f"Falsification 2 (SampleB_QGN1.umi.bam KnownNegatives) leaked extra hotspot PASS FPs: {sorted(sb_kn_hs - sb_kn_base)}"
+        )
+
+    # Falsification 3: `COLO829` melanoma UV `SBS7` `C>T` control (`colo829_s1a/s1b/s1c`) — 0 somatic PASS SNVs lost
+    grch37_full_fa = str(p.g4_dir / "ref" / "grch37" / "human_g1k_v37.fasta")
+    mm_colo_dir = p.g4_dir / "multimodal"
+    colo_som_preserved = 0
+    for c_lbl, c_reg in (
+        ("s1a", "1:10000001-10200000"),
+        ("s1b", "3:10000001-10200000"),
+        ("s1c", "20:45000001-45200000"),
+    ):
+        c_pair = f"{mm_colo_dir / f'colo829_{c_lbl}_tumor.bam'}|{mm_colo_dir / f'colo829_{c_lbl}_normal.bam'}"
+        c_txt = cache.run_text(
+            f"pr3_colo829_{c_lbl}_learn_ob",
+            grch37_full_fa,
+            c_pair,
+            ["-N", f"COLO829_{c_lbl}|COLO829BL_{c_lbl}", "--preset", "wes", "--fisher", "-R", c_reg],
+            kind="somatic",
+        )
+        for c_cols in _index_vcf_by_key(c_txt).values():
+            if "STATUS=StrongSomatic;" in c_cols[7] or "STATUS=LikelySomatic;" in c_cols[7]:
+                if "OrientationBias" in c_cols[6].split(";"):
+                    raise AssertionError(
+                        f"Falsification 3 (COLO829 {c_lbl} UV SBS7 control) falsely filtered somatic call: {c_cols[:8]}"
+                    )
+                if c_cols[6] == "PASS":
+                    colo_som_preserved += 1
+    if colo_som_preserved < 1:
+        raise AssertionError("Falsification 3 expected >= 1 somatic PASS call across COLO829 s1a..s1c")
+
+    # Falsification 4: SEQC2 `HCC1395|HCC1395BL` (`0h` fresh-frozen) + `FFX` (`2h`, `6h`, `24h`) timecourse
+    # + `SampleB_FFPE_ILM_24h` under default `--preset wes` (`--orientation-bias=learn` NetAsym MAP EM):
+    # 0 truth somatic TPs lost across 0h/2h/6h/24h (preserving skewed `chr17:82107530 C>A`), adaptive FFPE priors,
+    # and >2x 24h FFPE somatic FP removal vs fixed `0.10:0.80:0.01` + `rtg vcfeval` on `FFX_24h`.
+    seqc2_win7_bed = os.path.join(p.work_tmp, "pr3_seqc2_win7.bed")
+    with open(seqc2_win7_bed, "w", encoding="utf-8") as fh:
+        fh.write(
+            "chr11\t6400000\t6459439\tslice_1\n"
+            "chr12\t6960000\t7100000\tslice_2\n"
+            "chr17\t74820000\t74910000\tslice_3\n"
+            "chr17\t82050000\t82160000\tslice_4\n"
+            "chr22\t50250000\t50350000\tslice_5\n"
+            "chr7\t150900000\t151050000\tslice_6\n"
+            "chr9\t137100000\t137250000\tslice_7\n"
+        )
+    hc_ffpe_ivs: dict[str, list[tuple[int, int]]] = {}
+    with open(ffpe_eval_bed, "r", encoding="utf-8") as fh:
+        for ln in fh:
+            if ln.strip() and not ln.startswith("#"):
+                sp = ln.split("\t")
+                hc_ffpe_ivs.setdefault(sp[0], []).append((int(sp[1]), int(sp[2])))
+    for ck in hc_ffpe_ivs:
+        hc_ffpe_ivs[ck].sort()
+    seqc2_truth_set: set[tuple[str, int, str, str]] = set()
+    with gzip.open(os.path.join(str(p.g4_dir), "seqc2", "truth", "truth.vcf.gz"), "rt", encoding="utf-8") as fh:
+        for ln in fh:
+            if not ln.startswith("#") and ln.strip():
+                sp = ln.split("\t")
+                seqc2_truth_set.add((sp[0], int(sp[1]), sp[3], sp[4]))
+
+    def _in_hc_ffpe(chrom: str, pos1: int) -> bool:
+        ivs = hc_ffpe_ivs.get(chrom, [])
+        idx = bisect.bisect_left(ivs, (pos1, -1))
+        return any(
+            ivs[j][0] < pos1 <= ivs[j][1]
+            for j in range(max(0, idx - 2), min(len(ivs), idx + 3))
+        )
+
+    def _parse_ct_ga_prior(vcf_txt: str) -> float:
+        hdr = next(ln for ln in vcf_txt.splitlines() if ln.startswith("##VarDictRustOrientationPrior="))
+        tot = 0.0
+        for kv in hdr.split("=", 1)[1].split(";"):
+            if kv.startswith(("C>T=", "G>A=")):
+                a_s, b_s = kv.split("=", 1)[1].split(":", 1)
+                tot += float(a_s) + float(b_s)
+        return tot
+
+    def _eval_win7(vcf_txt: str) -> tuple[int, int, int]:
+        tp_cnt = lost_tp = cut_fp = 0
+        for k, c in _index_vcf_by_key(vcf_txt).items():
+            if not ("STATUS=StrongSomatic;" in c[7] or "STATUS=LikelySomatic;" in c[7]) or not _in_hc_ffpe(k[0], k[1]):
+                continue
+            is_tp = k in seqc2_truth_set
+            if c[6] == "PASS" and is_tp:
+                tp_cnt += 1
+            elif c[6] == "OrientationBias":
+                if is_tp:
+                    tp_cnt += 1
+                    lost_tp += 1
+                else:
+                    cut_fp += 1
+        return tp_cnt, lost_tp, cut_fp
+
+    hcc_0h_pair = f"{p.g4_dir / 'seqc2' / 'HCC1395.bam'}|{p.g4_dir / 'seqc2' / 'HCC1395BL.bam'}"
+    ffx_2h_pair = f"{ffpe_dir / 'FFX_IL_T_2h_1.slice.bam'}|{ffpe_dir / 'FFX_IL_N_2h_2.slice.bam'}"
+    ffx_6h_pair = f"{ffpe_dir / 'FFX_IL_T_6h_1.slice.bam'}|{ffpe_dir / 'FFX_IL_N_6h_2.slice.bam'}"
+    vcf_0h_lrn = cache.run_text(
+        "pr3_seqc2_0h_lrn", p.grch38_ref, hcc_0h_pair,
+        ["-N", "SEQC2_T|SEQC2_N", "--preset", "wes", "--vcf-min-vd", "3", "--fisher", seqc2_win7_bed],
+        kind="somatic",
+    )
+    vcf_2h_lrn = cache.run_text(
+        "pr3_seqc2_2h_lrn", p.grch38_ref, ffx_2h_pair,
+        ["-N", "SEQC2_T|SEQC2_N", "--preset", "wes", "--vcf-min-vd", "3", "--fisher", seqc2_win7_bed],
+        kind="somatic",
+    )
+    vcf_6h_lrn = cache.run_text(
+        "pr3_seqc2_6h_lrn", p.grch38_ref, ffx_6h_pair,
+        ["-N", "SEQC2_T|SEQC2_N", "--preset", "wes", "--vcf-min-vd", "3", "--fisher", seqc2_win7_bed],
+        kind="somatic",
+    )
+    vcf_24h_lrn = cache.run_text(
+        "pr3_seqc2_24h_lrn_full", p.grch38_ref, ffpe_pair,
+        ["-N", "FFX_T|FFX_N", "--preset", "wes", "--vcf-min-vd", "3", "--fisher", ffpe_bed],
+        kind="somatic",
+    )
+    tp_0h, lost_0h, cut_0h = _eval_win7(vcf_0h_lrn)
+    _, lost_2h, _ = _eval_win7(vcf_2h_lrn)
+    _, lost_6h, cut_6h = _eval_win7(vcf_6h_lrn)
+    _, lost_24h, cut_24h_lrn = _eval_win7(vcf_24h_lrn)
+    _, _, cut_24h_fix = _eval_win7(ffpe_ob_raw_txt)
+    deam_0h = _parse_ct_ga_prior(vcf_0h_lrn)
+    deam_2h = _parse_ct_ga_prior(vcf_2h_lrn)
+    deam_6h = _parse_ct_ga_prior(vcf_6h_lrn)
+    deam_24h = _parse_ct_ga_prior(vcf_24h_lrn)
+    if (
+        (lost_0h, lost_2h, lost_6h, lost_24h) != (0, 0, 0, 0)
+        or ("chr17", 82107530, "C", "A") not in _index_vcf_by_key(vcf_0h_lrn)
+        or _index_vcf_by_key(vcf_0h_lrn)[("chr17", 82107530, "C", "A")][6] != "PASS"
+        or not (deam_0h < deam_2h < deam_24h < deam_6h)
+        or cut_0h < 2
+        or cut_6h < 3
+        or cut_24h_lrn <= cut_24h_fix * 2
+    ):
+        raise AssertionError(
+            f"Falsification 4 (SEQC2 0h/2h/6h/24h Learned NetAsym) failed: lost={(lost_0h, lost_2h, lost_6h, lost_24h)}, "
+            f"deam={(deam_0h, deam_2h, deam_24h, deam_6h)}, cuts=(0h={cut_0h}, 6h={cut_6h}, 24h_lrn={cut_24h_lrn} vs fix={cut_24h_fix})"
+        )
+    ffpe_lrn_som_gz = _write_somatic_pass_gz("mod14_ffpe_lrn", vcf_24h_lrn)
+    ffpe_rtg_lrn, _, _, _ = rtg_eval.run_vcfeval(
+        "mod14_ffpe_lrn", ffpe_truth_gz, ffpe_lrn_som_gz, ffpe_eval_bed, p.sdf_d1vd1,
+        squash_ploidy=True, sample_arg="TUMOR,FFX_T",
+    )
+    if ffpe_rtg_lrn[0] != ffpe_rtg_ann[0] or ffpe_rtg_lrn[1] >= ffpe_rtg_ob[1]:
+        raise AssertionError(
+            f"Falsification 4 FFX_24h Learned NetAsym rtg vcfeval failed: lrn={ffpe_rtg_lrn} vs fixed={ffpe_rtg_ob} vs ann={ffpe_rtg_ann}"
+        )
+
+    sb_win8_bed = os.path.join(p.work_tmp, "pr3_sampleb_win8.bed")
+    with open(sb_win8_bed, "w", encoding="utf-8") as fh:
+        fh.write(
+            "chr1\t119910000\t119950000\toncopanel_1\n"
+            "chr6\t41900000\t42000000\toncopanel_2\n"
+            "chr6\t117300000\t117350000\toncopanel_3\n"
+            "chr7\t55100000\t55250000\toncopanel_4\n"
+            "chr7\t92800000\t92900000\toncopanel_5\n"
+            "chr7\t106800000\t106900000\toncopanel_6\n"
+            "chr7\t116700000\t116800000\toncopanel_7\n"
+            "chr17\t7660000\t7690000\toncopanel_8\n"
+        )
+    sb_lrn_txt = cache.run_text(
+        "pr3_sampleb_ffpe_lrn", p.grch38_ref, ffpe_sampleb_bam,
+        ["-N", "SampleB_FFPE_24h", "--preset", "wes", sb_win8_bed],
+    )
+    deam_sb = _parse_ct_ga_prior(sb_lrn_txt)
+    sb_lrn_cut = sum(1 for c in _index_vcf_by_key(sb_lrn_txt).values() if "OrientationBias" in c[6].split(";"))
+    if deam_sb <= 0.25 or deam_sb <= deam_0h or sb_lrn_cut < 1:
+        raise AssertionError(
+            f"Falsification 4 SampleB_FFPE_24h Learned NetAsym failed: deam_sb={deam_sb:.4f} vs 0h={deam_0h:.4f}, cut={sb_lrn_cut}"
+        )
+
+    # Falsification 5: `--compat=v1.1` (32 switches) vs `--compat=v1.2` (49 switches) pinning on `SRR6109255|SRR6109262`
+    dup_v11_txt = cache.run_text(
+        "pr3_dup_compat_v11",
+        p.grch38_ref,
+        dup_pair,
+        ["-N", "PF1|B7", "--preset", "ctdna", "--compat=v1.1", "--fisher", dup_bed],
+        kind="somatic",
+    )
+    dup_v12_txt = cache.run_text(
+        "pr3_dup_compat_v12",
+        p.grch38_ref,
+        dup_pair,
+        ["-N", "PF1|B7", "--preset", "ctdna", "--compat=v1.2", "--fisher", dup_bed],
+        kind="somatic",
+    )
+    dup_off_lrn_txt = cache.run_text(
+        "pr3_dup_compat_off_lrn",
+        p.grch38_ref,
+        dup_pair,
+        ["-N", "PF1|B7", "--preset", "ctdna", "--fisher", dup_bed],
+        kind="somatic",
+    )
+    m_v11 = _index_vcf_by_key(dup_v11_txt)
+    m_v12 = _index_vcf_by_key(dup_v12_txt)
+    m_off_lrn = _index_vcf_by_key(dup_off_lrn_txt)
+    fmt_v11 = dict(zip(m_v11[r248q_key][8].split(":"), m_v11[r248q_key][9].split(":")))
+    fmt_v12 = dict(zip(m_v12[r248q_key][8].split(":"), m_v12[r248q_key][9].split(":")))
+    vd_v11, vd_v12 = int(fmt_v11["VD"]), int(fmt_v12["VD"])
+    if (
+        "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
+        or "##VarDictRustCompat=v1.2\n##VarDictRustPreset=ctdna\n" not in dup_v12_txt
+        or vd_v11 != vd_r248q_vj
+        or vd_v12 != vd_r248q_s42
+        or fmt_v11["PSTD"] != "1"
+        or float(fmt_v12["PSTD"]) <= 1.0
+        or m_v12 != m_off_lrn
+    ):
+        raise AssertionError(
+            f"Falsification 5 (--compat=v1.1 vs v1.2) failed: fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), fmt_v12={fmt_v12} (exp VD={vd_r248q_s42})"
+        )
+
     with metrics_lock:
         metrics["v120"] = {
             "mod13_r248q_vd_s42": vd_r248q_s42,
             "mod13_r248q_vd_vj": vd_r248q_vj,
+            "mod13_r175h_vd1_rescued": True,
             "mod13_duplex_raw_som_pass": raw_som_pass,
             "mod13_duplex_cons_som_pass": dup_som_pass,
             "mod13_spe_raw_suppressed_calls": spe_raw_suppressed_total,
             "mod13_spe_mi_rescued_loci": spe_mi_rescued_total,
             "mod14_ffpe_ob_flagged": ffpe_ob_flagged,
             "mod14_ffpe_rtg_ob": ffpe_rtg_ob,
+            "mod14_ffpe_rtg_lrn": ffpe_rtg_lrn,
             "mod14_ffpe_rtg_ann": ffpe_rtg_ann,
+            "mod14_seqc2_0h_tp_preserved": tp_0h,
+            "mod14_colo829_somatic_pass": colo_som_preserved,
             **hifi_metrics,
             **ont_metrics,
             **rna_metrics,
         }
     print(
-        f"  [PASS v1.2.0 Modalities 13-17] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, duplex {raw_som_pass}->{dup_som_pass} som PASS, SPE -{spe_raw_suppressed_total} raw / +{spe_mi_rescued_total} MI loci) | "
-        f"FFPE({ffpe_ob_flagged} OB, FFX FP {ffpe_rtg_ann[1]}->{ffpe_rtg_ob[1]} @ {ffpe_rtg_ob[0]} TP, SampleB OB->PASS) | "
+        f"  [PASS v1.2.0 Modalities 12-17 + 6 Falsification Gates] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, R175H VD=1 HOTSPOT PASS, B7/SampleB 0 WT FP) | "
+        f"FFPE(FFX 24h FP {ffpe_rtg_ann[1]}->{ffpe_rtg_ob[1]}->{ffpe_rtg_lrn[1]} @ {ffpe_rtg_lrn[0]} TP, 0h/2h/6h/24h & COLO829 0 TP lost) | "
+        f"compat(v1.1={vd_v11} vs v1.2={vd_v12}) | "
         f"HiFi(HG002 {hifi_metrics['mod15_hifi_gt_tp']} TP, FP {hifi_metrics['mod15_hifi_nmoff_fp']}->{hifi_metrics['mod15_hifi_gt_fp']}) | "
         f"ONT/ONT-UL(HG008 {ont_metrics['mod16_ont_som_rtg_tp']} TP, FP {ont_metrics['mod16_ont_som_nmoff_fp']}->{ont_metrics['mod16_ont_som_rtg_fp']}, ONT-UL {ont_metrics['mod16_ont_ul_gt_tp']} TP) | "
         f"RNA-Seq(GM24385 {rna_metrics['mod17_gm24385_tp']} TP & GM26105 {rna_metrics['mod17_gm26105_tp']} TP)"

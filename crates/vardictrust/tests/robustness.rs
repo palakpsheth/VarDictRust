@@ -10981,3 +10981,359 @@ fn cli_noise_model_and_methylation_subprocess_e2e_and_parity_silence() {
         );
     }
 }
+
+/// Real-data provenance: CRISPR-DS *TP53* R248Q duplex slice (`tp53_r248q`, `SRR6109255`,
+/// `chr17:7673791-7674433`) and FDA SEQC2 24h FFPE WES slice (`seqc2_ffpe_6983641`,
+/// `FFX_IL_T_24h_1`, `chr12:6983350-6983820`) from `fixtures/v120/v120_real_loci.tsv.gz`,
+/// verifying subprocess CLI wiring of `--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]`,
+/// `--compat=v1.1|v1.2|off`, and `--orientation-bias=learn[:MAX_FDR]|off`.
+#[test]
+fn v120_pr3_cli_hotspot_compat_pins_and_learned_ob_subprocess_e2e() {
+    use noodles::sam;
+    use std::io::Read as _;
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let gz_path = workspace_root().join("fixtures/v120/v120_real_loci.tsv.gz");
+    let mut decoder = flate2::read::GzDecoder::new(std::fs::File::open(&gz_path).unwrap());
+    let mut tsv = String::new();
+    decoder.read_to_string(&mut tsv).unwrap();
+
+    // 1. Load real `tp53_r248q` duplex slice (`chr17:7673791-7674433`, somatic allele at 7674109 G>A -> local 319 G>A)
+    let mut tp53_start1 = 0usize;
+    let mut tp53_ref = String::new();
+    let mut tp53_t_sams: Vec<String> = Vec::new();
+    let mut tp53_n_sams: Vec<String> = Vec::new();
+    let mut ffpe_start1 = 0usize;
+    let mut ffpe_ref = String::new();
+    let mut ffpe_sams: Vec<String> = Vec::new();
+    for line in tsv.lines() {
+        if let Some(rest) = line.strip_prefix("REF\ttp53_r248q\t") {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            tp53_start1 = parts[1].parse().unwrap();
+            tp53_ref = parts[3].to_string();
+        } else if let Some(sam_row) = line.strip_prefix("SAM\ttp53_r248q_tumor\t") {
+            tp53_t_sams.push(sam_row.to_string());
+        } else if let Some(sam_row) = line.strip_prefix("SAM\ttp53_r248q_normal\t") {
+            tp53_n_sams.push(sam_row.to_string());
+        } else if let Some(rest) = line.strip_prefix("REF\tseqc2_ffpe_6983641\t") {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            ffpe_start1 = parts[1].parse().unwrap();
+            ffpe_ref = parts[3].to_string();
+        } else if let Some(sam_row) = line.strip_prefix("SAM\tseqc2_ffpe_6983641\t") {
+            ffpe_sams.push(sam_row.to_string());
+        }
+    }
+    assert!(!tp53_ref.is_empty() && !tp53_t_sams.is_empty() && !tp53_n_sams.is_empty());
+    assert!(!ffpe_ref.is_empty() && ffpe_sams.len() == 126);
+
+    let tp53_fa = dir.path().join("tp53_local.fa");
+    std::fs::write(&tp53_fa, format!(">chr17\n{tp53_ref}\n")).unwrap();
+    std::fs::write(
+        dir.path().join("tp53_local.fa.fai"),
+        format!(
+            "chr17\t{}\t7\t{}\t{}\n",
+            tp53_ref.len(),
+            tp53_ref.len(),
+            tp53_ref.len() + 1
+        ),
+    )
+    .unwrap();
+
+    let tp53_shift = tp53_start1 - 1;
+    let local_tp53_snv = 7_674_109usize - tp53_shift; // 319 G>A
+    let shift_tp53_rows = |rows: &[String]| -> String {
+        let mut doc = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr17\tLN:{}\n",
+            tp53_ref.len()
+        );
+        let mut shifted: Vec<(usize, String)> = rows
+            .iter()
+            .map(|s| {
+                let mut cols: Vec<String> = s.split('\t').map(String::from).collect();
+                let pos_l = cols[3].parse::<usize>().unwrap() - tp53_shift;
+                cols[3] = pos_l.to_string();
+                if let Ok(pnext) = cols[7].parse::<usize>() {
+                    if pnext > tp53_shift {
+                        cols[7] = (pnext - tp53_shift).clamp(1, tp53_ref.len()).to_string();
+                    }
+                }
+                (pos_l, cols.join("\t"))
+            })
+            .collect();
+        shifted.sort_by_key(|(p, _)| *p);
+        for (_, r) in &shifted {
+            doc.push_str(r);
+            doc.push('\n');
+        }
+        doc
+    };
+
+    let tp53_bam = dir.path().join("tp53_local.bam");
+    let tp53_vd1_bam = dir.path().join("tp53_vd1_duplex.bam");
+    {
+        let t_doc = shift_tp53_rows(&tp53_t_sams);
+        let mut rdr = sam::io::Reader::new(std::io::Cursor::new(t_doc.as_bytes()));
+        let hdr = rdr.read_header().unwrap();
+        let t_recs: Vec<sam::alignment::record_buf::RecordBuf> =
+            rdr.record_bufs(&hdr).map(|r| r.unwrap()).collect();
+        write_indexed_bam(&tp53_bam, "chr17", tp53_ref.len(), &t_recs).unwrap();
+
+        // Build real `VD=1` per-base duplex-confirmed (`ad:B:S` + `bd:B:S`) BAM keeping 1 PF1 alt molecule + 3 B7 WT molecules
+        let n_doc = shift_tp53_rows(&tp53_n_sams);
+        let mut nrdr = sam::io::Reader::new(std::io::Cursor::new(n_doc.as_bytes()));
+        let nhdr = nrdr.read_header().unwrap();
+        let mut vd1_recs: Vec<sam::alignment::record_buf::RecordBuf> =
+            nrdr.record_bufs(&nhdr).map(|r| r.unwrap()).collect();
+        let mut pf1_pair_reads = 0usize;
+        for rec in t_recs {
+            if rec.name().map(|n| -> &[u8] { n.as_ref() }) == Some(b"PF1:54791".as_slice()) {
+                pf1_pair_reads += 1;
+                vd1_recs.push(rec);
+            }
+        }
+        assert_eq!(pf1_pair_reads, 2);
+        vd1_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+        write_indexed_bam(&tp53_vd1_bam, "chr17", tp53_ref.len(), &vd1_recs).unwrap();
+    }
+
+    let tp53_reg = format!("chr17:{}-{}", local_tp53_snv - 30, local_tp53_snv + 30);
+
+    // 1a. `--compat=v1.1` vs `--compat=v1.2` header & switch pinning on real `tp53_r248q`
+    let v11_out = base_cmd()
+        .arg("-G")
+        .arg(&tp53_fa)
+        .arg("-b")
+        .arg(&tp53_bam)
+        .args(["-R", &tp53_reg, "--compat=v1.1", "-f", "0.001", "-th", "1"])
+        .output()
+        .unwrap();
+    assert!(v11_out.status.success());
+    let v11_vcf = String::from_utf8(v11_out.stdout).unwrap();
+    assert!(v11_vcf.contains("##VarDictRustCompat=v1.1\n"));
+    assert!(!v11_vcf.contains("##VarDictRustCompat=off\n"));
+    assert!(
+        !v11_vcf.contains(";END="),
+        "v1.1 includes Switch 31 omit_nonsv_vcf_end"
+    );
+    assert!(
+        v11_vcf.contains(";PSTD=1;"),
+        "v1.1 must preserve binary PSTD=1 (Switch 48 is v1.2+):\n{v11_vcf}"
+    );
+
+    let v12_out = base_cmd()
+        .arg("-G")
+        .arg(&tp53_fa)
+        .arg("-b")
+        .arg(&tp53_bam)
+        .args(["-R", &tp53_reg, "--compat=v1.2", "-f", "0.001", "-th", "1"])
+        .output()
+        .unwrap();
+    assert!(v12_out.status.success());
+    let v12_vcf = String::from_utf8(v12_out.stdout).unwrap();
+    assert!(v12_vcf.contains("##VarDictRustCompat=v1.2\n"));
+    assert!(
+        !v12_vcf.contains(";PSTD=1;"),
+        "v1.2 must enable Switch 48 continuous PSTD:\n{v12_vcf}"
+    );
+
+    // 1b. `--hotspot=<custom.vcf>` Policy B rescues per-base duplex `VD=1` TP53 SNV with `PASS` + `INFO/HOTSPOT`
+    let hs_vcf_path = dir.path().join("custom_tp53_hotspot.vcf");
+    let hs_vcf_body = format!(
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr17\t{local_tp53_snv}\t.\tG\tA\t.\t.\t.\n"
+    );
+    std::fs::write(&hs_vcf_path, &hs_vcf_body).unwrap();
+
+    let hs_arg = format!("--hotspot={}", hs_vcf_path.display());
+    let hs_out = base_cmd()
+        .arg("-G")
+        .arg(&tp53_fa)
+        .arg("-b")
+        .arg(&tp53_vd1_bam)
+        .args([
+            "-R",
+            &tp53_reg,
+            "--preset",
+            "ctdna",
+            "--vcf-min-depth",
+            "4",
+            &hs_arg,
+            "-th",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        hs_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&hs_out.stderr)
+    );
+    let hs_vcf = String::from_utf8(hs_out.stdout).unwrap();
+    assert!(hs_vcf.contains("##INFO=<ID=HOTSPOT,Number=0,Type=Flag,"));
+    let r248q_row = hs_vcf
+        .lines()
+        .find(|l| l.starts_with(&format!("chr17\t{local_tp53_snv}\t.\tG\tA\t")))
+        .unwrap_or_else(|| panic!("expected VD=1 duplex TP53 SNV rescue:\n{hs_vcf}"));
+    assert_eq!(r248q_row.split('\t').nth(6), Some("PASS"));
+    assert!(
+        r248q_row.contains(";HOTSPOT") || r248q_row.contains("\tHOTSPOT;"),
+        "expected INFO/HOTSPOT flag on rescued R248Q: {r248q_row}"
+    );
+
+    // Input-collision guard: `--output <custom_hotspot.vcf>` must fail fast without clobbering `<custom_hotspot.vcf>`
+    let collide_out = base_cmd()
+        .arg("-G")
+        .arg(&tp53_fa)
+        .arg("-b")
+        .arg(&tp53_vd1_bam)
+        .args(["-R", &tp53_reg, "--preset", "ctdna", &hs_arg, "--output"])
+        .arg(&hs_vcf_path)
+        .output()
+        .unwrap();
+    assert!(!collide_out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&hs_vcf_path).unwrap(),
+        hs_vcf_body,
+        "custom --hotspot file must never be truncated on --output collision"
+    );
+
+    // `--hotspot=builtin` on partial 1-contig FASTA fails cleanly with actionable `.fai` message
+    let builtin_partial = base_cmd()
+        .arg("-G")
+        .arg(&tp53_fa)
+        .arg("-b")
+        .arg(&tp53_vd1_bam)
+        .args(["-R", &tp53_reg, "--preset", "ctdna", "--hotspot=builtin"])
+        .output()
+        .unwrap();
+    assert!(!builtin_partial.status.success() && builtin_partial.status.code() != Some(101));
+    assert!(
+        String::from_utf8_lossy(&builtin_partial.stderr)
+            .contains("--hotspot=builtin rejected reference contig 'chr17'"),
+        "got stderr: {}",
+        String::from_utf8_lossy(&builtin_partial.stderr)
+    );
+
+    // 2. `--preset wes` default `Learned` (`NetAsym12`) vs `--orientation-bias=off` on real SEQC2 24h FFPE
+    let ffpe_fa = dir.path().join("ffpe_local.fa");
+    std::fs::write(&ffpe_fa, format!(">chr12\n{ffpe_ref}\n")).unwrap();
+    std::fs::write(
+        dir.path().join("ffpe_local.fa.fai"),
+        format!(
+            "chr12\t{}\t7\t{}\t{}\n",
+            ffpe_ref.len(),
+            ffpe_ref.len(),
+            ffpe_ref.len() + 1
+        ),
+    )
+    .unwrap();
+    let ffpe_shift = ffpe_start1 - 1;
+    let mut ffpe_sam_doc = format!(
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr12\tLN:{}\n",
+        ffpe_ref.len()
+    );
+    let mut ffpe_shifted: Vec<(usize, String)> = ffpe_sams
+        .iter()
+        .map(|s| {
+            let mut cols: Vec<String> = s.split('\t').map(String::from).collect();
+            let pos_l = cols[3].parse::<usize>().unwrap() - ffpe_shift;
+            cols[3] = pos_l.to_string();
+            if let Ok(pnext) = cols[7].parse::<usize>() {
+                if pnext > 0 {
+                    cols[7] = pnext
+                        .saturating_sub(ffpe_shift)
+                        .clamp(1, ffpe_ref.len())
+                        .to_string();
+                }
+            }
+            (pos_l, cols.join("\t"))
+        })
+        .collect();
+    ffpe_shifted.sort_by_key(|(p, _)| *p);
+    for (_, r) in &ffpe_shifted {
+        ffpe_sam_doc.push_str(r);
+        ffpe_sam_doc.push('\n');
+    }
+    let ffpe_bam = dir.path().join("ffpe_local.bam");
+    {
+        let mut rdr = sam::io::Reader::new(std::io::Cursor::new(ffpe_sam_doc.as_bytes()));
+        let hdr = rdr.read_header().unwrap();
+        let recs: Vec<sam::alignment::record_buf::RecordBuf> =
+            rdr.record_bufs(&hdr).map(|r| r.unwrap()).collect();
+        write_indexed_bam(&ffpe_bam, "chr12", ffpe_ref.len(), &recs).unwrap();
+    }
+    let ffpe_bed = dir.path().join("ffpe_local.bed");
+    std::fs::write(&ffpe_bed, "chr12\t200\t360\tSEQC2_FFPE\n").unwrap();
+
+    let wes_learn_out = base_cmd()
+        .arg("-G")
+        .arg(&ffpe_fa)
+        .arg("-b")
+        .arg(&ffpe_bam)
+        .args([
+            "--preset",
+            "wes",
+            "--compat=v1.2",
+            "--vcf-min-vd",
+            "2",
+            "-f",
+            "0.01",
+            "-th",
+            "1",
+        ])
+        .arg(&ffpe_bed)
+        .output()
+        .unwrap();
+    assert!(wes_learn_out.status.success());
+    let wes_learn_vcf = String::from_utf8(wes_learn_out.stdout).unwrap();
+    assert!(wes_learn_vcf.contains("##VarDictRustCompat=v1.2\n##VarDictRustPreset=wes\n##VarDictRustOrientationPrior=model=NetAsym12;"));
+    assert!(wes_learn_vcf.contains(
+        r#"##FILTER=<ID=OrientationBias,Description="Sample-adaptive NetAsym 12-channel MAP EM read-pair orientation artifact (OBP < 0.05)">"#
+    ));
+
+    let wes_ob_off_out = base_cmd()
+        .arg("-G")
+        .arg(&ffpe_fa)
+        .arg("-b")
+        .arg(&ffpe_bam)
+        .args([
+            "--preset",
+            "wes",
+            "--orientation-bias=off",
+            "--vcf-min-vd",
+            "2",
+            "-f",
+            "0.01",
+            "-th",
+            "1",
+        ])
+        .arg(&ffpe_bed)
+        .output()
+        .unwrap();
+    assert!(wes_ob_off_out.status.success());
+    let wes_ob_off_vcf = String::from_utf8(wes_ob_off_out.stdout).unwrap();
+    assert!(!wes_ob_off_vcf.contains("VarDictRustOrientationPrior"));
+    assert!(!wes_ob_off_vcf.contains("ID=OrientationBias,"));
+    assert!(!wes_ob_off_vcf.contains("ID=OBP,"));
+    assert!(!wes_ob_off_vcf.contains("ID=F1R2,"));
+
+    // 3. Negative CLI flag combinations exit cleanly (non-zero, != 101)
+    for bad_argv in [
+        &["-hotspot", "-R", "chr17:400-460"][..],
+        &["--compat=v1.1", "--compat=v1.2", "-R", "chr17:400-460"][..],
+        &["--parity", "--compat=v1.2", "-R", "chr17:400-460"][..],
+        &["--orientation-bias=learn:1.5", "-R", "chr17:400-460"][..],
+    ] {
+        let bad_res = base_cmd()
+            .arg("-G")
+            .arg(&tp53_fa)
+            .arg("-b")
+            .arg(&tp53_bam)
+            .args(bad_argv)
+            .output()
+            .unwrap();
+        assert!(
+            !bad_res.status.success() && bad_res.status.code() != Some(101),
+            "expected clean error on {bad_argv:?}"
+        );
+    }
+}

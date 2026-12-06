@@ -149,7 +149,7 @@ def verify_bgzf_header(gz_path: str) -> int:
     return blocks
 
 
-def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_path: str = "", query_reg: str = "", var_text: str = "") -> int:
+def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_path: str = "", query_reg: str = "", var_text: str = "", compat_target: str = "off") -> int:
     hdrs = []
     recs = []
     for line in vcf_text.splitlines():
@@ -157,8 +157,8 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
             hdrs.append(line)
         elif line.strip():
             recs.append(line)
-    if len(hdrs) < 4 or hdrs[0] != "##fileformat=VCFv4.2" or "##VarDictRustCompat=off" not in hdrs[:5]:
-        raise AssertionError(f"{label}: missing VCFv4.2 / ##VarDictRustCompat=off header")
+    if len(hdrs) < 4 or hdrs[0] != "##fileformat=VCFv4.2" or f"##VarDictRustCompat={compat_target}" not in hdrs[:5]:
+        raise AssertionError(f"{label}: missing VCFv4.2 / ##VarDictRustCompat={compat_target} header")
     if any(h.startswith("##VarDictRustUmi") for h in hdrs):
         raise AssertionError(f"{label}: unexpected ##VarDictRustUmi header")
     if not recs:
@@ -191,13 +191,14 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
             for single_alt in alt_a.split(","):
                 if single_alt == "." or single_alt.startswith("<"):
                     continue
-                if len(ref_a) != len(single_alt):
-                    if len(ref_a) > 1 and len(single_alt) > 1 and ref_a[0] == single_alt[0]:
-                        raise AssertionError(f"{label}: redundant 5' prefix in {line}")
-                    if pos > 1 and len(ref_a) > 1 and len(single_alt) > 1 and ref_a[-1] == single_alt[-1]:
-                        raise AssertionError(f"{label}: untrimmed 3' suffix in {line}")
-                elif "," not in alt_a and int(kv.get("SHIFT3", "0")) > 0:
-                    raise AssertionError(f"{label}: substitution leaked SHIFT3>0 in {line}")
+                if compat_target != "v1.1":
+                    if len(ref_a) != len(single_alt):
+                        if len(ref_a) > 1 and len(single_alt) > 1 and ref_a[0] == single_alt[0]:
+                            raise AssertionError(f"{label}: redundant 5' prefix in {line}")
+                        if pos > 1 and len(ref_a) > 1 and len(single_alt) > 1 and ref_a[-1] == single_alt[-1]:
+                            raise AssertionError(f"{label}: untrimmed 3' suffix in {line}")
+                    elif "," not in alt_a and int(kv.get("SHIFT3", "0")) > 0:
+                        raise AssertionError(f"{label}: substitution leaked SHIFT3>0 in {line}")
 
         fmt_keys = fmt_s.split(":")
         n_alt = 0 if alt_a == "." else len(alt_a.split(","))
@@ -251,7 +252,7 @@ def audit_universal(label: str, vcf_text: str, ref_fa: str, kind: str, vcf_gz_pa
                 any_gt1 = True
         if alt_a != "." and any_vd and not any_gt1:
             raise AssertionError(f"{label}: unobserved ALT with GT=0/0 across all samples in {line}")
-        if is_paired:
+        if is_paired and compat_target != "v1.1":
             for single_alt in alt_a.split(","):
                 end_k = int(kv.get("END", pos)) if single_alt.startswith("<") else pos
                 sk = (chrom, pos, end_k, ref_a, single_alt)
@@ -866,11 +867,23 @@ def gate5_v120_umi_ffpe_longread() -> str:
         if not sp_rows or any(r[0] != giab_smp or r[1] != chr_gr or r[2] not in exp_introns for r in sp_rows):
             raise AssertionError(f"Gate 5 {giab_smp} -i (intron_start1 - 1)-intron_end1 check failed: {sp_rows}")
 
-    # 7) Phase-2 Long-Read SA:Z <INV> + Switch 49 BND interop, --methylation cis-ASM, & --noise-model PolymerNoise
+    # 7) Phase-2 Long-Read SA:Z <INV> (< -L explicit REF/ALT vs >= -L symbolic <INV> + Switch 49 BND interop),
+    #    --methylation cis-ASM, & --noise-model PolymerNoise
     fa_inv, bam_inv, chr_inv, off_inv = compile_shifted_bam("hifi_inv", "inv_10807816", "hg002_hifi_inv_10807816")
     reg_inv = f"{chr_inv}:1-{len(refs['inv_10807816'][3])}"
-    inv_txt = subprocess.check_output(
+    inv_exp_txt = subprocess.check_output(
         [vdr, "-G", fa_inv, "-b", bam_inv, "-N", "HG002", "--preset", "hifi", "-R", reg_inv, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_hifi_inv_explicit", inv_exp_txt, fa_inv, "simple")
+    if "\t<INV>\t" in inv_exp_txt or not any(
+        len(c[3]) == 618 and len(c[4]) == 618 and c[6] == "PASS" and ";SPLITREAD=4;" in c[7]
+        for l in inv_exp_txt.splitlines() if l and not l.startswith("#")
+        for c in [l.split("\t")]
+    ):
+        raise AssertionError(f"Gate 5 SA:Z < -L 1000 618-bp inversion must materialize explicit 618-bp REF/ALT:\n{inv_exp_txt}")
+    inv_txt = subprocess.check_output(
+        [vdr, "-G", fa_inv, "-b", bam_inv, "-N", "HG002", "--preset", "hifi", "-L", "100", "-R", reg_inv, "-th", "2"],
         text=True, timeout=60,
     )
     audit_universal("g5_hifi_inv", inv_txt, fa_inv, "simple")
@@ -878,7 +891,7 @@ def gate5_v120_umi_ffpe_longread() -> str:
     inv_row_c = idx_vcf(inv_txt)[k_inv]
     exp_end_inv = 10808434 - off_inv
     if inv_row_c[6] != "PASS" or f";END={exp_end_inv};" not in inv_row_c[7] or ";SVLEN=618;" not in inv_row_c[7]:
-        raise AssertionError(f"Gate 5 SA:Z chr20:10807816 <INV> local END={exp_end_inv} / SVLEN=618 check failed: {inv_row_c}")
+        raise AssertionError(f"Gate 5 SA:Z chr20:10807816 -L 100 <INV> local END={exp_end_inv} / SVLEN=618 check failed: {inv_row_c}")
     inv_vcf_p = os.path.join(tmp, "g5_inv.vcf")
     bnd_vcf_p = os.path.join(tmp, "g5_sv196_bnd.vcf")
     sv196_row = next(r for r in vcfs["hg008_v06_sv_chr20"] if "\tSV_196\t" in r).split("\t")[:8]
@@ -951,7 +964,86 @@ def gate5_v120_umi_ffpe_longread() -> str:
     if "PolymerNoise" not in idx_vcf(st_flt)[k_st][6].split(";") or idx_vcf(st_ann)[k_st][6] != "PASS":
         raise AssertionError("Gate 5 ONT PolymerNoise vs --noise-model=annotate check failed")
 
-    return "Gate 5 PASS (fgumi-free Switch 42, 24h FFPE OB, SA:Z <INV>, --methylation ASM, --noise-model PolymerNoise, & Modality 17 RNA-Seq)"
+    # 8) PR 3 CLI invariants: --compat=v1.1 vs v1.2, --hotspot Policy B (duplex VD=1 rescue vs overhang block),
+    #    and --orientation-bias=learn[:MAX_FDR] (NetAsym12 header + OBP patch) vs --orientation-bias=off
+    r248q_v11 = subprocess.check_output(
+        [vdr, "-G", fa_r248q, "-b", f"{bam_r248q_t}|{bam_r248q_n}", "-N", "PF1|B7",
+         "--preset", "ctdna", "--compat=v1.1", "--vcf-min-depth", "5", "--fisher", "-R", r248q_reg, "-th", "2"],
+        text=True, timeout=60,
+    )
+    r248q_v12 = subprocess.check_output(
+        [vdr, "-G", fa_r248q, "-b", f"{bam_r248q_t}|{bam_r248q_n}", "-N", "PF1|B7",
+         "--preset", "ctdna", "--compat=v1.2", "--vcf-min-depth", "5", "--fisher", "-R", r248q_reg, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_tp53_v11", r248q_v11, fa_r248q, "somatic", compat_target="v1.1")
+    audit_universal("g5_tp53_v12", r248q_v12, fa_r248q, "somatic", compat_target="v1.2")
+    m_v11_g5, m_v12_g5 = idx_vcf(r248q_v11), idx_vcf(r248q_v12)
+    fmt_v11_g5 = dict(zip(m_v11_g5[k_r248q][8].split(":"), m_v11_g5[k_r248q][9].split(":")))
+    fmt_v12_g5 = dict(zip(m_v12_g5[k_r248q][8].split(":"), m_v12_g5[k_r248q][9].split(":")))
+    vd_v11_g5, vd_v12_g5 = int(fmt_v11_g5["VD"]), int(fmt_v12_g5["VD"])
+    if (
+        vd_v11_g5 != int(f_vj["VD"])
+        or vd_v12_g5 != int(f_s42["VD"])
+        or fmt_v11_g5["PSTD"] != "1"
+        or float(fmt_v12_g5["PSTD"]) <= 1.0
+    ):
+        raise AssertionError(
+            f"Gate 5 --compat=v1.1 vs v1.2 switch pinning failed: v11={fmt_v11_g5}, v12={fmt_v12_g5}"
+        )
+
+    # Build VD=1 true per-base duplex BAM (`PF1:54791` R1 + WT `tp53_r248q_normal`) vs single-strand overhang (`bd:B:s` zeroed)
+    sams["tp53_vd1_true"] = list(sams["tp53_r248q_normal"]) + [s for s in sams["tp53_r248q_tumor"] if s.startswith("PF1:54791\t99\t")]
+    sams["tp53_vd1_ovh"] = list(sams["tp53_r248q_normal"]) + [
+        re.sub(r"\bbd:B:s,[0-9,]+", lambda m: "bd:B:s," + ",".join("0" for _ in m.group(0).split(",")[1:]), s)
+        for s in sams["tp53_r248q_tumor"] if s.startswith("PF1:54791\t99\t")
+    ]
+    _, bam_vd1_true, _, _ = compile_shifted_bam("tp53_vd1_true", "tp53_r248q", "tp53_vd1_true")
+    _, bam_vd1_ovh, _, _ = compile_shifted_bam("tp53_vd1_ovh", "tp53_r248q", "tp53_vd1_ovh")
+    hs_vcf_g5 = os.path.join(tmp, "g5_tp53_hotspot.vcf")
+    with open(hs_vcf_g5, "w", encoding="utf-8") as fh:
+        fh.write(f"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n{chr_r248q}\t{k_r248q[1]}\t.\tG\tA\t.\t.\t.\n")
+    hs_true_out = subprocess.check_output(
+        [vdr, "-G", fa_r248q, "-b", bam_vd1_true, "-N", "PF1", "--preset", "ctdna", "--vcf-min-depth", "4",
+         f"--hotspot={hs_vcf_g5}", "-R", r248q_reg, "-th", "1"],
+        text=True, timeout=60,
+    )
+    hs_ovh_out = subprocess.check_output(
+        [vdr, "-G", fa_r248q, "-b", bam_vd1_ovh, "-N", "PF1", "--preset", "ctdna", "--vcf-min-depth", "4",
+         f"--hotspot={hs_vcf_g5}", "-R", r248q_reg, "-th", "1"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_hs_vd1_true", hs_true_out, fa_r248q, "simple")
+    m_hs_true, m_hs_ovh = idx_vcf(hs_true_out), idx_vcf(hs_ovh_out)
+    if (
+        "##INFO=<ID=HOTSPOT,Number=0,Type=Flag," not in hs_true_out
+        or m_hs_true.get(k_r248q, [""] * 8)[6] != "PASS"
+        or ";HOTSPOT" not in m_hs_true[k_r248q][7]
+        or m_hs_ovh.get(k_r248q, [""] * 8)[6] == "PASS"
+    ):
+        raise AssertionError(f"Gate 5 --hotspot Policy B check failed: true={m_hs_true.get(k_r248q)}, ovh={m_hs_ovh.get(k_r248q)}")
+
+    ffpe_lrn = subprocess.check_output(
+        [vdr, "-G", fa_ffpe, "-b", bam_ffpe, "-N", "FFX_T", "--preset", "wes", "--vcf-af", "0.01", "--vcf-min-vd", "2",
+         "--orientation-bias=learn:0.15", "-R", reg_ffpe, "-th", "2"],
+        text=True, timeout=60,
+    )
+    ffpe_off_ob = subprocess.check_output(
+        [vdr, "-G", fa_ffpe, "-b", bam_ffpe, "-N", "FFX_T", "--preset", "wes", "--vcf-af", "0.01", "--vcf-min-vd", "2",
+         "--orientation-bias=off", "-R", reg_ffpe, "-th", "2"],
+        text=True, timeout=60,
+    )
+    audit_universal("g5_ffpe_lrn", ffpe_lrn, fa_ffpe, "simple")
+    audit_universal("g5_ffpe_off_ob", ffpe_off_ob, fa_ffpe, "simple")
+    if (
+        "##VarDictRustOrientationPrior=model=NetAsym12;" not in ffpe_lrn
+        or idx_vcf(ffpe_lrn)[k_ffpe][6] != "OrientationBias"
+        or "##VarDictRustOrientationPrior=" in ffpe_off_ob
+        or "##INFO=<ID=OBP," in ffpe_off_ob
+    ):
+        raise AssertionError("Gate 5 --orientation-bias=learn:0.15 vs =off check failed")
+
+    return "Gate 5 PASS (fgumi-free Switch 42, --compat=v1.1|v1.2, --hotspot Policy B, Learned NetAsym OB, SA:Z <INV>, --methylation ASM, --noise-model, & RNA-Seq)"
 
 
 max_workers = min(5, max(1, (os.cpu_count() or 2) // 2))

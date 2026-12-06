@@ -6570,6 +6570,18 @@ fn collect_protected_input_paths(config: &config::Config) -> Vec<std::path::Path
             }
         }
     }
+    if let Some(ref hs) = config.hotspot {
+        if let crate::hotspot::HotspotSource::File(ref hs_path) = hs.source {
+            if !hs_path.as_os_str().is_empty() {
+                inputs.push(hs_path.clone());
+                if let Ok(canon_hs) = std::fs::canonicalize(hs_path) {
+                    if canon_hs != *hs_path {
+                        inputs.push(canon_hs);
+                    }
+                }
+            }
+        }
+    }
     for bam_spec in config.bam.split('|') {
         if let Ok(bams) = parse_colon_bams(bam_spec, "") {
             for bam_str in bams {

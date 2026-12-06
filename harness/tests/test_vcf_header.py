@@ -11,7 +11,14 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT / "harness") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "harness"))
 
-from verify_public_data import detect_methylation, detect_noise_mode, detect_ob_mode  # noqa: E402
+from verify_public_data import (  # noqa: E402
+    detect_compat_target,
+    detect_hotspot,
+    detect_learned_ob,
+    detect_methylation,
+    detect_noise_mode,
+    detect_ob_mode,
+)
 
 
 def _resolve_vardictjava_data_root() -> pathlib.Path:
@@ -244,6 +251,45 @@ class TestVcfHeaderParity(unittest.TestCase):
         )
         self.assertTrue(all("METH" in c[8].split(":") and ";ERRP=" in c[7] for c in meth_recs))
 
+        # 6. PR 3: --compat=v1.1|v1.2 headers, --preset wes default Learned NetAsym12 + =learn:0.02 + =off, and --hotspot INFO/HOTSPOT
+        v11_hdrs, _ = run_vcf(["--compat=v1.1"])
+        self.assertIn("##VarDictRustCompat=v1.1", v11_hdrs[:5])
+        self.assertNotIn("##VarDictRustCompat=off", v11_hdrs)
+
+        v12_hdrs, _ = run_vcf(["--preset", "wes", "--compat=v1.2", "--orientation-bias=learn:0.02"])
+        self.assertEqual(v12_hdrs[2], "##VarDictRustCompat=v1.2")
+        self.assertEqual(v12_hdrs[3], "##VarDictRustPreset=wes")
+        self.assertTrue(
+            v12_hdrs[4].startswith("##VarDictRustOrientationPrior=model=NetAsym12;iters="),
+            f"expected ##VarDictRustOrientationPrior immediately after ##VarDictRustPreset=wes: {v12_hdrs[:6]}",
+        )
+        self.assertIn(
+            '##FILTER=<ID=OrientationBias,Description="Sample-adaptive NetAsym 12-channel MAP EM read-pair orientation artifact (OBP < 0.02)">',
+            v12_hdrs,
+        )
+
+        wes_off_hdrs, _ = run_vcf(["--preset", "wes", "--orientation-bias=off"])
+        self.assertFalse(any(h.startswith("##VarDictRustOrientationPrior=") for h in wes_off_hdrs))
+        self.assertFalse(any(h.startswith("##INFO=<ID=OBP,") for h in wes_off_hdrs))
+        self.assertFalse(any(h.startswith("##FILTER=<ID=OrientationBias,") for h in wes_off_hdrs))
+
+        with tempfile.NamedTemporaryFile("w", suffix=".vcf", encoding="utf-8", delete=False) as tf_hs:
+            tf_hs.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t755940\t.\tC\tT\t.\t.\t.\n")
+            hs_path = tf_hs.name
+        try:
+            hs_hdrs, hs_recs = run_vcf(["--compat=off", f"--hotspot={hs_path}"])
+            self.assertIn(
+                '##INFO=<ID=HOTSPOT,Number=0,Type=Flag,Description="Variant matches curated somatic hotspot allele">',
+                hs_hdrs,
+            )
+            self.assertTrue(
+                any(c[1] == "755940" and ";HOTSPOT" in c[7] for c in hs_recs),
+                f"expected HOTSPOT flag on COLO829 chr1:755940 C>T: {[c[:8] for c in hs_recs]}",
+            )
+        finally:
+            if os.path.exists(hs_path):
+                os.remove(hs_path)
+
     def test_detect_ob_mode_first_wins_case_insensitivity_and_double_dash(self):
         self.assertIsNone(detect_ob_mode(["-G", "ref.fa", "-b", "in.bam", "targets.bed"]))
         # First-wins matching cli.rs Commons-CLI duplicate semantics
@@ -288,6 +334,23 @@ class TestVcfHeaderParity(unittest.TestCase):
             detect_ob_mode(["-N", "SAMPLE_1", "--preset", "wes", "--orientation-bias=ANNOTATE", "--orientation-bias"]),
             "annotate",
         )
+        # Preset wes/ctdna default to Learned ("filter" + detect_learned_ob=True), overrideable by =off or bare Fixed
+        self.assertEqual(detect_ob_mode(["--preset", "wes", "targets.bed"]), "filter")
+        self.assertTrue(detect_learned_ob(["--preset", "wes", "targets.bed"]))
+        self.assertTrue(detect_learned_ob(["--preset=ctdna", "targets.bed"]))
+        self.assertFalse(detect_learned_ob(["--preset", "wes", "--orientation-bias", "targets.bed"]))
+        self.assertTrue(detect_learned_ob(["--orientation-bias=LEARN:0.02", "targets.bed"]))
+        self.assertIsNone(detect_ob_mode(["--preset", "wes", "--orientation-bias=off", "targets.bed"]))
+        self.assertFalse(detect_learned_ob(["--preset", "wes", "--orientation-bias=off", "targets.bed"]))
+        # --hotspot & --compat=v1.1|v1.2|off detectors
+        self.assertTrue(detect_hotspot(["--hotspot", "targets.bed"]))
+        self.assertTrue(detect_hotspot(["--hotspot=builtin:0.001:2", "--hotspot=off"]))
+        self.assertFalse(detect_hotspot(["--hotspot=off", "--hotspot=builtin"]))
+        self.assertFalse(detect_hotspot(["-N", "--hotspot", "targets.bed"]))
+        self.assertEqual(detect_compat_target(["--compat=1.1"]), "v1.1")
+        self.assertEqual(detect_compat_target(["--preset", "wes", "--compat", "v1.2"]), "v1.2")
+        self.assertEqual(detect_compat_target(["--preset", "wes"]), "off")
+        self.assertIsNone(detect_compat_target(["--compat=vardictjava"]))
 
     def test_detect_noise_mode_and_methylation_precedence_and_double_dash(self):
         self.assertIsNone(detect_noise_mode(["-G", "ref.fa", "-b", "in.bam", "targets.bed"]))

@@ -150,6 +150,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
                 | "bam"
                 | "output"
                 | "stats_json"
+                | "hotspot"
                 | "compat"
                 | "preset"
                 | "validation_stringency"
@@ -193,7 +194,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(out, "            ;;")?;
     writeln!(
         out,
-        "        -G|--reference|-b|--bam|--output|--stats-json)"
+        "        -G|--reference|-b|--bam|--output|--stats-json|--hotspot)"
     )?;
     writeln!(
         out,
@@ -204,7 +205,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(out, "        --compat)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"vardictjava vardictjava-1.8.3 1.8.3 off\" -- \"${{cur}}\") )"
+        "            COMPREPLY=( $(compgen -W \"vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off\" -- \"${{cur}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
@@ -280,9 +281,10 @@ fn zsh_value_spec(arg: &clap::Arg) -> String {
     let placeholder = escape_zsh_desc(&arg_value_placeholder(arg));
     let action = match id {
         "completions" => "(bash zsh fish)",
-        "reference" | "bam" | "output" | "stats_json" => "_files",
-        "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 off)",
+        "reference" | "bam" | "output" | "stats_json" | "hotspot" => "_files",
+        "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off)",
         "preset" => "(wgs wes amplicon ctdna hifi ont)",
+        "orientation_bias" => "(0.10:0.80:0.01 learn annotate off)",
         "noise_model" => "(0.005 annotate off)",
         "validation_stringency" => "(SILENT LENIENT)",
         "debug_print" => "(OUT ERR)",
@@ -402,12 +404,13 @@ fn write_fish_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
         }
         match arg.get_id().as_str() {
             "completions" => line.push_str(" -f -a 'bash zsh fish'"),
-            "compat" => line.push_str(" -f -a 'vardictjava vardictjava-1.8.3 1.8.3 off'"),
+            "compat" => line.push_str(" -f -a 'vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off'"),
             "preset" => line.push_str(" -f -a 'wgs wes amplicon ctdna hifi ont'"),
+            "orientation_bias" => line.push_str(" -f -a '0.10:0.80:0.01 learn annotate off'"),
             "noise_model" => line.push_str(" -f -a '0.005 annotate off'"),
             "validation_stringency" => line.push_str(" -f -a 'SILENT LENIENT'"),
             "debug_print" => line.push_str(" -f -a 'OUT ERR'"),
-            "reference" | "bam" | "output" | "stats_json" => line.push_str(" -F"),
+            "reference" | "bam" | "output" | "stats_json" | "hotspot" => line.push_str(" -F"),
             _ if arg_min_values(arg) > 0 => line.push_str(" -f"),
             _ => {}
         }
@@ -527,7 +530,7 @@ pub(crate) fn write_manpage<W: Write>(out: &mut W) -> io::Result<()> {
         out,
         "{}",
         escape_roff(
-            "VarDictRust consolidates the three-stage VarDictJava v1.8.3 + R (teststrandbias.R / testsomatic.R) + Perl (var2vcf_valid.pl / var2vcf_paired.pl) variant-calling pipeline into a single statically-compiled binary with bounded-memory WGS tiling, native BAM/CRAM and BGZF FASTA/BED support, direct BGZF + Tabix (.tbi) / CSI (.csi) VCF 4.2 (VCFv4.2) emission, full 18/18 var2vcf post-filtering (including --vcf-all-alleles), and dual-mode compatibility (--compat=vardictjava default parity; --compat=off opt-in accuracy, scale, and --eqx fixes)."
+            "VarDictRust consolidates the three-stage VarDictJava v1.8.3 + R (teststrandbias.R / testsomatic.R) + Perl (var2vcf_valid.pl / var2vcf_paired.pl) variant-calling pipeline into a single statically-compiled binary with bounded-memory WGS tiling, native BAM/CRAM and BGZF FASTA/BED support, direct BGZF + Tabix (.tbi) / CSI (.csi) VCF 4.2 (VCFv4.2) emission, full 18/18 var2vcf post-filtering (including --vcf-all-alleles), and version-pinned compatibility (--compat=vardictjava default parity; --compat=v1.1|v1.2|off opt-in accuracy, scale, and --eqx fixes)."
         )
     )?;
     writeln!(out, ".PP")?;
@@ -627,6 +630,7 @@ mod tests {
         let mut saw_orientation_bias = false;
         let mut saw_noise_model = false;
         let mut saw_methylation = false;
+        let mut saw_hotspot = false;
         for arg in cmd.get_arguments() {
             if arg.is_positional() {
                 continue;
@@ -667,13 +671,22 @@ mod tests {
                     HELP_HEADINGS[1]
                 );
             }
+            if arg.get_long() == Some("hotspot") {
+                saw_hotspot = true;
+                assert_eq!(
+                    heading, HELP_HEADINGS[1],
+                    "--hotspot must belong to HELP_HEADINGS[1] ({:?})",
+                    HELP_HEADINGS[1]
+                );
+            }
         }
         assert!(saw_orientation_bias, "missing --orientation-bias on Cli");
         assert!(saw_noise_model, "missing --noise-model on Cli");
         assert!(saw_methylation, "missing --methylation on Cli");
+        assert!(saw_hotspot, "missing --hotspot on Cli");
         assert_eq!(
-            non_pos, 94,
-            "expected 94 non-positional CLI flags + 1 positional BED = 95"
+            non_pos, 95,
+            "expected 95 non-positional CLI flags + 1 positional BED = 96"
         );
 
         let mut man_buf = Vec::new();
@@ -682,8 +695,9 @@ mod tests {
         assert!(
             man_txt.contains(r"\-\-orientation\-bias")
                 && man_txt.contains(r"\-\-noise\-model")
-                && man_txt.contains(r"\-\-methylation"),
-            "manpage missing --orientation-bias, --noise-model, or --methylation"
+                && man_txt.contains(r"\-\-methylation")
+                && man_txt.contains(r"\-\-hotspot"),
+            "manpage missing --orientation-bias, --noise-model, --methylation, or --hotspot"
         );
         assert!(
             man_txt.contains("49 CompatProfile"),
