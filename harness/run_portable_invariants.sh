@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import gzip
+import json
 import os
 import re
 import shutil
@@ -91,6 +92,7 @@ for req_tool in ("bcftools", "tabix", "samtools", "perl"):
         raise SystemExit(f"ERROR: required tool {req_tool!r} not found on PATH")
 
 fa_b37 = os.path.join(asset_root, "VarDictJava", "testdata", "fastas", "GRCh37.fa")
+fa_hg1k = os.path.join(asset_root, "VarDictJava", "testdata", "fastas", "hg1k.fa")
 fa_hg19 = os.path.join(asset_root, "VarDictJava", "testdata", "fastas", "hg19.fa")
 fa_hg38 = os.path.join(asset_root, "VarDictJava", "testdata", "fastas", "hg38.fa")
 fa_hs38dh = os.path.join(asset_root, "VarDictJava", "testdata", "fastas", "hs38DH.fa")
@@ -112,7 +114,7 @@ if not os.path.isfile(perl_paired):
 
 if not os.path.isdir(vj_bams):
     raise SystemExit(f"ERROR: missing portable BAM directory {vj_bams}")
-for req in (fa_b37, fa_hg19, fa_hg38, fa_hs38dh, perl_valid, perl_paired):
+for req in (fa_b37, fa_hg1k, fa_hg19, fa_hg38, fa_hs38dh, perl_valid, perl_paired):
     if not os.path.isfile(req):
         raise SystemExit(f"ERROR: missing portable asset {req}")
 
@@ -457,7 +459,44 @@ def gate2_tiled_vs_untiled() -> str:
             if su != st:
                 raise AssertionError(f"Gate 2 {sname} ({compat}): spanning-deletion / SV tile-seam Tiled != Untiled")
             checked += 1
-    return f"Gate 2 PASS ({checked}/24 modal Tiled==Untiled checks byte-identical)"
+
+    # Switch 50 (`tile_span_100k`): >100 kbp regions stay untiled (`tiles_count == 1`) under
+    # `--compat=vardictjava|v1.1` and auto-tile (`tiles_count == 5|2`) matching `--tile-size 10000000`
+    # byte-for-byte under `--compat=v1.2|off`.
+    sw50_cases = [
+        ("na24631_500k", fa_b37, f"{vj_bams}/NA24631_sorted.chr1.1000k.bam",
+         ["-R", "1:1-499702", "-f", "0.005"], 5),
+        ("strongloh_189k", fa_hg1k, f"{vj_bams}/TumorA.StrongLOH.chr21.bam|{vj_bams}/NormalA.StrongLOH.chr21.bam",
+         ["-R", "21:10996701-11186054", "-Q", "10", "-f", "0.01", "--fisher"], 2),
+    ]
+    for sw_name, sw_fa, sw_bam, sw_args, exp_tiles in sw50_cases:
+        for compat, want_tiles in (
+            ("--compat=vardictjava", 1),
+            ("--compat=v1.1", 1),
+            ("--compat=v1.2", exp_tiles),
+            ("--compat=off", exp_tiles),
+        ):
+            st_p = os.path.join(tmp, f"g2_{sw_name}_{compat.split('=')[1]}.stats.json")
+            auto_out = subprocess.check_output(
+                [vdr, "-G", sw_fa, "-b", sw_bam, compat, "-th", "2", "--stats-json", st_p, *sw_args],
+                text=True, timeout=120,
+            )
+            with open(st_p, encoding="utf-8") as fh:
+                st_js = json.load(fh)
+            if st_js.get("tiles_count") != want_tiles:
+                raise AssertionError(f"Gate 2 {sw_name} ({compat}): expected tiles_count={want_tiles}, got {st_js}")
+            auto_rows = [ln for ln in auto_out.splitlines() if ln.strip() and not ln.startswith("#")]
+            if not auto_rows:
+                raise AssertionError(f"Gate 2 {sw_name} ({compat}): produced 0 variant rows")
+            if want_tiles > 1:
+                unt_out = subprocess.check_output(
+                    [vdr, "-G", sw_fa, "-b", sw_bam, compat, "--tile-size", "10000000", "-th", "2", *sw_args],
+                    text=True, timeout=120,
+                )
+                if auto_out != unt_out:
+                    raise AssertionError(f"Gate 2 {sw_name} ({compat}): 100kbp auto-tiled != 10Mbp untiled")
+            checked += 1
+    return f"Gate 2 PASS ({checked}/32 modal & Switch-50 >100kbp Tiled==Untiled checks byte-identical)"
 
 
 def make_scoped_bam_and_cram(src_bam: str, ref_fa: str, chrom: str, prefix: str) -> tuple[str, str]:

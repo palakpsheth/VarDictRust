@@ -5112,6 +5112,7 @@ impl<'a> CigarParser<'a> {
             split_parent_start: self.split_parent_start,
             split_parent_end: self.split_parent_end,
             merge_planted: BTreeSet::new(),
+            piled_split_overhang_spans: Vec::new(),
             mnp_obs: self.mnp_obs,
         }
     }

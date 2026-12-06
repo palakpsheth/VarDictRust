@@ -2973,14 +2973,16 @@ fn ensure_split_tile_sv_pos_piled(
     parser.split_parent_start = var_data.split_parent_start;
     parser.split_parent_end = var_data.split_parent_end;
 
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
-        feeds.push(crate::bam::query_region_iter(
+        feeds.push(crate::bam::query_region_iter_with_prefilter(
             std::path::Path::new(single_bam.as_str()),
             chr,
             query_start,
             query_end,
             config,
+            prefilter,
         )?);
     }
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
@@ -5364,18 +5366,20 @@ pub(crate) fn find_all_sv_paths_with_sa(
     }
     filter_all_sv_structures_with_config(var_data, config);
 
-    let mut bam_piled_spans =
-        if config.compat.sv_lazy_mate_pileup || var_data.split_parent_start.is_some() {
-            let s = i32::try_from(pileup_region.start.0).unwrap_or(i32::MAX);
-            let e = i32::try_from(pileup_region.end.0).unwrap_or(i32::MAX);
-            if s <= e {
-                vec![(s, e)]
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+    let mut bam_piled_spans = if config.compat.sv_lazy_mate_pileup
+        || var_data.split_parent_start.is_some()
+        || var_data.split_parent_end.is_some()
+    {
+        let mut spans = var_data.piled_split_overhang_spans.clone();
+        let s = i32::try_from(pileup_region.start.0).unwrap_or(i32::MAX);
+        let e = i32::try_from(pileup_region.end.0).unwrap_or(i32::MAX);
+        if s <= e {
+            spans.push((s, e));
+        }
+        crate::merge_i32_intervals(spans)
+    } else {
+        Vec::new()
+    };
 
     if verbose_log(config) {
         crate::verbose_eprintln!("Start Structural Variants: DEL\n");
@@ -7015,6 +7019,7 @@ fn partial_pipeline_paths_subintervals(
     if bam_piled_spans.is_empty()
         && !config.compat.sv_lazy_mate_pileup
         && var_data.split_parent_start.is_none()
+        && var_data.split_parent_end.is_none()
     {
         return partial_pipeline_paths(
             bam_paths,
@@ -7080,14 +7085,16 @@ fn partial_pipeline_subinterval_into(
     );
     parser.split_parent_start = var_data.split_parent_start;
     parser.split_parent_end = var_data.split_parent_end;
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
-        feeds.push(crate::bam::query_region_iter(
+        feeds.push(crate::bam::query_region_iter_with_prefilter(
             std::path::Path::new(single_bam.as_str()),
             chr,
             query_start,
             query_end,
             config,
+            prefilter,
         )?);
     }
 
@@ -7317,14 +7324,16 @@ fn partial_pipeline_paths(
         parser.splice_count = std::mem::take(&mut var_data.splice_count);
 
         let run_res: Result<(), VardictError> = (|| {
+            let prefilter = crate::bam::BamPreFilter::from_config(config);
             let mut feeds = Vec::with_capacity(bam_paths.len());
             for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
-                feeds.push(crate::bam::query_region_iter(
+                feeds.push(crate::bam::query_region_iter_with_prefilter(
                     std::path::Path::new(single_bam.as_str()),
                     chr,
                     query_start,
                     query_end,
                     config,
+                    prefilter,
                 )?);
             }
 
@@ -13145,6 +13154,78 @@ mod tests {
                         vd_seam.ref_coverage.get(&1_108),
                         Some(&12),
                         "sv::partial_pipeline_paths must count all 12 seam-straddling 150-bp WT reads (1080..=1229) at bp=1108"
+                    );
+
+                    // Tile-0 symmetric check (`split_parent_start = None`, `split_parent_end = Some(2400)`)
+                    // + `piled_split_overhang_spans` handoff from `realign::realign_indels`: when `[1000, 1200]`
+                    // was already piled into `vd_handoff` during `realign_indels`, `find_all_sv_paths` must NOT
+                    // re-pile `1108` a second time (`12`, never `24`!):
+                    let tile0_reg = crate::regions::Region {
+                        chr: chr.to_string(),
+                        start: Pos1(1),
+                        end: Pos1(1_000),
+                        gene: String::new(),
+                        amplicon: None,
+                    };
+                    let mut vd_handoff = crate::variations::VariationData::default();
+                    vd_handoff.sv_structures_filtered = true;
+                    vd_handoff.split_parent_start = None;
+                    vd_handoff.split_parent_end = Some(Pos1(2_400));
+                    vd_handoff.owning_range = Some((Pos1(1), Pos1(1_000)));
+                    vd_handoff.max_read_length = 150;
+                    vd_handoff.ref_coverage.insert(1_108, 12);
+                    vd_handoff.piled_split_overhang_spans.push((1_001, 1_200));
+                    let mut fdel_handoff = Sclip::new();
+                    fdel_handoff.start = 100;
+                    fdel_handoff.end = 150;
+                    fdel_handoff.mstart = 1_050;
+                    fdel_handoff.mend = 1_100;
+                    fdel_handoff.variation.cnt = 8;
+                    fdel_handoff.variation.mqmean = 480.0;
+                    fdel_handoff.variation.qmean = 280.0;
+                    fdel_handoff.variation.pmean = 200.0;
+                    vd_handoff.sv_structures.svfdel.push(fdel_handoff);
+                    // Also attach a 3' soft-clip at `p = 100` matching `bp = 1108`? Wait: `svfinv5` calls
+                    // `partial_pipeline_paths_subintervals` over `[mstart - 200, mend + 200]` = `[850, 1300]`:
+                    let mut finv_handoff = Sclip::new();
+                    finv_handoff.start = 100;
+                    finv_handoff.end = 150;
+                    finv_handoff.mstart = 1_050;
+                    finv_handoff.mend = 1_100;
+                    finv_handoff.mlen = 950;
+                    finv_handoff.variation.cnt = 8;
+                    finv_handoff.variation.mqmean = 480.0;
+                    finv_handoff.variation.qmean = 280.0;
+                    finv_handoff.variation.pmean = 200.0;
+                    vd_handoff.sv_structures.svfinv5.push(finv_handoff);
+                    let mut sc3_inv = Sclip::new();
+                    sc3_inv.variation.cnt = 4;
+                    let inv_clip: Vec<u8> = ref_seq[1_083..1_108]
+                        .iter()
+                        .rev()
+                        .map(|&b| crate::util::complement(b))
+                        .collect();
+                    for (i, &b) in inv_clip.iter().enumerate() {
+                        let mut v = Variation::new();
+                        v.cnt = 4;
+                        sc3_inv.seq.entry(i as i32).or_default().insert(b, v);
+                    }
+                    vd_handoff.soft_clips_3_end.insert(155, sc3_inv);
+                    find_all_sv_paths(
+                        &mut vd_handoff,
+                        &seam_paths,
+                        &mut ref_seam,
+                        chr,
+                        ref_len as u32,
+                        &tile0_reg,
+                        &cfg_off,
+                        &chr_lengths,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        vd_handoff.ref_coverage.get(&1_108),
+                        Some(&12),
+                        "Tile 0 split_parent_end + piled_split_overhang_spans must prevent double-piling bp=1108 (12, not 24)"
                     );
                 }
 

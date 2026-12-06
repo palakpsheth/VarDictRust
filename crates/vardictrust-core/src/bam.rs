@@ -1474,6 +1474,9 @@ impl SamRecord {
         ml_buf: &mut Vec<u8>,
         header_unreversed_zipper: bool,
     ) {
+        #[cfg(test)]
+        BAM_FEED_DECODE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+
         if let Some(buf) = self.mm.take() {
             stash_capped_bytes(mm_buf, buf);
         }
@@ -2229,6 +2232,7 @@ impl IndexedSamReader {
                                     &record,
                                     reference_sequence_id,
                                     interval,
+                                    BamPreFilter::none(),
                                     &mut cigar_scratch,
                                 ) {
                                     Ok(Some(_)) => {
@@ -3339,6 +3343,17 @@ thread_local! {
     static TEST_MID_CLEAR_HOOK: RefCell<Option<OneShotTestHook>> = RefCell::new(None);
     static TEST_MID_COLD_OPEN_HOOK: RefCell<Option<OneShotTestHook>> = RefCell::new(None);
     static TEST_MID_CRAM_DECODE_HOOK: RefCell<Option<OneShotTestHook>> = RefCell::new(None);
+    static BAM_FEED_DECODE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_bam_feed_decode_calls() {
+    BAM_FEED_DECODE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn bam_feed_decode_calls() -> u64 {
+    BAM_FEED_DECODE_CALLS.with(std::cell::Cell::get)
 }
 
 #[inline]
@@ -4111,6 +4126,88 @@ fn bam_alignment_end(
     Some(checked_alignment_end(start, span))
 }
 
+/// Raw undecoded `noodles::bam::Record` header pre-filter evaluated before
+/// materializing `cigar_scratch` or decoding 4-bit `SEQ`, `QUAL`, `QNAME`, and
+/// auxiliary tag blocks in [`BamFeed`].
+///
+/// Mirrors the stateless pre-`total_reads` predicates of
+/// [`RecordPreprocessor::preprocess_record`] directly on the fixed-offset
+/// 32-byte BAM record header (`SAM/BAM Format Specification v1.6 §4.2`;
+/// Li et al., *Bioinformatics* 2009, `doi:10.1093/bioinformatics/btp352`),
+/// following the undecoded BAM header pre-filtering pattern of `oarfish`
+/// (Zare Jousheghani, Singh & Patro, *Bioinformatics* 2025,
+/// `doi:10.1093/bioinformatics/btaf240`).
+///
+/// # Parity Invariants
+/// - **Never** masks `0x800` supplementary alignments unless `(config.flag_filter & 0x800) != 0`,
+///   preserving `RecordPreprocessor::total_reads`, `SA:Z` split-read voting, and
+///   `CigarParser.max_read_length` updates (`CigarParser.java:307-315`).
+/// - Treats unmapped (`0x4`) or missing (`None`) `MAPQ` as `255`, matching
+///   [`SamRecord`] + [`RecordPreprocessor::preprocess_record`].
+/// - Never drops missing-`QUAL` (`0xFF`) reads or corrupt `query_consumption > l_seq`
+///   reads (so `preprocess_record` preserves its diagnostic warning).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BamPreFilter {
+    flag_mask: u16,
+    min_mapq: Option<u32>,
+    reject_empty_seq: bool,
+}
+
+impl BamPreFilter {
+    /// No-op pre-filter that accepts every intersecting record (default for
+    /// [`query_region`], [`query_region_iter`], and `realign::no_passing_reads`
+    /// porting `SamView(bam, "0", ...)`).
+    #[inline]
+    pub const fn none() -> Self {
+        Self {
+            flag_mask: 0,
+            min_mapq: None,
+            reject_empty_seq: false,
+        }
+    }
+
+    /// Constructs a raw BAM header pre-filter matching the stateless pre-`total_reads`
+    /// checks of [`RecordPreprocessor::preprocess_record`] for `config`.
+    #[inline]
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        let mut flag_mask = (config.flag_filter & 0xFFFF) as u16;
+        if config.skip_secondary_and_supplementary() {
+            flag_mask |= 0x0100;
+        }
+        Self {
+            flag_mask,
+            min_mapq: config.map_qual,
+            reject_empty_seq: true,
+        }
+    }
+
+    /// Evaluates raw `noodles::bam::Record` `FLAG`, `MAPQ`, and `l_seq` fields
+    /// (`SAM/BAM v1.6 §4.2`) before sequence/quality/auxiliary tag decoding.
+    #[inline]
+    pub fn matches(&self, record: &noodles::bam::Record) -> bool {
+        let flags = record.flags().bits();
+        if self.flag_mask != 0 && (flags & self.flag_mask) != 0 {
+            return false;
+        }
+        if let Some(min_mapq) = self.min_mapq {
+            let eff_mapq = if (flags & 0x0004) != 0 {
+                255u32
+            } else {
+                record
+                    .mapping_quality()
+                    .map_or(255u32, |m| u32::from(m.get()))
+            };
+            if eff_mapq < min_mapq {
+                return false;
+            }
+        }
+        if self.reject_empty_seq && record.sequence().is_empty() {
+            return false;
+        }
+        true
+    }
+}
+
 /// Owning lazy record feed over one queried region (Task 4: OOM fix;
 /// Task 10: shared `.bai`/header metadata + pooled BGZF reader).
 ///
@@ -4132,6 +4229,7 @@ struct BamFeedInner {
     tainted: bool,
     reference_sequence_id: usize,
     interval: noodles::core::region::Interval,
+    prefilter: BamPreFilter,
     chunks: std::vec::IntoIter<noodles::csi::binning_index::index::reference_sequence::bin::Chunk>,
     chunk_end: Option<noodles::bgzf::VirtualPosition>,
     record: noodles::bam::Record,
@@ -4162,13 +4260,57 @@ type BamSpanBounds = (
     Option<noodles::core::Position>,
 );
 
-/// Ports noodles-bam 0.96 `io::reader::query::intersects` while decoding
-/// `record.cigar()` once into `cigar_scratch` and computing `(alignment_start, alignment_end)`
-/// (`span == 0 => end = start`).
+#[inline]
+fn decode_raw_bam_cigar_op(word: u32) -> Result<(u32, CigarKind), std::io::Error> {
+    let kind = match word & 0x0f {
+        0 => CigarKind::Match,
+        1 => CigarKind::Insertion,
+        2 => CigarKind::Deletion,
+        3 => CigarKind::Skip,
+        4 => CigarKind::SoftClip,
+        5 => CigarKind::HardClip,
+        6 => CigarKind::Pad,
+        7 => CigarKind::SequenceMatch,
+        8 => CigarKind::SequenceMismatch,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid BAM CIGAR op kind",
+            ));
+        }
+    };
+    Ok((word >> 4, kind))
+}
+
+#[inline]
+fn accumulate_cigar_span(
+    span: &mut usize,
+    op_len: u32,
+    kind: CigarKind,
+) -> Result<(), std::io::Error> {
+    if kind.consumes_reference() {
+        *span = usize::try_from(op_len)
+            .ok()
+            .and_then(|n| span.checked_add(n))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "BAM CIGAR alignment_span overflow",
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Ports noodles-bam 0.96 `io::reader::query::intersects` over raw 4-byte LE
+/// CIGAR words (`SAM/BAM v1.6 §4.2`, `op_len << 4 | op`), evaluating `prefilter`
+/// up front in a single CIGAR pass while preserving exact `InvalidData`
+/// validation on corrupt `alignment_start`, raw CIGAR ops, and span overflow.
 fn intersects_record(
     record: &noodles::bam::Record,
     reference_sequence_id: usize,
     region_interval: noodles::core::region::Interval,
+    prefilter: BamPreFilter,
     cigar_scratch: &mut Vec<(u32, CigarKind)>,
 ) -> Result<Option<BamSpanBounds>, std::io::Error> {
     let Some(id) = record.reference_sequence_id().transpose()? else {
@@ -4189,31 +4331,53 @@ fn intersects_record(
         return Ok(None);
     }
 
+    let keep = prefilter.matches(record);
     let raw_cigar = record.cigar();
-    cigar_scratch.clear();
-    cigar_scratch.reserve(raw_cigar.len());
+    let raw_cigar_bytes: &[u8] = raw_cigar.as_ref();
+    let (cigar_words, cigar_rem) = raw_cigar_bytes.as_chunks::<4>();
     let mut span = 0usize;
     let mut cigar_err = false;
-    for result in raw_cigar.iter() {
-        match result {
-            Ok(op) => {
-                let op_len = checked_cigar_op_len(op.len())?;
-                if op.kind().consumes_reference() {
-                    span = span.checked_add(op.len()).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "BAM CIGAR alignment_span overflow",
-                        )
-                    })?;
+    if keep {
+        cigar_scratch.clear();
+    }
+    if !cigar_rem.is_empty() {
+        if !unbounded {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid BAM CIGAR byte length",
+            ));
+        }
+        cigar_err = true;
+    } else if keep {
+        cigar_scratch.reserve(cigar_words.len());
+        for &word_bytes in cigar_words {
+            match decode_raw_bam_cigar_op(u32::from_le_bytes(word_bytes)) {
+                Ok((op_len, kind)) => {
+                    accumulate_cigar_span(&mut span, op_len, kind)?;
+                    cigar_scratch.push((op_len, kind));
                 }
-                cigar_scratch.push((op_len, op.kind()));
+                Err(e) => {
+                    if !unbounded {
+                        return Err(e);
+                    }
+                    cigar_err = true;
+                    break;
+                }
             }
-            Err(e) => {
-                if !unbounded {
-                    return Err(e);
+        }
+    } else {
+        for &word_bytes in cigar_words {
+            match decode_raw_bam_cigar_op(u32::from_le_bytes(word_bytes)) {
+                Ok((op_len, kind)) => {
+                    accumulate_cigar_span(&mut span, op_len, kind)?;
                 }
-                cigar_err = true;
-                break;
+                Err(e) => {
+                    if !unbounded {
+                        return Err(e);
+                    }
+                    cigar_err = true;
+                    break;
+                }
             }
         }
     }
@@ -4223,16 +4387,22 @@ fn intersects_record(
         _ => None,
     };
 
-    if unbounded {
-        Ok(Some((alignment_start, alignment_end)))
+    let bounds = if unbounded {
+        (alignment_start, alignment_end)
     } else {
         match (alignment_start, alignment_end) {
             (Some(start), Some(end)) if region_interval.intersects((start..=end).into()) => {
-                Ok(Some((Some(start), Some(end))))
+                (Some(start), Some(end))
             }
-            _ => Ok(None),
+            _ => return Ok(None),
         }
+    };
+
+    if !keep {
+        return Ok(None);
     }
+
+    Ok(Some(bounds))
 }
 
 impl BamFeedInner {
@@ -4273,6 +4443,7 @@ impl BamFeedInner {
                             &self.record,
                             self.reference_sequence_id,
                             self.interval,
+                            self.prefilter,
                             &mut self.cigar_scratch,
                         ) {
                             Ok(Some((alignment_start, alignment_end))) => {
@@ -8388,6 +8559,32 @@ pub fn query_region_iter(
     end: Pos0,
     config: &crate::config::Config,
 ) -> Result<RecordFeed, crate::types::VardictError> {
+    query_region_iter_with_prefilter(bam_path, chr, start, end, config, BamPreFilter::none())
+}
+
+/// Streaming region query with an explicit [`BamPreFilter`] applied on raw
+/// undecoded `noodles::bam::Record` headers (`SAM/BAM v1.6 §4.2`;
+/// Zare Jousheghani, Singh & Patro 2025 `doi:10.1093/bioinformatics/btaf240`)
+/// before materializing `cigar_scratch` or decoding `SEQ`/`QUAL`/`QNAME`/aux
+/// (on CRAM paths, columnar container slices decode directly into `CramFeed`).
+///
+/// Callers that subsequently filter every yielded record through
+/// [`RecordPreprocessor::preprocess_record`] with the same `config` pass
+/// [`BamPreFilter::from_config`], while un-preprocessed callers such as
+/// `realign::no_passing_reads` (`SamView("0")`) use [`query_region_iter`]
+/// ([`BamPreFilter::none`]).
+///
+/// # Errors
+/// Returns [`crate::types::VardictError`] if the alignment file, index, or
+/// region specification is missing or invalid.
+pub(crate) fn query_region_iter_with_prefilter(
+    bam_path: &Path,
+    chr: &str,
+    start: Pos0,
+    end: Pos0,
+    config: &crate::config::Config,
+    prefilter: BamPreFilter,
+) -> Result<RecordFeed, crate::types::VardictError> {
     crate::count!(QueryRegionCalls);
     if is_cram_path(bam_path) {
         let meta = acquire_cram_meta(bam_path, config)?;
@@ -8453,6 +8650,7 @@ pub fn query_region_iter(
                     tainted: false,
                     reference_sequence_id: 0,
                     interval: noodles::core::region::Interval::from(..),
+                    prefilter,
                     chunks: Vec::new().into_iter(),
                     chunk_end: None,
                     record: noodles::bam::Record::default(),
@@ -8506,6 +8704,7 @@ pub fn query_region_iter(
                 tainted: false,
                 reference_sequence_id,
                 interval: region.interval(),
+                prefilter,
                 chunks: chunks.into_iter(),
                 chunk_end: None,
                 record: noodles::bam::Record::default(),
@@ -17784,6 +17983,454 @@ mod tests {
                     ad_ptr_before,
                     "ConsensusBaseScratch must reuse pre-warmed Vec buffer without reallocating"
                 );
+            }
+        }
+    }
+
+    /// Task 4.1 real-data regression test (`AGENTS.md §0c`):
+    /// - FDA `SEQC2 HCC1395` (`seqc2_ffpe_6983641`, `126` reads with `56` `0x400` PCR duplicates)
+    /// - `BRAF` STAR RNA-seq (`npe_tcov_140380287`, real `MAPQ=0` read `A00250:14:H33J2DSXX:3:1315:3757:2707`)
+    /// - NIST GIAB `HG002` PacBio HiFi (`hg002_hifi_inv_10807816`, `16` reads with `8` `0x800` supplementary)
+    #[test]
+    fn task41_bam_prefilter_skips_undecoded_records_and_preserves_0x800_and_corrupt_validation() {
+        use flate2::read::GzDecoder;
+        use noodles::csi::binning_index::{
+            index::reference_sequence::{bin::Chunk, index::LinearIndex},
+            Indexer,
+        };
+        use noodles::sam::alignment::io::Write as _;
+        use std::io::Read as _;
+
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let mut gz = GzDecoder::new(std::fs::File::open(fixture_path).unwrap());
+        let mut raw = String::new();
+        gz.read_to_string(&mut raw).unwrap();
+
+        let mut seqc2_ref: Option<(usize, String)> = None;
+        let mut seqc2_sam: Vec<String> = Vec::new();
+        let mut npe_mapq0_sam: Option<String> = None;
+        let mut hg002_inv_ref: Option<(usize, String)> = None;
+        let mut hg002_inv_sam: Vec<String> = Vec::new();
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("REF\tseqc2_ffpe_6983641\t") {
+                let parts: Vec<&str> = rest.splitn(4, '\t').collect();
+                seqc2_ref = Some((parts[1].parse().unwrap(), parts[3].to_string()));
+            } else if let Some(rest) = line.strip_prefix("SAM\tseqc2_ffpe_6983641\t") {
+                seqc2_sam.push(rest.to_string());
+            } else if let Some(rest) = line.strip_prefix("SAM\tnpe_tcov_140380287\t") {
+                let mq: u8 = rest.split('\t').nth(4).unwrap().parse().unwrap();
+                if mq == 0 && npe_mapq0_sam.is_none() {
+                    npe_mapq0_sam = Some(rest.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("REF\tinv_10807816\t") {
+                let parts: Vec<&str> = rest.splitn(4, '\t').collect();
+                hg002_inv_ref = Some((parts[1].parse().unwrap(), parts[3].to_string()));
+            } else if let Some(rest) = line.strip_prefix("SAM\thg002_hifi_inv_10807816\t") {
+                hg002_inv_sam.push(rest.to_string());
+            }
+        }
+        let (seqc2_start1, seqc2_seq) = seqc2_ref.expect("seqc2_ffpe_6983641 REF");
+        assert_eq!(seqc2_sam.len(), 126);
+        let mapq0_line = npe_mapq0_sam.expect("real MAPQ=0 read");
+        let (inv_start1, inv_seq) = hg002_inv_ref.expect("inv_10807816 REF");
+        assert_eq!(hg002_inv_sam.len(), 16);
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Build indexed BAM on real SEQC2 HCC1395 reads + real MAPQ=0 read + 0x100 secondary +
+        //    l_seq=0 (`*` SEQ) + 0x4 unmapped-at-pos with MAPQ=0 + missing-QUAL (`*`) read.
+        let ref_len = seqc2_seq.len() + 2000;
+        let offset = seqc2_start1.saturating_sub(500);
+        let shift_cols = |line: &str| -> Vec<String> {
+            let mut cols: Vec<String> = line.split('\t').take(11).map(String::from).collect();
+            let p: usize = cols[3].parse().unwrap();
+            cols[3] = p.saturating_sub(offset).clamp(1, ref_len - 200).to_string();
+            cols[6] = "=".to_string();
+            cols[7] = cols[3].clone();
+            cols
+        };
+        let mut rows: Vec<Vec<String>> = seqc2_sam.iter().map(|s| shift_cols(s)).collect();
+        // Inject real MAPQ=0 read (re-anchored to chr12 window with 150M CIGAR so it intersects):
+        let mut mq0_cols: Vec<String> = mapq0_line.split('\t').take(11).map(String::from).collect();
+        mq0_cols[2] = "chr12".to_string();
+        mq0_cols[3] = "600".to_string();
+        mq0_cols[5] = format!("{}M", mq0_cols[9].len());
+        mq0_cols[6] = "=".to_string();
+        mq0_cols[7] = "600".to_string();
+        rows.push(mq0_cols);
+
+        // Secondary 0x100 read derived from first passing SEQC2 read:
+        let mut sec_cols = rows[0].clone();
+        sec_cols[0] = "real_sec_0x100".to_string();
+        let base_flag: u16 = sec_cols[1].parse().unwrap();
+        sec_cols[1] = ((base_flag & !0x400) | 0x100).to_string();
+        rows.push(sec_cols);
+
+        // Empty-SEQ (`*`, l_seq == 0) read derived from first passing SEQC2 read:
+        let mut noseq_cols = rows[0].clone();
+        noseq_cols[0] = "real_lseq0".to_string();
+        noseq_cols[1] = (base_flag & !0x400).to_string();
+        noseq_cols[9] = "*".to_string();
+        noseq_cols[10] = "*".to_string();
+        rows.push(noseq_cols);
+
+        // Missing-QUAL (`*`, BAM 0xFF) passing read MUST NOT be dropped by BamPreFilter:
+        let mut noqual_cols = rows[0].clone();
+        noqual_cols[0] = "real_missing_qual".to_string();
+        noqual_cols[1] = (base_flag & !0x400).to_string();
+        noqual_cols[10] = "*".to_string();
+        rows.push(noqual_cols);
+
+        // Unmapped 0x4 read placed at pos 610 with MAPQ=0 (passes under `-F 0 -Q 10` because
+        // SamRecord maps 0x4 -> mapping_quality: None -> 255 in RecordPreprocessor):
+        let mut unmapped_cols = rows[0].clone();
+        unmapped_cols[0] = "real_unmapped_0x4_mq0".to_string();
+        unmapped_cols[1] = "4".to_string();
+        unmapped_cols[3] = "610".to_string();
+        unmapped_cols[4] = "0".to_string();
+        rows.push(unmapped_cols);
+
+        rows.sort_by_key(|c| c[3].parse::<usize>().unwrap());
+        let sam_txt = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr12\tLN:{ref_len}\n{}\n",
+            rows.iter()
+                .map(|c| c.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let mut sam_reader =
+            noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let header = sam_reader.read_header().unwrap();
+        let bam_path = dir.path().join("seqc2_prefilter.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            bw.write_header(&header).unwrap();
+            for res in sam_reader.records() {
+                let rec = res.unwrap();
+                bw.write_alignment_record(&header, &rec).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+
+        let cfg_q10 = Config {
+            map_qual: Some(10),
+            dedup: true,
+            ..Config::default()
+        };
+        reset_bam_feed_decode_calls();
+        let mut preproc_none = RecordPreprocessor::new();
+        let mut passed_none = Vec::new();
+        let mut feed_none =
+            query_region_iter(&bam_path, "chr12", Pos0(0), Pos0(ref_len as u32), &cfg_q10).unwrap();
+        let mut r = SamRecord::new();
+        while feed_none.next_into(&mut r).unwrap() {
+            if preproc_none.preprocess_record(&r, &cfg_q10) {
+                passed_none.push(r.clone());
+            }
+        }
+        let decoded_without_prefilter = bam_feed_decode_calls();
+        // 126 SEQC2 + 1 MAPQ=0 + 1 0x100 + 1 l_seq=0 + 1 missing-QUAL + 1 unmapped 0x4 (131 total)
+        assert_eq!(decoded_without_prefilter, 131);
+
+        reset_bam_feed_decode_calls();
+        let prefilter_q10 = BamPreFilter::from_config(&cfg_q10);
+        let mut preproc_pf = RecordPreprocessor::new();
+        let mut passed_pf = Vec::new();
+        let mut feed_pf = query_region_iter_with_prefilter(
+            &bam_path,
+            "chr12",
+            Pos0(0),
+            Pos0(ref_len as u32),
+            &cfg_q10,
+            prefilter_q10,
+        )
+        .unwrap();
+        while feed_pf.next_into(&mut r).unwrap() {
+            if preproc_pf.preprocess_record(&r, &cfg_q10) {
+                passed_pf.push(r.clone());
+            }
+        }
+        let decoded_with_prefilter = bam_feed_decode_calls();
+        // 56 (0x400) + 1 (MAPQ=0) + 1 (0x100) + 1 (l_seq=0) + 1 (0x4) = 60 skipped undecoded -> 71 decoded!
+        assert_eq!(
+            decoded_with_prefilter, 71,
+            "BamPreFilter must skip all 60 filtered records before fill_from_bam_feed_record"
+        );
+        assert!(
+            passed_pf.iter().any(|rec| rec.name == b"real_missing_qual"),
+            "missing-QUAL (0xFF) reads must never be dropped by BamPreFilter"
+        );
+        assert_eq!(passed_pf, passed_none);
+        assert_eq!(preproc_pf.total_reads, preproc_none.total_reads);
+        assert_eq!(preproc_pf.duplicate_reads, preproc_none.duplicate_reads);
+
+        // Under `-F 0 -Q 10`, unmapped 0x4 read with raw MAPQ=0 MUST pass BamPreFilter
+        // (matching SamRecord.mapping_quality = None -> 255 in RecordPreprocessor):
+        let cfg_f0_q10 = Config {
+            samfilter_raw: "0".to_string(),
+            flag_filter: 0,
+            map_qual: Some(10),
+            ..Config::default()
+        };
+        let mut preproc_f0_none = RecordPreprocessor::new();
+        let mut preproc_f0_pf = RecordPreprocessor::new();
+        let recs_f0_none: Vec<SamRecord> = query_region_iter(
+            &bam_path,
+            "chr12",
+            Pos0(0),
+            Pos0(ref_len as u32),
+            &cfg_f0_q10,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .filter(|rec| preproc_f0_none.preprocess_record(rec, &cfg_f0_q10))
+        .collect();
+        let recs_f0_pf: Vec<SamRecord> = query_region_iter_with_prefilter(
+            &bam_path,
+            "chr12",
+            Pos0(0),
+            Pos0(ref_len as u32),
+            &cfg_f0_q10,
+            BamPreFilter::from_config(&cfg_f0_q10),
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .filter(|rec| preproc_f0_pf.preprocess_record(rec, &cfg_f0_q10))
+        .collect();
+        assert!(
+            recs_f0_pf
+                .iter()
+                .any(|rec| rec.name == b"real_unmapped_0x4_mq0"),
+            "0x4 read with raw MAPQ=0 must pass under -F 0 -Q 10"
+        );
+        assert_eq!(recs_f0_pf, recs_f0_none);
+        assert_eq!(preproc_f0_pf.total_reads, preproc_f0_none.total_reads);
+
+        // 2. Real NIST GIAB HG002 HiFi `0x800` supplementary alignments:
+        //    Default `flag_filter = 0x504` MUST NOT mask `0x800` (preserving `total_reads` and
+        //    `CigarParser.max_read_length`), whereas `-F 0xD04` (`0x504 | 0x800`) masks `0x800`.
+        let inv_ref_len = inv_seq.len() + 20_000;
+        let inv_offset = inv_start1.saturating_sub(2_000);
+        let inv_fa = dir.path().join("hg002_inv.fa");
+        let full_inv_ref = format!("{}{}{}", "A".repeat(2_000), inv_seq, "A".repeat(18_000));
+        std::fs::write(&inv_fa, format!(">chr20\n{full_inv_ref}\n")).unwrap();
+        std::fs::write(
+            dir.path().join("hg002_inv.fa.fai"),
+            format!(
+                "chr20\t{}\t7\t{}\t{}\n",
+                full_inv_ref.len(),
+                full_inv_ref.len(),
+                full_inv_ref.len() + 1
+            ),
+        )
+        .unwrap();
+
+        let mut inv_rows: Vec<Vec<String>> = hg002_inv_sam
+            .iter()
+            .map(|s| {
+                let mut cols: Vec<String> = s.split('\t').take(11).map(String::from).collect();
+                let fl: u16 = cols[1].parse().unwrap();
+                let p: usize = cols[3].parse().unwrap();
+                cols[3] = p
+                    .saturating_sub(inv_offset)
+                    .clamp(1, full_inv_ref.len() - 500)
+                    .to_string();
+                cols[6] = "*".to_string();
+                cols[7] = "0".to_string();
+                // Keep primary reads shorter (2,000 bp) so `max_read_length` (> 10,000 bp) comes
+                // strictly from the real `0x800` supplementary reads (`CigarParser.java:307-315`)!
+                if (fl & 0x800) == 0 && cols[9].len() > 2_000 {
+                    cols[9].truncate(2_000);
+                    cols[10].truncate(2_000);
+                    cols[5] = "2000=".to_string();
+                }
+                cols
+            })
+            .collect();
+        inv_rows.sort_by_key(|c| c[3].parse::<usize>().unwrap());
+        let inv_sam_txt = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr20\tLN:{}\n{}\n",
+            full_inv_ref.len(),
+            inv_rows
+                .iter()
+                .map(|c| c.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let mut inv_sam_rdr =
+            noodles::sam::io::Reader::new(std::io::Cursor::new(inv_sam_txt.as_bytes()));
+        let inv_hdr = inv_sam_rdr.read_header().unwrap();
+        let inv_bam = dir.path().join("hg002_supp.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&inv_bam).unwrap());
+            bw.write_header(&inv_hdr).unwrap();
+            for res in inv_sam_rdr.records() {
+                let rec = res.unwrap();
+                bw.write_alignment_record(&inv_hdr, &rec).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&inv_bam).unwrap() else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(inv_bam.with_extension("bam.bai"), &bai).unwrap();
+        }
+        assert_eq!(inv_ref_len, full_inv_ref.len());
+
+        let mut cfg_hifi = Config::from_preset(crate::config::WorkflowPreset::Hifi);
+        cfg_hifi.reference = inv_fa.to_string_lossy().into_owned();
+        let mut ref_obj = crate::reference::Reference::new();
+        ref_obj.loaded_regions.push(crate::reference::LoadedRegion {
+            chr: "chr20".to_string(),
+            sequence_start: 1,
+            sequence_end: full_inv_ref.len() as u32,
+        });
+        ref_obj
+            .reference_sequences
+            .insert("chr20".to_string(), full_inv_ref.clone().into_bytes());
+        let reg_20 = crate::regions::Region {
+            chr: "chr20".to_string(),
+            start: Pos1(1),
+            end: Pos1(full_inv_ref.len() as u32),
+            gene: "INV".to_string(),
+            amplicon: None,
+        };
+
+        reset_bam_feed_decode_calls();
+        let mut pp_hifi = RecordPreprocessor::new();
+        let mut cp_hifi = crate::cigar::parse::CigarParser::new_mut(
+            &mut ref_obj,
+            &reg_20,
+            &cfg_hifi,
+            false,
+            0,
+            0,
+            0,
+        );
+        let mut feed_hifi = query_region_iter_with_prefilter(
+            &inv_bam,
+            "chr20",
+            Pos0(0),
+            Pos0(full_inv_ref.len() as u32),
+            &cfg_hifi,
+            BamPreFilter::from_config(&cfg_hifi),
+        )
+        .unwrap();
+        while feed_hifi.next_into(&mut r).unwrap() {
+            if pp_hifi.preprocess_record(&r, &cfg_hifi) {
+                cp_hifi.parse_cigar(&r).unwrap();
+            }
+        }
+        assert_eq!(
+            bam_feed_decode_calls(),
+            16,
+            "default flag_filter=0x504 must NOT pre-filter 0x800 supplementary reads"
+        );
+        assert_eq!(pp_hifi.total_reads, 16);
+        assert!(
+            cp_hifi.max_read_length > 10_000,
+            "0x800 supplementary reads (> 10 kbp) must still update CigarParser.max_read_length, got {}",
+            cp_hifi.max_read_length
+        );
+
+        // Explicit `-F 0xD04` (`0x504 | 0x800`) DOES pre-filter all 8 supplementary reads undecoded:
+        let mut cfg_mask_supp = cfg_hifi.clone();
+        cfg_mask_supp.samfilter_raw = "0xD04".to_string();
+        cfg_mask_supp.flag_filter = 0xD04;
+        reset_bam_feed_decode_calls();
+        let mut feed_mask_supp = query_region_iter_with_prefilter(
+            &inv_bam,
+            "chr20",
+            Pos0(0),
+            Pos0(full_inv_ref.len() as u32),
+            &cfg_mask_supp,
+            BamPreFilter::from_config(&cfg_mask_supp),
+        )
+        .unwrap();
+        while feed_mask_supp.next_into(&mut r).unwrap() {}
+        assert_eq!(bam_feed_decode_calls(), 8);
+
+        // 3. Corrupt `alignment_start` (`pos = -2`) and corrupt raw CIGAR op (`0x0f`) on `0x400`
+        //    duplicate records MUST still return `VardictError::Io(InvalidData)` even when
+        //    `BamPreFilter::from_config` is active!
+        for (case_name, pos_i32, cigar_word) in [
+            ("bad_pos_dup.bam", -2i32, (4u32 << 4)),
+            ("bad_cigar_dup.bam", 99i32, (4u32 << 4) | 15u32),
+        ] {
+            let corrupt_bam = dir.path().join(case_name);
+            let qname = b"corrupt_dup\0";
+            let mut rec_bytes = Vec::new();
+            rec_bytes.extend_from_slice(&0i32.to_le_bytes()); // ref_id = 0
+            rec_bytes.extend_from_slice(&pos_i32.to_le_bytes());
+            let bin_mq_nl: u32 = (qname.len() as u32) | (4681u32 << 16); // MAPQ = 0
+            rec_bytes.extend_from_slice(&bin_mq_nl.to_le_bytes());
+            let flag_nc: u32 = 1u32 | (0x0400u32 << 16); // n_cigar_op = 1, FLAG = 0x400 dup!
+            rec_bytes.extend_from_slice(&flag_nc.to_le_bytes());
+            rec_bytes.extend_from_slice(&4i32.to_le_bytes()); // l_seq = 4
+            rec_bytes.extend_from_slice(&(-1i32).to_le_bytes()); // next_ref_id = -1
+            rec_bytes.extend_from_slice(&(-1i32).to_le_bytes()); // next_pos = -1
+            rec_bytes.extend_from_slice(&0i32.to_le_bytes()); // tlen = 0
+            rec_bytes.extend_from_slice(qname);
+            rec_bytes.extend_from_slice(&cigar_word.to_le_bytes());
+            rec_bytes.extend_from_slice(&[0x12, 0x48]); // "ACGT"
+            rec_bytes.extend_from_slice(&[30, 30, 30, 30]);
+
+            let mut bgzf =
+                noodles::bgzf::io::Writer::new(std::fs::File::create(&corrupt_bam).unwrap());
+            {
+                let mut hdr_w = noodles::bam::io::Writer::from(&mut bgzf);
+                hdr_w.write_header(&header).unwrap();
+            }
+            let s_vp = bgzf.virtual_position();
+            std::io::Write::write_all(&mut bgzf, &(rec_bytes.len() as u32).to_le_bytes()).unwrap();
+            std::io::Write::write_all(&mut bgzf, &rec_bytes).unwrap();
+            bgzf.flush().unwrap();
+            let e_vp = bgzf.virtual_position();
+            bgzf.try_finish().unwrap();
+
+            let mut idxr = Indexer::<LinearIndex>::new(14, 5).unwrap();
+            idxr.add_record(
+                Some((
+                    0,
+                    noodles::core::Position::try_from(100usize).unwrap(),
+                    noodles::core::Position::try_from(104usize).unwrap(),
+                    true,
+                )),
+                Chunk::new(s_vp, e_vp),
+            )
+            .unwrap();
+            noodles::bam::bai::fs::write(
+                corrupt_bam.with_extension("bam.bai"),
+                &idxr.build(header.reference_sequences().len()),
+            )
+            .unwrap();
+
+            let corrupt_err = query_region_iter_with_prefilter(
+                &corrupt_bam,
+                "chr12",
+                Pos0(50),
+                Pos0(200),
+                &cfg_q10,
+                BamPreFilter::from_config(&cfg_q10),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .expect_err(&format!("{case_name}: must still fail with InvalidData"));
+            match corrupt_err {
+                crate::types::VardictError::Io(io_e) => {
+                    assert_eq!(io_e.kind(), std::io::ErrorKind::InvalidData, "{case_name}");
+                }
+                other => {
+                    panic!("{case_name}: expected VardictError::Io(InvalidData), got {other:?}")
+                }
             }
         }
     }

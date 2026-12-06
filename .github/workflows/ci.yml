@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Harden GitHub Actions Runner
+        if: runner.os == 'Linux' && runner.arch == 'X64'
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
@@ -74,7 +75,7 @@ jobs:
         id: unit-tests
         run: |
           t0=$SECONDS
-          echo "[$(date '+%H:%M:%S')] [Step 3/9] Running unit tests (695 vardictrust-core --lib + 39 vardictrust --bins)..."
+          echo "[$(date '+%H:%M:%S')] [Step 3/9] Running unit tests (697 vardictrust-core --lib + 39 vardictrust --bins)..."
           cargo llvm-cov --no-report --workspace --lib --bins -- --test-threads=2
           echo "STEP3_S=$((SECONDS - t0))" >> "$GITHUB_ENV"
           echo "STEP3_STATUS=PASS" >> "$GITHUB_ENV"
@@ -179,8 +180,8 @@ jobs:
             echo "| :--- | :--- | :---: | :---: |"
             echo "| **1** | Format & Lint Gate (\`rustfmt\` & \`clippy -D warnings\`) | \`${STEP1_STATUS:-FAIL}\` | \`${STEP1_S:-0}s\` |"
             echo "| **2** | Build Instrumented Workspace & Test Targets | \`${STEP2_STATUS:-FAIL}\` | \`${STEP2_S:-0}s\` |"
-            echo "| **3** | Unit Tests (\`695 vardictrust-core\` + \`39 vardictrust\`) | \`${STEP3_STATUS:-FAIL}\` | \`${STEP3_S:-0}s\` |"
-            echo "| **4** | Integration & Hostile-Input Tests (\`113\` tests) | \`${STEP4_STATUS:-FAIL}\` | \`${STEP4_S:-0}s\` |"
+            echo "| **3** | Unit Tests (\`697 vardictrust-core\` + \`39 vardictrust\`) | \`${STEP3_STATUS:-FAIL}\` | \`${STEP3_S:-0}s\` |"
+            echo "| **4** | Integration & Hostile-Input Tests (\`114\` tests) | \`${STEP4_STATUS:-FAIL}\` | \`${STEP4_S:-0}s\` |"
             echo "| **5** | Corpus & Modality Parity Tests (\`110\` cases) | \`${STEP5_STATUS:-FAIL}\` | \`${STEP5_S:-0}s\` |"
             echo "| **6** | Code Coverage Gate (\`cargo-llvm-cov >= 90%\` Lines) | \`${STEP6_STATUS:-FAIL}\` | \`${STEP6_S:-0}s\` |"
             echo "| **7** | Harness Diagnostic Self-Tests (Zero-Conda Suites) | \`${STEP7_STATUS:-FAIL}\` | \`${STEP7_S:-0}s\` |"
@@ -192,4 +193,179 @@ jobs:
               tail -n 20 /tmp/llvm_cov_summary.txt
               echo '```'
             fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cross-arch-digests:
+    name: Cross-Arch VCF Determinism Digests (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - name: Harden GitHub Actions Runner
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - name: Cache Rust Workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v0-rust-cross-arch-${{ runner.arch }}"
+      - name: Materialize Reference FASTAs
+        run: python3 harness/convert_fastas.py
+      - name: Build Release Binary
+        run: cargo build --release --locked -p vardictrust
+      - name: Compute Multi-Mode VCF & .var SHA-256 Digests
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re, subprocess
+
+          arch = os.environ["MATRIX_ARCH"]
+          out_manifest = os.path.join(os.environ["RUNNER_TEMP"], f"cross-arch-sha256-{arch}.txt")
+          vdr = "target/release/vardictrust"
+          vjb = "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests"
+          fa_b37 = "VarDictJava/testdata/fastas/GRCh37.fa"
+          fa_hg1k = "VarDictJava/testdata/fastas/hg1k.fa"
+          fa_hg19 = "VarDictJava/testdata/fastas/hg19.fa"
+
+          with open("crates/vardictrust-core/src/hotspot_builtin.rs", encoding="utf-8") as hs_fh:
+              hs_src = hs_fh.read()
+          lens = {
+              int(c): int(l.replace("_", ""))
+              for c, l in re.findall(r"\((\d+),\s*([0-9_]+)\)", hs_src.split("GRCH37_CONTIG_LENGTHS")[1].split("];")[0])
+          }
+          first_hs = {}
+          for c_s, p_s, ref_a in re.findall(
+              r"h\(\s*([0-9_]+),\s*([0-9_]+),\s*\"([ACGT]+)\",",
+              hs_src.split("pub const BUILTIN_HOTSPOTS_GRCH37")[1],
+          ):
+              cid = int(c_s.replace("_", ""))
+              if 1 <= cid <= 13 and cid not in first_hs:
+                  first_hs[cid] = (int(p_s.replace("_", "")), ref_a.encode())
+
+          chr7_patches = []
+          with open("VarDictJava/testdata/fastas/hg19.fa.csv", encoding="utf-8") as fh:
+              for ln in fh:
+                  parts = ln.strip().split(",")
+                  if len(parts) == 4 and parts[0] == "chr7":
+                      chr7_patches.append((int(parts[1]), parts[3].encode()))
+
+          sparse_fa = os.path.join(os.environ["RUNNER_TEMP"], "vdr_cross_arch_grch37_sparse.fa")
+          with open(sparse_fa, "wb") as fa_fh, open(sparse_fa + ".fai", "w", encoding="utf-8") as fai_fh:
+              off = 0
+              for cid in range(1, 14):
+                  cname = f"chr{cid}"
+                  clen = lens[cid]
+                  hdr = f">{cname}\n".encode()
+                  fa_fh.seek(off)
+                  fa_fh.write(hdr)
+                  data_off = off + len(hdr)
+                  if cid in first_hs:
+                      pos1, rbytes = first_hs[cid]
+                      fa_fh.seek(data_off + pos1 - 1)
+                      fa_fh.write(rbytes)
+                  if cid == 7:
+                      for s1, seq_b in chr7_patches:
+                          fa_fh.seek(data_off + s1 - 1)
+                          fa_fh.write(seq_b)
+                  fa_fh.seek(data_off + clen)
+                  fa_fh.write(b"\n")
+                  fai_fh.write(f"{cname}\t{clen}\t{data_off}\t{clen}\t{clen + 1}\n")
+                  off = data_off + clen + 1
+
+          try:
+              cases = [
+                  ("compat_vardictjava_simple", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24385_chr_1_246981051_246981611.bam", "-N", "NA24385", "-R", "1:246981051-246981611", "-f", "0.01", "--compat=vardictjava", "-th", "2"]),
+                  ("compat_vardictjava_somatic", [vdr, "-G", fa_hg19, "-b", f"{vjb}/HCC2218_BL_realigins.bam|{vjb}/HCC2218_C_realigins.bam", "-N", "HCC_T|HCC_N", "-R", "chrX:7811670-7811868", "-f", "0.001", "--fisher", "--compat=vardictjava", "-th", "2"]),
+                  ("compat_v1_2_tile100k_simple", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24631_sorted.chr1.1000k.bam", "-N", "NA24631", "-R", "1:1-499702", "-f", "0.005", "--compat=v1.2", "-th", "2"]),
+                  ("compat_v1_2_tile100k_somatic", [vdr, "-G", fa_hg1k, "-b", f"{vjb}/TumorA.StrongLOH.chr21.bam|{vjb}/NormalA.StrongLOH.chr21.bam", "-N", "TUMOR|NORMAL", "-R", "21:10996701-11186054", "-Q", "10", "-f", "0.01", "--fisher", "--compat=v1.2", "-th", "2"]),
+                  ("compat_off_dupsv_somatic", [vdr, "-G", fa_hg19, "-b", f"{vjb}/Zero_in_DUPSV_TUMOUR.bam|{vjb}/Zero_in_DUPSV_NORMAL.bam", "-N", "TUMOR|NORMAL", "-R", "chr19:290742-291636", "-f", "0.001", "-X", "3", "-L", "50", "--fisher", "--compat=off", "--vcf-all-alleles", "-th", "2"]),
+                  ("preset_wes_netasym12", [vdr, "-G", fa_hg19, "-b", f"{vjb}/HCC2218_BL_realigins.bam|{vjb}/HCC2218_C_realigins.bam", "-N", "HCC_T|HCC_N", "-R", "chrX:7811670-7811868", "--preset", "wes", "--orientation-bias=learn", "--fisher", "-th", "2"]),
+                  ("preset_hifi_errp", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24385_chr_20_20156208_20234556.bam", "-N", "NA24385", "-R", "20:20156208-20234556", "--preset", "hifi", "-th", "2"]),
+                  ("hotspot_builtin_l861q", [vdr, "-G", sparse_fa, "-b", f"{vjb}/L861Q.bam", "-N", "L861Q", "-R", "chr7:55259400-55259600", "-f", "0.0005", "--compat=off", "--hotspot=builtin", "-th", "2"]),
+                  ("swar_overhang_vcf", [vdr, "-G", fa_b37, "-b", f"{vjb}/N13532.TwoDels1InsStringBoundError.bam", "-N", "N13532", "-R", "11:1279500-1281000", "-f", "0.01", "--compat=off", "-th", "2"]),
+                  ("swar_overhang_var", [vdr, "-G", fa_hg19, "-b", f"{vjb}/Colo829-18_S3-sort.bam", "-N", "COLO829", "-R", "chr1:933867-934466", "-f", "0.01", "--compat=off", "--emit-intermediate", "-th", "2"]),
+              ]
+              lines = []
+              for label, cmd in cases:
+                  out = subprocess.check_output(cmd, timeout=120)
+                  txt = out.decode("utf-8")
+                  rows = [ln for ln in txt.splitlines() if ln.strip() and not ln.startswith("#")]
+                  assert rows, f"{label} produced 0 variant rows"
+                  if label == "hotspot_builtin_l861q":
+                      assert ";HOTSPOT" in txt, f"{label} missing ;HOTSPOT flag"
+                  if label == "preset_wes_netasym12":
+                      assert "##VarDictRustOrientationPrior=model=NetAsym12;" in txt
+                  if label == "preset_hifi_errp":
+                      assert "ERRP=" in txt
+                  digest = hashlib.sha256(out).hexdigest()
+                  line = f"{digest}  {label}  rows={len(rows)}"
+                  print(line)
+                  lines.append(line)
+              with open(out_manifest, "w", encoding="utf-8") as mf:
+                  mf.write("\n".join(lines) + "\n")
+          finally:
+              for p in (sparse_fa, sparse_fa + ".fai"):
+                  if os.path.exists(p):
+                      os.remove(p)
+          PY
+      - name: Upload Arch Digest Manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cross-arch-sha256-${{ matrix.arch }}
+          path: ${{ runner.temp }}/cross-arch-sha256-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 5
+
+  cross-arch-determinism:
+    name: Verify x86_64 == aarch64 Bitwise VCF Determinism
+    needs: cross-arch-digests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden GitHub Actions Runner
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: Download x86_64 Digest Manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cross-arch-sha256-x86_64
+          path: ${{ runner.temp }}/digests-x86_64
+      - name: Download aarch64 Digest Manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cross-arch-sha256-aarch64
+          path: ${{ runner.temp }}/digests-aarch64
+      - name: Assert Bitwise SHA-256 Equivalence (x86_64 == aarch64)
+        run: |
+          set -euo pipefail
+          f_x64="${RUNNER_TEMP}/digests-x86_64/cross-arch-sha256-x86_64.txt"
+          f_arm="${RUNNER_TEMP}/digests-aarch64/cross-arch-sha256-aarch64.txt"
+          test -s "$f_x64"
+          test -s "$f_arm"
+          test "$(wc -l < "$f_x64")" -eq 10
+          diff -u "$f_x64" "$f_arm"
+          {
+            echo "## Cross-Architecture Bitwise Determinism (\`x86_64 == aarch64\`)"
+            echo ""
+            echo "| Mode | SHA-256 | Rows |"
+            echo "| :--- | :--- | :---: |"
+            while read -r sha mode rows; do
+              echo "| \`$mode\` | \`$sha\` | \`${rows#rows=}\` |"
+            done < "$f_x64"
           } >> "$GITHUB_STEP_SUMMARY"

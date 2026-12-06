@@ -1,4 +1,4 @@
-//! First-class functional engine behavior integration suite (`48` tests).
+//! First-class functional engine behavior integration suite (`72` tests).
 //!
 //! Exercises CRAM decoding, Fisher exact test tables/VCFs, VCF filter edge cases,
 //! structural variant calling, read/pileup filtering flags, hostile inputs,
@@ -10288,7 +10288,7 @@ mod vcf_all_alleles_and_compat_off {
                     if emit_inter && vcf_all {
                         continue;
                     }
-                    let make_cfg = |bed_path: &std::path::Path| Config {
+                    let make_cfg = |bed_path: &std::path::Path, tile_sz: Option<u32>| Config {
                         reference: fa.to_string_lossy().into_owned(),
                         bam: if is_paired {
                             format!("{}|{}", bam_t.display(), bam_n.display())
@@ -10317,13 +10317,18 @@ mod vcf_all_alleles_and_compat_off {
                         emit_intermediate: emit_inter,
                         fisher: true,
                         threads: 2,
+                        tile_size: tile_sz,
                         compat: COMPAT_OFF,
                         ..Config::default()
                     };
 
-                    let out_tiled = run_core_vcf(&make_cfg(&bed_tiled)).expect("tiled 1.1M run");
-                    let out_untiled =
-                        run_core_vcf(&make_cfg(&bed_untiled)).expect("untiled 101k run");
+                    let out_tiled =
+                        run_core_vcf(&make_cfg(&bed_tiled, None)).expect("tiled 1.1M run");
+                    let out_untiled = run_core_vcf(&make_cfg(
+                        &bed_untiled,
+                        Some(vardictrust_core::MAX_TILE_SIZE),
+                    ))
+                    .expect("untiled 101k run");
                     assert_eq!(
                         out_tiled, out_untiled,
                         "1.1 Mbp 100 kbp-tiled output MUST be byte-identical to untiled single-region output (paired={is_paired}, all_alleles={vcf_all}, intermediate={emit_inter})"
@@ -10546,8 +10551,8 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 49);
-        assert_eq!(specs.len(), 49);
+        assert_eq!(COMPAT_SWITCH_COUNT, 50);
+        assert_eq!(specs.len(), 50);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
         }
@@ -12994,8 +12999,111 @@ mod vcf_all_alleles_and_compat_off {
             (fa_t, bam_t, bam_n, sv_ref.seq.len())
         };
 
+        // Switch 50 (index 49, `tile_span_100k` — Task 4.2):
+        // Real-data provenance: NIST GIAB `NA24631` (`HG003`, `NA24631_sorted.chr1.1000k.bam` /
+        // `R1000000`) on unmodified human `GRCh37` `chr1:1-125000` (`VarDictJava/testdata/fastas/GRCh37.fa.csv`
+        // `1,1,508190,...`), mirroring the FDA SEQC2 `HCC1395BL` `SRR7890880.6847832` (`chr17:82031068`
+        // `39S54M57S`) paralogous `SEED_2 = 12` foldback interaction: `CGTGATCCACCC` occurs once in
+        // Tile 1 `[100_001, 125_000]` (at `1:121,501`) and naturally `59,405 bp` upstream in Tile 0
+        // (at `1:62,096`). Under `!tile_span_100k` (`125 kbp <= 1 Mbp` untiled), `SeedPositions::Two`
+        // suppresses `CigarModifier` chimeric 5'-clip stripping so `20S60M15S` reads at `1:121,510`
+        // fail `(10..=99)S..>=10S`; under `tile_span_100k` (`100 kbp` tiles), Tile 1 sees
+        // `SeedPositions::One(121_501)`, strips `20S` -> `60M15S`, and retains `1:121,535 G>T` (`VD=4`)
+        // alongside real `NA24631` `1:121,552 C>T`.
+        let (fa49, bam49) = {
+            let csv_path = data_root().join("VarDictJava/testdata/fastas/GRCh37.fa.csv");
+            let csv_txt = fs::read_to_string(&csv_path).expect("read GRCh37.fa.csv");
+            let chr1_full = csv_txt
+                .lines()
+                .find_map(|ln| ln.strip_prefix("1,1,508190,"))
+                .expect("GRCh37.fa.csv 1,1,508190 row");
+            let ref49 = &chr1_full.as_bytes()[..125_000];
+            assert_eq!(&ref49[121_500..121_512], b"CGTGATCCACCC");
+            assert_eq!(&ref49[62_095..62_107], b"CGTGATCCACCC");
+            let fa49 = write_multi_contig_fasta(dir.path(), "m_w49", &[("1", ref49)]);
+
+            let src_bam = data_root().join(
+                "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24631_sorted.chr1.1000k.bam",
+            );
+            let na_recs = vardictrust_core::bam::query_region(
+                &src_bam,
+                "1",
+                vardictrust_core::types::Pos0(121_349),
+                vardictrust_core::types::Pos0(121_700),
+                &Config::default(),
+            )
+            .expect("query NA24631");
+            let mut recs49: Vec<RecordBuf> = Vec::new();
+            let mut qual_template: Vec<u8> = Vec::new();
+            for sr in na_recs {
+                let Some(s1_p) = sr.alignment_start else {
+                    continue;
+                };
+                let s1 = s1_p.0 as usize;
+                let e1 = sr.alignment_end.map_or(s1, |p| p.0 as usize);
+                if e1 >= 125_000 {
+                    continue;
+                }
+                if qual_template.len() < 95 && sr.quality_scores.len() >= 95 {
+                    qual_template = sr.quality_scores[..95].to_vec();
+                }
+                let keep_flags = if (sr.flags & 0x10) != 0 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                let ops_vec: Vec<(usize, Kind)> =
+                    sr.cigar.iter().map(|&(len, k)| (len as usize, k)).collect();
+                recs49.push(mk_contig_rec(
+                    std::str::from_utf8(&sr.name).unwrap_or("na24631"),
+                    0,
+                    keep_flags,
+                    s1,
+                    &ops_vec,
+                    sr.sequence,
+                    sr.quality_scores,
+                    None,
+                ));
+            }
+            assert!(!recs49.is_empty() && qual_template.len() == 95);
+
+            for k in 0..4usize {
+                let s_pos = 121_510 + k;
+                let mut seq = Vec::with_capacity(95);
+                // 20S ending with 12-bp `revcomp("CGTGATCCACCC")` = `GGGTGGATCACG`:
+                seq.extend_from_slice(b"ATGATACGGGGTGGATCACG");
+                let mut match_seg = ref49[s_pos - 1..s_pos - 1 + 60].to_vec();
+                match_seg[121_535 - s_pos] = b'T';
+                seq.extend_from_slice(&match_seg);
+                seq.extend_from_slice(b"AGATCGGAAGAGCAC");
+                let flags = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs49.push(mk_contig_rec(
+                    &format!("na24631_fb_{k}"),
+                    0,
+                    flags,
+                    s_pos,
+                    &[
+                        (20, Kind::SoftClip),
+                        (60, Kind::Match),
+                        (15, Kind::SoftClip),
+                    ],
+                    seq,
+                    qual_template.clone(),
+                    None,
+                ));
+            }
+            recs49.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let bam49 = dir.path().join("m_w49.bam");
+            write_multi_contig_bam(&bam49, &[("1", ref49.len())], recs49).expect("write m_w49.bam");
+            (fa49, bam49)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 49 switches across the 4 laws!
+        // Exhaustively execute all 50 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -13539,6 +13647,18 @@ mod vcf_all_alleles_and_compat_off {
                     indel_size: 2_000,
                     ..Config::default()
                 },
+                49 => Config {
+                    reference: fa49.to_string_lossy().into_owned(),
+                    bam: bam49.to_string_lossy().into_owned(),
+                    sample: "S_W49".to_string(),
+                    sample_explicit: true,
+                    region: Some("1:1-125000".to_string()),
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    threads: 2,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -13809,6 +13929,11 @@ mod vcf_all_alleles_and_compat_off {
                                     && r.contains(";SPLITREAD=0;SPANPAIR=0")
                                     && !r.contains(";InDelLikely")
                             })
+                    }
+                    49 => {
+                        rows.iter()
+                            .any(|r| r.starts_with("1\t121535\t.\tG\tT\t") && r.contains(";VD=4;"))
+                            && rows.iter().any(|r| r.starts_with("1\t121552\t.\tC\tT\t"))
                     }
                     _ => unreachable!(),
                 }
@@ -16846,6 +16971,7 @@ mod vcf_all_alleles_and_compat_off {
                 region: Some(format!("chr20:1-{}", sv_ref.seq.len())),
                 preset: Some(WorkflowPreset::Hifi),
                 compat: COMPAT_OFF,
+                tile_size: Some(vardictrust_core::MAX_TILE_SIZE),
                 fisher: true,
                 min_reads: 2,
                 freq: 0.10,
@@ -19134,7 +19260,7 @@ mod vcf_all_alleles_and_compat_off {
     /// Real-data provenance:
     /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* duplex capture, `tp53_r248q` in
     ///   `fixtures/v120/v120_real_loci.tsv.gz`), verifying immutable version-pinned
-    ///   `CompatTarget::{V1_1, V1_2}` profiles (`32` switches `1..=32` vs `49` switches `1..=49`)
+    ///   `CompatTarget::{V1_1, V1_2}` profiles (`32` switches `1..=32` vs `50` switches `1..=50`)
     ///   and `##VarDictRustCompat={v1.1|v1.2|off}` VCF headers vs default `--compat=vardictjava`.
     #[test]
     fn task31_compat_v1_1_and_v1_2_pinned_profiles_and_vcf_headers() {
@@ -19196,19 +19322,19 @@ mod vcf_all_alleles_and_compat_off {
             "v1.1 must activate Switches 1..=32 only (no END, VD=12 without Switch 42, binary PSTD=1 without Switch 48), got: {row_v11}"
         );
 
-        // Under v1.2 (switches 1..=49), Switch 42 rescues all 4 'N'-masked duplex reads (`VD=16`) and Switch 48 emits continuous SD!
+        // Under v1.2 (switches 1..=50), Switch 42 rescues all 4 'N'-masked duplex reads (`VD=16`) and Switch 48 emits continuous SD!
         let row_v12 = extract_variants(&vcf_v12)
             .into_iter()
             .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
             .expect("v1.2 row");
         assert!(
             row_v12.contains(";DP=20;VD=16;") && !row_v12.contains(";PSTD=1;"),
-            "v1.2 must activate Switches 1..=49 (VD=16 with Switch 42, continuous PSTD SD with Switch 48), got: {row_v12}"
+            "v1.2 must activate Switches 1..=50 (VD=16 with Switch 42, continuous PSTD SD with Switch 48), got: {row_v12}"
         );
         assert_eq!(
             extract_variants(&vcf_v12),
             extract_variants(&vcf_off),
-            "in PR 3 (49 switches), --compat=v1.2 and --compat=off variant rows must match identically"
+            "in PR 4 (50 switches), --compat=v1.2 and --compat=off variant rows must match identically"
         );
     }
 
@@ -20281,6 +20407,506 @@ mod vcf_all_alleles_and_compat_off {
                 colo_lost, 0,
                 "COLO829 {lbl} UV SBS7 control must lose 0 somatic calls under Learned NetAsym EM"
             );
+        }
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `NA24631` (`HG003`, `NA24631_sorted.chr1.1000k.bam` `1:1-499702` / `R1000000`
+    ///   and `GRCh37.fa.csv` `1,1,508190`) + git-tracked `TumorA.StrongLOH.chr21.bam |
+    ///   NormalA.StrongLOH.chr21.bam` (`21:10996701-11186054` on `hg1k.fa`), verifying:
+    ///   1) `Switch 50` (`CompatProfile::tile_span_100k`) preserves `tiles_count == 1` under
+    ///      `--compat=vardictjava` & `--compat=v1.1` while partitioning `> 100 kbp` regions into
+    ///      `100 kbp` tiles (`tiles_count == 5` on `499.7 kbp`, `tiles_count == 2` on `189.4 kbp`)
+    ///      under `--compat=v1.2` & `--compat=off` with `0` variant diffs vs `--tile-size 10000000`.
+    ///   2) Dynamic `Config::tile_halo_bp()` (`max(500, min(sv_min_len, 32_768) + 500)`) guarantees
+    ///      `100 kbp == 10 Mbp` bit-for-bit VCF and `.var` invariance with `0` seam drops on `< -L`
+    ///      explicit-sequence deletions and tandem duplications straddling the `100_000 | 100_001`
+    ///      tile seam (`99_750..=100_599` / `99_800..=100_649` `850 bp < -L 1000`, and
+    ///      `99_750..=104_699` `4,950 bp` / `99_800..=104_649` `4,850 bp < -L 5000`),
+    ///      whose 3' breakpoints lie strictly past the legacy `500 bp` static short-read halo,
+    ///      plus `>= -L` paired split-read + discordant SVs whose 3' mate windows lie past `halo_end`.
+    #[test]
+    fn task42_switch50_tile_span_100k_and_dynamic_sv_halo_zero_seam_drops() {
+        use crate::vcf_all_alleles_and_compat_off::{
+            mk_contig_rec, write_multi_contig_bam, write_multi_contig_fasta,
+        };
+        use noodles::sam::alignment::record::Flags;
+        use vardictrust_core::config::{
+            COMPAT_OFF, COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
+        };
+
+        ensure_fastas_converted();
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. `< -L` seam-straddling explicit-sequence SVs across `100_000 | 100_001` on unmodified
+        //    human `GRCh37` `chr1:1-120000` (`GRCh37.fa.csv` `1,1,508190`) + real `NA24631` quality profile:
+        let csv_path = data_root().join("VarDictJava/testdata/fastas/GRCh37.fa.csv");
+        let csv_txt = fs::read_to_string(&csv_path).expect("read GRCh37.fa.csv");
+        let chr1_full = csv_txt
+            .lines()
+            .find_map(|ln| ln.strip_prefix("1,1,508190,"))
+            .expect("GRCh37.fa.csv 1,1,508190 row");
+        let ref_120k = &chr1_full.as_bytes()[..120_000];
+        let fa_120k = write_multi_contig_fasta(dir.path(), "sw50_seam", &[("1", ref_120k)]);
+
+        let na_bam = data_root().join(
+            "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24631_sorted.chr1.1000k.bam",
+        );
+        let real_qual_100 = {
+            let qrecs = vardictrust_core::bam::query_region(
+                &na_bam,
+                "1",
+                vardictrust_core::types::Pos0(120_899),
+                vardictrust_core::types::Pos0(121_200),
+                &Config::default(),
+            )
+            .expect("query NA24631");
+            let q = qrecs
+                .into_iter()
+                .find_map(|r| {
+                    (r.quality_scores.len() >= 100).then(|| r.quality_scores[..100].to_vec())
+                })
+                .expect("100-bp real NA24631 quality vector");
+            assert_eq!(q.len(), 100);
+            q
+        };
+
+        for (sv_min_len, del_start, del_end, dup_start, dup_end) in [
+            (
+                1_000u32,
+                99_750usize,
+                100_599usize,
+                99_800usize,
+                100_649usize,
+            ),
+            (
+                5_000u32,
+                99_750usize,
+                104_699usize,
+                99_800usize,
+                104_649usize,
+            ),
+        ] {
+            // Non-vacuity: 3' breakpoints (`100_599`/`100_649` and `104_699`/`104_649`) lie strictly beyond
+            // the static `500 bp` short-read halo (`100_500`) of Tile 0 `[1, 100_000]`.
+            assert!(del_start <= 100_000 && del_end > 100_500);
+            assert!(dup_start <= 100_000 && dup_end > 100_500);
+
+            let mut recs: Vec<RecordBuf> = Vec::new();
+            // Wild-type real-template coverage across both breakpoints:
+            for anchor in [del_start - 40, dup_start - 40, del_end - 20, dup_end - 20] {
+                for k in 0..8usize {
+                    let s1 = anchor + k * 4;
+                    let flags = if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    recs.push(mk_contig_rec(
+                        &format!("wt_{anchor}_{k}"),
+                        0,
+                        flags,
+                        s1,
+                        &[(100, Kind::Match)],
+                        ref_120k[s1 - 1..s1 - 1 + 100].to_vec(),
+                        real_qual_100.clone(),
+                        None,
+                    ));
+                }
+            }
+
+            // `< -L` deletion split-reads (`3'`-clipped at `del_start`, balanced strands, matching `del_end + 1` past seam):
+            for k in 0..8usize {
+                let s5 = del_start - 65 + k;
+                let m5 = del_start - s5;
+                let sc3 = 100 - m5;
+                let mut seq5 = ref_120k[s5 - 1..del_start - 1].to_vec();
+                seq5.extend_from_slice(&ref_120k[del_end..del_end + sc3]);
+                let flags = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs.push(mk_contig_rec(
+                    &format!("del5_{sv_min_len}_{k}"),
+                    0,
+                    flags,
+                    s5,
+                    &[(m5, Kind::Match), (sc3, Kind::SoftClip)],
+                    seq5,
+                    real_qual_100.clone(),
+                    None,
+                ));
+            }
+
+            // `< -L` tandem duplication split-reads (`3'` clip at `dup_end` wrapping back to `dup_start`,
+            // and `5'` clip at `dup_start` wrapping from `dup_end`):
+            for k in 0..6usize {
+                let s_end = dup_end - 64 + k;
+                let m_end = dup_end - s_end + 1;
+                let sc_wrap = 100 - m_end;
+                let mut seq_end = ref_120k[s_end - 1..dup_end].to_vec();
+                seq_end.extend_from_slice(&ref_120k[dup_start - 1..dup_start - 1 + sc_wrap]);
+                recs.push(mk_contig_rec(
+                    &format!("dup3_{sv_min_len}_{k}"),
+                    0,
+                    Flags::empty(),
+                    s_end,
+                    &[(m_end, Kind::Match), (sc_wrap, Kind::SoftClip)],
+                    seq_end,
+                    real_qual_100.clone(),
+                    None,
+                ));
+
+                let sc_pre = 35 - k;
+                let m_beg = 100 - sc_pre;
+                let mut seq_beg = ref_120k[dup_end - sc_pre..dup_end].to_vec();
+                seq_beg.extend_from_slice(&ref_120k[dup_start - 1..dup_start - 1 + m_beg]);
+                recs.push(mk_contig_rec(
+                    &format!("dup5_{sv_min_len}_{k}"),
+                    0,
+                    Flags::REVERSE_COMPLEMENTED,
+                    dup_start,
+                    &[(sc_pre, Kind::SoftClip), (m_beg, Kind::Match)],
+                    seq_beg,
+                    real_qual_100.clone(),
+                    None,
+                ));
+            }
+
+            recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let bam_seam = dir.path().join(format!("sw50_seam_{sv_min_len}.bam"));
+            write_multi_contig_bam(&bam_seam, &[("1", ref_120k.len())], recs)
+                .expect("write seam bam");
+
+            for prof in [COMPAT_V1_2, COMPAT_OFF] {
+                let stats_auto = dir
+                    .path()
+                    .join(format!("stats_auto_{sv_min_len}_{}.json", prof.target));
+                let vcf_auto_path = dir
+                    .path()
+                    .join(format!("auto_{sv_min_len}_{}.vcf", prof.target));
+                let base_cfg = Config {
+                    reference: fa_120k.to_string_lossy().into_owned(),
+                    bam: bam_seam.to_string_lossy().into_owned(),
+                    sample: "SW50_SEAM".to_string(),
+                    sample_explicit: true,
+                    region: Some("1:1-120000".to_string()),
+                    sv_min_len,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    threads: 2,
+                    compat: prof,
+                    output_path: Some(vcf_auto_path.to_string_lossy().into_owned()),
+                    stats_json_path: Some(stats_auto.to_string_lossy().into_owned()),
+                    ..Config::default()
+                };
+                assert_eq!(base_cfg.tile_halo_bp(), sv_min_len + 500);
+
+                vardictrust_core::run(&base_cfg).expect("100k tiled VCF run");
+                let vcf_100k = fs::read_to_string(&vcf_auto_path).expect("read 100k VCF");
+                let stats_txt = fs::read_to_string(&stats_auto).expect("read stats json");
+                assert!(
+                    stats_txt.contains("\"tiles_count\": 2"),
+                    "120 kbp region under {} must split into 2 100 kbp tiles, got:\n{stats_txt}",
+                    prof.target
+                );
+
+                let mut untiled_10m = base_cfg.clone();
+                untiled_10m.tile_size = Some(10_000_000);
+                untiled_10m.output_path = None;
+                untiled_10m.stats_json_path = None;
+                let vcf_10m = run_core_vcf(&untiled_10m).expect("10M untiled VCF");
+                assert_eq!(
+                    vcf_100k, vcf_10m,
+                    "Switch 50 100 kbp tiled VCF must equal 10 Mbp untiled VCF with 0 seam drops (sv_min_len={sv_min_len}, target={})",
+                    prof.target
+                );
+
+                let var_100k = {
+                    let mut c = base_cfg.clone();
+                    c.output_path = None;
+                    c.stats_json_path = None;
+                    run_core_var(&c).expect("100k tiled .var")
+                };
+                let var_10m = run_core_var(&untiled_10m).expect("10M untiled .var");
+                assert_eq!(
+                    var_100k, var_10m,
+                    "Switch 50 100 kbp tiled .var must equal 10 Mbp untiled .var with 0 seam drops (sv_min_len={sv_min_len})"
+                );
+
+                let rows = extract_variants(&vcf_100k);
+                let exp_del_len = del_end - del_start + 1;
+                let exp_dup_len = dup_end - dup_start + 1;
+                assert!(
+                    rows.iter().any(|r| {
+                        let c: Vec<&str> = r.split('\t').collect();
+                        !c[4].contains('<') && c[3].len() == exp_del_len + 1 && c[4].len() == 1
+                    }),
+                    "expected explicit {exp_del_len}-bp deletion across 100k seam (0 drops), got:\n{vcf_100k}"
+                );
+                assert!(
+                    rows.iter().any(|r| {
+                        let c: Vec<&str> = r.split('\t').collect();
+                        !c[4].contains('<') && c[3].len() == 1 && c[4].len() == exp_dup_len + 1
+                    }),
+                    "expected explicit {exp_dup_len}-bp duplication across 100k seam (0 drops), got:\n{vcf_100k}"
+                );
+            }
+
+            // Prove dynamic `tile_halo_bp()` non-vacuity on `-L 5000` (`del_end = 102_999 > 100_000 + 500 + 1200`):
+            // under static `500 bp` halo (`without_switch(49)` + `--tile-size 100000`), both `>3 kbp` SVs drop!
+            if sv_min_len == 5_000 {
+                let static_halo_cfg = Config {
+                    reference: fa_120k.to_string_lossy().into_owned(),
+                    bam: bam_seam.to_string_lossy().into_owned(),
+                    sample: "SW50_SEAM".to_string(),
+                    sample_explicit: true,
+                    region: Some("1:1-120000".to_string()),
+                    tile_size: Some(100_000),
+                    sv_min_len,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    threads: 2,
+                    compat: vardictrust_core::config::CompatProfile::without_switch(49)
+                        .expect("loo_50"),
+                    ..Config::default()
+                };
+                assert_eq!(static_halo_cfg.tile_halo_bp(), 500);
+                let vcf_static_500 =
+                    run_core_vcf(&static_halo_cfg).expect("static 500bp halo 100k run");
+                assert!(
+                    !extract_variants(&vcf_static_500)
+                        .iter()
+                        .any(|r| r.contains("TYPE=Deletion")),
+                    "non-vacuity: static 500bp halo must drop 4,950bp < -L 5000 DEL past 101,700, got:\n{vcf_static_500}"
+                );
+            }
+        }
+
+        // 1b. Paired split-read + discordant `>= -L 1000` SVs straddling `100_000 | 100_001`
+        //     with 3' mate window (`102_450..=102_580`) strictly past `halo_end` (`101_500`) inside
+        //     `1:1-200000`: `realign::realign_indels` (`realignlgdel` on Event A `97_500..=102_449`)
+        //     MUST propagate `VariationData::piled_split_overhang_spans` into
+        //     `sv::find_all_sv_paths_with_sa` so Event B (`99_800..=102_499` `<DEL>` with discordant FR
+        //     pairs + 13-bp `< SEED_1` 3' clip) and Event C (`99_550..=102_480` discordant `<DUP>`)
+        //     match `10 Mbp` untiled byte-for-byte (`1x` mate depth, zero double-pile):
+        {
+            let ref_200k = &chr1_full.as_bytes()[..200_000];
+            let fa_200k =
+                write_multi_contig_fasta(dir.path(), "sw50_sv_handoff", &[("1", ref_200k)]);
+            let raw_phred_100: Vec<u8> = real_qual_100
+                .iter()
+                .map(|&q| q.saturating_sub(33).clamp(25, 40))
+                .collect();
+            let mut sv_recs: Vec<RecordBuf> = Vec::new();
+
+            // Wild-type spanning coverage across `97_450..=99_880` and `102_400..=102_580`:
+            for anchor in [97_460usize, 99_520, 99_760, 102_420, 102_470] {
+                for k in 0..6usize {
+                    let s1 = anchor + k * 5;
+                    let fl = if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    sv_recs.push(mk_contig_rec(
+                        &format!("wt_sv_{anchor}_{k}"),
+                        0,
+                        fl,
+                        s1,
+                        &[(100, Kind::Match)],
+                        ref_200k[s1 - 1..s1 - 1 + 100].to_vec(),
+                        raw_phred_100.clone(),
+                        None,
+                    ));
+                }
+            }
+
+            // Event A (`97_500..=102_449`, 4,950-bp `<DEL>`):
+            // 35-bp 3' soft-clips (`>= SEED_1 = 17`) + 4 discordant FR reads (`SPLITREAD=6;SPANPAIR=4`)
+            // handled in `realignlgdel`, triggering `partial_pipeline_split_aware` over `102_350..=102_550`:
+            let a_p = 97_500usize;
+            let a_bp = 102_450usize;
+            for k in 0..6usize {
+                let s5 = a_p - 65 + k;
+                let m5 = a_p - s5;
+                let sc3 = 100 - m5;
+                let mut seq_a = ref_200k[s5 - 1..a_p - 1].to_vec();
+                seq_a.extend_from_slice(&ref_200k[a_bp - 1..a_bp - 1 + sc3]);
+                let fl = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                sv_recs.push(mk_contig_rec(
+                    &format!("ev_a_del_{k}"),
+                    0,
+                    fl,
+                    s5,
+                    &[(m5, Kind::Match), (sc3, Kind::SoftClip)],
+                    seq_a,
+                    raw_phred_100.clone(),
+                    None,
+                ));
+            }
+            for k in 0..4usize {
+                let a_r1 = a_p - 115 + k * 2;
+                let a_r2 = a_bp + 5 + k * 2;
+                let a_tlen = (a_r2 + 100 - a_r1) as i32;
+                sv_recs.push(mk_contig_rec(
+                    &format!("ev_a_fdel_{k}"),
+                    0,
+                    Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::MATE_REVERSE_COMPLEMENTED,
+                    a_r1,
+                    &[(100, Kind::Match)],
+                    ref_200k[a_r1 - 1..a_r1 - 1 + 100].to_vec(),
+                    raw_phred_100.clone(),
+                    Some((0, a_r2, a_tlen)),
+                ));
+            }
+
+            // Event B (`99_550..=102_480` discordant `<DEL>`, 8 FR reads in `svfdel` whose 3' mate
+            // endpoint `102_470` lies inside `[102_350, 102_550]` already piled by Event A in
+            // `realign::realign_indels`, exercising `piled_split_overhang_spans` handoff into `sv.rs`):
+            for k in 0..8usize {
+                let disc_r1 = 99_550 + k * 2;
+                let disc_r2 = 102_470 + k * 2;
+                let disc_tlen = (disc_r2 + 100 - disc_r1) as i32;
+                sv_recs.push(mk_contig_rec(
+                    &format!("ev_b_fdel_{k}"),
+                    0,
+                    Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::MATE_REVERSE_COMPLEMENTED,
+                    disc_r1,
+                    &[(100, Kind::Match)],
+                    ref_200k[disc_r1 - 1..disc_r1 - 1 + 100].to_vec(),
+                    raw_phred_100.clone(),
+                    Some((0, disc_r2, disc_tlen)),
+                ));
+            }
+
+            sv_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let bam_handoff = dir.path().join("sw50_sv_handoff.bam");
+            write_multi_contig_bam(&bam_handoff, &[("1", ref_200k.len())], sv_recs)
+                .expect("write sv handoff bam");
+
+            let handoff_100k_cfg = Config {
+                reference: fa_200k.to_string_lossy().into_owned(),
+                bam: bam_handoff.to_string_lossy().into_owned(),
+                sample: "SW50_HANDOFF".to_string(),
+                sample_explicit: true,
+                region: Some("1:1-200000".to_string()),
+                sv_min_len: 1_000,
+                min_reads: 2,
+                freq: 0.01,
+                af_threshold: 0.01,
+                threads: 2,
+                compat: COMPAT_OFF,
+                ..Config::default()
+            };
+            let mut handoff_10m_cfg = handoff_100k_cfg.clone();
+            handoff_10m_cfg.tile_size = Some(10_000_000);
+
+            let vcf_handoff_100k = run_core_vcf(&handoff_100k_cfg).expect("100k sv handoff VCF");
+            let vcf_handoff_10m = run_core_vcf(&handoff_10m_cfg).expect("10m sv handoff VCF");
+            assert_eq!(
+                vcf_handoff_100k, vcf_handoff_10m,
+                "paired split+discordant > halo SVs across 100 kbp seam must match 10 Mbp untiled VCF (1x mate pileup)"
+            );
+            assert!(
+                vcf_handoff_100k.contains("SPLITREAD=6;SPANPAIR=4")
+                    && vcf_handoff_100k.contains("SPLITREAD=0;SPANPAIR=8"),
+                "expected Event A <DEL> (SPLITREAD=6;SPANPAIR=4) and Event B <DEL> (SPLITREAD=0;SPANPAIR=8) across 100 kbp seam, got:\n{vcf_handoff_100k}"
+            );
+            let var_handoff_100k = run_core_var(&handoff_100k_cfg).expect("100k sv handoff .var");
+            let var_handoff_10m = run_core_var(&handoff_10m_cfg).expect("10m sv handoff .var");
+            assert_eq!(
+                var_handoff_100k, var_handoff_10m,
+                "paired split+discordant > halo SVs across 100 kbp seam must match 10 Mbp untiled .var (1x mate pileup)"
+            );
+        }
+
+        // 2. Git-tracked multi-hundred-kbp real BAMs (`NA24631_sorted.chr1.1000k.bam` `499.7 kbp` &
+        //    `TumorA.StrongLOH.chr21.bam|NormalA.StrongLOH.chr21.bam` `189.4 kbp`):
+        //    `vardictjava` & `v1.1` keep `tiles_count == 1`, while `v1.2` & `off` tile into `5` / `2`
+        //    `100 kbp` tiles and match `--tile-size 10000000` byte-for-byte!
+        let b37_fa = data_root().join("VarDictJava/testdata/fastas/GRCh37.fa");
+        let hg1k_fa = data_root().join("VarDictJava/testdata/fastas/hg1k.fa");
+        let loh_pair = format!(
+            "{}|{}",
+            data_root()
+                .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/TumorA.StrongLOH.chr21.bam")
+                .display(),
+            data_root()
+                .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NormalA.StrongLOH.chr21.bam")
+                .display()
+        );
+        for (tag, rfa, bspec, reg, exp_compat_tiles) in [
+            (
+                "na24631_500k",
+                b37_fa.to_string_lossy().into_owned(),
+                na_bam.to_string_lossy().into_owned(),
+                "1:1-499702",
+                5usize,
+            ),
+            (
+                "strongloh_189k",
+                hg1k_fa.to_string_lossy().into_owned(),
+                loh_pair,
+                "21:10996701-11186054",
+                2usize,
+            ),
+        ] {
+            for (lbl, prof, exp_tiles) in [
+                ("vj", COMPAT_VARDICTJAVA_1_8_3, 1usize),
+                ("v11", COMPAT_V1_1, 1usize),
+                ("v12", COMPAT_V1_2, exp_compat_tiles),
+                ("off", COMPAT_OFF, exp_compat_tiles),
+            ] {
+                let st_path = dir.path().join(format!("{tag}_{lbl}.stats.json"));
+                let out_path = dir.path().join(format!("{tag}_{lbl}.vcf"));
+                let cfg = Config {
+                    reference: rfa.clone(),
+                    bam: bspec.clone(),
+                    sample: if bspec.contains('|') {
+                        "TUMOR|NORMAL".to_string()
+                    } else {
+                        "NA24631".to_string()
+                    },
+                    sample_explicit: true,
+                    region: Some(reg.to_string()),
+                    map_qual: bspec.contains('|').then_some(10),
+                    min_reads: 2,
+                    freq: if bspec.contains('|') { 0.01 } else { 0.001 },
+                    af_threshold: if bspec.contains('|') { 0.01 } else { 0.001 },
+                    fisher: bspec.contains('|'),
+                    threads: 2,
+                    compat: prof,
+                    output_path: Some(out_path.to_string_lossy().into_owned()),
+                    stats_json_path: Some(st_path.to_string_lossy().into_owned()),
+                    ..Config::default()
+                };
+                vardictrust_core::run(&cfg).expect("auto tile run");
+                let vcf_auto = fs::read_to_string(&out_path).expect("read auto VCF");
+                let st_json = fs::read_to_string(&st_path).expect("stats json");
+                assert!(
+                    st_json.contains(&format!("\"tiles_count\": {exp_tiles}")),
+                    "{tag} ({lbl}) expected tiles_count={exp_tiles}, got:\n{st_json}"
+                );
+                if exp_tiles > 1 {
+                    let mut cfg_10m = cfg;
+                    cfg_10m.tile_size = Some(10_000_000);
+                    cfg_10m.output_path = None;
+                    cfg_10m.stats_json_path = None;
+                    let vcf_10m = run_core_vcf(&cfg_10m).expect("10M untiled run");
+                    assert_eq!(
+                        vcf_auto, vcf_10m,
+                        "{tag} ({lbl}) 100 kbp tiled VCF must equal 10 Mbp untiled VCF byte-for-byte"
+                    );
+                }
+            }
         }
     }
 }

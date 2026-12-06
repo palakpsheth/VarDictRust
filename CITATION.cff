@@ -7,8 +7,9 @@ abstract: >-
   into a single statically-compiled binary with bounded whole-genome memory and
   native multithreaded BGZF, Tabix (.tbi), and CSI (.csi) indexing. It delivers
   byte-identical output to VarDictJava v1.8.3 by default (--compat=vardictjava /
-  --parity), while adding opt-in --compat=v1.1|v1.2|off (49 CompatProfile switches
-  including fgumi/fgbio, DRAGEN, and UMI-tools consensus-BAM/CRAM interop),
+  --parity), while adding opt-in --compat=v1.1|v1.2|off (50 CompatProfile switches
+  including fgumi/fgbio, DRAGEN, and UMI-tools consensus-BAM/CRAM interop and
+  100 kbp dynamic-halo region tiling),
   --preset <wgs|wes|amplicon|ctdna|hifi|ont> clinical and long-read workflow
   presets, --hotspot Policy B somatic hotspot rescue, --orientation-bias NetAsym
   MAP EM and F1R2/F2R1 FFPE/8-oxoG filtering, --noise-model polymer-stutter
@@ -583,4 +584,69 @@ references:
     pages: "763-768"
     year: 2020
     doi: "10.1038/s41586-020-2819-2"
+  - type: article
+    authors:
+      - family-names: "Li"
+        given-names: "Heng"
+      - family-names: "Handsaker"
+        given-names: "Bob"
+      - family-names: "Wysoker"
+        given-names: "Alec"
+      - family-names: "Fennell"
+        given-names: "Tim"
+      - family-names: "Ruan"
+        given-names: "Jue"
+      - family-names: "Homer"
+        given-names: "Nils"
+      - family-names: "Marth"
+        given-names: "Gabor"
+      - family-names: "Abecasis"
+        given-names: "Goncalo"
+      - family-names: "Durbin"
+        given-names: "Richard"
+      - name: "1000 Genome Project Data Processing Subgroup"
+    title: "The Sequence Alignment/Map format and SAMtools"
+    journal: "Bioinformatics"
+    volume: 25
+    issue: 16
+    pages: "2078-2079"
+    year: 2009
+    doi: "10.1093/bioinformatics/btp352"
+  - type: article
+    authors:
+      - family-names: "Zare Jousheghani"
+        given-names: "Zahra"
+      - family-names: "Singh"
+        given-names: "Noor Pratap"
+      - family-names: "Patro"
+        given-names: "Rob"
+    title: "Oarfish: enhanced probabilistic modeling leads to improved accuracy in long read transcriptome quantification"
+    journal: "Bioinformatics"
+    volume: 41
+    issue: "Supplement_1"
+    pages: "i304-i313"
+    year: 2025
+    doi: "10.1093/bioinformatics/btaf240"
+  - type: article
+    authors:
+      - family-names: "Cornish-Bowden"
+        given-names: "Athel"
+    title: "Nomenclature for incompletely specified bases in nucleic acid sequences: recommendations 1984"
+    journal: "Nucleic Acids Research"
+    volume: 13
+    issue: 9
+    pages: "3021-3030"
+    year: 1985
+    doi: "10.1093/nar/13.9.3021"
+  - type: book
+    authors:
+      - family-names: "Warren"
+        given-names: "Henry S."
+        name-suffix: "Jr."
+    title: "Hacker's Delight"
+    edition: "2"
+    publisher:
+      name: "Addison-Wesley Professional"
+    year: 2012
+    isbn: "978-0-321-84268-8"
 

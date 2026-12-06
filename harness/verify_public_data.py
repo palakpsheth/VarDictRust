@@ -3,8 +3,8 @@
 harness/verify_public_data.py
 
 Single-pass, Python 3 stdlib-only DAG omnibus verifier for VarDictRust public
-sequencing cohorts across Waves 1-8 & v1.2.0, clinical workflow presets, 49-switch
-CompatProfile ablation (only_1..49 & loo_1..49), Spill == Unspilled, and
+sequencing cohorts across Waves 1-8 & v1.2.0, clinical workflow presets, 50-switch
+CompatProfile ablation (only_1..50 & loo_1..50), Spill == Unspilled, and
 Tiled == Untiled conservation across all 17 real-world sequencing modalities.
 
 Key properties:
@@ -3411,7 +3411,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 49-Switch Real-Data CompatProfile Ablation (only_1..49 & loo_1..49)
+# Suite 6: 50-Switch Real-Data CompatProfile Ablation (only_1..50 & loo_1..50)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -5022,7 +5022,7 @@ def run_suite_v120(
             f"Falsification 4 SampleB_FFPE_24h Learned NetAsym failed: deam_sb={deam_sb:.4f} vs 0h={deam_0h:.4f}, cut={sb_lrn_cut}"
         )
 
-    # Falsification 5: `--compat=v1.1` (32 switches) vs `--compat=v1.2` (49 switches) pinning on `SRR6109255|SRR6109262`
+    # Falsification 5: `--compat=v1.1` (32 switches) vs `--compat=v1.2` (50 switches) pinning on `SRR6109255|SRR6109262`
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -5098,7 +5098,7 @@ def run_suite_ablation(
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
 ) -> None:
-    print("[Ablation] Compiling & running 49-switch real-data (only_1..49, loo_1..49) ablation driver across 12 cases...")
+    print("[Ablation] Compiling & running 50-switch real-data (only_1..50, loo_1..50) ablation driver across 13 cases...")
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
     core_path = (p.root_dir / "crates" / "vardictrust-core").as_posix()
@@ -5140,7 +5140,8 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 10. GIAB HG008-T|N cis MNV, <1% MSI12 stutter, & TCN-verified Fisher LOH (Switches 44, 46, 47, 48)
     // + 11. MCF7 rna_s6a HISAT2 spliced overhang slice (Switch 46)
     // + 12. Zero_in_DUPSV paired somatic SV slice (Switch 49 sv_downstream_vcf_interop)
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 12] = [
+    // + 13. SEQC2 HCC1395|BL >100 kbp SegDup slice (Switch 50 tile_span_100k)
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 13] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -5247,6 +5248,15 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             hg19,
             format!("{vjb}/Zero_in_DUPSV_TUMOUR.bam|{vjb}/Zero_in_DUPSV_NORMAL.bam"),
             Some("chr19:290742-291636"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
+        (
+            grch38,
+            format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
+            Some("chr17:81901393-82035000"),
             None,
             false,
             false,
@@ -5360,7 +5370,7 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=49).contains(&sw_num) {
+        if (39..=50).contains(&sw_num) {
             assert!(
                 o_hash != vj_hash && l_hash != off_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
@@ -5427,14 +5437,87 @@ fn main() {
         ).strip()
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
-    if ab_data["switches"] != 49 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 26:
-        raise AssertionError(f"49-switch real-data ablation check failed: {ab_data}")
+    if ab_data["switches"] != 50 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 27:
+        raise AssertionError(f"50-switch real-data ablation check failed: {ab_data}")
+
+    # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
+    seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")
+    seqc2_pair = f"{p.g4_dir}/seqc2/HCC1395.bam|{p.g4_dir}/seqc2/HCC1395BL.bam"
+    r1m_bam = os.path.join(p.vj_bams, "NA24631_sorted.chr1.1000k.bam")
+    st_seqc2_100k = os.path.join(drv_dir, "seqc2_100k.stats.json")
+    st_seqc2_10m = os.path.join(drv_dir, "seqc2_10m.stats.json")
+    st_r1m_100k = os.path.join(drv_dir, "r1m_100k.stats.json")
+    st_r1m_10m = os.path.join(drv_dir, "r1m_10m.stats.json")
+    probe_th = str(cache.threads_per_job)
+    with cache.sem:
+        subprocess.run(
+            [p.vdr_bin, "-G", p.grch38_ref, "-b", seqc2_pair, "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z",
+             "-f", "0.01", "--fisher", "--compat=off", "-th", probe_th, "--stats-json", st_seqc2_100k,
+             "--output", "/dev/null", seqc2_bed],
+            check=True,
+            timeout=300,
+        )
+        subprocess.run(
+            [p.vdr_bin, "-G", p.grch38_ref, "-b", seqc2_pair, "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z",
+             "-f", "0.01", "--fisher", "--compat=off", "--tile-size", "10000000", "-th", probe_th,
+             "--stats-json", st_seqc2_10m, "--output", "/dev/null", seqc2_bed],
+            check=True,
+            timeout=300,
+        )
+        subprocess.run(
+            [p.vdr_bin, "-G", p.fa_b37, "-b", r1m_bam, "-R", "1:1-1000000", "-f", "0.01", "--compat=off",
+             "-th", "1", "--stats-json", st_r1m_100k, "--output", "/dev/null"],
+            check=True,
+            timeout=300,
+        )
+        subprocess.run(
+            [p.vdr_bin, "-G", p.fa_b37, "-b", r1m_bam, "-R", "1:1-1000000", "-f", "0.01", "--compat=off",
+             "--tile-size", "10000000", "-th", "1", "--stats-json", st_r1m_10m, "--output", "/dev/null"],
+            check=True,
+            timeout=300,
+        )
+    with open(st_seqc2_100k, encoding="utf-8") as fh:
+        js_s_100k = json.load(fh)
+    with open(st_seqc2_10m, encoding="utf-8") as fh:
+        js_s_10m = json.load(fh)
+    with open(st_r1m_100k, encoding="utf-8") as fh:
+        js_r_100k = json.load(fh)
+    with open(st_r1m_10m, encoding="utf-8") as fh:
+        js_r_10m = json.load(fh)
+    r1m_rss_100k = js_r_100k.get("peak_rss_kb", 0)
+    r1m_rss_10m = js_r_10m.get("peak_rss_kb", 0)
+    if (
+        js_s_100k["tiles_count"] <= js_s_10m["tiles_count"]
+        or js_r_100k["tiles_count"] != 10
+        or js_r_10m["tiles_count"] != 1
+        or r1m_rss_100k <= 0
+        or r1m_rss_10m <= 0
+        or r1m_rss_100k >= r1m_rss_10m
+    ):
+        raise AssertionError(
+            f"Switch 50 tiles_count/RSS check failed: seqc2={js_s_100k['tiles_count']} vs {js_s_10m['tiles_count']}, "
+            f"r1m={js_r_100k['tiles_count']} vs {js_r_10m['tiles_count']}, "
+            f"r1m_rss={js_r_100k.get('peak_rss_kb')} vs {js_r_10m.get('peak_rss_kb')}"
+        )
+    ab_data.update({
+        "seqc2_tiles_100k": js_s_100k["tiles_count"],
+        "seqc2_tiles_10m": js_s_10m["tiles_count"],
+        "seqc2_ms_100k": js_s_100k["elapsed_ms"],
+        "seqc2_ms_10m": js_s_10m["elapsed_ms"],
+        "seqc2_rss_kb_100k": js_s_100k.get("peak_rss_kb", 0),
+        "seqc2_rss_kb_10m": js_s_10m.get("peak_rss_kb", 0),
+        "r1m_rss_kb_100k": js_r_100k.get("peak_rss_kb", 0),
+        "r1m_rss_kb_10m": js_r_10m.get("peak_rss_kb", 0),
+    })
+
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] 49/49 only_1..49 & loo_1..49 masks green across 12 cases "
+        f"  [PASS Ablation] 50/50 only_1..50 & loo_1..50 masks green across 13 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
-        f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']})"
+        f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
+        f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "
+        f"R1M RSS {js_r_10m.get('peak_rss_kb', 0)}->{js_r_100k.get('peak_rss_kb', 0)} KiB)"
     )
 
 

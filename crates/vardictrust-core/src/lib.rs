@@ -11,8 +11,8 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 49 [`config::CompatProfile`] accuracy,
-//!   bounded-scale, `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
+//!   ([`config::CompatTarget::Off`]) enables all 50 [`config::CompatProfile`] accuracy,
+//!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
 //!   overlap/`dlen` matching, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `BND` VCFv4.2/v4.3 interop), `=`/`X` (`--eqx`) CIGAR,
 //!   UMI consensus BAM (`consensus_bam_compat`), and Wave-8 (`Issue #160`) calling/statistical
 //!   fixes, and stamps `##VarDictRustCompat=off`
@@ -85,11 +85,18 @@ use types::VardictError;
 /// Default region tile size (`100 kbp`) for bounded-memory WGS tiling of multi-megabase intervals.
 pub const DEFAULT_TILE_SIZE: u32 = 100_000;
 
-/// Maximum untiled BED interval span (`1 Mbp`): when `--tile-size` is not explicitly specified,
-/// regions up to `1 Mbp` execute as a single untiled interval like VarDictJava, while regions
-/// exceeding `1 Mbp` (such as `-R chr1:1-10000000` or whole-chromosome sweeps) are tiled into
-/// `DEFAULT_TILE_SIZE` (`100 kbp`) windows to preserve `<1.5 GiB` bounded WGS memory.
+/// Maximum untiled BED interval span (`1 Mbp`) in default `--compat=vardictjava` / `--compat=v1.1`
+/// mode: when `--tile-size` is not explicitly specified, regions up to `1 Mbp` execute as a single
+/// untiled interval like VarDictJava, while regions exceeding `1 Mbp` (such as `-R chr1:1-10000000`
+/// or whole-chromosome sweeps) are tiled into `DEFAULT_TILE_SIZE` (`100 kbp`) windows to preserve
+/// `<1.5 GiB` bounded WGS memory.
 pub const DEFAULT_UNTILED_SPAN_MAX: u32 = 1_000_000;
+
+/// Maximum untiled BED interval span (`100 kbp`) when `Switch 50`
+/// ([`crate::config::CompatProfile::tile_span_100k`]) is active (`--compat=v1.2` / `--compat=off`),
+/// partitioning multi-hundred-kilobase windows (`> 100 kbp`) into `DEFAULT_TILE_SIZE` (`100 kbp`)
+/// tiles with dynamic SV/read-aware overlap halos ([`crate::config::Config::tile_halo_bp`]).
+pub const COMPAT_UNTILED_SPAN_MAX: u32 = 100_000;
 
 /// Maximum `--tile-size` (`500 Mbp`, above human `chr1` `~249 Mbp`) before `u32` wrap guard.
 pub const MAX_TILE_SIZE: u32 = 500_000_000;
@@ -1025,13 +1032,14 @@ const MAX_TOTAL_TILES: usize = 10_000_000;
 fn validate_total_tiles_ceiling(
     flat_regions: &[crate::regions::Region],
     config_tile_size: Option<u32>,
+    tile_span_100k: bool,
 ) -> Result<(), VardictError> {
     let mut total_tiles: usize = 0;
     for reg in flat_regions {
         if reg.start.0 > reg.end.0 {
             continue;
         }
-        let ts = u64::from(effective_tile_size(reg, config_tile_size).max(1));
+        let ts = u64::from(effective_tile_size(reg, config_tile_size, tile_span_100k).max(1));
         let count_u64 = (u64::from(reg.end.0) - u64::from(reg.start.0)) / ts + 1;
         total_tiles = usize::try_from(count_u64)
             .ok()
@@ -1047,12 +1055,21 @@ fn validate_total_tiles_ceiling(
 }
 
 #[inline]
-fn effective_tile_size(reg: &crate::regions::Region, config_tile_size: Option<u32>) -> u32 {
+fn effective_tile_size(
+    reg: &crate::regions::Region,
+    config_tile_size: Option<u32>,
+    tile_span_100k: bool,
+) -> u32 {
     if let Some(ts) = config_tile_size {
         ts
     } else {
+        let untiled_max = if tile_span_100k {
+            COMPAT_UNTILED_SPAN_MAX
+        } else {
+            DEFAULT_UNTILED_SPAN_MAX
+        };
         let span = reg.end.0.saturating_sub(reg.start.0).saturating_add(1);
-        if span <= DEFAULT_UNTILED_SPAN_MAX {
+        if span <= untiled_max {
             span.max(1)
         } else {
             DEFAULT_TILE_SIZE
@@ -1242,14 +1259,16 @@ fn run_pipeline_on_records_ext_with_sa(
     // `totalReads` and `duplicateReads` remain 0 at finalization (G2 parity).
     // `?` propagates I/O errors with the same Err semantics as the Vec path;
     // nothing is skipped or unwrapped.
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for path in bam_paths {
-        feeds.push(crate::bam::query_region_iter(
+        feeds.push(crate::bam::query_region_iter_with_prefilter(
             Path::new(path),
             chr,
             query_start,
             query_end,
             config,
+            prefilter,
         )?);
     }
 
@@ -1355,12 +1374,13 @@ fn run_pipeline_on_records_ext_with_sa(
                     if look_q_start.0 < look_q_end.0 {
                         let mut look_preproc = crate::bam::RecordPreprocessor::new();
                         let mut r_look = crate::bam::SamRecord::new();
-                        let mut look_feed = crate::bam::query_region_iter(
+                        let mut look_feed = crate::bam::query_region_iter_with_prefilter(
                             Path::new(bam_path),
                             chr,
                             look_q_start,
                             look_q_end,
                             config,
+                            prefilter,
                         )?;
                         while look_feed.next_into(&mut r_look)? {
                             if look_preproc.preprocess_record(&r_look, config) {
@@ -1420,13 +1440,15 @@ fn run_pipeline_on_records_ext_with_sa(
                                     let ext_query_end = crate::types::Pos0(
                                         pileup_region.start.0.saturating_sub(1).max(ext_start_1),
                                     );
-                                    ext_feed_opt = Some(crate::bam::query_region_iter(
-                                        Path::new(bam_path),
-                                        chr,
-                                        ext_query_start,
-                                        ext_query_end,
-                                        config,
-                                    )?);
+                                    ext_feed_opt =
+                                        Some(crate::bam::query_region_iter_with_prefilter(
+                                            Path::new(bam_path),
+                                            chr,
+                                            ext_query_start,
+                                            ext_query_end,
+                                            config,
+                                            prefilter,
+                                        )?);
                                     peeked_ext = None;
                                 }
                                 let mut stop_at_gt = false;
@@ -2548,12 +2570,13 @@ fn stream_band_sequential(
         crate::types::Pos1(band_lo).to_zero_based()
     };
     let query_end = crate::types::Pos0(band_hi);
-    let mut feed = crate::bam::query_region_iter(
+    let mut feed = crate::bam::query_region_iter_with_prefilter(
         Path::new(bam_path),
         &reg.chr,
         query_start,
         query_end,
         config,
+        crate::bam::BamPreFilter::from_config(config),
     )?;
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
     let mut r = crate::bam::SamRecord::new();
@@ -2779,12 +2802,13 @@ fn scan_band_candidates(
         crate::types::Pos1(band_lo).to_zero_based()
     };
     let query_end = crate::types::Pos0(band_hi);
-    let mut feed = crate::bam::query_region_iter(
+    let mut feed = crate::bam::query_region_iter_with_prefilter(
         Path::new(bam_path),
         &reg.chr,
         query_start,
         query_end,
         config,
+        crate::bam::BamPreFilter::from_config(config),
     )?;
 
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
@@ -3416,14 +3440,16 @@ fn scan_multi_tile_max_read_lengths(
     let query_start = reg.start.to_zero_based();
     let query_end = crate::types::Pos0(reg.end.0);
 
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for path in bam_paths {
-        feeds.push(crate::bam::query_region_iter(
+        feeds.push(crate::bam::query_region_iter_with_prefilter(
             Path::new(path),
             &reg.chr,
             query_start,
             query_end,
             config,
+            prefilter,
         )?);
     }
 
@@ -7268,12 +7294,19 @@ fn prepare_tiles_and_prescan(
     telemetry: Option<&RunTelemetryCounters>,
 ) -> Result<PreparedTilesAndSeeds, VardictError> {
     let flat_regions: Vec<crate::regions::Region> = regions.into_iter().flatten().collect();
-    validate_total_tiles_ceiling(&flat_regions, config.tile_size)?;
+    let tile_span_100k = config.compat.tile_span_100k;
+    validate_total_tiles_ceiling(&flat_regions, config.tile_size, tile_span_100k)?;
     let tile_size = config.tile_size.unwrap_or(DEFAULT_TILE_SIZE);
     let halo = config.tile_halo_bp();
     let reg_tiles_list: Vec<Vec<crate::regions::Tile>> = flat_regions
         .iter()
-        .map(|reg| crate::regions::tile(reg, effective_tile_size(reg, config.tile_size), halo))
+        .map(|reg| {
+            crate::regions::tile(
+                reg,
+                effective_tile_size(reg, config.tile_size, tile_span_100k),
+                halo,
+            )
+        })
         .collect();
     let multi_idxs: Vec<usize> = reg_tiles_list
         .iter()
@@ -11738,10 +11771,56 @@ mod tests {
             gene: "G".to_string(),
             amplicon: None,
         };
-        assert_eq!(effective_tile_size(&reg_980k, None), 980_000);
+        assert_eq!(effective_tile_size(&reg_980k, None, false), 980_000);
         assert_eq!(
-            crate::regions::tile(&reg_980k, effective_tile_size(&reg_980k, None), 500).len(),
+            crate::regions::tile(&reg_980k, effective_tile_size(&reg_980k, None, false), 500).len(),
             1
+        );
+        // Under Switch 50 (`tile_span_100k = true`), 980 kbp (> 100 kbp) tiles into 10 windows:
+        assert_eq!(
+            effective_tile_size(&reg_980k, None, true),
+            DEFAULT_TILE_SIZE
+        );
+        assert_eq!(
+            crate::regions::tile(&reg_980k, effective_tile_size(&reg_980k, None, true), 1_500)
+                .len(),
+            10
+        );
+
+        let reg_100k = crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: crate::types::Pos1(1),
+            end: crate::types::Pos1(COMPAT_UNTILED_SPAN_MAX),
+            gene: "G".to_string(),
+            amplicon: None,
+        };
+        assert_eq!(effective_tile_size(&reg_100k, None, true), 100_000);
+        assert_eq!(
+            crate::regions::tile(&reg_100k, effective_tile_size(&reg_100k, None, true), 1_500)
+                .len(),
+            1
+        );
+
+        let reg_100k_plus1 = crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: crate::types::Pos1(1),
+            end: crate::types::Pos1(COMPAT_UNTILED_SPAN_MAX + 1),
+            gene: "G".to_string(),
+            amplicon: None,
+        };
+        assert_eq!(effective_tile_size(&reg_100k_plus1, None, false), 100_001);
+        assert_eq!(
+            effective_tile_size(&reg_100k_plus1, None, true),
+            DEFAULT_TILE_SIZE
+        );
+        assert_eq!(
+            crate::regions::tile(
+                &reg_100k_plus1,
+                effective_tile_size(&reg_100k_plus1, None, true),
+                1_500
+            )
+            .len(),
+            2
         );
 
         let reg_1m = crate::regions::Region {
@@ -11751,10 +11830,15 @@ mod tests {
             gene: "G".to_string(),
             amplicon: None,
         };
-        assert_eq!(effective_tile_size(&reg_1m, None), 1_000_000);
+        assert_eq!(effective_tile_size(&reg_1m, None, false), 1_000_000);
         assert_eq!(
-            crate::regions::tile(&reg_1m, effective_tile_size(&reg_1m, None), 500).len(),
+            crate::regions::tile(&reg_1m, effective_tile_size(&reg_1m, None, false), 500).len(),
             1
+        );
+        assert_eq!(effective_tile_size(&reg_1m, None, true), DEFAULT_TILE_SIZE);
+        assert_eq!(
+            crate::regions::tile(&reg_1m, effective_tile_size(&reg_1m, None, true), 1_500).len(),
+            10
         );
 
         let reg_10m = crate::regions::Region {
@@ -11764,15 +11848,26 @@ mod tests {
             gene: "G".to_string(),
             amplicon: None,
         };
-        assert_eq!(effective_tile_size(&reg_10m, None), DEFAULT_TILE_SIZE);
         assert_eq!(
-            crate::regions::tile(&reg_10m, effective_tile_size(&reg_10m, None), 500).len(),
+            effective_tile_size(&reg_10m, None, false),
+            DEFAULT_TILE_SIZE
+        );
+        assert_eq!(
+            crate::regions::tile(&reg_10m, effective_tile_size(&reg_10m, None, false), 500).len(),
             100
         );
 
-        // Explicit --tile-size always overrides auto heuristic.
-        assert_eq!(effective_tile_size(&reg_980k, Some(50_000)), 50_000);
-        assert_eq!(effective_tile_size(&reg_10m, Some(2_000_000)), 2_000_000);
+        // Explicit --tile-size always overrides auto heuristic in both modes.
+        assert_eq!(effective_tile_size(&reg_980k, Some(50_000), false), 50_000);
+        assert_eq!(effective_tile_size(&reg_980k, Some(50_000), true), 50_000);
+        assert_eq!(
+            effective_tile_size(&reg_10m, Some(2_000_000), false),
+            2_000_000
+        );
+        assert_eq!(
+            effective_tile_size(&reg_10m, Some(2_000_000), true),
+            2_000_000
+        );
     }
 
     #[test]
