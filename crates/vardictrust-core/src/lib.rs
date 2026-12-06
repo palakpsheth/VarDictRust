@@ -1242,14 +1242,16 @@ fn run_pipeline_on_records_ext_with_sa(
     // `totalReads` and `duplicateReads` remain 0 at finalization (G2 parity).
     // `?` propagates I/O errors with the same Err semantics as the Vec path;
     // nothing is skipped or unwrapped.
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for path in bam_paths {
-        feeds.push(crate::bam::query_region_iter(
+        feeds.push(crate::bam::query_region_iter_with_prefilter(
             Path::new(path),
             chr,
             query_start,
             query_end,
             config,
+            prefilter,
         )?);
     }
 
@@ -1355,12 +1357,13 @@ fn run_pipeline_on_records_ext_with_sa(
                     if look_q_start.0 < look_q_end.0 {
                         let mut look_preproc = crate::bam::RecordPreprocessor::new();
                         let mut r_look = crate::bam::SamRecord::new();
-                        let mut look_feed = crate::bam::query_region_iter(
+                        let mut look_feed = crate::bam::query_region_iter_with_prefilter(
                             Path::new(bam_path),
                             chr,
                             look_q_start,
                             look_q_end,
                             config,
+                            prefilter,
                         )?;
                         while look_feed.next_into(&mut r_look)? {
                             if look_preproc.preprocess_record(&r_look, config) {
@@ -1420,13 +1423,15 @@ fn run_pipeline_on_records_ext_with_sa(
                                     let ext_query_end = crate::types::Pos0(
                                         pileup_region.start.0.saturating_sub(1).max(ext_start_1),
                                     );
-                                    ext_feed_opt = Some(crate::bam::query_region_iter(
-                                        Path::new(bam_path),
-                                        chr,
-                                        ext_query_start,
-                                        ext_query_end,
-                                        config,
-                                    )?);
+                                    ext_feed_opt =
+                                        Some(crate::bam::query_region_iter_with_prefilter(
+                                            Path::new(bam_path),
+                                            chr,
+                                            ext_query_start,
+                                            ext_query_end,
+                                            config,
+                                            prefilter,
+                                        )?);
                                     peeked_ext = None;
                                 }
                                 let mut stop_at_gt = false;
@@ -2548,12 +2553,13 @@ fn stream_band_sequential(
         crate::types::Pos1(band_lo).to_zero_based()
     };
     let query_end = crate::types::Pos0(band_hi);
-    let mut feed = crate::bam::query_region_iter(
+    let mut feed = crate::bam::query_region_iter_with_prefilter(
         Path::new(bam_path),
         &reg.chr,
         query_start,
         query_end,
         config,
+        crate::bam::BamPreFilter::from_config(config),
     )?;
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
     let mut r = crate::bam::SamRecord::new();
@@ -2779,12 +2785,13 @@ fn scan_band_candidates(
         crate::types::Pos1(band_lo).to_zero_based()
     };
     let query_end = crate::types::Pos0(band_hi);
-    let mut feed = crate::bam::query_region_iter(
+    let mut feed = crate::bam::query_region_iter_with_prefilter(
         Path::new(bam_path),
         &reg.chr,
         query_start,
         query_end,
         config,
+        crate::bam::BamPreFilter::from_config(config),
     )?;
 
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
@@ -3416,14 +3423,16 @@ fn scan_multi_tile_max_read_lengths(
     let query_start = reg.start.to_zero_based();
     let query_end = crate::types::Pos0(reg.end.0);
 
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for path in bam_paths {
-        feeds.push(crate::bam::query_region_iter(
+        feeds.push(crate::bam::query_region_iter_with_prefilter(
             Path::new(path),
             &reg.chr,
             query_start,
             query_end,
             config,
+            prefilter,
         )?);
     }
 

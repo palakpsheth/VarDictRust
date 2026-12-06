@@ -2973,14 +2973,16 @@ fn ensure_split_tile_sv_pos_piled(
     parser.split_parent_start = var_data.split_parent_start;
     parser.split_parent_end = var_data.split_parent_end;
 
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
-        feeds.push(crate::bam::query_region_iter(
+        feeds.push(crate::bam::query_region_iter_with_prefilter(
             std::path::Path::new(single_bam.as_str()),
             chr,
             query_start,
             query_end,
             config,
+            prefilter,
         )?);
     }
     let mut preprocessor = crate::bam::RecordPreprocessor::new();
@@ -7080,14 +7082,16 @@ fn partial_pipeline_subinterval_into(
     );
     parser.split_parent_start = var_data.split_parent_start;
     parser.split_parent_end = var_data.split_parent_end;
+    let prefilter = crate::bam::BamPreFilter::from_config(config);
     let mut feeds = Vec::with_capacity(bam_paths.len());
     for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
-        feeds.push(crate::bam::query_region_iter(
+        feeds.push(crate::bam::query_region_iter_with_prefilter(
             std::path::Path::new(single_bam.as_str()),
             chr,
             query_start,
             query_end,
             config,
+            prefilter,
         )?);
     }
 
@@ -7317,14 +7321,16 @@ fn partial_pipeline_paths(
         parser.splice_count = std::mem::take(&mut var_data.splice_count);
 
         let run_res: Result<(), VardictError> = (|| {
+            let prefilter = crate::bam::BamPreFilter::from_config(config);
             let mut feeds = Vec::with_capacity(bam_paths.len());
             for single_bam in bam_paths.iter().filter(|s| !s.is_empty()) {
-                feeds.push(crate::bam::query_region_iter(
+                feeds.push(crate::bam::query_region_iter_with_prefilter(
                     std::path::Path::new(single_bam.as_str()),
                     chr,
                     query_start,
                     query_end,
                     config,
+                    prefilter,
                 )?);
             }
 

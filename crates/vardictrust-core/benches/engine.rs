@@ -7,16 +7,17 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use vardictrust_core::bam::SamRecord;
+use vardictrust_core::bam::{BamPreFilter, SamRecord};
 use vardictrust_core::cigar::modify::CigarModifier;
 use vardictrust_core::cigar::parse::pileup;
 use vardictrust_core::config::Config;
 use vardictrust_core::javamap::JavaHashMap;
-use vardictrust_core::realign::{find_35_match, find_bp};
+use vardictrust_core::realign::{find_35_match, find_bp, find_mm3, find_mm5};
 use vardictrust_core::reference::{LoadedRegion, Reference, SeedMap};
 use vardictrust_core::regions::Region;
 use vardictrust_core::stats::fisher::FisherExact;
 use vardictrust_core::types::{round_half_even, Pos1};
+use vardictrust_core::variations::Sclip;
 
 const CHR: &str = "chr1";
 const REF_LEN: usize = 20_000;
@@ -294,6 +295,102 @@ fn bench_fisher(c: &mut Criterion) {
     });
 }
 
+/// BamPreFilter::matches undecoded header filtering over a mixed primary/duplicate/secondary batch.
+fn bench_bam_prefilter(c: &mut Criterion) {
+    use noodles::sam::alignment::io::Write as _;
+    use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+    use noodles::sam::alignment::record::{Flags, MappingQuality};
+    use noodles::sam::alignment::record_buf::{
+        Cigar, QualityScores as BufQual, Sequence as BufSeq,
+    };
+    use noodles::sam::alignment::RecordBuf;
+    use noodles::sam::header::record::value::{
+        map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+    };
+    use noodles::sam::Header;
+
+    let rs = HeaderMap::<RefSeqMap>::builder()
+        .set_length(REF_LEN.try_into().expect("ref_len"))
+        .build()
+        .expect("rs");
+    let header = Header::builder().add_reference_sequence(CHR, rs).build();
+    let mut raw_buf = Vec::new();
+    {
+        let mut writer = noodles::bam::io::Writer::from(&mut raw_buf);
+        for i in 0..128usize {
+            let flags = match i % 8 {
+                0 | 1 => Flags::DUPLICATE,
+                2 => Flags::SECONDARY,
+                _ => Flags::empty(),
+            };
+            let mapq = if i % 16 == 3 { 0u8 } else { 60u8 };
+            let seq: Vec<u8> = (0..150).map(|j| MOTIF_64[(i + j) % 64]).collect();
+            let rec = RecordBuf::builder()
+                .set_name(format!("b{i}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(noodles::core::Position::try_from(100 + i * 20).expect("pos"))
+                .set_mapping_quality(MappingQuality::new(mapq).expect("mq"))
+                .set_cigar([Op::new(Kind::Match, 150)].into_iter().collect::<Cigar>())
+                .set_sequence(BufSeq::from(seq))
+                .set_quality_scores(BufQual::from(vec![37u8; 150]))
+                .build();
+            writer
+                .write_alignment_record(&header, &rec)
+                .expect("write_alignment_record");
+        }
+    }
+    let mut bam_rdr = noodles::bam::io::Reader::from(raw_buf.as_slice());
+    let mut raw_records = Vec::with_capacity(128);
+    loop {
+        let mut rec = noodles::bam::Record::default();
+        if bam_rdr.read_record(&mut rec).expect("read_record") == 0 {
+            break;
+        }
+        raw_records.push(rec);
+    }
+    let cfg = Config {
+        map_qual: Some(10),
+        ..Config::default()
+    };
+    let prefilter = BamPreFilter::from_config(&cfg);
+    c.bench_function("bam_prefilter/128_raw_records", |b| {
+        b.iter(|| {
+            let mut kept = 0usize;
+            for rec in black_box(&raw_records) {
+                if prefilter.matches(rec) {
+                    kept += 1;
+                }
+            }
+            black_box(kept)
+        })
+    });
+}
+
+/// 8-byte ASCII SWAR overhang scanning in `find_mm5` and `find_mm3` over 64-bp soft-clip overhangs.
+fn bench_swar_find_mm5_mm3(c: &mut Criterion) {
+    use std::collections::BTreeMap;
+
+    let reference = make_reference();
+    let ref_seq = &reference.reference_sequences[CHR];
+    // 5' overhang ending at 1-based pos 10_064 (63 matching bases + 1 leading mismatch at 3' tip)
+    let mut overhang5 = ref_seq[10_000..10_064].to_vec();
+    let last = overhang5.len() - 1;
+    overhang5[last] = if overhang5[last] == b'A' { b'C' } else { b'A' };
+    // 3' overhang starting at 1-based pos 12_001 (16-bp prefix match + 1 mismatch + 47-bp match)
+    let mut overhang3 = ref_seq[12_000..12_064].to_vec();
+    overhang3[16] = if overhang3[16] == b'A' { b'C' } else { b'A' };
+
+    let mut sclips = BTreeMap::<i32, Sclip>::new();
+    c.bench_function("swar_overhang/find_mm5_mm3_64bp", |b| {
+        b.iter(|| {
+            let r5 = find_mm5(&reference, CHR, 10_064, black_box(&overhang5), &mut sclips);
+            let r3 = find_mm3(&reference, CHR, 12_001, black_box(&overhang3), &mut sclips);
+            black_box((r5.nm, r3.nm))
+        })
+    });
+}
+
 criterion_group!(
     benches,
     bench_parse_cigar,
@@ -304,5 +401,7 @@ criterion_group!(
     bench_round_half_even,
     bench_modify_cigar,
     bench_fisher,
+    bench_bam_prefilter,
+    bench_swar_find_mm5_mm3,
 );
 criterion_main!(benches);

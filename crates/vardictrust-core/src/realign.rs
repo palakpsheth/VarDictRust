@@ -815,6 +815,180 @@ fn format_compact_mismatch_key<'a>(
     decoded
 }
 
+/// Fast single-base lookup via a pre-fetched [`Reference::primary_region_slice`],
+/// falling back cleanly to [`Reference::get_base`] outside `prim_ref`.
+#[inline]
+fn fast_ref_base(
+    prim_ref: Option<(&[u8], u32)>,
+    reference: &Reference,
+    chr: &str,
+    pos: i32,
+) -> Option<u8> {
+    let pos_u32 = u32::try_from(pos).ok()?;
+    if let Some((prim_slice, prim_start)) = prim_ref {
+        if let Some(off) = pos_u32
+            .checked_sub(prim_start)
+            .and_then(|d| usize::try_from(d).ok())
+        {
+            if let Some(&b) = prim_slice.get(off) {
+                return Some(b);
+            }
+        }
+    }
+    reference.get_base(chr, pos_u32)
+}
+
+/// Architecture-independent 8-byte raw ASCII SWAR forward exact-match scanner
+/// (`u64::from_le_bytes`, `(w_seq ^ w_ref).trailing_zeros() / 8`).
+///
+/// Uses SWAR word-parallel zero-byte/mismatch lane detection (Lamport, *Commun. ACM* 1975;
+/// Warren, *Hacker's Delight*, 2nd ed. 2012, §6-1) over raw ASCII bases, preserving
+/// exact 16-symbol NC-IUB/IUPAC byte equality (`'N' == 'N'`, `'R' == 'R'`, `'R' != 'N'`;
+/// Cornish-Bowden, *Nucleic Acids Res.* 1985, `doi:10.1093/nar/13.9.3021`) and falling
+/// back cleanly to scalar [`Reference::get_base`] outside `prim_ref` or `< 8` bytes.
+#[inline]
+fn forward_swar_match_len(
+    seq: &[u8],
+    seq_start_idx: usize,
+    prim_ref: Option<(&[u8], u32)>,
+    reference: &Reference,
+    chr: &str,
+    ref_start_pos: i32,
+) -> usize {
+    if ref_start_pos < 0 || seq_start_idx >= seq.len() {
+        return 0;
+    }
+    let mut matched = 0usize;
+    if let Some((prim_slice, prim_start)) = prim_ref {
+        let prim_start_i64 = i64::from(prim_start);
+        let ref_start_i64 = i64::from(ref_start_pos);
+        while let (Some(s_start), Ok(matched_i64)) =
+            (seq_start_idx.checked_add(matched), i64::try_from(matched))
+        {
+            let Some(seq_8) = s_start.checked_add(8).and_then(|e| seq.get(s_start..e)) else {
+                break;
+            };
+            let Some(r_pos_i64) = ref_start_i64.checked_add(matched_i64) else {
+                break;
+            };
+            if r_pos_i64 < prim_start_i64 || r_pos_i64 + 7 > i64::from(i32::MAX) {
+                break;
+            }
+            let Ok(r_off) = usize::try_from(r_pos_i64 - prim_start_i64) else {
+                break;
+            };
+            let Some(ref_8) = r_off.checked_add(8).and_then(|e| prim_slice.get(r_off..e)) else {
+                break;
+            };
+            let (Ok(s_arr), Ok(r_arr)) = (<[u8; 8]>::try_from(seq_8), <[u8; 8]>::try_from(ref_8))
+            else {
+                break;
+            };
+            let diff = u64::from_le_bytes(s_arr) ^ u64::from_le_bytes(r_arr);
+            if diff == 0 {
+                matched += 8;
+                continue;
+            }
+            return matched + (diff.trailing_zeros() / 8) as usize;
+        }
+    }
+    while let Some(&c_seq) = seq_start_idx.checked_add(matched).and_then(|i| seq.get(i)) {
+        let Some(pos) = i32::try_from(matched)
+            .ok()
+            .and_then(|mi| ref_start_pos.checked_add(mi))
+        else {
+            break;
+        };
+        if fast_ref_base(prim_ref, reference, chr, pos) == Some(c_seq) {
+            matched += 1;
+        } else {
+            break;
+        }
+    }
+    matched
+}
+
+/// Architecture-independent 8-byte raw ASCII SWAR reverse exact-match scanner
+/// (`u64::from_le_bytes`, `(w_seq ^ w_ref).leading_zeros() / 8`).
+///
+/// Uses SWAR word-parallel mismatch lane detection from the highest byte lane
+/// (Lamport, *Commun. ACM* 1975; Warren, *Hacker's Delight*, 2nd ed. 2012, §6-1),
+/// preserving exact 16-symbol NC-IUB/IUPAC byte equality (`'N' == 'N'`, `'R' == 'R'`,
+/// `'R' != 'N'`; Cornish-Bowden, *Nucleic Acids Res.* 1985, `doi:10.1093/nar/13.9.3021`)
+/// and falling back cleanly to scalar [`Reference::get_base`] outside `prim_ref` or `< 8` bytes.
+#[inline]
+fn reverse_swar_match_len(
+    seq: &[u8],
+    seq_right_idx: usize,
+    prim_ref: Option<(&[u8], u32)>,
+    reference: &Reference,
+    chr: &str,
+    ref_right_pos: i32,
+) -> usize {
+    if ref_right_pos < 0 || seq_right_idx >= seq.len() {
+        return 0;
+    }
+    let mut matched = 0usize;
+    if let Some((prim_slice, prim_start)) = prim_ref {
+        let prim_start_i64 = i64::from(prim_start);
+        let ref_right_i64 = i64::from(ref_right_pos);
+        while let (Some(s_idx), Ok(matched_i64)) =
+            (seq_right_idx.checked_sub(matched), i64::try_from(matched))
+        {
+            let Some(s_start) = s_idx.checked_sub(7) else {
+                break;
+            };
+            let Some(seq_8) = seq.get(s_start..=s_idx) else {
+                break;
+            };
+            let r_pos_i64 = ref_right_i64 - matched_i64;
+            if r_pos_i64 - 7 < prim_start_i64 {
+                break;
+            }
+            let Ok(r_off) = usize::try_from(r_pos_i64 - prim_start_i64) else {
+                break;
+            };
+            let Some(r_start) = r_off.checked_sub(7) else {
+                break;
+            };
+            let Some(ref_8) = prim_slice.get(r_start..=r_off) else {
+                break;
+            };
+            let (Ok(s_arr), Ok(r_arr)) = (<[u8; 8]>::try_from(seq_8), <[u8; 8]>::try_from(ref_8))
+            else {
+                break;
+            };
+            let diff = u64::from_le_bytes(s_arr) ^ u64::from_le_bytes(r_arr);
+            if diff == 0 {
+                matched += 8;
+                continue;
+            }
+            return matched + (diff.leading_zeros() / 8) as usize;
+        }
+    }
+    while let Some(s_idx) = seq_right_idx.checked_sub(matched) {
+        let Some(&c_seq) = seq.get(s_idx) else {
+            break;
+        };
+        let Some(pos) = i32::try_from(matched)
+            .ok()
+            .and_then(|mi| ref_right_pos.checked_sub(mi))
+        else {
+            break;
+        };
+        if fast_ref_base(prim_ref, reference, chr, pos) == Some(c_seq) {
+            matched += 1;
+        } else {
+            break;
+        }
+    }
+    matched
+}
+
+/// Ports `VariationRealigner.findMM5` using 8-byte raw ASCII SWAR (`u64::from_le_bytes`,
+/// `(w_seq ^ w_ref).leading_zeros() / 8`; Lamport 1975 / Warren 2012 *Hacker's Delight* §6-1)
+/// over [`Reference::primary_region_slice`], preserving exact 16-symbol NC-IUB/IUPAC byte
+/// equality (Cornish-Bowden 1985, `doi:10.1093/nar/13.9.3021`).
 fn find_mm5_compact(
     reference: &Reference,
     chr: &str,
@@ -824,6 +998,7 @@ fn find_mm5_compact(
     fix_n2_scan: bool,
 ) -> CompactMismatchResult {
     let clean_seq2 = strip_markers(wupseq);
+    let prim_ref = reference.primary_region_slice(chr);
 
     let longmm = 3;
     let mut mismatches = CompactMismatches::default();
@@ -847,11 +1022,8 @@ fn find_mm5_compact(
         let Some(ref_pos) = position.checked_sub(n) else {
             break;
         };
-        let ref_ch = u32::try_from(ref_pos)
-            .ok()
-            .and_then(|p| reference.get_base(chr, p));
 
-        if let Some(c_ref) = ref_ch {
+        if let Some(c_ref) = fast_ref_base(prim_ref, reference, chr, ref_pos) {
             if c_seq != c_ref && mcnt < longmm {
                 mm_len += 1;
                 let start = mm_buf.len().saturating_sub(mm_len);
@@ -874,30 +1046,15 @@ fn find_mm5_compact(
     let mut misp = 0;
     let mut misnt: Option<u8> = None;
     if mm_len == 1 {
-        loop {
-            let seq_idx = (clean_seq2.len() as i32)
-                .saturating_sub(1)
-                .saturating_sub(n);
-            let Some(&c_seq) = usize::try_from(seq_idx)
-                .ok()
-                .and_then(|idx| clean_seq2.get(idx))
-            else {
-                break;
-            };
-            let ref_ch = position
-                .checked_sub(n)
-                .and_then(|p| u32::try_from(p).ok())
-                .and_then(|p| reference.get_base(chr, p));
-            if let Some(c_ref) = ref_ch {
-                if c_seq == c_ref {
-                    n += 1;
-                    if n != 0 {
-                        mn += 1;
-                    }
-                    continue;
-                }
-            }
-            break;
+        let seq_idx = (clean_seq2.len() as i32)
+            .saturating_sub(1)
+            .saturating_sub(n);
+        if let (Ok(s_right), Some(r_right)) = (usize::try_from(seq_idx), position.checked_sub(n)) {
+            let run =
+                reverse_swar_match_len(&clean_seq2, s_right, prim_ref, reference, chr, r_right);
+            let run_i32 = i32::try_from(run).unwrap_or(i32::MAX);
+            n = n.saturating_add(run_i32);
+            mn = mn.saturating_add(run_i32);
         }
 
         if mn > 1 {
@@ -910,26 +1067,18 @@ fn find_mm5_compact(
                     .ok()
                     .and_then(|idx| clean_seq2.get(idx).copied());
                 if let (Some(mp2), Some(mb2)) = (mm2_pos_opt, mm2_base_opt) {
-                    loop {
-                        let s_idx =
-                            (clean_seq2.len() as i64) - 1 - i64::from(n) - 1 - i64::from(n2);
-                        let Some(&c_seq2) = usize::try_from(s_idx)
-                            .ok()
-                            .and_then(|idx| clean_seq2.get(idx))
-                        else {
-                            break;
-                        };
-                        let ref_ch2 = position
-                            .checked_sub(n)
-                            .and_then(|p| p.checked_sub(1))
-                            .and_then(|p| p.checked_sub(n2))
-                            .and_then(|p| u32::try_from(p).ok())
-                            .and_then(|p| reference.get_base(chr, p));
-                        if ref_ch2 == Some(c_seq2) {
-                            n2 = n2.saturating_add(1);
-                        } else {
-                            break;
-                        }
+                    if let (Ok(s2_right), Some(r2_right)) =
+                        (usize::try_from(mm2_seq_idx - 1), mp2.checked_sub(1))
+                    {
+                        let run2 = reverse_swar_match_len(
+                            &clean_seq2,
+                            s2_right,
+                            prim_ref,
+                            reference,
+                            chr,
+                            r2_right,
+                        );
+                        n2 = i32::try_from(run2).unwrap_or(i32::MAX);
                     }
                     if n2 > 2 {
                         misaligned_mm = Some((mp2, mb2));
@@ -982,6 +1131,10 @@ pub fn find_mm5(
         .into_mismatch_result()
 }
 
+/// Ports `VariationRealigner.findMM3` using 8-byte raw ASCII SWAR (`u64::from_le_bytes`,
+/// `(w_seq ^ w_ref).trailing_zeros() / 8`; Lamport 1975 / Warren 2012 *Hacker's Delight* §6-1)
+/// over [`Reference::primary_region_slice`], preserving exact 16-symbol NC-IUB/IUPAC byte
+/// equality (Cornish-Bowden 1985, `doi:10.1093/nar/13.9.3021`).
 fn find_mm3_compact(
     reference: &Reference,
     chr: &str,
@@ -990,30 +1143,17 @@ fn find_mm3_compact(
     soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
 ) -> CompactMismatchResult {
     let clean_seq2 = strip_markers(sanpseq);
+    let prim_ref = reference.primary_region_slice(chr);
 
     let longmm = 3;
     let mut mismatches = CompactMismatches::default();
-    let mut n = 0;
     let mut mn: i32 = 0;
     let mut mcnt = 0;
     let mut sc3p = CompactScp::default();
     let mut mm_buf = [0u8; 4];
     let mut mm_len = 0usize;
 
-    while let Some(&c_seq) = clean_seq2.get(n) {
-        let ref_ch = i32::try_from(n)
-            .ok()
-            .and_then(|ni| p.checked_add(ni))
-            .and_then(|pos| u32::try_from(pos).ok())
-            .and_then(|pos| reference.get_base(chr, pos));
-        if let Some(c_ref) = ref_ch {
-            if c_ref == c_seq {
-                n += 1;
-                continue;
-            }
-        }
-        break;
-    }
+    let mut n = forward_swar_match_len(&clean_seq2, 0, prim_ref, reference, chr, p);
     let tbp_opt = i32::try_from(n).ok().and_then(|ni| p.checked_add(ni));
     if let Some(tbp) = tbp_opt {
         sc3p.push(tbp);
@@ -1026,8 +1166,7 @@ fn find_mm3_compact(
         let ref_ch = i32::try_from(n)
             .ok()
             .and_then(|ni| p.checked_add(ni))
-            .and_then(|pos| u32::try_from(pos).ok())
-            .and_then(|pos| reference.get_base(chr, pos));
+            .and_then(|pos| fast_ref_base(prim_ref, reference, chr, pos));
         if let Some(c_ref) = ref_ch {
             if c_ref != c_seq {
                 if let Some(slot) = mm_buf.get_mut(mm_len) {
@@ -1047,46 +1186,30 @@ fn find_mm3_compact(
     let mut misp = 0;
     let mut misnt = None;
     if mm_len == 1 {
-        while let Some(&c_seq) = clean_seq2.get(n) {
-            let ref_ch = i32::try_from(n)
-                .ok()
-                .and_then(|ni| p.checked_add(ni))
-                .and_then(|pos| u32::try_from(pos).ok())
-                .and_then(|pos| reference.get_base(chr, pos));
-            if let Some(c_ref) = ref_ch {
-                if c_seq == c_ref {
-                    n += 1;
-                    if n != 0 {
-                        mn += 1;
-                    }
-                    continue;
-                }
-            }
-            break;
+        if let Some(ref_pos_b) = i32::try_from(n).ok().and_then(|ni| p.checked_add(ni)) {
+            let run = forward_swar_match_len(&clean_seq2, n, prim_ref, reference, chr, ref_pos_b);
+            n = n.saturating_add(run);
+            mn = i32::try_from(run).unwrap_or(i32::MAX);
         }
 
         if mn > 1 {
             let mut n2 = 0i32;
-            while let Some(&c_seq) = usize::try_from(n2)
-                .ok()
-                .and_then(|n2u| n.checked_add(n2u))
-                .and_then(|idx| idx.checked_add(1))
-                .and_then(|idx| clean_seq2.get(idx))
-            {
-                let ref_ch = i32::try_from(n)
+            if let (Some(seq_start_c), Some(ref_pos_c)) = (
+                n.checked_add(1),
+                i32::try_from(n)
                     .ok()
                     .and_then(|ni| p.checked_add(ni))
-                    .and_then(|pos| pos.checked_add(1))
-                    .and_then(|pos| pos.checked_add(n2))
-                    .and_then(|pos| u32::try_from(pos).ok())
-                    .and_then(|pos| reference.get_base(chr, pos));
-                if let Some(c_ref) = ref_ch {
-                    if c_seq == c_ref {
-                        n2 += 1;
-                        continue;
-                    }
-                }
-                break;
+                    .and_then(|pos| pos.checked_add(1)),
+            ) {
+                let run2 = forward_swar_match_len(
+                    &clean_seq2,
+                    seq_start_c,
+                    prim_ref,
+                    reference,
+                    chr,
+                    ref_pos_c,
+                );
+                n2 = i32::try_from(run2).unwrap_or(i32::MAX);
             }
 
             if n2 > 2
@@ -6496,12 +6619,13 @@ fn partial_pipeline_inner(
         preprocessor.reset_for_next_bam();
         parser.reset_for_next_bam();
         let bam_path = std::path::Path::new(bam);
-        let mut feed = crate::bam::query_region_iter(
+        let mut feed = crate::bam::query_region_iter_with_prefilter(
             bam_path,
             chr,
             Pos0(tts.max(0) as u32),
             Pos0(tte.max(0) as u32),
             config,
+            crate::bam::BamPreFilter::from_config(config),
         )?;
         let mut r = crate::bam::SamRecord::new();
         let mut any_passed = false;
@@ -15468,5 +15592,632 @@ mod tests {
             48,
             "MnpContextKey size must remain unchanged at 48 B"
         );
+    }
+
+    /// Task 4.1 real-data regression test (`AGENTS.md §0c`):
+    /// 1. `realign::no_passing_reads` MUST keep `BamPreFilter::none()` (`SamView(bam, "0", ...)`)
+    ///    so `0x400` duplicate and `MAPQ=0` real reads (`seqc2_ffpe_6983641` & `npe_tcov_140380287`)
+    ///    still count as spanning reads, while `partial_pipeline_inner` uses `BamPreFilter::from_config`.
+    /// 2. `find_mm5_compact` & `find_mm3_compact` 8-byte raw ASCII SWAR (`u64::from_le_bytes`)
+    ///    matches scalar byte-for-byte across all 8 byte lanes, short `< 8` bp runs, multi-word
+    ///    runs, `primary_region_slice` overhang fallback into secondary `LoadedRegion`s, and
+    ///    16-symbol NC-IUB/IUPAC `'N'=='N'`, `'R'=='R'`, `'R'!='N'` on real *TP53* `chr17` reads
+    ///    (`SRR6109255` `tp53_r248q_tumor`), with `0` `Reference::get_base` calls inside `primary_ref`.
+    #[test]
+    fn task41_no_passing_reads_preserves_none_prefilter_and_swar_mm5_mm3_iupac_parity() {
+        use flate2::read::GzDecoder;
+        use noodles::sam::alignment::io::Write as _;
+        use std::io::Read as _;
+
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let mut gz = GzDecoder::new(std::fs::File::open(fixture_path).unwrap());
+        let mut raw = String::new();
+        gz.read_to_string(&mut raw).unwrap();
+
+        let mut seqc2_dup_sam: Option<String> = None;
+        let mut npe_mapq0_sam: Option<String> = None;
+        let mut tp53_ref: Option<(usize, String)> = None;
+        let mut tp53_n_reads: Vec<Vec<u8>> = Vec::new();
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("SAM\tseqc2_ffpe_6983641\t") {
+                let fl: u16 = rest.split('\t').nth(1).unwrap().parse().unwrap();
+                if (fl & 0x400) != 0 && seqc2_dup_sam.is_none() {
+                    seqc2_dup_sam = Some(rest.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("SAM\tnpe_tcov_140380287\t") {
+                let mq: u8 = rest.split('\t').nth(4).unwrap().parse().unwrap();
+                if mq == 0 && npe_mapq0_sam.is_none() {
+                    npe_mapq0_sam = Some(rest.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("REF\ttp53_r248q\t") {
+                let parts: Vec<&str> = rest.splitn(4, '\t').collect();
+                tp53_ref = Some((parts[1].parse().unwrap(), parts[3].to_string()));
+            } else if let Some(rest) = line.strip_prefix("SAM\ttp53_r248q_tumor\t") {
+                let seq = rest.split('\t').nth(9).unwrap().as_bytes().to_vec();
+                if seq.contains(&b'N') {
+                    tp53_n_reads.push(seq);
+                }
+            }
+        }
+        let dup_line = seqc2_dup_sam.expect("real SEQC2 0x400 read");
+        let mq0_line = npe_mapq0_sam.expect("real MAPQ=0 read");
+        let (_tp53_start1, tp53_seq_str) = tp53_ref.expect("tp53_r248q REF");
+        assert!(!tp53_n_reads.is_empty());
+
+        // --- Part A: `no_passing_reads` MUST stay `BamPreFilter::none()` (`0x400` dup & `MAPQ=0`) ---
+        let dir = tempfile::tempdir().unwrap();
+        let ref_bytes = tp53_seq_str.as_bytes().to_vec();
+        let ref_len = ref_bytes.len();
+        let write_single_read_bam = |name: &str, sam_line: &str| -> String {
+            let mut cols: Vec<String> = sam_line.split('\t').take(11).map(String::from).collect();
+            cols[2] = "chr17".to_string();
+            cols[3] = "100".to_string();
+            cols[5] = format!("{}M", cols[9].len());
+            cols[6] = "*".to_string();
+            cols[7] = "0".to_string();
+            let sam_txt = format!(
+                "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr17\tLN:{ref_len}\n{}\n",
+                cols.join("\t")
+            );
+            let mut rdr = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+            let hdr = rdr.read_header().unwrap();
+            let path = dir.path().join(name);
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&path).unwrap());
+            bw.write_header(&hdr).unwrap();
+            for res in rdr.records() {
+                let rec = res.unwrap();
+                bw.write_alignment_record(&hdr, &rec).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&path).unwrap() else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(path.with_extension("bam.bai"), &bai).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+
+        let dup_bam = write_single_read_bam("only_0x400.bam", &dup_line);
+        let mq0_bam = write_single_read_bam("only_mapq0.bam", &mq0_line);
+        let cfg = crate::config::Config {
+            map_qual: Some(10),
+            ..crate::config::Config::default()
+        };
+        assert!(
+            !no_passing_reads("chr17", 120, 130, std::slice::from_ref(&dup_bam), &cfg),
+            "no_passing_reads must count 0x400 duplicate spanning reads via BamPreFilter::none()"
+        );
+        assert!(
+            !no_passing_reads("chr17", 120, 130, std::slice::from_ref(&mq0_bam), &cfg),
+            "no_passing_reads must count MAPQ=0 spanning reads via BamPreFilter::none()"
+        );
+
+        let mut ref_for_pp = Reference::new();
+        ref_for_pp.loaded_regions.push(LoadedRegion {
+            chr: "chr17".to_string(),
+            sequence_start: 1,
+            sequence_end: ref_len as u32,
+        });
+        ref_for_pp
+            .reference_sequences
+            .insert("chr17".to_string(), ref_bytes.clone());
+        let reg17 = crate::regions::Region {
+            chr: "chr17".to_string(),
+            start: Pos1(1),
+            end: Pos1(ref_len as u32),
+            gene: "TP53".to_string(),
+            amplicon: None,
+        };
+        crate::bam::reset_bam_feed_decode_calls();
+        let bams_both = vec![dup_bam, mq0_bam];
+        partial_pipeline_inner(
+            Some(&bams_both),
+            "chr17",
+            99,
+            250,
+            None,
+            (None, None),
+            &mut ref_for_pp,
+            &cfg,
+            &reg17,
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut rustc_hash::FxHashMap::default(),
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut rustc_hash::FxHashSet::default(),
+            150,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::bam::bam_feed_decode_calls(),
+            0,
+            "realign::partial_pipeline_inner must pre-filter 0x400 and MAPQ=0 records undecoded"
+        );
+
+        // --- Part B: 8-byte ASCII SWAR `find_mm5_compact` & `find_mm3_compact` parity ---
+        fn scalar_mm5_oracle(
+            reference: &Reference,
+            chr: &str,
+            position: i32,
+            wupseq: &[u8],
+            soft_clips_5_end: &mut BTreeMap<i32, Sclip>,
+            fix_n2_scan: bool,
+        ) -> MismatchResult {
+            let clean_seq2 = strip_markers(wupseq);
+            let longmm = 3;
+            let mut mismatches = CompactMismatches::default();
+            let mut n = 0i32;
+            let mut mn = 0i32;
+            let mut mcnt = 0;
+            let mut mm_buf = [0u8; 3];
+            let mut mm_len = 0usize;
+            let mut sc5p = CompactScp::default();
+            loop {
+                let seq_idx = (clean_seq2.len() as i32)
+                    .saturating_sub(1)
+                    .saturating_sub(n);
+                let Some(&c_seq) = usize::try_from(seq_idx)
+                    .ok()
+                    .and_then(|i| clean_seq2.get(i))
+                else {
+                    break;
+                };
+                let Some(ref_pos) = position.checked_sub(n) else {
+                    break;
+                };
+                if let Some(c_ref) = u32::try_from(ref_pos)
+                    .ok()
+                    .and_then(|p| reference.get_base(chr, p))
+                {
+                    if c_seq != c_ref && mcnt < longmm {
+                        mm_len += 1;
+                        let start = mm_buf.len() - mm_len;
+                        mm_buf[start] = c_seq;
+                        mismatches.push(CompactMismatch::from_slice(&mm_buf[start..], ref_pos, 5));
+                        n += 1;
+                        mcnt += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if let Some(p_next) = position.checked_add(1) {
+                sc5p.push(p_next);
+            }
+            let mut misp = 0;
+            let mut misnt: Option<u8> = None;
+            if mm_len == 1 {
+                loop {
+                    let seq_idx = (clean_seq2.len() as i32)
+                        .saturating_sub(1)
+                        .saturating_sub(n);
+                    let Some(&c_seq) = usize::try_from(seq_idx)
+                        .ok()
+                        .and_then(|i| clean_seq2.get(i))
+                    else {
+                        break;
+                    };
+                    let ref_ch = position
+                        .checked_sub(n)
+                        .and_then(|p| u32::try_from(p).ok())
+                        .and_then(|p| reference.get_base(chr, p));
+                    if ref_ch == Some(c_seq) {
+                        n += 1;
+                        if n != 0 {
+                            mn += 1;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if mn > 1 {
+                    let mut n2 = 0i32;
+                    let mut misaligned_mm = None;
+                    if fix_n2_scan {
+                        let mm2_seq_idx = (clean_seq2.len() as i64) - 1 - i64::from(n);
+                        let mm2_pos_opt = position.checked_sub(n);
+                        let mm2_base_opt = usize::try_from(mm2_seq_idx)
+                            .ok()
+                            .and_then(|i| clean_seq2.get(i).copied());
+                        if let (Some(mp2), Some(mb2)) = (mm2_pos_opt, mm2_base_opt) {
+                            loop {
+                                let s_idx = (clean_seq2.len() as i64)
+                                    - 1
+                                    - i64::from(n)
+                                    - 1
+                                    - i64::from(n2);
+                                let Some(&c_seq2) =
+                                    usize::try_from(s_idx).ok().and_then(|i| clean_seq2.get(i))
+                                else {
+                                    break;
+                                };
+                                let ref_ch2 = position
+                                    .checked_sub(n)
+                                    .and_then(|p| p.checked_sub(1))
+                                    .and_then(|p| p.checked_sub(n2))
+                                    .and_then(|p| u32::try_from(p).ok())
+                                    .and_then(|p| reference.get_base(chr, p));
+                                if ref_ch2 == Some(c_seq2) {
+                                    n2 += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if n2 > 2 {
+                                misaligned_mm = Some((mp2, mb2));
+                            }
+                        }
+                    }
+                    if let Some((mp2, mb2)) = misaligned_mm {
+                        misp = mp2;
+                        misnt = Some(mb2);
+                        if let Some(tp) = position.checked_sub(n).and_then(|p| p.checked_sub(n2)) {
+                            sc5p.push(tp);
+                            if let Some(sc) = soft_clips_5_end.get_mut(&tp) {
+                                sc.used = true;
+                            }
+                        }
+                        mn = mn.saturating_add(n2);
+                    } else if let Some(tp) = position.checked_sub(n) {
+                        sc5p.push(tp);
+                        if let Some(sc) = soft_clips_5_end.get_mut(&tp) {
+                            sc.used = true;
+                        }
+                    }
+                }
+            }
+            CompactMismatchResult {
+                mismatches,
+                scp: sc5p,
+                nm: mn,
+                misp,
+                misnt,
+            }
+            .into_mismatch_result()
+        }
+
+        fn scalar_mm3_oracle(
+            reference: &Reference,
+            chr: &str,
+            p: i32,
+            sanpseq: &[u8],
+            soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
+        ) -> MismatchResult {
+            let clean_seq2 = strip_markers(sanpseq);
+            let longmm = 3;
+            let mut mismatches = CompactMismatches::default();
+            let mut n = 0usize;
+            let mut mn = 0i32;
+            let mut mcnt = 0;
+            let mut sc3p = CompactScp::default();
+            let mut mm_buf = [0u8; 4];
+            let mut mm_len = 0usize;
+            while let Some(&c_seq) = clean_seq2.get(n) {
+                let ref_ch = i32::try_from(n)
+                    .ok()
+                    .and_then(|ni| p.checked_add(ni))
+                    .and_then(|pos| u32::try_from(pos).ok())
+                    .and_then(|pos| reference.get_base(chr, pos));
+                if ref_ch == Some(c_seq) {
+                    n += 1;
+                    continue;
+                }
+                break;
+            }
+            let tbp_opt = i32::try_from(n).ok().and_then(|ni| p.checked_add(ni));
+            if let Some(tbp) = tbp_opt {
+                sc3p.push(tbp);
+            }
+            while mcnt <= longmm {
+                let (Some(&c_seq), Some(tbp)) = (clean_seq2.get(n), tbp_opt) else {
+                    break;
+                };
+                let ref_ch = i32::try_from(n)
+                    .ok()
+                    .and_then(|ni| p.checked_add(ni))
+                    .and_then(|pos| u32::try_from(pos).ok())
+                    .and_then(|pos| reference.get_base(chr, pos));
+                if let Some(c_ref) = ref_ch {
+                    if c_ref != c_seq {
+                        mm_buf[mm_len] = c_seq;
+                        mm_len += 1;
+                        mismatches.push(CompactMismatch::from_slice(&mm_buf[..mm_len], tbp, 3));
+                        n += 1;
+                        mcnt += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let mut misp = 0;
+            let mut misnt = None;
+            if mm_len == 1 {
+                while let Some(&c_seq) = clean_seq2.get(n) {
+                    let ref_ch = i32::try_from(n)
+                        .ok()
+                        .and_then(|ni| p.checked_add(ni))
+                        .and_then(|pos| u32::try_from(pos).ok())
+                        .and_then(|pos| reference.get_base(chr, pos));
+                    if ref_ch == Some(c_seq) {
+                        n += 1;
+                        if n != 0 {
+                            mn += 1;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if mn > 1 {
+                    let mut n2 = 0i32;
+                    while let Some(&c_seq) = usize::try_from(n2)
+                        .ok()
+                        .and_then(|n2u| n.checked_add(n2u))
+                        .and_then(|idx| idx.checked_add(1))
+                        .and_then(|idx| clean_seq2.get(idx))
+                    {
+                        let ref_ch = i32::try_from(n)
+                            .ok()
+                            .and_then(|ni| p.checked_add(ni))
+                            .and_then(|pos| pos.checked_add(1))
+                            .and_then(|pos| pos.checked_add(n2))
+                            .and_then(|pos| u32::try_from(pos).ok())
+                            .and_then(|pos| reference.get_base(chr, pos));
+                        if ref_ch == Some(c_seq) {
+                            n2 += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if n2 > 2
+                        && usize::try_from(n2)
+                            .ok()
+                            .and_then(|n2u| n.checked_add(n2u))
+                            .and_then(|idx| idx.checked_add(1))
+                            .is_some_and(|idx| idx < clean_seq2.len())
+                    {
+                        if let Some(bp) = i32::try_from(n).ok().and_then(|ni| p.checked_add(ni)) {
+                            misp = bp;
+                            misnt = clean_seq2.get(n).copied();
+                            if let Some(tp) = bp.checked_add(n2) {
+                                sc3p.push(tp);
+                                if let Some(sc) = soft_clips_3_end.get_mut(&tp) {
+                                    sc.used = true;
+                                }
+                            }
+                        }
+                        mn = mn.saturating_add(n2);
+                    } else if let Some(tp) = i32::try_from(n).ok().and_then(|ni| p.checked_add(ni))
+                    {
+                        sc3p.push(tp);
+                        if let Some(sc) = soft_clips_3_end.get_mut(&tp) {
+                            sc.used = true;
+                        }
+                    }
+                }
+            }
+            CompactMismatchResult {
+                mismatches,
+                scp: sc3p,
+                nm: mn,
+                misp,
+                misnt,
+            }
+            .into_mismatch_result()
+        }
+
+        let flip_base = |b: u8| -> u8 {
+            match b {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            }
+        };
+
+        // 1. All 8 byte lanes (`0..8`) + `< 8` + multi-word (`8..=33`) inside `primary_region_slice`,
+        //    asserting `0` calls to `Reference::get_base`!
+        for run_len in [
+            0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 23, 24, 31,
+        ] {
+            for run2_len in [0usize, 2, 3, 7, 8, 11, 16, 19] {
+                // Reverse (`find_mm5_compact`) anchored at 1-based pos 260 on real TP53 chr17 slice:
+                let anchor5 = 260usize; // 1-based
+                let total5 = 1 + run_len + 1 + run2_len + 1;
+                let start0 = anchor5 - total5;
+                let mut seq5 = ref_bytes[start0..anchor5].to_vec();
+                let last = seq5.len() - 1;
+                seq5[last] = flip_base(seq5[last]); // 1st mismatch -> mm_len == 1
+                let stop1 = last - 1 - run_len;
+                seq5[stop1] = flip_base(seq5[stop1]); // terminates `mn` at exact `run_len`
+                let stop2 = stop1 - 1 - run2_len;
+                seq5[stop2] = flip_base(seq5[stop2]); // terminates `n2` at exact `run2_len`
+
+                for fix_n2 in [false, true] {
+                    let mut sc_exp = BTreeMap::new();
+                    let mut sc_got = BTreeMap::new();
+                    for p_sc in 200..=265 {
+                        sc_exp.insert(p_sc, Sclip::new());
+                        sc_got.insert(p_sc, Sclip::new());
+                    }
+                    let exp = scalar_mm5_oracle(
+                        &ref_for_pp,
+                        "chr17",
+                        anchor5 as i32,
+                        &seq5,
+                        &mut sc_exp,
+                        fix_n2,
+                    );
+                    crate::reference::reset_get_base_calls();
+                    let got = find_mm5_compact(
+                        &ref_for_pp,
+                        "chr17",
+                        anchor5 as i32,
+                        &seq5,
+                        &mut sc_got,
+                        fix_n2,
+                    )
+                    .into_mismatch_result();
+                    assert_eq!(
+                        crate::reference::get_base_calls(),
+                        0,
+                        "find_mm5_compact inside primary_region_slice must make 0 get_base calls (run={run_len}, run2={run2_len})"
+                    );
+                    assert_eq!(
+                        (got.mismatches, got.scp, got.nm, got.misp, got.misnt),
+                        (exp.mismatches, exp.scp, exp.nm, exp.misp, exp.misnt)
+                    );
+                    for (k, v) in &sc_exp {
+                        assert_eq!(sc_got[k].used, v.used);
+                    }
+                }
+
+                // Forward (`find_mm3_compact`) anchored at 1-based pos 200 on real TP53 chr17 slice:
+                for pre_len in [0usize, 1, 7, 8, 9, 15, 16, 17] {
+                    let p3 = 200usize; // 1-based -> 0-based 199
+                    let total3 = pre_len + 1 + run_len + 1 + run2_len + 1;
+                    let mut seq3 = ref_bytes[(p3 - 1)..(p3 - 1 + total3)].to_vec();
+                    seq3[pre_len] = flip_base(seq3[pre_len]); // 1st mismatch -> mm_len == 1
+                    let stop1_3 = pre_len + 1 + run_len;
+                    seq3[stop1_3] = flip_base(seq3[stop1_3]); // terminates `mn` at exact `run_len`
+                    let stop2_3 = stop1_3 + 1 + run2_len;
+                    seq3[stop2_3] = flip_base(seq3[stop2_3]); // terminates `n2` at exact `run2_len`
+
+                    let mut sc3_exp = BTreeMap::new();
+                    let mut sc3_got = BTreeMap::new();
+                    for p_sc in 200..=320 {
+                        sc3_exp.insert(p_sc, Sclip::new());
+                        sc3_got.insert(p_sc, Sclip::new());
+                    }
+                    let exp3 =
+                        scalar_mm3_oracle(&ref_for_pp, "chr17", p3 as i32, &seq3, &mut sc3_exp);
+                    crate::reference::reset_get_base_calls();
+                    let got3 = find_mm3(&ref_for_pp, "chr17", p3 as i32, &seq3, &mut sc3_got);
+                    assert_eq!(
+                        crate::reference::get_base_calls(),
+                        0,
+                        "find_mm3_compact inside primary_region_slice must make 0 get_base calls (pre={pre_len}, run={run_len}, run2={run2_len})"
+                    );
+                    assert_eq!(
+                        (got3.mismatches, got3.scp, got3.nm, got3.misp, got3.misnt),
+                        (exp3.mismatches, exp3.scp, exp3.nm, exp3.misp, exp3.misnt)
+                    );
+                    for (k, v) in &sc3_exp {
+                        assert_eq!(sc3_got[k].used, v.used);
+                    }
+                }
+            }
+        }
+
+        // 2. Overhang fallback across `primary_region_slice` into secondary `LoadedRegion`s (5' & 3'):
+        let mut split_ref = Reference::new();
+        // Primary region covers 201..=300; secondary regions cover 101..=200 (5') and 301..=400 (3')!
+        split_ref.loaded_regions.push(LoadedRegion {
+            chr: "chr17".to_string(),
+            sequence_start: 201,
+            sequence_end: 300,
+        });
+        split_ref
+            .reference_sequences
+            .insert("chr17".to_string(), ref_bytes[200..300].to_vec());
+        split_ref.loaded_regions.push(LoadedRegion {
+            chr: "chr17".to_string(),
+            sequence_start: 101,
+            sequence_end: 200,
+        });
+        split_ref
+            .region_sequences
+            .push(ref_bytes[100..200].to_vec());
+        split_ref.loaded_regions.push(LoadedRegion {
+            chr: "chr17".to_string(),
+            sequence_start: 301,
+            sequence_end: 400,
+        });
+        split_ref
+            .region_sequences
+            .push(ref_bytes[300..400].to_vec());
+
+        // 5' overhang crossing 201 -> 200 into secondary region (25 bp match crossing seam at 201):
+        let mut seq5_ov = ref_bytes[185..215].to_vec(); // 1-based 186..=215
+        let last_ov = seq5_ov.len() - 1;
+        seq5_ov[last_ov] = flip_base(seq5_ov[last_ov]);
+        seq5_ov[3] = flip_base(seq5_ov[3]);
+        let exp5_ov = scalar_mm5_oracle(
+            &split_ref,
+            "chr17",
+            215,
+            &seq5_ov,
+            &mut BTreeMap::new(),
+            true,
+        );
+        let got5_ov = find_mm5_compact(
+            &split_ref,
+            "chr17",
+            215,
+            &seq5_ov,
+            &mut BTreeMap::new(),
+            true,
+        )
+        .into_mismatch_result();
+        assert_eq!(
+            (got5_ov.nm, got5_ov.scp, got5_ov.misp, got5_ov.misnt),
+            (exp5_ov.nm, exp5_ov.scp, exp5_ov.misp, exp5_ov.misnt)
+        );
+
+        // 3' overhang crossing 300 -> 301 into secondary region:
+        let mut seq3_ov = ref_bytes[289..325].to_vec(); // 1-based 290..=325
+        seq3_ov[4] = flip_base(seq3_ov[4]);
+        seq3_ov[28] = flip_base(seq3_ov[28]);
+        let exp3_ov = scalar_mm3_oracle(&split_ref, "chr17", 290, &seq3_ov, &mut BTreeMap::new());
+        let got3_ov = find_mm3(&split_ref, "chr17", 290, &seq3_ov, &mut BTreeMap::new());
+        assert_eq!(
+            (got3_ov.nm, got3_ov.scp, got3_ov.misp, got3_ov.misnt),
+            (exp3_ov.nm, exp3_ov.scp, exp3_ov.misp, exp3_ov.misnt)
+        );
+
+        // 3. 16-symbol NC-IUB/IUPAC exact byte equality (`'N'=='N'`, `'R'=='R'`, `'R'!='N'`)
+        //    on real `'N'`-bearing SRR6109255 TP53 consensus read:
+        let real_n_read = &tp53_n_reads[0];
+        let n_pos_in_read = real_n_read.iter().position(|&b| b == b'N').unwrap();
+        let win_start = n_pos_in_read.saturating_sub(12);
+        let win_end = (win_start + 28).min(real_n_read.len());
+        let real_win = &real_n_read[win_start..win_end];
+        let local_n = n_pos_in_read - win_start;
+
+        // Reference has matching `'N'` at `local_n` and `'R'` at `local_n + 2`:
+        let mut iupac_ref_seq = real_win.to_vec();
+        if local_n + 2 < iupac_ref_seq.len() {
+            iupac_ref_seq[local_n + 2] = b'R';
+        }
+        let mut iupac_ref = Reference::new();
+        iupac_ref.loaded_regions.push(LoadedRegion {
+            chr: "chr17".to_string(),
+            sequence_start: 1,
+            sequence_end: iupac_ref_seq.len() as u32,
+        });
+        iupac_ref
+            .reference_sequences
+            .insert("chr17".to_string(), iupac_ref_seq.clone());
+
+        // (a) `'N' == 'N'` and `'R' == 'R'` advance SWAR match run across the 8-byte lane:
+        let mut q_match_iupac = iupac_ref_seq.clone();
+        q_match_iupac[0] = flip_base(q_match_iupac[0]); // single 5' mismatch at pos 1 -> mm3 scans rest!
+        let exp_iupac_eq =
+            scalar_mm3_oracle(&iupac_ref, "chr17", 1, &q_match_iupac, &mut BTreeMap::new());
+        let got_iupac_eq = find_mm3(&iupac_ref, "chr17", 1, &q_match_iupac, &mut BTreeMap::new());
+        assert_eq!(got_iupac_eq.nm, (q_match_iupac.len() - 1) as i32);
+        assert_eq!(got_iupac_eq.nm, exp_iupac_eq.nm);
+
+        // (b) `'N'` in read vs `'R'` in reference MUST mismatch (`'R' != 'N'`):
+        let mut q_r_vs_n = iupac_ref_seq.clone();
+        q_r_vs_n[0] = flip_base(q_r_vs_n[0]);
+        if local_n + 2 < q_r_vs_n.len() {
+            q_r_vs_n[local_n + 2] = b'N'; // 'N' vs 'R' in ref -> must stop at `local_n + 2`!
+        }
+        let exp_iupac_ne =
+            scalar_mm3_oracle(&iupac_ref, "chr17", 1, &q_r_vs_n, &mut BTreeMap::new());
+        let got_iupac_ne = find_mm3(&iupac_ref, "chr17", 1, &q_r_vs_n, &mut BTreeMap::new());
+        assert_eq!(got_iupac_ne.nm, exp_iupac_ne.nm);
+        assert_eq!(got_iupac_ne.scp, exp_iupac_ne.scp);
     }
 }
