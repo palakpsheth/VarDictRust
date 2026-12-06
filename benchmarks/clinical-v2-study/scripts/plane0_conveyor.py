@@ -1724,6 +1724,20 @@ def _resolve_dest_path(dest_rel: str, prestage_dir: pathlib.Path) -> pathlib.Pat
     return base.joinpath(*rel_posix.parts)
 
 
+BWA_INDEX_EXTS = (".amb", ".ann", ".bwt", ".pac", ".sa")
+APPEND_DECOYS_SIDECARS = (".fai", *BWA_INDEX_EXTS)
+MAX_REGION_DECOY_BYTES = 50 * 1024 * 1024
+MAX_DECOY_MEMBER_BYTES = 100 * 1024 * 1024
+MAX_APPEND_DECOYS_FASTA_BYTES = 4 * (1024**3)
+
+
+def _has_complete_bwa_index(prefix: pathlib.Path) -> bool:
+    return all(
+        pathlib.Path(str(prefix) + ext).exists() and pathlib.Path(str(prefix) + ext).stat().st_size > 0
+        for ext in BWA_INDEX_EXTS
+    )
+
+
 def ensure_bwa_index(
     ref_fasta: pathlib.Path,
     bwa_prefix: pathlib.Path,
@@ -1732,10 +1746,10 @@ def ensure_bwa_index(
 ) -> pathlib.Path:
     """
     Return an existing BWA index prefix, or auto-build `<prefix>.{amb,ann,bwt,pac,sa}`
-    strictly inside `<study_cache_root>/prestage/static/ref/` when `.bwt` is missing
+    strictly inside `<study_cache_root>/prestage/static/ref/` when missing
     (never writing index sidecars into external symlink target directories).
     """
-    if pathlib.Path(str(bwa_prefix) + ".bwt").exists():
+    if _has_complete_bwa_index(bwa_prefix):
         return bwa_prefix
 
     cache_root_str = str(sandbox.study_cache_root) + os.sep
@@ -1747,19 +1761,24 @@ def ensure_bwa_index(
         target_dir.mkdir(parents=True, exist_ok=True)
         target_prefix = target_dir / bwa_prefix.name
 
-    if pathlib.Path(str(target_prefix) + ".bwt").exists():
+    if _has_complete_bwa_index(target_prefix):
         return target_prefix
 
     target_prefix.parent.mkdir(parents=True, exist_ok=True)
     bwa = _resolve_tool("bwa", sandbox.env)
     res = supervisor.run([bwa, "index", "-p", str(target_prefix), str(ref_fasta)], env=sandbox.env)
-    if res.returncode != 0 or not pathlib.Path(str(target_prefix) + ".bwt").exists():
+    if res.returncode != 0 or not _has_complete_bwa_index(target_prefix):
         raise RuntimeError(f"bwa index failed for {ref_fasta} -> {target_prefix}: {res.stderr.strip()[-300:]}")
     return target_prefix
 
 
 def _select_zip_decoy_member(zf: zipfile.ZipFile) -> zipfile.ZipInfo:
-    """Select AccuGenomics IS decoy FASTA member inside SIST_REFS.zip without loading archive in RAM."""
+    """
+    Select AccuGenomics IS spike-in decoy FASTA member inside SIST_REFS.zip without
+    loading archive in RAM. Prefers `isref.is.region` / `*.is.region` / `*.region`
+    (<= 50 MiB) FIRST, and raises RuntimeError for any candidate member > 100 MiB
+    (rejecting the 3.15 GiB full-genome `ISREF.IS.fasta`).
+    """
     candidates = [
         zi
         for zi in zf.infolist()
@@ -1769,17 +1788,157 @@ def _select_zip_decoy_member(zf: zipfile.ZipFile) -> zipfile.ZipInfo:
     ]
     for zi in candidates:
         bname = pathlib.PurePosixPath(zi.filename).name.lower()
-        if bname in ("isref.is.fasta", "isref.is.fa"):
+        if bname == "isref.is.region" and zi.file_size <= MAX_REGION_DECOY_BYTES:
             return zi
     for zi in candidates:
         bname = pathlib.PurePosixPath(zi.filename).name.lower()
-        if "is" in bname and bname.endswith((".fasta", ".fa", ".fna")):
+        if bname.endswith(".is.region") and zi.file_size <= MAX_REGION_DECOY_BYTES:
             return zi
     for zi in candidates:
         bname = pathlib.PurePosixPath(zi.filename).name.lower()
-        if bname.endswith((".fasta", ".fa", ".fna")):
+        if bname.endswith(".region") and zi.file_size <= MAX_REGION_DECOY_BYTES:
             return zi
-    raise RuntimeError("No decoy FASTA member found inside ZIP archive")
+
+    for zi in candidates:
+        bname = pathlib.PurePosixPath(zi.filename).name.lower()
+        if bname.endswith(".region") and zi.file_size > MAX_REGION_DECOY_BYTES:
+            raise RuntimeError(
+                f"Decoy .region member {zi.filename!r} ({zi.file_size} B) exceeds 50 MiB cap"
+            )
+
+    fasta_matchers = (
+        lambda b: b in ("isref.is.fasta", "isref.is.fa"),
+        lambda b: "is" in b and b.endswith((".fasta", ".fa", ".fna")),
+        lambda b: b.endswith((".fasta", ".fa", ".fna")),
+    )
+    for matcher in fasta_matchers:
+        for zi in candidates:
+            bname = pathlib.PurePosixPath(zi.filename).name.lower()
+            if matcher(bname):
+                if zi.file_size > MAX_DECOY_MEMBER_BYTES:
+                    raise RuntimeError(
+                        f"Refusing oversized decoy member {zi.filename!r} ({zi.file_size} B > 100 MiB; "
+                        "full-genome FASTA rejected)"
+                    )
+                return zi
+    raise RuntimeError("No decoy .region (<=50 MiB) or FASTA (<=100 MiB) member found inside ZIP archive")
+
+
+def _write_sanitized_decoy_fasta(decoy_fh: Any, out_fh: Any) -> int:
+    """
+    Normalize decoy FASTA records in a streaming pass:
+    - strip `\\r` (CRLF -> LF),
+    - rewrite `><tok>...` headers not starting with `IS_` to `>IS_SpikeIn_<tok> ...`,
+    - uppercase sequence lines.
+    """
+    contigs_written = 0
+    for raw_line in decoy_fh:
+        line = raw_line.decode("utf-8", errors="replace").replace("\r", "").strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            body = line[1:].strip()
+            parts = body.split()
+            if not parts:
+                continue
+            tok = parts[0]
+            rest = " ".join(parts[1:])
+            if not tok.startswith("IS_"):
+                tok = f"IS_SpikeIn_{tok}"
+            header_out = f">{tok} {rest}\n" if rest else f">{tok}\n"
+            out_fh.write(header_out.encode("ascii"))
+            contigs_written += 1
+        else:
+            out_fh.write(line.upper().encode("ascii") + b"\n")
+    return contigs_written
+
+
+def _resolve_hisat2_prefix(
+    dest_path: pathlib.Path,
+    item: Mapping[str, Any],
+    references: Mapping[str, Any] | None,
+    study_cache_root: pathlib.Path,
+    prestage_dir: pathlib.Path,
+) -> pathlib.Path:
+    refs = references or {}
+    ref_cfg = refs.get(item.get("ref_fasta_id", "GRCh38.d1.vd1"), {})
+    hs_prefix_raw = (
+        item.get("hisat2_prefix")
+        or ref_cfg.get("hisat2_prefix")
+        or str(dest_path.parent / "grch38_snp_tran/genome_snp_tran")
+    )
+    return _resolve_manifest_path(str(hs_prefix_raw), study_cache_root, prestage_dir)
+
+
+def _verify_post_action_outputs(
+    dest_path: pathlib.Path,
+    item: Mapping[str, Any],
+    references: Mapping[str, Any] | None = None,
+    study_cache_root: pathlib.Path | None = None,
+    prestage_dir: pathlib.Path | None = None,
+) -> tuple[bool, str]:
+    """
+    Enforce post_action sidecar & size invariants shared by `_is_item_already_staged`
+    and `verify_manifest_and_cache`:
+    - `append_is_decoys`: dest size < 4 GiB + all 6 sidecars (.fai,.amb,.ann,.bwt,.pac,.sa) > 0 B
+    - `gunzip_faidx`: dest (> 0 B) + uncompressed FASTA + `.fai` > 0 B
+    - `hisat2_build`: dest (> 0 B) + `.1.ht2`..`.8.ht2` > 0 B
+    """
+    post_action = item.get("post_action")
+    if not post_action:
+        return True, "OK"
+
+    if post_action == "append_is_decoys":
+        if not dest_path.exists():
+            return False, f"missing append_is_decoys FASTA: {dest_path}"
+        sz = dest_path.stat().st_size
+        if sz <= 0:
+            return False, f"empty append_is_decoys FASTA: {dest_path}"
+        if sz >= MAX_APPEND_DECOYS_FASTA_BYTES:
+            return (
+                False,
+                f"append_is_decoys FASTA {dest_path} size {sz} >= 4 GiB cap ({MAX_APPEND_DECOYS_FASTA_BYTES})",
+            )
+        for ext in APPEND_DECOYS_SIDECARS:
+            sc = pathlib.Path(str(dest_path) + ext)
+            if not sc.exists() or sc.stat().st_size <= 0:
+                return False, f"missing or empty append_is_decoys sidecar: {sc.name}"
+        return True, "OK"
+
+    if post_action == "gunzip_faidx":
+        if not dest_path.exists() or dest_path.stat().st_size <= 0:
+            return False, f"missing or empty gunzip_faidx dest: {dest_path}"
+        target_fa = (
+            pathlib.Path(str(dest_path)[: -len(".gz")])
+            if dest_path.name.endswith(".gz")
+            else dest_path
+        )
+        if not target_fa.exists() or target_fa.stat().st_size <= 0:
+            return False, f"missing or empty gunzip_faidx FASTA: {target_fa}"
+        fai_path = pathlib.Path(str(target_fa) + ".fai")
+        if not fai_path.exists() or fai_path.stat().st_size <= 0:
+            return False, f"missing or empty faidx sidecar: {fai_path.name}"
+        return True, "OK"
+
+    if post_action == "hisat2_build":
+        if not dest_path.exists() or dest_path.stat().st_size <= 0:
+            return False, f"missing or empty hisat2_build dest: {dest_path}"
+        if prestage_dir is None or study_cache_root is None:
+            anc = dest_path.resolve()
+            inferred_prestage = next((p for p in anc.parents if p.name == "prestage"), None)
+            eff_prestage = prestage_dir or inferred_prestage or dest_path.parent
+            eff_root = study_cache_root or eff_prestage.parent
+        else:
+            eff_root = study_cache_root
+            eff_prestage = prestage_dir
+        hs_prefix = _resolve_hisat2_prefix(dest_path, item, references, eff_root, eff_prestage)
+        for shard_idx in range(1, 9):
+            ht2 = pathlib.Path(f"{hs_prefix}.{shard_idx}.ht2")
+            if not ht2.exists() or ht2.stat().st_size <= 0:
+                return False, f"missing or empty HISAT2 shard: {ht2.name}"
+        return True, "OK"
+
+    return True, "OK"
 
 
 def _run_post_action(
@@ -1829,14 +1988,25 @@ def _run_post_action(
             if proc.returncode != 0 and not razf_ok:
                 _remove_path_and_aria2(part_fa)
                 return False, f"gunzip_faidx decompress failed (rc={proc.returncode}): {err_txt.strip()}"
+            res_fai = supervisor.run([samtools, "faidx", str(part_fa)], env=env)
+            if res_fai.returncode != 0:
+                _remove_path_and_aria2(part_fa)
+                return False, f"samtools faidx failed: {res_fai.stderr.strip()}"
+            os.replace(pathlib.Path(str(part_fa) + ".fai"), pathlib.Path(str(target_fa) + ".fai"))
             os.replace(part_fa, target_fa)
         elif source_input.resolve() != target_fa.resolve():
             shutil.copy2(source_input, part_fa)
+            res_fai = supervisor.run([samtools, "faidx", str(part_fa)], env=env)
+            if res_fai.returncode != 0:
+                _remove_path_and_aria2(part_fa)
+                return False, f"samtools faidx failed: {res_fai.stderr.strip()}"
+            os.replace(pathlib.Path(str(part_fa) + ".fai"), pathlib.Path(str(target_fa) + ".fai"))
             os.replace(part_fa, target_fa)
+        else:
+            res_fai = supervisor.run([samtools, "faidx", str(target_fa)], env=env)
+            if res_fai.returncode != 0:
+                return False, f"samtools faidx failed: {res_fai.stderr.strip()}"
 
-        res_fai = supervisor.run([samtools, "faidx", str(target_fa)], env=env)
-        if res_fai.returncode != 0:
-            return False, f"samtools faidx failed: {res_fai.stderr.strip()}"
         dict_res = supervisor.run([samtools, "dict", str(target_fa)], env=env)
         if dict_res.returncode == 0:
             target_fa.with_suffix(".dict").write_text(dict_res.stdout, encoding="utf-8")
@@ -1844,9 +2014,7 @@ def _run_post_action(
         return True, "gunzip_faidx OK"
 
     if action == "hisat2_build":
-        ref_cfg = references.get(item.get("ref_fasta_id", "GRCh38.d1.vd1"), {})
-        hs_prefix_raw = item.get("hisat2_prefix") or ref_cfg.get("hisat2_prefix") or str(dest_path.parent / "grch38_snp_tran/genome_snp_tran")
-        hs_prefix = _resolve_manifest_path(str(hs_prefix_raw), study_cache_root, prestage_dir)
+        hs_prefix = _resolve_hisat2_prefix(dest_path, item, references, study_cache_root, prestage_dir)
         hs_prefix.parent.mkdir(parents=True, exist_ok=True)
         if source_input.name.endswith((".tar.gz", ".tgz")):
             res = supervisor.run(["tar", "-xzf", str(source_input), "-C", str(hs_prefix.parent.parent)], env=env)
@@ -1922,26 +2090,56 @@ def _run_post_action(
             with open(combined_part, "wb") as out_fh:
                 with open(base_ref, "rb") as base_fh:
                     shutil.copyfileobj(base_fh, out_fh, length=chunk_sz)
-                out_fh.write(b"\n")
+                if out_fh.tell() > 0:
+                    with open(base_ref, "rb") as tail_fh:
+                        tail_fh.seek(-1, os.SEEK_END)
+                        if tail_fh.read(1) != b"\n":
+                            out_fh.write(b"\n")
                 if zipfile.is_zipfile(source_input):
                     with zipfile.ZipFile(source_input, "r") as zf:
                         decoy_info = _select_zip_decoy_member(zf)
                         with zf.open(decoy_info, "r") as decoy_fh:
-                            shutil.copyfileobj(decoy_fh, out_fh, length=chunk_sz)
+                            decoy_cnt = _write_sanitized_decoy_fasta(decoy_fh, out_fh)
                 else:
+                    if source_input.stat().st_size > MAX_DECOY_MEMBER_BYTES:
+                        raise RuntimeError(
+                            f"Refusing oversized decoy source {source_input} ({source_input.stat().st_size} B > 100 MiB)"
+                        )
                     with open(source_input, "rb") as decoy_fh:
-                        shutil.copyfileobj(decoy_fh, out_fh, length=chunk_sz)
+                        decoy_cnt = _write_sanitized_decoy_fasta(decoy_fh, out_fh)
+                if decoy_cnt <= 0:
+                    raise RuntimeError("Decoy FASTA source contained zero sequence records")
         except Exception as exc:  # noqa: BLE001
             _remove_path_and_aria2(combined_part)
             return False, f"append_is_decoys stream failed: {exc}"
-        os.replace(combined_part, dest_path)
-        res_fai = supervisor.run([samtools, "faidx", str(dest_path)], env=env)
+
+        if combined_part.stat().st_size >= MAX_APPEND_DECOYS_FASTA_BYTES:
+            _remove_path_and_aria2(combined_part)
+            return (
+                False,
+                f"append_is_decoys combined FASTA size {combined_part.stat().st_size} >= 4 GiB cap",
+            )
+
+        res_fai = supervisor.run([samtools, "faidx", str(combined_part)], env=env)
         if res_fai.returncode != 0:
+            _remove_path_and_aria2(combined_part)
             return False, f"append_is_decoys faidx failed: {res_fai.stderr.strip()}"
         bwa = _resolve_tool("bwa", env)
-        res_bwa = supervisor.run([bwa, "index", str(dest_path)], env=env)
+        res_bwa = supervisor.run([bwa, "index", str(combined_part)], env=env)
         if res_bwa.returncode != 0:
+            for ext in APPEND_DECOYS_SIDECARS:
+                _remove_path_and_aria2(pathlib.Path(str(combined_part) + ext))
+            _remove_path_and_aria2(combined_part)
             return False, f"append_is_decoys bwa index failed: {res_bwa.stderr.strip()}"
+
+        for ext in APPEND_DECOYS_SIDECARS:
+            part_sc = pathlib.Path(str(combined_part) + ext)
+            if not part_sc.exists() or part_sc.stat().st_size <= 0:
+                return False, f"append_is_decoys missing or empty sidecar in work_dir: {part_sc.name}"
+
+        for ext in APPEND_DECOYS_SIDECARS:
+            os.replace(pathlib.Path(str(combined_part) + ext), pathlib.Path(str(dest_path) + ext))
+        os.replace(combined_part, dest_path)
         return True, "append_is_decoys OK"
 
     return False, f"unsupported post_action: {action}"
@@ -2140,11 +2338,23 @@ def _is_item_already_staged(
     item: dict[str, Any],
     done_ids: set[str],
     env: Mapping[str, str],
+    references: Mapping[str, Any] | None = None,
+    study_cache_root: pathlib.Path | None = None,
+    prestage_dir: pathlib.Path | None = None,
 ) -> bool:
     recipe = item["transform_recipe"]
     if recipe in ("INPLACE_SYMLINK", "INPLACE_G4"):
         return dest_path.is_symlink() and dest_path.exists()
     if not dest_path.exists() or dest_path.stat().st_size <= 0:
+        return False
+    pa_ok, _ = _verify_post_action_outputs(
+        dest_path,
+        item,
+        references=references,
+        study_cache_root=study_cache_root,
+        prestage_dir=prestage_dir,
+    )
+    if not pa_ok:
         return False
     if dest_path.name.endswith(".cram"):
         crai = pathlib.Path(str(dest_path) + ".crai")
@@ -2249,6 +2459,15 @@ def _execute_item(
                 v_ok, v_msg = verify_artifact(dest_path, expected_md5=item.get("md5"), env=env)
                 if not v_ok:
                     return False, v_msg, 0
+                sc_ok, sc_msg = _verify_post_action_outputs(
+                    dest_path,
+                    item,
+                    references=references,
+                    study_cache_root=sandbox.study_cache_root,
+                    prestage_dir=sandbox.prestage_dir,
+                )
+                if not sc_ok:
+                    return False, sc_msg, 0
                 return True, pa_msg, dest_path.stat().st_size if dest_path.exists() else 0
 
             if not urls and item.get("source_path"):
@@ -2291,6 +2510,15 @@ def _execute_item(
                 )
                 if not pa_ok:
                     return False, pa_msg, 0
+                sc_ok, sc_msg = _verify_post_action_outputs(
+                    dest_path,
+                    item,
+                    references=references,
+                    study_cache_root=sandbox.study_cache_root,
+                    prestage_dir=sandbox.prestage_dir,
+                )
+                if not sc_ok:
+                    return False, sc_msg, 0
             return True, "STATIC_DOWNLOAD OK", dest_path.stat().st_size if dest_path.exists() else 0
 
         if recipe == "DIRECT_CRAM":
@@ -2732,7 +2960,15 @@ def run_conveyor_worker(
                 est_tmp = int(item.get("est_tmp_bytes") or 0)
                 est_dur = float(item.get("est_duration_sec") or 0)
 
-                if _is_item_already_staged(dest_path, item, done_ids, sandbox.env):
+                if _is_item_already_staged(
+                    dest_path,
+                    item,
+                    done_ids,
+                    sandbox.env,
+                    references=references,
+                    study_cache_root=sandbox.study_cache_root,
+                    prestage_dir=sandbox.prestage_dir,
+                ):
                     skipped += 1
                     if dest_path.exists() and not dest_path.is_symlink():
                         bytes_staged += dest_path.stat().st_size
@@ -2951,6 +3187,16 @@ def verify_manifest_and_cache(
                 env=sandbox.env,
             )
             if v_ok:
+                pa_ok, pa_msg = _verify_post_action_outputs(
+                    dest_path,
+                    item,
+                    references=refs,
+                    study_cache_root=sandbox.study_cache_root,
+                    prestage_dir=sandbox.prestage_dir,
+                )
+                if not pa_ok:
+                    v_ok, v_msg = False, pa_msg
+            if v_ok:
                 staged_valid += 1
             else:
                 staged_corrupt += 1
@@ -3036,9 +3282,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         f"--gid={os.getgid()}",
         "--collect",
         "-p",
-        "MemoryMax=7G",
+        "MemoryMax=7500M",
         "-p",
-        "MemorySwapMax=1G",
+        "MemorySwapMax=1500M",
         "-p",
         "Nice=19",
         "-p",
@@ -3093,16 +3339,36 @@ def cmd_status(args: argparse.Namespace) -> int:
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     st = os.statvfs(str(probe))
+    systemd_active = svc.stdout.strip() or "inactive"
     info: dict[str, Any] = {
         "systemd_unit": UNIT_NAME,
-        "systemd_active": svc.stdout.strip() or "inactive",
+        "systemd_active": systemd_active,
         "legacy_unit": LEGACY_UNIT_NAME,
         "legacy_active": legacy_svc.stdout.strip() or "inactive",
         "study_cache_root": str(study_root),
         "free_disk_gib": round((st.f_bavail * st.f_frsize) / (1024**3), 2),
     }
+    worker_status: dict[str, Any] | None = None
     if status_path.exists():
-        info["worker_status"] = json.loads(status_path.read_text(encoding="utf-8"))
+        worker_status = json.loads(status_path.read_text(encoding="utf-8"))
+        info["worker_status"] = worker_status
+
+    worker_state = str(worker_status.get("state") or "") if isinstance(worker_status, dict) else ""
+    if systemd_active != "active" and worker_state == "RUNNING":
+        info["effective_state"] = "STOPPED_UNEXPECTEDLY"
+        j_svc = subprocess.run(
+            ["journalctl", "-u", UNIT_NAME, "--no-pager", "-n", "5"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        info["recent_journal"] = [ln for ln in j_svc.stdout.splitlines() if ln.strip()][-5:]
+    elif worker_state:
+        info["effective_state"] = worker_state
+    else:
+        info["effective_state"] = "ACTIVE" if systemd_active == "active" else "INACTIVE"
+
     if log_path.exists():
         lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
         info["recent_log"] = lines[-10:]

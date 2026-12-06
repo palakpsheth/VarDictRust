@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import ast
 import configparser
+import contextlib
 import datetime
 import gzip
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -747,8 +749,8 @@ class TestPlane0Conveyor(unittest.TestCase):
             f"--uid={os.getuid()}",
             f"--gid={os.getgid()}",
             "--collect",
-            "MemoryMax=7G",
-            "MemorySwapMax=1G",
+            "MemoryMax=7500M",
+            "MemorySwapMax=1500M",
             "Nice=19",
             "IOSchedulingClass=idle",
         ):
@@ -1015,6 +1017,340 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertTrue(pathlib.Path(str(resolved_bwa_prefix) + ".bwt").exists())
         self.assertFalse(pathlib.Path(str(ext_giab_fa) + ".bwt").exists())
+
+    def test_10_append_is_decoys_selects_region_fasta_and_indexes_atomically(self):
+        cache_root = self.td_path / "is_region_atomic_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root)
+        prestage = sandbox.prestage_dir
+        (prestage / "static" / "ref" / "hisat2" / "grch38_snp_tran").mkdir(parents=True, exist_ok=True)
+
+        # Extract real sequence bases from git-tracked VarDictJava hs37d5.fa
+        raw_slice_lines = subprocess.check_output(
+            [SAMTOOLS_BIN, "faidx", str(self.hs37d5_fa), "11:1-900"],
+            text=True,
+            env=sandbox.env,
+        ).splitlines()
+        seq_upper = "".join(ln.strip() for ln in raw_slice_lines if not ln.startswith(">")).upper()
+        self.assertGreaterEqual(len(seq_upper), 600)
+
+        base_ref = prestage / "static" / "ref" / "GRCh38.d1.vd1.fa"
+        base_ref.write_text(f">chr11\n{seq_upper[:600]}\n", encoding="ascii")
+        subprocess.check_call([SAMTOOLS_BIN, "faidx", str(base_ref)], env=sandbox.env)
+
+        # Build >100 MiB full-genome-sized payload from real hs37d5 sequence (deflates to ~110 KB)
+        unit_line = (seq_upper[:600] * 1800)[: 1024 * 1024].encode("ascii") + b"\n"
+        oversized_full_genome_bytes = b">chr11_duplicate_hg19\n" + (unit_line * 105)
+        self.assertGreater(len(oversized_full_genome_bytes), 100 * 1024 * 1024)
+
+        # Build CRLF mixed-case ISREF.IS.region modeled on real AccuGenomics_SIST_REFS.zip
+        decoy_mixed_1 = seq_upper[:120] + seq_upper[120:130].lower() + seq_upper[130:240]
+        decoy_mixed_2 = seq_upper[240:340] + seq_upper[340:350].lower() + seq_upper[350:460]
+        is_region_crlf = (
+            f">ATM\tchr11\t108117358\t108118438\r\n{decoy_mixed_1}\r\n"
+            f">IS_PRETAGGED\tchr7\t55241384\t55242104\r\n{decoy_mixed_2}\r\n"
+        ).encode("ascii")
+        nt_region_crlf = f">NT_ONLY\tchr11\t1\t200\r\n{seq_upper[:200]}\r\n".encode("ascii")
+
+        # 1) _select_zip_decoy_member prefers isref.is.region / *.is.region / *.region (<=50 MiB)
+        #    and rejects >100 MiB full-genome ISREF.IS.fasta
+        sist_zip = prestage / "static" / "ref" / "AccuGenomics_SIST_REFS.zip"
+        with zipfile.ZipFile(sist_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            zf.writestr("__MACOSX/._ISREF.IS.region", b"\x00\x05\x16\x07APPLEDOUBLE")
+            zf.writestr("ISREF.IS.fasta", oversized_full_genome_bytes)
+            zf.writestr("ISREF.NT.region", nt_region_crlf)
+            zf.writestr("ISREF.IS.region", is_region_crlf)
+
+        with zipfile.ZipFile(sist_zip, "r") as zf:
+            picked = self.mod._select_zip_decoy_member(zf)
+            self.assertEqual(picked.filename, "ISREF.IS.region")
+
+        wildcard_is_zip = self.td_path / "wildcard_is.zip"
+        with zipfile.ZipFile(wildcard_is_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            zf.writestr("panel.is.region", is_region_crlf)
+            zf.writestr("fallback.region", nt_region_crlf)
+        with zipfile.ZipFile(wildcard_is_zip, "r") as zf:
+            self.assertEqual(self.mod._select_zip_decoy_member(zf).filename, "panel.is.region")
+
+        generic_region_zip = self.td_path / "generic_region.zip"
+        with zipfile.ZipFile(generic_region_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            zf.writestr("spikeins.region", is_region_crlf)
+        with zipfile.ZipFile(generic_region_zip, "r") as zf:
+            self.assertEqual(self.mod._select_zip_decoy_member(zf).filename, "spikeins.region")
+
+        oversized_only_zip = self.td_path / "oversized_only.zip"
+        with zipfile.ZipFile(oversized_only_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            zf.writestr("ISREF.IS.fasta", oversized_full_genome_bytes)
+        with zipfile.ZipFile(oversized_only_zip, "r") as zf:
+            with self.assertRaises(RuntimeError):
+                self.mod._select_zip_decoy_member(zf)
+
+        # 2a) If bwa index fails (e.g. OOM), dest_path and sidecars MUST NOT appear on disk!
+        dest_fa = prestage / "static" / "ref" / "GRCh38.d1.vd1_plus_IS_decoys.fa"
+        references = {
+            "GRCh38.d1.vd1": {
+                "fasta_path": str(base_ref),
+                "bwa_prefix": str(base_ref),
+                "hisat2_prefix": str(prestage / "static" / "ref" / "hisat2" / "grch38_snp_tran" / "genome_snp_tran"),
+                "expected_sq_md5_subset": {},
+            },
+            "GRCh38_GIABv3": {"fasta_path": str(base_ref), "expected_sq_md5_subset": {}},
+            "GRCh38.d1.vd1_plus_IS_decoys": {
+                "fasta_path": str(dest_fa),
+                "bwa_prefix": str(dest_fa),
+                "expected_sq_md5_subset": {},
+            },
+            "hs37d5": {
+                "fasta_path": str(prestage / "static" / "ref" / "hs37d5.fa"),
+                "expected_sq_md5_subset": {},
+            },
+        }
+        decoy_item = {
+            "id": "P0_GRCh38_d1vd1_plus_IS_decoys_fa",
+            "pod_id": "P0",
+            "dataset_id": "STATIC",
+            "retain_until_pod": "PERMANENT",
+            "transform_recipe": "STATIC_DOWNLOAD",
+            "dest": "static/ref/GRCh38.d1.vd1_plus_IS_decoys.fa",
+            "urls": [],
+            "source_path": "static/ref/AccuGenomics_SIST_REFS.zip",
+            "est_dest_bytes": 4096,
+            "est_tmp_bytes": 4096,
+            "est_duration_sec": 5,
+            "ref_fasta_id": "GRCh38.d1.vd1_plus_IS_decoys",
+            "post_action": "append_is_decoys",
+        }
+
+        sup = self.mod.ProcessGroupSupervisor()
+        orig_sup_run = sup.run
+
+        def fail_on_bwa_index(cmd, **kwargs):
+            if len(cmd) >= 2 and os.path.basename(str(cmd[0])) == "bwa" and cmd[1] == "index":
+                return subprocess.CompletedProcess(list(cmd), 137, "", "Killed (simulated OOM)")
+            return orig_sup_run(cmd, **kwargs)
+
+        fail_work = sandbox.tmp_dir / "work_fail_atomic"
+        with mock.patch.object(sup, "run", side_effect=fail_on_bwa_index):
+            ok_fail, _msg_fail = self.mod._run_post_action(
+                "append_is_decoys",
+                sist_zip,
+                dest_fa,
+                decoy_item,
+                references,
+                sandbox.study_cache_root,
+                prestage,
+                fail_work,
+                sandbox.env,
+                sup,
+            )
+        self.assertFalse(ok_fail)
+        self.assertFalse(dest_fa.exists(), "dest_path must not be promoted before bwa index succeeds")
+        for ext in (".fai", ".amb", ".ann", ".bwt", ".pac", ".sa"):
+            self.assertFalse(pathlib.Path(str(dest_fa) + ext).exists(), f"Leak of {ext} on failed index")
+
+        # 2b) Successful append_is_decoys normalizes CRLF/headers/seq and promotes 6 sidecars BEFORE dest_path
+        ok_work = sandbox.tmp_dir / "work_ok_atomic"
+        replace_targets: list[str] = []
+        real_os_replace = os.replace
+
+        def record_replace(src, dst):
+            replace_targets.append(str(dst))
+            return real_os_replace(src, dst)
+
+        with mock.patch.object(self.mod.os, "replace", side_effect=record_replace):
+            ok_good, msg_good = self.mod._run_post_action(
+                "append_is_decoys",
+                sist_zip,
+                dest_fa,
+                decoy_item,
+                references,
+                sandbox.study_cache_root,
+                prestage,
+                ok_work,
+                sandbox.env,
+                sup,
+            )
+        self.assertTrue(ok_good, msg_good)
+        expected_order = [str(dest_fa) + ext for ext in (".fai", ".amb", ".ann", ".bwt", ".pac", ".sa")] + [
+            str(dest_fa)
+        ]
+        self.assertEqual(replace_targets, expected_order)
+
+        raw_combined = dest_fa.read_bytes()
+        self.assertNotIn(b"\r", raw_combined)
+        combined_text = raw_combined.decode("ascii")
+        self.assertIn(">IS_SpikeIn_ATM chr11 108117358 108118438\n", combined_text)
+        self.assertNotIn(">ATM", combined_text)
+        self.assertIn(">IS_PRETAGGED", combined_text)
+        self.assertNotIn(">IS_SpikeIn_IS_PRETAGGED", combined_text)
+        for ln in combined_text.splitlines():
+            if ln and not ln.startswith(">"):
+                self.assertEqual(ln, ln.upper(), f"Expected uppercase sequence line, got {ln!r}")
+
+        for ext in (".fai", ".amb", ".ann", ".bwt", ".pac", ".sa"):
+            sc = pathlib.Path(str(dest_fa) + ext)
+            self.assertTrue(sc.exists() and sc.stat().st_size > 0, f"Missing/empty sidecar {sc}")
+
+        # 3) _is_item_already_staged AND verify enforce sidecars + <4 GiB on append_is_decoys, gunzip_faidx, hisat2_build
+        hs37_fa = prestage / "static" / "ref" / "hs37d5.fa"
+        hs37_fa.write_text(f">11\n{seq_upper[:600]}\n", encoding="ascii")
+        subprocess.check_call([SAMTOOLS_BIN, "faidx", str(hs37_fa)], env=sandbox.env)
+        gunzip_item = {
+            "id": "P0_hs37d5_fa_uncompressed",
+            "pod_id": "P0",
+            "dataset_id": "STATIC",
+            "retain_until_pod": "PERMANENT",
+            "transform_recipe": "STATIC_DOWNLOAD",
+            "dest": "static/ref/hs37d5.fa",
+            "urls": [],
+            "est_dest_bytes": 1024,
+            "est_tmp_bytes": 1024,
+            "est_duration_sec": 5,
+            "ref_fasta_id": "hs37d5",
+            "post_action": "gunzip_faidx",
+        }
+
+        hisat2_tar = prestage / "static" / "ref" / "hisat2" / "grch38_snptran.tar.gz"
+        with gzip.open(hisat2_tar, "wb") as gf:
+            gf.write(b"HISAT2_TAR_PLACEHOLDER")
+        hs_prefix = prestage / "static" / "ref" / "hisat2" / "grch38_snp_tran" / "genome_snp_tran"
+        for i in range(1, 9):
+            pathlib.Path(f"{hs_prefix}.{i}.ht2").write_bytes(b"HT2_SHARD")
+        hisat2_item = {
+            "id": "P0_hisat2_grch38_snptran",
+            "pod_id": "P0",
+            "dataset_id": "STATIC",
+            "retain_until_pod": "PERMANENT",
+            "transform_recipe": "STATIC_DOWNLOAD",
+            "dest": "static/ref/hisat2/grch38_snptran.tar.gz",
+            "urls": ["https://genome-idx.s3.amazonaws.com/hisat/grch38_snptran.tar.gz"],
+            "est_dest_bytes": 1024,
+            "est_tmp_bytes": 1024,
+            "est_duration_sec": 5,
+            "ref_fasta_id": "GRCh38.d1.vd1",
+            "post_action": "hisat2_build",
+        }
+
+        manifest_check = {
+            "schema_version": 2,
+            "description": "Sidecar verification test",
+            "min_free_gb": 0.001,
+            "min_avail_mem_gb": 0.01,
+            "blackout_window_local": {"start": "03:35", "end": "05:20"},
+            "prebake_pods": ["P0", "P1", "P2"],
+            "references": references,
+            "items": [decoy_item, gunzip_item, hisat2_item],
+        }
+        mpath = cache_root / "manifest_sidecars.json"
+        mpath.write_text(json.dumps(manifest_check), encoding="utf-8")
+        done_ids = {decoy_item["id"], gunzip_item["id"], hisat2_item["id"]}
+
+        # All 3 valid initially
+        self.assertTrue(self.mod._is_item_already_staged(dest_fa, decoy_item, done_ids, sandbox.env))
+        self.assertTrue(self.mod._is_item_already_staged(hs37_fa, gunzip_item, done_ids, sandbox.env))
+        self.assertTrue(self.mod._is_item_already_staged(hisat2_tar, hisat2_item, done_ids, sandbox.env))
+        v_ok, v_rep = self.mod.verify_manifest_and_cache(
+            cache_dir=cache_root, manifest_path=mpath, allow_partial_matrix=True
+        )
+        self.assertTrue(v_ok, v_rep)
+        self.assertEqual(v_rep["staged_valid"], 3)
+
+        # Missing .sa on append_is_decoys -> must fail BOTH _is_item_already_staged and verify!
+        sa_path = pathlib.Path(str(dest_fa) + ".sa")
+        sa_bytes = sa_path.read_bytes()
+        sa_path.unlink()
+        self.assertFalse(self.mod._is_item_already_staged(dest_fa, decoy_item, done_ids, sandbox.env))
+        v_ok_no_sa, v_rep_no_sa = self.mod.verify_manifest_and_cache(
+            cache_dir=cache_root, manifest_path=mpath, allow_partial_matrix=True
+        )
+        self.assertFalse(v_ok_no_sa)
+        self.assertEqual(v_rep_no_sa["staged_corrupt"], 1)
+        sa_path.write_bytes(sa_bytes)
+
+        # >= 4 GiB sparse file on append_is_decoys -> must fail BOTH _is_item_already_staged and verify!
+        orig_fa_bytes = dest_fa.read_bytes()
+        os.truncate(dest_fa, 4 * (1024**3) + 4096)
+        try:
+            self.assertFalse(self.mod._is_item_already_staged(dest_fa, decoy_item, done_ids, sandbox.env))
+            v_ok_big, v_rep_big = self.mod.verify_manifest_and_cache(
+                cache_dir=cache_root, manifest_path=mpath, allow_partial_matrix=True
+            )
+            self.assertFalse(v_ok_big)
+            self.assertEqual(v_rep_big["staged_corrupt"], 1)
+        finally:
+            dest_fa.write_bytes(orig_fa_bytes)
+
+        # Missing .fai on gunzip_faidx -> must fail BOTH _is_item_already_staged and verify!
+        hs37_fai = pathlib.Path(str(hs37_fa) + ".fai")
+        fai_bytes = hs37_fai.read_bytes()
+        hs37_fai.unlink()
+        self.assertFalse(self.mod._is_item_already_staged(hs37_fa, gunzip_item, done_ids, sandbox.env))
+        v_ok_nofai, v_rep_nofai = self.mod.verify_manifest_and_cache(
+            cache_dir=cache_root, manifest_path=mpath, allow_partial_matrix=True
+        )
+        self.assertFalse(v_ok_nofai)
+        self.assertEqual(v_rep_nofai["staged_corrupt"], 1)
+        hs37_fai.write_bytes(fai_bytes)
+
+        # Missing .8.ht2 on hisat2_build -> must fail BOTH _is_item_already_staged and verify!
+        ht2_8 = pathlib.Path(f"{hs_prefix}.8.ht2")
+        ht2_8.unlink()
+        self.assertFalse(self.mod._is_item_already_staged(hisat2_tar, hisat2_item, done_ids, sandbox.env))
+        v_ok_noht2, v_rep_noht2 = self.mod.verify_manifest_and_cache(
+            cache_dir=cache_root, manifest_path=mpath, allow_partial_matrix=True
+        )
+        self.assertFalse(v_ok_noht2)
+        self.assertEqual(v_rep_noht2["staged_corrupt"], 1)
+        ht2_8.write_bytes(b"HT2_SHARD")
+
+        # 4) cmd_status reports effective_state="STOPPED_UNEXPECTEDLY" + last 5 journalctl lines on OOM/crash
+        status_file = prestage / "plane0_status.json"
+        status_file.write_text(
+            json.dumps(
+                {
+                    "pid": 999999,
+                    "unit": "vardictrust-plane0-conveyor",
+                    "state": "RUNNING",
+                    "pod_id": "P0",
+                    "current_item": "P0_GRCh38_d1vd1_plus_IS_decoys_fa",
+                }
+            ),
+            encoding="utf-8",
+        )
+        journal_lines = [f"Dec 06 09:14:0{i} host systemd[1]: line-{i}" for i in range(1, 8)]
+        journal_lines[-2] = "Dec 06 09:14:11 host systemd[1]: vardictrust-plane0-conveyor.service: Failed with result 'oom-kill'."
+        seen_status_cmds: list[list[str]] = []
+
+        def fake_status_run(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            seen_status_cmds.append(cmd_list)
+            if cmd_list[:3] == ["systemctl", "is-active", "vardictrust-plane0-conveyor"]:
+                return subprocess.CompletedProcess(cmd_list, 3, stdout="failed\n", stderr="")
+            if cmd_list[:2] == ["systemctl", "is-active"]:
+                return subprocess.CompletedProcess(cmd_list, 3, stdout="inactive\n", stderr="")
+            if cmd_list[0] == "journalctl":
+                return subprocess.CompletedProcess(cmd_list, 0, stdout="\n".join(journal_lines) + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+
+        buf = io.StringIO()
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_status_run), contextlib.redirect_stdout(
+            buf
+        ):
+            rc_st = self.mod.main(["status", "--cache-dir", str(cache_root)])
+        self.assertEqual(rc_st, 0)
+        st_payload = json.loads(buf.getvalue())
+        self.assertEqual(st_payload.get("effective_state"), "STOPPED_UNEXPECTEDLY")
+        j_cmds = [c for c in seen_status_cmds if c and c[0] == "journalctl"]
+        self.assertEqual(len(j_cmds), 1)
+        self.assertIn("-u", j_cmds[0])
+        self.assertIn("vardictrust-plane0-conveyor", j_cmds[0])
+        self.assertIn("--no-pager", j_cmds[0])
+        # Verify exact last 5 journalctl lines are surfaced in status payload
+        journal_tail = (
+            st_payload.get("recent_journal")
+            or st_payload.get("journal_tail")
+            or st_payload.get("journalctl_tail")
+        )
+        self.assertEqual(journal_tail, journal_lines[-5:])
 
 
 if __name__ == "__main__":
