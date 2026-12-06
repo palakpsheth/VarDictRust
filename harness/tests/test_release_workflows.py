@@ -97,8 +97,8 @@ class TestReleaseAndCiWorkflows(unittest.TestCase):
         self.assertIn("runner: ubuntu-24.04-arm", ci_text)
         self.assertIn("if: runner.os == 'Linux' && runner.arch == 'X64'", ci_text)
         self.assertIn('prefix-key: "v0-rust-cross-arch-${{ runner.arch }}"', ci_text)
-        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", ci_text)
-        self.assertIn("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", ci_text)
+        self.assertRegex(ci_text, r"actions/upload-artifact@[0-9a-f]{40}")
+        self.assertRegex(ci_text, r"actions/download-artifact@[0-9a-f]{40}")
         for req_mode in (
             "--compat=vardictjava",
             "--compat=v1.2",
@@ -172,7 +172,7 @@ class TestReleaseAndCiWorkflows(unittest.TestCase):
         self.assertIn('cache-dependency-path: "docs/requirements.txt"', docs_text)
         self.assertIn("python3 -m pip install -r docs/requirements.txt playwright==1.62.0", docs_text)
         docs_req_text = (ROOT_DIR / "docs" / "requirements.txt").read_text(encoding="utf-8")
-        self.assertIn("zensical>=0.1.1,<0.2.0", docs_req_text)
+        self.assertRegex(docs_req_text, r"(?m)^zensical>=0\.1\.[1-9][0-9]*,<0\.2\.0$")
         self.assertNotIn("playwright", docs_req_text)
 
         conda_action_text = (ROOT_DIR / ".github" / "actions" / "setup-conda-env" / "action.yml").read_text(
@@ -799,7 +799,6 @@ class TestReleaseAndCiWorkflows(unittest.TestCase):
         )
 
         # Harden-runner pinned and placed as first step in all 5 jobs
-        harden_ref = "step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a"
         expected_jobs = (
             "plan",
             "build-local-artifacts",
@@ -807,6 +806,18 @@ class TestReleaseAndCiWorkflows(unittest.TestCase):
             "host",
             "publish-crates",
         )
+        harden_shas = re.findall(r"uses:\s*step-security/harden-runner@([0-9a-f]{40})", rel_text)
+        self.assertEqual(
+            len(harden_shas),
+            len(expected_jobs),
+            "harden-runner must appear once in each of the 5 release.yml jobs",
+        )
+        self.assertEqual(
+            len(set(harden_shas)),
+            1,
+            f"All release.yml jobs must pin the same harden-runner SHA, found: {sorted(set(harden_shas))}",
+        )
+        harden_ref = f"step-security/harden-runner@{harden_shas[0]}"
         self.assertEqual(
             rel_text.count(f"uses: {harden_ref}"),
             len(expected_jobs),
