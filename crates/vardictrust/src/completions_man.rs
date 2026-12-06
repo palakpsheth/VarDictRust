@@ -174,65 +174,121 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
 
     writeln!(out, "# Bash completion for vardictrust")?;
     writeln!(out, "_vardictrust() {{")?;
-    writeln!(out, "    local cur prev opts")?;
+    writeln!(
+        out,
+        "    local cur prev flag val prefix has_eq line_before opts"
+    )?;
     writeln!(out, "    COMPREPLY=()")?;
     writeln!(out, "    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"")?;
     writeln!(out, "    prev=\"\"")?;
     writeln!(out, "    if [[ ${{COMP_CWORD}} -gt 0 ]]; then")?;
     writeln!(out, "        prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"")?;
     writeln!(out, "    fi")?;
+    writeln!(out, "    line_before=\"\"")?;
+    writeln!(out, "    if [[ -n \"${{COMP_LINE:-}}\" ]]; then")?;
+    writeln!(
+        out,
+        "        line_before=\"${{COMP_LINE:0:${{COMP_POINT:-${{#COMP_LINE}}}}}}\""
+    )?;
+    writeln!(out, "    fi")?;
+    writeln!(out, "    flag=\"${{prev}}\"")?;
+    writeln!(out, "    val=\"${{cur}}\"")?;
+    writeln!(out, "    prefix=\"\"")?;
+    writeln!(out, "    has_eq=0")?;
+    writeln!(out, "    if [[ \"${{cur}}\" == -*=* ]]; then")?;
+    writeln!(out, "        flag=\"${{cur%%=*}}\"")?;
+    writeln!(out, "        val=\"${{cur#*=}}\"")?;
+    writeln!(out, "        prefix=\"${{flag}}=\"")?;
+    writeln!(out, "        has_eq=1")?;
+    writeln!(
+        out,
+        "    elif [[ \"${{cur}}\" == \"=\" && ${{COMP_CWORD}} -gt 0 && \"${{prev}}\" == -* ]]; then"
+    )?;
+    writeln!(
+        out,
+        "        if [[ -z \"${{COMP_LINE:-}}\" || \"${{line_before}}\" == *\"${{prev}}=\" ]]; then"
+    )?;
+    writeln!(out, "            flag=\"${{prev}}\"")?;
+    writeln!(out, "            val=\"\"")?;
+    writeln!(out, "            has_eq=1")?;
+    writeln!(out, "        fi")?;
+    writeln!(
+        out,
+        "    elif [[ \"${{prev}}\" == \"=\" && ${{COMP_CWORD}} -gt 1 && \"${{COMP_WORDS[COMP_CWORD-2]}}\" == -* ]]; then"
+    )?;
+    writeln!(
+        out,
+        "        if [[ -z \"${{COMP_LINE:-}}\" || \"${{line_before}}\" == *\"${{COMP_WORDS[COMP_CWORD-2]}}=${{cur}}\" ]]; then"
+    )?;
+    writeln!(out, "            flag=\"${{COMP_WORDS[COMP_CWORD-2]}}\"")?;
+    writeln!(out, "            val=\"${{cur}}\"")?;
+    writeln!(out, "            has_eq=1")?;
+    writeln!(out, "        fi")?;
+    writeln!(out, "    fi")?;
     writeln!(out, "    opts=\"{all_flags}\"")?;
     writeln!(out)?;
-    writeln!(out, "    case \"${{prev}}\" in")?;
+    writeln!(out, "    if [[ ${{has_eq}} -eq 1 ]]; then")?;
+    writeln!(out, "        case \"${{flag}}\" in")?;
+    writeln!(out, "            --hotspot)")?;
+    writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -P \"${{prefix}}\" -f -- \"${{val}}\") )"
+    )?;
+    writeln!(out, "                return 0")?;
+    writeln!(out, "                ;;")?;
+    writeln!(out, "            --orientation-bias)")?;
+    writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"0.10:0.80:0.01 learn annotate off\" -- \"${{val}}\") )"
+    )?;
+    writeln!(out, "                return 0")?;
+    writeln!(out, "                ;;")?;
+    writeln!(out, "            --noise-model)")?;
+    writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"0.005 annotate off\" -- \"${{val}}\") )"
+    )?;
+    writeln!(out, "                return 0")?;
+    writeln!(out, "                ;;")?;
+    writeln!(out, "        esac")?;
+    writeln!(out, "    fi")?;
+    writeln!(out)?;
+    writeln!(out, "    case \"${{flag}}\" in")?;
     writeln!(out, "        --completions)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"${{cur}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"bash zsh fish\" -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
     writeln!(
         out,
-        "        -G|--reference|-b|--bam|--output|--stats-json|--hotspot)"
+        "        -G|--reference|-b|--bam|--output|--stats-json)"
     )?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -f -- \"${{cur}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -f -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
     writeln!(out, "        --compat)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off\" -- \"${{cur}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off\" -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
     writeln!(out, "        --preset)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"wgs wes amplicon ctdna hifi ont\" -- \"${{cur}}\") )"
-    )?;
-    writeln!(out, "            return 0")?;
-    writeln!(out, "            ;;")?;
-    writeln!(out, "        --orientation-bias)")?;
-    writeln!(
-        out,
-        "            COMPREPLY=( $(compgen -W \"0.10:0.80:0.01 learn annotate off\" -- \"${{cur}}\") )"
-    )?;
-    writeln!(out, "            return 0")?;
-    writeln!(out, "            ;;")?;
-    writeln!(out, "        --noise-model)")?;
-    writeln!(
-        out,
-        "            COMPREPLY=( $(compgen -W \"0.005 annotate off\" -- \"${{cur}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"wgs wes amplicon ctdna hifi ont\" -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
     writeln!(out, "        --VS|-VS)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"SILENT LENIENT\" -- \"${{cur}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"SILENT LENIENT\" -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
@@ -242,7 +298,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     )?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"OUT ERR\" -- \"${{cur}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"OUT ERR\" -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
@@ -252,6 +308,10 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
         writeln!(out, "            ;;")?;
     }
     writeln!(out, "    esac")?;
+    writeln!(out)?;
+    writeln!(out, "    if [[ ${{has_eq}} -eq 1 ]]; then")?;
+    writeln!(out, "        return 0")?;
+    writeln!(out, "    fi")?;
     writeln!(out)?;
     writeln!(out, "    if [[ \"${{cur}}\" == -* ]]; then")?;
     writeln!(

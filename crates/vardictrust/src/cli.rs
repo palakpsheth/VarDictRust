@@ -6397,13 +6397,263 @@ mod tests {
         let mut bash_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Bash, &mut bash_buf).unwrap();
         let bash_txt = String::from_utf8(bash_buf).unwrap();
-        assert!(bash_txt.contains("-G|--reference|-b|--bam|--output|--stats-json|--hotspot)"));
+        assert!(bash_txt.contains("-G|--reference|-b|--bam|--output|--stats-json)"));
+        assert!(!bash_txt.contains("--stats-json|--hotspot)"));
+        assert!(bash_txt.contains("--hotspot)"));
         assert!(bash_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off"));
         assert!(
             bash_txt.contains("--orientation-bias)")
                 && bash_txt.contains("\"0.10:0.80:0.01 learn annotate off\"")
         );
         assert!(bash_txt.contains("--noise-model)") && bash_txt.contains("\"0.005 annotate off\""));
+
+        // Behavioral Bash regression: require_equals flags (--orientation-bias, --noise-model,
+        // --hotspot) must complete values on both split and unsplit `=` forms without hijacking
+        // space-separated option/BED completion after bare flags.
+        let bash_dir = tempfile::TempDir::new().expect("create bash completion tempdir");
+        let script_path = bash_dir.path().join("vardictrust.bash");
+        std::fs::write(&script_path, &bash_txt).expect("write vardictrust.bash");
+        std::fs::write(bash_dir.path().join("targets.bed"), "chr1\t0\t10\n")
+            .expect("write targets.bed");
+        std::fs::write(bash_dir.path().join("panel_hotspots.vcf.gz"), "")
+            .expect("write panel_hotspots.vcf.gz");
+
+        let syntax_check = std::process::Command::new("bash")
+            .args(["--norc", "--noprofile", "-n"])
+            .arg(&script_path)
+            .output()
+            .expect("run bash -n");
+        assert!(
+            syntax_check.status.success(),
+            "bash -n rejected completion script: {}",
+            String::from_utf8_lossy(&syntax_check.stderr)
+        );
+
+        let run_bash_comp = |words: &[&str],
+                             cword: usize,
+                             comp_line: Option<&str>|
+         -> Vec<String> {
+            let mut cmd = std::process::Command::new("bash");
+            cmd.current_dir(bash_dir.path())
+                .args([
+                    "--norc",
+                    "--noprofile",
+                    "-u",
+                    "-c",
+                    concat!(
+                        "source \"$1\"; shift; ",
+                        "COMP_CWORD=\"$1\"; shift; ",
+                        "if [[ \"$1\" == \"1\" ]]; then COMP_LINE=\"$2\"; COMP_POINT=\"${#COMP_LINE}\"; else unset COMP_LINE COMP_POINT; fi; ",
+                        "shift 2; ",
+                        "COMP_WORDS=(\"$@\"); ",
+                        "_vardictrust; ",
+                        "if [[ ${#COMPREPLY[@]} -gt 0 ]]; then printf '%s\\n' \"${COMPREPLY[@]}\"; fi"
+                    ),
+                    "_",
+                ])
+                .arg(&script_path)
+                .arg(cword.to_string())
+                .arg(if comp_line.is_some() { "1" } else { "0" })
+                .arg(comp_line.unwrap_or(""))
+                .args(words);
+            let out = cmd.output().expect("invoke _vardictrust under bash");
+            assert!(
+                out.status.success(),
+                "bash completion failed for {words:?} (cword={cword}, line={comp_line:?}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut items: Vec<String> = String::from_utf8(out.stdout)
+                .expect("utf8 COMPREPLY")
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect();
+            items.sort();
+            items
+        };
+
+        // Bare flags + space preserve BED file and option flag completion
+        for bare_flag in ["--orientation-bias", "--noise-model", "--hotspot"] {
+            let files = run_bash_comp(
+                &["vardictrust", bare_flag, ""],
+                2,
+                Some(&format!("vardictrust {bare_flag} ")),
+            );
+            assert_eq!(
+                files,
+                vec!["panel_hotspots.vcf.gz", "targets.bed", "vardictrust.bash"],
+                "bare {bare_flag} + space must preserve BED/file completion"
+            );
+            let bed_only = run_bash_comp(
+                &["vardictrust", bare_flag, "tar"],
+                2,
+                Some(&format!("vardictrust {bare_flag} tar")),
+            );
+            assert_eq!(
+                bed_only,
+                vec!["targets.bed"],
+                "bare {bare_flag} tar must complete BED file"
+            );
+            let flags = run_bash_comp(
+                &["vardictrust", bare_flag, "--hot"],
+                2,
+                Some(&format!("vardictrust {bare_flag} --hot")),
+            );
+            assert_eq!(
+                flags,
+                vec!["--hotspot"],
+                "bare {bare_flag} --hot must complete CLI flags"
+            );
+        }
+
+        // Split COMP_WORDBREAKS (`=` as separate token): cur="=" and prev="=" forms
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--orientation-bias", "="],
+                2,
+                Some("vardictrust --orientation-bias="),
+            ),
+            vec!["0.10:0.80:0.01", "annotate", "learn", "off"]
+        );
+        assert_eq!(
+            run_bash_comp(&["vardictrust", "--orientation-bias", "=", ""], 3, None),
+            vec!["0.10:0.80:0.01", "annotate", "learn", "off"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--orientation-bias", "=", "l"],
+                3,
+                Some("vardictrust --orientation-bias=l"),
+            ),
+            vec!["learn"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--noise-model", "="],
+                2,
+                Some("vardictrust --noise-model="),
+            ),
+            vec!["0.005", "annotate", "off"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--noise-model", "=", "a"],
+                3,
+                Some("vardictrust --noise-model=a"),
+            ),
+            vec!["annotate"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--hotspot", "="],
+                2,
+                Some("vardictrust --hotspot="),
+            ),
+            vec!["panel_hotspots.vcf.gz", "targets.bed", "vardictrust.bash"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--hotspot", "=", "panel"],
+                3,
+                Some("vardictrust --hotspot=panel"),
+            ),
+            vec!["panel_hotspots.vcf.gz"]
+        );
+        // Whitespace before or after `=` must not trigger equals-attached value completion
+        assert!(
+            run_bash_comp(
+                &["vardictrust", "--orientation-bias", "="],
+                2,
+                Some("vardictrust --orientation-bias ="),
+            )
+            .is_empty(),
+            "space before `=` must not suggest --orientation-bias values"
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--orientation-bias", "=", ""],
+                3,
+                Some("vardictrust --orientation-bias= "),
+            ),
+            vec!["panel_hotspots.vcf.gz", "targets.bed", "vardictrust.bash"],
+            "space after `=` must fall back to file completion"
+        );
+
+        // Unsplit COMP_WORDBREAKS (cur="--flag=*") keeps `--flag=` prefix on COMPREPLY entries
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--orientation-bias="],
+                1,
+                Some("vardictrust --orientation-bias="),
+            ),
+            vec![
+                "--orientation-bias=0.10:0.80:0.01",
+                "--orientation-bias=annotate",
+                "--orientation-bias=learn",
+                "--orientation-bias=off",
+            ]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--orientation-bias=l"],
+                1,
+                Some("vardictrust --orientation-bias=l"),
+            ),
+            vec!["--orientation-bias=learn"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--noise-model=o"],
+                1,
+                Some("vardictrust --noise-model=o"),
+            ),
+            vec!["--noise-model=off"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--hotspot=panel"],
+                1,
+                Some("vardictrust --hotspot=panel"),
+            ),
+            vec!["--hotspot=panel_hotspots.vcf.gz"]
+        );
+        // Standard flags work across space-separated, split `=`, and unsplit `=` forms
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--compat", "v1"],
+                2,
+                Some("vardictrust --compat v1"),
+            ),
+            vec!["v1.1", "v1.2"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--compat", "=", "v1"],
+                3,
+                Some("vardictrust --compat=v1"),
+            ),
+            vec!["v1.1", "v1.2"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--compat=v1"],
+                1,
+                Some("vardictrust --compat=v1"),
+            ),
+            vec!["--compat=v1.1", "--compat=v1.2"]
+        );
+        // Unknown / scalar `=` flags must not leak filenames
+        assert!(run_bash_comp(
+            &["vardictrust", "--threads", "=", ""],
+            3,
+            Some("vardictrust --threads="),
+        )
+        .is_empty());
+        assert!(run_bash_comp(
+            &["vardictrust", "--orientation-bias", "=", "bogus"],
+            3,
+            Some("vardictrust --orientation-bias=bogus"),
+        )
+        .is_empty());
 
         let mut zsh_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Zsh, &mut zsh_buf).unwrap();
