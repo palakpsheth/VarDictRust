@@ -72,6 +72,7 @@ fn make_records() -> Vec<SamRecord> {
             consensus_depth: None,
             duplex_both_strands: false,
             consensus_mol_id: None,
+            consensus_bases: Default::default(),
             hp: None,
             ps: None,
             mm: None,

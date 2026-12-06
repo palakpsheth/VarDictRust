@@ -316,6 +316,20 @@ def _load_repo_release_and_engine_macros(repo_root: Path) -> dict[str, str]:
     out["default_max_mm"] = mm_m.group(1)
     out["default_indel_size_bp"] = indel_m.group(1)
 
+    hotspot_rs = (
+        repo_root / "crates" / "vardictrust-core" / "src" / "hotspot.rs"
+    ).read_text(encoding="utf-8")
+    hs_af_m = re.search(
+        r"\bpub\s+const\s+DEFAULT_HOTSPOT_MIN_AF\s*:\s*f64\s*=\s*([0-9.]+);",
+        hotspot_rs,
+    )
+    if not hs_af_m:
+        raise ValueError(
+            "Could not extract DEFAULT_HOTSPOT_MIN_AF from crates/vardictrust-core/src/hotspot.rs"
+        )
+    out["hotspot_min_af"] = hs_af_m.group(1)
+    out["bick_wgs_cohort_n"] = f"{97691:,}"
+
     def_freq_s = def_freq_m.group(1)
     def_mr_s = def_mr_m.group(1)
     def_bq_s = def_bq_m.group(1)

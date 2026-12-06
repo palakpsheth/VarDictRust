@@ -3,7 +3,7 @@
 # harness/get_v120_public_slices.sh
 # Idempotent, SHA-256-pinned ingestion, inline UMI extraction, alignment, and
 # bounded range-streaming of all 5 real public v1.2.0 sequencing cohorts
-# (Modalities 13-17: Duplex/Simplex UMI, FDA SEQC2 24h FFPE WES, NIST GIAB
+# (Modalities 13-17: Duplex/Simplex UMI, FDA SEQC2 2h/6h/24h FFPE WES, NIST GIAB
 # HG002 PacBio HiFi Revio, NIST GIAB HG008/HG002 Oxford Nanopore R10.4.1 &
 # ONT-UL, and NIST GIAB HG002 GM24385/GM26105 STAR Spliced mRNA-Seq) into
 # scratch/g4/v120/ (zero binary fixtures staged in git).
@@ -28,9 +28,11 @@
 #      fgumi extract -> bwa mem + zipper -> sort -> group --strategy adjacency
 #      -> simplex --min-reads 1 -> bwa mem + zipper -> filter --min-reads 1
 #      --reverse-per-base-tags.
-# 2. Modality 14 — Official FDA SEQC2 24h Formalin-Fixed (FFPE) WES (v120/ffpe/):
-#    - FFX_IL_T_24h_1.bwa.dedup.bam & FFX_IL_N_24h_2.bwa.dedup.bam streamed
-#      across SEQC2 slices.bed with pinned .bwa.dedup.bai SHA-256 digests, plus
+# 2. Modality 14 — Official FDA SEQC2 2h/6h/24h Formalin-Fixed (FFPE) WES (v120/ffpe/):
+#    - Xiao et al., Nat. Biotechnol. 2021 (DOI: 10.1038/s41587-021-00994-5):
+#      FFX_IL_T_2h_1|FFX_IL_N_2h_2, FFX_IL_T_6h_1|FFX_IL_N_6h_2, and
+#      FFX_IL_T_24h_1|FFX_IL_N_24h_2 (.bwa.dedup.bam) streamed across SEQC2
+#      slices.bed with pinned .bwa.dedup.bai SHA-256 digests, plus
 #      PRJNA730887 SRR15202213 24h FFPE Illumina oncopanel SampleB slice.
 # 3. Modality 15 — Multi-Individual NIST GIAB PacBio HiFi Revio (v120/hifi/, N=4 individuals):
 #    - HG002 PacBio HiFi Revio 48x (chr20:10000000-11500000 against v4.2.1 truth)
@@ -135,7 +137,7 @@ GRCH38_REF="$G4_DIR/ref/d1vd1/GRCh38.d1.vd1.fa"
 GRCH38_DICT="${GRCH38_REF%.fa}.dict"
 GIAB_REF="$G4_DIR/ref/giabv3/GRCh38_GIABv3.fa"
 
-V120_SCHEMA_VERSION="v1.2.0-5modalities-fgumi-rnaseq-longread-r2"
+V120_SCHEMA_VERSION="v1.2.0-5modalities-fgumi-rnaseq-longread-ffpe-r3"
 DONE_STAMP="$OUT_DIR/.done"
 MANIFEST_FILE="$OUT_DIR/.v120_manifest.sha256"
 T0_MS="$(now_ms)"
@@ -202,6 +204,14 @@ required_nonempty = [
     "umi/SampleAC5_QGN1.umi.bam",
     "umi/SampleAC5_QGN1.umi.bam.bai",
     "umi/qiaseq_spe_grch38.amp8.bed",
+    "ffpe/FFX_IL_T_2h_1.slice.bam",
+    "ffpe/FFX_IL_T_2h_1.slice.bam.bai",
+    "ffpe/FFX_IL_N_2h_2.slice.bam",
+    "ffpe/FFX_IL_N_2h_2.slice.bam.bai",
+    "ffpe/FFX_IL_T_6h_1.slice.bam",
+    "ffpe/FFX_IL_T_6h_1.slice.bam.bai",
+    "ffpe/FFX_IL_N_6h_2.slice.bam",
+    "ffpe/FFX_IL_N_6h_2.slice.bam.bai",
     "ffpe/FFX_IL_T_24h_1.slice.bam",
     "ffpe/FFX_IL_T_24h_1.slice.bam.bai",
     "ffpe/FFX_IL_N_24h_2.slice.bam",
@@ -861,9 +871,10 @@ print(f"    QIAseq SPE fgumi 0.9.0 Simplex UMI verified: {cd_mi_reads} on-target
 PY
 
 # -----------------------------------------------------------------------------
-# Modality 14: Official FDA SEQC2 24h Formalin-Fixed (FFPE) WES (v120/ffpe/)
+# Modality 14: Official FDA SEQC2 2h/6h/24h Formalin-Fixed (FFPE) WES (v120/ffpe/)
+# Citation: Xiao et al., Nat. Biotechnol. 2021 (doi:10.1038/s41587-021-00994-5)
 # -----------------------------------------------------------------------------
-echo "[2/6] Staging Modality 14 — FDA SEQC2 24h FFPE WES (FFX_IL_T_24h_1 & FFX_IL_N_24h_2) + PRJNA730887..."
+echo "[2/6] Staging Modality 14 — FDA SEQC2 2h/6h/24h FFPE WES (FFX_IL_T/N_{2h,6h,24h}) + PRJNA730887..."
 
 if [ -s "$G4_DIR/seqc2/slices.bed" ]; then
     cp -f "$G4_DIR/seqc2/slices.bed" "$FFPE_DIR/slices.bed"
@@ -880,8 +891,44 @@ EOF
 fi
 
 FFX_BASE="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/seqc/Somatic_Mutation_WG/data/FFX"
+FFX_T_2H_BAI_SHA="16a872b8214407a75d00a6a1238e53721c588802f7dcacf3a2e394ff53c4f601"
+FFX_N_2H_BAI_SHA="717f2b68b16b9882257b6b1dd0dc5baa51a05f87ee7ed0d471e0f8ec7a0bd8fc"
+FFX_T_6H_BAI_SHA="3eed373837533fa5bcdf73de0d78cfb69107f1c5c05d65c724f513a2812299af"
+FFX_N_6H_BAI_SHA="b551bcb0cd727d4092512544351cef717c0fd14070966cee251ed0299e16cca3"
 FFX_T_BAI_SHA="530c232d5fc7936ad25e33c8bcc91ee6f81b5c569c16e0f413f90d30ea032182"
 FFX_N_BAI_SHA="ff30ebcd9943ddf4dffaeb9a9c0a2e93121e69f02f2c3f49b1f3ad7cf5ecc7e9"
+
+stream_verified_bam_slice --bed "$FFPE_DIR/slices.bed" --threads 4 \
+    "SEQC2_FFX_IL_T_2h_1" \
+    "$FFX_BASE/FFX_IL_T_2h_1.bwa.dedup.bam" \
+    "$FFX_BASE/FFX_IL_T_2h_1.bwa.dedup.bai" \
+    "$FFX_T_2H_BAI_SHA" \
+    "$BAI_CACHE_DIR/FFX_IL_T_2h_1.bwa.dedup.bai" \
+    "" "$FFPE_DIR/FFX_IL_T_2h_1.slice.bam"
+
+stream_verified_bam_slice --bed "$FFPE_DIR/slices.bed" --threads 4 \
+    "SEQC2_FFX_IL_N_2h_2" \
+    "$FFX_BASE/FFX_IL_N_2h_2.bwa.dedup.bam" \
+    "$FFX_BASE/FFX_IL_N_2h_2.bwa.dedup.bai" \
+    "$FFX_N_2H_BAI_SHA" \
+    "$BAI_CACHE_DIR/FFX_IL_N_2h_2.bwa.dedup.bai" \
+    "" "$FFPE_DIR/FFX_IL_N_2h_2.slice.bam"
+
+stream_verified_bam_slice --bed "$FFPE_DIR/slices.bed" --threads 4 \
+    "SEQC2_FFX_IL_T_6h_1" \
+    "$FFX_BASE/FFX_IL_T_6h_1.bwa.dedup.bam" \
+    "$FFX_BASE/FFX_IL_T_6h_1.bwa.dedup.bai" \
+    "$FFX_T_6H_BAI_SHA" \
+    "$BAI_CACHE_DIR/FFX_IL_T_6h_1.bwa.dedup.bai" \
+    "" "$FFPE_DIR/FFX_IL_T_6h_1.slice.bam"
+
+stream_verified_bam_slice --bed "$FFPE_DIR/slices.bed" --threads 4 \
+    "SEQC2_FFX_IL_N_6h_2" \
+    "$FFX_BASE/FFX_IL_N_6h_2.bwa.dedup.bam" \
+    "$FFX_BASE/FFX_IL_N_6h_2.bwa.dedup.bai" \
+    "$FFX_N_6H_BAI_SHA" \
+    "$BAI_CACHE_DIR/FFX_IL_N_6h_2.bwa.dedup.bai" \
+    "" "$FFPE_DIR/FFX_IL_N_6h_2.slice.bam"
 
 stream_verified_bam_slice --bed "$FFPE_DIR/slices.bed" --threads 4 \
     "SEQC2_FFX_IL_T_24h_1" \
@@ -975,11 +1022,15 @@ if [ ! -s "$SEQC2_HC_BED" ]; then
         "dedaa36a956d6121fb8fccd9ae1891a4fefd608ff31ab277cb55d7c96bb4a6c4" \
         "$SEQC2_HC_BED"
 fi
-python3 - "$FFPE_DIR/slices.bed" "$SEQC2_HC_BED" "$FFPE_DIR/eval.bed" "$FFPE_DIR/FFX_IL_T_24h_1.slice.bam" "$GRCH38_REF" <<'PY'
+python3 - "$FFPE_DIR/slices.bed" "$SEQC2_HC_BED" "$FFPE_DIR/eval.bed" "$FFPE_DIR/FFX_IL_T_24h_1.slice.bam" "$GRCH38_REF" \
+    "$FFPE_DIR/FFX_IL_T_2h_1.slice.bam" "$FFPE_DIR/FFX_IL_N_2h_2.slice.bam" \
+    "$FFPE_DIR/FFX_IL_T_6h_1.slice.bam" "$FFPE_DIR/FFX_IL_N_6h_2.slice.bam" \
+    "$FFPE_DIR/FFX_IL_N_24h_2.slice.bam" <<'PY'
 import math, os, re, subprocess, sys
 from collections import defaultdict
 
 slices_bed, hc_bed, eval_bed, ffx_t_bam, ref_fa = sys.argv[1:6]
+extra_ffx_bams = sys.argv[6:]
 
 def read_bed(path):
     by_chr = defaultdict(list)
@@ -1013,15 +1064,27 @@ else:
     with open(slices_bed, "r", encoding="utf-8") as src, open(eval_bed, "w", encoding="utf-8") as dst:
         dst.write(src.read())
 
-# Verify @SQ contig lengths and real C>T / G>A F1R2/F2R1 FFPE deamination loci in FFX_IL_T_24h_1
-hdr = subprocess.check_output(["samtools", "view", "-H", ffx_t_bam], text=True)
-sq_lens = {}
-for ln in hdr.splitlines():
-    if ln.startswith("@SQ\t"):
-        fields = dict(tok.split(":", 1) for tok in ln.split("\t")[1:] if ":" in tok)
-        sq_lens[fields.get("SN", "")] = fields.get("LN", "")
-if sq_lens.get("chr17") != "83257441" or sq_lens.get("chr1") != "248956422":
-    raise RuntimeError(f"FFX_IL_T_24h_1 @SQ mismatch against GRCh38.d1.vd1.fa: {sq_lens.get('chr1')}, {sq_lens.get('chr17')}")
+# Verify @SQ contig lengths and non-empty primary reads across all 2h/6h/24h FFX slices
+for bam_p in [ffx_t_bam, *extra_ffx_bams]:
+    hdr = subprocess.check_output(["samtools", "view", "-H", bam_p], text=True)
+    sq_lens = {}
+    for ln in hdr.splitlines():
+        if ln.startswith("@SQ\t"):
+            fields = dict(tok.split(":", 1) for tok in ln.split("\t")[1:] if ":" in tok)
+            sq_lens[fields.get("SN", "")] = fields.get("LN", "")
+    if sq_lens.get("chr17") != "83257441" or sq_lens.get("chr1") != "248956422":
+        raise RuntimeError(
+            f"{os.path.basename(bam_p)} @SQ mismatch against GRCh38.d1.vd1.fa: "
+            f"{sq_lens.get('chr1')}, {sq_lens.get('chr17')}"
+        )
+    n_primary = int(
+        subprocess.check_output(["samtools", "view", "-c", "-F", "2308", bam_p], text=True).strip()
+    )
+    if n_primary < 10000:
+        raise RuntimeError(
+            f"{os.path.basename(bam_p)}: expected >= 10000 primary mapped reads, got {n_primary}"
+        )
+    print(f"    SEQC2 FFPE @SQ verified: {os.path.basename(bam_p)} primary_mapped={n_primary}")
 
 # Scan all 7 slices.bed regions for genuine C>T / G>A FFPE orientation-biased loci (AF < 0.10, SOB >= 0.80, OBP < 0.01)
 cigar_re = re.compile(r"(\d+)([MIDNSHP=X])")
@@ -1854,6 +1917,10 @@ ${SRR13224675_R1_SHA}	raw/ena/SRR13224675_1.range_0_8388607.fastq.gz
 ${SRR13224675_R2_SHA}	raw/ena/SRR13224675_2.range_0_10485759.fastq.gz
 ${SRR15202213_R1_SHA}	raw/ena/SRR15202213_1.range_0_8388607.fastq.gz
 ${SRR15202213_R2_SHA}	raw/ena/SRR15202213_2.range_0_8388607.fastq.gz
+${FFX_T_2H_BAI_SHA}	.bai_cache/FFX_IL_T_2h_1.bwa.dedup.bai
+${FFX_N_2H_BAI_SHA}	.bai_cache/FFX_IL_N_2h_2.bwa.dedup.bai
+${FFX_T_6H_BAI_SHA}	.bai_cache/FFX_IL_T_6h_1.bwa.dedup.bai
+${FFX_N_6H_BAI_SHA}	.bai_cache/FFX_IL_N_6h_2.bwa.dedup.bai
 ${FFX_T_BAI_SHA}	.bai_cache/FFX_IL_T_24h_1.bwa.dedup.bai
 ${FFX_N_BAI_SHA}	.bai_cache/FFX_IL_N_24h_2.bwa.dedup.bai
 ${HIFI_BAI_SHA}	.bai_cache/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam.bai

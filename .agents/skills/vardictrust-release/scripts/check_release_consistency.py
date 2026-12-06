@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (934 total:
-680 core lib + 110 corpus_parity + 65 engine_behavior + 2 amplicon_stream_mem
-+ 3 cram_stack + 38 CLI bin + 36 CLI integration binary tests), engine
+Verifies that all version-bearing files, workspace test counts (957 total:
+695 core lib + 110 corpus_parity + 71 engine_behavior + 2 amplicon_stream_mem
++ 3 cram_stack + 39 CLI bin + 37 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
 """
@@ -21,14 +21,14 @@ import sys
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 934,
-    "core_lib": 680,
+    "total_workspace": 957,
+    "core_lib": 695,
     "corpus_parity": 110,
-    "engine_behavior": 65,
+    "engine_behavior": 71,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
-    "cli_bin": 38,
-    "cli_integration": 36,
+    "cli_bin": 39,
+    "cli_integration": 37,
     "harness_self_tests": 37,
 }
 
@@ -285,7 +285,7 @@ EXPECTED_CLI_HEADINGS = (
     "6. Structural Variants & Complex Indels",
     "7. Performance & Concurrency",
 )
-EXPECTED_CLI_FLAG_COUNT = 95
+EXPECTED_CLI_FLAG_COUNT = 96
 EXPECTED_COMPAT_SWITCH_COUNT = 49
 
 
@@ -304,8 +304,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "README.md",
-        r"`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|(?:87|89|90|91|92|93)-flag|6 functional groups",
-        "README.md stale 87/89/90/91/92/93 CLI flags or 6 functional groups",
+        r"`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|(?:87|89|90|91|92|93|95)-flag|6 functional groups",
+        "README.md stale 87/89/90/91/92/93/95 CLI flags or 6 functional groups",
         errors,
     )
 
@@ -415,8 +415,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "ROADMAP.md",
-        r"`(?:87|89|90|91|92|93)`-flag CLI surface|`(?:87|89|90|91|92|93)` total CLI flags|`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|(?:87|89|90|91|92|93)-flag|6 functional groups",
-        "ROADMAP.md stale 87/89/90/91/92/93-flag CLI surface or 6 functional groups",
+        r"`(?:87|89|90|91|92|93|95)`-flag CLI surface|`(?:87|89|90|91|92|93|95)` total CLI flags|`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|(?:87|89|90|91|92|93|95)-flag|6 functional groups",
+        "ROADMAP.md stale 87/89/90/91/92/93/95-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -459,8 +459,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/ecosystem-survey.md",
-        r"(?:87|89|90|91|92|93)-flag|`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|6 functional groups",
-        "docs/ecosystem-survey.md stale 87/89/90/91/92/93-flag or 6 functional groups",
+        r"(?:87|89|90|91|92|93|95)-flag|`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|6 functional groups",
+        "docs/ecosystem-survey.md stale 87/89/90/91/92/93/95-flag or 6 functional groups",
         errors,
     )
 
@@ -474,8 +474,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        r"(?:87|89|90|91|92|93)-flag CLI surface|`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|(?:87|89|90|91|92|93)-flag|6 functional groups",
-        "test-matrix-and-ci-audit.md stale 87/89/90/91/92/93-flag CLI surface or 6 functional groups",
+        r"(?:87|89|90|91|92|93|95)-flag CLI surface|`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|(?:87|89|90|91|92|93|95)-flag|6 functional groups",
+        "test-matrix-and-ci-audit.md stale 87/89/90/91/92/93/95-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -489,8 +489,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        r"(?:87|89|90|91|92|93)-flag|`(?:87|89|90|91|92|93)` CLI flags|(?:89|90|91|92|93) CLI flags|6 functional groups",
-        "wiki/Home.md stale 87/89/90/91/92/93-flag or 6 functional groups",
+        r"(?:87|89|90|91|92|93|95)-flag|`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|6 functional groups",
+        "wiki/Home.md stale 87/89/90/91/92/93/95-flag or 6 functional groups",
         errors,
     )
 
@@ -531,6 +531,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         "harness/README.md",
         "crates/vardictrust-core/src/lib.rs",
         "crates/vardictrust-core/src/config.rs",
+        "CITATION.cff",
     ):
         forbid_regex(
             repo_root,
@@ -539,6 +540,38 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             f"{extra_switch_doc} stale 41/42/48 CompatProfile switch count (expected {n_switches})",
             errors,
         )
+    citation_cff_text = read_text(repo_root, "CITATION.cff", errors)
+    if citation_cff_text:
+        abs_m = re.search(
+            r"^abstract:\s*>-\s*\n((?:[ \t]+[^\n]*\n)+)",
+            citation_cff_text,
+            re.MULTILINE,
+        )
+        if not abs_m or f"{n_switches} CompatProfile switches" not in abs_m.group(1):
+            errors.append(
+                f"CITATION.cff: failed check [abstract cites '{n_switches} CompatProfile switches']"
+            )
+        refs_m = re.search(
+            r"^references:\s*\n([\s\S]+)\Z",
+            citation_cff_text,
+            re.MULTILINE,
+        )
+        first_ref_m = (
+            re.match(
+                r"\A([ \t]*)-\s*type:\s*([^\n]*\n(?:(?!\1-\s*type:)[^\n]*\n?)*)",
+                refs_m.group(1),
+            )
+            if refs_m
+            else None
+        )
+        if not first_ref_m or not re.search(
+            r'^\s*article\b[\s\S]*?^\s*doi:\s*"10\.1093/nar/gkw227"\s*$',
+            first_ref_m.group(2),
+            re.MULTILINE,
+        ):
+            errors.append(
+                "CITATION.cff: failed check [first references: entry preserves Lai et al. 2016 doi 10.1093/nar/gkw227 primacy (AGENTS.md §15.10)]"
+            )
     require_regex(
         repo_root,
         "wiki/Home.md",

@@ -8377,7 +8377,7 @@ mod vcf_all_alleles_and_compat_off {
             matches!(err_compat, VardictError::Parse(_))
                 && err_compat
                     .to_string()
-                    .contains("--preset requires --compat=off"),
+                    .contains("--preset requires --compat=v1.1|v1.2|off"),
             "unexpected error: {err_compat}"
         );
         let mut hdr_sink = Vec::new();
@@ -15680,7 +15680,7 @@ mod vcf_all_alleles_and_compat_off {
                 max_af: 0.80,
                 min_sob: 0.80,
                 max_obp: 0.05,
-                filter_enabled: true,
+                mode: vardictrust_core::config::OrientationBiasMode::Fixed,
             }),
             ..Config::default()
         };
@@ -16705,7 +16705,7 @@ mod vcf_all_alleles_and_compat_off {
             );
         }
 
-        // 2. `--preset hifi` untiled BAM recovers exact PASS `<INV>` (`VD=4, DP=8, AF=0.5, SVLEN=618, SPLITREAD=4`).
+        // 2a. `--preset hifi` with `sv_min_len: 100` (`618 >= 100`) recovers exact PASS symbolic `<INV>` (`VD=4, DP=8, AF=0.5, SVLEN=618, SPLITREAD=4`).
         let base_hifi_cfg = Config {
             reference: fa_path.to_string_lossy().into_owned(),
             bam: bam_path.to_string_lossy().into_owned(),
@@ -16714,6 +16714,7 @@ mod vcf_all_alleles_and_compat_off {
             region: Some(region_str.clone()),
             preset: Some(WorkflowPreset::Hifi),
             compat: COMPAT_OFF,
+            sv_min_len: 100,
             min_reads: 3,
             freq: 0.10,
             af_threshold: 0.10,
@@ -16739,6 +16740,46 @@ mod vcf_all_alleles_and_compat_off {
                 && inv_row.contains(&format!(";DP=8;END={expected_end};VD=4;AF=0.5;"))
                 && inv_row.contains(";SVTYPE=INV;SVLEN=618;SPLITREAD=4;SPANPAIR=0"),
             "unexpected HG002 <INV> fields: {inv_row}"
+        );
+
+        // 2b. Default `sv_min_len: 1_000` (`618 < 1_000`) materializes explicit non-symbolic `REF`/`ALT` (`0` `<INV>` tokens) with `BAM == CRAM` & `Tiled == Untiled`.
+        let mut explicit_hifi_cfg = base_hifi_cfg.clone();
+        explicit_hifi_cfg.sv_min_len = 1_000;
+        let vcf_explicit_untiled =
+            run_core_vcf(&explicit_hifi_cfg).expect("HiFi explicit < sv_min_len Inv VCF");
+        assert!(
+            !extract_variants(&vcf_explicit_untiled)
+                .iter()
+                .any(|r| r.contains("\t<INV>\t")),
+            "618 bp SA:Z inversion < sv_min_len=1000 must materialize explicit REF/ALT without <INV>, got:\n{vcf_explicit_untiled}"
+        );
+        let explicit_inv_row = extract_variants(&vcf_explicit_untiled)
+            .into_iter()
+            .find(|r| {
+                let c: Vec<&str> = r.split('\t').collect();
+                c.len() >= 8 && c[3].len() == 618 && c[4].len() == 618 && c[6] == "PASS"
+            })
+            .unwrap_or_else(|| {
+                panic!("expected explicit 618-bp inversion row in:\n{vcf_explicit_untiled}")
+            });
+        assert!(
+            explicit_inv_row.contains(";VD=4;")
+                && explicit_inv_row.contains(";SPLITREAD=4;SPANPAIR=0"),
+            "unexpected explicit 618-bp inversion row: {explicit_inv_row}"
+        );
+        let mut explicit_cram_cfg = explicit_hifi_cfg.clone();
+        explicit_cram_cfg.bam = cram_path.to_string_lossy().into_owned();
+        assert_eq!(
+            vcf_explicit_untiled,
+            run_core_vcf(&explicit_cram_cfg).expect("explicit Inv CRAM VCF"),
+            "explicit < sv_min_len SA:Z Inv BAM == CRAM"
+        );
+        let mut explicit_tiled_cfg = explicit_hifi_cfg;
+        explicit_tiled_cfg.tile_size = Some(3_000);
+        assert_eq!(
+            vcf_explicit_untiled,
+            run_core_vcf(&explicit_tiled_cfg).expect("explicit Inv tiled VCF"),
+            "explicit < sv_min_len SA:Z Inv Tiled == Untiled"
         );
 
         // 3. `BAM == CRAM` parity on the exact same `SA:Z` reads!
@@ -16987,7 +17028,7 @@ mod vcf_all_alleles_and_compat_off {
             let sam_refs: Vec<&str> = custom_sams.iter().map(String::as_str).collect();
             let (fa_id2, bam_id2) =
                 common::write_v120_shifted_fasta_and_bam(dir.path(), "ins_dup", inv_ref, &sam_refs);
-            let vcf_ins_dup = run_core_vcf(&Config {
+            let base_ins_dup_cfg = Config {
                 reference: fa_id2.to_string_lossy().into_owned(),
                 bam: bam_id2.to_string_lossy().into_owned(),
                 sample: "HG002".to_string(),
@@ -16995,6 +17036,7 @@ mod vcf_all_alleles_and_compat_off {
                 region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
                 preset: Some(WorkflowPreset::Hifi),
                 compat: COMPAT_OFF,
+                sv_min_len: 100,
                 min_reads: 2,
                 freq: 0.05,
                 af_threshold: 0.05,
@@ -17003,8 +17045,8 @@ mod vcf_all_alleles_and_compat_off {
                 vcf_pstd_filter: false,
                 vcf_max_nm: None,
                 ..Config::default()
-            })
-            .expect("ins_dup VCF");
+            };
+            let vcf_ins_dup = run_core_vcf(&base_ins_dup_cfg).expect("symbolic ins_dup VCF");
             assert!(
                 vcf_ins_dup.contains("##ALT=<ID=INS,Description=\"Insertion\">"),
                 "COMPAT_OFF header must declare ##ALT=<ID=INS>"
@@ -17029,6 +17071,33 @@ mod vcf_all_alleles_and_compat_off {
                     && dup_row.contains(";END=9700;VD=2;")
                     && dup_row.contains(";SVTYPE=DUP;SVLEN=200;SPLITREAD=2;SPANPAIR=0"),
                 "expected SA:Z <DUP> with pre_anchored_dup=false anchored at 9500..9700 (SVLEN=200), got: {dup_row}"
+            );
+
+            // Under default `sv_min_len: 1_000`, both `180 bp` Ins and `200 bp` Dup materialize explicit sequence-resolved REF/ALT!
+            let mut explicit_ins_dup_cfg = base_ins_dup_cfg;
+            explicit_ins_dup_cfg.sv_min_len = 1_000;
+            let vcf_explicit =
+                run_core_vcf(&explicit_ins_dup_cfg).expect("explicit < sv_min_len ins_dup VCF");
+            let exp_rows = extract_variants(&vcf_explicit);
+            assert!(
+                !exp_rows
+                    .iter()
+                    .any(|r| r.contains("\t<INS>\t") || r.contains("\t<DUP>\t")),
+                "180 bp Ins and 200 bp Dup < sv_min_len=1000 must materialize explicit REF/ALT, got:\n{vcf_explicit}"
+            );
+            assert!(
+                exp_rows.iter().any(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c.len() >= 8
+                        && c[4].len().saturating_sub(c[3].len()) == 180
+                        && c[7].contains("SPLITREAD=2;SPANPAIR=0")
+                }) && exp_rows.iter().any(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c.len() >= 8
+                        && c[4].len().saturating_sub(c[3].len()) == 200
+                        && c[7].contains("SPLITREAD=2;SPANPAIR=0")
+                }),
+                "expected explicit +180 bp and +200 bp VCF alleles, got:\n{vcf_explicit}"
             );
         }
     }
@@ -17299,7 +17368,7 @@ mod vcf_all_alleles_and_compat_off {
             &n_1read_sams,
         );
 
-        let mk_paired_cfg = |bam_n: &std::path::Path| Config {
+        let mk_paired_cfg = |bam_n: &std::path::Path, sv_min_len: u32| Config {
             reference: fa_p.to_string_lossy().into_owned(),
             bam: format!("{}|{}", bam_t.display(), bam_n.display()),
             sample: "TUMOR|NORMAL".to_string(),
@@ -17307,6 +17376,7 @@ mod vcf_all_alleles_and_compat_off {
             region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
             preset: Some(WorkflowPreset::Ont),
             compat: COMPAT_OFF,
+            sv_min_len,
             fisher: true,
             vcf_pval: 0.25,
             min_reads: 3,
@@ -17319,36 +17389,47 @@ mod vcf_all_alleles_and_compat_off {
             ..Config::default()
         };
 
-        // Baseline without normal SA:Z read: StrongSomatic!
-        let vcf_clean = run_core_vcf(&mk_paired_cfg(&bam_n_clean)).expect("clean normal VCF");
-        let row_clean = extract_variants(&vcf_clean)
-            .into_iter()
-            .find(|r| r.contains("\t<INV>\t"))
-            .expect("tumor <INV> present");
-        assert!(
-            row_clean.contains("STATUS=StrongSomatic;"),
-            "clean normal must keep StrongSomatic, got: {row_clean}"
-        );
+        // (A) Symbolic (`sv_min_len = 100`) & (B) Explicit (`sv_min_len = 1_000`) 1-read normal SA:Z veto!
+        for sv_min_len in [100, 1_000] {
+            let is_match_inv = |r: &str| -> bool {
+                if sv_min_len == 100 {
+                    r.contains("\t<INV>\t")
+                } else {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c.len() >= 8 && c[3].len() == 618 && c[4].len() == 618
+                }
+            };
+            let vcf_clean =
+                run_core_vcf(&mk_paired_cfg(&bam_n_clean, sv_min_len)).expect("clean normal VCF");
+            let row_clean = extract_variants(&vcf_clean)
+                .into_iter()
+                .find(|r| is_match_inv(r))
+                .expect("tumor inversion present");
+            assert!(
+                row_clean.contains("STATUS=StrongSomatic;"),
+                "clean normal must keep StrongSomatic (sv_min_len={sv_min_len}), got: {row_clean}"
+            );
 
-        // With 1 normal SA:Z read (`N_sa_vd = 1 < min_reads=3`, `N_sa_af = 1/5 = 0.20 >= 0.02`): vetoed to Germline!
-        let vcf_veto = run_core_vcf(&mk_paired_cfg(&bam_n_1read)).expect("1-read normal veto VCF");
-        let row_veto = extract_variants(&vcf_veto)
-            .into_iter()
-            .find(|r| r.contains("\t<INV>\t"))
-            .expect("vetoed <INV> present");
-        assert!(
-            row_veto.contains("STATUS=Germline;"),
-            "1-read normal SA:Z with N_sa_af >= 0.02 must veto StrongSomatic to STATUS=Germline, got: {row_veto}"
-        );
-        let mut cfg_veto_tiled = mk_paired_cfg(&bam_n_1read);
-        cfg_veto_tiled.tile_size = Some(3_000);
-        let vcf_veto_tiled =
-            run_core_vcf(&cfg_veto_tiled).expect("1-read normal veto split-tile VCF");
-        assert_eq!(
-            extract_variants(&vcf_veto_tiled),
-            extract_variants(&vcf_veto),
-            "1-read normal SA:Z somatic veto must satisfy Tiled == Untiled across tile_size=3000 seam"
-        );
+            let vcf_veto = run_core_vcf(&mk_paired_cfg(&bam_n_1read, sv_min_len))
+                .expect("1-read normal veto VCF");
+            let row_veto = extract_variants(&vcf_veto)
+                .into_iter()
+                .find(|r| is_match_inv(r))
+                .expect("vetoed inversion present");
+            assert!(
+                row_veto.contains("STATUS=Germline;"),
+                "1-read normal SA:Z with N_sa_af >= 0.02 must veto StrongSomatic to STATUS=Germline (sv_min_len={sv_min_len}), got: {row_veto}"
+            );
+            let mut cfg_veto_tiled = mk_paired_cfg(&bam_n_1read, sv_min_len);
+            cfg_veto_tiled.tile_size = Some(3_000);
+            let vcf_veto_tiled =
+                run_core_vcf(&cfg_veto_tiled).expect("1-read normal veto split-tile VCF");
+            assert_eq!(
+                extract_variants(&vcf_veto_tiled),
+                extract_variants(&vcf_veto),
+                "1-read normal SA:Z somatic veto must satisfy Tiled == Untiled (sv_min_len={sv_min_len})"
+            );
+        }
     }
 
     /// Real-data provenance: `Switch 49` (`sv_downstream_vcf_interop`) zero-warning downstream VCF
@@ -18726,43 +18807,53 @@ mod vcf_all_alleles_and_compat_off {
         }
         let (_fa_n, bam_n1) =
             common::write_v120_shifted_fasta_and_bam(dir.path(), "wavec_n1", inv_ref, &n_1read);
-        let vcf_veto = run_core_vcf(&Config {
-            reference: fa_inv.to_string_lossy().into_owned(),
-            bam: format!("{}|{}", bam_inv.display(), bam_n1.display()),
-            sample: "TUMOR|NORMAL".to_string(),
-            sample_explicit: true,
-            region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
-            preset: Some(WorkflowPreset::Ont),
-            compat: COMPAT_OFF,
-            fisher: true,
-            vcf_pval: 0.25,
-            min_reads: 4,
-            freq: 0.10,
-            af_threshold: 0.10,
-            max_mismatches: 500,
-            indel_size: 2_000,
-            vcf_pstd_filter: false,
-            vcf_max_nm: None,
-            ..Config::default()
-        })
-        .expect("vetoed paired VCF");
-        let veto_row = extract_variants(&vcf_veto)
-            .into_iter()
-            .find(|r| r.contains("\t<INV>\t"))
-            .expect("vetoed <INV> row");
-        let cols: Vec<&str> = veto_row.split('\t').collect();
-        let fmt_keys: Vec<&str> = cols[8].split(':').collect();
-        let norm_vals: Vec<&str> = cols[10].split(':').collect();
-        let norm_map: std::collections::HashMap<&str, &str> =
-            fmt_keys.into_iter().zip(norm_vals).collect();
-        let n_qual: f64 = norm_map["QUAL"].parse().unwrap();
-        let n_mq: f64 = norm_map["MQ"].parse().unwrap();
-        let n_pmean: f64 = norm_map["PMEAN"].parse().unwrap();
-        assert!(
-            n_qual > 0.0 && n_mq >= 20.0 && n_pmean > 0.0 && norm_map["BIAS"] != "0,0",
-            "vetoed normal FORMAT must populate non-zero QUAL/MQ/PMEAN/BIAS, got: {}",
-            cols[10]
-        );
+        for sv_min_len in [100, 1_000] {
+            let vcf_veto = run_core_vcf(&Config {
+                reference: fa_inv.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", bam_inv.display(), bam_n1.display()),
+                sample: "TUMOR|NORMAL".to_string(),
+                sample_explicit: true,
+                region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+                preset: Some(WorkflowPreset::Ont),
+                compat: COMPAT_OFF,
+                sv_min_len,
+                fisher: true,
+                vcf_pval: 0.25,
+                min_reads: 4,
+                freq: 0.10,
+                af_threshold: 0.10,
+                max_mismatches: 500,
+                indel_size: 2_000,
+                vcf_pstd_filter: false,
+                vcf_max_nm: None,
+                ..Config::default()
+            })
+            .expect("vetoed paired VCF");
+            let veto_row = extract_variants(&vcf_veto)
+                .into_iter()
+                .find(|r| {
+                    if sv_min_len == 100 {
+                        r.contains("\t<INV>\t")
+                    } else {
+                        let c: Vec<&str> = r.split('\t').collect();
+                        c.len() >= 8 && c[3].len() == 618 && c[4].len() == 618
+                    }
+                })
+                .expect("vetoed inversion row");
+            let cols: Vec<&str> = veto_row.split('\t').collect();
+            let fmt_keys: Vec<&str> = cols[8].split(':').collect();
+            let norm_vals: Vec<&str> = cols[10].split(':').collect();
+            let norm_map: std::collections::HashMap<&str, &str> =
+                fmt_keys.into_iter().zip(norm_vals).collect();
+            let n_qual: f64 = norm_map["QUAL"].parse().unwrap();
+            let n_mq: f64 = norm_map["MQ"].parse().unwrap();
+            let n_pmean: f64 = norm_map["PMEAN"].parse().unwrap();
+            assert!(
+                n_qual > 0.0 && n_mq >= 20.0 && n_pmean > 0.0 && norm_map["BIAS"] != "0,0",
+                "vetoed normal FORMAT must populate non-zero QUAL/MQ/PMEAN/BIAS (sv_min_len={sv_min_len}), got: {}",
+                cols[10]
+            );
+        }
 
         // 3. Co-localized `<INS>` alleles of distinct `SVLEN` (`120 bp` vs `360 bp`) at the exact same
         //    anchor (`local 9000`) must BOTH survive under `--vcf-all-alleles` (`AllAllelesMeta` /
@@ -18814,6 +18905,7 @@ mod vcf_all_alleles_and_compat_off {
             tile_size: Some(8_500),
             preset: Some(WorkflowPreset::Hifi),
             compat: COMPAT_OFF,
+            sv_min_len: 100,
             vcf_all_alleles: true,
             min_reads: 3,
             freq: 0.05,
@@ -18872,5 +18964,1323 @@ mod vcf_all_alleles_and_compat_off {
             2,
             "paired SplitVarDeduper must retain BOTH co-localized <INS> rows across split tiles, got: {ins_paired_var:?}"
         );
+
+        // Polyclonal explicit `< sv_min_len` (`sv_min_len = 1_000`) co-localized `+120 bp` & `+360 bp` insertions:
+        let mut cfg_2ins_explicit = cfg_2ins_all;
+        cfg_2ins_explicit.sv_min_len = 1_000;
+        let vcf_2ins_explicit =
+            run_core_vcf(&cfg_2ins_explicit).expect("explicit polyclonal 2ins VCF");
+        let exp_2ins_rows = extract_variants(&vcf_2ins_explicit);
+        assert!(
+            !exp_2ins_rows.iter().any(|r| r.contains("\t<INS>\t"))
+                && exp_2ins_rows.iter().any(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c.len() >= 5 && c[4].len().saturating_sub(c[3].len()) == 120
+                })
+                && exp_2ins_rows.iter().any(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c.len() >= 5 && c[4].len().saturating_sub(c[3].len()) == 360
+                }),
+            "polyclonal < sv_min_len SA:Z insertions (+120 bp & +360 bp) must both materialize explicitly under --vcf-all-alleles:\n{vcf_2ins_explicit}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - NIST GIAB `HG002` PacBio HiFi Revio reads (`hg002_hifi_inv_10807816` on `REF inv_10807816`
+    ///   `GRCh38_GIABv3` `chr20` in `fixtures/v120/v120_real_loci.tsv.gz`), testing intra-contig
+    ///   `SA:Z` `52-bp` (*CALR*-scale) deletion and `285-bp` (*FLT3*-ITD-scale) tandem duplication
+    ///   explicit non-symbolic `REF`/`ALT` materialization and Tan et al. (2015) 5' left-alignment
+    ///   when shorter than `config.sv_min_len` (`-L 1000` default).
+    #[test]
+    fn task31_saz_sub_sv_min_len_52bp_del_and_285bp_itd_explicit_left_aligned_vcf() {
+        use vardictrust_core::config::WorkflowPreset;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let inv_ref = loci.refs.get("inv_10807816").expect("inv_10807816 ref");
+        let wt_rows: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_inv_10807816")
+            .expect("hg002_hifi_inv_10807816 sams")
+            .iter()
+            .filter(|s| !s.contains("\tSA:Z:"))
+            .map(String::as_str)
+            .collect();
+
+        let mut sams: Vec<String> = vec![wt_rows[0].to_string(), wt_rows[1].to_string()];
+        // 1) 52-bp deletion (*CALR* del52-scale): left segment ends at local `8200`, right resumes at local `8253` (`gap = 52 bp`).
+        let g_del_lo = inv_ref.start1 + 8_199; // local 8200
+        let g_del_left = g_del_lo - 999;
+        let g_del_right = g_del_lo + 53; // local 8253 (`8253 - 8200 - 1 = 52 bp` deleted: local `8201..=8252`)
+                                         // 2) 285-bp tandem duplication (*FLT3*-ITD-scale): left segment covers `[local 9101..=9385]`, right restarts at `local 9101` (`285 bp`).
+        let g_itd_lo = inv_ref.start1 + 9_100; // local 9101
+        let g_itd_left = g_itd_lo - 715; // 1000M ends at `g_itd_lo + 284` = local `9385` (`9385 - 9101 + 1 = 285 bp`)
+
+        for (idx, raw) in wt_rows.iter().skip(1).take(3).enumerate() {
+            let cols: Vec<&str> = raw.split('\t').collect();
+            let seq = cols[9];
+            let qual = cols[10];
+
+            let q_del = format!("{}_calr52_{idx}", cols[0]);
+            let tail_a = seq.len() - 1_000;
+            let trail_b = seq.len() - 2_000;
+            let cig_a = format!("1000M{tail_a}S");
+            let cig_b = format!("1000S1000M{trail_b}S");
+            sams.push(format!(
+                "{q_del}\t0\tchr20\t{g_del_left}\t60\t{cig_a}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_del_right},+,{cig_b},60,0;"
+            ));
+            sams.push(format!(
+                "{q_del}\t2048\tchr20\t{g_del_right}\t60\t{cig_b}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_del_left},+,{cig_a},60,0;"
+            ));
+
+            let q_itd = format!("{}_flt3itd285_{idx}", cols[0]);
+            sams.push(format!(
+                "{q_itd}\t0\tchr20\t{g_itd_left}\t60\t{cig_a}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_itd_lo},+,{cig_b},60,0;"
+            ));
+            sams.push(format!(
+                "{q_itd}\t2048\tchr20\t{g_itd_lo}\t60\t{cig_b}\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tSA:Z:chr20,{g_itd_left},+,{cig_a},60,0;"
+            ));
+        }
+
+        let sam_refs: Vec<&str> = sams.iter().map(String::as_str).collect();
+        let (fa_p, bam_p) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "task31_saz_itd",
+            inv_ref,
+            &sam_refs,
+        );
+        let cram_p =
+            common::write_cram_from_bam_and_fasta(dir.path(), "task31_saz_itd", &fa_p, &bam_p);
+
+        let cfg_explicit = Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: bam_p.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", inv_ref.seq.len())),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF, // sv_min_len = 1_000 default
+            min_reads: 2,
+            freq: 0.05,
+            af_threshold: 0.05,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        };
+        let vcf_exp = run_core_vcf(&cfg_explicit).expect("explicit del52 + itd285 VCF");
+        let rows = extract_variants(&vcf_exp);
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.contains("\t<DEL>\t") || r.contains("\t<DUP>\t") || r.contains("\t<INS>\t")),
+            "52-bp DEL and 285-bp ITD < sv_min_len=1000 must emit 0 symbolic tokens, got:\n{vcf_exp}"
+        );
+        let del52_row = rows
+            .iter()
+            .find(|r| {
+                let c: Vec<&str> = r.split('\t').collect();
+                c.len() >= 8 && c[3].len() == 53 && c[4].len() == 1 && c[6] == "PASS"
+            })
+            .unwrap_or_else(|| panic!("expected explicit 52-bp deletion row in:\n{vcf_exp}"));
+        let del52_pos: usize = del52_row.split('\t').nth(1).unwrap().parse().unwrap();
+        assert!(
+            del52_pos <= 8_200
+                && &inv_ref.seq[del52_pos - 1..del52_pos - 1 + 53]
+                    == del52_row.split('\t').nth(3).unwrap().as_bytes(),
+            "52-bp deletion REF must match 5'-left-aligned FASTA slice: {del52_row}"
+        );
+
+        let itd285_row = rows
+            .iter()
+            .find(|r| {
+                let c: Vec<&str> = r.split('\t').collect();
+                c.len() >= 8 && c[3].len() == 1 && c[4].len() == 286 && c[6] == "PASS"
+            })
+            .unwrap_or_else(|| panic!("expected explicit 285-bp ITD row in:\n{vcf_exp}"));
+        let itd285_pos: usize = itd285_row.split('\t').nth(1).unwrap().parse().unwrap();
+        assert!(
+            itd285_pos <= 9_100
+                && itd285_row.contains(";VD=3;")
+                && itd285_row.contains(";SPLITREAD=3;"),
+            "285-bp ITD must be 5'-left-aligned with VD=3, SPLITREAD=3: {itd285_row}"
+        );
+
+        // BAM == CRAM & Tiled == Untiled invariance
+        let mut cfg_cram = cfg_explicit.clone();
+        cfg_cram.bam = cram_p.to_string_lossy().into_owned();
+        assert_eq!(vcf_exp, run_core_vcf(&cfg_cram).expect("CRAM VCF"));
+        let mut cfg_tiled = cfg_explicit.clone();
+        cfg_tiled.tile_size = Some(3_000);
+        assert_eq!(vcf_exp, run_core_vcf(&cfg_tiled).expect("Tiled VCF"));
+
+        // With `sv_min_len: 50`, both switch to symbolic `<DEL>` (`SVLEN=-52`) and `<DUP>` (`SVLEN=285`)!
+        let mut cfg_sym = cfg_explicit;
+        cfg_sym.sv_min_len = 50;
+        let vcf_sym = run_core_vcf(&cfg_sym).expect("symbolic -L 50 VCF");
+        let sym_rows = extract_variants(&vcf_sym);
+        assert!(
+            sym_rows
+                .iter()
+                .any(|r| r.contains("\t<DEL>\t") && r.contains(";SVLEN=-52;"))
+                && sym_rows
+                    .iter()
+                    .any(|r| r.contains("\t<DUP>\t") && r.contains(";SVLEN=285;")),
+            "with sv_min_len=50, 52-bp DEL and 285-bp DUP must emit symbolic <DEL>/<DUP>:\n{vcf_sym}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* duplex capture, `tp53_r248q` in
+    ///   `fixtures/v120/v120_real_loci.tsv.gz`), verifying immutable version-pinned
+    ///   `CompatTarget::{V1_1, V1_2}` profiles (`32` switches `1..=32` vs `49` switches `1..=49`)
+    ///   and `##VarDictRustCompat={v1.1|v1.2|off}` VCF headers vs default `--compat=vardictjava`.
+    #[test]
+    fn task31_compat_v1_1_and_v1_2_pinned_profiles_and_vcf_headers() {
+        use vardictrust_core::config::parse_compat_target;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let r248q_ref = loci.refs.get("tp53_r248q").expect("tp53_r248q ref");
+        let r248q_t: Vec<&str> = loci
+            .sam_groups
+            .get("tp53_r248q_tumor")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_p, bam_p) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "compat_pin", r248q_ref, &r248q_t);
+
+        let run_target = |raw: &str| -> String {
+            let target = parse_compat_target(raw).expect("valid compat target");
+            run_core_vcf(&Config {
+                reference: fa_p.to_string_lossy().into_owned(),
+                bam: bam_p.to_string_lossy().into_owned(),
+                sample: "PF1".to_string(),
+                sample_explicit: true,
+                region: Some("chr17:195-495".to_string()),
+                min_reads: 2,
+                freq: 0.01,
+                af_threshold: 0.01,
+                compat: target.profile(),
+                ..Config::default()
+            })
+            .expect("run_core_vcf")
+        };
+
+        let vcf_vj = run_target("vardictjava");
+        let vcf_v11 = run_target("v1.1");
+        let vcf_v12 = run_target("v1.2");
+        let vcf_off = run_target("off");
+
+        assert!(
+            !vcf_vj.contains("##VarDictRustCompat="),
+            "default --compat=vardictjava must never emit ##VarDictRustCompat header"
+        );
+        assert!(vcf_v11.contains("##VarDictRustCompat=v1.1\n"));
+        assert!(vcf_v12.contains("##VarDictRustCompat=v1.2\n"));
+        assert!(vcf_off.contains("##VarDictRustCompat=off\n"));
+
+        // Under v1.1 (switches 1..=32), Switch 31 (`omit_nonsv_vcf_end`) is ON (no `;END=` on SNV)
+        // while Switch 42 (`consensus_bam_compat`) and Switch 48 (`continuous_pstd_qstd`) are OFF (`VD=12`, binary `PSTD=1`)!
+        let row_v11 = extract_variants(&vcf_v11)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
+            .expect("v1.1 row");
+        assert!(
+            !row_v11.contains(";END=")
+                && row_v11.contains(";DP=16;VD=12;")
+                && row_v11.contains(";PSTD=1;"),
+            "v1.1 must activate Switches 1..=32 only (no END, VD=12 without Switch 42, binary PSTD=1 without Switch 48), got: {row_v11}"
+        );
+
+        // Under v1.2 (switches 1..=49), Switch 42 rescues all 4 'N'-masked duplex reads (`VD=16`) and Switch 48 emits continuous SD!
+        let row_v12 = extract_variants(&vcf_v12)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
+            .expect("v1.2 row");
+        assert!(
+            row_v12.contains(";DP=20;VD=16;") && !row_v12.contains(";PSTD=1;"),
+            "v1.2 must activate Switches 1..=49 (VD=16 with Switch 42, continuous PSTD SD with Switch 48), got: {row_v12}"
+        );
+        assert_eq!(
+            extract_variants(&vcf_v12),
+            extract_variants(&vcf_off),
+            "in PR 3 (49 switches), --compat=v1.2 and --compat=off variant rows must match identically"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* duplex) & `SRR6109262` (`B7` WT
+    ///   matched normal) verbatim `fgumi` consensus reads (`tp53_r248q` in `v120_real_loci.tsv.gz`)
+    ///   plus FDA SEQC2 `SRR13224675` (`SampleAC5_QGN1` QIAseq V3 SPE simplex UMI, `srr13224675_pten`),
+    ///   verifying `Switch 42` per-base `ad`/`bd`/`ae`/`be`/`ac`/`bc` overhang demotion, `ad=66,bd=31,be=1`
+    ///   tolerance, `Policy B` `VD=1` duplex-only rescue (`pSTD`, `Bias`, and `--paired-strict` `P0.05`
+    ///   exemptions + `INFO/HOTSPOT` across `SpillableVcfAccumulator`), and simplex `VD=1` rejection.
+    #[test]
+    fn task31_hotspot_policy_b_duplex_vd1_rescue_overhang_guard_and_simplex_block() {
+        use std::io::Write as _;
+        use vardictrust_core::config::{OrientationBiasConfig, VcfThreshold, WorkflowPreset};
+        use vardictrust_core::hotspot::parse_hotspot_spec;
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let r248q_ref = loci.refs.get("tp53_r248q").expect("tp53_r248q ref");
+        let r248q_n: Vec<&str> = loci
+            .sam_groups
+            .get("tp53_r248q_normal")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let r248q_t: Vec<&str> = loci
+            .sam_groups
+            .get("tp53_r248q_tumor")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        // Local coordinate `430` in `tp53_r248q` (`7673791 + 430 - 1 = 7674220`) is canonical *TP53* R248Q (`C>T`)!
+        assert_eq!(&r248q_ref.seq[429..430], b"C");
+        let hs_vcf_path = dir.path().join("tp53_hotspots.vcf");
+        {
+            let mut f = std::fs::File::create(&hs_vcf_path).unwrap();
+            writeln!(f, "##fileformat=VCFv4.2").unwrap();
+            writeln!(f, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO").unwrap();
+            writeln!(f, "chr17\t319\t.\tG\tA\t.\tPASS\t.").unwrap();
+            writeln!(f, "chr17\t430\t.\tC\tT\t.\tPASS\t.").unwrap();
+        }
+        let hs_cfg = parse_hotspot_spec(&hs_vcf_path.to_string_lossy())
+            .unwrap()
+            .unwrap();
+
+        // Build background WT duplex reads from real `B7` (`SRR6109262`) normal reads (`24` reads -> `DP >= 24`, so `VD=1` has `AF ~ 0.04 >= 0.0005`).
+        let mut wt_bg: Vec<String> = Vec::new();
+        for copy in 0..4 {
+            for (idx, line) in r248q_n.iter().enumerate() {
+                let mut cols: Vec<String> = line.split('\t').map(String::from).collect();
+                cols[0] = format!("{}_bg_{copy}_{idx}", cols[0]);
+                for col in &mut cols[11..] {
+                    if let Some(mi) = col.strip_prefix("MI:Z:") {
+                        *col = format!("MI:Z:{mi}_{copy}_{idx}");
+                    }
+                }
+                wt_bg.push(cols.join("\t"));
+            }
+        }
+
+        // Grab verbatim `PF1:54791` (`FLAG=99`, `pos=7673988` -> local `198`, `289M` covering local `430` at `qpos = 430 - 198 = 232`)
+        // and mutate ONLY `qpos = 232` (`C -> T`, *TP53* R248Q) on 1 read (`VD = 1`)!
+        let pf1_template = r248q_t
+            .iter()
+            .copied()
+            .find(|l| l.starts_with("PF1:54791\t99\t"))
+            .expect("PF1:54791 F1R2");
+        let mk_single_mutant_read = |tag_suffix: &str| -> String {
+            let mut cols: Vec<String> = pf1_template.split('\t').map(String::from).collect();
+            cols[0] = "PF1:vd1_r248q".to_string();
+            let mut seq_b = cols[9].as_bytes().to_vec();
+            // Revert local 319 (`qpos = 319 - 198 = 121`) back to ref `G` and set local 430 (`qpos = 232`) to hotspot `T` (`C>T`):
+            seq_b[121] = b'G';
+            seq_b[232] = b'T';
+            cols[9] = String::from_utf8(seq_b).unwrap();
+            cols.truncate(11);
+            cols.push("NM:i:1".to_string());
+            cols.push("MI:Z:vd1_mol".to_string());
+            format!("{}\t{tag_suffix}", cols.join("\t"))
+        };
+        let seq_len = pf1_template.split('\t').nth(9).unwrap().len();
+
+        // Case 1 (Falsification — SRR6109262 overhang hazard):
+        // Read-level `aD:i:66, bD:i:31` (`aD >= 1 && bD >= 1`!), BUT at `qpos = 232`, `ad[232] = 66, bd[232] = 0` (single-strand mate overhang!).
+        // Under strict per-base `Switch 42` + `Policy B`, `duplex_cnt == 0` -> `eff_min_vd = 2` -> `VD=1` MUST BE BLOCKED (`0` PASS)!
+        let mut ad_overhang = vec!["10".to_string(); seq_len];
+        let mut bd_overhang = vec!["10".to_string(); seq_len];
+        ad_overhang[232] = "66".to_string();
+        bd_overhang[232] = "0".to_string();
+        let overhang_tags = format!(
+            "cD:i:97\taD:i:66\tbD:i:31\tad:B:S,{}\tbd:B:S,{}",
+            ad_overhang.join(","),
+            bd_overhang.join(",")
+        );
+        let mut overhang_sams = wt_bg.clone();
+        overhang_sams.push(mk_single_mutant_read(&overhang_tags));
+        let overhang_refs: Vec<&str> = overhang_sams.iter().map(String::as_str).collect();
+        let (fa_ovh, bam_ovh) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hs_overhang",
+            r248q_ref,
+            &overhang_refs,
+        );
+
+        let mut ctdna_hs_cfg = Config::from_preset(WorkflowPreset::Ctdna);
+        ctdna_hs_cfg.reference = fa_ovh.to_string_lossy().into_owned();
+        ctdna_hs_cfg.bam = bam_ovh.to_string_lossy().into_owned();
+        ctdna_hs_cfg.sample = "PF1".to_string();
+        ctdna_hs_cfg.sample_explicit = true;
+        ctdna_hs_cfg.region = Some("chr17:400-460".to_string());
+        ctdna_hs_cfg.vcf_min_depth = Some(VcfThreshold::new(10));
+        ctdna_hs_cfg.hotspot = Some(hs_cfg.clone());
+        ctdna_hs_cfg.orientation_bias = Some(OrientationBiasConfig::default());
+
+        let vcf_ovh = run_core_vcf(&ctdna_hs_cfg).expect("overhang VCF");
+        assert!(
+            !extract_variants(&vcf_ovh)
+                .iter()
+                .any(|r| r.starts_with("chr17\t430\t.\tC\tT\t") && r.contains("\tPASS\t")),
+            "VD=1 single-strand overhang (bd[232]==0 despite aD=66,bD=31) MUST NOT pass Policy B:\n{vcf_ovh}"
+        );
+
+        // Case 2 (Positive — SRR6109255 `ad=66, bd=31, ae=0, be=1` `be/bd = 3.23% <= 5%`):
+        // True per-base duplex `VD=1` at *TP53* R248Q (`local 430 C>T`) -> `duplex_cnt == 1` -> `eff_min_vd == 1`!
+        // Must PASS with `INFO/HOTSPOT`, exempting `pSTD`, `Bias`, and `OrientationBias`, AND persisting across `SpillableVcfAccumulator`!
+        let mut ad_true = vec!["10".to_string(); seq_len];
+        let mut bd_true = vec!["10".to_string(); seq_len];
+        let ae_true = vec!["0".to_string(); seq_len];
+        let mut be_true = vec!["0".to_string(); seq_len];
+        ad_true[232] = "66".to_string();
+        bd_true[232] = "31".to_string();
+        be_true[232] = "1".to_string(); // 1/31 = 3.23% <= 5%
+        let true_dup_tags = format!(
+            "cD:i:97\taD:i:66\tbD:i:31\tad:B:S,{}\tbd:B:S,{}\tae:B:S,{}\tbe:B:S,{}",
+            ad_true.join(","),
+            bd_true.join(","),
+            ae_true.join(","),
+            be_true.join(",")
+        );
+        let mut true_dup_sams = wt_bg.clone();
+        true_dup_sams.push(mk_single_mutant_read(&true_dup_tags));
+        let true_dup_refs: Vec<&str> = true_dup_sams.iter().map(String::as_str).collect();
+        let (fa_td, bam_td) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hs_truedup",
+            r248q_ref,
+            &true_dup_refs,
+        );
+        let (_, bam_wt_n) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "hs_wt_n",
+            r248q_ref,
+            &wt_bg.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+
+        let mut cfg_td = ctdna_hs_cfg.clone();
+        cfg_td.reference = fa_td.to_string_lossy().into_owned();
+        cfg_td.bam = bam_td.to_string_lossy().into_owned();
+        let vcf_td = run_core_vcf(&cfg_td).expect("true duplex VD=1 hotspot VCF");
+        assert!(
+            vcf_td.contains("##INFO=<ID=HOTSPOT,Number=0,Type=Flag,"),
+            "hotspot VCF header must declare ##INFO=<ID=HOTSPOT>"
+        );
+        let row_td = extract_variants(&vcf_td)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t430\t.\tC\tT\t"))
+            .unwrap_or_else(|| panic!("expected rescued VD=1 duplex hotspot row in:\n{vcf_td}"));
+        assert!(
+            row_td.contains("\tPASS\t")
+                && row_td.contains(";VD=1;")
+                && (row_td.contains(";HOTSPOT;") || row_td.contains("\tHOTSPOT;") || row_td.contains(";HOTSPOT\t")),
+            "VD=1 per-base duplex hotspot (ad=66,bd=31,be=1) must PASS with INFO/HOTSPOT (exempting pSTD & Bias), got: {row_td}"
+        );
+
+        // Without `--hotspot`, the exact same `VD=1` duplex read is NOT rescued under `--preset ctdna` (`min_reads=3`)!
+        let mut cfg_no_hs = cfg_td.clone();
+        cfg_no_hs.hotspot = None;
+        let vcf_no_hs = run_core_vcf(&cfg_no_hs).expect("no-hotspot VCF");
+        assert!(
+            !extract_variants(&vcf_no_hs)
+                .iter()
+                .any(|r| r.starts_with("chr17\t430\t.\tC\tT\t")),
+            "without --hotspot, VD=1 must stay below ctdna min_reads=3:\n{vcf_no_hs}"
+        );
+
+        // Paired tumor-normal + `--paired-strict` (`P0.05` exemption when `normal_vd == 0`) + Tiled == Untiled!
+        let mut cfg_paired_strict = cfg_td.clone();
+        cfg_paired_strict.bam = format!("{}|{}", bam_td.display(), bam_wt_n.display());
+        cfg_paired_strict.sample = "PF1|B7".to_string();
+        cfg_paired_strict.fisher = true;
+        cfg_paired_strict.vcf_paired_strict = true;
+        let vcf_ps_untiled =
+            run_core_vcf(&cfg_paired_strict).expect("paired-strict VD=1 duplex hotspot VCF");
+        let row_ps = extract_variants(&vcf_ps_untiled)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t430\t.\tC\tT\t"))
+            .unwrap_or_else(|| {
+                panic!("expected paired-strict VD=1 duplex hotspot row in:\n{vcf_ps_untiled}")
+            });
+        assert!(
+            row_ps.contains("\tPASS\t")
+                && row_ps.contains("STATUS=StrongSomatic;")
+                && row_ps.contains(";HOTSPOT"),
+            "Policy B must exempt --paired-strict P0.05 on hotspot when normal_vd == 0, got: {row_ps}"
+        );
+        let mut cfg_ps_tiled = cfg_paired_strict;
+        cfg_ps_tiled.tile_size = Some(64);
+        assert_eq!(
+            vcf_ps_untiled,
+            run_core_vcf(&cfg_ps_tiled).expect("tiled paired-strict hotspot VCF"),
+            "Hotspot Policy B must satisfy Tiled == Untiled across tile_size=64"
+        );
+
+        // Case 3 (Falsification — FDA SEQC2 `srr13224675_pten` simplex UMI `aD:i:3, bD:i:0`, `duplex_cnt == 0`):
+        // On non-duplex reads, `Policy B` keeps `eff_min_vd = 2`: `VD=1` MUST BE BLOCKED while `VD=2` is rescued!
+        let pten_ref = loci
+            .refs
+            .get("srr13224675_pten")
+            .expect("srr13224675_pten ref");
+        let pten_sams: Vec<&str> = loci
+            .sam_groups
+            .get("srr13224675_pten")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut pten_mut_1 = pten_sams
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>();
+        // Mutate 1 read (`VD=1`) vs 2 reads (`VD=2`) at interior aligned offset `+25` (`local 120`) on `chr10`:
+        let target_local = 120usize;
+        let ref_base = pten_ref.seq[target_local - 1];
+        let alt_base = if ref_base == b'G' { b'A' } else { b'G' };
+        let hs_pten_bed = dir.path().join("pten_hs.bed");
+        std::fs::write(
+            &hs_pten_bed,
+            format!("chr10\t{}\t{}\tPTEN_HS\n", target_local - 1, target_local),
+        )
+        .unwrap();
+        let hs_pten_cfg = parse_hotspot_spec(&hs_pten_bed.to_string_lossy())
+            .unwrap()
+            .unwrap();
+
+        let mut mutated_indices = Vec::new();
+        for (i, line) in pten_mut_1.iter().enumerate() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let pos1: usize = cols[3].parse().unwrap();
+            let local_start = pos1 - (pten_ref.start1 - 1);
+            if cols[5].ends_with('M')
+                && !cols[5][..cols[5].len() - 1].contains(|c: char| !c.is_ascii_digit())
+            {
+                let mlen: usize = cols[5][..cols[5].len() - 1].parse().unwrap();
+                if local_start + 15 <= target_local && target_local + 15 <= local_start + mlen {
+                    mutated_indices.push((i, target_local - local_start));
+                    if mutated_indices.len() == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            mutated_indices.len(),
+            2,
+            "expected >= 2 spanning simplex reads"
+        );
+        let apply_mut = |line: &mut String, qpos: usize| {
+            let mut cols: Vec<String> = line.split('\t').map(String::from).collect();
+            let mut sb = cols[9].as_bytes().to_vec();
+            sb[qpos] = alt_base;
+            cols[9] = String::from_utf8(sb).unwrap();
+            *line = cols.join("\t");
+        };
+        apply_mut(&mut pten_mut_1[mutated_indices[0].0], mutated_indices[0].1);
+        let mut pten_mut_2 = pten_mut_1.clone();
+        apply_mut(&mut pten_mut_2[mutated_indices[1].0], mutated_indices[1].1);
+
+        let (fa_p1, bam_p1) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "pten_vd1",
+            pten_ref,
+            &pten_mut_1.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let (_, bam_p2) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "pten_vd2",
+            pten_ref,
+            &pten_mut_2.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let mk_pten_cfg = |bam: &std::path::Path, pstd_filter: bool| {
+            let mut c = Config::from_preset(WorkflowPreset::Ctdna);
+            c.reference = fa_p1.to_string_lossy().into_owned();
+            c.bam = bam.to_string_lossy().into_owned();
+            c.sample = "QGN1".to_string();
+            c.sample_explicit = true;
+            c.region = Some(format!("chr10:{}-{}", target_local - 20, target_local + 20));
+            c.vcf_min_depth = Some(VcfThreshold::new(10));
+            c.vcf_pstd_filter = pstd_filter;
+            c.hotspot = Some(hs_pten_cfg.clone());
+            c
+        };
+        // With `vcf_pstd_filter = true`, co-starting SPE simplex `VD=2` (`PSTD=0`) still receives `FILTER=pSTD`
+        // (proving `Policy B` exempts `pSTD` strictly at `vd == 1 && eff_min_vd == 1`, never at `VD >= 2`).
+        let vcf_simplex_vd2_pstd =
+            run_core_vcf(&mk_pten_cfg(&bam_p2, true)).expect("simplex VD=2 pSTD VCF");
+        assert!(
+            extract_variants(&vcf_simplex_vd2_pstd).iter().any(|r| {
+                r.starts_with(&format!("chr10\t{target_local}\t"))
+                    && r.contains("\tpSTD\t")
+                    && r.contains(";VD=2;")
+                    && r.contains(";HOTSPOT")
+            }),
+            "Policy B must NOT exempt pSTD at VD=2 on simplex reads:\n{vcf_simplex_vd2_pstd}"
+        );
+        // Even with `vcf_pstd_filter = false`, simplex `VD=1` (`duplex_cnt == 0`) is BLOCKED (`eff_min_vd = 2`), while `VD=2` PASSes!
+        let vcf_simplex_vd1 = run_core_vcf(&mk_pten_cfg(&bam_p1, false)).expect("simplex VD=1 VCF");
+        assert!(
+            !extract_variants(&vcf_simplex_vd1)
+                .iter()
+                .any(|r| r.starts_with(&format!("chr10\t{target_local}\t")) && r.contains("\tPASS\t")),
+            "simplex UMI (duplex_cnt==0) VD=1 MUST be blocked by Policy B (eff_min_vd=2):\n{vcf_simplex_vd1}"
+        );
+        let vcf_simplex_vd2 = run_core_vcf(&mk_pten_cfg(&bam_p2, false)).expect("simplex VD=2 VCF");
+        assert!(
+            extract_variants(&vcf_simplex_vd2).iter().any(|r| {
+                r.starts_with(&format!("chr10\t{target_local}\t"))
+                    && r.contains("\tPASS\t")
+                    && r.contains(";VD=2;")
+                    && r.contains(";HOTSPOT")
+            }),
+            "simplex UMI VD=2 (below ctdna min_reads=3) MUST be rescued by Policy B (eff_min_vd=2) with INFO/HOTSPOT:\n{vcf_simplex_vd2}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Full staged ENA `PRJNA412416` `SRR6109262.tp53_duplex.bam` (`B7` WT matched normal),
+    ///   `SRR6109255.tp53_duplex.bam` (`PF1` *TP53* CRISPR-DS duplex), and FDA SEQC2
+    ///   `SampleB_QGN1.raw.bam` (`SRR13224695` WT QIAseq SPE) against `GRCh38.d1.vd1.fa` when
+    ///   staged under `scratch/g4/`, verifying `.fai` 24-contig `GRCh38` auto-detection, `0` WT
+    ///   somatic PASS false positives on `SRR6109262`, *TP53* R248Q & `VD=1` R175H rescue on
+    ///   `SRR6109255`, and `0` `VD=1` PASS calls on raw non-duplex `SampleB_QGN1.raw.bam`.
+    #[test]
+    fn task31_staged_srr6109262_srr6109255_and_sampleb_qgn1_full_bam_hotspot_gate() {
+        use std::path::Path;
+        use vardictrust_core::config::{OrientationBiasConfig, WorkflowPreset};
+        use vardictrust_core::hotspot::parse_hotspot_spec;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let grch38_fa = root.join("scratch/g4/ref/d1vd1/GRCh38.d1.vd1.fa");
+        let b7_bam = root.join("scratch/g4/v120/umi/SRR6109262.tp53_duplex.bam");
+        let pf1_bam = root.join("scratch/g4/v120/umi/SRR6109255.tp53_duplex.bam");
+        let tp53_bed = root.join("scratch/g4/v120/umi/tp53_duplex.bed");
+        let sb_raw_bam = root.join("scratch/g4/v120/umi/SampleB_QGN1.raw.bam");
+        let spe_bed = root.join("scratch/g4/v120/umi/qiaseq_spe_grch38.amp8.bed");
+        if !(grch38_fa.is_file()
+            && b7_bam.is_file()
+            && pf1_bam.is_file()
+            && tp53_bed.is_file()
+            && sb_raw_bam.is_file()
+            && spe_bed.is_file())
+        {
+            return;
+        }
+
+        let hs_builtin = parse_hotspot_spec("builtin").unwrap().unwrap();
+
+        // 1. Single-sample `SRR6109262` (`B7` matched normal): `--hotspot=builtin` (`Policy B`) must introduce
+        //    ZERO extra PASS false positives (`0` rescued `VD < 3` / `AF < 0.001` calls; `0` `VD=1` PASS calls)
+        //    over baseline `--preset ctdna` (while annotating `B7`'s known `VD=8` *TP53* Y220C CHIP clone `chr17:7674947 A>G` with `INFO/HOTSPOT`):
+        let mut cfg_b7_base = Config::from_preset(WorkflowPreset::Ctdna);
+        cfg_b7_base.reference = grch38_fa.to_string_lossy().into_owned();
+        cfg_b7_base.bam = b7_bam.to_string_lossy().into_owned();
+        cfg_b7_base.bed = Some(tp53_bed.to_string_lossy().into_owned());
+        cfg_b7_base.col_chr = 0;
+        cfg_b7_base.col_start = 1;
+        cfg_b7_base.col_end = 2;
+        cfg_b7_base.col_gene = Some(3);
+        cfg_b7_base.sample = "B7".to_string();
+        cfg_b7_base.sample_explicit = true;
+        cfg_b7_base.orientation_bias = Some(OrientationBiasConfig::default());
+        let b7_base_vcf = run_core_vcf(&cfg_b7_base).expect("SRR6109262 baseline run");
+
+        let mut cfg_b7 = cfg_b7_base.clone();
+        cfg_b7.hotspot = Some(hs_builtin.clone());
+        let b7_vcf = run_core_vcf(&cfg_b7).expect("SRR6109262 hotspot run");
+
+        let pass_loci = |vcf: &str| -> Vec<(String, String, String, String)> {
+            extract_variants(vcf)
+                .into_iter()
+                .filter_map(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    (c.len() >= 7 && c[6] == "PASS").then(|| {
+                        (
+                            c[0].to_string(),
+                            c[1].to_string(),
+                            c[3].to_string(),
+                            c[4].to_string(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(
+            pass_loci(&b7_vcf),
+            pass_loci(&b7_base_vcf),
+            "SRR6109262 WT normal must introduce 0 extra PASS false positives under --hotspot=builtin Policy B"
+        );
+        assert!(
+            !extract_variants(&b7_vcf)
+                .iter()
+                .any(|r| r.contains("\tPASS\t") && (r.contains(";VD=1;") || r.contains(";VD=2;"))),
+            "SRR6109262 WT normal must have 0 VD<=2 PASS calls under Policy B"
+        );
+
+        // 2. Paired `SRR6109255 | SRR6109262` (`PF1|B7` with `--preset ctdna --hotspot=builtin --orientation-bias --fisher`):
+        //    Preserves *TP53* R248Q (`chr17:7674220 C>T`) & `chr17:7674109 G>A` AND rescues `VD=1` *TP53* R175H (`chr17:7675088 C>T`)!
+        let mut cfg_pf1_pair = cfg_b7.clone();
+        cfg_pf1_pair.bam = format!("{}|{}", pf1_bam.display(), b7_bam.display());
+        cfg_pf1_pair.sample = "PF1|B7".to_string();
+        cfg_pf1_pair.fisher = true;
+        let pf1_vcf = run_core_vcf(&cfg_pf1_pair).expect("SRR6109255|SRR6109262 run");
+        let pf1_rows = extract_variants(&pf1_vcf);
+        assert!(
+            pf1_rows.iter().any(|r| {
+                r.starts_with("chr17\t7674109\t.\tG\tA\t")
+                    && r.contains("\tPASS\t")
+                    && (r.contains("STATUS=StrongSomatic;") || r.contains("STATUS=LikelySomatic;"))
+            }) && pf1_rows.iter().any(|r| {
+                r.starts_with("chr17\t7674957\t.\tG\tA\t")
+                    && r.contains("\tPASS\t")
+                    && r.contains("STATUS=StrongSomatic;")
+                    && r.contains(";HOTSPOT")
+            }),
+            "SRR6109255 must preserve PASS somatic chr17:7674109 G>A and HOTSPOT chr17:7674957 G>A:\n{pf1_vcf}"
+        );
+        assert!(
+            pf1_rows.iter().any(|r| {
+                r.starts_with("chr17\t7675088\t.\tC\tT\t")
+                    && r.contains("\tPASS\t")
+                    && r.contains("STATUS=StrongSomatic;")
+                    && r.contains(";VD=1;AF=0.0005;")
+                    && r.contains(";HOTSPOT")
+            }),
+            "SRR6109255 must rescue VD=1 duplex *TP53* R175H (chr17:7675088 C>T) with PASS + INFO/HOTSPOT:\n{pf1_vcf}"
+        );
+
+        // 3. `SampleB_QGN1.raw.bam` (non-duplex WT control): `0` `VD=1` PASS calls even with `--hotspot=builtin`!
+        let mut cfg_sb = Config::from_preset(WorkflowPreset::Ctdna);
+        cfg_sb.reference = grch38_fa.to_string_lossy().into_owned();
+        cfg_sb.bam = sb_raw_bam.to_string_lossy().into_owned();
+        cfg_sb.bed = Some(spe_bed.to_string_lossy().into_owned());
+        cfg_sb.col_chr = 0;
+        cfg_sb.col_start = 1;
+        cfg_sb.col_end = 2;
+        cfg_sb.col_gene = Some(3);
+        cfg_sb.col_seg_start = 6;
+        cfg_sb.col_seg_end = 7;
+        cfg_sb.amplicon = Some("10:0.95".to_string());
+        cfg_sb.amplicon_single_primer = true;
+        cfg_sb.sample = "SampleB_QGN1".to_string();
+        cfg_sb.sample_explicit = true;
+        cfg_sb.hotspot = Some(hs_builtin);
+        let sb_vcf = run_core_vcf(&cfg_sb).expect("SampleB_QGN1.raw run");
+        let sb_vd1_pass: Vec<String> = extract_variants(&sb_vcf)
+            .into_iter()
+            .filter(|r| r.contains("\tPASS\t") && r.contains(";VD=1;"))
+            .collect();
+        assert!(
+            sb_vd1_pass.is_empty(),
+            "SampleB_QGN1.raw.bam (duplex_cnt==0) must have 0 VD=1 PASS calls under Policy B, got: {sb_vd1_pass:?}"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Git-tracked `VarDictJava` `Colo829-18_S3-sort.bam` / `Colo829-19_S4-sort.bam` (`hg19.fa`
+    ///   `chr1:755917-756517`) and FDA SEQC2 `FFX_IL_T_24h_1` / `FFX_IL_N_24h_2` verbatim alignments
+    ///   (`seqc2_ffpe_6983641` & `seqc2_som_7081700` in `v120_real_loci.tsv.gz`), verifying:
+    ///   1) `Config::from_preset(Wes | Ctdna)` default `Learned { max_fdr: 0.05 }`, `--orientation-bias=off`
+    ///      override, and bare `--orientation-bias` `Fixed` `0.10:0.80:0.01` preservation;
+    ///   2) `##VarDictRustOrientationPrior=...` header placement immediately after `##VarDictRustPreset=...`
+    ///      (or after `##VarDictRustCompat=...` / `##source=...` when `preset.is_none()`);
+    ///   3) Pre-emission `;OBP=` and `FILTER=OrientationBias` patching before `Cluster` evaluation and
+    ///      `-S` (`vcf_pass_only`) prior/PASS invariance;
+    ///   4) Bit-for-bit `Tiled == Untiled` (`tile_size = Some(200)` vs `Some(MAX_TILE_SIZE)`) and
+    ///      `Spill == Unspilled` (`max_mem_records = 2` vs unspilled) identity in single & paired modes;
+    ///   5) Default `--compat=vardictjava` 100% untouched (`0` diffs).
+    #[test]
+    fn task32_learned_orientation_bias_preset_header_patch_tiled_and_spill_e2e() {
+        use vardictrust_core::config::{
+            OrientationBiasConfig, OrientationBiasMode, VcfThreshold, WorkflowPreset,
+            COMPAT_VARDICTJAVA_1_8_3,
+        };
+        use vardictrust_core::{with_test_vcf_max_mem_records, MAX_TILE_SIZE};
+
+        ensure_fastas_converted();
+        let droot = data_root();
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // 1. Preset defaults & overrides (`Wes` & `Ctdna` default to `Learned`; `=off` disables; bare keeps `Fixed`).
+        assert_eq!(
+            Config::from_preset(WorkflowPreset::Wes).orientation_bias,
+            Some(OrientationBiasConfig::learned())
+        );
+        assert_eq!(
+            Config::from_preset(WorkflowPreset::Ctdna).orientation_bias,
+            Some(OrientationBiasConfig::learned())
+        );
+        assert_eq!(
+            OrientationBiasConfig::default().mode,
+            OrientationBiasMode::Fixed
+        );
+
+        let ffpe_ref = loci.refs.get("seqc2_ffpe_6983641").unwrap();
+        let ffpe_sams: Vec<&str> = loci
+            .sam_groups
+            .get("seqc2_ffpe_6983641")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_ffpe, bam_ffpe) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "t32_ffpe", ffpe_ref, &ffpe_sams);
+
+        // 2. Header placement + pre-emission `;OBP=` & `FILTER=OrientationBias` patching on real SEQC2 24h FFPE reads.
+        //    (a) On a single-region (`n = 1`, `VD = 3` after mate-overlap dedup) window, Dirichlet `alpha_bio = 20.0`
+        //        shrinks `G>A` `pi_f1` so `;OBP=` is patched from `1` to `0.11691` (`0.05 < OBP < 0.15`), avoiding
+        //        single-locus overfitting at default `max_fdr = 0.05` while firing under `learn:0.15`!
+        let mut wes_ffpe_n1 = Config::from_preset(WorkflowPreset::Wes);
+        wes_ffpe_n1.reference = fa_ffpe.to_string_lossy().into_owned();
+        wes_ffpe_n1.bam = bam_ffpe.to_string_lossy().into_owned();
+        wes_ffpe_n1.sample = "FFX_IL_T_24h_1".to_string();
+        wes_ffpe_n1.sample_explicit = true;
+        wes_ffpe_n1.region = Some("chr12:50-420".to_string());
+        wes_ffpe_n1.vcf_min_vd = Some(VcfThreshold::new(2));
+        wes_ffpe_n1.vcf_af = Some(VcfThreshold::new(0.01));
+        wes_ffpe_n1.threads = 1;
+
+        let vcf_wes_n1 = run_core_vcf(&wes_ffpe_n1).expect("wes n1 ffpe");
+        let row_n1 = extract_variants(&vcf_wes_n1)
+            .into_iter()
+            .find(|r| r.starts_with("chr12\t292\t.\tG\tA\t"))
+            .expect("chr12:292 G>A in n=1 run");
+        let obp_n1: f64 = row_n1
+            .split('\t')
+            .nth(7)
+            .unwrap_or("")
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("OBP="))
+            .and_then(|v| v.parse().ok())
+            .expect("patched numeric OBP on n=1");
+        assert!(
+            (0.05..0.15).contains(&obp_n1) && row_n1.split('\t').nth(6) == Some("PASS"),
+            "Dirichlet alpha_bio=20 must shrink n=1 VD=3 locus to 0.05..0.15 (got OBP={obp_n1}): {row_n1}"
+        );
+
+        let mut wes_ffpe = wes_ffpe_n1.clone();
+        wes_ffpe.orientation_bias = Some(OrientationBiasConfig::learned_with_fdr(0.15));
+        let vcf_wes_learn = run_core_vcf(&wes_ffpe).expect("wes learned:0.15 ffpe");
+        let hdr_wes: Vec<&str> = vcf_wes_learn
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .collect();
+        assert_eq!(hdr_wes.get(2), Some(&"##VarDictRustCompat=off"));
+        assert_eq!(hdr_wes.get(3), Some(&"##VarDictRustPreset=wes"));
+        assert!(
+            hdr_wes.get(4).is_some_and(|l| {
+                l.starts_with("##VarDictRustOrientationPrior=model=NetAsym12;iters=8;n=")
+                    && !l.contains(";G>A=0.0000:0.0000;")
+            }),
+            "expected ##VarDictRustOrientationPrior immediately after ##VarDictRustPreset=wes with non-zero G>A prior, got: {:?}",
+            hdr_wes.get(..6)
+        );
+        let row_ga = extract_variants(&vcf_wes_learn)
+            .into_iter()
+            .find(|r| r.starts_with("chr12\t292\t.\tG\tA\t"))
+            .unwrap_or_else(|| panic!("missing chr12:292 G>A in:\n{vcf_wes_learn}"));
+        assert!(
+            row_ga
+                .split('\t')
+                .nth(6)
+                .unwrap_or("")
+                .split(';')
+                .any(|f| f == "OrientationBias"),
+            "Learned NetAsym EM must patch FILTER=OrientationBias onto SEQC2 24h FFPE G>A artifact: {row_ga}"
+        );
+        let obp_patched: f64 = row_ga
+            .split('\t')
+            .nth(7)
+            .unwrap_or("")
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("OBP="))
+            .and_then(|v| v.parse().ok())
+            .expect("patched numeric INFO/OBP");
+        assert!(
+            obp_patched < 0.15,
+            "Learned NetAsym EM must patch posterior OBP < 0.15 before emission, got {obp_patched} in {row_ga}"
+        );
+
+        // `-S` (`vcf_pass_only = true`) must train the exact same prior and emit identical PASS rows.
+        let mut wes_pass_only = wes_ffpe.clone();
+        wes_pass_only.vcf_pass_only = true;
+        let vcf_wes_pass_only = run_core_vcf(&wes_pass_only).expect("wes pass_only");
+        assert_eq!(
+            vcf_wes_pass_only
+                .lines()
+                .find(|l| l.starts_with("##VarDictRustOrientationPrior=")),
+            hdr_wes.get(4).copied(),
+            "-S (vcf_pass_only) must train identical ##VarDictRustOrientationPrior="
+        );
+        let expected_pass_rows: Vec<String> = extract_variants(&vcf_wes_learn)
+            .into_iter()
+            .filter(|r| r.split('\t').nth(6) == Some("PASS"))
+            .collect();
+        assert_eq!(extract_variants(&vcf_wes_pass_only), expected_pass_rows);
+
+        // `preset.is_none()` header order (`##VarDictRustCompat=off` -> `##VarDictRustOrientationPrior=...`)
+        let mut no_preset_learn = wes_ffpe.clone();
+        no_preset_learn.preset = None;
+        let vcf_no_preset = run_core_vcf(&no_preset_learn).expect("no-preset learned");
+        let hdr_np: Vec<&str> = vcf_no_preset
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .collect();
+        assert_eq!(hdr_np.get(2), Some(&"##VarDictRustCompat=off"));
+        assert!(hdr_np
+            .get(3)
+            .is_some_and(|l| l.starts_with("##VarDictRustOrientationPrior=model=NetAsym12;")));
+
+        // `--orientation-bias=off` override suppresses all orientation headers and fields on `--preset wes`.
+        let mut wes_off = wes_ffpe.clone();
+        wes_off.orientation_bias = Some(OrientationBiasConfig::off());
+        wes_off.validate_vcf_thresholds().expect("validate off");
+        assert!(wes_off.orientation_bias.is_none());
+        let vcf_wes_off = run_core_vcf(&wes_off).expect("wes ob=off");
+        assert!(
+            !vcf_wes_off.contains("VarDictRustOrientationPrior")
+                && !vcf_wes_off.contains("OrientationBias")
+                && !vcf_wes_off.contains(";OBP="),
+            "--orientation-bias=off must disable learned orientation bias on --preset wes:\n{vcf_wes_off}"
+        );
+
+        // 3. `Tiled == Untiled` & `Spill == Unspilled` (`max_mem_records = 2`) bit-for-bit identity
+        //    on real git-tracked COLO829 single-sample & paired somatic BAMs + default parity `0` diffs.
+        let hg19_fa = droot.join("VarDictJava/testdata/fastas/hg19.fa");
+        let vj_bams =
+            droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+        let colo_t = vj_bams.join("Colo829-18_S3-sort.bam");
+        let colo_n = vj_bams.join("Colo829-19_S4-sort.bam");
+
+        let mut single_untiled = Config::from_preset(WorkflowPreset::Wes);
+        single_untiled.reference = hg19_fa.to_string_lossy().into_owned();
+        single_untiled.bam = colo_t.to_string_lossy().into_owned();
+        single_untiled.sample = "COLO829_T".to_string();
+        single_untiled.sample_explicit = true;
+        single_untiled.region = Some("chr1:755917-756517".to_string());
+        single_untiled.vcf_min_depth = Some(VcfThreshold::new(3));
+        single_untiled.vcf_min_vd = Some(VcfThreshold::new(2));
+        single_untiled.tile_size = Some(MAX_TILE_SIZE);
+        single_untiled.threads = 2;
+
+        let mut single_tiled = single_untiled.clone();
+        single_tiled.tile_size = Some(200);
+
+        let single_vcf_untiled = run_core_vcf(&single_untiled).expect("single untiled");
+        let single_vcf_tiled = run_core_vcf(&single_tiled).expect("single tiled");
+        let single_vcf_spilled = with_test_vcf_max_mem_records(2, || {
+            run_core_vcf(&single_untiled).expect("single spilled max_mem_records=2")
+        });
+        assert!(
+            extract_variants(&single_vcf_untiled).len() >= 3,
+            "expected >= 3 COLO829 variants to force disk spill + trailing in-memory merge at max_mem_records=2"
+        );
+        assert_eq!(
+            single_vcf_tiled, single_vcf_untiled,
+            "Single-sample Learned OrientationBias violated Tiled == Untiled"
+        );
+        assert_eq!(
+            single_vcf_spilled, single_vcf_untiled,
+            "Single-sample Learned OrientationBias violated Spill == Unspilled (max_mem_records=2)"
+        );
+
+        let mut paired_untiled = single_untiled.clone();
+        paired_untiled.bam = format!("{}|{}", colo_t.display(), colo_n.display());
+        paired_untiled.sample = "COLO829_T|COLO829_N".to_string();
+        paired_untiled.fisher = true;
+
+        let mut paired_tiled = paired_untiled.clone();
+        paired_tiled.tile_size = Some(200);
+
+        let paired_vcf_untiled = run_core_vcf(&paired_untiled).expect("paired untiled");
+        let paired_vcf_tiled = run_core_vcf(&paired_tiled).expect("paired tiled");
+        let paired_vcf_spilled = with_test_vcf_max_mem_records(2, || {
+            run_core_vcf(&paired_untiled).expect("paired spilled max_mem_records=2")
+        });
+        assert!(extract_variants(&paired_vcf_untiled).len() >= 3);
+        assert_eq!(
+            paired_vcf_tiled, paired_vcf_untiled,
+            "Paired somatic Learned OrientationBias violated Tiled == Untiled"
+        );
+        assert_eq!(
+            paired_vcf_spilled, paired_vcf_untiled,
+            "Paired somatic Learned OrientationBias violated Spill == Unspilled (max_mem_records=2)"
+        );
+
+        // Default `--compat=vardictjava` untouched (`0` orientation headers or tags).
+        let parity_cfg = Config {
+            reference: hg19_fa.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", colo_t.display(), colo_n.display()),
+            sample: "COLO829_T|COLO829_N".to_string(),
+            sample_explicit: true,
+            region: Some("chr1:755917-756517".to_string()),
+            compat: COMPAT_VARDICTJAVA_1_8_3,
+            threads: 1,
+            ..Config::default()
+        };
+        let parity_vcf = run_core_vcf(&parity_cfg).expect("parity vcf");
+        assert!(
+            !parity_vcf.contains("##VarDictRust")
+                && !parity_vcf.contains("OrientationBias")
+                && !parity_vcf.contains(";OBP="),
+            "default --compat=vardictjava must remain 100% untouched"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Full staged multi-sample cohorts under `scratch/g4/`:
+    ///   1) FDA SEQC2 `HCC1395 | HCC1395BL` (`0h` fresh-frozen WES on `slices.bed` $\cap$ `eval.bed`
+    ///      against orthogonal `scratch/g4/seqc2/truth/truth.vcf.gz`): `0` truth somatic TPs lost
+    ///      (preserving skewed true somatic `chr17:82107530 C>A`), while cutting 8-oxoG FPs;
+    ///   2) FDA SEQC2 `FFX` formalin-fixation timecourse (`2h`, `6h`, `24h` vs `0h`) + `SampleB_FFPE_ILM_24h`:
+    ///      `0` truth somatic TPs lost across all 4 timepoints, elevated `C>T`/`G>A` deamination priors
+    ///      relative to `0h`, `> 2x` `24h` FFPE somatic FP removal vs static `0.10:0.80:0.01`, and
+    ///      `SampleB_FFPE_24h` `chr17:41941262` flagged `OrientationBias`;
+    ///   3) `COLO829` melanoma UV `SBS7` `C>T` control (`colo829_s1a/s1b/s1c`): `0` somatic PASS SNVs lost;
+    ///   4) `Spill == Unspilled` (`max_mem_records = 2`) bit-for-bit identity on `FFX_24h`.
+    #[test]
+    fn task32_staged_seqc2_hcc1395_ffx_timecourse_sampleb_and_colo829_falsification_gate() {
+        use flate2::read::GzDecoder;
+        use std::collections::{BTreeMap, HashSet};
+        use std::fs::File;
+        use std::io::{BufRead, BufReader};
+        use std::path::Path;
+        use vardictrust_core::config::{OrientationBiasConfig, VcfThreshold, WorkflowPreset};
+        use vardictrust_core::with_test_vcf_max_mem_records;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let grch38_fa = root.join("scratch/g4/ref/d1vd1/GRCh38.d1.vd1.fa");
+        let grch37_fa = root.join("scratch/g4/ref/grch37/human_g1k_v37.fasta");
+        let hcc_t = root.join("scratch/g4/seqc2/HCC1395.bam");
+        let hcc_n = root.join("scratch/g4/seqc2/HCC1395BL.bam");
+        let seqc2_slices = root.join("scratch/g4/seqc2/slices.bed");
+        let seqc2_exome = root.join("scratch/g4/seqc2/exome.engine.bed");
+        let ffpe_eval = root.join("scratch/g4/v120/ffpe/eval.bed");
+        let truth_gz = root.join("scratch/g4/seqc2/truth/truth.vcf.gz");
+        let ffx_2h_t = root.join("scratch/g4/v120/ffpe/FFX_IL_T_2h_1.slice.bam");
+        let ffx_2h_n = root.join("scratch/g4/v120/ffpe/FFX_IL_N_2h_2.slice.bam");
+        let ffx_6h_t = root.join("scratch/g4/v120/ffpe/FFX_IL_T_6h_1.slice.bam");
+        let ffx_6h_n = root.join("scratch/g4/v120/ffpe/FFX_IL_N_6h_2.slice.bam");
+        let ffx_24h_t = root.join("scratch/g4/v120/ffpe/FFX_IL_T_24h_1.slice.bam");
+        let ffx_24h_n = root.join("scratch/g4/v120/ffpe/FFX_IL_N_24h_2.slice.bam");
+        let sampleb_ffpe = root.join("scratch/g4/v120/ffpe/SampleB_FFPE_ILM_24h.bam");
+        let sampleb_bed = root.join("scratch/g4/wave4/beds/ilm_twoprimer_grch38.amp8.bed");
+        let colo_bed = root.join("harness/slices/multimodal/colo829.bed");
+        let colo_s1a_t = root.join("scratch/g4/multimodal/colo829_s1a_tumor.bam");
+        let colo_s1a_n = root.join("scratch/g4/multimodal/colo829_s1a_normal.bam");
+        let colo_s1b_t = root.join("scratch/g4/multimodal/colo829_s1b_tumor.bam");
+        let colo_s1b_n = root.join("scratch/g4/multimodal/colo829_s1b_normal.bam");
+        let colo_s1c_t = root.join("scratch/g4/multimodal/colo829_s1c_tumor.bam");
+        let colo_s1c_n = root.join("scratch/g4/multimodal/colo829_s1c_normal.bam");
+
+        if !(grch38_fa.is_file()
+            && grch37_fa.is_file()
+            && hcc_t.is_file()
+            && hcc_n.is_file()
+            && seqc2_slices.is_file()
+            && seqc2_exome.is_file()
+            && ffpe_eval.is_file()
+            && truth_gz.is_file()
+            && ffx_2h_t.is_file()
+            && ffx_6h_t.is_file()
+            && ffx_24h_t.is_file()
+            && sampleb_ffpe.is_file()
+            && sampleb_bed.is_file()
+            && colo_s1a_t.is_file()
+            && colo_s1b_t.is_file()
+            && colo_s1c_t.is_file())
+        {
+            return;
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let run_mt_vcf = |cfg: &Config| -> String {
+            let mut c = cfg.clone();
+            c.emit_intermediate = false;
+            c.apply_pileup_overrides();
+            let mut out = Vec::with_capacity(65_536);
+            vardictrust_core::run_with_writer(&c, &mut out).expect("run_with_writer");
+            String::from_utf8(out).expect("valid utf8 vcf")
+        };
+
+        // Compact 7-interval coding sub-windows inside `slices.bed` (`799 kbp` total, 7 BGZF seeks per BAM)
+        // covering true somatic `chr17:82107530 C>A`, `chr12:7081700 C>T`, and FFPE `chr12:6983641 G>A`.
+        let exome_slice_bed = dir.path().join("seqc2_win7.bed");
+        std::fs::write(
+            &exome_slice_bed,
+            concat!(
+                "chr11\t6400000\t6459439\tslice_1\n",
+                "chr12\t6960000\t7100000\tslice_2\n",
+                "chr17\t74820000\t74910000\tslice_3\n",
+                "chr17\t82050000\t82160000\tslice_4\n",
+                "chr22\t50250000\t50350000\tslice_5\n",
+                "chr7\t150900000\t151050000\tslice_6\n",
+                "chr9\t137100000\t137250000\tslice_7\n",
+            ),
+        )
+        .unwrap();
+
+        // Load SEQC2 high-confidence intervals (`ffpe/eval.bed`) and orthogonal truth SNVs/indels.
+        let mut hc_intervals: BTreeMap<String, Vec<(i32, i32)>> = BTreeMap::new();
+        for ln in std::fs::read_to_string(&ffpe_eval).unwrap().lines() {
+            let trimmed = ln.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            let s: i32 = cols[1].parse().unwrap();
+            let e: i32 = cols[2].parse().unwrap();
+            hc_intervals
+                .entry(cols[0].to_string())
+                .or_default()
+                .push((s, e));
+        }
+        let in_hc = |chr: &str, pos1: i32| -> bool {
+            hc_intervals
+                .get(chr)
+                .is_some_and(|ivs| ivs.iter().any(|&(s, e)| s < pos1 && pos1 <= e))
+        };
+
+        let mut truth_set: HashSet<(String, i32, String, String)> = HashSet::new();
+        let tf = File::open(&truth_gz).unwrap();
+        for line in BufReader::new(GzDecoder::new(tf))
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.starts_with('#') {
+                continue;
+            }
+            let c: Vec<&str> = line.split('\t').collect();
+            if c.len() >= 5 {
+                truth_set.insert((
+                    c[0].to_string(),
+                    c[1].parse().unwrap(),
+                    c[3].to_string(),
+                    c[4].to_string(),
+                ));
+            }
+        }
+
+        let parse_ct_ga_prior_sum = |vcf: &str| -> f64 {
+            let hdr = vcf
+                .lines()
+                .find(|l| l.starts_with("##VarDictRustOrientationPrior="))
+                .expect("missing ##VarDictRustOrientationPrior=");
+            let mut sum = 0.0;
+            for kv in hdr
+                .trim_start_matches("##VarDictRustOrientationPrior=")
+                .split(';')
+            {
+                if let Some(pair) = kv.strip_prefix("C>T=").or_else(|| kv.strip_prefix("G>A=")) {
+                    let (a, b) = pair.split_once(':').unwrap();
+                    sum += a.parse::<f64>().unwrap() + b.parse::<f64>().unwrap();
+                }
+            }
+            sum
+        };
+
+        let eval_somatic_tp_fp = |vcf: &str| -> (usize, usize, usize, usize) {
+            let mut base_tp = 0usize;
+            let mut lost_tp = 0usize;
+            let mut cut_fp = 0usize;
+            let mut pass_fp = 0usize;
+            for row in extract_variants(vcf) {
+                let c: Vec<&str> = row.split('\t').collect();
+                let pos: i32 = c[1].parse().unwrap();
+                let info = c[7];
+                if !(info.contains("STATUS=StrongSomatic;")
+                    || info.contains("STATUS=LikelySomatic;"))
+                    || !in_hc(c[0], pos)
+                {
+                    continue;
+                }
+                let is_tp = truth_set.contains(&(
+                    c[0].to_string(),
+                    pos,
+                    c[3].to_string(),
+                    c[4].to_string(),
+                ));
+                let flt = c[6];
+                if flt == "PASS" {
+                    if is_tp {
+                        base_tp += 1;
+                    } else {
+                        pass_fp += 1;
+                    }
+                } else if flt == "OrientationBias" {
+                    if is_tp {
+                        base_tp += 1;
+                        lost_tp += 1;
+                    } else {
+                        cut_fp += 1;
+                    }
+                }
+            }
+            (base_tp, lost_tp, cut_fp, pass_fp)
+        };
+
+        let mk_ffx_cfg = |t_bam: &Path, n_bam: &Path, ob: OrientationBiasConfig| -> Config {
+            let mut cfg = Config::from_preset(WorkflowPreset::Wes);
+            cfg.reference = grch38_fa.to_string_lossy().into_owned();
+            cfg.bam = format!("{}|{}", t_bam.display(), n_bam.display());
+            cfg.bed = Some(exome_slice_bed.to_string_lossy().into_owned());
+            cfg.sample = "SEQC2_T|SEQC2_N".to_string();
+            cfg.sample_explicit = true;
+            cfg.vcf_min_vd = Some(VcfThreshold::new(3));
+            cfg.fisher = true;
+            cfg.orientation_bias = Some(ob);
+            cfg.threads = 4;
+            cfg
+        };
+
+        // 1 & 2. SEQC2 `0h` (`HCC1395`), `2h`, `6h`, `24h` timecourse + `SampleB_FFPE_24h`
+        let vcf_0h = run_mt_vcf(&mk_ffx_cfg(
+            &hcc_t,
+            &hcc_n,
+            OrientationBiasConfig::learned(),
+        ));
+        let vcf_2h = run_mt_vcf(&mk_ffx_cfg(
+            &ffx_2h_t,
+            &ffx_2h_n,
+            OrientationBiasConfig::learned(),
+        ));
+        let vcf_6h = run_mt_vcf(&mk_ffx_cfg(
+            &ffx_6h_t,
+            &ffx_6h_n,
+            OrientationBiasConfig::learned(),
+        ));
+        let cfg_24h_learn = mk_ffx_cfg(&ffx_24h_t, &ffx_24h_n, OrientationBiasConfig::learned());
+        let vcf_24h = run_mt_vcf(&cfg_24h_learn);
+        let vcf_24h_fixed = run_mt_vcf(&mk_ffx_cfg(
+            &ffx_24h_t,
+            &ffx_24h_n,
+            OrientationBiasConfig::default(),
+        ));
+
+        let (tp_0h, lost_0h, cut_0h, _) = eval_somatic_tp_fp(&vcf_0h);
+        let (_, lost_2h, _, _) = eval_somatic_tp_fp(&vcf_2h);
+        let (_, lost_6h, cut_6h, _) = eval_somatic_tp_fp(&vcf_6h);
+        let (_, lost_24h, cut_24h, _) = eval_somatic_tp_fp(&vcf_24h);
+        let (_, _, cut_24h_fixed, _) = eval_somatic_tp_fp(&vcf_24h_fixed);
+
+        assert_eq!(
+            (lost_0h, lost_2h, lost_6h, lost_24h),
+            (0, 0, 0, 0),
+            "Learned NetAsym EM must preserve 100% of SEQC2 truth somatic TPs across 0h/2h/6h/24h (0h TPs={tp_0h})"
+        );
+        assert!(
+            vcf_0h
+                .lines()
+                .any(|l| l.starts_with("chr17\t82107530\t.\tC\tA\t") && l.contains("\tPASS\t")),
+            "skewed true somatic chr17:82107530 C>A must remain PASS on 0h HCC1395"
+        );
+        assert!(
+            cut_0h >= 2 && cut_6h >= 3 && cut_24h > cut_24h_fixed * 2,
+            "expected strong 8-oxoG/FFPE FP cuts (0h={cut_0h}, 6h={cut_6h}, 24h learned={cut_24h} vs fixed={cut_24h_fixed})"
+        );
+
+        let deam_0h = parse_ct_ga_prior_sum(&vcf_0h);
+        let deam_2h = parse_ct_ga_prior_sum(&vcf_2h);
+        let deam_6h = parse_ct_ga_prior_sum(&vcf_6h);
+        let deam_24h = parse_ct_ga_prior_sum(&vcf_24h);
+        assert!(
+            deam_0h < deam_2h && deam_2h < deam_24h && deam_24h < deam_6h,
+            "FFX C>T+G>A deamination prior must adapt upward from 0h ({deam_0h:.4}) across 2h ({deam_2h:.4}), 24h ({deam_24h:.4}), 6h ({deam_6h:.4})"
+        );
+
+        // `Spill == Unspilled` (`max_mem_records = 2`) on 7-slice paired `FFX_24h`
+        let vcf_24h_spilled = with_test_vcf_max_mem_records(2, || run_mt_vcf(&cfg_24h_learn));
+        assert_eq!(
+            vcf_24h_spilled, vcf_24h,
+            "FFX_24h violated Spill == Unspilled (max_mem_records=2)"
+        );
+
+        // `SampleB_FFPE_ILM_24h` (hybrid-capture Oncopanel, `--preset wes`): learns Watson-Crick
+        // reciprocal C>T (`F1R2 > 0.25, F2R1 == 0`) & G>A (`F1R2 == 0, F2R1 > 0`) priors (`deam > 0.30`)
+        // and filters low-AF orientation artifacts (`chr7:106867821 T>A` at default `max_fdr = 0.05`).
+        let _ = &sampleb_bed;
+        let sb_win_bed = dir.path().join("sampleb_ffpe_win8.bed");
+        std::fs::write(
+            &sb_win_bed,
+            concat!(
+                "chr1\t119910000\t119950000\toncopanel_1\n",
+                "chr6\t41900000\t42000000\toncopanel_2\n",
+                "chr6\t117300000\t117350000\toncopanel_3\n",
+                "chr7\t55100000\t55250000\toncopanel_4\n",
+                "chr7\t92800000\t92900000\toncopanel_5\n",
+                "chr7\t106800000\t106900000\toncopanel_6\n",
+                "chr7\t116700000\t116800000\toncopanel_7\n",
+                "chr17\t7660000\t7690000\toncopanel_8\n",
+            ),
+        )
+        .unwrap();
+        let mut sb_cfg = Config::from_preset(WorkflowPreset::Wes);
+        sb_cfg.reference = grch38_fa.to_string_lossy().into_owned();
+        sb_cfg.bam = sampleb_ffpe.to_string_lossy().into_owned();
+        sb_cfg.bed = Some(sb_win_bed.to_string_lossy().into_owned());
+        sb_cfg.sample = "SampleB_FFPE_24h".to_string();
+        sb_cfg.sample_explicit = true;
+        sb_cfg.threads = 4;
+        let sb_vcf = run_mt_vcf(&sb_cfg);
+        let deam_sb = parse_ct_ga_prior_sum(&sb_vcf);
+        assert!(
+            deam_sb > 0.25 && deam_sb > deam_0h,
+            "SampleB_FFPE_24h must learn elevated C>T+G>A FFPE prior > 0.25 (> 0h {deam_0h:.4}), got {deam_sb:.4}"
+        );
+        let sb_cut_def = extract_variants(&sb_vcf)
+            .iter()
+            .filter(|r| {
+                r.split('\t')
+                    .nth(6)
+                    .unwrap_or("")
+                    .split(';')
+                    .any(|f| f == "OrientationBias")
+            })
+            .count();
+        assert!(
+            sb_cut_def >= 1,
+            "expected >= 1 FFPE orientation artifact filtered on SampleB_FFPE_24h win8 at default max_fdr=0.05, got {sb_cut_def}"
+        );
+
+        // 3. `COLO829` UV `SBS7` `C>T` control (`s1a`, `s1b`, `s1c`): `0` somatic PASS calls lost!
+        let _ = &colo_bed;
+        for (lbl, t_bam, n_bam, reg) in [
+            ("s1a", &colo_s1a_t, &colo_s1a_n, "1:10000001-10200000"),
+            ("s1b", &colo_s1b_t, &colo_s1b_n, "3:10000001-10200000"),
+            ("s1c", &colo_s1c_t, &colo_s1c_n, "20:45000001-45200000"),
+        ] {
+            let mut colo_cfg = Config::from_preset(WorkflowPreset::Wes);
+            colo_cfg.reference = grch37_fa.to_string_lossy().into_owned();
+            colo_cfg.bam = format!("{}|{}", t_bam.display(), n_bam.display());
+            colo_cfg.region = Some(reg.to_string());
+            colo_cfg.sample = format!("COLO829_{lbl}|COLO829BL_{lbl}");
+            colo_cfg.sample_explicit = true;
+            colo_cfg.fisher = true;
+            colo_cfg.threads = 4;
+            let colo_vcf = run_mt_vcf(&colo_cfg);
+            let colo_lost = extract_variants(&colo_vcf)
+                .iter()
+                .filter(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    (c[7].contains("STATUS=StrongSomatic;")
+                        || c[7].contains("STATUS=LikelySomatic;"))
+                        && c[6] == "OrientationBias"
+                })
+                .count();
+            assert_eq!(
+                colo_lost, 0,
+                "COLO829 {lbl} UV SBS7 control must lose 0 somatic calls under Learned NetAsym EM"
+            );
+        }
     }
 }

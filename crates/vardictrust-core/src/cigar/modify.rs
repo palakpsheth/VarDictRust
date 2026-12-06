@@ -1891,6 +1891,7 @@ impl<'a> CigarModifier<'a> {
     ) -> Result<ModifiedCigar, crate::types::VardictError> {
         //flag is set to true if CIGAR string is modified and should be looked at again
         let flag = true;
+        let mut lead_drained = 0usize;
         let this = self;
         if this.config.compat.cigar_strip_outer_hard_clips {
             strip_outer_positive_hp_in_place(&mut this.cigar_str);
@@ -1968,6 +1969,7 @@ impl<'a> CigarModifier<'a> {
                             (has_d, has_i, has_s) = cigar_flags(&this.cigar_str);
                             if this.query_seq.len() >= cigar_element {
                                 this.query_seq.drain(..cigar_element);
+                                lead_drained = cigar_element;
                                 if this.query_qual.len() >= cigar_element {
                                     this.query_qual.drain(..cigar_element);
                                 } else {
@@ -2277,6 +2279,7 @@ impl<'a> CigarModifier<'a> {
             cigar: std::mem::take(&mut this.cigar_str),
             query_seq: std::mem::take(&mut this.query_seq),
             query_qual: std::mem::take(&mut this.query_qual),
+            lead_drained,
         })
     }
 
@@ -2284,6 +2287,7 @@ impl<'a> CigarModifier<'a> {
     pub fn modify_cigar_legacy(mut self) -> Result<ModifiedCigar, crate::types::VardictError> {
         //flag is set to true if CIGAR string is modified and should be looked at again
         let flag = true;
+        let mut lead_drained = 0usize;
         let this = &mut self;
         // 1. Strip leading deletion
         if let Some(caps) = BEGIN_NUMBER_D.captures(&this.cigar_str) {
@@ -2330,6 +2334,7 @@ impl<'a> CigarModifier<'a> {
                                 if this.query_seq.len() >= cigar_element {
                                     this.query_seq = this.query_seq[cigar_element..].to_vec();
                                     this.query_qual = this.query_qual[cigar_element..].to_vec();
+                                    lead_drained = cigar_element;
                                 }
                                 if this.config.verbose {
                                     eprintln!(
@@ -2605,6 +2610,7 @@ impl<'a> CigarModifier<'a> {
             cigar: self.cigar_str,
             query_seq: self.query_seq,
             query_qual: self.query_qual,
+            lead_drained,
         })
     }
 

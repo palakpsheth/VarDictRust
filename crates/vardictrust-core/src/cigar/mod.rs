@@ -76,6 +76,8 @@ pub struct ModifiedCigar {
     pub query_seq: Vec<u8>,
     /// Modified query quality scores (as bytes, Phred+33).
     pub query_qual: Vec<u8>,
+    /// Number of leading 5' query bases drained by chimeric soft-clip trimming (`0` otherwise).
+    pub lead_drained: usize,
 }
 
 #[cfg(test)]

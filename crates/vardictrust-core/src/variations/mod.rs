@@ -54,16 +54,55 @@ pub struct MnpContextKey {
     pub unwalked_cov_gap: u32,
     /// Number of contiguous upstream `Match` bases stored in `up_seq` (`0..=MNP_CTX_WINDOW`).
     pub up_len: u8,
+    /// Packed `(self_duplex, phys_orient)` flags (`bit 0 = self_duplex`, `bits 1..=2 = phys_orient`;
+    /// `0` when `!self_duplex` so non-duplex reads share buckets; occupies existing padding slot).
+    pub self_orient_flags: u8,
     /// Sanitized query bases (raw case preserved) at `pos - 1 - idx` for `idx in 0..up_len`.
     pub up_seq: [u8; MNP_CTX_WINDOW],
     /// Bit `idx` is `1` when single-base Phred quality at `pos - 1 - idx` is `>= base_qual`.
     pub up_hq_mask: u16,
     /// Bit `idx` is `1` when the read incremented `ref_coverage` at `pos - 1 - idx`.
     pub up_cov_mask: u16,
+    /// Bit `idx` is `1` when the base at `pos - 1 - idx` is `DuplexBalanced` (`Switch 42`).
+    pub up_duplex_mask: u16,
     /// Variation `qbases` anchored at `pos - 1 - idx` (`0` if none or interior to an earlier MNV).
     pub up_anchor_len: [u8; MNP_CTX_WINDOW],
     /// Bit `idx` is `1` when the variation anchored at `pos - 1 - idx` matched the reference base.
     pub up_anchor_is_ref: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<MnpContextKey>() == 48);
+
+impl MnpContextKey {
+    /// Pack `(self_duplex, phys_orient)` into [`Self::self_orient_flags`].
+    #[inline]
+    pub const fn encode_self_orient(self_duplex: bool, phys_orient: ReadOrientation) -> u8 {
+        if !self_duplex {
+            return 0;
+        }
+        let phys_bits = match phys_orient {
+            ReadOrientation::F1R2 => 1u8,
+            ReadOrientation::F2R1 => 2u8,
+            ReadOrientation::Unpaired | ReadOrientation::DuplexBalanced => 0u8,
+        };
+        0x01 | (phys_bits << 1)
+    }
+
+    /// True when the variation itself was recorded as [`ReadOrientation::DuplexBalanced`].
+    #[inline]
+    pub const fn self_is_duplex(&self) -> bool {
+        (self.self_orient_flags & 0x01) != 0
+    }
+
+    /// Underlying physical paired-end orientation (`F1R2`, `F2R1`, or `Unpaired`) of the read.
+    #[inline]
+    pub const fn phys_orient(&self) -> ReadOrientation {
+        match (self.self_orient_flags >> 1) & 0x03 {
+            1 => ReadOrientation::F1R2,
+            2 => ReadOrientation::F2R1,
+            _ => ReadOrientation::Unpaired,
+        }
+    }
 }
 
 pub type MnpObsSiteMap = IndexMap<MnpContextKey, i32, FxBuildHasher>;
@@ -1663,8 +1702,16 @@ impl Variant {
         let vtype = vtype.as_ref();
 
         let min_reads = i32::try_from(config.min_reads).unwrap_or(i32::MAX);
-        if self.frequency < config.freq
-            || self.hicnt < min_reads
+        let hs_active = self.is_hotspot && config.hotspot.is_some();
+        let (eff_freq, eff_min_reads) = match config.hotspot.as_ref().filter(|_| self.is_hotspot) {
+            Some(hs) => (
+                config.freq.min(hs.min_af),
+                hs.effective_min_vd(self.duplex_cnt).min(min_reads),
+            ),
+            None => (config.freq, min_reads),
+        };
+        if self.frequency < eff_freq
+            || self.hicnt < eff_min_reads
             || self.mean_position < config.read_pos
             || self.mean_quality < config.base_qual
         {
@@ -1723,6 +1770,7 @@ impl Variant {
         }
 
         if self.bias == "2;1"
+            && !(hs_active && self.pos_coverage <= 3)
             && self.frequency < 0.20
             && (vtype.is_empty()
                 || vtype == "SNV"

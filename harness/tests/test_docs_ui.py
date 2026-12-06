@@ -1379,7 +1379,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
 
     def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
-        """Verify 95 CLI flags across 7 groups, 49 CompatProfile switches, --orientation-bias, --noise-model, --methylation, --preset hifi|ont, and fgumi docs."""
+        """Verify 96 CLI flags across 7 groups, 49 CompatProfile switches, --hotspot, --orientation-bias, --noise-model, --methylation, --preset hifi|ont, and fgumi docs."""
         cfg_src = (REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs").read_text(encoding="utf-8")
         self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 49;", cfg_src)
         self.assertIn('"consensus_bam_compat"', cfg_src)
@@ -1396,8 +1396,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             ln for ln in cli_sec.splitlines()
             if ln.startswith("| ") and not ln.startswith("| Short ") and not ln.startswith("| :---")
         ]
-        self.assertEqual(len(flag_rows), 95, f"Expected 95 CLI flag rows across 7 groups in README.md, got {len(flag_rows)}")
-        self.assertIn(r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|annotate]", cli_sec)
+        self.assertEqual(len(flag_rows), 96, f"Expected 96 CLI flag rows across 7 groups in README.md, got {len(flag_rows)}")
+        self.assertIn(r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|learn[:MAX_FDR]\|annotate\|off]", cli_sec)
+        self.assertIn(r"--hotspot[=FILE\|builtin[:MIN_AF:MIN_VD]]", cli_sec)
         self.assertIn(r"--noise-model[=MAX_ERRP\|annotate\|off]", cli_sec)
         self.assertIn("`--methylation`", cli_sec)
         self.assertIn("`--preset`", cli_sec)
@@ -1407,8 +1408,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         roadmap = (REPO_ROOT / "ROADMAP.md").read_text(encoding="utf-8")
         migration = (REPO_ROOT / "docs" / "migration.md").read_text(encoding="utf-8")
         wiki_home = (REPO_ROOT / "wiki" / "Home.md").read_text(encoding="utf-8")
-        self.assertIn("--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]", roadmap)
-        self.assertIn("--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]", wiki_home)
+        self.assertIn("--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]", roadmap)
+        self.assertIn("--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]", wiki_home)
+        self.assertIn("--hotspot", roadmap)
+        self.assertIn("--hotspot", migration)
+        self.assertIn("--hotspot", wiki_home)
 
         for rel_name, doc_text in (
             ("README.md", readme),
@@ -1443,6 +1447,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 "crates/vardictrust/src/cli.rs",
                 "crates/vardictrust/src/completions_man.rs",
                 "README.md",
+                "CITATION.cff",
                 "ROADMAP.md",
                 "AGENTS.md",
                 "CHANGELOG.md",
@@ -1496,6 +1501,45 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 any("crates/vardictrust-core/src/lib.rs" in e and "stale 41/42/48 CompatProfile switch count" in e for e in lib_probe_errs),
                 f"Expected lib.rs stale 42 config::CompatProfile doc comment to be rejected, got {lib_probe_errs}",
             )
+            (td_p / "crates/vardictrust-core/src/lib.rs").write_text(orig_lib_rs, encoding="utf-8")
+
+            orig_cff = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+            (td_p / "CITATION.cff").write_text(
+                orig_cff.replace("49 CompatProfile switches", "42 CompatProfile switches"),
+                encoding="utf-8",
+            )
+            cff_probe_errs: list[str] = []
+            crc_mod.check_cli_and_migration_surfaces(td_p, cff_probe_errs)
+            self.assertTrue(
+                any("CITATION.cff" in e and "49 CompatProfile switches" in e for e in cff_probe_errs),
+                f"Expected stale 42 CompatProfile switches in CITATION.cff to be rejected, got {cff_probe_errs}",
+            )
+            # Negative regression probe: swapping the first two `references:` entries in CITATION.cff
+            # (moving Lai et al. 2016 `10.1093/nar/gkw227` to entry #2) must fail primacy check!
+            refs_hdr = "\nreferences:\n"
+            cff_head, cff_refs = orig_cff.split(refs_hdr, 1)
+            ref_blocks = cff_refs.split("\n  - type: ")
+            # ref_blocks[0] starts with "  - type: article\n...", ref_blocks[1] is second entry
+            first_entry = ref_blocks[0].removeprefix("  - type: ")
+            second_entry = ref_blocks[1]
+            swapped_refs = (
+                "  - type: "
+                + second_entry
+                + "\n  - type: "
+                + first_entry
+                + "".join("\n  - type: " + b for b in ref_blocks[2:])
+            )
+            (td_p / "CITATION.cff").write_text(cff_head + refs_hdr + swapped_refs, encoding="utf-8")
+            primacy_errs: list[str] = []
+            crc_mod.check_cli_and_migration_surfaces(td_p, primacy_errs)
+            self.assertTrue(
+                any(
+                    "CITATION.cff" in e and "10.1093/nar/gkw227 primacy" in e
+                    for e in primacy_errs
+                ),
+                f"Expected swapped first CITATION.cff reference entry to fail Lai 2016 primacy check, got {primacy_errs}",
+            )
+            (td_p / "CITATION.cff").write_text(orig_cff, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

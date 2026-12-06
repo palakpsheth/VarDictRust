@@ -10,6 +10,7 @@ use vardictrust_core::config::{
     Config, OrientationBiasConfig, VcfThreshold, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
     COMPAT_VARDICTJAVA_1_8_3,
 };
+use vardictrust_core::hotspot::{parse_hotspot_bytes, parse_hotspot_spec};
 use vardictrust_core::noise::{parse_noise_model_spec, NoiseModelConfig};
 use vardictrust_core::regions::{
     parse_bed_from_reader, parse_region_flag, resolve_preset_col_gene,
@@ -141,15 +142,21 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
             assert!(q_thr.value >= 0.0 && q_thr.value <= cur_qmean);
         }
     }
-    preset_cfg.orientation_bias = match data.get(3).copied().unwrap_or(0) % 4 {
+    preset_cfg.orientation_bias = match data.get(3).copied().unwrap_or(0) % 6 {
         0 => None,
         1 => Some(OrientationBiasConfig::default()),
         2 => Some(OrientationBiasConfig::annotate()),
+        3 => Some(OrientationBiasConfig::learned()),
+        4 => Some(OrientationBiasConfig::off()),
         _ => Some(OrientationBiasConfig {
             max_af: f64::from(data.get(4).copied().unwrap_or(10) % 101) / 100.0,
             min_sob: f64::from(data.get(5).copied().unwrap_or(80) % 101) / 100.0,
             max_obp: f64::from(data.get(6).copied().unwrap_or(1) % 101) / 100.0,
-            filter_enabled: (data.get(7).copied().unwrap_or(1) & 1) != 0,
+            mode: if (data.get(7).copied().unwrap_or(1) & 1) != 0 {
+                vardictrust_core::config::OrientationBiasMode::Fixed
+            } else {
+                vardictrust_core::config::OrientationBiasMode::AnnotateOnly
+            },
         }),
     };
     assert!(preset_cfg.validate_vcf_thresholds().is_ok());
@@ -160,7 +167,7 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
         max_af: if (data[0] & 1) == 0 { 1.5 } else { f64::NAN },
         min_sob: 0.80,
         max_obp: 0.01,
-        filter_enabled: true,
+        mode: vardictrust_core::config::OrientationBiasMode::Fixed,
     });
     assert!(bad_ob_cfg.validate_vcf_thresholds().is_err());
     let mut bad_nm_cfg = preset_cfg.clone();
@@ -301,10 +308,12 @@ fuzz_target!(|data: &[u8]| {
         &chromosomes_lengths,
         zero_override,
     );
+    let _ = parse_hotspot_bytes(payload);
 
     if let Ok(region_str) = std::str::from_utf8(payload) {
         for (idx, line) in region_str.lines().take(8).enumerate() {
             let _ = parse_region_flag(line, &config, &chromosomes_lengths);
+            let _ = parse_hotspot_spec(line);
             if idx == 0 && line.len() <= 128 {
                 let hla_probe = format!("HLA-A*01:01:01:01:{line}");
                 let _ = parse_region_flag(&hla_probe, &config, &chromosomes_lengths);

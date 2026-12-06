@@ -931,7 +931,7 @@ impl<'a> ToVarsBuilder<'a> {
         self.sort_variants(&mut var);
         let maxfreq = self.collect_vars_into(&mut target_vars, target_pos, &mut var);
 
-        if self.should_drop_low_freq(maxfreq) {
+        if self.should_drop_low_freq_at(target_pos, maxfreq) {
             return None;
         }
 
@@ -1101,6 +1101,11 @@ impl<'a> ToVarsBuilder<'a> {
             let mut ref_buf = [0u8; 4];
             let ref_base_str: &str = (ref_base as char).encode_utf8(&mut ref_buf);
 
+            let is_hs_window = self
+                .config
+                .hotspot_catalog
+                .as_deref()
+                .is_some_and(|hc| hc.overlaps_position_window(&self.region.chr, position));
             let mut maxfreq = 0.0;
             let mut non_ref_rows = 0usize;
             let mut all_non_ref_doomed = true;
@@ -1110,8 +1115,17 @@ impl<'a> ToVarsBuilder<'a> {
                     if tvar.frequency > maxfreq {
                         maxfreq = tvar.frequency;
                     }
+                    let eff_min_reads = if is_hs_window {
+                        self.config
+                            .hotspot
+                            .as_ref()
+                            .map_or(1, |h| h.effective_min_vd(tvar.duplex_cnt))
+                            .min(min_reads)
+                    } else {
+                        min_reads
+                    };
                     if all_non_ref_doomed
-                        && !(tvar.hicnt < min_reads
+                        && !(tvar.hicnt < eff_min_reads
                             || tvar.mean_position < self.config.read_pos
                             || tvar.mean_quality < self.config.base_qual)
                     {
@@ -1120,7 +1134,7 @@ impl<'a> ToVarsBuilder<'a> {
                 }
             }
 
-            if self.should_drop_low_freq(maxfreq) {
+            if self.should_drop_low_freq_at(position, maxfreq) {
                 if !var.is_empty() {
                     let _ = crate::variations::get_or_put_vars(&mut aligned_variants, position);
                 }
@@ -1172,11 +1186,30 @@ impl<'a> ToVarsBuilder<'a> {
     }
 
     #[inline]
-    fn should_drop_low_freq(&self, maxfreq: f64) -> bool {
-        !self.config.pileup
-            && maxfreq <= self.config.freq
-            && self.config.amplicon.is_none()
-            && !self.config.bam.contains('|')
+    fn should_drop_low_freq_at(&self, position: i32, maxfreq: f64) -> bool {
+        if self.config.pileup || self.config.amplicon.is_some() || self.config.bam.contains('|') {
+            return false;
+        }
+        if maxfreq <= 0.0 {
+            return self.config.freq >= 0.0;
+        }
+        if let Some(hs_min_af) = self
+            .config
+            .hotspot
+            .as_ref()
+            .filter(|_| {
+                self.config
+                    .hotspot_catalog
+                    .as_deref()
+                    .is_some_and(|hc| hc.overlaps_position_window(&self.region.chr, position))
+            })
+            .map(|h| h.min_af)
+        {
+            if hs_min_af < self.config.freq {
+                return maxfreq < hs_min_af;
+            }
+        }
+        maxfreq <= self.config.freq
     }
 
     #[inline]
@@ -3268,6 +3301,10 @@ impl<'a> ToVarsBuilder<'a> {
                 vref.ref_hp2 = var_ref_hp2;
                 vref.ref_meth_sum = var_ref_meth_sum;
                 vref.ref_meth_cnt = var_ref_meth_cnt;
+                if let Some(ref hc) = self.config.hotspot_catalog {
+                    vref.is_hotspot =
+                        hc.matches_variant(&self.region.chr, vref, Some(self.reference));
+                }
 
                 let ref_bias = variations_at_pos
                     .ref_variant

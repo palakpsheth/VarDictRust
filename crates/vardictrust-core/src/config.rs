@@ -51,7 +51,11 @@ pub enum CompatTarget {
     /// Exact VarDictJava v1.8.3 (`0886261`) + `var2vcf_*.pl` (`009e017`) output parity (`--compat=vardictjava`).
     #[default]
     VardictJava183,
-    /// Compatibility off (`--compat=off`): enables all 49 [`CompatProfile`] accuracy, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
+    V1_1,
+    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): enables switches `1..=49` and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    V1_2,
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=49`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -59,6 +63,8 @@ impl std::fmt::Display for CompatTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::VardictJava183 => f.write_str("vardictjava"),
+            Self::V1_1 => f.write_str("v1.1"),
+            Self::V1_2 => f.write_str("v1.2"),
             Self::Off => f.write_str("off"),
         }
     }
@@ -70,6 +76,8 @@ impl CompatTarget {
     pub const fn profile(self) -> CompatProfile {
         match self {
             Self::VardictJava183 => COMPAT_VARDICTJAVA_1_8_3,
+            Self::V1_1 => COMPAT_V1_1,
+            Self::V1_2 => COMPAT_V1_2,
             Self::Off => COMPAT_OFF,
         }
     }
@@ -234,6 +242,67 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     sv_downstream_vcf_interop: false,
 };
 
+/// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=49` disabled.
+pub const COMPAT_V1_1: CompatProfile = CompatProfile {
+    target: CompatTarget::V1_1,
+    sanitize_sample_info: true,
+    standard_dup_symbolic_alt: true,
+    shift3_3prime_alleles: true,
+    strict_region_bounds: true,
+    suppress_pileup_sentinels: true,
+    live_duprate: true,
+    preserve_mixed_sex_contigs: true,
+    cigar_homopolymer_merge: true,
+    eqx_cigar_read_length: true,
+    preserve_discordant_svs: true,
+    mark_dup_sv_inclusive_end: true,
+    sv_lazy_mate_pileup: true,
+    exact_binary_half_even: true,
+    reconcile_vd_dp: true,
+    coordinate_sorted_vars: true,
+    exact_35_overlap: true,
+    exact_cigar_dlen_match: true,
+    somatic_continue_after_bad_var: true,
+    adaptor_all_consensus_dirs: true,
+    canonical_sv_vcf_anchoring: true,
+    paired_somatic_amplicon: true,
+    cigar_strip_outer_hard_clips: true,
+    nonnegative_subtracted_means: true,
+    reconcile_strand_and_hq_sums: true,
+    reconcile_rd_vd_dp: true,
+    sanitize_iupac_alt_alleles: true,
+    sv_respect_min_len: true,
+    pileup_preserve_shifted_ref: true,
+    recompute_vartype_after_adj_complex: true,
+    strict_vcf_ad_number_r: true,
+    omit_nonsv_vcf_end: true,
+    canonical_vcf_gt: true,
+    sclip_majority_count_first: false,
+    mate_overlap_both_strands: false,
+    canonical_vcf_complex_left_align: false,
+    somatic_reconcile_split_alleles: false,
+    adj_snv_full_sclip_match: false,
+    indel_only_shift3: false,
+    somatic_loh_homozygous_alt: false,
+    mnp_exact_right_fold: false,
+    strict_unspanned_lgins_stitch: false,
+    consensus_bam_compat: false,
+    insertion_hicov_and_local_amp_dp: false,
+    mnp_cis_haplotype_phasing: false,
+    complex_indel_and_lgins_concordance: false,
+    spliced_overhang_and_homopolymer_filter: false,
+    somatic_multiallelic_loh_rescue: false,
+    continuous_pstd_qstd: false,
+    sv_downstream_vcf_interop: false,
+};
+
+/// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) enabling switches `1..=49`.
+pub const COMPAT_V1_2: CompatProfile = CompatProfile {
+    target: CompatTarget::V1_2,
+    ..COMPAT_OFF
+};
+
 /// Compatibility-off profile (`--compat=off`) enabling all 49 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), and SV downstream interop fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
@@ -309,6 +378,18 @@ pub struct CompatSwitchSpec {
 }
 
 impl CompatProfile {
+    /// Return the immutable `v1.1` compatibility profile (`1..=32` switches).
+    #[inline]
+    pub const fn v1_1() -> Self {
+        COMPAT_V1_1
+    }
+
+    /// Return the immutable `v1.2` compatibility profile (`1..=49` switches).
+    #[inline]
+    pub const fn v1_2() -> Self {
+        COMPAT_V1_2
+    }
+
     /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=49` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
@@ -707,7 +788,7 @@ impl CompatProfile {
 ///
 /// Returns [`crate::types::VardictError::Unsupported`] (`Err(VardictError::Unsupported(...))`)
 /// when `raw` is not a recognized compatibility target (`vardictjava`, `vardictjava-1.8.3`,
-/// `1.8.3`, or `off`).
+/// `1.8.3`, `v1.1`, `1.1`, `v1.2`, `1.2`, or `off`).
 pub fn parse_compat_target(raw: &str) -> Result<CompatTarget, crate::types::VardictError> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("vardictjava")
@@ -715,11 +796,15 @@ pub fn parse_compat_target(raw: &str) -> Result<CompatTarget, crate::types::Vard
         || trimmed == "1.8.3"
     {
         Ok(CompatTarget::VardictJava183)
+    } else if trimmed.eq_ignore_ascii_case("v1.1") || trimmed == "1.1" {
+        Ok(CompatTarget::V1_1)
+    } else if trimmed.eq_ignore_ascii_case("v1.2") || trimmed == "1.2" {
+        Ok(CompatTarget::V1_2)
     } else if trimmed.eq_ignore_ascii_case("off") {
         Ok(CompatTarget::Off)
     } else {
         Err(crate::types::VardictError::Unsupported(format!(
-            "--compat {raw} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3') or 'off'"
+            "--compat {raw} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1', 'v1.2', or 'off'"
         )))
     }
 }
@@ -821,19 +906,20 @@ pub fn parse_workflow_preset(raw: &str) -> Result<WorkflowPreset, crate::types::
     }
 }
 
+pub use crate::orientation::OrientationBiasMode;
+
 /// Configuration for `F1R2`/`F2R1` read-pair orientation-bias VCF annotation and filtering
-/// (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`, `Issue #96`).
+/// (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]`, `Issue #96`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrientationBiasConfig {
-    /// Exclusive upper `AF` threshold (`af_r < max_af`; default: `0.10`).
+    /// Exclusive upper `AF` threshold (`af_r < max_af`; default: `0.10`) for [`OrientationBiasMode::Fixed`].
     pub max_af: f64,
-    /// Inclusive lower symmetric orientation-bias threshold (`sob_r >= min_sob`; default: `0.80`).
+    /// Inclusive lower symmetric orientation-bias threshold (`sob_r >= min_sob`; default: `0.80`) for [`OrientationBiasMode::Fixed`].
     pub min_sob: f64,
-    /// Exclusive upper Fisher two-sided `OBP` threshold (`obp_r < max_obp`; default: `0.01`).
+    /// Exclusive upper Fisher two-sided `OBP` threshold (`obp_r < max_obp`; default: `0.01`) for [`OrientationBiasMode::Fixed`].
     pub max_obp: f64,
-    /// When `true`, emit `##FILTER=<ID=OrientationBias,...>` and apply `FILTER=OrientationBias`;
-    /// when `false` (`--orientation-bias=annotate`), annotate `OBP`/`SOB`/`F1R2`/`F2R1` only.
-    pub filter_enabled: bool,
+    /// Operating mode (`Off`, `Fixed`, `AnnotateOnly`, or `Learned { max_fdr }`).
+    pub mode: OrientationBiasMode,
 }
 
 impl Default for OrientationBiasConfig {
@@ -843,12 +929,23 @@ impl Default for OrientationBiasConfig {
             max_af: 0.10,
             min_sob: 0.80,
             max_obp: 0.01,
-            filter_enabled: true,
+            mode: OrientationBiasMode::Fixed,
         }
     }
 }
 
 impl OrientationBiasConfig {
+    /// Explicitly disabled configuration (`--orientation-bias=off`), overriding preset defaults.
+    #[inline]
+    pub const fn off() -> Self {
+        Self {
+            max_af: 0.10,
+            min_sob: 0.80,
+            max_obp: 0.01,
+            mode: OrientationBiasMode::Off,
+        }
+    }
+
     /// Annotation-only configuration (`--orientation-bias=annotate`): emits `OBP`, `SOB`,
     /// `F1R2`, and `F2R1` without stamping `FILTER=OrientationBias`.
     #[inline]
@@ -857,19 +954,69 @@ impl OrientationBiasConfig {
             max_af: 0.10,
             min_sob: 0.80,
             max_obp: 0.01,
-            filter_enabled: false,
+            mode: OrientationBiasMode::AnnotateOnly,
         }
+    }
+
+    /// Sample-adaptive `NetAsym` 12-channel MAP EM configuration (`--orientation-bias=learn`,
+    /// default in `--preset wes|ctdna`) with `max_fdr = 0.05`.
+    #[inline]
+    pub const fn learned() -> Self {
+        Self::learned_with_fdr(crate::orientation::DEFAULT_LEARNED_MAX_FDR)
+    }
+
+    /// Sample-adaptive `NetAsym` 12-channel MAP EM configuration with custom `max_fdr` (`--orientation-bias=learn:MAX_FDR`).
+    #[inline]
+    pub const fn learned_with_fdr(max_fdr: f64) -> Self {
+        Self {
+            max_af: 0.10,
+            min_sob: 0.80,
+            max_obp: 0.01,
+            mode: OrientationBiasMode::Learned { max_fdr },
+        }
+    }
+
+    /// Returns `true` unless `mode` is [`OrientationBiasMode::Off`].
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.mode, OrientationBiasMode::Off)
+    }
+
+    /// Returns `true` when `##FILTER=<ID=OrientationBias,...>` and `FILTER=OrientationBias` are enabled.
+    #[inline]
+    pub const fn filter_enabled(&self) -> bool {
+        matches!(
+            self.mode,
+            OrientationBiasMode::Fixed | OrientationBiasMode::Learned { .. }
+        )
+    }
+
+    /// Returns `true` when `mode` is [`OrientationBiasMode::Learned`].
+    #[inline]
+    pub const fn is_learned(&self) -> bool {
+        matches!(self.mode, OrientationBiasMode::Learned { .. })
     }
 }
 
 impl std::fmt::Display for OrientationBiasConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if !self.filter_enabled {
-            f.write_str("annotate")
-        } else if *self == Self::default() {
-            f.write_str("0.10:0.80:0.01")
-        } else {
-            write!(f, "{}:{}:{}", self.max_af, self.min_sob, self.max_obp)
+        match self.mode {
+            OrientationBiasMode::Off => f.write_str("off"),
+            OrientationBiasMode::AnnotateOnly => f.write_str("annotate"),
+            OrientationBiasMode::Learned { max_fdr } => {
+                if max_fdr.to_bits() == crate::orientation::DEFAULT_LEARNED_MAX_FDR.to_bits() {
+                    f.write_str("learn")
+                } else {
+                    write!(f, "learn:{max_fdr}")
+                }
+            }
+            OrientationBiasMode::Fixed => {
+                if *self == Self::default() {
+                    f.write_str("0.10:0.80:0.01")
+                } else {
+                    write!(f, "{}:{}:{}", self.max_af, self.min_sob, self.max_obp)
+                }
+            }
         }
     }
 }
@@ -885,8 +1032,8 @@ impl std::str::FromStr for OrientationBiasConfig {
 
 /// Parse a `--orientation-bias[=SPEC]` argument into [`OrientationBiasConfig`].
 ///
-/// Accepts case-insensitive `"annotate"` or exact 3-part `"MAX_AF:MIN_SOB:MAX_OBP"` where
-/// each component is a finite `f64` in `[0.0, 1.0]`.
+/// Accepts case-insensitive `"off"`, `"annotate"`, `"learn"`, `"learn:<MAX_FDR>"`, or
+/// exact 3-part `"MAX_AF:MIN_SOB:MAX_OBP"` where each float component is finite in `[0.0, 1.0]`.
 ///
 /// # Errors
 ///
@@ -899,21 +1046,21 @@ pub fn parse_orientation_bias_spec(
         let sanitized =
             crate::util::SanitizedBytes(input.as_bytes().get(..64).unwrap_or(input.as_bytes()));
         crate::types::VardictError::Parse(format!(
-            "Invalid --orientation-bias '{sanitized}': expected 'MAX_AF:MIN_SOB:MAX_OBP' with finite values in [0.0, 1.0] or 'annotate'"
+            "Invalid --orientation-bias '{sanitized}': expected 'MAX_AF:MIN_SOB:MAX_OBP', 'learn[:MAX_FDR]', 'annotate', or 'off' with finite values in [0.0, 1.0]"
         ))
     };
     if s.is_empty() || s.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(invalid_err(s));
     }
+    if s.eq_ignore_ascii_case("off") {
+        return Ok(OrientationBiasConfig::off());
+    }
     if s.eq_ignore_ascii_case("annotate") {
         return Ok(OrientationBiasConfig::annotate());
     }
-    let mut parts = s.split(':');
-    let (Some(p_af), Some(p_sob), Some(p_obp), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(invalid_err(s));
-    };
+    if s.eq_ignore_ascii_case("learn") {
+        return Ok(OrientationBiasConfig::learned());
+    }
     let parse_unit = |tok: &str| -> Result<f64, crate::types::VardictError> {
         let (val, _) = validate_vcf_nonneg_float_token(tok).map_err(|_| invalid_err(s))?;
         if val > 1.0 {
@@ -921,11 +1068,22 @@ pub fn parse_orientation_bias_spec(
         }
         Ok(val)
     };
+    if let Some((lhs, rhs)) = s.split_once(':') {
+        if lhs.eq_ignore_ascii_case("learn") {
+            return Ok(OrientationBiasConfig::learned_with_fdr(parse_unit(rhs)?));
+        }
+    }
+    let mut parts = s.split(':');
+    let (Some(p_af), Some(p_sob), Some(p_obp), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid_err(s));
+    };
     Ok(OrientationBiasConfig {
         max_af: parse_unit(p_af)?,
         min_sob: parse_unit(p_sob)?,
         max_obp: parse_unit(p_obp)?,
-        filter_enabled: true,
+        mode: OrientationBiasMode::Fixed,
     })
 }
 
@@ -1135,6 +1293,10 @@ pub struct Config {
     pub methylation: bool,
     /// Calibrated Beta-Binomial polymer-stutter VCF annotation (`INFO/ERRP`) and filtering (`FILTER=PolymerNoise`; `--noise-model[=MAX_ERRP|annotate|off]`, enabled by default in `Config::from_preset(Hifi | Ont)`).
     pub noise_model: Option<crate::noise::NoiseModelConfig>,
+    /// Opt-in somatic hotspot rescue & `INFO/HOTSPOT` annotation (`--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]`, `Policy B`).
+    pub hotspot: Option<crate::hotspot::HotspotConfig>,
+    /// Pre-validated shared [`crate::hotspot::HotspotCatalog`] populated once at pipeline startup when `hotspot.is_some()`.
+    pub hotspot_catalog: Option<std::sync::Arc<crate::hotspot::HotspotCatalog>>,
 }
 
 impl Default for Config {
@@ -1240,6 +1402,8 @@ impl Default for Config {
             orientation_bias: None,
             methylation: false,
             noise_model: None,
+            hotspot: None,
+            hotspot_catalog: None,
         }
     }
 }
@@ -1344,6 +1508,7 @@ impl Config {
                 cfg.vcf_af = Some(VcfThreshold::new(0.02));
                 cfg.vcf_min_depth = Some(VcfThreshold::new(20));
                 cfg.vcf_min_vd = Some(VcfThreshold::new(4));
+                cfg.orientation_bias = Some(OrientationBiasConfig::learned());
             }
             WorkflowPreset::Amplicon => {
                 cfg.amplicon = Some("10:0.95".to_string());
@@ -1359,6 +1524,7 @@ impl Config {
                 cfg.vcf_min_depth = Some(VcfThreshold::new(100));
                 cfg.vcf_min_vd = Some(VcfThreshold::new(4));
                 cfg.vcf_qmean = Some(VcfThreshold::new(25.0));
+                cfg.orientation_bias = Some(OrientationBiasConfig::learned());
             }
             WorkflowPreset::Hifi => {
                 cfg.freq = 0.10;
@@ -1392,6 +1558,27 @@ impl Config {
             }
         }
         cfg
+    }
+
+    /// Active non-`Off` orientation-bias configuration, if enabled.
+    #[inline]
+    pub const fn active_orientation_bias(&self) -> Option<OrientationBiasConfig> {
+        match self.orientation_bias {
+            Some(ob) if ob.is_active() => Some(ob),
+            _ => None,
+        }
+    }
+
+    /// True when sample-adaptive `NetAsym` 12-channel MAP EM orientation bias (`Learned`) is active.
+    #[inline]
+    pub const fn has_learned_orientation_bias(&self) -> bool {
+        matches!(
+            self.orientation_bias,
+            Some(OrientationBiasConfig {
+                mode: OrientationBiasMode::Learned { .. },
+                ..
+            })
+        )
     }
 
     /// True when `self.preset` selects a long-read workflow (`WorkflowPreset::Hifi` or `WorkflowPreset::Ont`).
@@ -1561,6 +1748,12 @@ impl Config {
             }
         }
 
+        if self
+            .orientation_bias
+            .is_some_and(|ob| matches!(ob.mode, OrientationBiasMode::Off))
+        {
+            self.orientation_bias = None;
+        }
         if let Some(ref mut ob) = self.orientation_bias {
             for (field, val) in [
                 ("orientation_bias.max_af", &mut ob.max_af),
@@ -1576,6 +1769,16 @@ impl Config {
                     *val = 0.0;
                 }
             }
+            if let OrientationBiasMode::Learned { ref mut max_fdr } = ob.mode {
+                if !max_fdr.is_finite() || !(0.0..=1.0).contains(max_fdr) {
+                    return Err(crate::types::VardictError::Parse(format!(
+                        "Invalid orientation_bias.max_fdr '{max_fdr}': must be a finite number in [0.0, 1.0]"
+                    )));
+                }
+                if *max_fdr == 0.0 {
+                    *max_fdr = 0.0;
+                }
+            }
         }
 
         if let Some(ref mut nm) = self.noise_model {
@@ -1587,6 +1790,22 @@ impl Config {
             }
             if nm.max_errp == 0.0 {
                 nm.max_errp = 0.0;
+            }
+        }
+
+        if let Some(ref hs) = self.hotspot {
+            if !hs.min_af.is_finite() || hs.min_af <= 0.0 || hs.min_af > 1.0 {
+                return Err(crate::types::VardictError::Parse(format!(
+                    "Invalid hotspot.min_af '{}': must be a finite number in (0.0, 1.0]",
+                    hs.min_af
+                )));
+            }
+            if let Some(min_vd) = hs.min_vd_override {
+                if min_vd < 1 {
+                    return Err(crate::types::VardictError::Parse(format!(
+                        "Invalid hotspot.min_vd '{min_vd}': must be >= 1"
+                    )));
+                }
             }
         }
 
@@ -2281,7 +2500,7 @@ mod tests {
                 "expected VardictError::Unsupported for {bad:?}, got {err:?}"
             );
             let expected_msg = format!(
-                "--compat {bad} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3') or 'off'"
+                "--compat {bad} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1', 'v1.2', or 'off'"
             );
             assert_eq!(err.to_string(), format!("unsupported: {expected_msg}"));
         }
@@ -3227,7 +3446,11 @@ mod tests {
             assert_eq!(short_cfg.seam_halo_bp(), SHORT_READ_SPLIT_TILE_SEAM_HALO_BP);
             assert_eq!(short_cfg.effective_realign_window(151), 151);
             assert_eq!(short_cfg.effective_realign_window(25_000), 25_000);
-            assert!(short_cfg.orientation_bias.is_none());
+            assert_eq!(
+                short_cfg.orientation_bias,
+                matches!(short_preset, WorkflowPreset::Wes | WorkflowPreset::Ctdna)
+                    .then_some(OrientationBiasConfig::learned())
+            );
             assert!(short_cfg.noise_model.is_none());
             assert!(short_cfg.vcf_pstd_filter);
         }
@@ -3302,7 +3525,7 @@ mod tests {
                 max_af: 0.10,
                 min_sob: 0.80,
                 max_obp: 0.01,
-                filter_enabled: true,
+                mode: OrientationBiasMode::Fixed,
             }
         );
         let ob_ann = OrientationBiasConfig::annotate();
@@ -3312,8 +3535,32 @@ mod tests {
                 max_af: 0.10,
                 min_sob: 0.80,
                 max_obp: 0.01,
-                filter_enabled: false,
+                mode: OrientationBiasMode::AnnotateOnly,
             }
+        );
+        let ob_learn = OrientationBiasConfig::learned();
+        assert_eq!(ob_learn.to_string(), "learn");
+        assert_eq!(
+            ob_learn
+                .to_string()
+                .parse::<OrientationBiasConfig>()
+                .unwrap(),
+            ob_learn
+        );
+        let ob_learn_fdr = OrientationBiasConfig::learned_with_fdr(0.02);
+        assert_eq!(ob_learn_fdr.to_string(), "learn:0.02");
+        assert_eq!(
+            ob_learn_fdr
+                .to_string()
+                .parse::<OrientationBiasConfig>()
+                .unwrap(),
+            ob_learn_fdr
+        );
+        let ob_off = OrientationBiasConfig::off();
+        assert_eq!(ob_off.to_string(), "off");
+        assert_eq!(
+            ob_off.to_string().parse::<OrientationBiasConfig>().unwrap(),
+            ob_off
         );
         assert_eq!(ob_def.to_string(), "0.10:0.80:0.01");
         assert_eq!(
@@ -3332,13 +3579,21 @@ mod tests {
         assert_eq!(parse_orientation_bias_spec("annotate").unwrap(), ob_ann);
         assert_eq!(parse_orientation_bias_spec("ANNOTATE").unwrap(), ob_ann);
         assert_eq!(parse_orientation_bias_spec("Annotate").unwrap(), ob_ann);
+        assert_eq!(parse_orientation_bias_spec("learn").unwrap(), ob_learn);
+        assert_eq!(parse_orientation_bias_spec("LEARN").unwrap(), ob_learn);
+        assert_eq!(
+            parse_orientation_bias_spec("learn:0.02").unwrap(),
+            ob_learn_fdr
+        );
+        assert_eq!(parse_orientation_bias_spec("off").unwrap(), ob_off);
+        assert_eq!(parse_orientation_bias_spec("OFF").unwrap(), ob_off);
         assert_eq!(
             parse_orientation_bias_spec("0.20:0.75:0.05").unwrap(),
             OrientationBiasConfig {
                 max_af: 0.20,
                 min_sob: 0.75,
                 max_obp: 0.05,
-                filter_enabled: true,
+                mode: OrientationBiasMode::Fixed,
             }
         );
         assert_eq!(
@@ -3347,7 +3602,7 @@ mod tests {
                 max_af: 0.0,
                 min_sob: 0.0,
                 max_obp: 0.0,
-                filter_enabled: true,
+                mode: OrientationBiasMode::Fixed,
             }
         );
         assert_eq!(
@@ -3356,12 +3611,21 @@ mod tests {
                 max_af: 1.0,
                 min_sob: 1.0,
                 max_obp: 1.0,
-                filter_enabled: true,
+                mode: OrientationBiasMode::Fixed,
             }
         );
+        let mut off_override_cfg = Config::from_preset(WorkflowPreset::Wes);
+        off_override_cfg.orientation_bias = Some(OrientationBiasConfig::off());
+        assert!(off_override_cfg.active_orientation_bias().is_none());
+        off_override_cfg.validate_vcf_thresholds().unwrap();
+        assert!(off_override_cfg.orientation_bias.is_none());
         for bad_spec in [
             "",
             "bad",
+            "learn:",
+            "learn:1.5",
+            "learn:-0.01",
+            "learn:NaN",
             "0.10:0.80",
             "0.10:0.80:0.01:0.5",
             "1.5:0.80:0.01",
@@ -3389,8 +3653,10 @@ mod tests {
             max_af: f64::NAN,
             min_sob: 0.80,
             max_obp: 0.01,
-            filter_enabled: true,
+            mode: OrientationBiasMode::Fixed,
         });
+        assert!(bad_prog_cfg.validate_vcf_thresholds().is_err());
+        bad_prog_cfg.orientation_bias = Some(OrientationBiasConfig::learned_with_fdr(1.5));
         assert!(bad_prog_cfg.validate_vcf_thresholds().is_err());
 
         let mut rec = crate::bam::SamRecord::default();
@@ -3407,5 +3673,55 @@ mod tests {
         assert_eq!(cloned_rec.consensus_depth, None);
         assert!(!cloned_rec.duplex_both_strands);
         assert_eq!(cloned_rec.consensus_mol_id, None);
+    }
+
+    /// Real-data provenance:
+    /// - Immutable `v1.1` (`1..=32`) and `v1.2` (`1..=49`) compatibility profile contract
+    ///   validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.0` cohorts.
+    #[test]
+    fn compat_v1_1_and_v1_2_profile_and_parse_contract() {
+        assert_eq!(CompatTarget::V1_1.to_string(), "v1.1");
+        assert_eq!(CompatTarget::V1_2.to_string(), "v1.2");
+        assert_eq!(CompatTarget::V1_1.profile(), COMPAT_V1_1);
+        assert_eq!(CompatTarget::V1_2.profile(), COMPAT_V1_2);
+        assert_eq!(CompatProfile::v1_1(), COMPAT_V1_1);
+        assert_eq!(CompatProfile::v1_2(), COMPAT_V1_2);
+
+        let switches = CompatProfile::all_switches();
+        assert_eq!(switches.len(), 49);
+        assert_eq!(COMPAT_V1_1.target, CompatTarget::V1_1);
+        for (idx, spec) in switches.iter().enumerate() {
+            let expected = idx < 32;
+            assert_eq!(
+                (spec.get)(&COMPAT_V1_1),
+                expected,
+                "COMPAT_V1_1 switch {} ({}) expected {expected}",
+                idx + 1,
+                spec.name
+            );
+        }
+        assert_eq!(switches[31].name, "canonical_vcf_gt");
+        assert_eq!(switches[32].name, "sclip_majority_count_first");
+        const {
+            assert!(COMPAT_V1_1.canonical_vcf_gt);
+            assert!(!COMPAT_V1_1.sclip_majority_count_first);
+        }
+
+        assert_eq!(COMPAT_V1_2.target, CompatTarget::V1_2);
+        for (idx, spec) in switches.iter().enumerate() {
+            assert!(
+                (spec.get)(&COMPAT_V1_2),
+                "COMPAT_V1_2 switch {} ({}) must be true",
+                idx + 1,
+                spec.name
+            );
+        }
+
+        for raw in ["v1.1", "V1.1", "1.1", " v1.1 "] {
+            assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_1);
+        }
+        for raw in ["v1.2", "V1.2", "1.2", " v1.2 "] {
+            assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_2);
+        }
     }
 }

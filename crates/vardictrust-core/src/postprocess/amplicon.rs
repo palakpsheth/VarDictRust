@@ -890,6 +890,14 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 refresh_vt,
                 indel_only_shift3,
             );
+            if let Some(ref hc) = config.hotspot_catalog {
+                out_variant.is_hotspot |= hc.matches_cpra(
+                    &region.chr,
+                    out_variant.start_pos,
+                    &out_variant.ref_allele,
+                    &out_variant.var_allele,
+                );
+            }
             if skip_eq_non_pileup && out_variant.ref_allele == out_variant.var_allele {
                 continue;
             }

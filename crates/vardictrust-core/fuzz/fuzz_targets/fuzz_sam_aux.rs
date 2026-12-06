@@ -10,8 +10,8 @@ use libfuzzer_sys::fuzz_target;
 use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 use vardictrust_core::bam::{RecordPreprocessor, SamRecord};
 use vardictrust_core::config::{
-    CompatProfile, Config, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
-    COMPAT_VARDICTJAVA_1_8_3,
+    CompatProfile, Config, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_V1_1,
+    COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::types::Pos1;
 
@@ -70,12 +70,14 @@ fn cached_real_qual30() -> &'static [u8] {
 }
 
 fn decode_compat(mode: u8, mask64: u64) -> CompatProfile {
-    match mode % 6 {
+    match mode % 8 {
         0 => COMPAT_VARDICTJAVA_1_8_3,
         1 => COMPAT_OFF,
-        2 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        2 => COMPAT_V1_1,
+        3 => COMPAT_V1_2,
+        4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
-        3 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
         _ => CompatProfile::from_mask(mask64),
     }
@@ -252,6 +254,10 @@ fuzz_target!(|data: &[u8]| {
                 assert!(sam_rec.sa.as_ref().is_none_or(|s| s.len() <= 65_536));
                 assert!(sam_rec.hp.is_none_or(|hp| hp == 1 || hp == 2));
                 assert!(sam_rec.ps.is_none_or(|ps| ps > 0));
+                assert!(sam_rec
+                    .consensus_bases
+                    .cd_len()
+                    .is_none_or(|n| n <= sam_rec.sequence.len()));
                 if !config.methylation {
                     assert!(sam_rec.mm.is_none() && sam_rec.ml.is_none());
                 } else if let Some(ref r) = meth_ref {

@@ -54,6 +54,7 @@ struct PosPileSlot {
     covered: bool,
     base: u8,
     is_hq_base: bool,
+    is_duplex: bool,
 }
 
 struct PendingOverlapMate {
@@ -179,20 +180,17 @@ pub(crate) fn count_aligned_query_ns(cigar: &[(u32, CigarKind)], seq: &[u8], cap
     cnt.min(cap)
 }
 
-/// Classifies a SAM/BAM record's fragment orientation (`F1R2`, `F2R1`, `DuplexBalanced`, or
-/// `Unpaired`) for `OBP`/`SOB` orientation-bias modeling and `Switch 42` duplex rescue.
+/// Classifies a SAM/BAM record's physical read-pair orientation (`F1R2`, `F2R1`, or `Unpaired`)
+/// ignoring consensus duplex tags (used as the fallback orientation when a per-base `ad`/`bd`
+/// mate overhang or high-error base is demoted from `DuplexBalanced` under `Switch 42`).
 #[inline]
-pub(crate) fn classify_read_orientation(
+pub(crate) fn classify_physical_read_orientation(
     record: &SamRecord,
-    config: &Config,
 ) -> crate::variations::ReadOrientation {
     use crate::variations::ReadOrientation;
 
     if (record.flags & 0x4) != 0 {
         return ReadOrientation::Unpaired;
-    }
-    if config.compat.consensus_bam_compat && record.duplex_both_strands {
-        return ReadOrientation::DuplexBalanced;
     }
     if (record.flags & 0x1) != 0
         && (record.flags & 0x8) == 0
@@ -231,6 +229,69 @@ pub(crate) fn classify_read_orientation(
         }
     }
     ReadOrientation::Unpaired
+}
+
+/// Classifies a SAM/BAM record's fragment orientation (`F1R2`, `F2R1`, `DuplexBalanced`, or
+/// `Unpaired`) for read-wide `SA:Z` / discordant SV accounting and `Switch 42` duplex rescue.
+#[inline]
+pub(crate) fn classify_read_orientation(
+    record: &SamRecord,
+    config: &Config,
+) -> crate::variations::ReadOrientation {
+    use crate::variations::ReadOrientation;
+
+    if (record.flags & 0x4) != 0 {
+        return ReadOrientation::Unpaired;
+    }
+    if config.compat.consensus_bam_compat {
+        let is_read_duplex = if record.consensus_bases.has_ab_depths() {
+            let seq_len = record.sequence.len();
+            (0..seq_len).any(|q| record.consensus_bases.is_base_duplex_confirmed(q, seq_len))
+        } else {
+            record.duplex_both_strands
+        };
+        if is_read_duplex {
+            return ReadOrientation::DuplexBalanced;
+        }
+    }
+    classify_physical_read_orientation(record)
+}
+
+/// Classifies a query span `[q_start ..= q_end_incl]` (`0`-based into `query_seq`, shifted by
+/// `lead_drained` if `CigarModifier` drained leading 5' chimeric bases) under `Switch 42`:
+/// - When per-base `ad`/`bd` arrays are present on `record`, promotes to `DuplexBalanced`
+///   **strictly iff every base in `[q_start ..= q_end_incl]` satisfies `ad >= 1 && bd >= 1`
+///   (`&& ac == bc` non-`N` when both `ac` and `bc` are present) AND `ae/ad <= 0.05 && be/bd <= 0.05`**,
+///   demoting single-strand `ad == 0 || bd == 0` mate overhangs or noisy bases to `phys_orient`
+///   even if read-level `aD >= 1 && bD >= 1`.
+/// - Falls back to read-level `record.duplex_both_strands` (`aD >= 1 && bD >= 1` or `XV >= 1 && XW >= 1`)
+///   **only** when per-base `ad`/`bd` arrays are absent on `record`.
+#[inline]
+pub(crate) fn classify_span_orientation(
+    record: &SamRecord,
+    config: &Config,
+    phys_orient: crate::variations::ReadOrientation,
+    lead_drained: usize,
+    q_start: usize,
+    q_end_incl: usize,
+) -> crate::variations::ReadOrientation {
+    if (record.flags & 0x4) != 0 || !config.compat.consensus_bam_compat {
+        return phys_orient;
+    }
+    let is_duplex = if record.consensus_bases.has_ab_depths() {
+        record.consensus_bases.is_span_duplex_confirmed(
+            q_start.saturating_add(lead_drained),
+            q_end_incl.saturating_add(lead_drained),
+            record.sequence.len(),
+        )
+    } else {
+        record.duplex_both_strands
+    };
+    if is_duplex {
+        crate::variations::ReadOrientation::DuplexBalanced
+    } else {
+        phys_orient
+    }
 }
 
 /// Borrowed or mutable [`Reference`] handle held by [`CigarParser`] without self-referential
@@ -1011,6 +1072,7 @@ impl<'a> CigarParser<'a> {
             strip_outer_positive_hard_clips_and_pads(&mut cigar_elements);
         }
         let mut modified_bufs: Option<(Vec<u8>, Vec<u8>)> = None;
+        let mut lead_drained: usize = 0;
 
         // Ensure long-read / ONT-UL alignments extending beyond the preloaded tile halo
         // have quantized non-overlapping `>= 64 KiB` overhang FASTA intervals loaded.
@@ -1251,6 +1313,7 @@ impl<'a> CigarParser<'a> {
                                 strip_outer_positive_hard_clips_and_pads(&mut cigar_elements);
                             }
                         }
+                        lead_drained = modified.lead_drained;
                         modified_bufs = Some((modified.query_seq, modified.query_qual));
                         self.scratch_cigar_str = modified.cigar;
                     }
@@ -1374,6 +1437,7 @@ impl<'a> CigarParser<'a> {
         let mate_unmapped = (record.flags & 0x8) != 0;
         let mapping_quality = record.mapping_quality.unwrap_or(0);
         let mapping_quality_i32 = i32::from(mapping_quality);
+        let phys_orient = classify_physical_read_orientation(record);
         let orient = classify_read_orientation(record, self.config);
         if self.config.is_long_read_preset() {
             self.cur_read_hp = record.hp.unwrap_or(0);
@@ -1652,7 +1716,8 @@ impl<'a> CigarParser<'a> {
                         query_qual,
                         &cigar_elements,
                         direction,
-                        orient,
+                        phys_orient,
+                        lead_drained,
                         read_len_match_ins_i32,
                         total_length_including_soft_clipped,
                         adjusted_nm,
@@ -1689,7 +1754,8 @@ impl<'a> CigarParser<'a> {
                         &cigar_elements,
                         ci,
                         direction,
-                        orient,
+                        phys_orient,
+                        lead_drained,
                         read_len_match_ins_i32,
                         adjusted_nm,
                         &mut start,
@@ -1717,7 +1783,8 @@ impl<'a> CigarParser<'a> {
                         &cigar_elements,
                         ci,
                         direction,
-                        orient,
+                        phys_orient,
+                        lead_drained,
                         read_len_match_ins_i32,
                         adjusted_nm,
                         &mut start,
@@ -1804,6 +1871,14 @@ impl<'a> CigarParser<'a> {
                                                 base: sanitize_ascii_base(qb),
                                                 is_hq_base: qual_phred(&query_qual, sp_qidx)
                                                     >= self.config.base_qual,
+                                                is_duplex: classify_span_orientation(
+                                                    record,
+                                                    self.config,
+                                                    phys_orient,
+                                                    lead_drained,
+                                                    sp_qidx,
+                                                    sp_qidx,
+                                                ) == crate::variations::ReadOrientation::DuplexBalanced,
                                             };
                                         }
                                     }
@@ -1866,6 +1941,7 @@ impl<'a> CigarParser<'a> {
                                             covered: true,
                                             base: sanitize_ascii_base(ch1),
                                             is_hq_base: false,
+                                            is_duplex: false,
                                         };
                                     }
                                 }
@@ -1883,6 +1959,7 @@ impl<'a> CigarParser<'a> {
                             continue;
                         }
 
+                        let iter_q_start = read_pos_inc;
                         let mut q = qual_phred(&query_qual, read_pos_inc);
                         let mut qbases: i32 = 1;
                         let mut qibases: i32 = 0;
@@ -2187,6 +2264,15 @@ impl<'a> CigarParser<'a> {
                         // Add matching/mismatched Variation (CigarParser.java:582-590)
                         if !is_trim_at_opt_t_bases {
                             let pos = start.saturating_sub(qbases).saturating_add(1);
+                            let iter_q_end = read_pos_inc.saturating_add(moffset.max(0) as usize);
+                            let span_orient = classify_span_orientation(
+                                record,
+                                self.config,
+                                phys_orient,
+                                lead_drained,
+                                iter_q_start,
+                                iter_q_end,
+                            );
                             if u32::try_from(pos)
                                 .is_ok_and(|p| p >= self.region.start.0 && p <= self.region.end.0)
                             {
@@ -2203,7 +2289,7 @@ impl<'a> CigarParser<'a> {
                                                     mapping_quality_i32,
                                                     adjusted_nm,
                                                     direction,
-                                                    orient,
+                                                    span_orient,
                                                     tags,
                                                     read_len_match_ins_i32,
                                                     nmoff,
@@ -2223,6 +2309,8 @@ impl<'a> CigarParser<'a> {
                                                             pos,
                                                             s,
                                                             read_min_cov_pos,
+                                                            span_orient,
+                                                            phys_orient,
                                                             &pos_ring,
                                                         );
                                                     }
@@ -2239,6 +2327,8 @@ impl<'a> CigarParser<'a> {
                                                             covered: true,
                                                             base: sanitize_ascii_base(ch1),
                                                             is_hq_base: is_hi,
+                                                            is_duplex: span_orient
+                                                                == crate::variations::ReadOrientation::DuplexBalanced,
                                                         };
                                                     }
                                                 }
@@ -2248,7 +2338,7 @@ impl<'a> CigarParser<'a> {
                                                     mapping_quality_i32,
                                                     adjusted_nm,
                                                     direction,
-                                                    orient,
+                                                    span_orient,
                                                     tags,
                                                     read_len_match_ins_i32,
                                                     nmoff,
@@ -2292,7 +2382,7 @@ impl<'a> CigarParser<'a> {
                                             mapping_quality_i32,
                                             adjusted_nm,
                                             direction,
-                                            orient,
+                                            span_orient,
                                             tags,
                                             read_len_match_ins_i32,
                                             nmoff,
@@ -2315,6 +2405,8 @@ impl<'a> CigarParser<'a> {
                                                     pos,
                                                     &buf_s,
                                                     read_min_cov_pos,
+                                                    span_orient,
+                                                    phys_orient,
                                                     &pos_ring,
                                                 );
                                                 let qb_usize = qbases.max(0) as usize;
@@ -2355,6 +2447,14 @@ impl<'a> CigarParser<'a> {
                                                                 &query_qual,
                                                                 q_idx,
                                                             ) >= self.config.base_qual,
+                                                            is_duplex: classify_span_orientation(
+                                                                record,
+                                                                self.config,
+                                                                phys_orient,
+                                                                lead_drained,
+                                                                q_idx,
+                                                                q_idx,
+                                                            ) == crate::variations::ReadOrientation::DuplexBalanced,
                                                         };
                                                     }
                                                 }
@@ -2481,6 +2581,14 @@ impl<'a> CigarParser<'a> {
                                                 base: sanitize_ascii_base(qb),
                                                 is_hq_base: qual_phred(&query_qual, q_idx)
                                                     >= self.config.base_qual,
+                                                is_duplex: classify_span_orientation(
+                                                    record,
+                                                    self.config,
+                                                    phys_orient,
+                                                    lead_drained,
+                                                    q_idx,
+                                                    q_idx,
+                                                ) == crate::variations::ReadOrientation::DuplexBalanced,
                                             };
                                         }
                                     }
@@ -2510,6 +2618,8 @@ impl<'a> CigarParser<'a> {
                                         covered: false,
                                         base: sanitize_ascii_base(ch1),
                                         is_hq_base: q >= self.config.base_qual,
+                                        is_duplex: span_orient
+                                            == crate::variations::ReadOrientation::DuplexBalanced,
                                     };
                                 }
                             } else {
@@ -3345,7 +3455,8 @@ impl<'a> CigarParser<'a> {
         cigar_elements: &[(u32, CigarKind)],
         ci: usize,
         direction: bool,
-        orient: crate::variations::ReadOrientation,
+        phys_orient: crate::variations::ReadOrientation,
+        lead_drained: usize,
         read_len_match_ins: i32,
         adjusted_nm: i32,
         start: &mut i32,
@@ -3614,12 +3725,26 @@ impl<'a> CigarParser<'a> {
         let region_end = i32::try_from(self.region.end.0).unwrap_or(i32::MAX);
         if *start >= region_start && *start <= region_end {
             if !in_u_rebalance {
+                let del_q_start = read_pos_inc.saturating_sub(1);
+                let del_q_end = read_pos_inc
+                    .saturating_add(multoffp)
+                    .saturating_add(*offset as usize)
+                    .min(query_seq.len().saturating_sub(1))
+                    .max(del_q_start);
+                let del_orient = classify_span_orientation(
+                    record,
+                    self.config,
+                    phys_orient,
+                    lead_drained,
+                    del_q_start,
+                    del_q_end,
+                );
                 let tags = self.read_locus_tags(*start, Some(record));
                 self.add_variation_for_deletion(
                     record.mapping_quality.unwrap_or(0) as i32,
                     adjusted_nm,
                     direction,
-                    orient,
+                    del_orient,
                     tags,
                     read_len_match_ins,
                     &desc_string,
@@ -3683,7 +3808,8 @@ impl<'a> CigarParser<'a> {
         cigar_elements: &[(u32, CigarKind)],
         ci: usize,
         direction: bool,
-        orient: crate::variations::ReadOrientation,
+        phys_orient: crate::variations::ReadOrientation,
+        lead_drained: usize,
         read_len_match_ins: i32,
         adjusted_nm: i32,
         start: &mut i32,
@@ -3955,6 +4081,25 @@ impl<'a> CigarParser<'a> {
                     }
                 }
             } else {
+                let index_of_insertion_in_query_sequence = (*read_pos_inc as i64)
+                    - 1
+                    - (i64::from(*start) - 1 - i64::from(insertion_position));
+                let anchor_q = usize::try_from(index_of_insertion_in_query_sequence.max(0))
+                    .unwrap_or(*read_pos_inc)
+                    .min(*read_pos_inc);
+                let ins_end_excl = read_pos_inc
+                    .saturating_add(cigar_element_len as usize)
+                    .saturating_add(multoffp)
+                    .saturating_add(*offset as usize);
+                let ins_q_end = ins_end_excl.saturating_sub(1).max(anchor_q);
+                let ins_orient = classify_span_orientation(
+                    record,
+                    self.config,
+                    phys_orient,
+                    lead_drained,
+                    anchor_q,
+                    ins_q_end,
+                );
                 let ins_tags = self.read_locus_tags(insertion_position, Some(record));
                 increment(
                     &mut self.position_to_insertion_count,
@@ -3968,7 +4113,7 @@ impl<'a> CigarParser<'a> {
                     ss.as_str(),
                 );
                 hv.inc_dir(direction);
-                crate::variations::util::inc_orientation(hv, orient);
+                crate::variations::util::inc_orientation(hv, ins_orient);
                 crate::variations::util::apply_locus_tags(hv, ins_tags);
                 hv.cnt = hv.cnt.saturating_add(1);
 
@@ -4002,9 +4147,6 @@ impl<'a> CigarParser<'a> {
                     self.record_overlap_desc(insertion_position, true, ss.as_str());
                 }
 
-                let index_of_insertion_in_query_sequence = (*read_pos_inc as i64)
-                    - 1
-                    - (i64::from(*start) - 1 - i64::from(insertion_position));
                 if insertion_position > position {
                     if let Ok(ins_q_idx) = usize::try_from(index_of_insertion_in_query_sequence) {
                         if let Some(sub_base) = query_seq.get(ins_q_idx).copied() {
@@ -4019,6 +4161,14 @@ impl<'a> CigarParser<'a> {
                                         .unwrap_or(33)
                                         .saturating_sub(33)
                                         as f64;
+                                    let sub_orient = classify_span_orientation(
+                                        record,
+                                        self.config,
+                                        phys_orient,
+                                        lead_drained,
+                                        ins_q_idx,
+                                        ins_q_idx,
+                                    );
                                     if let Some(tv) = get_variation_maybe(
                                         &mut self.non_insertion_variants,
                                         insertion_position,
@@ -4032,7 +4182,7 @@ impl<'a> CigarParser<'a> {
                                             record.mapping_quality.unwrap_or(0) as i32,
                                             adjusted_nm.saturating_sub(nmoff) as f64,
                                             self.config.base_qual,
-                                            orient,
+                                            sub_orient,
                                         );
                                         crate::variations::util::unapply_locus_tags(tv, ins_tags);
                                         if track_paired_rev && sub_base != b'+' {
@@ -4063,7 +4213,7 @@ impl<'a> CigarParser<'a> {
                             ref_base_str,
                         );
                         ttref.inc_dir(direction);
-                        crate::variations::util::inc_orientation(ttref, orient);
+                        crate::variations::util::inc_orientation(ttref, ins_orient);
                         crate::variations::util::apply_locus_tags(ttref, ins_tags);
                         ttref.cnt = ttref.cnt.saturating_add(1);
                         ttref.pstd = hv_pstd;
@@ -4174,12 +4324,14 @@ impl<'a> CigarParser<'a> {
     )]
     fn sclip5_high_quality_processing(
         &mut self,
+        record: &SamRecord,
         query_sequence: &[u8],
         mapping_quality: i32,
         query_quality: &[u8],
         number_of_mismatches: i32,
         dir: bool,
-        orient: crate::variations::ReadOrientation,
+        phys_orient: crate::variations::ReadOrientation,
+        lead_drained: usize,
         tags: crate::variations::util::ReadLocusTags,
         sum_of_read_qualities: i64,
         number_of_high_quality_bases: i32,
@@ -4219,6 +4371,14 @@ impl<'a> CigarParser<'a> {
                 let nt_cnt = cnts.entry(ch).or_default();
                 *nt_cnt = nt_cnt.saturating_add(1);
 
+                let base_orient = classify_span_orientation(
+                    record,
+                    self.config,
+                    phys_orient,
+                    lead_drained,
+                    si_usize,
+                    si_usize,
+                );
                 let seq_variation = get_variation_from_seq(sclip, idx, ch);
                 crate::variations::util::add_cnt(
                     seq_variation,
@@ -4228,11 +4388,23 @@ impl<'a> CigarParser<'a> {
                     mapping_quality,
                     number_of_mismatches as f64,
                     self.config.base_qual,
-                    orient,
+                    base_orient,
                 );
                 crate::variations::util::apply_locus_tags(seq_variation, tags);
                 si -= 1;
             }
+            let hq_q_hi = (cigar_element_len as usize).saturating_sub(1);
+            let hq_q_lo = (cigar_element_len as usize)
+                .saturating_sub(record_hq_cap.max(1) as usize)
+                .min(hq_q_hi);
+            let clip_orient = classify_span_orientation(
+                record,
+                self.config,
+                phys_orient,
+                lead_drained,
+                hq_q_lo,
+                hq_q_hi,
+            );
             crate::variations::util::add_cnt(
                 &mut sclip.variation,
                 dir,
@@ -4241,7 +4413,7 @@ impl<'a> CigarParser<'a> {
                 mapping_quality,
                 number_of_mismatches as f64,
                 self.config.base_qual,
-                orient,
+                clip_orient,
             );
             crate::variations::util::apply_locus_tags(&mut sclip.variation, tags);
         }
@@ -4253,12 +4425,14 @@ impl<'a> CigarParser<'a> {
     )]
     fn sclip3_high_quality_processing(
         &mut self,
+        record: &SamRecord,
         query_sequence: &[u8],
         mapping_quality: i32,
         query_quality: &[u8],
         number_of_mismatches: i32,
         dir: bool,
-        orient: crate::variations::ReadOrientation,
+        phys_orient: crate::variations::ReadOrientation,
+        lead_drained: usize,
         tags: crate::variations::util::ReadLocusTags,
         sum_of_read_qualities: i64,
         number_of_high_quality_bases: i32,
@@ -4294,6 +4468,14 @@ impl<'a> CigarParser<'a> {
                 let nt_cnt = cnts.entry(ch).or_default();
                 *nt_cnt = nt_cnt.saturating_add(1);
 
+                let base_orient = classify_span_orientation(
+                    record,
+                    self.config,
+                    phys_orient,
+                    lead_drained,
+                    idx,
+                    idx,
+                );
                 let seq_variation = get_variation_from_seq(sclip, si_i32, ch);
                 crate::variations::util::add_cnt(
                     seq_variation,
@@ -4303,10 +4485,19 @@ impl<'a> CigarParser<'a> {
                     mapping_quality,
                     number_of_mismatches as f64,
                     self.config.base_qual,
-                    orient,
+                    base_orient,
                 );
                 crate::variations::util::apply_locus_tags(seq_variation, tags);
             }
+            let hq_q_hi = read_pos_inc.saturating_add(record_hq_cap.saturating_sub(1));
+            let clip_orient = classify_span_orientation(
+                record,
+                self.config,
+                phys_orient,
+                lead_drained,
+                read_pos_inc,
+                hq_q_hi,
+            );
             crate::variations::util::add_cnt(
                 &mut sclip.variation,
                 dir,
@@ -4315,7 +4506,7 @@ impl<'a> CigarParser<'a> {
                 mapping_quality,
                 number_of_mismatches as f64,
                 self.config.base_qual,
-                orient,
+                clip_orient,
             );
             crate::variations::util::apply_locus_tags(&mut sclip.variation, tags);
         }
@@ -4332,7 +4523,8 @@ impl<'a> CigarParser<'a> {
         query_qual: &[u8],
         cigar_elements: &[(u32, CigarKind)],
         direction: bool,
-        orient: crate::variations::ReadOrientation,
+        phys_orient: crate::variations::ReadOrientation,
+        lead_drained: usize,
         _read_len_match_ins: i32,
         total_length_including_soft_clipped: i32,
         adjusted_nm: i32,
@@ -4420,6 +4612,15 @@ impl<'a> CigarParser<'a> {
                     .unwrap_or(33)
                     .saturating_sub(33);
                 if q_base == ref_base && base_qual > 10 {
+                    let walk_q_idx = element_len as usize - 1;
+                    let walk_orient = classify_span_orientation(
+                        record,
+                        self.config,
+                        phys_orient,
+                        lead_drained,
+                        walk_q_idx,
+                        walk_q_idx,
+                    );
                     let walk_tags = self.read_locus_tags(*start - 1, Some(record));
                     let mut buf = [0u8; 4];
                     let ref_base_str = allele_key(ref_base, &mut buf);
@@ -4433,7 +4634,7 @@ impl<'a> CigarParser<'a> {
                         record.mapping_quality.unwrap_or(0) as i32,
                         adjusted_nm as f64,
                         self.config.base_qual,
-                        orient,
+                        walk_orient,
                     );
                     crate::variations::util::apply_locus_tags(variation, walk_tags);
                     inc_cnt(&mut self.ref_coverage, *start - 1, 1);
@@ -4483,12 +4684,14 @@ impl<'a> CigarParser<'a> {
                 }
                 let sclip5_tags = self.read_locus_tags(*start, Some(record));
                 self.sclip5_high_quality_processing(
+                    record,
                     query_seq,
                     record.mapping_quality.unwrap_or(0) as i32,
                     query_qual,
                     adjusted_nm,
                     direction,
-                    orient,
+                    phys_orient,
+                    lead_drained,
                     sclip5_tags,
                     sum_of_read_qualities,
                     number_of_high_quality_bases,
@@ -4569,6 +4772,14 @@ impl<'a> CigarParser<'a> {
                     .unwrap_or(33)
                     .saturating_sub(33);
                 if q_base == ref_base && base_qual > 10 {
+                    let walk_orient = classify_span_orientation(
+                        record,
+                        self.config,
+                        phys_orient,
+                        lead_drained,
+                        *read_pos_inc,
+                        *read_pos_inc,
+                    );
                     let walk_tags = self.read_locus_tags(*start, Some(record));
                     let mut buf = [0u8; 4];
                     let ref_base_str = allele_key(ref_base, &mut buf);
@@ -4583,7 +4794,7 @@ impl<'a> CigarParser<'a> {
                         record.mapping_quality.unwrap_or(0) as i32,
                         adjusted_nm as f64,
                         self.config.base_qual,
-                        orient,
+                        walk_orient,
                     );
                     crate::variations::util::apply_locus_tags(variation, walk_tags);
                     inc_cnt(&mut self.ref_coverage, *start, 1);
@@ -4634,12 +4845,14 @@ impl<'a> CigarParser<'a> {
                 }
                 let sclip3_tags = self.read_locus_tags(*start, Some(record));
                 self.sclip3_high_quality_processing(
+                    record,
                     query_seq,
                     record.mapping_quality.unwrap_or(0) as i32,
                     query_qual,
                     adjusted_nm,
                     direction,
-                    orient,
+                    phys_orient,
+                    lead_drained,
                     sclip3_tags,
                     sum_of_read_qualities,
                     number_of_high_quality_bases,
@@ -4662,6 +4875,8 @@ impl<'a> CigarParser<'a> {
         pos: i32,
         key_str: &str,
         read_min_cov_pos: Option<i32>,
+        span_orient: crate::variations::ReadOrientation,
+        phys_orient: crate::variations::ReadOrientation,
         pos_ring: &[PosPileSlot; crate::variations::MNP_CTX_WINDOW],
     ) {
         let raw_gap = read_min_cov_pos.map_or(0, |m| {
@@ -4670,8 +4885,14 @@ impl<'a> CigarParser<'a> {
                 .clamp(0, i64::from(u32::MAX)) as u32
         });
         let quant_gap = crate::variations::quantize_mnp_cov_gap(raw_gap);
+        let self_duplex = self.config.compat.consensus_bam_compat
+            && span_orient == crate::variations::ReadOrientation::DuplexBalanced;
         let mut ctx = crate::variations::MnpContextKey {
             unwalked_cov_gap: quant_gap,
+            self_orient_flags: crate::variations::MnpContextKey::encode_self_orient(
+                self_duplex,
+                phys_orient,
+            ),
             ..Default::default()
         };
         let mut up_len = 0usize;
@@ -4697,6 +4918,9 @@ impl<'a> CigarParser<'a> {
             }
             if slot.is_hq_base {
                 ctx.up_hq_mask |= bit;
+            }
+            if slot.is_duplex {
+                ctx.up_duplex_mask |= bit;
             }
             if slot.anchor_pos == target_p && slot.anchor_len > 0 {
                 if let Some(al) = ctx.up_anchor_len.get_mut(u) {
@@ -13291,6 +13515,191 @@ mod tests {
             (1, 1.0),
             "1st base after 2D59725N must clamp tp to 1.0, got {}",
             c_lead.pmean
+        );
+    }
+
+    /// Real-data provenance: `fixtures/v120/v120_real_loci.tsv.gz` (`tp53_r248q` GRCh38 `chr17:7673700-7674500`
+    /// FASTA + real `SRR6109255` `fgumi` duplex consensus read `PF1:54791` carrying `cD`/`aD`/`bD`/`ad`/`bd`/`ae`/`be`/`ac`/`bc`,
+    /// mirroring `SRR6109262` single-strand overhang `ad==0 || bd==0` when `aD>=1 && bD>=1` and `SRR6109255` `ad=66,bd=31,be=1`).
+    #[test]
+    fn task31_switch42_per_base_duplex_overhang_guard_and_span_demotion() {
+        use std::io::BufRead;
+        let gz_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let gz = flate2::read::GzDecoder::new(std::fs::File::open(&gz_path).unwrap());
+        let mut ref_row: Option<(u32, Vec<u8>)> = None;
+        let mut fwd_sam: Option<String> = None;
+        for line in std::io::BufReader::new(gz).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("REF\ttp53_r248q\t") {
+                let cols: Vec<&str> = rest.split('\t').collect();
+                ref_row = Some((cols[1].parse().unwrap(), cols[3].as_bytes().to_vec()));
+            } else if let Some(rest) = line.strip_prefix("SAM\ttp53_r248q_tumor\t") {
+                let flag: u16 = rest.split('\t').nth(1).unwrap().parse().unwrap();
+                if (flag & 0x10) == 0 && fwd_sam.is_none() {
+                    fwd_sam = Some(rest.to_string());
+                }
+            }
+        }
+        let (ref_start, ref_bytes) = ref_row.expect("tp53_r248q REF");
+        let ref_end = ref_start + (ref_bytes.len() as u32) - 1;
+        let sam_line = fwd_sam.expect("forward duplex SAM");
+
+        let mut reference = Reference::new();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr17".to_string(),
+                sequence_start: ref_start,
+                sequence_end: ref_end,
+            });
+        reference.region_sequences.push(ref_bytes);
+        let region = Region {
+            chr: "chr17".to_string(),
+            start: Pos1(ref_start),
+            end: Pos1(ref_end),
+            gene: String::new(),
+            amplicon: None,
+        };
+
+        let decode_sam = |tags: &str| -> SamRecord {
+            let base_cols: Vec<&str> = sam_line.split('\t').take(11).collect();
+            let sam_txt = format!(
+                "@HD\tVN:1.6\n@SQ\tSN:chr17\tLN:83257441\n{}\t{}\n",
+                base_cols.join("\t"),
+                tags
+            );
+            let mut reader =
+                noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+            let hdr = reader.read_header().unwrap();
+            let raw = reader.records().next().unwrap().unwrap();
+            let mut rec = SamRecord::new();
+            rec.fill_from_alignment_record(&raw, &hdr).unwrap();
+            rec
+        };
+
+        let base_rec = decode_sam("NM:i:3\tcD:i:97\taD:i:66\tbD:i:31");
+        let seq_len = base_rec.sequence.len();
+        let aln_start = base_rec.alignment_start.unwrap().0 as i32;
+        // Find the real interior somatic SNV base in this tumor duplex read (`chr17:7674089 A>C`, `qpos=101`).
+        let (var_qpos, var_pos, var_allele) = (10..seq_len.saturating_sub(10))
+            .find_map(|q| {
+                let p = aln_start + (q as i32);
+                let qb = base_rec.sequence[q];
+                let rb = reference.get_base("chr17", p as u32)?;
+                (qb != b'N' && qb != rb).then(|| (q, p, String::from_utf8(vec![qb]).unwrap()))
+            })
+            .expect("real somatic SNV on tp53_r248q_tumor read");
+
+        let cfg = Config {
+            compat: crate::config::COMPAT_OFF,
+            ..Config::default()
+        };
+
+        // Case 1 (`SRR6109262` falsification): read has `aD=66, bD=31` (`duplex_both_strands == true`),
+        // EXCEPT at `var_qpos` the mate overhung (`ad=66, bd=0`). Must demote `var_pos` to physical `F1R2`
+        // (`duplex_cnt == 0, f1r2 == 1`)!
+        let mut ad_vec = vec![66u16; seq_len];
+        let mut bd_vec = vec![31u16; seq_len];
+        bd_vec[var_qpos] = 0;
+        let ae_vec = vec![0u16; seq_len];
+        let mut be_vec = vec![0u16; seq_len];
+        let fmt_u16 = |k: &str, v: &[u16]| -> String {
+            format!(
+                "{k}:B:S,{}",
+                v.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
+            )
+        };
+        let overhang_rec = decode_sam(&format!(
+            "NM:i:3\tcD:i:97\taD:i:66\tbD:i:31\t{}\t{}\t{}\t{}",
+            fmt_u16("ad", &ad_vec),
+            fmt_u16("bd", &bd_vec),
+            fmt_u16("ae", &ae_vec),
+            fmt_u16("be", &be_vec),
+        ));
+        let mut p1 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 300);
+        p1.parse_cigar(&overhang_rec).unwrap();
+        let vd1 = p1.into_variation_data_unrebalanced();
+        let v_overhang = &vd1.non_insertion_variants.get(&var_pos).unwrap().map[&var_allele];
+        assert_eq!(
+            (v_overhang.duplex_cnt, v_overhang.f1r2 + v_overhang.f2r1),
+            (0, 1),
+            "ad==0||bd==0 mate overhang must demote duplex_cnt to 0 even when aD>=1 && bD>=1"
+        );
+
+        // Case 2 (`SRR6109255` positive): `ad=66, bd=31, be=1` (`be/bd = 3.23% <= 5%`) preserves `duplex_cnt == 1`.
+        bd_vec[var_qpos] = 31;
+        be_vec[var_qpos] = 1;
+        let clean_dup_rec = decode_sam(&format!(
+            "NM:i:3\tcD:i:97\taD:i:66\tbD:i:31\t{}\t{}\t{}\t{}",
+            fmt_u16("ad", &ad_vec),
+            fmt_u16("bd", &bd_vec),
+            fmt_u16("ae", &ae_vec),
+            fmt_u16("be", &be_vec),
+        ));
+        let mut p2 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 300);
+        p2.parse_cigar(&clean_dup_rec).unwrap();
+        let vd2 = p2.into_variation_data_unrebalanced();
+        let v_clean = &vd2.non_insertion_variants.get(&var_pos).unwrap().map[&var_allele];
+        assert_eq!(
+            (v_clean.duplex_cnt, v_clean.f1r2 + v_clean.f2r1),
+            (1, 0),
+            "ad=66,bd=31,be=1 (3.23% <= 5%) must preserve DuplexBalanced (duplex_cnt=1)"
+        );
+
+        // Case 3: `ad=10, bd=10, be=1` (`be/bd = 10% > 5%`) and discordant `ac != bc` both demote!
+        ad_vec[var_qpos] = 10;
+        bd_vec[var_qpos] = 10;
+        be_vec[var_qpos] = 1;
+        let noisy_rec = decode_sam(&format!(
+            "NM:i:3\tcD:i:20\taD:i:10\tbD:i:10\t{}\t{}\t{}\t{}",
+            fmt_u16("ad", &ad_vec),
+            fmt_u16("bd", &bd_vec),
+            fmt_u16("ae", &ae_vec),
+            fmt_u16("be", &be_vec),
+        ));
+        let mut p3 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 300);
+        p3.parse_cigar(&noisy_rec).unwrap();
+        let vd3 = p3.into_variation_data_unrebalanced();
+        assert_eq!(
+            vd3.non_insertion_variants.get(&var_pos).unwrap().map[&var_allele].duplex_cnt,
+            0,
+            "be/bd = 1/10 = 10% > 5% must demote duplex_cnt to 0"
+        );
+
+        be_vec[var_qpos] = 0;
+        let ac_str = String::from_utf8(base_rec.sequence.clone()).unwrap();
+        let mut bc_bytes = base_rec.sequence.clone();
+        bc_bytes[var_qpos] = if bc_bytes[var_qpos] == b'A' {
+            b'T'
+        } else {
+            b'A'
+        };
+        let bc_str = String::from_utf8(bc_bytes).unwrap();
+        let discord_ab_rec = decode_sam(&format!(
+            "NM:i:3\tcD:i:20\taD:i:10\tbD:i:10\tac:Z:{ac_str}\tbc:Z:{bc_str}\t{}\t{}\t{}\t{}",
+            fmt_u16("ad", &ad_vec),
+            fmt_u16("bd", &bd_vec),
+            fmt_u16("ae", &ae_vec),
+            fmt_u16("be", &be_vec),
+        ));
+        let mut p4 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 300);
+        p4.parse_cigar(&discord_ab_rec).unwrap();
+        let vd4 = p4.into_variation_data_unrebalanced();
+        assert_eq!(
+            vd4.non_insertion_variants.get(&var_pos).unwrap().map[&var_allele].duplex_cnt,
+            0,
+            "ac[qpos] != bc[qpos] must demote duplex_cnt to 0"
+        );
+
+        // Case 4: Read-level DRAGEN `XV:i:8` + `XW:i:6` fallback promotes ONLY when `ad`/`bd` are absent.
+        let dragen_rec = decode_sam("NM:i:3\tXV:i:8\tXW:i:6");
+        let mut p5 = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 300);
+        p5.parse_cigar(&dragen_rec).unwrap();
+        let vd5 = p5.into_variation_data_unrebalanced();
+        assert_eq!(
+            vd5.non_insertion_variants.get(&var_pos).unwrap().map[&var_allele].duplex_cnt,
+            1,
+            "DRAGEN XV>=1 && XW>=1 must promote to DuplexBalanced when ad/bd are absent"
         );
     }
 }

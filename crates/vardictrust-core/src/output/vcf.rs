@@ -13,10 +13,12 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 fn validate_vcf_header_inputs(config: &Config) -> io::Result<()> {
-    if config.preset.is_some() && config.compat.target != crate::config::CompatTarget::Off {
+    if config.preset.is_some()
+        && config.compat.target == crate::config::CompatTarget::VardictJava183
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--preset requires CompatTarget::Off",
+            "--preset cannot be combined with CompatTarget::VardictJava183",
         ));
     }
     if config
@@ -593,6 +595,7 @@ fn write_common_vcf_header_prefix<W: Write>(
     w: &mut W,
     config: &Config,
     contigs: &[(String, Option<u64>)],
+    orientation_prior: Option<&crate::orientation::LearnedOrientationPriors>,
 ) -> io::Result<()> {
     const COMMON_INFO_PREFIX: &[&str] = &[
         r#"##INFO=<ID=SAMPLE,Number=1,Type=String,Description="Sample name (with whitespace translated to underscores)">"#,
@@ -606,10 +609,20 @@ fn write_common_vcf_header_prefix<W: Write>(
     writeln!(w, "##fileformat=VCFv4.2")?;
     writeln!(w, "##source=VarDict_v1.8.2")?;
     if config.compat != crate::config::COMPAT_VARDICTJAVA_1_8_3 {
-        writeln!(w, "##VarDictRustCompat=off")?;
+        let compat_label = if config.compat == crate::config::COMPAT_V1_1 {
+            "v1.1"
+        } else if config.compat == crate::config::COMPAT_V1_2 {
+            "v1.2"
+        } else {
+            "off"
+        };
+        writeln!(w, "##VarDictRustCompat={compat_label}")?;
         if let Some(preset) = config.preset {
             writeln!(w, "##VarDictRustPreset={preset}")?;
         }
+    }
+    if let Some(prior) = orientation_prior {
+        writeln!(w, "##VarDictRustOrientationPrior={prior}")?;
     }
     writeln!(w, "##reference={}", config.reference)?;
 
@@ -713,6 +726,8 @@ const METH_FORMAT_HEADER: &str = r#"##FORMAT=<ID=METH,Number=R,Type=Float,Descri
 
 const ERRP_INFO_HEADER: &str = r#"##INFO=<ID=ERRP,Number=1,Type=Float,Description="Beta-Binomial upper-tail p-value for repeat-unit polymer stutter error">"#;
 
+const HOTSPOT_INFO_HEADER: &str = r#"##INFO=<ID=HOTSPOT,Number=0,Type=Flag,Description="Variant matches curated somatic hotspot allele">"#;
+
 fn format_ob_header_threshold(
     val: f64,
     default_val: f64,
@@ -740,10 +755,40 @@ fn format_ob_header_threshold(
     }
 }
 
+const ORIENTATION_BIAS_LEARNED_OBP_HEADER: &str = r#"##INFO=<ID=OBP,Number=1,Type=Float,Description="Posterior biological-origin probability under NetAsym 12-channel MAP EM orientation-bias model">"#;
+
+fn write_orientation_bias_info_headers<W: Write>(
+    w: &mut W,
+    ob: crate::config::OrientationBiasConfig,
+) -> io::Result<()> {
+    if ob.is_learned() {
+        writeln!(w, "{ORIENTATION_BIAS_LEARNED_OBP_HEADER}")?;
+        if let Some(sob_hdr) = ORIENTATION_BIAS_INFO_HEADERS.get(1) {
+            writeln!(w, "{sob_hdr}")?;
+        }
+    } else {
+        for line in ORIENTATION_BIAS_INFO_HEADERS {
+            writeln!(w, "{line}")?;
+        }
+    }
+    Ok(())
+}
+
 fn write_orientation_bias_filter_header<W: Write>(
     w: &mut W,
     ob: crate::config::OrientationBiasConfig,
 ) -> io::Result<()> {
+    if let crate::orientation::OrientationBiasMode::Learned { max_fdr } = ob.mode {
+        let max_fdr_s = format_ob_header_threshold(
+            max_fdr,
+            crate::orientation::DEFAULT_LEARNED_MAX_FDR,
+            "0.05",
+        );
+        return writeln!(
+            w,
+            "##FILTER=<ID=OrientationBias,Description=\"Sample-adaptive NetAsym 12-channel MAP EM read-pair orientation artifact (OBP < {max_fdr_s})\">"
+        );
+    }
     let max_af = format_ob_header_threshold(ob.max_af, 0.10, "0.10");
     let min_sob = format_ob_header_threshold(ob.min_sob, 0.80, "0.80");
     let max_obp = format_ob_header_threshold(ob.max_obp, 0.01, "0.01");
@@ -795,6 +840,17 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     config: &Config,
     contigs: &[(String, Option<u64>)],
 ) -> io::Result<()> {
+    let neutral = crate::orientation::LearnedOrientationPriors::neutral();
+    let default_prior = config.has_learned_orientation_bias().then_some(&neutral);
+    print_vcf_header_with_contigs_and_prior(w, config, contigs, default_prior)
+}
+
+pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
+    w: &mut W,
+    config: &Config,
+    contigs: &[(String, Option<u64>)],
+    orientation_prior: Option<&crate::orientation::LearnedOrientationPriors>,
+) -> io::Result<()> {
     const SINGLE_INFO_PREFIX_TAIL: &[&str] = &[
         r#"##INFO=<ID=BIAS,Number=1,Type=String,Description="Strand Bias Info">"#,
         r#"##INFO=<ID=REFBIAS,Number=1,Type=String,Description="Reference depth by strand">"#,
@@ -828,7 +884,7 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         r#"##FORMAT=<ID=ALD,Number=2,Type=Integer,Description="Variant forward, reverse reads">"#,
     ];
 
-    write_common_vcf_header_prefix(w, config, contigs)?;
+    write_common_vcf_header_prefix(w, config, contigs, orientation_prior)?;
     for line in SINGLE_INFO_PREFIX_TAIL
         .iter()
         .chain(AMPLICON_INFO_HEADERS)
@@ -850,10 +906,8 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         w,
         r#"##INFO=<ID=DUPRATE,Number=1,Type=Float,Description="Duplication rate in fraction">"#
     )?;
-    if config.orientation_bias.is_some() {
-        for line in ORIENTATION_BIAS_INFO_HEADERS {
-            writeln!(w, "{line}")?;
-        }
+    if let Some(ob) = config.active_orientation_bias() {
+        write_orientation_bias_info_headers(w, ob)?;
     }
     if config.is_long_read_preset() {
         for line in HAPLOTYPE_INFO_HEADERS {
@@ -865,6 +919,9 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     }
     if config.noise_model.is_some() {
         writeln!(w, "{ERRP_INFO_HEADER}")?;
+    }
+    if config.hotspot.is_some() {
+        writeln!(w, "{HOTSPOT_INFO_HEADER}")?;
     }
 
     let mut s_q = crate::types::StackBuf::<64>::new();
@@ -908,8 +965,8 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
         "##FILTER=<ID=LongMSI,Description=\"The somatic variant is flanked by long A/T (>=14)\">"
     )?;
     writeln!(w, "{AMPLICON_FILTER_HEADER}")?;
-    if let Some(ob) = config.orientation_bias {
-        if ob.filter_enabled {
+    if let Some(ob) = config.active_orientation_bias() {
+        if ob.filter_enabled() {
             write_orientation_bias_filter_header(w, ob)?;
         }
     }
@@ -925,7 +982,7 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(SINGLE_FORMAT_TAIL) {
         writeln!(w, "{line}")?;
     }
-    if config.orientation_bias.is_some() {
+    if config.active_orientation_bias().is_some() {
         for line in ORIENTATION_BIAS_FORMAT_HEADERS {
             writeln!(w, "{line}")?;
         }
@@ -1318,12 +1375,27 @@ fn has_non_fisher_valid_filter_with_nm(
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
     let hi_check = (hicnt as f64 * hiaf) >= 0.5;
 
-    if (dp < thr.min_depth || hicnt < thr.min_vd) && !hi_check {
+    let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
+    let eff_min_vd = match hs_opt {
+        Some(hs) => hs.effective_min_vd(variant.duplex_cnt).min(thr.min_vd),
+        None => thr.min_vd,
+    };
+    let eff_freq = match hs_opt {
+        Some(hs) => hs.min_af.min(thr.freq),
+        None => thr.freq,
+    };
+    let hs_exempt_pstd = hs_opt.is_some() && variant.pos_coverage == 1 && eff_min_vd == 1;
+
+    if (dp < thr.min_depth || hicnt < eff_min_vd) && !hi_check {
         return true;
     }
-    if af < thr.freq
+    if af < eff_freq
         || pmean < thr.pmean
-        || (config.vcf_pstd_filter && !variant.pstd && amp.is_none() && af < 0.35)
+        || (config.vcf_pstd_filter
+            && !variant.pstd
+            && !hs_exempt_pstd
+            && amp.is_none()
+            && af < 0.35)
         || qmean < thr.qmean
         || (mapq < thr.mapq && af < 0.8)
         || sn < thr.sn
@@ -1544,6 +1616,14 @@ fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMet
         };
     }
     let sob_raw = (f1 - f2).unsigned_abs() as f64 / (alt_tot as f64);
+    let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
+    if config.has_learned_orientation_bias() {
+        return OrientationBiasMetrics {
+            sob_r,
+            obp_r: 1.0,
+            fires: false,
+        };
+    }
     let obp_raw = fisher_two_tailed_p(
         v.ref_f1r2.max(0) as u32,
         v.ref_f2r1.max(0) as u32,
@@ -1551,10 +1631,12 @@ fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMet
         v.f2r1.max(0) as u32,
     );
     let af_r = crate::types::round_half_even_compat(v.frequency, 4, exact);
-    let sob_r = crate::types::round_half_even_compat(sob_raw, 4, exact);
     let obp_r = crate::types::round_half_even_compat(obp_raw, 5, exact);
-    let fires = config.orientation_bias.is_some_and(|ob| {
-        ob.filter_enabled && af_r < ob.max_af && sob_r >= ob.min_sob && obp_r < ob.max_obp
+    let fires = config.active_orientation_bias().is_some_and(|ob| {
+        matches!(ob.mode, crate::orientation::OrientationBiasMode::Fixed)
+            && af_r < ob.max_af
+            && sob_r >= ob.min_sob
+            && obp_r < ob.max_obp
     });
     OrientationBiasMetrics {
         sob_r,
@@ -1565,10 +1647,12 @@ fn evaluate_orientation_bias(v: &Variant, config: &Config) -> OrientationBiasMet
 
 #[inline]
 fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
-    let Some(ob) = config.orientation_bias else {
+    let Some(ob) = config.active_orientation_bias() else {
         return false;
     };
-    if !ob.filter_enabled || single_alt_is_dot(v, config) {
+    if !matches!(ob.mode, crate::orientation::OrientationBiasMode::Fixed)
+        || single_alt_is_dot(v, config)
+    {
         return false;
     }
     let exact = config.compat.exact_binary_half_even;
@@ -1601,7 +1685,14 @@ fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
 }
 
 #[inline]
-fn bias_non_fisher_precond(variant: &Variant, exact_binary_half_even: bool) -> bool {
+fn bias_non_fisher_precond(
+    variant: &Variant,
+    config: &Config,
+    exact_binary_half_even: bool,
+) -> bool {
+    if variant.is_hotspot && config.hotspot.is_some() && variant.pos_coverage <= 3 {
+        return false;
+    }
     let hiaf = crate::types::round_half_even_compat(variant.hi_freq, 4, exact_binary_half_even);
     hiaf < 0.25
         && variant.bias == "2;1"
@@ -1669,6 +1760,17 @@ fn collect_valid_filters_into<'a>(
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
     let hi_check = (hicnt as f64 * hiaf) >= 0.5;
 
+    let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
+    let eff_min_vd = match hs_opt {
+        Some(hs) => hs.effective_min_vd(variant.duplex_cnt).min(thr.min_vd),
+        None => thr.min_vd,
+    };
+    let eff_freq = match hs_opt {
+        Some(hs) => hs.min_af.min(thr.freq),
+        None => thr.freq,
+    };
+    let hs_exempt_pstd = hs_opt.is_some() && variant.pos_coverage == 1 && eff_min_vd == 1;
+
     if dp < thr.min_depth && !hi_check {
         let tag = match config.vcf_min_depth.as_ref() {
             Some(t) => format_int_threshold_filter_tag(s_d, "d", t, 3, ""),
@@ -1677,7 +1779,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if hicnt < thr.min_vd && !hi_check {
+    if hicnt < eff_min_vd && !hi_check {
         let tag = match config.vcf_min_vd.as_ref() {
             Some(t) => format_int_threshold_filter_tag(s_v, "v", t, 2, ""),
             None => FilterTag::Text("v2"),
@@ -1685,7 +1787,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if af < thr.freq {
+    if af < eff_freq {
         filters.push(format_resolved_af_filter_tag(s_f, thr.af_thr));
     }
 
@@ -1697,7 +1799,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if config.vcf_pstd_filter && !variant.pstd && amp.is_none() && af < 0.35 {
+    if config.vcf_pstd_filter && !variant.pstd && !hs_exempt_pstd && amp.is_none() && af < 0.35 {
         filters.push(FilterTag::Text("pSTD"));
     }
 
@@ -1755,7 +1857,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if bias_non_fisher_precond(variant, exact_tie)
+    if bias_non_fisher_precond(variant, config, exact_tie)
         && bias_fires_with_fisher(sbf, oddratio_str, exact_tie)
     {
         filters.push(FilterTag::Text("Bias"));
@@ -1771,7 +1873,8 @@ fn collect_valid_filters_into<'a>(
     let ob_fires = match precomputed_ob {
         Some(ob) => ob.fires,
         None => {
-            config.orientation_bias.is_some() && evaluate_orientation_bias(variant, config).fires
+            config.active_orientation_bias().is_some()
+                && evaluate_orientation_bias(variant, config).fires
         }
     };
     if ob_fires {
@@ -2254,7 +2357,8 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         }
     }
 
-    if config.orientation_bias.is_some() {
+    let has_ob = config.active_orientation_bias().is_some();
+    if has_ob {
         let ob = precomputed_ob.unwrap_or_else(|| evaluate_orientation_bias(variant, config));
         buf.push_str(";OBP=");
         push_stripped_compat(buf, ob.obp_r, 5, exact_tie);
@@ -2284,9 +2388,12 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         buf.push_str(";ERRP=");
         push_stripped_compat(buf, nm.errp_r, 6, exact_tie);
     }
+    if config.hotspot.is_some() && !alt_is_dot && variant.is_hotspot {
+        buf.push_str(";HOTSPOT");
+    }
 
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
-    match (config.orientation_bias.is_some(), config.methylation) {
+    match (has_ob, config.methylation) {
         (false, false) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD\t"),
         (true, false) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1\t"),
         (false, true) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:METH\t"),
@@ -2321,7 +2428,7 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     crate::util::push_i32(buf, variant.fwd);
     buf.push(',');
     crate::util::push_i32(buf, variant.rev);
-    if config.orientation_bias.is_some() {
+    if has_ob {
         buf.push(':');
         crate::util::push_i32(buf, variant.ref_f1r2.max(0));
         if emit_vd_ad {
@@ -2429,7 +2536,7 @@ fn format_filtered_vcf_record_into(
     amp: Option<(i32, i32, i32, bool)>,
 ) {
     let pre_ob = config
-        .orientation_bias
+        .active_orientation_bias()
         .map(|_| evaluate_orientation_bias(variant, config));
     let pre_nm = config.noise_model.map(|_| {
         crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
@@ -2485,7 +2592,7 @@ fn try_format_filtered_vcf_record_into(
     amp: Option<(i32, i32, i32, bool)>,
 ) -> bool {
     let pre_ob = config
-        .orientation_bias
+        .active_orientation_bias()
         .map(|_| evaluate_orientation_bias(variant, config));
     let pre_nm = config.noise_model.map(|_| {
         crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
@@ -2565,6 +2672,102 @@ fn replace_vcf_filter_span(
     }
 }
 
+#[inline]
+fn parse_r_pair_u32(tok: &str) -> Option<(u32, u32)> {
+    match tok.split_once(',') {
+        Some((r_s, a_s)) => Some((r_s.parse().ok()?, a_s.parse().ok()?)),
+        None => Some((tok.parse().ok()?, 0)),
+    }
+}
+
+#[inline]
+fn extract_vcf_line_snv_orientation(
+    line: &str,
+    filter_start: usize,
+    filter_end: usize,
+) -> Option<(u8, u8, u32, u32, u32, u32)> {
+    let prefix = line.get(..filter_start)?;
+    let mut pcols = prefix.split('\t');
+    let ref_col = pcols.nth(3)?;
+    let alt_col = pcols.next()?;
+    if ref_col.len() != 1 || alt_col.len() != 1 || ref_col == alt_col || alt_col == "." {
+        return None;
+    }
+    let rb = *ref_col.as_bytes().first()?;
+    let ab = *alt_col.as_bytes().first()?;
+    crate::orientation::channel_index(rb, ab)?;
+
+    let after_filter = line.get(filter_end.checked_add(1)?..)?;
+    let (_info_col, fmt_and_samples) = after_filter.split_once('\t')?;
+    let (fmt_col, samples_rest) = fmt_and_samples.split_once('\t')?;
+    let tumor_col = samples_rest.split('\t').next()?;
+    let mut r_it = tumor_col.rsplit(':');
+    if fmt_col.ends_with(":F1R2:F2R1:METH") {
+        let _meth = r_it.next()?;
+    } else if !fmt_col.ends_with(":F1R2:F2R1") {
+        return None;
+    }
+    let f2_tok = r_it.next()?;
+    let f1_tok = r_it.next()?;
+    let (rf1, af1) = parse_r_pair_u32(f1_tok)?;
+    let (rf2, af2) = parse_r_pair_u32(f2_tok)?;
+    Some((rb, ab, rf1, rf2, af1, af2))
+}
+
+#[inline]
+fn patch_vcf_line_info_obp(
+    line: &mut String,
+    filter_end: usize,
+    obp_r: f64,
+    exact_binary_half_even: bool,
+) {
+    let Some(info_start) = filter_end.checked_add(1) else {
+        return;
+    };
+    let Some(after_filter) = line.get(info_start..) else {
+        return;
+    };
+    let info_len = after_filter.find('\t').unwrap_or(after_filter.len());
+    let Some(info_col) = after_filter.get(..info_len) else {
+        return;
+    };
+    let Some(rel_obp) = info_col.rfind(";OBP=") else {
+        return;
+    };
+    let val_rel_start = rel_obp + 5;
+    let Some(after_obp) = info_col.get(val_rel_start..) else {
+        return;
+    };
+    if !after_obp.contains(";SOB=") {
+        return;
+    }
+    let Some(semi_off) = after_obp.find(';') else {
+        return;
+    };
+    let val_start = info_start + val_rel_start;
+    let val_end = val_start + semi_off;
+    let mut new_val = String::with_capacity(12);
+    push_stripped_compat(&mut new_val, obp_r, 5, exact_binary_half_even);
+    if line.get(val_start..val_end) != Some(new_val.as_str()) {
+        line.replace_range(val_start..val_end, new_val.as_str());
+    }
+}
+
+const SINGLE_REC_FLAG_HOTSPOT: u8 = 1 << 0;
+const SINGLE_REC_FLAG_DUPLEX: u8 = 1 << 1;
+
+#[inline]
+const fn pack_single_rec_flags(is_hotspot: bool, has_duplex: bool) -> u8 {
+    let mut flags = 0u8;
+    if is_hotspot {
+        flags |= SINGLE_REC_FLAG_HOTSPOT;
+    }
+    if has_duplex {
+        flags |= SINGLE_REC_FLAG_DUPLEX;
+    }
+    flags
+}
+
 /// One formatted single-sample / amplicon VCF record awaiting delayed emission
 /// (`CHROM\tPOS\t.\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE`, 9 tabs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2576,12 +2779,23 @@ pub struct SingleVcfRecord {
     pub type_snv: bool,
     pub pre_cluster_non_amp_empty: bool,
     pub has_ampbias: bool,
+    flags: u8,
 }
 
 impl SingleVcfRecord {
     #[inline]
     pub fn as_str(&self) -> &str {
         &self.line
+    }
+
+    #[inline]
+    pub const fn is_hotspot(&self) -> bool {
+        (self.flags & SINGLE_REC_FLAG_HOTSPOT) != 0
+    }
+
+    #[inline]
+    pub const fn has_duplex(&self) -> bool {
+        (self.flags & SINGLE_REC_FLAG_DUPLEX) != 0
     }
 
     #[inline]
@@ -2647,7 +2861,84 @@ impl SingleVcfRecord {
             type_snv,
             pre_cluster_non_amp_empty,
             has_ampbias,
+            flags: 0,
         })
+    }
+
+    #[inline]
+    pub(crate) fn with_hotspot_duplex(mut self, is_hotspot: bool, has_duplex: bool) -> Self {
+        self.flags = pack_single_rec_flags(is_hotspot, has_duplex);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn observe_learned_orientation(
+        &self,
+        agg: &mut crate::orientation::SampleOrientationAggregator,
+    ) {
+        if let Some((rb, ab, rf1, rf2, af1, af2)) =
+            extract_vcf_line_snv_orientation(&self.line, self.filter_start, self.filter_end)
+        {
+            agg.observe_snv(rb, ab, rf1, rf2, af1, af2, self.has_duplex());
+        }
+    }
+
+    pub(crate) fn patch_learned_orientation_bias(
+        &mut self,
+        priors: &crate::orientation::LearnedOrientationPriors,
+        max_fdr: f64,
+        exact_binary_half_even: bool,
+    ) {
+        let Some((rb, ab, rf1, rf2, af1, af2)) =
+            extract_vcf_line_snv_orientation(&self.line, self.filter_start, self.filter_end)
+        else {
+            return;
+        };
+        let r_arr = [rb];
+        let a_arr = [ab];
+        let (Ok(ref_s), Ok(alt_s)) = (std::str::from_utf8(&r_arr), std::str::from_utf8(&a_arr))
+        else {
+            return;
+        };
+        let (obp_r, fires) = crate::orientation::evaluate_learned_obp(
+            priors,
+            ref_s,
+            alt_s,
+            rf1,
+            rf2,
+            af1,
+            af2,
+            self.has_duplex(),
+            max_fdr,
+            exact_binary_half_even,
+        );
+        patch_vcf_line_info_obp(
+            &mut self.line,
+            self.filter_end,
+            obp_r,
+            exact_binary_half_even,
+        );
+        if fires {
+            self.pre_cluster_non_amp_empty = false;
+            let cur_flt = self.filter_str();
+            if !cur_flt.split(';').any(|f| f == "OrientationBias") {
+                let updated = if cur_flt == "PASS" {
+                    "OrientationBias".to_string()
+                } else if cur_flt == "AMPBIAS" {
+                    "OrientationBias;AMPBIAS".to_string()
+                } else if let Some(prefix) = cur_flt.strip_suffix(";AMPBIAS") {
+                    format!("{prefix};OrientationBias;AMPBIAS")
+                } else {
+                    format!("{cur_flt};OrientationBias")
+                };
+                replace_vcf_filter_span(
+                    &mut self.line,
+                    self.filter_start,
+                    &mut self.filter_end,
+                    &updated,
+                );
+            }
+        }
     }
 }
 
@@ -2687,7 +2978,7 @@ pub fn build_single_vcf_event(
     let type_snv = var_type == "SNV";
     let is_dropped_sv = sv_dropped_by_splitreads(variant, config, amp);
 
-    if config.vcf_pass_only {
+    if config.vcf_pass_only && !config.has_learned_orientation_bias() {
         let mut cached_nm = None;
         if has_non_fisher_valid_filter_with_nm(variant, config, &thr, amp, &mut cached_nm) {
             scratch.clear();
@@ -2699,7 +2990,7 @@ pub fn build_single_vcf_event(
                 scratch.clear();
                 return SingleVcfEvent::Skip;
             }
-            if bias_non_fisher_precond(variant, exact_tie) {
+            if bias_non_fisher_precond(variant, config, exact_tie) {
                 let fisher = crate::stats::FisherExact::new_with_mode(
                     variant.ref_fwd_cov,
                     variant.ref_rev_cov,
@@ -2720,7 +3011,7 @@ pub fn build_single_vcf_event(
             };
         }
         if is_dropped_sv {
-            if bias_non_fisher_precond(variant, exact_tie) {
+            if bias_non_fisher_precond(variant, config, exact_tie) {
                 let fisher = crate::stats::FisherExact::new_with_mode(
                     variant.ref_fwd_cov,
                     variant.ref_rev_cov,
@@ -2750,7 +3041,7 @@ pub fn build_single_vcf_event(
         );
         let sbf = fisher.get_p_value();
         let oddratio_str = fisher.odds_ratio_buf();
-        if bias_non_fisher_precond(variant, exact_tie)
+        if bias_non_fisher_precond(variant, config, exact_tie)
             && bias_fires_with_fisher(sbf, oddratio_str.as_str(), exact_tie)
         {
             scratch.clear();
@@ -2779,6 +3070,7 @@ pub fn build_single_vcf_event(
             type_snv,
             pre_cluster_non_amp_empty: true,
             has_ampbias: false,
+            flags: pack_single_rec_flags(variant.is_hotspot, variant.duplex_cnt >= 1),
         });
     }
 
@@ -2786,7 +3078,7 @@ pub fn build_single_vcf_event(
     if is_dropped_sv {
         let cluster_probe_start =
             if type_snv && !has_non_fisher_valid_filter(variant, config, &thr, amp) {
-                let bias_fires = if bias_non_fisher_precond(variant, exact_tie) {
+                let bias_fires = if bias_non_fisher_precond(variant, config, exact_tie) {
                     let fisher = crate::stats::FisherExact::new_with_mode(
                         variant.ref_fwd_cov,
                         variant.ref_rev_cov,
@@ -2820,7 +3112,7 @@ pub fn build_single_vcf_event(
     let sbf = fisher.get_p_value();
     let oddratio_str = fisher.odds_ratio_buf();
     let pre_ob = config
-        .orientation_bias
+        .active_orientation_bias()
         .map(|_| evaluate_orientation_bias(variant, config));
     let pre_nm = config.noise_model.map(|_| {
         crate::noise::evaluate_polymer_noise(variant, config, single_alt_is_dot(variant, config))
@@ -2864,6 +3156,7 @@ pub fn build_single_vcf_event(
         type_snv,
         pre_cluster_non_amp_empty,
         has_ampbias,
+        flags: pack_single_rec_flags(variant.is_hotspot, variant.duplex_cnt >= 1),
     })
 }
 
@@ -3149,6 +3442,17 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     config: &Config,
     contigs: &[(String, Option<u64>)],
 ) -> io::Result<()> {
+    let neutral = crate::orientation::LearnedOrientationPriors::neutral();
+    let default_prior = config.has_learned_orientation_bias().then_some(&neutral);
+    print_paired_vcf_header_with_contigs_and_prior(w, config, contigs, default_prior)
+}
+
+pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
+    w: &mut W,
+    config: &Config,
+    contigs: &[(String, Option<u64>)],
+    orientation_prior: Option<&crate::orientation::LearnedOrientationPriors>,
+) -> io::Result<()> {
     const PAIRED_INFO_TAIL: &[&str] = &[
         r#"##INFO=<ID=SHIFT3,Number=1,Type=Integer,Description="No. of bases to be shifted to 3 prime for deletions due to alternative alignment">"#,
         r#"##INFO=<ID=MSI,Number=1,Type=Float,Description="MicroSatellite. > 1 indicates MSI">"#,
@@ -3183,7 +3487,7 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
         && config.amplicon.is_some()
         && config.region.is_none();
 
-    write_common_vcf_header_prefix(w, config, contigs)?;
+    write_common_vcf_header_prefix(w, config, contigs, orientation_prior)?;
     for line in PAIRED_INFO_TAIL {
         writeln!(w, "{line}")?;
     }
@@ -3210,10 +3514,8 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
             }
         )?;
     }
-    if config.orientation_bias.is_some() {
-        for line in ORIENTATION_BIAS_INFO_HEADERS {
-            writeln!(w, "{line}")?;
-        }
+    if let Some(ob) = config.active_orientation_bias() {
+        write_orientation_bias_info_headers(w, ob)?;
     }
     if config.is_long_read_preset() {
         for line in HAPLOTYPE_INFO_HEADERS {
@@ -3225,6 +3527,9 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     }
     if config.noise_model.is_some() {
         writeln!(w, "{ERRP_INFO_HEADER}")?;
+    }
+    if config.hotspot.is_some() {
+        writeln!(w, "{HOTSPOT_INFO_HEADER}")?;
     }
 
     // ports var2vcf_paired.pl:76-93 (zero heap String allocations)
@@ -3299,8 +3604,8 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     if paired_amp_hdr {
         writeln!(w, "{AMPLICON_FILTER_HEADER}")?;
     }
-    if let Some(ob) = config.orientation_bias {
-        if ob.filter_enabled {
+    if let Some(ob) = config.active_orientation_bias() {
+        if ob.filter_enabled() {
             write_orientation_bias_filter_header(w, ob)?;
         }
     }
@@ -3314,7 +3619,7 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     for line in COMMON_FORMAT_PREFIX_4.iter().chain(PAIRED_FORMAT_TAIL) {
         writeln!(w, "{line}")?;
     }
-    if config.orientation_bias.is_some() {
+    if config.active_orientation_bias().is_some() {
         for line in ORIENTATION_BIAS_FORMAT_HEADERS {
             writeln!(w, "{line}")?;
         }
@@ -3363,6 +3668,8 @@ pub struct PairedVcfRecord {
     pub(crate) type_snv: bool,
     /// Whether STATUS matches /Somatic/ (Cluster-rule precondition).
     pub(crate) status_somatic: bool,
+    pub is_hotspot: bool,
+    pub has_duplex: bool,
 }
 
 impl PairedVcfRecord {
@@ -3425,7 +3732,81 @@ impl PairedVcfRecord {
             start,
             type_snv,
             status_somatic,
+            is_hotspot: false,
+            has_duplex: false,
         })
+    }
+
+    #[inline]
+    pub(crate) fn with_hotspot_duplex(mut self, is_hotspot: bool, has_duplex: bool) -> Self {
+        self.is_hotspot = is_hotspot;
+        self.has_duplex = has_duplex;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn observe_learned_orientation(
+        &self,
+        agg: &mut crate::orientation::SampleOrientationAggregator,
+    ) {
+        if let Some((rb, ab, rf1, rf2, af1, af2)) =
+            extract_vcf_line_snv_orientation(&self.line, self.filter_start, self.filter_end)
+        {
+            agg.observe_snv(rb, ab, rf1, rf2, af1, af2, self.has_duplex);
+        }
+    }
+
+    pub(crate) fn patch_learned_orientation_bias(
+        &mut self,
+        priors: &crate::orientation::LearnedOrientationPriors,
+        max_fdr: f64,
+        exact_binary_half_even: bool,
+    ) {
+        let Some((rb, ab, rf1, rf2, af1, af2)) =
+            extract_vcf_line_snv_orientation(&self.line, self.filter_start, self.filter_end)
+        else {
+            return;
+        };
+        let r_arr = [rb];
+        let a_arr = [ab];
+        let (Ok(ref_s), Ok(alt_s)) = (std::str::from_utf8(&r_arr), std::str::from_utf8(&a_arr))
+        else {
+            return;
+        };
+        let (obp_r, fires) = crate::orientation::evaluate_learned_obp(
+            priors,
+            ref_s,
+            alt_s,
+            rf1,
+            rf2,
+            af1,
+            af2,
+            self.has_duplex,
+            max_fdr,
+            exact_binary_half_even,
+        );
+        patch_vcf_line_info_obp(
+            &mut self.line,
+            self.filter_end,
+            obp_r,
+            exact_binary_half_even,
+        );
+        if fires && self.status_somatic {
+            let cur_flt = self.filter_str();
+            if !cur_flt.split(';').any(|f| f == "OrientationBias") {
+                let updated = if cur_flt == "PASS" {
+                    "OrientationBias".to_string()
+                } else {
+                    format!("{cur_flt};OrientationBias")
+                };
+                replace_vcf_filter_span(
+                    &mut self.line,
+                    self.filter_start,
+                    &mut self.filter_end,
+                    &updated,
+                );
+            }
+        }
     }
 }
 
@@ -3848,6 +4229,16 @@ pub fn format_paired_vcf_record(
 
         let mut has_bias = false;
         let mut has_msi = false;
+        let hs_opt = config.hotspot.as_ref().filter(|_| v1.is_hotspot);
+        let eff_min_vd_v1 = match hs_opt {
+            Some(hs) => hs.effective_min_vd(v1.duplex_cnt).min(eff_min_vd),
+            None => eff_min_vd,
+        };
+        let eff_freq_v1 = match hs_opt {
+            Some(hs) => hs.min_af.min(eff_freq),
+            None => eff_freq,
+        };
+        let hs_exempt_pstd_v1 = hs_opt.is_some() && vd1 == 1 && eff_min_vd_v1 == 1;
 
         // Tumor depth filters with StrongSomatic exception (:156-161).
         let ss_exception = status == "StrongSomatic" && ptot_r < 0.15 && af1 * vd1 as f64 >= 0.5;
@@ -3858,7 +4249,7 @@ pub fn format_paired_vcf_record(
             };
             filters.push(tag);
         }
-        if vd1 < eff_min_vd && !ss_exception {
+        if vd1 < eff_min_vd_v1 && !ss_exception {
             let tag = match config.vcf_min_vd.as_ref() {
                 Some(t) => format_int_threshold_filter_tag(s_v, "v", t, PAIRED_VAR_DEPTH, ""),
                 None => FilterTag::Text("v3"),
@@ -3867,7 +4258,7 @@ pub fn format_paired_vcf_record(
         }
 
         // Tumor quality filters (:165-175).
-        if af1 < eff_freq {
+        if af1 < eff_freq_v1 {
             filters.push(format_resolved_af_filter_tag(s_f, eff_af_thr));
         }
         if pmean1 < eff_pmean {
@@ -3877,7 +4268,7 @@ pub fn format_paired_vcf_record(
                 filters.push(FilterTag::Text("p8"));
             }
         }
-        if amp_tuple.is_none() && !v1.pstd && vd1 < eff_min_depth {
+        if amp_tuple.is_none() && !v1.pstd && !hs_exempt_pstd_v1 && vd1 < eff_min_depth {
             filters.push(FilterTag::Text("pSTD"));
         }
         if qual1 < eff_qmean {
@@ -3920,6 +4311,7 @@ pub fn format_paired_vcf_record(
             }
         }
         if v1.bias == "2;1"
+            && !(hs_opt.is_some() && vd1 <= 3)
             && p1_r < 0.01
             && (or1.1 > 5.0 || or1.1 == 0.0)
             && i64::from(v1.end_pos) - i64::from(v1.start_pos) < 100
@@ -3979,10 +4371,11 @@ pub fn format_paired_vcf_record(
         if config.vcf_paired_strict {
             let eff_pval = effective_paired_pval_num(config);
             if ptot_r > eff_pval {
-                let ss_pval_exc = status == "StrongSomatic"
+                let ss_pval_exc = (status == "StrongSomatic"
                     && ((ptot_r < 0.25 && af1 > 0.1)
                         || (ptot_r < 0.5 && af1 > 0.20)
-                        || (ptot_r < 0.15 && af1 > 0.05));
+                        || (ptot_r < 0.15 && af1 > 0.05)))
+                    || (hs_opt.is_some() && vd2 == 0);
                 if !ss_pval_exc {
                     *s_pval = crate::types::StackBuf::<80>::new();
                     let _ = s_pval.write_str("P");
@@ -4007,7 +4400,8 @@ pub fn format_paired_vcf_record(
     if compute_ampbias(amp_tuple) {
         filters.push(FilterTag::Text("AMPBIAS"));
     }
-    let paired_ob = if config.orientation_bias.is_some() {
+    let has_ob = config.active_orientation_bias().is_some();
+    let paired_ob = if has_ob {
         let ob = if alt_is_dot {
             OrientationBiasMetrics {
                 sob_r: 0.0,
@@ -4236,8 +4630,11 @@ pub fn format_paired_vcf_record(
         line.push_str(";ERRP=");
         push_stripped_compat(&mut line, nm.errp_r, 6, exact_tie);
     }
+    if config.hotspot.is_some() && !alt_is_dot && v1.is_hotspot {
+        line.push_str(";HOTSPOT");
+    }
 
-    match (config.orientation_bias.is_some(), config.methylation) {
+    match (has_ob, config.methylation) {
         (false, false) => line.push_str(
             "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM\t",
         ),
@@ -4256,7 +4653,7 @@ pub fn format_paired_vcf_record(
         exact_binary_half_even: exact_tie,
         continuous_pstd_qstd: config.compat.continuous_pstd_qstd,
         emit_vd_ad: !(config.compat.strict_vcf_ad_number_r && alt_is_dot),
-        orientation_bias: config.orientation_bias.is_some(),
+        orientation_bias: has_ob,
         methylation: config.methylation,
     };
     push_paired_sample_field(&mut line, v1, gt, p1, &or1, sample_opts);
@@ -4270,6 +4667,8 @@ pub fn format_paired_vcf_record(
         start: v1.start_pos,
         type_snv: var_type == "SNV",
         status_somatic: status.contains("Somatic"),
+        is_hotspot: v1.is_hotspot,
+        has_duplex: v1.duplex_cnt >= 1,
     }
 }
 
@@ -9563,6 +9962,46 @@ mod tests {
             paired_str.contains("##source=VarDict_v1.8.2\n##VarDictRustCompat=off\n"),
             "paired VCF header must stamp ##VarDictRustCompat=off when any compat switch differs from COMPAT_VARDICTJAVA_1_8_3:\n{paired_str}"
         );
+
+        for (profile, expected_tag) in [
+            (crate::config::COMPAT_V1_1, "v1.1"),
+            (crate::config::COMPAT_V1_2, "v1.2"),
+            (crate::config::COMPAT_OFF, "off"),
+        ] {
+            let mut cfg = Config {
+                compat: profile,
+                preset: Some(crate::config::WorkflowPreset::Wgs),
+                ..Config::default()
+            };
+            cfg.reference.clear();
+            let mut s_hdr = Vec::new();
+            print_vcf_header_with_contigs(&mut s_hdr, &cfg, &contigs).unwrap();
+            let s_str = String::from_utf8(s_hdr).unwrap();
+            assert!(
+                s_str.contains(&format!(
+                    "##source=VarDict_v1.8.2\n##VarDictRustCompat={expected_tag}\n##VarDictRustPreset=wgs\n"
+                )),
+                "single VCF header mismatch for {expected_tag}:\n{s_str}"
+            );
+
+            let mut p_hdr = Vec::new();
+            print_paired_vcf_header_with_contigs(&mut p_hdr, &cfg, &contigs).unwrap();
+            let p_str = String::from_utf8(p_hdr).unwrap();
+            assert!(
+                p_str.contains(&format!(
+                    "##source=VarDict_v1.8.2\n##VarDictRustCompat={expected_tag}\n##VarDictRustPreset=wgs\n"
+                )),
+                "paired VCF header mismatch for {expected_tag}:\n{p_str}"
+            );
+        }
+
+        let vj_preset_cfg = Config {
+            compat: crate::config::COMPAT_VARDICTJAVA_1_8_3,
+            preset: Some(crate::config::WorkflowPreset::Wgs),
+            ..Config::default()
+        };
+        let mut bad_hdr = Vec::new();
+        assert!(print_vcf_header(&mut bad_hdr, &vj_preset_cfg, &HashMap::new()).is_err());
     }
 
     /// Real-data provenance:
@@ -10618,6 +11057,158 @@ mod tests {
             !rec_strict_loh.filter_str().contains("MSI12"),
             "--paired-strict StrongLOH indel must NEVER receive MSI12, got FILTER={}",
             rec_strict_loh.filter_str()
+        );
+    }
+
+    #[test]
+    fn pr3_fix6_policy_b_exact_af_boundary_and_permissive_flag_clamping() {
+        use crate::hotspot::{parse_hotspot_bytes, HotspotCatalog, HotspotConfig};
+
+        // 1. Exact `AF == 0.0005` (`VD = 1, DP = 2000`, duplex `duplex_cnt = 1`) single-sample
+        //    hotspot in `ToVarsBuilder` + `output/vcf.rs` must NOT be dropped!
+        let mut hs_cfg_single = Config::from_preset(crate::config::WorkflowPreset::Ctdna);
+        hs_cfg_single.hotspot = Some(HotspotConfig::builtin());
+        hs_cfg_single.hotspot_catalog = Some(std::sync::Arc::new(HotspotCatalog::Custom(
+            parse_hotspot_bytes(b"chr17\t10\tC\tT\n").unwrap(),
+        )));
+
+        let ref_bytes = b"AAAAAAAAACAAAAAAAAAAAAAAAAAAAA".to_vec(); // pos 10 (idx 9) == 'C'
+        let mut reference = crate::reference::Reference::new();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr17".to_string(),
+                sequence_start: 1,
+                sequence_end: 30,
+            });
+        reference.region_sequences.push(ref_bytes.clone());
+        reference
+            .reference_sequences
+            .insert("chr17".to_string(), ref_bytes);
+        let reg = crate::regions::Region {
+            chr: "chr17".to_string(),
+            start: crate::types::Pos1(1),
+            end: crate::types::Pos1(30),
+            gene: "TP53".to_string(),
+            amplicon: None,
+        };
+        let mut chr_lengths = std::collections::HashMap::new();
+        chr_lengths.insert("chr17".to_string(), 30usize);
+
+        let mut vd = crate::variations::VariationData::new();
+        vd.ref_coverage.insert(10, 2000);
+        let mut ref_v = crate::variations::Variation::new();
+        ref_v.cnt = 1999;
+        ref_v.fwd = 1000;
+        ref_v.rev = 999;
+        ref_v.hicnt = 1999;
+        ref_v.pmean = 1999.0 * 40.0;
+        ref_v.qmean = 1999.0 * 38.0;
+        ref_v.mqmean = 1999.0 * 60.0;
+        ref_v.duplex_cnt = 1999;
+        let mut alt_v = crate::variations::Variation::new();
+        alt_v.cnt = 1;
+        alt_v.fwd = 1;
+        alt_v.rev = 0;
+        alt_v.hicnt = 1;
+        alt_v.pmean = 45.0;
+        alt_v.qmean = 38.0;
+        alt_v.mqmean = 60.0;
+        alt_v.duplex_cnt = 1;
+        let vmap = vd
+            .non_insertion_variants
+            .get_or_put_with(10, crate::variations::VariationMap::new);
+        vmap.map.insert("C".to_string(), ref_v);
+        vmap.map.insert("T".to_string(), alt_v);
+
+        let aligned =
+            crate::tovars::ToVarsBuilder::new(&reference, &reg, &chr_lengths, &hs_cfg_single)
+                .build_aligned_variants(&vd);
+        let vars_at_10 = aligned.get(&10).expect(
+            "exact AF == 0.0005 (VD=1, DP=2000) hotspot site must NOT be dropped by ToVarsBuilder",
+        );
+        assert!(
+            vars_at_10
+                .variants
+                .iter()
+                .any(|v| v.var_allele == "T" && v.is_hotspot),
+            "expected hotspot T allele at AF == 0.0005, got {:?}",
+            vars_at_10.variants
+        );
+
+        // 2. Permissive user `--vcf-af 0.0001 --vcf-min-vd 1 -f 0.0001 -r 1 --hotspot` must NOT
+        //    tighten simplex hotspot (`VD = 1, AF = 0.0002, duplex_cnt = 0`) into `v1;f0.0001`!
+        let mut perm_cfg = Config::from_preset(crate::config::WorkflowPreset::Ctdna);
+        perm_cfg.freq = 0.0001;
+        perm_cfg.af_threshold = 0.0001;
+        perm_cfg.min_reads = 1;
+        perm_cfg.vcf_af = Some(crate::config::VcfThreshold::new(0.0001));
+        perm_cfg.vcf_min_vd = Some(crate::config::VcfThreshold::new(1));
+        perm_cfg.hotspot = Some(HotspotConfig::builtin());
+
+        let mut simplex_hs = Variant::new();
+        simplex_hs.start_pos = 10;
+        simplex_hs.end_pos = 10;
+        simplex_hs.ref_allele = "C".to_string();
+        simplex_hs.var_allele = "T".to_string();
+        simplex_hs.var_type = "SNV".to_string();
+        simplex_hs.total_pos_cov = 5000;
+        simplex_hs.pos_coverage = 1;
+        simplex_hs.ref_fwd_cov = 2500;
+        simplex_hs.ref_rev_cov = 2499;
+        simplex_hs.fwd = 1;
+        simplex_hs.rev = 0;
+        simplex_hs.hicnt = 1;
+        simplex_hs.hicov = 5000;
+        simplex_hs.frequency = 0.0002;
+        simplex_hs.hi_freq = 0.0002;
+        simplex_hs.hq_lq_ratio = 20.0;
+        simplex_hs.mean_position = 40.0;
+        simplex_hs.mean_quality = 38.0;
+        simplex_hs.mean_mapping_quality = 60.0;
+        simplex_hs.nm = 1.0;
+        simplex_hs.pstd = true;
+        simplex_hs.qstd = true;
+        simplex_hs.bias = "2;0".to_string();
+        simplex_hs.is_hotspot = true;
+        simplex_hs.duplex_cnt = 0;
+
+        let thr_perm = ValidThresholds::from_config(&perm_cfg);
+        assert!(
+            filter_variant(&simplex_hs, &perm_cfg, 0, None, 1.0, "1.0").is_empty(),
+            "permissive --vcf-af 0.0001 --vcf-min-vd 1 must PASS simplex hotspot at VD=1, AF=0.0002"
+        );
+        assert!(
+            !has_non_fisher_valid_filter(&simplex_hs, &perm_cfg, &thr_perm, None),
+            "has_non_fisher_valid_filter must also clamp to permissive thr.min_vd / thr.freq"
+        );
+
+        let mut normal_clean = Variant::new();
+        normal_clean.start_pos = 10;
+        normal_clean.end_pos = 10;
+        normal_clean.ref_allele = "C".to_string();
+        normal_clean.var_allele = "C".to_string();
+        normal_clean.total_pos_cov = 200;
+        normal_clean.ref_fwd_cov = 100;
+        normal_clean.ref_rev_cov = 100;
+        normal_clean.bias = "2;0".to_string();
+        let som_sv = crate::postprocess::somatic::SomaticVariant {
+            variant1: simplex_hs,
+            variant2: Some(normal_clean),
+            status: "LikelySomatic".to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let paired_rec = format_paired_vcf_record(&som_sv, "chr17", &perm_cfg);
+        assert_eq!(
+            paired_rec.filter_str(),
+            "PASS",
+            "paired VCF formatter must also clamp hotspot thresholds to permissive --vcf-af / --vcf-min-vd, got {}",
+            paired_rec.filter_str()
         );
     }
 }

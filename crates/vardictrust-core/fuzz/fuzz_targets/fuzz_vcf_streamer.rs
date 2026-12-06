@@ -600,8 +600,8 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         }
     }
 
-    // Orientation-bias invariants (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`):
-    if let Some(ob) = config.orientation_bias {
+    // Orientation-bias invariants (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]`):
+    if let Some(ob) = config.active_orientation_bias() {
         let obp_val: f64 = info_after_sample
             .split(';')
             .find_map(|kv| kv.strip_prefix("OBP="))
@@ -688,13 +688,18 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             }
         }
 
-        if !ob.filter_enabled {
+        if !ob.filter_enabled() {
             let filter_col = cols.get(6).copied().unwrap_or("");
             assert!(
                 !filter_col.split(';').any(|f| f == "OrientationBias"),
                 "{kind} stamped FILTER=OrientationBias in annotate-only mode: {line:?}"
             );
         }
+    } else {
+        assert!(
+            !info_after_sample.split(';').any(|kv| kv.starts_with("OBP=") || kv.starts_with("SOB=")),
+            "{kind} leaked INFO/OBP or SOB when orientation_bias is inactive: {info:?}"
+        );
     }
 
     if let Some(hap_val) = info_after_sample
@@ -859,11 +864,12 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         "{kind} INFO key immediately after SAMPLE= must be TYPE=: {info:?}"
     );
 
-    let ob_extra = usize::from(config.orientation_bias.is_some()) * 2;
+    let ob_extra = usize::from(config.active_orientation_bias().is_some()) * 2;
     let hap_meth_extra = usize::from(entries.iter().any(|kv| kv.starts_with("HAP=")))
         + usize::from(entries.iter().any(|kv| kv.starts_with("HPS=")))
         + usize::from(entries.iter().any(|kv| kv.starts_with("DMETH=")))
-        + usize::from(config.noise_model.is_some());
+        + usize::from(config.noise_model.is_some())
+        + usize::from(entries.contains(&"HOTSPOT"));
     let expected_keys = if expected_cols == 10 {
         let emit_end = if config.compat.omit_nonsv_vcf_end {
             is_symbolic_sv_alt(alt) && !config.vcf_no_end_explicit
@@ -923,7 +929,7 @@ fn assert_vcf_header(
     kind: &str,
     hdr_bytes: &[u8],
     expected_chrom_cols: usize,
-    compat_non_default: bool,
+    expected_compat_label: Option<&str>,
     preset: Option<vardictrust_core::config::WorkflowPreset>,
     orientation_bias: Option<OrientationBiasConfig>,
     methylation: bool,
@@ -965,17 +971,30 @@ fn assert_vcf_header(
         chrom_count, 1,
         "{kind} must contain exactly one #CHROM line, got {chrom_count}"
     );
-    // S-08 (PR #168): `##VarDictRustCompat=off` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`.
-    if compat_non_default {
+    let active_ob = orientation_bias.filter(|ob| ob.is_active());
+    let is_learned_ob = active_ob.is_some_and(|ob| ob.is_learned());
+    // S-08 (PR #168 / PR 3): `##VarDictRustCompat={v1.1|v1.2|off}` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`,
+    // and `##VarDictRustOrientationPrior=...` is emitted immediately after `##VarDictRustPreset=...`
+    // (or after `##VarDictRustCompat=...` / `##source=...` when `preset.is_none()`).
+    let expected_prior_idx = if let Some(compat_label) = expected_compat_label {
+        let expected_compat_line = format!("##VarDictRustCompat={compat_label}");
         assert_eq!(
             lines
                 .iter()
-                .filter(|&&l| l == "##VarDictRustCompat=off")
+                .filter(|&&l| l == expected_compat_line.as_str())
                 .count(),
             1,
-            "{kind} must emit ##VarDictRustCompat=off once when compat != COMPAT_VARDICTJAVA_1_8_3"
+            "{kind} must emit {expected_compat_line} once when compat != COMPAT_VARDICTJAVA_1_8_3"
         );
-        assert_eq!(lines.get(2), Some(&"##VarDictRustCompat=off"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("##VarDictRustCompat="))
+                .count(),
+            1,
+            "{kind} must emit at most one ##VarDictRustCompat= line"
+        );
+        assert_eq!(lines.get(2), Some(&expected_compat_line.as_str()));
         if let Some(p) = preset {
             let expected_preset_line = format!("##VarDictRustPreset={p}");
             assert_eq!(
@@ -987,11 +1006,13 @@ fn assert_vcf_header(
                 "{kind} must emit {expected_preset_line} once when preset={p}"
             );
             assert_eq!(lines.get(3), Some(&expected_preset_line.as_str()));
+            4usize
         } else {
             assert!(
                 !lines.iter().any(|l| l.starts_with("##VarDictRustPreset=")),
                 "{kind} must not emit ##VarDictRustPreset= when preset is None"
             );
+            3usize
         }
     } else {
         assert!(
@@ -1002,15 +1023,39 @@ fn assert_vcf_header(
             !lines.iter().any(|l| l.starts_with("##VarDictRustPreset=")),
             "{kind} must not emit ##VarDictRustPreset= under COMPAT_VARDICTJAVA_1_8_3"
         );
+        2usize
+    };
+    let prior_lines: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("##VarDictRustOrientationPrior="))
+        .collect();
+    if is_learned_ob {
+        assert_eq!(
+            prior_lines.len(),
+            1,
+            "{kind} must emit exactly one ##VarDictRustOrientationPrior= line in Learned mode"
+        );
+        assert!(
+            lines
+                .get(expected_prior_idx)
+                .is_some_and(|l| l.starts_with("##VarDictRustOrientationPrior=model=NetAsym12;iters=8;n=")),
+            "{kind} ##VarDictRustOrientationPrior= must appear at line index {expected_prior_idx}, got {:?}",
+            lines.get(expected_prior_idx)
+        );
+    } else {
+        assert!(
+            prior_lines.is_empty(),
+            "{kind} must not emit ##VarDictRustOrientationPrior= outside Learned mode: {prior_lines:?}"
+        );
     }
     let has_ob_info = lines.iter().any(|l| l.starts_with("##INFO=<ID=OBP,"));
     let has_ob_filter = lines
         .iter()
         .any(|l| l.starts_with("##FILTER=<ID=OrientationBias,"));
-    assert_eq!(has_ob_info, orientation_bias.is_some());
+    assert_eq!(has_ob_info, active_ob.is_some());
     assert_eq!(
         has_ob_filter,
-        orientation_bias.is_some_and(|ob| ob.filter_enabled)
+        active_ob.is_some_and(|ob| ob.filter_enabled())
     );
     let is_lr = matches!(
         preset,
@@ -1261,12 +1306,14 @@ fuzz_target!(|data: &[u8]| {
     let fuzz_compat = {
         let sel = cur.u8();
         let mask64 = cur.u64();
-        match sel % 6 {
+        match sel % 8 {
             0 => COMPAT_VARDICTJAVA_1_8_3,
             1 => COMPAT_OFF,
-            2 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+            2 => vardictrust_core::config::COMPAT_V1_1,
+            3 => vardictrust_core::config::COMPAT_V1_2,
+            4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
                 .unwrap_or(COMPAT_OFF),
-            3 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+            5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
                 .unwrap_or(COMPAT_OFF),
             _ => CompatProfile::from_mask(mask64),
         }
@@ -1286,15 +1333,24 @@ fuzz_target!(|data: &[u8]| {
         None
     };
     let sanitize_unit = |v: f64| if v.is_nan() { 0.5 } else { v.clamp(0.0, 1.0) };
-    let fuzz_orientation_bias = match cur.u8() % 4 {
+    let fuzz_orientation_bias = match cur.u8() % 7 {
         0 => None,
         1 => Some(OrientationBiasConfig::default()),
         2 => Some(OrientationBiasConfig::annotate()),
+        3 => Some(OrientationBiasConfig::learned()),
+        4 => Some(OrientationBiasConfig::learned_with_fdr(sanitize_unit(
+            cur.metric_f64(1.0),
+        ))),
+        5 => Some(OrientationBiasConfig::off()),
         _ => Some(OrientationBiasConfig {
             max_af: sanitize_unit(cur.metric_f64(1.0)),
             min_sob: sanitize_unit(cur.metric_f64(1.0)),
             max_obp: sanitize_unit(cur.metric_f64(1.0)),
-            filter_enabled: cur.bool(),
+            mode: if cur.bool() {
+                vardictrust_core::config::OrientationBiasMode::Fixed
+            } else {
+                vardictrust_core::config::OrientationBiasMode::AnnotateOnly
+            },
         }),
     };
 
@@ -1758,8 +1814,16 @@ fuzz_target!(|data: &[u8]| {
         };
     }
 
-    // S-08: `##VarDictRustCompat=off` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`.
-    let compat_non_default = hdr_cfg.compat != COMPAT_VARDICTJAVA_1_8_3;
+    // S-08: `##VarDictRustCompat={v1.1|v1.2|off}` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`.
+    let expected_compat_label = if hdr_cfg.compat == COMPAT_VARDICTJAVA_1_8_3 {
+        None
+    } else if hdr_cfg.compat == vardictrust_core::config::COMPAT_V1_1 {
+        Some("v1.1")
+    } else if hdr_cfg.compat == vardictrust_core::config::COMPAT_V1_2 {
+        Some("v1.2")
+    } else {
+        Some("off")
+    };
     let mut hdr_buf: Vec<u8> = Vec::with_capacity(4096);
     if vardictrust_core::output::vcf::print_vcf_header(&mut hdr_buf, &hdr_cfg, &fuzz_chrom_lengths)
         .is_ok()
@@ -1768,7 +1832,7 @@ fuzz_target!(|data: &[u8]| {
             "single_vcf_header",
             &hdr_buf,
             10,
-            compat_non_default,
+            expected_compat_label,
             hdr_cfg.preset,
             hdr_cfg.orientation_bias,
             hdr_cfg.methylation,
@@ -1787,7 +1851,7 @@ fuzz_target!(|data: &[u8]| {
             "paired_vcf_header",
             &hdr_buf,
             11,
-            compat_non_default,
+            expected_compat_label,
             hdr_cfg.preset,
             hdr_cfg.orientation_bias,
             hdr_cfg.methylation,
