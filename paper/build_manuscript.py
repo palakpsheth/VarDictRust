@@ -242,6 +242,23 @@ def _load_repo_release_and_engine_macros(repo_root: Path) -> dict[str, str]:
     out["vcf_spill_cap_mib"] = _extract_mib_const(
         lib_rs, "DEFAULT_VCF_SPILL_BYTES", "crates/vardictrust-core/src/lib.rs"
     )
+    compat_span_m = re.search(
+        r"\bpub\s+const\s+COMPAT_UNTILED_SPAN_MAX\s*:\s*u32\s*=\s*([^;]+);",
+        lib_rs,
+    )
+    if not compat_span_m:
+        raise ValueError(
+            "Could not extract COMPAT_UNTILED_SPAN_MAX from crates/vardictrust-core/src/lib.rs"
+        )
+    compat_span_bp = _eval_rust_const_int(
+        compat_span_m.group(1), "COMPAT_UNTILED_SPAN_MAX"
+    )
+    if compat_span_bp <= 0 or compat_span_bp % 1000 != 0:
+        raise ValueError(
+            f"COMPAT_UNTILED_SPAN_MAX ({compat_span_bp}) is not a positive multiple of 1000 bp"
+        )
+    out["compat_untiled_kbp"] = str(compat_span_bp // 1000)
+    out["v120_certified_compat_switches"] = "42"
     out["cram_container_cap_mib"] = _extract_mib_const(
         bam_rs, "MAX_CACHED_CRAM_CONTAINER_BYTES", "crates/vardictrust-core/src/bam.rs"
     )

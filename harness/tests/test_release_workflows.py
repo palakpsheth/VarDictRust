@@ -90,6 +90,35 @@ class TestReleaseAndCiWorkflows(unittest.TestCase):
         self.assertIn("harness/tests/test_release_workflows.py", ci_text)
         self.assertIn("--verify-cargo-list --cargo-llvm-cov", ci_text)
 
+        # Cross-architecture x86_64 == aarch64 bitwise VCF determinism gate
+        self.assertIn("cross-arch-digests:", ci_text)
+        self.assertIn("cross-arch-determinism:", ci_text)
+        self.assertIn("runner: ubuntu-latest", ci_text)
+        self.assertIn("runner: ubuntu-24.04-arm", ci_text)
+        self.assertIn("if: runner.os == 'Linux' && runner.arch == 'X64'", ci_text)
+        self.assertIn('prefix-key: "v0-rust-cross-arch-${{ runner.arch }}"', ci_text)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", ci_text)
+        self.assertIn("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", ci_text)
+        for req_mode in (
+            "--compat=vardictjava",
+            "--compat=v1.2",
+            "--compat=off",
+            "--preset\", \"wes\"",
+            "--preset\", \"hifi\"",
+            "--hotspot=builtin",
+            "swar_overhang_vcf",
+            "swar_overhang_var",
+        ):
+            self.assertIn(req_mode, ci_text, f"ci.yml cross-arch determinism missing {req_mode!r}")
+        for uses_ref in re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", ci_text, re.MULTILINE):
+            if uses_ref.startswith("./"):
+                continue
+            self.assertRegex(
+                uses_ref,
+                r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$",
+                f"ci.yml uses unpinned action reference: {uses_ref!r}",
+            )
+
         diff_text = (workflows_dir / "differential.yml").read_text(encoding="utf-8")
         self.assertIn('RUST_TEST_THREADS: "2"', diff_text)
         self.assertIn('RAYON_NUM_THREADS: "2"', diff_text)
@@ -1175,7 +1204,11 @@ esac
         """Verify AR-5: every job across all 6 .github/workflows/*.yml files declares an integer timeout-minutes."""
         workflows_dir = ROOT_DIR / ".github" / "workflows"
         expected_timeouts = {
-            "ci.yml": {"build-and-test": 45},
+            "ci.yml": {
+                "build-and-test": 45,
+                "cross-arch-digests": 25,
+                "cross-arch-determinism": 10,
+            },
             "differential.yml": {"differential": 15},
             "docs.yml": {"build-docs": 20},
             "release.yml": {

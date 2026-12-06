@@ -3485,6 +3485,7 @@ pub fn realignlgdel(
         splice,
         None,
         None,
+        &mut Vec::new(),
     );
 }
 
@@ -3507,6 +3508,7 @@ fn realignlgdel_with_split_origin(
     splice: &mut rustc_hash::FxHashSet<String>,
     split_parent_start: Option<crate::types::Pos1>,
     split_parent_end: Option<crate::types::Pos1>,
+    piled_split_overhang_spans: &mut Vec<(i32, i32)>,
 ) {
     let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
@@ -3519,7 +3521,7 @@ fn realignlgdel_with_split_origin(
     let min_clip_pos = region_start_i32.saturating_sub(extension);
     let max_clip_pos = region_end_i32.saturating_add(extension);
     let internal_split_orig_start = split_parent_start.filter(|orig| region.start.0 > orig.0);
-    let mut piled_split_overhang_spans: Vec<(i32, i32)> = Vec::new();
+    let is_split_tile = split_parent_start.is_some() || split_parent_end.is_some();
 
     // Work on 5' clipped reads
 
@@ -3703,7 +3705,7 @@ fn realignlgdel_with_split_origin(
                 orig_start,
                 split_parent_end,
                 from_find_match,
-                &mut piled_split_overhang_spans,
+                piled_split_overhang_spans,
                 bams,
                 chr,
                 chr_len,
@@ -4089,7 +4091,10 @@ fn realignlgdel_with_split_origin(
                 ) {
                     log::warn!("ensure_reference_loaded failed: {:?}", e);
                 }
-                if let Err(e) = partial_pipeline(
+                partial_pipeline_split_aware(
+                    is_split_tile,
+                    (split_parent_start, split_parent_end),
+                    piled_split_overhang_spans,
                     bams,
                     chr,
                     tts,
@@ -4104,9 +4109,7 @@ fn realignlgdel_with_split_origin(
                     soft_clips_3_end,
                     splice,
                     max_read_length,
-                ) {
-                    log::warn!("partial_pipeline failed: {:?}", e);
-                }
+                );
             }
         }
 
@@ -4192,7 +4195,7 @@ fn realignlgdel_with_split_origin(
                     orig_start,
                     split_parent_end,
                     from_find_match,
-                    &mut piled_split_overhang_spans,
+                    piled_split_overhang_spans,
                     bams,
                     chr,
                     chr_len,
@@ -4854,6 +4857,50 @@ pub fn realignlgins(
     svrdup: &mut Vec<Sclip>,
     splice: &mut rustc_hash::FxHashSet<String>,
 ) {
+    realignlgins_with_split_origin(
+        bams,
+        reference,
+        chr,
+        chr_len,
+        region,
+        config,
+        non_insertion_variants,
+        insertion_variants,
+        ref_coverage,
+        soft_clips_5_end,
+        soft_clips_3_end,
+        max_read_length,
+        svfdup,
+        svrdup,
+        splice,
+        None,
+        None,
+        &mut Vec::new(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn realignlgins_with_split_origin(
+    bams: Option<&[String]>,
+    reference: &mut Reference,
+    chr: &str,
+    chr_len: u32,
+    region: &crate::regions::Region,
+    config: &crate::config::Config,
+    non_insertion_variants: &mut crate::javamap::JavaHashMap<i32, VariationMap>,
+    insertion_variants: &mut crate::javamap::JavaHashMap<i32, VariationMap>,
+    ref_coverage: &mut rustc_hash::FxHashMap<i32, i32>,
+    soft_clips_5_end: &mut BTreeMap<i32, Sclip>,
+    soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
+    max_read_length: i32,
+    svfdup: &mut Vec<Sclip>,
+    svrdup: &mut Vec<Sclip>,
+    splice: &mut rustc_hash::FxHashSet<String>,
+    split_parent_start: Option<crate::types::Pos1>,
+    split_parent_end: Option<crate::types::Pos1>,
+    piled_split_overhang_spans: &mut Vec<(i32, i32)>,
+) {
+    let is_split_tile = split_parent_start.is_some() || split_parent_end.is_some();
     let max_read_length = config.effective_realign_window(max_read_length);
     let (adaptor_forward, adaptor_reverse) = fill_adaptor_sets(&config.adaptor);
     let (conseq_dir5, conseq_dir3) = if config.compat.adaptor_all_consensus_dirs {
@@ -4969,7 +5016,10 @@ pub fn realignlgins(
             }
 
             if let Some((tts, tte)) = out_of_region_win {
-                if let Err(e) = partial_pipeline(
+                partial_pipeline_split_aware(
+                    is_split_tile,
+                    (split_parent_start, split_parent_end),
+                    piled_split_overhang_spans,
                     bams,
                     chr,
                     tts,
@@ -4984,9 +5034,7 @@ pub fn realignlgins(
                     soft_clips_3_end,
                     splice,
                     max_read_length,
-                ) {
-                    log::warn!("partial_pipeline failed: {:?}", e);
-                }
+                );
             }
 
             const SVFLANK: i32 = 50;
@@ -5345,7 +5393,10 @@ pub fn realignlgins(
             }
 
             if let Some((tts, tte)) = out_of_region_win {
-                if let Err(e) = partial_pipeline(
+                partial_pipeline_split_aware(
+                    is_split_tile,
+                    (split_parent_start, split_parent_end),
+                    piled_split_overhang_spans,
                     bams,
                     chr,
                     tts,
@@ -5360,9 +5411,7 @@ pub fn realignlgins(
                     soft_clips_3_end,
                     splice,
                     max_read_length,
-                ) {
-                    log::warn!("partial_pipeline failed: {:?}", e);
-                }
+                );
             }
 
             let mut shift5: i32 = 0;
@@ -5711,6 +5760,8 @@ pub fn realign_indels(
         var_data.max_read_length,
     );
 
+    let mut piled_split_overhang_spans: Vec<(i32, i32)> = Vec::new();
+
     // 3. realignlgdel
     realignlgdel_with_split_origin(
         bams,
@@ -5730,6 +5781,7 @@ pub fn realign_indels(
         &mut var_data.splice,
         var_data.split_parent_start,
         var_data.split_parent_end,
+        &mut piled_split_overhang_spans,
     );
 
     // 4. realignlgins30
@@ -5749,7 +5801,7 @@ pub fn realign_indels(
     );
 
     // 5. realignlgins
-    realignlgins(
+    realignlgins_with_split_origin(
         bams,
         reference,
         chr,
@@ -5765,6 +5817,9 @@ pub fn realign_indels(
         &mut var_data.sv_structures.svfdup,
         &mut var_data.sv_structures.svrdup,
         &mut var_data.splice,
+        var_data.split_parent_start,
+        var_data.split_parent_end,
+        &mut piled_split_overhang_spans,
     );
 
     if config.verbose {
@@ -6510,6 +6565,110 @@ fn ensure_split_overhang_bp_piled(
             max_read_length,
         ) {
             log::warn!("partial_pipeline_split_overhang failed: {:?}", e);
+        }
+        piled_split_overhang_spans.push((sub_lo, sub_hi));
+    }
+    if !piled_split_overhang_spans.is_empty() {
+        *piled_split_overhang_spans =
+            crate::merge_i32_intervals(std::mem::take(piled_split_overhang_spans));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn partial_pipeline_split_aware(
+    is_split_tile: bool,
+    split_parent_bounds: (Option<Pos1>, Option<Pos1>),
+    piled_split_overhang_spans: &mut Vec<(i32, i32)>,
+    bams: Option<&[String]>,
+    chr: &str,
+    tts: i32,
+    tte: i32,
+    reference: &mut Reference,
+    config: &crate::config::Config,
+    region: &crate::regions::Region,
+    non_insertion_variants: &mut crate::javamap::JavaHashMap<i32, VariationMap>,
+    insertion_variants: &mut crate::javamap::JavaHashMap<i32, VariationMap>,
+    ref_coverage: &mut rustc_hash::FxHashMap<i32, i32>,
+    soft_clips_5_end: &mut BTreeMap<i32, Sclip>,
+    soft_clips_3_end: &mut BTreeMap<i32, Sclip>,
+    splice: &mut rustc_hash::FxHashSet<String>,
+    max_read_length: i32,
+) {
+    let region_start_i32 = i32::try_from(region.start.0).unwrap_or(i32::MAX);
+    let region_end_i32 = i32::try_from(region.end.0).unwrap_or(i32::MAX);
+    let hits_internal_split_seam = is_split_tile
+        && ((tts > region_end_i32
+            && split_parent_bounds.1.is_some_and(|orig_e| {
+                let oe = i32::try_from(orig_e.0).unwrap_or(i32::MAX);
+                region_end_i32 < oe && tts <= oe
+            }))
+            || (tte < region_start_i32
+                && split_parent_bounds.0.is_some_and(|orig_s| {
+                    let os = i32::try_from(orig_s.0).unwrap_or(1);
+                    region_start_i32 > os && tte >= os
+                })));
+    if !hits_internal_split_seam {
+        if let Err(e) = partial_pipeline(
+            bams,
+            chr,
+            tts,
+            tte,
+            reference,
+            config,
+            region,
+            non_insertion_variants,
+            insertion_variants,
+            ref_coverage,
+            soft_clips_5_end,
+            soft_clips_3_end,
+            splice,
+            max_read_length,
+        ) {
+            log::warn!("partial_pipeline failed: {:?}", e);
+        }
+        return;
+    }
+    let req_lo = tts.max(1);
+    let req_hi = tte.max(1);
+    if req_lo > req_hi {
+        return;
+    }
+    let mut covered = piled_split_overhang_spans.clone();
+    if region_start_i32 <= region_end_i32 {
+        covered.push((region_start_i32, region_end_i32));
+    }
+    let sub_spans = crate::subtract_i32_intervals(req_lo, req_hi, &covered);
+    for (sub_lo, sub_hi) in sub_spans {
+        let sub_tts = if sub_lo == req_lo {
+            tts
+        } else {
+            sub_lo.saturating_sub(1)
+        };
+        let sub_tte = sub_hi;
+        let bounds = if sub_lo == req_lo && sub_hi == req_hi {
+            None
+        } else {
+            Some((sub_lo, sub_hi))
+        };
+        if let Err(e) = partial_pipeline_inner(
+            bams,
+            chr,
+            sub_tts,
+            sub_tte,
+            bounds,
+            split_parent_bounds,
+            reference,
+            config,
+            region,
+            non_insertion_variants,
+            insertion_variants,
+            ref_coverage,
+            soft_clips_5_end,
+            soft_clips_3_end,
+            splice,
+            max_read_length,
+        ) {
+            log::warn!("partial_pipeline_split_aware failed: {:?}", e);
         }
         piled_split_overhang_spans.push((sub_lo, sub_hi));
     }

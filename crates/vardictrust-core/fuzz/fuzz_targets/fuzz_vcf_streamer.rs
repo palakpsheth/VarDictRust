@@ -1302,7 +1302,7 @@ fuzz_target!(|data: &[u8]| {
     let unimodal_target_row = usize::from(cur.u8()) % num_rows;
 
     // Exercise pure `COMPAT_VARDICTJAVA_1_8_3`, pure `COMPAT_OFF`, single-switch, leave-one-out,
-    // and full 49-bit `CompatProfile::from_mask(mask64)` across all 49 switches (`0..49`).
+    // and full 50-bit `CompatProfile::from_mask(mask64)` across all 50 switches (`0..50`).
     let fuzz_compat = {
         let sel = cur.u8();
         let mask64 = cur.u64();

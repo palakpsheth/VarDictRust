@@ -108,7 +108,7 @@ replacements = [
 ]
 
 if ver_tuple >= (1, 2, 0):
-    n_switches = 49 if ver_tuple >= (1, 2, 1) else 42
+    n_switches = 50 if ver_tuple >= (1, 2, 1) else 42
     v12_description = (
         "\\g<1>"
         "    VarDictRust is a fast, memory-safe Rust somatic and germline variant caller\n"
