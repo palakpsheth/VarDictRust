@@ -600,8 +600,8 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         }
     }
 
-    // Orientation-bias invariants (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`):
-    if let Some(ob) = config.orientation_bias {
+    // Orientation-bias invariants (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]`):
+    if let Some(ob) = config.active_orientation_bias() {
         let obp_val: f64 = info_after_sample
             .split(';')
             .find_map(|kv| kv.strip_prefix("OBP="))
@@ -688,13 +688,18 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             }
         }
 
-        if !ob.filter_enabled {
+        if !ob.filter_enabled() {
             let filter_col = cols.get(6).copied().unwrap_or("");
             assert!(
                 !filter_col.split(';').any(|f| f == "OrientationBias"),
                 "{kind} stamped FILTER=OrientationBias in annotate-only mode: {line:?}"
             );
         }
+    } else {
+        assert!(
+            !info_after_sample.split(';').any(|kv| kv.starts_with("OBP=") || kv.starts_with("SOB=")),
+            "{kind} leaked INFO/OBP or SOB when orientation_bias is inactive: {info:?}"
+        );
     }
 
     if let Some(hap_val) = info_after_sample
@@ -859,7 +864,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         "{kind} INFO key immediately after SAMPLE= must be TYPE=: {info:?}"
     );
 
-    let ob_extra = usize::from(config.orientation_bias.is_some()) * 2;
+    let ob_extra = usize::from(config.active_orientation_bias().is_some()) * 2;
     let hap_meth_extra = usize::from(entries.iter().any(|kv| kv.starts_with("HAP=")))
         + usize::from(entries.iter().any(|kv| kv.starts_with("HPS=")))
         + usize::from(entries.iter().any(|kv| kv.starts_with("DMETH=")))
@@ -966,8 +971,12 @@ fn assert_vcf_header(
         chrom_count, 1,
         "{kind} must contain exactly one #CHROM line, got {chrom_count}"
     );
-    // S-08 (PR #168 / PR 3): `##VarDictRustCompat={v1.1|v1.2|off}` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`.
-    if let Some(compat_label) = expected_compat_label {
+    let active_ob = orientation_bias.filter(|ob| ob.is_active());
+    let is_learned_ob = active_ob.is_some_and(|ob| ob.is_learned());
+    // S-08 (PR #168 / PR 3): `##VarDictRustCompat={v1.1|v1.2|off}` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`,
+    // and `##VarDictRustOrientationPrior=...` is emitted immediately after `##VarDictRustPreset=...`
+    // (or after `##VarDictRustCompat=...` / `##source=...` when `preset.is_none()`).
+    let expected_prior_idx = if let Some(compat_label) = expected_compat_label {
         let expected_compat_line = format!("##VarDictRustCompat={compat_label}");
         assert_eq!(
             lines
@@ -997,11 +1006,13 @@ fn assert_vcf_header(
                 "{kind} must emit {expected_preset_line} once when preset={p}"
             );
             assert_eq!(lines.get(3), Some(&expected_preset_line.as_str()));
+            4usize
         } else {
             assert!(
                 !lines.iter().any(|l| l.starts_with("##VarDictRustPreset=")),
                 "{kind} must not emit ##VarDictRustPreset= when preset is None"
             );
+            3usize
         }
     } else {
         assert!(
@@ -1012,15 +1023,39 @@ fn assert_vcf_header(
             !lines.iter().any(|l| l.starts_with("##VarDictRustPreset=")),
             "{kind} must not emit ##VarDictRustPreset= under COMPAT_VARDICTJAVA_1_8_3"
         );
+        2usize
+    };
+    let prior_lines: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("##VarDictRustOrientationPrior="))
+        .collect();
+    if is_learned_ob {
+        assert_eq!(
+            prior_lines.len(),
+            1,
+            "{kind} must emit exactly one ##VarDictRustOrientationPrior= line in Learned mode"
+        );
+        assert!(
+            lines
+                .get(expected_prior_idx)
+                .is_some_and(|l| l.starts_with("##VarDictRustOrientationPrior=model=NetAsym12;iters=8;n=")),
+            "{kind} ##VarDictRustOrientationPrior= must appear at line index {expected_prior_idx}, got {:?}",
+            lines.get(expected_prior_idx)
+        );
+    } else {
+        assert!(
+            prior_lines.is_empty(),
+            "{kind} must not emit ##VarDictRustOrientationPrior= outside Learned mode: {prior_lines:?}"
+        );
     }
     let has_ob_info = lines.iter().any(|l| l.starts_with("##INFO=<ID=OBP,"));
     let has_ob_filter = lines
         .iter()
         .any(|l| l.starts_with("##FILTER=<ID=OrientationBias,"));
-    assert_eq!(has_ob_info, orientation_bias.is_some());
+    assert_eq!(has_ob_info, active_ob.is_some());
     assert_eq!(
         has_ob_filter,
-        orientation_bias.is_some_and(|ob| ob.filter_enabled)
+        active_ob.is_some_and(|ob| ob.filter_enabled())
     );
     let is_lr = matches!(
         preset,
@@ -1298,15 +1333,24 @@ fuzz_target!(|data: &[u8]| {
         None
     };
     let sanitize_unit = |v: f64| if v.is_nan() { 0.5 } else { v.clamp(0.0, 1.0) };
-    let fuzz_orientation_bias = match cur.u8() % 4 {
+    let fuzz_orientation_bias = match cur.u8() % 7 {
         0 => None,
         1 => Some(OrientationBiasConfig::default()),
         2 => Some(OrientationBiasConfig::annotate()),
+        3 => Some(OrientationBiasConfig::learned()),
+        4 => Some(OrientationBiasConfig::learned_with_fdr(sanitize_unit(
+            cur.metric_f64(1.0),
+        ))),
+        5 => Some(OrientationBiasConfig::off()),
         _ => Some(OrientationBiasConfig {
             max_af: sanitize_unit(cur.metric_f64(1.0)),
             min_sob: sanitize_unit(cur.metric_f64(1.0)),
             max_obp: sanitize_unit(cur.metric_f64(1.0)),
-            filter_enabled: cur.bool(),
+            mode: if cur.bool() {
+                vardictrust_core::config::OrientationBiasMode::Fixed
+            } else {
+                vardictrust_core::config::OrientationBiasMode::AnnotateOnly
+            },
         }),
     };
 

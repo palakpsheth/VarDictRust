@@ -64,6 +64,7 @@ pub mod hotspot_builtin;
 pub mod javamap;
 pub mod methylation;
 pub mod noise;
+pub mod orientation;
 pub mod output;
 pub mod postprocess;
 pub mod realign;
@@ -3904,7 +3905,8 @@ impl SpillableCandidate for RawVcfCandidate {
                 write_spill_u8(w, u8::from(rec.type_snv))?;
                 write_spill_u8(w, u8::from(rec.pre_cluster_non_amp_empty))?;
                 write_spill_u8(w, u8::from(rec.has_ampbias))?;
-                write_spill_u8(w, u8::from(rec.is_hotspot))?;
+                write_spill_u8(w, u8::from(rec.is_hotspot()))?;
+                write_spill_u8(w, u8::from(rec.has_duplex()))?;
             }
         }
         write_all_alleles_meta(w, self.all_alleles.as_deref())
@@ -3942,6 +3944,7 @@ impl SpillableCandidate for RawVcfCandidate {
                 let pre_cluster_non_amp_empty = read_spill_bool(r)?;
                 let has_ampbias = read_spill_bool(r)?;
                 let is_hotspot = read_spill_bool(r)?;
+                let has_duplex = read_spill_bool(r)?;
                 let rec = crate::output::vcf::SingleVcfRecord::from_parts_checked(
                     line,
                     filter_start,
@@ -3951,7 +3954,7 @@ impl SpillableCandidate for RawVcfCandidate {
                     pre_cluster_non_amp_empty,
                     has_ampbias,
                 )
-                .map(|rec| rec.with_hotspot(is_hotspot))
+                .map(|rec| rec.with_hotspot_duplex(is_hotspot, has_duplex))
                 .ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -4401,6 +4404,7 @@ struct SpillableVcfAccumulator<V: SpillableCandidate> {
     spilled_runs: indexmap::IndexMap<String, Vec<std::path::PathBuf>>,
     current_bytes: usize,
     max_bytes: usize,
+    max_records: Option<usize>,
     max_fanin: usize,
     vcf_all_alleles: bool,
     multi_sv_buckets: bool,
@@ -4410,6 +4414,30 @@ struct SpillableVcfAccumulator<V: SpillableCandidate> {
     preferred_spill_parent: Option<std::path::PathBuf>,
     temp_dir: Option<SpillTempDir>,
     next_spill_id: usize,
+}
+
+thread_local! {
+    static TEST_VCF_MAX_MEM_RECORDS_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Execute `f` while forcing [`SpillableVcfAccumulator`] on the current thread to spill
+/// to disk whenever in-memory candidate count reaches `max_mem_records` (`Spill == Unspilled` testing).
+#[doc(hidden)]
+pub fn with_test_vcf_max_mem_records<T>(max_mem_records: usize, f: impl FnOnce() -> T) -> T {
+    struct ResetGuard(Option<usize>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TEST_VCF_MAX_MEM_RECORDS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_VCF_MAX_MEM_RECORDS_OVERRIDE.with(|c| {
+        let old = c.get();
+        c.set(Some(max_mem_records));
+        old
+    });
+    let _guard = ResetGuard(prev);
+    f()
 }
 
 #[cfg(test)]
@@ -4430,6 +4458,7 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
         let max_bytes = DEFAULT_VCF_SPILL_BYTES;
 
         let mut acc = Self::with_max_bytes(max_bytes);
+        acc.max_records = TEST_VCF_MAX_MEM_RECORDS_OVERRIDE.with(std::cell::Cell::get);
         acc.vcf_all_alleles = config.vcf_all_alleles;
         acc.multi_sv_buckets = !config.vcf_all_alleles
             && (config.compat.canonical_sv_vcf_anchoring
@@ -4451,6 +4480,7 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
             spilled_runs: indexmap::IndexMap::new(),
             current_bytes: 0,
             max_bytes,
+            max_records: None,
             max_fanin: max_fanin.max(2),
             vcf_all_alleles: false,
             multi_sv_buckets: false,
@@ -4513,7 +4543,14 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
                     }
                 }
             }
-            if self.current_bytes >= self.max_bytes {
+            let over_rec_limit = self.max_records.is_some_and(|lim| {
+                self.in_memory_all_alleles
+                    .values()
+                    .map(rustc_hash::FxHashMap::len)
+                    .sum::<usize>()
+                    >= lim
+            });
+            if self.current_bytes >= self.max_bytes || over_rec_limit {
                 self.spill_to_disk()?;
             }
             return Ok(());
@@ -4553,7 +4590,14 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
                 }
             }
         }
-        if self.current_bytes >= self.max_bytes {
+        let over_rec_limit = self.max_records.is_some_and(|lim| {
+            self.in_memory
+                .values()
+                .map(std::collections::BTreeMap::len)
+                .sum::<usize>()
+                >= lim
+        });
+        if self.current_bytes >= self.max_bytes || over_rec_limit {
             self.spill_to_disk()?;
         }
         Ok(())
@@ -4694,6 +4738,124 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
         Ok(())
     }
 
+    fn visit_winners<F>(&mut self, mut on_chr_winner: F) -> Result<(), VardictError>
+    where
+        V: Clone,
+        F: FnMut(&str, &V) -> Result<(), VardictError>,
+    {
+        if self.spilled_runs.is_empty()
+            && self.in_memory.is_empty()
+            && self.in_memory_all_alleles.is_empty()
+        {
+            return Ok(());
+        }
+        let max_fanin = self.max_fanin.max(2);
+        let chr_keys: Vec<String> = self.spilled_runs.keys().cloned().collect();
+        for chr in crate::output::vcf::reorder_chromosomes_with_compat(
+            &chr_keys,
+            self.preserve_mixed_sex_contigs,
+        ) {
+            let has_spilled = self
+                .spilled_runs
+                .get(&chr)
+                .is_some_and(|paths| !paths.is_empty());
+            if self.vcf_all_alleles {
+                if !has_spilled {
+                    if let Some(mem_map) = self.in_memory_all_alleles.get(&chr) {
+                        let mut refs: Vec<&V> = mem_map.values().collect();
+                        refs.sort_unstable_by(|a, b| cmp_all_alleles_emit_order(*a, *b));
+                        for cand in refs {
+                            on_chr_winner(&chr, cand)?;
+                        }
+                    }
+                    continue;
+                }
+                let mut run_paths = self
+                    .spilled_runs
+                    .get_mut(&chr)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                run_paths =
+                    self.compact_spilled_runs(run_paths, max_fanin, |chunk_sources, writer| {
+                        merge_run_sources_all_alleles(chunk_sources, |winner: V| {
+                            winner.write_to(writer).map_err(VardictError::Io)
+                        })
+                    })?;
+                if let Some(slot) = self.spilled_runs.get_mut(&chr) {
+                    *slot = run_paths.clone();
+                } else {
+                    self.spilled_runs.insert(chr.clone(), run_paths.clone());
+                }
+                let mut sources: Vec<RunSource<V>> = Vec::with_capacity(run_paths.len() + 1);
+                for p in &run_paths {
+                    let f = std::fs::File::open(p).map_err(VardictError::Io)?;
+                    sources.push(RunSource::File(std::io::BufReader::with_capacity(
+                        BUFFER_CAPACITY,
+                        f,
+                    )));
+                }
+                if let Some(mem_map) = self.in_memory_all_alleles.get(&chr) {
+                    if !mem_map.is_empty() {
+                        let mut mem_sorted: Vec<V> = mem_map.values().cloned().collect();
+                        mem_sorted.sort_unstable_by(cmp_all_alleles_emit_order);
+                        sources.push(RunSource::MemVec(mem_sorted.into_iter()));
+                    }
+                }
+                merge_run_sources_all_alleles(sources, |winner| on_chr_winner(&chr, &winner))?;
+                continue;
+            }
+
+            if !has_spilled {
+                if let Some(mem_map) = self.in_memory.get(&chr) {
+                    for cand in mem_map.values() {
+                        on_chr_winner(&chr, cand)?;
+                    }
+                }
+                continue;
+            }
+            let multi_sv_buckets = self.multi_sv_buckets;
+            let prefer_nonref_zero = self.prefer_nonref_zero;
+            let mut run_paths = self
+                .spilled_runs
+                .get_mut(&chr)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            run_paths =
+                self.compact_spilled_runs(run_paths, max_fanin, |chunk_sources, writer| {
+                    merge_run_sources(
+                        chunk_sources,
+                        multi_sv_buckets,
+                        prefer_nonref_zero,
+                        |winner: V| winner.write_to(writer).map_err(VardictError::Io),
+                    )
+                })?;
+            if let Some(slot) = self.spilled_runs.get_mut(&chr) {
+                *slot = run_paths.clone();
+            } else {
+                self.spilled_runs.insert(chr.clone(), run_paths.clone());
+            }
+            let mut sources: Vec<RunSource<V>> = Vec::with_capacity(run_paths.len() + 1);
+            for p in &run_paths {
+                let f = std::fs::File::open(p).map_err(VardictError::Io)?;
+                sources.push(RunSource::File(std::io::BufReader::with_capacity(
+                    BUFFER_CAPACITY,
+                    f,
+                )));
+            }
+            if let Some(mem_map) = self.in_memory.get(&chr) {
+                if !mem_map.is_empty() {
+                    let cloned_btree: std::collections::BTreeMap<SingleAlleleBucketKey, V> =
+                        mem_map.iter().map(|(k, v)| (*k, v.clone())).collect();
+                    sources.push(RunSource::Mem(cloned_btree.into_values()));
+                }
+            }
+            merge_run_sources(sources, multi_sv_buckets, prefer_nonref_zero, |winner| {
+                on_chr_winner(&chr, &winner)
+            })?;
+        }
+        Ok(())
+    }
+
     fn emit_all<F>(mut self, mut on_chr_winner: F) -> Result<(), VardictError>
     where
         F: FnMut(&str, V) -> Result<(), VardictError>,
@@ -4793,14 +4955,52 @@ impl<V: SpillableCandidate> SpillableVcfAccumulator<V> {
     }
 }
 
+#[cfg(test)]
 fn emit_single_vcf_accumulator<W: std::io::Write>(
     vcf_acc: SpillableVcfAccumulator<RawVcfCandidate>,
     config: &config::Config,
     writer: &mut W,
 ) -> Result<(), VardictError> {
+    emit_single_vcf_accumulator_with_contigs(vcf_acc, None, config, writer)
+}
+
+fn emit_single_vcf_accumulator_with_contigs<W: std::io::Write>(
+    mut vcf_acc: SpillableVcfAccumulator<RawVcfCandidate>,
+    vcf_contigs: Option<&[(String, Option<u64>)]>,
+    config: &config::Config,
+    writer: &mut W,
+) -> Result<(), VardictError> {
+    let learned_state = if let Some(config::OrientationBiasConfig {
+        mode: crate::orientation::OrientationBiasMode::Learned { max_fdr },
+        ..
+    }) = config.active_orientation_bias()
+    {
+        let mut agg = crate::orientation::SampleOrientationAggregator::new();
+        vcf_acc.visit_winners(|_chr, cand| {
+            if let crate::output::vcf::SingleVcfEvent::Record(ref rec) = cand.event {
+                rec.observe_learned_orientation(&mut agg);
+            }
+            Ok(())
+        })?;
+        Some((agg.fit(), max_fdr))
+    } else {
+        None
+    };
+
+    if let Some(contigs) = vcf_contigs {
+        crate::output::vcf::print_vcf_header_with_contigs_and_prior(
+            writer,
+            config,
+            contigs,
+            learned_state.as_ref().map(|(p, _)| p),
+        )
+        .map_err(VardictError::Io)?;
+    }
+
+    let exact_tie = config.compat.exact_binary_half_even;
     let mut cur_chr: Option<String> = None;
     let mut streamer = crate::output::vcf::SingleRecordStreamer::from_config(config);
-    vcf_acc.emit_all(|chr, cand| {
+    vcf_acc.emit_all(|chr, mut cand| {
         if cur_chr.as_deref() != Some(chr) {
             if cur_chr.is_some() {
                 let prev = std::mem::replace(
@@ -4811,6 +5011,11 @@ fn emit_single_vcf_accumulator<W: std::io::Write>(
                     .map_err(VardictError::Io)?;
             }
             cur_chr = Some(chr.to_string());
+        }
+        if let Some((ref prior, max_fdr)) = learned_state {
+            if let crate::output::vcf::SingleVcfEvent::Record(ref mut rec) = cand.event {
+                rec.patch_learned_orientation_bias(prior, max_fdr, exact_tie);
+            }
         }
         streamer
             .push_event(cand.event, |line| writeln!(writer, "{line}"))
@@ -8058,15 +8263,11 @@ fn run_with_writer_inner<W: EngineWriter>(
         })?;
     }
 
-    if let Some(ref contigs) = vcf_contigs {
-        if config.column_header {
-            writer.emit_column_header(config)?;
-        }
-        crate::output::vcf::print_vcf_header_with_contigs(&mut writer, config, contigs)
-            .map_err(VardictError::Io)?;
+    if vcf_contigs.is_some() && config.column_header {
+        writer.emit_column_header(config)?;
     }
 
-    emit_single_vcf_accumulator(vcf_acc, config, &mut writer)?;
+    emit_single_vcf_accumulator_with_contigs(vcf_acc, vcf_contigs.as_deref(), config, &mut writer)?;
     writer.flush().map_err(VardictError::Io)?;
 
     Ok(())
@@ -8692,15 +8893,11 @@ fn run_amplicon<W: EngineWriter>(
         AmpliconSegmentOutput::approx_heap_bytes,
     )?;
 
-    if let Some(ref contigs) = vcf_contigs {
-        if config.column_header {
-            writer.emit_column_header(config)?;
-        }
-        crate::output::vcf::print_vcf_header_with_contigs(writer, config, contigs)
-            .map_err(VardictError::Io)?;
+    if vcf_contigs.is_some() && config.column_header {
+        writer.emit_column_header(config)?;
     }
 
-    emit_single_vcf_accumulator(vcf_acc, config, writer)?;
+    emit_single_vcf_accumulator_with_contigs(vcf_acc, vcf_contigs.as_deref(), config, writer)?;
 
     writer.flush().map_err(VardictError::Io)?;
 
@@ -10141,19 +10338,42 @@ fn build_unsplit_somatic_vcf_candidates(
 }
 
 fn emit_paired_vcf_accumulator<W: EngineWriter>(
-    vcf_acc: SpillableVcfAccumulator<SomaticVcfCandidate>,
+    mut vcf_acc: SpillableVcfAccumulator<SomaticVcfCandidate>,
     vcf_contigs: Option<&[(String, Option<u64>)]>,
     config: &config::Config,
     writer: &mut W,
 ) -> Result<(), VardictError> {
+    let learned_state = if let Some(config::OrientationBiasConfig {
+        mode: crate::orientation::OrientationBiasMode::Learned { max_fdr },
+        ..
+    }) = config.active_orientation_bias()
+    {
+        let mut agg = crate::orientation::SampleOrientationAggregator::new();
+        vcf_acc.visit_winners(|_chr, cand| {
+            if let Some(ref rec) = cand.record {
+                rec.observe_learned_orientation(&mut agg);
+            }
+            Ok(())
+        })?;
+        Some((agg.fit(), max_fdr))
+    } else {
+        None
+    };
+
     if let Some(contigs) = vcf_contigs {
         if config.column_header {
             writer.emit_column_header(config)?;
         }
-        crate::output::vcf::print_paired_vcf_header_with_contigs(writer, config, contigs)
-            .map_err(VardictError::Io)?;
+        crate::output::vcf::print_paired_vcf_header_with_contigs_and_prior(
+            writer,
+            config,
+            contigs,
+            learned_state.as_ref().map(|(p, _)| p),
+        )
+        .map_err(VardictError::Io)?;
     }
 
+    let exact_tie = config.compat.exact_binary_half_even;
     let mut cur_chr: Option<String> = None;
     let mut streamer = crate::output::vcf::PairedRecordStreamer::from_config(config);
     vcf_acc.emit_all(|chr, cand| {
@@ -10167,7 +10387,10 @@ fn emit_paired_vcf_accumulator<W: EngineWriter>(
             }
             cur_chr = Some(chr.to_string());
         }
-        if let Some(rec) = cand.record {
+        if let Some(mut rec) = cand.record {
+            if let Some((ref prior, max_fdr)) = learned_state {
+                rec.patch_learned_orientation_bias(prior, max_fdr, exact_tie);
+            }
             streamer.push(rec, |line| write_output_line(writer, line))?;
         }
         Ok(())
@@ -12567,6 +12790,7 @@ mod tests {
             write_spill_u8(&mut corrupt, 1).unwrap();
             write_spill_u8(&mut corrupt, 0).unwrap();
             write_spill_u8(&mut corrupt, 0).unwrap();
+            write_spill_u8(&mut corrupt, 0).unwrap();
             let err = SomaticVcfCandidate::read_from(&mut corrupt.as_slice())
                 .expect_err("corrupt filter span must fail SomaticVcfCandidate::read_from");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -12766,6 +12990,7 @@ mod tests {
             write_spill_u8(&mut corrupt, 1).unwrap();
             write_spill_u8(&mut corrupt, 0).unwrap();
             write_spill_u8(&mut corrupt, 0).unwrap();
+            write_spill_u8(&mut corrupt, 0).unwrap();
             assert!(SingleVcfRecord::from_parts_checked(
                 line.to_string(),
                 usize::try_from(fs).unwrap_or(usize::MAX),
@@ -12783,7 +13008,7 @@ mod tests {
         }
 
         // Reject corrupt boolean bytes inside tag 3 (Record)
-        for bad_bool_slot in 0..4 {
+        for bad_bool_slot in 0..5 {
             let mut corrupt = Vec::new();
             write_spill_i32(&mut corrupt, 120).unwrap();
             write_spill_f64(&mut corrupt, 0.5).unwrap();
@@ -12792,7 +13017,7 @@ mod tests {
             write_spill_u64(&mut corrupt, valid_fs).unwrap();
             write_spill_u64(&mut corrupt, valid_fe).unwrap();
             write_spill_i32(&mut corrupt, 120).unwrap();
-            for slot in 0..4 {
+            for slot in 0..5 {
                 write_spill_u8(&mut corrupt, if slot == bad_bool_slot { 2 } else { 1 }).unwrap();
             }
             let err = RawVcfCandidate::read_from(&mut corrupt.as_slice())

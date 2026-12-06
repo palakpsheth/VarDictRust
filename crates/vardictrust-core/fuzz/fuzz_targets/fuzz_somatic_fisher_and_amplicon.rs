@@ -873,12 +873,12 @@ fn assert_wave5_vcf_line_invariants(line: &str, config: &Config, paired: bool) {
             "omit_nonsv_vcf_end leaked non-SV END= in VCF: {line}"
         );
     }
-    if let Some(ob) = config.orientation_bias {
+    if let Some(ob) = config.active_orientation_bias() {
         assert!(
             info.contains(";OBP=") && info.contains(";SOB="),
             "missing INFO/OBP or SOB when orientation_bias is active: {line}"
         );
-        if !ob.filter_enabled {
+        if !ob.filter_enabled() {
             assert!(
                 !cols[6].split(';').any(|f| f == "OrientationBias"),
                 "FILTER=OrientationBias emitted under annotate mode: {line}"
@@ -1044,15 +1044,21 @@ fuzz_target!(|data: &[u8]| {
     };
     base_cfg.omit_end_tag = cur.bool();
     base_cfg.methylation = base_cfg.compat != COMPAT_VARDICTJAVA_1_8_3 && cur.bool();
-    base_cfg.orientation_bias = match cur.u8() % 4 {
+    base_cfg.orientation_bias = match cur.u8() % 6 {
         0 => None,
         1 => Some(OrientationBiasConfig::default()),
         2 => Some(OrientationBiasConfig::annotate()),
+        3 => Some(OrientationBiasConfig::learned()),
+        4 => Some(OrientationBiasConfig::off()),
         _ => Some(OrientationBiasConfig {
             max_af: cur.f64_bounded(1.0).clamp(0.0, 1.0),
             min_sob: cur.f64_bounded(1.0).clamp(0.0, 1.0),
             max_obp: cur.f64_bounded(1.0).clamp(0.0, 1.0),
-            filter_enabled: cur.bool(),
+            mode: if cur.bool() {
+                vardictrust_core::config::OrientationBiasMode::Fixed
+            } else {
+                vardictrust_core::config::OrientationBiasMode::AnnotateOnly
+            },
         }),
     };
     if base_cfg.compat == COMPAT_OFF && !base_cfg.amplicon_single_primer {

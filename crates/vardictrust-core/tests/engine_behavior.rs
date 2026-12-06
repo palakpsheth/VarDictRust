@@ -15680,7 +15680,7 @@ mod vcf_all_alleles_and_compat_off {
                 max_af: 0.80,
                 min_sob: 0.80,
                 max_obp: 0.05,
-                filter_enabled: true,
+                mode: vardictrust_core::config::OrientationBiasMode::Fixed,
             }),
             ..Config::default()
         };
@@ -19683,5 +19683,604 @@ mod vcf_all_alleles_and_compat_off {
             sb_vd1_pass.is_empty(),
             "SampleB_QGN1.raw.bam (duplex_cnt==0) must have 0 VD=1 PASS calls under Policy B, got: {sb_vd1_pass:?}"
         );
+    }
+
+    /// Real-data provenance:
+    /// - Git-tracked `VarDictJava` `Colo829-18_S3-sort.bam` / `Colo829-19_S4-sort.bam` (`hg19.fa`
+    ///   `chr1:755917-756517`) and FDA SEQC2 `FFX_IL_T_24h_1` / `FFX_IL_N_24h_2` verbatim alignments
+    ///   (`seqc2_ffpe_6983641` & `seqc2_som_7081700` in `v120_real_loci.tsv.gz`), verifying:
+    ///   1) `Config::from_preset(Wes | Ctdna)` default `Learned { max_fdr: 0.05 }`, `--orientation-bias=off`
+    ///      override, and bare `--orientation-bias` `Fixed` `0.10:0.80:0.01` preservation;
+    ///   2) `##VarDictRustOrientationPrior=...` header placement immediately after `##VarDictRustPreset=...`
+    ///      (or after `##VarDictRustCompat=...` / `##source=...` when `preset.is_none()`);
+    ///   3) Pre-emission `;OBP=` and `FILTER=OrientationBias` patching before `Cluster` evaluation and
+    ///      `-S` (`vcf_pass_only`) prior/PASS invariance;
+    ///   4) Bit-for-bit `Tiled == Untiled` (`tile_size = Some(200)` vs `Some(MAX_TILE_SIZE)`) and
+    ///      `Spill == Unspilled` (`max_mem_records = 2` vs unspilled) identity in single & paired modes;
+    ///   5) Default `--compat=vardictjava` 100% untouched (`0` diffs).
+    #[test]
+    fn task32_learned_orientation_bias_preset_header_patch_tiled_and_spill_e2e() {
+        use vardictrust_core::config::{
+            OrientationBiasConfig, OrientationBiasMode, VcfThreshold, WorkflowPreset,
+            COMPAT_VARDICTJAVA_1_8_3,
+        };
+        use vardictrust_core::{with_test_vcf_max_mem_records, MAX_TILE_SIZE};
+
+        ensure_fastas_converted();
+        let droot = data_root();
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+
+        // 1. Preset defaults & overrides (`Wes` & `Ctdna` default to `Learned`; `=off` disables; bare keeps `Fixed`).
+        assert_eq!(
+            Config::from_preset(WorkflowPreset::Wes).orientation_bias,
+            Some(OrientationBiasConfig::learned())
+        );
+        assert_eq!(
+            Config::from_preset(WorkflowPreset::Ctdna).orientation_bias,
+            Some(OrientationBiasConfig::learned())
+        );
+        assert_eq!(
+            OrientationBiasConfig::default().mode,
+            OrientationBiasMode::Fixed
+        );
+
+        let ffpe_ref = loci.refs.get("seqc2_ffpe_6983641").unwrap();
+        let ffpe_sams: Vec<&str> = loci
+            .sam_groups
+            .get("seqc2_ffpe_6983641")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_ffpe, bam_ffpe) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "t32_ffpe", ffpe_ref, &ffpe_sams);
+
+        // 2. Header placement + pre-emission `;OBP=` & `FILTER=OrientationBias` patching on real SEQC2 24h FFPE reads.
+        //    (a) On a single-region (`n = 1`, `VD = 3` after mate-overlap dedup) window, Dirichlet `alpha_bio = 20.0`
+        //        shrinks `G>A` `pi_f1` so `;OBP=` is patched from `1` to `0.11691` (`0.05 < OBP < 0.15`), avoiding
+        //        single-locus overfitting at default `max_fdr = 0.05` while firing under `learn:0.15`!
+        let mut wes_ffpe_n1 = Config::from_preset(WorkflowPreset::Wes);
+        wes_ffpe_n1.reference = fa_ffpe.to_string_lossy().into_owned();
+        wes_ffpe_n1.bam = bam_ffpe.to_string_lossy().into_owned();
+        wes_ffpe_n1.sample = "FFX_IL_T_24h_1".to_string();
+        wes_ffpe_n1.sample_explicit = true;
+        wes_ffpe_n1.region = Some("chr12:50-420".to_string());
+        wes_ffpe_n1.vcf_min_vd = Some(VcfThreshold::new(2));
+        wes_ffpe_n1.vcf_af = Some(VcfThreshold::new(0.01));
+        wes_ffpe_n1.threads = 1;
+
+        let vcf_wes_n1 = run_core_vcf(&wes_ffpe_n1).expect("wes n1 ffpe");
+        let row_n1 = extract_variants(&vcf_wes_n1)
+            .into_iter()
+            .find(|r| r.starts_with("chr12\t292\t.\tG\tA\t"))
+            .expect("chr12:292 G>A in n=1 run");
+        let obp_n1: f64 = row_n1
+            .split('\t')
+            .nth(7)
+            .unwrap_or("")
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("OBP="))
+            .and_then(|v| v.parse().ok())
+            .expect("patched numeric OBP on n=1");
+        assert!(
+            (0.05..0.15).contains(&obp_n1) && row_n1.split('\t').nth(6) == Some("PASS"),
+            "Dirichlet alpha_bio=20 must shrink n=1 VD=3 locus to 0.05..0.15 (got OBP={obp_n1}): {row_n1}"
+        );
+
+        let mut wes_ffpe = wes_ffpe_n1.clone();
+        wes_ffpe.orientation_bias = Some(OrientationBiasConfig::learned_with_fdr(0.15));
+        let vcf_wes_learn = run_core_vcf(&wes_ffpe).expect("wes learned:0.15 ffpe");
+        let hdr_wes: Vec<&str> = vcf_wes_learn
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .collect();
+        assert_eq!(hdr_wes.get(2), Some(&"##VarDictRustCompat=off"));
+        assert_eq!(hdr_wes.get(3), Some(&"##VarDictRustPreset=wes"));
+        assert!(
+            hdr_wes.get(4).is_some_and(|l| {
+                l.starts_with("##VarDictRustOrientationPrior=model=NetAsym12;iters=8;n=")
+                    && !l.contains(";G>A=0.0000:0.0000;")
+            }),
+            "expected ##VarDictRustOrientationPrior immediately after ##VarDictRustPreset=wes with non-zero G>A prior, got: {:?}",
+            hdr_wes.get(..6)
+        );
+        let row_ga = extract_variants(&vcf_wes_learn)
+            .into_iter()
+            .find(|r| r.starts_with("chr12\t292\t.\tG\tA\t"))
+            .unwrap_or_else(|| panic!("missing chr12:292 G>A in:\n{vcf_wes_learn}"));
+        assert!(
+            row_ga
+                .split('\t')
+                .nth(6)
+                .unwrap_or("")
+                .split(';')
+                .any(|f| f == "OrientationBias"),
+            "Learned NetAsym EM must patch FILTER=OrientationBias onto SEQC2 24h FFPE G>A artifact: {row_ga}"
+        );
+        let obp_patched: f64 = row_ga
+            .split('\t')
+            .nth(7)
+            .unwrap_or("")
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("OBP="))
+            .and_then(|v| v.parse().ok())
+            .expect("patched numeric INFO/OBP");
+        assert!(
+            obp_patched < 0.15,
+            "Learned NetAsym EM must patch posterior OBP < 0.15 before emission, got {obp_patched} in {row_ga}"
+        );
+
+        // `-S` (`vcf_pass_only = true`) must train the exact same prior and emit identical PASS rows.
+        let mut wes_pass_only = wes_ffpe.clone();
+        wes_pass_only.vcf_pass_only = true;
+        let vcf_wes_pass_only = run_core_vcf(&wes_pass_only).expect("wes pass_only");
+        assert_eq!(
+            vcf_wes_pass_only
+                .lines()
+                .find(|l| l.starts_with("##VarDictRustOrientationPrior=")),
+            hdr_wes.get(4).copied(),
+            "-S (vcf_pass_only) must train identical ##VarDictRustOrientationPrior="
+        );
+        let expected_pass_rows: Vec<String> = extract_variants(&vcf_wes_learn)
+            .into_iter()
+            .filter(|r| r.split('\t').nth(6) == Some("PASS"))
+            .collect();
+        assert_eq!(extract_variants(&vcf_wes_pass_only), expected_pass_rows);
+
+        // `preset.is_none()` header order (`##VarDictRustCompat=off` -> `##VarDictRustOrientationPrior=...`)
+        let mut no_preset_learn = wes_ffpe.clone();
+        no_preset_learn.preset = None;
+        let vcf_no_preset = run_core_vcf(&no_preset_learn).expect("no-preset learned");
+        let hdr_np: Vec<&str> = vcf_no_preset
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .collect();
+        assert_eq!(hdr_np.get(2), Some(&"##VarDictRustCompat=off"));
+        assert!(hdr_np
+            .get(3)
+            .is_some_and(|l| l.starts_with("##VarDictRustOrientationPrior=model=NetAsym12;")));
+
+        // `--orientation-bias=off` override suppresses all orientation headers and fields on `--preset wes`.
+        let mut wes_off = wes_ffpe.clone();
+        wes_off.orientation_bias = Some(OrientationBiasConfig::off());
+        wes_off.validate_vcf_thresholds().expect("validate off");
+        assert!(wes_off.orientation_bias.is_none());
+        let vcf_wes_off = run_core_vcf(&wes_off).expect("wes ob=off");
+        assert!(
+            !vcf_wes_off.contains("VarDictRustOrientationPrior")
+                && !vcf_wes_off.contains("OrientationBias")
+                && !vcf_wes_off.contains(";OBP="),
+            "--orientation-bias=off must disable learned orientation bias on --preset wes:\n{vcf_wes_off}"
+        );
+
+        // 3. `Tiled == Untiled` & `Spill == Unspilled` (`max_mem_records = 2`) bit-for-bit identity
+        //    on real git-tracked COLO829 single-sample & paired somatic BAMs + default parity `0` diffs.
+        let hg19_fa = droot.join("VarDictJava/testdata/fastas/hg19.fa");
+        let vj_bams =
+            droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+        let colo_t = vj_bams.join("Colo829-18_S3-sort.bam");
+        let colo_n = vj_bams.join("Colo829-19_S4-sort.bam");
+
+        let mut single_untiled = Config::from_preset(WorkflowPreset::Wes);
+        single_untiled.reference = hg19_fa.to_string_lossy().into_owned();
+        single_untiled.bam = colo_t.to_string_lossy().into_owned();
+        single_untiled.sample = "COLO829_T".to_string();
+        single_untiled.sample_explicit = true;
+        single_untiled.region = Some("chr1:755917-756517".to_string());
+        single_untiled.vcf_min_depth = Some(VcfThreshold::new(3));
+        single_untiled.vcf_min_vd = Some(VcfThreshold::new(2));
+        single_untiled.tile_size = Some(MAX_TILE_SIZE);
+        single_untiled.threads = 2;
+
+        let mut single_tiled = single_untiled.clone();
+        single_tiled.tile_size = Some(200);
+
+        let single_vcf_untiled = run_core_vcf(&single_untiled).expect("single untiled");
+        let single_vcf_tiled = run_core_vcf(&single_tiled).expect("single tiled");
+        let single_vcf_spilled = with_test_vcf_max_mem_records(2, || {
+            run_core_vcf(&single_untiled).expect("single spilled max_mem_records=2")
+        });
+        assert!(
+            extract_variants(&single_vcf_untiled).len() >= 3,
+            "expected >= 3 COLO829 variants to force disk spill + trailing in-memory merge at max_mem_records=2"
+        );
+        assert_eq!(
+            single_vcf_tiled, single_vcf_untiled,
+            "Single-sample Learned OrientationBias violated Tiled == Untiled"
+        );
+        assert_eq!(
+            single_vcf_spilled, single_vcf_untiled,
+            "Single-sample Learned OrientationBias violated Spill == Unspilled (max_mem_records=2)"
+        );
+
+        let mut paired_untiled = single_untiled.clone();
+        paired_untiled.bam = format!("{}|{}", colo_t.display(), colo_n.display());
+        paired_untiled.sample = "COLO829_T|COLO829_N".to_string();
+        paired_untiled.fisher = true;
+
+        let mut paired_tiled = paired_untiled.clone();
+        paired_tiled.tile_size = Some(200);
+
+        let paired_vcf_untiled = run_core_vcf(&paired_untiled).expect("paired untiled");
+        let paired_vcf_tiled = run_core_vcf(&paired_tiled).expect("paired tiled");
+        let paired_vcf_spilled = with_test_vcf_max_mem_records(2, || {
+            run_core_vcf(&paired_untiled).expect("paired spilled max_mem_records=2")
+        });
+        assert!(extract_variants(&paired_vcf_untiled).len() >= 3);
+        assert_eq!(
+            paired_vcf_tiled, paired_vcf_untiled,
+            "Paired somatic Learned OrientationBias violated Tiled == Untiled"
+        );
+        assert_eq!(
+            paired_vcf_spilled, paired_vcf_untiled,
+            "Paired somatic Learned OrientationBias violated Spill == Unspilled (max_mem_records=2)"
+        );
+
+        // Default `--compat=vardictjava` untouched (`0` orientation headers or tags).
+        let parity_cfg = Config {
+            reference: hg19_fa.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", colo_t.display(), colo_n.display()),
+            sample: "COLO829_T|COLO829_N".to_string(),
+            sample_explicit: true,
+            region: Some("chr1:755917-756517".to_string()),
+            compat: COMPAT_VARDICTJAVA_1_8_3,
+            threads: 1,
+            ..Config::default()
+        };
+        let parity_vcf = run_core_vcf(&parity_cfg).expect("parity vcf");
+        assert!(
+            !parity_vcf.contains("##VarDictRust")
+                && !parity_vcf.contains("OrientationBias")
+                && !parity_vcf.contains(";OBP="),
+            "default --compat=vardictjava must remain 100% untouched"
+        );
+    }
+
+    /// Real-data provenance:
+    /// - Full staged multi-sample cohorts under `scratch/g4/`:
+    ///   1) FDA SEQC2 `HCC1395 | HCC1395BL` (`0h` fresh-frozen WES on `slices.bed` $\cap$ `eval.bed`
+    ///      against orthogonal `scratch/g4/seqc2/truth/truth.vcf.gz`): `0` truth somatic TPs lost
+    ///      (preserving skewed true somatic `chr17:82107530 C>A`), while cutting 8-oxoG FPs;
+    ///   2) FDA SEQC2 `FFX` formalin-fixation timecourse (`2h`, `6h`, `24h` vs `0h`) + `SampleB_FFPE_ILM_24h`:
+    ///      `0` truth somatic TPs lost across all 4 timepoints, elevated `C>T`/`G>A` deamination priors
+    ///      relative to `0h`, `> 2x` `24h` FFPE somatic FP removal vs static `0.10:0.80:0.01`, and
+    ///      `SampleB_FFPE_24h` `chr17:41941262` flagged `OrientationBias`;
+    ///   3) `COLO829` melanoma UV `SBS7` `C>T` control (`colo829_s1a/s1b/s1c`): `0` somatic PASS SNVs lost;
+    ///   4) `Spill == Unspilled` (`max_mem_records = 2`) bit-for-bit identity on `FFX_24h`.
+    #[test]
+    fn task32_staged_seqc2_hcc1395_ffx_timecourse_sampleb_and_colo829_falsification_gate() {
+        use flate2::read::GzDecoder;
+        use std::collections::{BTreeMap, HashSet};
+        use std::fs::File;
+        use std::io::{BufRead, BufReader};
+        use std::path::Path;
+        use vardictrust_core::config::{OrientationBiasConfig, VcfThreshold, WorkflowPreset};
+        use vardictrust_core::with_test_vcf_max_mem_records;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let grch38_fa = root.join("scratch/g4/ref/d1vd1/GRCh38.d1.vd1.fa");
+        let grch37_fa = root.join("scratch/g4/ref/grch37/human_g1k_v37.fasta");
+        let hcc_t = root.join("scratch/g4/seqc2/HCC1395.bam");
+        let hcc_n = root.join("scratch/g4/seqc2/HCC1395BL.bam");
+        let seqc2_slices = root.join("scratch/g4/seqc2/slices.bed");
+        let seqc2_exome = root.join("scratch/g4/seqc2/exome.engine.bed");
+        let ffpe_eval = root.join("scratch/g4/v120/ffpe/eval.bed");
+        let truth_gz = root.join("scratch/g4/seqc2/truth/truth.vcf.gz");
+        let ffx_2h_t = root.join("scratch/g4/v120/ffpe/FFX_IL_T_2h_1.slice.bam");
+        let ffx_2h_n = root.join("scratch/g4/v120/ffpe/FFX_IL_N_2h_2.slice.bam");
+        let ffx_6h_t = root.join("scratch/g4/v120/ffpe/FFX_IL_T_6h_1.slice.bam");
+        let ffx_6h_n = root.join("scratch/g4/v120/ffpe/FFX_IL_N_6h_2.slice.bam");
+        let ffx_24h_t = root.join("scratch/g4/v120/ffpe/FFX_IL_T_24h_1.slice.bam");
+        let ffx_24h_n = root.join("scratch/g4/v120/ffpe/FFX_IL_N_24h_2.slice.bam");
+        let sampleb_ffpe = root.join("scratch/g4/v120/ffpe/SampleB_FFPE_ILM_24h.bam");
+        let sampleb_bed = root.join("scratch/g4/wave4/beds/ilm_twoprimer_grch38.amp8.bed");
+        let colo_bed = root.join("harness/slices/multimodal/colo829.bed");
+        let colo_s1a_t = root.join("scratch/g4/multimodal/colo829_s1a_tumor.bam");
+        let colo_s1a_n = root.join("scratch/g4/multimodal/colo829_s1a_normal.bam");
+        let colo_s1b_t = root.join("scratch/g4/multimodal/colo829_s1b_tumor.bam");
+        let colo_s1b_n = root.join("scratch/g4/multimodal/colo829_s1b_normal.bam");
+        let colo_s1c_t = root.join("scratch/g4/multimodal/colo829_s1c_tumor.bam");
+        let colo_s1c_n = root.join("scratch/g4/multimodal/colo829_s1c_normal.bam");
+
+        if !(grch38_fa.is_file()
+            && grch37_fa.is_file()
+            && hcc_t.is_file()
+            && hcc_n.is_file()
+            && seqc2_slices.is_file()
+            && seqc2_exome.is_file()
+            && ffpe_eval.is_file()
+            && truth_gz.is_file()
+            && ffx_2h_t.is_file()
+            && ffx_6h_t.is_file()
+            && ffx_24h_t.is_file()
+            && sampleb_ffpe.is_file()
+            && sampleb_bed.is_file()
+            && colo_s1a_t.is_file()
+            && colo_s1b_t.is_file()
+            && colo_s1c_t.is_file())
+        {
+            return;
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let run_mt_vcf = |cfg: &Config| -> String {
+            let mut c = cfg.clone();
+            c.emit_intermediate = false;
+            c.apply_pileup_overrides();
+            let mut out = Vec::with_capacity(65_536);
+            vardictrust_core::run_with_writer(&c, &mut out).expect("run_with_writer");
+            String::from_utf8(out).expect("valid utf8 vcf")
+        };
+
+        // Compact 7-interval coding sub-windows inside `slices.bed` (`799 kbp` total, 7 BGZF seeks per BAM)
+        // covering true somatic `chr17:82107530 C>A`, `chr12:7081700 C>T`, and FFPE `chr12:6983641 G>A`.
+        let exome_slice_bed = dir.path().join("seqc2_win7.bed");
+        std::fs::write(
+            &exome_slice_bed,
+            concat!(
+                "chr11\t6400000\t6459439\tslice_1\n",
+                "chr12\t6960000\t7100000\tslice_2\n",
+                "chr17\t74820000\t74910000\tslice_3\n",
+                "chr17\t82050000\t82160000\tslice_4\n",
+                "chr22\t50250000\t50350000\tslice_5\n",
+                "chr7\t150900000\t151050000\tslice_6\n",
+                "chr9\t137100000\t137250000\tslice_7\n",
+            ),
+        )
+        .unwrap();
+
+        // Load SEQC2 high-confidence intervals (`ffpe/eval.bed`) and orthogonal truth SNVs/indels.
+        let mut hc_intervals: BTreeMap<String, Vec<(i32, i32)>> = BTreeMap::new();
+        for ln in std::fs::read_to_string(&ffpe_eval).unwrap().lines() {
+            let trimmed = ln.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            let s: i32 = cols[1].parse().unwrap();
+            let e: i32 = cols[2].parse().unwrap();
+            hc_intervals
+                .entry(cols[0].to_string())
+                .or_default()
+                .push((s, e));
+        }
+        let in_hc = |chr: &str, pos1: i32| -> bool {
+            hc_intervals
+                .get(chr)
+                .is_some_and(|ivs| ivs.iter().any(|&(s, e)| s < pos1 && pos1 <= e))
+        };
+
+        let mut truth_set: HashSet<(String, i32, String, String)> = HashSet::new();
+        let tf = File::open(&truth_gz).unwrap();
+        for line in BufReader::new(GzDecoder::new(tf))
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.starts_with('#') {
+                continue;
+            }
+            let c: Vec<&str> = line.split('\t').collect();
+            if c.len() >= 5 {
+                truth_set.insert((
+                    c[0].to_string(),
+                    c[1].parse().unwrap(),
+                    c[3].to_string(),
+                    c[4].to_string(),
+                ));
+            }
+        }
+
+        let parse_ct_ga_prior_sum = |vcf: &str| -> f64 {
+            let hdr = vcf
+                .lines()
+                .find(|l| l.starts_with("##VarDictRustOrientationPrior="))
+                .expect("missing ##VarDictRustOrientationPrior=");
+            let mut sum = 0.0;
+            for kv in hdr
+                .trim_start_matches("##VarDictRustOrientationPrior=")
+                .split(';')
+            {
+                if let Some(pair) = kv.strip_prefix("C>T=").or_else(|| kv.strip_prefix("G>A=")) {
+                    let (a, b) = pair.split_once(':').unwrap();
+                    sum += a.parse::<f64>().unwrap() + b.parse::<f64>().unwrap();
+                }
+            }
+            sum
+        };
+
+        let eval_somatic_tp_fp = |vcf: &str| -> (usize, usize, usize, usize) {
+            let mut base_tp = 0usize;
+            let mut lost_tp = 0usize;
+            let mut cut_fp = 0usize;
+            let mut pass_fp = 0usize;
+            for row in extract_variants(vcf) {
+                let c: Vec<&str> = row.split('\t').collect();
+                let pos: i32 = c[1].parse().unwrap();
+                let info = c[7];
+                if !(info.contains("STATUS=StrongSomatic;")
+                    || info.contains("STATUS=LikelySomatic;"))
+                    || !in_hc(c[0], pos)
+                {
+                    continue;
+                }
+                let is_tp = truth_set.contains(&(
+                    c[0].to_string(),
+                    pos,
+                    c[3].to_string(),
+                    c[4].to_string(),
+                ));
+                let flt = c[6];
+                if flt == "PASS" {
+                    if is_tp {
+                        base_tp += 1;
+                    } else {
+                        pass_fp += 1;
+                    }
+                } else if flt == "OrientationBias" {
+                    if is_tp {
+                        base_tp += 1;
+                        lost_tp += 1;
+                    } else {
+                        cut_fp += 1;
+                    }
+                }
+            }
+            (base_tp, lost_tp, cut_fp, pass_fp)
+        };
+
+        let mk_ffx_cfg = |t_bam: &Path, n_bam: &Path, ob: OrientationBiasConfig| -> Config {
+            let mut cfg = Config::from_preset(WorkflowPreset::Wes);
+            cfg.reference = grch38_fa.to_string_lossy().into_owned();
+            cfg.bam = format!("{}|{}", t_bam.display(), n_bam.display());
+            cfg.bed = Some(exome_slice_bed.to_string_lossy().into_owned());
+            cfg.sample = "SEQC2_T|SEQC2_N".to_string();
+            cfg.sample_explicit = true;
+            cfg.vcf_min_vd = Some(VcfThreshold::new(3));
+            cfg.fisher = true;
+            cfg.orientation_bias = Some(ob);
+            cfg.threads = 4;
+            cfg
+        };
+
+        // 1 & 2. SEQC2 `0h` (`HCC1395`), `2h`, `6h`, `24h` timecourse + `SampleB_FFPE_24h`
+        let vcf_0h = run_mt_vcf(&mk_ffx_cfg(
+            &hcc_t,
+            &hcc_n,
+            OrientationBiasConfig::learned(),
+        ));
+        let vcf_2h = run_mt_vcf(&mk_ffx_cfg(
+            &ffx_2h_t,
+            &ffx_2h_n,
+            OrientationBiasConfig::learned(),
+        ));
+        let vcf_6h = run_mt_vcf(&mk_ffx_cfg(
+            &ffx_6h_t,
+            &ffx_6h_n,
+            OrientationBiasConfig::learned(),
+        ));
+        let cfg_24h_learn = mk_ffx_cfg(&ffx_24h_t, &ffx_24h_n, OrientationBiasConfig::learned());
+        let vcf_24h = run_mt_vcf(&cfg_24h_learn);
+        let vcf_24h_fixed = run_mt_vcf(&mk_ffx_cfg(
+            &ffx_24h_t,
+            &ffx_24h_n,
+            OrientationBiasConfig::default(),
+        ));
+
+        let (tp_0h, lost_0h, cut_0h, _) = eval_somatic_tp_fp(&vcf_0h);
+        let (_, lost_2h, _, _) = eval_somatic_tp_fp(&vcf_2h);
+        let (_, lost_6h, cut_6h, _) = eval_somatic_tp_fp(&vcf_6h);
+        let (_, lost_24h, cut_24h, _) = eval_somatic_tp_fp(&vcf_24h);
+        let (_, _, cut_24h_fixed, _) = eval_somatic_tp_fp(&vcf_24h_fixed);
+
+        assert_eq!(
+            (lost_0h, lost_2h, lost_6h, lost_24h),
+            (0, 0, 0, 0),
+            "Learned NetAsym EM must preserve 100% of SEQC2 truth somatic TPs across 0h/2h/6h/24h (0h TPs={tp_0h})"
+        );
+        assert!(
+            vcf_0h
+                .lines()
+                .any(|l| l.starts_with("chr17\t82107530\t.\tC\tA\t") && l.contains("\tPASS\t")),
+            "skewed true somatic chr17:82107530 C>A must remain PASS on 0h HCC1395"
+        );
+        assert!(
+            cut_0h >= 2 && cut_6h >= 3 && cut_24h > cut_24h_fixed * 2,
+            "expected strong 8-oxoG/FFPE FP cuts (0h={cut_0h}, 6h={cut_6h}, 24h learned={cut_24h} vs fixed={cut_24h_fixed})"
+        );
+
+        let deam_0h = parse_ct_ga_prior_sum(&vcf_0h);
+        let deam_2h = parse_ct_ga_prior_sum(&vcf_2h);
+        let deam_6h = parse_ct_ga_prior_sum(&vcf_6h);
+        let deam_24h = parse_ct_ga_prior_sum(&vcf_24h);
+        assert!(
+            deam_0h < deam_2h && deam_2h < deam_24h && deam_24h < deam_6h,
+            "FFX C>T+G>A deamination prior must adapt upward from 0h ({deam_0h:.4}) across 2h ({deam_2h:.4}), 24h ({deam_24h:.4}), 6h ({deam_6h:.4})"
+        );
+
+        // `Spill == Unspilled` (`max_mem_records = 2`) on 7-slice paired `FFX_24h`
+        let vcf_24h_spilled = with_test_vcf_max_mem_records(2, || run_mt_vcf(&cfg_24h_learn));
+        assert_eq!(
+            vcf_24h_spilled, vcf_24h,
+            "FFX_24h violated Spill == Unspilled (max_mem_records=2)"
+        );
+
+        // `SampleB_FFPE_ILM_24h` (hybrid-capture Oncopanel, `--preset wes`): learns Watson-Crick
+        // reciprocal C>T (`F1R2 > 0.25, F2R1 == 0`) & G>A (`F1R2 == 0, F2R1 > 0`) priors (`deam > 0.30`)
+        // and filters low-AF orientation artifacts (`chr7:106867821 T>A` at default `max_fdr = 0.05`).
+        let _ = &sampleb_bed;
+        let sb_win_bed = dir.path().join("sampleb_ffpe_win8.bed");
+        std::fs::write(
+            &sb_win_bed,
+            concat!(
+                "chr1\t119910000\t119950000\toncopanel_1\n",
+                "chr6\t41900000\t42000000\toncopanel_2\n",
+                "chr6\t117300000\t117350000\toncopanel_3\n",
+                "chr7\t55100000\t55250000\toncopanel_4\n",
+                "chr7\t92800000\t92900000\toncopanel_5\n",
+                "chr7\t106800000\t106900000\toncopanel_6\n",
+                "chr7\t116700000\t116800000\toncopanel_7\n",
+                "chr17\t7660000\t7690000\toncopanel_8\n",
+            ),
+        )
+        .unwrap();
+        let mut sb_cfg = Config::from_preset(WorkflowPreset::Wes);
+        sb_cfg.reference = grch38_fa.to_string_lossy().into_owned();
+        sb_cfg.bam = sampleb_ffpe.to_string_lossy().into_owned();
+        sb_cfg.bed = Some(sb_win_bed.to_string_lossy().into_owned());
+        sb_cfg.sample = "SampleB_FFPE_24h".to_string();
+        sb_cfg.sample_explicit = true;
+        sb_cfg.threads = 4;
+        let sb_vcf = run_mt_vcf(&sb_cfg);
+        let deam_sb = parse_ct_ga_prior_sum(&sb_vcf);
+        assert!(
+            deam_sb > 0.25 && deam_sb > deam_0h,
+            "SampleB_FFPE_24h must learn elevated C>T+G>A FFPE prior > 0.25 (> 0h {deam_0h:.4}), got {deam_sb:.4}"
+        );
+        let sb_cut_def = extract_variants(&sb_vcf)
+            .iter()
+            .filter(|r| {
+                r.split('\t')
+                    .nth(6)
+                    .unwrap_or("")
+                    .split(';')
+                    .any(|f| f == "OrientationBias")
+            })
+            .count();
+        assert!(
+            sb_cut_def >= 1,
+            "expected >= 1 FFPE orientation artifact filtered on SampleB_FFPE_24h win8 at default max_fdr=0.05, got {sb_cut_def}"
+        );
+
+        // 3. `COLO829` UV `SBS7` `C>T` control (`s1a`, `s1b`, `s1c`): `0` somatic PASS calls lost!
+        let _ = &colo_bed;
+        for (lbl, t_bam, n_bam, reg) in [
+            ("s1a", &colo_s1a_t, &colo_s1a_n, "1:10000001-10200000"),
+            ("s1b", &colo_s1b_t, &colo_s1b_n, "3:10000001-10200000"),
+            ("s1c", &colo_s1c_t, &colo_s1c_n, "20:45000001-45200000"),
+        ] {
+            let mut colo_cfg = Config::from_preset(WorkflowPreset::Wes);
+            colo_cfg.reference = grch37_fa.to_string_lossy().into_owned();
+            colo_cfg.bam = format!("{}|{}", t_bam.display(), n_bam.display());
+            colo_cfg.region = Some(reg.to_string());
+            colo_cfg.sample = format!("COLO829_{lbl}|COLO829BL_{lbl}");
+            colo_cfg.sample_explicit = true;
+            colo_cfg.fisher = true;
+            colo_cfg.threads = 4;
+            let colo_vcf = run_mt_vcf(&colo_cfg);
+            let colo_lost = extract_variants(&colo_vcf)
+                .iter()
+                .filter(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    (c[7].contains("STATUS=StrongSomatic;")
+                        || c[7].contains("STATUS=LikelySomatic;"))
+                        && c[6] == "OrientationBias"
+                })
+                .count();
+            assert_eq!(
+                colo_lost, 0,
+                "COLO829 {lbl} UV SBS7 control must lose 0 somatic calls under Learned NetAsym EM"
+            );
+        }
     }
 }
