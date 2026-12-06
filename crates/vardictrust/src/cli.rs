@@ -941,7 +941,7 @@ pub struct Cli {
     )]
     pub stats_json: Vec<String>,
 
-    /// Explicitly lock 100% VarDictJava v1.8.3 byte-for-byte parity mode (default in v1.x; conflicts with --compat=off).
+    /// Explicitly lock 100% VarDictJava v1.8.3 byte-for-byte parity mode (default in v1.x; conflicts with --compat=v1.1|v1.2|off).
     #[arg(long = "parity", help_heading = "Core Inputs & Outputs")]
     pub parity: bool,
 
@@ -1209,7 +1209,7 @@ pub struct Cli {
     /// Rescue recurrent somatic hotspot alleles under Policy B (per-base duplex VD>=1 or simplex VD>=2 at AF>=0.0005) and stamp INFO/HOTSPOT using the dual-assembly GRCh38/GRCh37 built-in catalog or a custom BED/TSV/VCF/.vcf.gz file (=off disables) [default: builtin]
     #[arg(
         long = "hotspot",
-        value_name = "FILE|builtin[:MIN_AF:MIN_VD]",
+        value_name = "FILE|builtin[:MIN_AF:MIN_VD]|off",
         num_args = 0..=1,
         default_missing_value = "builtin",
         require_equals = true,
@@ -6399,13 +6399,21 @@ mod tests {
         let bash_txt = String::from_utf8(bash_buf).unwrap();
         assert!(bash_txt.contains("-G|--reference|-b|--bam|--output|--stats-json|--hotspot)"));
         assert!(bash_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off"));
+        assert!(
+            bash_txt.contains("--orientation-bias)")
+                && bash_txt.contains("\"0.10:0.80:0.01 learn annotate off\"")
+        );
+        assert!(bash_txt.contains("--noise-model)") && bash_txt.contains("\"0.005 annotate off\""));
 
         let mut zsh_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Zsh, &mut zsh_buf).unwrap();
         let zsh_txt = String::from_utf8(zsh_buf).unwrap();
         assert!(zsh_txt.contains("--hotspot=-") && zsh_txt.contains(":_files'"));
         assert!(zsh_txt.contains("(vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off)"));
-        assert!(zsh_txt.contains("(0.10:0.80:0.01 learn annotate off)"));
+        assert!(
+            zsh_txt.contains(r"(0.10\:0.80\:0.01 learn annotate off)")
+                && !zsh_txt.contains("(0.10:0.80:0.01")
+        );
 
         let mut fish_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Fish, &mut fish_buf).unwrap();

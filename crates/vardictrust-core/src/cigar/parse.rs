@@ -2309,6 +2309,8 @@ impl<'a> CigarParser<'a> {
                                                             pos,
                                                             s,
                                                             read_min_cov_pos,
+                                                            span_orient,
+                                                            phys_orient,
                                                             &pos_ring,
                                                         );
                                                     }
@@ -2403,6 +2405,8 @@ impl<'a> CigarParser<'a> {
                                                     pos,
                                                     &buf_s,
                                                     read_min_cov_pos,
+                                                    span_orient,
+                                                    phys_orient,
                                                     &pos_ring,
                                                 );
                                                 let qb_usize = qbases.max(0) as usize;
@@ -4871,6 +4875,8 @@ impl<'a> CigarParser<'a> {
         pos: i32,
         key_str: &str,
         read_min_cov_pos: Option<i32>,
+        span_orient: crate::variations::ReadOrientation,
+        phys_orient: crate::variations::ReadOrientation,
         pos_ring: &[PosPileSlot; crate::variations::MNP_CTX_WINDOW],
     ) {
         let raw_gap = read_min_cov_pos.map_or(0, |m| {
@@ -4879,8 +4885,14 @@ impl<'a> CigarParser<'a> {
                 .clamp(0, i64::from(u32::MAX)) as u32
         });
         let quant_gap = crate::variations::quantize_mnp_cov_gap(raw_gap);
+        let self_duplex = self.config.compat.consensus_bam_compat
+            && span_orient == crate::variations::ReadOrientation::DuplexBalanced;
         let mut ctx = crate::variations::MnpContextKey {
             unwalked_cov_gap: quant_gap,
+            self_orient_flags: crate::variations::MnpContextKey::encode_self_orient(
+                self_duplex,
+                phys_orient,
+            ),
             ..Default::default()
         };
         let mut up_len = 0usize;

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (953 total:
-691 core lib + 110 corpus_parity + 71 engine_behavior + 2 amplicon_stream_mem
+Verifies that all version-bearing files, workspace test counts (957 total:
+695 core lib + 110 corpus_parity + 71 engine_behavior + 2 amplicon_stream_mem
 + 3 cram_stack + 39 CLI bin + 37 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
@@ -21,8 +21,8 @@ import sys
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 953,
-    "core_lib": 691,
+    "total_workspace": 957,
+    "core_lib": 695,
     "corpus_parity": 110,
     "engine_behavior": 71,
     "amplicon_stream_mem": 2,
@@ -556,9 +556,18 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             citation_cff_text,
             re.MULTILINE,
         )
-        if not refs_m or not re.search(
-            r'\A\s*-\s*type:\s*article[\s\S]*?doi:\s*"10\.1093/nar/gkw227"',
-            refs_m.group(1),
+        first_ref_m = (
+            re.match(
+                r"\A([ \t]*)-\s*type:\s*([^\n]*\n(?:(?!\1-\s*type:)[^\n]*\n?)*)",
+                refs_m.group(1),
+            )
+            if refs_m
+            else None
+        )
+        if not first_ref_m or not re.search(
+            r'^\s*article\b[\s\S]*?^\s*doi:\s*"10\.1093/nar/gkw227"\s*$',
+            first_ref_m.group(2),
+            re.MULTILINE,
         ):
             errors.append(
                 "CITATION.cff: failed check [first references: entry preserves Lai et al. 2016 doi 10.1093/nar/gkw227 primacy (AGENTS.md §15.10)]"

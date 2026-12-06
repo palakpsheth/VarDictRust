@@ -54,6 +54,9 @@ pub struct MnpContextKey {
     pub unwalked_cov_gap: u32,
     /// Number of contiguous upstream `Match` bases stored in `up_seq` (`0..=MNP_CTX_WINDOW`).
     pub up_len: u8,
+    /// Packed `(self_duplex, phys_orient)` flags (`bit 0 = self_duplex`, `bits 1..=2 = phys_orient`;
+    /// `0` when `!self_duplex` so non-duplex reads share buckets; occupies existing padding slot).
+    pub self_orient_flags: u8,
     /// Sanitized query bases (raw case preserved) at `pos - 1 - idx` for `idx in 0..up_len`.
     pub up_seq: [u8; MNP_CTX_WINDOW],
     /// Bit `idx` is `1` when single-base Phred quality at `pos - 1 - idx` is `>= base_qual`.
@@ -66,6 +69,40 @@ pub struct MnpContextKey {
     pub up_anchor_len: [u8; MNP_CTX_WINDOW],
     /// Bit `idx` is `1` when the variation anchored at `pos - 1 - idx` matched the reference base.
     pub up_anchor_is_ref: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<MnpContextKey>() == 48);
+
+impl MnpContextKey {
+    /// Pack `(self_duplex, phys_orient)` into [`Self::self_orient_flags`].
+    #[inline]
+    pub const fn encode_self_orient(self_duplex: bool, phys_orient: ReadOrientation) -> u8 {
+        if !self_duplex {
+            return 0;
+        }
+        let phys_bits = match phys_orient {
+            ReadOrientation::F1R2 => 1u8,
+            ReadOrientation::F2R1 => 2u8,
+            ReadOrientation::Unpaired | ReadOrientation::DuplexBalanced => 0u8,
+        };
+        0x01 | (phys_bits << 1)
+    }
+
+    /// True when the variation itself was recorded as [`ReadOrientation::DuplexBalanced`].
+    #[inline]
+    pub const fn self_is_duplex(&self) -> bool {
+        (self.self_orient_flags & 0x01) != 0
+    }
+
+    /// Underlying physical paired-end orientation (`F1R2`, `F2R1`, or `Unpaired`) of the read.
+    #[inline]
+    pub const fn phys_orient(&self) -> ReadOrientation {
+        match (self.self_orient_flags >> 1) & 0x03 {
+            1 => ReadOrientation::F1R2,
+            2 => ReadOrientation::F2R1,
+            _ => ReadOrientation::Unpaired,
+        }
+    }
 }
 
 pub type MnpObsSiteMap = IndexMap<MnpContextKey, i32, FxBuildHasher>;

@@ -8377,7 +8377,7 @@ mod vcf_all_alleles_and_compat_off {
             matches!(err_compat, VardictError::Parse(_))
                 && err_compat
                     .to_string()
-                    .contains("--preset requires --compat=off"),
+                    .contains("--preset requires --compat=v1.1|v1.2|off"),
             "unexpected error: {err_compat}"
         );
         let mut hdr_sink = Vec::new();

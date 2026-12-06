@@ -246,6 +246,16 @@ impl ConsensusBaseScratch {
         self.0.as_ref().map_or(std::ptr::null(), |b| b.ad.as_ptr())
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_ab_depths(ad: Vec<u32>, bd: Vec<u32>) -> Self {
+        let mut s = Self::default();
+        let b = s.ensure_mut();
+        b.present_mask = CONS_BIT_AD | CONS_BIT_BD;
+        b.ad = ad;
+        b.bd = bd;
+        s
+    }
+
     /// Strict per-base duplex confirmation (`Switch 42`):
     /// requires `ad[idx] >= 1 && bd[idx] >= 1`, `ae[idx]/ad[idx] <= 0.05 && be[idx]/bd[idx] <= 0.05`,
     /// and `ac[idx] == bc[idx]` (non-`N`) when both `ac` and `bc` are present.
@@ -6520,9 +6530,6 @@ fn cram_record_to_cached(
 
     let mut seen_nm_lower = false;
     let mut seen_nm_upper = false;
-    let mut seen_sa = false;
-    let mut seen_mm = false;
-    let mut seen_ml = false;
     let mut nm_lower_val: Option<i32> = None;
     let mut nm_upper_val: Option<i32> = None;
     let mut sa: Option<String> = None;
@@ -6553,7 +6560,6 @@ fn cram_record_to_cached(
                     .as_int()
                     .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             } else if tag == TAG_SA {
-                let _ = &mut seen_sa;
                 match val {
                     Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
                         sa = Some(String::from_utf8_lossy(s.as_ref()).into_owned());
@@ -6577,7 +6583,6 @@ fn cram_record_to_cached(
             } else if tag == TAG_MQ {
                 mq = val.as_int().and_then(|x| u8::try_from(x).ok());
             } else if decode_methylation && (tag == TAG_MM || tag == TAG_MM_LEGACY) {
-                let _ = &mut seen_mm;
                 if let Value::String(s) = val {
                     if s.len() <= MAX_MM_ML_TAG_BYTES {
                         let bytes: &[u8] = s.as_ref();
@@ -6589,7 +6594,6 @@ fn cram_record_to_cached(
                     mm = None;
                 }
             } else if decode_methylation && (tag == TAG_ML || tag == TAG_ML_LEGACY) {
-                let _ = &mut seen_ml;
                 if let Value::Array(Array::UInt8(v)) = val {
                     let n = v.len();
                     if n <= MAX_MM_ML_TAG_BYTES {

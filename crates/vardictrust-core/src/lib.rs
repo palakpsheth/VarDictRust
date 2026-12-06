@@ -6077,7 +6077,7 @@ fn resolve_effective_config(
         && effective.compat.target == crate::config::CompatTarget::VardictJava183
     {
         return Err(VardictError::Parse(
-            "Conflicting configuration: --preset requires --compat=off and cannot be combined with --parity or --compat=vardictjava"
+            "Conflicting configuration: --preset requires --compat=v1.1|v1.2|off and cannot be combined with --parity or --compat=vardictjava"
                 .to_string(),
         ));
     }

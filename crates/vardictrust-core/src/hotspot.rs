@@ -16,8 +16,8 @@ use rustc_hash::FxHashMap;
 
 use crate::config::Config;
 use crate::hotspot_builtin::{
-    canonical_chrom_id, chrom_id_to_b37, chrom_id_to_ucsc, hotspots_for, lookup_builtin_by_id,
-    BuiltinAssembly, GRCH37_CONTIG_LENGTHS, GRCH38_CONTIG_LENGTHS,
+    canonical_chrom_id, hotspots_for, lookup_builtin_by_id, BuiltinAssembly, GRCH37_CONTIG_LENGTHS,
+    GRCH38_CONTIG_LENGTHS,
 };
 use crate::reference::{fetch_subsequence, read_validated_fai_index, resolve_fasta_fai_path};
 use crate::types::{Pos1, VardictError};
@@ -38,6 +38,12 @@ pub const MIN_VERIFIED_NUCLEAR_CONTIGS: u32 = 13;
 
 /// Maximum entries accepted from a custom hotspot file (`O(1)` memory ceiling against hostile inputs).
 const MAX_CUSTOM_HOTSPOT_ENTRIES: usize = 262_144;
+
+/// Maximum uncompressed bytes accepted from a custom hotspot file (`64 MiB`).
+pub const MAX_HOTSPOT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum raw lines (including blank and `#` header/comment lines) accepted from a custom hotspot file.
+const MAX_HOTSPOT_RAW_LINES: usize = 524_288;
 
 /// Maximum bytes accepted per line in a custom hotspot file (`64 KiB`).
 const MAX_HOTSPOT_LINE_BYTES: usize = 65_536;
@@ -399,7 +405,7 @@ pub fn left_align_cpra_with_window(
         if lead > 0 {
             r.drain(..lead);
             a.drain(..lead);
-            pos1 = pos1.saturating_add(lead as u32);
+            pos1 = pos1.saturating_add(u32::try_from(lead).unwrap_or(u32::MAX));
         }
         return (
             pos1,
@@ -518,10 +524,12 @@ fn push_allele_entries(
 
 fn parse_raw_hotspot_lines<R: BufRead>(
     mut reader: R,
+    max_bytes: u64,
 ) -> Result<Vec<RawHotspotEntry>, VardictError> {
     let mut entries = Vec::new();
     let mut line_buf = String::new();
     let mut line_no = 0usize;
+    let mut total_bytes = 0u64;
     let mut saw_vcf_header = false;
 
     loop {
@@ -534,7 +542,18 @@ fn parse_raw_hotspot_lines<R: BufRead>(
         if n == 0 {
             break;
         }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_bytes {
+            return Err(VardictError::Parse(format!(
+                "Custom hotspot input exceeds maximum allowed uncompressed size ({max_bytes} bytes)"
+            )));
+        }
         line_no = line_no.saturating_add(1);
+        if line_no > MAX_HOTSPOT_RAW_LINES {
+            return Err(VardictError::Parse(format!(
+                "Custom hotspot input exceeds maximum raw line count ({MAX_HOTSPOT_RAW_LINES} lines)"
+            )));
+        }
         if line_buf.len() > MAX_HOTSPOT_LINE_BYTES {
             return Err(VardictError::Parse(format!(
                 "Hotspot line {line_no} exceeds maximum length ({MAX_HOTSPOT_LINE_BYTES} bytes)"
@@ -579,9 +598,12 @@ fn parse_raw_hotspot_lines<R: BufRead>(
             continue;
         }
 
-        // 1. VCF row (`##fileformat=VCF`/`#CHROM` header seen, or >= 8 cols with 1-based POS & ACGT REF/ALT).
+        // 1. VCF row (`##fileformat=VCF`/`#CHROM` header seen, or >= 8 cols with non-integer VCF ID & ACGT REF/ALT).
         if saw_vcf_header
-            || (cols.len() >= 8 && is_acgt_bytes(cols.get(3).copied().unwrap_or("").as_bytes()))
+            || (cols.len() >= 8
+                && c2.parse::<u32>().is_err()
+                && c2.parse::<u64>().is_err()
+                && is_acgt_bytes(cols.get(3).copied().unwrap_or("").as_bytes()))
         {
             if cols.len() < 5 {
                 return Err(VardictError::Parse(format!(
@@ -668,19 +690,33 @@ fn parse_raw_hotspot_lines<R: BufRead>(
 /// without requiring an external FASTA file (used by fuzzers and unit tests; `load_from_config`
 /// additionally performs `.fai` + FASTA `REF` verification and 5' left-alignment).
 pub fn parse_hotspot_bytes(bytes: &[u8]) -> Result<CustomHotspotTable, VardictError> {
+    parse_hotspot_bytes_with_limit(bytes, MAX_HOTSPOT_BYTES)
+}
+
+fn parse_hotspot_bytes_with_limit(
+    bytes: &[u8],
+    max_bytes: u64,
+) -> Result<CustomHotspotTable, VardictError> {
+    let cap = max_bytes.saturating_add(1);
     let raw_entries =
         if bytes.len() >= 2 && bytes.first() == Some(&0x1f) && bytes.get(1) == Some(&0x8b) {
-            let gz = MultiGzDecoder::new(Cursor::new(bytes));
-            parse_raw_hotspot_lines(BufReader::new(gz))?
+            let gz = MultiGzDecoder::new(Cursor::new(bytes)).take(cap);
+            parse_raw_hotspot_lines(BufReader::new(gz), max_bytes)?
         } else {
-            parse_raw_hotspot_lines(Cursor::new(bytes))?
+            parse_raw_hotspot_lines(Cursor::new(bytes).take(cap), max_bytes)?
         };
     build_custom_table(raw_entries, None)
 }
 
+type FastaVerifyCtx<'a> = (
+    &'a Path,
+    &'a HashMap<String, u64>,
+    &'a HashMap<u8, (String, u64)>,
+);
+
 fn build_custom_table(
     raw_entries: Vec<RawHotspotEntry>,
-    fasta_ctx: Option<(&Path, &HashMap<String, u64>)>,
+    fasta_ctx: Option<FastaVerifyCtx<'_>>,
 ) -> Result<CustomHotspotTable, VardictError> {
     let mut table = CustomHotspotTable::default();
     for entry in raw_entries {
@@ -691,8 +727,17 @@ fn build_custom_table(
                 mut ref_allele,
                 mut alt_allele,
             } => {
-                if let Some((fasta_path, fai_lens)) = fasta_ctx {
-                    if let Some(&chr_len) = fai_lens.get(&chrom) {
+                if let Some((fasta_path, fai_lens, fai_by_cid)) = fasta_ctx {
+                    let resolved =
+                        fai_lens
+                            .get(&chrom)
+                            .map(|&l| (chrom.as_str(), l))
+                            .or_else(|| {
+                                canonical_chrom_id(&chrom).and_then(|cid| {
+                                    fai_by_cid.get(&cid).map(|(n, l)| (n.as_str(), *l))
+                                })
+                            });
+                    if let Some((fasta_chr, chr_len)) = resolved {
                         let ref_end = u64::from(pos1)
                             .saturating_add(ref_allele.len() as u64)
                             .saturating_sub(1);
@@ -702,9 +747,17 @@ fn build_custom_table(
                             )));
                         }
                         let win_start = pos1.saturating_sub(64).max(1);
-                        let win_end = ref_end as u32;
-                        let win_bytes =
-                            fetch_subsequence(fasta_path, &chrom, Pos1(win_start), Pos1(win_end))?;
+                        let win_end = u32::try_from(ref_end).map_err(|_| {
+                            VardictError::Parse(format!(
+                                "Hotspot allele {chrom}:{pos1} end coordinate {ref_end} exceeds u32::MAX"
+                            ))
+                        })?;
+                        let win_bytes = fetch_subsequence(
+                            fasta_path,
+                            fasta_chr,
+                            Pos1(win_start),
+                            Pos1(win_end),
+                        )?;
                         let ref_off = (pos1 - win_start) as usize;
                         let expected_slice = win_bytes
                             .get(ref_off..ref_off + ref_allele.len())
@@ -746,8 +799,12 @@ fn build_custom_table(
                 start1,
                 end1,
             } => {
-                if let Some((_, fai_lens)) = fasta_ctx {
-                    if let Some(&chr_len) = fai_lens.get(&chrom) {
+                if let Some((_, fai_lens, fai_by_cid)) = fasta_ctx {
+                    let resolved = fai_lens.get(&chrom).copied().or_else(|| {
+                        canonical_chrom_id(&chrom)
+                            .and_then(|cid| fai_by_cid.get(&cid).map(|(_, l)| *l))
+                    });
+                    if let Some(chr_len) = resolved {
                         if u64::from(end1) > chr_len {
                             return Err(VardictError::Parse(format!(
                                 "Hotspot BED interval {chrom}:{}-{end1} extends past contig end ({chr_len})",
@@ -799,7 +856,12 @@ fn verify_builtin_fasta_refs(
                 chr_name, entry.pos, entry.ref_allele
             )));
         }
-        let seq = fetch_subsequence(fasta_path, chr_name, Pos1(entry.pos), Pos1(end as u32))?;
+        let end_u32 = u32::try_from(end).map_err(|_| {
+            VardictError::Parse(format!(
+                "--hotspot=builtin {assembly:?} end coordinate {end} exceeds u32::MAX"
+            ))
+        })?;
+        let seq = fetch_subsequence(fasta_path, chr_name, Pos1(entry.pos), Pos1(end_u32))?;
         if !seq.eq_ignore_ascii_case(entry.ref_allele.as_bytes()) {
             return Err(VardictError::Parse(format!(
                 "--hotspot=builtin {assembly:?} FASTA REF mismatch at {}:{} (expected '{}', FASTA has '{}')",
@@ -833,6 +895,7 @@ impl HotspotCatalog {
         let fai_path = resolve_fasta_fai_path(fasta_path);
         let fai_index = read_validated_fai_index(&fai_path)?;
 
+        let mut fai_ordered: Vec<(&str, u64)> = Vec::with_capacity(fai_index.as_ref().len());
         let mut fai_lens: HashMap<String, u64> = HashMap::with_capacity(fai_index.as_ref().len());
         let mut fai_by_cid: HashMap<u8, (String, u64)> = HashMap::new();
         for rec in fai_index.as_ref() {
@@ -840,6 +903,7 @@ impl HotspotCatalog {
                 continue;
             };
             let len = rec.length();
+            fai_ordered.push((name_str, len));
             fai_lens.insert(name_str.to_string(), len);
             if let Some(cid) = canonical_chrom_id(name_str) {
                 fai_by_cid
@@ -850,11 +914,8 @@ impl HotspotCatalog {
 
         match &hs_cfg.source {
             HotspotSource::Builtin => {
-                let assembly = detect_builtin_assembly_from_lengths(
-                    fai_lens.iter().map(|(k, &v)| (k.as_str(), v)),
-                )?;
+                let assembly = detect_builtin_assembly_from_lengths(fai_ordered)?;
                 verify_builtin_fasta_refs(assembly, fasta_path, &fai_by_cid)?;
-                let _ = (chrom_id_to_ucsc, chrom_id_to_b37);
                 Ok(Some(Self::Builtin(assembly)))
             }
             HotspotSource::File(path) => {
@@ -873,13 +934,15 @@ impl HotspotCatalog {
                     magic.copy_from_slice(n_peek.get(..2).unwrap_or(&[0, 0]));
                     magic == [0x1f, 0x8b]
                 });
+                let cap = MAX_HOTSPOT_BYTES.saturating_add(1);
                 let raw_entries = if is_gz {
-                    let gz = MultiGzDecoder::new(buf_reader);
-                    parse_raw_hotspot_lines(BufReader::new(gz))?
+                    let gz = MultiGzDecoder::new(buf_reader).take(cap);
+                    parse_raw_hotspot_lines(BufReader::new(gz), MAX_HOTSPOT_BYTES)?
                 } else {
-                    parse_raw_hotspot_lines(buf_reader)?
+                    parse_raw_hotspot_lines(buf_reader.take(cap), MAX_HOTSPOT_BYTES)?
                 };
-                let table = build_custom_table(raw_entries, Some((fasta_path, &fai_lens)))?;
+                let table =
+                    build_custom_table(raw_entries, Some((fasta_path, &fai_lens, &fai_by_cid)))?;
                 Ok(Some(Self::Custom(table)))
             }
         }
@@ -952,7 +1015,7 @@ impl HotspotCatalog {
         if ref_allele.is_empty()
             || alt_allele.is_empty()
             || alt_allele == "."
-            || ref_allele == alt_allele
+            || ref_allele.eq_ignore_ascii_case(alt_allele)
             || alt_allele.starts_with('<')
         {
             return false;
@@ -1050,7 +1113,7 @@ impl HotspotCatalog {
             || variant.ref_allele.is_empty()
             || variant.var_allele.is_empty()
             || variant.var_allele == "."
-            || variant.ref_allele == variant.var_allele
+            || variant.ref_allele.eq_ignore_ascii_case(&variant.var_allele)
             || variant.var_allele.starts_with('<')
         {
             return false;
@@ -1068,9 +1131,8 @@ impl HotspotCatalog {
         {
             if let Ok(pos_u) = u32::try_from(variant.start_pos) {
                 let win_start = pos_u.saturating_sub(64).max(1);
-                let win_end = pos_u
-                    .saturating_add(variant.ref_allele.len() as u32)
-                    .saturating_sub(1);
+                let ref_len_u32 = u32::try_from(variant.ref_allele.len()).unwrap_or(u32::MAX);
+                let win_end = pos_u.saturating_add(ref_len_u32).saturating_sub(1);
                 let mut win = Vec::new();
                 if let Some(r) = reference {
                     win.reserve((win_end.saturating_sub(win_start) + 1) as usize);
@@ -1089,7 +1151,8 @@ impl HotspotCatalog {
                 }
                 if win.is_empty() {
                     let left_b = variant.left_seq.as_bytes();
-                    let w_start = pos_u.saturating_sub(left_b.len() as u32);
+                    let left_len_u32 = u32::try_from(left_b.len()).unwrap_or(u32::MAX);
+                    let w_start = pos_u.saturating_sub(left_len_u32);
                     if w_start >= 1 {
                         win.extend_from_slice(left_b);
                         win.extend_from_slice(variant.ref_allele.as_bytes());
@@ -1100,7 +1163,8 @@ impl HotspotCatalog {
                             w_start,
                             &win,
                         );
-                        return self.matches_cpra(chr, lp as i32, &lr, &la);
+                        return i32::try_from(lp)
+                            .is_ok_and(|lp_i32| self.matches_cpra(chr, lp_i32, &lr, &la));
                     }
                 } else {
                     let (lp, lr, la) = left_align_cpra_with_window(
@@ -1110,7 +1174,8 @@ impl HotspotCatalog {
                         win_start,
                         &win,
                     );
-                    return self.matches_cpra(chr, lp as i32, &lr, &la);
+                    return i32::try_from(lp)
+                        .is_ok_and(|lp_i32| self.matches_cpra(chr, lp_i32, &lr, &la));
                 }
             }
         }
@@ -1121,6 +1186,7 @@ impl HotspotCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotspot_builtin::{chrom_id_to_b37, chrom_id_to_ucsc};
     use std::io::Write as _;
 
     /// Real-data provenance: canonical human contig lengths from `GRCh38.d1.vd1.fa.fai` and
@@ -1265,5 +1331,137 @@ mod tests {
         assert!(cat_bed.matches_cpra("chr17", 10, &ref_b10.to_string(), &alt_b10.to_string()));
         assert!(cat_bed.matches_cpra("chr17", 21, "A", "G"));
         assert!(!cat_bed.matches_cpra("chr17", 30, "A", "G"));
+    }
+
+    #[test]
+    fn pr3_fixes_bed8_cross_prefix_fai_gz_cap_and_case_insensitive_ref_alt() {
+        // HIGH #2: Headerless >= 8-col allele BED and locus BED8 with ACGT gene name (`CAT`)
+        // must keep 0-based `start0 -> start0 + 1` coordinates instead of misparsing as 1-based VCF.
+        let bed8_txt = concat!(
+            "chr17\t7674219\t7674220\tC\tT\t+\t7674219\t7674220\n",
+            "chr11\t34460400\t34460410\tCAT\t0\t+\t34460400\t34460410\n",
+        );
+        let cat_bed8 = HotspotCatalog::Custom(parse_hotspot_bytes(bed8_txt.as_bytes()).unwrap());
+        assert!(
+            cat_bed8.matches_cpra("chr17", 7_674_220, "C", "T"),
+            "headerless 8-col allele BED must map start0=7674219 to pos1=7674220"
+        );
+        assert!(
+            !cat_bed8.matches_cpra("chr17", 7_674_219, "C", "T"),
+            "headerless 8-col allele BED must NOT treat start0=7674219 as 1-based VCF POS"
+        );
+        assert!(
+            cat_bed8.matches_cpra("chr11", 34_460_401, "G", "A")
+                && !cat_bed8.matches_cpra("chr11", 34_460_400, "G", "A"),
+            "headerless BED8 with gene symbol CAT must parse as 0-based locus interval [34460401, 34460410]"
+        );
+
+        // MED #10: Case-insensitive `ref_allele == alt_allele` rejection on locus intervals
+        assert!(
+            !cat_bed8.matches_cpra("chr11", 34_460_405, "a", "A")
+                && !cat_bed8.matches_cpra("chr11", 34_460_405, "C", "c"),
+            "matches_cpra must reject case-differing identical alleles ('a' vs 'A') on locus intervals"
+        );
+        let mut nonvar = Variant::new();
+        nonvar.start_pos = 34_460_405;
+        nonvar.end_pos = 34_460_405;
+        nonvar.ref_allele = "a".to_string();
+        nonvar.var_allele = "A".to_string();
+        assert!(
+            !cat_bed8.matches_variant("chr11", &nonvar, None),
+            "matches_variant must reject case-differing identical alleles ('a' vs 'A')"
+        );
+
+        // HIGH #3: Cross-prefix `chr17` hotspot file against bare `17` FASTA must enforce FASTA REF
+        // check, contig-end bounds, and 5' left-alignment!
+        let dir = tempfile::tempdir().unwrap();
+        let b37_fa = dir.path().join("b37_17.fa");
+        let b37_fai = dir.path().join("b37_17.fa.fai");
+        let seq17 = "ACGTACGTACAAAAAAAAAATGCATGCATG"; // len = 30; homopolymer A x 10 at 11..=20
+        std::fs::write(&b37_fa, format!(">17\n{seq17}\n")).unwrap();
+        std::fs::write(
+            &b37_fai,
+            format!(
+                "17\t{}\t4\t{}\t{}\n",
+                seq17.len(),
+                seq17.len(),
+                seq17.len() + 1
+            ),
+        )
+        .unwrap();
+
+        let wrong_ref_chr17 = dir.path().join("wrong_chr17.tsv");
+        std::fs::write(&wrong_ref_chr17, "chr17\t15\tG\tT\n").unwrap();
+        let cfg_wrong_cross = Config {
+            reference: b37_fa.to_string_lossy().into_owned(),
+            hotspot: Some(HotspotConfig {
+                source: HotspotSource::File(wrong_ref_chr17),
+                min_af: 0.0005,
+                min_vd_override: None,
+            }),
+            ..Config::default()
+        };
+        assert!(
+            HotspotCatalog::from_config(&cfg_wrong_cross).is_err(),
+            "cross-prefix chr17 hotspot on bare 17 FASTA must fail REF check when REF mismatches"
+        );
+
+        let past_end_chr17 = dir.path().join("past_end_chr17.bed");
+        std::fs::write(&past_end_chr17, "chr17\t25\t40\tTP53\n").unwrap();
+        let cfg_past_end = Config {
+            reference: b37_fa.to_string_lossy().into_owned(),
+            hotspot: Some(HotspotConfig {
+                source: HotspotSource::File(past_end_chr17),
+                min_af: 0.0005,
+                min_vd_override: None,
+            }),
+            ..Config::default()
+        };
+        assert!(
+            HotspotCatalog::from_config(&cfg_past_end).is_err(),
+            "cross-prefix chr17 BED interval extending past bare 17 contig end must fail fast"
+        );
+
+        // Right-aligned 1-bp deletion at chr17:19 `AA -> A` on homopolymer 11..=20 must 5' left-align
+        // against bare `17` FASTA to `10:CA -> C`!
+        let right_indel_chr17 = dir.path().join("right_indel_chr17.tsv");
+        std::fs::write(&right_indel_chr17, "chr17\t19\tAA\tA\n").unwrap();
+        let cfg_la_cross = Config {
+            reference: b37_fa.to_string_lossy().into_owned(),
+            hotspot: Some(HotspotConfig {
+                source: HotspotSource::File(right_indel_chr17),
+                min_af: 0.0005,
+                min_vd_override: None,
+            }),
+            ..Config::default()
+        };
+        let cat_la = HotspotCatalog::from_config(&cfg_la_cross).unwrap().unwrap();
+        assert!(
+            cat_la.matches_cpra("17", 10, "CA", "C") && cat_la.matches_cpra("chr17", 10, "CA", "C"),
+            "right-aligned chr17 indel must 5' left-align against bare 17 FASTA to pos 10 CA>C"
+        );
+
+        // HIGH #4: Overflowing gzipped `\n` / `#` stream must return `VardictError::Parse`
+        let mut gz_bomb = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz_bomb, flate2::Compression::fast());
+            let chunk = b"#\n\n".repeat(4096);
+            for _ in 0..70 {
+                enc.write_all(&chunk).unwrap(); // 70 * 8,192 = 573,440 lines
+            }
+            enc.finish().unwrap();
+        }
+        assert!(
+            matches!(parse_hotspot_bytes(&gz_bomb), Err(VardictError::Parse(_))),
+            "overflowing gzipped comment/blank hotspot stream must return VardictError::Parse"
+        );
+        // Byte-cap overflow via `.take(max_bytes + 1)` on gzipped `#` comment stream
+        assert!(
+            matches!(
+                parse_hotspot_bytes_with_limit(&gz_bomb, 1024),
+                Err(VardictError::Parse(_))
+            ),
+            "exceeding max_bytes on MultiGzDecoder must return VardictError::Parse"
+        );
     }
 }

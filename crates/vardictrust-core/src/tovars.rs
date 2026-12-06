@@ -1193,20 +1193,23 @@ impl<'a> ToVarsBuilder<'a> {
         if maxfreq <= 0.0 {
             return self.config.freq >= 0.0;
         }
-        let eff_freq = if self
+        if let Some(hs_min_af) = self
             .config
-            .hotspot_catalog
-            .as_deref()
-            .is_some_and(|hc| hc.overlaps_position_window(&self.region.chr, position))
+            .hotspot
+            .as_ref()
+            .filter(|_| {
+                self.config
+                    .hotspot_catalog
+                    .as_deref()
+                    .is_some_and(|hc| hc.overlaps_position_window(&self.region.chr, position))
+            })
+            .map(|h| h.min_af)
         {
-            self.config
-                .hotspot
-                .as_ref()
-                .map_or(self.config.freq, |h| self.config.freq.min(h.min_af))
-        } else {
-            self.config.freq
-        };
-        maxfreq <= eff_freq
+            if hs_min_af < self.config.freq {
+                return maxfreq < hs_min_af;
+            }
+        }
+        maxfreq <= self.config.freq
     }
 
     #[inline]

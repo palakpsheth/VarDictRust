@@ -968,7 +968,7 @@ bash harness/gcp_paper_runner.sh --plan-check
 }
 
 @article{nachmanson2018crisprds,
-  author    = {Nachmanson, Daniela and Lian, Shigeki and Schmidt, Elizabeth K. and Hipp,MJ and Baker, Kathryn T. and Zhang, Y and others},
+  author    = {Nachmanson, Daniela and Lian, Shenyi and Schmidt, Elizabeth K. and Hipp, Michael J. and Baker, Kathryn T. and Zhang, Yuezheng and others},
   title     = {{Targeted genome fragmentation with CRISPR/Cas9 enables fast and efficient enrichment of small genomic regions and ultra-accurate sequencing with low DNA input (CRISPR-DS)}},
   journal   = {Genome Research},
   volume    = {28},
@@ -990,7 +990,7 @@ bash harness/gcp_paper_runner.sh --plan-check
 }
 
 @article{behera2024dragen,
-  author    = {Behera, Shubham and Catreux, Sebastien and Rossi, Michael and Truong, Sang and Huang, Zhuoyi and Ruehle, Michael and others},
+  author    = {Behera, Sairam and Catreux, Severine and Rossi, Massimiliano and Truong, Sean and Huang, Zhuoyi and Ruehle, Michael and others},
   title     = {{Comprehensive genome analysis and variant detection at scale using DRAGEN}},
   journal   = {Nature Biotechnology},
   volume    = {43},
@@ -1011,7 +1011,7 @@ bash harness/gcp_paper_runner.sh --plan-check
 }
 
 @article{chang2016hotspots,
-  author    = {Chang, Matthew T. and Asthana, Saurabh and Gao, Sizhi Paul and Lee, Byron H. and Chapman, Jonathan S. and Kandoth, Cyriac and others},
+  author    = {Chang, Matthew T. and Asthana, Saurabh and Gao, Sizhi Paul and Lee, Byron H. and Chapman, Jocelyn S. and Kandoth, Cyriac and others},
   title     = {{Identifying recurrent mutations in cancer reveals widespread lineage diversity and mutational specificity}},
   journal   = {Nature Biotechnology},
   volume    = {34},
@@ -1033,7 +1033,7 @@ bash harness/gcp_paper_runner.sh --plan-check
 }
 
 @article{gao2017hotspots3d,
-  author    = {Gao, Jianjiong and Chang, Matthew T. and Johnsen, Hans C. and Gao, Sizhi Paul and Sylvester, Brooke E. and Sumer, Selcuk Onur and others},
+  author    = {Gao, Jianjiong and Chang, Matthew T. and Johnsen, Hannah C. and Gao, Sizhi Paul and Sylvester, Brooke E. and Sumer, Selcuk Onur and others},
   title     = {{3D clusters of somatic mutations in cancer reveal numerous rare mutations as functional targets}},
   journal   = {Genome Medicine},
   volume    = {9},

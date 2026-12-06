@@ -1377,11 +1377,11 @@ fn has_non_fisher_valid_filter_with_nm(
 
     let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
     let eff_min_vd = match hs_opt {
-        Some(hs) => hs.effective_min_vd(variant.duplex_cnt),
+        Some(hs) => hs.effective_min_vd(variant.duplex_cnt).min(thr.min_vd),
         None => thr.min_vd,
     };
     let eff_freq = match hs_opt {
-        Some(hs) => hs.min_af,
+        Some(hs) => hs.min_af.min(thr.freq),
         None => thr.freq,
     };
     let hs_exempt_pstd = hs_opt.is_some() && variant.pos_coverage == 1 && eff_min_vd == 1;
@@ -1762,11 +1762,11 @@ fn collect_valid_filters_into<'a>(
 
     let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
     let eff_min_vd = match hs_opt {
-        Some(hs) => hs.effective_min_vd(variant.duplex_cnt),
+        Some(hs) => hs.effective_min_vd(variant.duplex_cnt).min(thr.min_vd),
         None => thr.min_vd,
     };
     let eff_freq = match hs_opt {
-        Some(hs) => hs.min_af,
+        Some(hs) => hs.min_af.min(thr.freq),
         None => thr.freq,
     };
     let hs_exempt_pstd = hs_opt.is_some() && variant.pos_coverage == 1 && eff_min_vd == 1;
@@ -4231,11 +4231,11 @@ pub fn format_paired_vcf_record(
         let mut has_msi = false;
         let hs_opt = config.hotspot.as_ref().filter(|_| v1.is_hotspot);
         let eff_min_vd_v1 = match hs_opt {
-            Some(hs) => hs.effective_min_vd(v1.duplex_cnt),
+            Some(hs) => hs.effective_min_vd(v1.duplex_cnt).min(eff_min_vd),
             None => eff_min_vd,
         };
         let eff_freq_v1 = match hs_opt {
-            Some(hs) => hs.min_af,
+            Some(hs) => hs.min_af.min(eff_freq),
             None => eff_freq,
         };
         let hs_exempt_pstd_v1 = hs_opt.is_some() && vd1 == 1 && eff_min_vd_v1 == 1;
@@ -11057,6 +11057,158 @@ mod tests {
             !rec_strict_loh.filter_str().contains("MSI12"),
             "--paired-strict StrongLOH indel must NEVER receive MSI12, got FILTER={}",
             rec_strict_loh.filter_str()
+        );
+    }
+
+    #[test]
+    fn pr3_fix6_policy_b_exact_af_boundary_and_permissive_flag_clamping() {
+        use crate::hotspot::{parse_hotspot_bytes, HotspotCatalog, HotspotConfig};
+
+        // 1. Exact `AF == 0.0005` (`VD = 1, DP = 2000`, duplex `duplex_cnt = 1`) single-sample
+        //    hotspot in `ToVarsBuilder` + `output/vcf.rs` must NOT be dropped!
+        let mut hs_cfg_single = Config::from_preset(crate::config::WorkflowPreset::Ctdna);
+        hs_cfg_single.hotspot = Some(HotspotConfig::builtin());
+        hs_cfg_single.hotspot_catalog = Some(std::sync::Arc::new(HotspotCatalog::Custom(
+            parse_hotspot_bytes(b"chr17\t10\tC\tT\n").unwrap(),
+        )));
+
+        let ref_bytes = b"AAAAAAAAACAAAAAAAAAAAAAAAAAAAA".to_vec(); // pos 10 (idx 9) == 'C'
+        let mut reference = crate::reference::Reference::new();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr17".to_string(),
+                sequence_start: 1,
+                sequence_end: 30,
+            });
+        reference.region_sequences.push(ref_bytes.clone());
+        reference
+            .reference_sequences
+            .insert("chr17".to_string(), ref_bytes);
+        let reg = crate::regions::Region {
+            chr: "chr17".to_string(),
+            start: crate::types::Pos1(1),
+            end: crate::types::Pos1(30),
+            gene: "TP53".to_string(),
+            amplicon: None,
+        };
+        let mut chr_lengths = std::collections::HashMap::new();
+        chr_lengths.insert("chr17".to_string(), 30usize);
+
+        let mut vd = crate::variations::VariationData::new();
+        vd.ref_coverage.insert(10, 2000);
+        let mut ref_v = crate::variations::Variation::new();
+        ref_v.cnt = 1999;
+        ref_v.fwd = 1000;
+        ref_v.rev = 999;
+        ref_v.hicnt = 1999;
+        ref_v.pmean = 1999.0 * 40.0;
+        ref_v.qmean = 1999.0 * 38.0;
+        ref_v.mqmean = 1999.0 * 60.0;
+        ref_v.duplex_cnt = 1999;
+        let mut alt_v = crate::variations::Variation::new();
+        alt_v.cnt = 1;
+        alt_v.fwd = 1;
+        alt_v.rev = 0;
+        alt_v.hicnt = 1;
+        alt_v.pmean = 45.0;
+        alt_v.qmean = 38.0;
+        alt_v.mqmean = 60.0;
+        alt_v.duplex_cnt = 1;
+        let vmap = vd
+            .non_insertion_variants
+            .get_or_put_with(10, crate::variations::VariationMap::new);
+        vmap.map.insert("C".to_string(), ref_v);
+        vmap.map.insert("T".to_string(), alt_v);
+
+        let aligned =
+            crate::tovars::ToVarsBuilder::new(&reference, &reg, &chr_lengths, &hs_cfg_single)
+                .build_aligned_variants(&vd);
+        let vars_at_10 = aligned.get(&10).expect(
+            "exact AF == 0.0005 (VD=1, DP=2000) hotspot site must NOT be dropped by ToVarsBuilder",
+        );
+        assert!(
+            vars_at_10
+                .variants
+                .iter()
+                .any(|v| v.var_allele == "T" && v.is_hotspot),
+            "expected hotspot T allele at AF == 0.0005, got {:?}",
+            vars_at_10.variants
+        );
+
+        // 2. Permissive user `--vcf-af 0.0001 --vcf-min-vd 1 -f 0.0001 -r 1 --hotspot` must NOT
+        //    tighten simplex hotspot (`VD = 1, AF = 0.0002, duplex_cnt = 0`) into `v1;f0.0001`!
+        let mut perm_cfg = Config::from_preset(crate::config::WorkflowPreset::Ctdna);
+        perm_cfg.freq = 0.0001;
+        perm_cfg.af_threshold = 0.0001;
+        perm_cfg.min_reads = 1;
+        perm_cfg.vcf_af = Some(crate::config::VcfThreshold::new(0.0001));
+        perm_cfg.vcf_min_vd = Some(crate::config::VcfThreshold::new(1));
+        perm_cfg.hotspot = Some(HotspotConfig::builtin());
+
+        let mut simplex_hs = Variant::new();
+        simplex_hs.start_pos = 10;
+        simplex_hs.end_pos = 10;
+        simplex_hs.ref_allele = "C".to_string();
+        simplex_hs.var_allele = "T".to_string();
+        simplex_hs.var_type = "SNV".to_string();
+        simplex_hs.total_pos_cov = 5000;
+        simplex_hs.pos_coverage = 1;
+        simplex_hs.ref_fwd_cov = 2500;
+        simplex_hs.ref_rev_cov = 2499;
+        simplex_hs.fwd = 1;
+        simplex_hs.rev = 0;
+        simplex_hs.hicnt = 1;
+        simplex_hs.hicov = 5000;
+        simplex_hs.frequency = 0.0002;
+        simplex_hs.hi_freq = 0.0002;
+        simplex_hs.hq_lq_ratio = 20.0;
+        simplex_hs.mean_position = 40.0;
+        simplex_hs.mean_quality = 38.0;
+        simplex_hs.mean_mapping_quality = 60.0;
+        simplex_hs.nm = 1.0;
+        simplex_hs.pstd = true;
+        simplex_hs.qstd = true;
+        simplex_hs.bias = "2;0".to_string();
+        simplex_hs.is_hotspot = true;
+        simplex_hs.duplex_cnt = 0;
+
+        let thr_perm = ValidThresholds::from_config(&perm_cfg);
+        assert!(
+            filter_variant(&simplex_hs, &perm_cfg, 0, None, 1.0, "1.0").is_empty(),
+            "permissive --vcf-af 0.0001 --vcf-min-vd 1 must PASS simplex hotspot at VD=1, AF=0.0002"
+        );
+        assert!(
+            !has_non_fisher_valid_filter(&simplex_hs, &perm_cfg, &thr_perm, None),
+            "has_non_fisher_valid_filter must also clamp to permissive thr.min_vd / thr.freq"
+        );
+
+        let mut normal_clean = Variant::new();
+        normal_clean.start_pos = 10;
+        normal_clean.end_pos = 10;
+        normal_clean.ref_allele = "C".to_string();
+        normal_clean.var_allele = "C".to_string();
+        normal_clean.total_pos_cov = 200;
+        normal_clean.ref_fwd_cov = 100;
+        normal_clean.ref_rev_cov = 100;
+        normal_clean.bias = "2;0".to_string();
+        let som_sv = crate::postprocess::somatic::SomaticVariant {
+            variant1: simplex_hs,
+            variant2: Some(normal_clean),
+            status: "LikelySomatic".to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let paired_rec = format_paired_vcf_record(&som_sv, "chr17", &perm_cfg);
+        assert_eq!(
+            paired_rec.filter_str(),
+            "PASS",
+            "paired VCF formatter must also clamp hotspot thresholds to permissive --vcf-af / --vcf-min-vd, got {}",
+            paired_rec.filter_str()
         );
     }
 }

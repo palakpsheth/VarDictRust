@@ -150,7 +150,6 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
                 | "bam"
                 | "output"
                 | "stats_json"
-                | "hotspot"
                 | "compat"
                 | "preset"
                 | "validation_stringency"
@@ -213,6 +212,20 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(
         out,
         "            COMPREPLY=( $(compgen -W \"wgs wes amplicon ctdna hifi ont\" -- \"${{cur}}\") )"
+    )?;
+    writeln!(out, "            return 0")?;
+    writeln!(out, "            ;;")?;
+    writeln!(out, "        --orientation-bias)")?;
+    writeln!(
+        out,
+        "            COMPREPLY=( $(compgen -W \"0.10:0.80:0.01 learn annotate off\" -- \"${{cur}}\") )"
+    )?;
+    writeln!(out, "            return 0")?;
+    writeln!(out, "            ;;")?;
+    writeln!(out, "        --noise-model)")?;
+    writeln!(
+        out,
+        "            COMPREPLY=( $(compgen -W \"0.005 annotate off\" -- \"${{cur}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
@@ -284,7 +297,7 @@ fn zsh_value_spec(arg: &clap::Arg) -> String {
         "reference" | "bam" | "output" | "stats_json" | "hotspot" => "_files",
         "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off)",
         "preset" => "(wgs wes amplicon ctdna hifi ont)",
-        "orientation_bias" => "(0.10:0.80:0.01 learn annotate off)",
+        "orientation_bias" => "(0.10\\:0.80\\:0.01 learn annotate off)",
         "noise_model" => "(0.005 annotate off)",
         "validation_stringency" => "(SILENT LENIENT)",
         "debug_print" => "(OUT ERR)",

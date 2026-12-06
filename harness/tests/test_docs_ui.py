@@ -1514,6 +1514,31 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 any("CITATION.cff" in e and "49 CompatProfile switches" in e for e in cff_probe_errs),
                 f"Expected stale 42 CompatProfile switches in CITATION.cff to be rejected, got {cff_probe_errs}",
             )
+            # Negative regression probe: swapping the first two `references:` entries in CITATION.cff
+            # (moving Lai et al. 2016 `10.1093/nar/gkw227` to entry #2) must fail primacy check!
+            refs_hdr = "\nreferences:\n"
+            cff_head, cff_refs = orig_cff.split(refs_hdr, 1)
+            ref_blocks = cff_refs.split("\n  - type: ")
+            # ref_blocks[0] starts with "  - type: article\n...", ref_blocks[1] is second entry
+            first_entry = ref_blocks[0].removeprefix("  - type: ")
+            second_entry = ref_blocks[1]
+            swapped_refs = (
+                "  - type: "
+                + second_entry
+                + "\n  - type: "
+                + first_entry
+                + "".join("\n  - type: " + b for b in ref_blocks[2:])
+            )
+            (td_p / "CITATION.cff").write_text(cff_head + refs_hdr + swapped_refs, encoding="utf-8")
+            primacy_errs: list[str] = []
+            crc_mod.check_cli_and_migration_surfaces(td_p, primacy_errs)
+            self.assertTrue(
+                any(
+                    "CITATION.cff" in e and "10.1093/nar/gkw227 primacy" in e
+                    for e in primacy_errs
+                ),
+                f"Expected swapped first CITATION.cff reference entry to fail Lai 2016 primacy check, got {primacy_errs}",
+            )
             (td_p / "CITATION.cff").write_text(orig_cff, encoding="utf-8")
 
 

@@ -6855,7 +6855,13 @@ pub fn adjust_mnp(
                     let k = i + 1;
                     let mut tracked_obs_cnt: i32 = 0;
                     let mut fold_tracked_cnt: i32 = 0;
-                    let mut fold_non_duplex_up_cnt: i32 = 0;
+                    let mut tracked_self_dup_cnt: u32 = 0;
+                    let mut fold_self_dup_cnt: u32 = 0;
+                    let mut keep_self_dup_cnt: u32 = 0;
+                    let mut fold_full_duplex_cnt: u32 = 0;
+                    let mut untracked_up_dup_fold_cnt: u32 = 0;
+                    let mut demoted_f1r2: u32 = 0;
+                    let mut demoted_f2r1: u32 = 0;
                     let mut keep_cnt: i32 = 0;
                     let mut cov_inc_cnt: i32 = 0;
                     folded_obs.clear();
@@ -6866,46 +6872,88 @@ pub fn adjust_mnp(
                             if bkt_cnt <= 0 {
                                 continue;
                             }
+                            let bkt_u32 = bkt_cnt as u32;
+                            let self_dup = ck.self_is_duplex();
+                            if self_dup {
+                                tracked_self_dup_cnt = tracked_self_dup_cnt.saturating_add(bkt_u32);
+                            }
                             tracked_obs_cnt = tracked_obs_cnt.saturating_add(bkt_cnt);
                             let did_not_cover_pos = mnp_ctx_did_not_cover(&ck, k);
                             if did_not_cover_pos || ctx_up_matches_mnt(&ck, mnt_bytes, k) {
                                 fold_tracked_cnt = fold_tracked_cnt.saturating_add(bkt_cnt);
+                                let req_len = k.min(crate::variations::MNP_CTX_WINDOW);
+                                let req_mask = (1u32
+                                    .checked_shl(req_len as u32)
+                                    .unwrap_or(0)
+                                    .wrapping_sub(1))
+                                    as u16;
+                                let up_all_dup = !did_not_cover_pos
+                                    && usize::from(ck.up_len) >= req_len
+                                    && (ck.up_duplex_mask & req_mask) == req_mask;
+                                let remains_duplex = if config.compat.consensus_bam_compat {
+                                    if self_dup {
+                                        fold_self_dup_cnt =
+                                            fold_self_dup_cnt.saturating_add(bkt_u32);
+                                        if up_all_dup {
+                                            fold_full_duplex_cnt =
+                                                fold_full_duplex_cnt.saturating_add(bkt_u32);
+                                            true
+                                        } else {
+                                            match ck.phys_orient() {
+                                                crate::variations::ReadOrientation::F1R2 => {
+                                                    demoted_f1r2 =
+                                                        demoted_f1r2.saturating_add(bkt_u32);
+                                                }
+                                                crate::variations::ReadOrientation::F2R1 => {
+                                                    demoted_f2r1 =
+                                                        demoted_f2r1.saturating_add(bkt_u32);
+                                                }
+                                                crate::variations::ReadOrientation::Unpaired
+                                                | crate::variations::ReadOrientation::DuplexBalanced => {}
+                                            }
+                                            false
+                                        }
+                                    } else {
+                                        if up_all_dup || did_not_cover_pos {
+                                            untracked_up_dup_fold_cnt =
+                                                untracked_up_dup_fold_cnt.saturating_add(bkt_u32);
+                                        }
+                                        false
+                                    }
+                                } else {
+                                    self_dup
+                                };
                                 if did_not_cover_pos {
                                     cov_inc_cnt = cov_inc_cnt.saturating_add(bkt_cnt);
                                 } else if k <= crate::variations::MNP_CTX_WINDOW
                                     && usize::from(ck.up_len) >= k
+                                    && config.compat.mnp_exact_right_fold
                                 {
-                                    if config.compat.consensus_bam_compat {
-                                        let req_mask = (1u32
-                                            .checked_shl(k as u32)
-                                            .unwrap_or(0)
-                                            .wrapping_sub(1))
-                                            as u16;
-                                        if (ck.up_duplex_mask & req_mask) != req_mask {
-                                            fold_non_duplex_up_cnt =
-                                                fold_non_duplex_up_cnt.saturating_add(bkt_cnt);
-                                        }
-                                    }
-                                    if config.compat.mnp_exact_right_fold {
-                                        record_mnp_orphan_prefix_subs(
-                                            &ck,
-                                            k,
-                                            bkt_cnt,
-                                            right_pos,
-                                            position,
-                                            &vn,
-                                            &mut prefix_bytes,
-                                            &mut prefix_key,
-                                            &mut raw_buf,
-                                            &mut up_sub_cnts,
-                                        );
-                                    }
+                                    record_mnp_orphan_prefix_subs(
+                                        &ck,
+                                        k,
+                                        bkt_cnt,
+                                        right_pos,
+                                        position,
+                                        &vn,
+                                        &mut prefix_bytes,
+                                        &mut prefix_key,
+                                        &mut raw_buf,
+                                        &mut up_sub_cnts,
+                                    );
                                 }
-                                let dst_ck =
-                                    shift_mnp_context_key_upstream(ck, k, did_not_cover_pos);
+                                let dst_ck = shift_mnp_context_key_upstream(
+                                    ck,
+                                    k,
+                                    did_not_cover_pos,
+                                    remains_duplex,
+                                );
                                 let entry = folded_obs.entry(dst_ck).or_default();
                                 *entry = entry.saturating_add(bkt_cnt);
                             } else {
+                                if self_dup {
+                                    keep_self_dup_cnt = keep_self_dup_cnt.saturating_add(bkt_u32);
+                                }
                                 keep_cnt = keep_cnt.saturating_add(bkt_cnt);
                                 retained_obs.insert(ck, bkt_cnt);
                             }
@@ -6943,10 +6991,25 @@ pub fn adjust_mnp(
 
                     if keep_cnt == 0 {
                         let mut tref_fold = tref_clone.clone();
-                        if fold_non_duplex_up_cnt > 0 {
-                            let max_dup =
-                                tref_fold.cnt.saturating_sub(fold_non_duplex_up_cnt).max(0) as u32;
-                            tref_fold.duplex_cnt = tref_fold.duplex_cnt.min(max_dup);
+                        if config.compat.consensus_bam_compat {
+                            let fold_tot_u32 = u32::try_from(tref_fold.cnt.max(0)).unwrap_or(0);
+                            let untracked_dup =
+                                tref_fold.duplex_cnt.saturating_sub(tracked_self_dup_cnt);
+                            let residual_u32 = u32::try_from(residual_right).unwrap_or(0);
+                            let untracked_keep_dup = untracked_dup
+                                .min(untracked_up_dup_fold_cnt.saturating_add(residual_u32));
+                            tref_fold.duplex_cnt = fold_full_duplex_cnt
+                                .saturating_add(untracked_keep_dup)
+                                .min(fold_tot_u32);
+                            tref_fold.f1r2 = tref_fold
+                                .f1r2
+                                .saturating_add(demoted_f1r2)
+                                .min(fold_tot_u32.saturating_sub(tref_fold.duplex_cnt));
+                            tref_fold.f2r1 = tref_fold.f2r1.saturating_add(demoted_f2r1).min(
+                                fold_tot_u32
+                                    .saturating_sub(tref_fold.duplex_cnt)
+                                    .saturating_sub(tref_fold.f1r2),
+                            );
                         }
                         if let Some(vars_on_pos) =
                             var_data.non_insertion_variants.get_mut(&position)
@@ -6970,12 +7033,72 @@ pub fn adjust_mnp(
                             right_vars.map.shift_remove(&right);
                         }
                     } else if fold_cnt > 0 {
-                        let (mut fold_part, rem_part) =
+                        let (mut fold_part, mut rem_part) =
                             split_variation_exact(&tref_clone, fold_cnt);
-                        if fold_non_duplex_up_cnt > 0 {
-                            let max_dup =
-                                fold_cnt.saturating_sub(fold_non_duplex_up_cnt).max(0) as u32;
-                            fold_part.duplex_cnt = fold_part.duplex_cnt.min(max_dup);
+                        if config.compat.consensus_bam_compat {
+                            let fold_c_u32 = u32::try_from(fold_cnt.max(0)).unwrap_or(0);
+                            let rem_c_u32 = u32::try_from(rem_part.cnt.max(0)).unwrap_or(0);
+                            let untracked_dup =
+                                tref_clone.duplex_cnt.saturating_sub(tracked_self_dup_cnt);
+                            if untracked_dup == 0 {
+                                let non_dup_total = i64::from(tref_clone.cnt)
+                                    .saturating_sub(i64::from(tracked_self_dup_cnt));
+                                let non_dup_fold = i64::from(fold_cnt)
+                                    .saturating_sub(i64::from(fold_self_dup_cnt))
+                                    .max(0);
+                                let (base_fold_f1, base_fold_f2) = if non_dup_total > 0 {
+                                    let scale_nd = |val: u32| -> u32 {
+                                        let v = i64::from(val);
+                                        ((v.saturating_mul(non_dup_fold)
+                                            .saturating_add(non_dup_total / 2))
+                                            / non_dup_total)
+                                            .clamp(0, v)
+                                            as u32
+                                    };
+                                    let nd_fold_u32 = u32::try_from(non_dup_fold).unwrap_or(0);
+                                    let f1 = scale_nd(tref_clone.f1r2).min(nd_fold_u32);
+                                    let f2 = scale_nd(tref_clone.f2r1)
+                                        .min(nd_fold_u32.saturating_sub(f1));
+                                    (f1, f2)
+                                } else {
+                                    (0, 0)
+                                };
+                                rem_part.duplex_cnt = keep_self_dup_cnt.min(rem_c_u32);
+                                rem_part.f1r2 = tref_clone
+                                    .f1r2
+                                    .saturating_sub(base_fold_f1)
+                                    .min(rem_c_u32.saturating_sub(rem_part.duplex_cnt));
+                                rem_part.f2r1 = tref_clone.f2r1.saturating_sub(base_fold_f2).min(
+                                    rem_c_u32
+                                        .saturating_sub(rem_part.duplex_cnt)
+                                        .saturating_sub(rem_part.f1r2),
+                                );
+                                fold_part.duplex_cnt = fold_full_duplex_cnt.min(fold_c_u32);
+                                fold_part.f1r2 = base_fold_f1
+                                    .saturating_add(demoted_f1r2)
+                                    .min(fold_c_u32.saturating_sub(fold_part.duplex_cnt));
+                                fold_part.f2r1 = base_fold_f2.saturating_add(demoted_f2r1).min(
+                                    fold_c_u32
+                                        .saturating_sub(fold_part.duplex_cnt)
+                                        .saturating_sub(fold_part.f1r2),
+                                );
+                            } else {
+                                let residual_u32 = u32::try_from(residual_right).unwrap_or(0);
+                                let max_dup = fold_full_duplex_cnt
+                                    .saturating_add(untracked_up_dup_fold_cnt)
+                                    .saturating_add(residual_u32)
+                                    .min(fold_c_u32);
+                                fold_part.duplex_cnt = fold_part.duplex_cnt.min(max_dup);
+                                fold_part.f1r2 = fold_part
+                                    .f1r2
+                                    .saturating_add(demoted_f1r2)
+                                    .min(fold_c_u32.saturating_sub(fold_part.duplex_cnt));
+                                fold_part.f2r1 = fold_part.f2r1.saturating_add(demoted_f2r1).min(
+                                    fold_c_u32
+                                        .saturating_sub(fold_part.duplex_cnt)
+                                        .saturating_sub(fold_part.f1r2),
+                                );
+                            }
                         }
                         if let Some(vars_on_pos) =
                             var_data.non_insertion_variants.get_mut(&position)
@@ -7798,12 +7921,18 @@ fn shift_mnp_context_key_upstream(
     ck: crate::variations::MnpContextKey,
     k: usize,
     did_not_cover_pos: bool,
+    remains_duplex: bool,
 ) -> crate::variations::MnpContextKey {
     let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
     let quant_shifted_gap = if did_not_cover_pos {
         0
     } else {
         crate::variations::quantize_mnp_cov_gap(ck.unwalked_cov_gap.saturating_sub(k_u32))
+    };
+    let self_orient_flags = if remains_duplex {
+        ck.self_orient_flags
+    } else {
+        0
     };
     if !did_not_cover_pos && k <= crate::variations::MNP_CTX_WINDOW && usize::from(ck.up_len) >= k {
         let new_len = usize::from(ck.up_len)
@@ -7823,6 +7952,7 @@ fn shift_mnp_context_key_upstream(
         crate::variations::MnpContextKey {
             unwalked_cov_gap: quant_shifted_gap,
             up_len: u8::try_from(new_len).unwrap_or(0),
+            self_orient_flags,
             up_seq,
             up_hq_mask: ck.up_hq_mask.checked_shr(k_u32).unwrap_or(0),
             up_cov_mask: ck.up_cov_mask.checked_shr(k_u32).unwrap_or(0),
@@ -7833,6 +7963,7 @@ fn shift_mnp_context_key_upstream(
     } else {
         crate::variations::MnpContextKey {
             unwalked_cov_gap: quant_shifted_gap,
+            self_orient_flags,
             ..Default::default()
         }
     }
@@ -15201,6 +15332,141 @@ mod tests {
             ref_v.meth_prob_sum <= 255,
             "sub_variation_from_ref must clamp meth_prob_sum <= meth_cnt * 255, got {}",
             ref_v.meth_prob_sum
+        );
+    }
+
+    #[test]
+    fn pr3_fix7_adjust_mnp_crossover_overhang_duplex_demotion_restores_phys_orient() {
+        use crate::{bam::SamRecord, cigar::parse::CigarParser, config::Config};
+        use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+        let ref_seq = b"AAAAAAAAAAACGTAAAAAAAAAA".to_vec(); // len = 24; pos 12='C', 13='G', 14='T'
+        let mut reference = Reference::new();
+        reference.loaded_regions.push(LoadedRegion {
+            chr: "chr1".to_string(),
+            sequence_start: 1,
+            sequence_end: 24,
+        });
+        reference.region_sequences.push(ref_seq.clone());
+        reference
+            .reference_sequences
+            .insert("chr1".to_string(), ref_seq);
+        let reg = crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: crate::types::Pos1(1),
+            end: crate::types::Pos1(24),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+        let cfg = Config::from_preset(crate::config::WorkflowPreset::Ctdna);
+        let mut parser = CigarParser::new(&reference, &reg, &cfg, false, 0, 0, 24);
+
+        let alt_seq = b"AAAAAAAAAAAAGGAAAAAAAAAA".to_vec(); // 12: C->A, 13: G->G, 14: T->G => "A&GG"
+        let qual = vec![b'I'; 24];
+
+        // 3 classic `24M` simplex F1R2 reads (`ad = 10, bd = 0`) anchoring `"A&GG"` at pos 12
+        for idx in 0..3 {
+            let rec = SamRecord {
+                name: format!("m_f1r2_{idx}").into_bytes(),
+                flags: 99, // paired, proper, R1 fwd, mate rev -> F1R2
+                reference_name: Some("chr1".to_string()),
+                alignment_start: Some(crate::types::Pos1(1)),
+                alignment_end: Some(crate::types::Pos1(24)),
+                mapping_quality: Some(60),
+                mate_reference_name: Some("chr1".to_string()),
+                mate_alignment_start: Some(crate::types::Pos1(100)),
+                template_length: 120,
+                cigar: vec![(24, CigarKind::Match)],
+                sequence: alt_seq.clone(),
+                quality_scores: qual.clone(),
+                nm: Some(2),
+                consensus_bases: crate::bam::ConsensusBaseScratch::from_ab_depths(
+                    vec![10; 24],
+                    vec![0; 24],
+                ),
+                ..SamRecord::default()
+            };
+            parser.parse_cigar(&rec).unwrap();
+        }
+
+        let mut qual_split = qual.clone();
+        qual_split[11] = b'-'; // Phred 12 breaks CigarParser MNP lookahead -> emits "G" at pos 14!
+
+        // Crossover Read 1 (`F1R2`): `up` (`qpos 11, 12`) duplex (`bd=10`), `right` (`qpos 13`) simplex (`bd=0`)
+        let mut bd_r1 = vec![10u32; 24];
+        bd_r1[13] = 0;
+        let rec_r1 = SamRecord {
+            name: b"eqx_cross_r1".to_vec(),
+            flags: 99,
+            reference_name: Some("chr1".to_string()),
+            alignment_start: Some(crate::types::Pos1(1)),
+            alignment_end: Some(crate::types::Pos1(24)),
+            mapping_quality: Some(60),
+            mate_reference_name: Some("chr1".to_string()),
+            mate_alignment_start: Some(crate::types::Pos1(100)),
+            template_length: 120,
+            cigar: vec![(24, CigarKind::Match)],
+            sequence: alt_seq.clone(),
+            quality_scores: qual_split.clone(),
+            nm: Some(2),
+            consensus_bases: crate::bam::ConsensusBaseScratch::from_ab_depths(vec![10; 24], bd_r1),
+            ..SamRecord::default()
+        };
+        parser.parse_cigar(&rec_r1).unwrap();
+
+        // Crossover Read 2 (`F2R1`): `up` (`qpos 11`) simplex (`bd=0`), `right` (`qpos 13`) duplex (`bd=10`)
+        let mut bd_r2 = vec![10u32; 24];
+        bd_r2[11] = 0;
+        let rec_r2 = SamRecord {
+            name: b"eqx_cross_r2".to_vec(),
+            flags: 163, // paired, proper, R2 fwd, mate rev -> F2R1
+            reference_name: Some("chr1".to_string()),
+            alignment_start: Some(crate::types::Pos1(1)),
+            alignment_end: Some(crate::types::Pos1(24)),
+            mapping_quality: Some(60),
+            mate_reference_name: Some("chr1".to_string()),
+            mate_alignment_start: Some(crate::types::Pos1(100)),
+            template_length: 120,
+            cigar: vec![(24, CigarKind::Match)],
+            sequence: alt_seq,
+            quality_scores: qual_split,
+            nm: Some(2),
+            consensus_bases: crate::bam::ConsensusBaseScratch::from_ab_depths(vec![10; 24], bd_r2),
+            ..SamRecord::default()
+        };
+        parser.parse_cigar(&rec_r2).unwrap();
+
+        let mut vd = parser.into_variation_data_unrebalanced();
+        assert!(
+            vd.non_insertion_variants
+                .get(&14)
+                .is_some_and(|m| m.map.get("G").is_some_and(|v| v.cnt == 2)),
+            "pre-adjust_mnp pileup must hold 2 split G reads at pos 14"
+        );
+        super::adjust_mnp(&reference, "chr1", 24, &reg, &cfg, &mut vd);
+
+        let merged = vd
+            .non_insertion_variants
+            .get(&12)
+            .and_then(|m| m.map.get("A&GG"))
+            .expect("merged A&GG at pos 12");
+        assert_eq!(merged.cnt, 5);
+        assert_eq!(
+            merged.duplex_cnt, 0,
+            "crossover overhangs (Read 1 up-duplex/right-simplex + Read 2 up-simplex/right-duplex) must yield duplex_cnt == 0, got {}",
+            merged.duplex_cnt
+        );
+        assert_eq!(
+            (merged.f1r2, merged.f2r1),
+            (4, 1),
+            "demoted right-duplex Read 2 must restore physical F2R1 so f1r2 + f2r1 == cnt (4, 1), got ({}, {})",
+            merged.f1r2,
+            merged.f2r1
+        );
+        assert_eq!(
+            std::mem::size_of::<crate::variations::MnpContextKey>(),
+            48,
+            "MnpContextKey size must remain unchanged at 48 B"
         );
     }
 }

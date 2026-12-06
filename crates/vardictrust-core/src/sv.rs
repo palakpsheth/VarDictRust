@@ -5942,7 +5942,11 @@ fn extract_sa_ins_query_seq(
 ) -> Option<Vec<u8>> {
     use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
 
-    if s1.is_rev != s2.is_rev || record.cigar.iter().any(|&(_, k)| k == CigarKind::HardClip) {
+    if s1.is_rev != s2.is_rev
+        || s1.is_rev != rec_is_rev
+        || self_seg.is_rev != rec_is_rev
+        || record.cigar.iter().any(|&(_, k)| k == CigarKind::HardClip)
+    {
         return None;
     }
     let seq_len = record.sequence.len();
@@ -5957,20 +5961,26 @@ fn extract_sa_ins_query_seq(
         return None;
     }
     let ov = (-dr) as usize;
-    let q_lo = s1.q_end as usize;
-    let q_hi = (s2.q_start as usize).checked_add(ov)?;
-    if q_lo >= q_hi || q_hi > seq_len || (q_hi - q_lo) > MAX_EXPLICIT_SV_SEQ_BP as usize {
-        return None;
-    }
-    // `s1` and `s2` share strand with `self_seg` (`rec_is_rev`):
+    // Project `(left, right)` uniformly onto `+`-strand `record.sequence` coordinates:
     // - On forward (`!rec_is_rev`), `record.sequence` is template `+` == reference `+`.
     // - On reverse (`rec_is_rev`), `record.sequence` is BAM reverse-complemented == reference `+`,
-    //   so template `[q_lo .. q_hi]` maps to `[seq_len - q_hi .. seq_len - q_lo]` without revcomp.
-    let slice = if !rec_is_rev {
-        record.sequence.get(q_lo..q_hi)?
+    //   so template `[q_start .. q_end]` maps to `[seq_len - q_end .. seq_len - q_start]`.
+    let (plus_lo, right_start) = if !rec_is_rev {
+        (left.q_end as usize, right.q_start as usize)
     } else {
-        record.sequence.get(seq_len - q_hi..seq_len - q_lo)?
+        (
+            seq_len.checked_sub(left.q_start as usize)?,
+            seq_len.checked_sub(right.q_end as usize)?,
+        )
     };
+    let plus_hi = right_start.checked_add(ov)?;
+    if plus_lo >= plus_hi
+        || plus_hi > seq_len
+        || (plus_hi - plus_lo) > MAX_EXPLICIT_SV_SEQ_BP as usize
+    {
+        return None;
+    }
+    let slice = record.sequence.get(plus_lo..plus_hi)?;
     if slice
         .iter()
         .any(|&b| !matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'))
@@ -6155,7 +6165,7 @@ pub fn collect_sa_split_candidates(
                         <= i64::from(SA_CLUSTER_TOL_BP.max(c.svlen / 5)))
         });
 
-        let captured_ins = if svtype == SaSvType::Ins && svlen < MAX_EXPLICIT_SV_SEQ_BP {
+        let mut captured_ins = if svtype == SaSvType::Ins && svlen < MAX_EXPLICIT_SV_SEQ_BP {
             extract_sa_ins_query_seq(record, self_seg, rec_is_rev, s1, s2)
         } else {
             None
@@ -6163,8 +6173,8 @@ pub fn collect_sa_split_candidates(
 
         if let Some(c_idx) = existing_idx {
             if let Some(cand) = candidates.get_mut(c_idx) {
-                if cand.ins_seq.is_none() && captured_ins.is_some() {
-                    cand.ins_seq = captured_ins.clone();
+                if cand.ins_seq.is_none() {
+                    cand.ins_seq = captured_ins.take();
                 }
                 if enters_pileup {
                     cand.note_self_record(
@@ -6865,29 +6875,36 @@ pub(crate) fn apply_normal_sa_somatic_vetoes(
             && (sv.variant1.ref_allele.len() >= MIN_SA_SV_LEN_BP as usize
                 || sv.variant1.var_allele.len() >= MIN_SA_SV_LEN_BP as usize)
         {
-            let r_len = sv.variant1.ref_allele.len() as i32;
-            let a_len = sv.variant1.var_allele.len() as i32;
-            vetoes.iter().find(|v| match v.svtype {
-                SaSvType::Del => {
-                    r_len > a_len
-                        && (r_len - a_len).abs_diff(v.svlen) <= SA_CLUSTER_TOL_BP as u32
-                        && (i64::from(sv.variant1.start_pos) - i64::from(v.vcf_pos)).abs()
-                            <= i64::from(SA_CLUSTER_TOL_BP.saturating_add(v.svlen))
-                }
-                SaSvType::Dup | SaSvType::Ins => {
-                    a_len > r_len
-                        && (a_len - r_len).abs_diff(v.svlen)
-                            <= SA_CLUSTER_TOL_BP.max(v.svlen / 5) as u32
-                        && (i64::from(sv.variant1.start_pos) - i64::from(v.vcf_pos)).abs()
-                            <= i64::from(SA_CLUSTER_TOL_BP.saturating_add(v.svlen))
-                }
-                SaSvType::Inv => {
-                    r_len == a_len
-                        && r_len.abs_diff(v.svlen) <= SA_CLUSTER_TOL_BP as u32
-                        && (i64::from(sv.variant1.start_pos)
-                            - i64::from(v.vcf_pos.saturating_add(1)))
-                        .abs()
-                            <= i64::from(SA_CLUSTER_TOL_BP)
+            let r_len = sv.variant1.ref_allele.len();
+            let a_len = sv.variant1.var_allele.len();
+            let tol_usize = usize::try_from(SA_CLUSTER_TOL_BP.max(0)).unwrap_or(0);
+            vetoes.iter().find(|v| {
+                let Ok(v_svlen) = usize::try_from(v.svlen) else {
+                    return false;
+                };
+                match v.svtype {
+                    SaSvType::Del => {
+                        r_len > a_len
+                            && (r_len - a_len).abs_diff(v_svlen) <= tol_usize
+                            && (i64::from(sv.variant1.start_pos) - i64::from(v.vcf_pos)).abs()
+                                <= i64::from(SA_CLUSTER_TOL_BP.saturating_add(v.svlen))
+                    }
+                    SaSvType::Dup | SaSvType::Ins => {
+                        let dup_tol =
+                            usize::try_from(SA_CLUSTER_TOL_BP.max(v.svlen / 5).max(0)).unwrap_or(0);
+                        a_len > r_len
+                            && (a_len - r_len).abs_diff(v_svlen) <= dup_tol
+                            && (i64::from(sv.variant1.start_pos) - i64::from(v.vcf_pos)).abs()
+                                <= i64::from(SA_CLUSTER_TOL_BP.saturating_add(v.svlen))
+                    }
+                    SaSvType::Inv => {
+                        r_len == a_len
+                            && r_len.abs_diff(v_svlen) <= tol_usize
+                            && (i64::from(sv.variant1.start_pos)
+                                - i64::from(v.vcf_pos.saturating_add(1)))
+                            .abs()
+                                <= i64::from(SA_CLUSTER_TOL_BP)
+                    }
                 }
             })
         } else {
@@ -13769,6 +13786,125 @@ mod tests {
                 && v2_vetoed.hicnt == 2
                 && v2_vetoed.bias == "2;2",
             "vetoed v2 must populate mean_quality/MQ/PMEAN/hicnt/bias, got {v2_vetoed:?}"
+        );
+    }
+
+    #[test]
+    fn pr3_fix1_sa_ins_reverse_strand_tsd_overlap_and_opposite_self_seg() {
+        use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
+
+        let l_flank = b"ACGTACGTAC".repeat(10); // 100 bp
+        let tsd = b"ACGTTA"; // 6 bp target-site overlap (`dr = -6`)
+        let ins_core = b"GATTACAGATTACAGATTACAGATTACAGATTACAGATTACAGATTACAGATTACAGATT"; // 60 bp
+        let r_flank = b"TGCATGCATG".repeat(10); // 100 bp
+
+        let mut plus_seq = Vec::new();
+        plus_seq.extend_from_slice(&l_flank);
+        plus_seq.extend_from_slice(tsd);
+        plus_seq.extend_from_slice(ins_core);
+        plus_seq.extend_from_slice(tsd);
+        plus_seq.extend_from_slice(&r_flank);
+        assert_eq!(plus_seq.len(), 272);
+
+        let mut expected_ins = Vec::new();
+        expected_ins.extend_from_slice(ins_core);
+        expected_ins.extend_from_slice(tsd);
+
+        let cfg = Config::from_preset(crate::config::WorkflowPreset::Hifi);
+
+        // Forward (`+`) primary alignment at pos 1 (`106M166S`) + SA `+` at pos 101 (`166S106M`)
+        let mut rec_fwd = crate::bam::SamRecord::new();
+        rec_fwd.name = b"read_fwd".to_vec();
+        rec_fwd.flags = 0;
+        rec_fwd.alignment_start = Some(crate::types::Pos1(1));
+        rec_fwd.mapping_quality = Some(60);
+        rec_fwd.cigar = vec![(106, CigarKind::Match), (166, CigarKind::SoftClip)];
+        rec_fwd.sequence = plus_seq.clone();
+        rec_fwd.quality_scores = vec![b'I'; plus_seq.len()];
+        rec_fwd.sa = Some("chr20,101,+,166S106M,60,0;".to_string());
+
+        // Reverse (`0x10`, `-`) primary alignment of identical molecule (`SEQ` on `+` strand in BAM)
+        let mut rec_rev = crate::bam::SamRecord::new();
+        rec_rev.name = b"read_rev".to_vec();
+        rec_rev.flags = 0x10;
+        rec_rev.alignment_start = Some(crate::types::Pos1(1));
+        rec_rev.mapping_quality = Some(60);
+        rec_rev.cigar = vec![(106, CigarKind::Match), (166, CigarKind::SoftClip)];
+        rec_rev.sequence = plus_seq.clone();
+        rec_rev.quality_scores = vec![b'I'; plus_seq.len()];
+        rec_rev.sa = Some("chr20,101,-,166S106M,60,0;".to_string());
+
+        let mut seen_fwd = SaVoteFilterSet::default();
+        let mut cands_fwd = Vec::new();
+        collect_sa_split_candidates(
+            &rec_fwd,
+            "chr20",
+            crate::variations::ReadOrientation::Unpaired,
+            0,
+            &mut seen_fwd,
+            &mut cands_fwd,
+            &cfg,
+        );
+        let mut seen_rev = SaVoteFilterSet::default();
+        let mut cands_rev = Vec::new();
+        collect_sa_split_candidates(
+            &rec_rev,
+            "chr20",
+            crate::variations::ReadOrientation::Unpaired,
+            0,
+            &mut seen_rev,
+            &mut cands_rev,
+            &cfg,
+        );
+        assert_eq!(cands_fwd.len(), 1);
+        assert_eq!(cands_rev.len(), 1);
+        assert_eq!(
+            cands_fwd[0].ins_seq.as_deref(),
+            Some(expected_ins.as_slice()),
+            "+ strand TSD-overlap SA:Z Ins must extract INS + TSD"
+        );
+        assert_eq!(
+            cands_rev[0].ins_seq.as_deref(),
+            Some(expected_ins.as_slice()),
+            "- strand (0x10) TSD-overlap SA:Z Ins must extract identical INS + TSD"
+        );
+
+        // Opposite-strand `self_seg` (`rec_is_rev = true` vs `+` `(s1, s2)`) must return `None`
+        // rather than slicing un-complemented bases from `record.sequence`.
+        let self_seg_rev = SaSegment {
+            q_start: 0,
+            q_end: 106,
+            q_total: 272,
+            r_start: 500,
+            r_end: 605,
+            is_rev: true,
+            mapq: 60,
+            is_self: true,
+        };
+        let s1_plus = SaSegment {
+            q_start: 0,
+            q_end: 106,
+            q_total: 272,
+            r_start: 1,
+            r_end: 106,
+            is_rev: false,
+            mapq: 60,
+            is_self: false,
+        };
+        let s2_plus = SaSegment {
+            q_start: 166,
+            q_end: 272,
+            q_total: 272,
+            r_start: 101,
+            r_end: 206,
+            is_rev: false,
+            mapq: 60,
+            is_self: false,
+        };
+        assert_eq!(
+            extract_sa_ins_query_seq(&rec_rev, self_seg_rev, true, s1_plus, s2_plus),
+            None,
+            "opposite-strand self_seg must not slice un-complemented bases"
         );
     }
 }
