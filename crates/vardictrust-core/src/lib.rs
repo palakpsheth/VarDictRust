@@ -59,6 +59,7 @@ pub mod bam;
 pub mod cigar;
 pub mod config;
 pub mod counters;
+pub mod hotspot;
 pub mod hotspot_builtin;
 pub mod javamap;
 pub mod methylation;
@@ -3903,6 +3904,7 @@ impl SpillableCandidate for RawVcfCandidate {
                 write_spill_u8(w, u8::from(rec.type_snv))?;
                 write_spill_u8(w, u8::from(rec.pre_cluster_non_amp_empty))?;
                 write_spill_u8(w, u8::from(rec.has_ampbias))?;
+                write_spill_u8(w, u8::from(rec.is_hotspot))?;
             }
         }
         write_all_alleles_meta(w, self.all_alleles.as_deref())
@@ -3939,6 +3941,7 @@ impl SpillableCandidate for RawVcfCandidate {
                 let type_snv = read_spill_bool(r)?;
                 let pre_cluster_non_amp_empty = read_spill_bool(r)?;
                 let has_ampbias = read_spill_bool(r)?;
+                let is_hotspot = read_spill_bool(r)?;
                 let rec = crate::output::vcf::SingleVcfRecord::from_parts_checked(
                     line,
                     filter_start,
@@ -3948,6 +3951,7 @@ impl SpillableCandidate for RawVcfCandidate {
                     pre_cluster_non_amp_empty,
                     has_ampbias,
                 )
+                .map(|rec| rec.with_hotspot(is_hotspot))
                 .ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -4047,6 +4051,8 @@ impl SpillableCandidate for SomaticVcfCandidate {
                 write_spill_i32(w, rec.start)?;
                 write_spill_u8(w, u8::from(rec.type_snv))?;
                 write_spill_u8(w, u8::from(rec.status_somatic))?;
+                write_spill_u8(w, u8::from(rec.is_hotspot))?;
+                write_spill_u8(w, u8::from(rec.has_duplex))?;
             }
         }
         write_all_alleles_meta(w, self.all_alleles.as_deref())
@@ -4067,6 +4073,8 @@ impl SpillableCandidate for SomaticVcfCandidate {
             let start = read_spill_i32(r)?;
             let type_snv = read_spill_bool(r)?;
             let status_somatic = read_spill_bool(r)?;
+            let is_hotspot = read_spill_bool(r)?;
+            let has_duplex = read_spill_bool(r)?;
             let rec = crate::output::vcf::PairedVcfRecord::from_parts_checked(
                 line,
                 filter_start,
@@ -4075,6 +4083,7 @@ impl SpillableCandidate for SomaticVcfCandidate {
                 type_snv,
                 status_somatic,
             )
+            .map(|rec| rec.with_hotspot_duplex(is_hotspot, has_duplex))
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -5851,11 +5860,17 @@ fn resolve_effective_config(
         crate::config::validate_sample_regexp(raw).map_err(VardictError::Parse)?;
     }
     effective.validate_vcf_thresholds()?;
+    if effective.hotspot.is_some() && effective.hotspot_catalog.is_none() {
+        effective.hotspot_catalog =
+            crate::hotspot::HotspotCatalog::from_config(&effective)?.map(std::sync::Arc::new);
+    }
     let paired = effective.bam.contains('|');
     let has_region = effective.region.is_some();
     let mut preloaded_bed_lines: Option<Vec<String>> = None;
 
-    if effective.preset.is_some() && effective.compat.target != crate::config::CompatTarget::Off {
+    if effective.preset.is_some()
+        && effective.compat.target == crate::config::CompatTarget::VardictJava183
+    {
         return Err(VardictError::Parse(
             "Conflicting configuration: --preset requires --compat=off and cannot be combined with --parity or --compat=vardictjava"
                 .to_string(),
@@ -12550,8 +12565,30 @@ mod tests {
             write_spill_i32(&mut corrupt, 100).unwrap();
             write_spill_u8(&mut corrupt, 1).unwrap();
             write_spill_u8(&mut corrupt, 1).unwrap();
+            write_spill_u8(&mut corrupt, 0).unwrap();
+            write_spill_u8(&mut corrupt, 0).unwrap();
             let err = SomaticVcfCandidate::read_from(&mut corrupt.as_slice())
                 .expect_err("corrupt filter span must fail SomaticVcfCandidate::read_from");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+
+        for bad_bool_slot in 0..4 {
+            let mut corrupt = Vec::new();
+            let valid_som_line = "chr1\t100\t.\tA\tG\t35\tPASS\tSTATUS=Somatic\tGT\t0/1\t0/0";
+            let fs = 18u64;
+            let fe = 22u64;
+            write_spill_i32(&mut corrupt, 100).unwrap();
+            write_spill_f64(&mut corrupt, 0.5).unwrap();
+            write_spill_u8(&mut corrupt, 1).unwrap();
+            write_spill_str(&mut corrupt, valid_som_line).unwrap();
+            write_spill_u64(&mut corrupt, fs).unwrap();
+            write_spill_u64(&mut corrupt, fe).unwrap();
+            write_spill_i32(&mut corrupt, 100).unwrap();
+            for slot in 0..4 {
+                write_spill_u8(&mut corrupt, if slot == bad_bool_slot { 2 } else { 1 }).unwrap();
+            }
+            let err = SomaticVcfCandidate::read_from(&mut corrupt.as_slice())
+                .expect_err("corrupt boolean byte in SomaticVcfCandidate must fail");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         }
 
@@ -12728,6 +12765,7 @@ mod tests {
             write_spill_u8(&mut corrupt, 1).unwrap();
             write_spill_u8(&mut corrupt, 1).unwrap();
             write_spill_u8(&mut corrupt, 0).unwrap();
+            write_spill_u8(&mut corrupt, 0).unwrap();
             assert!(SingleVcfRecord::from_parts_checked(
                 line.to_string(),
                 usize::try_from(fs).unwrap_or(usize::MAX),
@@ -12745,7 +12783,7 @@ mod tests {
         }
 
         // Reject corrupt boolean bytes inside tag 3 (Record)
-        for bad_bool_slot in 0..3 {
+        for bad_bool_slot in 0..4 {
             let mut corrupt = Vec::new();
             write_spill_i32(&mut corrupt, 120).unwrap();
             write_spill_f64(&mut corrupt, 0.5).unwrap();
@@ -12754,7 +12792,7 @@ mod tests {
             write_spill_u64(&mut corrupt, valid_fs).unwrap();
             write_spill_u64(&mut corrupt, valid_fe).unwrap();
             write_spill_i32(&mut corrupt, 120).unwrap();
-            for slot in 0..3 {
+            for slot in 0..4 {
                 write_spill_u8(&mut corrupt, if slot == bad_bool_slot { 2 } else { 1 }).unwrap();
             }
             let err = RawVcfCandidate::read_from(&mut corrupt.as_slice())

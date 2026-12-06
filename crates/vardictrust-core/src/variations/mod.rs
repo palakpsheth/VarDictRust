@@ -60,6 +60,8 @@ pub struct MnpContextKey {
     pub up_hq_mask: u16,
     /// Bit `idx` is `1` when the read incremented `ref_coverage` at `pos - 1 - idx`.
     pub up_cov_mask: u16,
+    /// Bit `idx` is `1` when the base at `pos - 1 - idx` is `DuplexBalanced` (`Switch 42`).
+    pub up_duplex_mask: u16,
     /// Variation `qbases` anchored at `pos - 1 - idx` (`0` if none or interior to an earlier MNV).
     pub up_anchor_len: [u8; MNP_CTX_WINDOW],
     /// Bit `idx` is `1` when the variation anchored at `pos - 1 - idx` matched the reference base.
@@ -1663,8 +1665,16 @@ impl Variant {
         let vtype = vtype.as_ref();
 
         let min_reads = i32::try_from(config.min_reads).unwrap_or(i32::MAX);
-        if self.frequency < config.freq
-            || self.hicnt < min_reads
+        let hs_active = self.is_hotspot && config.hotspot.is_some();
+        let (eff_freq, eff_min_reads) = match config.hotspot.as_ref().filter(|_| self.is_hotspot) {
+            Some(hs) => (
+                config.freq.min(hs.min_af),
+                hs.effective_min_vd(self.duplex_cnt).min(min_reads),
+            ),
+            None => (config.freq, min_reads),
+        };
+        if self.frequency < eff_freq
+            || self.hicnt < eff_min_reads
             || self.mean_position < config.read_pos
             || self.mean_quality < config.base_qual
         {
@@ -1723,6 +1733,7 @@ impl Variant {
         }
 
         if self.bias == "2;1"
+            && !(hs_active && self.pos_coverage <= 3)
             && self.frequency < 0.20
             && (vtype.is_empty()
                 || vtype == "SNV"

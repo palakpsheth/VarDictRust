@@ -404,6 +404,14 @@ fn simple_post_process_core<'a>(
                     vref.var_type.push_str(&vtype_cow);
                 }
                 vref.normalize_postprocess(ref_ctx, do_left_align, refresh_vt, indel_only_shift3);
+                if let Some(ref hc) = config.hotspot_catalog {
+                    vref.is_hotspot |= hc.matches_cpra(
+                        &region.chr,
+                        vref.start_pos,
+                        &vref.ref_allele,
+                        &vref.var_allele,
+                    );
+                }
                 if skip_eq_non_pileup && vref.ref_allele == vref.var_allele {
                     continue;
                 }

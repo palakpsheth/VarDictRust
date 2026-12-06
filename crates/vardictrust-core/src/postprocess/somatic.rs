@@ -1373,6 +1373,9 @@ fn calling_for_one_sample(
             v.var_type.push_str(&vtype);
         }
         v.normalize_postprocess(ref_ctx, do_left_align, refresh_vt, indel_only_shift3);
+        if let (Some(hc), Some((_, chr, _))) = (config.hotspot_catalog.as_deref(), ref_ctx) {
+            v.is_hotspot |= hc.matches_cpra(chr, v.start_pos, &v.ref_allele, &v.var_allele);
+        }
         if skip_eq_non_pileup && v.ref_allele == v.var_allele {
             continue;
         }
@@ -1987,6 +1990,10 @@ fn print_variations_from_first_sample_inner_with_ref(
             // repeat indel upstream by `> max_read_length` bp.
             let pre_left_align_bounds = do_left_align.then(|| vref.post_adj_complex_bounds());
             vref.normalize_postprocess(ref_ctx, do_left_align, refresh_vt, indel_only_shift3);
+            if let (Some(hc), Some((_, chr, _))) = (config.hotspot_catalog.as_deref(), ref_ctx) {
+                vref.is_hotspot |=
+                    hc.matches_cpra(chr, vref.start_pos, &vref.ref_allele, &vref.var_allele);
+            }
             let (combine_win_start, combine_win_end) =
                 pre_left_align_bounds.unwrap_or((vref.start_pos, vref.end_pos));
             if skip_eq_non_pileup && vref.ref_allele == vref.var_allele {

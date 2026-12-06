@@ -6,6 +6,812 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+const CONS_BIT_AD: u8 = 1 << 0;
+const CONS_BIT_BD: u8 = 1 << 1;
+const CONS_BIT_AE: u8 = 1 << 2;
+const CONS_BIT_BE: u8 = 1 << 3;
+const CONS_BIT_CD: u8 = 1 << 4;
+const CONS_BIT_CE: u8 = 1 << 5;
+const CONS_BIT_AC: u8 = 1 << 6;
+const CONS_BIT_BC: u8 = 1 << 7;
+
+/// Maximum per-Vec retained element capacity (`4,096`, `M-DOCUMENTED-MAGIC`) across reused
+/// [`ConsensusBaseScratch`] buffers so an anomalous long read never pins megabytes of heap.
+const MAX_CONSENSUS_BASE_STASH_LEN: usize = 4_096;
+
+#[derive(Debug, Clone, Default)]
+struct ConsensusBaseTags {
+    present_mask: u8,
+    reverse_indexed: bool,
+    ad: Vec<u32>,
+    bd: Vec<u32>,
+    ae: Vec<u32>,
+    be: Vec<u32>,
+    cd: Vec<u32>,
+    ce: Vec<u32>,
+    ac: Vec<u8>,
+    bc: Vec<u8>,
+}
+
+/// Reusable zero-post-warmup-allocation container for per-base UMI/duplex consensus tags
+/// (`ad:B`, `bd:B`, `ae:B`, `be:B`, `cd:B`, `ce:B`, `ac:Z`, `bc:Z`; `Switch 42`).
+#[derive(Debug, Default)]
+pub struct ConsensusBaseScratch(Option<Box<ConsensusBaseTags>>);
+
+impl Clone for ConsensusBaseScratch {
+    fn clone(&self) -> Self {
+        let Some(src) = self.0.as_ref().filter(|b| b.present_mask != 0) else {
+            return Self(None);
+        };
+        let mut dst = Self(None);
+        dst.clone_from_scratch(self);
+        debug_assert_eq!(
+            dst.0.as_ref().map(|b| b.present_mask),
+            Some(src.present_mask)
+        );
+        dst
+    }
+}
+
+impl PartialEq for ConsensusBaseScratch {
+    fn eq(&self, other: &Self) -> bool {
+        let m1 = self.0.as_ref().map_or(0, |b| b.present_mask);
+        let m2 = other.0.as_ref().map_or(0, |b| b.present_mask);
+        if m1 != m2 {
+            return false;
+        }
+        if m1 == 0 {
+            return true;
+        }
+        let (Some(a), Some(b)) = (self.0.as_ref(), other.0.as_ref()) else {
+            return false;
+        };
+        a.reverse_indexed == b.reverse_indexed
+            && ((m1 & CONS_BIT_AD) == 0 || a.ad == b.ad)
+            && ((m1 & CONS_BIT_BD) == 0 || a.bd == b.bd)
+            && ((m1 & CONS_BIT_AE) == 0 || a.ae == b.ae)
+            && ((m1 & CONS_BIT_BE) == 0 || a.be == b.be)
+            && ((m1 & CONS_BIT_CD) == 0 || a.cd == b.cd)
+            && ((m1 & CONS_BIT_CE) == 0 || a.ce == b.ce)
+            && ((m1 & CONS_BIT_AC) == 0 || a.ac == b.ac)
+            && ((m1 & CONS_BIT_BC) == 0 || a.bc == b.bc)
+    }
+}
+
+impl Eq for ConsensusBaseScratch {}
+
+impl ConsensusBaseScratch {
+    #[inline]
+    fn ensure_mut(&mut self) -> &mut ConsensusBaseTags {
+        self.0.get_or_insert_with(Box::default)
+    }
+
+    /// Clears active tag state while retaining inner `Vec` capacities (`<= 4,096` elements)
+    /// for zero-allocation reuse across subsequent reads.
+    #[inline]
+    pub fn clear(&mut self) {
+        fn clear_capped<T>(v: &mut Vec<T>) {
+            v.clear();
+            if v.capacity() > MAX_CONSENSUS_BASE_STASH_LEN {
+                v.shrink_to(MAX_CONSENSUS_BASE_STASH_LEN);
+            }
+        }
+        if let Some(b) = self.0.as_mut() {
+            b.present_mask = 0;
+            b.reverse_indexed = false;
+            clear_capped(&mut b.ad);
+            clear_capped(&mut b.bd);
+            clear_capped(&mut b.ae);
+            clear_capped(&mut b.be);
+            clear_capped(&mut b.cd);
+            clear_capped(&mut b.ce);
+            clear_capped(&mut b.ac);
+            clear_capped(&mut b.bc);
+        }
+    }
+
+    #[inline]
+    pub fn clone_from_scratch(&mut self, src: &Self) {
+        fn copy_if<T: Copy>(dst: &mut Vec<T>, src: &[T], active: bool) {
+            dst.clear();
+            if active {
+                dst.extend_from_slice(src);
+            } else if dst.capacity() > MAX_CONSENSUS_BASE_STASH_LEN {
+                dst.shrink_to(MAX_CONSENSUS_BASE_STASH_LEN);
+            }
+        }
+        let Some(sb) = src.0.as_ref().filter(|b| b.present_mask != 0) else {
+            self.clear();
+            return;
+        };
+        let mask = sb.present_mask;
+        let db = self.ensure_mut();
+        db.present_mask = mask;
+        db.reverse_indexed = sb.reverse_indexed;
+        copy_if(&mut db.ad, &sb.ad, (mask & CONS_BIT_AD) != 0);
+        copy_if(&mut db.bd, &sb.bd, (mask & CONS_BIT_BD) != 0);
+        copy_if(&mut db.ae, &sb.ae, (mask & CONS_BIT_AE) != 0);
+        copy_if(&mut db.be, &sb.be, (mask & CONS_BIT_BE) != 0);
+        copy_if(&mut db.cd, &sb.cd, (mask & CONS_BIT_CD) != 0);
+        copy_if(&mut db.ce, &sb.ce, (mask & CONS_BIT_CE) != 0);
+        copy_if(&mut db.ac, &sb.ac, (mask & CONS_BIT_AC) != 0);
+        copy_if(&mut db.bc, &sb.bc, (mask & CONS_BIT_BC) != 0);
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        let Some(b) = self.0.as_ref() else {
+            return 0;
+        };
+        let u32_elems =
+            b.ad.capacity()
+                .saturating_add(b.bd.capacity())
+                .saturating_add(b.ae.capacity())
+                .saturating_add(b.be.capacity())
+                .saturating_add(b.cd.capacity())
+                .saturating_add(b.ce.capacity());
+        let u8_elems = b.ac.capacity().saturating_add(b.bc.capacity());
+        std::mem::size_of::<ConsensusBaseTags>()
+            .saturating_add(u32_elems.saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(u8_elems)
+    }
+
+    /// True when at least one per-base strand-depth tag (`ad` or `bd`) is present on the read.
+    #[inline]
+    pub fn has_ab_depths(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|b| (b.present_mask & (CONS_BIT_AD | CONS_BIT_BD)) != 0)
+    }
+
+    /// True when `0x10` per-base arrays are indexed as `seq_len - 1 - qpos` (`fgumi zipper` un-reversed).
+    #[inline]
+    pub fn is_reverse_indexed(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|b| b.present_mask != 0 && b.reverse_indexed)
+    }
+
+    #[inline]
+    fn effective_index(&self, qpos: usize, seq_len: usize) -> Option<(&ConsensusBaseTags, usize)> {
+        let b = self.0.as_ref()?;
+        if qpos >= seq_len {
+            return None;
+        }
+        let idx = if b.reverse_indexed {
+            seq_len - 1 - qpos
+        } else {
+            qpos
+        };
+        Some((b, idx))
+    }
+
+    #[inline]
+    pub fn ad_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
+        let (b, idx) = self.effective_index(qpos, seq_len)?;
+        ((b.present_mask & CONS_BIT_AD) != 0)
+            .then(|| b.ad.get(idx).copied())
+            .flatten()
+    }
+
+    #[inline]
+    pub fn bd_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
+        let (b, idx) = self.effective_index(qpos, seq_len)?;
+        ((b.present_mask & CONS_BIT_BD) != 0)
+            .then(|| b.bd.get(idx).copied())
+            .flatten()
+    }
+
+    #[inline]
+    pub fn ae_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
+        let (b, idx) = self.effective_index(qpos, seq_len)?;
+        ((b.present_mask & CONS_BIT_AE) != 0)
+            .then(|| b.ae.get(idx).copied())
+            .flatten()
+    }
+
+    #[inline]
+    pub fn be_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
+        let (b, idx) = self.effective_index(qpos, seq_len)?;
+        ((b.present_mask & CONS_BIT_BE) != 0)
+            .then(|| b.be.get(idx).copied())
+            .flatten()
+    }
+
+    #[inline]
+    pub fn cd_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
+        let (b, idx) = self.effective_index(qpos, seq_len)?;
+        ((b.present_mask & CONS_BIT_CD) != 0)
+            .then(|| b.cd.get(idx).copied())
+            .flatten()
+    }
+
+    #[inline]
+    pub fn ce_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
+        let (b, idx) = self.effective_index(qpos, seq_len)?;
+        ((b.present_mask & CONS_BIT_CE) != 0)
+            .then(|| b.ce.get(idx).copied())
+            .flatten()
+    }
+
+    #[inline]
+    pub fn cd_len(&self) -> Option<usize> {
+        let b = self.0.as_ref()?;
+        ((b.present_mask & CONS_BIT_CD) != 0).then_some(b.cd.len())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn ad_ptr(&self) -> *const u32 {
+        self.0.as_ref().map_or(std::ptr::null(), |b| b.ad.as_ptr())
+    }
+
+    /// Strict per-base duplex confirmation (`Switch 42`):
+    /// requires `ad[idx] >= 1 && bd[idx] >= 1`, `ae[idx]/ad[idx] <= 0.05 && be[idx]/bd[idx] <= 0.05`,
+    /// and `ac[idx] == bc[idx]` (non-`N`) when both `ac` and `bc` are present.
+    #[inline]
+    pub fn is_base_duplex_confirmed(&self, qpos: usize, seq_len: usize) -> bool {
+        let Some((b, idx)) = self.effective_index(qpos, seq_len) else {
+            return false;
+        };
+        if (b.present_mask & (CONS_BIT_AD | CONS_BIT_BD)) != (CONS_BIT_AD | CONS_BIT_BD) {
+            return false;
+        }
+        let Some(&ad) = b.ad.get(idx) else {
+            return false;
+        };
+        let Some(&bd) = b.bd.get(idx) else {
+            return false;
+        };
+        if ad < 1 || bd < 1 {
+            return false;
+        }
+        if (b.present_mask & CONS_BIT_AE) != 0 {
+            let Some(&ae) = b.ae.get(idx) else {
+                return false;
+            };
+            if u64::from(ae).saturating_mul(20) > u64::from(ad) {
+                return false;
+            }
+        }
+        if (b.present_mask & CONS_BIT_BE) != 0 {
+            let Some(&be) = b.be.get(idx) else {
+                return false;
+            };
+            if u64::from(be).saturating_mul(20) > u64::from(bd) {
+                return false;
+            }
+        }
+        if (b.present_mask & (CONS_BIT_AC | CONS_BIT_BC)) == (CONS_BIT_AC | CONS_BIT_BC) {
+            let Some(&ac_ch) = b.ac.get(idx) else {
+                return false;
+            };
+            let Some(&bc_ch) = b.bc.get(idx) else {
+                return false;
+            };
+            let au = ac_ch.to_ascii_uppercase();
+            let bu = bc_ch.to_ascii_uppercase();
+            if au != bu || au == b'N' {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True when every query position in `q_start..=q_end_incl` satisfies [`Self::is_base_duplex_confirmed`].
+    #[inline]
+    pub fn is_span_duplex_confirmed(
+        &self,
+        q_start: usize,
+        q_end_incl: usize,
+        seq_len: usize,
+    ) -> bool {
+        if q_start > q_end_incl || q_end_incl >= seq_len {
+            return false;
+        }
+        (q_start..=q_end_incl).all(|q| self.is_base_duplex_confirmed(q, seq_len))
+    }
+
+    #[inline]
+    fn finalize_orientation(
+        &mut self,
+        flags: u16,
+        sequence: &[u8],
+        header_unreversed_zipper: bool,
+    ) {
+        let Some(b) = self.0.as_mut() else {
+            return;
+        };
+        if b.present_mask == 0 || (flags & 0x10) == 0 || sequence.is_empty() {
+            b.reverse_indexed = false;
+            return;
+        }
+        let seq_len = sequence.len();
+        let mut fwd_matches = 0usize;
+        let mut revcomp_matches = 0usize;
+
+        let score_strand_seq = |tag_seq: &[u8], fwd: &mut usize, rc: &mut usize| {
+            if tag_seq.len() != seq_len {
+                return;
+            }
+            for (i, &sb_raw) in sequence.iter().enumerate() {
+                let sb = sb_raw.to_ascii_uppercase();
+                if !matches!(sb, b'A' | b'C' | b'G' | b'T') {
+                    continue;
+                }
+                if let Some(&tb_fwd) = tag_seq.get(i) {
+                    let tf = tb_fwd.to_ascii_uppercase();
+                    if matches!(tf, b'A' | b'C' | b'G' | b'T') && tf == sb {
+                        *fwd = fwd.saturating_add(1);
+                    }
+                }
+                if let Some(&tb_rev) = tag_seq.get(seq_len - 1 - i) {
+                    let tr_comp = match tb_rev.to_ascii_uppercase() {
+                        b'A' => b'T',
+                        b'T' => b'A',
+                        b'C' => b'G',
+                        b'G' => b'C',
+                        _ => 0,
+                    };
+                    if tr_comp == sb {
+                        *rc = rc.saturating_add(1);
+                    }
+                }
+            }
+        };
+
+        if (b.present_mask & CONS_BIT_AC) != 0 {
+            score_strand_seq(&b.ac, &mut fwd_matches, &mut revcomp_matches);
+        }
+        if (b.present_mask & CONS_BIT_BC) != 0 {
+            score_strand_seq(&b.bc, &mut fwd_matches, &mut revcomp_matches);
+        }
+
+        b.reverse_indexed = if revcomp_matches > fwd_matches {
+            true
+        } else if fwd_matches > revcomp_matches {
+            false
+        } else {
+            header_unreversed_zipper
+        };
+    }
+
+    fn observe_value(
+        &mut self,
+        tag: noodles::sam::alignment::record::data::field::Tag,
+        val: &noodles::sam::alignment::record::data::field::Value<'_>,
+        seq_len: usize,
+    ) -> bool {
+        use noodles::sam::alignment::record::data::field::value::Array;
+        use noodles::sam::alignment::record::data::field::{Tag, Value};
+
+        const TAG_AD: Tag = Tag::new(b'a', b'd');
+        const TAG_BD: Tag = Tag::new(b'b', b'd');
+        const TAG_AE: Tag = Tag::new(b'a', b'e');
+        const TAG_BE: Tag = Tag::new(b'b', b'e');
+        const TAG_CD: Tag = Tag::new(b'c', b'd');
+        const TAG_CE: Tag = Tag::new(b'c', b'e');
+        const TAG_AC: Tag = Tag::new(b'a', b'c');
+        const TAG_BC: Tag = Tag::new(b'b', b'c');
+
+        let decode_int_array =
+            |dst: &mut Vec<u32>, present_mask: &mut u8, bit: u8, val: &Value<'_>| {
+                dst.clear();
+                let Value::Array(arr) = val else {
+                    *present_mask &= !bit;
+                    return;
+                };
+                let ok = match arr {
+                    Array::Int8(v) => {
+                        dst.reserve(v.len().min(seq_len));
+                        let mut clean = true;
+                        for r in v.iter().take(seq_len) {
+                            match r {
+                                Ok(x) => dst.push(u32::try_from(x).unwrap_or(0)),
+                                Err(_) => {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        clean
+                    }
+                    Array::UInt8(v) => {
+                        dst.reserve(v.len().min(seq_len));
+                        let mut clean = true;
+                        for r in v.iter().take(seq_len) {
+                            match r {
+                                Ok(x) => dst.push(u32::from(x)),
+                                Err(_) => {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        clean
+                    }
+                    Array::Int16(v) => {
+                        dst.reserve(v.len().min(seq_len));
+                        let mut clean = true;
+                        for r in v.iter().take(seq_len) {
+                            match r {
+                                Ok(x) => dst.push(u32::try_from(x).unwrap_or(0)),
+                                Err(_) => {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        clean
+                    }
+                    Array::UInt16(v) => {
+                        dst.reserve(v.len().min(seq_len));
+                        let mut clean = true;
+                        for r in v.iter().take(seq_len) {
+                            match r {
+                                Ok(x) => dst.push(u32::from(x)),
+                                Err(_) => {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        clean
+                    }
+                    Array::Int32(v) => {
+                        dst.reserve(v.len().min(seq_len));
+                        let mut clean = true;
+                        for r in v.iter().take(seq_len) {
+                            match r {
+                                Ok(x) => dst.push(u32::try_from(x).unwrap_or(0)),
+                                Err(_) => {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        clean
+                    }
+                    Array::UInt32(v) => {
+                        dst.reserve(v.len().min(seq_len));
+                        let mut clean = true;
+                        for r in v.iter().take(seq_len) {
+                            match r {
+                                Ok(x) => dst.push(x),
+                                Err(_) => {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        }
+                        clean
+                    }
+                    Array::Float(_) => false,
+                };
+                if ok {
+                    *present_mask |= bit;
+                } else {
+                    dst.clear();
+                    *present_mask &= !bit;
+                }
+            };
+
+        let decode_str_tag =
+            |dst: &mut Vec<u8>, present_mask: &mut u8, bit: u8, val: &Value<'_>| {
+                dst.clear();
+                if let Value::String(s) = val {
+                    let bytes: &[u8] = s.as_ref();
+                    let take_n = bytes.len().min(seq_len);
+                    if let Some(prefix) = bytes.get(..take_n) {
+                        dst.extend_from_slice(prefix);
+                    }
+                    *present_mask |= bit;
+                } else {
+                    *present_mask &= !bit;
+                }
+            };
+
+        if tag == TAG_AD {
+            let b = self.ensure_mut();
+            decode_int_array(&mut b.ad, &mut b.present_mask, CONS_BIT_AD, val);
+            true
+        } else if tag == TAG_BD {
+            let b = self.ensure_mut();
+            decode_int_array(&mut b.bd, &mut b.present_mask, CONS_BIT_BD, val);
+            true
+        } else if tag == TAG_AE {
+            let b = self.ensure_mut();
+            decode_int_array(&mut b.ae, &mut b.present_mask, CONS_BIT_AE, val);
+            true
+        } else if tag == TAG_BE {
+            let b = self.ensure_mut();
+            decode_int_array(&mut b.be, &mut b.present_mask, CONS_BIT_BE, val);
+            true
+        } else if tag == TAG_CD {
+            let b = self.ensure_mut();
+            decode_int_array(&mut b.cd, &mut b.present_mask, CONS_BIT_CD, val);
+            true
+        } else if tag == TAG_CE {
+            let b = self.ensure_mut();
+            decode_int_array(&mut b.ce, &mut b.present_mask, CONS_BIT_CE, val);
+            true
+        } else if tag == TAG_AC {
+            let b = self.ensure_mut();
+            decode_str_tag(&mut b.ac, &mut b.present_mask, CONS_BIT_AC, val);
+            true
+        } else if tag == TAG_BC {
+            let b = self.ensure_mut();
+            decode_str_tag(&mut b.bc, &mut b.present_mask, CONS_BIT_BC, val);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[inline]
+fn is_consensus_base_tag(tag: noodles::sam::alignment::record::data::field::Tag) -> bool {
+    matches!(
+        tag.as_ref(),
+        b"ad" | b"bd" | b"ae" | b"be" | b"cd" | b"ce" | b"ac" | b"bc"
+    )
+}
+
+/// Inspect `@PG` `CL:` command lines in `header` to detect un-reversed `fgumi zipper` /
+/// `ZipperBams` per-base consensus tags when neither `fgumi zipper --reverse-per-base-tags`
+/// nor a downstream `fgumi filter --reverse-per-base-tags` / `FilterConsensusReads` step ran.
+fn detect_unreversed_zipper_from_header(header: &noodles::sam::Header) -> bool {
+    use noodles::sam::header::record::value::map::program::tag as pg_tag;
+
+    fn has_disabled_rev_flag(cl: &str) -> bool {
+        cl.contains("--reverse-per-base-tags=false")
+            || cl.contains("--reverse-per-base-tags false")
+            || cl.contains("--reverse-per-base-tags=0")
+            || cl.contains("--reverse-per-base-tags 0")
+    }
+
+    fn has_enabled_rev_flag(cl: &str) -> bool {
+        cl.contains("--reverse-per-base-tags") && !has_disabled_rev_flag(cl)
+    }
+
+    let mut unreversed = false;
+    for (_id, pg) in header.programs().as_ref() {
+        let Some(cl_bstr) = pg.other_fields().get(&pg_tag::COMMAND_LINE) else {
+            continue;
+        };
+        let cl = String::from_utf8_lossy(cl_bstr.as_ref());
+        if cl.contains("fgumi zipper") || cl.contains("ZipperBams") {
+            unreversed = !has_enabled_rev_flag(&cl);
+        } else if cl.contains("FilterConsensusReads") {
+            if !has_disabled_rev_flag(&cl) {
+                unreversed = false;
+            }
+        } else if has_enabled_rev_flag(&cl) {
+            unreversed = false;
+        }
+    }
+    unreversed
+}
+
+/// Zero-heap-alloc raw BAM auxiliary byte scanner for `ad`/`bd`/`ae`/`be`/`cd`/`ce` (`B:{c,C,s,S,i,I}`)
+/// and `ac`/`bc` (`Z`), matching `noodles::bam::Record::data().iter()` stop-on-malformed-field
+/// and `last-seen-wins` duplicate-tag semantics without `Box<dyn Iterator>` allocations.
+fn decode_bam_raw_consensus_bases(
+    mut src: &[u8],
+    seq_len: usize,
+    dst_scratch: &mut ConsensusBaseScratch,
+) {
+    let b = dst_scratch.ensure_mut();
+    while !src.is_empty() {
+        let (Some(&t0), Some(&t1), Some(&ty), Some(after_hdr)) =
+            (src.first(), src.get(1), src.get(2), src.get(3..))
+        else {
+            break;
+        };
+        src = after_hdr;
+        let tag_pair = [t0, t1];
+        match ty {
+            b'A' | b'c' | b'C' => {
+                let Some(rest) = src.get(1..) else {
+                    break;
+                };
+                src = rest;
+                match &tag_pair {
+                    b"ad" => b.present_mask &= !CONS_BIT_AD,
+                    b"bd" => b.present_mask &= !CONS_BIT_BD,
+                    b"ae" => b.present_mask &= !CONS_BIT_AE,
+                    b"be" => b.present_mask &= !CONS_BIT_BE,
+                    b"cd" => b.present_mask &= !CONS_BIT_CD,
+                    b"ce" => b.present_mask &= !CONS_BIT_CE,
+                    b"ac" => b.present_mask &= !CONS_BIT_AC,
+                    b"bc" => b.present_mask &= !CONS_BIT_BC,
+                    _ => {}
+                }
+            }
+            b's' | b'S' => {
+                let Some(rest) = src.get(2..) else {
+                    break;
+                };
+                src = rest;
+                match &tag_pair {
+                    b"ad" => b.present_mask &= !CONS_BIT_AD,
+                    b"bd" => b.present_mask &= !CONS_BIT_BD,
+                    b"ae" => b.present_mask &= !CONS_BIT_AE,
+                    b"be" => b.present_mask &= !CONS_BIT_BE,
+                    b"cd" => b.present_mask &= !CONS_BIT_CD,
+                    b"ce" => b.present_mask &= !CONS_BIT_CE,
+                    b"ac" => b.present_mask &= !CONS_BIT_AC,
+                    b"bc" => b.present_mask &= !CONS_BIT_BC,
+                    _ => {}
+                }
+            }
+            b'i' | b'I' | b'f' => {
+                let Some(rest) = src.get(4..) else {
+                    break;
+                };
+                src = rest;
+                match &tag_pair {
+                    b"ad" => b.present_mask &= !CONS_BIT_AD,
+                    b"bd" => b.present_mask &= !CONS_BIT_BD,
+                    b"ae" => b.present_mask &= !CONS_BIT_AE,
+                    b"be" => b.present_mask &= !CONS_BIT_BE,
+                    b"cd" => b.present_mask &= !CONS_BIT_CD,
+                    b"ce" => b.present_mask &= !CONS_BIT_CE,
+                    b"ac" => b.present_mask &= !CONS_BIT_AC,
+                    b"bc" => b.present_mask &= !CONS_BIT_BC,
+                    _ => {}
+                }
+            }
+            b'Z' | b'H' => {
+                let Some(nul_pos) = src.iter().position(|&c| c == 0) else {
+                    break;
+                };
+                let Some(payload) = src.get(..nul_pos) else {
+                    break;
+                };
+                let Some(rest) = src.get(nul_pos + 1..) else {
+                    break;
+                };
+                src = rest;
+                if ty == b'Z' && (tag_pair == *b"ac" || tag_pair == *b"bc") {
+                    let take_n = payload.len().min(seq_len);
+                    let (vec_dst, bit) = if tag_pair == *b"ac" {
+                        (&mut b.ac, CONS_BIT_AC)
+                    } else {
+                        (&mut b.bc, CONS_BIT_BC)
+                    };
+                    vec_dst.clear();
+                    if let Some(p) = payload.get(..take_n) {
+                        vec_dst.extend_from_slice(p);
+                    }
+                    b.present_mask |= bit;
+                } else {
+                    match &tag_pair {
+                        b"ad" => b.present_mask &= !CONS_BIT_AD,
+                        b"bd" => b.present_mask &= !CONS_BIT_BD,
+                        b"ae" => b.present_mask &= !CONS_BIT_AE,
+                        b"be" => b.present_mask &= !CONS_BIT_BE,
+                        b"cd" => b.present_mask &= !CONS_BIT_CD,
+                        b"ce" => b.present_mask &= !CONS_BIT_CE,
+                        b"ac" => b.present_mask &= !CONS_BIT_AC,
+                        b"bc" => b.present_mask &= !CONS_BIT_BC,
+                        _ => {}
+                    }
+                }
+            }
+            b'B' => {
+                let (Some(&subtype), Some(&l0), Some(&l1), Some(&l2), Some(&l3), Some(after_b)) = (
+                    src.first(),
+                    src.get(1),
+                    src.get(2),
+                    src.get(3),
+                    src.get(4),
+                    src.get(5..),
+                ) else {
+                    break;
+                };
+                src = after_b;
+                let elem_size = match subtype {
+                    b'c' | b'C' => 1usize,
+                    b's' | b'S' => 2usize,
+                    b'i' | b'I' | b'f' => 4usize,
+                    _ => break,
+                };
+                let elem_cnt = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+                let Some(byte_len) = elem_cnt.checked_mul(elem_size) else {
+                    break;
+                };
+                let (Some(payload), Some(rest)) = (src.get(..byte_len), src.get(byte_len..)) else {
+                    break;
+                };
+                src = rest;
+
+                let target_opt: Option<(&mut Vec<u32>, u8)> = match &tag_pair {
+                    b"ad" => Some((&mut b.ad, CONS_BIT_AD)),
+                    b"bd" => Some((&mut b.bd, CONS_BIT_BD)),
+                    b"ae" => Some((&mut b.ae, CONS_BIT_AE)),
+                    b"be" => Some((&mut b.be, CONS_BIT_BE)),
+                    b"cd" => Some((&mut b.cd, CONS_BIT_CD)),
+                    b"ce" => Some((&mut b.ce, CONS_BIT_CE)),
+                    b"ac" => {
+                        b.present_mask &= !CONS_BIT_AC;
+                        None
+                    }
+                    b"bc" => {
+                        b.present_mask &= !CONS_BIT_BC;
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some((vec_dst, bit)) = target_opt {
+                    vec_dst.clear();
+                    let cap_cnt = elem_cnt.min(seq_len);
+                    match subtype {
+                        b'c' => {
+                            vec_dst.reserve(cap_cnt);
+                            for &byte in payload.iter().take(cap_cnt) {
+                                vec_dst.push(u32::try_from(byte as i8).unwrap_or(0));
+                            }
+                            b.present_mask |= bit;
+                        }
+                        b'C' => {
+                            vec_dst.reserve(cap_cnt);
+                            for &byte in payload.iter().take(cap_cnt) {
+                                vec_dst.push(u32::from(byte));
+                            }
+                            b.present_mask |= bit;
+                        }
+                        b's' => {
+                            vec_dst.reserve(cap_cnt);
+                            for chunk in payload.chunks_exact(2).take(cap_cnt) {
+                                if let [c0, c1] = *chunk {
+                                    let v = i16::from_le_bytes([c0, c1]);
+                                    vec_dst.push(u32::try_from(v).unwrap_or(0));
+                                }
+                            }
+                            b.present_mask |= bit;
+                        }
+                        b'S' => {
+                            vec_dst.reserve(cap_cnt);
+                            for chunk in payload.chunks_exact(2).take(cap_cnt) {
+                                if let [c0, c1] = *chunk {
+                                    let v = u16::from_le_bytes([c0, c1]);
+                                    vec_dst.push(u32::from(v));
+                                }
+                            }
+                            b.present_mask |= bit;
+                        }
+                        b'i' => {
+                            vec_dst.reserve(cap_cnt);
+                            for chunk in payload.chunks_exact(4).take(cap_cnt) {
+                                if let [c0, c1, c2, c3] = *chunk {
+                                    let v = i32::from_le_bytes([c0, c1, c2, c3]);
+                                    vec_dst.push(u32::try_from(v).unwrap_or(0));
+                                }
+                            }
+                            b.present_mask |= bit;
+                        }
+                        b'I' => {
+                            vec_dst.reserve(cap_cnt);
+                            for chunk in payload.chunks_exact(4).take(cap_cnt) {
+                                if let [c0, c1, c2, c3] = *chunk {
+                                    let v = u32::from_le_bytes([c0, c1, c2, c3]);
+                                    vec_dst.push(v);
+                                }
+                            }
+                            b.present_mask |= bit;
+                        }
+                        _ => {
+                            b.present_mask &= !bit;
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SamRecord {
     pub name: Vec<u8>,
@@ -27,6 +833,7 @@ pub struct SamRecord {
     pub consensus_depth: Option<std::num::NonZeroU32>,
     pub duplex_both_strands: bool,
     pub consensus_mol_id: Option<u64>,
+    pub consensus_bases: ConsensusBaseScratch,
     pub hp: Option<u8>,
     pub ps: Option<u32>,
     pub mm: Option<Vec<u8>>,
@@ -284,6 +1091,7 @@ impl SamRecord {
         self.consensus_depth = None;
         self.duplex_both_strands = false;
         self.consensus_mol_id = None;
+        self.consensus_bases.clear();
         self.hp = None;
         self.ps = None;
         self.mm = None;
@@ -335,6 +1143,7 @@ impl SamRecord {
             consensus_depth,
             duplex_both_strands,
             consensus_mol_id,
+            consensus_bases,
             hp,
             ps,
             mm,
@@ -363,6 +1172,7 @@ impl SamRecord {
         self.consensus_depth = *consensus_depth;
         self.duplex_both_strands = *duplex_both_strands;
         self.consensus_mol_id = *consensus_mol_id;
+        self.consensus_bases.clone_from_scratch(consensus_bases);
         self.hp = *hp;
         self.ps = *ps;
         clone_opt_bytes(&mut self.mm, mm);
@@ -533,6 +1343,7 @@ impl SamRecord {
             None,
             &mut mm_stash,
             &mut ml_stash,
+            detect_unreversed_zipper_from_header(header),
         );
 
         Ok(())
@@ -616,7 +1427,16 @@ impl SamRecord {
 
         self.template_length = record.template_length();
 
-        self.fill_aux_from_iter(record.data().iter());
+        self.fill_aux_from_iter_full(
+            record.data().iter(),
+            &mut String::new(),
+            &mut String::new(),
+            false,
+            Some(record.data().as_bytes()),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            detect_unreversed_zipper_from_header(header),
+        );
 
         Ok(())
     }
@@ -642,6 +1462,7 @@ impl SamRecord {
         decode_methylation: bool,
         mm_buf: &mut Vec<u8>,
         ml_buf: &mut Vec<u8>,
+        header_unreversed_zipper: bool,
     ) {
         if let Some(buf) = self.mm.take() {
             stash_capped_bytes(mm_buf, buf);
@@ -692,38 +1513,15 @@ impl SamRecord {
 
         self.template_length = record.template_length();
 
-        let raw_bam_aux = decode_methylation.then(|| record.data().as_bytes());
         self.fill_aux_from_iter_full(
             record.data().iter(),
             sa_buf,
             mc_buf,
             decode_methylation,
-            raw_bam_aux,
+            Some(record.data().as_bytes()),
             mm_buf,
             ml_buf,
-        );
-    }
-
-    fn fill_aux_from_iter<'a, I>(&mut self, iter: I)
-    where
-        I: Iterator<
-            Item = Result<
-                (
-                    noodles::sam::alignment::record::data::field::Tag,
-                    noodles::sam::alignment::record::data::field::Value<'a>,
-                ),
-                std::io::Error,
-            >,
-        >,
-    {
-        self.fill_aux_from_iter_full(
-            iter,
-            &mut String::new(),
-            &mut String::new(),
-            false,
-            None,
-            &mut Vec::new(),
-            &mut Vec::new(),
+            header_unreversed_zipper,
         );
     }
 
@@ -740,6 +1538,7 @@ impl SamRecord {
         raw_bam_aux: Option<&[u8]>,
         mm_stash: &mut Vec<u8>,
         ml_stash: &mut Vec<u8>,
+        header_unreversed_zipper: bool,
     ) where
         I: Iterator<
             Item = Result<
@@ -764,13 +1563,12 @@ impl SamRecord {
         const TAG_ML: Tag = Tag::new(b'M', b'L');
         const TAG_ML_LEGACY: Tag = Tag::new(b'M', b'l');
 
+        let seq_len = self.sequence.len();
         let mut seen_nm_lower = false;
-        let mut seen_nm_upper = false;
         let mut seen_sa = false;
         let mut seen_mc = false;
-        let mut seen_mq = false;
-        let mut seen_mm = false;
         let mut seen_ml = false;
+        let mut seen_consensus_base_tag = false;
         let mut nm_lower_val: Option<i32> = None;
         let mut nm_upper_val: Option<i32> = None;
         let mut consensus_aux = ConsensusAuxState::default();
@@ -781,101 +1579,109 @@ impl SamRecord {
                 break;
             };
             if tag == TAG_NM_LOWER {
-                if !seen_nm_lower {
-                    seen_nm_lower = true;
-                    nm_lower_val = val
-                        .as_int()
-                        .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
-                }
+                seen_nm_lower = true;
+                nm_lower_val = val
+                    .as_int()
+                    .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             } else if tag == TAG_NM_UPPER {
-                if !seen_nm_upper {
-                    seen_nm_upper = true;
-                    nm_upper_val = val
-                        .as_int()
-                        .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
-                }
+                nm_upper_val = val
+                    .as_int()
+                    .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             } else if tag == TAG_SA {
-                if !seen_sa {
-                    seen_sa = true;
-                    match val {
-                        Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
-                            let bytes: &[u8] = s.as_ref();
-                            let buf = self.sa.get_or_insert_with(|| std::mem::take(sa_stash));
-                            buf.clear();
-                            buf.push_str(&String::from_utf8_lossy(bytes));
-                        }
-                        _ => {
-                            if let Some(buf) = self.sa.take() {
-                                stash_capped_string(sa_stash, buf);
-                            }
+                seen_sa = true;
+                match val {
+                    Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
+                        let bytes: &[u8] = s.as_ref();
+                        let buf = self.sa.get_or_insert_with(|| std::mem::take(sa_stash));
+                        buf.clear();
+                        buf.push_str(&String::from_utf8_lossy(bytes));
+                    }
+                    _ => {
+                        if let Some(buf) = self.sa.take() {
+                            stash_capped_string(sa_stash, buf);
                         }
                     }
                 }
             } else if tag == TAG_MC {
-                if !seen_mc {
-                    seen_mc = true;
-                    let buf = self.mc.get_or_insert_with(|| std::mem::take(mc_stash));
-                    buf.clear();
-                    match val {
-                        Value::String(s) => {
-                            buf.push_str(&String::from_utf8_lossy(s.as_ref()));
-                        }
-                        _ => {
-                            use std::fmt::Write as _;
-                            let _ = write!(buf, "{val:?}");
-                        }
+                seen_mc = true;
+                let buf = self.mc.get_or_insert_with(|| std::mem::take(mc_stash));
+                buf.clear();
+                match val {
+                    Value::String(s) => {
+                        buf.push_str(&String::from_utf8_lossy(s.as_ref()));
+                    }
+                    _ => {
+                        use std::fmt::Write as _;
+                        let _ = write!(buf, "{val:?}");
                     }
                 }
             } else if tag == TAG_MQ {
-                if !seen_mq {
-                    seen_mq = true;
-                    self.mq = val.as_int().and_then(|x| u8::try_from(x).ok());
-                }
+                self.mq = val.as_int().and_then(|x| u8::try_from(x).ok());
             } else if decode_methylation && (tag == TAG_MM || tag == TAG_MM_LEGACY) {
-                if !seen_mm {
-                    seen_mm = true;
-                    if let Value::String(s) = val {
-                        if s.len() <= MAX_MM_ML_TAG_BYTES {
-                            let mut buf = std::mem::take(mm_stash);
-                            buf.clear();
-                            buf.extend_from_slice(s.as_ref());
-                            self.mm = Some(buf);
-                        }
+                if let Value::String(s) = val {
+                    if s.len() <= MAX_MM_ML_TAG_BYTES {
+                        let buf = self.mm.get_or_insert_with(|| std::mem::take(mm_stash));
+                        buf.clear();
+                        buf.extend_from_slice(s.as_ref());
+                    } else if let Some(buf) = self.mm.take() {
+                        stash_capped_bytes(mm_stash, buf);
                     }
+                } else if let Some(buf) = self.mm.take() {
+                    stash_capped_bytes(mm_stash, buf);
                 }
             } else if decode_methylation && (tag == TAG_ML || tag == TAG_ML_LEGACY) {
-                if !seen_ml {
-                    seen_ml = true;
-                    if raw_bam_aux.is_none() {
-                        if let Value::Array(Array::UInt8(v)) = val {
-                            let n = v.len();
-                            if n <= MAX_MM_ML_TAG_BYTES {
-                                let mut buf = std::mem::take(ml_stash);
-                                buf.clear();
-                                buf.reserve(n);
-                                let mut ok = true;
-                                for b_res in v.iter() {
-                                    match b_res {
-                                        Ok(b) => buf.push(b),
-                                        Err(_) => {
-                                            ok = false;
-                                            break;
-                                        }
+                seen_ml = true;
+                if raw_bam_aux.is_none() {
+                    if let Value::Array(Array::UInt8(v)) = val {
+                        let n = v.len();
+                        if n <= MAX_MM_ML_TAG_BYTES {
+                            let mut buf =
+                                self.ml.take().unwrap_or_else(|| std::mem::take(ml_stash));
+                            buf.clear();
+                            buf.reserve(n);
+                            let mut ok = true;
+                            for b_res in v.iter() {
+                                match b_res {
+                                    Ok(b) => buf.push(b),
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
                                     }
                                 }
-                                if ok && buf.len() == n {
-                                    self.ml = Some(buf);
-                                } else {
-                                    stash_capped_bytes(ml_stash, buf);
-                                }
                             }
+                            if ok && buf.len() == n {
+                                self.ml = Some(buf);
+                            } else {
+                                stash_capped_bytes(ml_stash, buf);
+                            }
+                        } else if let Some(buf) = self.ml.take() {
+                            stash_capped_bytes(ml_stash, buf);
                         }
+                    } else if let Some(buf) = self.ml.take() {
+                        stash_capped_bytes(ml_stash, buf);
                     }
                 }
-            } else if !hap_aux.observe(tag, &val) {
-                consensus_aux.observe(tag, &val);
+            } else if !hap_aux.observe(tag, &val) && !consensus_aux.observe(tag, &val) {
+                if raw_bam_aux.is_some() {
+                    if is_consensus_base_tag(tag) {
+                        seen_consensus_base_tag = true;
+                    }
+                } else {
+                    let _ = self.consensus_bases.observe_value(tag, &val, seq_len);
+                }
             }
         }
+
+        if seen_consensus_base_tag {
+            if let Some(raw_aux) = raw_bam_aux {
+                decode_bam_raw_consensus_bases(raw_aux, seq_len, &mut self.consensus_bases);
+            }
+        }
+        self.consensus_bases.finalize_orientation(
+            self.flags,
+            &self.sequence,
+            header_unreversed_zipper,
+        );
 
         if decode_methylation && seen_ml {
             if let Some(raw_aux) = raw_bam_aux {
@@ -952,73 +1758,97 @@ const MAX_SA_TAG_BYTES: usize = 65_536;
 /// Maximum byte/element length (`1 MiB`, `M-DOCUMENTED-MAGIC`) accepted for `MM:Z` and `ML:B:C` tags.
 const MAX_MM_ML_TAG_BYTES: usize = 1_048_576;
 
-/// Extracts the first `ML` (or legacy `Ml`) `B:C` byte slice directly from raw BAM auxiliary data
-/// in `O(number of aux tags)` (`memcpy`, zero `Box<dyn Iterator>` allocation).
-///
-/// Returns `Some(slice)` when the first `ML`/`Ml` tag is a valid `B:C` array within
-/// [`MAX_MM_ML_TAG_BYTES`], and `None` when absent, malformed, or preceded by a non-`B:C` `ML`/`Ml` tag.
+/// Extracts the last `ML` (or legacy `Ml`) `B:C` byte slice directly from raw BAM auxiliary data
+/// in `O(number of aux tags)` (`memcpy`, zero `Box<dyn Iterator>` allocation, `last-seen-wins`).
 #[inline]
 fn extract_bam_raw_ml_slice(mut src: &[u8]) -> Option<&[u8]> {
+    let mut last_ml: Option<&[u8]> = None;
     while !src.is_empty() {
-        let t0 = *src.first()?;
-        let t1 = *src.get(1)?;
-        let ty = *src.get(2)?;
-        src = src.get(3..)?;
+        let (Some(&t0), Some(&t1), Some(&ty), Some(after_hdr)) =
+            (src.first(), src.get(1), src.get(2), src.get(3..))
+        else {
+            break;
+        };
+        src = after_hdr;
         let is_ml_tag = t0 == b'M' && (t1 == b'L' || t1 == b'l');
         match ty {
             b'A' | b'c' | b'C' => {
-                src = src.get(1..)?;
+                let Some(rest) = src.get(1..) else {
+                    break;
+                };
+                src = rest;
                 if is_ml_tag {
-                    return None;
+                    last_ml = None;
                 }
             }
             b's' | b'S' => {
-                src = src.get(2..)?;
+                let Some(rest) = src.get(2..) else {
+                    break;
+                };
+                src = rest;
                 if is_ml_tag {
-                    return None;
+                    last_ml = None;
                 }
             }
             b'i' | b'I' | b'f' => {
-                src = src.get(4..)?;
+                let Some(rest) = src.get(4..) else {
+                    break;
+                };
+                src = rest;
                 if is_ml_tag {
-                    return None;
+                    last_ml = None;
                 }
             }
             b'Z' | b'H' => {
-                let nul_pos = src.iter().position(|&b| b == 0)?;
-                src = src.get(nul_pos + 1..)?;
+                let Some(nul_pos) = src.iter().position(|&b| b == 0) else {
+                    break;
+                };
+                let Some(rest) = src.get(nul_pos + 1..) else {
+                    break;
+                };
+                src = rest;
                 if is_ml_tag {
-                    return None;
+                    last_ml = None;
                 }
             }
             b'B' => {
-                let subtype = *src.first()?;
-                let len_bytes: [u8; 4] = [*src.get(1)?, *src.get(2)?, *src.get(3)?, *src.get(4)?];
-                src = src.get(5..)?;
+                let (Some(&subtype), Some(&l0), Some(&l1), Some(&l2), Some(&l3), Some(after_b)) = (
+                    src.first(),
+                    src.get(1),
+                    src.get(2),
+                    src.get(3),
+                    src.get(4),
+                    src.get(5..),
+                ) else {
+                    break;
+                };
+                src = after_b;
                 let elem_size = match subtype {
                     b'c' | b'C' => 1usize,
                     b's' | b'S' => 2usize,
                     b'i' | b'I' | b'f' => 4usize,
-                    _ => return None,
+                    _ => break,
                 };
-                let elem_cnt = u32::from_le_bytes(len_bytes) as usize;
-                let byte_len = elem_cnt.checked_mul(elem_size)?;
-                let payload = src.get(..byte_len)?;
-                src = src.get(byte_len..)?;
+                let elem_cnt = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+                let Some(byte_len) = elem_cnt.checked_mul(elem_size) else {
+                    break;
+                };
+                let (Some(payload), Some(rest)) = (src.get(..byte_len), src.get(byte_len..)) else {
+                    break;
+                };
+                src = rest;
                 if is_ml_tag {
-                    return (subtype == b'C').then_some(payload);
+                    last_ml = (subtype == b'C').then_some(payload);
                 }
             }
-            _ => return None,
+            _ => break,
         }
     }
-    None
+    last_ml
 }
 
 #[derive(Default)]
 struct HaplotypeAuxState {
-    seen_hp: bool,
-    seen_ps: bool,
     hp: Option<u8>,
     ps: Option<u32>,
 }
@@ -1036,23 +1866,17 @@ impl HaplotypeAuxState {
         const TAG_PS: Tag = Tag::new(b'P', b'S');
 
         if tag == TAG_HP {
-            if !self.seen_hp {
-                self.seen_hp = true;
-                self.hp = val.as_int().and_then(|v| match v {
-                    1 => Some(1u8),
-                    2 => Some(2u8),
-                    _ => None,
-                });
-            }
+            self.hp = val.as_int().and_then(|v| match v {
+                1 => Some(1u8),
+                2 => Some(2u8),
+                _ => None,
+            });
             true
         } else if tag == TAG_PS {
-            if !self.seen_ps {
-                self.seen_ps = true;
-                self.ps = val
-                    .as_int()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&x| x > 0);
-            }
+            self.ps = val
+                .as_int()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&x| x > 0);
             true
         } else {
             false
@@ -1081,8 +1905,17 @@ const MI_HASH_DOMAIN_STR_LONG: u32 = 0x4d49_5a01;
 /// Domain-separation prefix (`"MIi\x00"`, `M-DOCUMENTED-MAGIC`) for integer `MI:i:` hashing.
 const MI_HASH_DOMAIN_INT: u32 = 0x4d49_6900;
 
+/// Domain-separation prefix (`"UGZ\x00"`, `M-DOCUMENTED-MAGIC`) for string `UG:Z:`/`UG:A:` hashing (`UMI-tools`).
+const UG_HASH_DOMAIN_STR_FULL: u32 = 0x5547_5a00;
+
+/// Domain-separation prefix (`"UGZ\x01"`, `M-DOCUMENTED-MAGIC`) for `> 256 B` head+tail `UG:Z:` hashing.
+const UG_HASH_DOMAIN_STR_LONG: u32 = 0x5547_5a01;
+
+/// Domain-separation prefix (`"UGi\x00"`, `M-DOCUMENTED-MAGIC`) for integer `UG:i:` hashing (`UMI-tools`).
+const UG_HASH_DOMAIN_INT: u32 = 0x5547_6900;
+
 #[inline]
-fn hash_mi_bytes(s: &[u8]) -> Option<u64> {
+fn hash_mol_bytes_with_domains(s: &[u8], dom_full: u32, dom_long: u32) -> Option<u64> {
     use std::hash::{Hash as _, Hasher as _};
 
     if s.is_empty() {
@@ -1097,134 +1930,137 @@ fn hash_mi_bytes(s: &[u8]) -> Option<u64> {
             .then(|| s.get(s.len().saturating_sub(MI_TAG_HEAD_TAIL_SLICE_BYTES)..))
             .flatten(),
     ) {
-        (MI_HASH_DOMAIN_STR_LONG, s.len(), head, tail).hash(&mut hasher);
+        (dom_long, s.len(), head, tail).hash(&mut hasher);
     } else {
-        (MI_HASH_DOMAIN_STR_FULL, s.len(), s).hash(&mut hasher);
+        (dom_full, s.len(), s).hash(&mut hasher);
     }
     Some(hasher.finish())
+}
+
+#[inline]
+fn decode_mol_id_with_domains(
+    val: &noodles::sam::alignment::record::data::field::Value<'_>,
+    dom_str_full: u32,
+    dom_str_long: u32,
+    dom_int: u32,
+) -> Option<u64> {
+    use noodles::sam::alignment::record::data::field::Value;
+    use std::hash::{Hash as _, Hasher as _};
+
+    match val {
+        Value::String(s) => hash_mol_bytes_with_domains(s.as_ref(), dom_str_full, dom_str_long),
+        Value::Character(c) => {
+            hash_mol_bytes_with_domains(std::slice::from_ref(c), dom_str_full, dom_str_long)
+        }
+        _ => {
+            let v_u64 = val.as_int().and_then(|v| u64::try_from(v).ok())?;
+            let mut hasher = rustc_hash::FxHasher::default();
+            (dom_int, v_u64).hash(&mut hasher);
+            Some(hasher.finish())
+        }
+    }
 }
 
 #[inline]
 fn decode_consensus_mol_id(
     val: &noodles::sam::alignment::record::data::field::Value<'_>,
 ) -> Option<u64> {
-    use noodles::sam::alignment::record::data::field::Value;
-    use std::hash::{Hash as _, Hasher as _};
+    decode_mol_id_with_domains(
+        val,
+        MI_HASH_DOMAIN_STR_FULL,
+        MI_HASH_DOMAIN_STR_LONG,
+        MI_HASH_DOMAIN_INT,
+    )
+}
 
-    match val {
-        Value::String(s) => hash_mi_bytes(s.as_ref()),
-        Value::Character(c) => hash_mi_bytes(std::slice::from_ref(c)),
-        _ => {
-            let v_u64 = val.as_int().and_then(|v| u64::try_from(v).ok())?;
-            let mut hasher = rustc_hash::FxHasher::default();
-            (MI_HASH_DOMAIN_INT, v_u64).hash(&mut hasher);
-            Some(hasher.finish())
-        }
-    }
+#[inline]
+fn decode_ug_mol_id(val: &noodles::sam::alignment::record::data::field::Value<'_>) -> Option<u64> {
+    decode_mol_id_with_domains(
+        val,
+        UG_HASH_DOMAIN_STR_FULL,
+        UG_HASH_DOMAIN_STR_LONG,
+        UG_HASH_DOMAIN_INT,
+    )
 }
 
 #[derive(Default)]
 struct ConsensusAuxState {
-    seen_cd: bool,
-    seen_ad: bool,
-    seen_bd: bool,
-    seen_mi: bool,
     consensus_depth: Option<std::num::NonZeroU32>,
     ad_val: Option<u32>,
     bd_val: Option<u32>,
-    consensus_mol_id: Option<u64>,
+    xv_val: Option<u32>,
+    xw_val: Option<u32>,
+    mi_val: Option<u64>,
+    ug_val: Option<u64>,
 }
 
 impl ConsensusAuxState {
+    /// Unified `last-seen-wins` read-level UMI/consensus auxiliary observer across BAM and CRAM,
+    /// supporting `fgumi`/`fgbio`/`LocatIt` (`cD`/`aD`/`bD`/`MI`), Illumina `DRAGEN` (`XV`/`XW`),
+    /// and `UMI-tools` (`UG`).
     #[inline]
     fn observe(
         &mut self,
         tag: noodles::sam::alignment::record::data::field::Tag,
         val: &noodles::sam::alignment::record::data::field::Value<'_>,
-    ) {
+    ) -> bool {
         use noodles::sam::alignment::record::data::field::Tag;
 
         const TAG_CD: Tag = Tag::new(b'c', b'D');
         const TAG_AD: Tag = Tag::new(b'a', b'D');
         const TAG_BD: Tag = Tag::new(b'b', b'D');
         const TAG_MI: Tag = Tag::new(b'M', b'I');
+        const TAG_XV: Tag = Tag::new(b'X', b'V');
+        const TAG_XW: Tag = Tag::new(b'X', b'W');
+        const TAG_UG: Tag = Tag::new(b'U', b'G');
 
         if tag == TAG_CD {
-            if !self.seen_cd {
-                self.seen_cd = true;
-                self.consensus_depth = val
-                    .as_int()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .and_then(std::num::NonZeroU32::new);
-            }
-        } else if tag == TAG_AD {
-            if !self.seen_ad {
-                self.seen_ad = true;
-                self.ad_val = val
-                    .as_int()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&x| x >= 1);
-            }
-        } else if tag == TAG_BD {
-            if !self.seen_bd {
-                self.seen_bd = true;
-                self.bd_val = val
-                    .as_int()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&x| x >= 1);
-            }
-        } else if tag == TAG_MI && !self.seen_mi {
-            self.seen_mi = true;
-            self.consensus_mol_id = decode_consensus_mol_id(val);
-        }
-    }
-
-    /// Last-seen-wins tag observer for CRAM container decoding, matching
-    /// `noodles::sam::alignment::RecordBuf::try_from_alignment_record` when duplicate
-    /// auxiliary tags appear in a single CRAM record.
-    #[inline]
-    fn observe_overwrite(
-        &mut self,
-        tag: noodles::sam::alignment::record::data::field::Tag,
-        val: &noodles::sam::alignment::record::data::field::Value<'_>,
-    ) {
-        use noodles::sam::alignment::record::data::field::Tag;
-
-        const TAG_CD: Tag = Tag::new(b'c', b'D');
-        const TAG_AD: Tag = Tag::new(b'a', b'D');
-        const TAG_BD: Tag = Tag::new(b'b', b'D');
-        const TAG_MI: Tag = Tag::new(b'M', b'I');
-
-        if tag == TAG_CD {
-            self.seen_cd = true;
             self.consensus_depth = val
                 .as_int()
                 .and_then(|v| u32::try_from(v).ok())
                 .and_then(std::num::NonZeroU32::new);
+            true
         } else if tag == TAG_AD {
-            self.seen_ad = true;
             self.ad_val = val
                 .as_int()
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&x| x >= 1);
+            true
         } else if tag == TAG_BD {
-            self.seen_bd = true;
             self.bd_val = val
                 .as_int()
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&x| x >= 1);
+            true
+        } else if tag == TAG_XV {
+            self.xv_val = val.as_int().and_then(|v| u32::try_from(v).ok());
+            true
+        } else if tag == TAG_XW {
+            self.xw_val = val.as_int().and_then(|v| u32::try_from(v).ok());
+            true
         } else if tag == TAG_MI {
-            self.seen_mi = true;
-            self.consensus_mol_id = decode_consensus_mol_id(val);
+            self.mi_val = decode_consensus_mol_id(val);
+            true
+        } else if tag == TAG_UG {
+            self.ug_val = decode_ug_mol_id(val);
+            true
+        } else {
+            false
         }
     }
 
     #[inline]
     fn finish(self) -> (Option<std::num::NonZeroU32>, bool, Option<u64>) {
+        let dragen_depth = match (self.xv_val, self.xw_val) {
+            (None, None) => None,
+            (xv, xw) => std::num::NonZeroU32::new(xv.unwrap_or(0).saturating_add(xw.unwrap_or(0))),
+        };
+        let duplex_both_strands = (self.ad_val.is_some() && self.bd_val.is_some())
+            || (self.xv_val.is_some_and(|x| x >= 1) && self.xw_val.is_some_and(|x| x >= 1));
         (
-            self.consensus_depth,
-            self.ad_val.is_some() && self.bd_val.is_some(),
-            self.consensus_mol_id,
+            self.consensus_depth.or(dragen_depth),
+            duplex_both_strands,
+            self.mi_val.or(self.ug_val),
         )
     }
 }
@@ -2520,6 +3356,7 @@ struct SharedBamMeta {
     path: PathBuf,
     header: noodles::sam::Header,
     contig_names: Vec<Box<str>>,
+    unreversed_fgumi_zipper: bool,
     index: noodles::bam::Index,
 }
 
@@ -3163,11 +4000,13 @@ fn acquire_bam_meta_and_reader(
                     .iter()
                     .map(|(name, _)| Box::<str>::from(String::from_utf8_lossy(name).as_ref()))
                     .collect();
+                let unreversed_fgumi_zipper = detect_unreversed_zipper_from_header(&header);
                 let meta = std::sync::Arc::new(SharedBamMeta {
                     id,
                     path: path.to_path_buf(),
                     header,
                     contig_names,
+                    unreversed_fgumi_zipper,
                     index,
                 });
                 #[cfg(test)]
@@ -3440,6 +4279,7 @@ impl BamFeedInner {
                                     self.decode_methylation,
                                     &mut self.mm_buf,
                                     &mut self.ml_buf,
+                                    self.meta.unreversed_fgumi_zipper,
                                 );
                                 return Ok(true);
                             }
@@ -4408,6 +5248,7 @@ pub struct SharedCramMeta {
     file_len: Option<u64>,
     header: noodles::sam::Header,
     contig_names: Vec<std::sync::Arc<str>>,
+    unreversed_fgumi_zipper: bool,
     indexed_crai: IndexedCrai,
     spans_by_offset: HashMap<u64, Vec<(usize, usize, usize)>>,
     fasta_repo: std::sync::Arc<SharedFastaRepo>,
@@ -4766,12 +5607,14 @@ fn acquire_cram_meta(
         .iter()
         .map(|(name, _)| std::sync::Arc::<str>::from(String::from_utf8_lossy(name).as_ref()))
         .collect();
+    let unreversed_fgumi_zipper = detect_unreversed_zipper_from_header(&header);
     let id = next_bam_meta_id();
     let meta = std::sync::Arc::new(SharedCramMeta {
         id,
         file_len,
         header,
         contig_names,
+        unreversed_fgumi_zipper,
         indexed_crai,
         spans_by_offset,
         fasta_repo,
@@ -5375,6 +6218,7 @@ fn approx_cram_container_bytes(records: &CachedCramBlock) -> usize {
             .saturating_add(sam.mc.as_ref().map_or(0, String::capacity))
             .saturating_add(sam.mm.as_ref().map_or(0, Vec::capacity))
             .saturating_add(sam.ml.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(sam.consensus_bases.heap_bytes())
             .saturating_add(rec.reference_name.as_deref().map_or(0, str::len))
             .saturating_add(rec.mate_reference_name.as_deref().map_or(0, str::len));
         total = total.saturating_add(rec_heap);
@@ -5686,7 +6530,9 @@ fn cram_record_to_cached(
     let mut mq: Option<u8> = None;
     let mut mm: Option<Vec<u8>> = None;
     let mut ml: Option<Vec<u8>> = None;
+    let seq_len = sequence.len();
     let mut consensus_aux = ConsensusAuxState::default();
+    let mut consensus_bases = ConsensusBaseScratch::default();
     let mut hap_aux = HaplotypeAuxState::default();
 
     let raw_data = record.data();
@@ -5707,15 +6553,13 @@ fn cram_record_to_cached(
                     .as_int()
                     .map(|x| x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
             } else if tag == TAG_SA {
-                if !seen_sa {
-                    seen_sa = true;
-                    match val {
-                        Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
-                            sa = Some(String::from_utf8_lossy(s.as_ref()).into_owned());
-                        }
-                        _ => {
-                            sa = None;
-                        }
+                let _ = &mut seen_sa;
+                match val {
+                    Value::String(s) if s.len() <= MAX_SA_TAG_BYTES => {
+                        sa = Some(String::from_utf8_lossy(s.as_ref()).into_owned());
+                    }
+                    _ => {
+                        sa = None;
                     }
                 }
             } else if tag == TAG_MC {
@@ -5733,34 +6577,39 @@ fn cram_record_to_cached(
             } else if tag == TAG_MQ {
                 mq = val.as_int().and_then(|x| u8::try_from(x).ok());
             } else if decode_methylation && (tag == TAG_MM || tag == TAG_MM_LEGACY) {
-                if !seen_mm {
-                    seen_mm = true;
-                    if let Value::String(s) = val {
-                        if s.len() <= MAX_MM_ML_TAG_BYTES {
-                            let bytes: &[u8] = s.as_ref();
-                            mm = Some(bytes.to_vec());
-                        }
+                let _ = &mut seen_mm;
+                if let Value::String(s) = val {
+                    if s.len() <= MAX_MM_ML_TAG_BYTES {
+                        let bytes: &[u8] = s.as_ref();
+                        mm = Some(bytes.to_vec());
+                    } else {
+                        mm = None;
                     }
+                } else {
+                    mm = None;
                 }
             } else if decode_methylation && (tag == TAG_ML || tag == TAG_ML_LEGACY) {
-                if !seen_ml {
-                    seen_ml = true;
-                    if let Value::Array(Array::UInt8(v)) = val {
-                        let n = v.len();
-                        if n <= MAX_MM_ML_TAG_BYTES {
-                            let mut buf = Vec::with_capacity(n);
-                            for b_res in v.iter() {
-                                buf.push(b_res?);
-                            }
-                            ml = Some(buf);
+                let _ = &mut seen_ml;
+                if let Value::Array(Array::UInt8(v)) = val {
+                    let n = v.len();
+                    if n <= MAX_MM_ML_TAG_BYTES {
+                        let mut buf = Vec::with_capacity(n);
+                        for b_res in v.iter() {
+                            buf.push(b_res?);
                         }
+                        ml = Some(buf);
+                    } else {
+                        ml = None;
                     }
+                } else {
+                    ml = None;
                 }
-            } else if !hap_aux.observe(tag, &val) {
-                consensus_aux.observe_overwrite(tag, &val);
+            } else if !hap_aux.observe(tag, &val) && !consensus_aux.observe(tag, &val) {
+                let _ = consensus_bases.observe_value(tag, &val, seq_len);
             }
         }
     }
+    consensus_bases.finalize_orientation(flags, &sequence, meta.unreversed_fgumi_zipper);
 
     let nm = if seen_nm_lower {
         nm_lower_val
@@ -5792,6 +6641,7 @@ fn cram_record_to_cached(
         consensus_depth,
         duplex_both_strands,
         consensus_mol_id,
+        consensus_bases,
         hp,
         ps,
         mm,
@@ -5807,51 +6657,29 @@ fn cram_record_to_cached(
             header,
             decode_methylation,
         )?;
-        expected_sam.sa = match record.data().get(&TAG_SA).transpose()? {
-            Some(Value::String(s)) if s.len() <= MAX_SA_TAG_BYTES => {
-                Some(String::from_utf8_lossy(s.as_ref()).into_owned())
-            }
-            _ => None,
-        };
-        const TAG_HP: Tag = Tag::new(b'H', b'P');
-        const TAG_PS: Tag = Tag::new(b'P', b'S');
-        expected_sam.hp = match record.data().get(&TAG_HP).transpose()? {
-            Some(v) => v
-                .as_int()
-                .and_then(|x| (x == 1 || x == 2).then_some(x as u8)),
-            None => None,
-        };
-        expected_sam.ps = match record.data().get(&TAG_PS).transpose()? {
-            Some(v) => v
-                .as_int()
-                .and_then(|x| (x > 0).then(|| u32::try_from(x).ok()).flatten()),
-            None => None,
-        };
         if decode_methylation {
             let mut exp_mm = None;
             let mut exp_ml = None;
-            let mut seen_exp_mm = false;
-            let mut seen_exp_ml = false;
             for item in record.data().iter() {
                 let (t, v) = item?;
-                if !seen_exp_mm && (t == TAG_MM || t == TAG_MM_LEGACY) {
-                    seen_exp_mm = true;
-                    if let Value::String(s) = v {
-                        if s.len() <= MAX_MM_ML_TAG_BYTES {
-                            exp_mm = Some(AsRef::<[u8]>::as_ref(s).to_vec());
+                if t == TAG_MM || t == TAG_MM_LEGACY {
+                    exp_mm = match v {
+                        Value::String(s) if s.len() <= MAX_MM_ML_TAG_BYTES => {
+                            Some(AsRef::<[u8]>::as_ref(s).to_vec())
                         }
-                    }
-                } else if !seen_exp_ml && (t == TAG_ML || t == TAG_ML_LEGACY) {
-                    seen_exp_ml = true;
-                    if let Value::Array(Array::UInt8(arr)) = v {
-                        if arr.len() <= MAX_MM_ML_TAG_BYTES {
+                        _ => None,
+                    };
+                } else if t == TAG_ML || t == TAG_ML_LEGACY {
+                    exp_ml = match v {
+                        Value::Array(Array::UInt8(arr)) if arr.len() <= MAX_MM_ML_TAG_BYTES => {
                             let mut b = Vec::with_capacity(arr.len());
                             for elem in arr.iter() {
                                 b.push(elem?);
                             }
-                            exp_ml = Some(b);
+                            Some(b)
                         }
-                    }
+                        _ => None,
+                    };
                 }
             }
             expected_sam.mm = exp_mm;
@@ -8292,6 +9120,7 @@ mod tests {
                     consensus_depth: None,
                     duplex_both_strands: false,
                     consensus_mol_id: None,
+                    consensus_bases: ConsensusBaseScratch::default(),
                     hp: None,
                     ps: None,
                     mm: None,
@@ -8415,6 +9244,17 @@ mod tests {
                 consensus_depth: std::num::NonZeroU32::new(99),
                 duplex_both_strands: true,
                 consensus_mol_id: Some(0xdead_beef_cafe_babe),
+                consensus_bases: {
+                    let mut stale = ConsensusBaseScratch::default();
+                    let b = stale.ensure_mut();
+                    b.present_mask = 0xff;
+                    b.reverse_indexed = true;
+                    b.ad = vec![99; 8];
+                    b.bd = vec![99; 8];
+                    b.ac = b"ACGTACGT".to_vec();
+                    b.bc = b"ACGTACGT".to_vec();
+                    stale
+                },
                 hp: Some(9),
                 ps: Some(999_999),
                 mm: Some(b"STALE".to_vec()),
@@ -9083,6 +9923,7 @@ mod tests {
             consensus_depth: None,
             duplex_both_strands: false,
             consensus_mol_id: None,
+            consensus_bases: ConsensusBaseScratch::default(),
             hp: None,
             ps: None,
             mm: None,
@@ -9115,6 +9956,7 @@ mod tests {
             consensus_depth: None,
             duplex_both_strands: false,
             consensus_mol_id: None,
+            consensus_bases: ConsensusBaseScratch::default(),
             hp: None,
             ps: None,
             mm: None,
@@ -9228,94 +10070,17 @@ mod tests {
 
             self.template_length = record.template_length().unwrap_or(0);
 
-            self.nm =
-                match record
-                    .data()
-                    .get(&noodles::sam::alignment::record::data::field::Tag::new(
-                        b'n', b'M',
-                    )) {
-                    Some(Ok(val)) => val.as_int().map(|x| x as i32),
-                    _ => record
-                        .data()
-                        .get(&noodles::sam::alignment::record::data::field::Tag::EDIT_DISTANCE)
-                        .and_then(|r| r.ok())
-                        .and_then(|val| val.as_int().map(|x| x as i32)),
-                };
-
-            match record
-                .data()
-                .get(&noodles::sam::alignment::record::data::field::Tag::new(
-                    b'S', b'A',
-                ))
-                .and_then(|r| r.ok())
-            {
-                Some(noodles::sam::alignment::record::data::field::Value::String(s))
-                    if s.len() <= MAX_SA_TAG_BYTES =>
-                {
-                    let bytes: &[u8] = s.as_ref();
-                    let buf = self.sa.get_or_insert_with(String::new);
-                    buf.clear();
-                    buf.push_str(&String::from_utf8_lossy(bytes));
-                }
-                _ => self.sa = None,
-            }
-
-            match record
-                .data()
-                .get(&noodles::sam::alignment::record::data::field::Tag::new(
-                    b'M', b'C',
-                ))
-                .and_then(|r| r.ok())
-            {
-                Some(val) => {
-                    let buf = self.mc.get_or_insert_with(String::new);
-                    buf.clear();
-                    match val {
-                        noodles::sam::alignment::record::data::field::Value::String(s) => {
-                            buf.push_str(&String::from_utf8_lossy(s.as_ref()));
-                        }
-                        _ => {
-                            use std::fmt::Write as _;
-                            let _ = write!(buf, "{val:?}");
-                        }
-                    }
-                }
-                None => self.mc = None,
-            }
-
-            self.mq = record
-                .data()
-                .get(&noodles::sam::alignment::record::data::field::Tag::new(
-                    b'M', b'Q',
-                ))
-                .and_then(|r| r.ok())
-                .and_then(|val| val.as_int().map(|x| x as u8));
-
-            self.hp = record
-                .data()
-                .get(&noodles::sam::alignment::record::data::field::Tag::new(
-                    b'H', b'P',
-                ))
-                .and_then(|r| r.ok())
-                .and_then(|val| {
-                    val.as_int().and_then(|v| match v {
-                        1 => Some(1u8),
-                        2 => Some(2u8),
-                        _ => None,
-                    })
-                });
-
-            self.ps = record
-                .data()
-                .get(&noodles::sam::alignment::record::data::field::Tag::new(
-                    b'P', b'S',
-                ))
-                .and_then(|r| r.ok())
-                .and_then(|val| val.as_int().and_then(|v| u32::try_from(v).ok()))
-                .filter(|&x| x > 0);
-
-            self.mm = None;
-            self.ml = None;
+            let data = record.data();
+            self.fill_aux_from_iter_full(
+                data.iter(),
+                &mut String::new(),
+                &mut String::new(),
+                false,
+                None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                detect_unreversed_zipper_from_header(header),
+            );
 
             Ok(())
         }
@@ -9909,12 +10674,12 @@ mod tests {
             // #1: nM non-int + NM -> nm must be None
             rec.fill_from_bam_record(&corpus[1], &header).unwrap();
             assert_eq!(rec.nm, None);
-            // #4: duplicate nM / SA -> first wins
+            // #4: duplicate nM / SA / MC / MQ -> last-seen-wins (matching htslib / CRAM)
             rec.fill_from_bam_record(&corpus[4], &header).unwrap();
-            assert_eq!(rec.nm, Some(3));
-            assert_eq!(rec.sa.as_deref(), Some("first"));
-            assert_eq!(rec.mc.as_deref(), Some("mc1"));
-            assert_eq!(rec.mq, Some(0x10));
+            assert_eq!(rec.nm, Some(9));
+            assert_eq!(rec.sa.as_deref(), Some("second"));
+            assert_eq!(rec.mc.as_deref(), Some("mc2"));
+            assert_eq!(rec.mq, Some(0x20));
             // #5: non-String `SA:C:42` -> None; `MC:A:x` -> "{val:?}"
             rec.fill_from_bam_record(&corpus[5], &header).unwrap();
             assert_eq!(rec.sa, None);
@@ -12143,6 +12908,7 @@ mod tests {
                 false,
                 &mut mm_buf,
                 &mut ml_buf,
+                false,
             );
             let mut sat_bam_out = SamRecord::new();
             sat_bam_out
@@ -12177,6 +12943,7 @@ mod tests {
                 false,
                 &mut mm_buf,
                 &mut ml_buf,
+                false,
             );
             assert_eq!(sat_feed_out.sequence, b"ACGTACG");
             assert!(sat_feed_out.quality_scores.is_empty());
@@ -15944,16 +16711,19 @@ mod tests {
             assert_eq!(collected, bam_recs);
         }
 
-        // First-seen tag wins when duplicate cD/aD/bD/MI tags appear on a raw SAM record,
-        // and integer MI:i:54791 uses domain-separated 0x4d49_6900_u32 digest.
+        // Last-seen tag wins when duplicate cD/aD/bD/MI tags appear on a raw SAM record
+        // (unified across BAM and CRAM), and integer MI:i:54791 uses domain-separated 0x4d49_6900_u32 digest.
         let dup_tags_line =
             format!("{SRR6109255_PF1_54791_SAM_LINE}\tcD:i:999\taD:i:0\tbD:i:0\tMI:Z:99999");
         let int_mi_line = SRR6109255_PF1_54791_SAM_LINE.replace("MI:Z:54791", "MI:i:54791");
         let (_, _, extra_sam) =
             parse_sam_records_with_sq(&[("chr17", contig_len)], &[&dup_tags_line, &int_mi_line]);
-        assert_eq!(extra_sam[0].consensus_depth, std::num::NonZeroU32::new(46));
-        assert!(extra_sam[0].duplex_both_strands);
-        assert_eq!(extra_sam[0].consensus_mol_id, Some(expected_mi_54791));
+        assert_eq!(extra_sam[0].consensus_depth, std::num::NonZeroU32::new(999));
+        assert!(!extra_sam[0].duplex_both_strands);
+        assert_eq!(
+            extra_sam[0].consensus_mol_id,
+            hash_mol_bytes_with_domains(b"99999", MI_HASH_DOMAIN_STR_FULL, MI_HASH_DOMAIN_STR_LONG,)
+        );
 
         let mut int_hasher = rustc_hash::FxHasher::default();
         (0x4d49_6900_u32, 54_791_u64).hash(&mut int_hasher);
@@ -16470,12 +17240,12 @@ mod tests {
         }
         assert_eq!(raw_recs.len(), 4);
 
-        // 1. Legacy AlignmentRecord path (`fill_from_alignment_record_legacy`)
+        // 1. Legacy AlignmentRecord path (`fill_from_alignment_record_legacy`) — last-seen-wins
         {
             let mut sr = SamRecord::new();
             sr.fill_from_alignment_record(&raw_recs[0], &header)
                 .unwrap();
-            assert_eq!(sr.sa.as_deref(), Some("chr10,120,+,50M,60,0;"));
+            assert_eq!(sr.sa.as_deref(), Some("chr10,200,-,50M,60,0;"));
             sr.fill_from_alignment_record(&raw_recs[1], &header)
                 .unwrap();
             assert_eq!(sr.sa, None);
@@ -16531,7 +17301,7 @@ mod tests {
             };
             let recs = query_region(p, "chr10", Pos0(50), Pos0(200), &cfg).unwrap();
             assert_eq!(recs.len(), 4);
-            assert_eq!(recs[0].sa.as_deref(), Some("chr10,120,+,50M,60,0;"));
+            assert_eq!(recs[0].sa.as_deref(), Some("chr10,200,-,50M,60,0;"));
             assert_eq!(recs[1].sa, None);
             assert_eq!(recs[2].sa.as_ref().map(String::len), Some(MAX_SA_TAG_BYTES));
             assert_eq!(recs[3].sa, None);
@@ -16707,7 +17477,7 @@ mod tests {
         assert_eq!(bam_recs_off.len(), 5);
         assert_eq!(cram_recs_off.len(), 5);
         for recs in [&bam_recs_off, &cram_recs_off] {
-            assert_eq!(recs[0].hp, Some(1));
+            assert_eq!(recs[0].hp, Some(2));
             assert_eq!(recs[0].ps, Some(8903002));
             assert_eq!(recs[1].hp, Some(2));
             assert_eq!(recs[1].ps, Some(8903002));
@@ -16740,5 +17510,277 @@ mod tests {
                 && bam_recs_on[1].ml.as_ref().is_some_and(|l| l.len() > 500),
             "expected non-empty Dorado C+h. MM and >500B ML on BAM & CRAM"
         );
+    }
+
+    /// Real-data provenance:
+    /// - ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* duplex consensus, `tp53_r248q_tumor`
+    ///   in `fixtures/v120/v120_real_loci.tsv.gz`) and `SRR6109262` (`B7` wild-type duplex).
+    #[test]
+    fn task31_switch42_per_base_umi_dragen_ug_zipper_and_last_seen_wins() {
+        use flate2::read::GzDecoder;
+        use noodles::sam::alignment::io::Write as _;
+        use std::io::Read as _;
+
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let mut gz = GzDecoder::new(std::fs::File::open(fixture_path).unwrap());
+        let mut raw = String::new();
+        gz.read_to_string(&mut raw).unwrap();
+
+        let mut tp53_ref: Option<(usize, String)> = None;
+        let mut fwd_sam: Option<String> = None;
+        let mut rev_sam: Option<String> = None;
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("REF\ttp53_r248q\t") {
+                let parts: Vec<&str> = rest.splitn(4, '\t').collect();
+                tp53_ref = Some((parts[1].parse().unwrap(), parts[3].to_string()));
+            } else if let Some(rest) = line.strip_prefix("SAM\ttp53_r248q_tumor\t") {
+                let flag: u16 = rest.split('\t').nth(1).unwrap().parse().unwrap();
+                if (flag & 0x10) == 0 && fwd_sam.is_none() {
+                    fwd_sam = Some(rest.to_string());
+                } else if (flag & 0x10) != 0 && rev_sam.is_none() {
+                    rev_sam = Some(rest.to_string());
+                }
+            }
+        }
+        let (start1, ref_seq) = tp53_ref.expect("tp53_r248q REF");
+        let fwd_line = fwd_sam.expect("forward duplex read");
+        let rev_line = rev_sam.expect("reverse 0x10 duplex read");
+        let ref_len = ref_seq.len();
+        let offset = start1 - 1;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("tp53.fa");
+        let ref_fai = dir.path().join("tp53.fa.fai");
+        std::fs::write(&ref_fa, format!(">chr17\n{ref_seq}\n")).unwrap();
+        std::fs::write(
+            &ref_fai,
+            format!("chr17\t{ref_len}\t7\t{ref_len}\t{}\n", ref_len + 1),
+        )
+        .unwrap();
+
+        let shift_sam = |line: &str| -> Vec<String> {
+            let mut cols: Vec<String> = line.split('\t').map(String::from).collect();
+            let p: usize = cols[3].parse().unwrap();
+            cols[3] = (p - offset).to_string();
+            let mp: usize = cols[7].parse().unwrap_or(0);
+            if mp > 0 {
+                cols[7] = mp.saturating_sub(offset).clamp(1, ref_len).to_string();
+            }
+            cols
+        };
+
+        // 1. BAM == CRAM `last-seen-wins` on duplicate aux tags + DRAGEN XV/XW + UMI-tools UG +
+        //    per-base array subtypes (`c/C/s/S/i/I` capped to `seq.len()`) + 0 post-warmup allocs.
+        let mut r0_cols = shift_sam(&fwd_line);
+        let seq_len = r0_cols[9].len();
+        // Append duplicate overriding tags (`last-seen-wins`) on r0:
+        r0_cols.extend(
+            [
+                "cD:i:99",
+                "aD:i:66",
+                "bD:i:31",
+                "MI:Z:override_mi",
+                "HP:i:1",
+                "HP:i:2",
+                "PS:i:10",
+                "PS:i:20",
+                "SA:Z:chr17,10,+,50M,60,0;",
+                "SA:Z:chr17,20,-,50M,60,0;",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        // r1: DRAGEN `XV:i:12` + `XW:i:9` (no `cD`/`aD`/`bD`) + `UMI-tools` `UG:i:777` + oversized `cd:B:I` & `ce:B:C` capped to `seq_len`.
+        let mut r1_cols: Vec<String> = shift_sam(&fwd_line).into_iter().take(11).collect();
+        r1_cols[0] = "dragen_ug_read".to_string();
+        if let Some(nm_tag) = fwd_line
+            .split('\t')
+            .skip(11)
+            .find(|t| t.starts_with("NM:i:"))
+        {
+            r1_cols.push(nm_tag.to_string());
+        }
+        let cd_oversized = format!(
+            "cd:B:I,{}",
+            std::iter::repeat_n("21", seq_len + 16)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let ce_signed = format!(
+            "ce:B:c,{}",
+            std::iter::repeat_n("-1", seq_len + 8)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        r1_cols.extend(
+            ["XV:i:12", "XW:i:9", "UG:i:777", &cd_oversized, &ce_signed]
+                .into_iter()
+                .map(String::from),
+        );
+
+        // r2: `0x10` reverse-strand read with un-reversed `fgumi zipper` `ac`/`bc`/`ad`/`bd` (`ac == revcomp(SEQ)`).
+        let mut r2_cols: Vec<String> = shift_sam(&rev_line).into_iter().take(11).collect();
+        r2_cols[0] = "unrev_zipper_0x10".to_string();
+        if let Some(nm_tag) = rev_line
+            .split('\t')
+            .skip(11)
+            .find(|t| t.starts_with("NM:i:"))
+        {
+            r2_cols.push(nm_tag.to_string());
+        }
+        let rev_seq_bytes = r2_cols[9].as_bytes();
+        let unrev_ac: String = rev_seq_bytes
+            .iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => 'T',
+                b'T' => 'A',
+                b'C' => 'G',
+                b'G' => 'C',
+                _ => 'N',
+            })
+            .collect();
+        // Template end (unmapped idx 0..10 has ad=12,bd=8; unmapped tail idx len-1 has ad=12,bd=0 overhang,
+        // which corresponds to BAM SEQ qpos 0!).
+        let unrev_ad = vec![12i32; rev_seq_bytes.len()];
+        let mut unrev_bd = vec![8i32; rev_seq_bytes.len()];
+        *unrev_bd.last_mut().unwrap() = 0; // unmapped 3' overhang -> BAM SEQ 5' index 0!
+        let ad_tag = format!(
+            "ad:B:i,{}",
+            unrev_ad
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let bd_tag = format!(
+            "bd:B:S,{}",
+            unrev_bd
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        r2_cols.extend([
+            "aD:i:12".to_string(),
+            "bD:i:8".to_string(),
+            format!("ac:Z:{unrev_ac}"),
+            format!("bc:Z:{unrev_ac}"),
+            ad_tag,
+            bd_tag,
+        ]);
+
+        let mut rows = [r0_cols, r1_cols, r2_cols];
+        rows.sort_by_key(|c| c[3].parse::<usize>().unwrap());
+        let sam_txt = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr17\tLN:{ref_len}\n@RG\tID:A\tSM:SAMPLE\n@PG\tID:fgumi.1\tPN:fgumi\tCL:fgumi zipper -i in.bam -u unmapped.bam -o out.bam\n{}\n",
+            rows.iter().map(|c| c.join("\t")).collect::<Vec<_>>().join("\n")
+        );
+        let mut sam_reader =
+            noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let header = sam_reader.read_header().unwrap();
+        let mut raw_recs = Vec::new();
+        for res in sam_reader.records() {
+            raw_recs.push(res.unwrap());
+        }
+
+        let bam_path = dir.path().join("umi_sw42.bam");
+        {
+            let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+            bw.write_header(&header).unwrap();
+            for r in &raw_recs {
+                bw.write_alignment_record(&header, r).unwrap();
+            }
+            bw.try_finish().unwrap();
+            let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+                panic!("expected BAI");
+            };
+            noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        }
+        let cram_path = dir.path().join("umi_sw42.cram");
+        {
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for r in &raw_recs {
+                cw.write_alignment_record(&header, r).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+            let crai = noodles::cram::fs::index(&cram_path).unwrap();
+            noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+        }
+
+        let cfg = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let bam_recs =
+            query_region(&bam_path, "chr17", Pos0(0), Pos0(ref_len as u32), &cfg).unwrap();
+        let cram_recs =
+            query_region(&cram_path, "chr17", Pos0(0), Pos0(ref_len as u32), &cfg).unwrap();
+        assert_eq!(
+            bam_recs, cram_recs,
+            "BAM and CRAM must agree identically under last-seen-wins"
+        );
+
+        let by_name = |n: &[u8]| bam_recs.iter().find(|r| r.name == n).unwrap();
+        let r0 = by_name(b"PF1:54791");
+        assert_eq!(r0.consensus_depth, std::num::NonZeroU32::new(99));
+        assert!(r0.duplex_both_strands);
+        assert_eq!(
+            r0.consensus_mol_id,
+            hash_mol_bytes_with_domains(
+                b"override_mi",
+                MI_HASH_DOMAIN_STR_FULL,
+                MI_HASH_DOMAIN_STR_LONG,
+            )
+        );
+        assert_eq!(r0.hp, Some(2));
+        assert_eq!(r0.ps, Some(20));
+        assert_eq!(r0.sa.as_deref(), Some("chr17,20,-,50M,60,0;"));
+        assert!(r0.consensus_bases.has_ab_depths());
+
+        let r1 = by_name(b"dragen_ug_read");
+        assert_eq!(r1.consensus_depth, std::num::NonZeroU32::new(21));
+        assert!(r1.duplex_both_strands);
+        assert!(r1.consensus_mol_id.is_some());
+        assert!(!r1.consensus_bases.has_ab_depths());
+        assert_eq!(r1.consensus_bases.cd_len(), Some(seq_len));
+        assert_eq!(r1.consensus_bases.ce_at(0, seq_len), Some(0));
+
+        let r2 = by_name(b"unrev_zipper_0x10");
+        let r2_len = r2.sequence.len();
+        assert!(r2.consensus_bases.is_reverse_indexed());
+        assert!(!r2.consensus_bases.is_base_duplex_confirmed(0, r2_len));
+        assert!(r2.consensus_bases.is_base_duplex_confirmed(10, r2_len));
+
+        // Verify 0 post-warmup buffer reallocations across BamFeed::next_into refills.
+        let mut reused = SamRecord::new();
+        let mut feed1 =
+            query_region_iter(&bam_path, "chr17", Pos0(0), Pos0(ref_len as u32), &cfg).unwrap();
+        while feed1.next_into(&mut reused).unwrap() {}
+        let ad_ptr_before = reused.consensus_bases.ad_ptr();
+        assert!(!ad_ptr_before.is_null());
+        let mut feed2 =
+            query_region_iter(&bam_path, "chr17", Pos0(0), Pos0(ref_len as u32), &cfg).unwrap();
+        while feed2.next_into(&mut reused).unwrap() {
+            if reused.consensus_bases.has_ab_depths() {
+                assert_eq!(
+                    reused.consensus_bases.ad_ptr(),
+                    ad_ptr_before,
+                    "ConsensusBaseScratch must reuse pre-warmed Vec buffer without reallocating"
+                );
+            }
+        }
     }
 }

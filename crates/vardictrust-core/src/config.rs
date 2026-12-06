@@ -51,7 +51,11 @@ pub enum CompatTarget {
     /// Exact VarDictJava v1.8.3 (`0886261`) + `var2vcf_*.pl` (`009e017`) output parity (`--compat=vardictjava`).
     #[default]
     VardictJava183,
-    /// Compatibility off (`--compat=off`): enables all 49 [`CompatProfile`] accuracy, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 (`Issue #160`) fixes and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
+    V1_1,
+    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): enables switches `1..=49` and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    V1_2,
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=49`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -59,6 +63,8 @@ impl std::fmt::Display for CompatTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::VardictJava183 => f.write_str("vardictjava"),
+            Self::V1_1 => f.write_str("v1.1"),
+            Self::V1_2 => f.write_str("v1.2"),
             Self::Off => f.write_str("off"),
         }
     }
@@ -70,6 +76,8 @@ impl CompatTarget {
     pub const fn profile(self) -> CompatProfile {
         match self {
             Self::VardictJava183 => COMPAT_VARDICTJAVA_1_8_3,
+            Self::V1_1 => COMPAT_V1_1,
+            Self::V1_2 => COMPAT_V1_2,
             Self::Off => COMPAT_OFF,
         }
     }
@@ -234,6 +242,67 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     sv_downstream_vcf_interop: false,
 };
 
+/// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=49` disabled.
+pub const COMPAT_V1_1: CompatProfile = CompatProfile {
+    target: CompatTarget::V1_1,
+    sanitize_sample_info: true,
+    standard_dup_symbolic_alt: true,
+    shift3_3prime_alleles: true,
+    strict_region_bounds: true,
+    suppress_pileup_sentinels: true,
+    live_duprate: true,
+    preserve_mixed_sex_contigs: true,
+    cigar_homopolymer_merge: true,
+    eqx_cigar_read_length: true,
+    preserve_discordant_svs: true,
+    mark_dup_sv_inclusive_end: true,
+    sv_lazy_mate_pileup: true,
+    exact_binary_half_even: true,
+    reconcile_vd_dp: true,
+    coordinate_sorted_vars: true,
+    exact_35_overlap: true,
+    exact_cigar_dlen_match: true,
+    somatic_continue_after_bad_var: true,
+    adaptor_all_consensus_dirs: true,
+    canonical_sv_vcf_anchoring: true,
+    paired_somatic_amplicon: true,
+    cigar_strip_outer_hard_clips: true,
+    nonnegative_subtracted_means: true,
+    reconcile_strand_and_hq_sums: true,
+    reconcile_rd_vd_dp: true,
+    sanitize_iupac_alt_alleles: true,
+    sv_respect_min_len: true,
+    pileup_preserve_shifted_ref: true,
+    recompute_vartype_after_adj_complex: true,
+    strict_vcf_ad_number_r: true,
+    omit_nonsv_vcf_end: true,
+    canonical_vcf_gt: true,
+    sclip_majority_count_first: false,
+    mate_overlap_both_strands: false,
+    canonical_vcf_complex_left_align: false,
+    somatic_reconcile_split_alleles: false,
+    adj_snv_full_sclip_match: false,
+    indel_only_shift3: false,
+    somatic_loh_homozygous_alt: false,
+    mnp_exact_right_fold: false,
+    strict_unspanned_lgins_stitch: false,
+    consensus_bam_compat: false,
+    insertion_hicov_and_local_amp_dp: false,
+    mnp_cis_haplotype_phasing: false,
+    complex_indel_and_lgins_concordance: false,
+    spliced_overhang_and_homopolymer_filter: false,
+    somatic_multiallelic_loh_rescue: false,
+    continuous_pstd_qstd: false,
+    sv_downstream_vcf_interop: false,
+};
+
+/// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) enabling switches `1..=49`.
+pub const COMPAT_V1_2: CompatProfile = CompatProfile {
+    target: CompatTarget::V1_2,
+    ..COMPAT_OFF
+};
+
 /// Compatibility-off profile (`--compat=off`) enabling all 49 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), and SV downstream interop fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
@@ -309,6 +378,18 @@ pub struct CompatSwitchSpec {
 }
 
 impl CompatProfile {
+    /// Return the immutable `v1.1` compatibility profile (`1..=32` switches).
+    #[inline]
+    pub const fn v1_1() -> Self {
+        COMPAT_V1_1
+    }
+
+    /// Return the immutable `v1.2` compatibility profile (`1..=49` switches).
+    #[inline]
+    pub const fn v1_2() -> Self {
+        COMPAT_V1_2
+    }
+
     /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=49` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
@@ -707,7 +788,7 @@ impl CompatProfile {
 ///
 /// Returns [`crate::types::VardictError::Unsupported`] (`Err(VardictError::Unsupported(...))`)
 /// when `raw` is not a recognized compatibility target (`vardictjava`, `vardictjava-1.8.3`,
-/// `1.8.3`, or `off`).
+/// `1.8.3`, `v1.1`, `1.1`, `v1.2`, `1.2`, or `off`).
 pub fn parse_compat_target(raw: &str) -> Result<CompatTarget, crate::types::VardictError> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("vardictjava")
@@ -715,11 +796,15 @@ pub fn parse_compat_target(raw: &str) -> Result<CompatTarget, crate::types::Vard
         || trimmed == "1.8.3"
     {
         Ok(CompatTarget::VardictJava183)
+    } else if trimmed.eq_ignore_ascii_case("v1.1") || trimmed == "1.1" {
+        Ok(CompatTarget::V1_1)
+    } else if trimmed.eq_ignore_ascii_case("v1.2") || trimmed == "1.2" {
+        Ok(CompatTarget::V1_2)
     } else if trimmed.eq_ignore_ascii_case("off") {
         Ok(CompatTarget::Off)
     } else {
         Err(crate::types::VardictError::Unsupported(format!(
-            "--compat {raw} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3') or 'off'"
+            "--compat {raw} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1', 'v1.2', or 'off'"
         )))
     }
 }
@@ -1135,6 +1220,10 @@ pub struct Config {
     pub methylation: bool,
     /// Calibrated Beta-Binomial polymer-stutter VCF annotation (`INFO/ERRP`) and filtering (`FILTER=PolymerNoise`; `--noise-model[=MAX_ERRP|annotate|off]`, enabled by default in `Config::from_preset(Hifi | Ont)`).
     pub noise_model: Option<crate::noise::NoiseModelConfig>,
+    /// Opt-in somatic hotspot rescue & `INFO/HOTSPOT` annotation (`--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]`, `Policy B`).
+    pub hotspot: Option<crate::hotspot::HotspotConfig>,
+    /// Pre-validated shared [`crate::hotspot::HotspotCatalog`] populated once at pipeline startup when `hotspot.is_some()`.
+    pub hotspot_catalog: Option<std::sync::Arc<crate::hotspot::HotspotCatalog>>,
 }
 
 impl Default for Config {
@@ -1240,6 +1329,8 @@ impl Default for Config {
             orientation_bias: None,
             methylation: false,
             noise_model: None,
+            hotspot: None,
+            hotspot_catalog: None,
         }
     }
 }
@@ -1587,6 +1678,22 @@ impl Config {
             }
             if nm.max_errp == 0.0 {
                 nm.max_errp = 0.0;
+            }
+        }
+
+        if let Some(ref hs) = self.hotspot {
+            if !hs.min_af.is_finite() || hs.min_af <= 0.0 || hs.min_af > 1.0 {
+                return Err(crate::types::VardictError::Parse(format!(
+                    "Invalid hotspot.min_af '{}': must be a finite number in (0.0, 1.0]",
+                    hs.min_af
+                )));
+            }
+            if let Some(min_vd) = hs.min_vd_override {
+                if min_vd < 1 {
+                    return Err(crate::types::VardictError::Parse(format!(
+                        "Invalid hotspot.min_vd '{min_vd}': must be >= 1"
+                    )));
+                }
             }
         }
 
@@ -2281,7 +2388,7 @@ mod tests {
                 "expected VardictError::Unsupported for {bad:?}, got {err:?}"
             );
             let expected_msg = format!(
-                "--compat {bad} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3') or 'off'"
+                "--compat {bad} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1', 'v1.2', or 'off'"
             );
             assert_eq!(err.to_string(), format!("unsupported: {expected_msg}"));
         }
@@ -3407,5 +3514,55 @@ mod tests {
         assert_eq!(cloned_rec.consensus_depth, None);
         assert!(!cloned_rec.duplex_both_strands);
         assert_eq!(cloned_rec.consensus_mol_id, None);
+    }
+
+    /// Real-data provenance:
+    /// - Immutable `v1.1` (`1..=32`) and `v1.2` (`1..=49`) compatibility profile contract
+    ///   validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.0` cohorts.
+    #[test]
+    fn compat_v1_1_and_v1_2_profile_and_parse_contract() {
+        assert_eq!(CompatTarget::V1_1.to_string(), "v1.1");
+        assert_eq!(CompatTarget::V1_2.to_string(), "v1.2");
+        assert_eq!(CompatTarget::V1_1.profile(), COMPAT_V1_1);
+        assert_eq!(CompatTarget::V1_2.profile(), COMPAT_V1_2);
+        assert_eq!(CompatProfile::v1_1(), COMPAT_V1_1);
+        assert_eq!(CompatProfile::v1_2(), COMPAT_V1_2);
+
+        let switches = CompatProfile::all_switches();
+        assert_eq!(switches.len(), 49);
+        assert_eq!(COMPAT_V1_1.target, CompatTarget::V1_1);
+        for (idx, spec) in switches.iter().enumerate() {
+            let expected = idx < 32;
+            assert_eq!(
+                (spec.get)(&COMPAT_V1_1),
+                expected,
+                "COMPAT_V1_1 switch {} ({}) expected {expected}",
+                idx + 1,
+                spec.name
+            );
+        }
+        assert_eq!(switches[31].name, "canonical_vcf_gt");
+        assert_eq!(switches[32].name, "sclip_majority_count_first");
+        const {
+            assert!(COMPAT_V1_1.canonical_vcf_gt);
+            assert!(!COMPAT_V1_1.sclip_majority_count_first);
+        }
+
+        assert_eq!(COMPAT_V1_2.target, CompatTarget::V1_2);
+        for (idx, spec) in switches.iter().enumerate() {
+            assert!(
+                (spec.get)(&COMPAT_V1_2),
+                "COMPAT_V1_2 switch {} ({}) must be true",
+                idx + 1,
+                spec.name
+            );
+        }
+
+        for raw in ["v1.1", "V1.1", "1.1", " v1.1 "] {
+            assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_1);
+        }
+        for raw in ["v1.2", "V1.2", "1.2", " v1.2 "] {
+            assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_2);
+        }
     }
 }

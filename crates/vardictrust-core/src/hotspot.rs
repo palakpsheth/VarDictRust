@@ -1,0 +1,1269 @@
+//! Somatic hotspot catalog (`--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]`), `.fai` 24-contig
+//! assembly auto-detection, FASTA `REF` verification, and `Policy B` duplex-aware rescue (`Task 3.1`).
+//!
+//! Reuses the static dual-assembly (`GRCh38` + `GRCh37`) curated catalog in [`crate::hotspot_builtin`]
+//! and supports custom `BED`, `TSV`, `VCF`, and `.vcf.gz` hotspot catalogs.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Read};
+use std::path::{Path, PathBuf};
+
+use flate2::read::MultiGzDecoder;
+use rustc_hash::FxHashMap;
+
+use crate::config::Config;
+use crate::hotspot_builtin::{
+    canonical_chrom_id, chrom_id_to_b37, chrom_id_to_ucsc, hotspots_for, lookup_builtin_by_id,
+    BuiltinAssembly, GRCH37_CONTIG_LENGTHS, GRCH38_CONTIG_LENGTHS,
+};
+use crate::reference::{fetch_subsequence, read_validated_fai_index, resolve_fasta_fai_path};
+use crate::types::{Pos1, VardictError};
+use crate::variations::Variant;
+
+/// Default minimum allele frequency (`0.05%`) under `--hotspot` (`Policy B`).
+pub const DEFAULT_HOTSPOT_MIN_AF: f64 = 0.0005;
+
+/// Default minimum variant depth (`1`) on per-base duplex-confirmed (`duplex_cnt >= 1`) hotspot alleles (`Policy B`).
+pub const DEFAULT_HOTSPOT_DUPLEX_MIN_VD: i32 = 1;
+
+/// Default minimum variant depth (`2`) on standard/simplex (`duplex_cnt == 0`) hotspot alleles (`Policy B`).
+pub const DEFAULT_HOTSPOT_SIMPLEX_MIN_VD: i32 = 2;
+
+/// Minimum number of distinct canonical nuclear contigs (`1..=24`, i.e. `>= 13/24` majority)
+/// that must match `GRCh38` or `GRCh37` lengths in `.fai` (with `0` mismatches) for `--hotspot=builtin`.
+pub const MIN_VERIFIED_NUCLEAR_CONTIGS: u32 = 13;
+
+/// Maximum entries accepted from a custom hotspot file (`O(1)` memory ceiling against hostile inputs).
+const MAX_CUSTOM_HOTSPOT_ENTRIES: usize = 262_144;
+
+/// Maximum bytes accepted per line in a custom hotspot file (`64 KiB`).
+const MAX_HOTSPOT_LINE_BYTES: usize = 65_536;
+
+/// Maximum locus interval span (`1,024 bp`) accepted for 3-column BED hotspot intervals.
+const MAX_LOCUS_BED_SPAN_BP: u32 = 1_024;
+
+/// Maximum allele window slack (`36 bp`) around a hotspot coordinate checked by `overlaps_position_window`.
+const HOTSPOT_WINDOW_SLACK_BP: u32 = 36;
+
+/// Source of somatic hotspot definitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotspotSource {
+    /// Built-in 6-source dual-assembly (`GRCh38` / `GRCh37`) curated somatic hotspot catalog.
+    Builtin,
+    /// User-supplied `BED`, `TSV`, `VCF`, or `.vcf.gz` hotspot file.
+    File(PathBuf),
+}
+
+/// Configuration for `--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]` (`Policy B`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HotspotConfig {
+    /// Built-in or custom file hotspot source.
+    pub source: HotspotSource,
+    /// Minimum allele frequency threshold at hotspot sites (default: `0.0005`).
+    pub min_af: f64,
+    /// Optional explicit `:MIN_VD` override (`None` uses `Policy B`: `1` iff `duplex_cnt >= 1` else `2`).
+    pub min_vd_override: Option<i32>,
+}
+
+impl Default for HotspotConfig {
+    #[inline]
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+impl HotspotConfig {
+    /// Construct the default built-in `Policy B` hotspot configuration (`min_af = 0.0005`, duplex-gated `min_vd`).
+    #[inline]
+    pub const fn builtin() -> Self {
+        Self {
+            source: HotspotSource::Builtin,
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override: None,
+        }
+    }
+
+    /// Resolve effective minimum `VD` (`hicnt` / `pos_coverage`) under `Policy B`:
+    /// returns `min_vd_override` when explicitly configured via `:MIN_AF:MIN_VD`, otherwise
+    /// `1` **iff per-base `duplex_cnt >= 1`**, else `2`.
+    #[inline]
+    pub const fn effective_min_vd(&self, duplex_cnt: u32) -> i32 {
+        match self.min_vd_override {
+            Some(v) => v,
+            None => {
+                if duplex_cnt >= 1 {
+                    DEFAULT_HOTSPOT_DUPLEX_MIN_VD
+                } else {
+                    DEFAULT_HOTSPOT_SIMPLEX_MIN_VD
+                }
+            }
+        }
+    }
+}
+
+fn parse_af_and_vd_pair(af_str: &str, vd_str: &str, raw: &str) -> Result<(f64, i32), VardictError> {
+    let min_af = af_str.parse::<f64>().map_err(|_| {
+        VardictError::Parse(format!(
+            "Invalid --hotspot MIN_AF '{af_str}' in '{raw}': expected finite float in (0.0, 1.0]"
+        ))
+    })?;
+    if !min_af.is_finite() || min_af <= 0.0 || min_af > 1.0 {
+        return Err(VardictError::Parse(format!(
+            "Invalid --hotspot MIN_AF '{af_str}' in '{raw}': must satisfy 0.0 < MIN_AF <= 1.0"
+        )));
+    }
+    let min_vd = vd_str.parse::<i32>().map_err(|_| {
+        VardictError::Parse(format!(
+            "Invalid --hotspot MIN_VD '{vd_str}' in '{raw}': expected integer >= 1"
+        ))
+    })?;
+    if min_vd < 1 {
+        return Err(VardictError::Parse(format!(
+            "Invalid --hotspot MIN_VD '{vd_str}' in '{raw}': must be >= 1"
+        )));
+    }
+    Ok((min_af, min_vd))
+}
+
+#[inline]
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b.first().is_some_and(u8::is_ascii_alphabetic)
+        && b.get(1) == Some(&b':')
+        && matches!(b.get(2), Some(b'\\' | b'/'))
+}
+
+/// Parse `--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]`.
+///
+/// - `""` / `"builtin"` -> `Ok(Some(HotspotConfig::builtin()))`
+/// - `"off"` / `"none"` / `"false"` -> `Ok(None)`
+/// - `"builtin:0.001:2"` or `"hotspots.vcf.gz:0.0005:1"` -> explicit `(min_af, min_vd)` override.
+pub fn parse_hotspot_spec(raw: &str) -> Result<Option<HotspotConfig>, VardictError> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("false")
+    {
+        return Ok(None);
+    }
+    if s.is_empty() || s.eq_ignore_ascii_case("builtin") {
+        return Ok(Some(HotspotConfig::builtin()));
+    }
+    if let Some(rest) = s
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("builtin:"))
+        .and_then(|_| s.get(8..))
+    {
+        let Some((af_s, vd_s)) = rest.split_once(':') else {
+            return Err(VardictError::Parse(format!(
+                "Invalid --hotspot spec '{raw}': expected builtin[:MIN_AF:MIN_VD]"
+            )));
+        };
+        if vd_s.contains(':') {
+            return Err(VardictError::Parse(format!(
+                "Invalid --hotspot spec '{raw}': expected at most 2 threshold fields (:MIN_AF:MIN_VD)"
+            )));
+        }
+        let (min_af, min_vd) = parse_af_and_vd_pair(af_s, vd_s, raw)?;
+        return Ok(Some(HotspotConfig {
+            source: HotspotSource::Builtin,
+            min_af,
+            min_vd_override: Some(min_vd),
+        }));
+    }
+
+    // Check if the literal path exists as-is (e.g. a filename containing ':').
+    if !s.contains(':') || is_windows_drive_path(s) && s.get(2..).is_some_and(|r| !r.contains(':'))
+    {
+        return Ok(Some(HotspotConfig {
+            source: HotspotSource::File(PathBuf::from(s)),
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override: None,
+        }));
+    }
+
+    let mut rsplit = s.rsplitn(3, ':');
+    let last = rsplit.next().unwrap_or("");
+    let mid = rsplit.next();
+    let head = rsplit.next();
+    match (head, mid) {
+        (Some(path_part), Some(af_part)) if !path_part.is_empty() => {
+            let (min_af, min_vd) = parse_af_and_vd_pair(af_part, last, raw)?;
+            let source = if path_part.eq_ignore_ascii_case("builtin") {
+                HotspotSource::Builtin
+            } else {
+                HotspotSource::File(PathBuf::from(path_part))
+            };
+            Ok(Some(HotspotConfig {
+                source,
+                min_af,
+                min_vd_override: Some(min_vd),
+            }))
+        }
+        _ => {
+            if Path::new(s).exists() {
+                Ok(Some(HotspotConfig {
+                    source: HotspotSource::File(PathBuf::from(s)),
+                    min_af: DEFAULT_HOTSPOT_MIN_AF,
+                    min_vd_override: None,
+                }))
+            } else {
+                Err(VardictError::Parse(format!(
+                    "Invalid --hotspot spec '{raw}': expected <FILE|builtin>[:MIN_AF:MIN_VD]"
+                )))
+            }
+        }
+    }
+}
+
+/// Auto-detect `GRCh38` vs `GRCh37` from `.fai` contig names and lengths (`13/13` verified nuclear
+/// contigs minimum, `0` conflicting or mismatched nuclear contigs; rejects `mm10`, non-human,
+/// chimeric, and truncated `< 13`-contig `.fai` files).
+pub fn detect_builtin_assembly_from_lengths<'a, I>(
+    contigs: I,
+) -> Result<BuiltinAssembly, VardictError>
+where
+    I: IntoIterator<Item = (&'a str, u64)>,
+{
+    let mut mask38 = 0u32;
+    let mut mask37 = 0u32;
+    for (name, len) in contigs {
+        let Some(cid) = canonical_chrom_id(name) else {
+            continue;
+        };
+        if !(1..=24).contains(&cid) {
+            // Mitochondrial contig (`chrM`/`MT` = 16,569 in both GRCh38 and b37, 16,571 in UCSC hg19):
+            // validate known human MT lengths if present, without counting as a nuclear discriminator.
+            if len != 16_569 && len != 16_571 {
+                return Err(VardictError::Parse(format!(
+                    "--hotspot=builtin rejected reference contig '{name}' (length {len} != 16569/16571); supply --hotspot=<FILE> for non-human or partial references"
+                )));
+            }
+            continue;
+        }
+        let idx = usize::from(cid - 1);
+        let exp38 = GRCH38_CONTIG_LENGTHS
+            .get(idx)
+            .map_or(0, |&(_, l)| u64::from(l));
+        let exp37 = GRCH37_CONTIG_LENGTHS
+            .get(idx)
+            .map_or(0, |&(_, l)| u64::from(l));
+        if len == exp38 {
+            mask38 |= 1u32 << cid;
+        } else if len == exp37 {
+            mask37 |= 1u32 << cid;
+        } else {
+            return Err(VardictError::Parse(format!(
+                "--hotspot=builtin rejected reference contig '{name}' with length {len} (expected GRCh38={exp38} or GRCh37={exp37}); supply --hotspot=<FILE> for non-human (e.g. mm10) or sliced references"
+            )));
+        }
+    }
+
+    if mask38 != 0 && mask37 != 0 {
+        return Err(VardictError::Parse(
+            "--hotspot=builtin rejected conflicting .fai mixing GRCh38 and GRCh37 contig lengths"
+                .to_string(),
+        ));
+    }
+    let n38 = mask38.count_ones();
+    let n37 = mask37.count_ones();
+    if n38 >= MIN_VERIFIED_NUCLEAR_CONTIGS {
+        Ok(BuiltinAssembly::Grch38)
+    } else if n37 >= MIN_VERIFIED_NUCLEAR_CONTIGS {
+        Ok(BuiltinAssembly::Grch37)
+    } else {
+        let seen = n38.max(n37);
+        Err(VardictError::Parse(format!(
+            "--hotspot=builtin requires at least {MIN_VERIFIED_NUCLEAR_CONTIGS} verified human nuclear contigs in .fai (found {seen}); supply --hotspot=<FILE> for partial/sliced FASTA references"
+        )))
+    }
+}
+
+/// Custom normalized allele entry `(pos1, ref_upper, alt_upper)` sorted per contig.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CustomHotspotAllele {
+    pub pos: u32,
+    pub ref_allele: String,
+    pub alt_allele: String,
+}
+
+/// Parsed custom hotspot records prior to or following FASTA verification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomHotspotTable {
+    /// Exact contig-name -> sorted deduplicated `(pos1, ref, alt)` alleles.
+    pub alleles_by_chr: FxHashMap<String, Vec<CustomHotspotAllele>>,
+    /// Canonical human `chrom_id` (`1..=25`) -> sorted deduplicated `(pos1, ref, alt)` alleles
+    /// so `chr17` and `17` interoperate cleanly when unambiguous.
+    pub alleles_by_cid: FxHashMap<u8, Vec<CustomHotspotAllele>>,
+    /// Exact contig-name -> sorted merged 1-based closed `[start1, end1]` intervals (3-col BED).
+    pub intervals_by_chr: FxHashMap<String, Vec<(u32, u32)>>,
+    /// Canonical human `chrom_id` (`1..=25`) -> sorted merged 1-based closed `[start1, end1]`.
+    pub intervals_by_cid: FxHashMap<u8, Vec<(u32, u32)>>,
+}
+
+impl CustomHotspotTable {
+    fn finalize(&mut self) {
+        for list in self.alleles_by_chr.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        for list in self.alleles_by_cid.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        for ivs in self.intervals_by_chr.values_mut() {
+            merge_intervals_in_place(ivs);
+        }
+        for ivs in self.intervals_by_cid.values_mut() {
+            merge_intervals_in_place(ivs);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.alleles_by_chr.is_empty() && self.intervals_by_chr.is_empty()
+    }
+}
+
+fn merge_intervals_in_place(ivs: &mut Vec<(u32, u32)>) {
+    if ivs.len() <= 1 {
+        return;
+    }
+    ivs.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut write = 0usize;
+    for read in 1..ivs.len() {
+        let Some(&cur) = ivs.get(read) else {
+            continue;
+        };
+        let Some(prev) = ivs.get_mut(write) else {
+            continue;
+        };
+        if cur.0 <= prev.1.saturating_add(1) {
+            if cur.1 > prev.1 {
+                prev.1 = cur.1;
+            }
+        } else {
+            write += 1;
+            if let Some(dst) = ivs.get_mut(write) {
+                *dst = cur;
+            }
+        }
+    }
+    ivs.truncate(write + 1);
+}
+
+/// Active somatic hotspot catalog shared across worker threads via `Arc<HotspotCatalog>`.
+#[derive(Debug, Clone)]
+pub enum HotspotCatalog {
+    /// Zero-allocation static dual-assembly catalog (`GRCh38` or `GRCh37`).
+    Builtin(BuiltinAssembly),
+    /// Custom `BED` / `TSV` / `VCF` / `.vcf.gz` hotspot catalog.
+    Custom(CustomHotspotTable),
+}
+
+#[inline]
+fn is_acgt_bytes(b: &[u8]) -> bool {
+    !b.is_empty()
+        && b.iter()
+            .all(|&c| matches!(c, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'))
+}
+
+/// Parsimoniously 5' left-align `(pos1, ref_b, alt_b)` (`Tan et al., Bioinformatics 2015`,
+/// `doi:10.1093/bioinformatics/btv112`) given an upstream reference slice covering `[win_start1 ..= pos1 + ref_b.len() - 1]`.
+pub fn left_align_cpra_with_window(
+    mut pos1: u32,
+    ref_in: &[u8],
+    alt_in: &[u8],
+    win_start1: u32,
+    win_seq: &[u8],
+) -> (u32, String, String) {
+    let mut r: Vec<u8> = ref_in.iter().map(u8::to_ascii_uppercase).collect();
+    let mut a: Vec<u8> = alt_in.iter().map(u8::to_ascii_uppercase).collect();
+
+    if r.len() == a.len() {
+        // Trim shared outer bases on multi-base MNVs only down to >= 1 bp.
+        while r.len() > 1 && a.len() > 1 && r.last() == a.last() {
+            r.pop();
+            a.pop();
+        }
+        let mut lead = 0usize;
+        while r.len().saturating_sub(lead) > 1
+            && a.len().saturating_sub(lead) > 1
+            && r.get(lead) == a.get(lead)
+        {
+            lead += 1;
+        }
+        if lead > 0 {
+            r.drain(..lead);
+            a.drain(..lead);
+            pos1 = pos1.saturating_add(lead as u32);
+        }
+        return (
+            pos1,
+            String::from_utf8_lossy(&r).into_owned(),
+            String::from_utf8_lossy(&a).into_owned(),
+        );
+    }
+
+    loop {
+        while r.len() > 1 && a.len() > 1 && r.last() == a.last() {
+            r.pop();
+            a.pop();
+        }
+        let can_shift_left =
+            pos1 > win_start1 && (r.is_empty() || a.is_empty() || r.last() == a.last());
+        if !can_shift_left {
+            break;
+        }
+        let prev_pos = pos1 - 1;
+        let Some(off) = prev_pos
+            .checked_sub(win_start1)
+            .and_then(|d| usize::try_from(d).ok())
+        else {
+            break;
+        };
+        let Some(&prev_b) = win_seq.get(off) else {
+            break;
+        };
+        let up_b = prev_b.to_ascii_uppercase();
+        if !matches!(up_b, b'A' | b'C' | b'G' | b'T') {
+            break;
+        }
+        if !r.is_empty() && !a.is_empty() && r.last() == a.last() {
+            r.pop();
+            a.pop();
+        }
+        r.insert(0, up_b);
+        a.insert(0, up_b);
+        pos1 = prev_pos;
+    }
+
+    while r.len() > 1 && a.len() > 1 && r.first() == a.first() {
+        r.remove(0);
+        a.remove(0);
+        pos1 = pos1.saturating_add(1);
+    }
+
+    (
+        pos1,
+        String::from_utf8_lossy(&r).into_owned(),
+        String::from_utf8_lossy(&a).into_owned(),
+    )
+}
+
+#[derive(Debug)]
+enum RawHotspotEntry {
+    Allele {
+        chrom: String,
+        pos1: u32,
+        ref_allele: String,
+        alt_allele: String,
+    },
+    Interval {
+        chrom: String,
+        start1: u32,
+        end1: u32,
+    },
+}
+
+fn push_allele_entries(
+    out: &mut Vec<RawHotspotEntry>,
+    chrom: &str,
+    pos1: u32,
+    ref_raw: &str,
+    alt_list_raw: &str,
+    line_no: usize,
+) -> Result<(), VardictError> {
+    if pos1 < 1 {
+        return Err(VardictError::Parse(format!(
+            "Hotspot line {line_no}: invalid 1-based position {pos1}"
+        )));
+    }
+    if !is_acgt_bytes(ref_raw.as_bytes()) {
+        return Err(VardictError::Parse(format!(
+            "Hotspot line {line_no}: invalid non-ACGT REF allele '{ref_raw}'"
+        )));
+    }
+    let ref_up = ref_raw.to_ascii_uppercase();
+    for alt_tok in alt_list_raw.split(',') {
+        if alt_tok.is_empty() || alt_tok == "." || alt_tok == "*" || alt_tok.starts_with('<') {
+            continue;
+        }
+        if !is_acgt_bytes(alt_tok.as_bytes()) {
+            return Err(VardictError::Parse(format!(
+                "Hotspot line {line_no}: invalid non-ACGT ALT allele '{alt_tok}'"
+            )));
+        }
+        let alt_up = alt_tok.to_ascii_uppercase();
+        if alt_up == ref_up {
+            continue;
+        }
+        if out.len() >= MAX_CUSTOM_HOTSPOT_ENTRIES {
+            return Err(VardictError::Parse(format!(
+                "Custom hotspot file exceeds maximum supported entries ({MAX_CUSTOM_HOTSPOT_ENTRIES})"
+            )));
+        }
+        out.push(RawHotspotEntry::Allele {
+            chrom: chrom.to_string(),
+            pos1,
+            ref_allele: ref_up.clone(),
+            alt_allele: alt_up,
+        });
+    }
+    Ok(())
+}
+
+fn parse_raw_hotspot_lines<R: BufRead>(
+    mut reader: R,
+) -> Result<Vec<RawHotspotEntry>, VardictError> {
+    let mut entries = Vec::new();
+    let mut line_buf = String::new();
+    let mut line_no = 0usize;
+    let mut saw_vcf_header = false;
+
+    loop {
+        line_buf.clear();
+        let n = reader
+            .by_ref()
+            .take((MAX_HOTSPOT_LINE_BYTES + 2) as u64)
+            .read_line(&mut line_buf)
+            .map_err(VardictError::Io)?;
+        if n == 0 {
+            break;
+        }
+        line_no = line_no.saturating_add(1);
+        if line_buf.len() > MAX_HOTSPOT_LINE_BYTES {
+            return Err(VardictError::Parse(format!(
+                "Hotspot line {line_no} exceeds maximum length ({MAX_HOTSPOT_LINE_BYTES} bytes)"
+            )));
+        }
+        let trimmed = line_buf.trim_end_matches(&['\r', '\n'][..]).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if trimmed.starts_with("##fileformat=VCF") || trimmed.starts_with("#CHROM\t") {
+                saw_vcf_header = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("track ") || trimmed.starts_with("browser ") {
+            continue;
+        }
+
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 3 {
+            return Err(VardictError::Parse(format!(
+                "Hotspot line {line_no}: expected at least 3 tab-separated columns"
+            )));
+        }
+        let chrom = cols.first().copied().unwrap_or("");
+        if chrom.is_empty() || !crate::reference::is_valid_contig_name_bytes(chrom.as_bytes()) {
+            return Err(VardictError::Parse(format!(
+                "Hotspot line {line_no}: invalid contig name"
+            )));
+        }
+        let c1 = cols.get(1).copied().unwrap_or("");
+        let c2 = cols.get(2).copied().unwrap_or("");
+
+        // Skip optional unprefixed TSV/BED header line (`CHROM\tPOS\tREF\tALT` or `chrom\tstart\tend`).
+        if line_no == 1
+            && (chrom.eq_ignore_ascii_case("chrom")
+                || chrom.eq_ignore_ascii_case("chr")
+                || chrom.eq_ignore_ascii_case("chromosome"))
+            && c1.parse::<u32>().is_err()
+        {
+            continue;
+        }
+
+        // 1. VCF row (`##fileformat=VCF`/`#CHROM` header seen, or >= 8 cols with 1-based POS & ACGT REF/ALT).
+        if saw_vcf_header
+            || (cols.len() >= 8 && is_acgt_bytes(cols.get(3).copied().unwrap_or("").as_bytes()))
+        {
+            if cols.len() < 5 {
+                return Err(VardictError::Parse(format!(
+                    "Hotspot VCF line {line_no}: expected >= 5 columns"
+                )));
+            }
+            let pos1 = c1.parse::<u32>().map_err(|_| {
+                VardictError::Parse(format!("Hotspot VCF line {line_no}: invalid POS '{c1}'"))
+            })?;
+            let ref_col = cols.get(3).copied().unwrap_or("");
+            let alt_col = cols.get(4).copied().unwrap_or("");
+            push_allele_entries(&mut entries, chrom, pos1, ref_col, alt_col, line_no)?;
+            continue;
+        }
+
+        // 2. BED row (`col[1]` = 0-based start, `col[2]` = end, both unsigned integers).
+        if let (Ok(start0), Ok(end)) = (c1.parse::<u32>(), c2.parse::<u32>()) {
+            if start0 >= end {
+                return Err(VardictError::Parse(format!(
+                    "Hotspot BED line {line_no}: start ({start0}) must be < end ({end})"
+                )));
+            }
+            let pos1 = start0.saturating_add(1);
+            if cols.len() >= 5 {
+                let c3 = cols.get(3).copied().unwrap_or("");
+                let c4 = cols.get(4).copied().unwrap_or("");
+                if is_acgt_bytes(c3.as_bytes())
+                    && c4.split(',').all(|a| is_acgt_bytes(a.as_bytes()))
+                {
+                    push_allele_entries(&mut entries, chrom, pos1, c3, c4, line_no)?;
+                    continue;
+                }
+            }
+            if let Some(c3) = cols.get(3).copied() {
+                if let Some((r_part, a_part)) = c3.split_once('>') {
+                    if is_acgt_bytes(r_part.as_bytes())
+                        && a_part.split(',').all(|a| is_acgt_bytes(a.as_bytes()))
+                    {
+                        push_allele_entries(&mut entries, chrom, pos1, r_part, a_part, line_no)?;
+                        continue;
+                    }
+                }
+            }
+            let span = end - start0;
+            if span > MAX_LOCUS_BED_SPAN_BP {
+                return Err(VardictError::Parse(format!(
+                    "Hotspot BED line {line_no}: locus interval {chrom}:{start0}-{end} ({span} bp) exceeds {MAX_LOCUS_BED_SPAN_BP} bp hotspot limit"
+                )));
+            }
+            if entries.len() >= MAX_CUSTOM_HOTSPOT_ENTRIES {
+                return Err(VardictError::Parse(format!(
+                    "Custom hotspot file exceeds maximum supported entries ({MAX_CUSTOM_HOTSPOT_ENTRIES})"
+                )));
+            }
+            entries.push(RawHotspotEntry::Interval {
+                chrom: chrom.to_string(),
+                start1: pos1,
+                end1: end,
+            });
+            continue;
+        }
+
+        // 3. 4+-column TSV (`CHROM\tPOS\tREF\tALT`).
+        if cols.len() >= 4 {
+            let pos1 = c1.parse::<u32>().map_err(|_| {
+                VardictError::Parse(format!(
+                    "Hotspot TSV line {line_no}: invalid 1-based POS '{c1}'"
+                ))
+            })?;
+            let c3 = cols.get(3).copied().unwrap_or("");
+            push_allele_entries(&mut entries, chrom, pos1, c2, c3, line_no)?;
+            continue;
+        }
+
+        return Err(VardictError::Parse(format!(
+            "Hotspot line {line_no}: unrecognized format (expected VCF, BED, or CHROM POS REF ALT TSV)"
+        )));
+    }
+
+    Ok(entries)
+}
+
+/// Parse custom hotspot bytes (`BED`, `TSV`, `VCF`, or gzip-compressed `.vcf.gz` / `.tsv.gz` / `.bed.gz`)
+/// without requiring an external FASTA file (used by fuzzers and unit tests; `load_from_config`
+/// additionally performs `.fai` + FASTA `REF` verification and 5' left-alignment).
+pub fn parse_hotspot_bytes(bytes: &[u8]) -> Result<CustomHotspotTable, VardictError> {
+    let raw_entries =
+        if bytes.len() >= 2 && bytes.first() == Some(&0x1f) && bytes.get(1) == Some(&0x8b) {
+            let gz = MultiGzDecoder::new(Cursor::new(bytes));
+            parse_raw_hotspot_lines(BufReader::new(gz))?
+        } else {
+            parse_raw_hotspot_lines(Cursor::new(bytes))?
+        };
+    build_custom_table(raw_entries, None)
+}
+
+fn build_custom_table(
+    raw_entries: Vec<RawHotspotEntry>,
+    fasta_ctx: Option<(&Path, &HashMap<String, u64>)>,
+) -> Result<CustomHotspotTable, VardictError> {
+    let mut table = CustomHotspotTable::default();
+    for entry in raw_entries {
+        match entry {
+            RawHotspotEntry::Allele {
+                chrom,
+                mut pos1,
+                mut ref_allele,
+                mut alt_allele,
+            } => {
+                if let Some((fasta_path, fai_lens)) = fasta_ctx {
+                    if let Some(&chr_len) = fai_lens.get(&chrom) {
+                        let ref_end = u64::from(pos1)
+                            .saturating_add(ref_allele.len() as u64)
+                            .saturating_sub(1);
+                        if ref_end > chr_len {
+                            return Err(VardictError::Parse(format!(
+                                "Hotspot allele {chrom}:{pos1} {ref_allele}>{alt_allele} extends past contig end ({chr_len})"
+                            )));
+                        }
+                        let win_start = pos1.saturating_sub(64).max(1);
+                        let win_end = ref_end as u32;
+                        let win_bytes =
+                            fetch_subsequence(fasta_path, &chrom, Pos1(win_start), Pos1(win_end))?;
+                        let ref_off = (pos1 - win_start) as usize;
+                        let expected_slice = win_bytes
+                            .get(ref_off..ref_off + ref_allele.len())
+                            .unwrap_or(&[]);
+                        if !expected_slice.eq_ignore_ascii_case(ref_allele.as_bytes()) {
+                            return Err(VardictError::Parse(format!(
+                                "Hotspot allele {chrom}:{pos1} REF '{ref_allele}' mismatches reference FASTA '{}'",
+                                String::from_utf8_lossy(expected_slice)
+                            )));
+                        }
+                        let (lp, lr, la) = left_align_cpra_with_window(
+                            pos1,
+                            ref_allele.as_bytes(),
+                            alt_allele.as_bytes(),
+                            win_start,
+                            &win_bytes,
+                        );
+                        pos1 = lp;
+                        ref_allele = lr;
+                        alt_allele = la;
+                    }
+                }
+                let item = CustomHotspotAllele {
+                    pos: pos1,
+                    ref_allele,
+                    alt_allele,
+                };
+                if let Some(cid) = canonical_chrom_id(&chrom) {
+                    table
+                        .alleles_by_cid
+                        .entry(cid)
+                        .or_default()
+                        .push(item.clone());
+                }
+                table.alleles_by_chr.entry(chrom).or_default().push(item);
+            }
+            RawHotspotEntry::Interval {
+                chrom,
+                start1,
+                end1,
+            } => {
+                if let Some((_, fai_lens)) = fasta_ctx {
+                    if let Some(&chr_len) = fai_lens.get(&chrom) {
+                        if u64::from(end1) > chr_len {
+                            return Err(VardictError::Parse(format!(
+                                "Hotspot BED interval {chrom}:{}-{end1} extends past contig end ({chr_len})",
+                                start1 - 1
+                            )));
+                        }
+                    }
+                }
+                if let Some(cid) = canonical_chrom_id(&chrom) {
+                    table
+                        .intervals_by_cid
+                        .entry(cid)
+                        .or_default()
+                        .push((start1, end1));
+                }
+                table
+                    .intervals_by_chr
+                    .entry(chrom)
+                    .or_default()
+                    .push((start1, end1));
+            }
+        }
+    }
+    table.finalize();
+    Ok(table)
+}
+
+fn verify_builtin_fasta_refs(
+    assembly: BuiltinAssembly,
+    fasta_path: &Path,
+    fai_by_cid: &HashMap<u8, (String, u64)>,
+) -> Result<(), VardictError> {
+    let table = hotspots_for(assembly);
+    let mut checked = 0usize;
+    let mut last_cid = 0u8;
+    for entry in table {
+        if entry.chrom == last_cid {
+            continue;
+        }
+        let Some((chr_name, chr_len)) = fai_by_cid.get(&entry.chrom) else {
+            continue;
+        };
+        let end = u64::from(entry.pos)
+            .saturating_add(entry.ref_allele.len() as u64)
+            .saturating_sub(1);
+        if end > *chr_len {
+            return Err(VardictError::Parse(format!(
+                "--hotspot=builtin {assembly:?} allele {}:{}{} extends past contig length {chr_len}",
+                chr_name, entry.pos, entry.ref_allele
+            )));
+        }
+        let seq = fetch_subsequence(fasta_path, chr_name, Pos1(entry.pos), Pos1(end as u32))?;
+        if !seq.eq_ignore_ascii_case(entry.ref_allele.as_bytes()) {
+            return Err(VardictError::Parse(format!(
+                "--hotspot=builtin {assembly:?} FASTA REF mismatch at {}:{} (expected '{}', FASTA has '{}')",
+                chr_name,
+                entry.pos,
+                entry.ref_allele,
+                String::from_utf8_lossy(&seq)
+            )));
+        }
+        last_cid = entry.chrom;
+        checked += 1;
+        if checked >= 8 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl HotspotCatalog {
+    /// Load and validate [`HotspotCatalog`] against `config.reference` (`.fai` + FASTA `REF` verification).
+    pub fn from_config(config: &Config) -> Result<Option<Self>, VardictError> {
+        let Some(ref hs_cfg) = config.hotspot else {
+            return Ok(None);
+        };
+        if config.reference.is_empty() {
+            return Err(VardictError::Parse(
+                "--hotspot requires a reference FASTA (-G)".to_string(),
+            ));
+        }
+        let fasta_path = Path::new(&config.reference);
+        let fai_path = resolve_fasta_fai_path(fasta_path);
+        let fai_index = read_validated_fai_index(&fai_path)?;
+
+        let mut fai_lens: HashMap<String, u64> = HashMap::with_capacity(fai_index.as_ref().len());
+        let mut fai_by_cid: HashMap<u8, (String, u64)> = HashMap::new();
+        for rec in fai_index.as_ref() {
+            let Ok(name_str) = std::str::from_utf8(rec.name()) else {
+                continue;
+            };
+            let len = rec.length();
+            fai_lens.insert(name_str.to_string(), len);
+            if let Some(cid) = canonical_chrom_id(name_str) {
+                fai_by_cid
+                    .entry(cid)
+                    .or_insert_with(|| (name_str.to_string(), len));
+            }
+        }
+
+        match &hs_cfg.source {
+            HotspotSource::Builtin => {
+                let assembly = detect_builtin_assembly_from_lengths(
+                    fai_lens.iter().map(|(k, &v)| (k.as_str(), v)),
+                )?;
+                verify_builtin_fasta_refs(assembly, fasta_path, &fai_by_cid)?;
+                let _ = (chrom_id_to_ucsc, chrom_id_to_b37);
+                Ok(Some(Self::Builtin(assembly)))
+            }
+            HotspotSource::File(path) => {
+                let file = File::open(path).map_err(|e| {
+                    VardictError::Parse(format!(
+                        "Failed to open --hotspot file '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+                let mut buf_reader = BufReader::new(file);
+                let mut magic = [0u8; 2];
+                let n_peek = buf_reader.fill_buf().map_err(VardictError::Io)?;
+                let is_gz = path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("bgz")
+                }) || (n_peek.len() >= 2 && {
+                    magic.copy_from_slice(n_peek.get(..2).unwrap_or(&[0, 0]));
+                    magic == [0x1f, 0x8b]
+                });
+                let raw_entries = if is_gz {
+                    let gz = MultiGzDecoder::new(buf_reader);
+                    parse_raw_hotspot_lines(BufReader::new(gz))?
+                } else {
+                    parse_raw_hotspot_lines(buf_reader)?
+                };
+                let table = build_custom_table(raw_entries, Some((fasta_path, &fai_lens)))?;
+                Ok(Some(Self::Custom(table)))
+            }
+        }
+    }
+
+    /// Fast `O(log N)` zero-allocation check whether `pos1` lies within `HOTSPOT_WINDOW_SLACK_BP`
+    /// of any hotspot entry on `chr` (used by `ToVarsBuilder` to retain low-AF / `VD=1` hotspot sites).
+    #[inline]
+    pub fn overlaps_position_window(&self, chr: &str, pos1: i32) -> bool {
+        let Ok(pos_u) = u32::try_from(pos1) else {
+            return false;
+        };
+        let lo = pos_u.saturating_sub(HOTSPOT_WINDOW_SLACK_BP);
+        let hi = pos_u.saturating_add(HOTSPOT_WINDOW_SLACK_BP);
+        match self {
+            Self::Builtin(assembly) => {
+                let Some(cid) = canonical_chrom_id(chr) else {
+                    return false;
+                };
+                let table = hotspots_for(*assembly);
+                let idx = table.partition_point(|e| (e.chrom, e.pos) < (cid, lo));
+                table
+                    .get(idx)
+                    .is_some_and(|e| e.chrom == cid && e.pos <= hi)
+            }
+            Self::Custom(custom) => {
+                let check_alleles = |list: &[CustomHotspotAllele]| -> bool {
+                    let idx = list.partition_point(|e| e.pos < lo);
+                    list.get(idx).is_some_and(|e| e.pos <= hi)
+                };
+                let check_ivs = |ivs: &[(u32, u32)]| -> bool {
+                    let idx = ivs.partition_point(|&(_, end1)| end1 < lo);
+                    ivs.get(idx).is_some_and(|&(start1, _)| start1 <= hi)
+                };
+                if custom
+                    .alleles_by_chr
+                    .get(chr)
+                    .is_some_and(|l| check_alleles(l))
+                    || custom
+                        .intervals_by_chr
+                        .get(chr)
+                        .is_some_and(|l| check_ivs(l))
+                {
+                    return true;
+                }
+                if let Some(cid) = canonical_chrom_id(chr) {
+                    if custom
+                        .alleles_by_cid
+                        .get(&cid)
+                        .is_some_and(|l| check_alleles(l))
+                        || custom
+                            .intervals_by_cid
+                            .get(&cid)
+                            .is_some_and(|l| check_ivs(l))
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Exact `O(log N)` CPRA / locus-interval lookup for normalized `(chr, pos1, ref_allele, alt_allele)`.
+    #[inline]
+    pub fn matches_cpra(&self, chr: &str, pos1: i32, ref_allele: &str, alt_allele: &str) -> bool {
+        let Ok(pos_u) = u32::try_from(pos1) else {
+            return false;
+        };
+        if ref_allele.is_empty()
+            || alt_allele.is_empty()
+            || alt_allele == "."
+            || ref_allele == alt_allele
+            || alt_allele.starts_with('<')
+        {
+            return false;
+        }
+        let mut r_stack = [0u8; 32];
+        let mut a_stack = [0u8; 32];
+        let r_owned: Option<String>;
+        let a_owned: Option<String>;
+        let r_up: &str = if ref_allele.bytes().all(|b| b.is_ascii_uppercase()) {
+            ref_allele
+        } else if ref_allele.len() <= r_stack.len() && ref_allele.is_ascii() {
+            for (dst, src) in r_stack.iter_mut().zip(ref_allele.bytes()) {
+                *dst = src.to_ascii_uppercase();
+            }
+            std::str::from_utf8(r_stack.get(..ref_allele.len()).unwrap_or(&[]))
+                .unwrap_or(ref_allele)
+        } else {
+            r_owned = Some(ref_allele.to_ascii_uppercase());
+            r_owned.as_deref().unwrap_or(ref_allele)
+        };
+        let a_up: &str = if alt_allele.bytes().all(|b| b.is_ascii_uppercase()) {
+            alt_allele
+        } else if alt_allele.len() <= a_stack.len() && alt_allele.is_ascii() {
+            for (dst, src) in a_stack.iter_mut().zip(alt_allele.bytes()) {
+                *dst = src.to_ascii_uppercase();
+            }
+            std::str::from_utf8(a_stack.get(..alt_allele.len()).unwrap_or(&[]))
+                .unwrap_or(alt_allele)
+        } else {
+            a_owned = Some(alt_allele.to_ascii_uppercase());
+            a_owned.as_deref().unwrap_or(alt_allele)
+        };
+
+        match self {
+            Self::Builtin(assembly) => {
+                let Some(cid) = canonical_chrom_id(chr) else {
+                    return false;
+                };
+                lookup_builtin_by_id(*assembly, cid, pos_u, r_up, a_up).is_some()
+            }
+            Self::Custom(custom) => {
+                let search_alleles = |list: &[CustomHotspotAllele]| -> bool {
+                    list.binary_search_by(|e| {
+                        e.pos
+                            .cmp(&pos_u)
+                            .then_with(|| e.ref_allele.as_str().cmp(r_up))
+                            .then_with(|| e.alt_allele.as_str().cmp(a_up))
+                    })
+                    .is_ok()
+                };
+                let search_ivs = |ivs: &[(u32, u32)]| -> bool {
+                    let idx = ivs.partition_point(|&(_, end1)| end1 < pos_u);
+                    ivs.get(idx)
+                        .is_some_and(|&(start1, end1)| start1 <= pos_u && pos_u <= end1)
+                };
+                if custom
+                    .alleles_by_chr
+                    .get(chr)
+                    .is_some_and(|l| search_alleles(l))
+                    || custom
+                        .intervals_by_chr
+                        .get(chr)
+                        .is_some_and(|l| search_ivs(l))
+                {
+                    return true;
+                }
+                if let Some(cid) = canonical_chrom_id(chr) {
+                    if custom
+                        .alleles_by_cid
+                        .get(&cid)
+                        .is_some_and(|l| search_alleles(l))
+                        || custom
+                            .intervals_by_cid
+                            .get(&cid)
+                            .is_some_and(|l| search_ivs(l))
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Match a [`Variant`] against the hotspot catalog, checking raw `(start_pos, ref_allele, var_allele)`
+    /// first (`O(log N)`, `0` allocs) and falling back to 5' left-alignment on multi-bp variants within
+    /// a hotspot window so pre-`Switch 35` variants in `ToVarsBuilder` / `is_good_var` match cleanly.
+    pub fn matches_variant(
+        &self,
+        chr: &str,
+        variant: &Variant,
+        reference: Option<&crate::reference::Reference>,
+    ) -> bool {
+        if variant.null_record
+            || variant.ref_allele.is_empty()
+            || variant.var_allele.is_empty()
+            || variant.var_allele == "."
+            || variant.ref_allele == variant.var_allele
+            || variant.var_allele.starts_with('<')
+        {
+            return false;
+        }
+        if self.matches_cpra(
+            chr,
+            variant.start_pos,
+            &variant.ref_allele,
+            &variant.var_allele,
+        ) {
+            return true;
+        }
+        if (variant.ref_allele.len() > 1 || variant.var_allele.len() > 1)
+            && self.overlaps_position_window(chr, variant.start_pos)
+        {
+            if let Ok(pos_u) = u32::try_from(variant.start_pos) {
+                let win_start = pos_u.saturating_sub(64).max(1);
+                let win_end = pos_u
+                    .saturating_add(variant.ref_allele.len() as u32)
+                    .saturating_sub(1);
+                let mut win = Vec::new();
+                if let Some(r) = reference {
+                    win.reserve((win_end.saturating_sub(win_start) + 1) as usize);
+                    let mut all_ok = true;
+                    for p in win_start..=win_end {
+                        if let Some(b) = r.get_base(chr, p) {
+                            win.push(b);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if !all_ok {
+                        win.clear();
+                    }
+                }
+                if win.is_empty() {
+                    let left_b = variant.left_seq.as_bytes();
+                    let w_start = pos_u.saturating_sub(left_b.len() as u32);
+                    if w_start >= 1 {
+                        win.extend_from_slice(left_b);
+                        win.extend_from_slice(variant.ref_allele.as_bytes());
+                        let (lp, lr, la) = left_align_cpra_with_window(
+                            pos_u,
+                            variant.ref_allele.as_bytes(),
+                            variant.var_allele.as_bytes(),
+                            w_start,
+                            &win,
+                        );
+                        return self.matches_cpra(chr, lp as i32, &lr, &la);
+                    }
+                } else {
+                    let (lp, lr, la) = left_align_cpra_with_window(
+                        pos_u,
+                        variant.ref_allele.as_bytes(),
+                        variant.var_allele.as_bytes(),
+                        win_start,
+                        &win,
+                    );
+                    return self.matches_cpra(chr, lp as i32, &lr, &la);
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// Real-data provenance: canonical human contig lengths from `GRCh38.d1.vd1.fa.fai` and
+    /// `human_g1k_v37.fasta.fai` (`hotspot_builtin.rs`) vs mouse `mm10` (`GRCm38` `chr1 = 195,471,971`)
+    /// and `< 13`-contig truncated `.fai` slices, plus `tp53_r248q` FASTA slice from
+    /// `fixtures/v120/v120_real_loci.tsv.gz`.
+    #[test]
+    fn task31_fai_assembly_autodetect_and_custom_formats() {
+        // 1. Full 25-contig GRCh38 (chr-prefixed) & 13-contig subset -> Grch38
+        let grch38_full: Vec<(String, u64)> = GRCH38_CONTIG_LENGTHS
+            .iter()
+            .map(|&(cid, len)| (chrom_id_to_ucsc(cid).unwrap().to_string(), u64::from(len)))
+            .collect();
+        assert_eq!(
+            detect_builtin_assembly_from_lengths(grch38_full.iter().map(|(k, v)| (k.as_str(), *v)))
+                .unwrap(),
+            BuiltinAssembly::Grch38
+        );
+        assert_eq!(
+            detect_builtin_assembly_from_lengths(
+                grch38_full.iter().take(13).map(|(k, v)| (k.as_str(), *v))
+            )
+            .unwrap(),
+            BuiltinAssembly::Grch38
+        );
+
+        // 2. Full 25-contig GRCh37 (bare b37 names) -> Grch37
+        let grch37_full: Vec<(String, u64)> = GRCH37_CONTIG_LENGTHS
+            .iter()
+            .map(|&(cid, len)| (chrom_id_to_b37(cid).unwrap().to_string(), u64::from(len)))
+            .collect();
+        assert_eq!(
+            detect_builtin_assembly_from_lengths(grch37_full.iter().map(|(k, v)| (k.as_str(), *v)))
+                .unwrap(),
+            BuiltinAssembly::Grch37
+        );
+
+        // 3. Truncated `< 13`-contig `.fai` (12 contigs) -> Err(Parse)
+        assert!(detect_builtin_assembly_from_lengths(
+            grch38_full.iter().take(12).map(|(k, v)| (k.as_str(), *v))
+        )
+        .is_err());
+
+        // 4. Mouse `mm10` (`chr1 = 195_471_971`, `chr2 = 182_113_224`, ...) -> Err(Parse)
+        let mm10 = [("chr1", 195_471_971u64), ("chr2", 182_113_224u64)];
+        assert!(detect_builtin_assembly_from_lengths(mm10).is_err());
+
+        // 5. Conflicting GRCh38 + GRCh37 lengths -> Err(Parse)
+        let mut chimeric = grch38_full[..13].to_vec();
+        chimeric.push(("chr14".to_string(), 107_349_540)); // GRCh37 chr14
+        assert!(detect_builtin_assembly_from_lengths(
+            chimeric.iter().map(|(k, v)| (k.as_str(), *v))
+        )
+        .is_err());
+
+        // 6. `parse_hotspot_spec` & `Policy B` `effective_min_vd`
+        let hs_def = parse_hotspot_spec("builtin").unwrap().unwrap();
+        assert_eq!(hs_def.min_af, 0.0005);
+        assert_eq!(hs_def.effective_min_vd(0), 2);
+        assert_eq!(hs_def.effective_min_vd(1), 1);
+        assert_eq!(hs_def.effective_min_vd(5), 1);
+        assert!(parse_hotspot_spec("off").unwrap().is_none());
+        let hs_ovr = parse_hotspot_spec("builtin:0.001:3").unwrap().unwrap();
+        assert_eq!((hs_ovr.min_af, hs_ovr.effective_min_vd(1)), (0.001, 3));
+        assert!(parse_hotspot_spec("builtin:0:1").is_err());
+        assert!(parse_hotspot_spec("builtin:0.01:0").is_err());
+
+        // 7. Custom VCF.GZ, TSV, and BED parsing + FASTA `REF` verification on real `tp53_r248q` FASTA
+        let gz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/v120/v120_real_loci.tsv.gz");
+        let gz = flate2::read::GzDecoder::new(File::open(&gz_path).unwrap());
+        let mut tp53_seq = String::new();
+        for line in BufReader::new(gz).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("REF\ttp53_r248q\t") {
+                tp53_seq = rest.split('\t').nth(3).unwrap().to_string();
+                break;
+            }
+        }
+        assert!(!tp53_seq.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("tp53.fa");
+        let fai_path = dir.path().join("tp53.fa.fai");
+        std::fs::write(&fa_path, format!(">chr17\n{tp53_seq}\n")).unwrap();
+        std::fs::write(
+            &fai_path,
+            format!(
+                "chr17\t{}\t7\t{}\t{}\n",
+                tp53_seq.len(),
+                tp53_seq.len(),
+                tp53_seq.len() + 1
+            ),
+        )
+        .unwrap();
+
+        let ref_b10 = tp53_seq.as_bytes()[9] as char;
+        let alt_b10 = if ref_b10 == 'C' { 'T' } else { 'C' };
+        let vcf_gz_path = dir.path().join("hs.vcf.gz");
+        {
+            let mut enc = flate2::write::GzEncoder::new(
+                File::create(&vcf_gz_path).unwrap(),
+                flate2::Compression::default(),
+            );
+            writeln!(
+                enc,
+                "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr17\t10\t.\t{ref_b10}\t{alt_b10}\t.\tPASS\t."
+            )
+            .unwrap();
+            enc.finish().unwrap();
+        }
+        let cfg_ok = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            hotspot: Some(HotspotConfig {
+                source: HotspotSource::File(vcf_gz_path),
+                min_af: 0.0005,
+                min_vd_override: None,
+            }),
+            ..Config::default()
+        };
+        let cat = HotspotCatalog::from_config(&cfg_ok).unwrap().unwrap();
+        assert!(cat.matches_cpra("chr17", 10, &ref_b10.to_string(), &alt_b10.to_string()));
+        assert!(!cat.matches_cpra("chr17", 10, &ref_b10.to_string(), "A") || alt_b10 == 'A');
+
+        // Wrong FASTA REF in custom TSV must fail fast!
+        let bad_tsv = dir.path().join("bad.tsv");
+        let wrong_ref = if ref_b10 == 'G' { 'A' } else { 'G' };
+        std::fs::write(&bad_tsv, format!("chr17\t10\t{wrong_ref}\tT\n")).unwrap();
+        let cfg_bad = Config {
+            reference: fa_path.to_string_lossy().into_owned(),
+            hotspot: Some(HotspotConfig {
+                source: HotspotSource::File(bad_tsv),
+                min_af: 0.0005,
+                min_vd_override: None,
+            }),
+            ..Config::default()
+        };
+        assert!(HotspotCatalog::from_config(&cfg_bad).is_err());
+
+        // BED (3-col locus & 5-col allele) roundtrip
+        let bed_bytes = format!("chr17\t9\t10\t{ref_b10}\t{alt_b10}\nchr17\t20\t25\tTP53_CODON\n");
+        let parsed_bed = parse_hotspot_bytes(bed_bytes.as_bytes()).unwrap();
+        let cat_bed = HotspotCatalog::Custom(parsed_bed);
+        assert!(cat_bed.matches_cpra("chr17", 10, &ref_b10.to_string(), &alt_b10.to_string()));
+        assert!(cat_bed.matches_cpra("chr17", 21, "A", "G"));
+        assert!(!cat_bed.matches_cpra("chr17", 30, "A", "G"));
+    }
+}

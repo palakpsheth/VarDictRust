@@ -13,10 +13,12 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 fn validate_vcf_header_inputs(config: &Config) -> io::Result<()> {
-    if config.preset.is_some() && config.compat.target != crate::config::CompatTarget::Off {
+    if config.preset.is_some()
+        && config.compat.target == crate::config::CompatTarget::VardictJava183
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "--preset requires CompatTarget::Off",
+            "--preset cannot be combined with CompatTarget::VardictJava183",
         ));
     }
     if config
@@ -606,7 +608,14 @@ fn write_common_vcf_header_prefix<W: Write>(
     writeln!(w, "##fileformat=VCFv4.2")?;
     writeln!(w, "##source=VarDict_v1.8.2")?;
     if config.compat != crate::config::COMPAT_VARDICTJAVA_1_8_3 {
-        writeln!(w, "##VarDictRustCompat=off")?;
+        let compat_label = if config.compat == crate::config::COMPAT_V1_1 {
+            "v1.1"
+        } else if config.compat == crate::config::COMPAT_V1_2 {
+            "v1.2"
+        } else {
+            "off"
+        };
+        writeln!(w, "##VarDictRustCompat={compat_label}")?;
         if let Some(preset) = config.preset {
             writeln!(w, "##VarDictRustPreset={preset}")?;
         }
@@ -712,6 +721,8 @@ const DMETH_INFO_HEADER: &str = r#"##INFO=<ID=DMETH,Number=1,Type=Float,Descript
 const METH_FORMAT_HEADER: &str = r#"##FORMAT=<ID=METH,Number=R,Type=Float,Description="Mean 5mC+5hmC cis-CpG methylation fraction within 200 bp for REF and ALT alleles">"#;
 
 const ERRP_INFO_HEADER: &str = r#"##INFO=<ID=ERRP,Number=1,Type=Float,Description="Beta-Binomial upper-tail p-value for repeat-unit polymer stutter error">"#;
+
+const HOTSPOT_INFO_HEADER: &str = r#"##INFO=<ID=HOTSPOT,Number=0,Type=Flag,Description="Variant matches curated somatic hotspot allele">"#;
 
 fn format_ob_header_threshold(
     val: f64,
@@ -865,6 +876,9 @@ pub(crate) fn print_vcf_header_with_contigs<W: Write>(
     }
     if config.noise_model.is_some() {
         writeln!(w, "{ERRP_INFO_HEADER}")?;
+    }
+    if config.hotspot.is_some() {
+        writeln!(w, "{HOTSPOT_INFO_HEADER}")?;
     }
 
     let mut s_q = crate::types::StackBuf::<64>::new();
@@ -1318,12 +1332,27 @@ fn has_non_fisher_valid_filter_with_nm(
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
     let hi_check = (hicnt as f64 * hiaf) >= 0.5;
 
-    if (dp < thr.min_depth || hicnt < thr.min_vd) && !hi_check {
+    let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
+    let eff_min_vd = match hs_opt {
+        Some(hs) => hs.effective_min_vd(variant.duplex_cnt),
+        None => thr.min_vd,
+    };
+    let eff_freq = match hs_opt {
+        Some(hs) => hs.min_af,
+        None => thr.freq,
+    };
+    let hs_exempt_pstd = hs_opt.is_some() && variant.pos_coverage == 1 && eff_min_vd == 1;
+
+    if (dp < thr.min_depth || hicnt < eff_min_vd) && !hi_check {
         return true;
     }
-    if af < thr.freq
+    if af < eff_freq
         || pmean < thr.pmean
-        || (config.vcf_pstd_filter && !variant.pstd && amp.is_none() && af < 0.35)
+        || (config.vcf_pstd_filter
+            && !variant.pstd
+            && !hs_exempt_pstd
+            && amp.is_none()
+            && af < 0.35)
         || qmean < thr.qmean
         || (mapq < thr.mapq && af < 0.8)
         || sn < thr.sn
@@ -1601,7 +1630,14 @@ fn orientation_bias_fires(v: &Variant, config: &Config) -> bool {
 }
 
 #[inline]
-fn bias_non_fisher_precond(variant: &Variant, exact_binary_half_even: bool) -> bool {
+fn bias_non_fisher_precond(
+    variant: &Variant,
+    config: &Config,
+    exact_binary_half_even: bool,
+) -> bool {
+    if variant.is_hotspot && config.hotspot.is_some() && variant.pos_coverage <= 3 {
+        return false;
+    }
     let hiaf = crate::types::round_half_even_compat(variant.hi_freq, 4, exact_binary_half_even);
     hiaf < 0.25
         && variant.bias == "2;1"
@@ -1669,6 +1705,17 @@ fn collect_valid_filters_into<'a>(
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
     let hi_check = (hicnt as f64 * hiaf) >= 0.5;
 
+    let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
+    let eff_min_vd = match hs_opt {
+        Some(hs) => hs.effective_min_vd(variant.duplex_cnt),
+        None => thr.min_vd,
+    };
+    let eff_freq = match hs_opt {
+        Some(hs) => hs.min_af,
+        None => thr.freq,
+    };
+    let hs_exempt_pstd = hs_opt.is_some() && variant.pos_coverage == 1 && eff_min_vd == 1;
+
     if dp < thr.min_depth && !hi_check {
         let tag = match config.vcf_min_depth.as_ref() {
             Some(t) => format_int_threshold_filter_tag(s_d, "d", t, 3, ""),
@@ -1677,7 +1724,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if hicnt < thr.min_vd && !hi_check {
+    if hicnt < eff_min_vd && !hi_check {
         let tag = match config.vcf_min_vd.as_ref() {
             Some(t) => format_int_threshold_filter_tag(s_v, "v", t, 2, ""),
             None => FilterTag::Text("v2"),
@@ -1685,7 +1732,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if af < thr.freq {
+    if af < eff_freq {
         filters.push(format_resolved_af_filter_tag(s_f, thr.af_thr));
     }
 
@@ -1697,7 +1744,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if config.vcf_pstd_filter && !variant.pstd && amp.is_none() && af < 0.35 {
+    if config.vcf_pstd_filter && !variant.pstd && !hs_exempt_pstd && amp.is_none() && af < 0.35 {
         filters.push(FilterTag::Text("pSTD"));
     }
 
@@ -1755,7 +1802,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(tag);
     }
 
-    if bias_non_fisher_precond(variant, exact_tie)
+    if bias_non_fisher_precond(variant, config, exact_tie)
         && bias_fires_with_fisher(sbf, oddratio_str, exact_tie)
     {
         filters.push(FilterTag::Text("Bias"));
@@ -2284,6 +2331,9 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         buf.push_str(";ERRP=");
         push_stripped_compat(buf, nm.errp_r, 6, exact_tie);
     }
+    if config.hotspot.is_some() && !alt_is_dot && variant.is_hotspot {
+        buf.push_str(";HOTSPOT");
+    }
 
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
     match (config.orientation_bias.is_some(), config.methylation) {
@@ -2576,6 +2626,7 @@ pub struct SingleVcfRecord {
     pub type_snv: bool,
     pub pre_cluster_non_amp_empty: bool,
     pub has_ampbias: bool,
+    pub is_hotspot: bool,
 }
 
 impl SingleVcfRecord {
@@ -2647,7 +2698,14 @@ impl SingleVcfRecord {
             type_snv,
             pre_cluster_non_amp_empty,
             has_ampbias,
+            is_hotspot: false,
         })
+    }
+
+    #[inline]
+    pub(crate) fn with_hotspot(mut self, is_hotspot: bool) -> Self {
+        self.is_hotspot = is_hotspot;
+        self
     }
 }
 
@@ -2699,7 +2757,7 @@ pub fn build_single_vcf_event(
                 scratch.clear();
                 return SingleVcfEvent::Skip;
             }
-            if bias_non_fisher_precond(variant, exact_tie) {
+            if bias_non_fisher_precond(variant, config, exact_tie) {
                 let fisher = crate::stats::FisherExact::new_with_mode(
                     variant.ref_fwd_cov,
                     variant.ref_rev_cov,
@@ -2720,7 +2778,7 @@ pub fn build_single_vcf_event(
             };
         }
         if is_dropped_sv {
-            if bias_non_fisher_precond(variant, exact_tie) {
+            if bias_non_fisher_precond(variant, config, exact_tie) {
                 let fisher = crate::stats::FisherExact::new_with_mode(
                     variant.ref_fwd_cov,
                     variant.ref_rev_cov,
@@ -2750,7 +2808,7 @@ pub fn build_single_vcf_event(
         );
         let sbf = fisher.get_p_value();
         let oddratio_str = fisher.odds_ratio_buf();
-        if bias_non_fisher_precond(variant, exact_tie)
+        if bias_non_fisher_precond(variant, config, exact_tie)
             && bias_fires_with_fisher(sbf, oddratio_str.as_str(), exact_tie)
         {
             scratch.clear();
@@ -2779,6 +2837,7 @@ pub fn build_single_vcf_event(
             type_snv,
             pre_cluster_non_amp_empty: true,
             has_ampbias: false,
+            is_hotspot: variant.is_hotspot,
         });
     }
 
@@ -2786,7 +2845,7 @@ pub fn build_single_vcf_event(
     if is_dropped_sv {
         let cluster_probe_start =
             if type_snv && !has_non_fisher_valid_filter(variant, config, &thr, amp) {
-                let bias_fires = if bias_non_fisher_precond(variant, exact_tie) {
+                let bias_fires = if bias_non_fisher_precond(variant, config, exact_tie) {
                     let fisher = crate::stats::FisherExact::new_with_mode(
                         variant.ref_fwd_cov,
                         variant.ref_rev_cov,
@@ -2864,6 +2923,7 @@ pub fn build_single_vcf_event(
         type_snv,
         pre_cluster_non_amp_empty,
         has_ampbias,
+        is_hotspot: variant.is_hotspot,
     })
 }
 
@@ -3226,6 +3286,9 @@ pub(crate) fn print_paired_vcf_header_with_contigs<W: Write>(
     if config.noise_model.is_some() {
         writeln!(w, "{ERRP_INFO_HEADER}")?;
     }
+    if config.hotspot.is_some() {
+        writeln!(w, "{HOTSPOT_INFO_HEADER}")?;
+    }
 
     // ports var2vcf_paired.pl:76-93 (zero heap String allocations)
     let mut s_q = crate::types::StackBuf::<64>::new();
@@ -3363,6 +3426,8 @@ pub struct PairedVcfRecord {
     pub(crate) type_snv: bool,
     /// Whether STATUS matches /Somatic/ (Cluster-rule precondition).
     pub(crate) status_somatic: bool,
+    pub is_hotspot: bool,
+    pub has_duplex: bool,
 }
 
 impl PairedVcfRecord {
@@ -3425,7 +3490,16 @@ impl PairedVcfRecord {
             start,
             type_snv,
             status_somatic,
+            is_hotspot: false,
+            has_duplex: false,
         })
+    }
+
+    #[inline]
+    pub(crate) fn with_hotspot_duplex(mut self, is_hotspot: bool, has_duplex: bool) -> Self {
+        self.is_hotspot = is_hotspot;
+        self.has_duplex = has_duplex;
+        self
     }
 }
 
@@ -3848,6 +3922,16 @@ pub fn format_paired_vcf_record(
 
         let mut has_bias = false;
         let mut has_msi = false;
+        let hs_opt = config.hotspot.as_ref().filter(|_| v1.is_hotspot);
+        let eff_min_vd_v1 = match hs_opt {
+            Some(hs) => hs.effective_min_vd(v1.duplex_cnt),
+            None => eff_min_vd,
+        };
+        let eff_freq_v1 = match hs_opt {
+            Some(hs) => hs.min_af,
+            None => eff_freq,
+        };
+        let hs_exempt_pstd_v1 = hs_opt.is_some() && vd1 == 1 && eff_min_vd_v1 == 1;
 
         // Tumor depth filters with StrongSomatic exception (:156-161).
         let ss_exception = status == "StrongSomatic" && ptot_r < 0.15 && af1 * vd1 as f64 >= 0.5;
@@ -3858,7 +3942,7 @@ pub fn format_paired_vcf_record(
             };
             filters.push(tag);
         }
-        if vd1 < eff_min_vd && !ss_exception {
+        if vd1 < eff_min_vd_v1 && !ss_exception {
             let tag = match config.vcf_min_vd.as_ref() {
                 Some(t) => format_int_threshold_filter_tag(s_v, "v", t, PAIRED_VAR_DEPTH, ""),
                 None => FilterTag::Text("v3"),
@@ -3867,7 +3951,7 @@ pub fn format_paired_vcf_record(
         }
 
         // Tumor quality filters (:165-175).
-        if af1 < eff_freq {
+        if af1 < eff_freq_v1 {
             filters.push(format_resolved_af_filter_tag(s_f, eff_af_thr));
         }
         if pmean1 < eff_pmean {
@@ -3877,7 +3961,7 @@ pub fn format_paired_vcf_record(
                 filters.push(FilterTag::Text("p8"));
             }
         }
-        if amp_tuple.is_none() && !v1.pstd && vd1 < eff_min_depth {
+        if amp_tuple.is_none() && !v1.pstd && !hs_exempt_pstd_v1 && vd1 < eff_min_depth {
             filters.push(FilterTag::Text("pSTD"));
         }
         if qual1 < eff_qmean {
@@ -3920,6 +4004,7 @@ pub fn format_paired_vcf_record(
             }
         }
         if v1.bias == "2;1"
+            && !(hs_opt.is_some() && vd1 <= 3)
             && p1_r < 0.01
             && (or1.1 > 5.0 || or1.1 == 0.0)
             && i64::from(v1.end_pos) - i64::from(v1.start_pos) < 100
@@ -3979,10 +4064,11 @@ pub fn format_paired_vcf_record(
         if config.vcf_paired_strict {
             let eff_pval = effective_paired_pval_num(config);
             if ptot_r > eff_pval {
-                let ss_pval_exc = status == "StrongSomatic"
+                let ss_pval_exc = (status == "StrongSomatic"
                     && ((ptot_r < 0.25 && af1 > 0.1)
                         || (ptot_r < 0.5 && af1 > 0.20)
-                        || (ptot_r < 0.15 && af1 > 0.05));
+                        || (ptot_r < 0.15 && af1 > 0.05)))
+                    || (hs_opt.is_some() && vd2 == 0);
                 if !ss_pval_exc {
                     *s_pval = crate::types::StackBuf::<80>::new();
                     let _ = s_pval.write_str("P");
@@ -4236,6 +4322,9 @@ pub fn format_paired_vcf_record(
         line.push_str(";ERRP=");
         push_stripped_compat(&mut line, nm.errp_r, 6, exact_tie);
     }
+    if config.hotspot.is_some() && !alt_is_dot && v1.is_hotspot {
+        line.push_str(";HOTSPOT");
+    }
 
     match (config.orientation_bias.is_some(), config.methylation) {
         (false, false) => line.push_str(
@@ -4270,6 +4359,8 @@ pub fn format_paired_vcf_record(
         start: v1.start_pos,
         type_snv: var_type == "SNV",
         status_somatic: status.contains("Somatic"),
+        is_hotspot: v1.is_hotspot,
+        has_duplex: v1.duplex_cnt >= 1,
     }
 }
 
@@ -9563,6 +9654,46 @@ mod tests {
             paired_str.contains("##source=VarDict_v1.8.2\n##VarDictRustCompat=off\n"),
             "paired VCF header must stamp ##VarDictRustCompat=off when any compat switch differs from COMPAT_VARDICTJAVA_1_8_3:\n{paired_str}"
         );
+
+        for (profile, expected_tag) in [
+            (crate::config::COMPAT_V1_1, "v1.1"),
+            (crate::config::COMPAT_V1_2, "v1.2"),
+            (crate::config::COMPAT_OFF, "off"),
+        ] {
+            let mut cfg = Config {
+                compat: profile,
+                preset: Some(crate::config::WorkflowPreset::Wgs),
+                ..Config::default()
+            };
+            cfg.reference.clear();
+            let mut s_hdr = Vec::new();
+            print_vcf_header_with_contigs(&mut s_hdr, &cfg, &contigs).unwrap();
+            let s_str = String::from_utf8(s_hdr).unwrap();
+            assert!(
+                s_str.contains(&format!(
+                    "##source=VarDict_v1.8.2\n##VarDictRustCompat={expected_tag}\n##VarDictRustPreset=wgs\n"
+                )),
+                "single VCF header mismatch for {expected_tag}:\n{s_str}"
+            );
+
+            let mut p_hdr = Vec::new();
+            print_paired_vcf_header_with_contigs(&mut p_hdr, &cfg, &contigs).unwrap();
+            let p_str = String::from_utf8(p_hdr).unwrap();
+            assert!(
+                p_str.contains(&format!(
+                    "##source=VarDict_v1.8.2\n##VarDictRustCompat={expected_tag}\n##VarDictRustPreset=wgs\n"
+                )),
+                "paired VCF header mismatch for {expected_tag}:\n{p_str}"
+            );
+        }
+
+        let vj_preset_cfg = Config {
+            compat: crate::config::COMPAT_VARDICTJAVA_1_8_3,
+            preset: Some(crate::config::WorkflowPreset::Wgs),
+            ..Config::default()
+        };
+        let mut bad_hdr = Vec::new();
+        assert!(print_vcf_header(&mut bad_hdr, &vj_preset_cfg, &HashMap::new()).is_err());
     }
 
     /// Real-data provenance:

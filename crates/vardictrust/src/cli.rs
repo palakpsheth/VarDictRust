@@ -2177,6 +2177,8 @@ impl Cli {
                 }
                 first_nm.unwrap_or(base.noise_model)
             },
+            hotspot: base.hotspot,
+            hotspot_catalog: base.hotspot_catalog,
         };
         cfg.apply_pileup_overrides();
         cfg.validate_vcf_thresholds()?;

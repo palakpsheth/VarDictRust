@@ -6855,6 +6855,7 @@ pub fn adjust_mnp(
                     let k = i + 1;
                     let mut tracked_obs_cnt: i32 = 0;
                     let mut fold_tracked_cnt: i32 = 0;
+                    let mut fold_non_duplex_up_cnt: i32 = 0;
                     let mut keep_cnt: i32 = 0;
                     let mut cov_inc_cnt: i32 = 0;
                     folded_obs.clear();
@@ -6871,22 +6872,34 @@ pub fn adjust_mnp(
                                 fold_tracked_cnt = fold_tracked_cnt.saturating_add(bkt_cnt);
                                 if did_not_cover_pos {
                                     cov_inc_cnt = cov_inc_cnt.saturating_add(bkt_cnt);
-                                } else if config.compat.mnp_exact_right_fold
-                                    && k <= crate::variations::MNP_CTX_WINDOW
+                                } else if k <= crate::variations::MNP_CTX_WINDOW
                                     && usize::from(ck.up_len) >= k
                                 {
-                                    record_mnp_orphan_prefix_subs(
-                                        &ck,
-                                        k,
-                                        bkt_cnt,
-                                        right_pos,
-                                        position,
-                                        &vn,
-                                        &mut prefix_bytes,
-                                        &mut prefix_key,
-                                        &mut raw_buf,
-                                        &mut up_sub_cnts,
-                                    );
+                                    if config.compat.consensus_bam_compat {
+                                        let req_mask = (1u32
+                                            .checked_shl(k as u32)
+                                            .unwrap_or(0)
+                                            .wrapping_sub(1))
+                                            as u16;
+                                        if (ck.up_duplex_mask & req_mask) != req_mask {
+                                            fold_non_duplex_up_cnt =
+                                                fold_non_duplex_up_cnt.saturating_add(bkt_cnt);
+                                        }
+                                    }
+                                    if config.compat.mnp_exact_right_fold {
+                                        record_mnp_orphan_prefix_subs(
+                                            &ck,
+                                            k,
+                                            bkt_cnt,
+                                            right_pos,
+                                            position,
+                                            &vn,
+                                            &mut prefix_bytes,
+                                            &mut prefix_key,
+                                            &mut raw_buf,
+                                            &mut up_sub_cnts,
+                                        );
+                                    }
                                 }
                                 let dst_ck =
                                     shift_mnp_context_key_upstream(ck, k, did_not_cover_pos);
@@ -6929,11 +6942,17 @@ pub fn adjust_mnp(
                     }
 
                     if keep_cnt == 0 {
+                        let mut tref_fold = tref_clone.clone();
+                        if fold_non_duplex_up_cnt > 0 {
+                            let max_dup =
+                                tref_fold.cnt.saturating_sub(fold_non_duplex_up_cnt).max(0) as u32;
+                            tref_fold.duplex_cnt = tref_fold.duplex_cnt.min(max_dup);
+                        }
                         if let Some(vars_on_pos) =
                             var_data.non_insertion_variants.get_mut(&position)
                         {
                             if let Some(vref_mut) = vars_on_pos.map.get_mut(&vn) {
-                                crate::variations::util::adj_cnt(vref_mut, &tref_clone, None);
+                                crate::variations::util::adj_cnt(vref_mut, &tref_fold, None);
                                 vref = vref_mut.clone();
                             }
                         }
@@ -6951,7 +6970,13 @@ pub fn adjust_mnp(
                             right_vars.map.shift_remove(&right);
                         }
                     } else if fold_cnt > 0 {
-                        let (fold_part, rem_part) = split_variation_exact(&tref_clone, fold_cnt);
+                        let (mut fold_part, rem_part) =
+                            split_variation_exact(&tref_clone, fold_cnt);
+                        if fold_non_duplex_up_cnt > 0 {
+                            let max_dup =
+                                fold_cnt.saturating_sub(fold_non_duplex_up_cnt).max(0) as u32;
+                            fold_part.duplex_cnt = fold_part.duplex_cnt.min(max_dup);
+                        }
                         if let Some(vars_on_pos) =
                             var_data.non_insertion_variants.get_mut(&position)
                         {
@@ -7801,6 +7826,7 @@ fn shift_mnp_context_key_upstream(
             up_seq,
             up_hq_mask: ck.up_hq_mask.checked_shr(k_u32).unwrap_or(0),
             up_cov_mask: ck.up_cov_mask.checked_shr(k_u32).unwrap_or(0),
+            up_duplex_mask: ck.up_duplex_mask.checked_shr(k_u32).unwrap_or(0),
             up_anchor_len,
             up_anchor_is_ref: ck.up_anchor_is_ref.checked_shr(k_u32).unwrap_or(0),
         }

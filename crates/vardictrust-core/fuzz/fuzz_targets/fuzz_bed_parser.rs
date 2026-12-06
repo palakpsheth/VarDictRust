@@ -10,6 +10,7 @@ use vardictrust_core::config::{
     Config, OrientationBiasConfig, VcfThreshold, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
     COMPAT_VARDICTJAVA_1_8_3,
 };
+use vardictrust_core::hotspot::{parse_hotspot_bytes, parse_hotspot_spec};
 use vardictrust_core::noise::{parse_noise_model_spec, NoiseModelConfig};
 use vardictrust_core::regions::{
     parse_bed_from_reader, parse_region_flag, resolve_preset_col_gene,
@@ -301,10 +302,12 @@ fuzz_target!(|data: &[u8]| {
         &chromosomes_lengths,
         zero_override,
     );
+    let _ = parse_hotspot_bytes(payload);
 
     if let Ok(region_str) = std::str::from_utf8(payload) {
         for (idx, line) in region_str.lines().take(8).enumerate() {
             let _ = parse_region_flag(line, &config, &chromosomes_lengths);
+            let _ = parse_hotspot_spec(line);
             if idx == 0 && line.len() <= 128 {
                 let hla_probe = format!("HLA-A*01:01:01:01:{line}");
                 let _ = parse_region_flag(&hla_probe, &config, &chromosomes_lengths);
