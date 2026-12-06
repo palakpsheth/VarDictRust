@@ -1,0 +1,1021 @@
+#!/usr/bin/env python3
+"""
+Red-Green TDD unit tests for benchmarks/clinical-v2-study/scripts/plane0_conveyor.py.
+
+Strict Grounding & Isolation Contract:
+- Pure Python 3 standard library only (zero PyPI dependencies).
+- Uses ONLY git-tracked real sequencing BAMs from
+  VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/*.bam
+  (ZERO synthetic reads or micro-BAM fixtures).
+- Writes all temporary test state strictly under
+  /mnt/media_backups/vardictrust-clinical-v2-study-cache/tmp.
+- Never launches or stops the live systemd daemon (systemctl/systemd-run calls
+  in CLI start/stop tests are mocked).
+"""
+
+from __future__ import annotations
+
+import ast
+import configparser
+import datetime
+import gzip
+import hashlib
+import http.server
+import importlib.util
+import json
+import os
+import pathlib
+import shlex
+import shutil
+import signal
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from unittest import mock
+
+STUDY_DIR = pathlib.Path(__file__).resolve().parent.parent
+REPO_ROOT = STUDY_DIR.parent.parent
+SCRIPT_PATH = STUDY_DIR / "scripts" / "plane0_conveyor.py"
+
+VARDICTJAVA_INT_BAMS_DIR = (
+    REPO_ROOT
+    / "VarDictJava"
+    / "src"
+    / "test"
+    / "resources"
+    / "com"
+    / "astrazeneca"
+    / "vardict"
+    / "integrationtests"
+)
+VARDICTJAVA_FASTAS_DIR = REPO_ROOT / "VarDictJava" / "testdata" / "fastas"
+
+STUDY_CACHE_ROOT = pathlib.Path("/mnt/media_backups/vardictrust-clinical-v2-study-cache")
+TEST_TMP_BASE = STUDY_CACHE_ROOT / "tmp"
+G4_TOOLS_BIN = pathlib.Path("/home/palak/miniconda3/envs/g4-tools/bin")
+FGUMI_BIN = G4_TOOLS_BIN / "fgumi"
+SAMTOOLS_BIN = str(G4_TOOLS_BIN / "samtools") if (G4_TOOLS_BIN / "samtools").exists() else "samtools"
+BWA_BIN = str(G4_TOOLS_BIN / "bwa") if (G4_TOOLS_BIN / "bwa").exists() else "bwa"
+
+
+def load_conveyor_module():
+    if not SCRIPT_PATH.exists():
+        raise FileNotFoundError(f"Missing implementation script: {SCRIPT_PATH}")
+    spec = importlib.util.spec_from_file_location("plane0_conveyor", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["plane0_conveyor"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _QuietHTTPHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        pass
+
+
+class _ReusableHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _prepare_real_hs37d5_aligned_bam(
+    src_bam: pathlib.Path,
+    ref_fa: pathlib.Path,
+    out_bam: pathlib.Path,
+    out_bai: pathlib.Path,
+    env: dict[str, str],
+) -> tuple[str, int]:
+    """
+    Reheader real 1000G NA12878 reads from git-tracked VarDictJava integrationtests
+    onto the exact @SQ dictionary of git-tracked VarDictJava/testdata/fastas/hs37d5.fa
+    without fabricating or altering a single sequencing read.
+    """
+    dict_txt = subprocess.check_output([SAMTOOLS_BIN, "dict", str(ref_fa)], text=True, env=env)
+    m5_contig_1 = ""
+    contig_limits: dict[str, int] = {}
+    hdr_lines: list[str] = []
+    for line in dict_txt.splitlines():
+        if line.startswith("@HD"):
+            hdr_lines.append("@HD\tVN:1.6\tSO:coordinate")
+        elif line.startswith("@SQ"):
+            hdr_lines.append(line)
+            fields = dict(tok.split(":", 1) for tok in line.split("\t")[1:] if ":" in tok)
+            contig_limits[fields["SN"]] = int(fields["LN"])
+            if fields["SN"] == "1":
+                m5_contig_1 = fields["M5"].lower()
+
+    orig_hdr = subprocess.check_output([SAMTOOLS_BIN, "view", "-H", str(src_bam)], text=True, env=env)
+    has_rg = False
+    for line in orig_hdr.splitlines():
+        if line.startswith("@RG"):
+            hdr_lines.append(line)
+            has_rg = True
+    if not has_rg:
+        hdr_lines.append("@RG\tID:SRR098401\tSM:NA12878\tPL:ILLUMINA")
+
+    raw_sam_lines = subprocess.check_output([SAMTOOLS_BIN, "view", str(src_bam)], text=True, env=env).splitlines()
+    kept_reads: list[str] = []
+    for rline in raw_sam_lines:
+        cols = rline.split("\t")
+        rname, pos_s, rnext, pnext_s = cols[2], cols[3], cols[6], cols[7]
+        if rname not in contig_limits:
+            continue
+        if int(pos_s) + len(cols[9]) > contig_limits[rname]:
+            continue
+        mate_contig = rname if rnext == "=" else rnext
+        if mate_contig != "*" and (mate_contig not in contig_limits or int(pnext_s) > contig_limits[mate_contig]):
+            continue
+        kept_reads.append(rline)
+
+    if not kept_reads:
+        raise AssertionError(f"Expected real reads in {src_bam} within {ref_fa} coordinates")
+
+    sam_tmp = out_bam.with_suffix(".reheader.sam")
+    sam_tmp.write_text("\n".join(hdr_lines + kept_reads) + "\n", encoding="utf-8")
+    subprocess.check_call([SAMTOOLS_BIN, "sort", "-o", str(out_bam), str(sam_tmp)], env=env)
+    sam_tmp.unlink()
+    subprocess.check_call([SAMTOOLS_BIN, "index", str(out_bam), str(out_bai)], env=env)
+    idx_out = subprocess.check_output([SAMTOOLS_BIN, "idxstats", "-X", str(out_bam), str(out_bai)], text=True, env=env)
+    mapped_total = sum(int(ln.split("\t")[2]) for ln in idx_out.splitlines() if ln.strip())
+    return m5_contig_1, mapped_total
+
+
+class TestPlane0Conveyor(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        TEST_TMP_BASE.mkdir(parents=True, exist_ok=True)
+        cls.na12878_bam = VARDICTJAVA_INT_BAMS_DIR / "NA12878.part1.1956957-1957177.bam"
+        cls.l861q_bam = VARDICTJAVA_INT_BAMS_DIR / "L861Q.bam"
+        cls.hs37d5_fa = VARDICTJAVA_FASTAS_DIR / "hs37d5.fa"
+        if not cls.na12878_bam.exists() or not cls.l861q_bam.exists() or not cls.hs37d5_fa.exists():
+            raise AssertionError("Missing required git-tracked VarDictJava integration BAM/FASTA resources")
+
+    def setUp(self):
+        self.mod = load_conveyor_module()
+        self._td = tempfile.TemporaryDirectory(dir=str(TEST_TMP_BASE), prefix="t_plane0_")
+        self.td_path = pathlib.Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_00_source_uses_only_vardictjava_bams_and_pure_stdlib(self):
+        # Verify both implementation and test suite are pure Python 3 stdlib
+        stdlib = set(getattr(sys, "stdlib_module_names", ()))
+        for py_path in (SCRIPT_PATH, pathlib.Path(__file__).resolve()):
+            src = py_path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top != "plane0_conveyor":
+                            self.assertIn(top, stdlib, f"Non-stdlib import {top} in {py_path}")
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    top = node.module.split(".")[0]
+                    if top != "plane0_conveyor":
+                        self.assertIn(top, stdlib, f"Non-stdlib import {top} in {py_path}")
+
+        # Verify zero string literals referencing micro-fixture directories
+        banned_dir = "/".join(("fixtures", "micro"))
+        my_tree = ast.parse(pathlib.Path(__file__).resolve().read_text(encoding="utf-8"))
+        for node in ast.walk(my_tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                self.assertNotIn(banned_dir, node.value)
+
+    def test_01_study_sandbox_env_isolates_to_media_backups_and_rejects_outside_paths(self):
+        # 1a. Accepts both $CACHE and $CACHE/prestage forms
+        cache_root = self.td_path / "study_cache"
+        sb_root = self.mod.StudySandboxEnv(cache_root)
+        sb_prestage = self.mod.StudySandboxEnv(cache_root / "prestage")
+        self.assertEqual(sb_root.study_cache_root, sb_prestage.study_cache_root)
+        self.assertEqual(sb_root.prestage_dir, cache_root.resolve() / "prestage")
+
+        env = sb_root.env
+        must_be_media_backups_keys = (
+            "HOME",
+            "TMPDIR",
+            "NCBI_SETTINGS",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "CONDA_PKGS_DIRS",
+            "BOTO_CONFIG",
+        )
+        for key in must_be_media_backups_keys:
+            self.assertIn(key, env, f"Missing {key} in StudySandboxEnv")
+            self.assertTrue(
+                env[key].startswith("/mnt/media_backups/"),
+                f"{key}={env[key]!r} must reside on /mnt/media_backups/",
+            )
+
+        # REF_CACHE & REF_PATH must reside on /mnt/media_backups without external HTTP fallback
+        for rkey in ("REF_CACHE", "REF_PATH"):
+            self.assertIn(rkey, env)
+            self.assertTrue(env[rkey].startswith("/mnt/media_backups/"))
+            self.assertNotIn("http://", env[rkey])
+            self.assertNotIn("https://", env[rkey])
+
+        # NCBI_SETTINGS must disable user repository caching into /home
+        ncbi_cfg = pathlib.Path(env["NCBI_SETTINGS"]).read_text(encoding="utf-8")
+        self.assertIn('/repository/user/cache-disabled="true"', ncbi_cfg.replace(" ", ""))
+
+        # JAVA_TOOL_OPTIONS memory & tmpdir caps
+        java_opts = env["JAVA_TOOL_OPTIONS"]
+        self.assertIn("-Xmx3500m", java_opts)
+        self.assertIn("-XX:MaxMetaspaceSize=384m", java_opts)
+        self.assertIn("-XX:+UseSerialGC", java_opts)
+        self.assertIn(f"-Djava.io.tmpdir={env['TMPDIR']}", java_opts)
+
+        # BOTO_CONFIG gsutil concurrency & state_dir isolation
+        cp = configparser.ConfigParser()
+        cp.read(env["BOTO_CONFIG"], encoding="utf-8")
+        self.assertTrue(cp.has_section("GSUtil"))
+        self.assertTrue(cp.get("GSUtil", "state_dir").startswith("/mnt/media_backups/"))
+        self.assertEqual(cp.get("GSUtil", "parallel_process_count"), "1")
+        self.assertEqual(cp.get("GSUtil", "parallel_thread_count"), "4")
+
+        # PATH prepends isolated study conda envs + read-only g4-tools/truvari-env + gsutil
+        path_entries = env["PATH"].split(os.pathsep)
+        expected_prefix = [
+            str(cache_root.resolve() / "conda-cli" / "bin"),
+            str(cache_root.resolve() / "conda-strelka2" / "bin"),
+            str(cache_root.resolve() / "conda-clair3" / "bin"),
+            "/home/palak/miniconda3/envs/g4-tools/bin",
+            "/home/palak/miniconda3/envs/truvari-env/bin",
+            "/home/palak/google-cloud-sdk/bin",
+        ]
+        self.assertEqual(path_entries[:6], expected_prefix)
+
+        # 1b. Rejects paths outside /mnt/media_backups (including symlink escapes)
+        for forbidden in ("/tmp/plane0_bad", "/home/palak/plane0_bad", "/var/tmp/bad", "/mnt/plex/bad", "/"):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {forbidden}"):
+                self.mod.StudySandboxEnv(forbidden)
+
+        escape_link = self.td_path / "symlink_to_root_tmp"
+        os.symlink("/tmp", escape_link)
+        with self.assertRaises(ValueError):
+            self.mod.StudySandboxEnv(escape_link / "escaped_cache")
+
+    def test_02_dynamic_statvfs_guard_subtracts_est_dest_plus_est_tmp(self):
+        gib = 1024**3
+        # Default floors: min_free_gb=300.0, min_avail_mem_gb=4.0
+        # Free=340 GiB: subtracting est_dest (25 GiB) alone leaves 315 GiB (>=300),
+        # but subtracting est_dest + est_tmp (25 + 20 = 45 GiB) leaves 295 GiB (<300) -> MUST PAUSE!
+        ok_disk, msg_disk = self.mod.evaluate_headroom(
+            free_disk_bytes=340 * gib,
+            avail_mem_bytes=8 * gib,
+            est_dest_bytes=25 * gib,
+            est_tmp_bytes=20 * gib,
+        )
+        self.assertFalse(ok_disk)
+        self.assertIn("DISK", msg_disk.upper())
+
+        # Free=350 GiB - (25 + 20) = 305 GiB >= 300.0 GiB, Mem=4.5 GiB >= 4.0 GiB -> OK
+        ok_pass, msg_pass = self.mod.evaluate_headroom(
+            free_disk_bytes=350 * gib,
+            avail_mem_bytes=int(4.5 * gib),
+            est_dest_bytes=25 * gib,
+            est_tmp_bytes=20 * gib,
+        )
+        self.assertTrue(ok_pass, msg_pass)
+        self.assertEqual(msg_pass, "OK")
+
+        # Mem=3.8 GiB < 4.0 GiB default floor -> MUST PAUSE!
+        ok_mem, msg_mem = self.mod.evaluate_headroom(
+            free_disk_bytes=600 * gib,
+            avail_mem_bytes=int(3.8 * gib),
+            est_dest_bytes=1 * gib,
+            est_tmp_bytes=1 * gib,
+        )
+        self.assertFalse(ok_mem)
+        self.assertIn("MEM", msg_mem.upper())
+
+        # Verify live check_statvfs_headroom queries os.statvfs dynamically
+        fake_vfs = os.statvfs_result((4096, 4096, 250_000_000, 85_000_000, 85_000_000, 1000, 900, 900, 0, 255))
+        # 85_000_000 * 4096 = ~324.25 GiB free; est_dest=15G + est_tmp=15G -> 294.25 GiB < 300 GiB
+        with mock.patch.object(self.mod.os, "statvfs", return_value=fake_vfs) as m_vfs, mock.patch.object(
+            self.mod, "read_mem_available_bytes", return_value=8 * gib
+        ):
+            ok_dyn, msg_dyn = self.mod.check_statvfs_headroom(
+                self.td_path,
+                est_dest_bytes=15 * gib,
+                est_tmp_bytes=15 * gib,
+            )
+            m_vfs.assert_called_once()
+            self.assertFalse(ok_dyn)
+            self.assertIn("DISK", msg_dyn.upper())
+
+    def test_03_serialized_native_rust_fgumi_builder_no_jvm_post_bwa_zero_uncompressed_fastq(self):
+        self.assertTrue(FGUMI_BIN.exists(), f"Expected native Rust fgumi at {FGUMI_BIN}")
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "fgumi_cache")
+
+        # Part A: Inspect generated serialized commands for all 3 fgumi recipes + SRA streaming recipes
+        for recipe in ("SRA_FGUMI_DUPLEX_CRAM", "SRA_FGUMI_SIMPLEX_CRAM", "SRA_TECH_FGUMI_SIMPLEX_CRAM"):
+            read_struct = "+T 10M +T" if recipe == "SRA_TECH_FGUMI_SIMPLEX_CRAM" else "8M+T 8M+T"
+            steps = self.mod.build_fgumi_serialized_steps(
+                recipe=recipe,
+                sra_path=self.td_path / "SRR9999999.sra",
+                work_dir=self.td_path / f"work_{recipe}",
+                ref_fasta=self.hs37d5_fa,
+                bwa_prefix=self.hs37d5_fa,
+                out_cram=self.td_path / f"{recipe}.cram",
+                sample_name="SAMPLE1",
+                library_id=f"LIB_{recipe}",
+                umi_read_structure=read_struct,
+                fgumi_bin=str(FGUMI_BIN),
+            )
+            self.assertGreaterEqual(len(steps), 8)
+
+            saw_bwa_indices: list[int] = []
+            saw_fgumi_sort = False
+            saw_sra_unlink = False
+            for idx, step in enumerate(steps):
+                rendered = step.rendered_command()
+                # Zero uncompressed .fastq / .fq files anywhere in step commands or outputs
+                for tok in step.tokens():
+                    if tok.endswith((".fastq", ".fq")):
+                        self.fail(f"Uncompressed FASTQ path forbidden on disk in {recipe}: {tok}")
+                if str(FGUMI_BIN) in rendered or "fgumi" in rendered:
+                    for banned_jvm in ("-Xmx", "-Xms", "-XX:", "-Djava", "java ", "fgbio"):
+                        self.assertNotIn(banned_jvm, rendered, f"JVM flag {banned_jvm} passed to Rust fgumi: {rendered}")
+                    # Never co-run bwa mem and fgumi in the same piped shell command!
+                    self.assertNotIn("bwa mem", rendered, f"fgumi must not run concurrently in a pipe with bwa mem: {rendered}")
+                if "fgumi" in rendered and " sort " in f" {rendered} ":
+                    saw_fgumi_sort = True
+                    self.assertIn("-@", rendered)
+                    self.assertIn("4", rendered)
+                    self.assertIn("-m", rendered)
+                    self.assertIn("512M", rendered)
+                if "bwa mem" in rendered or (BWA_BIN in rendered and " mem " in rendered):
+                    saw_bwa_indices.append(idx)
+                if step.unlink_paths and any(str(p).endswith(".sra") for p in step.unlink_paths):
+                    saw_sra_unlink = True
+
+            self.assertTrue(saw_fgumi_sort, f"Expected fgumi sort -@ 4 -m 512M in {recipe}")
+            self.assertGreaterEqual(len(saw_bwa_indices), 1, f"Expected serialized bwa mem step in {recipe}")
+            self.assertTrue(saw_sra_unlink, f"Expected immediate .sra unlink after fasterq-dump in {recipe}")
+            # Confirm post-alignment fgumi steps strictly follow bwa mem exit
+            first_bwa = saw_bwa_indices[0]
+            post_bwa_fgumi = [
+                i for i in range(first_bwa + 1, len(steps)) if "fgumi" in steps[i].rendered_command()
+            ]
+            self.assertTrue(post_bwa_fgumi, "Expected fgumi sort/zipper/group/consensus steps AFTER bwa mem exits")
+
+        # Also check SRA_STREAM_BWA_CRAM & SRA_STREAM_MINIMAP2_SR_CRAM stream fasterq-dump --stdout directly
+        for stream_recipe, expected_aligner in (
+            ("SRA_STREAM_BWA_CRAM", "bwa mem"),
+            ("SRA_STREAM_MINIMAP2_SR_CRAM", "minimap2"),
+        ):
+            s_steps = self.mod.build_sra_align_steps(
+                recipe=stream_recipe,
+                sra_path=self.td_path / "SRR1111111.sra",
+                work_dir=self.td_path / f"work_{stream_recipe}",
+                ref_fasta=self.hs37d5_fa,
+                align_index=self.hs37d5_fa,
+                out_cram=self.td_path / f"{stream_recipe}.cram",
+                sample_name="SAMPLE_SR",
+                library_id=stream_recipe,
+            )
+            first_cmd = s_steps[0].rendered_command()
+            self.assertIn("fasterq-dump", first_cmd)
+            self.assertIn("--stdout", first_cmd)
+            self.assertIn(expected_aligner, first_cmd)
+            for st in s_steps:
+                for tok in st.tokens():
+                    self.assertFalse(tok.endswith((".fastq", ".fq")), f"Uncompressed FASTQ forbidden: {tok}")
+
+        # Part B: Execute REAL native-Rust fgumi + bwa mem + samtools end-to-end on real NA12878 reads!
+        real_work = self.td_path / "live_fgumi_e2e"
+        real_work.mkdir(parents=True, exist_ok=True)
+        local_ref = real_work / "hs37d5.fa"
+        shutil.copy2(self.hs37d5_fa, local_ref)
+        subprocess.check_call([SAMTOOLS_BIN, "faidx", str(local_ref)], env=sandbox.env)
+        dict_out = subprocess.check_output([SAMTOOLS_BIN, "dict", str(local_ref)], env=sandbox.env)
+        (real_work / "hs37d5.dict").write_bytes(dict_out)
+        local_ref.with_name("hs37d5.fa.dict").write_bytes(dict_out)
+        subprocess.check_call([BWA_BIN, "index", str(local_ref)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=sandbox.env)
+
+        # Extract real paired-end reads from git-tracked NA12878.part1.1956957-1957177.bam to .fq.gz (no .fastq!)
+        reheadered_bam = real_work / "na12878_real.bam"
+        reheadered_bai = real_work / "na12878_real.bam.bai"
+        _prepare_real_hs37d5_aligned_bam(self.na12878_bam, local_ref, reheadered_bam, reheadered_bai, sandbox.env)
+        interleaved_fq_gz = real_work / "na12878_interleaved.fq.gz"
+        collate_cmd = (
+            f"set -o pipefail; "
+            f"{shlex.quote(SAMTOOLS_BIN)} collate -u -O {shlex.quote(str(reheadered_bam))} {shlex.quote(str(real_work / 'col'))} | "
+            f"{shlex.quote(SAMTOOLS_BIN)} fastq -1 /dev/null -2 /dev/null -0 /dev/null -s /dev/null -N - >/dev/null 2>&1 || true"
+        )
+        _ = collate_cmd
+        # Proper paired interleaved extraction keeping only complete pairs from real NA12878 BAM
+        pair_cmd = (
+            f"set -o pipefail; "
+            f"{shlex.quote(SAMTOOLS_BIN)} view -b -f 0x3 -F 0x900 {shlex.quote(str(reheadered_bam))} | "
+            f"{shlex.quote(SAMTOOLS_BIN)} collate -u -O - {shlex.quote(str(real_work / 'colpair'))} | "
+            f"{shlex.quote(SAMTOOLS_BIN)} fastq -N -0 /dev/null -s /dev/null - | "
+            f"pigz -1 > {shlex.quote(str(interleaved_fq_gz))}"
+        )
+        subprocess.check_call(["bash", "-c", pair_cmd], env=sandbox.env)
+
+        out_duplex_cram = real_work / "na12878_consensus.cram"
+        exec_events: list[tuple[str, float, float]] = []
+        ok_fg, msg_fg = self.mod.run_fgumi_from_interleaved_fq_gz(
+            recipe="SRA_FGUMI_SIMPLEX_CRAM",
+            interleaved_fq_gz=interleaved_fq_gz,
+            work_dir=real_work / "fgumi_run",
+            ref_fasta=local_ref,
+            bwa_prefix=local_ref,
+            out_cram=out_duplex_cram,
+            sample_name="NA12878",
+            library_id="NA12878_LIB",
+            umi_read_structure="6M+T 6M+T",
+            min_reads=1,
+            fgumi_bin=str(FGUMI_BIN),
+            env=sandbox.env,
+            event_log=exec_events,
+        )
+        self.assertTrue(ok_fg, msg_fg)
+        self.assertTrue(out_duplex_cram.exists())
+        self.assertTrue(pathlib.Path(str(out_duplex_cram) + ".crai").exists())
+        subprocess.check_call([SAMTOOLS_BIN, "quickcheck", str(out_duplex_cram)], env=sandbox.env)
+
+        # Verify consensus read tags (cD/cd/ce) were emitted by real native-Rust fgumi
+        sam_body = subprocess.check_output([SAMTOOLS_BIN, "view", str(out_duplex_cram)], text=True, env=sandbox.env)
+        self.assertTrue(len(sam_body.splitlines()) > 0, "Expected mapped consensus reads in output CRAM")
+        self.assertIn("cD:i:", sam_body)
+
+        # Verify strict non-overlapping execution timestamps: every bwa step ended <= next fgumi step start
+        for idx in range(len(exec_events) - 1):
+            cur_label, _cur_s, cur_e = exec_events[idx]
+            nxt_label, nxt_s, _nxt_e = exec_events[idx + 1]
+            self.assertLessEqual(cur_e, nxt_s + 1e-6, f"{cur_label} overlapped with {nxt_label}")
+
+        # Zero uncompressed .fastq / .fq files anywhere under real_work
+        uncompressed = list(real_work.rglob("*.fastq")) + list(real_work.rglob("*.fq"))
+        self.assertEqual(uncompressed, [])
+
+    def test_04_samtools_view_exome_slicer_and_sq_m5_idxstats_validator_on_real_vardictjava_bams(self):
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "slice_cache")
+        work = self.td_path / "slice_work"
+        bam_dir = work / "remote_bam_dir"
+        bai_dir = work / "local_bai_dir"
+        bam_dir.mkdir(parents=True, exist_ok=True)
+        bai_dir.mkdir(parents=True, exist_ok=True)
+
+        src_bam = bam_dir / "NA12878_real.bam"
+        detached_bai = bai_dir / "NA12878_real_custom.bai"
+        m5_chr1, total_mapped = _prepare_real_hs37d5_aligned_bam(
+            self.na12878_bam, self.hs37d5_fa, src_bam, detached_bai, sandbox.env
+        )
+        self.assertGreater(total_mapped, 100)
+
+        bed_path = work / "exome_slice.bed"
+        bed_path.write_text("1\t1956950\t1957050\n", encoding="utf-8")
+        sliced_cram = work / "sliced_exome.cram"
+
+        recorded_cmds: list[list[str]] = []
+        ok_slice, msg_slice = self.mod.slice_bam_exome_to_cram(
+            bam_source=src_bam,
+            bai_path=detached_bai,
+            bed_path=bed_path,
+            ref_fasta=self.hs37d5_fa,
+            out_cram=sliced_cram,
+            env=sandbox.env,
+            cmd_recorder=recorded_cmds,
+        )
+        self.assertTrue(ok_slice, msg_slice)
+        self.assertEqual(len(recorded_cmds), 1)
+        cmd = recorded_cmds[0]
+        # Verify exact samtools view -M -L <bed> -X <bam> <bai> -T <ref> -O cram,version=3.1 flags
+        self.assertIn("-M", cmd)
+        self.assertIn("-L", cmd)
+        self.assertIn(str(bed_path), cmd)
+        x_idx = cmd.index("-X")
+        self.assertEqual(cmd[x_idx + 1], str(src_bam))
+        self.assertEqual(cmd[x_idx + 2], str(detached_bai))
+        self.assertIn("-T", cmd)
+        self.assertIn(str(self.hs37d5_fa), cmd)
+        self.assertIn("cram,version=3.1", cmd)
+
+        # Compute exact expected sliced mapped count directly with samtools idxstats
+        idx_lines = subprocess.check_output([SAMTOOLS_BIN, "idxstats", str(sliced_cram)], text=True, env=sandbox.env).splitlines()
+        sliced_mapped = sum(int(ln.split("\t")[2]) for ln in idx_lines if ln.strip())
+        self.assertGreater(sliced_mapped, 0)
+
+        # Positive validation: matching @SQ M5 & exact idxstats read count
+        ok_val, msg_val = self.mod.validate_cram_or_bam(
+            sliced_cram,
+            expected_sq_md5={"1": m5_chr1},
+            expected_mapped_reads=sliced_mapped,
+            env=sandbox.env,
+        )
+        self.assertTrue(ok_val, msg_val)
+
+        # Negative validation 1: @SQ M5 mismatch must be caught!
+        ok_bad_m5, msg_bad_m5 = self.mod.validate_cram_or_bam(
+            sliced_cram,
+            expected_sq_md5={"1": "deadbeef" * 4},
+            expected_mapped_reads=sliced_mapped,
+            env=sandbox.env,
+        )
+        self.assertFalse(ok_bad_m5)
+        self.assertIn("M5", msg_bad_m5)
+
+        # Negative validation 2: samtools idxstats read-count mismatch must be caught!
+        ok_bad_cnt, msg_bad_cnt = self.mod.validate_cram_or_bam(
+            sliced_cram,
+            expected_sq_md5={"1": m5_chr1},
+            expected_mapped_reads=sliced_mapped + 17,
+            env=sandbox.env,
+        )
+        self.assertFalse(ok_bad_cnt)
+        self.assertIn("idxstats", msg_bad_cnt.lower())
+
+        # Negative validation 3: also verify on a second real git-tracked VarDictJava BAM (L861Q.bam lacks M5 tag)
+        ok_missing_m5, msg_missing_m5 = self.mod.validate_cram_or_bam(
+            self.l861q_bam,
+            expected_sq_md5={"chr7": "12345678" * 4},
+            env=sandbox.env,
+        )
+        self.assertFalse(ok_missing_m5)
+        self.assertIn("M5", msg_missing_m5)
+
+    def test_05_url_hash_part_isolation_and_sweep_tmp_preserves_verified_a1_cram_and_static(self):
+        # 5a. URL-hash .part collision isolation (<name>.<url_sha8>.part) + User-Agent: VarDictRust-Bench/1.0
+        tmp_dir = self.td_path / "dl_tmp"
+        url1 = "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR6109255/SRR6109255"
+        url2 = "https://ftp-trace.ncbi.nlm.nih.gov/sra/SRR6109255/SRR6109255"
+        p1 = self.mod.make_url_part_path(tmp_dir, "SRR6109255.sra", url1)
+        p2 = self.mod.make_url_part_path(tmp_dir, "SRR6109255.sra", url2)
+        sha1 = hashlib.sha256(url1.encode("utf-8")).hexdigest()[:8]
+        sha2 = hashlib.sha256(url2.encode("utf-8")).hexdigest()[:8]
+        self.assertEqual(p1.name, f"SRR6109255.sra.{sha1}.part")
+        self.assertEqual(p2.name, f"SRR6109255.sra.{sha2}.part")
+        self.assertNotEqual(p1, p2)
+        self.assertEqual(self.mod.USER_AGENT, "VarDictRust-Bench/1.0")
+
+        # 5b. sweep-tmp exact behavior on simulated prestage layout using real VarDictJava BAM payloads
+        sim_cache = self.td_path / "sim_study_cache"
+        prestage = sim_cache / "prestage"
+        for sub in ("tmp", "a1_fastq/C06-D1", "a1_cram", "static/ref", "static/truth", "a1_local"):
+            (prestage / sub).mkdir(parents=True, exist_ok=True)
+
+        real_bytes = self.l861q_bam.read_bytes()
+        real_bai_bytes = pathlib.Path(str(self.l861q_bam) + ".bai").read_bytes()
+
+        # Populate tmp/ and a1_fastq/ (must be 100% purged)
+        (prestage / "tmp" / "P3_partial.fastq.gz.part").write_bytes(b"PARTIAL_TMP_DATA" * 100)
+        (prestage / "tmp" / "P3_partial.fastq.gz.part.aria2").write_bytes(b"ARIA2")
+        (prestage / "a1_fastq" / "C06-D1" / "SRR13224707_1.fastq.gz").write_bytes(b"\x1f\x8bFASTQ_HOARD" * 100)
+
+        # Populate a1_cram/:
+        # 2 orphan HPC1_*.crai missing their .cram -> MUST BE DELETED
+        orphan1 = prestage / "a1_cram" / "HPC1_AFR_HG02723_HG02723.final.cram.crai"
+        orphan2 = prestage / "a1_cram" / "HPC1_AMR_HG00733_HG00733.final.cram.crai"
+        orphan1.write_bytes(real_bai_bytes)
+        orphan2.write_bytes(real_bai_bytes)
+
+        # Complete HPC1_AFR_NA19240_NA19240.final.cram{,.crai} -> MUST BE KEPT!
+        na19240_cram = prestage / "a1_cram" / "HPC1_AFR_NA19240_NA19240.final.cram"
+        na19240_crai = prestage / "a1_cram" / "HPC1_AFR_NA19240_NA19240.final.cram.crai"
+        na19240_cram.write_bytes(real_bytes)
+        na19240_crai.write_bytes(real_bai_bytes)
+
+        # C10-D3_HG005_mrna.grch38.cram{,.crai} -> MUST BE RENAMED to C17-D2_HG005_gm24631.mrna.grch38.cram{,.crai}!
+        old_hg005_cram = prestage / "a1_cram" / "C10-D3_HG005_mrna.grch38.cram"
+        old_hg005_crai = prestage / "a1_cram" / "C10-D3_HG005_mrna.grch38.cram.crai"
+        old_hg005_cram.write_bytes(real_bytes)
+        old_hg005_crai.write_bytes(real_bai_bytes)
+
+        # Other staged a1_cram & static files -> MUST BE PRESERVED 100%!
+        other_cram = prestage / "a1_cram" / "C04-D2_WES_FD_T_1.cram"
+        other_crai = prestage / "a1_cram" / "C04-D2_WES_FD_T_1.cram.crai"
+        other_cram.write_bytes(real_bytes)
+        other_crai.write_bytes(real_bai_bytes)
+        static_ref = prestage / "static" / "ref" / "hs37d5.fa.gz"
+        static_truth = prestage / "static" / "truth" / "HG002_v5.0q.vcf.gz"
+        with gzip.open(static_ref, "wb") as gf:
+            gf.write(b">1\nACGT\n")
+        with gzip.open(static_truth, "wb") as gf:
+            gf.write(b"##fileformat=VCFv4.2\n")
+
+        report = self.mod.sweep_prestage_cache(sim_cache)
+        self.assertGreater(report["reclaimed_bytes"], 0)
+        self.assertEqual(list((prestage / "tmp").iterdir()), [])
+        self.assertFalse((prestage / "a1_fastq").exists())
+
+        # Orphans deleted, NA19240 kept!
+        self.assertFalse(orphan1.exists())
+        self.assertFalse(orphan2.exists())
+        self.assertTrue(na19240_cram.exists())
+        self.assertTrue(na19240_crai.exists())
+        self.assertEqual(na19240_cram.read_bytes(), real_bytes)
+
+        # C10-D3 renamed to C17-D2!
+        new_hg005_cram = prestage / "a1_cram" / "C17-D2_HG005_gm24631.mrna.grch38.cram"
+        new_hg005_crai = prestage / "a1_cram" / "C17-D2_HG005_gm24631.mrna.grch38.cram.crai"
+        self.assertFalse(old_hg005_cram.exists())
+        self.assertFalse(old_hg005_crai.exists())
+        self.assertTrue(new_hg005_cram.exists())
+        self.assertTrue(new_hg005_crai.exists())
+        self.assertEqual(new_hg005_cram.read_bytes(), real_bytes)
+
+        # 100% of verified a1_cram and static preserved; idempotent on second run with --cache-dir=$CACHE/prestage
+        self.assertTrue(other_cram.exists())
+        self.assertTrue(other_crai.exists())
+        self.assertTrue(static_ref.exists())
+        self.assertTrue(static_truth.exists())
+        report2 = self.mod.sweep_prestage_cache(prestage)
+        self.assertEqual(report2["reclaimed_bytes"], 0)
+        self.assertTrue(na19240_cram.exists())
+        self.assertTrue(new_hg005_cram.exists())
+
+    def test_06_projected_blackout_sleep_and_sigterm_process_group_killpg_cleanup(self):
+        # 6a. Projected [now, now + est_duration_sec] vs 03:35-05:20 local blackout window
+        # Finishes at 03:30 (< 03:35) -> no sleep
+        in_blk, wait_s = self.mod.compute_projected_blackout_sleep(
+            datetime.datetime(2026, 12, 6, 3, 10, 0),
+            est_duration_sec=1200,
+        )
+        self.assertFalse(in_blk)
+        self.assertEqual(wait_s, 0)
+
+        # Starts at 03:20 + 20m -> projected 03:40 overlaps 03:35-05:20 -> sleeps 7200s until 05:20!
+        in_proj, wait_proj = self.mod.compute_projected_blackout_sleep(
+            datetime.datetime(2026, 12, 6, 3, 20, 0),
+            est_duration_sec=1200,
+        )
+        self.assertTrue(in_proj)
+        self.assertEqual(wait_proj, 2 * 3600)
+
+        # Already inside 03:35-05:20 at 03:35:00 -> sleeps 6300s until 05:20:00
+        in_now, wait_now = self.mod.compute_projected_blackout_sleep(
+            datetime.datetime(2026, 12, 6, 3, 35, 0),
+            est_duration_sec=60,
+        )
+        self.assertTrue(in_now)
+        self.assertEqual(wait_now, 6300)
+
+        # Midnight wraparound: 23:50 + 4h (14400s) -> projected 03:50 tomorrow overlaps 03:35-05:20 tomorrow!
+        in_wrap, wait_wrap = self.mod.compute_projected_blackout_sleep(
+            datetime.datetime(2026, 12, 6, 23, 50, 0),
+            est_duration_sec=14400,
+        )
+        self.assertTrue(in_wrap)
+        self.assertEqual(wait_wrap, 5 * 3600 + 30 * 60)
+
+        # 05:20:00 + 1h -> 06:20:00 -> no overlap
+        in_after, wait_after = self.mod.compute_projected_blackout_sleep(
+            datetime.datetime(2026, 12, 6, 5, 20, 0),
+            est_duration_sec=3600,
+        )
+        self.assertFalse(in_after)
+        self.assertEqual(wait_after, 0)
+
+        # 6b. SIGTERM process-group (os.killpg) cleanup kills entire child pipeline & cleans .part files
+        supervisor = self.mod.ProcessGroupSupervisor()
+        stale_part = self.td_path / "active_download.abc12345.part"
+        stale_part.write_bytes(b"IN_FLIGHT_BYTES")
+        supervisor.register_temp_path(stale_part)
+
+        pid_file = self.td_path / "grandchild.pid"
+        py_snippet = (
+            f"import os, pathlib, time; "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+            f"time.sleep(30)"
+        )
+        shell_script = f"{shlex.quote(sys.executable)} -c {shlex.quote(py_snippet)} & wait"
+        proc = supervisor.popen(["bash", "-c", shell_script])
+        self.addCleanup(supervisor.terminate_all)
+        pgid = os.getpgid(proc.pid)
+        self.assertEqual(pgid, proc.pid, "Child must run in its own process group (start_new_session=True)")
+
+        deadline = time.time() + 5.0
+        while not pid_file.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pid_file.exists(), "Expected grandchild process to record PID")
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+        with mock.patch.object(self.mod.os, "killpg", wraps=os.killpg) as spy_killpg:
+            supervisor.terminate_all(sig=signal.SIGTERM)
+            spy_killpg.assert_any_call(pgid, signal.SIGTERM)
+
+        proc.wait(timeout=5.0)
+        time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+        self.assertFalse(stale_part.exists(), "Registered .part file must be unlinked on SIGTERM cleanup")
+
+    def test_07_systemd_start_cli_and_schema_v2_worker_and_verify(self):
+        cache_root = self.td_path / "cli_cache"
+        serve_dir = self.td_path / "http_serve"
+        serve_dir.mkdir(parents=True, exist_ok=True)
+
+        gz_asset = serve_dir / "panel.bed.gz"
+        with gzip.open(gz_asset, "wb") as gf:
+            gf.write(b"chr1\t100\t200\n")
+        gz_md5 = hashlib.md5(gz_asset.read_bytes()).hexdigest()
+
+        # Verify systemd-run command shape WITHOUT launching live daemon
+        dummy_manifest = cache_root / "dummy_manifest.json"
+        dummy_manifest.parent.mkdir(parents=True, exist_ok=True)
+        dummy_manifest.write_text(json.dumps({"schema_version": 2, "items": []}), encoding="utf-8")
+
+        captured_runs: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured_runs.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+            rc = self.mod.main(["start", "--cache-dir", str(cache_root), "--manifest", str(dummy_manifest)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(
+            any("vardictrust-a1-prestage" in " ".join(c) and "stop" in c for c in captured_runs),
+            "start must stop legacy vardictrust-a1-prestage unit",
+        )
+        systemd_cmds = [c for c in captured_runs if "systemd-run" in c]
+        self.assertEqual(len(systemd_cmds), 1)
+        scmd = systemd_cmds[0]
+        for expected_tok in (
+            "--unit=vardictrust-plane0-conveyor",
+            "--slice=system.slice",
+            f"--uid={os.getuid()}",
+            f"--gid={os.getgid()}",
+            "--collect",
+            "MemoryMax=7G",
+            "MemorySwapMax=1G",
+            "Nice=19",
+            "IOSchedulingClass=idle",
+        ):
+            self.assertIn(expected_tok, scmd)
+
+        # End-to-end schema_version:2 worker + verify over local HTTP using real VarDictJava BAM
+        handler = lambda *a, **kw: _QuietHTTPHandler(*a, directory=str(serve_dir), **kw)
+        with _ReusableHTTPServer(("127.0.0.1", 0), handler) as httpd:
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            manifest_v2 = {
+                "schema_version": 2,
+                "description": "Test schema v2 manifest",
+                "min_free_gb": 0.001,
+                "min_avail_mem_gb": 0.01,
+                "blackout_window_local": {"start": "03:35", "end": "05:20"},
+                "prebake_pods": ["P0", "P1", "P2"],
+                "references": {
+                    "GRCh38.d1.vd1": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                    "GRCh38_GIABv3": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                    "GRCh38.d1.vd1_plus_IS_decoys": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                    "hs37d5": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                },
+                "items": [
+                    {
+                        "id": "P0_real_bam_symlink",
+                        "pod_id": "P0",
+                        "dataset_id": "STATIC",
+                        "retain_until_pod": "PERMANENT",
+                        "transform_recipe": "INPLACE_SYMLINK",
+                        "source_path": str(self.l861q_bam),
+                        "dest": "a1_local/L861Q.bam",
+                        "est_dest_bytes": 0,
+                        "est_tmp_bytes": 0,
+                        "est_duration_sec": 1,
+                    },
+                    {
+                        "id": "P1_static_bed_gz",
+                        "pod_id": "P1",
+                        "dataset_id": "C02-D1",
+                        "retain_until_pod": "P1",
+                        "transform_recipe": "STATIC_DOWNLOAD",
+                        "urls": [f"{base_url}/panel.bed.gz"],
+                        "md5": gz_md5,
+                        "dest": "static/strat/panel.bed.gz",
+                        "est_dest_bytes": gz_asset.stat().st_size,
+                        "est_tmp_bytes": gz_asset.stat().st_size,
+                        "est_duration_sec": 2,
+                    },
+                    {
+                        "id": "P3_deferred_wgs",
+                        "pod_id": "P3",
+                        "dataset_id": "C01-D1",
+                        "retain_until_pod": "P4",
+                        "transform_recipe": "STATIC_DOWNLOAD",
+                        "urls": [f"{base_url}/nonexistent_p3.cram"],
+                        "dest": "pods/P3/deferred.cram",
+                        "est_dest_bytes": 100,
+                        "est_tmp_bytes": 100,
+                        "est_duration_sec": 5,
+                    },
+                ],
+            }
+            mpath = cache_root / "manifest_v2.json"
+            mpath.write_text(json.dumps(manifest_v2), encoding="utf-8")
+
+            summary = self.mod.run_conveyor_worker(
+                cache_dir=cache_root,
+                manifest_path=mpath,
+                min_free_gb=0.001,
+                min_avail_mem_gb=0.01,
+                ignore_blackout=True,
+            )
+            httpd.shutdown()
+
+        self.assertEqual(summary["completed"], 2)
+        self.assertEqual(summary["failed"], 0)
+        self.assertTrue((cache_root / "prestage" / "a1_local" / "L861Q.bam").is_symlink())
+        self.assertTrue((cache_root / "prestage" / "static" / "strat" / "panel.bed.gz").exists())
+        self.assertFalse((cache_root / "prestage" / "pods" / "P3" / "deferred.cram").exists())
+
+        ok_ver, ver_report = self.mod.verify_manifest_and_cache(
+            cache_dir=cache_root,
+            manifest_path=mpath,
+            allow_partial_matrix=True,
+        )
+        self.assertTrue(ok_ver, ver_report)
+        self.assertEqual(ver_report["staged_valid"], 2)
+        self.assertEqual(ver_report["pending_unstaged"], 1)
+
+        verify_rc = self.mod.main(
+            ["verify", "--cache-dir", str(cache_root), "--manifest", str(mpath), "--allow-partial-matrix"]
+        )
+        self.assertEqual(verify_rc, 0)
+
+    def test_08_razf_gunzip_zip_decoys_sorted_liftover_and_auto_bwa_index(self):
+        cache_root = self.td_path / "p0_fixes_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root)
+        prestage = sandbox.prestage_dir
+        (prestage / "static" / "ref").mkdir(parents=True, exist_ok=True)
+        (prestage / "static" / "truth").mkdir(parents=True, exist_ok=True)
+
+        # Read real FASTA sequence slice from git-tracked VarDictJava hs37d5.fa
+        real_fa_slice = subprocess.check_output(
+            [SAMTOOLS_BIN, "faidx", str(self.hs37d5_fa), "11:1-600"],
+            text=True,
+            env=sandbox.env,
+        ).replace(">11:1-600", ">chr11")
+
+        # 1) RAZF-style hs37d5.fa.gz (gzip stream + binary RAZF block-index trailer -> pigz rc=2)
+        razf_path = prestage / "static" / "ref" / "hs37d5.fa.gz"
+        gz_member = gzip.compress(real_fa_slice.encode("ascii"), compresslevel=1)
+        razf_trailer = b"RAZF_INDEX_BINARY_TRAILER\x00\x01\x02\x03\xff" * 8
+        razf_path.write_bytes(gz_member + razf_trailer)
+
+        # 2) Base ref symlinked from an external read-only source dir (must NEVER write .bwt there!)
+        ro_external_dir = self.td_path / "readonly_external_ref"
+        ro_external_dir.mkdir(parents=True, exist_ok=True)
+        ext_giab_fa = ro_external_dir / "GRCh38_GIABv3.fasta"
+        ext_giab_fa.write_text(real_fa_slice, encoding="utf-8")
+        subprocess.check_call([SAMTOOLS_BIN, "faidx", str(ext_giab_fa)], env=sandbox.env)
+
+        giab_link = prestage / "static" / "ref" / "GRCh38_GIABv3.fasta"
+        os.symlink(ext_giab_fa, giab_link)
+        os.symlink(pathlib.Path(str(ext_giab_fa) + ".fai"), pathlib.Path(str(giab_link) + ".fai"))
+
+        base_d1_fa = prestage / "static" / "ref" / "GRCh38.d1.vd1.fa"
+        base_d1_fa.write_text(real_fa_slice, encoding="utf-8")
+        subprocess.check_call([SAMTOOLS_BIN, "faidx", str(base_d1_fa)], env=sandbox.env)
+
+        # 3) AccuGenomics_SIST_REFS.zip containing nested ISREF.IS.fasta decoy
+        sist_zip = prestage / "static" / "ref" / "AccuGenomics_SIST_REFS.zip"
+        decoy_fa_text = ">IS_DECOY_1\n" + ("ACGTACGTACGT" * 20) + "\n"
+        with zipfile.ZipFile(sist_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("__MACOSX/._ISREF.IS.fasta", b"\x00\x05\x16\x07APPLEDOUBLE")
+            zf.writestr("SIST_REFS/ISREF.IS.fasta", decoy_fa_text.encode("ascii"))
+
+        # 4) Unsorted hg19 BED + trivial identity chain for liftover_bed sorting check
+        unsorted_hg19_bed = self.td_path / "unsorted_hg19.bed"
+        unsorted_hg19_bed.write_text("11\t300\t400\tEXON_B\n11\t50\t150\tEXON_A\n", encoding="utf-8")
+        chain_gz = prestage / "static" / "kb" / "hg19ToHg38.over.chain.gz"
+        chain_gz.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(chain_gz, "wt", encoding="utf-8") as cf:
+            cf.write("chain 1000 chr11 600 + 0 600 chr11 600 + 0 600 1\n600\n\n")
+
+        manifest_p0 = {
+            "schema_version": 2,
+            "description": "P0 live-blocker regression test",
+            "min_free_gb": 0.001,
+            "min_avail_mem_gb": 0.01,
+            "blackout_window_local": {"start": "03:35", "end": "05:20"},
+            "prebake_pods": ["P0"],
+            "references": {
+                "GRCh38.d1.vd1": {
+                    "fasta_path": str(base_d1_fa),
+                    "bwa_prefix": str(base_d1_fa),
+                    "expected_sq_md5_subset": {},
+                },
+                "GRCh38_GIABv3": {
+                    "fasta_path": str(giab_link),
+                    "bwa_prefix": str(giab_link),
+                    "expected_sq_md5_subset": {},
+                },
+                "GRCh38.d1.vd1_plus_IS_decoys": {
+                    "fasta_path": str(prestage / "static" / "ref" / "GRCh38.d1.vd1_plus_IS_decoys.fa"),
+                    "bwa_prefix": str(prestage / "static" / "ref" / "GRCh38.d1.vd1_plus_IS_decoys.fa"),
+                    "expected_sq_md5_subset": {},
+                },
+                "hs37d5": {
+                    "fasta_path": str(prestage / "static" / "ref" / "hs37d5.fa"),
+                    "bwa_prefix": str(prestage / "static" / "ref" / "hs37d5.fa"),
+                    "expected_sq_md5_subset": {},
+                },
+            },
+            "items": [
+                {
+                    "id": "P0_hs37d5_fa_uncompressed",
+                    "pod_id": "P0",
+                    "dataset_id": "STATIC",
+                    "retain_until_pod": "PERMANENT",
+                    "transform_recipe": "STATIC_DOWNLOAD",
+                    "dest": "static/ref/hs37d5.fa",
+                    "urls": [],
+                    "est_dest_bytes": 1024,
+                    "est_tmp_bytes": 1024,
+                    "est_duration_sec": 5,
+                    "ref_fasta_id": "hs37d5",
+                    "post_action": "gunzip_faidx",
+                },
+                {
+                    "id": "P0_GRCh38_d1vd1_plus_IS_decoys_fa",
+                    "pod_id": "P0",
+                    "dataset_id": "STATIC",
+                    "retain_until_pod": "PERMANENT",
+                    "transform_recipe": "STATIC_DOWNLOAD",
+                    "dest": "static/ref/GRCh38.d1.vd1_plus_IS_decoys.fa",
+                    "urls": [],
+                    "source_path": "static/ref/AccuGenomics_SIST_REFS.zip",
+                    "est_dest_bytes": 2048,
+                    "est_tmp_bytes": 2048,
+                    "est_duration_sec": 5,
+                    "ref_fasta_id": "GRCh38.d1.vd1_plus_IS_decoys",
+                    "post_action": "append_is_decoys",
+                },
+                {
+                    "id": "P0_SEQC2_TFS_hg38_bed",
+                    "pod_id": "P0",
+                    "dataset_id": "STATIC",
+                    "retain_until_pod": "PERMANENT",
+                    "transform_recipe": "STATIC_DOWNLOAD",
+                    "dest": "static/truth/SEQC2_TFS_hg38.bed",
+                    "urls": [],
+                    "source_path": str(unsorted_hg19_bed),
+                    "est_dest_bytes": 256,
+                    "est_tmp_bytes": 256,
+                    "est_duration_sec": 5,
+                    "post_action": "liftover_bed",
+                },
+            ],
+        }
+        mpath = cache_root / "manifest_p0.json"
+        mpath.write_text(json.dumps(manifest_p0), encoding="utf-8")
+
+        summary = self.mod.run_conveyor_worker(
+            cache_dir=cache_root,
+            manifest_path=mpath,
+            min_free_gb=0.001,
+            min_avail_mem_gb=0.01,
+            ignore_blackout=True,
+        )
+        self.assertEqual(summary["failed"], 0, summary)
+        self.assertEqual(summary["completed"], 3)
+
+        # Check 1: RAZF hs37d5.fa + .fai decompressed cleanly
+        hs37_fa = prestage / "static" / "ref" / "hs37d5.fa"
+        self.assertTrue(hs37_fa.exists())
+        self.assertTrue(pathlib.Path(str(hs37_fa) + ".fai").exists())
+        self.assertTrue(hs37_fa.read_text(encoding="utf-8").startswith(">chr11\n"))
+
+        # Check 2: IS decoys stream-extracted from ZIP (no PK\x03\x04 binary garbage!) + indexed
+        decoy_out = prestage / "static" / "ref" / "GRCh38.d1.vd1_plus_IS_decoys.fa"
+        decoy_txt = decoy_out.read_text(encoding="utf-8")
+        self.assertIn(">chr11", decoy_txt)
+        self.assertIn(">IS_DECOY_1", decoy_txt)
+        self.assertNotIn("PK\x03\x04", decoy_txt)
+        self.assertTrue(pathlib.Path(str(decoy_out) + ".fai").exists())
+        self.assertTrue(pathlib.Path(str(decoy_out) + ".bwt").exists())
+
+        # Check 3: Uncompressed lifted BED is coordinate-sorted
+        lifted_bed = (prestage / "static" / "truth" / "SEQC2_TFS_hg38.bed").read_text(encoding="utf-8").splitlines()
+        starts = [int(ln.split("\t")[1]) for ln in lifted_bed if ln.strip()]
+        self.assertEqual(starts, [50, 300])
+
+        # Check 4: Auto-build missing bwa index into prestage/static/ref without touching external dir
+        sup = self.mod.ProcessGroupSupervisor()
+        resolved_bwa_prefix = self.mod.ensure_bwa_index(
+            ref_fasta=giab_link,
+            bwa_prefix=giab_link,
+            sandbox=sandbox,
+            supervisor=sup,
+        )
+        self.assertTrue(pathlib.Path(str(resolved_bwa_prefix) + ".bwt").exists())
+        self.assertFalse(pathlib.Path(str(ext_giab_fa) + ".bwt").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

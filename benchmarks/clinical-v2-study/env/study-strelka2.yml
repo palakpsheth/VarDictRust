@@ -1,0 +1,15 @@
+# Conflict-isolated Python 2.7 environment for Strelka2 (Arm SoC comparator).
+# Target prefix: $STUDY_CACHE_DIR/conda-strelka2
+# Bootstrap example (zero writes outside /mnt/media_backups):
+#   CONDA_PKGS_DIRS="$STUDY_CACHE_DIR/conda-pkgs" TMPDIR="$STUDY_CACHE_DIR/tmp" \
+#   HOME="$STUDY_CACHE_DIR/sandbox_home" /home/palak/miniconda3/bin/conda env create \
+#     -p "$STUDY_CACHE_DIR/conda-strelka2" -f benchmarks/clinical-v2-study/env/study-strelka2.yml
+# Reuses /home/palak/miniconda3/envs/{g4-tools,truvari-env}/bin read-only.
+name: study-strelka2
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=2.7
+  - strelka=2.9.10

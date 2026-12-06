@@ -78,6 +78,10 @@ class TestStdlibPurity(unittest.TestCase):
         py_files = sorted(
             glob.glob(str(self.harness_dir / "**" / "*.py"), recursive=True)
             + glob.glob(str(self.repo_root / ".agents" / "**" / "*.py"), recursive=True)
+            + glob.glob(
+                str(self.repo_root / "benchmarks" / "clinical-v2-study" / "scripts" / "**" / "*.py"),
+                recursive=True,
+            )
         )
 
         self.assertGreaterEqual(
