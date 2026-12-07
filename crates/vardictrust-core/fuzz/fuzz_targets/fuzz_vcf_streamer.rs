@@ -697,7 +697,9 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         }
     } else {
         assert!(
-            !info_after_sample.split(';').any(|kv| kv.starts_with("OBP=") || kv.starts_with("SOB=")),
+            !info_after_sample
+                .split(';')
+                .any(|kv| kv.starts_with("OBP=") || kv.starts_with("SOB=")),
             "{kind} leaked INFO/OBP or SOB when orientation_bias is inactive: {info:?}"
         );
     }
@@ -783,7 +785,9 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         }
     } else {
         assert!(
-            !info_after_sample.split(';').any(|kv| kv.starts_with("DMETH=")),
+            !info_after_sample
+                .split(';')
+                .any(|kv| kv.starts_with("DMETH=")),
             "{kind} leaked INFO/DMETH when methylation=false: {info:?}"
         );
     }
@@ -811,7 +815,9 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         }
     } else {
         assert!(
-            !info_after_sample.split(';').any(|kv| kv.starts_with("ERRP=")),
+            !info_after_sample
+                .split(';')
+                .any(|kv| kv.starts_with("ERRP=")),
             "{kind} leaked INFO/ERRP when noise_model=None: {info:?}"
         );
         let filter_col = cols.get(6).copied().unwrap_or("");
@@ -925,6 +931,10 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fuzz header assertion helper checks independent VCF header feature flags"
+)]
 fn assert_vcf_header(
     kind: &str,
     hdr_bytes: &[u8],
@@ -1064,8 +1074,14 @@ fn assert_vcf_header(
                 | vardictrust_core::config::WorkflowPreset::Ont
         )
     );
-    assert_eq!(lines.iter().any(|l| l.starts_with("##INFO=<ID=HAP,")), is_lr);
-    assert_eq!(lines.iter().any(|l| l.starts_with("##INFO=<ID=HPS,")), is_lr);
+    assert_eq!(
+        lines.iter().any(|l| l.starts_with("##INFO=<ID=HAP,")),
+        is_lr
+    );
+    assert_eq!(
+        lines.iter().any(|l| l.starts_with("##INFO=<ID=HPS,")),
+        is_lr
+    );
     assert_eq!(
         lines.iter().any(|l| l.starts_with("##FILTER=<ID=HapBias,")),
         is_lr && expected_chrom_cols == 10

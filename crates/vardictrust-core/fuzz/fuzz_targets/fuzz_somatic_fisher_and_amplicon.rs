@@ -2,15 +2,26 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Once;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::{Arc, Once, OnceLock};
 
+use flate2::read::GzDecoder;
 use libfuzzer_sys::fuzz_target;
 use vardictrust_core::config::{
     CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
-    COMPAT_VARDICTJAVA_1_8_3,
+    COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
 };
-use vardictrust_core::noise::NoiseModelConfig;
+use vardictrust_core::hotspot::{
+    left_align_cpra_with_window, parse_hotspot_bytes, HotspotCatalog, HotspotConfig, HotspotSource,
+};
+use vardictrust_core::hotspot_builtin::BuiltinAssembly;
 use vardictrust_core::javamap::JavaHashMap;
+use vardictrust_core::noise::NoiseModelConfig;
+use vardictrust_core::orientation::{
+    channel_index, evaluate_learned_obp, SampleOrientationAggregator,
+};
 use vardictrust_core::output::vcf::{
     build_single_vcf_event, format_paired_vcf_record, SingleVcfEvent,
 };
@@ -20,6 +31,7 @@ use vardictrust_core::postprocess::amplicon::{
 };
 use vardictrust_core::postprocess::simple::simple_post_process;
 use vardictrust_core::postprocess::somatic::{somatic_post_process_at, PositionPipelineFn};
+use vardictrust_core::reference::{LoadedRegion, Reference};
 use vardictrust_core::regions::{AmpliconInfo, Region};
 use vardictrust_core::stats::fisher::FisherExact;
 use vardictrust_core::types::{Pos1, VardictError};
@@ -33,6 +45,355 @@ const MAX_POSITIONS: usize = 32;
 const MAX_SPAN_BP: u32 = 256;
 /// Floor (`> 16_777_216 = MAX_DENSE_FISHER_SUPPORT`) triggering unimodal `FisherExact`.
 const UNIMODAL_FLOOR: i32 = 16_777_220;
+
+static CACHED_REAL_HOTSPOT_REF: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+fn cached_real_hotspot_ref() -> Option<&'static [u8]> {
+    CACHED_REAL_HOTSPOT_REF
+        .get_or_init(|| {
+            let gz_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../fixtures/v120/v120_real_loci.tsv.gz");
+            let file = File::open(gz_path).ok()?;
+            let reader = BufReader::new(GzDecoder::new(file));
+            let mut out = Vec::with_capacity(4096);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(rest) = line.strip_prefix("REF\t") {
+                    if let Some(seq_col) = rest.split('\t').nth(4) {
+                        out.extend_from_slice(seq_col.as_bytes());
+                    }
+                    if out.len() >= 4096 {
+                        break;
+                    }
+                }
+            }
+            if out.len() < 256 {
+                return None;
+            }
+            out.truncate(4096);
+            for b in &mut out {
+                b.make_ascii_uppercase();
+            }
+            Some(out)
+        })
+        .as_deref()
+}
+
+fn decode_compat(sel: u8, mask64: u64) -> CompatProfile {
+    match sel % 8 {
+        0 => COMPAT_VARDICTJAVA_1_8_3,
+        1 => COMPAT_OFF,
+        2 => COMPAT_V1_1,
+        3 => COMPAT_V1_2,
+        4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+            .unwrap_or(COMPAT_OFF),
+        5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+            .unwrap_or(COMPAT_OFF),
+        _ => CompatProfile::from_mask(mask64),
+    }
+}
+
+fn fuzz_hotspot_catalog(
+    cur: &mut ByteCursor<'_>,
+    reg_start: u32,
+    reg_end: u32,
+) -> Option<(HotspotConfig, Arc<HotspotCatalog>)> {
+    // Policy B `effective_min_vd`: duplex (`duplex_cnt >= 1`) => 1, simplex (`0`) => 2.
+    let builtin_hs = HotspotConfig::builtin();
+    assert_eq!(builtin_hs.effective_min_vd(0), 2);
+    let dup_cnt = u32::from(cur.u16()).saturating_add(1);
+    assert_eq!(builtin_hs.effective_min_vd(dup_cnt), 1);
+    assert_eq!(builtin_hs.effective_min_vd(u32::MAX), 1);
+
+    let ov_vd = i32::from(cur.u8() % 10) + 1;
+    let override_hs = HotspotConfig {
+        source: HotspotSource::Builtin,
+        min_af: cur.f64_bounded(1.0).clamp(0.0001, 1.0),
+        min_vd_override: Some(ov_vd),
+    };
+    assert_eq!(override_hs.effective_min_vd(0), ov_vd);
+    assert_eq!(override_hs.effective_min_vd(dup_cnt), ov_vd);
+
+    let mode = cur.u8();
+    let mut ref_obj = Reference::new();
+    let mut normalized_entry: Option<(u32, String, String)> = None;
+    let acgt = [b'A', b'C', b'G', b'T'];
+
+    if let Some(real_pool) = cached_real_hotspot_ref() {
+        let win_len = 160usize.min(real_pool.len());
+        let off =
+            usize::from(cur.u16()) % real_pool.len().saturating_sub(win_len).saturating_add(1);
+        let win_seq = &real_pool[off..off + win_len];
+        let win_start1 = reg_start.min((i32::MAX as u32).saturating_sub(win_len as u32));
+        let win_end1 = win_start1.saturating_add(win_len as u32 - 1);
+        ref_obj.loaded_regions.push(LoadedRegion {
+            chr: "chr1".to_string(),
+            sequence_start: win_start1,
+            sequence_end: win_end1,
+        });
+        ref_obj.region_sequences.push(win_seq.to_vec());
+
+        let rel = usize::from(cur.u8()) % win_len.saturating_sub(12).max(1);
+        let pos1 = win_start1.saturating_add(rel as u32);
+        let r_len = (usize::from(cur.u8() % 10) + 1).min(win_len - rel);
+        let ref_in = &win_seq[rel..rel + r_len];
+        let mut alt_in = Vec::with_capacity(14);
+        match cur.u8() % 4 {
+            0 => {
+                alt_in.extend_from_slice(ref_in);
+                let flip = usize::from(cur.u8()) % alt_in.len();
+                alt_in[flip] = if alt_in[flip] == b'C' { b'T' } else { b'C' };
+            }
+            1 => {
+                let keep = (r_len / 2).max(1);
+                alt_in.extend_from_slice(&ref_in[..keep]);
+            }
+            2 => {
+                alt_in.extend_from_slice(ref_in);
+                let ins_len = (usize::from(cur.u8()) % 6) + 1;
+                alt_in.extend_from_slice(&win_seq[rel..(rel + ins_len).min(win_len)]);
+            }
+            _ => {
+                let a_len = (usize::from(cur.u8()) % 10) + 1;
+                for _ in 0..a_len {
+                    alt_in.push(acgt[usize::from(cur.u8()) % 4]);
+                }
+            }
+        }
+        let (lp, lr, la) = left_align_cpra_with_window(pos1, ref_in, &alt_in, win_start1, win_seq);
+        assert!(!lr.is_empty() && !la.is_empty());
+        assert_eq!(
+            left_align_cpra_with_window(lp, lr.as_bytes(), la.as_bytes(), win_start1, win_seq),
+            (lp, lr.clone(), la.clone()),
+            "left_align_cpra_with_window must be idempotent"
+        );
+        if lr != la
+            && lr.bytes().all(|c| matches!(c, b'A' | b'C' | b'G' | b'T'))
+            && la.bytes().all(|c| matches!(c, b'A' | b'C' | b'G' | b'T'))
+        {
+            normalized_entry = Some((lp, lr, la));
+        }
+        // Probe right-shifted duplicate against inverted/extreme coordinates for panic-freedom.
+        let _ = left_align_cpra_with_window(0, ref_in, &alt_in, win_start1, win_seq);
+        let _ = left_align_cpra_with_window(u32::MAX, ref_in, &alt_in, win_start1, win_seq);
+    }
+
+    let span = reg_end.saturating_sub(reg_start).saturating_add(1);
+    let hit_pos = reg_start
+        .saturating_add(u32::from(cur.u8()) % span)
+        .min(i32::MAX as u32);
+    let rb = acgt[usize::from(cur.u8()) % 4];
+    let ab =
+        acgt[(usize::from(cur.u8()) % 3 + 1 + acgt.iter().position(|&x| x == rb).unwrap_or(0)) % 4];
+
+    let catalog = match mode % 3 {
+        0 => {
+            let cat = HotspotCatalog::Builtin(BuiltinAssembly::Grch38);
+            assert!(cat.matches_cpra("chr17", 7_674_220, "C", "T"));
+            assert!(cat.overlaps_position_window("17", 7_674_220));
+            cat
+        }
+        1 => HotspotCatalog::Builtin(BuiltinAssembly::Grch37),
+        _ => {
+            let mut buf = format!("chr1\t{hit_pos}\t{}\t{}\n", rb as char, ab as char);
+            if let Some((lp, ref lr, ref la)) = normalized_entry {
+                if lp >= 1 {
+                    buf.push_str(&format!("chr1\t{lp}\t{lr}\t{la}\n"));
+                }
+            }
+            if cur.bool() && hit_pos >= 1 {
+                let s0 = hit_pos - 1;
+                let e1 = hit_pos.saturating_add(u32::from(cur.u8() % 24));
+                if s0 < e1 {
+                    buf.push_str(&format!("chr1\t{s0}\t{e1}\n"));
+                }
+            }
+            match parse_hotspot_bytes(buf.as_bytes()) {
+                Ok(tbl) => HotspotCatalog::Custom(tbl),
+                Err(_) => HotspotCatalog::Builtin(BuiltinAssembly::Grch38),
+            }
+        }
+    };
+
+    let rs = (rb as char).to_string();
+    let as_ = (ab as char).to_string();
+    let ref_opt = (!ref_obj.loaded_regions.is_empty()).then_some(&ref_obj);
+    for &(q_chr, q_pos, q_ref, q_alt) in &[
+        ("chr1", hit_pos as i32, rs.as_str(), as_.as_str()),
+        ("1", hit_pos as i32, rs.as_str(), as_.as_str()),
+        ("chr1", hit_pos as i32, rs.as_str(), rs.as_str()),
+        ("chr1", hit_pos as i32, rs.as_str(), "."),
+        ("chr1", hit_pos as i32, rs.as_str(), "<INS>"),
+        ("chr1", cur.i32(), rs.as_str(), as_.as_str()),
+        ("chr17", 7_674_221i32, "G", "A"),
+    ] {
+        let hit = catalog.matches_cpra(q_chr, q_pos, q_ref, q_alt);
+        if q_pos <= 0 || q_ref == q_alt || q_alt == "." || q_alt.starts_with('<') {
+            assert!(!hit);
+        }
+        if hit {
+            assert!(catalog.overlaps_position_window(q_chr, q_pos));
+        }
+        let mut v = Variant::new();
+        v.start_pos = q_pos;
+        v.end_pos = q_pos;
+        v.ref_allele = q_ref.to_string();
+        v.var_allele = q_alt.to_string();
+        let mv = catalog.matches_variant(q_chr, &v, ref_opt);
+        if hit {
+            assert!(mv);
+        }
+        v.null_record = true;
+        assert!(!catalog.matches_variant(q_chr, &v, ref_opt));
+    }
+    if let Some((lp, ref lr, ref la)) = normalized_entry {
+        let mut iv = Variant::new();
+        iv.start_pos = (lp as i32).max(1);
+        iv.end_pos = iv.start_pos;
+        iv.ref_allele = lr.clone();
+        iv.var_allele = la.clone();
+        let _ = catalog.matches_variant("chr1", &iv, ref_opt);
+    }
+
+    if (mode & 0x80) != 0 {
+        let hs_cfg = if (mode & 0x40) == 0 {
+            builtin_hs
+        } else {
+            override_hs
+        };
+        Some((hs_cfg, Arc::new(catalog)))
+    } else {
+        None
+    }
+}
+
+fn fuzz_orientation_aggregator(cur: &mut ByteCursor<'_>, exact_binary_half_even: bool) {
+    let acgt = [b'A', b'C', b'G', b'T'];
+    let raw_r = cur.u8();
+    let raw_a = cur.u8();
+    assert_eq!(channel_index(raw_r, raw_r), None);
+    if let Some(idx) = channel_index(raw_r, raw_a) {
+        assert!(idx < 12);
+        assert_eq!(
+            channel_index(raw_r.to_ascii_lowercase(), raw_a.to_ascii_lowercase()),
+            Some(idx)
+        );
+    }
+
+    let mut agg = SampleOrientationAggregator::new();
+    let n_obs = usize::from(cur.u8() % 48);
+    // Optional skewed directional channel burst so EM learns non-zero `pi_f1` or `pi_f2`.
+    let skew_r = acgt[usize::from(cur.u8()) % 4];
+    let skew_a = acgt[(acgt.iter().position(|&b| b == skew_r).unwrap_or(0) + 1) % 4];
+    let skew_f1 = cur.bool();
+    for i in 0..n_obs {
+        let (rb, ab, rf1, rf2, af1, af2, has_duplex) = if i < 12 && (cur.u8() & 3) == 0 {
+            let (a1, a2) = if skew_f1 { (6, 0) } else { (0, 6) };
+            (skew_r, skew_a, 40, 40, a1, a2, false)
+        } else {
+            let sel = cur.u8();
+            let rb = if (sel & 1) == 0 {
+                acgt[usize::from(cur.u8()) % 4]
+            } else {
+                cur.u8()
+            };
+            let ab = if (sel & 2) == 0 {
+                acgt[usize::from(cur.u8()) % 4]
+            } else {
+                cur.u8()
+            };
+            let (rf1, rf2, af1, af2) = match (sel >> 2) & 3 {
+                0 => (0, 0, 0, 0),
+                1 => (u32::MAX, u32::MAX, u32::MAX, 0),
+                2 => (
+                    u32::from(cur.u16()),
+                    u32::from(cur.u16()),
+                    u32::from(cur.u8()),
+                    u32::from(cur.u8()),
+                ),
+                _ => (
+                    u32::from(cur.u8()) + 10,
+                    u32::from(cur.u8()) + 10,
+                    u32::from(cur.u8() % 16),
+                    u32::from(cur.u8() % 16),
+                ),
+            };
+            (rb, ab, rf1, rf2, af1, af2, (sel & 0x10) != 0)
+        };
+        agg.observe_snv(rb, ab, rf1, rf2, af1, af2, has_duplex);
+    }
+
+    let priors = agg.fit();
+    for cp in priors.channels {
+        assert!(
+            cp.pi_bio.is_finite() && (0.0..=1.0).contains(&cp.pi_bio),
+            "pi_bio out of [0, 1]: {}",
+            cp.pi_bio
+        );
+        assert!(
+            cp.pi_f1.is_finite() && (0.0..=1.0).contains(&cp.pi_f1),
+            "pi_f1 out of [0, 1]: {}",
+            cp.pi_f1
+        );
+        assert!(
+            cp.pi_f2.is_finite() && (0.0..=1.0).contains(&cp.pi_f2),
+            "pi_f2 out of [0, 1]: {}",
+            cp.pi_f2
+        );
+        assert!(
+            ((cp.pi_bio + cp.pi_f1 + cp.pi_f2) - 1.0).abs() < 1e-9,
+            "ChannelPrior sum != 1.0: {cp:?}"
+        );
+    }
+    assert!(!priors.to_string().is_empty());
+
+    let skew_r_s = (skew_r as char).to_string();
+    let skew_a_s = (skew_a as char).to_string();
+    let max_fdr = cur.f64_bounded(1.0).clamp(0.0, 1.0);
+    for idx in 0..6usize {
+        let (r_s, a_s) = match idx {
+            0 => (skew_r_s.clone(), skew_a_s.clone()),
+            1 => ("AC".to_string(), "GT".to_string()),
+            2 => ("C".to_string(), ".".to_string()),
+            _ => (
+                (acgt[usize::from(cur.u8()) % 4] as char).to_string(),
+                (acgt[usize::from(cur.u8()) % 4] as char).to_string(),
+            ),
+        };
+        let (rf1, rf2, af1, af2) = if idx == 3 {
+            (u32::MAX, u32::MAX, 10, 0)
+        } else if idx == 0 {
+            (
+                50,
+                50,
+                if skew_f1 { 8 } else { 0 },
+                if skew_f1 { 0 } else { 8 },
+            )
+        } else {
+            (
+                u32::from(cur.u16()),
+                u32::from(cur.u16()),
+                u32::from(cur.u16()),
+                u32::from(cur.u16()),
+            )
+        };
+        let has_duplex = idx == 4 || cur.bool();
+        let exact_he = if idx == 5 {
+            !exact_binary_half_even
+        } else {
+            exact_binary_half_even
+        };
+        let (obp, filtered) = evaluate_learned_obp(
+            &priors, &r_s, &a_s, rf1, rf2, af1, af2, has_duplex, max_fdr, exact_he,
+        );
+        assert!(
+            obp.is_finite() && (0.0..=1.0).contains(&obp),
+            "evaluate_learned_obp out of [0, 1]: {obp}"
+        );
+        if has_duplex {
+            assert_eq!((obp, filtered), (1.0, false));
+        }
+    }
+}
 
 struct ByteCursor<'a> {
     data: &'a [u8],
@@ -466,10 +827,18 @@ fn synth_variant_at(cur: &mut ByteCursor<'_>, anchor_pos: i32, compat: &CompatPr
     } else {
         0.0
     };
-    let am_cnt = if vd_cap > 0 { u64::from(cur.u8() % 16) } else { 0 };
+    let am_cnt = if vd_cap > 0 {
+        u64::from(cur.u8() % 16)
+    } else {
+        0
+    };
     v.alt_meth_cnt = am_cnt;
     v.alt_meth_sum = am_cnt.saturating_mul(u64::from(cur.u8()));
-    let rm_cnt = if rd_cap > 0 { u64::from(cur.u8() % 16) } else { 0 };
+    let rm_cnt = if rd_cap > 0 {
+        u64::from(cur.u8() % 16)
+    } else {
+        0
+    };
     v.ref_meth_cnt = rm_cnt;
     v.ref_meth_sum = rm_cnt.saturating_mul(u64::from(cur.u8()));
     v
@@ -1032,15 +1401,7 @@ fuzz_target!(|data: &[u8]| {
     base_cfg.compat = {
         let sel = cur.u8();
         let mask64 = cur.u64();
-        match sel % 6 {
-            0 => COMPAT_VARDICTJAVA_1_8_3,
-            1 => COMPAT_OFF,
-            2 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
-                .unwrap_or(COMPAT_OFF),
-            3 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
-                .unwrap_or(COMPAT_OFF),
-            _ => CompatProfile::from_mask(mask64),
-        }
+        decode_compat(sel, mask64)
     };
     base_cfg.omit_end_tag = cur.bool();
     base_cfg.methylation = base_cfg.compat != COMPAT_VARDICTJAVA_1_8_3 && cur.bool();
@@ -1077,6 +1438,12 @@ fuzz_target!(|data: &[u8]| {
             annotate_only: cur.bool(),
         }),
     };
+
+    if let Some((hs_cfg, hs_cat)) = fuzz_hotspot_catalog(&mut cur, reg_start, reg_end) {
+        base_cfg.hotspot = Some(hs_cfg);
+        base_cfg.hotspot_catalog = Some(hs_cat);
+    }
+    fuzz_orientation_aggregator(&mut cur, base_cfg.compat.exact_binary_half_even);
 
     // Direct `Variant::is_noise` invariant probe (`VD == 0 => AF == 0 && HIAF == 0 && fwd == 0 && rev == 0`).
     {

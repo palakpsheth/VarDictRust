@@ -63,7 +63,7 @@ fn cached_real_cpg_ref() -> &'static [u8] {
 
 fn cached_real_qual30() -> &'static [u8] {
     let _ = cached_real_cpg_ref();
-    &CACHED_REAL_CPG_REF
+    CACHED_REAL_CPG_REF
         .get()
         .map(|(_, q)| &q[..30])
         .unwrap_or(&[])
@@ -268,8 +268,7 @@ fuzz_target!(|data: &[u8]| {
                     let (msum, mcnt) = cpg_idx.query_cis_window(pos_probe, &sam_rec, r, "chr1");
                     assert!(msum <= mcnt.saturating_mul(255));
                 }
-                if preprocessor.preprocess_record(&sam_rec, &config)
-                    && config.is_long_read_preset()
+                if preprocessor.preprocess_record(&sam_rec, &config) && config.is_long_read_preset()
                 {
                     vardictrust_core::sv::collect_sa_split_candidates(
                         &sam_rec,

@@ -1,16 +1,24 @@
 #![no_main]
 
 use std::fs::{self, File};
-use std::io::Write as _;
+use std::io::{BufRead, BufReader, Cursor, Write as _};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use flate2::read::GzDecoder;
 use libfuzzer_sys::fuzz_target;
-use vardictrust_core::bam::{clear_bam_caches, query_region_iter, RecordPreprocessor, SamRecord};
-use vardictrust_core::config::{
-    CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
-    COMPAT_VARDICTJAVA_1_8_3,
+use vardictrust_core::bam::{
+    clear_bam_caches, query_region_iter, BamPreFilter, RecordPreprocessor, SamRecord,
 };
+use vardictrust_core::config::{
+    CompatProfile, Config, OrientationBiasConfig, OrientationBiasMode, WorkflowPreset, COMPAT_OFF,
+    COMPAT_SWITCH_COUNT, COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
+};
+use vardictrust_core::hotspot::{
+    parse_hotspot_bytes, HotspotCatalog, HotspotConfig, HotspotSource, DEFAULT_HOTSPOT_MIN_AF,
+};
+use vardictrust_core::hotspot_builtin::BuiltinAssembly;
+use vardictrust_core::noise::NoiseModelConfig;
 use vardictrust_core::reference::fetch_subsequence;
 use vardictrust_core::run_with_writer;
 use vardictrust_core::types::{Pos0, Pos1};
@@ -23,6 +31,7 @@ const MAX_REGION_SPAN_BP: u32 = 4096;
 const MAX_DRAINED_RECORDS: usize = 64;
 
 struct FuzzTemplates {
+    real_ref: Vec<u8>,
     plain_fa: Vec<u8>,
     plain_fai: Vec<u8>,
     bgzf_fa: Vec<u8>,
@@ -31,6 +40,9 @@ struct FuzzTemplates {
     valid_bai: Vec<u8>,
     valid_cram: Vec<u8>,
     valid_crai: Vec<u8>,
+    local_hotspot_tsv: Vec<u8>,
+    local_hotspots: Arc<HotspotCatalog>,
+    r0_hotspot: (u32, u8, u8),
 }
 
 static TEMPLATES: OnceLock<Option<FuzzTemplates>> = OnceLock::new();
@@ -73,11 +85,31 @@ fn init_templates() -> Option<FuzzTemplates> {
     let temp_dir = create_fuzz_tempdir()?;
     let dir = temp_dir.path();
 
-    // Build a deterministic 512-bp reference sequence (8 lines x 64 bp) on `chr1`.
+    // Load a verbatim 512-bp GRCh38 reference slice (`tp53_r248q`, 8 lines x 64 bp)
+    // from `fixtures/v120/v120_real_loci.tsv.gz`.
     let ref_len = 512usize;
+    let gz_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/v120/v120_real_loci.tsv.gz");
+    let gz_file = File::open(gz_path).ok()?;
     let mut ref_seq = Vec::with_capacity(ref_len);
-    for i in 0..ref_len {
-        ref_seq.push(b"ACGT"[(i * 7 + 3) % 4]);
+    for line in BufReader::new(GzDecoder::new(gz_file))
+        .lines()
+        .map_while(Result::ok)
+    {
+        if let Some(rest) = line.strip_prefix("REF\ttp53_r248q\t") {
+            if let Some(seq_col) = rest.split('\t').nth(3) {
+                ref_seq.extend(
+                    seq_col
+                        .bytes()
+                        .take(ref_len)
+                        .map(|b| b.to_ascii_uppercase()),
+                );
+            }
+            break;
+        }
+    }
+    if ref_seq.len() < ref_len {
+        return None;
     }
     let mut plain_fa = Vec::with_capacity(600);
     plain_fa.extend_from_slice(b">chr1\n");
@@ -123,6 +155,8 @@ fn init_templates() -> Option<FuzzTemplates> {
     let header = Header::builder().add_reference_sequence("chr1", rs).build();
 
     let mut records = Vec::new();
+    let mut local_hotspot_tsv = Vec::new();
+    let mut r0_hotspot = None;
     for (idx, start_1) in [
         (0usize, 40usize),
         (1usize, 140usize),
@@ -131,7 +165,19 @@ fn init_templates() -> Option<FuzzTemplates> {
     ] {
         let read_len = 40usize;
         let mut seq = ref_seq[start_1 - 1..start_1 - 1 + read_len].to_vec();
-        seq[10] = if seq[10] == b'A' { b'G' } else { b'A' };
+        let ref_b = seq[10];
+        let alt_b = if ref_b == b'A' { b'G' } else { b'A' };
+        seq[10] = alt_b;
+        let pos1 = u32::try_from(start_1 + 10).ok()?;
+        let _ = writeln!(
+            local_hotspot_tsv,
+            "chr1\t{pos1}\t{}\t{}",
+            char::from(ref_b),
+            char::from(alt_b)
+        );
+        if idx == 0 {
+            r0_hotspot = Some((pos1, ref_b, alt_b));
+        }
         let cigar: Cigar = match idx {
             0 => [Op::new(Kind::Match, read_len)].into_iter().collect(),
             1 => [
@@ -246,8 +292,13 @@ fn init_templates() -> Option<FuzzTemplates> {
     }
     let valid_cram = fs::read(&init_cram).ok()?;
     let valid_crai = fs::read(&init_crai).ok()?;
+    let local_hotspots = Arc::new(HotspotCatalog::Custom(
+        parse_hotspot_bytes(&local_hotspot_tsv).ok()?,
+    ));
+    let r0_hotspot = r0_hotspot?;
 
     Some(FuzzTemplates {
+        real_ref: ref_seq,
         plain_fa,
         plain_fai,
         bgzf_fa,
@@ -256,6 +307,9 @@ fn init_templates() -> Option<FuzzTemplates> {
         valid_bai,
         valid_cram,
         valid_crai,
+        local_hotspot_tsv,
+        local_hotspots,
+        r0_hotspot,
     })
 }
 
@@ -353,12 +407,233 @@ fn decode_compat_from_slice(selector: u8, bytes: &[u8]) -> CompatProfile {
         *slot = bytes.get(i % bytes.len().max(1)).copied().unwrap_or(0);
     }
     let mask64 = u64::from_le_bytes(raw);
-    match (selector >> 4) % 5 {
+    match (selector >> 4) % 8 {
         0 => COMPAT_VARDICTJAVA_1_8_3,
         1 => COMPAT_OFF,
-        2 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        2 => COMPAT_V1_1,
+        3 => COMPAT_V1_2,
+        4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+            .unwrap_or(COMPAT_OFF),
+        5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
         _ => CompatProfile::from_mask(mask64),
+    }
+}
+
+/// Stateless `FLAG` / `MAPQ` / non-empty `SEQ` oracle matching `BamPreFilter::from_config`.
+fn expected_stateless_bam_prefilter(record: &noodles::bam::Record, config: &Config) -> bool {
+    let flags = record.flags().bits();
+    let mut mask = (config.flag_filter & 0xFFFF) as u16;
+    let skip_secondary = if config.samfilter_raw != "0x504" {
+        config.samfilter_raw != "0"
+    } else {
+        config.flag_filter != 0
+    };
+    if skip_secondary {
+        mask |= 0x0100;
+    }
+    if mask != 0 && (flags & mask) != 0 {
+        return false;
+    }
+    if let Some(min_mapq) = config.map_qual {
+        let eff_mapq = if (flags & 0x0004) != 0 {
+            255u32
+        } else {
+            record
+                .mapping_quality()
+                .map_or(255u32, |m| u32::from(m.get()))
+        };
+        if eff_mapq < min_mapq {
+            return false;
+        }
+    }
+    !record.sequence().is_empty()
+}
+
+fn check_raw_bam_record_prefilter(
+    raw_rec: &noodles::bam::Record,
+    header: &noodles::sam::Header,
+    pf_cfg: &Config,
+) {
+    assert!(
+        BamPreFilter::none().matches(raw_rec),
+        "BamPreFilter::none() rejected a raw BAM record"
+    );
+    let actual = BamPreFilter::from_config(pf_cfg).matches(raw_rec);
+    let expected = expected_stateless_bam_prefilter(raw_rec, pf_cfg);
+    assert_eq!(
+        actual,
+        expected,
+        "BamPreFilter mismatch: flags={:#x}, mapq={:?}, seq_len={}, flag_filter={:#x}, samfilter_raw={}, min_mapq={:?}",
+        raw_rec.flags().bits(),
+        raw_rec.mapping_quality().map(u8::from),
+        raw_rec.sequence().len(),
+        pf_cfg.flag_filter,
+        pf_cfg.samfilter_raw,
+        pf_cfg.map_qual
+    );
+    if !actual {
+        let mut sam_rec = SamRecord::new();
+        if sam_rec.fill_from_alignment_record(raw_rec, header).is_ok() {
+            let mut pre = RecordPreprocessor::new();
+            assert!(
+                !pre.preprocess_record(&sam_rec, pf_cfg),
+                "BamPreFilter dropped a record that RecordPreprocessor accepted: flags={:#x}, mapq={:?}, seq_len={}",
+                raw_rec.flags().bits(),
+                raw_rec.mapping_quality().map(u8::from),
+                raw_rec.sequence().len()
+            );
+        }
+    }
+}
+
+fn exercise_bam_prefilter(
+    bam_path: Option<&Path>,
+    real_ref: &[u8],
+    payload: &[u8],
+    ctrl: u8,
+    compat: CompatProfile,
+) {
+    use noodles::sam::alignment::io::Write as _;
+    use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+    use noodles::sam::alignment::record::{Flags, MappingQuality};
+    use noodles::sam::alignment::record_buf::{Cigar, RecordBuf};
+    use noodles::sam::header::record::value::{
+        map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+    };
+    use noodles::sam::Header;
+
+    let b0 = payload.first().copied().unwrap_or(ctrl);
+    let b1 = payload.get(1).copied().unwrap_or(0);
+    let b2 = payload.get(2).copied().unwrap_or(0);
+
+    let mut pf_cfg = Config {
+        compat,
+        ..Default::default()
+    };
+    pf_cfg.flag_filter = match b0 % 6 {
+        0 => 0,
+        1 => 0x504,
+        2 => 0x100,
+        3 => 0x800,
+        4 => 0xF04,
+        // Include upper bits above 0xFFFF to test 16-bit BAM FLAG masking.
+        _ => u32::from_le_bytes([b1, b2, ctrl, b0]),
+    };
+    pf_cfg.samfilter_raw = match (b0 >> 3) % 4 {
+        0 => "0x504".to_string(),
+        1 => "0".to_string(),
+        2 => "0x100".to_string(),
+        _ => "0x704".to_string(),
+    };
+    pf_cfg.map_qual = match (b0 >> 5) % 5 {
+        0 => None,
+        1 => Some(0),
+        2 => Some(u32::from(b1)),
+        3 => Some(255),
+        _ => Some(256),
+    };
+
+    // 1. Validate raw `noodles::bam::Record`s encoded in memory with edge FLAG/MAPQ/SEQ combos
+    //    (using verbatim real reference bases from `tpl.real_ref` for non-empty sequences).
+    if let Some(nz_len) = std::num::NonZeroUsize::new(real_ref.len()) {
+        if let Ok(rs) = HeaderMap::<RefSeqMap>::builder().set_length(nz_len).build() {
+            let header = Header::builder().add_reference_sequence("chr1", rs).build();
+            let mut raw_buf = Vec::with_capacity(512);
+            let write_ok = (|| -> Option<()> {
+                let mut w = noodles::bam::io::Writer::from(Cursor::new(&mut raw_buf));
+                w.write_alignment_header(&header).ok()?;
+                let seed_chunks = if payload.len() >= 4 {
+                    payload
+                } else {
+                    &[ctrl, b0, b1, b2]
+                };
+                for (idx, chunk) in seed_chunks.chunks(4).take(4).enumerate() {
+                    let f_lo = chunk[0];
+                    let f_hi = chunk.get(1).copied().unwrap_or(0);
+                    let raw_flags = match idx {
+                        // Unmapped (`0x4`) with arbitrary raw MAPQ (e.g. `0`) -> effective `255`.
+                        0 if (f_lo & 1) != 0 => u16::from_le_bytes([f_lo | 0x04, f_hi]),
+                        // Secondary (`0x100`) / duplicate (`0x400`) / supplementary (`0x800`).
+                        1 => u16::from_le_bytes([f_lo, f_hi | 0x01]),
+                        _ => u16::from_le_bytes([f_lo, f_hi]),
+                    };
+                    let flags = Flags::from_bits_retain(raw_flags);
+                    let mq_byte = chunk.get(2).copied().unwrap_or(255);
+                    let mq = MappingQuality::new(mq_byte);
+                    let len_byte = chunk.get(3).copied().unwrap_or(0);
+                    let seq_len = if (len_byte & 3) == 0 {
+                        0usize
+                    } else {
+                        ((usize::from(len_byte) % 64) + 1).min(real_ref.len())
+                    };
+                    let seq_off = usize::from(f_lo) % real_ref.len().saturating_sub(seq_len).max(1);
+                    let seq = if seq_len == 0 {
+                        Vec::new()
+                    } else {
+                        real_ref[seq_off..seq_off + seq_len].to_vec()
+                    };
+                    let cigar: Cigar = if seq_len > 0 && !flags.is_unmapped() {
+                        [Op::new(Kind::Match, seq_len)].into_iter().collect()
+                    } else {
+                        Cigar::default()
+                    };
+                    let quals = if seq_len > 0 && (len_byte & 4) != 0 {
+                        vec![35u8; seq_len]
+                    } else {
+                        // Missing QUAL (`0xFF`) must never cause `BamPreFilter` to drop a read.
+                        Vec::new()
+                    };
+                    let mut builder = RecordBuf::builder()
+                        .set_name(format!("pf{idx}"))
+                        .set_flags(flags)
+                        .set_cigar(cigar)
+                        .set_sequence(seq.into())
+                        .set_quality_scores(quals.into());
+                    if let Some(m) = mq {
+                        builder = builder.set_mapping_quality(m);
+                    }
+                    if !flags.is_unmapped() {
+                        let start1 = noodles::core::Position::try_from(seq_off + 1).ok()?;
+                        builder = builder
+                            .set_reference_sequence_id(0)
+                            .set_alignment_start(start1);
+                    }
+                    let rec = builder.build();
+                    w.write_alignment_record(&header, &rec).ok()?;
+                }
+                Some(())
+            })()
+            .is_some();
+            if write_ok {
+                let mut reader = noodles::bam::io::Reader::from(Cursor::new(&raw_buf));
+                if let Ok(hdr) = reader.read_header() {
+                    let mut raw_rec = noodles::bam::Record::default();
+                    for _ in 0..4 {
+                        match reader.read_record(&mut raw_rec) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => check_raw_bam_record_prefilter(&raw_rec, &hdr, &pf_cfg),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Also probe raw records read directly from the fuzzed BGZF BAM file when readable.
+    if let Some(path) = bam_path {
+        if let Ok(file) = File::open(path) {
+            let mut reader = noodles::bam::io::Reader::new(file);
+            if let Ok(hdr) = reader.read_header() {
+                let mut raw_rec = noodles::bam::Record::default();
+                for _ in 0..MAX_DRAINED_RECORDS {
+                    match reader.read_record(&mut raw_rec) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => check_raw_bam_record_prefilter(&raw_rec, &hdr, &pf_cfg),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -370,11 +645,13 @@ fn exercise_alignment_and_runner(
     aln_path: &Path,
     ref_path: &Path,
     bed_path: &Path,
+    local_hotspots: &Arc<HotspotCatalog>,
     chr: &str,
     start_1: u32,
     end_1: u32,
     ctrl: u8,
     sub_mode: u8,
+    v120_flags: u8,
     compat: CompatProfile,
 ) {
     debug_assert!(end_1.saturating_sub(start_1) <= MAX_REGION_SPAN_BP);
@@ -395,10 +672,60 @@ fn exercise_alignment_and_runner(
     };
     config.debug = (sub_mode & 0x40) != 0;
     config.vcf_all_alleles = (sub_mode & 0x80) != 0;
-    config.orientation_bias = match (sub_mode >> 2) & 3 {
+    config.methylation = (v120_flags & 0x40) != 0;
+    match v120_flags & 3 {
+        1 => {
+            // Exercise `.fai` auto-detection & validation inside `run_with_writer`.
+            config.hotspot = Some(HotspotConfig::builtin());
+        }
+        2 => {
+            // Preload static built-in catalog (`chr1` entries start >1.7 Mb; exercises lookup
+            // paths against the full dual-assembly tables).
+            config.hotspot = Some(HotspotConfig::builtin());
+            config.hotspot_catalog = Some(Arc::new(HotspotCatalog::Builtin(
+                if (v120_flags & 0x80) == 0 {
+                    BuiltinAssembly::Grch38
+                } else {
+                    BuiltinAssembly::Grch37
+                },
+            )));
+        }
+        3 => {
+            // Preload local custom catalog matching template alleles at `chr1:50,150,250,330`
+            // so positive Policy B duplex (`r0` at `chr1:50`) and explicit `min_vd=1` rescue
+            // paths execute on mutated BAM/CRAM inputs.
+            config.hotspot = Some(HotspotConfig {
+                source: HotspotSource::Builtin,
+                min_af: DEFAULT_HOTSPOT_MIN_AF,
+                min_vd_override: if (v120_flags & 0x80) == 0 {
+                    None
+                } else {
+                    Some(1)
+                },
+            });
+            config.hotspot_catalog = Some(Arc::clone(local_hotspots));
+        }
+        _ => {}
+    }
+    config.orientation_bias = match (v120_flags >> 2) & 3 {
         0 => None,
         1 => Some(OrientationBiasConfig::default()),
-        _ => Some(OrientationBiasConfig::annotate()),
+        2 => Some(OrientationBiasConfig::annotate()),
+        _ => Some(OrientationBiasConfig {
+            mode: OrientationBiasMode::Learned {
+                max_fdr: f64::from(ctrl) / 255.0,
+            },
+            ..OrientationBiasConfig::learned()
+        }),
+    };
+    config.noise_model = match (v120_flags >> 4) & 3 {
+        0 => None,
+        1 => Some(NoiseModelConfig::default()),
+        2 => Some(NoiseModelConfig::annotate()),
+        _ => Some(NoiseModelConfig {
+            max_errp: f64::from(sub_mode) / 255.0,
+            annotate_only: (ctrl & 1) != 0,
+        }),
     };
     if config.compat != COMPAT_VARDICTJAVA_1_8_3 && (ctrl & 3) != 3 {
         config.preset = match sub_mode & 3 {
@@ -461,6 +788,147 @@ fn exercise_alignment_and_runner(
     let _ = run_with_writer(&config, std::io::sink());
 }
 
+fn vcf_has_allele_and_hotspot(vcf: &str, pos1: u32, ref_b: u8, alt_b: u8) -> (bool, bool) {
+    let pos_str = pos1.to_string();
+    let mut ref_buf = [0u8; 4];
+    let mut alt_buf = [0u8; 4];
+    let ref_s = char::from(ref_b).encode_utf8(&mut ref_buf);
+    let alt_s = char::from(alt_b).encode_utf8(&mut alt_buf);
+    for line in vcf.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let chrom = cols.next().unwrap_or("");
+        let pos = cols.next().unwrap_or("");
+        let _id = cols.next();
+        let ref_a = cols.next().unwrap_or("");
+        let alt_a = cols.next().unwrap_or("");
+        let _qual = cols.next();
+        let _filter = cols.next();
+        let info = cols.next().unwrap_or("");
+        if chrom == "chr1" && pos == pos_str && ref_a == ref_s && alt_a == alt_s {
+            let has_flag = info.split(';').any(|tok| tok == "HOTSPOT");
+            return (true, has_flag);
+        }
+    }
+    (false, false)
+}
+
+/// Controlled positive end-to-end check on the unmutated BAM/CRAM template confirming that
+/// `r0`'s single-molecule duplex SNV (`chr1:50`, `VD=1`, `aD=15`, `bD=15`) is dropped at default
+/// `min_reads=2` without `--hotspot`, and retained with `INFO/HOTSPOT` when matched by the local
+/// custom `HotspotCatalog` (both via file loading with FASTA `REF` validation and preloaded
+/// `HotspotCatalog::Custom`).
+fn verify_positive_hotspot_rescue(
+    dir: &Path,
+    ref_path: &Path,
+    tpl: &FuzzTemplates,
+    use_cram: bool,
+    ctrl: u8,
+    sub_mode: u8,
+    v120_flags: u8,
+) {
+    let aln_path = if use_cram {
+        let p = dir.join("pos_hs.cram");
+        let idx = dir.join("pos_hs.cram.crai");
+        if fs::write(&p, &tpl.valid_cram).is_err() || fs::write(&idx, &tpl.valid_crai).is_err() {
+            return;
+        }
+        p
+    } else {
+        let p = dir.join("pos_hs.bam");
+        let idx = dir.join("pos_hs.bam.bai");
+        if fs::write(&p, &tpl.valid_bam).is_err() || fs::write(&idx, &tpl.valid_bai).is_err() {
+            return;
+        }
+        p
+    };
+    let hs_path = dir.join("pos_hs.tsv");
+    if fs::write(&hs_path, &tpl.local_hotspot_tsv).is_err() {
+        return;
+    }
+
+    let compat = if (ctrl & 8) == 0 {
+        COMPAT_V1_2
+    } else {
+        COMPAT_OFF
+    };
+    let mut base_cfg = Config {
+        threads: 1,
+        reference: ref_path.to_string_lossy().into_owned(),
+        bam: aln_path.to_string_lossy().into_owned(),
+        region: Some("chr1:1-120".to_string()),
+        max_region_len: 512,
+        realign: u8::from((ctrl & 1) != 0),
+        fisher: (ctrl & 2) != 0,
+        compat,
+        ..Default::default()
+    };
+    base_cfg.vcf_all_alleles = (sub_mode & 0x80) != 0;
+    base_cfg.methylation = (v120_flags & 0x40) != 0;
+    if (v120_flags & 0x04) != 0 {
+        base_cfg.orientation_bias = Some(OrientationBiasConfig::annotate());
+    }
+    if (v120_flags & 0x10) != 0 {
+        base_cfg.noise_model = Some(NoiseModelConfig::annotate());
+    }
+
+    let (pos1, ref_b, alt_b) = tpl.r0_hotspot;
+
+    let mut baseline_out = Vec::new();
+    let baseline_res = run_with_writer(&base_cfg, &mut baseline_out);
+    assert!(
+        baseline_res.is_ok(),
+        "baseline positive hotspot template run failed: {baseline_res:?}"
+    );
+    let baseline_vcf = String::from_utf8_lossy(&baseline_out);
+    let (base_present, base_hs) = vcf_has_allele_and_hotspot(&baseline_vcf, pos1, ref_b, alt_b);
+    assert!(
+        !base_present && !base_hs,
+        "VD=1 duplex template SNV chr1:{pos1} should not be emitted without --hotspot"
+    );
+
+    let min_vd_override = if (v120_flags & 0x80) == 0 {
+        None
+    } else {
+        Some(1)
+    };
+    let mut hs_cfg = base_cfg;
+    if (ctrl & 16) == 0 {
+        hs_cfg.hotspot = Some(HotspotConfig {
+            source: HotspotSource::File(hs_path),
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override,
+        });
+    } else {
+        hs_cfg.hotspot = Some(HotspotConfig {
+            source: HotspotSource::Builtin,
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override,
+        });
+        hs_cfg.hotspot_catalog = Some(Arc::clone(&tpl.local_hotspots));
+    }
+
+    let mut hs_out = Vec::new();
+    let hs_res = run_with_writer(&hs_cfg, &mut hs_out);
+    assert!(
+        hs_res.is_ok(),
+        "custom hotspot positive template run failed: {hs_res:?}"
+    );
+    let hs_vcf = String::from_utf8_lossy(&hs_out);
+    assert!(
+        hs_vcf.contains("##INFO=<ID=HOTSPOT,"),
+        "expected INFO/HOTSPOT header line in custom hotspot VCF output"
+    );
+    let (hs_present, hs_flag) = vcf_has_allele_and_hotspot(&hs_vcf, pos1, ref_b, alt_b);
+    assert!(
+        hs_present && hs_flag,
+        "expected custom hotspot rescue and INFO/HOTSPOT flag for chr1:{pos1} (use_cram={use_cram}, min_vd_override={min_vd_override:?}); VCF:\n{hs_vcf}"
+    );
+    clear_bam_caches();
+}
+
 fuzz_target!(|data: &[u8]| {
     if data.len() < 8 || data.len() > MAX_FUZZ_INPUT_BYTES {
         return;
@@ -490,6 +958,7 @@ fuzz_target!(|data: &[u8]| {
     debug_assert!(end_1.saturating_sub(start_1) <= MAX_REGION_SPAN_BP);
 
     let payload = &data[8..];
+    let v120_flags = payload.first().copied().unwrap_or(ctrl);
     let compat =
         decode_compat_from_slice(selector, if payload.is_empty() { data } else { payload });
     let mid = payload.len() / 2;
@@ -617,9 +1086,25 @@ fuzz_target!(|data: &[u8]| {
                     let _ = fs::write(&fuzz_csi, bgzf_compress(&csi_raw));
                 }
             }
+            exercise_bam_prefilter(Some(&fuzz_bam), &tpl.real_ref, payload, ctrl, compat);
             exercise_alignment_and_runner(
-                &fuzz_bam, &clean_fa, &fuzz_bed, chr, start_1, end_1, ctrl, sub_mode, compat,
+                &fuzz_bam,
+                &clean_fa,
+                &fuzz_bed,
+                &tpl.local_hotspots,
+                chr,
+                start_1,
+                end_1,
+                ctrl,
+                sub_mode,
+                v120_flags,
+                compat,
             );
+            if (v120_flags & 3) == 3 && (sub_mode % 4) == 2 {
+                verify_positive_hotspot_rescue(
+                    dir, &clean_fa, tpl, false, ctrl, sub_mode, v120_flags,
+                );
+            }
         }
         _ => {
             // Hostile / mutated CRAM + .crai + reference FASTA
@@ -679,9 +1164,25 @@ fuzz_target!(|data: &[u8]| {
                     let _ = fs::write(&fuzz_crai, mutate_bytes(&tpl.valid_crai, part_b, 2));
                 }
             }
+            exercise_bam_prefilter(None, &tpl.real_ref, payload, ctrl, compat);
             exercise_alignment_and_runner(
-                &fuzz_cram, active_ref, &fuzz_bed, chr, start_1, end_1, ctrl, sub_mode, compat,
+                &fuzz_cram,
+                active_ref,
+                &fuzz_bed,
+                &tpl.local_hotspots,
+                chr,
+                start_1,
+                end_1,
+                ctrl,
+                sub_mode,
+                v120_flags,
+                compat,
             );
+            if (v120_flags & 3) == 3 && (sub_mode % 4) == 2 && !use_mutated_ref {
+                verify_positive_hotspot_rescue(
+                    dir, &clean_fa, tpl, true, ctrl, sub_mode, v120_flags,
+                );
+            }
         }
     }
 });
