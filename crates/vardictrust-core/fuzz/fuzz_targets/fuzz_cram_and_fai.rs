@@ -14,7 +14,9 @@ use vardictrust_core::config::{
     CompatProfile, Config, OrientationBiasConfig, OrientationBiasMode, WorkflowPreset, COMPAT_OFF,
     COMPAT_SWITCH_COUNT, COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
 };
-use vardictrust_core::hotspot::{HotspotCatalog, HotspotConfig};
+use vardictrust_core::hotspot::{
+    parse_hotspot_bytes, HotspotCatalog, HotspotConfig, HotspotSource, DEFAULT_HOTSPOT_MIN_AF,
+};
 use vardictrust_core::hotspot_builtin::BuiltinAssembly;
 use vardictrust_core::noise::NoiseModelConfig;
 use vardictrust_core::reference::fetch_subsequence;
@@ -38,6 +40,9 @@ struct FuzzTemplates {
     valid_bai: Vec<u8>,
     valid_cram: Vec<u8>,
     valid_crai: Vec<u8>,
+    local_hotspot_tsv: Vec<u8>,
+    local_hotspots: Arc<HotspotCatalog>,
+    r0_hotspot: (u32, u8, u8),
 }
 
 static TEMPLATES: OnceLock<Option<FuzzTemplates>> = OnceLock::new();
@@ -150,6 +155,8 @@ fn init_templates() -> Option<FuzzTemplates> {
     let header = Header::builder().add_reference_sequence("chr1", rs).build();
 
     let mut records = Vec::new();
+    let mut local_hotspot_tsv = Vec::new();
+    let mut r0_hotspot = None;
     for (idx, start_1) in [
         (0usize, 40usize),
         (1usize, 140usize),
@@ -158,7 +165,19 @@ fn init_templates() -> Option<FuzzTemplates> {
     ] {
         let read_len = 40usize;
         let mut seq = ref_seq[start_1 - 1..start_1 - 1 + read_len].to_vec();
-        seq[10] = if seq[10] == b'A' { b'G' } else { b'A' };
+        let ref_b = seq[10];
+        let alt_b = if ref_b == b'A' { b'G' } else { b'A' };
+        seq[10] = alt_b;
+        let pos1 = u32::try_from(start_1 + 10).ok()?;
+        let _ = writeln!(
+            local_hotspot_tsv,
+            "chr1\t{pos1}\t{}\t{}",
+            char::from(ref_b),
+            char::from(alt_b)
+        );
+        if idx == 0 {
+            r0_hotspot = Some((pos1, ref_b, alt_b));
+        }
         let cigar: Cigar = match idx {
             0 => [Op::new(Kind::Match, read_len)].into_iter().collect(),
             1 => [
@@ -273,6 +292,10 @@ fn init_templates() -> Option<FuzzTemplates> {
     }
     let valid_cram = fs::read(&init_cram).ok()?;
     let valid_crai = fs::read(&init_crai).ok()?;
+    let local_hotspots = Arc::new(HotspotCatalog::Custom(
+        parse_hotspot_bytes(&local_hotspot_tsv).ok()?,
+    ));
+    let r0_hotspot = r0_hotspot?;
 
     Some(FuzzTemplates {
         real_ref: ref_seq,
@@ -284,6 +307,9 @@ fn init_templates() -> Option<FuzzTemplates> {
         valid_bai,
         valid_cram,
         valid_crai,
+        local_hotspot_tsv,
+        local_hotspots,
+        r0_hotspot,
     })
 }
 
@@ -619,6 +645,7 @@ fn exercise_alignment_and_runner(
     aln_path: &Path,
     ref_path: &Path,
     bed_path: &Path,
+    local_hotspots: &Arc<HotspotCatalog>,
     chr: &str,
     start_1: u32,
     end_1: u32,
@@ -652,7 +679,8 @@ fn exercise_alignment_and_runner(
             config.hotspot = Some(HotspotConfig::builtin());
         }
         2 => {
-            // Preload static built-in catalog so `run_with_writer` executes full hotspot rescue.
+            // Preload static built-in catalog (`chr1` entries start >1.7 Mb; exercises lookup
+            // paths against the full dual-assembly tables).
             config.hotspot = Some(HotspotConfig::builtin());
             config.hotspot_catalog = Some(Arc::new(HotspotCatalog::Builtin(
                 if (v120_flags & 0x80) == 0 {
@@ -661,6 +689,21 @@ fn exercise_alignment_and_runner(
                     BuiltinAssembly::Grch37
                 },
             )));
+        }
+        3 => {
+            // Preload local custom catalog matching template alleles at `chr1:50,150,250,330`
+            // so positive Policy B duplex (`r0` at `chr1:50`) and explicit `min_vd=1` rescue
+            // paths execute on mutated BAM/CRAM inputs.
+            config.hotspot = Some(HotspotConfig {
+                source: HotspotSource::Builtin,
+                min_af: DEFAULT_HOTSPOT_MIN_AF,
+                min_vd_override: if (v120_flags & 0x80) == 0 {
+                    None
+                } else {
+                    Some(1)
+                },
+            });
+            config.hotspot_catalog = Some(Arc::clone(local_hotspots));
         }
         _ => {}
     }
@@ -743,6 +786,147 @@ fn exercise_alignment_and_runner(
     }
 
     let _ = run_with_writer(&config, std::io::sink());
+}
+
+fn vcf_has_allele_and_hotspot(vcf: &str, pos1: u32, ref_b: u8, alt_b: u8) -> (bool, bool) {
+    let pos_str = pos1.to_string();
+    let mut ref_buf = [0u8; 4];
+    let mut alt_buf = [0u8; 4];
+    let ref_s = char::from(ref_b).encode_utf8(&mut ref_buf);
+    let alt_s = char::from(alt_b).encode_utf8(&mut alt_buf);
+    for line in vcf.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let chrom = cols.next().unwrap_or("");
+        let pos = cols.next().unwrap_or("");
+        let _id = cols.next();
+        let ref_a = cols.next().unwrap_or("");
+        let alt_a = cols.next().unwrap_or("");
+        let _qual = cols.next();
+        let _filter = cols.next();
+        let info = cols.next().unwrap_or("");
+        if chrom == "chr1" && pos == pos_str && ref_a == ref_s && alt_a == alt_s {
+            let has_flag = info.split(';').any(|tok| tok == "HOTSPOT");
+            return (true, has_flag);
+        }
+    }
+    (false, false)
+}
+
+/// Controlled positive end-to-end check on the unmutated BAM/CRAM template confirming that
+/// `r0`'s single-molecule duplex SNV (`chr1:50`, `VD=1`, `aD=15`, `bD=15`) is dropped at default
+/// `min_reads=2` without `--hotspot`, and retained with `INFO/HOTSPOT` when matched by the local
+/// custom `HotspotCatalog` (both via file loading with FASTA `REF` validation and preloaded
+/// `HotspotCatalog::Custom`).
+fn verify_positive_hotspot_rescue(
+    dir: &Path,
+    ref_path: &Path,
+    tpl: &FuzzTemplates,
+    use_cram: bool,
+    ctrl: u8,
+    sub_mode: u8,
+    v120_flags: u8,
+) {
+    let aln_path = if use_cram {
+        let p = dir.join("pos_hs.cram");
+        let idx = dir.join("pos_hs.cram.crai");
+        if fs::write(&p, &tpl.valid_cram).is_err() || fs::write(&idx, &tpl.valid_crai).is_err() {
+            return;
+        }
+        p
+    } else {
+        let p = dir.join("pos_hs.bam");
+        let idx = dir.join("pos_hs.bam.bai");
+        if fs::write(&p, &tpl.valid_bam).is_err() || fs::write(&idx, &tpl.valid_bai).is_err() {
+            return;
+        }
+        p
+    };
+    let hs_path = dir.join("pos_hs.tsv");
+    if fs::write(&hs_path, &tpl.local_hotspot_tsv).is_err() {
+        return;
+    }
+
+    let compat = if (ctrl & 8) == 0 {
+        COMPAT_V1_2
+    } else {
+        COMPAT_OFF
+    };
+    let mut base_cfg = Config {
+        threads: 1,
+        reference: ref_path.to_string_lossy().into_owned(),
+        bam: aln_path.to_string_lossy().into_owned(),
+        region: Some("chr1:1-120".to_string()),
+        max_region_len: 512,
+        realign: u8::from((ctrl & 1) != 0),
+        fisher: (ctrl & 2) != 0,
+        compat,
+        ..Default::default()
+    };
+    base_cfg.vcf_all_alleles = (sub_mode & 0x80) != 0;
+    base_cfg.methylation = (v120_flags & 0x40) != 0;
+    if (v120_flags & 0x04) != 0 {
+        base_cfg.orientation_bias = Some(OrientationBiasConfig::annotate());
+    }
+    if (v120_flags & 0x10) != 0 {
+        base_cfg.noise_model = Some(NoiseModelConfig::annotate());
+    }
+
+    let (pos1, ref_b, alt_b) = tpl.r0_hotspot;
+
+    let mut baseline_out = Vec::new();
+    let baseline_res = run_with_writer(&base_cfg, &mut baseline_out);
+    assert!(
+        baseline_res.is_ok(),
+        "baseline positive hotspot template run failed: {baseline_res:?}"
+    );
+    let baseline_vcf = String::from_utf8_lossy(&baseline_out);
+    let (base_present, base_hs) = vcf_has_allele_and_hotspot(&baseline_vcf, pos1, ref_b, alt_b);
+    assert!(
+        !base_present && !base_hs,
+        "VD=1 duplex template SNV chr1:{pos1} should not be emitted without --hotspot"
+    );
+
+    let min_vd_override = if (v120_flags & 0x80) == 0 {
+        None
+    } else {
+        Some(1)
+    };
+    let mut hs_cfg = base_cfg;
+    if (ctrl & 16) == 0 {
+        hs_cfg.hotspot = Some(HotspotConfig {
+            source: HotspotSource::File(hs_path),
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override,
+        });
+    } else {
+        hs_cfg.hotspot = Some(HotspotConfig {
+            source: HotspotSource::Builtin,
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override,
+        });
+        hs_cfg.hotspot_catalog = Some(Arc::clone(&tpl.local_hotspots));
+    }
+
+    let mut hs_out = Vec::new();
+    let hs_res = run_with_writer(&hs_cfg, &mut hs_out);
+    assert!(
+        hs_res.is_ok(),
+        "custom hotspot positive template run failed: {hs_res:?}"
+    );
+    let hs_vcf = String::from_utf8_lossy(&hs_out);
+    assert!(
+        hs_vcf.contains("##INFO=<ID=HOTSPOT,"),
+        "expected INFO/HOTSPOT header line in custom hotspot VCF output"
+    );
+    let (hs_present, hs_flag) = vcf_has_allele_and_hotspot(&hs_vcf, pos1, ref_b, alt_b);
+    assert!(
+        hs_present && hs_flag,
+        "expected custom hotspot rescue and INFO/HOTSPOT flag for chr1:{pos1} (use_cram={use_cram}, min_vd_override={min_vd_override:?}); VCF:\n{hs_vcf}"
+    );
+    clear_bam_caches();
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -904,9 +1088,23 @@ fuzz_target!(|data: &[u8]| {
             }
             exercise_bam_prefilter(Some(&fuzz_bam), &tpl.real_ref, payload, ctrl, compat);
             exercise_alignment_and_runner(
-                &fuzz_bam, &clean_fa, &fuzz_bed, chr, start_1, end_1, ctrl, sub_mode, v120_flags,
+                &fuzz_bam,
+                &clean_fa,
+                &fuzz_bed,
+                &tpl.local_hotspots,
+                chr,
+                start_1,
+                end_1,
+                ctrl,
+                sub_mode,
+                v120_flags,
                 compat,
             );
+            if (v120_flags & 3) == 3 && (sub_mode % 4) == 2 {
+                verify_positive_hotspot_rescue(
+                    dir, &clean_fa, tpl, false, ctrl, sub_mode, v120_flags,
+                );
+            }
         }
         _ => {
             // Hostile / mutated CRAM + .crai + reference FASTA
@@ -968,9 +1166,23 @@ fuzz_target!(|data: &[u8]| {
             }
             exercise_bam_prefilter(None, &tpl.real_ref, payload, ctrl, compat);
             exercise_alignment_and_runner(
-                &fuzz_cram, active_ref, &fuzz_bed, chr, start_1, end_1, ctrl, sub_mode, v120_flags,
+                &fuzz_cram,
+                active_ref,
+                &fuzz_bed,
+                &tpl.local_hotspots,
+                chr,
+                start_1,
+                end_1,
+                ctrl,
+                sub_mode,
+                v120_flags,
                 compat,
             );
+            if (v120_flags & 3) == 3 && (sub_mode % 4) == 2 && !use_mutated_ref {
+                verify_positive_hotspot_rescue(
+                    dir, &clean_fa, tpl, true, ctrl, sub_mode, v120_flags,
+                );
+            }
         }
     }
 });
