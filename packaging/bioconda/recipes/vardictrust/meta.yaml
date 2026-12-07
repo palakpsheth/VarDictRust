@@ -1,5 +1,5 @@
 {% set name = "vardictrust" %}
-{% set version = "1.1.0" %}
+{% set version = "1.2.0" %}
 
 package:
   name: {{ name|lower }}
@@ -7,7 +7,7 @@ package:
 
 source:
   url: https://github.com/palakpsheth/VarDictRust/archive/refs/tags/v{{ version }}.tar.gz
-  sha256: c38fa31f2c2c33b16eef91e2a6f5b096a302498acbb8dbc04a58c6cb726fb7e9
+  sha256: cb0e0f1d0c8f3c445a795a740adba23c39a8d0a60d135b051e8a52d8602e1cf5
 
 build:
   number: 0
@@ -42,11 +42,15 @@ about:
     that consolidates the VarDictJava v1.8.3 + R + Perl pipeline into a single
     MIT-licensed binary with bounded-memory WGS tiling, default byte-identical
     VarDictJava v1.8.3 parity on valid inputs (--compat=vardictjava), native
-    multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off correctness,
-    SV, and SAM =/X (--eqx) alignment fixes (32 switches), clinical workflow
-    presets (--preset wgs|wes|amplicon|ctdna), --amplicon-single-primer support,
-    and 18/18 var2vcf post-filtering including --vcf-all-alleles multi-allelic
-    VCF output.
+    multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off
+    (--compat=v1.1|v1.2|off) correctness, SV, SAM =/X (--eqx), and
+    fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop fixes
+    (50 switches), short- and long-read workflow presets
+    (--preset wgs|wes|amplicon|ctdna|hifi|ont), --hotspot rescue,
+    --orientation-bias FFPE/8-oxoG filtering, --noise-model polymer-stutter
+    filtering, --methylation cis-CpG annotation, --amplicon-single-primer
+    support, and 18/18 var2vcf post-filtering including --vcf-all-alleles
+    multi-allelic VCF output.
   doc_url: https://vardictrust.readthedocs.io/
   dev_url: https://github.com/palakpsheth/VarDictRust
 
