@@ -5613,7 +5613,7 @@ impl EngineWriter for OutputDestination {
                 w.flush().map_err(VardictError::Io)?;
                 sync_file_ignoring_special(w.get_ref())
             }
-            Self::Bgzf(mut w) => {
+            Self::Bgzf(w) => {
                 let file = w.finish().map_err(VardictError::Io)?;
                 sync_file_ignoring_special(&file)
             }
