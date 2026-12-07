@@ -2,7 +2,7 @@
 
 This directory contains the testing, benchmarking, oracle comparison, and verification harness for **VarDictRust**, built under the [rewrites.bio](https://rewrites.bio) manifesto (certified in `v1.2.0` — see [`docs/release/v1.2.0-pr.md`](../docs/release/v1.2.0-pr.md)).
 
-The primary mission of the harness is **uncompromising fidelity verification**: proving byte-for-byte variant equivalence and float concordance ($\varepsilon = 10^{-6}$) against **VarDictJava v1.8.3** on valid inputs by default (`--compat=vardictjava` / `--parity`), enforcing targeted diff-confinement under opt-in `--compat=off`, and certifying execution speedup and bounded memory usage across deep sequencing datasets.
+The primary mission of the harness is **uncompromising fidelity verification**: proving byte-for-byte variant equivalence and float concordance ($\varepsilon = 10^{-6}$) against **VarDictJava v1.8.3** on valid inputs by default (`--compat=vardictjava` / `--parity`), enforcing targeted diff-confinement under opt-in `--compat=v1.1|v1.2|off`, and certifying execution speedup and bounded memory usage across deep sequencing datasets.
 
 ---
 
@@ -38,7 +38,7 @@ The harness operates in two distinct tiers:
 | [`acceptance.sh`](acceptance.sh) | **Master Acceptance Gate (Tier B Release Gate):** Executes the 8 mandatory release criteria defined in [`AGENTS.md` §15](../AGENTS.md#15-definition-of-done-every-change). Verifies workspace unit tests, 91/1 corpus parity, Tier-2 micro/macro parity, crash robustness, 5-target performance budget, truth concordance, hygiene (including `crates/vardictrust-core/fuzz` compile verification), and distribution equivalence. | $<1\text{m}$ |
 | [`recertify.sh`](recertify.sh) | **Release Recertification Driver (Tier B Release Gate):** One-command release recertifier that refreshes all 15 non-scale `benchmarks/evidence/*.json` files (reusing pinned `VarDictJava`/`vardictcpp` baselines and cached `rtg vcfeval` results), syncs documentation SHA-256/fingerprint tables via `sync_evidence_docs.py`, and runs `acceptance.sh`. | $\sim 8\text{m}$ |
 | [`sync_evidence_docs.py`](sync_evidence_docs.py) | **Evidence Documentation Synchronizer:** Stdlib-only script updating `FP`, `PERF_FP`, scaling metrics, and the 16-row §13 SHA-256 table across `README.md`, `omnibus-empirical-validation.md`, `DIVERGENCES.md`, `test-matrix-and-ci-audit.md`, `benchmarks/README.md`, `docs/ecosystem-survey.md`, `docs/release/vX.Y.Z-pr.md`, and `version-surface-map.md`. | $<1\text{s}$ |
-| [`pr_check.sh`](pr_check.sh) | **Standard PR Regression Suite (Tier A Per-PR Gate):** Enforces a 6-stage verification gate on all PRs: Hygiene (`cargo fmt`, `lint_ratchet.sh --scan-only`, 3-mode `clippy -D warnings`, `crates/vardictrust-core/fuzz` compile check, 960 workspace tests), Crash Robustness, 91/1 Corpus (8 workers), Tier-2 Parity (`micro`, `s1a..s9`, 17-modality `--no-record`, `run_portable_invariants.sh`, 18-slice `--no-record`), 5-Target Performance Budget, and Gitleaks secret scanning. | $<25\text{s}$ |
+| [`pr_check.sh`](pr_check.sh) | **Standard PR Regression Suite (Tier A Per-PR Gate):** Enforces a 6-stage verification gate on all PRs: Hygiene (`cargo fmt`, `lint_ratchet.sh --scan-only`, 3-mode `clippy -D warnings`, `crates/vardictrust-core/fuzz` compile check, 960 workspace tests), Crash Robustness, 91/1 Corpus (8 workers), Tier-2 Parity (`micro`, `s1a..s9`, 17-modality `--no-record`, `run_portable_invariants.sh`, 18-slice `--no-record`), 5-Target Performance Budget, and Security & Supply-Chain Hygiene (`gitleaks` secret scanning, `cargo-deny`, and `cargo-audit`). | $<25\text{s}$ |
 | [`run_portable_invariants.sh`](run_portable_invariants.sh) | **Portable Zero-JVM CI Invariant Gate:** Fast ($<12\text{s}$), POSIX-clean gate running strictly on git-tracked BAM/FASTA/BED/SAM fixtures in `pr_check.sh` and `differential.yml` Step 5. Verifies `--compat=v1.1\|v1.2\|off --vcf-all-alleles --output out.vcf.gz --csi`, `--preset {wgs,wes,amplicon,ctdna,hifi,ont}`, `--hotspot` `Policy B` (`VD=1` duplex rescue vs `bd=0` overhang block), `fgumi`-free consensus-UMI (`Switch 42` `NM` neutralization, strict per-base `DuplexBalanced`, `-t` `MI` retention) & 24h FFPE `--orientation-bias[=learn\|annotate\|off]`, universal `.var`/`.vcf` schema & depth/`ALD` accounting, `bcftools norm --check-ref e` + `tabix`/`bcftools view -r`, multi-modal `Tiled == Untiled` conservation, live portable `BAM == CRAM` (`samtools view -C -T`), and `--vcf-all-alleles` vs `var2vcf_{valid,paired}.pl -A`. | $<12\text{s}$ |
 | [`run_self_tests.sh`](run_self_tests.sh) | **Diagnostic Self-Test Harness:** Discovers and executes all 37 diagnostic test scripts (25 shell tests and 12 Python test suites in `harness/tests/`), reporting unified status and elapsed milliseconds. | $<10\text{s}$ |
 | [`setup_hooks.sh`](setup_hooks.sh) | **Git Hooks Configuration:** Configures repository Git hook path to `.githooks/` (`git config core.hooksPath .githooks`), activating fast local pre-commit hygiene and secret checks. | $<1\text{s}$ |
@@ -67,7 +67,7 @@ The harness operates in two distinct tiers:
 | [`profile.sh`](profile.sh) | **Profiling Driver (issue #30):** `profile.sh {baseline,optimized} [--only <cell>] [--dry-run]` runs the Rust engine only on 32 default cells across all `README.md` operational modalities (`tiny`, `s1a`, `s1b`, `s8`, `s9`, `s3`, `s4`, `s5`, `s6`, `s7`, `amplicon`, `crispr`, `rna-i`, `hg005`, `seqc2-fisher`, `seqc2-slices`, 12 `ext-*` CLI flag modes, `hg002`, `hg008`, `hg008-cram`, `wgs-scale`) plus 5 opt-in cells (`hg002-sub`, `hg008-sub`, `hg008-cram-sub`, `seqc2-slices-sub`, `seqc2-exome`) with the `profile-cpu` / `profile-heap` / `profile-dhat` builds, each through `courtesy.sh` (and a `systemd-run` `MemoryMax=14G` scope for dhat and the large cells; dhat never runs on full HG002/HG008/SEQC2/WGS), records `/usr/bin/time -v`, and writes `scratch/profiles/<tag>/<cell>/` plus `catalog.md`. Refuses to write under `benchmarks/evidence/`. |
 | [`profile_catalog.py`](profile_catalog.py) | **Profile Catalog Ranker:** stdlib-only `profile_catalog.py <cell-dir>... -o catalog.md [--min-pct 2]`; ranks CPU self time, dhat bytes/blocks and jemalloc heap bytes by the innermost `vardictrust_core::` frame, decodes the pprof `heap.pb.gz` with a hand-written protobuf reader, writes full-stack `*-collapsed.txt` files, renders `dhat-*.svg` when `inferno-flamegraph` is on `PATH`, and links every flamegraph SVG from the catalog. |
 | [`perf_budget.py`](perf_budget.py) | **Performance Budget Verifier:** Evaluates execution time and peak memory against VarDictJava baselines across 5 targets (HG008, SEQC2, HG002, Amplicon, HG008 CRAM twin), asserting Rust $\le$ Java wall time and RSS. |
-| [`run_multimodal_slices.sh`](run_multimodal_slices.sh) | **Multi-Modal Multi-Slice Parity Suite:** Executes dual-engine live oracle verification across 18 non-overlapping biological slices from 6 diverse public datasets spanning 9 distinct chromosomes. Asserts 18/18 MATCH and writes `benchmarks/evidence/multimodal-slices-tier2.json`. |
+| [`run_multimodal_slices.sh`](run_multimodal_slices.sh) | **Multi-Modal Multi-Slice Parity Suite:** Executes dual-engine live oracle verification across 18 non-overlapping biological slices from 6 diverse public datasets spanning 10 distinct chromosome numbers (12 contig names across GRCh38 and GRCh37/b37). Asserts 18/18 MATCH and writes `benchmarks/evidence/multimodal-slices-tier2.json`. |
 | [`get_multimodal_slices.sh`](get_multimodal_slices.sh) | **Multi-Modal Slice Streamer:** Ingests and streams 18 non-overlapping slices across 6 public datasets (COLO829, Platinum NA12878, SEQC2, GIAB HG005, Amplicon, RNA-seq) consuming $<150\text{ MB}$ disk space. |
 | [`run_extended_coverage.sh`](run_extended_coverage.sh) | **Extended Modality Parity Suite:** Verifies dual-engine parity across 17 caller modalities including RNA splicing (`-i`), CRISPR cut sites (`-J/-j`), `<INV>`, `<DUP>`, and CLI flag permutations (`-u -UN`, `--adaptor`, `-k 0`, `-U`, `-K`, `-t`, `-3`, `-O`, `-x`, `-s -e`, `-M`, `--deldupvar`, `--DP ERR`). Asserts 17/17 MATCH. |
 | [`get_wave4_public_slices.sh`](get_wave4_public_slices.sh) | **Wave-4 Clinical Amplicon, ctDNA & SV Slice Stager:** Idempotently stages SHA-256-verified public clinical cohorts (`ENA SRP295113` QIAseq SPE, `0.5%` ctDNA dilution, Illumina PE, and Ion Torrent SE panels aligned to `GRCh38.d1.vd1.fa` with Figshare `13511829`/`19128005` truth sets, `PolinaBevad/VarDictJava` *BRCA2* `adaptor_insertion.bam`, *MUC19* paralog somatic pair, and `clintval/vartovcf` SV fixtures) under `$DATA_ROOT/scratch/g4/wave4/`. |
@@ -90,19 +90,21 @@ The harness operates in two distinct tiers:
 
 The [`slices.tsv`](slices.tsv) index and [`slices/`](slices/) directory define targeted genomic intervals extracted from deep sequencing datasets to exercise specific caller behaviors:
 
-- `s1a`, `s1b`: High-depth NA24385 exome intervals exercising single-nucleotide variant calling and HashMap iteration stability.
-- `s2`: Complex indel intervals exercising local realignment and Smith-Waterman gap alignments.
-- `s3`, `s4`: Paired tumor/normal exome intervals (Colo829) exercising SomaticMode classification and LOH detection.
-- `s5`, `s6`: Targeted amplicon assay intervals exercising primer-trimming logic and `AMPBIAS` filtering.
-- `s7`, `s8`, `s9`: Deep WGS high-depth regions exercising structural variant calling (`<DUP>`, `<INV>`, deletions).
-- `tiny`: 4-variant micro interval for rapid inner-loop smoke testing.
+- `s1a`, `s1b`: GRCh37 NA24385 chr20 germline intervals (`chr20:20156208-20234556` and `chr20:38386265-38409801`, `-f 0.001`) exercising single-sample variant calling and `JavaHashMap` iteration stability.
+- `tiny`: 4-variant GRCh37 NA24385 chr20 micro interval (`chr20:20178900-20179200`, `-f 0.001`) for rapid inner-loop smoke testing. *(Note: `slices.tsv` defines 10 slices total and omits an `s2` ID.)*
+- `s3`: Paired tumor/normal COLO829 `hg19` chr1 interval (`chr1:755917-756517`) exercising `SomaticMode` classification.
+- `s4`: Paired `HCC2218_BL` / `HCC2218_C` `hg19` chrX interval (`chrX:7811670-7811868`, `-f 0.001`) exercising somatic insertion realignment (`realigins`).
+- `s5`: Paired `Zero_in_DUPSV` tumor/normal `hg19` chr19 interval (`chr19:290742-291636`, `-f 0.001 -X 3`) exercising somatic duplication SV (`<DUP>`) calling.
+- `s6`: Single-sample COLO829 `hg19` chr1 8-column BED interval (`chr1:933866-934466`, `-a 10:0.95`) exercising `AmpliconMode` primer-trimming and `AMPBIAS` filtering.
+- `s7`: Single-sample `MRE11a` GRCh37 chr11 8-column BED interval (`chr11:94153228-94153388`, `-a 10:0.95 -p`) exercising `AmpliconMode` combined with pileup mode (`-p`).
+- `s8`, `s9`: Single-sample COLO829 `hg19` chr20 intervals (`chr20:46841554-46845755` and `chr20:47124929-47131802`, `-f 0.001`) exercising structural variant calling (`<INV>` and discordant `<DUP>`).
 - `data/grch38_exclude_ig_hla.bed`: Genomic mask excluding hypervariable immunoglobin and HLA loci on GRCh38.
 
 ---
 
 ## 6. Meta-Test Suite (`harness/tests/`)
 
-The harness contains an internal self-test suite (37 test scripts: 25 shell tests and 12 Python unit test suites / 159 unit tests) verifying that the harness tools, comparators, and zero-dependency environment contracts function correctly:
+The harness contains an internal self-test suite (37 test scripts: 25 shell tests and 12 Python unit test suites / 160 unit tests) verifying that the harness tools, comparators, and zero-dependency environment contracts function correctly:
 
 ```bash
 # Run all harness meta-tests using the diagnostic self-test harness
@@ -111,7 +113,7 @@ bash harness/run_self_tests.sh
 
 The runner dynamically discovers and executes:
 - 25 Shell Tests: `test_bench_profile.sh`, `test_compare_sh.sh`, `test_concordance.sh`, `test_concordance_sv.sh`, `test_courtesy.sh`, `test_edge_cases.sh`, `test_env_pinned.sh`, `test_evidence.sh`, `test_fetch_data.sh`, `test_gate_command_parity.sh`, `test_gcp_paper_runner.sh`, `test_git_hooks.sh`, `test_golden_wiring.sh`, `test_no_gnu_isms.sh`, `test_oracle_platform.sh`, `test_oracle_r_canary.sh`, `test_perf_budget.sh`, `test_perf_pr.sh`, `test_portable_shell.sh`, `test_profile_sh.sh`, `test_release_deps.sh`, `test_run_cpp.sh`, `test_run_oracle.sh`, `test_scale_bench.sh`, `test_seqc2_align.sh`.
-- 12 Python Test Suites (159 unit tests): `test_bioconda_recipe.py` (24 tests), `test_compare_vcf.py` (18 tests), `test_docs_ui.py` (19 tests), `test_evidence_inputs.py` (10 tests), `test_golden_store.py` (42 tests), `test_linkedin_carousel.py` (2 tests), `test_perf_budget.py` (6 tests), `test_profile_catalog.py` (20 tests), `test_release_workflows.py` (10 tests), `test_select_slice_regions.py` (4 tests), `test_stdlib_purity.py` (1 test, AST zero-PyPI import guard), `test_vcf_header.py` (3 tests).
+- 12 Python Test Suites (160 unit tests): `test_bioconda_recipe.py` (24 tests), `test_compare_vcf.py` (18 tests), `test_docs_ui.py` (19 tests), `test_evidence_inputs.py` (10 tests), `test_golden_store.py` (42 tests), `test_linkedin_carousel.py` (2 tests), `test_perf_budget.py` (6 tests), `test_profile_catalog.py` (20 tests), `test_release_workflows.py` (10 tests), `test_select_slice_regions.py` (4 tests), `test_stdlib_purity.py` (1 test, AST zero-PyPI import guard), `test_vcf_header.py` (4 tests).
 
 All 37 diagnostic test scripts pass 100% green.
 
@@ -217,7 +219,7 @@ Replay of `/usr/bin/time -v` resource metrics (`time` or `time.gz`) is strictly 
 ### 7.8 No-Waiver Gates & Scale Carry Rules
 
 - **Zero Acceptance Waivers:** Every acceptance gate in `harness/acceptance.sh` is strictly PASS or FAIL. The acceptance gate enforces zero waivers; every gate must pass cleanly or fail loudly.
-- **Scale Carry Rule:** Whole Chromosome 1 scale benchmarks (`benchmarks/evidence/scale.json`, Item 5) require substantial host compute time ($\approx 7\text{ hours}$ across 3 median runs). Benchmark evidence is carried forward between releases *only* while performance-relevant engine code remains unchanged, as validated by:
+- **Scale Carry Rule:** Whole Chromosome 1 scale benchmarks (`benchmarks/evidence/scale.json`, Item 5) require substantial host compute time ($\sim 50\text{ m}$ across 3 median runs; `EST_MIN=55` in `harness/recertify.sh`). Benchmark evidence is carried forward between releases *only* while performance-relevant engine code remains unchanged, as validated by:
   ```bash
   bash harness/engine_fingerprint.sh --perf
   ```
@@ -225,10 +227,10 @@ Replay of `/usr/bin/time -v` resource metrics (`time` or `time.gz`) is strictly 
 - **Certifying Scale Invocation:**
   To generate certified scale benchmark evidence on qualifying hardware:
   ```bash
-  EST_MIN=450 bash harness/courtesy.sh bash harness/scale_bench.sh --no-cpp <ref> <bam> <bed> <sample> scratch/g4/scale
+  EST_MIN=55 bash harness/courtesy.sh bash harness/scale_bench.sh --no-cpp <ref> <bam> <bed> <sample> scratch/g4/scale
   ```
   - Requires courtesy scheduling wrapper (`COURTESY_ACTIVE=1`, `nice -n 19`, disk headroom $\ge 150\text{ GB}$, memory $\ge 12\text{ GB}$).
-  - Scheduled run start must fall between **05:15 and ~20:30** to avoid the nightly 03:40–05:15 host maintenance window.
+  - Scheduled run start must fall between **05:15 and ~02:45** to avoid overlapping the nightly 03:40–05:15 host maintenance window with `EST_MIN=55`.
   - Requires default core pin `SCALE_CPUS=0-7` with $P \ge 4$ distinct physical cores to satisfy the pre-registered speedup bar $\text{bar}(P) = 0.6 \cdot \min(8, P) = 2.4\times$.
 - **C++ Region Arm Notice:** In `scale_bench.sh`, the C++ region scaling arm is executed as a BED run through `run_cpp.sh` (converting `-R chr:start-end` into an equivalent 0-based BED interval). Consequently, `cpp_*` numbers in `scale.json` are not directly comparable to pre-#31 measurements.
 
@@ -236,7 +238,7 @@ Replay of `/usr/bin/time -v` resource metrics (`time` or `time.gz`) is strictly 
 
 ## 8. Reproducible Engine Profiling (`harness/profile.sh` & `harness/profile_catalog.py`)
 
-`harness/profile.sh` and `harness/profile_catalog.py` drive reproducible multi-modality profiling (`profile-cpu` 499 Hz `pprof`, `profile-heap` `tikv-jemalloc-ctl` live heap, and `profile-dhat` `dhat` allocation-site profiler) across all benchmark modalities without contaminating production release builds (`harness/tests/test_release_deps.sh` enforces zero profiler crates in `cargo tree -p vardictrust --no-default-features`).
+`harness/profile.sh` and `harness/profile_catalog.py` drive reproducible multi-modality profiling (`profile-cpu` 499 Hz `pprof` + `inferno`, `profile-heap` `tikv-jemallocator` `profiling` + `jemalloc_pprof` live heap, and `profile-dhat` `dhat` allocation-site profiler) across all benchmark modalities without contaminating production release builds (`harness/tests/test_release_deps.sh` enforces zero profiler crates in `cargo tree -p vardictrust --no-default-features`).
 
 ```bash
 # 1. Multi-threaded (-th 8) full baseline / optimized profile (writes scratch/profiles/<tag>/ + catalog.md + SVGs):

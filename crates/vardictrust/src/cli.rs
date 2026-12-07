@@ -911,7 +911,7 @@ pub struct Cli {
     #[arg(short = 'h', long = "header", help_heading = "Core Inputs & Outputs")]
     pub column_header: bool,
 
-    /// Write output (.vcf or .var) directly to file; .gz/.bgz suffixes use multithreaded BGZF
+    /// Write output (.vcf, .var, or -i splice table) directly to file; .gz/.bgz suffixes use multithreaded BGZF
     #[arg(
         long = "output",
         value_name = "PATH",
@@ -920,7 +920,7 @@ pub struct Cli {
     )]
     pub output: Vec<String>,
 
-    /// Write a Tabix (.tbi) index alongside a BGZF-compressed --output .vcf.gz file.
+    /// Write a Tabix (.tbi) index alongside a BGZF-compressed --output .vcf.gz or .vcf.bgz file.
     #[arg(
         long = "tbi",
         visible_alias = "index",
@@ -928,11 +928,11 @@ pub struct Cli {
     )]
     pub tbi: bool,
 
-    /// Write a CSI (.csi) index alongside a BGZF-compressed --output .vcf.gz file.
+    /// Write a CSI (.csi) index alongside a BGZF-compressed --output .vcf.gz or .vcf.bgz file.
     #[arg(long = "csi", help_heading = "Core Inputs & Outputs")]
     pub index_csi: bool,
 
-    /// Write run telemetry (mode, threads, regions, tiles, elapsed_ms, peak_rss_kb) as JSON to PATH
+    /// Write run telemetry (mode, threads, regions_count, tiles_count, elapsed_ms, peak_rss_kb, exceptions_caught) as JSON to PATH
     #[arg(
         long = "stats-json",
         value_name = "PATH",
@@ -954,7 +954,7 @@ pub struct Cli {
     )]
     pub compat: Vec<String>,
 
-    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'): enables --compat=off by default (or accepts explicit --compat=v1.1|v1.2; stamps ##VarDictRustCompat=<TARGET> and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults).
+    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'): enables --compat=off by default (accepts explicit --compat=v1.1|v1.2|off; conflicts with --parity and --compat=vardictjava; stamps ##VarDictRustCompat=<TARGET> and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults; 'hifi'/'ont' emit INFO/HAP, INFO/HPS, and single-sample FILTER=HapBias).
     #[arg(
         long = "preset",
         value_name = "PRESET",
@@ -977,8 +977,8 @@ pub struct Cli {
     pub delimiter: Vec<String>,
 
     /// VCF format output. Defined but never read by VarDictJava v1.8.3
-    /// (CmdParser.java:224 vs parseCmd 59-186); accepted and ignored for
-    /// drop-in compatibility.
+    /// (CmdParser.java:224 vs parseCmd 59-186); -v is accepted and ignored for
+    /// drop-in compatibility (hidden alias --vcf conflicts with --emit-intermediate and -i/--splice).
     #[arg(short = 'v', alias = "vcf", help_heading = "Core Inputs & Outputs")]
     pub vcf_output_noop: bool,
 
@@ -996,6 +996,7 @@ pub struct Cli {
         long = "DP",
         visible_alias = "default-printer",
         alias = "defaultPrinter",
+        value_name = "MODE",
         num_args(0..=1),
         default_missing_value = "OUT",
         require_equals = true,
@@ -1024,7 +1025,7 @@ pub struct Cli {
     #[arg(long = "paired-strict", help_heading = "VCF Post-Filtering (var2vcf)")]
     pub paired_strict: bool,
 
-    /// Emit all candidate alleles at the same position in single-sample, amplicon, and paired somatic VCF output instead of collapsing to the top-AF allele (ports var2vcf_valid.pl / var2vcf_paired.pl -A; note: -A remains SV min AF).
+    /// Emit all candidate alleles at the same position in single-sample, amplicon, and paired somatic VCF output instead of collapsing to the top-AF allele (ports var2vcf_valid.pl / var2vcf_paired.pl -A; note: -A remains SV insert-size SD multiplier).
     #[arg(
         long = "vcf-all-alleles",
         visible_alias = "all-alleles",
@@ -1033,7 +1034,7 @@ pub struct Cli {
     )]
     pub vcf_all_alleles: bool,
 
-    /// Maximum p-value threshold for high-confidence somatic calls in VCF output (ports var2vcf_paired.pl -P). [default: 0.05]
+    /// Maximum p-value threshold for the paired somatic P<FLOAT> VCF FILTER; requires --paired-strict (ports var2vcf_paired.pl -P). [default: 0.05]
     #[arg(
         long = "vcf-pval",
         value_name = "FLOAT",
@@ -1136,7 +1137,7 @@ pub struct Cli {
     )]
     pub vcf_sn: Vec<vardictrust_core::config::VcfThreshold<f64>>,
 
-    /// Maximum mean mismatches (NM) for VCF FILTER (ports var2vcf_valid.pl / var2vcf_paired.pl -m). [default: 5.25]
+    /// Maximum mean mismatches (NM) for VCF FILTER (ports var2vcf_valid.pl / var2vcf_paired.pl -m; unset/disabled by default on --preset hifi|ont unless explicitly supplied). [default: 5.25]
     #[arg(
         long = "vcf-max-nm",
         value_name = "FLOAT",
@@ -1180,7 +1181,7 @@ pub struct Cli {
     )]
     pub vcf_cluster_dist: Vec<vardictrust_core::config::VcfThreshold<i32>>,
 
-    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and optionally apply FILTER=OrientationBias (enabled as =learn by default in --preset wes|ctdna; bare flag uses fixed 0.10:0.80:0.01; =learn[:MAX_FDR] trains 12-channel NetAsym MAP EM prior [default MAX_FDR: 0.05]; =annotate disables filtering; =off disables both) [default: 0.10:0.80:0.01]
+    /// Annotate F1R2/F2R1 read-pair orientation counts, INFO/OBP & SOB, and optionally apply FILTER=OrientationBias (omitted defaults to off, or =learn in --preset wes|ctdna; bare --orientation-bias uses fixed 0.10:0.80:0.01; =learn[:MAX_FDR] trains 12-channel NetAsym MAP EM prior [default MAX_FDR: 0.05] and stamps ##VarDictRustOrientationPrior; =annotate disables filtering; =off disables both) [default when omitted: off; bare flag: 0.10:0.80:0.01]
     #[arg(
         long = "orientation-bias",
         value_name = "PRIOR|learn[:FDR]|annotate|off",
@@ -1191,7 +1192,7 @@ pub struct Cli {
     )]
     pub orientation_bias: Vec<String>,
 
-    /// Annotate repeat-unit polymer stutter p-value INFO/ERRP and optionally apply FILTER=PolymerNoise (enabled by default in --preset hifi|ont; =annotate disables filtering; =off disables both) [default: 0.005]
+    /// Annotate repeat-unit polymer stutter p-value INFO/ERRP and optionally apply FILTER=PolymerNoise (omitted defaults to off, or 0.005 in --preset hifi|ont; bare --noise-model uses 0.005; =annotate disables filtering; =off disables both) [default when omitted: off; bare flag: 0.005]
     #[arg(
         long = "noise-model",
         value_name = "MAX_ERRP|annotate|off",
@@ -1206,7 +1207,7 @@ pub struct Cli {
     #[arg(long = "methylation", help_heading = "VCF Post-Filtering (var2vcf)")]
     pub methylation: bool,
 
-    /// Rescue recurrent somatic hotspot alleles under Policy B (per-base duplex VD>=1 or simplex VD>=2 at AF>=0.0005) and stamp INFO/HOTSPOT using the dual-assembly GRCh38/GRCh37 built-in catalog or a custom BED/TSV/VCF/.vcf.gz file (=off disables) [default: builtin]
+    /// Rescue recurrent somatic hotspot alleles under Policy B (per-base duplex VD>=1 or simplex VD>=2 at AF>=0.0005) and stamp INFO/HOTSPOT using the dual-assembly GRCh38/GRCh37 built-in catalog or a custom BED/TSV/VCF/.vcf.gz file (omitted defaults to off; bare --hotspot uses builtin; =off disables) [default when omitted: off; bare flag: builtin]
     #[arg(
         long = "hotspot",
         value_name = "FILE|builtin[:MIN_AF:MIN_VD]|off",
@@ -1236,7 +1237,7 @@ pub struct Cli {
     )]
     pub col_start: Vec<usize>,
 
-    /// BED column for end (1-based).
+    /// BED column for end (1-based; also omits VCF INFO/END in default parity mode, while symbolic SVs retain INFO/END under --compat=v1.1|v1.2|off unless --no-end is passed).
     #[arg(
         short = 'E',
         num_args = 1,
@@ -1284,7 +1285,7 @@ pub struct Cli {
     )]
     pub zero_based: Vec<i32>,
 
-    /// Extension for BED region.
+    /// Region extension in bp on each side (applies to non-amplicon BED and -R regions; not applied to 8-column amplicon BEDs). [default: 0]
     #[arg(
         short = 'x',
         num_args = 1,
@@ -1304,7 +1305,7 @@ pub struct Cli {
     )]
     pub extension_nuc: Vec<i32>,
 
-    /// Max region length. [default: 1200]
+    /// Reference sequence extension beyond region boundaries (bp). [default: 1200]
     #[arg(
         short = 'Y',
         long = "ref-extension",
@@ -1441,8 +1442,9 @@ pub struct Cli {
     #[arg(short = 'p', help_heading = "Variant Calling & Quality Thresholds")]
     pub pileup: bool,
 
-    /// Dedup: remove duplicated reads, keeping one pair per start position
-    /// (ports CmdParser.java:70, 229).
+    /// Dedup: remove duplicated single-end / PNEXT < 10 reads and unmapped-mate
+    /// paired reads (0x1 & 0x8); mapped paired-end reads (PNEXT >= 10) are not
+    /// deduplicated (ports CmdParser.java:70, 229).
     #[arg(
         short = 't',
         long = "dedup",
@@ -1470,7 +1472,7 @@ pub struct Cli {
     )]
     pub trim_bases_after: Vec<i32>,
 
-    /// SAM/BAM validation stringency: SILENT, LENIENT, or STRICT (ports CmdParser.java:146-148, 491-500).
+    /// SAM/BAM validation stringency: SILENT or LENIENT (STRICT is unsupported and errors loudly; ports CmdParser.java:146-148, 491-500).
     #[arg(
         long = "VS",
         value_name = "STRINGENCY",
@@ -1490,7 +1492,7 @@ pub struct Cli {
     pub adaptor: Vec<String>,
 
     // ── 5. Modality Flags: Somatic & Amplicon ────────────────────────────────
-    /// Min normal AF for somatic. [default: 0.05]
+    /// Low-frequency / normal AF noise ceiling for somatic STATUS and LOH margin (< V / > 1 - V). [default: 0.05]
     #[arg(
         short = 'V',
         num_args = 1,
@@ -1539,7 +1541,7 @@ pub struct Cli {
     )]
     pub mfreq: Vec<f64>,
 
-    /// Normal mono frequency threshold. [default: 0.1]
+    /// Non-monomer (msint > 1, msi >= 12) MSI allele-frequency threshold. [default: 0.1]
     #[arg(
         long = "nmfreq",
         num_args = 1,
@@ -1587,7 +1589,7 @@ pub struct Cli {
     )]
     pub sv_min_len: Vec<u32>,
 
-    /// SV read length. [default: 300]
+    /// Expected mean insert size (bp) for discordant-pair SV detection. [default: 300]
     #[arg(
         short = 'w',
         long = "insert-size",
@@ -1597,7 +1599,7 @@ pub struct Cli {
     )]
     pub sv_read_len: Vec<u32>,
 
-    /// SV flanking. [default: 100]
+    /// Insert-size standard deviation (bp) for discordant-pair SV detection. [default: 100]
     #[arg(
         short = 'W',
         long = "insert-std",
@@ -1607,7 +1609,7 @@ pub struct Cli {
     )]
     pub sv_flanking: Vec<u32>,
 
-    /// SV minimum AF. [default: 4]
+    /// Insert-size SD multiplier for discordant-pair SV threshold (insert_size + A * insert_std). [default: 4]
     #[arg(
         short = 'A',
         num_args = 1,
@@ -2551,12 +2553,17 @@ mod tests {
                 "--vcf-all-alleles",
                 "--all-alleles",
                 "--hotspot",
-                "vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off",
+                "vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off",
                 "--completions",
                 "-H",
                 "-h",
                 "-UN",
+                "--DP",
+                "-DP",
+                "--default-printer",
+                "-default-printer",
                 "--defaultPrinter",
+                "-defaultPrinter",
             ] {
                 assert!(
                     text.contains(needle),
@@ -2636,7 +2643,12 @@ mod tests {
             r"\-c 1 \-S 2 \-E 3 \-z targets.bed",
             r"\-z [ZERO_BASED]",
             r"\-k [REALIGN]",
-            r"\-a [AMPLICON], \-\-amplicon[=AMPLICON]",
+            r"\-a [AMPLICON], \-\-amplicon [AMPLICON]",
+            r"\-\-DP [MODE], \-DP [MODE], \-\-default\-printer [MODE], \-default\-printer [MODE], \-\-defaultPrinter [MODE], \-defaultPrinter [MODE]",
+            "VarDictRustOrientationPrior",
+            "INFO/HAP",
+            "INFO/HPS",
+            "FILTER=HapBias",
             r"\-sp, \-\-amplicon\-single\-primer",
         ] {
             assert!(
@@ -5356,7 +5368,9 @@ mod tests {
         completions_man::write_completions(CompletionShell::Zsh, &mut zsh_buf).unwrap();
         let zsh_txt = String::from_utf8(zsh_buf).unwrap();
         assert!(zsh_txt.contains("'(-sp --amplicon-single-primer)-sp["));
-        assert!(zsh_txt.contains("--amplicon-single-primer["));
+        assert!(zsh_txt.contains("'(-sp --amplicon-single-primer)--amplicon-single-primer["));
+        assert!(zsh_txt.contains("'(-UN --UN)--UN["));
+        assert!(zsh_txt.contains("'(-th --threads)--threads=-["));
 
         let mut fish_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Fish, &mut fish_buf).unwrap();
@@ -6402,7 +6416,7 @@ mod tests {
         assert!(bash_txt.contains("-G|--reference|-b|--bam|--output|--stats-json)"));
         assert!(!bash_txt.contains("--stats-json|--hotspot)"));
         assert!(bash_txt.contains("--hotspot)"));
-        assert!(bash_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off"));
+        assert!(bash_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off"));
         assert!(
             bash_txt.contains("--orientation-bias)")
                 && bash_txt.contains("\"0.10:0.80:0.01 learn annotate off\"")
@@ -6550,7 +6564,29 @@ mod tests {
                 2,
                 Some("vardictrust --hotspot="),
             ),
-            vec!["panel_hotspots.vcf.gz", "targets.bed", "vardictrust.bash"]
+            vec![
+                "builtin",
+                "off",
+                "panel_hotspots.vcf.gz",
+                "targets.bed",
+                "vardictrust.bash",
+            ]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--hotspot", "=", "b"],
+                3,
+                Some("vardictrust --hotspot=b"),
+            ),
+            vec!["builtin"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--hotspot=o"],
+                1,
+                Some("vardictrust --hotspot=o"),
+            ),
+            vec!["--hotspot=off"]
         );
         assert_eq!(
             run_bash_comp(
@@ -6643,6 +6679,35 @@ mod tests {
             ),
             vec!["--compat=v1.1", "--compat=v1.2"]
         );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--compat", "1."],
+                2,
+                Some("vardictrust --compat 1."),
+            ),
+            vec!["1.1", "1.2", "1.8.3"]
+        );
+        // Single-dash mandatory scalar flags must not leak filenames
+        for single_scalar in [
+            "-adaptor",
+            "-mfreq",
+            "-nmfreq",
+            "-insert-std",
+            "-insert-size",
+            "-ref-extension",
+            "-crispr",
+            "-trim",
+        ] {
+            assert!(
+                run_bash_comp(
+                    &["vardictrust", single_scalar, ""],
+                    2,
+                    Some(&format!("vardictrust {single_scalar} ")),
+                )
+                .is_empty(),
+                "single-dash mandatory flag {single_scalar} must not leak filenames"
+            );
+        }
         // Unknown / scalar `=` flags must not leak filenames
         assert!(run_bash_comp(
             &["vardictrust", "--threads", "=", ""],
@@ -6660,8 +6725,12 @@ mod tests {
         let mut zsh_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Zsh, &mut zsh_buf).unwrap();
         let zsh_txt = String::from_utf8(zsh_buf).unwrap();
-        assert!(zsh_txt.contains("--hotspot=-") && zsh_txt.contains(":_files'"));
-        assert!(zsh_txt.contains("(vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off)"));
+        assert!(
+            zsh_txt.contains("--hotspot=-")
+                && zsh_txt.contains("(builtin off)")
+                && zsh_txt.contains(":_files")
+        );
+        assert!(zsh_txt.contains("(vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off)"));
         assert!(
             zsh_txt.contains(r"(0.10\:0.80\:0.01 learn annotate off)")
                 && !zsh_txt.contains("(0.10:0.80:0.01")
@@ -6670,8 +6739,8 @@ mod tests {
         let mut fish_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Fish, &mut fish_buf).unwrap();
         let fish_txt = String::from_utf8(fish_buf).unwrap();
-        assert!(fish_txt.contains("-l hotspot -F"));
-        assert!(fish_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off"));
+        assert!(fish_txt.contains("-l hotspot -F -a 'builtin off'"));
+        assert!(fish_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off"));
         assert!(fish_txt.contains("0.10:0.80:0.01 learn annotate off"));
     }
 }

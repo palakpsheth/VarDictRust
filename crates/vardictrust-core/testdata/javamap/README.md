@@ -38,8 +38,8 @@ The operation logs in this directory were generated using the standalone Java ha
 
 ```bash
 # Compilation and execution with host OpenJDK
-javac JavaMapOracle.java
-java JavaMapOracle <seed> <numOps> <base> <span> <stride>
+javac -d /tmp/javamap-oracle JavaMapOracle.java
+java -cp /tmp/javamap-oracle testdata.javamap.JavaMapOracle <seed> <numOps> <base> <span> <stride>
 ```
 
 | File | Size / Operations | Description |

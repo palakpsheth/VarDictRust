@@ -3,7 +3,7 @@
 # packaging/bioconda/prepare_bioconda_pr.sh
 # Automates preparing a pull request to github.com/bioconda/bioconda-recipes.
 # Computes the release tarball SHA256 checksum and updates meta.yaml
-# (including the v1.1.0+ pure-MIT license & v1.2.0 42-switch / v1.2.1+ 50-switch/preset/orientation-bias metadata update).
+# (including the v1.1.0+ pure-MIT license & v1.2.0+ 50-switch/preset/hotspot/orientation-bias/noise-model/methylation metadata update).
 # Fails loudly per Rule 0/0b if the tag does not exist on GitHub.
 # =============================================================================
 set -euo pipefail
@@ -108,19 +108,22 @@ replacements = [
 ]
 
 if ver_tuple >= (1, 2, 0):
-    n_switches = 50 if ver_tuple >= (1, 2, 1) else 42
+    n_switches = 50
     v12_description = (
         "\\g<1>"
         "    VarDictRust is a fast, memory-safe Rust somatic and germline variant caller\n"
         "    that consolidates the VarDictJava v1.8.3 + R + Perl pipeline into a single\n"
         "    MIT-licensed binary with bounded-memory WGS tiling, default byte-identical\n"
         "    VarDictJava v1.8.3 parity on valid inputs (--compat=vardictjava), native\n"
-        "    multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off correctness,\n"
-        "    SV, SAM =/X (--eqx), and fgumi/fgbio consensus-BAM/CRAM interop fixes\n"
+        "    multithreaded BGZF and Tabix/CSI VCF output, opt-in\n"
+        "    --compat=v1.1|v1.2|off correctness, SV, SAM =/X (--eqx), and\n"
+        "    fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop fixes\n"
         f"    ({n_switches} switches), short- and long-read workflow presets\n"
-        "    (--preset wgs|wes|amplicon|ctdna|hifi|ont), --orientation-bias FFPE/8-oxoG\n"
-        "    filtering, --amplicon-single-primer support, and 18/18 var2vcf\n"
-        "    post-filtering including --vcf-all-alleles multi-allelic VCF output.\n"
+        "    (--preset wgs|wes|amplicon|ctdna|hifi|ont), --hotspot rescue,\n"
+        "    --orientation-bias FFPE/8-oxoG filtering, --noise-model polymer-stutter\n"
+        "    filtering, --methylation cis-CpG annotation, --amplicon-single-primer\n"
+        "    support, and 18/18 var2vcf post-filtering including --vcf-all-alleles\n"
+        "    multi-allelic VCF output.\n"
     )
     replacements.extend(
         [
@@ -210,8 +213,8 @@ echo ""
 echo "Next steps to publish on Bioconda:"
 echo "1. Fork https://github.com/bioconda/bioconda-recipes"
 echo "2. Clone your fork: git clone git@github.com:<your-user>/bioconda-recipes.git"
-echo "3. Branch: cd bioconda-recipes && git checkout -b add-vardictrust"
+echo "3. Branch: cd bioconda-recipes && git checkout -b bump-vardictrust"
 echo "4. Copy recipe: cp -r $RECIPE_DIR recipes/vardictrust"
-echo "5. Commit: git add recipes/vardictrust && git commit -m 'add vardictrust ${VERSION}'"
-echo "6. Push and PR: git push origin add-vardictrust and open PR against master"
+echo "5. Commit: git add recipes/vardictrust && git commit -m 'Update vardictrust to ${VERSION}'"
+echo "6. Push and PR: git push origin bump-vardictrust and open PR against master"
 echo "7. Comment '@BiocondaBot please build' and await human review from @bioconda/core"

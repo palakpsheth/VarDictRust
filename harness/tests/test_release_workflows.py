@@ -1210,6 +1210,110 @@ esac
         with self.assertRaises(urllib.error.HTTPError) as ctx_500:
             mod.configure_tag_ruleset(dry_run=False)
         self.assertEqual(ctx_500.exception.code, 500)
+        self._verify_configure_codeql_default_setup(mod)
+
+    def _verify_configure_codeql_default_setup(self, mod) -> None:
+        """Verify configure_codeql_default_setup omits `languages` (avoiding HTTP 422 on rust) and prunes java-kotlin."""
+        gitattrs = (ROOT_DIR / ".gitattributes").read_text(encoding="utf-8")
+        for rule in (
+            "crates/vardictrust-core/testdata/javamap/*.java linguist-vendored=true",
+            "fixtures/jvm-oracles/*.java linguist-vendored=true",
+            "fixtures/jvm-oracles/*.R linguist-vendored=true",
+        ):
+            self.assertIn(rule, gitattrs, f".gitattributes missing {rule!r}")
+
+        legacy_java = (ROOT_DIR / "crates" / "vardictrust-core" / "testdata" / "javamap" / "JavaMapOracle.java").read_text(
+            encoding="utf-8"
+        )
+        self.assertTrue(
+            legacy_java.startswith("package testdata.javamap;\n"),
+            "testdata/javamap/JavaMapOracle.java must declare a package to avoid FQCN clash with fixtures/jvm-oracles",
+        )
+
+        dry = mod.configure_codeql_default_setup(dry_run=True)
+        self.assertEqual(dry["excluded_languages"], ["java-kotlin"])
+        self.assertTrue(dry["omit_languages_on_patch"])
+
+        # Case 1: already clean (no java-kotlin) -> zero PATCH calls, leaves rust/python/actions intact
+        clean_calls = []
+
+        def mock_clean(endpoint, method="GET", data=None):
+            clean_calls.append((endpoint, method, data))
+            if endpoint.startswith("/code-scanning/analyses"):
+                return []
+            return {"state": "configured", "query_suite": "default", "languages": ["actions", "python", "rust"]}
+
+        mod.api_request = mock_clean
+        mod.configure_codeql_default_setup(dry_run=False)
+        self.assertEqual([m for _, m, _ in clean_calls if m == "PATCH"], [])
+
+        # Case 2: java-kotlin present on page 2 -> cycles not-configured -> configured omitting `languages`,
+        # paginates all analysis pages before deleting, and follows confirm_delete_url across the full chain
+        cycle_calls = []
+
+        def mock_cycle(endpoint, method="GET", data=None):
+            cycle_calls.append((endpoint, method, data))
+            if endpoint == "/code-scanning/default-setup" and method == "GET":
+                if any(m == "PATCH" for _, m, _ in cycle_calls):
+                    return {"state": "configured", "query_suite": "extended", "languages": ["actions", "python", "rust"]}
+                return {
+                    "state": "configured",
+                    "query_suite": "extended",
+                    "languages": ["actions", "java-kotlin", "python", "rust"],
+                }
+            if endpoint.startswith("/code-scanning/analyses?"):
+                if "&page=1" in endpoint:
+                    return [{"id": 200 + i, "category": "/language:rust", "deletable": i == 0} for i in range(100)]
+                if "&page=2" in endpoint:
+                    return [
+                        {"id": 101, "category": "/language:java-kotlin", "deletable": True},
+                        {"id": 102, "category": "/language:java-kotlin", "deletable": False},
+                        {"id": 103, "category": "/language:rust", "deletable": False},
+                    ]
+                return []
+            if method == "DELETE" and endpoint == "/code-scanning/analyses/101?confirm_delete=true":
+                return {"confirm_delete_url": f"{mod.API_BASE}/code-scanning/analyses/102?confirm_delete"}
+            if method == "DELETE" and endpoint == "/code-scanning/analyses/102?confirm_delete":
+                return {"confirm_delete_url": None}
+            return {}
+
+        mod.api_request = mock_cycle
+        res = mod.configure_codeql_default_setup(dry_run=False)
+        self.assertEqual(res["languages"], ["actions", "python", "rust"])
+        patches = [d for ep, m, d in cycle_calls if ep == "/code-scanning/default-setup" and m == "PATCH"]
+        self.assertEqual(patches, [{"state": "not-configured"}, {"state": "configured", "query_suite": "extended"}])
+        for p in patches:
+            self.assertNotIn("languages", p, "PATCH must omit `languages` because GitHub API rejects `rust` with HTTP 422")
+        page_gets = [ep for ep, m, _ in cycle_calls if m == "GET" and ep.startswith("/code-scanning/analyses?")]
+        self.assertEqual(
+            page_gets,
+            [
+                "/code-scanning/analyses?tool_name=CodeQL&ref=refs/heads/main&per_page=100&page=1",
+                "/code-scanning/analyses?tool_name=CodeQL&ref=refs/heads/main&per_page=100&page=2",
+            ],
+        )
+        deletes = [ep for ep, m, _ in cycle_calls if m == "DELETE"]
+        self.assertEqual(
+            deletes,
+            [
+                "/code-scanning/analyses/101?confirm_delete=true",
+                "/code-scanning/analyses/102?confirm_delete",
+            ],
+        )
+        with self.assertRaises(ValueError):
+            mod._normalize_confirm_delete_endpoint("https://evil.example/code-scanning/analyses/1?confirm_delete")
+
+        # Case 3: HTTP 409 transition in progress -> returns current without raising
+        def mock_409(endpoint, method="GET", data=None):
+            if method == "PATCH":
+                raise urllib.error.HTTPError(
+                    endpoint, 409, "Conflict", hdrs=None, fp=io.BytesIO(b'{"message":"in progress"}')
+                )
+            return {"state": "configured", "query_suite": "default", "languages": ["actions", "java-kotlin", "rust"]}
+
+        mod.api_request = mock_409
+        res_409 = mod.configure_codeql_default_setup(dry_run=False)
+        self.assertEqual(res_409["state"], "configured")
 
     def test_all_six_workflows_declare_explicit_job_timeouts(self):
         """Verify AR-5: every job across all 6 .github/workflows/*.yml files declares an integer timeout-minutes."""

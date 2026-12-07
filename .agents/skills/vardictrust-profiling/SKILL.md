@@ -9,7 +9,7 @@ description: Use when profiling VarDictRust CPU hotspots, jemalloc heap residenc
 
 VarDictRust includes an opt-in, zero-default-overhead profiling subsystem in `crates/vardictrust/src/profile.rs` (`profile::Session::start()` + `Drop`) backed by three Cargo features (`profile-cpu`, `profile-heap`, `profile-dhat`), activated via `VARDICT_PROFILE_*` environment variables, and orchestrated by `harness/profile.sh` and `harness/profile_catalog.py`.
 
-**Core principle:** Scale optimizations in default parity mode (`--compat=vardictjava` / `--parity`) must never alter variant output or violate the no-panic rule (`AGENTS.md` §§8–10), while output-affecting scaling fixes (such as `sv_lazy_mate_pileup`) stay gated under `--compat=off`. Every optimization must be guided by empirical flamegraph/heap/DHAT data and validated against VarDictJava v1.8.3 (`bash harness/rgate.sh` and `bash harness/compare.sh`).
+**Core principle:** Scale optimizations in default parity mode (`--compat=vardictjava` / `--parity`) must never alter variant output or violate the no-panic rule (`AGENTS.md` §§8–10), while output-affecting scaling fixes (such as `sv_lazy_mate_pileup`) stay gated under `--compat=v1.1|v1.2|off`. Every optimization must be guided by empirical flamegraph/heap/DHAT data and validated against VarDictJava v1.8.3 (`bash harness/rgate.sh` and `bash harness/compare.sh`).
 
 ---
 
@@ -17,10 +17,10 @@ VarDictRust includes an opt-in, zero-default-overhead profiling subsystem in `cr
 
 | Cargo Feature | Backend Crate | Environment Variable | Output Artifacts in `<DIR>` | Allocator / Mutual Exclusion Rules |
 | :--- | :--- | :--- | :--- | :--- |
-| *(default release)* | `tikv-jemallocator` (`jemalloc` feature) | *(none)* | None (zero profiling overhead; compiled-out warning if `VARDICT_PROFILE_*` set) | Static `_rjem_malloc_conf`: `background_thread:true,dirty_decay_ms:250,muzzy_decay_ms:0,narenas:8` |
-| `profile-cpu` | `pprof` (`0.15`, `flamegraph` + `protobuf-codec`) + `inferno` | `VARDICT_PROFILE_CPU=<DIR>` | `cpu-flamegraph.svg`, `cpu-profile.pb`, `cpu-collapsed.txt`, `cpu-meta.json` | 499 Hz `SIGPROF` sampling with chained tick counter (`ticks_total` vs `samples_kept`) |
-| `profile-heap` | `tikv-jemallocator` (`profiling`) + `jemalloc_pprof` | `VARDICT_PROFILE_HEAP=<DIR>` | `heap.pb.gz` (or `heap.pb`), `heap-flamegraph.svg` | Static `_rjem_malloc_conf`: `prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0` |
-| `profile-dhat` | `dhat::Alloc` + `dhat::Profiler` (`trim_backtraces(Some(32))`) | `VARDICT_PROFILE_DHAT=<DIR>` | `dhat-heap.json` | Replaces `#[global_allocator]` with `dhat::Alloc` (`main.rs:9-14`); if `profile-heap` is also compiled in, heap profiling is disabled with a stderr warning |
+| *(default release)* | `tikv-jemallocator` (`jemalloc` feature) | *(none)* | None (zero profiling overhead; compiled-out warning if `VARDICT_PROFILE_*` set) | Static `_rjem_malloc_conf`: `background_thread:true,dirty_decay_ms:250,muzzy_decay_ms:0,narenas:8` (Linux; `background_thread:false` on non-Linux) |
+| `profile-cpu` | `pprof` (`0.15`, `default-features = false`, `prost-codec` only; `flamegraph` forbidden) + `inferno` (`0.12`) | `VARDICT_PROFILE_CPU=<DIR>` | `cpu-flamegraph.svg`, `cpu-profile.pb`, `cpu-collapsed.txt`, `cpu-meta.json` | 499 Hz `SIGPROF` sampling with chained tick counter (`ticks_total` vs `samples_kept`) |
+| `profile-heap` | `tikv-jemallocator` (`profiling`) + `jemalloc_pprof` (`0.9`) | `VARDICT_PROFILE_HEAP=<DIR>` | `heap.pb.gz` (or `heap.pb`), `heap-flamegraph.svg` | Static `_rjem_malloc_conf`: `prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0` (Linux; `background_thread:false` on non-Linux) |
+| `profile-dhat` | `dhat::Alloc` + `dhat::Profiler` (`trim_backtraces(Some(32))`) | `VARDICT_PROFILE_DHAT=<DIR>` | `dhat-heap.json` | Replaces `#[global_allocator]` with `dhat::Alloc` (`main.rs:49-54`); if `profile-heap` is also compiled in, heap profiling is disabled with a stderr warning |
 
 See [`references/rust-profiling-api.md`](references/rust-profiling-api.md) for the complete `profile::Session` lifecycle (`start()` + `Drop`), static `MALLOC_CONF` byte arrays, `engine_fingerprint.sh` inclusion rules, and artifact schemas.
 
@@ -76,7 +76,7 @@ bash harness/pr_check.sh
 
 | Excuse / Rationalization | Reality / Mandatory Action |
 | :--- | :--- |
-| "I'll enable `profile-heap` and `profile-dhat` together to collect jemalloc and DHAT profiles in one run." | `dhat::Alloc` overrides `#[global_allocator]` when `profile-dhat` is enabled (`main.rs:9-14`), causing `Session::start()` to disable `VARDICT_PROFILE_HEAP` (`profile.rs:125-129`). Build and run `profile-heap` and `profile-dhat` separately (as `harness/profile.sh` does). |
+| "I'll enable `profile-heap` and `profile-dhat` together to collect jemalloc and DHAT profiles in one run." | `dhat::Alloc` overrides `#[global_allocator]` when `profile-dhat` is enabled (`main.rs:49-54`), causing `Session::start()` to disable `VARDICT_PROFILE_HEAP` (`profile.rs:402-406`). Build and run `profile-heap` and `profile-dhat` separately (as `harness/profile.sh` does). |
 | "Replacing `IndexMap` or `JavaHashMap` with `std::collections::HashMap` or `FxHashMap` is 10% faster." | **Forbidden (`AGENTS.md` §8).** Map iteration order reaches realignment and `.var`/VCF output; changing it silently breaks VarDictJava v1.8.3 parity. |
 | "Using unchecked indexing `seq[i]` in `vardictrust-core` will speed up the inner loop." | **Forbidden (`AGENTS.md` §9).** `vardictrust-core` enforces `#![forbid(unsafe_code)]` and zero panics/unwrap/bare indexing on untrusted input. Use `.get(i)` or slice iterators. |
 

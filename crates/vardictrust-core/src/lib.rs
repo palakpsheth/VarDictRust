@@ -6187,7 +6187,7 @@ fn resolve_effective_config(
         && !effective.emit_intermediate
     {
         return Err(VardictError::Unsupported(
-            "Paired BAM (-b tumor|normal) with amplicon mode (-a) is not supported in VCF mode (#378); use .var intermediate output or single-sample BAM"
+            "Paired BAM (-b tumor|normal) with amplicon mode (-a) is not supported in VCF mode (#378) under default --compat=vardictjava; pass --compat=off or --preset amplicon, or use --emit-intermediate (.var) or single-sample BAM"
                 .to_string(),
         ));
     }
@@ -6220,7 +6220,7 @@ fn resolve_effective_config(
 fn validate_index_flags(config: &config::Config) -> Result<(), VardictError> {
     if config.index_output && config.index_csi {
         return Err(VardictError::Parse(
-            "--tbi/--index and --csi cannot be used together; choose --tbi (<= 512 Mbp) or --csi (up to 2.14 Gbp)"
+            "--tbi/--index and --csi cannot be used together; choose --tbi (<= 512 Mbp) or --csi (up to 4.29 Gbp)"
                 .to_string(),
         ));
     }

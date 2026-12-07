@@ -20,7 +20,7 @@ against VarDictJava as the baseline — paper figures are never quoted as ours.
 
 ## 2. Five-Target Performance Budget
 
-Evaluated via `harness/perf_budget.py`, comparing `vardictrust` against the `VarDictJava v1.8.3` pipeline (Java + R + Perl). Requirement: Rust wall time $\le$ Java wall time AND Rust peak RSS $\le$ Java peak RSS. For the 5th target (`hg008-cram-twin`), CRAM-to-BAM wall time ratio must remain $\le 2.50\times$ with 100% bitwise VCF identity.
+Evaluated via `harness/perf_budget.py`, comparing `vardictrust` against the `VarDictJava v1.8.3` pipeline (Java + R + Perl). Requirement: Rust wall time $\le$ Java wall time AND Rust peak RSS $\le$ Java peak RSS. For the 5th target (`hg008-cram-twin`), CRAM-to-BAM wall time ratio must remain $\le 2.50\times$ with 100% bitwise VCF identity (bounded by a `512 MiB` LRU FASTA reference cache plus `160 MiB` thread-local CRAM container caches).
 
 | Workload / Target | Modality | Java Wall | Cpp Wall¹ | Rust Wall | Speedup (vs Java) | Java Peak RSS | Cpp Peak RSS¹ | Rust Peak RSS | Memory Scaling (vs Java) | Cpp vs Java Parity¹ | Evidence File |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -114,17 +114,27 @@ cargo test -p vardictrust-core --test engine_behavior concurrency::
 
 ## 6. Micro-Benchmarks (Criterion)
 
-In-memory pileup and realignment micro-benchmarks (`crates/vardictrust-core/benches/engine.rs`).
+In-memory pileup, realignment, map, rounding, Fisher, BAM pre-filter, and SWAR micro-benchmarks (`10` Criterion benches in `crates/vardictrust-core/benches/engine.rs`; fixtures constructed in-code with zero external genomic data).
 
 ```bash
 cargo bench            # Full run, report under target/criterion/
 cargo bench --no-run   # Compile-only gate
 ```
 
-| Benchmark | Target Function | Fixture Profile | Baseline Latency |
+| Benchmark | Target Function | Fixture Profile | Baseline Latency¹ |
 | :--- | :--- | :--- | :--- |
-| `parse_cigar/100_reads_mixed_cigars` | `vardictrust_core::cigar::parse::pileup` | 100 sorted 150 bp reads over 20 kb synthetic ACGT ref; mixed M/S/D/I | $\approx 21.6\,\mu\text{s}$ / read |
+| `parse_cigar/100_reads_mixed_cigars` | `vardictrust_core::cigar::parse::pileup` | 100 sorted 150 bp reads over 20 kb synthetic 64-bp de Bruijn ref; mixed M/S/D/I | $\approx 21.6\,\mu\text{s}$ / read |
 | `find_bp/60bp_consensus_indel40` | `vardictrust_core::realign::find_bp` | 60 bp synthetic consensus (~10% mismatches), indel size 40 | $\approx 5.48\,\mu\text{s}$ |
+| `find_35_match` | `vardictrust_core::realign::find_35_match` | 128 bp 5' and 128 bp 3' soft-clip consensus sequences with 24 bp reverse-complement overlap (1 mismatch) | Run `cargo bench` |
+| `javamap/get_or_put` | `vardictrust_core::javamap::JavaHashMap::get_or_put_with` | 2,000 pileup position lookups/updates over 200 distinct keys (~10:1 hit-to-miss ratio) | Run `cargo bench` |
+| `javamap_stride_collisions/2000_same_bucket` | `vardictrust_core::javamap::JavaHashMap` (`insert` / `get` / `remove`) | 2,000 $2^{16}$-stride colliding `i32` keys exercising `TreeNode` Red-Black bin ops (`SEC-17b`) | Run `cargo bench` |
+| `round_half_even` | `vardictrust_core::types::round_half_even` | 12 representative AF, quality, and Fisher `logdc` tie/boundary floats | Run `cargo bench` |
+| `modify_cigar` | `vardictrust_core::cigar::modify::CigarModifier::modify_cigar` | 5 synthetic 150 bp reads with matched, soft-clipped, and multi-indel CIGARs | Run `cargo bench` |
+| `fisher` | `vardictrust_core::stats::fisher::FisherExact` (`new` & `new_java`) | 6 representative $2 \times 2$ contingency tables across R-mode and `--fisher` Java mode | Run `cargo bench` |
+| `bam_prefilter/128_raw_records` | `vardictrust_core::bam::BamPreFilter::matches` | 128 undecoded `noodles::bam::Record` headers (primary, duplicate, secondary, low-MAPQ) | Run `cargo bench` |
+| `swar_overhang/find_mm5_mm3_64bp` | `vardictrust_core::realign::{find_mm5, find_mm3}` | 8-byte ASCII SWAR scanning over 64-bp 5' and 3' soft-clip overhangs (1 mismatch each) | Run `cargo bench` |
+
+¹ Criterion latencies are host-dependent; only the two original baseline cells carry pinned figures. Run `cargo bench` locally to compare all 10 benches under `target/criterion/` on the same hardware.
 
 ---
 

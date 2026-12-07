@@ -17,6 +17,7 @@ API_BASE = f"https://api.github.com/repos/{REPO}"
 TAG_RULESET_ID = 24867690
 TAG_RULESET_NAME = "tag-protection-v*"
 TAG_REF_PATTERN = "refs/tags/v*"
+CODEQL_EXCLUDED_LANGUAGES = ("java-kotlin",)
 
 REPO_DESCRIPTION = "Fast somatic & germline variant caller — drop-in VarDictJava with fixes"
 REPO_TOPICS = [
@@ -70,7 +71,7 @@ def api_request(endpoint, method="GET", data=None):
 
 
 def configure_metadata(dry_run=False):
-    print("[1/6] Configuring repository metadata and settings...")
+    print("[1/7] Configuring repository metadata and settings...")
     payload = {
         "description": REPO_DESCRIPTION,
         "homepage": "https://vardictrust.readthedocs.io/",
@@ -97,7 +98,7 @@ def configure_metadata(dry_run=False):
 
 
 def configure_topics(dry_run=False):
-    print("[2/6] Configuring repository topics...")
+    print("[2/7] Configuring repository topics...")
     topics = list(REPO_TOPICS)
     payload = {"names": topics}
     if dry_run:
@@ -109,7 +110,7 @@ def configure_topics(dry_run=False):
 
 
 def enable_dependabot(dry_run=False):
-    print("[3/6] Enabling vulnerability alerts and automated security fixes (Dependabot)...")
+    print("[3/7] Enabling vulnerability alerts and automated security fixes (Dependabot)...")
     if dry_run:
         print(f"  [DRY-RUN] PUT {API_BASE}/vulnerability-alerts")
         print(f"  [DRY-RUN] PUT {API_BASE}/automated-security-fixes")
@@ -127,7 +128,7 @@ def enable_dependabot(dry_run=False):
 
 
 def enable_private_vulnerability_reporting(dry_run=False):
-    print("[4/6] Enabling Private Vulnerability Reporting...")
+    print("[4/7] Enabling Private Vulnerability Reporting...")
     if dry_run:
         print(f"  [DRY-RUN] PUT {API_BASE}/private-vulnerability-reporting")
         return
@@ -139,7 +140,7 @@ def enable_private_vulnerability_reporting(dry_run=False):
 
 
 def configure_branch_protection(dry_run=False):
-    print("[5/6] Configuring branch protection on `main`...")
+    print("[5/7] Configuring branch protection on `main`...")
     payload = {
         "required_status_checks": {
             "strict": True,
@@ -183,7 +184,7 @@ def configure_branch_protection(dry_run=False):
 
 
 def configure_tag_ruleset(dry_run=False):
-    print(f"[6/6] Configuring `{TAG_RULESET_NAME}` ruleset ({TAG_RULESET_ID}) for `{TAG_REF_PATTERN}`...")
+    print(f"[6/7] Configuring `{TAG_RULESET_NAME}` ruleset ({TAG_RULESET_ID}) for `{TAG_REF_PATTERN}`...")
     base_rules = [
         {"type": "deletion"},
         {"type": "update"},
@@ -257,6 +258,92 @@ def configure_tag_ruleset(dry_run=False):
     return verify_res
 
 
+def _normalize_confirm_delete_endpoint(raw_url):
+    if not isinstance(raw_url, str) or not raw_url:
+        return None
+    if raw_url.startswith(f"{API_BASE}/code-scanning/analyses/"):
+        ep = raw_url[len(API_BASE):]
+    elif raw_url.startswith("/code-scanning/analyses/"):
+        ep = raw_url
+    else:
+        raise ValueError(f"Refusing unexpected confirm_delete_url outside {API_BASE}: {raw_url!r}")
+    if "confirm_delete" not in ep:
+        sep = "&" if "?" in ep else "?"
+        ep = f"{ep}{sep}confirm_delete=true"
+    return ep
+
+
+def configure_codeql_default_setup(dry_run=False):
+    print("[7/7] Configuring CodeQL Default Setup (excluding non-production java-kotlin fixtures)...")
+    endpoint = "/code-scanning/default-setup"
+    if dry_run:
+        print(
+            f"  [DRY-RUN] GET {API_BASE}{endpoint}; if any of {list(CODEQL_EXCLUDED_LANGUAGES)} is present, "
+            "cycle state not-configured -> configured (omitting `languages` so GitHub retains `rust` via Linguist) "
+            "and prune deletable stale /language:java-kotlin analyses on refs/heads/main"
+        )
+        return {"excluded_languages": list(CODEQL_EXCLUDED_LANGUAGES), "omit_languages_on_patch": True}
+
+    current = api_request(endpoint, method="GET")
+    langs = list(current.get("languages") or []) if isinstance(current, dict) else []
+    suite = (current.get("query_suite") if isinstance(current, dict) else None) or "default"
+    state = current.get("state") if isinstance(current, dict) else None
+    has_excluded = any(lang in CODEQL_EXCLUDED_LANGUAGES for lang in langs)
+
+    # GitHub REST API rejects explicit "rust" in PATCH /code-scanning/default-setup languages (HTTP 422);
+    # omit `languages` so Default Setup re-detects non-vendored languages (.gitattributes) including rust.
+    if has_excluded:
+        try:
+            api_request(endpoint, method="PATCH", data={"state": "not-configured"})
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409:
+                print(
+                    f"  ⚠ Warning: CodeQL Default Setup transition already in progress ({exc}); skipping re-cycle.",
+                    file=sys.stderr,
+                )
+                return current
+            raise
+    if state != "configured" or has_excluded:
+        api_request(endpoint, method="PATCH", data={"state": "configured", "query_suite": suite})
+        print(f"  ✓ Triggered CodeQL Default Setup auto-detection (query_suite={suite!r}, languages omitted).")
+    else:
+        print(f"  ✓ CodeQL Default Setup already clean (languages={langs}).")
+
+    analyses = []
+    per_page = 100
+    for page in range(1, 51):
+        batch = api_request(
+            f"/code-scanning/analyses?tool_name=CodeQL&ref=refs/heads/main&per_page={per_page}&page={page}",
+            method="GET",
+        )
+        if not isinstance(batch, list) or not batch:
+            break
+        analyses.extend(batch)
+        if len(batch) < per_page:
+            break
+
+    deleted = 0
+    seen_delete_eps = set()
+    excluded_cats = {f"/language:{lang}" for lang in CODEQL_EXCLUDED_LANGUAGES}
+    for entry in analyses:
+        if (
+            isinstance(entry, dict)
+            and entry.get("category") in excluded_cats
+            and entry.get("deletable") is True
+            and entry.get("id") is not None
+        ):
+            next_ep = f"/code-scanning/analyses/{entry['id']}?confirm_delete=true"
+            while next_ep and next_ep not in seen_delete_eps:
+                seen_delete_eps.add(next_ep)
+                del_res = api_request(next_ep, method="DELETE")
+                deleted += 1
+                raw_next = del_res.get("confirm_delete_url") if isinstance(del_res, dict) else None
+                next_ep = _normalize_confirm_delete_endpoint(raw_next)
+    if deleted:
+        print(f"  ✓ Deleted {deleted} stale CodeQL /language:java-kotlin analysis entry/entries.")
+    return api_request(endpoint, method="GET")
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Configure GitHub repository metadata, branch protection, and tag rulesets."
@@ -286,6 +373,7 @@ def main(argv=None):
     enable_private_vulnerability_reporting(dry_run=dry_run)
     configure_branch_protection(dry_run=dry_run)
     configure_tag_ruleset(dry_run=dry_run)
+    configure_codeql_default_setup(dry_run=dry_run)
     if dry_run:
         print("=== Dry-run complete (no live GitHub settings mutated; pass --apply to execute). ===")
     else:

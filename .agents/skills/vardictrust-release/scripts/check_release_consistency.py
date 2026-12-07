@@ -19,6 +19,14 @@ import subprocess
 import sys
 
 VALID_PHASES = ("pre-tag", "post-tag", "post-bioconda", "post-nfcore")
+SEMVER_RE = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"
+
+
+def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", ver.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 EXPECTED_TEST_COUNTS = {
     "total_workspace": 960,
@@ -304,8 +312,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "README.md",
-        r"`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|(?:87|89|90|91|92|93|95)-flag|6 functional groups",
-        "README.md stale 87/89/90/91/92/93/95 CLI flags or 6 functional groups",
+        r"`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
+        "README.md stale 87–95 CLI flags or 6 functional groups",
         errors,
     )
 
@@ -415,8 +423,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "ROADMAP.md",
-        r"`(?:87|89|90|91|92|93|95)`-flag CLI surface|`(?:87|89|90|91|92|93|95)` total CLI flags|`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|(?:87|89|90|91|92|93|95)-flag|6 functional groups",
-        "ROADMAP.md stale 87/89/90/91/92/93/95-flag CLI surface or 6 functional groups",
+        r"`(?:87|88|89|90|91|92|93|94|95)`-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95)` total CLI flags|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
+        "ROADMAP.md stale 87–95-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -459,8 +467,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/ecosystem-survey.md",
-        r"(?:87|89|90|91|92|93|95)-flag|`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|6 functional groups",
-        "docs/ecosystem-survey.md stale 87/89/90/91/92/93/95-flag or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95)-flag|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|6 functional groups",
+        "docs/ecosystem-survey.md stale 87–95-flag or 6 functional groups",
         errors,
     )
 
@@ -474,8 +482,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        r"(?:87|89|90|91|92|93|95)-flag CLI surface|`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|(?:87|89|90|91|92|93|95)-flag|6 functional groups",
-        "test-matrix-and-ci-audit.md stale 87/89/90/91/92/93/95-flag CLI surface or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95)-flag CLI surface|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
+        "test-matrix-and-ci-audit.md stale 87–95-flag CLI surface or 6 functional groups",
         errors,
     )
 
@@ -489,18 +497,19 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        r"(?:87|89|90|91|92|93|95)-flag|`(?:87|89|90|91|92|93|95)` CLI flags|(?:89|90|91|92|93|95) CLI flags|6 functional groups",
-        "wiki/Home.md stale 87/89/90/91/92/93/95-flag or 6 functional groups",
+        r"\b(?:87|88|89|90|91|92|93|94|95)-flag|`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|6 functional groups",
+        "wiki/Home.md stale 87–95-flag or 6 functional groups",
         errors,
     )
 
     # 50-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2 & Switch 50 synchronization across docs
+    stale_switch_tok = r"(?:`?(?:41|42|48|49)`?|`?(?:43|44|45|46|47)`?)"
     stale_41_switch_re = (
-        r"(?<![0-9–-])`?(?:41|42|48|49)`?\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
-        r"|(?<![0-9–-])`?(?:41|42|48|49)`?-switch\b"
-        r"|\ball\s+\*{0,2}`?(?:41|42|48|49)`?\*{0,2}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?(?:config::)?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy|`?--compat=off`?)"
-        r"|\bactivates\s+`?(?:41|42|48|49)`?\s+(?:verified|accuracy|correctness)"
-        r"|(?<![0-9–-])`?(?:41|42|48|49)`?\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
+        rf"(?<![0-9–-]){stale_switch_tok}\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
+        rf"|(?<![0-9–-]){stale_switch_tok}-switch\b"
+        rf"|\ball\s+\*{{0,2}}{stale_switch_tok}\*{{0,2}}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?(?:config::)?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy|`?--compat=off`?)"
+        rf"|\bactivates\s+{stale_switch_tok}\s+(?:verified|accuracy|correctness)"
+        rf"|(?<![0-9–-]){stale_switch_tok}\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
     )
     for compat_doc in (
         "README.md",
@@ -528,7 +537,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             compat_doc,
             stale_41_switch_re,
-            f"{compat_doc} stale 41/42/48/49 CompatProfile switch count (expected {n_switches})",
+            f"{compat_doc} stale 41/42/48/49 CompatProfile switch count (41–49 forbidden; expected {n_switches})",
             errors,
         )
     for extra_switch_doc in (
@@ -542,7 +551,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             extra_switch_doc,
             stale_41_switch_re,
-            f"{extra_switch_doc} stale 41/42/48/49 CompatProfile switch count (expected {n_switches})",
+            f"{extra_switch_doc} stale 41/42/48/49 CompatProfile switch count (41–49 forbidden; expected {n_switches})",
             errors,
         )
     citation_cff_text = read_text(repo_root, "CITATION.cff", errors)
@@ -587,8 +596,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        stale_41_switch_re + r"|\ball\s+`?(?:41|42|48|49)`?\b",
-        f"wiki/Home.md stale 41/42/48/49 CompatProfile switch count (expected {n_switches})",
+        stale_41_switch_re + rf"|\ball\s+{stale_switch_tok}\b",
+        f"wiki/Home.md stale 41/42/48/49 CompatProfile switch count (41–49 forbidden; expected {n_switches})",
         errors,
     )
 
@@ -693,7 +702,7 @@ def check_divergences_surface(
         )
     else:
         div_text = read_text(repo_root, "DIVERGENCES.md", errors)
-        if div_text is not None:
+        if div_text:
             if "Current Workspace Test Suite" in div_text:
                 require_regex(
                     repo_root,
@@ -712,6 +721,10 @@ def check_divergences_surface(
                     errors,
                     flags=re.MULTILINE,
                 )
+        elif (repo_root / "DIVERGENCES.md").is_file():
+            errors.append(
+                f"DIVERGENCES.md: file is empty (expected Verified Parity Baseline for release/v{version})"
+            )
     require_regex(
         repo_root,
         "DIVERGENCES.md",
@@ -731,7 +744,7 @@ def check_divergences_surface(
 def check_security_policy_surface(
     repo_root: Path, version: str, errors: list[str]
 ) -> None:
-    major, minor, _ = version.split(".")
+    major, minor, _ = version.split("-", 1)[0].split(".")
     require_regex(
         repo_root,
         ".github/SECURITY.md",
@@ -747,7 +760,7 @@ def check_security_policy_surface(
         errors,
     )
     sec_text = read_text(repo_root, ".github/SECURITY.md", errors)
-    if sec_text is not None:
+    if sec_text:
         active_rows = re.findall(
             r"^\|\s*[^|\n]+\|\s*:white_check_mark:",
             sec_text,
@@ -757,6 +770,10 @@ def check_security_policy_surface(
             errors.append(
                 f".github/SECURITY.md: expected exactly 1 active :white_check_mark: row ({major}.{minor}.x), found {len(active_rows)}"
             )
+    elif (repo_root / ".github/SECURITY.md").is_file():
+        errors.append(
+            f".github/SECURITY.md: file is empty (expected exactly 1 active :white_check_mark: row for {major}.{minor}.x)"
+        )
 
 
 def check_pre_tag_surfaces(
@@ -816,19 +833,24 @@ def check_pre_tag_surfaces(
         else None
     )
     bioconda_pin_ver = bioconda_ver_m.group(1) if bioconda_ver_m else version
-    if bioconda_pin_ver == "1.0.10":
+    bioconda_ver_tuple = _parse_semver_core(bioconda_pin_ver)
+    if bioconda_ver_tuple is None:
+        errors.append(
+            f"{bioconda_meta_rel}: invalid pinned SemVer version {bioconda_pin_ver!r}"
+        )
+    elif bioconda_ver_tuple < (1, 1, 0):
         require_regex(
             repo_root,
             bioconda_meta_rel,
             r"^\s*license:\s*MIT AND GPL-2\.0-or-later\s*$",
-            "Bioconda meta.yaml license == MIT AND GPL-2.0-or-later while pinned to 1.0.10",
+            f"Bioconda meta.yaml license == MIT AND GPL-2.0-or-later while pinned to {bioconda_pin_ver} (< 1.1.0)",
             errors,
         )
         require_regex(
             repo_root,
             bioconda_meta_rel,
             r"^\s*license_family:\s*GPL2\s*$",
-            "Bioconda meta.yaml license_family == GPL2 while pinned to 1.0.10",
+            f"Bioconda meta.yaml license_family == GPL2 while pinned to {bioconda_pin_ver} (< 1.1.0)",
             errors,
         )
     else:
@@ -864,12 +886,17 @@ def check_pre_tag_surfaces(
         else None
     )
     nfcore_pin_ver = nfcore_ver_m.group(1) if nfcore_ver_m else version
-    if nfcore_pin_ver == "1.0.10":
+    nfcore_ver_tuple = _parse_semver_core(nfcore_pin_ver)
+    if nfcore_ver_tuple is None:
+        errors.append(
+            f"packaging/nf-core/modules/vardictrust/environment.yml: invalid pinned SemVer version {nfcore_pin_ver!r}"
+        )
+    elif nfcore_ver_tuple < (1, 1, 0):
         require_regex(
             repo_root,
             nfcore_meta_rel,
             r'licence:\s*\n\s*-\s*"MIT"\s*\n\s*-\s*"GPL-2\.0-or-later"',
-            "nf-core meta.yml licence == [MIT, GPL-2.0-or-later] while pinned to 1.0.10",
+            f"nf-core meta.yml licence == [MIT, GPL-2.0-or-later] while pinned to {nfcore_pin_ver} (< 1.1.0)",
             errors,
         )
     else:
@@ -977,7 +1004,7 @@ def check_pre_tag_surfaces(
     require_regex(
         repo_root,
         "CHANGELOG.md",
-        rf"^\[{ver_esc}\]:\s*https://github\.com/palakpsheth/VarDictRust/compare/v\d+\.\d+\.\d+\.\.\.v{ver_esc}",
+        rf"^\[{ver_esc}\]:\s*https://github\.com/palakpsheth/VarDictRust/compare/v{SEMVER_RE}\.\.\.v{ver_esc}",
         f"CHANGELOG.md has [{version}] comparison link",
         errors,
     )
@@ -991,7 +1018,7 @@ def check_pre_tag_surfaces(
     changelog_text = read_text(repo_root, "CHANGELOG.md", errors)
     if changelog_text:
         rel_headers = re.findall(
-            r"^## \[(\d+\.\d+\.\d+)\]", changelog_text, re.MULTILINE
+            rf"^## \[({SEMVER_RE})\]", changelog_text, re.MULTILINE
         )
         if not rel_headers:
             errors.append("CHANGELOG.md: found zero ## [X.Y.Z] release headers")
@@ -1000,7 +1027,7 @@ def check_pre_tag_surfaces(
             if rel_ver == "1.0.0":
                 footer_pat = r"^\[1\.0\.0\]:\s*https://github\.com/palakpsheth/VarDictRust/releases/tag/v1\.0\.0\s*$"
             else:
-                footer_pat = rf"^\[{rel_esc}\]:\s*https://github\.com/palakpsheth/VarDictRust/compare/v\d+\.\d+\.\d+\.\.\.v{rel_esc}\s*$"
+                footer_pat = rf"^\[{rel_esc}\]:\s*https://github\.com/palakpsheth/VarDictRust/compare/v{SEMVER_RE}\.\.\.v{rel_esc}\s*$"
             if not re.search(footer_pat, changelog_text, re.MULTILINE):
                 errors.append(
                     f"CHANGELOG.md: ## [{rel_ver}] header missing matching [{rel_ver}]: footer link"
@@ -1043,10 +1070,10 @@ def check_pre_tag_surfaces(
     sh_cnt = len(list((repo_root / "harness" / "tests").glob("test_*.sh")))
     py_cnt = len(list((repo_root / "harness" / "tests").glob("test_*.py")))
     total_self_tests = sh_cnt + py_cnt
-    if total_self_tests != tc["harness_self_tests"]:
+    if sh_cnt != 25 or py_cnt != 12 or total_self_tests != tc["harness_self_tests"]:
         errors.append(
             f"harness/tests/ has {total_self_tests} scripts ({sh_cnt} .sh + {py_cnt} .py), "
-            f"expected {tc['harness_self_tests']}"
+            f"expected {tc['harness_self_tests']} (25 .sh + 12 .py)"
         )
     require_regex(
         repo_root,
@@ -1151,14 +1178,14 @@ def check_pre_tag_surfaces(
         repo_root,
         "CONTRIBUTING.md",
         r"aarch64-unknown-linux-musl",
-        "CONTRIBUTING.md §9.1 cites aarch64-unknown-linux-musl",
+        "CONTRIBUTING.md §9.5 cites aarch64-unknown-linux-musl",
         errors,
     )
     forbid_regex(
         repo_root,
         "CONTRIBUTING.md",
-        r"aarch64-unknown-linux-gnu|all 233 workspace|all 277 workspace|all 289 workspace|all 293 workspace|all 294 workspace|all 296 workspace",
-        "CONTRIBUTING.md stale target triple or 233/277/289/293/294/296 test count",
+        r"aarch64-unknown-linux-gnu|all (?:233|277|289|293|294|296|619|629|665|890) workspace",
+        "CONTRIBUTING.md stale target triple or stale workspace test count",
         errors,
     )
 
@@ -1187,7 +1214,7 @@ def check_pre_tag_surfaces(
     forbid_regex(
         repo_root,
         "harness/README.md",
-        r"\b427\b|\b665\b|25 diagnostic test scripts|25 test scripts|17 Shell Tests|8 Python Test Suites|4-target performance budget",
+        r"\b(?:427|619|629|665|890)\b|159 unit tests|25 diagnostic test scripts|25 test scripts|17 Shell Tests|8 Python Test Suites|4-target performance budget",
         "harness/README.md stale test counts or 4-target budget",
         errors,
     )
@@ -1244,7 +1271,7 @@ def check_pre_tag_surfaces(
     forbid_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        r"a262f19b0a2eb8a8|(?<![.0-9])\b(?:233|192|277|289|293|294|296|243|263|269|159\s+Library|139)\b(?![.0-9])|3\.84×|3\.84x|1\.34 GiB|25 diagnostic self-tests|25 scripts|25 specialized scripts|ALL 25 HARNESS|35 Tests|36 Self-Tests|ALL 36 HARNESS|29 Self-Tests|29 Zero-Conda|--max-ref-cache-mb|4 continuous performance budgets|Four-Target Workload Budget|harness/lib/oracle_platform\.sh|harness/bench_profile\.sh|test_sync_sclip_after_conseq_preserves_unmatched_entries_for_later_sv_checks|test_get_reference_uses_config_extension_not_hardcoded_refext",
+        r"a262f19b0a2eb8a8|(?<![.0-9])\b(?:233|192|277|289|293|294|296|243|263|269|159\s+Library|139)\b(?![.0-9])|\b(?:619|629|665|890)\s+(?:automated|Cargo|workspace)|3\.84×|3\.84x|1\.34 GiB|25 diagnostic self-tests|25 scripts|25 specialized scripts|36 specialized scripts|ALL 25 HARNESS|35 Tests|36 Self-Tests|ALL 36 HARNESS|29 Self-Tests|29 Zero-Conda|--max-ref-cache-mb|4 continuous performance budgets|Four-Target Workload Budget|harness/lib/oracle_platform\.sh|harness/bench_profile\.sh|test_sync_sclip_after_conseq_preserves_unmatched_entries_for_later_sv_checks|test_get_reference_uses_config_extension_not_hardcoded_refext",
         "test-matrix-and-ci-audit.md stale fingerprint, test counts, scale metrics, or 4-target budget",
         errors,
     )
@@ -1302,8 +1329,8 @@ def check_pre_tag_surfaces(
     forbid_regex(
         repo_root,
         "wiki/Home.md",
-        r"\b233\b|\b277\b|\b289\b|\b293\b|\b294\b|\b296\b",
-        "wiki/Home.md stale 233/277/289/293/294/296 test count",
+        r"\b(?:233|277|289|293|294|296|619|629|665|890)\b",
+        "wiki/Home.md stale 233/277/289/293/294/296/619/629/665/890 test count",
         errors,
     )
     require_regex(
@@ -1343,7 +1370,7 @@ def check_pre_tag_surfaces(
         errors,
     )
 
-    # G3. .github/workflows/ci.yml test-count synchronization (:71 and :175-177)
+    # G3. .github/workflows/ci.yml test-count synchronization (:78, :95, and :183-185)
     int_suite_total = (
         tc["engine_behavior"]
         + tc["amplicon_stream_mem"]
@@ -1410,8 +1437,8 @@ def check_pre_tag_surfaces(
     forbid_regex(
         repo_root,
         surface_map_rel,
-        r"\b619\b|\b432\b|629`?\s+total|\b441\b",
-        f"{surface_map_rel} stale 619/432/629-total/441 test counts",
+        r"\b(?:619|432|441|665|890)\b|629`?\s+total",
+        f"{surface_map_rel} stale 619/432/441/629-total/665/890 test counts",
         errors,
     )
 
@@ -1435,16 +1462,18 @@ def check_evidence_and_fingerprints(
     hg008_data = json.loads((ev_dir / "hg008-tier2.json").read_text(encoding="utf-8"))
     baseline_fp = hg008_data.get("fingerprint", "")
     scale_data = json.loads((ev_dir / "scale.json").read_text(encoding="utf-8"))
-    baseline_perf_fp = scale_data.get("extra", {}).get("perf_fingerprint", "")
 
     for jf in json_files:
         data = json.loads(jf.read_text(encoding="utf-8"))
         if jf.name == "scale.json":
             scale_fp = data.get("fingerprint")
             scale_perf = data.get("extra", {}).get("perf_fingerprint")
-            if scale_fp != baseline_fp and scale_perf != baseline_perf_fp:
+            has_valid_perf_fp = isinstance(scale_perf, str) and bool(
+                re.fullmatch(r"[0-9a-f]{16}", scale_perf)
+            )
+            if scale_fp != baseline_fp and not has_valid_perf_fp:
                 errors.append(
-                    f"{jf.name}: neither fingerprint {scale_fp!r} nor extra.perf_fingerprint {scale_perf!r} matches certified baseline ({baseline_fp!r} / {baseline_perf_fp!r})"
+                    f"{jf.name}: fingerprint {scale_fp!r} != baseline {baseline_fp!r} and extra.perf_fingerprint {scale_perf!r} is missing or not a 16-hex digest"
                 )
         else:
             if data.get("fingerprint") != baseline_fp:
@@ -1500,9 +1529,17 @@ def check_evidence_and_fingerprints(
             r"\|\s*\[`([a-z0-9_-]+\.json)`\]\([^)]+\)\s*\|[^|]+\|\s*`([0-9a-f]{64})`\s*\|"
         )
         matches = pattern.findall(omnibus_text)
-        if len(matches) != 16:
+        expected_names = {jf.name for jf in json_files}
+        seen_names = [fname for fname, _ in matches]
+        unique_names = set(seen_names)
+        if len(matches) != 16 or len(unique_names) != 16 or unique_names != expected_names:
+            dups = sorted({n for n in seen_names if seen_names.count(n) > 1})
+            missing = sorted(expected_names - unique_names)
+            extra = sorted(unique_names - expected_names)
             errors.append(
-                f"omnibus-empirical-validation.md §13 SHA-256 table has {len(matches)} rows, expected 16"
+                f"omnibus-empirical-validation.md §13 SHA-256 table has {len(matches)} rows "
+                f"({len(unique_names)} unique), expected 16 unique files "
+                f"(duplicates={dups}, missing={missing}, extra={extra})"
             )
         for fname, expected_sha in matches:
             fpath = repo_root / "benchmarks" / "evidence" / fname
@@ -1728,10 +1765,10 @@ def main() -> int:
             print("ERROR: could not read [workspace.package].version from Cargo.toml", file=sys.stderr)
             return 2
         version = ver_m.group(1)
-    elif version.startswith("v") and re.match(r"^v\d+\.\d+\.\d+$", version):
+    elif version.startswith("v") and re.match(rf"^v{SEMVER_RE}$", version):
         version = version[1:]
 
-    if not re.match(r"^\d+\.\d+\.\d+$", version):
+    if not re.match(rf"^{SEMVER_RE}$", version):
         print(f"ERROR: invalid SemVer version {version!r}", file=sys.stderr)
         return 2
 

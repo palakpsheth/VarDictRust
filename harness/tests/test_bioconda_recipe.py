@@ -700,13 +700,20 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn(f"sha256: {'d4' * 32}", txt_def)
             self.assertIn("  license: MIT\n", txt_def)
             default_ver_tuple = tuple(int(x) for x in default_ver.split("."))
-            expected_def_switches = "50 switches" if default_ver_tuple >= (1, 2, 1) else "42 switches"
+            expected_def_switches = "50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches"
             self.assertIn(expected_def_switches, txt_def)
-            self.assertIn("fgumi/fgbio consensus-BAM/CRAM interop", txt_def)
+            self.assertIn("--compat=v1.1|v1.2|off", txt_def)
+            self.assertIn("fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop", txt_def)
             self.assertIn("--preset wgs|wes|amplicon|ctdna|hifi|ont", txt_def)
+            self.assertIn("--hotspot", txt_def)
             self.assertIn("--orientation-bias", txt_def)
+            self.assertIn("--noise-model", txt_def)
+            self.assertIn("--methylation", txt_def)
+            self.assertIn("bump-vardictrust", r_def.stdout)
+            self.assertIn(f"Update vardictrust to {default_ver}", r_def.stdout)
+            self.assertNotIn("add-vardictrust", r_def.stdout)
 
-            # 1c) Explicit 1.2.0 keeps 42 switches (certified v1.2.0 dossier) while >= 1.2.1 emits 50 switches (Wave-8 + Phase-2 + Switch 50)
+            # 1c) Both explicit 1.2.0 and >= 1.2.1 emit 50 switches (untagged v1.2.0 ships all 50 CompatProfile switches)
             r120 = subprocess.run(
                 [
                     "bash",
@@ -724,8 +731,14 @@ class TestBiocondaRecipe(unittest.TestCase):
             )
             self.assertEqual(r120.returncode, 0, f"prepare_bioconda_pr.sh 1.2.0 failed:\n{r120.stderr}")
             txt120 = tmp_meta.read_text(encoding="utf-8")
-            self.assertIn("42 switches", txt120)
-            self.assertNotIn("50 switches", txt120)
+            self.assertIn("50 switches", txt120)
+            self.assertNotIn("42 switches", txt120)
+            self.assertIn("--compat=v1.1|v1.2|off", txt120)
+            self.assertIn("DRAGEN/UMI-tools", txt120)
+            self.assertIn("--hotspot", txt120)
+            self.assertIn("--noise-model", txt120)
+            self.assertIn("--methylation", txt120)
+            self.assertIn("Update vardictrust to 1.2.0", r120.stdout)
 
             r121 = subprocess.run(
                 [

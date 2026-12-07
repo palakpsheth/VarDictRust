@@ -125,6 +125,8 @@ fn collect_all_flag_tokens(cmd: &clap::Command) -> Vec<String> {
             }
         }
         if arg.get_id().as_str() == "debug_print" {
+            flags.push("-DP".to_string());
+            flags.push("-default-printer".to_string());
             flags.push("--defaultPrinter".to_string());
             flags.push("-defaultPrinter".to_string());
         }
@@ -167,6 +169,19 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
         if let Some(longs) = arg.get_long_and_visible_aliases() {
             for l in longs {
                 mandatory_non_file_flags.push(format!("--{l}"));
+                if matches!(
+                    l,
+                    "adaptor"
+                        | "mfreq"
+                        | "nmfreq"
+                        | "insert-std"
+                        | "insert-size"
+                        | "ref-extension"
+                        | "crispr"
+                        | "trim"
+                ) {
+                    mandatory_non_file_flags.push(format!("-{l}"));
+                }
             }
         }
     }
@@ -232,7 +247,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(out, "            --hotspot)")?;
     writeln!(
         out,
-        "                COMPREPLY=( $(compgen -P \"${{prefix}}\" -f -- \"${{val}}\") )"
+        "                COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"builtin off\" -- \"${{val}}\") $(compgen -P \"${{prefix}}\" -f -- \"${{val}}\") )"
     )?;
     writeln!(out, "                return 0")?;
     writeln!(out, "                ;;")?;
@@ -274,7 +289,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(out, "        --compat)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off\" -- \"${{val}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off\" -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
@@ -354,8 +369,11 @@ fn zsh_value_spec(arg: &clap::Arg) -> String {
     let placeholder = escape_zsh_desc(&arg_value_placeholder(arg));
     let action = match id {
         "completions" => "(bash zsh fish)",
-        "reference" | "bam" | "output" | "stats_json" | "hotspot" => "_files",
-        "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off)",
+        "reference" | "bam" | "output" | "stats_json" => "_files",
+        "hotspot" => {
+            "{_alternative \"keywords:hotspot mode:(builtin off)\" \"files:hotspot file:_files\"}"
+        }
+        "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off)",
         "preset" => "(wgs wes amplicon ctdna hifi ont)",
         "orientation_bias" => "(0.10\\:0.80\\:0.01 learn annotate off)",
         "noise_model" => "(0.005 annotate off)",
@@ -396,17 +414,27 @@ fn write_zsh_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Resu
             }
         }
         if arg.get_id().as_str() == "debug_print" {
+            group.push("-DP".to_string());
+            group.push("-default-printer".to_string());
             group.push("--defaultPrinter".to_string());
+            group.push("-defaultPrinter".to_string());
         }
-        let excl = if group.len() > 1 {
-            format!("({})", group.join(" "))
+        let mut excl_group = group.clone();
+        match arg.get_id().as_str() {
+            "unique_mode_second_in_pair_enabled" => excl_group.insert(0, "-UN".to_string()),
+            "amplicon_single_primer" => excl_group.insert(0, "-sp".to_string()),
+            "threads" => excl_group.insert(0, "-th".to_string()),
+            _ => {}
+        }
+        let excl = if excl_group.len() > 1 {
+            format!("({})", excl_group.join(" "))
         } else {
             String::new()
         };
         let is_opt_val = arg_takes_values(arg) && arg_min_values(arg) == 0;
         for flag in &group {
             let opt_eq = if is_opt_val {
-                if flag.starts_with("--") {
+                if flag.starts_with("--") || flag.len() > 2 {
                     "=-"
                 } else {
                     "-"
@@ -470,20 +498,23 @@ fn write_fish_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
             }
         }
         if arg.get_id().as_str() == "debug_print" {
-            line.push_str(" -l defaultPrinter -o defaultPrinter");
+            line.push_str(" -o DP -o default-printer -l defaultPrinter -o defaultPrinter");
         }
         if arg_min_values(arg) > 0 {
             line.push_str(" -r");
         }
         match arg.get_id().as_str() {
             "completions" => line.push_str(" -f -a 'bash zsh fish'"),
-            "compat" => line.push_str(" -f -a 'vardictjava vardictjava-1.8.3 1.8.3 v1.1 v1.2 off'"),
+            "compat" => {
+                line.push_str(" -f -a 'vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off'")
+            }
             "preset" => line.push_str(" -f -a 'wgs wes amplicon ctdna hifi ont'"),
             "orientation_bias" => line.push_str(" -f -a '0.10:0.80:0.01 learn annotate off'"),
             "noise_model" => line.push_str(" -f -a '0.005 annotate off'"),
             "validation_stringency" => line.push_str(" -f -a 'SILENT LENIENT'"),
             "debug_print" => line.push_str(" -f -a 'OUT ERR'"),
-            "reference" | "bam" | "output" | "stats_json" | "hotspot" => line.push_str(" -F"),
+            "reference" | "bam" | "output" | "stats_json" => line.push_str(" -F"),
+            "hotspot" => line.push_str(" -F -a 'builtin off'"),
             _ if arg_min_values(arg) > 0 => line.push_str(" -f"),
             _ => {}
         }
@@ -537,7 +568,14 @@ fn format_man_arg_synopsis(arg: &clap::Arg) -> String {
     if let Some(longs) = arg.get_long_and_visible_aliases() {
         for l in longs {
             parts.push(format!("--{l}"));
+            if arg.get_id().as_str() == "debug_print" {
+                parts.push(format!("-{l}"));
+            }
         }
+    }
+    if arg.get_id().as_str() == "debug_print" {
+        parts.push("--defaultPrinter".to_string());
+        parts.push("-defaultPrinter".to_string());
     }
     if arg.get_id().as_str() == "threads" {
         parts.insert(0, "-th".to_string());
@@ -548,7 +586,12 @@ fn format_man_arg_synopsis(arg: &clap::Arg) -> String {
             let formatted: Vec<String> = parts
                 .into_iter()
                 .map(|flag| {
-                    if flag.starts_with("--") && arg.get_id().as_str() != "threads" {
+                    if flag.starts_with("--")
+                        && !matches!(
+                            arg.get_id().as_str(),
+                            "threads" | "debug_print" | "amplicon"
+                        )
+                    {
                         format!("{flag}[={placeholder}]")
                     } else {
                         format!("{flag} [{placeholder}]")
@@ -604,6 +647,14 @@ pub(crate) fn write_manpage<W: Write>(out: &mut W) -> io::Result<()> {
         "{}",
         escape_roff(
             "VarDictRust consolidates the three-stage VarDictJava v1.8.3 + R (teststrandbias.R / testsomatic.R) + Perl (var2vcf_valid.pl / var2vcf_paired.pl) variant-calling pipeline into a single statically-compiled binary with bounded-memory WGS tiling, native BAM/CRAM and BGZF FASTA/BED support, direct BGZF + Tabix (.tbi) / CSI (.csi) VCF 4.2 (VCFv4.2) emission, full 18/18 var2vcf post-filtering (including --vcf-all-alleles), and version-pinned compatibility (--compat=vardictjava default parity; --compat=v1.1|v1.2|off opt-in accuracy, scale, and --eqx fixes)."
+        )
+    )?;
+    writeln!(out, ".PP")?;
+    writeln!(
+        out,
+        "{}",
+        escape_roff(
+            "Additional emitted VCF metadata and tags: --orientation-bias=learn (default in --preset wes|ctdna) emits ##VarDictRustOrientationPrior=model=NetAsym12;...; long-read --preset hifi|ont emits INFO/HAP, INFO/HPS, and single-sample FILTER=HapBias."
         )
     )?;
     writeln!(out, ".PP")?;

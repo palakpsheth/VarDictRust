@@ -7,9 +7,9 @@ description: Use when filing, triaging, reproducing, or auditing GitHub issues i
 
 ## Overview
 
-VarDictRust is an idiomatic-Rust rewrite of VarDictJava v1.8.3 (`0886261`) built under the [rewrites.bio](https://rewrites.bio) contract (`AGENTS.md` §§5, 11). Every GitHub issue must be classified against the **`--compat=vardictjava` Parity vs `--compat=off` Corrections** release policy before code is touched.
+VarDictRust is an idiomatic-Rust rewrite of VarDictJava v1.8.3 (`0886261`) built under the [rewrites.bio](https://rewrites.bio) contract (`AGENTS.md` §§5, 11). Every GitHub issue must be classified against the **`--compat=vardictjava` Parity vs `--compat=v1.1|v1.2|off` Corrections** release policy before code is touched.
 
-**Core principle:** If VarDictJava v1.8.3 has a valid-input **output quirk**, default mode (`--compat=vardictjava` / `--parity`) replicates it and tracks any bonafide correctness fix as a `CompatProfile` switch under opt-in `--compat=off` (`v1.1+`, stamping `##VarDictRustCompat=off` in VCF headers — never per-bug `--fix` CLI flags) in `ROADMAP.md`. If VarDictJava **crashes, panics, OOMs, or exhibits non-deterministic map iteration**, VarDictRust fixes it immediately in default mode.
+**Core principle:** If VarDictJava v1.8.3 has a valid-input **output quirk**, default mode (`--compat=vardictjava` / `--parity`) replicates it and tracks any bonafide correctness fix as a `CompatProfile` switch under opt-in `--compat=v1.1|v1.2|off` (`v1.1+`, stamping `##VarDictRustCompat={v1.1|v1.2|off}` in VCF headers — never per-bug `--fix` CLI flags) in `ROADMAP.md`. If VarDictJava **crashes, panics, OOMs, or exhibits non-deterministic map iteration**, VarDictRust fixes it immediately in default mode.
 
 ---
 
@@ -64,7 +64,7 @@ gh issue create --repo palakpsheth/VarDictRust \
 ### VarDictRust Version & Environment
 - **Version:** `vardictrust 1.2.0` (commit `<sha>`, engine fingerprint `<fp>`)
 - **OS / Arch:** `<uname -srm>`
-- **Execution Mode:** `<Simple | Somatic | Amplicon | Splicing>` (`--fisher` / default; `--compat=vardictjava` default vs `--compat=off` / `--vcf-all-alleles`)
+- **Execution Mode:** `<Simple | Somatic | Amplicon | Splicing>` (`--fisher` / default; `--compat=vardictjava` default vs `--compat=v1.1|v1.2|off` / `--vcf-all-alleles`)
 
 ### Exact Command & Minimal Reproduction
 ```bash

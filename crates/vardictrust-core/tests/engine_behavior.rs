@@ -12095,7 +12095,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&mix_bam, &[("chr1", mix_ref.len())], recs).expect("m_mix");
         }
 
-        // Fixture V: `pileup_preserve_shifted_ref` (`2D` + `3D` shifting off pos 61) for switch 27
+        // Fixture V: `pileup_preserve_shifted_ref` (`2D` + `3D` shifting off pos 61) for switch 28 (0-based idx 27)
         let mut p27_ref = lcg_ref_bytes(0x0A15_0330_1234_5678, 160);
         p27_ref[59] = b'C';
         p27_ref[60..68].fill(b'A');

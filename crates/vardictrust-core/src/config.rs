@@ -146,7 +146,7 @@ pub struct CompatProfile {
     pub pileup_preserve_shifted_ref: bool,
     /// `clintval/vartovcf#109`, `clintval/vartovcf#147`: Recompute `Variant::var_type` after `adj_complex` trims a complex allele into an `SNV`, `Insertion`, or `Deletion`.
     pub recompute_vartype_after_adj_complex: bool,
-    /// `clintval/vartovcf#101`, `AstraZeneca-NGS/VarDict#75`, `AstraZeneca-NGS/VarDict#76`, `EBIvariation/vcf-validator#99`: Emit single-sample `FORMAT/AD` with `Number=R` cardinality (`RD` when `ALT == "."`, `RD,VD` including `RD,0` when `ALT != "."`).
+    /// `clintval/vartovcf#101`, `AstraZeneca-NGS/VarDict#75`, `AstraZeneca-NGS/VarDict#76`, `EBIvariation/vcf-validator#99`: Emit single-sample and paired somatic `FORMAT/AD` with `Number=R` cardinality (`RD` when `ALT == "."`, `RD,VD` including `RD,0` when `ALT != "."`).
     pub strict_vcf_ad_number_r: bool,
     /// `clintval/vartovcf#105`: Omit `INFO/END` on non-symbolic VCF records by default (retaining `INFO/END` strictly on symbolic `<...>` SV alleles unless `--no-end` is set).
     pub omit_nonsv_vcf_end: bool,
@@ -170,13 +170,13 @@ pub struct CompatProfile {
     pub mnp_exact_right_fold: bool,
     /// VariationRealigner.java:1872-1960 / AstraZeneca-NGS/VarDictJava#363 / Issue #160 Item 10B: Require >= 6 bp flanking reference overhang or clean proximal TSD/blunt overlap in realignlgins30 so unspanned chimeric/adapter soft-clip dovetails are rejected while preserving spanned and realignlgins <DUP>/amplicon calls.
     pub strict_unspanned_lgins_stitch: bool,
-    /// Issue #96 (`fgumi` / `fgbio` consensus BAM/CRAM interop): Neutralize consensus-masked query `'N'`/`'n'` `NM` inflation on `cD >= 1` records, preserve distinct `MI` molecular consensus records under `-t` (`dedup`), and balance double-strand-confirmed duplex (`aD >= 1 && bD >= 1`) observations across `F1R2`/`F2R1`.
+    /// Issue #96 (`fgumi` / `fgbio`, `DRAGEN`, and `UMI-tools` consensus BAM/CRAM interop): Neutralize consensus-masked query `'N'`/`'n'` `NM` inflation on `cD >= 1` or `DRAGEN` `XV + XW >= 1` records, preserve distinct `MI` / `UMI-tools` `UG` molecular consensus records under `-t` (`dedup`, skipping untagged consensus molecules), and balance double-strand-confirmed duplex observations across `F1R2`/`F2R1` using per-base `ad`/`bd`/`ae`/`be`/`cd`/`ce`/`ac`/`bc` tags (`ad >= 1 && bd >= 1`, `ac == bc` non-`'N'` when present, `ae/ad <= 0.05 && be/bd <= 0.05`, last-seen-wins) with read-level fallback to `aD >= 1 && bD >= 1` or `XV >= 1 && XW >= 1`.
     pub consensus_bam_compat: bool,
     /// Issue #160 Wave-8 (`Switch 43`): Include `insertion_variations` `hicnt` in `calc_hicov`, keep `var_hicov`/`ins_pos_cov` non-mutating across insertion overlays, seed `&`-insertion `DP`/strand/orientation from `position + 1`, and restrict `LongMSI` Clause 1 to `msint == 1`.
     pub insertion_hicov_and_local_amp_dp: bool,
     /// Issue #160 Wave-8 (`Switch 44`): Fold cis-phased or 5'-truncated `MnpContextKey` buckets in `adjust_mnp` while retaining trans-haplotype read support on downstream SNVs with exact remainder conservation.
     pub mnp_cis_haplotype_phasing: bool,
-    /// Issue #160 Wave-8 (`Switch 45`): Fix `find_mm5_compact` `n2` scanning, strip internal/trailing `^\d+` deletion lengths before `&` in `realigndel`, fold low-Q-stranded `+ins` matching dominant `+ins&X` in `realignins`, and enforce template/mate/bilateral-clip concordance on `realignlgins` `bi == 0`.
+    /// Issue #160 Wave-8 (`Switch 45`): Fix `find_mm5_compact` `n2 > 2` scanning, sum and strip internal/trailing `^\d+` deletion lengths outside `<...>` in `realigndel` and `realignins`, fold low-Q-stranded `+ins` matching dominant `+ins&X` in `realignins`, and enforce template/mate/bilateral-clip concordance on `realignlgins` `bi == 0`.
     pub complex_indel_and_lgins_concordance: bool,
     /// Issue #160 Wave-8 (`Switch 46`): Clamp `tp` bilaterally across un-anchored `CigarKind::Skip` (`N`) junctions (`<= 10 bp` exonic anchor) and filter `< 1%` non-duplex `8 <= MSI <= 12` 1-bp monomer stutter indels (`MSI12`).
     pub spliced_overhang_and_homopolymer_filter: bool,
@@ -816,7 +816,7 @@ pub fn parse_compat_target(raw: &str) -> Result<CompatTarget, crate::types::Vard
         Ok(CompatTarget::Off)
     } else {
         Err(crate::types::VardictError::Unsupported(format!(
-            "--compat {raw} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1', 'v1.2', or 'off'"
+            "--compat {raw} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1' (or '1.1'), 'v1.2' (or '1.2'), or 'off'"
         )))
     }
 }
@@ -1146,7 +1146,7 @@ pub struct Config {
     pub read_pos: f64,
     /// Max mismatches (default: 8).
     pub max_mismatches: u32,
-    /// True when `-m` / `--max-mismatches` was explicitly passed on the CLI (`false` in `Config::default()`).
+    /// True when `-m` was explicitly passed on the CLI (`false` in `Config::default()`).
     pub max_mismatches_explicit: bool,
     /// Minimum match+insertion read length; reads shorter are ignored (Java -M, default: 0).
     pub minmatch: u32,
@@ -1251,9 +1251,9 @@ pub struct Config {
     pub index_output: bool,
     /// Opt-in JSON execution telemetry path (`--stats-json <PATH>`).
     pub stats_json_path: Option<String>,
-    /// Trim bases after N bases from 5' end (`-T` / `--trim-bases-after`, default: 0 = disabled).
+    /// Trim bases after N bases from 5' end (`-T` / `--trim`, default: 0 = disabled).
     pub trim_bases_after: i32,
-    /// Sample name regular expression (`-n` / `--sample-regexp`, with outer `/` stripped).
+    /// Sample name regular expression (`-n`, with outer `/` stripped).
     pub sample_regexp: Option<String>,
     /// Write a CSI (`.csi`) index alongside a BGZF-compressed `--output .vcf.gz` file (`--csi`).
     pub index_csi: bool,
@@ -1293,19 +1293,19 @@ pub struct Config {
     pub vcf_msi: Option<VcfThreshold<f64>>,
     /// Opt-in VCF SNV cluster window in bp (`--vcf-cluster-dist`, ports `var2vcf_valid.pl` / `var2vcf_paired.pl -c`).
     pub vcf_cluster_dist: Option<VcfThreshold<i32>>,
-    /// Compatibility profile (`--compat=vardictjava|off`; default: [`COMPAT_VARDICTJAVA_1_8_3`]).
+    /// Compatibility profile (`--compat=vardictjava|v1.1|v1.2|off`; default: [`COMPAT_VARDICTJAVA_1_8_3`]).
     pub compat: CompatProfile,
     /// Optional clinical workflow preset (`--preset wgs|wes|amplicon|ctdna|hifi|ont`).
     pub preset: Option<WorkflowPreset>,
     /// Emit all alleles passing filters at the same locus in VCF output (`--vcf-all-alleles` / `--all-alleles`, ports `var2vcf_valid.pl` / `var2vcf_paired.pl -A`).
     pub vcf_all_alleles: bool,
-    /// Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and optionally apply `FILTER=OrientationBias` (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]`).
+    /// Annotate `F1R2`/`F2R1` read-pair orientation counts, `INFO/OBP` & `SOB`, and optionally apply `FILTER=OrientationBias` (`--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]`).
     pub orientation_bias: Option<OrientationBiasConfig>,
     /// Opt-in cis-CpG epigenetic annotation (`--methylation`, default: `false`), scanning `MM:Z`/`ML:B:C` tags within `±200 bp` of candidate variants to emit `FORMAT/METH` and `INFO/DMETH`.
     pub methylation: bool,
     /// Calibrated Beta-Binomial polymer-stutter VCF annotation (`INFO/ERRP`) and filtering (`FILTER=PolymerNoise`; `--noise-model[=MAX_ERRP|annotate|off]`, enabled by default in `Config::from_preset(Hifi | Ont)`).
     pub noise_model: Option<crate::noise::NoiseModelConfig>,
-    /// Opt-in somatic hotspot rescue & `INFO/HOTSPOT` annotation (`--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]`, `Policy B`).
+    /// Opt-in somatic hotspot rescue & `INFO/HOTSPOT` annotation (`--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]|off]`, `Policy B`).
     pub hotspot: Option<crate::hotspot::HotspotConfig>,
     /// Pre-validated shared [`crate::hotspot::HotspotCatalog`] populated once at pipeline startup when `hotspot.is_some()`.
     pub hotspot_catalog: Option<std::sync::Arc<crate::hotspot::HotspotCatalog>>,
@@ -2535,7 +2535,7 @@ mod tests {
                 "expected VardictError::Unsupported for {bad:?}, got {err:?}"
             );
             let expected_msg = format!(
-                "--compat {bad} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1', 'v1.2', or 'off'"
+                "--compat {bad} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1' (or '1.1'), 'v1.2' (or '1.2'), or 'off'"
             );
             assert_eq!(err.to_string(), format!("unsupported: {expected_msg}"));
         }

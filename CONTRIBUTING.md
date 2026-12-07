@@ -8,7 +8,7 @@ This document serves as the authoritative, standalone manual for developing, tes
 
 ## 1. The rewrites.bio Parity Mission
 
-VarDictRust is built with one central commitment: **to produce output identical to VarDictJava v1.8.3 on valid inputs by default (`--compat=vardictjava` / `--parity`) while scaling gracefully to deep whole-genome sequencing (WGS), with opt-in `--compat=off` (`CompatProfile`) correctness fixes and consolidated VCF capabilities.**
+VarDictRust is built with one central commitment: **to produce output identical to VarDictJava v1.8.3 on valid inputs by default (`--compat=vardictjava` / `--parity`) while scaling gracefully to deep whole-genome sequencing (WGS), with opt-in `--compat=v1.1|v1.2|off` (`CompatProfile`) correctness fixes and consolidated VCF capabilities.**
 
 ### 1.1 The Prime Directive ([AGENTS.md §5](AGENTS.md#5-emulate-exactly-the-rewritesbio-prime-directive))
 All variant calling output on valid genomic inputs must match VarDictJava v1.8.3 by default (`--compat=vardictjava` / `--parity`):
@@ -18,7 +18,7 @@ All variant calling output on valid genomic inputs must match VarDictJava v1.8.3
   - **Simple Mode:** 36 columns (default) / 38 columns (`--fisher`).
   - **Amplicon Mode:** 38 columns (default) / 40 columns (`--fisher`).
   - **Somatic Mode:** 55 columns (default) / 61 columns (`--fisher`).
-- **Bug Emulation & Compatibility Policy (`--compat=vardictjava|off`):** If VarDictJava v1.8.3 has an output quirk (such as SV split-read requirements or `<dup-N>` symbolic tokens), **replicate it faithfully** under the default `--compat=vardictjava` profile (`--parity`). Output-changing corrections ship only behind opt-in `--compat=off` (`CompatProfile` in [`crates/vardictrust-core/src/config.rs`](crates/vardictrust-core/src/config.rs), stamping `##VarDictRustCompat=off` in VCF headers — never proliferated `--fix <id>` CLI flags) per [`ROADMAP.md`](ROADMAP.md), while multi-allelic VCF emission mirrors `var2vcf_*.pl -A` via explicit `--vcf-all-alleles` (`--all-alleles`). Where VarDictJava crashes (e.g. `modifyCigar` #341 or NPEs), VarDictRust must produce valid output or fail fast without panicking.
+- **Bug Emulation & Compatibility Policy (`--compat=vardictjava|v1.1|v1.2|off`):** If VarDictJava v1.8.3 has an output quirk (such as SV split-read requirements or `<dup-N>` symbolic tokens), **replicate it faithfully** under the default `--compat=vardictjava` profile (`--parity`). Output-changing corrections ship only behind opt-in `--compat=v1.1|v1.2|off` (`CompatProfile` in [`crates/vardictrust-core/src/config.rs`](crates/vardictrust-core/src/config.rs), stamping `##VarDictRustCompat={v1.1|v1.2|off}` in VCF headers — never proliferated `--fix <id>` CLI flags) per [`ROADMAP.md`](ROADMAP.md), while multi-allelic VCF emission mirrors `var2vcf_*.pl -A` via explicit `--vcf-all-alleles` (`--all-alleles`). Where VarDictJava crashes (e.g. `modifyCigar` #341 or NPEs), VarDictRust must produce valid output or fail fast without panicking.
 
 ### 1.2 Integrity: Evidence Before Assertions ([AGENTS.md §0 & §0b](AGENTS.md#0-meta-rule--evidence-before-completion))
 - **Never claim a task is done without verifiable evidence.** Evidence consists of passing [`harness/compare.sh`](harness/README.md#key-scripts--runners) (**MATCH**), passing `cargo test`, or passing [`harness/acceptance.sh`](harness/README.md#key-scripts--runners).
@@ -171,7 +171,7 @@ All contributions to `crates/vardictrust-core/` and `crates/vardictrust/` must a
 - **Phred Quality Scores:** Encoded as Phred+33: `Phred(byte.saturating_sub(33))`.
 
 ### 4.4 Bounded Memory & Scale ([AGENTS.md §10](AGENTS.md#10-scale-rules-optimize-for-large-wgs-by-default))
-- **Tile-and-Halo Traversal:** Regions `<= 1 Mbp` run untiled by default (`DEFAULT_UNTILED_SPAN_MAX = 1_000_000`); intervals `> 1 Mbp` are partitioned into discrete `100 kbp` tiles (`DEFAULT_TILE_SIZE = 100_000`, overridable via `--tile-size`) with overlapping read/SV halo windows, `SplitVarDeduper` (`200 kbp` cross-tile `.var` boundary retention), and `SpillableVcfAccumulator` (`8 MiB` whole-stream spill threshold). State is streamed through the per-tile pipeline and dropped promptly via RAII.
+- **Tile-and-Halo Traversal:** In default `--compat=vardictjava` (and `--compat=v1.1`) mode, regions `<= 1 Mbp` run untiled by default (`DEFAULT_UNTILED_SPAN_MAX = 1_000_000`); under `--compat=v1.2|off` and all `--preset` profiles, Switch 50 (`tile_span_100k`) lowers the auto-untiled span ceiling to `100 kbp` (`COMPAT_UNTILED_SPAN_MAX = 100_000`). Larger intervals are partitioned into discrete `100 kbp` tiles (`DEFAULT_TILE_SIZE = 100_000`, overridable via `--tile-size`) with overlapping read/SV halo windows (`Config::tile_halo_bp()`: `500 bp` short-read / `25 kbp` `hifi|ont` base, expanded dynamically under `tile_span_100k` to `max(base_halo, min(sv_min_len, 32_768) + 500)` bp), `SplitVarDeduper` (`200 kbp` cross-tile `.var` boundary retention), and `SpillableVcfAccumulator` (`8 MiB` whole-stream spill threshold). State is streamed through the per-tile pipeline and dropped promptly via RAII.
 - **Zero Whole-Chromosome Buffering:** Never load or buffer entire chromosomes in memory.
 
 ---
@@ -227,9 +227,9 @@ This suite completes in `<25s` using the pinned golden baseline store and automa
 1. **Stage 1 (Hygiene & Unit Tests):** Formatting, Clippy lints, and all 960 workspace unit and integration tests ([Level 1](docs/testing/test-matrix-and-ci-audit.md#level-1)).
 2. **Stage 2 (Crash Robustness):** PR #402, missing index #187, and Issue #341 family fixtures (executed within the workspace test run).
 3. **Stage 3 (Upstream Integration Corpus):** 92 fixtures ([Level 2](docs/testing/test-matrix-and-ci-audit.md#level-2-upstream-integration-regression-corpus-92-fixtures)) across 8 parallel workers, asserting `91 PASS / 1 XFAIL` ([UB-4](docs/upstream-bugs.md#ub-4) upstream fixture defect).
-4. **Stage 4 (Dual-Engine Differential Parity):** Micro differential fixture, all 10 standard slices (`s1a..s9`), 17-modality extended coverage (`--no-record`), and 18-slice multimodal suite (`--no-record`) against the VarDictJava oracle ([Level 3](docs/testing/test-matrix-and-ci-audit.md#level-3-dual-engine-differential-parity-testing)).
+4. **Stage 4 (Dual-Engine Differential Parity & Portable Invariants):** Micro differential fixture, all 10 standard slices (`s1a..s9`), 17-modality extended coverage (`--no-record`), zero-JVM portable invariants ([`harness/run_portable_invariants.sh`](harness/run_portable_invariants.sh)), and 18-slice multimodal suite (`--no-record`) against the VarDictJava oracle ([Level 3](docs/testing/test-matrix-and-ci-audit.md#level-3-dual-engine-differential-parity-testing)).
 5. **Stage 5 (Performance & Memory Budgets):** 5-target regression budget via [`harness/perf_budget.py`](harness/perf_budget.py) ([Level 5](docs/testing/test-matrix-and-ci-audit.md#level-5-performance--memory-budgets)).
-6. **Stage 6 (Security Hygiene):** Staged and repository secret scanning with `gitleaks`.
+6. **Stage 6 (Security & Supply-Chain Hygiene):** Repository secret scanning with `gitleaks`, license/advisory/ban/source verification via `cargo deny --all-features check advisories licenses bans sources`, and RustSec checks via `cargo audit`.
 
 ### 5.5 Master Release Recertification & Acceptance Gate (`recertify.sh` & `acceptance.sh` — Tier B Release Gate)
 When cutting a release (`release/vX.Y.Z`) or certifying a milestone baseline against committed benchmark evidence, run the push-button recertification and 8-item acceptance gate:
@@ -260,7 +260,7 @@ When opening a pull request (see the [`vardictrust-pr` skill](.agents/skills/var
 - [ ] Code formatting verified: `cargo fmt --all -- --check`.
 - [ ] All unit tests pass: `cargo test --workspace`.
 - [ ] PR validation suite passes: `bash harness/pr_check.sh`.
-- [ ] No regression against the 5-target performance budget (runtime regression $\le 5\%$, peak RSS 0% increase across HG008, SEQC2, HG002, Amplicon, and HG008 CRAM twin $\le 2.50\times$).
+- [ ] No regression against the 5-target performance budget (`Rust <= Java` wall time and peak RSS; when comparing against `--baseline`, runtime and peak RSS within the `10%` default `--tolerance` across HG008, SEQC2, HG002, Amplicon, and HG008 CRAM twin $\le 2.50\times$).
 - [ ] No secrets or credentials in git history (`gitleaks`).
 - [ ] Multi-skill review completed and findings fixed through `/ponytail-review`, `/rust-router`, and `/pragmatic-rust-guidelines`.
 - [ ] Waited for `copilot-pull-request-reviewer[bot]` review to finish; every review comment refuted or fixed with an inline reply and every review thread resolved (`resolveReviewThread`).
@@ -313,7 +313,7 @@ Releases are executed through a disciplined **three-phase workflow** (Pre-Releas
 
 ### 9.1 Release Policy & SemVer Governance
 - **`v1.0.x` Patch / Maintenance Releases:** Preserve pure byte-for-byte and floating-point parity ($\varepsilon = 10^{-6}$) with **VarDictJava v1.8.3** on valid inputs ([`AGENTS.md §5`](AGENTS.md#5-emulate-exactly-the-rewritesbio-prime-directive)). Allowed changes include crash/robustness fixes, harness/reproducibility additions, packaging, and documentation updates.
-- **`v1.1.0+` Feature & `--compat=off` Releases:** Default invocations remain 100% byte-identical to VarDictJava v1.8.3 (`--compat=vardictjava`, aliases `vardictjava-1.8.3` / `1.8.3`, or `--parity`). Output-changing corrections to upstream VarDictJava bugs ship only behind explicit opt-in `--compat=off` (`CompatProfile`, stamping `##VarDictRustCompat=off` in VCF headers) with a strict diff-confinement gate, alongside explicit opt-in CLI features (`--preset`, `--vcf-all-alleles` / `--all-alleles`, `--amplicon-single-primer` / `-sp`, `--output`, `--tbi`/`--csi`, `--stats-json`, `--completions`, `--manpage`) per [`ROADMAP.md`](ROADMAP.md).
+- **`v1.1.0+` Feature & `--compat=v1.1|v1.2|off` Releases:** Default invocations remain 100% byte-identical to VarDictJava v1.8.3 (`--compat=vardictjava`, aliases `vardictjava-1.8.3` / `1.8.3`, or `--parity`). Output-changing corrections to upstream VarDictJava bugs ship only behind explicit opt-in `--compat=v1.1|v1.2|off` (`CompatProfile`, stamping `##VarDictRustCompat={v1.1|v1.2|off}` in VCF headers) with a strict diff-confinement gate, alongside explicit opt-in CLI features (`--preset`, `--vcf-all-alleles` / `--all-alleles`, `--hotspot`, `--orientation-bias`, `--noise-model`, `--methylation`, `--amplicon-single-primer` / `-sp`, `--output`, `--tbi`/`--csi`, `--stats-json`, `--completions`, `--manpage`) per [`ROADMAP.md`](ROADMAP.md).
 
 ### 9.2 Phase 1 — Pre-Release Branch, Version Bump & Fingerprint Rule
 1. **Branch off fresh `origin/main`:**
@@ -366,7 +366,7 @@ python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py 
 ```
 
 ### 9.4 Phase 1 — Opening & Merging the Release PR
-Push `release/vX.Y.Z` and open a pull request to `main` via `gh pr create`, completing every section of [`.github/pull_request_template.md`](.github/pull_request_template.md) and including the mandatory validation receipt (`validated vs VarDictJava 1.8.3, dataset <name>, cmd <…>` per [`AGENTS.md §15`](AGENTS.md#15-definition-of-done-every-change)). Merge to `main` once all required GitHub Actions workflows (`ci.yml`, `differential.yml`, `docs.yml`, `security.yml`) are green.
+Push `release/vX.Y.Z` and open a pull request to `main` via `gh pr create`, completing every section of [`.github/pull_request_template.md`](.github/pull_request_template.md) and including the mandatory validation receipt (`validated vs VarDictJava 1.8.3, dataset <name>, cmd <…>` per [`AGENTS.md §15`](AGENTS.md#15-definition-of-done-every-change)). Merge to `main` once all required GitHub Actions workflows (`ci.yml`, `differential.yml`, `docs.yml`, `security.yml`, and `release.yml` `plan`) are green.
 
 ### 9.5 Phase 2 — Tagging `main`, `cargo-dist` SLSA Level 3 & Crates.io Publish
 1. **Sync `main` and push an annotated SemVer tag:**
@@ -380,10 +380,10 @@ Push `release/vX.Y.Z` and open a pull request to `main` via `gh pr create`, comp
 2. **Automated Release Pipeline ([`.github/workflows/release.yml`](.github/workflows/release.yml)):**
    Pushing `vX.Y.Z` triggers `cargo-dist 0.33.0`, which executes:
    - `plan`: parses `CHANGELOG.md` for `## [X.Y.Z]` and computes the 5 build targets (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`).
-   - `build-local-artifacts` & `build-global-artifacts`: compiles release archives across all 5 target triples and generates the shell installer and SHA-256 checksums (`musl` vs `gnu` VCF byte equivalence on Linux x86_64 is certified pre-tag via [`harness/bin_equiv.sh`](harness/bin_equiv.sh) inside [`harness/recertify.sh`](harness/recertify.sh) and verified by [`harness/acceptance.sh`](harness/acceptance.sh) Item 8).
-   - `host`: creates the GitHub Release and generates **SLSA v1.0 Level 3 build provenance attestations** via `actions/attest-build-provenance`.
+   - `build-local-artifacts`: compiles release archives across all 5 target triples and generates inline **SLSA v1.0 Level 3 build provenance attestations** via `actions/attest` (`predicate-type: https://slsa.dev/provenance/v1`, verified immediately via the signed attestation bundle check; `musl` vs `gnu` VCF byte equivalence on Linux x86_64 is certified pre-tag via [`harness/bin_equiv.sh`](harness/bin_equiv.sh) inside [`harness/recertify.sh`](harness/recertify.sh) and verified by [`harness/acceptance.sh`](harness/acceptance.sh) Item 8).
+   - `build-global-artifacts`: generates the shell installer (`vardictrust-installer.sh`) and SHA-256 checksums (`sha256.sum`).
+   - `host`: creates, uploads artifacts to, and publishes the GitHub Release.
    - `publish-crates`: publishes `vardictrust-core` to `crates.io` first, then polls up to `30 × 10s` for index propagation before publishing `vardictrust`.
-   - `announce`: finalizes and publishes the GitHub Release.
 3. **Verify Release Artifacts & SLSA Attestations:**
    ```bash
    gh run watch

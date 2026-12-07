@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Compile paper/manuscript.md and paper/supplement.md from macro-parameterized templates.
 
-Reads exclusively from git-tracked benchmarks/gcp-study-v106/ (master_gcp_metrics.json and
-cells_60_inventory.tsv), benchmarks/v110-compat-study/v110_compat_metrics.json, and
-paper/tables/*.md. Supports default build mode and --check idempotency verification mode.
+Reads git-tracked benchmarks/gcp-study-v106/ (master_gcp_metrics.json and
+cells_60_inventory.tsv), benchmarks/v110-compat-study/v110_compat_metrics.json,
+benchmarks/evidence/{hg008-tier2,scale}.json, paper/tables/*.md, paper/templates/*.tmpl.md,
+and live release/engine constants (Cargo.toml, check_release_consistency.py, DIVERGENCES.md,
+docs/release/v*-pr.md, and crates/vardictrust-core/src/{lib,bam,config,hotspot,stats/fisher}.rs).
+Supports default build mode and --check idempotency verification mode.
 """
 
 from __future__ import annotations
@@ -749,8 +752,10 @@ def build_macro_context(
     cpp_chunk_int = int(m_chunk.group(1)) if m_chunk else 50000
     m["cpp_chunk_bp"] = f"{cpp_chunk_int:,}"
     m["rust_default_tile_kbp"] = "100"
-    # Halo widths mirror the engine constants in crates/vardictrust-core/src/lib.rs
-    # (let halo = 500 /* bp per side */ at both tile() call sites): 0.5 kbp.
+    # Baseline short-read parity halo width mirrors SHORT_READ_TILE_HALO_BP (500 bp = 0.5 kbp)
+    # via Config::tile_halo_bp() in crates/vardictrust-core/src/config.rs (called at lib.rs:7300);
+    # long-read presets use LONG_READ_TILE_HALO_BP (25,000 bp) and Switch 50 (tile_span_100k)
+    # expands the halo dynamically to max(base_halo, min(sv_min_len, 32_768) + 500) bp.
     m["rust_halo_kbp"] = "0.5"
     m["rust_splice_halo_kbp"] = "0.5"
     m["giab_arm_b_max_kbp"] = str(cpp_chunk_int // 1000)
