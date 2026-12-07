@@ -170,6 +170,7 @@ class StudySandboxEnv:
         self.ref_cache_dir = self.study_cache_root / "hts_ref_cache"
         self.gsutil_state_dir = self.study_cache_root / "gsutil_state"
         self.ncbi_settings_path = self.study_cache_root / "ncbi" / "user-settings.mkfg"
+        self.ncbi_public_dir = self.study_cache_root / "ncbi" / "public"
         self.boto_config_path = self.study_cache_root / "boto" / "boto.cfg"
 
         for candidate in (
@@ -182,6 +183,7 @@ class StudySandboxEnv:
             self.ref_cache_dir,
             self.gsutil_state_dir,
             self.ncbi_settings_path,
+            self.ncbi_public_dir,
             self.boto_config_path,
         ):
             validate_media_backups_path(candidate, label=candidate.name)
@@ -210,6 +212,7 @@ class StudySandboxEnv:
             f"-Djava.io.tmpdir={self.tmp_dir}"
         )
 
+        src_env.pop("VDB_CONFIG", None)
         src_env.update(
             {
                 "PATH": merged_path,
@@ -219,7 +222,6 @@ class StudySandboxEnv:
                 "TEMP": str(self.tmp_dir),
                 "FGUMI_TMP_DIRS": str(self.tmp_dir),
                 "NCBI_SETTINGS": str(self.ncbi_settings_path),
-                "VDB_CONFIG": str(self.ncbi_settings_path),
                 "REF_CACHE": ref_pattern,
                 "REF_PATH": ref_pattern,
                 "XDG_CACHE_HOME": str(self.xdg_cache_home),
@@ -244,13 +246,18 @@ class StudySandboxEnv:
             self.ref_cache_dir,
             self.gsutil_state_dir,
             self.ncbi_settings_path.parent,
+            self.ncbi_public_dir / "refseq",
+            self.ncbi_public_dir / "sra",
             self.boto_config_path.parent,
         ):
             d.mkdir(parents=True, exist_ok=True)
 
         ncbi_payload = (
             '/LIBS/GUID = "vardictrust-plane0-conveyor"\n'
-            '/repository/user/cache-disabled="true"\n'
+            '/repository/remote/main/SDL.2/resolver-cgi = "https://locate.ncbi.nlm.nih.gov/sdl/2/retrieve"\n'
+            f'/repository/user/main/public/root = "{self.ncbi_public_dir}"\n'
+            '/repository/user/main/public/apps/refseq/volumes/refseq = "refseq"\n'
+            '/repository/user/main/public/apps/sra/volumes/sraFlat = "sra"\n'
             '/tools/prefetch/download_to_cache = "false"\n'
         )
         self.ncbi_settings_path.write_text(ncbi_payload, encoding="utf-8")
@@ -272,7 +279,6 @@ class StudySandboxEnv:
             "TEMP",
             "FGUMI_TMP_DIRS",
             "NCBI_SETTINGS",
-            "VDB_CONFIG",
             "REF_CACHE",
             "REF_PATH",
             "XDG_CACHE_HOME",
@@ -1258,25 +1264,40 @@ def build_sra_align_steps(
 
     elif recipe == "SRA_STREAM_MINIMAP2_SR_CRAM":
         mm2 = _resolve_tool("minimap2", env)
-        align_shell = (
+        mm2_fq_gz = work_dir / "00_mm2_sr.fq.gz"
+        frag_flag = "--frag=yes " if paired else ""
+        dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e 2 | "
-            f"{shlex.quote(mm2)} -ax sr -t 4 -I 2G -Y -R {shlex.quote(rg_str)} {shlex.quote(str(ref_fasta))} - | "
+            f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(mm2_fq_gz))}"
+        )
+        steps.append(PipelineStep(label="sra_mm2_sr_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
+        align_shell = (
+            f"set -euo pipefail; "
+            f"{shlex.quote(mm2)} -ax sr {frag_flag}-t 4 -I 1G -K 100M -Y -R {shlex.quote(rg_str)} "
+            f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_fq_gz))} | "
             f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
         )
-        steps.append(PipelineStep(label="sra_stream_minimap2_sr", shell_cmd=align_shell, unlink_paths=(sra_path,)))
+        steps.append(PipelineStep(label="sra_mm2_sr_align", shell_cmd=align_shell, unlink_paths=(mm2_fq_gz,)))
 
     elif recipe == "SRA_MINIMAP2_SPLICE_CRAM":
         mm2 = _resolve_tool("minimap2", env)
-        align_shell = (
+        mm2_splice_gz = work_dir / "00_mm2_splice.fq.gz"
+        dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout "
             f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
-            f"{shlex.quote(mm2)} -ax splice:hq -uf -t 4 -I 2G -Y -R {shlex.quote(rg_str)} {shlex.quote(str(ref_fasta))} - | "
+            f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(mm2_splice_gz))}"
+        )
+        steps.append(PipelineStep(label="sra_mm2_splice_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
+        align_shell = (
+            f"set -euo pipefail; "
+            f"{shlex.quote(mm2)} -ax splice:hq -uf -t 4 -I 1G -K 100M -Y -R {shlex.quote(rg_str)} "
+            f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_splice_gz))} | "
             f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
         )
-        steps.append(PipelineStep(label="sra_stream_minimap2_splice", shell_cmd=align_shell, unlink_paths=(sra_path,)))
+        steps.append(PipelineStep(label="sra_mm2_splice_align", shell_cmd=align_shell, unlink_paths=(mm2_splice_gz,)))
 
     elif recipe == "SRA_HISAT2_CRAM":
         hisat2 = _resolve_tool("hisat2", env)

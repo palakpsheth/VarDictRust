@@ -222,9 +222,20 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertNotIn("http://", env[rkey])
             self.assertNotIn("https://", env[rkey])
 
-        # NCBI_SETTINGS must disable user repository caching into /home
+        # NCBI_SETTINGS must confine RefSeq VDB cache inside /mnt/media_backups/.../ncbi/public
+        # and avoid disabling cache so reference-compressed cSRA runs decompress cleanly.
         ncbi_cfg = pathlib.Path(env["NCBI_SETTINGS"]).read_text(encoding="utf-8")
-        self.assertIn('/repository/user/cache-disabled="true"', ncbi_cfg.replace(" ", ""))
+        expected_ncbi_pub = str(cache_root.resolve() / "ncbi" / "public")
+        self.assertIn(f'/repository/user/main/public/root = "{expected_ncbi_pub}"', ncbi_cfg)
+        self.assertIn('/repository/user/main/public/apps/refseq/volumes/refseq = "refseq"', ncbi_cfg)
+        self.assertIn(
+            '/repository/remote/main/SDL.2/resolver-cgi = "https://locate.ncbi.nlm.nih.gov/sdl/2/retrieve"',
+            ncbi_cfg,
+        )
+        self.assertNotIn("cache-disabled", ncbi_cfg)
+        self.assertNotIn("VDB_CONFIG", env)
+        self.assertTrue((cache_root.resolve() / "ncbi" / "public" / "refseq").is_dir())
+        self.assertTrue((cache_root.resolve() / "ncbi" / "public" / "sra").is_dir())
 
         # JAVA_TOOL_OPTIONS memory & tmpdir caps
         java_opts = env["JAVA_TOOL_OPTIONS"]
@@ -368,28 +379,76 @@ class TestPlane0Conveyor(unittest.TestCase):
             ]
             self.assertTrue(post_bwa_fgumi, "Expected fgumi sort/zipper/group/consensus steps AFTER bwa mem exits")
 
-        # Also check SRA_STREAM_BWA_CRAM & SRA_STREAM_MINIMAP2_SR_CRAM stream fasterq-dump --stdout directly
-        for stream_recipe, expected_aligner in (
-            ("SRA_STREAM_BWA_CRAM", "bwa mem"),
-            ("SRA_STREAM_MINIMAP2_SR_CRAM", "minimap2"),
+        # Check SRA_STREAM_BWA_CRAM streams fasterq-dump --stdout directly into bwa mem
+        bwa_steps = self.mod.build_sra_align_steps(
+            recipe="SRA_STREAM_BWA_CRAM",
+            sra_path=self.td_path / "SRR1111111.sra",
+            work_dir=self.td_path / "work_SRA_STREAM_BWA_CRAM",
+            ref_fasta=self.hs37d5_fa,
+            align_index=self.hs37d5_fa,
+            out_cram=self.td_path / "SRA_STREAM_BWA_CRAM.cram",
+            sample_name="SAMPLE_SR",
+            library_id="SRA_STREAM_BWA_CRAM",
+        )
+        first_bwa_cmd = bwa_steps[0].rendered_command()
+        self.assertIn("fasterq-dump", first_bwa_cmd)
+        self.assertIn("--stdout", first_bwa_cmd)
+        self.assertIn("bwa mem", first_bwa_cmd)
+        for st in bwa_steps:
+            for tok in st.tokens():
+                self.assertFalse(tok.endswith((".fastq", ".fq")), f"Uncompressed FASTQ forbidden: {tok}")
+
+        # Check minimap2 recipes stage a rewindable compressed .fq.gz first (unlinking .sra),
+        # pass -I 1G -K 100M on the file path (never unrewindable stdin '-'), and unlink .fq.gz.
+        for mm2_recipe, fq_name in (
+            ("SRA_STREAM_MINIMAP2_SR_CRAM", "00_mm2_sr.fq.gz"),
+            ("SRA_MINIMAP2_SPLICE_CRAM", "00_mm2_splice.fq.gz"),
         ):
-            s_steps = self.mod.build_sra_align_steps(
-                recipe=stream_recipe,
-                sra_path=self.td_path / "SRR1111111.sra",
-                work_dir=self.td_path / f"work_{stream_recipe}",
+            sra_in = self.td_path / "SRR1111111.sra"
+            wdir = self.td_path / f"work_{mm2_recipe}"
+            m_steps = self.mod.build_sra_align_steps(
+                recipe=mm2_recipe,
+                sra_path=sra_in,
+                work_dir=wdir,
                 ref_fasta=self.hs37d5_fa,
                 align_index=self.hs37d5_fa,
-                out_cram=self.td_path / f"{stream_recipe}.cram",
-                sample_name="SAMPLE_SR",
-                library_id=stream_recipe,
+                out_cram=self.td_path / f"{mm2_recipe}.cram",
+                sample_name="SAMPLE_MM2",
+                library_id=mm2_recipe,
+                paired=True,
             )
-            first_cmd = s_steps[0].rendered_command()
-            self.assertIn("fasterq-dump", first_cmd)
-            self.assertIn("--stdout", first_cmd)
-            self.assertIn(expected_aligner, first_cmd)
-            for st in s_steps:
+            self.assertGreaterEqual(len(m_steps), 3)
+            dump_cmd = m_steps[0].rendered_command()
+            align_cmd = m_steps[1].rendered_command()
+            self.assertIn("fasterq-dump", dump_cmd)
+            self.assertIn("pigz -1 -p 2", dump_cmd)
+            self.assertIn(fq_name, dump_cmd)
+            self.assertIn(sra_in, m_steps[0].unlink_paths)
+            self.assertIn("minimap2", align_cmd)
+            self.assertIn("-I 1G -K 100M", align_cmd)
+            self.assertIn(fq_name, align_cmd)
+            if mm2_recipe == "SRA_STREAM_MINIMAP2_SR_CRAM":
+                self.assertIn("--frag=yes", align_cmd)
+            mm2_segment = align_cmd.split("|", 1)[0].strip()
+            self.assertFalse(mm2_segment.endswith(" -"), f"minimap2 must not read unrewindable stdin: {mm2_segment}")
+            self.assertIn(wdir / fq_name, m_steps[1].unlink_paths)
+            for st in m_steps:
                 for tok in st.tokens():
                     self.assertFalse(tok.endswith((".fastq", ".fq")), f"Uncompressed FASTQ forbidden: {tok}")
+
+        # Single-end SRA_STREAM_MINIMAP2_SR_CRAM must omit --frag=yes
+        se_steps = self.mod.build_sra_align_steps(
+            recipe="SRA_STREAM_MINIMAP2_SR_CRAM",
+            sra_path=self.td_path / "SRR1111111.sra",
+            work_dir=self.td_path / "work_se_mm2",
+            ref_fasta=self.hs37d5_fa,
+            align_index=self.hs37d5_fa,
+            out_cram=self.td_path / "se_mm2.cram",
+            sample_name="SAMPLE_SE",
+            library_id="SAMPLE_SE",
+            paired=False,
+        )
+        self.assertNotIn("--frag=yes", se_steps[1].rendered_command())
 
         # Part B: Execute REAL native-Rust fgumi + bwa mem + samtools end-to-end on real NA12878 reads!
         real_work = self.td_path / "live_fgumi_e2e"
@@ -1351,6 +1410,33 @@ class TestPlane0Conveyor(unittest.TestCase):
             or st_payload.get("journalctl_tail")
         )
         self.assertEqual(journal_tail, journal_lines[-5:])
+
+    def test_11_live_manifest_covers_all_72_datasets_and_excludes_24bp_guideseq_runs(self):
+        manifest_path = STUDY_DIR / "config" / "plane0_pods_manifest.json"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("schema_version"), 2)
+        items = data.get("items", [])
+        self.assertEqual(len(items), 1065)
+        item_ids = {it["id"] for it in items}
+        for dropped in (
+            "P1_C09D4_CD34_txid9606_SRR11609116",
+            "P1_C09D4_CD34_txid9606_SRR11609117",
+            "P1_C09D4_CD34_txid9606_SRR11609118",
+        ):
+            self.assertNotIn(dropped, item_ids)
+        c09d4_items = [it for it in items if it.get("dataset_id") == "C09-D4"]
+        self.assertEqual(len(c09d4_items), 87)
+        present_ds = {it.get("dataset_id") for it in items}
+        expected_72 = {f"C{c:02d}-D{d}" for c in range(1, 19) for d in range(1, 5)}
+        missing = sorted(expected_72 - present_ds)
+        self.assertEqual(missing, [], f"Missing primary datasets in manifest: {missing}")
+        v_ok, v_rep = self.mod.verify_manifest_and_cache(
+            cache_dir=self.td_path / "live_manifest_check",
+            manifest_path=manifest_path,
+        )
+        self.assertTrue(v_ok, v_rep)
+        self.assertEqual(v_rep["primary_datasets_covered"], 72)
+        self.assertEqual(v_rep["total_items"], 1065)
 
 
 if __name__ == "__main__":

@@ -6691,22 +6691,6 @@
       "ref_fasta_id": "GRCh38.d1.vd1"
     },
     {
-      "id": "P1_C09D4_CD34_txid9606_SRR11609118",
-      "pod_id": "P1",
-      "dataset_id": "C09-D4",
-      "retain_until_pod": "P1",
-      "transform_recipe": "SRA_STREAM_BWA_CRAM",
-      "dest": "a1_cram/C09-D4_CD34_txid9606_SRR11609118.cram",
-      "urls": [
-        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR11609118/SRR11609118"
-      ],
-      "est_dest_bytes": 6778126,
-      "est_tmp_bytes": 33554432,
-      "est_duration_sec": 46,
-      "sra_accession": "SRR11609118",
-      "ref_fasta_id": "GRCh38.d1.vd1"
-    },
-    {
       "id": "P1_C02D3_HG005_Oslo_bai",
       "pod_id": "P1",
       "dataset_id": "C02-D3",
@@ -6721,22 +6705,6 @@
       "est_tmp_bytes": 7011536,
       "est_duration_sec": 10,
       "ref_fasta_id": "hs37d5"
-    },
-    {
-      "id": "P1_C09D4_CD34_txid9606_SRR11609116",
-      "pod_id": "P1",
-      "dataset_id": "C09-D4",
-      "retain_until_pod": "P1",
-      "transform_recipe": "SRA_STREAM_BWA_CRAM",
-      "dest": "a1_cram/C09-D4_CD34_txid9606_SRR11609116.cram",
-      "urls": [
-        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR11609116/SRR11609116"
-      ],
-      "est_dest_bytes": 7025032,
-      "est_tmp_bytes": 33554432,
-      "est_duration_sec": 46,
-      "sra_accession": "SRR11609116",
-      "ref_fasta_id": "GRCh38.d1.vd1"
     },
     {
       "id": "P1_C09D1_CRISPECTOR_SRR11670826",
@@ -6816,22 +6784,6 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR11670827",
-      "ref_fasta_id": "GRCh38.d1.vd1"
-    },
-    {
-      "id": "P1_C09D4_CD34_txid9606_SRR11609117",
-      "pod_id": "P1",
-      "dataset_id": "C09-D4",
-      "retain_until_pod": "P1",
-      "transform_recipe": "SRA_STREAM_BWA_CRAM",
-      "dest": "a1_cram/C09-D4_CD34_txid9606_SRR11609117.cram",
-      "urls": [
-        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR11609117/SRR11609117"
-      ],
-      "est_dest_bytes": 7739780,
-      "est_tmp_bytes": 33554432,
-      "est_duration_sec": 46,
-      "sra_accession": "SRR11609117",
       "ref_fasta_id": "GRCh38.d1.vd1"
     },
     {
