@@ -48,8 +48,8 @@
 | Somatic Field Callers [11]<sup>b</sup> | AML Somatic Pair (SRR15006376 / SRR15006386) | 8 | LoFreq [7] | 521.82 | 521.82 (single run)<sup>b</sup> | 2,146,108 | 2095.8 MB (2.047 GiB) |
 | Somatic Field Callers [11]<sup>b</sup> | AML Somatic Pair (SRR15006376 / SRR15006386) | 8 | Octopus [5] | 450.87 | 450.87 (single run)<sup>b</sup> | 2,521,004 | 2461.9 MB (2.404 GiB) |
 | Somatic Field Callers [11]<sup>b</sup> | AML Somatic Pair (SRR15006376 / SRR15006386) | 8 | Mutect2 [8] | 969.01 | 969.01 (single run)<sup>b</sup> | 2,355,632 | 2300.4 MB (2.247 GiB) |
-| Transcriptome RNA-Seq Splice (-i) | 51.8 GiB GIAB HG002 GM24385 [13] RNA-Seq (-i) | 8 | VarDictRust | 5.01, 4.90, 4.90 | 4.94 (4.90–5.01) | 361,360, 368,040, 376,072 | 359.9 MB (0.351 GiB) |
-| Transcriptome RNA-Seq Splice (-i) | 51.8 GiB GIAB HG002 GM24385 [13] RNA-Seq (-i) | 8 | VarDictJava [1] | 23.21, 23.03, 23.70 | 23.31 (23.03–23.70) | 5,324,544, 4,538,880, 5,217,280 | 4909.1 MB (4.794 GiB) |
+| Transcriptome RNA-Seq Splice (-i) | 51.8 GiB GIAB HG002 GM24385 [18] RNA-Seq (-i) | 8 | VarDictRust | 5.01, 4.90, 4.90 | 4.94 (4.90–5.01) | 361,360, 368,040, 376,072 | 359.9 MB (0.351 GiB) |
+| Transcriptome RNA-Seq Splice (-i) | 51.8 GiB GIAB HG002 GM24385 [18] RNA-Seq (-i) | 8 | VarDictJava [1] | 23.21, 23.03, 23.70 | 23.31 (23.03–23.70) | 5,324,544, 4,538,880, 5,217,280 | 4909.1 MB (4.794 GiB) |
 | 4-Target Performance Budget | Targeted EGFR/MRE11A Amplicon Panel | 8 | VarDictRust | 0.01, 0.01, 0.01 | 0.01 (0.01–0.01) | 11,776, 11,776, 12,032 | 11.6 MB (0.011 GiB) |
 | 4-Target Performance Budget | Targeted EGFR/MRE11A Amplicon Panel | 8 | VarDictJava [1] | 3.06, 3.12, 3.07 | 3.08 (3.06–3.12) | 122,744, 122,968, 122,964 | 120.0 MB (0.117 GiB) |
 | 4-Target Performance Budget | Targeted EGFR/MRE11A Amplicon Panel | 8 | vardictcpp [11] | 5.37, 5.22, 5.24 | 5.28 (5.22–5.37) | 122,600, 122,576, 122,572 | 119.7 MB (0.117 GiB) |

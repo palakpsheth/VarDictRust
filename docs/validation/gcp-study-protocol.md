@@ -11,7 +11,7 @@
 
 ## 1. vardictcpp claims + holes (minimum to match)
 
-### 1.1 Paper Summary: vardictcpp (bioRxiv 10.64898/2026.09.23.753771v1, preprint)
+### 1.1 Paper Summary: vardictcpp (bioRxiv 10.64898/2026.09.23.753771, preprint)
 
 C++17 reimplementation of VarDictJava. UNVERIFIED snippet claims: ~4× single-core, 9–11× on 8 cores, up to 17× less memory [snippet — do not cite]; identical calls on evaluated hg19 MiSeq AML panels (SRR15006375/76/86/540, SRR8657348) [snippet]; JAK2 V617F motivation; Fig-2 germline (octopus/FreeBayes) + Fig-3 somatic SRR15006376(tumor)/15006386(normal) vs Mutect2 (PASS) / octopus (somatic) / LoFreq (somatic); admits whole-chromosome `-R` memory explodes [snippet]. Table 2 per-sample (PDF-verbatim excerpts, vendored PDF sha256:d9505294…; external-citation gate lifts at MANIFEST landing): SRR15006386: 11,732 regions / 4,014 rows, 100% byte-identical; SRR15006375: 12,292 / 4,056, 100%; SRR15006376: 105,949 / 12,739, 100%; SRR15006540: 135,145 / 16,031, 100%; single-core Java 181–226 s vs cpp 44–61 s (3.7–4.8×), 8–17× less memory. Locally verified: small-window cpp wall wins exist (hg002 cpp 16.9s vs Rust 45.6s, `perf-budget.json`), but at 249 Mbp cpp RSS 22.5–23.6 GB vs Rust 2.8 GB (`scale.json extra.cpp_maxrss_kb`); CPP-9 caller deltas (hg002 MNP-split 347/227,562 = 0.15%; 1–2 SV alleles dropped per 18k–623k somatic calls) + CPP-1 header/`END` mean "identical" is false in general. Reliability=medium (preprint, single-protocol) · relevance=high · action=superset.
 

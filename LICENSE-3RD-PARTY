@@ -28,7 +28,7 @@ literature:
 4. Mathematical Literature Citations (non-copyrighted equations implemented cleanroom
    in `crates/vardictrust-core/src/stats/hypergeom.rs` and `crates/vardictrust-core/src/stats/zeroin.rs`):
    - Catherine Loader (2000), "Fast and Accurate Computation of Binomial Probabilities",
-     HP Laboratories Technical Report (saddlepoint binomial deviance and Stirling-series
+     Bell Laboratories Technical Report (saddlepoint binomial deviance and Stirling-series
      hypergeometric probability mass evaluation).
    - Euler-Maclaurin asymptotic expansion with Bernoulli numbers for the logarithmic
      factorial Stirling remainder series.

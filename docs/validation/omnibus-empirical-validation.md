@@ -721,7 +721,7 @@ bash harness/gcp_paper_runner.sh --plan-check
 
 ```bibtex
 @article{lai2016vardict,
-  author    = {Lai, Zhongwu and Markovets, Alena and Ahdesmaki, Miika and Chapman, Brad and Hofmann, Oliver and McEwen, Robert and Johnson, Justin and Dougherty, Brian and Barrett, J. Carl and Dry, Jonathan R.},
+  author    = {Lai, Zhongwu and Markovets, Aleksandra and Ahdesm{\"a}ki, Miika and Chapman, Brad and Hofmann, Oliver and McEwen, Robert and Johnson, Justin and Dougherty, Brian and Barrett, J. Carl and Dry, Jonathan R.},
   title     = {{VarDict: a novel and versatile variant caller for next-generation sequencing in cancer research}},
   journal   = {Nucleic Acids Research},
   volume    = {44},
@@ -732,8 +732,8 @@ bash harness/gcp_paper_runner.sh --plan-check
 }
 
 @article{seqc2_2021_reference,
-  author    = {Fang, Li Tai and Zhu, Baolin and Zhao, Yongmei and Chen, Wanqiu and Yang, Zhaowei and Xu, Leming and others},
-  title     = {{Establishing community reference samples, data and call sets for cancer genomics}},
+  author    = {Fang, Li Tai and Zhu, Bin and Zhao, Yongmei and Chen, Wanqiu and Yang, Zhaowei and Kerrigan, Liz and others},
+  title     = {{Establishing community reference samples, data and call sets for benchmarking cancer mutation detection using whole-genome sequencing}},
   journal   = {Nature Biotechnology},
   volume    = {39},
   number    = {9},
@@ -743,7 +743,7 @@ bash harness/gcp_paper_runner.sh --plan-check
 }
 
 @article{giab_2020_benchmark,
-  author    = {Zook, Justin M. and Hansen, Nancy F. and Olson, Nathan D. and Chapman, Lindsay and Mullikin, James C. and Xiao, Chunlin and others},
+  author    = {Zook, Justin M. and Hansen, Nancy F. and Olson, Nathan D. and Chapman, Lesley and Mullikin, James C. and Xiao, Chunlin and others},
   title     = {{A robust benchmark for detection of germline large deletions and insertions}},
   journal   = {Nature Biotechnology},
   volume    = {38},
@@ -761,7 +761,7 @@ bash harness/gcp_paper_runner.sh --plan-check
 }
 
 @article{cleary2015rtg,
-  author    = {Cleary, John G. and Braithwaite, Ross and Gaastra, Kevin and Trigg, Natalie P. and Fiddes, Ian and Zook, Justin M. and others},
+  author    = {Cleary, John G. and Braithwaite, Ross and Gaastra, Kurt and Hilbush, Brian S. and Inglis, Stuart and Irvine, Sean A. and Jackson, Alan and Littin, Richard and Rathod, Mehul and Ware, David and Zook, Justin M. and Trigg, Len and De La Vega, Francisco M.},
   title     = {{Comparing variant call files for performance benchmarking of next-generation sequencing variant calling pipelines}},
   journal   = {bioRxiv},
   pages     = {023754},
@@ -866,6 +866,7 @@ bash harness/gcp_paper_runner.sh --plan-check
   title     = {{Deep oncopanel sequencing reveals within block position-dependent quality degradation in FFPE processed samples}},
   journal   = {Genome Biology},
   volume    = {23},
+  number    = {1},
   pages     = {141},
   year      = {2022},
   doi       = {10.1186/s13059-022-02709-8}
@@ -950,6 +951,7 @@ bash harness/gcp_paper_runner.sh --plan-check
   title     = {{Truvari: refined structural variant comparison preserves allelic diversity}},
   journal   = {Genome Biology},
   volume    = {23},
+  number    = {1},
   pages     = {271},
   year      = {2022},
   doi       = {10.1186/s13059-022-02840-6}
@@ -993,8 +995,9 @@ bash harness/gcp_paper_runner.sh --plan-check
   title     = {{Comprehensive genome analysis and variant detection at scale using DRAGEN}},
   journal   = {Nature Biotechnology},
   volume    = {43},
+  number    = {7},
   pages     = {1177--1191},
-  year      = {2024},
+  year      = {2025},
   doi       = {10.1038/s41587-024-02382-1}
 }
 
@@ -1036,6 +1039,7 @@ bash harness/gcp_paper_runner.sh --plan-check
   title     = {{3D clusters of somatic mutations in cancer reveal numerous rare mutations as functional targets}},
   journal   = {Genome Medicine},
   volume    = {9},
+  number    = {1},
   pages     = {4},
   year      = {2017},
   doi       = {10.1186/s13073-016-0393-x}
@@ -1097,8 +1101,8 @@ bash harness/gcp_paper_runner.sh --plan-check
 }
 
 @article{vlasschaert2023chip,
-  author    = {Vlasschaert, Caitlyn and Mack, Taralynn and Heimlich, J. Brett and Niroula, Abhishek and Uddin, Md Mesbah and Weinstock, Joshua and others},
-  title     = {{A practical approach to curate clonal hematopoiesis of indeterminate potential in human genetic data sets}},
+  author    = {Vlasschaert, Caitlyn and Mack, Taralynn and Heimlich, Jonathan Brett and Niroula, Abhishek and Uddin, Md Mesbah and Weinstock, Joshua S. and others},
+  title     = {{A practical approach to curate clonal hematopoiesis of indeterminate potential in human genetic datasets}},
   journal   = {Blood},
   volume    = {141},
   number    = {18},

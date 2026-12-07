@@ -398,7 +398,7 @@ fn scale_sub_u64(val: u64, factor_f: f64) -> u64 {
     }
 }
 
-/// Chan, Golub, & LeVeque (1979) parallel Welford $M_2$ merge of disjoint accumulators
+/// Chan, Golub, & LeVeque (1979, 1983) parallel Welford $M_2$ merge of disjoint accumulators
 /// `(n_a, sum_a, m2_a)` and `(n_b, sum_b, m2_b)`.
 #[inline]
 pub(crate) fn chan_combine_m2(

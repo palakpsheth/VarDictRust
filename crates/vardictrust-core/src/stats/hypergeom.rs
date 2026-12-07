@@ -2,7 +2,7 @@
 //!
 //! Derived directly from published mathematical identities:
 //! - Catherine Loader (2000), *"Fast and Accurate Computation of Binomial Probabilities"*,
-//!   HP Laboratories Technical Report (`Eqs. 2, 5, 6`, and `§5` three-binomial
+//!   Bell Laboratories Technical Report (`Eqs. 2, 5, 6`, and `§5` three-binomial
 //!   hypergeometric representation).
 //! - Euler-Maclaurin asymptotic expansion for Stirling's remainder
 //!   $\delta(z) = \ln \Gamma(z + 1) - (z + \tfrac{1}{2})\ln z + z - \tfrac{1}{2}\ln(2\pi)$

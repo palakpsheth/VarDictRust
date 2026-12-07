@@ -1442,6 +1442,69 @@ def check_pre_tag_surfaces(
         errors,
     )
 
+    # G4. Scholarly citation, BioProject accession, and third-party provenance integrity
+    check_scholarly_citation_integrity(repo_root, errors)
+
+
+def check_scholarly_citation_integrity(
+    repo_root: Path, errors: list[str]
+) -> None:
+    """Prevent regression of verified scholarly author names, BioProjects, DOIs, and provenance."""
+    checked_files = (
+        "CITATION.cff",
+        "README.md",
+        "ROADMAP.md",
+        "DIVERGENCES.md",
+        "UPSTREAM.toml",
+        "LICENSE-3RD-PARTY",
+        "docs/migration.md",
+        "docs/validation/gcp-study-protocol.md",
+        "docs/validation/omnibus-empirical-validation.md",
+        "paper/README.md",
+        "paper/templates/manuscript.tmpl.md",
+        "paper/templates/supplement.tmpl.md",
+        "paper/manuscript.md",
+        "paper/supplement.md",
+        "crates/vardictrust-core/src/stats/hypergeom.rs",
+    )
+    forbidden_patterns = (
+        (
+            r"Markovets,\s*Alena|Alena\s+Markovets",
+            "wrong Lai et al. 2016 author name (expected Aleksandra Markovets)",
+        ),
+        (
+            r"Zhu,\s*Baolin|Baolin\s+Zhu",
+            "wrong Fang et al. 2021 author name (expected Bin Zhu)",
+        ),
+        (
+            r"Xu,\s*Leming|Leming\s+Xu",
+            "wrong Fang et al. 2021 author name (expected Liz Kerrigan)",
+        ),
+        (
+            r"Chapman,\s*Lindsay|Lindsay\s+Chapman",
+            "wrong Zook et al. 2020 author name (expected Lesley Chapman)",
+        ),
+        (
+            r"Gaastra,\s*Kevin|Trigg,\s*Natalie|Fiddes,\s*Ian",
+            "wrong Cleary et al. 2015 author name (expected Kurt Gaastra / Len Trigg)",
+        ),
+        (
+            r"\b(?:PRJNA744870|PRJNA506071)\b",
+            "wrong NCBI BioProject accession (expected PRJNA742684 / PRJNA489865)",
+        ),
+        (
+            r"HP\s+Laboratories",
+            "wrong Loader (2000) institution (expected Bell Laboratories)",
+        ),
+        (
+            r"10\.64898/2026\.09\.23\.753771v1\b",
+            "HTTP 404 versioned DOI suffix (expected 10.64898/2026.09.23.753771)",
+        ),
+    )
+    for rel_path in checked_files:
+        for pat, desc in forbidden_patterns:
+            forbid_regex(repo_root, rel_path, pat, desc, errors)
+
 
 def check_evidence_and_fingerprints(
     repo_root: Path, require_head_fp: bool, errors: list[str]

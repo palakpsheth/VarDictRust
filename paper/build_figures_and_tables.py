@@ -2265,7 +2265,7 @@ def build_all_tables(
         ],
         [
             "Transcriptome Splice-Aware RNA-Seq",
-            "51.8 GiB GIAB HG002 GM24385 [13] mRNA (-i splice-aware mode)",
+            "51.8 GiB GIAB HG002 GM24385 [18] mRNA (-i splice-aware mode)",
             f"{s3['splice_rows']:,} splice rows",
             f"100% Exact Match ({s3['splice_diff_bytes']} byte differences)",
         ],
@@ -2317,7 +2317,7 @@ def build_all_tables(
         ),
         "sweep_rna_hg002_52gb": (
             "Multi-Regime Sweep: 51.8 GiB RNA-Seq",
-            "GIAB HG002 GM24385 [13] splice-aware RNA-seq (-i; .splice.tsv & .var)",
+            "GIAB HG002 GM24385 [18] splice-aware RNA-seq (-i; .splice.tsv & .var)",
             "",
         ),
         "sweep_span_chr1_f0": (
@@ -2653,7 +2653,7 @@ def build_all_tables(
             )
     t4_rows.append(
         [
-            "51.8 GiB GIAB HG002 [13] RNA-Seq (-i splice, 8 Threads, n=3)<sup>b</sup>",
+            "51.8 GiB GIAB HG002 [18] RNA-Seq (-i splice, 8 Threads, n=3)<sup>b</sup>",
             f"{fmt_mean_range(s3['java'], 'wall_s')} s / {s3['java']['max_rss_mb_mean']:.1f} MB ({s3['java']['max_rss_gib_mean']:.2f} GiB)",
             "Unsupported (-i splice unimplemented)<sup>b</sup>",
             f"{fmt_mean_range(s3['rust'], 'wall_s')} s / {s3['rust']['max_rss_mb_mean']:.1f} MB ({s3['rust']['max_rss_gib_mean']:.2f} GiB)",
@@ -2794,7 +2794,7 @@ def build_all_tables(
         "VarDictJava [1] Wall / Parity Verdict<sup>b</sup>",
         "vardictcpp [11] Wall / Verdict<sup>b,c</sup>",
         "Standard GIAB SNV / InDel F1 [12, 13, 19]<sup>d</sup>",
-        "UG-HCR v2.1 SNV / InDel F1 [6, 12]<sup>d</sup>",
+        "UG-HCR v2.1 SNV / InDel F1 [12, 61]<sup>d</sup>",
     ]
     t6_rows: list[list[Any]] = []
     part_a = s5["cross_platform_short_read_chr20_panel"]["part_a_rows"]
@@ -2845,7 +2845,7 @@ def build_all_tables(
     )
     t6_rows.append(
         [
-            "All 10 Platforms x 7 Strata [17]<sup>e</sup>",
+            "All 10 Platforms x 7 Strata [17, 63]<sup>e</sup>",
             f"{len(ga_rows)} GA4GH v3.5 Cells",
             f"{len(ga_rows)}/{len(ga_rows)} Completed",
             f"70/70 Rust truth evaluations (Java parity: {j_comp_cnt}/{j_comp_cnt} completing paired runs)<sup>b,e</sup>",
@@ -2857,14 +2857,14 @@ def build_all_tables(
     write_dual_table(
         tab_dir,
         "table6",
-        "Table 6. Ten-Platform Sequencing Chemistry Chromosome 20 Generalization (-f 0.01 & -f 0) and GA4GH v3.5 [17] Stratification Summary",
+        "Table 6. Ten-Platform Sequencing Chemistry Chromosome 20 Generalization (-f 0.01 & -f 0) and GA4GH v3.5 [17, 63] Stratification Summary",
         t6_headers,
         t6_rows,
         "<sup>a</sup>Evaluates whole-chromosome Chromosome 20 (64.44 Mbp) across 4 GIAB HG002 [13, 18] germline chemistries (Illumina NovaSeq, Element AVITI, MGI DNBSEQ, Ultima UG100) and 6 GIAB HG008 [19] tumor-normal somatic chemistries (Illumina, Element AVITI, PacBio Onso, Roche SBX, Ultima ppmSeq, Ultima UG100) at both standard (-f 0.01) and zero-threshold (-f 0) VAF cutoffs. "
         f"<sup>b</sup>VarDictRust achieves 100% exact equivalence against VarDictJava v1.8.3 [1] across all {j_comp_cnt}/{j_comp_cnt} completing Chromosome 20 runs and all {nf_cnt}/{nf_cnt} targeted singleton noise-floor runs (Supplementary Table S4); runs marked Timeout (rc=124, >3 h) exceeded the multi-hour stage wall-clock limit under extreme-depth somatic pileups. "
         "<sup>c</sup>On completing runs where VarDictJava also finished, vardictcpp [11] diverges from the oracle due to MNP splitting and omitted somatic SVs (CPP-2, CPP-9); rows marked Oracle Timed Out completed in vardictcpp while the VarDictJava reference run timed out. "
-        "<sup>d</sup>Accuracy is evaluated via rtg vcfeval [12] against both the unmasked NIST GIAB high-confidence BED [13, 19] and the intersection with the Ultima Genomics High-Confidence Region (UG-HCR v2.1) [6] homopolymer-exclusion mask. "
-        f"<sup>e</sup>Summarizes the {len(ga_rows)}-cell GA4GH v3.5 [17] stratification matrix (10 platforms x 7 difficult genomic strata; full breakdown in Supplementary Table S5). "
+        "<sup>d</sup>Accuracy is evaluated via rtg vcfeval [12] against both the unmasked NIST GIAB high-confidence BED [13, 19] and the intersection with the Ultima Genomics High-Confidence Region (UG-HCR v2.1) [61] homopolymer-exclusion mask. "
+        f"<sup>e</sup>Summarizes the {len(ga_rows)}-cell GA4GH v3.5 [17, 63] stratification matrix (10 platforms x 7 difficult genomic strata; full breakdown in Supplementary Table S5). "
         "The matrix evaluates Rust callsets against GIAB truth only (no Java oracle runs); its 70/70 figure is truth-evaluation completion, not Java–Rust parity — parity is established on the completing paired runs in footnote b.",
     )
 
@@ -2881,7 +2881,7 @@ def build_all_tables(
     t7_rows: list[list[Any]] = []
     bench_clean_t7 = {
         "NIST_v4.2.1_All": "GIAB HG002 v4.2.1 (GRCh38 All) [13, 18]<sup>a</sup>",
-        "NIST_v5.0q_T2T_Q100": "GIAB HG002 v5.0q (T2T-Q100 Assembly) [14, 16]<sup>a,b</sup>",
+        "NIST_v5.0q_T2T_Q100": "GIAB HG002 v5.0q (T2T-Q100 Assembly) [14, 16, 62]<sup>a,b</sup>",
         "NIST_CMRG_v1.00_273Genes": "GIAB HG002 CMRG v1.00 (273 Challenging Medically Relevant Genes) [15]<sup>a,b</sup>",
         "NIST_Mosaic_SNV_v1.10": "GIAB HG002 Mosaic SNV v1.10 (Low-VAF Somatic-Like Benchmark) [20]<sup>c</sup>",
         "HG008_FullWGS_v0.4_All": "GIAB HG008 Somatic v0.4 (Full-Genome WGS, All Callable) [19]<sup>d</sup>",
@@ -2964,10 +2964,10 @@ def build_all_tables(
     write_dual_table(
         tab_dir,
         "table7",
-        "Table 7. Next-Generation Truth Benchmarks (GIAB v5.0q T2T-Q100 [14, 16], CMRG v1.00 [15], Mosaic SNV v1.10 [20]) & HG008 GIAB v0.4 [19] Somatic Caller Benchmark",
+        "Table 7. Next-Generation Truth Benchmarks (GIAB v5.0q T2T-Q100 [14, 16, 62], CMRG v1.00 [15], Mosaic SNV v1.10 [20]) & HG008 GIAB v0.4 [19] Somatic Caller Benchmark",
         t7_headers,
         t7_rows,
-        "<sup>a</sup>Evaluates full-genome GIAB HG002 [13, 18] 2x250 bp WGS callsets across the legacy v4.2.1 benchmark (2.51 Gbp) [13], the T2T-Q100 assembly-backed v5.0q benchmark (2.74 Gbp) [14, 16], and the 273-gene Challenging Medically Relevant Genes (CMRG v1.00) benchmark [15]. "
+        "<sup>a</sup>Evaluates full-genome GIAB HG002 [13, 18] 2x250 bp WGS callsets across the legacy v4.2.1 benchmark (2.51 Gbp) [13], the T2T-Q100 assembly-backed v5.0q benchmark (2.74 Gbp) [14, 16, 62], and the 273-gene Challenging Medically Relevant Genes (CMRG v1.00) benchmark [15]. "
         f"<sup>b</sup>On v4.2.1 callable BED intervals (<={50000 // 1000} kbp), VarDictRust and VarDictJava v1.8.3 [1] achieve identical accuracy; on v5.0q and CMRG v1.00, unchunked full-contig calling in VarDictRust recovers +{((v50q_fc['snv_r'] - v50q_bed['snv_r']) * 100.0):.2f}% SNV / +{((v50q_fc['indel_r'] - v50q_bed['indel_r']) * 100.0):.2f}% InDel recall on v5.0q and +{((cmrg_fc['snv_r'] - cmrg_bed['snv_r']) * 100.0):.2f}% SNV / +{((cmrg_fc['indel_r'] - cmrg_bed['indel_r']) * 100.0):.2f}% InDel recall on CMRG loci located outside legacy v4.2.1 BED masks (where VarDictJava OOMs on unchunked contigs). "
         f"<sup>c</sup>NIST GIAB HG002 Mosaic SNV v1.10 [20] is an SNV-only benchmark of {n_mos} low-VAF (1%–30% VAF) somatic-like loci evaluated here ({k_mos}/{n_mos} = {mosaic_snv_r_pct:.2f}% unmasked sensitivity). "
         "<sup>d</sup>External full-genome HG008 GIAB v0.4 [19] callsets are sourced from the NIST GIAB Liss Lab repository for DRAGEN v4.2.4 [21], DeepSomatic v1.6.0 [22], ClairS v0.4.1 [23], Ultima DeepVariant Somatic [6], Lancet2 (NYGC) [24], and Hartwig SAGE [25], evaluated both across all callable regions and excluding genomic instability (NoGI) masks. "
@@ -2996,7 +2996,7 @@ def build_all_tables(
         [
             "Runtime Dependency & Binary Footprint",
             f"JVM + R + Perl ({h4['oracle_conda_package_count']} Conda packages)<sup>c</sup>",
-            "C++17 + HTSlib [26] dynamic libraries",
+            "C++17 + HTSlib [60] dynamic libraries",
             f"{h4['gnu_binary_bytes'] / (1024 * 1024):.2f} MiB glibc / {h4['musl_binary_bytes'] / (1024 * 1024):.2f} MiB Static musl<sup>d</sup>",
         ],
         [
@@ -3064,8 +3064,8 @@ def build_all_tables(
         "Tier G (10-Platform)": "10-Platform Chr20 WGS",
         "All Tiers": "Cross-Modal Security & Parity",
         "Tier G (WGS)": "Full-Genome WGS (chr1–chr22)",
-        "Tier G (GA4GH v3.5)": "GA4GH v3.5 Stratification [17]",
-        "Tier G (v5.0Q/CMRG/Mosaic)": "Next-Gen GIAB Truth [14–16, 20]",
+        "Tier G (GA4GH v3.5)": "GA4GH v3.5 Stratification [17, 63]",
+        "Tier G (v5.0Q/CMRG/Mosaic)": "Next-Gen GIAB Truth [14–16, 20, 62]",
         "Tier G (HG008 v0.4)": "GIAB HG008 v0.4 Somatic [19]",
         "Tier E (Titration)": "Somatic Low-VAF Titration [19]",
     }
@@ -3172,7 +3172,7 @@ def build_all_tables(
         f"Supplementary Table S1. Complete {len(inv_rows)}-Experiment Benchmark Provenance Inventory, Execution Status & Manuscript Crosswalk",
         s1_headers,
         s1_rows,
-        "<sup>a</sup>Assay classes span targeted clinical panels and amplicons [11], whole-exome sequencing [10], 51.8 GiB transcriptome RNA-seq [13], 10-platform Chromosome 20 sequencing chemistries [6, 13, 19], and full-genome germline/somatic WGS [13–19, 21–25]. "
+        "<sup>a</sup>Assay classes span targeted clinical panels and amplicons [11], whole-exome sequencing [10], 51.8 GiB GIAB HG002 [18] transcriptome RNA-seq, 10-platform Chromosome 20 sequencing chemistries [13, 18, 19, 61], and full-genome germline/somatic WGS [13–19, 21–25]. "
         f"<sup>b</sup>Every experiment completed with process exit code 0 across {len(inv_rows)}/{len(inv_rows)} benchmark archive directories (exact Clopper-Pearson 95% CI {fmt_clopper_pearson_ci(len(inv_rows), len(inv_rows))}) and maps directly to the figures and tables listed in Column 6. "
         "Canonical ledger: benchmarks/gcp-study-v106/cells_60_inventory.tsv (with SHA-256 manifests) is the single source of truth; this table is a generated formatted view of that file.",
     )
@@ -3241,7 +3241,7 @@ def build_all_tables(
         "sweep_R_chr1_full": "Contiguous 249 Mbp -R chr1 [11]<sup>c</sup>",
         "sweep_hg002_chr20_exome": "GIAB HG002 Chr20 Exome [11]",
         "sweep_multimodal_and_cram_twin": "Multimodal & CRAM Twin Suite [26]",
-        "sweep_rna_hg002_52gb": "51.8 GiB HG002 RNA-Seq [13]",
+        "sweep_rna_hg002_52gb": "51.8 GiB GIAB HG002 [18] RNA-Seq",
         "sweep_span_chr1_f0": "10 Mbp Chr1 All-Positions (-f 0)<sup>c</sup>",
         "sweep_tierp_13modes": "12-Sub-Arm CLI Mode Matrix [11]",
         "sweep_tierp_SRR15006540": "AML Panel SRR15006540 [11]",
@@ -3262,8 +3262,8 @@ def build_all_tables(
         "multimodal_18slices": "18-slice multimodal regression suite (VCF)",
         "cram_twin_g4_hg008": "GIAB HG008 [19] CRAM-vs-BAM [26] twin slice (VCF)",
         "e2_cram_vs_bam_twin.vcf": "Lossless CRAM-vs-BAM [26] bitwise twin verification (VCF)",
-        "rna_splice_table": "51.8 GiB HG002 GM24385 [13] splice junction table (-i) (.splice.tsv)",
-        "rna_cdna_variants.var": "51.8 GiB HG002 GM24385 [13] cDNA variant calls (-i) (.var)",
+        "rna_splice_table": "51.8 GiB GIAB HG002 GM24385 [18] splice junction table (-i) (.splice.tsv)",
+        "rna_cdna_variants.var": "51.8 GiB GIAB HG002 GM24385 [18] cDNA variant calls (-i) (.var)",
         "chr1_10m_f0.var": "Chromosome 1 10 Mbp at -f 0 (--tile-size 10000000) (.var)<sup>c</sup>",
         "chr1_10m_f0.vcf": "Chromosome 1 10 Mbp at -f 0 (--tile-size 10000000) (VCF)<sup>c</sup>",
         "simple_f0.01.var": "Simple germline calling (-f 0.01) (.var)",
@@ -3308,7 +3308,7 @@ def build_all_tables(
                 )
                 .replace("hg008_15kx", "GIAB HG008 [19] Somatic (15kx depth)")
                 .replace("hg002_7kx", "GIAB HG002 [13] Germline (7kx depth)")
-                .replace("rna_173kx", "HG002 GM24385 [13] RNA-Seq (173kx depth)")
+                .replace("rna_173kx", "GIAB HG002 GM24385 [18] RNA-Seq (173kx depth)")
                 .replace("_f0.0005_fisher", " (-f 0.0005 --fisher)")
                 .replace("_f0.001_fisher", " (-f 0.001 --fisher)")
                 .replace("_f0_fisher", " (-f 0 --fisher)")
@@ -3444,7 +3444,7 @@ def build_all_tables(
         s3_rows.append(
             [
                 "Transcriptome RNA-Seq Splice (-i)",
-                "51.8 GiB GIAB HG002 GM24385 [13] RNA-Seq (-i)",
+                "51.8 GiB GIAB HG002 GM24385 [18] RNA-Seq (-i)",
                 "8",
                 eng_cite_s3[eng],
                 ", ".join(f"{w:.2f}" for w in rep["wall_s_runs"]),
@@ -3744,7 +3744,7 @@ def build_all_tables(
             ],
             [
                 "Next-Gen Germline & Mosaic Suite",
-                "GIAB HG002 v4.2.1 [13], v5.0q T2T-Q100 [14, 16], CMRG [15] & Mosaic [20]",
+                "GIAB HG002 v4.2.1 [13], v5.0q T2T-Q100 [14, 16, 62], CMRG [15] & Mosaic [20]",
                 f"{len(s6['hg002_v50q_cmrg_mosaic_eval'])}-Evaluation Next-Gen Germline & Mosaic Suite",
                 f"Full Contigs (Rust) & <={50000 // 1000} kbp BED (VarDictRust == VarDictJava [1])",
                 f"v5.0q SNV F1={v50q_fc['snv_f1']:.4f} (Full) / {v50q_bed['snv_f1']:.4f} (BED)",
@@ -3781,7 +3781,7 @@ def build_all_tables(
     s5_headers = [
         "Cohort",
         "Sequencing Platform<sup>a</sup>",
-        "GA4GH v3.5 Stratum [17]<sup>b</sup>",
+        "GA4GH v3.5 Stratum [17, 63]<sup>b</sup>",
         "SNV Precision [12]",
         "SNV Recall [12]",
         "SNV F1 [12]",
@@ -3817,11 +3817,11 @@ def build_all_tables(
     write_dual_table(
         tab_dir,
         "supp_table5",
-        f"Supplementary Table S5. Complete {len(s5_rows)}-Cell GA4GH v3.5 [17] Genomic Stratification Matrix (7 Strata x 10 Sequencing Platforms)",
+        f"Supplementary Table S5. Complete {len(s5_rows)}-Cell GA4GH v3.5 [17, 63] Genomic Stratification Matrix (7 Strata x 10 Sequencing Platforms)",
         s5_headers,
         s5_rows,
         f"<sup>a</sup>Evaluates Chromosome 20 callsets at -f 0.01 across 4 GIAB HG002 [13, 18] germline platforms and 6 GIAB HG008 [19] somatic platforms; all {len(s5_rows)}/{len(s5_rows)} VarDictRust v1.0.6 truth evaluations completed (Clopper-Pearson 95% CI {fmt_clopper_pearson_ci(len(s5_rows), len(s5_rows))}), with 0 site differences against VarDictJava v1.8.3 [1] across all completing paired Chromosome 20 runs (see Table 6). "
-        "<sup>b</sup>Genomic strata follow the NIST GIAB / GA4GH v3.5 [17] stratification BED definitions on GRCh38 (homopolymers of 4–6 bp, 7–11 bp, and >=12 bp, all tandem repeats, segmental duplications, low-mappability regions, and RefSeq coding sequences). "
+        "<sup>b</sup>Genomic strata follow the NIST GIAB / GA4GH v3.5 [17, 63] stratification BED definitions on GRCh38 (homopolymers of 4–6 bp, 7–11 bp, and >=12 bp, all tandem repeats, segmental duplications, low-mappability regions, and RefSeq coding sequences). "
         "<sup>c</sup>Within the Chromosome 20 RefSeq CDS stratum of GIAB HG008 v0.4 [19], the somatic truth set contains SNVs only and zero truth InDels. "
         "Source ledger: stratification values are generated from the stage6 TSVs via master_gcp_metrics.json; this table is the formatted view.",
     )
@@ -3970,10 +3970,10 @@ def build_all_tables(
         (
             "CPP-12",
             "Transcriptome RNA-Seq Splice Mode (-i)",
-            f"Supported ({s3['splice_rows']:,} rows on HG002 mRNA [13])",
+            f"Supported ({s3['splice_rows']:,} rows on GIAB HG002 [18] mRNA)",
             f"Supported ({s3['splice_rows']:,} rows, 100% Exact Match)",
             "Unimplemented (unsupported flag)",
-            "Verified on 51.8 GiB GIAB HG002 GM24385 STAR BAM [13]",
+            "Verified on 51.8 GiB GIAB HG002 GM24385 [18] STAR BAM",
         ),
     ]
     if len(cpp_catalog) != cpp_divergence_count:
@@ -4106,11 +4106,11 @@ def build_all_tables(
             f"All {v_meta['preset_count']}/{v_meta['preset_count']} presets verified; +{qia_panel_gain} ({a5['qiaseq_spe_no_sp_known_pos_tp']}/{a5['qiaseq_spe_panel_known_pos_unmasked']} -> {a5['qiaseq_spe_known_pos_tp']}/{a5['qiaseq_spe_panel_known_pos_unmasked']}) panel (+{qia_dp50_gain} at DP >= 50) SPE TPs [27]<sup>e</sup>",
         ],
         [
-            "6. Multi-Block `--csi` Spanning-SV Indexing & `-p` Homopolymer Pileup Tiling [1, 19, 26]<sup>f</sup>",
+            "6. Multi-Block `--csi` Spanning-SV Indexing & `-p` Homopolymer Pileup Tiling [1, 19, 26, 60]<sup>f</sup>",
             f"Synthetic spanning <DEL>/<DUP>/<INV> >35 kbp ({a6['multi_block_bgzf_blocks']} BGZF blocks), COLO829 ({a6['colo829_bgzf_blocks']} blocks), GIAB HG008 ({a6['hg008_bgzf_blocks']} blocks), 3 -p homopolymer slices",
             "Legacy -p drops multi-deletion shifted reference rows (AstraZeneca-NGS/VarDictJava#330) and emits position-0 sentinel records",
             f"{a6['interior_bin_queries_passed']}/{a6['interior_bin_queries_total']} interior {a6['csi_leaf_bin_bp']:,}-bp --csi queries returned spanning SVs (explicit alleles <= {a6['max_explicit_sv_seq_bp']:,} bp); {a6['pileup_covered_bases_retained']:,}/{a6['pileup_covered_bases_total']:,} ({a6['pileup_covered_bases_retained_pct']:.1f}%) covered -p bases retained; {a6['pos0_sentinel_rows']} sentinel rows",
-            f"100% ({a6['interior_bin_queries_passed']}/{a6['interior_bin_queries_total']}) tabix [26] --csi spanning-SV retrieval & {a6['pileup_covered_bases_retained_pct']:.1f}% -p locus retention<sup>f</sup>",
+            f"100% ({a6['interior_bin_queries_passed']}/{a6['interior_bin_queries_total']}) tabix [26, 60] --csi spanning-SV retrieval & {a6['pileup_covered_bases_retained_pct']:.1f}% -p locus retention<sup>f</sup>",
         ],
     ]
     write_dual_table(
@@ -4124,7 +4124,7 @@ def build_all_tables(
         f"<sup>c</sup>Domain 2 evaluates SEQC2 HCC1395 / HCC1395BL [10] across {len(a2['target_contigs'])} target contigs (slices.bed intersected with eval.bed) under split discovery -f {a2['discovery_af']:.2f} --vcf-af {a2['vcf_af']:.2f} (StrongSomatic/LikelySomatic with FILTER in PASS or f{a2['vcf_af']:.2f}) against diploid truth genotypes projected from INFO/TVAF (0/1 below {a2['gt_proj_tvaf_threshold']:.2f}, 1/1 at or above {a2['gt_proj_tvaf_threshold']:.2f}) using rtg vcfeval --all-records [12] without --squash-ploidy; exact 95% Clopper-Pearson recall CIs span {a2_vj['tp_baseline']}/{a2['truth_total']} ({cp_a2_vj_u}) -> {a2_off['tp_baseline']}/{a2['truth_total']} ({cp_a2_off_u}) unthresholded and {a2_vj['best_tp_baseline']}/{a2['truth_total']} ({cp_a2_vj_b}) -> {a2_off['best_tp_baseline']}/{a2['truth_total']} ({cp_a2_off_b}) at optimal QUAL. "
         f"<sup>d</sup>Multi-allelic somatic continuation evaluates {a3['total_runs']} runs across {a3['distinct_bam_pairs']} distinct tumor-normal BAM pairs (both arms invoked with --vcf-all-alleles, matching var2vcf_paired.pl -A) alongside normalized high-confidence slices on SEQC2 [10] ({a3['seqc2_hc']['compat_off']['tp']}/{a3['seqc2_hc']['compat_off']['truth_total']}, 95% Clopper-Pearson recall CI {cp_a3_seq}) and GIAB HG008 v0.4 [19] ({a3['hg008_v04']['compat_off']['tp']}/{a3['hg008_v04']['compat_off']['truth_total']}, 95% CI {cp_a3_h8}; FP={a3['hg008_v04']['compat_off']['fp']} vs. {a3['hg008_v04']['vardictjava']['fp']}). "
         f"<sup>e</sup>Clinical presets evaluate GIAB HG002 [13, 18] (60 kbp chr20), GIAB HG008 [19], SEQC2 [10] ({wes_kbp_approx} kbp), paired 2-primer somatic amplicon, wet-lab QIAseq V3 SPE (--preset amplicon -UN with vs. without -sp on SampleA_QGN1 & SampleAC5_QGN1 [27]; 95% Clopper-Pearson recall CIs: DP >= 50 {a5['qiaseq_spe_dp50_no_sp_known_pos_tp']}/{a5['qiaseq_spe_known_pos_total']} [{cp_q_d50_vj}] -> {a5['qiaseq_spe_dp50_known_pos_tp']}/{a5['qiaseq_spe_known_pos_total']} [{cp_q_d50_sp}], full panel {a5['qiaseq_spe_no_sp_known_pos_tp']}/{a5['qiaseq_spe_panel_known_pos_unmasked']} [{cp_q_p_vj}] -> {a5['qiaseq_spe_known_pos_tp']}/{a5['qiaseq_spe_panel_known_pos_unmasked']} [{cp_q_p_sp}]), and a semi-synthetic in silico {a5['spikein_target_vaf_pct']:.1f}% VAF ctDNA spike-in ({a5['admixture_wt_copies']} read-replicated copies of SampleB_QGN1 yielding ~{wt_bg_dp:,}x WT background + {a5['admixture_alt_reads']} SampleA_QGN1 {a5['spikein_chrom']} variant reads) [27]. "
-        f"<sup>f</sup>Spanning-SV --csi retrieval [26] (tabix v{v_meta['tabix_version']}) tests {a6['interior_bin_queries_passed']}/{a6['interior_bin_queries_total']} interior {a6['csi_leaf_bin_bp']:,}-bp queries across wet-lab COLO829 (1 bin, {a6['colo829_bgzf_blocks']} blocks) and synthetic >35 kbp `<DEL>`/`<DUP>`/`<INV>` SVs ({a6['interior_bin_queries_total'] - 1} bins, {a6['multi_block_bgzf_blocks']} blocks), alongside {a6['hg008_bgzf_blocks']}-block somatic --csi index generation on GIAB HG008 [19]; -p homopolymer tiling confirms byte identity across {a6['pileup_untiled_eq_tiled_cases']} untiled-vs-tiled cases when tile_size > read_len and {a6['pileup_covered_bases_retained_pct']:.1f}% covered-coordinate retention under sub-read tiling.",
+        f"<sup>f</sup>Spanning-SV --csi retrieval [26, 60] (tabix v{v_meta['tabix_version']}) tests {a6['interior_bin_queries_passed']}/{a6['interior_bin_queries_total']} interior {a6['csi_leaf_bin_bp']:,}-bp queries across wet-lab COLO829 (1 bin, {a6['colo829_bgzf_blocks']} blocks) and synthetic >35 kbp `<DEL>`/`<DUP>`/`<INV>` SVs ({a6['interior_bin_queries_total'] - 1} bins, {a6['multi_block_bgzf_blocks']} blocks), alongside {a6['hg008_bgzf_blocks']}-block somatic --csi index generation on GIAB HG008 [19]; -p homopolymer tiling confirms byte identity across {a6['pileup_untiled_eq_tiled_cases']} untiled-vs-tiled cases when tile_size > read_len and {a6['pileup_covered_bases_retained_pct']:.1f}% covered-coordinate retention under sub-read tiling.",
     )
 
     # ------------------------------------------------------------------
@@ -4138,7 +4138,7 @@ def build_all_tables(
         "Upstream Lineage & Source Citations [1]",
         "Default --compat=vardictjava [1] Behavior",
         f"Opt-In --compat=off / CLI (v{v_meta['study_version']}) Behavior",
-        "Associated Study Domain & Test Coverage [10, 12, 26, 27]<sup>c</sup>",
+        "Associated Study Domain & Test Coverage [10, 12, 26, 27, 60]<sup>c</sup>",
     ]
     s7_rows: list[list[Any]] = []
     for entry in catalog:
@@ -4164,7 +4164,7 @@ def build_all_tables(
         s7_rows,
         f"<sup>a</sup>Entries 1–{v_meta['compat_switch_count']} correspond in exact declaration order to the {v_meta['compat_switch_count']} boolean fields of CompatProfile in crates/vardictrust-core/src/config.rs, activated together by --compat=off (stamping ##VarDictRustCompat=off in VCF headers) while remaining disabled under default --compat=vardictjava (--parity) to preserve 100% valid-input parity with VarDictJava v1.8.3 [1]; `UB-1`..`UB-7` denote cataloged upstream VarDictJava v1.8.3 parity behaviors (`docs/upstream-bugs.md`). "
         f"<sup>b</sup>Entries {v_meta['compat_switch_count'] + 1}–{len(catalog)} document explicit opt-in v{v_meta['study_version']} CLI capabilities (`--vcf-all-alleles`, `--amplicon-single-primer` / `-sp` [27], and `--preset` across `wgs`, `wes`, `amplicon`, and `ctdna` alongside {v_meta['var2vcf_flag_count']} consolidated native `var2vcf` flags). "
-        f"<sup>c</sup>Maps each entry to its associated Table 9 evaluation domain (Domains 1–{v_meta['total_arms']}, benchmarks/v110-compat-study/v110_compat_metrics.json, source fingerprint {v_meta['study_fingerprint']}; executed end-to-end under --compat=off across targeted VCF schema/canonicalization/accounting checks, bcftools norm --check-ref e [26], tabix --csi [26], SEQC2 [10] and QIAseq V3 [27] truth cohorts, and diploid rtg vcfeval [12]); switch-isolated behavioral assertions for all {v_meta['compat_switch_count']} switches (including INFO/SAMPLE escaping, INFO/DUPRATE, mixed sex contigs, =/X CIGAR length, and IEEE-754 tie rounding) are enforced by dedicated diff-confinement tests in the Cargo workspace test suite.",
+        f"<sup>c</sup>Maps each entry to its associated Table 9 evaluation domain (Domains 1–{v_meta['total_arms']}, benchmarks/v110-compat-study/v110_compat_metrics.json, source fingerprint {v_meta['study_fingerprint']}; executed end-to-end under --compat=off across targeted VCF schema/canonicalization/accounting checks, bcftools norm --check-ref e [26], tabix --csi [26, 60], SEQC2 [10] and QIAseq V3 [27] truth cohorts, and diploid rtg vcfeval [12]); switch-isolated behavioral assertions for all {v_meta['compat_switch_count']} switches (including INFO/SAMPLE escaping, INFO/DUPRATE, mixed sex contigs, =/X CIGAR length, and IEEE-754 tie rounding) are enforced by dedicated diff-confinement tests in the Cargo workspace test suite.",
     )
 
 
