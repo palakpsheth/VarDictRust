@@ -258,6 +258,21 @@ def configure_tag_ruleset(dry_run=False):
     return verify_res
 
 
+def _normalize_confirm_delete_endpoint(raw_url):
+    if not isinstance(raw_url, str) or not raw_url:
+        return None
+    if raw_url.startswith(f"{API_BASE}/code-scanning/analyses/"):
+        ep = raw_url[len(API_BASE):]
+    elif raw_url.startswith("/code-scanning/analyses/"):
+        ep = raw_url
+    else:
+        raise ValueError(f"Refusing unexpected confirm_delete_url outside {API_BASE}: {raw_url!r}")
+    if "confirm_delete" not in ep:
+        sep = "&" if "?" in ep else "?"
+        ep = f"{ep}{sep}confirm_delete=true"
+    return ep
+
+
 def configure_codeql_default_setup(dry_run=False):
     print("[7/7] Configuring CodeQL Default Setup (excluding non-production java-kotlin fixtures)...")
     endpoint = "/code-scanning/default-setup"
@@ -294,19 +309,36 @@ def configure_codeql_default_setup(dry_run=False):
     else:
         print(f"  ✓ CodeQL Default Setup already clean (languages={langs}).")
 
+    analyses = []
+    per_page = 100
+    for page in range(1, 51):
+        batch = api_request(
+            f"/code-scanning/analyses?tool_name=CodeQL&ref=refs/heads/main&per_page={per_page}&page={page}",
+            method="GET",
+        )
+        if not isinstance(batch, list) or not batch:
+            break
+        analyses.extend(batch)
+        if len(batch) < per_page:
+            break
+
     deleted = 0
-    analyses = api_request("/code-scanning/analyses?tool_name=CodeQL&ref=refs/heads/main&per_page=100", method="GET")
-    if isinstance(analyses, list):
-        excluded_cats = {f"/language:{lang}" for lang in CODEQL_EXCLUDED_LANGUAGES}
-        for entry in analyses:
-            if (
-                isinstance(entry, dict)
-                and entry.get("category") in excluded_cats
-                and entry.get("deletable") is True
-                and entry.get("id") is not None
-            ):
-                api_request(f"/code-scanning/analyses/{entry['id']}?confirm_delete=true", method="DELETE")
+    seen_delete_eps = set()
+    excluded_cats = {f"/language:{lang}" for lang in CODEQL_EXCLUDED_LANGUAGES}
+    for entry in analyses:
+        if (
+            isinstance(entry, dict)
+            and entry.get("category") in excluded_cats
+            and entry.get("deletable") is True
+            and entry.get("id") is not None
+        ):
+            next_ep = f"/code-scanning/analyses/{entry['id']}?confirm_delete=true"
+            while next_ep and next_ep not in seen_delete_eps:
+                seen_delete_eps.add(next_ep)
+                del_res = api_request(next_ep, method="DELETE")
                 deleted += 1
+                raw_next = del_res.get("confirm_delete_url") if isinstance(del_res, dict) else None
+                next_ep = _normalize_confirm_delete_endpoint(raw_next)
     if deleted:
         print(f"  ✓ Deleted {deleted} stale CodeQL /language:java-kotlin analysis entry/entries.")
     return api_request(endpoint, method="GET")

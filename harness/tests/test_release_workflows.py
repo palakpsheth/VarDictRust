@@ -1247,7 +1247,8 @@ esac
         mod.configure_codeql_default_setup(dry_run=False)
         self.assertEqual([m for _, m, _ in clean_calls if m == "PATCH"], [])
 
-        # Case 2: java-kotlin present -> cycles not-configured -> configured omitting `languages` + deletes deletable analysis
+        # Case 2: java-kotlin present on page 2 -> cycles not-configured -> configured omitting `languages`,
+        # paginates all analysis pages before deleting, and follows confirm_delete_url across the full chain
         cycle_calls = []
 
         def mock_cycle(endpoint, method="GET", data=None):
@@ -1261,11 +1262,19 @@ esac
                     "languages": ["actions", "java-kotlin", "python", "rust"],
                 }
             if endpoint.startswith("/code-scanning/analyses?"):
-                return [
-                    {"id": 101, "category": "/language:java-kotlin", "deletable": True},
-                    {"id": 102, "category": "/language:java-kotlin", "deletable": False},
-                    {"id": 103, "category": "/language:rust", "deletable": True},
-                ]
+                if "&page=1" in endpoint:
+                    return [{"id": 200 + i, "category": "/language:rust", "deletable": i == 0} for i in range(100)]
+                if "&page=2" in endpoint:
+                    return [
+                        {"id": 101, "category": "/language:java-kotlin", "deletable": True},
+                        {"id": 102, "category": "/language:java-kotlin", "deletable": False},
+                        {"id": 103, "category": "/language:rust", "deletable": False},
+                    ]
+                return []
+            if method == "DELETE" and endpoint == "/code-scanning/analyses/101?confirm_delete=true":
+                return {"confirm_delete_url": f"{mod.API_BASE}/code-scanning/analyses/102?confirm_delete"}
+            if method == "DELETE" and endpoint == "/code-scanning/analyses/102?confirm_delete":
+                return {"confirm_delete_url": None}
             return {}
 
         mod.api_request = mock_cycle
@@ -1275,8 +1284,24 @@ esac
         self.assertEqual(patches, [{"state": "not-configured"}, {"state": "configured", "query_suite": "extended"}])
         for p in patches:
             self.assertNotIn("languages", p, "PATCH must omit `languages` because GitHub API rejects `rust` with HTTP 422")
+        page_gets = [ep for ep, m, _ in cycle_calls if m == "GET" and ep.startswith("/code-scanning/analyses?")]
+        self.assertEqual(
+            page_gets,
+            [
+                "/code-scanning/analyses?tool_name=CodeQL&ref=refs/heads/main&per_page=100&page=1",
+                "/code-scanning/analyses?tool_name=CodeQL&ref=refs/heads/main&per_page=100&page=2",
+            ],
+        )
         deletes = [ep for ep, m, _ in cycle_calls if m == "DELETE"]
-        self.assertEqual(deletes, ["/code-scanning/analyses/101?confirm_delete=true"])
+        self.assertEqual(
+            deletes,
+            [
+                "/code-scanning/analyses/101?confirm_delete=true",
+                "/code-scanning/analyses/102?confirm_delete",
+            ],
+        )
+        with self.assertRaises(ValueError):
+            mod._normalize_confirm_delete_endpoint("https://evil.example/code-scanning/analyses/1?confirm_delete")
 
         # Case 3: HTTP 409 transition in progress -> returns current without raising
         def mock_409(endpoint, method="GET", data=None):
