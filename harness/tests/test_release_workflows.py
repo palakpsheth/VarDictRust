@@ -1784,6 +1784,120 @@ esac
             )
             self.assertNotEqual(r_timeout.returncode, 0)
 
+    def test_scholarly_citation_integrity_guards_cff_and_prose(self):
+        script_path = (
+            ROOT_DIR
+            / ".agents"
+            / "skills"
+            / "vardictrust-release"
+            / "scripts"
+            / "check_release_consistency.py"
+        )
+        spec = importlib.util.spec_from_file_location("check_release_consistency", script_path)
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Clean repository passes scholarly citation integrity guard
+        clean_errors = []
+        mod.check_scholarly_citation_integrity(ROOT_DIR, clean_errors)
+        self.assertEqual(clean_errors, [], f"Unexpected citation errors on clean repo: {clean_errors}")
+
+        checked_files = (
+            "CITATION.cff",
+            "README.md",
+            "ROADMAP.md",
+            "DIVERGENCES.md",
+            "UPSTREAM.toml",
+            "LICENSE-3RD-PARTY",
+            "docs/migration.md",
+            "docs/validation/gcp-study-protocol.md",
+            "docs/validation/omnibus-empirical-validation.md",
+            "paper/README.md",
+            "paper/templates/manuscript.tmpl.md",
+            "paper/templates/supplement.tmpl.md",
+            "paper/manuscript.md",
+            "paper/supplement.md",
+            "crates/vardictrust-core/src/stats/hypergeom.rs",
+        )
+
+        def _stage_tree(tmp_root: pathlib.Path) -> None:
+            for rel in checked_files:
+                dst = tmp_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT_DIR / rel, dst)
+
+        # 2. Restoring given-names: "Alena" under family-names: "Markovets" in CITATION.cff fails
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            _stage_tree(tmp_root)
+            cff_path = tmp_root / "CITATION.cff"
+            cff_mut = cff_path.read_text(encoding="utf-8").replace(
+                '- family-names: "Markovets"\n        given-names: "Aleksandra"',
+                '- family-names: "Markovets"\n        given-names: "Alena"',
+                1,
+            )
+            cff_path.write_text(cff_mut, encoding="utf-8")
+            errs = []
+            mod.check_scholarly_citation_integrity(tmp_root, errs)
+            self.assertTrue(
+                any("CITATION.cff" in e and "Alena Markovets" in e for e in errs),
+                f"Expected CITATION.cff regression failure for Alena Markovets, got: {errs}",
+            )
+
+        # 3. Reversed YAML key order (given-names before family-names) in CITATION.cff also fails
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            _stage_tree(tmp_root)
+            cff_path = tmp_root / "CITATION.cff"
+            cff_mut = cff_path.read_text(encoding="utf-8").replace(
+                '- family-names: "Markovets"\n        given-names: "Aleksandra"',
+                '- given-names: "Alena"\n        family-names: "Markovets"',
+                1,
+            )
+            cff_path.write_text(cff_mut, encoding="utf-8")
+            errs = []
+            mod.check_scholarly_citation_integrity(tmp_root, errs)
+            self.assertTrue(
+                any("CITATION.cff" in e and "Alena Markovets" in e for e in errs),
+                f"Expected CITATION.cff failure for reversed YAML field order, got: {errs}",
+            )
+
+        # 4. BibTeX author regression in README.md fails
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            _stage_tree(tmp_root)
+            readme_path = tmp_root / "README.md"
+            readme_path.write_text(
+                readme_path.read_text(encoding="utf-8").replace(
+                    "Markovets, Aleksandra", "Markovets, Alena", 1
+                ),
+                encoding="utf-8",
+            )
+            errs = []
+            mod.check_scholarly_citation_integrity(tmp_root, errs)
+            self.assertTrue(
+                any("README.md" in e for e in errs),
+                f"Expected README.md regression failure, got: {errs}",
+            )
+
+        # 5. Wrong BioProject accession regression in paper/manuscript.md fails
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            _stage_tree(tmp_root)
+            ms_path = tmp_root / "paper" / "manuscript.md"
+            ms_path.write_text(
+                ms_path.read_text(encoding="utf-8").replace("PRJNA742684", "PRJNA744870", 1),
+                encoding="utf-8",
+            )
+            errs = []
+            mod.check_scholarly_citation_integrity(tmp_root, errs)
+            self.assertTrue(
+                any("paper/manuscript.md" in e for e in errs),
+                f"Expected paper/manuscript.md BioProject regression failure, got: {errs}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

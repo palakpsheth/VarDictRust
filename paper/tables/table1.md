@@ -7,7 +7,7 @@
 | Multi-Region Reference Offset | GIAB HG002 [13, 18] Chr20 multi-region reference coordinate offset verification | 2,572 variants | 100% Exact Match |
 | Tile-Size Invariance<sup>b</sup> | Halo-tiled equivalence (0.5, 1, 2, 10 Mbp tiles) on SEQC2 HCC1395 [10] | 4 tile sizes x 5,090 variants | 100% Exact Match across all tile sizes<sup>b</sup> |
 | 13-Mode Functional Suite | 13-mode 3-way functional CLI equivalence sweep [1, 11] | 13 CLI modes | 100% Exact Match (13/13 modes) |
-| Transcriptome Splice-Aware RNA-Seq | 51.8 GiB GIAB HG002 GM24385 [13] mRNA (-i splice-aware mode) | 12,668 splice rows | 100% Exact Match (0 byte differences) |
+| Transcriptome Splice-Aware RNA-Seq | 51.8 GiB GIAB HG002 GM24385 [18] mRNA (-i splice-aware mode) | 12,668 splice rows | 100% Exact Match (0 byte differences) |
 | All-Positions Pileup (-f 0, Single-Window)<sup>c</sup> | Chromosome 1 10 Mbp all-positions pileup (-f 0; .var & VCF)<sup>c</sup> | 7,032 VCF variants (7,077 .var rows) | 100% Exact Match<sup>c</sup> |
 | Lossless BAM-vs-CRAM Twin | GIAB HG008 [19] tumor-normal BAM-vs-CRAM [26] bitwise equivalence (-G) | Bitwise VCF & .var comparison | 100% Exact Match (0 byte differences) |
 | Extended & Multimodal Suites | 17-modality extended coverage & 18-slice multimodal regression suites | 17/17 modes; 18/18 slices (1,129 variants) | 100% Exact Match |
@@ -16,7 +16,7 @@
 | Multi-Regime Sweep: Contiguous 249 Mbp -R chr1 | Whole-chromosome -R chr1:1-249250621 [11] (.var)<sup>c</sup> | 1 sub-arm | 1/1 Sub-Arm Exact Match<sup>c</sup> |
 | Multi-Regime Sweep: HG002 Chr20 Exome | GIAB HG002 Chromosome 20 whole-exome slice [11] (.var & VCF) | 2 sub-arms | 2/2 Sub-Arms Exact Match |
 | Multi-Regime Sweep: Multimodal & CRAM Twin | 18-slice multimodal suite & CRAM-vs-BAM twin [26] (.var & VCF) | 4 sub-arms | 4/4 Sub-Arms Exact Match |
-| Multi-Regime Sweep: 51.8 GiB RNA-Seq | GIAB HG002 GM24385 [13] splice-aware RNA-seq (-i; .splice.tsv & .var) | 2 sub-arms | 2/2 Sub-Arms Exact Match |
+| Multi-Regime Sweep: 51.8 GiB RNA-Seq | GIAB HG002 GM24385 [18] splice-aware RNA-seq (-i; .splice.tsv & .var) | 2 sub-arms | 2/2 Sub-Arms Exact Match |
 | Multi-Regime Sweep: 10 Mbp Chr1 (-f 0) | Chromosome 1 10 Mbp single BED interval (.var & VCF)<sup>c</sup> | 2 sub-arms | 2/2 Sub-Arms Exact Match<sup>c</sup> |
 | Multi-Regime Sweep: 12-Sub-Arm CLI Matrix | 12 CLI mode sub-arms across germline, somatic, amplicon & CRAM regimes (.var) | 12 sub-arms | 12/12 Sub-Arms Exact Match |
 | Multi-Regime Sweep: AML Panel SRR15006540 | Clinical AML germline panel SRR15006540 [11] (.var & VCF) | 2 sub-arms | 2/2 Sub-Arms Exact Match |

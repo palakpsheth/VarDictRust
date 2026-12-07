@@ -159,7 +159,7 @@ All camera-ready and editorial-portal submission artifacts are generated determi
 ### 6.2 Manuscript Structure & Formatting Metrics
 
 - **Structured Abstract:** Strictly `<= 350` words across `Background`, `Results`, and `Conclusions` (*Genome Biology* Software article limit `250–350` words), followed by `10` indexing keywords and a `5`-bullet **Key Points** box.
-- **Display Items:** `9` Main Figures (`Figures 1–9`), `9` Main Tables (`Tables 1–9`), `7` Supplementary Tables (`Tables S1–S7`), and `58` numbered, DOI-verified references.
+- **Display Items:** `9` Main Figures (`Figures 1–9`), `9` Main Tables (`Tables 1–9`), `7` Supplementary Tables (`Tables S1–S7`), and `63` numbered, DOI-verified references.
 - **Preprint Licensing & Category (`bioRxiv`):** Subject area **Bioinformatics**; recommended license **CC BY 4.0** (matching permissive `MIT` software licensing in [`LICENSE`](../LICENSE)).
 
 ### 6.3 Portal Metadata, Disclosures, & Data Availability Checklist
@@ -169,7 +169,7 @@ All camera-ready and editorial-portal submission artifacts are generated determi
 - **AI-Assisted Development & Transparency Disclosure:** Included under `### AI-assisted development and transparency disclosure` in [`manuscript.md`](manuscript.md) per ICMJE, Springer Nature/*Genome Biology*, Oxford University Press, and [rewrites.bio](https://rewrites.bio) policies (disclosing `Google Gemini / Antigravity CLI` and `Anthropic Claude`, non-authorship of AI tools, full human responsibility, and automated differential/workspace test gates).
 - **Software & Public Data Accessions:**
   - **Software (`MIT` License, SLSA Level 3):** `https://github.com/palakpsheth/VarDictRust` (tag `v1.2.0`; archive a permanent Zenodo software DOI snapshot upon preprint posting and paste the `10.5281/zenodo.*` DOI into portal metadata).
-  - **Public Sequencing Benchmarks:** NCBI SRA `PRJNA744870` (`SRR15006375`, `SRR15006376`, `SRR15006386`, `SRR15006540`), `PRJNA523380` (`SRR8657348`), and `PRJNA506071` (`SEQC2 HCC1395/HCC1395BL`); NIST GIAB FTP (`HG002` `v4.2.1`, `v5.0q T2T-Q100`, `CMRG v1.00`, `Mosaic v1.10`; `HG005`; `HG008` `v0.3`/`v0.4`); and `ENA SRP295113` + Figshare (`doi:10.6084/m9.figshare.19128005.v2`, `doi:10.6084/m9.figshare.13511829.v4`) for `QIAseq V3` and Illumina paired-end oncopanel benchmarks.
+  - **Public Sequencing Benchmarks:** NCBI SRA `PRJNA742684` (`SRR15006375`, `SRR15006376`, `SRR15006386`, `SRR15006540`), `PRJNA523380` (`SRR8657348`), and `PRJNA489865` / `SRP162370` (`SEQC2 HCC1395/HCC1395BL`); NIST GIAB FTP (`HG002` `v4.2.1`, `v5.0q T2T-Q100`, `CMRG v1.00`, `Mosaic v1.10`, `HG002` RNA-seq `UNC_Illumina`; `HG005`; `HG008` `v0.3`/`v0.4`); and `ENA SRP295113` + Figshare (`doi:10.6084/m9.figshare.19128005.v2`, `doi:10.6084/m9.figshare.13511829.v4`) for `QIAseq V3` and Illumina paired-end oncopanel benchmarks.
 
 ### 6.4 Suggested Cover-Letter Highlights (*Genome Biology* / *Bioinformatics*)
 

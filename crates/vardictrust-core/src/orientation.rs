@@ -13,6 +13,7 @@
 //! - Benjamin D et al., *bioRxiv* 2019 (`doi:10.1101/861054`) — Bayesian read-orientation artifact mixture model.
 //! - Alexandrov LB et al., *Nature* 2020 (`doi:10.1038/s41586-020-1943-3`) — COSMIC `SBS7` UV `C>T` symmetric mutational signature.
 //! - Xiao W et al., *Nat. Biotechnol.* 2021 (`doi:10.1038/s41587-021-00994-5`) — FDA SEQC2 FFPE fixation timecourse (`0h`, `2h`, `6h`, `24h`).
+//! - Zhang Y et al., *Genome Biol.* 2022 (`doi:10.1186/s13059-022-02709-8`) — FFPE within-block position-dependent quality degradation.
 
 use crate::noise::lgamma;
 use crate::types::round_half_even_compat;

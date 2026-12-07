@@ -40,7 +40,7 @@
 #    MosaicSNVv1.1 truth + 2x250 bp GRCh38 slice (AstraZeneca-NGS/VarDict@009e017,
 #    MHH-Bioinformatics-Hematology/vardictcpp#4, palakpsheth/VarDictRust#94,
 #    AstraZeneca-NGS/VarDictJava#65, AstraZeneca-NGS/VarDict#155), alongside
-#    on-disk GIAB HG008-T|N (Fang et al. / NIST v0.4 & v0.6) and SEQC2
+#    on-disk GIAB HG008-T|N (McDaniel et al. 2025 / NIST v0.4 & v0.6) and SEQC2
 #    HCC1395|HCC1395BL (DOI: 10.1038/s41587-021-00993-6; joachimwolff/VarDictJava#4).
 # =============================================================================
 set -euo pipefail

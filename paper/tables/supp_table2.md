@@ -18,8 +18,8 @@
 | Multimodal & CRAM Twin Suite [26] | 18-slice multimodal regression suite (VCF) | 18 | 18 | 0 | 0 | 100% Exact Match |
 | Multimodal & CRAM Twin Suite [26] | GIAB HG008 [19] CRAM-vs-BAM [26] twin slice (VCF) | 1 | 1 | 0 | 0 | 100% Exact Match |
 | Multimodal & CRAM Twin Suite [26] | Lossless CRAM-vs-BAM [26] bitwise twin verification (VCF) | 40 | 40 | 0 | 0 | 100% Exact Match |
-| 51.8 GiB HG002 RNA-Seq [13] | 51.8 GiB HG002 GM24385 [13] splice junction table (-i) (.splice.tsv) | 12,668 | 12,668 | 0 | 0 | 100% Exact Match |
-| 51.8 GiB HG002 RNA-Seq [13] | 51.8 GiB HG002 GM24385 [13] cDNA variant calls (-i) (.var) | 1,230 | 1,230 | 0 | 0 | 100% Exact Match |
+| 51.8 GiB GIAB HG002 [18] RNA-Seq | 51.8 GiB GIAB HG002 GM24385 [18] splice junction table (-i) (.splice.tsv) | 12,668 | 12,668 | 0 | 0 | 100% Exact Match |
+| 51.8 GiB GIAB HG002 [18] RNA-Seq | 51.8 GiB GIAB HG002 GM24385 [18] cDNA variant calls (-i) (.var) | 1,230 | 1,230 | 0 | 0 | 100% Exact Match |
 | 10 Mbp Chr1 All-Positions (-f 0)<sup>c</sup> | Chromosome 1 10 Mbp at -f 0 (--tile-size 10000000) (.var)<sup>c</sup> | 7,077 | 7,077 | 0 | 0 | 100% Exact Match<sup>c</sup> |
 | 10 Mbp Chr1 All-Positions (-f 0)<sup>c</sup> | Chromosome 1 10 Mbp at -f 0 (--tile-size 10000000) (VCF)<sup>c</sup> | 7,032 | 7,032 | 0 | 0 | 100% Exact Match<sup>c</sup> |
 | 12-Sub-Arm CLI Mode Matrix [11] | Simple germline calling (-f 0.01) (.var) | 228 | 228 | 0 | 0 | 100% Exact Match |
@@ -68,8 +68,8 @@
 | Ultra-Deep MRD Stress Suite | GIAB HG008 [19] Somatic (15kx depth) (-f 0.0005 --fisher) (VCF) | 16 | 16 | 0 | 0 | 100% Exact Match |
 | Ultra-Deep MRD Stress Suite | GIAB HG002 [13] Germline (7kx depth) (-f 0.0005 --fisher) (.var) | 1,008 | 1,008 | 0 | 0 | 100% Exact Match |
 | Ultra-Deep MRD Stress Suite | GIAB HG002 [13] Germline (7kx depth) (-f 0.0005 --fisher) (VCF) | 640 | 640 | 0 | 0 | 100% Exact Match |
-| Ultra-Deep MRD Stress Suite | HG002 GM24385 [13] RNA-Seq (173kx depth) (-f 0.001 --fisher) (.var) | 139 | 139 | 0 | 0 | 100% Exact Match |
-| Ultra-Deep MRD Stress Suite | HG002 GM24385 [13] RNA-Seq (173kx depth) (-f 0.001 --fisher) (VCF) | 120 | 120 | 0 | 0 | 100% Exact Match |
+| Ultra-Deep MRD Stress Suite | GIAB HG002 GM24385 [18] RNA-Seq (173kx depth) (-f 0.001 --fisher) (.var) | 139 | 139 | 0 | 0 | 100% Exact Match |
+| Ultra-Deep MRD Stress Suite | GIAB HG002 GM24385 [18] RNA-Seq (173kx depth) (-f 0.001 --fisher) (VCF) | 120 | 120 | 0 | 0 | 100% Exact Match |
 | WGS & WES Low-VAF MRD Matrix | GIAB HG002 [13, 18] WGS MRD (-f 0.001) (.var) | 15,083 | 15,083 | 0 | 0 | 100% Exact Match |
 | WGS & WES Low-VAF MRD Matrix | GIAB HG002 [13, 18] WGS MRD (-f 0.001) (VCF) | 14,769 | 14,769 | 0 | 0 | 100% Exact Match |
 | WGS & WES Low-VAF MRD Matrix | GIAB HG002 [13, 18] WGS MRD (-f 0) (.var) | 15,083 | 15,083 | 0 | 0 | 100% Exact Match |

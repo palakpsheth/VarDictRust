@@ -67,7 +67,7 @@ pub const SRC_CIVIC: u8 = 1 << 2;
 pub const SRC_CLINVAR: u8 = 1 << 3;
 /// Source bitmask: DoCM (`doi:10.1038/nmeth.4000`, CC BY 4.0).
 pub const SRC_DOCM: u8 = 1 << 4;
-/// Source bitmask: Clonal Hematopoiesis / CHIP (`doi:10.1056/NEJMoa1408617`, `doi:10.1038/s41586-020-2819-2`, MIT).
+/// Source bitmask: Clonal Hematopoiesis / CHIP (`doi:10.1056/NEJMoa1408617`, `doi:10.1038/s41586-020-2819-2`, `doi:10.1182/blood.2022018825`, MIT).
 pub const SRC_CHIP: u8 = 1 << 5;
 /// Union bitmask of all 6 built-in curated hotspot sources.
 pub const SRC_ALL_MASK: u8 =

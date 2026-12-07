@@ -598,6 +598,72 @@ class TestPaperReproducibility(unittest.TestCase):
         self.assertIn("path_&#8203;one/&#8203;path_&#8203;two", rendered)
         self.assertIn("&#8209;&#8209;compat=off", rendered)
 
+    def test_references_synchronized_and_every_reference_cited(self) -> None:
+        ms_tmpl = MANUSCRIPT_TMPL.read_text(encoding="utf-8")
+        sup_tmpl = SUPPLEMENT_TMPL.read_text(encoding="utf-8")
+        ms_text = MANUSCRIPT.read_text(encoding="utf-8")
+        sup_text = SUPPLEMENT.read_text(encoding="utf-8")
+
+        ms_refs_block = ms_tmpl.split("\n## References\n", 1)[1].strip()
+        sup_refs_block = sup_tmpl.split("\n## 6. References\n", 1)[1].strip()
+        self.assertEqual(
+            ms_refs_block,
+            sup_refs_block,
+            "manuscript.tmpl.md and supplement.tmpl.md reference lists must be identical",
+        )
+
+        ref_nums = [
+            int(m.group(1))
+            for m in re.finditer(r"^(\d+)\.\s+", ms_refs_block, re.MULTILINE)
+        ]
+        self.assertEqual(
+            ref_nums,
+            list(range(1, 64)),
+            f"Expected sequential references 1..63, got {ref_nums}",
+        )
+
+        def _extract_citations(doc: str, ref_marker: str) -> set[int]:
+            body = doc.split(ref_marker, 1)[0]
+            # Strip fenced code blocks, inline code, and display/inline LaTeX math
+            body = re.sub(r"```[\s\S]*?```", "", body)
+            body = re.sub(r"`[^`\n]+`", "", body)
+            body = re.sub(r"\$\$[\s\S]*?\$\$", "", body)
+            body = re.sub(r"\$[^$\n]+\$", "", body)
+            cited: set[int] = set()
+            for m in re.finditer(
+                r"(?<![A-Za-z0-9_])\[(\d+(?:[\u2013-]\d+)?(?:\s*,\s*\d+(?:[\u2013-]\d+)?)*)\]",
+                body,
+            ):
+                for part in m.group(1).split(","):
+                    part = part.strip()
+                    if "\u2013" in part or "-" in part:
+                        lo, hi = re.split(r"[\u2013-]", part)
+                        cited.update(range(int(lo), int(hi) + 1))
+                    else:
+                        cited.add(int(part))
+            return cited
+
+        expected = set(range(1, 64))
+        for name, doc, marker in (
+            ("manuscript.md", ms_text, "\n## References\n"),
+            ("supplement.md", sup_text, "\n## 6. References\n"),
+        ):
+            cited = _extract_citations(doc, marker)
+            missing = sorted(expected - cited)
+            extra = sorted(cited - expected)
+            self.assertEqual(
+                missing, [], f"Uncited reference(s) in {name}: {missing}"
+            )
+            self.assertEqual(
+                extra, [], f"Out-of-range citation(s) in {name}: {extra}"
+            )
+
+        self.assertIn("Miika Ahdesmäki", ms_text)
+        self.assertIn("PRJNA742684", ms_text)
+        self.assertIn("PRJNA489865", ms_text)
+        self.assertNotIn("PRJNA744870", ms_text)
+        self.assertNotIn("PRJNA506071", ms_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1442,6 +1442,117 @@ def check_pre_tag_surfaces(
         errors,
     )
 
+    # G4. Scholarly citation, BioProject accession, and third-party provenance integrity
+    check_scholarly_citation_integrity(repo_root, errors)
+
+
+def check_scholarly_citation_integrity(
+    repo_root: Path, errors: list[str]
+) -> None:
+    """Prevent regression of verified scholarly author names, BioProjects, DOIs, and provenance."""
+    checked_files = (
+        "CITATION.cff",
+        "README.md",
+        "ROADMAP.md",
+        "DIVERGENCES.md",
+        "UPSTREAM.toml",
+        "LICENSE-3RD-PARTY",
+        "docs/migration.md",
+        "docs/validation/gcp-study-protocol.md",
+        "docs/validation/omnibus-empirical-validation.md",
+        "paper/README.md",
+        "paper/templates/manuscript.tmpl.md",
+        "paper/templates/supplement.tmpl.md",
+        "paper/manuscript.md",
+        "paper/supplement.md",
+        "crates/vardictrust-core/src/stats/hypergeom.rs",
+    )
+    forbidden_patterns = (
+        (
+            r"Markovets,\s*Alena|Alena\s+Markovets",
+            "wrong Lai et al. 2016 author name (expected Aleksandra Markovets)",
+        ),
+        (
+            r"Zhu,\s*Baolin|Baolin\s+Zhu",
+            "wrong Fang et al. 2021 author name (expected Bin Zhu)",
+        ),
+        (
+            r"Xu,\s*Leming|Leming\s+Xu",
+            "wrong Fang et al. 2021 author name (expected Liz Kerrigan)",
+        ),
+        (
+            r"Chapman,\s*Lindsay|Lindsay\s+Chapman",
+            "wrong Zook et al. 2020 author name (expected Lesley Chapman)",
+        ),
+        (
+            r"Gaastra,\s*Kevin|Trigg,\s*Natalie|Fiddes,\s*Ian",
+            "wrong Cleary et al. 2015 author name (expected Kurt Gaastra / Len Trigg)",
+        ),
+        (
+            r"\b(?:PRJNA744870|PRJNA506071)\b",
+            "wrong NCBI BioProject accession (expected PRJNA742684 / PRJNA489865)",
+        ),
+        (
+            r"HP\s+Laboratories",
+            "wrong Loader (2000) institution (expected Bell Laboratories)",
+        ),
+        (
+            r"10\.64898/2026\.09\.23\.753771v1\b",
+            "HTTP 404 versioned DOI suffix (expected 10.64898/2026.09.23.753771)",
+        ),
+    )
+    for rel_path in checked_files:
+        for pat, desc in forbidden_patterns:
+            forbid_regex(repo_root, rel_path, pat, desc, errors)
+
+    cff_text = read_text(repo_root, "CITATION.cff", errors)
+    if cff_text:
+        cff_pairs = set(
+            re.findall(
+                r'-\s*family-names:\s*["\']?([^"\'\n]+?)["\']?\s*\n\s*given-names:\s*["\']?([^"\'\n]+?)["\']?\s*$',
+                cff_text,
+                re.MULTILINE,
+            )
+        )
+        cff_pairs.update(
+            (fam, giv)
+            for giv, fam in re.findall(
+                r'-\s*given-names:\s*["\']?([^"\'\n]+?)["\']?\s*\n\s*family-names:\s*["\']?([^"\'\n]+?)["\']?\s*$',
+                cff_text,
+                re.MULTILINE,
+            )
+        )
+        forbidden_cff_authors = (
+            (("Markovets", "Alena"), "wrong Lai et al. 2016 author name (expected Aleksandra Markovets)"),
+            (("Ahdesmaki", "Miika"), "missing diacritic on Lai et al. 2016 author (expected Miika Ahdesmäki)"),
+            (("Zhu", "Baolin"), "wrong Fang et al. 2021 author name (expected Bin Zhu)"),
+            (("Xu", "Leming"), "wrong Fang et al. 2021 author name (expected Liz Kerrigan)"),
+            (("Chapman", "Lindsay"), "wrong Zook et al. 2020 author name (expected Lesley Chapman)"),
+            (("Gaastra", "Kevin"), "wrong Cleary et al. 2015 author name (expected Kurt Gaastra)"),
+            (("Trigg", "Natalie P."), "wrong Cleary et al. 2015 author name (expected Len Trigg)"),
+            (("Trigg", "Natalie"), "wrong Cleary et al. 2015 author name (expected Len Trigg)"),
+            (("Fiddes", "Ian"), "wrong Cleary et al. 2015 author name (expected Kurt Gaastra / Len Trigg)"),
+        )
+        for pair, desc in forbidden_cff_authors:
+            if pair in cff_pairs:
+                errors.append(
+                    f"CITATION.cff: found forbidden author record [{desc}]: {pair[1]} {pair[0]}"
+                )
+        required_cff_authors = (
+            ("Markovets", "Aleksandra"),
+            ("Ahdesmäki", "Miika"),
+            ("Zhu", "Bin"),
+            ("Kerrigan", "Liz"),
+            ("Chapman", "Lesley"),
+            ("Gaastra", "Kurt"),
+            ("Trigg", "Len"),
+        )
+        for fam, giv in required_cff_authors:
+            if (fam, giv) not in cff_pairs:
+                errors.append(
+                    f"CITATION.cff: missing verified author record: {giv} {fam}"
+                )
+
 
 def check_evidence_and_fingerprints(
     repo_root: Path, require_head_fp: bool, errors: list[str]

@@ -31,7 +31,7 @@ license = "Apache-2.0"
 [mathematical_references.loader_2000]
 module = "crates/vardictrust-core/src/stats/hypergeom.rs"
 citations = [
-    "Catherine Loader (2000), Fast and Accurate Computation of Binomial Probabilities, HP Laboratories",
+    "Catherine Loader (2000), Fast and Accurate Computation of Binomial Probabilities, Bell Laboratories",
     "Euler-Maclaurin Bernoulli Stirling remainder series",
     "Abramowitz & Stegun (1964) §26.1.21 hypergeometric tail recurrence",
     "Richard Brent (1973) zeroin root-finding",
