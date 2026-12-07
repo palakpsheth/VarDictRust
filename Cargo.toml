@@ -23,8 +23,8 @@ rayon = "1"
 indexmap = "2"
 rustc-hash = "2.1"
 tikv-jemallocator = "0.7"
-noodles = { version = "0.119", default-features = false, features = ["bam","cram","sam","fasta","bgzf","csi","tabix","core"] }
-noodles-bgzf = { version = "0.52.0", features = ["libdeflate"] }
+noodles = { version = "0.120", default-features = false, features = ["bam","cram","sam","fasta","bgzf","csi","tabix","core"] }
+noodles-bgzf = { version = "0.53.0", features = ["libdeflate"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 fishers_exact = "1"
 log = "0.4"
