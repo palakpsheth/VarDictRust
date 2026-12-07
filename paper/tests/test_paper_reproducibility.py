@@ -584,7 +584,7 @@ class TestPaperReproducibility(unittest.TestCase):
 
         repo_macros = bm._load_repo_release_and_engine_macros(ROOT)
         self.assertEqual(repo_macros["certified_release_version"], "1.2.0")
-        self.assertEqual(repo_macros["certified_compat_switches"], "42")
+        self.assertEqual(repo_macros["certified_compat_switches"], "50")
         self.assertNotIn(
             'out["v120_certified_compat_switches"] = "42"',
             BUILD_SCRIPT.read_text(encoding="utf-8"),
