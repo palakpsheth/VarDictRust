@@ -3,7 +3,7 @@
 //!
 //! Ports `AmpliconPostProcessModule.java` from VarDictJava v1.8.3.
 //!
-//! An amplicon BED file has 8 columns: chr, start, end, gene, ampStart, ampEnd, score, strand.
+//! An amplicon BED file has 8 columns (UCSC BED8): chr, start, end, gene, score, strand, insertStart (thickStart), insertEnd (thickEnd).
 //! Multiple amplicons can overlap at the same position. For each position, variants from all
 //! overlapping amplicons are collected. Amplicon bias is detected when different amplicons
 //! show different variants at the same position.

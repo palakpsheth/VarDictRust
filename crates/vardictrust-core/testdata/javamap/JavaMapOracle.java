@@ -1,3 +1,4 @@
+package testdata.javamap;
 import java.util.*;
 public class JavaMapOracle {
   public static void main(String[] a) {

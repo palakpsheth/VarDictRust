@@ -289,8 +289,8 @@ Halos:  <--[ Tile k ]-->
             <--[ Tile k+1 ]-->
 ```
 
-- **Nominal Tile Size $T$:** Defaults to $T = 100,000$ bp (or $T = 50,000$ bp in benchmark scaling configurations).
-- **Halo Margin $H$:** Set to $H = 500$ bp (or $H = 2,000$ bp in wide-read long-insert regimes).
+- **Nominal Tile Size $T$:** Defaults to $T = 100,000$ bp (`DEFAULT_TILE_SIZE`, or $T = 50,000$ bp in benchmark scaling configurations), applied above `DEFAULT_UNTILED_SPAN_MAX = 1_000_000` (`1 Mbp`) under `--compat=vardictjava|v1.1` and above `COMPAT_UNTILED_SPAN_MAX = 100_000` (`100 kbp`) under `--compat=v1.2|off` / `--preset` (`Switch 50` `tile_span_100k`).
+- **Halo Margin $H$:** Set to $H = 500$ bp (`SHORT_READ_TILE_HALO_BP`) by default on short reads, $H = 25,000$ bp (`LONG_READ_TILE_HALO_BP`) base on `--preset hifi|ont`, and under `Switch 50` (`tile_span_100k`) scaled dynamically to $H = \max(\text{base\_halo}, \; \min(\text{sv\_min\_len}, 32{,}768) + 500)$ (`Config::tile_halo_bp`) so `< -L` explicit-sequence SVs straddling `100 kbp` tile seams stay intact.
 
 For tile index $k \ge 0$:
 
@@ -392,8 +392,8 @@ Because 0-based half-open end equals 1-based inclusive end, `bam::build_noodles_
 
 | Parameter Mode | BED Type | Input Columns | Internal Coordinate Adjustment |
 | :--- | :--- | :--- | :--- |
-| **Default (`-z 0`)** | 0-based half-open | `chrom`, `start`, `end` | Internal start incremented: `start_adj = start + 1` |
-| **1-based (`-z 1`)** | 1-based inclusive | `chrom`, `start`, `end` | Kept verbatim: `start_adj = start` |
+| **Default (`-z 0`)** | 1-based inclusive | `chrom`, `start`, `end` | Kept verbatim: `start_adj = start` (`zero_based = false`) |
+| **0-based (`-z` / `-z 1`)** | 0-based half-open | `chrom`, `start`, `end` | Internal start incremented when `start < end`: `start_adj = start + 1` (also shifts amplicon `insert_start`) |
 
 ### 10.3 Fisher's Exact Test (`fishers_exact`, uniroot solver, banker's rounding)
 
@@ -428,12 +428,12 @@ All VCF-stage post-filter cutoffs below (plus `--pass-only`, `--paired-strict`, 
 | **`-f`** (`--vcf-af`) | `freq` | `0.01` (1%) | `variations/mod.rs`<br>`output/vcf.rs` | **Engine (`is_good_var`):** Fail if $\text{AF} < 0.01$<br>**VCF Filter (`f0.01`):** Filter if $\text{AF} < 0.01$ (`0.02` when bare `-f 0` in single-sample; `0.0` when `--vcf-af 0`) |
 | **`-r`** (`--vcf-min-vd`) | `min_reads` | `2` (single)<br>`3` (paired VCF) | `variations/mod.rs`<br>`output/vcf.rs` | **Engine:** Fail if $hicnt < 2$<br>**VCF Filter (`v2` / `v3`):** Filter if $hicnt < \text{min-vd} \;\land\; (hicnt \cdot hiaf < 0.5)$ |
 | **`-q`** (`--vcf-qmean`) | `base_qual` | `22.5` | `variations/mod.rs`<br>`output/vcf.rs` | **Engine:** Fail if $qmean < 22.5$<br>**VCF Filter (`q22.5`):** Filter if $qmean < 22.5$ |
-| **`-Q`** (`--vcf-mapq`) | `map_qual` | `None` (BAM)<br>`10` / `0` (VCF) | `bam.rs`<br>`output/vcf.rs` | **BAM Reader:** Drop read if $\text{MAPQ} < \text{map-qual}$ (when set)<br>**VCF Filter (`Q10` single / `Q0` paired):** Filter if $mqmean < \text{vcf-mapq} \;\land\; \text{AF} < 0.8$ |
+| **`-Q`** (`--vcf-mapq`) | `map_qual` | `None` (BAM)<br>`10` / `0` (VCF) | `bam.rs`<br>`output/vcf.rs` | **BAM Reader:** Drop read if $\text{MAPQ} < \text{map-qual}$ (when set)<br>**VCF Filter:** Single-sample (`Q10`): $mqmean < \text{vcf-mapq} \;\land\; \text{AF} < 0.8$; Paired (`Q0`): $mqmean < \text{vcf-mapq}$ (no $\text{AF} < 0.8$ exemption), plus SNV branch $mqmean < 10.0 \;\land\; \text{TYPE} == \text{SNV}$ |
 | **`-P`** (`--vcf-pmean`) | `read_pos` | `5.0` (Eng)<br>`8.0` (VCF) | `variations/mod.rs`<br>`output/vcf.rs` | **Engine:** Fail if $pmean < 5.0$<br>**VCF Filter (`p8`):** Filter if $pmean < 8.0$ |
-| **`-m`** (`--vcf-max-nm`) | `max_mismatches` | `8` (Eng)<br>`5.25` (VCF) | `cigar/parse.rs`<br>`output/vcf.rs` | **BAM Parse:** Drop read if $\text{NM} - (I + D) > 8$<br>**VCF Filter (`NM5.25`):** Filter if $nm > 5.25$ |
+| **`-m`** (`--vcf-max-nm`) | `max_mismatches` | `8` (Eng)<br>`5.25` (VCF) | `cigar/parse.rs`<br>`output/vcf.rs` | **BAM Parse:** Drop read if $\text{NM} - (I + D) > 8$<br>**VCF Filter (`NM5.25`):** Single-sample: $nm > 5.25$; Paired: $nm \ge 5.25$ (unset by default under `--preset hifi\|ont`) |
 | **`-V`** | `lofreq` | `0.05` (5%) | `postprocess/somatic.rs` | **Germline:** Standard $\text{AF} > 1.0 - 0.05 \implies \text{Germline}$<br>**Somatic:** Normal $\text{AF} < 0.05 \lor \text{Cov} \le 1 \implies \text{StrongSomatic}$ |
-| **`-F`** | `flag_filter` | `0x504` (1284) | `bam.rs`<br>`cigar/parse.rs` | **BAM Parse:** Drop read if $(\text{FLAG} \ \& \ \text{0x504}) \neq 0$<br>*(0x4 unmapped, 0x100 secondary, 0x400 duplicate, 0x800 supplementary)* |
-| **`-L`** | `sv_min_len` | `1000` bp | `tovars.rs`<br>`postprocess/somatic.rs` | $\text{Length}_{\text{INS}} > 1000 \implies \text{Format as } \text{\<INS\>}$<br>$\text{Length}_{\text{DEL}} \ge 1000 \implies \text{Format as } \text{\<DEL\>}$ |
+| **`-F`** | `flag_filter` | `0x504` (1284) | `bam.rs`<br>`cigar/parse.rs` | **BAM Parse:** Drop read if $(\text{FLAG} \ \& \ \text{0x504}) \neq 0$ (`0x4` unmapped, `0x100` secondary, `0x400` duplicate; excludes `0x800` supplementary, filtered separately in `CigarParser` after updating `maxReadLength`) |
+| **`-L`** | `sv_min_len` | `1000` bp | `tovars.rs`<br>`sv.rs` | `ins_len >= 1000` (`varallele.len() > 1000` incl. 1-bp anchor in `tovars.rs` $\to$ `<DUP>`; long-read `SA:Z` insertions $\ge \min(L, 32{,}768)$ or unmaterialized $\to$ `<INS>`)<br>`del_len >= 1000` $\implies$ `<DEL>` |
 | **`-w`** | `sv_read_len` | `300` bp | `cigar/parse.rs` | Discordant SV candidate insert size cutoff: |
 | **`-W`** | `sv_flanking` | `100` bp | `cigar/parse.rs` | $\lvert\text{TLEN}\rvert > w + (A \cdot W)$ |
 | **`-A`** | `sv_min_af` | `4` | `cigar/parse.rs` | $= 300 + (4 \cdot 100) = 700\text{ bp}$ |
@@ -445,7 +445,7 @@ All VCF-stage post-filter cutoffs below (plus `--pass-only`, `--paired-strict`, 
 
 ## 11. Preserved Upstream Filter Gates
 
-A comprehensive audit of the upstream Perl postprocessing script (`var2vcf_valid.pl`) reveals two legacy filter conditions that are mathematically unreachable under valid genomic inputs:
+A comprehensive audit of the upstream Perl postprocessing scripts (`var2vcf_valid.pl` and `var2vcf_paired.pl`) reveals two legacy filter conditions that are mathematically unreachable under valid genomic inputs:
 
 ### The `Cluster0bp` Filter Gate
 In upstream `var2vcf_valid.pl` line 147:
@@ -477,22 +477,21 @@ The `Cluster0bp` filter description is defined in the standard VCF header emitte
 ```
 Preserving the header declaration guarantees 100% byte-identical VCF header parity on valid inputs in default `--compat=vardictjava` mode (whereas opt-in `--compat=off` additionally stamps `##VarDictRustCompat=off` in the VCF header).
 
-### The `Q0` Filter Gate
-In upstream `var2vcf_valid.pl` line 155:
+### The `Q0` Filter Gate (`var2vcf_paired.pl`)
+In upstream paired somatic `var2vcf_paired.pl` (single-sample `var2vcf_valid.pl` defaults instead to `$MQMEAN = 10` and emits `Q10` when $mapq < 10 \land \text{AF} < 0.8$):
 ```perl
-if ($mapq < $MQMEAN) {
-    push @filters, "Q$MQMEAN";
-}
+push(@filters, "Q$MQMEAN") if ($mapq < $MQMEAN);
+push(@filters, "Q$MQMEAN") if ($mapq < 10 && $type eq "SNV");
 ```
 
 **Mathematical Derivation:**
-By default, `var2vcf_valid.pl` initializes `$MQMEAN = 0`. If a user does not pass `-Q <mean>`, the filter check executes:
+By default, `var2vcf_paired.pl` initializes `$MQMEAN = 0` (`PAIRED_MQMEAN = 0.0` in `output/vcf.rs:3391`). If a user does not pass `-Q <mean>` (`--vcf-mapq`), the first check executes:
 
 $$
 mapq < 0
 $$
 
-However, mapping quality scores in SAM/BAM format are unsigned 8-bit integers ($0 \le \text{MAPQ} \le 255$). Thus, $mapq < 0$ is mathematically impossible. Furthermore, when $mapq < 10.0$ and `-Q` is default, upstream Perl emits `Q0` instead of `Q10` because of an upstream variable assignment quirk.
+However, mapping quality scores in SAM/BAM format are unsigned 8-bit integers ($0 \le \text{MAPQ} \le 255$). Thus, $mapq < 0$ is mathematically impossible (dead gate). Meanwhile, when $mapq < 10.0$ on a paired `SNV` with default `-Q`, the second branch still pushes `"Q$MQMEAN"`, emitting `Q0` instead of `Q10` (`output/vcf.rs:4281-4297`; under explicit `--vcf-mapq`, duplicate `Q<N>` tokens when both branches fire are preserved in `--compat=vardictjava` and deduplicated under `--compat=v1.1|v1.2|off`).
 
 **Why Preserved in VarDictRust:**
 VarDictRust faithfully emulates this exact upstream filter token mapping, ensuring that if a downstream pipeline checks for `FILTER == "Q0"`, VarDictRust emits the identical token without breaking parity.
@@ -521,7 +520,7 @@ VarDictJava holds entire regional chromosome structures in JVM heap collections,
 2. **Boxed Reference & K-mer Seed Tables (`ReferenceResource.java:107-125`)**: For every base $i \in [0, L)$ in a BED interval of length $L$, `VarDictJava` inserts a boxed `(Integer, Character)` pair into `HashMap<Integer, Character> referenceSequences` ($\approx 72\text{ B/bp}$) and allocates two `String` k-mer seed substrings (`SEED_1 = 17 bp`, `SEED_2 = 12 bp`) into `Map<String, List<Integer>> ref.seed` ($\approx 150\text{–}220\text{ B/bp}$).
 3. **Per-Position Pileup Maps (`InitialData.java:14-27`)**: Five `HashMap<Integer, ...>` maps (`nonInsertionVariants`, `insertionVariants`, `refCoverage`, `softClips5End`, `softClips3End`) remain live across the entire BED interval ($\approx 200\text{–}300\text{ B/bp}$ at $50\times$ depth, totaling $\approx 450\text{–}600\text{ B/bp}$ of live JVM heap per active interval).
 
-By contrast, VarDictRust subdivides multi-megabase intervals ($> 1\text{ Mbp}$, `DEFAULT_UNTILED_SPAN_MAX = 1_000_000`) into **bounded $100\text{ kbp}$ tiles (`DEFAULT_TILE_SIZE = 100_000`) with $500\text{ bp}$ halo intervals (`halo = 500`)** while executing intervals $\le 1\text{ Mbp}$ as single untiled windows (`crates/vardictrust-core/src/lib.rs:51-75`), backed by flat `&[u8]` reference byte slices ($1\text{ B/bp}$), lazy `OnceCell` `SeedMap` indexing (`reference.rs:116-242`), bounded `SplitVarDeduper` (`200 kbp` cross-tile `.var` boundary retention window) and `SpillableVcfAccumulator` (`8 MiB` disk-backed whole-stream VCF spill bound), and immediate RAII drop after each tile. As demonstrated in [`scale.json`](../../benchmarks/evidence/scale.json):
+By contrast, VarDictRust subdivides multi-megabase intervals ($> 1\text{ Mbp}$, `DEFAULT_UNTILED_SPAN_MAX = 1_000_000` under `--compat=vardictjava|v1.1`) — or intervals $> 100\text{ kbp}$ (`COMPAT_UNTILED_SPAN_MAX = 100_000`) under `--compat=v1.2|off` / `--preset` (`Switch 50` `tile_span_100k`) — into **bounded $100\text{ kbp}$ tiles (`DEFAULT_TILE_SIZE = 100_000`) with $500\text{ bp}$ short-read base halos (`SHORT_READ_TILE_HALO_BP = 500`), $25\text{ kbp}$ long-read base halos (`LONG_READ_TILE_HALO_BP = 25_000` on `--preset hifi|ont`), and dynamic SV halo scaling $\max(\text{base\_halo}, \min(\text{sv\_min\_len}, 32{,}768) + 500)$ under `Switch 50`** (`crates/vardictrust-core/src/lib.rs:86-99`, `config.rs:825-828, 1610-1632`), backed by flat `&[u8]` reference byte slices ($1\text{ B/bp}$), lazy `OnceCell` `SeedMap` indexing (`reference.rs:116-242`), bounded `SplitVarDeduper` (`200 kbp` cross-tile `.var` boundary retention window) and `SpillableVcfAccumulator` (`8 MiB` disk-backed whole-stream VCF spill bound), and immediate RAII drop after each tile. As demonstrated in [`scale.json`](../../benchmarks/evidence/scale.json):
 - Slicing 10 Mbp of chromosome 1 uses **1.10 GiB** (1,155,908 KB) peak RSS.
 - Slicing all 249 Mbp of human chromosome 1 uses **1.39 GiB** (1,462,384 KB) peak RSS.
 - The memory scaling ratio across a 25-fold increase in genomic span is only **$1.27\times$ (`1.265\times`)**, proving bounded $O(1)$ memory consumption regardless of whether input intervals are un-chunked chromosomes or pre-tiled BED windows.
@@ -1095,5 +1094,16 @@ bash harness/gcp_paper_runner.sh --plan-check
   pages     = {763--768},
   year      = {2020},
   doi       = {10.1038/s41586-020-2819-2}
+}
+
+@article{vlasschaert2023chip,
+  author    = {Vlasschaert, Caitlyn and Mack, Taralynn and Heimlich, J. Brett and Niroula, Abhishek and Uddin, Md Mesbah and Weinstock, Joshua and others},
+  title     = {{A practical approach to curate clonal hematopoiesis of indeterminate potential in human genetic data sets}},
+  journal   = {Blood},
+  volume    = {141},
+  number    = {18},
+  pages     = {2214--2223},
+  year      = {2023},
+  doi       = {10.1182/blood.2022018825}
 }
 ```

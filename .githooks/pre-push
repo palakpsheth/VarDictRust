@@ -172,7 +172,7 @@ if [ -n "$PUSH_ROOT" ] && [ -f "$PUSH_ROOT/.gitleaks.toml" ]; then
     fi
     if [ -z "$GITLEAKS_BIN" ]; then
         echo "ERROR: gitleaks not found on PATH or in standard conda/user environments (fail-closed secret gate)." >&2
-        echo "Install gitleaks (e.g. conda env 'g4-tools' or ~/.local/bin/gitleaks) before pushing." >&2
+        echo "Install gitleaks (e.g. ~/.local/bin/gitleaks, a GitHub release binary, or 'brew install gitleaks') before pushing." >&2
         exit 1
     fi
     (cd "$PUSH_ROOT" && "$GITLEAKS_BIN" detect --source . -v)

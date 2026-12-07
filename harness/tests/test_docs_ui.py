@@ -1399,7 +1399,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         ]
         self.assertEqual(len(flag_rows), 96, f"Expected 96 CLI flag rows across 7 groups in README.md, got {len(flag_rows)}")
         self.assertIn(r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|learn[:MAX_FDR]\|annotate\|off]", cli_sec)
-        self.assertIn(r"--hotspot[=FILE\|builtin[:MIN_AF:MIN_VD]]", cli_sec)
+        self.assertIn(r"--hotspot[=FILE\|builtin[:MIN_AF:MIN_VD]\|off]", cli_sec)
         self.assertIn(r"--noise-model[=MAX_ERRP\|annotate\|off]", cli_sec)
         self.assertIn("`--methylation`", cli_sec)
         self.assertIn("`--preset`", cli_sec)

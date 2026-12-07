@@ -6,7 +6,7 @@ Reference companion for [`.agents/skills/vardictrust-profiling/SKILL.md`](../SKI
 
 ## 1. Global Allocator & `MALLOC_CONF` Configuration (`crates/vardictrust/src/main.rs`)
 
-VarDictRust selects its global allocator at compile time using priority-based feature gates (`crates/vardictrust/src/main.rs:7-30`):
+VarDictRust selects its global allocator at compile time using priority-based feature gates (`crates/vardictrust/src/main.rs:47-124`):
 
 ```rust
 // Priority-based allocator selection: dhat wins when profile-dhat is enabled;
@@ -18,23 +18,24 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-// Thin-pointer _rjem_malloc_conf:
-// &[u8; N] coerces to a thin pointer (8 bytes on 64-bit), matching jemalloc's
-// expected C `const char *` ABI, unlike a fat slice `&[u8]` (16 bytes).
-#[cfg(all(feature = "jemalloc", not(feature = "profile-heap")))]
-#[export_name = "_rjem_malloc_conf"]
-pub static MALLOC_CONF: &[u8; 69] =
+// Thin-pointer _rjem_malloc_conf (target-split: background_thread:true on Linux,
+// background_thread:false on non-Linux targets such as macOS Darwin):
+const MALLOC_CONF_LINUX_DEFAULT: &[u8; 69] =
     b"background_thread:true,dirty_decay_ms:250,muzzy_decay_ms:0,narenas:8\0";
-#[cfg(feature = "profile-heap")]
-#[export_name = "_rjem_malloc_conf"]
-pub static MALLOC_CONF: &[u8; 105] = b"prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0\0";
+const MALLOC_CONF_NON_LINUX_DEFAULT: &[u8; 70] =
+    b"background_thread:false,dirty_decay_ms:250,muzzy_decay_ms:0,narenas:8\0";
+const MALLOC_CONF_LINUX_PROF: &[u8; 105] =
+    b"prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0\0";
+const MALLOC_CONF_NON_LINUX_PROF: &[u8; 106] =
+    b"prof:true,prof_active:true,lg_prof_sample:19,background_thread:false,dirty_decay_ms:5000,muzzy_decay_ms:0\0";
+// Each cfg arm exports `#[export_name = "_rjem_malloc_conf"] pub static MALLOC_CONF: &[u8; N]`.
 ```
 
-When both `profile-heap` and `profile-dhat` are compiled in simultaneously, `dhat::Alloc` owns `#[global_allocator]`, and `profile::Session::start()` emits a stderr warning and disables heap profiling (`crates/vardictrust/src/profile.rs:125-129`):
+When both `profile-heap` and `profile-dhat` are compiled in simultaneously, `dhat::Alloc` owns `#[global_allocator]`, and `profile::Session::start()` emits a stderr warning and disables heap profiling (`crates/vardictrust/src/profile.rs:402-406`):
 ```rust
 #[cfg(all(feature = "profile-heap", feature = "profile-dhat"))]
 if heap_dir.is_some() {
-    eprintln!("vardictrust: warning: VARDICT_PROFILE_HEAP requested, but global allocator does not match; disabling heap profiling");
+    vardictrust_core::verbose_eprintln!("vardictrust: warning: VARDICT_PROFILE_HEAP requested, but global allocator does not match; disabling heap profiling");
     heap_dir = None;
 }
 ```
@@ -45,9 +46,9 @@ if heap_dir.is_some() {
 
 | Item / Method | Signature / Location | Behavior |
 | :--- | :--- | :--- |
-| `Session::start` | `pub fn start() -> Result<Self>` (`profile.rs:81-218`, called in `main.rs:43` before CLI parsing) | Reads `VARDICT_PROFILE_CPU`, `VARDICT_PROFILE_HEAP`, and `VARDICT_PROFILE_DHAT` from the process environment. Fails fast with `anyhow::bail!("{var_name} must be a non-empty directory path")` if any is set to `""`. If a variable is set when its Cargo feature is disabled, prints `vardictrust: warning: <VAR> is set, but the feature is not compiled in` to stderr and creates no files. When enabled, probes target directories for write access via `.vardict_profile_write_probe` (`probe_dir`), starts `pprof::ProfilerGuardBuilder::default().frequency(499).blocklist(&["libc", "libgcc", "pthread", "vdso"]).build()` with chained `SIGPROF` tick counting, starts `dhat::Profiler::builder().file_name(dir.join("dhat-heap.json")).trim_backtraces(Some(32)).build()`, and activates `jemalloc_pprof::PROF_CTL`. |
-| `<Session as Drop>::drop` | `fn drop(&mut self)` (`profile.rs:220-383`) | Restores the original `SIGPROF` handler and writes `cpu-meta.json`, `cpu-profile.pb`, `cpu-collapsed.txt`, and `cpu-flamegraph.svg` (CPU); dumps `heap.pb.gz` (or `heap.pb`) and `heap-flamegraph.svg` via `jemalloc_pprof::PROF_CTL` (Heap); and drops `_dhat: Option<dhat::Profiler>` to flush `dhat-heap.json` (DHAT). |
-| `harness/engine_fingerprint.sh` | `GATE_FILES` inclusion (`engine_fingerprint.sh:10,30`) | `harness/engine_fingerprint.sh` hashes the entire `crates/vardictrust/src` tree in both default (`FP`) and `--perf` (`PERF_FP`) modes. Under the Two-Tier testing architecture, routine PRs touching `profile.rs` run `bash harness/pr_check.sh` (`<25s`), while release certification PRs (`release/vX.Y.Z`) run `bash harness/recertify.sh` (including `scale_bench.sh` when `PERF_FP` changes). |
+| `Session::start` | `pub fn start() -> Result<Self>` (`profile.rs:358-520`, called in `main.rs:296` before CLI execution) | Reads `VARDICT_PROFILE_CPU`, `VARDICT_PROFILE_HEAP`, and `VARDICT_PROFILE_DHAT` from the process environment. Fails fast with `anyhow::bail!("{var_name} must be a non-empty directory path")` if any is set to `""`. If a variable is set when its Cargo feature is disabled, prints `vardictrust: warning: <VAR> is set, but the feature is not compiled in` to stderr and creates no files. When enabled, probes non-symlink target directories for write access via `.vardict_profile_probe` (`probe_dir`, `profile.rs:329-355`), starts `pprof::ProfilerGuardBuilder::default().frequency(499).blocklist(&["libc", "libgcc", "pthread", "vdso", "ld-linux"]).build()` with chained `SIGPROF` tick counting, starts `dhat::Profiler::builder()` writing to a private `.dhat-work.*` temp directory (`trim_backtraces(Some(32))`), and activates `jemalloc_pprof::PROF_CTL`. |
+| `<Session as Drop>::drop` | `fn drop(&mut self)` (`profile.rs:524-716`) | Restores the original `SIGPROF` handler and atomically writes `cpu-meta.json`, `cpu-profile.pb` (via `pprof` `prost-codec`), `cpu-collapsed.txt`, and `cpu-flamegraph.svg` (via `inferno`, CPU); atomically dumps `heap.pb.gz` (or `heap.pb`) and `heap-flamegraph.svg` via `jemalloc_pprof::PROF_CTL` (Heap); and drops `_dhat: Option<dhat::Profiler>` then atomically renames the temporary file to `dhat-heap.json` (DHAT). |
+| `harness/engine_fingerprint.sh` | `GATE_FILES` inclusion (`engine_fingerprint.sh:11,32`) | `harness/engine_fingerprint.sh` hashes the entire `crates/vardictrust/src` tree in both default (`FP`) and `--perf` (`PERF_FP`) modes. Under the Two-Tier testing architecture, routine PRs touching `profile.rs` run `bash harness/pr_check.sh` (`<25s`), while release certification PRs (`release/vX.Y.Z`) run `bash harness/recertify.sh` (including `scale_bench.sh` when `PERF_FP` changes). |
 
 ---
 
