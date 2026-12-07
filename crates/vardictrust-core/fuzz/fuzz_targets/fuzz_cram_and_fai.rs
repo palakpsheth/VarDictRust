@@ -1,16 +1,22 @@
 #![no_main]
 
 use std::fs::{self, File};
-use std::io::Write as _;
+use std::io::{BufRead, BufReader, Cursor, Write as _};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use flate2::read::GzDecoder;
 use libfuzzer_sys::fuzz_target;
-use vardictrust_core::bam::{clear_bam_caches, query_region_iter, RecordPreprocessor, SamRecord};
-use vardictrust_core::config::{
-    CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
-    COMPAT_VARDICTJAVA_1_8_3,
+use vardictrust_core::bam::{
+    clear_bam_caches, query_region_iter, BamPreFilter, RecordPreprocessor, SamRecord,
 };
+use vardictrust_core::config::{
+    CompatProfile, Config, OrientationBiasConfig, OrientationBiasMode, WorkflowPreset, COMPAT_OFF,
+    COMPAT_SWITCH_COUNT, COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
+};
+use vardictrust_core::hotspot::{HotspotCatalog, HotspotConfig};
+use vardictrust_core::hotspot_builtin::BuiltinAssembly;
+use vardictrust_core::noise::NoiseModelConfig;
 use vardictrust_core::reference::fetch_subsequence;
 use vardictrust_core::run_with_writer;
 use vardictrust_core::types::{Pos0, Pos1};
@@ -23,6 +29,7 @@ const MAX_REGION_SPAN_BP: u32 = 4096;
 const MAX_DRAINED_RECORDS: usize = 64;
 
 struct FuzzTemplates {
+    real_ref: Vec<u8>,
     plain_fa: Vec<u8>,
     plain_fai: Vec<u8>,
     bgzf_fa: Vec<u8>,
@@ -73,11 +80,31 @@ fn init_templates() -> Option<FuzzTemplates> {
     let temp_dir = create_fuzz_tempdir()?;
     let dir = temp_dir.path();
 
-    // Build a deterministic 512-bp reference sequence (8 lines x 64 bp) on `chr1`.
+    // Load a verbatim 512-bp GRCh38 reference slice (`tp53_r248q`, 8 lines x 64 bp)
+    // from `fixtures/v120/v120_real_loci.tsv.gz`.
     let ref_len = 512usize;
+    let gz_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/v120/v120_real_loci.tsv.gz");
+    let gz_file = File::open(gz_path).ok()?;
     let mut ref_seq = Vec::with_capacity(ref_len);
-    for i in 0..ref_len {
-        ref_seq.push(b"ACGT"[(i * 7 + 3) % 4]);
+    for line in BufReader::new(GzDecoder::new(gz_file))
+        .lines()
+        .map_while(Result::ok)
+    {
+        if let Some(rest) = line.strip_prefix("REF\ttp53_r248q\t") {
+            if let Some(seq_col) = rest.split('\t').nth(3) {
+                ref_seq.extend(
+                    seq_col
+                        .bytes()
+                        .take(ref_len)
+                        .map(|b| b.to_ascii_uppercase()),
+                );
+            }
+            break;
+        }
+    }
+    if ref_seq.len() < ref_len {
+        return None;
     }
     let mut plain_fa = Vec::with_capacity(600);
     plain_fa.extend_from_slice(b">chr1\n");
@@ -248,6 +275,7 @@ fn init_templates() -> Option<FuzzTemplates> {
     let valid_crai = fs::read(&init_crai).ok()?;
 
     Some(FuzzTemplates {
+        real_ref: ref_seq,
         plain_fa,
         plain_fai,
         bgzf_fa,
@@ -353,12 +381,233 @@ fn decode_compat_from_slice(selector: u8, bytes: &[u8]) -> CompatProfile {
         *slot = bytes.get(i % bytes.len().max(1)).copied().unwrap_or(0);
     }
     let mask64 = u64::from_le_bytes(raw);
-    match (selector >> 4) % 5 {
+    match (selector >> 4) % 8 {
         0 => COMPAT_VARDICTJAVA_1_8_3,
         1 => COMPAT_OFF,
-        2 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        2 => COMPAT_V1_1,
+        3 => COMPAT_V1_2,
+        4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+            .unwrap_or(COMPAT_OFF),
+        5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
         _ => CompatProfile::from_mask(mask64),
+    }
+}
+
+/// Stateless `FLAG` / `MAPQ` / non-empty `SEQ` oracle matching `BamPreFilter::from_config`.
+fn expected_stateless_bam_prefilter(record: &noodles::bam::Record, config: &Config) -> bool {
+    let flags = record.flags().bits();
+    let mut mask = (config.flag_filter & 0xFFFF) as u16;
+    let skip_secondary = if config.samfilter_raw != "0x504" {
+        config.samfilter_raw != "0"
+    } else {
+        config.flag_filter != 0
+    };
+    if skip_secondary {
+        mask |= 0x0100;
+    }
+    if mask != 0 && (flags & mask) != 0 {
+        return false;
+    }
+    if let Some(min_mapq) = config.map_qual {
+        let eff_mapq = if (flags & 0x0004) != 0 {
+            255u32
+        } else {
+            record
+                .mapping_quality()
+                .map_or(255u32, |m| u32::from(m.get()))
+        };
+        if eff_mapq < min_mapq {
+            return false;
+        }
+    }
+    !record.sequence().is_empty()
+}
+
+fn check_raw_bam_record_prefilter(
+    raw_rec: &noodles::bam::Record,
+    header: &noodles::sam::Header,
+    pf_cfg: &Config,
+) {
+    assert!(
+        BamPreFilter::none().matches(raw_rec),
+        "BamPreFilter::none() rejected a raw BAM record"
+    );
+    let actual = BamPreFilter::from_config(pf_cfg).matches(raw_rec);
+    let expected = expected_stateless_bam_prefilter(raw_rec, pf_cfg);
+    assert_eq!(
+        actual,
+        expected,
+        "BamPreFilter mismatch: flags={:#x}, mapq={:?}, seq_len={}, flag_filter={:#x}, samfilter_raw={}, min_mapq={:?}",
+        raw_rec.flags().bits(),
+        raw_rec.mapping_quality().map(u8::from),
+        raw_rec.sequence().len(),
+        pf_cfg.flag_filter,
+        pf_cfg.samfilter_raw,
+        pf_cfg.map_qual
+    );
+    if !actual {
+        let mut sam_rec = SamRecord::new();
+        if sam_rec.fill_from_alignment_record(raw_rec, header).is_ok() {
+            let mut pre = RecordPreprocessor::new();
+            assert!(
+                !pre.preprocess_record(&sam_rec, pf_cfg),
+                "BamPreFilter dropped a record that RecordPreprocessor accepted: flags={:#x}, mapq={:?}, seq_len={}",
+                raw_rec.flags().bits(),
+                raw_rec.mapping_quality().map(u8::from),
+                raw_rec.sequence().len()
+            );
+        }
+    }
+}
+
+fn exercise_bam_prefilter(
+    bam_path: Option<&Path>,
+    real_ref: &[u8],
+    payload: &[u8],
+    ctrl: u8,
+    compat: CompatProfile,
+) {
+    use noodles::sam::alignment::io::Write as _;
+    use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+    use noodles::sam::alignment::record::{Flags, MappingQuality};
+    use noodles::sam::alignment::record_buf::{Cigar, RecordBuf};
+    use noodles::sam::header::record::value::{
+        map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+    };
+    use noodles::sam::Header;
+
+    let b0 = payload.first().copied().unwrap_or(ctrl);
+    let b1 = payload.get(1).copied().unwrap_or(0);
+    let b2 = payload.get(2).copied().unwrap_or(0);
+
+    let mut pf_cfg = Config {
+        compat,
+        ..Default::default()
+    };
+    pf_cfg.flag_filter = match b0 % 6 {
+        0 => 0,
+        1 => 0x504,
+        2 => 0x100,
+        3 => 0x800,
+        4 => 0xF04,
+        // Include upper bits above 0xFFFF to test 16-bit BAM FLAG masking.
+        _ => u32::from_le_bytes([b1, b2, ctrl, b0]),
+    };
+    pf_cfg.samfilter_raw = match (b0 >> 3) % 4 {
+        0 => "0x504".to_string(),
+        1 => "0".to_string(),
+        2 => "0x100".to_string(),
+        _ => "0x704".to_string(),
+    };
+    pf_cfg.map_qual = match (b0 >> 5) % 5 {
+        0 => None,
+        1 => Some(0),
+        2 => Some(u32::from(b1)),
+        3 => Some(255),
+        _ => Some(256),
+    };
+
+    // 1. Validate raw `noodles::bam::Record`s encoded in memory with edge FLAG/MAPQ/SEQ combos
+    //    (using verbatim real reference bases from `tpl.real_ref` for non-empty sequences).
+    if let Some(nz_len) = std::num::NonZeroUsize::new(real_ref.len()) {
+        if let Ok(rs) = HeaderMap::<RefSeqMap>::builder().set_length(nz_len).build() {
+            let header = Header::builder().add_reference_sequence("chr1", rs).build();
+            let mut raw_buf = Vec::with_capacity(512);
+            let write_ok = (|| -> Option<()> {
+                let mut w = noodles::bam::io::Writer::from(Cursor::new(&mut raw_buf));
+                w.write_alignment_header(&header).ok()?;
+                let seed_chunks = if payload.len() >= 4 {
+                    payload
+                } else {
+                    &[ctrl, b0, b1, b2]
+                };
+                for (idx, chunk) in seed_chunks.chunks(4).take(4).enumerate() {
+                    let f_lo = chunk[0];
+                    let f_hi = chunk.get(1).copied().unwrap_or(0);
+                    let raw_flags = match idx {
+                        // Unmapped (`0x4`) with arbitrary raw MAPQ (e.g. `0`) -> effective `255`.
+                        0 if (f_lo & 1) != 0 => u16::from_le_bytes([f_lo | 0x04, f_hi]),
+                        // Secondary (`0x100`) / duplicate (`0x400`) / supplementary (`0x800`).
+                        1 => u16::from_le_bytes([f_lo, f_hi | 0x01]),
+                        _ => u16::from_le_bytes([f_lo, f_hi]),
+                    };
+                    let flags = Flags::from_bits_retain(raw_flags);
+                    let mq_byte = chunk.get(2).copied().unwrap_or(255);
+                    let mq = MappingQuality::new(mq_byte);
+                    let len_byte = chunk.get(3).copied().unwrap_or(0);
+                    let seq_len = if (len_byte & 3) == 0 {
+                        0usize
+                    } else {
+                        ((usize::from(len_byte) % 64) + 1).min(real_ref.len())
+                    };
+                    let seq_off = usize::from(f_lo) % real_ref.len().saturating_sub(seq_len).max(1);
+                    let seq = if seq_len == 0 {
+                        Vec::new()
+                    } else {
+                        real_ref[seq_off..seq_off + seq_len].to_vec()
+                    };
+                    let cigar: Cigar = if seq_len > 0 && !flags.is_unmapped() {
+                        [Op::new(Kind::Match, seq_len)].into_iter().collect()
+                    } else {
+                        Cigar::default()
+                    };
+                    let quals = if seq_len > 0 && (len_byte & 4) != 0 {
+                        vec![35u8; seq_len]
+                    } else {
+                        // Missing QUAL (`0xFF`) must never cause `BamPreFilter` to drop a read.
+                        Vec::new()
+                    };
+                    let mut builder = RecordBuf::builder()
+                        .set_name(format!("pf{idx}"))
+                        .set_flags(flags)
+                        .set_cigar(cigar)
+                        .set_sequence(seq.into())
+                        .set_quality_scores(quals.into());
+                    if let Some(m) = mq {
+                        builder = builder.set_mapping_quality(m);
+                    }
+                    if !flags.is_unmapped() {
+                        let start1 = noodles::core::Position::try_from(seq_off + 1).ok()?;
+                        builder = builder
+                            .set_reference_sequence_id(0)
+                            .set_alignment_start(start1);
+                    }
+                    let rec = builder.build();
+                    w.write_alignment_record(&header, &rec).ok()?;
+                }
+                Some(())
+            })()
+            .is_some();
+            if write_ok {
+                let mut reader = noodles::bam::io::Reader::from(Cursor::new(&raw_buf));
+                if let Ok(hdr) = reader.read_header() {
+                    let mut raw_rec = noodles::bam::Record::default();
+                    for _ in 0..4 {
+                        match reader.read_record(&mut raw_rec) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => check_raw_bam_record_prefilter(&raw_rec, &hdr, &pf_cfg),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Also probe raw records read directly from the fuzzed BGZF BAM file when readable.
+    if let Some(path) = bam_path {
+        if let Ok(file) = File::open(path) {
+            let mut reader = noodles::bam::io::Reader::new(file);
+            if let Ok(hdr) = reader.read_header() {
+                let mut raw_rec = noodles::bam::Record::default();
+                for _ in 0..MAX_DRAINED_RECORDS {
+                    match reader.read_record(&mut raw_rec) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => check_raw_bam_record_prefilter(&raw_rec, &hdr, &pf_cfg),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -375,6 +624,7 @@ fn exercise_alignment_and_runner(
     end_1: u32,
     ctrl: u8,
     sub_mode: u8,
+    v120_flags: u8,
     compat: CompatProfile,
 ) {
     debug_assert!(end_1.saturating_sub(start_1) <= MAX_REGION_SPAN_BP);
@@ -395,10 +645,44 @@ fn exercise_alignment_and_runner(
     };
     config.debug = (sub_mode & 0x40) != 0;
     config.vcf_all_alleles = (sub_mode & 0x80) != 0;
-    config.orientation_bias = match (sub_mode >> 2) & 3 {
+    config.methylation = (v120_flags & 0x40) != 0;
+    match v120_flags & 3 {
+        1 => {
+            // Exercise `.fai` auto-detection & validation inside `run_with_writer`.
+            config.hotspot = Some(HotspotConfig::builtin());
+        }
+        2 => {
+            // Preload static built-in catalog so `run_with_writer` executes full hotspot rescue.
+            config.hotspot = Some(HotspotConfig::builtin());
+            config.hotspot_catalog = Some(Arc::new(HotspotCatalog::Builtin(
+                if (v120_flags & 0x80) == 0 {
+                    BuiltinAssembly::Grch38
+                } else {
+                    BuiltinAssembly::Grch37
+                },
+            )));
+        }
+        _ => {}
+    }
+    config.orientation_bias = match (v120_flags >> 2) & 3 {
         0 => None,
         1 => Some(OrientationBiasConfig::default()),
-        _ => Some(OrientationBiasConfig::annotate()),
+        2 => Some(OrientationBiasConfig::annotate()),
+        _ => Some(OrientationBiasConfig {
+            mode: OrientationBiasMode::Learned {
+                max_fdr: f64::from(ctrl) / 255.0,
+            },
+            ..OrientationBiasConfig::learned()
+        }),
+    };
+    config.noise_model = match (v120_flags >> 4) & 3 {
+        0 => None,
+        1 => Some(NoiseModelConfig::default()),
+        2 => Some(NoiseModelConfig::annotate()),
+        _ => Some(NoiseModelConfig {
+            max_errp: f64::from(sub_mode) / 255.0,
+            annotate_only: (ctrl & 1) != 0,
+        }),
     };
     if config.compat != COMPAT_VARDICTJAVA_1_8_3 && (ctrl & 3) != 3 {
         config.preset = match sub_mode & 3 {
@@ -490,6 +774,7 @@ fuzz_target!(|data: &[u8]| {
     debug_assert!(end_1.saturating_sub(start_1) <= MAX_REGION_SPAN_BP);
 
     let payload = &data[8..];
+    let v120_flags = payload.first().copied().unwrap_or(ctrl);
     let compat =
         decode_compat_from_slice(selector, if payload.is_empty() { data } else { payload });
     let mid = payload.len() / 2;
@@ -617,8 +902,10 @@ fuzz_target!(|data: &[u8]| {
                     let _ = fs::write(&fuzz_csi, bgzf_compress(&csi_raw));
                 }
             }
+            exercise_bam_prefilter(Some(&fuzz_bam), &tpl.real_ref, payload, ctrl, compat);
             exercise_alignment_and_runner(
-                &fuzz_bam, &clean_fa, &fuzz_bed, chr, start_1, end_1, ctrl, sub_mode, compat,
+                &fuzz_bam, &clean_fa, &fuzz_bed, chr, start_1, end_1, ctrl, sub_mode, v120_flags,
+                compat,
             );
         }
         _ => {
@@ -679,8 +966,10 @@ fuzz_target!(|data: &[u8]| {
                     let _ = fs::write(&fuzz_crai, mutate_bytes(&tpl.valid_crai, part_b, 2));
                 }
             }
+            exercise_bam_prefilter(None, &tpl.real_ref, payload, ctrl, compat);
             exercise_alignment_and_runner(
-                &fuzz_cram, active_ref, &fuzz_bed, chr, start_1, end_1, ctrl, sub_mode, compat,
+                &fuzz_cram, active_ref, &fuzz_bed, chr, start_1, end_1, ctrl, sub_mode, v120_flags,
+                compat,
             );
         }
     }

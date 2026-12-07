@@ -6,7 +6,8 @@ use vardictrust_core::cigar::modify::CigarModifier;
 use vardictrust_core::cigar::parse::query_consumed_len;
 use vardictrust_core::cigar::parse_cigar;
 use vardictrust_core::config::{
-    CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_VARDICTJAVA_1_8_3,
+    CompatProfile, Config, COMPAT_OFF, COMPAT_SWITCH_COUNT, COMPAT_V1_1, COMPAT_V1_2,
+    COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::reference::SeedMap;
 
@@ -19,12 +20,14 @@ fn decode_compat_profile(mode: u8, mask_bytes: &[u8]) -> CompatProfile {
             .unwrap_or(0);
     }
     let mask64 = u64::from_le_bytes(raw);
-    match mode % 6 {
+    match mode % 8 {
         0 => COMPAT_VARDICTJAVA_1_8_3,
         1 => COMPAT_OFF,
-        2 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        2 => COMPAT_V1_1,
+        3 => COMPAT_V1_2,
+        4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
-        3 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
         _ => CompatProfile::from_mask(mask64),
     }

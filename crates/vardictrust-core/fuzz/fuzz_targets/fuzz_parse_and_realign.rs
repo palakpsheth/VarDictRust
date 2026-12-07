@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use flate2::read::GzDecoder;
 use libfuzzer_sys::fuzz_target;
@@ -23,7 +23,14 @@ use vardictrust_core::bam::{clear_bam_caches, SamRecord};
 use vardictrust_core::cigar::parse::CigarParser;
 use vardictrust_core::config::{
     CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
-    COMPAT_VARDICTJAVA_1_8_3,
+    COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
+};
+use vardictrust_core::hotspot::{
+    left_align_cpra_with_window, parse_hotspot_bytes, HotspotCatalog, HotspotConfig, HotspotSource,
+};
+use vardictrust_core::hotspot_builtin::BuiltinAssembly;
+use vardictrust_core::orientation::{
+    channel_index, evaluate_learned_obp, SampleOrientationAggregator,
 };
 use vardictrust_core::postprocess::simple::simple_post_process;
 use vardictrust_core::realign::{adj_snv, adjust_mnp, realign_indels};
@@ -119,14 +126,291 @@ fn create_fuzz_tempdir() -> Option<tempfile::TempDir> {
 }
 
 fn decode_compat_profile(sel: u8, mask64: u64) -> CompatProfile {
-    match sel % 6 {
+    match sel % 8 {
         0 => COMPAT_VARDICTJAVA_1_8_3,
         1 => COMPAT_OFF,
-        2 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        2 => COMPAT_V1_1,
+        3 => COMPAT_V1_2,
+        4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
-        3 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
         _ => CompatProfile::from_mask(mask64),
+    }
+}
+
+/// Fuzz `HotspotCatalog` (`left_align_cpra_with_window`, `matches_cpra`, `matches_variant`,
+/// `overlaps_position_window`, `HotspotConfig::effective_min_vd` Policy B) using real reference
+/// bytes from `cached_long_read_fasta()`, and `SampleOrientationAggregator` (`observe_snv`,
+/// `fit`, `evaluate_learned_obp`, `channel_index`).
+///
+/// Returns an optional `(HotspotConfig, Arc<HotspotCatalog>)` to attach directly onto `Config`.
+fn exercise_hotspot_and_orientation(
+    payload: &[u8],
+    reference: &Reference,
+    chr: &str,
+    reg_start: u32,
+    reg_end: u32,
+    extra_param: u8,
+    exact_binary_half_even: bool,
+) -> Option<(HotspotConfig, Arc<HotspotCatalog>)> {
+    let b0 = payload.first().copied().unwrap_or(0);
+    let b1 = payload.get(1).copied().unwrap_or(0);
+    let b2 = payload.get(2).copied().unwrap_or(0);
+    let b3 = payload.get(3).copied().unwrap_or(0);
+
+    // 1. Policy B `effective_min_vd`: duplex (`duplex_cnt >= 1`) => 1, simplex (`0`) => 2.
+    let builtin_hs = HotspotConfig::builtin();
+    assert_eq!(builtin_hs.effective_min_vd(0), 2);
+    let dup_probe = u32::from(b0).saturating_add(1);
+    assert_eq!(builtin_hs.effective_min_vd(dup_probe), 1);
+    assert_eq!(builtin_hs.effective_min_vd(u32::MAX), 1);
+    let explicit_vd = i32::from(extra_param % 8) + 1;
+    let override_hs = HotspotConfig {
+        source: HotspotSource::Builtin,
+        min_af: ((f64::from(b1) + 1.0) / 256.0).clamp(0.0001, 1.0),
+        min_vd_override: Some(explicit_vd),
+    };
+    assert_eq!(override_hs.effective_min_vd(0), explicit_vd);
+    assert_eq!(override_hs.effective_min_vd(dup_probe), explicit_vd);
+
+    // 2. `left_align_cpra_with_window` over verbatim real GRCh38 window from `v120_real_loci.tsv.gz`.
+    let acgt = [b'A', b'C', b'G', b'T'];
+    let mut left_aligned_sample: Option<(u32, String, String)> = None;
+    if let Some((_, real_bases)) = cached_long_read_fasta() {
+        let win_len = 128usize;
+        let max_off = real_bases.len().saturating_sub(win_len);
+        let slice_off = usize::from(u16::from_le_bytes([b0, b1]))
+            .saturating_mul(17)
+            .checked_rem(max_off.saturating_add(1))
+            .unwrap_or(0);
+        let win_seq = &real_bases[slice_off..slice_off + win_len];
+        let win_start1 = reg_start.min((i32::MAX as u32).saturating_sub(win_len as u32));
+        let rel_pos = usize::from(b2) % (win_len - 12);
+        let pos1 = win_start1.saturating_add(rel_pos as u32);
+        let r_len = (usize::from(b3 & 0x07) + 1).min(win_len - rel_pos);
+        let ref_in = &win_seq[rel_pos..rel_pos + r_len];
+        let mut alt_in = Vec::with_capacity(12);
+        match (b3 >> 3) % 4 {
+            0 => {
+                // Single-base or MNV substitution.
+                alt_in.extend_from_slice(ref_in);
+                let flip_i = usize::from(b0) % alt_in.len();
+                alt_in[flip_i] = if alt_in[flip_i] == b'A' { b'G' } else { b'A' };
+            }
+            1 => {
+                // Deletion relative to real ref slice.
+                let keep = (r_len / 2).max(1);
+                alt_in.extend_from_slice(&ref_in[..keep]);
+            }
+            2 => {
+                // Repeat-unit insertion copied from adjacent real ref bases.
+                alt_in.extend_from_slice(ref_in);
+                let ins_len = (usize::from(b3 >> 5) % 6) + 1;
+                let ins_src = &win_seq[rel_pos..(rel_pos + ins_len).min(win_len)];
+                alt_in.extend_from_slice(ins_src);
+            }
+            _ => {
+                // Arbitrary ACGT allele up to 10 bp.
+                let a_len = (usize::from(b3 >> 5) % 10) + 1;
+                for k in 0..a_len {
+                    alt_in.push(acgt[usize::from(payload[k % payload.len()]) % 4]);
+                }
+            }
+        }
+        let (lp, lr, la) = left_align_cpra_with_window(pos1, ref_in, &alt_in, win_start1, win_seq);
+        assert!(!lr.is_empty() && !la.is_empty());
+        let re_aligned =
+            left_align_cpra_with_window(lp, lr.as_bytes(), la.as_bytes(), win_start1, win_seq);
+        assert_eq!(
+            re_aligned,
+            (lp, lr.clone(), la.clone()),
+            "left_align_cpra_with_window must be idempotent on ACGT alleles"
+        );
+        if lr != la
+            && lr.bytes().all(|c| matches!(c, b'A' | b'C' | b'G' | b'T'))
+            && la.bytes().all(|c| matches!(c, b'A' | b'C' | b'G' | b'T'))
+        {
+            left_aligned_sample = Some((lp, lr, la));
+        }
+
+        // Hostile/boundary inputs (`pos1 = 0 | 1 | u32::MAX`, inverted window, empty/raw bytes).
+        let raw_r = &payload[..payload.len().min(12)];
+        let raw_a = &payload[payload.len().saturating_sub(12)..];
+        let hostile_pos = match b2 % 4 {
+            0 => 0,
+            1 => 1,
+            2 => u32::MAX,
+            _ => win_start1.saturating_sub(1),
+        };
+        let _ = left_align_cpra_with_window(hostile_pos, raw_r, raw_a, win_start1, win_seq);
+        let _ = left_align_cpra_with_window(pos1, &[], raw_a, win_start1.saturating_add(16), &[]);
+    }
+
+    // 3. `HotspotCatalog` (`Builtin` GRCh38/GRCh37 + `Custom` TSV/BED) lookup invariants.
+    let anchor_pos = reg_start
+        .saturating_add(u32::from(b1) % reg_end.saturating_sub(reg_start).saturating_add(1))
+        .min(i32::MAX as u32);
+    let anchor_ref_b = reference
+        .get_base(chr, anchor_pos)
+        .map(|b| b.to_ascii_uppercase())
+        .filter(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+        .unwrap_or(b'C');
+    let anchor_alt_b = if anchor_ref_b == b'C' { b'T' } else { b'C' };
+
+    let catalog = match b0 % 3 {
+        0 => {
+            let cat = HotspotCatalog::Builtin(BuiltinAssembly::Grch38);
+            // Curated GRCh38 `TP53 R248Q` (`chr17:7674220 C>T`) with UCSC/bare + case-folding.
+            assert!(cat.matches_cpra("chr17", 7_674_220, "C", "T"));
+            assert!(cat.matches_cpra("17", 7_674_220, "c", "t"));
+            assert!(cat.overlaps_position_window("chr17", 7_674_220));
+            cat
+        }
+        1 => HotspotCatalog::Builtin(BuiltinAssembly::Grch37),
+        _ => {
+            let mut tsv = format!(
+                "{chr}\t{anchor_pos}\t{}\t{}\n",
+                anchor_ref_b as char, anchor_alt_b as char
+            );
+            if let Some((lp, ref lr, ref la)) = left_aligned_sample {
+                if lp >= 1 {
+                    tsv.push_str(&format!("{chr}\t{lp}\t{lr}\t{la}\n"));
+                }
+            }
+            if (b2 & 1) != 0 && anchor_pos >= 1 {
+                let s0 = anchor_pos - 1;
+                let e1 = anchor_pos.saturating_add(u32::from(b3 % 16));
+                if s0 < e1 {
+                    tsv.push_str(&format!("{chr}\t{s0}\t{e1}\n"));
+                }
+            }
+            match parse_hotspot_bytes(tsv.as_bytes()) {
+                Ok(tbl) => HotspotCatalog::Custom(tbl),
+                Err(_) => HotspotCatalog::Builtin(BuiltinAssembly::Grch38),
+            }
+        }
+    };
+
+    let ref_s = (anchor_ref_b as char).to_string();
+    let alt_s = (anchor_alt_b as char).to_string();
+    for &(q_chr, q_pos, q_ref, q_alt) in &[
+        (chr, anchor_pos as i32, ref_s.as_str(), alt_s.as_str()),
+        (chr, anchor_pos as i32, ref_s.as_str(), ref_s.as_str()),
+        (chr, anchor_pos as i32, ref_s.as_str(), "."),
+        (chr, anchor_pos as i32, ref_s.as_str(), "<DUP>"),
+        (chr, 0i32, "C", "T"),
+        (chr, -5i32, "C", "T"),
+        (chr, i32::MAX, "C", "T"),
+        ("chr17", 7_674_220i32, "C", "T"),
+        ("chr_unknown", 100i32, "A", "G"),
+    ] {
+        let hit = catalog.matches_cpra(q_chr, q_pos, q_ref, q_alt);
+        if q_ref.eq_ignore_ascii_case(q_alt) || q_alt == "." || q_alt.starts_with('<') || q_pos <= 0
+        {
+            assert!(!hit, "invalid/non-variant allele must not match hotspot");
+        }
+        if hit {
+            assert!(
+                catalog.overlaps_position_window(q_chr, q_pos),
+                "matches_cpra(true) must imply overlaps_position_window(true)"
+            );
+        }
+        let mut probe_v = Variant::new();
+        probe_v.start_pos = q_pos;
+        probe_v.end_pos = q_pos;
+        probe_v.ref_allele = q_ref.to_string();
+        probe_v.var_allele = q_alt.to_string();
+        let mv_ref = catalog.matches_variant(q_chr, &probe_v, Some(reference));
+        let mv_none = catalog.matches_variant(q_chr, &probe_v, None);
+        if hit {
+            assert!(mv_ref && mv_none);
+        }
+        probe_v.null_record = true;
+        assert!(!catalog.matches_variant(q_chr, &probe_v, Some(reference)));
+    }
+    if let Some((lp, ref lr, ref la)) = left_aligned_sample {
+        let mut indel_v = Variant::new();
+        indel_v.start_pos = (lp as i32).max(1);
+        indel_v.end_pos = indel_v.start_pos;
+        indel_v.ref_allele = lr.clone();
+        indel_v.var_allele = la.clone();
+        let _ = catalog.matches_variant(chr, &indel_v, Some(reference));
+        let _ = catalog.matches_variant(chr, &indel_v, None);
+    }
+
+    // 4. `SampleOrientationAggregator` (`channel_index`, `observe_snv` -> `fit()`, `evaluate_learned_obp`).
+    assert_eq!(channel_index(b0, b0), None);
+    if let Some(ch) = channel_index(b0, b1) {
+        assert!(ch < 12);
+        assert_eq!(
+            channel_index(b0.to_ascii_lowercase(), b1.to_ascii_lowercase()),
+            Some(ch)
+        );
+    }
+    let mut agg = SampleOrientationAggregator::new();
+    for chunk in payload.chunks(6).take(32) {
+        let rb = if (chunk[0] & 0x80) == 0 {
+            acgt[usize::from(chunk[0]) % 4]
+        } else {
+            chunk[0]
+        };
+        let ab = if (chunk.get(1).copied().unwrap_or(0) & 0x80) == 0 {
+            acgt[usize::from(chunk.get(1).copied().unwrap_or(1)) % 4]
+        } else {
+            chunk.get(1).copied().unwrap_or(0)
+        };
+        let rf1 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let rf2 = u32::from(chunk.get(3).copied().unwrap_or(0));
+        let af1 = u32::from(chunk.get(4).copied().unwrap_or(0));
+        let af2 = u32::from(chunk.get(5).copied().unwrap_or(0));
+        let has_duplex = (chunk[0] & 0x40) != 0;
+        agg.observe_snv(rb, ab, rf1, rf2, af1, af2, has_duplex);
+    }
+    let priors = agg.fit();
+    for cp in priors.channels {
+        assert!(cp.pi_bio.is_finite() && (0.0..=1.0).contains(&cp.pi_bio));
+        assert!(cp.pi_f1.is_finite() && (0.0..=1.0).contains(&cp.pi_f1));
+        assert!(cp.pi_f2.is_finite() && (0.0..=1.0).contains(&cp.pi_f2));
+        assert!(
+            ((cp.pi_bio + cp.pi_f1 + cp.pi_f2) - 1.0).abs() < 1e-9,
+            "ChannelPrior weights did not sum to 1.0: {cp:?}"
+        );
+    }
+    let max_fdr = f64::from(b2) / 255.0;
+    for chunk in payload.chunks(4).take(4) {
+        let r_ch = acgt[usize::from(chunk[0]) % 4] as char;
+        let a_ch = acgt[usize::from(chunk.get(1).copied().unwrap_or(1)) % 4] as char;
+        let r_tok = r_ch.to_string();
+        let a_tok = a_ch.to_string();
+        let has_duplex = (chunk[0] & 0x20) != 0;
+        let (obp, filtered) = evaluate_learned_obp(
+            &priors,
+            &r_tok,
+            &a_tok,
+            u32::from(chunk.get(2).copied().unwrap_or(20)),
+            u32::from(chunk.get(3).copied().unwrap_or(20)),
+            u32::from(b3 % 32),
+            u32::from((b3 >> 5) % 8),
+            has_duplex,
+            max_fdr,
+            exact_binary_half_even,
+        );
+        assert!(obp.is_finite() && (0.0..=1.0).contains(&obp));
+        if has_duplex {
+            assert_eq!((obp, filtered), (1.0, false));
+        }
+    }
+
+    if (extra_param & 0x80) != 0 {
+        let hs_cfg = if (b1 & 1) == 0 {
+            builtin_hs
+        } else {
+            override_hs
+        };
+        Some((hs_cfg, Arc::new(catalog)))
+    } else {
+        None
     }
 }
 
@@ -754,6 +1038,8 @@ fn exercise_tiled_vs_untiled(base_cfg: &Config, payload: &[u8], ctrl_byte: u8) {
         compat: base_cfg.compat,
         preset: if is_amplicon { None } else { base_cfg.preset },
         orientation_bias: base_cfg.orientation_bias,
+        hotspot: base_cfg.hotspot.clone(),
+        hotspot_catalog: base_cfg.hotspot_catalog.clone(),
         tile_size: None,
         ..Config::default()
     };
@@ -909,7 +1195,8 @@ fuzz_target!(|data: &[u8]| {
     config.orientation_bias = match (extra_bits >> 6) & 3 {
         0 => None,
         1 => Some(OrientationBiasConfig::default()),
-        _ => Some(OrientationBiasConfig::annotate()),
+        2 => Some(OrientationBiasConfig::annotate()),
+        _ => Some(OrientationBiasConfig::learned()),
     };
     if config.compat == COMPAT_OFF && config.amplicon.is_none() {
         config.preset = match (mode_bits >> 3) & 3 {
@@ -992,6 +1279,19 @@ fuzz_target!(|data: &[u8]| {
                 .unwrap_or(bases[usize::from(payload[i % payload.len()]) % bases.len()])
         })
         .collect();
+
+    if let Some((hs_cfg, hs_cat)) = exercise_hotspot_and_orientation(
+        payload,
+        &reference,
+        "chr1",
+        reg_start,
+        reg_end,
+        extra_param,
+        config.compat.exact_binary_half_even,
+    ) {
+        config.hotspot = Some(hs_cfg);
+        config.hotspot_catalog = Some(hs_cat);
+    }
 
     let cigar_kinds = [
         CigarKind::Match,
