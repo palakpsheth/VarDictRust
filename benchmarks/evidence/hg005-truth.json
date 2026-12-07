@@ -2,18 +2,18 @@
   "cmd": [
     "harness/concordance_germline.sh",
     "hg005-truth",
-    "/tmp/vardict_multimodal_concordance_xrEbaZ/hg005_java.vcf",
-    "/tmp/vardict_multimodal_concordance_xrEbaZ/hg005_rust.vcf",
+    "/tmp/vardict_multimodal_concordance_vybooo/hg005_java.vcf",
+    "/tmp/vardict_multimodal_concordance_vybooo/hg005_rust.vcf",
     "/mnt/media_backups/VarDictRust/scratch/g4/truth_cache/hg005_truth.vcf.gz",
     "/mnt/media_backups/VarDictRust/scratch/g4/truth_cache/hg005_eval.bed",
     "/mnt/media_backups/VarDictRust/scratch/g4/ref/giabv3/GRCh38_GIABv3.sdf",
     "scratch/g4/concordance_multimodal/hg005",
     "HG005",
-    "/tmp/vardict_multimodal_concordance_xrEbaZ/hg005_cpp.vcf"
+    "/tmp/vardict_multimodal_concordance_vybooo/hg005_cpp.vcf"
   ],
   "compare_head": [],
   "cpp_time": null,
-  "date": "2026-11-29T01:48:41-08:00",
+  "date": "2026-12-07T07:17:45-08:00",
   "extra": {
     "cpp_f1": 0.9508,
     "cpp_f1_normalized": 0.9508,
@@ -75,8 +75,8 @@
       "tp_call": 29
     }
   },
-  "fingerprint": "729cf0f46bd30c4b",
-  "head": "9258724a5a5ed8a7a016dc191a2b9b61babb32f9",
+  "fingerprint": "1dd97112ef2f5bf1",
+  "head": "2ffd97891505db6ffb478ab16532a01d2414b9fb",
   "inputs": [
     {
       "path": "/mnt/media_backups/VarDictRust/scratch/g4/truth_cache/hg005_truth.vcf.gz",

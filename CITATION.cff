@@ -20,7 +20,7 @@ abstract: >-
   validated against VarDictJava v1.8.3 and empirical public sequencing
   benchmarks per the rewrites.bio transparency commitment.
 version: 1.2.0
-date-released: "2026-11-29"
+date-released: "2026-12-07"
 license: MIT
 repository-code: "https://github.com/palakpsheth/VarDictRust"
 keywords:

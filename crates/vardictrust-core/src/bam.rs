@@ -9929,21 +9929,37 @@ mod tests {
         let mut reusable_rec = SamRecord::new();
 
         // Retry across `BAM_CACHE_EPOCH` bumps from sibling parallel tests, explicitly
-        // evicting `(meta.id, _)` at the top of each attempt so `TEST_META_ID_BASE`-pinned
-        // cache entries from a partial prior attempt cannot mask `decodes_after_1 > decodes_before`.
+        // evicting thread-local CRAM caches and `(meta.id, _)` container entries at the top
+        // of each attempt so `TEST_META_ID_BASE`-pinned cache entries or same-epoch
+        // `CRAM_LAST_CONTAINER_TLS` hits from a partial prior attempt cannot mask
+        // `decodes_after_1 > decodes_before`.
         loop {
+            let _ = CRAM_META_TLS.try_with(|tls| {
+                if let Ok(mut slots) = tls.try_borrow_mut() {
+                    *slots = [None, None];
+                }
+            });
+            let _ = CRAM_LAST_CONTAINER_TLS.try_with(|tls| {
+                if let Ok(mut slots) = tls.try_borrow_mut() {
+                    *slots = [None, None];
+                }
+            });
             let ep0 = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             let meta = acquire_cram_meta(&cram_path, &config).unwrap();
             if BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != ep0 {
                 continue;
             }
             for shard_mutex in cram_container_cache_shards() {
-                shard_mutex
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<(u64, u64)> = shard
                     .lru
                     .entries
-                    .retain(|((mid, _), _)| *mid != meta.id);
+                    .iter()
+                    .filter_map(|((mid, off), _)| (*mid == meta.id).then_some((*mid, *off)))
+                    .collect();
+                for k in keys {
+                    shard.remove_key(k);
+                }
             }
             let decodes_before = meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
             let cram_records =
@@ -12192,12 +12208,16 @@ mod tests {
                 continue;
             }
             for shard_mutex in cram_container_cache_shards() {
-                shard_mutex
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<(u64, u64)> = shard
                     .lru
                     .entries
-                    .retain(|((mid, _), _)| *mid != meta.id);
+                    .iter()
+                    .filter_map(|((mid, off), _)| (*mid == meta.id).then_some((*mid, *off)))
+                    .collect();
+                for k in keys {
+                    shard.remove_key(k);
+                }
             }
             let loads_before = meta
                 .fasta_repo
