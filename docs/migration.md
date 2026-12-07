@@ -123,6 +123,37 @@ When migrating custom downstream scripts that consume raw `.var` tables instead 
 - **`vardictrust ... --emit-intermediate`**: emits the unannotated Java `.var` schema (`36` columns in Simple mode [`37` with non-zero `-J` / `--crispr`], `38` in Amplicon mode, `55` in Somatic mode — identical to running `VarDictJava` alone without R).
 - **`vardictrust ... --emit-intermediate --fisher`**: runs the in-engine `VarDictJava --fisher` port (`FisherExact.java` / Apache Commons Math, matching R within $\varepsilon \le 10^{-6}$ modulo the dyadic-midpoint 1-ulp rounding documented in [`DIVERGENCES.md`](../DIVERGENCES.md)) and emits the 38/40/61-column `.var` schema (`38` in Simple mode [`39` with non-zero `-J` / `--crispr`], `40` in Amplicon mode, `61` in Somatic mode — reproducing `VarDictJava --fisher`). By contrast, default VCF output mode (without `--emit-intermediate`) always runs R-exact `dhyper` / `uniroot` (`teststrandbias.R` / `testsomatic.R`) inline with no `--fisher` flag needed.
 
+<a id="mutagenesis-gvcf-vartovcf-pipe"></a>
+### Per-Base Mutagenesis / gVCF Piping (`--emit-intermediate -p` to `vartovcf`)
+
+For per-base mutagenesis and gVCF workflows (such as `vartovcf 9.2.0 --context-3mer --fill-gvcf` feeding `MutSeqR 1.3.0`; [`palakpsheth/VarDictRust#190`](https://github.com/palakpsheth/VarDictRust/issues/190)), stream raw pileup rows directly via `--emit-intermediate -p` (which bypasses native VCF spill accumulation and holds bounded $O(\text{tile})$ memory):
+
+```bash
+# Standard 0-based half-open BED (Pos0, -z 1) -> monotonic sort -> vartovcf 9.2.0 gVCF fill:
+vardictrust \
+  --emit-intermediate -p -z 1 \
+  -G ref.fa \
+  -N SAMPLE \
+  -b sample.bam \
+  -c 1 -S 2 -E 3 -g 4 \
+  targets_0based.bed \
+  | LC_ALL=C sort -t $'\t' -k3,3 -k4,4n \
+  | vartovcf --sample-name SAMPLE --reference ref.fa --context-3mer --fill-gvcf --fill-gvcf-bed targets_0based.bed \
+  > sample.gvcf.vcf
+```
+
+Key pipe invariants, throughput baselines, and safety rules:
+
+- **Coordinate conventions (`Pos0` `-z 1` vs `Pos1` `-R`):** Standard UCSC BED intervals are **0-based half-open (`Pos0`)** and require `-c 1 -S 2 -E 3 -g 4 -z 1` (shifting BED `start` by `+1` when `start < end`). Inline `-R chr:start-end` targets are **1-based closed (`Pos1`)** — omit `-z` / `-z 1` with `-R` unless intentionally converting a 0-based start.
+- **Pipe-first throughput provenance:** Because `--emit-intermediate -p` streams directly through the tile deduplicator without buffering VCF candidates, the pipe stays lightweight (`#190` reported `vartovcf 9.2.0` piped telemetry on the 4-column BED `-p` workflow: `0.79 s` wall / `91.5 MB` peak RSS; live `vardictrust`-only baseline on `SampleA_QGN1.bam` [`170` QIAseq SPE amplicons, 4-column BED, `--emit-intermediate -p -z 1 -th 4`]: `0.26 s` wall, `55.5 MiB` peak RSS, `65,979` `.var` rows).
+- **Coordinate sorting under `v1.2.0` (`sort -k3,3 -k4,4n`):** Under default `--compat=vardictjava` (`JavaHashMap` order) or `v1.2.0` `--compat=v1.2` / `--compat=off -p` (where `Switch 35` `CompatProfile::canonical_vcf_complex_left_align` can shift Complex/indel `Start` coordinates left without post-shift `-p` re-sorting), always sort `.var` rows with `LC_ALL=C sort -t $'\t' -k3,3 -k4,4n` before `vartovcf --fill-gvcf` so streaming cursor coordinates remain monotonic. Note also that default `--compat=vardictjava -p` replicates the upstream shifted-deletion pileup hole at first deleted bases (e.g., `NA24631` `1:20099` behind `1:20098 CAG>C`), whereas `--compat=v1.1` / `--compat=v1.2` / `--compat=off` (`Switch 28` `CompatProfile::pileup_preserve_shifted_ref`) hydrates that reference row.
+- **Never combine `-3` with `-p` + `vartovcf --fill-gvcf`:** Passing `-3` shifts indel `Start`/`End` coordinates 3' (for example `33` `shift3 > 0` indels on `N13532` `11:1279500-1281000`, displacing the unshifted reference row `11:1280136 C>C`), desynchronizing indel spans from unshifted per-base `ref_coverage` rows and corrupting downstream `SPANNED`/`NO_READS` accounting.
+- **Separating `-K` (`DP_N`) from the primary variant/`AF` stream + `v1.2.0` `-k 0` consensus-BAM delta:** Do **not** pass `-K` inside the primary variant/`AF` pipe or native VCF run: `.var` has no `DP_N` column, so `-K` folds query-`'N'` bases directly into col-8 `DP`, diluting `AF = VD / (DP_ACGT + DP_N)` and inflating `SITE_DP` (e.g., `SEQC2` `chr7:151176124 G>T`: `DP` `189` $\to$ `190`, `AF` `0.0106` $\to$ `0.0105`). On standard non-consensus BAMs, derive `DP_N` strictly from a second pass (`DP(-p -K) - DP(-p)`). On `fgumi`/`fgbio`/`DRAGEN` duplex consensus BAMs under `v1.2.0` `--compat=v1.2` / `--compat=off`, passing `-K` disables `Switch 42` (`CompatProfile::consensus_bam_compat`) `exempt_consensus_n` (`!config.include_n`), counting masked `'N'` bases against `-m` and triggering `CigarModifier` terminal-`'N'` soft-clipping. **Never** work around this with `--compat=v1.1 -m 150` (which disables `Switch 42` `MI:Z` deduplication, `cD`/`ad`/`bd` duplex handling, and `Switch 33`–`50`, while still soft-clipping terminal `'N'` overhangs and admitting `NM > 8` ACGT chimeras). Instead, run the primary `SITE_DP` + variant stream under `--compat=v1.2 --emit-intermediate -p -z 1` (without `-K`), and compute **only** the optional `v1.2.0` `DP_N` delta from a paired `-k 0` (`--realign 0`) pass under `--compat=v1.2`:
+  `DP_N = max(0, DP(--compat=v1.2 -p -z 1 -k 0 -m 1000 -K) - DP(--compat=v1.2 -p -z 1 -k 0 -m 1000))`
+  (preserving identical `Switch 42` `MI:Z` deduplication while bypassing `CigarModifier` terminal-`'N'` clipping).
+- **Amplicon panels with `vartovcf --fill-gvcf` (4-column insert BED cols `7..8` + `samtools ampliconclip`):** Auto-detected 8-column amplicon BEDs (`-a`) emit outer primer spans on variant rows and `1-bp` `chr:pos-pos` `Seg` values on reference rows (and mix `max(DP)` ref rows with `max(AF)` variant rows across overlapping amplicons), so `vartovcf --fill-gvcf-bed` rejects 8-column amplicon `.var` tables. For amplicon gVCF piping, clip PCR primers upstream with `samtools ampliconclip` and pass a **4-column BED built from insert bounds (columns `7..8` of the 8-column amplicon BED: `chr`, `insert_start_0based`, `insert_end_1based`, `name`)** with `-c 1 -S 2 -E 3 -g 4 -z 1` (never outer primer columns `2..3`, which disable primer masking and expose synthetic primer mismatches; note that 4-column `SimpleMode` bypasses `-a`/`-sp` `AMPBIAS` filtering).
+- **Downstream HTSJDK / BCF2 VCF compatibility:** See [`DIVERGENCES.md#htsjdk-ad-and-bcf2-meth-interop`](../DIVERGENCES.md#htsjdk-ad-and-bcf2-meth-interop) for `FORMAT/AD` integer preservation (HTSJDK `decodeInts`, including `Switch 43` (`CompatProfile::insertion_hicov_and_local_amp_dp`)) and the `--methylation` BCF2 `FORMAT/METH` caveat.
+
 ---
 
 ## 2. `var2vcf_valid.pl` & `var2vcf_paired.pl` Flag Rosetta Stone

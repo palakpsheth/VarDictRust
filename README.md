@@ -288,7 +288,7 @@ vardictrust -G GRCh38.fa -f 0.01 -N SAMPLE -b eqx_aligned.bam -c 1 -S 2 -E 3 -z 
 | **Targeted Amplicon Panel** | `AmpliconMode` (`-a 10:0.95` [`-sp`]; paired with `--compat=off`) | AmpliSeq, QIAseq SPE, Ion Torrent, PCR Panels | `VCFv4.2` (`10` / `11` cols) or `.var` (`38`/`40` or `55`/`61` cols) | Two-primer and single-primer (`-sp`) panels; trims primer bias ([`AMPBIAS`](DIVERGENCES.md#amplicon-primer-trimming)) via 8-col BED. |
 | **RNA-Seq Splicing** | `SplicingMode` (`-i` / `--splice`) | Spliced RNA-Seq BAM / CRAM | `4` columns (`Sample`, `Chr`, `Intron`, `Intron count`) | Exon-intron splice junction quantification and split-read intron coverage matrix. |
 | **Structural Variants & CRISPR** | SVs: `SimpleMode` / `SomaticMode` (`-L`); CRISPR: `SimpleMode` only (`-J`, `-j`) | Short-Read/Long-Read WGS, WES, CRISPR Assays | `VCFv4.2` (`<DEL>`, `<DUP>`, `<INV>`, `<INS>`) + `SimpleMode`-only `;CRISPR=<INT>` (`.var`: `37` / `39` cols) | Large split-read/discordant-mate SV discovery (disable via `-U`) and `SimpleMode`-only CRISPR cut-site (`-J`/`-j`) scoring. |
-| **Pileup-Only Inspection** | `SimpleMode` / `AmpliconMode` (`-p`) | Any Indexed BAM / CRAM | `VCFv4.2` or `.var` across every reference locus | Unfiltered per-base depth, reference quality, and non-variant pileup auditing. |
+| **Pileup-Only Inspection** | `SimpleMode` / `AmpliconMode` (`-p`) | Any Indexed BAM / CRAM | `VCFv4.2` or `.var` across every reference locus | Unfiltered per-base depth, reference quality, and non-variant pileup auditing (including [`--emit-intermediate -p` to `vartovcf` gVCF/mutagenesis piping](docs/migration.md#mutagenesis-gvcf-vartovcf-pipe)). |
 
 > [!NOTE]
 > **Assumptions & Coordinate Conventions:**

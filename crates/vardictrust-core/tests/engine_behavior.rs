@@ -63,6 +63,16 @@ fn normalize_var_rows(text: &str, expected_cols: usize) -> Vec<String> {
         .collect()
 }
 
+fn vcf_format_field<'a>(format_keys: &'a str, sample_vals: &'a str, key: &str) -> &'a str {
+    format_keys
+        .split(':')
+        .zip(sample_vals.split(':'))
+        .find_map(|(k, v)| (k == key).then_some(v))
+        .unwrap_or_else(|| {
+            panic!("missing FORMAT key '{key}' in keys='{format_keys}', sample='{sample_vals}'")
+        })
+}
+
 // 1. mod cram (1 test)
 mod cram {
     use super::*;
@@ -534,6 +544,12 @@ mod filtering_and_pileup {
         );
     }
 
+    /// Real-data provenance:
+    /// - Git-tracked `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/N13532.TwoDels1InsStringBoundError.bam`
+    ///   against `VarDictJava/testdata/fastas/GRCh37.fa` (`11:1279500-1281000`, `Pos1` closed):
+    ///   locks `-p` unshifted vs `-3` 3'-shifted `.var` anchor shifts (`33` `shift3 > 0` indels, e.g.
+    ///   `11:1279535 A>AG` -> `11:1279538 A>AG` with `shift3=3`) and ref-row displacement at
+    ///   `11:1280136 C>C` (Issue `#190` W2).
     #[test]
     fn move_indels_to_3_prime() {
         let mut cfg = base_micro_config();
@@ -543,6 +559,95 @@ mod filtering_and_pileup {
         assert!(
             !vars.is_empty(),
             "-3 must call variants on chr2 indel region"
+        );
+
+        // Issue #190 W2: real-data `-p` unshifted vs `-3` indel shift lock on N13532 (`11:1279500-1281000`).
+        ensure_fastas_converted();
+        let droot = data_root();
+        let start1 = vardictrust_core::types::Pos1(1_279_500);
+        let end1 = vardictrust_core::types::Pos1(1_281_000);
+        let region_spec = format!("11:{}-{}", start1.0, end1.0);
+        let mut n13532_cfg = Config {
+            reference: droot
+                .join("VarDictJava/testdata/fastas/GRCh37.fa")
+                .to_string_lossy()
+                .into_owned(),
+            bam: droot
+                .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/N13532.TwoDels1InsStringBoundError.bam")
+                .to_string_lossy()
+                .into_owned(),
+            sample: "N13532".to_string(),
+            sample_explicit: true,
+            region: Some(region_spec),
+            pileup: true,
+            threads: 1,
+            ..Config::default()
+        };
+        let unshifted_rows: std::collections::BTreeSet<String> =
+            normalize_var_rows(&run_core_var(&n13532_cfg).expect("N13532 -p unshifted"), 36)
+                .into_iter()
+                .collect();
+        n13532_cfg.three_prime = true;
+        let shifted_rows: std::collections::BTreeSet<String> =
+            normalize_var_rows(&run_core_var(&n13532_cfg).expect("N13532 -p -3"), 36)
+                .into_iter()
+                .collect();
+
+        let only_unshifted: Vec<Vec<&str>> = unshifted_rows
+            .difference(&shifted_rows)
+            .map(|r| r.split('\t').collect())
+            .collect();
+        let only_shifted: Vec<Vec<&str>> = shifted_rows
+            .difference(&unshifted_rows)
+            .map(|r| r.split('\t').collect())
+            .collect();
+
+        let u_shifted_indels: Vec<&Vec<&str>> = only_unshifted
+            .iter()
+            .filter(|c| c[24].parse::<i32>().unwrap_or(0) > 0)
+            .collect();
+        let s_shifted_indels: Vec<&Vec<&str>> = only_shifted
+            .iter()
+            .filter(|c| c[24].parse::<i32>().unwrap_or(0) > 0)
+            .collect();
+        assert_eq!(
+            u_shifted_indels.len(),
+            33,
+            "expected exactly 33 unshifted shift3>0 indel rows on N13532 11:1279500-1281000"
+        );
+        assert_eq!(
+            s_shifted_indels.len(),
+            33,
+            "expected exactly 33 3'-shifted shift3>0 indel rows on N13532 11:1279500-1281000"
+        );
+        assert!(
+            u_shifted_indels.iter().any(|c| {
+                c[2] == "11"
+                    && c[3] == "1279535"
+                    && c[4] == "1279535"
+                    && c[5] == "A"
+                    && c[6] == "AG"
+                    && c[24] == "3"
+            }) && s_shifted_indels.iter().any(|c| {
+                c[2] == "11"
+                    && c[3] == "1279538"
+                    && c[4] == "1279538"
+                    && c[5] == "A"
+                    && c[6] == "AG"
+                    && c[24] == "3"
+            }),
+            "expected concrete +3 bp shift 11:1279535 A>AG -> 11:1279538 A>AG under -3"
+        );
+        assert!(
+            only_unshifted.iter().any(|c| {
+                c[2] == "11"
+                    && c[3] == "1280136"
+                    && c[4] == "1280136"
+                    && c[5] == "C"
+                    && c[6] == "C"
+                    && c[24] == "0"
+            }) && only_shifted.iter().all(|c| c[24] != "0"),
+            "-3 under -p displaces unshifted ref row 11:1280136 C>C onto the shifted deletion anchor"
         );
     }
 
@@ -748,6 +853,14 @@ mod filtering_and_pileup {
         );
     }
 
+    /// Real-data provenance:
+    /// - Git-tracked `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/N13532.TwoDels1InsStringBoundError.bam`
+    ///   against `VarDictJava/testdata/fastas/GRCh37.fa` (`11:1279500-1281000`, `Pos1` closed):
+    ///   locks `-p` vs `-p -K` col-8 (`DP`) confinement (`766` rows with strictly higher `DP`, `18`
+    ///   derived col-15 `AF` dilutions, `0` diffs in all other `34` columns; pinned at
+    ///   `11:1280024 C>A` `DP 438 -> 439` with `0` other col diffs, Issue `#190` W3).
+    /// - Optional live FDA SEQC2 `scratch/g4/seqc2/HCC1395.bam` (`GRCh38.d1.vd1.fa`,
+    ///   `chr7:151176124 G>T`, `DP 189 -> 190`, `AF 0.0106 -> 0.0105`), gated on file presence for CI.
     #[test]
     fn pileup_mode_all_positions() {
         let mut cfg = base_micro_config();
@@ -760,6 +873,160 @@ mod filtering_and_pileup {
             6,
             "-p on chr1:100-105 (1-based) must emit all 6 positions"
         );
+
+        // Issue #190 W3: real-data `-p` vs `-p -K` col-8 `DP` confinement on N13532 (`11:1279500-1281000`).
+        ensure_fastas_converted();
+        let droot = data_root();
+        let start1 = vardictrust_core::types::Pos1(1_279_500);
+        let end1 = vardictrust_core::types::Pos1(1_281_000);
+        let mut n13532_cfg = Config {
+            reference: droot
+                .join("VarDictJava/testdata/fastas/GRCh37.fa")
+                .to_string_lossy()
+                .into_owned(),
+            bam: droot
+                .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/N13532.TwoDels1InsStringBoundError.bam")
+                .to_string_lossy()
+                .into_owned(),
+            sample: "N13532".to_string(),
+            sample_explicit: true,
+            region: Some(format!("11:{}-{}", start1.0, end1.0)),
+            pileup: true,
+            include_n: false,
+            threads: 1,
+            ..Config::default()
+        };
+        let mut rows_no_k = normalize_var_rows(&run_core_var(&n13532_cfg).expect("N13532 -p"), 36);
+        n13532_cfg.include_n = true;
+        let mut rows_with_k =
+            normalize_var_rows(&run_core_var(&n13532_cfg).expect("N13532 -p -K"), 36);
+
+        let key_of = |row: &str| -> (String, u32, u32, String, String) {
+            let c: Vec<&str> = row.split('\t').collect();
+            (
+                c[2].to_string(),
+                c[3].parse::<u32>().unwrap_or(0),
+                c[4].parse::<u32>().unwrap_or(0),
+                c[5].to_string(),
+                c[6].to_string(),
+            )
+        };
+        rows_no_k.sort_by_key(|r| key_of(r));
+        rows_with_k.sort_by_key(|r| key_of(r));
+        assert_eq!(
+            rows_no_k.len(),
+            rows_with_k.len(),
+            "-p and -p -K must emit identical row counts on N13532"
+        );
+
+        let mut dp_diffs = 0usize;
+        let mut af_dilution_diffs = 0usize;
+        let mut other_col_diffs = 0usize;
+        let mut saw_1280024 = false;
+        for (r0, rk) in rows_no_k.iter().zip(rows_with_k.iter()) {
+            let c0: Vec<&str> = r0.split('\t').collect();
+            let ck: Vec<&str> = rk.split('\t').collect();
+            assert_eq!(
+                &c0[2..=6],
+                &ck[2..=6],
+                "-K must preserve identical (chr, start, end, ref, alt) keys"
+            );
+            let diff_cols: Vec<usize> = (0..36).filter(|&i| c0[i] != ck[i]).collect();
+            if diff_cols.is_empty() {
+                continue;
+            }
+            if c0[2] == "11" && c0[3] == "1280024" && c0[5] == "C" && c0[6] == "A" {
+                saw_1280024 = true;
+                assert_eq!(c0[7], "438", "expected 11:1280024 C>A DP=438 without -K");
+                assert_eq!(ck[7], "439", "expected 11:1280024 C>A DP=439 with -K");
+                assert_eq!(
+                    diff_cols,
+                    vec![7],
+                    "11:1280024 C>A must differ ONLY in col-8 DP (0 other col diffs), got cols: {diff_cols:?}"
+                );
+            }
+            let dp0: u32 = c0[7].parse().expect("dp0");
+            let dpk: u32 = ck[7].parse().expect("dpk");
+            assert!(
+                dpk > dp0,
+                "every -K row diff must strictly increase col-8 DP: {c0:?} vs {ck:?}"
+            );
+            dp_diffs += 1;
+            for &col in &diff_cols {
+                match col {
+                    7 => {}
+                    14 => {
+                        let vd: u32 = c0[8].parse().expect("vd");
+                        let af0: f64 = c0[14].parse().expect("af0");
+                        let afk: f64 = ck[14].parse().expect("afk");
+                        assert!(
+                            vd > 0 && afk < af0,
+                            "-K col-15 AF diff must be strict AF dilution on VD>0 row: {c0:?} -> {ck:?}"
+                        );
+                        af_dilution_diffs += 1;
+                    }
+                    _ => other_col_diffs += 1,
+                }
+            }
+        }
+        assert!(saw_1280024, "expected pinned 11:1280024 C>A row on N13532");
+        assert_eq!(
+            dp_diffs, 766,
+            "expected exactly 766 col-8 DP diffs under -p -K on N13532 11:1279500-1281000"
+        );
+        assert_eq!(
+            af_dilution_diffs, 18,
+            "expected exactly 18 derived col-15 AF dilutions under -p -K on N13532"
+        );
+        assert_eq!(
+            other_col_diffs, 0,
+            "-K must leave all 34 non-DP/non-AF columns completely unchanged"
+        );
+
+        // Optional live FDA SEQC2 check (`scratch/g4/seqc2/HCC1395.bam`, chr7:151176124 G>T):
+        let root = workspace_root();
+        let live_bam = root.join("scratch/g4/seqc2/HCC1395.bam");
+        let live_ref = root.join("scratch/g4/ref/d1vd1/GRCh38.d1.vd1.fa");
+        if live_bam.is_file() && live_ref.is_file() {
+            let mut seqc2_cfg = Config {
+                reference: live_ref.to_string_lossy().into_owned(),
+                bam: live_bam.to_string_lossy().into_owned(),
+                sample: "HCC1395".to_string(),
+                sample_explicit: true,
+                region: Some("chr7:151176124-151176124".to_string()),
+                pileup: true,
+                include_n: false,
+                threads: 1,
+                ..Config::default()
+            };
+            let s0 = normalize_var_rows(&run_core_var(&seqc2_cfg).expect("SEQC2 -p"), 36);
+            seqc2_cfg.include_n = true;
+            let sk = normalize_var_rows(&run_core_var(&seqc2_cfg).expect("SEQC2 -p -K"), 36);
+            let r0: Vec<&str> = s0
+                .iter()
+                .find(|r| r.contains("\tchr7\t151176124\t151176124\tG\tT\t"))
+                .expect("SEQC2 chr7:151176124 G>T without -K")
+                .split('\t')
+                .collect();
+            let rk: Vec<&str> = sk
+                .iter()
+                .find(|r| r.contains("\tchr7\t151176124\t151176124\tG\tT\t"))
+                .expect("SEQC2 chr7:151176124 G>T with -K")
+                .split('\t')
+                .collect();
+            let diff_cols: Vec<usize> = (0..36).filter(|&i| r0[i] != rk[i]).collect();
+            assert_eq!(r0[7], "189");
+            assert_eq!(rk[7], "190");
+            assert_eq!(r0[8], "2");
+            assert_eq!(rk[8], "2");
+            assert_eq!(r0[14], "0.0106");
+            assert_eq!(rk[14], "0.0105");
+            assert_eq!(
+                diff_cols,
+                vec![7, 14],
+                "SEQC2 chr7:151176124 G>T -K delta must touch only col-8 DP and derived col-15 AF, got: {diff_cols:?}"
+            );
+        }
     }
 
     #[test]
@@ -1755,6 +2022,87 @@ mod concurrency {
                 somatic_vcf_tiled, untiled_somatic_vcf,
                 "somatic .vcf variant lines must be identical between tiled ({tile_size}bp) and untiled runs"
             );
+        }
+
+        // Issue #190 W1: real-data `-p` / `-p -K` tiled (`tile_size = Some(500)`) == untiled
+        // conservation + parent-region col-33 (`Seg`) preservation across `--compat=vardictjava`
+        // and `--compat=v1.1` (`Sw35 = false`).
+        // Real-data provenance: git-tracked
+        // `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/N13532.TwoDels1InsStringBoundError.bam`
+        // (`VarDictJava/testdata/fastas/GRCh37.fa`, `11:1279500-1281000`, `Pos1` closed).
+        ensure_fastas_converted();
+        let droot = data_root();
+        let w1_start1 = vardictrust_core::types::Pos1(1_279_500);
+        let w1_end1 = vardictrust_core::types::Pos1(1_281_000);
+        let w1_seg = format!("11:{}-{}", w1_start1.0, w1_end1.0);
+        let w1_ref = droot
+            .join("VarDictJava/testdata/fastas/GRCh37.fa")
+            .to_string_lossy()
+            .into_owned();
+        let w1_bam = droot
+            .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/N13532.TwoDels1InsStringBoundError.bam")
+            .to_string_lossy()
+            .into_owned();
+        for (label, compat, expect_exact_order) in [
+            (
+                "vardictjava",
+                vardictrust_core::config::COMPAT_VARDICTJAVA_1_8_3,
+                false,
+            ),
+            ("v1.1", vardictrust_core::config::COMPAT_V1_1, true),
+        ] {
+            for include_n in [false, true] {
+                let mut w1_untiled = Config {
+                    reference: w1_ref.clone(),
+                    bam: w1_bam.clone(),
+                    sample: "N13532".to_string(),
+                    sample_explicit: true,
+                    region: Some(w1_seg.clone()),
+                    pileup: true,
+                    include_n,
+                    compat,
+                    tile_size: None,
+                    threads: 1,
+                    ..Config::default()
+                };
+                let untiled_rows =
+                    normalize_var_rows(&run_core_var(&w1_untiled).expect("W1 untiled -p"), 36);
+                w1_untiled.tile_size = Some(500);
+                let tiled_rows =
+                    normalize_var_rows(&run_core_var(&w1_untiled).expect("W1 tiled -p"), 36);
+                assert!(
+                    untiled_rows.len() >= 1_500,
+                    "W1 ({label}, include_n={include_n}) expected >=1500 pileup rows, got {}",
+                    untiled_rows.len()
+                );
+                assert!(
+                    untiled_rows
+                        .iter()
+                        .all(|r| r.split('\t').nth(32) == Some(w1_seg.as_str())),
+                    "W1 ({label}, include_n={include_n}) untiled col-33 Seg must preserve parent region {w1_seg}"
+                );
+                assert!(
+                    tiled_rows
+                        .iter()
+                        .all(|r| r.split('\t').nth(32) == Some(w1_seg.as_str())),
+                    "W1 ({label}, include_n={include_n}) tiled (500bp) col-33 Seg must preserve parent region {w1_seg}"
+                );
+                if expect_exact_order {
+                    assert_eq!(
+                        tiled_rows, untiled_rows,
+                        "W1 ({label}, include_n={include_n}) tiled (500bp) -p .var must match untiled in exact coordinate order"
+                    );
+                } else {
+                    let mut u_sorted = untiled_rows;
+                    let mut t_sorted = tiled_rows;
+                    u_sorted.sort();
+                    t_sorted.sort();
+                    assert_eq!(
+                        t_sorted, u_sorted,
+                        "W1 ({label}, include_n={include_n}) tiled (500bp) -p .var sorted row set must match untiled"
+                    );
+                }
+            }
         }
 
         // Somatic RefSiteMode (`CompactOut` + `KeepWhere` + `hydrate_compact_ref_site` +
@@ -7737,6 +8085,13 @@ mod vcf_all_alleles_and_compat_off {
         );
     }
 
+    /// Real-data provenance:
+    /// - Git-tracked `VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24631_sorted.chr1.1000k.bam`
+    ///   against `VarDictJava/testdata/fastas/GRCh37.fa` (`1:20095-20105`, `Pos1` closed):
+    ///   locks real-data E4 shifted-deletion `-p` pileup hole at `1:20099` behind `1:20098 CAG>C`
+    ///   (deep physical BAM read coverage verified directly via `noodles::bam`, `0` `.var` rows
+    ///   under default `--compat=vardictjava` vs hydrated `1:20099 A/A DP=139 VD=0` under
+    ///   `COMPAT_OFF` Switch 28 `pileup_preserve_shifted_ref`, Issue `#190` W4).
     #[test]
     fn wave5_cross_module_compat_off_e2e() {
         let dir = TempDir::new().expect("tempdir");
@@ -7871,6 +8226,139 @@ mod vcf_all_alleles_and_compat_off {
                     "ALT!=. must emit two-element AD (RD,VD): {row}"
                 );
             }
+        }
+
+        // Issue #190 W4: real-data E4 shifted-deletion `-p` hole on NA24631 (`1:20095-20105`,
+        // `1:20099` behind `1:20098 CAG>C`): direct BAM read-coverage check proves `1:20099` is
+        // deeply covered, yet default `--compat=vardictjava` emits 0 rows at `1:20099` whereas
+        // `COMPAT_OFF` Switch 28 (`pileup_preserve_shifted_ref`) hydrates `A/A DP=139 VD=0`.
+        {
+            use noodles::sam::alignment::record::Cigar as _;
+            use vardictrust_core::config::CompatProfile;
+            use vardictrust_core::types::Pos1;
+
+            ensure_fastas_converted();
+            let droot = data_root();
+            let na24631_bam = droot.join(
+                "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24631_sorted.chr1.1000k.bam",
+            );
+            let na24631_ref = droot.join("VarDictJava/testdata/fastas/GRCh37.fa");
+            let target_hole = Pos1(20_099);
+
+            let mut reader = noodles::bam::io::indexed_reader::Builder::default()
+                .build_from_path(&na24631_bam)
+                .expect("open NA24631 indexed BAM");
+            let bam_header = reader.read_header().expect("read NA24631 BAM header");
+            let query_region: noodles::core::Region =
+                format!("1:{}-{}", target_hole.0, target_hole.0)
+                    .parse()
+                    .expect("parse 1:20099-20099");
+            let mut covering_primary_reads = 0usize;
+            for rec in reader
+                .query(&bam_header, &query_region)
+                .expect("query NA24631 1:20099")
+                .records()
+            {
+                let rec = rec.expect("decode NA24631 BAM record");
+                let flags = rec.flags();
+                if flags.is_unmapped() || flags.is_secondary() || flags.is_supplementary() {
+                    continue;
+                }
+                if let Some(Ok(start_pos)) = rec.alignment_start() {
+                    let span = rec.cigar().alignment_span().expect("alignment span");
+                    let start1 = start_pos.get() as u32;
+                    let end1 = start1.saturating_add(span as u32).saturating_sub(1);
+                    if start1 <= target_hole.0 && target_hole.0 <= end1 {
+                        covering_primary_reads += 1;
+                    }
+                }
+            }
+            assert!(
+                covering_primary_reads >= 100,
+                "NA24631 BAM must have >=100 primary reads physically spanning 1:20099 (proving E4 hole, not NO_READS), got {covering_primary_reads}"
+            );
+
+            let w4_base = Config {
+                reference: na24631_ref.to_string_lossy().into_owned(),
+                bam: na24631_bam.to_string_lossy().into_owned(),
+                sample: "NA24631".to_string(),
+                sample_explicit: true,
+                region: Some("1:20095-20105".to_string()),
+                pileup: true,
+                threads: 1,
+                ..Config::default()
+            };
+            let w4_vj = normalize_var_rows(
+                &run_core_var(&Config {
+                    compat: COMPAT_VARDICTJAVA_1_8_3,
+                    ..w4_base.clone()
+                })
+                .expect("NA24631 default -p"),
+                36,
+            );
+            assert!(
+                w4_vj.iter().any(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c[2] == "1"
+                        && c[3] == "20098"
+                        && c[4] == "20100"
+                        && c[5] == "CAG"
+                        && c[6] == "C"
+                        && c[7] == "139"
+                        && c[8] == "30"
+                }),
+                "expected 1:20098 CAG>C deletion (DP=139, VD=30) in NA24631 default -p"
+            );
+            assert_eq!(
+                w4_vj
+                    .iter()
+                    .filter(|r| r.split('\t').nth(3) == Some("20099"))
+                    .count(),
+                0,
+                "default VarDictJava -p must exhibit E4 shifted-deletion hole (0 rows at 1:20099)"
+            );
+
+            let w4_off = normalize_var_rows(
+                &run_core_var(&Config {
+                    compat: COMPAT_OFF,
+                    ..w4_base.clone()
+                })
+                .expect("NA24631 COMPAT_OFF -p"),
+                36,
+            );
+            let off_20099: Vec<Vec<&str>> = w4_off
+                .iter()
+                .map(|r| r.split('\t').collect::<Vec<&str>>())
+                .filter(|c| c[2] == "1" && c[3] == "20099")
+                .collect();
+            assert_eq!(
+                off_20099.len(),
+                1,
+                "COMPAT_OFF Switch 28 must hydrate exactly 1 ref row at 1:20099, got: {off_20099:?}"
+            );
+            assert_eq!(off_20099[0][4], "20099");
+            assert_eq!(off_20099[0][5], "A");
+            assert_eq!(off_20099[0][6], "A");
+            assert_eq!(off_20099[0][7], "139");
+            assert_eq!(off_20099[0][8], "0");
+
+            // Leave-one-out proof that Switch 28 (`pileup_preserve_shifted_ref`, index 27) owns hydration:
+            let w4_no_sw28 = normalize_var_rows(
+                &run_core_var(&Config {
+                    compat: CompatProfile::without_switch(27).expect("without Switch 28"),
+                    ..w4_base
+                })
+                .expect("NA24631 without Switch 28 -p"),
+                36,
+            );
+            assert_eq!(
+                w4_no_sw28
+                    .iter()
+                    .filter(|r| r.split('\t').nth(3) == Some("20099"))
+                    .count(),
+                0,
+                "disabling Switch 28 (pileup_preserve_shifted_ref) must reproduce the 1:20099 hole"
+            );
         }
 
         // =========================================================================
@@ -18238,9 +18726,11 @@ mod vcf_all_alleles_and_compat_off {
 
     /// Real-data provenance: NIST GIAB `HG002` PacBio Revio HiFi `hg002_hifi_asm_10020969`
     /// (`chr20:10020969 C>A`, `PS:i:8903002`, `9` `HP=2` `REF=C` hypermethylated CCS reads vs
-    /// `6` `HP=1` `ALT=A` hypomethylated CCS reads), verifying `FORMAT/METH=0.7483,0.3783`,
-    /// `INFO/DMETH=-0.37`, `INFO/HAP=6,0;HPS=8903002`, `BAM == CRAM`, `Tiled == Untiled`, and
-    /// zero-warning `bcftools norm` compliance!
+    /// `6` `HP=1` `ALT=A` hypomethylated CCS reads, plus homozygous `chr20:10020980 G>A` across
+    /// all `15` verbatim CCS reads), verifying `FORMAT/METH=0.7483,0.3783`, `INFO/DMETH=-0.37`,
+    /// `INFO/HAP=6,0;HPS=8903002`, `BAM == CRAM`, `Tiled == Untiled`, zero-warning `bcftools norm`
+    /// compliance, and Issue `#188` T1 (`RD=0, VD>0` -> integer `AD=0,VD`, leading-missing
+    /// `METH=.,x`, omitted `INFO/DMETH`)!
     #[test]
     fn task23_hg002_hifi_asm_10020969_cis_cpg_methylation_and_tiled_cram_parity() {
         use std::process::Command;
@@ -18317,6 +18807,41 @@ mod vcf_all_alleles_and_compat_off {
         assert!(
             cols[8].ends_with(":METH") && cols[9].ends_with(":0.7483,0.3783"),
             "expected FORMAT/METH=0.7483,0.3783 on chr20:10020969 C>A, got: {asm_row}"
+        );
+
+        // Issue #188 T1 (A2/A3): homozygous real HiFi SNV `chr20:10020980 G>A` (local 13333, all
+        // 15 reads ALT) must emit integer `AD=0,VD` (never `.,VD` for HTSJDK `decodeInts`),
+        // leading-missing `Number=R` `METH=.,<x>`, and omit `INFO/DMETH` when `RD == 0`.
+        let local_pos_980 = 10_020_980usize - (asm_ref.start1 - 1); // 13333
+        let hom_row = extract_variants(&vcf_untiled_bam)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_pos_980}\t.\tG\tA\t")))
+            .unwrap_or_else(|| {
+                panic!("expected homozygous chr20:10020980 G>A row at local {local_pos_980} in:\n{vcf_untiled_bam}")
+            });
+        let hcols: Vec<&str> = hom_row.split('\t').collect();
+        let hom_vd: u32 = vcf_format_field(hcols[8], hcols[9], "VD")
+            .parse()
+            .expect("VD int");
+        let hom_ad = vcf_format_field(hcols[8], hcols[9], "AD");
+        let hom_meth = vcf_format_field(hcols[8], hcols[9], "METH");
+        let (hom_ref_m, hom_alt_m) = hom_meth
+            .split_once(',')
+            .unwrap_or_else(|| panic!("expected two-element Number=R METH, got: {hom_row}"));
+        let hom_alt_m_val: f64 = hom_alt_m
+            .parse()
+            .unwrap_or_else(|e| panic!("expected finite alt METH float in {hom_row}: {e}"));
+        assert!(
+            hom_vd > 0 && hom_ad == format!("0,{hom_vd}"),
+            "Issue #188 T1 (A2): RD=0, VD>0 must emit integer AD=0,{hom_vd} (never .,VD), got AD={hom_ad} in {hom_row}"
+        );
+        assert!(
+            hom_ref_m == "." && (0.0..=1.0).contains(&hom_alt_m_val),
+            "Issue #188 T1 (A3): RD=0, VD>0 must emit leading-missing METH=.,<x>, got METH={hom_meth} in {hom_row}"
+        );
+        assert!(
+            !hcols[7].contains("DMETH="),
+            "Issue #188 T1: RD=0 must omit INFO/DMETH, got: {hom_row}"
         );
 
         if let Some(bcftools) = find_bcftools_bin() {
@@ -18407,7 +18932,9 @@ mod vcf_all_alleles_and_compat_off {
     /// Real-data provenance: NIST GIAB `HG008-T` ONT Dorado `C+h?;C+m?` (`hg008_ont_t_dmr_qmark`)
     /// vs `HG008-N` ONT Dorado `C+h.;C+m.` (`hg008_ont_n_dmr_dot`, `> 1,400` non-CpG cytosines)
     /// across the `chr20:10217087-10217506` CpG-island DMR (`REF hg008_ont_meth_dmr`, including
-    /// real tumor SNV `chr20:10217197 G>T`), plus missing/truncated `ML:B:C` safety (`METH=.,.`).
+    /// real tumor SNV `chr20:10217197 G>T` with Issue `#188` T2 normal `AD=2,0` + `METH=0.4386,.`,
+    /// `chr20:10217295` `ALT=.` single-element `AD=2` + `METH=0.4231`), plus missing/truncated
+    /// `ML:B:C` safety (`METH=.,.`).
     #[test]
     fn task23_hg008_ont_qmark_vs_dot_non_cpg_immunity_dmr_and_missing_ml_safety() {
         use vardictrust_core::config::WorkflowPreset;
@@ -18474,6 +19001,11 @@ mod vcf_all_alleles_and_compat_off {
             "HG008-T ?-mode CpG island must stay hypermethylated (>0.74/>0.85 under SAMtags /256.0), got T METH={t_meth}"
         );
         let n_ref_val = n_ref_m.parse::<f64>().unwrap();
+        let n_ad = vcf_format_field(pcols[8], pcols[10], "AD");
+        assert_eq!(
+            n_ad, "2,0",
+            "Issue #188 T2 (A2): HG008-N RD>0, VD=0 at chr20:10217197 G>T must emit integer AD=2,0, got: {paired_row}"
+        );
         assert!(
             (0.35..=0.55).contains(&n_ref_val) && n_alt_m == ".",
             "HG008-N .-mode CpG island must report ~0.42 (immune to >1400 non-CpG 0s) and '.' on 0-VD alt, got N METH={n_meth}"
@@ -18498,12 +19030,17 @@ mod vcf_all_alleles_and_compat_off {
         let pil_row = extract_variants(&n_pileup_vcf).into_iter().next().unwrap();
         let pil_cols: Vec<&str> = pil_row.split('\t').collect();
         assert_eq!(pil_cols[4], ".");
+        assert_eq!(
+            vcf_format_field(pil_cols[8], pil_cols[9], "AD"),
+            "2",
+            "Issue #188 T2 (A2/Sw30): ALT='.' at chr20:10217295 must emit single-element integer AD=2: {pil_row}"
+        );
         assert!(
             !pil_cols[7].contains("DMETH="),
             "ALT='.' reference pileup row must omit INFO/DMETH: {pil_row}"
         );
         assert_eq!(
-            pil_cols[9].rsplit(':').next().unwrap(),
+            vcf_format_field(pil_cols[8], pil_cols[9], "METH"),
             "0.4231",
             "ALT='.' Number=R FORMAT/METH must emit single ref_cis value 0.4231: {pil_row}"
         );
@@ -19262,6 +19799,11 @@ mod vcf_all_alleles_and_compat_off {
     ///   `fixtures/v120/v120_real_loci.tsv.gz`), verifying immutable version-pinned
     ///   `CompatTarget::{V1_1, V1_2}` profiles (`32` switches `1..=32` vs `50` switches `1..=50`)
     ///   and `##VarDictRustCompat={v1.1|v1.2|off}` VCF headers vs default `--compat=vardictjava`.
+    /// - Git-tracked `VarDictJava/.../integrationtests/NA24385_chr_20_20156208_20234556.bam`
+    ///   (`GRCh37.fa`, `20:20159322 TC>CCG` `&`-insertion Complex: Switch 43 `AD=0,58` +
+    ///   `REFBIAS=0:0` under `V1_2`/`OFF` vs `AD=75,58` + `REFBIAS=38:37` under `VJ`, Issue `#188` T3).
+    /// - Git-tracked `VarDictJava/.../integrationtests/Colo829.chr20.DUPDiscSV.bam`
+    ///   (`hg19.fa`, `chr20:47131169 CCCA>TGCG` non-`&` Complex baseline `AD=10,9`, Issue `#188` T3).
     #[test]
     fn task31_compat_v1_1_and_v1_2_pinned_profiles_and_vcf_headers() {
         use vardictrust_core::config::parse_compat_target;
@@ -19336,6 +19878,97 @@ mod vcf_all_alleles_and_compat_off {
             extract_variants(&vcf_off),
             "in PR 4 (50 switches), --compat=v1.2 and --compat=off variant rows must match identically"
         );
+
+        // Issue #188 T3: Switch 43 `&`-insertion Complex REF depth lock (`NA24385` `20:20159322
+        // TC>CCG`) vs frozen 50-switch non-`&` Complex baseline (`Colo829` `chr20:47131169 CCCA>TGCG`).
+        ensure_fastas_converted();
+        let droot = data_root();
+        let na24385_base = Config {
+            reference: droot
+                .join("VarDictJava/testdata/fastas/GRCh37.fa")
+                .to_string_lossy()
+                .into_owned(),
+            bam: droot
+                .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_20_20156208_20234556.bam")
+                .to_string_lossy()
+                .into_owned(),
+            sample: "NA24385".to_string(),
+            sample_explicit: true,
+            region: Some("20:20159250-20159400".to_string()),
+            freq: 0.01,
+            af_threshold: 0.01,
+            threads: 1,
+            ..Config::default()
+        };
+        let find_na24385_row = |compat: vardictrust_core::config::CompatProfile| -> String {
+            let vcf = run_core_vcf(&Config {
+                compat,
+                ..na24385_base.clone()
+            })
+            .expect("NA24385 20:20159322 VCF");
+            extract_variants(&vcf)
+                .into_iter()
+                .find(|r| r.starts_with("20\t20159322\t.\tTC\tCCG\t"))
+                .unwrap_or_else(|| panic!("expected 20:20159322 TC>CCG row in:\n{vcf}"))
+        };
+        let na_vj = find_na24385_row(COMPAT_VARDICTJAVA_1_8_3);
+        let na_v12 = find_na24385_row(vardictrust_core::config::COMPAT_V1_2);
+        let na_off = find_na24385_row(COMPAT_OFF);
+        let na_vj_cols: Vec<&str> = na_vj.split('\t').collect();
+        let na_v12_cols: Vec<&str> = na_v12.split('\t').collect();
+        assert!(
+            na_vj_cols[7].contains(";REFBIAS=38:37;")
+                && vcf_format_field(na_vj_cols[8], na_vj_cols[9], "AD") == "75,58",
+            "default --compat=vardictjava must replicate base-1 AD=75,58 and REFBIAS=38:37 on 20:20159322 TC>CCG, got: {na_vj}"
+        );
+        assert!(
+            na_v12_cols[7].contains(";REFBIAS=0:0;")
+                && vcf_format_field(na_v12_cols[8], na_v12_cols[9], "AD") == "0,58",
+            "Switch 43 under --compat=v1.2 must emit integer AD=0,58 and REFBIAS=0:0 on 20:20159322 TC>CCG, got: {na_v12}"
+        );
+        assert_eq!(
+            na_v12, na_off,
+            "--compat=v1.2 and --compat=off must agree identically on 20:20159322 TC>CCG"
+        );
+
+        let colo_base = Config {
+            reference: droot
+                .join("VarDictJava/testdata/fastas/hg19.fa")
+                .to_string_lossy()
+                .into_owned(),
+            bam: droot
+                .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829.chr20.DUPDiscSV.bam")
+                .to_string_lossy()
+                .into_owned(),
+            sample: "COLO829".to_string(),
+            sample_explicit: true,
+            region: Some("chr20:47131100-47131250".to_string()),
+            freq: 0.01,
+            af_threshold: 0.01,
+            threads: 1,
+            ..Config::default()
+        };
+        for (label, compat) in [
+            ("vardictjava", COMPAT_VARDICTJAVA_1_8_3),
+            ("v1.2", vardictrust_core::config::COMPAT_V1_2),
+            ("off", COMPAT_OFF),
+        ] {
+            let vcf = run_core_vcf(&Config {
+                compat,
+                ..colo_base.clone()
+            })
+            .expect("Colo829 chr20:47131169 VCF");
+            let row = extract_variants(&vcf)
+                .into_iter()
+                .find(|r| r.starts_with("chr20\t47131169\t.\tCCCA\tTGCG\t"))
+                .unwrap_or_else(|| panic!("expected chr20:47131169 CCCA>TGCG row ({label})"));
+            let cols: Vec<&str> = row.split('\t').collect();
+            assert_eq!(
+                vcf_format_field(cols[8], cols[9], "AD"),
+                "10,9",
+                "Colo829 chr20:47131169 CCCA>TGCG non-& Complex baseline must preserve AD=10,9 under {label}, got: {row}"
+            );
+        }
     }
 
     /// Real-data provenance:
