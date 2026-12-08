@@ -11,10 +11,11 @@
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 50 [`config::CompatProfile`] accuracy,
+//!   ([`config::CompatTarget::Off`]) enables all 53 [`config::CompatProfile`] accuracy,
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
 //!   overlap/`dlen` matching, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `BND` VCFv4.2/v4.3 interop), `=`/`X` (`--eqx`) CIGAR,
-//!   UMI consensus BAM (`consensus_bam_compat`), and Wave-8 (`Issue #160`) calling/statistical
+//!   UMI consensus BAM (`consensus_bam_compat` & `consensus_n_exempt_with_include_n`), Wave-8 (`Issue #160`),
+//!   and `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`) calling/statistical
 //!   fixes, and stamps `##VarDictRustCompat=off`
 //!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
 //!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.
@@ -57,6 +58,7 @@
 
 pub mod bam;
 pub mod cigar;
+pub(crate) mod complex_ref;
 pub mod config;
 pub mod counters;
 pub mod hotspot;
@@ -107,10 +109,6 @@ pub const MAX_TILE_SIZE: u32 = 500_000_000;
 /// as tiles advance monotonically, keeping deduplication continuously active across
 /// whole-chromosome split runs without an arbitrary row-count cutoff.
 const SPLIT_VAR_RETENTION_WINDOW_BP: i32 = 200_000;
-
-/// Maximum forward gap (`16,384 bp`, `M-DOCUMENTED-MAGIC`) across which pre-tile `-t` (`dedup`)
-/// `ext_feed` reuses an already-open [`crate::bam::RecordFeed`] before re-seeking via `.bai`/`.crai`.
-const EXT_FEED_REUSE_MAX_GAP_BP: u32 = 16_384;
 
 /// Bounded upstream FASTA chunk size (`16,384 bp`, `M-DOCUMENTED-MAGIC`) fetched on demand
 /// by [`ensure_left_align_ref_chunks`] when a `Switch 35` (`canonical_vcf_complex_left_align`)
@@ -598,15 +596,22 @@ fn dedup_simple_seam_owned_vec(
     config: &config::Config,
     items: Vec<(bool, i32, crate::variations::Variant)>,
 ) -> Vec<(i32, crate::variations::Variant)> {
-    if items.len() <= 1 {
-        return items.into_iter().map(|(_, orig, v)| (orig, v)).collect();
+    if items.is_empty() {
+        return Vec::new();
     }
     let mut keep_flags = vec![true; items.len()];
-    if items.iter().any(|(owned, _, _)| !*owned) {
+    for (idx, (owned, _, v)) in items.iter().enumerate() {
+        if !*owned && v.bypasses_post_norm_dedup(config.pileup) {
+            if let Some(slot) = keep_flags.get_mut(idx) {
+                *slot = false;
+            }
+        }
+    }
+    if items.len() > 1 && items.iter().any(|(owned, _, _)| !*owned) {
         let mut owned_index: rustc_hash::FxHashMap<(i32, i32, &str, &str), Vec<usize>> =
             rustc_hash::FxHashMap::default();
         for (o_idx, (o_owned, _, o_var)) in items.iter().enumerate() {
-            if !*o_owned || o_var.null_record {
+            if !*o_owned || o_var.bypasses_post_norm_dedup(config.pileup) {
                 continue;
             }
             let o_sv_end = if o_var.var_allele.starts_with('<') {
@@ -626,7 +631,7 @@ fn dedup_simple_seam_owned_vec(
         }
         if !owned_index.is_empty() {
             for (idx, (owned, _, cand)) in items.iter().enumerate() {
-                if *owned || cand.null_record {
+                if *owned || cand.bypasses_post_norm_dedup(config.pileup) {
                     continue;
                 }
                 let cand_sv_end = if cand.var_allele.starts_with('<') {
@@ -670,10 +675,10 @@ fn dedup_simple_seam_owned_vec(
     owned_out.extend(unowned_out);
     let mut out = owned_out;
     crate::variations::dedup_post_norm_vec(&mut out, |(_, v)| {
-        (!v.null_record).then_some((0u8, v, v))
+        (!v.bypasses_post_norm_dedup(config.pileup)).then_some((0u8, v, v))
     });
     if config.compat.coordinate_sorted_vars {
-        out.sort_by_key(|(_, v)| v.start_pos);
+        out.sort_by_key(|&(orig, ref v)| v.effective_sort_pos(orig));
     }
     out
 }
@@ -702,11 +707,18 @@ fn finalize_somatic_seam_owned_vec(
         return Vec::new();
     }
     let mut keep_flags = vec![true; items.len()];
+    for (idx, (owned, _, u_sv)) in items.iter().enumerate() {
+        if !*owned && u_sv.variant1.bypasses_post_norm_dedup(config.pileup) {
+            if let Some(slot) = keep_flags.get_mut(idx) {
+                *slot = false;
+            }
+        }
+    }
     if items.len() > 1 && items.iter().any(|(owned, _, _)| !*owned) {
         let mut owned_index: rustc_hash::FxHashMap<(i32, i32, &str, &str), Vec<usize>> =
             rustc_hash::FxHashMap::default();
         for (o_idx, (o_owned, _, o_sv)) in items.iter().enumerate() {
-            if !*o_owned || o_sv.variant1.null_record {
+            if !*o_owned || o_sv.variant1.bypasses_post_norm_dedup(config.pileup) {
                 continue;
             }
             let o_sv_end = if o_sv.variant1.var_allele.starts_with('<') {
@@ -726,7 +738,7 @@ fn finalize_somatic_seam_owned_vec(
         }
         if !owned_index.is_empty() {
             for (idx, (owned, _, u_sv)) in items.iter().enumerate() {
-                if *owned || u_sv.variant1.null_record {
+                if *owned || u_sv.variant1.bypasses_post_norm_dedup(config.pileup) {
                     continue;
                 }
                 let u_sv_end = if u_sv.variant1.var_allele.starts_with('<') {
@@ -794,7 +806,7 @@ fn finalize_somatic_seam_owned_vec(
     crate::postprocess::somatic::finalize_somatic_post_passes_tagged(config, splice, &mut out);
     apply_normal_sa_vetoes_tagged(&mut out, vetoes, config);
     if config.compat.coordinate_sorted_vars {
-        out.sort_by_key(|(_, sv)| sv.variant1.start_pos);
+        out.sort_by_key(|&(orig, ref sv)| sv.variant1.effective_sort_pos(orig));
     }
     out
 }
@@ -859,18 +871,122 @@ fn build_simple_split_var_identities(
 fn build_simple_seam_split_var_identities(
     variants: &[(i32, crate::variations::Variant)],
 ) -> Vec<SplitVarIdentity> {
-    variants
-        .iter()
-        .map(|(origin_pos, v)| SplitVarIdentity {
-            origin_pos: *origin_pos,
-            start_pos: v.start_pos,
-            end_pos: v.symbolic_sv_discriminant(),
-            ref_allele: v.ref_allele.clone(),
-            var_allele: v.var_allele.clone(),
-            null_record: v.null_record,
-            companion_kind: 0,
-        })
-        .collect()
+    if !variants.iter().any(|(_, v)| v.is_pos0_pileup_companion()) {
+        return variants
+            .iter()
+            .map(|(origin_pos, v)| SplitVarIdentity {
+                origin_pos: *origin_pos,
+                start_pos: v.start_pos,
+                end_pos: v.symbolic_sv_discriminant(),
+                ref_allele: v.ref_allele.clone(),
+                var_allele: v.var_allele.clone(),
+                null_record: v.null_record,
+                companion_kind: 0,
+            })
+            .collect();
+    }
+
+    let mut pos0_origins: rustc_hash::FxHashMap<i32, Option<usize>> =
+        rustc_hash::FxHashMap::default();
+    for (origin_pos, v) in variants {
+        if v.is_pos0_pileup_companion() {
+            pos0_origins.entry(*origin_pos).or_insert(None);
+        }
+    }
+    for (idx, (origin_pos, v)) in variants.iter().enumerate() {
+        if !v.null_record && !v.is_pos0_pileup_companion() {
+            if let Some(slot) = pos0_origins.get_mut(origin_pos) {
+                if slot.is_none() {
+                    *slot = Some(idx);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(variants.len());
+    let mut idx = 0;
+    while idx < variants.len() {
+        if let (Some((o0, v0)), Some((o1, v1)), Some((o2, v2))) = (
+            variants.get(idx),
+            variants.get(idx + 1),
+            variants.get(idx + 2),
+        ) {
+            if o0 == o1
+                && o1 == o2
+                && v0.null_record
+                && v1.is_pos0_pileup_companion()
+                && !v2.null_record
+                && !v2.is_pos0_pileup_companion()
+            {
+                let origin_pos = *o0;
+                let s_pos = v2.start_pos;
+                let e_pos = v2.symbolic_sv_discriminant();
+                for kind in [1u8, 2u8, 0u8] {
+                    out.push(SplitVarIdentity {
+                        origin_pos,
+                        start_pos: s_pos,
+                        end_pos: e_pos,
+                        ref_allele: v2.ref_allele.clone(),
+                        var_allele: v2.var_allele.clone(),
+                        null_record: kind == 1,
+                        companion_kind: kind,
+                    });
+                }
+                idx += 3;
+                continue;
+            }
+        }
+        if let Some((origin_pos, v)) = variants.get(idx) {
+            if let Some(&v2_idx_opt) = pos0_origins.get(origin_pos) {
+                let (s_pos, e_pos, r_all, v_all) = match v2_idx_opt.and_then(|vi| variants.get(vi))
+                {
+                    Some((_, v2)) => (
+                        v2.start_pos,
+                        v2.symbolic_sv_discriminant(),
+                        v2.ref_allele.clone(),
+                        v2.var_allele.clone(),
+                    ),
+                    None => (*origin_pos, 0, String::new(), String::new()),
+                };
+                if v.null_record {
+                    out.push(SplitVarIdentity {
+                        origin_pos: *origin_pos,
+                        start_pos: s_pos,
+                        end_pos: e_pos,
+                        ref_allele: r_all,
+                        var_allele: v_all,
+                        null_record: true,
+                        companion_kind: 1,
+                    });
+                    idx += 1;
+                    continue;
+                } else if v.is_pos0_pileup_companion() {
+                    out.push(SplitVarIdentity {
+                        origin_pos: *origin_pos,
+                        start_pos: s_pos,
+                        end_pos: e_pos,
+                        ref_allele: r_all,
+                        var_allele: v_all,
+                        null_record: false,
+                        companion_kind: 2,
+                    });
+                    idx += 1;
+                    continue;
+                }
+            }
+            out.push(SplitVarIdentity {
+                origin_pos: *origin_pos,
+                start_pos: v.start_pos,
+                end_pos: v.symbolic_sv_discriminant(),
+                ref_allele: v.ref_allele.clone(),
+                var_allele: v.var_allele.clone(),
+                null_record: v.null_record,
+                companion_kind: 0,
+            });
+        }
+        idx += 1;
+    }
+    out
 }
 
 /// Cross-tile `.var` and `--vcf-all-alleles` deduplicator using stable variant identity,
@@ -1394,145 +1510,22 @@ fn run_pipeline_on_records_ext_with_sa(
 
         if feed.next_into(&mut r)? {
             // Issue F Part C (`> 1 Mbp` tile boundary `-t` / `dedup` continuity):
-            // `RecordPreprocessor.duplicates` is scoped to the current `alignment_start`
-            // (`first_matching_position`). When a non-initial tile starts at `pileup_region.start > orig_start`
-            // and an overlapping read starts at `target_pos < pileup_region.start`, an earlier read
-            // at the same `target_pos` whose alignment ended `< pileup_region.start` would have been seen
-            // by the untiled parent-region query and seeded `duplicates` at `target_pos`. Re-opening from
-            // `target_pos.max(orig_start)` visits the complete same-start group at `target_pos` and breaks
-            // immediately once `alignment_start > Some(target_pos)`, so a `25 kbp` long-read halo never
-            // scans non-overlapping reads past `target_pos` on sorted BAMs.
-            let mut r_ext = crate::bam::SamRecord::new();
-            let mut hydrated_pre_pos: Option<u32> = None;
-            let mut max_hydrated_pre_pos: u32 = 0;
-            let mut ext_feed_opt: Option<crate::bam::RecordFeed> = None;
-            let mut peeked_ext: Option<crate::bam::SamRecord> = None;
+            // share `PreWindowDedupHydrator` with `complex_ref.rs` so same-start duplicate
+            // groups crossing `pileup_region.start > orig_start` are replayed identically.
+            let mut dedup_hydrator = crate::complex_ref::PreWindowDedupHydrator::new();
             loop {
-                let mut handled_via_ext = false;
-                if config.dedup {
-                    if let (Some(orig_start), Some(first_pos), Some(bam_path)) =
-                        (parent_original_start, r.alignment_start, bam_paths.get(idx))
-                    {
-                        if pileup_region.start.0 > orig_start.0
-                            && first_pos.0 < pileup_region.start.0
-                        {
-                            if hydrated_pre_pos == Some(first_pos.0) {
-                                handled_via_ext = true;
-                            } else if first_pos.0 <= max_hydrated_pre_pos {
-                                ext_feed_opt = None;
-                                peeked_ext = None;
-                                hydrated_pre_pos = None;
-                            } else {
-                                let reuse_open = match (
-                                    ext_feed_opt.is_some(),
-                                    peeked_ext.as_ref().and_then(|pr| pr.alignment_start),
-                                ) {
-                                    (true, Some(cur_p)) => {
-                                        cur_p.0 <= first_pos.0
-                                            && first_pos.0 - cur_p.0 <= EXT_FEED_REUSE_MAX_GAP_BP
-                                    }
-                                    _ => false,
-                                };
-                                if !reuse_open {
-                                    let ext_start_1 = first_pos.0.max(orig_start.0);
-                                    let ext_query_start =
-                                        crate::types::Pos1(ext_start_1).to_zero_based();
-                                    let ext_query_end = crate::types::Pos0(
-                                        pileup_region.start.0.saturating_sub(1).max(ext_start_1),
-                                    );
-                                    ext_feed_opt =
-                                        Some(crate::bam::query_region_iter_with_prefilter(
-                                            Path::new(bam_path),
-                                            chr,
-                                            ext_query_start,
-                                            ext_query_end,
-                                            config,
-                                            prefilter,
-                                        )?);
-                                    peeked_ext = None;
-                                }
-                                let mut stop_at_gt = false;
-                                let mut seen_eq = false;
-                                if let Some(pr) = peeked_ext.take() {
-                                    match pr.alignment_start {
-                                        Some(p) if p.0 < first_pos.0 => {}
-                                        Some(p) if p.0 == first_pos.0 => {
-                                            seen_eq = true;
-                                            handle_record(
-                                                &pr,
-                                                &mut preprocessor,
-                                                &mut parser,
-                                                &mut any_passed,
-                                            )?;
-                                        }
-                                        Some(_) => {
-                                            peeked_ext = Some(pr);
-                                            stop_at_gt = true;
-                                        }
-                                        None => {
-                                            ext_feed_opt = None;
-                                            stop_at_gt = true;
-                                        }
-                                    }
-                                }
-                                if !stop_at_gt {
-                                    if let Some(ext_feed) = ext_feed_opt.as_mut() {
-                                        let mut hit_eof = true;
-                                        let mut broke_unsorted = false;
-                                        while ext_feed.next_into(&mut r_ext)? {
-                                            let Some(p) = r_ext.alignment_start else {
-                                                break;
-                                            };
-                                            if seen_eq && p.0 != first_pos.0 {
-                                                if p.0 > first_pos.0 {
-                                                    peeked_ext = Some(std::mem::replace(
-                                                        &mut r_ext,
-                                                        crate::bam::SamRecord::new(),
-                                                    ));
-                                                    hit_eof = false;
-                                                } else {
-                                                    broke_unsorted = true;
-                                                }
-                                                break;
-                                            }
-                                            if p.0 < first_pos.0 {
-                                                continue;
-                                            }
-                                            if p.0 > first_pos.0 {
-                                                peeked_ext = Some(std::mem::replace(
-                                                    &mut r_ext,
-                                                    crate::bam::SamRecord::new(),
-                                                ));
-                                                hit_eof = false;
-                                                break;
-                                            }
-                                            seen_eq = true;
-                                            handle_record(
-                                                &r_ext,
-                                                &mut preprocessor,
-                                                &mut parser,
-                                                &mut any_passed,
-                                            )?;
-                                        }
-                                        if hit_eof || broke_unsorted {
-                                            ext_feed_opt = None;
-                                            if broke_unsorted {
-                                                peeked_ext = None;
-                                            }
-                                        }
-                                    }
-                                }
-                                hydrated_pre_pos = Some(first_pos.0);
-                                max_hydrated_pre_pos = max_hydrated_pre_pos.max(first_pos.0);
-                                handled_via_ext = seen_eq;
-                            }
-                        } else if hydrated_pre_pos.is_some() {
-                            hydrated_pre_pos = None;
-                            ext_feed_opt = None;
-                            peeked_ext = None;
-                        }
-                    }
-                }
+                let handled_via_ext = dedup_hydrator.maybe_hydrate_record(
+                    &r,
+                    parent_original_start.map(|p| p.0),
+                    pileup_region.start.0,
+                    bam_paths.get(idx).map(String::as_str),
+                    chr,
+                    config,
+                    prefilter,
+                    |ext_rec| {
+                        handle_record(ext_rec, &mut preprocessor, &mut parser, &mut any_passed)
+                    },
+                )?;
                 if !handled_via_ext {
                     handle_record(&r, &mut preprocessor, &mut parser, &mut any_passed)?;
                 }
@@ -2629,8 +2622,7 @@ fn stream_band_sequential(
         if !overlaps_reg {
             continue;
         }
-        let exempt_consensus_n =
-            config.compat.consensus_bam_compat && !config.include_n && r.consensus_depth.is_some();
+        let exempt_consensus_n = config.exempt_consensus_n(r.consensus_depth.is_some());
         let insertion_deletion_length =
             crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
         if let Some(nm_val) = r.nm {
@@ -2906,8 +2898,7 @@ fn scan_band_candidates(
             continue;
         }
 
-        let exempt_consensus_n =
-            config.compat.consensus_bam_compat && !config.include_n && r.consensus_depth.is_some();
+        let exempt_consensus_n = config.exempt_consensus_n(r.consensus_depth.is_some());
         let insertion_deletion_length =
             crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
         if let Some(nm_val) = r.nm {
@@ -3509,9 +3500,7 @@ fn scan_multi_tile_max_read_lengths(
                 continue;
             }
 
-            let exempt_consensus_n = config.compat.consensus_bam_compat
-                && !config.include_n
-                && r.consensus_depth.is_some();
+            let exempt_consensus_n = config.exempt_consensus_n(r.consensus_depth.is_some());
             let insertion_deletion_length =
                 crate::cigar::parse::get_insertion_deletion_length(&r.cigar);
             if let Some(nm_val) = r.nm {
@@ -7586,8 +7575,10 @@ fn run_with_writer_inner<W: EngineWriter>(
         }
     }
 
-    let seam_reconcile_simple =
-        !config.splice && !config.pileup && crate::variations::canonical_left_align_enabled(config);
+    let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    let seam_reconcile_simple = !config.splice
+        && pileup_left_align_ok
+        && crate::variations::canonical_left_align_enabled(config);
     let mut vcf_acc: SpillableVcfAccumulator<RawVcfCandidate> =
         SpillableVcfAccumulator::from_config(config);
     let mut split_var_deduper: SplitVarDeduper<String> = SplitVarDeduper::default();
@@ -7848,7 +7839,7 @@ fn run_with_writer_inner<W: EngineWriter>(
                 &chromosomes_lengths_clone,
                 &config_clone,
             );
-            let aligned_variants = if !config_clone.bam.contains('|')
+            let mut aligned_variants = if !config_clone.bam.contains('|')
                 && !config_clone.pileup
                 && !config_clone.debug
                 && config_clone.amplicon.is_none()
@@ -7872,6 +7863,21 @@ fn run_with_writer_inner<W: EngineWriter>(
                     &mut reference,
                     &builder_region.chr,
                     [&aligned_variants],
+                    &config_clone,
+                    &chromosomes_lengths_clone,
+                )?;
+            }
+            if config_clone.compat.complex_non_conflicting_ref_depth {
+                crate::complex_ref::refresh_complex_ref_depths(
+                    &bam_list,
+                    &builder_region.chr,
+                    &builder_region,
+                    None,
+                    &mut reference,
+                    &mut aligned_variants,
+                    &[],
+                    var_data.max_read_length,
+                    parent_active_bams,
                     &config_clone,
                     &chromosomes_lengths_clone,
                 )?;
@@ -8172,15 +8178,16 @@ fn run_with_writer_inner<W: EngineWriter>(
                         let hold_from = combined
                             .iter()
                             .filter(|item| {
-                                item.1 >= raw_hold_from || item.2.start_pos >= raw_hold_from
+                                let eff_pos = item.2.effective_sort_pos(item.1);
+                                item.1 >= raw_hold_from || eff_pos >= raw_hold_from
                             })
-                            .map(|item| item.2.start_pos)
+                            .map(|item| item.2.effective_sort_pos(item.1))
                             .min()
                             .map_or(raw_hold_from, |min_s| raw_hold_from.min(min_s));
                         let mut ready = Vec::with_capacity(combined.len());
                         let mut next_held = Vec::new();
                         for item in combined {
-                            if item.2.start_pos >= hold_from {
+                            if item.2.effective_sort_pos(item.1) >= hold_from {
                                 next_held.push(item);
                             } else {
                                 ready.push(item);
@@ -8389,7 +8396,31 @@ fn process_amplicon_region_bams(
 
     let builder =
         crate::tovars::ToVarsBuilder::new(&reference, &builder_region, chromosomes_lengths, config);
-    let aligned = builder.build_aligned_variants(&var_data);
+    let mut aligned = builder.build_aligned_variants(&var_data);
+    if config.compat.complex_non_conflicting_ref_depth {
+        if crate::variations::canonical_left_align_enabled(config) {
+            ensure_left_align_ref_chunks(
+                &mut reference,
+                &builder_region.chr,
+                [&aligned],
+                config,
+                chromosomes_lengths,
+            )?;
+        }
+        crate::complex_ref::refresh_complex_ref_depths(
+            bam_list,
+            &builder_region.chr,
+            &builder_region,
+            Some(region),
+            &mut reference,
+            &mut aligned,
+            &[],
+            var_data.max_read_length,
+            None,
+            config,
+            chromosomes_lengths,
+        )?;
+    }
     Ok((aligned, var_data.splice, var_data.max_read_length))
 }
 
@@ -9124,7 +9155,8 @@ fn run_somatic<W: EngineWriter>(
         }
     }
 
-    let seam_reconcile_somatic = !config.pileup
+    let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    let seam_reconcile_somatic = pileup_left_align_ok
         && (crate::variations::canonical_left_align_enabled(config)
             || config.compat.somatic_reconcile_split_alleles);
     let mut vcf_acc: SpillableVcfAccumulator<SomaticVcfCandidate> =
@@ -9720,6 +9752,7 @@ fn run_somatic<W: EngineWriter>(
             bams_for_combine.extend(bam2_bams_for_combine.iter().cloned());
             let config_for_combine = config_clone.clone();
             let chr_lens_for_combine = chromosomes_lengths_clone.clone();
+            let parent_builder_region = builder_region.clone();
             let pipeline_fn =
                 |combine_region: &crate::regions::Region,
                  splice_set: &mut rustc_hash::FxHashSet<String>,
@@ -9757,15 +9790,46 @@ fn run_somatic<W: EngineWriter>(
                         &chr_lens_for_combine,
                         &config_for_combine,
                     );
-                    if use_compact_somatic_ref_mode {
-                        Ok(builder.build_vars_at_position_with_ref_mode(
+                    let vars_opt = if use_compact_somatic_ref_mode {
+                        builder.build_vars_at_position_with_ref_mode(
                             &var_data,
                             target_pos,
                             crate::tovars::RefSiteMode::DropAll,
-                        ))
+                        )
                     } else {
-                        Ok(builder.build_vars_at_position(&var_data, target_pos))
+                        builder.build_vars_at_position(&var_data, target_pos)
+                    };
+                    if config_for_combine.compat.complex_non_conflicting_ref_depth {
+                        if let Some(vars_at_pos) = vars_opt {
+                            let mut single_map = crate::javamap::JavaHashMap::new();
+                            single_map.insert(target_pos, vars_at_pos);
+                            if crate::variations::canonical_left_align_enabled(&config_for_combine)
+                            {
+                                ensure_left_align_ref_chunks(
+                                    &mut pipeline_ref,
+                                    &combine_region.chr,
+                                    [&single_map],
+                                    &config_for_combine,
+                                    &chr_lens_for_combine,
+                                )?;
+                            }
+                            crate::complex_ref::refresh_complex_ref_depths(
+                                &bams_for_combine,
+                                &combine_region.chr,
+                                &parent_builder_region,
+                                None,
+                                &mut pipeline_ref,
+                                &mut single_map,
+                                &[],
+                                *max_rl,
+                                None,
+                                &config_for_combine,
+                                &chr_lens_for_combine,
+                            )?;
+                            return Ok(single_map.remove(&target_pos));
+                        }
                     }
+                    Ok(vars_opt)
                 };
 
             let chr_strict_slice = strict_chr_bounds_clone
@@ -9779,6 +9843,52 @@ fn run_somatic<W: EngineWriter>(
                     &mut reference,
                     &builder_region.chr,
                     [&aligned1, &aligned2],
+                    &config_clone,
+                    &chromosomes_lengths_clone,
+                )?;
+            }
+            if config_clone.compat.complex_non_conflicting_ref_depth {
+                crate::complex_ref::ensure_complex_repeat_ref_bounds(
+                    &mut reference,
+                    &builder_region.chr,
+                    [&aligned1, &aligned2],
+                    &config_clone,
+                    &chromosomes_lengths_clone,
+                )?;
+                let ref_ctx_sw52 = Some((&reference, builder_region.chr.as_str(), chr_len_i32));
+                let spans_from_1 = crate::complex_ref::collect_counterpart_complex_spans(
+                    &aligned1,
+                    ref_ctx_sw52,
+                    &config_clone,
+                );
+                let spans_from_2 = crate::complex_ref::collect_counterpart_complex_spans(
+                    &aligned2,
+                    ref_ctx_sw52,
+                    &config_clone,
+                );
+                crate::complex_ref::refresh_complex_ref_depths(
+                    &bam1_bams,
+                    &builder_region.chr,
+                    &builder_region,
+                    None,
+                    &mut reference,
+                    &mut aligned1,
+                    &spans_from_2,
+                    max_read_length_bam1,
+                    active1,
+                    &config_clone,
+                    &chromosomes_lengths_clone,
+                )?;
+                crate::complex_ref::refresh_complex_ref_depths(
+                    &bam2_bams,
+                    &builder_region.chr,
+                    &builder_region,
+                    None,
+                    &mut reference,
+                    &mut aligned2,
+                    &spans_from_1,
+                    combined_max_rl,
+                    active2,
                     &config_clone,
                     &chromosomes_lengths_clone,
                 )?;
@@ -10095,16 +10205,16 @@ fn run_somatic<W: EngineWriter>(
                         let hold_from = combined
                             .iter()
                             .filter(|item| {
-                                item.1 >= raw_hold_from
-                                    || item.2.variant1.start_pos >= raw_hold_from
+                                let eff_pos = item.2.variant1.effective_sort_pos(item.1);
+                                item.1 >= raw_hold_from || eff_pos >= raw_hold_from
                             })
-                            .map(|item| item.2.variant1.start_pos)
+                            .map(|item| item.2.variant1.effective_sort_pos(item.1))
                             .min()
                             .map_or(raw_hold_from, |min_s| raw_hold_from.min(min_s));
                         let mut ready = Vec::with_capacity(combined.len());
                         let mut next_held = Vec::new();
                         for item in combined {
-                            if item.2.variant1.start_pos >= hold_from {
+                            if item.2.variant1.effective_sort_pos(item.1) >= hold_from {
                                 next_held.push(item);
                             } else {
                                 ready.push(item);
@@ -10684,6 +10794,30 @@ fn compute_somatic_amplicon_segment_variants(
             let mut m = crate::javamap::JavaHashMap::new();
             if let Some(vars_at_pos) = builder.build_vars_at_position(&var_data, target_pos) {
                 m.insert(target_pos, vars_at_pos);
+                if config.compat.complex_non_conflicting_ref_depth {
+                    if crate::variations::canonical_left_align_enabled(config) {
+                        ensure_left_align_ref_chunks(
+                            &mut pipeline_ref,
+                            &builder_reg.chr,
+                            [&m],
+                            config,
+                            chromosomes_lengths,
+                        )?;
+                    }
+                    crate::complex_ref::refresh_complex_ref_depths(
+                        &bams_for_combine,
+                        &builder_reg.chr,
+                        &builder_reg,
+                        Some(amp_reg),
+                        &mut pipeline_ref,
+                        &mut m,
+                        &[],
+                        *max_rl,
+                        None,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                }
             }
             covering_regs.push(amp_reg.clone());
             vars_per_cov.push(m);
@@ -10699,6 +10833,132 @@ fn compute_somatic_amplicon_segment_variants(
         );
         Ok(agg_map.remove(&target_pos))
     };
+
+    let mut aligned1 = aligned1;
+    let mut aligned2 = aligned2;
+    if config.compat.complex_non_conflicting_ref_depth {
+        let chr_len_i32 = chromosomes_lengths
+            .get(&segment_region.chr)
+            .map_or(0, |&len| len.min(i32::MAX as usize) as i32);
+        let mut amp_ref = match seg_post_ref.as_mut() {
+            Some((r, _)) => std::mem::take(r),
+            None => crate::reference::Reference::new(),
+        };
+        crate::complex_ref::ensure_complex_repeat_ref_bounds(
+            &mut amp_ref,
+            &segment_region.chr,
+            [&aligned1, &aligned2],
+            config,
+            chromosomes_lengths,
+        )?;
+        let ref_ctx_amp = (!config.reference.is_empty()).then_some((
+            &amp_ref,
+            segment_region.chr.as_str(),
+            chr_len_i32,
+        ));
+        let spans_from_1 =
+            crate::complex_ref::collect_counterpart_complex_spans(&aligned1, ref_ctx_amp, config);
+        let spans_from_2 =
+            crate::complex_ref::collect_counterpart_complex_spans(&aligned2, ref_ctx_amp, config);
+        if !spans_from_1.is_empty() || !spans_from_2.is_empty() {
+            let refresh_amplicon_counterpart =
+                |bams: &[String],
+                 amp_reg: &crate::regions::Region,
+                 ins_lo: i32,
+                 ins_hi: i32,
+                 counterpart_spans: &[(i32, crate::variations::ComplexConflictSpan)],
+                 dst_aligned: &mut crate::javamap::JavaHashMap<i32, crate::variations::Vars>,
+                 seed_rl: i32,
+                 amp_ref: &mut crate::reference::Reference|
+                 -> Result<(), VardictError> {
+                    let sub: Vec<_> = counterpart_spans
+                        .iter()
+                        .copied()
+                        .filter(|&(p, _)| {
+                            p >= ins_lo && p <= ins_hi && dst_aligned.contains_key(&p)
+                        })
+                        .collect();
+                    if sub.is_empty() {
+                        return Ok(());
+                    }
+                    let mut tmp = crate::javamap::JavaHashMap::new();
+                    for &(p, _) in &sub {
+                        if !tmp.contains_key(&p) {
+                            tmp.insert(p, crate::variations::Vars::new());
+                        }
+                    }
+                    crate::complex_ref::refresh_complex_ref_depths(
+                        bams,
+                        &amp_reg.chr,
+                        amp_reg,
+                        Some(amp_reg),
+                        amp_ref,
+                        &mut tmp,
+                        &sub,
+                        seed_rl,
+                        None,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                    for (p, tmp_vars) in tmp.into_iter() {
+                        if let Some(dst) = dst_aligned.get_mut(&p) {
+                            for crate::variations::ComplexSpanRefEntry(sp, st) in
+                                tmp_vars.complex_span_ref
+                            {
+                                let new_rd = st.fwd.max(0).saturating_add(st.rev.max(0));
+                                match dst.complex_span_ref.iter_mut().find(
+                                    |crate::variations::ComplexSpanRefEntry(s, _)| {
+                                        *s == sp || s.same_canonical_geometry(sp)
+                                    },
+                                ) {
+                                    Some(crate::variations::ComplexSpanRefEntry(_, cur)) => {
+                                        let cur_rd = cur.fwd.max(0).saturating_add(cur.rev.max(0));
+                                        if new_rd > cur_rd {
+                                            *cur = st;
+                                        }
+                                    }
+                                    None => dst
+                                        .complex_span_ref
+                                        .push(crate::variations::ComplexSpanRefEntry(sp, st)),
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+            for (idx, amp_reg) in segment.iter().enumerate() {
+                let (ins_lo, ins_hi) =
+                    crate::postprocess::amplicon::region_target_range_i32(amp_reg);
+                let seed_rl = max_rl_per_amplicon
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(combined_max_rl);
+                refresh_amplicon_counterpart(
+                    bam1_bams,
+                    amp_reg,
+                    ins_lo,
+                    ins_hi,
+                    &spans_from_2,
+                    &mut aligned1,
+                    seed_rl,
+                    &mut amp_ref,
+                )?;
+                refresh_amplicon_counterpart(
+                    bam2_bams,
+                    amp_reg,
+                    ins_lo,
+                    ins_hi,
+                    &spans_from_1,
+                    &mut aligned2,
+                    combined_max_rl,
+                    &mut amp_ref,
+                )?;
+            }
+        }
+        if !amp_ref.loaded_regions.is_empty() || seg_post_ref.is_some() {
+            seg_post_ref = Some((amp_ref, chr_len_i32));
+        }
+    }
 
     // 4. Run somatic post-processing with merged `insert_start..=insert_end` bounds.
     let mut somatic_variants =

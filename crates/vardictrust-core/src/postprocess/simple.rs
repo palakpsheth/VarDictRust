@@ -239,8 +239,10 @@ fn simple_post_process_owned_with_bounds_and_ref_opts(
 }
 
 #[inline]
-fn dedup_normalized_simple_variants(vrefs: &mut Vec<(i32, Variant)>) {
-    crate::variations::dedup_post_norm_vec(vrefs, |(_, v)| (!v.null_record).then_some((0u8, v, v)));
+fn dedup_normalized_simple_variants(vrefs: &mut Vec<(i32, Variant)>, pileup: bool) {
+    crate::variations::dedup_post_norm_vec(vrefs, |(_, v)| {
+        (!v.bypasses_post_norm_dedup(pileup)).then_some((0u8, v, v))
+    });
 }
 
 #[expect(
@@ -340,7 +342,7 @@ fn simple_post_process_core<'a>(
                     vrefs.push((position, ref_var));
                     if let Some(s) = vrefs.get_mut(pos_start..) {
                         if config.compat.coordinate_sorted_vars {
-                            s.sort_by_key(|(_, v)| v.start_pos);
+                            s.sort_by_key(|&(orig, ref v)| v.effective_sort_pos(orig));
                         } else if !s.is_empty() {
                             s.rotate_right(1);
                         }
@@ -454,10 +456,11 @@ fn simple_post_process_core<'a>(
         vrefs.retain(|(_, v)| v.start_pos >= 1);
     }
 
-    if !seam_unfinalized && do_left_align && !config.pileup {
-        dedup_normalized_simple_variants(&mut vrefs);
+    let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    if !seam_unfinalized && do_left_align && pileup_left_align_ok {
+        dedup_normalized_simple_variants(&mut vrefs, config.pileup);
         if config.compat.coordinate_sorted_vars {
-            vrefs.sort_by_key(|(_, v)| v.start_pos);
+            vrefs.sort_by_key(|&(orig, ref v)| v.effective_sort_pos(orig));
         }
     }
 
@@ -902,6 +905,7 @@ mod tests {
                 ref_meth_sum,
                 ref_meth_cnt,
                 is_hotspot,
+                complex_ref_meta: _,
             } = a;
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);

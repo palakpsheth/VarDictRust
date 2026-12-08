@@ -53,9 +53,9 @@ pub enum CompatTarget {
     VardictJava183,
     /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
     V1_1,
-    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): enables switches `1..=50` and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    /// Version-pinned `v1.2` series compatibility profile (`--compat=v1.2`): enables switches `1..=53` (tracking `v1.2.1`) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=50`) and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=53`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -83,7 +83,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (50 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, and Wave-8 `Issue #160` flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (53 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, and `Issues #188`/`#190` flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -188,9 +188,15 @@ pub struct CompatProfile {
     pub sv_downstream_vcf_interop: bool,
     /// Task 4.2 (`Switch 50`): Lower auto-untiled region span ceiling from `DEFAULT_UNTILED_SPAN_MAX` (`1 Mbp`) to `COMPAT_UNTILED_SPAN_MAX` (`100 kbp`) when `--tile-size` is omitted, and scale [`Config::tile_halo_bp`] dynamically with `sv_min_len` (`max(500, min(sv_min_len, 32_768) + 500)`) so `< -L` explicit-sequence SVs straddling `100 kbp` tile seams retain `0` seam drops while cutting peak RSS and multi-hundred-kbp BED latency.
     pub tile_span_100k: bool,
+    /// Issue #190 (`Switch 51`): Keep `Switch 42` ([`Self::consensus_bam_compat`]) consensus-`'N'` `NM` subtraction and `CigarModifier` terminal-`'N'` clipping exemption active when `-K` (`--include-n`) is enabled on consensus-depth records (`cD >= 1` or `DRAGEN` `XV + XW >= 1`).
+    pub consensus_n_exempt_with_include_n: bool,
+    /// Issue #188 (`Switch 52`): Refresh Complex and MNV candidate reference depth (`AD[0]`, `REFBIAS`, `BIAS`, `F1R2`/`F2R1`, `ref_hp1`/`ref_hp2`, `HPS`/`dom_ps`, `METH`/`DMETH`, and `Sw14`/`Sw25` `DP`/`AF`/`HICOV`) from non-conflicting `M_conflict` reference alignments across the canonical post-normalization span in one coalesced streaming sweep per tile.
+    pub complex_non_conflicting_ref_depth: bool,
+    /// Issue #190 (`Switch 53`): Enable post-`Switch 35` collision deduplication, monotonic `Start` coordinate sorting, and cross-tile seam holdback under `-p` (`--pileup`) across Simple, Somatic, and Amplicon modes while preserving `REF == ALT` pileup rows and pos-0 sentinel companions.
+    pub pileup_left_align_sort_and_seam: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 50 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 53 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -243,10 +249,13 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     continuous_pstd_qstd: false,
     sv_downstream_vcf_interop: false,
     tile_span_100k: false,
+    consensus_n_exempt_with_include_n: false,
+    complex_non_conflicting_ref_depth: false,
+    pileup_left_align_sort_and_seam: false,
 };
 
 /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
-/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=50` disabled.
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=53` disabled.
 pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     target: CompatTarget::V1_1,
     sanitize_sample_info: true,
@@ -299,15 +308,18 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     continuous_pstd_qstd: false,
     sv_downstream_vcf_interop: false,
     tile_span_100k: false,
+    consensus_n_exempt_with_include_n: false,
+    complex_non_conflicting_ref_depth: false,
+    pileup_left_align_sort_and_seam: false,
 };
 
-/// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) enabling switches `1..=50`.
+/// Version-pinned `v1.2` series compatibility profile (`--compat=v1.2`) enabling switches `1..=53`.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
     ..COMPAT_OFF
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 50 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, and `100 kbp` dynamic-halo tiling fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 53 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190` fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -360,6 +372,9 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     continuous_pstd_qstd: true,
     sv_downstream_vcf_interop: true,
     tile_span_100k: true,
+    consensus_n_exempt_with_include_n: true,
+    complex_non_conflicting_ref_depth: true,
+    pileup_left_align_sort_and_seam: true,
 };
 
 impl Default for CompatProfile {
@@ -369,8 +384,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=50`).
-pub const COMPAT_SWITCH_COUNT: usize = 50;
+/// Canonical count of [`CompatProfile`] switches (`1..=53`).
+pub const COMPAT_SWITCH_COUNT: usize = 53;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -389,13 +404,13 @@ impl CompatProfile {
         COMPAT_V1_1
     }
 
-    /// Return the immutable `v1.2` compatibility profile (`1..=50` switches).
+    /// Return the version-pinned `v1.2` series compatibility profile (`1..=53` switches).
     #[inline]
     pub const fn v1_2() -> Self {
         COMPAT_V1_2
     }
 
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=50` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=53` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -453,6 +468,9 @@ impl CompatProfile {
             continuous_pstd_qstd: _,
             sv_downstream_vcf_interop: _,
             tile_span_100k: _,
+            consensus_n_exempt_with_include_n: _,
+            complex_non_conflicting_ref_depth: _,
+            pileup_left_align_sort_and_seam: _,
         } = COMPAT_OFF;
 
         [
@@ -756,6 +774,24 @@ impl CompatProfile {
                 get: |p| p.tile_span_100k,
                 set: |p, v| p.tile_span_100k = v,
             },
+            CompatSwitchSpec {
+                index: 50,
+                name: "consensus_n_exempt_with_include_n",
+                get: |p| p.consensus_n_exempt_with_include_n,
+                set: |p, v| p.consensus_n_exempt_with_include_n = v,
+            },
+            CompatSwitchSpec {
+                index: 51,
+                name: "complex_non_conflicting_ref_depth",
+                get: |p| p.complex_non_conflicting_ref_depth,
+                set: |p, v| p.complex_non_conflicting_ref_depth = v,
+            },
+            CompatSwitchSpec {
+                index: 52,
+                name: "pileup_left_align_sort_and_seam",
+                get: |p| p.pileup_left_align_sort_and_seam,
+                set: |p, v| p.pileup_left_align_sort_and_seam = v,
+            },
         ]
     }
 
@@ -778,7 +814,7 @@ impl CompatProfile {
         Some(p)
     }
 
-    /// Construct a [`CompatProfile`] from a 50-bit bitmask (`bit i` controls switch `i`).
+    /// Construct a [`CompatProfile`] from a 53-bit bitmask (`bit i` controls switch `i`).
     pub fn from_mask(mask: u64) -> Self {
         let active_mask = mask & ((1u64 << COMPAT_SWITCH_COUNT) - 1);
         let mut p = COMPAT_VARDICTJAVA_1_8_3;
@@ -1602,6 +1638,18 @@ impl Config {
         )
     }
 
+    /// True when consensus-masked query `'N'`/`'n'` bases on a consensus-depth read
+    /// (`has_consensus_depth`: `cD >= 1` or `DRAGEN` `XV + XW >= 1`) are exempted from `-m` (`NM`)
+    /// mismatch drops and `CigarModifier` terminal-mismatch soft-clipping (`Switch 42`
+    /// [`CompatProfile::consensus_bam_compat`] + `Switch 51`
+    /// [`CompatProfile::consensus_n_exempt_with_include_n`]).
+    #[inline]
+    pub const fn exempt_consensus_n(&self, has_consensus_depth: bool) -> bool {
+        self.compat.consensus_bam_compat
+            && has_consensus_depth
+            && (self.compat.consensus_n_exempt_with_include_n || !self.include_n)
+    }
+
     /// Tile overlap halo in bp (`25,000+` on `Hifi | Ont`; under short-read, `500` when
     /// `!self.compat.tile_span_100k`, or `max(500, min(sv_min_len, 32_768) + 500)` when
     /// `Switch 50` [`CompatProfile::tile_span_100k`] is active so `< -L` explicit-sequence
@@ -2342,9 +2390,12 @@ mod tests {
             continuous_pstd_qstd,
             sv_downstream_vcf_interop,
             tile_span_100k,
+            consensus_n_exempt_with_include_n,
+            complex_non_conflicting_ref_depth,
+            pileup_left_align_sort_and_seam,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 50] = [
+        let vj_switches: [bool; 53] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2395,6 +2446,9 @@ mod tests {
             continuous_pstd_qstd,
             sv_downstream_vcf_interop,
             tile_span_100k,
+            consensus_n_exempt_with_include_n,
+            complex_non_conflicting_ref_depth,
+            pileup_left_align_sort_and_seam,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -2451,9 +2505,12 @@ mod tests {
             continuous_pstd_qstd,
             sv_downstream_vcf_interop,
             tile_span_100k,
+            consensus_n_exempt_with_include_n,
+            complex_non_conflicting_ref_depth,
+            pileup_left_align_sort_and_seam,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 50] = [
+        let off_switches: [bool; 53] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2504,6 +2561,9 @@ mod tests {
             continuous_pstd_qstd,
             sv_downstream_vcf_interop,
             tile_span_100k,
+            consensus_n_exempt_with_include_n,
+            complex_non_conflicting_ref_depth,
+            pileup_left_align_sort_and_seam,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -3231,9 +3291,12 @@ mod tests {
                 continuous_pstd_qstd,
                 sv_downstream_vcf_interop,
                 tile_span_100k,
+                consensus_n_exempt_with_include_n,
+                complex_non_conflicting_ref_depth,
+                pileup_left_align_sort_and_seam,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 50] = [
+            let preset_switches: [bool; 53] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -3284,10 +3347,13 @@ mod tests {
                 continuous_pstd_qstd,
                 sv_downstream_vcf_interop,
                 tile_span_100k,
+                consensus_n_exempt_with_include_n,
+                complex_non_conflicting_ref_depth,
+                pileup_left_align_sort_and_seam,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 50 CompatProfile switches enabled for preset {preset}"
+                "expected all 53 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -3359,7 +3425,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 50);
+        assert_eq!(COMPAT_SWITCH_COUNT, 53);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -3370,7 +3436,13 @@ mod tests {
         assert_eq!(specs[46].name, "somatic_multiallelic_loh_rescue");
         assert_eq!(specs[47].name, "continuous_pstd_qstd");
         assert_eq!(specs[48].name, "sv_downstream_vcf_interop");
-        assert_eq!(specs[COMPAT_SWITCH_COUNT - 1].name, "tile_span_100k");
+        assert_eq!(specs[49].name, "tile_span_100k");
+        assert_eq!(specs[50].name, "consensus_n_exempt_with_include_n");
+        assert_eq!(specs[51].name, "complex_non_conflicting_ref_depth");
+        assert_eq!(
+            specs[COMPAT_SWITCH_COUNT - 1].name,
+            "pileup_left_align_sort_and_seam"
+        );
 
         let mut seen_names = std::collections::HashSet::new();
         for (idx, spec) in specs.iter().enumerate() {
@@ -3410,7 +3482,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..50) and without_switch(0..50) + out-of-range None
+        // only_switch(0..53) and without_switch(0..53) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3428,13 +3500,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..50 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..53 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..50 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..53 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);
@@ -3724,8 +3796,8 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// - Immutable `v1.1` (`1..=32`) and `v1.2` (`1..=50`) compatibility profile contract
-    ///   validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.0` cohorts.
+    /// - Immutable `v1.1` (`1..=32`) and `v1.2` (`1..=53`) compatibility profile contract
+    ///   validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.x` cohorts.
     #[test]
     fn compat_v1_1_and_v1_2_profile_and_parse_contract() {
         assert_eq!(CompatTarget::V1_1.to_string(), "v1.1");
@@ -3736,7 +3808,7 @@ mod tests {
         assert_eq!(CompatProfile::v1_2(), COMPAT_V1_2);
 
         let switches = CompatProfile::all_switches();
-        assert_eq!(switches.len(), 50);
+        assert_eq!(switches.len(), 53);
         assert_eq!(COMPAT_V1_1.target, CompatTarget::V1_1);
         for (idx, spec) in switches.iter().enumerate() {
             let expected = idx < 32;
@@ -3771,5 +3843,21 @@ mod tests {
         for raw in ["v1.2", "V1.2", "1.2", " v1.2 "] {
             assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_2);
         }
+
+        // Config::exempt_consensus_n truth-table check across Sw42, Sw51, include_n, and has_consensus_depth:
+        let mut c = Config::default();
+        assert!(!c.exempt_consensus_n(true));
+        c.compat = CompatProfile::only_switch(50).unwrap(); // Sw51 only (Sw42=false)
+        assert!(!c.exempt_consensus_n(true));
+        c.compat = CompatProfile::only_switch(41).unwrap(); // Sw42 only (Sw51=false)
+        assert!(c.exempt_consensus_n(true));
+        assert!(!c.exempt_consensus_n(false));
+        c.include_n = true;
+        assert!(!c.exempt_consensus_n(true));
+        c.compat = COMPAT_V1_2;
+        assert!(c.exempt_consensus_n(true));
+        assert!(!c.exempt_consensus_n(false));
+        c.compat = COMPAT_OFF;
+        assert!(c.exempt_consensus_n(true));
     }
 }

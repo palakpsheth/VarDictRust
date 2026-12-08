@@ -835,9 +835,9 @@ impl<'a> CigarParser<'a> {
         if read_end > region_start {
             return;
         }
-        let exempt_consensus_n = self.config.compat.consensus_bam_compat
-            && !self.config.include_n
-            && record.consensus_depth.is_some();
+        let exempt_consensus_n = self
+            .config
+            .exempt_consensus_n(record.consensus_depth.is_some());
         let mut adjusted_nm = record.nm.map_or(0, |n| {
             n.saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX))
         });
@@ -999,9 +999,9 @@ impl<'a> CigarParser<'a> {
         }
 
         let direction = (record.flags & 0x10) != 0;
-        let exempt_consensus_n = self.config.compat.consensus_bam_compat
-            && !self.config.include_n
-            && record.consensus_depth.is_some();
+        let exempt_consensus_n = self
+            .config
+            .exempt_consensus_n(record.consensus_depth.is_some());
         let mut adjusted_nm = record.nm.map_or(0, |n| {
             n.saturating_sub(i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX))
         });
@@ -5940,11 +5940,11 @@ fn add_sv(
     }
 }
 
-fn is_paired_and_same_chromosome(record: &SamRecord) -> bool {
+pub(crate) fn is_paired_and_same_chromosome(record: &SamRecord) -> bool {
     (record.flags & 0x1) != 0 && crate::bam::mate_reference_is_equal(record)
 }
 
-fn get_reference_length(cigar: &[(u32, CigarKind)]) -> u32 {
+pub(crate) fn get_reference_length(cigar: &[(u32, CigarKind)]) -> u32 {
     cigar
         .iter()
         .filter(|&&(_, kind)| {
@@ -6094,7 +6094,7 @@ pub fn get_soft_clipped_length(cigar: &[(u32, CigarKind)]) -> u32 {
 
 /// Parse the `-a` amplicon parameter "distance:fraction" into (distance, fraction).
 /// Falls back to (10, 0.95) on parse failure, matching Java parseCigarWithAmpCase.
-fn parse_amp_param(param: &str) -> (i32, f64) {
+pub(crate) fn parse_amp_param(param: &str) -> (i32, f64) {
     let mut parts = param.split(':');
     let distance = parts.next().and_then(|s| s.parse::<i32>().ok());
     let fraction = parts.next().and_then(|s| s.parse::<f64>().ok());
@@ -6106,7 +6106,7 @@ fn parse_amp_param(param: &str) -> (i32, f64) {
 
 /// Sum of `[MD=X]` segment lengths (`Patterns.java:152` `ALIGNED_LENGTH_MD = "(\\d+)[MD=X]"`,
 /// used by `CigarParser.skipSitesOutRegionOfInterest` at `CigarParser.java:639`).
-fn get_aligned_length_md_eqx(elements: &[(u32, CigarKind)]) -> u32 {
+pub(crate) fn get_aligned_length_md_eqx(elements: &[(u32, CigarKind)]) -> u32 {
     elements
         .iter()
         .filter(|(_, kind)| {
@@ -6154,7 +6154,7 @@ fn parse_cigar_with_amp_case(
     clippy::too_many_arguments,
     reason = "ports CigarParser.parseCigarWithAmpCase parameters plus eqx and single_primer flags"
 )]
-fn parse_cigar_with_amp_case_ext(
+pub(crate) fn parse_cigar_with_amp_case_ext(
     cigar_elements: &[(u32, CigarKind)],
     record: &crate::bam::SamRecord,
     is_mate_ref_name_equal: bool,
@@ -6311,7 +6311,7 @@ fn get_variation_from_seq(sclip: &mut Sclip, idx: i32, ch: u8) -> &mut Variation
     map.entry(ch).or_insert_with(Variation::new)
 }
 
-fn reverse_complement_seed17(
+pub(crate) fn reverse_complement_seed17(
     record: &SamRecord,
     start_index: isize,
     length: usize,

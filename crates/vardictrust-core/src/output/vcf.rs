@@ -9963,6 +9963,21 @@ mod tests {
             "paired VCF header must stamp ##VarDictRustCompat=off when any compat switch differs from COMPAT_VARDICTJAVA_1_8_3:\n{paired_str}"
         );
 
+        for sw_idx in [50usize, 51, 52] {
+            let sw_cfg = Config {
+                compat: crate::config::CompatProfile::only_switch(sw_idx).unwrap(),
+                ..Config::default()
+            };
+            let mut sw_hdr = Vec::new();
+            print_vcf_header_with_contigs(&mut sw_hdr, &sw_cfg, &contigs).unwrap();
+            assert!(
+                String::from_utf8(sw_hdr)
+                    .unwrap()
+                    .contains("##source=VarDict_v1.8.2\n##VarDictRustCompat=off\n"),
+                "only_switch({sw_idx}) must stamp ##VarDictRustCompat=off"
+            );
+        }
+
         for (profile, expected_tag) in [
             (crate::config::COMPAT_V1_1, "v1.1"),
             (crate::config::COMPAT_V1_2, "v1.2"),

@@ -13,7 +13,7 @@ Reference companion for [`.agents/skills/vardictrust-release/SKILL.md`](../SKILL
 | 1 | `Cargo.toml` | `[workspace.package]` $\to$ `version = "X.Y.Z"` | Workspace package version inherited by both crates |
 | 2 | `crates/vardictrust/Cargo.toml` | `vardictrust-core = { path = "../vardictrust-core", version = "X.Y.Z" }` | Pin required by `cargo publish -p vardictrust` on Crates.io |
 | 3 | `Cargo.lock` | `name = "vardictrust"` & `name = "vardictrust-core"` $\to$ `version = "X.Y.Z"` | Updated via `cargo update -w` |
-| 4 | `CITATION.cff` | `version: X.Y.Z`, `date-released: "YYYY-MM-DD"`, `abstract:` (`50 CompatProfile switches`), and `references:` (`Lai et al. 2016` `10.1093/nar/gkw227` first) | Zenodo / scholarly citation metadata |
+| 4 | `CITATION.cff` | `version: X.Y.Z`, `date-released: "YYYY-MM-DD"`, `abstract:` (`53 CompatProfile switches`), and `references:` (`Lai et al. 2016` `10.1093/nar/gkw227` first) | Zenodo / scholarly citation metadata |
 | 5 | `CHANGELOG.md` | `## [Unreleased]`, `## [X.Y.Z] - YYYY-MM-DD`, `[Unreleased]: .../vX.Y.Z...HEAD`, `[X.Y.Z]: .../vPrev...vX.Y.Z` | Keep-a-Changelog release history & diff links |
 | 6 | `.github/ISSUE_TEMPLATE/bug_report.yml` | `placeholder: "vardictrust X.Y.Z (commit ...)"` | Issue template version example |
 | 7 | `packaging/bioconda/prepare_bioconda_pr.sh` | `VERSION="${1:-X.Y.Z}"` | Default version fallback for Phase 3A Bioconda script |
@@ -35,7 +35,7 @@ In addition to the 18 pre-tag version surfaces above, `--phase pre-tag` enforces
 
 | Guard | Validated Surfaces | Invariant Enforced |
 | :--- | :--- | :--- |
-| `G1` | `crates/vardictrust/src/cli.rs`, `README.md`, `CITATION.cff`, `ROADMAP.md`, `docs/ecosystem-survey.md`, `docs/migration.md`, `zensical.toml`, & `wiki/_Sidebar.md` | Exact 1:1 short/long CLI flag parity across all `96` `Cli` arguments (`7` functional groups) vs `README.md`'s `96`-row table, `50` `CompatProfile` switches (`consensus_bam_compat`, `continuous_pstd_qstd`, `sv_downstream_vcf_interop`, & `tile_span_100k`, including `CITATION.cff` `abstract:`), `Lai et al. 2016` (`10.1093/nar/gkw227`) `CITATION.cff` primacy, and `var2vcf_*.pl` / `--compat=v1.1\|v1.2\|off` migration guide checks |
+| `G1` | `crates/vardictrust/src/cli.rs`, `README.md`, `CITATION.cff`, `ROADMAP.md`, `docs/ecosystem-survey.md`, `docs/migration.md`, `zensical.toml`, & `wiki/_Sidebar.md` | Exact 1:1 short/long CLI flag parity across all `96` `Cli` arguments (`7` functional groups) vs `README.md`'s `96`-row table, `53` `CompatProfile` switches (`consensus_bam_compat`, `continuous_pstd_qstd`, `sv_downstream_vcf_interop`, `tile_span_100k`, `consensus_n_exempt_with_include_n`, `complex_non_conflicting_ref_depth`, & `pileup_left_align_sort_and_seam`, including `CITATION.cff` `abstract:`), `Lai et al. 2016` (`10.1093/nar/gkw227`) `CITATION.cff` primacy, and `var2vcf_*.pl` / `--compat=v1.1\|v1.2\|off` migration guide checks |
 | `G2` | `UPSTREAM.toml` | Immutable reference comparator pins (`VarDictJava` `1.8.3` commit `0886261`, `VarDict` scripts commit `009e017`, and advisory `vardictcpp` `3` build `hc52dbad_0`) |
 | `G3` | `.github/workflows/ci.yml` & `.agents/skills/vardictrust-release/references/version-surface-map.md` | Synchronized workspace test-count breakdown (`960` total: `697` `vardictrust-core` lib + `39` `vardictrust` bin + `114` integration + `110` `corpus_parity`) |
 

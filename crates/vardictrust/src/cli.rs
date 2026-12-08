@@ -945,7 +945,7 @@ pub struct Cli {
     #[arg(long = "parity", help_heading = "Core Inputs & Outputs")]
     pub parity: bool,
 
-    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, 'v1.1' [alias: '1.1'] to pin immutable v1.1.0 switches (1..=32; stamps ##VarDictRustCompat=v1.1), 'v1.2' [alias: '1.2'] to pin immutable v1.2.x switches (1..=50; stamps ##VarDictRustCompat=v1.2), or 'off' to enable 50 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, sv_downstream_vcf_interop [palakpsheth/VarDictRust#160], and tile_span_100k; stamps ##VarDictRustCompat=off). [default: vardictjava]
+    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, 'v1.1' [alias: '1.1'] to pin immutable v1.1.0 switches (1..=32; stamps ##VarDictRustCompat=v1.1), 'v1.2' [alias: '1.2'] to pin v1.2.x series switches (1..=53; stamps ##VarDictRustCompat=v1.2), or 'off' to enable 53 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, sv_downstream_vcf_interop [palakpsheth/VarDictRust#160], tile_span_100k, consensus_n_exempt_with_include_n [palakpsheth/VarDictRust#190], complex_non_conflicting_ref_depth [palakpsheth/VarDictRust#188], and pileup_left_align_sort_and_seam [palakpsheth/VarDictRust#190]; stamps ##VarDictRustCompat=off). [default: vardictjava]
     #[arg(
         long = "compat",
         value_name = "TARGET",
@@ -2457,7 +2457,10 @@ mod tests {
             "expected --compat=off in short help:\n{rendered_help}"
         );
         assert!(
-            rendered_help.contains("50 CompatProfile")
+            rendered_help.contains("53 CompatProfile")
+                && !rendered_help.contains("52 CompatProfile")
+                && !rendered_help.contains("51 CompatProfile")
+                && !rendered_help.contains("50 CompatProfile")
                 && !rendered_help.contains("49 CompatProfile")
                 && !rendered_help.contains("48 CompatProfile")
                 && !rendered_help.contains("42 CompatProfile")
@@ -2467,7 +2470,7 @@ mod tests {
                 && !rendered_help.contains("21 CompatProfile")
                 && !rendered_help.contains("17 CompatProfile")
                 && !rendered_help.contains("13 CompatProfile"),
-            "expected 50 CompatProfile switches in short help:\n{rendered_help}"
+            "expected 53 CompatProfile switches in short help:\n{rendered_help}"
         );
         assert!(
             rendered_help.contains("-h / --header"),
@@ -2475,7 +2478,10 @@ mod tests {
         );
         let rendered_long_help = cmd.render_long_help().to_string();
         assert!(
-            rendered_long_help.contains("50 CompatProfile")
+            rendered_long_help.contains("53 CompatProfile")
+                && !rendered_long_help.contains("52 CompatProfile")
+                && !rendered_long_help.contains("51 CompatProfile")
+                && !rendered_long_help.contains("50 CompatProfile")
                 && !rendered_long_help.contains("49 CompatProfile")
                 && !rendered_long_help.contains("48 CompatProfile")
                 && !rendered_long_help.contains("42 CompatProfile")
@@ -2485,7 +2491,7 @@ mod tests {
                 && !rendered_long_help.contains("21 CompatProfile")
                 && !rendered_long_help.contains("17 CompatProfile")
                 && !rendered_long_help.contains("13 CompatProfile"),
-            "expected 50 CompatProfile switches in long help:\n{rendered_long_help}"
+            "expected 53 CompatProfile switches in long help:\n{rendered_long_help}"
         );
         assert!(
             rendered_long_help.contains("18/18 var2vcf"),
@@ -2633,7 +2639,7 @@ mod tests {
             r"\-\-noise\-model",
             r"\-\-methylation",
             r"\-\-compat=off",
-            "50 CompatProfile",
+            "53 CompatProfile",
             r"\-\-completions",
             r"\-H",
             r"\-h",
@@ -6144,6 +6150,9 @@ mod tests {
             assert_eq!(cfg_v11.compat.target, CompatTarget::V1_1);
             assert!(!cfg_v11.compat.consensus_bam_compat);
             assert!(!cfg_v11.compat.continuous_pstd_qstd);
+            assert!(!cfg_v11.compat.consensus_n_exempt_with_include_n);
+            assert!(!cfg_v11.compat.complex_non_conflicting_ref_depth);
+            assert!(!cfg_v11.compat.pileup_left_align_sort_and_seam);
             assert!(cfg_v11.compat.omit_nonsv_vcf_end);
         }
         for v12_tok in ["v1.2", "1.2", "V1.2"] {
@@ -6163,6 +6172,9 @@ mod tests {
             assert!(cfg_v12.compat.consensus_bam_compat);
             assert!(cfg_v12.compat.continuous_pstd_qstd);
             assert!(cfg_v12.compat.sv_downstream_vcf_interop);
+            assert!(cfg_v12.compat.consensus_n_exempt_with_include_n);
+            assert!(cfg_v12.compat.complex_non_conflicting_ref_depth);
+            assert!(cfg_v12.compat.pileup_left_align_sort_and_seam);
         }
 
         // --preset defaults to CompatTarget::Off, allows explicit v1.1|v1.2|off, rejects vardictjava/--parity

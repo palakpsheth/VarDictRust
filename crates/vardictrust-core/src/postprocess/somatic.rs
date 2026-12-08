@@ -400,6 +400,7 @@ pub fn somatic_post_process_at(
     max_read_length: i32,
 ) -> Vec<SomaticVariant> {
     let mut results = Vec::new();
+    let mut origin_positions = Vec::new();
     let mut splice: std::borrow::Cow<'_, rustc_hash::FxHashSet<String>> =
         std::borrow::Cow::Borrowed(splice);
     let mut max_read_length = max_read_length;
@@ -430,16 +431,19 @@ pub fn somatic_post_process_at(
             &mut max_read_length,
             None,
         );
+        origin_positions.resize(results.len(), position);
     }
 
-    finalize_somatic_post_passes(config, &splice, &mut results);
+    let mut tagged: Vec<(i32, SomaticVariant)> =
+        origin_positions.into_iter().zip(results).collect();
+    finalize_somatic_post_passes_tagged(config, &splice, &mut tagged);
 
     if config.compat.strict_region_bounds {
         let single_bounds = single_somatic_region_bounds_i32(region);
-        results.retain(|sv| somatic_variant_within_strict_bounds(config, &single_bounds, sv));
+        tagged.retain(|(_, sv)| somatic_variant_within_strict_bounds(config, &single_bounds, sv));
     }
 
-    results
+    tagged.into_iter().map(|(_, sv)| sv).collect()
 }
 
 /// Owned fast-path counterpart of [`somatic_post_process_at`], extracting per-position
@@ -806,9 +810,9 @@ fn dedup_somatic_same_class_slice(results: &mut Vec<SomaticVariant>) {
     });
 }
 
-fn dedup_somatic_same_class_tagged(results: &mut Vec<(i32, SomaticVariant)>) {
+fn dedup_somatic_same_class_tagged(results: &mut Vec<(i32, SomaticVariant)>, pileup: bool) {
     crate::variations::dedup_post_norm_vec(results, |(_, sv)| {
-        if sv.variant1.null_record {
+        if sv.variant1.bypasses_post_norm_dedup(pileup) {
             return None;
         }
         let has_t = sv.variant1.pos_coverage > 0;
@@ -829,18 +833,26 @@ fn dedup_somatic_same_class_tagged(results: &mut Vec<(i32, SomaticVariant)>) {
 
 /// Region-level post-normalization passes for `Switch 36` (cross-position / cross-class
 /// split-allele reconciliation) and `Ruling 3` (same-sample-class collision deduplication).
+#[cfg(test)]
 pub(crate) fn finalize_somatic_post_passes(
     config: &Config,
     splice: &rustc_hash::FxHashSet<String>,
     results: &mut Vec<SomaticVariant>,
 ) {
-    if results.len() <= 1 || config.pileup {
+    let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    if results.len() <= 1 || !pileup_left_align_ok {
         return;
     }
     let old = std::mem::take(results);
+    let mut cur_orig = 0i32;
     let mut tagged: Vec<(i32, SomaticVariant)> = old
         .into_iter()
-        .map(|sv| (sv.variant1.start_pos, sv))
+        .map(|sv| {
+            if sv.variant1.start_pos > 0 {
+                cur_orig = sv.variant1.start_pos;
+            }
+            (cur_orig, sv)
+        })
         .collect();
     finalize_somatic_post_passes_tagged(config, splice, &mut tagged);
     *results = tagged.into_iter().map(|(_, sv)| sv).collect();
@@ -978,7 +990,10 @@ fn accumulate_split_allele_groups<T>(
     }
 }
 
-fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVariant)]) {
+fn accumulate_split_allele_orientations_tagged(
+    results: &mut [(i32, SomaticVariant)],
+    pileup: bool,
+) {
     if results.len() <= 1 {
         return;
     }
@@ -992,7 +1007,8 @@ fn accumulate_split_allele_orientations_tagged(results: &mut [(i32, SomaticVaria
             crate::variations::FxBuildHasher::default(),
         );
         for (idx, (_, sv)) in results.iter().enumerate() {
-            if sv.variant1.null_record || sv.variant1.var_allele.contains('<') {
+            if sv.variant1.bypasses_post_norm_dedup(pileup) || sv.variant1.var_allele.contains('<')
+            {
                 continue;
             }
             groups
@@ -1058,12 +1074,13 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
     splice: &rustc_hash::FxHashSet<String>,
     results: &mut Vec<(i32, SomaticVariant)>,
 ) {
-    if results.len() <= 1 || config.pileup {
+    let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    if results.len() <= 1 || !pileup_left_align_ok {
         return;
     }
 
     if config.compat.somatic_reconcile_split_alleles {
-        accumulate_split_allele_orientations_tagged(results);
+        accumulate_split_allele_orientations_tagged(results, config.pileup);
     }
 
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
@@ -1072,7 +1089,7 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
     //    Key by sample-presence class (`0 = paired`, `1 = tumor-only`, `2 = normal-only`)
     //    so a normal-absent row never clobbers a paired row when `Switch 36` is off.
     if do_left_align {
-        dedup_somatic_same_class_tagged(results);
+        dedup_somatic_same_class_tagged(results, config.pileup);
     }
 
     // 2. Cross-position / cross-class split-allele reconciliation (`Switch 36`,
@@ -1096,7 +1113,9 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
                 crate::variations::FxBuildHasher::default(),
             );
             for (idx, (_, sv)) in results.iter().enumerate() {
-                if sv.variant1.null_record || sv.variant1.var_allele.contains('<') {
+                if sv.variant1.bypasses_post_norm_dedup(config.pileup)
+                    || sv.variant1.var_allele.contains('<')
+                {
                     continue;
                 }
                 let key = (
@@ -1283,7 +1302,7 @@ pub(crate) fn finalize_somatic_post_passes_tagged(
     }
 
     if do_left_align && config.compat.coordinate_sorted_vars {
-        results.sort_by_key(|(_, sv)| sv.variant1.start_pos);
+        results.sort_by_key(|&(orig, ref sv)| sv.variant1.effective_sort_pos(orig));
     }
 }
 
@@ -1779,6 +1798,33 @@ fn emit_v2_loh_fallback_with_ref<'a>(
                 config.compat.reconcile_strand_and_hq_sums,
                 config.compat.exact_binary_half_even,
             );
+            if config.compat.complex_non_conflicting_ref_depth
+                && v2var_out.is_sw52_complex_origin_candidate()
+            {
+                if let Some(st) =
+                    crate::variations::ComplexConflictSpan::from_normalized_alleles_with_ref(
+                        v2var_out.start_pos,
+                        v2var_out.end_pos,
+                        &v2var_out.ref_allele,
+                        &v2var_out.var_allele,
+                        ref_ctx,
+                    )
+                    .and_then(|sp| v1.lookup_complex_span_ref(sp))
+                {
+                    crate::complex_ref::apply_span_stats_to_placeholder(
+                        &mut var_for_print,
+                        st,
+                        config,
+                    );
+                    reconcile_variant_dp_with_tie(
+                        &mut var_for_print,
+                        config.compat.reconcile_vd_dp,
+                        config.compat.reconcile_rd_vd_dp,
+                        config.compat.reconcile_strand_and_hq_sums,
+                        config.compat.exact_binary_half_even,
+                    );
+                }
+            }
             // Shared columns (ref/var alleles, type) come from normal variant
             var_for_print.ref_allele = v2var_out.ref_allele.clone();
             var_for_print.var_allele = v2var_out.var_allele.clone();
@@ -2163,7 +2209,21 @@ fn print_variations_from_first_sample_inner_with_ref(
                 }
 
                 if type_str == STRONG_SOMATIC {
-                    let var_for_print = match v2 {
+                    let v2_span_stats = if config.compat.complex_non_conflicting_ref_depth
+                        && vref.is_sw52_complex_origin_candidate()
+                    {
+                        crate::variations::ComplexConflictSpan::from_normalized_alleles_with_ref(
+                            vref.start_pos,
+                            vref.end_pos,
+                            &vref.ref_allele,
+                            &vref.var_allele,
+                            ref_ctx,
+                        )
+                        .and_then(|sp| v2.lookup_complex_span_ref(sp).copied())
+                    } else {
+                        None
+                    };
+                    let mut var_for_print = match v2 {
                         std::borrow::Cow::Owned(ref mut v2_owned)
                             if !has_more_v1
                                 && !rescue_trailing_v2
@@ -2189,6 +2249,16 @@ fn print_variations_from_first_sample_inner_with_ref(
                             config.compat.exact_binary_half_even,
                         ),
                     };
+                    if let (Some(ref mut vp), Some(ref st)) = (&mut var_for_print, &v2_span_stats) {
+                        crate::complex_ref::apply_span_stats_to_placeholder(vp, st, config);
+                        reconcile_variant_dp_with_tie(
+                            vp,
+                            config.compat.reconcile_vd_dp,
+                            config.compat.reconcile_rd_vd_dp,
+                            config.compat.reconcile_strand_and_hq_sums,
+                            config.compat.exact_binary_half_even,
+                        );
+                    }
                     // SomaticOutputVariant(vref, vref, vref, varForPrint, …) (:212)
                     results.push(SomaticVariant {
                         variant1: vref,
@@ -2263,13 +2333,19 @@ fn print_variations_from_second_sample(
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
     let reconcile_split = config.compat.somatic_reconcile_split_alleles;
-    let mut v1_ref_cow: Option<std::borrow::Cow<'_, Variant>> = match v1 {
-        std::borrow::Cow::Borrowed(vars) => {
-            vars.ref_variant.as_ref().map(std::borrow::Cow::Borrowed)
-        }
-        std::borrow::Cow::Owned(Vars { ref_variant, .. }) => {
-            ref_variant.map(std::borrow::Cow::Owned)
-        }
+    let (mut v1_ref_cow, v1_complex_spans) = match v1 {
+        std::borrow::Cow::Borrowed(vars) => (
+            vars.ref_variant.as_ref().map(std::borrow::Cow::Borrowed),
+            std::borrow::Cow::Borrowed(vars.complex_span_ref.as_slice()),
+        ),
+        std::borrow::Cow::Owned(Vars {
+            ref_variant,
+            complex_span_ref,
+            ..
+        }) => (
+            ref_variant.map(std::borrow::Cow::Owned),
+            std::borrow::Cow::Owned(complex_span_ref),
+        ),
     };
     let (v2_ref_cow, mut v2_iter, sv2_cow) = super::unpack_cow_vars(v2);
 
@@ -2368,6 +2444,31 @@ fn print_variations_from_second_sample(
                         None => Variant::new(),
                     }
                 };
+                if config.compat.complex_non_conflicting_ref_depth
+                    && !v1_complex_spans.is_empty()
+                    && v2var.is_sw52_complex_origin_candidate()
+                {
+                    if let Some(sp) =
+                        crate::variations::ComplexConflictSpan::from_normalized_alleles_with_ref(
+                            v2var.start_pos,
+                            v2var.end_pos,
+                            &v2var.ref_allele,
+                            &v2var.var_allele,
+                            ref_ctx,
+                        )
+                    {
+                        if let Some(st) = crate::variations::lookup_complex_span_ref_in_slice(
+                            &v1_complex_spans,
+                            sp,
+                        ) {
+                            crate::complex_ref::apply_span_stats_to_placeholder(
+                                &mut var_for_print,
+                                st,
+                                config,
+                            );
+                        }
+                    }
+                }
                 reconcile_variant_dp_with_tie(
                     &mut var_for_print,
                     config.compat.reconcile_vd_dp,
@@ -4427,6 +4528,7 @@ mod tests {
                 ref_meth_sum,
                 ref_meth_cnt,
                 is_hotspot,
+                complex_ref_meta: _,
             } = a;
             assert_eq!(description, &b.description);
             assert_eq!(pos_coverage, &b.pos_coverage);
