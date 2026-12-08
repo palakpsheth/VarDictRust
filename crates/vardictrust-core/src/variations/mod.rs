@@ -989,9 +989,10 @@ pub struct Variant {
     pub(crate) complex_ref_meta: Option<Box<ComplexRefRefreshMeta>>,
 }
 
-/// Maximum 3' cyclic repeat ambiguity lookahead (`4,096 bp <= max_region_len`,
-/// `M-DOCUMENTED-MAGIC`) scanned for `Switch 52` 5'-anchored indels so `Tiled == Untiled`.
-const MAX_REPEAT_AMBIG_SCAN_BP: usize = 4_096;
+/// Maximum 5'/3' cyclic repeat ambiguity scan window (`4,096 bp`, `M-DOCUMENTED-MAGIC`)
+/// pre-loaded into `Reference` before `Switch 52` span building so `Tiled == Untiled`
+/// regardless of `Config::max_region_len`.
+pub(crate) const MAX_REPEAT_AMBIG_SCAN_BP: usize = 4_096;
 
 /// Canonical `Pos1` reference conflict geometry for `Switch 52`
 /// (`CompatProfile::complex_non_conflicting_ref_depth`).
@@ -1183,6 +1184,32 @@ impl ComplexConflictSpan {
                 (ambig_lo, if ambig_hi > min_hi { ambig_hi } else { min_hi })
             }
             Self::SingleBase { s } => (s, s),
+        }
+    }
+
+    /// True iff `self` and `other` represent the same canonical normalized allele geometry
+    /// (`s`, `e`, and variant arm), independent of derived `ambig_lo` / `ambig_hi` repeat bounds.
+    #[inline]
+    pub(crate) const fn same_canonical_geometry(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::Span {
+                    s: s1,
+                    e: e1,
+                    single_ref_multi_alt: m1,
+                },
+                Self::Span {
+                    s: s2,
+                    e: e2,
+                    single_ref_multi_alt: m2,
+                },
+            ) => s1 == s2 && e1 == e2 && m1 == m2,
+            (Self::FivePrimeDel { s: s1, e: e1, .. }, Self::FivePrimeDel { s: s2, e: e2, .. }) => {
+                s1 == s2 && e1 == e2
+            }
+            (Self::FivePrimeIns { s: s1, .. }, Self::FivePrimeIns { s: s2, .. }) => s1 == s2,
+            (Self::SingleBase { s: s1 }, Self::SingleBase { s: s2 }) => s1 == s2,
+            _ => false,
         }
     }
 }
@@ -2307,7 +2334,8 @@ impl Vars {
         }
     }
 
-    /// Look up pre-evaluated `Switch 52` counterpart span `REF` stats for `span`.
+    /// Look up pre-evaluated `Switch 52` counterpart span `REF` stats for `span`,
+    /// preferring exact repeat-bound equality and falling back to canonical allele geometry.
     #[inline]
     pub(crate) fn lookup_complex_span_ref(
         &self,
@@ -2316,6 +2344,11 @@ impl Vars {
         self.complex_span_ref
             .iter()
             .find_map(|(s, st)| (*s == span).then_some(st))
+            .or_else(|| {
+                self.complex_span_ref
+                    .iter()
+                    .find_map(|(s, st)| s.same_canonical_geometry(span).then_some(st))
+            })
     }
 
     /// Resolve a non-reference variant by description string, checking

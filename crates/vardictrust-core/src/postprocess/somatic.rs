@@ -400,6 +400,7 @@ pub fn somatic_post_process_at(
     max_read_length: i32,
 ) -> Vec<SomaticVariant> {
     let mut results = Vec::new();
+    let mut origin_positions = Vec::new();
     let mut splice: std::borrow::Cow<'_, rustc_hash::FxHashSet<String>> =
         std::borrow::Cow::Borrowed(splice);
     let mut max_read_length = max_read_length;
@@ -430,16 +431,19 @@ pub fn somatic_post_process_at(
             &mut max_read_length,
             None,
         );
+        origin_positions.resize(results.len(), position);
     }
 
-    finalize_somatic_post_passes(config, &splice, &mut results);
+    let mut tagged: Vec<(i32, SomaticVariant)> =
+        origin_positions.into_iter().zip(results).collect();
+    finalize_somatic_post_passes_tagged(config, &splice, &mut tagged);
 
     if config.compat.strict_region_bounds {
         let single_bounds = single_somatic_region_bounds_i32(region);
-        results.retain(|sv| somatic_variant_within_strict_bounds(config, &single_bounds, sv));
+        tagged.retain(|(_, sv)| somatic_variant_within_strict_bounds(config, &single_bounds, sv));
     }
 
-    results
+    tagged.into_iter().map(|(_, sv)| sv).collect()
 }
 
 /// Owned fast-path counterpart of [`somatic_post_process_at`], extracting per-position
@@ -829,6 +833,7 @@ fn dedup_somatic_same_class_tagged(results: &mut Vec<(i32, SomaticVariant)>, pil
 
 /// Region-level post-normalization passes for `Switch 36` (cross-position / cross-class
 /// split-allele reconciliation) and `Ruling 3` (same-sample-class collision deduplication).
+#[cfg(test)]
 pub(crate) fn finalize_somatic_post_passes(
     config: &Config,
     splice: &rustc_hash::FxHashSet<String>,
@@ -839,9 +844,15 @@ pub(crate) fn finalize_somatic_post_passes(
         return;
     }
     let old = std::mem::take(results);
+    let mut cur_orig = 0i32;
     let mut tagged: Vec<(i32, SomaticVariant)> = old
         .into_iter()
-        .map(|sv| (sv.variant1.start_pos, sv))
+        .map(|sv| {
+            if sv.variant1.start_pos > 0 {
+                cur_orig = sv.variant1.start_pos;
+            }
+            (cur_orig, sv)
+        })
         .collect();
     finalize_somatic_post_passes_tagged(config, splice, &mut tagged);
     *results = tagged.into_iter().map(|(_, sv)| sv).collect();

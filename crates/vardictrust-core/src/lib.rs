@@ -9848,6 +9848,13 @@ fn run_somatic<W: EngineWriter>(
                 )?;
             }
             if config_clone.compat.complex_non_conflicting_ref_depth {
+                crate::complex_ref::ensure_complex_repeat_ref_bounds(
+                    &mut reference,
+                    &builder_region.chr,
+                    [&aligned1, &aligned2],
+                    &config_clone,
+                    &chromosomes_lengths_clone,
+                )?;
                 let ref_ctx_sw52 = Some((&reference, builder_region.chr.as_str(), chr_len_i32));
                 let spans_from_1 = crate::complex_ref::collect_counterpart_complex_spans(
                     &aligned1,
@@ -10833,18 +10840,27 @@ fn compute_somatic_amplicon_segment_variants(
         let chr_len_i32 = chromosomes_lengths
             .get(&segment_region.chr)
             .map_or(0, |&len| len.min(i32::MAX as usize) as i32);
-        let ref_ctx_amp = seg_post_ref
-            .as_ref()
-            .map(|(r, len)| (r, segment_region.chr.as_str(), *len));
+        let mut amp_ref = match seg_post_ref.as_mut() {
+            Some((r, _)) => std::mem::take(r),
+            None => crate::reference::Reference::new(),
+        };
+        crate::complex_ref::ensure_complex_repeat_ref_bounds(
+            &mut amp_ref,
+            &segment_region.chr,
+            [&aligned1, &aligned2],
+            config,
+            chromosomes_lengths,
+        )?;
+        let ref_ctx_amp = (!config.reference.is_empty()).then_some((
+            &amp_ref,
+            segment_region.chr.as_str(),
+            chr_len_i32,
+        ));
         let spans_from_1 =
             crate::complex_ref::collect_counterpart_complex_spans(&aligned1, ref_ctx_amp, config);
         let spans_from_2 =
             crate::complex_ref::collect_counterpart_complex_spans(&aligned2, ref_ctx_amp, config);
         if !spans_from_1.is_empty() || !spans_from_2.is_empty() {
-            let mut amp_ref = match seg_post_ref.as_mut() {
-                Some((r, _)) => std::mem::take(r),
-                None => crate::reference::Reference::new(),
-            };
             let refresh_amplicon_counterpart =
                 |bams: &[String],
                  amp_reg: &crate::regions::Region,
@@ -10888,7 +10904,11 @@ fn compute_somatic_amplicon_segment_variants(
                         if let Some(dst) = dst_aligned.get_mut(&p) {
                             for (sp, st) in tmp_vars.complex_span_ref {
                                 let new_rd = st.fwd.max(0).saturating_add(st.rev.max(0));
-                                match dst.complex_span_ref.iter_mut().find(|(s, _)| *s == sp) {
+                                match dst
+                                    .complex_span_ref
+                                    .iter_mut()
+                                    .find(|(s, _)| *s == sp || s.same_canonical_geometry(sp))
+                                {
                                     Some((_, cur)) => {
                                         let cur_rd = cur.fwd.max(0).saturating_add(cur.rev.max(0));
                                         if new_rd > cur_rd {
@@ -10930,11 +10950,9 @@ fn compute_somatic_amplicon_segment_variants(
                     &mut amp_ref,
                 )?;
             }
-            if let Some((r, _)) = seg_post_ref.as_mut() {
-                *r = amp_ref;
-            } else {
-                seg_post_ref = Some((amp_ref, chr_len_i32));
-            }
+        }
+        if !amp_ref.loaded_regions.is_empty() || seg_post_ref.is_some() {
+            seg_post_ref = Some((amp_ref, chr_len_i32));
         }
     }
 

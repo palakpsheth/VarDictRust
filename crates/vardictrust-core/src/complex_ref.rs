@@ -445,6 +445,110 @@ fn is_read_chimeric_with_sa(
         && is_chimeric
 }
 
+/// Pre-load FASTA `[norm_s - MAX_REPEAT_AMBIG_SCAN_BP ..= norm_e + MAX_REPEAT_AMBIG_SCAN_BP]`
+/// (`extension >= 64` so `Reference::get_base`'s trailing `SEED_1 = 17` k-mer trim never clips
+/// the 3' edge, clamped to `1..=chr_len`) for every `Switch 52` Complex/MNV candidate in
+/// `aligned_maps`, ensuring `(ambig_lo, ambig_hi)` is tile-, region-bound-, and
+/// `max_region_len`-invariant (`Tiled == Untiled`) across Simple, Somatic, and Amplicon modes.
+pub(crate) fn ensure_complex_repeat_ref_bounds<'a, I>(
+    reference: &mut Reference,
+    chr: &str,
+    aligned_maps: I,
+    config: &Config,
+    chromosomes_lengths: &HashMap<String, usize>,
+) -> Result<(), VardictError>
+where
+    I: IntoIterator<Item = &'a JavaHashMap<i32, Vars>>,
+{
+    if !config.compat.complex_non_conflicting_ref_depth || config.reference.is_empty() {
+        return Ok(());
+    }
+    let chr_len_usize = chromosomes_lengths.get(chr).copied().unwrap_or(0);
+    let raw_chr_len_u32 = u32::try_from(chr_len_usize).unwrap_or(u32::MAX);
+    let chr_len_u32 = crate::reference::resolve_contig_len(chr, raw_chr_len_u32, config);
+    let chr_len_i32 = (chr_len_u32.min(i32::MAX as u32)) as i32;
+    let do_left_align = canonical_left_align_enabled(config);
+    let refresh_vt = config.compat.recompute_vartype_after_adj_complex;
+    let indel_only_shift3 = config.compat.indel_only_shift3;
+    let scan_bp = crate::variations::MAX_REPEAT_AMBIG_SCAN_BP as i32;
+
+    let mut raw_ranges: Vec<(u32, u32)> = Vec::new();
+    {
+        let ref_ctx = Some((&*reference, chr, chr_len_i32));
+        for aligned in aligned_maps {
+            for (_, vars) in aligned.iter() {
+                for v in &vars.variants {
+                    if !v.is_sw52_complex_origin_candidate() {
+                        continue;
+                    }
+                    let mut preview = v.clone();
+                    let vt = preview.var_type_cow();
+                    if preview.var_type != vt.as_ref() {
+                        preview.var_type.clear();
+                        preview.var_type.push_str(&vt);
+                    }
+                    preview.normalize_postprocess(
+                        ref_ctx,
+                        do_left_align,
+                        refresh_vt,
+                        indel_only_shift3,
+                    );
+                    let lo_i = preview
+                        .start_pos
+                        .min(v.start_pos)
+                        .saturating_sub(scan_bp)
+                        .max(1);
+                    let hi_i = preview
+                        .end_pos
+                        .max(v.end_pos)
+                        .max(preview.start_pos)
+                        .saturating_add(scan_bp)
+                        .max(lo_i);
+                    let mut f_lo = u32::try_from(lo_i).unwrap_or(1);
+                    let mut f_hi = u32::try_from(hi_i).unwrap_or(f_lo);
+                    if chr_len_u32 > 0 {
+                        f_lo = f_lo.min(chr_len_u32).max(1);
+                        f_hi = f_hi.min(chr_len_u32).max(f_lo);
+                    }
+                    raw_ranges.push((f_lo, f_hi));
+                }
+            }
+        }
+    }
+    if raw_ranges.is_empty() {
+        return Ok(());
+    }
+    raw_ranges.sort_unstable();
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(raw_ranges.len());
+    for (lo, hi) in raw_ranges {
+        if let Some(cur) = coalesced.last_mut() {
+            if lo <= cur.1.saturating_add(COALESCE_WINDOW_GAP_BP as u32) {
+                cur.1 = cur.1.max(hi);
+                continue;
+            }
+        }
+        coalesced.push((lo, hi));
+    }
+    let ext = config.max_region_len.max(64);
+    for (f_lo, f_hi) in coalesced {
+        let load_reg = Region {
+            chr: chr.to_string(),
+            start: Pos1(f_lo),
+            end: Pos1(f_hi),
+            gene: String::new(),
+            amplicon: None,
+        };
+        crate::reference::get_reference_with_chr_len(
+            &load_reg,
+            ext,
+            chr_len_u32,
+            config,
+            reference,
+        )?;
+    }
+    Ok(())
+}
+
 /// Collect `(origin_pos, ComplexConflictSpan)` targets across `aligned` for Somatic counterpart
 /// `StrongSomatic` / `StrongLOH` placeholder hydration.
 pub(crate) fn collect_counterpart_complex_spans(
@@ -618,12 +722,9 @@ pub(crate) fn apply_span_stats_to_placeholder(
         vp.total_pos_cov = vp.total_pos_cov.max(rd);
     }
     if vp.hicov > 0 {
-        let non_ref_hq = vp.hicov.saturating_sub(vp.hicnt.max(0)).max(0);
         let new_hicnt = stats.hicnt.max(0);
         let cap_dp = vp.total_pos_cov.max(new_hicnt);
-        vp.hicov = non_ref_hq
-            .saturating_add(new_hicnt)
-            .clamp(new_hicnt, cap_dp);
+        vp.hicov = vp.hicov.max(new_hicnt).min(cap_dp);
         vp.hicnt = new_hicnt.min(vp.hicov);
         vp.hi_freq = if vp.hicov > 0 && vp.hicnt > 0 {
             round_half_even_compat(
@@ -670,11 +771,17 @@ pub(crate) fn refresh_complex_ref_depths(
         return Ok(());
     }
     let chr_len_usize = chromosomes_lengths.get(chr).copied().unwrap_or(0);
-    let chr_len_u32 = u32::try_from(chr_len_usize).unwrap_or(u32::MAX);
-    let chr_len_i32 = chr_len_usize.min(i32::MAX as usize) as i32;
+    let raw_chr_len_u32 = u32::try_from(chr_len_usize).unwrap_or(u32::MAX);
+    let chr_len_u32 = crate::reference::resolve_contig_len(chr, raw_chr_len_u32, config);
+    let chr_len_i32 = (chr_len_u32.min(i32::MAX as u32)) as i32;
     let do_left_align = canonical_left_align_enabled(config);
     let refresh_vt = config.compat.recompute_vartype_after_adj_complex;
     let indel_only_shift3 = config.compat.indel_only_shift3;
+
+    // 0. Ensure FASTA covers `[norm_s - MAX_REPEAT_AMBIG_SCAN_BP ..= norm_e + MAX_REPEAT_AMBIG_SCAN_BP]`
+    //    before Step 1 builds `ComplexConflictSpan` so `(ambig_lo, ambig_hi)` never truncates at tile
+    //    or `max_region_len` boundaries (`Tiled == Untiled`).
+    ensure_complex_repeat_ref_bounds(reference, chr, [&*aligned], config, chromosomes_lengths)?;
 
     // 1. Collect all unique ComplexConflictSpans across `aligned` and `counterpart_spans`.
     let mut unique_spans: BTreeSet<ComplexConflictSpan> = BTreeSet::new();
@@ -749,8 +856,8 @@ pub(crate) fn refresh_complex_ref_depths(
         let mut c_hi = i32::MIN;
         for acc in &accums {
             let (s_lo, s_hi) = acc.span.window_bounds();
-            c_lo = c_lo.min(s_lo.min(acc.anchor_p));
-            c_hi = c_hi.max(s_hi.max(acc.anchor_p));
+            c_lo = c_lo.min(s_lo.min(acc.anchor_p).saturating_sub(3).max(1));
+            c_hi = c_hi.max(s_hi.max(acc.anchor_p).saturating_add(3));
         }
         vec![CoalescedWindow {
             win_lo: lo,
@@ -773,8 +880,8 @@ pub(crate) fn refresh_complex_ref_depths(
                 q_lo = q_lo.min(chr_len_i32);
                 q_hi = q_hi.min(chr_len_i32).max(q_lo);
             }
-            let c_lo = s_lo.min(acc.anchor_p);
-            let c_hi = s_hi.max(acc.anchor_p);
+            let c_lo = s_lo.min(acc.anchor_p).saturating_sub(3).max(1);
+            let c_hi = s_hi.max(acc.anchor_p).saturating_add(3);
             if let Some(cur) = merged.last_mut() {
                 if i64::from(q_lo) <= i64::from(cur.win_hi) + i64::from(COALESCE_WINDOW_GAP_BP) {
                     cur.win_lo = cur.win_lo.min(q_lo);
@@ -808,22 +915,20 @@ pub(crate) fn refresh_complex_ref_depths(
                 f_lo = f_lo.min(chr_len_u32).max(1);
                 f_hi = f_hi.min(chr_len_u32).max(f_lo);
             }
-            if !crate::reference::is_loaded(chr, f_lo, f_hi, reference) {
-                let load_reg = Region {
-                    chr: chr.to_string(),
-                    start: Pos1(f_lo),
-                    end: Pos1(f_hi),
-                    gene: String::new(),
-                    amplicon: None,
-                };
-                crate::reference::get_reference(
-                    &load_reg,
-                    config.max_region_len.max(64),
-                    chromosomes_lengths,
-                    config,
-                    reference,
-                )?;
-            }
+            let load_reg = Region {
+                chr: chr.to_string(),
+                start: Pos1(f_lo),
+                end: Pos1(f_hi),
+                gene: String::new(),
+                amplicon: None,
+            };
+            crate::reference::get_reference_with_chr_len(
+                &load_reg,
+                config.max_region_len.max(64),
+                chr_len_u32,
+                config,
+                reference,
+            )?;
         }
     }
 
@@ -1177,8 +1282,6 @@ struct SweepEvalCtx<'a> {
 struct PreparedRecord {
     read_start: i32,
     read_end: i32,
-    raw_lead_s_pos: Option<i32>,
-    raw_trail_s_pos: Option<i32>,
     start_pos: i32,
     direction: bool,
     total_len_mis: i32,
@@ -1217,8 +1320,6 @@ impl MateOverlapState {
 struct WalkedCigarBounds {
     eff_align_start: i32,
     eff_align_end: i32,
-    raw_lead_s_pos: Option<i32>,
-    raw_trail_s_pos: Option<i32>,
     lead_unwalked_s: u32,
     trail_unwalked_s: u32,
 }
@@ -1630,8 +1731,6 @@ fn gate_and_realign_record(
     Ok(Some(PreparedRecord {
         read_start,
         read_end,
-        raw_lead_s_pos: (lead_clip_u32 > 0).then_some(read_start),
-        raw_trail_s_pos: (trail_clip_u32 > 0).then_some(read_end.saturating_sub(1)),
         start_pos,
         direction,
         total_len_mis,
@@ -1943,7 +2042,7 @@ fn walk_record_cigar_conflicts(
                     let d_hi = cur_ref.saturating_add(step.saturating_sub(1));
                     eff_align_end = eff_align_end.max(d_hi);
                     // Left-align `d_lo` across cyclic tandem repeats before checking `check_hi`.
-                    for _ in 0..4_096 {
+                    for _ in 0..crate::variations::MAX_REPEAT_AMBIG_SCAN_BP {
                         if d_lo <= 1 {
                             break;
                         }
@@ -2057,8 +2156,6 @@ fn walk_record_cigar_conflicts(
     (eff_align_end >= eff_align_start).then_some(WalkedCigarBounds {
         eff_align_start,
         eff_align_end,
-        raw_lead_s_pos: prep.raw_lead_s_pos,
-        raw_trail_s_pos: prep.raw_trail_s_pos,
         lead_unwalked_s,
         trail_unwalked_s,
     })
@@ -2282,18 +2379,36 @@ fn read_passes_conflict_span(
         } => (ambig_lo, ambig_hi),
         ComplexConflictSpan::SingleBase { s } => (s, s),
     };
+    // Peel back terminal `CigarModifier` soft-clip mismatch bridges (`<= 3` matching bases
+    // separating a captured mismatch from an unwalked soft-clip, e.g. repeat-end mismatches + 2
+    // accidental flank matches before remaining `S`), while preserving adapter-bearing WT reads
+    // whose soft-clip walked clean `REF` bases past `[sclip_lo ..= sclip_hi]`.
     let in_sclip_bounds = |p: i32| p >= sclip_lo && p <= sclip_hi;
-    if walked.lead_unwalked_s > 0
-        && (in_sclip_bounds(walked.eff_align_start)
-            || walked.raw_lead_s_pos.is_some_and(in_sclip_bounds))
-    {
-        return None;
+    if walked.lead_unwalked_s > 0 {
+        let mut eff_sclip_start = walked.eff_align_start;
+        while let Some(&mm_p) = mismatches
+            .get(mismatches.partition_point(|&p| p < eff_sclip_start))
+            .filter(|&&p| p <= eff_sclip_start.saturating_add(3))
+        {
+            eff_sclip_start = mm_p.saturating_add(1);
+        }
+        if in_sclip_bounds(eff_sclip_start) {
+            return None;
+        }
     }
-    if walked.trail_unwalked_s > 0
-        && (in_sclip_bounds(walked.eff_align_end)
-            || walked.raw_trail_s_pos.is_some_and(in_sclip_bounds))
-    {
-        return None;
+    if walked.trail_unwalked_s > 0 {
+        let mut eff_sclip_end = walked.eff_align_end;
+        while let Some(&mm_p) = mismatches
+            .partition_point(|&p| p <= eff_sclip_end)
+            .checked_sub(1)
+            .and_then(|i| mismatches.get(i))
+            .filter(|&&p| p >= eff_sclip_end.saturating_sub(3))
+        {
+            eff_sclip_end = mm_p.saturating_sub(1);
+        }
+        if in_sclip_bounds(eff_sclip_end) {
+            return None;
+        }
     }
     for &is_ref in interior_sclips {
         if is_ref.saturating_sub(1) <= sclip_hi && is_ref >= sclip_lo {
