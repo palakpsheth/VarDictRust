@@ -10902,20 +10902,24 @@ fn compute_somatic_amplicon_segment_variants(
                     )?;
                     for (p, tmp_vars) in tmp.into_iter() {
                         if let Some(dst) = dst_aligned.get_mut(&p) {
-                            for (sp, st) in tmp_vars.complex_span_ref {
+                            for crate::variations::ComplexSpanRefEntry(sp, st) in
+                                tmp_vars.complex_span_ref
+                            {
                                 let new_rd = st.fwd.max(0).saturating_add(st.rev.max(0));
-                                match dst
-                                    .complex_span_ref
-                                    .iter_mut()
-                                    .find(|(s, _)| *s == sp || s.same_canonical_geometry(sp))
-                                {
-                                    Some((_, cur)) => {
+                                match dst.complex_span_ref.iter_mut().find(
+                                    |crate::variations::ComplexSpanRefEntry(s, _)| {
+                                        *s == sp || s.same_canonical_geometry(sp)
+                                    },
+                                ) {
+                                    Some(crate::variations::ComplexSpanRefEntry(_, cur)) => {
                                         let cur_rd = cur.fwd.max(0).saturating_add(cur.rev.max(0));
                                         if new_rd > cur_rd {
                                             *cur = st;
                                         }
                                     }
-                                    None => dst.complex_span_ref.push((sp, st)),
+                                    None => dst
+                                        .complex_span_ref
+                                        .push(crate::variations::ComplexSpanRefEntry(sp, st)),
                                 }
                             }
                         }

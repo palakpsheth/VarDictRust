@@ -985,8 +985,10 @@ pub struct Variant {
     pub is_hotspot: bool,
     /// Pre-`Switch 25` refresh metadata populated only when `Switch 52`
     /// (`CompatProfile::complex_non_conflicting_ref_depth`) is active on Complex/MNV
-    /// origin candidates (`None` = 8 bytes elsewhere).
-    pub(crate) complex_ref_meta: Option<Box<ComplexRefRefreshMeta>>,
+    /// origin candidates (`None` = 8 bytes elsewhere; `#[doc(hidden)] pub` preserves
+    /// downstream `Variant { ..Variant::default() }` struct-update initializers).
+    #[doc(hidden)]
+    pub complex_ref_meta: Option<Box<ComplexRefRefreshMeta>>,
 }
 
 /// Maximum 5'/3' cyclic repeat ambiguity scan window (`4,096 bp`, `M-DOCUMENTED-MAGIC`)
@@ -1230,7 +1232,12 @@ pub(crate) struct ComplexSpanRefStats {
     pub hicnt: i32,
 }
 
-pub(crate) type ComplexSpanRefEntry = (ComplexConflictSpan, ComplexSpanRefStats);
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComplexSpanRefEntry(
+    pub(crate) ComplexConflictSpan,
+    pub(crate) ComplexSpanRefStats,
+);
 
 /// Look up pre-evaluated `Switch 52` counterpart span `REF` stats in `entries`,
 /// preferring exact repeat-bound equality and falling back to canonical allele geometry.
@@ -1241,25 +1248,28 @@ pub(crate) fn lookup_complex_span_ref_in_slice(
 ) -> Option<&ComplexSpanRefStats> {
     entries
         .iter()
-        .find_map(|(s, st)| (*s == span).then_some(st))
+        .find_map(|ComplexSpanRefEntry(s, st)| (*s == span).then_some(st))
         .or_else(|| {
-            entries
-                .iter()
-                .find_map(|(s, st)| s.same_canonical_geometry(span).then_some(st))
+            entries.iter().find_map(|ComplexSpanRefEntry(s, st)| {
+                s.same_canonical_geometry(span).then_some(st)
+            })
         })
 }
 
-/// Pre-`Switch 25` metadata saved by `ToVarsBuilder` on `Switch 52` Complex/MNV candidates.
+/// Pre-`Switch 25` metadata saved by `ToVarsBuilder` on `Switch 52` Complex/MNV candidates
+/// (`#[doc(hidden)] pub` with `pub(crate)` fields so external `Variant { ..Variant::default() }`
+/// struct-update syntax compiles without exposing internal accounting fields).
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ComplexRefRefreshMeta {
-    pub var_base_dp: i32,
-    pub init_total_pos_cov: i32,
-    pub init_frequency: f64,
-    pub init_extra_freq: f64,
-    pub raw_extracnt: i32,
-    pub init_hicov: i32,
-    pub hicov_ref_contrib: i32,
-    pub alt_ps: PhaseSetCounts,
+pub struct ComplexRefRefreshMeta {
+    pub(crate) var_base_dp: i32,
+    pub(crate) init_total_pos_cov: i32,
+    pub(crate) init_frequency: f64,
+    pub(crate) init_extra_freq: f64,
+    pub(crate) raw_extracnt: i32,
+    pub(crate) init_hicov: i32,
+    pub(crate) hicov_ref_contrib: i32,
+    pub(crate) alt_ps: PhaseSetCounts,
 }
 
 impl Variant {
@@ -2335,8 +2345,10 @@ pub struct Vars {
     /// SV information string.
     pub sv: String,
     /// Counterpart `Switch 52` span-consistent `REF` evaluations for Somatic
-    /// `StrongSomatic` / `StrongLOH` placeholders at this coordinate (`0` heap bytes when empty).
-    pub(crate) complex_span_ref: Vec<ComplexSpanRefEntry>,
+    /// `StrongSomatic` / `StrongLOH` placeholders at this coordinate (`0` heap bytes when empty;
+    /// `#[doc(hidden)] pub` preserves downstream `Vars { ..Vars::default() }` struct-update initializers).
+    #[doc(hidden)]
+    pub complex_span_ref: Vec<ComplexSpanRefEntry>,
 }
 
 impl Vars {

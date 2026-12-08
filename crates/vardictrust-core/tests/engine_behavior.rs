@@ -21572,6 +21572,17 @@ mod vcf_all_alleles_and_compat_off {
                     vec![50, 0],
                     "somatic_post_process_at under Switch 53 must keep pos-0 companion at origin pos 60 after pos 50, got starts={starts_at:?}"
                 );
+                // External-crate struct-update initializers (`Variant { ..Variant::default() }`
+                // and `Vars { ..Vars::default() }`) must compile without `E0451`:
+                let ext_v = vardictrust_core::variations::Variant {
+                    pos_coverage: 10,
+                    ..vardictrust_core::variations::Variant::default()
+                };
+                let ext_vs = vardictrust_core::variations::Vars {
+                    variants: vec![ext_v],
+                    ..vardictrust_core::variations::Vars::default()
+                };
+                assert_eq!(ext_vs.variants[0].pos_coverage, 10);
             }
         }
 

@@ -1075,11 +1075,15 @@ pub(crate) fn refresh_complex_ref_depths(
             continue;
         };
         if let Some(vars) = aligned.get_mut(&pos) {
-            if let Some((_, existing)) = vars.complex_span_ref.iter_mut().find(|(s, _)| *s == span)
+            if let Some(crate::variations::ComplexSpanRefEntry(_, existing)) = vars
+                .complex_span_ref
+                .iter_mut()
+                .find(|crate::variations::ComplexSpanRefEntry(s, _)| *s == span)
             {
                 *existing = stats;
             } else {
-                vars.complex_span_ref.push((span, stats));
+                vars.complex_span_ref
+                    .push(crate::variations::ComplexSpanRefEntry(span, stats));
             }
         }
     }
