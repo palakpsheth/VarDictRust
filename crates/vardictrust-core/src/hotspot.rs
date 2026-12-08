@@ -243,12 +243,8 @@ pub fn parse_hotspot_spec(raw: &str) -> Result<Option<HotspotConfig>, VardictErr
     match (head, mid) {
         (Some(path_part), Some(af_part)) if !path_part.is_empty() => {
             let (min_af, min_vd) = parse_af_and_vd_pair(af_part, last, raw)?;
-            let source = match parse_builtin_keyword(path_part) {
-                Some((src, _)) => src,
-                None => HotspotSource::File(PathBuf::from(path_part)),
-            };
             Ok(Some(HotspotConfig {
-                source,
+                source: HotspotSource::File(PathBuf::from(path_part)),
                 min_af,
                 min_vd_override: Some(min_vd),
             }))
@@ -1364,7 +1360,7 @@ mod tests {
             );
         }
 
-        for (asm, solid_only, heme_only, shared) in [
+        for (asm, solid_only, heme_only, shared, mixed_solid_windows) in [
             (
                 BuiltinAssembly::Grch38,
                 &[
@@ -1377,12 +1373,19 @@ mod tests {
                     ("chr9", 5_073_770, "G", "T"),
                     ("chr20", 32_434_638, "A", "AG"),
                     ("chr2", 197_402_110, "T", "C"),
+                    ("chr9", 130_872_896, "C", "T"),
+                    ("chr18", 63_318_365, "C", "A"),
+                    ("chr5", 150_054_082, "T", "A"),
+                    ("chr19", 17_837_200, "G", "A"),
+                    ("chr19", 17_838_329, "C", "A"),
                 ][..],
                 &[
                     ("chr17", 7_674_220i32, "C", "T"),
                     ("chr12", 25_245_350, "C", "T"),
                     ("chr7", 140_753_336, "A", "T"),
+                    ("chr1", 64_846_664, "C", "A"),
                 ][..],
+                &[("chr7", 140_753_308i32), ("chr4", 54_728_014)][..],
             ),
             (
                 BuiltinAssembly::Grch37,
@@ -1396,12 +1399,19 @@ mod tests {
                     ("9", 5_073_770, "G", "T"),
                     ("20", 31_022_441, "A", "AG"),
                     ("2", 198_266_834, "T", "C"),
+                    ("9", 133_748_283, "C", "T"),
+                    ("18", 60_985_598, "C", "A"),
+                    ("5", 149_433_645, "T", "A"),
+                    ("19", 17_948_009, "G", "A"),
+                    ("19", 17_949_138, "C", "A"),
                 ][..],
                 &[
                     ("17", 7_577_538i32, "C", "T"),
                     ("12", 25_398_284, "C", "T"),
                     ("7", 140_453_136, "A", "T"),
+                    ("1", 65_312_347, "C", "A"),
                 ][..],
+                &[("7", 140_453_108i32), ("4", 55_594_180)][..],
             ),
         ] {
             let cat_all = HotspotCatalog::Builtin(asm);
@@ -1412,6 +1422,7 @@ mod tests {
                 assert!(cat_solid.matches_cpra(ch, pos, r, a));
                 assert!(cat_solid.overlaps_position_window(ch, pos));
                 assert!(!cat_heme.matches_cpra(ch, pos, r, a));
+                assert!(!cat_heme.overlaps_position_window(ch, pos));
             }
             for &(ch, pos, r, a) in heme_only {
                 assert!(cat_all.matches_cpra(ch, pos, r, a));
@@ -1419,11 +1430,50 @@ mod tests {
                 assert!(!cat_solid.overlaps_position_window(ch, pos));
                 assert!(cat_heme.matches_cpra(ch, pos, r, a));
                 assert!(cat_heme.overlaps_position_window(ch, pos));
+                let cid = crate::hotspot_builtin::canonical_chrom_id(ch).unwrap();
+                let mask = crate::hotspot_builtin::lookup_builtin_by_id(
+                    asm,
+                    cid,
+                    u32::try_from(pos).unwrap(),
+                    r,
+                    a,
+                )
+                .unwrap()
+                .source_mask;
+                assert_eq!(
+                    mask & crate::hotspot_builtin::LINEAGE_ALL_MASK,
+                    crate::hotspot_builtin::LINEAGE_HEME,
+                    "expected heme-only 0x80 lineage bits on {ch}:{pos} {r}>{a}, got {mask:#x}"
+                );
             }
             for &(ch, pos, r, a) in shared {
                 assert!(cat_all.matches_cpra(ch, pos, r, a));
                 assert!(cat_solid.matches_cpra(ch, pos, r, a));
                 assert!(cat_heme.matches_cpra(ch, pos, r, a));
+                let cid = crate::hotspot_builtin::canonical_chrom_id(ch).unwrap();
+                let mask = crate::hotspot_builtin::lookup_builtin_by_id(
+                    asm,
+                    cid,
+                    u32::try_from(pos).unwrap(),
+                    r,
+                    a,
+                )
+                .unwrap()
+                .source_mask;
+                assert_eq!(
+                    mask & crate::hotspot_builtin::LINEAGE_ALL_MASK,
+                    crate::hotspot_builtin::LINEAGE_ALL_MASK,
+                    "expected shared 0xC0 lineage bits on {ch}:{pos} {r}>{a}, got {mask:#x}"
+                );
+            }
+            // Mixed-lineage `±36 bp` windows where a heme-only CHIP allele (`0xA0`) precedes a
+            // shared solid+heme allele (`0xC2`/`0xC4`) inside `[pos - 36, pos + 36]`:
+            for &(ch, pos) in mixed_solid_windows {
+                assert!(
+                    cat_solid.overlaps_position_window(ch, pos),
+                    "mixed-lineage window must find solid-matching entry past leading heme-only allele at {ch}:{pos}"
+                );
+                assert!(cat_heme.overlaps_position_window(ch, pos));
             }
         }
 

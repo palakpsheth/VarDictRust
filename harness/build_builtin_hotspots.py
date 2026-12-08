@@ -85,21 +85,22 @@ SRC_NON_CHIP_MASK = (
 LINEAGE_SOLID = 1 << 6        # 0x40 Solid-tumor catalog (--hotspot=builtin-solid)
 LINEAGE_HEME = 1 << 7         # 0x80 Hematologic / myeloid / CHIP catalog (--hotspot=builtin-heme)
 
-# Hematologic / myeloid / CHIP-restricted genes tagged strictly `LINEAGE_HEME` (`0x80`)
+# Hematologic / myeloid / lymphoid / CHIP-restricted genes tagged strictly `LINEAGE_HEME` (`0x80`)
 # so `--hotspot=builtin-solid` never rescues background WBC CHIP clones on solid-tumor cfDNA.
 HEME_RESTRICTED_GENES: frozenset[str] = frozenset({
-    "DNMT3A", "TET2", "ASXL1", "ASXL2", "JAK2", "SF3B1", "SRSF2", "U2AF1", "U2AF2", "ZRSR2",
-    "PPM1D", "CALR", "MPL", "NPM1", "FLT3", "CEBPA", "RUNX1", "CSF3R", "ETNK1", "SETBP1",
-    "CBL", "CBLB", "BCOR", "BCORL1", "CUX1", "ETV6", "GATA1", "GATA2", "IKZF1", "IKZF2", "IKZF3",
-    "PHF6", "PRPF8", "PRPF40B", "SF1", "SF3A1", "LUC7L2", "SH2B3", "BRCC3", "YLPM1", "ZBTB33",
-    "SRCAP",
+    "DNMT3A", "TET2", "ASXL1", "ASXL2", "JAK2", "JAK3", "SF3B1", "SRSF2", "U2AF1", "U2AF2",
+    "ZRSR2", "PPM1D", "CALR", "MPL", "NPM1", "FLT3", "CEBPA", "RUNX1", "CSF3R", "CSF1R",
+    "ETNK1", "SETBP1", "CBL", "CBLB", "BCOR", "BCORL1", "CUX1", "ETV6", "GATA1", "GATA2",
+    "IKZF1", "IKZF2", "IKZF3", "PHF6", "PRPF8", "PRPF40B", "SF1", "SF3A1", "LUC7L2", "SH2B3",
+    "BRCC3", "YLPM1", "ZBTB33", "SRCAP", "ABL1", "BCL2", "PLCG2", "CD79B", "CXCR4", "IL7R",
+    "STAT5B", "CARD11", "DDX41", "PAX5", "MECOM", "KLF2", "MEF2B", "GNB1", "GNA13", "EED",
 })
 
 # Shared pan-cancer + hematologic driver genes tagged `LINEAGE_SOLID | LINEAGE_HEME` (`0xC0`).
 SHARED_PANCANCER_HEME_GENES: frozenset[str] = frozenset({
-    "TP53", "KRAS", "NRAS", "BRAF", "IDH1", "IDH2", "KIT", "PTPN11", "EZH2", "PTEN", "NF1",
-    "CREBBP", "EP300", "KDM6A", "STAG2", "GATA3", "GNAS", "CTCF", "RAD21", "SMC1A", "SMC3",
-    "WT1", "KMT2A", "KMT2D", "MYC", "MYD88", "BTK", "NOTCH1", "STAT3",
+    "TP53", "KRAS", "NRAS", "BRAF", "IDH1", "IDH2", "KIT", "PTPN11", "EZH2", "SUZ12", "PTEN",
+    "NF1", "CREBBP", "EP300", "KDM6A", "STAG2", "GATA3", "GNAS", "CTCF", "RAD21", "SMC1A",
+    "SMC3", "WT1", "KMT2A", "KMT2D", "MYC", "MYD88", "BTK", "NOTCH1", "STAT3", "JAK1", "XPO1",
 })
 
 # Maximum allele length (bp) included in exact static CPRA table (large SVs excluded).

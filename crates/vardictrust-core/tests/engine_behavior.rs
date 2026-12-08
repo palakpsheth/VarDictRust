@@ -23537,7 +23537,7 @@ mod vcf_all_alleles_and_compat_off {
     /// - Verbatim FDA SEQC2 Multi-Oncopanel QIAseq SPE `SRR13224707` (`SampleA_QGN1.umi.bam`)
     ///   simplex UMI *ASXL1* `c.1934dupG` (`p.G646Wfs*12`, `chr20:32434638 A>AG`, `8-G` monomer
     ///   `MSI=8.0` / `9.0`, `duplex_cnt == 0`) & WT alignments, paired with GIAB `HG008-T`
-    ///   non-hotspot `<1%` `MSI=12` monomer stutter (`chr3:50461483 C>CA`), git-tracked clinical
+    ///   non-hotspot `<1%` `MSI=12` monomer stutter (`chr3:127561496 C>CA`), git-tracked clinical
     ///   *EGFR* `L861Q.bam` (`chr7:55259524 T>A` on `hg19.fa` / `GRCh37`), and staged full-FASTA
     ///   `GRCh38.d1.vd1.fa` (`SampleA_QGN1.umi.bam` *DNMT3A* CHIP `chr2:25234289 G>A`,
     ///   `SampleA_ILM1.bam` *PIK3CA* E545K `chr3:179218303 G>A`, `SRR6109255.tp53_duplex.bam`

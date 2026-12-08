@@ -1386,7 +1386,6 @@ fn has_non_fisher_valid_filter_with_nm(
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
     let hi_check = (hicnt as f64 * hiaf) >= 0.5;
 
-    let is_hotspot_active = config.hotspot.is_some() && variant.is_hotspot;
     let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
     let eff_min_vd = match hs_opt {
         Some(hs) => hs.effective_min_vd(variant.duplex_cnt).min(thr.min_vd),
@@ -1429,7 +1428,7 @@ fn has_non_fisher_valid_filter_with_nm(
             &variant.ref_allele,
             &variant.var_allele,
             variant.duplex_cnt,
-            is_hotspot_active,
+            hs_opt.is_some(),
         );
         if (msi > thr.msi && variant.msint > 1 && af < 0.2)
             || (msi >= 13.0 && variant.msint == 1 && af <= 0.275)
@@ -1825,7 +1824,6 @@ fn collect_valid_filters_into<'a>(
     let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
     let hi_check = (hicnt as f64 * hiaf) >= 0.5;
 
-    let is_hotspot_active = config.hotspot.is_some() && variant.is_hotspot;
     let hs_opt = config.hotspot.as_ref().filter(|_| variant.is_hotspot);
     let eff_min_vd = match hs_opt {
         Some(hs) => hs.effective_min_vd(variant.duplex_cnt).min(thr.min_vd),
@@ -1914,7 +1912,7 @@ fn collect_valid_filters_into<'a>(
             &variant.ref_allele,
             &variant.var_allele,
             variant.duplex_cnt,
-            is_hotspot_active,
+            hs_opt.is_some(),
         );
     if msi_check1 || msi_check2 || msi_check3 {
         let tag = match config.vcf_msi.as_ref() {
@@ -4295,7 +4293,6 @@ pub fn format_paired_vcf_record(
 
         let mut has_bias = false;
         let mut has_msi = false;
-        let is_hotspot_active = config.hotspot.is_some() && v1.is_hotspot;
         let hs_opt = config.hotspot.as_ref().filter(|_| v1.is_hotspot);
         let eff_min_vd_v1 = match hs_opt {
             Some(hs) => hs.effective_min_vd(v1.duplex_cnt).min(eff_min_vd),
@@ -4420,7 +4417,7 @@ pub fn format_paired_vcf_record(
                         &v1.ref_allele,
                         v1_var_allele,
                         v1.duplex_cnt,
-                        is_hotspot_active,
+                        hs_opt.is_some(),
                     ))
             {
                 push_msi = true;
