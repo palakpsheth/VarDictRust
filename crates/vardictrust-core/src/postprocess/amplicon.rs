@@ -473,7 +473,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
             })
         });
     let dedup_non_pileup = do_left_align && pileup_left_align_ok && has_shiftable_candidate;
-    let mut buffered_dedup: Vec<AmpliconVariant> = Vec::new();
+    let mut buffered_dedup: Vec<(i32, AmpliconVariant)> = Vec::new();
     // Per-amplicon cached `chr:start-end` strings formatted at most once per segment.
     let mut region_tags: Vec<String> = vec![String::new(); vars_per_amplicon.len()];
     // Scratch collections reused across positions to avoid per-base allocations.
@@ -615,6 +615,17 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                     vref_list.push(top_ref);
                 } else {
                     if config.compat.suppress_pileup_sentinels {
+                        if let Some((horizon, is_last)) = horizon_opt {
+                            drain_amplicon_dedup_buffer(
+                                &mut buffered_dedup,
+                                horizon,
+                                is_last,
+                                false,
+                                config.pileup,
+                                config.compat.coordinate_sorted_vars,
+                                emit,
+                            )?;
+                        }
                         return Ok(());
                     }
                     // Output empty variant at this position (AmpliconPostProcessModule.java:105-106,
@@ -638,31 +649,33 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                         bad_variants: Vec::new(),
                     };
                     if let Some((horizon, is_last)) = horizon_opt {
-                        buffered_dedup.push(null_av);
-                        if buffered_dedup.len() > 1 && config.compat.coordinate_sorted_vars {
-                            buffered_dedup.sort_by_key(|av| av.variant.start_pos);
-                        }
-                        let drain_cnt = if is_last {
-                            buffered_dedup.len()
-                        } else if config.compat.coordinate_sorted_vars {
-                            buffered_dedup.partition_point(|av| av.variant.start_pos < horizon)
-                        } else {
-                            buffered_dedup
-                                .iter()
-                                .position(|av| av.variant.start_pos >= horizon)
-                                .unwrap_or(buffered_dedup.len())
-                        };
-                        if drain_cnt > 0 {
-                            for av in buffered_dedup.drain(..drain_cnt) {
-                                emit(av)?;
-                            }
-                        }
+                        buffered_dedup.push((position, null_av));
+                        drain_amplicon_dedup_buffer(
+                            &mut buffered_dedup,
+                            horizon,
+                            is_last,
+                            true,
+                            config.pileup,
+                            config.compat.coordinate_sorted_vars,
+                            emit,
+                        )?;
                     } else {
                         emit(null_av)?;
                     }
                     return Ok(());
                 }
             } else {
+                if let Some((horizon, is_last)) = horizon_opt {
+                    drain_amplicon_dedup_buffer(
+                        &mut buffered_dedup,
+                        horizon,
+                        is_last,
+                        false,
+                        config.pileup,
+                        config.compat.coordinate_sorted_vars,
+                        emit,
+                    )?;
+                }
                 return Ok(());
             }
         } else {
@@ -965,7 +978,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
             if preserve_shifted_ref || dedup_same_pos_sw29 {
                 pos_out.push(av);
             } else if horizon_opt.is_some() {
-                buffered_dedup.push(av);
+                buffered_dedup.push((position, av));
                 pushed_any = true;
             } else {
                 emit(av)?;
@@ -1037,7 +1050,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
             }
             for av in pos_out.drain(..) {
                 if horizon_opt.is_some() {
-                    buffered_dedup.push(av);
+                    buffered_dedup.push((position, av));
                     pushed_any = true;
                 } else {
                     emit(av)?;
@@ -1051,7 +1064,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
             }
             for av in pos_out.drain(..) {
                 if horizon_opt.is_some() {
-                    buffered_dedup.push(av);
+                    buffered_dedup.push((position, av));
                     pushed_any = true;
                 } else {
                     emit(av)?;
@@ -1060,42 +1073,24 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
         }
 
         if let Some((horizon, is_last)) = horizon_opt {
-            if pushed_any && buffered_dedup.len() > 1 {
-                crate::variations::dedup_post_norm_vec(&mut buffered_dedup, |av| {
-                    (!av.variant.bypasses_post_norm_dedup(config.pileup)).then_some((
-                        0u8,
-                        &av.variant,
-                        &av.variant,
-                    ))
-                });
-                if config.compat.coordinate_sorted_vars {
-                    buffered_dedup.sort_by_key(|av| av.variant.start_pos);
-                }
-            }
-            let drain_cnt = if is_last {
-                buffered_dedup.len()
-            } else if config.compat.coordinate_sorted_vars {
-                buffered_dedup.partition_point(|av| av.variant.start_pos < horizon)
-            } else {
-                buffered_dedup
-                    .iter()
-                    .position(|av| av.variant.start_pos >= horizon)
-                    .unwrap_or(buffered_dedup.len())
-            };
-            if drain_cnt > 0 {
-                for av in buffered_dedup.drain(..drain_cnt) {
-                    emit(av)?;
-                }
-            }
+            drain_amplicon_dedup_buffer(
+                &mut buffered_dedup,
+                horizon,
+                is_last,
+                pushed_any,
+                config.pileup,
+                config.compat.coordinate_sorted_vars,
+                emit,
+            )?;
         }
 
         Ok(())
     };
 
     // Iterate over positions sorted (BTreeMap already sorted):
-    // - SNV-only / empty / pileup / default-parity segments stream immediately with 0 buffering;
-    // - Indel/MNV segments under Switch 35 compute a suffix-minimum normalized `start_pos`
-    //   horizon and drain collision-resolved rows immediately once `start_pos < horizon`.
+    // - SNV-only / empty / default-parity segments stream immediately with 0 buffering;
+    // - Indel/MNV segments under Switch 35 (and `-p` under Switch 53) compute a suffix-minimum
+    //   normalized `start_pos` horizon and drain collision-resolved rows once `start_pos < horizon`.
     if !dedup_non_pileup {
         for (position, amplicon_regions) in positions {
             step_position(position, amplicon_regions.as_ref(), None, emit)?;
@@ -1111,7 +1106,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
         for idx in (0..pos_vec.len()).rev() {
             if let Some((position, covering)) = pos_vec.get(idx) {
                 let p = *position;
-                let mut pos_min = i32::MAX;
+                let mut pos_min = if config.pileup { p } else { i32::MAX };
                 for (amp_num, _) in covering.as_ref() {
                     let Some(vtmp) = vars_per_amplicon.get(*amp_num).and_then(|m| m.get(&p)) else {
                         continue;
@@ -1152,9 +1147,9 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                             {
                                 continue;
                             }
-                            scratch_var.start_pos
+                            scratch_var.effective_sort_pos(p)
                         } else {
-                            tv.start_pos
+                            tv.effective_sort_pos(p)
                         };
                         if cand_start < pos_min {
                             pos_min = cand_start;
@@ -1181,8 +1176,60 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 emit,
             )?;
         }
+        drain_amplicon_dedup_buffer(
+            &mut buffered_dedup,
+            i32::MAX,
+            true,
+            true,
+            config.pileup,
+            config.compat.coordinate_sorted_vars,
+            emit,
+        )?;
     }
 
+    Ok(())
+}
+
+fn drain_amplicon_dedup_buffer(
+    buffered_dedup: &mut Vec<(i32, AmpliconVariant)>,
+    horizon: i32,
+    is_last: bool,
+    dedup_and_sort: bool,
+    pileup: bool,
+    coord_sort: bool,
+    emit: &mut dyn FnMut(AmpliconVariant) -> Result<(), crate::types::VardictError>,
+) -> Result<(), crate::types::VardictError> {
+    if buffered_dedup.is_empty() {
+        return Ok(());
+    }
+    if dedup_and_sort && buffered_dedup.len() > 1 {
+        crate::variations::dedup_post_norm_vec(buffered_dedup, |(_, av)| {
+            (!av.variant.bypasses_post_norm_dedup(pileup)).then_some((
+                0u8,
+                &av.variant,
+                &av.variant,
+            ))
+        });
+        if coord_sort {
+            buffered_dedup.sort_by_key(|&(orig, ref av)| av.variant.effective_sort_pos(orig));
+        }
+    }
+    let drain_cnt = if is_last {
+        buffered_dedup.len()
+    } else if coord_sort {
+        buffered_dedup
+            .partition_point(|&(orig, ref av)| av.variant.effective_sort_pos(orig) < horizon)
+    } else {
+        buffered_dedup
+            .iter()
+            .position(|&(orig, ref av)| av.variant.effective_sort_pos(orig) >= horizon)
+            .unwrap_or(buffered_dedup.len())
+    };
+    if drain_cnt > 0 {
+        for (_, av) in buffered_dedup.drain(..drain_cnt) {
+            emit(av)?;
+        }
+    }
     Ok(())
 }
 

@@ -989,6 +989,10 @@ pub struct Variant {
     pub(crate) complex_ref_meta: Option<Box<ComplexRefRefreshMeta>>,
 }
 
+/// Maximum 3' cyclic repeat ambiguity lookahead (`4,096 bp <= max_region_len`,
+/// `M-DOCUMENTED-MAGIC`) scanned for `Switch 52` 5'-anchored indels so `Tiled == Untiled`.
+const MAX_REPEAT_AMBIG_SCAN_BP: usize = 4_096;
+
 /// Canonical `Pos1` reference conflict geometry for `Switch 52`
 /// (`CompatProfile::complex_non_conflicting_ref_depth`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1000,11 +1004,20 @@ pub(crate) enum ComplexConflictSpan {
         single_ref_multi_alt: bool,
     },
     /// `ref[0] == alt[0]` 5'-anchored deletion (`ref.len() > 1 && alt.len() == 1`):
-    /// deleted span `(s + 1)..=e`, anchor `s + 1`.
-    FivePrimeDel { s: i32, e: i32 },
+    /// deleted span `(s + 1)..=e`, anchor `s + 1`, cyclic repeat bounds `[ambig_lo ..= ambig_hi]`.
+    FivePrimeDel {
+        s: i32,
+        e: i32,
+        ambig_lo: i32,
+        ambig_hi: i32,
+    },
     /// `ref[0] == alt[0]` 5'-anchored insertion (`ref.len() == 1 && alt.len() > 1`, `s == e`):
-    /// insertion junction `(s, s + 1)`, anchor `s`.
-    FivePrimeIns { s: i32 },
+    /// insertion junction `(s, s + 1)`, anchor `s`, cyclic repeat bounds `[ambig_lo ..= ambig_hi]`.
+    FivePrimeIns {
+        s: i32,
+        ambig_lo: i32,
+        ambig_hi: i32,
+    },
     /// `ref[0] != alt[0]` 1-bp substitution (`ref.len() == 1 && alt.len() == 1`, `s == e`):
     /// conflict span `[s..=s]`, anchor `s`.
     SingleBase { s: i32 },
@@ -1012,13 +1025,15 @@ pub(crate) enum ComplexConflictSpan {
 
 impl ComplexConflictSpan {
     /// Classify a post-`normalize_postprocess` `(start_pos, end_pos, ref_allele, var_allele)` tuple
-    /// into its canonical `Pos1` conflict geometry (`None` for symbolic `<...>` or `ref == alt`).
+    /// into its canonical `Pos1` conflict geometry (`None` for symbolic `<...>` or `ref == alt`),
+    /// resolving 3' cyclic repeat ambiguity bounds `ambig_hi` against `ref_ctx` when available.
     #[inline]
-    pub(crate) fn from_normalized_alleles(
+    pub(crate) fn from_normalized_alleles_with_ref(
         s: i32,
         e: i32,
         ref_allele: &str,
         var_allele: &str,
+        ref_ctx: Option<(&crate::reference::Reference, &str, i32)>,
     ) -> Option<Self> {
         let rb = ref_allele.as_bytes();
         let ab = var_allele.as_bytes();
@@ -1032,6 +1047,66 @@ impl ComplexConflictSpan {
         {
             return None;
         }
+        let scan_cyclic_3p = |start_hi: i32, unit: &[u8]| -> i32 {
+            if unit.is_empty() {
+                return start_hi;
+            }
+            let Some((reference, chr, chr_len)) = ref_ctx else {
+                return start_hi;
+            };
+            let mut hi = start_hi;
+            for k in 0..MAX_REPEAT_AMBIG_SCAN_BP {
+                let next_p = hi.saturating_add(1);
+                if (chr_len > 0 && next_p > chr_len) || next_p <= hi {
+                    break;
+                }
+                let Some(exp) = unit
+                    .get(k % unit.len())
+                    .and_then(|&b| normalize_fasta_anchor_byte(b))
+                else {
+                    break;
+                };
+                let got = u32::try_from(next_p)
+                    .ok()
+                    .and_then(|pu| reference.get_base(chr, pu))
+                    .and_then(normalize_fasta_anchor_byte);
+                if got == Some(exp) {
+                    hi = next_p;
+                } else {
+                    break;
+                }
+            }
+            hi
+        };
+        let scan_cyclic_5p = |start_lo: i32, unit: &[u8]| -> i32 {
+            if unit.is_empty() {
+                return start_lo;
+            }
+            let Some((reference, chr, _)) = ref_ctx else {
+                return start_lo;
+            };
+            let ulen = unit.len();
+            let mut lo = start_lo;
+            for k in 0..MAX_REPEAT_AMBIG_SCAN_BP {
+                if lo <= 1 {
+                    break;
+                }
+                let idx = (ulen - 1) - (k % ulen);
+                let Some(exp) = unit.get(idx).and_then(|&b| normalize_fasta_anchor_byte(b)) else {
+                    break;
+                };
+                let got = u32::try_from(lo)
+                    .ok()
+                    .and_then(|pu| reference.get_base(chr, pu))
+                    .and_then(normalize_fasta_anchor_byte);
+                if got == Some(exp) {
+                    lo -= 1;
+                } else {
+                    break;
+                }
+            }
+            lo
+        };
         if rb.first() != ab.first() {
             if rb.len() == 1 && ab.len() == 1 && s == e {
                 Some(Self::SingleBase { s })
@@ -1044,9 +1119,24 @@ impl ComplexConflictSpan {
             }
         } else if rb.len() > 1 && ab.len() == 1 {
             let eff_e = e.max(s.saturating_add(1));
-            Some(Self::FivePrimeDel { s, e: eff_e })
+            let del_unit = rb.get(1..).unwrap_or(&[]);
+            let ambig_lo = scan_cyclic_5p(s, del_unit);
+            let ambig_hi = scan_cyclic_3p(eff_e, del_unit);
+            Some(Self::FivePrimeDel {
+                s,
+                e: eff_e,
+                ambig_lo,
+                ambig_hi,
+            })
         } else if rb.len() == 1 && ab.len() > 1 {
-            Some(Self::FivePrimeIns { s })
+            let ins_unit = ab.get(1..).unwrap_or(&[]);
+            let ambig_lo = scan_cyclic_5p(s, ins_unit);
+            let ambig_hi = scan_cyclic_3p(s, ins_unit);
+            Some(Self::FivePrimeIns {
+                s,
+                ambig_lo,
+                ambig_hi,
+            })
         } else {
             Some(Self::Span {
                 s,
@@ -1060,7 +1150,7 @@ impl ComplexConflictSpan {
     #[inline]
     pub(crate) const fn anchor_pos(self) -> i32 {
         match self {
-            Self::Span { s, .. } | Self::FivePrimeIns { s } | Self::SingleBase { s } => s,
+            Self::Span { s, .. } | Self::FivePrimeIns { s, .. } | Self::SingleBase { s } => s,
             Self::FivePrimeDel { s, .. } => s.saturating_add(1),
         }
     }
@@ -1071,7 +1161,7 @@ impl ComplexConflictSpan {
         match self {
             Self::Span { s, .. }
             | Self::FivePrimeDel { s, .. }
-            | Self::FivePrimeIns { s }
+            | Self::FivePrimeIns { s, .. }
             | Self::SingleBase { s } => s,
         }
     }
@@ -1080,8 +1170,18 @@ impl ComplexConflictSpan {
     #[inline]
     pub(crate) const fn window_bounds(self) -> (i32, i32) {
         match self {
-            Self::Span { s, e, .. } | Self::FivePrimeDel { s, e } => (s, e),
-            Self::FivePrimeIns { s } => (s, s.saturating_add(1)),
+            Self::Span { s, e, .. } => (s, e),
+            Self::FivePrimeDel {
+                ambig_lo, ambig_hi, ..
+            } => (ambig_lo, ambig_hi),
+            Self::FivePrimeIns {
+                s,
+                ambig_lo,
+                ambig_hi,
+            } => {
+                let min_hi = s.saturating_add(1);
+                (ambig_lo, if ambig_hi > min_hi { ambig_hi } else { min_hi })
+            }
             Self::SingleBase { s } => (s, s),
         }
     }
@@ -1976,11 +2076,12 @@ impl Variant {
             preview.var_type.push_str(&vt);
         }
         preview.normalize_postprocess(ref_ctx, do_left_align, refresh_var_type, indel_only_shift3);
-        ComplexConflictSpan::from_normalized_alleles(
+        ComplexConflictSpan::from_normalized_alleles_with_ref(
             preview.start_pos,
             preview.end_pos,
             &preview.ref_allele,
             &preview.var_allele,
+            ref_ctx,
         )
     }
 }

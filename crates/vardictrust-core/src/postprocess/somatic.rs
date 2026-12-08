@@ -1790,13 +1790,15 @@ fn emit_v2_loh_fallback_with_ref<'a>(
             if config.compat.complex_non_conflicting_ref_depth
                 && v2var_out.is_sw52_complex_origin_candidate()
             {
-                if let Some(st) = crate::variations::ComplexConflictSpan::from_normalized_alleles(
-                    v2var_out.start_pos,
-                    v2var_out.end_pos,
-                    &v2var_out.ref_allele,
-                    &v2var_out.var_allele,
-                )
-                .and_then(|sp| v1.lookup_complex_span_ref(sp))
+                if let Some(st) =
+                    crate::variations::ComplexConflictSpan::from_normalized_alleles_with_ref(
+                        v2var_out.start_pos,
+                        v2var_out.end_pos,
+                        &v2var_out.ref_allele,
+                        &v2var_out.var_allele,
+                        ref_ctx,
+                    )
+                    .and_then(|sp| v1.lookup_complex_span_ref(sp))
                 {
                     crate::complex_ref::apply_span_stats_to_placeholder(
                         &mut var_for_print,
@@ -2199,11 +2201,12 @@ fn print_variations_from_first_sample_inner_with_ref(
                     let v2_span_stats = if config.compat.complex_non_conflicting_ref_depth
                         && vref.is_sw52_complex_origin_candidate()
                     {
-                        crate::variations::ComplexConflictSpan::from_normalized_alleles(
+                        crate::variations::ComplexConflictSpan::from_normalized_alleles_with_ref(
                             vref.start_pos,
                             vref.end_pos,
                             &vref.ref_allele,
                             &vref.var_allele,
+                            ref_ctx,
                         )
                         .and_then(|sp| v2.lookup_complex_span_ref(sp).copied())
                     } else {
@@ -2435,11 +2438,12 @@ fn print_variations_from_second_sample(
                     && v2var.is_sw52_complex_origin_candidate()
                 {
                     if let Some(sp) =
-                        crate::variations::ComplexConflictSpan::from_normalized_alleles(
+                        crate::variations::ComplexConflictSpan::from_normalized_alleles_with_ref(
                             v2var.start_pos,
                             v2var.end_pos,
                             &v2var.ref_allele,
                             &v2var.var_allele,
+                            ref_ctx,
                         )
                     {
                         if let Some(st) = v1_complex_spans

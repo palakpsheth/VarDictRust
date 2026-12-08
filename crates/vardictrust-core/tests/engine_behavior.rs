@@ -13608,7 +13608,7 @@ mod vcf_all_alleles_and_compat_off {
         };
 
         // -----------------------------------------------------------------
-        // Exhaustively execute all 50 switches across the 4 laws!
+        // Exhaustively execute all 53 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -20181,6 +20181,799 @@ mod vcf_all_alleles_and_compat_off {
             na_v12, na_off,
             "--compat=v1.2 and --compat=off must agree identically on 20:20159322 TC>CCG"
         );
+
+        // Switch 52 under `-t` (`dedup` untiled == split-tile `PreWindowDedupHydrator`), `-u`
+        // (`unique_mode_alignment_enabled` + `Switch 34`), Single-Sample Amplicon, and Paired
+        // Somatic-Amplicon on real `NA24385` (`20:20159322 TC>CCG`):
+        {
+            let na_dedup_untiled = run_core_vcf(&Config {
+                region: Some("20:20159250-20159450".to_string()),
+                dedup: true,
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                tile_size: None,
+                ..na24385_base.clone()
+            })
+            .expect("NA24385 -t untiled VCF");
+            let na_dedup_tiled = run_core_vcf(&Config {
+                region: Some("20:20159250-20159450".to_string()),
+                dedup: true,
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                tile_size: Some(80),
+                ..na24385_base.clone()
+            })
+            .expect("NA24385 -t tiled VCF");
+            let du_rows = extract_variants(&na_dedup_untiled);
+            let dt_rows = extract_variants(&na_dedup_tiled);
+            assert_eq!(
+                du_rows, dt_rows,
+                "Switch 52 -t PreWindowDedupHydrator must preserve Tiled == Untiled on NA24385"
+            );
+            let du_322 = du_rows
+                .iter()
+                .find(|r| r.starts_with("20\t20159322\t.\tTC\tCCG\t"))
+                .expect("20:20159322 under -t");
+            let du_c: Vec<&str> = du_322.split('\t').collect();
+            assert!(
+                du_c[7].contains(";REFBIAS=0:0;")
+                    && vcf_format_field(du_c[8], du_c[9], "AD").starts_with("0,"),
+                "Switch 52 under -t must emit AD=0,VD and REFBIAS=0:0 on 20:20159322, got: {du_322}"
+            );
+
+            let na_umode = run_core_vcf(&Config {
+                unique_mode_alignment_enabled: true,
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                ..na24385_base.clone()
+            })
+            .expect("NA24385 -u VCF");
+            let u_322 = extract_variants(&na_umode)
+                .into_iter()
+                .find(|r| r.starts_with("20\t20159322\t.\tTC\tCCG\t"))
+                .expect("20:20159322 under -u");
+            let u_c: Vec<&str> = u_322.split('\t').collect();
+            assert!(
+                u_c[7].contains(";REFBIAS=0:0;")
+                    && vcf_format_field(u_c[8], u_c[9], "AD").starts_with("0,"),
+                "Switch 52 under -u must emit AD=0,VD and REFBIAS=0:0 on 20:20159322, got: {u_322}"
+            );
+
+            let amp_bed = dir.path().join("na24385_amp_sw52.bed");
+            fs::write(
+                &amp_bed,
+                "20\t20159220\t20159420\tNA_AMP\t0\t+\t20159230\t20159410\n",
+            )
+            .expect("write na24385_amp_sw52.bed");
+            let na_amp_single = run_core_vcf(&Config {
+                region: None,
+                bed: Some(amp_bed.to_string_lossy().into_owned()),
+                amplicon: Some("10:0.90".to_string()),
+                zero_based: true,
+                zero_based_defined: true,
+                col_chr: 0,
+                col_start: 1,
+                col_end: 2,
+                col_gene: Some(3),
+                col_seg_start: 6,
+                col_seg_end: 7,
+                column_for_chromosome: Some(0),
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                ..na24385_base.clone()
+            })
+            .expect("NA24385 single-sample amplicon VCF");
+            let amp_322 = extract_variants(&na_amp_single)
+                .into_iter()
+                .find(|r| r.starts_with("20\t20159322\t.\tTC\tCCG\t"))
+                .expect("20:20159322 under single-sample amplicon");
+            let amp_c: Vec<&str> = amp_322.split('\t').collect();
+            assert!(
+                amp_c[7].contains(";REFBIAS=0:0;")
+                    && vcf_format_field(amp_c[8], amp_c[9], "AD").starts_with("0,"),
+                "Switch 52 single-sample amplicon must emit AD=0,VD on 20:20159322, got: {amp_322}"
+            );
+
+            let na_amp_paired = run_core_vcf(&Config {
+                bam: format!("{}|{}", na24385_base.bam, na24385_base.bam),
+                sample: "NA_T|NA_N".to_string(),
+                region: None,
+                bed: Some(amp_bed.to_string_lossy().into_owned()),
+                amplicon: Some("10:0.90".to_string()),
+                fisher: true,
+                zero_based: true,
+                zero_based_defined: true,
+                col_chr: 0,
+                col_start: 1,
+                col_end: 2,
+                col_gene: Some(3),
+                col_seg_start: 6,
+                col_seg_end: 7,
+                column_for_chromosome: Some(0),
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                ..na24385_base.clone()
+            })
+            .expect("NA24385 paired somatic-amplicon VCF");
+            let pamp_322 = extract_variants(&na_amp_paired)
+                .into_iter()
+                .find(|r| r.starts_with("20\t20159322\t.\tTC\tCCG\t"))
+                .expect("20:20159322 under paired somatic-amplicon");
+            let pamp_c: Vec<&str> = pamp_322.split('\t').collect();
+            assert!(
+                vcf_format_field(pamp_c[8], pamp_c[9], "AD").starts_with("0,")
+                    && vcf_format_field(pamp_c[8], pamp_c[10], "AD").starts_with("0,"),
+                "Switch 52 paired somatic-amplicon must emit AD=0,VD in both samples on 20:20159322, got: {pamp_322}"
+            );
+        }
+
+        // Round 1 review regressions on real human `GRCh37.fa` genomic repeats (`20:20179830-20179970`
+        // `(TTG)*10` at `20:20179883..=20179912` and `20:20156080-20156235` `(TTTTG)*11` at
+        // `20:20156134..=20156188`) + git-tracked `N13532`:
+        {
+            use vardictrust_core::types::Pos1;
+            let grch37_fa = droot.join("VarDictJava/testdata/fastas/GRCh37.fa");
+            // 1. `FivePrimeDel` & `FivePrimeIns` 3'-repeat `ambig_hi`, `H`-adjacent soft-clips
+            //    (`only_switch(51)` with `Sw22=false`), 3'-aligned `D`/`I` reads, and interior `SoftClip`:
+            //    local window `1..=141` corresponds to `GRCh37` `20:20179830..=20179970`, where
+            //    local `54..=83` (`30 bp`) is `(TTG)*10` (`local 53 = 'T'`, `local 84..=86 = "AAC"`).
+            let mut rep30 = vardictrust_core::reference::fetch_subsequence(
+                &grch37_fa,
+                "20",
+                Pos1(20_179_830),
+                Pos1(20_179_970),
+            )
+            .expect("GRCh37 20:20179830-20179970");
+            for b in &mut rep30 {
+                b.make_ascii_uppercase();
+            }
+            let rep30_fa =
+                write_multi_contig_fasta(dir.path(), "grch37_chr20_ttg10", &[("20", &rep30)]);
+
+            // 1a. `FivePrimeDel` (`0` wild-type reads): 16 `-6^TTG` (`6D3I` at local `72`, net `-3 bp`
+            //     deletion rolling 5' to local `53`), plus 6 `3'S` ALT reads soft-clipping inside
+            //     `..=ambig_hi` (`local 74`), 4 `5H...18S5H` `H`-adjacent soft-clipped ALT reads,
+            //     4 3'-aligned `3D` reads at `local 81..=83`, and 2 interior-`SoftClip` reads.
+            let del_bam = dir.path().join("grch37_ttg10_del.bam");
+            {
+                let mut hap_del = Vec::with_capacity(rep30.len() - 3);
+                hap_del.extend_from_slice(&rep30[..53]);
+                hap_del.extend_from_slice(&rep30[56..]);
+                let mut recs = Vec::new();
+                for i in 0..16usize {
+                    let s = 15 + (i % 5);
+                    let flags = if i % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    let left = 72 - s;
+                    let right = 35usize;
+                    let mut seq = Vec::new();
+                    seq.extend_from_slice(&rep30[s - 1..71]);
+                    seq.extend_from_slice(&rep30[53..56]); // 3I ("TTG")
+                    seq.extend_from_slice(&rep30[77..77 + right]);
+                    let qlen = seq.len();
+                    recs.push(mk_contig_rec(
+                        &format!("fpd_cx_{i}"),
+                        0,
+                        flags,
+                        s,
+                        &[
+                            (left, Kind::Match),
+                            (6, Kind::Deletion),
+                            (3, Kind::Insertion),
+                            (right, Kind::Match),
+                        ],
+                        seq,
+                        vec![38; qlen],
+                        None,
+                    ));
+                }
+                for i in 0..6usize {
+                    let s = 18 + (i % 4);
+                    let m_len = 75 - s; // ends at local 74 inside `..=ambig_hi (83)`
+                    let s_len = 22usize;
+                    let seq = hap_del[s - 1..s - 1 + m_len + s_len].to_vec();
+                    recs.push(mk_contig_rec(
+                        &format!("fpd_3s_{i}"),
+                        0,
+                        Flags::empty(),
+                        s,
+                        &[(m_len, Kind::Match), (s_len, Kind::SoftClip)],
+                        seq,
+                        vec![38; m_len + s_len],
+                        None,
+                    ));
+                }
+                for i in 0..4usize {
+                    let s = 20 + i;
+                    let m_len = 74 - s;
+                    let s_len = 18usize;
+                    let seq = hap_del[s - 1..s - 1 + m_len + s_len].to_vec();
+                    recs.push(mk_contig_rec(
+                        &format!("fpd_hs_{i}"),
+                        0,
+                        Flags::REVERSE_COMPLEMENTED,
+                        s,
+                        &[
+                            (5, Kind::HardClip),
+                            (m_len, Kind::Match),
+                            (s_len, Kind::SoftClip),
+                            (5, Kind::HardClip),
+                        ],
+                        seq,
+                        vec![38; m_len + s_len],
+                        None,
+                    ));
+                }
+                for i in 0..4usize {
+                    let s = 22 + i;
+                    let left = 81 - s; // 3'-aligned `3D` at local 81..=83 (`ambig_hi`)
+                    let right = 30usize;
+                    let mut seq = rep30[s - 1..80].to_vec();
+                    seq.extend_from_slice(&rep30[83..83 + right]);
+                    let qlen = seq.len();
+                    recs.push(mk_contig_rec(
+                        &format!("fpd_3d_{i}"),
+                        0,
+                        Flags::empty(),
+                        s,
+                        &[
+                            (left, Kind::Match),
+                            (3, Kind::Deletion),
+                            (right, Kind::Match),
+                        ],
+                        seq,
+                        vec![38; qlen],
+                        None,
+                    ));
+                }
+                for i in 0..2usize {
+                    let s = 24 + i;
+                    let left = 65 - s; // lenient interior `6S` at local 65 inside repeat
+                    let right = 35usize;
+                    let mut seq = rep30[s - 1..64].to_vec();
+                    seq.extend_from_slice(&rep30[53..59]);
+                    seq.extend_from_slice(&rep30[64..64 + right]);
+                    let qlen = seq.len();
+                    recs.push(mk_contig_rec(
+                        &format!("fpd_is_{i}"),
+                        0,
+                        Flags::empty(),
+                        s,
+                        &[
+                            (left, Kind::Match),
+                            (6, Kind::SoftClip),
+                            (right, Kind::Match),
+                        ],
+                        seq,
+                        vec![38; qlen],
+                        None,
+                    ));
+                }
+                write_multi_contig_bam(&del_bam, &[("20", rep30.len())], recs).expect("del_bam");
+            }
+            for (lbl, prof) in [
+                ("v1.2", vardictrust_core::config::COMPAT_V1_2),
+                ("off", COMPAT_OFF),
+                (
+                    "only_sw52",
+                    vardictrust_core::config::CompatProfile::only_switch(51).unwrap(),
+                ),
+            ] {
+                let cfg_d = Config {
+                    reference: rep30_fa.to_string_lossy().into_owned(),
+                    bam: del_bam.to_string_lossy().into_owned(),
+                    sample: "FPD".to_string(),
+                    sample_explicit: true,
+                    region: Some("20:10-130".to_string()),
+                    realign: 1,
+                    compat: prof,
+                    threads: 1,
+                    ..Config::default()
+                };
+                let var_d = run_core_var(&cfg_d).expect("FivePrimeDel Sw52 .var");
+                let vcf_d = run_core_vcf(&cfg_d).expect("FivePrimeDel Sw52 VCF");
+                let d_rows = extract_variants(&vcf_d);
+                let cx_rows: Vec<&String> =
+                    d_rows.iter().filter(|r| r.contains(";VD=16;")).collect();
+                assert!(
+                    !cx_rows.is_empty()
+                        && cx_rows.iter().all(|r| {
+                            let c: Vec<&str> = r.split('\t').collect();
+                            r.contains(";REFBIAS=0:0;")
+                                && vcf_format_field(c[8], c[9], "RD") == "0,0"
+                                && vcf_format_field(c[8], c[9], "AD").starts_with("0,")
+                        }),
+                    "FivePrimeDel ({lbl}) on 0-WT BAM must never double-count 3'S/H-S/3D/interior-S ALT reads into Complex AD[0], got:\nVAR:\n{var_d}\nVCF:\n{vcf_d}"
+                );
+            }
+
+            // 1b. `FivePrimeIns` (`0` wild-type reads): 16 `-3^TTGTTG` (`3D6I` at local `72`, net `+3 bp`
+            //     rolling 5' to local `53`) + 8 `start_pos == 53` (`anchor_p == eff_align_start`)
+            //     `31M3I35M` 3'-aligned `3I` reads at `local 83`.
+            let ins_bam = dir.path().join("grch37_ttg10_ins.bam");
+            {
+                let mut recs = Vec::new();
+                for i in 0..16usize {
+                    let s = 16 + (i % 5);
+                    let flags = if i % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    let left = 72 - s;
+                    let right = 35usize;
+                    let mut seq = Vec::new();
+                    seq.extend_from_slice(&rep30[s - 1..71]);
+                    seq.extend_from_slice(&rep30[53..59]); // 6I ("TTGTTG")
+                    seq.extend_from_slice(&rep30[74..74 + right]);
+                    let qlen = seq.len();
+                    recs.push(mk_contig_rec(
+                        &format!("fpi_cx_{i}"),
+                        0,
+                        flags,
+                        s,
+                        &[
+                            (left, Kind::Match),
+                            (3, Kind::Deletion),
+                            (6, Kind::Insertion),
+                            (right, Kind::Match),
+                        ],
+                        seq,
+                        vec![38; qlen],
+                        None,
+                    ));
+                }
+                for i in 0..8usize {
+                    // `start_pos == 53` (`anchor_p == eff_align_start`), `31M` covers `53..=83`, `3I` after `83`
+                    let mut seq = rep30[52..83].to_vec();
+                    seq.extend_from_slice(&rep30[53..56]);
+                    seq.extend_from_slice(&rep30[83..118]);
+                    let qlen = seq.len();
+                    recs.push(mk_contig_rec(
+                        &format!("fpi_3i_{i}"),
+                        0,
+                        if i % 2 == 1 {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        53,
+                        &[(31, Kind::Match), (3, Kind::Insertion), (35, Kind::Match)],
+                        seq,
+                        vec![38; qlen],
+                        None,
+                    ));
+                }
+                write_multi_contig_bam(&ins_bam, &[("20", rep30.len())], recs).expect("ins_bam");
+            }
+            let vcf_fpi = run_core_vcf(&Config {
+                reference: rep30_fa.to_string_lossy().into_owned(),
+                bam: ins_bam.to_string_lossy().into_owned(),
+                sample: "FPI".to_string(),
+                sample_explicit: true,
+                region: Some("20:10-130".to_string()),
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                threads: 1,
+                ..Config::default()
+            })
+            .expect("FivePrimeIns Sw52 VCF");
+            let fpi_row = extract_variants(&vcf_fpi)
+                .into_iter()
+                .find(|r| r.starts_with("20\t53\t.\tT\tTTTG\t"))
+                .unwrap_or_else(|| panic!("expected 20:53 T>TTTG row in:\n{vcf_fpi}"));
+            let fpi_c: Vec<&str> = fpi_row.split('\t').collect();
+            assert_eq!(
+                vcf_format_field(fpi_c[8], fpi_c[9], "RD"),
+                "0,0",
+                "FivePrimeIns must exclude start_pos==s 3'-aligned 3I reads from AD[0]: {fpi_row}"
+            );
+
+            // 2. Somatic `combineAnalysis` when `Sw35` shifts `canon_start < combine_region.start`
+            //    on real `GRCh37` `20:20156080..=20156235` (`(TTTTG)*11` at local `55..=109`):
+            let mut rep55 = vardictrust_core::reference::fetch_subsequence(
+                &grch37_fa,
+                "20",
+                Pos1(20_156_080),
+                Pos1(20_156_235),
+            )
+            .expect("GRCh37 20:20156080-20156235");
+            for b in &mut rep55 {
+                b.make_ascii_uppercase();
+            }
+            let rep55_fa =
+                write_multi_contig_fasta(dir.path(), "grch37_chr20_ttttg11", &[("20", &rep55)]);
+            let comb_t = dir.path().join("grch37_comb_t.bam");
+            let comb_n = dir.path().join("grch37_comb_n.bam");
+            {
+                let mut trecs = Vec::new();
+                let mut nrecs = Vec::new();
+                // 20 wild-type `42 bp` reads in Tumor and Normal spanning `local 16..=57`
+                // (covering `canon_start = 53` & `anchor_p = 54`, ending at `58 < combine_region.start = 58`!)
+                for i in 0..20usize {
+                    let flags = if i % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    let wt_seq = rep55[15..57].to_vec();
+                    trecs.push(mk_contig_rec(
+                        &format!("cb_twt_{i}"),
+                        0,
+                        flags,
+                        16,
+                        &[(42, Kind::Match)],
+                        wt_seq.clone(),
+                        vec![38; 42],
+                        None,
+                    ));
+                    nrecs.push(mk_contig_rec(
+                        &format!("cb_nwt_{i}"),
+                        0,
+                        flags,
+                        16,
+                        &[(42, Kind::Match)],
+                        wt_seq,
+                        vec![38; 42],
+                        None,
+                    ));
+                }
+                // `-10^TTTTG` (`10D5I`, `MINUS_NUM_NUM`) at `local 100` (`42 bp` query: `15M10D5I22M` from `local 85`)
+                // in 4 Tumor reads (`< min_reads + 3 = 5`, triggering `combineAnalysis`) and 3 Normal reads:
+                for i in 0..4usize {
+                    let flags = if i % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    let mut aseq = rep55[84..99].to_vec();
+                    aseq.extend_from_slice(&rep55[54..59]); // 5I ("TTTTG")
+                    aseq.extend_from_slice(&rep55[109..131]);
+                    trecs.push(mk_contig_rec(
+                        &format!("cb_talt_{i}"),
+                        0,
+                        flags,
+                        85,
+                        &[
+                            (15, Kind::Match),
+                            (10, Kind::Deletion),
+                            (5, Kind::Insertion),
+                            (22, Kind::Match),
+                        ],
+                        aseq.clone(),
+                        vec![38; 42],
+                        None,
+                    ));
+                    if i < 3 {
+                        nrecs.push(mk_contig_rec(
+                            &format!("cb_nalt_{i}"),
+                            0,
+                            flags,
+                            85,
+                            &[
+                                (15, Kind::Match),
+                                (10, Kind::Deletion),
+                                (5, Kind::Insertion),
+                                (22, Kind::Match),
+                            ],
+                            aseq,
+                            vec![38; 42],
+                            None,
+                        ));
+                    }
+                }
+                write_multi_contig_bam(&comb_t, &[("20", rep55.len())], trecs).expect("comb_t");
+                write_multi_contig_bam(&comb_n, &[("20", rep55.len())], nrecs).expect("comb_n");
+            }
+            let comb_vcf = run_core_vcf(&Config {
+                reference: rep55_fa.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", comb_t.display(), comb_n.display()),
+                sample: "COMB_T|COMB_N".to_string(),
+                sample_explicit: true,
+                region: Some("20:10-145".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                fisher: true,
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                threads: 1,
+                ..Config::default()
+            })
+            .expect("Somatic combineAnalysis Sw52 VCF");
+            let comb_row = extract_variants(&comb_vcf)
+                .into_iter()
+                .find(|r| r.contains("\t53\t.\t") || r.contains("STATUS=Germline;"))
+                .unwrap_or_else(|| panic!("expected Germline repeat indel in:\n{comb_vcf}"));
+            let comb_c: Vec<&str> = comb_row.split('\t').collect();
+            assert_eq!(
+                vcf_format_field(comb_c[8], comb_c[10], "RD"),
+                "10,10",
+                "Somatic combineAnalysis must retain Normal RD=10,10 when Sw35 shifts canon_start < combine_region.start, got: {comb_row}"
+            );
+
+            // 3. `StrongSomatic` placeholder `HIAF=0` (never stale `HIAF=1` when `AD=0,0`) AND
+            //    split-tile co-located sibling SNV + Complex placeholder isolation (`Tiled == Untiled`):
+            let ph_t = dir.path().join("grch37_ph_t.bam");
+            let ph_n = dir.path().join("grch37_ph_n.bam");
+            {
+                // Anchor co-located Tumor SNV (`local 62`) and Tumor 2-bp MNV (`local 62..=63`) near
+                // a `60 bp` split-tile boundary (`region 20:10-130`, `tile_size = 60` -> seam at `69`),
+                // plus an out-of-tile backward-overhang site at `local 48` where Tumor has both SNV and
+                // MNV while Normal has 24 reads matching `local 48` and conflicting at `local 49`.
+                let flip = |b: u8| -> u8 {
+                    match b {
+                        b'A' => b'G',
+                        b'G' => b'A',
+                        b'C' => b'T',
+                        _ => b'C',
+                    }
+                };
+                let alt_snv = match rep30[47] {
+                    b'A' => b'C',
+                    b'C' => b'A',
+                    b'G' => b'T',
+                    _ => b'G',
+                };
+                let mut trecs = Vec::new();
+                let mut nrecs = Vec::new();
+                for i in 0..12usize {
+                    let s = 22 + (i % 4);
+                    let flags = if i % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    let mut mnv_seq = rep30[s - 1..s - 1 + 65].to_vec();
+                    mnv_seq[48 - s] = flip(rep30[47]);
+                    mnv_seq[49 - s] = flip(rep30[48]);
+                    trecs.push(mk_contig_rec(
+                        &format!("ph_tmnv_{i}"),
+                        0,
+                        flags,
+                        s,
+                        &[(65, Kind::Match)],
+                        mnv_seq,
+                        vec![38; 65],
+                        None,
+                    ));
+                    let mut snv_seq = rep30[s - 1..s - 1 + 65].to_vec();
+                    snv_seq[48 - s] = alt_snv;
+                    trecs.push(mk_contig_rec(
+                        &format!("ph_tsnv_{i}"),
+                        0,
+                        flags,
+                        s,
+                        &[(65, Kind::Match)],
+                        snv_seq,
+                        vec![38; 65],
+                        None,
+                    ));
+                }
+                for i in 0..24usize {
+                    let s = 22 + (i % 4);
+                    let flags = if i % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    // Normal matches base 48 (`rep30[47]`) and carries germline SNV at base 49 (`rep30[48]`):
+                    // -> `AD=24,0` (`RD=12,12`) for sibling SNV at 48, and `AD=0,0` (`HIAF=0`) for MNV at 48..=49!
+                    let mut n_seq = rep30[s - 1..s - 1 + 65].to_vec();
+                    n_seq[49 - s] = flip(rep30[48]);
+                    nrecs.push(mk_contig_rec(
+                        &format!("ph_n_{i}"),
+                        0,
+                        flags,
+                        s,
+                        &[(65, Kind::Match)],
+                        n_seq,
+                        vec![38; 65],
+                        None,
+                    ));
+                }
+                write_multi_contig_bam(&ph_t, &[("20", rep30.len())], trecs).expect("ph_t");
+                write_multi_contig_bam(&ph_n, &[("20", rep30.len())], nrecs).expect("ph_n");
+            }
+            let ph_base = Config {
+                reference: rep30_fa.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", ph_t.display(), ph_n.display()),
+                sample: "PH_T|PH_N".to_string(),
+                sample_explicit: true,
+                region: Some("20:10-130".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                vcf_all_alleles: true,
+                fisher: true,
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                threads: 1,
+                ..Config::default()
+            };
+            let ph_untiled_vcf = run_core_vcf(&ph_base).expect("ph untiled VCF");
+            let ph_tiled_vcf = run_core_vcf(&Config {
+                tile_size: Some(38), // tile 1=[10..=47], tile 2=[48..=85] seam right on pos 48!
+                ..ph_base.clone()
+            })
+            .expect("ph tiled VCF");
+            assert_eq!(
+                extract_variants(&ph_untiled_vcf),
+                extract_variants(&ph_tiled_vcf),
+                "split-tile Somatic placeholder must preserve Tiled == Untiled on co-located SNV + Complex"
+            );
+            let ph_var = run_core_var(&ph_base).expect("ph untiled .var");
+            let mnv_var_line = ph_var
+                .lines()
+                .find(|l| {
+                    let c: Vec<&str> = l.split('\t').collect();
+                    c.get(3) == Some(&"48") && c.get(5).is_some_and(|r| r.len() == 2)
+                })
+                .unwrap_or_else(|| panic!("expected pos 48 2-bp MNV .var row in:\n{ph_var}"));
+            let mnv_vc: Vec<&str> = mnv_var_line.split('\t').collect();
+            // In 61-col Somatic `--fisher` `.var`: Normal `ref_fwd`=28, `ref_rev`=29, `HIAF`=39
+            assert_eq!(
+                (mnv_vc[28], mnv_vc[29], mnv_vc[39]),
+                ("0", "0", "0"),
+                "StrongSomatic Complex placeholder with AD=0,0 must reset Normal HIAF to 0 (never stale 1.0), got: {mnv_var_line}"
+            );
+            let snv_vcf_row = extract_variants(&ph_untiled_vcf)
+                .into_iter()
+                .find(|r| {
+                    let c: Vec<&str> = r.split('\t').collect();
+                    c.get(1) == Some(&"48") && c.get(3).is_some_and(|ra| ra.len() == 1)
+                })
+                .unwrap_or_else(|| panic!("expected pos 48 sibling SNV row in:\n{ph_untiled_vcf}"));
+            let snv_vc: Vec<&str> = snv_vcf_row.split('\t').collect();
+            assert_eq!(
+                vcf_format_field(snv_vc[8], snv_vc[10], "AD"),
+                "24,0",
+                "co-located sibling StrongSomatic SNV must retain Normal AD=24,0 without placeholder corruption: {snv_vcf_row}"
+            );
+
+            // 4. Switch 53 Amplicon `-p` monotonic `Start` (right-trimmed `adj_complex` followed by
+            //    pure-reference `-p` bases and trailing zero-coverage early-return bases) + Somatic `-p`
+            //    monotonic `Start` & `Tiled == Untiled` on `N13532`:
+            let amp_p_bam = dir.path().join("grch37_amp_pileup_sw53.bam");
+            let amp_p_bed = dir.path().join("grch37_amp_pileup_sw53.bed");
+            {
+                // Amplicon target `20:20-95` (0-based BED `19..95`, primers `10`), with reads covering
+                // `20..=85` (leaving `86..=95` zero-coverage so `suppress_pileup_sentinels` early-returns
+                // on the trailing bases!). At `local 40`, 10 reads carry `-6^<rep[39..44]+flipped>` (`6D6I`
+                // sharing 5' prefix `rep[39..44]`, so `adj_complex` trims `Start` forward `40 -> 45`
+                // while `41..=44` are pure-reference `-p` bases!).
+                fs::write(&amp_p_bed, "20\t19\t95\tAMP_P53\t0\t+\t24\t90\n")
+                    .expect("write amp_p_bed");
+                let flip_last = match rep30[44] {
+                    b'A' => b'G',
+                    b'G' => b'A',
+                    b'C' => b'T',
+                    _ => b'C',
+                };
+                let mut recs = Vec::new();
+                for i in 0..10usize {
+                    let flags = if i % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    let mut ins6 = rep30[39..45].to_vec();
+                    ins6[5] = flip_last;
+                    let mut seq = rep30[19..39].to_vec(); // 20M (`20..=39`)
+                    seq.extend_from_slice(&ins6); // 6I (matches `40..=44`, flips `45`)
+                    seq.extend_from_slice(&rep30[45..85]); // 40M (`46..=85`)
+                    let qlen = seq.len();
+                    recs.push(mk_contig_rec(
+                        &format!("ampp_cx_{i}"),
+                        0,
+                        flags,
+                        20,
+                        &[
+                            (20, Kind::Match),
+                            (6, Kind::Deletion),
+                            (6, Kind::Insertion),
+                            (40, Kind::Match),
+                        ],
+                        seq,
+                        vec![38; qlen],
+                        None,
+                    ));
+                    let wt = rep30[19..85].to_vec();
+                    recs.push(mk_contig_rec(
+                        &format!("ampp_wt_{i}"),
+                        0,
+                        flags,
+                        20,
+                        &[(66, Kind::Match)],
+                        wt,
+                        vec![38; 66],
+                        None,
+                    ));
+                }
+                write_multi_contig_bam(&amp_p_bam, &[("20", rep30.len())], recs)
+                    .expect("amp_p_bam");
+            }
+            let amp_p_var = run_core_var(&Config {
+                reference: rep30_fa.to_string_lossy().into_owned(),
+                bam: amp_p_bam.to_string_lossy().into_owned(),
+                sample: "AMP_P".to_string(),
+                sample_explicit: true,
+                bed: Some(amp_p_bed.to_string_lossy().into_owned()),
+                amplicon: Some("10:0.80".to_string()),
+                pileup: true,
+                zero_based: true,
+                zero_based_defined: true,
+                col_chr: 0,
+                col_start: 1,
+                col_end: 2,
+                col_gene: Some(3),
+                col_seg_start: 6,
+                col_seg_end: 7,
+                column_for_chromosome: Some(0),
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                threads: 1,
+                ..Config::default()
+            })
+            .expect("Amplicon -p Sw53 .var");
+            let mut prev_amp_s = 0i32;
+            let mut saw_45_alt = false;
+            for line in amp_p_var.lines().filter(|l| !l.is_empty()) {
+                let c: Vec<&str> = line.split('\t').collect();
+                let s: i32 = c[3].parse().expect("amplicon -p Start");
+                assert!(
+                    s >= prev_amp_s,
+                    "Amplicon -p under Switch 53 must emit monotonic Start ({s} < {prev_amp_s}):\n{amp_p_var}"
+                );
+                prev_amp_s = s;
+                if s == 45 && c[5] != c[6] {
+                    saw_45_alt = true;
+                }
+            }
+            assert!(
+                saw_45_alt && prev_amp_s == 85,
+                "Amplicon -p must retain right-trimmed Start=45 variant and flush through pos 85 before trailing 0-cov bases"
+            );
+
+            let (n13532_single, _) = n13532_pileup_config();
+            let som_p_untiled = normalize_var_rows(
+                &run_core_var(&Config {
+                    bam: format!("{}|{}", n13532_single.bam, n13532_single.bam),
+                    sample: "N13_T|N13_N".to_string(),
+                    compat: vardictrust_core::config::COMPAT_V1_2,
+                    tile_size: None,
+                    ..n13532_single.clone()
+                })
+                .expect("Somatic N13532 -p untiled"),
+                55,
+            );
+            let som_p_tiled = normalize_var_rows(
+                &run_core_var(&Config {
+                    bam: format!("{}|{}", n13532_single.bam, n13532_single.bam),
+                    sample: "N13_T|N13_N".to_string(),
+                    compat: vardictrust_core::config::COMPAT_V1_2,
+                    tile_size: Some(500),
+                    ..n13532_single
+                })
+                .expect("Somatic N13532 -p tiled"),
+                55,
+            );
+            assert_eq!(
+                som_p_untiled, som_p_tiled,
+                "Somatic -p under Switch 53 must preserve exact Tiled == Untiled row-for-row output"
+            );
+            let mut prev_som_s = 0i32;
+            for r in &som_p_untiled {
+                let s: i32 = r
+                    .split('\t')
+                    .nth(3)
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(-1);
+                if s > 0 {
+                    assert!(
+                        s >= prev_som_s,
+                        "Somatic -p under Switch 53 must emit monotonic Start ({s} < {prev_som_s})"
+                    );
+                    prev_som_s = s;
+                }
+            }
+            assert!(
+                !som_p_untiled.is_empty() && prev_som_s > 1_280_000,
+                "expected Somatic -p rows spanning across the 11:1280000 500-bp tile seam, got prev_som_s={prev_som_s}"
+            );
+        }
 
         let colo_base = Config {
             reference: droot

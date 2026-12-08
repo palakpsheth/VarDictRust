@@ -53,7 +53,7 @@ pub enum CompatTarget {
     VardictJava183,
     /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
     V1_1,
-    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): enables switches `1..=53` and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    /// Version-pinned `v1.2` series compatibility profile (`--compat=v1.2`): enables switches `1..=53` (tracking `v1.2.1`) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
     /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=53`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
@@ -188,7 +188,7 @@ pub struct CompatProfile {
     pub sv_downstream_vcf_interop: bool,
     /// Task 4.2 (`Switch 50`): Lower auto-untiled region span ceiling from `DEFAULT_UNTILED_SPAN_MAX` (`1 Mbp`) to `COMPAT_UNTILED_SPAN_MAX` (`100 kbp`) when `--tile-size` is omitted, and scale [`Config::tile_halo_bp`] dynamically with `sv_min_len` (`max(500, min(sv_min_len, 32_768) + 500)`) so `< -L` explicit-sequence SVs straddling `100 kbp` tile seams retain `0` seam drops while cutting peak RSS and multi-hundred-kbp BED latency.
     pub tile_span_100k: bool,
-    /// Issue #190 (`Switch 51`): Keep `Switch 42` ([`Self::consensus_bam_compat`]) consensus-`'N'` `NM` subtraction and `CigarModifier` terminal-`'N'` clipping exemption active when `-K` (`--include-n`) is enabled on consensus-tagged reads (`cD`/`aD`/`bD`/`XV`).
+    /// Issue #190 (`Switch 51`): Keep `Switch 42` ([`Self::consensus_bam_compat`]) consensus-`'N'` `NM` subtraction and `CigarModifier` terminal-`'N'` clipping exemption active when `-K` (`--include-n`) is enabled on consensus-depth records (`cD >= 1` or `DRAGEN` `XV + XW >= 1`).
     pub consensus_n_exempt_with_include_n: bool,
     /// Issue #188 (`Switch 52`): Refresh Complex and MNV candidate reference depth (`AD[0]`, `REFBIAS`, `BIAS`, `F1R2`/`F2R1`, `ref_hp1`/`ref_hp2`, `HPS`/`dom_ps`, `METH`/`DMETH`, and `Sw14`/`Sw25` `DP`/`AF`/`HICOV`) from non-conflicting `M_conflict` reference alignments across the canonical post-normalization span in one coalesced streaming sweep per tile.
     pub complex_non_conflicting_ref_depth: bool,
@@ -313,7 +313,7 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     pileup_left_align_sort_and_seam: false,
 };
 
-/// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) enabling switches `1..=53`.
+/// Version-pinned `v1.2` series compatibility profile (`--compat=v1.2`) enabling switches `1..=53`.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
     ..COMPAT_OFF
@@ -404,7 +404,7 @@ impl CompatProfile {
         COMPAT_V1_1
     }
 
-    /// Return the immutable `v1.2` compatibility profile (`1..=53` switches).
+    /// Return the version-pinned `v1.2` series compatibility profile (`1..=53` switches).
     #[inline]
     pub const fn v1_2() -> Self {
         COMPAT_V1_2
@@ -1638,9 +1638,9 @@ impl Config {
         )
     }
 
-    /// True when consensus-masked query `'N'`/`'n'` bases on a consensus-tagged read
-    /// (`has_consensus_depth`, `cD`/`aD`/`bD`/`XV`) are exempted from `-m` (`NM`) mismatch drops
-    /// and `CigarModifier` terminal-mismatch soft-clipping (`Switch 42`
+    /// True when consensus-masked query `'N'`/`'n'` bases on a consensus-depth read
+    /// (`has_consensus_depth`: `cD >= 1` or `DRAGEN` `XV + XW >= 1`) are exempted from `-m` (`NM`)
+    /// mismatch drops and `CigarModifier` terminal-mismatch soft-clipping (`Switch 42`
     /// [`CompatProfile::consensus_bam_compat`] + `Switch 51`
     /// [`CompatProfile::consensus_n_exempt_with_include_n`]).
     #[inline]
@@ -3482,7 +3482,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..50) and without_switch(0..50) + out-of-range None
+        // only_switch(0..53) and without_switch(0..53) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3500,13 +3500,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..50 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..53 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..50 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..53 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);

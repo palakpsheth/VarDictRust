@@ -177,7 +177,7 @@ struct ComplexSweepScratch {
     mismatches: Vec<i32>,
     deletions: Vec<(i32, i32)>,
     insertions: Vec<(i32, i32)>,
-    ins_desc: String,
+    interior_sclips: Vec<i32>,
     hit_spans: Vec<(usize, f64, usize, usize)>,
     overlap_votes: Vec<u32>,
     pending_mates: rustc_hash::FxHashMap<(i32, i32, u64), Vec<PendingSpanOverlapMate>>,
@@ -202,7 +202,7 @@ impl ComplexSweepScratch {
             mismatches: Vec::new(),
             deletions: Vec::new(),
             insertions: Vec::new(),
-            ins_desc: String::new(),
+            interior_sclips: Vec::new(),
             hit_spans: Vec::new(),
             overlap_votes: Vec::new(),
             pending_mates: rustc_hash::FxHashMap::default(),
@@ -494,7 +494,7 @@ pub(crate) fn apply_span_stats_to_variant(
     vref.ref_meth_sum = stats.meth_sum;
     vref.ref_meth_cnt = stats.meth_cnt;
 
-    if let Some(meta) = vref.complex_ref_meta.as_deref().copied() {
+    if let Some(meta) = vref.complex_ref_meta.take().map(|b| *b) {
         if config.compat.reconcile_vd_dp || config.compat.reconcile_rd_vd_dp {
             let vd = vref.pos_coverage.max(0);
             let mut final_dp = meta.var_base_dp.max(meta.init_total_pos_cov).max(vd).max(0);
@@ -617,6 +617,24 @@ pub(crate) fn apply_span_stats_to_placeholder(
     if config.compat.reconcile_vd_dp || config.compat.reconcile_rd_vd_dp {
         vp.total_pos_cov = vp.total_pos_cov.max(rd);
     }
+    if vp.hicov > 0 {
+        let non_ref_hq = vp.hicov.saturating_sub(vp.hicnt.max(0)).max(0);
+        let new_hicnt = stats.hicnt.max(0);
+        let cap_dp = vp.total_pos_cov.max(new_hicnt);
+        vp.hicov = non_ref_hq
+            .saturating_add(new_hicnt)
+            .clamp(new_hicnt, cap_dp);
+        vp.hicnt = new_hicnt.min(vp.hicov);
+        vp.hi_freq = if vp.hicov > 0 && vp.hicnt > 0 {
+            round_half_even_compat(
+                vp.hicnt as f64 / vp.hicov as f64,
+                4,
+                config.compat.exact_binary_half_even,
+            )
+        } else {
+            0.0
+        };
+    }
     if vp.bias.contains(';') {
         let min_reads_bias = i32::try_from(config.min_reads_bias).unwrap_or(i32::MAX);
         let ref_bias = strand_bias(stats.fwd, stats.rev, min_reads_bias);
@@ -677,11 +695,8 @@ pub(crate) fn refresh_complex_ref_depths(
             }
         }
     }
-    for &(_, span) in counterpart_spans {
-        if aligned
-            .iter()
-            .any(|(&p, _)| counterpart_spans.binary_search(&(p, span)).is_ok())
-        {
+    for &(pos, span) in counterpart_spans {
+        if aligned.contains_key(&pos) {
             unique_spans.insert(span);
         }
     }
@@ -816,8 +831,8 @@ pub(crate) fn refresh_complex_ref_depths(
     let active_bam_limit = parent_active_bam_limit.unwrap_or(bam_paths.len());
     let prefilter = BamPreFilter::from_config(config);
     let mut scratch = ComplexSweepScratch::new(config);
+    let mut dedup_hydrator = PreWindowDedupHydrator::new();
     let mut rec = SamRecord::new();
-    let mut r_ext = SamRecord::new();
     let filter_region = amp_region.unwrap_or(orig_region);
     let reg_start_i32 = i32::try_from(filter_region.start.0).unwrap_or(i32::MAX);
     let reg_end_i32 = i32::try_from(filter_region.end.0).unwrap_or(i32::MAX);
@@ -838,6 +853,7 @@ pub(crate) fn refresh_complex_ref_depths(
             };
 
             scratch.reset_overlap_mates();
+            dedup_hydrator.reset();
             let mut preprocessor = RecordPreprocessor::new();
             let q_start = Pos1(u32::try_from(win_lo.max(1)).unwrap_or(1)).to_zero_based();
             let q_end = Pos0(u32::try_from(win_hi.max(1)).unwrap_or(1));
@@ -847,169 +863,47 @@ pub(crate) fn refresh_complex_ref_depths(
                 continue;
             }
             let win_lo_u32 = u32::try_from(win_lo.max(1)).unwrap_or(1);
-            let mut hydrated_pre_pos: Option<u32> = None;
-            let mut max_hydrated_pre_pos: u32 = 0;
-            let mut ext_feed_opt: Option<RecordFeed> = None;
-            let mut peeked_ext: Option<SamRecord> = None;
+            let eval_ctx = SweepEvalCtx {
+                chr,
+                chr_len_u32,
+                chr_len_i32,
+                reg_start_i32,
+                reg_end_i32,
+                amp_region,
+                check_lo,
+                check_hi,
+                bam_max_rl,
+            };
 
             loop {
-                let mut handled_via_ext = false;
-                if config.dedup {
-                    if let Some(first_pos) = rec.alignment_start {
-                        if win_lo_u32 > orig_start_u32 && first_pos.0 < win_lo_u32 {
-                            if hydrated_pre_pos == Some(first_pos.0) {
-                                handled_via_ext = true;
-                            } else if first_pos.0 <= max_hydrated_pre_pos {
-                                ext_feed_opt = None;
-                                peeked_ext = None;
-                                hydrated_pre_pos = None;
-                            } else {
-                                let reuse_open = match (
-                                    ext_feed_opt.is_some(),
-                                    peeked_ext.as_ref().and_then(|pr| pr.alignment_start),
-                                ) {
-                                    (true, Some(cur_p)) => {
-                                        cur_p.0 <= first_pos.0
-                                            && first_pos.0 - cur_p.0 <= EXT_FEED_REUSE_MAX_GAP_BP
-                                    }
-                                    _ => false,
-                                };
-                                if !reuse_open {
-                                    let ext_start_1 = first_pos.0.max(orig_start_u32);
-                                    let ext_q_start = Pos1(ext_start_1).to_zero_based();
-                                    let ext_q_end =
-                                        Pos0(win_lo_u32.saturating_sub(1).max(ext_start_1));
-                                    ext_feed_opt = Some(query_region_feed(
-                                        bam_path,
-                                        chr,
-                                        ext_q_start,
-                                        ext_q_end,
-                                        config,
-                                        prefilter,
-                                    )?);
-                                    peeked_ext = None;
-                                }
-                                let mut stop_at_gt = false;
-                                let mut seen_eq = false;
-                                if let Some(pr) = peeked_ext.take() {
-                                    match pr.alignment_start {
-                                        Some(p) if p.0 < first_pos.0 => {}
-                                        Some(p) if p.0 == first_pos.0 => {
-                                            seen_eq = true;
-                                            if preprocessor.preprocess_record(&pr, config) {
-                                                any_passed_in_bam = true;
-                                                evaluate_record_on_spans(
-                                                    &pr,
-                                                    chr,
-                                                    chr_len_u32,
-                                                    chr_len_i32,
-                                                    reg_start_i32,
-                                                    reg_end_i32,
-                                                    amp_region,
-                                                    check_lo,
-                                                    check_hi,
-                                                    eff_rl,
-                                                    config,
-                                                    reference,
-                                                    &mut scratch,
-                                                    win_accums,
-                                                )?;
-                                            }
-                                        }
-                                        Some(_) => {
-                                            peeked_ext = Some(pr);
-                                            stop_at_gt = true;
-                                        }
-                                        None => {
-                                            ext_feed_opt = None;
-                                            stop_at_gt = true;
-                                        }
-                                    }
-                                }
-                                if !stop_at_gt {
-                                    if let Some(ext_feed) = ext_feed_opt.as_mut() {
-                                        let mut hit_eof = true;
-                                        let mut broke_unsorted = false;
-                                        while ext_feed.next_into(&mut r_ext)? {
-                                            let Some(p) = r_ext.alignment_start else {
-                                                break;
-                                            };
-                                            if seen_eq && p.0 != first_pos.0 {
-                                                if p.0 > first_pos.0 {
-                                                    peeked_ext = Some(std::mem::replace(
-                                                        &mut r_ext,
-                                                        SamRecord::new(),
-                                                    ));
-                                                    hit_eof = false;
-                                                } else {
-                                                    broke_unsorted = true;
-                                                }
-                                                break;
-                                            }
-                                            if p.0 < first_pos.0 {
-                                                continue;
-                                            }
-                                            if p.0 > first_pos.0 {
-                                                peeked_ext = Some(std::mem::replace(
-                                                    &mut r_ext,
-                                                    SamRecord::new(),
-                                                ));
-                                                hit_eof = false;
-                                                break;
-                                            }
-                                            seen_eq = true;
-                                            if preprocessor.preprocess_record(&r_ext, config) {
-                                                any_passed_in_bam = true;
-                                                evaluate_record_on_spans(
-                                                    &r_ext,
-                                                    chr,
-                                                    chr_len_u32,
-                                                    chr_len_i32,
-                                                    reg_start_i32,
-                                                    reg_end_i32,
-                                                    amp_region,
-                                                    check_lo,
-                                                    check_hi,
-                                                    eff_rl,
-                                                    config,
-                                                    reference,
-                                                    &mut scratch,
-                                                    win_accums,
-                                                )?;
-                                            }
-                                        }
-                                        if hit_eof || broke_unsorted {
-                                            ext_feed_opt = None;
-                                            if broke_unsorted {
-                                                peeked_ext = None;
-                                            }
-                                        }
-                                    }
-                                }
-                                hydrated_pre_pos = Some(first_pos.0);
-                                max_hydrated_pre_pos = max_hydrated_pre_pos.max(first_pos.0);
-                                handled_via_ext = seen_eq;
-                            }
-                        } else if hydrated_pre_pos.is_some() {
-                            hydrated_pre_pos = None;
-                            ext_feed_opt = None;
-                            peeked_ext = None;
+                let handled_via_ext = dedup_hydrator.maybe_hydrate_record(
+                    &rec,
+                    Some(orig_start_u32),
+                    win_lo_u32,
+                    Some(bam_path.as_str()),
+                    chr,
+                    config,
+                    prefilter,
+                    |ext_rec| {
+                        if preprocessor.preprocess_record(ext_rec, config) {
+                            any_passed_in_bam = true;
+                            evaluate_record_on_spans(
+                                ext_rec,
+                                &eval_ctx,
+                                config,
+                                reference,
+                                &mut scratch,
+                                win_accums,
+                            )?;
                         }
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
                 if !handled_via_ext && preprocessor.preprocess_record(&rec, config) {
                     any_passed_in_bam = true;
                     evaluate_record_on_spans(
                         &rec,
-                        chr,
-                        chr_len_u32,
-                        chr_len_i32,
-                        reg_start_i32,
-                        reg_end_i32,
-                        amp_region,
-                        check_lo,
-                        check_hi,
-                        eff_rl,
+                        &eval_ctx,
                         config,
                         reference,
                         &mut scratch,
@@ -1082,21 +976,169 @@ pub(crate) fn refresh_complex_ref_depths(
             } else {
                 vars.complex_span_ref.push((span, stats));
             }
-            // Also refresh split-tile placeholder variants (`hicnt == -1 && ref == var`).
-            if vars.variants.len() == 1
-                && vars
-                    .variants
-                    .first()
-                    .is_some_and(|v| v.hicnt == -1 && v.ref_allele == v.var_allele)
-            {
-                if let Some(ph) = vars.variants.first_mut() {
-                    apply_span_stats_to_placeholder(ph, &stats, config);
-                }
-            }
         }
     }
 
     Ok(())
+}
+
+/// Reusable pre-window `-t` (`dedup`) same-start hydration state machine (`Issue F Part C`
+/// `> 1 Mbp` tile/window boundary duplicate continuity), shared between main pileup (`lib.rs`)
+/// and `Switch 52` (`complex_ref.rs`).
+pub(crate) struct PreWindowDedupHydrator {
+    r_ext: SamRecord,
+    hydrated_pre_pos: Option<u32>,
+    max_hydrated_pre_pos: u32,
+    ext_feed_opt: Option<RecordFeed>,
+    peeked_ext: Option<SamRecord>,
+}
+
+impl PreWindowDedupHydrator {
+    pub(crate) fn new() -> Self {
+        Self {
+            r_ext: SamRecord::new(),
+            hydrated_pre_pos: None,
+            max_hydrated_pre_pos: 0,
+            ext_feed_opt: None,
+            peeked_ext: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.hydrated_pre_pos = None;
+        self.max_hydrated_pre_pos = 0;
+        self.ext_feed_opt = None;
+        self.peeked_ext = None;
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "threads explicit window/parent bounds, BAM path, prefilter, and per-record callback without intermediate allocation"
+    )]
+    pub(crate) fn maybe_hydrate_record<F>(
+        &mut self,
+        rec: &SamRecord,
+        orig_start_opt: Option<u32>,
+        win_start_1: u32,
+        bam_path_opt: Option<&str>,
+        chr: &str,
+        config: &Config,
+        prefilter: BamPreFilter,
+        mut on_record: F,
+    ) -> Result<bool, VardictError>
+    where
+        F: FnMut(&SamRecord) -> Result<(), VardictError>,
+    {
+        if !config.dedup {
+            return Ok(false);
+        }
+        let (Some(orig_start_u32), Some(first_pos), Some(bam_path)) =
+            (orig_start_opt, rec.alignment_start, bam_path_opt)
+        else {
+            return Ok(false);
+        };
+        if !(win_start_1 > orig_start_u32 && first_pos.0 < win_start_1) {
+            if self.hydrated_pre_pos.is_some() {
+                self.hydrated_pre_pos = None;
+                self.ext_feed_opt = None;
+                self.peeked_ext = None;
+            }
+            return Ok(false);
+        }
+        if self.hydrated_pre_pos == Some(first_pos.0) {
+            return Ok(true);
+        }
+        if first_pos.0 <= self.max_hydrated_pre_pos {
+            self.ext_feed_opt = None;
+            self.peeked_ext = None;
+            self.hydrated_pre_pos = None;
+            return Ok(false);
+        }
+
+        let reuse_open = match (
+            self.ext_feed_opt.is_some(),
+            self.peeked_ext.as_ref().and_then(|pr| pr.alignment_start),
+        ) {
+            (true, Some(cur_p)) => {
+                cur_p.0 <= first_pos.0 && first_pos.0 - cur_p.0 <= EXT_FEED_REUSE_MAX_GAP_BP
+            }
+            _ => false,
+        };
+        if !reuse_open {
+            let ext_start_1 = first_pos.0.max(orig_start_u32);
+            let ext_q_start = Pos1(ext_start_1).to_zero_based();
+            let ext_q_end = Pos0(win_start_1.saturating_sub(1).max(ext_start_1));
+            self.ext_feed_opt = Some(query_region_feed(
+                bam_path,
+                chr,
+                ext_q_start,
+                ext_q_end,
+                config,
+                prefilter,
+            )?);
+            self.peeked_ext = None;
+        }
+        let mut stop_at_gt = false;
+        let mut seen_eq = false;
+        if let Some(pr) = self.peeked_ext.take() {
+            match pr.alignment_start {
+                Some(p) if p.0 < first_pos.0 => {}
+                Some(p) if p.0 == first_pos.0 => {
+                    seen_eq = true;
+                    on_record(&pr)?;
+                }
+                Some(_) => {
+                    self.peeked_ext = Some(pr);
+                    stop_at_gt = true;
+                }
+                None => {
+                    self.ext_feed_opt = None;
+                    stop_at_gt = true;
+                }
+            }
+        }
+        if !stop_at_gt {
+            if let Some(ext_feed) = self.ext_feed_opt.as_mut() {
+                let mut hit_eof = true;
+                let mut broke_unsorted = false;
+                while ext_feed.next_into(&mut self.r_ext)? {
+                    let Some(p) = self.r_ext.alignment_start else {
+                        break;
+                    };
+                    if seen_eq && p.0 != first_pos.0 {
+                        if p.0 > first_pos.0 {
+                            self.peeked_ext =
+                                Some(std::mem::replace(&mut self.r_ext, SamRecord::new()));
+                            hit_eof = false;
+                        } else {
+                            broke_unsorted = true;
+                        }
+                        break;
+                    }
+                    if p.0 < first_pos.0 {
+                        continue;
+                    }
+                    if p.0 > first_pos.0 {
+                        self.peeked_ext =
+                            Some(std::mem::replace(&mut self.r_ext, SamRecord::new()));
+                        hit_eof = false;
+                        break;
+                    }
+                    seen_eq = true;
+                    on_record(&self.r_ext)?;
+                }
+                if hit_eof || broke_unsorted {
+                    self.ext_feed_opt = None;
+                    if broke_unsorted {
+                        self.peeked_ext = None;
+                    }
+                }
+            }
+        }
+        self.hydrated_pre_pos = Some(first_pos.0);
+        self.max_hydrated_pre_pos = self.max_hydrated_pre_pos.max(first_pos.0);
+        Ok(seen_eq)
+    }
 }
 
 #[inline]
@@ -1118,26 +1160,136 @@ fn query_region_feed(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming per-read evaluator borrows scalar window bounds, reference, and reusable scratch"
-)]
-fn evaluate_record_on_spans(
-    record: &SamRecord,
-    chr: &str,
+#[derive(Clone, Copy)]
+struct SweepEvalCtx<'a> {
+    chr: &'a str,
     chr_len_u32: u32,
     chr_len_i32: i32,
     reg_start_i32: i32,
     reg_end_i32: i32,
-    amp_region: Option<&Region>,
+    amp_region: Option<&'a Region>,
     check_lo: i32,
     check_hi: i32,
     bam_max_rl: i32,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedRecord {
+    read_start: i32,
+    read_end: i32,
+    raw_lead_s_pos: Option<i32>,
+    raw_trail_s_pos: Option<i32>,
+    start_pos: i32,
+    direction: bool,
+    total_len_mis: i32,
+    cur_max_rl: i32,
+    lead_drained: usize,
+    used_modified_bufs: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MateOverlapState {
+    rebalance_u_enabled: bool,
+    mate_alignment_start: i32,
+    overlap_u: bool,
+    overlap_second_end_i64: Option<i64>,
+    pair_key: (i32, i32, u64),
+    allow_u_rebalance: bool,
+    track_paired_rev: bool,
+}
+
+impl MateOverlapState {
+    #[inline]
+    fn skip_overlap_second(&self, cur_start: i32) -> bool {
+        self.overlap_second_end_i64.is_some_and(|max_s| {
+            cur_start >= self.mate_alignment_start && i64::from(cur_start) <= max_s
+        })
+    }
+
+    #[inline]
+    fn skip_overlapping(&self, cur_start: i32) -> bool {
+        (self.overlap_u && cur_start >= self.mate_alignment_start)
+            || self.skip_overlap_second(cur_start)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WalkedCigarBounds {
+    eff_align_start: i32,
+    eff_align_end: i32,
+    raw_lead_s_pos: Option<i32>,
+    raw_trail_s_pos: Option<i32>,
+    lead_unwalked_s: u32,
+    trail_unwalked_s: u32,
+}
+
+fn evaluate_record_on_spans(
+    record: &SamRecord,
+    ctx: &SweepEvalCtx<'_>,
     config: &Config,
     reference: &mut Reference,
     scratch: &mut ComplexSweepScratch,
     accums: &mut [SpanAccum],
 ) -> Result<(), VardictError> {
+    let Some(prep) = gate_and_realign_record(record, ctx, config, reference, scratch)? else {
+        return Ok(());
+    };
+    let mut modified_bufs: Option<(Vec<u8>, Vec<u8>)> = if prep.used_modified_bufs {
+        Some((
+            std::mem::take(&mut scratch.seq_buf),
+            std::mem::take(&mut scratch.qual_buf),
+        ))
+    } else {
+        None
+    };
+    let (query_seq, query_qual): (&[u8], &[u8]) = match &modified_bufs {
+        Some((s, q)) => (s.as_slice(), q.as_slice()),
+        None => (record.sequence.as_slice(), record.quality_scores.as_slice()),
+    };
+
+    let mate_state = setup_mate_overlap_state(record, &prep, config, scratch);
+    let walked_opt = walk_record_cigar_conflicts(
+        record,
+        ctx,
+        &prep,
+        &mate_state,
+        query_seq,
+        query_qual,
+        config,
+        reference,
+        scratch,
+    );
+    if let Some(walked) = walked_opt {
+        score_and_accumulate_spans(
+            record,
+            ctx,
+            &prep,
+            &mate_state,
+            &walked,
+            query_seq,
+            query_qual,
+            config,
+            reference,
+            scratch,
+            accums,
+        );
+    }
+
+    if let Some((s, q)) = modified_bufs.take() {
+        scratch.seq_buf = s;
+        scratch.qual_buf = q;
+    }
+    Ok(())
+}
+
+/// Job 1: Gate alignment bounds/NM/amplicon filters and apply `CigarModifier` local realignment.
+fn gate_and_realign_record(
+    record: &SamRecord,
+    ctx: &SweepEvalCtx<'_>,
+    config: &Config,
+    reference: &mut Reference,
+    scratch: &mut ComplexSweepScratch,
+) -> Result<Option<PreparedRecord>, VardictError> {
     if record
         .alignment_start
         .is_some_and(|p| p.0 > i32::MAX as u32)
@@ -1145,7 +1297,7 @@ fn evaluate_record_on_spans(
             .mate_alignment_start
             .is_some_and(|p| p.0 > i32::MAX as u32)
     {
-        return Ok(());
+        return Ok(None);
     }
     let read_start_u64 = record.alignment_start.map_or(0u64, |p| u64::from(p.0));
     let mut ref_span_u64 = 0u64;
@@ -1182,15 +1334,15 @@ fn evaluate_record_on_spans(
             > i32::MAX as u64
         || query_len_u64 > record.sequence.len() as u64
     {
-        return Ok(());
+        return Ok(None);
     }
 
     let read_start = record
         .alignment_start
         .map_or(0, |p| i32::try_from(p.0).unwrap_or(i32::MAX));
     let read_end = read_start.saturating_add(i32::try_from(ref_span_u64).unwrap_or(i32::MAX));
-    if read_start > reg_end_i32 || read_end <= reg_start_i32 {
-        return Ok(());
+    if read_start > ctx.reg_end_i32 || read_end <= ctx.reg_start_i32 {
+        return Ok(None);
     }
 
     let direction = (record.flags & 0x10) != 0;
@@ -1206,16 +1358,16 @@ fn evaluate_record_on_spans(
         let eff_max_mm =
             config.effective_max_mismatches(u32::try_from(ref_span_u64).unwrap_or(u32::MAX));
         if adjusted_nm > i32::try_from(eff_max_mm).unwrap_or(i32::MAX) {
-            return Ok(());
+            return Ok(None);
         }
     } else if record.cigar.is_empty() || (record.flags & 0x4) != 0 {
-        return Ok(());
+        return Ok(None);
     }
     if record.cigar.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
-    if let (Some(ref amp_param), Some(amp_reg)) = (&config.amplicon, amp_region) {
+    if let (Some(ref amp_param), Some(amp_reg)) = (&config.amplicon, ctx.amp_region) {
         let (distance_to_amplicon, overlap_fraction) = parse_amp_param(amp_param);
         let is_mate_ref_name_equal =
             record.reference_name.as_deref() == record.mate_reference_name.as_deref();
@@ -1229,7 +1381,7 @@ fn evaluate_record_on_spans(
             config.compat.eqx_cigar_read_length,
             config.amplicon_single_primer,
         ) {
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -1288,8 +1440,8 @@ fn evaluate_record_on_spans(
                     .max(qlen_pad),
             )
             .saturating_add(16);
-        if reach_hi < check_lo || reach_lo > check_hi {
-            return Ok(());
+        if reach_hi < ctx.check_lo || reach_lo > ctx.check_hi {
+            return Ok(None);
         }
     }
 
@@ -1310,10 +1462,10 @@ fn evaluate_record_on_spans(
         }
         need_hi = need_hi.saturating_add(16);
         let _ = crate::reference::ensure_overhang_reference_loaded(
-            chr,
+            ctx.chr,
             need_lo,
             need_hi,
-            chr_len_u32,
+            ctx.chr_len_u32,
             config,
             reference,
         )?;
@@ -1332,7 +1484,7 @@ fn evaluate_record_on_spans(
             span_end.saturating_add(i32::try_from(trail_clip_u32).unwrap_or(i32::MAX).max(qlen));
         let (ref_slice, ref_start) = Reference::contiguous_or_stitched_slice_cached(
             reference,
-            chr,
+            ctx.chr,
             read_start,
             span_end,
             ext_start,
@@ -1353,7 +1505,7 @@ fn evaluate_record_on_spans(
                 )
                 .is_err()
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 false
             }
@@ -1365,13 +1517,13 @@ fn evaluate_record_on_spans(
                 ref_slice,
                 ref_start,
                 &reference.seed,
-                bam_max_rl,
+                ctx.bam_max_rl,
                 config,
                 exempt_consensus_n,
             ) {
                 Ok(crate::cigar::modify::PureSmOutcome::Handled) => false,
                 Ok(crate::cigar::modify::PureSmOutcome::Fallback) => true,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(None),
             },
         };
         if run_fallback {
@@ -1393,7 +1545,7 @@ fn evaluate_record_on_spans(
                 ref_start,
                 &reference.seed,
                 i32::try_from(insertion_deletion_length).unwrap_or(i32::MAX),
-                bam_max_rl,
+                ctx.bam_max_rl,
                 config,
             )
             .with_exempt_query_n(exempt_consensus_n);
@@ -1423,7 +1575,7 @@ fn evaluate_record_on_spans(
                     scratch.cigar_str = c_str;
                     scratch.seq_buf = q_seq;
                     scratch.qual_buf = q_qual;
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -1435,7 +1587,7 @@ fn evaluate_record_on_spans(
             scratch.cigar_elements.last(),
         ) {
             if (10..=99).contains(&len_first) && len_last >= 10 {
-                return Ok(());
+                return Ok(None);
             }
         }
     }
@@ -1444,17 +1596,17 @@ fn evaluate_record_on_spans(
     let read_len_match_ins =
         get_match_insertion_length_compat(&scratch.cigar_elements, include_eqx);
     if config.minmatch != 0 && read_len_match_ins < config.minmatch {
-        return Ok(());
+        return Ok(None);
     }
     let total_len_mis = i32::try_from(get_soft_clipped_length_compat(
         &scratch.cigar_elements,
         include_eqx,
     ))
     .unwrap_or(i32::MAX);
-    let cur_max_rl = bam_max_rl.max(total_len_mis);
+    let cur_max_rl = ctx.bam_max_rl.max(total_len_mis);
 
     if config.skip_secondary_and_supplementary() && (record.flags & 0x800) != 0 {
-        return Ok(());
+        return Ok(None);
     }
 
     if let Some(cut_site) = config.crispr_cutting_site {
@@ -1468,39 +1620,48 @@ fn evaluate_record_on_spans(
                     if !(cut_site_64 - start_pos_64 > filter_bp_64
                         && start_pos_64 + rlen3 - cut_site_64 > filter_bp_64)
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
             }
         }
     }
 
-    let mut modified_bufs: Option<(Vec<u8>, Vec<u8>)> = if used_modified_bufs {
-        Some((
-            std::mem::take(&mut scratch.seq_buf),
-            std::mem::take(&mut scratch.qual_buf),
-        ))
-    } else {
-        None
-    };
-    let (query_seq, query_qual): (&[u8], &[u8]) = match &modified_bufs {
-        Some((s, q)) => (s.as_slice(), q.as_slice()),
-        None => (record.sequence.as_slice(), record.quality_scores.as_slice()),
-    };
+    Ok(Some(PreparedRecord {
+        read_start,
+        read_end,
+        raw_lead_s_pos: (lead_clip_u32 > 0).then_some(read_start),
+        raw_trail_s_pos: (trail_clip_u32 > 0).then_some(read_end.saturating_sub(1)),
+        start_pos,
+        direction,
+        total_len_mis,
+        cur_max_rl,
+        lead_drained,
+        used_modified_bufs,
+    }))
+}
 
-    // `-u` / `--u2` + `Switch 34` overlap tracking setup (`CigarParser.java:332-380`).
+/// Job 2: Prepare `-u` / `--u2` + `Switch 34` overlapping-mate state (`CigarParser.java:332-380`).
+fn setup_mate_overlap_state(
+    record: &SamRecord,
+    prep: &PreparedRecord,
+    config: &Config,
+    scratch: &mut ComplexSweepScratch,
+) -> MateOverlapState {
+    let rebalance_u_enabled =
+        config.unique_mode_alignment_enabled && config.compat.mate_overlap_both_strands;
     let mate_alignment_start = record
         .mate_alignment_start
         .map_or(0, |p| i32::try_from(p.0).unwrap_or(i32::MAX));
     let paired_same_chr = (config.unique_mode_alignment_enabled
         || config.unique_mode_second_in_pair_enabled)
         && is_paired_and_same_chromosome(record);
-    let overlap_u = config.unique_mode_alignment_enabled && !direction && paired_same_chr;
+    let overlap_u = config.unique_mode_alignment_enabled && !prep.direction && paired_same_chr;
     let overlap_second =
         config.unique_mode_second_in_pair_enabled && (record.flags & 0x80) != 0 && paired_same_chr;
     let overlap_second_end_i64: Option<i64> = if !overlap_second {
         None
-    } else if start_pos >= mate_alignment_start {
+    } else if prep.start_pos >= mate_alignment_start {
         let ref_len = i64::from(get_reference_length(&record.cigar));
         Some(i64::from(mate_alignment_start) + ref_len - 1)
     } else {
@@ -1513,24 +1674,17 @@ fn evaluate_record_on_spans(
             None
         }
     };
-    let skip_overlap_second = |cur_start: i32| -> bool {
-        overlap_second_end_i64
-            .is_some_and(|max_s| cur_start >= mate_alignment_start && i64::from(cur_start) <= max_s)
-    };
-    let skip_overlapping = |cur_start: i32| -> bool {
-        (overlap_u && cur_start >= mate_alignment_start) || skip_overlap_second(cur_start)
-    };
 
     if rebalance_u_enabled
         && ((scratch.pending_count > scratch.evict_watermark
-            && read_start > scratch.min_expected_mate_pos)
+            && prep.read_start > scratch.min_expected_mate_pos)
             || (scratch.pending_count > MAX_PENDING_OVERLAP_MATES
-                && read_start > scratch.max_expected_mate_pos))
+                && prep.read_start > scratch.max_expected_mate_pos))
     {
-        scratch.evict_stale_overlap_mates(read_start);
+        scratch.evict_stale_overlap_mates(prep.read_start);
     }
-    let pair_lo_pos = read_start.min(mate_alignment_start);
-    let pair_hi_pos = read_start.max(mate_alignment_start);
+    let pair_lo_pos = prep.read_start.min(mate_alignment_start);
+    let pair_hi_pos = prep.read_start.max(mate_alignment_start);
     let qname_hash = if rebalance_u_enabled && paired_same_chr {
         hash_qname(&record.name)
     } else {
@@ -1538,7 +1692,7 @@ fn evaluate_record_on_spans(
     };
     let pair_key = (pair_lo_pos, pair_hi_pos, qname_hash);
     let has_pending_fwd = rebalance_u_enabled
-        && direction
+        && prep.direction
         && paired_same_chr
         && scratch
             .pending_mates
@@ -1546,34 +1700,71 @@ fn evaluate_record_on_spans(
             .is_some_and(|b| b.iter().any(|m| m.is_skipped_fwd && m.qname == record.name));
     let has_pending_rev = rebalance_u_enabled
         && overlap_u
-        && mate_alignment_start < read_start
+        && mate_alignment_start < prep.read_start
         && scratch.pending_mates.get(&pair_key).is_some_and(|b| {
             b.iter()
                 .any(|m| !m.is_skipped_fwd && m.qname == record.name)
         });
-    let allow_u_rebalance =
-        rebalance_u_enabled && overlap_u && (mate_alignment_start >= read_start || has_pending_rev);
+    let allow_u_rebalance = rebalance_u_enabled
+        && overlap_u
+        && (mate_alignment_start >= prep.read_start || has_pending_rev);
     let track_paired_rev = rebalance_u_enabled
-        && direction
+        && prep.direction
         && paired_same_chr
         && (has_pending_fwd
-            || (mate_alignment_start >= read_start && read_end >= mate_alignment_start));
+            || (mate_alignment_start >= prep.read_start && prep.read_end >= mate_alignment_start));
 
-    // Walk CIGAR once into scratch (`aligned_runs`, `mismatches`, `deletions`, `insertions`).
+    MateOverlapState {
+        rebalance_u_enabled,
+        mate_alignment_start,
+        overlap_u,
+        overlap_second_end_i64,
+        pair_key,
+        allow_u_rebalance,
+        track_paired_rev,
+    }
+}
+
+/// Job 3: Walk CIGAR once into scratch (`aligned_runs`, `mismatches`, `deletions`, `insertions`,
+/// `interior_sclips`), handling `H`/`P`-adjacent soft-clips and 5' repeat left-alignment.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows pre-decoded query/qual slices, scalar eval/mate contexts, and scratch buffers without heap allocation"
+)]
+fn walk_record_cigar_conflicts(
+    record: &SamRecord,
+    ctx: &SweepEvalCtx<'_>,
+    prep: &PreparedRecord,
+    mate: &MateOverlapState,
+    query_seq: &[u8],
+    query_qual: &[u8],
+    config: &Config,
+    reference: &Reference,
+    scratch: &mut ComplexSweepScratch,
+) -> Option<WalkedCigarBounds> {
     scratch.aligned_runs.clear();
     scratch.mismatches.clear();
     scratch.deletions.clear();
     scratch.insertions.clear();
+    scratch.interior_sclips.clear();
     scratch.hit_spans.clear();
     scratch.overlap_votes.clear();
 
-    let eff_max_rl = config.effective_realign_window(cur_max_rl);
+    let eff_max_rl = config.effective_realign_window(prep.cur_max_rl);
     let sanitize_iupac = config.compat.sanitize_iupac_alt_alleles;
     let n_ops = scratch.cigar_elements.len();
-    let mut cur_ref = start_pos;
+    let first_non_hp = scratch
+        .cigar_elements
+        .iter()
+        .position(|&(_, k)| !matches!(k, CigarKind::HardClip | CigarKind::Pad));
+    let last_non_hp = scratch
+        .cigar_elements
+        .iter()
+        .rposition(|&(_, k)| !matches!(k, CigarKind::HardClip | CigarKind::Pad));
+    let mut cur_ref = prep.start_pos;
     let mut read_pos_inc: usize = 0;
-    let mut eff_align_start = start_pos;
-    let mut eff_align_end = start_pos.saturating_sub(1);
+    let mut eff_align_start = prep.start_pos;
+    let mut eff_align_end = prep.start_pos.saturating_sub(1);
     let mut lead_unwalked_s: u32 = 0;
     let mut trail_unwalked_s: u32 = 0;
 
@@ -1581,33 +1772,38 @@ fn evaluate_record_on_spans(
         let Some(&(elen, raw_op)) = scratch.cigar_elements.get(ci) else {
             break;
         };
-        let op = if (ci == 0 || ci + 1 == n_ops) && raw_op == CigarKind::Insertion {
+        let is_lead_edge = Some(ci) == first_non_hp;
+        let is_trail_edge = !is_lead_edge && Some(ci) == last_non_hp;
+        let op = if (is_lead_edge || is_trail_edge) && raw_op == CigarKind::Insertion {
             CigarKind::SoftClip
         } else {
             raw_op
         };
         match op {
-            CigarKind::HardClip => {}
-            CigarKind::Pad if config.compat.cigar_strip_outer_hard_clips => {}
-            CigarKind::Pad => {}
+            CigarKind::HardClip | CigarKind::Pad => {}
             CigarKind::SoftClip => {
-                let in_u_here = overlap_u && cur_ref >= mate_alignment_start;
-                if ci == 0 && !in_u_here && !skip_overlap_second(cur_ref) {
+                let in_u_here = mate.overlap_u && cur_ref >= mate.mate_alignment_start;
+                if is_lead_edge && !in_u_here && !mate.skip_overlap_second(cur_ref) {
                     let is_chim = !config.chimeric
                         && {
                             if elen >= 20 && record.sa.is_some() {
                                 record.sa.as_deref().is_some_and(|sa| {
                                     is_read_chimeric_with_sa(
-                                        record, start_pos, sa, direction, true, eff_max_rl,
+                                        record,
+                                        prep.start_pos,
+                                        sa,
+                                        prep.direction,
+                                        true,
+                                        eff_max_rl,
                                     )
                                 })
                             } else if elen as usize >= 17 {
                                 reverse_complement_seed17(record, 0, elen as usize, true)
-                                .and_then(|rc| reference.seed.get(rc.as_slice()))
-                                .is_some_and(|hits| {
-                                    matches!(hits, [pos0] if (i64::from(cur_ref) - i64::from(*pos0)).abs()
-                                        < 2 * i64::from(eff_max_rl))
-                                })
+                                    .and_then(|rc| reference.seed.get(rc.as_slice()))
+                                    .is_some_and(|hits| {
+                                        matches!(hits, [pos0] if (i64::from(cur_ref) - i64::from(*pos0)).abs()
+                                            < 2 * i64::from(eff_max_rl))
+                                    })
                             } else {
                                 false
                             }
@@ -1622,7 +1818,7 @@ fn evaluate_record_on_spans(
                             let Ok(prev_u) = u32::try_from(prev_p) else {
                                 break;
                             };
-                            let Some(rb) = reference.get_base(chr, prev_u) else {
+                            let Some(rb) = reference.get_base(ctx.chr, prev_u) else {
                                 break;
                             };
                             let q_idx = rem as usize - 1;
@@ -1653,27 +1849,32 @@ fn evaluate_record_on_spans(
                         }
                     }
                     read_pos_inc = read_pos_inc.saturating_add(elen as usize);
-                } else if ci + 1 == n_ops && !in_u_here && !skip_overlap_second(cur_ref) {
+                } else if is_trail_edge && !in_u_here && !mate.skip_overlap_second(cur_ref) {
                     let is_chim = !config.chimeric
                         && {
                             if elen >= 20 && record.sa.is_some() {
                                 record.sa.as_deref().is_some_and(|sa| {
                                     is_read_chimeric_with_sa(
-                                        record, start_pos, sa, direction, false, eff_max_rl,
+                                        record,
+                                        prep.start_pos,
+                                        sa,
+                                        prep.direction,
+                                        false,
+                                        eff_max_rl,
                                     )
                                 })
                             } else if elen as usize >= 17 {
                                 reverse_complement_seed17(
-                                record,
-                                -(elen as isize),
-                                elen as usize,
-                                false,
-                            )
-                            .and_then(|rc| reference.seed.get(rc.as_slice()))
-                            .is_some_and(|hits| {
-                                matches!(hits, [pos0] if (i64::from(cur_ref) - i64::from(*pos0)).abs()
-                                    < 2 * i64::from(eff_max_rl))
-                            })
+                                    record,
+                                    -(elen as isize),
+                                    elen as usize,
+                                    false,
+                                )
+                                .and_then(|rc| reference.seed.get(rc.as_slice()))
+                                .is_some_and(|hits| {
+                                    matches!(hits, [pos0] if (i64::from(cur_ref) - i64::from(*pos0)).abs()
+                                        < 2 * i64::from(eff_max_rl))
+                                })
                             } else {
                                 false
                             }
@@ -1689,7 +1890,7 @@ fn evaluate_record_on_spans(
                             let Ok(cu) = u32::try_from(cur_ref) else {
                                 break;
                             };
-                            let Some(rb) = reference.get_base(chr, cu) else {
+                            let Some(rb) = reference.get_base(ctx.chr, cu) else {
                                 break;
                             };
                             let Some(&qb) = query_seq.get(read_pos_inc) else {
@@ -1721,11 +1922,12 @@ fn evaluate_record_on_spans(
                         read_pos_inc = read_pos_inc.saturating_add(rem as usize);
                     }
                 } else {
-                    // Interior or overlap-skipped soft-clip still marks unwalked clip if at edge.
-                    if ci == 0 {
+                    if is_lead_edge {
                         lead_unwalked_s = elen;
-                    } else if ci + 1 == n_ops {
+                    } else if is_trail_edge {
                         trail_unwalked_s = elen;
+                    } else if elen > 0 {
+                        scratch.interior_sclips.push(cur_ref);
                     }
                     read_pos_inc = read_pos_inc.saturating_add(elen as usize);
                 }
@@ -1737,10 +1939,33 @@ fn evaluate_record_on_spans(
             CigarKind::Deletion => {
                 let step = i32::try_from(elen).unwrap_or(i32::MAX);
                 if step > 0 && !skip_indel_next_to_intron(&scratch.cigar_elements, ci) {
-                    let d_lo = cur_ref;
+                    let mut d_lo = cur_ref;
                     let d_hi = cur_ref.saturating_add(step.saturating_sub(1));
                     eff_align_end = eff_align_end.max(d_hi);
-                    if d_hi >= check_lo && d_lo <= check_hi {
+                    // Left-align `d_lo` across cyclic tandem repeats before checking `check_hi`.
+                    for _ in 0..4_096 {
+                        if d_lo <= 1 {
+                            break;
+                        }
+                        let prev_p = d_lo - 1;
+                        let tail_p = d_lo.saturating_add(step.saturating_sub(1));
+                        let (Ok(pu), Ok(tu)) = (u32::try_from(prev_p), u32::try_from(tail_p))
+                        else {
+                            break;
+                        };
+                        let prev_b = reference
+                            .get_base(ctx.chr, pu)
+                            .and_then(crate::variations::normalize_fasta_anchor_byte);
+                        let tail_b = reference
+                            .get_base(ctx.chr, tu)
+                            .and_then(crate::variations::normalize_fasta_anchor_byte);
+                        if prev_b.is_some() && prev_b == tail_b {
+                            d_lo = prev_p;
+                        } else {
+                            break;
+                        }
+                    }
+                    if d_hi >= ctx.check_lo && d_lo <= ctx.check_hi {
                         scratch.deletions.push((d_lo, d_hi));
                     }
                 }
@@ -1752,42 +1977,34 @@ fn evaluate_record_on_spans(
                     let j_raw = cur_ref.saturating_sub(1);
                     let mut j_lo = j_raw;
                     let mut j_hi = j_raw;
-                    if ci == 1
-                        && scratch.cigar_elements.first().is_some_and(|&(_, k)| {
-                            matches!(k, CigarKind::SoftClip | CigarKind::HardClip)
-                        })
-                    {
+                    if first_non_hp.is_some_and(|f| {
+                        ci == f + 1
+                            && scratch
+                                .cigar_elements
+                                .get(f)
+                                .is_some_and(|&(_, k)| k == CigarKind::SoftClip)
+                    }) {
                         j_hi = cur_ref;
                     }
-                    if j_raw >= check_lo {
+                    if j_raw >= ctx.check_lo {
                         if let Some(sub) =
                             query_seq.get(read_pos_inc..read_pos_inc.saturating_add(ins_usize))
                         {
                             if !sub.is_empty()
                                 && sub.iter().all(|&b| matches!(b, b'A' | b'T' | b'G' | b'C'))
                             {
-                                scratch.ins_desc.clear();
-                                for &b in sub {
-                                    scratch.ins_desc.push(b as char);
-                                }
                                 let (adj_pos, _) = crate::realign::adj_ins_pos_slice(
-                                    j_raw,
-                                    scratch.ins_desc.as_bytes(),
-                                    reference,
-                                    chr,
+                                    j_raw, sub, reference, ctx.chr,
                                 );
-                                if adj_pos < j_lo
-                                    && (read_pos_inc as i64)
-                                        - 1
-                                        - (i64::from(cur_ref) - 1 - i64::from(adj_pos))
-                                        > 0
-                                {
+                                if adj_pos < j_lo {
                                     j_lo = adj_pos;
                                 }
                             }
                         }
                     }
-                    if j_hi >= check_lo.saturating_sub(1) && j_lo <= check_hi.saturating_add(1) {
+                    if j_hi >= ctx.check_lo.saturating_sub(1)
+                        && j_lo <= ctx.check_hi.saturating_add(1)
+                    {
                         scratch.insertions.push((j_lo, j_hi));
                     }
                 }
@@ -1797,7 +2014,7 @@ fn evaluate_record_on_spans(
                 let m_len = i32::try_from(elen).unwrap_or(i32::MAX);
                 if m_len > 0 {
                     let m_end = cur_ref.saturating_add(m_len.saturating_sub(1));
-                    if eff_align_end < start_pos {
+                    if eff_align_end < prep.start_pos {
                         eff_align_start = eff_align_start.min(cur_ref);
                     }
                     eff_align_end = eff_align_end.max(m_end);
@@ -1807,8 +2024,8 @@ fn evaluate_record_on_spans(
                         q_start: read_pos_inc,
                         from_sclip_walk: false,
                     });
-                    let ov_lo = cur_ref.max(check_lo);
-                    let ov_hi = m_end.min(check_hi);
+                    let ov_lo = cur_ref.max(ctx.check_lo);
+                    let ov_hi = m_end.min(ctx.check_hi);
                     if ov_lo <= ov_hi {
                         for p in ov_lo..=ov_hi {
                             let off = (p - cur_ref) as usize;
@@ -1820,7 +2037,7 @@ fn evaluate_record_on_spans(
                                 continue;
                             }
                             if let Ok(pu) = u32::try_from(p) {
-                                if let Some(rb) = reference.get_base(chr, pu) {
+                                if let Some(rb) = reference.get_base(ctx.chr, pu) {
                                     if !matches!(rb, b'N' | b'n')
                                         && !query_matches_ref_base(qb, rb, sanitize_iupac)
                                     {
@@ -1837,24 +2054,41 @@ fn evaluate_record_on_spans(
         }
     }
 
-    if eff_align_end < eff_align_start {
-        if let Some((s, q)) = modified_bufs.take() {
-            scratch.seq_buf = s;
-            scratch.qual_buf = q;
-        }
-        return Ok(());
-    }
+    (eff_align_end >= eff_align_start).then_some(WalkedCigarBounds {
+        eff_align_start,
+        eff_align_end,
+        raw_lead_s_pos: prep.raw_lead_s_pos,
+        raw_trail_s_pos: prep.raw_trail_s_pos,
+        lead_unwalked_s,
+        trail_unwalked_s,
+    })
+}
 
-    // Binary search active spans whose `anchor_p` lies within `[eff_align_start ..= eff_align_end]`.
-    let lo_idx = accums.partition_point(|a| a.anchor_p < eff_align_start);
+/// Job 4: Score `M_conflict` across active spans in `[eff_align_start ..= eff_align_end]`,
+/// co-accumulate all 10 reference stats, and commit `-u` + `Switch 34` mate-overlap votes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows pre-scanned read/walk contexts, query slices, reference, and span accumulators without intermediate allocation"
+)]
+fn score_and_accumulate_spans(
+    record: &SamRecord,
+    ctx: &SweepEvalCtx<'_>,
+    prep: &PreparedRecord,
+    mate: &MateOverlapState,
+    walked: &WalkedCigarBounds,
+    query_seq: &[u8],
+    query_qual: &[u8],
+    config: &Config,
+    reference: &Reference,
+    scratch: &mut ComplexSweepScratch,
+    accums: &mut [SpanAccum],
+) {
+    let lo_idx = accums.partition_point(|a| a.anchor_p < walked.eff_align_start);
     if lo_idx >= accums.len() {
-        if let Some((s, q)) = modified_bufs.take() {
-            scratch.seq_buf = s;
-            scratch.qual_buf = q;
-        }
-        return Ok(());
+        return;
     }
 
+    let sanitize_iupac = config.compat.sanitize_iupac_alt_alleles;
     let mut min_meth_pos = i32::MAX;
     let mut max_meth_pos = i32::MIN;
 
@@ -1863,21 +2097,19 @@ fn evaluate_record_on_spans(
             break;
         };
         let anchor_p = acc.anchor_p;
-        if anchor_p > eff_align_end {
+        if anchor_p > walked.eff_align_end {
             break;
         }
-        // Check `-u` / `--u2` overlap gates at `anchor_p`.
-        let skipped_by_second = skip_overlap_second(anchor_p);
-        if skipped_by_second {
+        if mate.skip_overlap_second(anchor_p) {
             continue;
         }
-        let in_u_rebal_at_anchor = if !rebalance_u_enabled {
-            if skip_overlapping(anchor_p) {
+        let in_u_rebal_at_anchor = if !mate.rebalance_u_enabled {
+            if mate.skip_overlapping(anchor_p) {
                 continue;
             }
             false
-        } else if overlap_u && anchor_p >= mate_alignment_start {
-            if !allow_u_rebalance {
+        } else if mate.overlap_u && anchor_p >= mate.mate_alignment_start {
+            if !mate.allow_u_rebalance {
                 continue;
             }
             true
@@ -1887,21 +2119,19 @@ fn evaluate_record_on_spans(
 
         let Some((anchor_qual, q_span_lo, q_span_hi, from_walk)) = read_passes_conflict_span(
             acc.span,
-            chr,
-            chr_len_i32,
-            total_len_mis,
-            direction,
+            ctx.chr,
+            ctx.chr_len_i32,
+            prep.total_len_mis,
+            prep.direction,
             sanitize_iupac,
-            eff_align_start,
-            eff_align_end,
-            lead_unwalked_s,
-            trail_unwalked_s,
+            walked,
             query_seq,
             query_qual,
             &scratch.aligned_runs,
             &scratch.mismatches,
             &scratch.deletions,
             &scratch.insertions,
+            &scratch.interior_sclips,
             reference,
             config,
         ) else {
@@ -1924,7 +2154,7 @@ fn evaluate_record_on_spans(
             scratch
                 .hit_spans
                 .push((idx, anchor_qual, q_span_lo, q_span_hi));
-            if track_paired_rev {
+            if mate.track_paired_rev {
                 if let Ok(u_idx) = u32::try_from(idx) {
                     scratch.overlap_votes.push(u_idx);
                 }
@@ -1940,85 +2170,73 @@ fn evaluate_record_on_spans(
             (0, 0)
         };
         if let Some(ref mut cpg_idx) = scratch.cpg_idx {
-            cpg_idx.populate_from_record(record, reference, chr, min_meth_pos, max_meth_pos);
+            cpg_idx.populate_from_record(record, reference, ctx.chr, min_meth_pos, max_meth_pos);
         }
+        // Note: once a read overlaps `orig_region` (`read_start <= reg_end && read_end > reg_start`),
+        // any target span (including upstream Sw35 left-aligned repeat anchors) is evaluated
+        // identically across tiled and untiled runs.
         for &(idx, anchor_qual, q_lo, q_hi) in &scratch.hit_spans {
             let Some(acc) = accums.get_mut(idx) else {
                 continue;
             };
-            if anchor_p_within_reg(acc.anchor_p, reg_start_i32, reg_end_i32, acc.span) {
-                if direction {
-                    acc.rev = acc.rev.saturating_add(1);
-                } else {
-                    acc.fwd = acc.fwd.saturating_add(1);
+            if prep.direction {
+                acc.rev = acc.rev.saturating_add(1);
+            } else {
+                acc.fwd = acc.fwd.saturating_add(1);
+            }
+            if anchor_qual >= config.base_qual {
+                acc.hicnt = acc.hicnt.saturating_add(1);
+            }
+            let orient = classify_span_orientation(
+                record,
+                config,
+                phys_orient,
+                prep.lead_drained,
+                q_lo,
+                q_hi,
+            );
+            match orient {
+                ReadOrientation::Unpaired => {}
+                ReadOrientation::F1R2 => acc.f1r2 = acc.f1r2.saturating_add(1),
+                ReadOrientation::F2R1 => acc.f2r1 = acc.f2r1.saturating_add(1),
+                ReadOrientation::DuplexBalanced => {
+                    acc.duplex_cnt = acc.duplex_cnt.saturating_add(1)
                 }
-                if anchor_qual >= config.base_qual {
-                    acc.hicnt = acc.hicnt.saturating_add(1);
-                }
-                let orient = classify_span_orientation(
-                    record,
-                    config,
-                    phys_orient,
-                    lead_drained,
-                    q_lo,
-                    q_hi,
-                );
-                match orient {
-                    ReadOrientation::Unpaired => {}
-                    ReadOrientation::F1R2 => acc.f1r2 = acc.f1r2.saturating_add(1),
-                    ReadOrientation::F2R1 => acc.f2r1 = acc.f2r1.saturating_add(1),
-                    ReadOrientation::DuplexBalanced => {
-                        acc.duplex_cnt = acc.duplex_cnt.saturating_add(1)
-                    }
-                }
-                match hp {
-                    1 => acc.hp1 = acc.hp1.saturating_add(1),
-                    2 => acc.hp2 = acc.hp2.saturating_add(1),
-                    _ => {}
-                }
-                if ps > 0 {
-                    acc.ps.observe(ps);
-                }
-                if let Some(cpg_idx) = scratch.cpg_idx.as_deref() {
-                    let cs = acc.span.canon_start();
-                    let (ms, mc) = cpg_idx
-                        .query_indexed(cs)
-                        .unwrap_or_else(|| cpg_idx.query_cis_window(cs, record, reference, chr));
-                    if mc > 0 {
-                        acc.meth_sum = acc.meth_sum.saturating_add(ms);
-                        acc.meth_cnt = acc.meth_cnt.saturating_add(mc);
-                    }
+            }
+            match hp {
+                1 => acc.hp1 = acc.hp1.saturating_add(1),
+                2 => acc.hp2 = acc.hp2.saturating_add(1),
+                _ => {}
+            }
+            if ps > 0 {
+                acc.ps.observe(ps);
+            }
+            if let Some(cpg_idx) = scratch.cpg_idx.as_deref() {
+                let cs = acc.span.canon_start();
+                let (ms, mc) = cpg_idx
+                    .query_indexed(cs)
+                    .unwrap_or_else(|| cpg_idx.query_cis_window(cs, record, reference, ctx.chr));
+                if mc > 0 {
+                    acc.meth_sum = acc.meth_sum.saturating_add(ms);
+                    acc.meth_cnt = acc.meth_cnt.saturating_add(mc);
                 }
             }
         }
     }
 
-    if (allow_u_rebalance || track_paired_rev)
+    if (mate.allow_u_rebalance || mate.track_paired_rev)
         && (!scratch.overlap_votes.is_empty()
-            || (!scratch.pending_mates.is_empty() && scratch.pending_mates.contains_key(&pair_key)))
+            || (!scratch.pending_mates.is_empty()
+                && scratch.pending_mates.contains_key(&mate.pair_key)))
     {
-        scratch.commit_overlap_votes(record, !direction, pair_key, mate_alignment_start, accums);
+        scratch.commit_overlap_votes(
+            record,
+            !prep.direction,
+            mate.pair_key,
+            mate.mate_alignment_start,
+            accums,
+        );
     }
-
-    if let Some((s, q)) = modified_bufs.take() {
-        scratch.seq_buf = s;
-        scratch.qual_buf = q;
-    }
-
-    Ok(())
-}
-
-#[inline]
-fn anchor_p_within_reg(
-    _anchor_p: i32,
-    _reg_start: i32,
-    _reg_end: i32,
-    _span: ComplexConflictSpan,
-) -> bool {
-    // Note: in `CigarParser`, once a read overlaps `orig_region` (`read_start <= reg_end && read_end > reg_start`),
-    // any position within the target span (including 1-bp upstream Sw35 left-aligned repeat anchors)
-    // is evaluated consistently across tiled and untiled runs.
-    true
 }
 
 #[expect(
@@ -2032,41 +2250,55 @@ fn read_passes_conflict_span(
     total_len_mis: i32,
     direction: bool,
     sanitize_iupac: bool,
-    eff_align_start: i32,
-    eff_align_end: i32,
-    lead_unwalked_s: u32,
-    trail_unwalked_s: u32,
+    walked: &WalkedCigarBounds,
     query_seq: &[u8],
     query_qual: &[u8],
     aligned_runs: &[AlignedRun],
     mismatches: &[i32],
     deletions: &[(i32, i32)],
     insertions: &[(i32, i32)],
+    interior_sclips: &[i32],
     reference: &Reference,
     config: &Config,
 ) -> Option<(f64, usize, usize, bool)> {
     let anchor_p = span.anchor_pos();
-    if anchor_p < eff_align_start || anchor_p > eff_align_end {
+    if anchor_p < walked.eff_align_start || anchor_p > walked.eff_align_end {
         return None;
     }
-    if let ComplexConflictSpan::FivePrimeIns { s } = span {
-        if (chr_len_i32 <= 0 || s < chr_len_i32) && eff_align_end < s.saturating_add(1) {
+    if let ComplexConflictSpan::FivePrimeIns { s, .. } = span {
+        if (chr_len_i32 <= 0 || s < chr_len_i32) && walked.eff_align_end < s.saturating_add(1) {
             return None;
         }
     }
 
-    // 1. Soft-clip conflict check (`S` inside span, `5'S@s`, `3'S@e`).
+    // 1. Soft-clip conflict check (`S` inside span/repeat, `5'S@ambig_lo..=ambig_hi`, `3'S`, interior `S`).
     let (sclip_lo, sclip_hi) = match span {
-        ComplexConflictSpan::Span { s, e, .. } | ComplexConflictSpan::FivePrimeDel { s, e } => {
-            (s, e)
+        ComplexConflictSpan::Span { s, e, .. } => (s, e),
+        ComplexConflictSpan::FivePrimeDel {
+            ambig_lo, ambig_hi, ..
         }
-        ComplexConflictSpan::FivePrimeIns { s } | ComplexConflictSpan::SingleBase { s } => (s, s),
+        | ComplexConflictSpan::FivePrimeIns {
+            ambig_lo, ambig_hi, ..
+        } => (ambig_lo, ambig_hi),
+        ComplexConflictSpan::SingleBase { s } => (s, s),
     };
-    if lead_unwalked_s > 0 && eff_align_start >= sclip_lo && eff_align_start <= sclip_hi {
+    let in_sclip_bounds = |p: i32| p >= sclip_lo && p <= sclip_hi;
+    if walked.lead_unwalked_s > 0
+        && (in_sclip_bounds(walked.eff_align_start)
+            || walked.raw_lead_s_pos.is_some_and(in_sclip_bounds))
+    {
         return None;
     }
-    if trail_unwalked_s > 0 && eff_align_end >= sclip_lo && eff_align_end <= sclip_hi {
+    if walked.trail_unwalked_s > 0
+        && (in_sclip_bounds(walked.eff_align_end)
+            || walked.raw_trail_s_pos.is_some_and(in_sclip_bounds))
+    {
         return None;
+    }
+    for &is_ref in interior_sclips {
+        if is_ref.saturating_sub(1) <= sclip_hi && is_ref >= sclip_lo {
+            return None;
+        }
     }
 
     // 2. Locate `anchor_p` in `aligned_runs` and verify non-`'N'`, non-trimmed `REF` match.
@@ -2097,11 +2329,17 @@ fn read_passes_conflict_span(
     }
     let anchor_qual = qual_phred(query_qual, anchor_q_idx);
 
-    // 3. Deletion conflict check.
+    // 3. Deletion conflict check (including 5'/3' cyclic repeat ambiguity range `[ambig_lo ..= ambig_hi]`).
     let (del_lo, del_hi) = match span {
         ComplexConflictSpan::Span { s, e, .. } => (s, e),
-        ComplexConflictSpan::FivePrimeDel { s, e } => (s.saturating_add(1), e),
-        ComplexConflictSpan::FivePrimeIns { s } => (s, s.saturating_add(1)),
+        ComplexConflictSpan::FivePrimeDel {
+            ambig_lo, ambig_hi, ..
+        } => (ambig_lo.saturating_add(1), ambig_hi),
+        ComplexConflictSpan::FivePrimeIns {
+            s,
+            ambig_lo,
+            ambig_hi,
+        } => (ambig_lo, ambig_hi.max(s.saturating_add(1))),
         ComplexConflictSpan::SingleBase { s } => (s, s),
     };
     for &(d_s, d_e) in deletions {
@@ -2110,7 +2348,7 @@ fn read_passes_conflict_span(
         }
     }
 
-    // 4. Insertion conflict check.
+    // 4. Insertion conflict check (including 3' cyclic repeat ambiguity range `..=ambig_hi`).
     let ins_range = match span {
         ComplexConflictSpan::Span {
             s,
@@ -2125,8 +2363,12 @@ fn read_passes_conflict_span(
                 None
             }
         }
-        ComplexConflictSpan::FivePrimeDel { s, e } => Some((s, e.saturating_sub(1).max(s))),
-        ComplexConflictSpan::FivePrimeIns { s } => Some((s, s)),
+        ComplexConflictSpan::FivePrimeDel {
+            ambig_lo, ambig_hi, ..
+        }
+        | ComplexConflictSpan::FivePrimeIns {
+            ambig_lo, ambig_hi, ..
+        } => Some((ambig_lo, ambig_hi)),
         ComplexConflictSpan::SingleBase { .. } => None,
     };
     if let Some((i_lo, i_hi)) = ins_range {
@@ -2140,8 +2382,10 @@ fn read_passes_conflict_span(
     // 5. Base mismatch conflict check across `[mm_lo ..= mm_hi]`.
     let (mm_lo, mm_hi) = match span {
         ComplexConflictSpan::Span { s, e, .. } => (s, e),
-        ComplexConflictSpan::FivePrimeDel { s, e } => (s.saturating_add(1), e),
-        ComplexConflictSpan::FivePrimeIns { s } | ComplexConflictSpan::SingleBase { s } => (s, s),
+        ComplexConflictSpan::FivePrimeDel { s, e, .. } => (s.saturating_add(1), e),
+        ComplexConflictSpan::FivePrimeIns { s, .. } | ComplexConflictSpan::SingleBase { s } => {
+            (s, s)
+        }
     };
     let mm_idx = mismatches.partition_point(|&p| p < mm_lo);
     if mismatches.get(mm_idx).is_some_and(|&p| p <= mm_hi) {

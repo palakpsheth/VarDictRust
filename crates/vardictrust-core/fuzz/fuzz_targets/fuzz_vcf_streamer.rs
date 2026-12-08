@@ -1876,7 +1876,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // 6. End-to-end `ToVarsBuilder` -> `simple_post_process` -> `SingleRecordStreamer` +
-    //    `simple_row_into_with_compat` invariants across all 50 `CompatProfile` switches (injecting
+    //    `simple_row_into_with_compat` invariants across all 53 `CompatProfile` switches (injecting
     //    real IUPAC ambiguity alleles, homopolymer runs for `SHIFT3`, and negative means).
     {
         let span_u32 = reg_end.saturating_sub(reg_start).clamp(16, 512);
