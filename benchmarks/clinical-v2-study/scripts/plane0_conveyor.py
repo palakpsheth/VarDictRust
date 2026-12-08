@@ -1173,7 +1173,7 @@ def build_fgumi_serialized_steps(
         demux_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} "
-            f"--split-spot --include-technical --stdout "
+            f"--split-spot --include-technical --stdout -m 100MB "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' "
             f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
             f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
@@ -1192,7 +1192,7 @@ def build_fgumi_serialized_steps(
         dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} "
-            f"--split-spot --stdout "
+            f"--split-spot --stdout -m 100MB "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' "
             f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
             f"{shlex.quote(pigz)} -1 -p 4 > {shlex.quote(str(interleaved_gz))}"
@@ -1252,15 +1252,22 @@ def build_sra_align_steps(
 
     if recipe == "SRA_STREAM_BWA_CRAM":
         bwa = _resolve_tool("bwa", env)
+        bwa_fq_gz = work_dir / "00_bwa.fq.gz"
         pe_flag = "-p " if paired else ""
+        dump_shell = (
+            f"set -euo pipefail; "
+            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
+            f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e 2 | "
+            f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(bwa_fq_gz))}"
+        )
+        steps.append(PipelineStep(label="sra_bwa_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
         align_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout "
-            f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e 2 | "
-            f"{shlex.quote(bwa)} mem -t 4 {pe_flag}-Y -R {shlex.quote(rg_str)} {shlex.quote(str(align_index))} - | "
+            f"{shlex.quote(bwa)} mem -t 4 {pe_flag}-Y -R {shlex.quote(rg_str)} "
+            f"{shlex.quote(str(align_index))} {shlex.quote(str(bwa_fq_gz))} | "
             f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
         )
-        steps.append(PipelineStep(label="sra_stream_bwa", shell_cmd=align_shell, unlink_paths=(sra_path,)))
+        steps.append(PipelineStep(label="sra_bwa_align", shell_cmd=align_shell, unlink_paths=(bwa_fq_gz,)))
 
     elif recipe == "SRA_STREAM_MINIMAP2_SR_CRAM":
         mm2 = _resolve_tool("minimap2", env)
@@ -1268,7 +1275,7 @@ def build_sra_align_steps(
         frag_flag = "--frag=yes " if paired else ""
         dump_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout "
+            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e 2 | "
             f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(mm2_fq_gz))}"
         )
@@ -1286,7 +1293,7 @@ def build_sra_align_steps(
         mm2_splice_gz = work_dir / "00_mm2_splice.fq.gz"
         dump_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout "
+            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
             f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
             f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(mm2_splice_gz))}"
         )
@@ -1306,7 +1313,7 @@ def build_sra_align_steps(
         if paired:
             demux = (
                 f"set -euo pipefail; "
-                f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout "
+                f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
                 f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e 2 | "
                 f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
                 f"_demux-spots-gz --count 2 --outputs {shlex.quote(str(r1_gz))} {shlex.quote(str(r2_gz))}"
@@ -1322,7 +1329,7 @@ def build_sra_align_steps(
         else:
             dump_se = (
                 f"set -euo pipefail; "
-                f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout "
+                f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
                 f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
                 f"{shlex.quote(pigz)} -1 -p 4 > {shlex.quote(str(r1_gz))}"
             )
@@ -3303,9 +3310,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         f"--gid={os.getgid()}",
         "--collect",
         "-p",
-        "MemoryMax=7500M",
+        "MemoryMax=9500M",
         "-p",
-        "MemorySwapMax=1500M",
+        "MemorySwapMax=2000M",
         "-p",
         "Nice=19",
         "-p",

@@ -353,6 +353,8 @@ class TestPlane0Conveyor(unittest.TestCase):
                 for tok in step.tokens():
                     if tok.endswith((".fastq", ".fq")):
                         self.fail(f"Uncompressed FASTQ path forbidden on disk in {recipe}: {tok}")
+                if "fasterq-dump" in rendered:
+                    self.assertIn("-m 100MB", rendered)
                 if str(FGUMI_BIN) in rendered or "fgumi" in rendered:
                     for banned_jvm in ("-Xmx", "-Xms", "-XX:", "-Djava", "java ", "fgbio"):
                         self.assertNotIn(banned_jvm, rendered, f"JVM flag {banned_jvm} passed to Rust fgumi: {rendered}")
@@ -379,24 +381,76 @@ class TestPlane0Conveyor(unittest.TestCase):
             ]
             self.assertTrue(post_bwa_fgumi, "Expected fgumi sort/zipper/group/consensus steps AFTER bwa mem exits")
 
-        # Check SRA_STREAM_BWA_CRAM streams fasterq-dump --stdout directly into bwa mem
+        # Check SRA_STREAM_BWA_CRAM serializes fasterq-dump -> 00_bwa.fq.gz (+ .sra unlink)
+        # BEFORE bwa mem -t 4 reads 00_bwa.fq.gz directly (preventing concurrent VDB + BWA cgroup OOM).
+        bwa_sra_in = self.td_path / "SRR1111111.sra"
+        bwa_wdir = self.td_path / "work_SRA_STREAM_BWA_CRAM"
         bwa_steps = self.mod.build_sra_align_steps(
             recipe="SRA_STREAM_BWA_CRAM",
-            sra_path=self.td_path / "SRR1111111.sra",
-            work_dir=self.td_path / "work_SRA_STREAM_BWA_CRAM",
+            sra_path=bwa_sra_in,
+            work_dir=bwa_wdir,
             ref_fasta=self.hs37d5_fa,
             align_index=self.hs37d5_fa,
             out_cram=self.td_path / "SRA_STREAM_BWA_CRAM.cram",
             sample_name="SAMPLE_SR",
             library_id="SRA_STREAM_BWA_CRAM",
+            paired=True,
         )
-        first_bwa_cmd = bwa_steps[0].rendered_command()
-        self.assertIn("fasterq-dump", first_bwa_cmd)
-        self.assertIn("--stdout", first_bwa_cmd)
-        self.assertIn("bwa mem", first_bwa_cmd)
+        self.assertGreaterEqual(len(bwa_steps), 3)
+        self.assertEqual(bwa_steps[0].label, "sra_bwa_dump_gz")
+        self.assertEqual(bwa_steps[1].label, "sra_bwa_align")
+        bwa_dump_cmd = bwa_steps[0].rendered_command()
+        bwa_align_cmd = bwa_steps[1].rendered_command()
+        self.assertIn("fasterq-dump", bwa_dump_cmd)
+        self.assertIn("--split-spot", bwa_dump_cmd)
+        self.assertIn("--stdout", bwa_dump_cmd)
+        self.assertIn("-m 100MB", bwa_dump_cmd)
+        self.assertIn("pigz -1 -p 2", bwa_dump_cmd)
+        self.assertIn("00_bwa.fq.gz", bwa_dump_cmd)
+        self.assertNotIn("bwa mem", bwa_dump_cmd)
+        self.assertIn(bwa_sra_in, bwa_steps[0].unlink_paths)
+        self.assertIn("bwa mem -t 4", bwa_align_cmd)
+        self.assertIn(" -p ", bwa_align_cmd)
+        self.assertIn("00_bwa.fq.gz", bwa_align_cmd)
+        self.assertNotIn("fasterq-dump", bwa_align_cmd)
+        bwa_segment, samtools_segment = bwa_align_cmd.split("|", 1)
+        self.assertFalse(
+            bwa_segment.strip().endswith(" -"),
+            f"bwa mem must read 00_bwa.fq.gz directly, not stdin: {bwa_segment}",
+        )
+        self.assertIn("samtools", samtools_segment)
+        self.assertIn(" view ", samtools_segment)
+        self.assertIn(bwa_wdir / "00_bwa.fq.gz", bwa_steps[1].unlink_paths)
         for st in bwa_steps:
             for tok in st.tokens():
                 self.assertFalse(tok.endswith((".fastq", ".fq")), f"Uncompressed FASTQ forbidden: {tok}")
+
+        bwa_se_steps = self.mod.build_sra_align_steps(
+            recipe="SRA_STREAM_BWA_CRAM",
+            sra_path=bwa_sra_in,
+            work_dir=self.td_path / "work_se_bwa",
+            ref_fasta=self.hs37d5_fa,
+            align_index=self.hs37d5_fa,
+            out_cram=self.td_path / "se_bwa.cram",
+            sample_name="SAMPLE_SE",
+            library_id="SAMPLE_SE",
+            paired=False,
+        )
+        self.assertNotIn(" -p ", bwa_se_steps[1].rendered_command())
+
+        for hs_paired in (True, False):
+            hs_steps = self.mod.build_sra_align_steps(
+                recipe="SRA_HISAT2_CRAM",
+                sra_path=bwa_sra_in,
+                work_dir=self.td_path / f"work_hisat2_{hs_paired}",
+                ref_fasta=self.hs37d5_fa,
+                align_index=self.hs37d5_fa,
+                out_cram=self.td_path / f"hisat2_{hs_paired}.cram",
+                sample_name="SAMPLE_RNA",
+                library_id="SAMPLE_RNA",
+                paired=hs_paired,
+            )
+            self.assertIn("-m 100MB", hs_steps[0].rendered_command())
 
         # Check minimap2 recipes stage a rewindable compressed .fq.gz first (unlinking .sra),
         # pass -I 1G -K 100M on the file path (never unrewindable stdin '-'), and unlink .fq.gz.
@@ -421,6 +475,7 @@ class TestPlane0Conveyor(unittest.TestCase):
             dump_cmd = m_steps[0].rendered_command()
             align_cmd = m_steps[1].rendered_command()
             self.assertIn("fasterq-dump", dump_cmd)
+            self.assertIn("-m 100MB", dump_cmd)
             self.assertIn("pigz -1 -p 2", dump_cmd)
             self.assertIn(fq_name, dump_cmd)
             self.assertIn(sra_in, m_steps[0].unlink_paths)
@@ -808,8 +863,8 @@ class TestPlane0Conveyor(unittest.TestCase):
             f"--uid={os.getuid()}",
             f"--gid={os.getgid()}",
             "--collect",
-            "MemoryMax=7500M",
-            "MemorySwapMax=1500M",
+            "MemoryMax=9500M",
+            "MemorySwapMax=2000M",
             "Nice=19",
             "IOSchedulingClass=idle",
         ):
