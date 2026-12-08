@@ -10887,6 +10887,8 @@ fn cli_noise_model_and_methylation_subprocess_e2e_and_parity_silence() {
         "ID=PolymerNoise,",
         "ID=DMETH,",
         "ID=METH,",
+        "ID=PS,",
+        "ID=HapBias,",
         ";ERRP=",
         ";DMETH=",
     ] {
@@ -10912,8 +10914,11 @@ fn cli_noise_model_and_methylation_subprocess_e2e_and_parity_silence() {
     assert!(hifi_vcf.contains("##FILTER=<ID=PolymerNoise,Description=\"Repeat-unit polymer stutter artifact (ERRP >= 0.005)\">"));
     assert!(hifi_vcf.contains("##INFO=<ID=DMETH,Number=1,Type=Float,"));
     assert!(hifi_vcf.contains("##FORMAT=<ID=METH,Number=R,Type=Float,"));
+    assert!(hifi_vcf
+        .contains("##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set identifier\">"));
     assert!(hifi_vcf.contains(";DMETH=-0.37;ERRP=0\t"));
-    assert!(hifi_vcf.contains(":0.7483,0.3783\n"));
+    assert!(hifi_vcf.contains("\tGT:DP:VD:AD:AF:RD:ALD:METH:PS\t1|0:"));
+    assert!(hifi_vcf.contains(":0.7483,0.3783:8903002\n"));
 
     // 3. `--preset hifi --noise-model=annotate` omits `##FILTER=<ID=PolymerNoise,...>`, and `--noise-model=off` omits `ERRP` too!
     let ann_out = base_cmd()

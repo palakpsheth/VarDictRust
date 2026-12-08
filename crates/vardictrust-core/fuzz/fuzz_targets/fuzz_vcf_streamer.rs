@@ -575,8 +575,13 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
                 gt, "1/0",
                 "{kind} emitted unphased 1/0 under canonical_vcf_gt: {sample_str:?}"
             );
+            let valid_gt = if config.is_long_read_preset() {
+                matches!(gt, "0/0" | "0/1" | "1/1" | "0|1" | "1|0" | "1|1")
+            } else {
+                matches!(gt, "0/0" | "0/1" | "1/1")
+            };
             assert!(
-                matches!(gt, "0/0" | "0/1" | "1/1"),
+                valid_gt,
                 "{kind} unexpected GT {gt:?}: {sample_str:?}"
             );
             if alt == "." {
@@ -729,6 +734,42 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
         );
         let hps: u32 = hps_val.parse().expect("HPS u32");
         assert!(hps > 0);
+    }
+    {
+        let fmt_fields: Vec<&str> = cols.get(8).copied().unwrap_or("").split(':').collect();
+        if config.is_long_read_preset() {
+            assert_eq!(
+                fmt_fields.last().copied(),
+                Some("PS"),
+                "{kind} missing trailing FORMAT/PS under long-read preset: {line:?}"
+            );
+            let sample_indices: &[usize] = if expected_cols == 10 { &[9] } else { &[9, 10] };
+            for &s_col in sample_indices {
+                let sample_str = cols.get(s_col).copied().unwrap_or("");
+                let gt = sample_str.split(':').next().unwrap_or("");
+                let ps_tok = sample_str.rsplit(':').next().unwrap_or("");
+                if gt.contains('|') {
+                    assert!(
+                        alt != "." && !is_symbolic_sv_alt(alt) && config.vcf_gt_freq.is_none(),
+                        "{kind} phased GT={gt} emitted on dot/symbolic SV or custom vcf_gt_freq: {line:?}"
+                    );
+                    let ps_val: u32 = ps_tok
+                        .parse()
+                        .unwrap_or_else(|e| panic!("{kind} invalid integer PS={ps_tok:?} for phased GT={gt}: {e}"));
+                    assert!(ps_val > 0, "{kind} phased GT={gt} has PS=0: {line:?}");
+                } else {
+                    assert_eq!(
+                        ps_tok, ".",
+                        "{kind} unphased GT={gt} must have PS='.', got {ps_tok:?} in {line:?}"
+                    );
+                }
+            }
+        } else {
+            assert!(
+                !fmt_fields.contains(&"PS"),
+                "{kind} leaked FORMAT/PS when long-read preset inactive: {line:?}"
+            );
+        }
     }
     if config.methylation {
         if let Some(dm_str) = info_after_sample
@@ -1084,7 +1125,11 @@ fn assert_vcf_header(
     );
     assert_eq!(
         lines.iter().any(|l| l.starts_with("##FILTER=<ID=HapBias,")),
-        is_lr && expected_chrom_cols == 10
+        is_lr
+    );
+    assert_eq!(
+        lines.contains(&r#"##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set identifier">"#),
+        is_lr
     );
     assert_eq!(
         lines.iter().any(|l| l.starts_with("##INFO=<ID=DMETH,")),

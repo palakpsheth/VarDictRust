@@ -724,6 +724,9 @@ const DMETH_INFO_HEADER: &str = r#"##INFO=<ID=DMETH,Number=1,Type=Float,Descript
 
 const METH_FORMAT_HEADER: &str = r#"##FORMAT=<ID=METH,Number=R,Type=Float,Description="Mean 5mC+5hmC cis-CpG methylation fraction within 200 bp for REF and ALT alleles">"#;
 
+const PS_FORMAT_HEADER: &str =
+    r#"##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set identifier">"#;
+
 const ERRP_INFO_HEADER: &str = r#"##INFO=<ID=ERRP,Number=1,Type=Float,Description="Beta-Binomial upper-tail p-value for repeat-unit polymer stutter error">"#;
 
 const HOTSPOT_INFO_HEADER: &str = r#"##INFO=<ID=HOTSPOT,Number=0,Type=Flag,Description="Variant matches curated somatic hotspot allele">"#;
@@ -989,6 +992,9 @@ pub(crate) fn print_vcf_header_with_contigs_and_prior<W: Write>(
     }
     if config.methylation {
         writeln!(w, "{METH_FORMAT_HEADER}")?;
+    }
+    if config.is_long_read_preset() {
+        writeln!(w, "{PS_FORMAT_HEADER}")?;
     }
     if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
         for line in CANONICAL_SV_ALT_HEADERS {
@@ -1430,15 +1436,12 @@ fn has_non_fisher_valid_filter_with_nm(
     if orientation_bias_fires(variant, config) {
         return true;
     }
-    if hap_bias_fires(variant, config) {
+    let alt_is_dot = single_alt_is_dot(variant, config);
+    if hap_bias_fires(variant, config, alt_is_dot) {
         return true;
     }
     if config.noise_model.is_some_and(|nm| !nm.annotate_only) {
-        let nm_metrics = crate::noise::evaluate_polymer_noise(
-            variant,
-            config,
-            single_alt_is_dot(variant, config),
-        );
+        let nm_metrics = crate::noise::evaluate_polymer_noise(variant, config, alt_is_dot);
         *cached_nm = Some(nm_metrics);
         if nm_metrics.fires {
             return true;
@@ -1448,20 +1451,16 @@ fn has_non_fisher_valid_filter_with_nm(
 }
 
 #[inline]
-fn hap_bias_fires(variant: &Variant, config: &Config) -> bool {
-    if config.bam.contains('|') {
-        return false;
-    }
+fn hap_bias_fires(variant: &Variant, config: &Config, alt_is_dot: bool) -> bool {
     let (min_rh, max_af, max_hp_af) = match config.preset {
         Some(crate::config::WorkflowPreset::Hifi) => (3i32, 0.35f64, 0.40f64),
         Some(crate::config::WorkflowPreset::Ont) => (5i32, 0.30f64, 0.30f64),
         _ => return false,
     };
-    if single_alt_is_dot(variant, config)
+    if alt_is_dot
         || symbolic_sv_type_token(&variant.var_allele).is_some()
         || variant.var_type == "SNV"
         || variant.var_type.is_empty()
-        || config.freq < 0.10
     {
         return false;
     }
@@ -1481,6 +1480,63 @@ fn hap_bias_fires(variant: &Variant, config: &Config) -> bool {
         && msi >= 5.0
         && (f64::from(ah1) / f64::from(ah1.saturating_add(rh1))) < max_hp_af
         && (f64::from(ah2) / f64::from(ah2.saturating_add(rh2))) < max_hp_af
+}
+
+#[inline]
+fn resolve_long_read_gt_and_ps(
+    variant: &Variant,
+    base_gt: &'static str,
+    alt: &str,
+    alt_is_dot: bool,
+    config: &Config,
+) -> (&'static str, Option<u32>) {
+    if config.is_long_read_preset()
+        && config.vcf_gt_freq.is_none()
+        && !alt_is_dot
+        && base_gt != "0/0"
+        && symbolic_sv_type_token(alt).is_none()
+        && variant.dom_ps >= 0.85
+        && variant.hps > 0
+    {
+        let ah1 = variant.alt_hp1.max(0);
+        let ah2 = variant.alt_hp2.max(0);
+        let rh1 = variant.ref_hp1.max(0);
+        let rh2 = variant.ref_hp2.max(0);
+        let phased_dp = ah1
+            .saturating_add(ah2)
+            .saturating_add(rh1)
+            .saturating_add(rh2);
+        if phased_dp >= 8 {
+            let af = crate::types::round_half_even_compat(
+                variant.frequency,
+                4,
+                config.compat.exact_binary_half_even,
+            );
+            if ah1 >= 3
+                && ah2 >= 3
+                && ah1 >= rh1.saturating_mul(2)
+                && ah2 >= rh2.saturating_mul(2)
+                && af >= 0.55
+            {
+                return ("1|1", Some(variant.hps));
+            } else if ah1 >= 3 && ah2 <= 1 && rh2 >= 3 {
+                return ("1|0", Some(variant.hps));
+            } else if ah2 >= 3 && ah1 <= 1 && rh1 >= 3 {
+                return ("0|1", Some(variant.hps));
+            }
+        }
+    }
+    (base_gt, None)
+}
+
+#[inline]
+fn push_sample_ps_field(buf: &mut String, ps: Option<u32>) {
+    buf.push(':');
+    if let Some(hps) = ps {
+        crate::util::push_i64(buf, i64::from(hps));
+    } else {
+        buf.push('.');
+    }
 }
 
 #[inline]
@@ -1880,19 +1936,15 @@ fn collect_valid_filters_into<'a>(
     if ob_fires {
         filters.push(FilterTag::Text("OrientationBias"));
     }
-    if hap_bias_fires(variant, config) {
+    let alt_is_dot = single_alt_is_dot(variant, config);
+    if hap_bias_fires(variant, config, alt_is_dot) {
         filters.push(FilterTag::Text("HapBias"));
     }
     let nm_fires = match precomputed_nm {
         Some(nm) => nm.fires,
         None => {
             config.noise_model.is_some_and(|nm| !nm.annotate_only)
-                && crate::noise::evaluate_polymer_noise(
-                    variant,
-                    config,
-                    single_alt_is_dot(variant, config),
-                )
-                .fires
+                && crate::noise::evaluate_polymer_noise(variant, config, alt_is_dot).fires
         }
     };
     if nm_fires {
@@ -2067,34 +2119,8 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
         // carriers (`vd > 0`) to `0/1`.
         gt = "0/1";
     }
-    if config.is_long_read_preset()
-        && !config.bam.contains('|')
-        && config.vcf_gt_freq.is_none()
-        && !alt_is_dot
-        && symbolic_sv_type_token(&variant.var_allele).is_none()
-    {
-        let ah1 = variant.alt_hp1.max(0);
-        let ah2 = variant.alt_hp2.max(0);
-        let rh1 = variant.ref_hp1.max(0);
-        let rh2 = variant.ref_hp2.max(0);
-        let phased_dp = ah1
-            .saturating_add(ah2)
-            .saturating_add(rh1)
-            .saturating_add(rh2);
-        let af = crate::types::round_half_even_compat(variant.frequency, 4, exact_tie);
-        if variant.dom_ps >= 0.85 && phased_dp >= 8 {
-            if ah1 >= 3
-                && ah2 >= 3
-                && ah1 >= rh1.saturating_mul(2)
-                && ah2 >= rh2.saturating_mul(2)
-                && af >= 0.55
-            {
-                gt = "1/1";
-            } else if (ah1 >= 3 && ah2 <= 1 && rh2 >= 3) || (ah2 >= 3 && ah1 <= 1 && rh1 >= 3) {
-                gt = "0/1";
-            }
-        }
-    }
+    let (gt, ps) =
+        resolve_long_read_gt_and_ps(variant, gt, &variant.var_allele, alt_is_dot, config);
 
     let qual_val = if variant.pos_coverage <= 1 {
         0
@@ -2393,12 +2419,18 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     }
 
     // FORMAT + sample columns (ports var2vcf_valid.pl:240-241).
-    match (has_ob, config.methylation) {
-        (false, false) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD\t"),
-        (true, false) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1\t"),
-        (false, true) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:METH\t"),
-        (true, true) => buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD:F1R2:F2R1:METH\t"),
+    let emit_ps = config.is_long_read_preset();
+    buf.push_str("\tGT:DP:VD:AD:AF:RD:ALD");
+    if has_ob {
+        buf.push_str(":F1R2:F2R1");
     }
+    if config.methylation {
+        buf.push_str(":METH");
+    }
+    if emit_ps {
+        buf.push_str(":PS");
+    }
+    buf.push('\t');
     buf.push_str(gt);
     buf.push(':');
     crate::util::push_i32(buf, variant.total_pos_cov);
@@ -2444,6 +2476,9 @@ fn format_vcf_record_with_filter<F: FnOnce(&mut String)>(
     }
     if config.methylation {
         push_sample_meth_field(buf, variant, emit_vd_ad, exact_tie);
+    }
+    if emit_ps {
+        push_sample_ps_field(buf, ps);
     }
     (filter_start, filter_end)
 }
@@ -2702,6 +2737,13 @@ fn extract_vcf_line_snv_orientation(
     let (fmt_col, samples_rest) = fmt_and_samples.split_once('\t')?;
     let tumor_col = samples_rest.split('\t').next()?;
     let mut r_it = tumor_col.rsplit(':');
+    let fmt_col = match fmt_col.strip_suffix(":PS") {
+        Some(stripped) => {
+            let _ps = r_it.next()?;
+            stripped
+        }
+        None => fmt_col,
+    };
     if fmt_col.ends_with(":F1R2:F2R1:METH") {
         let _meth = r_it.next()?;
     } else if !fmt_col.ends_with(":F1R2:F2R1") {
@@ -3609,6 +3651,9 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
             write_orientation_bias_filter_header(w, ob)?;
         }
     }
+    if config.is_long_read_preset() {
+        writeln!(w, "{HAP_BIAS_FILTER_HEADER}")?;
+    }
     if let Some(nm) = config.noise_model {
         if !nm.annotate_only {
             write_polymer_noise_filter_header(w, nm)?;
@@ -3626,6 +3671,9 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
     }
     if config.methylation {
         writeln!(w, "{METH_FORMAT_HEADER}")?;
+    }
+    if config.is_long_read_preset() {
+        writeln!(w, "{PS_FORMAT_HEADER}")?;
     }
     if config.compat.canonical_sv_vcf_anchoring || config.compat.sv_downstream_vcf_interop {
         for line in CANONICAL_SV_ALT_HEADERS {
@@ -3894,6 +3942,7 @@ struct PairedSampleFmtOpts {
     emit_vd_ad: bool,
     orientation_bias: bool,
     methylation: bool,
+    emit_ps: bool,
 }
 
 /// Append one per-sample FORMAT column directly into `buf` without clearing it.
@@ -3904,6 +3953,7 @@ fn push_paired_sample_field(
     gt: &str,
     sbf: f64,
     oddratio: &(impl std::ops::Deref<Target = str>, f64),
+    ps: Option<u32>,
     opts: PairedSampleFmtOpts,
 ) {
     let exact_binary_half_even = opts.exact_binary_half_even;
@@ -3999,6 +4049,9 @@ fn push_paired_sample_field(
     if opts.methylation {
         push_sample_meth_field(buf, v, opts.emit_vd_ad, exact_binary_half_even);
     }
+    if opts.emit_ps {
+        push_sample_ps_field(buf, ps);
+    }
 }
 
 /// Per-sample FORMAT string, written into `buf` (cleared first).
@@ -4022,6 +4075,7 @@ fn paired_sample_field_into(
         gt,
         sbf,
         oddratio,
+        None,
         PairedSampleFmtOpts {
             fisher,
             exact_binary_half_even: false,
@@ -4029,6 +4083,7 @@ fn paired_sample_field_into(
             emit_vd_ad: true,
             orientation_bias: false,
             methylation: false,
+            emit_ps: false,
         },
     );
 }
@@ -4418,6 +4473,13 @@ pub fn format_paired_vcf_record(
     } else {
         None
     };
+    if !alt_is_dot
+        && status.contains("Somatic")
+        && vd2 <= 0
+        && hap_bias_fires(v1, config, alt_is_dot)
+    {
+        filters.push(FilterTag::Text("HapBias"));
+    }
     let paired_nm = if config.noise_model.is_some() {
         let nm = crate::noise::evaluate_paired_polymer_noise(
             v1,
@@ -4471,6 +4533,8 @@ pub fn format_paired_vcf_record(
             }
         }
     }
+    let (gt, ps1) = resolve_long_read_gt_and_ps(v1, gt, v1_var_allele, alt_is_dot, config);
+    let (gtm, ps2) = resolve_long_read_gt_and_ps(v2, gtm, v1_var_allele, alt_is_dot, config);
 
     let qual_col = paired_qual_col(
         vd1,
@@ -4634,20 +4698,20 @@ pub fn format_paired_vcf_record(
         line.push_str(";HOTSPOT");
     }
 
-    match (has_ob, config.methylation) {
-        (false, false) => line.push_str(
-            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM\t",
-        ),
-        (true, false) => line.push_str(
-            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:F1R2:F2R1\t",
-        ),
-        (false, true) => line.push_str(
-            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:METH\t",
-        ),
-        (true, true) => line.push_str(
-            "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM:F1R2:F2R1:METH\t",
-        ),
+    let emit_ps = config.is_long_read_preset();
+    line.push_str(
+        "\tGT:DP:VD:ALD:RD:AD:AF:BIAS:PMEAN:PSTD:QUAL:QSTD:SBF:ODDRATIO:MQ:SN:HIAF:ADJAF:NM",
+    );
+    if has_ob {
+        line.push_str(":F1R2:F2R1");
     }
+    if config.methylation {
+        line.push_str(":METH");
+    }
+    if emit_ps {
+        line.push_str(":PS");
+    }
+    line.push('\t');
     let sample_opts = PairedSampleFmtOpts {
         fisher: config.fisher,
         exact_binary_half_even: exact_tie,
@@ -4655,10 +4719,11 @@ pub fn format_paired_vcf_record(
         emit_vd_ad: !(config.compat.strict_vcf_ad_number_r && alt_is_dot),
         orientation_bias: has_ob,
         methylation: config.methylation,
+        emit_ps,
     };
-    push_paired_sample_field(&mut line, v1, gt, p1, &or1, sample_opts);
+    push_paired_sample_field(&mut line, v1, gt, p1, &or1, ps1, sample_opts);
     line.push('\t');
-    push_paired_sample_field(&mut line, v2, gtm, p2, &or2, sample_opts);
+    push_paired_sample_field(&mut line, v2, gtm, p2, &or2, ps2, sample_opts);
 
     PairedVcfRecord {
         line,
@@ -11225,5 +11290,358 @@ mod tests {
             "paired VCF formatter must also clamp hotspot thresholds to permissive --vcf-af / --vcf-min-vd, got {}",
             paired_rec.filter_str()
         );
+    }
+
+    #[test]
+    fn issue_197_long_read_phased_gt_ps_learned_ob_strip_and_paired_hapbias() {
+        use crate::config::{
+            OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_V1_1, COMPAT_V1_2,
+            COMPAT_VARDICTJAVA_1_8_3,
+        };
+
+        let mut lengths = HashMap::new();
+        lengths.insert("chr20".to_string(), 64_444_167);
+        let region = Region {
+            chr: "chr20".to_string(),
+            start: crate::types::Pos1(10_000_000),
+            end: crate::types::Pos1(11_000_000),
+            gene: "GIAB".to_string(),
+            amplicon: None,
+        };
+
+        // 1. Header confinement: ##FORMAT=<ID=PS,...> and ##FILTER=<ID=HapBias,...> appear in
+        //    single and paired VCF headers strictly when `config.is_long_read_preset()`.
+        for non_lr_cfg in [
+            Config {
+                compat: COMPAT_VARDICTJAVA_1_8_3,
+                ..Config::default()
+            },
+            Config {
+                compat: COMPAT_V1_1,
+                ..Config::default()
+            },
+            Config {
+                compat: COMPAT_V1_2,
+                ..Config::default()
+            },
+            Config {
+                compat: COMPAT_OFF,
+                ..Config::default()
+            },
+            Config::from_preset(WorkflowPreset::Wgs),
+            Config::from_preset(WorkflowPreset::Wes),
+            Config::from_preset(WorkflowPreset::Amplicon),
+            Config::from_preset(WorkflowPreset::Ctdna),
+        ] {
+            let mut s_hdr = Vec::new();
+            print_vcf_header(&mut s_hdr, &non_lr_cfg, &lengths).unwrap();
+            let s_txt = String::from_utf8(s_hdr).unwrap();
+            assert!(!s_txt.contains("ID=PS,"), "single leaked PS: {s_txt}");
+            assert!(
+                !s_txt.contains("ID=HapBias,"),
+                "single leaked HapBias: {s_txt}"
+            );
+
+            let mut p_hdr = Vec::new();
+            print_paired_vcf_header(&mut p_hdr, &non_lr_cfg, &lengths).unwrap();
+            let p_txt = String::from_utf8(p_hdr).unwrap();
+            assert!(!p_txt.contains("ID=PS,"), "paired leaked PS: {p_txt}");
+            assert!(
+                !p_txt.contains("ID=HapBias,"),
+                "paired leaked HapBias: {p_txt}"
+            );
+        }
+
+        for preset in [WorkflowPreset::Hifi, WorkflowPreset::Ont] {
+            let lr_cfg = Config::from_preset(preset);
+            let mut s_hdr = Vec::new();
+            print_vcf_header(&mut s_hdr, &lr_cfg, &lengths).unwrap();
+            let s_txt = String::from_utf8(s_hdr).unwrap();
+            assert!(s_txt.contains(PS_FORMAT_HEADER), "single missing PS");
+            assert!(
+                s_txt.contains(HAP_BIAS_FILTER_HEADER),
+                "single missing HapBias"
+            );
+
+            let mut p_hdr = Vec::new();
+            print_paired_vcf_header(&mut p_hdr, &lr_cfg, &lengths).unwrap();
+            let p_txt = String::from_utf8(p_hdr).unwrap();
+            assert!(p_txt.contains(PS_FORMAT_HEADER), "paired missing PS");
+            assert!(
+                p_txt.contains(HAP_BIAS_FILTER_HEADER),
+                "paired missing HapBias"
+            );
+        }
+
+        // 2. Phased GT + PS boundaries across single-sample and paired VCF records:
+        let mk_phased_snv =
+            |ah1: i32, ah2: i32, rh1: i32, rh2: i32, af: f64, dom_ps: f64, hps: u32| {
+                let mut v = amplicon_passing_variant();
+                v.start_pos = 10_020_969;
+                v.end_pos = 10_020_969;
+                v.ref_allele = "C".to_string();
+                v.var_allele = "A".to_string();
+                v.var_type = "SNV".to_string();
+                let vd = (ah1 + ah2).max(1);
+                let rd = (rh1 + rh2).max(0);
+                v.pos_coverage = vd;
+                v.hicnt = vd;
+                v.total_pos_cov = vd + rd;
+                v.hicov = vd + rd;
+                v.fwd = vd / 2;
+                v.rev = vd - v.fwd;
+                v.ref_fwd_cov = rd / 2;
+                v.ref_rev_cov = rd - v.ref_fwd_cov;
+                v.frequency = af;
+                v.hi_freq = af;
+                v.alt_hp1 = ah1;
+                v.alt_hp2 = ah2;
+                v.ref_hp1 = rh1;
+                v.ref_hp2 = rh2;
+                v.dom_ps = dom_ps;
+                v.hps = hps;
+                v
+            };
+
+        let hifi_cfg = Config::from_preset(WorkflowPreset::Hifi);
+
+        // 1|0 boundary (`ah1=3, ah2=1, rh2=4`, `phased_dp=8`, `dom_ps=0.85`, `hps=8903002`)
+        let v_10 = mk_phased_snv(3, 1, 0, 4, 0.50, 0.85, 8_903_002);
+        let rec_10 = format_vcf_record(&v_10, &region, &hifi_cfg, &[], 1.0, "1.0", None);
+        assert!(rec_10.contains(";HAP=3,1;HPS=8903002"), "{rec_10}");
+        assert!(
+            rec_10.contains("\tGT:DP:VD:AD:AF:RD:ALD:PS\t1|0:"),
+            "{rec_10}"
+        );
+        assert!(rec_10.ends_with(":8903002"), "{rec_10}");
+
+        // 0|1 boundary (`ah2=3, ah1=1, rh1=4`, `phased_dp=8`, `dom_ps=0.85`)
+        let v_01 = mk_phased_snv(1, 3, 4, 0, 0.85, 0.85, 8_903_002);
+        let rec_01 = format_vcf_record(&v_01, &region, &hifi_cfg, &[], 1.0, "1.0", None);
+        assert!(
+            rec_01.contains("\tGT:DP:VD:AD:AF:RD:ALD:PS\t0|1:") && rec_01.ends_with(":8903002"),
+            "AF=0.85 single-haplotype HP=2 call must resolve to 0|1 with PS=8903002, got: {rec_01}"
+        );
+
+        // 1|1 boundary (`ah1=4, ah2=4, rh1=2, rh2=2`, `ah >= 2*rh`, `af == 0.55`)
+        let v_11 = mk_phased_snv(4, 4, 2, 2, 0.55, 0.90, 8_903_002);
+        let rec_11 = format_vcf_record(&v_11, &region, &hifi_cfg, &[], 1.0, "1.0", None);
+        assert!(
+            rec_11.contains("\tGT:DP:VD:AD:AF:RD:ALD:PS\t1|1:") && rec_11.ends_with(":8903002"),
+            "{rec_11}"
+        );
+
+        // Unphased fallback guards -> unphased GT + PS=. while preserving INFO/HAP & HPS:
+        for (lbl, v_unphased, exp_gt) in [
+            (
+                "dom_ps<0.85",
+                mk_phased_snv(5, 0, 0, 5, 0.50, 0.8499, 8_903_002),
+                "0/1",
+            ),
+            ("hps==0", mk_phased_snv(5, 0, 0, 5, 0.50, 0.95, 0), "0/1"),
+            (
+                "phased_dp==7",
+                mk_phased_snv(4, 0, 0, 3, 0.5714, 0.95, 8_903_002),
+                "0/1",
+            ),
+            (
+                "ambig_het_ah2=2",
+                mk_phased_snv(5, 2, 0, 5, 0.5833, 0.95, 8_903_002),
+                "0/1",
+            ),
+            (
+                "hom_af<0.55",
+                mk_phased_snv(4, 4, 2, 2, 0.5499, 0.95, 8_903_002),
+                "0/1",
+            ),
+        ] {
+            let rec_u = format_vcf_record(&v_unphased, &region, &hifi_cfg, &[], 1.0, "1.0", None);
+            let scol = rec_u.split('\t').nth(9).unwrap();
+            assert!(
+                scol.starts_with(&format!("{exp_gt}:")) && scol.ends_with(":."),
+                "{lbl}: expected {exp_gt} + PS=., got {rec_u}"
+            );
+        }
+
+        // Custom `--vcf-gt-freq`, symbolic SV `<DEL>`, and `-p` dot-ALT (`ALT="."`) stay unphased with `PS=.`
+        let mut custom_gt_cfg = hifi_cfg.clone();
+        custom_gt_cfg.vcf_gt_freq = Some(0.15);
+        let rec_gtf = format_vcf_record(&v_10, &region, &custom_gt_cfg, &[], 1.0, "1.0", None);
+        assert!(rec_gtf.split('\t').nth(9).unwrap().starts_with("0/1:") && rec_gtf.ends_with(":."));
+
+        let mut v_sv = v_10.clone();
+        v_sv.var_allele = "<DEL>".to_string();
+        v_sv.var_type = "DEL".to_string();
+        v_sv.end_pos = v_sv.start_pos + 1_500;
+        let rec_sv = format_vcf_record(&v_sv, &region, &hifi_cfg, &[], 1.0, "1.0", None);
+        assert!(rec_sv.split('\t').nth(9).unwrap().starts_with("0/1:") && rec_sv.ends_with(":."));
+
+        let mut v_dot = v_10.clone();
+        v_dot.var_allele = v_dot.ref_allele.clone();
+        v_dot.pos_coverage = 0;
+        v_dot.frequency = 0.0;
+        let rec_dot = format_vcf_record(&v_dot, &region, &hifi_cfg, &[], 1.0, "1.0", None);
+        assert!(rec_dot.split('\t').nth(9).unwrap().starts_with("0/0:") && rec_dot.ends_with(":."));
+
+        // Paired somatic (`v1` phased `1|0:...:8903002`, `v2` `0/0:...:.` even if `v2` has sub-threshold reads)
+        // and paired germline (`v1` & `v2` both phased `0|1:...:8903002`):
+        let mut paired_lr_cfg = Config::from_preset(WorkflowPreset::Hifi);
+        paired_lr_cfg.bam = "tumor.bam|normal.bam".to_string();
+        let mut n_sub = mk_phased_snv(3, 0, 15, 15, 0.01, 1.0, 8_903_002);
+        n_sub.pos_coverage = 0;
+        n_sub.fwd = 0;
+        n_sub.rev = 0;
+        n_sub.frequency = 0.0;
+        let p_som = format_paired_vcf_record(
+            &somatic_sv(v_10.clone(), Some(n_sub), "StrongSomatic"),
+            "chr20",
+            &paired_lr_cfg,
+        );
+        let p_som_cols: Vec<&str> = p_som.as_str().split('\t').collect();
+        assert!(p_som_cols[8].ends_with(":PS"), "{}", p_som.as_str());
+        assert!(
+            p_som_cols[9].starts_with("1|0:") && p_som_cols[9].ends_with(":8903002"),
+            "paired tumor expected 1|0 + PS=8903002: {}",
+            p_som.as_str()
+        );
+        assert!(
+            p_som_cols[10].starts_with("0/0:") && p_som_cols[10].ends_with(":."),
+            "paired 0/0 normal must never phase to 1|0 and must emit PS=.: {}",
+            p_som.as_str()
+        );
+
+        let p_germ = format_paired_vcf_record(
+            &somatic_sv(v_01.clone(), Some(v_01.clone()), "Germline"),
+            "chr20",
+            &paired_lr_cfg,
+        );
+        let p_germ_cols: Vec<&str> = p_germ.as_str().split('\t').collect();
+        assert!(p_germ_cols[9].starts_with("0|1:") && p_germ_cols[9].ends_with(":8903002"));
+        assert!(p_germ_cols[10].starts_with("0|1:") && p_germ_cols[10].ends_with(":8903002"));
+
+        // 3. `extract_vcf_line_snv_orientation` + `patch_learned_orientation_bias` with `:PS` and `:METH:PS`:
+        for with_meth in [false, true] {
+            let mut ob_lr_cfg = Config::from_preset(WorkflowPreset::Hifi);
+            ob_lr_cfg.orientation_bias = Some(OrientationBiasConfig::learned());
+            ob_lr_cfg.methylation = with_meth;
+            let mut v_ob = v_10.clone();
+            v_ob.ref_f1r2 = 4;
+            v_ob.ref_f2r1 = 4;
+            v_ob.f1r2 = 4;
+            v_ob.f2r1 = 0;
+            v_ob.ref_meth_cnt = 4;
+            v_ob.ref_meth_sum = 4 * 200;
+            v_ob.alt_meth_cnt = 4;
+            v_ob.alt_meth_sum = 4 * 100;
+            let mut scratch = String::new();
+            let SingleVcfEvent::Record(mut srec) =
+                build_single_vcf_event(&mut scratch, &v_ob, &region, &ob_lr_cfg, None)
+            else {
+                panic!("expected SingleVcfEvent::Record");
+            };
+            let (fs, fe) = srec.filter_offsets();
+            assert_eq!(
+                extract_vcf_line_snv_orientation(srec.as_str(), fs, fe),
+                Some((b'C', b'A', 4, 4, 4, 0)),
+                "with_meth={with_meth}: failed to extract F1R2/F2R1 before trailing :PS on {}",
+                srec.as_str()
+            );
+            let mut agg = crate::orientation::SampleOrientationAggregator::new();
+            srec.observe_learned_orientation(&mut agg);
+            let neutral = crate::orientation::LearnedOrientationPriors::neutral();
+            srec.patch_learned_orientation_bias(&neutral, 0.05, true);
+            assert!(srec.as_str().contains(";OBP="));
+
+            let mut paired_ob_cfg = ob_lr_cfg.clone();
+            paired_ob_cfg.bam = "t.bam|n.bam".to_string();
+            let mut prec = format_paired_vcf_record(
+                &somatic_sv(v_ob, None, "StrongSomatic"),
+                "chr20",
+                &paired_ob_cfg,
+            );
+            let (pfs, pfe) = prec.filter_offsets();
+            assert_eq!(
+                extract_vcf_line_snv_orientation(prec.as_str(), pfs, pfe),
+                Some((b'C', b'A', 4, 4, 4, 0)),
+                "paired with_meth={with_meth}: failed to extract F1R2/F2R1 before :PS on {}",
+                prec.as_str()
+            );
+            prec.patch_learned_orientation_bias(&neutral, 0.05, true);
+            assert!(prec.as_str().contains(";OBP="));
+        }
+
+        // 4. Paired somatic & sub-10% VAF `HapBias`:
+        for preset in [WorkflowPreset::Hifi, WorkflowPreset::Ont] {
+            let mut low_f_paired = Config::from_preset(preset);
+            low_f_paired.bam = "t.bam|n.bam".to_string();
+            low_f_paired.freq = 0.02;
+            low_f_paired.af_threshold = 0.02;
+
+            let mut t_chim = amplicon_passing_variant();
+            t_chim.ref_allele = "T".to_string();
+            t_chim.var_allele = "TAC".to_string();
+            t_chim.var_type = "Insertion".to_string();
+            t_chim.pos_coverage = 4;
+            t_chim.hicnt = 4;
+            t_chim.total_pos_cov = 24;
+            t_chim.hicov = 24;
+            t_chim.fwd = 2;
+            t_chim.rev = 2;
+            t_chim.ref_fwd_cov = 10;
+            t_chim.ref_rev_cov = 10;
+            t_chim.frequency = 4.0 / 24.0;
+            t_chim.hi_freq = t_chim.frequency;
+            t_chim.msi = 6.0;
+            t_chim.msint = 2;
+            t_chim.dom_ps = 0.95;
+            t_chim.hps = 8_903_002;
+            t_chim.alt_hp1 = 2;
+            t_chim.alt_hp2 = 2;
+            t_chim.ref_hp1 = 10;
+            t_chim.ref_hp2 = 10;
+
+            let mut n_clean_wt = Variant::new();
+            n_clean_wt.ref_allele = "T".to_string();
+            n_clean_wt.var_allele = "T".to_string();
+            n_clean_wt.total_pos_cov = 25;
+            n_clean_wt.pos_coverage = 0;
+            n_clean_wt.ref_fwd_cov = 12;
+            n_clean_wt.ref_rev_cov = 13;
+
+            let rec_hb = format_paired_vcf_record(
+                &somatic_sv(t_chim.clone(), Some(n_clean_wt.clone()), "StrongSomatic"),
+                "chr20",
+                &low_f_paired,
+            );
+            assert!(
+                rec_hb.filter_str().split(';').any(|f| f == "HapBias"),
+                "paired somatic {preset:?} with vd2==0 and freq=0.02 must fire HapBias, got {}",
+                rec_hb.filter_str()
+            );
+
+            // Guard: Germline status or vd2 >= 1 does NOT fire paired HapBias
+            let rec_germ = format_paired_vcf_record(
+                &somatic_sv(t_chim.clone(), Some(n_clean_wt), "Germline"),
+                "chr20",
+                &low_f_paired,
+            );
+            assert!(!rec_germ.filter_str().split(';').any(|f| f == "HapBias"));
+
+            let mut n_vd1 = Variant::new();
+            n_vd1.ref_allele = "T".to_string();
+            n_vd1.var_allele = "TAC".to_string();
+            n_vd1.total_pos_cov = 25;
+            n_vd1.pos_coverage = 1;
+            n_vd1.ref_fwd_cov = 12;
+            n_vd1.ref_rev_cov = 12;
+            n_vd1.fwd = 1;
+            n_vd1.frequency = 0.04;
+            let rec_vd1 = format_paired_vcf_record(
+                &somatic_sv(t_chim, Some(n_vd1), "LikelySomatic"),
+                "chr20",
+                &low_f_paired,
+            );
+            assert!(!rec_vd1.filter_str().split(';').any(|f| f == "HapBias"));
+        }
     }
 }

@@ -558,7 +558,10 @@ fn evaluate_polymer_noise_core(
         NoiseModality::Ont => {
             if af_r >= 0.65 {
                 false
-            } else if paired_normal_vd_dp.is_none() && vd_eff >= 7 {
+            } else if (paired_normal_vd_dp.is_none()
+                || matches!(paired_normal_vd_dp, Some((vd2, dp2)) if vd2 <= 0 && dp2 >= 15))
+                && vd_eff >= 7
+            {
                 let bi_denom = (rd.max(0).saturating_add(i64::from(vd_eff))).max(1) as f64;
                 let bi_af = f64::from(vd_eff) / bi_denom;
                 bi_af < 0.23
@@ -1039,6 +1042,105 @@ mod tests {
         assert!(
             m.errp_r > 0.0 && m.errp_r < 1.0,
             "vd2 > dp2 must clamp normal denominator to >= vd2 so mu < 1.0 and ERRP < 1.0, got {m:?}"
+        );
+    }
+
+    /// Issue #197: Paired somatic `NoiseModality::Ont` clean-normal clonal escape (`vd2 <= 0 && dp2 >= 15`
+    /// with `vd_eff >= 7` and `bi_af >= 0.23`), protecting `25%-64%`-purity somatic ONT repeat indels
+    /// while preserving `PolymerNoise` filtering on shallow normals (`dp2 < 15`), contaminated normals
+    /// (`vd2 >= 1`), low tumor depth (`vd_eff < 7`), and low biallelic VAF (`bi_af < 0.23`).
+    #[test]
+    fn issue_197_paired_ont_clean_normal_clonal_escape_and_boundaries() {
+        let mut ont_cfg = Config::from_preset(WorkflowPreset::Ont);
+        ont_cfg.bam = "tumor.bam|normal.bam".to_string();
+
+        // Tumor clonal somatic repeat indel: VD=8 >= 7, RD=10, DP=36 (AF=0.2222 < 0.65, bi_af=8/18=0.4444 >= 0.23)
+        let t_clonal = mk_indel_var("T", "TA", 8, 10, 36, 10.0, 1, 16.0, 60.0);
+
+        // 1. Clean matched normal at exact `dp2 == 15` (`vd2 == 0`): escapes PolymerNoise (`!fires`)!
+        let n_clean_15 = mk_indel_var("T", "T", 0, 15, 15, 10.0, 1, 22.0, 60.0);
+        let m_escape = evaluate_paired_polymer_noise(
+            &t_clonal,
+            &n_clean_15,
+            &t_clonal,
+            "TA",
+            "StrongSomatic",
+            false,
+            false,
+            &ont_cfg,
+        );
+        assert!(
+            m_escape.errp_r >= 0.005 && !m_escape.fires,
+            "clean normal (vd2=0, dp2=15) with tumor vd>=7 & bi_af>=0.23 must escape PolymerNoise, got {m_escape:?}"
+        );
+
+        // 2. Shallow normal `dp2 == 14 < 15` (`vd2 == 0`): still fires PolymerNoise!
+        let n_shallow_14 = mk_indel_var("T", "T", 0, 14, 14, 10.0, 1, 22.0, 60.0);
+        assert!(
+            evaluate_paired_polymer_noise(
+                &t_clonal,
+                &n_shallow_14,
+                &t_clonal,
+                "TA",
+                "StrongSomatic",
+                false,
+                false,
+                &ont_cfg,
+            )
+            .fires,
+            "shallow normal dp2=14 < 15 must still fire PolymerNoise"
+        );
+
+        // 3. Shared-stutter normal `vd2 == 1` (`dp2 == 25 >= 15`): still fires PolymerNoise!
+        let n_shared_1 = mk_indel_var("T", "TA", 1, 24, 25, 10.0, 1, 22.0, 60.0);
+        assert!(
+            evaluate_paired_polymer_noise(
+                &t_clonal,
+                &n_shared_1,
+                &t_clonal,
+                "TA",
+                "LikelySomatic",
+                false,
+                false,
+                &ont_cfg,
+            )
+            .fires,
+            "contaminated normal vd2=1 must still fire PolymerNoise"
+        );
+
+        // 4. Tumor `vd_eff == 6 < 7` even with clean deep normal (`vd2=0, dp2=25`): still fires!
+        let t_vd6 = mk_indel_var("T", "TA", 6, 10, 20, 10.0, 1, 16.0, 60.0);
+        let n_clean_25 = mk_indel_var("T", "T", 0, 25, 25, 10.0, 1, 22.0, 60.0);
+        assert!(
+            evaluate_paired_polymer_noise(
+                &t_vd6,
+                &n_clean_25,
+                &t_vd6,
+                "TA",
+                "StrongSomatic",
+                false,
+                false,
+                &ont_cfg,
+            )
+            .fires,
+            "tumor vd=6 < 7 must still fire PolymerNoise"
+        );
+
+        // 5. Tumor `vd_eff == 7 >= 7` but `bi_af = 7 / (25 + 7) = 0.21875 < 0.23` with clean normal: still fires!
+        let t_low_biaf = mk_indel_var("T", "TA", 7, 25, 32, 10.0, 1, 16.0, 60.0);
+        assert!(
+            evaluate_paired_polymer_noise(
+                &t_low_biaf,
+                &n_clean_25,
+                &t_low_biaf,
+                "TA",
+                "StrongSomatic",
+                false,
+                false,
+                &ont_cfg,
+            )
+            .fires,
+            "tumor bi_af=0.21875 < 0.23 must still fire PolymerNoise"
         );
     }
 }

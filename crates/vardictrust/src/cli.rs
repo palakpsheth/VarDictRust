@@ -954,7 +954,7 @@ pub struct Cli {
     )]
     pub compat: Vec<String>,
 
-    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'): enables --compat=off by default (accepts explicit --compat=v1.1|v1.2|off; conflicts with --parity and --compat=vardictjava; stamps ##VarDictRustCompat=<TARGET> and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults; 'hifi'/'ont' emit INFO/HAP, INFO/HPS, and single-sample FILTER=HapBias).
+    /// Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', or 'ont'): enables --compat=off by default (accepts explicit --compat=v1.1|v1.2|off; conflicts with --parity and --compat=vardictjava; stamps ##VarDictRustCompat=<TARGET> and ##VarDictRustPreset=<PRESET>), 0-based BED coordinates, and modality-calibrated candidate/VCF FILTER defaults (explicit CLI flags override preset defaults; 'hifi'/'ont' emit phased FORMAT/GT + FORMAT/PS, INFO/HAP, INFO/HPS, and FILTER=HapBias).
     #[arg(
         long = "preset",
         value_name = "PRESET",
@@ -2652,6 +2652,7 @@ mod tests {
             r"\-a [AMPLICON], \-\-amplicon [AMPLICON]",
             r"\-\-DP [MODE], \-DP [MODE], \-\-default\-printer [MODE], \-default\-printer [MODE], \-\-defaultPrinter [MODE], \-defaultPrinter [MODE]",
             "VarDictRustOrientationPrior",
+            "FORMAT/PS",
             "INFO/HAP",
             "INFO/HPS",
             "FILTER=HapBias",
