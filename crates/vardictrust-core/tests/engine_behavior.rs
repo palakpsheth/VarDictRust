@@ -18605,7 +18605,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // 3. Guard checks on the exact same chimera BAM:
-        //    (a) `config.freq < 0.10` (`0.05`) -> HapBias disabled (`PASS` when MSI threshold raised)!
+        //    (a) Issue #197: `config.freq < 0.10` (`0.05`) NOW fires `HapBias` on sub-10% VAF runs!
         let mut cfg_lowfreq = base_hifi_cfg(&bam_chimera);
         cfg_lowfreq.freq = 0.05;
         cfg_lowfreq.af_threshold = 0.05;
@@ -18616,8 +18616,13 @@ mod vcf_all_alleles_and_compat_off {
             .find(|r| r.starts_with(&format!("chr20\t{local_pos}\t.\tT\tTAC\t")))
             .unwrap();
         assert!(
-            !lf_row.split('\t').nth(6).unwrap().contains("HapBias"),
-            "HapBias must not fire when config.freq < 0.10: {lf_row}"
+            lf_row
+                .split('\t')
+                .nth(6)
+                .unwrap()
+                .split(';')
+                .any(|f| f == "HapBias"),
+            "Issue #197: HapBias must fire even when config.freq < 0.10: {lf_row}"
         );
 
         //    (b) `dom_ps < 0.85` (50/50 split PS blocks `8903002` vs `9999999`) -> HapBias disabled!
@@ -18725,8 +18730,8 @@ mod vcf_all_alleles_and_compat_off {
                 "1/2 compound-het STR allele must NEVER be filtered by HapBias (true_ref_hp==0): {row}"
             );
             assert!(
-                cols[9].starts_with("0/1:"),
-                "1/2 compound-het STR allele with AF=0.50 must stay 0/1 (never 1/1): {row}"
+                cols[9].starts_with("0/1:") && cols[9].ends_with(":."),
+                "1/2 compound-het STR allele with AF=0.50 and true_ref_hp==0 must stay unphased 0/1 with PS=.: {row}"
             );
         }
 
@@ -18823,8 +18828,9 @@ mod vcf_all_alleles_and_compat_off {
             .find(|r| r.starts_with(&format!("chr20\t{local_hp_pos}\t.\tT\tTAC\t")))
             .unwrap();
         assert!(
-            h11_row.split('\t').nth(9).unwrap().starts_with("1/1:"),
-            "Diploid GT Lock must rescue diluted 1/1 (AF=0.7143, ah1=5>=4, ah2=5>=4) to GT=1/1, got: {h11_row}"
+            h11_row.split('\t').nth(9).unwrap().starts_with("1|1:")
+                && h11_row.ends_with(":8903002"),
+            "Issue #197: Diploid GT Lock must rescue diluted 1/1 (AF=0.7143, ah1=5>=4, ah2=5>=4) to phased GT=1|1 with PS=8903002, got: {h11_row}"
         );
 
         //    (b) Single-haplotype `AF >= 0.80` skew (`13` HP=2 `2I` reads + `3` HP=1 WT reads, `ah2=13, ah1=0, rh1=3` ->
@@ -18869,8 +18875,9 @@ mod vcf_all_alleles_and_compat_off {
             .find(|r| r.starts_with(&format!("chr20\t{local_hp_pos}\t.\tT\tTAC\t")))
             .unwrap();
         assert!(
-            h01_row.split('\t').nth(9).unwrap().starts_with("0/1:"),
-            "Diploid GT Lock must keep single-haplotype skew (AF=0.8125, ah2=13, ah1=0, rh1=3) at GT=0/1, got: {h01_row}"
+            h01_row.split('\t').nth(9).unwrap().starts_with("0|1:")
+                && h01_row.ends_with(":8903002"),
+            "Issue #197: Diploid GT Lock must resolve single-haplotype HP=2 skew (AF=0.8125, ah2=13, ah1=0, rh1=3) to phased GT=0|1 with PS=8903002, got: {h01_row}"
         );
     }
 
@@ -18955,8 +18962,10 @@ mod vcf_all_alleles_and_compat_off {
             "expected ;HAP=6,0;HPS=8903002 and ;DMETH=-0.37 in INFO, got: {asm_row}"
         );
         assert!(
-            cols[8].ends_with(":METH") && cols[9].ends_with(":0.7483,0.3783"),
-            "expected FORMAT/METH=0.7483,0.3783 on chr20:10020969 C>A, got: {asm_row}"
+            cols[8].ends_with(":METH:PS")
+                && cols[9].starts_with("1|0:")
+                && cols[9].ends_with(":0.7483,0.3783:8903002"),
+            "expected phased 1|0, FORMAT/METH=0.7483,0.3783, and PS=8903002 on chr20:10020969 C>A, got: {asm_row}"
         );
 
         // Issue #188 T1 (A2/A3): homozygous real HiFi SNV `chr20:10020980 G>A` (local 13333, all
@@ -19073,8 +19082,9 @@ mod vcf_all_alleles_and_compat_off {
                 .expect("live chr20:10020969 C>A ASM");
             assert!(
                 live_asm.contains(";HAP=28,0;HPS=8903002;DMETH=-0.4197")
-                    && live_asm.ends_with(":0.7348,0.3151"),
-                "expected exact full-depth ;HAP=28,0;HPS=8903002;DMETH=-0.4197 and METH=0.7348,0.3151 on live HG002.hifi, got: {live_asm}"
+                    && live_asm.contains("\t1|0:")
+                    && live_asm.ends_with(":0.7348,0.3151:8903002"),
+                "expected exact full-depth ;HAP=28,0;HPS=8903002;DMETH=-0.4197, GT=1|0, METH=0.7348,0.3151, and PS=8903002 on live HG002.hifi, got: {live_asm}"
             );
         }
     }
@@ -19141,9 +19151,9 @@ mod vcf_all_alleles_and_compat_off {
             .find(|r| r.starts_with(&format!("chr20\t{local_snv}\t.\tG\tT\t")))
             .unwrap_or_else(|| panic!("expected chr20:10217197 G>T row in:\n{paired_vcf}"));
         let pcols: Vec<&str> = paired_row.split('\t').collect();
-        assert!(pcols[8].ends_with(":METH"));
-        let t_meth = pcols[9].rsplit(':').next().unwrap();
-        let n_meth = pcols[10].rsplit(':').next().unwrap();
+        assert!(pcols[8].ends_with(":METH:PS"));
+        let t_meth = vcf_format_field(pcols[8], pcols[9], "METH");
+        let n_meth = vcf_format_field(pcols[8], pcols[10], "METH");
         let (t_ref_m, t_alt_m) = t_meth.split_once(',').unwrap();
         let (n_ref_m, n_alt_m) = n_meth.split_once(',').unwrap();
         assert!(
@@ -19236,7 +19246,8 @@ mod vcf_all_alleles_and_compat_off {
             .unwrap();
         let nm_cols: Vec<&str> = no_ml_row.split('\t').collect();
         assert!(
-            !nm_cols[7].contains("DMETH=") && nm_cols[9].ends_with(":.,."),
+            !nm_cols[7].contains("DMETH=")
+                && vcf_format_field(nm_cols[8], nm_cols[9], "METH") == ".,.",
             "missing ML:B:C must omit INFO/DMETH and emit FORMAT/METH=.,., got: {no_ml_row}"
         );
     }
@@ -23278,6 +23289,246 @@ mod vcf_all_alleles_and_compat_off {
                         "{tag} ({lbl}) 100 kbp tiled VCF must equal 10 Mbp untiled VCF byte-for-byte"
                     );
                 }
+            }
+        }
+    }
+
+    /// Issue #197 end-to-end verification on real GIAB `HG002` `HiFi` alignments (`v120_real_loci`):
+    /// 1. Paired somatic (`-b "tumor|normal"`, `-f 0.02`) emits `##FORMAT=<ID=PS,...>` and `##FILTER=<ID=HapBias,...>`,
+    ///    fires `FILTER=HapBias` on tumor homopolymer stutter chimeras against a clean wild-type matched normal (`vd2 == 0`),
+    ///    and resolves phased `FORMAT/GT` (`0|1` / `1|0`) + `FORMAT/PS=8903002` on real haplotagged variants while keeping
+    ///    matched wild-type normal `0/0` + `PS=.`, with `BAM == CRAM` and `bcftools norm` zero-warning compliance.
+    /// 2. `--preset hifi --orientation-bias=learn --methylation` end-to-end stream extracts `F1R2`/`F2R1` accurately
+    ///    before `:METH:PS` and stamps `##VarDictRustOrientationPrior=...` without corrupting `METH` or `PS`.
+    #[test]
+    fn issue_197_paired_long_read_phased_gt_ps_hapbias_and_learned_ob_e2e() {
+        use std::process::Command;
+        use vardictrust_core::config::{OrientationBiasConfig, VcfThreshold, WorkflowPreset};
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let hp_ref = loci.refs.get("hg002_hifi_hp_10990681").unwrap();
+        let hp_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_hp_10990681")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let local_pos = 10_990_681usize - (hp_ref.start1 - 1);
+
+        // Build clean wild-type matched normal BAM (`vd2 == 0`, 15 WT reads across HP=1 and HP=2)
+        let wt_only_sams: Vec<&str> = hp_sams
+            .iter()
+            .copied()
+            .filter(|s| !s.contains("75=2I") && !s.contains("76=2I") && !s.contains("606=2I"))
+            .collect();
+        let (fa_p, bam_wt) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "i197_wt_norm",
+            hp_ref,
+            &wt_only_sams,
+        );
+
+        // 1. Real GIAB HP=2 tumor indel (`5` HP=2 `2I` reads + `12` HP=1 WT + `3` HP=2 WT, `ah1=0` when HP=1 2I stripped -> `0|1:...:8903002`)
+        let clean_hp2_sams: Vec<&str> = hp_sams
+            .iter()
+            .copied()
+            .filter(|s| {
+                let is_ins = s.contains("75=2I") || s.contains("76=2I") || s.contains("606=2I");
+                !is_ins || s.contains("\tHP:i:2")
+            })
+            .collect();
+        let (_fa_t, bam_hp2_t) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "i197_hp2_tum",
+            hp_ref,
+            &clean_hp2_sams,
+        );
+        let cram_hp2_t =
+            common::write_cram_from_bam_and_fasta(dir.path(), "i197_hp2_tum", &fa_p, &bam_hp2_t);
+        let cram_wt =
+            common::write_cram_from_bam_and_fasta(dir.path(), "i197_wt_norm", &fa_p, &bam_wt);
+
+        let mk_paired_cfg = |spec: String| Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: spec,
+            sample: "TUMOR|NORMAL".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:{}-{}", local_pos - 50, local_pos + 50)),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            fisher: true,
+            min_reads: 2,
+            freq: 0.02,
+            af_threshold: 0.02,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            vcf_msi: Some(VcfThreshold::new(25.0)),
+            ..Config::default()
+        };
+
+        let vcf_paired_bam = run_core_vcf(&mk_paired_cfg(format!(
+            "{}|{}",
+            bam_hp2_t.display(),
+            bam_wt.display()
+        )))
+        .expect("paired HiFi BAM");
+        let vcf_paired_cram = run_core_vcf(&mk_paired_cfg(format!(
+            "{}|{}",
+            cram_hp2_t.display(),
+            cram_wt.display()
+        )))
+        .expect("paired HiFi CRAM");
+        assert!(vcf_paired_bam.contains(
+            "##FORMAT=<ID=PS,Number=1,Type=Integer,Description=\"Phase set identifier\">"
+        ));
+        assert!(vcf_paired_bam.contains("##FILTER=<ID=HapBias,"));
+        assert_eq!(
+            extract_variants(&vcf_paired_bam),
+            extract_variants(&vcf_paired_cram),
+            "Paired HiFi BAM == CRAM parity required"
+        );
+        let som_tp_row = extract_variants(&vcf_paired_bam)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_pos}\t.\tT\tTAC\t")))
+            .expect("paired T>TAC row");
+        let som_cols: Vec<&str> = som_tp_row.split('\t').collect();
+        assert_eq!(
+            som_cols[6], "PASS",
+            "phased HP=2 somatic indel must PASS: {som_tp_row}"
+        );
+        assert!(som_cols[7].contains(";HAP=0,5;HPS=8903002"), "{som_tp_row}");
+        assert!(som_cols[8].ends_with(":PS"), "{som_tp_row}");
+        assert!(
+            som_cols[9].starts_with("0|1:") && som_cols[9].ends_with(":8903002"),
+            "tumor must emit phased 0|1 and PS=8903002: {som_tp_row}"
+        );
+        assert!(
+            som_cols[10].starts_with("0/0:") && som_cols[10].ends_with(":."),
+            "clean WT normal must emit 0/0 and PS=.: {som_tp_row}"
+        );
+
+        // 2. Paired somatic stutter chimera (`ah1=2, ah2=2, rh1=12, rh2=6`) vs clean WT normal (`vd2 == 0`) at `-f 0.02`:
+        //    MUST fire `FILTER=HapBias` on both `--preset hifi` and `--preset ont`!
+        let mut chimera_sams: Vec<String> = Vec::new();
+        let mut kept_h1 = 0usize;
+        let mut kept_h2 = 0usize;
+        let mut wt_h2: Vec<&str> = Vec::new();
+        for &s in &hp_sams {
+            let is_ins = s.contains("75=2I") || s.contains("76=2I") || s.contains("606=2I");
+            let is_h2 = s.contains("\tHP:i:2");
+            if is_ins {
+                if is_h2 && kept_h2 < 2 {
+                    kept_h2 += 1;
+                    chimera_sams.push(s.to_string());
+                } else if !is_h2 && kept_h1 < 2 {
+                    kept_h1 += 1;
+                    chimera_sams.push(s.to_string());
+                }
+            } else {
+                if is_h2 {
+                    wt_h2.push(s);
+                }
+                chimera_sams.push(s.to_string());
+            }
+        }
+        for (i, &wt) in wt_h2.iter().enumerate() {
+            let mut c: Vec<String> = wt.split('\t').map(String::from).collect();
+            c[0] = format!("{}_pdup{i}", c[0]);
+            chimera_sams.push(c.join("\t"));
+        }
+        let chimera_refs: Vec<&str> = chimera_sams.iter().map(String::as_str).collect();
+        let (_fa_ch, bam_chim) = common::write_v120_shifted_fasta_and_bam(
+            dir.path(),
+            "i197_chim_tum",
+            hp_ref,
+            &chimera_refs,
+        );
+        for preset in [WorkflowPreset::Hifi, WorkflowPreset::Ont] {
+            let mut p_ch_cfg =
+                mk_paired_cfg(format!("{}|{}", bam_chim.display(), bam_wt.display()));
+            p_ch_cfg.preset = Some(preset);
+            let vcf_pch = run_core_vcf(&p_ch_cfg).expect("paired chimera VCF");
+            let pch_row = extract_variants(&vcf_pch)
+                .into_iter()
+                .find(|r| r.starts_with(&format!("chr20\t{local_pos}\t.\tT\tTAC\t")))
+                .expect("paired chimera T>TAC");
+            assert!(
+                pch_row.split('\t').nth(6).unwrap().split(';').any(|f| f == "HapBias"),
+                "paired somatic {preset:?} chimera with vd2==0 at freq=0.02 must fire HapBias: {pch_row}"
+            );
+        }
+
+        // 3. `--preset hifi --orientation-bias=learn --methylation` end-to-end on real `hg002_hifi_asm_10020969`
+        let asm_ref = loci.refs.get("hg002_hifi_asm_10020969").unwrap();
+        let asm_sams: Vec<&str> = loci
+            .sam_groups
+            .get("hg002_hifi_asm_10020969")
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (fa_asm, bam_asm) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "i197_asm", asm_ref, &asm_sams);
+        let local_asm_pos = 10_020_969usize - (asm_ref.start1 - 1);
+        let vcf_asm_ob = run_core_vcf(&Config {
+            reference: fa_asm.to_string_lossy().into_owned(),
+            bam: bam_asm.to_string_lossy().into_owned(),
+            sample: "HG002".to_string(),
+            sample_explicit: true,
+            region: Some(format!("chr20:1-{}", asm_ref.seq.len())),
+            preset: Some(WorkflowPreset::Hifi),
+            compat: COMPAT_OFF,
+            orientation_bias: Some(OrientationBiasConfig::learned()),
+            methylation: true,
+            min_reads: 3,
+            freq: 0.10,
+            af_threshold: 0.10,
+            max_mismatches: 200,
+            indel_size: 2_000,
+            vcf_pstd_filter: false,
+            vcf_max_nm: None,
+            ..Config::default()
+        })
+        .expect("HiFi learned-OB + methylation + PS VCF");
+        assert!(vcf_asm_ob.contains("##VarDictRustOrientationPrior=model=NetAsym12;iters=8;n="));
+        let asm_ob_row = extract_variants(&vcf_asm_ob)
+            .into_iter()
+            .find(|r| r.starts_with(&format!("chr20\t{local_asm_pos}\t.\tC\tA\t")))
+            .expect("ASM C>A row");
+        let acols: Vec<&str> = asm_ob_row.split('\t').collect();
+        assert!(acols[8].ends_with(":F1R2:F2R1:METH:PS"), "{asm_ob_row}");
+        assert!(
+            acols[9].starts_with("1|0:") && acols[9].ends_with(":0.7483,0.3783:8903002"),
+            "{asm_ob_row}"
+        );
+
+        if let Some(bcftools) = find_bcftools_bin() {
+            for (tag, body, fa) in [
+                ("paired", &vcf_paired_bam, &fa_p),
+                ("asm_ob_meth_ps", &vcf_asm_ob, &fa_asm),
+            ] {
+                let p = dir.path().join(format!("{tag}.vcf"));
+                fs::write(&p, body).unwrap();
+                let norm = Command::new(&bcftools)
+                    .args([
+                        "norm",
+                        "-f",
+                        fa.to_str().unwrap(),
+                        "-c",
+                        "s",
+                        p.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&norm.stderr);
+                assert!(
+                    norm.status.success() && !stderr.to_ascii_lowercase().contains("warn"),
+                    "bcftools norm failed or warned on {tag}:\n{stderr}"
+                );
             }
         }
     }

@@ -654,7 +654,7 @@ pub(crate) fn write_manpage<W: Write>(out: &mut W) -> io::Result<()> {
         out,
         "{}",
         escape_roff(
-            "Additional emitted VCF metadata and tags: --orientation-bias=learn (default in --preset wes|ctdna) emits ##VarDictRustOrientationPrior=model=NetAsym12;...; long-read --preset hifi|ont emits INFO/HAP, INFO/HPS, and single-sample FILTER=HapBias."
+            "Additional emitted VCF metadata and tags: --orientation-bias=learn (default in --preset wes|ctdna) emits ##VarDictRustOrientationPrior=model=NetAsym12;...; long-read --preset hifi|ont emits phased FORMAT/GT with FORMAT/PS, INFO/HAP, INFO/HPS, and FILTER=HapBias."
         )
     )?;
     writeln!(out, ".PP")?;
