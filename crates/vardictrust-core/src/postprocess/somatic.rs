@@ -2457,10 +2457,10 @@ fn print_variations_from_second_sample(
                             ref_ctx,
                         )
                     {
-                        if let Some(st) = v1_complex_spans
-                            .iter()
-                            .find_map(|(s, st)| (*s == sp).then_some(st))
-                        {
+                        if let Some(st) = crate::variations::lookup_complex_span_ref_in_slice(
+                            &v1_complex_spans,
+                            sp,
+                        ) {
                             crate::complex_ref::apply_span_stats_to_placeholder(
                                 &mut var_for_print,
                                 st,

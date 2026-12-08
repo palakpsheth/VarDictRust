@@ -2380,33 +2380,45 @@ fn read_passes_conflict_span(
         ComplexConflictSpan::SingleBase { s } => (s, s),
     };
     // Peel back terminal `CigarModifier` soft-clip mismatch bridges (`<= 3` matching bases
-    // separating a captured mismatch from an unwalked soft-clip, e.g. repeat-end mismatches + 2
-    // accidental flank matches before remaining `S`), while preserving adapter-bearing WT reads
-    // whose soft-clip walked clean `REF` bases past `[sclip_lo ..= sclip_hi]`.
-    let in_sclip_bounds = |p: i32| p >= sclip_lo && p <= sclip_hi;
+    // separating a captured mismatch from an unwalked soft-clip) only while the soft-clip edge
+    // sits outside `[sclip_lo ..= sclip_hi]`, then test interval overlap against
+    // `[sclip_lo ..= sclip_hi]` so 1–2 bp spans never overshoot while adapter-bearing WT reads
+    // walking clean `REF` bases past `[sclip_lo ..= sclip_hi]` remain preserved.
     if walked.lead_unwalked_s > 0 {
         let mut eff_sclip_start = walked.eff_align_start;
-        while let Some(&mm_p) = mismatches
-            .get(mismatches.partition_point(|&p| p < eff_sclip_start))
-            .filter(|&&p| p <= eff_sclip_start.saturating_add(3))
-        {
-            eff_sclip_start = mm_p.saturating_add(1);
+        while eff_sclip_start < sclip_lo {
+            let Some(&mm_p) = mismatches
+                .get(mismatches.partition_point(|&p| p < eff_sclip_start))
+                .filter(|&&p| p <= eff_sclip_start.saturating_add(3))
+            else {
+                break;
+            };
+            let Some(next_s) = mm_p.checked_add(1) else {
+                break;
+            };
+            eff_sclip_start = next_s;
         }
-        if in_sclip_bounds(eff_sclip_start) {
+        if walked.eff_align_start <= sclip_hi && eff_sclip_start >= sclip_lo {
             return None;
         }
     }
     if walked.trail_unwalked_s > 0 {
         let mut eff_sclip_end = walked.eff_align_end;
-        while let Some(&mm_p) = mismatches
-            .partition_point(|&p| p <= eff_sclip_end)
-            .checked_sub(1)
-            .and_then(|i| mismatches.get(i))
-            .filter(|&&p| p >= eff_sclip_end.saturating_sub(3))
-        {
-            eff_sclip_end = mm_p.saturating_sub(1);
+        while eff_sclip_end > sclip_hi {
+            let Some(&mm_p) = mismatches
+                .partition_point(|&p| p <= eff_sclip_end)
+                .checked_sub(1)
+                .and_then(|i| mismatches.get(i))
+                .filter(|&&p| p >= eff_sclip_end.saturating_sub(3))
+            else {
+                break;
+            };
+            let Some(next_e) = mm_p.checked_sub(1) else {
+                break;
+            };
+            eff_sclip_end = next_e;
         }
-        if in_sclip_bounds(eff_sclip_end) {
+        if walked.eff_align_end >= sclip_lo && eff_sclip_end <= sclip_hi {
             return None;
         }
     }

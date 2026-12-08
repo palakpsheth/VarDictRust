@@ -1232,6 +1232,23 @@ pub(crate) struct ComplexSpanRefStats {
 
 pub(crate) type ComplexSpanRefEntry = (ComplexConflictSpan, ComplexSpanRefStats);
 
+/// Look up pre-evaluated `Switch 52` counterpart span `REF` stats in `entries`,
+/// preferring exact repeat-bound equality and falling back to canonical allele geometry.
+#[inline]
+pub(crate) fn lookup_complex_span_ref_in_slice(
+    entries: &[ComplexSpanRefEntry],
+    span: ComplexConflictSpan,
+) -> Option<&ComplexSpanRefStats> {
+    entries
+        .iter()
+        .find_map(|(s, st)| (*s == span).then_some(st))
+        .or_else(|| {
+            entries
+                .iter()
+                .find_map(|(s, st)| s.same_canonical_geometry(span).then_some(st))
+        })
+}
+
 /// Pre-`Switch 25` metadata saved by `ToVarsBuilder` on `Switch 52` Complex/MNV candidates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ComplexRefRefreshMeta {
@@ -2341,14 +2358,7 @@ impl Vars {
         &self,
         span: ComplexConflictSpan,
     ) -> Option<&ComplexSpanRefStats> {
-        self.complex_span_ref
-            .iter()
-            .find_map(|(s, st)| (*s == span).then_some(st))
-            .or_else(|| {
-                self.complex_span_ref
-                    .iter()
-                    .find_map(|(s, st)| s.same_canonical_geometry(span).then_some(st))
-            })
+        lookup_complex_span_ref_in_slice(&self.complex_span_ref, span)
     }
 
     /// Resolve a non-reference variant by description string, checking

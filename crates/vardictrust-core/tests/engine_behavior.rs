@@ -20657,6 +20657,106 @@ mod vcf_all_alleles_and_compat_off {
                 "FivePrimeIns must exclude start_pos==s 3'-aligned 3I reads from AD[0]: {fpi_row}"
             );
 
+            // 1c. 1-bp `[sclip_lo..=sclip_hi] = [30..=30]` `FivePrimeIns` (`-1^<b30+ins_b>` at
+            //     non-repeat `local 30`) with `5'S`-clipped reads starting right at `local 30`
+            //     carrying a mismatch at `local 32` (`<= 30 + 3`): soft-clip peel-back must never
+            //     overshoot `[30..=30]` and leak `5'S@30` reads into `AD[0]`:
+            let fpi1_bam = dir.path().join("grch37_fpi_1bp_sclip.bam");
+            {
+                let b29 = rep30[28];
+                let b30 = rep30[29];
+                let b31 = rep30[30];
+                let ins_b = [b'A', b'C', b'G', b'T']
+                    .into_iter()
+                    .find(|&c| c != b29 && c != b30 && c != b31)
+                    .unwrap();
+                let mm32 = match rep30[31] {
+                    b'A' => b'G',
+                    b'G' => b'A',
+                    b'C' => b'T',
+                    _ => b'C',
+                };
+                let sclip_prefix = [ins_b; 10];
+                let mut recs = Vec::new();
+                for i in 0..16usize {
+                    let s = 12 + (i % 4);
+                    let flags = if i % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    let left = 30 - s;
+                    let right = 45usize;
+                    let mut seq = rep30[s - 1..29].to_vec();
+                    seq.push(b30);
+                    seq.push(ins_b); // `1D2I` -> `-1^<b30+ins_b>` -> `b30 > b30+ins_b` (`ambig_lo=30, ambig_hi=30`)
+                    seq.extend_from_slice(&rep30[30..30 + right]);
+                    let qlen = seq.len();
+                    recs.push(mk_contig_rec(
+                        &format!("fpi1_cx_{i}"),
+                        0,
+                        flags,
+                        s,
+                        &[
+                            (left, Kind::Match),
+                            (1, Kind::Deletion),
+                            (2, Kind::Insertion),
+                            (right, Kind::Match),
+                        ],
+                        seq,
+                        vec![38; qlen],
+                        None,
+                    ));
+                }
+                for i in 0..6usize {
+                    // `10S45M` starting right at `local 30` (`eff_align_start == 30 == sclip_lo == sclip_hi`),
+                    // matching `30..=31` and mismatching at `32` (`<= 30 + 3`):
+                    let mut seq = sclip_prefix.to_vec();
+                    seq.extend_from_slice(&rep30[29..29 + 45]);
+                    seq[10 + 2] = mm32; // mismatch at `local 32`
+                    let qlen = seq.len();
+                    recs.push(mk_contig_rec(
+                        &format!("fpi1_5s_{i}"),
+                        0,
+                        if i % 2 == 1 {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        30,
+                        &[(10, Kind::SoftClip), (45, Kind::Match)],
+                        seq,
+                        vec![38; qlen],
+                        None,
+                    ));
+                }
+                write_multi_contig_bam(&fpi1_bam, &[("20", rep30.len())], recs).expect("fpi1_bam");
+            }
+            let vcf_fpi1 = run_core_vcf(&Config {
+                reference: rep30_fa.to_string_lossy().into_owned(),
+                bam: fpi1_bam.to_string_lossy().into_owned(),
+                sample: "FPI1".to_string(),
+                sample_explicit: true,
+                region: Some("20:10-130".to_string()),
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                threads: 1,
+                ..Config::default()
+            })
+            .expect("1-bp FivePrimeIns 5'S@s VCF");
+            let fpi1_row = extract_variants(&vcf_fpi1)
+                .into_iter()
+                .find(|r| r.starts_with("20\t30\t.\t"))
+                .unwrap_or_else(|| panic!("expected 20:30 FivePrimeIns row in:\n{vcf_fpi1}"));
+            let fpi1_c: Vec<&str> = fpi1_row.split('\t').collect();
+            assert_eq!(
+                (
+                    vcf_format_field(fpi1_c[8], fpi1_c[9], "AD"),
+                    vcf_format_field(fpi1_c[8], fpi1_c[9], "RD"),
+                ),
+                ("0,16", "0,0"),
+                "1-bp FivePrimeIns [30..=30] must reject 5'S@30 reads carrying a mismatch at 32 without peel-back overshoot: {fpi1_row}"
+            );
+
             // 2. Somatic `combineAnalysis` when `Sw35` shifts `canon_start < combine_region.start`
             //    on real `GRCh37` `20:20156080..=20156235` (`(TTTTG)*11` at local `55..=109`):
             let mut rep55 = vardictrust_core::reference::fetch_subsequence(
