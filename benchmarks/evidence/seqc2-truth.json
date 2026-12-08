@@ -13,7 +13,7 @@
   ],
   "compare_head": [],
   "cpp_time": null,
-  "date": "2026-12-07T07:15:53-08:00",
+  "date": "2026-12-08T07:21:06-08:00",
   "extra": {
     "cpp_f1": 0.1555,
     "cpp_f1_normalized": 0.1555,
@@ -37,8 +37,8 @@
       "tp_call": 1056
     }
   },
-  "fingerprint": "1dd97112ef2f5bf1",
-  "head": "2ffd97891505db6ffb478ab16532a01d2414b9fb",
+  "fingerprint": "32403456ce1d03f4",
+  "head": "4b05161cc2bf75fb2d50a8f41ff9a65a35a9ed41",
   "inputs": [
     {
       "path": "scratch/g4/seqc2/truth/truth.vcf.gz",
