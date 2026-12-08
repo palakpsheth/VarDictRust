@@ -1437,7 +1437,7 @@ fn has_non_fisher_valid_filter_with_nm(
         return true;
     }
     let alt_is_dot = single_alt_is_dot(variant, config);
-    if hap_bias_fires(variant, config, alt_is_dot) {
+    if hap_bias_fires(variant, variant.msi, config, alt_is_dot) {
         return true;
     }
     if config.noise_model.is_some_and(|nm| !nm.annotate_only) {
@@ -1451,13 +1451,14 @@ fn has_non_fisher_valid_filter_with_nm(
 }
 
 #[inline]
-fn hap_bias_fires(variant: &Variant, config: &Config, alt_is_dot: bool) -> bool {
+fn hap_bias_fires(variant: &Variant, msi_raw: f64, config: &Config, alt_is_dot: bool) -> bool {
     let (min_rh, max_af, max_hp_af) = match config.preset {
         Some(crate::config::WorkflowPreset::Hifi) => (3i32, 0.35f64, 0.40f64),
         Some(crate::config::WorkflowPreset::Ont) => (5i32, 0.30f64, 0.30f64),
         _ => return false,
     };
     if alt_is_dot
+        || variant.var_allele == "."
         || symbolic_sv_type_token(&variant.var_allele).is_some()
         || variant.var_type == "SNV"
         || variant.var_type.is_empty()
@@ -1470,7 +1471,7 @@ fn hap_bias_fires(variant: &Variant, config: &Config, alt_is_dot: bool) -> bool 
     let rh1 = variant.ref_hp1.max(0);
     let rh2 = variant.ref_hp2.max(0);
     let af = crate::types::round_half_even_compat(variant.frequency, 4, exact_tie);
-    let msi = crate::types::round_half_even_compat(variant.msi, 3, exact_tie);
+    let msi = crate::types::round_half_even_compat(msi_raw, 3, exact_tie);
     variant.dom_ps >= 0.85
         && ah1 >= 2
         && ah2 >= 2
@@ -1493,10 +1494,10 @@ fn resolve_long_read_gt_and_ps(
     if config.is_long_read_preset()
         && config.vcf_gt_freq.is_none()
         && !alt_is_dot
+        && alt != "."
         && base_gt != "0/0"
         && symbolic_sv_type_token(alt).is_none()
         && variant.dom_ps >= 0.85
-        && variant.hps > 0
     {
         let ah1 = variant.alt_hp1.max(0);
         let ah2 = variant.alt_hp2.max(0);
@@ -1512,17 +1513,18 @@ fn resolve_long_read_gt_and_ps(
                 4,
                 config.compat.exact_binary_half_even,
             );
+            let ps = (variant.hps > 0).then_some(variant.hps);
             if ah1 >= 3
                 && ah2 >= 3
                 && ah1 >= rh1.saturating_mul(2)
                 && ah2 >= rh2.saturating_mul(2)
                 && af >= 0.55
             {
-                return ("1|1", Some(variant.hps));
+                return (if ps.is_some() { "1|1" } else { "1/1" }, ps);
             } else if ah1 >= 3 && ah2 <= 1 && rh2 >= 3 {
-                return ("1|0", Some(variant.hps));
+                return (if ps.is_some() { "1|0" } else { "0/1" }, ps);
             } else if ah2 >= 3 && ah1 <= 1 && rh1 >= 3 {
-                return ("0|1", Some(variant.hps));
+                return (if ps.is_some() { "0|1" } else { "0/1" }, ps);
             }
         }
     }
@@ -1937,7 +1939,7 @@ fn collect_valid_filters_into<'a>(
         filters.push(FilterTag::Text("OrientationBias"));
     }
     let alt_is_dot = single_alt_is_dot(variant, config);
-    if hap_bias_fires(variant, config, alt_is_dot) {
+    if hap_bias_fires(variant, variant.msi, config, alt_is_dot) {
         filters.push(FilterTag::Text("HapBias"));
     }
     let nm_fires = match precomputed_nm {
@@ -4476,7 +4478,7 @@ pub fn format_paired_vcf_record(
     if !alt_is_dot
         && status.contains("Somatic")
         && vd2 <= 0
-        && hap_bias_fires(v1, config, alt_is_dot)
+        && hap_bias_fires(v1, end_var.msi, config, alt_is_dot)
     {
         filters.push(FilterTag::Text("HapBias"));
     }
@@ -11431,7 +11433,10 @@ mod tests {
             "{rec_11}"
         );
 
-        // Unphased fallback guards -> unphased GT + PS=. while preserving INFO/HAP & HPS:
+        // Unphased fallback guards -> unphased GT + PS=. while preserving INFO/HAP & HPS,
+        // including trio-binned `HP:i`-only BAMs (`hps == 0, dom_ps == 1.0`) where the
+        // Diploid GT Lock must still rescue diluted `1/1` (`AF = 0.7143`) and lock
+        // single-haplotype skewed `0/1` (`AF = 0.8125`) without emitting `|` or numeric `PS`:
         for (lbl, v_unphased, exp_gt) in [
             (
                 "dom_ps<0.85",
@@ -11439,6 +11444,21 @@ mod tests {
                 "0/1",
             ),
             ("hps==0", mk_phased_snv(5, 0, 0, 5, 0.50, 0.95, 0), "0/1"),
+            (
+                "trio_hps0_diluted_hom_0.7143",
+                mk_phased_snv(5, 5, 2, 2, 10.0 / 14.0, 1.0, 0),
+                "1/1",
+            ),
+            (
+                "trio_hps0_skewed_hp2_0.8125",
+                mk_phased_snv(0, 13, 3, 0, 13.0 / 16.0, 1.0, 0),
+                "0/1",
+            ),
+            (
+                "trio_hps0_skewed_hp1_0.8125",
+                mk_phased_snv(13, 0, 0, 3, 13.0 / 16.0, 1.0, 0),
+                "0/1",
+            ),
             (
                 "phased_dp==7",
                 mk_phased_snv(4, 0, 0, 3, 0.5714, 0.95, 8_903_002),
@@ -11462,6 +11482,44 @@ mod tests {
                 "{lbl}: expected {exp_gt} + PS=., got {rec_u}"
             );
         }
+
+        // Literal `ALT == "."` when `dot_alt_compat == false` must also stay unphased (`PS=.`)
+        // and must never fire `HapBias`:
+        let mut raw_lr_cfg = hifi_cfg.clone();
+        raw_lr_cfg.compat.strict_vcf_ad_number_r = false;
+        raw_lr_cfg.compat.omit_nonsv_vcf_end = false;
+        raw_lr_cfg.compat.canonical_vcf_gt = false;
+        let mut v_lit_dot = v_10.clone();
+        v_lit_dot.var_allele = ".".to_string();
+        v_lit_dot.var_type = "Insertion".to_string();
+        v_lit_dot.alt_hp1 = 4;
+        v_lit_dot.alt_hp2 = 0;
+        v_lit_dot.ref_hp1 = 0;
+        v_lit_dot.ref_hp2 = 4;
+        let rec_lit_dot =
+            format_vcf_record(&v_lit_dot, &region, &raw_lr_cfg, &[], 1.0, "1.0", None);
+        let lit_scol = rec_lit_dot.split('\t').nth(9).unwrap();
+        assert!(
+            !lit_scol.split(':').next().unwrap().contains('|') && lit_scol.ends_with(":."),
+            "literal ALT='.' with dot_alt_compat=false must stay unphased + PS=., got {rec_lit_dot}"
+        );
+        v_lit_dot.alt_hp1 = 2;
+        v_lit_dot.alt_hp2 = 2;
+        v_lit_dot.ref_hp1 = 10;
+        v_lit_dot.ref_hp2 = 10;
+        v_lit_dot.frequency = 4.0 / 24.0;
+        v_lit_dot.msi = 6.0;
+        let mut lit_scratch = String::new();
+        let SingleVcfEvent::Record(lit_srec) =
+            build_single_vcf_event(&mut lit_scratch, &v_lit_dot, &region, &raw_lr_cfg, None)
+        else {
+            panic!("expected SingleVcfEvent::Record");
+        };
+        assert!(
+            !lit_srec.filter_str().split(';').any(|f| f == "HapBias"),
+            "literal ALT='.' must never fire HapBias: {}",
+            lit_srec.as_str()
+        );
 
         // Custom `--vcf-gt-freq`, symbolic SV `<DEL>`, and `-p` dot-ALT (`ALT="."`) stay unphased with `PS=.`
         let mut custom_gt_cfg = hifi_cfg.clone();
@@ -11617,6 +11675,78 @@ mod tests {
                 rec_hb.filter_str().split(';').any(|f| f == "HapBias"),
                 "paired somatic {preset:?} with vd2==0 and freq=0.02 must fire HapBias, got {}",
                 rec_hb.filter_str()
+            );
+
+            // `--pass-only` (`vcf_pass_only = true`) fast-path (single-sample) and
+            // `PairedRecordStreamer` (paired) must both drop sub-10% `HapBias` chimeras:
+            let mut low_f_single_po = Config::from_preset(preset);
+            low_f_single_po.freq = 0.02;
+            low_f_single_po.af_threshold = 0.02;
+            low_f_single_po.vcf_pass_only = true;
+            let mut po_scratch = String::new();
+            assert!(
+                matches!(
+                    build_single_vcf_event(
+                        &mut po_scratch,
+                        &t_chim,
+                        &region,
+                        &low_f_single_po,
+                        None
+                    ),
+                    SingleVcfEvent::Skip
+                ),
+                "single-sample --pass-only at freq=0.02 must skip HapBias chimera ({preset:?})"
+            );
+
+            let mut low_f_paired_po = low_f_paired.clone();
+            low_f_paired_po.vcf_pass_only = true;
+            let mut pstreamer = PairedRecordStreamer::from_config(&low_f_paired_po);
+            let mut po_paired_lines = Vec::new();
+            pstreamer
+                .push(rec_hb, |l| -> Result<(), std::convert::Infallible> {
+                    po_paired_lines.push(l.to_string());
+                    Ok(())
+                })
+                .unwrap();
+            pstreamer
+                .finish(|l| -> Result<(), std::convert::Infallible> {
+                    po_paired_lines.push(l.to_string());
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                po_paired_lines.is_empty(),
+                "paired --pass-only at freq=0.02 must drop HapBias chimera ({preset:?}), got {po_paired_lines:?}"
+            );
+
+            // Split-reconciled `end_is_variant2 == true` (`LikelySomatic`, `vd2 == 0`):
+            // paired `HapBias` must read `end_var.msi` so it never contradicts emitted `INFO/MSI`:
+            let mut t_low_msi = t_chim.clone();
+            t_low_msi.msi = 4.0;
+            let mut n_end_hi_msi = n_clean_wt.clone();
+            n_end_hi_msi.msi = 6.0;
+            n_end_hi_msi.msint = 2;
+            let mut sv_end_hi = somatic_sv(t_low_msi, Some(n_end_hi_msi), "LikelySomatic");
+            sv_end_hi.end_is_variant2 = true;
+            let rec_end_hi = format_paired_vcf_record(&sv_end_hi, "chr20", &low_f_paired);
+            assert!(
+                rec_end_hi.as_str().contains(";MSI=6.000;")
+                    && rec_end_hi.filter_str().split(';').any(|f| f == "HapBias"),
+                "paired end_is_variant2 with end_var.msi=6 >= 5 must fire HapBias: {}",
+                rec_end_hi.as_str()
+            );
+
+            let mut n_end_lo_msi = n_clean_wt.clone();
+            n_end_lo_msi.msi = 4.0;
+            n_end_lo_msi.msint = 2;
+            let mut sv_end_lo = somatic_sv(t_chim.clone(), Some(n_end_lo_msi), "LikelySomatic");
+            sv_end_lo.end_is_variant2 = true;
+            let rec_end_lo = format_paired_vcf_record(&sv_end_lo, "chr20", &low_f_paired);
+            assert!(
+                rec_end_lo.as_str().contains(";MSI=4.000;")
+                    && !rec_end_lo.filter_str().split(';').any(|f| f == "HapBias"),
+                "paired end_is_variant2 with end_var.msi=4 < 5 must NOT fire HapBias: {}",
+                rec_end_lo.as_str()
             );
 
             // Guard: Germline status or vd2 >= 1 does NOT fire paired HapBias
