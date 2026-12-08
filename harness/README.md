@@ -1,6 +1,6 @@
 # VarDictRust Differential Testing & Benchmarking Harness
 
-This directory contains the testing, benchmarking, oracle comparison, and verification harness for **VarDictRust**, built under the [rewrites.bio](https://rewrites.bio) manifesto (certified in `v1.2.0` — see [`docs/release/v1.2.0-pr.md`](../docs/release/v1.2.0-pr.md)).
+This directory contains the testing, benchmarking, oracle comparison, and verification harness for **VarDictRust**, built under the [rewrites.bio](https://rewrites.bio) manifesto (certified in `v1.2.1` — see [`docs/release/v1.2.1-pr.md`](../docs/release/v1.2.1-pr.md)).
 
 The primary mission of the harness is **uncompromising fidelity verification**: proving byte-for-byte variant equivalence and float concordance ($\varepsilon = 10^{-6}$) against **VarDictJava v1.8.3** on valid inputs by default (`--compat=vardictjava` / `--parity`), enforcing targeted diff-confinement under opt-in `--compat=v1.1|v1.2|off`, and certifying execution speedup and bounded memory usage across deep sequencing datasets.
 
@@ -104,7 +104,7 @@ The [`slices.tsv`](slices.tsv) index and [`slices/`](slices/) directory define t
 
 ## 6. Meta-Test Suite (`harness/tests/`)
 
-The harness contains an internal self-test suite (37 test scripts: 25 shell tests and 12 Python unit test suites / 160 unit tests) verifying that the harness tools, comparators, and zero-dependency environment contracts function correctly:
+The harness contains an internal self-test suite (37 test scripts: 25 shell tests and 12 Python unit test suites / 161 unit tests) verifying that the harness tools, comparators, and zero-dependency environment contracts function correctly:
 
 ```bash
 # Run all harness meta-tests using the diagnostic self-test harness
@@ -113,7 +113,7 @@ bash harness/run_self_tests.sh
 
 The runner dynamically discovers and executes:
 - 25 Shell Tests: `test_bench_profile.sh`, `test_compare_sh.sh`, `test_concordance.sh`, `test_concordance_sv.sh`, `test_courtesy.sh`, `test_edge_cases.sh`, `test_env_pinned.sh`, `test_evidence.sh`, `test_fetch_data.sh`, `test_gate_command_parity.sh`, `test_gcp_paper_runner.sh`, `test_git_hooks.sh`, `test_golden_wiring.sh`, `test_no_gnu_isms.sh`, `test_oracle_platform.sh`, `test_oracle_r_canary.sh`, `test_perf_budget.sh`, `test_perf_pr.sh`, `test_portable_shell.sh`, `test_profile_sh.sh`, `test_release_deps.sh`, `test_run_cpp.sh`, `test_run_oracle.sh`, `test_scale_bench.sh`, `test_seqc2_align.sh`.
-- 12 Python Test Suites (160 unit tests): `test_bioconda_recipe.py` (24 tests), `test_compare_vcf.py` (18 tests), `test_docs_ui.py` (19 tests), `test_evidence_inputs.py` (10 tests), `test_golden_store.py` (42 tests), `test_linkedin_carousel.py` (2 tests), `test_perf_budget.py` (6 tests), `test_profile_catalog.py` (20 tests), `test_release_workflows.py` (10 tests), `test_select_slice_regions.py` (4 tests), `test_stdlib_purity.py` (1 test, AST zero-PyPI import guard), `test_vcf_header.py` (4 tests).
+- 12 Python Test Suites (161 unit tests): `test_bioconda_recipe.py` (24 tests), `test_compare_vcf.py` (18 tests), `test_docs_ui.py` (19 tests), `test_evidence_inputs.py` (10 tests), `test_golden_store.py` (42 tests), `test_linkedin_carousel.py` (2 tests), `test_perf_budget.py` (6 tests), `test_profile_catalog.py` (20 tests), `test_release_workflows.py` (11 tests), `test_select_slice_regions.py` (4 tests), `test_stdlib_purity.py` (1 test, AST zero-PyPI import guard), `test_vcf_header.py` (4 tests).
 
 All 37 diagnostic test scripts pass 100% green.
 

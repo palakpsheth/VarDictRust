@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-08
+
+### Added
+
+- **Opt-In `CompatProfile` `Switches 51–53` (`50 -> 53` Switches Under `--compat=v1.2` / `--compat=off`; Closes [`palakpsheth/VarDictRust#188`](https://github.com/palakpsheth/VarDictRust/issues/188) & [`palakpsheth/VarDictRust#190`](https://github.com/palakpsheth/VarDictRust/issues/190), [PR #196](https://github.com/palakpsheth/VarDictRust/pull/196))** — preserving 100% byte-identical `VarDictJava v1.8.3` output under default `--compat=vardictjava` (`--parity`) and keeping `--compat=v1.1` pinned to switches `1..=32` while `--compat=v1.2` (tracking `v1.2` series latest) and rolling `--compat=off` activate switches `1..=53`:
+  - *`Switch 51` (`consensus_n_exempt_with_include_n`, `#190`):* keeps `Switch 42` (`consensus_bam_compat`) consensus-`'N'` `NM` and `CigarModifier` clipping exemption (`cD >= 1` / DRAGEN `XV + XW >= 1`) active under `-K` (`--include-n`) via centralized `Config::exempt_consensus_n(has_c_depth)` (`tp53_r248q` `VD=16` preserved under `-K`, `R248Q` `VD 5716 -> 5811`, `B7:68641` `DP(-p -K) >= DP(-p)`).
+  - *`Switch 52` (`complex_non_conflicting_ref_depth`, `#188`):* adds a coalesced per-tile streaming `M_conflict` reference-depth (`AD[0]` / `REFBIAS` / `BIAS` / `METH`) sweep across Complex and MNV origin candidates (`crates/vardictrust-core/src/complex_ref.rs`; `O(active_complex_loci)` RAM, RAII drop, `Tiled == Untiled`), pre-loading `±4,096 bp` `.fai`-clamped cyclic repeat FASTA bounds (`ensure_complex_repeat_ref_bounds`), co-accumulating all 10 reference stats (`fwd`, `rev`, `f1r2`, `f2r1`, `hp1`, `hp2`, `PS:i`, `ReadCisCpGIndex` `MM:Z`/`ML:B:C`, `hicnt`), reconciling `Sw14`/`Sw25` `DP`/`AF`/`extra_freq` and `HICOV <= DP`, and hydrating Somatic `StrongSomatic`/`StrongLOH` counterpart placeholders (`HG008-T|N` ONT `chr20:10017840 CA>TG` `AD=1,43 -> 0,43` / `METH -> .,0.5867`; `NA24385` `20:20159322 TC>CCG` `AD=75,58 -> 0,58`; `SEQC2` `chr17:82036311` partial-overlap `REF` retained; `0` truth F1 regression).
+  - *`Switch 53` (`pileup_left_align_sort_and_seam`, `#190`):* enables `Switch 35` 5' left-alignment, monotonic `Start` sorting (preserving pos-0 deletion companions at their origin position), and split-tile seam deduplication (`(null, pos0, v2)` trios) under `-p` pileup mode across Simple, Somatic, and Amplicon while bypassing post-normalization dedup on `null_record`, pos-0 companions, and `ref == alt` rows.
+- **Downstream HTSJDK / BCF2 `METH` & `vartovcf 9.2.0` Pipe Interop Regression Locks (`#188-A` / `#190-A`, [PR #195](https://github.com/palakpsheth/VarDictRust/pull/195)):**
+  - Locked real-data interoperability tests in `crates/vardictrust-core/tests/engine_behavior.rs` covering HTSJDK `AbstractVCFCodec.decodeInts` integer `FORMAT/AD` preservation, `Number=R` `FORMAT/METH` / `INFO/DMETH` fallback behavior, and the BCF2Codec leading-missing `Float` caveat (`DIVERGENCES.md#htsjdk-ad-and-bcf2-meth-interop`).
+  - Locked `N13532`, `NA24385`, `NA24631`, `Colo829`, `SEQC2`, and `fgumi` duplex `tp53_r248q_tumor` `-p`/`-K`/`-3` pileup contracts and documented `vartovcf 9.2.0` (`--sample --context-3mer --fill-gvcf --fill-gvcf-bed`) pipe usage (`docs/migration.md#mutagenesis-gvcf-vartovcf-pipe`).
+
+### Changed
+
+- **Bioconda `v1.2.0` Sync, `53/53` Ablation Extension, & `v1.2.1` Live Recertification** ([PR #193](https://github.com/palakpsheth/VarDictRust/pull/193), [PR #196](https://github.com/palakpsheth/VarDictRust/pull/196)): synced in-tree `packaging/bioconda/recipes/vardictrust/meta.yaml` to `v1.2.0` verified GitHub tarball SHA-256, extended `harness/verify_public_data.py` to `53/53` `only_1..53` & `loo_1..53` across `15` real-BAM cases plus `fuzz_vcf_streamer.rs` to 53 bits, synchronized all 53-switch documentation/completion/manpage/Bioconda-script surfaces, and recertified all `16` `benchmarks/evidence/*.json` manifests for `v1.2.1`.
+
+### Fixed
+
+- **Crossref/DataCite/arXiv Scholarly Citation, BioProject, & Reference Audit** ([PR #194](https://github.com/palakpsheth/VarDictRust/pull/194)): audited and synchronized all `68` repository DOIs, `arXiv:1207.3907`, `63` manuscript/supplement references, NCBI BioProject accessions (`PRJNA742684` AML panel, `PRJNA489865` / `SRP162370` SEQC2 HCC1395), and third-party provenance (`Loader 2000` Bell Laboratories) against live Crossref, DataCite, and arXiv records — fixing `Lai et al. 2016` (`Aleksandra Markovets`, `Miika Ahdesmäki`), `Fang et al. 2021` (`Bin Zhu`, `Liz Kerrigan`), `Zook et al. 2020` (`Lesley Chapman` + all 50 `CITATION.cff` authors), `Cleary et al. 2015` (`Kurt Gaastra`, `Len Trigg`), `Wagner et al. 2022`, `Behera et al. 2025`, `Park et al. 2026`, `Vlasschaert et al. 2023`, `Wolff 2026`, and `10.64898/2026.09.23.753771`, and locking regression guards `check_scholarly_citation_integrity()` and `test_references_synchronized_and_every_reference_cited()`.
+
 ## [1.2.0] - 2026-12-07
 
 ### Added
@@ -487,7 +507,8 @@ Robustness improvements by design (no valid-input output changes relative to Var
 - Correct `##contig` lengths from the `.fai` ([VarDictJava#320](https://github.com/AstraZeneca-NGS/VarDictJava/issues/320));
   fail-fast on missing BAM index ([VarDictJava#187](https://github.com/AstraZeneca-NGS/VarDictJava/issues/187)).
 
-[Unreleased]: https://github.com/palakpsheth/VarDictRust/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/palakpsheth/VarDictRust/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/palakpsheth/VarDictRust/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/palakpsheth/VarDictRust/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/palakpsheth/VarDictRust/compare/v1.0.10...v1.1.0
 [1.0.10]: https://github.com/palakpsheth/VarDictRust/compare/v1.0.9...v1.0.10

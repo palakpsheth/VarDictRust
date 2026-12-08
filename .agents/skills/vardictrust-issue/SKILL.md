@@ -62,7 +62,7 @@ gh issue create --repo palakpsheth/VarDictRust \
   --label "<bug|enhancement>" \
   --body "$(cat <<'EOF'
 ### VarDictRust Version & Environment
-- **Version:** `vardictrust 1.2.0` (commit `<sha>`, engine fingerprint `<fp>`)
+- **Version:** `vardictrust 1.2.1` (commit `<sha>`, engine fingerprint `<fp>`)
 - **OS / Arch:** `<uname -srm>`
 - **Execution Mode:** `<Simple | Somatic | Amplicon | Splicing>` (`--fisher` / default; `--compat=vardictjava` default vs `--compat=v1.1|v1.2|off` / `--vcf-all-alleles`)
 

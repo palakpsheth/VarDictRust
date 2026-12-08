@@ -583,8 +583,8 @@ class TestPaperReproducibility(unittest.TestCase):
         import render_pdf as rp  # type: ignore[import-not-found]
 
         repo_macros = bm._load_repo_release_and_engine_macros(ROOT)
-        self.assertEqual(repo_macros["certified_release_version"], "1.2.0")
-        self.assertEqual(repo_macros["certified_compat_switches"], "50")
+        self.assertEqual(repo_macros["certified_release_version"], "1.2.1")
+        self.assertEqual(repo_macros["certified_compat_switches"], "53")
         self.assertNotIn(
             'out["v120_certified_compat_switches"] = "42"',
             BUILD_SCRIPT.read_text(encoding="utf-8"),
