@@ -1,4 +1,4 @@
-//! Somatic hotspot catalog (`--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]`), `.fai` 24-contig
+//! Somatic hotspot catalog (`--hotspot[=<FILE|builtin|builtin-solid|builtin-heme>[:MIN_AF:MIN_VD]]`), `.fai` 24-contig
 //! assembly auto-detection, FASTA `REF` verification, and `Policy B` duplex-aware rescue (`Task 3.1`).
 //!
 //! Reuses the static dual-assembly (`GRCh38` + `GRCh37`) curated catalog in [`crate::hotspot_builtin`]
@@ -17,7 +17,7 @@ use rustc_hash::FxHashMap;
 use crate::config::Config;
 use crate::hotspot_builtin::{
     canonical_chrom_id, hotspots_for, lookup_builtin_by_id, BuiltinAssembly, GRCH37_CONTIG_LENGTHS,
-    GRCH38_CONTIG_LENGTHS,
+    GRCH38_CONTIG_LENGTHS, LINEAGE_ALL_MASK, LINEAGE_HEME, LINEAGE_SOLID,
 };
 use crate::reference::{fetch_subsequence, read_validated_fai_index, resolve_fasta_fai_path};
 use crate::types::{Pos1, VardictError};
@@ -57,13 +57,17 @@ const HOTSPOT_WINDOW_SLACK_BP: u32 = 36;
 /// Source of somatic hotspot definitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotspotSource {
-    /// Built-in 6-source dual-assembly (`GRCh38` / `GRCh37`) curated somatic hotspot catalog.
+    /// Built-in 6-source dual-assembly (`GRCh38` / `GRCh37`) pan-cancer somatic hotspot catalog.
     Builtin,
+    /// Built-in solid-tumor somatic hotspot catalog (`LINEAGE_SOLID`, excluding hematologic/CHIP-only loci).
+    BuiltinSolid,
+    /// Built-in hematologic/myeloid somatic hotspot catalog (`LINEAGE_HEME`).
+    BuiltinHeme,
     /// User-supplied `BED`, `TSV`, `VCF`, or `.vcf.gz` hotspot file.
     File(PathBuf),
 }
 
-/// Configuration for `--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]` (`Policy B`).
+/// Configuration for `--hotspot[=<FILE|builtin|builtin-solid|builtin-heme>[:MIN_AF:MIN_VD]]` (`Policy B`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HotspotConfig {
     /// Built-in or custom file hotspot source.
@@ -82,11 +86,31 @@ impl Default for HotspotConfig {
 }
 
 impl HotspotConfig {
-    /// Construct the default built-in `Policy B` hotspot configuration (`min_af = 0.0005`, duplex-gated `min_vd`).
+    /// Construct the default built-in pan-cancer `Policy B` hotspot configuration (`min_af = 0.0005`, duplex-gated `min_vd`).
     #[inline]
     pub const fn builtin() -> Self {
         Self {
             source: HotspotSource::Builtin,
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override: None,
+        }
+    }
+
+    /// Construct the built-in solid-tumor (`CHIP`-safe) `Policy B` hotspot configuration (`--hotspot=builtin-solid`).
+    #[inline]
+    pub const fn builtin_solid() -> Self {
+        Self {
+            source: HotspotSource::BuiltinSolid,
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override: None,
+        }
+    }
+
+    /// Construct the built-in hematologic/myeloid `Policy B` hotspot configuration (`--hotspot=builtin-heme`).
+    #[inline]
+    pub const fn builtin_heme() -> Self {
+        Self {
+            source: HotspotSource::BuiltinHeme,
             min_af: DEFAULT_HOTSPOT_MIN_AF,
             min_vd_override: None,
         }
@@ -143,11 +167,26 @@ fn is_windows_drive_path(s: &str) -> bool {
         && matches!(b.get(2), Some(b'\\' | b'/'))
 }
 
-/// Parse `--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]]`.
+#[inline]
+fn parse_builtin_keyword(tok: &str) -> Option<(HotspotSource, &'static str)> {
+    if tok.eq_ignore_ascii_case("builtin") {
+        Some((HotspotSource::Builtin, "builtin"))
+    } else if tok.eq_ignore_ascii_case("builtin-solid") {
+        Some((HotspotSource::BuiltinSolid, "builtin-solid"))
+    } else if tok.eq_ignore_ascii_case("builtin-heme") {
+        Some((HotspotSource::BuiltinHeme, "builtin-heme"))
+    } else {
+        None
+    }
+}
+
+/// Parse `--hotspot[=<FILE|builtin|builtin-solid|builtin-heme>[:MIN_AF:MIN_VD]]`.
 ///
 /// - `""` / `"builtin"` -> `Ok(Some(HotspotConfig::builtin()))`
+/// - `"builtin-solid"` -> `Ok(Some(HotspotConfig::builtin_solid()))`
+/// - `"builtin-heme"` -> `Ok(Some(HotspotConfig::builtin_heme()))`
 /// - `"off"` / `"none"` / `"false"` -> `Ok(None)`
-/// - `"builtin:0.001:2"` or `"hotspots.vcf.gz:0.0005:1"` -> explicit `(min_af, min_vd)` override.
+/// - `"builtin[-solid|-heme]:0.001:2"` or `"hotspots.vcf.gz:0.0005:1"` -> explicit `(min_af, min_vd)` override.
 pub fn parse_hotspot_spec(raw: &str) -> Result<Option<HotspotConfig>, VardictError> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("off")
@@ -156,30 +195,35 @@ pub fn parse_hotspot_spec(raw: &str) -> Result<Option<HotspotConfig>, VardictErr
     {
         return Ok(None);
     }
-    if s.is_empty() || s.eq_ignore_ascii_case("builtin") {
+    if s.is_empty() {
         return Ok(Some(HotspotConfig::builtin()));
     }
-    if let Some(rest) = s
-        .get(..8)
-        .filter(|p| p.eq_ignore_ascii_case("builtin:"))
-        .and_then(|_| s.get(8..))
-    {
-        let Some((af_s, vd_s)) = rest.split_once(':') else {
-            return Err(VardictError::Parse(format!(
-                "Invalid --hotspot spec '{raw}': expected builtin[:MIN_AF:MIN_VD]"
-            )));
-        };
-        if vd_s.contains(':') {
-            return Err(VardictError::Parse(format!(
-                "Invalid --hotspot spec '{raw}': expected at most 2 threshold fields (:MIN_AF:MIN_VD)"
-            )));
-        }
-        let (min_af, min_vd) = parse_af_and_vd_pair(af_s, vd_s, raw)?;
+    if let Some((source, _)) = parse_builtin_keyword(s) {
         return Ok(Some(HotspotConfig {
-            source: HotspotSource::Builtin,
-            min_af,
-            min_vd_override: Some(min_vd),
+            source,
+            min_af: DEFAULT_HOTSPOT_MIN_AF,
+            min_vd_override: None,
         }));
+    }
+    if let Some((head_kw, rest)) = s.split_once(':') {
+        if let Some((source, canon_kw)) = parse_builtin_keyword(head_kw) {
+            let Some((af_s, vd_s)) = rest.split_once(':') else {
+                return Err(VardictError::Parse(format!(
+                    "Invalid --hotspot spec '{raw}': expected {canon_kw}[:MIN_AF:MIN_VD]"
+                )));
+            };
+            if vd_s.contains(':') {
+                return Err(VardictError::Parse(format!(
+                    "Invalid --hotspot spec '{raw}': expected at most 2 threshold fields (:MIN_AF:MIN_VD)"
+                )));
+            }
+            let (min_af, min_vd) = parse_af_and_vd_pair(af_s, vd_s, raw)?;
+            return Ok(Some(HotspotConfig {
+                source,
+                min_af,
+                min_vd_override: Some(min_vd),
+            }));
+        }
     }
 
     // Check if the literal path exists as-is (e.g. a filename containing ':').
@@ -199,10 +243,9 @@ pub fn parse_hotspot_spec(raw: &str) -> Result<Option<HotspotConfig>, VardictErr
     match (head, mid) {
         (Some(path_part), Some(af_part)) if !path_part.is_empty() => {
             let (min_af, min_vd) = parse_af_and_vd_pair(af_part, last, raw)?;
-            let source = if path_part.eq_ignore_ascii_case("builtin") {
-                HotspotSource::Builtin
-            } else {
-                HotspotSource::File(PathBuf::from(path_part))
+            let source = match parse_builtin_keyword(path_part) {
+                Some((src, _)) => src,
+                None => HotspotSource::File(PathBuf::from(path_part)),
             };
             Ok(Some(HotspotConfig {
                 source,
@@ -219,7 +262,7 @@ pub fn parse_hotspot_spec(raw: &str) -> Result<Option<HotspotConfig>, VardictErr
                 }))
             } else {
                 Err(VardictError::Parse(format!(
-                    "Invalid --hotspot spec '{raw}': expected <FILE|builtin>[:MIN_AF:MIN_VD]"
+                    "Invalid --hotspot spec '{raw}': expected <FILE|builtin|builtin-solid|builtin-heme>[:MIN_AF:MIN_VD]"
                 )))
             }
         }
@@ -364,8 +407,12 @@ fn merge_intervals_in_place(ivs: &mut Vec<(u32, u32)>) {
 /// Active somatic hotspot catalog shared across worker threads via `Arc<HotspotCatalog>`.
 #[derive(Debug, Clone)]
 pub enum HotspotCatalog {
-    /// Zero-allocation static dual-assembly catalog (`GRCh38` or `GRCh37`).
+    /// Zero-allocation static dual-assembly pan-cancer catalog (`GRCh38` or `GRCh37`).
     Builtin(BuiltinAssembly),
+    /// Zero-allocation static dual-assembly solid-tumor catalog (`LINEAGE_SOLID`, excluding CHIP/myeloid-only loci).
+    BuiltinSolid(BuiltinAssembly),
+    /// Zero-allocation static dual-assembly hematologic/myeloid catalog (`LINEAGE_HEME`).
+    BuiltinHeme(BuiltinAssembly),
     /// Custom `BED` / `TSV` / `VCF` / `.vcf.gz` hotspot catalog.
     Custom(CustomHotspotTable),
 }
@@ -881,6 +928,16 @@ fn verify_builtin_fasta_refs(
 }
 
 impl HotspotCatalog {
+    #[inline]
+    const fn builtin_lineage_mask(&self) -> u8 {
+        match self {
+            Self::Builtin(_) => LINEAGE_ALL_MASK,
+            Self::BuiltinSolid(_) => LINEAGE_SOLID,
+            Self::BuiltinHeme(_) => LINEAGE_HEME,
+            Self::Custom(_) => 0,
+        }
+    }
+
     /// Load and validate [`HotspotCatalog`] against `config.reference` (`.fai` + FASTA `REF` verification).
     pub fn from_config(config: &Config) -> Result<Option<Self>, VardictError> {
         let Some(ref hs_cfg) = config.hotspot else {
@@ -913,10 +970,15 @@ impl HotspotCatalog {
         }
 
         match &hs_cfg.source {
-            HotspotSource::Builtin => {
+            HotspotSource::Builtin | HotspotSource::BuiltinSolid | HotspotSource::BuiltinHeme => {
                 let assembly = detect_builtin_assembly_from_lengths(fai_ordered)?;
                 verify_builtin_fasta_refs(assembly, fasta_path, &fai_by_cid)?;
-                Ok(Some(Self::Builtin(assembly)))
+                let cat = match &hs_cfg.source {
+                    HotspotSource::BuiltinSolid => Self::BuiltinSolid(assembly),
+                    HotspotSource::BuiltinHeme => Self::BuiltinHeme(assembly),
+                    _ => Self::Builtin(assembly),
+                };
+                Ok(Some(cat))
             }
             HotspotSource::File(path) => {
                 let file = File::open(path).map_err(|e| {
@@ -958,15 +1020,21 @@ impl HotspotCatalog {
         let lo = pos_u.saturating_sub(HOTSPOT_WINDOW_SLACK_BP);
         let hi = pos_u.saturating_add(HOTSPOT_WINDOW_SLACK_BP);
         match self {
-            Self::Builtin(assembly) => {
+            Self::Builtin(assembly)
+            | Self::BuiltinSolid(assembly)
+            | Self::BuiltinHeme(assembly) => {
+                let lineage_mask = self.builtin_lineage_mask();
                 let Some(cid) = canonical_chrom_id(chr) else {
                     return false;
                 };
                 let table = hotspots_for(*assembly);
                 let idx = table.partition_point(|e| (e.chrom, e.pos) < (cid, lo));
                 table
-                    .get(idx)
-                    .is_some_and(|e| e.chrom == cid && e.pos <= hi)
+                    .get(idx..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .take_while(|e| e.chrom == cid && e.pos <= hi)
+                    .any(|e| (e.source_mask & lineage_mask) != 0)
             }
             Self::Custom(custom) => {
                 let check_alleles = |list: &[CustomHotspotAllele]| -> bool {
@@ -1050,11 +1118,15 @@ impl HotspotCatalog {
         };
 
         match self {
-            Self::Builtin(assembly) => {
+            Self::Builtin(assembly)
+            | Self::BuiltinSolid(assembly)
+            | Self::BuiltinHeme(assembly) => {
+                let lineage_mask = self.builtin_lineage_mask();
                 let Some(cid) = canonical_chrom_id(chr) else {
                     return false;
                 };
-                lookup_builtin_by_id(*assembly, cid, pos_u, r_up, a_up).is_some()
+                lookup_builtin_by_id(*assembly, cid, pos_u, r_up, a_up)
+                    .is_some_and(|e| (e.source_mask & lineage_mask) != 0)
             }
             Self::Custom(custom) => {
                 let search_alleles = |list: &[CustomHotspotAllele]| -> bool {
@@ -1253,6 +1325,107 @@ mod tests {
         assert_eq!((hs_ovr.min_af, hs_ovr.effective_min_vd(1)), (0.001, 3));
         assert!(parse_hotspot_spec("builtin:0:1").is_err());
         assert!(parse_hotspot_spec("builtin:0.01:0").is_err());
+
+        // Issue #198: `builtin-solid` and `builtin-heme` spec parsing & lineage catalog partitioning
+        let hs_solid = parse_hotspot_spec("builtin-solid").unwrap().unwrap();
+        assert_eq!(hs_solid, HotspotConfig::builtin_solid());
+        let hs_heme = parse_hotspot_spec("builtin-heme").unwrap().unwrap();
+        assert_eq!(hs_heme, HotspotConfig::builtin_heme());
+        let hs_solid_ovr = parse_hotspot_spec("builtin-solid:0.001:2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hs_solid_ovr,
+            HotspotConfig {
+                source: HotspotSource::BuiltinSolid,
+                min_af: 0.001,
+                min_vd_override: Some(2),
+            }
+        );
+        let hs_heme_ovr = parse_hotspot_spec("BUILTIN-HEME:0.002:3").unwrap().unwrap();
+        assert_eq!(
+            hs_heme_ovr,
+            HotspotConfig {
+                source: HotspotSource::BuiltinHeme,
+                min_af: 0.002,
+                min_vd_override: Some(3),
+            }
+        );
+        for bad_lin in [
+            "builtin-solid:0.001",
+            "builtin-heme:0.001",
+            "builtin-solid:bad:1",
+            "builtin-heme:0.01:0",
+            "builtin-solid:0.001:2:9",
+        ] {
+            assert!(
+                parse_hotspot_spec(bad_lin).is_err(),
+                "expected Err on {bad_lin}"
+            );
+        }
+
+        for (asm, solid_only, heme_only, shared) in [
+            (
+                BuiltinAssembly::Grch38,
+                &[
+                    ("chr7", 55_191_822i32, "T", "G"),
+                    ("chr3", 179_234_297, "A", "G"),
+                    ("chr17", 39_724_728, "A", "AGCATACGTGATG"),
+                ][..],
+                &[
+                    ("chr2", 25_234_373i32, "C", "T"),
+                    ("chr9", 5_073_770, "G", "T"),
+                    ("chr20", 32_434_638, "A", "AG"),
+                    ("chr2", 197_402_110, "T", "C"),
+                ][..],
+                &[
+                    ("chr17", 7_674_220i32, "C", "T"),
+                    ("chr12", 25_245_350, "C", "T"),
+                    ("chr7", 140_753_336, "A", "T"),
+                ][..],
+            ),
+            (
+                BuiltinAssembly::Grch37,
+                &[
+                    ("7", 55_259_515i32, "T", "G"),
+                    ("3", 178_952_085, "A", "G"),
+                    ("17", 37_880_981, "A", "AGCATACGTGATG"),
+                ][..],
+                &[
+                    ("2", 25_457_242i32, "C", "T"),
+                    ("9", 5_073_770, "G", "T"),
+                    ("20", 31_022_441, "A", "AG"),
+                    ("2", 198_266_834, "T", "C"),
+                ][..],
+                &[
+                    ("17", 7_577_538i32, "C", "T"),
+                    ("12", 25_398_284, "C", "T"),
+                    ("7", 140_453_136, "A", "T"),
+                ][..],
+            ),
+        ] {
+            let cat_all = HotspotCatalog::Builtin(asm);
+            let cat_solid = HotspotCatalog::BuiltinSolid(asm);
+            let cat_heme = HotspotCatalog::BuiltinHeme(asm);
+            for &(ch, pos, r, a) in solid_only {
+                assert!(cat_all.matches_cpra(ch, pos, r, a));
+                assert!(cat_solid.matches_cpra(ch, pos, r, a));
+                assert!(cat_solid.overlaps_position_window(ch, pos));
+                assert!(!cat_heme.matches_cpra(ch, pos, r, a));
+            }
+            for &(ch, pos, r, a) in heme_only {
+                assert!(cat_all.matches_cpra(ch, pos, r, a));
+                assert!(!cat_solid.matches_cpra(ch, pos, r, a));
+                assert!(!cat_solid.overlaps_position_window(ch, pos));
+                assert!(cat_heme.matches_cpra(ch, pos, r, a));
+                assert!(cat_heme.overlaps_position_window(ch, pos));
+            }
+            for &(ch, pos, r, a) in shared {
+                assert!(cat_all.matches_cpra(ch, pos, r, a));
+                assert!(cat_solid.matches_cpra(ch, pos, r, a));
+                assert!(cat_heme.matches_cpra(ch, pos, r, a));
+            }
+        }
 
         // 7. Custom VCF.GZ, TSV, and BED parsing + FASTA `REF` verification on real `tp53_r248q` FASTA
         let gz_path =

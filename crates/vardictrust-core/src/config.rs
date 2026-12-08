@@ -1341,7 +1341,7 @@ pub struct Config {
     pub methylation: bool,
     /// Calibrated Beta-Binomial polymer-stutter VCF annotation (`INFO/ERRP`) and filtering (`FILTER=PolymerNoise`; `--noise-model[=MAX_ERRP|annotate|off]`, enabled by default in `Config::from_preset(Hifi | Ont)`).
     pub noise_model: Option<crate::noise::NoiseModelConfig>,
-    /// Opt-in somatic hotspot rescue & `INFO/HOTSPOT` annotation (`--hotspot[=<FILE|builtin>[:MIN_AF:MIN_VD]|off]`, `Policy B`).
+    /// Opt-in somatic hotspot rescue & `INFO/HOTSPOT` annotation (`--hotspot[=<FILE|builtin|builtin-solid|builtin-heme>[:MIN_AF:MIN_VD]|off]`, `Policy B`).
     pub hotspot: Option<crate::hotspot::HotspotConfig>,
     /// Pre-validated shared [`crate::hotspot::HotspotCatalog`] populated once at pipeline startup when `hotspot.is_some()`.
     pub hotspot_catalog: Option<std::sync::Arc<crate::hotspot::HotspotCatalog>>,

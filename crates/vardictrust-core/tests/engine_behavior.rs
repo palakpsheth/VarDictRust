@@ -23532,4 +23532,549 @@ mod vcf_all_alleles_and_compat_off {
             }
         }
     }
+
+    /// Real-data provenance (Issue #198):
+    /// - Verbatim FDA SEQC2 Multi-Oncopanel QIAseq SPE `SRR13224707` (`SampleA_QGN1.umi.bam`)
+    ///   simplex UMI *ASXL1* `c.1934dupG` (`p.G646Wfs*12`, `chr20:32434638 A>AG`, `8-G` monomer
+    ///   `MSI=8.0` / `9.0`, `duplex_cnt == 0`) & WT alignments, paired with GIAB `HG008-T`
+    ///   non-hotspot `<1%` `MSI=12` monomer stutter (`chr3:50461483 C>CA`), git-tracked clinical
+    ///   *EGFR* `L861Q.bam` (`chr7:55259524 T>A` on `hg19.fa` / `GRCh37`), and staged full-FASTA
+    ///   `GRCh38.d1.vd1.fa` (`SampleA_QGN1.umi.bam` *DNMT3A* CHIP `chr2:25234289 G>A`,
+    ///   `SampleA_ILM1.bam` *PIK3CA* E545K `chr3:179218303 G>A`, `SRR6109255.tp53_duplex.bam`
+    ///   *TP53* R175H `chr17:7675088 C>T`) + `human_g1k_v37.fasta` (`GRCh37` `.fai` auto-detect).
+    #[test]
+    fn issue_198_hotspot_lineage_chip_exclusion_and_asxl1_msi12_exemption() {
+        use noodles::sam::alignment::record::cigar::op::Kind;
+        use noodles::sam::alignment::record::Flags;
+        use std::sync::Arc;
+        use vardictrust_core::config::{CompatProfile, WorkflowPreset};
+        use vardictrust_core::hotspot::{
+            parse_hotspot_bytes, parse_hotspot_spec, HotspotCatalog, HotspotConfig,
+        };
+        use vardictrust_core::hotspot_builtin::BuiltinAssembly;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        // ------------------------------------------------------------------
+        // Part A (Portable CI): Git-tracked clinical *EGFR* L861Q (`L861Q.bam` on `hg19.fa`,
+        // `chr7:55259524 T>A`, `LINEAGE_SOLID` only `0x40`) across `Builtin`, `BuiltinSolid`, `BuiltinHeme`.
+        // ------------------------------------------------------------------
+        let hg19_fa = root.join("VarDictJava/testdata/fastas/hg19.fa");
+        let l861q_bam = root.join(
+            "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/L861Q.bam",
+        );
+        let run_l861q = |hs: Option<(HotspotConfig, HotspotCatalog)>| -> String {
+            let (hotspot, hotspot_catalog) = match hs {
+                Some((cfg, cat)) => (Some(cfg), Some(Arc::new(cat))),
+                None => (None, None),
+            };
+            run_core_vcf(&Config {
+                reference: hg19_fa.to_string_lossy().into_owned(),
+                bam: l861q_bam.to_string_lossy().into_owned(),
+                sample: "L861Q".to_string(),
+                sample_explicit: true,
+                region: Some("chr7:55259400-55259600".to_string()),
+                compat: COMPAT_OFF,
+                hotspot,
+                hotspot_catalog,
+                ..Config::default()
+            })
+            .expect("L861Q VCF")
+        };
+        let vcf_l861_all = run_l861q(Some((
+            HotspotConfig::builtin(),
+            HotspotCatalog::Builtin(BuiltinAssembly::Grch37),
+        )));
+        let vcf_l861_solid = run_l861q(Some((
+            HotspotConfig::builtin_solid(),
+            HotspotCatalog::BuiltinSolid(BuiltinAssembly::Grch37),
+        )));
+        let vcf_l861_heme = run_l861q(Some((
+            HotspotConfig::builtin_heme(),
+            HotspotCatalog::BuiltinHeme(BuiltinAssembly::Grch37),
+        )));
+        let has_hotspot_at = |vcf: &str, prefix: &str| -> bool {
+            extract_variants(vcf)
+                .iter()
+                .any(|r| r.starts_with(prefix) && r.contains(";HOTSPOT"))
+        };
+        assert!(
+            has_hotspot_at(&vcf_l861_all, "chr7\t55259524\t.\tT\tA\t")
+                && has_hotspot_at(&vcf_l861_solid, "chr7\t55259524\t.\tT\tA\t"),
+            "GRCh37 EGFR L861Q must carry INFO/HOTSPOT under builtin and builtin-solid"
+        );
+        assert!(
+            !has_hotspot_at(&vcf_l861_heme, "chr7\t55259524\t.\tT\tA\t"),
+            "GRCh37 EGFR L861Q (solid-only 0x40) must NOT carry INFO/HOTSPOT under builtin-heme:\n{vcf_l861_heme}"
+        );
+
+        // ------------------------------------------------------------------
+        // Part B (Portable CI): `<1%` simplex *ASXL1* `c.1934dupG` (`MSI=8.0`/`9.0`, `duplex_cnt==0`)
+        // rescued from `Switch 46` `MSI12` iff matched by active `--hotspot`, while co-occurring
+        // `<1%` non-hotspot `MSI=12` monomer stutter in the exact same BAM stays `FILTER=MSI12`.
+        // ------------------------------------------------------------------
+        // Real GRCh38 `chr20:32434519-32434778` (260 bp; local 120 = `32434638 A>AG` *ASXL1* G646fs)
+        // and real GRCh38 `chr3:127561340-127561660` (321 bp; local 157 = `127561496 C>CA` non-hotspot stutter):
+        let ref_asxl1: &[u8] = b"TCCTCCTGCCGGGGTTGGACTGGCGCCAGGACCCTCGCAGACATTAAAGCCCGTGCTCTGCAGGTCCGAGGGGCGAGAGGTCACCACTGCCATAGAGAGGCGGCCACCACTGCCATCGGAGGGGGGGGTGGCCCGGGTGGAGGTGGCGGCGGGGCCACCGATGAGGGAGGTGGCAGAGGCAGCAGCAGTGGTGATGGTGGTGAGGCCTGTGGCCACCCTGAGCCCAGGGGAGGCCCGAGCACCCCTGGAAAGTGTACGTC";
+        let ref_c3: &[u8] = b"AAAAAATTAGCCGGGCGAGGTGGCGGGTGCCTGTAGTCCCAGCTAGCTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCTGGGAGGCAGAGCTTGCAGCGAGCCAAGATTGTGCCACTGCACTCCAGCCTAGGCGACAGAGTGAGACTCTGTCAAAAAAAAAAAGAAGAAGGAGAATCTGCAGAAGGAGTGAGAATTCAGGTTCTGTGATGTCACCTCACCGTTCCCAATGCAATGCTGATTTTCCCCTTAGGTGTGCCTGCTCTGTGGAGCCACCACTGTCTATTACAGTTTTAGGAACCCAGCTGCTCCCCAGGC";
+        let fa_dual = write_multi_contig_fasta(
+            dir.path(),
+            "asxl1_and_c3",
+            &[("chr20", ref_asxl1), ("chr3", ref_c3)],
+        );
+        let c20_len = ref_asxl1.len();
+        let c3_len = ref_c3.len();
+
+        // Verbatim `SRR13224707_QGN1` *ASXL1* reads (shifted by `32434519 - 1 = 32434518`):
+        let asxl1_wt_fwd = (
+            "SRR13224707_QGN1:108176",
+            false,
+            27usize, // 32434545 - 32434518
+            &[(112usize, Kind::Match)][..],
+            b"CAGGACCCTCGCAGACATTAAAGCCCGTGCTCTGCAGGTCCGAGGGGCGAGAGGTCACCACTGCCATAGAGAGGCGGCCACCACTGCCATCGGAGGGGGGGGTGGCCCGGGT".as_slice(),
+            b"IIIIHIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIHIIIH6IIIHIHIIHIIIIHIHIIIIIIIIHIIIIIIIIIIIHIIIHIHII".as_slice(),
+        );
+        let asxl1_wt_rev = (
+            "SRR13224707_QGN1:108180",
+            true,
+            56usize, // 32434574 - 32434518
+            &[(128usize, Kind::Match)][..],
+            b"CTCTGCAGGTCCGAGGGGCGAGAGGTCACCACTGCCATAGAGAGGCGGCCACCACTGCCATCGGAGGGGGGGGTGGCCCGGGTGGAGGTGGCGGCGGGGCCACCGATGAGGGAGGTGGCAGAGGCAGC".as_slice(),
+            b"HHIHIIHHHHHIHIIIHIHHIIIHHIIIIIII:IIHHIIIHHHHIHIHHIHHIHIHHIIIII:IHIIIIIIIIIHIHIIHHHI:IIHIIIIHHIIIIIIHIIHHIHHIIHHIIHHIHHIHII9D,DDD".as_slice(),
+        );
+        let asxl1_ins_fwd = (
+            "SRR13224707_QGN1:108183",
+            false,
+            27usize, // 32434545 - 32434518
+            &[(94usize, Kind::Match), (1, Kind::Insertion), (56, Kind::Match)][..],
+            b"CAGGACCCTCGCAGACATTAAAGCCCGTGCTCTGCAGGTCCGAGGGGCGAGAGGTCACCACTGCCATAGAGAGGCGGCCACCACTGCCATCGGAGGGGGGGGGTGGCCCGGGTGGAGGTGGCGGCGGGGCCACCGATGAGGGAGGTGGCAG".as_slice(),
+            b"DDDDDDDDDDDDDDDDDD9DDDDDD9DDDDDD9DDDDDDDDDD9DDDDDDDDDIIIIHHIHIIHIHIIIIHHHIIIHHIHHIHIHHI6CIHHIHDHHIIHIIIHHIHHHICII:IICHICIHHHIHHIIHHIHHIIHIIHHIIIIHHHHHI".as_slice(),
+        );
+        let asxl1_ins_rev = (
+            "SRR13224707_QGN1:108177",
+            true,
+            32usize, // 32434550 - 32434518
+            &[(89usize, Kind::Match), (1, Kind::Insertion), (38, Kind::Match)][..],
+            b"CCCTCGCAGACATTAAAGCCCGTGCTCTGCAGGTCCGAGGGGCGAGAGGTCACCACTGCCATAGAGAGGCGGCCACCACTGCCATCGGAGGGGGGGGGTGGCCCGGGTGGAGGTGGCGGCGGGGCCAC".as_slice(),
+            b"HHIHHHIHHHIHIHCIIIIIIIHIICH:HIHIIHIIIHIIIIIICIHIIHIHIIHIHIIIIHHIHI:IHIIIII6IIHICHII:HIIIHDHIIIIIIIHIIIIIIIIHIIHIIHIIIIHHIIIIHICI".as_slice(),
+        );
+        // Verbatim `HG008-T` `chr3:157 C>CA` (`chr3:127561496 C>CA`) non-hotspot `MSI=12` stutter reads:
+        let c3_wt_fwd = (
+            "A00593:751:HVWWFDSX7:2:1256:23366:33786",
+            false,
+            43usize,
+            &[(151usize, Kind::Match)][..],
+            b"CTAGCTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCTGGGAGGCAGAGCTTGCAGCGAGCCAAGATTGTGCCACTGCACTCCAGCCTAGGCGACAGAGTGAGACTCTGTCAAAAAAAAAAAGAAGAAGGAGAATCTGCAGAAGGAG".as_slice(),
+            b"F,FFFFFF,FFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFF,FFF:FFFFFFFFFFFFFFF:F:F:FFFF,FF,FF,:FFFF:F:FFF:F:FFF,F,FFFFFFFFF:FFFFFFFF,:,,FFFF,FFF,FFF".as_slice(),
+        );
+        let c3_wt_rev = (
+            "A00593:751:HVWWFDSX7:2:2429:9444:20259",
+            true,
+            41usize,
+            &[(151usize, Kind::Match)][..],
+            b"AGCTAGCTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCTGGGAGGCAGAGCTTGCAGCGAGCCAAGATTGTGCCACTGCACTCCAGCCTAGGCGACAGAGTGAGACTCTGTCAAAAAAAAAAAGAAGAAGGAGAATCTGCAGAAGG".as_slice(),
+            b"F,FF:,FF:FF,FFF,F::FFFFF,FFFFF:,F:F:FFF,FFFF:F::,FFF:FFFFFFFFF:F,FFFFFFFFFFFF:FFFF::FFF,FF:FFFFFFF:FFF,FFF:FF::FFFFF,FFFFFFFFFFFFFFFFFFFFFF,:FFFFFFFFFF".as_slice(),
+        );
+        let c3_ins_fwd = (
+            "A00529:715:HM2CNDSX7:2:2130:2184:30671",
+            false,
+            24usize,
+            &[(134usize, Kind::Match), (1, Kind::Insertion), (16, Kind::Match)][..],
+            b"CGGGTGCCTGTAGTCCCAGCTAGCTACTCGGGAGGCTGAGGCAGGAGAATGGCGTGAACCTGGGAGGCAGAGCTTGCAGCGAGCCAAGATTGTGCCACTGCACTCCAGCCTAGGCGACAGAGTGAGACTCTGTCAAAAAAAAAAAAGAAGA".as_slice(),
+            b"FFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFF,FFFFFFFF,F:,F:,".as_slice(),
+        );
+        let c3_ins_rev = (
+            "A00529:715:HM2CNDSX7:2:1210:10610:31328",
+            true,
+            115usize,
+            &[(43usize, Kind::Match), (1, Kind::Insertion), (107, Kind::Match)][..],
+            b"GTTCCACTGCAATCCAGCCTAGGCGAAAGATTGATACTCTGTCAAAAAAAAAAAAGAAGAAGGAGAATCTGCAGAAGGAGTGAGAATTCAGGTTCTGTGATGTCACCTCACCGTTCCCAATGCAATGCTGATTTTCCCCTTAGGTGTGCCT".as_slice(),
+            b",F,:FF,,FF,,,:F,,:F,:,F:,,,F,,,,F,,,:,F,:F,FFFFFFFFFFFFFFFF:FFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF".as_slice(),
+        );
+
+        let build_dual_bam = |stem: &str, with_ins: bool, n_wt_pairs: usize| {
+            let p = dir.path().join(format!("{stem}.bam"));
+            let mut c20_recs = Vec::new();
+            let mut c3_recs = Vec::new();
+            for k in 0..n_wt_pairs {
+                for &(qn, is_rev, st, cig, sq, ql) in &[asxl1_wt_fwd, asxl1_wt_rev] {
+                    let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                    c20_recs.push(mk_contig_rec(
+                        &format!("{qn}_wt{k}"),
+                        0,
+                        if is_rev {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        st,
+                        cig,
+                        sq.to_vec(),
+                        phred,
+                        None,
+                    ));
+                }
+                for &(qn, is_rev, st, cig, sq, ql) in &[c3_wt_fwd, c3_wt_rev] {
+                    let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                    c3_recs.push(mk_contig_rec(
+                        &format!("{qn}_wt{k}"),
+                        1,
+                        if is_rev {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        st,
+                        cig,
+                        sq.to_vec(),
+                        phred,
+                        None,
+                    ));
+                }
+            }
+            if with_ins {
+                for &(qn, is_rev, st, cig, sq, ql) in &[asxl1_ins_fwd, asxl1_ins_rev] {
+                    let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                    c20_recs.push(mk_contig_rec(
+                        qn,
+                        0,
+                        if is_rev {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        st,
+                        cig,
+                        sq.to_vec(),
+                        phred,
+                        None,
+                    ));
+                }
+                for &(qn, is_rev, st, cig, sq, ql) in &[c3_ins_fwd, c3_ins_rev] {
+                    let phred: Vec<u8> = ql.iter().map(|b| b.saturating_sub(33)).collect();
+                    c3_recs.push(mk_contig_rec(
+                        qn,
+                        1,
+                        if is_rev {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        st,
+                        cig,
+                        sq.to_vec(),
+                        phred,
+                        None,
+                    ));
+                }
+            }
+            c20_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            c3_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            c20_recs.extend(c3_recs);
+            write_multi_contig_bam(&p, &[("chr20", c20_len), ("chr3", c3_len)], c20_recs)
+                .expect("write dual asxl1+c3 bam");
+            p
+        };
+
+        // 110 WT pairs (220 WT reads) + 2 simplex ins reads => DP = 222, VD = 2, AF = 0.0090 (< 1%)
+        let bam_sub1pct = build_dual_bam("asxl1_sub1pct_t", true, 110);
+        let bam_wt_norm = build_dual_bam("asxl1_wt_n", false, 30);
+        let bed_dual = dir.path().join("dual.bed");
+        fs::write(&bed_dual, "chr20\t20\t220\nchr3\t140\t180\n").unwrap();
+        let hs_asxl1_only = Arc::new(HotspotCatalog::Custom(
+            parse_hotspot_bytes(b"chr20\t120\tA\tAG\n").unwrap(),
+        ));
+
+        let mk_dual_cfg = |compat: CompatProfile, with_hs: bool, pass_only: bool| Config {
+            reference: fa_dual.to_string_lossy().into_owned(),
+            bam: bam_sub1pct.to_string_lossy().into_owned(),
+            bed: Some(bed_dual.to_string_lossy().into_owned()),
+            col_chr: 0,
+            col_start: 1,
+            col_end: 2,
+            col_seg_start: 1,
+            col_seg_end: 2,
+            column_for_chromosome: Some(0),
+            zero_based: true,
+            sample: "MYELOID".to_string(),
+            sample_explicit: true,
+            min_reads: 2,
+            freq: 0.005,
+            af_threshold: 0.005,
+            vcf_af: Some(VcfThreshold::new(0.005)),
+            vcf_min_vd: Some(VcfThreshold::new(2)),
+            vcf_pass_only: pass_only,
+            compat,
+            hotspot: with_hs.then(HotspotConfig::builtin_heme),
+            hotspot_catalog: with_hs.then(|| Arc::clone(&hs_asxl1_only)),
+            ..Config::default()
+        };
+
+        // 1. Default parity (`--compat=vardictjava`, no `--hotspot`): unchanged (both PASS)
+        let vcf_vj = run_core_vcf(&mk_dual_cfg(COMPAT_VARDICTJAVA_1_8_3, false, false)).unwrap();
+        assert!(
+            extract_variants(&vcf_vj)
+                .iter()
+                .any(|r| r.starts_with("chr20\t120\t.\tA\tAG\t") && r.contains("\tPASS\t")),
+            "default parity unchanged:\n{vcf_vj}"
+        );
+
+        // 2. `--compat=off` WITHOUT `--hotspot`: BOTH <1% simplex indels receive `FILTER=MSI12`
+        let vcf_off_no_hs = run_core_vcf(&mk_dual_cfg(COMPAT_OFF, false, false)).unwrap();
+        assert!(
+            extract_variants(&vcf_off_no_hs)
+                .iter()
+                .any(|r| r.starts_with("chr20\t120\t.\tA\tAG\t") && r.contains("\tMSI12\t"))
+                && extract_variants(&vcf_off_no_hs)
+                    .iter()
+                    .any(|r| r.starts_with("chr3\t157\t.\tC\tCA\t") && r.contains("\tMSI12\t")),
+            "without --hotspot, <1% simplex ASXL1 and chr3 stutter both receive MSI12:\n{vcf_off_no_hs}"
+        );
+
+        // 3. `--compat=off` WITH `--hotspot`: <1% simplex *ASXL1* `c.1934dupG` is rescued to
+        //    `PASS` + `INFO/HOTSPOT`, while non-hotspot `chr3:157 C>CA` stays `FILTER=MSI12`!
+        let vcf_off_hs = run_core_vcf(&mk_dual_cfg(COMPAT_OFF, true, false)).unwrap();
+        assert!(
+            extract_variants(&vcf_off_hs).iter().any(|r| {
+                r.starts_with("chr20\t120\t.\tA\tAG\t")
+                    && r.contains("\tPASS\t")
+                    && r.contains(";HOTSPOT")
+            }),
+            "active --hotspot must rescue <1% simplex ASXL1 c.1934dupG from MSI12:\n{vcf_off_hs}"
+        );
+        assert!(
+            extract_variants(&vcf_off_hs).iter().any(|r| {
+                r.starts_with("chr3\t157\t.\tC\tCA\t")
+                    && r.contains("\tMSI12\t")
+                    && !r.contains("HOTSPOT")
+            }),
+            "non-hotspot 8<=MSI<=12 stutter must remain MSI12 when --hotspot is active:\n{vcf_off_hs}"
+        );
+        // Under `--pass-only`, ONLY rescued *ASXL1* `c.1934dupG` is emitted; `chr3` stutter is skipped:
+        let vcf_off_hs_po = run_core_vcf(&mk_dual_cfg(COMPAT_OFF, true, true)).unwrap();
+        let po_rows = extract_variants(&vcf_off_hs_po);
+        assert_eq!(
+            po_rows.len(),
+            1,
+            "expected sole PASS ASXL1 row:\n{vcf_off_hs_po}"
+        );
+        assert!(
+            po_rows[0].starts_with("chr20\t120\t.\tA\tAG\t")
+                && po_rows[0].contains("\tPASS\t")
+                && po_rows[0].contains(";HOTSPOT"),
+            "unexpected --pass-only row: {}",
+            po_rows[0]
+        );
+
+        // 4. Paired tumor-normal (`T|N` `--fisher --paired-strict`): *ASXL1* `PASS;HOTSPOT`, `chr3` `MSI12`
+        let mut paired_hs_cfg = mk_dual_cfg(COMPAT_OFF, true, false);
+        paired_hs_cfg.bam = format!("{}|{}", bam_sub1pct.display(), bam_wt_norm.display());
+        paired_hs_cfg.sample = "T|N".to_string();
+        paired_hs_cfg.fisher = true;
+        paired_hs_cfg.vcf_paired_strict = true;
+        let vcf_paired_hs = run_core_vcf(&paired_hs_cfg).unwrap();
+        assert!(
+            extract_variants(&vcf_paired_hs).iter().any(|r| {
+                r.starts_with("chr20\t120\t.\tA\tAG\t")
+                    && r.contains("\tPASS\t")
+                    && r.contains("STATUS=StrongSomatic;")
+                    && r.contains(";HOTSPOT")
+            }),
+            "paired somatic --hotspot must rescue <1% simplex ASXL1 c.1934dupG:\n{vcf_paired_hs}"
+        );
+        assert!(
+            extract_variants(&vcf_paired_hs)
+                .iter()
+                .any(|r| r.starts_with("chr3\t157\t.\tC\tCA\t") && r.contains("MSI12")),
+            "paired non-hotspot 8<=MSI<=12 stutter must keep MSI12:\n{vcf_paired_hs}"
+        );
+
+        // ------------------------------------------------------------------
+        // Part C (Staged Full-FASTA Real-BAM Gate on `scratch/g4/` GRCh38 + GRCh37):
+        // Exercises live `.fai` 24-contig auto-detection (`HotspotCatalog::from_config`) without
+        // preloaded `hotspot_catalog` across `builtin`, `builtin-solid`, and `builtin-heme`.
+        // ------------------------------------------------------------------
+        let grch38_fa = root.join("scratch/g4/ref/d1vd1/GRCh38.d1.vd1.fa");
+        let grch37_fa = root.join("scratch/g4/ref/grch37/human_g1k_v37.fasta");
+        let qgn1_umi = root.join("scratch/g4/v120/umi/SampleA_QGN1.umi.bam");
+        let ilm1_bam = root.join("scratch/g4/wave4/bam/SampleA_ILM1.bam");
+        let pf1_bam = root.join("scratch/g4/v120/umi/SRR6109255.tp53_duplex.bam");
+        if grch38_fa.is_file()
+            && grch37_fa.is_file()
+            && qgn1_umi.is_file()
+            && ilm1_bam.is_file()
+            && pf1_bam.is_file()
+        {
+            // C1. Full GRCh38 coordinate `<1%` simplex *ASXL1* `c.1934dupG` (`chr20:32434638 A>AG`):
+            //     `FILTER=MSI12` under `--hotspot=off` and `--hotspot=builtin-solid`, rescued to
+            //     `PASS;HOTSPOT` under `--hotspot=builtin-heme`!
+            let full_asxl1_bam = dir.path().join("full_grch38_asxl1_sub1pct.bam");
+            let mut full_recs = Vec::new();
+            for k in 0..110usize {
+                for &(qn, is_rev, st_local, cig, sq, ql) in &[asxl1_wt_fwd, asxl1_wt_rev] {
+                    full_recs.push(mk_contig_rec(
+                        &format!("{qn}_g38_{k}"),
+                        0,
+                        if is_rev {
+                            Flags::REVERSE_COMPLEMENTED
+                        } else {
+                            Flags::empty()
+                        },
+                        st_local + 32_434_518,
+                        cig,
+                        sq.to_vec(),
+                        ql.iter().map(|b| b.saturating_sub(33)).collect(),
+                        None,
+                    ));
+                }
+            }
+            for &(qn, is_rev, st_local, cig, sq, ql) in &[asxl1_ins_fwd, asxl1_ins_rev] {
+                full_recs.push(mk_contig_rec(
+                    qn,
+                    0,
+                    if is_rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    st_local + 32_434_518,
+                    cig,
+                    sq.to_vec(),
+                    ql.iter().map(|b| b.saturating_sub(33)).collect(),
+                    None,
+                ));
+            }
+            full_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            write_multi_contig_bam(&full_asxl1_bam, &[("chr20", 64_444_167)], full_recs).unwrap();
+
+            for (spec, exp_filter, exp_hs) in [
+                ("off", "MSI12", false),
+                ("builtin-solid", "MSI12", false),
+                ("builtin-heme", "PASS", true),
+                ("builtin", "PASS", true),
+            ] {
+                let vcf = run_core_vcf(&Config {
+                    reference: grch38_fa.to_string_lossy().into_owned(),
+                    bam: full_asxl1_bam.to_string_lossy().into_owned(),
+                    region: Some("chr20:32434540-32434740".to_string()),
+                    sample: "ASXL1_SUB1".to_string(),
+                    sample_explicit: true,
+                    min_reads: 2,
+                    freq: 0.005,
+                    af_threshold: 0.005,
+                    vcf_af: Some(VcfThreshold::new(0.005)),
+                    vcf_min_vd: Some(VcfThreshold::new(2)),
+                    compat: COMPAT_OFF,
+                    hotspot: parse_hotspot_spec(spec).unwrap(),
+                    ..Config::default()
+                })
+                .unwrap();
+                let row = extract_variants(&vcf)
+                    .into_iter()
+                    .find(|r| r.starts_with("chr20\t32434638\t.\tA\tAG\t"))
+                    .unwrap_or_else(|| panic!("missing ASXL1 row for --hotspot={spec}:\n{vcf}"));
+                assert_eq!(
+                    row.split('\t').nth(6),
+                    Some(exp_filter),
+                    "--hotspot={spec} unexpected FILTER on <1% ASXL1 c.1934dupG: {row}"
+                );
+                assert_eq!(
+                    row.contains(";HOTSPOT"),
+                    exp_hs,
+                    "--hotspot={spec} unexpected HOTSPOT tag on ASXL1: {row}"
+                );
+            }
+
+            // C2. Real `SampleA_QGN1.umi.bam` (*DNMT3A* CHIP `chr2:25234289 G>A`, `VD=2`) vs
+            //     `SampleA_ILM1.bam` (*PIK3CA* E545K solid driver `chr3:179218303 G>A`, `VD=2`) vs
+            //     `SRR6109255.tp53_duplex.bam` (*TP53* R175H shared driver `chr17:7675088 C>T`, `VD=1` duplex):
+            let run_ctdna_spec =
+                |bam: &std::path::Path, reg: &str, spec: &str, pstd_filter: bool| -> String {
+                    let mut c = Config::from_preset(WorkflowPreset::Ctdna);
+                    c.reference = grch38_fa.to_string_lossy().into_owned();
+                    c.bam = bam.to_string_lossy().into_owned();
+                    c.region = Some(reg.to_string());
+                    c.sample = "CTDNA".to_string();
+                    c.sample_explicit = true;
+                    c.vcf_min_depth = Some(VcfThreshold::new(10));
+                    c.vcf_pstd_filter = pstd_filter;
+                    c.hotspot = parse_hotspot_spec(spec).unwrap();
+                    run_core_vcf(&c).unwrap()
+                };
+            let dnmt_solid =
+                run_ctdna_spec(&qgn1_umi, "chr2:25234260-25234320", "builtin-solid", true);
+            let dnmt_heme =
+                run_ctdna_spec(&qgn1_umi, "chr2:25234260-25234320", "builtin-heme", true);
+            assert!(
+                !extract_variants(&dnmt_solid)
+                    .iter()
+                    .any(|r| r.starts_with("chr2\t25234289\t.\tG\tA\t")),
+                "builtin-solid must NOT rescue VD=2 DNMT3A CHIP clone under --preset ctdna:\n{dnmt_solid}"
+            );
+            assert!(
+                extract_variants(&dnmt_heme).iter().any(|r| {
+                    r.starts_with("chr2\t25234289\t.\tG\tA\t")
+                        && r.contains("\tPASS\t")
+                        && r.contains(";HOTSPOT")
+                }),
+                "builtin-heme must rescue VD=2 DNMT3A under --preset ctdna:\n{dnmt_heme}"
+            );
+
+            let pik_solid = run_ctdna_spec(
+                &ilm1_bam,
+                "chr3:179218280-179218330",
+                "builtin-solid",
+                false,
+            );
+            let pik_heme =
+                run_ctdna_spec(&ilm1_bam, "chr3:179218280-179218330", "builtin-heme", false);
+            assert!(
+                extract_variants(&pik_solid).iter().any(|r| {
+                    r.starts_with("chr3\t179218303\t.\tG\tA\t")
+                        && r.contains("\tPASS\t")
+                        && r.contains(";HOTSPOT")
+                }),
+                "builtin-solid must rescue VD=2 PIK3CA E545K solid driver:\n{pik_solid}"
+            );
+            assert!(
+                !extract_variants(&pik_heme)
+                    .iter()
+                    .any(|r| r.starts_with("chr3\t179218303\t.\tG\tA\t")),
+                "builtin-heme must NOT rescue solid-only PIK3CA E545K:\n{pik_heme}"
+            );
+
+            for shared_spec in ["builtin-solid", "builtin-heme"] {
+                let tp53_vcf = run_ctdna_spec(&pf1_bam, "chr17:7675050-7675130", shared_spec, true);
+                assert!(
+                    extract_variants(&tp53_vcf).iter().any(|r| {
+                        r.starts_with("chr17\t7675088\t.\tC\tT\t")
+                            && r.contains("\tPASS\t")
+                            && r.contains(";HOTSPOT")
+                    }),
+                    "{shared_spec} must retain shared TP53 R175H VD=1 duplex rescue:\n{tp53_vcf}"
+                );
+            }
+
+            // C3. Live GRCh37 `.fai` auto-detection against `human_g1k_v37.fasta` (`builtin-solid` vs `builtin-heme`):
+            let cat37_solid = HotspotCatalog::from_config(&Config {
+                reference: grch37_fa.to_string_lossy().into_owned(),
+                hotspot: parse_hotspot_spec("builtin-solid").unwrap(),
+                ..Config::default()
+            })
+            .unwrap()
+            .unwrap();
+            let cat37_heme = HotspotCatalog::from_config(&Config {
+                reference: grch37_fa.to_string_lossy().into_owned(),
+                hotspot: parse_hotspot_spec("builtin-heme").unwrap(),
+                ..Config::default()
+            })
+            .unwrap()
+            .unwrap();
+            assert!(cat37_solid.matches_cpra("7", 55_259_524, "T", "A")); // EGFR L861Q
+            assert!(!cat37_heme.matches_cpra("7", 55_259_524, "T", "A"));
+            assert!(!cat37_solid.matches_cpra("20", 31_022_441, "A", "AG")); // ASXL1 G646fs
+            assert!(cat37_heme.matches_cpra("20", 31_022_441, "A", "AG"));
+        }
+    }
 }

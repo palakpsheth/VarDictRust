@@ -72,13 +72,35 @@ import sys
 import urllib.request
 import zipfile
 
-# Source bitmask flags matching `hotspot_builtin.rs`
+# Source & lineage bitmask flags matching `hotspot_builtin.rs`
 SRC_CANCER_HOTSPOTS = 1 << 0  # 0x01 MSK CancerHotspots v2
 SRC_HOTSPOTS_3D = 1 << 1      # 0x02 3D-Hotspots
 SRC_CIVIC = 1 << 2            # 0x04 CIViC (CC0)
 SRC_CLINVAR = 1 << 3          # 0x08 NCBI ClinVar ONC/SCI (Public Domain)
 SRC_DOCM = 1 << 4             # 0x10 DoCM (CC BY 4.0)
 SRC_CHIP = 1 << 5             # 0x20 Clonal Hematopoiesis (CHIP)
+SRC_NON_CHIP_MASK = (
+    SRC_CANCER_HOTSPOTS | SRC_HOTSPOTS_3D | SRC_CIVIC | SRC_CLINVAR | SRC_DOCM
+)
+LINEAGE_SOLID = 1 << 6        # 0x40 Solid-tumor catalog (--hotspot=builtin-solid)
+LINEAGE_HEME = 1 << 7         # 0x80 Hematologic / myeloid / CHIP catalog (--hotspot=builtin-heme)
+
+# Hematologic / myeloid / CHIP-restricted genes tagged strictly `LINEAGE_HEME` (`0x80`)
+# so `--hotspot=builtin-solid` never rescues background WBC CHIP clones on solid-tumor cfDNA.
+HEME_RESTRICTED_GENES: frozenset[str] = frozenset({
+    "DNMT3A", "TET2", "ASXL1", "ASXL2", "JAK2", "SF3B1", "SRSF2", "U2AF1", "U2AF2", "ZRSR2",
+    "PPM1D", "CALR", "MPL", "NPM1", "FLT3", "CEBPA", "RUNX1", "CSF3R", "ETNK1", "SETBP1",
+    "CBL", "CBLB", "BCOR", "BCORL1", "CUX1", "ETV6", "GATA1", "GATA2", "IKZF1", "IKZF2", "IKZF3",
+    "PHF6", "PRPF8", "PRPF40B", "SF1", "SF3A1", "LUC7L2", "SH2B3", "BRCC3", "YLPM1", "ZBTB33",
+    "SRCAP",
+})
+
+# Shared pan-cancer + hematologic driver genes tagged `LINEAGE_SOLID | LINEAGE_HEME` (`0xC0`).
+SHARED_PANCANCER_HEME_GENES: frozenset[str] = frozenset({
+    "TP53", "KRAS", "NRAS", "BRAF", "IDH1", "IDH2", "KIT", "PTPN11", "EZH2", "PTEN", "NF1",
+    "CREBBP", "EP300", "KDM6A", "STAG2", "GATA3", "GNAS", "CTCF", "RAD21", "SMC1A", "SMC3",
+    "WT1", "KMT2A", "KMT2D", "MYC", "MYD88", "BTK", "NOTCH1", "STAT3",
+})
 
 # Maximum allele length (bp) included in exact static CPRA table (large SVs excluded).
 MAX_ALLELE_LEN = 200
@@ -731,6 +753,64 @@ def load_genepred_cds(
     return by_tx, by_gene
 
 
+def load_lineage_gene_spans(path: Path) -> dict[int, list[tuple[int, int, str]]]:
+    """Load merged 1-based closed coding transcript spans `(start1, end1, gene)` for lineage tagging."""
+    tracked = HEME_RESTRICTED_GENES | SHARED_PANCANCER_HEME_GENES
+    by_cg: dict[tuple[int, str], list[tuple[int, int]]] = defaultdict(list)
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
+        for ln in fh:
+            p = ln.rstrip("\n").split("\t")
+            if len(p) < 15:
+                continue
+            cid = CHROM_TO_ID.get(p[2])
+            gene = p[12]
+            if cid is None or gene not in tracked:
+                continue
+            if int(p[7]) <= int(p[6]):
+                continue
+            tx_s1 = int(p[4]) + 1
+            tx_e1 = int(p[5])
+            if tx_s1 <= tx_e1:
+                by_cg[(cid, gene)].append((tx_s1, tx_e1))
+    out: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+    for (cid, gene), ivs in by_cg.items():
+        ivs.sort()
+        merged = [ivs[0]]
+        for s1, e1 in ivs[1:]:
+            if s1 <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e1))
+            else:
+                merged.append((s1, e1))
+        for s1, e1 in merged:
+            out[cid].append((s1, e1, gene))
+    return out
+
+
+def attach_lineage_bits(
+    entries: list[tuple[int, int, str, str, int]],
+    lineage_spans: dict[int, list[tuple[int, int, str]]],
+) -> list[tuple[int, int, str, str, int]]:
+    """Classify each entry into `LINEAGE_SOLID` (`0x40`), `LINEAGE_HEME` (`0x80`), or both (`0xC0`)."""
+    tagged: list[tuple[int, int, str, str, int]] = []
+    for cid, pos1, ref, alt, src_mask in entries:
+        end1 = pos1 + len(ref) - 1
+        genes = {
+            g
+            for s1, e1, g in lineage_spans.get(cid, ())
+            if s1 <= end1 and pos1 <= e1
+        }
+        if (src_mask & SRC_NON_CHIP_MASK) == 0 or (genes & HEME_RESTRICTED_GENES):
+            lin = LINEAGE_HEME
+        elif (genes & SHARED_PANCANCER_HEME_GENES) or (
+            (src_mask & SRC_CHIP) != 0 and (src_mask & SRC_NON_CHIP_MASK) != 0
+        ):
+            lin = LINEAGE_SOLID | LINEAGE_HEME
+        else:
+            lin = LINEAGE_SOLID
+        tagged.append((cid, pos1, ref, alt, src_mask | lin))
+    return tagged
+
+
 def build_coding_pos_index(
     by_gene: dict[str, list[TranscriptCDS]], fasta: FaiFasta, target_positions: set[tuple[int, int]]
 ) -> dict[tuple[int, int], list[tuple[TranscriptCDS, int]]]:
@@ -1096,10 +1176,12 @@ def format_rust_catalog(
 //! # Quality Scrubbing & Reference Verification Summary
 //! - **GRCh38 (`GRCh38.d1.vd1.fa`):** `{len(entries_38)}` alleles (`CancerHotspots={src_counts_38[SRC_CANCER_HOTSPOTS]}`,
 //!   `3D-Hotspots={src_counts_38[SRC_HOTSPOTS_3D]}`, `CIViC={src_counts_38[SRC_CIVIC]}`,
-//!   `ClinVar={src_counts_38[SRC_CLINVAR]}`, `DoCM={src_counts_38[SRC_DOCM]}`, `CHIP={src_counts_38[SRC_CHIP]}`).
+//!   `ClinVar={src_counts_38[SRC_CLINVAR]}`, `DoCM={src_counts_38[SRC_DOCM]}`, `CHIP={src_counts_38[SRC_CHIP]}`;
+//!   `builtin-solid={src_counts_38[LINEAGE_SOLID]}`, `builtin-heme={src_counts_38[LINEAGE_HEME]}`).
 //! - **GRCh37 (`human_g1k_v37.fasta`):** `{len(entries_37)}` alleles (`CancerHotspots={src_counts_37[SRC_CANCER_HOTSPOTS]}`,
 //!   `3D-Hotspots={src_counts_37[SRC_HOTSPOTS_3D]}`, `CIViC={src_counts_37[SRC_CIVIC]}`,
-//!   `ClinVar={src_counts_37[SRC_CLINVAR]}`, `DoCM={src_counts_37[SRC_DOCM]}`, `CHIP={src_counts_37[SRC_CHIP]}`).
+//!   `ClinVar={src_counts_37[SRC_CLINVAR]}`, `DoCM={src_counts_37[SRC_DOCM]}`, `CHIP={src_counts_37[SRC_CHIP]}`;
+//!   `builtin-solid={src_counts_37[LINEAGE_SOLID]}`, `builtin-heme={src_counts_37[LINEAGE_HEME]}`).
 //! - Scrubbed non-coding/splice/invalid codon expansions (input rows): `{scrub_stats['noncoding_codon_scrubbed']}`.
 //! - Scrubbed silent `p.X=X` / synonymous SNVs (input + per-assembly: `GRCh38={scrub_stats['silent_scrubbed_GRCh38']}`, `GRCh37={scrub_stats['silent_scrubbed_GRCh37']}`, total=`{scrub_stats['silent_scrubbed']}`).
 //! - Scrubbed ClinVar `Benign`/`Likely_benign` / `Tier_IV` alleles (`GRCh38={scrub_stats['benign_scrubbed_GRCh38']}`, `GRCh37={scrub_stats['benign_scrubbed_GRCh37']}`).
@@ -1124,6 +1206,12 @@ pub const SRC_CHIP: u8 = 1 << 5;
 /// Union bitmask of all 6 built-in curated hotspot sources.
 pub const SRC_ALL_MASK: u8 =
     SRC_CANCER_HOTSPOTS | SRC_HOTSPOTS_3D | SRC_CIVIC | SRC_CLINVAR | SRC_DOCM | SRC_CHIP;
+/// Lineage bitmask: solid-tumor somatic hotspot catalog (`--hotspot=builtin-solid`, `0x40`).
+pub const LINEAGE_SOLID: u8 = 1 << 6;
+/// Lineage bitmask: hematologic / myeloid / CHIP hotspot catalog (`--hotspot=builtin-heme`, `0x80`).
+pub const LINEAGE_HEME: u8 = 1 << 7;
+/// Union bitmask of all built-in lineage flags (`LINEAGE_SOLID | LINEAGE_HEME`, `0xC0`).
+pub const LINEAGE_ALL_MASK: u8 = LINEAGE_SOLID | LINEAGE_HEME;
 
 /// Supported human reference assemblies for the built-in hotspot catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1204,7 +1292,7 @@ pub struct BuiltinHotspot {{
     pub ref_allele: &'static str,
     /// Uppercase `[ACGT]+` alternate allele (`alt_allele != ref_allele`).
     pub alt_allele: &'static str,
-    /// Bitmask of contributing peer-reviewed sources (`SRC_*`).
+    /// Bitmask of contributing peer-reviewed sources (`SRC_*`, bits `0..=5`) and lineage flags (`LINEAGE_*`, bits `6..=7`).
     pub source_mask: u8,
 }}
 
@@ -1429,11 +1517,15 @@ mod tests {{
                 entry.ref_allele, entry.alt_allele,
                 "ref==alt at {{i}}: {{entry:?}}"
             );
-            assert_ne!(entry.source_mask, 0, "empty source_mask at {{i}}");
-            assert_eq!(
-                entry.source_mask & !SRC_ALL_MASK,
+            assert_ne!(
+                entry.source_mask & SRC_ALL_MASK,
                 0,
-                "unknown source bit at {{i}}"
+                "empty source bits at {{i}}: {{entry:?}}"
+            );
+            assert_ne!(
+                entry.source_mask & LINEAGE_ALL_MASK,
+                0,
+                "empty lineage bits at {{i}}: {{entry:?}}"
             );
             union_mask |= entry.source_mask;
             if i > 0 {{
@@ -1447,8 +1539,9 @@ mod tests {{
             }}
         }}
         assert_eq!(
-            union_mask, SRC_ALL_MASK,
-            "all 6 curated sources must contribute to {{assembly:?}} (got 0x{{union_mask:02X}})"
+            union_mask,
+            SRC_ALL_MASK | LINEAGE_ALL_MASK,
+            "all 6 curated sources and both lineage flags must contribute to {{assembly:?}} (got 0x{{union_mask:02X}})"
         );
     }}
 
@@ -1475,6 +1568,30 @@ mod tests {{
             let b37 = chrom_id_to_b37(cid).expect("canonical b37");
             assert!(contains_builtin(BuiltinAssembly::Grch38, ucsc, pos1, r, a));
             assert!(contains_builtin(BuiltinAssembly::Grch38, b37, pos1, r, a));
+        }}
+        // Lineage bitmask partitioning: solid-only drivers = 0x40, CHIP/heme-only = 0x80, shared = 0xC0.
+        for &(cid, pos1, r, a, exp_lin) in &[
+            (7u8, 55_191_822u32, "T", "G", LINEAGE_SOLID),
+            (3, 179_234_297, "A", "G", LINEAGE_SOLID),
+            (17, 39_724_728, "A", "AGCATACGTGATG", LINEAGE_SOLID),
+            (2, 25_234_373, "C", "T", LINEAGE_HEME),
+            (9, 5_073_770, "G", "T", LINEAGE_HEME),
+            (20, 32_434_638, "A", "AG", LINEAGE_HEME),
+            (2, 197_402_110, "T", "C", LINEAGE_HEME),
+            (17, 76_736_877, "G", "T", LINEAGE_HEME),
+            (5, 171_410_539, "C", "CTCTG", LINEAGE_HEME),
+            (17, 7_674_220, "C", "T", LINEAGE_SOLID | LINEAGE_HEME),
+            (12, 25_245_350, "C", "T", LINEAGE_SOLID | LINEAGE_HEME),
+            (7, 140_753_336, "A", "T", LINEAGE_SOLID | LINEAGE_HEME),
+            (2, 208_248_388, "C", "T", LINEAGE_SOLID | LINEAGE_HEME),
+        ] {{
+            let entry = lookup_builtin_by_id(BuiltinAssembly::Grch38, cid, pos1, r, a)
+                .expect("canonical GRCh38 lineage check entry");
+            assert_eq!(
+                entry.source_mask & LINEAGE_ALL_MASK,
+                exp_lin,
+                "unexpected GRCh38 lineage mask for cid={{cid}}:{{pos1}} {{r}}>{{a}}"
+            );
         }}
     }}
 
@@ -1536,6 +1653,29 @@ mod tests {{
                 r,
                 a
             ));
+        }}
+        for &(ch, pos1, r, a, exp_lin) in &[
+            ("7", 55_259_515u32, "T", "G", LINEAGE_SOLID),
+            ("3", 178_952_085, "A", "G", LINEAGE_SOLID),
+            ("17", 37_880_981, "A", "AGCATACGTGATG", LINEAGE_SOLID),
+            ("2", 25_457_242, "C", "T", LINEAGE_HEME),
+            ("9", 5_073_770, "G", "T", LINEAGE_HEME),
+            ("20", 31_022_441, "A", "AG", LINEAGE_HEME),
+            ("2", 198_266_834, "T", "C", LINEAGE_HEME),
+            ("17", 74_732_959, "G", "T", LINEAGE_HEME),
+            ("5", 170_837_543, "C", "CTCTG", LINEAGE_HEME),
+            ("17", 7_577_538, "C", "T", LINEAGE_SOLID | LINEAGE_HEME),
+            ("12", 25_398_284, "C", "T", LINEAGE_SOLID | LINEAGE_HEME),
+            ("7", 140_453_136, "A", "T", LINEAGE_SOLID | LINEAGE_HEME),
+            ("2", 209_113_112, "C", "T", LINEAGE_SOLID | LINEAGE_HEME),
+        ] {{
+            let entry = lookup_builtin(BuiltinAssembly::Grch37, ch, pos1, r, a)
+                .expect("canonical GRCh37 lineage check entry");
+            assert_eq!(
+                entry.source_mask & LINEAGE_ALL_MASK,
+                exp_lin,
+                "unexpected GRCh37 lineage mask for {{ch}}:{{pos1}} {{r}}>{{a}}"
+            );
         }}
     }}
 
@@ -1637,6 +1777,8 @@ def main() -> int:
     print("[2/7] Loading GENCODE v19 (GRCh37) & v46 (GRCh38) CDS transcript models...")
     tx37_by_id, tx37_by_gene = load_genepred_cds(args.cache_dir / "wgEncodeGencodeCompV19.txt.gz")
     tx38_by_id, tx38_by_gene = load_genepred_cds(args.cache_dir / "wgEncodeGencodeCompV46.txt.gz")
+    lin_spans_37 = load_lineage_gene_spans(args.cache_dir / "wgEncodeGencodeCompV19.txt.gz")
+    lin_spans_38 = load_lineage_gene_spans(args.cache_dir / "wgEncodeGencodeCompV46.txt.gz")
     print(f"      GENCODE v19: {len(tx37_by_id)} coding tx ({len(tx37_by_gene)} genes); "
           f"v46: {len(tx38_by_id)} coding tx ({len(tx38_by_gene)} genes)")
 
@@ -2094,13 +2236,19 @@ def main() -> int:
             kept.append((cid, pos1, ref, alt, mask))
         return kept
 
-    entries_38 = scrub_catalog(
-        cat38, curated_exact_38, deny_ben_38, deny_af_38, deny_ben_37, deny_af_37,
-        lift_38_to_37, fa37, fa38, tx38_by_gene, "GRCh38",
+    entries_38 = attach_lineage_bits(
+        scrub_catalog(
+            cat38, curated_exact_38, deny_ben_38, deny_af_38, deny_ben_37, deny_af_37,
+            lift_38_to_37, fa37, fa38, tx38_by_gene, "GRCh38",
+        ),
+        lin_spans_38,
     )
-    entries_37 = scrub_catalog(
-        cat37, curated_exact_37, deny_ben_37, deny_af_37, deny_ben_38, deny_af_38,
-        lift_37_to_38, fa38, fa37, tx37_by_gene, "GRCh37",
+    entries_37 = attach_lineage_bits(
+        scrub_catalog(
+            cat37, curated_exact_37, deny_ben_37, deny_af_37, deny_ben_38, deny_af_38,
+            lift_37_to_38, fa38, fa37, tx37_by_gene, "GRCh37",
+        ),
+        lin_spans_37,
     )
 
     fa38.close()
@@ -2119,7 +2267,16 @@ def main() -> int:
             print(f"  - {m}", file=sys.stderr)
         return 1
 
-    all_bits = (SRC_CANCER_HOTSPOTS, SRC_HOTSPOTS_3D, SRC_CIVIC, SRC_CLINVAR, SRC_DOCM, SRC_CHIP)
+    all_bits = (
+        SRC_CANCER_HOTSPOTS,
+        SRC_HOTSPOTS_3D,
+        SRC_CIVIC,
+        SRC_CLINVAR,
+        SRC_DOCM,
+        SRC_CHIP,
+        LINEAGE_SOLID,
+        LINEAGE_HEME,
+    )
     src_counts_38 = {b: sum(1 for *_, m in entries_38 if m & b) for b in all_bits}
     src_counts_37 = {b: sum(1 for *_, m in entries_37 if m & b) for b in all_bits}
     input_digests = [(fn, sha256_file(args.cache_dir / fn)) for fn, _ in UPSTREAM_FILES]

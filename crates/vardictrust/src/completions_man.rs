@@ -247,7 +247,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(out, "            --hotspot)")?;
     writeln!(
         out,
-        "                COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"builtin off\" -- \"${{val}}\") $(compgen -P \"${{prefix}}\" -f -- \"${{val}}\") )"
+        "                COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"builtin builtin-solid builtin-heme off\" -- \"${{val}}\") $(compgen -P \"${{prefix}}\" -f -- \"${{val}}\") )"
     )?;
     writeln!(out, "                return 0")?;
     writeln!(out, "                ;;")?;
@@ -371,7 +371,7 @@ fn zsh_value_spec(arg: &clap::Arg) -> String {
         "completions" => "(bash zsh fish)",
         "reference" | "bam" | "output" | "stats_json" => "_files",
         "hotspot" => {
-            "{_alternative \"keywords:hotspot mode:(builtin off)\" \"files:hotspot file:_files\"}"
+            "{_alternative \"keywords:hotspot mode:(builtin builtin-solid builtin-heme off)\" \"files:hotspot file:_files\"}"
         }
         "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off)",
         "preset" => "(wgs wes amplicon ctdna hifi ont)",
@@ -514,7 +514,7 @@ fn write_fish_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
             "validation_stringency" => line.push_str(" -f -a 'SILENT LENIENT'"),
             "debug_print" => line.push_str(" -f -a 'OUT ERR'"),
             "reference" | "bam" | "output" | "stats_json" => line.push_str(" -F"),
-            "hotspot" => line.push_str(" -F -a 'builtin off'"),
+            "hotspot" => line.push_str(" -F -a 'builtin builtin-solid builtin-heme off'"),
             _ if arg_min_values(arg) > 0 => line.push_str(" -f"),
             _ => {}
         }
