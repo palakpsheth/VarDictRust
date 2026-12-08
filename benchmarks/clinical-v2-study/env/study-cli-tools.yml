@@ -6,9 +6,10 @@
 #     -p "$STUDY_CACHE_DIR/conda-cli" -f benchmarks/clinical-v2-study/env/study-cli-tools.yml
 # Reuses /home/palak/miniconda3/envs/{g4-tools,truvari-env}/bin read-only
 # (samtools, bcftools, bedtools, bwa, rtg-tools, fgumi, truvari).
-# Note: aardvark=0.10.5 (PacificBiosciences/aardvark) and ferro-hgvs
-# (fulcrumgenomics/ferro-hgvs) are installed directly from bioconda here;
-# official Linux x86_64 GitHub release tarballs are available as fallbacks if offline/pinned.
+# Note: aardvark>=1.3.0 (PacificBiosciences/aardvark, adding phase-compare + ~30x faster
+# compare + --enable-hpc-basepair-metrics) and ferro-hgvs (fulcrumgenomics/ferro-hgvs) are
+# pinned here; if Bioconda lags v1.3.0, Task 1 installs the verified official Linux x86_64
+# release tarball (aardvark-v1.3.0-x86_64-unknown-linux-gnu.tar.gz, md5sum -c aardvark.md5).
 name: study-cli-tools
 channels:
   - conda-forge
@@ -27,5 +28,5 @@ dependencies:
   - filt3r
   - msisensor-pro
   - ont-modkit
-  - aardvark=0.10.5
+  - aardvark>=1.3.0
   - ferro-hgvs
