@@ -3,7 +3,7 @@
 # packaging/bioconda/prepare_bioconda_pr.sh
 # Automates preparing a pull request to github.com/bioconda/bioconda-recipes.
 # Computes the release tarball SHA256 checksum and updates meta.yaml
-# (including the v1.1.0+ pure-MIT license & v1.2.0+ 50-switch/preset/hotspot/orientation-bias/noise-model/methylation metadata update).
+# (including the v1.1.0+ pure-MIT license & v1.2.0 50-switch / v1.2.1+ 53-switch/preset/hotspot/orientation-bias/noise-model/methylation metadata update).
 # Fails loudly per Rule 0/0b if the tag does not exist on GitHub.
 # =============================================================================
 set -euo pipefail
@@ -108,7 +108,7 @@ replacements = [
 ]
 
 if ver_tuple >= (1, 2, 0):
-    n_switches = 50
+    n_switches = 53 if ver_tuple >= (1, 2, 1) else 50
     v12_description = (
         "\\g<1>"
         "    VarDictRust is a fast, memory-safe Rust somatic and germline variant caller\n"

@@ -700,7 +700,11 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn(f"sha256: {'d4' * 32}", txt_def)
             self.assertIn("  license: MIT\n", txt_def)
             default_ver_tuple = tuple(int(x) for x in default_ver.split("."))
-            expected_def_switches = "50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches"
+            expected_def_switches = (
+                "53 switches"
+                if default_ver_tuple >= (1, 2, 1)
+                else ("50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches")
+            )
             self.assertIn(expected_def_switches, txt_def)
             self.assertIn("--compat=v1.1|v1.2|off", txt_def)
             self.assertIn("fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop", txt_def)
@@ -713,7 +717,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn(f"Update vardictrust to {default_ver}", r_def.stdout)
             self.assertNotIn("add-vardictrust", r_def.stdout)
 
-            # 1c) Both explicit 1.2.0 and >= 1.2.1 emit 50 switches (untagged v1.2.0 ships all 50 CompatProfile switches)
+            # 1c) Explicit 1.2.0 emits 50 switches while >= 1.2.1 emits 53 switches
             r120 = subprocess.run(
                 [
                     "bash",
@@ -757,7 +761,8 @@ class TestBiocondaRecipe(unittest.TestCase):
             )
             self.assertEqual(r121.returncode, 0, f"prepare_bioconda_pr.sh 1.2.1 failed:\n{r121.stderr}")
             txt121 = tmp_meta.read_text(encoding="utf-8")
-            self.assertIn("50 switches", txt121)
+            self.assertIn("53 switches", txt121)
+            self.assertNotIn("50 switches", txt121)
             self.assertNotIn("42 switches", txt121)
 
             # 2) 1.1.0 transitions cleanly to pure MIT + 32 switches + presets + -sp

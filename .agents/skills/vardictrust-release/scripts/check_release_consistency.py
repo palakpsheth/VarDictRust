@@ -294,7 +294,7 @@ EXPECTED_CLI_HEADINGS = (
     "7. Performance & Concurrency",
 )
 EXPECTED_CLI_FLAG_COUNT = 96
-EXPECTED_COMPAT_SWITCH_COUNT = 50
+EXPECTED_COMPAT_SWITCH_COUNT = 53
 
 
 def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None:
@@ -502,8 +502,8 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         errors,
     )
 
-    # 50-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2 & Switch 50 synchronization across docs
-    stale_switch_tok = r"(?:`?(?:41|42|48|49)`?|`?(?:43|44|45|46|47)`?)"
+    # 53-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, & Switches 51-53 synchronization across docs
+    stale_switch_tok = r"(?:`?(?:41|42|48|49|50|51|52)`?|`?(?:43|44|45|46|47)`?)"
     stale_41_switch_re = (
         rf"(?<![0-9–-]){stale_switch_tok}\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
         rf"|(?<![0-9–-]){stale_switch_tok}-switch\b"
@@ -525,6 +525,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             "continuous_pstd_qstd",
             "sv_downstream_vcf_interop",
             "tile_span_100k",
+            "consensus_n_exempt_with_include_n",
+            "complex_non_conflicting_ref_depth",
+            "pileup_left_align_sort_and_seam",
         ):
             require_regex(
                 repo_root,
@@ -537,7 +540,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             compat_doc,
             stale_41_switch_re,
-            f"{compat_doc} stale 41/42/48/49 CompatProfile switch count (41–49 forbidden; expected {n_switches})",
+            f"{compat_doc} stale 41/42/48/49/50/51/52 CompatProfile switch count (41–52 forbidden; expected {n_switches})",
             errors,
         )
     for extra_switch_doc in (
@@ -551,7 +554,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             extra_switch_doc,
             stale_41_switch_re,
-            f"{extra_switch_doc} stale 41/42/48/49 CompatProfile switch count (41–49 forbidden; expected {n_switches})",
+            f"{extra_switch_doc} stale 41/42/48/49/50/51/52 CompatProfile switch count (41–52 forbidden; expected {n_switches})",
             errors,
         )
     citation_cff_text = read_text(repo_root, "CITATION.cff", errors)
@@ -597,7 +600,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         repo_root,
         "wiki/Home.md",
         stale_41_switch_re + rf"|\ball\s+{stale_switch_tok}\b",
-        f"wiki/Home.md stale 41/42/48/49 CompatProfile switch count (41–49 forbidden; expected {n_switches})",
+        f"wiki/Home.md stale 41/42/48/49/50/51/52 CompatProfile switch count (41–52 forbidden; expected {n_switches})",
         errors,
     )
 
@@ -1344,7 +1347,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 96-flag / 7-group, 50-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 96-flag / 7-group, 53-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
