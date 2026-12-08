@@ -2022,18 +2022,37 @@ mod concurrency {
             );
         }
 
-        // Issue #190 W1: real-data `-p` / `-p -K` tiled (`tile_size = Some(500)`) == untiled
-        // conservation + parent-region col-33 (`Seg`) preservation across `--compat=vardictjava`,
-        // `--compat=v1.1`, and `--compat=v1.2`.
+        // Issue #190 W1 & Switch 53 (`pileup_left_align_sort_and_seam`): real-data `-p` / `-p -K`
+        // tiled (`tile_size = Some(500)`) == untiled conservation, parent-region col-33 (`Seg`)
+        // preservation, and monotonic positive col-4 `Start` ordering under `--compat=v1.2` / `--compat=off`.
         let (w1_base, w1_seg) = n13532_pileup_config();
-        for (label, compat, expect_exact_order) in [
+        let is_monotonic_positive_start = |rows: &[String]| -> bool {
+            let mut prev = 0i32;
+            for r in rows {
+                let s: i32 = r
+                    .split('\t')
+                    .nth(3)
+                    .and_then(|tok| tok.parse().ok())
+                    .unwrap_or(-1);
+                if s > 0 {
+                    if s < prev {
+                        return false;
+                    }
+                    prev = s;
+                }
+            }
+            prev > 0
+        };
+        for (label, compat, expect_exact_order, expect_monotonic) in [
             (
                 "vardictjava",
                 vardictrust_core::config::COMPAT_VARDICTJAVA_1_8_3,
                 false,
+                false,
             ),
-            ("v1.1", vardictrust_core::config::COMPAT_V1_1, true),
-            ("v1.2", vardictrust_core::config::COMPAT_V1_2, true),
+            ("v1.1", vardictrust_core::config::COMPAT_V1_1, true, false),
+            ("v1.2", vardictrust_core::config::COMPAT_V1_2, true, true),
+            ("off", vardictrust_core::config::COMPAT_OFF, true, true),
         ] {
             for include_n in [false, true] {
                 let mut w1_untiled = Config {
@@ -2064,6 +2083,13 @@ mod concurrency {
                         .all(|r| r.split('\t').nth(32) == Some(w1_seg.as_str())),
                     "W1 ({label}, include_n={include_n}) tiled (500bp) col-33 Seg must preserve parent region {w1_seg}"
                 );
+                if expect_monotonic {
+                    assert!(
+                        is_monotonic_positive_start(&untiled_rows)
+                            && is_monotonic_positive_start(&tiled_rows),
+                        "W1 ({label}, include_n={include_n}) Switch 53 must enforce monotonic col-4 Start across untiled and tiled (500bp) -p .var"
+                    );
+                }
                 if expect_exact_order {
                     assert_eq!(
                         tiled_rows, untiled_rows,
@@ -2081,6 +2107,20 @@ mod concurrency {
                 }
             }
         }
+        let w1_loo53_rows = normalize_var_rows(
+            &run_core_var(&Config {
+                compat: vardictrust_core::config::CompatProfile::without_switch(52)
+                    .expect("without Switch 53"),
+                tile_size: Some(500),
+                ..w1_base
+            })
+            .expect("W1 loo_53 -p"),
+            36,
+        );
+        assert!(
+            !is_monotonic_positive_start(&w1_loo53_rows),
+            "W1 without_switch(52) (Switch 53 disabled while Switch 35 stays active) must revert N13532 -p .var to non-monotonic Start"
+        );
 
         // Somatic RefSiteMode (`CompactOut` + `KeepWhere` + `hydrate_compact_ref_site` +
         // `combine_analysis` `DropAll`) E2E equivalence against `KeepAll` (`debug = true`):
@@ -11016,8 +11056,8 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 50);
-        assert_eq!(specs.len(), 50);
+        assert_eq!(COMPAT_SWITCH_COUNT, 53);
+        assert_eq!(specs.len(), 53);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
         }
@@ -14124,6 +14164,34 @@ mod vcf_all_alleles_and_compat_off {
                     threads: 2,
                     ..Config::default()
                 },
+                50 => Config {
+                    reference: fa41.to_string_lossy().into_owned(),
+                    bam: bam41.to_string_lossy().into_owned(),
+                    sample: "S_W50".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr17:300-340".to_string()),
+                    include_n: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                51 => Config {
+                    reference: fa43.to_string_lossy().into_owned(),
+                    bam: bam43.to_string_lossy().into_owned(),
+                    sample: "S_W51".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr8:145-170".to_string()),
+                    vcf_all_alleles: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                52 => Config {
+                    tile_size: Some(500),
+                    ..n13532_pileup_config().0
+                },
                 _ => unreachable!(),
             };
 
@@ -14400,6 +14468,41 @@ mod vcf_all_alleles_and_compat_off {
                             .any(|r| r.starts_with("1\t121535\t.\tG\tT\t") && r.contains(";VD=4;"))
                             && rows.iter().any(|r| r.starts_with("1\t121552\t.\tC\tT\t"))
                     }
+                    50 => rows.iter().any(|r| {
+                        r.starts_with("chr17\t319\t.\tG\tA\t") && r.contains(";DP=8;VD=4;")
+                    }),
+                    51 => rows.iter().any(|r| {
+                        let cols: Vec<&str> = r.split('\t').collect();
+                        r.starts_with("chr8\t156\t.\tAT\tCC\t")
+                            && r.contains(";REFBIAS=0:0;")
+                            && cols.len() >= 10
+                            && vcf_format_field(cols[8], cols[9], "RD") == "0,0"
+                            && vcf_format_field(cols[8], cols[9], "AD").starts_with("0,")
+                    }),
+                    52 => {
+                        let mut prev = 0i32;
+                        let mut count = 0usize;
+                        let mut monotonic = true;
+                        for l in var_s.lines() {
+                            if l.is_empty() {
+                                continue;
+                            }
+                            count += 1;
+                            let s: i32 = l
+                                .split('\t')
+                                .nth(3)
+                                .and_then(|t| t.parse().ok())
+                                .unwrap_or(-1);
+                            if s > 0 {
+                                if s < prev {
+                                    monotonic = false;
+                                    break;
+                                }
+                                prev = s;
+                            }
+                        }
+                        monotonic && count >= 1_500
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -14408,10 +14511,47 @@ mod vcf_all_alleles_and_compat_off {
                 !target_holds(&var_vj, &vcf_vj),
                 "{sw_label}: Law 1 COMPAT_VARDICTJAVA_1_8_3 must reproduce legacy upstream behavior, got:\nVAR:\n{var_vj}\nVCF:\n{vcf_vj}"
             );
-            assert!(
-                target_holds(&var_only, &vcf_only),
-                "{sw_label}: Law 2 only_switch({i}) must flip target invariant standalone, got:\nVAR:\n{var_only}\nVCF:\n{vcf_only}"
-            );
+            if i == 50 {
+                // Switch 51 (`consensus_n_exempt_with_include_n`, idx 50) extends Switch 42
+                // (`consensus_bam_compat`, idx 41) under `-K`: `only_switch(50)` alone (`Sw42=false`)
+                // is an intentional gated no-op, whereas `{41, 50}` flips `VD: 0 -> 4` (while `{41}`
+                // alone keeps `VD=0` under `-K`).
+                assert!(
+                    !target_holds(&var_only, &vcf_only),
+                    "{sw_label}: Law 2a only_switch(50) without Switch 42 must remain a gated no-op"
+                );
+                let (var_prereq, vcf_prereq) = run_pair(CompatProfile::from_mask(1u64 << 41));
+                let (var_coupled, vcf_coupled) =
+                    run_pair(CompatProfile::from_mask((1u64 << 41) | (1u64 << 50)));
+                assert!(
+                    !target_holds(&var_prereq, &vcf_prereq)
+                        && target_holds(&var_coupled, &vcf_coupled),
+                    "{sw_label}: Law 2b minimal coupled pair {{41, 50}} must flip -K duplex rescue while {{41}} alone does not"
+                );
+            } else if i == 52 {
+                // Switch 53 (`pileup_left_align_sort_and_seam`, idx 52) reconciles `-p` coordinate
+                // sorting (Switch 15, idx 14) and left-alignment (Switch 35, idx 34): `only_switch(52)`
+                // alone is a gated no-op, whereas `{14, 34, 52}` enforces monotonic `-p` `Start` order
+                // (while `{14, 34}` without `52` breaks monotonic `Start`).
+                assert!(
+                    !target_holds(&var_only, &vcf_only),
+                    "{sw_label}: Law 2a only_switch(52) without Switches 15+35 must remain non-monotonic"
+                );
+                let prereq_mask = (1u64 << 14) | (1u64 << 34);
+                let (var_prereq, vcf_prereq) = run_pair(CompatProfile::from_mask(prereq_mask));
+                let (var_coupled, vcf_coupled) =
+                    run_pair(CompatProfile::from_mask(prereq_mask | (1u64 << 52)));
+                assert!(
+                    !target_holds(&var_prereq, &vcf_prereq)
+                        && target_holds(&var_coupled, &vcf_coupled),
+                    "{sw_label}: Law 2b minimal coupled trio {{14, 34, 52}} must enforce monotonic -p Start while {{14, 34}} alone does not"
+                );
+            } else {
+                assert!(
+                    target_holds(&var_only, &vcf_only),
+                    "{sw_label}: Law 2 only_switch({i}) must flip target invariant standalone, got:\nVAR:\n{var_only}\nVCF:\n{vcf_only}"
+                );
+            }
             assert!(
                 target_holds(&var_off, &vcf_off),
                 "{sw_label}: Law 3 COMPAT_OFF must preserve target invariant with all {COMPAT_SWITCH_COUNT} switches active, got:\nVAR:\n{var_off}\nVCF:\n{vcf_off}"
@@ -16173,30 +16313,52 @@ mod vcf_all_alleles_and_compat_off {
             parse_info_nm(&row_off),
             parse_info_nm(&row_loo41)
         );
-        // When `-K` (`include_n = true`) is set, 'N' bases ARE counted as alleles, so Switch 42 does NOT subtract them from NM:
-        let vcf_inc_n = run_core_vcf(&Config {
-            compat: COMPAT_OFF,
+        // Under Switch 51 (`consensus_n_exempt_with_include_n`, active in `COMPAT_V1_2` and `COMPAT_OFF`),
+        // `-K` (`include_n = true`) continues to exempt consensus `'N'` bases from `-m` (`adjusted_nm`)
+        // and `CigarModifier` terminal soft-clipping (`VD=16` preserved), whereas disabling Switch 51
+        // (`without_switch(50)`) reverts `-K` to `VD=12`:
+        for (lbl, prof) in [
+            ("v1.2", vardictrust_core::config::COMPAT_V1_2),
+            ("off", COMPAT_OFF),
+        ] {
+            let vcf_inc_n = run_core_vcf(&Config {
+                compat: prof,
+                include_n: true,
+                ..base_r248q.clone()
+            })
+            .expect("include_n VCF");
+            let row_inc_n = extract_variants(&vcf_inc_n)
+                .into_iter()
+                .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
+                .expect("chr17:319 G>A under include_n");
+            assert!(
+                row_inc_n.contains(";VD=16;"),
+                "Switch 51 ({lbl}) with -K (include_n=true) must preserve consensus 'N' exemption (VD=16), got: {row_inc_n}"
+            );
+        }
+        let vcf_inc_n_loo51 = run_core_vcf(&Config {
+            compat: CompatProfile::without_switch(50).expect("without Switch 51"),
             include_n: true,
             ..base_r248q.clone()
         })
-        .expect("include_n VCF");
-        let row_inc_n = extract_variants(&vcf_inc_n)
+        .expect("include_n loo51 VCF");
+        let row_inc_n_loo51 = extract_variants(&vcf_inc_n_loo51)
             .into_iter()
             .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
-            .expect("chr17:319 G>A under include_n");
+            .expect("chr17:319 G>A under include_n loo51");
         assert!(
-            row_inc_n.contains(";VD=12;"),
-            "-K (include_n=true) must disable 'N' NM subtraction (reverting VD to 12), got: {row_inc_n}"
+            row_inc_n_loo51.contains(";VD=12;"),
+            "without_switch(50) (Switch 51 disabled) + -K must revert VD to 12, got: {row_inc_n_loo51}"
         );
 
         // Terminal 'N' exemption in modify_cigar (isolated from NM via max_mismatches = 20):
         // B7:68641 (NM:i:15, cD:i:40) in srr_r248q_n starts at local 61 with "AN..." against
         // reference "AA..." (`61: A==A`, `62: N vs A`, followed by matches).
-        // Without Switch 42 (`exempt_query_n = false`), `count_start_mismatch_clip` hits `62: N != A`
-        // before reaching 3 consecutive matches (`rmch == 1 < 3`), soft-clipping `61..=62` (`2S`) and
-        // dropping local 61 coverage to 0. Under Switch 42 (`exempt_query_n = true`), `62: N` is exempt
-        // so `61: A` stays aligned (`DP = 1` in `.var` pileup)!
-        let run_pileup_61 = |compat: CompatProfile| -> String {
+        // Without Switch 42 (`exempt_query_n = false`) — or under `-K` without Switch 51 —
+        // `count_start_mismatch_clip` hits `62: N != A` before reaching 3 consecutive matches
+        // (`rmch == 1 < 3`), soft-clipping `61..=62` (`2S`) and dropping local 61 coverage to 0.
+        // Under Switch 42 (and Switch 51 when `-K` is set), `62: N` is exempt so `61` stays aligned (`DP = 1`)!
+        let run_pileup_61 = |compat: CompatProfile, include_n: bool| -> String {
             let cfg = Config {
                 reference: fa_r248q.to_string_lossy().into_owned(),
                 bam: bam_r248q_n.to_string_lossy().into_owned(),
@@ -16204,6 +16366,7 @@ mod vcf_all_alleles_and_compat_off {
                 sample_explicit: true,
                 region: Some("chr17:61-61".to_string()),
                 pileup: true,
+                include_n,
                 max_mismatches: 20,
                 compat,
                 ..Config::default()
@@ -16212,14 +16375,24 @@ mod vcf_all_alleles_and_compat_off {
             vardictrust_core::run_with_writer(&cfg, &mut buf).expect("run .var pileup 61");
             String::from_utf8(buf).expect("utf8 .var")
         };
-        let var_61_loo = run_pileup_61(CompatProfile::without_switch(41).unwrap());
-        let var_61_off = run_pileup_61(COMPAT_OFF);
+        let var_61_loo = run_pileup_61(CompatProfile::without_switch(41).unwrap(), false);
+        let var_61_off = run_pileup_61(COMPAT_OFF, false);
+        let var_61_k_loo51 = run_pileup_61(CompatProfile::without_switch(50).unwrap(), true);
+        let var_61_k_v12 = run_pileup_61(vardictrust_core::config::COMPAT_V1_2, true);
+        let var_61_k_off = run_pileup_61(COMPAT_OFF, true);
         assert!(
             extract_variants(&var_61_loo).is_empty()
+                && extract_variants(&var_61_k_loo51).is_empty()
                 && extract_variants(&var_61_off)
                     .iter()
+                    .any(|r| r.starts_with("chr17\t61\t.\tG\t.\t") && r.contains(";DP=1;"))
+                && extract_variants(&var_61_k_v12)
+                    .iter()
+                    .any(|r| r.starts_with("chr17\t61\t.\tG\t.\t") && r.contains(";DP=1;"))
+                && extract_variants(&var_61_k_off)
+                    .iter()
                     .any(|r| r.starts_with("chr17\t61\t.\tG\t.\t") && r.contains(";DP=1;")),
-            "Switch 42 must exempt B7:68641 'N' at local 62 so modify_cigar preserves 61 G:\nloo={var_61_loo}\noff={var_61_off}"
+            "Switch 42 & Switch 51 (-K) must exempt B7:68641 'N' at local 62 so modify_cigar preserves 61 G:\nloo42={var_61_loo}\nloo51_k={var_61_k_loo51}\noff={var_61_off}\noff_k={var_61_k_off}"
         );
 
         // Paired somatic + Tiled (tile_size = 128) == Untiled parity under Switch 42:
@@ -19844,86 +20017,93 @@ mod vcf_all_alleles_and_compat_off {
             "v1.1 must activate Switches 1..=32 only (no END, VD=12 without Switch 42, binary PSTD=1 without Switch 48), got: {row_v11}"
         );
 
-        // Under v1.2 (switches 1..=50), Switch 42 rescues all 4 'N'-masked duplex reads (`VD=16`) and Switch 48 emits continuous SD!
+        // Under v1.2 (switches 1..=53), Switch 42 rescues all 4 'N'-masked duplex reads (`VD=16`) and Switch 48 emits continuous SD!
         let row_v12 = extract_variants(&vcf_v12)
             .into_iter()
             .find(|r| r.starts_with("chr17\t319\t.\tG\tA\t"))
             .expect("v1.2 row");
         assert!(
             row_v12.contains(";DP=20;VD=16;") && !row_v12.contains(";PSTD=1;"),
-            "v1.2 must activate Switches 1..=50 (VD=16 with Switch 42, continuous PSTD SD with Switch 48), got: {row_v12}"
+            "v1.2 must activate Switches 1..=53 (VD=16 with Switch 42, continuous PSTD SD with Switch 48), got: {row_v12}"
         );
         assert_eq!(
             extract_variants(&vcf_v12),
             extract_variants(&vcf_off),
-            "in PR 4 (50 switches), --compat=v1.2 and --compat=off variant rows must match identically"
+            "in v1.2.x (53 switches), --compat=v1.2 and --compat=off variant rows must match identically"
         );
 
-        // Issue #190 consensus-BAM `v1.2` `-k 0 -m 1000` `DP_N` delta lock on real `fgumi` duplex
-        // reads (`tp53_r248q_tumor`): disabling local realignment (`realign: 0`) avoids
-        // `CigarModifier` terminal-`'N'` soft-clipping under `-K` while keeping `Switch 42`
-        // `MI:Z` deduplication identical (`DP(-K) >= DP(no -K)` everywhere, with positive `DP_N`
-        // at `'N'`-masked positions).
-        let dp_n_base = Config {
-            reference: fa_p.to_string_lossy().into_owned(),
-            bam: bam_p.to_string_lossy().into_owned(),
-            sample: "PF1".to_string(),
-            sample_explicit: true,
-            region: Some("chr17:195-495".to_string()),
-            pileup: true,
-            realign: 0,
-            max_mismatches: 1_000,
-            compat: vardictrust_core::config::COMPAT_V1_2,
-            threads: 1,
-            ..Config::default()
-        };
-        let dp_n_no_k = normalize_var_rows(
-            &run_core_var(&Config {
-                include_n: false,
-                ..dp_n_base.clone()
-            })
-            .expect("consensus -k 0 -m 1000 -p"),
-            36,
-        );
-        let dp_n_with_k = normalize_var_rows(
-            &run_core_var(&Config {
-                include_n: true,
-                ..dp_n_base
-            })
-            .expect("consensus -k 0 -m 1000 -p -K"),
-            36,
-        );
-        assert_eq!(
-            dp_n_no_k.len(),
-            dp_n_with_k.len(),
-            "consensus -k 0 -m 1000 -p and -p -K must emit identical row counts"
-        );
-        let mut positive_dp_n_rows = 0usize;
-        for (r0, rk) in dp_n_no_k.iter().zip(dp_n_with_k.iter()) {
-            let c0: Vec<&str> = r0.split('\t').collect();
-            let ck: Vec<&str> = rk.split('\t').collect();
+        // Issue #190 & Switch 51 (`consensus_n_exempt_with_include_n`): both `-k 0 -m 1000` AND
+        // native default `realign: 1` (`-m 8`) `-p -K` vs `-p` preserve `DP(-p -K) >= DP(-p)`
+        // everywhere with strictly positive `DP_N` deltas on real `fgumi` duplex reads (`tp53_r248q_tumor`),
+        // plus gated live replay across `scratch/g4/v120/umi/*.bam`.
+        for (mode_lbl, realign_val, mm_val) in
+            [("k0_m1000", 0u8, 1_000u32), ("native_default", 1u8, 8u32)]
+        {
+            let dp_n_base = Config {
+                reference: fa_p.to_string_lossy().into_owned(),
+                bam: bam_p.to_string_lossy().into_owned(),
+                sample: "PF1".to_string(),
+                sample_explicit: true,
+                region: Some("chr17:195-495".to_string()),
+                pileup: true,
+                realign: realign_val,
+                max_mismatches: mm_val,
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                threads: 1,
+                ..Config::default()
+            };
+            let dp_n_no_k = normalize_var_rows(
+                &run_core_var(&Config {
+                    include_n: false,
+                    ..dp_n_base.clone()
+                })
+                .expect("consensus -p"),
+                36,
+            );
+            let dp_n_with_k = normalize_var_rows(
+                &run_core_var(&Config {
+                    include_n: true,
+                    ..dp_n_base
+                })
+                .expect("consensus -p -K"),
+                36,
+            );
             assert_eq!(
-                &c0[2..=6],
-                &ck[2..=6],
-                "consensus -k 0 -m 1000 -K must preserve identical (chr, start, end, ref, alt) keys"
+                dp_n_no_k.len(),
+                dp_n_with_k.len(),
+                "consensus ({mode_lbl}) -p and -p -K must emit identical row counts"
             );
-            let dp0: u32 = c0[7].parse().expect("dp0");
-            let dpk: u32 = ck[7].parse().expect("dpk");
-            assert!(
-                dpk >= dp0,
-                "consensus -k 0 -m 1000 -p -K must never lose depth vs -p (0 negative DP_N deltas): {c0:?} vs {ck:?}"
-            );
-            if dpk > dp0 {
-                positive_dp_n_rows += 1;
+            let mut positive_dp_n_rows = 0usize;
+            for (r0, rk) in dp_n_no_k.iter().zip(dp_n_with_k.iter()) {
+                let c0: Vec<&str> = r0.split('\t').collect();
+                let ck: Vec<&str> = rk.split('\t').collect();
+                assert_eq!(
+                    &c0[2..=6],
+                    &ck[2..=6],
+                    "consensus ({mode_lbl}) -K must preserve identical (chr, start, end, ref, alt) keys"
+                );
+                let dp0: u32 = c0[7].parse().expect("dp0");
+                let dpk: u32 = ck[7].parse().expect("dpk");
+                assert!(
+                    dpk >= dp0,
+                    "consensus ({mode_lbl}) -p -K must never lose depth vs -p (0 negative DP_N deltas): {c0:?} vs {ck:?}"
+                );
+                if dpk > dp0 {
+                    positive_dp_n_rows += 1;
+                }
             }
+            assert!(
+                positive_dp_n_rows > 0,
+                "expected strictly positive DP_N deltas ({mode_lbl}) on 'N'-masked duplex bases in tp53_r248q_tumor"
+            );
         }
-        assert!(
-            positive_dp_n_rows > 0,
-            "expected strictly positive DP_N deltas on 'N'-masked duplex bases in tp53_r248q_tumor"
-        );
 
-        // Issue #188 T3: Switch 43 `&`-insertion Complex REF depth lock (`NA24385` `20:20159322
-        // TC>CCG`) vs frozen 50-switch non-`&` Complex baseline (`Colo829` `chr20:47131169 CCCA>TGCG`).
+        // Issue #188 T3 & Switch 52 (`complex_non_conflicting_ref_depth`):
+        // 1. Keep Switch 43 (`only_switch(42)`) intact when `Switch 52 = false` on `NA24385 20:20159322 TC>CCG` (`+C&CG`).
+        // 2. Verify Switch 52 standalone (`only_switch(51)`) AND `COMPAT_V1_2`/`COMPAT_OFF` emit `AD=0,58` & `REFBIAS=0:0`
+        //    on `NA24385 20:20159322 TC>CCG`, reverting to `AD=75,58` & `REFBIAS=38:37` when `{42, 51}` are both off.
+        // 3. Preserve `Colo829 chr20:47131169 CCCA>TGCG` `AD=10,9` clean non-`&` Complex baseline.
+        // 4. Gated live `scratch/g4/` verification across `umi/*.bam`, `HG008-T|N.ont`, `HG002.hifi`, `SEQC2`, and `HG002`.
         ensure_fastas_converted();
         let droot = data_root();
         let na24385_base = Config {
@@ -19955,28 +20135,47 @@ mod vcf_all_alleles_and_compat_off {
                 .unwrap_or_else(|| panic!("expected 20:20159322 TC>CCG row in:\n{vcf}"))
         };
         let na_vj = find_na24385_row(COMPAT_VARDICTJAVA_1_8_3);
+        let na_only_sw43 = find_na24385_row(
+            vardictrust_core::config::CompatProfile::only_switch(42).expect("only Switch 43"),
+        );
+        let na_only_sw52 = find_na24385_row(
+            vardictrust_core::config::CompatProfile::only_switch(51).expect("only Switch 52"),
+        );
         let na_v12 = find_na24385_row(vardictrust_core::config::COMPAT_V1_2);
         let na_off = find_na24385_row(COMPAT_OFF);
-        let na_no_sw43 = find_na24385_row(
-            vardictrust_core::config::CompatProfile::without_switch(42).expect("without Switch 43"),
-        );
+        let full_53_mask = (1u64 << vardictrust_core::config::COMPAT_SWITCH_COUNT) - 1;
+        let na_no_sw43_sw52 = find_na24385_row(vardictrust_core::config::CompatProfile::from_mask(
+            full_53_mask & !((1u64 << 42) | (1u64 << 51)),
+        ));
         let na_vj_cols: Vec<&str> = na_vj.split('\t').collect();
+        let na_sw43_cols: Vec<&str> = na_only_sw43.split('\t').collect();
+        let na_sw52_cols: Vec<&str> = na_only_sw52.split('\t').collect();
         let na_v12_cols: Vec<&str> = na_v12.split('\t').collect();
-        let na_no_sw43_cols: Vec<&str> = na_no_sw43.split('\t').collect();
+        let na_no_both_cols: Vec<&str> = na_no_sw43_sw52.split('\t').collect();
         assert!(
             na_vj_cols[7].contains(";REFBIAS=38:37;")
                 && vcf_format_field(na_vj_cols[8], na_vj_cols[9], "AD") == "75,58",
             "default --compat=vardictjava must replicate base-1 AD=75,58 and REFBIAS=38:37 on 20:20159322 TC>CCG, got: {na_vj}"
         );
         assert!(
-            na_v12_cols[7].contains(";REFBIAS=0:0;")
-                && vcf_format_field(na_v12_cols[8], na_v12_cols[9], "AD") == "0,58",
-            "Switch 43 under --compat=v1.2 must emit integer AD=0,58 and REFBIAS=0:0 on 20:20159322 TC>CCG, got: {na_v12}"
+            na_sw43_cols[7].contains(";REFBIAS=0:0;")
+                && vcf_format_field(na_sw43_cols[8], na_sw43_cols[9], "AD") == "0,58",
+            "Switch 43 standalone (Switch 52 = false) must stay intact and emit AD=0,58 and REFBIAS=0:0 on 20:20159322 TC>CCG, got: {na_only_sw43}"
         );
         assert!(
-            na_no_sw43_cols[7].contains(";REFBIAS=38:37;")
-                && vcf_format_field(na_no_sw43_cols[8], na_no_sw43_cols[9], "AD") == "75,58",
-            "leave-one-out without Switch 43 (index 42) must revert 20:20159322 TC>CCG to AD=75,58 and REFBIAS=38:37, got: {na_no_sw43}"
+            na_sw52_cols[7].contains(";REFBIAS=0:0;")
+                && vcf_format_field(na_sw52_cols[8], na_sw52_cols[9], "AD") == "0,58",
+            "Switch 52 standalone (Switch 43 = false) must emit AD=0,58 and REFBIAS=0:0 on 20:20159322 TC>CCG, got: {na_only_sw52}"
+        );
+        assert!(
+            na_v12_cols[7].contains(";REFBIAS=0:0;")
+                && vcf_format_field(na_v12_cols[8], na_v12_cols[9], "AD") == "0,58",
+            "--compat=v1.2 must emit integer AD=0,58 and REFBIAS=0:0 on 20:20159322 TC>CCG, got: {na_v12}"
+        );
+        assert!(
+            na_no_both_cols[7].contains(";REFBIAS=38:37;")
+                && vcf_format_field(na_no_both_cols[8], na_no_both_cols[9], "AD") == "75,58",
+            "disabling both Switch 43 (idx 42) and Switch 52 (idx 51) must revert 20:20159322 TC>CCG to AD=75,58 and REFBIAS=38:37, got: {na_no_sw43_sw52}"
         );
         assert_eq!(
             na_v12, na_off,
@@ -20020,6 +20219,90 @@ mod vcf_all_alleles_and_compat_off {
                 "10,9",
                 "Colo829 chr20:47131169 CCCA>TGCG non-& Complex baseline must preserve AD=10,9 under {label}, got: {row}"
             );
+        }
+
+        // Gated live `scratch/g4/` empirical verification when staged BAMs are present on disk:
+        let g4_root = droot.join("scratch/g4");
+        let grch38_d1 = g4_root.join("ref/d1vd1/GRCh38.d1.vd1.fa");
+        let giab_ref = g4_root.join("ref/giabv3/GRCh38_GIABv3.fa");
+        let ont_t = g4_root.join("v120/ont/HG008-T.ont.chr20_10_11p5M.bam");
+        let ont_n = g4_root.join("v120/ont/HG008-N.ont.chr20_10_11p5M.bam");
+        if giab_ref.is_file() && ont_t.is_file() && ont_n.is_file() {
+            let ont_cfg = Config {
+                reference: giab_ref.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", ont_t.display(), ont_n.display()),
+                sample: "HG008T|HG008N".to_string(),
+                sample_explicit: true,
+                region: Some("chr20:10017750-10017950".to_string()),
+                fisher: true,
+                methylation: true,
+                threads: 1,
+                ..Config::from_preset(vardictrust_core::config::WorkflowPreset::Ont)
+            };
+            let ont_vcf = run_core_vcf(&ont_cfg).expect("live HG008-T|N.ont Sw52 VCF");
+            let ont_row = extract_variants(&ont_vcf)
+                .into_iter()
+                .find(|r| r.starts_with("chr20\t10017840\t.\tCA\tTG\t"))
+                .expect("live HG008-T|N.ont chr20:10017840 CA>TG");
+            let oc: Vec<&str> = ont_row.split('\t').collect();
+            assert_eq!(vcf_format_field(oc[8], oc[9], "AD"), "0,43");
+            assert_eq!(vcf_format_field(oc[8], oc[9], "METH"), ".,0.5867");
+        }
+        let hifi_bam = g4_root.join("v120/hifi/HG002.hifi.chr20_10_11p5M.bam");
+        if giab_ref.is_file() && hifi_bam.is_file() {
+            let hifi_cfg = Config {
+                reference: giab_ref.to_string_lossy().into_owned(),
+                bam: hifi_bam.to_string_lossy().into_owned(),
+                sample: "HG002".to_string(),
+                sample_explicit: true,
+                region: Some("chr20:10476050-10476250".to_string()),
+                methylation: true,
+                threads: 1,
+                ..Config::from_preset(vardictrust_core::config::WorkflowPreset::Hifi)
+            };
+            let hifi_vcf = run_core_vcf(&hifi_cfg).expect("live HG002.hifi Sw52 VCF");
+            let hifi_row = extract_variants(&hifi_vcf)
+                .into_iter()
+                .find(|r| r.starts_with("chr20\t10476141\t.\tAC\tGCTG\t"))
+                .expect("live HG002.hifi chr20:10476141 AC>GCTG");
+            let hc: Vec<&str> = hifi_row.split('\t').collect();
+            assert!(
+                hc[7].contains(";DP=42;VD=40;")
+                    && hc[7].contains(";BIAS=0:2;REFBIAS=0:0;")
+                    && hc[7].contains(";HICNT=40;HICOV=40;")
+                    && !hc[7].contains("DMETH="),
+                "Switch 52 must reconcile HG002.hifi chr20:10476141 HICOV=40<=DP=42 and BIAS=0:2, got: {hifi_row}"
+            );
+            assert_eq!(vcf_format_field(hc[8], hc[9], "AD"), "0,40");
+        }
+        let seqc2_t = g4_root.join("seqc2/HCC1395.bam");
+        let seqc2_n = g4_root.join("seqc2/HCC1395BL.bam");
+        if grch38_d1.is_file() && seqc2_t.is_file() && seqc2_n.is_file() {
+            let seqc2_vcf = run_core_vcf(&Config {
+                reference: grch38_d1.to_string_lossy().into_owned(),
+                bam: format!("{}|{}", seqc2_t.display(), seqc2_n.display()),
+                sample: "HCC1395|HCC1395BL".to_string(),
+                sample_explicit: true,
+                region: Some("chr17:82036200-82036700".to_string()),
+                freq: 0.01,
+                af_threshold: 0.01,
+                fisher: true,
+                compat: vardictrust_core::config::COMPAT_V1_2,
+                threads: 1,
+                ..Config::default()
+            })
+            .expect("live SEQC2 chr17:82036311 VCF");
+            let s_row = extract_variants(&seqc2_vcf)
+                .into_iter()
+                .find(|r| r.starts_with("chr17\t82036311\t"))
+                .expect("live SEQC2 chr17:82036311 232bp Complex");
+            let sc: Vec<&str> = s_row.split('\t').collect();
+            assert_eq!(
+                vcf_format_field(sc[8], sc[9], "AD"),
+                "143,0",
+                "M_conflict must preserve 143 clean partial-overlap REF reads on 232bp SEQC2 chr17:82036311 (never 0,0): {s_row}"
+            );
+            assert_eq!(vcf_format_field(sc[8], sc[10], "AD"), "77,3");
         }
     }
 

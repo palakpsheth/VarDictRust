@@ -3,8 +3,8 @@
 harness/verify_public_data.py
 
 Single-pass, Python 3 stdlib-only DAG omnibus verifier for VarDictRust public
-sequencing cohorts across Waves 1-8 & v1.2.0, clinical workflow presets, 50-switch
-CompatProfile ablation (only_1..50 & loo_1..50), Spill == Unspilled, and
+sequencing cohorts across Waves 1-8 & v1.2.x, clinical workflow presets, 53-switch
+CompatProfile ablation (only_1..53 & loo_1..53), Spill == Unspilled, and
 Tiled == Untiled conservation across all 17 real-world sequencing modalities.
 
 Key properties:
@@ -3411,7 +3411,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 50-Switch Real-Data CompatProfile Ablation (only_1..50 & loo_1..50)
+# Suite 6: 53-Switch Real-Data CompatProfile Ablation (only_1..53 & loo_1..53)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -5022,7 +5022,7 @@ def run_suite_v120(
             f"Falsification 4 SampleB_FFPE_24h Learned NetAsym failed: deam_sb={deam_sb:.4f} vs 0h={deam_0h:.4f}, cut={sb_lrn_cut}"
         )
 
-    # Falsification 5: `--compat=v1.1` (32 switches) vs `--compat=v1.2` (50 switches) pinning on `SRR6109255|SRR6109262`
+    # Falsification 5: `--compat=v1.1` (32 switches) vs `--compat=v1.2` (53 switches) pinning on `SRR6109255|SRR6109262`
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -5098,7 +5098,7 @@ def run_suite_ablation(
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
 ) -> None:
-    print("[Ablation] Compiling & running 50-switch real-data (only_1..50, loo_1..50) ablation driver across 13 cases...")
+    print("[Ablation] Compiling & running 53-switch real-data (only_1..53, loo_1..53) ablation driver across 15 cases...")
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
     core_path = (p.root_dir / "crates" / "vardictrust-core").as_posix()
@@ -5124,7 +5124,7 @@ use vardictrust_core::config::{
 };
 
 #[allow(clippy::too_many_arguments)]
-fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, hg19: &str, hg1k: &str, hg38: &str, vjb: &str, hg002_w8_bed: &str, hg008_w8_bed: &str, threads: usize) -> (usize, u64) {
+fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, hg19: &str, hg1k: &str, hg38: &str, b37: &str, vjb: &str, hg002_w8_bed: &str, hg008_w8_bed: &str, threads: usize) -> (usize, u64) {
     let mut total_rows = 0usize;
     let mut hash: u64 = 0xcbf29ce484222325;
     let fnv = |h: &mut u64, bytes: &[u8]| {
@@ -5141,7 +5141,9 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 11. MCF7 rna_s6a HISAT2 spliced overhang slice (Switch 46)
     // + 12. Zero_in_DUPSV paired somatic SV slice (Switch 49 sv_downstream_vcf_interop)
     // + 13. SEQC2 HCC1395|BL >100 kbp SegDup slice (Switch 50 tile_span_100k)
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 13] = [
+    // + 14. SRR6109255 fgumi TP53 duplex -K slice (Switch 51 consensus_n_exempt_with_include_n)
+    // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13)
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 15] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -5262,9 +5264,34 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             false,
             Vec::new(),
         ),
+        (
+            grch38,
+            format!("{g4}/v120/umi/SRR6109255.tp53_duplex.bam"),
+            Some("chr17:7674000-7675000"),
+            None,
+            false,
+            false,
+            vec!["__SW51_INCLUDE_N__".to_string()],
+        ),
+        (
+            b37,
+            format!("{vjb}/N13532.TwoDels1InsStringBoundError.bam"),
+            Some("11:1279500-1281000"),
+            None,
+            false,
+            false,
+            vec!["__SW53_PILEUP_TILED__".to_string()],
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
+        let is_sw51_inc_n = adapt.first().is_some_and(|s| s == "__SW51_INCLUDE_N__");
+        let is_sw53_pileup = adapt.first().is_some_and(|s| s == "__SW53_PILEUP_TILED__");
+        let real_adapt: Vec<String> = if is_sw51_inc_n || is_sw53_pileup {
+            Vec::new()
+        } else {
+            adapt.clone()
+        };
         let is_hg008_w8 = bed.as_deref().is_some_and(|b| b.ends_with("hg008_wave8.bed"));
         let mut cfg = Config {
             reference: (*rfa).to_string(),
@@ -5278,12 +5305,16 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             freq: if is_hg008_w8 { 0.005 } else { 0.01 },
             af_threshold: if is_hg008_w8 { 0.005 } else { 0.01 },
             vcf_af: is_hg008_w8.then(|| VcfThreshold::new(0.005)),
-            fisher: true,
-            vcf_all_alleles: true,
+            fisher: !is_sw53_pileup,
+            vcf_all_alleles: !is_sw53_pileup,
+            emit_intermediate: is_sw53_pileup,
+            pileup: is_sw53_pileup,
+            tile_size: is_sw53_pileup.then_some(500),
+            include_n: is_sw51_inc_n,
             unique_mode_alignment_enabled: *u_mode,
             amplicon: is_amp.then(|| "10:0.95".to_string()),
-            adaptor: adapt.clone(),
-            threads,
+            adaptor: real_adapt.clone(),
+            threads: if is_sw53_pileup { 1 } else { threads },
             compat: prof,
             ..Config::default()
         };
@@ -5318,7 +5349,7 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             fnv(&mut hash, b"ERR_UNSUPPORTED_378\n");
             continue;
         }
-        if !adapt.is_empty() {
+        if !real_adapt.is_empty() {
             cfg.include_n = true;
             cfg.base_qual = 25.0;
         }
@@ -5339,16 +5370,16 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    assert!(args.len() >= 11, "ablation_driver expected >= 10 arguments, got {}", args.len() - 1);
-    let (g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed) = (
-        &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9], &args[10],
+    assert!(args.len() >= 12, "ablation_driver expected >= 11 arguments, got {}", args.len() - 1);
+    let (g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed) = (
+        &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7], &args[8], &args[9], &args[10], &args[11],
     );
-    let threads: usize = args.get(11).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
+    let threads: usize = args.get(12).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
     let switches = CompatProfile::all_switches();
     assert_eq!(switches.len(), COMPAT_SWITCH_COUNT);
 
-    let (vj_rows, vj_hash) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed, threads);
-    let (off_rows, off_hash) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+    let (vj_rows, vj_hash) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+    let (off_rows, off_hash) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads);
     assert_ne!(vj_hash, off_hash, "COMPAT_OFF must differ from COMPAT_VARDICTJAVA_1_8_3 on real data");
 
     let mut active_deltas = 0usize;
@@ -5359,8 +5390,8 @@ fn main() {
         let sw_num = idx + 1;
         let only_p = CompatProfile::only_switch(idx).expect("only_switch");
         let loo_p = CompatProfile::without_switch(idx).expect("without_switch");
-        let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed, threads);
-        let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, hg1k, hg38, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+        let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+        let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads);
         if o_hash != vj_hash || l_hash != off_hash {
             active_deltas += 1;
         }
@@ -5370,12 +5401,33 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=50).contains(&sw_num) {
+        if (39..=50).contains(&sw_num) || sw_num == 52 {
             assert!(
                 o_hash != vj_hash && l_hash != off_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
                 spec.name,
                 o_hash != vj_hash,
+                l_hash != off_hash,
+            );
+        } else if sw_num == 51 {
+            let (_, prereq_h) = run_mask(CompatProfile::from_mask(1u64 << 41), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+            let (_, coupled_h) = run_mask(CompatProfile::from_mask((1u64 << 41) | (1u64 << 50)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+            assert!(
+                coupled_h != prereq_h && l_hash != off_hash,
+                "Switch 51 ({}) must exhibit live real-BAM coupled {{41,50}} & loo_51 deltas (c_diff={}, l_diff={})",
+                spec.name,
+                coupled_h != prereq_h,
+                l_hash != off_hash,
+            );
+        } else if sw_num == 53 {
+            let prereq_m = (1u64 << 14) | (1u64 << 34);
+            let (_, prereq_h) = run_mask(CompatProfile::from_mask(prereq_m), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+            let (_, coupled_h) = run_mask(CompatProfile::from_mask(prereq_m | (1u64 << 52)), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads);
+            assert!(
+                coupled_h != prereq_h && l_hash != off_hash,
+                "Switch 53 ({}) must exhibit live real-BAM coupled {{14,34,52}} & loo_53 deltas (c_diff={}, l_diff={})",
+                spec.name,
+                coupled_h != prereq_h,
                 l_hash != off_hash,
             );
         }
@@ -5427,6 +5479,7 @@ fn main() {
                 p.fa_hg19,
                 p.fa_hg1k,
                 p.fa_hg38,
+                p.fa_b37,
                 p.vj_bams,
                 hg002_w8_bed,
                 hg008_w8_bed,
@@ -5437,8 +5490,8 @@ fn main() {
         ).strip()
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
-    if ab_data["switches"] != 50 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 27:
-        raise AssertionError(f"50-switch real-data ablation check failed: {ab_data}")
+    if ab_data["switches"] != 53 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 30:
+        raise AssertionError(f"53-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")
@@ -5513,7 +5566,7 @@ fn main() {
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] 50/50 only_1..50 & loo_1..50 masks green across 13 cases "
+        f"  [PASS Ablation] 53/53 only_1..53 & loo_1..53 masks green across 15 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
         f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "

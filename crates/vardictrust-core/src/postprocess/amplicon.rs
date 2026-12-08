@@ -460,8 +460,9 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
     let indel_only_shift3 = config.compat.indel_only_shift3;
     let ref_ctx = ref_info.map(|(r, len)| (r, region.chr.as_str(), len));
+    let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
     let has_shiftable_candidate = do_left_align
-        && !config.pileup
+        && pileup_left_align_ok
         && vars_per_amplicon.iter().any(|vm| {
             vm.iter().any(|(&pos, vars)| {
                 vars.variants.iter().any(|v| {
@@ -471,7 +472,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 })
             })
         });
-    let dedup_non_pileup = do_left_align && !config.pileup && has_shiftable_candidate;
+    let dedup_non_pileup = do_left_align && pileup_left_align_ok && has_shiftable_candidate;
     let mut buffered_dedup: Vec<AmpliconVariant> = Vec::new();
     // Per-amplicon cached `chr:start-end` strings formatted at most once per segment.
     let mut region_tags: Vec<String> = vec![String::new(); vars_per_amplicon.len()];
@@ -626,7 +627,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                     vref.bias.clear();
                     vref.bias.push_str("0;0");
                     vref.null_record = true;
-                    emit(AmpliconVariant {
+                    let null_av = AmpliconVariant {
                         variant: vref,
                         gdamp: 0,
                         tlamp: 0,
@@ -635,7 +636,30 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                         region: format!("{}:{}-{}", region.chr, position, position),
                         good_variants: Vec::new(),
                         bad_variants: Vec::new(),
-                    })?;
+                    };
+                    if let Some((horizon, is_last)) = horizon_opt {
+                        buffered_dedup.push(null_av);
+                        if buffered_dedup.len() > 1 && config.compat.coordinate_sorted_vars {
+                            buffered_dedup.sort_by_key(|av| av.variant.start_pos);
+                        }
+                        let drain_cnt = if is_last {
+                            buffered_dedup.len()
+                        } else if config.compat.coordinate_sorted_vars {
+                            buffered_dedup.partition_point(|av| av.variant.start_pos < horizon)
+                        } else {
+                            buffered_dedup
+                                .iter()
+                                .position(|av| av.variant.start_pos >= horizon)
+                                .unwrap_or(buffered_dedup.len())
+                        };
+                        if drain_cnt > 0 {
+                            for av in buffered_dedup.drain(..drain_cnt) {
+                                emit(av)?;
+                            }
+                        }
+                    } else {
+                        emit(null_av)?;
+                    }
                     return Ok(());
                 }
             } else {
@@ -1038,11 +1062,20 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
         if let Some((horizon, is_last)) = horizon_opt {
             if pushed_any && buffered_dedup.len() > 1 {
                 crate::variations::dedup_post_norm_vec(&mut buffered_dedup, |av| {
-                    (!av.variant.null_record).then_some((0u8, &av.variant, &av.variant))
+                    (!av.variant.bypasses_post_norm_dedup(config.pileup)).then_some((
+                        0u8,
+                        &av.variant,
+                        &av.variant,
+                    ))
                 });
+                if config.compat.coordinate_sorted_vars {
+                    buffered_dedup.sort_by_key(|av| av.variant.start_pos);
+                }
             }
             let drain_cnt = if is_last {
                 buffered_dedup.len()
+            } else if config.compat.coordinate_sorted_vars {
+                buffered_dedup.partition_point(|av| av.variant.start_pos < horizon)
             } else {
                 buffered_dedup
                     .iter()

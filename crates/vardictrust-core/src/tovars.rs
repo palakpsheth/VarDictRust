@@ -2481,6 +2481,11 @@ impl<'a> ToVarsBuilder<'a> {
                 };
 
             let chr_len = self.chr_len;
+            let sw52_active = self.config.compat.complex_non_conflicting_ref_depth;
+            let hicov_ref_contrib = variations_at_pos
+                .ref_variant
+                .as_ref()
+                .map_or(0, |rv| rv.hicnt.max(0));
 
             for vref in &mut variations_at_pos.variants {
                 let alt_ps = lookup_raw_ps(
@@ -3200,6 +3205,32 @@ impl<'a> ToVarsBuilder<'a> {
                     )
                 };
 
+                if sw52_active
+                    && !canonical_symbolic_sv_locked
+                    && !canonical_symbolic_del
+                    && !varallele.starts_with('<')
+                    && vref.is_sw52_complex_origin_candidate()
+                {
+                    let raw_extracnt = lookup_raw_extracnt(
+                        position,
+                        vref.description.as_str(),
+                        insertion_variants,
+                        orig_non_ins,
+                        overlay,
+                    );
+                    vref.complex_ref_meta =
+                        Some(Box::new(crate::variations::ComplexRefRefreshMeta {
+                            var_base_dp,
+                            init_total_pos_cov: vref.total_pos_cov,
+                            init_frequency: vref.frequency,
+                            init_extra_freq: vref.extra_freq,
+                            raw_extracnt,
+                            init_hicov: vref.hicov,
+                            hicov_ref_contrib,
+                            alt_ps,
+                        }));
+                }
+
                 let exact_binary_half_even = self.config.compat.exact_binary_half_even;
                 if self.config.compat.reconcile_vd_dp || self.config.compat.reconcile_rd_vd_dp {
                     if vref.pos_coverage < 0 {
@@ -3745,7 +3776,7 @@ fn reduce_iupac_byte_sw26(b: u8) -> u8 {
 }
 
 #[inline]
-fn reduce_ref_byte_sw26(b: u8) -> u8 {
+pub(crate) fn reduce_ref_byte_sw26(b: u8) -> u8 {
     reduce_iupac_byte_sw26(b).to_ascii_uppercase()
 }
 

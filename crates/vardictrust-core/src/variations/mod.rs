@@ -983,6 +983,139 @@ pub struct Variant {
     /// Internal reserved exemption hook for recurrent hotspot loci (default: `false`);
     /// when `true`, exempts the candidate from `FILTER=PolymerNoise`.
     pub is_hotspot: bool,
+    /// Pre-`Switch 25` refresh metadata populated only when `Switch 52`
+    /// (`CompatProfile::complex_non_conflicting_ref_depth`) is active on Complex/MNV
+    /// origin candidates (`None` = 8 bytes elsewhere).
+    pub(crate) complex_ref_meta: Option<Box<ComplexRefRefreshMeta>>,
+}
+
+/// Canonical `Pos1` reference conflict geometry for `Switch 52`
+/// (`CompatProfile::complex_non_conflicting_ref_depth`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ComplexConflictSpan {
+    /// `ref[0] != alt[0]` with `ref.len() > 1 || alt.len() > 1`: conflict span `[s..=e]`, anchor `s`.
+    Span {
+        s: i32,
+        e: i32,
+        single_ref_multi_alt: bool,
+    },
+    /// `ref[0] == alt[0]` 5'-anchored deletion (`ref.len() > 1 && alt.len() == 1`):
+    /// deleted span `(s + 1)..=e`, anchor `s + 1`.
+    FivePrimeDel { s: i32, e: i32 },
+    /// `ref[0] == alt[0]` 5'-anchored insertion (`ref.len() == 1 && alt.len() > 1`, `s == e`):
+    /// insertion junction `(s, s + 1)`, anchor `s`.
+    FivePrimeIns { s: i32 },
+    /// `ref[0] != alt[0]` 1-bp substitution (`ref.len() == 1 && alt.len() == 1`, `s == e`):
+    /// conflict span `[s..=s]`, anchor `s`.
+    SingleBase { s: i32 },
+}
+
+impl ComplexConflictSpan {
+    /// Classify a post-`normalize_postprocess` `(start_pos, end_pos, ref_allele, var_allele)` tuple
+    /// into its canonical `Pos1` conflict geometry (`None` for symbolic `<...>` or `ref == alt`).
+    #[inline]
+    pub(crate) fn from_normalized_alleles(
+        s: i32,
+        e: i32,
+        ref_allele: &str,
+        var_allele: &str,
+    ) -> Option<Self> {
+        let rb = ref_allele.as_bytes();
+        let ab = var_allele.as_bytes();
+        if s < 1
+            || e < s
+            || rb.is_empty()
+            || ab.is_empty()
+            || var_allele.starts_with('<')
+            || var_allele == "."
+            || rb == ab
+        {
+            return None;
+        }
+        if rb.first() != ab.first() {
+            if rb.len() == 1 && ab.len() == 1 && s == e {
+                Some(Self::SingleBase { s })
+            } else {
+                Some(Self::Span {
+                    s,
+                    e,
+                    single_ref_multi_alt: rb.len() == 1 && ab.len() > 1 && s == e,
+                })
+            }
+        } else if rb.len() > 1 && ab.len() == 1 {
+            let eff_e = e.max(s.saturating_add(1));
+            Some(Self::FivePrimeDel { s, e: eff_e })
+        } else if rb.len() == 1 && ab.len() > 1 {
+            Some(Self::FivePrimeIns { s })
+        } else {
+            Some(Self::Span {
+                s,
+                e,
+                single_ref_multi_alt: false,
+            })
+        }
+    }
+
+    /// 1-based (`Pos1`) reference base where a wild-type `REF` read is anchored.
+    #[inline]
+    pub(crate) const fn anchor_pos(self) -> i32 {
+        match self {
+            Self::Span { s, .. } | Self::FivePrimeIns { s } | Self::SingleBase { s } => s,
+            Self::FivePrimeDel { s, .. } => s.saturating_add(1),
+        }
+    }
+
+    /// Canonical VCF `POS` (`start_pos`) for cis-CpG (`±200 bp`) methylation lookup.
+    #[inline]
+    pub(crate) const fn canon_start(self) -> i32 {
+        match self {
+            Self::Span { s, .. }
+            | Self::FivePrimeDel { s, .. }
+            | Self::FivePrimeIns { s }
+            | Self::SingleBase { s } => s,
+        }
+    }
+
+    /// Inclusive `(lo, hi)` `Pos1` span bounds used to size the BAM/CRAM query window.
+    #[inline]
+    pub(crate) const fn window_bounds(self) -> (i32, i32) {
+        match self {
+            Self::Span { s, e, .. } | Self::FivePrimeDel { s, e } => (s, e),
+            Self::FivePrimeIns { s } => (s, s.saturating_add(1)),
+            Self::SingleBase { s } => (s, s),
+        }
+    }
+}
+
+/// Co-accumulated `M_conflict` non-conflicting `REF` statistics across all 10 reference
+/// accumulators (plus `hicnt` for `HICOV <= DP` reconciliation) under `Switch 52`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ComplexSpanRefStats {
+    pub fwd: i32,
+    pub rev: i32,
+    pub f1r2: i32,
+    pub f2r1: i32,
+    pub hp1: i32,
+    pub hp2: i32,
+    pub ps: PhaseSetCounts,
+    pub meth_sum: u64,
+    pub meth_cnt: u64,
+    pub hicnt: i32,
+}
+
+pub(crate) type ComplexSpanRefEntry = (ComplexConflictSpan, ComplexSpanRefStats);
+
+/// Pre-`Switch 25` metadata saved by `ToVarsBuilder` on `Switch 52` Complex/MNV candidates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ComplexRefRefreshMeta {
+    pub var_base_dp: i32,
+    pub init_total_pos_cov: i32,
+    pub init_frequency: f64,
+    pub init_extra_freq: f64,
+    pub raw_extracnt: i32,
+    pub init_hicov: i32,
+    pub hicov_ref_contrib: i32,
+    pub alt_ps: PhaseSetCounts,
 }
 
 impl Variant {
@@ -1094,6 +1227,7 @@ impl Variant {
             ref_meth_sum: 0,
             ref_meth_cnt: 0,
             is_hotspot: false,
+            complex_ref_meta: None,
         }
     }
 
@@ -1155,6 +1289,7 @@ impl Variant {
             ref_meth_sum: 0,
             ref_meth_cnt: 0,
             is_hotspot: false,
+            complex_ref_meta: None,
         }
     }
 
@@ -1781,6 +1916,73 @@ impl Variant {
 
         true
     }
+
+    /// True when this `Variant` is the upstream `SimplePostProcessModule.java:75-79`
+    /// default `new Variant()` companion row (`start_pos == 0 && end_pos == 0 && !null_record`).
+    #[inline]
+    pub(crate) fn is_pos0_pileup_companion(&self) -> bool {
+        !self.null_record && self.start_pos == 0 && self.end_pos == 0
+    }
+
+    /// Effective coordinate for `-p` coordinate sorting and split-tile seam holdback:
+    /// maps pos-0 sentinel companion rows to their `origin_pos` while using `start_pos` for all other rows.
+    #[inline]
+    pub(crate) fn effective_sort_pos(&self, origin_pos: i32) -> i32 {
+        if self.is_pos0_pileup_companion() {
+            origin_pos
+        } else {
+            self.start_pos
+        }
+    }
+
+    /// True when this row must bypass post-normalization collision deduplication (`dedup_post_norm_vec`
+    /// and cross-position split-allele merging): `null_record`, or under `-p` (`pileup`) any
+    /// pos-0 sentinel companion or `ref_allele == var_allele` reference pileup row.
+    #[inline]
+    pub(crate) fn bypasses_post_norm_dedup(&self, pileup: bool) -> bool {
+        self.null_record
+            || (pileup && (self.is_pos0_pileup_companion() || self.ref_allele == self.var_allele))
+    }
+
+    /// True iff this `Variant` is a Complex or MNV origin candidate targeted by `Switch 52`
+    /// (`CompatProfile::complex_non_conflicting_ref_depth`), leaving pure SNVs, pure `+seq`
+    /// insertions, pure `-len` deletions, `null_record` sentinels, and symbolic `<...>` SVs untouched.
+    #[inline]
+    pub(crate) fn is_sw52_complex_origin_candidate(&self) -> bool {
+        if self.null_record || self.var_allele.starts_with('<') {
+            return false;
+        }
+        let d = self.description.as_bytes();
+        d.iter().any(|&b| matches!(b, b'&' | b'^' | b'#'))
+            || (d.len() > 1 && !matches!(d.first(), Some(b'+' | b'-')))
+    }
+
+    /// Read-only preview of [`Self::normalize_postprocess`] returning the canonical
+    /// [`ComplexConflictSpan`] for `Switch 52` without mutating `self`.
+    pub(crate) fn preview_complex_conflict_span(
+        &self,
+        ref_ctx: Option<(&crate::reference::Reference, &str, i32)>,
+        do_left_align: bool,
+        refresh_var_type: bool,
+        indel_only_shift3: bool,
+    ) -> Option<ComplexConflictSpan> {
+        if !self.is_sw52_complex_origin_candidate() {
+            return None;
+        }
+        let mut preview = self.clone();
+        let vt = preview.var_type_cow();
+        if preview.var_type != vt.as_ref() {
+            preview.var_type.clear();
+            preview.var_type.push_str(&vt);
+        }
+        preview.normalize_postprocess(ref_ctx, do_left_align, refresh_var_type, indel_only_shift3);
+        ComplexConflictSpan::from_normalized_alleles(
+            preview.start_pos,
+            preview.end_pos,
+            &preview.ref_allele,
+            &preview.var_allele,
+        )
+    }
 }
 
 impl Default for Variant {
@@ -1987,6 +2189,9 @@ pub struct Vars {
     pub var_desc_to_variant: IndexMap<String, Variant, FxBuildHasher>,
     /// SV information string.
     pub sv: String,
+    /// Counterpart `Switch 52` span-consistent `REF` evaluations for Somatic
+    /// `StrongSomatic` / `StrongLOH` placeholders at this coordinate (`0` heap bytes when empty).
+    pub(crate) complex_span_ref: Vec<ComplexSpanRefEntry>,
 }
 
 impl Vars {
@@ -1997,7 +2202,19 @@ impl Vars {
             variants: Vec::new(),
             var_desc_to_variant: IndexMap::default(),
             sv: String::new(),
+            complex_span_ref: Vec::new(),
         }
+    }
+
+    /// Look up pre-evaluated `Switch 52` counterpart span `REF` stats for `span`.
+    #[inline]
+    pub(crate) fn lookup_complex_span_ref(
+        &self,
+        span: ComplexConflictSpan,
+    ) -> Option<&ComplexSpanRefStats> {
+        self.complex_span_ref
+            .iter()
+            .find_map(|(s, st)| (*s == span).then_some(st))
     }
 
     /// Resolve a non-reference variant by description string, checking
@@ -2057,6 +2274,11 @@ impl Vars {
             .saturating_add(variants_bytes)
             .saturating_add(map_bytes)
             .saturating_add(self.sv.capacity())
+            .saturating_add(
+                self.complex_span_ref
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ComplexSpanRefEntry>()),
+            )
     }
 }
 
