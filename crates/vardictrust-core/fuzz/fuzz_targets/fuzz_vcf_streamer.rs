@@ -580,10 +580,7 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
             } else {
                 matches!(gt, "0/0" | "0/1" | "1/1")
             };
-            assert!(
-                valid_gt,
-                "{kind} unexpected GT {gt:?}: {sample_str:?}"
-            );
+            assert!(valid_gt, "{kind} unexpected GT {gt:?}: {sample_str:?}");
             if alt == "." {
                 assert_eq!(
                     gt, "0/0",
@@ -753,9 +750,9 @@ fn assert_vcf_data_record(kind: &str, line: &str, expected_cols: usize, config: 
                         alt != "." && !is_symbolic_sv_alt(alt) && config.vcf_gt_freq.is_none(),
                         "{kind} phased GT={gt} emitted on dot/symbolic SV or custom vcf_gt_freq: {line:?}"
                     );
-                    let ps_val: u32 = ps_tok
-                        .parse()
-                        .unwrap_or_else(|e| panic!("{kind} invalid integer PS={ps_tok:?} for phased GT={gt}: {e}"));
+                    let ps_val: u32 = ps_tok.parse().unwrap_or_else(|e| {
+                        panic!("{kind} invalid integer PS={ps_tok:?} for phased GT={gt}: {e}")
+                    });
                     assert!(ps_val > 0, "{kind} phased GT={gt} has PS=0: {line:?}");
                 } else {
                     assert_eq!(
@@ -1024,7 +1021,7 @@ fn assert_vcf_header(
     );
     let active_ob = orientation_bias.filter(|ob| ob.is_active());
     let is_learned_ob = active_ob.is_some_and(|ob| ob.is_learned());
-    // S-08 (PR #168 / PR 3): `##VarDictRustCompat={v1.1|v1.2|off}` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`,
+    // S-08 (PR #168 / PR 3): `##VarDictRustCompat={v1.1|v1.2|v1.3|off}` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`,
     // and `##VarDictRustOrientationPrior=...` is emitted immediately after `##VarDictRustPreset=...`
     // (or after `##VarDictRustCompat=...` / `##source=...` when `preset.is_none()`).
     let expected_prior_idx = if let Some(compat_label) = expected_compat_label {
@@ -1128,7 +1125,9 @@ fn assert_vcf_header(
         is_lr
     );
     assert_eq!(
-        lines.contains(&r#"##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set identifier">"#),
+        lines.contains(
+            &r#"##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set identifier">"#
+        ),
         is_lr
     );
     assert_eq!(
@@ -1363,18 +1362,19 @@ fuzz_target!(|data: &[u8]| {
     let unimodal_target_row = usize::from(cur.u8()) % num_rows;
 
     // Exercise pure `COMPAT_VARDICTJAVA_1_8_3`, pure `COMPAT_OFF`, single-switch, leave-one-out,
-    // and full 53-bit `CompatProfile::from_mask(mask64)` across all 53 switches (`0..53`).
+    // and full 56-bit `CompatProfile::from_mask(mask64)` across all 56 switches (`0..56`).
     let fuzz_compat = {
         let sel = cur.u8();
         let mask64 = cur.u64();
-        match sel % 8 {
+        match sel % 9 {
             0 => COMPAT_VARDICTJAVA_1_8_3,
             1 => COMPAT_OFF,
             2 => vardictrust_core::config::COMPAT_V1_1,
             3 => vardictrust_core::config::COMPAT_V1_2,
-            4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+            4 => vardictrust_core::config::COMPAT_V1_3,
+            5 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
                 .unwrap_or(COMPAT_OFF),
-            5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+            6 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
                 .unwrap_or(COMPAT_OFF),
             _ => CompatProfile::from_mask(mask64),
         }
@@ -1875,13 +1875,15 @@ fuzz_target!(|data: &[u8]| {
         };
     }
 
-    // S-08: `##VarDictRustCompat={v1.1|v1.2|off}` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`.
+    // S-08: `##VarDictRustCompat={v1.1|v1.2|v1.3|off}` is emitted iff `compat != COMPAT_VARDICTJAVA_1_8_3`.
     let expected_compat_label = if hdr_cfg.compat == COMPAT_VARDICTJAVA_1_8_3 {
         None
     } else if hdr_cfg.compat == vardictrust_core::config::COMPAT_V1_1 {
         Some("v1.1")
     } else if hdr_cfg.compat == vardictrust_core::config::COMPAT_V1_2 {
         Some("v1.2")
+    } else if hdr_cfg.compat == vardictrust_core::config::COMPAT_V1_3 {
+        Some("v1.3")
     } else {
         Some("off")
     };
@@ -1921,7 +1923,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // 6. End-to-end `ToVarsBuilder` -> `simple_post_process` -> `SingleRecordStreamer` +
-    //    `simple_row_into_with_compat` invariants across all 53 `CompatProfile` switches (injecting
+    //    `simple_row_into_with_compat` invariants across all 56 `CompatProfile` switches (injecting
     //    real IUPAC ambiguity alleles, homopolymer runs for `SHIFT3`, and negative means).
     {
         let span_u32 = reg_end.saturating_sub(reg_start).clamp(16, 512);

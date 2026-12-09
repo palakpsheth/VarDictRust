@@ -462,7 +462,7 @@ def gate2_tiled_vs_untiled() -> str:
 
     # Switch 50 (`tile_span_100k`): >100 kbp regions stay untiled (`tiles_count == 1`) under
     # `--compat=vardictjava|v1.1` and auto-tile (`tiles_count == 5|2`) matching `--tile-size 10000000`
-    # byte-for-byte under `--compat=v1.2|off`.
+    # byte-for-byte under `--compat=v1.2|v1.3|off`.
     sw50_cases = [
         ("na24631_500k", fa_b37, f"{vj_bams}/NA24631_sorted.chr1.1000k.bam",
          ["-R", "1:1-499702", "-f", "0.005"], 5),
@@ -474,6 +474,7 @@ def gate2_tiled_vs_untiled() -> str:
             ("--compat=vardictjava", 1),
             ("--compat=v1.1", 1),
             ("--compat=v1.2", exp_tiles),
+            ("--compat=v1.3", exp_tiles),
             ("--compat=off", exp_tiles),
         ):
             st_p = os.path.join(tmp, f"g2_{sw_name}_{compat.split('=')[1]}.stats.json")
@@ -496,7 +497,7 @@ def gate2_tiled_vs_untiled() -> str:
                 if auto_out != unt_out:
                     raise AssertionError(f"Gate 2 {sw_name} ({compat}): 100kbp auto-tiled != 10Mbp untiled")
             checked += 1
-    return f"Gate 2 PASS ({checked}/32 modal & Switch-50 >100kbp Tiled==Untiled checks byte-identical)"
+    return f"Gate 2 PASS ({checked}/34 modal & Switch-50 >100kbp Tiled==Untiled checks byte-identical)"
 
 
 def make_scoped_bam_and_cram(src_bam: str, ref_fa: str, chrom: str, prefix: str) -> tuple[str, str]:
@@ -1003,7 +1004,7 @@ def gate5_v120_umi_ffpe_longread() -> str:
     if "PolymerNoise" not in idx_vcf(st_flt)[k_st][6].split(";") or idx_vcf(st_ann)[k_st][6] != "PASS":
         raise AssertionError("Gate 5 ONT PolymerNoise vs --noise-model=annotate check failed")
 
-    # 8) PR 3 CLI invariants: --compat=v1.1 vs v1.2, --hotspot Policy B (duplex VD=1 rescue vs overhang block),
+    # 8) PR 3 CLI invariants: --compat=v1.1 vs v1.2 vs v1.3, --hotspot Policy B (duplex VD=1 rescue vs overhang block),
     #    and --orientation-bias=learn[:MAX_FDR] (NetAsym12 header + OBP patch) vs --orientation-bias=off
     r248q_v11 = subprocess.check_output(
         [vdr, "-G", fa_r248q, "-b", f"{bam_r248q_t}|{bam_r248q_n}", "-N", "PF1|B7",
@@ -1015,20 +1016,29 @@ def gate5_v120_umi_ffpe_longread() -> str:
          "--preset", "ctdna", "--compat=v1.2", "--vcf-min-depth", "5", "--fisher", "-R", r248q_reg, "-th", "2"],
         text=True, timeout=60,
     )
+    r248q_v13 = subprocess.check_output(
+        [vdr, "-G", fa_r248q, "-b", f"{bam_r248q_t}|{bam_r248q_n}", "-N", "PF1|B7",
+         "--preset", "ctdna", "--compat=v1.3", "--vcf-min-depth", "5", "--fisher", "-R", r248q_reg, "-th", "2"],
+        text=True, timeout=60,
+    )
     audit_universal("g5_tp53_v11", r248q_v11, fa_r248q, "somatic", compat_target="v1.1")
     audit_universal("g5_tp53_v12", r248q_v12, fa_r248q, "somatic", compat_target="v1.2")
-    m_v11_g5, m_v12_g5 = idx_vcf(r248q_v11), idx_vcf(r248q_v12)
+    audit_universal("g5_tp53_v13", r248q_v13, fa_r248q, "somatic", compat_target="v1.3")
+    m_v11_g5, m_v12_g5, m_v13_g5 = idx_vcf(r248q_v11), idx_vcf(r248q_v12), idx_vcf(r248q_v13)
     fmt_v11_g5 = dict(zip(m_v11_g5[k_r248q][8].split(":"), m_v11_g5[k_r248q][9].split(":")))
     fmt_v12_g5 = dict(zip(m_v12_g5[k_r248q][8].split(":"), m_v12_g5[k_r248q][9].split(":")))
-    vd_v11_g5, vd_v12_g5 = int(fmt_v11_g5["VD"]), int(fmt_v12_g5["VD"])
+    fmt_v13_g5 = dict(zip(m_v13_g5[k_r248q][8].split(":"), m_v13_g5[k_r248q][9].split(":")))
+    vd_v11_g5, vd_v12_g5, vd_v13_g5 = int(fmt_v11_g5["VD"]), int(fmt_v12_g5["VD"]), int(fmt_v13_g5["VD"])
     if (
         vd_v11_g5 != int(f_vj["VD"])
         or vd_v12_g5 != int(f_s42["VD"])
+        or vd_v13_g5 != int(f_s42["VD"])
         or fmt_v11_g5["PSTD"] != "1"
         or float(fmt_v12_g5["PSTD"]) <= 1.0
+        or float(fmt_v13_g5["PSTD"]) <= 1.0
     ):
         raise AssertionError(
-            f"Gate 5 --compat=v1.1 vs v1.2 switch pinning failed: v11={fmt_v11_g5}, v12={fmt_v12_g5}"
+            f"Gate 5 --compat=v1.1 vs v1.2 vs v1.3 switch pinning failed: v11={fmt_v11_g5}, v12={fmt_v12_g5}, v13={fmt_v13_g5}"
         )
 
     # Build VD=1 true per-base duplex BAM (`PF1:54791` R1 + WT `tp53_r248q_normal`) vs single-strand overhang (`bd:B:s` zeroed)
@@ -1082,7 +1092,7 @@ def gate5_v120_umi_ffpe_longread() -> str:
     ):
         raise AssertionError("Gate 5 --orientation-bias=learn:0.15 vs =off check failed")
 
-    return "Gate 5 PASS (fgumi-free Switch 42, --compat=v1.1|v1.2, --hotspot Policy B, Learned NetAsym OB, SA:Z <INV>, --methylation ASM, --noise-model, & RNA-Seq)"
+    return "Gate 5 PASS (fgumi-free Switch 42, --compat=v1.1|v1.2|v1.3, --hotspot Policy B, Learned NetAsym OB, SA:Z <INV>, --methylation ASM, --noise-model, & RNA-Seq)"
 
 
 max_workers = min(5, max(1, (os.cpu_count() or 2) // 2))

@@ -11141,6 +11141,19 @@ fn v120_pr3_cli_hotspot_compat_pins_and_learned_ob_subprocess_e2e() {
         "v1.2 must enable Switch 48 continuous PSTD:\n{v12_vcf}"
     );
 
+    let v13_out = base_cmd()
+        .arg("-G")
+        .arg(&tp53_fa)
+        .arg("-b")
+        .arg(&tp53_bam)
+        .args(["-R", &tp53_reg, "--compat=v1.3", "-f", "0.001", "-th", "1"])
+        .output()
+        .unwrap();
+    assert!(v13_out.status.success());
+    let v13_vcf = String::from_utf8(v13_out.stdout).unwrap();
+    assert!(v13_vcf.contains("##VarDictRustCompat=v1.3\n"));
+    assert!(!v13_vcf.contains("##VarDictRustCompat=off\n"));
+
     // 1b. `--hotspot=<custom.vcf>` Policy B rescues per-base duplex `VD=1` TP53 SNV with `PASS` + `INFO/HOTSPOT`
     let hs_vcf_path = dir.path().join("custom_tp53_hotspot.vcf");
     let hs_vcf_body = format!(

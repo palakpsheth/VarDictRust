@@ -289,7 +289,7 @@ fn write_bash_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
     writeln!(out, "        --compat)")?;
     writeln!(
         out,
-        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off\" -- \"${{val}}\") )"
+        "            COMPREPLY=( $(compgen -P \"${{prefix}}\" -W \"vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 v1.3 1.3 off\" -- \"${{val}}\") )"
     )?;
     writeln!(out, "            return 0")?;
     writeln!(out, "            ;;")?;
@@ -373,7 +373,7 @@ fn zsh_value_spec(arg: &clap::Arg) -> String {
         "hotspot" => {
             "{_alternative \"keywords:hotspot mode:(builtin builtin-solid builtin-heme off)\" \"files:hotspot file:_files\"}"
         }
-        "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off)",
+        "compat" => "(vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 v1.3 1.3 off)",
         "preset" => "(wgs wes amplicon ctdna hifi ont)",
         "orientation_bias" => "(0.10\\:0.80\\:0.01 learn annotate off)",
         "noise_model" => "(0.005 annotate off)",
@@ -505,9 +505,9 @@ fn write_fish_completions<W: Write>(cmd: &clap::Command, out: &mut W) -> io::Res
         }
         match arg.get_id().as_str() {
             "completions" => line.push_str(" -f -a 'bash zsh fish'"),
-            "compat" => {
-                line.push_str(" -f -a 'vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off'")
-            }
+            "compat" => line.push_str(
+                " -f -a 'vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 v1.3 1.3 off'",
+            ),
             "preset" => line.push_str(" -f -a 'wgs wes amplicon ctdna hifi ont'"),
             "orientation_bias" => line.push_str(" -f -a '0.10:0.80:0.01 learn annotate off'"),
             "noise_model" => line.push_str(" -f -a '0.005 annotate off'"),
@@ -646,7 +646,7 @@ pub(crate) fn write_manpage<W: Write>(out: &mut W) -> io::Result<()> {
         out,
         "{}",
         escape_roff(
-            "VarDictRust consolidates the three-stage VarDictJava v1.8.3 + R (teststrandbias.R / testsomatic.R) + Perl (var2vcf_valid.pl / var2vcf_paired.pl) variant-calling pipeline into a single statically-compiled binary with bounded-memory WGS tiling, native BAM/CRAM and BGZF FASTA/BED support, direct BGZF + Tabix (.tbi) / CSI (.csi) VCF 4.2 (VCFv4.2) emission, full 18/18 var2vcf post-filtering (including --vcf-all-alleles), and version-pinned compatibility (--compat=vardictjava default parity; --compat=v1.1|v1.2|off opt-in accuracy, scale, and --eqx fixes)."
+            "VarDictRust consolidates the three-stage VarDictJava v1.8.3 + R (teststrandbias.R / testsomatic.R) + Perl (var2vcf_valid.pl / var2vcf_paired.pl) variant-calling pipeline into a single statically-compiled binary with bounded-memory WGS tiling, native BAM/CRAM and BGZF FASTA/BED support, direct BGZF + Tabix (.tbi) / CSI (.csi) VCF 4.2 (VCFv4.2) emission, full 18/18 var2vcf post-filtering (including --vcf-all-alleles), and version-pinned compatibility (--compat=vardictjava default parity; --compat=v1.1|v1.2|v1.3|off opt-in accuracy, scale, and --eqx fixes)."
         )
     )?;
     writeln!(out, ".PP")?;
@@ -824,8 +824,8 @@ mod tests {
             "manpage missing --orientation-bias, --noise-model, --methylation, or --hotspot"
         );
         assert!(
-            man_txt.contains("53 CompatProfile"),
-            "manpage missing 53 CompatProfile switch count"
+            man_txt.contains("56 CompatProfile"),
+            "manpage missing 56 CompatProfile switch count"
         );
     }
 }

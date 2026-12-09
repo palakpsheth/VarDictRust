@@ -12,7 +12,7 @@ use vardictrust_core::bam::{
 };
 use vardictrust_core::config::{
     CompatProfile, Config, OrientationBiasConfig, OrientationBiasMode, WorkflowPreset, COMPAT_OFF,
-    COMPAT_SWITCH_COUNT, COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
+    COMPAT_SWITCH_COUNT, COMPAT_V1_1, COMPAT_V1_2, COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::hotspot::{
     parse_hotspot_bytes, HotspotCatalog, HotspotConfig, HotspotSource, DEFAULT_HOTSPOT_MIN_AF,
@@ -407,14 +407,15 @@ fn decode_compat_from_slice(selector: u8, bytes: &[u8]) -> CompatProfile {
         *slot = bytes.get(i % bytes.len().max(1)).copied().unwrap_or(0);
     }
     let mask64 = u64::from_le_bytes(raw);
-    match (selector >> 4) % 8 {
+    match (selector >> 4) % 9 {
         0 => COMPAT_VARDICTJAVA_1_8_3,
         1 => COMPAT_OFF,
         2 => COMPAT_V1_1,
         3 => COMPAT_V1_2,
-        4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        4 => COMPAT_V1_3,
+        5 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
-        5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        6 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
         _ => CompatProfile::from_mask(mask64),
     }
@@ -849,10 +850,10 @@ fn verify_positive_hotspot_rescue(
         return;
     }
 
-    let compat = if (ctrl & 8) == 0 {
-        COMPAT_V1_2
-    } else {
-        COMPAT_OFF
+    let compat = match (ctrl >> 3) % 3 {
+        0 => COMPAT_V1_2,
+        1 => COMPAT_V1_3,
+        _ => COMPAT_OFF,
     };
     let mut base_cfg = Config {
         threads: 1,

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (964 total:
-699 core lib + 110 corpus_parity + 74 engine_behavior + 2 amplicon_stream_mem
+Verifies that all version-bearing files, workspace test counts (966 total:
+700 core lib + 110 corpus_parity + 75 engine_behavior + 2 amplicon_stream_mem
 + 3 cram_stack + 39 CLI bin + 37 CLI integration binary tests), engine
 fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
 manifests are synchronized for a target release version and phase.
@@ -29,10 +29,10 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 964,
-    "core_lib": 699,
+    "total_workspace": 966,
+    "core_lib": 700,
     "corpus_parity": 110,
-    "engine_behavior": 74,
+    "engine_behavior": 75,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
     "cli_bin": 39,
@@ -294,7 +294,7 @@ EXPECTED_CLI_HEADINGS = (
     "7. Performance & Concurrency",
 )
 EXPECTED_CLI_FLAG_COUNT = 96
-EXPECTED_COMPAT_SWITCH_COUNT = 53
+EXPECTED_COMPAT_SWITCH_COUNT = 56
 
 
 def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None:
@@ -502,14 +502,14 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         errors,
     )
 
-    # 53-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, & Switches 51-53 synchronization across docs
-    stale_switch_tok = r"(?:`?(?:41|42|48|49|50|51|52)`?|`?(?:43|44|45|46|47)`?)"
+    # 56-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, & Switches 54-56 synchronization across docs
+    stale_switch_tok = r"(?:`?(?:41|42|48|49|50|51|52|53|54|55)`?|`?(?:43|44|45|46|47)`?)"
     stale_41_switch_re = (
-        rf"(?<![0-9–-]){stale_switch_tok}\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
-        rf"|(?<![0-9–-]){stale_switch_tok}-switch\b"
+        rf"(?<![=0-9–-]){stale_switch_tok}\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
+        rf"|(?<![=0-9–-]){stale_switch_tok}-switch\b"
         rf"|\ball\s+\*{{0,2}}{stale_switch_tok}\*{{0,2}}\s+(?:`?VarDictRust`?\s+)?(?:`?\[?`?(?:config::)?CompatProfile|`?COMPAT_OFF|correctness|switches|accuracy|`?--compat=off`?)"
         rf"|\bactivates\s+{stale_switch_tok}\s+(?:verified|accuracy|correctness)"
-        rf"|(?<![0-9–-]){stale_switch_tok}\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
+        rf"|(?<![=0-9–-]){stale_switch_tok}\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
     )
     for compat_doc in (
         "README.md",
@@ -528,6 +528,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             "consensus_n_exempt_with_include_n",
             "complex_non_conflicting_ref_depth",
             "pileup_left_align_sort_and_seam",
+            "cigar_rescue_anchored_dual_sclip",
+            "cigar_mnv_no_plus5_qcliff",
+            "somatic_is_noise_indel_strong",
         ):
             require_regex(
                 repo_root,
@@ -540,7 +543,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             compat_doc,
             stale_41_switch_re,
-            f"{compat_doc} stale 41/42/48/49/50/51/52 CompatProfile switch count (41–52 forbidden; expected {n_switches})",
+            f"{compat_doc} stale 41–55 CompatProfile switch count (41–55 forbidden; expected {n_switches})",
             errors,
         )
     for extra_switch_doc in (
@@ -554,7 +557,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             repo_root,
             extra_switch_doc,
             stale_41_switch_re,
-            f"{extra_switch_doc} stale 41/42/48/49/50/51/52 CompatProfile switch count (41–52 forbidden; expected {n_switches})",
+            f"{extra_switch_doc} stale 41–55 CompatProfile switch count (41–55 forbidden; expected {n_switches})",
             errors,
         )
     citation_cff_text = read_text(repo_root, "CITATION.cff", errors)
@@ -600,7 +603,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         repo_root,
         "wiki/Home.md",
         stale_41_switch_re + rf"|\ball\s+{stale_switch_tok}\b",
-        f"wiki/Home.md stale 41/42/48/49/50/51/52 CompatProfile switch count (41–52 forbidden; expected {n_switches})",
+        f"wiki/Home.md stale 41–55 CompatProfile switch count (41–55 forbidden; expected {n_switches})",
         errors,
     )
 
@@ -825,59 +828,10 @@ def check_pre_tag_surfaces(
             f"{lic_rel} must remain pure MIT without copyleft dual-licensing",
             errors,
         )
-    # Key Bioconda and nf-core recipe license checks on each recipe's own pinned
+    # Key Bioconda and nf-core recipe license/description checks on each recipe's own pinned
     # package version so `--version 1.1.0 --phase pre-tag` succeeds while Phase 3A/3B
-    # recipes are still legitimately pinned to 1.0.10 (palakpsheth/VarDictRust#156).
-    bioconda_meta_rel = "packaging/bioconda/recipes/vardictrust/meta.yaml"
-    bioconda_meta_text = read_text(repo_root, bioconda_meta_rel, errors)
-    bioconda_ver_m = (
-        re.search(r'\{%\s*set\s+version\s*=\s*"([^"]+)"\s*%\}', bioconda_meta_text)
-        if bioconda_meta_text
-        else None
-    )
-    bioconda_pin_ver = bioconda_ver_m.group(1) if bioconda_ver_m else version
-    bioconda_ver_tuple = _parse_semver_core(bioconda_pin_ver)
-    if bioconda_ver_tuple is None:
-        errors.append(
-            f"{bioconda_meta_rel}: invalid pinned SemVer version {bioconda_pin_ver!r}"
-        )
-    elif bioconda_ver_tuple < (1, 1, 0):
-        require_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"^\s*license:\s*MIT AND GPL-2\.0-or-later\s*$",
-            f"Bioconda meta.yaml license == MIT AND GPL-2.0-or-later while pinned to {bioconda_pin_ver} (< 1.1.0)",
-            errors,
-        )
-        require_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"^\s*license_family:\s*GPL2\s*$",
-            f"Bioconda meta.yaml license_family == GPL2 while pinned to {bioconda_pin_ver} (< 1.1.0)",
-            errors,
-        )
-    else:
-        require_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"^\s*license:\s*MIT\s*$",
-            "Bioconda meta.yaml license == MIT for 1.1.0+",
-            errors,
-        )
-        require_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"^\s*license_family:\s*MIT\s*$",
-            "Bioconda meta.yaml license_family == MIT for 1.1.0+",
-            errors,
-        )
-        forbid_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"GPL-2\.0|GPL-2\.0-or-later|GPL2",
-            f"{bioconda_meta_rel} must be pure MIT without copyleft dual-licensing for 1.1.0+",
-            errors,
-        )
+    # recipes are still legitimately pinned to an earlier release (palakpsheth/VarDictRust#156).
+    check_bioconda_meta_surface(repo_root, version, errors)
 
     nfcore_meta_rel = "packaging/nf-core/modules/vardictrust/meta.yml"
     nfcore_env_text = read_text(
@@ -1347,7 +1301,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 96-flag / 7-group, 53-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 96-flag / 7-group, 56-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
@@ -1665,6 +1619,83 @@ def check_evidence_and_fingerprints(
                 errors.append(
                     f"benchmarks/evidence/{fname}: sha256 {actual_sha} != omnibus table {expected_sha}"
                 )
+
+
+def check_bioconda_meta_surface(
+    repo_root: Path, version: str, errors: list[str]
+) -> None:
+    bioconda_meta_rel = "packaging/bioconda/recipes/vardictrust/meta.yaml"
+    bioconda_meta_text = read_text(repo_root, bioconda_meta_rel, errors)
+    bioconda_ver_m = (
+        re.search(r'\{%\s*set\s+version\s*=\s*"([^"]+)"\s*%\}', bioconda_meta_text)
+        if bioconda_meta_text
+        else None
+    )
+    bioconda_pin_ver = bioconda_ver_m.group(1) if bioconda_ver_m else version
+    bioconda_ver_tuple = _parse_semver_core(bioconda_pin_ver)
+    if bioconda_ver_tuple is None:
+        errors.append(
+            f"{bioconda_meta_rel}: invalid pinned SemVer version {bioconda_pin_ver!r}"
+        )
+    elif bioconda_ver_tuple < (1, 1, 0):
+        require_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"^\s*license:\s*MIT AND GPL-2\.0-or-later\s*$",
+            f"Bioconda meta.yaml license == MIT AND GPL-2.0-or-later while pinned to {bioconda_pin_ver} (< 1.1.0)",
+            errors,
+        )
+        require_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"^\s*license_family:\s*GPL2\s*$",
+            f"Bioconda meta.yaml license_family == GPL2 while pinned to {bioconda_pin_ver} (< 1.1.0)",
+            errors,
+        )
+    else:
+        require_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"^\s*license:\s*MIT\s*$",
+            "Bioconda meta.yaml license == MIT for 1.1.0+",
+            errors,
+        )
+        require_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"^\s*license_family:\s*MIT\s*$",
+            "Bioconda meta.yaml license_family == MIT for 1.1.0+",
+            errors,
+        )
+        forbid_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"GPL-2\.0|GPL-2\.0-or-later|GPL2",
+            f"{bioconda_meta_rel} must be pure MIT without copyleft dual-licensing for 1.1.0+",
+            errors,
+        )
+        if bioconda_ver_tuple >= (1, 3, 0):
+            require_regex(
+                repo_root,
+                bioconda_meta_rel,
+                rf"\({EXPECTED_COMPAT_SWITCH_COUNT}\s+switches\)",
+                f"Bioconda meta.yaml description documents ({EXPECTED_COMPAT_SWITCH_COUNT} switches) for 1.3.0+",
+                errors,
+            )
+            require_regex(
+                repo_root,
+                bioconda_meta_rel,
+                r"\(--compat=v1\.1\|v1\.2\|v1\.3\|off\)",
+                "Bioconda meta.yaml description documents (--compat=v1.1|v1.2|v1.3|off) for 1.3.0+",
+                errors,
+            )
+            forbid_regex(
+                repo_root,
+                bioconda_meta_rel,
+                r"\(53\s+switches\)|\(--compat=v1\.1\|v1\.2\|off\)",
+                f"{bioconda_meta_rel} must not retain stale (53 switches) or (--compat=v1.1|v1.2|off) for 1.3.0+",
+                errors,
+            )
 
 
 def check_downstream_phases(

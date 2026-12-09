@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
 # packaging/bioconda/prepare_bioconda_pr.sh
-# Automates preparing a pull request to github.com/bioconda/bioconda-recipes.
+# Automates updating in-tree packaging/bioconda/recipes/vardictrust/meta.yaml
+# for a tagged GitHub release (autobump-first policy on bioconda/bioconda-recipes).
 # Computes the release tarball SHA256 checksum and updates meta.yaml
-# (including the v1.1.0+ pure-MIT license & v1.2.0 50-switch / v1.2.1+ 53-switch/preset/hotspot/orientation-bias/noise-model/methylation metadata update).
+# (including the v1.1.0+ pure-MIT license & v1.2.0 50-switch / v1.2.1 53-switch / v1.3.0+ 56-switch/preset/hotspot/orientation-bias/noise-model/methylation metadata update).
 # Fails loudly per Rule 0/0b if the tag does not exist on GitHub.
 # =============================================================================
 set -euo pipefail
@@ -108,7 +109,8 @@ replacements = [
 ]
 
 if ver_tuple >= (1, 2, 0):
-    n_switches = 53 if ver_tuple >= (1, 2, 1) else 50
+    n_switches = 56 if ver_tuple >= (1, 3, 0) else (53 if ver_tuple >= (1, 2, 1) else 50)
+    compat_targets = "--compat=v1.1|v1.2|v1.3|off" if ver_tuple >= (1, 3, 0) else "--compat=v1.1|v1.2|off"
     v12_description = (
         "\\g<1>"
         "    VarDictRust is a fast, memory-safe Rust somatic and germline variant caller\n"
@@ -116,7 +118,7 @@ if ver_tuple >= (1, 2, 0):
         "    MIT-licensed binary with bounded-memory WGS tiling, default byte-identical\n"
         "    VarDictJava v1.8.3 parity on valid inputs (--compat=vardictjava), native\n"
         "    multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off\n"
-        "    (--compat=v1.1|v1.2|off) correctness, SV, SAM =/X (--eqx), and\n"
+        f"    ({compat_targets}) correctness, SV, SAM =/X (--eqx), and\n"
         "    fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop fixes\n"
         f"    ({n_switches} switches), short- and long-read workflow presets\n"
         "    (--preset wgs|wes|amplicon|ctdna|hifi|ont), --hotspot rescue,\n"
@@ -210,11 +212,10 @@ update_bioconda_meta_yaml "$META_YAML" "$VERSION" "$SHA256" "$BUILD_NUMBER"
 
 echo "Updated $META_YAML with version ${VERSION} (build ${BUILD_NUMBER}) and sha256 ${SHA256}."
 echo ""
-echo "Next steps to publish on Bioconda:"
-echo "1. Fork https://github.com/bioconda/bioconda-recipes"
-echo "2. Clone your fork: git clone git@github.com:<your-user>/bioconda-recipes.git"
-echo "3. Branch: cd bioconda-recipes && git checkout -b bump-vardictrust"
-echo "4. Copy recipe: cp -r $RECIPE_DIR recipes/vardictrust"
-echo "5. Commit: git add recipes/vardictrust && git commit -m 'Update vardictrust to ${VERSION}'"
-echo "6. Push and PR: git push origin bump-vardictrust and open PR against master"
-echo "7. Comment '@BiocondaBot please build' and await human review from @bioconda/core"
+echo "Next steps to publish on Bioconda (BiocondaBot autobump-first policy):"
+echo "1. Verify locally: bash harness/test_bioconda_recipe.sh && python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py --version ${VERSION} --phase post-bioconda"
+echo "2. Sync in-tree meta.yaml to VarDictRust main via branch chore/bioconda-v${VERSION} (do NOT open a manual fork PR on bioconda/bioconda-recipes for routine version bumps)"
+echo "3. Wait for BiocondaBot to open its automated bump/vardictrust PR ('Update vardictrust to ${VERSION}') on https://github.com/bioconda/bioconda-recipes"
+echo "4. Verify recipe diff and all 4/4 CI checks (Lint, Linux Tests, OSX-64 Tests, CircleCI build and test (ARM)): gh pr checks <bioconda-pr> --repo bioconda/bioconda-recipes"
+echo "5. Label & approve as recipe maintainer: gh pr comment <bioconda-pr> --repo bioconda/bioconda-recipes --body '@BiocondaBot please add label' && gh pr review <bioconda-pr> --repo bioconda/bioconda-recipes --approve"
+echo "   (Reserve manual upstream fork PRs strictly for structural build.sh or dependency changes that BiocondaBot autobump cannot generate.)"
