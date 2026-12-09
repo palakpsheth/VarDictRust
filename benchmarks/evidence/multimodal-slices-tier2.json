@@ -1,7 +1,7 @@
 {
   "suite": "multimodal_multislice_parity_suite",
-  "timestamp": "2026-12-08T15:22:27Z",
-  "fingerprint": "32403456ce1d03f4",
+  "timestamp": "2026-12-09T15:05:17Z",
+  "fingerprint": "1bb02714d94ebdaa",
   "mode": "tier-2-live-oracle-strict-bytes",
   "inputs": [
     {
@@ -371,21 +371,27 @@
       },
       {
         "event": "HIT",
-        "key": "723a701245b6809a",
-        "kind": "java",
-        "label": "ext-m5"
-      },
-      {
-        "event": "HIT",
         "key": "df91776f384d0091",
         "kind": "java",
         "label": "ext-m1"
       },
       {
         "event": "HIT",
-        "key": "8e3efc2fd21710b8",
+        "key": "723a701245b6809a",
         "kind": "java",
-        "label": "ext-m7"
+        "label": "ext-m5"
+      },
+      {
+        "event": "HIT",
+        "key": "85ba2b2a7f6b8c38",
+        "kind": "java",
+        "label": "ext-m6"
+      },
+      {
+        "event": "HIT",
+        "key": "95256b2e252bf0f8",
+        "kind": "java",
+        "label": "ext-m4"
       },
       {
         "event": "HIT",
@@ -401,15 +407,9 @@
       },
       {
         "event": "HIT",
-        "key": "95256b2e252bf0f8",
+        "key": "8e3efc2fd21710b8",
         "kind": "java",
-        "label": "ext-m4"
-      },
-      {
-        "event": "HIT",
-        "key": "85ba2b2a7f6b8c38",
-        "kind": "java",
-        "label": "ext-m6"
+        "label": "ext-m7"
       },
       {
         "event": "HIT",
@@ -437,9 +437,9 @@
       },
       {
         "event": "HIT",
-        "key": "bbec0a01de25068a",
-        "kind": "cpp",
-        "label": "ext-m2"
+        "key": "bc241656ab9e3e1e",
+        "kind": "java",
+        "label": "ext-m11"
       },
       {
         "event": "HIT",
@@ -449,15 +449,9 @@
       },
       {
         "event": "HIT",
-        "key": "bc241656ab9e3e1e",
-        "kind": "java",
-        "label": "ext-m11"
-      },
-      {
-        "event": "HIT",
-        "key": "f690205489791e00",
-        "kind": "java",
-        "label": "ext-m12"
+        "key": "bbec0a01de25068a",
+        "kind": "cpp",
+        "label": "ext-m2"
       },
       {
         "event": "HIT",
@@ -473,8 +467,8 @@
       },
       {
         "event": "HIT",
-        "key": "a02ae53f65514324",
-        "kind": "cpp",
+        "key": "f690205489791e00",
+        "kind": "java",
         "label": "ext-m12"
       },
       {
@@ -485,9 +479,15 @@
       },
       {
         "event": "HIT",
-        "key": "8af6eeb1bdf5e618",
+        "key": "4c2b8764d97e6ace",
         "kind": "java",
-        "label": "ext-m15"
+        "label": "ext-m14"
+      },
+      {
+        "event": "HIT",
+        "key": "a02ae53f65514324",
+        "kind": "cpp",
+        "label": "ext-m12"
       },
       {
         "event": "HIT",
@@ -497,39 +497,9 @@
       },
       {
         "event": "HIT",
-        "key": "4c2b8764d97e6ace",
+        "key": "8af6eeb1bdf5e618",
         "kind": "java",
-        "label": "ext-m14"
-      },
-      {
-        "event": "HIT",
-        "key": "05d6b4ca87c85f9e",
-        "kind": "cpp",
-        "label": "ext-m8"
-      },
-      {
-        "event": "HIT",
-        "key": "b5ef5b63326368f1",
-        "kind": "cpp",
-        "label": "ext-m5"
-      },
-      {
-        "event": "HIT",
-        "key": "7b1a057921ca1362",
-        "kind": "cpp",
-        "label": "ext-m7"
-      },
-      {
-        "event": "HIT",
-        "key": "20f3214d292b7dbf",
-        "kind": "cpp",
         "label": "ext-m15"
-      },
-      {
-        "event": "HIT",
-        "key": "c822b61588587dd6",
-        "kind": "cpp",
-        "label": "ext-m14"
       },
       {
         "event": "HIT",
@@ -539,15 +509,15 @@
       },
       {
         "event": "HIT",
-        "key": "ef6daf521dc99568",
+        "key": "7b1a057921ca1362",
         "kind": "cpp",
-        "label": "ext-m9"
+        "label": "ext-m7"
       },
       {
         "event": "HIT",
-        "key": "ee70eec8dbedfcd9",
-        "kind": "java",
-        "label": "ext-m17"
+        "key": "c822b61588587dd6",
+        "kind": "cpp",
+        "label": "ext-m14"
       },
       {
         "event": "HIT",
@@ -557,9 +527,39 @@
       },
       {
         "event": "HIT",
+        "key": "20f3214d292b7dbf",
+        "kind": "cpp",
+        "label": "ext-m15"
+      },
+      {
+        "event": "HIT",
+        "key": "b5ef5b63326368f1",
+        "kind": "cpp",
+        "label": "ext-m5"
+      },
+      {
+        "event": "HIT",
+        "key": "05d6b4ca87c85f9e",
+        "kind": "cpp",
+        "label": "ext-m8"
+      },
+      {
+        "event": "HIT",
+        "key": "ee70eec8dbedfcd9",
+        "kind": "java",
+        "label": "ext-m17"
+      },
+      {
+        "event": "HIT",
         "key": "5ba2668ee40a2bd8",
         "kind": "cpp",
         "label": "ext-m16"
+      },
+      {
+        "event": "HIT",
+        "key": "ef6daf521dc99568",
+        "kind": "cpp",
+        "label": "ext-m9"
       },
       {
         "event": "HIT",
@@ -575,33 +575,15 @@
       },
       {
         "event": "HIT",
-        "key": "cd400f605a212b4e",
+        "key": "9702f7e749437eb5",
         "kind": "java",
-        "label": "mm-SEQC2_2C"
-      },
-      {
-        "event": "HIT",
-        "key": "bc1527d8d4ab573e",
-        "kind": "java",
-        "label": "mm-SEQC2_2B"
-      },
-      {
-        "event": "HIT",
-        "key": "6df3b3ae48168c08",
-        "kind": "java",
-        "label": "mm-HG005_1C"
+        "label": "mm-HG002_3A"
       },
       {
         "event": "HIT",
         "key": "cb6820b9a7123093",
         "kind": "java",
         "label": "mm-SEQC2_2A"
-      },
-      {
-        "event": "HIT",
-        "key": "9702f7e749437eb5",
-        "kind": "java",
-        "label": "mm-HG002_3A"
       },
       {
         "event": "HIT",
@@ -617,45 +599,21 @@
       },
       {
         "event": "HIT",
-        "key": "6537d0d870efb586",
-        "kind": "cpp",
+        "key": "6df3b3ae48168c08",
+        "kind": "java",
+        "label": "mm-HG005_1C"
+      },
+      {
+        "event": "HIT",
+        "key": "bc1527d8d4ab573e",
+        "kind": "java",
         "label": "mm-SEQC2_2B"
       },
       {
         "event": "HIT",
-        "key": "7ef8197a186b955b",
-        "kind": "cpp",
-        "label": "mm-SEQC2_2A"
-      },
-      {
-        "event": "HIT",
-        "key": "d67911748a7f8165",
-        "kind": "cpp",
+        "key": "cd400f605a212b4e",
+        "kind": "java",
         "label": "mm-SEQC2_2C"
-      },
-      {
-        "event": "HIT",
-        "key": "69184dce1421de14",
-        "kind": "cpp",
-        "label": "mm-HG005_1B"
-      },
-      {
-        "event": "HIT",
-        "key": "1960f48d6def5374",
-        "kind": "java",
-        "label": "mm-HG008_4B"
-      },
-      {
-        "event": "HIT",
-        "key": "db2b361e9ec5d3a9",
-        "kind": "java",
-        "label": "mm-HG008_4A"
-      },
-      {
-        "event": "HIT",
-        "key": "5cf1e0db19f5d9e4",
-        "kind": "java",
-        "label": "mm-HG002_3C"
       },
       {
         "event": "HIT",
@@ -665,21 +623,27 @@
       },
       {
         "event": "HIT",
-        "key": "2fa8c5bd97777328",
+        "key": "7ef8197a186b955b",
         "kind": "cpp",
-        "label": "mm-HG005_1C"
+        "label": "mm-SEQC2_2A"
       },
       {
         "event": "HIT",
-        "key": "bbb4ce5e55e54576",
+        "key": "6537d0d870efb586",
+        "kind": "cpp",
+        "label": "mm-SEQC2_2B"
+      },
+      {
+        "event": "HIT",
+        "key": "d67911748a7f8165",
+        "kind": "cpp",
+        "label": "mm-SEQC2_2C"
+      },
+      {
+        "event": "HIT",
+        "key": "1960f48d6def5374",
         "kind": "java",
-        "label": "mm-HG008_4C"
-      },
-      {
-        "event": "HIT",
-        "key": "b4a2d07eebbea383",
-        "kind": "cpp",
-        "label": "mm-HG005_1A"
+        "label": "mm-HG008_4B"
       },
       {
         "event": "HIT",
@@ -689,9 +653,27 @@
       },
       {
         "event": "HIT",
-        "key": "6fdbc3f8d0082d47",
+        "key": "69184dce1421de14",
         "kind": "cpp",
+        "label": "mm-HG005_1B"
+      },
+      {
+        "event": "HIT",
+        "key": "5cf1e0db19f5d9e4",
+        "kind": "java",
         "label": "mm-HG002_3C"
+      },
+      {
+        "event": "HIT",
+        "key": "bbb4ce5e55e54576",
+        "kind": "java",
+        "label": "mm-HG008_4C"
+      },
+      {
+        "event": "HIT",
+        "key": "db2b361e9ec5d3a9",
+        "kind": "java",
+        "label": "mm-HG008_4A"
       },
       {
         "event": "HIT",
@@ -701,21 +683,9 @@
       },
       {
         "event": "HIT",
-        "key": "4b5d3b02d29607d4",
-        "kind": "java",
-        "label": "mm-NA24385_5C"
-      },
-      {
-        "event": "HIT",
-        "key": "93438b52a07c1014",
-        "kind": "java",
-        "label": "mm-RNA_6A"
-      },
-      {
-        "event": "HIT",
-        "key": "695f49f571e9ebc4",
+        "key": "2fa8c5bd97777328",
         "kind": "cpp",
-        "label": "mm-HG008_4A"
+        "label": "mm-HG005_1C"
       },
       {
         "event": "HIT",
@@ -725,21 +695,15 @@
       },
       {
         "event": "HIT",
-        "key": "40b56592fc45c393",
+        "key": "4b5d3b02d29607d4",
         "kind": "java",
-        "label": "mm-RNA_6B"
+        "label": "mm-NA24385_5C"
       },
       {
         "event": "HIT",
-        "key": "b500555e47194316",
+        "key": "6fdbc3f8d0082d47",
         "kind": "cpp",
-        "label": "mm-HG008_4C"
-      },
-      {
-        "event": "HIT",
-        "key": "75e945b554003c7a",
-        "kind": "java",
-        "label": "mm-RNA_6C"
+        "label": "mm-HG002_3C"
       },
       {
         "event": "HIT",
@@ -749,9 +713,45 @@
       },
       {
         "event": "HIT",
+        "key": "93438b52a07c1014",
+        "kind": "java",
+        "label": "mm-RNA_6A"
+      },
+      {
+        "event": "HIT",
+        "key": "b4a2d07eebbea383",
+        "kind": "cpp",
+        "label": "mm-HG005_1A"
+      },
+      {
+        "event": "HIT",
+        "key": "40b56592fc45c393",
+        "kind": "java",
+        "label": "mm-RNA_6B"
+      },
+      {
+        "event": "HIT",
+        "key": "75e945b554003c7a",
+        "kind": "java",
+        "label": "mm-RNA_6C"
+      },
+      {
+        "event": "HIT",
         "key": "050caf8a85d4547b",
         "kind": "cpp",
         "label": "mm-NA24385_5C"
+      },
+      {
+        "event": "HIT",
+        "key": "695f49f571e9ebc4",
+        "kind": "cpp",
+        "label": "mm-HG008_4A"
+      },
+      {
+        "event": "HIT",
+        "key": "b500555e47194316",
+        "kind": "cpp",
+        "label": "mm-HG008_4C"
       },
       {
         "event": "HIT",
@@ -768,7 +768,7 @@
     ],
     "hit": 86,
     "live": 0,
-    "run": "recertify-1796740706"
+    "run": "recertify-1796824838"
   },
   "result": "MATCH",
   "slices": [
@@ -778,7 +778,7 @@
       "region": "chr3 40000000 40010000",
       "variants": 31,
       "status": "MATCH",
-      "time_ms": 459
+      "time_ms": 1212
     },
     {
       "slice_id": "HG005_1B",
@@ -786,7 +786,7 @@
       "region": "chr6 30000000 30010000",
       "variants": 10,
       "status": "MATCH",
-      "time_ms": 398
+      "time_ms": 719
     },
     {
       "slice_id": "HG005_1C",
@@ -794,7 +794,7 @@
       "region": "chr21 20000000 20010000",
       "variants": 8,
       "status": "MATCH",
-      "time_ms": 446
+      "time_ms": 876
     },
     {
       "slice_id": "SEQC2_2A",
@@ -802,7 +802,7 @@
       "region": "chr7 140400000 140420000",
       "variants": 31,
       "status": "MATCH",
-      "time_ms": 269
+      "time_ms": 550
     },
     {
       "slice_id": "SEQC2_2B",
@@ -810,7 +810,7 @@
       "region": "chr11 530000 550000",
       "variants": 16,
       "status": "MATCH",
-      "time_ms": 262
+      "time_ms": 496
     },
     {
       "slice_id": "SEQC2_2C",
@@ -818,7 +818,7 @@
       "region": "chr12 25200000 25250000",
       "variants": 55,
       "status": "MATCH",
-      "time_ms": 336
+      "time_ms": 631
     },
     {
       "slice_id": "HG002_3A",
@@ -826,7 +826,7 @@
       "region": "chr20 10000000 10020000",
       "variants": 337,
       "status": "MATCH",
-      "time_ms": 434
+      "time_ms": 527
     },
     {
       "slice_id": "HG002_3B",
@@ -834,7 +834,7 @@
       "region": "chr20 20000000 20020000",
       "variants": 273,
       "status": "MATCH",
-      "time_ms": 446
+      "time_ms": 699
     },
     {
       "slice_id": "HG002_3C",
@@ -842,7 +842,7 @@
       "region": "chr20 30000000 30020000",
       "variants": 4,
       "status": "MATCH",
-      "time_ms": 206
+      "time_ms": 260
     },
     {
       "slice_id": "HG008_4A",
@@ -850,7 +850,7 @@
       "region": "chr1 1743056 1744086 slice_1_6",
       "variants": 23,
       "status": "MATCH",
-      "time_ms": 233
+      "time_ms": 643
     },
     {
       "slice_id": "HG008_4B",
@@ -858,7 +858,7 @@
       "region": "chr1 6170843 6182754 slice_2_3",
       "variants": 50,
       "status": "MATCH",
-      "time_ms": 471
+      "time_ms": 878
     },
     {
       "slice_id": "HG008_4C",
@@ -866,7 +866,7 @@
       "region": "chr1 56757190 56764123 slice_3_4",
       "variants": 42,
       "status": "MATCH",
-      "time_ms": 172
+      "time_ms": 729
     },
     {
       "slice_id": "NA24385_5A",
@@ -874,7 +874,7 @@
       "region": "1 246981051 246981611",
       "variants": 25,
       "status": "MATCH",
-      "time_ms": 411
+      "time_ms": 1224
     },
     {
       "slice_id": "NA24385_5B",
@@ -882,7 +882,7 @@
       "region": "19 58559581 58567861",
       "variants": 20,
       "status": "MATCH",
-      "time_ms": 129
+      "time_ms": 241
     },
     {
       "slice_id": "NA24385_5C",
@@ -890,7 +890,7 @@
       "region": "20 36018823 36039513",
       "variants": 181,
       "status": "MATCH",
-      "time_ms": 214
+      "time_ms": 218
     },
     {
       "slice_id": "RNA_6A",
@@ -898,7 +898,7 @@
       "region": "chr8:90534611-90550000",
       "variants": 3,
       "status": "MATCH",
-      "time_ms": 117
+      "time_ms": 136
     },
     {
       "slice_id": "RNA_6B",
@@ -906,7 +906,7 @@
       "region": "chr8:90550000-90580000",
       "variants": 8,
       "status": "MATCH",
-      "time_ms": 99
+      "time_ms": 252
     },
     {
       "slice_id": "RNA_6C",
@@ -914,7 +914,7 @@
       "region": "chr8:90580000-90620070",
       "variants": 12,
       "status": "MATCH",
-      "time_ms": 74
+      "time_ms": 225
     }
   ]
 }

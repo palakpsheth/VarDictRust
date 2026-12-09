@@ -10,7 +10,7 @@
   ],
   "compare_head": [],
   "cpp_time": null,
-  "date": "2026-12-08T07:16:05-08:00",
+  "date": "2026-12-09T06:53:49-08:00",
   "extra": {
     "P": 4,
     "bar": 2.4,
@@ -31,30 +31,30 @@
     },
     "cpus": "0-7",
     "governor": "powersave",
-    "loadavg_end": "8.29 7.09 4.67",
-    "loadavg_start": "1.31 1.60 1.79",
+    "loadavg_end": "12.49 10.98 8.12",
+    "loadavg_start": "2.97 3.45 3.65",
     "maxrss_kb": {
-      "1000000": 601052,
-      "10000000": 1662776,
-      "100000000": 1710760,
-      "248956422": 2159836
+      "1000000": 589580,
+      "10000000": 1565208,
+      "100000000": 1647612,
+      "248956422": 2081224
     },
     "note": ">8 threads not measured (host policy A3); each rust cell = median of `runs` timed runs; cpp advisory arm = single-sample golden-store baseline (or `runs`-run median when GOLDEN_MODE=off)",
     "pass": true,
-    "perf_fingerprint": "7d698969b210b921",
+    "perf_fingerprint": "c0a4d26f49b3bbf5",
     "pinned": true,
-    "rss_ratio_chr1_vs_10mb": 1.2989338311354024,
+    "rss_ratio_chr1_vs_10mb": 1.3296788669620907,
     "runs": 3,
-    "speedup_8": 3.212392173364191,
+    "speedup_8": 3.997842409596962,
     "wall_s": {
-      "1": 305.37,
-      "2": 168.05,
-      "4": 103.73,
-      "8": 95.06
+      "1": 463.23,
+      "2": 242.78,
+      "4": 120.66,
+      "8": 115.87
     }
   },
-  "fingerprint": "32403456ce1d03f4",
-  "head": "4b05161cc2bf75fb2d50a8f41ff9a65a35a9ed41",
+  "fingerprint": "1bb02714d94ebdaa",
+  "head": "cb9fc4465d76a585b2862e79028fa46c4fbb6f41",
   "inputs": [
     {
       "path": "scratch/g4/ref/d1vd1/GRCh38.d1.vd1.fa",

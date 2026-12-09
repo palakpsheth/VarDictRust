@@ -22,8 +22,8 @@ abstract: >-
   Code, and Qoder) under human architectural direction, with all outputs
   validated against VarDictJava v1.8.3 and empirical public sequencing
   benchmarks per the rewrites.bio transparency commitment.
-version: 1.2.1
-date-released: "2026-12-08"
+version: 1.3.0
+date-released: "2026-12-09"
 license: MIT
 repository-code: "https://github.com/palakpsheth/VarDictRust"
 keywords:

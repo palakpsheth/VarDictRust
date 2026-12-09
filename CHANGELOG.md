@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-09
+
+### Added
+
+- **Immutable `--compat=v1.2` Freeze (`1..=53`), New `--compat=v1.3` (`1..=56`) & `Switches 54–56`, and Permanent `BiocondaBot` Autobump-First Policy (Closes [`palakpsheth/VarDictRust#199`](https://github.com/palakpsheth/VarDictRust/issues/199), [PR #205](https://github.com/palakpsheth/VarDictRust/pull/205))** — preserving 100% byte-identical `VarDictJava v1.8.3` output under default `--compat=vardictjava` (`--parity`), keeping `--compat=v1.1` pinned to `1..=32` (`v1.1.0`), permanently freezing `--compat=v1.2` (alias `1.2`, `COMPAT_V1_2`) at `v1.2.1` switches `1..=53`, adding `CompatTarget::V1_3` (`--compat=v1.3` / `1.3`, `##VarDictRustCompat=v1.3`, `COMPAT_V1_3` `1..=56`), and advancing rolling `--compat=off` (`COMPAT_OFF`) to `56` switches:
+  - *`Switch 54` (`cigar_rescue_anchored_dual_sclip`, [`AstraZeneca-NGS/VarDictJava#362`](https://github.com/AstraZeneca-NGS/VarDictJava/issues/362)):* rescues `(10..=99)S..>=10S` `total_len > 100` short-read alignments via a shared `u64`-accumulated `should_drop_bilateral_soft_clip` helper across `cigar/parse.rs`, `lib.rs` (`scan_multi_tile_max_read_lengths`), and `complex_ref.rs` when `aligned_mx >= max(minmatch, 25)` and `2 * aligned_mx >= total_len_mis` with exact `Tiled == Untiled` invariance.
+  - *`Switch 55` (`cigar_mnv_no_plus5_qcliff`, `CigarParser.java:417,460`):* removes the hardcoded `+5.0` Phred cliff at both adjacent and gapped *cis*-MNV extension loops to rescue Illumina NovaSeq 4-bin `Q23` *cis*-MNVs (`22.5 <= Q23 < 27.5`) as phased `TYPE=Complex` alleles while rejecting sub-threshold `Q2`/`Q12` errors.
+  - *`Switch 56` (`somatic_is_noise_indel_strong`, `SomaticPostProcessModule.java:359`):* promotes all concrete non-symbolic alleles (`!vartype.is_empty() && !var_allele.contains('<')`) to `StrongSomatic` when `vtc.is_noise` zeroes low-quality matched-normal noise (`VD_N == 0`), keeping symbolic `<DEL>`/`<DUP>`/`<INV>`/`<INS>` SVs excluded.
+  - *Permanent `BiocondaBot` Autobump-First Workflow:* codified the autobump-first Bioconda release policy across `.agents/skills/vardictrust-release/SKILL.md`, `packaging/bioconda/prepare_bioconda_pr.sh`, `CONTRIBUTING.md`, `check_release_consistency.py`, and `harness/tests/test_bioconda_recipe.py`.
+- **VCFv4.3 Phased `FORMAT/GT` & `FORMAT/PS` on Long Reads, Paired Somatic `FILTER=HapBias`, and Clean-Normal `ONT` `PolymerNoise` Clonal Escape (Closes [`palakpsheth/VarDictRust#197`](https://github.com/palakpsheth/VarDictRust/issues/197), [PR #202](https://github.com/palakpsheth/VarDictRust/pull/202)):**
+  - Emits `##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set identifier">`, trailing `:PS`, and phased `0|1` / `1|0` / `1|1` genotypes on concrete non-SV non-`0/0` variants under `--preset hifi|ont` when `--vcf-gt-freq` is omitted, `dom_ps >= 0.85`, `hps > 0`, and `phased_dp >= 8` (preserving unphased `1/1`/`0/1` Diploid GT Lock with `PS=.` on `HP:i`-only `hps == 0` trio-binned alignments and zero diffs on short-read or default parity modes).
+  - Enables `FILTER=HapBias` on paired somatic long-read tumor calls (`!alt_is_dot && status.contains("Somatic") && vd2 <= 0`) and sub-10% VAF configurations, and extends the `NoiseModality::Ont` `vd_eff >= 7` (`bi_af < 0.23`) clonal escape to paired clean matched normals (`vd2 <= 0 && dp2 >= 15`) so clonal somatic `ONT` repeat indels backed by a clean `>= 15x` normal are not over-filtered.
+- **Lineage-Scoped CHIP-Safe Hotspot Catalogs (`--hotspot=builtin-solid|builtin-heme`) & `Switch 46` `MSI12` Active Hotspot Exemption (Closes [`palakpsheth/VarDictRust#198`](https://github.com/palakpsheth/VarDictRust/issues/198), [PR #203](https://github.com/palakpsheth/VarDictRust/pull/203)):**
+  - Encodes zero-byte `LINEAGE_SOLID` (`0x40`) and `LINEAGE_HEME` (`0x80`) bitmasks in `BuiltinHotspot::source_mask: u8` (`sizeof(BuiltinHotspot) == 16` bytes unchanged) supporting `--hotspot=builtin-solid[:MIN_AF:MIN_VD]` (`10,222` GRCh38 / `10,223` GRCh37) and `--hotspot=builtin-heme[:MIN_AF:MIN_VD]` (`3,626` GRCh38 / `3,626` GRCh37), separating hematologic/CHIP-restricted genes from solid-tumor panels while retaining pan-cancer drivers in both.
+  - Exempts active `is_hotspot` variants (`config.hotspot.is_some() && variant.is_hotspot`) from `Switch 46`'s `< 1%` AF monomer `8..=12` `MSI12` stutter filter across all three VCF evaluation paths, rescuing simplex clinical hotspot indels such as *ASXL1* `c.1934dupG` (`p.G646Wfs*12`) as `PASS;HOTSPOT` while preserving `FILTER=MSI12` on non-hotspot stutter artifacts.
+- **Post-`v1.0.10` RWD Clinical Matrix, Permanent 4-Quadrant `TP/FP/FN/TN` Monotonicity Ratchet, 9-Target Fuzz Suite, & `981`-Test Workspace ([PR #207](https://github.com/palakpsheth/VarDictRust/pull/207)):**
+  - Backfilled post-`v1.0.10` RWD clinical validation Gaps 1–8 and `56/56` `only_1..56` / `loo_1..56` ablation (`16` cases) in `harness/verify_public_data.py`, added the permanent two-tier 4-quadrant (`TP >=`, `FP <=`, `FN <=`, `TN >=`, `fp_hotspot_wt == 0`) clinical confusion-matrix monotonicity ratchet (`harness/confusion_ratchet.py`, `13` portable & `33` RWD clinical/WT cells + fail-closed CI/git anti-tamper guard `--verify-git-monotonic origin/main`), and expanded `cargo-fuzz` to `9` targets (`fuzz_complex_methylation_and_sv.rs` + upgraded 8 targets + 1:1 registry guard; `295,874` live ASan execs, `0` crashes/artifacts).
+  - Expanded the Cargo workspace suite from `960` to `981` tests (`714` `vardictrust-core` lib + `110` `corpus_parity` + `76` `engine_behavior` + `2` `amplicon_stream_mem` + `3` `cram_stack` + `39` CLI bin + `37` CLI integration) and harness diagnostic self-tests from `37` to `39` scripts (`25` shell + `14` Python).
+
+### Changed
+
+- **Bioconda `v1.2.1` Sync & `v1.3.0` Live Recertification** ([PR #201](https://github.com/palakpsheth/VarDictRust/pull/201)): synced in-tree `packaging/bioconda/recipes/vardictrust/meta.yaml` to `v1.2.1` verified GitHub tarball SHA-256 (`d6744c0ef10cfb4fbd12e3626c0f0e781a242ca518e201def38077578ce132c4`), synchronized all `56`-switch documentation/completion/manpage/security/paper surfaces, and recertified all `16` `benchmarks/evidence/*.json` manifests for `v1.3.0`.
+
+### Fixed
+
+- **`Switch 42` (`consensus_bam_compat`) `fgumi`/`fgbio` `@PG` Orientation, Hard-Clip Slicing, & `SAMv1 §1.5` Duplicate Auxiliary Tags (Closes [`palakpsheth/VarDictRust#204`](https://github.com/palakpsheth/VarDictRust/issues/204), [PR #206](https://github.com/palakpsheth/VarDictRust/pull/206)):**
+  - Thanking Nils Homer (Fulcrum Genomics), who reviewed the fgumi tag handling in `Switch 42` (`consensus_bam_compat`), fixed all four reported defects in `crates/vardictrust-core/src/bam.rs` with zero new `CompatProfile` switches and zero diffs under `--compat=vardictjava` or `--compat=v1.1`:
+    1. Chronological `SAMv1 §1.3` `PP:` `@PG` chain walking with tool-scoped `fgumi` (`zipper`/`filter`/`realign`/`runall`) and `fgbio` (`ZipperBams`/`FilterConsensusReads`) parsing, per-tag `u8` orientation bitmasks (`unreversed_mask`/`reverse_mask` for `--tags-to-reverse` / `--tags-to-revcomp`), and `ac`/`bc` complement normalization before `au == bu` in `is_base_duplex_confirmed`.
+    2. `FilterConsensusReads` / `fgumi filter` default `false` when `-R`/`--reverse-per-base-tags` is omitted, removal of the unguarded `-R` collision, and XOR toggling of `unreversed_mask` after an explicit orientation step.
+    3. Outer hard-clipped (`CIGAR H`) full untrimmed per-base tag decoding and in-place orientation-aware slicing across all 4 loaders with uniform `raw_len == seq_len | full_len` validation (`B:f` rejected before cap so `BAM == CRAM`), clearing both `present_mask = 0` and `duplex_both_strands = false` on mismatch/mixed lengths.
+    4. Zero-heap-allocation `SAMv1 §1.5` duplicate auxiliary tag detection emitting at most one rate-limited panic-free stderr warning per affected record and clearing all 4 consensus fields (`consensus_bases`, `consensus_depth`, `duplex_both_strands`, `consensus_mol_id`) on duplicate consensus tags (`BAM == CRAM`).
+
 ## [1.2.1] - 2026-12-08
 
 ### Added
@@ -507,7 +539,8 @@ Robustness improvements by design (no valid-input output changes relative to Var
 - Correct `##contig` lengths from the `.fai` ([VarDictJava#320](https://github.com/AstraZeneca-NGS/VarDictJava/issues/320));
   fail-fast on missing BAM index ([VarDictJava#187](https://github.com/AstraZeneca-NGS/VarDictJava/issues/187)).
 
-[Unreleased]: https://github.com/palakpsheth/VarDictRust/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/palakpsheth/VarDictRust/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/palakpsheth/VarDictRust/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/palakpsheth/VarDictRust/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/palakpsheth/VarDictRust/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/palakpsheth/VarDictRust/compare/v1.0.10...v1.1.0

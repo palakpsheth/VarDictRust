@@ -10,7 +10,7 @@
     "MATCH (18426 variants)"
   ],
   "cpp_time": null,
-  "date": "2026-12-08T07:22:19-08:00",
+  "date": "2026-12-09T07:04:57-08:00",
   "extra": {
     "cpp_chunk": "50000",
     "cpp_head": [
@@ -19,8 +19,8 @@
     ],
     "cpp_version": "vardictcpp 3 hc52dbad_0 bioconda"
   },
-  "fingerprint": "32403456ce1d03f4",
-  "head": "4b05161cc2bf75fb2d50a8f41ff9a65a35a9ed41",
+  "fingerprint": "1bb02714d94ebdaa",
+  "head": "cb9fc4465d76a585b2862e79028fa46c4fbb6f41",
   "inputs": [
     {
       "path": "scratch/g4/ref/giabv3/GRCh38_GIABv3.fa",
@@ -84,12 +84,12 @@
   "result": "MATCH",
   "rust_cram_time": {
     "exit": "0",
-    "max_rss_kb": "1102728",
-    "wall": "0:26.57"
+    "max_rss_kb": "1084804",
+    "wall": "0:29.37"
   },
   "rust_time": {
     "exit": "0",
-    "max_rss_kb": "223212",
-    "wall": "0:12.73"
+    "max_rss_kb": "211972",
+    "wall": "0:15.81"
   }
 }

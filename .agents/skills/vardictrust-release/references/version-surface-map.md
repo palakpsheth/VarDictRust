@@ -21,11 +21,11 @@ Reference companion for [`.agents/skills/vardictrust-release/SKILL.md`](../SKILL
 | 9 | `harness/run_self_tests.sh` | `# VarDictRust vX.Y.Z — Harness Self-Test Runner` | Header version banner |
 | 10 | `docs/release/vX.Y.Z-pr.md` | `# Release vX.Y.Z:` | Release certification dossier (`FP`, `PERF_FP`, test counts, 4-channel checklist) |
 | 11 | `README.md` | `--tag vX.Y.Z`, `version = {X.Y.Z}`, `96`-row CLI parameter table, and `981` test breakdown (`714 + 110 + 76 + 2 + 3 + 39 + 37`) | Main repository landing page |
-| 12 | `DIVERGENCES.md` | `Verified Parity Baseline (release/vX.Y.Z`, `##source=VarDict_v1.8.2`, `981 PASS` (`714 PASS` core lib), `3.21x speedup, 1.30x flat RSS`, `32403456ce1d03f4` | Empirical divergence & certification summary |
+| 12 | `DIVERGENCES.md` | `Verified Parity Baseline (release/vX.Y.Z`, `##source=VarDict_v1.8.2`, `981 PASS` (`714 PASS` core lib), `4.00x speedup, 1.33x flat RSS`, `1bb02714d94ebdaa` | Empirical divergence & certification summary |
 | 13 | `CONTRIBUTING.md` | `981` workspace tests (`§5.4`), `aarch64-unknown-linux-musl` (`§9.5`), and `.agents/skills/` runbook links | Contributor & release guide |
-| 14 | `benchmarks/README.md` & `harness/README.md` | `Certified in \`vX.Y.Z\``, link to `docs/release/vX.Y.Z-pr.md`, `981` workspace tests, and `37` diagnostic test scripts | Benchmark scoreboard & harness overview |
-| 15 | `docs/testing/test-matrix-and-ci-audit.md` | `vX.Y.Z`, `981` workspace tests (`714` core lib + `110` `corpus_parity` + `76` `engine_behavior` + `2` `amplicon_stream_mem` + `3` `cram_stack` + `39` bin + `37` CLI integration), `32403456ce1d03f4` | Testing matrix & CI audit specification |
-| 16 | `docs/validation/omnibus-empirical-validation.md` | `Release \`vX.Y.Z\`` header, `32403456ce1d03f4`, and §13 16-file SHA-256 manifest | Omnibus empirical validation report |
+| 14 | `benchmarks/README.md` & `harness/README.md` | `Certified in \`vX.Y.Z\``, link to `docs/release/vX.Y.Z-pr.md`, `981` workspace tests, and `39` diagnostic test scripts | Benchmark scoreboard & harness overview |
+| 15 | `docs/testing/test-matrix-and-ci-audit.md` | `vX.Y.Z`, `981` workspace tests (`714` core lib + `110` `corpus_parity` + `76` `engine_behavior` + `2` `amplicon_stream_mem` + `3` `cram_stack` + `39` bin + `37` CLI integration), `1bb02714d94ebdaa` | Testing matrix & CI audit specification |
+| 16 | `docs/validation/omnibus-empirical-validation.md` | `Release \`vX.Y.Z\`` header, `1bb02714d94ebdaa`, and §13 16-file SHA-256 manifest | Omnibus empirical validation report |
 | 17 | `zensical.toml`, `wiki/Home.md`, & `wiki/_Sidebar.md` | `"Release vX.Y.Z Certification" = "docs/release/vX.Y.Z-pr.md"`, `vX.Y.Z` links, and `981` workspace tests | ReadTheDocs navigation & GitHub Wiki |
 | 18 | `.github/SECURITY.md` | **`X.Y.x`** \| `:white_check_mark:` and `< X.Y.0` \| `:x:` in Supported Versions table (single active `major.minor.x` derived from `Cargo.toml`) | Active supported release branch policy |
 

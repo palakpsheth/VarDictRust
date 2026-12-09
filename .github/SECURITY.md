@@ -1,6 +1,6 @@
 # Security Policy: VarDictRust
 
-The VarDictRust project takes the security, memory safety, and integrity of scientific genomics workflows seriously. Consolidating the legacy Java, R, and Perl pipeline into a single Rust binary engineered to process large, untrusted Next-Generation Sequencing (NGS) files (BAM, CRAM, BGZF FASTA, BED) across both default `--compat=vardictjava` parity and opt-in `--compat=v1.1|v1.2|off` modes, VarDictRust enforces `#![forbid(unsafe_code)]` in its core variant calling engine (`crates/vardictrust-core`) to eliminate entire classes of memory corruption vulnerabilities by construction.
+The VarDictRust project takes the security, memory safety, and integrity of scientific genomics workflows seriously. Consolidating the legacy Java, R, and Perl pipeline into a single Rust binary engineered to process large, untrusted Next-Generation Sequencing (NGS) files (BAM, CRAM, BGZF FASTA, BED) across both default `--compat=vardictjava` parity and opt-in `--compat=v1.1|v1.2|v1.3|off` modes, VarDictRust enforces `#![forbid(unsafe_code)]` in its core variant calling engine (`crates/vardictrust-core`) to eliminate entire classes of memory corruption vulnerabilities by construction.
 
 ---
 
@@ -10,8 +10,8 @@ Only the latest active major and minor releases receive security updates and vul
 
 | Version | Supported | Security Maintenance |
 | :--- | :--- | :--- |
-| **`1.2.x`** | :white_check_mark: | Active support (patches for critical/high vulnerabilities and supply-chain advisories) |
-| `< 1.2.0` | :x: | Unsupported (superseded releases and development milestones) |
+| **`1.3.x`** | :white_check_mark: | Active support (patches for critical/high vulnerabilities and supply-chain advisories) |
+| `< 1.3.0` | :x: | Unsupported (superseded releases and development milestones) |
 
 ---
 
@@ -62,4 +62,4 @@ We commit to the following Service Level Agreement (SLA) for confirmed reports:
 
 ### Out of Scope (Scientific Parity Heuristics)
 - Differences in variant calling sensitivity, specificity, or allele frequency thresholds in default parity mode (`--compat=vardictjava` / `--parity`) that reflect intentional adherence to the **VarDictJava v1.8.3 reference implementation** (the project's default parity directive).
-- Known upstream VarDictJava algorithmic quirks, edge-case arithmetic, or heuristics (which are documented in [`DIVERGENCES.md`](../DIVERGENCES.md), cataloged in [`docs/upstream-bugs.md`](../docs/upstream-bugs.md), and governed post-1.0 by opt-in `--compat=v1.1|v1.2|off` (`CompatProfile`) per [`ROADMAP.md`](../ROADMAP.md)).
+- Known upstream VarDictJava algorithmic quirks, edge-case arithmetic, or heuristics (which are documented in [`DIVERGENCES.md`](../DIVERGENCES.md), cataloged in [`docs/upstream-bugs.md`](../docs/upstream-bugs.md), and governed post-1.0 by opt-in `--compat=v1.1|v1.2|v1.3|off` (`CompatProfile`) per [`ROADMAP.md`](../ROADMAP.md)).

@@ -30,6 +30,7 @@
 ### Testing & Release
 - **[Test Matrix & CI](https://github.com/palakpsheth/VarDictRust/blob/main/docs/testing/test-matrix-and-ci-audit.md)**
 - **[Harness & Comparators](https://github.com/palakpsheth/VarDictRust/blob/main/harness/README.md)**
+- **[v1.3.0 Release PR](https://github.com/palakpsheth/VarDictRust/blob/main/docs/release/v1.3.0-pr.md)**
 - **[v1.2.1 Release PR](https://github.com/palakpsheth/VarDictRust/blob/main/docs/release/v1.2.1-pr.md)**
 - **[v1.2.0 Release PR](https://github.com/palakpsheth/VarDictRust/blob/main/docs/release/v1.2.0-pr.md)**
 - **[v1.1.0 Release PR](https://github.com/palakpsheth/VarDictRust/blob/main/docs/release/v1.1.0-pr.md)**
