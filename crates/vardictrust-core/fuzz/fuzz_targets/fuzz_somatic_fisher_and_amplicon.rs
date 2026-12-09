@@ -186,7 +186,7 @@ fn fuzz_hotspot_catalog(
     let ab =
         acgt[(usize::from(cur.u8()) % 3 + 1 + acgt.iter().position(|&x| x == rb).unwrap_or(0)) % 4];
 
-    let catalog = match mode % 3 {
+    let catalog = match mode % 5 {
         0 => {
             let cat = HotspotCatalog::Builtin(BuiltinAssembly::Grch38);
             assert!(cat.matches_cpra("chr17", 7_674_220, "C", "T"));
@@ -194,6 +194,22 @@ fn fuzz_hotspot_catalog(
             cat
         }
         1 => HotspotCatalog::Builtin(BuiltinAssembly::Grch37),
+        2 => {
+            let asm = if (mode & 8) == 0 {
+                BuiltinAssembly::Grch38
+            } else {
+                BuiltinAssembly::Grch37
+            };
+            HotspotCatalog::BuiltinSolid(asm)
+        }
+        3 => {
+            let asm = if (mode & 8) == 0 {
+                BuiltinAssembly::Grch38
+            } else {
+                BuiltinAssembly::Grch37
+            };
+            HotspotCatalog::BuiltinHeme(asm)
+        }
         _ => {
             let mut buf = format!("chr1\t{hit_pos}\t{}\t{}\n", rb as char, ab as char);
             if let Some((lp, ref lr, ref la)) = normalized_entry {
@@ -1663,6 +1679,79 @@ fuzz_target!(|data: &[u8]| {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // Part C2: Explicit `#199` Switch 56 (`somatic_is_noise_indel_strong`) differential oracle
+    // on a concrete non-symbolic indel whose normal call is zeroed by `Variant::is_noise()`.
+    {
+        let sw56_pos = reg_start.saturating_add(12) as i32;
+        let mut t_ind = Variant::new();
+        t_ind.start_pos = sw56_pos;
+        t_ind.end_pos = sw56_pos + 2;
+        t_ind.ref_allele = "ACG".to_string();
+        t_ind.var_allele = "A".to_string();
+        t_ind.description = "-2CG".to_string();
+        t_ind.var_type = "Deletion".to_string();
+        t_ind.total_pos_cov = 80;
+        t_ind.pos_coverage = 20;
+        t_ind.fwd = 10;
+        t_ind.rev = 10;
+        t_ind.ref_fwd_cov = 30;
+        t_ind.ref_rev_cov = 30;
+        t_ind.frequency = 0.25;
+        t_ind.hi_freq = 0.25;
+        t_ind.extra_freq = 0.25;
+        t_ind.hicnt = 20;
+        t_ind.hicov = 80;
+        t_ind.mean_quality = 35.0;
+        t_ind.mean_position = 25.0;
+        t_ind.mean_mapping_quality = 60.0;
+        t_ind.hq_lq_ratio = 20.0;
+        t_ind.pstd = true;
+        t_ind.qstd = true;
+        t_ind.bias = "2;2".to_string();
+
+        let mut n_noise = t_ind.clone();
+        n_noise.total_pos_cov = 80;
+        n_noise.pos_coverage = 1;
+        n_noise.fwd = 1;
+        n_noise.rev = 0;
+        n_noise.ref_fwd_cov = 40;
+        n_noise.ref_rev_cov = 39;
+        n_noise.frequency = 0.0125;
+        n_noise.mean_quality = 4.0; // triggers `is_noise` (< 4.5 && vd <= 3)
+        n_noise.qstd = false;
+
+        let mut m_t = JavaHashMap::new();
+        let mut vt = Vars::new();
+        vt.variants.push(t_ind);
+        m_t.insert(sw56_pos, vt);
+
+        let mut m_n = JavaHashMap::new();
+        let mut vn = Vars::new();
+        vn.variants.push(n_noise);
+        m_n.insert(sw56_pos, vn);
+
+        let mut sw56_cfg = base_cfg.clone();
+        sw56_cfg.min_reads = 2;
+        sw56_cfg.lofreq = 0.01;
+        let sw56_rows = somatic_post_process_at(
+            &sw56_cfg,
+            &region,
+            &m_t,
+            &m_n,
+            &HashSet::default(),
+            None,
+            100,
+        );
+        if let Some(sv56) = sw56_rows.first() {
+            if sw56_cfg.compat.somatic_is_noise_indel_strong {
+                assert_eq!(
+                    sv56.status, "StrongSomatic",
+                    "#199 Switch 56 must promote concrete is_noise-zeroed normal somatic indel to StrongSomatic"
+                );
             }
         }
     }

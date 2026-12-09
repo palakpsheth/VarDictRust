@@ -193,4 +193,44 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+
+    // Pass 3: Structured bilateral soft-clip (`Switch 54` `cigar_rescue_anchored_dual_sclip`,
+    // anchored `>= 25 bp` & `>= 50%`) + low-Q *cis*-MNV (`Switch 55` `cigar_mnv_no_plus5_qcliff`)
+    // across `COMPAT_V1_3` and arbitrary 56-bit `CompatProfile::from_mask`.
+    let mid_m = (usize::from(data[0] % 35) + 20).min(ref_seq.len().max(1)); // 20..=54 bp
+    let sc_l = usize::from(data[1] % 18) + 2;
+    let sc_r = usize::from(data[2] % 18) + 2;
+    let dual_len = sc_l + mid_m + sc_r;
+    if dual_len <= 512 && !ref_seq.is_empty() {
+        let mut dual_seq = Vec::with_capacity(dual_len);
+        let mut dual_qual = Vec::with_capacity(dual_len);
+        for i in 0..dual_len {
+            let b = ref_seq[i % ref_seq.len()];
+            // Inject adjacent 2-bp MNV mismatches with quality near `base_qual + 2` (Switch 55)
+            let is_mnv = i == sc_l + 6 || i == sc_l + 7;
+            dual_seq.push(if is_mnv {
+                if b == b'A' {
+                    b'G'
+                } else {
+                    b'A'
+                }
+            } else {
+                b
+            });
+            dual_qual.push(if is_mnv {
+                b'!' + 24 // Q24: between base_qual=22.5 and 22.5+5.0
+            } else {
+                b'!' + 35
+            });
+        }
+        let dual_cigar = format!("{sc_l}S{mid_m}M{sc_r}S");
+        let dual_mod = CigarModifier::new(
+            pos, dual_cigar, dual_seq, dual_qual, &ref_seq, offset, &seed, 10, max_rl, &config,
+        );
+        if let Ok(modified) = dual_mod.modify_cigar() {
+            let parsed =
+                parse_cigar(&modified.cigar).expect("Pass 3 modify_cigar Ok must emit valid CIGAR");
+            assert!(parsed.iter().all(|&(len, _)| len > 0));
+        }
+    }
 });

@@ -135,9 +135,14 @@ mark 4 $t "robustness/CRAM"
 ITEM_T0=$SECONDS; echo "$(ts) [Acceptance 5/8] Starting Scale & Performance Budget..."
 t=1; run ev_scale || t=0; run ev perf-budget || t=0; mark 5 $t "scale/perf-budget"
 
-# 6 Truth set: rtg exact java==rust equality on all 5 certified cohorts
-ITEM_T0=$SECONDS; echo "$(ts) [Acceptance 6/8] Starting Truth Concordance (5 Cohorts)..."
-t=1; for e in hg008-truth seqc2-truth hg002-truth hg005-truth na24385-b37-truth; do run ev "$e" || t=0; done; mark 6 $t "truth"
+# 6 Truth set: rtg exact java==rust equality on all 5 certified cohorts + 4-quadrant clinical confusion-matrix ratchet
+ITEM_T0=$SECONDS; echo "$(ts) [Acceptance 6/8] Starting Truth Concordance (5 Cohorts) & Confusion-Matrix Ratchet..."
+t=1; for e in hg008-truth seqc2-truth hg002-truth hg005-truth na24385-b37-truth; do run ev "$e" || t=0; done
+run python3 harness/confusion_ratchet.py --check-rwd --from-evidence --require-group evidence || t=0
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  run python3 harness/confusion_ratchet.py --verify-git-monotonic origin/main || t=0
+fi
+mark 6 $t "truth"
 # 7 Hygiene
 ITEM_T0=$SECONDS; echo "$(ts) [Acceptance 7/8] Starting Hygiene (fmt, clippy, fuzz, audit, deny, gitleaks)..."
 t=1; run cargo fmt --all -- --check || t=0; run cargo clippy --all-targets --all-features -- -D warnings || t=0

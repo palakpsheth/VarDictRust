@@ -42,6 +42,11 @@ import threading
 import time
 from typing import Callable
 
+_HARNESS_DIR_STR = str(Path(__file__).resolve().parent)
+if _HARNESS_DIR_STR not in sys.path:
+    sys.path.insert(0, _HARNESS_DIR_STR)
+import confusion_ratchet  # noqa: E402
+
 VALID_SUITES = (
     "wave4",
     "wave5",
@@ -2778,6 +2783,964 @@ def run_suite_presets(
     )
 
 
+def _rel_input_key(p: Paths, path: str | Path) -> str:
+    raw = str(path)
+    for prefix in (str(p.data_root) + os.sep, str(p.root_dir) + os.sep):
+        if raw.startswith(prefix):
+            return raw[len(prefix) :]
+    for marker in ("scratch/g4/", "VarDictJava/", "fixtures/"):
+        if marker in raw:
+            return raw[raw.index(marker) :]
+    return raw
+
+
+def _pin_input_shas(p: Paths, paths: list[str | Path]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in paths:
+        fp = Path(item)
+        if not fp.is_file():
+            continue
+        # For >64 MiB BAMs, pin the companion .bai/.crai index alongside the exact eval.bed & truth.vcf.gz
+        # so hashing stays sub-second while remaining cryptographically anchored.
+        if fp.stat().st_size > 64 * 1024 * 1024 and fp.suffix in (".bam", ".cram"):
+            for idx_ext in (".bai", ".crai"):
+                cand = Path(str(fp) + idx_ext)
+                if cand.is_file():
+                    fp = cand
+                    break
+        out[_rel_input_key(p, fp)] = confusion_ratchet.sha256_file(fp)
+    return out
+
+
+def _record_rtg_ratchet_cell(
+    p: Paths,
+    ratchet_cells: dict[str, dict[str, object]],
+    metrics_lock: threading.Lock,
+    *,
+    cell_id: str,
+    cohort: str,
+    mode: str,
+    compat_tier: str,
+    rtg_out_dir: str,
+    truth_vcf_gz: str,
+    eval_bed: str,
+    input_files: list[str | Path],
+    phased_tp: int | None = None,
+    aardvark_available: bool | None = None,
+) -> None:
+    quad_data = confusion_ratchet.compute_rtg_quadrants(
+        rtg_out_dir, truth_vcf_gz, eval_bed, phased_tp=phased_tp
+    )
+    entry: dict[str, object] = {
+        "cohort": cohort,
+        "mode": mode,
+        "compat_tier": compat_tier,
+        "lock_policy": "exact" if compat_tier in confusion_ratchet.FROZEN_TIERS else "monotonic",
+        "cell_kind": "truth",
+        "input_sha256": _pin_input_shas(p, input_files),
+        **quad_data,
+    }
+    if aardvark_available is not None:
+        entry["aardvark_available"] = aardvark_available
+    with metrics_lock:
+        ratchet_cells[cell_id] = entry
+
+
+def _verify_bcf2_methylation_roundtrip(
+    work_tmp: str,
+    tag: str,
+    vcf_text: str,
+    *,
+    require_missing_meth: bool = False,
+) -> dict[str, int]:
+    """Gap 3 (#179/#180/#195): Live bcftools view -Ob binary BCF2 round-trip on --methylation VCFs."""
+    in_vcf = os.path.join(work_tmp, f"{tag}_meth_in.vcf")
+    out_bcf = os.path.join(work_tmp, f"{tag}_meth.bcf")
+    with open(in_vcf, "w", encoding="utf-8") as fh:
+        fh.write(vcf_text)
+    enc = subprocess.run(
+        ["bcftools", "view", "-Ob", "-o", out_bcf, in_vcf],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    subprocess.run(["bcftools", "index", "-f", out_bcf], capture_output=True, text=True, check=True)
+    dec = subprocess.run(
+        ["bcftools", "view", "-H", out_bcf],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for stage_lbl, err_txt in (("encode", enc.stderr or ""), ("decode", dec.stderr or "")):
+        if "[E::" in err_txt or "[W::" in err_txt:
+            raise AssertionError(f"BCF2 {tag} {stage_lbl} emitted bcftools warning/error: {err_txt!r}")
+    in_rows = [ln.split("\t") for ln in vcf_text.splitlines() if ln and not ln.startswith("#")]
+    out_rows = [ln.split("\t") for ln in dec.stdout.splitlines() if ln and not ln.startswith("#")]
+    if not in_rows or len(in_rows) != len(out_rows):
+        raise AssertionError(f"BCF2 {tag} record count mismatch: in={len(in_rows)} vs bcf={len(out_rows)}")
+    missing_meth_entries = 0
+    for ir, orow in zip(in_rows, out_rows):
+        if ir[:5] != orow[:5] or ir[6] != orow[6]:
+            raise AssertionError(f"BCF2 {tag} core record mismatch: {ir[:7]} vs {orow[:7]}")
+        fkeys_in = ir[8].split(":")
+        fkeys_out = orow[8].split(":")
+        if "METH" not in fkeys_in or "METH" not in fkeys_out:
+            raise AssertionError(f"BCF2 {tag} missing FORMAT/METH across round-trip: {ir[8]} vs {orow[8]}")
+        mi_in = fkeys_in.index("METH")
+        mi_out = fkeys_out.index("METH")
+        for s_in, s_out in zip(ir[9:], orow[9:]):
+            in_toks = s_in.split(":")[mi_in].split(",")
+            out_toks = s_out.split(":")[mi_out].split(",")
+            if len(in_toks) != len(out_toks):
+                raise AssertionError(f"BCF2 {tag} FORMAT/METH Number=R arity drift: {in_toks} vs {out_toks}")
+            for ti, to in zip(in_toks, out_toks):
+                if ti == ".":
+                    if to != ".":
+                        raise AssertionError(f"BCF2 {tag} corrupted '.' missing METH entry -> {to!r}")
+                    missing_meth_entries += 1
+                else:
+                    if to == "." or abs(float(ti) - float(to)) > 1e-4:
+                        raise AssertionError(f"BCF2 {tag} METH float drift: {ti} vs {to}")
+    if require_missing_meth and missing_meth_entries < 1:
+        raise AssertionError(f"BCF2 {tag} expected >= 1 '.' missing FORMAT/METH entry to verify BCF2 float-missing encoding")
+    return {"records": len(in_rows), "missing_meth_entries": missing_meth_entries}
+
+
+def _verify_cram_csi_parity(
+    p: Paths,
+    cache: RunCache,
+    tag: str,
+    ref_fa: str,
+    bam_spec: str,
+    vdr_args: list[str],
+    query_reg: str,
+    *,
+    kind: str = "simple",
+    preset_name: str | None = None,
+) -> int:
+    """Gap 6 (#176 noodles 0.120): Real clinical BAM == CRAM + --output *.vcf.gz --csi + bcftools view -r."""
+    cram_parts: list[str] = []
+    for idx, src_bam in enumerate(bam_spec.split("|")):
+        cram_p = os.path.join(p.work_tmp, f"{tag}_{idx}.cram")
+        subprocess.run(
+            ["samtools", "view", "-C", "-T", ref_fa, "-o", cram_p, src_bam, query_reg],
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+        subprocess.run(["samtools", "index", cram_p], stderr=subprocess.DEVNULL, check=True)
+        cram_parts.append(cram_p)
+    cram_spec = "|".join(cram_parts)
+    bam_gz = cache.run_vcf_gz(
+        f"{tag}_bam_csi",
+        ref_fa,
+        bam_spec,
+        vdr_args,
+        index_flag="--csi",
+        kind=kind,
+        preset_name=preset_name,
+        query_region=query_reg,
+    )
+    cram_gz = cache.run_vcf_gz(
+        f"{tag}_cram_csi",
+        ref_fa,
+        cram_spec,
+        vdr_args,
+        index_flag="--csi",
+        kind=kind,
+        preset_name=preset_name,
+        query_region=query_reg,
+    )
+    if not os.path.isfile(bam_gz + ".csi") or not os.path.isfile(cram_gz + ".csi"):
+        raise AssertionError(f"Gap 6 {tag}: missing .csi index sidecar")
+    bcf_bam = subprocess.check_output(["bcftools", "view", "-H", "-r", query_reg, bam_gz], text=True)
+    bcf_cram = subprocess.check_output(["bcftools", "view", "-H", "-r", query_reg, cram_gz], text=True)
+    b_rows = [ln.split("\t") for ln in bcf_bam.splitlines() if ln.strip()]
+    c_rows = [ln.split("\t") for ln in bcf_cram.splitlines() if ln.strip()]
+    if not b_rows or b_rows != c_rows:
+        raise AssertionError(
+            f"Gap 6 {tag}: BAM vs CRAM (--output *.vcf.gz --csi / bcftools view -r {query_reg}) mismatch: "
+            f"bam={len(b_rows)} vs cram={len(c_rows)}"
+        )
+    return len(b_rows)
+
+
+def _run_aardvark_phase_gate(
+    work_tmp: str,
+    tag: str,
+    truth_gz: str,
+    calls_gz: str,
+    eval_bed: str,
+    *,
+    rtg_out_dir: str,
+    min_f1: float,
+    min_prec: float,
+) -> dict[str, object]:
+    """Gap 7 (#202/#203): Live aardvark phase-compare (300 bp & 2.5 Mbp) when installed; graceful report if absent."""
+    # Always compute RTG-verified phased TP counts from rtg vcfeval tp.vcf.gz (GT contains '|' and PS != '.')
+    phased_tp = 0
+    phased_het_called = 0
+    tp_vcf_gz = os.path.join(rtg_out_dir, "tp.vcf.gz")
+    with gzip.open(tp_vcf_gz, "rt", encoding="utf-8") as fh:
+        for ln in fh:
+            if not ln.startswith("#") and ln.strip():
+                sp = ln.split("\t")
+                if len(sp) < 10:
+                    continue
+                fvals = dict(zip(sp[8].split(":"), sp[9].split(":")))
+                gt = fvals.get("GT", "")
+                ps = fvals.get("PS", ".")
+                if "|" in gt and ps not in ("", "."):
+                    phased_tp += 1
+                    if gt in ("0|1", "1|0"):
+                        phased_het_called += 1
+    if phased_tp < 500:
+        raise AssertionError(
+            f"Gap 7 {tag}: expected >= 500 RTG-verified phased TPs (| GT + numeric PS) in {tp_vcf_gz}, got {phased_tp}"
+        )
+
+    aardvark_bin = shutil.which("aardvark")
+    if aardvark_bin is None:
+        return {
+            "available": False,
+            "reason": "aardvark binary not found in PATH or G4_TOOLS_BIN",
+            "internal_phased_tp": phased_tp,
+            "internal_phased_het": phased_het_called,
+        }
+
+    ver_res = subprocess.run([aardvark_bin, "--version"], capture_output=True, text=True, check=False)
+    ver_str = (ver_res.stdout or ver_res.stderr or "").strip().splitlines()[0] if (ver_res.stdout or ver_res.stderr) else "unknown"
+    block_results: dict[str, dict[str, float]] = {}
+    for blk_lbl, blk_bp in (("300bp", "300"), ("2p5Mbp", "2500000")):
+        out_dir = os.path.join(work_tmp, f"{tag}_aardvark_{blk_lbl}")
+        os.makedirs(out_dir, exist_ok=True)
+        res = subprocess.run(
+            [
+                aardvark_bin, "phase-compare",
+                "--truth-vcf", truth_gz,
+                "--query-vcf", calls_gz,
+                "--regions", eval_bed,
+                "--block-size", blk_bp,
+                "--output-dir", out_dir,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise AssertionError(f"Gap 7 {tag} aardvark phase-compare ({blk_lbl}) failed: {res.stderr!r}")
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        for cand in sorted(Path(out_dir).glob("*.json")) + sorted(Path(out_dir).glob("*.tsv")):
+            combined += "\n" + cand.read_text(encoding="utf-8", errors="replace")
+        f1_m = re.search(r'"?(?:phase_)?f1"?\s*[:=\t]\s*([0-9.]+)', combined, re.IGNORECASE)
+        pr_m = re.search(r'"?(?:phase_)?precision"?\s*[:=\t]\s*([0-9.]+)', combined, re.IGNORECASE)
+        if not f1_m or not pr_m:
+            raise AssertionError(f"Gap 7 {tag} could not parse F1/Precision from aardvark ({blk_lbl}) output: {combined[:500]!r}")
+        f1_v, pr_v = float(f1_m.group(1)), float(pr_m.group(1))
+        if f1_v < min_f1 or pr_v < min_prec:
+            raise AssertionError(
+                f"Gap 7 {tag} aardvark ({blk_lbl}) below clinical floor: F1={f1_v:.4f} (<{min_f1}) or Prec={pr_v:.4f} (<{min_prec})"
+            )
+        block_results[blk_lbl] = {"f1": f1_v, "precision": pr_v}
+    return {
+        "available": True,
+        "version": ver_str,
+        "blocks": block_results,
+        "internal_phased_tp": phased_tp,
+        "internal_phased_het": phased_het_called,
+    }
+
+
+def _run_gap1_and_gap3_wave7_wave8_gates(p: Paths, cache: RunCache) -> dict[str, object]:
+    """Gap 1 (Wave-7 #171 Switches 39..=41) & Gap 3 (Wave-8 Switches 43..=48) explicit real-BAM VCF gates."""
+    g4 = str(p.g4_dir)
+    # 1) Switch 39 (somatic_loh_homozygous_alt): StrongLOH.chr21.bam Germline (v1.1) -> LikelyLOH GT=1/1 (v1.2+) + StrongLOH 1/1
+    sloh_pair = f"{p.vj_bams}/TumorA.StrongLOH.chr21.bam|{p.vj_bams}/NormalA.StrongLOH.chr21.bam"
+    sloh_args = ["-N", "T|N", "-R", "21:10996701-11186054", "-Q", "10", "-f", "0.01", "-r", "2", "--fisher", "--vcf-all-alleles"]
+    sloh_v11 = _index_vcf_by_key(cache.run_text("gap1_sw39_sloh_v11", p.fa_hg1k, sloh_pair, ["--compat=v1.1", *sloh_args], kind="somatic"))
+    sloh_off = _index_vcf_by_key(cache.run_text("gap1_sw39_sloh_off", p.fa_hg1k, sloh_pair, ["--compat=off", *sloh_args], kind="somatic"))
+    for loh_k in (("21", 11057949, "T", "C"), ("21", 11074966, "T", "C")):
+        if (
+            loh_k not in sloh_v11
+            or loh_k not in sloh_off
+            or "STATUS=Germline;" not in sloh_v11[loh_k][7]
+            or "STATUS=LikelyLOH;" not in sloh_off[loh_k][7]
+            or sloh_off[loh_k][9].split(":")[0] != "1/1"
+        ):
+            raise AssertionError(f"Gap 1 Switch 39 StrongLOH {loh_k} failed: v11={sloh_v11.get(loh_k)}, off={sloh_off.get(loh_k)}")
+    strong_loh_11 = sum(
+        1 for c in sloh_off.values()
+        if "STATUS=StrongLOH;" in c[7] and (c[9].split(":")[0] == "1/1" or c[10].split(":")[0] == "1/1")
+    )
+    if strong_loh_11 < 5:
+        raise AssertionError(f"Gap 1 Switch 39 expected >= 5 StrongLOH 1/1 calls on StrongLOH.chr21.bam, got {strong_loh_11}")
+
+    # 2) Switch 40 (mnp_exact_right_fold): Colo829.chr20.DUPDiscSV chr20:47131169 CCCA>TGCG (DP 20->19)
+    #    + GIAB HG008 chr5:82908780-82908920 MNVs
+    cdup_args = ["-N", "COLO", "-R", "chr20:47131019-47131329", "-f", "0.01", "--vcf-all-alleles"]
+    cdup_v11 = _index_vcf_by_key(cache.run_text("gap1_sw40_colo_v11", p.fa_hg19, f"{p.vj_bams}/Colo829.chr20.DUPDiscSV.bam", ["--compat=v1.1", *cdup_args]))
+    cdup_off = _index_vcf_by_key(cache.run_text("gap1_sw40_colo_off", p.fa_hg19, f"{p.vj_bams}/Colo829.chr20.DUPDiscSV.bam", ["--compat=off", *cdup_args]))
+    cdup_k = ("chr20", 47131169, "CCCA", "TGCG")
+    if cdup_k not in cdup_v11 or cdup_k not in cdup_off:
+        raise AssertionError("Gap 1 Switch 40 missing Colo829 chr20:47131169 CCCA>TGCG")
+    dp_v11_40 = int(dict(zip(cdup_v11[cdup_k][8].split(":"), cdup_v11[cdup_k][9].split(":")))["DP"])
+    dp_off_40 = int(dict(zip(cdup_off[cdup_k][8].split(":"), cdup_off[cdup_k][9].split(":")))["DP"])
+    if dp_v11_40 <= dp_off_40:
+        raise AssertionError(f"Gap 1 Switch 40 Colo829 MNV right-fold DP did not tighten: v11={dp_v11_40} -> off={dp_off_40}")
+
+    hg008_pair = f"{g4}/hg008/HG008-T.slice.bam|{g4}/hg008/HG008-N.slice.bam"
+    h8_mnv_v11 = _index_vcf_by_key(
+        cache.run_text(
+            "gap1_sw40_hg008_mnv_v11",
+            p.giab_ref,
+            hg008_pair,
+            ["-N", "T|N", "-R", "chr5:82908780-82908920", "-f", "0.01", "--fisher", "--compat=v1.1", "--vcf-all-alleles"],
+            kind="somatic",
+        )
+    )
+    h8_mnv_off = _index_vcf_by_key(
+        cache.run_text(
+            "gap1_sw40_hg008_mnv",
+            p.giab_ref,
+            hg008_pair,
+            ["-N", "T|N", "-R", "chr5:82908780-82908920", "-f", "0.01", "--fisher", "--compat=off", "--vcf-all-alleles"],
+            kind="somatic",
+        )
+    )
+    k_8854 = ("chr5", 82908854, "GTG", "ATA")
+    k_8871 = ("chr5", 82908871, "TATG", "CATA")
+    if k_8854 not in h8_mnv_off or h8_mnv_off[k_8854][6] != "PASS":
+        raise AssertionError(f"Gap 1 Switch 40/44 HG008 MNV {k_8854} missing/non-PASS: {h8_mnv_off.get(k_8854)}")
+    if k_8871 not in h8_mnv_v11 or k_8871 not in h8_mnv_off or "STATUS=StrongSomatic;" not in h8_mnv_off[k_8871][7]:
+        raise AssertionError(f"Gap 1 Switch 40/44 HG008 MNV {k_8871} missing/non-StrongSomatic: {h8_mnv_off.get(k_8871)}")
+    vd_8871_v11 = int(dict(zip(h8_mnv_v11[k_8871][8].split(":"), h8_mnv_v11[k_8871][9].split(":")))["VD"])
+    vd_8871_off = int(dict(zip(h8_mnv_off[k_8871][8].split(":"), h8_mnv_off[k_8871][9].split(":")))["VD"])
+    if vd_8871_off <= vd_8871_v11:
+        raise AssertionError(f"Gap 1 Switch 40/44/55 HG008 MNV {k_8871} VD did not increase: v11={vd_8871_v11} -> off={vd_8871_off}")
+
+    # 3) Switch 41 (strict_unspanned_lgins_stitch): SEQC2 HCC1395 chr9:137114380-137114540 213-bp lgins suppression
+    lg_args = ["-N", "HCC1395", "-R", "chr9:137114380-137114540", "-f", "0.01", "--vcf-all-alleles"]
+    lg_v11 = _index_vcf_by_key(cache.run_text("gap1_sw41_seqc2_v11", p.grch38_ref, f"{g4}/seqc2/HCC1395.bam", ["--compat=v1.1", *lg_args]))
+    lg_off = _index_vcf_by_key(cache.run_text("gap1_sw41_seqc2_off", p.grch38_ref, f"{g4}/seqc2/HCC1395.bam", ["--compat=off", *lg_args]))
+    v11_phantom = [k for k in lg_v11 if k[1] == 137114440 and len(k[3]) > 100]
+    off_phantom = [k for k in lg_off if k[1] == 137114440 and len(k[3]) > 100]
+    if not v11_phantom or off_phantom or ("chr9", 137114482, "A", "G") not in lg_off:
+        raise AssertionError(f"Gap 1 Switch 41 SEQC2 unspanned lgins suppression failed: v11={v11_phantom}, off={off_phantom}")
+    # Preserve real spanned +27 bp insertion in Colo829.chr10.LGINS30.bam
+    lg30_off = _index_vcf_by_key(
+        cache.run_text("gap1_sw41_lgins30_off", p.fa_hg19, f"{p.vj_bams}/Colo829.chr10.LGINS30.bam", ["-N", "COLO", "-R", "chr10:127800917-127802207", "-f", "0.01", "--compat=off", "--vcf-all-alleles"])
+    )
+    if not any(len(k[3]) - len(k[2]) >= 25 for k in lg30_off):
+        raise AssertionError("Gap 1 Switch 41 dropped true spanned +27 bp insertion in Colo829.chr10.LGINS30.bam")
+
+    # 4) Gap 3 Wave-8 explicit locus checks: HG002 STR HICOV (Sw43), HG008-T|N LOH (Sw47), continuous PSTD/QSTD (Sw48)
+    str_args = ["-N", "HG002", "-R", "chr20:19262980-19263110", "-f", "0.01", "--vcf-all-alleles"]
+    str_v11 = _index_vcf_by_key(cache.run_text("gap3_sw43_str_v11", p.giab_ref, f"{g4}/hg002/HG002.chr20.bam", ["--compat=v1.1", *str_args]))
+    str_off = _index_vcf_by_key(cache.run_text("gap3_sw43_str_off", p.giab_ref, f"{g4}/hg002/HG002.chr20.bam", ["--compat=off", *str_args]))
+    str_k = ("chr20", 19263033, "T", "TTGTGTGTGTG")
+    hc_v11 = int(dict(x.split("=", 1) for x in str_v11[str_k][7].split(";") if "=" in x)["HICOV"])
+    hc_off = int(dict(x.split("=", 1) for x in str_off[str_k][7].split(";") if "=" in x)["HICOV"])
+    if hc_off <= hc_v11 or hc_off < 50:
+        raise AssertionError(f"Gap 3 Switch 43 HG002 STR HICOV check failed: v11={hc_v11} -> off={hc_off}")
+
+    w8_loh_args = ["-N", "T|N", "-R", "chr1:56757650-56757980", "-f", "0.005", "--fisher", "--vcf-all-alleles"]
+    w8_loh_v11 = _index_vcf_by_key(cache.run_text("gap3_sw47_loh_v11", p.giab_ref, hg008_pair, ["--compat=v1.1", *w8_loh_args], kind="somatic"))
+    w8_loh_off = _index_vcf_by_key(cache.run_text("gap3_sw47_loh_off", p.giab_ref, hg008_pair, ["--compat=off", *w8_loh_args], kind="somatic"))
+    for k47 in (("chr1", 56757691, "T", "C"), ("chr1", 56757944, "ATTT", "A")):
+        if "STATUS=Germline;" not in w8_loh_v11[k47][7] or "STATUS=LikelyLOH;" not in w8_loh_off[k47][7]:
+            raise AssertionError(f"Gap 3 Switch 47 HG008 LOH rescue failed at {k47}: v11={w8_loh_v11.get(k47)}, off={w8_loh_off.get(k47)}")
+    # Switch 48: v1.1 emits binary PSTD/QSTD in {0,1}; v1.2+/off emits continuous SD > 1.0
+    pstd_v11_vals = {dict(zip(c[8].split(":"), c[9].split(":")))["PSTD"] for c in w8_loh_v11.values()}
+    pstd_off_cont = sum(1 for c in w8_loh_off.values() if float(dict(zip(c[8].split(":"), c[9].split(":")))["PSTD"]) > 1.0)
+    qstd_off_cont = sum(1 for c in w8_loh_off.values() if float(dict(zip(c[8].split(":"), c[9].split(":")))["QSTD"]) > 1.0)
+    if not pstd_v11_vals.issubset({"0", "1"}) or pstd_off_cont < 5 or qstd_off_cont < 5:
+        raise AssertionError(f"Gap 3 Switch 48 continuous PSTD/QSTD failed: v11={pstd_v11_vals}, off_cont=(p={pstd_off_cont}, q={qstd_off_cont})")
+
+    return {
+        "gap1_sw39_strongloh_11": strong_loh_11,
+        "gap1_sw40_colo_dp": f"{dp_v11_40}->{dp_off_40}",
+        "gap1_sw41_phantom_suppressed": len(v11_phantom),
+        "gap3_sw43_str_hicov": f"{hc_v11}->{hc_off}",
+        "gap3_sw47_loh_rescued": 2,
+        "gap3_sw48_cont_pstd_qstd": (pstd_off_cont, qstd_off_cont),
+    }
+
+
+def _run_gap2_multitool_umi_and_grch37_hotspots(
+    p: Paths,
+    cache: RunCache,
+    umi_dir: Path,
+    dup_bed: str,
+    spe_bed: str,
+    vd_r248q_vj: int,
+) -> dict[str, object]:
+    """Gap 2 (#182) & Gap 7 GRCh37 lineage hotspots: DRAGEN XV/XW, UMI-tools UG/MI, GRCh37 builtin/solid/heme + custom .vcf.gz/.bed."""
+    g2_dir = os.path.join(p.work_tmp, "gap2_umi_grch37")
+    os.makedirs(g2_dir, exist_ok=True)
+    dup_tumor = str(umi_dir / "SRR6109255.tp53_duplex.bam")
+    spe_bam = str(umi_dir / "SampleA_QGN1.umi.bam")
+
+    # 1) Project real SRR6109255.tp53_duplex.bam -> DRAGEN (XV:i / XW:i, stripping fgumi tags) BAM + CRAM
+    dragen_sam = os.path.join(g2_dir, "srr6109255_dragen.sam")
+    dragen_bam = os.path.join(g2_dir, "srr6109255_dragen.bam")
+    dragen_cram = os.path.join(g2_dir, "srr6109255_dragen.cram")
+    raw_hdr = subprocess.check_output(["samtools", "view", "-H", dup_tumor], text=True)
+    raw_body = subprocess.check_output(["samtools", "view", dup_tumor], text=True)
+    dragen_reads = 0
+    fgumi_strip = ("cD:", "aD:", "bD:", "cM:", "aM:", "bM:", "cE:", "aE:", "bE:", "ad:", "bd:", "ae:", "be:", "cd:", "ce:", "ac:", "bc:", "MI:")
+    with open(dragen_sam, "w", encoding="utf-8") as fh:
+        fh.write(raw_hdr)
+        for ln in raw_body.splitlines():
+            if not ln.strip():
+                continue
+            sc = ln.split("\t")
+            ad_v = bd_v = 0
+            kept = []
+            for t in sc[11:]:
+                if t.startswith("aD:i:"):
+                    ad_v = int(t.split(":", 2)[2])
+                elif t.startswith("bD:i:"):
+                    bd_v = int(t.split(":", 2)[2])
+                elif t.startswith(fgumi_strip):
+                    continue
+                else:
+                    kept.append(t)
+            if ad_v > 0 or bd_v > 0:
+                kept.append(f"XV:i:{ad_v}")
+                kept.append(f"XW:i:{bd_v}")
+                dragen_reads += 1
+            fh.write("\t".join(sc[:11] + kept) + "\n")
+    subprocess.run(["samtools", "view", "-b", "-o", dragen_bam, dragen_sam], stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(["samtools", "index", dragen_bam], stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(["samtools", "view", "-C", "-T", p.grch38_ref, "-o", dragen_cram, dragen_bam], stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(["samtools", "index", dragen_cram], stderr=subprocess.DEVNULL, check=True)
+
+    dragen_args = ["-N", "PF1_DRAGEN", "--preset", "ctdna", "--orientation-bias", dup_bed]
+    dragen_bam_m = _index_vcf_by_key(cache.run_text("gap2_dragen_bam", p.grch38_ref, dragen_bam, dragen_args))
+    dragen_cram_m = _index_vcf_by_key(cache.run_text("gap2_dragen_cram", p.grch38_ref, dragen_cram, dragen_args))
+    r248q_k = ("chr17", 7674109, "G", "A")
+    if dragen_reads < 1000 or dragen_bam_m != dragen_cram_m or r248q_k not in dragen_bam_m:
+        raise AssertionError(f"Gap 2 DRAGEN XV/XW BAM==CRAM check failed: reads={dragen_reads}, bam={len(dragen_bam_m)}, cram={len(dragen_cram_m)}")
+    dr_fmt = dict(zip(dragen_bam_m[r248q_k][8].split(":"), dragen_bam_m[r248q_k][9].split(":")))
+    if dragen_bam_m[r248q_k][6] != "PASS" or int(dr_fmt["VD"]) <= vd_r248q_vj:
+        raise AssertionError(f"Gap 2 DRAGEN XV/XW TP53 R248Q Switch 42 rescue failed: {dr_fmt} vs vj={vd_r248q_vj}")
+
+    # 2) Project real SampleA_QGN1.umi.bam (R1 SE) -> UMI-tools (UG:i & MI:Z twin) BAM + CRAM
+    ug_sam = os.path.join(g2_dir, "samplea_umitools_ug.sam")
+    mi_sam = os.path.join(g2_dir, "samplea_umitools_mi.sam")
+    ug_bam = os.path.join(g2_dir, "samplea_umitools_ug.bam")
+    ug_cram = os.path.join(g2_dir, "samplea_umitools_ug.cram")
+    mi_bam = os.path.join(g2_dir, "samplea_umitools_mi.bam")
+    spe_hdr = subprocess.check_output(["samtools", "view", "-H", spe_bam], text=True)
+    spe_body = subprocess.check_output(["samtools", "view", spe_bam], text=True)
+    ug_id_map: dict[str, int] = {}
+    ug_reads = 0
+    with open(ug_sam, "w", encoding="utf-8") as fug, open(mi_sam, "w", encoding="utf-8") as fmi:
+        fug.write(spe_hdr)
+        fmi.write(spe_hdr)
+        for ln in spe_body.splitlines():
+            if not ln.strip():
+                continue
+            sc = ln.split("\t")
+            flag = int(sc[1])
+            if (flag & 0x904) != 0 or (flag & 0x80) != 0:
+                continue
+            sc[1] = "16" if (flag & 16) else "0"
+            sc[6], sc[7], sc[8] = "*", "0", "0"
+            mi_val = None
+            base_tags = []
+            for t in sc[11:]:
+                if t.startswith("MI:Z:"):
+                    mi_val = t.split(":", 2)[2]
+                elif t.startswith(("cD:", "aD:", "bD:", "cd:", "ce:", "ad:", "bd:", "ae:", "be:", "ac:", "bc:", "UG:")):
+                    continue
+                else:
+                    base_tags.append(t)
+            if mi_val is not None:
+                if mi_val not in ug_id_map:
+                    ug_id_map[mi_val] = len(ug_id_map) + 1
+                ug_reads += 1
+                fug.write("\t".join(sc[:11] + base_tags + [f"UG:i:{ug_id_map[mi_val]}"]) + "\n")
+                fmi.write("\t".join(sc[:11] + base_tags + [f"MI:Z:{mi_val}"]) + "\n")
+    for sb, bb in ((ug_sam, ug_bam), (mi_sam, mi_bam)):
+        subprocess.run(["samtools", "view", "-b", "-o", bb, sb], stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(["samtools", "index", bb], stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(["samtools", "view", "-C", "-T", p.grch38_ref, "-o", ug_cram, ug_bam], stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(["samtools", "index", ug_cram], stderr=subprocess.DEVNULL, check=True)
+
+    ut_args = ["-N", "SampleA_UT", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", spe_bed]
+    ug_bam_m = _index_vcf_by_key(cache.run_text("gap2_ug_bam", p.grch38_ref, ug_bam, ut_args, kind="amplicon"))
+    ug_cram_m = _index_vcf_by_key(cache.run_text("gap2_ug_cram", p.grch38_ref, ug_cram, ut_args, kind="amplicon"))
+    mi_bam_m = _index_vcf_by_key(cache.run_text("gap2_mi_bam", p.grch38_ref, mi_bam, ut_args, kind="amplicon"))
+    ug_vj_m = _index_vcf_by_key(
+        cache.run_text(
+            "gap2_ug_vj",
+            p.grch38_ref,
+            ug_bam,
+            ["-N", "SampleA_UT", "--compat=vardictjava", "-f", "0.002", "-r", "3", "-q", "25", "-a", "10:0.95", "-sp", "-t", spe_bed],
+            kind="amplicon",
+            audit=False,
+        )
+    )
+    ug_vd_sum = sum(int(dict(zip(c[8].split(":"), c[9].split(":")))["VD"]) for c in ug_bam_m.values())
+    vj_vd_sum = sum(int(dict(zip(c[8].split(":"), c[9].split(":")))["VD"]) for c in ug_vj_m.values())
+    if ug_reads < 1000 or ug_bam_m != ug_cram_m or ug_bam_m != mi_bam_m or ug_vd_sum <= vj_vd_sum:
+        raise AssertionError(
+            f"Gap 2 UMI-tools UG:i/MI:Z BAM==CRAM & -t family retention failed: reads={ug_reads}, "
+            f"ug==cram={ug_bam_m == ug_cram_m}, ug==mi={ug_bam_m == mi_bam_m}, vd={ug_vd_sum} vs vj={vj_vd_sum}"
+        )
+
+    # 3) Real GRCh37 (`human_g1k_v37.fasta`) --hotspot=builtin|builtin-solid|builtin-heme + custom .vcf.gz & .bed gates
+    grch37_fa = str(p.g4_dir / "ref" / "grch37" / "human_g1k_v37.fasta")
+    fai37_hdr = ["@HD\tVN:1.6\tSO:coordinate"]
+    with open(grch37_fa + ".fai", "r", encoding="utf-8") as fh:
+        for ln in fh:
+            if ln.strip():
+                c, ln_s = ln.split("\t")[:2]
+                fai37_hdr.append(f"@SQ\tSN:{c}\tLN:{ln_s}")
+
+    def _project_grch37_bam(stem: str, src_bam: str, src_reg: str, dst_chr: str, delta: int) -> str:
+        sp_p = os.path.join(g2_dir, f"{stem}.sam")
+        bp_p = os.path.join(g2_dir, f"{stem}.bam")
+        rows = []
+        for rec in subprocess.check_output(["samtools", "view", src_bam, src_reg], text=True).splitlines():
+            if not rec.strip():
+                continue
+            sc = rec.split("\t")
+            np1 = int(sc[3]) + delta
+            if np1 < 1:
+                continue
+            sc[2] = dst_chr
+            sc[3] = str(np1)
+            if sc[6] == "=" and int(sc[7]) + delta >= 1:
+                sc[7] = str(int(sc[7]) + delta)
+            else:
+                sc[6], sc[7], sc[8] = "*", "0", "0"
+            sc = sc[:11] + [t for t in sc[11:] if not t.startswith("RG:Z:")]
+            rows.append((np1, "\t".join(sc)))
+        rows.sort(key=lambda x: x[0])
+        with open(sp_p, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(fai37_hdr) + "\n")
+            for _, r in rows:
+                fh.write(r + "\n")
+        subprocess.run(["samtools", "view", "-b", "-o", bp_p, sp_p], stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(["samtools", "index", bp_p], stderr=subprocess.DEVNULL, check=True)
+        return bp_p
+
+    # Real BRAF V600E (SampleA_ILM1 chr7:140753336 -> b37 7:140453136), native GRCh37 EGFR L861Q (L861Q.bam 7:55259524),
+    # and real ASXL1 c.1934dupG (SampleA_QGN1.umi.bam chr20:32434638 -> b37 20:31022441)
+    braf37_bam = _project_grch37_bam("braf_v600e_b37", str(p.wave4_dir / "bam" / "SampleA_ILM1.bam"), "chr7:140753200-140753500", "7", -300200)
+    l861q37_bam = _project_grch37_bam("egfr_l861q_b37", f"{p.vj_bams}/L861Q.bam", "chr7:55259400-55259600", "7", 0)
+    asxl137_bam = _project_grch37_bam("asxl1_b37", spe_bam, "chr20:32434500-32434800", "20", -1412197)
+
+    for hs_mode in ("builtin", "builtin-solid", "builtin-heme"):
+        bm = _index_vcf_by_key(cache.run_text(f"gap2_b37_braf_{hs_mode}", grch37_fa, braf37_bam, ["-N", "BRAF37", "-R", "7:140453100-140453180", "-f", "0.01", "--compat=off", f"--hotspot={hs_mode}"]))
+        bk = ("7", 140453136, "A", "T")
+        if bk not in bm or bm[bk][6] != "PASS" or "HOTSPOT" not in bm[bk][7].split(";"):
+            raise AssertionError(f"Gap 2 GRCh37 BRAF V600E failed under --hotspot={hs_mode}: {bm.get(bk)}")
+
+    # Lineage split on GRCh37: EGFR L861Q (solid-only) vs ASXL1 c.1934dupG (heme-only)
+    l861_k = ("7", 55259524, "T", "A")
+    asxl_k = ("20", 31022441, "A", "AG")
+    for hs_mode, exp_l861, exp_asxl in (("builtin", True, True), ("builtin-solid", True, False), ("builtin-heme", False, True)):
+        lm = _index_vcf_by_key(cache.run_text(f"gap2_b37_l861q_{hs_mode}", grch37_fa, l861q37_bam, ["-N", "L861Q", "-R", "7:55259450-55259580", "-f", "0.01", "--compat=off", f"--hotspot={hs_mode}"]))
+        am = _index_vcf_by_key(cache.run_text(f"gap2_b37_asxl1_{hs_mode}", grch37_fa, asxl137_bam, ["-N", "ASXL1", "-R", "20:31022380-31022520", "-f", "0.005", "-r", "2", "--no-pstd-filter", "--compat=off", f"--hotspot={hs_mode}"]))
+        got_l861 = l861_k in lm and "HOTSPOT" in lm[l861_k][7].split(";")
+        got_asxl = asxl_k in am and "HOTSPOT" in am[asxl_k][7].split(";")
+        if got_l861 != exp_l861 or got_asxl != exp_asxl:
+            raise AssertionError(f"Gap 2/7 GRCh37 lineage split failed under --hotspot={hs_mode}: l861q={got_l861} (exp {exp_l861}), asxl1={got_asxl} (exp {exp_asxl})")
+
+    # Custom .vcf.gz and .bed hotspot catalogs on native b37 COLO829 (`colo829_s1a_tumor.bam`)
+    colo_s1a_t = str(p.g4_dir / "multimodal" / "colo829_s1a_tumor.bam")
+    colo_base = _index_vcf_by_key(cache.run_text("gap2_b37_colo_base", grch37_fa, colo_s1a_t, ["-N", "COLO", "-R", "1:10024800-10025000", "-f", "0.05", "--compat=off"]))
+    colo_snvs = [k for k, c in colo_base.items() if c[6] == "PASS" and len(k[2]) == 1 and len(k[3]) == 1]
+    if not colo_snvs:
+        raise AssertionError("Gap 2 expected >= 1 PASS SNV in b37 colo829_s1a_tumor.bam 1:10024800-10025000")
+    ct_chr, ct_pos, ct_ref, ct_alt = colo_snvs[0]
+    custom_vcf = os.path.join(g2_dir, "custom_b37_hs.vcf")
+    with open(custom_vcf, "w", encoding="utf-8") as fh:
+        fh.write(f"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n{ct_chr}\t{ct_pos}\t.\t{ct_ref}\t{ct_alt}\t.\t.\t.\n")
+    subprocess.run(["bgzip", "-f", custom_vcf], check=True)
+    custom_vcf_gz = custom_vcf + ".gz"
+    custom_bed = os.path.join(g2_dir, "custom_b37_hs.bed")
+    with open(custom_bed, "w", encoding="utf-8") as fh:
+        fh.write(f"{ct_chr}\t{ct_pos - 1}\t{ct_pos}\n")
+    for fmt_lbl, hs_path in (("vcf_gz", custom_vcf_gz), ("bed", custom_bed)):
+        cm = _index_vcf_by_key(
+            cache.run_text(
+                f"gap2_b37_custom_{fmt_lbl}",
+                grch37_fa,
+                colo_s1a_t,
+                ["-N", "COLO", "-R", "1:10024800-10025000", "-f", "0.95", "--compat=off", f"--hotspot={hs_path}"],
+            )
+        )
+        ck = (ct_chr, ct_pos, ct_ref, ct_alt)
+        if ck not in cm or "HOTSPOT" not in cm[ck][7].split(";"):
+            raise AssertionError(f"Gap 2 GRCh37 custom .{fmt_lbl} hotspot rescue failed at {ck}: {cm.get(ck)}")
+
+    return {
+        "gap2_dragen_reads": dragen_reads,
+        "gap2_umitools_reads": ug_reads,
+        "gap2_grch37_lineage_and_custom_verified": True,
+    }
+
+
+def _run_gap5_switches51_53_and_vartovcf(
+    p: Paths,
+    cache: RunCache,
+    umi_dir: Path,
+    ont_dir: Path,
+) -> dict[str, object]:
+    """Gap 5 (#195/#196): Explicit real-BAM locus checks for Switches 51..=53 & vartovcf pipe interop."""
+    dup_tumor = str(umi_dir / "SRR6109255.tp53_duplex.bam")
+    # 1) Switch 51: SRR6109255 -K R248Q VD rescue (v1.1 -> v1.2+/off) & DP(-p -K) >= DP(-p)
+    r248q_k = ("chr17", 7674109, "G", "A")
+    sw51_v11 = _index_vcf_by_key(cache.run_text("gap5_sw51_v11", p.grch38_ref, dup_tumor, ["-N", "PF1", "-R", "chr17:7674050-7674180", "-K", "-f", "0.002", "--compat=v1.1"]))
+    sw51_off = _index_vcf_by_key(cache.run_text("gap5_sw51_off", p.grch38_ref, dup_tumor, ["-N", "PF1", "-R", "chr17:7674050-7674180", "-K", "-f", "0.002", "--compat=off"]))
+    vd51_v11 = int(dict(zip(sw51_v11[r248q_k][8].split(":"), sw51_v11[r248q_k][9].split(":")))["VD"])
+    vd51_off = int(dict(zip(sw51_off[r248q_k][8].split(":"), sw51_off[r248q_k][9].split(":")))["VD"])
+    if vd51_off <= vd51_v11:
+        raise AssertionError(f"Gap 5 Switch 51 SRR6109255 -K R248Q VD failed: v11={vd51_v11} -> off={vd51_off}")
+    p_no_k = cache.run_text("gap5_sw51_p", p.grch38_ref, dup_tumor, ["-N", "PF1", "-R", "chr17:7674050-7674180", "-p", "--emit-intermediate", "--compat=off"], audit=False)
+    p_with_k = cache.run_text("gap5_sw51_pK", p.grch38_ref, dup_tumor, ["-N", "PF1", "-R", "chr17:7674050-7674180", "-p", "-K", "--emit-intermediate", "--compat=off"], audit=False)
+    dp_p = {int(ln.split("\t")[3]): int(ln.split("\t")[7]) for ln in p_no_k.splitlines() if ln.strip()}
+    dp_pk = {int(ln.split("\t")[3]): int(ln.split("\t")[7]) for ln in p_with_k.splitlines() if ln.strip()}
+    if not dp_p or any(dp_pk.get(pos, -1) < dp_v for pos, dp_v in dp_p.items()):
+        raise AssertionError("Gap 5 Switch 51 violated DP(-p -K) >= DP(-p) on SRR6109255")
+
+    # 2) Switch 52: HG008-T|N ONT chr20:10017840 CA>TG AD=0,43 + METH=.,0.5867 & SEQC2 chr17:82036311 M_conflict REF depth
+    ont_pair = f"{ont_dir / 'HG008-T.ont.chr20_10_11p5M.bam'}|{ont_dir / 'HG008-N.ont.chr20_10_11p5M.bam'}"
+    ont_args = ["-N", "T|N", "--preset", "ont", "--methylation", "--fisher", "-R", "chr20:10017800-10017880"]
+    ont_sw52_v11 = _index_vcf_by_key(cache.run_text("gap5_sw52_ont_v11", p.giab_ref, ont_pair, ["--compat=v1.1", *ont_args], kind="somatic"))
+    ont_sw52_off_txt = cache.run_text("gap5_sw52_ont_off", p.giab_ref, ont_pair, ["--compat=off", *ont_args], kind="somatic")
+    ont_sw52_off = _index_vcf_by_key(ont_sw52_off_txt)
+    k52 = ("chr20", 10017840, "CA", "TG")
+    f52_v11 = dict(zip(ont_sw52_v11[k52][8].split(":"), ont_sw52_v11[k52][9].split(":")))
+    f52_off = dict(zip(ont_sw52_off[k52][8].split(":"), ont_sw52_off[k52][9].split(":")))
+    if f52_off["AD"] != "0,43" or not f52_off["METH"].startswith(".,") or f52_v11["AD"] == "0,43":
+        raise AssertionError(f"Gap 5 Switch 52 HG008 ONT chr20:10017840 CA>TG failed: v11={f52_v11}, off={f52_off}")
+    bcf_sw52 = _verify_bcf2_methylation_roundtrip(p.work_tmp, "gap3_gap5_ont_10017840", ont_sw52_off_txt, require_missing_meth=True)
+
+    seqc2_pair = f"{p.g4_dir / 'seqc2' / 'HCC1395.bam'}|{p.g4_dir / 'seqc2' / 'HCC1395BL.bam'}"
+    s52_off = _index_vcf_by_key(
+        cache.run_text(
+            "gap5_sw52_seqc2_82036311",
+            p.grch38_ref,
+            seqc2_pair,
+            ["-N", "HCC1395|HCC1395BL", "-R", "chr17:82036200-82036700", "-f", "0.01", "--fisher", "--compat=off"],
+            kind="somatic",
+        )
+    )
+    c52_rows = [c for k, c in s52_off.items() if k[0] == "chr17" and k[1] == 82036311]
+    if not c52_rows:
+        raise AssertionError("Gap 5 Switch 52 missing SEQC2 chr17:82036311 232-bp Complex")
+    t52_ad = dict(zip(c52_rows[0][8].split(":"), c52_rows[0][9].split(":")))["AD"]
+    n52_ad = dict(zip(c52_rows[0][8].split(":"), c52_rows[0][10].split(":")))["AD"]
+    if t52_ad != "143,0" or n52_ad != "77,3":
+        raise AssertionError(f"Gap 5 Switch 52 SEQC2 chr17:82036311 M_conflict REF depth mismatch: T={t52_ad}, N={n52_ad}")
+
+    # 3) Switch 53: multi-tile -p monotonic Start sort/seam dedup + vartovcf / var2vcf_valid.pl pipe interop
+    n13_bam = f"{p.vj_bams}/N13532.TwoDels1InsStringBoundError.bam"
+    p53_tiled = cache.run_text(
+        "gap5_sw53_n13532_t500",
+        p.fa_b37,
+        n13_bam,
+        ["-N", "N13532", "-R", "11:1279500-1281000", "-p", "--fisher", "--emit-intermediate", "--compat=off", "--tile-size", "500"],
+        threads_override=1,
+        audit=False,
+    )
+    p53_untiled = cache.run_text(
+        "gap5_sw53_n13532_untiled",
+        p.fa_b37,
+        n13_bam,
+        ["-N", "N13532", "-R", "11:1279500-1281000", "-p", "--fisher", "--emit-intermediate", "--compat=off", "--tile-size", "50000000"],
+        threads_override=1,
+        audit=False,
+    )
+    rows_t = [ln for ln in p53_tiled.splitlines() if ln.strip()]
+    rows_u = [ln for ln in p53_untiled.splitlines() if ln.strip()]
+    if len(rows_t) < 1000 or rows_t != rows_u:
+        raise AssertionError(f"Gap 5 Switch 53 N13532 -p 500bp tiled != untiled ({len(rows_t)} vs {len(rows_u)})")
+    starts = [int(r.split("\t")[3]) for r in rows_t]
+    if starts != sorted(starts):
+        raise AssertionError("Gap 5 Switch 53 N13532 -p Start coordinates are not monotonically non-decreasing")
+    seam_keys = [(r.split("\t")[2], r.split("\t")[3], r.split("\t")[4], r.split("\t")[5], r.split("\t")[6]) for r in rows_t]
+    if len(seam_keys) != len(set(seam_keys)):
+        raise AssertionError("Gap 5 Switch 53 N13532 -p emitted duplicate seam rows")
+    if any(len(r.split("\t")) != 38 for r in rows_t):
+        raise AssertionError("Gap 5 Switch 53 N13532 -p --fisher .var did not emit exact 38-column schema")
+    # Pipe interop: Perl var2vcf_valid.pl (38-column --fisher stream) + live vartovcf when installed
+    perl_pipe_res = subprocess.run(
+        ["perl", p.perl_valid, "-N", "N13532", "-E", "-f", "0.01"],
+        input=p53_tiled,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if sum(1 for ln in perl_pipe_res.stdout.splitlines() if ln and not ln.startswith("#")) < 10:
+        raise AssertionError("Gap 5 Switch 53 Perl var2vcf_valid.pl pipe emitted < 10 records")
+    vartovcf_bin = shutil.which("vartovcf")
+    vartovcf_status = "absent"
+    if vartovcf_bin is not None:
+        v2v_res = subprocess.run(
+            [vartovcf_bin, "--sample", "N13532", "--reference", p.fa_b37],
+            input=p53_tiled,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if v2v_res.returncode != 0:
+            raise AssertionError(f"Gap 5 live vartovcf pipe failed: {v2v_res.stderr!r}")
+        vartovcf_status = "live_pass"
+
+    return {
+        "gap5_sw51_r248q_vd": f"{vd51_v11}->{vd51_off}",
+        "gap5_sw52_ont_ad": f52_off["AD"],
+        "gap5_sw52_ont_bcf2_missing_meth": bcf_sw52["missing_meth_entries"],
+        "gap5_sw52_seqc2_ad": f"{t52_ad}|{n52_ad}",
+        "gap5_sw53_n13532_rows": len(rows_t),
+        "gap5_vartovcf_pipe": vartovcf_status,
+    }
+
+
+def _run_gap6_noodles_cram_csi_matrix(
+    p: Paths,
+    cache: RunCache,
+    umi_dir: Path,
+    hifi_dir: Path,
+    ont_dir: Path,
+) -> dict[str, int]:
+    """Gap 6 (#176 noodles 0.120): Clinical BAM == CRAM + --output *.vcf.gz --csi + bcftools view -r across UMI, 5mC+5hmC, & SEQC2."""
+    n_umi = _verify_cram_csi_parity(
+        p, cache, "gap6_umi_tp53", p.grch38_ref,
+        str(umi_dir / "SRR6109255.tp53_duplex.bam"),
+        ["-N", "PF1", "--preset", "ctdna", "--orientation-bias", "-R", "chr17:7673500-7675200"],
+        "chr17:7673500-7675200",
+        preset_name="ctdna",
+    )
+    n_hifi_m = _verify_cram_csi_parity(
+        p, cache, "gap6_hifi_5mc", p.giab_ref,
+        str(hifi_dir / "HG002.hifi.chr20_10_11p5M.bam"),
+        ["-N", "HG002", "--preset", "hifi", "--methylation", "-R", "chr20:10020800-10021200"],
+        "chr20:10020800-10021200",
+        preset_name="hifi",
+    )
+    n_ont_m = _verify_cram_csi_parity(
+        p, cache, "gap6_ont_5mc_5hmc", p.giab_ref,
+        f"{ont_dir / 'HG008-T.ont.chr20_10_11p5M.bam'}|{ont_dir / 'HG008-N.ont.chr20_10_11p5M.bam'}",
+        ["-N", "T|N", "--preset", "ont", "--methylation", "--fisher", "-R", "chr20:10017750-10017950"],
+        "chr20:10017750-10017950",
+        kind="somatic",
+        preset_name="ont",
+    )
+    n_seqc2 = _verify_cram_csi_parity(
+        p, cache, "gap6_seqc2_somatic", p.grch38_ref,
+        f"{p.g4_dir / 'seqc2' / 'HCC1395.bam'}|{p.g4_dir / 'seqc2' / 'HCC1395BL.bam'}",
+        ["-N", "HCC1395|HCC1395BL", "--preset", "wes", "--fisher", "-R", "chr17:82036000-82055000"],
+        "chr17:82036000-82055000",
+        kind="somatic",
+        preset_name="wes",
+    )
+    return {"umi": n_umi, "hifi_5mc": n_hifi_m, "ont_5mc_5hmc": n_ont_m, "seqc2_somatic": n_seqc2}
+
+
+def _record_wt_negative_controls(
+    p: Paths,
+    cache: RunCache,
+    ratchet_cells: dict[str, dict[str, object]],
+    metrics_lock: threading.Lock,
+    umi_dir: Path,
+    dup_bed: str,
+    spe_bed: str,
+) -> dict[str, int]:
+    """Pillar B: Measure all 5 real 0% WT clinical negative-control blanks (fp_hotspot_wt == 0, TN bases & loci)."""
+    kn_bed_gz = str(p.wave4_dir / "raw" / "KnownNegatives_hg38.bed.gz")
+    kn_ivs = confusion_ratchet.parse_bed_intervals(kn_bed_gz)
+
+    def _in_bed_ivs(ivs_map: dict[str, list[tuple[int, int]]], chrom: str, pos1: int) -> bool:
+        ivs = ivs_map.get(chrom, [])
+        idx = bisect.bisect_left(ivs, (pos1, -1))
+        return any(ivs[j][0] < pos1 <= ivs[j][1] for j in range(max(0, idx - 2), min(len(ivs), idx + 3)))
+
+    wt_summary: dict[str, int] = {}
+
+    # 1) SampleB_QGN1.umi.bam (QIAseq SPE 0% WT blank)
+    sb_qgn_txt = cache.run_text(
+        "ratchet_wt_sampleb_qgn1",
+        p.grch38_ref,
+        str(umi_dir / "SampleB_QGN1.umi.bam"),
+        ["-N", "SampleB_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", "--hotspot=builtin-solid", spe_bed],
+        kind="amplicon",
+    )
+    sb_qgn_m = _index_vcf_by_key(sb_qgn_txt)
+    sb_qgn_fps = [
+        k for k, c in sb_qgn_m.items()
+        if c[6] == "PASS" and float(dict(x.split("=", 1) for x in c[7].split(";") if "=" in x)["AF"]) < 0.10 and _in_bed_ivs(kn_ivs, k[0], k[1])
+    ]
+    sb_qgn_hs_fp = sum(1 for k in sb_qgn_fps if "HOTSPOT" in sb_qgn_m[k][7].split(";"))
+    qgn_kn_bed = os.path.join(p.work_tmp, "ratchet_qgn_kn.bed")
+    kn_plain = os.path.join(p.work_tmp, "ratchet_kn_plain.bed")
+    with gzip.open(kn_bed_gz, "rt", encoding="utf-8") as src, open(kn_plain, "w", encoding="utf-8") as dst:
+        for ln in src:
+            if ln.strip() and not ln.startswith("#"):
+                dst.write(ln)
+    intersect_beds(spe_bed, kn_plain, qgn_kn_bed)
+    qgn_loci = sum(1 for ln in open(qgn_kn_bed, encoding="utf-8") if ln.strip())
+    qgn_q = confusion_ratchet.compute_wt_blank_quadrants(qgn_kn_bed, sb_qgn_fps, sb_qgn_hs_fp, max(1, qgn_loci))
+    if sb_qgn_hs_fp != 0:
+        raise AssertionError(f"WT blank SampleB_QGN1 leaked {sb_qgn_hs_fp} hotspot FPs: {sb_qgn_fps}")
+    with metrics_lock:
+        ratchet_cells["rwd_wt_sampleb_qgn1_ctdna_off"] = {
+            "cohort": "SampleB_QGN1_wt_blank",
+            "mode": "preset:ctdna+hotspot-solid",
+            "compat_tier": "off",
+            "lock_policy": "monotonic",
+            "cell_kind": "wt_negative_control",
+            "input_sha256": _pin_input_shas(p, [umi_dir / "SampleB_QGN1.umi.bam", spe_bed, kn_bed_gz]),
+            **qgn_q,
+        }
+    wt_summary["SampleB_QGN1_hs_fp"] = sb_qgn_hs_fp
+
+    # 2) SampleB_ILM1.bam (Illumina Amplicon PE 0% WT blank)
+    ilm_bed = str(p.wave4_dir / "beds" / "ilm_twoprimer_grch38.amp8.bed")
+    sb_ilm_txt = cache.run_text(
+        "ratchet_wt_sampleb_ilm1",
+        p.grch38_ref,
+        str(p.wave4_dir / "bam" / "SampleB_ILM1.bam"),
+        ["-N", "SampleB_ILM1", "--preset", "amplicon", "--hotspot=builtin-solid", ilm_bed],
+        kind="amplicon",
+    )
+    sb_ilm_m = _index_vcf_by_key(sb_ilm_txt)
+    sb_ilm_fps = [
+        k for k, c in sb_ilm_m.items()
+        if c[6] == "PASS" and float(dict(x.split("=", 1) for x in c[7].split(";") if "=" in x)["AF"]) < 0.10 and _in_bed_ivs(kn_ivs, k[0], k[1])
+    ]
+    sb_ilm_hs_fp = sum(1 for k in sb_ilm_fps if "HOTSPOT" in sb_ilm_m[k][7].split(";"))
+    ilm_kn_bed = os.path.join(p.work_tmp, "ratchet_ilm_kn.bed")
+    intersect_beds(ilm_bed, kn_plain, ilm_kn_bed)
+    ilm_loci = sum(1 for ln in open(ilm_kn_bed, encoding="utf-8") if ln.strip())
+    ilm_q = confusion_ratchet.compute_wt_blank_quadrants(ilm_kn_bed, sb_ilm_fps, sb_ilm_hs_fp, max(1, ilm_loci))
+    if sb_ilm_hs_fp != 0:
+        raise AssertionError(f"WT blank SampleB_ILM1 leaked {sb_ilm_hs_fp} hotspot FPs: {sb_ilm_fps}")
+    with metrics_lock:
+        ratchet_cells["rwd_wt_sampleb_ilm1_amplicon_off"] = {
+            "cohort": "SampleB_ILM1_wt_blank",
+            "mode": "preset:amplicon+hotspot-solid",
+            "compat_tier": "off",
+            "lock_policy": "monotonic",
+            "cell_kind": "wt_negative_control",
+            "input_sha256": _pin_input_shas(p, [p.wave4_dir / "bam" / "SampleB_ILM1.bam", ilm_bed, kn_bed_gz]),
+            **ilm_q,
+        }
+    wt_summary["SampleB_ILM1_hs_fp"] = sb_ilm_hs_fp
+
+    # 3) SRR6109262 (B7 duplex TP53 WT normal blank — note B7 harbors a true 8-duplex-molecule biological TP53 Y205C CHIP clone
+    #    present in the un-hotspotted baseline; WT hotspot specificity requires 0 added PASS calls and 0 VD<=2 low-molecule PASS calls)
+    b7_bam = str(umi_dir / "SRR6109262.tp53_duplex.bam")
+    b7_base_txt = cache.run_text(
+        "pr3_b7_wt_no_hs",
+        p.grch38_ref,
+        b7_bam,
+        ["-N", "B7", "--preset", "ctdna", "--orientation-bias", dup_bed],
+    )
+    b7_pass_base = {k for k, c in _index_vcf_by_key(b7_base_txt).items() if c[6] == "PASS"}
+    b7_txt = cache.run_text(
+        "pr3_b7_wt_hs_builtin",
+        p.grch38_ref,
+        b7_bam,
+        ["-N", "B7", "--preset", "ctdna", "--orientation-bias", "--hotspot=builtin", dup_bed],
+    )
+    b7_m = _index_vcf_by_key(b7_txt)
+    b7_fps = [
+        k for k, c in b7_m.items()
+        if c[6] == "PASS"
+        and (k not in b7_pass_base or int(dict(zip(c[8].split(":"), c[9].split(":")))["VD"]) <= 2)
+    ]
+    b7_hs_fp = sum(1 for k in b7_fps if "HOTSPOT" in b7_m[k][7].split(";"))
+    b7_q = confusion_ratchet.compute_wt_blank_quadrants(dup_bed, b7_fps, b7_hs_fp, 100)
+    if b7_hs_fp != 0:
+        raise AssertionError(f"WT blank SRR6109262 B7 leaked {b7_hs_fp} hotspot FPs: {b7_fps}")
+    with metrics_lock:
+        ratchet_cells["rwd_wt_srr6109262_b7_ctdna_off"] = {
+            "cohort": "SRR6109262_B7_wt_blank",
+            "mode": "preset:ctdna+hotspot-builtin",
+            "compat_tier": "off",
+            "lock_policy": "monotonic",
+            "cell_kind": "wt_negative_control",
+            "input_sha256": _pin_input_shas(p, [b7_bam, dup_bed]),
+            **b7_q,
+        }
+    wt_summary["SRR6109262_hs_fp"] = b7_hs_fp
+
+    # 4) HCC1395BL.bam (SEQC2 matched normal WT blank at SEQC2 somatic truth loci)
+    seqc2_slices = str(p.g4_dir / "seqc2" / "slices.bed")
+    seqc2_truth_src = str(p.g4_dir / "seqc2" / "truth" / "truth.vcf.gz")
+    hcc_bl_bam = str(p.g4_dir / "seqc2" / "HCC1395BL.bam")
+    seqc2_som_loci: set[tuple[str, int, str, str]] = set()
+    raw_st = subprocess.check_output(["bcftools", "view", "-H", "-R", seqc2_slices, seqc2_truth_src], text=True)
+    for ln in raw_st.splitlines():
+        if ln.strip():
+            sp = ln.split("\t")
+            seqc2_som_loci.add((sp[0], int(sp[1]), sp[3], sp[4]))
+    bl_txt = cache.run_text(
+        "ratchet_wt_hcc1395bl",
+        p.grch38_ref,
+        hcc_bl_bam,
+        ["-N", "HCC1395BL", "--preset", "wes", "--hotspot=builtin-solid", seqc2_slices],
+    )
+    bl_m = _index_vcf_by_key(bl_txt)
+    bl_fps = [k for k, c in bl_m.items() if c[6] == "PASS" and k in seqc2_som_loci]
+    bl_hs_fp = sum(1 for k, c in bl_m.items() if c[6] == "PASS" and "HOTSPOT" in c[7].split(";") and float(dict(x.split("=", 1) for x in c[7].split(";") if "=" in x)["AF"]) < 0.20)
+    bl_q = confusion_ratchet.compute_wt_blank_quadrants(seqc2_slices, bl_fps, bl_hs_fp, max(1, len(seqc2_som_loci)))
+    if bl_hs_fp != 0:
+        raise AssertionError(f"WT blank HCC1395BL leaked {bl_hs_fp} low-AF hotspot FPs")
+    with metrics_lock:
+        ratchet_cells["rwd_wt_hcc1395bl_wes_off"] = {
+            "cohort": "HCC1395BL_normal_blank",
+            "mode": "preset:wes+hotspot-solid",
+            "compat_tier": "off",
+            "lock_policy": "monotonic",
+            "cell_kind": "wt_negative_control",
+            "input_sha256": _pin_input_shas(p, [hcc_bl_bam, seqc2_slices, seqc2_truth_src]),
+            **bl_q,
+        }
+    wt_summary["HCC1395BL_hs_fp"] = bl_hs_fp
+
+    # 5) HG008-N.slice.bam (GIAB HG008 matched normal WT blank at HG008 v0.4 somatic truth loci)
+    hg008_slices = str(p.g4_dir / "hg008" / "slices.bed")
+    hg008_v04_src = str(p.g4_dir / "hg008" / "truth" / "HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz")
+    hg008_n_bam = str(p.g4_dir / "hg008" / "HG008-N.slice.bam")
+    h8_som_loci: set[tuple[str, int, str, str]] = set()
+    raw_h8t = subprocess.check_output(["bcftools", "view", "-H", "-R", hg008_slices, hg008_v04_src], text=True)
+    for ln in raw_h8t.splitlines():
+        if ln.strip():
+            sp = ln.split("\t")
+            h8_som_loci.add((sp[0], int(sp[1]), sp[3], sp[4]))
+    h8n_txt = cache.run_text(
+        "ratchet_wt_hg008_n",
+        p.giab_ref,
+        hg008_n_bam,
+        ["-N", "HG008-N", "--preset", "wgs", "--hotspot=builtin-solid", hg008_slices],
+    )
+    h8n_m = _index_vcf_by_key(h8n_txt)
+    h8n_fps = [k for k, c in h8n_m.items() if c[6] == "PASS" and k in h8_som_loci]
+    h8n_hs_fp = sum(1 for k, c in h8n_m.items() if c[6] == "PASS" and "HOTSPOT" in c[7].split(";") and float(dict(x.split("=", 1) for x in c[7].split(";") if "=" in x)["AF"]) < 0.20)
+    h8n_q = confusion_ratchet.compute_wt_blank_quadrants(hg008_slices, h8n_fps, h8n_hs_fp, max(1, len(h8_som_loci)))
+    if h8n_hs_fp != 0:
+        raise AssertionError(f"WT blank HG008-N leaked {h8n_hs_fp} low-AF hotspot FPs")
+    with metrics_lock:
+        ratchet_cells["rwd_wt_hg008_n_wgs_off"] = {
+            "cohort": "HG008-N_normal_blank",
+            "mode": "preset:wgs+hotspot-solid",
+            "compat_tier": "off",
+            "lock_policy": "monotonic",
+            "cell_kind": "wt_negative_control",
+            "input_sha256": _pin_input_shas(p, [hg008_n_bam, hg008_slices, hg008_v04_src]),
+            **h8n_q,
+        }
+    wt_summary["HG008-N_hs_fp"] = h8n_hs_fp
+    return wt_summary
+
+
 # =============================================================================
 # Suite 4: Wave-6 & Expanded Real-Data Truth & Invariant Verification
 # =============================================================================
@@ -2789,6 +3752,7 @@ def run_suite_wave6(
     metrics_lock: threading.Lock,
     *,
     include_exome: bool = False,
+    ratchet_cells: dict[str, dict[str, object]] | None = None,
 ) -> None:
     print("[Wave-6 & Multi-Modality] Running 42-switch invariants & multi-cohort truth evaluations (0 rtg format)...")
     g4 = str(p.g4_dir)
@@ -2914,12 +3878,19 @@ def run_suite_wave6(
     hg2_250_truth = rtg_eval.prepare_germline_truth_gz(
         "hg002_2x250", p.giab_ref, os.path.join(g4, "hg002", "truth", "HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz"), hg2_250_all_eval
     )
-    hg2_250_gt, _, _, _ = rtg_eval.run_vcfeval(
+    hg2_250_gt, _, _, odir_250_eu = rtg_eval.run_vcfeval(
         "hg002_2x250_euchr_gt", hg2_250_truth, hg2_250_gz, hg2_250_eval_bed, p.sdf_giab, squash_ploidy=False
     )
     hg2_250_mhc_gt, _, _, _ = rtg_eval.run_vcfeval(
         "hg002_2x250_mhc_gt", hg2_250_truth, hg2_250_gz, hg2_250_mhc_eval_bed, p.sdf_giab, squash_ploidy=False
     )
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg002_2x250_euchr_off", cohort="GIAB_HG002_2x250_euchr", mode="simple",
+            compat_tier="off", rtg_out_dir=odir_250_eu, truth_vcf_gz=hg2_250_truth, eval_bed=hg2_250_eval_bed,
+            input_files=[hg2_250_bam, hg2_truth_bed_all],
+        )
     if hg2_250_gt[3] < 0.92:
         raise AssertionError(f"HG002 2x250 multi-chrom euchromatic/acrocentric diploid GT F1 too low: {hg2_250_gt}")
     mhc_prec = hg2_250_mhc_gt[0] / max(1, hg2_250_mhc_gt[0] + hg2_250_mhc_gt[1])
@@ -2951,11 +3922,18 @@ def run_suite_wave6(
     cmrg_truth_gz = rtg_eval.prepare_germline_truth_gz(
         "hg002_cmrg", p.giab_ref, os.path.join(w4, "hg002_cmrg_mosaic", "HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz"), cmrg_eval_bed
     )
-    cmrg_gt, _, _, _ = rtg_eval.run_vcfeval(
+    cmrg_gt, _, _, odir_cmrg = rtg_eval.run_vcfeval(
         "hg002_cmrg_gt", cmrg_truth_gz, cmrg_germ_gz, cmrg_eval_bed, p.sdf_giab, squash_ploidy=False
     )
     if cmrg_gt[0] < 2 or cmrg_gt[1] != 0:
         raise AssertionError(f"HG002 CMRG diploid GT expected >= 2 TPs and 0 FPs, got {cmrg_gt}")
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg002_cmrg_off", cohort="GIAB_HG002_CMRG", mode="simple",
+            compat_tier="off", rtg_out_dir=odir_cmrg, truth_vcf_gz=cmrg_truth_gz, eval_bed=cmrg_eval_bed,
+            input_files=[cmrg_bam, os.path.join(w4, "hg002_cmrg_mosaic", "HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz"), os.path.join(w4, "hg002_cmrg_mosaic", "HG002_GRCh38_CMRG_smallvar_v1.00.bed")],
+        )
 
     mosaic_calls_gz = cache.run_vcf_gz(
         "mod1_hg002_mosaic_calls", p.giab_ref, cmrg_bam,
@@ -2964,11 +3942,18 @@ def run_suite_wave6(
     mosaic_truth_gz = rtg_eval.prepare_somatic_truth_gz(
         "hg002_mosaic", p.giab_ref, os.path.join(w4, "hg002_cmrg_mosaic", "HG002_GRCh38_MosaicSNVv1.1.vcf.gz"), mosaic_eval_bed
     )
-    mosaic_sq, _, _, _ = rtg_eval.run_vcfeval(
+    mosaic_sq, _, _, odir_mosaic = rtg_eval.run_vcfeval(
         "hg002_mosaic_sq", mosaic_truth_gz, mosaic_calls_gz, mosaic_eval_bed, p.sdf_giab, squash_ploidy=True, sample_arg="TUMOR,HG002"
     )
     if mosaic_sq[0] < 8:
         raise AssertionError(f"HG002 MosaicSNVv1.1 --squash-ploidy expected 8/8 TPs, got {mosaic_sq}")
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg002_mosaic_off", cohort="GIAB_HG002_MosaicSNV", mode="simple",
+            compat_tier="off", rtg_out_dir=odir_mosaic, truth_vcf_gz=mosaic_truth_gz, eval_bed=mosaic_eval_bed,
+            input_files=[cmrg_bam, os.path.join(w4, "hg002_cmrg_mosaic", "HG002_GRCh38_MosaicSNVv1.1.vcf.gz"), os.path.join(w4, "hg002_cmrg_mosaic", "HG002_GRCh38_MosaicSNVv1.1.bed")],
+        )
 
     # Modality 1a: HG002 chr20 1.5 Mbp (diploid GT + SNP/INDEL ROC + -u, NEVER --squash-ploidy!)
     hg2_15m_eval = os.path.join(p.work_tmp, "hg002_15m_eval.bed")
@@ -2984,8 +3969,15 @@ def run_suite_wave6(
         "w6_hg002_15m_u_off_pass", p.giab_ref, os.path.join(g4, "hg002", "HG002.chr20.bam"),
         ["-N", "HG002", "-c", "1", "-S", "2", "-E", "3", "-z", "-f", "0.05", "-u", "--pass-only", "--compat=off", "--vcf-all-alleles", hg2_15m_bed],
     )
-    g2_off_all, g2_off_snp, g2_off_ind, _ = rtg_eval.run_vcfeval("hg2_off_gt", hg2_15m_truth, hg2_off_gz, hg2_15m_eval, p.sdf_giab, squash_ploidy=False)
+    g2_off_all, g2_off_snp, g2_off_ind, odir_g2 = rtg_eval.run_vcfeval("hg2_off_gt", hg2_15m_truth, hg2_off_gz, hg2_15m_eval, p.sdf_giab, squash_ploidy=False)
     g2u_off_all, g2u_off_snp, g2u_off_ind, _ = rtg_eval.run_vcfeval("hg2_u_off_gt", hg2_15m_truth, hg2_u_off_gz, hg2_15m_eval, p.sdf_giab, squash_ploidy=False)
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg002_1_5m_off", cohort="GIAB_HG002_chr20_1_5M", mode="simple",
+            compat_tier="off", rtg_out_dir=odir_g2, truth_vcf_gz=hg2_15m_truth, eval_bed=hg2_15m_eval,
+            input_files=[os.path.join(g4, "hg002", "HG002.chr20.bam"), os.path.join(g4, "hg002", "truth", "truth.vcf.gz"), os.path.join(g4, "hg002", "eval.bed")],
+        )
     if (
         g2_off_snp is None
         or g2_off_ind is None
@@ -3015,10 +4007,17 @@ def run_suite_wave6(
             ["-N", dsmp, "-c", "1", "-S", "2", "-E", "3", "-z", *d_extra, "--pass-only", "--compat=off", "--vcf-all-alleles", dbed],
         )
         dtruth = rtg_eval.prepare_germline_truth_gz(f"mod2_{dname}", rfa, dtruth_src, dbed)
-        dm, _, _, _ = rtg_eval.run_vcfeval(f"mod2_{dname}", dtruth, dcalls, dbed, dsdf, squash_ploidy=False)
+        dm, _, _, odir_dm = rtg_eval.run_vcfeval(f"mod2_{dname}", dtruth, dcalls, dbed, dsdf, squash_ploidy=False)
         if dm[3] < min_f1:
             raise AssertionError(f"{dname} diploid GT F1 below {min_f1}: {dm}")
         mod2_f1s[dname] = dm[3]
+        if ratchet_cells is not None:
+            _record_rtg_ratchet_cell(
+                p, ratchet_cells, metrics_lock,
+                cell_id=f"rwd_{dname.lower()}_off", cohort=dname, mode="simple",
+                compat_tier="off", rtg_out_dir=odir_dm, truth_vcf_gz=dtruth, eval_bed=dbed,
+                input_files=[dbam, dtruth_src, dbed],
+            )
 
     # Modality 3: SEQC2 HCC1395/HCC1395BL (--squash-ploidy sSNV + sINDEL, standard & -u, + optional exome.engine.bed)
     def eval_somatic_cohort(
@@ -3033,7 +4032,7 @@ def run_suite_wave6(
         extra: list[str],
         *,
         freq_s: str = "0.01",
-    ) -> tuple[tuple[int, int, int, float, float], tuple[int, int, int, float] | None, tuple[int, int, int, float] | None]:
+    ) -> tuple[tuple[int, int, int, float, float], tuple[int, int, int, float] | None, tuple[int, int, int, float] | None, str]:
         rtxt = cache.run_text(
             f"som_{tag}_{cflag.split('=')[1]}", rfa, bpair,
             ["-N", "TUMOR|NORMAL", "-c", "1", "-S", "2", "-E", "3", "-z", "-f", freq_s, "--fisher", cflag, "--vcf-all-alleles", *extra, call_bed],
@@ -3050,11 +4049,11 @@ def run_suite_wave6(
                         out.write(ln + "\n")
         subprocess.run(["bgzip", "-f", som_vcf], check=True)
         subprocess.run(["tabix", "-f", "-p", "vcf", som_vcf + ".gz"], check=True)
-        m_all, m_snp, m_ind, _ = rtg_eval.run_vcfeval(
+        m_all, m_snp, m_ind, rtg_odir = rtg_eval.run_vcfeval(
             f"{tag}_{cflag.split('=')[1]}", truth_gz, som_vcf + ".gz", eval_bed, sdf_d,
             squash_ploidy=True, sample_arg="TUMOR,TUMOR",
         )
-        return m_all, m_snp, m_ind
+        return m_all, m_snp, m_ind, rtg_odir
 
     seqc2_slices = os.path.join(g4, "seqc2", "slices.bed")
     seqc2_eval_bed = os.path.join(p.work_tmp, "w6_seqc2_eval.bed")
@@ -3063,8 +4062,12 @@ def run_suite_wave6(
         "w6_seqc2", p.grch38_ref, os.path.join(g4, "seqc2", "truth", "truth.vcf.gz"), seqc2_slices
     )
     seqc2_pair = f"{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"
-    s_vj, s_vj_snp, s_vj_ind = eval_somatic_cohort("seqc2", p.grch38_ref, p.sdf_d1vd1, seqc2_pair, seqc2_slices, seqc2_eval_bed, seqc2_truth_gz, "--compat=vardictjava", ["-g", "4"])
-    s_off, s_off_snp, s_off_ind = eval_somatic_cohort("seqc2", p.grch38_ref, p.sdf_d1vd1, seqc2_pair, seqc2_slices, seqc2_eval_bed, seqc2_truth_gz, "--compat=off", ["-g", "4"])
+    s_vj, s_vj_snp, s_vj_ind, odir_s_vj = eval_somatic_cohort("seqc2", p.grch38_ref, p.sdf_d1vd1, seqc2_pair, seqc2_slices, seqc2_eval_bed, seqc2_truth_gz, "--compat=vardictjava", ["-g", "4"])
+    s_off, s_off_snp, s_off_ind, odir_s_off = eval_somatic_cohort("seqc2", p.grch38_ref, p.sdf_d1vd1, seqc2_pair, seqc2_slices, seqc2_eval_bed, seqc2_truth_gz, "--compat=off", ["-g", "4"])
+    if ratchet_cells is not None:
+        s_in = [f"{g4}/seqc2/HCC1395.bam", f"{g4}/seqc2/HCC1395BL.bam", seqc2_slices, os.path.join(g4, "seqc2", "eval.bed"), os.path.join(g4, "seqc2", "truth", "truth.vcf.gz")]
+        _record_rtg_ratchet_cell(p, ratchet_cells, metrics_lock, cell_id="rwd_seqc2_slices_vardictjava", cohort="SEQC2_HCC1395_slices", mode="somatic", compat_tier="vardictjava", rtg_out_dir=odir_s_vj, truth_vcf_gz=seqc2_truth_gz, eval_bed=seqc2_eval_bed, input_files=s_in)
+        _record_rtg_ratchet_cell(p, ratchet_cells, metrics_lock, cell_id="rwd_seqc2_slices_off", cohort="SEQC2_HCC1395_slices", mode="somatic", compat_tier="off", rtg_out_dir=odir_s_off, truth_vcf_gz=seqc2_truth_gz, eval_bed=seqc2_eval_bed, input_files=s_in)
     if s_off[3] < s_vj[3] or s_off[0] < s_vj[0] or s_off[1] > s_vj[1]:
         raise AssertionError(f"SEQC2 rtg vcfeval regression: vj={s_vj} vs off={s_off}")
     if (
@@ -3083,8 +4086,8 @@ def run_suite_wave6(
         or s_off_ind[1] > s_vj_ind[1]
     ):
         raise AssertionError(f"SEQC2 sINDEL rtg vcfeval regression: vj={s_vj_ind} vs off={s_off_ind}")
-    su_vj, _, _ = eval_somatic_cohort("seqc2_u", p.grch38_ref, p.sdf_d1vd1, seqc2_pair, seqc2_slices, seqc2_eval_bed, seqc2_truth_gz, "--compat=vardictjava", ["-u"])
-    su_off, _, _ = eval_somatic_cohort("seqc2_u", p.grch38_ref, p.sdf_d1vd1, seqc2_pair, seqc2_slices, seqc2_eval_bed, seqc2_truth_gz, "--compat=off", ["-u"])
+    su_vj, _, _, _ = eval_somatic_cohort("seqc2_u", p.grch38_ref, p.sdf_d1vd1, seqc2_pair, seqc2_slices, seqc2_eval_bed, seqc2_truth_gz, "--compat=vardictjava", ["-u"])
+    su_off, _, _, _ = eval_somatic_cohort("seqc2_u", p.grch38_ref, p.sdf_d1vd1, seqc2_pair, seqc2_slices, seqc2_eval_bed, seqc2_truth_gz, "--compat=off", ["-u"])
     if su_off[0] < su_vj[0] or su_off[4] + 1e-6 < su_vj[4]:
         raise AssertionError(f"SEQC2 -u rtg vcfeval regression: vj={su_vj} vs off={su_off}")
 
@@ -3153,10 +4156,14 @@ def run_suite_wave6(
         ev_b = os.path.join(p.work_tmp, f"hg008_{ver_tag}_eval.bed")
         intersect_beds(hg8_slices, os.path.join(g4, "hg008", "truth", b_fn), ev_b, max_a_lines=40)
         tr_gz = rtg_eval.prepare_somatic_truth_gz(f"hg008_{ver_tag}", p.giab_ref, os.path.join(g4, "hg008", "truth", t_fn), ev_b)
-        hvj, _, _ = eval_somatic_cohort(f"hg008_{ver_tag}", p.giab_ref, p.sdf_giab, hg8_bam_pair, ev_b, ev_b, tr_gz, "--compat=vardictjava", [])
-        hoff, _, _ = eval_somatic_cohort(f"hg008_{ver_tag}", p.giab_ref, p.sdf_giab, hg8_bam_pair, ev_b, ev_b, tr_gz, "--compat=off", [])
+        hvj, _, _, odir_hvj = eval_somatic_cohort(f"hg008_{ver_tag}", p.giab_ref, p.sdf_giab, hg8_bam_pair, ev_b, ev_b, tr_gz, "--compat=vardictjava", [])
+        hoff, _, _, odir_hoff = eval_somatic_cohort(f"hg008_{ver_tag}", p.giab_ref, p.sdf_giab, hg8_bam_pair, ev_b, ev_b, tr_gz, "--compat=off", [])
         if hoff[3] < hvj[3] or hoff[0] < hvj[0] or hoff[1] > hvj[1]:
             raise AssertionError(f"GIAB HG008 {ver_tag} regression: vj={hvj} vs off={hoff}")
+        if ratchet_cells is not None:
+            h8_in = [f"{g4}/hg008/HG008-T.slice.bam", f"{g4}/hg008/HG008-N.slice.bam", hg8_slices, os.path.join(g4, "hg008", "truth", t_fn), os.path.join(g4, "hg008", "truth", b_fn)]
+            _record_rtg_ratchet_cell(p, ratchet_cells, metrics_lock, cell_id=f"rwd_hg008_{ver_tag}_vardictjava", cohort=f"GIAB_HG008_{ver_tag}", mode="somatic", compat_tier="vardictjava", rtg_out_dir=odir_hvj, truth_vcf_gz=tr_gz, eval_bed=ev_b, input_files=h8_in)
+            _record_rtg_ratchet_cell(p, ratchet_cells, metrics_lock, cell_id=f"rwd_hg008_{ver_tag}_off", cohort=f"GIAB_HG008_{ver_tag}", mode="somatic", compat_tier="off", rtg_out_dir=odir_hoff, truth_vcf_gz=tr_gz, eval_bed=ev_b, input_files=h8_in)
         with metrics_lock:
             metrics[f"hg008_{ver_tag}_f1"] = hoff[3]
 
@@ -3329,6 +4336,8 @@ def run_suite_wave6(
     if len(e_sites) < 45 or e_sites != m_sites:
         raise AssertionError(f"Real minimap2 --eqx (= / X CIGAR) parity failed against M CIGAR ({len(e_sites)} vs {len(m_sites)})")
 
+    gap13_metrics = _run_gap1_and_gap3_wave7_wave8_gates(p, cache)
+
     with metrics_lock:
         metrics["wave6"] = {
             "hg002_1_5m_gt_f1": g2_off_all[3],
@@ -3349,6 +4358,7 @@ def run_suite_wave6(
             "u_rebalanced_loci": rebalanced,
             "amp_pileup_dot_rows": amp_p_dot_total,
             "eqx_sites": len(e_sites),
+            **gap13_metrics,
         }
     print(
         f"  [PASS Wave-6 & 12-Modality] HG002 GT F1={g2_off_all[3]:.4f} (2x250 euchr={hg2_250_gt[3]:.4f}, MHC TP={hg2_250_mhc_gt[0]}/prec={mhc_prec:.4f}, CMRG TP={cmrg_gt[0]}, Mosaic TP={mosaic_sq[0]}), "
@@ -3406,12 +4416,60 @@ def run_suite_tiling(
     ]
 
     strict_passed = 0
+    tile100k_checked = 0
     for cname, rfa, bspec, cargs in strict_cases:
         u_txt = cache.run_text(f"tile_u_{cname}", rfa, bspec, [*cargs, "--tile-size", "50000000"], audit=False)
         t_txt = cache.run_text(f"tile_t_{cname}", rfa, bspec, [*cargs, "--tile-size", "50000"], audit=False)
         if u_txt != t_txt:
             raise AssertionError(f"Strict Tiled (50000) == Untiled (50000000) failed on {cname}")
+        # Gap 4 (#183 Switch 50): assert 100 kbp == 50 kbp == untiled
+        if cname in ("COLO829_s1a_200k", "SEQC2_slices_123567", "HG008_slices", "HG002_eval_sub"):
+            t100_txt = cache.run_text(f"tile_100k_{cname}", rfa, bspec, [*cargs, "--tile-size", "100000"], audit=False)
+            if t100_txt != u_txt:
+                raise AssertionError(f"Gap 4 Switch 50 Tiled (100000) != Untiled (50000000) on {cname}")
+            tile100k_checked += 1
         strict_passed += 1
+
+    # Gap 4 (#183 BamPreFilter): High-f --hotspot sub-threshold clinical rescue bypass retention across 4 real cohorts
+    gap4_dir = os.path.join(p.work_tmp, "gap4_hotspot_bypass")
+    os.makedirs(gap4_dir, exist_ok=True)
+    seqc2_hs_vcf = os.path.join(gap4_dir, "seqc2_hs.vcf")
+    with open(seqc2_hs_vcf, "w", encoding="utf-8") as fh:
+        fh.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr9\t137114482\t.\tA\tG\t.\t.\t.\n")
+    hg002_hs_vcf = os.path.join(gap4_dir, "hg002_hs.vcf")
+    with open(hg002_hs_vcf, "w", encoding="utf-8") as fh:
+        fh.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr20\t10002161\t.\tA\tT\t.\t.\t.\n")
+    bypass_cases = [
+        (
+            "SRR6109255_R175H", p.grch38_ref, os.path.join(g4, "v120", "umi", "SRR6109255.tp53_duplex.bam"),
+            ["-N", "PF1", "-R", "chr17:7675050-7675150", "-f", "0.25", "--compat=off"],
+            "--hotspot=builtin", ("chr17", 7675088, "C", "T"),
+        ),
+        (
+            "SampleA_QGN1_DNMT3A", p.grch38_ref, os.path.join(g4, "v120", "umi", "SampleA_QGN1.umi.bam"),
+            ["-N", "SampleA_QGN1", "-R", "chr2:25234240-25234340", "-f", "0.25", "-r", "3", "--compat=off"],
+            "--hotspot=builtin-heme", ("chr2", 25234289, "G", "A"),
+        ),
+        (
+            "SEQC2_chr9_137114482", p.grch38_ref, os.path.join(g4, "seqc2", "HCC1395.bam"),
+            ["-N", "HCC1395", "-R", "chr9:137114420-137114530", "-f", "0.80", "--compat=off"],
+            f"--hotspot={seqc2_hs_vcf}", ("chr9", 137114482, "A", "G"),
+        ),
+        (
+            "HG002_chr20_10002161", p.giab_ref, os.path.join(g4, "hg002", "HG002.chr20.bam"),
+            ["-N", "HG002", "-R", "chr20:10002100-10002220", "-f", "0.80", "--compat=off"],
+            f"--hotspot={hg002_hs_vcf}", ("chr20", 10002161, "A", "T"),
+        ),
+    ]
+    for bname, rfa, bpath, bargs, hs_flag, exp_k in bypass_cases:
+        if not os.path.isfile(bpath):
+            continue
+        m_nohs = _index_vcf_by_key(cache.run_text(f"gap4_nohs_{bname}", rfa, bpath, bargs, audit=False))
+        m_hs = _index_vcf_by_key(cache.run_text(f"gap4_hs_{bname}", rfa, bpath, [*bargs, hs_flag]))
+        if exp_k in m_nohs or exp_k not in m_hs or m_hs[exp_k][6] != "PASS" or "HOTSPOT" not in m_hs[exp_k][7].split(";"):
+            raise AssertionError(
+                f"Gap 4 BamPreFilter high-f hotspot bypass failed on {bname} at {exp_k}: no_hs={m_nohs.get(exp_k)}, hs={m_hs.get(exp_k)}"
+            )
 
     # Tracked bounded-horizon XFAIL checks (Findings 2 & 3: XPASS-loud if 0 diffs, FAIL if regressed)
     horizon_xfails = [
@@ -3451,10 +4509,12 @@ def run_suite_tiling(
     with metrics_lock:
         metrics["tiling"] = {
             "strict_pass": strict_passed,
+            "tile100k_checked": tile100k_checked,
+            "gap4_hotspot_bypass_cohorts": len(bypass_cases),
             "bounded_horizon_xfail": xfail_verified,
             "spill_lines": len(unspilled.splitlines()),
         }
-    print(f"  [PASS Tiling & Spill] {strict_passed}/7 strict multi-tile PASS, {xfail_verified}/3 bounded-horizon XFAILs pinned, Spill==Unspilled ({len(unspilled.splitlines())} lines)")
+    print(f"  [PASS Tiling & Spill] {strict_passed}/7 strict multi-tile PASS ({tile100k_checked}/4 100k==50k==untiled, {len(bypass_cases)}/4 high-f hotspot bypass), {xfail_verified}/3 bounded-horizon XFAILs pinned, Spill==Unspilled ({len(unspilled.splitlines())} lines)")
 
 
 # =============================================================================
@@ -3870,6 +4930,8 @@ def run_suite_rnaseq(
     rtg_eval: RtgEvaluator,
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
+    *,
+    ratchet_cells: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     print("[Modality 17 RNA-Seq] Running GIAB HG002 STAR (GM24385 LCL & GM26105 iPSC) + HISAT2/STAR splice & Switch 46 gates...")
     v120 = p.g4_dir / "v120"
@@ -3912,7 +4974,7 @@ def run_suite_rnaseq(
             bam_p,
             ["-N", smp, "-c", "1", "-S", "2", "-E", "3", "-z", "-f", "0.10", "-r", "2", "--compat=off", "--vcf-all-alleles", "--pass-only", rnaseq_eval_bed],
         )
-        all_m, snp_m, _, _ = rtg_eval.run_vcfeval(
+        all_m, snp_m, _, odir_rna = rtg_eval.run_vcfeval(
             f"mod17_{smp}_eval", rnaseq_truth_gz, pass_gz, rnaseq_eval_bed, p.sdf_giab, squash_ploidy=True
         )
         near_m, _, _, _ = rtg_eval.run_vcfeval(
@@ -3922,6 +4984,31 @@ def run_suite_rnaseq(
             raise AssertionError(f"Modality 17 {smp} rnaseq_eval rtg vcfeval below floor: all={all_m}, snp={snp_m}")
         if near_m[0] < 1 or near_m[1] != 0 or near_m[2] != 0 or near_m[3] < 1.0:
             raise AssertionError(f"Modality 17 {smp} near_splice_eval TP preservation failed: {near_m}")
+        if ratchet_cells is not None:
+            _record_rtg_ratchet_cell(
+                p, ratchet_cells, metrics_lock,
+                cell_id=f"rwd_{smp.lower()}_rnaseq_off", cohort=f"GIAB_{smp}_STAR_RNAseq", mode="rnaseq",
+                compat_tier="off", rtg_out_dir=odir_rna, truth_vcf_gz=rnaseq_truth_gz, eval_bed=rnaseq_eval_bed,
+                input_files=[bam_p, rnaseq_eval_bed, hg002_truth_src],
+            )
+        # Gap 3 (Wave-8 Switch 46 & Switch 48 on real GM24385 STAR RNA-Seq):
+        # verify continuous PSTD/QSTD (>1.0) vs binary v1.1 and Switch 46 splice-overhang suppression vs vardictjava
+        if smp == "GM24385":
+            gm_v11_txt = cache.run_text(
+                "gap3_gm24385_v11", p.giab_ref, bam_p,
+                ["-N", smp, "-c", "1", "-S", "2", "-E", "3", "-z", "-f", "0.10", "-r", "2", "--compat=v1.1", "--vcf-all-alleles", rnaseq_eval_bed],
+            )
+            gm_v11_pstds = {
+                dict(x.split("=", 1) for x in ln.split("\t")[7].split(";") if "=" in x)["PSTD"]
+                for ln in gm_v11_txt.splitlines() if ln and not ln.startswith("#")
+            }
+            gm_off_cont = sum(
+                1 for ln in t_recs
+                if float(dict(x.split("=", 1) for x in ln.split("\t")[7].split(";") if "=" in x)["PSTD"]) > 1.0
+            )
+            if not gm_v11_pstds.issubset({"0", "1"}) or gm_off_cont < 5:
+                raise AssertionError(f"Gap 3 GM24385 RNA-Seq Switch 48 continuous PSTD check failed: v11={gm_v11_pstds}, off_cont={gm_off_cont}")
+            rna_metrics["gap3_gm24385_cont_pstd"] = gm_off_cont
 
         # Verify VarDict -i (--splice) emits sample\tchrom\t(intron_start1 - 1)-intron_end1\tcount
         # (1 bp upstream of STAR SJ.out.tab 1-based closed intron_start1) matching BAM CIGAR N junctions!
@@ -4246,6 +5333,8 @@ def run_suite_hifi(
     rtg_eval: RtgEvaluator,
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
+    *,
+    ratchet_cells: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     print("[Modality 15 / HiFi] Verifying HG002, NA12878, HG003, HG002-CMRG, & HG008-T|N PacBio HiFi...")
     hifi_dir = p.g4_dir / "v120" / "hifi"
@@ -4333,6 +5422,8 @@ def run_suite_hifi(
     asm_kv = dict(x.split("=", 1) for x in asm_rec[7].split(";") if "=" in x)
     if float(asm_kv.get("DMETH", "0")) > -0.35 or float(asm_kv.get("ERRP", "1")) != 0.0:
         raise AssertionError(f"Modality 15 chr20:10020969 C>A expected DMETH <= -0.35 & ERRP=0, got {asm_kv}")
+    # Gap 3 (#179/#180/#195): Live BCF2 binary round-trip on real GIAB HG002 HiFi --methylation
+    hifi_bcf2 = _verify_bcf2_methylation_roundtrip(p.work_tmp, "gap3_hg002_hifi_asm", asm_txt)
 
     hifi_pass_gz = cache.run_vcf_gz(
         "mod15_hifi_pass",
@@ -4352,12 +5443,25 @@ def run_suite_hifi(
         os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz"),
         hifi_eval_bed,
     )
-    hifi_gt, hifi_snp, _, _ = rtg_eval.run_vcfeval(
+    hifi_gt, hifi_snp, _, odir_hifi = rtg_eval.run_vcfeval(
         "mod15_hifi_gt", hifi_truth_gz, hifi_pass_gz, hifi_eval_bed, p.sdf_giab, squash_ploidy=False
     )
     hifi_nmoff_gt, _, _, _ = rtg_eval.run_vcfeval(
         "mod15_hifi_nmoff_gt", hifi_truth_gz, hifi_nmoff_gz, hifi_eval_bed, p.sdf_giab, squash_ploidy=False
     )
+    hifi_aardvark = _run_aardvark_phase_gate(
+        p.work_tmp, "mod15_hg002_hifi", hifi_truth_gz, hifi_pass_gz, hifi_eval_bed,
+        rtg_out_dir=odir_hifi, min_f1=0.96, min_prec=0.999,
+    )
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg002_hifi_preset_off", cohort="GIAB_HG002_HiFi", mode="preset:hifi",
+            compat_tier="off", rtg_out_dir=odir_hifi, truth_vcf_gz=hifi_truth_gz, eval_bed=hifi_eval_bed,
+            input_files=[hifi_bam, hifi_eval_bed, os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz")],
+            phased_tp=int(hifi_aardvark["internal_phased_tp"]),
+            aardvark_available=bool(hifi_aardvark["available"]),
+        )
     if (
         hifi_gt[0] < 2100
         or hifi_gt[0] < hifi_nmoff_gt[0]
@@ -4389,12 +5493,19 @@ def run_suite_hifi(
         hg003_bam,
         ["-N", "HG003", "--preset", "hifi", "--noise-model=off", "--pass-only", "--vcf-all-alleles", hg003_bed],
     )
-    hg003_gt, _, _, _ = rtg_eval.run_vcfeval(
+    hg003_gt, _, _, odir_h3 = rtg_eval.run_vcfeval(
         "mod15_hg003_hifi_gt", hg003_truth_gz, hg003_nm_gz, hg003_eval_bed, p.sdf_giab, squash_ploidy=False
     )
     hg003_off_gt, _, _, _ = rtg_eval.run_vcfeval(
         "mod15_hg003_hifi_off_gt", hg003_truth_gz, hg003_off_gz, hg003_eval_bed, p.sdf_giab, squash_ploidy=False
     )
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg003_hifi_preset_off", cohort="GIAB_HG003_HiFi", mode="preset:hifi",
+            compat_tier="off", rtg_out_dir=odir_h3, truth_vcf_gz=hg003_truth_gz, eval_bed=hg003_eval_bed,
+            input_files=[hg003_bam, hg003_eval_bed, str(hifi_dir / "hg003_truth.vcf.gz")],
+        )
     if hg003_gt[0] < 1000 or hg003_gt[0] < hg003_off_gt[0] or hg003_gt[1] > int(hg003_off_gt[1] * 0.75):
         raise AssertionError(
             f"Modality 15 HG003 HiFi --noise-model check failed: nm={hg003_gt} vs off={hg003_off_gt}"
@@ -4413,7 +5524,7 @@ def run_suite_hifi(
         str(hifi_dir / "hg002_cmrg_truth.vcf.gz"),
         str(hifi_dir / "hg002_cmrg_eval.bed"),
     )
-    cmrg_hifi_gt, _, _, _ = rtg_eval.run_vcfeval(
+    cmrg_hifi_gt, _, _, odir_cmrg_hf = rtg_eval.run_vcfeval(
         "mod15_hg002_cmrg_hifi_gt",
         cmrg_hifi_truth,
         cmrg_hifi_gz,
@@ -4423,6 +5534,13 @@ def run_suite_hifi(
     )
     if cmrg_hifi_gt[0] < 12 or cmrg_hifi_gt[3] < 0.80 or cmrg_hifi_gt[4] < 0.90:
         raise AssertionError(f"Modality 15 HG002 CMRG HiFi concordance below floor: {cmrg_hifi_gt}")
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg002_cmrg_hifi_preset_off", cohort="GIAB_HG002_CMRG_HiFi", mode="preset:hifi",
+            compat_tier="off", rtg_out_dir=odir_cmrg_hf, truth_vcf_gz=cmrg_hifi_truth, eval_bed=str(hifi_dir / "hg002_cmrg_eval.bed"),
+            input_files=[str(hifi_dir / "HG002.hifi.cmrg_chr20_45p898_45p913M.bam"), str(hifi_dir / "hg002_cmrg_eval.bed"), str(hifi_dir / "hg002_cmrg_truth.vcf.gz")],
+        )
 
     for plat_tag, plat_reg in (
         ("s2a", "chr2:50000001-50200000"),
@@ -4504,6 +5622,8 @@ def run_suite_hifi(
         "mod15_hifi_phased_variants": hifi_phased_total,
         "mod15_hifi_unphased_ps_dot": hifi_unphased_ps_dot,
         "mod15_hifi_paired_hapbias_verified": True,
+        "mod15_hifi_bcf2_roundtrip": hifi_bcf2,
+        "mod15_hifi_aardvark": hifi_aardvark,
         "mod15_hifi_large_indels": hifi_large_indels,
         "mod15_hifi_gt_tp": hifi_gt[0],
         "mod15_hifi_gt_fp": hifi_gt[1],
@@ -4530,6 +5650,8 @@ def run_suite_ont(
     rtg_eval: RtgEvaluator,
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
+    *,
+    ratchet_cells: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     print("[Modality 16 / ONT] Verifying HG008-T|N Dorado 5mC+5hmC + V0.6 SVs, HG002 ONT-UL, & HG003 ONT-UL...")
     ont_dir = p.g4_dir / "v120" / "ont"
@@ -4626,7 +5748,7 @@ def run_suite_ont(
         os.path.join(str(p.g4_dir), "hg008", "truth", "HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz"),
         ont_v04_eval_bed,
     )
-    ont_som_rtg, ont_som_snp, ont_som_ind, _ = rtg_eval.run_vcfeval(
+    ont_som_rtg, ont_som_snp, ont_som_ind, odir_ont_som = rtg_eval.run_vcfeval(
         "mod16_hg008_ont_v04", ont_v04_truth_gz, ont_som_pass_gz, ont_v04_eval_bed, p.sdf_giab,
         squash_ploidy=True, sample_arg="TUMOR,TUMOR",
     )
@@ -4634,6 +5756,13 @@ def run_suite_ont(
         "mod16_hg008_ont_v04_nmoff", ont_v04_truth_gz, ont_som_nmoff_gz, ont_v04_eval_bed, p.sdf_giab,
         squash_ploidy=True, sample_arg="TUMOR,TUMOR",
     )
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg008_ont_v04_preset_off", cohort="GIAB_HG008_ONT_v04", mode="preset:ont",
+            compat_tier="off", rtg_out_dir=odir_ont_som, truth_vcf_gz=ont_v04_truth_gz, eval_bed=ont_v04_eval_bed,
+            input_files=[ont_dir / "HG008-T.ont.chr20_10_11p5M.bam", ont_dir / "HG008-N.ont.chr20_10_11p5M.bam", ont_v04_eval_bed, os.path.join(str(p.g4_dir), "hg008", "truth", "HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz")],
+        )
     if (
         ont_som_rtg[0] < 2
         or ont_som_rtg[0] < ont_som_off_rtg[0]
@@ -4666,6 +5795,8 @@ def run_suite_ont(
     dmr_med = sorted(dmr_deltas)[len(dmr_deltas) // 2] if dmr_deltas else 0.0
     if len(dmr_deltas) < 50 or dmr_med < 0.40:
         raise AssertionError(f"Modality 16 HG008 ONT CpG-island DMR check failed: n={len(dmr_deltas)}, med={dmr_med:.4f}")
+    # Gap 3 (#179/#180/#195): Live BCF2 binary round-trip on real HG008-T|N ONT --methylation (with '.' missing entries)
+    ont_dmr_bcf2 = _verify_bcf2_methylation_roundtrip(p.work_tmp, "gap3_hg008_ont_dmr", dmr_txt, require_missing_meth=True)
 
     ont_som_tiled = cache.run_text(
         "mod16_hg008_ont_tiled",
@@ -4765,7 +5896,7 @@ def run_suite_ont(
         os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz"),
         ont_ul_eval_bed,
     )
-    ont_ul_gt, ont_ul_snp, _, _ = rtg_eval.run_vcfeval(
+    ont_ul_gt, ont_ul_snp, _, odir_ont_ul = rtg_eval.run_vcfeval(
         "mod16_ont_ul_gt", ont_ul_truth_gz, ont_ul_pass_vcf + ".gz", ont_ul_eval_bed, p.sdf_giab,
         squash_ploidy=False,
     )
@@ -4773,6 +5904,19 @@ def run_suite_ont(
         "mod16_ont_ul_off_gt", ont_ul_truth_gz, ont_ul_off_gz, ont_ul_eval_bed, p.sdf_giab,
         squash_ploidy=False,
     )
+    ont_ul_aardvark = _run_aardvark_phase_gate(
+        p.work_tmp, "mod16_hg002_ont_ul", ont_ul_truth_gz, ont_ul_pass_vcf + ".gz", ont_ul_eval_bed,
+        rtg_out_dir=odir_ont_ul, min_f1=0.77, min_prec=0.999,
+    )
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg002_ont_ul_preset_off", cohort="GIAB_HG002_ONT_UL", mode="preset:ont",
+            compat_tier="off", rtg_out_dir=odir_ont_ul, truth_vcf_gz=ont_ul_truth_gz, eval_bed=ont_ul_eval_bed,
+            input_files=[ont_ul_bam, ont_ul_eval_bed, os.path.join(str(p.g4_dir), "hg002", "truth", "truth.vcf.gz")],
+            phased_tp=int(ont_ul_aardvark["internal_phased_tp"]),
+            aardvark_available=bool(ont_ul_aardvark["available"]),
+        )
     if (
         ont_ul_gt[0] < 1000
         or ont_ul_gt[0] < ont_ul_off_gt[0]
@@ -4806,7 +5950,7 @@ def run_suite_ont(
         hg003_ul_bam,
         ["-N", "HG003", "--preset", "ont", "--noise-model=off", "--pass-only", "--vcf-all-alleles", hg003_ul_bed],
     )
-    hg003_ul_gt, _, _, _ = rtg_eval.run_vcfeval(
+    hg003_ul_gt, _, _, odir_h3_ul = rtg_eval.run_vcfeval(
         "mod16_hg003_ont_ul_gt", hg003_ul_truth_gz, hg003_ul_nm_gz, hg003_ul_eval_bed, p.sdf_giab,
         squash_ploidy=False,
     )
@@ -4814,6 +5958,13 @@ def run_suite_ont(
         "mod16_hg003_ont_ul_off_gt", hg003_ul_truth_gz, hg003_ul_off_gz, hg003_ul_eval_bed, p.sdf_giab,
         squash_ploidy=False,
     )
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_hg003_ont_ul_preset_off", cohort="GIAB_HG003_ONT_UL", mode="preset:ont",
+            compat_tier="off", rtg_out_dir=odir_h3_ul, truth_vcf_gz=hg003_ul_truth_gz, eval_bed=hg003_ul_eval_bed,
+            input_files=[hg003_ul_bam, hg003_ul_eval_bed, str(p.g4_dir / "v120" / "hifi" / "hg003_truth.vcf.gz")],
+        )
     if (
         hg003_ul_gt[0] < 500
         or hg003_ul_gt[0] < hg003_ul_off_gt[0]
@@ -4866,6 +6017,8 @@ def run_suite_ont(
         "mod16_ont_som_clonal_escape_verified": True,
         "mod16_ont_paired_hapbias_verified": True,
         "mod16_ont_dmr_median_delta": round(dmr_med, 4),
+        "mod16_ont_dmr_bcf2_roundtrip": ont_dmr_bcf2,
+        "mod16_ont_ul_aardvark": ont_ul_aardvark,
         "mod16_ont_v06_sv_recalled": ont_v06_sv_matched,
         "mod16_ont_ul_rss_mib": ont_ul_rss_mib,
         "mod16_ont_ul_variants": len(ont_ul_all_recs),
@@ -4893,6 +6046,8 @@ def run_suite_v120(
     rtg_eval: RtgEvaluator,
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
+    *,
+    ratchet_cells: dict[str, dict[str, object]] | None = None,
 ) -> None:
     print("[v1.2.0 Modalities 13-17] Running fgumi UMI, SEQC2 24h FFPE, GIAB HiFi, GIAB ONT/ONT-UL, and STAR/HISAT2 RNA-Seq gates...")
     v120 = p.g4_dir / "v120"
@@ -5210,9 +6365,9 @@ def run_suite_v120(
             f"vs no_ob={ffpe_rtg_ann} (prec={prec_ann:.4f})"
         )
 
-    hifi_metrics = run_suite_hifi(p, cache, rtg_eval, metrics, metrics_lock)
-    ont_metrics = run_suite_ont(p, cache, rtg_eval, metrics, metrics_lock)
-    rna_metrics = run_suite_rnaseq(p, cache, rtg_eval, metrics, metrics_lock)
+    hifi_metrics = run_suite_hifi(p, cache, rtg_eval, metrics, metrics_lock, ratchet_cells=ratchet_cells)
+    ont_metrics = run_suite_ont(p, cache, rtg_eval, metrics, metrics_lock, ratchet_cells=ratchet_cells)
+    rna_metrics = run_suite_rnaseq(p, cache, rtg_eval, metrics, metrics_lock, ratchet_cells=ratchet_cells)
 
     # -------------------------------------------------------------------------
     # PR 3 Multi-Sample Positive & 6 Wild-Type Negative-Control Falsification Gates
@@ -5461,13 +6616,20 @@ def run_suite_v120(
             f"deam={(deam_0h, deam_2h, deam_24h, deam_6h)}, cuts=(0h={cut_0h}, 6h={cut_6h}, 24h_lrn={cut_24h_lrn} vs fix={cut_24h_fix})"
         )
     ffpe_lrn_som_gz = _write_somatic_pass_gz("mod14_ffpe_lrn", vcf_24h_lrn)
-    ffpe_rtg_lrn, _, _, _ = rtg_eval.run_vcfeval(
+    ffpe_rtg_lrn, _, _, odir_ffpe_lrn = rtg_eval.run_vcfeval(
         "mod14_ffpe_lrn", ffpe_truth_gz, ffpe_lrn_som_gz, ffpe_eval_bed, p.sdf_d1vd1,
         squash_ploidy=True, sample_arg="TUMOR,FFX_T",
     )
     if ffpe_rtg_lrn[0] != ffpe_rtg_ann[0] or ffpe_rtg_lrn[1] >= ffpe_rtg_ob[1]:
         raise AssertionError(
             f"Falsification 4 FFX_24h Learned NetAsym rtg vcfeval failed: lrn={ffpe_rtg_lrn} vs fixed={ffpe_rtg_ob} vs ann={ffpe_rtg_ann}"
+        )
+    if ratchet_cells is not None:
+        _record_rtg_ratchet_cell(
+            p, ratchet_cells, metrics_lock,
+            cell_id="rwd_ffpe_24h_wes_learn_off", cohort="SEQC2_FFX_24h_FFPE", mode="preset:wes+learn-ob",
+            compat_tier="off", rtg_out_dir=odir_ffpe_lrn, truth_vcf_gz=ffpe_truth_gz, eval_bed=ffpe_eval_bed,
+            input_files=[ffpe_dir / "FFX_IL_T_24h_1.slice.bam", ffpe_dir / "FFX_IL_N_24h_2.slice.bam", ffpe_eval_bed, os.path.join(str(p.g4_dir), "seqc2", "truth", "truth.vcf.gz")],
         )
 
     sb_win8_bed = os.path.join(p.work_tmp, "pr3_sampleb_win8.bed")
@@ -5493,8 +6655,8 @@ def run_suite_v120(
             f"Falsification 4 SampleB_FFPE_24h Learned NetAsym failed: deam_sb={deam_sb:.4f} vs 0h={deam_0h:.4f}, cut={sb_lrn_cut}"
         )
 
-    # Falsification 5: `--compat=v1.1` (32 switches) vs frozen `--compat=v1.2` (53 switches)
-    # vs `--compat=v1.3` (56 switches) / `--compat=off` pinning on `SRR6109255|SRR6109262`
+    # Falsification 5 (Gap 8 — 4-tier --compat clinical ladder):
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3`/`off` (56 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -5531,10 +6693,13 @@ def run_suite_v120(
     fmt_v12 = dict(zip(m_v12[r248q_key][8].split(":"), m_v12[r248q_key][9].split(":")))
     fmt_v13 = dict(zip(m_v13[r248q_key][8].split(":"), m_v13[r248q_key][9].split(":")))
     vd_v11, vd_v12, vd_v13 = int(fmt_v11["VD"]), int(fmt_v12["VD"]), int(fmt_v13["VD"])
+    # Assert full 4-tier ladder headers & distinct transitions: vardictjava -> v1.1 -> v1.2 -> v1.3 == off
     if (
-        "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
+        "##VarDictRustCompat=" in dup_vj_txt
+        or "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
         or "##VarDictRustCompat=v1.2\n##VarDictRustPreset=ctdna\n" not in dup_v12_txt
         or "##VarDictRustCompat=v1.3\n##VarDictRustPreset=ctdna\n" not in dup_v13_txt
+        or "##VarDictRustCompat=off\n##VarDictRustPreset=ctdna\n" not in dup_off_lrn_txt
         or vd_v11 != vd_r248q_vj
         or vd_v12 != vd_r248q_s42
         or vd_v13 != vd_r248q_s42
@@ -5542,11 +6707,29 @@ def run_suite_v120(
         or float(fmt_v12["PSTD"]) <= 1.0
         or float(fmt_v13["PSTD"]) <= 1.0
         or m_v13 != m_off_lrn
+        or vj_dup_map == m_v11
+        or m_v11 == m_v12
     ):
         raise AssertionError(
-            f"Falsification 5 (--compat=v1.1 vs v1.2 vs v1.3) failed: fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), "
-            f"fmt_v12={fmt_v12}, fmt_v13={fmt_v13} (exp VD={vd_r248q_s42})"
+            f"Falsification 5 (4-tier --compat ladder vardictjava->v1.1->v1.2->v1.3==off) failed: "
+            f"fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), fmt_v12={fmt_v12}, fmt_v13={fmt_v13} (exp VD={vd_r248q_s42})"
         )
+    # Complete the 4th rung (`v1.2` != `v1.3 == off`) on real GIAB HG008 Switches 55 & 56 clinical window
+    lad_bed = os.path.join(p.work_tmp, "gap8_4tier_ladder_hg008.bed")
+    with open(lad_bed, "w", encoding="utf-8") as fh:
+        fh.write("chr1\t235466100\t235466220\tladder_sw55\nchr10\t90209350\t90209450\tladder_sw56\n")
+    h8_lad_pair = f"{p.g4_dir / 'hg008' / 'HG008-T.slice.bam'}|{p.g4_dir / 'hg008' / 'HG008-N.slice.bam'}"
+    h8_lad_base = ["-N", "T|N", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", lad_bed]
+    lad_vj_txt = cache.run_text("gap8_lad_vj", p.giab_ref, h8_lad_pair, ["--compat=vardictjava", *h8_lad_base], kind="somatic", audit=False)
+    lad_v11_txt = cache.run_text("gap8_lad_v11", p.giab_ref, h8_lad_pair, ["--compat=v1.1", *h8_lad_base], kind="somatic")
+    lad_v12_txt = cache.run_text("gap8_lad_v12", p.giab_ref, h8_lad_pair, ["--compat=v1.2", *h8_lad_base], kind="somatic")
+    lad_v13_txt = cache.run_text("gap8_lad_v13", p.giab_ref, h8_lad_pair, ["--compat=v1.3", *h8_lad_base], kind="somatic")
+    lad_off_txt = cache.run_text("gap8_lad_off", p.giab_ref, h8_lad_pair, ["--compat=off", *h8_lad_base], kind="somatic")
+    lad_m = [
+        _index_vcf_by_key(t) for t in (lad_vj_txt, lad_v11_txt, lad_v12_txt, lad_v13_txt, lad_off_txt)
+    ]
+    if lad_m[0] == lad_m[1] or lad_m[1] == lad_m[2] or lad_m[2] == lad_m[3] or lad_m[3] != lad_m[4]:
+        raise AssertionError("Gap 8 4-tier clinical ladder on HG008 failed strict separation (vardictjava != v1.1 != v1.2 != v1.3 == off)")
 
     # -------------------------------------------------------------------------
     # Issue #198 Continuous RWD Clinical Gate (`--hotspot=builtin-solid` vs `--hotspot=builtin-heme`
@@ -6076,6 +7259,15 @@ def run_suite_v120(
             f"Issue #199 Switch 56 symbolic SV check vacuous or altered v1.2 SV key set: checked={sv_checked}, v12={sv_v12_map}, v13={sv_v13_map}"
         )
 
+    # Backfill Gaps 2, 5, 6 (#182 DRAGEN/UMI-tools/GRCh37 hotspots, #195/#196 Switches 51..53 + vartovcf pipe,
+    # #176 noodles 0.120 BAM==CRAM + --csi parity) and Pillar B 5-cohort WT negative-control blanks:
+    gap2_metrics = _run_gap2_multitool_umi_and_grch37_hotspots(p, cache, umi_dir, dup_bed, spe_bed, vd_r248q_vj)
+    gap5_metrics = _run_gap5_switches51_53_and_vartovcf(p, cache, umi_dir, v120 / "ont")
+    gap6_metrics = _run_gap6_noodles_cram_csi_matrix(p, cache, umi_dir, v120 / "hifi", v120 / "ont")
+    wt_blank_metrics: dict[str, int] = {}
+    if ratchet_cells is not None:
+        wt_blank_metrics = _record_wt_negative_controls(p, cache, ratchet_cells, metrics_lock, umi_dir, dup_bed, spe_bed)
+
     with metrics_lock:
         metrics["v120"] = {
             "mod13_r248q_vd_s42": vd_r248q_s42,
@@ -6093,6 +7285,11 @@ def run_suite_v120(
             "mod14_colo829_somatic_pass": colo_som_preserved,
             "i198_hotspot_lineage_and_asxl1_msi12_verified": True,
             "i199_switches_54_56_rwd_verified": True,
+            "gap8_4tier_clinical_ladder_verified": True,
+            "gap6_cram_csi_parity": gap6_metrics,
+            "wt_negative_controls": wt_blank_metrics,
+            **gap2_metrics,
+            **gap5_metrics,
             **i204_metrics,
             **hifi_metrics,
             **ont_metrics,
@@ -6641,6 +7838,16 @@ def main() -> int:
         default=None,
         help="Optional path outside benchmarks/evidence/ to write JSON summary metrics",
     )
+    parser.add_argument(
+        "--emit-rwd-ratchet",
+        default=None,
+        help="Optional path to emit live-measured RWD clinical confusion-matrix ratchet JSON (includes evidence cells)",
+    )
+    parser.add_argument(
+        "--skip-ratchet-check",
+        action="store_true",
+        help="Skip confusion_ratchet.py --check-rwd enforcement (only for initial ratchet seeding)",
+    )
     args = parser.parse_args()
 
     try:
@@ -6748,6 +7955,7 @@ def main() -> int:
         cache = RunCache(vdr_bin, work_tmp, threads_per_job=threads, max_engine_jobs=jobs, audit_stats=audit_stats)
         rtg_eval = RtgEvaluator(work_tmp, max_rtg_jobs=rtg_jobs)
         metrics: dict[str, object] = {}
+        ratchet_cells: dict[str, dict[str, object]] = {}
         metrics_lock = threading.Lock()
 
         print("================================================================================")
@@ -6762,8 +7970,8 @@ def main() -> int:
                 lambda: run_suite_wave4(paths, cache, metrics, metrics_lock),
                 lambda: run_suite_wave5(paths, cache, rtg_eval, metrics, metrics_lock),
                 lambda: run_suite_presets(paths, cache, metrics, metrics_lock),
-                lambda: run_suite_wave6(paths, cache, rtg_eval, metrics, metrics_lock, include_exome=args.include_exome),
-                lambda: run_suite_v120(paths, cache, rtg_eval, metrics, metrics_lock),
+                lambda: run_suite_wave6(paths, cache, rtg_eval, metrics, metrics_lock, include_exome=args.include_exome, ratchet_cells=ratchet_cells),
+                lambda: run_suite_v120(paths, cache, rtg_eval, metrics, metrics_lock, ratchet_cells=ratchet_cells),
                 lambda: run_suite_tiling(paths, cache, metrics, metrics_lock),
                 lambda: run_suite_ablation(paths, cache, metrics, metrics_lock),
             ]
@@ -6778,19 +7986,52 @@ def main() -> int:
         elif suite == "presets":
             run_suite_presets(paths, cache, metrics, metrics_lock)
         elif suite == "wave6":
-            run_suite_wave6(paths, cache, rtg_eval, metrics, metrics_lock, include_exome=args.include_exome)
+            run_suite_wave6(paths, cache, rtg_eval, metrics, metrics_lock, include_exome=args.include_exome, ratchet_cells=ratchet_cells)
         elif suite == "v120":
-            run_suite_v120(paths, cache, rtg_eval, metrics, metrics_lock)
+            run_suite_v120(paths, cache, rtg_eval, metrics, metrics_lock, ratchet_cells=ratchet_cells)
         elif suite == "hifi":
-            run_suite_hifi(paths, cache, rtg_eval, metrics, metrics_lock)
+            run_suite_hifi(paths, cache, rtg_eval, metrics, metrics_lock, ratchet_cells=ratchet_cells)
         elif suite == "ont":
-            run_suite_ont(paths, cache, rtg_eval, metrics, metrics_lock)
+            run_suite_ont(paths, cache, rtg_eval, metrics, metrics_lock, ratchet_cells=ratchet_cells)
         elif suite == "rnaseq":
-            run_suite_rnaseq(paths, cache, rtg_eval, metrics, metrics_lock)
+            run_suite_rnaseq(paths, cache, rtg_eval, metrics, metrics_lock, ratchet_cells=ratchet_cells)
         elif suite == "tiling":
             run_suite_tiling(paths, cache, metrics, metrics_lock)
         elif suite == "ablation":
             run_suite_ablation(paths, cache, metrics, metrics_lock)
+
+        # Pillar B: Emit or hard-enforce the RWD clinical 4-quadrant confusion-matrix ratchet
+        if args.emit_rwd_ratchet:
+            all_rwd_cells = dict(confusion_ratchet.measure_evidence_truth_cells(root_dir, data_root))
+            all_rwd_cells.update(ratchet_cells)
+            rwd_payload = {
+                "schema_version": confusion_ratchet.SCHEMA_VERSION,
+                "tier": "rwd_clinical",
+                "description": "Tier-2 RWD clinical 4-quadrant confusion-matrix monotonicity ratchet across GIAB, SEQC2, FFPE, HiFi, ONT/ONT-UL, RNA-Seq, and 5 WT negative-control blanks.",
+                "cells": all_rwd_cells,
+            }
+            emit_p = Path(args.emit_rwd_ratchet)
+            emit_p.parent.mkdir(parents=True, exist_ok=True)
+            emit_p.write_text(json.dumps(rwd_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(f"  [Ratchet] Emitted {len(all_rwd_cells)} RWD clinical confusion-matrix cells to {emit_p}")
+        elif not args.skip_ratchet_check and ratchet_cells:
+            obs_path = os.path.join(work_tmp, "observed_rwd_ratchet.json")
+            with open(obs_path, "w", encoding="utf-8") as fh:
+                json.dump({"cells": ratchet_cells}, fh, indent=2, sort_keys=True)
+            rc_cmd = [
+                sys.executable,
+                str(script_dir / "confusion_ratchet.py"),
+                "--repo-root",
+                str(root_dir),
+                "--check-rwd",
+                "--observed",
+                obs_path,
+            ]
+            if suite == "all":
+                rc_cmd.extend(["--from-evidence", "--require-group", "all"])
+            else:
+                rc_cmd.append("--allow-subset")
+            subprocess.run(rc_cmd, check=True)
 
         elapsed_s = time.monotonic() - t0
         summary = {

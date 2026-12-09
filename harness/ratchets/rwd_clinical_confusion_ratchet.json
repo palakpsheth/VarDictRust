@@ -1,0 +1,794 @@
+{
+  "cells": {
+    "rwd_evidence_hg002_truth_none_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "hg002",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 15746165,
+      "fp_ref_span": 22458,
+      "input_sha256": {
+        "scratch/g4/hg002/eval.bed": "df8cc38f4a269c0923120abf1d4f4429fc2fc92e55e6a5eda23468b5ec6e1bb1",
+        "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f"
+      },
+      "lock_policy": "exact",
+      "mode": "evidence:none",
+      "quadrants": {
+        "fn": 813,
+        "fp": 22458,
+        "tn_bases": 15694335,
+        "tn_sites": 15694335,
+        "tp_baseline": 23062,
+        "tp_call": 22803
+      },
+      "truth_ref_bases": 29372
+    },
+    "rwd_evidence_hg002_truth_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "hg002",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 15746165,
+      "fp_ref_span": 553,
+      "input_sha256": {
+        "scratch/g4/hg002/eval.bed": "df8cc38f4a269c0923120abf1d4f4429fc2fc92e55e6a5eda23468b5ec6e1bb1",
+        "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f"
+      },
+      "lock_policy": "exact",
+      "mode": "evidence:optimal",
+      "quadrants": {
+        "fn": 871,
+        "fp": 553,
+        "tn_bases": 15716240,
+        "tn_sites": 15716240,
+        "tp_baseline": 23004,
+        "tp_call": 22748
+      },
+      "truth_ref_bases": 29372
+    },
+    "rwd_evidence_hg005_truth_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "hg005",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 10000,
+      "fp_ref_span": 1,
+      "input_sha256": {
+        "scratch/g4/multimodal/hg005_s4a.bam": "5da7a01fbcf894b4b0141bc32d719e68c8e03962bfdc79bd07bf34d283eddf31",
+        "scratch/g4/multimodal/hg005_s4a.bam.bai": "519b62256726d492dca457573c28f093a47264e75a09c1fc08488cb62eb13235",
+        "scratch/g4/ref/giabv3/GRCh38_GIABv3.fasta": "0713026dfdd61fb1cd68be4b9689a9e5c55c8708a3843248b0b574506fd0f0e9",
+        "scratch/g4/ref/giabv3/GRCh38_GIABv3.fasta.fai": "41a18c49dd97005d216e9313ba4bd3c646e1110f728e7988183aa44e3f000ad9",
+        "scratch/g4/truth_cache/hg005_eval.bed": "1ba32e07a481da493ecbc817e64696d74fa1e8438e4d1b645b7005bb0e3f529c",
+        "scratch/g4/truth_cache/hg005_truth.vcf.gz": "b3919a273a6e5c499713302a6dc694fb00a83dfd81a7de83301b93449ee26953"
+      },
+      "lock_policy": "exact",
+      "mode": "evidence:optimal",
+      "quadrants": {
+        "fn": 1,
+        "fp": 1,
+        "tn_bases": 9968,
+        "tn_sites": 9968,
+        "tp_baseline": 29,
+        "tp_call": 29
+      },
+      "truth_ref_bases": 31
+    },
+    "rwd_evidence_hg008_truth_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "hg008",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 4019577,
+      "fp_ref_span": 1565,
+      "input_sha256": {
+        "scratch/g4/hg008/eval.bed": "19e254a3fd5ff195d12d22539affbf6183457caaabcffa63b7938018922f50ca",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_tumorvariants.vcf.gz": "6ff5b215e0dc634c85da6164cffbd5790233258fcc48c88a598331430b061cad"
+      },
+      "lock_policy": "exact",
+      "mode": "evidence:top",
+      "quadrants": {
+        "fn": 288,
+        "fp": 1565,
+        "tn_bases": 4016389,
+        "tn_sites": 4016389,
+        "tp_baseline": 619,
+        "tp_call": 575
+      },
+      "truth_ref_bases": 1623
+    },
+    "rwd_evidence_na24385_b37_truth_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "na24385-b37",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 20690,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_20_36018823_36039513.bam": "292375564f58fb504db1f75de4b99fda050501023200beb11349af830019ceae",
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_20_36018823_36039513.bam.bai": "bfe281124b0fd0fe4d6597ae8df27b5671ac368f517242350babd6f7d8fb27d5",
+        "VarDictJava/testdata/fastas/GRCh37.fa": "085ec9c8941d68ccdf69378b83b7209abf88dd248c83da028776c6a221ae3e6f",
+        "VarDictJava/testdata/fastas/GRCh37.fa.fai": "72aba5e4bc986caae6b6ce61055428a49a489a1a42084ca117c7d75bbc00fbc1",
+        "scratch/g4/truth_cache/na24385_b37_truth.vcf.gz": "704927d29fb57338a7d327dc3b8097ebe84ed7de3fc39593f58945a3ed2be46b",
+        "scratch/g4/truth_cache/na24385_eval.bed": "e5a04bcdebee3dd2d1d1700d2ff2b25a32d683726c64a2aef2a6a8249419e404"
+      },
+      "lock_policy": "exact",
+      "mode": "evidence:optimal",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "tn_bases": 20685,
+        "tn_sites": 20685,
+        "tp_baseline": 5,
+        "tp_call": 5
+      },
+      "truth_ref_bases": 5
+    },
+    "rwd_evidence_seqc2_truth_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "seqc2",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 80711709,
+      "fp_ref_span": 11334,
+      "input_sha256": {
+        "scratch/g4/seqc2/eval.bed": "831e272012bfb3f2a9fe6d4022e3d622e7d46162c1cfddf1dd9ae382712b3180",
+        "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b"
+      },
+      "lock_policy": "exact",
+      "mode": "evidence:top",
+      "quadrants": {
+        "fn": 140,
+        "fp": 11334,
+        "tn_bases": 80698359,
+        "tn_sites": 80698359,
+        "tp_baseline": 1069,
+        "tp_call": 1056
+      },
+      "truth_ref_bases": 2016
+    },
+    "rwd_ffpe_24h_wes_learn_off": {
+      "cell_kind": "truth",
+      "cohort": "SEQC2_FFX_24h_FFPE",
+      "compat_tier": "off",
+      "eval_bed_bases": 2446100,
+      "fp_ref_span": 3389,
+      "input_sha256": {
+        "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b",
+        "scratch/g4/v120/ffpe/FFX_IL_N_24h_2.slice.bam.bai": "92a19f477abe8bd5b548726bec7567639a2ebaf3ba55d5b3a1e32bbc48e80bf8",
+        "scratch/g4/v120/ffpe/FFX_IL_T_24h_1.slice.bam.bai": "f7d8e257be950d4fa5c3a7954f62a4ef3229736c95bca3a29b6a541892f89711",
+        "scratch/g4/v120/ffpe/eval.bed": "645ef1f87e304392d2f99c5910bba73ac92903150e76a52a36ad2f09e029fdd8"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:wes+learn-ob",
+      "quadrants": {
+        "fn": 49,
+        "fp": 146,
+        "tn_bases": 2442620,
+        "tn_sites": 2445863,
+        "tp_baseline": 42,
+        "tp_call": 42
+      },
+      "truth_ref_bases": 91
+    },
+    "rwd_gm24385_rnaseq_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_GM24385_STAR_RNAseq",
+      "compat_tier": "off",
+      "eval_bed_bases": 15519,
+      "fp_ref_span": 4,
+      "input_sha256": {
+        "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f",
+        "scratch/g4/v120/rnaseq/GM24385.star.chr20_slice.bam": "4e4314529f436eccd3ed19e6ff9cc5f532365924740b77745356505b13480eda",
+        "scratch/g4/v120/rnaseq/rnaseq_eval.bed": "f39a8d567f67ed0725911376e2b459813699eb153469169b4fb176b4a440f506"
+      },
+      "lock_policy": "monotonic",
+      "mode": "rnaseq",
+      "quadrants": {
+        "fn": 0,
+        "fp": 4,
+        "tn_bases": 15499,
+        "tn_sites": 15499,
+        "tp_baseline": 13,
+        "tp_call": 13
+      },
+      "truth_ref_bases": 16
+    },
+    "rwd_gm26105_rnaseq_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_GM26105_STAR_RNAseq",
+      "compat_tier": "off",
+      "eval_bed_bases": 15519,
+      "fp_ref_span": 4,
+      "input_sha256": {
+        "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f",
+        "scratch/g4/v120/rnaseq/GM26105.star.chr20_slice.bam": "dadfe1525f1ed0f3b5b36d7eeec73d1c6ca6ae13f8f01fa55e1fe58e6646ec4b",
+        "scratch/g4/v120/rnaseq/rnaseq_eval.bed": "f39a8d567f67ed0725911376e2b459813699eb153469169b4fb176b4a440f506"
+      },
+      "lock_policy": "monotonic",
+      "mode": "rnaseq",
+      "quadrants": {
+        "fn": 0,
+        "fp": 3,
+        "tn_bases": 15499,
+        "tn_sites": 15500,
+        "tp_baseline": 13,
+        "tp_call": 13
+      },
+      "truth_ref_bases": 16
+    },
+    "rwd_hg002_1_5m_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG002_chr20_1_5M",
+      "compat_tier": "off",
+      "eval_bed_bases": 1473704,
+      "fp_ref_span": 204,
+      "input_sha256": {
+        "scratch/g4/hg002/HG002.chr20.bam.bai": "322e2c3f7dca178c59133b0c6b55fc3fa6b9039888b6c672e9f9abd903248449",
+        "scratch/g4/hg002/eval.bed": "df8cc38f4a269c0923120abf1d4f4429fc2fc92e55e6a5eda23468b5ec6e1bb1",
+        "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f"
+      },
+      "lock_policy": "monotonic",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 66,
+        "fp": 105,
+        "tn_bases": 1470673,
+        "tn_sites": 1470772,
+        "tp_baseline": 2191,
+        "tp_call": 2179
+      },
+      "truth_ref_bases": 2827
+    },
+    "rwd_hg002_2x250_euchr_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG002_2x250_euchr",
+      "compat_tier": "off",
+      "eval_bed_bases": 1735037,
+      "fp_ref_span": 673,
+      "input_sha256": {
+        "scratch/g4/hg002/HG002.GRCh38.2x250.bam.bai": "723f69de14b8adbbf1a60f23f9af007310011b51b13ee01d18a2a8daf7282f36",
+        "scratch/g4/hg002/truth/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed": "fba9a57c36ec88e5d14ea3e259c8866c7935f4998d3ec0fa2d6c3962da5b5575"
+      },
+      "lock_policy": "monotonic",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 228,
+        "fp": 163,
+        "tn_bases": 1730669,
+        "tn_sites": 1731179,
+        "tp_baseline": 2825,
+        "tp_call": 2766
+      },
+      "truth_ref_bases": 3695
+    },
+    "rwd_hg002_cmrg_hifi_preset_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG002_CMRG_HiFi",
+      "compat_tier": "off",
+      "eval_bed_bases": 12927,
+      "fp_ref_span": 7,
+      "input_sha256": {
+        "scratch/g4/v120/hifi/HG002.hifi.cmrg_chr20_45p898_45p913M.bam": "59dd42892ded69b59d53ab0b05466cd06469fe3f0bc2ef468b3830cf620a6016",
+        "scratch/g4/v120/hifi/hg002_cmrg_eval.bed": "f7dcd32238254dd928ed4c787b7a459bd05c33f4a6575bacccda6203945e89b3",
+        "scratch/g4/v120/hifi/hg002_cmrg_truth.vcf.gz": "925aaabdb73745157833f93ab136e1354443ce1f421e348d7d79326bfcc3b194"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:hifi",
+      "quadrants": {
+        "fn": 1,
+        "fp": 4,
+        "tn_bases": 12905,
+        "tn_sites": 12908,
+        "tp_baseline": 13,
+        "tp_call": 13
+      },
+      "truth_ref_bases": 15
+    },
+    "rwd_hg002_cmrg_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG002_CMRG",
+      "compat_tier": "off",
+      "eval_bed_bases": 16133,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "scratch/g4/wave4/hg002_cmrg_mosaic/HG002.cmrg_mosaic.slice.bam": "32515cd97e847f602ae38b37c0e22c345c4772f259eaa0b76c0a3a560ff8cdaa",
+        "scratch/g4/wave4/hg002_cmrg_mosaic/HG002_GRCh38_CMRG_smallvar_v1.00.bed": "dc77803bb474802fd3213d2f3649076dc14675d3b3c0ae3284036be09d2813f7",
+        "scratch/g4/wave4/hg002_cmrg_mosaic/HG002_GRCh38_CMRG_smallvar_v1.00.vcf.gz": "80f18efa283d953cfc615d30dd01b1ff80debcc46f52042b942da783acd48da2"
+      },
+      "lock_policy": "monotonic",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 4,
+        "fp": 0,
+        "tn_bases": 16127,
+        "tn_sites": 16127,
+        "tp_baseline": 2,
+        "tp_call": 2
+      },
+      "truth_ref_bases": 6
+    },
+    "rwd_hg002_hifi_preset_off": {
+      "aardvark_available": false,
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG002_HiFi",
+      "compat_tier": "off",
+      "eval_bed_bases": 1473704,
+      "fp_ref_span": 185,
+      "input_sha256": {
+        "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f",
+        "scratch/g4/v120/hifi/HG002.hifi.chr20_10_11p5M.bam": "790e4441cc343a4aa266aa4dd01d172406cb63d405bb0aa954c29a534181c1fb",
+        "scratch/g4/v120/hifi/eval.bed": "956dd3104648125153fa912d69ded6717b2e1759d7a0c0d48ecdfe99f7525f31"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:hifi",
+      "quadrants": {
+        "fn": 45,
+        "fp": 77,
+        "phased_tp": 2152,
+        "tn_bases": 1470692,
+        "tn_sites": 1470800,
+        "tp_baseline": 2212,
+        "tp_call": 2201
+      },
+      "truth_ref_bases": 2827
+    },
+    "rwd_hg002_mosaic_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG002_MosaicSNV",
+      "compat_tier": "off",
+      "eval_bed_bases": 3078,
+      "fp_ref_span": 7,
+      "input_sha256": {
+        "scratch/g4/wave4/hg002_cmrg_mosaic/HG002.cmrg_mosaic.slice.bam": "32515cd97e847f602ae38b37c0e22c345c4772f259eaa0b76c0a3a560ff8cdaa",
+        "scratch/g4/wave4/hg002_cmrg_mosaic/HG002_GRCh38_MosaicSNVv1.1.bed": "d80eae760c5581f22205cb4845db99f1f5501662e02be8a03ad3a2aa3873502f",
+        "scratch/g4/wave4/hg002_cmrg_mosaic/HG002_GRCh38_MosaicSNVv1.1.vcf.gz": "c30fabbb23e25f3eb0bf08c9b39edc3bb731db612b83f8874225d0c1c53a48d0"
+      },
+      "lock_policy": "monotonic",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 0,
+        "fp": 7,
+        "tn_bases": 3063,
+        "tn_sites": 3063,
+        "tp_baseline": 8,
+        "tp_call": 8
+      },
+      "truth_ref_bases": 8
+    },
+    "rwd_hg002_ont_ul_preset_off": {
+      "aardvark_available": false,
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG002_ONT_UL",
+      "compat_tier": "off",
+      "eval_bed_bases": 1473704,
+      "fp_ref_span": 24062,
+      "input_sha256": {
+        "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f",
+        "scratch/g4/v120/ont/HG002.ont_ul.chr20_10_11p5M.bam.bai": "358b2321b562306342c1f26347dc7c72dd6bcfdebeac94e407a26beb3c358121",
+        "scratch/g4/v120/ont/hg002_eval.bed": "956dd3104648125153fa912d69ded6717b2e1759d7a0c0d48ecdfe99f7525f31"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:ont",
+      "quadrants": {
+        "fn": 1155,
+        "fp": 11682,
+        "phased_tp": 955,
+        "tn_bases": 1446815,
+        "tn_sites": 1459195,
+        "tp_baseline": 1102,
+        "tp_call": 1096
+      },
+      "truth_ref_bases": 2827
+    },
+    "rwd_hg003_hifi_preset_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG003_HiFi",
+      "compat_tier": "off",
+      "eval_bed_bases": 485784,
+      "fp_ref_span": 70,
+      "input_sha256": {
+        "scratch/g4/v120/hifi/HG003.hifi.chr20_10_10p5M.bam": "0ea042e38aa5517e178dfcefb0862b0bb8486bf37e336a8292e695bc7160d696",
+        "scratch/g4/v120/hifi/hg003_eval.bed": "7a1aba09ebe55892850c90bc02a4983b6c0148584a752897505b991f35ec4dfc",
+        "scratch/g4/v120/hifi/hg003_truth.vcf.gz": "a82b8356a086ea352be0de5b5aad2f1927e09bb0c8655d00546b6b50ed8b0492"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:hifi",
+      "quadrants": {
+        "fn": 24,
+        "fp": 36,
+        "tn_bases": 484383,
+        "tn_sites": 484417,
+        "tp_baseline": 1031,
+        "tp_call": 1025
+      },
+      "truth_ref_bases": 1331
+    },
+    "rwd_hg003_ont_ul_preset_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG003_ONT_UL",
+      "compat_tier": "off",
+      "eval_bed_bases": 485784,
+      "fp_ref_span": 9203,
+      "input_sha256": {
+        "scratch/g4/v120/hifi/hg003_truth.vcf.gz": "a82b8356a086ea352be0de5b5aad2f1927e09bb0c8655d00546b6b50ed8b0492",
+        "scratch/g4/v120/ont/HG003.ont_ul.chr20_10_10p5M.bam": "d84182424b53ebdcdd1540893e598397143fe916e261819fa51810064aa473e5",
+        "scratch/g4/v120/ont/hg003_eval.bed": "7a1aba09ebe55892850c90bc02a4983b6c0148584a752897505b991f35ec4dfc"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:ont",
+      "quadrants": {
+        "fn": 468,
+        "fp": 4540,
+        "tn_bases": 475250,
+        "tn_sites": 479913,
+        "tp_baseline": 587,
+        "tp_call": 581
+      },
+      "truth_ref_bases": 1331
+    },
+    "rwd_hg005_off": {
+      "cell_kind": "truth",
+      "cohort": "HG005",
+      "compat_tier": "off",
+      "eval_bed_bases": 10000,
+      "fp_ref_span": 1,
+      "input_sha256": {
+        "scratch/g4/multimodal/hg005_s4a.bam": "5da7a01fbcf894b4b0141bc32d719e68c8e03962bfdc79bd07bf34d283eddf31",
+        "scratch/g4/truth_cache/hg005_eval.bed": "1ba32e07a481da493ecbc817e64696d74fa1e8438e4d1b645b7005bb0e3f529c",
+        "scratch/g4/truth_cache/hg005_truth.vcf.gz": "b3919a273a6e5c499713302a6dc694fb00a83dfd81a7de83301b93449ee26953"
+      },
+      "lock_policy": "monotonic",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 0,
+        "fp": 1,
+        "tn_bases": 9968,
+        "tn_sites": 9968,
+        "tp_baseline": 30,
+        "tp_call": 31
+      },
+      "truth_ref_bases": 31
+    },
+    "rwd_hg008_ont_v04_preset_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG008_ONT_v04",
+      "compat_tier": "off",
+      "eval_bed_bases": 1498768,
+      "fp_ref_span": 94,
+      "input_sha256": {
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz": "3687da3e5322aa4934864332b66be4d00273d7af20c19c2c9624be25218d47fa",
+        "scratch/g4/v120/ont/HG008-N.ont.chr20_10_11p5M.bam.bai": "99f5e33dadd75c6900cea1c93213f77686e7c3946643364b7efc5bc7725d4e0f",
+        "scratch/g4/v120/ont/HG008-T.ont.chr20_10_11p5M.bam": "514782c724fb4551ecd3fda3a9692da80faa013d44e11ad1c42beec6fd769635",
+        "scratch/g4/v120/ont/hg008_v04_eval.bed": "aa55d557789d0cdd910af4e132735ed394b0c7343b2b304e21b700c3534e51ea"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:ont",
+      "quadrants": {
+        "fn": 2,
+        "fp": 24,
+        "tn_bases": 1498670,
+        "tn_sites": 1498740,
+        "tp_baseline": 2,
+        "tp_call": 2
+      },
+      "truth_ref_bases": 4
+    },
+    "rwd_hg008_v03_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG008_v03",
+      "compat_tier": "off",
+      "eval_bed_bases": 712832,
+      "fp_ref_span": 1634,
+      "input_sha256": {
+        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
+        "scratch/g4/hg008/HG008-T.slice.bam.bai": "52cf6171894e038fc88478aafffeae976c8343766ef89ebc38b16b864fbff584",
+        "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_all.bed": "c6100933430322eb62c64e826a349c1861e26a029853502bd247f86d27e22726",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_tumorvariants.vcf.gz": "6ff5b215e0dc634c85da6164cffbd5790233258fcc48c88a598331430b061cad"
+      },
+      "lock_policy": "monotonic",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 27,
+        "fp": 172,
+        "tn_bases": 710959,
+        "tn_sites": 712421,
+        "tp_baseline": 122,
+        "tp_call": 112
+      },
+      "truth_ref_bases": 239
+    },
+    "rwd_hg008_v03_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG008_v03",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 712832,
+      "fp_ref_span": 1876,
+      "input_sha256": {
+        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
+        "scratch/g4/hg008/HG008-T.slice.bam.bai": "52cf6171894e038fc88478aafffeae976c8343766ef89ebc38b16b864fbff584",
+        "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_all.bed": "c6100933430322eb62c64e826a349c1861e26a029853502bd247f86d27e22726",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_tumorvariants.vcf.gz": "6ff5b215e0dc634c85da6164cffbd5790233258fcc48c88a598331430b061cad"
+      },
+      "lock_policy": "exact",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 27,
+        "fp": 198,
+        "tn_bases": 710717,
+        "tn_sites": 712395,
+        "tp_baseline": 122,
+        "tp_call": 112
+      },
+      "truth_ref_bases": 239
+    },
+    "rwd_hg008_v04_off": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG008_v04",
+      "compat_tier": "off",
+      "eval_bed_bases": 712097,
+      "fp_ref_span": 1627,
+      "input_sha256": {
+        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
+        "scratch/g4/hg008/HG008-T.slice.bam.bai": "52cf6171894e038fc88478aafffeae976c8343766ef89ebc38b16b864fbff584",
+        "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed": "fb4a5600bb8abc61e2394aa4f5b5abe7e5c5c199a0a2dc2a94bf9a5e8fd616c4",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz": "3687da3e5322aa4934864332b66be4d00273d7af20c19c2c9624be25218d47fa"
+      },
+      "lock_policy": "monotonic",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 24,
+        "fp": 167,
+        "tn_bases": 710244,
+        "tn_sites": 711704,
+        "tp_baseline": 118,
+        "tp_call": 109
+      },
+      "truth_ref_bases": 226
+    },
+    "rwd_hg008_v04_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "GIAB_HG008_v04",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 712097,
+      "fp_ref_span": 1869,
+      "input_sha256": {
+        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
+        "scratch/g4/hg008/HG008-T.slice.bam.bai": "52cf6171894e038fc88478aafffeae976c8343766ef89ebc38b16b864fbff584",
+        "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed": "fb4a5600bb8abc61e2394aa4f5b5abe7e5c5c199a0a2dc2a94bf9a5e8fd616c4",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz": "3687da3e5322aa4934864332b66be4d00273d7af20c19c2c9624be25218d47fa"
+      },
+      "lock_policy": "exact",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 24,
+        "fp": 192,
+        "tn_bases": 710002,
+        "tn_sites": 711679,
+        "tp_baseline": 118,
+        "tp_call": 109
+      },
+      "truth_ref_bases": 226
+    },
+    "rwd_na24385_b37_off": {
+      "cell_kind": "truth",
+      "cohort": "NA24385_b37",
+      "compat_tier": "off",
+      "eval_bed_bases": 20690,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_20_36018823_36039513.bam": "292375564f58fb504db1f75de4b99fda050501023200beb11349af830019ceae",
+        "scratch/g4/truth_cache/na24385_b37_truth.vcf.gz": "704927d29fb57338a7d327dc3b8097ebe84ed7de3fc39593f58945a3ed2be46b",
+        "scratch/g4/truth_cache/na24385_eval.bed": "e5a04bcdebee3dd2d1d1700d2ff2b25a32d683726c64a2aef2a6a8249419e404"
+      },
+      "lock_policy": "monotonic",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "tn_bases": 20685,
+        "tn_sites": 20685,
+        "tp_baseline": 5,
+        "tp_call": 5
+      },
+      "truth_ref_bases": 5
+    },
+    "rwd_platinum_na12878_off": {
+      "cell_kind": "truth",
+      "cohort": "Platinum_NA12878",
+      "compat_tier": "off",
+      "eval_bed_bases": 20000,
+      "fp_ref_span": 8,
+      "input_sha256": {
+        "scratch/g4/multimodal/platinum_s2a.bam": "46a53f91e60d396e9e4d7d4119b885bd3b7ebaefbd698c6c77ef40b68aa0eaf1",
+        "scratch/g4/truth_cache/platinum_eval.bed": "b6eca8c37a0fe21823c0fb93b2f7267636f949003b44f6409c2f8534ce1fa0e3",
+        "scratch/g4/truth_cache/platinum_truth.vcf.gz": "2e5a47ca2034b2eb317f09bebb9375b34cb56cabfff57375ab42067fe8496b53"
+      },
+      "lock_policy": "monotonic",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 0,
+        "fp": 4,
+        "tn_bases": 19941,
+        "tn_sites": 19945,
+        "tp_baseline": 45,
+        "tp_call": 45
+      },
+      "truth_ref_bases": 51
+    },
+    "rwd_seqc2_slices_off": {
+      "cell_kind": "truth",
+      "cohort": "SEQC2_HCC1395_slices",
+      "compat_tier": "off",
+      "eval_bed_bases": 455937,
+      "fp_ref_span": 695,
+      "input_sha256": {
+        "scratch/g4/seqc2/HCC1395.bam.bai": "b4e4236f5b1434c8da5ac8a531e674ebc45677e5c322b6dd9bcbcbf5104dfc4d",
+        "scratch/g4/seqc2/HCC1395BL.bam.bai": "ba0133e602118cffeb0d6156f22c338105a8dbb5976c785193dc1c13253a6d88",
+        "scratch/g4/seqc2/eval.bed": "831e272012bfb3f2a9fe6d4022e3d622e7d46162c1cfddf1dd9ae382712b3180",
+        "scratch/g4/seqc2/slices.bed": "70f4ddfa5adfd3665596f5aba62729f6713ac50fe9f0bb9b6da9c3442433fc39",
+        "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b"
+      },
+      "lock_policy": "monotonic",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 4,
+        "fp": 146,
+        "tn_bases": 455201,
+        "tn_sites": 455750,
+        "tp_baseline": 37,
+        "tp_call": 37
+      },
+      "truth_ref_bases": 41
+    },
+    "rwd_seqc2_slices_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "SEQC2_HCC1395_slices",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 455937,
+      "fp_ref_span": 598,
+      "input_sha256": {
+        "scratch/g4/seqc2/HCC1395.bam.bai": "b4e4236f5b1434c8da5ac8a531e674ebc45677e5c322b6dd9bcbcbf5104dfc4d",
+        "scratch/g4/seqc2/HCC1395BL.bam.bai": "ba0133e602118cffeb0d6156f22c338105a8dbb5976c785193dc1c13253a6d88",
+        "scratch/g4/seqc2/eval.bed": "831e272012bfb3f2a9fe6d4022e3d622e7d46162c1cfddf1dd9ae382712b3180",
+        "scratch/g4/seqc2/slices.bed": "70f4ddfa5adfd3665596f5aba62729f6713ac50fe9f0bb9b6da9c3442433fc39",
+        "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b"
+      },
+      "lock_policy": "exact",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 4,
+        "fp": 161,
+        "tn_bases": 455298,
+        "tn_sites": 455735,
+        "tp_baseline": 37,
+        "tp_call": 37
+      },
+      "truth_ref_bases": 41
+    },
+    "rwd_wt_hcc1395bl_wes_off": {
+      "cell_kind": "wt_negative_control",
+      "cohort": "HCC1395BL_normal_blank",
+      "compat_tier": "off",
+      "eval_bed_bases": 2490367,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "scratch/g4/seqc2/HCC1395BL.bam.bai": "ba0133e602118cffeb0d6156f22c338105a8dbb5976c785193dc1c13253a6d88",
+        "scratch/g4/seqc2/slices.bed": "70f4ddfa5adfd3665596f5aba62729f6713ac50fe9f0bb9b6da9c3442433fc39",
+        "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:wes+hotspot-solid",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "fp_hotspot_wt": 0,
+        "tn_bases": 2490367,
+        "tn_hotspot_loci": 91,
+        "tn_sites": 91,
+        "tp_baseline": 0,
+        "tp_call": 0
+      },
+      "truth_ref_bases": 0
+    },
+    "rwd_wt_hg008_n_wgs_off": {
+      "cell_kind": "wt_negative_control",
+      "cohort": "HG008-N_normal_blank",
+      "compat_tier": "off",
+      "eval_bed_bases": 4027931,
+      "fp_ref_span": 45,
+      "input_sha256": {
+        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
+        "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
+        "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz": "3687da3e5322aa4934864332b66be4d00273d7af20c19c2c9624be25218d47fa"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:wgs+hotspot-solid",
+      "quadrants": {
+        "fn": 0,
+        "fp": 11,
+        "fp_hotspot_wt": 0,
+        "tn_bases": 4027886,
+        "tn_hotspot_loci": 900,
+        "tn_sites": 900,
+        "tp_baseline": 0,
+        "tp_call": 0
+      },
+      "truth_ref_bases": 0
+    },
+    "rwd_wt_sampleb_ilm1_amplicon_off": {
+      "cell_kind": "wt_negative_control",
+      "cohort": "SampleB_ILM1_wt_blank",
+      "compat_tier": "off",
+      "eval_bed_bases": 2661,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "scratch/g4/wave4/bam/SampleB_ILM1.bam": "d1d1e40086c186c23cf5b137c6ca421d9356f34b68bfed393840cf4ad0eaa6a8",
+        "scratch/g4/wave4/beds/ilm_twoprimer_grch38.amp8.bed": "2b574dae59f57e9bb567ebc61452722fc8fb8bafe679f9e3588c850343b744a5",
+        "scratch/g4/wave4/raw/KnownNegatives_hg38.bed.gz": "8891eb16d40756c254a3ae960ffab23577a6c906f8c3e134b0285e0240d4a102"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:amplicon+hotspot-solid",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "fp_hotspot_wt": 0,
+        "tn_bases": 2661,
+        "tn_hotspot_loci": 464,
+        "tn_sites": 464,
+        "tp_baseline": 0,
+        "tp_call": 0
+      },
+      "truth_ref_bases": 0
+    },
+    "rwd_wt_sampleb_qgn1_ctdna_off": {
+      "cell_kind": "wt_negative_control",
+      "cohort": "SampleB_QGN1_wt_blank",
+      "compat_tier": "off",
+      "eval_bed_bases": 16558,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "scratch/g4/v120/umi/SampleB_QGN1.umi.bam": "21d370b49eaddb14329e1bf43e8c8889c781af1f2771d115cfe8ad49429eafa2",
+        "scratch/g4/v120/umi/qiaseq_spe_grch38.amp8.bed": "29eb6c76d1e97b146d95a5f5333061947e8ea9da7df77fb2fad4287496749668",
+        "scratch/g4/wave4/raw/KnownNegatives_hg38.bed.gz": "8891eb16d40756c254a3ae960ffab23577a6c906f8c3e134b0285e0240d4a102"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:ctdna+hotspot-solid",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "fp_hotspot_wt": 0,
+        "tn_bases": 16558,
+        "tn_hotspot_loci": 3193,
+        "tn_sites": 3193,
+        "tp_baseline": 0,
+        "tp_call": 0
+      },
+      "truth_ref_bases": 0
+    },
+    "rwd_wt_srr6109262_b7_ctdna_off": {
+      "cell_kind": "wt_negative_control",
+      "cohort": "SRR6109262_B7_wt_blank",
+      "compat_tier": "off",
+      "eval_bed_bases": 3700,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "scratch/g4/v120/umi/SRR6109262.tp53_duplex.bam": "b522ab7d279055ee3dba1bb00ef619bde39229bfb99b337af87e4ac4e8e2298f",
+        "scratch/g4/v120/umi/tp53_duplex.bed": "bda601561e8c823e9f6c79cef49e7c03be20bf6e8f0b2ac5bcc32acf6b24078b"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:ctdna+hotspot-builtin",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "fp_hotspot_wt": 0,
+        "tn_bases": 3700,
+        "tn_hotspot_loci": 100,
+        "tn_sites": 100,
+        "tp_baseline": 0,
+        "tp_call": 0
+      },
+      "truth_ref_bases": 0
+    }
+  },
+  "description": "Tier-2 RWD clinical 4-quadrant confusion-matrix monotonicity ratchet across GIAB, SEQC2, FFPE, HiFi, ONT/ONT-UL, RNA-Seq, and 5 WT negative-control blanks.",
+  "schema_version": 1,
+  "tier": "rwd_clinical"
+}

@@ -152,7 +152,23 @@ fn init_templates() -> Option<FuzzTemplates> {
         .set_length(nz_len)
         .build()
         .ok()?;
-    let header = Header::builder().add_reference_sequence("chr1", rs).build();
+    let pg_map = noodles::sam::header::record::value::Map::<
+        noodles::sam::header::record::value::map::Program,
+    >::builder()
+    .insert(
+        noodles::sam::header::record::value::map::program::tag::NAME,
+        "fgumi",
+    )
+    .insert(
+        noodles::sam::header::record::value::map::program::tag::COMMAND_LINE,
+        "fgumi zipper --tags-to-reverse Consensus --tags-to-revcomp ac,bc",
+    )
+    .build()
+    .ok()?;
+    let header = Header::builder()
+        .add_reference_sequence("chr1", rs)
+        .add_program("z1", pg_map)
+        .build();
 
     let mut records = Vec::new();
     let mut local_hotspot_tsv = Vec::new();
@@ -220,6 +236,38 @@ fn init_templates() -> Option<FuzzTemplates> {
             fields.push((Tag::new(b'a', b'D'), BufValue::from(15i32)));
             fields.push((Tag::new(b'b', b'D'), BufValue::from(15i32)));
             fields.push((Tag::new(b'M', b'I'), BufValue::from("42/A")));
+        } else if idx == 1 {
+            // DRAGEN consensus tags (`XV:i` / `XW:i`)
+            fields.push((Tag::new(b'X', b'V'), BufValue::from(12i32)));
+            fields.push((Tag::new(b'X', b'W'), BufValue::from(1i32)));
+            fields.push((Tag::new(b'M', b'I'), BufValue::from("dragen_1")));
+        } else if idx == 2 {
+            // UMI-tools consensus tags (`UG:i` / `MI:Z`)
+            fields.push((Tag::new(b'U', b'G'), BufValue::from(77i32)));
+            fields.push((Tag::new(b'M', b'I'), BufValue::from("umitools_77")));
+        } else {
+            // Issue #204: outer 5H/3H hard-clipped read with full-length (48 = 5+40+3) per-base tags
+            fields.push((Tag::new(b'c', b'D'), BufValue::from(10i32)));
+            fields.push((Tag::new(b'a', b'D'), BufValue::from(5i32)));
+            fields.push((Tag::new(b'b', b'D'), BufValue::from(5i32)));
+            fields.push((
+                Tag::new(b'a', b'd'),
+                BufValue::Array(
+                    noodles::sam::alignment::record_buf::data::field::value::Array::Int16(vec![
+                        5i16;
+                        read_len + 8
+                    ]),
+                ),
+            ));
+            fields.push((
+                Tag::new(b'b', b'd'),
+                BufValue::Array(
+                    noodles::sam::alignment::record_buf::data::field::value::Array::Int16(vec![
+                        5i16;
+                        read_len + 8
+                    ]),
+                ),
+            ));
         }
         let data: Data = fields.into_iter().collect();
         let pos = noodles::core::Position::try_from(start_1).ok()?;
@@ -680,16 +728,27 @@ fn exercise_alignment_and_runner(
             config.hotspot = Some(HotspotConfig::builtin());
         }
         2 => {
-            // Preload static built-in catalog (`chr1` entries start >1.7 Mb; exercises lookup
-            // paths against the full dual-assembly tables).
-            config.hotspot = Some(HotspotConfig::builtin());
-            config.hotspot_catalog = Some(Arc::new(HotspotCatalog::Builtin(
-                if (v120_flags & 0x80) == 0 {
-                    BuiltinAssembly::Grch38
-                } else {
-                    BuiltinAssembly::Grch37
-                },
-            )));
+            // Preload static built-in catalog (`Builtin` / `BuiltinSolid` / `BuiltinHeme`) across
+            // both `GRCh38` and `GRCh37`.
+            let asm = if (v120_flags & 0x80) == 0 {
+                BuiltinAssembly::Grch38
+            } else {
+                BuiltinAssembly::Grch37
+            };
+            match (ctrl >> 4) % 3 {
+                0 => {
+                    config.hotspot = Some(HotspotConfig::builtin());
+                    config.hotspot_catalog = Some(Arc::new(HotspotCatalog::Builtin(asm)));
+                }
+                1 => {
+                    config.hotspot = Some(HotspotConfig::builtin_solid());
+                    config.hotspot_catalog = Some(Arc::new(HotspotCatalog::BuiltinSolid(asm)));
+                }
+                _ => {
+                    config.hotspot = Some(HotspotConfig::builtin_heme());
+                    config.hotspot_catalog = Some(Arc::new(HotspotCatalog::BuiltinHeme(asm)));
+                }
+            }
         }
         3 => {
             // Preload local custom catalog matching template alleles at `chr1:50,150,250,330`

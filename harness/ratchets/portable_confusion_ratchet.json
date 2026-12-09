@@ -1,0 +1,284 @@
+{
+  "cells": {
+    "portable_ffpe_24h_wes_off": {
+      "cell_kind": "truth",
+      "cohort": "seqc2_ffpe_24h_and_somatic",
+      "compat_tier": "off",
+      "eval_bed_bases": 1032,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:wes+ob",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "tn_bases": 1031,
+        "tn_sites": 1031,
+        "tp_baseline": 1,
+        "tp_call": 1
+      },
+      "truth_ref_bases": 1
+    },
+    "portable_hifi_asm_off": {
+      "cell_kind": "truth",
+      "cohort": "hg002_hifi_asm",
+      "compat_tier": "off",
+      "eval_bed_bases": 61,
+      "fp_ref_span": 2,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:hifi+methylation",
+      "quadrants": {
+        "fn": 0,
+        "fp": 2,
+        "tn_bases": 58,
+        "tn_sites": 58,
+        "tp_baseline": 1,
+        "tp_call": 1
+      },
+      "truth_ref_bases": 1
+    },
+    "portable_na24385_chr1_v1_3": {
+      "cell_kind": "truth",
+      "cohort": "na24385_chr1_portable",
+      "compat_tier": "v1.3",
+      "eval_bed_bases": 561,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_1_246981051_246981611.bam": "cb045d65b21ad10f9794766a478937cb68dfcb8a4068fc0032ba68bc6350a463"
+      },
+      "lock_policy": "monotonic",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "tn_bases": 549,
+        "tn_sites": 549,
+        "tp_baseline": 8,
+        "tp_call": 8
+      },
+      "truth_ref_bases": 12
+    },
+    "portable_na24385_chr1_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "na24385_chr1_portable",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 561,
+      "fp_ref_span": 1,
+      "input_sha256": {
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_1_246981051_246981611.bam": "cb045d65b21ad10f9794766a478937cb68dfcb8a4068fc0032ba68bc6350a463"
+      },
+      "lock_policy": "exact",
+      "mode": "simple",
+      "quadrants": {
+        "fn": 0,
+        "fp": 1,
+        "tn_bases": 548,
+        "tn_sites": 548,
+        "tp_baseline": 8,
+        "tp_call": 8
+      },
+      "truth_ref_bases": 12
+    },
+    "portable_ont_stutter_off": {
+      "cell_kind": "truth",
+      "cohort": "hg008_ont_polymer_stutter",
+      "compat_tier": "off",
+      "eval_bed_bases": 81,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:ont",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "tn_bases": 81,
+        "tn_sites": 81,
+        "tp_baseline": 0,
+        "tp_call": 0
+      },
+      "truth_ref_bases": 0
+    },
+    "portable_rnaseq_splice_off": {
+      "cell_kind": "truth",
+      "cohort": "rnaseq_splice_overhang_vs_exon",
+      "compat_tier": "off",
+      "eval_bed_bases": 182,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "monotonic",
+      "mode": "rnaseq",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "tn_bases": 181,
+        "tn_sites": 181,
+        "tp_baseline": 1,
+        "tp_call": 1
+      },
+      "truth_ref_bases": 1
+    },
+    "portable_strongloh_chr21_v1_2": {
+      "cell_kind": "truth",
+      "cohort": "strongloh_chr21_switch39",
+      "compat_tier": "v1.2",
+      "eval_bed_bases": 17301,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NormalA.StrongLOH.chr21.bam": "3603b6015d4948c378f208790ed46b5c9a48a5a7ae31d19727f89d246183a39f",
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/TumorA.StrongLOH.chr21.bam": "757b6a9a2e08335de46b1579edbb48eaec0432ca85ef0c773dd2ab7f70755361"
+      },
+      "lock_policy": "exact",
+      "mode": "somatic_loh",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "tn_bases": 17299,
+        "tn_sites": 17299,
+        "tp_baseline": 2,
+        "tp_call": 2
+      },
+      "truth_ref_bases": 2
+    },
+    "portable_strongloh_chr21_v1_3": {
+      "cell_kind": "truth",
+      "cohort": "strongloh_chr21_switch39",
+      "compat_tier": "v1.3",
+      "eval_bed_bases": 17301,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NormalA.StrongLOH.chr21.bam": "3603b6015d4948c378f208790ed46b5c9a48a5a7ae31d19727f89d246183a39f",
+        "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/TumorA.StrongLOH.chr21.bam": "757b6a9a2e08335de46b1579edbb48eaec0432ca85ef0c773dd2ab7f70755361"
+      },
+      "lock_policy": "monotonic",
+      "mode": "somatic_loh",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "tn_bases": 17299,
+        "tn_sites": 17299,
+        "tp_baseline": 2,
+        "tp_call": 2
+      },
+      "truth_ref_bases": 2
+    },
+    "portable_tp53_duplex_v1_1": {
+      "cell_kind": "truth",
+      "cohort": "tp53_r248q_duplex",
+      "compat_tier": "v1.1",
+      "eval_bed_bases": 81,
+      "fp_ref_span": 1,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "exact",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 0,
+        "fp": 1,
+        "tn_bases": 79,
+        "tn_sites": 79,
+        "tp_baseline": 1,
+        "tp_call": 1
+      },
+      "truth_ref_bases": 1
+    },
+    "portable_tp53_duplex_v1_2": {
+      "cell_kind": "truth",
+      "cohort": "tp53_r248q_duplex",
+      "compat_tier": "v1.2",
+      "eval_bed_bases": 81,
+      "fp_ref_span": 1,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "exact",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 0,
+        "fp": 1,
+        "tn_bases": 79,
+        "tn_sites": 79,
+        "tp_baseline": 1,
+        "tp_call": 1
+      },
+      "truth_ref_bases": 1
+    },
+    "portable_tp53_duplex_v1_3": {
+      "cell_kind": "truth",
+      "cohort": "tp53_r248q_duplex",
+      "compat_tier": "v1.3",
+      "eval_bed_bases": 81,
+      "fp_ref_span": 1,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "monotonic",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 0,
+        "fp": 1,
+        "tn_bases": 79,
+        "tn_sites": 79,
+        "tp_baseline": 1,
+        "tp_call": 1
+      },
+      "truth_ref_bases": 1
+    },
+    "portable_tp53_duplex_vardictjava": {
+      "cell_kind": "truth",
+      "cohort": "tp53_r248q_duplex",
+      "compat_tier": "vardictjava",
+      "eval_bed_bases": 81,
+      "fp_ref_span": 1,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "exact",
+      "mode": "somatic",
+      "quadrants": {
+        "fn": 0,
+        "fp": 1,
+        "tn_bases": 79,
+        "tn_sites": 79,
+        "tp_baseline": 1,
+        "tp_call": 1
+      },
+      "truth_ref_bases": 1
+    },
+    "portable_tp53_wt_normal_off": {
+      "cell_kind": "wt_negative_control",
+      "cohort": "tp53_b7_wt_normal",
+      "compat_tier": "off",
+      "eval_bed_bases": 81,
+      "fp_ref_span": 0,
+      "input_sha256": {
+        "fixtures/v120/v120_real_loci.tsv.gz": "59a648f3ed18337dd69dc5ee342afde08192275066485b2e19a4963759fc6751"
+      },
+      "lock_policy": "monotonic",
+      "mode": "preset:ctdna+hotspot",
+      "quadrants": {
+        "fn": 0,
+        "fp": 0,
+        "fp_hotspot_wt": 0,
+        "tn_bases": 81,
+        "tn_hotspot_loci": 2,
+        "tn_sites": 2,
+        "tp_baseline": 0,
+        "tp_call": 0
+      },
+      "truth_ref_bases": 0
+    }
+  },
+  "description": "Portable Tier-1 4-quadrant clinical confusion-matrix ratchet (zero JVM, zero scratch/g4).",
+  "schema_version": 1,
+  "tier": "portable"
+}
