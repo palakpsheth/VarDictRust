@@ -20,7 +20,7 @@
     "max_rss_kb": "310920",
     "wall": "0:21.96"
   },
-  "date": "2026-12-08T07:16:28-08:00",
+  "date": "2026-12-09T06:54:22-08:00",
   "extra": {
     "cpp_chunk": "50000",
     "cpp_head": [
@@ -107,11 +107,11 @@
       ],
       "hit": 12,
       "live": 0,
-      "run": "recertify-1796740706"
+      "run": "recertify-1796824838"
     }
   },
-  "fingerprint": "32403456ce1d03f4",
-  "head": "4b05161cc2bf75fb2d50a8f41ff9a65a35a9ed41",
+  "fingerprint": "1bb02714d94ebdaa",
+  "head": "cb9fc4465d76a585b2862e79028fa46c4fbb6f41",
   "inputs": [
     {
       "path": "scratch/g4/ref/giabv3/GRCh38_GIABv3.fa",
@@ -159,7 +159,7 @@
   "result": "MATCH",
   "rust_time": {
     "exit": "0",
-    "max_rss_kb": "222624",
-    "wall": "0:14.32"
+    "max_rss_kb": "208844",
+    "wall": "0:24.20"
   }
 }

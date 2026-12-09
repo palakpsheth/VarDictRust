@@ -36,7 +36,7 @@ git checkout -b <type>/<slug> origin/main
 - Allowed `<type>` prefixes: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `chore`, `release`.
 - **Commit hygiene (`AGENTS.md` §18):** Atomic commits (`git commit -m "<type>: <short desc>"`). **Never** include `Co-Authored-By` trailers.
 - **Validation statement (`AGENTS.md` §15.5):** Engine commits/PRs must state:
-  `validated vs VarDictJava 1.8.3, dataset <name>, cmd <…>` (and include targeted `--compat=v1.1|v1.2|off` diff-confinement tests in `engine_behavior.rs` / `robustness.rs` when modifying `CompatProfile` paths).
+  `validated vs VarDictJava 1.8.3, dataset <name>, cmd <…>` (and include targeted `--compat=v1.1|v1.2|v1.3|off` diff-confinement tests in `engine_behavior.rs` / `robustness.rs` when modifying `CompatProfile` paths).
 - **Scholarly, specification & dataset citations (`AGENTS.md` §15.10):** Whenever a PR adds or modifies algorithms, statistical/noise/orientation models, SAM/VCF specifications, curated catalogs, or benchmark datasets, synchronize DOI-verified citations across `README.md`, `CITATION.cff`, `docs/`, and `paper/` while keeping `Lai et al. 2016` (`doi:10.1093/nar/gkw227`) first and primary.
 
 ### 2. Pre-PR Verification Sequence
