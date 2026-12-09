@@ -2795,20 +2795,13 @@ def _rel_input_key(p: Paths, path: str | Path) -> str:
 
 
 def _pin_input_shas(p: Paths, paths: list[str | Path]) -> dict[str, str]:
+    shacache_path = p.data_root / "scratch" / "golden-store" / ".shacache.json"
     out: dict[str, str] = {}
     for item in paths:
         fp = Path(item)
         if not fp.is_file():
             continue
-        # For >64 MiB BAMs, pin the companion .bai/.crai index alongside the exact eval.bed & truth.vcf.gz
-        # so hashing stays sub-second while remaining cryptographically anchored.
-        if fp.stat().st_size > 64 * 1024 * 1024 and fp.suffix in (".bam", ".cram"):
-            for idx_ext in (".bai", ".crai"):
-                cand = Path(str(fp) + idx_ext)
-                if cand.is_file():
-                    fp = cand
-                    break
-        out[_rel_input_key(p, fp)] = confusion_ratchet.sha256_file(fp)
+        out[_rel_input_key(p, fp)] = confusion_ratchet.sha256_file_cached(fp, shacache_path=shacache_path)
     return out
 
 
@@ -2964,6 +2957,31 @@ def _verify_cram_csi_parity(
     return len(b_rows)
 
 
+def parse_aardvark_phase_summary(tsv_path: str | Path) -> tuple[float, float]:
+    """Explicitly parse `aardvark phase-compare` `phase_summary.tsv`'s `ALL` row (`metric_f1`, `metric_precision`)."""
+    p = Path(tsv_path)
+    if not p.is_file():
+        raise AssertionError(f"Missing aardvark phase_summary.tsv at {p}")
+    lines = [ln.rstrip("\r\n") for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise AssertionError(f"Empty or header-only aardvark phase_summary.tsv at {p}")
+    header = lines[0].split("\t")
+    try:
+        f1_idx = header.index("metric_f1")
+        pr_idx = header.index("metric_precision")
+    except ValueError as exc:
+        raise AssertionError(
+            f"aardvark phase_summary.tsv missing metric_f1/metric_precision columns: header={header!r}"
+        ) from exc
+    for row_ln in lines[1:]:
+        cols = row_ln.split("\t")
+        if len(cols) <= max(f1_idx, pr_idx):
+            continue
+        if cols[0] == "ALL" or "ALL" in cols[: max(1, min(3, len(cols)))]:
+            return float(cols[f1_idx]), float(cols[pr_idx])
+    raise AssertionError(f"aardvark phase_summary.tsv missing ALL summary row in {p}")
+
+
 def _run_aardvark_phase_gate(
     work_tmp: str,
     tag: str,
@@ -3019,7 +3037,7 @@ def _run_aardvark_phase_gate(
                 "--truth-vcf", truth_gz,
                 "--query-vcf", calls_gz,
                 "--regions", eval_bed,
-                "--block-size", blk_bp,
+                "--max-window-length", blk_bp,
                 "--output-dir", out_dir,
             ],
             capture_output=True,
@@ -3028,14 +3046,7 @@ def _run_aardvark_phase_gate(
         )
         if res.returncode != 0:
             raise AssertionError(f"Gap 7 {tag} aardvark phase-compare ({blk_lbl}) failed: {res.stderr!r}")
-        combined = (res.stdout or "") + "\n" + (res.stderr or "")
-        for cand in sorted(Path(out_dir).glob("*.json")) + sorted(Path(out_dir).glob("*.tsv")):
-            combined += "\n" + cand.read_text(encoding="utf-8", errors="replace")
-        f1_m = re.search(r'"?(?:phase_)?f1"?\s*[:=\t]\s*([0-9.]+)', combined, re.IGNORECASE)
-        pr_m = re.search(r'"?(?:phase_)?precision"?\s*[:=\t]\s*([0-9.]+)', combined, re.IGNORECASE)
-        if not f1_m or not pr_m:
-            raise AssertionError(f"Gap 7 {tag} could not parse F1/Precision from aardvark ({blk_lbl}) output: {combined[:500]!r}")
-        f1_v, pr_v = float(f1_m.group(1)), float(pr_m.group(1))
+        f1_v, pr_v = parse_aardvark_phase_summary(Path(out_dir) / "phase_summary.tsv")
         if f1_v < min_f1 or pr_v < min_prec:
             raise AssertionError(
                 f"Gap 7 {tag} aardvark ({blk_lbl}) below clinical floor: F1={f1_v:.4f} (<{min_f1}) or Prec={pr_v:.4f} (<{min_prec})"
@@ -3352,10 +3363,28 @@ def _run_gap2_multitool_umi_and_grch37_hotspots(
     # Custom .vcf.gz and .bed hotspot catalogs on native b37 COLO829 (`colo829_s1a_tumor.bam`)
     colo_s1a_t = str(p.g4_dir / "multimodal" / "colo829_s1a_tumor.bam")
     colo_base = _index_vcf_by_key(cache.run_text("gap2_b37_colo_base", grch37_fa, colo_s1a_t, ["-N", "COLO", "-R", "1:10024800-10025000", "-f", "0.05", "--compat=off"]))
-    colo_snvs = [k for k, c in colo_base.items() if c[6] == "PASS" and len(k[2]) == 1 and len(k[3]) == 1]
+    colo_snvs = [
+        k for k, c in colo_base.items()
+        if c[6] == "PASS"
+        and len(k[2]) == 1
+        and len(k[3]) == 1
+        and float(dict(x.split("=", 1) for x in c[7].split(";") if "=" in x).get("AF", "1.0")) < 0.90
+    ]
     if not colo_snvs:
-        raise AssertionError("Gap 2 expected >= 1 PASS SNV in b37 colo829_s1a_tumor.bam 1:10024800-10025000")
+        raise AssertionError("Gap 2 expected >= 1 sub-0.90 AF PASS SNV in b37 colo829_s1a_tumor.bam 1:10024800-10025000")
     ct_chr, ct_pos, ct_ref, ct_alt = colo_snvs[0]
+    ck = (ct_chr, ct_pos, ct_ref, ct_alt)
+    colo_nohs_highf = _index_vcf_by_key(
+        cache.run_text(
+            "gap2_b37_custom_nohs_f095",
+            grch37_fa,
+            colo_s1a_t,
+            ["-N", "COLO", "-R", "1:10024800-10025000", "-f", "0.95", "--compat=off"],
+            audit=False,
+        )
+    )
+    if ck in colo_nohs_highf:
+        raise AssertionError(f"Gap 2 GRCh37 custom hotspot control failed: {ck} unexpectedly called without --hotspot at -f 0.95")
     custom_vcf = os.path.join(g2_dir, "custom_b37_hs.vcf")
     with open(custom_vcf, "w", encoding="utf-8") as fh:
         fh.write(f"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n{ct_chr}\t{ct_pos}\t.\t{ct_ref}\t{ct_alt}\t.\t.\t.\n")
@@ -3373,8 +3402,7 @@ def _run_gap2_multitool_umi_and_grch37_hotspots(
                 ["-N", "COLO", "-R", "1:10024800-10025000", "-f", "0.95", "--compat=off", f"--hotspot={hs_path}"],
             )
         )
-        ck = (ct_chr, ct_pos, ct_ref, ct_alt)
-        if ck not in cm or "HOTSPOT" not in cm[ck][7].split(";"):
+        if ck not in cm or cm[ck][6] != "PASS" or "HOTSPOT" not in cm[ck][7].split(";"):
             raise AssertionError(f"Gap 2 GRCh37 custom .{fmt_lbl} hotspot rescue failed at {ck}: {cm.get(ck)}")
 
     return {
@@ -3430,7 +3458,7 @@ def _run_gap5_switches51_53_and_vartovcf(
             kind="somatic",
         )
     )
-    c52_rows = [c for k, c in s52_off.items() if k[0] == "chr17" and k[1] == 82036311]
+    c52_rows = [c for k, c in s52_off.items() if k[0] == "chr17" and k[1] == 82036311 and len(k[2]) > 100]
     if not c52_rows:
         raise AssertionError("Gap 5 Switch 52 missing SEQC2 chr17:82036311 232-bp Complex")
     t52_ad = dict(zip(c52_rows[0][8].split(":"), c52_rows[0][9].split(":")))["AD"]
@@ -3584,7 +3612,8 @@ def _record_wt_negative_controls(
             if ln.strip() and not ln.startswith("#"):
                 dst.write(ln)
     intersect_beds(spe_bed, kn_plain, qgn_kn_bed)
-    qgn_loci = sum(1 for ln in open(qgn_kn_bed, encoding="utf-8") if ln.strip())
+    with open(qgn_kn_bed, encoding="utf-8") as fh:
+        qgn_loci = sum(1 for ln in fh if ln.strip())
     qgn_q = confusion_ratchet.compute_wt_blank_quadrants(qgn_kn_bed, sb_qgn_fps, sb_qgn_hs_fp, max(1, qgn_loci))
     if sb_qgn_hs_fp != 0:
         raise AssertionError(f"WT blank SampleB_QGN1 leaked {sb_qgn_hs_fp} hotspot FPs: {sb_qgn_fps}")
@@ -3617,7 +3646,8 @@ def _record_wt_negative_controls(
     sb_ilm_hs_fp = sum(1 for k in sb_ilm_fps if "HOTSPOT" in sb_ilm_m[k][7].split(";"))
     ilm_kn_bed = os.path.join(p.work_tmp, "ratchet_ilm_kn.bed")
     intersect_beds(ilm_bed, kn_plain, ilm_kn_bed)
-    ilm_loci = sum(1 for ln in open(ilm_kn_bed, encoding="utf-8") if ln.strip())
+    with open(ilm_kn_bed, encoding="utf-8") as fh:
+        ilm_loci = sum(1 for ln in fh if ln.strip())
     ilm_q = confusion_ratchet.compute_wt_blank_quadrants(ilm_kn_bed, sb_ilm_fps, sb_ilm_hs_fp, max(1, ilm_loci))
     if sb_ilm_hs_fp != 0:
         raise AssertionError(f"WT blank SampleB_ILM1 leaked {sb_ilm_hs_fp} hotspot FPs: {sb_ilm_fps}")
@@ -3656,7 +3686,9 @@ def _record_wt_negative_controls(
         and (k not in b7_pass_base or int(dict(zip(c[8].split(":"), c[9].split(":")))["VD"]) <= 2)
     ]
     b7_hs_fp = sum(1 for k in b7_fps if "HOTSPOT" in b7_m[k][7].split(";"))
-    b7_q = confusion_ratchet.compute_wt_blank_quadrants(dup_bed, b7_fps, b7_hs_fp, 100)
+    dup_bed_ivs = confusion_ratchet.parse_bed_intervals(dup_bed)
+    dup_total_loci = sum(len(ivs) for ivs in dup_bed_ivs.values())
+    b7_q = confusion_ratchet.compute_wt_blank_quadrants(dup_bed, b7_fps, b7_hs_fp, max(1, dup_total_loci))
     if b7_hs_fp != 0:
         raise AssertionError(f"WT blank SRR6109262 B7 leaked {b7_hs_fp} hotspot FPs: {b7_fps}")
     with metrics_lock:
@@ -3889,7 +3921,11 @@ def run_suite_wave6(
             p, ratchet_cells, metrics_lock,
             cell_id="rwd_hg002_2x250_euchr_off", cohort="GIAB_HG002_2x250_euchr", mode="simple",
             compat_tier="off", rtg_out_dir=odir_250_eu, truth_vcf_gz=hg2_250_truth, eval_bed=hg2_250_eval_bed,
-            input_files=[hg2_250_bam, hg2_truth_bed_all],
+            input_files=[
+                hg2_250_bam,
+                hg2_truth_bed_all,
+                os.path.join(g4, "hg002", "truth", "HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz"),
+            ],
         )
     if hg2_250_gt[3] < 0.92:
         raise AssertionError(f"HG002 2x250 multi-chrom euchromatic/acrocentric diploid GT F1 too low: {hg2_250_gt}")
@@ -4429,6 +4465,8 @@ def run_suite_tiling(
                 raise AssertionError(f"Gap 4 Switch 50 Tiled (100000) != Untiled (50000000) on {cname}")
             tile100k_checked += 1
         strict_passed += 1
+    if tile100k_checked != 4:
+        raise AssertionError(f"Gap 4 Switch 50 expected 4 100k==50k==untiled cohorts, checked {tile100k_checked}")
 
     # Gap 4 (#183 BamPreFilter): High-f --hotspot sub-threshold clinical rescue bypass retention across 4 real cohorts
     gap4_dir = os.path.join(p.work_tmp, "gap4_hotspot_bypass")
@@ -4461,15 +4499,19 @@ def run_suite_tiling(
             f"--hotspot={hg002_hs_vcf}", ("chr20", 10002161, "A", "T"),
         ),
     ]
+    bypass_checked = 0
     for bname, rfa, bpath, bargs, hs_flag, exp_k in bypass_cases:
         if not os.path.isfile(bpath):
-            continue
+            raise FileNotFoundError(f"Gap 4 BamPreFilter high-f hotspot bypass missing required cohort BAM: {bpath}")
         m_nohs = _index_vcf_by_key(cache.run_text(f"gap4_nohs_{bname}", rfa, bpath, bargs, audit=False))
         m_hs = _index_vcf_by_key(cache.run_text(f"gap4_hs_{bname}", rfa, bpath, [*bargs, hs_flag]))
         if exp_k in m_nohs or exp_k not in m_hs or m_hs[exp_k][6] != "PASS" or "HOTSPOT" not in m_hs[exp_k][7].split(";"):
             raise AssertionError(
                 f"Gap 4 BamPreFilter high-f hotspot bypass failed on {bname} at {exp_k}: no_hs={m_nohs.get(exp_k)}, hs={m_hs.get(exp_k)}"
             )
+        bypass_checked += 1
+    if bypass_checked != len(bypass_cases):
+        raise AssertionError(f"Gap 4 expected {len(bypass_cases)} hotspot bypass cohorts, checked {bypass_checked}")
 
     # Tracked bounded-horizon XFAIL checks (Findings 2 & 3: XPASS-loud if 0 diffs, FAIL if regressed)
     horizon_xfails = [
@@ -4510,11 +4552,11 @@ def run_suite_tiling(
         metrics["tiling"] = {
             "strict_pass": strict_passed,
             "tile100k_checked": tile100k_checked,
-            "gap4_hotspot_bypass_cohorts": len(bypass_cases),
+            "gap4_hotspot_bypass_cohorts": bypass_checked,
             "bounded_horizon_xfail": xfail_verified,
             "spill_lines": len(unspilled.splitlines()),
         }
-    print(f"  [PASS Tiling & Spill] {strict_passed}/7 strict multi-tile PASS ({tile100k_checked}/4 100k==50k==untiled, {len(bypass_cases)}/4 high-f hotspot bypass), {xfail_verified}/3 bounded-horizon XFAILs pinned, Spill==Unspilled ({len(unspilled.splitlines())} lines)")
+    print(f"  [PASS Tiling & Spill] {strict_passed}/7 strict multi-tile PASS ({tile100k_checked}/4 100k==50k==untiled, {bypass_checked}/{len(bypass_cases)} high-f hotspot bypass), {xfail_verified}/3 bounded-horizon XFAILs pinned, Spill==Unspilled ({len(unspilled.splitlines())} lines)")
 
 
 # =============================================================================

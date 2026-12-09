@@ -488,49 +488,55 @@ fn exercise_issue204_four_path_consensus_parity(ctrl: u8, mask64: u64, payload: 
             let mut r_cram = SamRecord::new();
             let got_feed =
                 query_region_iter(&bam_p, "chr1", Pos0(0), Pos0(ref_slice.len() as u32), &cfg)
-                    .ok()
-                    .and_then(|mut f| f.next_into(&mut r_feed).ok())
-                    .unwrap_or(false);
+                    .expect("BamFeed open on written fuzz BAM must succeed")
+                    .next_into(&mut r_feed)
+                    .expect("BamFeed read on written fuzz BAM must succeed");
             let got_cram =
                 query_region_iter(&cram_p, "chr1", Pos0(0), Pos0(ref_slice.len() as u32), &cfg)
-                    .ok()
-                    .and_then(|mut f| f.next_into(&mut r_cram).ok())
-                    .unwrap_or(false);
-            if got_feed && got_cram {
-                assert_eq!(
-                    r_sam.consensus_depth, r_feed.consensus_depth,
-                    "SAM != BamFeed consensus_depth"
-                );
-                assert_eq!(
-                    r_sam.duplex_both_strands, r_feed.duplex_both_strands,
-                    "SAM != BamFeed duplex"
-                );
-                assert_eq!(
-                    r_sam.consensus_mol_id, r_feed.consensus_mol_id,
-                    "SAM != BamFeed mol_id"
-                );
-                assert_eq!(
-                    r_sam.consensus_bases, r_feed.consensus_bases,
-                    "SAM != BamFeed consensus_bases"
-                );
+                    .expect("CRAM open on written fuzz CRAM must succeed")
+                    .next_into(&mut r_cram)
+                    .expect("CRAM read on written fuzz CRAM must succeed");
+            assert!(
+                got_feed,
+                "BamFeed dropped alignment record after SAM/BAM fixture succeeded"
+            );
+            assert!(
+                got_cram,
+                "CRAM reader dropped alignment record after SAM/BAM fixture succeeded"
+            );
+            assert_eq!(
+                r_sam.consensus_depth, r_feed.consensus_depth,
+                "SAM != BamFeed consensus_depth"
+            );
+            assert_eq!(
+                r_sam.duplex_both_strands, r_feed.duplex_both_strands,
+                "SAM != BamFeed duplex"
+            );
+            assert_eq!(
+                r_sam.consensus_mol_id, r_feed.consensus_mol_id,
+                "SAM != BamFeed mol_id"
+            );
+            assert_eq!(
+                r_sam.consensus_bases, r_feed.consensus_bases,
+                "SAM != BamFeed consensus_bases"
+            );
 
-                assert_eq!(
-                    r_sam.consensus_depth, r_cram.consensus_depth,
-                    "SAM != CRAM consensus_depth"
-                );
-                assert_eq!(
-                    r_sam.duplex_both_strands, r_cram.duplex_both_strands,
-                    "SAM != CRAM duplex"
-                );
-                assert_eq!(
-                    r_sam.consensus_mol_id, r_cram.consensus_mol_id,
-                    "SAM != CRAM mol_id"
-                );
-                assert_eq!(
-                    r_sam.consensus_bases, r_cram.consensus_bases,
-                    "SAM != CRAM consensus_bases"
-                );
-            }
+            assert_eq!(
+                r_sam.consensus_depth, r_cram.consensus_depth,
+                "SAM != CRAM consensus_depth"
+            );
+            assert_eq!(
+                r_sam.duplex_both_strands, r_cram.duplex_both_strands,
+                "SAM != CRAM duplex"
+            );
+            assert_eq!(
+                r_sam.consensus_mol_id, r_cram.consensus_mol_id,
+                "SAM != CRAM mol_id"
+            );
+            assert_eq!(
+                r_sam.consensus_bases, r_cram.consensus_bases,
+                "SAM != CRAM consensus_bases"
+            );
         }
     }
 }

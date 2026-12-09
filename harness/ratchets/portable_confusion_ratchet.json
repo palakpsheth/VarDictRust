@@ -56,12 +56,12 @@
       "quadrants": {
         "fn": 0,
         "fp": 0,
-        "tn_bases": 549,
-        "tn_sites": 549,
+        "tn_bases": 550,
+        "tn_sites": 550,
         "tp_baseline": 8,
         "tp_call": 8
       },
-      "truth_ref_bases": 12
+      "truth_ref_bases": 11
     },
     "portable_na24385_chr1_vardictjava": {
       "cell_kind": "truth",
@@ -77,12 +77,12 @@
       "quadrants": {
         "fn": 0,
         "fp": 1,
-        "tn_bases": 548,
-        "tn_sites": 548,
+        "tn_bases": 550,
+        "tn_sites": 549,
         "tp_baseline": 8,
         "tp_call": 8
       },
-      "truth_ref_bases": 12
+      "truth_ref_bases": 11
     },
     "portable_ont_stutter_off": {
       "cell_kind": "truth",

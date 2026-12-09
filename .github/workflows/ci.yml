@@ -165,10 +165,8 @@ jobs:
           python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py --phase pre-tag --verify-cargo-list --cargo-llvm-cov "${EXTRA_REL_FLAGS[@]}"
           python3 harness/perf_budget.py hg008-tier2 seqc2-exome-tier2 hg002-tier2 amplicon-tier2 hg008-cram-twin
           BASE_REF="${GITHUB_BASE_REF:-main}"
-          git fetch --no-tags --depth=1 origin "$BASE_REF" 2>/dev/null || true
-          if git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1; then
-            python3 harness/confusion_ratchet.py --verify-git-monotonic "origin/$BASE_REF"
-          fi
+          git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          python3 harness/confusion_ratchet.py --verify-git-monotonic "origin/$BASE_REF"
           dirty=$(git status --porcelain --ignore-submodules=untracked)
           if [ -n "$dirty" ]; then
             echo "ERROR: Working tree dirty after CI run:" >&2

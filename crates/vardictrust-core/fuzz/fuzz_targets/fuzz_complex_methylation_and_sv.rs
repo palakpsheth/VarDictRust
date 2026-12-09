@@ -33,7 +33,10 @@ use vardictrust_core::realign::{find_mm3, find_mm5};
 use vardictrust_core::reference::{LoadedRegion, Reference};
 use vardictrust_core::regions::Region;
 use vardictrust_core::run_with_writer;
-use vardictrust_core::sv::{collect_sa_split_candidates, find_all_sv_paths, SaVoteFilterSet};
+use vardictrust_core::sv::{
+    collect_sa_split_candidates, filter_all_sv_structures_with_config, find_all_sv_paths,
+    SaVoteFilterSet,
+};
 use vardictrust_core::types::{round_half_even, round_half_even_compat, Pos1};
 use vardictrust_core::util::{
     char_at, complement, join_ref, ref_bases, ref_bases_into, ref_bases_with, reverse_complement,
@@ -197,12 +200,16 @@ fn exercise_util_rounding_and_swar(payload: &[u8], real_ref: &[u8]) {
         .iter()
         .map(|&b| b"ACGTNacgtn"[usize::from(b) % 10])
         .collect();
+    let expected_rc: Vec<u8> = acgt_in
+        .iter()
+        .map(|&b| if b == b'n' { b'N' } else { b })
+        .collect();
     let mut rc = acgt_in.clone();
     reverse_complement(&mut rc);
     reverse_complement(&mut rc);
     assert_eq!(
-        rc, acgt_in,
-        "reverse_complement must be an involution on ACGTNacgtn"
+        rc, expected_rc,
+        "reverse_complement must be an involution on ACGTNacgtn (normalizing n -> N)"
     );
     for &b in b"ACGTacgt" {
         assert_eq!(complement(complement(b)), b);
@@ -554,12 +561,15 @@ fn exercise_methylation_and_bcf2_vcf(payload: &[u8], cpg_ref: &[u8], compat: Com
     );
     let probe_pos = (aln_start as i32) + i32::from(payload.get(4).copied().unwrap_or(10) % 40);
     let (sum_q, cnt_q) = idx.query_cis_window(probe_pos, &rec, &reference, "chr1");
+    let (sum_direct, cnt_direct) =
+        ReadCisCpGIndex::empty().query_cis_window(probe_pos, &rec, &reference, "chr1");
     assert!(sum_q <= cnt_q.saturating_mul(255));
+    assert!(sum_direct <= cnt_direct.saturating_mul(255));
     if let Some((sum_i, cnt_i)) = idx.query_indexed(probe_pos) {
         assert_eq!(
             (sum_i, cnt_i),
-            (sum_q, cnt_q),
-            "query_indexed disagreed with query_cis_window at pos={probe_pos} (window={CIS_CPG_WINDOW_BP})"
+            (sum_direct, cnt_direct),
+            "query_indexed disagreed with direct-scan fallback at pos={probe_pos} (window={CIS_CPG_WINDOW_BP})"
         );
     }
 
@@ -620,11 +630,13 @@ fn exercise_methylation_and_bcf2_vcf(payload: &[u8], cpg_ref: &[u8], compat: Com
         0
     };
 
+    let ref_missing = (v1.ref_fwd_cov + v1.ref_rev_cov) <= 0 || v1.ref_meth_cnt == 0;
+    let alt_missing = v1.pos_coverage <= 0 || v1.alt_meth_cnt == 0;
     let mut vcf_buf = String::with_capacity(256);
     if let SingleVcfEvent::Record(rec) =
         build_single_vcf_event(&mut vcf_buf, &v1, &region, &cfg, None)
     {
-        assert_bcf2_meth_invariants(rec.as_str(), v1.ref_meth_cnt == 0, v1.alt_meth_cnt == 0);
+        assert_bcf2_meth_invariants(rec.as_str(), ref_missing, alt_missing);
     }
 
     let mut v2 = v1.clone();
@@ -645,11 +657,7 @@ fn exercise_methylation_and_bcf2_vcf(payload: &[u8], cpg_ref: &[u8], compat: Com
         v2_ref_variant: None,
     };
     let paired = format_paired_vcf_record(&som, "chr1", &cfg);
-    assert_bcf2_meth_invariants(
-        paired.as_str(),
-        som.variant1.ref_meth_cnt == 0,
-        som.variant1.alt_meth_cnt == 0,
-    );
+    assert_bcf2_meth_invariants(paired.as_str(), ref_missing, alt_missing);
 }
 
 fn assert_bcf2_meth_invariants(line: &str, ref_missing: bool, alt_missing: bool) {
@@ -763,6 +771,20 @@ fn exercise_sv_sa_chaining(payload: &[u8], repeat_ref: &[u8], compat: CompatProf
         );
     }
     assert!(sa_seen.len() <= 4_096);
+    for cand in &sa_cands {
+        assert!(
+            cand.bp_lo > 0 && cand.bp_hi >= cand.bp_lo,
+            "invalid SA:Z SV breakpoint ordering: lo={}, hi={}",
+            cand.bp_lo,
+            cand.bp_hi
+        );
+        assert!(
+            cand.svlen >= 0 && cand.variation.cnt >= 1,
+            "invalid SA:Z SV stats: svlen={}, cnt={}",
+            cand.svlen,
+            cand.variation.cnt
+        );
+    }
 
     let ref_len = 2_048usize.min(repeat_ref.len());
     let mut reference = make_single_region_ref("chr1", 1, &repeat_ref[..ref_len]);
@@ -778,6 +800,33 @@ fn exercise_sv_sa_chaining(payload: &[u8], repeat_ref: &[u8], compat: CompatProf
     for pos in (p_start as i32)..=(p_start as i32 + 120) {
         vd.ref_coverage.insert(pos, 20);
     }
+    let bp3 = (p_start as i32) + 120;
+    let bp5 = (mate_pos as i32).min(ref_len as i32 - 32).max(bp3 + 10);
+    let mut sc3 = Sclip::new();
+    sc3.softp = bp3;
+    sc3.start = bp3;
+    sc3.end = bp3 + 30;
+    sc3.variation.cnt = 6;
+    sc3.variation.fwd = 3;
+    sc3.variation.rev = 3;
+    sc3.variation.qmean = 180.0;
+    sc3.variation.mqmean = 360.0;
+    sc3.sequence = Some(repeat_ref[..40].to_vec());
+    vd.soft_clips_3_end.insert(bp3, sc3);
+
+    let mut sc5 = Sclip::new();
+    sc5.softp = bp5;
+    sc5.start = bp5.saturating_sub(30);
+    sc5.end = bp5;
+    sc5.variation.cnt = 6;
+    sc5.variation.fwd = 3;
+    sc5.variation.rev = 3;
+    sc5.variation.qmean = 180.0;
+    sc5.variation.mqmean = 360.0;
+    sc5.sequence = Some(repeat_ref[40..80].to_vec());
+    vd.soft_clips_5_end.insert(bp5, sc5);
+
+    filter_all_sv_structures_with_config(&mut vd, &cfg);
     let mut chr_lens = HashMap::new();
     chr_lens.insert("chr1".to_string(), ref_len);
     let _ = find_all_sv_paths(
@@ -875,8 +924,11 @@ fn exercise_complex_ref_and_pileup_seam(
                 nm = 1;
             }
         } else if i == 6 {
-            // Conflicting 3' soft-clip terminating inside Complex span
+            // Conflicting 3' soft-clip terminating inside Complex span (mutate tail so CigarModifier cannot rescue it into M)
             let cut = (seam_pos + 1).saturating_sub(start1).clamp(8, r_len - 4);
+            for b in &mut seq[cut..] {
+                *b = flip_base(*b);
+            }
             cigar_ops = vec![
                 CigarOp::new(CigarKind::Match, cut),
                 CigarOp::new(CigarKind::SoftClip, r_len - cut),
@@ -884,6 +936,7 @@ fn exercise_complex_ref_and_pileup_seam(
         }
         // i == 7, 8: clean REF reads (i==8 reverse strand mate)
 
+        let p_flags = payload.get(1).copied().unwrap_or(0);
         let qlen = seq.len();
         let cigar: CigarBuf = cigar_ops.into_iter().collect();
         let flags = if i % 2 == 0 {
@@ -898,7 +951,7 @@ fn exercise_complex_ref_and_pileup_seam(
         if i == 6 {
             // Intra-contig SA:Z split-read chain exercising `find_all_sv_paths_with_sa` + Switch 49
             let sa_mate = (start1 + 140).min(ref_len.saturating_sub(24));
-            let sa_strand = if (ctrl & 2) == 0 { "+" } else { "-" };
+            let sa_strand = if (p_flags & 2) == 0 { "+" } else { "-" };
             fields.push((
                 Tag::new(b'S', b'A'),
                 BufValue::from(format!("chr1,{sa_mate},{sa_strand},20S28M,60,0;")),
@@ -953,6 +1006,7 @@ fn exercise_complex_ref_and_pileup_seam(
         return;
     }
 
+    let p_flags = payload.get(1).copied().unwrap_or(0);
     let somatic = (ctrl & 8) != 0;
     let pileup_mode = !somatic && (ctrl & 16) != 0;
     let mut cfg = Config {
@@ -978,14 +1032,18 @@ fn exercise_complex_ref_and_pileup_seam(
         fisher: somatic,
         methylation: !pileup_mode && (ctrl & 4) != 0,
         dedup: (ctrl & 64) != 0,
-        sv_min_len: if (ctrl & 2) == 0 { 100 } else { 1000 },
+        sv_min_len: if (p_flags & 2) == 0 { 100 } else { 1000 },
         min_reads: 2,
         vcf_min_vd: Some(VcfThreshold::new(2)),
         vcf_min_depth: Some(VcfThreshold::new(2)),
         ..Default::default()
     };
-    if !pileup_mode && !somatic && compat != COMPAT_VARDICTJAVA_1_8_3 && (ctrl & 1) != 0 {
-        cfg.preset = Some(WorkflowPreset::Hifi);
+    if !pileup_mode && !somatic && compat != COMPAT_VARDICTJAVA_1_8_3 && (p_flags & 1) != 0 {
+        cfg.preset = Some(if (p_flags & 4) == 0 {
+            WorkflowPreset::Hifi
+        } else {
+            WorkflowPreset::Ont
+        });
     }
     if !pileup_mode && (ctrl & 128) != 0 {
         cfg.orientation_bias = Some(OrientationBiasConfig::annotate());

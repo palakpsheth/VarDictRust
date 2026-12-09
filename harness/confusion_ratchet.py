@@ -80,12 +80,58 @@ EVIDENCE_TRUTH_CELLS: dict[str, tuple[str, str]] = {
 }
 
 
+_SHA_MEMO: dict[Path, str] = {}
+_SHACACHE_DISK: dict[Path, dict[str, str]] = {}
+
+
 def sha256_file(path: str | Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sha256_file_cached(path: str | Path, shacache_path: Path | None = None) -> str:
+    """Hash actual file content using an in-memory memo and optional stat-keyed disk cache."""
+    rp = Path(path).resolve()
+    if rp in _SHA_MEMO:
+        return _SHA_MEMO[rp]
+    st = rp.stat()
+    cache_key = f"{rp}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}"
+    if shacache_path is not None:
+        cp = shacache_path.resolve()
+        if cp not in _SHACACHE_DISK:
+            if cp.is_file():
+                try:
+                    loaded = json.loads(cp.read_text(encoding="utf-8"))
+                    _SHACACHE_DISK[cp] = loaded if isinstance(loaded, dict) else {}
+                except Exception:
+                    _SHACACHE_DISK[cp] = {}
+            else:
+                _SHACACHE_DISK[cp] = {}
+        hit = _SHACACHE_DISK[cp].get(cache_key)
+        if isinstance(hit, str) and SHA256_RE.match(hit):
+            _SHA_MEMO[rp] = hit
+            return hit
+    digest = sha256_file(rp)
+    _SHA_MEMO[rp] = digest
+    if shacache_path is not None:
+        cp = shacache_path.resolve()
+        _SHACACHE_DISK.setdefault(cp, {})[cache_key] = digest
+    return digest
+
+
+def union_interval_maps(
+    a: dict[str, list[tuple[int, int]]],
+    b: dict[str, list[tuple[int, int]]],
+) -> dict[str, list[tuple[int, int]]]:
+    out: dict[str, list[tuple[int, int]]] = {}
+    for chrom in set(a) | set(b):
+        merged = merge_intervals(list(a.get(chrom, ())) + list(b.get(chrom, ())))
+        if merged:
+            out[chrom] = merged
+    return out
 
 
 def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -232,11 +278,18 @@ def compute_rtg_quadrants(
     none_r = parsed["none"]
     bed_ivs = parse_bed_intervals(eval_bed)
     eval_bed_bases = interval_union_bases(bed_ivs)
-    truth_ref_bases = vcf_ref_span_in_bed(truth_vcf_gz, bed_ivs)
+    truth_ivs = intersect_intervals_with_bed(vcf_ref_intervals(truth_vcf_gz), bed_ivs)
+    truth_ref_bases = interval_union_bases(truth_ivs)
     fp_vcf = rtg_dir / "fp.vcf.gz"
-    fp_ref_span = vcf_ref_span_in_bed(fp_vcf, bed_ivs) if fp_vcf.is_file() else none_r["fp"]
-    tn_bases = max(0, (eval_bed_bases - truth_ref_bases) - fp_ref_span)
-    tn_sites = max(0, (eval_bed_bases - truth_ref_bases) - none_r["fp"])
+    if fp_vcf.is_file():
+        fp_ivs = intersect_intervals_with_bed(vcf_ref_intervals(fp_vcf), bed_ivs)
+        fp_ref_span = interval_union_bases(fp_ivs)
+        non_tn_bases = interval_union_bases(union_interval_maps(truth_ivs, fp_ivs))
+    else:
+        fp_ref_span = int(none_r["fp"])
+        non_tn_bases = truth_ref_bases + fp_ref_span
+    tn_bases = max(0, eval_bed_bases - non_tn_bases)
+    tn_sites = max(0, (eval_bed_bases - truth_ref_bases) - int(none_r["fp"]))
     quadrants: dict[str, int] = {
         "tp_baseline": int(none_r["tp_baseline"]),
         "tp_call": int(none_r["tp_call"]),
@@ -270,7 +323,8 @@ def compute_wt_blank_quadrants(
         fp_by_chrom.setdefault(chrom, []).append((st0, st0 + max(1, len(ref_a))))
     fp_ref_span = interval_union_bases(intersect_intervals_with_bed(fp_by_chrom, bed_ivs))
     tn_bases = max(0, eval_bed_bases - fp_ref_span)
-    tn_sites = max(0, int(total_control_loci) - int(fp_hotspot_wt))
+    tn_sites = max(0, int(total_control_loci) - len(fp_records))
+    tn_hotspot_loci = max(0, int(total_control_loci) - int(fp_hotspot_wt))
     return {
         "quadrants": {
             "tp_baseline": 0,
@@ -280,7 +334,7 @@ def compute_wt_blank_quadrants(
             "fp_hotspot_wt": int(fp_hotspot_wt),
             "tn_bases": int(tn_bases),
             "tn_sites": int(tn_sites),
-            "tn_hotspot_loci": int(tn_sites),
+            "tn_hotspot_loci": int(tn_hotspot_loci),
         },
         "eval_bed_bases": eval_bed_bases,
         "truth_ref_bases": 0,
@@ -366,21 +420,21 @@ def check_cell_against_ratchet(
     if not isinstance(obs_q, dict):
         return [f"{cid}: observed payload missing 'quadrants' dict"]
 
-    if verify_inputs and isinstance(observed_cell.get("input_sha256"), dict):
-        exp_in = expected_cell["input_sha256"]
-        obs_in = observed_cell["input_sha256"]
-        for k, want_sha in exp_in.items():
-            got_sha = obs_in.get(k)
-            if got_sha != want_sha:
-                errs.append(
-                    f"{cid}: input_sha256 mismatch for {k!r} (got {got_sha!r}, expected {want_sha!r})"
-                )
+    if verify_inputs:
+        obs_in = observed_cell.get("input_sha256")
+        if not isinstance(obs_in, dict) or not obs_in:
+            errs.append(f"{cid}: observed payload missing required non-empty 'input_sha256' dict")
+        else:
+            exp_in = expected_cell["input_sha256"]
+            for k, want_sha in exp_in.items():
+                got_sha = obs_in.get(k)
+                if got_sha != want_sha:
+                    errs.append(
+                        f"{cid}: input_sha256 mismatch for {k!r} (got {got_sha!r}, expected {want_sha!r})"
+                    )
 
     for qk, exp_v in exp_q.items():
         if qk not in obs_q:
-            # phased_tp may be omitted when optional external aardvark is absent, unless observed explicitly
-            if qk == "phased_tp" and observed_cell.get("aardvark_available") is False:
-                continue
             errs.append(f"{cid}: observed missing required quadrant {qk!r}")
             continue
         obs_v = obs_q[qk]
@@ -404,6 +458,16 @@ def check_cell_against_ratchet(
     return errs
 
 
+def _has_provenance_line(provenance_text: str, cid: str, token_pattern: str) -> bool:
+    """True iff a single line in golden/PROVENANCE cites whole-word `cid` AND matches `token_pattern`."""
+    cid_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(cid)}(?![A-Za-z0-9_])")
+    tok_re = re.compile(token_pattern, re.IGNORECASE)
+    for ln in provenance_text.splitlines():
+        if cid_re.search(ln) and tok_re.search(ln):
+            return True
+    return False
+
+
 def verify_monotonic_transition(
     base_data: dict[str, Any],
     head_data: dict[str, Any],
@@ -419,37 +483,55 @@ def verify_monotonic_transition(
 
     for cid, bcell in sorted(base_cells.items()):
         if cid not in head_cells:
-            has_prov = cid in provenance_text and any(
-                tok in provenance_text.lower() for tok in ("retire", "remove", "replace", "deprecat")
+            has_prov = _has_provenance_line(
+                provenance_text,
+                cid,
+                r"\b(?:retire\w*|remove\w*|replace\w*|deprecat\w*)\b",
             )
             if not has_prov:
                 errs.append(
-                    f"{label}[{cid}]: deleted ratchet cell without explicit retirement note in golden/PROVENANCE"
+                    f"{label}[{cid}]: deleted ratchet cell without same-line retirement note in golden/PROVENANCE"
                 )
             continue
 
         hcell = head_cells[cid]
+        b_pol = bcell["lock_policy"]
+        h_pol = hcell["lock_policy"]
+        policy_violated = False
+        if b_pol == "exact" and h_pol != "exact":
+            errs.append(f"{label}[{cid}]: forbidden lock_policy weakening 'exact' -> {h_pol!r}")
+            policy_violated = True
+        for meta_field in ("compat_tier", "cell_kind", "cohort", "mode"):
+            if bcell.get(meta_field) != hcell.get(meta_field):
+                errs.append(
+                    f"{label}[{cid}]: forbidden metadata mutation {meta_field!r} ({bcell.get(meta_field)!r} -> {hcell.get(meta_field)!r})"
+                )
+                policy_violated = True
+        if policy_violated:
+            continue
+
         b_sha = bcell.get("input_sha256") or {}
         h_sha = hcell.get("input_sha256") or {}
         inputs_changed = b_sha != h_sha
         if inputs_changed:
-            changed_digests = [
-                v for k, v in h_sha.items() if b_sha.get(k) != v
-            ]
-            cited_digest = any(
-                (d in provenance_text) or (d[:12] in provenance_text)
-                for d in changed_digests
-            )
-            if cid not in provenance_text or not cited_digest:
-                errs.append(
-                    f"{label}[{cid}]: input_sha256 changed without explicit provenance note citing cell ID and new SHA-256 in golden/PROVENANCE"
+            changed_entries = [(k, v) for k, v in h_sha.items() if b_sha.get(k) != v]
+            removed_keys = [k for k in b_sha if k not in h_sha]
+            all_changed_cited = all(
+                _has_provenance_line(
+                    provenance_text,
+                    cid,
+                    rf"(?:{re.escape(digest)}|{re.escape(digest[:12])})",
                 )
-            continue
-
-        b_pol = bcell["lock_policy"]
-        h_pol = hcell["lock_policy"]
-        if b_pol == "exact" and h_pol != "exact":
-            errs.append(f"{label}[{cid}]: forbidden lock_policy weakening 'exact' -> {h_pol!r}")
+                for _k, digest in changed_entries
+            )
+            all_removed_cited = all(
+                _has_provenance_line(provenance_text, cid, re.escape(rk))
+                for rk in removed_keys
+            )
+            if not all_changed_cited or not all_removed_cited:
+                errs.append(
+                    f"{label}[{cid}]: input_sha256 changed without same-line golden/PROVENANCE note citing cell ID plus every new/changed SHA-256 and removed input path"
+                )
             continue
 
         bq = bcell["quadrants"]
@@ -552,6 +634,14 @@ def _index_vcf_pass_keys(vcf_txt: str, *, require_somatic: bool = False) -> dict
     return out
 
 
+def _keys_to_intervals(keys: set[tuple[str, int, str, str]]) -> dict[str, list[tuple[int, int]]]:
+    raw: dict[str, list[tuple[int, int]]] = {}
+    for chrom, pos1, ref_a, _alt_a in keys:
+        st0 = max(0, pos1 - 1)
+        raw.setdefault(chrom, []).append((st0, st0 + max(1, len(ref_a))))
+    return {c: merge_intervals(ivs) for c, ivs in raw.items()}
+
+
 def _eval_portable_truth_cell(
     called_pass: dict[tuple[str, int, str, str], list[str]],
     truth_keys: set[tuple[str, int, str, str]],
@@ -561,9 +651,12 @@ def _eval_portable_truth_cell(
     tp_keys = called_keys & truth_keys
     fp_keys = called_keys - truth_keys
     fn_keys = truth_keys - called_keys
-    truth_ref_bases = sum(max(1, len(k[2])) for k in truth_keys)
-    fp_ref_span = sum(max(1, len(k[2])) for k in fp_keys)
-    tn_bases = max(0, (eval_bed_bases - truth_ref_bases) - fp_ref_span)
+    truth_ivs = _keys_to_intervals(truth_keys)
+    fp_ivs = _keys_to_intervals(fp_keys)
+    truth_ref_bases = interval_union_bases(truth_ivs)
+    fp_ref_span = interval_union_bases(fp_ivs)
+    non_tn_bases = interval_union_bases(union_interval_maps(truth_ivs, fp_ivs))
+    tn_bases = max(0, eval_bed_bases - non_tn_bases)
     tn_sites = max(0, (eval_bed_bases - truth_ref_bases) - len(fp_keys))
     return {
         "quadrants": {
@@ -843,11 +936,11 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
             for ln in loh_vcf.splitlines():
                 if ln and not ln.startswith("#"):
                     sp = ln.split("\t")
-                    if "STATUS=LikelyLOH" in sp[7] or "STATUS=StrongLOH" in sp[7]:
+                    if "STATUS=LikelyLOH;" in sp[7] or sp[7].endswith("STATUS=LikelyLOH"):
                         loh_map[(sp[0], int(sp[1]), sp[3], sp[4])] = sp
             loh_truth = {("21", 11057949, "T", "C"), ("21", 11074966, "T", "C")}
             loh_eval = _eval_portable_truth_cell(
-                {k: v for k, v in loh_map.items() if k in loh_truth},
+                loh_map,
                 loh_truth,
                 17301,
             )
@@ -1121,6 +1214,10 @@ def main(argv: list[str] | None = None) -> int:
         ).returncode == 0
         all_errs: list[str] = []
         statuses: list[str] = []
+        if not ref_ok:
+            all_errs.append(
+                f"base ref {base_ref!r} could not be resolved via `git rev-parse --verify` (fail-closed anti-tamper guard)"
+            )
         for rel in (PORTABLE_RATCHET_REL, RWD_RATCHET_REL):
             fpath = root_dir / rel
             if not fpath.is_file():
@@ -1132,7 +1229,6 @@ def main(argv: list[str] | None = None) -> int:
                 all_errs.extend(schema_errs)
                 continue
             if not ref_ok:
-                statuses.append(f"{rel.name}:schema-only({len(head_data['cells'])} cells; ref {base_ref!r} unavailable)")
                 continue
             exists_in_base, base_data = _git_show_json(root_dir, base_ref, rel)
             if not exists_in_base or base_data is None:

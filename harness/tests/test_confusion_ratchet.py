@@ -284,8 +284,34 @@ class TestConfusionRatchet(unittest.TestCase):
             self.assertEqual(wt_res["eval_bed_bases"], 200)
             self.assertEqual(wt_res["fp_ref_span"], 2)
             self.assertEqual(wt_res["quadrants"]["tn_bases"], 198)
-            self.assertEqual(wt_res["quadrants"]["tn_sites"], 25)
+            self.assertEqual(wt_res["quadrants"]["tn_sites"], 24)
+            self.assertEqual(wt_res["quadrants"]["tn_hotspot_loci"], 25)
             self.assertEqual(wt_res["quadrants"]["fp_hotspot_wt"], 0)
+
+            # Verify overlapping T ∩ F bases are NOT double-counted in compute_rtg_quadrants
+            with gzip.open(rtg_dir / "fp.vcf.gz", "wt", encoding="utf-8") as fh:
+                fh.write("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+                # Overlaps truth chr1:20 ACGTA [19, 24) on bases [22, 24) plus 1 new base [24, 25)
+                fh.write("chr1\t23\t.\tCCC\tC\t.\tPASS\t.\n")
+            ov = cr.compute_rtg_quadrants(rtg_dir, truth_gz, bed, phased_tp=2)
+            self.assertEqual(ov["truth_ref_bases"], 6)
+            self.assertEqual(ov["fp_ref_span"], 3)
+            # Union of truth (6 bp) and FP (3 bp with 2 bp overlap) = 7 bp -> tn_bases = 200 - 7 = 193
+            self.assertEqual(ov["quadrants"]["tn_bases"], 193)
+
+            # Verify _eval_portable_truth_cell uses interval union on overlapping truth & FP alleles
+            port_ov = cr._eval_portable_truth_cell(
+                called_pass={
+                    ("1", 10, "GTAT", "G"): [],
+                    ("1", 13, "T", "A"): [],
+                    ("1", 12, "AT", "A"): [],  # FP overlapping truth [9,13)
+                },
+                truth_keys={("1", 10, "GTAT", "G"), ("1", 13, "T", "A")},
+                eval_bed_bases=100,
+            )
+            # Truth union [9,13) ∪ [12,13) = 4 bp (not 5); FP [11,13) lies inside truth -> union = 4 bp
+            self.assertEqual(port_ov["truth_ref_bases"], 4)
+            self.assertEqual(port_ov["quadrants"]["tn_bases"], 96)
 
     def test_verify_git_monotonic_initial_seed_and_anti_tamper(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -356,11 +382,101 @@ class TestConfusionRatchet(unittest.TestCase):
             )
             self.assertEqual(cr.main(["--repo-root", str(repo), "--verify-git-monotonic", "main"]), 0)
 
-            # 7) Deleting a cell without retirement note in golden/PROVENANCE -> FAIL
+            # 7) Deleting a cell without same-line retirement note in golden/PROVENANCE -> FAIL
+            #    Even when "remove" appears on an UNRELATED line and cell ID appears on another line!
+            (repo / "golden" / "PROVENANCE").write_text(
+                "# Provenance log\nWe remove stale scratch files periodically.\nNote mentioning wt_blank_v13 in passing.\n",
+                encoding="utf-8",
+            )
             r_del = copy.deepcopy(r_data)
             del r_del["cells"]["wt_blank_v13"]
             r_path.write_text(json.dumps(r_del, indent=2) + "\n", encoding="utf-8")
             self.assertNotEqual(cr.main(["--repo-root", str(repo), "--verify-git-monotonic", "main"]), 0)
+
+            # 8) Same-line whole-word cell ID + retirement token in golden/PROVENANCE -> PASS
+            (repo / "golden" / "PROVENANCE").write_text(
+                "# Provenance log\nRetired wt_blank_v13 after panel refresh.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(cr.main(["--repo-root", str(repo), "--verify-git-monotonic", "main"]), 0)
+
+            # 9) Partial input_sha256 citation (2 changed inputs, only 1 cited) -> FAIL
+            sha_a = "e" * 64
+            sha_b = "d" * 64
+            r_part = copy.deepcopy(r_data)
+            r_part["cells"]["cohort_a_v13"]["input_sha256"]["cohort_a/eval.bed"] = sha_a
+            r_part["cells"]["cohort_a_v13"]["input_sha256"]["cohort_a/extra.bam"] = sha_b
+            r_path.write_text(json.dumps(r_part, indent=2) + "\n", encoding="utf-8")
+            (repo / "golden" / "PROVENANCE").write_text(
+                f"# Provenance log\nUpdated cohort_a_v13 eval.bed sha256={sha_a}\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(cr.main(["--repo-root", str(repo), "--verify-git-monotonic", "main"]), 0)
+
+            # 10) Removed input_sha256 key without provenance citation -> FAIL
+            r_rem_in = copy.deepcopy(r_data)
+            r_rem_in["cells"]["cohort_a_v13"]["input_sha256"] = {"cohort_a/new.bed": sha_a}
+            r_path.write_text(json.dumps(r_rem_in, indent=2) + "\n", encoding="utf-8")
+            self.assertNotEqual(cr.main(["--repo-root", str(repo), "--verify-git-monotonic", "main"]), 0)
+
+            # 11) Input SHA bump + lock_policy exact -> monotonic or metadata mutation -> FAIL even with provenance
+            r_meta = copy.deepcopy(r_data)
+            r_meta["cells"]["cohort_a_v12"]["input_sha256"]["cohort_a/eval.bed"] = sha_a
+            r_meta["cells"]["cohort_a_v12"]["compat_tier"] = "v1.3"
+            r_meta["cells"]["cohort_a_v12"]["lock_policy"] = "monotonic"
+            r_path.write_text(json.dumps(r_meta, indent=2) + "\n", encoding="utf-8")
+            (repo / "golden" / "PROVENANCE").write_text(
+                f"# Provenance log\nUpdated cohort_a_v12 eval.bed sha256={sha_a}\n",
+                encoding="utf-8",
+            )
+            self.assertNotEqual(cr.main(["--repo-root", str(repo), "--verify-git-monotonic", "main"]), 0)
+
+            # 12) Missing base_ref MUST fail closed (never exit 0 schema-only)
+            r_path.write_text(json.dumps(r_data, indent=2) + "\n", encoding="utf-8")
+            self.assertNotEqual(
+                cr.main(["--repo-root", str(repo), "--verify-git-monotonic", "refs/remotes/origin/nonexistent"]),
+                0,
+                "--verify-git-monotonic must fail closed when base_ref does not exist",
+            )
+
+    def test_observed_input_sha256_and_phased_tp_required(self):
+        ratchet = _make_sample_ratchet("rwd_clinical")
+        cell = ratchet["cells"]["cohort_a_v13"]
+        obs_no_sha = copy.deepcopy(cell)
+        del obs_no_sha["input_sha256"]
+        errs = cr.check_cell_against_ratchet("cohort_a_v13", cell, obs_no_sha, verify_inputs=True)
+        self.assertTrue(any("input_sha256" in e for e in errs), f"Missing input_sha256 must fail: {errs}")
+
+        obs_no_phased = copy.deepcopy(cell)
+        obs_no_phased["aardvark_available"] = False
+        del obs_no_phased["quadrants"]["phased_tp"]
+        errs_ph = cr.check_cell_against_ratchet("cohort_a_v13", cell, obs_no_phased, verify_inputs=True)
+        self.assertTrue(any("phased_tp" in e for e in errs_ph), f"Missing phased_tp must fail: {errs_ph}")
+
+    def test_aardvark_phase_summary_tsv_parser(self):
+        import verify_public_data as vpd  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tsv = pathlib.Path(tmpdir) / "phase_summary.tsv"
+            tsv.write_text(
+                "variant_type\tblock_count\tmetric_precision\tmetric_recall\tmetric_f1\n"
+                "SNP\t120\t0.9994\t0.9710\t0.9850\n"
+                "INDEL\t40\t0.9980\t0.9100\t0.9520\n"
+                "ALL\t160\t0.9992\t0.9640\t0.9813\n",
+                encoding="utf-8",
+            )
+            f1_v, pr_v = vpd.parse_aardvark_phase_summary(tsv)
+            self.assertAlmostEqual(f1_v, 0.9813)
+            self.assertAlmostEqual(pr_v, 0.9992)
+
+            bad_tsv = pathlib.Path(tmpdir) / "missing_all.tsv"
+            bad_tsv.write_text(
+                "variant_type\tmetric_precision\tmetric_f1\n"
+                "SNP\t0.9994\t0.9850\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                vpd.parse_aardvark_phase_summary(bad_tsv)
 
     def test_committed_portable_ratchet_schema_is_valid(self):
         p_path = ROOT_DIR / cr.PORTABLE_RATCHET_REL

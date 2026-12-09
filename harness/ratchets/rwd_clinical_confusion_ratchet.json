@@ -148,8 +148,8 @@
       "fp_ref_span": 3389,
       "input_sha256": {
         "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b",
-        "scratch/g4/v120/ffpe/FFX_IL_N_24h_2.slice.bam.bai": "92a19f477abe8bd5b548726bec7567639a2ebaf3ba55d5b3a1e32bbc48e80bf8",
-        "scratch/g4/v120/ffpe/FFX_IL_T_24h_1.slice.bam.bai": "f7d8e257be950d4fa5c3a7954f62a4ef3229736c95bca3a29b6a541892f89711",
+        "scratch/g4/v120/ffpe/FFX_IL_N_24h_2.slice.bam": "b530fa32f6987d0a202170f788183413cf4aac3b7aa8ee5fe0e1ac292d471f03",
+        "scratch/g4/v120/ffpe/FFX_IL_T_24h_1.slice.bam": "575e4682743fee1c46af1535b675339d6f7e7a9eae9a547f258915b1bf43c248",
         "scratch/g4/v120/ffpe/eval.bed": "645ef1f87e304392d2f99c5910bba73ac92903150e76a52a36ad2f09e029fdd8"
       },
       "lock_policy": "monotonic",
@@ -180,7 +180,7 @@
       "quadrants": {
         "fn": 0,
         "fp": 4,
-        "tn_bases": 15499,
+        "tn_bases": 15500,
         "tn_sites": 15499,
         "tp_baseline": 13,
         "tp_call": 13
@@ -217,7 +217,7 @@
       "eval_bed_bases": 1473704,
       "fp_ref_span": 204,
       "input_sha256": {
-        "scratch/g4/hg002/HG002.chr20.bam.bai": "322e2c3f7dca178c59133b0c6b55fc3fa6b9039888b6c672e9f9abd903248449",
+        "scratch/g4/hg002/HG002.chr20.bam": "d58b5b5845a73379380d8e4d9cd40692664ff995e13b16b49527fb17c737fd14",
         "scratch/g4/hg002/eval.bed": "df8cc38f4a269c0923120abf1d4f4429fc2fc92e55e6a5eda23468b5ec6e1bb1",
         "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f"
       },
@@ -226,7 +226,7 @@
       "quadrants": {
         "fn": 66,
         "fp": 105,
-        "tn_bases": 1470673,
+        "tn_bases": 1470793,
         "tn_sites": 1470772,
         "tp_baseline": 2191,
         "tp_call": 2179
@@ -240,7 +240,8 @@
       "eval_bed_bases": 1735037,
       "fp_ref_span": 673,
       "input_sha256": {
-        "scratch/g4/hg002/HG002.GRCh38.2x250.bam.bai": "723f69de14b8adbbf1a60f23f9af007310011b51b13ee01d18a2a8daf7282f36",
+        "scratch/g4/hg002/HG002.GRCh38.2x250.bam": "5a370b1da0b9fb899ef35fd3d6e89545c4349c4ff37f5c0619ec708ddc19c88a",
+        "scratch/g4/hg002/truth/HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz": "adb4d4a50048aa13353a06b84fcfcbca09a5d17525efaa4cea44f8822e81175c",
         "scratch/g4/hg002/truth/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed": "fba9a57c36ec88e5d14ea3e259c8866c7935f4998d3ec0fa2d6c3962da5b5575"
       },
       "lock_policy": "monotonic",
@@ -248,7 +249,7 @@
       "quadrants": {
         "fn": 228,
         "fp": 163,
-        "tn_bases": 1730669,
+        "tn_bases": 1730890,
         "tn_sites": 1731179,
         "tp_baseline": 2825,
         "tp_call": 2766
@@ -271,7 +272,7 @@
       "quadrants": {
         "fn": 1,
         "fp": 4,
-        "tn_bases": 12905,
+        "tn_bases": 12907,
         "tn_sites": 12908,
         "tp_baseline": 13,
         "tp_call": 13
@@ -319,7 +320,7 @@
         "fn": 45,
         "fp": 77,
         "phased_tp": 2152,
-        "tn_bases": 1470692,
+        "tn_bases": 1470766,
         "tn_sites": 1470800,
         "tp_baseline": 2212,
         "tp_call": 2201
@@ -358,7 +359,7 @@
       "fp_ref_span": 24062,
       "input_sha256": {
         "scratch/g4/hg002/truth/truth.vcf.gz": "79073fe4fecad6699d7fa509a0b3f54529f157d1e9adb5562700fec693638f4f",
-        "scratch/g4/v120/ont/HG002.ont_ul.chr20_10_11p5M.bam.bai": "358b2321b562306342c1f26347dc7c72dd6bcfdebeac94e407a26beb3c358121",
+        "scratch/g4/v120/ont/HG002.ont_ul.chr20_10_11p5M.bam": "e582796c2347b9a026ad4e297ea33da7fda86e4245219c1426c4217a48bcf55c",
         "scratch/g4/v120/ont/hg002_eval.bed": "956dd3104648125153fa912d69ded6717b2e1759d7a0c0d48ecdfe99f7525f31"
       },
       "lock_policy": "monotonic",
@@ -367,7 +368,7 @@
         "fn": 1155,
         "fp": 11682,
         "phased_tp": 955,
-        "tn_bases": 1446815,
+        "tn_bases": 1447504,
         "tn_sites": 1459195,
         "tp_baseline": 1102,
         "tp_call": 1096
@@ -390,7 +391,7 @@
       "quadrants": {
         "fn": 24,
         "fp": 36,
-        "tn_bases": 484383,
+        "tn_bases": 484428,
         "tn_sites": 484417,
         "tp_baseline": 1031,
         "tp_call": 1025
@@ -413,7 +414,7 @@
       "quadrants": {
         "fn": 468,
         "fp": 4540,
-        "tn_bases": 475250,
+        "tn_bases": 475573,
         "tn_sites": 479913,
         "tp_baseline": 587,
         "tp_call": 581
@@ -451,7 +452,7 @@
       "fp_ref_span": 94,
       "input_sha256": {
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz": "3687da3e5322aa4934864332b66be4d00273d7af20c19c2c9624be25218d47fa",
-        "scratch/g4/v120/ont/HG008-N.ont.chr20_10_11p5M.bam.bai": "99f5e33dadd75c6900cea1c93213f77686e7c3946643364b7efc5bc7725d4e0f",
+        "scratch/g4/v120/ont/HG008-N.ont.chr20_10_11p5M.bam": "ef1cb043cc0c31b98280e0e21214ef95ac8aceb9aca9322de35ecad3dcf09132",
         "scratch/g4/v120/ont/HG008-T.ont.chr20_10_11p5M.bam": "514782c724fb4551ecd3fda3a9692da80faa013d44e11ad1c42beec6fd769635",
         "scratch/g4/v120/ont/hg008_v04_eval.bed": "aa55d557789d0cdd910af4e132735ed394b0c7343b2b304e21b700c3534e51ea"
       },
@@ -460,7 +461,7 @@
       "quadrants": {
         "fn": 2,
         "fp": 24,
-        "tn_bases": 1498670,
+        "tn_bases": 1498671,
         "tn_sites": 1498740,
         "tp_baseline": 2,
         "tp_call": 2
@@ -474,8 +475,8 @@
       "eval_bed_bases": 712832,
       "fp_ref_span": 1634,
       "input_sha256": {
-        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
-        "scratch/g4/hg008/HG008-T.slice.bam.bai": "52cf6171894e038fc88478aafffeae976c8343766ef89ebc38b16b864fbff584",
+        "scratch/g4/hg008/HG008-N.slice.bam": "f72c7afd6b1358ca28ef12b157053acf95c157b55a6c33d8e01906c5b73c8a9a",
+        "scratch/g4/hg008/HG008-T.slice.bam": "f20dd728ee88102c4a13acc97fa2f585f797647f7007c665dfae05120a3e377d",
         "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_all.bed": "c6100933430322eb62c64e826a349c1861e26a029853502bd247f86d27e22726",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_tumorvariants.vcf.gz": "6ff5b215e0dc634c85da6164cffbd5790233258fcc48c88a598331430b061cad"
@@ -485,7 +486,7 @@
       "quadrants": {
         "fn": 27,
         "fp": 172,
-        "tn_bases": 710959,
+        "tn_bases": 710975,
         "tn_sites": 712421,
         "tp_baseline": 122,
         "tp_call": 112
@@ -499,8 +500,8 @@
       "eval_bed_bases": 712832,
       "fp_ref_span": 1876,
       "input_sha256": {
-        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
-        "scratch/g4/hg008/HG008-T.slice.bam.bai": "52cf6171894e038fc88478aafffeae976c8343766ef89ebc38b16b864fbff584",
+        "scratch/g4/hg008/HG008-N.slice.bam": "f72c7afd6b1358ca28ef12b157053acf95c157b55a6c33d8e01906c5b73c8a9a",
+        "scratch/g4/hg008/HG008-T.slice.bam": "f20dd728ee88102c4a13acc97fa2f585f797647f7007c665dfae05120a3e377d",
         "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_all.bed": "c6100933430322eb62c64e826a349c1861e26a029853502bd247f86d27e22726",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.3_tumorvariants.vcf.gz": "6ff5b215e0dc634c85da6164cffbd5790233258fcc48c88a598331430b061cad"
@@ -510,7 +511,7 @@
       "quadrants": {
         "fn": 27,
         "fp": 198,
-        "tn_bases": 710717,
+        "tn_bases": 710756,
         "tn_sites": 712395,
         "tp_baseline": 122,
         "tp_call": 112
@@ -524,8 +525,8 @@
       "eval_bed_bases": 712097,
       "fp_ref_span": 1627,
       "input_sha256": {
-        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
-        "scratch/g4/hg008/HG008-T.slice.bam.bai": "52cf6171894e038fc88478aafffeae976c8343766ef89ebc38b16b864fbff584",
+        "scratch/g4/hg008/HG008-N.slice.bam": "f72c7afd6b1358ca28ef12b157053acf95c157b55a6c33d8e01906c5b73c8a9a",
+        "scratch/g4/hg008/HG008-T.slice.bam": "f20dd728ee88102c4a13acc97fa2f585f797647f7007c665dfae05120a3e377d",
         "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed": "fb4a5600bb8abc61e2394aa4f5b5abe7e5c5c199a0a2dc2a94bf9a5e8fd616c4",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz": "3687da3e5322aa4934864332b66be4d00273d7af20c19c2c9624be25218d47fa"
@@ -535,7 +536,7 @@
       "quadrants": {
         "fn": 24,
         "fp": 167,
-        "tn_bases": 710244,
+        "tn_bases": 710257,
         "tn_sites": 711704,
         "tp_baseline": 118,
         "tp_call": 109
@@ -549,8 +550,8 @@
       "eval_bed_bases": 712097,
       "fp_ref_span": 1869,
       "input_sha256": {
-        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
-        "scratch/g4/hg008/HG008-T.slice.bam.bai": "52cf6171894e038fc88478aafffeae976c8343766ef89ebc38b16b864fbff584",
+        "scratch/g4/hg008/HG008-N.slice.bam": "f72c7afd6b1358ca28ef12b157053acf95c157b55a6c33d8e01906c5b73c8a9a",
+        "scratch/g4/hg008/HG008-T.slice.bam": "f20dd728ee88102c4a13acc97fa2f585f797647f7007c665dfae05120a3e377d",
         "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed": "fb4a5600bb8abc61e2394aa4f5b5abe7e5c5c199a0a2dc2a94bf9a5e8fd616c4",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz": "3687da3e5322aa4934864332b66be4d00273d7af20c19c2c9624be25218d47fa"
@@ -560,7 +561,7 @@
       "quadrants": {
         "fn": 24,
         "fp": 192,
-        "tn_bases": 710002,
+        "tn_bases": 710038,
         "tn_sites": 711679,
         "tp_baseline": 118,
         "tp_call": 109
@@ -620,8 +621,8 @@
       "eval_bed_bases": 455937,
       "fp_ref_span": 695,
       "input_sha256": {
-        "scratch/g4/seqc2/HCC1395.bam.bai": "b4e4236f5b1434c8da5ac8a531e674ebc45677e5c322b6dd9bcbcbf5104dfc4d",
-        "scratch/g4/seqc2/HCC1395BL.bam.bai": "ba0133e602118cffeb0d6156f22c338105a8dbb5976c785193dc1c13253a6d88",
+        "scratch/g4/seqc2/HCC1395.bam": "1f4ed2848dd37fcf991b52f38487dcc233784d9ac15b5f02af0bf277c9495120",
+        "scratch/g4/seqc2/HCC1395BL.bam": "caab8335824e93979f9ddb7895fa69ea21d5791ffdc276714ed807085aee29cb",
         "scratch/g4/seqc2/eval.bed": "831e272012bfb3f2a9fe6d4022e3d622e7d46162c1cfddf1dd9ae382712b3180",
         "scratch/g4/seqc2/slices.bed": "70f4ddfa5adfd3665596f5aba62729f6713ac50fe9f0bb9b6da9c3442433fc39",
         "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b"
@@ -645,8 +646,8 @@
       "eval_bed_bases": 455937,
       "fp_ref_span": 598,
       "input_sha256": {
-        "scratch/g4/seqc2/HCC1395.bam.bai": "b4e4236f5b1434c8da5ac8a531e674ebc45677e5c322b6dd9bcbcbf5104dfc4d",
-        "scratch/g4/seqc2/HCC1395BL.bam.bai": "ba0133e602118cffeb0d6156f22c338105a8dbb5976c785193dc1c13253a6d88",
+        "scratch/g4/seqc2/HCC1395.bam": "1f4ed2848dd37fcf991b52f38487dcc233784d9ac15b5f02af0bf277c9495120",
+        "scratch/g4/seqc2/HCC1395BL.bam": "caab8335824e93979f9ddb7895fa69ea21d5791ffdc276714ed807085aee29cb",
         "scratch/g4/seqc2/eval.bed": "831e272012bfb3f2a9fe6d4022e3d622e7d46162c1cfddf1dd9ae382712b3180",
         "scratch/g4/seqc2/slices.bed": "70f4ddfa5adfd3665596f5aba62729f6713ac50fe9f0bb9b6da9c3442433fc39",
         "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b"
@@ -670,7 +671,7 @@
       "eval_bed_bases": 2490367,
       "fp_ref_span": 0,
       "input_sha256": {
-        "scratch/g4/seqc2/HCC1395BL.bam.bai": "ba0133e602118cffeb0d6156f22c338105a8dbb5976c785193dc1c13253a6d88",
+        "scratch/g4/seqc2/HCC1395BL.bam": "caab8335824e93979f9ddb7895fa69ea21d5791ffdc276714ed807085aee29cb",
         "scratch/g4/seqc2/slices.bed": "70f4ddfa5adfd3665596f5aba62729f6713ac50fe9f0bb9b6da9c3442433fc39",
         "scratch/g4/seqc2/truth/truth.vcf.gz": "51651db5dcefd994e7c07c7abe371b0e00427b2f9ad903d6a36872128b640a1b"
       },
@@ -695,7 +696,7 @@
       "eval_bed_bases": 4027931,
       "fp_ref_span": 45,
       "input_sha256": {
-        "scratch/g4/hg008/HG008-N.slice.bam.bai": "3fe69178961a78a197269d0ecba96637658d7b50e3a05dd479d1c3609b854ef3",
+        "scratch/g4/hg008/HG008-N.slice.bam": "f72c7afd6b1358ca28ef12b157053acf95c157b55a6c33d8e01906c5b73c8a9a",
         "scratch/g4/hg008/slices.bed": "c74cc51b8d67b96e5544e456cb831338cdcabdb4f1abdb80a88e58a03c0110f4",
         "scratch/g4/hg008/truth/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz": "3687da3e5322aa4934864332b66be4d00273d7af20c19c2c9624be25218d47fa"
       },
@@ -707,7 +708,7 @@
         "fp_hotspot_wt": 0,
         "tn_bases": 4027886,
         "tn_hotspot_loci": 900,
-        "tn_sites": 900,
+        "tn_sites": 889,
         "tp_baseline": 0,
         "tp_call": 0
       },
@@ -780,8 +781,8 @@
         "fp": 0,
         "fp_hotspot_wt": 0,
         "tn_bases": 3700,
-        "tn_hotspot_loci": 100,
-        "tn_sites": 100,
+        "tn_hotspot_loci": 5,
+        "tn_sites": 5,
         "tp_baseline": 0,
         "tp_call": 0
       },
