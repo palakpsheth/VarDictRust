@@ -1,5 +1,5 @@
 {% set name = "vardictrust" %}
-{% set version = "1.2.1" %}
+{% set version = "1.3.0" %}
 
 package:
   name: {{ name|lower }}
@@ -7,7 +7,7 @@ package:
 
 source:
   url: https://github.com/palakpsheth/VarDictRust/archive/refs/tags/v{{ version }}.tar.gz
-  sha256: d6744c0ef10cfb4fbd12e3626c0f0e781a242ca518e201def38077578ce132c4
+  sha256: 74ee62e2ed8f2dbdc4c4bf5e14ecc111c20821ce28d36ddfd9fdc3a3a60abf7c
 
 build:
   number: 0
@@ -43,9 +43,9 @@ about:
     MIT-licensed binary with bounded-memory WGS tiling, default byte-identical
     VarDictJava v1.8.3 parity on valid inputs (--compat=vardictjava), native
     multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off
-    (--compat=v1.1|v1.2|off) correctness, SV, SAM =/X (--eqx), and
+    (--compat=v1.1|v1.2|v1.3|off) correctness, SV, SAM =/X (--eqx), and
     fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop fixes
-    (53 switches), short- and long-read workflow presets
+    (56 switches), short- and long-read workflow presets
     (--preset wgs|wes|amplicon|ctdna|hifi|ont), --hotspot rescue,
     --orientation-bias FFPE/8-oxoG filtering, --noise-model polymer-stutter
     filtering, --methylation cis-CpG annotation, --amplicon-single-primer

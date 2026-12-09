@@ -1602,7 +1602,30 @@ class TestRepoAgentSkills(unittest.TestCase):
             # Bioconda meta.yaml version-gated switch-count & --compat description check (1.2.1 vs 1.3.0+):
             bc_dir = fake_root / "packaging" / "bioconda" / "recipes" / "vardictrust"
             bc_dir.mkdir(parents=True, exist_ok=True)
-            meta_121 = META_PATH.read_text(encoding="utf-8")
+            meta_raw = META_PATH.read_text(encoding="utf-8")
+            meta_121 = re.sub(
+                r'\{%\s*set\s+version\s*=\s*"[^"]+"\s*%\}',
+                '{% set version = "1.2.1" %}',
+                meta_raw,
+                count=1,
+            )
+            meta_121 = re.sub(
+                r"\(--compat=v1\.[^)]+\)",
+                "(--compat=v1.1|v1.2|off)",
+                meta_121,
+                count=1,
+            )
+            meta_121 = re.sub(
+                r"\(\d+ switches\)",
+                "(53 switches)",
+                meta_121,
+                count=1,
+            )
+            self.assertIn('{% set version = "1.2.1" %}', meta_121)
+            self.assertIn("(--compat=vardictjava)", meta_121)
+            self.assertIn("(--compat=v1.1|v1.2|off)", meta_121)
+            self.assertIn("(53 switches)", meta_121)
+            self.assertNotIn("(--compat=v1.1|v1.2|v1.3|off)", meta_121)
             (bc_dir / "meta.yaml").write_text(meta_121, encoding="utf-8")
             bc_121_errs: list[str] = []
             mod.check_bioconda_meta_surface(fake_root, "1.2.1", bc_121_errs)
