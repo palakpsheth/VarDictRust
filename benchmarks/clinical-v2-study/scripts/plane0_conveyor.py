@@ -23,6 +23,7 @@ import datetime
 import fcntl
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -1188,22 +1189,25 @@ def build_fgumi_serialized_steps(
         fq_inputs: Sequence[pathlib.Path] = (r1_gz, r2_gz, r3_gz)
         interleaved = False
     else:
-        interleaved_gz = work_dir / "00_interleaved.fq.gz"
+        r1_gz = work_dir / "00_fg_r1.fq.gz"
+        r2_gz = work_dir / "00_fg_r2.fq.gz"
         dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} "
             f"--split-spot --stdout -m 100MB "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' "
             f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
-            f"{shlex.quote(pigz)} -1 -p 4 > {shlex.quote(str(interleaved_gz))}"
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
+            f"_demux-spots-gz --count 2 "
+            f"--outputs {shlex.quote(str(r1_gz))} {shlex.quote(str(r2_gz))}"
         )
         dump_step = PipelineStep(
-            label="fasterq_dump_stdout_pigz",
+            label="fasterq_dump_pair_demux_gz",
             shell_cmd=dump_shell,
             unlink_paths=(sra_path,),
         )
-        fq_inputs = (interleaved_gz,)
-        interleaved = True
+        fq_inputs = (r1_gz, r2_gz)
+        interleaved = False
 
     tail_steps = _build_post_fq_fgumi_steps(
         recipe=recipe,
@@ -1272,6 +1276,7 @@ def build_sra_align_steps(
     elif recipe == "SRA_STREAM_MINIMAP2_SR_CRAM":
         mm2 = _resolve_tool("minimap2", env)
         mm2_fq_gz = work_dir / "00_mm2_sr.fq.gz"
+        mm2_split_prefix = work_dir / "mm2_sr_split"
         frag_flag = "--frag=yes " if paired else ""
         dump_shell = (
             f"set -euo pipefail; "
@@ -1282,15 +1287,17 @@ def build_sra_align_steps(
         steps.append(PipelineStep(label="sra_mm2_sr_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
         align_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(mm2)} -ax sr {frag_flag}-t 4 -I 1G -K 100M -Y -R {shlex.quote(rg_str)} "
+            f"{shlex.quote(mm2)} -ax sr {frag_flag}--eqx --split-prefix={shlex.quote(str(mm2_split_prefix))} "
+            f"-t 4 -I 1G -K 100M -Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_fq_gz))} | "
-            f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
+            f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
         )
         steps.append(PipelineStep(label="sra_mm2_sr_align", shell_cmd=align_shell, unlink_paths=(mm2_fq_gz,)))
 
     elif recipe == "SRA_MINIMAP2_SPLICE_CRAM":
         mm2 = _resolve_tool("minimap2", env)
         mm2_splice_gz = work_dir / "00_mm2_splice.fq.gz"
+        mm2_split_prefix = work_dir / "mm2_sp_split"
         dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
@@ -1300,16 +1307,22 @@ def build_sra_align_steps(
         steps.append(PipelineStep(label="sra_mm2_splice_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
         align_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(mm2)} -ax splice:hq -uf -t 4 -I 1G -K 100M -Y -R {shlex.quote(rg_str)} "
+            f"{shlex.quote(mm2)} -ax splice:hq -uf --eqx --split-prefix={shlex.quote(str(mm2_split_prefix))} "
+            f"-t 4 -I 1G -K 100M -Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_splice_gz))} | "
-            f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
+            f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
         )
         steps.append(PipelineStep(label="sra_mm2_splice_align", shell_cmd=align_shell, unlink_paths=(mm2_splice_gz,)))
 
     elif recipe == "SRA_HISAT2_CRAM":
         hisat2 = _resolve_tool("hisat2", env)
+        ref_fai = pathlib.Path(str(ref_fasta) + ".fai")
         r1_gz = work_dir / "00_rna_1.fq.gz"
         r2_gz = work_dir / "00_rna_2.fq.gz"
+        remap_pipe = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
+            f"_remap-sam-to-fai --fai {shlex.quote(str(ref_fai))}"
+        )
         if paired:
             demux = (
                 f"set -euo pipefail; "
@@ -1323,7 +1336,8 @@ def build_sra_align_steps(
                 f"set -euo pipefail; "
                 f"{shlex.quote(hisat2)} -p 4 --dta --rg-id {shlex.quote(library_id)} --rg SM:{shlex.quote(sample_name)} "
                 f"-x {shlex.quote(str(align_index))} -1 {shlex.quote(str(r1_gz))} -2 {shlex.quote(str(r2_gz))} | "
-                f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
+                f"{remap_pipe} | "
+                f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
             )
             steps.append(PipelineStep(label="hisat2_align_pe", shell_cmd=hs_shell, unlink_paths=(r1_gz, r2_gz)))
         else:
@@ -1338,7 +1352,8 @@ def build_sra_align_steps(
                 f"set -euo pipefail; "
                 f"{shlex.quote(hisat2)} -p 4 --dta --rg-id {shlex.quote(library_id)} --rg SM:{shlex.quote(sample_name)} "
                 f"-x {shlex.quote(str(align_index))} -U {shlex.quote(str(r1_gz))} | "
-                f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
+                f"{remap_pipe} | "
+                f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
             )
             steps.append(PipelineStep(label="hisat2_align_se", shell_cmd=hs_shell, unlink_paths=(r1_gz,)))
 
@@ -1351,7 +1366,7 @@ def build_sra_align_steps(
             f"set -euo pipefail; "
             f"{shlex.quote(samdump)} -u {shlex.quote(str(sra_path))} | "
             f"{shlex.quote(samtools)} collate -@ 2 -u -O - {shlex.quote(str(col_prefix))} | "
-            f"{shlex.quote(samtools)} fastq -@ 2 -T RX,QX,MI -N - | "
+            f"{shlex.quote(samtools)} fastq -@ 2 -T RX,QX,MI -N -0 /dev/null -s /dev/null - | "
             f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(rx_fq_gz))}"
         )
         steps.append(PipelineStep(label="samdump_rx_to_gz", shell_cmd=dump_rx, unlink_paths=(sra_path,)))
@@ -1494,31 +1509,244 @@ def run_fgumi_from_interleaved_fq_gz(
     return execute_serialized_steps(steps, work_dir=work_dir, env=env, supervisor=supervisor, event_log=event_log)
 
 
-def _demux_spots_to_gzip(spot_count: int, out_paths: Sequence[pathlib.Path]) -> int:
-    """Stream 4-line FASTQ records from stdin into N gzipped files with zero uncompressed disk I/O."""
+def _parse_spot_header_index(header_line: bytes) -> tuple[str, int] | None:
+    """Parse '@<spot_key>/<ri>' from fasterq-dump deflines, returning (spot_key, ri) or None."""
+    tok = header_line.decode("ascii", errors="replace").strip().split()[0]
+    if not tok.startswith("@") or "/" not in tok:
+        return None
+    spot_key, suffix = tok[1:].rsplit("/", 1)
+    if not spot_key or not suffix.isdigit():
+        return None
+    ri = int(suffix)
+    if ri < 1:
+        return None
+    return spot_key, ri
+
+
+def _demux_spots_to_gzip(
+    spot_count: int,
+    out_paths: Sequence[pathlib.Path],
+    in_stream: io.BufferedIOBase | Any | None = None,
+) -> int:
+    """Stream 4-line FASTQ records into N gzipped files with spot-ID synchronization and zero disk temp."""
     if len(out_paths) != spot_count or spot_count < 1:
         raise ValueError(f"Expected {spot_count} outputs, got {len(out_paths)}")
+    src = in_stream if in_stream is not None else sys.stdin.buffer
     handles = [gzip.open(p, "wb", compresslevel=1) for p in out_paths]
     try:
-        rec_idx = 0
+        total_records = 0
+        emitted_tuples = 0
+        spot_mode: bool | None = None
+        cur_spot: str | None = None
+        spot_buf: dict[int, tuple[bytes, bytes, bytes, bytes]] = {}
+
+        def _flush_spot() -> None:
+            nonlocal emitted_tuples
+            if not spot_buf:
+                return
+            if all(
+                idx in spot_buf and len(spot_buf[idx][1].strip()) > 0
+                for idx in range(1, spot_count + 1)
+            ):
+                for idx in range(1, spot_count + 1):
+                    fh = handles[idx - 1]
+                    for part in spot_buf[idx]:
+                        fh.write(part)
+                emitted_tuples += 1
+            spot_buf.clear()
+
         while True:
-            l1 = sys.stdin.buffer.readline()
+            l1 = src.readline()
             if not l1:
                 break
-            l2 = sys.stdin.buffer.readline()
-            l3 = sys.stdin.buffer.readline()
-            l4 = sys.stdin.buffer.readline()
+            l2 = src.readline()
+            l3 = src.readline()
+            l4 = src.readline()
             if not l4:
                 raise RuntimeError("Truncated 4-line FASTQ record on stdin during spot demux")
-            fh = handles[rec_idx % spot_count]
-            fh.write(l1)
-            fh.write(l2)
-            fh.write(l3)
-            fh.write(l4)
-            rec_idx += 1
+            if spot_mode is None:
+                spot_mode = _parse_spot_header_index(l1) is not None
+            if spot_mode:
+                parsed = _parse_spot_header_index(l1)
+                if parsed is None:
+                    raise RuntimeError(f"Mixed spot-suffixed and unsuffixed FASTQ headers: {l1!r}")
+                skey, ri = parsed
+                if cur_spot is not None and skey != cur_spot:
+                    _flush_spot()
+                cur_spot = skey
+                if 1 <= ri <= spot_count and ri not in spot_buf:
+                    spot_buf[ri] = (l1, l2, l3, l4)
+            else:
+                fh = handles[total_records % spot_count]
+                fh.write(l1)
+                fh.write(l2)
+                fh.write(l3)
+                fh.write(l4)
+                if (total_records + 1) % spot_count == 0:
+                    emitted_tuples += 1
+            total_records += 1
+
+        if spot_mode:
+            _flush_spot()
+            if total_records > 0 and emitted_tuples == 0:
+                raise RuntimeError(
+                    f"Zero complete {spot_count}-read spots found across {total_records} FASTQ records"
+                )
+        elif total_records % spot_count != 0:
+            raise RuntimeError(
+                f"Unbalanced FASTQ stream: {total_records} records not divisible by spot_count={spot_count}"
+            )
     finally:
         for fh in handles:
             fh.close()
+    return 0
+
+
+def build_ensembl_to_fai_contig_map(fai_path: pathlib.Path) -> dict[str, int]:
+    """Load target reference FASTA .fai contig -> length table."""
+    fai_lens: dict[str, int] = {}
+    with open(fai_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 2:
+                fai_lens[parts[0]] = int(parts[1])
+    return fai_lens
+
+
+def _resolve_ensembl_contig(sn: str, ln_opt: int | None, fai_lens: Mapping[str, int]) -> str | None:
+    """Resolve an Ensembl/HISAT2 contig name to its length-verified target .fai contig name."""
+    if sn in fai_lens and (ln_opt is None or fai_lens[sn] == ln_opt):
+        return sn
+    chr_sn = f"chr{sn}"
+    if chr_sn in fai_lens and (ln_opt is None or fai_lens[chr_sn] == ln_opt):
+        return chr_sn
+    if sn == "MT" and "chrM" in fai_lens and (ln_opt is None or fai_lens["chrM"] == ln_opt):
+        return "chrM"
+    if "." in sn:
+        acc_tok = sn.replace(".", "v")
+        matches = [
+            c
+            for c, clen in fai_lens.items()
+            if (c == acc_tok or f"_{acc_tok}_" in c or c.endswith(f"_{acc_tok}"))
+            and (ln_opt is None or clen == ln_opt)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _remap_sam_stream_to_fai(
+    fai_path: pathlib.Path,
+    in_stream: Any | None = None,
+    out_stream: Any | None = None,
+) -> int:
+    """Stream SAM from Ensembl contig names (e.g. HISAT2 grch38_snp_tran) to target .fai contigs."""
+    fai_lens = build_ensembl_to_fai_contig_map(fai_path)
+    src = in_stream if in_stream is not None else sys.stdin
+    dst = out_stream if out_stream is not None else sys.stdout
+    contig_map: dict[str, str] = {}
+
+    for raw_line in src:
+        if raw_line.startswith("@"):
+            if raw_line.startswith("@SQ\t"):
+                parts = raw_line.rstrip("\r\n").split("\t")
+                sn: str | None = None
+                ln_opt: int | None = None
+                sn_idx: int | None = None
+                for idx, tok in enumerate(parts[1:], start=1):
+                    if tok.startswith("SN:"):
+                        sn = tok[3:]
+                        sn_idx = idx
+                    elif tok.startswith("LN:") and tok[3:].isdigit():
+                        ln_opt = int(tok[3:])
+                if sn is None or sn_idx is None:
+                    continue
+                target_sn = _resolve_ensembl_contig(sn, ln_opt, fai_lens)
+                if target_sn is None:
+                    continue
+                contig_map[sn] = target_sn
+                parts[sn_idx] = f"SN:{target_sn}"
+                dst.write("\t".join(parts) + "\n")
+            else:
+                dst.write(raw_line)
+            continue
+
+        fields = raw_line.rstrip("\r\n").split("\t")
+        if len(fields) < 11:
+            dst.write(raw_line)
+            continue
+
+        flag = int(fields[1])
+        rname = fields[2]
+        rnext = fields[6]
+
+        if rname == "*":
+            mapped_rname: str | None = "*"
+        else:
+            mapped_rname = contig_map.get(rname) or _resolve_ensembl_contig(rname, None, fai_lens)
+            if mapped_rname is not None:
+                contig_map[rname] = mapped_rname
+
+        if mapped_rname is None:
+            if flag & 0x900:
+                continue
+            flag = (flag | 0x4) & ~0x2
+            fields[1] = str(flag)
+            fields[2] = "*"
+            fields[3] = "0"
+            fields[4] = "0"
+            fields[5] = "*"
+            fields[8] = "0"
+        else:
+            fields[2] = mapped_rname
+
+        if rnext == "*":
+            pass
+        elif rnext == "=":
+            if mapped_rname is None or mapped_rname == "*":
+                flag = (int(fields[1]) | 0x8) & ~0x2
+                fields[1] = str(flag)
+                fields[6] = "*"
+                fields[7] = "0"
+                fields[8] = "0"
+        else:
+            mapped_rnext = contig_map.get(rnext) or _resolve_ensembl_contig(rnext, None, fai_lens)
+            if mapped_rnext is not None:
+                contig_map[rnext] = mapped_rnext
+            if mapped_rnext is None:
+                flag = (int(fields[1]) | 0x8) & ~0x2
+                fields[1] = str(flag)
+                fields[6] = "*"
+                fields[7] = "0"
+                fields[8] = "0"
+            else:
+                fields[6] = "=" if (mapped_rnext == fields[2] and fields[2] != "*") else mapped_rnext
+
+        if len(fields) > 11:
+            new_tags: list[str] = []
+            for tag in fields[11:]:
+                if tag.startswith("SA:Z:"):
+                    kept_sa: list[str] = []
+                    for entry in tag[5:].split(";"):
+                        if not entry:
+                            continue
+                        sa_cols = entry.split(",")
+                        if sa_cols:
+                            sa_ctg = contig_map.get(sa_cols[0]) or _resolve_ensembl_contig(
+                                sa_cols[0], None, fai_lens
+                            )
+                            if sa_ctg is not None:
+                                sa_cols[0] = sa_ctg
+                                kept_sa.append(",".join(sa_cols))
+                    if kept_sa:
+                        new_tags.append("SA:Z:" + ";".join(kept_sa) + ";")
+                else:
+                    new_tags.append(tag)
+            fields = fields[:11] + new_tags
+
+        dst.write("\t".join(fields) + "\n")
     return 0
 
 
@@ -2323,6 +2551,93 @@ def _normalize_colo829_sv_truth(
     return True, "normalize_colo829_sv_truth OK"
 
 
+def stage_per_contig_https_cram(
+    *,
+    item: Mapping[str, Any],
+    urls: Sequence[str],
+    ref_fa: pathlib.Path,
+    expected_sq_md5: Mapping[str, str] | None,
+    dest_path: pathlib.Path,
+    work_dir: pathlib.Path,
+    max_rate_mbps: int,
+    env: Mapping[str, str],
+    supervisor: ProcessGroupSupervisor,
+) -> tuple[bool, str, int]:
+    """
+    Stream a remote indexed BAM or CRAM into CRAM 3.1 in a single pass (zero 2x
+    whole-genome ctg_*.cram duplication), honoring .crai index extensions on remote
+    CRAMs, skipping remote idxstats on .cram/.crai sources, and applying -x strip_tags.
+    """
+    samtools = _resolve_tool("samtools", env)
+    contigs = list(item.get("contigs") or [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"])
+    part_cram = work_dir / f"{dest_path.name}.part.cram"
+    part_crai = pathlib.Path(str(part_cram) + ".crai")
+    u = normalize_gcs_to_https_url(urls[0])
+    u_base = u.split("?", 1)[0].lower()
+    is_cram_src = u_base.endswith(".cram")
+    default_idx_url = u + (".crai" if is_cram_src else ".bai")
+    idx_url = normalize_gcs_to_https_url(str(item.get("bai_url") or item.get("crai_url") or default_idx_url))
+    idx_is_crai = is_cram_src or idx_url.split("?", 1)[0].lower().endswith(".crai")
+    local_idx = work_dir / ("wgs_source.cram.crai" if idx_is_crai else "wgs_source.bam.bai")
+
+    ok_idx, msg_idx = download_single_url(
+        idx_url, local_idx, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor
+    )
+    if not ok_idx:
+        return False, f"index download failed: {msg_idx}", 0
+
+    expected_sum: int | None = None
+    if is_cram_src:
+        target_contigs = contigs
+    else:
+        idx_remote = supervisor.run([samtools, "idxstats", "-X", u, str(local_idx)], env=env)
+        if idx_remote.returncode != 0:
+            return False, f"remote idxstats failed: {idx_remote.stderr.strip()}", 0
+        remote_counts = {
+            ln.split("\t")[0]: int(ln.split("\t")[2])
+            for ln in idx_remote.stdout.splitlines()
+            if len(ln.split("\t")) >= 3
+        }
+        target_contigs = [ctg for ctg in contigs if ctg in remote_counts]
+        if not target_contigs:
+            return False, "no matching contigs found in remote BAM idxstats", 0
+        expected_sum = sum(remote_counts[ctg] for ctg in target_contigs)
+
+    strip_tags = str(item.get("strip_tags") or "").strip()
+    view_cmd: list[str] = [samtools, "view", "-@", "4", "-X", u, str(local_idx)]
+    if strip_tags:
+        view_cmd.extend(["-x", strip_tags])
+    view_cmd.extend(
+        [
+            "-T",
+            str(ref_fa),
+            "-O",
+            "cram,version=3.1",
+            "--write-index",
+            "-o",
+            str(part_cram),
+            *target_contigs,
+        ]
+    )
+    res_view = supervisor.run(view_cmd, env=env)
+    if res_view.returncode != 0:
+        return False, f"single-pass CRAM view failed: {res_view.stderr.strip()[-300:]}", 0
+
+    v_ok, v_msg = validate_cram_or_bam(
+        part_cram,
+        expected_sq_md5=expected_sq_md5,
+        expected_mapped_reads=expected_sum,
+        min_mapped_reads=(1 if expected_sum is None else 0),
+        env=env,
+    )
+    if not v_ok:
+        return False, v_msg, 0
+    sz = part_cram.stat().st_size + part_crai.stat().st_size
+    os.replace(part_crai, pathlib.Path(str(dest_path) + ".crai"))
+    os.replace(part_cram, dest_path)
+    return True, v_msg, sz
+
+
 def _atomic_write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
@@ -2634,53 +2949,17 @@ def _execute_item(
         if recipe == "PER_CONTIG_HTTPS_CRAM":
             if ref_fa is None:
                 return False, f"PER_CONTIG_HTTPS_CRAM requires ref_fasta_id on {iid}", 0
-            contigs = list(item.get("contigs") or [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"])
-            part_cram = work_dir / f"{dest_path.name}.part.cram"
-            part_crai = pathlib.Path(str(part_cram) + ".crai")
-            u = normalize_gcs_to_https_url(urls[0])
-            bai_url = normalize_gcs_to_https_url(item.get("bai_url") or (u + ".bai"))
-            local_bai = work_dir / "wgs_source.bam.bai"
-            ok_bai, msg_bai = download_single_url(bai_url, local_bai, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor)
-            if not ok_bai:
-                return False, f"bai download failed: {msg_bai}", 0
-            idx_remote = supervisor.run([samtools, "idxstats", "-X", u, str(local_bai)], env=env)
-            if idx_remote.returncode != 0:
-                return False, f"remote idxstats failed: {idx_remote.stderr.strip()}", 0
-            remote_counts = {
-                ln.split("\t")[0]: int(ln.split("\t")[2])
-                for ln in idx_remote.stdout.splitlines()
-                if len(ln.split("\t")) >= 3
-            }
-            contig_crams: list[pathlib.Path] = []
-            expected_sum = 0
-            for ctg in contigs:
-                if ctg not in remote_counts:
-                    continue
-                c_out = work_dir / f"ctg_{ctg}.cram"
-                res_c = supervisor.run(
-                    [samtools, "view", "-@", "4", "-X", u, str(local_bai), ctg, "-T", str(ref_fa), "-O", "cram,version=3.1", "--write-index", "-o", str(c_out)],
-                    env=env,
-                )
-                if res_c.returncode != 0:
-                    return False, f"contig {ctg} slice failed: {res_c.stderr.strip()[-250:]}", 0
-                ok_c, msg_c = validate_cram_or_bam(c_out, expected_mapped_reads=remote_counts[ctg], env=env)
-                if not ok_c:
-                    return False, f"contig {ctg} validation failed: {msg_c}", 0
-                expected_sum += remote_counts[ctg]
-                contig_crams.append(c_out)
-            cat_res = supervisor.run([samtools, "cat", "-o", str(part_cram), *(str(p) for p in contig_crams)], env=env)
-            if cat_res.returncode != 0:
-                return False, f"samtools cat failed: {cat_res.stderr.strip()}", 0
-            supervisor.run([samtools, "index", str(part_cram)], env=env)
-            v_ok, v_msg = validate_cram_or_bam(
-                part_cram, expected_sq_md5=expected_sq_md5, expected_mapped_reads=expected_sum, env=env
+            return stage_per_contig_https_cram(
+                item=item,
+                urls=urls,
+                ref_fa=ref_fa,
+                expected_sq_md5=expected_sq_md5,
+                dest_path=dest_path,
+                work_dir=work_dir,
+                max_rate_mbps=max_rate_mbps,
+                env=env,
+                supervisor=supervisor,
             )
-            if not v_ok:
-                return False, v_msg, 0
-            sz = part_cram.stat().st_size + part_crai.stat().st_size
-            os.replace(part_crai, pathlib.Path(str(dest_path) + ".crai"))
-            os.replace(part_cram, dest_path)
-            return True, v_msg, sz
 
         if recipe == "BAM_REHEADER_COLLATE_BWA_CRAM":
             if ref_fa is None or bwa_prefix is None:
@@ -2935,7 +3214,7 @@ def run_conveyor_worker(
                 else manifest.get("min_avail_mem_gb", DEFAULT_MIN_AVAIL_MEM_GB)
             )
             b_win = manifest.get("blackout_window_local", {"start": "03:35", "end": "05:20"})
-            active_pods = set(pods if pods is not None else manifest.get("prebake_pods", ["P0", "P1", "P2"]))
+            active_pods = set(pods if pods is not None else manifest.get("prebake_pods", ["P0", "P1"]))
             references = manifest.get("references", {})
             all_items: list[dict[str, Any]] = manifest.get("items", [])
             selected_items = [it for it in all_items if it.get("pod_id", "P0") in active_pods]
@@ -3116,8 +3395,8 @@ def verify_manifest_and_cache(
             errors.append(f"Missing top-level key: {top_key}")
 
     prebake_pods = manifest.get("prebake_pods")
-    if prebake_pods != ["P0", "P1", "P2"]:
-        errors.append(f"Expected prebake_pods=['P0', 'P1', 'P2'], got {prebake_pods!r}")
+    if prebake_pods not in (["P0", "P1"], ["P0", "P1", "P2"]):
+        errors.append(f"Expected prebake_pods=['P0', 'P1'] or ['P0', 'P1', 'P2'], got {prebake_pods!r}")
 
     refs = manifest.get("references") or {}
     missing_refs = sorted(REQUIRED_REFERENCES - set(refs.keys()))
@@ -3470,6 +3749,9 @@ def build_parser() -> argparse.ArgumentParser:
     dp.add_argument("--count", type=int, required=True)
     dp.add_argument("--outputs", nargs="+", required=True)
 
+    rp = sub.add_parser("_remap-sam-to-fai")
+    rp.add_argument("--fai", required=True)
+
     return p
 
 
@@ -3498,6 +3780,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return cmd_sweep_tmp(args)
     if args.subcmd == "_demux-spots-gz":
         return _demux_spots_to_gzip(args.count, [pathlib.Path(x) for x in args.outputs])
+    if args.subcmd == "_remap-sam-to-fai":
+        return _remap_sam_stream_to_fai(pathlib.Path(args.fai))
     return 1
 
 

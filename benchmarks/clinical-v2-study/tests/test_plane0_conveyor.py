@@ -1470,15 +1470,25 @@ class TestPlane0Conveyor(unittest.TestCase):
         manifest_path = STUDY_DIR / "config" / "plane0_pods_manifest.json"
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(data.get("schema_version"), 2)
+        self.assertEqual(data.get("prebake_pods"), ["P0", "P1"])
         items = data.get("items", [])
-        self.assertEqual(len(items), 1065)
+        self.assertEqual(len(items), 1064)
         item_ids = {it["id"] for it in items}
         for dropped in (
             "P1_C09D4_CD34_txid9606_SRR11609116",
             "P1_C09D4_CD34_txid9606_SRR11609117",
             "P1_C09D4_CD34_txid9606_SRR11609118",
+            "P1_C18D1_SRR6109262_duplex_bam",
+            "P1_C18D1_SRR6109262_duplex_bai",
         ):
             self.assertNotIn(dropped, item_ids)
+        self.assertIn("P1_C14D3_FFPE_NextSeq_24h_SampleB_WT_SRR15202213", item_ids)
+        c05d2_items = [it for it in items if it.get("dataset_id") == "C05-D2"]
+        self.assertEqual(len(c05d2_items), 5)
+        self.assertTrue(all(it.get("paired") is False for it in c05d2_items))
+        for p8_pass_id in ("P8_C03D1_HG008_BCM_ILMN_p2", "P8_C03D1_HG008_BCM_ILMN_p13"):
+            rec = next(it for it in items if it["id"] == p8_pass_id)
+            self.assertEqual(rec.get("retain_until_pod"), "P8")
         c09d4_items = [it for it in items if it.get("dataset_id") == "C09-D4"]
         self.assertEqual(len(c09d4_items), 87)
         present_ds = {it.get("dataset_id") for it in items}
@@ -1491,7 +1501,182 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertTrue(v_ok, v_rep)
         self.assertEqual(v_rep["primary_datasets_covered"], 72)
-        self.assertEqual(v_rep["total_items"], 1065)
+        self.assertEqual(v_rep["total_items"], 1064)
+
+    def test_12_plane0_v130_recipe_hardening_mm2_hisat2_demux_fgumi_and_per_contig_cram(self):
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "v130_hardening_cache")
+        sra_in = self.td_path / "SRR_HARDEN.sra"
+
+        # 1) minimap2 SR & splice recipes must include --eqx, --split-prefix, and samtools view -T
+        for recipe, sp_tok in (
+            ("SRA_STREAM_MINIMAP2_SR_CRAM", "mm2_sr_split"),
+            ("SRA_MINIMAP2_SPLICE_CRAM", "mm2_sp_split"),
+        ):
+            wdir = self.td_path / f"w_{recipe}"
+            steps = self.mod.build_sra_align_steps(
+                recipe=recipe,
+                sra_path=sra_in,
+                work_dir=wdir,
+                ref_fasta=self.hs37d5_fa,
+                align_index=self.hs37d5_fa,
+                out_cram=self.td_path / f"{recipe}.cram",
+                sample_name="S1",
+                library_id="L1",
+                paired=True,
+            )
+            align_cmd = steps[1].rendered_command()
+            self.assertIn("--eqx", align_cmd)
+            self.assertIn("--split-prefix=", align_cmd)
+            self.assertIn(sp_tok, align_cmd)
+            self.assertIn(f"-T {shlex.quote(str(self.hs37d5_fa))}", align_cmd)
+
+        # 2) HISAT2 recipe pipes through _remap-sam-to-fai and translates Ensembl contigs -> UCSC .fai
+        hs_steps = self.mod.build_sra_align_steps(
+            recipe="SRA_HISAT2_CRAM",
+            sra_path=sra_in,
+            work_dir=self.td_path / "w_hisat2_remap",
+            ref_fasta=self.hs37d5_fa,
+            align_index=self.hs37d5_fa,
+            out_cram=self.td_path / "hs_remap.cram",
+            sample_name="S_RNA",
+            library_id="L_RNA",
+            paired=True,
+        )
+        self.assertIn("_remap-sam-to-fai", hs_steps[1].rendered_command())
+        self.assertIn(f"-T {shlex.quote(str(self.hs37d5_fa))}", hs_steps[1].rendered_command())
+
+        fai_path = self.td_path / "ucsc_target.fa.fai"
+        fai_path.write_text(
+            "chr1\t248956422\t0\t70\t71\n"
+            "chrM\t16569\t0\t70\t71\n"
+            "chr1_KI270728v1_random\t1872759\t0\t70\t71\n",
+            encoding="utf-8",
+        )
+        sam_in = (
+            "@HD\tVN:1.6\tSO:unsorted\n"
+            "@SQ\tSN:1\tLN:248956422\n"
+            "@SQ\tSN:MT\tLN:16569\n"
+            "@SQ\tSN:KI270728.1\tLN:1872759\n"
+            "@SQ\tSN:PATCH_ONLY_99\tLN:50000\n"
+            "r_ok\t99\t1\t100\t60\t50M\tMT\t200\t0\t" + ("A" * 50) + "\t" + ("I" * 50) + "\tSA:Z:KI270728.1,50,+,50M,60,0;PATCH_ONLY_99,10,+,50M,60,0;\n"
+            "r_patch_pri\t99\tPATCH_ONLY_99\t10\t60\t50M\t=\t20\t10\t" + ("C" * 50) + "\t" + ("I" * 50) + "\n"
+            "r_patch_sec\t256\tPATCH_ONLY_99\t10\t60\t50M\t*\t0\t0\t" + ("G" * 50) + "\t" + ("I" * 50) + "\n"
+        )
+        sam_out = io.StringIO()
+        rc_rm = self.mod._remap_sam_stream_to_fai(fai_path, io.StringIO(sam_in), sam_out)
+        self.assertEqual(rc_rm, 0)
+        remapped_lines = sam_out.getvalue().splitlines()
+        self.assertIn("@SQ\tSN:chr1\tLN:248956422", remapped_lines)
+        self.assertIn("@SQ\tSN:chrM\tLN:16569", remapped_lines)
+        self.assertIn("@SQ\tSN:chr1_KI270728v1_random\tLN:1872759", remapped_lines)
+        self.assertFalse(any("PATCH_ONLY_99" in ln for ln in remapped_lines))
+        r_ok_line = next(ln for ln in remapped_lines if ln.startswith("r_ok\t"))
+        r_ok_cols = r_ok_line.split("\t")
+        self.assertEqual(r_ok_cols[2], "chr1")
+        self.assertEqual(r_ok_cols[6], "chrM")
+        self.assertIn("SA:Z:chr1_KI270728v1_random,50,+,50M,60,0;", r_ok_line)
+        r_pri_cols = next(ln for ln in remapped_lines if ln.startswith("r_patch_pri\t")).split("\t")
+        self.assertEqual(r_pri_cols[2], "*")
+        self.assertEqual(r_pri_cols[6], "*")
+        self.assertTrue(int(r_pri_cols[1]) & 0x4)
+        self.assertFalse(any(ln.startswith("r_patch_sec\t") for ln in remapped_lines))
+
+        # 3) _demux_spots_to_gzip synchronizes spots with orphan /1 and extra /3 reads without phase-shift
+        fq_r1 = self.td_path / "sync_r1.fq.gz"
+        fq_r2 = self.td_path / "sync_r2.fq.gz"
+        mixed_fq = (
+            b"@ERR1.1/1\nACGT\n+\nIIII\n"
+            b"@ERR1.1/2\nTGCA\n+\nIIII\n"
+            b"@ERR1.2/1\nAAAA\n+\nIIII\n"  # orphan single-read spot -> must drop without shifting ERR1.3!
+            b"@ERR1.3/1\nCCCC\n+\nIIII\n"
+            b"@ERR1.3/2\nGGGG\n+\nIIII\n"
+            b"@ERR1.3/3\nTTTT\n+\nIIII\n"  # extra technical segment -> ignored
+        )
+        rc_dm = self.mod._demux_spots_to_gzip(2, [fq_r1, fq_r2], in_stream=io.BytesIO(mixed_fq))
+        self.assertEqual(rc_dm, 0)
+        r1_lines = gzip.open(fq_r1, "rt", encoding="ascii").read().splitlines()
+        r2_lines = gzip.open(fq_r2, "rt", encoding="ascii").read().splitlines()
+        self.assertEqual(len(r1_lines), 8)
+        self.assertEqual(len(r2_lines), 8)
+        self.assertEqual([r1_lines[0], r1_lines[4]], ["@ERR1.1/1", "@ERR1.3/1"])
+        self.assertEqual([r2_lines[0], r2_lines[4]], ["@ERR1.1/2", "@ERR1.3/2"])
+
+        unbal_fq = b"@plain1\nACGT\n+\nIIII\n@plain2\nTGCA\n+\nIIII\n@plain3\nAAAA\n+\nIIII\n"
+        with self.assertRaises(RuntimeError):
+            self.mod._demux_spots_to_gzip(2, [fq_r1, fq_r2], in_stream=io.BytesIO(unbal_fq))
+
+        # 4) fgumi duplex/simplex uses 2-file spot-synced demux (no --interleaved) & samdump passes -0/-s
+        fg_steps = self.mod.build_fgumi_serialized_steps(
+            recipe="SRA_FGUMI_DUPLEX_CRAM",
+            sra_path=sra_in,
+            work_dir=self.td_path / "w_fg_sync",
+            ref_fasta=self.hs37d5_fa,
+            bwa_prefix=self.hs37d5_fa,
+            out_cram=self.td_path / "fg_sync.cram",
+            sample_name="S_FG",
+            library_id="L_FG",
+            umi_read_structure="8M+T 8M+T",
+            fgumi_bin=str(FGUMI_BIN),
+        )
+        self.assertIn("_demux-spots-gz --count 2", fg_steps[0].rendered_command())
+        self.assertNotIn("--interleaved", fg_steps[1].rendered_command())
+        rx_steps = self.mod.build_sra_align_steps(
+            recipe="SRA_SAMDUMP_RX_CRAM",
+            sra_path=sra_in,
+            work_dir=self.td_path / "w_rx_sync",
+            ref_fasta=self.hs37d5_fa,
+            align_index=self.hs37d5_fa,
+            out_cram=self.td_path / "rx_sync.cram",
+            sample_name="S_RX",
+            library_id="L_RX",
+            paired=True,
+        )
+        self.assertIn("-0 /dev/null -s /dev/null", rx_steps[0].rendered_command())
+
+        # 5) stage_per_contig_https_cram preserves .crai, skips remote idxstats on .cram, honors -x strip_tags, and uses 1-pass view
+        cram_work = self.td_path / "w_cram_https"
+        cram_work.mkdir(parents=True, exist_ok=True)
+        dest_cram = self.td_path / "ultima_stripped.cram"
+        seen_dl: list[tuple[str, str]] = []
+        seen_cmds: list[list[str]] = []
+
+        def fake_dl(url, part_path, **kwargs):
+            seen_dl.append((url, part_path.name))
+            part_path.write_bytes(b"CRAI")
+            return True, "OK"
+
+        sup = self.mod.ProcessGroupSupervisor()
+
+        def fake_run(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            seen_cmds.append(cl)
+            if "-o" in cl:
+                out_p = pathlib.Path(cl[cl.index("-o") + 1])
+                out_p.write_bytes(b"CRAM")
+                pathlib.Path(str(out_p) + ".crai").write_bytes(b"CRAI")
+            return subprocess.CompletedProcess(cl, 0, "", "")
+
+        with mock.patch.object(self.mod, "download_single_url", side_effect=fake_dl), mock.patch.object(
+            sup, "run", side_effect=fake_run
+        ), mock.patch.object(self.mod, "validate_cram_or_bam", return_value=(True, "OK")):
+            ok_pc, msg_pc, _sz = self.mod.stage_per_contig_https_cram(
+                item={"contigs": ["chr1", "chr2"], "strip_tags": "tp,t0,tm"},
+                urls=["https://example.org/HG008_Ultima.cram"],
+                ref_fa=self.hs37d5_fa,
+                expected_sq_md5=None,
+                dest_path=dest_cram,
+                work_dir=cram_work,
+                max_rate_mbps=50,
+                env=sandbox.env,
+                supervisor=sup,
+            )
+        self.assertTrue(ok_pc, msg_pc)
+        self.assertEqual(seen_dl, [("https://example.org/HG008_Ultima.cram.crai", "wgs_source.cram.crai")])
+        self.assertFalse(any("idxstats" in c for c in seen_cmds), "Must skip remote idxstats on .cram source")
+        self.assertEqual(len(seen_cmds), 1, "Must stream contigs in single-pass samtools view without 2x cat")
+        self.assertIn("-x", seen_cmds[0])
+        self.assertEqual(seen_cmds[0][seen_cmds[0].index("-x") + 1], "tp,t0,tm")
+        self.assertEqual(seen_cmds[0][-2:], ["chr1", "chr2"])
 
 
 if __name__ == "__main__":

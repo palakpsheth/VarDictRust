@@ -9,8 +9,7 @@
   },
   "prebake_pods": [
     "P0",
-    "P1",
-    "P2"
+    "P1"
   ],
   "references": {
     "GRCh38.d1.vd1": {
@@ -4740,34 +4739,6 @@
       "est_tmp_bytes": 0,
       "est_duration_sec": 1,
       "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/v120/umi/SRR6109255.tp53_raw.bam",
-      "ref_fasta_id": "GRCh38.d1.vd1"
-    },
-    {
-      "id": "P1_C18D1_SRR6109262_duplex_bai",
-      "pod_id": "P1",
-      "dataset_id": "C18-D1",
-      "retain_until_pod": "P1",
-      "transform_recipe": "INPLACE_SYMLINK",
-      "dest": "a1_local/C18-D1_SRR6109262.tp53_duplex.bam.bai",
-      "urls": [],
-      "est_dest_bytes": 0,
-      "est_tmp_bytes": 0,
-      "est_duration_sec": 1,
-      "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/v120/umi/SRR6109262.tp53_duplex.bam.bai",
-      "ref_fasta_id": "GRCh38.d1.vd1"
-    },
-    {
-      "id": "P1_C18D1_SRR6109262_duplex_bam",
-      "pod_id": "P1",
-      "dataset_id": "C18-D1",
-      "retain_until_pod": "P1",
-      "transform_recipe": "INPLACE_SYMLINK",
-      "dest": "a1_local/C18-D1_SRR6109262.tp53_duplex.bam",
-      "urls": [],
-      "est_dest_bytes": 0,
-      "est_tmp_bytes": 0,
-      "est_duration_sec": 1,
-      "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/v120/umi/SRR6109262.tp53_duplex.bam",
       "ref_fasta_id": "GRCh38.d1.vd1"
     },
     {
@@ -10630,7 +10601,8 @@
       "est_duration_sec": 120,
       "sra_accession": "SRR13169319",
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed"
+      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973752",
@@ -10711,7 +10683,8 @@
       "est_duration_sec": 122,
       "sra_accession": "SRR13169349",
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed"
+      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed",
+      "paired": false
     },
     {
       "id": "P1_C08D3_AML_ITDpos_bwa_SRR15006544",
@@ -10808,7 +10781,8 @@
       "est_duration_sec": 126,
       "sra_accession": "SRR13169328",
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed"
+      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13974035",
@@ -10841,7 +10815,8 @@
       "est_duration_sec": 127,
       "sra_accession": "SRR13169327",
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed"
+      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973760",
@@ -11034,7 +11009,8 @@
       "est_duration_sec": 135,
       "sra_accession": "SRR13169336",
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed"
+      "bed_path": "static/truth/tfs_iontorrent_grch38.amp8.bed",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973753",
@@ -12757,6 +12733,22 @@
       "est_tmp_bytes": 4033526610,
       "est_duration_sec": 525,
       "sra_accession": "SRR15202206",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C14D3_FFPE_NextSeq_24h_SampleB_WT_SRR15202213",
+      "pod_id": "P1",
+      "dataset_id": "C14-D3",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C14-D3_FFPE_NextSeq_24h_SampleB_WT_SRR15202213.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR15202213/SRR15202213"
+      ],
+      "est_dest_bytes": 314572800,
+      "est_tmp_bytes": 943718400,
+      "est_duration_sec": 180,
+      "sra_accession": "SRR15202213",
       "ref_fasta_id": "GRCh38.d1.vd1"
     },
     {
@@ -16580,7 +16572,7 @@
       "id": "P8_C03D1_HG008_BCM_ILMN_p13",
       "pod_id": "P8",
       "dataset_id": "C03-D1",
-      "retain_until_pod": "P10",
+      "retain_until_pod": "P8",
       "transform_recipe": "DIRECT_CRAM",
       "dest": "pods/P8/C03-D1_HG008T_p13.cram",
       "urls": [
@@ -16597,7 +16589,7 @@
       "id": "P8_C03D1_HG008_BCM_ILMN_p2",
       "pod_id": "P8",
       "dataset_id": "C03-D1",
-      "retain_until_pod": "P10",
+      "retain_until_pod": "P8",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C03-D1_HG008T_p2.cram",
       "urls": [
