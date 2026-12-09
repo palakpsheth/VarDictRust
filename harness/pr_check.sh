@@ -119,6 +119,11 @@ bash harness/run_extended_coverage.sh --no-record
 echo "$(ts) Running portable CI invariants gate..."
 bash harness/run_portable_invariants.sh
 
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+  echo "$(ts) Verifying 4-quadrant clinical confusion-matrix ratchet monotonicity against origin/main..."
+  python3 harness/confusion_ratchet.py --verify-git-monotonic origin/main
+fi
+
 if [ ! -d "$DATA_ROOT/scratch/g4/multimodal" ]; then
   echo "ERROR: Multimodal data directory $DATA_ROOT/scratch/g4/multimodal is missing; cannot complete Stage 4 PR gate." >&2
   exit 1

@@ -49,6 +49,7 @@ ALLOWED_LOCAL_MODULES = frozenset([
     "select_slice_regions",
     "compare_vcf",
     "compare_var",
+    "confusion_ratchet",
     "perf_budget",
     "record_evidence",
     "toml_lite",

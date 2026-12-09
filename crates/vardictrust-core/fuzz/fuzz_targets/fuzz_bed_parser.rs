@@ -8,9 +8,9 @@ use vardictrust_core::config::{
     java_integer_decode, parse_compat_target, parse_java_number_f64, parse_java_number_i32,
     parse_orientation_bias_spec, parse_workflow_preset, validate_sample_regexp, CompatProfile,
     Config, OrientationBiasConfig, VcfThreshold, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
-    COMPAT_VARDICTJAVA_1_8_3,
+    COMPAT_V1_1, COMPAT_V1_2, COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
 };
-use vardictrust_core::hotspot::{parse_hotspot_bytes, parse_hotspot_spec};
+use vardictrust_core::hotspot::{parse_hotspot_bytes, parse_hotspot_spec, HotspotConfig};
 use vardictrust_core::noise::{parse_noise_model_spec, NoiseModelConfig};
 use vardictrust_core::regions::{
     parse_bed_from_reader, parse_region_flag, resolve_preset_col_gene,
@@ -217,7 +217,28 @@ fn fuzz_cli_and_preset_config(data: &[u8]) {
             parse_compat_target("vardictjava").ok(),
             Some(COMPAT_VARDICTJAVA_1_8_3.target)
         );
+        assert_eq!(parse_compat_target("v1.1").ok(), Some(COMPAT_V1_1.target));
+        assert_eq!(parse_compat_target("1.1").ok(), Some(COMPAT_V1_1.target));
+        assert_eq!(parse_compat_target("v1.2").ok(), Some(COMPAT_V1_2.target));
+        assert_eq!(parse_compat_target("1.2").ok(), Some(COMPAT_V1_2.target));
+        assert_eq!(parse_compat_target("v1.3").ok(), Some(COMPAT_V1_3.target));
+        assert_eq!(parse_compat_target("1.3").ok(), Some(COMPAT_V1_3.target));
         assert_eq!(parse_compat_target("off").ok(), Some(COMPAT_OFF.target));
+        assert_eq!(
+            parse_hotspot_spec("builtin").ok(),
+            Some(Some(HotspotConfig::builtin()))
+        );
+        assert_eq!(
+            parse_hotspot_spec("builtin-solid").ok(),
+            Some(Some(HotspotConfig::builtin_solid()))
+        );
+        assert_eq!(
+            parse_hotspot_spec("builtin-heme").ok(),
+            Some(Some(HotspotConfig::builtin_heme()))
+        );
+        assert!(parse_hotspot_spec("builtin-solid:0.001:2").is_ok());
+        assert!(parse_hotspot_spec("builtin-heme:0.002:1").is_ok());
+        assert_eq!(parse_hotspot_spec("off").ok(), Some(None));
     });
 
     if let Ok(tok) = std::str::from_utf8(&data[..data.len().min(96)]) {
@@ -265,9 +286,12 @@ fuzz_target!(|data: &[u8]| {
         let mask64 = u64::from_le_bytes([
             data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
         ]);
-        config.compat = match data[0] >> 6 {
+        config.compat = match data[0] >> 5 {
             0 => COMPAT_VARDICTJAVA_1_8_3,
-            1 => COMPAT_OFF,
+            1 => COMPAT_V1_1,
+            2 => COMPAT_V1_2,
+            3 => COMPAT_V1_3,
+            4 => COMPAT_OFF,
             _ => CompatProfile::from_mask(mask64),
         };
     }

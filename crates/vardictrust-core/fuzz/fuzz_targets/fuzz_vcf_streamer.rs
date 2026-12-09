@@ -1844,6 +1844,142 @@ fuzz_target!(|data: &[u8]| {
         Ok(())
     });
 
+    // 4b. Targeted #197 / #198 / #199 invariants:
+    //  - #197: phased GT/PS + `:PS` `ob=learn` + paired somatic `HapBias` + paired clean-normal `ONT` `PolymerNoise` escape
+    //  - #198: `Switch 46` `MSI12` hotspot exemption (`is_hotspot = true` on 8..=12 monomer stutter)
+    {
+        use vardictrust_core::config::WorkflowPreset;
+        use vardictrust_core::hotspot::HotspotConfig;
+        let is_ont = cur.bool();
+        let lr_preset = if is_ont {
+            WorkflowPreset::Ont
+        } else {
+            WorkflowPreset::Hifi
+        };
+        let mut lr_cfg = Config::from_preset(lr_preset);
+        lr_cfg.sample = "LR_T|LR_N".to_string();
+        lr_cfg.fisher = true;
+        lr_cfg.methylation = cur.bool();
+        lr_cfg.orientation_bias = Some(OrientationBiasConfig::learned());
+        lr_cfg.hotspot = Some(HotspotConfig::builtin_solid());
+
+        let mut v_ph = Variant::new();
+        v_ph.start_pos = 1_000 + i32::from(cur.u8());
+        v_ph.end_pos = v_ph.start_pos;
+        v_ph.ref_allele = "C".to_string();
+        v_ph.var_allele = "A".to_string();
+        v_ph.var_type = "SNV".to_string();
+        v_ph.total_pos_cov = 40;
+        v_ph.pos_coverage = 10;
+        v_ph.fwd = 5;
+        v_ph.rev = 5;
+        v_ph.ref_fwd_cov = 15;
+        v_ph.ref_rev_cov = 15;
+        v_ph.frequency = 0.25;
+        v_ph.hi_freq = 0.25;
+        v_ph.hicnt = 10;
+        v_ph.hicov = 40;
+        v_ph.mean_quality = 35.0;
+        v_ph.mean_position = 25.0;
+        v_ph.mean_mapping_quality = 60.0;
+        v_ph.pstd = true;
+        v_ph.qstd = true;
+        v_ph.bias = "2;2".to_string();
+        v_ph.ref_f1r2 = 15;
+        v_ph.ref_f2r1 = 15;
+        v_ph.f1r2 = 8;
+        v_ph.f2r1 = 2;
+        v_ph.hps = 8_903_002;
+        v_ph.dom_ps = 0.95;
+        v_ph.alt_hp1 = 10;
+        v_ph.alt_hp2 = 0;
+        v_ph.ref_hp1 = 15;
+        v_ph.ref_hp2 = 15;
+
+        let mut lr_buf = String::with_capacity(256);
+        if let SingleVcfEvent::Record(srec) =
+            build_single_vcf_event(&mut lr_buf, &v_ph, &vcf_region, &lr_cfg, None)
+        {
+            assert_vcf_data_record("lr_ps_ob_learn_single", srec.as_str(), 10, &lr_cfg);
+        }
+
+        // Paired somatic with clean normal (`vd2 == 0`, `dp2 >= 15`): exercises paired `HapBias`
+        // and clean-normal `ONT` `PolymerNoise` clonal escape (`#197`).
+        let mut v_t_ind = v_ph.clone();
+        v_t_ind.ref_allele = "A".to_string();
+        v_t_ind.var_allele = "AA".to_string();
+        v_t_ind.var_type = "Insertion".to_string();
+        v_t_ind.msi = 9.0;
+        v_t_ind.msint = 1;
+        v_t_ind.left_seq = "AAAAAAAA".to_string();
+        v_t_ind.right_seq = "AAAAAAAA".to_string();
+        let mut v_n_clean = Variant::new();
+        v_n_clean.start_pos = v_t_ind.start_pos;
+        v_n_clean.end_pos = v_t_ind.end_pos;
+        v_n_clean.ref_allele = v_t_ind.ref_allele.clone();
+        v_n_clean.var_allele = v_t_ind.var_allele.clone();
+        v_n_clean.total_pos_cov = 30;
+        v_n_clean.ref_fwd_cov = 15;
+        v_n_clean.ref_rev_cov = 15;
+        v_n_clean.pos_coverage = 0;
+        v_n_clean.bias = "2;0".to_string();
+        let som_lr = SomaticVariant {
+            variant1: v_t_ind,
+            variant2: Some(v_n_clean),
+            status: "StrongSomatic".to_string(),
+            sv1: String::new(),
+            sv2: String::new(),
+            end_is_variant2: false,
+            tumor_amplicon: None,
+            normal_amplicon: None,
+            v2_ref_variant: None,
+        };
+        let p_lr = format_paired_vcf_record(&som_lr, &vcf_chr, &lr_cfg);
+        assert_vcf_data_record("lr_ps_ob_learn_paired", p_lr.as_str(), 11, &lr_cfg);
+
+        // #198: Switch 46 `MSI12` monomer stutter (`msi in 8..=12`, `msint == 1`, `af < 0.01`)
+        // MUST be exempted from `FILTER=MSI12` when `is_hotspot == true` under `--hotspot`.
+        let mut hs_cfg = Config::default();
+        hs_cfg.compat = vardictrust_core::config::COMPAT_V1_3;
+        hs_cfg.hotspot = Some(HotspotConfig::builtin_heme());
+        hs_cfg.af_threshold = 0.0005;
+        let mut v_msi_hs = Variant::new();
+        v_msi_hs.start_pos = 500;
+        v_msi_hs.end_pos = 500;
+        v_msi_hs.ref_allele = "A".to_string();
+        v_msi_hs.var_allele = "AG".to_string();
+        v_msi_hs.var_type = "Insertion".to_string();
+        v_msi_hs.total_pos_cov = 1_000;
+        v_msi_hs.pos_coverage = 4;
+        v_msi_hs.fwd = 2;
+        v_msi_hs.rev = 2;
+        v_msi_hs.ref_fwd_cov = 498;
+        v_msi_hs.ref_rev_cov = 498;
+        v_msi_hs.frequency = 0.004;
+        v_msi_hs.hi_freq = 0.004;
+        v_msi_hs.hicnt = 4;
+        v_msi_hs.hicov = 1_000;
+        v_msi_hs.mean_quality = 35.0;
+        v_msi_hs.mean_position = 25.0;
+        v_msi_hs.mean_mapping_quality = 60.0;
+        v_msi_hs.pstd = true;
+        v_msi_hs.qstd = true;
+        v_msi_hs.bias = "2;2".to_string();
+        v_msi_hs.msi = 9.0;
+        v_msi_hs.msint = 1;
+        v_msi_hs.is_hotspot = true;
+        if let SingleVcfEvent::Record(hs_rec) =
+            build_single_vcf_event(&mut lr_buf, &v_msi_hs, &vcf_region, &hs_cfg, None)
+        {
+            let flt = hs_rec.as_str().split('\t').nth(6).unwrap_or("");
+            assert!(
+                !flt.split(';').any(|f| f == "MSI12"),
+                "#198 Switch 46 hotspot allele must be exempt from MSI12: {}",
+                hs_rec.as_str()
+            );
+        }
+    }
+
     // 5. Single & Paired VCF header writers (zero disk I/O via cleared reference path).
     let mut fuzz_chrom_lengths: HashMap<String, usize> = HashMap::with_capacity(4);
     let n_contigs = usize::from(cur.u8() % 5);

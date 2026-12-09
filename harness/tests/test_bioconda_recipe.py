@@ -131,9 +131,10 @@ class TestBiocondaRecipe(unittest.TestCase):
             "fuzz_vcf_streamer",
             "fuzz_cram_and_fai",
             "fuzz_somatic_fisher_and_amplicon",
+            "fuzz_complex_methylation_and_sv",
         }
         bins = fuzz_cfg.get("bin") or []
-        self.assertEqual(len(bins), 8, f"Expected 8 [[bin]] targets in {fuzz_path}, got {len(bins)}")
+        self.assertEqual(len(bins), 9, f"Expected 9 [[bin]] targets in {fuzz_path}, got {len(bins)}")
         actual_fuzz_bins = {entry.get("name") for entry in bins if isinstance(entry, dict)}
         self.assertEqual(
             actual_fuzz_bins,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # harness/run_deep_fuzz.sh — Courteous, POSIX-portable multi-target cargo-fuzz runner.
 #
-# Pre-builds all 8 fuzz targets sequentially under nice_idle + CARGO_BUILD_JOBS=4
+# Pre-builds all 9 fuzz targets sequentially under nice_idle + CARGO_BUILD_JOBS=4
 # to prevent concurrent ASan rustc lock/RSS spikes, then runs <=2 concurrent
 # libFuzzer workers with isolated temp corpus/artifact directories.
 set -euo pipefail
@@ -90,11 +90,12 @@ if [ ! -f "$FUZZ_MANIFEST" ]; then
     exit 1
 fi
 
-# Ordered schedule: 3 deep targets + 5 fast targets (paired so --jobs 2 runs in 4 balanced batches).
+# Ordered schedule: 4 deep targets + 5 fast targets (paired so --jobs 2 runs in 5 balanced batches).
 SCHEDULE_TARGETS=(
     "fuzz_cram_and_fai"
     "fuzz_parse_and_realign"
     "fuzz_sam_aux"
+    "fuzz_complex_methylation_and_sv"
     "fuzz_somatic_fisher_and_amplicon"
     "fuzz_vcf_streamer"
     "fuzz_modify_cigar"
@@ -102,6 +103,7 @@ SCHEDULE_TARGETS=(
     "fuzz_realign"
 )
 SCHEDULE_TIERS=(
+    "deep"
     "deep"
     "deep"
     "deep"
@@ -126,12 +128,20 @@ case "$FUZZ_OUT_RAW" in
     *)  OUT_DIR="$ROOT_DIR/$FUZZ_OUT_RAW" ;;
 esac
 
-total_cpu_secs=$(( 3 * DEEP_SECS + 5 * FAST_SECS ))
-echo "[deep-fuzz] Schedule: 8 targets | jobs=$JOBS | fast=${FAST_SECS}s | deep=${DEEP_SECS}s | total_cpu=${total_cpu_secs}s | out=$OUT_DIR"
+total_targets="${#SCHEDULE_TARGETS[@]}"
+total_cpu_secs=0
+for _tier in "${SCHEDULE_TIERS[@]}"; do
+    if [ "$_tier" = "deep" ]; then
+        total_cpu_secs=$(( total_cpu_secs + DEEP_SECS ))
+    else
+        total_cpu_secs=$(( total_cpu_secs + FAST_SECS ))
+    fi
+done
+unset _tier
+echo "[deep-fuzz] Schedule: ${total_targets} targets | jobs=$JOBS | fast=${FAST_SECS}s | deep=${DEEP_SECS}s | total_cpu=${total_cpu_secs}s | out=$OUT_DIR"
 
 idx=0
 batch_num=1
-total_targets="${#SCHEDULE_TARGETS[@]}"
 while [ "$idx" -lt "$total_targets" ]; do
     b_end=$(( idx + JOBS ))
     [ "$b_end" -gt "$total_targets" ] && b_end="$total_targets"
@@ -286,7 +296,7 @@ on_signal() {
 trap cleanup_campaign EXIT
 trap on_signal INT TERM
 
-echo "[deep-fuzz] Pre-building all 8 fuzz binaries sequentially (CARGO_BUILD_JOBS=$BUILD_JOBS, avail_ram=${AVAIL_GB}GiB)..."
+echo "[deep-fuzz] Pre-building all ${total_targets} fuzz binaries sequentially (CARGO_BUILD_JOBS=$BUILD_JOBS, avail_ram=${AVAIL_GB}GiB)..."
 (
     cd "$FUZZ_CRATE_DIR"
     CARGO_BUILD_JOBS="$BUILD_JOBS" nice_idle cargo +nightly fuzz build

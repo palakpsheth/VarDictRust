@@ -1108,5 +1108,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         print("  " + fut.result())
 PY
 
+python3 "$ROOT_DIR/harness/confusion_ratchet.py" --check-portable
+
 ELAPSED_MS=$(( $(now_ms) - T0_MS ))
-echo "PASS run_portable_invariants: all 5 portable invariant gates green (${ELAPSED_MS}ms)"
+echo "PASS run_portable_invariants: all 5 portable invariant gates + confusion ratchet green (${ELAPSED_MS}ms)"

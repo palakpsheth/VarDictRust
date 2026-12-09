@@ -507,6 +507,12 @@ unset GOLDEN_RUN_ID
 echo "$(ts) [Recertify 4/5] Synchronizing documentation fingerprint & SHA-256 manifest tables..."
 python3 "$ROOT_DIR/harness/sync_evidence_docs.py" --repo-root "$ROOT_DIR"
 
+echo "$(ts) Checking 4-quadrant clinical confusion-matrix ratchets (RWD evidence + monotonicity)..."
+python3 "$ROOT_DIR/harness/confusion_ratchet.py" --check-rwd --from-evidence --require-group evidence
+if git rev-parse --verify origin/main >/dev/null 2>&1; then
+    python3 "$ROOT_DIR/harness/confusion_ratchet.py" --verify-git-monotonic origin/main
+fi
+
 echo "$(ts) [Recertify 5/5] Running Master Acceptance Gate (8/8)..."
 bash "$ROOT_DIR/harness/acceptance.sh"
 

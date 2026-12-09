@@ -42,7 +42,7 @@ git checkout -b <type>/<slug> origin/main
 ### 2. Pre-PR Verification Sequence
 Commit your changes first, then run:
 ```bash
-# 1. Run all 37 harness self-tests, release/citation consistency guard, and strict Zensical build check
+# 1. Run all 39 harness self-tests, release/citation consistency guard, and strict Zensical build check
 bash harness/run_self_tests.sh
 python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py --phase pre-tag --verify-cargo-list
 python3 harness/prepare_docs_site.py && zensical build --clean --strict && rm -rf .docs_staged site .cache

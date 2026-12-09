@@ -259,7 +259,7 @@ fn exercise_hotspot_and_orientation(
         .unwrap_or(b'C');
     let anchor_alt_b = if anchor_ref_b == b'C' { b'T' } else { b'C' };
 
-    let catalog = match b0 % 3 {
+    let catalog = match b0 % 5 {
         0 => {
             let cat = HotspotCatalog::Builtin(BuiltinAssembly::Grch38);
             // Curated GRCh38 `TP53 R248Q` (`chr17:7674220 C>T`) with UCSC/bare + case-folding.
@@ -269,6 +269,38 @@ fn exercise_hotspot_and_orientation(
             cat
         }
         1 => HotspotCatalog::Builtin(BuiltinAssembly::Grch37),
+        2 => {
+            let asm = if (b1 & 1) == 0 {
+                BuiltinAssembly::Grch38
+            } else {
+                BuiltinAssembly::Grch37
+            };
+            let cat = HotspotCatalog::BuiltinSolid(asm);
+            if asm == BuiltinAssembly::Grch38 {
+                assert!(cat.matches_cpra("chr7", 140_753_336, "A", "T")); // BRAF V600E
+                assert!(!cat.matches_cpra("chr20", 32_434_638, "A", "AG")); // ASXL1 heme-only
+            } else {
+                assert!(cat.matches_cpra("7", 140_453_136, "A", "T")); // GRCh37 BRAF V600E
+                assert!(cat.matches_cpra("7", 55_259_524, "T", "A")); // GRCh37 EGFR L861Q
+                assert!(!cat.matches_cpra("20", 31_022_441, "A", "AG")); // GRCh37 ASXL1 heme-only
+            }
+            cat
+        }
+        3 => {
+            let asm = if (b1 & 1) == 0 {
+                BuiltinAssembly::Grch38
+            } else {
+                BuiltinAssembly::Grch37
+            };
+            let cat = HotspotCatalog::BuiltinHeme(asm);
+            if asm == BuiltinAssembly::Grch38 {
+                assert!(cat.matches_cpra("chr20", 32_434_638, "A", "AG")); // ASXL1
+            } else {
+                assert!(cat.matches_cpra("20", 31_022_441, "A", "AG")); // GRCh37 ASXL1
+                assert!(!cat.matches_cpra("7", 55_259_524, "T", "A")); // EGFR L861Q solid-only
+            }
+            cat
+        }
         _ => {
             let mut tsv = format!(
                 "{chr}\t{anchor_pos}\t{}\t{}\n",
@@ -1509,6 +1541,55 @@ fuzz_target!(|data: &[u8]| {
             template_length: -(m_span as i32),
             ..SamRecord::default()
         });
+
+        // Switch 54 (`cigar_rescue_anchored_dual_sclip`, anchored `>= 25 bp` & `>= 50%`) +
+        // Switch 55 (`cigar_mnv_no_plus5_qcliff`, adjacent cis-MNV at Q24 between base_qual and +5).
+        let anch_m = 30u32.min(base_end.saturating_sub(mnp_start).saturating_add(1));
+        if anch_m >= 25 {
+            let mut dual_seq = Vec::with_capacity(10 + anch_m as usize + 10);
+            dual_seq.extend_from_slice(&mnp_seq[..10]);
+            for k in 0..anch_m as usize {
+                let r_idx = (mnp_start as usize)
+                    .saturating_sub(base_start as usize)
+                    .saturating_add(k);
+                let rb = ref_seq.get(r_idx).copied().unwrap_or(b'A');
+                let b = if k == 8 || k == 9 {
+                    if rb == b'G' {
+                        b'A'
+                    } else {
+                        b'G'
+                    }
+                } else {
+                    rb
+                };
+                dual_seq.push(b);
+            }
+            dual_seq.extend_from_slice(&mnp_seq[10..20]);
+            let mut dual_q = vec![b'I'; dual_seq.len()];
+            // Q24 (`!` + 24 = `9`) sits above `base_qual=22.5` but below `base_qual + 5.0`
+            dual_q[18] = b'!' + 24;
+            dual_q[19] = b'!' + 24;
+            raw_records.push(SamRecord {
+                name: b"sw54_55_dual_mnv".to_vec(),
+                flags: 0x1 | 0x2 | 0x40,
+                reference_name: Some("chr1".to_string()),
+                alignment_start: Some(Pos1(mnp_start)),
+                alignment_end: Some(Pos1(mnp_start.saturating_add(anch_m - 1))),
+                mapping_quality: Some(60),
+                cigar: vec![
+                    (10, CigarKind::SoftClip),
+                    (anch_m, CigarKind::Match),
+                    (10, CigarKind::SoftClip),
+                ],
+                sequence: dual_seq,
+                quality_scores: dual_q,
+                nm: Some(2),
+                mate_reference_name: Some("=".to_string()),
+                mate_alignment_start: Some(Pos1(mnp_start)),
+                template_length: anch_m as i32,
+                ..SamRecord::default()
+            });
+        }
     }
 
     // When long-read preset is wired to the cached >=70 kbp real FASTA, inject an overhang read
