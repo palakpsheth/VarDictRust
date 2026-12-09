@@ -13,20 +13,20 @@ Reference companion for [`.agents/skills/vardictrust-release/SKILL.md`](../SKILL
 | 1 | `Cargo.toml` | `[workspace.package]` $\to$ `version = "X.Y.Z"` | Workspace package version inherited by both crates |
 | 2 | `crates/vardictrust/Cargo.toml` | `vardictrust-core = { path = "../vardictrust-core", version = "X.Y.Z" }` | Pin required by `cargo publish -p vardictrust` on Crates.io |
 | 3 | `Cargo.lock` | `name = "vardictrust"` & `name = "vardictrust-core"` $\to$ `version = "X.Y.Z"` | Updated via `cargo update -w` |
-| 4 | `CITATION.cff` | `version: X.Y.Z`, `date-released: "YYYY-MM-DD"`, `abstract:` (`53 CompatProfile switches`), and `references:` (`Lai et al. 2016` `10.1093/nar/gkw227` first) | Zenodo / scholarly citation metadata |
+| 4 | `CITATION.cff` | `version: X.Y.Z`, `date-released: "YYYY-MM-DD"`, `abstract:` (`56 CompatProfile switches`), and `references:` (`Lai et al. 2016` `10.1093/nar/gkw227` first) | Zenodo / scholarly citation metadata |
 | 5 | `CHANGELOG.md` | `## [Unreleased]`, `## [X.Y.Z] - YYYY-MM-DD`, `[Unreleased]: .../vX.Y.Z...HEAD`, `[X.Y.Z]: .../vPrev...vX.Y.Z` | Keep-a-Changelog release history & diff links |
 | 6 | `.github/ISSUE_TEMPLATE/bug_report.yml` | `placeholder: "vardictrust X.Y.Z (commit ...)"` | Issue template version example |
 | 7 | `packaging/bioconda/prepare_bioconda_pr.sh` | `VERSION="${1:-X.Y.Z}"` | Default version fallback for Phase 3A Bioconda script |
 | 8 | `packaging/nf-core/prepare_nfcore_pr.sh` | `VERSION="${1:-X.Y.Z}"` | Default version fallback for Phase 3B Nextflow script |
 | 9 | `harness/run_self_tests.sh` | `# VarDictRust vX.Y.Z — Harness Self-Test Runner` | Header version banner |
 | 10 | `docs/release/vX.Y.Z-pr.md` | `# Release vX.Y.Z:` | Release certification dossier (`FP`, `PERF_FP`, test counts, 4-channel checklist) |
-| 11 | `README.md` | `--tag vX.Y.Z`, `version = {X.Y.Z}`, `96`-row CLI parameter table, and `964` test breakdown (`699 + 110 + 74 + 2 + 3 + 39 + 37`) | Main repository landing page |
-| 12 | `DIVERGENCES.md` | `Verified Parity Baseline (release/vX.Y.Z`, `##source=VarDict_v1.8.2`, `964 PASS` (`699 PASS` core lib), `3.21x speedup, 1.30x flat RSS`, `32403456ce1d03f4` | Empirical divergence & certification summary |
-| 13 | `CONTRIBUTING.md` | `964` workspace tests (`§5.4`), `aarch64-unknown-linux-musl` (`§9.5`), and `.agents/skills/` runbook links | Contributor & release guide |
-| 14 | `benchmarks/README.md` & `harness/README.md` | `Certified in \`vX.Y.Z\``, link to `docs/release/vX.Y.Z-pr.md`, `964` workspace tests, and `37` diagnostic test scripts | Benchmark scoreboard & harness overview |
-| 15 | `docs/testing/test-matrix-and-ci-audit.md` | `vX.Y.Z`, `964` workspace tests (`699` core lib + `110` `corpus_parity` + `74` `engine_behavior` + `2` `amplicon_stream_mem` + `3` `cram_stack` + `39` bin + `37` CLI integration), `32403456ce1d03f4` | Testing matrix & CI audit specification |
+| 11 | `README.md` | `--tag vX.Y.Z`, `version = {X.Y.Z}`, `96`-row CLI parameter table, and `966` test breakdown (`700 + 110 + 75 + 2 + 3 + 39 + 37`) | Main repository landing page |
+| 12 | `DIVERGENCES.md` | `Verified Parity Baseline (release/vX.Y.Z`, `##source=VarDict_v1.8.2`, `966 PASS` (`700 PASS` core lib), `3.21x speedup, 1.30x flat RSS`, `32403456ce1d03f4` | Empirical divergence & certification summary |
+| 13 | `CONTRIBUTING.md` | `966` workspace tests (`§5.4`), `aarch64-unknown-linux-musl` (`§9.5`), and `.agents/skills/` runbook links | Contributor & release guide |
+| 14 | `benchmarks/README.md` & `harness/README.md` | `Certified in \`vX.Y.Z\``, link to `docs/release/vX.Y.Z-pr.md`, `966` workspace tests, and `37` diagnostic test scripts | Benchmark scoreboard & harness overview |
+| 15 | `docs/testing/test-matrix-and-ci-audit.md` | `vX.Y.Z`, `966` workspace tests (`700` core lib + `110` `corpus_parity` + `75` `engine_behavior` + `2` `amplicon_stream_mem` + `3` `cram_stack` + `39` bin + `37` CLI integration), `32403456ce1d03f4` | Testing matrix & CI audit specification |
 | 16 | `docs/validation/omnibus-empirical-validation.md` | `Release \`vX.Y.Z\`` header, `32403456ce1d03f4`, and §13 16-file SHA-256 manifest | Omnibus empirical validation report |
-| 17 | `zensical.toml`, `wiki/Home.md`, & `wiki/_Sidebar.md` | `"Release vX.Y.Z Certification" = "docs/release/vX.Y.Z-pr.md"`, `vX.Y.Z` links, and `964` workspace tests | ReadTheDocs navigation & GitHub Wiki |
+| 17 | `zensical.toml`, `wiki/Home.md`, & `wiki/_Sidebar.md` | `"Release vX.Y.Z Certification" = "docs/release/vX.Y.Z-pr.md"`, `vX.Y.Z` links, and `966` workspace tests | ReadTheDocs navigation & GitHub Wiki |
 | 18 | `.github/SECURITY.md` | **`X.Y.x`** \| `:white_check_mark:` and `< X.Y.0` \| `:x:` in Supported Versions table (single active `major.minor.x` derived from `Cargo.toml`) | Active supported release branch policy |
 
 ### Additional Pre-Tag Consistency Guards (`check_release_consistency.py` Guards `G1`–`G3`)
@@ -35,9 +35,9 @@ In addition to the 18 pre-tag version surfaces above, `--phase pre-tag` enforces
 
 | Guard | Validated Surfaces | Invariant Enforced |
 | :--- | :--- | :--- |
-| `G1` | `crates/vardictrust/src/cli.rs`, `README.md`, `CITATION.cff`, `ROADMAP.md`, `docs/ecosystem-survey.md`, `docs/migration.md`, `zensical.toml`, & `wiki/_Sidebar.md` | Exact 1:1 short/long CLI flag parity across all `96` `Cli` arguments (`7` functional groups) vs `README.md`'s `96`-row table, `53` `CompatProfile` switches (`consensus_bam_compat`, `continuous_pstd_qstd`, `sv_downstream_vcf_interop`, `tile_span_100k`, `consensus_n_exempt_with_include_n`, `complex_non_conflicting_ref_depth`, & `pileup_left_align_sort_and_seam`, including `CITATION.cff` `abstract:`), `Lai et al. 2016` (`10.1093/nar/gkw227`) `CITATION.cff` primacy, and `var2vcf_*.pl` / `--compat=v1.1\|v1.2\|off` migration guide checks |
+| `G1` | `crates/vardictrust/src/cli.rs`, `README.md`, `CITATION.cff`, `ROADMAP.md`, `docs/ecosystem-survey.md`, `docs/migration.md`, `zensical.toml`, & `wiki/_Sidebar.md` | Exact 1:1 short/long CLI flag parity across all `96` `Cli` arguments (`7` functional groups) vs `README.md`'s `96`-row table, `56` `CompatProfile` switches (`consensus_bam_compat`, `continuous_pstd_qstd`, `sv_downstream_vcf_interop`, `tile_span_100k`, `consensus_n_exempt_with_include_n`, `complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`, `cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, & `somatic_is_noise_indel_strong`, including `CITATION.cff` `abstract:`), `Lai et al. 2016` (`10.1093/nar/gkw227`) `CITATION.cff` primacy, and `var2vcf_*.pl` / `--compat=v1.1\|v1.2\|v1.3\|off` migration guide checks |
 | `G2` | `UPSTREAM.toml` | Immutable reference comparator pins (`VarDictJava` `1.8.3` commit `0886261`, `VarDict` scripts commit `009e017`, and advisory `vardictcpp` `3` build `hc52dbad_0`) |
-| `G3` | `.github/workflows/ci.yml` & `.agents/skills/vardictrust-release/references/version-surface-map.md` | Synchronized workspace test-count breakdown (`964` total: `699` `vardictrust-core` lib + `39` `vardictrust` bin + `116` integration + `110` `corpus_parity`) |
+| `G3` | `.github/workflows/ci.yml` & `.agents/skills/vardictrust-release/references/version-surface-map.md` | Synchronized workspace test-count breakdown (`966` total: `700` `vardictrust-core` lib + `39` `vardictrust` bin + `117` integration + `110` `corpus_parity`) |
 
 ---
 
@@ -53,4 +53,4 @@ These two surfaces depend on live upstream artifacts and must **not** have their
 ### Advisory External Registry Portals (Verified in Phase 3C)
 
 - **ReadTheDocs Project Admin (`vardictrust.readthedocs.io`):** Verify `description` and `project_url` (`https://github.com/palakpsheth/VarDictRust`) in the ReadTheDocs project dashboard alongside `zensical.toml` `site_description`.
-- **ELIXIR `bio.tools` (`biotools:vardictrust`):** Update `version` (`X.Y.Z`), license (`MIT`), and dual-mode `--compat=vardictjava` / `--compat=v1.1|v1.2|off` summary at `https://bio.tools/vardictrust` (note that `packaging/bioconda/recipes/vardictrust/meta.yaml` is already `1.1.0` pure `MIT`, while `packaging/nf-core/modules/vardictrust/{environment.yml,meta.yml}` retains `MIT` + `GPL-2.0-or-later` while pinned to `1.0.10` and flips to pure `MIT` upon bumping to `1.1.0+` in Phase 3B).
+- **ELIXIR `bio.tools` (`biotools:vardictrust`):** Update `version` (`X.Y.Z`), license (`MIT`), and dual-mode `--compat=vardictjava` / `--compat=v1.1|v1.2|v1.3|off` summary at `https://bio.tools/vardictrust` (note that `packaging/bioconda/recipes/vardictrust/meta.yaml` is already `1.1.0` pure `MIT`, while `packaging/nf-core/modules/vardictrust/{environment.yml,meta.yml}` retains `MIT` + `GPL-2.0-or-later` while pinned to `1.0.10` and flips to pure `MIT` upon bumping to `1.1.0+` in Phase 3B).

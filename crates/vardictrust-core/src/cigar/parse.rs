@@ -1336,25 +1336,17 @@ impl<'a> CigarParser<'a> {
         }
 
         // T046: Ignore reads that are softclipped at both ends and both greater than 10 bp
-        // Java regex ^\d\dS.*\d\dS$ means: first soft clip exactly 2 digits (10-99),
-        // last soft clip at least 2 digits (>= 10). Bypassed under long-read presets
-        // (`--preset hifi|ont`) where adapter/kinetics terminal soft-clips `(10..=99)S` are routine.
-        if !self.config.is_long_read_preset() && cigar_elements.len() >= 2 {
-            if let (
-                Some(&(len_first, CigarKind::SoftClip)),
-                Some(&(len_last, CigarKind::SoftClip)),
-            ) = (cigar_elements.first(), cigar_elements.last())
-            {
-                if (10..=99).contains(&len_first) && len_last >= 10 {
-                    // F8 churn fix: put back scratch before dropping the read.
-                    if let Some((s, q)) = modified_bufs {
-                        self.scratch_seq = s;
-                        self.scratch_qual = q;
-                    }
-                    self.scratch_elements = cigar_elements;
-                    return Ok(()); // Drop read
-                }
+        // (`Patterns.java:161` `^\d\dS.*\d\dS$`, `CigarParser.java:296-299`), unless
+        // bypassed on long-read presets (`--preset hifi|ont`) or rescued by Switch 54
+        // (`CompatProfile::cigar_rescue_anchored_dual_sclip`, `Issue #199`).
+        if should_drop_bilateral_soft_clip(self.config, &cigar_elements) {
+            // F8 churn fix: put back scratch before dropping the read.
+            if let Some((s, q)) = modified_bufs {
+                self.scratch_seq = s;
+                self.scratch_qual = q;
             }
+            self.scratch_elements = cigar_elements;
+            return Ok(()); // Drop read
         }
 
         let include_eqx = self.config.compat.eqx_cigar_read_length;
@@ -1996,6 +1988,11 @@ impl<'a> CigarParser<'a> {
                             }
                         };
                         if !is_primary_ref_match {
+                            let mnv_ext_min_qual = if self.config.compat.cigar_mnv_no_plus5_qcliff {
+                                self.config.base_qual
+                            } else {
+                                self.config.base_qual + 5.0
+                            };
                             while start < i32::MAX
                                 && u32::try_from(start.saturating_add(1))
                                     .is_ok_and(|pu| pu >= mnv_bound_start && pu <= mnv_bound_end)
@@ -2012,9 +2009,7 @@ impl<'a> CigarParser<'a> {
                                 let Some(&nuc) = query_seq.get(next_read_idx) else {
                                     break;
                                 };
-                                if (qual_phred(&query_qual, next_read_idx))
-                                    < self.config.base_qual + 5.0
-                                {
+                                if qual_phred(&query_qual, next_read_idx) < mnv_ext_min_qual {
                                     break;
                                 }
                                 if nuc == b'N' || nuc == b'n' {
@@ -2066,8 +2061,8 @@ impl<'a> CigarParser<'a> {
                                         }
                                         let subseq_read_idx = read_pos_inc + subseq_len;
                                         if subseq_read_idx >= query_seq.len()
-                                            || (qual_phred(&query_qual, subseq_read_idx))
-                                                < self.config.base_qual + 5.0
+                                            || qual_phred(&query_qual, subseq_read_idx)
+                                                < mnv_ext_min_qual
                                         {
                                             break;
                                         }
@@ -6067,6 +6062,56 @@ pub fn strip_outer_positive_hard_clips_and_pads(elements: &mut Vec<(u32, CigarKi
     if lead > 0 {
         elements.drain(..lead);
     }
+}
+
+/// Returns `true` when a non-long-read alignment carries bilateral soft-clips matching
+/// VarDictJava's `BEGIN_dig_dig_S_ANY_dig_dig_S_END` (`^\d\dS.*\d\dS$`: leading `10..=99S`
+/// and trailing `>= 10S`, `Patterns.java:161`, `CigarParser.java:296-299`) and is not
+/// rescued by Switch 54 (`CompatProfile::cigar_rescue_anchored_dual_sclip`, `Issue #199`).
+///
+/// Called identically from `CigarParser::parse_cigar_record`, `scan_multi_tile_max_read_lengths`
+/// (`replay_prescan_candidate`), and `complex_ref::prepare_complex_ref_read` to preserve
+/// `Tiled == Untiled` and `M_conflict` reference-depth invariance.
+#[inline]
+pub(crate) fn should_drop_bilateral_soft_clip(
+    config: &Config,
+    cigar_elements: &[(u32, CigarKind)],
+) -> bool {
+    if config.is_long_read_preset() || cigar_elements.len() < 2 {
+        return false;
+    }
+    let (Some(&(len_first, CigarKind::SoftClip)), Some(&(len_last, CigarKind::SoftClip))) =
+        (cigar_elements.first(), cigar_elements.last())
+    else {
+        return false;
+    };
+    if !(10..=99).contains(&len_first) || len_last < 10 {
+        return false;
+    }
+    if !config.compat.cigar_rescue_anchored_dual_sclip {
+        return true;
+    }
+    let include_eqx = config.compat.eqx_cigar_read_length;
+    let mut aligned_mx = 0u32;
+    let mut total_len_mis = 0u32;
+    for &(len, kind) in cigar_elements {
+        match kind {
+            CigarKind::Match => {
+                aligned_mx = aligned_mx.saturating_add(len);
+                total_len_mis = total_len_mis.saturating_add(len);
+            }
+            CigarKind::SequenceMatch | CigarKind::SequenceMismatch if include_eqx => {
+                aligned_mx = aligned_mx.saturating_add(len);
+                total_len_mis = total_len_mis.saturating_add(len);
+            }
+            CigarKind::Insertion | CigarKind::SoftClip => {
+                total_len_mis = total_len_mis.saturating_add(len);
+            }
+            _ => {}
+        }
+    }
+    let min_anchored = config.minmatch.max(25);
+    !(aligned_mx >= min_anchored && aligned_mx.saturating_mul(2) >= total_len_mis)
 }
 
 /// Helper to calculate the read length including matched, soft-clipped, and insertion segments,

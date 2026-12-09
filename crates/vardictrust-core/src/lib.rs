@@ -10,13 +10,15 @@
 //! - **Default parity (`--compat=vardictjava`):** [`config::COMPAT_VARDICTJAVA_1_8_3`]
 //!   ([`config::CompatTarget::VardictJava183`]) reproduces VarDictJava v1.8.3 + `var2vcf_*.pl`
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
-//! - **Opt-in corrections (`--compat=off`):** [`config::COMPAT_OFF`]
-//!   ([`config::CompatTarget::Off`]) enables all 53 [`config::CompatProfile`] accuracy,
+//! - **Opt-in corrections (`--compat=off` / `--compat=v1.1|v1.2|v1.3`):** [`config::COMPAT_OFF`]
+//!   ([`config::CompatTarget::Off`]) and [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) enable all 56
+//!   [`config::CompatProfile`] accuracy (with immutable pins [`config::COMPAT_V1_1`] `1..=32` and [`config::COMPAT_V1_2`] `1..=53`),
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
 //!   overlap/`dlen` matching, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `BND` VCFv4.2/v4.3 interop), `=`/`X` (`--eqx`) CIGAR,
 //!   UMI consensus BAM (`consensus_bam_compat` & `consensus_n_exempt_with_include_n`), Wave-8 (`Issue #160`),
-//!   and `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`) calling/statistical
-//!   fixes, and stamps `##VarDictRustCompat=off`
+//!   `Issues #188`/`#190` (`complex_non_conflicting_ref_depth`, `pileup_left_align_sort_and_seam`), and `Issue #199`
+//!   (`cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, `somatic_is_noise_indel_strong`) calling/statistical
+//!   fixes, and stamp `##VarDictRustCompat={v1.1|v1.2|v1.3|off}`
 //!   in the VCF header; full 18/18 `var2vcf` post-filtering (including multi-allelic emission via
 //!   [`config::Config::vcf_all_alleles`] / `--vcf-all-alleles`) works under both profiles.
 //!
@@ -2418,8 +2420,6 @@ fn replay_prescan_candidate(
     cigar_str: &mut String,
     config: &config::Config,
 ) -> Result<(), VardictError> {
-    use noodles::sam::alignment::record::cigar::op::Kind as CigarKind;
-
     let include_eqx = config.compat.eqx_cigar_read_length;
     let strip_outer_hp = config.compat.cigar_strip_outer_hard_clips;
     let effective_orig = if strip_outer_hp {
@@ -2494,14 +2494,8 @@ fn replay_prescan_candidate(
     if strip_outer_hp {
         crate::cigar::parse::strip_outer_positive_hard_clips_and_pads(cigar_elements);
     }
-    if !config.is_long_read_preset() && cigar_elements.len() >= 2 {
-        if let (Some(&(len_first, CigarKind::SoftClip)), Some(&(len_last, CigarKind::SoftClip))) =
-            (cigar_elements.first(), cigar_elements.last())
-        {
-            if (10..=99).contains(&len_first) && len_last >= 10 {
-                return Ok(());
-            }
-        }
+    if crate::cigar::parse::should_drop_bilateral_soft_clip(config, cigar_elements) {
+        return Ok(());
     }
 
     let read_len_match_ins =
@@ -17517,12 +17511,15 @@ mod tests {
         let mut chr_lens = HashMap::new();
         chr_lens.insert("chr1".to_string(), 500usize);
 
-        // 1. `25H15S150M12S30P` under `-k 0`:
-        //    - default (`cigar_strip_outer_hard_clips = false`): outer `25H`/`30P` hide `15S...12S`
-        //      from the double-soft-clip drop check (`lib.rs:1508`), advancing `cur_max` to `177`.
-        //    - `--compat=off` (`cigar_strip_outer_hard_clips = true`): outer `25H`/`30P` (`len > 0`)
-        //      are trimmed (`AstraZeneca-NGS/VarDictJava#341`, `AstraZeneca-NGS/VarDictJava#103`),
-        //      exposing `15S150M12S` to the double-soft-clip filter so `cur_max` stays `100`.
+        // 1. `25H15S150M12S30P` (well-anchored `150/177 >= 50%`) & `25H60S40M60S30P` (un-anchored `40/160 < 50%`) under `-k 0`:
+        //    - default (`cigar_strip_outer_hard_clips = false`): outer `25H`/`30P` hide `S...S`
+        //      from the double-soft-clip drop check, advancing `cur_max` to `177` / `160`.
+        //    - `--compat=v1.1|v1.2` (`cigar_strip_outer_hard_clips = true`, `cigar_rescue_anchored_dual_sclip = false`):
+        //      outer `25H`/`30P` (`len > 0`) are trimmed (`AstraZeneca-NGS/VarDictJava#341`, `AstraZeneca-NGS/VarDictJava#103`),
+        //      exposing both `S...S` reads to the pre-Switch-54 double-soft-clip filter (`cur_max` stays `100`).
+        //    - `--compat=v1.3|off` (`Switch 22` + `Switch 54` `cigar_rescue_anchored_dual_sclip = true`):
+        //      well-anchored `15S150M12S` (`150 >= 25` & `2*150 >= 177`) is rescued (`cur_max = 177`),
+        //      while un-anchored `60S40M60S` (`2*40 < 160`) is still trimmed & dropped (`cur_max = 100`).
         let hp_soft_cigar = [
             (25, CigarKind::HardClip),
             (15, CigarKind::SoftClip),
@@ -17530,44 +17527,71 @@ mod tests {
             (12, CigarKind::SoftClip),
             (30, CigarKind::Pad),
         ];
-        for (compat, expected_max) in [
-            (crate::config::COMPAT_VARDICTJAVA_1_8_3, 177),
-            (crate::config::COMPAT_OFF, 100),
+        let hp_unanchored_soft_cigar = [
+            (25, CigarKind::HardClip),
+            (60, CigarKind::SoftClip),
+            (40, CigarKind::Match),
+            (60, CigarKind::SoftClip),
+            (30, CigarKind::Pad),
+        ];
+        for (cigar_case, exp_table) in [
+            (
+                &hp_soft_cigar[..],
+                [
+                    (crate::config::COMPAT_VARDICTJAVA_1_8_3, 177),
+                    (crate::config::COMPAT_V1_1, 100),
+                    (crate::config::COMPAT_V1_2, 100),
+                    (crate::config::COMPAT_V1_3, 177),
+                    (crate::config::COMPAT_OFF, 177),
+                ],
+            ),
+            (
+                &hp_unanchored_soft_cigar[..],
+                [
+                    (crate::config::COMPAT_VARDICTJAVA_1_8_3, 160),
+                    (crate::config::COMPAT_V1_1, 100),
+                    (crate::config::COMPAT_V1_2, 100),
+                    (crate::config::COMPAT_V1_3, 100),
+                    (crate::config::COMPAT_OFF, 100),
+                ],
+            ),
         ] {
-            let cfg = crate::config::Config {
-                reference: ref_fa.to_string_lossy().into_owned(),
-                realign: 0,
-                compat,
-                ..Default::default()
-            };
-            let mut scanner = BoundedParentRefScanner::new(&reg, &chr_lens, &cfg);
-            let mut steps = vec![Vec::new()];
-            let mut cur_max = 100i32;
-            let mut seq = Vec::new();
-            let mut qual = Vec::new();
-            let mut elems = Vec::new();
-            let mut cstr = String::new();
-            replay_prescan_candidate(
-                0,
-                1,
-                50,
-                200,
-                0,
-                false,
-                &hp_soft_cigar,
-                &mut seq,
-                &mut qual,
-                &[],
-                &tiles,
-                &mut steps,
-                &mut cur_max,
-                &mut scanner,
-                &mut elems,
-                &mut cstr,
-                &cfg,
-            )
-            .unwrap();
-            assert_eq!(cur_max, expected_max, "compat={:?}", compat.target);
+            for (compat, expected_max) in exp_table {
+                let cfg = crate::config::Config {
+                    reference: ref_fa.to_string_lossy().into_owned(),
+                    realign: 0,
+                    compat,
+                    ..Default::default()
+                };
+                let mut scanner = BoundedParentRefScanner::new(&reg, &chr_lens, &cfg);
+                let mut steps = vec![Vec::new()];
+                let mut cur_max = 100i32;
+                let mut seq = Vec::new();
+                let mut qual = Vec::new();
+                let mut elems = Vec::new();
+                let mut cstr = String::new();
+                replay_prescan_candidate(
+                    0,
+                    1,
+                    50,
+                    200,
+                    0,
+                    false,
+                    cigar_case,
+                    &mut seq,
+                    &mut qual,
+                    &[],
+                    &tiles,
+                    &mut steps,
+                    &mut cur_max,
+                    &mut scanner,
+                    &mut elems,
+                    &mut cstr,
+                    &cfg,
+                )
+                .unwrap();
+                assert_eq!(cur_max, expected_max, "compat={:?}", compat.target);
+            }
         }
 
         // 2. Zero-length `0H` (`len == 0`) must NOT be stripped under `COMPAT_OFF` (`realign = 1`),
@@ -18539,12 +18563,12 @@ mod tests {
         f012_n_reads.sort_by_key(|r| r.alignment_start().unwrap().get());
         write_test_bam(&f012_n_bam, "chr1", 2000, &f012_n_reads);
 
-        let run_f012 = |tile_sz: u32| -> String {
+        let run_f012 = |compat: crate::config::CompatProfile, tile_sz: u32| -> String {
             let mut cfg = crate::config::Config {
                 bam: format!("{}|{}", f012_t_bam.display(), f012_n_bam.display()),
                 reference: f012_fa.to_string_lossy().into_owned(),
                 region: Some("chr1:1-600".to_string()),
-                compat: crate::config::COMPAT_OFF,
+                compat,
                 tile_size: Some(tile_sz),
                 realign: 0,
                 read_pos: 0.0,
@@ -18566,18 +18590,30 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let f012_untiled = run_f012(500_000);
-        assert!(
-            f012_untiled.contains("chr1\t140\t.\tCA\tC\t")
-                && f012_untiled.contains("STATUS=LikelySomatic")
-                && f012_untiled.contains(";VD=10;"),
-            "F-01.2 untiled oracle must emit LikelySomatic with VD=10 at pos 140, got:\n{f012_untiled}"
-        );
-        let f012_tiled = run_f012(200);
-        assert_eq!(
-            f012_tiled, f012_untiled,
-            "F-01.2: 3-tile somatic next_held must run finalize_somatic_post_passes once and preserve LikelySomatic (not StrongSomatic)"
-        );
+        // Under frozen `COMPAT_V1_2` (`Switch 56 = false`), non-vacuously guards single-pass `next_held`
+        // (`LikelySomatic` preserved across 3-tile split rather than double-pass promoting to `StrongSomatic`);
+        // under `COMPAT_V1_3` / `COMPAT_OFF` (`Switch 56` `somatic_is_noise_indel_strong = true`), verifies
+        // `is_noise`-zeroed normal deletion promotes to `StrongSomatic` identically across untiled and 3-tile runs.
+        for (compat, exp_status) in [
+            (crate::config::COMPAT_V1_2, "STATUS=LikelySomatic"),
+            (crate::config::COMPAT_V1_3, "STATUS=StrongSomatic"),
+            (crate::config::COMPAT_OFF, "STATUS=StrongSomatic"),
+        ] {
+            let f012_untiled = run_f012(compat, 500_000);
+            assert!(
+                f012_untiled.contains("chr1\t140\t.\tCA\tC\t")
+                    && f012_untiled.contains(exp_status)
+                    && f012_untiled.contains(";VD=10;"),
+                "F-01.2 untiled ({:?}) must emit {exp_status} with VD=10 at pos 140, got:\n{f012_untiled}",
+                compat.target
+            );
+            let f012_tiled = run_f012(compat, 200);
+            assert_eq!(
+                f012_tiled, f012_untiled,
+                "F-01.2 ({:?}): 3-tile somatic next_held must run finalize_somatic_post_passes once and match untiled ({exp_status})",
+                compat.target
+            );
+        }
 
         // Subtest 1c (F-04): NON-VACUOUS split-tile single-allele VCF (`!vcf_all_alleles`, `realign: 1`, `indel_size: 200`)
         // using a PRNG non-repeating reference and soft-clipped split reads across `181..=330` (`150` bp > `sv_min_len = 50`):

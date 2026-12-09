@@ -268,6 +268,10 @@ class TestVcfHeaderParity(unittest.TestCase):
             v12_hdrs,
         )
 
+        v13_hdrs, _ = run_vcf(["--preset", "wes", "--compat=v1.3", "--orientation-bias=learn:0.02"])
+        self.assertEqual(v13_hdrs[2], "##VarDictRustCompat=v1.3")
+        self.assertEqual(v13_hdrs[3], "##VarDictRustPreset=wes")
+
         wes_off_hdrs, _ = run_vcf(["--preset", "wes", "--orientation-bias=off"])
         self.assertFalse(any(h.startswith("##VarDictRustOrientationPrior=") for h in wes_off_hdrs))
         self.assertFalse(any(h.startswith("##INFO=<ID=OBP,") for h in wes_off_hdrs))
@@ -349,6 +353,8 @@ class TestVcfHeaderParity(unittest.TestCase):
         self.assertFalse(detect_hotspot(["-N", "--hotspot", "targets.bed"]))
         self.assertEqual(detect_compat_target(["--compat=1.1"]), "v1.1")
         self.assertEqual(detect_compat_target(["--preset", "wes", "--compat", "v1.2"]), "v1.2")
+        self.assertEqual(detect_compat_target(["--compat=1.3"]), "v1.3")
+        self.assertEqual(detect_compat_target(["--preset", "wes", "--compat", "v1.3"]), "v1.3")
         self.assertEqual(detect_compat_target(["--preset", "wes"]), "off")
         self.assertIsNone(detect_compat_target(["--compat=vardictjava"]))
 

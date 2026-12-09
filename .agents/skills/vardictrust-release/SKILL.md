@@ -24,7 +24,7 @@ VarDictRust ships across **four binary/package channels** plus **ReadTheDocs**:
 | :--- | :--- | :--- | :--- |
 | **Phase 1 (`pre-tag`)** | `release/vX.Y.Z` PR $\to$ `main` | `--phase pre-tag --require-head-fingerprint` | Bump 18 pre-tag version surfaces (including `.github/SECURITY.md` **`X.Y.x`** \| `:white_check_mark:` and `< X.Y.0` \| `:x:` when `major.minor` advances), author `docs/release/vX.Y.Z-pr.md`, run `bash harness/recertify.sh` (refreshing all 16 `benchmarks/evidence/*.json` files + `sync_evidence_docs.py` + `acceptance.sh` 8/8) + `pr_check.sh` (6/6), squash-merge to `main`. |
 | **Phase 2 (`post-tag`)** | Annotated tag `vX.Y.Z` on `main` | `--phase post-tag` | Push `vX.Y.Z` tag $\to$ `.github/workflows/release.yml` publishes GitHub Release + SLSA provenance + Crates.io (`vardictrust-core`, `vardictrust`). |
-| **Phase 3A (`post-bioconda`)** | Post-GitHub tarball `vX.Y.Z.tar.gz` | `--phase post-bioconda` | Run `bash packaging/bioconda/prepare_bioconda_pr.sh X.Y.Z` + `bash harness/test_bioconda_recipe.sh`, sync `meta.yaml` to `VarDictRust` `main` (`chore/bioconda-vX.Y.Z`), open PR on `bioconda/bioconda-recipes`. |
+| **Phase 3A (`post-bioconda`)** | Post-GitHub tarball `vX.Y.Z.tar.gz` | `--phase post-bioconda` | **Autobump-first:** run `bash packaging/bioconda/prepare_bioconda_pr.sh X.Y.Z` + `bash harness/test_bioconda_recipe.sh`, sync in-tree `meta.yaml` to `VarDictRust` `main` (`chore/bioconda-vX.Y.Z`), **do not** open a manual upstream fork PR for routine bumps, let `BiocondaBot` open its `bump/vardictrust` PR on `bioconda/bioconda-recipes`, verify 4/4 CI, and post `@BiocondaBot please add label` + `APPROVE` as recipe maintainer. |
 | **Phase 3B (`post-nfcore`)** | Post-Anaconda `linux-64` + `linux-aarch64` upload | `--phase post-nfcore` | Once `api.anaconda.org/package/bioconda/vardictrust` lists both `linux-64` and `linux-aarch64` tarballs for `X.Y.Z`, run `bash packaging/nf-core/prepare_nfcore_pr.sh X.Y.Z`, sync `packaging/nf-core/`, and push to `nf-core/modules`. |
 | **Phase 3C (`docs` & portals)** | Post-merge on `main` | `--phase post-nfcore` | Sync tags and trigger `stable` + `latest` ReadTheDocs builds (`bash harness/trigger_rtd.sh sync vardictrust vX.Y.Z && bash harness/trigger_rtd.sh build vardictrust stable && bash harness/trigger_rtd.sh build vardictrust latest`), and verify ReadTheDocs project metadata + ELIXIR `bio.tools` (`biotools:vardictrust`). |
 
@@ -73,26 +73,33 @@ gh run watch <run-id> --exit-status
 python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py --version X.Y.Z --phase post-tag
 ```
 
-### Phase 3A: Bioconda Recipe Update (`--phase post-bioconda`)
+### Phase 3A: Bioconda Recipe Update — Autobump-First Policy (`--phase post-bioconda`)
+Routine version bumps (`version` + `sha256` + `about.description` only, with no structural `build.sh` or `requirements` changes) **must** follow the permanent **`BiocondaBot` autobump-first** policy: sync in-tree `packaging/bioconda/recipes/vardictrust/meta.yaml` to `VarDictRust` `main`, **never** open a manual upstream fork PR on `bioconda/bioconda-recipes` (manual fork PRs block GitHub self-`APPROVE` and race `BiocondaBot`'s `bump/vardictrust` branch), wait for `BiocondaBot` to open the automated `bump/vardictrust` PR, verify all 4/4 CI checks, and post `@BiocondaBot please add label` + `APPROVE` as recipe maintainer. Reserve manual upstream fork PRs strictly for structural `build.sh`, compiler/dependency, or test-command changes that `BiocondaBot` autobump cannot generate.
 ```bash
 bash packaging/bioconda/prepare_bioconda_pr.sh X.Y.Z
 bash harness/test_bioconda_recipe.sh
 python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py --version X.Y.Z --phase post-bioconda
 
-# Sync updated meta.yaml to VarDictRust main via PR, then push branch to bioconda-recipes fork
+# 1. Sync updated in-tree meta.yaml to VarDictRust main ONLY (do NOT push a manual fork PR to bioconda-recipes for routine version bumps):
 git checkout -b chore/bioconda-vX.Y.Z origin/main
 git add packaging/bioconda/recipes/vardictrust/meta.yaml
 git commit -m "chore(bioconda): update in-tree meta.yaml to vX.Y.Z sha256"
 git push -u origin chore/bioconda-vX.Y.Z
 
-# Once all 4 Bioconda CI checks pass (Lint, Linux Tests, OSX-64 Tests, CircleCI build and test (ARM)):
-# 1. Issue the official BiocondaBot command to apply the "please review & merge" label:
+# 2. Wait for BiocondaBot to open its automated `bump/vardictrust` PR ("Update vardictrust to X.Y.Z") on bioconda/bioconda-recipes:
+gh pr list --repo bioconda/bioconda-recipes --head bump/vardictrust --state open
+
+# 3. Verify the upstream recipe diff matches vX.Y.Z sha256 and wait until all 4/4 Bioconda CI checks pass
+#    (Lint, Linux Tests, OSX-64 Tests, CircleCI build and test (ARM)):
+gh pr checks <bioconda-pr> --repo bioconda/bioconda-recipes
+
+# 4. Issue the official BiocondaBot label command and submit formal maintainer APPROVE review on BiocondaBot's PR:
 gh pr comment <bioconda-pr> --repo bioconda/bioconda-recipes --body "@BiocondaBot please add label"
-# 2a. If PR was opened by BiocondaBot (autobump), approve as recipe maintainer:
 gh pr review <bioconda-pr> --repo bioconda/bioconda-recipes --approve
-# 2b. If PR was opened by palakpsheth from a fork (GitHub blocks self-APPROVE), post maintainer sign-off and ping @bioconda/core (which BiocondaBot reposts):
-gh pr review <bioconda-pr> --repo bioconda/bioconda-recipes --comment --body "Maintainer sign-off (@palakpsheth): all 4 multi-arch CI checks are green. Ready for merge."
-gh pr comment <bioconda-pr> --repo bioconda/bioconda-recipes --body "All CI checks (Lint, Linux x86_64, Linux ARM64, macOS x86_64) are green. Ready for review and merge from @bioconda/core. Thank you!"
+
+# Exception ONLY when structural recipe changes (build.sh / requirements / test commands) require a manual fork PR
+# (where GitHub blocks self-APPROVE on palakpsheth's own PR): close/supersede any duplicate bump PR, apply
+# `@BiocondaBot please add label` once 4/4 CI checks are green, and post a `--comment` maintainer sign-off for `@bioconda/core`.
 ```
 
 ### Phase 3B & 3C: Nextflow `nf-core/modules` & ReadTheDocs (`--phase post-nfcore`)
@@ -130,6 +137,7 @@ bash harness/trigger_rtd.sh build vardictrust latest
 | :--- | :--- |
 | "I'll bump `Cargo.toml` and `CHANGELOG.md` only, like `v1.0.2` did." | `v1.0.2` left 15 files at `1.0.1` (`crates/vardictrust/Cargo.toml`, `CITATION.cff`, `README.md`, etc.). Always run `bash harness/recertify.sh` and `check_release_consistency.py --version X.Y.Z --phase pre-tag --require-head-fingerprint`. |
 | "I'll compute `meta.yaml`'s SHA-256 from a local `git archive` before pushing the `vX.Y.Z` tag." | GitHub's generated source tarball can differ from local `git archive` metadata. Only run `prepare_bioconda_pr.sh X.Y.Z` in Phase 3A after `vX.Y.Z` is tagged on GitHub. |
+| "I'll open a manual fork PR on `bioconda/bioconda-recipes` right after tagging `vX.Y.Z` so we don't wait for `BiocondaBot`." | Manual fork PRs block GitHub self-`APPROVE` by `palakpsheth`, race `BiocondaBot`'s automated `bump/vardictrust` branch, and require `@bioconda/core` manual intervention. For routine version bumps, sync only in-tree `meta.yaml` to `VarDictRust` `main`, let `BiocondaBot` open the `bump/vardictrust` PR, verify 4/4 CI, and post `@BiocondaBot please add label` + `gh pr review <bioconda-pr> --repo bioconda/bioconda-recipes --approve`. |
 | "I'll run `nf-core modules containers create` as soon as the Bioconda PR merges." | Seqera Wave requires both `linux-64` and `linux-aarch64` packages to be indexed on `anaconda.org`. `prepare_nfcore_pr.sh` verifies both architectures before invoking Wave. |
 | "I'll tag `@nf-core/maintainers` or pass `"team_reviewers":["maintainers"]` on the `nf-core/modules` bump PR." | Per `@famosab` (`nf-core/modules#13830`), never mass-ping `@nf-core/maintainers` on routine module version bumps. Apply the `"Ready for Review"` and `"update module"` labels and post in `nf-core` Slack `#request-review` (or request a prior module maintainer individually without `@nf-core/maintainers`). |
 
@@ -138,3 +146,4 @@ bash harness/trigger_rtd.sh build vardictrust latest
 - Pushing `vX.Y.Z` tag before the `release/vX.Y.Z` PR has been squash-merged to `main`.
 - Running `cargo publish -p vardictrust --dry-run` before `vardictrust-core = X.Y.Z` is published on `crates.io` (use `cargo publish -p vardictrust-core --dry-run && cargo package --list -p vardictrust` in Phase 1).
 - Editing `version`, `sha256`, or `build.number` in `packaging/bioconda/recipes/vardictrust/meta.yaml` or container/snapshot pins in `packaging/nf-core/modules/vardictrust/tests/main.nf.test.snap` by hand at release time instead of via `prepare_bioconda_pr.sh` and `prepare_nfcore_pr.sh`.
+- Opening a manual upstream fork PR against `bioconda/bioconda-recipes` for a routine `vX.Y.Z` version bump instead of letting `BiocondaBot` open `bump/vardictrust`, verifying 4/4 CI checks, and posting `@BiocondaBot please add label` + `gh pr review <bioconda-pr> --repo bioconda/bioconda-recipes --approve`.

@@ -2906,7 +2906,11 @@ fn determinate_type(
             vtc.extra_freq = 0.0;
             vtc.hi_freq = 0.0;
         }
-        if *vartype == SNV {
+        if *vartype == SNV
+            || (config.compat.somatic_is_noise_indel_strong
+                && !vartype.is_empty()
+                && !standard_variant.var_allele.contains('<'))
+        {
             return STRONG_SOMATIC.to_string();
         }
     }
@@ -8168,5 +8172,88 @@ mod tests {
             !norm_keys_contains_variant(&keys, &ins360),
             "NormAlleleKey for <INS120> must not suppress normal LOH fallback for <INS360>"
         );
+    }
+
+    #[test]
+    fn issue_199_switch56_determinate_type_promotes_concrete_and_excludes_symbolic() {
+        let splice = rustc_hash::FxHashSet::default();
+        let mk_tumor = |vt: &str, ref_a: &str, alt_a: &str| {
+            let mut v = Variant::new();
+            v.var_type = vt.to_string();
+            v.ref_allele = ref_a.to_string();
+            v.var_allele = alt_a.to_string();
+            v.total_pos_cov = 40;
+            v.pos_coverage = 12;
+            v.fwd = 6;
+            v.rev = 6;
+            v.frequency = 0.30;
+            v.mean_position = 30.0;
+            v.mean_quality = 37.0;
+            v.mean_mapping_quality = 60.0;
+            v.hq_lq_ratio = 10.0;
+            v.pstd = true;
+            v
+        };
+        let mk_noise_normal = |vt: &str, ref_a: &str, alt_a: &str| {
+            let mut v = Variant::new();
+            v.var_type = vt.to_string();
+            v.ref_allele = ref_a.to_string();
+            v.var_allele = alt_a.to_string();
+            v.total_pos_cov = 40;
+            v.pos_coverage = 1;
+            v.fwd = 1;
+            v.rev = 0;
+            v.ref_fwd_cov = 20;
+            v.ref_rev_cov = 19;
+            v.frequency = 0.025; // < 2 * lofreq (0.10)
+            v.mean_position = 25.0;
+            v.mean_quality = 14.0; // < base_qual (22.5) -> is_noise == true
+            v.mean_mapping_quality = 60.0;
+            v
+        };
+
+        let mut cfg_v12 = test_config();
+        cfg_v12.compat = crate::config::COMPAT_V1_2;
+        let mut cfg_v13 = test_config();
+        cfg_v13.compat = crate::config::COMPAT_V1_3;
+
+        for (vt, ref_a, alt_a) in [
+            ("Deletion", "GTCA", "G"),
+            ("Insertion", "G", "GTCA"),
+            ("Complex", "GT", "AA"),
+        ] {
+            let t = mk_tumor(vt, ref_a, alt_a);
+            let mut n12 = mk_noise_normal(vt, ref_a, alt_a);
+            let mut n13 = n12.clone();
+            assert_eq!(
+                determinate_type(&cfg_v12, None, &t, &mut n12, &splice),
+                LIKELY_SOMATIC,
+                "frozen COMPAT_V1_2 must keep zeroed-normal {vt} as LikelySomatic"
+            );
+            assert_eq!(n12.pos_coverage, 0);
+            assert_eq!(
+                determinate_type(&cfg_v13, None, &t, &mut n13, &splice),
+                STRONG_SOMATIC,
+                "COMPAT_V1_3 must promote zeroed-normal concrete {vt} to StrongSomatic"
+            );
+            assert_eq!(n13.pos_coverage, 0);
+        }
+
+        // Symbolic SVs (`var_allele.contains('<')`) and empty `vartype` rows must stay excluded:
+        for (vt, ref_a, alt_a) in [
+            ("DEL", "G", "<DEL>"),
+            ("DUP", "G", "<DUP>"),
+            ("INV", "G", "<INV>"),
+            ("Insertion", "G", "<INS>"),
+            ("", "G", "G"),
+        ] {
+            let t = mk_tumor(vt, ref_a, alt_a);
+            let mut n13 = mk_noise_normal(vt, ref_a, alt_a);
+            assert_eq!(
+                determinate_type(&cfg_v13, None, &t, &mut n13, &splice),
+                LIKELY_SOMATIC,
+                "Switch 56 must NOT promote symbolic/empty ({vt:?}, {alt_a:?}) to StrongSomatic"
+            );
+        }
     }
 }

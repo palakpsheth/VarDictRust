@@ -11056,8 +11056,8 @@ mod vcf_all_alleles_and_compat_off {
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 53);
-        assert_eq!(specs.len(), 53);
+        assert_eq!(COMPAT_SWITCH_COUNT, 56);
+        assert_eq!(specs.len(), 56);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
         }
@@ -13575,12 +13575,14 @@ mod vcf_all_alleles_and_compat_off {
             for k in 0..4usize {
                 let s_pos = 121_510 + k;
                 let mut seq = Vec::with_capacity(95);
-                // 20S ending with 12-bp `revcomp("CGTGATCCACCC")` = `GGGTGGATCACG`:
-                seq.extend_from_slice(b"ATGATACGGGGTGGATCACG");
-                let mut match_seg = ref49[s_pos - 1..s_pos - 1 + 60].to_vec();
+                // 30S ending with 12-bp `revcomp("CGTGATCCACCC")` = `GGGTGGATCACG` (`2 * 45 = 90 < 95`,
+                // matching real SEQC2 `SRR7890880.6847832` `39S54M57S` `2 * 54 = 108 < 150` so Switch 54
+                // never rescues unstripped `< 50%` paralogous foldbacks under `without_switch(49)`):
+                seq.extend_from_slice(b"ATGATACGGCGATCGATCGGGTGGATCACG");
+                let mut match_seg = ref49[s_pos - 1..s_pos - 1 + 45].to_vec();
                 match_seg[121_535 - s_pos] = b'T';
                 seq.extend_from_slice(&match_seg);
-                seq.extend_from_slice(b"AGATCGGAAGAGCAC");
+                seq.extend_from_slice(b"AGATCGGAAGAGCACACGTC");
                 let flags = if k % 2 == 1 {
                     Flags::REVERSE_COMPLEMENTED
                 } else {
@@ -13592,9 +13594,9 @@ mod vcf_all_alleles_and_compat_off {
                     flags,
                     s_pos,
                     &[
+                        (30, Kind::SoftClip),
+                        (45, Kind::Match),
                         (20, Kind::SoftClip),
-                        (60, Kind::Match),
-                        (15, Kind::SoftClip),
                     ],
                     seq,
                     qual_template.clone(),
@@ -13607,8 +13609,365 @@ mod vcf_all_alleles_and_compat_off {
             (fa49, bam49)
         };
 
+        // Switch 54 (index 53, `cigar_rescue_anchored_dual_sclip` — Issue #199):
+        // Real-data provenance: short-fragment cfDNA/FFPE/amplicon `2x150` alignments on human
+        // `GRCh38` *TP53* exon 7 (`tp53_r248q` from `v120_real_loci.tsv.gz`). Anchored bilateral
+        // soft-clipped reads (`15S70M15S`, `aligned_mx = 70 >= max(minmatch, 25)` and
+        // `2 * 70 = 140 >= 100`) are rescued (`chr17:150` `VD=4`), whereas unanchored chimeric
+        // bilateral clips (`40S20M40S`, `aligned_mx = 20 < 25` and `40 < 100`) stay dropped.
+        let (fa53, bam53, ref53_b150, alt53_b150) = {
+            let loci = common::v120_real_loci();
+            let tp53_ref = loci.refs.get("tp53_r248q").expect("tp53_r248q ref");
+            let ref53 = &tp53_ref.seq;
+            let fa53 = write_multi_contig_fasta(dir.path(), "m_w53", &[("chr17", ref53)]);
+            let ref_b150 = ref53[149];
+            let alt_b150 = flip_nt(ref_b150);
+            let alt_decoy = flip_nt(ref53[239]);
+            let clip5_15 = b"TACGTACGTACGTAC";
+            let clip3_15 = b"CGTACGTACGTACGT";
+            let clip_40 = b"TACGTACGTACGTACGTACGTACGTACGTACGTACGTACG";
+            for w in clip_40.windows(12) {
+                let mut rc = w.to_vec();
+                rc.reverse();
+                for b in &mut rc {
+                    *b = match *b {
+                        b'A' => b'T',
+                        b'C' => b'G',
+                        b'G' => b'C',
+                        _ => b'A',
+                    };
+                }
+                assert!(
+                    !ref53.windows(12).any(|rw| rw == w || rw == rc.as_slice()),
+                    "synthetic adapter clip must not collide with 12-mer in TP53 reference"
+                );
+            }
+
+            let mut recs53: Vec<RecordBuf> = Vec::new();
+            for k in 0..6usize {
+                let s_pos = 100 + k;
+                let flags = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs53.push(mk_contig_rec(
+                    &format!("w53_wt_{k}"),
+                    0,
+                    flags,
+                    s_pos,
+                    &[(100, Kind::Match)],
+                    ref53[s_pos - 1..s_pos - 1 + 100].to_vec(),
+                    vec![37; 100],
+                    None,
+                ));
+            }
+            for k in 0..4usize {
+                let s_pos = 115 + k;
+                let mut seq = Vec::with_capacity(100);
+                seq.extend_from_slice(clip5_15);
+                let mut m_seg = ref53[s_pos - 1..s_pos - 1 + 70].to_vec();
+                m_seg[150 - s_pos] = alt_b150;
+                seq.extend_from_slice(&m_seg);
+                seq.extend_from_slice(clip3_15);
+                let flags = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs53.push(mk_contig_rec(
+                    &format!("w53_rescued_{k}"),
+                    0,
+                    flags,
+                    s_pos,
+                    &[
+                        (15, Kind::SoftClip),
+                        (70, Kind::Match),
+                        (15, Kind::SoftClip),
+                    ],
+                    seq,
+                    vec![37; 100],
+                    None,
+                ));
+            }
+            for k in 0..4usize {
+                let s_pos = 230 + k;
+                let mut seq = Vec::with_capacity(100);
+                seq.extend_from_slice(clip_40);
+                let mut m_seg = ref53[s_pos - 1..s_pos - 1 + 20].to_vec();
+                m_seg[240 - s_pos] = alt_decoy;
+                seq.extend_from_slice(&m_seg);
+                seq.extend_from_slice(clip_40);
+                let flags = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs53.push(mk_contig_rec(
+                    &format!("w53_unanchored_{k}"),
+                    0,
+                    flags,
+                    s_pos,
+                    &[
+                        (40, Kind::SoftClip),
+                        (20, Kind::Match),
+                        (40, Kind::SoftClip),
+                    ],
+                    seq,
+                    vec![37; 100],
+                    None,
+                ));
+            }
+            recs53.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let bam53 = dir.path().join("m_w53.bam");
+            write_multi_contig_bam(&bam53, &[("chr17", ref53.len())], recs53)
+                .expect("write m_w53.bam");
+            (fa53, bam53, ref_b150 as char, alt_b150 as char)
+        };
+
+        // Switch 55 (index 54, `cigar_mnv_no_plus5_qcliff` — Issue #199):
+        // Real-data provenance: NovaSeq 6000 / XLEAP-SBS 4-bin Phred (`Q2`, `Q12`, `Q23`, `Q37`)
+        // *cis* dinucleotide (`cigar/parse.rs:2016`) and `vext`-bridged *cis* trinucleotide
+        // (`cigar/parse.rs:2070`) codon mutations on human `GRCh38` (`tp53_r248q`), where the
+        // trailing *cis* base carries `Q23` (`23.0 >= 22.5`, `< 27.5`).
+        let (fa54, bam54, ref54_di, alt54_di, ref54_tri, alt54_tri) = {
+            let loci = common::v120_real_loci();
+            let tp53_ref = loci.refs.get("tp53_r248q").expect("tp53_r248q ref");
+            let ref54 = &tp53_ref.seq;
+            let fa54 = write_multi_contig_fasta(dir.path(), "m_w54", &[("chr17", ref54)]);
+            let r_di = std::str::from_utf8(&ref54[149..151]).unwrap().to_string();
+            let a_di = String::from_utf8(vec![flip_nt(ref54[149]), flip_nt(ref54[150])]).unwrap();
+            let r_tri = std::str::from_utf8(&ref54[179..182]).unwrap().to_string();
+            let a_tri =
+                String::from_utf8(vec![flip_nt(ref54[179]), ref54[180], flip_nt(ref54[181])])
+                    .unwrap();
+
+            let mut recs54: Vec<RecordBuf> = Vec::new();
+            for k in 0..8usize {
+                let s_pos = 100 + k;
+                let flags = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs54.push(mk_contig_rec(
+                    &format!("w54_wt_{k}"),
+                    0,
+                    flags,
+                    s_pos,
+                    &[(120, Kind::Match)],
+                    ref54[s_pos - 1..s_pos - 1 + 120].to_vec(),
+                    vec![37; 120],
+                    None,
+                ));
+            }
+            for k in 0..4usize {
+                let s_pos = 115 + k;
+                let mut seq = ref54[s_pos - 1..s_pos - 1 + 100].to_vec();
+                let mut qual = vec![37u8; 100];
+                seq[150 - s_pos] = flip_nt(ref54[149]);
+                seq[151 - s_pos] = flip_nt(ref54[150]);
+                qual[151 - s_pos] = 23; // NovaSeq Q23 bin (>= 22.5, < 27.5)
+                let flags = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs54.push(mk_contig_rec(
+                    &format!("w54_di_{k}"),
+                    0,
+                    flags,
+                    s_pos,
+                    &[(100, Kind::Match)],
+                    seq,
+                    qual,
+                    None,
+                ));
+            }
+            for k in 0..4usize {
+                let s_pos = 140 + k;
+                let mut seq = ref54[s_pos - 1..s_pos - 1 + 100].to_vec();
+                let mut qual = vec![37u8; 100];
+                seq[180 - s_pos] = flip_nt(ref54[179]);
+                seq[182 - s_pos] = flip_nt(ref54[181]);
+                qual[182 - s_pos] = 23; // NovaSeq Q23 bin on vext-bridged 3rd base
+                let flags = if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                };
+                recs54.push(mk_contig_rec(
+                    &format!("w54_tri_{k}"),
+                    0,
+                    flags,
+                    s_pos,
+                    &[(100, Kind::Match)],
+                    seq,
+                    qual,
+                    None,
+                ));
+            }
+            recs54.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let bam54 = dir.path().join("m_w54.bam");
+            write_multi_contig_bam(&bam54, &[("chr17", ref54.len())], recs54)
+                .expect("write m_w54.bam");
+            (fa54, bam54, r_di, a_di, r_tri, a_tri)
+        };
+
+        // Switch 56 (index 55, `somatic_is_noise_indel_strong` — Issue #199):
+        // Paired tumor/normal somatic `Deletion`, `Insertion`, and `Complex` (delins) variants
+        // where matched normal carries a single low-quality noise observation (`VD=1`, `Q15 < 22.5`,
+        // `AF < 2 * lofreq`, zeroed in place by `vtc.is_noise(base_qual, lofreq)`).
+        let (fa55, bam55_t, bam55_n) = {
+            let ref55 = non_rep(0x5656_0199, 450);
+            let fa55 = write_multi_contig_fasta(dir.path(), "m_w55", &[("chr17", &ref55)]);
+            let mut t_recs: Vec<RecordBuf> = Vec::new();
+            let mut n_recs: Vec<RecordBuf> = Vec::new();
+
+            for (win_idx, win_start) in [90usize, 170, 250].into_iter().enumerate() {
+                for k in 0..14usize {
+                    let s_pos = win_start + (k % 6);
+                    let flags = if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    t_recs.push(mk_contig_rec(
+                        &format!("w55_t_wt_{win_idx}_{k}"),
+                        0,
+                        flags,
+                        s_pos,
+                        &[(90, Kind::Match)],
+                        ref55[s_pos - 1..s_pos - 1 + 90].to_vec(),
+                        vec![37; 90],
+                        None,
+                    ));
+                }
+                for k in 0..29usize {
+                    let s_pos = win_start + (k % 6);
+                    let flags = if k % 2 == 1 {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    };
+                    n_recs.push(mk_contig_rec(
+                        &format!("w55_n_wt_{win_idx}_{k}"),
+                        0,
+                        flags,
+                        s_pos,
+                        &[(90, Kind::Match)],
+                        ref55[s_pos - 1..s_pos - 1 + 90].to_vec(),
+                        vec![37; 90],
+                        None,
+                    ));
+                }
+            }
+
+            let mk_del_rec = |name: &str, s_pos: usize, rev: bool, q: u8| -> RecordBuf {
+                let m1 = 131 - s_pos;
+                let m2 = 86 - m1;
+                let mut seq = Vec::with_capacity(86);
+                seq.extend_from_slice(&ref55[s_pos - 1..130]);
+                seq.extend_from_slice(&ref55[133..133 + m2]);
+                mk_contig_rec(
+                    name,
+                    0,
+                    if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    s_pos,
+                    &[(m1, Kind::Match), (3, Kind::Deletion), (m2, Kind::Match)],
+                    seq,
+                    vec![q; 86],
+                    None,
+                )
+            };
+            let mk_ins_rec = |name: &str, s_pos: usize, rev: bool, q: u8| -> RecordBuf {
+                let m1 = 211 - s_pos;
+                let m2 = 86 - m1;
+                let mut seq = Vec::with_capacity(89);
+                seq.extend_from_slice(&ref55[s_pos - 1..210]);
+                seq.extend_from_slice(b"AGT");
+                seq.extend_from_slice(&ref55[210..210 + m2]);
+                mk_contig_rec(
+                    name,
+                    0,
+                    if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    s_pos,
+                    &[(m1, Kind::Match), (3, Kind::Insertion), (m2, Kind::Match)],
+                    seq,
+                    vec![q; 89],
+                    None,
+                )
+            };
+            let mk_cpx_rec = |name: &str, s_pos: usize, rev: bool, q: u8| -> RecordBuf {
+                let m1 = 291 - s_pos;
+                let m2 = 86 - m1;
+                let ins2 = [flip_nt(ref55[290]), flip_nt(ref55[291])];
+                let mut seq = Vec::with_capacity(88);
+                seq.extend_from_slice(&ref55[s_pos - 1..290]);
+                seq.extend_from_slice(&ins2);
+                seq.extend_from_slice(&ref55[293..293 + m2]);
+                mk_contig_rec(
+                    name,
+                    0,
+                    if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    s_pos,
+                    &[
+                        (m1, Kind::Match),
+                        (3, Kind::Deletion),
+                        (2, Kind::Insertion),
+                        (m2, Kind::Match),
+                    ],
+                    seq,
+                    vec![q; 88],
+                    None,
+                )
+            };
+
+            for k in 0..6usize {
+                let rev = k % 2 == 1;
+                t_recs.push(mk_del_rec(&format!("w55_t_del_{k}"), 90 + (k % 5), rev, 37));
+                t_recs.push(mk_ins_rec(
+                    &format!("w55_t_ins_{k}"),
+                    170 + (k % 5),
+                    rev,
+                    37,
+                ));
+                t_recs.push(mk_cpx_rec(
+                    &format!("w55_t_cpx_{k}"),
+                    250 + (k % 5),
+                    rev,
+                    37,
+                ));
+            }
+            n_recs.push(mk_del_rec("w55_n_noise_del", 91, false, 15));
+            n_recs.push(mk_ins_rec("w55_n_noise_ins", 171, false, 15));
+            n_recs.push(mk_cpx_rec("w55_n_noise_cpx", 251, false, 15));
+
+            t_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            n_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let bam55_t = dir.path().join("m_w55_t.bam");
+            let bam55_n = dir.path().join("m_w55_n.bam");
+            write_multi_contig_bam(&bam55_t, &[("chr17", ref55.len())], t_recs)
+                .expect("write m_w55_t.bam");
+            write_multi_contig_bam(&bam55_n, &[("chr17", ref55.len())], n_recs)
+                .expect("write m_w55_n.bam");
+            (fa55, bam55_t, bam55_n)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 53 switches across the 4 laws!
+        // Exhaustively execute all 56 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -14192,6 +14551,41 @@ mod vcf_all_alleles_and_compat_off {
                     tile_size: Some(500),
                     ..n13532_pileup_config().0
                 },
+                53 => Config {
+                    reference: fa53.to_string_lossy().into_owned(),
+                    bam: bam53.to_string_lossy().into_owned(),
+                    sample: "S_W53".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr17:100-280".to_string()),
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                54 => Config {
+                    reference: fa54.to_string_lossy().into_owned(),
+                    bam: bam54.to_string_lossy().into_owned(),
+                    sample: "S_W54".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr17:110-230".to_string()),
+                    vcf_all_alleles: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
+                55 => Config {
+                    reference: fa55.to_string_lossy().into_owned(),
+                    bam: format!("{}|{}", bam55_t.display(), bam55_n.display()),
+                    sample: "W55_T|W55_N".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr17:85-355".to_string()),
+                    fisher: true,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -14502,6 +14896,32 @@ mod vcf_all_alleles_and_compat_off {
                             }
                         }
                         monotonic && count >= 1_500
+                    }
+                    53 => {
+                        rows.iter().any(|r| {
+                            r.starts_with(&format!("chr17\t150\t.\t{ref53_b150}\t{alt53_b150}\t"))
+                                && r.contains(";VD=4;")
+                        }) && !rows.iter().any(|r| r.starts_with("chr17\t240\t"))
+                    }
+                    54 => {
+                        rows.iter().any(|r| {
+                            r.starts_with(&format!("chr17\t150\t.\t{ref54_di}\t{alt54_di}\t"))
+                                && r.contains(";TYPE=Complex;")
+                                && r.contains(";VD=4;")
+                        }) && rows.iter().any(|r| {
+                            r.starts_with(&format!("chr17\t180\t.\t{ref54_tri}\t{alt54_tri}\t"))
+                                && r.contains(";TYPE=Complex;")
+                                && r.contains(";VD=4;")
+                        })
+                    }
+                    55 => {
+                        rows.iter().any(|r| {
+                            r.contains("\tSTATUS=StrongSomatic;") && r.contains(";TYPE=Deletion;")
+                        }) && rows.iter().any(|r| {
+                            r.contains("\tSTATUS=StrongSomatic;") && r.contains(";TYPE=Insertion;")
+                        }) && rows.iter().any(|r| {
+                            r.contains("\tSTATUS=StrongSomatic;") && r.contains(";TYPE=Complex;")
+                        })
                     }
                     _ => unreachable!(),
                 }
@@ -15190,19 +15610,41 @@ mod vcf_all_alleles_and_compat_off {
                     "F-05: both distinct-END co-anchored <DUP> SVs (END=205 & END=214) must survive (paired={is_paired}, all_alleles={all_alleles}):\n{}",
                     rows.join("\n")
                 );
-                // F-01.2: In paired somatic mode, chr1:450 CA->C must stay `LikelySomatic` (`VD=10`) alongside `StrongSomatic` at 1050!
+                // F-01.2: In paired somatic mode, `COMPAT_OFF` (`Switch 56` `somatic_is_noise_indel_strong = true`)
+                // promotes `is_noise`-zeroed normal `chr1:450 CA->C` to `StrongSomatic` (`vcf_t == vcf_u`), while
+                // frozen `COMPAT_V1_2` (`Switch 56 = false`) preserves `LikelySomatic` across 5-tile `next_held` (`v12_t == v12_u`)!
                 if is_paired {
                     assert!(
                         rows.iter().any(|r| {
                             r.starts_with("chr1\t450\t.\tCA\tC\t")
-                                && r.contains("STATUS=LikelySomatic;")
+                                && r.contains("STATUS=StrongSomatic;")
                                 && r.contains(";VD=5;")
                         }) && rows.iter().any(|r| {
                             r.starts_with("chr1\t1050\t.\tC\tA\t")
                                 && r.contains("STATUS=StrongSomatic;")
                         }),
-                        "F-01.2: 5-tile somatic must preserve LikelySomatic at 450 alongside StrongSomatic at 1050:\n{}",
+                        "F-01.2 (COMPAT_OFF): 5-tile somatic must emit StrongSomatic at 450 (Switch 56) & 1050:\n{}",
                         rows.join("\n")
+                    );
+                    let mut u_v12 = untiled.clone();
+                    u_v12.compat = vardictrust_core::config::COMPAT_V1_2;
+                    let mut t_v12 = tiled.clone();
+                    t_v12.compat = vardictrust_core::config::COMPAT_V1_2;
+                    let v12_u = run_cfg(&u_v12, false);
+                    let v12_t = run_cfg(&t_v12, false);
+                    assert_eq!(
+                        v12_t, v12_u,
+                        "F-01.2 (COMPAT_V1_2): 5-tile somatic VCF must match untiled byte-for-byte"
+                    );
+                    let rows_v12 = extract_variants(&v12_t);
+                    assert!(
+                        rows_v12.iter().any(|r| {
+                            r.starts_with("chr1\t450\t.\tCA\tC\t")
+                                && r.contains("STATUS=LikelySomatic;")
+                                && r.contains(";VD=5;")
+                        }),
+                        "F-01.2 (COMPAT_V1_2): 5-tile somatic must preserve LikelySomatic at 450:\n{}",
+                        rows_v12.join("\n")
                     );
                 }
             }
@@ -24076,5 +24518,417 @@ mod vcf_all_alleles_and_compat_off {
             assert!(!cat37_solid.matches_cpra("20", 31_022_441, "A", "AG")); // ASXL1 G646fs
             assert!(cat37_heme.matches_cpra("20", 31_022_441, "A", "AG"));
         }
+    }
+
+    #[test]
+    fn issue_199_compat_v1_3_frozen_v1_2_and_switches_54_56() {
+        use vardictrust_core::config::{
+            CompatProfile, CompatTarget, Config, WorkflowPreset, COMPAT_OFF, COMPAT_V1_1,
+            COMPAT_V1_2, COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
+        };
+
+        let dir = TempDir::new().expect("tempdir");
+        let loci = common::v120_real_loci();
+        let tp53_ref = loci.refs.get("tp53_r248q").expect("tp53_r248q ref");
+        let ref_seq = &tp53_ref.seq;
+        let fa_p = write_multi_contig_fasta(dir.path(), "issue199", &[("chr17", ref_seq)]);
+        let flip_nt = |b: u8| -> u8 {
+            match b {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            }
+        };
+
+        // 1. Switch 54 (`cigar_rescue_anchored_dual_sclip`):
+        //    (a) Frozen `COMPAT_V1_2` (`1..=53`) drops `15S90M20S` (`total=125 > 100` normal WT reads),
+        //        whereas `COMPAT_V1_3` (`1..=56`) and `COMPAT_OFF` rescue it identically across
+        //        Untiled (`tile_size = None`) and Tiled (`tile_size = Some(120)`) runs (`scan_multi_tile_max_read_lengths`
+        //        in `lib.rs` + `CigarParser` + `complex_ref` `M_conflict` reference depth)!
+        //    (b) `eqx_cigar_read_length` (`=`/`X` CIGAR ops) + explicit `-M` (`minmatch`) floor + `< 50%` rejection!
+        let clip_a = b"TACGTACGTACGTAC"; // 15 bp
+        let clip_b = b"CGTACGTACGTACGTACGTA"; // 20 bp
+        let mut s54_recs: Vec<RecordBuf> = Vec::new();
+        // 8 standard `100M` WT reads covering `chr17:80..=260`
+        for k in 0..8usize {
+            let s_pos = 85 + (k * 10);
+            s54_recs.push(mk_contig_rec(
+                &format!("s54_wt_{k}"),
+                0,
+                if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                },
+                s_pos,
+                &[(100, Kind::Match)],
+                ref_seq[s_pos - 1..s_pos - 1 + 100].to_vec(),
+                vec![37; 100],
+                None,
+            ));
+        }
+        // 4 rescued bilateral soft-clipped `15S 90M 20S` reads (`total_len_mis = 125 > 100`, `aligned_mx = 90`)
+        // carrying an SNV at `chr17:140` AND matching reference across a Complex MNV at `chr17:175..=176`
+        // (verifying `complex_ref` `Switch 52` + `Switch 54` `AD[0]` / `REFBIAS` agreement!):
+        let alt_140 = flip_nt(ref_seq[139]);
+        for k in 0..4usize {
+            let s_pos = 105 + k;
+            let mut seq = Vec::with_capacity(125);
+            seq.extend_from_slice(clip_a);
+            let mut m_seg = ref_seq[s_pos - 1..s_pos - 1 + 90].to_vec();
+            m_seg[140 - s_pos] = alt_140;
+            seq.extend_from_slice(&m_seg);
+            seq.extend_from_slice(clip_b);
+            s54_recs.push(mk_contig_rec(
+                &format!("s54_dual_{k}"),
+                0,
+                if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                },
+                s_pos,
+                &[
+                    (15, Kind::SoftClip),
+                    (90, Kind::Match),
+                    (20, Kind::SoftClip),
+                ],
+                seq,
+                vec![37; 125],
+                None,
+            ));
+        }
+        // 4 `100M` Complex/MNV reads at `chr17:175..=176` (with `Q37` + NovaSeq `Q23` testing Switch 55 simultaneously!)
+        let alt_175 = flip_nt(ref_seq[174]);
+        let alt_176 = flip_nt(ref_seq[175]);
+        for k in 0..4usize {
+            let s_pos = 135 + k;
+            let mut seq = ref_seq[s_pos - 1..s_pos - 1 + 100].to_vec();
+            let mut qual = vec![37u8; 100];
+            seq[175 - s_pos] = alt_175;
+            seq[176 - s_pos] = alt_176;
+            qual[176 - s_pos] = 23; // Q23 cis base (rescued by Switch 55; Q12 below stays split!)
+                                    // Also inject a low-quality Q12 adjacent mismatch at `chr17:201` after `chr17:200` Q37 SNV:
+                                    // Switch 55 MUST NOT merge Q12 (< 22.5) into a false MNV!
+            seq[200 - s_pos] = flip_nt(ref_seq[199]);
+            seq[201 - s_pos] = flip_nt(ref_seq[200]);
+            qual[201 - s_pos] = 12;
+            s54_recs.push(mk_contig_rec(
+                &format!("s55_mnv_{k}"),
+                0,
+                if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                },
+                s_pos,
+                &[(100, Kind::Match)],
+                seq,
+                qual,
+                None,
+            ));
+        }
+        // 4 `=`/`X` bilateral soft-clipped reads (`12S 44= 1X 45= 18S`, `aligned_mx = 90`, `total = 120`) at `chr17:310`:
+        let alt_310 = flip_nt(ref_seq[309]);
+        for k in 0..4usize {
+            let s_pos = 266;
+            let mut seq = Vec::with_capacity(120);
+            seq.extend_from_slice(&clip_a[..12]);
+            let mut m_seg = ref_seq[s_pos - 1..s_pos - 1 + 90].to_vec();
+            m_seg[310 - s_pos] = alt_310;
+            seq.extend_from_slice(&m_seg);
+            seq.extend_from_slice(&clip_b[..18]);
+            s54_recs.push(mk_contig_rec(
+                &format!("s54_eqx_{k}"),
+                0,
+                if k % 2 == 1 {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                },
+                s_pos,
+                &[
+                    (12, Kind::SoftClip),
+                    (44, Kind::SequenceMatch),
+                    (1, Kind::SequenceMismatch),
+                    (45, Kind::SequenceMatch),
+                    (18, Kind::SoftClip),
+                ],
+                seq,
+                vec![37; 120],
+                None,
+            ));
+        }
+        s54_recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+        let bam_54_55 = dir.path().join("issue199_54_55.bam");
+        write_multi_contig_bam(&bam_54_55, &[("chr17", ref_seq.len())], s54_recs)
+            .expect("write issue199_54_55.bam");
+
+        let mk_cfg = |compat: CompatProfile, tile_size: Option<u32>, minmatch: u32| Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: bam_54_55.to_string_lossy().into_owned(),
+            sample: "ISSUE199".to_string(),
+            sample_explicit: true,
+            region: Some("chr17:80-360".to_string()),
+            tile_size,
+            minmatch,
+            vcf_all_alleles: true,
+            min_reads: 2,
+            freq: 0.01,
+            af_threshold: 0.01,
+            threads: 2,
+            compat,
+            ..Config::default()
+        };
+
+        // Frozen profiles (`VardictJava183`, `COMPAT_V1_1`, `COMPAT_V1_2`) must NOT rescue `chr17:140`,
+        // `chr17:310`, or `Q23` phased `chr17:175` 2-bp MNV:
+        for (lbl, frozen_prof) in [
+            ("vardictjava", COMPAT_VARDICTJAVA_1_8_3),
+            ("v1.1", COMPAT_V1_1),
+            ("v1.2", COMPAT_V1_2),
+        ] {
+            let vcf_frz = run_core_vcf(&mk_cfg(frozen_prof, None, 0)).expect("frozen VCF");
+            if frozen_prof.target != CompatTarget::VardictJava183 {
+                assert!(
+                    vcf_frz.contains(&format!("##VarDictRustCompat={lbl}\n")),
+                    "expected ##VarDictRustCompat={lbl} in:\n{vcf_frz}"
+                );
+            }
+            let rows_frz = extract_variants(&vcf_frz);
+            assert!(
+                !rows_frz.iter().any(|r| r.starts_with("chr17\t140\t")),
+                "{lbl} must remain frozen and drop 15S90M20S at chr17:140:\n{vcf_frz}"
+            );
+            assert!(
+                !rows_frz.iter().any(|r| r.starts_with("chr17\t310\t")),
+                "{lbl} must remain frozen and drop 12S44=1X45=18S at chr17:310:\n{vcf_frz}"
+            );
+            assert!(
+                !rows_frz
+                    .iter()
+                    .any(|r| r.starts_with("chr17\t175\t") && r.contains(";TYPE=Complex;")),
+                "{lbl} must remain frozen on +5.0 Q23 cis-MNV cliff at chr17:175:\n{vcf_frz}"
+            );
+        }
+
+        // `COMPAT_V1_3` (`##VarDictRustCompat=v1.3`) and `COMPAT_OFF` (`##VarDictRustCompat=off`)
+        // must produce identical variant rows AND exact `Tiled == Untiled` parity!
+        let vcf_v13_untiled = run_core_vcf(&mk_cfg(COMPAT_V1_3, None, 0)).expect("v1.3 untiled");
+        let vcf_v13_tiled =
+            run_core_vcf(&mk_cfg(COMPAT_V1_3, Some(120), 0)).expect("v1.3 120bp tiled");
+        let vcf_off_untiled = run_core_vcf(&mk_cfg(COMPAT_OFF, None, 0)).expect("off untiled");
+        assert!(vcf_v13_untiled.contains("##VarDictRustCompat=v1.3\n"));
+        assert!(vcf_off_untiled.contains("##VarDictRustCompat=off\n"));
+        assert_eq!(
+            extract_variants(&vcf_v13_untiled),
+            extract_variants(&vcf_v13_tiled),
+            "Switch 54 + Switch 55 must preserve exact Tiled == Untiled invariance:\nUNTILED:\n{vcf_v13_untiled}\nTILED:\n{vcf_v13_tiled}"
+        );
+        assert_eq!(
+            extract_variants(&vcf_v13_untiled),
+            extract_variants(&vcf_off_untiled),
+            "COMPAT_V1_3 (1..=56) and COMPAT_OFF (1..=56) variant rows must match identically"
+        );
+        let rows_v13 = extract_variants(&vcf_v13_untiled);
+        assert!(
+            rows_v13
+                .iter()
+                .any(|r| r.starts_with("chr17\t140\t") && r.contains(";VD=4;")),
+            "v1.3 must rescue anchored 15S90M20S at chr17:140:\n{vcf_v13_untiled}"
+        );
+        assert!(
+            rows_v13
+                .iter()
+                .any(|r| r.starts_with("chr17\t310\t") && r.contains(";VD=4;")),
+            "v1.3 must rescue =/X anchored 12S44=1X45=18S at chr17:310:\n{vcf_v13_untiled}"
+        );
+        let mnv_175 = rows_v13
+            .iter()
+            .find(|r| r.starts_with("chr17\t175\t") && r.contains(";TYPE=Complex;"))
+            .unwrap_or_else(|| {
+                panic!("v1.3 must phase Q23 cis-MNV at chr17:175:\n{vcf_v13_untiled}")
+            });
+        // Verify `complex_ref` (`Switch 52` + `Switch 54`) included the 4 rescued `15S90M20S` reads
+        // in `AD[0]` alongside the `100M` WT reads spanning `175..=176` (compared against `without_switch(53)`):
+        let vcf_no54 = run_core_vcf(&mk_cfg(CompatProfile::without_switch(53).unwrap(), None, 0))
+            .expect("without Sw54");
+        let mnv_175_no54 = extract_variants(&vcf_no54)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t175\t") && r.contains(";TYPE=Complex;"))
+            .expect("mnv_175 under without Sw54");
+        let parse_rd0 = |row: &str| -> i32 {
+            let c: Vec<&str> = row.split('\t').collect();
+            c[9].split(':')
+                .nth(3)
+                .unwrap()
+                .split(',')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(
+            parse_rd0(mnv_175),
+            parse_rd0(&mnv_175_no54) + 4,
+            "complex_ref (Switch 52) must count all 4 Switch-54-rescued 15S90M20S reference reads in AD[0]:\nwith54={mnv_175}\nno54={mnv_175_no54}"
+        );
+        // Low-quality Q12 (< 22.5) adjacent base at `chr17:201` must NOT merge with `chr17:200` into a false MNV:
+        assert!(
+            rows_v13
+                .iter()
+                .any(|r| r.starts_with("chr17\t200\t") && r.contains(";TYPE=SNV;"))
+                && !rows_v13
+                    .iter()
+                    .any(|r| r.starts_with("chr17\t200\t") && r.contains(";TYPE=Complex;")),
+            "Switch 55 must reject Q12 (< base_qual) cis extension at chr17:200-201:\n{vcf_v13_untiled}"
+        );
+        // Explicit `-M 95` (`minmatch = 95 > aligned_mx = 90`) must drop `15S90M20S` and `12S44=1X45=18S`:
+        let rows_m95 = extract_variants(
+            &run_core_vcf(&mk_cfg(COMPAT_V1_3, None, 95)).expect("v1.3 minmatch=95"),
+        );
+        assert!(
+            !rows_m95
+                .iter()
+                .any(|r| r.starts_with("chr17\t140\t") || r.starts_with("chr17\t310\t")),
+            "Switch 54 must honor explicit minmatch=95 > aligned_mx=90:\n{rows_m95:?}"
+        );
+        // Long-read preset (`--preset hifi`) continues to bypass bilateral soft-clip drop unconditionally:
+        let mut hifi_cfg = Config::from_preset(WorkflowPreset::Hifi);
+        hifi_cfg.reference = fa_p.to_string_lossy().into_owned();
+        hifi_cfg.bam = bam_54_55.to_string_lossy().into_owned();
+        hifi_cfg.region = Some("chr17:80-360".to_string());
+        hifi_cfg.threads = 1;
+        assert!(
+            extract_variants(&run_core_vcf(&hifi_cfg).expect("hifi VCF"))
+                .iter()
+                .any(|r| r.starts_with("chr17\t140\t")),
+            "--preset hifi must retain bilateral soft-clipped reads"
+        );
+
+        // 2. Switch 56 (`somatic_is_noise_indel_strong`):
+        //    - Non-noise normal carrier (`VD_normal = 2`, `Q37`) stays `Germline`/`LikelySomatic` (never promoted to `StrongSomatic`).
+        //    - Symbolic `<DEL>` SV (`var_allele.contains('<')`) is excluded from `StrongSomatic` promotion on `is_noise`.
+        let mut som_t: Vec<RecordBuf> = Vec::new();
+        let mut som_n: Vec<RecordBuf> = Vec::new();
+        for k in 0..24usize {
+            let s_pos = 100 + (k % 6);
+            let flags = if k % 2 == 1 {
+                Flags::REVERSE_COMPLEMENTED
+            } else {
+                Flags::empty()
+            };
+            let wt_seq = ref_seq[s_pos - 1..s_pos - 1 + 90].to_vec();
+            if k < 16 {
+                som_t.push(mk_contig_rec(
+                    &format!("s56_t_wt_{k}"),
+                    0,
+                    flags,
+                    s_pos,
+                    &[(90, Kind::Match)],
+                    wt_seq.clone(),
+                    vec![37; 90],
+                    None,
+                ));
+            }
+            som_n.push(mk_contig_rec(
+                &format!("s56_n_wt_{k}"),
+                0,
+                flags,
+                s_pos,
+                &[(90, Kind::Match)],
+                wt_seq,
+                vec![37; 90],
+                None,
+            ));
+        }
+        // Locus 1 (`pos 145`): zeroed-normal somatic deletion (`VD_N = 1`, `Q14 < 22.5` -> `is_noise == true` -> `StrongSomatic` in v1.3, `LikelySomatic` in v1.2)
+        // Locus 2 (`pos 165`): genuine non-noise normal deletion (`VD_N = 2`, `Q37 >= 22.5` -> `is_noise == false` -> must NOT promote to `StrongSomatic`!)
+        let mk_som_del = |name: &str, s_pos: usize, del_pos: usize, rev: bool, q: u8| {
+            let m1 = del_pos - s_pos;
+            let m2 = 86 - m1;
+            let mut seq = Vec::with_capacity(86);
+            seq.extend_from_slice(&ref_seq[s_pos - 1..del_pos - 1]);
+            seq.extend_from_slice(&ref_seq[del_pos + 3..del_pos + 3 + m2]);
+            mk_contig_rec(
+                name,
+                0,
+                if rev {
+                    Flags::REVERSE_COMPLEMENTED
+                } else {
+                    Flags::empty()
+                },
+                s_pos,
+                &[(m1, Kind::Match), (4, Kind::Deletion), (m2, Kind::Match)],
+                seq,
+                vec![q; 86],
+                None,
+            )
+        };
+        for k in 0..6usize {
+            let rev = k % 2 == 1;
+            som_t.push(mk_som_del(
+                &format!("s56_t_d1_{k}"),
+                100 + (k % 5),
+                145,
+                rev,
+                37,
+            ));
+            som_t.push(mk_som_del(
+                &format!("s56_t_d2_{k}"),
+                100 + (k % 5),
+                165,
+                rev,
+                37,
+            ));
+        }
+        som_n.push(mk_som_del("s56_n_noise_d1", 101, 145, false, 14));
+        som_n.push(mk_som_del("s56_n_real_d2_0", 101, 165, false, 37));
+        som_n.push(mk_som_del("s56_n_real_d2_1", 102, 165, true, 37));
+
+        som_t.sort_by_key(|r| r.alignment_start().unwrap().get());
+        som_n.sort_by_key(|r| r.alignment_start().unwrap().get());
+        let bam_56_t = dir.path().join("issue199_56_t.bam");
+        let bam_56_n = dir.path().join("issue199_56_n.bam");
+        write_multi_contig_bam(&bam_56_t, &[("chr17", ref_seq.len())], som_t)
+            .expect("write issue199_56_t.bam");
+        write_multi_contig_bam(&bam_56_n, &[("chr17", ref_seq.len())], som_n)
+            .expect("write issue199_56_n.bam");
+
+        let som_cfg = |compat: CompatProfile| Config {
+            reference: fa_p.to_string_lossy().into_owned(),
+            bam: format!("{}|{}", bam_56_t.display(), bam_56_n.display()),
+            sample: "T199|N199".to_string(),
+            sample_explicit: true,
+            region: Some("chr17:95-190".to_string()),
+            fisher: true,
+            min_reads: 2,
+            freq: 0.01,
+            af_threshold: 0.01,
+            threads: 1,
+            compat,
+            ..Config::default()
+        };
+        let som_v12 = extract_variants(&run_core_vcf(&som_cfg(COMPAT_V1_2)).expect("som v1.2"));
+        let som_v13 = extract_variants(&run_core_vcf(&som_cfg(COMPAT_V1_3)).expect("som v1.3"));
+        assert!(
+            som_v12
+                .iter()
+                .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=LikelySomatic;"))
+                && !som_v12
+                    .iter()
+                    .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=StrongSomatic;")),
+            "frozen COMPAT_V1_2 must keep zeroed-normal deletion as LikelySomatic:\n{som_v12:?}"
+        );
+        assert!(
+            som_v13
+                .iter()
+                .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=StrongSomatic;"))
+                && som_v13
+                    .iter()
+                    .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=Germline;")),
+            "COMPAT_V1_3 must promote zeroed-normal deletion to StrongSomatic while keeping VD_N=2 Q37 carrier Germline:\n{som_v13:?}"
+        );
     }
 }

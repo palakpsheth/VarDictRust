@@ -53,9 +53,11 @@ pub enum CompatTarget {
     VardictJava183,
     /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`): enables the exact 32 `v1.1.0` switches (`1..=32`) and stamps `##VarDictRustCompat=v1.1` in the VCF header.
     V1_1,
-    /// Version-pinned `v1.2` series compatibility profile (`--compat=v1.2`): enables switches `1..=53` (tracking `v1.2.1`) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
+    /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=56` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=53`) and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`): enables switches `1..=56` and stamps `##VarDictRustCompat=v1.3` in the VCF header.
+    V1_3,
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=56`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -65,6 +67,7 @@ impl std::fmt::Display for CompatTarget {
             Self::VardictJava183 => f.write_str("vardictjava"),
             Self::V1_1 => f.write_str("v1.1"),
             Self::V1_2 => f.write_str("v1.2"),
+            Self::V1_3 => f.write_str("v1.3"),
             Self::Off => f.write_str("off"),
         }
     }
@@ -78,12 +81,13 @@ impl CompatTarget {
             Self::VardictJava183 => COMPAT_VARDICTJAVA_1_8_3,
             Self::V1_1 => COMPAT_V1_1,
             Self::V1_2 => COMPAT_V1_2,
+            Self::V1_3 => COMPAT_V1_3,
             Self::Off => COMPAT_OFF,
         }
     }
 }
 
-/// Resolved compatibility behavior switches (53 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, and `Issues #188`/`#190` flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (56 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, and `Issues #188`/`#190`/`#199` flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -194,9 +198,15 @@ pub struct CompatProfile {
     pub complex_non_conflicting_ref_depth: bool,
     /// Issue #190 (`Switch 53`): Enable post-`Switch 35` collision deduplication, monotonic `Start` coordinate sorting, and cross-tile seam holdback under `-p` (`--pileup`) across Simple, Somatic, and Amplicon modes while preserving `REF == ALT` pileup rows and pos-0 sentinel companions.
     pub pileup_left_align_sort_and_seam: bool,
+    /// Issue #199 (`Switch 54`): Rescue non-long-read `(10..=99)S..>=10S` bilateral soft-clipped alignments (`Patterns.java:161`, `CigarParser.java:296-299`) across `CigarParser`, `scan_multi_tile_max_read_lengths`, and `complex_ref` when `aligned_mx >= max(minmatch, 25) && 2 * aligned_mx >= total_len_mis`.
+    pub cigar_rescue_anchored_dual_sclip: bool,
+    /// Issue #199 (`Switch 55`): Gate adjacent and `vext`-bridged *cis* MNV base extension on `qual_phred >= config.base_qual` instead of `config.base_qual + 5.0` (`CigarParser.java:416-419, 459-462`) so 4-bin `Q23` NovaSeq/XLEAP *cis* dinucleotide/trinucleotide mutations stay phased.
+    pub cigar_mnv_no_plus5_qcliff: bool,
+    /// Issue #199 (`Switch 56`): When `vtc.is_noise(config.base_qual, config.lofreq)` zeroes normal support in `determinate_type` (`SomaticPostProcessModule.java:365-367`), promote all concrete non-symbolic alleles (`!vartype.is_empty() && !var_allele.contains('<')`) to `StrongSomatic`.
+    pub somatic_is_noise_indel_strong: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 53 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 56 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -252,10 +262,13 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     consensus_n_exempt_with_include_n: false,
     complex_non_conflicting_ref_depth: false,
     pileup_left_align_sort_and_seam: false,
+    cigar_rescue_anchored_dual_sclip: false,
+    cigar_mnv_no_plus5_qcliff: false,
+    somatic_is_noise_indel_strong: false,
 };
 
 /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
-/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=53` disabled.
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=56` disabled.
 pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     target: CompatTarget::V1_1,
     sanitize_sample_info: true,
@@ -311,15 +324,80 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     consensus_n_exempt_with_include_n: false,
     complex_non_conflicting_ref_depth: false,
     pileup_left_align_sort_and_seam: false,
+    cigar_rescue_anchored_dual_sclip: false,
+    cigar_mnv_no_plus5_qcliff: false,
+    somatic_is_noise_indel_strong: false,
 };
 
-/// Version-pinned `v1.2` series compatibility profile (`--compat=v1.2`) enabling switches `1..=53`.
+/// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) permanently freezing switches
+/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=56` disabled.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
+    sanitize_sample_info: true,
+    standard_dup_symbolic_alt: true,
+    shift3_3prime_alleles: true,
+    strict_region_bounds: true,
+    suppress_pileup_sentinels: true,
+    live_duprate: true,
+    preserve_mixed_sex_contigs: true,
+    cigar_homopolymer_merge: true,
+    eqx_cigar_read_length: true,
+    preserve_discordant_svs: true,
+    mark_dup_sv_inclusive_end: true,
+    sv_lazy_mate_pileup: true,
+    exact_binary_half_even: true,
+    reconcile_vd_dp: true,
+    coordinate_sorted_vars: true,
+    exact_35_overlap: true,
+    exact_cigar_dlen_match: true,
+    somatic_continue_after_bad_var: true,
+    adaptor_all_consensus_dirs: true,
+    canonical_sv_vcf_anchoring: true,
+    paired_somatic_amplicon: true,
+    cigar_strip_outer_hard_clips: true,
+    nonnegative_subtracted_means: true,
+    reconcile_strand_and_hq_sums: true,
+    reconcile_rd_vd_dp: true,
+    sanitize_iupac_alt_alleles: true,
+    sv_respect_min_len: true,
+    pileup_preserve_shifted_ref: true,
+    recompute_vartype_after_adj_complex: true,
+    strict_vcf_ad_number_r: true,
+    omit_nonsv_vcf_end: true,
+    canonical_vcf_gt: true,
+    sclip_majority_count_first: true,
+    mate_overlap_both_strands: true,
+    canonical_vcf_complex_left_align: true,
+    somatic_reconcile_split_alleles: true,
+    adj_snv_full_sclip_match: true,
+    indel_only_shift3: true,
+    somatic_loh_homozygous_alt: true,
+    mnp_exact_right_fold: true,
+    strict_unspanned_lgins_stitch: true,
+    consensus_bam_compat: true,
+    insertion_hicov_and_local_amp_dp: true,
+    mnp_cis_haplotype_phasing: true,
+    complex_indel_and_lgins_concordance: true,
+    spliced_overhang_and_homopolymer_filter: true,
+    somatic_multiallelic_loh_rescue: true,
+    continuous_pstd_qstd: true,
+    sv_downstream_vcf_interop: true,
+    tile_span_100k: true,
+    consensus_n_exempt_with_include_n: true,
+    complex_non_conflicting_ref_depth: true,
+    pileup_left_align_sort_and_seam: true,
+    cigar_rescue_anchored_dual_sclip: false,
+    cigar_mnv_no_plus5_qcliff: false,
+    somatic_is_noise_indel_strong: false,
+};
+
+/// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`) enabling switches `1..=56`.
+pub const COMPAT_V1_3: CompatProfile = CompatProfile {
+    target: CompatTarget::V1_3,
     ..COMPAT_OFF
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 53 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190` fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 56 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199` fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -375,6 +453,9 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     consensus_n_exempt_with_include_n: true,
     complex_non_conflicting_ref_depth: true,
     pileup_left_align_sort_and_seam: true,
+    cigar_rescue_anchored_dual_sclip: true,
+    cigar_mnv_no_plus5_qcliff: true,
+    somatic_is_noise_indel_strong: true,
 };
 
 impl Default for CompatProfile {
@@ -384,8 +465,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=53`).
-pub const COMPAT_SWITCH_COUNT: usize = 53;
+/// Canonical count of [`CompatProfile`] switches (`1..=56`).
+pub const COMPAT_SWITCH_COUNT: usize = 56;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -404,13 +485,19 @@ impl CompatProfile {
         COMPAT_V1_1
     }
 
-    /// Return the version-pinned `v1.2` series compatibility profile (`1..=53` switches).
+    /// Return the immutable `v1.2` series compatibility profile (`1..=53` switches).
     #[inline]
     pub const fn v1_2() -> Self {
         COMPAT_V1_2
     }
 
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=53` order.
+    /// Return the version-pinned `v1.3` series compatibility profile (`1..=56` switches).
+    #[inline]
+    pub const fn v1_3() -> Self {
+        COMPAT_V1_3
+    }
+
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=56` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -471,6 +558,9 @@ impl CompatProfile {
             consensus_n_exempt_with_include_n: _,
             complex_non_conflicting_ref_depth: _,
             pileup_left_align_sort_and_seam: _,
+            cigar_rescue_anchored_dual_sclip: _,
+            cigar_mnv_no_plus5_qcliff: _,
+            somatic_is_noise_indel_strong: _,
         } = COMPAT_OFF;
 
         [
@@ -792,6 +882,24 @@ impl CompatProfile {
                 get: |p| p.pileup_left_align_sort_and_seam,
                 set: |p, v| p.pileup_left_align_sort_and_seam = v,
             },
+            CompatSwitchSpec {
+                index: 53,
+                name: "cigar_rescue_anchored_dual_sclip",
+                get: |p| p.cigar_rescue_anchored_dual_sclip,
+                set: |p, v| p.cigar_rescue_anchored_dual_sclip = v,
+            },
+            CompatSwitchSpec {
+                index: 54,
+                name: "cigar_mnv_no_plus5_qcliff",
+                get: |p| p.cigar_mnv_no_plus5_qcliff,
+                set: |p, v| p.cigar_mnv_no_plus5_qcliff = v,
+            },
+            CompatSwitchSpec {
+                index: 55,
+                name: "somatic_is_noise_indel_strong",
+                get: |p| p.somatic_is_noise_indel_strong,
+                set: |p, v| p.somatic_is_noise_indel_strong = v,
+            },
         ]
     }
 
@@ -814,7 +922,7 @@ impl CompatProfile {
         Some(p)
     }
 
-    /// Construct a [`CompatProfile`] from a 53-bit bitmask (`bit i` controls switch `i`).
+    /// Construct a [`CompatProfile`] from a 56-bit bitmask (`bit i` controls switch `i`).
     pub fn from_mask(mask: u64) -> Self {
         let active_mask = mask & ((1u64 << COMPAT_SWITCH_COUNT) - 1);
         let mut p = COMPAT_VARDICTJAVA_1_8_3;
@@ -836,7 +944,7 @@ impl CompatProfile {
 ///
 /// Returns [`crate::types::VardictError::Unsupported`] (`Err(VardictError::Unsupported(...))`)
 /// when `raw` is not a recognized compatibility target (`vardictjava`, `vardictjava-1.8.3`,
-/// `1.8.3`, `v1.1`, `1.1`, `v1.2`, `1.2`, or `off`).
+/// `1.8.3`, `v1.1`, `1.1`, `v1.2`, `1.2`, `v1.3`, `1.3`, or `off`).
 pub fn parse_compat_target(raw: &str) -> Result<CompatTarget, crate::types::VardictError> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("vardictjava")
@@ -848,11 +956,13 @@ pub fn parse_compat_target(raw: &str) -> Result<CompatTarget, crate::types::Vard
         Ok(CompatTarget::V1_1)
     } else if trimmed.eq_ignore_ascii_case("v1.2") || trimmed == "1.2" {
         Ok(CompatTarget::V1_2)
+    } else if trimmed.eq_ignore_ascii_case("v1.3") || trimmed == "1.3" {
+        Ok(CompatTarget::V1_3)
     } else if trimmed.eq_ignore_ascii_case("off") {
         Ok(CompatTarget::Off)
     } else {
         Err(crate::types::VardictError::Unsupported(format!(
-            "--compat {raw} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1' (or '1.1'), 'v1.2' (or '1.2'), or 'off'"
+            "--compat {raw} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1' (or '1.1'), 'v1.2' (or '1.2'), 'v1.3' (or '1.3'), or 'off'"
         )))
     }
 }
@@ -1329,7 +1439,7 @@ pub struct Config {
     pub vcf_msi: Option<VcfThreshold<f64>>,
     /// Opt-in VCF SNV cluster window in bp (`--vcf-cluster-dist`, ports `var2vcf_valid.pl` / `var2vcf_paired.pl -c`).
     pub vcf_cluster_dist: Option<VcfThreshold<i32>>,
-    /// Compatibility profile (`--compat=vardictjava|v1.1|v1.2|off`; default: [`COMPAT_VARDICTJAVA_1_8_3`]).
+    /// Compatibility profile (`--compat=vardictjava|v1.1|v1.2|v1.3|off`; default: [`COMPAT_VARDICTJAVA_1_8_3`]).
     pub compat: CompatProfile,
     /// Optional clinical workflow preset (`--preset wgs|wes|amplicon|ctdna|hifi|ont`).
     pub preset: Option<WorkflowPreset>,
@@ -2393,9 +2503,12 @@ mod tests {
             consensus_n_exempt_with_include_n,
             complex_non_conflicting_ref_depth,
             pileup_left_align_sort_and_seam,
+            cigar_rescue_anchored_dual_sclip,
+            cigar_mnv_no_plus5_qcliff,
+            somatic_is_noise_indel_strong,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 53] = [
+        let vj_switches: [bool; 56] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2449,6 +2562,9 @@ mod tests {
             consensus_n_exempt_with_include_n,
             complex_non_conflicting_ref_depth,
             pileup_left_align_sort_and_seam,
+            cigar_rescue_anchored_dual_sclip,
+            cigar_mnv_no_plus5_qcliff,
+            somatic_is_noise_indel_strong,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -2508,9 +2624,12 @@ mod tests {
             consensus_n_exempt_with_include_n,
             complex_non_conflicting_ref_depth,
             pileup_left_align_sort_and_seam,
+            cigar_rescue_anchored_dual_sclip,
+            cigar_mnv_no_plus5_qcliff,
+            somatic_is_noise_indel_strong,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 53] = [
+        let off_switches: [bool; 56] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2564,6 +2683,9 @@ mod tests {
             consensus_n_exempt_with_include_n,
             complex_non_conflicting_ref_depth,
             pileup_left_align_sort_and_seam,
+            cigar_rescue_anchored_dual_sclip,
+            cigar_mnv_no_plus5_qcliff,
+            somatic_is_noise_indel_strong,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -2595,7 +2717,7 @@ mod tests {
                 "expected VardictError::Unsupported for {bad:?}, got {err:?}"
             );
             let expected_msg = format!(
-                "--compat {bad} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1' (or '1.1'), 'v1.2' (or '1.2'), or 'off'"
+                "--compat {bad} not supported; expected 'vardictjava' (or 'vardictjava-1.8.3' / '1.8.3'), 'v1.1' (or '1.1'), 'v1.2' (or '1.2'), 'v1.3' (or '1.3'), or 'off'"
             );
             assert_eq!(err.to_string(), format!("unsupported: {expected_msg}"));
         }
@@ -3294,9 +3416,12 @@ mod tests {
                 consensus_n_exempt_with_include_n,
                 complex_non_conflicting_ref_depth,
                 pileup_left_align_sort_and_seam,
+                cigar_rescue_anchored_dual_sclip,
+                cigar_mnv_no_plus5_qcliff,
+                somatic_is_noise_indel_strong,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 53] = [
+            let preset_switches: [bool; 56] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -3350,10 +3475,13 @@ mod tests {
                 consensus_n_exempt_with_include_n,
                 complex_non_conflicting_ref_depth,
                 pileup_left_align_sort_and_seam,
+                cigar_rescue_anchored_dual_sclip,
+                cigar_mnv_no_plus5_qcliff,
+                somatic_is_noise_indel_strong,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 53 CompatProfile switches enabled for preset {preset}"
+                "expected all 56 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -3425,7 +3553,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 53);
+        assert_eq!(COMPAT_SWITCH_COUNT, 56);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -3439,9 +3567,12 @@ mod tests {
         assert_eq!(specs[49].name, "tile_span_100k");
         assert_eq!(specs[50].name, "consensus_n_exempt_with_include_n");
         assert_eq!(specs[51].name, "complex_non_conflicting_ref_depth");
+        assert_eq!(specs[52].name, "pileup_left_align_sort_and_seam");
+        assert_eq!(specs[53].name, "cigar_rescue_anchored_dual_sclip");
+        assert_eq!(specs[54].name, "cigar_mnv_no_plus5_qcliff");
         assert_eq!(
             specs[COMPAT_SWITCH_COUNT - 1].name,
-            "pileup_left_align_sort_and_seam"
+            "somatic_is_noise_indel_strong"
         );
 
         let mut seen_names = std::collections::HashSet::new();
@@ -3482,7 +3613,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..53) and without_switch(0..53) + out-of-range None
+        // only_switch(0..56) and without_switch(0..56) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3500,13 +3631,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..53 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..56 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..53 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..56 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);
@@ -3796,19 +3927,22 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// - Immutable `v1.1` (`1..=32`) and `v1.2` (`1..=53`) compatibility profile contract
-    ///   validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.x` cohorts.
+    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and version-pinned `v1.3` (`1..=56`)
+    ///   compatibility profile contract validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.1`/`v1.3.0` cohorts.
     #[test]
     fn compat_v1_1_and_v1_2_profile_and_parse_contract() {
         assert_eq!(CompatTarget::V1_1.to_string(), "v1.1");
         assert_eq!(CompatTarget::V1_2.to_string(), "v1.2");
+        assert_eq!(CompatTarget::V1_3.to_string(), "v1.3");
         assert_eq!(CompatTarget::V1_1.profile(), COMPAT_V1_1);
         assert_eq!(CompatTarget::V1_2.profile(), COMPAT_V1_2);
+        assert_eq!(CompatTarget::V1_3.profile(), COMPAT_V1_3);
         assert_eq!(CompatProfile::v1_1(), COMPAT_V1_1);
         assert_eq!(CompatProfile::v1_2(), COMPAT_V1_2);
+        assert_eq!(CompatProfile::v1_3(), COMPAT_V1_3);
 
         let switches = CompatProfile::all_switches();
-        assert_eq!(switches.len(), 53);
+        assert_eq!(switches.len(), 56);
         assert_eq!(COMPAT_V1_1.target, CompatTarget::V1_1);
         for (idx, spec) in switches.iter().enumerate() {
             let expected = idx < 32;
@@ -3829,9 +3963,29 @@ mod tests {
 
         assert_eq!(COMPAT_V1_2.target, CompatTarget::V1_2);
         for (idx, spec) in switches.iter().enumerate() {
-            assert!(
+            let expected = idx < 53;
+            assert_eq!(
                 (spec.get)(&COMPAT_V1_2),
-                "COMPAT_V1_2 switch {} ({}) must be true",
+                expected,
+                "COMPAT_V1_2 switch {} ({}) expected {expected}",
+                idx + 1,
+                spec.name
+            );
+        }
+        assert_eq!(switches[52].name, "pileup_left_align_sort_and_seam");
+        assert_eq!(switches[53].name, "cigar_rescue_anchored_dual_sclip");
+        const {
+            assert!(COMPAT_V1_2.pileup_left_align_sort_and_seam);
+            assert!(!COMPAT_V1_2.cigar_rescue_anchored_dual_sclip);
+            assert!(!COMPAT_V1_2.cigar_mnv_no_plus5_qcliff);
+            assert!(!COMPAT_V1_2.somatic_is_noise_indel_strong);
+        }
+
+        assert_eq!(COMPAT_V1_3.target, CompatTarget::V1_3);
+        for (idx, spec) in switches.iter().enumerate() {
+            assert!(
+                (spec.get)(&COMPAT_V1_3),
+                "COMPAT_V1_3 switch {} ({}) must be true",
                 idx + 1,
                 spec.name
             );
@@ -3842,6 +3996,9 @@ mod tests {
         }
         for raw in ["v1.2", "V1.2", "1.2", " v1.2 "] {
             assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_2);
+        }
+        for raw in ["v1.3", "V1.3", "1.3", " v1.3 "] {
+            assert_eq!(parse_compat_target(raw).unwrap(), CompatTarget::V1_3);
         }
 
         // Config::exempt_consensus_n truth-table check across Sw42, Sw51, include_n, and has_consensus_depth:

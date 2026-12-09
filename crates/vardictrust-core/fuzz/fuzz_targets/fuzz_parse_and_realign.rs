@@ -23,7 +23,7 @@ use vardictrust_core::bam::{clear_bam_caches, SamRecord};
 use vardictrust_core::cigar::parse::CigarParser;
 use vardictrust_core::config::{
     CompatProfile, Config, OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_SWITCH_COUNT,
-    COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3,
+    COMPAT_V1_1, COMPAT_V1_2, COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::hotspot::{
     left_align_cpra_with_window, parse_hotspot_bytes, HotspotCatalog, HotspotConfig, HotspotSource,
@@ -126,14 +126,15 @@ fn create_fuzz_tempdir() -> Option<tempfile::TempDir> {
 }
 
 fn decode_compat_profile(sel: u8, mask64: u64) -> CompatProfile {
-    match sel % 8 {
+    match sel % 9 {
         0 => COMPAT_VARDICTJAVA_1_8_3,
         1 => COMPAT_OFF,
         2 => COMPAT_V1_1,
         3 => COMPAT_V1_2,
-        4 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        4 => COMPAT_V1_3,
+        5 => CompatProfile::only_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
-        5 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
+        6 => CompatProfile::without_switch((mask64 as usize) % COMPAT_SWITCH_COUNT)
             .unwrap_or(COMPAT_OFF),
         _ => CompatProfile::from_mask(mask64),
     }

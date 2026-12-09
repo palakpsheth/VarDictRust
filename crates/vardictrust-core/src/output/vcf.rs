@@ -613,6 +613,8 @@ fn write_common_vcf_header_prefix<W: Write>(
             "v1.1"
         } else if config.compat == crate::config::COMPAT_V1_2 {
             "v1.2"
+        } else if config.compat == crate::config::COMPAT_V1_3 {
+            "v1.3"
         } else {
             "off"
         };
@@ -10056,6 +10058,7 @@ mod tests {
         for (profile, expected_tag) in [
             (crate::config::COMPAT_V1_1, "v1.1"),
             (crate::config::COMPAT_V1_2, "v1.2"),
+            (crate::config::COMPAT_V1_3, "v1.3"),
             (crate::config::COMPAT_OFF, "off"),
         ] {
             let mut cfg = Config {
@@ -11391,7 +11394,7 @@ mod tests {
     fn issue_197_long_read_phased_gt_ps_learned_ob_strip_and_paired_hapbias() {
         use crate::config::{
             OrientationBiasConfig, WorkflowPreset, COMPAT_OFF, COMPAT_V1_1, COMPAT_V1_2,
-            COMPAT_VARDICTJAVA_1_8_3,
+            COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
         };
 
         let mut lengths = HashMap::new();
@@ -11417,6 +11420,10 @@ mod tests {
             },
             Config {
                 compat: COMPAT_V1_2,
+                ..Config::default()
+            },
+            Config {
+                compat: COMPAT_V1_3,
                 ..Config::default()
             },
             Config {

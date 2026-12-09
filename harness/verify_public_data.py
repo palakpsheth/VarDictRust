@@ -3,8 +3,8 @@
 harness/verify_public_data.py
 
 Single-pass, Python 3 stdlib-only DAG omnibus verifier for VarDictRust public
-sequencing cohorts across Waves 1-8 & v1.2.x, clinical workflow presets, 53-switch
-CompatProfile ablation (only_1..53 & loo_1..53), Spill == Unspilled, and
+sequencing cohorts across Waves 1-8 & v1.2.x/v1.3.x, clinical workflow presets, 56-switch
+CompatProfile ablation (only_1..56 & loo_1..56), Spill == Unspilled, and
 Tiled == Untiled conservation across all 17 real-world sequencing modalities.
 
 Key properties:
@@ -465,13 +465,13 @@ def detect_compat_target(
             eff_preset = a.split("=", 1)[1].lower()
         elif a == "--compat" and explicit_compat is None and i + 1 < n and not args[i + 1].startswith("-"):
             raw = args[i + 1].lower()
-            explicit_compat = f"v{raw}" if raw in ("1.1", "1.2") else raw
+            explicit_compat = f"v{raw}" if raw in ("1.1", "1.2", "1.3") else raw
         elif a.startswith("--compat=") and explicit_compat is None:
             raw = a.split("=", 1)[1].lower()
-            explicit_compat = f"v{raw}" if raw in ("1.1", "1.2") else raw
+            explicit_compat = f"v{raw}" if raw in ("1.1", "1.2", "1.3") else raw
         nxt = args[i + 1] if i + 1 < n else None
         i += 2 if _flag_consumes_next_token(a, nxt) else 1
-    if explicit_compat in ("off", "v1.1", "v1.2"):
+    if explicit_compat in ("off", "v1.1", "v1.2", "v1.3"):
         return explicit_compat
     if eff_preset is not None and explicit_compat is None:
         return "off"
@@ -618,6 +618,16 @@ def audit_compat_off_vcf(
             raise AssertionError(f"{label}: missing ##INFO=<ID=DMETH,...> header")
         if not any(h.startswith("##FORMAT=<ID=METH,Number=R,") for h in hdrs):
             raise AssertionError(f"{label}: missing ##FORMAT=<ID=METH,Number=R,...> header")
+    is_long_read_preset = preset_name in ("hifi", "ont")
+    ps_hdr_exact = '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set identifier">'
+    if is_long_read_preset:
+        if ps_hdr_exact not in hdrs:
+            raise AssertionError(f"{label}: missing {ps_hdr_exact} header on --preset {preset_name}")
+        if not any(h.startswith("##FILTER=<ID=HapBias,") for h in hdrs):
+            raise AssertionError(f"{label}: missing ##FILTER=<ID=HapBias,...> header on --preset {preset_name}")
+    else:
+        if any(h.startswith("##FORMAT=<ID=PS,") for h in hdrs):
+            raise AssertionError(f"{label}: unexpected ##FORMAT=<ID=PS,...> header outside --preset hifi|ont")
 
     seen_somatic: dict[tuple[str, int, int, str, str], str] = {}
     for line in recs:
@@ -731,6 +741,11 @@ def audit_compat_off_vcf(
                     )
 
         fmt_keys = fmt_s.split(":")
+        if is_long_read_preset:
+            if "PS" not in fmt_keys:
+                raise AssertionError(f"{label}: missing FORMAT/PS on --preset {preset_name} record: {line}")
+        elif "PS" in fmt_keys:
+            raise AssertionError(f"{label}: unexpected FORMAT/PS outside --preset hifi|ont: {line}")
         n_alt = 0 if alt_a == "." else len(alt_a.split(","))
         has_ob_fields = (
             ob_mode in ("filter", "annotate")
@@ -784,6 +799,22 @@ def audit_compat_off_vcf(
                 )
             if vals["GT"] == "1/0":
                 raise AssertionError(f"{label}: non-canonical 1/0 GT: {line}")
+            if is_long_read_preset:
+                ps_tok = vals.get("PS", "")
+                if "|" in vals["GT"]:
+                    if vals["GT"] not in ("0|1", "1|0", "1|1"):
+                        raise AssertionError(f"{label}: unexpected phased GT={vals['GT']!r}: {line}")
+                    if not (ps_tok.isdigit() and int(ps_tok) > 0):
+                        raise AssertionError(
+                            f"{label}: phased GT={vals['GT']!r} requires positive integer FORMAT/PS, got {ps_tok!r}: {line}"
+                        )
+                else:
+                    if ps_tok != ".":
+                        raise AssertionError(
+                            f"{label}: unphased GT={vals['GT']!r} requires FORMAT/PS='.', got {ps_tok!r}: {line}"
+                        )
+            elif "|" in vals["GT"]:
+                raise AssertionError(f"{label}: unexpected phased GT={vals['GT']!r} outside --preset hifi|ont: {line}")
             exp_ad = 1 + n_alt
             if len(ad) != exp_ad:
                 raise AssertionError(
@@ -1867,7 +1898,15 @@ def run_suite_wave4(
             raise AssertionError(f"Hidden alias {hf} leaked into --help")
 
     # 3. Switch 18 (somatic_continue_after_bad_var) across 6 BAM pairs + StrongLOH + MUC19
+    #    Note: on `ArgumentNA_Tumor.bam|ArgumentNA_Normal.bam` (`101-bp` HiSeq reads), Switches 54–55
+    #    (`--compat=v1.3|off`) rescue 9 well-anchored `101-bp` bilateral soft-clipped reads (`17S73M11S`,
+    #    `16S75M10S`) and phase `chr7:140453034 GCCA>TCCG`, while frozen `--compat=v1.2` preserves the
+    #    legacy `v1.2` secondary set (`(140453035, "A")` & `(140453065, "T")`).
     arg_secondary = {
+        (140453022, "C"), (140453033, "T"), (140453036, "CA"), (140453051, "TG"),
+        (140453081, "T"), (140453095, "G"), (140453108, "A"), (140453116, "G"),
+    }
+    arg_secondary_v12 = {
         (140453033, "T"), (140453035, "A"), (140453036, "CA"), (140453065, "T"),
         (140453081, "T"), (140453095, "G"), (140453108, "A"), (140453116, "G"),
     }
@@ -1897,6 +1936,12 @@ def run_suite_wave4(
         oh = [1 for ln in ov.splitlines() if not ln.startswith("#") and ln.strip() and pred(int(ln.split("\t")[1]), ln.split("\t")[3], ln.split("\t")[4])]
         if dh or len(oh) < min_hits:
             raise AssertionError(f"Switch 18 {cname} failed: def_hits={len(dh)}, off_hits={len(oh)}")
+        if cname == "ArgumentNA_fisher":
+            v12_arg = cache.run_text("w4_sw18_v12_ArgumentNA_fisher", rfa, bpair, ["--compat=v1.2", "--vcf-all-alleles", *extra], kind="somatic")
+            v12_hits = [1 for ln in v12_arg.splitlines() if not ln.startswith("#") and ln.strip() and (int(ln.split("\t")[1]), ln.split("\t")[4]) in arg_secondary_v12]
+            v13_mnv = any(not ln.startswith("#") and ln.strip() and ln.split("\t")[1] == "140453034" and ln.split("\t")[3] == "GCCA" and ln.split("\t")[4] == "TCCG" for ln in ov.splitlines())
+            if len(v12_hits) != 8 or not v13_mnv:
+                raise AssertionError(f"Switch 18/54/55 ArgumentNA_fisher v1.2 vs off check failed: v12_hits={len(v12_hits)}, v13_mnv={v13_mnv}")
 
     loh_var = cache.run_text(
         "w4_strong_loh_var55",
@@ -2680,7 +2725,9 @@ def run_suite_presets(
         ([p.vdr_bin, "-hotspot", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--hotspot",)),
         ([p.vdr_bin, "--hotspot=builtin:bad:1", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --hotspot",)),
         ([p.vdr_bin, "--compat=v1.1", "--compat=v1.2", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Conflicting --compat targets", "v1.1", "v1.2")),
+        ([p.vdr_bin, "--compat=v1.2", "--compat=v1.3", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Conflicting --compat targets", "v1.2", "v1.3")),
         ([p.vdr_bin, "--parity", "--compat=v1.2", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Conflicting flags", "--parity", "v1.2")),
+        ([p.vdr_bin, "--parity", "--compat=v1.3", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Conflicting flags", "--parity", "v1.3")),
         ([p.vdr_bin, "-noise-model", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--noise-model",)),
         ([p.vdr_bin, "--noise-model=bad", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("Invalid --noise-model", "annotate", "off")),
         ([p.vdr_bin, "-methylation", "-G", p.giab_ref, "-b", hg2_bam, "-R", "chr20:10000001-10000100"], ("--methylation",)),
@@ -3411,7 +3458,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 53-Switch Real-Data CompatProfile Ablation (only_1..53 & loo_1..53)
+# Suite 6: 56-Switch Real-Data CompatProfile Ablation (only_1..56 & loo_1..56)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -3923,6 +3970,28 @@ def run_suite_hifi(
         raise AssertionError(
             f"Modality 15 HiFi 1.5 Mbp Tiled == Untiled mismatch: {len(hifi_tiled_recs)} vs {len(hifi_untiled_recs)}"
         )
+    hifi_phased_gts = {"0|1": 0, "1|0": 0, "1|1": 0}
+    hifi_unphased_ps_dot = 0
+    for ln in hifi_tiled_recs:
+        cols = ln.split("\t")
+        fvals = dict(zip(cols[8].split(":"), cols[9].split(":")))
+        gt_v = fvals["GT"]
+        if "|" in gt_v:
+            hifi_phased_gts[gt_v] = hifi_phased_gts.get(gt_v, 0) + 1
+        elif fvals.get("PS") == ".":
+            hifi_unphased_ps_dot += 1
+    hifi_phased_total = sum(hifi_phased_gts.values())
+    if (
+        hifi_phased_total < 2400
+        or hifi_phased_gts["0|1"] < 500
+        or hifi_phased_gts["1|0"] < 500
+        or hifi_phased_gts["1|1"] < 800
+        or hifi_unphased_ps_dot < 400
+    ):
+        raise AssertionError(
+            f"Modality 15 (#197) HG002 HiFi phased GT/PS check failed: phased={hifi_phased_gts} "
+            f"(total={hifi_phased_total}), unphased_ps_dot={hifi_unphased_ps_dot}"
+        )
     hifi_large_indels = sum(
         1
         for ln in hifi_tiled_recs
@@ -4095,8 +4164,43 @@ def run_suite_hifi(
         f"{hifi_dir / 'HG008-T.hifi.v06_sv_chr20.bam'}|{hifi_dir / 'HG008-N.hifi.v06_sv_chr20.bam'}",
     )
 
+    # 5. Issue #197 Paired Long-Read Somatic HapBias & Phased GT/PS on Real GIAB Haplotagged Alignments (HG002.hifi|HG003.hifi)
+    hifi_23_pair_txt = cache.run_text(
+        "mod15_i197_hg002_hg003_paired_hapbias",
+        p.giab_ref,
+        f"{hifi_bam}|{hg003_bam}",
+        [
+            "-N", "T|N", "--preset", "hifi", "-f", "0.02", "-r", "2",
+            "--fisher", "--vcf-all-alleles", "-R", "chr20:10000001-10025000",
+        ],
+        kind="somatic",
+    )
+    hifi_23_map = _index_vcf_by_key(hifi_23_pair_txt)
+    for req_hb_key in (("chr20", 10000319, "TA", "T"), ("chr20", 10001435, "T", "TA")):
+        hb_rec = hifi_23_map.get(req_hb_key)
+        if hb_rec is None or "HapBias" not in hb_rec[6].split(";") or "Somatic" not in hb_rec[7]:
+            raise AssertionError(f"Modality 15 (#197) missing paired HiFi tumor HapBias at {req_hb_key}: {hb_rec}")
+    hifi_paired_som_phased = sum(
+        1
+        for c in hifi_23_map.values()
+        if "Somatic" in c[7]
+        and "|" in dict(zip(c[8].split(":"), c[9].split(":")))["GT"]
+        and dict(zip(c[8].split(":"), c[10].split(":"))) == {
+            **dict(zip(c[8].split(":"), c[10].split(":"))),
+            "GT": "0/0",
+            "PS": ".",
+        }
+    )
+    if hifi_paired_som_phased < 5:
+        raise AssertionError(
+            f"Modality 15 (#197) expected >= 5 paired somatic phased tumor GT + normal 0/0 PS=. records on HiFi, got {hifi_paired_som_phased}"
+        )
+
     hifi_res = {
         "mod15_hifi_variants": len(hifi_tiled_recs),
+        "mod15_hifi_phased_variants": hifi_phased_total,
+        "mod15_hifi_unphased_ps_dot": hifi_unphased_ps_dot,
+        "mod15_hifi_paired_hapbias_verified": True,
         "mod15_hifi_large_indels": hifi_large_indels,
         "mod15_hifi_gt_tp": hifi_gt[0],
         "mod15_hifi_gt_fp": hifi_gt[1],
@@ -4189,6 +4293,27 @@ def run_suite_ont(
                 f"Modality 16 HG008 ONT {req_som_key} expected PASS StrongSomatic/LikelySomatic, "
                 f"got FILTER={rec_c[6]!r}, STATUS={rec_kv.get('STATUS')!r}"
             )
+    # Issue #197: Clean-normal (`VD_N == 0`, `DP_N >= 15`) paired ONT PolymerNoise clonal indel escape
+    # on real HG008-T|N (`chr20:11165101 T>TC`, `VD=7, AF=0.2188, MSI=5.000, ERRP=0.008702 >= 0.005`)
+    clonal_ont_key = ("chr20", 11165101, "T", "TC")
+    if clonal_ont_key not in ont_som_map:
+        raise AssertionError(f"Modality 16 (#197) missing paired ONT clonal indel {clonal_ont_key}")
+    cl_c = ont_som_map[clonal_ont_key]
+    cl_kv = dict(x.split("=", 1) for x in cl_c[7].split(";") if "=" in x)
+    cl_t_fmt = dict(zip(cl_c[8].split(":"), cl_c[9].split(":")))
+    cl_n_fmt = dict(zip(cl_c[8].split(":"), cl_c[10].split(":")))
+    if (
+        cl_c[6] != "PASS"
+        or "PolymerNoise" in cl_c[6].split(";")
+        or cl_kv.get("STATUS") != "StrongSomatic"
+        or float(cl_kv.get("ERRP", "0")) < 0.005
+        or int(cl_t_fmt["VD"]) < 7
+        or int(cl_n_fmt["VD"]) != 0
+        or int(cl_n_fmt["DP"]) < 15
+    ):
+        raise AssertionError(
+            f"Modality 16 (#197) paired ONT clean-normal PolymerNoise clonal escape failed at {clonal_ont_key}: {cl_c}"
+        )
 
     ont_som_pass_gz = _write_somatic_pass_gz_for_suite(p.work_tmp, "mod16_hg008_ont", ont_som_txt)
     ont_som_nmoff_gz = _write_somatic_pass_gz_for_suite(p.work_tmp, "mod16_hg008_ont_nmoff", ont_som_nmoff_txt)
@@ -4290,10 +4415,30 @@ def run_suite_ont(
         stats=cache.audit_stats,
     )
     ont_ul_pass_cnt = sum(1 for ln in ont_ul_all_recs if ln.split("\t")[6] == "PASS")
-    if ont_ul_rss_mib > 2048.0 or ont_ul_pass_cnt <= 2500:
+    ont_ul_phased_gts = {"0|1": 0, "1|0": 0, "1|1": 0}
+    ont_ul_unphased_ps_dot = 0
+    for ln in ont_ul_all_recs:
+        cols = ln.split("\t")
+        fvals = dict(zip(cols[8].split(":"), cols[9].split(":")))
+        gt_v = fvals["GT"]
+        if "|" in gt_v:
+            ont_ul_phased_gts[gt_v] = ont_ul_phased_gts.get(gt_v, 0) + 1
+        elif fvals.get("PS") == ".":
+            ont_ul_unphased_ps_dot += 1
+    ont_ul_phased_total = sum(ont_ul_phased_gts.values())
+    if (
+        ont_ul_rss_mib > 2048.0
+        or ont_ul_pass_cnt <= 2500
+        or ont_ul_phased_total < 2500
+        or ont_ul_phased_gts["0|1"] < 500
+        or ont_ul_phased_gts["1|0"] < 500
+        or ont_ul_phased_gts["1|1"] < 250
+        or ont_ul_unphased_ps_dot < 10000
+    ):
         raise AssertionError(
-            f"Modality 16 HG002 ONT-UL 1.5 Mbp check failed: rss={ont_ul_rss_mib} MiB, "
-            f"pass_recs={ont_ul_pass_cnt} (total={len(ont_ul_all_recs)})"
+            f"Modality 16 HG002 ONT-UL 1.5 Mbp / #197 phased GT+PS check failed: rss={ont_ul_rss_mib} MiB, "
+            f"pass_recs={ont_ul_pass_cnt} (total={len(ont_ul_all_recs)}), phased={ont_ul_phased_gts} "
+            f"(total={ont_ul_phased_total}), unphased_ps_dot={ont_ul_unphased_ps_dot}"
         )
 
     ont_ul_pass_vcf = os.path.join(p.work_tmp, "mod16_hg002_ont_ul_pass.vcf")
@@ -4394,15 +4539,35 @@ def run_suite_ont(
             f"Modality 16 HG002 ONT-UL Tiled == Untiled mismatch: {len(ul_t_recs)} vs {len(ul_u_recs)}"
         )
 
+    # Issue #197 Paired ONT Somatic HapBias on Real GIAB Haplotagged Alignments (HG002.ont_ul|HG003.ont_ul)
+    ont_23_pair_txt = cache.run_text(
+        "mod16_i197_hg002_hg003_paired_hapbias",
+        p.giab_ref,
+        f"{ont_ul_bam}|{hg003_ul_bam}",
+        [
+            "-N", "T|N", "--preset", "ont", "-f", "0.05", "-r", "3",
+            "--fisher", "--vcf-all-alleles", "-R", "chr20:10000001-10025000",
+        ],
+        kind="somatic",
+    )
+    ont_23_map = _index_vcf_by_key(ont_23_pair_txt)
+    ont_hb_rec = ont_23_map.get(("chr20", 10009634, "AG", "A"))
+    if ont_hb_rec is None or "HapBias" not in ont_hb_rec[6].split(";") or "STATUS=StrongSomatic;" not in ont_hb_rec[7]:
+        raise AssertionError(f"Modality 16 (#197) missing paired ONT tumor HapBias at chr20:10009634 AG>A: {ont_hb_rec}")
+
     ont_res = {
         "mod16_ont_som_rss_mib": ont_som_rss_mib,
         "mod16_ont_som_rtg_tp": ont_som_rtg[0],
         "mod16_ont_som_rtg_fp": ont_som_rtg[1],
         "mod16_ont_som_nmoff_fp": ont_som_off_rtg[1],
+        "mod16_ont_som_clonal_escape_verified": True,
+        "mod16_ont_paired_hapbias_verified": True,
         "mod16_ont_dmr_median_delta": round(dmr_med, 4),
         "mod16_ont_v06_sv_recalled": ont_v06_sv_matched,
         "mod16_ont_ul_rss_mib": ont_ul_rss_mib,
         "mod16_ont_ul_variants": len(ont_ul_all_recs),
+        "mod16_ont_ul_phased_variants": ont_ul_phased_total,
+        "mod16_ont_ul_unphased_ps_dot": ont_ul_unphased_ps_dot,
         "mod16_ont_ul_pass_variants": ont_ul_pass_cnt,
         "mod16_ont_ul_gt_tp": ont_ul_gt[0],
         "mod16_ont_ul_gt_fp": ont_ul_gt[1],
@@ -5022,7 +5187,8 @@ def run_suite_v120(
             f"Falsification 4 SampleB_FFPE_24h Learned NetAsym failed: deam_sb={deam_sb:.4f} vs 0h={deam_0h:.4f}, cut={sb_lrn_cut}"
         )
 
-    # Falsification 5: `--compat=v1.1` (32 switches) vs `--compat=v1.2` (53 switches) pinning on `SRR6109255|SRR6109262`
+    # Falsification 5: `--compat=v1.1` (32 switches) vs frozen `--compat=v1.2` (53 switches)
+    # vs `--compat=v1.3` (56 switches) / `--compat=off` pinning on `SRR6109255|SRR6109262`
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -5037,6 +5203,13 @@ def run_suite_v120(
         ["-N", "PF1|B7", "--preset", "ctdna", "--compat=v1.2", "--fisher", dup_bed],
         kind="somatic",
     )
+    dup_v13_txt = cache.run_text(
+        "pr3_dup_compat_v13",
+        p.grch38_ref,
+        dup_pair,
+        ["-N", "PF1|B7", "--preset", "ctdna", "--compat=v1.3", "--fisher", dup_bed],
+        kind="somatic",
+    )
     dup_off_lrn_txt = cache.run_text(
         "pr3_dup_compat_off_lrn",
         p.grch38_ref,
@@ -5046,22 +5219,536 @@ def run_suite_v120(
     )
     m_v11 = _index_vcf_by_key(dup_v11_txt)
     m_v12 = _index_vcf_by_key(dup_v12_txt)
+    m_v13 = _index_vcf_by_key(dup_v13_txt)
     m_off_lrn = _index_vcf_by_key(dup_off_lrn_txt)
     fmt_v11 = dict(zip(m_v11[r248q_key][8].split(":"), m_v11[r248q_key][9].split(":")))
     fmt_v12 = dict(zip(m_v12[r248q_key][8].split(":"), m_v12[r248q_key][9].split(":")))
-    vd_v11, vd_v12 = int(fmt_v11["VD"]), int(fmt_v12["VD"])
+    fmt_v13 = dict(zip(m_v13[r248q_key][8].split(":"), m_v13[r248q_key][9].split(":")))
+    vd_v11, vd_v12, vd_v13 = int(fmt_v11["VD"]), int(fmt_v12["VD"]), int(fmt_v13["VD"])
     if (
         "##VarDictRustCompat=v1.1\n##VarDictRustPreset=ctdna\n" not in dup_v11_txt
         or "##VarDictRustCompat=v1.2\n##VarDictRustPreset=ctdna\n" not in dup_v12_txt
+        or "##VarDictRustCompat=v1.3\n##VarDictRustPreset=ctdna\n" not in dup_v13_txt
         or vd_v11 != vd_r248q_vj
         or vd_v12 != vd_r248q_s42
+        or vd_v13 != vd_r248q_s42
         or fmt_v11["PSTD"] != "1"
         or float(fmt_v12["PSTD"]) <= 1.0
-        or m_v12 != m_off_lrn
+        or float(fmt_v13["PSTD"]) <= 1.0
+        or m_v13 != m_off_lrn
     ):
         raise AssertionError(
-            f"Falsification 5 (--compat=v1.1 vs v1.2) failed: fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), fmt_v12={fmt_v12} (exp VD={vd_r248q_s42})"
+            f"Falsification 5 (--compat=v1.1 vs v1.2 vs v1.3) failed: fmt_v11={fmt_v11} (exp VD={vd_r248q_vj}), "
+            f"fmt_v12={fmt_v12}, fmt_v13={fmt_v13} (exp VD={vd_r248q_s42})"
         )
+
+    # -------------------------------------------------------------------------
+    # Issue #198 Continuous RWD Clinical Gate (`--hotspot=builtin-solid` vs `--hotspot=builtin-heme`
+    # + `<1%` simplex clinical hotspot monomer indel `Switch 46` `MSI12 -> PASS;HOTSPOT` rescue)
+    # -------------------------------------------------------------------------
+    def _has_hs_flag(info_col: str) -> bool:
+        return "HOTSPOT" in info_col.split(";")
+
+    # 1. SampleA_QGN1.umi.bam: *DNMT3A* CHIP (`chr2:25234289 G>A`, `VD=2`) excluded by `builtin-solid`,
+    #    rescued to `PASS;HOTSPOT` by `builtin-heme`
+    qgn_a_solid = _index_vcf_by_key(
+        cache.run_text(
+            "i198_samplea_qgn1_solid",
+            p.grch38_ref,
+            str(umi_dir / "SampleA_QGN1.umi.bam"),
+            ["-N", "SampleA_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", "--vcf-min-depth", "10", "--hotspot=builtin-solid", spe_bed],
+            kind="amplicon",
+        )
+    )
+    qgn_a_heme = _index_vcf_by_key(
+        cache.run_text(
+            "i198_samplea_qgn1_heme",
+            p.grch38_ref,
+            str(umi_dir / "SampleA_QGN1.umi.bam"),
+            ["-N", "SampleA_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", "--vcf-min-depth", "10", "--hotspot=builtin-heme", spe_bed],
+            kind="amplicon",
+        )
+    )
+    dnmt3a_key = ("chr2", 25234289, "G", "A")
+    if (
+        dnmt3a_key not in qgn_a_heme
+        or qgn_a_heme[dnmt3a_key][6] != "PASS"
+        or not _has_hs_flag(qgn_a_heme[dnmt3a_key][7])
+        or (dnmt3a_key in qgn_a_solid and (qgn_a_solid[dnmt3a_key][6] == "PASS" or _has_hs_flag(qgn_a_solid[dnmt3a_key][7])))
+    ):
+        raise AssertionError(
+            f"Issue #198 SampleA_QGN1 *DNMT3A* CHIP lineage split failed: solid={qgn_a_solid.get(dnmt3a_key)}, heme={qgn_a_heme.get(dnmt3a_key)}"
+        )
+
+    # 2. SampleAC5_QGN1.umi.bam (`0.5%` ctDNA dilution) & SampleA_ILM1.bam:
+    #    solid-only drivers (*CDKN2A* `chr9:21971154 C>A`, *HRAS* `chr11:533874 T>C`, *PIK3CA* E545K `chr3:179218303 G>A`)
+    #    rescued only by `builtin-solid`; heme-only *CARD11* (`chr7:2937177 C>T`) rescued only by `builtin-heme`
+    ac5_solid = _index_vcf_by_key(
+        cache.run_text(
+            "i198_sampleac5_qgn1_solid",
+            p.grch38_ref,
+            str(umi_dir / "SampleAC5_QGN1.umi.bam"),
+            ["-N", "SampleAC5_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", "--vcf-min-depth", "10", "--hotspot=builtin-solid", spe_bed],
+            kind="amplicon",
+        )
+    )
+    ac5_heme = _index_vcf_by_key(
+        cache.run_text(
+            "i198_sampleac5_qgn1_heme",
+            p.grch38_ref,
+            str(umi_dir / "SampleAC5_QGN1.umi.bam"),
+            ["-N", "SampleAC5_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", "--vcf-min-depth", "10", "--hotspot=builtin-heme", spe_bed],
+            kind="amplicon",
+        )
+    )
+    cdkn2a_key = ("chr9", 21971154, "C", "A")
+    hras_key = ("chr11", 533874, "T", "C")
+    card11_key = ("chr7", 2937177, "C", "T")
+    if (
+        ac5_solid.get(cdkn2a_key, [""] * 8)[6] != "PASS"
+        or not _has_hs_flag(ac5_solid[cdkn2a_key][7])
+        or ac5_solid.get(hras_key, [""] * 8)[6] != "PASS"
+        or not _has_hs_flag(ac5_solid[hras_key][7])
+        or (card11_key in ac5_solid and (ac5_solid[card11_key][6] == "PASS" or _has_hs_flag(ac5_solid[card11_key][7])))
+        or ac5_heme.get(card11_key, [""] * 8)[6] != "PASS"
+        or not _has_hs_flag(ac5_heme[card11_key][7])
+        or (cdkn2a_key in ac5_heme and (ac5_heme[cdkn2a_key][6] == "PASS" or _has_hs_flag(ac5_heme[cdkn2a_key][7])))
+        or (hras_key in ac5_heme and (ac5_heme[hras_key][6] == "PASS" or _has_hs_flag(ac5_heme[hras_key][7])))
+    ):
+        raise AssertionError(
+            f"Issue #198 SampleAC5_QGN1 solid vs heme split failed: solid={(ac5_solid.get(cdkn2a_key), ac5_solid.get(hras_key), ac5_solid.get(card11_key))}, "
+            f"heme={(ac5_heme.get(cdkn2a_key), ac5_heme.get(hras_key), ac5_heme.get(card11_key))}"
+        )
+    ilm_a_bam = str(p.wave4_dir / "bam" / "SampleA_ILM1.bam")
+    pik3ca_key = ("chr3", 179218303, "G", "A")
+    pik_solid_m = _index_vcf_by_key(
+        cache.run_text(
+            "i198_samplea_ilm1_pik3ca_solid",
+            p.grch38_ref,
+            ilm_a_bam,
+            ["-N", "SampleA_ILM1", "--preset", "ctdna", "--no-pstd-filter", "--vcf-min-depth", "10", "--hotspot=builtin-solid", "-R", "chr3:179218280-179218330"],
+        )
+    )
+    pik_heme_m = _index_vcf_by_key(
+        cache.run_text(
+            "i198_samplea_ilm1_pik3ca_heme",
+            p.grch38_ref,
+            ilm_a_bam,
+            ["-N", "SampleA_ILM1", "--preset", "ctdna", "--no-pstd-filter", "--vcf-min-depth", "10", "--hotspot=builtin-heme", "-R", "chr3:179218280-179218330"],
+        )
+    )
+    if (
+        pik_solid_m.get(pik3ca_key, [""] * 8)[6] != "PASS"
+        or not _has_hs_flag(pik_solid_m[pik3ca_key][7])
+        or (pik3ca_key in pik_heme_m and (pik_heme_m[pik3ca_key][6] == "PASS" or _has_hs_flag(pik_heme_m[pik3ca_key][7])))
+    ):
+        raise AssertionError(f"Issue #198 SampleA_ILM1 *PIK3CA* E545K split failed: solid={pik_solid_m.get(pik3ca_key)}, heme={pik_heme_m.get(pik3ca_key)}")
+
+    # 3. Shared pan-cancer + hematologic *TP53* R175H (`chr17:7675088 C>T`, `VD=1` duplex) retained across BOTH
+    #    `builtin-solid` and `builtin-heme` on `SRR6109255|SRR6109262`, with 0 added WT PASS FPs on `B7`:
+    for lin_hs in ("builtin-solid", "builtin-heme"):
+        pf1_lin_m = _index_vcf_by_key(
+            cache.run_text(
+                f"i198_pf1_{lin_hs}",
+                p.grch38_ref,
+                dup_pair,
+                ["-N", "PF1|B7", "--preset", "ctdna", "--orientation-bias", f"--hotspot={lin_hs}", "--fisher", dup_bed],
+                kind="somatic",
+            )
+        )
+        if (
+            pf1_lin_m.get(r175h_key, [""] * 8)[6] != "PASS"
+            or "STATUS=StrongSomatic;" not in pf1_lin_m[r175h_key][7]
+            or not _has_hs_flag(pf1_lin_m[r175h_key][7])
+        ):
+            raise AssertionError(f"Issue #198 {lin_hs} dropped shared *TP53* R175H VD=1 duplex rescue: {pf1_lin_m.get(r175h_key)}")
+        b7_lin_pass = {
+            k
+            for k, c in _index_vcf_by_key(
+                cache.run_text(
+                    f"i198_b7_wt_{lin_hs}",
+                    p.grch38_ref,
+                    dup_normal,
+                    ["-N", "B7", "--preset", "ctdna", "--orientation-bias", f"--hotspot={lin_hs}", dup_bed],
+                )
+            ).items()
+            if c[6] == "PASS"
+        }
+        if b7_lin_pass != b7_pass_base:
+            raise AssertionError(f"Issue #198 {lin_hs} added WT PASS FPs on B7: {b7_lin_pass - b7_pass_base}")
+
+    # 4. Real `<1%` simplex clinical hotspot monomer indel `Switch 46` `MSI12 -> PASS;HOTSPOT` rescue:
+    #    Extract unmodified real alignments at `chr20:32434500-32434800` (*ASXL1* `c.1934dupG`, `chr20:32434638 A>AG`,
+    #    `MSI=9, MSILEN=1`, `duplex_cnt == 0`) from `SampleA_QGN1.umi.bam` (keeping 1 fwd + 1 rev real `1I` molecule)
+    #    pooled with unmodified real pure-`M` WT alignments from `SampleA/B_QGN1`, `HCC1395BL.bam`, and `HCC1395.bam`
+    #    (`VD=2 / DP=217 = 0.0092 < 1%` VAF, 0 synthetic reads), plus real `GIAB HG008-T|N` non-hotspot `<1%` `MSI=10` stutter retention:
+    asxl1_titration_sam = os.path.join(p.work_tmp, "i198_asxl1_sub1pct.sam")
+    asxl1_titration_bam = os.path.join(p.work_tmp, "i198_asxl1_sub1pct.bam")
+    sam_hdr = subprocess.check_output(
+        ["samtools", "view", "-H", str(umi_dir / "SampleA_QGN1.umi.bam")],
+        text=True,
+    )
+    kept_sam_body: list[str] = []
+    saw_fwd_ins = False
+    saw_rev_ins = False
+    a_lines = subprocess.check_output(
+        ["samtools", "view", str(umi_dir / "SampleA_QGN1.umi.bam"), "chr20:32434500-32434800"],
+        text=True,
+    ).splitlines()
+    for sln in a_lines:
+        if not sln.strip():
+            continue
+        scols = sln.split("\t")
+        if "1I" in scols[5]:
+            is_rev = (int(scols[1]) & 16) != 0
+            if not is_rev and not saw_fwd_ins:
+                saw_fwd_ins = True
+                kept_sam_body.append(sln)
+            elif is_rev and not saw_rev_ins:
+                saw_rev_ins = True
+                kept_sam_body.append(sln)
+    for bg_tag, bg_bam in (
+        ("sau", str(umi_dir / "SampleA_QGN1.umi.bam")),
+        ("saw", str(p.wave4_dir / "bam" / "SampleA_QGN1.bam")),
+        ("sbu", str(umi_dir / "SampleB_QGN1.umi.bam")),
+        ("sbr", str(umi_dir / "SampleB_QGN1.raw.bam")),
+        ("sbw", str(p.wave4_dir / "bam" / "SampleB_QGN1.bam")),
+        ("bl", str(p.g4_dir / "seqc2" / "HCC1395BL.bam")),
+        ("hc", str(p.g4_dir / "seqc2" / "HCC1395.bam")),
+    ):
+        bg_lines = subprocess.check_output(
+            ["samtools", "view", bg_bam, "chr20:32434500-32434800"],
+            text=True,
+        ).splitlines()
+        for sln in bg_lines:
+            if not sln.strip():
+                continue
+            scols = sln.split("\t")
+            if not re.fullmatch(r"\d+M", scols[5]):
+                continue
+            scols[0] = f"{bg_tag}_{scols[0]}"
+            kept_sam_body.append("\t".join(scols))
+    if not (saw_fwd_ins and saw_rev_ins):
+        raise AssertionError("Issue #198 expected >= 1 fwd and >= 1 rev real ASXL1 c.1934dupG read in SampleA_QGN1.umi.bam")
+    with open(asxl1_titration_sam, "w", encoding="utf-8") as fh:
+        for hln in sam_hdr.splitlines():
+            if not hln.startswith("@RG\t"):
+                fh.write(hln + "\n")
+        for bln in kept_sam_body:
+            sc = bln.split("\t")
+            sc = sc[:11] + [t for t in sc[11:] if not t.startswith(("RG:Z:", "MI:Z:"))]
+            fh.write("\t".join(sc) + "\n")
+    subprocess.run(["samtools", "sort", "-o", asxl1_titration_bam, asxl1_titration_sam], check=True)
+    subprocess.run(["samtools", "index", asxl1_titration_bam], check=True)
+
+    asxl1_key = ("chr20", 32434638, "A", "AG")
+    for hs_spec, exp_flt, exp_hs in (
+        ("off", "MSI12", False),
+        ("builtin-solid", "MSI12", False),
+        ("builtin-heme", "PASS", True),
+    ):
+        asxl1_m = _index_vcf_by_key(
+            cache.run_text(
+                f"i198_asxl1_sub1pct_{hs_spec}",
+                p.grch38_ref,
+                asxl1_titration_bam,
+                [
+                    "-N", "ASXL1_SUB1", "--compat=v1.3", "--no-pstd-filter", "-f", "0.005", "-r", "2",
+                    "--vcf-af", "0.005", "--vcf-min-vd", "2", "--vcf-min-depth", "10",
+                    f"--hotspot={hs_spec}", "-R", "chr20:32434540-32434740",
+                ],
+            )
+        )
+        if asxl1_key not in asxl1_m:
+            raise AssertionError(f"Issue #198 missing <1% real ASXL1 c.1934dupG under --hotspot={hs_spec}")
+        ax_c = asxl1_m[asxl1_key]
+        ax_kv = dict(x.split("=", 1) for x in ax_c[7].split(";") if "=" in x)
+        if (
+            float(ax_kv["AF"]) >= 0.01
+            or ax_c[6] != exp_flt
+            or _has_hs_flag(ax_c[7]) != exp_hs
+        ):
+            raise AssertionError(
+                f"Issue #198 <1% real ASXL1 c.1934dupG --hotspot={hs_spec} expected FILTER={exp_flt}, HOTSPOT={exp_hs}, AF<0.01; got {ax_c}"
+            )
+    hg008_pair = f"{p.g4_dir / 'hg008' / 'HG008-T.slice.bam'}|{p.g4_dir / 'hg008' / 'HG008-N.slice.bam'}"
+    hg008_stut_m = _index_vcf_by_key(
+        cache.run_text(
+            "i198_hg008_nonhotspot_msi12_heme",
+            p.giab_ref,
+            hg008_pair,
+            [
+                "-N", "T|N", "--preset", "ctdna", "-f", "0.005", "-r", "2",
+                "--vcf-af", "0.005", "--vcf-min-vd", "2", "--vcf-min-depth", "10",
+                "--hotspot=builtin-heme", "--fisher", "--vcf-all-alleles", "-R", "chr2:81146200-81146320",
+            ],
+            kind="somatic",
+        )
+    )
+    stut_key = ("chr2", 81146251, "GT", "G")
+    if stut_key not in hg008_stut_m or "MSI12" not in hg008_stut_m[stut_key][6].split(";") or _has_hs_flag(hg008_stut_m[stut_key][7]):
+        raise AssertionError(f"Issue #198 real non-hotspot <1% monomer stutter must stay MSI12-filtered under --hotspot=builtin-heme: {hg008_stut_m.get(stut_key)}")
+
+    # -------------------------------------------------------------------------
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` / `--compat=off` `1..=56`
+    # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
+    # -------------------------------------------------------------------------
+    # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
+    # 1) Real SEQC2 HCC1395|HCC1395BL (`seqc2/slices.bed`) rescues anchored bilateral soft-clipped
+    #    PASS StrongSomatic calls (`chr12:6969576` 572-bp Deletion & `chr17:82051625 A>G`) with Tiled == Untiled,
+    #    plus rescued short-fragment 24h FFPE bilateral soft-clip support (`chr12:6943923 A>T`, `chr12:7083429 ATGG>A`),
+    #    and 0 added PASS FPs across all 3 real 0% WT blanks (`SampleB_QGN1.umi.bam`, `SampleB_ILM1.bam`, `B7`).
+    seqc2_slices_bed = str(p.g4_dir / "seqc2" / "slices.bed")
+    seqc2_v12_txt = cache.run_text(
+        "i199_sw54_seqc2_v12",
+        p.grch38_ref,
+        hcc_0h_pair,
+        ["-N", "HCC1395|HCC1395BL", "--compat=v1.2", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", seqc2_slices_bed],
+        kind="somatic",
+    )
+    seqc2_v13_tiled_txt = cache.run_text(
+        "i199_sw54_seqc2_v13_tiled",
+        p.grch38_ref,
+        hcc_0h_pair,
+        ["-N", "HCC1395|HCC1395BL", "--compat=v1.3", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", seqc2_slices_bed],
+        kind="somatic",
+    )
+    seqc2_v13_untiled_txt = cache.run_text(
+        "i199_sw54_seqc2_v13_untiled",
+        p.grch38_ref,
+        hcc_0h_pair,
+        ["-N", "HCC1395|HCC1395BL", "--compat=v1.3", "--tile-size", "10000000", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", seqc2_slices_bed],
+        kind="somatic",
+    )
+    seqc2_off_txt = cache.run_text(
+        "i199_sw54_seqc2_off",
+        p.grch38_ref,
+        hcc_0h_pair,
+        ["-N", "HCC1395|HCC1395BL", "--compat=off", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", seqc2_slices_bed],
+        kind="somatic",
+    )
+    seqc2_v12_untiled_txt = cache.run_text(
+        "i199_sw54_seqc2_v12_untiled",
+        p.grch38_ref,
+        hcc_0h_pair,
+        ["-N", "HCC1395|HCC1395BL", "--compat=v1.2", "--tile-size", "10000000", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", seqc2_slices_bed],
+        kind="somatic",
+    )
+    s_v12_m = _index_vcf_by_key(seqc2_v12_txt)
+    s_v13_m = _index_vcf_by_key(seqc2_v13_tiled_txt)
+    v12_tu_diff = {ln for ln in seqc2_v12_txt.splitlines() if not ln.startswith("#")} ^ {
+        ln for ln in seqc2_v12_untiled_txt.splitlines() if not ln.startswith("#")
+    }
+    v13_tu_diff = {ln for ln in seqc2_v13_tiled_txt.splitlines() if not ln.startswith("#")} ^ {
+        ln for ln in seqc2_v13_untiled_txt.splitlines() if not ln.startswith("#")
+    }
+    if (
+        v13_tu_diff != v12_tu_diff
+        or [ln for ln in seqc2_v13_tiled_txt.splitlines() if not ln.startswith("#")]
+        != [ln for ln in seqc2_off_txt.splitlines() if not ln.startswith("#")]
+    ):
+        raise AssertionError(
+            f"Issue #199 Switch 54 SEQC2 Tiled/Untiled invariance or --compat=v1.3 == --compat=off mismatch: diff={v13_tu_diff ^ v12_tu_diff}"
+        )
+    sw54_tile_bed = os.path.join(p.work_tmp, "i199_sw54_tile20k.bed")
+    with open(sw54_tile_bed, "w", encoding="utf-8") as fh:
+        fh.write("chr12\t6940000\t7100000\tsw54_c12\nchr17\t82040000\t82160000\tsw54_c17\n")
+    sw54_20k_txt = cache.run_text(
+        "i199_sw54_seqc2_20k_tiled",
+        p.grch38_ref,
+        hcc_0h_pair,
+        ["-N", "HCC1395|HCC1395BL", "--compat=v1.3", "--tile-size", "20000", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", sw54_tile_bed],
+        kind="somatic",
+    )
+    sw54_10m_txt = cache.run_text(
+        "i199_sw54_seqc2_10m_untiled",
+        p.grch38_ref,
+        hcc_0h_pair,
+        ["-N", "HCC1395|HCC1395BL", "--compat=v1.3", "--tile-size", "10000000", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", sw54_tile_bed],
+        kind="somatic",
+    )
+    if [ln for ln in sw54_20k_txt.splitlines() if not ln.startswith("#")] != [
+        ln for ln in sw54_10m_txt.splitlines() if not ln.startswith("#")
+    ]:
+        raise AssertionError("Issue #199 Switch 54 SEQC2 20 kbp multi-tile != 10 Mbp untiled across rescued windows")
+    sw54_del572 = [
+        k for k, c in s_v13_m.items()
+        if k[0] == "chr12" and k[1] == 6969576 and len(k[2]) > 500 and c[6] == "PASS" and "STATUS=StrongSomatic;" in c[7]
+    ]
+    sw54_snv_key = ("chr17", 82051625, "A", "G")
+    if (
+        not sw54_del572
+        or sw54_del572[0] in s_v12_m
+        or sw54_snv_key in s_v12_m
+        or s_v13_m.get(sw54_snv_key, [""] * 8)[6] != "PASS"
+        or "STATUS=StrongSomatic;" not in s_v13_m[sw54_snv_key][7]
+    ):
+        raise AssertionError(
+            f"Issue #199 Switch 54 SEQC2 bilateral soft-clip rescue failed: del572={sw54_del572}, snv_v12={s_v12_m.get(sw54_snv_key)}, snv_v13={s_v13_m.get(sw54_snv_key)}"
+        )
+
+    ffpe_sw54_bed = os.path.join(p.work_tmp, "i199_ffpe_sw54.bed")
+    with open(ffpe_sw54_bed, "w", encoding="utf-8") as fh:
+        fh.write("chr12\t6943850\t6944000\tffpe_s54_1\nchr12\t7083350\t7083500\tffpe_s54_2\n")
+    ffpe_v12_m = _index_vcf_by_key(
+        cache.run_text(
+            "i199_sw54_ffpe_v12",
+            p.grch38_ref,
+            ffpe_pair,
+            ["-N", "FFX_T|FFX_N", "--preset", "wes", "--compat=v1.2", "--fisher", "--vcf-all-alleles", ffpe_sw54_bed],
+            kind="somatic",
+        )
+    )
+    ffpe_v13_m = _index_vcf_by_key(
+        cache.run_text(
+            "i199_sw54_ffpe_v13",
+            p.grch38_ref,
+            ffpe_pair,
+            ["-N", "FFX_T|FFX_N", "--preset", "wes", "--compat=v1.3", "--fisher", "--vcf-all-alleles", ffpe_sw54_bed],
+            kind="somatic",
+        )
+    )
+    for ff_k in (("chr12", 6943923, "A", "T"), ("chr12", 7083429, "ATGG", "A")):
+        f12 = dict(zip(ffpe_v12_m[ff_k][8].split(":"), ffpe_v12_m[ff_k][9].split(":")))
+        f13 = dict(zip(ffpe_v13_m[ff_k][8].split(":"), ffpe_v13_m[ff_k][9].split(":")))
+        if int(f13["VD"]) <= int(f12["VD"]) or int(f13["DP"]) <= int(f12["DP"]):
+            raise AssertionError(f"Issue #199 Switch 54 24h FFPE bilateral soft-clip rescue failed at {ff_k}: v12={f12} vs v13={f13}")
+
+    # Switch 54 0% WT negative-control specificity across SampleB_QGN1.umi.bam, SampleB_ILM1.bam, & SRR6109262 (B7):
+    ilm_b_bam = str(p.wave4_dir / "bam" / "SampleB_ILM1.bam")
+    ilm_amp_bed = str(p.wave4_dir / "beds" / "ilm_twoprimer_grch38.amp8.bed")
+    for wt_lbl, wt_bam, wt_args, wt_kind in (
+        ("SampleB_QGN1", str(umi_dir / "SampleB_QGN1.umi.bam"), ["-N", "SampleB_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", spe_bed], "amplicon"),
+        ("SampleB_ILM1", ilm_b_bam, ["-N", "SampleB_ILM1", "--preset", "amplicon", ilm_amp_bed], "amplicon"),
+        ("SRR6109262_B7", dup_normal, ["-N", "B7", "--preset", "ctdna", dup_bed], "simple"),
+    ):
+        wt_p12 = {
+            k for k, c in _index_vcf_by_key(
+                cache.run_text(f"i199_wt_{wt_lbl}_v12", p.grch38_ref, wt_bam, ["--compat=v1.2", *wt_args], kind=wt_kind)
+            ).items()
+            if c[6] == "PASS"
+        }
+        wt_p13 = {
+            k for k, c in _index_vcf_by_key(
+                cache.run_text(f"i199_wt_{wt_lbl}_v13", p.grch38_ref, wt_bam, ["--compat=v1.3", *wt_args], kind=wt_kind)
+            ).items()
+            if c[6] == "PASS"
+        }
+        if wt_p13 - wt_p12:
+            raise AssertionError(f"Issue #199 Switch 54 added PASS FPs on 0% WT blank {wt_lbl}: {wt_p13 - wt_p12}")
+
+    # Switch 55 (`cigar_mnv_no_plus5_qcliff`):
+    # 1) Real GIAB HG008 NovaSeq 4-bin Q23 cis-MNVs (`chr1:235466162 CC>TA`, `chr10:43546587 AA>CC`)
+    #    phased as PASS Complex MNVs in `--compat=v1.3` vs split into single SNVs in frozen `--compat=v1.2`;
+    # 2) Real COLO829 cis-MNV (`1:10024877 ACA>GCG` in NMNAT1 locus & `3:10043597 TGCA>GGCG`) phased in
+    #    `--compat=v1.3` vs split in `--compat=v1.2`, rescuing `bcftools csq` missense `3T>3A` vs false `synonymous`!
+    hg008_sw55_bed = os.path.join(p.work_tmp, "i199_hg008_sw55.bed")
+    with open(hg008_sw55_bed, "w", encoding="utf-8") as fh:
+        fh.write(
+            "chr1\t235466100\t235466220\tsw55_q23_1\n"
+            "chr10\t43546530\t43546640\tsw55_q23_2\n"
+            "chr10\t90209350\t90209450\tsw56_noise_del\n"
+        )
+    h8_v12_m = _index_vcf_by_key(
+        cache.run_text(
+            "i199_hg008_v12_sw55_56",
+            p.giab_ref,
+            hg008_pair,
+            ["-N", "HG008_T|HG008_N", "--compat=v1.2", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", hg008_sw55_bed],
+            kind="somatic",
+        )
+    )
+    h8_v13_m = _index_vcf_by_key(
+        cache.run_text(
+            "i199_hg008_v13_sw55_56",
+            p.giab_ref,
+            hg008_pair,
+            ["-N", "HG008_T|HG008_N", "--compat=v1.3", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", hg008_sw55_bed],
+            kind="somatic",
+        )
+    )
+    for mnv_k, split_k in (
+        (("chr1", 235466162, "CC", "TA"), ("chr1", 235466162, "C", "T")),
+        (("chr10", 43546587, "AA", "CC"), ("chr10", 43546587, "A", "C")),
+    ):
+        if (
+            mnv_k in h8_v12_m
+            or split_k not in h8_v12_m
+            or mnv_k not in h8_v13_m
+            or h8_v13_m[mnv_k][6] != "PASS"
+            or ";TYPE=Complex;" not in h8_v13_m[mnv_k][7]
+        ):
+            raise AssertionError(
+                f"Issue #199 Switch 55 GIAB HG008 NovaSeq Q23 cis-MNV check failed for {mnv_k}: v12_split={h8_v12_m.get(split_k)}, v13_mnv={h8_v13_m.get(mnv_k)}"
+            )
+
+    colo_s1a_pair = f"{mm_colo_dir / 'colo829_s1a_tumor.bam'}|{mm_colo_dir / 'colo829_s1a_normal.bam'}"
+    colo_sw55_bed = os.path.join(p.work_tmp, "i199_colo_sw55_56.bed")
+    with open(colo_sw55_bed, "w", encoding="utf-8") as fh:
+        fh.write("1\t10024850\t10024910\tsw55_mnv\n1\t10026000\t10026100\tsw56_ins\n")
+    colo_v12_txt = cache.run_text(
+        "i199_colo_s1a_v12",
+        grch37_full_fa,
+        colo_s1a_pair,
+        ["-N", "COLO829|COLO829BL", "--compat=v1.2", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", colo_sw55_bed],
+        kind="somatic",
+    )
+    colo_v13_txt = cache.run_text(
+        "i199_colo_s1a_v13",
+        grch37_full_fa,
+        colo_s1a_pair,
+        ["-N", "COLO829|COLO829BL", "--compat=v1.3", "-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z", "-f", "0.01", "--fisher", "--vcf-all-alleles", colo_sw55_bed],
+        kind="somatic",
+    )
+    colo_v12_m = _index_vcf_by_key(colo_v12_txt)
+    colo_v13_m = _index_vcf_by_key(colo_v13_txt)
+    colo_mnv_k = ("1", 10024877, "ACA", "GCG")
+    if colo_mnv_k in colo_v12_m or ("1", 10024879, "A", "G") not in colo_v12_m or colo_mnv_k not in colo_v13_m:
+        raise AssertionError(f"Issue #199 Switch 55 COLO829 cis-MNV check failed: v12={list(colo_v12_m)}, v13={list(colo_v13_m)}")
+    csq_gff = os.path.join(p.work_tmp, "i199_colo_nmnat1_cds.gff3")
+    with open(csq_gff, "w", encoding="utf-8") as fh:
+        fh.write(
+            "##gff-version 3\n"
+            "1\tensembl\tgene\t10024871\t10024900\t.\t+\t.\tID=gene:ENSG00000173614;Name=NMNAT1;biotype=protein_coding\n"
+            "1\tensembl\tmRNA\t10024871\t10024900\t.\t+\t.\tID=transcript:ENST00000377205;Parent=gene:ENSG00000173614;biotype=protein_coding\n"
+            "1\tensembl\tCDS\t10024871\t10024900\t.\t+\t0\tID=CDS:ENSP00000366412;Parent=transcript:ENST00000377205\n"
+        )
+    csq_v12_out = subprocess.check_output(
+        ["bcftools", "csq", "-l", "-p", "a", "--force", "-f", grch37_full_fa, "-g", csq_gff, "-"],
+        input=colo_v12_txt,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    csq_v13_out = subprocess.check_output(
+        ["bcftools", "csq", "-l", "-p", "a", "--force", "-f", grch37_full_fa, "-g", csq_gff, "-"],
+        input=colo_v13_txt,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if "BCSQ=missense|NMNAT1|" in csq_v12_out or "BCSQ=missense|NMNAT1|ENST00000377205|protein_coding|+|3T>3A|10024877ACA>GCG" not in csq_v13_out:
+        raise AssertionError(f"Issue #199 Switch 55 bcftools csq missense rescue check failed:\nv12={csq_v12_out}\nv13={csq_v13_out}")
+
+    # Switch 56 (`somatic_is_noise_indel_strong`):
+    # Concrete non-symbolic somatic indels with `is_noise`-zeroed normal (`VD_N == 0`) promote from
+    # `STATUS=LikelySomatic` (`--compat=v1.2`) to `STATUS=StrongSomatic` (`--compat=v1.3`), while symbolic SVs stay untouched:
+    h8_sw56_k = ("chr10", 90209410, "TC", "T")
+    colo_sw56_k = ("1", 10026045, "C", "CA")
+    if (
+        "STATUS=LikelySomatic;" not in h8_v12_m.get(h8_sw56_k, [""] * 8)[7]
+        or "STATUS=StrongSomatic;" not in h8_v13_m.get(h8_sw56_k, [""] * 8)[7]
+        or "STATUS=LikelySomatic;" not in colo_v12_m.get(colo_sw56_k, [""] * 8)[7]
+        or "STATUS=StrongSomatic;" not in colo_v13_m.get(colo_sw56_k, [""] * 8)[7]
+    ):
+        raise AssertionError(
+            f"Issue #199 Switch 56 zeroed-normal indel StrongSomatic promotion failed: "
+            f"hg008=({h8_v12_m.get(h8_sw56_k)}, {h8_v13_m.get(h8_sw56_k)}), colo=({colo_v12_m.get(colo_sw56_k)}, {colo_v13_m.get(colo_sw56_k)})"
+        )
+    for sv_k, sv_c13 in s_v13_m.items():
+        if sv_k[3].startswith("<") and sv_k in s_v12_m:
+            st12 = dict(x.split("=", 1) for x in s_v12_m[sv_k][7].split(";") if "=" in x).get("STATUS")
+            st13 = dict(x.split("=", 1) for x in sv_c13[7].split(";") if "=" in x).get("STATUS")
+            if st12 != st13:
+                raise AssertionError(f"Issue #199 Switch 56 unexpectedly altered symbolic SV STATUS at {sv_k}: {st12} -> {st13}")
 
     with metrics_lock:
         metrics["v120"] = {
@@ -5078,16 +5765,18 @@ def run_suite_v120(
             "mod14_ffpe_rtg_ann": ffpe_rtg_ann,
             "mod14_seqc2_0h_tp_preserved": tp_0h,
             "mod14_colo829_somatic_pass": colo_som_preserved,
+            "i198_hotspot_lineage_and_asxl1_msi12_verified": True,
+            "i199_switches_54_56_rwd_verified": True,
             **hifi_metrics,
             **ont_metrics,
             **rna_metrics,
         }
     print(
-        f"  [PASS v1.2.0 Modalities 12-17 + 6 Falsification Gates] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, R175H VD=1 HOTSPOT PASS, B7/SampleB 0 WT FP) | "
+        f"  [PASS v1.2.x/v1.3.x Modalities 12-17 + Falsification & #197/#198/#199 RWD Gates] UMI(R248Q VD {vd_r248q_vj}->{vd_r248q_s42}, R175H VD=1 HOTSPOT PASS, DNMT3A/PIK3CA/CARD11/ASXL1 lineage & MSI12 rescue, B7/SampleB 0 WT FP) | "
         f"FFPE(FFX 24h FP {ffpe_rtg_ann[1]}->{ffpe_rtg_ob[1]}->{ffpe_rtg_lrn[1]} @ {ffpe_rtg_lrn[0]} TP, 0h/2h/6h/24h & COLO829 0 TP lost) | "
-        f"compat(v1.1={vd_v11} vs v1.2={vd_v12}) | "
-        f"HiFi(HG002 {hifi_metrics['mod15_hifi_gt_tp']} TP, FP {hifi_metrics['mod15_hifi_nmoff_fp']}->{hifi_metrics['mod15_hifi_gt_fp']}) | "
-        f"ONT/ONT-UL(HG008 {ont_metrics['mod16_ont_som_rtg_tp']} TP, FP {ont_metrics['mod16_ont_som_nmoff_fp']}->{ont_metrics['mod16_ont_som_rtg_fp']}, ONT-UL {ont_metrics['mod16_ont_ul_gt_tp']} TP) | "
+        f"compat(v1.1={vd_v11}, v1.2=1..53 vs v1.3=1..56 Sw54-56 verified) | "
+        f"HiFi(HG002 {hifi_metrics['mod15_hifi_gt_tp']} TP, {hifi_metrics['mod15_hifi_phased_variants']} phased GT/PS, paired HapBias, FP {hifi_metrics['mod15_hifi_nmoff_fp']}->{hifi_metrics['mod15_hifi_gt_fp']}) | "
+        f"ONT/ONT-UL(HG008 {ont_metrics['mod16_ont_som_rtg_tp']} TP + clonal escape, FP {ont_metrics['mod16_ont_som_nmoff_fp']}->{ont_metrics['mod16_ont_som_rtg_fp']}, ONT-UL {ont_metrics['mod16_ont_ul_gt_tp']} TP & {ont_metrics['mod16_ont_ul_phased_variants']} phased GT/PS + paired HapBias) | "
         f"RNA-Seq(GM24385 {rna_metrics['mod17_gm24385_tp']} TP & GM26105 {rna_metrics['mod17_gm26105_tp']} TP)"
     )
 
@@ -5098,7 +5787,7 @@ def run_suite_ablation(
     metrics: dict[str, object],
     metrics_lock: threading.Lock,
 ) -> None:
-    print("[Ablation] Compiling & running 53-switch real-data (only_1..53, loo_1..53) ablation driver across 15 cases...")
+    print("[Ablation] Compiling & running 56-switch real-data (only_1..56, loo_1..56) ablation driver across 16 cases...")
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
     core_path = (p.root_dir / "crates" / "vardictrust-core").as_posix()
@@ -5142,8 +5831,10 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
     // + 12. Zero_in_DUPSV paired somatic SV slice (Switch 49 sv_downstream_vcf_interop)
     // + 13. SEQC2 HCC1395|BL >100 kbp SegDup slice (Switch 50 tile_span_100k)
     // + 14. SRR6109255 fgumi TP53 duplex -K slice (Switch 51 consensus_n_exempt_with_include_n)
-    // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13)
-    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 15] = [
+    // + 15. N13532 -p 500bp-tiled pileup slice (Switch 53 pileup_left_align_sort_and_seam; Switch 52 exercised across Cases 2/10/13; Switches 54–55 across Cases 1/2/10/13)
+    // + 16. COLO829 s1a paired somatic indel slice (Switch 56 somatic_is_noise_indel_strong)
+    let grch37_full = format!("{g4}/ref/grch37/human_g1k_v37.fasta");
+    let cases: [(&str, String, Option<&str>, Option<String>, bool, bool, Vec<String>); 16] = [
         (
             grch38,
             format!("{g4}/seqc2/HCC1395.bam|{g4}/seqc2/HCC1395BL.bam"),
@@ -5282,6 +5973,15 @@ fn run_mask(prof: CompatProfile, g4: &str, w4: &str, grch38: &str, giab: &str, h
             false,
             vec!["__SW53_PILEUP_TILED__".to_string()],
         ),
+        (
+            grch37_full.as_str(),
+            format!("{g4}/multimodal/colo829_s1a_tumor.bam|{g4}/multimodal/colo829_s1a_normal.bam"),
+            Some("1:10026000-10026100"),
+            None,
+            false,
+            false,
+            Vec::new(),
+        ),
     ];
 
     for (rfa, bam, reg, bed, u_mode, is_amp, adapt) in &cases {
@@ -5401,7 +6101,7 @@ fn main() {
         if sw_num == 37 {
             loo37 = (l_rows, l_hash);
         }
-        if (39..=50).contains(&sw_num) || sw_num == 52 {
+        if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=56).contains(&sw_num) {
             assert!(
                 o_hash != vj_hash && l_hash != off_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
@@ -5490,8 +6190,8 @@ fn main() {
         ).strip()
     shutil.rmtree(tgt_dir, ignore_errors=True)
     ab_data = json.loads(out_json.splitlines()[-1])
-    if ab_data["switches"] != 53 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 30:
-        raise AssertionError(f"53-switch real-data ablation check failed: {ab_data}")
+    if ab_data["switches"] != 56 or ab_data["off_rows"] < 60 or ab_data["active_deltas"] < 30:
+        raise AssertionError(f"56-switch real-data ablation check failed: {ab_data}")
 
     # Suite 6 Case 13 live RSS & wall-time speedup probe (`Switch 50` `100 kbp` auto-tiling vs `10 Mbp` untiled)
     seqc2_bed = os.path.join(str(p.g4_dir), "seqc2", "slices.bed")
@@ -5566,7 +6266,7 @@ fn main() {
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] 53/53 only_1..53 & loo_1..53 masks green across 15 cases "
+        f"  [PASS Ablation] 56/56 only_1..56 & loo_1..56 masks green across 16 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
         f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "

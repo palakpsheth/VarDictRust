@@ -30,7 +30,7 @@ use crate::cigar::parse::{
     count_aligned_query_ns, get_aligned_length_md_eqx, get_match_insertion_length_compat,
     get_reference_length, get_soft_clipped_length_compat, is_paired_and_same_chromosome,
     parse_amp_param, parse_cigar_with_amp_case_ext, reverse_complement_seed17,
-    strip_outer_positive_hard_clips_and_pads,
+    should_drop_bilateral_soft_clip, strip_outer_positive_hard_clips_and_pads,
 };
 use crate::config::Config;
 use crate::javamap::JavaHashMap;
@@ -1686,15 +1686,8 @@ fn gate_and_realign_record(
         }
     }
 
-    if !config.is_long_read_preset() && scratch.cigar_elements.len() >= 2 {
-        if let (Some(&(len_first, CigarKind::SoftClip)), Some(&(len_last, CigarKind::SoftClip))) = (
-            scratch.cigar_elements.first(),
-            scratch.cigar_elements.last(),
-        ) {
-            if (10..=99).contains(&len_first) && len_last >= 10 {
-                return Ok(None);
-            }
-        }
+    if should_drop_bilateral_soft_clip(config, &scratch.cigar_elements) {
+        return Ok(None);
     }
 
     let include_eqx = config.compat.eqx_cigar_read_length;

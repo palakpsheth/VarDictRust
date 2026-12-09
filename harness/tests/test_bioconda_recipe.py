@@ -701,23 +701,35 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn("  license: MIT\n", txt_def)
             default_ver_tuple = tuple(int(x) for x in default_ver.split("."))
             expected_def_switches = (
-                "53 switches"
-                if default_ver_tuple >= (1, 2, 1)
-                else ("50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches")
+                "56 switches"
+                if default_ver_tuple >= (1, 3, 0)
+                else (
+                    "53 switches"
+                    if default_ver_tuple >= (1, 2, 1)
+                    else ("50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches")
+                )
+            )
+            expected_def_compat = (
+                "--compat=v1.1|v1.2|v1.3|off"
+                if default_ver_tuple >= (1, 3, 0)
+                else "--compat=v1.1|v1.2|off"
             )
             self.assertIn(expected_def_switches, txt_def)
-            self.assertIn("--compat=v1.1|v1.2|off", txt_def)
+            self.assertIn(expected_def_compat, txt_def)
             self.assertIn("fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop", txt_def)
             self.assertIn("--preset wgs|wes|amplicon|ctdna|hifi|ont", txt_def)
             self.assertIn("--hotspot", txt_def)
             self.assertIn("--orientation-bias", txt_def)
             self.assertIn("--noise-model", txt_def)
             self.assertIn("--methylation", txt_def)
-            self.assertIn("bump-vardictrust", r_def.stdout)
+            self.assertIn("BiocondaBot autobump-first", r_def.stdout)
+            self.assertIn("bump/vardictrust", r_def.stdout)
+            self.assertIn("@BiocondaBot please add label", r_def.stdout)
+            self.assertIn("--approve", r_def.stdout)
             self.assertIn(f"Update vardictrust to {default_ver}", r_def.stdout)
             self.assertNotIn("add-vardictrust", r_def.stdout)
 
-            # 1c) Explicit 1.2.0 emits 50 switches while >= 1.2.1 emits 53 switches
+            # 1c) Explicit 1.2.0 emits 50 switches, 1.2.1 emits 53 switches, and >= 1.3.0 emits 56 switches + --compat=v1.1|v1.2|v1.3|off
             r120 = subprocess.run(
                 [
                     "bash",
@@ -762,8 +774,33 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertEqual(r121.returncode, 0, f"prepare_bioconda_pr.sh 1.2.1 failed:\n{r121.stderr}")
             txt121 = tmp_meta.read_text(encoding="utf-8")
             self.assertIn("53 switches", txt121)
+            self.assertIn("--compat=v1.1|v1.2|off", txt121)
             self.assertNotIn("50 switches", txt121)
             self.assertNotIn("42 switches", txt121)
+
+            r130 = subprocess.run(
+                [
+                    "bash",
+                    str(prep_script),
+                    "1.3.0",
+                    "--offline-sha256",
+                    "c7" * 32,
+                    "--meta-yaml",
+                    str(tmp_meta),
+                ],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r130.returncode, 0, f"prepare_bioconda_pr.sh 1.3.0 failed:\n{r130.stderr}")
+            txt130 = tmp_meta.read_text(encoding="utf-8")
+            self.assertIn('{% set version = "1.3.0" %}', txt130)
+            self.assertIn("56 switches", txt130)
+            self.assertIn("--compat=v1.1|v1.2|v1.3|off", txt130)
+            self.assertNotIn("53 switches", txt130)
+            self.assertNotIn("50 switches", txt130)
+            self.assertIn("Update vardictrust to 1.3.0", r130.stdout)
 
             # 2) 1.1.0 transitions cleanly to pure MIT + 32 switches + presets + -sp
             r11 = subprocess.run(
@@ -1390,6 +1427,21 @@ class TestRepoAgentSkills(unittest.TestCase):
                     self.fail(
                         f"{rel_path}: unescaped angle bracket token '<{match.group(1)}>' must be backtick-escaped"
                     )
+
+    def test_release_skill_biocondabot_autobump_first_policy(self):
+        release_skill = (SKILLS_DIR / "vardictrust-release" / "SKILL.md").read_text(encoding="utf-8")
+        for required_tok in (
+            "Autobump-First",
+            "bump/vardictrust",
+            "chore/bioconda-vX.Y.Z",
+            "@BiocondaBot please add label",
+            "gh pr review <bioconda-pr> --repo bioconda/bioconda-recipes --approve",
+        ):
+            self.assertIn(
+                required_tok,
+                release_skill,
+                f"vardictrust-release/SKILL.md missing permanent BiocondaBot autobump-first token {required_tok!r}",
+            )
 
     def test_pr_review_governance_contract(self):
         surfaces = (
