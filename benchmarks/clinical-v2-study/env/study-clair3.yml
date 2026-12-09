@@ -1,4 +1,4 @@
-# Conflict-isolated Python 3.10 environment for Clair3 and CRISPResso2 (Arm SoC comparators).
+# Conflict-isolated Python 3.10 environment for CRISPResso2 (targeted primary/WT CRISPR comparator where no published allele table exists).
 # Target prefix: $STUDY_CACHE_DIR/conda-clair3
 # Bootstrap example (zero writes outside /mnt/media_backups):
 #   CONDA_PKGS_DIRS="$STUDY_CACHE_DIR/conda-pkgs" TMPDIR="$STUDY_CACHE_DIR/tmp" \
@@ -12,5 +12,4 @@ channels:
   - nodefaults
 dependencies:
   - python=3.10
-  - clair3
   - crispresso2

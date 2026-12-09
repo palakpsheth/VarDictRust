@@ -590,102 +590,109 @@
       "source_path": "/mnt/media_backups/VarDictRust/scratch/g4/ref/giabv3/GRCh38_GIABv3.fasta.fai"
     },
     {
-      "id": "P0_GA4GH_MHC",
+      "id": "P0_GA4GH_v36_MHC",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_MHC.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_MHC.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/OtherDifficult/GRCh38_MHC.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/OtherDifficult/GRCh38_MHC.bed.gz"
       ],
       "est_dest_bytes": 82,
       "est_tmp_bytes": 82,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "47675293278e690d7ffce11fd6dafc2d"
     },
     {
-      "id": "P0_GA4GH_chrX_XTR",
+      "id": "P0_GA4GH_v36_chrX_XTR",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_chrX_XTR.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_chrX_XTR.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/XY/GRCh38_chrX_XTR.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/XY/GRCh38_chrX_XTR.bed.gz"
       ],
       "est_dest_bytes": 82,
       "est_tmp_bytes": 82,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "a470b4cc45e8436e7ac14ec7a2ae0904"
     },
     {
-      "id": "P0_GA4GH_chrY_XTR",
+      "id": "P0_GA4GH_v36_chrY_XTR",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_chrY_XTR.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_chrY_XTR.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/XY/GRCh38_chrY_XTR.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/XY/GRCh38_chrY_XTR.bed.gz"
       ],
       "est_dest_bytes": 96,
       "est_tmp_bytes": 96,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "d5cea682cffb54aa9035b2cd20844f58"
     },
     {
-      "id": "P0_GA4GH_chrX_PAR",
+      "id": "P0_GA4GH_v36_chrX_PAR",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_chrX_PAR.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_chrX_PAR.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/XY/GRCh38_chrX_PAR.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/XY/GRCh38_chrX_PAR.bed.gz"
       ],
       "est_dest_bytes": 138,
       "est_tmp_bytes": 138,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "aad483415e3e545eaee56f966ea02fbb"
     },
     {
-      "id": "P0_GA4GH_chrY_PAR",
+      "id": "P0_GA4GH_v36_chrY_PAR",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_chrY_PAR.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_chrY_PAR.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/XY/GRCh38_chrY_PAR.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/XY/GRCh38_chrY_PAR.bed.gz"
       ],
       "est_dest_bytes": 138,
       "est_tmp_bytes": 138,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "4af9c2db3f32fd22f183f00414a77d60"
     },
     {
-      "id": "P0_GA4GH_chrX_nonPAR",
+      "id": "P0_GA4GH_v36_chrX_nonPAR",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_chrX_nonPAR.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_chrX_nonPAR.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/XY/GRCh38_chrX_nonPAR.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/XY/GRCh38_chrX_nonPAR.bed.gz"
       ],
       "est_dest_bytes": 185,
       "est_tmp_bytes": 185,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "4c88f79351e6bc0563f73436d72b3d4e"
     },
     {
-      "id": "P0_GA4GH_chrY_nonPAR",
+      "id": "P0_GA4GH_v36_chrY_nonPAR",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_chrY_nonPAR.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_chrY_nonPAR.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/XY/GRCh38_chrY_nonPAR.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/XY/GRCh38_chrY_nonPAR.bed.gz"
       ],
       "est_dest_bytes": 473,
       "est_tmp_bytes": 473,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "8e5cf7e32338b4524fe61829bdd0929c"
     },
     {
       "id": "P0_FiLT3r_flt3_exon14_15_fa",
@@ -953,18 +960,19 @@
       "est_duration_sec": 5
     },
     {
-      "id": "P0_GA4GH_segdups",
+      "id": "P0_GA4GH_v36_segdups",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_segdups.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_segdups.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/SegmentalDuplications/GRCh38_segdups.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/SegmentalDuplications/GRCh38_segdups.bed.gz"
       ],
       "est_dest_bytes": 65098,
       "est_tmp_bytes": 65098,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "72ec3f7db18ef9318c64b1df271703fe"
     },
     {
       "id": "P0_SOC_GIAB_HG008_Hartwig_Oncoanalyzer_BCM_ILMN_20260204_esvee_HG008_T_esvee_somatic_vcf_gz",
@@ -1819,18 +1827,19 @@
       "est_duration_sec": 5
     },
     {
-      "id": "P0_GA4GH_homopol_ge21",
+      "id": "P0_GA4GH_v36_homopol_ge21",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_SimpleRepeat_homopolymer_ge21_slop5.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_SimpleRepeat_homopolymer_ge21_slop5.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/LowComplexity/GRCh38_SimpleRepeat_homopolymer_ge21_slop5.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/LowComplexity/GRCh38_SimpleRepeat_homopolymer_ge21_slop5.bed.gz"
       ],
       "est_dest_bytes": 945444,
       "est_tmp_bytes": 945444,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "7ccbf017afdb352141ae89331f0dd8e9"
     },
     {
       "id": "P0_SOC_GIAB_HG008_Hartwig_Oncoanalyzer_BCM_ILMN_20260204_sage_somatic_HG008_T_sage_somatic_vcf_gz_tbi",
@@ -1937,18 +1946,19 @@
       "est_duration_sec": 5
     },
     {
-      "id": "P0_GA4GH_refseq_cds",
+      "id": "P0_GA4GH_v36_refseq_cds",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_refseq_cds.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/Functional/GRCh38_refseq_cds.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/Functional/GRCh38_refseq_cds.bed.gz"
       ],
       "est_dest_bytes": 1386924,
       "est_tmp_bytes": 1386924,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "c27674ff0559893df02833e4e7b0e7ca"
     },
     {
       "id": "P0_SOC_SEQC2_SPP_SPP_GT_1_19_100X_bwa_somaticSniper_vcf_gz",
@@ -2811,32 +2821,34 @@
       "md5": "6bfed3b31ef76117441692bfc92a40a9"
     },
     {
-      "id": "P0_GA4GH_homopol_ge12",
+      "id": "P0_GA4GH_v36_homopol_ge12",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_SimpleRepeat_homopolymer_ge12_slop5.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_SimpleRepeat_homopolymer_ge12_slop5.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/LowComplexity/GRCh38_SimpleRepeat_homopolymer_ge12_slop5.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/LowComplexity/GRCh38_SimpleRepeat_homopolymer_ge12_slop5.bed.gz"
       ],
       "est_dest_bytes": 4392276,
       "est_tmp_bytes": 4392276,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "d087f499058acbc8a724f849ff112e0b"
     },
     {
-      "id": "P0_GA4GH_lowmap",
+      "id": "P0_GA4GH_v36_lowmap",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_lowmappabilityall.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_lowmappabilityall.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/Mappability/GRCh38_lowmappabilityall.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/Mappability/GRCh38_lowmappabilityall.bed.gz"
       ],
-      "est_dest_bytes": 4466466,
-      "est_tmp_bytes": 4466466,
-      "est_duration_sec": 5
+      "est_dest_bytes": 4466885,
+      "est_tmp_bytes": 4466885,
+      "est_duration_sec": 5,
+      "md5": "8a78766bb99abf1d25a5b307d49a0324"
     },
     {
       "id": "P0_SOC_SEQC2_WES_WES_IL_1_bwa_strelka_vcf_gz",
@@ -3341,18 +3353,19 @@
       "est_duration_sec": 7
     },
     {
-      "id": "P0_GA4GH_homopol_7to11",
+      "id": "P0_GA4GH_v36_homopol_7to11",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_SimpleRepeat_homopolymer_7to11_slop5.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_SimpleRepeat_homopolymer_7to11_slop5.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/LowComplexity/GRCh38_SimpleRepeat_homopolymer_7to11_slop5.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/LowComplexity/GRCh38_SimpleRepeat_homopolymer_7to11_slop5.bed.gz"
       ],
       "est_dest_bytes": 17430911,
       "est_tmp_bytes": 17430911,
-      "est_duration_sec": 7
+      "est_duration_sec": 7,
+      "md5": "86e2b2eb759b25102a95f780dd36d4c5"
     },
     {
       "id": "P0_SOC_SEQC2_LBP_LBP_LL_100ng_bwa_muTect2_vcf_gz",
@@ -3489,46 +3502,49 @@
       "md5": "c5c10e463191804cf71368f72f0941a2"
     },
     {
-      "id": "P0_GA4GH_allTR_homopol",
+      "id": "P0_GA4GH_v36_allTR_homopol",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_AllTandemRepeatsandHomopolymers_slop5.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_AllTandemRepeatsandHomopolymers_slop5.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/LowComplexity/GRCh38_AllTandemRepeatsandHomopolymers_slop5.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/LowComplexity/GRCh38_AllTandemRepeatsandHomopolymers_slop5.bed.gz"
       ],
       "est_dest_bytes": 30357839,
       "est_tmp_bytes": 30357839,
-      "est_duration_sec": 8
+      "est_duration_sec": 8,
+      "md5": "05a302a437da3f3514106d3eedd62696"
     },
     {
-      "id": "P0_GA4GH_alldifficult",
+      "id": "P0_GA4GH_v36_alldifficult",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_alldifficultregions.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_alldifficultregions.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/Union/GRCh38_alldifficultregions.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/Union/GRCh38_alldifficultregions.bed.gz"
       ],
-      "est_dest_bytes": 31493051,
-      "est_tmp_bytes": 31493051,
-      "est_duration_sec": 8
+      "est_dest_bytes": 31493049,
+      "est_tmp_bytes": 31493049,
+      "est_duration_sec": 8,
+      "md5": "55a6b84934fcea76eebf38fd94503f9b"
     },
     {
-      "id": "P0_GA4GH_notinalldifficult",
+      "id": "P0_GA4GH_v36_notinalldifficult",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_notinalldifficultregions.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_notinalldifficultregions.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/Union/GRCh38_notinalldifficultregions.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/Union/GRCh38_notinalldifficultregions.bed.gz"
       ],
-      "est_dest_bytes": 32740449,
-      "est_tmp_bytes": 32740449,
-      "est_duration_sec": 8
+      "est_dest_bytes": 32740446,
+      "est_tmp_bytes": 32740446,
+      "est_duration_sec": 9,
+      "md5": "562ebfd3b3994ae50c3d162d96c66e94"
     },
     {
       "id": "P0_cBio_msk_met_2021",
@@ -4316,18 +4332,19 @@
       "md5": "a6dd9a83c54872a2ff9f05ed587f3449"
     },
     {
-      "id": "P0_GA4GH_homopol_4to6",
+      "id": "P0_GA4GH_v36_homopol_4to6",
       "pod_id": "P0",
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/strat/GRCh38_SimpleRepeat_homopolymer_4to6_slop5.bed.gz",
+      "dest": "static/strat/v3.6/GRCh38_SimpleRepeat_homopolymer_4to6_slop5.bed.gz",
       "urls": [
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.5/GRCh38@all/LowComplexity/GRCh38_SimpleRepeat_homopolymer_4to6_slop5.bed.gz"
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh38@all/LowComplexity/GRCh38_SimpleRepeat_homopolymer_4to6_slop5.bed.gz"
       ],
       "est_dest_bytes": 257771245,
       "est_tmp_bytes": 257771245,
-      "est_duration_sec": 35
+      "est_duration_sec": 37,
+      "md5": "20f826fbf83ae2aba2cc031e6c603d69"
     },
     {
       "id": "P0_SOC_DeepSomatic_v1100_ffpe_wgs_ffpe_wgs_HCC1395_tumor_ffpe_wgs_deepsomatic_vcf_gz",
@@ -4642,6 +4659,734 @@
       "est_duration_sec": 180,
       "ref_fasta_id": "hs37d5",
       "post_action": "gunzip_faidx"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_MHC",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_MHC.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/OtherDifficult/GRCh37_MHC.bed.gz"
+      ],
+      "est_dest_bytes": 79,
+      "est_tmp_bytes": 79,
+      "est_duration_sec": 5,
+      "md5": "35228f5e5f501eb40be4e5d85f674e6c"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_segdups",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_segdups.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/SegmentalDuplications/GRCh37_segdups.bed.gz"
+      ],
+      "est_dest_bytes": 61318,
+      "est_tmp_bytes": 61318,
+      "est_duration_sec": 5,
+      "md5": "c6ad4453ffa097f08fb89aad0df2451f"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_homopol_ge21",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_SimpleRepeat_homopolymer_ge21_slop5.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/LowComplexity/GRCh37_SimpleRepeat_homopolymer_ge21_slop5.bed.gz"
+      ],
+      "est_dest_bytes": 910852,
+      "est_tmp_bytes": 910852,
+      "est_duration_sec": 5,
+      "md5": "681fabf753a01b9e968f68511631c3c7"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_refseq_cds",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_refseq_cds.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/Functional/GRCh37_refseq_cds.bed.gz"
+      ],
+      "est_dest_bytes": 1354768,
+      "est_tmp_bytes": 1354768,
+      "est_duration_sec": 5,
+      "md5": "d7eeff0cd0c5d78211dd2dfc277e6386"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_homopol_ge12",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_SimpleRepeat_homopolymer_ge12_slop5.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/LowComplexity/GRCh37_SimpleRepeat_homopolymer_ge12_slop5.bed.gz"
+      ],
+      "est_dest_bytes": 4274847,
+      "est_tmp_bytes": 4274847,
+      "est_duration_sec": 5,
+      "md5": "c6d4fd4d9a5087e42080ce41022f4039"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_lowmap",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_lowmappabilityall.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/Mappability/GRCh37_lowmappabilityall.bed.gz"
+      ],
+      "est_dest_bytes": 4261318,
+      "est_tmp_bytes": 4261318,
+      "est_duration_sec": 5,
+      "md5": "3b9cbdeac14bd90aee2241085be89e74"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_homopol_7to11",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_SimpleRepeat_homopolymer_7to11_slop5.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/LowComplexity/GRCh37_SimpleRepeat_homopolymer_7to11_slop5.bed.gz"
+      ],
+      "est_dest_bytes": 17019750,
+      "est_tmp_bytes": 17019750,
+      "est_duration_sec": 7,
+      "md5": "19e653b1c256215b2d3333a0a4c6bc56"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_allTR_homopol",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_AllTandemRepeatsandHomopolymers_slop5.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/LowComplexity/GRCh37_AllTandemRepeatsandHomopolymers_slop5.bed.gz"
+      ],
+      "est_dest_bytes": 30023930,
+      "est_tmp_bytes": 30023930,
+      "est_duration_sec": 8,
+      "md5": "38300c14e9d0f1b98f4172a73d59a2d3"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_alldifficult",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_alldifficultregions.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/Union/GRCh37_alldifficultregions.bed.gz"
+      ],
+      "est_dest_bytes": 30950980,
+      "est_tmp_bytes": 30950980,
+      "est_duration_sec": 8,
+      "md5": "7bf8805c17a1c9a1d64c29a678667580"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_notinalldifficult",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_notinalldifficultregions.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/Union/GRCh37_notinalldifficultregions.bed.gz"
+      ],
+      "est_dest_bytes": 32233020,
+      "est_tmp_bytes": 32233020,
+      "est_duration_sec": 9,
+      "md5": "91b7515b03c55b2bacfdb90660bc9336"
+    },
+    {
+      "id": "P0_GA4GH_v36_GRCh37_homopol_4to6",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/strat/v3.6/GRCh37_SimpleRepeat_homopolymer_4to6_slop5.bed.gz",
+      "urls": [
+        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/genome-stratifications/v3.6/GRCh37@all/LowComplexity/GRCh37_SimpleRepeat_homopolymer_4to6_slop5.bed.gz"
+      ],
+      "est_dest_bytes": 250510788,
+      "est_tmp_bytes": 250510788,
+      "est_duration_sec": 36,
+      "md5": "24d422ecb132a2ec1910157dedcf9621"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v121_smallvar_vcf",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.1.latest-smallvar.vcf.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.1.latest-smallvar.vcf.gz"
+      ],
+      "est_dest_bytes": 37132064,
+      "est_tmp_bytes": 37132064,
+      "est_duration_sec": 9
+    },
+    {
+      "id": "P0_Platinum_NA12878_v121_smallvar_tbi",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.1.latest-smallvar.vcf.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.1.latest-smallvar.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 1479364,
+      "est_tmp_bytes": 1479364,
+      "est_duration_sec": 5,
+      "md5": "642559dd7be298038c55c21709d2cef0"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_smallvar_bed",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.smallvar.bed.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.smallvar.bed.gz"
+      ],
+      "est_dest_bytes": 1548705,
+      "est_tmp_bytes": 1548705,
+      "est_duration_sec": 5,
+      "md5": "4b5b327afd25902f8350891143f4c175"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_smallvar_bed_tbi",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.smallvar.bed.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.smallvar.bed.gz.tbi"
+      ],
+      "est_dest_bytes": 208007,
+      "est_tmp_bytes": 208007,
+      "est_duration_sec": 5,
+      "md5": "eeca4acaa4e545e8daee433f2d2facd5"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_svs_vcf",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.svs.vcf.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.svs.vcf.gz"
+      ],
+      "est_dest_bytes": 6753205,
+      "est_tmp_bytes": 6753205,
+      "est_duration_sec": 5,
+      "md5": "4ea3395f5fa120499ead03a906e727e9"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_svs_tbi",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.svs.vcf.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.svs.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 191530,
+      "est_tmp_bytes": 191530,
+      "est_duration_sec": 5,
+      "md5": "da16a5f0de7592d7356cfac12ad83aff"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_svs_bed",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.svs.bed.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.svs.bed.gz"
+      ],
+      "est_dest_bytes": 35977,
+      "est_tmp_bytes": 35977,
+      "est_duration_sec": 5,
+      "md5": "d8ae51fedfddb074eef5d0da2fa90757"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_svs_bed_tbi",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.svs.bed.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.svs.bed.gz.tbi"
+      ],
+      "est_dest_bytes": 16969,
+      "est_tmp_bytes": 16969,
+      "est_duration_sec": 5,
+      "md5": "f4dddb632c3c9853f43727adcd158eff"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_trs_vcf",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.trs.vcf.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.trs.vcf.gz"
+      ],
+      "est_dest_bytes": 19103128,
+      "est_tmp_bytes": 19103128,
+      "est_duration_sec": 7
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_trs_tbi",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.trs.vcf.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.trs.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 1195492,
+      "est_tmp_bytes": 1195492,
+      "est_duration_sec": 5,
+      "md5": "f4f833ab4e64330712c8e54494e0bb17"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_trs_bed",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.trs.bed.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.trs.bed.gz"
+      ],
+      "est_dest_bytes": 4088100,
+      "est_tmp_bytes": 4088100,
+      "est_duration_sec": 5,
+      "md5": "4e3dc48028f7237d40a45bdbc03a41a8"
+    },
+    {
+      "id": "P0_Platinum_NA12878_v12_trs_bed_tbi",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/platinum_v121/NA12878_hq_v1.2.trs.bed.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/truthset_v1.2/NA12878_hq_v1.2.trs.bed.gz.tbi"
+      ],
+      "est_dest_bytes": 1036851,
+      "est_tmp_bytes": 1036851,
+      "est_duration_sec": 5,
+      "md5": "ef732de676ffc00f845024e7f01a96eb"
+    },
+    {
+      "id": "P0_SOC_Platinum_CEPH1463_deepvariant_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/platinum_v121/CEPH1463.GRCh38.deepvariant.glnexus.oa.vcf.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/variants/small_variants/GRCh38/CEPH1463.GRCh38.deepvariant.glnexus.oa.vcf.gz"
+      ],
+      "est_dest_bytes": 1614394124,
+      "est_tmp_bytes": 1614394124,
+      "est_duration_sec": 206
+    },
+    {
+      "id": "P0_SOC_Platinum_CEPH1463_deepvariant_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/platinum_v121/CEPH1463.GRCh38.deepvariant.glnexus.oa.vcf.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/variants/small_variants/GRCh38/CEPH1463.GRCh38.deepvariant.glnexus.oa.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 2110449,
+      "est_tmp_bytes": 2110449,
+      "est_duration_sec": 5,
+      "md5": "88bb5b1417e6abfc848d282b71bbbd03"
+    },
+    {
+      "id": "P0_SOC_Platinum_CEPH1463_dragen_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/platinum_v121/CEPH1463.GRCh38.illumina-dragen.oa.vcf.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/variants/small_variants/GRCh38/CEPH1463.GRCh38.illumina-dragen.oa.vcf.gz"
+      ],
+      "est_dest_bytes": 1795258269,
+      "est_tmp_bytes": 1795258269,
+      "est_duration_sec": 229
+    },
+    {
+      "id": "P0_SOC_Platinum_CEPH1463_dragen_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/platinum_v121/CEPH1463.GRCh38.illumina-dragen.oa.vcf.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/variants/small_variants/GRCh38/CEPH1463.GRCh38.illumina-dragen.oa.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 2100269,
+      "est_tmp_bytes": 2100269,
+      "est_duration_sec": 5,
+      "md5": "95a89c33476d1a8f5cd9eae160d2660f"
+    },
+    {
+      "id": "P0_SOC_Platinum_CEPH1463_ont_clair3_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/platinum_v121/CEPH1463.GRCh38.ont-clair3.glnexus.oa.vcf.gz",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/variants/small_variants/GRCh38/CEPH1463.GRCh38.ont-clair3.glnexus.oa.vcf.gz"
+      ],
+      "est_dest_bytes": 851058436,
+      "est_tmp_bytes": 851058436,
+      "est_duration_sec": 111
+    },
+    {
+      "id": "P0_SOC_Platinum_CEPH1463_ont_clair3_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/platinum_v121/CEPH1463.GRCh38.ont-clair3.glnexus.oa.vcf.gz.tbi",
+      "urls": [
+        "https://platinum-pedigree-data.s3.amazonaws.com/variants/small_variants/GRCh38/CEPH1463.GRCh38.ont-clair3.glnexus.oa.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 1861895,
+      "est_tmp_bytes": 1861895,
+      "est_duration_sec": 5,
+      "md5": "8ad121df0d173a76291e6aad14fc4600"
+    },
+    {
+      "id": "P0_SOC_HG008_Ultima_DeepVariant_PASS_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/Ultima_DeepVariant_20240822/HG008_edv_AF_recalibration.result.PASS.vcf.gz",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/Ultima_DeepVariant-somatic-SNV-INDEL_20240822/HG008_edv_AF_recalibration.result.PASS.vcf.gz"
+      ],
+      "est_dest_bytes": 2384273,
+      "est_tmp_bytes": 2384273,
+      "est_duration_sec": 5,
+      "md5": "30d57d0182587d9456f503fed7439d34"
+    },
+    {
+      "id": "P0_SOC_HG008_Ultima_DeepVariant_PASS_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/Ultima_DeepVariant_20240822/HG008_edv_AF_recalibration.result.PASS.vcf.gz.tbi",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/Ultima_DeepVariant-somatic-SNV-INDEL_20240822/HG008_edv_AF_recalibration.result.PASS.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 140680,
+      "est_tmp_bytes": 140680,
+      "est_duration_sec": 5,
+      "md5": "82506803aadc14c13d6aed2244eecc80"
+    },
+    {
+      "id": "P0_SOC_HG008_Ultima_ppmSeq_T_featuremap_parquet",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/Ultima_ppmSeq_20241028/1000000_HG008.featuremap_df.parquet",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/Ultima-ppmSeq-SNV_20241028/1000000_HG008.featuremap_df.parquet"
+      ],
+      "est_dest_bytes": 336561994,
+      "est_tmp_bytes": 336561994,
+      "est_duration_sec": 47
+    },
+    {
+      "id": "P0_SOC_HG008_Ultima_ppmSeq_ND_featuremap_parquet",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/Ultima_ppmSeq_20241028/HG008_ND.featuremap_df.parquet",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/Ultima-ppmSeq-SNV_20241028/HG008_ND.featuremap_df.parquet"
+      ],
+      "est_dest_bytes": 334100630,
+      "est_tmp_bytes": 334100630,
+      "est_duration_sec": 46
+    },
+    {
+      "id": "P0_SOC_HG008_NIH_minda_ensemble_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/NIH_minda_20240710/HG008_minda_ensemble.vcf",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/NIH-NCI_minda-ensemble_20240710/HG008_minda_ensemble.vcf"
+      ],
+      "est_dest_bytes": 38376,
+      "est_tmp_bytes": 38376,
+      "est_duration_sec": 5,
+      "md5": "b4667b9c371f1fea002f312c2955bec7"
+    },
+    {
+      "id": "P0_SOC_HG008_NIH_minda_gripss_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/NIH_minda_20240710/HG008-T-pancreas.gripss.filtered_vaf.vcf",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/NIH-NCI_minda-ensemble_20240710/vcf/HG008-T-pancreas.gripss.filtered_vaf.vcf"
+      ],
+      "est_dest_bytes": 365090,
+      "est_tmp_bytes": 365090,
+      "est_duration_sec": 5,
+      "md5": "6828ed7b14fbee4aff32035855d1adcf"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Mutect2_SNV_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Mutect2-4.5.0.0_ND_SNV.vcf.gz",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Mutect2-4.5.0.0/output/Mutect2-4.5.0.0_BNCH000122_ZMBNGIAB000008-T001-C01-F_SNV.vcf.gz"
+      ],
+      "est_dest_bytes": 827205,
+      "est_tmp_bytes": 827205,
+      "est_duration_sec": 5,
+      "md5": "0012c966d21c04a7e4a1f1e2b2421e71"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Mutect2_SNV_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Mutect2-4.5.0.0_ND_SNV.vcf.gz.tbi",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Mutect2-4.5.0.0/output/Mutect2-4.5.0.0_BNCH000122_ZMBNGIAB000008-T001-C01-F_SNV.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 119148,
+      "est_tmp_bytes": 119148,
+      "est_duration_sec": 5,
+      "md5": "dfdb0af5002a9f77f3b8affd79a1d4b4"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Mutect2_Indel_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Mutect2-4.5.0.0_ND_Indel.vcf.gz",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Mutect2-4.5.0.0/output/Mutect2-4.5.0.0_BNCH000122_ZMBNGIAB000008-T001-C01-F_Indel.vcf.gz"
+      ],
+      "est_dest_bytes": 524976,
+      "est_tmp_bytes": 524976,
+      "est_duration_sec": 5,
+      "md5": "aa90c83caa24ba90300bfb9dfe120474"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Mutect2_Indel_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Mutect2-4.5.0.0_ND_Indel.vcf.gz.tbi",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Mutect2-4.5.0.0/output/Mutect2-4.5.0.0_BNCH000122_ZMBNGIAB000008-T001-C01-F_Indel.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 73318,
+      "est_tmp_bytes": 73318,
+      "est_duration_sec": 5,
+      "md5": "33b94d1cacc96663365acad4a77ddb17"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Strelka2_SNV_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Strelka2-2.9.10_ND_SNV.vcf.gz",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Strelka2-2.9.10/output/Strelka2-2.9.10_BNCH000122_ZMBNGIAB000008-T001-C01-F_SNV.vcf.gz"
+      ],
+      "est_dest_bytes": 848917,
+      "est_tmp_bytes": 848917,
+      "est_duration_sec": 5,
+      "md5": "42f9e8235d72d2180cb594c54161d754"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Strelka2_SNV_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Strelka2-2.9.10_ND_SNV.vcf.gz.tbi",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Strelka2-2.9.10/output/Strelka2-2.9.10_BNCH000122_ZMBNGIAB000008-T001-C01-F_SNV.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 143195,
+      "est_tmp_bytes": 143195,
+      "est_duration_sec": 5,
+      "md5": "d4217855a90c2bb70531e21f11fbe192"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Strelka2_Indel_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Strelka2-2.9.10_ND_Indel.vcf.gz",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Strelka2-2.9.10/output/Strelka2-2.9.10_BNCH000122_ZMBNGIAB000008-T001-C01-F_Indel.vcf.gz"
+      ],
+      "est_dest_bytes": 263273,
+      "est_tmp_bytes": 263273,
+      "est_duration_sec": 5,
+      "md5": "d0f491d5c82592b933528a76b1d5b1e8"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Strelka2_Indel_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Strelka2-2.9.10_ND_Indel.vcf.gz.tbi",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Strelka2-2.9.10/output/Strelka2-2.9.10_BNCH000122_ZMBNGIAB000008-T001-C01-F_Indel.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 49866,
+      "est_tmp_bytes": 49866,
+      "est_duration_sec": 5,
+      "md5": "96faa6483747e60f659222b1071444c4"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_MuSE_SNV_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/MuSE-2.0.4_ND_SNV-intersect.vcf.gz",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Intersect-BCFtools-1.17/output/MuSE-2.0.4_BNCH000122_ZMBNGIAB000008-T001-C01-F_SNV-intersect.vcf.gz"
+      ],
+      "est_dest_bytes": 188613,
+      "est_tmp_bytes": 188613,
+      "est_duration_sec": 5,
+      "md5": "e6f645a1bdad5b4d7ef38a3076960ba8"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_MuSE_SNV_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/MuSE-2.0.4_ND_SNV-intersect.vcf.gz.tbi",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Intersect-BCFtools-1.17/output/MuSE-2.0.4_BNCH000122_ZMBNGIAB000008-T001-C01-F_SNV-intersect.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 97190,
+      "est_tmp_bytes": 97190,
+      "est_duration_sec": 5,
+      "md5": "3d698c937baf590b1152b75f6c75529b"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_BCFtools_concat_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/BCFtools-1.17_ND_SNV-concat.vcf.gz",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Intersect-BCFtools-1.17/output/BCFtools-1.17_BNCH000122_ZMBNGIAB000008-T001-C01-F_SNV-concat.vcf.gz"
+      ],
+      "est_dest_bytes": 309087,
+      "est_tmp_bytes": 309087,
+      "est_duration_sec": 5,
+      "md5": "ea97f7e3c20669e48dc033f44e51b724"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_BCFtools_concat_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/BCFtools-1.17_ND_SNV-concat.vcf.gz.tbi",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSNV-8.0.0/ZMBNGIAB000008-T001-C01-F/Intersect-BCFtools-1.17/output/BCFtools-1.17_BNCH000122_ZMBNGIAB000008-T001-C01-F_SNV-concat.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 108616,
+      "est_tmp_bytes": 108616,
+      "est_duration_sec": 5,
+      "md5": "0566cb707ed72bad1106479309a558d7"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Manta_somaticSV_vcf",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Manta-1.6.0_ND_somaticSV.vcf.gz",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSV-6.1.0/ZMBNGIAB000008-T001-C01-F/Manta-1.6.0/output/Manta-1.6.0_BNCH000122_ZMBNGIAB000008-T001-C01-F_somaticSV.vcf.gz"
+      ],
+      "est_dest_bytes": 43354,
+      "est_tmp_bytes": 43354,
+      "est_duration_sec": 5,
+      "md5": "9e48f08f4e2e80be8bc2632be15420b6"
+    },
+    {
+      "id": "P0_SOC_HG008_UCLA_ND_Manta_somaticSV_tbi",
+      "pod_id": "P0",
+      "dataset_id": "SOC_VCF",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/soc/giab_hg008/UCLA_ILMN_20250125/Manta-1.6.0_ND_somaticSV.vcf.gz.tbi",
+      "urls": [
+        "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/analysis/UCLA_ILMN_SNV-SV-CNA_20250125/ND-P23/call-sSV-6.1.0/ZMBNGIAB000008-T001-C01-F/Manta-1.6.0/output/Manta-1.6.0_BNCH000122_ZMBNGIAB000008-T001-C01-F_somaticSV.vcf.gz.tbi"
+      ],
+      "est_dest_bytes": 7929,
+      "est_tmp_bytes": 7929,
+      "est_duration_sec": 5,
+      "md5": "410ef504fbff6249cf5c46a0511123e5"
     },
     {
       "id": "P1_C04D1_HCC1395BL_bai",

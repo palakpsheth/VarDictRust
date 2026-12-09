@@ -256,13 +256,12 @@ class TestPlane0Conveyor(unittest.TestCase):
         path_entries = env["PATH"].split(os.pathsep)
         expected_prefix = [
             str(cache_root.resolve() / "conda-cli" / "bin"),
-            str(cache_root.resolve() / "conda-strelka2" / "bin"),
             str(cache_root.resolve() / "conda-clair3" / "bin"),
             "/home/palak/miniconda3/envs/g4-tools/bin",
             "/home/palak/miniconda3/envs/truvari-env/bin",
             "/home/palak/google-cloud-sdk/bin",
         ]
-        self.assertEqual(path_entries[:6], expected_prefix)
+        self.assertEqual(path_entries[:5], expected_prefix)
 
         # 1b. Rejects paths outside /mnt/media_backups (including symlink escapes)
         for forbidden in ("/tmp/plane0_bad", "/home/palak/plane0_bad", "/var/tmp/bad", "/mnt/plex/bad", "/"):
@@ -1472,8 +1471,25 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(data.get("schema_version"), 2)
         self.assertEqual(data.get("prebake_pods"), ["P0", "P1"])
         items = data.get("items", [])
-        self.assertEqual(len(items), 1064)
+        self.assertEqual(len(items), 1113)
         item_ids = {it["id"] for it in items}
+        self.assertFalse(
+            any("/genome-stratifications/v3.5/" in u for it in items for u in (it.get("urls") or [])),
+            "Stale GA4GH v3.5 stratification URLs must be upgraded to v3.6",
+        )
+        for required_p0 in (
+            "P0_GA4GH_v36_alldifficult",
+            "P0_GA4GH_v36_GRCh37_alldifficult",
+            "P0_Platinum_NA12878_v121_smallvar_vcf",
+            "P0_SOC_Platinum_CEPH1463_dragen_vcf",
+            "P0_SOC_Platinum_CEPH1463_deepvariant_vcf",
+            "P0_SOC_Platinum_CEPH1463_ont_clair3_vcf",
+            "P0_SOC_HG008_Ultima_DeepVariant_PASS_vcf",
+            "P0_SOC_HG008_Ultima_ppmSeq_T_featuremap_parquet",
+            "P0_SOC_HG008_NIH_minda_ensemble_vcf",
+            "P0_SOC_HG008_UCLA_ND_Mutect2_SNV_vcf",
+        ):
+            self.assertIn(required_p0, item_ids)
         for dropped in (
             "P1_C09D4_CD34_txid9606_SRR11609116",
             "P1_C09D4_CD34_txid9606_SRR11609117",
@@ -1501,7 +1517,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertTrue(v_ok, v_rep)
         self.assertEqual(v_rep["primary_datasets_covered"], 72)
-        self.assertEqual(v_rep["total_items"], 1064)
+        self.assertEqual(v_rep["total_items"], 1113)
 
     def test_12_plane0_v130_recipe_hardening_mm2_hisat2_demux_fgumi_and_per_contig_cram(self):
         sandbox = self.mod.StudySandboxEnv(self.td_path / "v130_hardening_cache")

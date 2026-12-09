@@ -195,7 +195,6 @@ class StudySandboxEnv:
         src_env = dict(os.environ if base_env is None else base_env)
         prepend_bins = [
             str(self.study_cache_root / "conda-cli" / "bin"),
-            str(self.study_cache_root / "conda-strelka2" / "bin"),
             str(self.study_cache_root / "conda-clair3" / "bin"),
             "/home/palak/miniconda3/envs/g4-tools/bin",
             "/home/palak/miniconda3/envs/truvari-env/bin",
