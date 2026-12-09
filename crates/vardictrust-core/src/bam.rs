@@ -14,6 +14,10 @@ const CONS_BIT_CD: u8 = 1 << 4;
 const CONS_BIT_CE: u8 = 1 << 5;
 const CONS_BIT_AC: u8 = 1 << 6;
 const CONS_BIT_BC: u8 = 1 << 7;
+const CONS_NUMERIC_BITS: u8 =
+    CONS_BIT_AD | CONS_BIT_BD | CONS_BIT_AE | CONS_BIT_BE | CONS_BIT_CD | CONS_BIT_CE;
+const CONS_SEQ_BITS: u8 = CONS_BIT_AC | CONS_BIT_BC;
+const CONS_ALL_BITS: u8 = CONS_NUMERIC_BITS | CONS_SEQ_BITS;
 
 /// Maximum per-Vec retained element capacity (`4,096`, `M-DOCUMENTED-MAGIC`) across reused
 /// [`ConsensusBaseScratch`] buffers so an anomalous long read never pins megabytes of heap.
@@ -22,10 +26,9 @@ const MAX_CONSENSUS_BASE_STASH_LEN: usize = 4_096;
 #[derive(Debug, Clone, Default)]
 struct ConsensusBaseTags {
     present_mask: u8,
-    /// Numeric per-base arrays (`ad`/`bd`/`ae`/`be`/`cd`/`ce`) are indexed `seq_len - 1 - qpos`.
-    reverse_indexed: bool,
-    /// Per-base consensus base strings (`ac`/`bc`) are indexed `seq_len - 1 - qpos` (Issue #204).
-    seq_reverse_indexed: bool,
+    /// Per-tag bitmask (`CONS_BIT_AD..=CONS_BIT_BC`) of tags still in un-reversed sequencing order
+    /// (`seq_len - 1 - qpos`, and un-complemented for `ac`/`bc`) on `0x10` reads (Issue #204).
+    reverse_mask: u8,
     /// Set when any per-base tag exceeded the record's `lead_h + seq_len + trail_h` length cap
     /// (Issue #204): the record's per-base state is invalidated rather than truncated.
     len_invalid: bool,
@@ -72,8 +75,7 @@ impl PartialEq for ConsensusBaseScratch {
         let (Some(a), Some(b)) = (self.0.as_ref(), other.0.as_ref()) else {
             return false;
         };
-        a.reverse_indexed == b.reverse_indexed
-            && a.seq_reverse_indexed == b.seq_reverse_indexed
+        (a.reverse_mask & m1) == (b.reverse_mask & m1)
             && ((m1 & CONS_BIT_AD) == 0 || a.ad == b.ad)
             && ((m1 & CONS_BIT_BD) == 0 || a.bd == b.bd)
             && ((m1 & CONS_BIT_AE) == 0 || a.ae == b.ae)
@@ -105,8 +107,7 @@ impl ConsensusBaseScratch {
         }
         if let Some(b) = self.0.as_mut() {
             b.present_mask = 0;
-            b.reverse_indexed = false;
-            b.seq_reverse_indexed = false;
+            b.reverse_mask = 0;
             b.len_invalid = false;
             clear_capped(&mut b.ad);
             clear_capped(&mut b.bd);
@@ -136,8 +137,7 @@ impl ConsensusBaseScratch {
         let mask = sb.present_mask;
         let db = self.ensure_mut();
         db.present_mask = mask;
-        db.reverse_indexed = sb.reverse_indexed;
-        db.seq_reverse_indexed = sb.seq_reverse_indexed;
+        db.reverse_mask = sb.reverse_mask;
         db.len_invalid = false;
         copy_if(&mut db.ad, &sb.ad, (mask & CONS_BIT_AD) != 0);
         copy_if(&mut db.bd, &sb.bd, (mask & CONS_BIT_BD) != 0);
@@ -175,21 +175,22 @@ impl ConsensusBaseScratch {
             .is_some_and(|b| (b.present_mask & (CONS_BIT_AD | CONS_BIT_BD)) != 0)
     }
 
-    /// True when `0x10` per-base arrays are indexed as `seq_len - 1 - qpos` (`fgumi zipper` un-reversed).
+    /// True when any present `0x10` numeric per-base array (`ad`/`bd`/`ae`/`be`/`cd`/`ce`) is
+    /// indexed as `seq_len - 1 - qpos` (`fgumi zipper` un-reversed).
     #[inline]
     pub fn is_reverse_indexed(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|b| b.present_mask != 0 && b.reverse_indexed)
+        self.0.as_ref().is_some_and(|b| {
+            b.present_mask != 0 && (b.reverse_mask & b.present_mask & CONS_NUMERIC_BITS) != 0
+        })
     }
 
-    /// True when `0x10` per-base consensus base strings (`ac`/`bc`) are indexed as
+    /// True when any present `0x10` per-base consensus base string (`ac`/`bc`) is indexed as
     /// `seq_len - 1 - qpos` (un-reverse-complemented; Issue #204).
     #[inline]
     pub fn is_seq_reverse_indexed(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|b| b.present_mask != 0 && b.seq_reverse_indexed)
+        self.0.as_ref().is_some_and(|b| {
+            b.present_mask != 0 && (b.reverse_mask & b.present_mask & CONS_SEQ_BITS) != 0
+        })
     }
 
     /// Bitmask of per-base tags currently present (`0` when invalidated or absent).
@@ -198,13 +199,27 @@ impl ConsensusBaseScratch {
         self.0.as_ref().map_or(0, |b| b.present_mask)
     }
 
+    /// Per-tag bitmask (`CONS_BIT_AD..=CONS_BIT_BC`) of present tags remaining in un-reversed
+    /// sequencing orientation on `0x10` reads (Issue #204).
     #[inline]
-    fn effective_index(&self, qpos: usize, seq_len: usize) -> Option<(&ConsensusBaseTags, usize)> {
+    pub fn reverse_mask(&self) -> u8 {
+        self.0
+            .as_ref()
+            .map_or(0, |b| b.reverse_mask & b.present_mask)
+    }
+
+    #[inline]
+    fn effective_index_for(
+        &self,
+        bit: u8,
+        qpos: usize,
+        seq_len: usize,
+    ) -> Option<(&ConsensusBaseTags, usize)> {
         let b = self.0.as_ref()?;
-        if qpos >= seq_len {
+        if (b.present_mask & bit) == 0 || qpos >= seq_len {
             return None;
         }
-        let idx = if b.reverse_indexed {
+        let idx = if (b.reverse_mask & bit) != 0 {
             seq_len - 1 - qpos
         } else {
             qpos
@@ -214,50 +229,38 @@ impl ConsensusBaseScratch {
 
     #[inline]
     pub fn ad_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
-        let (b, idx) = self.effective_index(qpos, seq_len)?;
-        ((b.present_mask & CONS_BIT_AD) != 0)
-            .then(|| b.ad.get(idx).copied())
-            .flatten()
+        let (b, idx) = self.effective_index_for(CONS_BIT_AD, qpos, seq_len)?;
+        b.ad.get(idx).copied()
     }
 
     #[inline]
     pub fn bd_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
-        let (b, idx) = self.effective_index(qpos, seq_len)?;
-        ((b.present_mask & CONS_BIT_BD) != 0)
-            .then(|| b.bd.get(idx).copied())
-            .flatten()
+        let (b, idx) = self.effective_index_for(CONS_BIT_BD, qpos, seq_len)?;
+        b.bd.get(idx).copied()
     }
 
     #[inline]
     pub fn ae_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
-        let (b, idx) = self.effective_index(qpos, seq_len)?;
-        ((b.present_mask & CONS_BIT_AE) != 0)
-            .then(|| b.ae.get(idx).copied())
-            .flatten()
+        let (b, idx) = self.effective_index_for(CONS_BIT_AE, qpos, seq_len)?;
+        b.ae.get(idx).copied()
     }
 
     #[inline]
     pub fn be_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
-        let (b, idx) = self.effective_index(qpos, seq_len)?;
-        ((b.present_mask & CONS_BIT_BE) != 0)
-            .then(|| b.be.get(idx).copied())
-            .flatten()
+        let (b, idx) = self.effective_index_for(CONS_BIT_BE, qpos, seq_len)?;
+        b.be.get(idx).copied()
     }
 
     #[inline]
     pub fn cd_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
-        let (b, idx) = self.effective_index(qpos, seq_len)?;
-        ((b.present_mask & CONS_BIT_CD) != 0)
-            .then(|| b.cd.get(idx).copied())
-            .flatten()
+        let (b, idx) = self.effective_index_for(CONS_BIT_CD, qpos, seq_len)?;
+        b.cd.get(idx).copied()
     }
 
     #[inline]
     pub fn ce_at(&self, qpos: usize, seq_len: usize) -> Option<u32> {
-        let (b, idx) = self.effective_index(qpos, seq_len)?;
-        ((b.present_mask & CONS_BIT_CE) != 0)
-            .then(|| b.ce.get(idx).copied())
-            .flatten()
+        let (b, idx) = self.effective_index_for(CONS_BIT_CE, qpos, seq_len)?;
+        b.ce.get(idx).copied()
     }
 
     #[inline]
@@ -284,26 +287,36 @@ impl ConsensusBaseScratch {
 
     /// Strict per-base duplex confirmation (`Switch 42`):
     /// requires `ad[idx] >= 1 && bd[idx] >= 1`, `ae[idx]/ad[idx] <= 0.05 && be[idx]/bd[idx] <= 0.05`,
-    /// and `ac[idx] == bc[idx]` (non-`N`) when both `ac` and `bc` are present.
+    /// and `ac[idx] == bc[idx]` (non-`N`, normalized to genomic orientation per tag) when both
+    /// `ac` and `bc` are present.
     #[inline]
     pub fn is_base_duplex_confirmed(&self, qpos: usize, seq_len: usize) -> bool {
-        let Some((b, idx)) = self.effective_index(qpos, seq_len) else {
+        let Some(b) = self.0.as_ref() else {
             return false;
         };
-        if (b.present_mask & (CONS_BIT_AD | CONS_BIT_BD)) != (CONS_BIT_AD | CONS_BIT_BD) {
+        if qpos >= seq_len
+            || (b.present_mask & (CONS_BIT_AD | CONS_BIT_BD)) != (CONS_BIT_AD | CONS_BIT_BD)
+        {
             return false;
         }
-        let Some(&ad) = b.ad.get(idx) else {
+        let idx_for = |bit: u8| {
+            if (b.reverse_mask & bit) != 0 {
+                seq_len - 1 - qpos
+            } else {
+                qpos
+            }
+        };
+        let Some(&ad) = b.ad.get(idx_for(CONS_BIT_AD)) else {
             return false;
         };
-        let Some(&bd) = b.bd.get(idx) else {
+        let Some(&bd) = b.bd.get(idx_for(CONS_BIT_BD)) else {
             return false;
         };
         if ad < 1 || bd < 1 {
             return false;
         }
         if (b.present_mask & CONS_BIT_AE) != 0 {
-            let Some(&ae) = b.ae.get(idx) else {
+            let Some(&ae) = b.ae.get(idx_for(CONS_BIT_AE)) else {
                 return false;
             };
             if u64::from(ae).saturating_mul(20) > u64::from(ad) {
@@ -311,7 +324,7 @@ impl ConsensusBaseScratch {
             }
         }
         if (b.present_mask & CONS_BIT_BE) != 0 {
-            let Some(&be) = b.be.get(idx) else {
+            let Some(&be) = b.be.get(idx_for(CONS_BIT_BE)) else {
                 return false;
             };
             if u64::from(be).saturating_mul(20) > u64::from(bd) {
@@ -319,21 +332,32 @@ impl ConsensusBaseScratch {
             }
         }
         if (b.present_mask & (CONS_BIT_AC | CONS_BIT_BC)) == (CONS_BIT_AC | CONS_BIT_BC) {
-            // Issue #204: `ac`/`bc` orientation is tracked independently of the numeric arrays
-            // (`--tags-to-revcomp` vs `--tags-to-reverse`).
-            let seq_idx = if b.seq_reverse_indexed {
-                seq_len - 1 - qpos
-            } else {
-                qpos
-            };
-            let Some(&ac_ch) = b.ac.get(seq_idx) else {
+            // Issue #204: `ac` and `bc` are each indexed and complemented independently so partial
+            // `--tags-to-revcomp ac` (without `bc`) compares genomic bases accurately.
+            let ac_unrev = (b.reverse_mask & CONS_BIT_AC) != 0;
+            let bc_unrev = (b.reverse_mask & CONS_BIT_BC) != 0;
+            let Some(&ac_ch) = b.ac.get(idx_for(CONS_BIT_AC)) else {
                 return false;
             };
-            let Some(&bc_ch) = b.bc.get(seq_idx) else {
+            let Some(&bc_ch) = b.bc.get(idx_for(CONS_BIT_BC)) else {
                 return false;
             };
-            let au = ac_ch.to_ascii_uppercase();
-            let bu = bc_ch.to_ascii_uppercase();
+            let norm_base = |ch: u8, unrev: bool| {
+                let u = ch.to_ascii_uppercase();
+                if unrev {
+                    match u {
+                        b'A' => b'T',
+                        b'T' => b'A',
+                        b'C' => b'G',
+                        b'G' => b'C',
+                        other => other,
+                    }
+                } else {
+                    u
+                }
+            };
+            let au = norm_base(ac_ch, ac_unrev);
+            let bu = norm_base(bc_ch, bc_unrev);
             if au != bu || au == b'N' {
                 return false;
             }
@@ -589,10 +613,11 @@ impl DupAuxTagTracker {
         let key = u16::from_le_bytes(tag);
         let inline = self.seen.get(..self.n_seen).unwrap_or(&[]);
         if inline.contains(&key) || self.overflow.contains(&key) {
-            if self.first_dup.is_none() {
+            let is_cons = is_consensus_aux_tag(&tag);
+            if self.first_dup.is_none() || (is_cons && !self.dup_consensus) {
                 self.first_dup = Some(tag);
             }
-            self.dup_consensus |= is_consensus_aux_tag(&tag);
+            self.dup_consensus |= is_cons;
             return;
         }
         if let Some(slot) = self.seen.get_mut(self.n_seen) {
@@ -730,8 +755,7 @@ fn finalize_consensus_tags(
     trail_h: usize,
     pg: PgConsensusOrientation,
 ) -> bool {
-    b.reverse_indexed = false;
-    b.seq_reverse_indexed = false;
+    b.reverse_mask = 0;
     if b.len_invalid {
         return false;
     }
@@ -777,55 +801,50 @@ fn finalize_consensus_tags(
     let (fwd_off, rev_off) = if use_full { (lead_h, trail_h) } else { (0, 0) };
 
     if (flags & 0x10) != 0 && seq_len > 0 {
-        let mut fwd_matches = 0usize;
-        let mut revcomp_matches = 0usize;
-        if (b.present_mask & CONS_BIT_AC) != 0 {
-            score_strand_seq(
-                sequence,
-                &b.ac,
-                fwd_off,
-                rev_off,
-                &mut fwd_matches,
-                &mut revcomp_matches,
-            );
-        }
-        if (b.present_mask & CONS_BIT_BC) != 0 {
-            score_strand_seq(
-                sequence,
-                &b.bc,
-                fwd_off,
-                rev_off,
-                &mut fwd_matches,
-                &mut revcomp_matches,
-            );
-        }
-        let vote = if revcomp_matches > fwd_matches {
-            Some(true)
-        } else if fwd_matches > revcomp_matches {
-            Some(false)
+        let is_partial_pg = pg.has_explicit_signal
+            && pg.unreversed_mask != 0
+            && pg.unreversed_mask != CONS_ALL_BITS;
+        if is_partial_pg {
+            // Partial/split `--tags-to-reverse` / `--tags-to-revcomp`: honor `@PG` per tag directly
+            // so `ac`/`bc` strand voting never flips numeric arrays or the other sequence tag.
+            b.reverse_mask = pg.unreversed_mask & b.present_mask;
         } else {
-            None
-        };
-        if pg.has_explicit_signal && pg.arrays_unreversed != pg.seq_tags_unrevcomped {
-            // Split `--tags-to-reverse` / `--tags-to-revcomp`: `ac`/`bc` voting must never flip
-            // the numeric arrays, which follow `@PG` strictly.
-            b.reverse_indexed = pg.arrays_unreversed;
-            b.seq_reverse_indexed = vote.unwrap_or(pg.seq_tags_unrevcomped);
-        } else {
-            let r = vote.unwrap_or(pg.arrays_unreversed);
-            b.reverse_indexed = r;
-            b.seq_reverse_indexed = r;
+            let mut fwd_matches = 0usize;
+            let mut revcomp_matches = 0usize;
+            if (b.present_mask & CONS_BIT_AC) != 0 {
+                score_strand_seq(
+                    sequence,
+                    &b.ac,
+                    fwd_off,
+                    rev_off,
+                    &mut fwd_matches,
+                    &mut revcomp_matches,
+                );
+            }
+            if (b.present_mask & CONS_BIT_BC) != 0 {
+                score_strand_seq(
+                    sequence,
+                    &b.bc,
+                    fwd_off,
+                    rev_off,
+                    &mut fwd_matches,
+                    &mut revcomp_matches,
+                );
+            }
+            let all_unreversed = if revcomp_matches > fwd_matches {
+                true
+            } else if fwd_matches > revcomp_matches {
+                false
+            } else {
+                pg.unreversed_mask == CONS_ALL_BITS
+            };
+            b.reverse_mask = if all_unreversed { b.present_mask } else { 0 };
         }
     }
 
     if use_full {
-        let num_start = if b.reverse_indexed { rev_off } else { fwd_off };
-        let seq_start = if b.seq_reverse_indexed {
-            rev_off
-        } else {
-            fwd_off
-        };
         let mask = b.present_mask;
+        let rev_mask = b.reverse_mask;
         let mut ok = true;
         for (bit, v) in [
             (CONS_BIT_AD, &mut b.ad),
@@ -836,12 +855,22 @@ fn finalize_consensus_tags(
             (CONS_BIT_CE, &mut b.ce),
         ] {
             if (mask & bit) != 0 {
-                ok &= slice_in_place(v, num_start, seq_len);
+                let start = if (rev_mask & bit) != 0 {
+                    rev_off
+                } else {
+                    fwd_off
+                };
+                ok &= slice_in_place(v, start, seq_len);
             }
         }
         for (bit, v) in [(CONS_BIT_AC, &mut b.ac), (CONS_BIT_BC, &mut b.bc)] {
             if (mask & bit) != 0 {
-                ok &= slice_in_place(v, seq_start, seq_len);
+                let start = if (rev_mask & bit) != 0 {
+                    rev_off
+                } else {
+                    fwd_off
+                };
+                ok &= slice_in_place(v, start, seq_len);
             }
         }
         if !ok {
@@ -851,13 +880,12 @@ fn finalize_consensus_tags(
     true
 }
 
-/// `@PG`-derived orientation of per-base consensus tags on `0x10` reads (`Switch 42`, Issue #204).
+/// `@PG`-derived per-tag orientation of consensus tags on `0x10` reads (`Switch 42`, Issue #204).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PgConsensusOrientation {
-    /// Numeric per-base arrays (`ad`/`bd`/`ae`/`be`/`cd`/`ce`) remain in sequencing order.
-    pub(crate) arrays_unreversed: bool,
-    /// Per-base consensus base strings (`ac`/`bc`) remain un-reverse-complemented.
-    pub(crate) seq_tags_unrevcomped: bool,
+    /// Per-tag bitmask (`CONS_BIT_AD..=CONS_BIT_BC`) of tags remaining in un-reversed sequencing
+    /// order (`0x00` = all genomic, `0xFF` = all un-reversed, partial = split per-tag orientation).
+    pub(crate) unreversed_mask: u8,
     /// A `fgumi`/`fgbio` zipper, realign, or reversing filter step was recognized in `@PG`.
     pub(crate) has_explicit_signal: bool,
 }
@@ -866,10 +894,9 @@ pub(crate) struct PgConsensusOrientation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PgConsensusStep {
     Other,
-    /// `fgumi zipper` / `fgbio ZipperBams` with `--tags-to-reverse` / `--tags-to-revcomp` matches.
+    /// `fgumi zipper` / `fgbio ZipperBams`: `reversed_mask` bits are transformed to genomic order.
     Zipper {
-        arrays_reversed: bool,
-        seq_revcomped: bool,
+        reversed_mask: u8,
     },
     /// `fgumi filter` / `fgbio FilterConsensusReads` with the parsed `-R` value.
     Filter {
@@ -934,18 +961,24 @@ fn parse_cl_bool_flag(args: &[&str], names: &[&str]) -> bool {
     val
 }
 
-/// True when `flag` (`--tags-to-reverse` / `--tags-to-revcomp`) is given a value (comma- or
-/// space-delimited, `--flag=v` or `--flag v1 v2`) matching `Consensus` (case-insensitive) or any of
-/// `tags`.
-fn cl_flag_lists_tags(args: &[&str], flag: &str, tags: &[&str]) -> bool {
-    let matches_value = |v: &str| {
-        v.split(',').map(strip_cl_quotes).any(|t| {
+/// Returns the per-tag bitmask listed under `flag` (`--tags-to-reverse` / `--tags-to-revcomp`) as
+/// comma- or space-delimited values (`--flag=v` or `--flag v1 v2`): `Consensus` (case-insensitive)
+/// sets `family_mask`, while individual tags set only their exact bit.
+fn cl_flag_tag_mask(args: &[&str], flag: &str, family_mask: u8, tag_bits: &[(&str, u8)]) -> u8 {
+    let parse_value = |v: &str| {
+        let mut mask = 0u8;
+        for t in v.split(',').map(strip_cl_quotes) {
             let t = t.trim();
-            t.eq_ignore_ascii_case("Consensus") || tags.contains(&t)
-        })
+            if t.eq_ignore_ascii_case("Consensus") {
+                mask |= family_mask;
+            } else if let Some(&(_, bit)) = tag_bits.iter().find(|&&(name, _)| name == t) {
+                mask |= bit;
+            }
+        }
+        mask
     };
     let mut i = 0usize;
-    let mut found = false;
+    let mut mask = 0u8;
     while let Some(&tok) = args.get(i) {
         if tok == flag {
             let mut j = i + 1;
@@ -953,34 +986,104 @@ fn cl_flag_lists_tags(args: &[&str], flag: &str, tags: &[&str]) -> bool {
                 if v.starts_with('-') {
                     break;
                 }
-                found |= matches_value(v);
+                mask |= parse_value(v);
                 j += 1;
             }
             i = j;
             continue;
         }
         if let Some(rest) = tok.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
-            found |= matches_value(rest);
+            mask |= parse_value(rest);
         }
         i += 1;
     }
-    found
+    mask
+}
+
+const FGUMI_OTHER_SUBCOMMANDS: [&str; 16] = [
+    "extract",
+    "fastq",
+    "sort",
+    "group",
+    "simplex",
+    "duplex",
+    "codec",
+    "clip",
+    "correct",
+    "downsample",
+    "dedup",
+    "review",
+    "metrics",
+    "merge",
+    "annotate",
+    "help",
+];
+
+#[inline]
+fn is_fgumi_target_subcommand(tok: &str) -> bool {
+    matches!(tok, "zipper" | "filter" | "realign" | "runall")
+}
+
+#[inline]
+fn is_fgumi_bool_global_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "--async-io"
+            | "--no-async-io"
+            | "-h"
+            | "--help"
+            | "-V"
+            | "--version"
+            | "-v"
+            | "--verbose"
+            | "-q"
+            | "--quiet"
+    )
+}
+
+#[inline]
+fn is_fgumi_value_global_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-t" | "--threads"
+            | "-c"
+            | "--compression-level"
+            | "--tmp-dir"
+            | "--log-level"
+            | "--deadlock-timeout"
+            | "--queue-memory"
+            | "--memory"
+            | "--buffer-size"
+    )
 }
 
 /// Locates the `fgumi` subcommand token (`zipper`/`filter`/`realign`/`runall`) after `start`,
-/// tolerating global flags (and their values) before the subcommand.
+/// tolerating boolean and value-taking global flags before the subcommand while stopping on
+/// non-target `fgumi` subcommands (e.g. `fgumi --async-io duplex -i in.bam -o zipper`).
 fn find_fgumi_subcommand<'a>(toks: &[&'a str], start: usize) -> Option<(usize, &'a str)> {
-    let mut prev_flag_takes_value = false;
+    let mut prev_must_take_val = false;
+    let mut prev_may_take_val = false;
     for (i, &tok) in toks.iter().enumerate().skip(start) {
-        if tok.starts_with('-') {
-            prev_flag_takes_value = !tok.contains('=');
+        let t = strip_cl_quotes(tok);
+        if prev_must_take_val {
+            prev_must_take_val = false;
+            prev_may_take_val = false;
             continue;
         }
-        if matches!(tok, "zipper" | "filter" | "realign" | "runall") {
-            return Some((i, tok));
+        if t.starts_with('-') {
+            prev_must_take_val = !t.contains('=') && is_fgumi_value_global_flag(t);
+            prev_may_take_val =
+                !t.contains('=') && !prev_must_take_val && !is_fgumi_bool_global_flag(t);
+            continue;
         }
-        if prev_flag_takes_value {
-            prev_flag_takes_value = false;
+        if is_fgumi_target_subcommand(t) {
+            return Some((i, t));
+        }
+        if FGUMI_OTHER_SUBCOMMANDS.contains(&t) {
+            return None;
+        }
+        if prev_may_take_val {
+            prev_may_take_val = false;
             continue;
         }
         return None;
@@ -988,15 +1091,77 @@ fn find_fgumi_subcommand<'a>(toks: &[&'a str], start: usize) -> Option<(usize, &
     None
 }
 
-const PG_NUMERIC_CONSENSUS_TAGS: [&str; 6] = ["cd", "ce", "ad", "bd", "ae", "be"];
-const PG_SEQ_CONSENSUS_TAGS: [&str; 2] = ["ac", "bc"];
+#[inline]
+fn is_fgbio_java_launcher_token(tok: &str) -> bool {
+    let t = strip_cl_quotes(tok);
+    let base = pg_token_basename(t);
+    let lower = base.to_ascii_lowercase();
+    (lower.starts_with("fgbio") && (lower == "fgbio" || lower.ends_with(".jar")))
+        || t.ends_with("FgBioMain")
+}
+
+/// Locates an exact `ZipperBams` or `FilterConsensusReads` subcommand token strictly within an
+/// `fgbio` invocation (`fgbio*`, `java ... fgbio.jar|FgBioMain`, or `PN:fgbio`), skipping global
+/// flag-value positions and never applying basename matching to non-argv0 tokens.
+fn find_fgbio_subcommand<'a>(toks: &[&'a str], start: usize) -> Option<(usize, &'a str)> {
+    let mut prev_must_take_val = false;
+    let mut prev_opt_bool = false;
+    for (i, &tok) in toks.iter().enumerate().skip(start) {
+        let t = strip_cl_quotes(tok);
+        if prev_must_take_val {
+            prev_must_take_val = false;
+            continue;
+        }
+        if prev_opt_bool {
+            prev_opt_bool = false;
+            if parse_cl_bool_word(t).is_some() {
+                continue;
+            }
+        }
+        if t.starts_with('-') {
+            if t.contains('=') || matches!(t, "-h" | "--help" | "--version") {
+                continue;
+            }
+            if t == "--async-io" {
+                prev_opt_bool = true;
+            } else {
+                prev_must_take_val = true;
+            }
+            continue;
+        }
+        if matches!(t, "ZipperBams" | "FilterConsensusReads") {
+            return Some((i, t));
+        }
+        return None;
+    }
+    None
+}
+
+const PG_NUMERIC_TAG_BITS: [(&str, u8); 6] = [
+    ("ad", CONS_BIT_AD),
+    ("bd", CONS_BIT_BD),
+    ("ae", CONS_BIT_AE),
+    ("be", CONS_BIT_BE),
+    ("cd", CONS_BIT_CD),
+    ("ce", CONS_BIT_CE),
+];
+const PG_SEQ_TAG_BITS: [(&str, u8); 2] = [("ac", CONS_BIT_AC), ("bc", CONS_BIT_BC)];
 
 /// Classifies one `@PG` entry by its `PN:` and whitespace-tokenized `CL:` (Issue #204).
 fn classify_pg_consensus_step(pn: Option<&str>, cl: &str) -> PgConsensusStep {
     let toks: Vec<&str> = cl.split_whitespace().collect();
     let zipper_step = |args: &[&str]| PgConsensusStep::Zipper {
-        arrays_reversed: cl_flag_lists_tags(args, "--tags-to-reverse", &PG_NUMERIC_CONSENSUS_TAGS),
-        seq_revcomped: cl_flag_lists_tags(args, "--tags-to-revcomp", &PG_SEQ_CONSENSUS_TAGS),
+        reversed_mask: cl_flag_tag_mask(
+            args,
+            "--tags-to-reverse",
+            CONS_NUMERIC_BITS,
+            &PG_NUMERIC_TAG_BITS,
+        ) | cl_flag_tag_mask(
+            args,
+            "--tags-to-revcomp",
+            CONS_SEQ_BITS,
+            &PG_SEQ_TAG_BITS,
+        ),
     };
     let filter_step = |args: &[&str]| PgConsensusStep::Filter {
         reverse_per_base_tags: parse_cl_bool_flag(args, &["-R", "--reverse-per-base-tags"]),
@@ -1007,9 +1172,13 @@ fn classify_pg_consensus_step(pn: Option<&str>, cl: &str) -> PgConsensusStep {
     let fgumi_start = if exe == Some("fgumi") {
         Some(1)
     } else if pn.is_some_and(|p| p.eq_ignore_ascii_case("fgumi")) {
-        Some(usize::from(!toks.first().is_some_and(|t| {
-            matches!(*t, "zipper" | "filter" | "realign" | "runall")
-        })))
+        let first_is_flag_or_sub = toks.first().is_some_and(|t| {
+            let t = strip_cl_quotes(t);
+            t.starts_with('-')
+                || is_fgumi_target_subcommand(t)
+                || FGUMI_OTHER_SUBCOMMANDS.contains(&t)
+        });
+        Some(usize::from(!first_is_flag_or_sub))
     } else {
         None
     };
@@ -1027,14 +1196,50 @@ fn classify_pg_consensus_step(pn: Option<&str>, cl: &str) -> PgConsensusStep {
         };
     }
 
-    // fgbio: `[java -jar] fgbio[.jar] [global opts] ZipperBams|FilterConsensusReads ...`
-    for (i, &tok) in toks.iter().enumerate() {
-        let args = toks.get(i + 1..).unwrap_or(&[]);
-        match pg_token_basename(strip_cl_quotes(tok)) {
-            "ZipperBams" => return zipper_step(args),
-            "FilterConsensusReads" => return filter_step(args),
-            _ => {}
+    // fgbio: direct tool argv0 (`ZipperBams` / `FilterConsensusReads`), `fgbio*` wrapper,
+    // `java ... fgbio[.jar] [FgBioMain] <Tool>`, or `PN:fgbio` / `PN:ZipperBams` /
+    // `PN:FilterConsensusReads`. Never matches arbitrary paths on unrelated tools like `samtools`.
+    match exe {
+        Some("ZipperBams") => return zipper_step(toks.get(1..).unwrap_or(&[])),
+        Some("FilterConsensusReads") => return filter_step(toks.get(1..).unwrap_or(&[])),
+        _ => {}
+    }
+    let fgbio_scan_start = if exe.is_some_and(|e| e.to_ascii_lowercase().starts_with("fgbio")) {
+        Some(1)
+    } else if exe == Some("java") {
+        toks.iter()
+            .enumerate()
+            .skip(1)
+            .find(|&(_, tok)| is_fgbio_java_launcher_token(tok))
+            .map(|(j, _)| {
+                if toks
+                    .get(j + 1)
+                    .is_some_and(|next| strip_cl_quotes(next).ends_with("FgBioMain"))
+                {
+                    j + 2
+                } else {
+                    j + 1
+                }
+            })
+    } else if pn.is_some_and(|p| p.eq_ignore_ascii_case("fgbio")) {
+        let first_is_flag_or_tool = toks.first().is_some_and(|t| {
+            let t = strip_cl_quotes(t);
+            t.starts_with('-') || matches!(t, "ZipperBams" | "FilterConsensusReads")
+        });
+        Some(usize::from(!first_is_flag_or_tool))
+    } else {
+        None
+    };
+    if let Some(start) = fgbio_scan_start {
+        if let Some((idx, sub)) = find_fgbio_subcommand(&toks, start) {
+            let args = toks.get(idx + 1..).unwrap_or(&[]);
+            return match sub {
+                "ZipperBams" => zipper_step(args),
+                "FilterConsensusReads" => filter_step(args),
+                _ => PgConsensusStep::Other,
+            };
         }
+        return PgConsensusStep::Other;
     }
     match pn {
         Some("ZipperBams") => zipper_step(&toks),
@@ -1087,40 +1292,30 @@ where
     I: IntoIterator<Item = PgConsensusStep>,
 {
     let mut st = PgConsensusOrientation::default();
-    let mut orientation_defined = false;
     for step in steps {
         match step {
-            PgConsensusStep::Zipper {
-                arrays_reversed,
-                seq_revcomped,
-            } => {
+            PgConsensusStep::Zipper { reversed_mask } => {
                 st = PgConsensusOrientation {
-                    arrays_unreversed: !arrays_reversed,
-                    seq_tags_unrevcomped: !seq_revcomped,
+                    unreversed_mask: CONS_ALL_BITS & !reversed_mask,
                     has_explicit_signal: true,
                 };
-                orientation_defined = true;
             }
             PgConsensusStep::Realign => {
                 st = PgConsensusOrientation {
-                    arrays_unreversed: false,
-                    seq_tags_unrevcomped: false,
+                    unreversed_mask: 0,
                     has_explicit_signal: true,
                 };
-                orientation_defined = true;
             }
             PgConsensusStep::Filter {
                 reverse_per_base_tags: true,
             } => {
-                if orientation_defined {
-                    // `zipper --tags-to-reverse` + `filter -R` reverses twice (XOR).
-                    st.arrays_unreversed = !st.arrays_unreversed;
-                    st.seq_tags_unrevcomped = !st.seq_tags_unrevcomped;
+                if st.has_explicit_signal {
+                    // Double reversal after `zipper`, `realign`, or an earlier `filter -R` (XOR).
+                    st.unreversed_mask ^= CONS_ALL_BITS;
                 } else {
-                    st.arrays_unreversed = false;
-                    st.seq_tags_unrevcomped = false;
+                    st.unreversed_mask = 0;
+                    st.has_explicit_signal = true;
                 }
-                st.has_explicit_signal = true;
             }
             PgConsensusStep::Filter {
                 reverse_per_base_tags: false,
@@ -1322,30 +1517,35 @@ fn decode_bam_raw_consensus_bases(
                 };
                 if let Some((vec_dst, bit)) = target_opt {
                     vec_dst.clear();
+                    if subtype == b'f' {
+                        // Match `observe_value` (SAM/CRAM): reject float arrays before length cap
+                        // so malformed oversized `B:f` tags never break `BAM == CRAM` parity.
+                        b.present_mask &= !bit;
+                        continue;
+                    }
                     if elem_cnt > max_len {
                         b.present_mask &= !bit;
                         b.len_invalid = true;
                         continue;
                     }
-                    let cap_cnt = elem_cnt;
                     match subtype {
                         b'c' => {
-                            vec_dst.reserve(cap_cnt);
-                            for &byte in payload.iter().take(cap_cnt) {
+                            vec_dst.reserve(elem_cnt);
+                            for &byte in payload {
                                 vec_dst.push(u32::try_from(byte as i8).unwrap_or(0));
                             }
                             b.present_mask |= bit;
                         }
                         b'C' => {
-                            vec_dst.reserve(cap_cnt);
-                            for &byte in payload.iter().take(cap_cnt) {
+                            vec_dst.reserve(elem_cnt);
+                            for &byte in payload {
                                 vec_dst.push(u32::from(byte));
                             }
                             b.present_mask |= bit;
                         }
                         b's' => {
-                            vec_dst.reserve(cap_cnt);
-                            for chunk in payload.chunks_exact(2).take(cap_cnt) {
+                            vec_dst.reserve(elem_cnt);
+                            for chunk in payload.chunks_exact(2) {
                                 if let [c0, c1] = *chunk {
                                     let v = i16::from_le_bytes([c0, c1]);
                                     vec_dst.push(u32::try_from(v).unwrap_or(0));
@@ -1354,8 +1554,8 @@ fn decode_bam_raw_consensus_bases(
                             b.present_mask |= bit;
                         }
                         b'S' => {
-                            vec_dst.reserve(cap_cnt);
-                            for chunk in payload.chunks_exact(2).take(cap_cnt) {
+                            vec_dst.reserve(elem_cnt);
+                            for chunk in payload.chunks_exact(2) {
                                 if let [c0, c1] = *chunk {
                                     let v = u16::from_le_bytes([c0, c1]);
                                     vec_dst.push(u32::from(v));
@@ -1364,8 +1564,8 @@ fn decode_bam_raw_consensus_bases(
                             b.present_mask |= bit;
                         }
                         b'i' => {
-                            vec_dst.reserve(cap_cnt);
-                            for chunk in payload.chunks_exact(4).take(cap_cnt) {
+                            vec_dst.reserve(elem_cnt);
+                            for chunk in payload.chunks_exact(4) {
                                 if let [c0, c1, c2, c3] = *chunk {
                                     let v = i32::from_le_bytes([c0, c1, c2, c3]);
                                     vec_dst.push(u32::try_from(v).unwrap_or(0));
@@ -1374,8 +1574,8 @@ fn decode_bam_raw_consensus_bases(
                             b.present_mask |= bit;
                         }
                         b'I' => {
-                            vec_dst.reserve(cap_cnt);
-                            for chunk in payload.chunks_exact(4).take(cap_cnt) {
+                            vec_dst.reserve(elem_cnt);
+                            for chunk in payload.chunks_exact(4) {
                                 if let [c0, c1, c2, c3] = *chunk {
                                     let v = u32::from_le_bytes([c0, c1, c2, c3]);
                                     vec_dst.push(v);
@@ -10073,7 +10273,7 @@ mod tests {
                     let mut stale = ConsensusBaseScratch::default();
                     let b = stale.ensure_mut();
                     b.present_mask = 0xff;
-                    b.reverse_indexed = true;
+                    b.reverse_mask = CONS_ALL_BITS;
                     b.ad = vec![99; 8];
                     b.bd = vec![99; 8];
                     b.ac = b"ACGTACGT".to_vec();

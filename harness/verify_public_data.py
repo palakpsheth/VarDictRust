@@ -3586,12 +3586,17 @@ def _i204_project_umi_bam(
     strip_clipped_tags: tuple[str, ...] = (),
     dup_tag: str | None = None,
     protect_pos: tuple[int, ...] = (),
+    asymmetric_overhang: bool = False,
 ) -> tuple[str, str, int]:
     """Issue #204 projection of a real fgumi consensus BAM into BAM + CRAM (`samtools`).
 
     - `pg_lines`: replace all `@PG` header lines (reheadered fgumi/fgbio topologies).
     - `unrev`: on `0x10` reads, reverse numeric per-base arrays and reverse-complement `ac`/`bc`
       (un-reversed sequencing order, as `fgumi zipper`/`ZipperBams` emit without `--tags-to-*`).
+    - `asymmetric_overhang`: zero `bd` on `!0x10` reads and zero the 5' third of genomic `bd` on
+      `0x10` reads (before `unrev` reversal) so duplex balance (`OBP`/`SOB`) at real TP53 sites
+      depends directly on `0x10` per-base `@PG` orientation (avoiding `resolve_orientation_counts`
+      masking by `FLAG=99` mates).
     - `hard_clip=(lead, trail)`: re-encode pure-`M` reads as `{lead}H{m}M{trail}H` keeping full-length
       per-base tags (supplementary alignments without `bwa mem -Y`); `slice_tags` slices them to SEQ.
     - `corrupt_mixed`: on clipped reads keep `ad` full-length but slice `bd` (mixed lengths).
@@ -3634,6 +3639,12 @@ def _i204_project_umi_bam(
             if key in _I204_PER_BASE_NUMERIC:
                 prefix, _, vals_s = t.partition(",")
                 vals = vals_s.split(",") if vals_s else []
+                if asymmetric_overhang and key == "bd" and len(vals) >= 9:
+                    if flag & 0x10:
+                        oh = len(vals) // 3
+                        vals[:oh] = ["0"] * oh
+                    else:
+                        vals = ["0"] * len(vals)
                 if clipped and (slice_tags or (corrupt_mixed and key == "bd")):
                     vals = vals[lead:len(vals) - trail]
                 if unrev and flag & 0x10:
@@ -3691,9 +3702,6 @@ def run_issue204_umi_gates(p: "Paths", cache: "RunCache", umi_dir: Path, dup_bed
     dup_tumor = str(umi_dir / "SRR6109255.tp53_duplex.bam")
     spe_bam = str(umi_dir / "SampleA_QGN1.umi.bam")
     dup_args = ["-N", "PF1", "--preset", "ctdna", "--orientation-bias", dup_bed]
-    # `-p` pileup emits every covered position (incl. OBP/SOB on REF rows), exposing per-base duplex
-    # orientation on the ~600 real single-strand-overhang reads that default VCF output never reaches.
-    dup_p_args = ["-N", "PF1", "--preset", "ctdna", "--orientation-bias", "-p", dup_bed]
     spe_args = ["-N", "SampleA_QGN1", "--preset", "ctdna", "-a", "10:0.95", "-sp", "-t", spe_bed]
     r248q_key = ("chr17", 7674109, "G", "A")
 
@@ -3717,48 +3725,59 @@ def run_issue204_umi_gates(p: "Paths", cache: "RunCache", umi_dir: Path, dup_bed
     def vcf_map(label: str, bam: str, args: list[str], kind: str = "simple") -> dict:
         return _index_vcf_by_key(cache.run_text(label, ref, bam, args, kind=kind))
 
-    # (a) Reheadered @PG topologies: duplex TP53 with `ac`/`bc` stripped (orientation then rests solely
-    #     on `@PG` for `ad`/`bd`/`ae`/`be`), plus simplex SampleA_QGN1 (`cd`/`ce`, 100% @PG-reliant).
+    # (a) Reheadered @PG topologies: real duplex TP53 with `ac`/`bc` stripped (so orientation rests
+    #     100% on `@PG`) + asymmetric 5' single-strand `bd==0` overhangs on `0x10` reads so any
+    #     orientation inversion diverges strongly across multiple real TP53 variant sites.
     strip_seq = _I204_PER_BASE_SEQ
-    ref_bam, _, _ = _i204_project_umi_bam(dup_tumor, os.path.join(i204_dir, "dup_ref_noacbc"), ref, strip_tags=strip_seq)
-    dup_ref = vcf_map("i204_dup_ref_noacbc", ref_bam, dup_p_args)
+    ref_bam, _, _ = _i204_project_umi_bam(
+        dup_tumor, os.path.join(i204_dir, "dup_ref_noacbc_asym"), ref,
+        strip_tags=strip_seq, asymmetric_overhang=True,
+    )
+    dup_ref = vcf_map("i204_dup_ref_noacbc_asym", ref_bam, dup_args)
     if r248q_key not in dup_ref or len(dup_ref) < 5:
         raise AssertionError(f"Issue #204 duplex reference missing TP53 R248Q or too small: n={len(dup_ref)}")
     for label, pgs, unrev in topologies:
         bam, cram, n_tx = _i204_project_umi_bam(
-            dup_tumor, os.path.join(i204_dir, f"dup_{label}"), ref, pg_lines=pgs, unrev=unrev, strip_tags=strip_seq
+            dup_tumor, os.path.join(i204_dir, f"dup_{label}"), ref,
+            pg_lines=pgs, unrev=unrev, strip_tags=strip_seq, asymmetric_overhang=True,
         )
         if unrev and n_tx < 100:
             raise AssertionError(f"Issue #204 {label}: expected >= 100 un-reversed 0x10 duplex reads, got {n_tx}")
         for fmt, path in (("bam", bam), ("cram", cram)):
-            got = vcf_map(f"i204_dup_{label}_{fmt}", path, dup_p_args)
+            got = vcf_map(f"i204_dup_{label}_{fmt}", path, dup_args)
             if got != dup_ref:
                 raise AssertionError(
                     f"Issue #204 (a) duplex {label} {fmt.upper()} != reference: {len(got)} vs {len(dup_ref)} records, "
                     f"differing keys {sorted(k for k in set(got) | set(dup_ref) if got.get(k) != dup_ref.get(k))[:5]}"
                 )
-    # Non-vacuity control: un-reversed data under a header claiming genomic orientation MUST differ.
+    # Non-vacuity control: un-reversed asymmetric-overhang arrays under a genomic header MUST diverge
+    # across multiple real TP53 variant sites (not just a single pileup REF row).
     ctl_bam, _, _ = _i204_project_umi_bam(
         dup_tumor, os.path.join(i204_dir, "dup_ctl_misoriented"), ref,
-        pg_lines=[bwa_rg, zip_unrev, filt_r], unrev=True, strip_tags=strip_seq,
+        pg_lines=[bwa_rg, zip_unrev, filt_r], unrev=True, strip_tags=strip_seq, asymmetric_overhang=True,
     )
-    ctl_map = vcf_map("i204_dup_ctl_misoriented", ctl_bam, dup_p_args)
+    ctl_map = vcf_map("i204_dup_ctl_misoriented", ctl_bam, dup_args)
     ctl_diff = sum(1 for k in set(ctl_map) | set(dup_ref) if ctl_map.get(k) != dup_ref.get(k))
-    if ctl_diff < 1:
-        raise AssertionError("Issue #204 (a) control: mis-oriented per-base arrays did not change duplex pileup (vacuous gate)")
+    if ctl_diff < 3:
+        raise AssertionError(
+            f"Issue #204 (a) control: mis-oriented asymmetric-overhang arrays changed only {ctl_diff} variant sites (expected >= 3)"
+        )
     # Un-reversed duplex with `ac`/`bc` present (strand voting + `@PG` agreement) vs staged original.
-    staged_dup = vcf_map("i204_dup_staged", dup_tumor, dup_p_args)
+    staged_dup = vcf_map("i204_dup_staged_vcf", dup_tumor, dup_args)
     t2b_bam, t2b_cram, _ = _i204_project_umi_bam(
         dup_tumor, os.path.join(i204_dir, "dup_t2b_fgbio_acbc"), ref, pg_lines=[bwa_rg, fg_zip, fg_fcr], unrev=True
     )
     for fmt, path in (("bam", t2b_bam), ("cram", t2b_cram)):
-        if vcf_map(f"i204_dup_t2b_{fmt}", path, dup_p_args) != staged_dup:
+        if vcf_map(f"i204_dup_t2b_{fmt}", path, dup_args) != staged_dup:
             raise AssertionError(f"Issue #204 (a) duplex t2b ({fmt.upper()}, ac/bc present) != staged reference")
     # Real samtools-written CRAM must emit zero spurious SAMv1 §1.5 duplicate-tag warnings.
     _, t1_err = _i204_run_capture(p.vdr_bin, ref, os.path.join(i204_dir, "dup_t1_bwaR_zip_rev_filter_noR.cram"), dup_args)
     if "duplicate auxiliary tag" in t1_err:
         raise AssertionError(f"Issue #204 spurious duplicate-tag warning on real samtools CRAM: {t1_err[:500]}")
 
+    # Reheadered simplex SampleA_QGN1 (`cd`/`ce`, no `ac`/`bc`): verifies end-to-end reheadered
+    # decode, length-validity, and BAM == CRAM no-regression parity across @PG topologies (`cigar/parse.rs`
+    # consumes `ad`/`bd`/`ae`/`be`/`ac`/`bc`, while `cd_at`/`ce_at` orientation is locked in `bam_issue204_tests.rs`).
     spe_ref = vcf_map("i204_spe_staged", spe_bam, spe_args, kind="amplicon")
     if len(spe_ref) < 40:
         raise AssertionError(f"Issue #204 simplex SampleA_QGN1 reference too small: {len(spe_ref)}")
@@ -3772,7 +3791,7 @@ def run_issue204_umi_gates(p: "Paths", cache: "RunCache", umi_dir: Path, dup_bed
             if vcf_map(f"i204_spe_{label}_{fmt}", path, spe_args, kind="amplicon") != spe_ref:
                 raise AssertionError(f"Issue #204 (a) simplex SampleA_QGN1 {label} {fmt.upper()} != staged reference")
     if spe_rev_reads < 1000:
-        raise AssertionError(f"Issue #204 simplex SampleA_QGN1 expected >= 1000 @PG-reliant 0x10 cd/ce reads, got {spe_rev_reads}")
+        raise AssertionError(f"Issue #204 simplex SampleA_QGN1 expected >= 1000 reverse-strand cd/ce reads, got {spe_rev_reads}")
 
     # (b) Real clinical duplex TP53 outer (lead_h, trail_h) = (5, 3) hard-clipped projection.
     hc = (5, 3)
@@ -3831,8 +3850,8 @@ def run_issue204_umi_gates(p: "Paths", cache: "RunCache", umi_dir: Path, dup_bed
         raise AssertionError("Issue #204 (c) control: stripping consensus tags did not change calls (vacuous gate)")
 
     print(
-        f"  [PASS Issue #204] (a) 5 @PG topologies x BAM/CRAM == reference (duplex -p {len(dup_ref)} recs, control diff {ctl_diff}, simplex {len(spe_ref)} recs, "
-        f"{spe_rev_reads} @PG-reliant 0x10 simplex reads) | (b) {n_hc} hard-clipped reads, R248Q PASS, mixed-length invalidated | "
+        f"  [PASS Issue #204] (a) 5 @PG topologies x BAM/CRAM == reference (duplex asym-overhang {len(dup_ref)} variant sites, control diff {ctl_diff}, "
+        f"simplex BAM==CRAM parity {len(spe_ref)} recs / {spe_rev_reads} 0x10 cd/ce reads) | (b) {n_hc} hard-clipped reads, R248Q PASS, mixed-length invalidated | "
         f"(c) {n_dup} duplicate-MI reads -> 10 warnings + full invalidation"
     )
     return {
