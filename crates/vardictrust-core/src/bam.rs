@@ -603,13 +603,12 @@ impl DupAuxTagTracker {
         }
     }
 
-    /// Emits at most one (process-wide rate-limited) warning for this record naming `qname` and
-    /// the first duplicated tag; returns `true` iff a consensus tag was duplicated.
-    #[expect(
-        clippy::print_stderr,
-        reason = "Issue #204: SAMv1 §1.5 duplicate-tag corruption must surface by default; the CLI's env_logger filters log::warn! unless RUST_LOG is set"
-    )]
+    /// Emits at most one (process-wide rate-limited) `warning:` line on `stderr` for this record
+    /// naming `qname` and the first duplicated tag (write errors ignored, never panicking per
+    /// `AGENTS.md` §9); returns `true` iff a consensus tag was duplicated.
     fn report(&self, qname: &[u8]) -> bool {
+        use std::io::Write as _;
+
         let Some(tag) = self.first_dup else {
             return false;
         };
@@ -617,7 +616,8 @@ impl DupAuxTagTracker {
         DUP_AUX_TAG_WARN_EVENTS.with(|c| c.set(c.get().saturating_add(1)));
         let n = DUPLICATE_AUX_TAG_WARNINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < MAX_DUPLICATE_AUX_TAG_WARNINGS {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "warning: read {}: duplicate auxiliary tag {} violates SAMv1 §1.5 (each TAG may appear only once per alignment){}",
                 String::from_utf8_lossy(qname),
                 String::from_utf8_lossy(&tag),
@@ -628,7 +628,10 @@ impl DupAuxTagTracker {
                 }
             );
         } else if n == MAX_DUPLICATE_AUX_TAG_WARNINGS {
-            eprintln!("warning: further duplicate auxiliary tag warnings suppressed");
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: further duplicate auxiliary tag warnings suppressed"
+            );
         }
         self.dup_consensus
     }
