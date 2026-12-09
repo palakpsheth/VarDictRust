@@ -298,6 +298,8 @@ samtools sort -@ 8 -o cfdna.duplex.bam consensus.filtered.bam && samtools index 
 vardictrust --preset ctdna --hotspot=builtin-solid -G ref.fa -b cfdna.duplex.bam -N CFDNA --vcf-all-alleles --output cfdna.vcf.gz --tbi panel_0based.bed
 ```
 
+`Switch 42` derives the minus-strand (`0x10`) orientation of per-base consensus tags from the `@PG` chain (walked in `PP:` order): `fgumi zipper` / `fgbio ZipperBams` `--tags-to-reverse` (numeric `ad`/`bd`/`ae`/`be`/`cd`/`ce`) and `--tags-to-revcomp` (`ac`/`bc`) are tracked independently, `fgumi filter` / `FilterConsensusReads` `-R` / `--reverse-per-base-tags` reverses them again (default off), and `fgumi realign` output is genomic. Per-base tags that span hard-clipped bases are sliced to the aligned `SEQ`; tags whose lengths fit neither `SEQ` nor the unclipped read, and any duplicated consensus tag (`SAMv1 §1.5`, reported once per read on stderr), are ignored for that read instead of being guessed ([Issue #204](https://github.com/palakpsheth/VarDictRust/issues/204)). Nils Homer (Fulcrum Genomics) reviewed the fgumi tag handling and reported these defects.
+
 ---
 
 ## 5. Unsupported Legacy `VarDictJava` Options (Fail-Loud Policy)

@@ -547,7 +547,7 @@ Per the [rewrites.bio](https://rewrites.bio) manifesto, we disclose all AI tools
 
 - **AI Systems Used:** Google DeepMind Gemini / Antigravity CLI, Anthropic Claude Code, and Qoder.
 - **Scope of AI Assistance:** Implementation of core Rust modules under human architectural direction, cleanroom Rust statistical and VCF post-filtering routines, test harness engineering, and adversarial differential verification.
-- **Verification Guarantee (Evidence Before Completion):** **Zero** AI-generated code was accepted on model assertion. Every algorithmic component was validated against VarDictJava v1.8.3 across 966 automated Cargo workspace tests (700 core library tests, 110 corpus and modality parity tests, 75 engine behavior tests, 2 amplicon streaming memory tests, 3 CRAM stack tests, 39 CLI tests, and 37 CLI integration binary tests) enforcing a `>= 90%` line-coverage gate (`cargo-llvm-cov`), 37 harness diagnostic self-tests (25 shell tests and 12 Python test suites), the 92-case integration corpus, 10 slice fixtures, 18 multi-modal slices across 6 cohorts, the 89-job 12-cell full-corpus sweep, and multi-gigabyte public benchmarks (SEQC2, GIAB HG008, GIAB HG002, GIAB HG005, GIAB NA24385 b37) under float tolerance $\varepsilon = 10^{-6}$, with reproducibility documented in [`docs/testing/test-matrix-and-ci-audit.md`](docs/testing/test-matrix-and-ci-audit.md) and workflow skills in [`.agents/skills/`](AGENTS.md#19-repository-specific-agent-skills).
+- **Verification Guarantee (Evidence Before Completion):** **Zero** AI-generated code was accepted on model assertion. Every algorithmic component was validated against VarDictJava v1.8.3 across 981 automated Cargo workspace tests (714 core library tests, 110 corpus and modality parity tests, 76 engine behavior tests, 2 amplicon streaming memory tests, 3 CRAM stack tests, 39 CLI tests, and 37 CLI integration binary tests) enforcing a `>= 90%` line-coverage gate (`cargo-llvm-cov`), 37 harness diagnostic self-tests (25 shell tests and 12 Python test suites), the 92-case integration corpus, 10 slice fixtures, 18 multi-modal slices across 6 cohorts, the 89-job 12-cell full-corpus sweep, and multi-gigabyte public benchmarks (SEQC2, GIAB HG008, GIAB HG002, GIAB HG005, GIAB NA24385 b37) under float tolerance $\varepsilon = 10^{-6}$, with reproducibility documented in [`docs/testing/test-matrix-and-ci-audit.md`](docs/testing/test-matrix-and-ci-audit.md) and workflow skills in [`.agents/skills/`](AGENTS.md#19-repository-specific-agent-skills).
 
 ---
 
@@ -606,6 +606,10 @@ If you use VarDictRust in published research, cite both Lai et al. (2016) and th
 }
 ```
 Full citation metadata is available in [`CITATION.cff`](CITATION.cff).
+
+### Acknowledgments
+
+We thank Nils Homer ([Fulcrum Genomics](https://fulcrumgenomics.com)), who reviewed the fgumi tag handling in `Switch 42` (`consensus_bam_compat`) and reported the `@PG` orientation, hard-clipped per-base tag, and duplicate auxiliary tag defects fixed in [Issue #204](https://github.com/palakpsheth/VarDictRust/issues/204). Any remaining errors are our own.
 
 ### Methodological, Specification & Dataset Citations (`--compat=off` & Clinical Opt-In Modules)
 
