@@ -24975,3 +24975,273 @@ mod vcf_all_alleles_and_compat_off {
         );
     }
 }
+
+/// Issue #204 (`Switch 42` `consensus_bam_compat`) end-to-end gates on verbatim real duplex reads.
+mod issue204_switch42_consensus_tags {
+    use super::*;
+    use noodles::sam::alignment::io::Write as _;
+    use vardictrust_core::config::{
+        CompatProfile, OrientationBiasConfig, OrientationBiasMode, COMPAT_OFF, COMPAT_V1_1,
+        COMPAT_VARDICTJAVA_1_8_3,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        /// `5H..M3H` with full-length (`lead_h + seq_len + trail_h`) per-base tags.
+        HardClipFull,
+        /// `5H..M3H` with per-base tags sliced to `SEQ`.
+        HardClipTrim,
+        /// `5H..M3H` with `ad` full-length but `bd` sliced (mixed lengths).
+        HardClipMixed,
+        /// Un-clipped read carrying a verbatim duplicate `MI` tag (`SAMv1 §1.5`).
+        DuplicateMi,
+    }
+
+    const LEAD: usize = 5;
+    const TRAIL: usize = 3;
+    /// `chr17:7669304` is the CRISPR-DS Cas9 cut site: forward duplex reads *start* there, so
+    /// clipping must never remove that base (the projection would delete the variant itself).
+    const PROTECTED_POS1: usize = 7_669_304;
+
+    fn project(line: &str, mode: Mode) -> String {
+        let src: Vec<&str> = line.split('\t').collect();
+        let mut cols: Vec<String> = src.iter().take(11).map(|s| (*s).to_string()).collect();
+        let n = cols[9].len();
+        let m: usize = cols[5].trim_end_matches('M').parse().expect("pure-M CIGAR");
+        assert_eq!(m, n, "fixture reads are pure-M");
+        let pos: usize = cols[3].parse().unwrap();
+        let end = pos + n - 1;
+        let protected = (pos..pos + LEAD).contains(&PROTECTED_POS1)
+            || (end + 1 - TRAIL..=end).contains(&PROTECTED_POS1);
+        let clip = !matches!(mode, Mode::DuplicateMi) && !protected;
+        if clip {
+            cols[3] = (cols[3].parse::<usize>().unwrap() + LEAD).to_string();
+            cols[5] = format!("{LEAD}H{}M{TRAIL}H", n - LEAD - TRAIL);
+            cols[9] = cols[9][LEAD..n - TRAIL].to_string();
+            cols[10] = cols[10][LEAD..n - TRAIL].to_string();
+        }
+        for t in &src[11..] {
+            let key = &t[..2];
+            if clip && matches!(key, "MD" | "MC") {
+                continue;
+            }
+            let numeric = matches!(key, "ad" | "bd" | "ae" | "be" | "cd" | "ce");
+            let slice = clip
+                && match mode {
+                    Mode::HardClipTrim => true,
+                    Mode::HardClipMixed => key == "bd",
+                    _ => false,
+                };
+            if numeric && matches!(mode, Mode::HardClipMixed) && key == "bd" && !clip {
+                // Un-clipped (protected) read: truncate `bd` so lengths are mixed all the same.
+                let mut v: Vec<&str> = t.split(',').collect();
+                v.truncate(v.len() - TRAIL);
+                cols.push(v.join(","));
+            } else if numeric && slice {
+                let (prefix, vals) = t.split_at(t.find(',').unwrap());
+                let v: Vec<&str> = vals[1..].split(',').collect();
+                cols.push(format!("{prefix},{}", v[LEAD..v.len() - TRAIL].join(",")));
+            } else if matches!(key, "ac" | "bc") && slice {
+                let s = &t[5..];
+                cols.push(format!("{key}:Z:{}", &s[LEAD..s.len() - TRAIL]));
+            } else {
+                cols.push((*t).to_string());
+            }
+        }
+        if matches!(mode, Mode::DuplicateMi) {
+            let mi = src[11..]
+                .iter()
+                .find(|t| t.starts_with("MI:"))
+                .expect("MI tag");
+            cols.push((*mi).to_string());
+        }
+        cols.join("\t")
+    }
+
+    /// Writes verbatim (duplicate-preserving) SAM records shifted onto the local window as an
+    /// indexed BAM via raw `noodles::sam::Record` (never `RecordBuf`, which collapses duplicates).
+    fn write_raw_shifted_bam(
+        dir: &std::path::Path,
+        stem: &str,
+        ref_win: &common::RealLocusRef,
+        lines: &[String],
+    ) -> std::path::PathBuf {
+        let offset = ref_win.start1 - 1;
+        let ref_len = ref_win.seq.len();
+        let mut rows: Vec<(usize, String)> = lines
+            .iter()
+            .map(|l| {
+                let mut cols: Vec<String> = l.split('\t').map(str::to_string).collect();
+                let pos = cols[3].parse::<usize>().unwrap() - offset;
+                cols[3] = pos.to_string();
+                let pnext: usize = cols[7].parse().unwrap_or(0);
+                if pnext > 0 {
+                    cols[7] = pnext.saturating_sub(offset).clamp(1, ref_len).to_string();
+                }
+                (pos, cols.join("\t"))
+            })
+            .collect();
+        rows.sort_by_key(|(p, _)| *p);
+        let mut sam = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:{}\tLN:{ref_len}\n@RG\tID:A\tSM:SAMPLE\n",
+            ref_win.chrom
+        );
+        for (_, r) in &rows {
+            sam.push_str(r);
+            sam.push('\n');
+        }
+        let mut reader = noodles::sam::io::Reader::new(std::io::Cursor::new(sam.into_bytes()));
+        let header = reader.read_header().unwrap();
+        let bam_path = dir.join(format!("{stem}.bam"));
+        let mut bw = noodles::bam::io::Writer::new(fs::File::create(&bam_path).unwrap());
+        bw.write_header(&header).unwrap();
+        for r in reader.records() {
+            bw.write_alignment_record(&header, &r.unwrap()).unwrap();
+        }
+        bw.try_finish().unwrap();
+        let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+            panic!("expected BAI");
+        };
+        noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        bam_path
+    }
+
+    fn row_61(vcf: &str) -> String {
+        extract_variants(vcf)
+            .into_iter()
+            .find(|r| r.starts_with("chr17\t61\t.\tA\tT\t"))
+            .unwrap_or_else(|| panic!("chr17:61 A>T missing:\n{vcf}"))
+    }
+
+    fn sob(row: &str) -> String {
+        row.split([';', '\t'])
+            .find_map(|kv| kv.strip_prefix("SOB="))
+            .expect("SOB")
+            .to_string()
+    }
+
+    /// Real-data provenance: ENA `PRJNA412416` `SRR6109255` (`PF1` CRISPR-DS *TP53* duplex,
+    /// `fgumi 0.9.0`) `tp53_7669304` (`GRCh38` `chr17:7669244-7669844`, local `61` ==
+    /// `chr17:7669304 A>T`): 20 verbatim `FLAG=99` duplex reads with per-base `ad`/`bd`/`ae`/`be`/
+    /// `ac`/`bc` (10 `FLAG=99` reads starting at the cut site + 10 `FLAG=147` mates), projected onto
+    /// outer hard clips (`5H..M3H`, as written without `bwa mem -Y`; reads whose clipped bases would
+    /// remove the cut-site base stay un-clipped), mixed per-base lengths, and duplicate `MI` tags. Default `--compat=vardictjava` and
+    /// `--compat=v1.1` (Switch 42 off) must be byte-identical across projections; under
+    /// `--compat=off` hard-clipped full-length tags must equal SEQ-sliced tags, while mixed lengths
+    /// and duplicate consensus tags drop duplex rescue (no scalar `aD`/`bD` fallback).
+    #[test]
+    fn issue204_hard_clip_mixed_length_and_duplicate_mi_parity_and_compat_off() {
+        let dir = TempDir::new().unwrap();
+        let loci = common::v120_real_loci();
+        let ref_win = loci.refs.get("tp53_7669304").expect("tp53_7669304 ref");
+        let reads: Vec<String> = loci
+            .sam_groups
+            .get("tp53_7669304")
+            .unwrap()
+            .iter()
+            .map(|l| {
+                l.split('\t')
+                    .filter(|t| !t.starts_with("RG:Z:"))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect();
+        let read_refs: Vec<&str> = reads.iter().map(String::as_str).collect();
+        let (fa, orig_bam) =
+            common::write_v120_shifted_fasta_and_bam(dir.path(), "i204_orig", ref_win, &read_refs);
+        let mk = |stem: &str, mode: Mode| {
+            let lines: Vec<String> = reads.iter().map(|l| project(l, mode)).collect();
+            write_raw_shifted_bam(dir.path(), stem, ref_win, &lines)
+        };
+        let hc_full = mk("i204_hc_full", Mode::HardClipFull);
+        let hc_trim = mk("i204_hc_trim", Mode::HardClipTrim);
+        let hc_mixed = mk("i204_hc_mixed", Mode::HardClipMixed);
+        let n_clipped = reads
+            .iter()
+            .filter(|l| project(l, Mode::HardClipFull).contains("5H"))
+            .count();
+        assert!(
+            n_clipped >= 5,
+            "expected >= 5 hard-clipped mates, got {n_clipped}"
+        );
+        let dup_mi = mk("i204_dup_mi", Mode::DuplicateMi);
+
+        let base = Config {
+            reference: fa.to_string_lossy().into_owned(),
+            sample: "PF1_7669".to_string(),
+            sample_explicit: true,
+            region: Some("chr17:50-80".to_string()),
+            realign: 0,
+            read_pos: 0.0,
+            vcf_pstd_filter: false,
+            min_reads: 2,
+            freq: 0.01,
+            af_threshold: 0.01,
+            orientation_bias: Some(OrientationBiasConfig {
+                max_af: 0.80,
+                min_sob: 0.80,
+                max_obp: 0.05,
+                mode: OrientationBiasMode::Fixed,
+            }),
+            ..Config::default()
+        };
+        let run = |bam: &std::path::Path, compat: CompatProfile| {
+            run_core_vcf(&Config {
+                bam: bam.to_string_lossy().into_owned(),
+                compat,
+                ..base.clone()
+            })
+            .expect("VCF")
+        };
+
+        for (label, compat) in [
+            ("vardictjava", COMPAT_VARDICTJAVA_1_8_3),
+            ("v1.1", COMPAT_V1_1),
+        ] {
+            let orig = run(&orig_bam, compat);
+            assert_eq!(
+                extract_variants(&orig),
+                extract_variants(&run(&dup_mi, compat)),
+                "{label}: duplicate MI must not change Switch-42-off output"
+            );
+            let full = extract_variants(&run(&hc_full, compat));
+            assert_eq!(
+                full,
+                extract_variants(&run(&hc_trim, compat)),
+                "{label}: trim"
+            );
+            assert_eq!(
+                full,
+                extract_variants(&run(&hc_mixed, compat)),
+                "{label}: mixed"
+            );
+        }
+
+        let off_orig = row_61(&run(&orig_bam, COMPAT_OFF));
+        let off_full_vcf = run(&hc_full, COMPAT_OFF);
+        let off_full = row_61(&off_full_vcf);
+        assert_eq!(
+            extract_variants(&off_full_vcf),
+            extract_variants(&run(&hc_trim, COMPAT_OFF)),
+            "hard-clipped full-length per-base tags must equal SEQ-sliced tags"
+        );
+        assert_eq!(sob(&off_orig), "0", "{off_orig}");
+        assert_eq!(
+            sob(&off_full),
+            "0",
+            "hard-clipped duplex rescue lost: {off_full}"
+        );
+        let off_mixed = row_61(&run(&hc_mixed, COMPAT_OFF));
+        assert_eq!(
+            sob(&off_mixed),
+            "1",
+            "mixed per-base lengths must not fall back to scalar aD/bD duplex: {off_mixed}"
+        );
+        let off_dup = row_61(&run(&dup_mi, COMPAT_OFF));
+        assert_eq!(
+            sob(&off_dup),
+            "1",
+            "duplicate MI must invalidate all consensus state: {off_dup}"
+        );
+    }
+}
