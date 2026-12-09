@@ -5743,12 +5743,32 @@ def run_suite_v120(
             f"Issue #199 Switch 56 zeroed-normal indel StrongSomatic promotion failed: "
             f"hg008=({h8_v12_m.get(h8_sw56_k)}, {h8_v13_m.get(h8_sw56_k)}), colo=({colo_v12_m.get(colo_sw56_k)}, {colo_v13_m.get(colo_sw56_k)})"
         )
-    for sv_k, sv_c13 in s_v13_m.items():
-        if sv_k[3].startswith("<") and sv_k in s_v12_m:
-            st12 = dict(x.split("=", 1) for x in s_v12_m[sv_k][7].split(";") if "=" in x).get("STATUS")
-            st13 = dict(x.split("=", 1) for x in sv_c13[7].split(";") if "=" in x).get("STATUS")
-            if st12 != st13:
-                raise AssertionError(f"Issue #199 Switch 56 unexpectedly altered symbolic SV STATUS at {sv_k}: {st12} -> {st13}")
+    def _index_symbolic_svs(vcf_text: str) -> dict[tuple[str, int, str, str, str], str]:
+        sv_map: dict[tuple[str, int, str, str, str], str] = {}
+        for ln in vcf_text.splitlines():
+            if not ln or ln.startswith("#"):
+                continue
+            cols = ln.split("\t")
+            if cols[4].startswith("<"):
+                info = dict(x.split("=", 1) for x in cols[7].split(";") if "=" in x)
+                sv_map[(cols[0], int(cols[1]), info.get("END", ""), cols[3], cols[4])] = info.get("STATUS", "")
+        return sv_map
+
+    sv_v12_map = _index_symbolic_svs(seqc2_v12_txt)
+    sv_v13_map = _index_symbolic_svs(seqc2_v13_tiled_txt)
+    sv_checked = 0
+    for sv_k in sorted(set(sv_v12_map) & set(sv_v13_map)):
+        if not sv_k[2] or not sv_v12_map[sv_k]:
+            raise AssertionError(f"Issue #199 symbolic SV missing INFO/END or STATUS at {sv_k}")
+        if sv_v12_map[sv_k] != sv_v13_map[sv_k]:
+            raise AssertionError(
+                f"Issue #199 Switch 56 unexpectedly altered symbolic SV STATUS at {sv_k}: {sv_v12_map[sv_k]} -> {sv_v13_map[sv_k]}"
+            )
+        sv_checked += 1
+    if sv_checked < 2 or not set(sv_v12_map).issubset(set(sv_v13_map)):
+        raise AssertionError(
+            f"Issue #199 Switch 56 symbolic SV check vacuous or altered v1.2 SV key set: checked={sv_checked}, v12={sv_v12_map}, v13={sv_v13_map}"
+        )
 
     with metrics_lock:
         metrics["v120"] = {

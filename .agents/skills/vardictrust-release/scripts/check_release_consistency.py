@@ -828,59 +828,10 @@ def check_pre_tag_surfaces(
             f"{lic_rel} must remain pure MIT without copyleft dual-licensing",
             errors,
         )
-    # Key Bioconda and nf-core recipe license checks on each recipe's own pinned
+    # Key Bioconda and nf-core recipe license/description checks on each recipe's own pinned
     # package version so `--version 1.1.0 --phase pre-tag` succeeds while Phase 3A/3B
-    # recipes are still legitimately pinned to 1.0.10 (palakpsheth/VarDictRust#156).
-    bioconda_meta_rel = "packaging/bioconda/recipes/vardictrust/meta.yaml"
-    bioconda_meta_text = read_text(repo_root, bioconda_meta_rel, errors)
-    bioconda_ver_m = (
-        re.search(r'\{%\s*set\s+version\s*=\s*"([^"]+)"\s*%\}', bioconda_meta_text)
-        if bioconda_meta_text
-        else None
-    )
-    bioconda_pin_ver = bioconda_ver_m.group(1) if bioconda_ver_m else version
-    bioconda_ver_tuple = _parse_semver_core(bioconda_pin_ver)
-    if bioconda_ver_tuple is None:
-        errors.append(
-            f"{bioconda_meta_rel}: invalid pinned SemVer version {bioconda_pin_ver!r}"
-        )
-    elif bioconda_ver_tuple < (1, 1, 0):
-        require_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"^\s*license:\s*MIT AND GPL-2\.0-or-later\s*$",
-            f"Bioconda meta.yaml license == MIT AND GPL-2.0-or-later while pinned to {bioconda_pin_ver} (< 1.1.0)",
-            errors,
-        )
-        require_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"^\s*license_family:\s*GPL2\s*$",
-            f"Bioconda meta.yaml license_family == GPL2 while pinned to {bioconda_pin_ver} (< 1.1.0)",
-            errors,
-        )
-    else:
-        require_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"^\s*license:\s*MIT\s*$",
-            "Bioconda meta.yaml license == MIT for 1.1.0+",
-            errors,
-        )
-        require_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"^\s*license_family:\s*MIT\s*$",
-            "Bioconda meta.yaml license_family == MIT for 1.1.0+",
-            errors,
-        )
-        forbid_regex(
-            repo_root,
-            bioconda_meta_rel,
-            r"GPL-2\.0|GPL-2\.0-or-later|GPL2",
-            f"{bioconda_meta_rel} must be pure MIT without copyleft dual-licensing for 1.1.0+",
-            errors,
-        )
+    # recipes are still legitimately pinned to an earlier release (palakpsheth/VarDictRust#156).
+    check_bioconda_meta_surface(repo_root, version, errors)
 
     nfcore_meta_rel = "packaging/nf-core/modules/vardictrust/meta.yml"
     nfcore_env_text = read_text(
@@ -1350,7 +1301,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 96-flag / 7-group, 53-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 96-flag / 7-group, 56-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
@@ -1668,6 +1619,83 @@ def check_evidence_and_fingerprints(
                 errors.append(
                     f"benchmarks/evidence/{fname}: sha256 {actual_sha} != omnibus table {expected_sha}"
                 )
+
+
+def check_bioconda_meta_surface(
+    repo_root: Path, version: str, errors: list[str]
+) -> None:
+    bioconda_meta_rel = "packaging/bioconda/recipes/vardictrust/meta.yaml"
+    bioconda_meta_text = read_text(repo_root, bioconda_meta_rel, errors)
+    bioconda_ver_m = (
+        re.search(r'\{%\s*set\s+version\s*=\s*"([^"]+)"\s*%\}', bioconda_meta_text)
+        if bioconda_meta_text
+        else None
+    )
+    bioconda_pin_ver = bioconda_ver_m.group(1) if bioconda_ver_m else version
+    bioconda_ver_tuple = _parse_semver_core(bioconda_pin_ver)
+    if bioconda_ver_tuple is None:
+        errors.append(
+            f"{bioconda_meta_rel}: invalid pinned SemVer version {bioconda_pin_ver!r}"
+        )
+    elif bioconda_ver_tuple < (1, 1, 0):
+        require_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"^\s*license:\s*MIT AND GPL-2\.0-or-later\s*$",
+            f"Bioconda meta.yaml license == MIT AND GPL-2.0-or-later while pinned to {bioconda_pin_ver} (< 1.1.0)",
+            errors,
+        )
+        require_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"^\s*license_family:\s*GPL2\s*$",
+            f"Bioconda meta.yaml license_family == GPL2 while pinned to {bioconda_pin_ver} (< 1.1.0)",
+            errors,
+        )
+    else:
+        require_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"^\s*license:\s*MIT\s*$",
+            "Bioconda meta.yaml license == MIT for 1.1.0+",
+            errors,
+        )
+        require_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"^\s*license_family:\s*MIT\s*$",
+            "Bioconda meta.yaml license_family == MIT for 1.1.0+",
+            errors,
+        )
+        forbid_regex(
+            repo_root,
+            bioconda_meta_rel,
+            r"GPL-2\.0|GPL-2\.0-or-later|GPL2",
+            f"{bioconda_meta_rel} must be pure MIT without copyleft dual-licensing for 1.1.0+",
+            errors,
+        )
+        if bioconda_ver_tuple >= (1, 3, 0):
+            require_regex(
+                repo_root,
+                bioconda_meta_rel,
+                rf"\({EXPECTED_COMPAT_SWITCH_COUNT}\s+switches\)",
+                f"Bioconda meta.yaml description documents ({EXPECTED_COMPAT_SWITCH_COUNT} switches) for 1.3.0+",
+                errors,
+            )
+            require_regex(
+                repo_root,
+                bioconda_meta_rel,
+                r"\(--compat=v1\.1\|v1\.2\|v1\.3\|off\)",
+                "Bioconda meta.yaml description documents (--compat=v1.1|v1.2|v1.3|off) for 1.3.0+",
+                errors,
+            )
+            forbid_regex(
+                repo_root,
+                bioconda_meta_rel,
+                r"\(53\s+switches\)|\(--compat=v1\.1\|v1\.2\|off\)",
+                f"{bioconda_meta_rel} must not retain stale (53 switches) or (--compat=v1.1|v1.2|off) for 1.3.0+",
+                errors,
+            )
 
 
 def check_downstream_phases(

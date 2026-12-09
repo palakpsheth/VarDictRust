@@ -8882,7 +8882,7 @@ mod vcf_all_alleles_and_compat_off {
             matches!(err_compat, VardictError::Parse(_))
                 && err_compat
                     .to_string()
-                    .contains("--preset requires --compat=v1.1|v1.2|off"),
+                    .contains("--preset requires --compat=v1.1|v1.2|v1.3|off"),
             "unexpected error: {err_compat}"
         );
         let mut hdr_sink = Vec::new();
@@ -24843,49 +24843,68 @@ mod vcf_all_alleles_and_compat_off {
                 None,
             ));
         }
-        // Locus 1 (`pos 145`): zeroed-normal somatic deletion (`VD_N = 1`, `Q14 < 22.5` -> `is_noise == true` -> `StrongSomatic` in v1.3, `LikelySomatic` in v1.2)
-        // Locus 2 (`pos 165`): genuine non-noise normal deletion (`VD_N = 2`, `Q37 >= 22.5` -> `is_noise == false` -> must NOT promote to `StrongSomatic`!)
-        let mk_som_del = |name: &str, s_pos: usize, del_pos: usize, rev: bool, q: u8| {
-            let m1 = del_pos - s_pos;
-            let m2 = 86 - m1;
-            let mut seq = Vec::with_capacity(86);
-            seq.extend_from_slice(&ref_seq[s_pos - 1..del_pos - 1]);
-            seq.extend_from_slice(&ref_seq[del_pos + 3..del_pos + 3 + m2]);
-            mk_contig_rec(
-                name,
-                0,
-                if rev {
-                    Flags::REVERSE_COMPLEMENTED
-                } else {
-                    Flags::empty()
-                },
-                s_pos,
-                &[(m1, Kind::Match), (4, Kind::Deletion), (m2, Kind::Match)],
-                seq,
-                vec![q; 86],
-                None,
-            )
-        };
+        // Locus 1 (`pos 145`): zeroed-normal somatic deletion (`4D < sv_min_len=10`, `VD_N = 1`, `Q14 < 22.5` -> `is_noise == true` -> `StrongSomatic` in v1.3, `LikelySomatic` in v1.2)
+        // Locus 2 (`pos 165`): genuine non-noise normal deletion (`4D < sv_min_len=10`, `VD_N = 2`, `Q37 >= 22.5` -> `is_noise == false` -> must NOT promote to `StrongSomatic`!)
+        // Locus 3 (`pos 118`): symbolic `<DEL>` SV (`12D >= sv_min_len=10`, `VD_N = 1`, `Q14 < 22.5` -> `is_noise == true` zeroes normal `VD_N` to `0`,
+        //                      but `var_allele == "<DEL>"` contains `'<'`, so Switch 56 MUST keep `STATUS=LikelySomatic` in v1.3!)
+        let mk_som_del_len =
+            |name: &str, s_pos: usize, del_pos: usize, del_len: usize, rev: bool, q: u8| {
+                let m1 = del_pos - s_pos;
+                let qlen = 90 - del_len;
+                let m2 = qlen - m1;
+                let mut seq = Vec::with_capacity(qlen);
+                seq.extend_from_slice(&ref_seq[s_pos - 1..del_pos - 1]);
+                seq.extend_from_slice(&ref_seq[del_pos - 1 + del_len..del_pos - 1 + del_len + m2]);
+                mk_contig_rec(
+                    name,
+                    0,
+                    if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    s_pos,
+                    &[
+                        (m1, Kind::Match),
+                        (del_len, Kind::Deletion),
+                        (m2, Kind::Match),
+                    ],
+                    seq,
+                    vec![q; qlen],
+                    None,
+                )
+            };
         for k in 0..6usize {
             let rev = k % 2 == 1;
-            som_t.push(mk_som_del(
-                &format!("s56_t_d1_{k}"),
+            som_t.push(mk_som_del_len(
+                &format!("s56_t_sv_{k}"),
                 100 + (k % 5),
-                145,
+                118,
+                12,
                 rev,
                 37,
             ));
-            som_t.push(mk_som_del(
+            som_t.push(mk_som_del_len(
+                &format!("s56_t_d1_{k}"),
+                100 + (k % 5),
+                145,
+                4,
+                rev,
+                37,
+            ));
+            som_t.push(mk_som_del_len(
                 &format!("s56_t_d2_{k}"),
                 100 + (k % 5),
                 165,
+                4,
                 rev,
                 37,
             ));
         }
-        som_n.push(mk_som_del("s56_n_noise_d1", 101, 145, false, 14));
-        som_n.push(mk_som_del("s56_n_real_d2_0", 101, 165, false, 37));
-        som_n.push(mk_som_del("s56_n_real_d2_1", 102, 165, true, 37));
+        som_n.push(mk_som_del_len("s56_n_noise_sv", 101, 118, 12, false, 14));
+        som_n.push(mk_som_del_len("s56_n_noise_d1", 101, 145, 4, false, 14));
+        som_n.push(mk_som_del_len("s56_n_real_d2_0", 101, 165, 4, false, 37));
+        som_n.push(mk_som_del_len("s56_n_real_d2_1", 102, 165, 4, true, 37));
 
         som_t.sort_by_key(|r| r.alignment_start().unwrap().get());
         som_n.sort_by_key(|r| r.alignment_start().unwrap().get());
@@ -24902,6 +24921,7 @@ mod vcf_all_alleles_and_compat_off {
             sample: "T199|N199".to_string(),
             sample_explicit: true,
             region: Some("chr17:95-190".to_string()),
+            sv_min_len: 10,
             fisher: true,
             min_reads: 2,
             freq: 0.01,
@@ -24915,20 +24935,43 @@ mod vcf_all_alleles_and_compat_off {
         assert!(
             som_v12
                 .iter()
-                .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=LikelySomatic;"))
+                .any(|r| !r.contains("\t<DEL>\t")
+                    && r.contains(";TYPE=Deletion;")
+                    && r.contains("\tSTATUS=LikelySomatic;"))
                 && !som_v12
                     .iter()
-                    .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=StrongSomatic;")),
-            "frozen COMPAT_V1_2 must keep zeroed-normal deletion as LikelySomatic:\n{som_v12:?}"
+                    .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=StrongSomatic;"))
+                && som_v12.iter().any(|r| {
+                    let cols: Vec<&str> = r.split('\t').collect();
+                    let norm_vd = cols.get(10).and_then(|f| f.split(':').nth(2));
+                    r.contains("\t<DEL>\t")
+                        && r.contains("STATUS=LikelySomatic;")
+                        && norm_vd == Some("0")
+                }),
+            "frozen COMPAT_V1_2 must keep both zeroed-normal concrete deletion and zeroed-normal symbolic <DEL> as LikelySomatic:\n{som_v12:?}"
         );
         assert!(
             som_v13
                 .iter()
-                .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=StrongSomatic;"))
+                .any(|r| !r.contains("\t<DEL>\t")
+                    && r.contains(";TYPE=Deletion;")
+                    && r.contains("\tSTATUS=StrongSomatic;"))
                 && som_v13
                     .iter()
-                    .any(|r| r.contains(";TYPE=Deletion;") && r.contains("\tSTATUS=Germline;")),
-            "COMPAT_V1_3 must promote zeroed-normal deletion to StrongSomatic while keeping VD_N=2 Q37 carrier Germline:\n{som_v13:?}"
+                    .any(|r| !r.contains("\t<DEL>\t")
+                        && r.contains(";TYPE=Deletion;")
+                        && r.contains("\tSTATUS=Germline;"))
+                && som_v13.iter().any(|r| {
+                    let cols: Vec<&str> = r.split('\t').collect();
+                    let norm_vd = cols.get(10).and_then(|f| f.split(':').nth(2));
+                    r.contains("\t<DEL>\t")
+                        && r.contains("STATUS=LikelySomatic;")
+                        && norm_vd == Some("0")
+                })
+                && !som_v13
+                    .iter()
+                    .any(|r| r.contains("\t<DEL>\t") && r.contains("STATUS=StrongSomatic;")),
+            "COMPAT_V1_3 must promote zeroed-normal concrete deletion to StrongSomatic while keeping VD_N=2 Q37 carrier Germline and excluding zeroed-normal symbolic <DEL> SV (stays LikelySomatic):\n{som_v13:?}"
         );
     }
 }

@@ -6069,8 +6069,8 @@ pub fn strip_outer_positive_hard_clips_and_pads(elements: &mut Vec<(u32, CigarKi
 /// and trailing `>= 10S`, `Patterns.java:161`, `CigarParser.java:296-299`) and is not
 /// rescued by Switch 54 (`CompatProfile::cigar_rescue_anchored_dual_sclip`, `Issue #199`).
 ///
-/// Called identically from `CigarParser::parse_cigar_record`, `scan_multi_tile_max_read_lengths`
-/// (`replay_prescan_candidate`), and `complex_ref::prepare_complex_ref_read` to preserve
+/// Called identically from `CigarParser::parse_cigar`, `scan_multi_tile_max_read_lengths`
+/// (`replay_prescan_candidate`), and `complex_ref::gate_and_realign_record` to preserve
 /// `Tiled == Untiled` and `M_conflict` reference-depth invariance.
 #[inline]
 pub(crate) fn should_drop_bilateral_soft_clip(
@@ -6092,25 +6092,26 @@ pub(crate) fn should_drop_bilateral_soft_clip(
         return true;
     }
     let include_eqx = config.compat.eqx_cigar_read_length;
-    let mut aligned_mx = 0u32;
-    let mut total_len_mis = 0u32;
+    let mut aligned_mx = 0u64;
+    let mut total_len_mis = 0u64;
     for &(len, kind) in cigar_elements {
+        let len64 = u64::from(len);
         match kind {
             CigarKind::Match => {
-                aligned_mx = aligned_mx.saturating_add(len);
-                total_len_mis = total_len_mis.saturating_add(len);
+                aligned_mx = aligned_mx.saturating_add(len64);
+                total_len_mis = total_len_mis.saturating_add(len64);
             }
             CigarKind::SequenceMatch | CigarKind::SequenceMismatch if include_eqx => {
-                aligned_mx = aligned_mx.saturating_add(len);
-                total_len_mis = total_len_mis.saturating_add(len);
+                aligned_mx = aligned_mx.saturating_add(len64);
+                total_len_mis = total_len_mis.saturating_add(len64);
             }
             CigarKind::Insertion | CigarKind::SoftClip => {
-                total_len_mis = total_len_mis.saturating_add(len);
+                total_len_mis = total_len_mis.saturating_add(len64);
             }
             _ => {}
         }
     }
-    let min_anchored = config.minmatch.max(25);
+    let min_anchored = u64::from(config.minmatch.max(25));
     !(aligned_mx >= min_anchored && aligned_mx.saturating_mul(2) >= total_len_mis)
 }
 

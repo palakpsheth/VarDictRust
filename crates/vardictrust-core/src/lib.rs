@@ -2491,9 +2491,6 @@ fn replay_prescan_candidate(
         }
     }
 
-    if strip_outer_hp {
-        crate::cigar::parse::strip_outer_positive_hard_clips_and_pads(cigar_elements);
-    }
     if crate::cigar::parse::should_drop_bilateral_soft_clip(config, cigar_elements) {
         return Ok(());
     }
@@ -6086,7 +6083,7 @@ fn resolve_effective_config(
         && effective.compat.target == crate::config::CompatTarget::VardictJava183
     {
         return Err(VardictError::Parse(
-            "Conflicting configuration: --preset requires --compat=v1.1|v1.2|off and cannot be combined with --parity or --compat=vardictjava"
+            "Conflicting configuration: --preset requires --compat=v1.1|v1.2|v1.3|off and cannot be combined with --parity or --compat=vardictjava"
                 .to_string(),
         ));
     }
@@ -17668,6 +17665,250 @@ mod tests {
         assert_eq!(
             cur_max, 140,
             "outer 25H/10P must be trimmed before CigarModifier under COMPAT_OFF"
+        );
+
+        // 3. Switch 54 + Switch 22 `Tiled == Untiled` post-`CigarModifier` pad invariance:
+        //    When `CigarModifier` (`realign == 1`) strips a leading `1D` from `1D5P60S40M60S` or a
+        //    chimeric leading `15S` from `15S5P60S40M60S`, it yields `"5P60S40M60S"`. Neither
+        //    `CigarParser::parse_cigar` nor `complex_ref::gate_and_realign_record` re-strips outer
+        //    `H`/`P` post-`CigarModifier`, so `replay_prescan_candidate` MUST ALSO keep `"5P60S40M60S"`
+        //    (`cur_max` advances from `100` to `160`) and preserve `Tiled == Untiled` byte-for-byte!
+        let rc_nt = |b: u8| -> u8 {
+            match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            }
+        };
+        let rc_slice = |s: &[u8]| -> Vec<u8> { s.iter().rev().map(|&b| rc_nt(b)).collect() };
+
+        for compat in [crate::config::COMPAT_V1_3, crate::config::COMPAT_OFF] {
+            let cfg_p = crate::config::Config {
+                reference: ref_fa.to_string_lossy().into_owned(),
+                realign: 1,
+                compat,
+                ..Default::default()
+            };
+            // (a) `1D5P60S40M60S` at 1-based `pos = 40` (`40M` matches `ref_seq[40..80]` after `1D` at `40`):
+            let d_pad_cigar = [
+                (1, CigarKind::Deletion),
+                (5, CigarKind::Pad),
+                (60, CigarKind::SoftClip),
+                (40, CigarKind::Match),
+                (60, CigarKind::SoftClip),
+            ];
+            let mut d_pad_seq = Vec::with_capacity(160);
+            d_pad_seq.extend(std::iter::repeat_n(b'A', 60));
+            d_pad_seq.extend_from_slice(&ref_seq[40..80]);
+            d_pad_seq.extend(std::iter::repeat_n(b'C', 60));
+            let mut d_pad_qual = vec![37u8; 160];
+            let mut cur_max_d = 100i32;
+            replay_prescan_candidate(
+                0,
+                1,
+                40,
+                81,
+                1,
+                false,
+                &d_pad_cigar,
+                &mut d_pad_seq.clone(),
+                &mut d_pad_qual,
+                &[],
+                &tiles,
+                &mut [Vec::new()],
+                &mut cur_max_d,
+                &mut BoundedParentRefScanner::new(&reg, &chr_lens, &cfg_p),
+                &mut Vec::new(),
+                &mut String::new(),
+                &cfg_p,
+            )
+            .unwrap();
+            assert_eq!(
+                cur_max_d, 160,
+                "1D5P60S40M60S must not be double-stripped post-CigarModifier in prescan ({:?})",
+                compat.target
+            );
+
+            // (b) Chimeric `15S5P60S40M60S` at 1-based `pos = 50` (`15S` ends with reverse-complement
+            //     of unique 12-mer `ref_seq[79..91]` within `max_read_length = 100`, stripping `15S` -> `5P60S40M60S`):
+            let s_pad_cigar = [
+                (15, CigarKind::SoftClip),
+                (5, CigarKind::Pad),
+                (60, CigarKind::SoftClip),
+                (40, CigarKind::Match),
+                (60, CigarKind::SoftClip),
+            ];
+            let mut s_pad_seq = Vec::with_capacity(175);
+            s_pad_seq.extend_from_slice(b"TTT");
+            s_pad_seq.extend_from_slice(&rc_slice(&ref_seq[79..91]));
+            s_pad_seq.extend(std::iter::repeat_n(b'A', 60));
+            s_pad_seq.extend_from_slice(&ref_seq[49..89]);
+            s_pad_seq.extend(std::iter::repeat_n(b'C', 60));
+            let mut s_pad_qual = vec![37u8; 175];
+            let mut cur_max_s = 100i32;
+            replay_prescan_candidate(
+                0,
+                1,
+                50,
+                90,
+                0,
+                false,
+                &s_pad_cigar,
+                &mut s_pad_seq.clone(),
+                &mut s_pad_qual,
+                &[],
+                &tiles,
+                &mut [Vec::new()],
+                &mut cur_max_s,
+                &mut BoundedParentRefScanner::new(&reg, &chr_lens, &cfg_p),
+                &mut Vec::new(),
+                &mut String::new(),
+                &cfg_p,
+            )
+            .unwrap();
+            assert_eq!(
+                cur_max_s, 160,
+                "chimeric 15S5P60S40M60S must not be double-stripped post-CigarModifier in prescan ({:?})",
+                compat.target
+            );
+
+            // (c) End-to-end multi-tile (`tile_size = 150`) vs untiled (`tile_size = 1_000_000`) BAM run:
+            //     Tile 1 `[1, 150]` carries `1D5P60S40M60S` + chimeric `15S5P60S40M60S` (`max_read_length -> 160`),
+            //     and Tile 2 `[151, 500]` carries 4 `15S85M` reads at `pos = 210` whose `15S` carries an SNV at `pos = 200`
+            //     plus reverse-complement of `ref_seq[344..356]` (`|345 - 210| = 135`: chimeric when `max_read_length == 160`,
+            //     NOT chimeric if prescan falsely left `max_read_length == 100`!).
+            use noodles::core::Position;
+            use noodles::sam::alignment::record::cigar::Op;
+            use noodles::sam::alignment::record::Flags;
+            use noodles::sam::alignment::record_buf::Cigar;
+            use noodles::sam::alignment::RecordBuf;
+
+            let mk_rec =
+                |name: &str, s1: usize, ops: &[(u32, CigarKind)], seq_b: Vec<u8>| -> RecordBuf {
+                    let qlen = seq_b.len();
+                    let cigar: Cigar = ops.iter().map(|&(l, k)| Op::new(k, l as usize)).collect();
+                    RecordBuf::builder()
+                        .set_name(name)
+                        .set_flags(Flags::empty())
+                        .set_reference_sequence_id(0)
+                        .set_alignment_start(Position::try_from(s1).unwrap())
+                        .set_mapping_quality(
+                            noodles::sam::alignment::record::MappingQuality::try_from(60u8)
+                                .unwrap(),
+                        )
+                        .set_cigar(cigar)
+                        .set_sequence(seq_b.into())
+                        .set_quality_scores(vec![37u8; qlen].into())
+                        .build()
+                };
+            let mut e2e_reads = Vec::new();
+            for i in 0..8usize {
+                let s1 = 20 + i * 5;
+                e2e_reads.push(mk_rec(
+                    &format!("t1_wt_{i}"),
+                    s1,
+                    &[(100, CigarKind::Match)],
+                    ref_seq[s1 - 1..s1 - 1 + 100].to_vec(),
+                ));
+                let s2 = 180 + i * 4;
+                e2e_reads.push(mk_rec(
+                    &format!("t2_wt_{i}"),
+                    s2,
+                    &[(100, CigarKind::Match)],
+                    ref_seq[s2 - 1..s2 - 1 + 100].to_vec(),
+                ));
+            }
+            e2e_reads.push(mk_rec("t1_dpad", 40, &d_pad_cigar, d_pad_seq));
+            e2e_reads.push(mk_rec("t1_spad", 50, &s_pad_cigar, s_pad_seq));
+            for i in 0..4usize {
+                // At `pos = 210` (`15S85M`), `15S` starts with 3 rescueable bases (with 1 mismatch at `pos = 200`)
+                // and ends with 12-bp reverse-complement of `ref_seq[344..356]` (`seed_pos = 345`, `345 - 210 = 135`
+                // inside `max_read_length = 160` but outside `100`!), plus an in-Match SNV at `pos = 240`:
+                let mut t2_seq = Vec::with_capacity(100);
+                let mut pre3 = ref_seq[194..197].to_vec();
+                pre3[0] = if pre3[0] == b'A' { b'C' } else { b'A' };
+                t2_seq.extend_from_slice(&pre3);
+                t2_seq.extend_from_slice(&rc_slice(&ref_seq[344..356]));
+                let mut m85 = ref_seq[209..294].to_vec();
+                m85[240 - 210] = if m85[240 - 210] == b'A' { b'G' } else { b'A' };
+                t2_seq.extend_from_slice(&m85);
+                e2e_reads.push(mk_rec(
+                    &format!("t2_chim_{i}"),
+                    210,
+                    &[(15, CigarKind::SoftClip), (85, CigarKind::Match)],
+                    t2_seq,
+                ));
+            }
+            e2e_reads.sort_by_key(|r| r.alignment_start().unwrap().get());
+            let e2e_bam = dir
+                .path()
+                .join(format!("sw54_sw22_pad_{}.bam", compat.target));
+            write_test_bam(&e2e_bam, "chr1", ref_seq.len(), &e2e_reads);
+
+            for emit_interm in [false, true] {
+                let run_e2e = |ts: u32| -> String {
+                    let cfg = crate::config::Config {
+                        bam: e2e_bam.to_string_lossy().into_owned(),
+                        reference: ref_fa.to_string_lossy().into_owned(),
+                        region: Some("chr1:1-490".to_string()),
+                        tile_size: Some(ts),
+                        emit_intermediate: emit_interm,
+                        realign: 1,
+                        min_reads: 2,
+                        freq: 0.01,
+                        af_threshold: 0.01,
+                        threads: 2,
+                        compat,
+                        ..Default::default()
+                    };
+                    let mut out = Vec::new();
+                    run_with_writer(&cfg, &mut out).unwrap();
+                    String::from_utf8(out)
+                        .unwrap()
+                        .lines()
+                        .filter(|l| !l.starts_with('#'))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                let tiled_out = run_e2e(150);
+                let untiled_out = run_e2e(1_000_000);
+                assert!(
+                    !untiled_out.is_empty(),
+                    "expected variant output on sw54_sw22_pad BAM"
+                );
+                assert_eq!(
+                    tiled_out, untiled_out,
+                    "Switch 54 + Switch 22 Tiled (150bp) must equal Untiled (emit_interm={emit_interm}, compat={:?})",
+                    compat.target
+                );
+            }
+        }
+
+        // 4. `u64` overflow protection in `should_drop_bilateral_soft_clip`:
+        //    A hostile CIGAR with `aligned_mx = 2_200_000_000 >= 2^31` and `total_len_mis = 4_500_000_099 > 2 * aligned_mx`
+        //    (`< 50%` anchored!) MUST still be dropped (`true`), never falsely rescued via `u32::saturating_mul(2) == u32::MAX`.
+        assert!(
+            crate::cigar::parse::should_drop_bilateral_soft_clip(
+                &cfg_off_k1,
+                &[
+                    (99, CigarKind::SoftClip),
+                    (2_200_000_000, CigarKind::Match),
+                    (2_300_000_000, CigarKind::SoftClip),
+                ],
+            ),
+            "< 50% hostile >= 2^31 CIGAR must be dropped without u32 overflow saturation"
+        );
+        assert!(
+            !crate::cigar::parse::should_drop_bilateral_soft_clip(
+                &cfg_off_k1,
+                &[
+                    (99, CigarKind::SoftClip),
+                    (2_300_000_000, CigarKind::Match),
+                    (2_200_000_000, CigarKind::SoftClip),
+                ],
+            ),
+            ">= 50% >= 2^31 CIGAR must be rescued cleanly via u64 accumulation"
         );
     }
 

@@ -1598,6 +1598,39 @@ class TestRepoAgentSkills(unittest.TestCase):
             mod.check_security_policy_surface(fake_root, "1.1.0", sec_ok_errs)
             self.assertEqual(sec_ok_errs, [], f"Valid 1.1.x SECURITY.md rejected: {sec_ok_errs}")
 
+            # Bioconda meta.yaml version-gated switch-count & --compat description check (1.2.1 vs 1.3.0+):
+            bc_dir = fake_root / "packaging" / "bioconda" / "recipes" / "vardictrust"
+            bc_dir.mkdir(parents=True, exist_ok=True)
+            meta_121 = META_PATH.read_text(encoding="utf-8")
+            (bc_dir / "meta.yaml").write_text(meta_121, encoding="utf-8")
+            bc_121_errs: list[str] = []
+            mod.check_bioconda_meta_surface(fake_root, "1.2.1", bc_121_errs)
+            self.assertEqual(bc_121_errs, [], f"Valid 1.2.1 meta.yaml rejected: {bc_121_errs}")
+
+            stale_130 = re.sub(
+                r'\{%\s*set\s+version\s*=\s*"[^"]+"\s*%\}',
+                '{% set version = "1.3.0" %}',
+                meta_121,
+            )
+            (bc_dir / "meta.yaml").write_text(stale_130, encoding="utf-8")
+            bc_stale_errs: list[str] = []
+            mod.check_bioconda_meta_surface(fake_root, "1.3.0", bc_stale_errs)
+            self.assertGreaterEqual(
+                len(bc_stale_errs),
+                2,
+                f"Stale 1.3.0 meta.yaml with 53 switches / v1.1|v1.2|off must fail: {bc_stale_errs}",
+            )
+
+            valid_130 = stale_130.replace(
+                "(--compat=v1.1|v1.2|off)", "(--compat=v1.1|v1.2|v1.3|off)"
+            ).replace(
+                "(53 switches)", f"({mod.EXPECTED_COMPAT_SWITCH_COUNT} switches)"
+            )
+            (bc_dir / "meta.yaml").write_text(valid_130, encoding="utf-8")
+            bc_130_errs: list[str] = []
+            mod.check_bioconda_meta_surface(fake_root, "1.3.0", bc_130_errs)
+            self.assertEqual(bc_130_errs, [], f"Valid 1.3.0 meta.yaml rejected: {bc_130_errs}")
+
             sec_stale_errs: list[str] = []
             mod.check_security_policy_surface(fake_root, "1.2.0", sec_stale_errs)
             self.assertTrue(sec_stale_errs, "Stale 1.1.x SECURITY.md must fail for 1.2.0")

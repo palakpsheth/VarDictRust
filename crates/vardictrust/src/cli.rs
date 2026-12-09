@@ -1237,7 +1237,7 @@ pub struct Cli {
     )]
     pub col_start: Vec<usize>,
 
-    /// BED column for end (1-based; also omits VCF INFO/END in default parity mode, while symbolic SVs retain INFO/END under --compat=v1.1|v1.2|off unless --no-end is passed).
+    /// BED column for end (1-based; also omits VCF INFO/END in default parity mode, while symbolic SVs retain INFO/END under --compat=v1.1|v1.2|v1.3|off unless --no-end is passed).
     #[arg(
         short = 'E',
         num_args = 1,
