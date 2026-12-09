@@ -16,7 +16,7 @@ default `--compat=vardictjava` (`--parity`) specification: we either match it ex
 ## Master Parity Status & Taxonomy Summary
 
 ```
-Verified Parity Baseline (release/v1.3.0, commit 603cb24):
+Verified Parity Baseline (release/v1.3.0, tag v1.3.0, base main 603cb24):
 - Integration Tests:  91 PASS / 1 XFAIL / 0 FAIL / 0 SKIP (100% of valid inputs pass; sole XFAIL is stale fixture [UB-4](docs/upstream-bugs.md#ub-4-hard_clip_casefa-fixture-drift-between-csv-chunks-and-reconstructed-fasta))
 - Core Library Tests: 714 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
 - Total Workspace:    981 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)

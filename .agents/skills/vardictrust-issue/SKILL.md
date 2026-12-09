@@ -7,9 +7,9 @@ description: Use when filing, triaging, reproducing, or auditing GitHub issues i
 
 ## Overview
 
-VarDictRust is an idiomatic-Rust rewrite of VarDictJava v1.8.3 (`0886261`) built under the [rewrites.bio](https://rewrites.bio) contract (`AGENTS.md` §§5, 11). Every GitHub issue must be classified against the **`--compat=vardictjava` Parity vs `--compat=v1.1|v1.2|off` Corrections** release policy before code is touched.
+VarDictRust is an idiomatic-Rust rewrite of VarDictJava v1.8.3 (`0886261`) built under the [rewrites.bio](https://rewrites.bio) contract (`AGENTS.md` §§5, 11). Every GitHub issue must be classified against the **`--compat=vardictjava` Parity vs `--compat=v1.1|v1.2|v1.3|off` Corrections** release policy before code is touched.
 
-**Core principle:** If VarDictJava v1.8.3 has a valid-input **output quirk**, default mode (`--compat=vardictjava` / `--parity`) replicates it and tracks any bonafide correctness fix as a `CompatProfile` switch under opt-in `--compat=v1.1|v1.2|off` (`v1.1+`, stamping `##VarDictRustCompat={v1.1|v1.2|off}` in VCF headers — never per-bug `--fix` CLI flags) in `ROADMAP.md`. If VarDictJava **crashes, panics, OOMs, or exhibits non-deterministic map iteration**, VarDictRust fixes it immediately in default mode.
+**Core principle:** If VarDictJava v1.8.3 has a valid-input **output quirk**, default mode (`--compat=vardictjava` / `--parity`) replicates it and tracks any bonafide correctness fix as a `CompatProfile` switch under opt-in `--compat=v1.1|v1.2|v1.3|off` (`v1.1+`, stamping `##VarDictRustCompat={v1.1|v1.2|v1.3|off}` in VCF headers — never per-bug `--fix` CLI flags) in `ROADMAP.md`. If VarDictJava **crashes, panics, OOMs, or exhibits non-deterministic map iteration**, VarDictRust fixes it immediately in default mode.
 
 ---
 
