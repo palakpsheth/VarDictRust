@@ -1288,7 +1288,7 @@ def build_sra_align_steps(
         align_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(mm2)} -ax sr {frag_flag}--eqx --split-prefix={shlex.quote(str(mm2_split_prefix))} "
-            f"-t 4 -I 1G -K 100M -Y -R {shlex.quote(rg_str)} "
+            f"-t 3 -I 500M -K 25M -Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_fq_gz))} | "
             f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
         )
@@ -1308,7 +1308,7 @@ def build_sra_align_steps(
         align_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(mm2)} -ax splice:hq -uf --eqx --split-prefix={shlex.quote(str(mm2_split_prefix))} "
-            f"-t 4 -I 1G -K 100M -Y -R {shlex.quote(rg_str)} "
+            f"-t 3 -I 500M -K 25M -Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_splice_gz))} | "
             f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
         )

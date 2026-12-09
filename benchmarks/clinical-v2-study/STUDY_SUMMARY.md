@@ -12,10 +12,10 @@ This summary explains how we test `VarDictRust` before releasing `v2.0.0`. See [
 
 This study answers four questions:
 
+- **Stage-1 visible filtering ([Issue #185](https://github.com/palakpsheth/VarDictRust/issues/185)):** `VarDictJava` mode silently drops some candidate variants before writing the VCF. We test this fix first in Stage 1 to expose hidden variants as non-`PASS` soft `FILTER` rows. Later stages can then rescue true calls and tune filters on the full candidate set.
 - **Default safety ([Issue #184](https://github.com/palakpsheth/VarDictRust/issues/184)):** Can `--compat=off` become the `v2.0.0` default without dropping known cancer drivers or breaking downstream VCF tools?
-- **Visible filtering ([Issue #185](https://github.com/palakpsheth/VarDictRust/issues/185)):** `VarDictJava` mode silently drops some candidate variants before writing the VCF. Which hidden drops should stay in the VCF with non-`PASS` soft `FILTER` tags instead?
-- **Modern benchmark standing:** How does `VarDictRust` compare in accuracy, speed, and memory against current callers (`DRAGEN`, `DeepSomatic`, `DeepVariant`, `Mutect2`, `Strelka2`, `ClairS`, `Clair3`, `SAGE`, `LoFreq`, and `FiLT3r`)?
-- **`v2.0.0` scope:** Which preset updates and `<= 8` owner-approved code changes close the largest remaining accuracy gaps?
+- **Modern benchmark standing:** How does `VarDictRust` compare in accuracy, speed, and memory against standard-of-care (`SoC`) callers (`DRAGEN`, `DeepSomatic`, `DeepVariant`, `Mutect2`, `Strelka2`, `ClairS`, `Clair3`, `SAGE`, `LoFreq`, and `FiLT3r`)? We score official published callsets first before running external tools locally.
+- **Evidence-gated `v2.0.0` scope and preset design:** Which candidate presets (`rna`, `crispr`, `umi-duplex`, single-primer `amplicon` `-sp`, and separate `germline` vs `somatic` defaults) improve accuracy? Which depth-adaptive cutoffs, verified bugfixes, and new features pass testing for `v2.0.0`?
 
 ## Scope Boundary
 
@@ -24,56 +24,56 @@ This study answers four questions:
 - **Upstream tools stay upstream:** Dedicated tools still align raw reads (`bwa`, `minimap2`, `HISAT2`) and group raw UMI reads (`fgumi`, `fgbio`, `DRAGEN`, `UMI-tools`). `VarDictRust` reads the UMI consensus tags those tools write.
 - **Structural callers stay separate:** Dedicated structural-variant tools still call inter-chromosomal gene fusions and large tandem-repeat expansions.
 
-## Test Data
+## Test Data and Latest Reference Truths
 
-We test **`72` unique primary sequencing libraries**, using `4` libraries per benchmark claim across `18` claims (`4 x 18`, `C01` to `C18`). We also run **`9` companion cohorts** (`HPC-1` to `HPC-9`). Together, these datasets cover **`>450` sequencing runs** from **`>145` cancer patients** and **`20` reference donors or cell lines** across **`13` data types**. The benchmark uses **`0` synthetic reads**.
+We test **`72` unique primary sequencing libraries**, using `4` libraries per benchmark claim across `18` claims (`4 x 18`, `C01` to `C18`). We also run **`9` companion cohorts** (`HPC-1` to `HPC-9`). Together, these datasets cover **`>450` sequencing runs** from **`>145` cancer patients** and **`20` reference donors or cell lines** across **`13` data types**. The benchmark uses **`0` synthetic reads**. We score every callset against the latest public truth releases and `GA4GH / GIAB genome-stratifications v3.6`.
 
-| Modality Group | Claims and Cohorts | Platforms and Sample Types | Key Reference Standards and Patient Cohorts |
+| Modality Group | Claims and Cohorts | Platforms and Sample Types | Latest Reference Standards and Patient Cohorts |
 | :--- | :--- | :--- | :--- |
-| **Short-read whole genomes (germline and cancer)** | `C01`, `C03`, `C08`, `C11`, `C12` | Illumina, Element `AVITI`, PacBio `Onso`, Ultima `UG100`, MGI `DNBSEQ`, Roche `Axelios-1`, `BAM` vs `CRAM` | NIST GIAB `HG001` to `HG005` (Ashkenazi Trio), `HG008` pancreatic cancer pair, FDA `SEQC2 HCC1395`, `COLO829` melanoma, `CASTLE Hs578T` |
-| **Long-read genomes, phasing, and DNA methylation** | `C15`, `C16`, `HPC-8`, `HPC-9` | PacBio `HiFi` (`Revio`) and Oxford Nanopore `R10.4.1` simplex and duplex with native `CpG` methylation tags | `HG002` Trio, `HG005`, `HG008`, `COLO829`, `HCC1395`, `Hs578T`, and clinical hereditary cancer blood (`ONT`) |
-| **Exomes and formalin-fixed (`FFPE`) tumors** | `C02`, `C04`, `C14`, `HPC-1`, `HPC-2` | Fresh and `1h` to `24h` `FFPE`-damaged whole exomes (`WES`) and whole genomes | GIAB exomes, `SEQC2` `FFPE` time-course, `29` surgical `FFPE` vs frozen patient exomes, and `7` mesothelioma patients |
+| **Short-read whole genomes (germline and cancer)** | `C01`, `C03`, `C08`, `C11`, `C12` | Illumina, Element `AVITI`, PacBio `Onso`, Ultima `UG100`, MGI `DNBSEQ`, Roche `Axelios-1`, `BAM` vs `CRAM` | NIST GIAB `HG002 v5.0q` (`T2T-Q100`) + `CMRG v1.00` + `Mosaic SNV v1.10`, `Platinum Pedigree v1.2.1` (`NA12878`), `HG003` to `HG005 v4.2.1`, `HG008 v0.4` small-variant and `v0.6` `SV`/`CNV`, `SEQC2 HCC1395 v1.2.1`, `NYGC COLO829 v6`, `CASTLE Hs578T` |
+| **Long-read genomes, phasing, and DNA methylation** | `C15`, `C16`, `HPC-8`, `HPC-9` | PacBio `HiFi` (`Revio`) and Oxford Nanopore `R10.4.1` simplex and duplex with native `CpG` methylation tags | `HG002 v5.0q` Trio, `HG005`, `HG008 v0.4/v0.6`, `COLO829`, `HCC1395`, `Hs578T`, and clinical hereditary cancer blood (`ONT`) |
+| **Exomes and formalin-fixed (`FFPE`) tumors** | `C02`, `C04`, `C14`, `HPC-1`, `HPC-2` | Fresh and `1h` to `24h` `FFPE`-damaged whole exomes (`WES`) and whole genomes | GIAB and `Platinum Pedigree v1.2.1` exomes, `SEQC2` `FFPE` time-course, `29` surgical `FFPE` vs frozen patient exomes, and `7` mesothelioma patients |
 | **PCR amplicon, myeloid cancer, and `MSI` panels** | `C05`, `C06`, `C08-D3`, `HPC-5` | Two-primer PCR, single-primer extension (`SPE`), Ion Torrent, `dMMR` vs `MSS` colorectal lines | `50` adult `AML` runs (*FLT3*-ITD), `10` `MPN` patients (*CALR*), `14` surgical `CRC` patients, `Horizon` standards |
-| **UMI consensus and liquid biopsy (`ctDNA`)** | `C07`, `C13`, `C18`, `HPC-3`, `HPC-6` | Duplex and simplex UMI cell-free DNA (`fgumi`, `fgbio`, `UMI-tools`, `DRAGEN`), `1` to `250 ng` input, tumor-in-normal (`TiN`) | All `8` FDA `SEQC2` ctDNA panels, `>95` zero-variant (`0% WT`) blanks, `134` metastatic `CRC` plasma, tissue, and white-blood-cell runs (`~40` patients) |
-| **Spliced `RNA-Seq` and `CRISPR` editing** | `C09`, `C10`, `C17` | Short-read (`STAR`, `HISAT2`) and long-read (`PacBio Kinnex`) `RNA-Seq`; on- and off-target `CRISPR` amplicons | GIAB `RNA-Seq`, `HCC1395` and mesothelioma tumor `DNA+RNA` pairs, *MET* exon 14 skipping, human *RAG1*/*RAG2* `CRISPR` edits |
+| **UMI consensus and liquid biopsy (`ctDNA`)** | `C07`, `C13`, `C18`, `HPC-3`, `HPC-6` | Duplex and simplex UMI cell-free DNA (`fgumi`, `fgbio`, `UMI-tools`, `DRAGEN`), `1` to `250 ng` input, tumor-in-normal (`TiN`) | All `8` FDA `SEQC2` ctDNA panels (`Deveson 2021`), `>95` zero-variant (`0% WT`) blanks, `134` metastatic `CRC` plasma, tissue, and white-blood-cell runs (`~40` patients) |
+| **Spliced `RNA-Seq` and `CRISPR` editing** | `C09`, `C10`, `C17` | Short-read (`STAR`, `HISAT2`) and long-read (`PacBio Kinnex`/`MAS-Seq`) `RNA-Seq`; on- and off-target `CRISPR` amplicons | GIAB `MAS-Seq` `RNA-Seq`, `HCC1395` and mesothelioma tumor `DNA+RNA` pairs, *MET* exon 14 skipping, human *RAG1*/*RAG2* `CRISPR` edits |
 
 ## Methods
 
-We compare `6` caller arms on the same alignments and truth regions:
+We verify locked (`frozen`) `v1.1` and `v1.2` snapshots with fast (`< 30 s`) CI slice tests instead of repeating full-genome runs. That keeps full-study compute focused on four core arms:
 
 | Study Arm | Configuration | What It Measures |
 | :--- | :--- | :--- |
 | **`Arm A` (`VarDictJava` Parity)** | `--compat=vardictjava` (`0` fixes) | Baseline behavior matching original `VarDictJava v1.8.3` |
-| **`Arm B0_v11`** | `--compat=v1.1` (`32` fixes) | Locked (`frozen`) `VarDictRust v1.1` release snapshot (`32` fixes) for reproducible older pipelines |
-| **`Arm B0_v12`** | `--compat=v1.2` (`53` fixes) | Locked (`frozen`) `VarDictRust v1.2` release snapshot (`53` fixes) for reproducible older pipelines |
-| **`Arm B1` (`v1.3.0` Fixes)** | `--compat=v1.3` / `--compat=off` (`56` fixes) | All `56` accuracy, UMI, phasing, and VCF fixes in `VarDictRust v1.3.0` (candidate `v2.0.0` default) |
-| **`Arm B2` & `B2_cal` (Presets)** | `--preset wgs\|wes\|amplicon\|ctdna\|hifi\|ont` | Current workflow presets (`Arm B2`) and presets calibrated on held-out donors (`B2_cal`) |
-| **`Arm SoC` (External Callers)** | `DRAGEN`, `DeepSomatic v1.11`, `DeepVariant`, `Mutect2`, `Strelka2`, `ClairS`, `Clair3`, `SAGE`, `LoFreq`, `FiLT3r` | Accuracy gap against standard-of-care (`SoC`) external callers, including `chr1` and tumors outside `DeepSomatic` training |
+| **`Arm B1` and `B1_gateG` (`--compat=off`)** | `--compat=off` (`56` `v1.3.0` fixes) + Stage-1 `Gate G` soft-`FILTER` rows | Current `v1.3.0` fixes (`Arm B1`), plus `B1_gateG` keeping previously dropped variants as soft-`FILTER` VCF rows (`Issue #185`) |
+| **`Arm B2` (Workflow Presets)** | `--preset wgs\|wes\|amplicon\|ctdna\|hifi\|ont` (where applicable) + candidate `rna`, `crispr`, `umi-duplex`, and `germline`/`somatic` presets | Built-in workflow presets, comparing fixed per-assay defaults (`Option 2A`) against cutoffs that scale with read depth and UMI family size (`Option 2C`) |
+| **`Arm SoC` (Published External Callers First)** | Official published VCFs and tables (`GIAB`, `DeepSomatic v1.11`, `Platinum Pedigree`, `SEQC2`, `FiLT3r`, `CRISPECTOR`, `CRISPResso2`) | Accuracy gap against external `SoC` callers scored with the same evaluator; we run external tools locally only for `ont-modkit` methylation and small primary panels lacking published VCFs |
 
-Five rules keep the comparison fair and reproducible:
+Six rules keep the study fair and reproducible:
 
-- **Hold-out testing by donor:** We never tune thresholds and test them on the same person or cell line. We tune parameters on one donor group and score them only on held-out donors (`Leave-One-Specimen-Out`).
-- **Donor-clustered statistics:** We group multiple runs from one patient into a single cluster rather than counting them as independent samples. Across decision `Gates A-G` below, we control false discoveries with Holm-Bonferroni (`alpha = 0.05`).
-- **Clinical biomarker checks:** We check predicted protein changes (`HGVSp`) on NCCN Tier-1 cancer drivers against the `UTA` `hgvs` reference database. We measure Tumor Mutational Burden (`TMB`) only on panels covering at least `0.80 Mb` of coding DNA. On long reads, we check haplotype phasing with `Aardvark v1.3.0` and `CpG` methylation with `ont-modkit`.
-- **Liquid-biopsy blank and `CHIP` controls:** We measure false-positive floors (`LoB`) and `95%` detection limits (`LoD95`) across `>95` zero-variant wild-type (`0% WT`) blanks. On plasma `ctDNA`, we also run matched white-blood-cell filtering (`Plasma | PBMC`). Filtering out `PBMC` variants keeps age-related blood mutations (`CHIP` in *DNMT3A*, *TET2*, or *TP53*) from looking like tumor relapse.
-- **Bounded-disk cloud streaming:** We stream public datasets in `10` donor pods (`Pods P1` to `P10`) and cap peak disk usage at `<= 506 GiB`. Before deleting a pod's full downloads, the pipeline saves small real-read slices for permanent CI regression tests.
+- **Stage 1 runs `Gate G` (`Issue #185`) first:** We audit silent pre-VCF drops before running any downstream gate. Keeping those previously dropped variants as soft-`FILTER` rows lets later steps rescue true calls and tune presets without blind spots.
+- **Presets plus end-user assay calibration (`Hybrid 2A + 2C`):** Lab protocols vary widely in read depth, tumor purity, DNA input, and UMI family size. Under our `Hybrid 2A + 2C` design, we benchmark fixed per-assay presets (`2A`) against depth-adaptive cutoffs (`2C`). We also ship an **Assay Calibration Runbook and CLI script** (`docs/assay-calibration-runbook.md` + `scripts/calibrate_assay.py`). Labs can run that script on `2` to `5` control and blank BAMs from their own wet-lab SOP to tune assay-specific thresholds.
+- **Hold-out testing and donor-clustered statistics:** We tune parameters on one donor group and score them only on held-out donors (`Leave-One-Specimen-Out`). We group multiple runs from one patient into a single cluster. Across `Gates A-G`, we control false discoveries with Holm-Bonferroni (`alpha = 0.05`).
+- **Clinical biomarker, blank, and `CHIP` controls:** We check NCCN Tier-1 protein changes (`HGVSp`) against `UTA` `hgvs` and score `TMB` only on `>= 0.80 Mb` coding panels. On long reads, we check phasing with `Aardvark v1.3.0` and `CpG` methylation with `ont-modkit`. Across `>95` wild-type (`0% WT`) blanks, we measure false-positive floors (`LoB`) and `95%` detection limits (`LoD95`). On plasma `ctDNA`, matched white-blood-cell filtering (`Plasma | PBMC`) separates blood `CHIP` mutations from tumor variants.
+- **No arbitrary ticket cap and full feature ledger:** We draft an issue for every verified real-data bug, plus every new feature that passes `Gates B-G`. We log every tested idea in `results/v200_feature_evaluation_ledger.tsv`, whether promoted, deferred to `v2.1+`, moved to the calibration runbook, or falsified.
+- **100% scripted `uv` and `conda` reproducibility:** We run every pipeline stage, figure, calibration tool, and slide from pinned `uv` (`pyproject.toml` + `uv.lock`) and `conda` (`env/*.yml`) environments. Streaming public data in donor pods keeps peak disk at `<= 506 GiB`, documented end-to-end in `benchmarks/clinical-v2-study/README.md` (PR `#170`).
 
-## Go / No-Go Gates for `VarDictRust v2.0.0`
+## Go / No-Go Gates for `VarDictRust v2.0.0` (In Execution Order)
 
-Every `v2.0.0` design choice must pass a fixed numerical gate recorded in `results/v200_go_nogo_verdict.json`:
+Every `v2.0.0` design choice must pass its fixed numerical gate in `results/v200_go_nogo_verdict.json`:
 
-| Gate | Decision | Pass Requirement |
+| Order and Gate | Decision | Pass Requirement |
 | :--- | :--- | :--- |
-| **`Gate A` (`Issue #184`)** | Make `--compat=off` the `v2.0.0` default; keep `--parity` (`VarDictJava` parity mode) forever and branch `release/v1.x` from `v1.3.x` | `0` net loss of NCCN Tier-1 drivers, non-inferior recall on reference genomes, and bit-identical VCF output on `x86_64` and `aarch64` |
-| **`Gate B`** | Ship donor-calibrated presets for `14` use cases (`UC-1` to `UC-14`) and select `<= 8` owner-approved `v2.0.0` issues | Accuracy gain over current presets on held-out donors; rank candidate issues by how much of the gap to `Arm SoC` each closes |
-| **`Gate C`** | Add multi-platform merging (such as `DNA + RNA` or `short + long` reads) | Beats single-platform calls on held-out donors by at least `+1.0%` recall or `-25%` false positives; merge output VCFs outside `VarDictRust` unless internal read pooling beats VCF merging by `+1.0%` |
-| **`Gate D`** | Write three fragment-length `INFO` tags (`< 24` bytes/variant) and `Plasma \| PBMC` `CHIP` filters | Statistically significant `ctDNA` or `FFPE` false-positive drop on held-out donors with `0` sensitivity loss on sheared genomic DNA (`gDNA`) or myeloid panels |
-| **`Gate E`** | Keep clinical hotspot priors outside the core binary (optional `--hotspot=builtin-solid\|builtin-heme` hook) | Post-VCF log-odds scoring on unadjusted `VarDictRust` `QUAL` scores matches in-engine prior scoring within `1e-4` `AUROC`, and `builtin-solid` falsely rescues `0` myeloid `CHIP` sites |
-| **`Gate F`** | Weight `QUAL` by per-base UMI consensus error BAM tags (`ae/ad`, `ce/cE`) | Beats hard pass/fail UMI error-rate cutoffs on held-out `ctDNA` `AUROC` and `LoD95` while keeping `0` false positives across blank controls |
-| **`Gate G` (`Issue #185`)** | Convert silent pre-VCF variant drops into visible soft `FILTER` tags where safe | `0` change to `FILTER=PASS` calls, `0` diff on frozen `--compat=vardictjava\|v1.1\|v1.2\|v1.3` tiers, and `<= +10%` runtime and memory overhead |
+| **`1. Gate G` (`Issue #185`, Stage 1)** | Convert silent pre-VCF variant drops into visible soft `FILTER` tags where safe | `0` unintended `FILTER=PASS` regressions, `0` diff on frozen `--compat=vardictjava\|v1.1\|v1.2\|v1.3` slice checks, and `<= +10%` runtime/memory overhead; passes uncensored candidates to `Gates F-A` |
+| **`2. Gate F`** | Weight `QUAL` by per-base UMI consensus error BAM tags (`ae/ad`, `ce/cE`) | Beats hard pass/fail UMI error-rate cutoffs on held-out `ctDNA` `AUROC` and `LoD95` while keeping `0` false positives across blank controls |
+| **`3. Gate D`** | Write three fragment-length `INFO` tags (`< 24` bytes/variant) and `Plasma \| PBMC` `CHIP` filters | Statistically significant `ctDNA` or `FFPE` false-positive drop on held-out donors with `0` sensitivity loss on sheared genomic DNA (`gDNA`) or myeloid panels |
+| **`4. Gate E`** | Keep clinical hotspot priors outside the core binary (optional `--hotspot=builtin-solid\|builtin-heme` hook) | Post-VCF log-odds scoring on unadjusted `VarDictRust` `QUAL` scores matches in-engine prior scoring within `1e-4` `AUROC`, and `builtin-solid` falsely rescues `0` myeloid `CHIP` sites |
+| **`5. Gate C`** | Add multi-platform merging (such as `DNA + RNA` or `short + long` reads) | Beats single-platform calls on held-out donors by at least `+1.0%` recall or `-25%` false positives; merge output VCFs outside `VarDictRust` unless internal read pooling beats VCF merging by `+1.0%` |
+| **`6. Gate B`** | Select `v2.0.0` presets (`germline`/`somatic`, `rna`, `crispr`, `umi-duplex`, `amplicon` `-sp`; `2A` vs `2A + 2C` depth-adaptive cutoffs) and gate-passing `v2.0.0` tickets | Accuracy gain on held-out donors across depths (`1` to `250 ng`, `30x` to `5,000x+`) with `0` added false positives on blanks; we ship `docs/assay-calibration-runbook.md` + `scripts/calibrate_assay.py` either way |
+| **`7. Gate A` (`Issue #184`, Final Sign-Off)** | Make `--compat=off` the `v2.0.0` default; keep `--parity` (`VarDictJava` parity mode) forever and branch `release/v1.x` from `v1.3.x` | `0` net loss of NCCN Tier-1 drivers, non-inferior recall on reference genomes, and bit-identical VCF output on `x86_64` and `aarch64` |
 
-## Deliverables
+## Deliverables Committed in PR `#170`
 
-- **Curated `v2.0.0` specification (`results/v200_curated_spec.md`):** We write `<= 8` prioritized, deduplicated, owner-approved draft issues, plus closure plans for `#184` and `#185`. The study auto-posts `0` issues to GitHub without owner sign-off.
-- **Permanent CI test slices (`Tiers G1` to `G4`):** Before deleting streamed pod files, we save and verify real-read micro-BAMs and `72`-library slices across four automated CI test tiers.
-- **Study slide deck (`50` to `60` slides in `.pptx`, `.odp`, and `.pdf`):** We build full benchmark scorecards, 300-DPI read-pileup figures, and a `"When Not to Use VarDictRust Alone"` clinical boundary table.
+- **Reproducible codebase and full docs (`benchmarks/clinical-v2-study/README.md`):** We commit pinned `uv` (`pyproject.toml` + `uv.lock`) and `conda` (`env/*.yml`) scripts that stream data, run callers, score truth sets, plot figures, and build slides.
+- **End-user assay calibration kit (`docs/assay-calibration-runbook.md` + `scripts/calibrate_assay.py`):** We ship a step-by-step protocol and CLI script for end users. Labs can tune `VarDictRust` cutoffs, `LoB`, and `LoD95` on their own control and blank BAMs.
+- **Complete feature ledger and curated `v2.0.0` spec (`results/v200_feature_evaluation_ledger.tsv` + `results/v200_curated_spec.md`):** We log every tested idea with empirical metrics in the feature ledger. We also generate dry-run draft tickets for verified bugs and gate-passing features, posting `0` GitHub issues without owner sign-off.
+- **Permanent CI test slices (`Tiers G1` to `G4`) and scripted slide deck (`50` to `60` slides):** Before deleting streamed pod files, we save real-read micro-BAMs across four automated CI test tiers. The script `lib/build_slide_deck.py` builds a `100%` script-generated deck in `.pptx`, `.odp`, and `.pdf`.

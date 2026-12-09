@@ -453,7 +453,7 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertIn("-m 100MB", hs_steps[0].rendered_command())
 
         # Check minimap2 recipes stage a rewindable compressed .fq.gz first (unlinking .sra),
-        # pass -I 1G -K 100M on the file path (never unrewindable stdin '-'), and unlink .fq.gz.
+        # pass -I 500M -K 25M on the file path (never unrewindable stdin '-'), and unlink .fq.gz.
         for mm2_recipe, fq_name in (
             ("SRA_STREAM_MINIMAP2_SR_CRAM", "00_mm2_sr.fq.gz"),
             ("SRA_MINIMAP2_SPLICE_CRAM", "00_mm2_splice.fq.gz"),
@@ -480,7 +480,7 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertIn(fq_name, dump_cmd)
             self.assertIn(sra_in, m_steps[0].unlink_paths)
             self.assertIn("minimap2", align_cmd)
-            self.assertIn("-I 1G -K 100M", align_cmd)
+            self.assertIn("-I 500M -K 25M", align_cmd)
             self.assertIn(fq_name, align_cmd)
             if mm2_recipe == "SRA_STREAM_MINIMAP2_SR_CRAM":
                 self.assertIn("--frag=yes", align_cmd)
