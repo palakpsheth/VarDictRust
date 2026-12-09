@@ -1207,10 +1207,10 @@ pub struct Cli {
     #[arg(long = "methylation", help_heading = "VCF Post-Filtering (var2vcf)")]
     pub methylation: bool,
 
-    /// Rescue recurrent somatic hotspot alleles under Policy B (per-base duplex VD>=1 or simplex VD>=2 at AF>=0.0005) and stamp INFO/HOTSPOT using the dual-assembly GRCh38/GRCh37 built-in catalog or a custom BED/TSV/VCF/.vcf.gz file (omitted defaults to off; bare --hotspot uses builtin; =off disables) [default when omitted: off; bare flag: builtin]
+    /// Rescue recurrent somatic hotspot alleles under Policy B (per-base duplex VD>=1 or simplex VD>=2 at AF>=0.0005) and stamp INFO/HOTSPOT using the dual-assembly GRCh38/GRCh37 built-in catalogs (builtin pan-cancer, builtin-solid CHIP-safe solid-tumor, or builtin-heme hematologic/myeloid) or a custom BED/TSV/VCF/.vcf.gz file (omitted defaults to off; bare --hotspot uses builtin; =off disables) [default when omitted: off; bare flag: builtin]
     #[arg(
         long = "hotspot",
-        value_name = "FILE|builtin[:MIN_AF:MIN_VD]|off",
+        value_name = "FILE|builtin|builtin-solid|builtin-heme[:MIN_AF:MIN_VD]|off",
         num_args = 0..=1,
         default_missing_value = "builtin",
         require_equals = true,
@@ -6410,10 +6410,43 @@ mod tests {
         .unwrap();
         assert!(hs_off.hotspot.is_none());
 
+        let hs_solid_cli = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr17:1-100",
+            "--hotspot=builtin-solid",
+        ])
+        .unwrap();
+        assert_eq!(hs_solid_cli.hotspot, Some(HotspotConfig::builtin_solid()));
+
+        let hs_heme_cli = parse_res(&[
+            "-G",
+            "r.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr17:1-100",
+            "--hotspot=builtin-heme:0.001:2",
+        ])
+        .unwrap();
+        assert_eq!(
+            hs_heme_cli.hotspot,
+            Some(HotspotConfig {
+                source: HotspotSource::BuiltinHeme,
+                min_af: 0.001,
+                min_vd_override: Some(2),
+            })
+        );
+
         for bad_hs in [
             "--hotspot=builtin:bad:1",
             "--hotspot=builtin:0.0:1",
             "--hotspot=builtin:0.01:0",
+            "--hotspot=builtin-solid:bad:1",
+            "--hotspot=builtin-heme:0.01",
             "--hotspot=:0.001:1",
         ] {
             assert!(
@@ -6579,6 +6612,8 @@ mod tests {
             ),
             vec![
                 "builtin",
+                "builtin-heme",
+                "builtin-solid",
                 "off",
                 "panel_hotspots.vcf.gz",
                 "targets.bed",
@@ -6591,7 +6626,23 @@ mod tests {
                 3,
                 Some("vardictrust --hotspot=b"),
             ),
-            vec!["builtin"]
+            vec!["builtin", "builtin-heme", "builtin-solid"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--hotspot", "=", "builtin-s"],
+                3,
+                Some("vardictrust --hotspot=builtin-s"),
+            ),
+            vec!["builtin-solid"]
+        );
+        assert_eq!(
+            run_bash_comp(
+                &["vardictrust", "--hotspot=builtin-h"],
+                1,
+                Some("vardictrust --hotspot=builtin-h"),
+            ),
+            vec!["--hotspot=builtin-heme"]
         );
         assert_eq!(
             run_bash_comp(
@@ -6740,7 +6791,7 @@ mod tests {
         let zsh_txt = String::from_utf8(zsh_buf).unwrap();
         assert!(
             zsh_txt.contains("--hotspot=-")
-                && zsh_txt.contains("(builtin off)")
+                && zsh_txt.contains("(builtin builtin-solid builtin-heme off)")
                 && zsh_txt.contains(":_files")
         );
         assert!(zsh_txt.contains("(vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off)"));
@@ -6752,7 +6803,7 @@ mod tests {
         let mut fish_buf = Vec::new();
         completions_man::write_completions(CompletionShell::Fish, &mut fish_buf).unwrap();
         let fish_txt = String::from_utf8(fish_buf).unwrap();
-        assert!(fish_txt.contains("-l hotspot -F -a 'builtin off'"));
+        assert!(fish_txt.contains("-l hotspot -F -a 'builtin builtin-solid builtin-heme off'"));
         assert!(fish_txt.contains("vardictjava vardictjava-1.8.3 1.8.3 v1.1 1.1 v1.2 1.2 off"));
         assert!(fish_txt.contains("0.10:0.80:0.01 learn annotate off"));
     }

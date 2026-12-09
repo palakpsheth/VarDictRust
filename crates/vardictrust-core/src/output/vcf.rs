@@ -1328,6 +1328,7 @@ const STUTTER_MONOMER_MSI_RANGE: std::ops::RangeInclusive<f64> = 8.0..=12.0;
 const STUTTER_MONOMER_MAX_AF: f64 = 0.01;
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn sw46_monomer_stutter_msi12(
     config: &Config,
     msint: i32,
@@ -1336,7 +1337,11 @@ fn sw46_monomer_stutter_msi12(
     ref_allele: &str,
     var_allele: &str,
     duplex_cnt: u32,
+    is_hotspot_active: bool,
 ) -> bool {
+    if is_hotspot_active {
+        return false;
+    }
     let ref_len = ref_allele.len();
     let var_len = var_allele.len();
     config.compat.spliced_overhang_and_homopolymer_filter
@@ -1423,6 +1428,7 @@ fn has_non_fisher_valid_filter_with_nm(
             &variant.ref_allele,
             &variant.var_allele,
             variant.duplex_cnt,
+            hs_opt.is_some(),
         );
         if (msi > thr.msi && variant.msint > 1 && af < 0.2)
             || (msi >= 13.0 && variant.msint == 1 && af <= 0.275)
@@ -1906,6 +1912,7 @@ fn collect_valid_filters_into<'a>(
             &variant.ref_allele,
             &variant.var_allele,
             variant.duplex_cnt,
+            hs_opt.is_some(),
         );
     if msi_check1 || msi_check2 || msi_check3 {
         let tag = match config.vcf_msi.as_ref() {
@@ -4410,6 +4417,7 @@ pub fn format_paired_vcf_record(
                         &v1.ref_allele,
                         v1_var_allele,
                         v1.duplex_cnt,
+                        hs_opt.is_some(),
                     ))
             {
                 push_msi = true;
@@ -10930,7 +10938,7 @@ mod tests {
             assert!(filter_variant(&af_one_pct, &cfg, 0, None, 1.0, "1.16").is_empty());
             assert!(!has_non_fisher_valid_filter(&af_one_pct, &cfg, &thr, None));
 
-            // 3. Double-strand duplex confirmation (`duplex_cnt >= 1`) is 100% immune
+            // 3. Double-strand duplex confirmation (`duplex_cnt >= 1`) and active `--hotspot` (`is_hotspot`) are 100% immune
             let mut duplex_confirmed = hg008_stutter_single.clone();
             duplex_confirmed.duplex_cnt = 1;
             assert!(
@@ -10943,6 +10951,47 @@ mod tests {
                 &thr,
                 None
             ));
+
+            // Issue #198: Simplex hotspot indel (e.g. ASXL1 c.1934dupG, MSI=8.0, duplex_cnt==0, AF<1%)
+            // is exempted iff `config.hotspot.is_some() && variant.is_hotspot`.
+            let mut hs_simplex = msi8.clone();
+            hs_simplex.is_hotspot = true;
+            // Without `config.hotspot`, `is_hotspot = true` alone must STILL fire MSI12:
+            assert_eq!(
+                filter_variant(&hs_simplex, &cfg, 0, None, 1.0, "1.16"),
+                vec!["MSI12"],
+                "is_hotspot without active config.hotspot must still fire MSI12"
+            );
+            assert!(has_non_fisher_valid_filter(&hs_simplex, &cfg, &thr, None));
+
+            let mut cfg_hs = cfg.clone();
+            cfg_hs.hotspot = Some(crate::hotspot::HotspotConfig::builtin());
+            let thr_hs = ValidThresholds::from_config(&cfg_hs);
+            assert!(
+                filter_variant(&hs_simplex, &cfg_hs, 0, None, 1.0, "1.16").is_empty(),
+                "active --hotspot must exempt <1% simplex hotspot indel (MSI=8.0) from MSI12"
+            );
+            assert!(
+                !has_non_fisher_valid_filter(&hs_simplex, &cfg_hs, &thr_hs, None),
+                "has_non_fisher_valid_filter must exempt active hotspot under --pass-only"
+            );
+            let mut cfg_hs_pass = cfg_hs.clone();
+            cfg_hs_pass.vcf_pass_only = true;
+            scratch.clear();
+            assert!(
+                matches!(
+                    build_single_vcf_event(&mut scratch, &hs_simplex, &reg_c3, &cfg_hs_pass, None),
+                    SingleVcfEvent::Record(_)
+                ),
+                "--pass-only must emit rescued <1% simplex hotspot indel as PASS"
+            );
+            // Non-hotspot `8 <= MSI <= 12` stutter in the exact same `--hotspot` run STILL fires MSI12:
+            assert_eq!(
+                filter_variant(&msi8, &cfg_hs, 0, None, 1.0, "1.16"),
+                vec!["MSI12"],
+                "non-hotspot 8<=MSI<=12 stutter must remain MSI12 even when --hotspot is active"
+            );
+            assert!(has_non_fisher_valid_filter(&msi8, &cfg_hs, &thr_hs, None));
 
             // 4. 2bp -> 1bp complex substitution (`GG>C`, len_diff == 1, min == 1, !starts_with) is 100% immune
             let mut complex_gg_c = hg008_stutter_single.clone();
@@ -11034,7 +11083,7 @@ mod tests {
             "paired somatic <1% monomer 8<=MSI<=12 1-bp stutter FP must fire MSI12 under Switch 46"
         );
 
-        // Paired duplex_cnt >= 1 immunity
+        // Paired duplex_cnt >= 1 & active `v1.is_hotspot` immunity (Issue #198)
         let mut hg008_som_dup = hg008_som_t.clone();
         hg008_som_dup.duplex_cnt = 2;
         assert_eq!(
@@ -11045,6 +11094,50 @@ mod tests {
             )
             .filter_str(),
             "PASS"
+        );
+        let mut hg008_som_hs = hg008_som_t.clone();
+        hg008_som_hs.is_hotspot = true;
+        assert_eq!(
+            format_paired_vcf_record(
+                &somatic_sv(
+                    hg008_som_hs.clone(),
+                    Some(hg008_som_n.clone()),
+                    "StrongSomatic"
+                ),
+                "chr2",
+                &paired_sw46
+            )
+            .filter_str(),
+            "MSI12",
+            "paired v1.is_hotspot without active config.hotspot must still fire MSI12"
+        );
+        let mut paired_sw46_hs = paired_sw46.clone();
+        paired_sw46_hs.hotspot = Some(crate::hotspot::HotspotConfig::builtin());
+        assert_eq!(
+            format_paired_vcf_record(
+                &somatic_sv(hg008_som_hs, Some(hg008_som_n.clone()), "StrongSomatic"),
+                "chr2",
+                &paired_sw46_hs
+            )
+            .filter_str(),
+            "PASS",
+            "paired v1.is_hotspot with active config.hotspot must exempt <1% simplex hotspot indel from MSI12"
+        );
+        let mut hg008_som_n_hs_only = hg008_som_n.clone();
+        hg008_som_n_hs_only.is_hotspot = true;
+        assert_eq!(
+            format_paired_vcf_record(
+                &somatic_sv(
+                    hg008_som_t.clone(),
+                    Some(hg008_som_n_hs_only),
+                    "StrongSomatic"
+                ),
+                "chr2",
+                &paired_sw46_hs
+            )
+            .filter_str(),
+            "MSI12",
+            "paired MSI12 exemption must check tumor v1.is_hotspot, never v2.is_hotspot"
         );
 
         // Paired 2bp->1bp GG>C complex immunity

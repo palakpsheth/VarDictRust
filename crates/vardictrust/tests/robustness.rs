@@ -11201,22 +11201,28 @@ fn v120_pr3_cli_hotspot_compat_pins_and_learned_ob_subprocess_e2e() {
         "custom --hotspot file must never be truncated on --output collision"
     );
 
-    // `--hotspot=builtin` on partial 1-contig FASTA fails cleanly with actionable `.fai` message
-    let builtin_partial = base_cmd()
-        .arg("-G")
-        .arg(&tp53_fa)
-        .arg("-b")
-        .arg(&tp53_vd1_bam)
-        .args(["-R", &tp53_reg, "--preset", "ctdna", "--hotspot=builtin"])
-        .output()
-        .unwrap();
-    assert!(!builtin_partial.status.success() && builtin_partial.status.code() != Some(101));
-    assert!(
-        String::from_utf8_lossy(&builtin_partial.stderr)
-            .contains("--hotspot=builtin rejected reference contig 'chr17'"),
-        "got stderr: {}",
-        String::from_utf8_lossy(&builtin_partial.stderr)
-    );
+    // `--hotspot=builtin`, `=builtin-solid`, and `=builtin-heme` on partial 1-contig FASTA fail cleanly
+    for hs_mode in [
+        "--hotspot=builtin",
+        "--hotspot=builtin-solid",
+        "--hotspot=builtin-heme",
+    ] {
+        let builtin_partial = base_cmd()
+            .arg("-G")
+            .arg(&tp53_fa)
+            .arg("-b")
+            .arg(&tp53_vd1_bam)
+            .args(["-R", &tp53_reg, "--preset", "ctdna", hs_mode])
+            .output()
+            .unwrap();
+        assert!(!builtin_partial.status.success() && builtin_partial.status.code() != Some(101));
+        assert!(
+            String::from_utf8_lossy(&builtin_partial.stderr)
+                .contains("--hotspot=builtin rejected reference contig 'chr17'"),
+            "got stderr for {hs_mode}: {}",
+            String::from_utf8_lossy(&builtin_partial.stderr)
+        );
+    }
 
     // 2. `--preset wes` default `Learned` (`NetAsym12`) vs `--orientation-bias=off` on real SEQC2 24h FFPE
     let ffpe_fa = dir.path().join("ffpe_local.fa");
@@ -11324,6 +11330,8 @@ fn v120_pr3_cli_hotspot_compat_pins_and_learned_ob_subprocess_e2e() {
     // 3. Negative CLI flag combinations exit cleanly (non-zero, != 101)
     for bad_argv in [
         &["-hotspot", "-R", "chr17:400-460"][..],
+        &["--hotspot=builtin-solid:0.01", "-R", "chr17:400-460"][..],
+        &["--hotspot=builtin-heme:bad:1", "-R", "chr17:400-460"][..],
         &["--compat=v1.1", "--compat=v1.2", "-R", "chr17:400-460"][..],
         &["--parity", "--compat=v1.2", "-R", "chr17:400-460"][..],
         &["--orientation-bias=learn:1.5", "-R", "chr17:400-460"][..],
