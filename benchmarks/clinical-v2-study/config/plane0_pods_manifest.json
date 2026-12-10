@@ -6444,7 +6444,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734640",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D4_CD34_txid9606_SRR11609141",
@@ -6540,7 +6541,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734378",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D4_CD34_txid9606_SRR11609179",
@@ -6956,7 +6958,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734652",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D4_CD34_txid9606_SRR11609182",
@@ -7052,7 +7055,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734653",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13974100",
@@ -7084,7 +7088,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734641",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11291_HiFispCas9_SRR19734655",
@@ -7100,7 +7105,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734655",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D2_CRISPResso2_SRR3305545",
@@ -7116,7 +7122,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR3305545",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11397_MOCK_SRR19734044",
@@ -7132,7 +7139,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734044",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C10D1_HG002_MASseq_bai",
@@ -7164,7 +7172,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734046",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11458_MOCK_SRR19734301",
@@ -7180,7 +7189,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734301",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D2_CRISPResso2_SRR3305544",
@@ -7196,7 +7206,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR3305544",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11458_HiFispCas9_SRR19734054",
@@ -7212,7 +7223,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734054",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D1_CRISPECTOR_SRR11670829",
@@ -7244,7 +7256,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734642",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11296_MOCK_SRR19734045",
@@ -7260,7 +7273,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734045",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11296_HiFispCas9_SRR19734654",
@@ -7276,7 +7290,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734654",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D1_CRISPECTOR_SRR11670828",
@@ -7324,7 +7339,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734637",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D1_CRISPECTOR_SRR11670824",
@@ -7356,7 +7372,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR3305543",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_4708_HiFispCas9_SRR19734537",
@@ -7372,7 +7389,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734537",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11290_spCas9_SRR19734379",
@@ -7388,7 +7406,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 45,
       "sra_accession": "SRR19734379",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973840",
@@ -7452,7 +7471,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734525",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D2_CRISPResso2_SRR3305546",
@@ -7468,7 +7488,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR3305546",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11398_MOCK_SRR19734043",
@@ -7484,7 +7505,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734043",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D1_CRISPECTOR_SRR11670827",
@@ -7516,7 +7538,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734391",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11437_MOCK_SRR19734041",
@@ -7532,7 +7555,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734041",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11414_MOCK_SRR19734042",
@@ -7548,7 +7572,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734042",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C09D1_CRISPECTOR_SRR11670825",
@@ -7596,7 +7621,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734128",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11437_HiFispCas9_SRR19734055",
@@ -7612,7 +7638,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734055",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11437_spCas9_SRR19734638",
@@ -7628,7 +7655,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734638",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11510_spCas9_SRR19734636",
@@ -7644,7 +7672,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734636",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C05D4_CRC_amp_ERR791897",
@@ -7676,7 +7705,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734047",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C05D4_CRC_amp_ERR791904",
@@ -7708,7 +7738,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734651",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11414_spCas9_SRR19734639",
@@ -7724,7 +7755,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734639",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11510_MOCK_SRR19734650",
@@ -7740,7 +7772,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 46,
       "sra_accession": "SRR19734650",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_HPC7_11510_HiFispCas9_SRR19734053",
@@ -7756,7 +7789,8 @@
       "est_tmp_bytes": 33554432,
       "est_duration_sec": 48,
       "sra_accession": "SRR19734053",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C05D4_CRC_amp_ERR791900",
@@ -10992,7 +11026,8 @@
       "est_tmp_bytes": 521119856,
       "est_duration_sec": 164,
       "sra_accession": "ERR11242644",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C05D3_AmpliSeq_N",
@@ -11040,7 +11075,8 @@
       "est_tmp_bytes": 584389365,
       "est_duration_sec": 173,
       "sra_accession": "ERR11242643",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C08D3_AML_ITDpos_bwa_SRR15006540",
@@ -11689,7 +11725,8 @@
       "est_tmp_bytes": 748030002,
       "est_duration_sec": 197,
       "sra_accession": "ERR11242650",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973839",
@@ -12011,7 +12048,8 @@
       "est_tmp_bytes": 850153954,
       "est_duration_sec": 213,
       "sra_accession": "ERR11242623",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973776",
@@ -12075,7 +12113,8 @@
       "est_tmp_bytes": 867724032,
       "est_duration_sec": 215,
       "sra_accession": "ERR11242625",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973866",
@@ -12348,7 +12387,8 @@
       "est_tmp_bytes": 966961293,
       "est_duration_sec": 230,
       "sra_accession": "ERR11242624",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973835",
@@ -12412,7 +12452,8 @@
       "est_tmp_bytes": 991840609,
       "est_duration_sec": 233,
       "sra_accession": "ERR11242627",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C18D3_CRC_SRR13973777",
@@ -14330,7 +14371,8 @@
       "est_tmp_bytes": 7780254751,
       "est_duration_sec": 1223,
       "sra_accession": "SRR40571718",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C10D4_Kinnex_Hs578Bst_SRR40571717",
@@ -14346,7 +14388,8 @@
       "est_tmp_bytes": 7986193294,
       "est_duration_sec": 1251,
       "sra_accession": "SRR40571717",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C10D4_Kinnex_HCC1395_SRR40571719",
@@ -14362,7 +14405,8 @@
       "est_tmp_bytes": 8125942539,
       "est_duration_sec": 1273,
       "sra_accession": "SRR40571719",
-      "ref_fasta_id": "GRCh38.d1.vd1"
+      "ref_fasta_id": "GRCh38.d1.vd1",
+      "paired": false
     },
     {
       "id": "P1_C10D1_HG002_mRNA",

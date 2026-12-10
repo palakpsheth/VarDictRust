@@ -1499,9 +1499,16 @@ class TestPlane0Conveyor(unittest.TestCase):
         ):
             self.assertNotIn(dropped, item_ids)
         self.assertIn("P1_C14D3_FFPE_NextSeq_24h_SampleB_WT_SRR15202213", item_ids)
-        c05d2_items = [it for it in items if it.get("dataset_id") == "C05-D2"]
-        self.assertEqual(len(c05d2_items), 5)
-        self.assertTrue(all(it.get("paired") is False for it in c05d2_items))
+        for se_ds, se_expected_len in (
+            ("C05-D2", 5),
+            ("C09-D2", 4),
+            ("C10-D4", 3),
+            ("C17-D4", 7),
+            ("HPC-7", 30),
+        ):
+            se_items = [it for it in items if it.get("dataset_id") == se_ds]
+            self.assertEqual(len(se_items), se_expected_len, se_ds)
+            self.assertTrue(all(it.get("paired") is False for it in se_items), se_ds)
         for p8_pass_id in ("P8_C03D1_HG008_BCM_ILMN_p2", "P8_C03D1_HG008_BCM_ILMN_p13"):
             rec = next(it for it in items if it["id"] == p8_pass_id)
             self.assertEqual(rec.get("retain_until_pod"), "P8")
