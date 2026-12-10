@@ -1,0 +1,32 @@
+# Conflict-isolated CLI & comparator environment for VarDictRust pre-v2.0.0 clinical study.
+# Target prefix: $STUDY_CACHE_DIR/conda-cli
+# Bootstrap example (zero writes outside /mnt/media_backups):
+#   CONDA_PKGS_DIRS="$STUDY_CACHE_DIR/conda-pkgs" TMPDIR="$STUDY_CACHE_DIR/tmp" \
+#   HOME="$STUDY_CACHE_DIR/sandbox_home" /home/palak/miniconda3/bin/conda env create \
+#     -p "$STUDY_CACHE_DIR/conda-cli" -f benchmarks/clinical-v2-study/env/study-cli-tools.yml
+# Reuses /home/palak/miniconda3/envs/{g4-tools,truvari-env}/bin read-only
+# (samtools, bcftools, bedtools, bwa, rtg-tools, fgumi, truvari).
+# Note: aardvark>=1.3.0 (PacificBiosciences/aardvark, adding phase-compare + ~30x faster
+# compare + --enable-hpc-basepair-metrics) and ferro-hgvs (fulcrumgenomics/ferro-hgvs) are
+# pinned here; if Bioconda lags v1.3.0, Task 1 installs the verified official Linux x86_64
+# release tarball (aardvark-v1.3.0-x86_64-unknown-linux-gnu.tar.gz, md5sum -c aardvark.md5).
+name: study-cli-tools
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - sra-tools
+  - pigz
+  - aria2
+  - hisat2
+  - minimap2
+  - fgbio
+  - ucsc-liftover
+  - gatk4
+  - lofreq
+  - filt3r
+  - msisensor-pro
+  - ont-modkit
+  - aardvark>=1.3.0
+  - ferro-hgvs
