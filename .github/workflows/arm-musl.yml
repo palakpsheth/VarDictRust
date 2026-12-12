@@ -1,0 +1,65 @@
+name: ARM Musl
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  RUST_TEST_THREADS: "2"
+  RAYON_NUM_THREADS: "2"
+
+jobs:
+  arm-musl:
+    name: aarch64 musl workspace tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Harden GitHub Actions Runner
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - name: Cache Rust Workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v0-rust-arm-musl"
+      - name: Assert aarch64 musl target is provisioned
+        run: rustup target list --installed | grep -q aarch64-unknown-linux-musl
+      - name: Install musl toolchain for C dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Materialize Reference FASTAs
+        run: python3 harness/convert_fastas.py
+      # The aarch64 musl binaries are statically linked, so they run natively on
+      # the ARM runner: the shipped artifact itself is tested, without qemu's
+      # emulation slowdown (which makes wall-clock-bounded tests flaky).
+      - name: Run workspace tests for aarch64-unknown-linux-musl
+        env:
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          set -o pipefail
+          cargo test --workspace --target aarch64-unknown-linux-musl 2>&1 | tee arm-musl-test.log
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: arm-musl-test-log
+          path: arm-musl-test.log
+          if-no-files-found: warn
+          retention-days: 5
