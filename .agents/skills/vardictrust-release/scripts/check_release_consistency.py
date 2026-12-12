@@ -46,7 +46,11 @@ def read_text(repo_root: Path, rel_path: str, errors: list[str]) -> str:
     if not path.is_file():
         errors.append(f"MISSING FILE: {rel_path}")
         return ""
-    return path.read_text(encoding="utf-8")
+    content = path.read_text(encoding="utf-8")
+    if not content:
+        # An existing but empty file (e.g. a truncated README) must fail the gate, not silently skip every regex check.
+        errors.append(f"EMPTY FILE: {rel_path}")
+    return content
 
 
 def require_regex(
