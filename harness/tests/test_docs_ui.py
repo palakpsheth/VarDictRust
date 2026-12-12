@@ -535,10 +535,10 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         # Verify MathJax local config + CDN script ordering
         extra_js = proj.get("extra_javascript", [])
         self.assertIn("javascripts/mathjax.js", extra_js)
-        self.assertIn("https://unpkg.com/mathjax@3.2.2/es5/tex-mml-chtml.js", extra_js)
+        self.assertIn("javascripts/tex-mml-chtml.js", extra_js)
         self.assertLess(
             extra_js.index("javascripts/mathjax.js"),
-            extra_js.index("https://unpkg.com/mathjax@3.2.2/es5/tex-mml-chtml.js"),
+            extra_js.index("javascripts/tex-mml-chtml.js"),
             "javascripts/mathjax.js must load before tex-mml-chtml.js so window.MathJax is configured first",
         )
         mathjax_js_path = REPO_ROOT / "docs" / "javascripts" / "mathjax.js"
@@ -1925,6 +1925,7 @@ code {{ font-family: monospace; background-color: rgba(175, 184, 193, 0.2); padd
                     "https://github.com/sigven/pcgr/",
                     "https://github.com/EBIvariation/vcf-validator/",
                     "https://github.com/fulcrumgenomics/",
+                    "https://github.com/clintval/",
                     "https://github.com/Kennedy-Lab-UW/VarDictJava/",
                     "https://github.com/hedera-dx/VarDictJava/",
                     "https://github.com/fengqing-dong/VarDictJava",
