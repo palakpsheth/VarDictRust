@@ -40,7 +40,7 @@ jobs:
           prefix-key: "v0-rust-arm-musl"
       - name: Assert aarch64 musl target is provisioned
         run: rustup target list --installed | grep -q aarch64-unknown-linux-musl
-      - name: Install musl toolchain for C dependencies
+      - name: Install musl toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
@@ -49,9 +49,15 @@ jobs:
       # The aarch64 musl binaries are statically linked, so they run natively on
       # the ARM runner: the shipped artifact itself is tested, without qemu's
       # emulation slowdown (which makes wall-clock-bounded tests flaky).
+      # Do NOT force CC_aarch64_unknown_linux_musl=musl-gcc: jemalloc's
+      # configure detects atomics by *linking* probe programs, and Ubuntu's
+      # musl-gcc wrapper fails those probes on aarch64, so no atomic
+      # implementation is detected and the build dies on
+      # include/jemalloc/internal/atomic.h `#error "Don't have atomics ..."`.
+      # The certified x86_64 musl job (benchmarks/evidence/musl-ci.json) also
+      # leaves C dependencies to the host compiler; rust-std supplies the musl
+      # libc/crt, so the linked test binaries are still genuinely static-musl.
       - name: Run workspace tests for aarch64-unknown-linux-musl
-        env:
-          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -o pipefail
           cargo test --workspace --target aarch64-unknown-linux-musl 2>&1 | tee arm-musl-test.log
