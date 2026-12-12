@@ -52,11 +52,11 @@ flowchart TD
     end
 
     subgraph Level4 ["Level 4: Ground Truth Concordance Benchmarking (Tier-3)"]
-        T_HG002["GIAB HG002 NIST v4.2.1 (F1: 0.9699, EQUAL)"]
+        T_HG002["GIAB HG002 NIST v4.2.1 (F1: 0.9699 at optimal QUAL, EQUAL)"]
         T_SEQC2["SEQC2 HCC1395 v1.2.1 Somatic (EQUAL)"]
         T_HG008["GIAB HG008 NIST Draft v0.3 (EQUAL)"]
-        T_HG005["GIAB HG005 NIST v4.2.1 (F1: 0.9667, EQUAL)"]
-        T_NA24385["GIAB NA24385 b37 NIST v4.2.1 (F1: 1.0000, EQUAL)"]
+        T_HG005["GIAB HG005 NIST v4.2.1 (F1: 0.9667 at optimal QUAL, EQUAL)"]
+        T_NA24385["GIAB NA24385 b37 NIST v4.2.1 (F1: 1.0000 at optimal QUAL, EQUAL)"]
         T_Sites["Bitwise Site List Identity: tp/fp/fn.sites diff == 0"]
     end
 
@@ -564,7 +564,7 @@ bash harness/run_multimodal_slices.sh
 
 # 6. Level 4: Reproduce Ground Truth Concordance Benchmarking (<15s)
 bash harness/concordance_multimodal.sh
-# Expected: HG005 (F1=0.9667) and NA24385 b37 (F1=1.0000) both EQUAL (0 site diffs)
+# Expected: HG005 (F1=0.9667 at optimal QUAL) and NA24385 b37 (F1=1.0000 at optimal QUAL) both EQUAL (0 site diffs)
 
 # 7. Level 5: Reproduce Continuous Performance Budgets (<1s)
 python3 harness/perf_budget.py hg008-tier2 seqc2-exome-tier2 hg002-tier2 amplicon-tier2 hg008-cram-twin

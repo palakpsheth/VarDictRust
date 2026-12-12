@@ -137,8 +137,9 @@ MAX_EXPLICIT_SV_SEQ_BP = 32_768
 
 
 def check_explicit_sv_ceiling(ref: str, alt: str) -> None:
-    """The engine materializes explicit SV sequence strictly below 32,768 bp (max 32,767 bp)."""
-    if max(len(ref), len(alt)) >= MAX_EXPLICIT_SV_SEQ_BP:
+    """The engine materializes explicit SV sequence strictly below 32,768 bp (max 32,767 bp),
+    plus one anchor base in the VCF allele, so 32,768 bp alleles are legal."""
+    if max(len(ref), len(alt)) > MAX_EXPLICIT_SV_SEQ_BP:
         raise AssertionError(
             f"-L 1000000 exceeded MAX_EXPLICIT_SV_SEQ_BP ({MAX_EXPLICIT_SV_SEQ_BP} bp): "
             f"ref={len(ref)} alt={len(alt)}"

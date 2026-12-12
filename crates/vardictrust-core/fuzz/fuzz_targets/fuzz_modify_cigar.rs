@@ -13,17 +13,13 @@ use vardictrust_core::reference::SeedMap;
 use vardictrust_core::types::VardictError;
 
 /// A rejected read must carry a legitimate rejection class: `JavaThrows` models
-/// the Java exception that skips the read, and `Parse` a malformed input. Any
-/// other class is an internal error, not hostile input.
+/// the Java exception that skips the read. Any other class is an internal error,
+/// not hostile input.
 fn assert_legitimate_rejection(context: &str, err: VardictError) {
     match err {
         VardictError::JavaThrows(msg) => assert!(
             !msg.is_empty(),
             "{context}: JavaThrows rejection without a message"
-        ),
-        VardictError::Parse(msg) => assert!(
-            !msg.is_empty(),
-            "{context}: Parse rejection without a message"
         ),
         other => panic!("{context}: modify_cigar returned a non-rejection error class: {other:?}"),
     }
@@ -120,9 +116,10 @@ fuzz_target!(|data: &[u8]| {
             100,
             &config,
         );
+        let res = probe.modify_cigar();
         assert!(
-            probe.modify_cigar().is_ok(),
-            "modify_cigar rejected a well-formed 10M read"
+            res.is_ok(),
+            "modify_cigar rejected a well-formed 10M read: {res:?}"
         );
     }
 

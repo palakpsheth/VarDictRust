@@ -1019,7 +1019,7 @@ def check_doc_numbers(repo_root: pathlib.Path) -> list[str]:
                 float(raw) if isinstance(raw, (int, float)) else None,
                 float(optimal) if isinstance(optimal, (int, float)) else None,
             )
-    f1_re = re.compile(r"F_1\s*=\s*\$?\s*([0-9]+(?:\.[0-9]+)?)")
+    f1_re = re.compile(r"F_?1\s*[:=]\s*\$?\s*([0-9]+(?:\.[0-9]+)?)")
     labeled_re = re.compile(r"optimal|\bQUAL\b|threshold", re.IGNORECASE)
     for rel, no, line in docs:
         for m in f1_re.finditer(line):

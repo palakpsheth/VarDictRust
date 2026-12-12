@@ -5,7 +5,7 @@ harness/tests/test_verify_public_data.py
 Unit tests for harness/verify_public_data.py fail-closed gates:
 1. The RWD confusion-matrix ratchet is required for --suite all even with zero live cells.
 2. BAM vs CRAM parity compares full VCF rows (FORMAT/sample GT/DP included), not just the first 8 columns.
-3. The explicit SV sequence ceiling rejects 32,768 bp (documented max is 32,767 bp).
+3. The explicit SV sequence ceiling allows 32,768 bp alleles (32,767 bp SV + anchor) and rejects 32,769 bp.
 Python 3 standard library only.
 """
 
@@ -45,11 +45,12 @@ class TestBamCramParity(unittest.TestCase):
 
 
 class TestSvCeiling(unittest.TestCase):
-    def test_sv_ceiling_rejects_32768(self):
-        """MAX_EXPLICIT_SV_SEQ_BP is 32,768 bp strict: 32,767 is allowed, 32,768 must raise."""
+    def test_sv_ceiling_rejects_32769(self):
+        """svlen is strictly < 32,768 bp, so a 32,768 bp allele (32,767 SV + anchor) is legal."""
         vpd.check_explicit_sv_ceiling("A", "A" * 32767)
+        vpd.check_explicit_sv_ceiling("A", "A" * 32768)
         with self.assertRaises(AssertionError):
-            vpd.check_explicit_sv_ceiling("A", "A" * 32768)
+            vpd.check_explicit_sv_ceiling("A", "A" * 32769)
 
 
 if __name__ == "__main__":

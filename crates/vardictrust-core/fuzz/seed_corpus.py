@@ -56,7 +56,10 @@ def main() -> int:
         print(f"ERROR: no REF/SAM records in {FIXTURE}", file=sys.stderr)
         return 1
     # Verbatim real reference window + verbatim real read (SEQ/QUAL).
-    ref_name = next(name for name, s in refs.items() if len(s) >= 1024)
+    ref_name = next((name for name, s in refs.items() if len(s) >= 1024), None)
+    if ref_name is None:
+        print(f"ERROR: no REF window >= 1024 bp in {FIXTURE}", file=sys.stderr)
+        return 1
     ref = refs[ref_name]
     rname, _, pos, seq, qual = reads[0]
     n = min(len(ref), len(seq))
@@ -81,7 +84,9 @@ def main() -> int:
     # to nothing downstream.
     write_seed(
         bed / "seed_amp_inverted",
-        bytes([14]) + b"chr1\t100\t50\tGENE\t0\t+\t60\t70\n",
+        # Even second byte: the fuzzer takes the default-column amplicon path
+        # (odd would divert the payload into the custom-column branch).
+        bytes([14, 10]) + b"chr1\t100\t50\tGENE\t0\t+\t60\t70\n",
     )
 
     # fuzz_modify_cigar: [pos u16] [max_rl] [compat << 5 | offset] [mask x8]
