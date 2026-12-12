@@ -99,6 +99,7 @@ jobs:
       - name: 6. Code Coverage Gate (cargo-llvm-cov >= 90% Lines)
         id: coverage-gate
         run: |
+          set -o pipefail
           t0=$SECONDS
           echo "[$(date '+%H:%M:%S')] [Step 6/9] Generating aggregated coverage report and enforcing >= 90% line coverage..."
           cargo llvm-cov report --ignore-filename-regex '(^|/)tests/' --fail-under-lines 90 | tee /tmp/llvm_cov_summary.txt
@@ -113,6 +114,7 @@ jobs:
           trap 'rm -rf "$TMP_GS"' EXIT
           for py_test in \
             harness/tests/test_bioconda_recipe.py \
+            harness/tests/test_ci_workflows.py \
             harness/tests/test_compare_vcf.py \
             harness/tests/test_confusion_ratchet.py \
             harness/tests/test_docs_ui.py \
@@ -199,6 +201,29 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  msrv:
+    name: MSRV Check (Declared rust-version)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Harden GitHub Actions Runner
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: 1.91.0
+      - name: Cache Rust Workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: "v0-rust-msrv"
+      - name: Cargo Check on Declared MSRV
+        run: cargo +1.91.0 check --workspace --locked
 
   cross-arch-digests:
     name: Cross-Arch VCF Determinism Digests (${{ matrix.arch }})
