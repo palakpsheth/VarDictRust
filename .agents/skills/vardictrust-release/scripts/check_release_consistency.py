@@ -37,7 +37,9 @@ EXPECTED_TEST_COUNTS = {
     "cram_stack": 3,
     "cli_bin": 39,
     "cli_integration": 37,
-    "harness_self_tests": 39,
+    "harness_self_tests": 42,
+    "harness_self_tests_sh": 25,
+    "harness_self_tests_py": 17,
 }
 
 
@@ -1038,10 +1040,15 @@ def check_pre_tag_surfaces(
     sh_cnt = len(list((repo_root / "harness" / "tests").glob("test_*.sh")))
     py_cnt = len(list((repo_root / "harness" / "tests").glob("test_*.py")))
     total_self_tests = sh_cnt + py_cnt
-    if sh_cnt != 25 or py_cnt != 14 or total_self_tests != tc["harness_self_tests"]:
+    if (
+        sh_cnt != tc["harness_self_tests_sh"]
+        or py_cnt != tc["harness_self_tests_py"]
+        or total_self_tests != tc["harness_self_tests"]
+    ):
         errors.append(
             f"harness/tests/ has {total_self_tests} scripts ({sh_cnt} .sh + {py_cnt} .py), "
-            f"expected {tc['harness_self_tests']} (25 .sh + 14 .py)"
+            f"expected {tc['harness_self_tests']} "
+            f"({tc['harness_self_tests_sh']} .sh + {tc['harness_self_tests_py']} .py)"
         )
     require_regex(
         repo_root,
@@ -1053,8 +1060,8 @@ def check_pre_tag_surfaces(
     require_regex(
         repo_root,
         "harness/run_self_tests.sh",
-        rf"all {tc['harness_self_tests']} harness diagnostic scripts \(25 shell tests\s*\n#\s*and 14 python test suites",
-        f"harness/run_self_tests.sh cites {tc['harness_self_tests']} diagnostic scripts (25 shell + 14 python)",
+        rf"all {tc['harness_self_tests']} harness diagnostic scripts \({tc['harness_self_tests_sh']} shell tests\s*\n#\s*and {tc['harness_self_tests_py']} python test suites",
+        f"harness/run_self_tests.sh cites {tc['harness_self_tests']} diagnostic scripts ({tc['harness_self_tests_sh']} shell + {tc['harness_self_tests_py']} python)",
         errors,
     )
 
@@ -1232,8 +1239,8 @@ def check_pre_tag_surfaces(
     require_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        rf"{tc['harness_self_tests']} specialized scripts(?:\*\*)? \(25 shell tests and 14 Python unit test suites\)",
-        f"test-matrix-and-ci-audit.md cites {tc['harness_self_tests']} specialized scripts (25 shell + 14 Python)",
+        rf"{tc['harness_self_tests']} specialized scripts(?:\*\*)? \({tc['harness_self_tests_sh']} shell tests and {tc['harness_self_tests_py']} Python unit test suites\)",
+        f"test-matrix-and-ci-audit.md cites {tc['harness_self_tests']} specialized scripts ({tc['harness_self_tests_sh']} shell + {tc['harness_self_tests_py']} Python)",
         errors,
     )
     forbid_regex(
