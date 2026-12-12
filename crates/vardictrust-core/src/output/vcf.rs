@@ -190,7 +190,7 @@ fn load_contigs_checked(
 /// Load contig lengths from reference .fai index, falling back to BAM header.
 /// Ports print_contigs / print_reference logic and fixes issue #320.
 #[deprecated(
-    since = "1.3.0",
+    since = "1.4.0",
     note = "contig lengths are resolved internally by the VCF writer via load_contigs_checked; removal planned for 2.0"
 )]
 pub fn load_contigs(

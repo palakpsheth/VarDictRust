@@ -178,7 +178,7 @@ fn best_soft_pos(soft: &indexmap::IndexMap<i32, i32>) -> Option<i32> {
 /// Filter all possible structural variants structures.
 /// Ports `VariationRealigner.filterAllSVStructures`.
 #[deprecated(
-    since = "1.3.0",
+    since = "1.4.0",
     note = "use filter_all_sv_structures_with_config; removal planned for 2.0"
 )]
 pub fn filter_all_sv_structures(var_data: &mut crate::variations::VariationData) {

@@ -2101,7 +2101,7 @@ pub fn parse_java_number_usize(s: &str) -> Result<usize, String> {
 
 /// Unsigned `u8` wrapper around [`parse_java_number_i32`] rejecting out-of-range results.
 #[deprecated(
-    since = "1.3.0",
+    since = "1.4.0",
     note = "use parse_java_number_u32 or parse_java_number_usize with try_from; removal planned for 2.0"
 )]
 pub fn parse_java_number_u8(s: &str) -> Result<u8, String> {
