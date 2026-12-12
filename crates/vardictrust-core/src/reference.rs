@@ -5,6 +5,7 @@
 use crate::config::Config;
 use crate::regions::Region as BedRegion;
 use crate::types::{Pos1, VardictError};
+use indexmap::IndexMap;
 use noodles::fasta::fai;
 use noodles::fasta::io::IndexedReader;
 use std::cell::RefCell;
@@ -20,6 +21,10 @@ const BGZF_XLEN_SUBFIELD: [u8; 6] = [0x06, 0x00, b'B', b'C', 0x02, 0x00];
 
 /// Maximum number of distinct reference FASTA paths retained in [`SHARED_FASTA_META_CACHE`].
 const MAX_SHARED_FASTA_META_ENTRIES: usize = 64;
+
+/// Maximum number of distinct reference FASTA paths retained in the thread-local
+/// [`FASTA_READER_CACHE`]; each entry holds one open file descriptor.
+const MAX_FASTA_READER_CACHE_ENTRIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SingleFileStamp {
@@ -71,7 +76,9 @@ struct CachedFastaReader {
 }
 
 thread_local! {
-    static FASTA_READER_CACHE: RefCell<HashMap<PathBuf, CachedFastaReader>> = RefCell::new(HashMap::new());
+    /// LRU-ordered (front = least recently used) reader cache, capped at
+    /// [`MAX_FASTA_READER_CACHE_ENTRIES`] open file descriptors per thread.
+    static FASTA_READER_CACHE: RefCell<IndexMap<PathBuf, CachedFastaReader>> = RefCell::new(IndexMap::new());
 }
 
 #[cfg(test)]
@@ -87,6 +94,11 @@ pub(crate) fn reset_get_base_calls() {
 #[cfg(test)]
 pub(crate) fn get_base_calls() -> u64 {
     GET_BASE_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn fasta_reader_cache_len() -> usize {
+    FASTA_READER_CACHE.with(|cache| cache.borrow().len())
 }
 
 /// Clears the current thread's cached FASTA readers and the process-wide shared FASTA metadata cache.
@@ -604,10 +616,16 @@ pub fn fetch_subsequence(
 ) -> Result<Vec<u8>, VardictError> {
     FASTA_READER_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let needs_reload = match cache.get(fasta_path) {
+        // LRU touch: remove then reinsert a live entry at the most-recent end.
+        let needs_reload = match cache.shift_remove(fasta_path) {
             Some(cached) => {
-                probe_current_fasta_stamp(fasta_path, cached.stamp.gzi.is_some())
-                    != Some(cached.stamp)
+                let fresh = probe_current_fasta_stamp(fasta_path, cached.stamp.gzi.is_some())
+                    == Some(cached.stamp);
+                if fresh {
+                    cache.insert(fasta_path.to_path_buf(), cached);
+                }
+                // Stale reader dropped here, closing its descriptor before reopening.
+                !fresh
             }
             None => true,
         };
@@ -615,6 +633,11 @@ pub fn fetch_subsequence(
             let (file, stamp, meta) = load_or_cache_shared_fasta_meta(fasta_path)?;
             let fasta_reader = build_fasta_buf_reader(file, 8 * 1024, meta.gzi_index.clone());
             let index = meta.fai_index.clone();
+            if cache.len() >= MAX_FASTA_READER_CACHE_ENTRIES {
+                if let Some(evict_key) = cache.keys().next().cloned() {
+                    cache.shift_remove(&evict_key);
+                }
+            }
             cache.insert(
                 fasta_path.to_path_buf(),
                 CachedFastaReader {
@@ -3201,6 +3224,77 @@ mod tests {
                 .contains("Query asks for data past end of contig chr1"),
             "unexpected error: {err_stale}"
         );
+    }
+
+    /// Real hg19 reference sequence (301 bp) copied from
+    /// `scratch/g4/seqc2/debug_ref.fa` (`chr1:202015000-202015300`); the contig header is
+    /// simplified to `chr1` so the copy stays a valid indexed FASTA.
+    const REAL_REF_SEQ: &str = "GCACGGTTACAGGCCAGTGTAGGGAAAGAGCTTCTGCTTGCCAGTGTGAAGAACAGAGGAGTTTAGGAAGTGTGAGTCAGGCTCAGCTTAGTCAGGCAGAGACCAGTGGGCATGGGTTACCTGGGGGTAACGCGGGCCAGGTGGGCGGGCTGGCAGCCTGGGGCCCATTTCCTGCCAAAGCACCTCTGACCATCCTTCTCTTCACCCAGGTACTACTACAAACGGGAGATCCTGGAACGGGTGGATGGCCGGCGACTCGTCTACAAGTTTGGCAAAAACTCAAGCGGCTGGAAGGAGGAAG";
+
+    /// Writes the real reference sequence to a fresh `ref_{i}.fa` + `.fai` pair.
+    fn write_real_ref_copy(dir: &Path, i: usize) -> PathBuf {
+        let fa_path = dir.join(format!("ref_{i}.fa"));
+        let len = REAL_REF_SEQ.len();
+        fs::write(&fa_path, format!(">chr1\n{REAL_REF_SEQ}\n")).unwrap();
+        fs::write(
+            dir.join(format!("ref_{i}.fa.fai")),
+            format!("chr1\t{len}\t6\t{len}\t{}\n", len + 1),
+        )
+        .unwrap();
+        fa_path
+    }
+
+    /// Paths of open file descriptors pointing under `dir` (unique per test, so parallel
+    /// tests in the same process cannot pollute the count).
+    #[cfg(target_os = "linux")]
+    fn open_fds_under(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| fs::read_link(e.path()).ok())
+            .filter(|target| target.starts_with(dir))
+            .collect()
+    }
+
+    #[test]
+    fn fasta_reader_cache_is_bounded() {
+        clear_fasta_reader_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let expected = &REAL_REF_SEQ.as_bytes()[9..20];
+
+        for i in 0..100 {
+            let p = write_real_ref_copy(dir.path(), i);
+            let seq = fetch_subsequence(&p, "chr1", Pos1(10), Pos1(20)).unwrap();
+            assert_eq!(seq, expected);
+        }
+        assert!(
+            fasta_reader_cache_len() <= MAX_FASTA_READER_CACHE_ENTRIES,
+            "thread-local FASTA reader cache must stay bounded, got {}",
+            fasta_reader_cache_len()
+        );
+
+        // LRU: a touched entry must survive a partial round of distinct-path inserts
+        // (7 < cap), which it could not if the touch had not moved it to the MRU end.
+        let recently_used = dir.path().join("ref_0.fa");
+        fetch_subsequence(&recently_used, "chr1", Pos1(10), Pos1(20)).unwrap();
+        for i in 100..107 {
+            let p = write_real_ref_copy(dir.path(), i);
+            fetch_subsequence(&p, "chr1", Pos1(10), Pos1(20)).unwrap();
+        }
+        assert!(fasta_reader_cache_len() <= MAX_FASTA_READER_CACHE_ENTRIES);
+        #[cfg(target_os = "linux")]
+        {
+            let fds = open_fds_under(dir.path());
+            assert!(
+                fds.len() <= MAX_FASTA_READER_CACHE_ENTRIES,
+                "open FASTA descriptors must stay bounded, got {}",
+                fds.len()
+            );
+            assert!(
+                fds.iter().any(|p| p == &recently_used),
+                "recently used reader must survive eviction"
+            );
+        }
     }
 
     #[test]
