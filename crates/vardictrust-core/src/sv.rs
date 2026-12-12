@@ -448,9 +448,10 @@ fn is_has_and_not_equals_i64(reference: &Reference, chr: &str, pos64: i64, query
 ///
 /// shortcut: keys arrive in ascending `BTreeMap` order, but Java preserves
 /// insertion order within a bucket, so two clips sharing a bucket may be scanned
-/// in a different order and pick a different SV breakpoint; upgrade by
-/// threading a parallel insertion-order `Vec` through `CigarParser` /
-/// `VariationData` and inserting keys here in that order.
+/// in a different order and pick a different SV breakpoint; pinned by
+/// `test_find_del_sclip_scan_same_bucket_order_is_pinned_to_ascending_keys`.
+/// Upgrade by threading a parallel insertion-order `Vec` through `CigarParser` /
+/// `VariationData` / `partial_pipeline` and inserting keys here in that order.
 fn java_hashmap_order(keys: impl IntoIterator<Item = i32>) -> Vec<i32> {
     let mut map: crate::javamap::JavaHashMap<i32, ()> = crate::javamap::JavaHashMap::new();
     for k in keys {
@@ -8241,6 +8242,60 @@ mod tests {
         assert!(
             !var_data.non_insertion_variants.contains_key(&67),
             "ascending key order would have picked clip 155 first (bp 67, -88)"
+        );
+    }
+
+    /// Pinned limitation for the `shortcut:` in [`java_hashmap_order`]: Java's
+    /// within-bucket chain order is INSERTION order, but the soft-clip maps are
+    /// `BTreeMap`s shared with `realign.rs`, so only ascending key order is available.
+    ///
+    /// Two 5' clips collide in bucket 4 at capacity 16 (`500 & 15 == 516 & 15 == 4`).
+    /// Java inserted 516 first (main-region pileup) and 500 later (mate-window partial
+    /// pipeline), so Java scans 516 first and emits the bp-371 DEL. This test pins the
+    /// Rust outcome (ascending keys -> clip 500 -> bp 351) so any future insertion-order
+    /// fix must consciously update it. RED evidence: asserting the Java winner (371)
+    /// failed with this scenario before the pin was written.
+    #[test]
+    fn test_find_del_sclip_scan_same_bucket_order_is_pinned_to_ascending_keys() {
+        // Executable statement of the residual: same bucket, insertion order wins in Java.
+        let mut java_map: crate::javamap::JavaHashMap<i32, ()> = crate::javamap::JavaHashMap::new();
+        java_map.insert(516, ());
+        java_map.insert(500, ());
+        assert_eq!(
+            java_map.keys().copied().collect::<Vec<_>>(),
+            vec![516, 500],
+            "Java HashMap iterates same-bucket keys in insertion order"
+        );
+
+        let seed500 = b"ACGTACGTACGTACGTA"; // 17 bp
+        let seed516 = b"TGCATGCATGCATGCAT"; // 17 bp
+        let (mut var_data, mut reference, chromosomes_lengths) = build_svrdel_scan_scenario(
+            &[(516, seed516), (500, seed500)],
+            520,
+            100,
+            4,
+            &[(333, seed500), (353, seed516)],
+        );
+        let config = crate::config::Config::default();
+
+        find_del(
+            &mut var_data,
+            std::path::Path::new(""),
+            &mut reference,
+            "chrT",
+            &config,
+            &chromosomes_lengths,
+        )
+        .unwrap();
+
+        // Ascending keys scan clip 500 first: bp 350 -> 351, softp 499, dellen 149.
+        assert!(
+            var_data.non_insertion_variants.contains_key(&351),
+            "pinned: ascending BTreeMap keys scan soft clip 500 before 516"
+        );
+        assert!(
+            !var_data.non_insertion_variants.contains_key(&371),
+            "Java insertion order (516 first) would emit bp 371, dellen 145"
         );
     }
 
