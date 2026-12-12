@@ -1471,7 +1471,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(data.get("schema_version"), 2)
         self.assertEqual(data.get("prebake_pods"), ["P0", "P1"])
         items = data.get("items", [])
-        self.assertEqual(len(items), 1113)
+        self.assertEqual(len(items), 1291)
         item_ids = {it["id"] for it in items}
         self.assertFalse(
             any("/genome-stratifications/v3.5/" in u for it in items for u in (it.get("urls") or [])),
@@ -1512,6 +1512,10 @@ class TestPlane0Conveyor(unittest.TestCase):
         for p8_pass_id in ("P8_C03D1_HG008_BCM_ILMN_p2", "P8_C03D1_HG008_BCM_ILMN_p13"):
             rec = next(it for it in items if it["id"] == p8_pass_id)
             self.assertEqual(rec.get("retain_until_pod"), "P8")
+        c08d3_itd = {it["sra_accession"] for it in items if it.get("dataset_id") == "C08-D3" and "ITDpos" in it["id"]}
+        self.assertEqual(len(c08d3_itd), 114)
+        c08d3_wt = {it["sra_accession"] for it in items if it.get("dataset_id") == "C08-D3" and "_WT_" in it["id"]}
+        self.assertEqual(len(c08d3_wt), 25)
         c09d4_items = [it for it in items if it.get("dataset_id") == "C09-D4"]
         self.assertEqual(len(c09d4_items), 87)
         present_ds = {it.get("dataset_id") for it in items}
@@ -1524,7 +1528,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertTrue(v_ok, v_rep)
         self.assertEqual(v_rep["primary_datasets_covered"], 72)
-        self.assertEqual(v_rep["total_items"], 1113)
+        self.assertEqual(v_rep["total_items"], 1291)
 
     def test_12_plane0_v130_recipe_hardening_mm2_hisat2_demux_fgumi_and_per_contig_cram(self):
         sandbox = self.mod.StudySandboxEnv(self.td_path / "v130_hardening_cache")
