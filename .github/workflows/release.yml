@@ -17,6 +17,12 @@ name: Release
 permissions:
   "contents": "read"
 
+# Serialize release runs per ref; never cancel an in-flight release mid-publish
+# (a rerun after a partial failure must queue behind it, not kill it).
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 # This task will run whenever you push a git tag that looks like a version
 # like "1.0.0", "v0.1.0-prerelease.1", "my-app/0.1.0", "releases/v1.0.0", etc.
 # Various formats will be parsed into a VERSION and an optional PACKAGE_NAME, where
@@ -124,6 +130,12 @@ jobs:
             TAG_COMMIT="$(git rev-parse --verify "refs/tags/${TARGET_TAG}^{commit}")"
             if ! git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main; then
               echo "ERROR: Target tag '${TARGET_TAG}' (${TAG_COMMIT}) is not an ancestor of origin/main!" >&2
+              exit 1
+            fi
+            CI_CONCLUSION="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT}&per_page=100" \
+              --jq '[.workflow_runs[] | select(.event != "pull_request")] | sort_by(.created_at) | reverse | .[0] | (.conclusion // .status // "missing")')"
+            if [ "$CI_CONCLUSION" != "success" ]; then
+              echo "ERROR: CI on tag commit ${TAG_COMMIT} is '${CI_CONCLUSION}', not 'success'; refusing to release an unverified commit!" >&2
               exit 1
             fi
             DISALLOWED_DIFF="$(git diff --name-only "$TAG_COMMIT" "$GITHUB_SHA" | grep -Ev '^(dist-workspace\.toml|\.github/workflows/[^/]+\.yml|harness/tests/test_[^/]+\.(py|sh)|\.agents/skills/.+)$' || true)"
@@ -764,7 +776,12 @@ jobs:
           # Write and read notes from a file to avoid quoting breaking things
           echo "$ANNOUNCEMENT_BODY" > $RUNNER_TEMP/notes.txt
 
-          gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${RELEASE_TAG} already exists; re-uploading artifacts idempotently"
+            gh release upload "$RELEASE_TAG" artifacts/* --clobber
+          else
+            gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+          fi
 
   publish-crates:
     name: Publish to Crates.io
