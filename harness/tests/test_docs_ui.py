@@ -83,14 +83,60 @@ EXCLUDED_DIRS = (
 )
 
 # Standard permitted HTML tags in Markdown
-ALLOWED_HTML_TAGS = frozenset([
-    "a", "abbr", "b", "blockquote", "br", "code", "dd", "del", "details",
-    "div", "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
-    "i", "img", "ins", "kbd", "li", "ol", "p", "pre", "q", "rp", "rt",
-    "ruby", "s", "samp", "small", "span", "strong", "sub", "summary",
-    "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
-    "var", "wbr"
-])
+ALLOWED_HTML_TAGS = frozenset(
+    [
+        "a",
+        "abbr",
+        "b",
+        "blockquote",
+        "br",
+        "code",
+        "dd",
+        "del",
+        "details",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "hr",
+        "i",
+        "img",
+        "ins",
+        "kbd",
+        "li",
+        "ol",
+        "p",
+        "pre",
+        "q",
+        "rp",
+        "rt",
+        "ruby",
+        "s",
+        "samp",
+        "small",
+        "span",
+        "strong",
+        "sub",
+        "summary",
+        "sup",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+        "var",
+        "wbr",
+    ]
+)
 
 
 def find_all_markdown_files():
@@ -107,6 +153,7 @@ def find_all_markdown_files():
 # ---------------------------------------------------------------------------
 # Pure-stdlib GFM-to-HTML fallback renderer (used when gh api is unavailable)
 # ---------------------------------------------------------------------------
+
 
 def _heading_to_slug_gfm(heading_line):
     """Convert a markdown heading line to its GitHub anchor slug."""
@@ -234,7 +281,9 @@ def _split_gfm_table_cells(line_str):
 
 
 def _is_gfm_delimiter_row(cells):
-    return bool(cells) and all(re.fullmatch(r":?-+:?", c.strip()) is not None for c in cells)
+    return bool(cells) and all(
+        re.fullmatch(r":?-+:?", c.strip()) is not None for c in cells
+    )
 
 
 def _render_gfm_html_fallback(markdown_text):
@@ -257,7 +306,9 @@ def _render_gfm_html_fallback(markdown_text):
         fence_m = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
         if fence_m:
             fence_marker = fence_m.group(1)
-            lang = fence_m.group(2).strip().split()[0] if fence_m.group(2).strip() else ""
+            lang = (
+                fence_m.group(2).strip().split()[0] if fence_m.group(2).strip() else ""
+            )
             code_lines = []
             i += 1
             while i < n and not lines[i].strip().startswith(fence_marker):
@@ -310,7 +361,9 @@ def _render_gfm_html_fallback(markdown_text):
             level = len(h_m.group(1))
             slug = _heading_to_slug_gfm(stripped)
             inner_html = _render_gfm_inline(h_m.group(2))
-            out.append(f'<h{level} id="{html.escape(slug, quote=True)}">{inner_html}</h{level}>')
+            out.append(
+                f'<h{level} id="{html.escape(slug, quote=True)}">{inner_html}</h{level}>'
+            )
             i += 1
             continue
 
@@ -320,8 +373,12 @@ def _render_gfm_html_fallback(markdown_text):
             if next_stripped.startswith("|") and next_stripped.endswith("|"):
                 header_cells = _split_gfm_table_cells(stripped)
                 delim_cells = _split_gfm_table_cells(next_stripped)
-                if len(header_cells) == len(delim_cells) and _is_gfm_delimiter_row(delim_cells):
-                    ths = "".join(f"<th>{_render_gfm_inline(c)}</th>" for c in header_cells)
+                if len(header_cells) == len(delim_cells) and _is_gfm_delimiter_row(
+                    delim_cells
+                ):
+                    ths = "".join(
+                        f"<th>{_render_gfm_inline(c)}</th>" for c in header_cells
+                    )
                     i += 2
                     body_rows = []
                     while i < n:
@@ -329,11 +386,19 @@ def _render_gfm_html_fallback(markdown_text):
                         if not (row_s.startswith("|") and row_s.endswith("|")):
                             break
                         row_cells = _split_gfm_table_cells(row_s)
-                        tds = "".join(f"<td>{_render_gfm_inline(c)}</td>" for c in row_cells)
+                        tds = "".join(
+                            f"<td>{_render_gfm_inline(c)}</td>" for c in row_cells
+                        )
                         body_rows.append(f"<tr>{tds}</tr>")
                         i += 1
-                    tbody_html = f"<tbody>{''.join(body_rows)}</tbody>" if body_rows else "<tbody></tbody>"
-                    out.append(f"<table><thead><tr>{ths}</tr></thead>{tbody_html}</table>")
+                    tbody_html = (
+                        f"<tbody>{''.join(body_rows)}</tbody>"
+                        if body_rows
+                        else "<tbody></tbody>"
+                    )
+                    out.append(
+                        f"<table><thead><tr>{ths}</tr></thead>{tbody_html}</table>"
+                    )
                     continue
 
         # Unordered list
@@ -362,7 +427,9 @@ def _render_gfm_html_fallback(markdown_text):
             while i < n and lines[i].strip().startswith(">"):
                 bq_lines.append(re.sub(r"^\s*>\s?", "", lines[i]))
                 i += 1
-            out.append(f"<blockquote>{_render_gfm_inline(' '.join(bq_lines))}</blockquote>")
+            out.append(
+                f"<blockquote>{_render_gfm_inline(' '.join(bq_lines))}</blockquote>"
+            )
             continue
 
         # Paragraph — only stop at block-starter candidates after consuming >= 1 line
@@ -391,6 +458,7 @@ def _render_gfm_html_fallback(markdown_text):
 # ---------------------------------------------------------------------------
 # Pure-stdlib HTML inspector for Zensical built site/
 # ---------------------------------------------------------------------------
+
 
 class _BuiltHtmlInspector(HTMLParser):
     """Extract element IDs/names, anchor hrefs, script srcs, img srcs, and CSS classes."""
@@ -452,6 +520,7 @@ def _nav_md_to_site_html(site_dir, md_rel):
 # 1. Static Markdown & Zensical Configuration Hygiene
 # ---------------------------------------------------------------------------
 
+
 class TestMarkdownStaticHygiene(unittest.TestCase):
     """Test static formatting, Zensical config, table alignment, and escaping across docs."""
 
@@ -462,7 +531,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             "Legacy mkdocs.yml must be removed once zensical.toml cutover is complete",
         )
         zensical_path = REPO_ROOT / "zensical.toml"
-        self.assertTrue(zensical_path.is_file(), "Missing native zensical.toml at repository root")
+        self.assertTrue(
+            zensical_path.is_file(), "Missing native zensical.toml at repository root"
+        )
 
         zensical_raw = zensical_path.read_text(encoding="utf-8")
         cfg = _parse_zensical_toml(zensical_raw)
@@ -474,7 +545,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         self.assertEqual(proj.get("docs_dir"), ".docs_staged")
         self.assertEqual(proj.get("site_dir"), "site")
         self.assertEqual(proj.get("site_url"), "https://vardictrust.readthedocs.io/")
-        self.assertEqual(proj.get("repo_url"), "https://github.com/palakpsheth/VarDictRust")
+        self.assertEqual(
+            proj.get("repo_url"), "https://github.com/palakpsheth/VarDictRust"
+        )
         self.assertEqual(proj.get("repo_name"), "palakpsheth/VarDictRust")
         self.assertTrue(
             isinstance(proj.get("copyright"), str) and proj["copyright"].strip(),
@@ -483,7 +556,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
 
         # Verify strict link & anchor validation
         val_cfg = proj.get("validation", {})
-        self.assertIs(val_cfg.get("invalid_links"), True, "zensical.toml must set validation.invalid_links = true")
+        self.assertIs(
+            val_cfg.get("invalid_links"),
+            True,
+            "zensical.toml must set validation.invalid_links = true",
+        )
         self.assertIs(
             val_cfg.get("invalid_link_anchors"),
             True,
@@ -501,9 +578,13 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             "search.highlight",
             "content.code.copy",
         ):
-            self.assertIn(req_feat, features, f"zensical.toml theme.features missing {req_feat!r}")
+            self.assertIn(
+                req_feat, features, f"zensical.toml theme.features missing {req_feat!r}"
+            )
         palettes = theme.get("palette", [])
-        schemes = {entry.get("scheme"): entry for entry in palettes if isinstance(entry, dict)}
+        schemes = {
+            entry.get("scheme"): entry for entry in palettes if isinstance(entry, dict)
+        }
         self.assertIn("default", schemes, "zensical.toml missing default light palette")
         self.assertIn("slate", schemes, "zensical.toml missing slate dark palette")
         for scheme_name in ("default", "slate"):
@@ -513,11 +594,26 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         # Verify Markdown extensions (MathJax arithmatex, Mermaid superfence, tables, attr_list, etc.)
         mdx = proj.get("markdown_extensions", {})
         for req_ext in ("tables", "admonition", "attr_list", "md_in_html", "toc"):
-            self.assertIn(req_ext, mdx, f"zensical.toml [project.markdown_extensions] missing {req_ext!r}")
+            self.assertIn(
+                req_ext,
+                mdx,
+                f"zensical.toml [project.markdown_extensions] missing {req_ext!r}",
+            )
         self.assertIs(mdx["toc"].get("permalink"), True)
         pymdownx = mdx.get("pymdownx", {})
-        for req_pym in ("details", "highlight", "inlinehilite", "superfences", "tabbed", "arithmatex"):
-            self.assertIn(req_pym, pymdownx, f"zensical.toml markdown_extensions.pymdownx missing {req_pym!r}")
+        for req_pym in (
+            "details",
+            "highlight",
+            "inlinehilite",
+            "superfences",
+            "tabbed",
+            "arithmatex",
+        ):
+            self.assertIn(
+                req_pym,
+                pymdownx,
+                f"zensical.toml markdown_extensions.pymdownx missing {req_pym!r}",
+            )
         self.assertIs(pymdownx["arithmatex"].get("generic"), True)
         self.assertIs(pymdownx["tabbed"].get("alternate_style"), True)
         fences = pymdownx["superfences"].get("custom_fences", [])
@@ -561,9 +657,19 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             "docs/javascripts/tex-mml-chtml.js must be the unmodified MathJax 3.2.2 tex-mml-chtml bundle",
         )
         # CHTML output resolves webfonts from [script dir]/output/chtml/fonts/woff-v2; every font is digest-pinned.
-        font_dir = REPO_ROOT / "docs" / "javascripts" / "output" / "chtml" / "fonts" / "woff-v2"
+        font_dir = (
+            REPO_ROOT
+            / "docs"
+            / "javascripts"
+            / "output"
+            / "chtml"
+            / "fonts"
+            / "woff-v2"
+        )
         manifest_path = font_dir / "SHA256SUMS"
-        self.assertTrue(manifest_path.is_file(), "Missing MathJax CHTML webfont manifest SHA256SUMS")
+        self.assertTrue(
+            manifest_path.is_file(), "Missing MathJax CHTML webfont manifest SHA256SUMS"
+        )
         manifest = {}
         for line in manifest_path.read_text(encoding="utf-8").splitlines():
             if line.strip():
@@ -575,7 +681,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             sorted(manifest),
             "Vendored MathJax CHTML webfonts must match SHA256SUMS exactly",
         )
-        self.assertEqual(len(manifest), 23, "Expected all 23 MathJax 3.2.2 CHTML woff-v2 fonts")
+        self.assertEqual(
+            len(manifest), 23, "Expected all 23 MathJax 3.2.2 CHTML woff-v2 fonts"
+        )
         for font_name, expected_digest in manifest.items():
             self.assertEqual(
                 hashlib.sha256(woff_files[font_name].read_bytes()).hexdigest(),
@@ -583,10 +691,15 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 f"Vendored MathJax webfont {font_name} does not match SHA256SUMS",
             )
         license_path = REPO_ROOT / "docs" / "javascripts" / "LICENSE.mathjax.txt"
-        self.assertTrue(license_path.is_file(), "Missing MathJax Apache-2.0 LICENSE beside vendored assets")
+        self.assertTrue(
+            license_path.is_file(),
+            "Missing MathJax Apache-2.0 LICENSE beside vendored assets",
+        )
         self.assertIn("Apache License", license_path.read_text(encoding="utf-8"))
         mathjax_js_path = REPO_ROOT / "docs" / "javascripts" / "mathjax.js"
-        self.assertTrue(mathjax_js_path.is_file(), "Missing docs/javascripts/mathjax.js")
+        self.assertTrue(
+            mathjax_js_path.is_file(), "Missing docs/javascripts/mathjax.js"
+        )
         mathjax_js_text = mathjax_js_path.read_text(encoding="utf-8")
         self.assertIn("window.MathJax", mathjax_js_text)
         self.assertIn("processEscapes: true", mathjax_js_text)
@@ -599,7 +712,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             isinstance(not_in_nav_raw, str) and not_in_nav_raw.strip(),
             "zensical.toml [project] must declare multiline not_in_nav string",
         )
-        not_in_nav_patterns = [ln.strip() for ln in not_in_nav_raw.splitlines() if ln.strip()]
+        not_in_nav_patterns = [
+            ln.strip() for ln in not_in_nav_raw.splitlines() if ln.strip()
+        ]
         for expected_pat in (
             "benchmarks/gcp-prereg.md",
             "docs/validation/gcp-study-protocol.md",
@@ -610,7 +725,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             self.assertIn(expected_pat, not_in_nav_patterns)
 
         nav_leaves = _flatten_nav_entries(proj.get("nav", []))
-        self.assertGreaterEqual(len(nav_leaves), 27, "zensical.toml nav must contain all >=27 documentation pages")
+        self.assertGreaterEqual(
+            len(nav_leaves),
+            27,
+            "zensical.toml nav must contain all >=27 documentation pages",
+        )
         nav_paths = [p for _, p in nav_leaves]
         self.assertIn(
             ("JVM & R Kernel Oracles", "fixtures/jvm-oracles/README.md"),
@@ -660,21 +779,40 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
 
         # Verify prepare_docs_site.py exclusions, javascripts staging, and docstring hygiene
-        prep_text = (REPO_ROOT / "harness" / "prepare_docs_site.py").read_text(encoding="utf-8")
-        for excluded in ('".venv/"', '".venv_docs/"', '".venv_rtd/"', '"venv/"', '".pytest_cache/"', '".cache/"'):
+        prep_text = (REPO_ROOT / "harness" / "prepare_docs_site.py").read_text(
+            encoding="utf-8"
+        )
+        for excluded in (
+            '".venv/"',
+            '".venv_docs/"',
+            '".venv_rtd/"',
+            '"venv/"',
+            '".pytest_cache/"',
+            '".cache/"',
+        ):
             self.assertIn(
                 excluded,
                 prep_text,
                 f"prepare_docs_site.py IGNORED_PREFIXES must exclude {excluded}",
             )
-        self.assertIn('"javascripts"', prep_text, "prepare_docs_site.py must stage docs/javascripts/")
-        self.assertNotIn("MkDocs", prep_text, "prepare_docs_site.py contains stale 'MkDocs' docstring/comment")
+        self.assertIn(
+            '"javascripts"',
+            prep_text,
+            "prepare_docs_site.py must stage docs/javascripts/",
+        )
+        self.assertNotIn(
+            "MkDocs",
+            prep_text,
+            "prepare_docs_site.py contains stale 'MkDocs' docstring/comment",
+        )
 
     @staticmethod
     def _is_valid_zensical_pin(reqs_text):
         if re.search(r"^\s*mkdocs(?:-material)?\b", reqs_text, re.MULTILINE):
             return False
-        m = re.search(r"^zensical\s*([><=!~,\d.\s]+?)\s*(?:#.*)?$", reqs_text, re.MULTILINE)
+        m = re.search(
+            r"^zensical\s*([><=!~,\d.\s]+?)\s*(?:#.*)?$", reqs_text, re.MULTILINE
+        )
         if not m:
             return False
         clauses = [c.strip() for c in m.group(1).split(",") if c.strip()]
@@ -694,7 +832,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
 
     def test_zensical_requirements_and_dependabot_config(self):
         """Verify docs/requirements.txt pins zensical>=0.1.1,<0.2.0 and dependabot.yml ignores zensical >= 0.2.0."""
-        reqs_text = (REPO_ROOT / "docs" / "requirements.txt").read_text(encoding="utf-8")
+        reqs_text = (REPO_ROOT / "docs" / "requirements.txt").read_text(
+            encoding="utf-8"
+        )
         self.assertTrue(
             self._is_valid_zensical_pin(reqs_text),
             "docs/requirements.txt must pin zensical>=0.1.1,<0.2.0 and remove legacy mkdocs packages",
@@ -721,22 +861,30 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 f"Validator must reject out-of-range or legacy spec {invalid.strip()!r}",
             )
 
-        dependabot_text = (REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        dependabot_text = (REPO_ROOT / ".github" / "dependabot.yml").read_text(
+            encoding="utf-8"
+        )
         pip_m = re.search(
             r'^  - package-ecosystem:\s*"pip"\n(?:(?!^  - package-ecosystem:)[^\n]*\n?)*',
             dependabot_text,
             re.MULTILINE,
         )
-        self.assertIsNotNone(pip_m, ".github/dependabot.yml missing pip ecosystem block")
+        self.assertIsNotNone(
+            pip_m, ".github/dependabot.yml missing pip ecosystem block"
+        )
         pip_block = pip_m.group(0)
         self.assertRegex(
             pip_block,
             re.compile(r'^    directory:\s*"/docs"\s*$', re.MULTILINE),
             "pip ecosystem block in .github/dependabot.yml must target directory '/docs'",
         )
-        self.assertNotIn("mkdocs", pip_block, ".github/dependabot.yml /docs block must not reference mkdocs")
+        self.assertNotIn(
+            "mkdocs",
+            pip_block,
+            ".github/dependabot.yml /docs block must not reference mkdocs",
+        )
         ignore_m = re.search(
-            r'^    ignore:\s*\n'
+            r"^    ignore:\s*\n"
             r'      - dependency-name:\s*"zensical"\s*\n'
             r'        versions:\s*\[">= 0\.2\.0"\]\s*$',
             pip_block,
@@ -744,10 +892,13 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
         self.assertIsNotNone(
             ignore_m,
-            '.github/dependabot.yml /docs pip entry must declare 4-space ignore block for zensical >= 0.2.0',
+            ".github/dependabot.yml /docs pip entry must declare 4-space ignore block for zensical >= 0.2.0",
         )
         groups_m = re.search(r"^    groups:\s*$", pip_block, re.MULTILINE)
-        self.assertIsNotNone(groups_m, ".github/dependabot.yml /docs pip entry missing 4-space groups block")
+        self.assertIsNotNone(
+            groups_m,
+            ".github/dependabot.yml /docs pip entry missing 4-space groups block",
+        )
         self.assertLess(
             ignore_m.start(),
             groups_m.start(),
@@ -761,8 +912,12 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         rtd_text = rtd_path.read_text(encoding="utf-8")
 
         self.assertRegex(rtd_text, re.compile(r"^version:\s*2\s*$", re.MULTILINE))
-        self.assertRegex(rtd_text, re.compile(r"^  os:\s*ubuntu-24\.04\s*$", re.MULTILINE))
-        self.assertRegex(rtd_text, re.compile(r'^    python:\s*"3\.12"\s*$', re.MULTILINE))
+        self.assertRegex(
+            rtd_text, re.compile(r"^  os:\s*ubuntu-24\.04\s*$", re.MULTILINE)
+        )
+        self.assertRegex(
+            rtd_text, re.compile(r'^    python:\s*"3\.12"\s*$', re.MULTILINE)
+        )
 
         # Mutually-exclusive ReadTheDocs v2 keys forbidden alongside build.commands
         for forbidden_pat, desc in (
@@ -777,13 +932,19 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 f".readthedocs.yaml must omit {desc} when using build.commands",
             )
 
-        cmds_m = re.search(r"^  commands:\s*\n((?:    - [^\n]+\n?)+)", rtd_text, re.MULTILINE)
-        self.assertIsNotNone(cmds_m, ".readthedocs.yaml must define build.commands list")
+        cmds_m = re.search(
+            r"^  commands:\s*\n((?:    - [^\n]+\n?)+)", rtd_text, re.MULTILINE
+        )
+        self.assertIsNotNone(
+            cmds_m, ".readthedocs.yaml must define build.commands list"
+        )
         cmd_lines = [ln.strip() for ln in cmds_m.group(1).splitlines() if ln.strip()]
         self.assertGreaterEqual(len(cmd_lines), 6)
         unquoted = []
         for cmd_ln in cmd_lines:
-            self.assertTrue(cmd_ln.startswith("- "), f"Malformed command entry: {cmd_ln!r}")
+            self.assertTrue(
+                cmd_ln.startswith("- "), f"Malformed command entry: {cmd_ln!r}"
+            )
             scalar = cmd_ln[2:].strip()
             self.assertTrue(
                 len(scalar) >= 2 and scalar.startswith("'") and scalar.endswith("'"),
@@ -792,7 +953,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             unquoted.append(scalar[1:-1].replace("''", "'"))
 
         joined_cmds = "\n".join(unquoted)
-        self.assertNotIn(".venv_rtd", joined_cmds, ".readthedocs.yaml must use .venv_docs fallback, not .venv_rtd")
+        self.assertNotIn(
+            ".venv_rtd",
+            joined_cmds,
+            ".readthedocs.yaml must use .venv_docs fallback, not .venv_rtd",
+        )
         for required_fragment in (
             'python3 -m venv "${READTHEDOCS_VIRTUALENV_PATH:-.venv_docs}"',
             '"${READTHEDOCS_VIRTUALENV_PATH:-.venv_docs}/bin/python" -m pip install --upgrade pip',
@@ -831,7 +996,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             "docs.yml line 18 must preserve exact branch-protection status check 'name: MkDocs Strict Build Gate'",
         )
         wf_text = "\n".join(wf_lines)
-        self.assertNotIn("paths:", wf_text, "docs.yml must keep unfiltered push/pull_request triggers")
+        self.assertNotIn(
+            "paths:",
+            wf_text,
+            "docs.yml must keep unfiltered push/pull_request triggers",
+        )
         self.assertNotIn("paths-ignore:", wf_text)
         self.assertIn("branches: [main]", wf_text)
         self.assertIn("pull_request:", wf_text)
@@ -845,11 +1014,27 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
         pos_clean = wf_text.find("rm -rf .docs_staged site .cache")
         pos_status = wf_text.find("git status --porcelain")
-        self.assertNotEqual(pos_ui, -1, "docs.yml must run test_docs_ui.py with built-site + Playwright flags")
-        self.assertNotEqual(pos_clean, -1, "docs.yml must clean .docs_staged site .cache")
-        self.assertNotEqual(pos_status, -1, "docs.yml must verify git status --porcelain after cleanup")
-        self.assertLess(pos_ui, pos_clean, "test_docs_ui.py must run BEFORE rm -rf .docs_staged site .cache")
-        self.assertLess(pos_clean, pos_status, "rm -rf .docs_staged site .cache must run BEFORE git status --porcelain")
+        self.assertNotEqual(
+            pos_ui,
+            -1,
+            "docs.yml must run test_docs_ui.py with built-site + Playwright flags",
+        )
+        self.assertNotEqual(
+            pos_clean, -1, "docs.yml must clean .docs_staged site .cache"
+        )
+        self.assertNotEqual(
+            pos_status, -1, "docs.yml must verify git status --porcelain after cleanup"
+        )
+        self.assertLess(
+            pos_ui,
+            pos_clean,
+            "test_docs_ui.py must run BEFORE rm -rf .docs_staged site .cache",
+        )
+        self.assertLess(
+            pos_clean,
+            pos_status,
+            "rm -rf .docs_staged site .cache must run BEFORE git status --porcelain",
+        )
 
     def test_gfm_fallback_renders_semantic_html_without_pre_wrapper(self):
         """Verify pure-stdlib _render_gfm_html_fallback produces real headings, tables, links, code, and math."""
@@ -864,48 +1049,63 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             "| `#341` | [`--fix a`](docs/upstream-bugs.md#a) |\n"
         )
         rendered = _render_gfm_html_fallback(sample_md)
-        self.assertFalse(rendered.strip().startswith("<pre>"), "Fallback must not wrap document in <pre>")
+        self.assertFalse(
+            rendered.strip().startswith("<pre>"),
+            "Fallback must not wrap document in <pre>",
+        )
         self.assertIn('<h1 id="sample-roadmap">Sample Roadmap</h1>', rendered)
-        self.assertIn("<table><thead><tr><th>ID</th><th>Flag</th></tr></thead><tbody>", rendered)
+        self.assertIn(
+            "<table><thead><tr><th>ID</th><th>Flag</th></tr></thead><tbody>", rendered
+        )
         self.assertIn("<code>&lt;dup-N&gt;</code>", rendered)
         self.assertIn('<a href="https://example.com/1">Issue #1</a>', rendered)
-        self.assertIn('<a href="docs/upstream-bugs.md#a"><code>--fix a</code></a>', rendered)
+        self.assertIn(
+            '<a href="docs/upstream-bugs.md#a"><code>--fix a</code></a>', rendered
+        )
         self.assertIn("$\\varepsilon = 10^{-6}$", rendered)
         self.assertIn("$$F_1 =", rendered)
 
         # Orphan pipe-delimited lines that fail table detection must terminate and render as <p>
-        orphan_md = "| orphan | pipe |\nFollowing line\n\n| A | B |\n|:--|--:|\n| 1 | 2 |\n"
+        orphan_md = (
+            "| orphan | pipe |\nFollowing line\n\n| A | B |\n|:--|--:|\n| 1 | 2 |\n"
+        )
         orphan_rendered = _render_gfm_html_fallback(orphan_md)
         self.assertIn("<p>| orphan | pipe | Following line</p>", orphan_rendered)
-        self.assertIn("<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>", orphan_rendered)
+        self.assertIn(
+            "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>",
+            orphan_rendered,
+        )
 
         # Full omnibus-empirical-validation.md (including :-- 2-hyphen delimiter roster at lines 107-108) must render cleanly
-        full_omnibus = (REPO_ROOT / "docs" / "validation" / "omnibus-empirical-validation.md").read_text(
-            encoding="utf-8"
-        )
+        full_omnibus = (
+            REPO_ROOT / "docs" / "validation" / "omnibus-empirical-validation.md"
+        ).read_text(encoding="utf-8")
         full_omnibus_html = _render_gfm_html_fallback(full_omnibus)
-        self.assertIn("<table><thead><tr><th>#</th><th>Cohort / Specimen Family</th>", full_omnibus_html)
+        self.assertIn(
+            "<table><thead><tr><th>#</th><th>Cohort / Specimen Family</th>",
+            full_omnibus_html,
+        )
         self.assertFalse(full_omnibus_html.strip().startswith("<pre>"))
 
     def test_toml_parsers_2d_arrays_globs_and_non_cdn_route_abort(self):
         """Verify stdlib TOML parsers handle 2D arrays, [glob] lines in not_in_nav, escapes, and non-CDN route aborts."""
         sample_toml = (
-            '[project]\n'
+            "[project]\n"
             'site_name = "VarDictRust"\n'
             'inline = [["\\\\(", "\\\\)"], ["\\\\[", "\\\\]"]]\n'
             'single_2d = [["a"]]\n'
             'not_in_nav = """\n'
-            '[d]raft/*.md\n'
-            'paper/tables/*.md\n'
+            "[d]raft/*.md\n"
+            "paper/tables/*.md\n"
             '"""\n'
-            'nav = [\n'
+            "nav = [\n"
             '  { "Overview" = "README.md" },\n'
             '  { "Section" = [\n'
             '    { "Quoted \\"Title\\" & \\\\Slash" = "docs/migration.md" },\n'
-            '  ] },\n'
-            ']\n'
-            '\n'
-            '[[project.theme.palette]]\n'
+            "  ] },\n"
+            "]\n"
+            "\n"
+            "[[project.theme.palette]]\n"
             'scheme = "default"\n'
         )
         parsed = _parse_zensical_toml(sample_toml)
@@ -915,9 +1115,16 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         self.assertEqual(parsed["project"]["theme"]["palette"], [{"scheme": "default"}])
 
         crc_path = (
-            REPO_ROOT / ".agents" / "skills" / "vardictrust-release" / "scripts" / "check_release_consistency.py"
+            REPO_ROOT
+            / ".agents"
+            / "skills"
+            / "vardictrust-release"
+            / "scripts"
+            / "check_release_consistency.py"
         )
-        crc_spec = importlib.util.spec_from_file_location("check_release_consistency_test", crc_path)
+        crc_spec = importlib.util.spec_from_file_location(
+            "check_release_consistency_test", crc_path
+        )
         crc_mod = importlib.util.module_from_spec(crc_spec)
         crc_spec.loader.exec_module(crc_mod)
         nav_entries = crc_mod.parse_zensical_nav_entries(sample_toml)
@@ -959,10 +1166,18 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         pw_case._install_cdn_disk_cache_route(_FakeContext())
         handler_fn = captured_handler["fn"]
 
-        for allowed_url in ("http://127.0.0.1:8123/ROADMAP/", "http://localhost:8000/", "data:image/svg+xml,<svg/>"):
+        for allowed_url in (
+            "http://127.0.0.1:8123/ROADMAP/",
+            "http://localhost:8000/",
+            "data:image/svg+xml,<svg/>",
+        ):
             r = _FakeRoute(allowed_url)
             handler_fn(r)
-            self.assertEqual(r.action, "continue", f"Expected continue_ for local/inline URL {allowed_url}")
+            self.assertEqual(
+                r.action,
+                "continue",
+                f"Expected continue_ for local/inline URL {allowed_url}",
+            )
 
         for blocked_url in (
             "https://fonts.googleapis.com/css?family=Inter",
@@ -972,14 +1187,25 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         ):
             r = _FakeRoute(blocked_url)
             handler_fn(r)
-            self.assertEqual(r.action, "abort", f"Expected abort for non-CDN external URL {blocked_url}")
+            self.assertEqual(
+                r.action,
+                "abort",
+                f"Expected abort for non-CDN external URL {blocked_url}",
+            )
 
     def test_release_validator_rejects_empty_files(self):
         """Verify check_release_consistency.read_text reports an existing but empty file (truncated README)."""
         crc_path = (
-            REPO_ROOT / ".agents" / "skills" / "vardictrust-release" / "scripts" / "check_release_consistency.py"
+            REPO_ROOT
+            / ".agents"
+            / "skills"
+            / "vardictrust-release"
+            / "scripts"
+            / "check_release_consistency.py"
         )
-        spec = importlib.util.spec_from_file_location("check_release_consistency_empty", crc_path)
+        spec = importlib.util.spec_from_file_location(
+            "check_release_consistency_empty", crc_path
+        )
         self.assertIsNotNone(spec)
         assert spec is not None and spec.loader is not None
         crc_mod = importlib.util.module_from_spec(spec)
@@ -994,7 +1220,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 f"Empty README.md must be reported as an error, got {errors}",
             )
             req_errors: list[str] = []
-            crc_mod.require_regex(td_p, "README.md", r"anything", "non-empty content", req_errors)
+            crc_mod.require_regex(
+                td_p, "README.md", r"anything", "non-empty content", req_errors
+            )
             self.assertTrue(
                 any("README.md" in e and "empty" in e.lower() for e in req_errors),
                 f"require_regex on an empty README.md must not silently pass, got {req_errors}",
@@ -1014,7 +1242,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
     def test_table_column_balance(self):
         """Verify that every markdown table has consistent column counts across all rows."""
         md_files = find_all_markdown_files()
-        self.assertGreater(len(md_files), 10, "Should discover at least 10 markdown documents.")
+        self.assertGreater(
+            len(md_files), 10, "Should discover at least 10 markdown documents."
+        )
 
         table_errors = []
         for md_path in md_files:
@@ -1040,15 +1270,24 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                     current_table_lines.append((idx, stripped))
                 else:
                     if current_table_lines:
-                        self._validate_table(rel_path, current_table_start, current_table_lines, table_errors)
+                        self._validate_table(
+                            rel_path,
+                            current_table_start,
+                            current_table_lines,
+                            table_errors,
+                        )
                         current_table_lines = []
 
             if current_table_lines:
-                self._validate_table(rel_path, current_table_start, current_table_lines, table_errors)
+                self._validate_table(
+                    rel_path, current_table_start, current_table_lines, table_errors
+                )
 
         self.assertEqual(
-            table_errors, [],
-            "Table column count mismatches found:\n" + "\n".join(f"  - {e}" for e in table_errors)
+            table_errors,
+            [],
+            "Table column count mismatches found:\n"
+            + "\n".join(f"  - {e}" for e in table_errors),
         )
 
     def _validate_table(self, rel_path, start_line, table_lines, errors):
@@ -1099,9 +1338,10 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                     )
 
         self.assertEqual(
-            escaping_errors, [],
+            escaping_errors,
+            [],
             "Unescaped angle brackets found (can break HTML/GFM rendering):\n"
-            + "\n".join(f"  - {e}" for e in escaping_errors)
+            + "\n".join(f"  - {e}" for e in escaping_errors),
         )
 
     def test_katex_math_hygiene(self):
@@ -1132,8 +1372,10 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                     )
 
         self.assertEqual(
-            math_errors, [],
-            "KaTeX math formatting errors found:\n" + "\n".join(f"  - {e}" for e in math_errors)
+            math_errors,
+            [],
+            "KaTeX math formatting errors found:\n"
+            + "\n".join(f"  - {e}" for e in math_errors),
         )
 
     @staticmethod
@@ -1144,7 +1386,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
     def _extract_all_anchors(content):
         """Extract all valid anchors (explicit HTML IDs/names and GFM heading slugs) from markdown content."""
         anchors = set()
-        for m in re.finditer(r'(?:id|name)=["\']([^"\']+)["\']', content, re.IGNORECASE):
+        for m in re.finditer(
+            r'(?:id|name)=["\']([^"\']+)["\']', content, re.IGNORECASE
+        ):
             anchors.add(m.group(1))
 
         for line in content.splitlines():
@@ -1213,7 +1457,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         wiki_page_files = list(wiki_dir.glob("*.md"))
         wiki_page_stems = {p.stem: p for p in wiki_page_files}
 
-        link_pattern = re.compile(r"(?<!\!)\[([^\]]+)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+        link_pattern = re.compile(
+            r"(?<!\!)\[([^\]]+)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)"
+        )
         errors = []
 
         for wiki_file in sorted(wiki_page_files):
@@ -1239,13 +1485,20 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 if raw_url.startswith("#"):
                     anchor = raw_url[1:]
                     file_anchors = self._extract_all_anchors(content)
-                    if anchor not in file_anchors and urllib.parse.unquote(anchor) not in file_anchors:
+                    if (
+                        anchor not in file_anchors
+                        and urllib.parse.unquote(anchor) not in file_anchors
+                    ):
                         errors.append(
                             f"{rel_path}: in-page anchor '{raw_url}' for '{label}' not found in {rel_path}"
                         )
                     continue
 
-                if not (raw_url.startswith("http://") or raw_url.startswith("https://") or raw_url.startswith("mailto:")):
+                if not (
+                    raw_url.startswith("http://")
+                    or raw_url.startswith("https://")
+                    or raw_url.startswith("mailto:")
+                ):
                     target_page, _, page_anchor = raw_url.partition("#")
                     target_page_clean = urllib.parse.unquote(target_page)
 
@@ -1275,19 +1528,29 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                         with open(matched_file, "r", encoding="utf-8") as tf:
                             target_wiki_content = tf.read()
                         target_anchors = self._extract_all_anchors(target_wiki_content)
-                        if page_anchor not in target_anchors and urllib.parse.unquote(page_anchor) not in target_anchors:
+                        if (
+                            page_anchor not in target_anchors
+                            and urllib.parse.unquote(page_anchor) not in target_anchors
+                        ):
                             errors.append(
                                 f"{rel_path}: anchor '#{page_anchor}' not found in wiki page "
                                 f"'{matched_file.name}' (link '{raw_url}')"
                             )
                     continue
 
-                if raw_url.startswith("https://github.com/palakpsheth/VarDictRust/blob/main/") or \
-                   raw_url.startswith("https://github.com/palakpsheth/VarDictRust/tree/main/"):
-                    prefix = "https://github.com/palakpsheth/VarDictRust/blob/main/" if \
-                        raw_url.startswith("https://github.com/palakpsheth/VarDictRust/blob/main/") else \
-                        "https://github.com/palakpsheth/VarDictRust/tree/main/"
-                    target_ref = raw_url[len(prefix):]
+                if raw_url.startswith(
+                    "https://github.com/palakpsheth/VarDictRust/blob/main/"
+                ) or raw_url.startswith(
+                    "https://github.com/palakpsheth/VarDictRust/tree/main/"
+                ):
+                    prefix = (
+                        "https://github.com/palakpsheth/VarDictRust/blob/main/"
+                        if raw_url.startswith(
+                            "https://github.com/palakpsheth/VarDictRust/blob/main/"
+                        )
+                        else "https://github.com/palakpsheth/VarDictRust/tree/main/"
+                    )
+                    target_ref = raw_url[len(prefix) :]
                     if "#" in target_ref:
                         subpath, anchor = target_ref.split("#", 1)
                     else:
@@ -1300,7 +1563,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                             f"{rel_path}: target file does not exist: '{subpath}' (link '{raw_url}')"
                         )
                     elif anchor:
-                        check_file = target_file if target_file.is_file() else (target_file / "README.md")
+                        check_file = (
+                            target_file
+                            if target_file.is_file()
+                            else (target_file / "README.md")
+                        )
                         if not check_file.exists():
                             errors.append(
                                 f"{rel_path}: target file for anchor does not exist: '{check_file}' (link '{raw_url}')"
@@ -1309,13 +1576,19 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                             with open(check_file, "r", encoding="utf-8") as tf:
                                 target_content = tf.read()
                             valid_anchors = self._extract_all_anchors(target_content)
-                            if anchor not in valid_anchors and urllib.parse.unquote(anchor) not in valid_anchors:
+                            if (
+                                anchor not in valid_anchors
+                                and urllib.parse.unquote(anchor) not in valid_anchors
+                            ):
                                 errors.append(
                                     f"{rel_path}: anchor '#{anchor}' not found in '{check_file.relative_to(REPO_ROOT)}' (link '{raw_url}')"
                                 )
                     continue
 
-                if raw_url.startswith("https://github.com/palakpsheth/VarDictRust") and "#" in raw_url:
+                if (
+                    raw_url.startswith("https://github.com/palakpsheth/VarDictRust")
+                    and "#" in raw_url
+                ):
                     anchor = raw_url.split("#", 1)[1]
                     readme_path = REPO_ROOT / "README.md"
                     if not readme_path.exists():
@@ -1326,15 +1599,20 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                         with open(readme_path, "r", encoding="utf-8") as rf:
                             readme_content = rf.read()
                         valid_anchors = self._extract_all_anchors(readme_content)
-                        if anchor not in valid_anchors and urllib.parse.unquote(anchor) not in valid_anchors:
+                        if (
+                            anchor not in valid_anchors
+                            and urllib.parse.unquote(anchor) not in valid_anchors
+                        ):
                             errors.append(
                                 f"{rel_path}: anchor '#{anchor}' not found in README.md (link '{raw_url}')"
                             )
                     continue
 
         self.assertEqual(
-            errors, [],
-            "Wiki link / anchor hygiene errors found:\n" + "\n".join(f"  - {e}" for e in errors)
+            errors,
+            [],
+            "Wiki link / anchor hygiene errors found:\n"
+            + "\n".join(f"  - {e}" for e in errors),
         )
 
     def test_readme_badges_camo_safe(self):
@@ -1357,7 +1635,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
     def test_repo_markdown_relative_links(self):
         """Verify relative file links and anchors across all tracked repository markdown files."""
         md_files = find_all_markdown_files()
-        link_pattern = re.compile(r"(?<!\!)\[([^\]]+)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+        link_pattern = re.compile(
+            r"(?<!\!)\[([^\]]+)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)"
+        )
         errors = []
         anchor_cache = {}
         tracked_files = set()
@@ -1397,7 +1677,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 label = match.group(1)
                 raw_url = match.group(2)
 
-                if raw_url.startswith(("http://", "https://", "mailto:", "conversation://", "file://")):
+                if raw_url.startswith(
+                    ("http://", "https://", "mailto:", "conversation://", "file://")
+                ):
                     continue
 
                 if raw_url.startswith("#"):
@@ -1407,7 +1689,10 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                     if md_path not in anchor_cache:
                         anchor_cache[md_path] = self._extract_all_anchors(content)
                     valid_anchors = anchor_cache[md_path]
-                    if anchor not in valid_anchors and urllib.parse.unquote(anchor) not in valid_anchors:
+                    if (
+                        anchor not in valid_anchors
+                        and urllib.parse.unquote(anchor) not in valid_anchors
+                    ):
                         errors.append(
                             f"{rel_path}: broken in-page anchor '{raw_url}' for '{label}'"
                         )
@@ -1432,7 +1717,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                         f"(target '{resolved}' does not exist)"
                     )
                     continue
-                if tracked_files and resolved not in tracked_files and resolved not in tracked_dirs:
+                if (
+                    tracked_files
+                    and resolved not in tracked_files
+                    and resolved not in tracked_dirs
+                ):
                     errors.append(
                         f"{rel_path}: relative link '{raw_url}' for '{label}' points to "
                         f"untracked path '{resolved.relative_to(REPO_ROOT)}'"
@@ -1442,26 +1731,37 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 if anchor:
                     if re.match(r"^L\d+(-L\d+)?$", anchor):
                         continue
-                    anchor_file = resolved if resolved.is_file() else (resolved / "README.md")
+                    anchor_file = (
+                        resolved if resolved.is_file() else (resolved / "README.md")
+                    )
                     if anchor_file.is_file() and anchor_file.suffix.lower() == ".md":
                         if anchor_file not in anchor_cache:
                             with open(anchor_file, "r", encoding="utf-8") as tf:
-                                anchor_cache[anchor_file] = self._extract_all_anchors(tf.read())
+                                anchor_cache[anchor_file] = self._extract_all_anchors(
+                                    tf.read()
+                                )
                         valid_anchors = anchor_cache[anchor_file]
-                        if anchor not in valid_anchors and urllib.parse.unquote(anchor) not in valid_anchors:
+                        if (
+                            anchor not in valid_anchors
+                            and urllib.parse.unquote(anchor) not in valid_anchors
+                        ):
                             errors.append(
                                 f"{rel_path}: broken anchor '#{anchor}' in "
                                 f"'{anchor_file.relative_to(REPO_ROOT)}' (link '{raw_url}')"
                             )
 
         self.assertEqual(
-            errors, [],
-            "Broken relative markdown links or anchors found:\n" + "\n".join(f"  - {e}" for e in errors),
+            errors,
+            [],
+            "Broken relative markdown links or anchors found:\n"
+            + "\n".join(f"  - {e}" for e in errors),
         )
 
     def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
         """Verify 96 CLI flags across 7 groups, 56 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --preset hifi|ont, and fgumi docs."""
-        cfg_src = (REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs").read_text(encoding="utf-8")
+        cfg_src = (
+            REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs"
+        ).read_text(encoding="utf-8")
         self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 56;", cfg_src)
         self.assertIn('"consensus_bam_compat"', cfg_src)
         self.assertIn('"continuous_pstd_qstd"', cfg_src)
@@ -1479,14 +1779,31 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         cli_sec_end = readme.index("*Commons-CLI Single-Dash", cli_sec_start)
         cli_sec = readme[cli_sec_start:cli_sec_end]
         group_headings = re.findall(r"^### \d+\. .+$", cli_sec, flags=re.MULTILINE)
-        self.assertEqual(len(group_headings), 7, f"Expected 7 CLI parameter groups, got {group_headings}")
+        self.assertEqual(
+            len(group_headings),
+            7,
+            f"Expected 7 CLI parameter groups, got {group_headings}",
+        )
         flag_rows = [
-            ln for ln in cli_sec.splitlines()
-            if ln.startswith("| ") and not ln.startswith("| Short ") and not ln.startswith("| :---")
+            ln
+            for ln in cli_sec.splitlines()
+            if ln.startswith("| ")
+            and not ln.startswith("| Short ")
+            and not ln.startswith("| :---")
         ]
-        self.assertEqual(len(flag_rows), 96, f"Expected 96 CLI flag rows across 7 groups in README.md, got {len(flag_rows)}")
-        self.assertIn(r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|learn[:MAX_FDR]\|annotate\|off]", cli_sec)
-        self.assertIn(r"--hotspot[=FILE\|builtin\|builtin-solid\|builtin-heme[:MIN_AF:MIN_VD]\|off]", cli_sec)
+        self.assertEqual(
+            len(flag_rows),
+            96,
+            f"Expected 96 CLI flag rows across 7 groups in README.md, got {len(flag_rows)}",
+        )
+        self.assertIn(
+            r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|learn[:MAX_FDR]\|annotate\|off]",
+            cli_sec,
+        )
+        self.assertIn(
+            r"--hotspot[=FILE\|builtin\|builtin-solid\|builtin-heme[:MIN_AF:MIN_VD]\|off]",
+            cli_sec,
+        )
         self.assertIn(r"--noise-model[=MAX_ERRP\|annotate\|off]", cli_sec)
         self.assertIn("`--methylation`", cli_sec)
         self.assertIn("`--preset`", cli_sec)
@@ -1496,8 +1813,14 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         roadmap = (REPO_ROOT / "ROADMAP.md").read_text(encoding="utf-8")
         migration = (REPO_ROOT / "docs" / "migration.md").read_text(encoding="utf-8")
         wiki_home = (REPO_ROOT / "wiki" / "Home.md").read_text(encoding="utf-8")
-        self.assertIn("--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]", roadmap)
-        self.assertIn("--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]", wiki_home)
+        self.assertIn(
+            "--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]",
+            roadmap,
+        )
+        self.assertIn(
+            "--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|learn[:MAX_FDR]|annotate|off]",
+            wiki_home,
+        )
         self.assertIn("--hotspot", roadmap)
         self.assertIn("--hotspot", migration)
         self.assertIn("--hotspot", wiki_home)
@@ -1507,26 +1830,85 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             ("ROADMAP.md", roadmap),
             ("docs/migration.md", migration),
         ):
-            self.assertIn("56", doc_text, f"{rel_name} missing 56 CompatProfile switch count")
-            self.assertIn("consensus_bam_compat", doc_text, f"{rel_name} missing consensus_bam_compat")
-            self.assertIn("continuous_pstd_qstd", doc_text, f"{rel_name} missing continuous_pstd_qstd")
-            self.assertIn("sv_downstream_vcf_interop", doc_text, f"{rel_name} missing sv_downstream_vcf_interop")
-            self.assertIn("tile_span_100k", doc_text, f"{rel_name} missing tile_span_100k")
-            self.assertIn("consensus_n_exempt_with_include_n", doc_text, f"{rel_name} missing consensus_n_exempt_with_include_n")
-            self.assertIn("complex_non_conflicting_ref_depth", doc_text, f"{rel_name} missing complex_non_conflicting_ref_depth")
-            self.assertIn("pileup_left_align_sort_and_seam", doc_text, f"{rel_name} missing pileup_left_align_sort_and_seam")
-            self.assertIn("cigar_rescue_anchored_dual_sclip", doc_text, f"{rel_name} missing cigar_rescue_anchored_dual_sclip")
-            self.assertIn("cigar_mnv_no_plus5_qcliff", doc_text, f"{rel_name} missing cigar_mnv_no_plus5_qcliff")
-            self.assertIn("somatic_is_noise_indel_strong", doc_text, f"{rel_name} missing somatic_is_noise_indel_strong")
-            self.assertIn("--orientation-bias", doc_text, f"{rel_name} missing --orientation-bias")
-            self.assertIn("fgumi", doc_text, f"{rel_name} missing fgumi consensus-BAM documentation")
+            self.assertIn(
+                "56", doc_text, f"{rel_name} missing 56 CompatProfile switch count"
+            )
+            self.assertIn(
+                "consensus_bam_compat",
+                doc_text,
+                f"{rel_name} missing consensus_bam_compat",
+            )
+            self.assertIn(
+                "continuous_pstd_qstd",
+                doc_text,
+                f"{rel_name} missing continuous_pstd_qstd",
+            )
+            self.assertIn(
+                "sv_downstream_vcf_interop",
+                doc_text,
+                f"{rel_name} missing sv_downstream_vcf_interop",
+            )
+            self.assertIn(
+                "tile_span_100k", doc_text, f"{rel_name} missing tile_span_100k"
+            )
+            self.assertIn(
+                "consensus_n_exempt_with_include_n",
+                doc_text,
+                f"{rel_name} missing consensus_n_exempt_with_include_n",
+            )
+            self.assertIn(
+                "complex_non_conflicting_ref_depth",
+                doc_text,
+                f"{rel_name} missing complex_non_conflicting_ref_depth",
+            )
+            self.assertIn(
+                "pileup_left_align_sort_and_seam",
+                doc_text,
+                f"{rel_name} missing pileup_left_align_sort_and_seam",
+            )
+            self.assertIn(
+                "cigar_rescue_anchored_dual_sclip",
+                doc_text,
+                f"{rel_name} missing cigar_rescue_anchored_dual_sclip",
+            )
+            self.assertIn(
+                "cigar_mnv_no_plus5_qcliff",
+                doc_text,
+                f"{rel_name} missing cigar_mnv_no_plus5_qcliff",
+            )
+            self.assertIn(
+                "somatic_is_noise_indel_strong",
+                doc_text,
+                f"{rel_name} missing somatic_is_noise_indel_strong",
+            )
+            self.assertIn(
+                "--orientation-bias", doc_text, f"{rel_name} missing --orientation-bias"
+            )
+            self.assertIn(
+                "fgumi",
+                doc_text,
+                f"{rel_name} missing fgumi consensus-BAM documentation",
+            )
             self.assertIn("hifi", doc_text, f"{rel_name} missing hifi preset")
             self.assertIn("ont", doc_text, f"{rel_name} missing ont preset")
-            self.assertNotIn("##VarDictRustUmi", doc_text, f"{rel_name} must not mention ##VarDictRustUmi")
+            self.assertNotIn(
+                "##VarDictRustUmi",
+                doc_text,
+                f"{rel_name} must not mention ##VarDictRustUmi",
+            )
 
         # Verify check_release_consistency.py rejects backticked `41`–`55` switch-count regressions
-        crc_path = REPO_ROOT / ".agents" / "skills" / "vardictrust-release" / "scripts" / "check_release_consistency.py"
-        spec = importlib.util.spec_from_file_location("check_release_consistency_mod", crc_path)
+        crc_path = (
+            REPO_ROOT
+            / ".agents"
+            / "skills"
+            / "vardictrust-release"
+            / "scripts"
+            / "check_release_consistency.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "check_release_consistency_mod", crc_path
+        )
         self.assertIsNotNone(spec)
         crc_mod = importlib.util.module_from_spec(spec)
         sys.modules["check_release_consistency_mod"] = crc_mod
@@ -1560,7 +1942,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             ):
                 dst = td_p / rel_copy
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_text((REPO_ROOT / rel_copy).read_text(encoding="utf-8"), encoding="utf-8")
+                dst.write_text(
+                    (REPO_ROOT / rel_copy).read_text(encoding="utf-8"), encoding="utf-8"
+                )
             clean_errs: list[str] = []
             crc_mod.check_cli_and_migration_surfaces(td_p, clean_errs)
             self.assertEqual(clean_errs, [])
@@ -1595,11 +1979,16 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 probe_errs: list[str] = []
                 crc_mod.check_cli_and_migration_surfaces(td_p, probe_errs)
                 self.assertTrue(
-                    any("stale 41–55 CompatProfile switch count" in e for e in probe_errs),
+                    any(
+                        "stale 41–55 CompatProfile switch count" in e
+                        for e in probe_errs
+                    ),
                     f"Expected `{stale_snippet}` to be rejected, got {probe_errs}",
                 )
             (td_p / "docs" / "migration.md").write_text(migration, encoding="utf-8")
-            orig_lib_rs = (REPO_ROOT / "crates/vardictrust-core/src/lib.rs").read_text(encoding="utf-8")
+            orig_lib_rs = (REPO_ROOT / "crates/vardictrust-core/src/lib.rs").read_text(
+                encoding="utf-8"
+            )
             (td_p / "crates/vardictrust-core/src/lib.rs").write_text(
                 orig_lib_rs + "\n//! all 42 [`config::CompatProfile`] switches\n",
                 encoding="utf-8",
@@ -1607,20 +1996,31 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             lib_probe_errs: list[str] = []
             crc_mod.check_cli_and_migration_surfaces(td_p, lib_probe_errs)
             self.assertTrue(
-                any("crates/vardictrust-core/src/lib.rs" in e and "stale 41–55 CompatProfile switch count" in e for e in lib_probe_errs),
+                any(
+                    "crates/vardictrust-core/src/lib.rs" in e
+                    and "stale 41–55 CompatProfile switch count" in e
+                    for e in lib_probe_errs
+                ),
                 f"Expected lib.rs stale 42 config::CompatProfile doc comment to be rejected, got {lib_probe_errs}",
             )
-            (td_p / "crates/vardictrust-core/src/lib.rs").write_text(orig_lib_rs, encoding="utf-8")
+            (td_p / "crates/vardictrust-core/src/lib.rs").write_text(
+                orig_lib_rs, encoding="utf-8"
+            )
 
             orig_cff = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
             (td_p / "CITATION.cff").write_text(
-                orig_cff.replace("56 CompatProfile switches", "42 CompatProfile switches"),
+                orig_cff.replace(
+                    "56 CompatProfile switches", "42 CompatProfile switches"
+                ),
                 encoding="utf-8",
             )
             cff_probe_errs: list[str] = []
             crc_mod.check_cli_and_migration_surfaces(td_p, cff_probe_errs)
             self.assertTrue(
-                any("CITATION.cff" in e and "56 CompatProfile switches" in e for e in cff_probe_errs),
+                any(
+                    "CITATION.cff" in e and "56 CompatProfile switches" in e
+                    for e in cff_probe_errs
+                ),
                 f"Expected stale 42 CompatProfile switches in CITATION.cff to be rejected, got {cff_probe_errs}",
             )
             # Negative regression probe: swapping the first two `references:` entries in CITATION.cff
@@ -1638,7 +2038,9 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 + first_entry
                 + "".join("\n  - type: " + b for b in ref_blocks[2:])
             )
-            (td_p / "CITATION.cff").write_text(cff_head + refs_hdr + swapped_refs, encoding="utf-8")
+            (td_p / "CITATION.cff").write_text(
+                cff_head + refs_hdr + swapped_refs, encoding="utf-8"
+            )
             primacy_errs: list[str] = []
             crc_mod.check_cli_and_migration_surfaces(td_p, primacy_errs)
             self.assertTrue(
@@ -1654,6 +2056,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 2. Pure-Stdlib HTML Inspection of Built Zensical Site (site/)
 # ---------------------------------------------------------------------------
+
 
 class TestZensicalBuiltSiteHtml(unittest.TestCase):
     """Validate built Zensical HTML pages, navigation, anchors, Mermaid, SVGs, and MathJax config."""
@@ -1675,7 +2078,10 @@ class TestZensicalBuiltSiteHtml(unittest.TestCase):
     def test_built_site_nav_anchors_mermaid_mathjax_and_assets(self):
         """Verify all nav pages exist in site/, internal links/anchors resolve, and extensions emitted DOM."""
         zensical_path = REPO_ROOT / "zensical.toml"
-        self.assertTrue(zensical_path.is_file(), "zensical.toml must exist when validating built site/")
+        self.assertTrue(
+            zensical_path.is_file(),
+            "zensical.toml must exist when validating built site/",
+        )
         zensical_raw = zensical_path.read_text(encoding="utf-8")
         cfg = _parse_zensical_toml(zensical_raw)
         self.assertEqual(_fallback_loads(zensical_raw), cfg)
@@ -1726,28 +2132,65 @@ class TestZensicalBuiltSiteHtml(unittest.TestCase):
             any("javascripts/mathjax.js" in s for s in root_ins.scripts),
             "site/index.html must include javascripts/mathjax.js script tag",
         )
-        self.assertGreater(root_ins.arithmatex_nodes, 0, "site/index.html must contain .arithmatex math spans")
+        self.assertGreater(
+            root_ins.arithmatex_nodes,
+            0,
+            "site/index.html must contain .arithmatex math spans",
+        )
 
         # 5. Check Mermaid custom fences & SVG figures on manuscript / testing / omnibus pages
         omnibus_ins = inspected[
-            (self.site_dir / "docs" / "validation" / "omnibus-empirical-validation" / "index.html").resolve()
+            (
+                self.site_dir
+                / "docs"
+                / "validation"
+                / "omnibus-empirical-validation"
+                / "index.html"
+            ).resolve()
         ]
         matrix_ins = inspected[
-            (self.site_dir / "docs" / "testing" / "test-matrix-and-ci-audit" / "index.html").resolve()
+            (
+                self.site_dir
+                / "docs"
+                / "testing"
+                / "test-matrix-and-ci-audit"
+                / "index.html"
+            ).resolve()
         ]
-        manuscript_html = (self.site_dir / "paper" / "manuscript" / "index.html").resolve()
+        manuscript_html = (
+            self.site_dir / "paper" / "manuscript" / "index.html"
+        ).resolve()
         manuscript_ins = inspected[manuscript_html]
 
-        self.assertGreater(omnibus_ins.mermaid_blocks, 0, "Omnibus validation HTML missing Mermaid blocks")
-        self.assertGreater(matrix_ins.mermaid_blocks, 0, "Test matrix HTML missing Mermaid blocks")
-        self.assertGreater(omnibus_ins.arithmatex_nodes, 5, "Omnibus validation HTML missing arithmatex nodes")
-        self.assertGreater(manuscript_ins.arithmatex_nodes, 5, "Manuscript HTML missing arithmatex nodes")
+        self.assertGreater(
+            omnibus_ins.mermaid_blocks,
+            0,
+            "Omnibus validation HTML missing Mermaid blocks",
+        )
+        self.assertGreater(
+            matrix_ins.mermaid_blocks, 0, "Test matrix HTML missing Mermaid blocks"
+        )
+        self.assertGreater(
+            omnibus_ins.arithmatex_nodes,
+            5,
+            "Omnibus validation HTML missing arithmatex nodes",
+        )
+        self.assertGreater(
+            manuscript_ins.arithmatex_nodes,
+            5,
+            "Manuscript HTML missing arithmatex nodes",
+        )
 
         svg_imgs = [src for src in manuscript_ins.images if src.endswith(".svg")]
-        self.assertGreaterEqual(len(svg_imgs), 1, "Manuscript HTML must embed SVG figures")
+        self.assertGreaterEqual(
+            len(svg_imgs), 1, "Manuscript HTML must embed SVG figures"
+        )
         for svg_src in svg_imgs:
             resolved_svg = (manuscript_html.parent / svg_src).resolve()
-            self.assertTrue(resolved_svg.is_file(), f"Missing built SVG figure referenced by manuscript: {svg_src}")
+            self.assertTrue(
+                resolved_svg.is_file(),
+                f"Missing built SVG figure referenced by manuscript: {svg_src}",
+            )
 
         # 6. Validate all internal links & #anchor targets across built content pages
         site_root_resolved = self.site_dir.resolve()
@@ -1763,8 +2206,14 @@ class TestZensicalBuiltSiteHtml(unittest.TestCase):
                     continue
                 if raw_href.startswith("#"):
                     anchor = raw_href[1:]
-                    if anchor and anchor not in ins.ids and urllib.parse.unquote(anchor) not in ins.ids:
-                        link_errors.append(f"{rel_hf}: broken in-page anchor '#{anchor}'")
+                    if (
+                        anchor
+                        and anchor not in ins.ids
+                        and urllib.parse.unquote(anchor) not in ins.ids
+                    ):
+                        link_errors.append(
+                            f"{rel_hf}: broken in-page anchor '#{anchor}'"
+                        )
                     continue
 
                 path_part, _, anchor = raw_href.partition("#")
@@ -1787,11 +2236,16 @@ class TestZensicalBuiltSiteHtml(unittest.TestCase):
                     else target_candidate
                 )
                 if not target_file.is_file():
-                    link_errors.append(f"{rel_hf}: broken internal link '{raw_href}' -> {target_file}")
+                    link_errors.append(
+                        f"{rel_hf}: broken internal link '{raw_href}' -> {target_file}"
+                    )
                     continue
                 if anchor and target_file in inspected:
                     target_ids = inspected[target_file].ids
-                    if anchor not in target_ids and urllib.parse.unquote(anchor) not in target_ids:
+                    if (
+                        anchor not in target_ids
+                        and urllib.parse.unquote(anchor) not in target_ids
+                    ):
                         link_errors.append(
                             f"{rel_hf}: broken cross-page anchor '#{anchor}' in '{raw_href}'"
                         )
@@ -1807,6 +2261,7 @@ class TestZensicalBuiltSiteHtml(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 3. Headless Chromium Browser Rendering (Playwright + Disk-Caching CDN)
 # ---------------------------------------------------------------------------
+
 
 class _QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
     """Serve built site/ over 127.0.0.1 without spamming test stderr."""
@@ -1837,7 +2292,9 @@ class TestPlaywrightBrowserRendering(unittest.TestCase):
                 self.fail(
                     "VARDICTRUST_REQUIRE_PLAYWRIGHT=1 is set, but 'playwright.sync_api' is not installed."
                 )
-            self.skipTest("playwright not installed on host; skipping browser rendering test.")
+            self.skipTest(
+                "playwright not installed on host; skipping browser rendering test."
+            )
 
     def _install_cdn_disk_cache_route(self, context):
         """Attach a pure-stdlib disk-caching CDN route handler under .cache/docs_ui_cdn (no hollow stubs)."""
@@ -1850,7 +2307,11 @@ class TestPlaywrightBrowserRendering(unittest.TestCase):
             host = (parsed.hostname or "").lower()
 
             # Local loopback / inline data / blob requests bypass external handler
-            if host in ("", "127.0.0.1", "localhost") or parsed.scheme in ("data", "blob", "about"):
+            if host in ("", "127.0.0.1", "localhost") or parsed.scheme in (
+                "data",
+                "blob",
+                "about",
+            ):
                 route.continue_()
                 return
 
@@ -1866,7 +2327,9 @@ class TestPlaywrightBrowserRendering(unittest.TestCase):
                         if body:
                             route.fulfill(
                                 status=int(meta.get("status", 200)),
-                                content_type=meta.get("content_type", "application/octet-stream"),
+                                content_type=meta.get(
+                                    "content_type", "application/octet-stream"
+                                ),
                                 body=body,
                             )
                             return
@@ -1890,7 +2353,9 @@ class TestPlaywrightBrowserRendering(unittest.TestCase):
                         tmp_meta = CDN_CACHE_DIR / f"{digest}.{os.getpid()}.meta.tmp"
                         tmp_body.write_bytes(body)
                         tmp_meta.write_text(
-                            json.dumps({"url": url, "status": status, "content_type": ctype}),
+                            json.dumps(
+                                {"url": url, "status": status, "content_type": ctype}
+                            ),
                             encoding="utf-8",
                         )
                         os.replace(tmp_body, body_path)
@@ -1912,7 +2377,15 @@ class TestPlaywrightBrowserRendering(unittest.TestCase):
         """Render markdown text to GitHub-Flavored HTML using gh api or pure-stdlib semantic fallback."""
         try:
             res = subprocess.run(
-                ["gh", "api", "/markdown", "-f", f"text={markdown_text}", "-f", "mode=gfm"],
+                [
+                    "gh",
+                    "api",
+                    "/markdown",
+                    "-f",
+                    f"text={markdown_text}",
+                    "-f",
+                    "mode=gfm",
+                ],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -1962,28 +2435,38 @@ code {{ font-family: monospace; background-color: rgba(175, 184, 193, 0.2); padd
                 self.assertIn("VarDictRust Roadmap", h1_text)
 
                 tables = page.query_selector_all("table")
-                self.assertGreaterEqual(len(tables), 4, "ROADMAP.md should contain at least 4 tables.")
+                self.assertGreaterEqual(
+                    len(tables), 4, "ROADMAP.md should contain at least 4 tables."
+                )
 
                 table1 = tables[0]
-                headers1 = [th.inner_text().strip() for th in table1.query_selector_all("th")]
+                headers1 = [
+                    th.inner_text().strip() for th in table1.query_selector_all("th")
+                ]
                 self.assertEqual(len(headers1), 4)
                 rows1 = table1.query_selector_all("tbody tr")
                 self.assertGreaterEqual(len(rows1), 21)
 
                 table2 = tables[1]
-                headers2 = [th.inner_text().strip() for th in table2.query_selector_all("th")]
+                headers2 = [
+                    th.inner_text().strip() for th in table2.query_selector_all("th")
+                ]
                 self.assertEqual(len(headers2), 4)
                 rows2 = table2.query_selector_all("tbody tr")
                 self.assertGreaterEqual(len(rows2), 2)
 
                 table3 = tables[2]
-                headers3 = [th.inner_text().strip() for th in table3.query_selector_all("th")]
+                headers3 = [
+                    th.inner_text().strip() for th in table3.query_selector_all("th")
+                ]
                 self.assertEqual(len(headers3), 4)
                 rows3 = table3.query_selector_all("tbody tr")
                 self.assertGreaterEqual(len(rows3), 6)
 
                 table4 = tables[3]
-                headers4 = [th.inner_text().strip() for th in table4.query_selector_all("th")]
+                headers4 = [
+                    th.inner_text().strip() for th in table4.query_selector_all("th")
+                ]
                 self.assertEqual(len(headers4), 3)
                 rows4 = table4.query_selector_all("tbody tr")
                 self.assertGreaterEqual(len(rows4), 4)
@@ -2009,6 +2492,7 @@ code {{ font-family: monospace; background-color: rgba(175, 184, 193, 0.2); padd
                     "https://github.com/sigven/pcgr/",
                     "https://github.com/EBIvariation/vcf-validator/",
                     "https://github.com/fulcrumgenomics/",
+                    "https://github.com/clintval/",
                     "https://github.com/Kennedy-Lab-UW/VarDictJava/",
                     "https://github.com/hedera-dx/VarDictJava/",
                     "https://github.com/fengqing-dong/VarDictJava",
@@ -2024,8 +2508,12 @@ code {{ font-family: monospace; background-color: rgba(175, 184, 193, 0.2); padd
                     "docs/",
                     "#",
                 )
-                links = [a for a in page.query_selector_all("a") if a.get_attribute("href")]
-                self.assertGreater(len(links), 15, "Should have links for issues, PRs, and docs.")
+                links = [
+                    a for a in page.query_selector_all("a") if a.get_attribute("href")
+                ]
+                self.assertGreater(
+                    len(links), 15, "Should have links for issues, PRs, and docs."
+                )
                 for link in links:
                     href = link.get_attribute("href")
                     self.assertIsNotNone(href)
@@ -2036,7 +2524,9 @@ code {{ font-family: monospace; background-color: rgba(175, 184, 193, 0.2); padd
                     )
 
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    screenshot_path = os.path.join(tmpdir, "roadmap_browser_rendered.png")
+                    screenshot_path = os.path.join(
+                        tmpdir, "roadmap_browser_rendered.png"
+                    )
                     page.screenshot(path=screenshot_path, full_page=True)
                     self.assertTrue(os.path.exists(screenshot_path))
                 context.close()
@@ -2074,14 +2564,18 @@ code {{ font-family: monospace; background-color: rgba(175, 184, 193, 0.2); padd
                 self.assertIn("VarDictRust", h1_text)
 
                 tables = page.query_selector_all("table")
-                self.assertGreaterEqual(len(tables), 1, "README.md should render empirical benchmark table.")
+                self.assertGreaterEqual(
+                    len(tables), 1, "README.md should render empirical benchmark table."
+                )
                 context.close()
             finally:
                 browser.close()
 
     def test_omnibus_validation_rendering_and_katex(self):
         """Verify omnibus-empirical-validation.md renders cleanly with zero KaTeX errors."""
-        omnibus_path = REPO_ROOT / "docs" / "validation" / "omnibus-empirical-validation.md"
+        omnibus_path = (
+            REPO_ROOT / "docs" / "validation" / "omnibus-empirical-validation.md"
+        )
         with open(omnibus_path, "r", encoding="utf-8") as f:
             content = f.read()
 
@@ -2124,7 +2618,8 @@ th {{ background-color: #f6f8fa; }}
                 katex_errors = page.query_selector_all(".katex-error")
                 error_texts = [e.inner_text().strip() for e in katex_errors]
                 self.assertEqual(
-                    error_texts, [],
+                    error_texts,
+                    [],
                     f"KaTeX parse error boxes detected in rendered DOM: {error_texts}",
                 )
 
@@ -2132,10 +2627,16 @@ th {{ background-color: #f6f8fa; }}
                 self.assertNotIn("allowed only in math mode", content_html)
 
                 katex_nodes = page.query_selector_all(".katex")
-                self.assertGreater(len(katex_nodes), 5, "Should render mathematical expressions via KaTeX.")
+                self.assertGreater(
+                    len(katex_nodes),
+                    5,
+                    "Should render mathematical expressions via KaTeX.",
+                )
 
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    screenshot_path = os.path.join(tmpdir, "omnibus_consolidated_browser_rendered.png")
+                    screenshot_path = os.path.join(
+                        tmpdir, "omnibus_consolidated_browser_rendered.png"
+                    )
                     page.screenshot(path=screenshot_path, full_page=True)
                     self.assertTrue(os.path.exists(screenshot_path))
                 context.close()
@@ -2151,7 +2652,9 @@ th {{ background-color: #f6f8fa; }}
                 self.fail(
                     "VARDICTRUST_REQUIRE_BUILT_SITE=1 is set, but site/index.html is missing for Playwright test."
                 )
-            self.skipTest("site/index.html not present; skipping Zensical loopback Playwright test.")
+            self.skipTest(
+                "site/index.html not present; skipping Zensical loopback Playwright test."
+            )
 
         handler = functools.partial(_QuietStaticHandler, directory=str(site_dir))
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -2164,7 +2667,9 @@ th {{ background-color: #f6f8fa; }}
             with self.sync_playwright_fn() as p:
                 browser = p.chromium.launch(headless=True)
                 try:
-                    context = browser.new_context(viewport={"width": 1440, "height": 900})
+                    context = browser.new_context(
+                        viewport={"width": 1440, "height": 900}
+                    )
                     self._install_cdn_disk_cache_route(context)
                     page = context.new_page()
 
@@ -2179,26 +2684,38 @@ th {{ background-color: #f6f8fa; }}
                         timeout=20000,
                     )
                     self.assertGreater(len(page.query_selector_all("mjx-container")), 0)
-                    self.assertEqual(len(page.query_selector_all("mjx-merror, [data-mjx-error]")), 0)
+                    self.assertEqual(
+                        len(page.query_selector_all("mjx-merror, [data-mjx-error]")), 0
+                    )
 
                     # Page 2: /ROADMAP/ — navigation, >= 4 DOM tables
-                    resp = page.goto(f"{base_url}/ROADMAP/", wait_until="domcontentloaded")
+                    resp = page.goto(
+                        f"{base_url}/ROADMAP/", wait_until="domcontentloaded"
+                    )
                     self.assertEqual(resp.status, 200)
                     self.assertIn("VarDictRust Roadmap", page.inner_text("h1"))
                     self.assertGreaterEqual(len(page.query_selector_all("nav a")), 10)
                     self.assertGreaterEqual(len(page.query_selector_all("table")), 4)
-                    self.assertEqual(len(page.query_selector_all("mjx-merror, [data-mjx-error]")), 0)
+                    self.assertEqual(
+                        len(page.query_selector_all("mjx-merror, [data-mjx-error]")), 0
+                    )
 
                     # Page 3: /paper/manuscript/ — MathJax equations & SVG figures (naturalWidth > 0)
-                    resp = page.goto(f"{base_url}/paper/manuscript/", wait_until="domcontentloaded")
+                    resp = page.goto(
+                        f"{base_url}/paper/manuscript/", wait_until="domcontentloaded"
+                    )
                     self.assertEqual(resp.status, 200)
                     self.assertGreaterEqual(len(page.query_selector_all("nav a")), 10)
                     page.wait_for_function(
                         "() => document.querySelectorAll('mjx-container').length >= 5",
                         timeout=20000,
                     )
-                    self.assertGreaterEqual(len(page.query_selector_all("mjx-container")), 5)
-                    self.assertEqual(len(page.query_selector_all("mjx-merror, [data-mjx-error]")), 0)
+                    self.assertGreaterEqual(
+                        len(page.query_selector_all("mjx-container")), 5
+                    )
+                    self.assertEqual(
+                        len(page.query_selector_all("mjx-merror, [data-mjx-error]")), 0
+                    )
                     page.wait_for_function(
                         "() => { const imgs = Array.from(document.querySelectorAll('img[src$=\".svg\"]')); "
                         "return imgs.length > 0 && imgs.every(i => i.complete && i.naturalWidth > 0); }",
@@ -2228,8 +2745,12 @@ th {{ background-color: #f6f8fa; }}
                         "() => document.querySelectorAll('mjx-container').length >= 5",
                         timeout=20000,
                     )
-                    self.assertGreaterEqual(len(page.query_selector_all("mjx-container")), 5)
-                    self.assertEqual(len(page.query_selector_all("mjx-merror, [data-mjx-error]")), 0)
+                    self.assertGreaterEqual(
+                        len(page.query_selector_all("mjx-container")), 5
+                    )
+                    self.assertEqual(
+                        len(page.query_selector_all("mjx-merror, [data-mjx-error]")), 0
+                    )
                     page.wait_for_function(
                         "() => { const m = Array.from(document.querySelectorAll('div.mermaid')); "
                         "return document.querySelectorAll('pre.mermaid').length === 0 && "
