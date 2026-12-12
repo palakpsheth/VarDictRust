@@ -10,6 +10,6 @@ fi
 if ! conda env list | awk '/vardict-oracle/ { found=1 } END { exit !found }'; then
   conda env create -y -f "$ENV_YML" $solver_arg
 elif ! conda run -n vardict-oracle Rscript --version 2>&1 | awk '/4\.6\./ { found=1 } END { exit !found }'; then
-  conda env update -y -n vardict-oracle -f "$ENV_YML" --prune $solver_arg
+  conda env update -n vardict-oracle -f "$ENV_YML" --prune $solver_arg
 fi
 echo "oracle ready: conda run -n vardict-oracle vardict-java --version"
