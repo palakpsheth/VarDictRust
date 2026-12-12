@@ -20,6 +20,8 @@ This architecture operates on two complementary pillars:
 
 Across all testing layers, VarDictRust executes **981 automated Cargo workspace tests** ([Level 1](#level-1): Unit & Component Tests), **92 integration regression testcases** ([Level 2](#level-2): Upstream Integration Regression Corpus), **17 differential parity benchmarks** ([Level 3](#level-3): Dual-Engine Differential Parity Testing), **16 committed evidence JSONs** (spanning differential parity, robustness twins, truth concordance, performance budgets, and musl packaging), **5 ground truth concordance evaluations** via `rtg vcfeval` ([Level 4](#level-4): Ground Truth Concordance Benchmarking, all certified EQUAL), **5 continuous performance budgets** ([Level 5](#level-5): Performance & Memory Budgets), **39 diagnostic self-tests** ([Level 6](#level-6): Diagnostic Self-Tests), and **automated pre-PR and release acceptance compound gates** ([Level 7](#level-7): Pre-PR & Release Acceptance Compound Gates) alongside **6 automated cloud CI/CD pipelines**.
 
+Workspace totals: 981 automated Cargo workspace tests (714 core library tests, 110 corpus and modality parity tests, 76 engine behavior tests, 2 amplicon streaming memory tests, 3 CRAM stack tests, 39 CLI tests, and 37 CLI integration binary tests), plus 39 harness diagnostic self-tests.
+
 ```mermaid
 flowchart TD
     subgraph PreCommit ["Developer Local Pre-Commit (<3s)"]

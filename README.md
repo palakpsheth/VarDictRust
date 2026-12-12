@@ -66,7 +66,18 @@ Default is VarDictJava parity. Add `--compat=off` or a `--preset` for opt-in cor
 
 ## Performance & validation
 
-Regression coverage: 981 automated Cargo workspace tests (714 core library tests, 110 corpus and modality parity tests, 76 engine behavior tests, 2 amplicon streaming memory tests, 3 CRAM stack tests, 39 CLI tests, and 37 CLI integration binary tests), plus 39 harness diagnostic self-tests. Benchmark and truth-concordance evidence lives in [benchmarks/README.md](https://github.com/palakpsheth/VarDictRust/blob/main/benchmarks/README.md), the [Omnibus validation report](https://github.com/palakpsheth/VarDictRust/blob/main/docs/validation/omnibus-empirical-validation.md) and the [test matrix](https://github.com/palakpsheth/VarDictRust/blob/main/docs/testing/test-matrix-and-ci-audit.md).
+Truth-set concordance (`rtg vcfeval`, Tier-3), matching VarDictJava v1.8.3 site for site:
+
+| Truth set | F1 |
+| :--- | ---: |
+| GIAB HG002 (operating point) | 0.9699 |
+| GIAB HG002 (raw) | 0.6622 |
+| GIAB HG005 | 0.9667 |
+| GIAB NA24385 b37 | 1.0000 |
+| SEQC2 HCC1395 | 0.1555 |
+| GIAB HG008 | 0.3856 |
+
+Benchmark scoreboards, scaling curves and the full test ledger: [benchmarks/README.md](https://github.com/palakpsheth/VarDictRust/blob/main/benchmarks/README.md), [Omnibus validation report](https://github.com/palakpsheth/VarDictRust/blob/main/docs/validation/omnibus-empirical-validation.md), [test matrix](https://github.com/palakpsheth/VarDictRust/blob/main/docs/testing/test-matrix-and-ci-audit.md).
 
 ## Attribution & Citation
 

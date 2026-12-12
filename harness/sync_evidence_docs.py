@@ -752,6 +752,31 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             text,
             "README.md",
         )
+        truth_rows = (
+            ("hg002-truth", "GIAB HG002 (operating point)", ("optimal",)),
+            ("hg002-truth", "GIAB HG002 (raw)", ("none",)),
+            ("hg005-truth", "GIAB HG005", ("optimal",)),
+            ("na24385-b37-truth", "GIAB NA24385 b37", ("optimal",)),
+            ("seqc2-truth", "SEQC2 HCC1395", ()),
+            ("hg008-truth", "GIAB HG008", ()),
+        )
+        for truth_name, truth_label, truth_path in truth_rows:
+            truth_data = json.loads(
+                (ev_dir / f"{truth_name}.json").read_text(encoding="utf-8")
+            )
+            java_metrics = (truth_data.get("extra") or {}).get("java") or {}
+            node: object = java_metrics
+            for part in truth_path:
+                node = node.get(part) if isinstance(node, dict) else None
+            if not isinstance(node, dict):
+                node = java_metrics
+            f1 = float(node.get("f_measure"))  # type: ignore[arg-type]
+            text = sub_required(
+                rf"(\|\s*{re.escape(truth_label)}\s*\|\s*)[0-9]+\.[0-9]+(\s*\|)",
+                rf"\g<1>{f1:.4f}\g<2>",
+                text,
+                "README.md",
+            )
         if text != orig_text:
             mismatches.append(str(readme_path.relative_to(repo_root)))
             staged_writes.append((readme_path, text))
