@@ -80,6 +80,10 @@ cat > "$T/condabin/conda" <<'EOF'
 printf '%s\n' "$*" >> "$CONDA_LOG"
 if [ "$1 $2" = "env list" ] && [ "${CONDA_ENV_EXISTS:-0}" = "1" ]; then
   echo "vardict-oracle   /tmp/envs/vardict-oracle"
+elif [ "$1 $2" = "list -n" ] && [ -n "${CONDA_LIST_FIXTURE:-}" ]; then
+  cat "$CONDA_LIST_FIXTURE"
+elif [ "$1 $2" = "run -n" ]; then
+  echo "R version ${CONDA_R_VERSION:-4.5.0} (fake)"
 elif [ "$1 $2" = "env update" ]; then
   for a in "$@"; do
     if [ "$a" = "-y" ]; then echo "conda: error: unrecognized arguments: -y" >&2; exit 2; fi
@@ -89,18 +93,41 @@ exit 0
 EOF
 chmod +x "$T/condabin/conda"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+YML="$ROOT_DIR/benchmarks/env/vardict-oracle.yml"
+# `conda list` fixture: every yml pin as an installed package, optionally overriding one package.
+installed_fixture() {
+  awk -v override="${1:-}" -v override_pkg="${2:-}" '/^  - / {
+    split(substr($0, 5), p, "=")
+    if (override != "" && p[1] == override_pkg) p[2] = override
+    printf "%s %s %s\n", p[1], p[2], (p[3] == "" ? "build_0" : p[3])
+  }' "$YML"
+}
 CONDA_LOG="$T/conda.log" PATH="$T/condabin:$PATH" bash "$ROOT_DIR/harness/setup_oracle.sh" >/dev/null 2>&1
-grep -q "env create .*-f $ROOT_DIR/benchmarks/env/vardict-oracle.yml" "$T/conda.log" \
+grep -q "env create .*-f $YML" "$T/conda.log" \
   || { echo "FAIL6: setup_oracle.sh did not create the oracle env from the pinned yml: $(cat "$T/conda.log" 2>/dev/null)"; fail=1; }
 grep -q 'vardict-java=' "$T/conda.log" \
   && { echo "FAIL6: setup_oracle.sh passed an inline unpinned package list"; fail=1; }
-# 6b. Existing env with a stale R must be synced from the yml (no `-y`: `conda env update` rejects it).
+# 6b. Existing env whose pins do not match the yml must be synced from it (no `-y`: `conda env update` rejects it).
 : > "$T/conda.log"
 if ! CONDA_ENV_EXISTS=1 CONDA_LOG="$T/conda.log" PATH="$T/condabin:$PATH" bash "$ROOT_DIR/harness/setup_oracle.sh" >/dev/null 2>&1; then
   echo "FAIL6b: setup_oracle.sh update branch failed: $(cat "$T/conda.log" 2>/dev/null)"; fail=1
 fi
-grep -q "env update .*-f $ROOT_DIR/benchmarks/env/vardict-oracle.yml" "$T/conda.log" \
+grep -q "env update .*-f $YML" "$T/conda.log" \
   || { echo "FAIL6b: setup_oracle.sh did not update the oracle env from the pinned yml: $(cat "$T/conda.log" 2>/dev/null)"; fail=1; }
+# 6c. R 4.6 alone must not suppress the sync: a stale vardict-java still triggers the update.
+: > "$T/conda.log"
+installed_fixture 1.8.2 vardict-java > "$T/conda-list.txt"
+if ! CONDA_ENV_EXISTS=1 CONDA_R_VERSION=4.6.0 CONDA_LIST_FIXTURE="$T/conda-list.txt" CONDA_LOG="$T/conda.log" PATH="$T/condabin:$PATH" bash "$ROOT_DIR/harness/setup_oracle.sh" >/dev/null 2>&1; then
+  echo "FAIL6c: setup_oracle.sh update branch failed: $(cat "$T/conda.log" 2>/dev/null)"; fail=1
+fi
+grep -q "env update .*-f $YML" "$T/conda.log" \
+  || { echo "FAIL6c: R 4.6 suppressed the update of a stale vardict-java env: $(cat "$T/conda.log" 2>/dev/null)"; fail=1; }
+# 6d. Every yml pin installed: no update (no needless prune churn).
+: > "$T/conda.log"
+installed_fixture > "$T/conda-list.txt"
+CONDA_ENV_EXISTS=1 CONDA_R_VERSION=4.6.0 CONDA_LIST_FIXTURE="$T/conda-list.txt" CONDA_LOG="$T/conda.log" PATH="$T/condabin:$PATH" bash "$ROOT_DIR/harness/setup_oracle.sh" >/dev/null 2>&1
+grep -q "env update" "$T/conda.log" \
+  && { echo "FAIL6d: setup_oracle.sh updated an env that already matches every yml pin"; fail=1; }
 
 [ "$fail" -eq 0 ] && echo "PASS test_oracle_platform"
 exit "$fail"
