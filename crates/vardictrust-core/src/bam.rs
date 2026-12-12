@@ -10849,6 +10849,51 @@ mod tests {
         assert_eq!(cram_effective_mapq(MappingQuality::new(60), false), 60);
     }
 
+    /// Real-data CRAM unmapped-MAPQ parity against live htsjdk/htslib oracles.
+    ///
+    /// CRAM stores no MAPQ on the unmapped (`0x4`) branch and both readers
+    /// report `0`. Measured on `scratch/g4/hg008/HG008-T.slice.cram`:
+    /// - htslib 1.21 `samtools view -T <ref> -f 4`: 10,181 unmapped records,
+    ///   all MAPQ `0`;
+    /// - htsjdk 2.21.1 probe over the same records re-encoded with htslib's
+    ///   gzip codec (htsjdk 2.21.1 cannot read htslib's name-tokeniser blocks):
+    ///   10,181 unmapped records, all MAPQ `0`.
+    ///
+    /// Mapped records keep their stored MAPQ. Skipped when the scratch slice
+    /// is absent (CI has no such data); set `VDR_SCRATCH_ROOT` to a checkout
+    /// that has it.
+    #[test]
+    fn cram_hg008_unmapped_mapq_matches_live_htsjdk_and_htslib() {
+        let root = std::env::var_os("VDR_SCRATCH_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let cram = root.join("scratch/g4/hg008/HG008-T.slice.cram");
+        let reference = root.join("scratch/g4/ref/giabv3/GRCh38_GIABv3.fa");
+        if !cram.exists() || !reference.exists() {
+            return;
+        }
+        let config = Config {
+            reference: reference.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        // Tile 0 of scratch/g4/hg008/engine.bed (same pin as tests/cram_stack.rs).
+        let recs = query_region(&cram, "chr1", Pos0(1743056), Pos0(1744086), &config).unwrap();
+        let unmapped: Vec<&SamRecord> = recs.iter().filter(|r| r.flags & 0x4 != 0).collect();
+        assert_eq!(unmapped.len(), 2, "tile-0 CRAM slice unmapped records");
+        for r in &unmapped {
+            assert_eq!(
+                r.mapping_quality,
+                Some(0),
+                "unmapped CRAM MAPQ must match htsjdk/htslib (0)"
+            );
+        }
+        assert!(
+            recs.iter()
+                .any(|r| r.flags & 0x4 == 0 && r.mapping_quality.unwrap_or(0) > 0),
+            "mapped records keep their stored MAPQ"
+        );
+    }
+
     /// `@PG` chronological ordering must be linear in the number of entries.
     /// A reverse `PP:` chain is the worst case for the old algorithm (each
     /// parent lookup scanned all preceding ids and each path step scanned the
