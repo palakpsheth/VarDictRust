@@ -3,9 +3,12 @@
 //! Zero `samtools`, `vardictrust`, or `sha256sum` subprocesses.
 
 #![allow(dead_code)]
-// `counting_alloc` must implement the unsafe `GlobalAlloc` trait; this allow is scoped
-// to the test helper module and does not affect the library crate.
-#![allow(unsafe_code)]
+// `counting_alloc` must implement the unsafe `GlobalAlloc` trait; this expectation is
+// scoped to the test helper module and does not affect the library crate.
+#![expect(
+    unsafe_code,
+    reason = "the test helper registers a counting GlobalAlloc wrapper"
+)]
 
 use std::{
     collections::HashMap,
@@ -807,6 +810,7 @@ pub mod counting_alloc {
 
     unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: forwarding a valid allocation request to the wrapped allocator.
             let ptr = unsafe { self.inner.alloc(layout) };
             if !ptr.is_null() {
                 record_alloc(layout.size());
@@ -816,6 +820,7 @@ pub mod counting_alloc {
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             record_dealloc(layout.size());
+            // SAFETY: `ptr` was returned by `self.inner.alloc` for this same layout.
             unsafe { self.inner.dealloc(ptr, layout) }
         }
     }

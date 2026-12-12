@@ -117,11 +117,11 @@ fn parse_vcf_pval_token(s: &str) -> Result<(f64, String), String> {
 /// `split(":")[0]` via `Integer.parseInt` (strict, no whitespace) and
 /// `split[1]` via `Double.parseDouble` (trims surrounding whitespace).
 /// Extra colon fields are ignored. Returns `None` when either field is malformed.
+///
+/// Single grammar source: delegates to [`vardictrust_core::config::parse_amplicon_param`];
+/// `vardictrust_core::run` re-validates `config.amplicon` in `resolve_effective_config`.
 fn parse_amplicon_opt(raw: &str) -> Option<(i32, f64)> {
-    let mut fields = raw.split(':');
-    let distance = fields.next()?.parse::<i32>().ok()?;
-    let overlap = fields.next()?.trim().parse::<f64>().ok()?;
-    Some((distance, overlap))
+    vardictrust_core::config::parse_amplicon_param(raw)
 }
 
 macro_rules! def_vcf_cli_parsers {

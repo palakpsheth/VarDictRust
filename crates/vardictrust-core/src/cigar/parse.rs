@@ -6092,13 +6092,7 @@ pub fn get_soft_clipped_length(cigar: &[(u32, CigarKind)]) -> u32 {
 /// `Double.parseDouble` (trims surrounding whitespace). Falls back to (10, 0.95) on
 /// parse failure, matching the Java `NumberFormatException` catch.
 pub(crate) fn parse_amp_param(param: &str) -> (i32, f64) {
-    let mut parts = param.split(':');
-    let distance = parts.next().and_then(|s| s.parse::<i32>().ok());
-    let fraction = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
-    match (distance, fraction) {
-        (Some(d), Some(f)) => (d, f),
-        _ => (10, 0.95),
-    }
+    crate::config::parse_amplicon_param(param).unwrap_or((10, 0.95))
 }
 
 /// Sum of `[MD=X]` segment lengths (`Patterns.java:152` `ALIGNED_LENGTH_MD = "(\\d+)[MD=X]"`,

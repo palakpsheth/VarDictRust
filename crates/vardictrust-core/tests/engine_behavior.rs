@@ -22461,7 +22461,6 @@ mod vcf_all_alleles_and_compat_off {
     ///   somatic PASS false positives on `SRR6109262`, *TP53* R248Q & `VD=1` R175H rescue on
     ///   `SRR6109255`, and `0` `VD=1` PASS calls on raw non-duplex `SampleB_QGN1.raw.bam`.
     #[test]
-    #[ignore = "requires scratch/g4 real data"]
     fn task31_staged_srr6109262_srr6109255_and_sampleb_qgn1_full_bam_hotspot_gate() {
         use std::path::Path;
         use vardictrust_core::config::{OrientationBiasConfig, WorkflowPreset};
@@ -22481,6 +22480,7 @@ mod vcf_all_alleles_and_compat_off {
             && sb_raw_bam.is_file()
             && spe_bed.is_file())
         {
+            eprintln!("SKIP: requires scratch/g4");
             return;
         }
 
@@ -22857,7 +22857,6 @@ mod vcf_all_alleles_and_compat_off {
     ///   3) `COLO829` melanoma UV `SBS7` `C>T` control (`colo829_s1a/s1b/s1c`): `0` somatic PASS SNVs lost;
     ///   4) `Spill == Unspilled` (`max_mem_records = 2`) bit-for-bit identity on `FFX_24h`.
     #[test]
-    #[ignore = "requires scratch/g4 real data"]
     fn task32_staged_seqc2_hcc1395_ffx_timecourse_sampleb_and_colo829_falsification_gate() {
         use flate2::read::GzDecoder;
         use std::collections::{BTreeMap, HashSet};
@@ -22909,6 +22908,7 @@ mod vcf_all_alleles_and_compat_off {
             && colo_s1b_t.is_file()
             && colo_s1c_t.is_file())
         {
+            eprintln!("SKIP: requires scratch/g4");
             return;
         }
 

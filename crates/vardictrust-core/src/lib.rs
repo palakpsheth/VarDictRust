@@ -6165,6 +6165,13 @@ fn resolve_effective_config(
     if let Some(ref raw) = effective.sample_regexp {
         crate::config::validate_sample_regexp(raw).map_err(VardictError::Parse)?;
     }
+    if let Some(ref raw) = effective.amplicon {
+        if crate::config::parse_amplicon_param(raw).is_none() {
+            return Err(VardictError::Parse(format!(
+                "invalid -a/--amplicon value '{raw}': expected DISTANCE:OVERLAP (e.g. 10:0.95)"
+            )));
+        }
+    }
     effective.validate_vcf_thresholds()?;
     if effective.hotspot.is_some() && effective.hotspot_catalog.is_none() {
         effective.hotspot_catalog =
@@ -14109,6 +14116,23 @@ mod tests {
         assert_eq!(mode_amp9, CallingMode::Amplicon);
         assert_eq!(eff_amp9.amplicon.as_deref(), Some("15:0.90"));
         assert!(pre_amp9.is_none());
+
+        // 2b. Malformed -a is rejected by the engine itself (not only by the CLI), so direct
+        //     `vardictrust_core::run` callers never silently fall back to 10:0.95.
+        for bad in ["abc", "", "10", "10:", " 10:0.5"] {
+            let bad_cfg = crate::config::Config {
+                bam: "a.bam".to_string(),
+                amplicon: Some(bad.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_effective_config(&bad_cfg),
+                    Err(crate::types::VardictError::Parse(_))
+                ),
+                "-a {bad:?} must fail with VardictError::Parse"
+            );
+        }
 
         // 3. 8-column amplicon BED auto-detects even when -c 1 (column_for_chromosome) is set,
         //    preserves explicit -z 0 (`zero_based_defined = true, zero_based = false`), streams

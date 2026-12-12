@@ -507,11 +507,18 @@ pub fn left_align_cpra_with_window(
 /// doubles until the repeat boundary (or the contig start) is reached, so an indel represented
 /// anywhere inside a repeat longer than the initial 64 bp window normalizes to the same CPRA as
 /// its shifted counterparts (`Tan et al., Bioinformatics 2015`, `doi:10.1093/bioinformatics/btv112`).
+///
+/// `floor` is the leftmost hotspot entry position on the chromosome: a match can never normalize
+/// left of it, so doubling stops once the window reaches it (the returned partial normalization
+/// then simply fails the catalog lookup). This keeps the costly window doubling off variants that
+/// sit far from any hotspot.
+///
 /// Returns `None` when the reference is not available far enough upstream to cover the window.
 fn left_align_cpra_fully<F>(
     pos1: u32,
     ref_in: &[u8],
     alt_in: &[u8],
+    floor: u32,
     mut base_at: F,
 ) -> Option<(u32, String, String)>
 where
@@ -525,7 +532,7 @@ where
             win.push(base_at(p)?);
         }
         let (lp, lr, la) = left_align_cpra_with_window(pos1, ref_in, alt_in, win_start, &win);
-        if lp > win_start || win_start == 1 {
+        if lp > win_start || win_start == 1 || win_start <= floor {
             return Some((lp, lr, la));
         }
         span = span.saturating_mul(2);
@@ -1121,6 +1128,51 @@ impl HotspotCatalog {
         }
     }
 
+    /// Leftmost hotspot position relevant to `chr` (allele position or interval start), if any.
+    ///
+    /// Used as the `floor` for full 5' left-alignment: a normalized CPRA can never sit left of
+    /// it, so alignment need not double its window past this point. Deliberately ignores the
+    /// lineage mask (a smaller floor only prunes less, never hides a match).
+    fn leftmost_entry_pos(&self, chr: &str) -> Option<u32> {
+        match self {
+            Self::Builtin(assembly)
+            | Self::BuiltinSolid(assembly)
+            | Self::BuiltinHeme(assembly) => {
+                let cid = canonical_chrom_id(chr)?;
+                let table = hotspots_for(*assembly);
+                let idx = table.partition_point(|e| e.chrom < cid);
+                table.get(idx).filter(|e| e.chrom == cid).map(|e| e.pos)
+            }
+            Self::Custom(custom) => {
+                let mut min_pos: Option<u32> = None;
+                let mut consider = |p: Option<u32>| {
+                    if let Some(p) = p {
+                        min_pos = Some(min_pos.map_or(p, |m| m.min(p)));
+                    }
+                };
+                let allele_min = |list: &[CustomHotspotAllele]| list.first().map(|e| e.pos);
+                let interval_min = |ivs: &[(u32, u32)]| ivs.first().map(|&(start1, _)| start1);
+                consider(custom.alleles_by_chr.get(chr).and_then(|l| allele_min(l)));
+                consider(
+                    custom
+                        .intervals_by_chr
+                        .get(chr)
+                        .and_then(|l| interval_min(l)),
+                );
+                if let Some(cid) = canonical_chrom_id(chr) {
+                    consider(custom.alleles_by_cid.get(&cid).and_then(|l| allele_min(l)));
+                    consider(
+                        custom
+                            .intervals_by_cid
+                            .get(&cid)
+                            .and_then(|l| interval_min(l)),
+                    );
+                }
+                min_pos
+            }
+        }
+    }
+
     /// Exact `O(log N)` CPRA / locus-interval lookup for normalized `(chr, pos1, ref_allele, alt_allele)`.
     #[inline]
     pub fn matches_cpra(&self, chr: &str, pos1: i32, ref_allele: &str, alt_allele: &str) -> bool {
@@ -1250,13 +1302,34 @@ impl HotspotCatalog {
             && (reference.is_some() || self.overlaps_position_window(chr, variant.start_pos))
         {
             if let Ok(pos_u) = u32::try_from(variant.start_pos) {
+                // Cheap distance pre-check: indel left-alignment never moves right, while
+                // MNV trimming moves at most `min(ref, alt) - 1` right, so with no entry
+                // within reach nothing can match.
+                let max_lp = if variant.ref_allele.len() == variant.var_allele.len() {
+                    let lead_max = variant
+                        .ref_allele
+                        .len()
+                        .min(variant.var_allele.len())
+                        .saturating_sub(1);
+                    pos_u.saturating_add(u32::try_from(lead_max).unwrap_or(u32::MAX))
+                } else {
+                    pos_u
+                };
+                let Some(floor) = self
+                    .leftmost_entry_pos(chr)
+                    .filter(|&floor| floor <= max_lp)
+                else {
+                    return false;
+                };
                 if let Some(r) = reference {
                     // Normalize fully against the real repeat boundary: a hotspot entry may sit
-                    // at the far left of a repeat much longer than the 64 bp window.
+                    // at the far left of a repeat much longer than the 64 bp window. Doubling
+                    // stops at `floor`, the leftmost entry, so far-away variants stay cheap.
                     if let Some((lp, lr, la)) = left_align_cpra_fully(
                         pos_u,
                         variant.ref_allele.as_bytes(),
                         variant.var_allele.as_bytes(),
+                        floor,
                         |p| r.get_base(chr, p),
                     ) {
                         return i32::try_from(lp)
@@ -1782,6 +1855,29 @@ mod tests {
                 Some(&reference)
             ),
             "the left-normalized representation must keep matching"
+        );
+    }
+
+    /// MNV prefix trimming can move the normalized position right, so the distance
+    /// pre-check must still allow an entry up to `pos + min(ref, alt) - 1`.
+    #[test]
+    fn mnv_matches_entry_after_prefix_trim_to_the_right() {
+        let cat = HotspotCatalog::Custom(parse_hotspot_bytes(b"chr1\t101\tC\tG\n").unwrap());
+        let mut reference = crate::reference::Reference::new();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr1".to_string(),
+                sequence_start: 1,
+                sequence_end: 200,
+            });
+        reference.region_sequences.push(vec![b'A'; 200]);
+        reference
+            .reference_sequences
+            .insert("chr1".to_string(), vec![b'A'; 200]);
+        assert!(
+            cat.matches_variant("chr1", &variant_at(100, "AC", "AG"), Some(&reference)),
+            "MNV AC>AG at 100 trims to C>G at 101 and must match the catalog entry there"
         );
     }
 

@@ -445,6 +445,12 @@ fn is_has_and_not_equals_i64(reference: &Reference, chr: &str, pos64: i64, query
 /// `entrySet()` in `java.util.HashMap` bucket order, while the Rust maps are
 /// `BTreeMap`s shared with `realign.rs`. Rebuild the same key set in a
 /// [`crate::javamap::JavaHashMap`] and return its iteration order.
+///
+/// shortcut: keys arrive in ascending `BTreeMap` order, but Java preserves
+/// insertion order within a bucket, so two clips sharing a bucket may be scanned
+/// in a different order and pick a different SV breakpoint; upgrade by
+/// threading a parallel insertion-order `Vec` through `CigarParser` /
+/// `VariationData` and inserting keys here in that order.
 fn java_hashmap_order(keys: impl IntoIterator<Item = i32>) -> Vec<i32> {
     let mut map: crate::javamap::JavaHashMap<i32, ()> = crate::javamap::JavaHashMap::new();
     for k in keys {
@@ -2151,6 +2157,10 @@ fn find_del_paths(
 
     // 5' deletion softclips
     let n_svfdel = var_data.sv_structures.svfdel.len();
+    // Java HashMap order of the soft-clip maps only changes when the mate-window
+    // partial pipeline adds keys (`sv_lazy_mate_pileup`), so rebuild on length change.
+    let mut sc3_order: Vec<i32> = Vec::new();
+    let mut sc3_order_len = usize::MAX;
     for idx in 0..n_svfdel {
         let (vars_count, start, end, mstart, mend, softp_cand, del_variation) = {
             let Some(del) = var_data.sv_structures.svfdel.get(idx) else {
@@ -2389,7 +2399,11 @@ fn find_del_paths(
             };
             // StructuralVariantsProcessor.java:251 iterates softClips3End.entrySet()
             // in java.util.HashMap order, so emulate it instead of ascending keys.
-            for i in java_hashmap_order(var_data.soft_clips_3_end.keys().copied()) {
+            if sc3_order_len != var_data.soft_clips_3_end.len() {
+                sc3_order_len = var_data.soft_clips_3_end.len();
+                sc3_order = java_hashmap_order(var_data.soft_clips_3_end.keys().copied());
+            }
+            for i in sc3_order.iter().copied() {
                 if i < eff_lo || i > eff_hi {
                     continue;
                 }
@@ -2529,6 +2543,9 @@ fn find_del_paths(
 
     // 3' deletion softclips
     let n_svrdel = var_data.sv_structures.svrdel.len();
+    // Rebuild only when the mate-window partial pipeline grows the soft-clip map.
+    let mut sc5_order: Vec<i32> = Vec::new();
+    let mut sc5_order_len = usize::MAX;
     for idx in 0..n_svrdel {
         let (vars_count, start, end, mstart, mend, softp_cand, del_variation) = {
             let Some(del) = var_data.sv_structures.svrdel.get(idx) else {
@@ -2729,7 +2746,11 @@ fn find_del_paths(
             };
             // StructuralVariantsProcessor.java:402 iterates softClips5End.entrySet()
             // in java.util.HashMap order, so emulate it instead of ascending keys.
-            for i in java_hashmap_order(var_data.soft_clips_5_end.keys().copied()) {
+            if sc5_order_len != var_data.soft_clips_5_end.len() {
+                sc5_order_len = var_data.soft_clips_5_end.len();
+                sc5_order = java_hashmap_order(var_data.soft_clips_5_end.keys().copied());
+            }
+            for i in sc5_order.iter().copied() {
                 if i < eff_lo || i > eff_hi {
                     continue;
                 }

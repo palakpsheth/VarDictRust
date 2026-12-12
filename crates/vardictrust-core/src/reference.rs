@@ -3294,9 +3294,10 @@ mod tests {
             fasta_reader_cache_len()
         );
 
-        // LRU: a touched entry must survive a partial round of distinct-path inserts
-        // (7 < cap), which it could not if the touch had not moved it to the MRU end.
-        let recently_used = dir.path().join("ref_0.fa");
+        // LRU: the cap is 8, so after the 100 inserts above (`ref_92..ref_99`) the
+        // least-recently-used entry is `ref_92`. Touch it, then insert 7 distinct
+        // paths (7 < cap): it survives only if the touch moved it to the MRU end.
+        let recently_used = dir.path().join("ref_92.fa");
         fetch_subsequence(&recently_used, "chr1", Pos1(10), Pos1(20)).unwrap();
         for i in 100..107 {
             let p = write_real_ref_copy(dir.path(), i);

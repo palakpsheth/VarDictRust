@@ -492,9 +492,11 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
     // bad variants (-D debug column)
     let mut bad_vars: Vec<(Option<Variant>, String)> = Vec::new();
     let preserve_shifted_ref = config.pileup && config.compat.pileup_preserve_shifted_ref;
-    // Same bucketing gate as VCF single-allele selection (lib.rs `multi_sv_buckets`).
-    let multi_sv = !config.vcf_all_alleles
-        && (config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt);
+    // Allele identity (vref_list, GDAMP, bad-variant marking) keys symbolic SVs by
+    // (end, SvTag) whenever the compat fixes are on; `--vcf-all-alleles` only affects
+    // VCF row selection (see `amplicon_select_vcf_rows_for_config`).
+    let multi_sv =
+        config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
     let dedup_same_pos_sw29 = !config.pileup && refresh_vt && !do_left_align;
     let mut pos_out: Vec<AmpliconVariant> = Vec::new();
 
@@ -1767,9 +1769,10 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
 ) {
     let exact_tie = config.compat.exact_binary_half_even;
     let canonical_sv_anchoring = config.compat.canonical_sv_vcf_anchoring;
-    // Same bucketing gate as VCF single-allele selection (lib.rs `multi_sv_buckets`).
-    let multi_sv = !config.vcf_all_alleles
-        && (config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt);
+    // Allele identity for GDAMP / concordance; `--vcf-all-alleles` only affects VCF
+    // row selection (`amplicon_select_vcf_rows_for_config`).
+    let multi_sv =
+        config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
     let skip_eq_non_pileup = !config.pileup && config.compat.sanitize_iupac_alt_alleles;
     let refresh_vt = config.compat.recompute_vartype_after_adj_complex;
     let do_left_align = crate::variations::canonical_left_align_enabled(config);

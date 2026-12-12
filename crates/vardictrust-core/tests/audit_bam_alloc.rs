@@ -10,7 +10,10 @@
 //! committed `fixtures/v120/v120_real_loci.tsv.gz` real-data fixture, with this
 //! binary's own counting global allocator (allocation calls, thread-local).
 
-#![allow(unsafe_code)] // registering a GlobalAlloc wrapper
+#![expect(
+    unsafe_code,
+    reason = "the test registers a counting GlobalAlloc wrapper"
+)]
 
 mod common;
 
@@ -30,10 +33,12 @@ struct CountingCalls;
 unsafe impl GlobalAlloc for CountingCalls {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOC_CALLS.try_with(|c| c.set(c.get().saturating_add(1)));
+        // SAFETY: forwarding a valid allocation request to the system allocator.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` was returned by `System.alloc` for this same layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
