@@ -75,7 +75,7 @@ jobs:
         id: unit-tests
         run: |
           t0=$SECONDS
-          echo "[$(date '+%H:%M:%S')] [Step 3/9] Running unit tests (754 vardictrust-core --lib + 40 vardictrust --bins)..."
+          echo "[$(date '+%H:%M:%S')] [Step 3/9] Running unit tests (756 vardictrust-core --lib + 40 vardictrust --bins)..."
           cargo llvm-cov --no-report --workspace --lib --bins -- --test-threads=2
           echo "STEP3_S=$((SECONDS - t0))" >> "$GITHUB_ENV"
           echo "STEP3_STATUS=PASS" >> "$GITHUB_ENV"
@@ -189,8 +189,8 @@ jobs:
             echo "| :--- | :--- | :---: | :---: |"
             echo "| **1** | Format & Lint Gate (\`rustfmt\` & \`clippy -D warnings\`) | \`${STEP1_STATUS:-FAIL}\` | \`${STEP1_S:-0}s\` |"
             echo "| **2** | Build Instrumented Workspace & Test Targets | \`${STEP2_STATUS:-FAIL}\` | \`${STEP2_S:-0}s\` |"
-            echo "| **3** | Unit Tests (\`754 vardictrust-core\` + \`40 vardictrust\`) | \`${STEP3_STATUS:-FAIL}\` | \`${STEP3_S:-0}s\` |"
-            echo "| **4** | Integration & Hostile-Input Tests (\`118\` tests) | \`${STEP4_STATUS:-FAIL}\` | \`${STEP4_S:-0}s\` |"
+            echo "| **3** | Unit Tests (\`756 vardictrust-core\` + \`40 vardictrust\`) | \`${STEP3_STATUS:-FAIL}\` | \`${STEP3_S:-0}s\` |"
+            echo "| **4** | Integration & Hostile-Input Tests (\`124\` tests) | \`${STEP4_STATUS:-FAIL}\` | \`${STEP4_S:-0}s\` |"
             echo "| **5** | Corpus & Modality Parity Tests (\`110\` cases) | \`${STEP5_STATUS:-FAIL}\` | \`${STEP5_S:-0}s\` |"
             echo "| **6** | Code Coverage Gate (\`cargo-llvm-cov >= 90%\` Lines) | \`${STEP6_STATUS:-FAIL}\` | \`${STEP6_S:-0}s\` |"
             echo "| **7** | Harness Diagnostic Self-Tests (Zero-Conda Suites) | \`${STEP7_STATUS:-FAIL}\` | \`${STEP7_S:-0}s\` |"
@@ -320,7 +320,7 @@ jobs:
 
           try:
               cases = [
-                  ("compat_vardictjava_simple", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24385_chr_1_2461028051_2461028611.bam", "-N", "NA24385", "-R", "1:2461028051-2461028611", "-f", "0.01", "--compat=vardictjava", "-th", "2"]),
+                  ("compat_vardictjava_simple", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24385_chr_1_2461030051_2461030611.bam", "-N", "NA24385", "-R", "1:2461030051-2461030611", "-f", "0.01", "--compat=vardictjava", "-th", "2"]),
                   ("compat_vardictjava_somatic", [vdr, "-G", fa_hg19, "-b", f"{vjb}/HCC2218_BL_realigins.bam|{vjb}/HCC2218_C_realigins.bam", "-N", "HCC_T|HCC_N", "-R", "chrX:7811670-7811868", "-f", "0.001", "--fisher", "--compat=vardictjava", "-th", "2"]),
                   ("compat_v1_2_tile100k_simple", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24631_sorted.chr1.1000k.bam", "-N", "NA24631", "-R", "1:1-499702", "-f", "0.005", "--compat=v1.2", "-th", "2"]),
                   ("compat_v1_2_tile100k_somatic", [vdr, "-G", fa_hg1k, "-b", f"{vjb}/TumorA.StrongLOH.chr21.bam|{vjb}/NormalA.StrongLOH.chr21.bam", "-N", "TUMOR|NORMAL", "-R", "21:10996701-11186054", "-Q", "10", "-f", "0.01", "--fisher", "--compat=v1.2", "-th", "2"]),

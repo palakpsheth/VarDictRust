@@ -29,8 +29,8 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1028,
-    "core_lib": 754,
+    "total_workspace": 1030,
+    "core_lib": 756,
     "corpus_parity": 110,
     "engine_behavior": 76,
     "amplicon_stream_mem": 2,
@@ -1281,6 +1281,7 @@ def check_pre_tag_surfaces(
         tc["engine_behavior"]
         + tc["amplicon_stream_mem"]
         + tc["cram_stack"]
+        + tc["audit_integration"]
         + tc["cli_integration"]
     )
     require_regex(
@@ -1425,6 +1426,7 @@ def check_pre_tag_surfaces(
         tc["engine_behavior"]
         + tc["amplicon_stream_mem"]
         + tc["cram_stack"]
+        + tc["audit_integration"]
         + tc["cli_integration"]
     )
     require_regex(
