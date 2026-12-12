@@ -126,7 +126,7 @@ If your downstream scripts consume raw `.var` tables instead of VCF:
 <a id="mutagenesis-gvcf-vartovcf-pipe"></a>
 ### Per-Base Mutagenesis / gVCF Piping (`--emit-intermediate -p` to `vartovcf`)
 
-For per-base mutagenesis and gVCF workflows (such as `vartovcf 9.2.0 --context-3mer --fill-gvcf` feeding `MutSeqR 1.3.0`; [`palakpsheth/VarDictRust#190`](https://github.com/palakpsheth/VarDictRust/issues/190)), stream raw pileup rows directly via `--emit-intermediate -p` (which bypasses native VCF spill accumulation and holds bounded $O(\text{tile})$ memory):
+For per-base mutagenesis and gVCF workflows (such as `vartovcf 9.2.0 --context-3mer --fill-gvcf` feeding `MutSeqR 1.3.0`; extended gVCF conversion stays in `vartovcf`, while a planned sort-only pileup option and a `vartovcf` interop test are tracked in [`palakpsheth/VarDictRust#211`](https://github.com/palakpsheth/VarDictRust/issues/211) and [`palakpsheth/VarDictRust#213`](https://github.com/palakpsheth/VarDictRust/issues/213)), stream raw pileup rows directly via `--emit-intermediate -p` (which bypasses native VCF spill accumulation and holds bounded $O(\text{tile})$ memory):
 
 ```bash
 # v1.2.1+ (--compat=v1.2 / --compat=v1.3 / --compat=off): Switch 53 emits monotonically sorted, seam-deduped
