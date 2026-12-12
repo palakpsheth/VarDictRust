@@ -7391,20 +7391,25 @@ fn validate_cram_aux_array(
 /// Effective MAPQ for a decoded CRAM record.
 ///
 /// CRAM stores MAPQ as a byte where `255` means unavailable, which noodles
-/// represents as `None` (`MappingQuality::new(255) == None`). htsjdk's
-/// `Cram2SamRecordFactory` sets `0` on the detached (`sequenceId == -1`)
-/// branch and copies the stored value for placed records, so mirror that:
-/// detached -> `0`, placed with an unavailable value -> `255`.
+/// represents as `None` (`MappingQuality::new(255) == None`); for unmapped
+/// reads writers emit no MAPQ at all, so `None` there means absent.
+///
+/// htsjdk 2.21.1 `CramRecordReader` only decodes the MAPQ data series on the
+/// mapped branch (`isSegmentUnmapped` jumps past `putfield
+/// CramCompressionRecord.mappingQuality`), leaving the Java default `0` for
+/// every unmapped record. `Cram2SamRecordFactory` then sets `0` explicitly on
+/// the detached (`sequenceId == -1`) branch and copies `mappingQuality` (`0`)
+/// for placed records. So: unmapped -> `0`; mapped -> stored value, or `255`
+/// when unavailable.
 #[inline]
 fn cram_effective_mapq(
     raw: Option<noodles::sam::alignment::record::MappingQuality>,
-    detached: bool,
+    unmapped: bool,
 ) -> u8 {
-    match raw {
-        Some(m) => m.get(),
-        None if detached => 0,
-        None => 255,
+    if unmapped {
+        return 0;
     }
+    raw.map(|m| m.get()).unwrap_or(255)
 }
 
 fn cram_record_to_cached(
@@ -7488,10 +7493,7 @@ fn cram_record_to_cached(
         .and_then(|id| contig_names.get(id))
         .cloned();
     let raw_mapq = record.mapping_quality().transpose()?;
-    let mapping_quality = Some(cram_effective_mapq(
-        raw_mapq,
-        reference_sequence_id.is_none(),
-    ));
+    let mapping_quality = Some(cram_effective_mapq(raw_mapq, (flags & 0x4) != 0));
 
     // In `noodles-cram 0.100.0`, `Cigar::len()` calls `self.iter().count()`,
     // boxing and walking all CRAM features just to count ops. Buffer up to 8 ops
@@ -7789,6 +7791,13 @@ fn cram_record_to_cached(
         let mut check_sam = sam.clone();
         check_sam.reference_name = reference_name.as_deref().map(str::to_owned);
         check_sam.mate_reference_name = mate_reference_name.as_deref().map(str::to_owned);
+        if rec_buf.flags().is_unmapped() {
+            // htsjdk's CRAM reader never decodes MAPQ for unmapped records
+            // (`isSegmentUnmapped` jumps past `putfield mappingQuality`), so the
+            // Java default 0 is what `SAMRecord.getMappingQuality()` reports;
+            // the generic SAM fill above would instead keep the stored byte.
+            expected_sam.mapping_quality = Some(0);
+        }
         assert_eq!(reference_sequence_id, rec_buf.reference_sequence_id());
         assert_eq!(alignment_start, rec_buf.alignment_start());
         assert_eq!(alignment_end, rec_buf.alignment_end());
@@ -10747,12 +10756,12 @@ mod tests {
         assert!(prep.preprocess_record(&mq60, &cfg_q10));
     }
 
-    /// CRAM decode of a placed unmapped (`0x4`) read with no stored MAPQ must
-    /// yield the unavailable value `255` (`cram_record_to_cached`), matching the
-    /// BAM path and htsjdk's placed branch; detached records are pinned to `0`
-    /// by `cram_effective_mapq`.
+    /// htsjdk yields MAPQ `0` for every unmapped CRAM read (the reader never
+    /// decodes MAPQ on the unmapped branch), so `-Q 10` rejects it. The BAM path
+    /// keeps the stored byte (here absent -> `255`) and is intentionally not
+    /// asserted equal: htsjdk itself is not cross-format-equal for unmapped reads.
     #[test]
-    fn cram_unmapped_read_keeps_stored_mapq() {
+    fn cram_unmapped_read_mapq_matches_htsjdk() {
         use noodles::core::Position;
         use noodles::sam::alignment::record::{
             cigar::{op::Kind, Op},
@@ -10799,18 +10808,18 @@ mod tests {
         assert_eq!(
             bam_recs.first().map(|r| r.mapping_quality),
             Some(Some(255)),
-            "BAM 0x4 record with no stored MAPQ reads as 255"
+            "BAM 0x4 record with no stored MAPQ reads as 255 (htsjdk keeps the stored byte)"
         );
         let recs = query_region(&cram, contig, Pos0(50), Pos0(150), &config).unwrap();
         assert_eq!(recs.len(), 1);
         assert_eq!(
             recs[0].mapping_quality,
-            Some(255),
-            "placed CRAM 0x4 record keeps the unavailable MAPQ (255), matching the BAM path"
+            Some(0),
+            "CRAM 0x4 records decode to MAPQ 0 like htsjdk (unmapped branch never reads MAPQ)"
         );
-        assert_eq!(
+        assert_ne!(
             recs[0].mapping_quality, bam_recs[0].mapping_quality,
-            "placed BAM/CRAM MAPQ must agree"
+            "htsjdk is not cross-format-equal for unmapped reads: BAM keeps the stored byte, CRAM is 0"
         );
         let cfg_q10 = Config {
             map_qual: Some(10),
@@ -10820,20 +10829,21 @@ mod tests {
         };
         let mut prep = RecordPreprocessor::new();
         assert!(
-            prep.preprocess_record(&recs[0], &cfg_q10),
-            "unavailable MAPQ (255) passes -Q 10"
+            !prep.preprocess_record(&recs[0], &cfg_q10),
+            "CRAM 0x4 MAPQ 0 must be rejected by -Q 10"
         );
     }
 
-    /// htsjdk `Cram2SamRecordFactory` MAPQ branches: detached (`sequenceId ==
-    /// -1`) records are pinned to `0`, placed records copy the stored value,
-    /// and an unavailable stored value is `255` (`MappingQuality::new(255) ==
-    /// None`).
+    /// htsjdk MAPQ arms: `CramRecordReader` leaves MAPQ at Java's default `0`
+    /// for unmapped records (`isSegmentUnmapped` jumps past the `putfield`), and
+    /// `Cram2SamRecordFactory` copies the stored value for mapped records
+    /// (`255` when unavailable, since `MappingQuality::new(255) == None`).
     #[test]
     fn cram_effective_mapq_matches_htsjdk_branches() {
         use noodles::sam::alignment::record::MappingQuality;
 
         assert_eq!(cram_effective_mapq(None, true), 0);
+        assert_eq!(cram_effective_mapq(MappingQuality::new(60), true), 0);
         assert_eq!(cram_effective_mapq(None, false), 255);
         assert_eq!(cram_effective_mapq(MappingQuality::new(0), false), 0);
         assert_eq!(cram_effective_mapq(MappingQuality::new(60), false), 60);
