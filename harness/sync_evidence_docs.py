@@ -24,14 +24,6 @@ import pathlib
 import re
 import sys
 
-README_TIER2_CPP_TAGS: dict[str, str] = {
-    "amplicon-tier2": "CPP-3",
-    "hg002-tier2": "CPP-9",
-    "seqc2-exome-tier2": "CPP-9",
-    "seqc2-slices-tier2": "CPP-1",
-    "hg008-tier2": "CPP-9",
-}
-
 CPP_SKIP_PREFIXES = (
     "disabled via CPP_SKIP",
     "conda not on PATH",
@@ -372,13 +364,7 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             cpp_wall_cell = "—"
             cpp_rss_cell = "—"
         else:
-            if label == "README.md" and name in README_TIER2_CPP_TAGS:
-                tag = README_TIER2_CPP_TAGS[name]
-                cpp_wall_cell = (
-                    f"`{m['cpp_wall']}` ([`{tag}`](docs/upstream-bugs.md#{tag.lower()}))"
-                )
-            else:
-                cpp_wall_cell = f"`{m['cpp_wall']}`"
+            cpp_wall_cell = f"`{m['cpp_wall']}`"
             cpp_rss_cell = f"`{m['cpp_rss']}`"
 
         pattern = (
@@ -764,37 +750,6 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
         text = sub_required(
             r"(- \*\*Bounded \$O\(1\)\$ Memory:\*\* Flat RSS scaling \(\$)[0-9]+\.[0-9]+(\\times\$ from 10 Mbp to 249 Mbp on Chr1, `)[0-9]+\.[0-9]+(` \$\\to\$ `)[0-9]+\.[0-9]+ GiB(`\), using \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× less RAM(\*\* than VarDictJava on WGS/WES)(?: and \*\*(?:[0-9]+\.[0-9]+×|—) less RAM\*\* than unchunked `vardictcpp` \(`(?:[0-9]+\.[0-9]+ GiB|—)`\) on whole-chromosome 1\.)",
             rf"\g<1>{rss_ratio:.2f}\g<2>{span10_rss_gib:.2f}\g<3>{chr1_rss_gib:.2f} GiB\g<4>{wgs_min_mem:.1f}×–{wgs_max_mem:.1f}× less RAM\g<5>{readme_cpp_mem_clause}",
-            text,
-            "README.md",
-        )
-        for t2_name in tier2_names:
-            text = sub_tier2_row(text, t2_name, "README.md")
-        text = sub_cram_twin_row(text, "README.md")
-        readme_scale_cpp_wall = (
-            f"`{cpp_th8_mmss}` ([`CPP-5`](docs/upstream-bugs.md#cpp-5))"
-            if cpp_th8_mmss is not None
-            else "— ([`CPP-5`](docs/upstream-bugs.md#cpp-5))"
-        )
-        readme_scale_cpp_rss = (
-            f"`{cpp_chr1_rss_gib:.2f} GiB` ([`CPP-5`](docs/upstream-bugs.md#cpp-5))"
-            if cpp_chr1_rss_gib is not None
-            else "— ([`CPP-5`](docs/upstream-bugs.md#cpp-5))"
-        )
-        text = sub_required(
-            r"(\|\s*\*\*Whole Chromosome 1 Scale \(249 Mbp\)\*\*\s*\|\s*[^|]+\|\s*`)[0-9:]+(?:\.[0-9]+)?(` \(Rust `-th 1`³; Java `OOM`\)\s*\|\s*)(?:`[0-9:]+(?:\.[0-9]+)?`|—) \(\[`CPP-5`\]\([^)]+\)\)(\s*\|\s*\*\*`)[0-9:]+(?:\.[0-9]+)?(`\*\*\s*\|\s*\*\*)[0-9]+\.[0-9]+× parallel(\*\*\s*\|\s*`>31\.0 GiB` \(`OOM`³\)\s*\|\s*)(?:`[0-9]+\.[0-9]+ GiB`|—) \(\[`CPP-5`\]\([^)]+\)\)(\s*\|\s*\*\*`)[0-9]+\.[0-9]+ GiB(`\*\*\s*\|\s*\*\*)[0-9]+\.[0-9]+× flat RSS(\*\*⁴\s*\|\s*\[`scale\.json`\]\([^)]+\)\s*\|)",
-            rf"\g<1>{th1_mmss}\g<2>{readme_scale_cpp_wall}\g<3>{th8_mmss}\g<4>{s8:.2f}× parallel\g<5>{readme_scale_cpp_rss}\g<6>{chr1_rss_gib:.2f} GiB\g<7>{rss_ratio:.2f}× flat RSS\8",
-            text,
-            "README.md",
-        )
-        text = sub_required(
-            r"(;\s*`)[0-9:]+(?:\.[0-9]+)?(` \(`)[0-9]+\.[0-9]+ s(`\) → \*\*`)[0-9:]+(?:\.[0-9]+)?(`\*\* \(`)[0-9]+\.[0-9]+ s(`\) reports the 3-run median 1-core vs 8-core `VarDictRust` parallel scaling on `chr1`\.)",
-            rf"\g<1>{th1_mmss}\g<2>{th1_s:.2f} s\g<3>{th8_mmss}\g<4>{th8_s:.2f} s\5",
-            text,
-            "README.md",
-        )
-        text = sub_required(
-            r"(keeps peak RSS at `)[0-9]+\.[0-9]+ GiB(` \(`)[0-9,]+ KB(`\) across all 249 Mbp of `chr1` vs `)[0-9]+\.[0-9]+ GiB(` \(`)[0-9,]+ KB(`\) on a 10 Mbp slice \(\*\*)[0-9]+\.[0-9]+× RSS ratio(\*\* across a 25× span increase)",
-            rf"\g<1>{chr1_rss_gib:.2f} GiB\g<2>{chr1_rss_kb:,} KB\g<3>{span10_rss_gib:.2f} GiB\g<4>{span10_rss_kb:,} KB\g<5>{rss_ratio:.2f}× RSS ratio\6",
             text,
             "README.md",
         )
