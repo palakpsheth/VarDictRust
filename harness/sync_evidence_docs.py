@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import pathlib
@@ -1146,6 +1147,78 @@ def check_doc_numbers(repo_root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _release_checker():
+    """Load the release consistency checker, owner of EXPECTED_TEST_COUNTS.
+
+    Imported by path because it lives under .agents/skills/, outside the
+    harness package; it is a plain module with a __main__ guard.
+    """
+    checker_path = (
+        pathlib.Path(__file__).resolve().parent.parent
+        / ".agents"
+        / "skills"
+        / "vardictrust-release"
+        / "scripts"
+        / "check_release_consistency.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "check_release_consistency", checker_path
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load release checker from {checker_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_CHECKER = _release_checker()
+TEST_COUNT_SURFACES = _CHECKER.TEST_COUNT_SURFACES
+test_count_pattern = _CHECKER.test_count_pattern
+
+
+def test_count_values() -> dict[str, int]:
+    return _CHECKER.test_count_values()
+
+
+def sync_test_counts(repo_root: pathlib.Path, check: bool = False) -> list[str]:
+    """Sync every TEST_COUNT_SURFACES occurrence from EXPECTED_TEST_COUNTS.
+
+    Returns one error string per missing or stale surface. In check mode
+    nothing is written; in write mode stale occurrences are rewritten in place
+    and only unrepairable surfaces (missing file or anchor) are returned.
+    """
+    values = test_count_values()
+    errors: list[str] = []
+    for rel_path, template in TEST_COUNT_SURFACES:
+        path = repo_root / rel_path
+        if not path.is_file():
+            # Partial trees (tests copy only the surfaces they exercise) skip
+            # absent files; the release checker still requires every surface
+            # in the full repository.
+            continue
+        text = path.read_text(encoding="utf-8")
+        expected = template.format(**values)
+        pattern = test_count_pattern(template)
+        matches = list(pattern.finditer(text))
+        if not matches:
+            errors.append(
+                f"{rel_path}: missing harness self-test count surface {expected!r}"
+            )
+            continue
+        new_text = pattern.sub(lambda _match: expected, text)
+        if new_text == text:
+            continue
+        if check:
+            for match in matches:
+                if match.group(0) != expected:
+                    errors.append(
+                        f"{rel_path}: found {match.group(0)!r}, expected {expected!r}"
+                    )
+        else:
+            path.write_text(new_text, encoding="utf-8")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Synchronize documentation fingerprints and SHA-256 evidence tables from benchmarks/evidence/*.json."
@@ -1162,7 +1235,15 @@ def main() -> int:
         help="Check whether documentation surfaces are in sync without writing changes (exits 1 if out of sync)",
     )
     args = parser.parse_args()
-    return sync_docs(args.repo_root, check=args.check)
+    rc = sync_docs(args.repo_root, check=args.check)
+    if rc != 0:
+        return rc
+    count_errors = sync_test_counts(args.repo_root, check=args.check)
+    if count_errors:
+        for err in count_errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

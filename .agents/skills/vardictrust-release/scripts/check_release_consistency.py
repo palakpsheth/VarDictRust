@@ -43,6 +43,60 @@ EXPECTED_TEST_COUNTS = {
     "harness_self_tests_py": 17,
 }
 
+# Every documentation surface that quotes the harness self-test counts.
+# EXPECTED_TEST_COUNTS is the single source of truth: templates use
+# {total}/{sh}/{py} (each at most once) and are rendered by
+# harness/sync_evidence_docs.py, which rewrites stale docs in place.
+TEST_COUNT_SURFACES: tuple[tuple[str, str], ...] = (
+    (
+        "README.md",
+        "{total} harness diagnostic self-tests ({sh} shell tests and {py} Python test suites)",
+    ),
+    ("CONTRIBUTING.md", "all {total} diagnostic test scripts"),
+    ("CONTRIBUTING.md", "all {total} diagnostic self-tests"),
+    (
+        "harness/README.md",
+        "all {total} diagnostic test scripts ({sh} shell tests and {py} Python test suites in",
+    ),
+    (
+        "harness/README.md",
+        "({total} test scripts: {sh} shell tests and {py} Python unit test suites",
+    ),
+    ("harness/README.md", "All {total} diagnostic test scripts pass 100% green."),
+    (
+        "harness/run_self_tests.sh",
+        "all {total} harness diagnostic scripts ({sh} shell tests",
+    ),
+    ("harness/run_self_tests.sh", "and {py} python test suites in harness/tests/)"),
+    ("harness/run_self_tests.sh", "Exits 0 only if all {total} tests pass"),
+    ("docs/testing/test-matrix-and-ci-audit.md", "**{total} diagnostic self-tests**"),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "Level 6: Diagnostic Self-Tests ({total} Tests)",
+    ),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "{total} scripts | Automated Diagnostics Runner",
+    ),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "Exit code 0 across all {total} tests",
+    ),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "**{total} specialized scripts** ({sh} shell tests and {py} Python unit test suites)",
+    ),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "ALL {total} HARNESS DIAGNOSTIC TESTS PASSED SUCCESSFULLY",
+    ),
+    (".agents/skills/vardictrust-pr/SKILL.md", "Run all {total} harness self-tests"),
+    (
+        ".agents/skills/vardictrust-release/references/version-surface-map.md",
+        "`{total}` diagnostic test scripts",
+    ),
+)
+
 
 def _record_file_error(errors: list[str], rel_path: str, kind: str) -> None:
     message = f"{kind} FILE: {rel_path}"
@@ -94,6 +148,50 @@ def forbid_regex(
         errors.append(
             f"{rel_path}: found forbidden pattern [{description}]: {match.group(0)!r}"
         )
+
+
+def test_count_values() -> dict[str, int]:
+    """Render values for TEST_COUNT_SURFACES from the authoritative counts."""
+    return {
+        "total": EXPECTED_TEST_COUNTS["harness_self_tests"],
+        "sh": EXPECTED_TEST_COUNTS["harness_self_tests_sh"],
+        "py": EXPECTED_TEST_COUNTS["harness_self_tests_py"],
+    }
+
+
+def test_count_pattern(template: str) -> re.Pattern[str]:
+    """Compile a {total}/{sh}/{py} surface template into a capturing regex."""
+    parts = re.split(r"(\{total\}|\{sh\}|\{py\})", template)
+    rendered = []
+    for part in parts:
+        if part in ("{total}", "{sh}", "{py}"):
+            rendered.append(rf"(?P<{part[1:-1]}>\d+)")
+        else:
+            rendered.append(re.escape(part))
+    return re.compile("".join(rendered))
+
+
+def check_test_counts(repo_root: Path, errors: list[str]) -> None:
+    """Require every TEST_COUNT_SURFACES occurrence to match EXPECTED_TEST_COUNTS exactly."""
+    values = test_count_values()
+    for rel_path, template in TEST_COUNT_SURFACES:
+        content = read_text(repo_root, rel_path, errors)
+        if not content:
+            continue
+        expected = template.format(**values)
+        matches = list(test_count_pattern(template).finditer(content))
+        if not matches:
+            errors.append(
+                f"{rel_path}: missing harness self-test count surface {expected!r}; "
+                "re-sync with `python3 harness/sync_evidence_docs.py`"
+            )
+            continue
+        for match in matches:
+            if match.group(0) != expected:
+                errors.append(
+                    f"{rel_path}: found {match.group(0)!r}, expected {expected!r}; "
+                    "re-sync with `python3 harness/sync_evidence_docs.py`"
+                )
 
 
 _ZENSICAL_TOML_TOKEN_RE = re.compile(
@@ -1049,7 +1147,9 @@ def check_pre_tag_surfaces(
         errors.append(
             f"harness/tests/ has {total_self_tests} scripts ({sh_cnt} .sh + {py_cnt} .py), "
             f"expected {tc['harness_self_tests']} "
-            f"({tc['harness_self_tests_sh']} .sh + {tc['harness_self_tests_py']} .py)"
+            f"({tc['harness_self_tests_sh']} .sh + {tc['harness_self_tests_py']} .py); "
+            "update EXPECTED_TEST_COUNTS, then re-sync docs with "
+            "`python3 harness/sync_evidence_docs.py`"
         )
     require_regex(
         repo_root,
@@ -1058,13 +1158,7 @@ def check_pre_tag_surfaces(
         f"harness/run_self_tests.sh header == v{version}",
         errors,
     )
-    require_regex(
-        repo_root,
-        "harness/run_self_tests.sh",
-        rf"all {tc['harness_self_tests']} harness diagnostic scripts \({tc['harness_self_tests_sh']} shell tests\s*\n#\s*and {tc['harness_self_tests_py']} python test suites",
-        f"harness/run_self_tests.sh cites {tc['harness_self_tests']} diagnostic scripts ({tc['harness_self_tests_sh']} shell + {tc['harness_self_tests_py']} python)",
-        errors,
-    )
+    check_test_counts(repo_root, errors)
 
     # 10. docs/release/vX.Y.Z-pr.md
     require_regex(
@@ -1119,13 +1213,6 @@ def check_pre_tag_surfaces(
         ),
         errors,
     )
-    require_regex(
-        repo_root,
-        "README.md",
-        rf"{tc['harness_self_tests']} harness diagnostic self-tests",
-        f"README.md cites {tc['harness_self_tests']} harness diagnostic self-tests",
-        errors,
-    )
     forbid_regex(
         repo_root,
         "README.md",
@@ -1172,13 +1259,6 @@ def check_pre_tag_surfaces(
         "benchmarks/README.md",
         rf"v{ver_esc}",
         f"benchmarks/README.md cites v{version}",
-        errors,
-    )
-    require_regex(
-        repo_root,
-        "harness/README.md",
-        rf"{tc['harness_self_tests']} diagnostic test scripts",
-        f"harness/README.md cites {tc['harness_self_tests']} diagnostic test scripts",
         errors,
     )
     require_regex(
@@ -1236,13 +1316,6 @@ def check_pre_tag_surfaces(
         "docs/testing/test-matrix-and-ci-audit.md",
         rf"`engine_behavior` \({tc['engine_behavior']} tests\).*\(`{int_suite_total}` tests total\)",
         f"test-matrix-and-ci-audit.md §10.1 Step 4 cites engine_behavior ({tc['engine_behavior']} tests) and ({int_suite_total} tests total)",
-        errors,
-    )
-    require_regex(
-        repo_root,
-        "docs/testing/test-matrix-and-ci-audit.md",
-        rf"{tc['harness_self_tests']} specialized scripts(?:\*\*)? \({tc['harness_self_tests_sh']} shell tests and {tc['harness_self_tests_py']} Python unit test suites\)",
-        f"test-matrix-and-ci-audit.md cites {tc['harness_self_tests']} specialized scripts ({tc['harness_self_tests_sh']} shell + {tc['harness_self_tests_py']} Python)",
         errors,
     )
     forbid_regex(

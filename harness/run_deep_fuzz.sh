@@ -29,7 +29,8 @@ Options:
 
 Environment:
   FUZZ_OUT_DIR      Output directory for summary.json, logs/, and artifacts/ (default: scratch/fuzz-campaign)
-  FUZZ_CORPUS_DIR   Persistent per-target corpus directory kept across campaigns (default: scratch/fuzz-corpus)
+  FUZZ_CORPUS_DIR   Persistent per-target corpus directory kept across campaigns (default: scratch/fuzz-corpus;
+                    capped per target on every run; reset with: rm -rf scratch/fuzz-corpus)
   MIN_AVAIL_GB      Minimum available RAM in GiB required before live execution (default: 12)
   CARGO_BUILD_JOBS  Parallel rustc codegen jobs during sequential build (default: 4)
 EOF
@@ -191,8 +192,9 @@ if ! (cd "$FUZZ_CRATE_DIR" && cargo +nightly fuzz --version >/dev/null 2>&1); th
 fi
 
 # Persistent corpus: seed it once from verbatim fixtures/v120 real reads so
-# campaigns resume from (and grow) the same per-target corpus.
-python3 "$FUZZ_DIR/seed_corpus.py" "$CORPUS_ROOT"
+# campaigns resume from (and grow) the same per-target corpus. Prune first so
+# old entries are capped (newest by mtime kept); reset with: rm -rf scratch/fuzz-corpus
+python3 "$FUZZ_DIR/seed_corpus.py" "$CORPUS_ROOT" --prune
 
 BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 ART_OUT_DIR="$OUT_DIR/artifacts"

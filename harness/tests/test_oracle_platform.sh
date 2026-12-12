@@ -78,8 +78,12 @@ mkdir -p "$T/condabin"
 cat > "$T/condabin/conda" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$CONDA_LOG"
-if [ "$1 $2" = "env list" ] && [ "${CONDA_ENV_EXISTS:-0}" = "1" ]; then
-  echo "vardict-oracle   /tmp/envs/vardict-oracle"
+if [ "$1 $2" = "env list" ]; then
+  if [ "${CONDA_ENV_DECOY:-0}" = "1" ]; then
+    echo "my-vardict-oracle2   /tmp/envs/my-vardict-oracle2"
+  elif [ "${CONDA_ENV_EXISTS:-0}" = "1" ]; then
+    echo "vardict-oracle   /tmp/envs/vardict-oracle"
+  fi
 elif [ "$1 $2" = "list -n" ] && [ -n "${CONDA_LIST_FIXTURE:-}" ]; then
   cat "$CONDA_LIST_FIXTURE"
 elif [ "$1 $2" = "run -n" ]; then
@@ -128,6 +132,12 @@ installed_fixture > "$T/conda-list.txt"
 CONDA_ENV_EXISTS=1 CONDA_R_VERSION=4.6.0 CONDA_LIST_FIXTURE="$T/conda-list.txt" CONDA_LOG="$T/conda.log" PATH="$T/condabin:$PATH" bash "$ROOT_DIR/harness/setup_oracle.sh" >/dev/null 2>&1
 grep -q "env update" "$T/conda.log" \
   && { echo "FAIL6d: setup_oracle.sh updated an env that already matches every yml pin"; fail=1; }
+
+# 6e. A lookalike env name (my-vardict-oracle2) must not satisfy the exact-name check.
+: > "$T/conda.log"
+CONDA_ENV_DECOY=1 CONDA_LOG="$T/conda.log" PATH="$T/condabin:$PATH" bash "$ROOT_DIR/harness/setup_oracle.sh" >/dev/null 2>&1
+grep -q "env create .*-f $YML" "$T/conda.log" \
+  || { echo "FAIL6e: lookalike env my-vardict-oracle2 suppressed the create of vardict-oracle: $(cat "$T/conda.log" 2>/dev/null)"; fail=1; }
 
 [ "$fail" -eq 0 ] && echo "PASS test_oracle_platform"
 exit "$fail"
