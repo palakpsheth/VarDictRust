@@ -20,7 +20,7 @@ Reference companion for [`.agents/skills/vardictrust-release/SKILL.md`](../SKILL
 | 8 | `packaging/nf-core/prepare_nfcore_pr.sh` | `VERSION="${1:-X.Y.Z}"` | Default version fallback for Phase 3B Nextflow script |
 | 9 | `harness/run_self_tests.sh` | `# VarDictRust vX.Y.Z — Harness Self-Test Runner` | Header version banner |
 | 10 | `docs/release/vX.Y.Z-pr.md` | `# Release vX.Y.Z:` | Release certification dossier (`FP`, `PERF_FP`, test counts, 4-channel checklist) |
-| 11 | `README.md` | `--tag vX.Y.Z`, `version = {X.Y.Z}`, `96`-row CLI parameter table, and `981` test breakdown (`714 + 110 + 76 + 2 + 3 + 39 + 37`) | Main repository landing page |
+| 11 | `README.md` & `docs/cli-reference.md` | `--tag vX.Y.Z`, `version = {X.Y.Z}`, and `981` test breakdown (`714 + 110 + 76 + 2 + 3 + 39 + 37`) in README; the `96`-row CLI parameter table lives in `docs/cli-reference.md` | Main repository landing page & CLI reference |
 | 12 | `DIVERGENCES.md` | `Verified Parity Baseline (release/vX.Y.Z`, `##source=VarDict_v1.8.2`, `981 PASS` (`714 PASS` core lib), `4.00x speedup, 1.33x flat RSS`, `1bb02714d94ebdaa` | Empirical divergence & certification summary |
 | 13 | `CONTRIBUTING.md` | `981` workspace tests (`§5.4`), `aarch64-unknown-linux-musl` (`§9.5`), and `.agents/skills/` runbook links | Contributor & release guide |
 | 14 | `benchmarks/README.md` & `harness/README.md` | `Certified in \`vX.Y.Z\``, link to `docs/release/vX.Y.Z-pr.md`, `981` workspace tests, and `42` diagnostic test scripts | Benchmark scoreboard & harness overview |
@@ -48,7 +48,7 @@ These two surfaces depend on live upstream artifacts and must **not** have their
 | # | File Path | Phase Updated | Exact Pattern | Upstream Dependency |
 | :--- | :--- | :--- | :--- | :--- |
 | 19 | `packaging/bioconda/recipes/vardictrust/meta.yaml` | **Phase 3A (`--phase post-bioconda`)** | `{% set version = "X.Y.Z" %}` + live `sha256:` + `build: number: 0` | Requires `https://github.com/palakpsheth/VarDictRust/archive/refs/tags/vX.Y.Z.tar.gz` created in Phase 2 |
-| 20 | `packaging/nf-core/modules/vardictrust/{environment.yml,main.nf,.conda-lock/*.txt,tests/main.nf.test.snap}` | **Phase 3B (`--phase post-nfcore`)** | `bioconda::vardictrust=X.Y.Z`, Wave container URLs, `.conda-lock/` lockfiles, and `["VARDICTRUST", "vardictrust", "X.Y.Z"]` in `main.nf.test.snap` | Requires `bioconda::vardictrust=X.Y.Z` (`linux-64` + `linux-aarch64`) live on `https://api.anaconda.org/package/bioconda/vardictrust` |
+| 20 | `packaging/nf-core/modules/vardictrust/{environment.yml,main.nf,.conda-lock/*.txt,tests/main.nf.test.snap}` | **Phase 3B (`--phase post-nfcore`)** | `bioconda::vardictrust=X.Y.Z`, Wave container URLs (also synchronized into `docs/usage.md`), `.conda-lock/` lockfiles, and `["VARDICTRUST", "vardictrust", "X.Y.Z"]` in `main.nf.test.snap` | Requires `bioconda::vardictrust=X.Y.Z` (`linux-64` + `linux-aarch64`) live on `https://api.anaconda.org/package/bioconda/vardictrust` |
 
 ### Advisory External Registry Portals (Verified in Phase 3C)
 

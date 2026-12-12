@@ -363,14 +363,6 @@ class TestEvidenceInputs(unittest.TestCase):
             self.assertIn("in **6.0×–16.5× less memory**", readme_text)
             self.assertIn("**2.8×–14.0× faster** on WGS/WES", readme_text)
             self.assertIn("**6.0×–16.5× less RAM** than VarDictJava on WGS/WES", readme_text)
-            self.assertIn(
-                "| **GIAB HG008 Somatic PDAC** | `4` (`-th 4`²) | `1:47.00` | `0:21.96` ([`CPP-9`](docs/upstream-bugs.md#cpp-9)) | **`0:38.20`** | **2.8× faster** | `3.04 GiB` | `303.6 MiB` | **`519.4 MiB`** | **6.0× less** | [`hg008-tier2.json`](benchmarks/evidence/hg008-tier2.json) |",
-                readme_text,
-            )
-            self.assertIn(
-                "| **GIAB HG008 CRAM-vs-BAM Twin** | `4` (`-th 4`²) | `0:50.00` (Rust BAM) | — | **`1:15.00` (Rust CRAM)** | **1.50× CRAM/BAM** | `250.0 MiB` (BAM) | — | **`1.50 GiB` (CRAM)** | **Bounded `512 MiB` cache** | [`hg008-cram-twin.json`](benchmarks/evidence/hg008-cram-twin.json) |",
-                readme_text,
-            )
 
             bench_text = (tpath / "benchmarks" / "README.md").read_text(encoding="utf-8")
             self.assertIn(
@@ -545,15 +537,7 @@ class TestEvidenceInputs(unittest.TestCase):
             )
 
             readme_null = (tpath / "README.md").read_text(encoding="utf-8")
-            self.assertIn(
-                f"| **GIAB HG008 Somatic PDAC** | `4` (`-th 4`²) | `{hg008_java_wall}` | — | **`{hg008_rust_wall}`** |",
-                readme_null,
-            )
             self.assertIn("and **— less RAM** than unchunked `vardictcpp` (`—`) on whole-chromosome 1.", readme_null)
-            self.assertIn(
-                f"| `{scale_th1_mmss}` (Rust `-th 1`³; Java `OOM`) | — ([`CPP-5`](docs/upstream-bugs.md#cpp-5)) | **`{scale_th8_mmss}`** |",
-                readme_null,
-            )
 
             bench_null = (tpath / "benchmarks" / "README.md").read_text(encoding="utf-8")
             self.assertIn(

@@ -4,7 +4,7 @@
 # Automates updating the Nextflow nf-core/modules vardictrust module after a
 # Bioconda release is live on anaconda.org for both linux-64 and linux-aarch64,
 # including the v1.1.0+ pure-MIT meta.yml licence transition and automatic
-# Seqera Wave container URI synchronization into README.md.
+# Seqera Wave container URI synchronization into docs/usage.md.
 # =============================================================================
 set -euo pipefail
 
@@ -19,7 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 source "$ROOT_DIR/harness/lib/portable.sh"
 IN_TREE_MODULE_DIR="${IN_TREE_MODULE_DIR:-$SCRIPT_DIR/modules/vardictrust}"
-README_MD="${README_MD:-$ROOT_DIR/README.md}"
+README_MD="${README_MD:-$ROOT_DIR/docs/usage.md}"
 
 update_nfcore_module_metadata() {
   local env_yml_path="$1"
