@@ -2771,7 +2771,7 @@ impl<'a> CigarParser<'a> {
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = q;
-        hv.nm += nm.saturating_sub(nmoff) as f64;
+        hv.nm += nm.wrapping_sub(nmoff) as f64;
         if q >= self.config.base_qual {
             hv.hicnt = hv.hicnt.saturating_add(1);
         } else {
@@ -2840,7 +2840,7 @@ impl<'a> CigarParser<'a> {
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = q;
-        hv.nm += nm.saturating_sub(nmoff) as f64;
+        hv.nm += nm.wrapping_sub(nmoff) as f64;
         if q >= self.config.base_qual {
             hv.hicnt = hv.hicnt.saturating_add(1);
         } else {
@@ -3102,7 +3102,7 @@ impl<'a> CigarParser<'a> {
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = tmpq;
-        hv.nm += nm.saturating_sub(nmoff) as f64;
+        hv.nm += nm.wrapping_sub(nmoff) as f64;
 
         if tmpq >= self.config.base_qual {
             hv.hicnt = hv.hicnt.saturating_add(1);
@@ -4136,7 +4136,7 @@ impl<'a> CigarParser<'a> {
                 } else {
                     hv.locnt = hv.locnt.saturating_add(1);
                 }
-                hv.nm += adjusted_nm.saturating_sub(nmoff) as f64;
+                hv.nm += adjusted_nm.wrapping_sub(nmoff) as f64;
                 let (hv_pstd, hv_qstd) = (hv.pstd, hv.qstd);
                 if track_paired_rev && tmpq >= self.config.base_qual {
                     self.record_overlap_desc(insertion_position, true, ss.as_str());
@@ -4175,7 +4175,7 @@ impl<'a> CigarParser<'a> {
                                             tp,
                                             base_qual_val,
                                             record.mapping_quality.unwrap_or(0) as i32,
-                                            adjusted_nm.saturating_sub(nmoff) as f64,
+                                            adjusted_nm.wrapping_sub(nmoff) as f64,
                                             self.config.base_qual,
                                             sub_orient,
                                         );
@@ -4217,7 +4217,7 @@ impl<'a> CigarParser<'a> {
                         ttref.mqmean += record.mapping_quality.unwrap_or(0) as f64;
                         ttref.pp = tp;
                         ttref.pq = tmpq;
-                        ttref.nm += adjusted_nm.saturating_sub(nmoff) as f64;
+                        ttref.nm += adjusted_nm.wrapping_sub(nmoff) as f64;
                         inc_cnt(&mut self.ref_coverage, insertion_position, 1);
                         *read_min_cov_pos = Some(
                             read_min_cov_pos
@@ -6284,7 +6284,7 @@ pub(crate) fn parse_cigar_with_amp_case_ext(
         let te1 = segend.min(region_end);
         (segstart - region_start).abs() > distance_to_amplicon
             || (segend - region_end).abs() > distance_to_amplicon
-            || not_gt((ts1 - te1).abs() as f64 / (segend - segstart) as f64)
+            || (ts1 - te1).abs() as f64 / (segend - segstart) as f64 <= overlap_fraction
     }
 }
 
@@ -10448,6 +10448,86 @@ mod tests {
         }
     }
 
+    /// Finding 15: Java accumulates `nm - nmoff` as a wrapping `int`
+    /// (`CigarParser.java:1717`, `:1782`, `:1054`, `:1069`, `:1091`) and widens
+    /// it to `double`, so a missing/zero NM with an MNV-consumed mismatch
+    /// (`nmoff = 1`) contributes `-1`, and at the overflow extreme Java wraps
+    /// (`i32::MIN - 1 == i32::MAX`) where `saturating_sub` would clamp at
+    /// `i32::MIN`. (`i32::saturating_sub` does not clamp negatives at zero, so
+    /// the ordinary `-1` case already matches Java; the wrap case is the real
+    /// divergence.)
+    #[test]
+    fn nm_accumulates_signed_difference() {
+        let mut reference = Reference::new();
+        let ref_seq = vec![b'A'; 250];
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr1".to_string(),
+                sequence_start: 1,
+                sequence_end: 250,
+            });
+        reference.region_sequences.push(ref_seq.clone());
+        reference
+            .reference_sequences
+            .insert("chr1".to_string(), ref_seq);
+
+        let region = Region {
+            chr: "chr1".to_string(),
+            start: Pos1(100),
+            end: Pos1(180),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+
+        // Mismatch at 99..=100 starts before region_start and is consumed into the
+        // boundary MNV (`nmoff = 1`); the downstream SNV at 120 observes `nm - nmoff`.
+        let mut seq = vec![b'A'; 150];
+        seq[99 - 50] = b'T';
+        seq[100 - 50] = b'T';
+        seq[120 - 50] = b'C';
+
+        let rec = SamRecord {
+            name: b"r_no_nm".to_vec(),
+            flags: 0,
+            reference_name: Some("chr1".to_string()),
+            alignment_start: Some(Pos1(50)),
+            alignment_end: Some(Pos1(199)),
+            mapping_quality: Some(60),
+            cigar: vec![(150, CigarKind::Match)],
+            sequence: seq,
+            quality_scores: vec![b'I'; 150],
+            nm: None, // absent NM tag: Java's numberOfMismatches is 0
+            ..SamRecord::default()
+        };
+
+        let cfg = Config::default();
+        let run = |rec: &SamRecord| -> f64 {
+            let mut parser = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 150);
+            parser.parse_cigar(rec).unwrap();
+            parser
+                .into_variation_data()
+                .non_insertion_variants
+                .get(&120)
+                .and_then(|vm| vm.map.get("C"))
+                .expect("expected C SNV at 120")
+                .nm
+        };
+
+        // 1. Absent NM tag: Java's numberOfMismatches is 0, so 0 - 1 = -1.
+        assert_eq!(run(&rec), -1.0, "Java accumulates nm - nmoff = 0 - 1 = -1");
+
+        // 2. Overflow extreme: Java `int` subtraction wraps i32::MIN - 1 to
+        //    i32::MAX; `saturating_sub` would clamp at i32::MIN instead.
+        let mut wrap_rec = rec;
+        wrap_rec.nm = Some(i32::MIN);
+        assert_eq!(
+            run(&wrap_rec),
+            f64::from(i32::MAX),
+            "Java int subtraction wraps; it does not saturate"
+        );
+    }
+
     fn cfg_nocigarmod(base: &Config) -> Config {
         let mut c = base.clone();
         c.realign = 0;
@@ -11273,6 +11353,51 @@ mod tests {
                 .and_then(|m| m.map.get("G"))
                 .is_some_and(|v| v.cnt == 1),
             "pileup with amplicon_single_primer=true must retain mate-anchored soft-clipped R2 SNV"
+        );
+    }
+
+    /// Finding 16: `CigarParser.java:1362` writes the final amplicon overlap check
+    /// as `abs((ts1 - te1) / (double)(segend - segstart)) <= overlapFraction`, which
+    /// keeps a read when the ratio is NaN (`NaN <= f` is false). The soft-clip
+    /// branches (`:1334`, `:1342`) keep Java's `!(ratio > f)`, which filters on NaN.
+    ///
+    /// Real-data provenance: `scratch/g4/v120/hifi/HG008-N.hifi.v06_sv_chr20.bam`,
+    /// QNAME `m84039_240114_032308_s2/262232/ccs` at `chr20:40896888` (CIGAR below is
+    /// verbatim). `getAlignedLength` counts only M/D, so the single `1D` gives
+    /// `read_length == 1` and `segstart == segend`; inside the region `ts1 == te1`,
+    /// so the Java ratio is `0/0 = NaN`. `scratch/g4/hg008` itself has no eligible
+    /// read (shortest M/D aligned length there is 19).
+    #[test]
+    fn single_base_alignment_is_not_filtered_by_nan_fraction() {
+        let rec = SamRecord {
+            name: b"m84039_240114_032308_s2/262232/ccs".to_vec(),
+            flags: 0,
+            reference_name: Some("chr20".to_string()),
+            alignment_start: Some(Pos1(40896888)),
+            alignment_end: Some(Pos1(40896888)),
+            mapping_quality: Some(60),
+            cigar: vec![
+                (21, CigarKind::SequenceMatch),
+                (1, CigarKind::Deletion),
+                (6203, CigarKind::SequenceMatch),
+                (1, CigarKind::Insertion),
+                (4841, CigarKind::SequenceMatch),
+            ],
+            nm: Some(0),
+            ..SamRecord::default()
+        };
+        let region = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(40896883),
+            end: Pos1(40896893),
+            gene: "NAN".to_string(),
+            amplicon: None,
+        };
+        assert!(
+            !parse_cigar_with_amp_case_ext(
+                &rec.cigar, &rec, false, &region, 10, 0.95, false, false
+            ),
+            "NaN overlap ratio must be kept (Java `<=`), not filtered by `not_gt`"
         );
     }
 
