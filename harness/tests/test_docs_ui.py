@@ -555,6 +555,31 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             "300480069078b5892d2363a2b65e2dfbbf30fe5c80f83edbfecf4610fd093862",
             "docs/javascripts/tex-mml-chtml.js must be the unmodified MathJax 3.2.2 tex-mml-chtml bundle",
         )
+        # CHTML output resolves webfonts from [script dir]/output/chtml/fonts/woff-v2; every font is digest-pinned.
+        font_dir = REPO_ROOT / "docs" / "javascripts" / "output" / "chtml" / "fonts" / "woff-v2"
+        manifest_path = font_dir / "SHA256SUMS"
+        self.assertTrue(manifest_path.is_file(), "Missing MathJax CHTML webfont manifest SHA256SUMS")
+        manifest = {}
+        for line in manifest_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                digest, name = line.split()
+                manifest[name] = digest
+        woff_files = {f.name: f for f in font_dir.glob("*.woff")}
+        self.assertEqual(
+            sorted(woff_files),
+            sorted(manifest),
+            "Vendored MathJax CHTML webfonts must match SHA256SUMS exactly",
+        )
+        self.assertEqual(len(manifest), 23, "Expected all 23 MathJax 3.2.2 CHTML woff-v2 fonts")
+        for font_name, expected_digest in manifest.items():
+            self.assertEqual(
+                hashlib.sha256(woff_files[font_name].read_bytes()).hexdigest(),
+                expected_digest,
+                f"Vendored MathJax webfont {font_name} does not match SHA256SUMS",
+            )
+        license_path = REPO_ROOT / "docs" / "javascripts" / "LICENSE.mathjax.txt"
+        self.assertTrue(license_path.is_file(), "Missing MathJax Apache-2.0 LICENSE beside vendored assets")
+        self.assertIn("Apache License", license_path.read_text(encoding="utf-8"))
         mathjax_js_path = REPO_ROOT / "docs" / "javascripts" / "mathjax.js"
         self.assertTrue(mathjax_js_path.is_file(), "Missing docs/javascripts/mathjax.js")
         mathjax_js_text = mathjax_js_path.read_text(encoding="utf-8")
@@ -968,6 +993,17 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             self.assertTrue(
                 any("README.md" in e and "empty" in e.lower() for e in req_errors),
                 f"require_regex on an empty README.md must not silently pass, got {req_errors}",
+            )
+            # Whitespace-only files are empty too, and repeated reads must not duplicate the error.
+            (td_p / "zensical.toml").write_text("  \n\t\n", encoding="utf-8")
+            dup_errors: list[str] = []
+            first = crc_mod.read_text(td_p, "zensical.toml", dup_errors)
+            second = crc_mod.read_text(td_p, "zensical.toml", dup_errors)
+            self.assertEqual(first, second)
+            self.assertEqual(
+                [e for e in dup_errors if e.startswith("EMPTY FILE: zensical.toml")],
+                ["EMPTY FILE: zensical.toml"],
+                f"Whitespace-only file must error exactly once across repeated reads, got {dup_errors}",
             )
 
     def test_table_column_balance(self):

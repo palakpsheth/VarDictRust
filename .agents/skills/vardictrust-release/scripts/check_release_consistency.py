@@ -41,15 +41,22 @@ EXPECTED_TEST_COUNTS = {
 }
 
 
+def _record_file_error(errors: list[str], rel_path: str, kind: str) -> None:
+    message = f"{kind} FILE: {rel_path}"
+    if message not in errors:
+        errors.append(message)
+
+
 def read_text(repo_root: Path, rel_path: str, errors: list[str]) -> str:
     path = repo_root / rel_path
     if not path.is_file():
-        errors.append(f"MISSING FILE: {rel_path}")
+        _record_file_error(errors, rel_path, "MISSING")
         return ""
     content = path.read_text(encoding="utf-8")
-    if not content:
-        # An existing but empty file (e.g. a truncated README) must fail the gate, not silently skip every regex check.
-        errors.append(f"EMPTY FILE: {rel_path}")
+    if not content.strip():
+        # An existing but empty/whitespace-only file (e.g. a truncated README) must fail the gate,
+        # not silently skip every regex check; dedupe because some files are read more than once.
+        _record_file_error(errors, rel_path, "EMPTY")
     return content
 
 
