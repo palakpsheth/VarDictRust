@@ -390,6 +390,17 @@ pub(crate) fn variant_within_strict_bounds(
             && interval_set_contains(merged, v.start_pos.saturating_add(1)))
 }
 
+/// 1-based closed `[(i32, i32)]` bounds for a single region under
+/// `CompatProfile::strict_region_bounds` (`AstraZeneca-NGS/VarDictJava#369`), shared by
+/// Simple and Somatic post-processing.
+#[inline]
+pub(crate) fn region_bounds_i32(region: &crate::regions::Region) -> [(i32, i32); 1] {
+    [(
+        i32::try_from(region.start.0.max(1)).unwrap_or(i32::MAX),
+        i32::try_from(region.end.0).unwrap_or(i32::MAX),
+    )]
+}
+
 type StrictChrIntervals = Option<std::sync::Arc<HashMap<String, Vec<(i32, i32)>>>>;
 
 fn build_strict_chr_target_intervals(
@@ -538,6 +549,54 @@ pub(crate) fn single_allele_bucket_key_for_variant(
         &v.var_allele,
         multi_sv_enabled,
     )
+}
+
+/// Global top-1-per-bucket VCF row selection shared by Simple and Amplicon modes
+/// (ports `var2vcf_valid.pl:41,129-137`): bucket rows by the RAW `.var` start column
+/// (plus the symbolic-SV discriminant when `multi_sv` is active), keep the highest
+/// rounded AF per bucket (ties keep the first row in stream order), and emit buckets
+/// in ascending key order. `prefer_nonref_zero` lets a zero-AF non-reference row with
+/// coverage displace a zero-AF reference row (`pileup_preserve_shifted_ref`).
+pub(crate) fn select_vcf_rows<T, K: Ord>(
+    items: impl IntoIterator<Item = T>,
+    exact_binary_half_even: bool,
+    prefer_nonref_zero: bool,
+    variant_of: impl Fn(&T) -> &crate::variations::Variant,
+    bucket_key_of: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut buckets: std::collections::BTreeMap<K, T> = std::collections::BTreeMap::new();
+    for item in items {
+        let key = bucket_key_of(&item);
+        let (v_af, v_cov, v_nonref) = {
+            let v = variant_of(&item);
+            (
+                crate::types::round_half_even_compat(v.frequency, 4, exact_binary_half_even),
+                v.pos_coverage,
+                v.ref_allele != v.var_allele,
+            )
+        };
+        match buckets.entry(key) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(item);
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let cur = variant_of(e.get());
+                let cur_af =
+                    crate::types::round_half_even_compat(cur.frequency, 4, exact_binary_half_even);
+                let nonref_beats_zero_ref = prefer_nonref_zero
+                    && v_af == 0.0
+                    && cur_af == 0.0
+                    && v_cov > 0
+                    && v_nonref
+                    && cur.pos_coverage == 0
+                    && cur.ref_allele == cur.var_allele;
+                if v_af > cur_af || nonref_beats_zero_ref {
+                    e.insert(item);
+                }
+            }
+        }
+    }
+    buckets.into_values().collect()
 }
 
 #[inline]
@@ -1830,42 +1889,17 @@ impl BoundedParentRefScanner {
             }
         }
 
-        let quantum = u64::from(crate::reference::OVERHANG_QUANTUM_BP);
         for (bound_lo, bound_hi) in gaps {
-            if bound_hi < req_lo || bound_lo > req_hi {
+            let Some((chunk_lo, chunk_hi)) = crate::reference::quantize_overhang_span(
+                bound_lo,
+                bound_hi,
+                req_lo,
+                req_hi,
+                self.chr_len,
+            ) else {
                 continue;
-            }
-            let g_lo = u64::from(req_lo.max(bound_lo));
-            let g_hi = u64::from(req_hi.min(bound_hi));
-            let b_lo = u64::from(bound_lo);
-            let b_hi = u64::from(bound_hi);
-
-            let (chunk_lo_u64, chunk_hi_u64) = if bound_lo == 1 && bound_hi < self.chr_len {
-                let right_skip = ((b_hi - g_hi) / quantum) * quantum;
-                let c_hi = b_hi - right_skip;
-                let span = c_hi - g_lo + 1;
-                let quant_len = span.div_ceil(quantum) * quantum;
-                let mut c_lo = (c_hi + 1).saturating_sub(quant_len).max(b_lo);
-                let mut c_hi_final = c_hi;
-                if c_hi_final - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
-                    c_hi_final = (c_lo + quantum - 1).min(b_hi);
-                    c_lo = (c_hi_final + 1).saturating_sub(quantum).max(b_lo);
-                }
-                (c_lo, c_hi_final)
-            } else {
-                let left_skip = ((g_lo - b_lo) / quantum) * quantum;
-                let mut c_lo = b_lo + left_skip;
-                let span = g_hi - c_lo + 1;
-                let quant_len = span.div_ceil(quantum) * quantum;
-                let c_hi = (c_lo + quant_len - 1).min(b_hi);
-                if c_hi - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
-                    c_lo = (b_hi + 1).saturating_sub(quantum).max(b_lo);
-                }
-                (c_lo, c_hi)
             };
 
-            let chunk_lo = chunk_lo_u64 as u32;
-            let chunk_hi = chunk_hi_u64 as u32;
             let sequence_end = chunk_hi.saturating_add(17).min(self.chr_len);
             let stored_end = if sequence_end == self.chr_len {
                 sequence_end
@@ -20446,5 +20480,140 @@ mod tests {
                 .indexed_intervals_len,
             lr_scanner.loaded_intervals.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_helper_tests {
+    use super::*;
+    use crate::types::Pos1;
+    use crate::variations::Variant;
+
+    fn region(start: u32, end: u32) -> crate::regions::Region {
+        crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: Pos1(start),
+            end: Pos1(end),
+            gene: "T".to_string(),
+            amplicon: None,
+        }
+    }
+
+    #[test]
+    fn region_bounds_i32_matches_single_region_bounds() {
+        assert_eq!(region_bounds_i32(&region(100, 200)), [(100, 200)]);
+        assert_eq!(region_bounds_i32(&region(0, 200)), [(1, 200)]);
+        assert_eq!(region_bounds_i32(&region(1, u32::MAX)), [(1, i32::MAX)]);
+    }
+
+    fn variant(start: i32, end: i32, r: &str, a: &str, af: f64, cov: i32) -> Variant {
+        let mut v = Variant::new();
+        v.start_pos = start;
+        v.end_pos = end;
+        v.ref_allele = r.to_string();
+        v.var_allele = a.to_string();
+        v.frequency = af;
+        v.pos_coverage = cov;
+        v
+    }
+
+    #[test]
+    fn select_vcf_rows_top_af_per_bucket_stream_order_and_nonref_zero() {
+        let rows = vec![
+            (10, variant(10, 10, "A", "G", 0.10, 10)),
+            (10, variant(10, 10, "A", "T", 0.20, 10)),
+            (10, variant(10, 10, "A", "C", 0.20, 10)),
+            (20, variant(20, 20, "C", "G", 0.05, 5)),
+            (30, variant(30, 30, "G", "G", 0.0, 0)),
+            (30, variant(30, 30, "G", "T", 0.0, 7)),
+        ];
+        let select = |prefer_nonref_zero: bool| {
+            select_vcf_rows(
+                rows.clone(),
+                false,
+                prefer_nonref_zero,
+                |(_, v)| v,
+                |(_, v)| single_allele_bucket_key_for_variant(v, false),
+            )
+        };
+
+        // One row per raw start, ascending; AF ties keep the first stream row.
+        let selected = select(false);
+        let summary: Vec<(i32, String, f64)> = selected
+            .iter()
+            .map(|(pos, v)| (*pos, v.var_allele.clone(), v.frequency))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (10, "T".to_string(), 0.20),
+                (20, "G".to_string(), 0.05),
+                (30, "G".to_string(), 0.0),
+            ]
+        );
+
+        // `prefer_nonref_zero` swaps the zero-AF reference row for the covered non-ref row.
+        let preferred = select(true);
+        assert_eq!(preferred.len(), 3);
+        assert_eq!(preferred[2].1.var_allele, "T");
+        assert_eq!(preferred[0].1.var_allele, "T");
+    }
+
+    #[test]
+    fn select_vcf_rows_symbolic_sv_subkey_only_when_multi_sv() {
+        let rows = vec![
+            variant(10, 10, "A", "G", 0.30, 10),
+            variant(10, 900, "A", "<DEL>", 0.10, 4),
+        ];
+        let selected = |multi_sv: bool| {
+            select_vcf_rows(
+                rows.clone(),
+                false,
+                false,
+                |v| v,
+                |v| single_allele_bucket_key_for_variant(v, multi_sv),
+            )
+        };
+        // v1.8.3 buckets by raw start only: the higher-AF SNV displaces the SV.
+        let collapsed = selected(false);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].var_allele, "G");
+        // Multi-SV sub-keying keeps both distinct symbolic rows.
+        let split = selected(true);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].var_allele, "G");
+        assert_eq!(split[1].var_allele, "<DEL>");
+    }
+
+    #[test]
+    fn select_vcf_rows_generic_over_wrapped_row() {
+        struct Row {
+            payload: &'static str,
+            v: Variant,
+        }
+        let rows = vec![
+            Row {
+                payload: "first",
+                v: variant(5, 5, "A", "G", 0.1, 3),
+            },
+            Row {
+                payload: "second",
+                v: variant(5, 5, "A", "T", 0.4, 3),
+            },
+            Row {
+                payload: "third",
+                v: variant(7, 7, "C", "G", 0.2, 3),
+            },
+        ];
+        let selected = select_vcf_rows(
+            rows,
+            false,
+            false,
+            |r| &r.v,
+            |r| single_allele_bucket_key_for_variant(&r.v, false),
+        );
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].payload, "second");
+        assert_eq!(selected[1].payload, "third");
     }
 }

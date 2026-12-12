@@ -4257,62 +4257,6 @@ impl<'a> CigarParser<'a> {
         next_ci
     }
 
-    fn is_read_chimeric_with_sa(
-        &self,
-        record: &SamRecord,
-        position: i32,
-        sa_tag_string: &str,
-        dir: bool,
-        is_5_side: bool,
-    ) -> bool {
-        let mut parts = sa_tag_string.split(',');
-        let (Some(sa_chromosome), Some(sa_pos_str), Some(sa_direction_string), Some(sa_cigar)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return false;
-        };
-        let sa_position: i32 = match sa_pos_str.parse() {
-            Ok(p) => p,
-            Err(_) => return false,
-        };
-        let sa_direction_is_forward = sa_direction_string == "+";
-
-        let is_chimeric = if is_5_side {
-            crate::cigar::modify::leading_2digit_s_len(sa_cigar).is_some()
-        } else {
-            crate::cigar::modify::trailing_2digit_s_len(sa_cigar).is_some()
-        };
-
-        let sa_chr_matches = if let Some(ref_name) = &record.reference_name {
-            sa_chromosome == ref_name
-        } else {
-            false
-        };
-
-        let eff_max_rl = self.config.effective_realign_window(self.max_read_length);
-        let is_chimeric_flag = ((dir && sa_direction_is_forward)
-            || (!dir && !sa_direction_is_forward))
-            && sa_chr_matches
-            && ((i64::from(sa_position) - i64::from(position)).abs() < 2 * i64::from(eff_max_rl))
-            && is_chimeric;
-
-        if self.config.verbose && is_chimeric_flag {
-            let ref_name = record.reference_name.as_deref().unwrap_or("*");
-            crate::verbose_eprintln!(
-                "{} {} {} {:?} is ignored as chimeric with SA: {},{},{}",
-                crate::util::SanitizedBytes(&record.name),
-                crate::util::SanitizedBytes(ref_name.as_bytes()),
-                position,
-                record.cigar,
-                sa_position,
-                crate::util::SanitizedBytes(sa_direction_string.as_bytes()),
-                crate::util::SanitizedBytes(sa_cigar.as_bytes())
-            );
-        }
-
-        is_chimeric_flag
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "ports CigarParser 5' soft-clip high-quality recording parameters plus ReadOrientation"
@@ -4543,12 +4487,14 @@ impl<'a> CigarParser<'a> {
                 // there is no SA tag, including clips >= 20 without one.
                 if cigar_element_len >= 20 && record.sa.is_some() {
                     if let Some(sa_tag_string) = &record.sa {
-                        if self.is_read_chimeric_with_sa(
+                        if crate::complex_ref::is_read_chimeric_with_sa(
                             record,
                             position,
                             sa_tag_string,
                             direction,
                             true,
+                            eff_max_rl,
+                            self.config.verbose,
                         ) {
                             *read_pos_inc += cigar_element_len as usize;
                             *offset = 0;
@@ -4701,12 +4647,14 @@ impl<'a> CigarParser<'a> {
                 // there is no SA tag, including clips >= 20 without one.
                 if cigar_element_len >= 20 && record.sa.is_some() {
                     if let Some(sa_tag_string) = &record.sa {
-                        if self.is_read_chimeric_with_sa(
+                        if crate::complex_ref::is_read_chimeric_with_sa(
                             record,
                             position,
                             sa_tag_string,
                             direction,
                             false,
+                            eff_max_rl,
+                            self.config.verbose,
                         ) {
                             *read_pos_inc += cigar_element_len as usize;
                             *offset = 0;
@@ -7834,12 +7782,16 @@ mod tests {
             let mut config = Config::default();
             config.verbose = verbose;
             let mut parser = CigarParser::new(&reference, &region, &config, false, 0, 100, 100);
-            assert!(parser.is_read_chimeric_with_sa(
+            assert!(crate::complex_ref::is_read_chimeric_with_sa(
                 &record_sa,
                 1,
                 "chrZ,10,-,5M24S,60,0",
                 false,
                 false,
+                parser
+                    .config
+                    .effective_realign_window(parser.max_read_length),
+                parser.config.verbose,
             ));
             parser.parse_cigar(&record_sa).unwrap();
             assert!(parser.soft_clips_3_end.is_empty());
@@ -8589,19 +8541,27 @@ mod tests {
         };
 
         // < 4 comma-separated fields -> false
+        let eff_max_rl = parser
+            .config
+            .effective_realign_window(parser.max_read_length);
+        let chimeric = |sa: &str, dir: bool, is_5_side: bool| {
+            crate::complex_ref::is_read_chimeric_with_sa(
+                &rec, 100, sa, dir, is_5_side, eff_max_rl, false,
+            )
+        };
         for short_sa in ["", "chr1", "chr1,110", "chr1,110,+"] {
             assert!(
-                !parser.is_read_chimeric_with_sa(&rec, 100, short_sa, true, true),
+                !chimeric(short_sa, true, true),
                 "expected false for SA tag with < 4 fields: {short_sa:?}"
             );
         }
 
         // >= 4 comma-separated fields -> parsed without Vec allocation
-        assert!(parser.is_read_chimeric_with_sa(&rec, 100, "chr1,110,+,25S75M", true, true));
-        assert!(parser.is_read_chimeric_with_sa(&rec, 100, "chr1,110,+,25S75M,60,0;", true, true));
-        assert!(parser.is_read_chimeric_with_sa(&rec, 100, "chr1,110,+,75M25S,60,0;", true, false));
-        assert!(!parser.is_read_chimeric_with_sa(&rec, 100, "chr1,bad,+,25S75M,60,0;", true, true));
-        assert!(!parser.is_read_chimeric_with_sa(&rec, 100, "chr2,110,+,25S75M,60,0;", true, true));
+        assert!(chimeric("chr1,110,+,25S75M", true, true));
+        assert!(chimeric("chr1,110,+,25S75M,60,0;", true, true));
+        assert!(chimeric("chr1,110,+,75M25S,60,0;", true, false));
+        assert!(!chimeric("chr1,bad,+,25S75M,60,0;", true, true));
+        assert!(!chimeric("chr2,110,+,25S75M,60,0;", true, true));
     }
 
     #[test]
@@ -8878,12 +8838,16 @@ mod tests {
             ..SamRecord::default()
         };
         parser.parse_cigar(&sa_rec).unwrap();
-        assert!(!parser.is_read_chimeric_with_sa(
+        assert!(!crate::complex_ref::is_read_chimeric_with_sa(
             &sa_rec,
             -10,
             "chr1,2147483647,+,20S80M,60,0;",
             true,
             true,
+            parser
+                .config
+                .effective_realign_window(parser.max_read_length),
+            parser.config.verbose,
         ));
 
         // 3. Warm up all 7 scratch buffers (including scratch_cigar_str, scratch_s, scratch_ss, scratch_splice_key)

@@ -2004,6 +2004,60 @@ pub fn get_reference_with_chr_len(
 /// long-read / `ONT-UL` alignment overhangs extending beyond a tile's preloaded window.
 pub const OVERHANG_QUANTUM_BP: u32 = 65_536;
 
+/// Quantizes the intersection of an unloaded gap `[bound_lo, bound_hi]` with the requested
+/// span `[req_lo, req_hi]` onto the `OVERHANG_QUANTUM_BP` grid, returning the `(chunk_lo,
+/// chunk_hi)` fetch chunk or `None` when the gap does not intersect the request.
+///
+/// A 5' overhang upstream of an already-loaded tile (`bound_lo == 1 && bound_hi < contig_len`)
+/// is grid-aligned leftward from `bound_hi`; a 3' overhang (or interior/initial gap) is
+/// grid-aligned rightward from `bound_lo`. Chunks are widened to a full quantum when the gap
+/// itself is at least one quantum wide. Shared by [`ensure_overhang_reference_loaded`] and
+/// `BoundedParentRefScanner::ensure_long_read_overhang_intervals_loaded`.
+pub(crate) fn quantize_overhang_span(
+    bound_lo: u32,
+    bound_hi: u32,
+    req_lo: u32,
+    req_hi: u32,
+    contig_len: u32,
+) -> Option<(u32, u32)> {
+    if bound_hi < req_lo || bound_lo > req_hi {
+        return None;
+    }
+    let g_lo = u64::from(req_lo.max(bound_lo));
+    let g_hi = u64::from(req_hi.min(bound_hi));
+    let b_lo = u64::from(bound_lo);
+    let b_hi = u64::from(bound_hi);
+    let quantum = u64::from(OVERHANG_QUANTUM_BP);
+
+    let (chunk_lo, chunk_hi) = if bound_lo == 1 && bound_hi < contig_len {
+        // 5' overhang upstream of an already-loaded tile: grid-align leftward from `bound_hi`.
+        let right_skip = ((b_hi - g_hi) / quantum) * quantum;
+        let c_hi = b_hi - right_skip;
+        let span = c_hi - g_lo + 1;
+        let quant_len = span.div_ceil(quantum) * quantum;
+        let mut c_lo = (c_hi + 1).saturating_sub(quant_len).max(b_lo);
+        let mut c_hi_final = c_hi;
+        if c_hi_final - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
+            c_hi_final = (c_lo + quantum - 1).min(b_hi);
+            c_lo = (c_hi_final + 1).saturating_sub(quantum).max(b_lo);
+        }
+        (c_lo, c_hi_final)
+    } else {
+        // 3' overhang downstream of an already-loaded tile (or interior/initial gap):
+        // grid-align rightward from `bound_lo`.
+        let left_skip = ((g_lo - b_lo) / quantum) * quantum;
+        let mut c_lo = b_lo + left_skip;
+        let span = g_hi - c_lo + 1;
+        let quant_len = span.div_ceil(quantum) * quantum;
+        let c_hi = (c_lo + quant_len - 1).min(b_hi);
+        if c_hi - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
+            c_lo = (b_hi + 1).saturating_sub(quantum).max(b_lo);
+        }
+        (c_lo, c_hi)
+    };
+    Some((chunk_lo as u32, chunk_hi as u32))
+}
+
 /// Resolves the 1-based contig length for `chr` from the cached `.fai` index of
 /// `config.reference` first (falling back to `fallback_chr_len` only when `.fai` is absent).
 pub(crate) fn resolve_contig_len(chr: &str, fallback_chr_len: u32, config: &Config) -> u32 {
@@ -2099,48 +2153,15 @@ pub fn ensure_overhang_reference_loaded(
     }
 
     const SEED1_LEN: u32 = 17;
-    let quantum = u64::from(OVERHANG_QUANTUM_BP);
     let fasta_path = Path::new(&config.reference);
     let mut loaded_any = false;
 
     for (bound_lo, bound_hi) in gaps {
-        if bound_hi < req_lo || bound_lo > req_hi {
+        let Some((chunk_lo, chunk_hi)) =
+            quantize_overhang_span(bound_lo, bound_hi, req_lo, req_hi, contig_len)
+        else {
             continue;
-        }
-        let g_lo = u64::from(req_lo.max(bound_lo));
-        let g_hi = u64::from(req_hi.min(bound_hi));
-        let b_lo = u64::from(bound_lo);
-        let b_hi = u64::from(bound_hi);
-
-        let (chunk_lo_u64, chunk_hi_u64) = if bound_lo == 1 && bound_hi < contig_len {
-            // 5' overhang upstream of an already-loaded tile: grid-align leftward from `bound_hi`.
-            let right_skip = ((b_hi - g_hi) / quantum) * quantum;
-            let c_hi = b_hi - right_skip;
-            let span = c_hi - g_lo + 1;
-            let quant_len = span.div_ceil(quantum) * quantum;
-            let mut c_lo = (c_hi + 1).saturating_sub(quant_len).max(b_lo);
-            let mut c_hi_final = c_hi;
-            if c_hi_final - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
-                c_hi_final = (c_lo + quantum - 1).min(b_hi);
-                c_lo = (c_hi_final + 1).saturating_sub(quantum).max(b_lo);
-            }
-            (c_lo, c_hi_final)
-        } else {
-            // 3' overhang downstream of an already-loaded tile (or interior/initial gap):
-            // grid-align rightward from `bound_lo`.
-            let left_skip = ((g_lo - b_lo) / quantum) * quantum;
-            let mut c_lo = b_lo + left_skip;
-            let span = g_hi - c_lo + 1;
-            let quant_len = span.div_ceil(quantum) * quantum;
-            let c_hi = (c_lo + quant_len - 1).min(b_hi);
-            if c_hi - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
-                c_lo = (b_hi + 1).saturating_sub(quantum).max(b_lo);
-            }
-            (c_lo, c_hi)
         };
-
-        let chunk_lo = chunk_lo_u64 as u32;
-        let chunk_hi = chunk_hi_u64 as u32;
         let fetch_end = chunk_hi.saturating_add(SEED1_LEN).min(contig_len);
         let mut bases = fetch_subsequence(fasta_path, chr, Pos1(chunk_lo), Pos1(fetch_end))?;
         for b in &mut bases {
@@ -4326,5 +4347,108 @@ mod tests {
         assert_eq!(stitched.len(), 5_101);
         assert_eq!(stitched, &ul_seq[4_900..10_001]);
         assert!(!stitched.contains(&b'N'));
+    }
+}
+
+#[cfg(test)]
+mod overhang_quantizer_tests {
+    use super::*;
+
+    /// Verbatim pre-merge inline quantizer (both old call sites were identical), kept as
+    /// the characterization oracle for [`quantize_overhang_span`].
+    fn legacy_quantize(
+        bound_lo: u32,
+        bound_hi: u32,
+        req_lo: u32,
+        req_hi: u32,
+        contig_len: u32,
+    ) -> Option<(u32, u32)> {
+        if bound_hi < req_lo || bound_lo > req_hi {
+            return None;
+        }
+        let g_lo = u64::from(req_lo.max(bound_lo));
+        let g_hi = u64::from(req_hi.min(bound_hi));
+        let b_lo = u64::from(bound_lo);
+        let b_hi = u64::from(bound_hi);
+        let quantum = u64::from(OVERHANG_QUANTUM_BP);
+        let (chunk_lo, chunk_hi) = if bound_lo == 1 && bound_hi < contig_len {
+            let right_skip = ((b_hi - g_hi) / quantum) * quantum;
+            let c_hi = b_hi - right_skip;
+            let span = c_hi - g_lo + 1;
+            let quant_len = span.div_ceil(quantum) * quantum;
+            let mut c_lo = (c_hi + 1).saturating_sub(quant_len).max(b_lo);
+            let mut c_hi_final = c_hi;
+            if c_hi_final - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
+                c_hi_final = (c_lo + quantum - 1).min(b_hi);
+                c_lo = (c_hi_final + 1).saturating_sub(quantum).max(b_lo);
+            }
+            (c_lo, c_hi_final)
+        } else {
+            let left_skip = ((g_lo - b_lo) / quantum) * quantum;
+            let mut c_lo = b_lo + left_skip;
+            let span = g_hi - c_lo + 1;
+            let quant_len = span.div_ceil(quantum) * quantum;
+            let c_hi = (c_lo + quant_len - 1).min(b_hi);
+            if c_hi - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
+                c_lo = (b_hi + 1).saturating_sub(quantum).max(b_lo);
+            }
+            (c_lo, c_hi)
+        };
+        Some((chunk_lo as u32, chunk_hi as u32))
+    }
+
+    #[test]
+    fn quantize_overhang_span_matches_legacy_grid_and_invariants() {
+        let contigs = [1u32, 10, 65_535, 65_536, 65_537, 124_001, 200_000];
+        let bounds = [
+            (1u32, 1u32),
+            (1, 10),
+            (1, 65_536),
+            (1, 65_537),
+            (1, 100_000),
+            (1, 200_000),
+            (100, 100_000),
+            (65_000, 130_000),
+            (200_000, 200_000),
+        ];
+        let reqs = [
+            (1u32, 1u32),
+            (1, 65_536),
+            (500, 999),
+            (10_000, 95_100),
+            (70_000, 150_000),
+            (65_536, 131_072),
+            (200_000, 200_000),
+        ];
+        for &contig_len in &contigs {
+            for &(bound_lo, bound_hi) in &bounds {
+                if bound_hi > contig_len {
+                    continue;
+                }
+                for &(req_lo, req_hi) in &reqs {
+                    let req_lo = req_lo.min(contig_len).max(1);
+                    let req_hi = req_hi.min(contig_len).max(req_lo);
+                    let got =
+                        quantize_overhang_span(bound_lo, bound_hi, req_lo, req_hi, contig_len);
+                    assert_eq!(
+                        got,
+                        legacy_quantize(bound_lo, bound_hi, req_lo, req_hi, contig_len),
+                        "quantizer mismatch for gap {bound_lo}..={bound_hi}, req {req_lo}..={req_hi}, contig {contig_len}"
+                    );
+                    match got {
+                        Some((lo, hi)) => {
+                            assert!(bound_lo <= lo && lo <= hi && hi <= bound_hi);
+                            let i_lo = req_lo.max(bound_lo);
+                            let i_hi = req_hi.min(bound_hi);
+                            assert!(lo <= i_lo && i_hi <= hi, "chunk must cover the request");
+                            let gap = u64::from(bound_hi) - u64::from(bound_lo) + 1;
+                            let min_len = gap.min(u64::from(OVERHANG_QUANTUM_BP));
+                            assert!(u64::from(hi) - u64::from(lo) + 1 >= min_len);
+                        }
+                        None => assert!(bound_hi < req_lo || bound_lo > req_hi),
+                    }
+                }
+            }
+        }
     }
 }

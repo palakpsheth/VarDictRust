@@ -1282,38 +1282,20 @@ fn amplicon_select_vcf_rows_inner(
     // bucket rows by the RAW .var start column, stable af-desc sort per bucket,
     // emit only the top row ($ALL = 1 without -A). Under `--compat=off` / `--preset`
     // (`F-05`), symbolic SVs additionally sub-key by `(end_pos, SvTag)`.
-    let mut buckets: BTreeMap<crate::SingleAlleleBucketKey, AmpliconVariant> = BTreeMap::new();
-    for av in results {
-        let v_af =
-            crate::types::round_half_even_compat(av.variant.frequency, 4, exact_binary_half_even);
-        let bkey = crate::single_allele_bucket_key(
-            av.variant.start_pos,
-            av.variant.symbolic_sv_discriminant(),
-            &av.variant.var_allele,
-            multi_sv,
-        );
-        match buckets.entry(bkey) {
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(av);
-            }
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                let cur = &e.get().variant;
-                let cur_af =
-                    crate::types::round_half_even_compat(cur.frequency, 4, exact_binary_half_even);
-                let nonref_beats_zero_ref = prefer_nonref_zero
-                    && v_af == 0.0
-                    && cur_af == 0.0
-                    && av.variant.pos_coverage > 0
-                    && av.variant.ref_allele != av.variant.var_allele
-                    && cur.pos_coverage == 0
-                    && cur.ref_allele == cur.var_allele;
-                if v_af > cur_af || nonref_beats_zero_ref {
-                    e.insert(av);
-                }
-            }
-        }
-    }
-    buckets.into_values().collect()
+    crate::select_vcf_rows(
+        results,
+        exact_binary_half_even,
+        prefer_nonref_zero,
+        |av| &av.variant,
+        |av| {
+            crate::single_allele_bucket_key(
+                av.variant.start_pos,
+                av.variant.symbolic_sv_discriminant(),
+                &av.variant.var_allele,
+                multi_sv,
+            )
+        },
+    )
 }
 
 /// Same ref+var allele, plus the symbolic-SV discriminant when `multi_sv` is active

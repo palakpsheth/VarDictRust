@@ -358,14 +358,6 @@ fn dispatch_somatic_position(
     }
 }
 
-#[inline]
-fn single_somatic_region_bounds_i32(region: &Region) -> [(i32, i32); 1] {
-    [(
-        i32::try_from(region.start.0.max(1)).unwrap_or(i32::MAX),
-        i32::try_from(region.end.0).unwrap_or(i32::MAX),
-    )]
-}
-
 /// Check whether `sv` falls inside `bounds` under `CompatProfile::strict_region_bounds`
 /// (`AstraZeneca-NGS/VarDictJava#369`), also retaining 1-bp-upstream-anchored symbolic SVs
 /// (`<DUP>`, `<INV>`, `<DEL>`) starting at `bp == region.start` (`start_pos == bp - 1`)
@@ -439,7 +431,7 @@ pub fn somatic_post_process_at(
     finalize_somatic_post_passes_tagged(config, &splice, &mut tagged);
 
     if config.compat.strict_region_bounds {
-        let single_bounds = single_somatic_region_bounds_i32(region);
+        let single_bounds = crate::region_bounds_i32(region);
         tagged.retain(|(_, sv)| somatic_variant_within_strict_bounds(config, &single_bounds, sv));
     }
 
@@ -459,7 +451,7 @@ pub(crate) fn somatic_post_process_owned(
     pipeline: Option<&PositionPipelineFn<'_>>,
     max_read_length: i32,
 ) -> Vec<SomaticVariant> {
-    let single_bounds = single_somatic_region_bounds_i32(region);
+    let single_bounds = crate::region_bounds_i32(region);
     somatic_post_process_owned_with_bounds(
         config,
         region,

@@ -411,14 +411,20 @@ fn skip_indel_next_to_intron(cigar: &[(u32, CigarKind)], ci: usize) -> bool {
                 .is_some_and(|&(_, k)| k == CigarKind::Skip))
 }
 
+/// Returns true when `record` is chimeric with its `SA:Z` mate: the SA contig matches,
+/// the SA strand agrees with `dir`, the SA position is within `2 * eff_max_rl` of
+/// `position`, and the SA CIGAR carries a 2-digit soft clip on the side matching
+/// `is_5_side`. Shared by `CigarParser` (with `verbose` logging) and complex-MNV
+/// realignment (silent).
 #[inline]
-fn is_read_chimeric_with_sa(
+pub(crate) fn is_read_chimeric_with_sa(
     record: &SamRecord,
     position: i32,
     sa_tag_string: &str,
     dir: bool,
     is_5_side: bool,
     eff_max_rl: i32,
+    verbose: bool,
 ) -> bool {
     let mut parts = sa_tag_string.split(',');
     let (Some(sa_chromosome), Some(sa_pos_str), Some(sa_direction_string), Some(sa_cigar)) =
@@ -439,10 +445,26 @@ fn is_read_chimeric_with_sa(
         .reference_name
         .as_deref()
         .is_some_and(|rn| sa_chromosome == rn);
-    ((dir && sa_direction_is_forward) || (!dir && !sa_direction_is_forward))
+    let is_chimeric_flag = ((dir && sa_direction_is_forward) || (!dir && !sa_direction_is_forward))
         && sa_chr_matches
         && ((i64::from(sa_position) - i64::from(position)).abs() < 2 * i64::from(eff_max_rl))
-        && is_chimeric
+        && is_chimeric;
+
+    if verbose && is_chimeric_flag {
+        let ref_name = record.reference_name.as_deref().unwrap_or("*");
+        crate::verbose_eprintln!(
+            "{} {} {} {:?} is ignored as chimeric with SA: {},{},{}",
+            crate::util::SanitizedBytes(&record.name),
+            crate::util::SanitizedBytes(ref_name.as_bytes()),
+            position,
+            record.cigar,
+            sa_position,
+            crate::util::SanitizedBytes(sa_direction_string.as_bytes()),
+            crate::util::SanitizedBytes(sa_cigar.as_bytes())
+        );
+    }
+
+    is_chimeric_flag
 }
 
 /// Pre-load FASTA `[norm_s - MAX_REPEAT_AMBIG_SCAN_BP ..= norm_e + MAX_REPEAT_AMBIG_SCAN_BP]`
@@ -1891,6 +1913,7 @@ fn walk_record_cigar_conflicts(
                                         prep.direction,
                                         true,
                                         eff_max_rl,
+                                        false,
                                     )
                                 })
                             } else if elen as usize >= 17 {
@@ -1957,6 +1980,7 @@ fn walk_record_cigar_conflicts(
                                         prep.direction,
                                         false,
                                         eff_max_rl,
+                                        false,
                                     )
                                 })
                             } else if elen as usize >= 17 {
