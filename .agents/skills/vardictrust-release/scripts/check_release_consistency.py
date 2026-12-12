@@ -37,16 +37,29 @@ EXPECTED_TEST_COUNTS = {
     "cram_stack": 3,
     "cli_bin": 39,
     "cli_integration": 37,
-    "harness_self_tests": 39,
+    "harness_self_tests": 42,
+    "harness_self_tests_sh": 25,
+    "harness_self_tests_py": 17,
 }
+
+
+def _record_file_error(errors: list[str], rel_path: str, kind: str) -> None:
+    message = f"{kind} FILE: {rel_path}"
+    if message not in errors:
+        errors.append(message)
 
 
 def read_text(repo_root: Path, rel_path: str, errors: list[str]) -> str:
     path = repo_root / rel_path
     if not path.is_file():
-        errors.append(f"MISSING FILE: {rel_path}")
+        _record_file_error(errors, rel_path, "MISSING")
         return ""
-    return path.read_text(encoding="utf-8")
+    content = path.read_text(encoding="utf-8")
+    if not content.strip():
+        # An existing but empty/whitespace-only file (e.g. a truncated README) must fail the gate,
+        # not silently skip every regex check; dedupe because some files are read more than once.
+        _record_file_error(errors, rel_path, "EMPTY")
+    return content
 
 
 def require_regex(
@@ -1027,10 +1040,15 @@ def check_pre_tag_surfaces(
     sh_cnt = len(list((repo_root / "harness" / "tests").glob("test_*.sh")))
     py_cnt = len(list((repo_root / "harness" / "tests").glob("test_*.py")))
     total_self_tests = sh_cnt + py_cnt
-    if sh_cnt != 25 or py_cnt != 14 or total_self_tests != tc["harness_self_tests"]:
+    if (
+        sh_cnt != tc["harness_self_tests_sh"]
+        or py_cnt != tc["harness_self_tests_py"]
+        or total_self_tests != tc["harness_self_tests"]
+    ):
         errors.append(
             f"harness/tests/ has {total_self_tests} scripts ({sh_cnt} .sh + {py_cnt} .py), "
-            f"expected {tc['harness_self_tests']} (25 .sh + 14 .py)"
+            f"expected {tc['harness_self_tests']} "
+            f"({tc['harness_self_tests_sh']} .sh + {tc['harness_self_tests_py']} .py)"
         )
     require_regex(
         repo_root,
@@ -1042,8 +1060,8 @@ def check_pre_tag_surfaces(
     require_regex(
         repo_root,
         "harness/run_self_tests.sh",
-        rf"all {tc['harness_self_tests']} harness diagnostic scripts \(25 shell tests\s*\n#\s*and 14 python test suites",
-        f"harness/run_self_tests.sh cites {tc['harness_self_tests']} diagnostic scripts (25 shell + 14 python)",
+        rf"all {tc['harness_self_tests']} harness diagnostic scripts \({tc['harness_self_tests_sh']} shell tests\s*\n#\s*and {tc['harness_self_tests_py']} python test suites",
+        f"harness/run_self_tests.sh cites {tc['harness_self_tests']} diagnostic scripts ({tc['harness_self_tests_sh']} shell + {tc['harness_self_tests_py']} python)",
         errors,
     )
 
@@ -1221,8 +1239,8 @@ def check_pre_tag_surfaces(
     require_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
-        rf"{tc['harness_self_tests']} specialized scripts(?:\*\*)? \(25 shell tests and 14 Python unit test suites\)",
-        f"test-matrix-and-ci-audit.md cites {tc['harness_self_tests']} specialized scripts (25 shell + 14 Python)",
+        rf"{tc['harness_self_tests']} specialized scripts(?:\*\*)? \({tc['harness_self_tests_sh']} shell tests and {tc['harness_self_tests_py']} Python unit test suites\)",
+        f"test-matrix-and-ci-audit.md cites {tc['harness_self_tests']} specialized scripts ({tc['harness_self_tests_sh']} shell + {tc['harness_self_tests_py']} Python)",
         errors,
     )
     forbid_regex(

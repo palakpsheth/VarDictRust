@@ -18,7 +18,7 @@ This architecture operates on two complementary pillars:
 - **Pillar A (Biological Parity & Empirical Truth):** Documented in the [Omnibus Master Empirical Validation Report](../validation/omnibus-empirical-validation.md), verifying variant-level concordance against gold-standard consortium benchmarks (NIST GIAB, FDA SEQC2, Hartwig) across GRCh38 and GRCh37.
 - **Pillar B (Engineering Mechanics & Verification Pipeline):** Documented in this report, establishing the software testing hierarchy, developer feedback loops, crash resilience corpus, statistical invariants, continuous performance budgets, and SLSA-attested CI/CD workflows.
 
-Across all testing layers, VarDictRust executes **981 automated Cargo workspace tests** ([Level 1](#level-1): Unit & Component Tests), **92 integration regression testcases** ([Level 2](#level-2): Upstream Integration Regression Corpus), **17 differential parity benchmarks** ([Level 3](#level-3): Dual-Engine Differential Parity Testing), **16 committed evidence JSONs** (spanning differential parity, robustness twins, truth concordance, performance budgets, and musl packaging), **5 ground truth concordance evaluations** via `rtg vcfeval` ([Level 4](#level-4): Ground Truth Concordance Benchmarking, all certified EQUAL), **5 continuous performance budgets** ([Level 5](#level-5): Performance & Memory Budgets), **39 diagnostic self-tests** ([Level 6](#level-6): Diagnostic Self-Tests), and **automated pre-PR and release acceptance compound gates** ([Level 7](#level-7): Pre-PR & Release Acceptance Compound Gates) alongside **6 automated cloud CI/CD pipelines**.
+Across all testing layers, VarDictRust executes **981 automated Cargo workspace tests** ([Level 1](#level-1): Unit & Component Tests), **92 integration regression testcases** ([Level 2](#level-2): Upstream Integration Regression Corpus), **17 differential parity benchmarks** ([Level 3](#level-3): Dual-Engine Differential Parity Testing), **16 committed evidence JSONs** (spanning differential parity, robustness twins, truth concordance, performance budgets, and musl packaging), **5 ground truth concordance evaluations** via `rtg vcfeval` ([Level 4](#level-4): Ground Truth Concordance Benchmarking, all certified EQUAL), **5 continuous performance budgets** ([Level 5](#level-5): Performance & Memory Budgets), **42 diagnostic self-tests** ([Level 6](#level-6): Diagnostic Self-Tests), and **automated pre-PR and release acceptance compound gates** ([Level 7](#level-7): Pre-PR & Release Acceptance Compound Gates) alongside **7 automated cloud CI/CD pipelines**.
 
 ```mermaid
 flowchart TD
@@ -52,11 +52,11 @@ flowchart TD
     end
 
     subgraph Level4 ["Level 4: Ground Truth Concordance Benchmarking (Tier-3)"]
-        T_HG002["GIAB HG002 NIST v4.2.1 (F1: 0.9699, EQUAL)"]
+        T_HG002["GIAB HG002 NIST v4.2.1 (F1: 0.9699 at optimal QUAL, EQUAL)"]
         T_SEQC2["SEQC2 HCC1395 v1.2.1 Somatic (EQUAL)"]
         T_HG008["GIAB HG008 NIST Draft v0.3 (EQUAL)"]
-        T_HG005["GIAB HG005 NIST v4.2.1 (F1: 0.9667, EQUAL)"]
-        T_NA24385["GIAB NA24385 b37 NIST v4.2.1 (F1: 1.0000, EQUAL)"]
+        T_HG005["GIAB HG005 NIST v4.2.1 (F1: 0.9667 at optimal QUAL, EQUAL)"]
+        T_NA24385["GIAB NA24385 b37 NIST v4.2.1 (F1: 1.0000 at optimal QUAL, EQUAL)"]
         T_Sites["Bitwise Site List Identity: tp/fp/fn.sites diff == 0"]
     end
 
@@ -65,7 +65,7 @@ flowchart TD
         S_Budg["harness/perf_budget.py (5 Targets: HG008, SEQC2, HG002, Amp, CRAM Twin)"]
     end
 
-    subgraph Level6 ["Level 6: Diagnostic Self-Tests (39 Tests)"]
+    subgraph Level6 ["Level 6: Diagnostic Self-Tests (42 Tests)"]
         H_Self["bash harness/run_self_tests.sh\n(Comparator, Evidence, Git Hooks, VCF Header, Resource Throttling, BAM edges)"]
     end
 
@@ -82,6 +82,7 @@ flowchart TD
         CI_Diff[".github/workflows/differential.yml (Oracle, Micro, Slices)"]
         CI_Docs[".github/workflows/docs.yml (Zensical Strict Site Build)"]
         CI_Wiki[".github/workflows/wiki.yml (Wiki Sync)"]
+        CI_Arm[".github/workflows/arm-musl.yml (ARM64 musl Workspace Tests)"]
     end
 
     PreCommit --> Level1
@@ -146,14 +147,14 @@ The table below summarizes the complete testing inventory executed across the de
 | **3** | [**Level 3: Primary Public WGS/WES**](#level-3) | `hg008`, `seqc2`, `hg002`, `amplicon` | 4 cohorts | Evidence recertification & Acceptance | MATCH ($\varepsilon \le 10^{-6}$, 0 diffs) | $\sim 8\text{ m}$ |
 | **3** | [**Level 3: Extended Modalities**](#level-3) | `harness/run_extended_coverage.sh` | 17 modes | PR gate (`--no-record`) & Acceptance Item 3 | MATCH (RNA, SVs, flags, 0 diffs, 8 workers) | $\sim 5\text{ s}$ |
 | **3** | [**Level 3: Multi-Slice Expansion**](#level-3) | `harness/run_multimodal_slices.sh` | 18 slices | PR gate (`--no-record`) & Acceptance Item 3 | MATCH (6 cohorts, 10 distinct chrs / 12 contigs, 0 diffs, 8 workers) | $\sim 6\text{ s}$ |
-| **4** | [**Level 4: Truth Concordance (HG002)**](#level-4) | `harness/concordance_germline.sh` | 1 evaluation | Release Acceptance Item 6 | **$F_1 = 0.9699$, Bitwise Site EQUAL** | $<1\text{ s}$ (cached) |
+| **4** | [**Level 4: Truth Concordance (HG002)**](#level-4) | `harness/concordance_germline.sh` | 1 evaluation | Release Acceptance Item 6 | **$F_1 = 0.9699$ at optimal QUAL (raw $0.6622$), Bitwise Site EQUAL** | $<1\text{ s}$ (cached) |
 | **4** | [**Level 4: Truth Concordance (SEQC2)**](#level-4) | `harness/concordance.sh seqc2` | 1 evaluation | Release Acceptance Item 6 | $F_1 = 0.1555$, Bitwise Site EQUAL | $<1\text{ s}$ (cached) |
 | **4** | [**Level 4: Truth Concordance (HG008)**](#level-4) | `harness/concordance.sh hg008` | 1 evaluation | Release Acceptance Item 6 | $F_1 = 0.3856$, Bitwise Site EQUAL | $<1\text{ s}$ (cached) |
-| **4** | [**Level 4: Truth Concordance (HG005)**](#level-4) | `harness/concordance_multimodal.sh` | 1 evaluation | Ground Truth Verification Gate | **$F_1 = 0.9667$, Bitwise Site EQUAL** | $<1\text{ s}$ (cached) |
-| **4** | [**Level 4: Truth Concordance (NA24385 b37)**](#level-4)| `harness/concordance_multimodal.sh`| 1 evaluation | Ground Truth Verification Gate | **$F_1 = 1.0000$, Bitwise Site EQUAL** | $<1\text{ s}$ (cached) |
+| **4** | [**Level 4: Truth Concordance (HG005)**](#level-4) | `harness/concordance_multimodal.sh` | 1 evaluation | Ground Truth Verification Gate | **$F_1 = 0.9667$ at optimal QUAL (raw $0.9508$), Bitwise Site EQUAL** | $<1\text{ s}$ (cached) |
+| **4** | [**Level 4: Truth Concordance (NA24385 b37)**](#level-4)| `harness/concordance_multimodal.sh`| 1 evaluation | Ground Truth Verification Gate | **$F_1 = 1.0000$ at optimal QUAL (raw $0.1099$), Bitwise Site EQUAL** | $<1\text{ s}$ (cached) |
 | **5** | [**Level 5: Whole Chromosome 1 Scale**](#level-5) | `harness/scale_bench.sh` | 1 benchmark | Release Acceptance Item 5 | $S_8 \ge 2.4\times$ ($\text{bar}(P)=0.6\cdot\min(8,P)$), Peak RSS $\le 1.5\times$ | $\sim 50\text{ m}$ |
 | **5** | [**Level 5: Continuous Perf Budget**](#level-5) | `harness/perf_budget.py` | 5 targets | PR gate Stage 5 & Acceptance Item 5 | Rust $\le$ Java wall & RSS; $\le +10\%$ default `--tolerance` vs `--baseline`; CRAM/BAM $\le 2.50\times$ | $<0.2\text{ s}$ |
-| **6** | [**Level 6: Diagnostic Self-Tests**](#level-6) | `bash harness/run_self_tests.sh` | 39 scripts | Automated Diagnostics Runner | Exit code 0 across all 39 tests | $<10\text{ s}$ |
+| **6** | [**Level 6: Diagnostic Self-Tests**](#level-6) | `bash harness/run_self_tests.sh` | 42 scripts | Automated Diagnostics Runner | Exit code 0 across all 42 tests | $<10\text{ s}$ |
 | **7** | [**Level 7: Inner Developer Gate**](#level-7) | `harness/rgate.sh` | Compound | Developer inner loop | Cargo + Corpus + Micro + 5 slices PASS | $<15\text{ s}$ |
 | **7** | [**Level 7: Standard PR Gate (Tier A)**](#level-7) | `harness/pr_check.sh` | 6 stages | Pre-PR validation | Stages 1–6 PASS (Hygiene, Corpus, Tier-2 `--no-record`, Perf) | $<25\text{ s}$ |
 | **7** | [**Level 7: Release Acceptance Gate (Tier B)**](#level-7) | `harness/acceptance.sh` | 8 items | Release qualification gate | Items 1–8 PASS under fingerprint | $<30\text{ s}$ |
@@ -163,6 +164,7 @@ The table below summarizes the complete testing inventory executed across the de
 | **CI** | **Cloud CI: Differential Parity** | `.github/workflows/differential.yml` | 6 steps | Git push to `main`, PRs & dispatch | Cached `golden-store`, Micro, 10 Slices, 17 Modes (`--no-record`), 7 Oracle Self-Tests | $\sim 8\text{ m}$ |
 | **CI** | **Cloud CI: Documentation Site** | `.github/workflows/docs.yml` | 3 stages | Git push to `main`, PRs & dispatch | `prepare_docs_site.py`, `zensical build --clean --strict`, `test_docs_ui.py` | $<1\text{ m}$ |
 | **CI** | **Cloud CI: Wiki Sync** | `.github/workflows/wiki.yml` | 1 sync job | Git push to `main` (`wiki/**`) & dispatch | `.wiki.git` matches `wiki/` or clean no-op | $<1\text{ m}$ |
+| **CI** | **Cloud CI: ARM64 musl Workspace Tests** | `.github/workflows/arm-musl.yml` | 1 job | Git push to `main`, PRs & dispatch | Native `aarch64-unknown-linux-musl` workspace tests on `ubuntu-24.04-arm`, test-log artifact | $\le 45\text{ m}$ |
 
 ---
 
@@ -177,7 +179,7 @@ Executing `cargo test --workspace` validates **981 tests** across `crates/vardic
 The core variant calling engine enforces `#![forbid(unsafe_code)]` and zero unhandled panics. Its 714 library unit tests, 110 corpus and modality parity tests, 76 engine behavior tests, 2 amplicon streaming memory tests, and 3 CRAM stack integration tests are partitioned across the following modules:
 
 1. **Output Formatting & Tables (`output/` — 90 tests):**
-   - `output::table` (32 tests): verifies column schema counts (Simple 36/38, Amplicon 38/40, Somatic 36/55/61 `*_append` & `*_into`), `TableModeStyle` mode-specific float/precision quirk conservation (`ar09_table_mode_style_preserves_all_four_vardictjava_quirks`), `COMPAT_OFF` `exact_binary_half_even` binary tie rounding (`±5e-{4,5,6,9}`) and `continuous_pstd_qstd` sample SD rendering, raw float formatting vs banker's rounding, null-record row rendering for `-p` mode, and header generation.
+   - `output::table` (32 tests): verifies column schema counts (Simple 36/38, Amplicon 38/40, Somatic 55/61 `*_append` & `*_into`), `TableModeStyle` mode-specific float/precision quirk conservation (`ar09_table_mode_style_preserves_all_four_vardictjava_quirks`), `COMPAT_OFF` `exact_binary_half_even` binary tie rounding (`±5e-{4,5,6,9}`) and `continuous_pstd_qstd` sample SD rendering, raw float formatting vs banker's rounding, null-record row rendering for `-p` mode, and header generation.
    - `output::vcf` (58 tests): verifies Perl falsy-row skipping (`perl_row_skipped` matching `var2vcf_valid.pl:141` dropping empty or `"0"` REF cells), single-sample `-f 0` Perl falsy `0.02` AF threshold fallback (`test_var2vcf_valid_zero_af_threshold_falls_back_to_0_02`) and verbatim `af_threshold_raw` `-f` filter token formatting, decoupled `--vcf-*` filter thresholds (`VcfThreshold`, `effective_vcf_cluster_dist`, `defined()` zero overrides, fractional filter header IDs), `--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP|annotate]` (`INFO/OBP`, `INFO/SOB`, `FORMAT/F1R2`, `FORMAT/F2R1`, `FILTER=OrientationBias`, `duplex_cnt` balancing, and `annotate` header/filter suppression), `SingleRecordStreamer` / `SingleVcfEvent` (`ClusterNbp`, `AmpBiasSnvClusterProbe`, `SvSplitreadFlush`), `COMPAT_OFF` (`##VarDictRustCompat=off`, bijective `AstraZeneca-NGS/VarDictJava#116` `INFO/SAMPLE` percent-encoding, mixed sex/mitochondrial contig preservation, `UB-5` `preserve_discordant_svs` discordant-only `<DUP>`/`<INV>`/`<DEL>` retention with explicit `--min-splitreads` override, `canonical_sv_vcf_anchoring` `##ALT`/signed `SVLEN`/single+amplicon+paired `END;SVTYPE;SVLEN`, `paired_somatic_amplicon` `GDAMP;TLAMP;NCAMP;AMPFLAG` + `AMPBIAS` + `LikelyLOH`/rescued-`Germline` normal concordance + `pSTD` suppression, `nonnegative_subtracted_means` `QUAL >= 0`, `strict_vcf_ad_number_r` `Number=R` `FORMAT/AD`, `omit_nonsv_vcf_end` non-SV `INFO/END` omission, `canonical_vcf_gt` `1/0 -> 0/1` & subclonal `0/0 -> 0/1` promotion, `insertion_hicov_and_local_amp_dp` `msint == 1` `LongMSI` Clause 1, `spliced_overhang_and_homopolymer_filter` `< 1%` monomer `8 <= MSI <= 12` 1-bp `MSI12` filter with `duplex_cnt >= 1` and paired LOH immunity, `continuous_pstd_qstd` sample SD formatting, and `exact_binary_half_even` tie rounding), IEEE 754 half-even banker's rounding (`round_half_even`), VCFv4.2 header generation and upfront `.fai`/`-G`/`-N` hygiene validation, SV `END=` tag computation, and INFO/FORMAT tag serialization.
 2. **CIGAR Parsing & Indel Realignment (`cigar/` & `realign/` — 131 tests):**
    - `cigar::modify`, `cigar::parse` & `cigar::tests` (74 tests: 16 in `cigar::modify`, 56 in `cigar::parse`, 2 in `cigar::tests`): verifies CIGAR string parsing, single-`M` and `>= 10S`/`>= 12S` pure-`S/M` `modify_cigar` fast-path endpoint mismatch clipping, hostile/corrupt CIGAR operator guards and `COMPAT_OFF` `cigar_homopolymer_merge` multi-indel rescue (`AstraZeneca-NGS/VarDictJava#402`), `COMPAT_OFF` `cigar_strip_outer_hard_clips` outer `<N>[HP]` stripping and interior `Pad` handling (`AstraZeneca-NGS/VarDictJava#341`, `AstraZeneca-NGS/VarDictJava#103`), `COMPAT_OFF` `eqx_cigar_read_length` SAM `=`/`X` coalescing and read-length accounting, `COMPAT_OFF` `consensus_bam_compat` (`Switch 42`) aligned-`'N'` `NM` neutralization, terminal-`'N'` `modify_cigar` exemption, and per-base `ad`/`bd` / `DRAGEN` `XV`/`XW` `ReadOrientation` (`F1R2`/`F2R1`/`DuplexBalanced`) tracking, `COMPAT_OFF` `spliced_overhang_and_homopolymer_filter` (`Switch 46`) bilateral un-anchored `N` splice `tp` clamping (`<= 10 bp`, deduplicating consecutive `N` ops and outer `-k 0` deletions) and anchored-exon preservation, `--preset hifi|ont` `MAX_LONG_READ_SCLIP_BASES = 2,048` cap and `(10..=99)S` bypass, `COMPAT_OFF` `mate_overlap_both_strands` molecule-keyed `-u` FR overlap strand rebalancing, `COMPAT_OFF` `reconcile_strand_and_hq_sums` `Variation::reset_counts_compat`, `--amplicon-single-primer` (`-sp`) primed-edge filtering, loaded-window `± 5_000 bp` deletion coverage clipping and coordinate-compressed `i64` sweep (`finish_ref_coverage`), pre-region `Match` $O(1)$ skip and single-base `Match` pileup fast-paths, indel/soft-clip rewriting (`modify_cigar`), mismatch gate filtering, cached `&LoadedRegion` $O(1)$ reference indexing, supplementary-read `max_read_length` updates, `M`-after-`I` reference `N` mismatch counting, signed `element_len` $3'$ soft-clip rescue, secondary `LoadedRegion` lookup during structural-variant `partial_pipeline` re-parsing (`parse_cigar_selects_secondary_loaded_region_for_partial_pipeline`), chimeric $3'$ soft-clip seed checks with/without `SA` tags, VCF-delimiter base neutralization while preserving SAM `=`, `u64` `COMPAT_OFF` `live_duprate` accounting, and CRISPR cut-site filtering.
@@ -325,13 +327,13 @@ VarDictRust maintains **16 committed, cryptographically fingerprinted evidence f
 | **SEQC2 Somatic Slices**| [`seqc2-slices-tier2.json`](../../benchmarks/evidence/seqc2-slices-tier2.json) | Multi-Chr Slices (chr1-21) | 4,151 | **MATCH** | `1bb02714d94ebdaa` |
 | **GIAB HG002 Germline** | [`hg002-tier2.json`](../../benchmarks/evidence/hg002-tier2.json) | Germline WGS (chr20 20 Mbp) | 227,562 | **MATCH** | `1bb02714d94ebdaa` |
 | **Targeted Amplicon** | [`amplicon-tier2.json`](../../benchmarks/evidence/amplicon-tier2.json) | Overlapping Primer Panel | 2 | **MATCH** | `1bb02714d94ebdaa` |
-| **Extended Modalities** | [`extended-coverage-tier2.json`](../../benchmarks/evidence/extended-coverage-tier2.json) | 17 Modes (RNA, SVs, All Supported Flags) | 4,993 | **MATCH** | `1bb02714d94ebdaa` |
+| **Extended Modalities** | [`extended-coverage-tier2.json`](../../benchmarks/evidence/extended-coverage-tier2.json) | 17 Modes (RNA, SVs, All Supported Flags) | 4,977 | **MATCH** | `1bb02714d94ebdaa` |
 | **Multi-Modal Slices** | [`multimodal-slices-tier2.json`](../../benchmarks/evidence/multimodal-slices-tier2.json) | 18 Slices across 6 Cohorts | 1,129 | **MATCH** | `1bb02714d94ebdaa` |
-| **GIAB HG002 Truth** | [`hg002-truth.json`](../../benchmarks/evidence/hg002-truth.json) | NIST v4.2.1 High-Confidence | $F_1 = 0.9699$ | **EQUAL** | `1bb02714d94ebdaa` |
+| **GIAB HG002 Truth** | [`hg002-truth.json`](../../benchmarks/evidence/hg002-truth.json) | NIST v4.2.1 High-Confidence | $F_1 = 0.9699$ at optimal QUAL (raw $0.6622$) | **EQUAL** | `1bb02714d94ebdaa` |
 | **SEQC2 Somatic Truth** | [`seqc2-truth.json`](../../benchmarks/evidence/seqc2-truth.json) | SEQC2 v1.2.1 Somatic Truth | $F_1 = 0.1555$ | **EQUAL** | `1bb02714d94ebdaa` |
 | **GIAB HG008 Truth** | [`hg008-truth.json`](../../benchmarks/evidence/hg008-truth.json) | NIST Draft v0.3 Somatic Truth | $F_1 = 0.3856$ | **EQUAL** | `1bb02714d94ebdaa` |
-| **GIAB HG005 Truth** | [`hg005-truth.json`](../../benchmarks/evidence/hg005-truth.json) | NIST v4.2.1 Han Chinese WGS | $F_1 = 0.9667$ | **EQUAL** | `1bb02714d94ebdaa` |
-| **GIAB NA24385 b37 Truth** | [`na24385-b37-truth.json`](../../benchmarks/evidence/na24385-b37-truth.json) | NIST v4.2.1 Ashkenazi Son b37 | $F_1 = 1.0000$ | **EQUAL** | `1bb02714d94ebdaa` |
+| **GIAB HG005 Truth** | [`hg005-truth.json`](../../benchmarks/evidence/hg005-truth.json) | NIST v4.2.1 Han Chinese WGS | $F_1 = 0.9667$ at optimal QUAL (raw $0.9508$) | **EQUAL** | `1bb02714d94ebdaa` |
+| **GIAB NA24385 b37 Truth** | [`na24385-b37-truth.json`](../../benchmarks/evidence/na24385-b37-truth.json) | NIST v4.2.1 Ashkenazi Son b37 | $F_1 = 1.0000$ at optimal QUAL (raw $0.1099$) | **EQUAL** | `1bb02714d94ebdaa` |
 | **Chr1 Scale Benchmark**| [`scale.json`](../../benchmarks/evidence/scale.json) | Chromosome 1 Full Scaling | $S_8 = 4.00\times$, RSS $1.33\times$ | **PASS** | `1bb02714d94ebdaa` |
 | **Continuous Perf Budget**| [`perf-budget.json`](../../benchmarks/evidence/perf-budget.json) | 5 Target Workload Regression | Wall/RAM gates | **PASS** | `1bb02714d94ebdaa` |
 | **Musl CI Distribution** | [`musl-ci.json`](../../benchmarks/evidence/musl-ci.json) | Static PIE Linux Packaging | Byte identity | **PASS** | `1bb02714d94ebdaa` |
@@ -394,7 +396,7 @@ Level 5 guarantees that VarDictRust delivers decisive scaling improvements over 
 <a id="level-6-diagnostic-self-tests"></a>
 ## 8. Level 6: Diagnostic Self-Tests (`harness/run_self_tests.sh`)
 
-Automated via [`harness/run_self_tests.sh`](../../harness/run_self_tests.sh), these **39 specialized scripts** (25 shell tests and 14 Python unit test suites) validate the correctness of the testing infrastructure, 9-target fuzz registration, 4-quadrant confusion-matrix ratchets, documentation rendering, and zero-PyPI environment contracts in $<10\text{ seconds}$:
+Automated via [`harness/run_self_tests.sh`](../../harness/run_self_tests.sh), these **42 specialized scripts** (25 shell tests and 17 Python unit test suites) validate the correctness of the testing infrastructure, 9-target fuzz registration, 4-quadrant confusion-matrix ratchets, documentation rendering, and zero-PyPI environment contracts in $<10\text{ seconds}$:
 
 ```bash
 # Execute the full automated diagnostic test suite
@@ -404,43 +406,46 @@ bash harness/run_self_tests.sh
 The runner dynamically discovers and executes:
 1. `test_bench_profile.sh`: validates that `.cargo/config.toml` configures `[profile.bench]` with debuginfo and unstripped symbols (`strip = false`) for `cargo bench` without polluting release profiles.
 2. `test_bioconda_recipe.py`: validates the Bioconda `meta.yaml` and Nextflow `nf-core` `meta.yml` packaging schemas, workspace MSRV (`rust-version = "1.91.0"`) inheritance, licenses, `.agents/skills/` SDO frontmatter, and release consistency checks.
-3. `test_compare_sh.sh`: validates exit code conventions, diff formatting, and temporary file cleanup in the primary Level 3 differential comparator.
-4. `test_compare_vcf.py`: validates strict-bytes VCF parsing, floating-point half-even rounding tolerances ($\varepsilon = 10^{-6}$), and duplicate key detection.
-5. `test_concordance.sh`: validates the Real Time Genomics `rtg vcfeval` wrapper script, SDF reference building, and concordance metric parsers.
-6. `test_concordance_sv.sh`: tests structural variant concordance evaluating bgzip and tabix index requirements, Truvari execution gating, and summary report parsing.
-7. `test_confusion_ratchet.py`: unit-tests `harness/confusion_ratchet.py` schema validation, frozen exact vs active 4-quadrant monotonicity (`TP ↑=`, `FP ↓=`, `FN ↓=`, `TN ↑=`, `fp_hotspot_wt == 0`), one-way `--tighten`, interval-union `TN` math, and git anti-tamper `--verify-git-monotonic` (initial-seed and `golden/PROVENANCE` authorization).
-8. `test_courtesy.sh`: tests host resource throttling and scheduling guard enforcement (`harness/courtesy.sh`), validating that resource-intensive benchmarking tasks respect configurable blackout windows (`COURTESY_NOW`, `EST_MIN`), minimum available disk headroom (`MIN_FREE_GB`), and memory thresholds (`MIN_AVAIL_GB`) without disrupting shared infrastructure.
-9. `test_docs_ui.py`: validates table column consistency, non-HTML angle bracket escaping, KaTeX math hygiene, and Playwright headless Chromium GFM browser rendering across repository documentation.
-10. `test_edge_cases.sh`: tests variant caller handling of 4 BAM boundary conditions: zero-read empty BAMs (`empty.bam`), zero-coverage target regions, single-read BAMs, and contig boundary alignments.
-11. `test_env_pinned.sh`: validates toolchain version pinning across `benchmarks/env/` (`vardict-oracle.yml`, `g4-tools.yml`, `toolchain.txt`).
-12. `test_evidence.sh`: validates JSON schema conformity, fingerprint validation, raw git blob OID hashing in `harness/engine_fingerprint.sh`, and rejection of stale benchmark evidence in `harness/acceptance.sh:ev()` and `ev_cpp()`.
-13. `test_evidence_inputs.py`: validates SHA-256 and byte-size provenance manifests inside `benchmarks/evidence/*.json`.
-14. `test_fetch_data.sh`: validates formatting, URL schemes, and destination paths inside the asset registry (`harness/assets.tsv`).
-15. `test_fuzz_registry.py`: enforces 1:1 bijective registration across all 9 `cargo-fuzz` targets in `crates/vardictrust-core/fuzz/Cargo.toml`, `fuzz_targets/*.rs`, and `harness/run_deep_fuzz.sh` (`--dry-run` schedule parity).
-16. `test_gate_command_parity.sh`: verifies command-line argument parity across compound gate runners (`rgate.sh`, `pr_check.sh`, `recertify.sh`, `acceptance.sh`).
-17. `test_gcp_paper_runner.sh`: validates the end-to-end cloud reproducibility driver (`harness/gcp_paper_runner.sh`).
-18. `test_git_hooks.sh`: validates `harness/setup_hooks.sh`, `.githooks/pre-commit`, `.githooks/pre-push`, and `harness/pr_check.sh` syntax, `[HH:MM:SS]` stage timestamp helpers, thread limits, and Git-2.34-compatible 3-way `git merge-tree` conflict detection.
-19. `test_golden_store.py`: validates golden baseline store operations including key derivation, locked atomic writes, corrupt artifact detection, tombstoning, and cache hit/miss statistics.
-20. `test_golden_wiring.sh`: performs repository-wide linting to ensure no test harness runner invokes upstream oracles without routing through `harness/golden_store.sh`.
-21. `test_linkedin_carousel.py`: validates the publication figure and carousel generation pipeline (`harness/generate_linkedin_carousel.py`).
-22. `test_no_gnu_isms.sh`: audits harness shell scripts to forbid non-portable GNU-only flags (`sed -i`, `grep -P`, `readlink -f`, `stat -c`).
-23. `test_oracle_platform.sh`: validates the `x86_64` 80-bit `long double` platform guard (`harness/run_oracle.sh`, `harness/compare.sh`, `harness/golden_store.py`).
-24. `test_oracle_r_canary.sh`: validates R `fisher.test()` 80-bit extended-precision canary checks inside the `vardict-oracle` environment.
-25. `test_perf_budget.py`: unit-tests `harness/perf_budget.py` wall-clock, RSS, and `cram_to_bam_wall_ratio` budget evaluators.
-26. `test_perf_budget.sh`: validates performance budget mathematical formulas on simulated JSON benchmarks.
-27. `test_perf_pr.sh`: validates the per-PR differential performance runner (`harness/perf_pr.sh`).
-28. `test_portable_shell.sh`: validates POSIX-portable shell helper routines in `harness/lib/portable.sh`.
-29. `test_profile_catalog.py`: validates `harness/profile_catalog.py`: dhat/CPU/heap attribution to the innermost `vardictrust_core::` frame (never the allocator leaf), the CPU drop fraction, the hand-written pprof protobuf decoder against a real captured `heap.pb.gz`, root-to-leaf collapsed stacks, relative SVG links, and the `inferno-flamegraph` hook (skipped when absent, invoked via a PATH stub when present).
-30. `test_profile_sh.sh`: validates `harness/profile.sh` with stub profiler binaries: dry-run plan, cell selection and unknown-cell errors, the `benchmarks/evidence/` write refusal, courtesy refusal propagation, `systemd-run` `MemoryMax=14G` guarding of dhat runs, `time -v` capture and catalog generation.
-31. `test_release_deps.sh`: guards that the default-feature dependency graph (the production/release build) contains none of the profiling-only crates behind the `profile-*` features.
-32. `test_release_workflows.py`: validates GitHub Actions CI/CD workflow contracts, 40-SHA action pinning, `cargo-dist` multi-stage `--artifacts=lies` tag checkout, SLSA v1 provenance predicate/attestation verification, SHA-256 `cargo-dist` bootstrap, idempotent crates.io publishing, and repository tag ruleset lockout rollback.
-33. `test_run_cpp.sh`: validates `harness/run_cpp.sh` `vardictcpp` version pinning, missing-env `exit 3` skip behavior, micro fixture VCF output, and `<4`-column BED padding.
-34. `test_run_oracle.sh`: tests argument forwarding and flag preservation in `harness/run_oracle.sh`.
-35. `test_scale_bench.sh`: tests Whole Chromosome 1 scaling benchmark measurement protocols, including courtesy wrapper gating, core pinning, and `--no-cpp` flag propagation.
-36. `test_select_slice_regions.py`: validates interval slicing, multi-interval BED grouping, and variant density sampling algorithms.
-37. `test_seqc2_align.sh`: verifies that required alignment pipeline commands (`bwa mem`, `samtools fixmate/sort/markdup/index`) are correctly invoked in SEQC2 alignment scripts.
-38. `test_stdlib_purity.py`: performs automated AST inspection of all Python files in `harness/`, asserting 100% Python standard library compliance (zero external PyPI dependencies).
-39. `test_vcf_header.py`: validates standards-compliant VCFv4.2 header generation and contig length extraction from FASTA `.fai` index files (resolving issue #320).
+3. `test_ci_workflows.py`: guards that the CI coverage gate fails closed (`pipefail`) and that the `Cargo.toml` MSRV (`rust-version`) is actually built by a CI job.
+4. `test_compare_sh.sh`: validates exit code conventions, diff formatting, and temporary file cleanup in the primary Level 3 differential comparator.
+5. `test_compare_vcf.py`: validates strict-bytes VCF parsing, floating-point half-even rounding tolerances ($\varepsilon = 10^{-6}$), and duplicate key detection.
+6. `test_concordance.sh`: validates the Real Time Genomics `rtg vcfeval` wrapper script, SDF reference building, and concordance metric parsers.
+7. `test_concordance_sv.sh`: tests structural variant concordance evaluating bgzip and tabix index requirements, Truvari execution gating, and summary report parsing.
+8. `test_confusion_ratchet.py`: unit-tests `harness/confusion_ratchet.py` schema validation, frozen exact vs active 4-quadrant monotonicity (`TP ↑=`, `FP ↓=`, `FN ↓=`, `TN ↑=`, `fp_hotspot_wt == 0`), one-way `--tighten`, interval-union `TN` math, and git anti-tamper `--verify-git-monotonic` (initial-seed and `golden/PROVENANCE` authorization).
+9. `test_courtesy.sh`: tests host resource throttling and scheduling guard enforcement (`harness/courtesy.sh`), validating that resource-intensive benchmarking tasks respect configurable blackout windows (`COURTESY_NOW`, `EST_MIN`), minimum available disk headroom (`MIN_FREE_GB`), and memory thresholds (`MIN_AVAIL_GB`) without disrupting shared infrastructure.
+10. `test_docs_ui.py`: validates table column consistency, non-HTML angle bracket escaping, KaTeX math hygiene, and Playwright headless Chromium GFM browser rendering across repository documentation.
+11. `test_edge_cases.sh`: tests variant caller handling of 4 BAM boundary conditions: zero-read empty BAMs (`empty.bam`), zero-coverage target regions, single-read BAMs, and contig boundary alignments.
+12. `test_env_pinned.sh`: validates toolchain version pinning across `benchmarks/env/` (`vardict-oracle.yml`, `g4-tools.yml`, `toolchain.txt`).
+13. `test_evidence.sh`: validates JSON schema conformity, fingerprint validation, raw git blob OID hashing in `harness/engine_fingerprint.sh`, and rejection of stale benchmark evidence in `harness/acceptance.sh:ev()` and `ev_cpp()`.
+14. `test_evidence_inputs.py`: validates SHA-256 and byte-size provenance manifests inside `benchmarks/evidence/*.json`.
+15. `test_fetch_data.sh`: validates formatting, URL schemes, and destination paths inside the asset registry (`harness/assets.tsv`).
+16. `test_fuzz_registry.py`: enforces 1:1 bijective registration across all 9 `cargo-fuzz` targets in `crates/vardictrust-core/fuzz/Cargo.toml`, `fuzz_targets/*.rs`, and `harness/run_deep_fuzz.sh` (`--dry-run` schedule parity).
+17. `test_gate_command_parity.sh`: verifies command-line argument parity across compound gate runners (`rgate.sh`, `pr_check.sh`, `recertify.sh`, `acceptance.sh`).
+18. `test_gcp_paper_runner.sh`: validates the end-to-end cloud reproducibility driver (`harness/gcp_paper_runner.sh`).
+19. `test_git_hooks.sh`: validates `harness/setup_hooks.sh`, `.githooks/pre-commit`, `.githooks/pre-push`, and `harness/pr_check.sh` syntax, `[HH:MM:SS]` stage timestamp helpers, thread limits, and Git-2.34-compatible 3-way `git merge-tree` conflict detection.
+20. `test_golden_provenance.py`: verifies that every `golden/` file has a `golden/PROVENANCE` entry (and vice versa) and that hand-quoted documentation numbers agree with their primary artifacts (`SHA256SUMS.tsv`, `benchmarks/evidence/*.json`, `output/table.rs`).
+21. `test_golden_store.py`: validates golden baseline store operations including key derivation, locked atomic writes, corrupt artifact detection, tombstoning, and cache hit/miss statistics.
+22. `test_golden_wiring.sh`: performs repository-wide linting to ensure no test harness runner invokes upstream oracles without routing through `harness/golden_store.sh`.
+23. `test_linkedin_carousel.py`: validates the publication figure and carousel generation pipeline (`harness/generate_linkedin_carousel.py`).
+24. `test_no_gnu_isms.sh`: audits harness shell scripts to forbid non-portable GNU-only flags (`sed -i`, `grep -P`, `readlink -f`, `stat -c`).
+25. `test_oracle_platform.sh`: validates the `x86_64` 80-bit `long double` platform guard (`harness/run_oracle.sh`, `harness/compare.sh`, `harness/golden_store.py`).
+26. `test_oracle_r_canary.sh`: validates R `fisher.test()` 80-bit extended-precision canary checks inside the `vardict-oracle` environment.
+27. `test_perf_budget.py`: unit-tests `harness/perf_budget.py` wall-clock, RSS, and `cram_to_bam_wall_ratio` budget evaluators.
+28. `test_perf_budget.sh`: validates performance budget mathematical formulas on simulated JSON benchmarks.
+29. `test_perf_pr.sh`: validates the per-PR differential performance runner (`harness/perf_pr.sh`).
+30. `test_portable_shell.sh`: validates POSIX-portable shell helper routines in `harness/lib/portable.sh`.
+31. `test_profile_catalog.py`: validates `harness/profile_catalog.py`: dhat/CPU/heap attribution to the innermost `vardictrust_core::` frame (never the allocator leaf), the CPU drop fraction, the hand-written pprof protobuf decoder against a real captured `heap.pb.gz`, root-to-leaf collapsed stacks, relative SVG links, and the `inferno-flamegraph` hook (skipped when absent, invoked via a PATH stub when present).
+32. `test_profile_sh.sh`: validates `harness/profile.sh` with stub profiler binaries: dry-run plan, cell selection and unknown-cell errors, the `benchmarks/evidence/` write refusal, courtesy refusal propagation, `systemd-run` `MemoryMax=14G` guarding of dhat runs, `time -v` capture and catalog generation.
+33. `test_release_deps.sh`: guards that the default-feature dependency graph (the production/release build) contains none of the profiling-only crates behind the `profile-*` features.
+34. `test_release_workflows.py`: validates GitHub Actions CI/CD workflow contracts, 40-SHA action pinning, `cargo-dist` multi-stage `--artifacts=lies` tag checkout, SLSA v1 provenance predicate/attestation verification, SHA-256 `cargo-dist` bootstrap, idempotent crates.io publishing, and repository tag ruleset lockout rollback.
+35. `test_run_cpp.sh`: validates `harness/run_cpp.sh` `vardictcpp` version pinning, missing-env `exit 3` skip behavior, micro fixture VCF output, and `<4`-column BED padding.
+36. `test_run_oracle.sh`: tests argument forwarding and flag preservation in `harness/run_oracle.sh`.
+37. `test_scale_bench.sh`: tests Whole Chromosome 1 scaling benchmark measurement protocols, including courtesy wrapper gating, core pinning, and `--no-cpp` flag propagation.
+38. `test_select_slice_regions.py`: validates interval slicing, multi-interval BED grouping, and variant density sampling algorithms.
+39. `test_seqc2_align.sh`: verifies that required alignment pipeline commands (`bwa mem`, `samtools fixmate/sort/markdup/index`) are correctly invoked in SEQC2 alignment scripts.
+40. `test_stdlib_purity.py`: performs automated AST inspection of all Python files in `harness/`, asserting 100% Python standard library compliance (zero external PyPI dependencies).
+41. `test_vcf_header.py`: validates standards-compliant VCFv4.2 header generation and contig length extraction from FASTA `.fai` index files (resolving issue #320).
+42. `test_verify_public_data.py`: unit-tests `harness/verify_public_data.py` fail-closed gates: the RWD confusion-matrix ratchet is required for `--suite all` even with zero live cells, BAM vs CRAM parity compares full VCF rows (FORMAT/sample GT/DP included), and the explicit SV sequence ceiling rejects 32,768 bp (documented max is 32,767 bp).
 
 ---
 
@@ -459,7 +464,7 @@ Level 7 aggregates all lower levels into a two-tier verification lifecycle separ
 
 ## 10. Cloud CI/CD Automation & Supply Chain Security
 
-VarDictRust utilizes 6 automated GitHub Actions workflows with strict security hardening, concurrency cancellation on superseded PR commits, and `$GITHUB_STEP_SUMMARY` stage telemetry:
+VarDictRust utilizes 7 automated GitHub Actions workflows with strict security hardening, concurrency cancellation on superseded PR commits, and `$GITHUB_STEP_SUMMARY` stage telemetry:
 
 ### 10.1 Continuous Integration (`.github/workflows/ci.yml`)
 - **StepSecurity Runner Hardening & Caching:** pinned to `step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c` (`# v2.23.0`) with `Swatinem/rust-cache@v2` and zero external apt/conda dependencies (`noodles` pure-Rust BAM/CRAM builders).
@@ -559,7 +564,7 @@ bash harness/run_multimodal_slices.sh
 
 # 6. Level 4: Reproduce Ground Truth Concordance Benchmarking (<15s)
 bash harness/concordance_multimodal.sh
-# Expected: HG005 (F1=0.9667) and NA24385 b37 (F1=1.0000) both EQUAL (0 site diffs)
+# Expected: HG005 (F1=0.9667 at optimal QUAL) and NA24385 b37 (F1=1.0000 at optimal QUAL) both EQUAL (0 site diffs)
 
 # 7. Level 5: Reproduce Continuous Performance Budgets (<1s)
 python3 harness/perf_budget.py hg008-tier2 seqc2-exome-tier2 hg002-tier2 amplicon-tier2 hg008-cram-twin
@@ -567,7 +572,7 @@ python3 harness/perf_budget.py hg008-tier2 seqc2-exome-tier2 hg002-tier2 amplico
 
 # 8. Level 6: Reproduce Diagnostic Self-Tests (<10s)
 bash harness/run_self_tests.sh
-# Expected: ALL 39 HARNESS DIAGNOSTIC TESTS PASSED SUCCESSFULLY
+# Expected: ALL 42 HARNESS DIAGNOSTIC TESTS PASSED SUCCESSFULLY
 
 # 9. Level 7: Reproduce Pre-PR Compound Regression Suite (<35s)
 bash harness/pr_check.sh
