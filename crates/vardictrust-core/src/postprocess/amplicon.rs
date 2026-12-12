@@ -516,7 +516,6 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
         pos_out.clear();
 
         let mut maxcov: i32 = 0;
-        let mut maxaf: f64 = 0.0;
 
         for (amplicon_number, amp_region_item) in amplicon_regions {
             let amplicon_number = *amplicon_number;
@@ -551,9 +550,6 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                                 amplicon_number,
                                 amp_region,
                             );
-                            if tv.frequency > maxaf {
-                                maxaf = tv.frequency;
-                            }
                             gvs.push((tv, amplicon_number));
                             good_vars.push(tv);
                         }

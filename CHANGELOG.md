@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- Removed uncalled public API helpers from `vardictrust-core`: `sv::filter_all_sv_structures` (use `filter_all_sv_structures_with_config`), `output::vcf::load_contigs`, `config::parse_java_number_u8`, and the deprecated `get_output_writer` alias (use `create_output_writer`).
+- Removed the unused direct `log` dependency from the `vardictrust` binary crate.
+
 ## [1.3.0] - 2026-12-09
 
 ### Added

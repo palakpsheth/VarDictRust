@@ -2099,12 +2099,6 @@ pub fn parse_java_number_usize(s: &str) -> Result<usize, String> {
     usize::try_from(v).map_err(|_| format!("Invalid non-negative integer value '{s}'"))
 }
 
-/// Unsigned `u8` wrapper around [`parse_java_number_i32`] rejecting out-of-range results.
-pub fn parse_java_number_u8(s: &str) -> Result<u8, String> {
-    let v = parse_java_number_i32(s)?;
-    u8::try_from(v).map_err(|_| format!("Invalid u8 value '{s}'"))
-}
-
 fn strip_outer_slashes(raw: &str) -> &str {
     let pat = raw.strip_prefix('/').unwrap_or(raw);
     pat.strip_suffix('/').unwrap_or(pat)

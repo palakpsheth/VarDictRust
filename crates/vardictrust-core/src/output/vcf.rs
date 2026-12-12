@@ -187,21 +187,6 @@ fn load_contigs_checked(
     Ok(contigs)
 }
 
-/// Load contig lengths from reference .fai index, falling back to BAM header.
-/// Ports print_contigs / print_reference logic and fixes issue #320.
-pub fn load_contigs(
-    reference_path: &str,
-    bam_chrom_lengths: &HashMap<String, usize>,
-) -> Vec<(String, usize)> {
-    match load_contigs_checked(reference_path, bam_chrom_lengths) {
-        Ok(contigs) => contigs
-            .into_iter()
-            .filter_map(|(name, len)| usize::try_from(len?).ok().map(|l| (name, l)))
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
 /// Standard chromosome ordering for `##contig` fallback headers.
 fn chrom_compare(a: &str, b: &str) -> std::cmp::Ordering {
     let clean_a = a.strip_prefix("chr").unwrap_or(a);

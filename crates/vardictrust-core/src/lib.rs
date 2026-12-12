@@ -6058,12 +6058,6 @@ fn stage_vcf_csi_index(
     stage_vcf_csi_index_with_preflight(readable_vcf, final_vcf, None)
 }
 
-/// Backwards-compatible alias for existing call sites.
-#[deprecated(since = "1.0.10", note = "use create_output_writer")]
-pub fn get_output_writer(config: &config::Config) -> OutputDestination {
-    create_output_writer(config)
-}
-
 /// Writes a single line to the output handle, propagating I/O errors (including BrokenPipe)
 /// so parallel execution terminates promptly without spinning.
 pub fn write_output_line<W: std::io::Write>(
