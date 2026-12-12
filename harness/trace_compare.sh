@@ -45,10 +45,12 @@ cargo run -q --release -p vardictrust -- -z -G "$REF" -f "$AF" -N "$SAMPLE" \
 
 echo ""
 echo "=== Output comparison ==="
+fail=0
 if diff -q "$TMP/java.var" "$TMP/rust.var" > /dev/null 2>&1; then
   echo "OUTPUT: MATCH"
 else
   echo "OUTPUT: MISMATCH"
+  fail=1
   echo "--- Java-only lines (first 10):"
   comm -23 <(sort "$TMP/java.var") <(sort "$TMP/rust.var") | awk 'NR <= 10 { print }'
   echo "--- Rust-only lines (first 10):"
@@ -66,3 +68,5 @@ echo "--- Java realignlgdel events:"
 grep -c "Working Realignlgdel\|Found Realignlgdel\|Found lgdel" "$TMP/java_trace.txt" 2>/dev/null || echo "0"
 echo "--- Rust realignlgdel events:"
 grep -c "Working Realignlgdel\|Found Realignlgdel\|Found lgdel" "$TMP/rust_trace.txt" 2>/dev/null || echo "0"
+
+exit "$fail"

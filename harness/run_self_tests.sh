@@ -51,6 +51,10 @@ while IFS= read -r _t; do
   [ -n "$_t" ] && PY_TESTS+=("$_t")
 done < <(find "$TESTS_DIR" -maxdepth 1 -type f -name "test_*.py" | sort)
 TOTAL_TESTS=$(( ${#SH_TESTS[@]} + ${#PY_TESTS[@]} ))
+if [ "$TOTAL_TESTS" -eq 0 ]; then
+  echo "FAIL: no harness diagnostic tests discovered in $TESTS_DIR" >&2
+  exit 1
+fi
 
 echo "================================================================================"
 echo " VarDictRust v1.3.0 Harness Diagnostic Self-Test Suite"

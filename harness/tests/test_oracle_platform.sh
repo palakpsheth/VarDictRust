@@ -73,5 +73,20 @@ rc5=$?
 [ "$rc5" -eq 0 ] || { echo "FAIL5: expected exit 0 on Linux/x86_64, got $rc5 ($err5)"; fail=1; }
 ! grep -q 'ORACLE-PLATFORM' <<<"$err5" || { echo "FAIL5: unexpected ORACLE-PLATFORM on Linux/x86_64"; fail=1; }
 
+# 6. setup_oracle.sh provisions from benchmarks/env/vardict-oracle.yml (pinned), not an inline package list.
+mkdir -p "$T/condabin"
+cat > "$T/condabin/conda" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CONDA_LOG"
+exit 0
+EOF
+chmod +x "$T/condabin/conda"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CONDA_LOG="$T/conda.log" PATH="$T/condabin:$PATH" bash "$ROOT_DIR/harness/setup_oracle.sh" >/dev/null 2>&1
+grep -q "env create .*-f $ROOT_DIR/benchmarks/env/vardict-oracle.yml" "$T/conda.log" \
+  || { echo "FAIL6: setup_oracle.sh did not create the oracle env from the pinned yml: $(cat "$T/conda.log" 2>/dev/null)"; fail=1; }
+grep -q 'vardict-java=' "$T/conda.log" \
+  && { echo "FAIL6: setup_oracle.sh passed an inline unpinned package list"; fail=1; }
+
 [ "$fail" -eq 0 ] && echo "PASS test_oracle_platform"
 exit "$fail"

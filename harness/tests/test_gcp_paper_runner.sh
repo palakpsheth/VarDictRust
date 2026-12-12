@@ -65,4 +65,15 @@ grep -Fq "stage_verified_sha256" harness/run_stage_6.sh || {
   exit 1
 }
 
+# worker_preflight must refuse a real, non-empty scratch/g4 instead of rm -rf'ing staged data.
+SB="$(mktemp -d)"
+RUNNER="$PWD/harness/gcp_paper_runner.sh"
+mkdir -p "$SB/scratch/g4" "$SB/work"
+echo keep > "$SB/scratch/g4/x"
+( cd "$SB" && WORK_DIR="$SB/work" MIN_DISK_SIZE_GB=0 MIN_DISK_GB=1 EXPECTED_FP=deadbeef \
+    bash -c 'source "$1" --source-only; worker_preflight' _ "$RUNNER" ) >/dev/null 2>&1 || true
+[ -f "$SB/scratch/g4/x" ] || { echo "FAIL test_gcp_paper_runner: worker_preflight deleted a real scratch/g4" >&2; rm -rf "$SB"; exit 1; }
+[ -L "$SB/scratch/g4" ] && { echo "FAIL test_gcp_paper_runner: worker_preflight replaced a real scratch/g4 with a symlink" >&2; rm -rf "$SB"; exit 1; }
+rm -rf "$SB"
+
 echo "PASS test_gcp_paper_runner"

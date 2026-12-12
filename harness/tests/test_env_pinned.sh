@@ -50,4 +50,18 @@ for bad in "ld_impl_linux-64" "libgcc-ng" "gitleaks"; do
   fi
 done
 
+# 5. setup_oracle.sh must provision the oracle env from the pinned yml, never an inline package list.
+grep -q 'vardict-oracle.yml' harness/setup_oracle.sh || {
+  echo "FAIL test_env_pinned: harness/setup_oracle.sh does not use $ORACLE_YML" >&2
+  exit 1
+}
+grep -qE 'conda env (create|update)' harness/setup_oracle.sh || {
+  echo "FAIL test_env_pinned: harness/setup_oracle.sh does not create/update the env from the yml" >&2
+  exit 1
+}
+if grep -qE 'conda create .*vardict-java' harness/setup_oracle.sh; then
+  echo "FAIL test_env_pinned: harness/setup_oracle.sh still installs an inline unpinned package list" >&2
+  exit 1
+fi
+
 echo "PASS test_env_pinned"
