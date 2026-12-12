@@ -76,8 +76,9 @@ def main() -> int:
             f"x\tx\t{rname}\t0\t+\tx\t{pos}\t{pos + n}\tx\t{pos}\t{pos + n}\t{ref_name}\n"
         ).encode(),
     )
-    # Malformed amplicon row (end < start): the parser must not accept an
-    # inverted region (`start > end` tiles to nothing).
+    # Malformed amplicon row (end < start): known Java-parity quirk - the parser
+    # accepts it exactly like VarDictJava's RegionBuilder, and the Region tiles
+    # to nothing downstream.
     write_seed(
         bed / "seed_amp_inverted",
         bytes([14]) + b"chr1\t100\t50\tGENE\t0\t+\t60\t70\n",

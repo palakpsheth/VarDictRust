@@ -336,9 +336,21 @@ fuzz_target!(|data: &[u8]| {
         for segment in segments {
             let mut prev_insert_start: Option<u32> = None;
             for region in segment {
+                // Known Java-parity quirk (documented, not fixed): the amplicon
+                // path accepts rows whose end precedes their start, exactly like
+                // VarDictJava's RegionBuilder; such a Region tiles to nothing
+                // downstream. Keep the ordered-interval invariant for every
+                // well-formed row and only exempt that quirk.
+                let inverted_amp_quirk = region.amplicon.is_some() && region.end.0 < region.start.0;
                 assert!(
-                    region.start.0 >= 1 && region.start.0 <= region.end.0,
-                    "accepted BED region must be a 1-based ordered interval: {}:{}-{}",
+                    region.start.0 >= 1,
+                    "accepted BED region must be 1-based: {}:{}",
+                    region.chr,
+                    region.start.0
+                );
+                assert!(
+                    inverted_amp_quirk || region.start.0 <= region.end.0,
+                    "accepted BED region must be an ordered interval: {}:{}-{}",
                     region.chr,
                     region.start.0,
                     region.end.0
