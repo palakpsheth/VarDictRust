@@ -1555,11 +1555,12 @@ mod hostile_inputs {
             &fa,
             &empty_bam,
         );
-        // Either succeeds after clamping OOB region or returns a clean Parse/Other error, never panicking.
-        let res = run_core_vcf(&cfg);
+        // Inverted (start > end) and past-end regions clamp to the reference: Ok + empty variants.
+        let vcf = run_core_vcf(&cfg).expect("OOB BED regions must clamp, not error");
+        assert!(vcf.contains("#CHROM"));
         assert!(
-            res.is_ok() || matches!(res, Err(VardictError::Parse(_) | VardictError::Other(_))),
-            "unexpected result on OOB BED: {res:?}"
+            extract_variants(&vcf).is_empty(),
+            "OOB BED regions on an empty BAM must yield no variants:\n{vcf}"
         );
     }
 
@@ -1579,7 +1580,7 @@ mod hostile_inputs {
     }
 
     #[test]
-    fn absent_chromosome_skips_cleanly() {
+    fn absent_chromosome_fails_fast_with_parse_error() {
         let dir = TempDir::new().expect("tempdir");
         let chrz_bam = dir.path().join("chrz.bam");
         indexed_bam(
@@ -1592,10 +1593,11 @@ mod hostile_inputs {
         let fa = write_ref(&dir, "chr1", 1000, true);
         let cfg = bed_config(&dir, "chrZ\t50\t200\tG5\n", &fa, &chrz_bam);
 
-        let res = run_core_vcf(&cfg);
+        // A BED region on a contig absent from the reference FASTA fails fast (AGENTS §11: no silent skip).
+        let err = run_core_vcf(&cfg).expect_err("absent reference contig must return Err");
         assert!(
-            res.is_ok() || matches!(res, Err(VardictError::Io(_) | VardictError::Parse(_))),
-            "absent chromosome must return clean result without panicking, got: {res:?}"
+            matches!(&err, VardictError::Parse(msg) if msg.contains("does not contain contig 'chrZ'")),
+            "expected Parse error naming the absent contig, got: {err:?}"
         );
     }
 
@@ -22459,6 +22461,7 @@ mod vcf_all_alleles_and_compat_off {
     ///   somatic PASS false positives on `SRR6109262`, *TP53* R248Q & `VD=1` R175H rescue on
     ///   `SRR6109255`, and `0` `VD=1` PASS calls on raw non-duplex `SampleB_QGN1.raw.bam`.
     #[test]
+    #[ignore = "requires scratch/g4 real data"]
     fn task31_staged_srr6109262_srr6109255_and_sampleb_qgn1_full_bam_hotspot_gate() {
         use std::path::Path;
         use vardictrust_core::config::{OrientationBiasConfig, WorkflowPreset};
@@ -22854,6 +22857,7 @@ mod vcf_all_alleles_and_compat_off {
     ///   3) `COLO829` melanoma UV `SBS7` `C>T` control (`colo829_s1a/s1b/s1c`): `0` somatic PASS SNVs lost;
     ///   4) `Spill == Unspilled` (`max_mem_records = 2`) bit-for-bit identity on `FFX_24h`.
     #[test]
+    #[ignore = "requires scratch/g4 real data"]
     fn task32_staged_seqc2_hcc1395_ffx_timecourse_sampleb_and_colo829_falsification_gate() {
         use flate2::read::GzDecoder;
         use std::collections::{BTreeMap, HashSet};

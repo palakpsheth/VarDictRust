@@ -7,8 +7,9 @@
 //!
 //! The -p amplicon path emits a (null/ref) row at EVERY insert base, so the
 //! old per-base `BTreeMap` materialized one entry per base before any row was
-//! written (measured: 902 MB VmHWM for a 2 Mbp insert in a debug build). The
-//! streaming path must emit all rows with flat working memory.
+//! written (measured: ~225 MB VmHWM for this 500 kbp insert in a debug build,
+//! scaling to ~902 MB at 2 Mbp). The streaming path must emit all rows with
+//! flat working memory.
 //!
 //! Process-wide VmHWM cannot pin this in-suite: parallel test threads pollute
 //! it (measured 315 MB of unrelated-test noise in one full-suite run vs
@@ -132,10 +133,10 @@ fn pileup_stream_huge_interval_bounded_child() {
     );
     assert!(
         parse_field(&stdout, "ELAPSED_MS") < WALL_SECS_CAP * 1000,
-        "2 Mbp -p stream took too long: {stdout}"
+        "{INSERT_LEN} bp -p stream took too long: {stdout}"
     );
     assert!(
         parse_field(&stdout, "PEAK_KB") < PEAK_KB_CAP,
-        "child peak RSS over the 2 Mbp -p stream exceeds the cap (old map: ~902 MB): {stdout}"
+        "child peak RSS over the {INSERT_LEN} bp -p stream exceeds the cap (old map: ~225 MB at this length): {stdout}"
     );
 }
