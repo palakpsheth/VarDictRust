@@ -1,6 +1,6 @@
 # VarDictRust Paper Reproducibility Package (`v1.1.0` Clinical Study & `v1.0.6` Cloud Study)
 
-This package provides a deterministic, single-command reproducibility pipeline for all figures, tables, text statistics, and LinkedIn dissemination assets accompanying the `VarDictRust` evaluation manuscript:
+This package provides a deterministic, single-command pipeline to reproduce every figure, table, text statistic, and LinkedIn asset for the `VarDictRust` evaluation manuscript:
 
 > **"VarDictRust: A Memory-Bounded, Oracle-Equivalent Rust Consolidation of the VarDict Variant-Calling Pipeline for Deep Whole-Genome and Ultra-Low-VAF Sequencing"**
 
@@ -24,7 +24,7 @@ To reproduce every figure, table, compiled manuscript, LinkedIn carousel slide, 
 bash paper/reproduce_all.sh
 ```
 
-This single command automatically:
+This single command:
 
 1. Bootstraps a local Python virtual environment (`.venv`) using `uv` with dependencies from [`paper/requirements.txt`](requirements.txt).
 2. Verifies the SHA-256 hashes and invariants of both committed study bundles against [`benchmarks/gcp-study-v106/SHA256SUMS.tsv`](../benchmarks/gcp-study-v106/SHA256SUMS.tsv) and [`benchmarks/v110-compat-study/SHA256SUMS.tsv`](../benchmarks/v110-compat-study/SHA256SUMS.tsv) without rewriting tracked files (pass `--reaggregate-gcp` to re-extract `benchmarks/gcp-study-v106/` from local raw cells, or `--run-v110-eval` to re-execute all 6 deterministic `v1.1.0` domains locally).
@@ -37,7 +37,7 @@ This single command automatically:
 
 ## 2. Online Reproduction from Raw GCP Cell Artifacts
 
-If you have cloud storage access or wish to re-aggregate directly from raw cell outputs (per-cell stdout logs, `.time` files, `rtg vcfeval` summaries, and `.var` diff receipts):
+If you have cloud storage access, or want to re-aggregate from raw cell outputs (per-cell stdout logs, `.time` files, `rtg vcfeval` summaries, `.var` diff receipts):
 
 ```bash
 # Synchronize raw cell logs from Google Cloud Storage (~250 MB compressed metadata):
@@ -124,7 +124,7 @@ paper/
 
 ## 5. Verification Commands
 
-To run individual test and verification suites without executing the entire pipeline:
+To run individual test and verification suites without the full pipeline:
 
 ```bash
 # 1. Verify committed v1.1.0 deterministic study bundle & 32-switch config.rs alignment:
@@ -150,7 +150,7 @@ python3 harness/sync_evidence_docs.py --check
 ## 6. Preprint (`bioRxiv`) & Journal (*Genome Biology* / *Bioinformatics*) Submission Guide
 
 ### 6.1 Uploadable Asset Bundle
-All camera-ready and editorial-portal submission artifacts are generated deterministically by `bash paper/reproduce_all.sh`:
+`bash paper/reproduce_all.sh` generates every camera-ready and editorial-portal submission artifact deterministically:
 
 - **Typeset Main Manuscript & Supplement PDFs (`bioRxiv` & Initial Peer Review):** [`paper/manuscript.pdf`](manuscript.pdf) (single-file typeset PDF with inline vector figures `Figure 1`–`Figure 9` and `Table 1`–`Table 9`) and [`paper/supplement.pdf`](supplement.pdf) (`Supplementary Methods 1.0–1.8`, `Supplementary Notes 1–3`, and `Supplementary Tables S1–S7`).
 - **Standalone Camera-Ready Vector Figures (`300+` DPI / TrueType Type-42 PDF & Searchable SVG):** [`paper/figures/fig1.pdf`](figures/fig1.pdf)–[`paper/figures/fig9.pdf`](figures/fig9.pdf) and [`paper/figures/fig1.svg`](figures/fig1.svg)–[`paper/figures/fig9.svg`](figures/fig9.svg) (Okabe-Ito colorblind-safe palette).

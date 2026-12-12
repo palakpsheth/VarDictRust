@@ -1,8 +1,6 @@
 # VarDictRust Contributor Guide
 
-Welcome to the **VarDictRust** developer and contributor guide! VarDictRust is an idiomatic, production-grade Rust rewrite of [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3, built under the principles of the [rewrites.bio](https://rewrites.bio) manifesto.
-
-This document serves as the authoritative, standalone manual for developing, testing, benchmarking, and submitting contributions to the VarDictRust codebase.
+This is the contributor guide for **VarDictRust**, an idiomatic Rust rewrite of [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3 built under the [rewrites.bio](https://rewrites.bio) manifesto. It is the authoritative manual for developing, testing, benchmarking, and submitting contributions to the codebase.
 
 ---
 
@@ -29,7 +27,7 @@ All variant calling output on valid genomic inputs must match VarDictJava v1.8.3
 ## 2. Prerequisites & Repository Setup
 
 ### 2.1 Cloning the Repository with Submodules
-VarDictRust relies on the upstream `VarDictJava` test suite as a git submodule:
+The upstream `VarDictJava` test suite is a git submodule:
 ```bash
 # Clone with all submodules initialized:
 git clone --recurse-submodules https://github.com/palakpsheth/VarDictRust.git
@@ -68,7 +66,7 @@ git submodule update --init --recursive
      ```
 
 ### 2.3 The Three-Tier Environment Model (Zero-Virtualenv Architecture)
-VarDictRust enforces a clear separation of toolchains across three distinct environments:
+VarDictRust separates its toolchains into three environments:
 
 | Tier | Environment Scope | Managed By | Specification & Lockfile |
 | :--- | :--- | :--- | :--- |
@@ -102,7 +100,7 @@ cargo build --release
 
 ## 3. Automated Pre-Commit Hook Framework
 
-To catch formatting issues, lint warnings, and accidentally staged secrets before commits enter git history, VarDictRust supports automated pre-commit hooks.
+VarDictRust supports automated pre-commit hooks that catch formatting issues, lint warnings, and accidentally staged secrets before they enter git history.
 
 ### Track A: Zero-Dependency Native Git Hook (Recommended)
 VarDictRust includes a native bash pre-commit hook that requires no Python or pip dependencies:
@@ -134,7 +132,7 @@ pre-commit install
 <a id="agent-skills"></a>
 ### 3.4 Repository-Specific Agent Skills (`.agents/skills/`)
 
-VarDictRust ships four repository-specific [Agent Skills](AGENTS.md#19-repository-specific-agent-skills) under `.agents/skills/` that encode the repository's verification gates, profiling workflows, and release runbooks for both human contributors and AI coding agents:
+VarDictRust ships four repository-specific [Agent Skills](AGENTS.md#19-repository-specific-agent-skills) under `.agents/skills/` that encode its verification gates, profiling workflows, and release runbooks for human contributors and AI coding agents:
 
 | Skill | Path | When to Use & Bundled Tools |
 | :--- | :--- | :--- |
@@ -152,7 +150,7 @@ python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py 
 
 ## 4. Architectural Invariants & Safety
 
-All contributions to `crates/vardictrust-core/` and `crates/vardictrust/` must adhere strictly to the following architectural rules:
+Contributions to `crates/vardictrust-core/` and `crates/vardictrust/` must adhere to these architectural rules:
 
 ### 4.1 Memory Safety & The No-Panic Rule
 - **`#![forbid(unsafe_code)]`:** The core engine crate strictly forbids `unsafe` code.
@@ -178,7 +176,7 @@ All contributions to `crates/vardictrust-core/` and `crates/vardictrust/` must a
 
 ## 5. Testing Hierarchy & Developer Inner Loop
 
-VarDictRust enforces a multi-tiered testing hierarchy designed for fast local iteration and exhaustive verification.
+The multi-tiered testing hierarchy is built for fast local iteration and exhaustive verification.
 
 ```mermaid
 flowchart LR
@@ -219,7 +217,7 @@ bash harness/compare.sh <ref.fa> "tumor.bam|normal.bam" <regions.bed> [sample_na
 ```
 
 ### 5.4 Comprehensive PR Verification (`pr_check.sh` — Tier A Per-PR Gate)
-Before submitting any pull request, run the 6-stage PR validation suite defined in [`harness/pr_check.sh`](harness/README.md#key-scripts--runners):
+Before opening a pull request, run the 6-stage PR validation suite in [`harness/pr_check.sh`](harness/README.md#key-scripts--runners):
 ```bash
 bash harness/pr_check.sh
 ```
@@ -239,7 +237,7 @@ bash harness/acceptance.sh
 ```
 `harness/recertify.sh` refreshes all 15 non-scale evidence JSONs in `benchmarks/evidence/*.json` (reusing pinned `VarDictJava`/`vardictcpp` baselines and cached `rtg vcfeval` truth evaluations), synchronizes the 16-row SHA-256 and fingerprint tables across documentation via `python3 harness/sync_evidence_docs.py`, and executes `bash harness/acceptance.sh` to enforce the 8 acceptance criteria defined in [AGENTS.md §15](AGENTS.md#15-definition-of-done-every-change) and [docs/testing/test-matrix-and-ci-audit.md §2](docs/testing/test-matrix-and-ci-audit.md#2-master-verification-matrix). (`harness/scale_bench.sh` is required only when `bash harness/engine_fingerprint.sh --perf` changed since `benchmarks/evidence/scale.json`.)
 
-Additionally, contributors can execute the diagnostic self-test suite ([Level 6](docs/testing/test-matrix-and-ci-audit.md#level-6-diagnostic-self-tests)) at any time:
+Contributors can run the diagnostic self-test suite ([Level 6](docs/testing/test-matrix-and-ci-audit.md#level-6-diagnostic-self-tests)) at any time:
 ```bash
 bash harness/run_self_tests.sh   # Executes all 42 diagnostic test scripts in <10s
 ```
@@ -282,7 +280,7 @@ Before merging any pull request into `main`:
 
 ## 7. Governance & Repository Policies
 
-Contributors must adhere to the following governance policies:
+The following governance policies apply to all contributions:
 
 ### 7.1 Commit Trailer Hygiene Policy
 - **Strictly Zero `Co-Authored-By` Trailers:** Do **not** include `Co-Authored-By` trailers in commit messages.
