@@ -3,9 +3,9 @@
 # VarDictRust v1.3.0 — Harness Self-Test Runner (harness/run_self_tests.sh)
 # Automated Tier 6 Harness Diagnostic Runner for VarDictRust v1.3.0.
 #
-# Discovers and executes all 39 harness diagnostic scripts (25 shell tests
-# and 14 python test suites in harness/tests/), reporting unified status.
-# Exits 0 only if all 39 tests pass; exits 1 on any failure.
+# Discovers and executes all 42 harness diagnostic scripts (25 shell tests
+# and 17 python test suites in harness/tests/), reporting unified status.
+# Exits 0 only if all 42 tests pass; exits 1 on any failure.
 #
 # Adheres to Host Policy A3:
 # - Minimal CPU overhead (< 10 seconds total runtime)
@@ -51,6 +51,10 @@ while IFS= read -r _t; do
   [ -n "$_t" ] && PY_TESTS+=("$_t")
 done < <(find "$TESTS_DIR" -maxdepth 1 -type f -name "test_*.py" | sort)
 TOTAL_TESTS=$(( ${#SH_TESTS[@]} + ${#PY_TESTS[@]} ))
+if [ "$TOTAL_TESTS" -eq 0 ]; then
+  echo "FAIL: no harness diagnostic tests discovered in $TESTS_DIR" >&2
+  exit 1
+fi
 
 echo "================================================================================"
 echo " VarDictRust v1.3.0 Harness Diagnostic Self-Test Suite"

@@ -1080,6 +1080,68 @@ esac
             self.assertNotEqual(r3.returncode, 0)
             self.assertEqual(int(calls_file.read_text(encoding="utf-8").strip()), 1)
 
+    def test_release_step_is_idempotent(self):
+        """Verify AR-44: a rerun after a partial failure reuses the GitHub Release and re-uploads its assets."""
+        rel_text = (ROOT_DIR / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn('gh release view "$RELEASE_TAG" >/dev/null 2>&1', rel_text)
+        view_pos = rel_text.find('gh release view "$RELEASE_TAG"')
+        create_pos = rel_text.find('gh release create "$RELEASE_TAG"')
+        self.assertNotEqual(create_pos, -1, "release.yml must still create the GitHub Release")
+        self.assertLess(view_pos, create_pos, "gh release create must be guarded by a prior gh release view check")
+        self.assertIn('gh release upload "$RELEASE_TAG" artifacts/* --clobber', rel_text)
+
+    def test_release_has_concurrency(self):
+        """Verify AR-45: release runs are serialized per ref and an in-flight release is never cancelled."""
+        rel_text = (ROOT_DIR / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        try:
+            yaml_mod = importlib.import_module("yaml")
+        except ImportError:
+            yaml_mod = None
+        if yaml_mod is not None:
+            concurrency = (yaml_mod.safe_load(rel_text) or {}).get("concurrency")
+            self.assertEqual(
+                concurrency,
+                {
+                    "group": "release-${{ github.event.inputs.tag || github.ref_name }}",
+                    "cancel-in-progress": False,
+                },
+                "release.yml must serialize tag-push and workflow_dispatch runs of the same tag",
+            )
+        else:
+            self.assertRegex(
+                rel_text,
+                r"(?m)^concurrency:\n"
+                r"  group: release-\$\{\{ github\.event\.inputs\.tag \|\| github\.ref_name \}\}\n"
+                r"  cancel-in-progress: false$",
+                "release.yml must serialize tag-push and workflow_dispatch runs of the same tag",
+            )
+
+    def test_release_guard_checks_ci(self):
+        """Verify AR-45: the release guard refuses to publish a tag commit whose CI has not succeeded."""
+        rel_text = (ROOT_DIR / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        guard_m = re.search(r"      - id: guard\n(.*?)(?=\n      - )", rel_text, re.DOTALL)
+        self.assertIsNotNone(guard_m, "Could not extract release guard step from release.yml")
+        guard = guard_m.group(1)
+        plan_m = re.search(r"^  plan:\n(.*?)^    steps:", rel_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(plan_m, "Could not extract plan job from release.yml")
+        self.assertIn(
+            "actions: read",
+            plan_m.group(1),
+            "plan job needs actions: read for the CI-status lookup",
+        )
+        ci_lines = [ln for ln in guard.splitlines() if "check-runs" in ln or "actions/workflows/ci.yml/runs" in ln]
+        self.assertTrue(ci_lines, "release guard must query CI status for the tag commit")
+        self.assertTrue(any("TAG_COMMIT" in ln for ln in ci_lines), "CI status lookup must be keyed on TAG_COMMIT")
+        self.assertRegex(guard, r'if \[ "\$[A-Z_]+" != "success" \]')
+        self.assertIn("exit 1", guard)
+        for kept in (
+            'git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main',
+            "DISALLOWED_DIFF=",
+            "check_release_consistency.py --version",
+            "harness/perf_budget.py",
+        ):
+            self.assertIn(kept, guard, f"release guard must keep existing check {kept!r}")
+
     def test_configure_github_repo_tag_ruleset_and_lockout_rollback(self):
         """Verify SEC-12b: configure_github_repo.py --dry-run, refs/tags/v* ruleset 24867690, and lockout rollback."""
         cfg_script = ROOT_DIR / "harness" / "configure_github_repo.py"
@@ -1315,12 +1377,14 @@ esac
         res_409 = mod.configure_codeql_default_setup(dry_run=False)
         self.assertEqual(res_409["state"], "configured")
 
-    def test_all_six_workflows_declare_explicit_job_timeouts(self):
-        """Verify AR-5: every job across all 6 .github/workflows/*.yml files declares an integer timeout-minutes."""
+    def test_all_seven_workflows_declare_explicit_job_timeouts(self):
+        """Verify AR-5: every job across all 7 .github/workflows/*.yml files declares an integer timeout-minutes."""
         workflows_dir = ROOT_DIR / ".github" / "workflows"
         expected_timeouts = {
+            "arm-musl.yml": {"arm-musl": 45},
             "ci.yml": {
                 "build-and-test": 45,
+                "msrv": 20,
                 "cross-arch-digests": 25,
                 "cross-arch-determinism": 10,
             },

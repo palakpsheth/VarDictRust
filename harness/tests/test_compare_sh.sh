@@ -121,4 +121,27 @@ for n in 1 2; do PATH="$T/gs2bin:$PATH" KEEP_DIR="$T/gs2-$n" MIN_VARIANTS=1 bash
 grep -q '^cpp_chunk=' "$T/gs2-2/cpp.err" || { echo "FAIL GS2 cpp.err lost cpp_chunk on a hit"; fail=1; }
 python3 -c "import json;d=json.load(open('$T/gs2-2/extra.json'));assert d['cpp_chunk']=='50000', d;assert d['golden']['hit']>=2, d['golden']" || { echo "FAIL GS2 extra.json"; fail=1; }
 [ -s "$T/gs2-2/cpp.time" ] || { echo "FAIL GS2 cpp.time not replayed"; fail=1; }
+# TC1/TC2: trace_compare.sh must propagate the OUTPUT verdict in its exit status (fail-open regression).
+mkdir -p "$T/tcbin"
+cat > "$T/tcbin/conda" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in
+    */java.var) printf '%s\n' "${TC_JAVA_ROW:-JAVA_ROW}" > "$a" ;;
+    */java_trace.txt) : > "$a" ;;
+  esac
+done
+EOF
+cat > "$T/tcbin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${TC_RUST_ROW:-RUST_ROW}"
+EOF
+chmod +x "$T/tcbin/conda" "$T/tcbin/cargo"
+out1=$(PATH="$T/tcbin:$PATH" bash harness/trace_compare.sh fixtures/micro/micro.ref.fa fixtures/micro/micro.bam fixtures/micro/micro.bed S 2>&1); rc1=$?
+[ $rc1 -ne 0 ] || { echo "FAIL TC1 trace_compare rc=0 on OUTPUT MISMATCH"; fail=1; }
+grep -q '^OUTPUT: MISMATCH' <<<"$out1" || { echo "FAIL TC1 no OUTPUT MISMATCH"; fail=1; }
+out2=$(TC_RUST_ROW=JAVA_ROW PATH="$T/tcbin:$PATH" bash harness/trace_compare.sh fixtures/micro/micro.ref.fa fixtures/micro/micro.bam fixtures/micro/micro.bed S 2>&1); rc2=$?
+[ $rc2 -eq 0 ] || { echo "FAIL TC2 trace_compare rc=$rc2 on OUTPUT MATCH"; fail=1; }
+grep -q '^OUTPUT: MATCH' <<<"$out2" || { echo "FAIL TC2 no OUTPUT MATCH"; fail=1; }
+
 [ $fail -eq 0 ] && echo "PASS test_compare_sh"; exit $fail

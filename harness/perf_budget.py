@@ -23,14 +23,16 @@ import re
 import sys
 
 
-SUITE_NAMES = frozenset([
-    "extended_coverage",
-    "extended-coverage-tier2",
-    "multimodal_slices",
-    "multimodal-slices-tier2",
-    "cram_parity",
-    "hg008-cram-twin",
-])
+SUITE_NAMES = frozenset(
+    [
+        "extended_coverage",
+        "extended-coverage-tier2",
+        "multimodal_slices",
+        "multimodal-slices-tier2",
+        "cram_parity",
+        "hg008-cram-twin",
+    ]
+)
 
 
 def secs(w: object) -> float:
@@ -110,7 +112,11 @@ def resolve_target_path(name, curr_dir, explicit_dir=False):
     p = pathlib.Path(name)
     if not explicit_dir and p.is_file():
         return p.stem if p.suffix == ".json" else p.name, p
-    leaf = p.name if p.suffix == ".json" else (name if name.endswith(".json") else f"{name}.json")
+    leaf = (
+        p.name
+        if p.suffix == ".json"
+        else (name if name.endswith(".json") else f"{name}.json")
+    )
     stem = pathlib.Path(leaf).stem
     cand1 = curr_dir / leaf
     if cand1.is_file() or explicit_dir:
@@ -131,7 +137,11 @@ def main():
     args = parser.parse_args()
 
     explicit_curr = args.current is not None
-    curr_dir = pathlib.Path(args.current) if explicit_curr else pathlib.Path("benchmarks/evidence")
+    curr_dir = (
+        pathlib.Path(args.current)
+        if explicit_curr
+        else pathlib.Path("benchmarks/evidence")
+    )
     base_dir = pathlib.Path(args.baseline) if args.baseline else None
     cpp_default, cpp_overrides = parse_vs_cpp(args.vs_cpp)
 
@@ -146,7 +156,10 @@ def main():
     elif explicit_curr:
         for auto_suite in ("extended_coverage", "multimodal_slices", "cram_parity"):
             if (curr_dir / f"{auto_suite}.json").is_file():
-                if auto_suite not in target_list and f"{auto_suite}.json" not in target_list:
+                if (
+                    auto_suite not in target_list
+                    and f"{auto_suite}.json" not in target_list
+                ):
                     target_list.append(auto_suite)
 
     rows = {}
@@ -172,7 +185,11 @@ def main():
             or "rust_cram_wall_s" in extra
             or "modalities" in d
             or "slices" in d
-            or (j is None and r is None and ("rust_wall_s" in d or ("result" in d and "rust_exit" in d)))
+            or (
+                j is None
+                and r is None
+                and ("rust_wall_s" in d or ("result" in d and "rust_exit" in d))
+            )
         )
 
         p = True
@@ -201,12 +218,18 @@ def main():
                 p = False
             for mod_info in d["modalities"].values():
                 if isinstance(mod_info, dict):
-                    if mod_info.get("result") != "MATCH" or int(mod_info.get("rust_exit", 0)) != 0:
+                    if (
+                        mod_info.get("result") != "MATCH"
+                        or int(mod_info.get("rust_exit", 0)) != 0
+                    ):
                         p = False
         if isinstance(d.get("slices"), dict):
             for sl_info in d["slices"].values():
                 if isinstance(sl_info, dict):
-                    if sl_info.get("result", "MATCH") != "MATCH" or int(sl_info.get("rust_exit", 0)) != 0:
+                    if (
+                        sl_info.get("result", "MATCH") != "MATCH"
+                        or int(sl_info.get("rust_exit", 0)) != 0
+                    ):
                         p = False
         if d.get("total_slices") is not None and d.get("slices_passed") is not None:
             if int(d["slices_passed"]) != int(d["total_slices"]):
@@ -214,7 +237,17 @@ def main():
 
         # 3. Check Java vs Rust wall & RSS when standard benchmark or java_time/rust_time present
         if not is_suite_schema or (j is not None and r is not None):
-            if not j or not r or None in (j.get("wall"), r.get("wall"), j.get("max_rss_kb"), r.get("max_rss_kb")):
+            if (
+                not j
+                or not r
+                or None
+                in (
+                    j.get("wall"),
+                    r.get("wall"),
+                    j.get("max_rss_kb"),
+                    r.get("max_rss_kb"),
+                )
+            ):
                 sys.exit(f"perf_budget: {n} lacks java/rust timing")
             try:
                 jw, rw = secs(j["wall"]), secs(r["wall"])
@@ -236,13 +269,15 @@ def main():
             }
             c = d.get("cpp_time")
             skip_r = str(extra.get("cpp_skip_reason") or "")
-            non_exec = skip_r.startswith((
-                "disabled via CPP_SKIP",
-                "conda not on PATH",
-                "vardictcpp not available",
-                "vardictcpp unavailable",
-                "engine failure",
-            ))
+            non_exec = skip_r.startswith(
+                (
+                    "disabled via CPP_SKIP",
+                    "conda not on PATH",
+                    "vardictcpp not available",
+                    "vardictcpp unavailable",
+                    "engine failure",
+                )
+            )
             if (
                 c
                 and c.get("exit") == "0"
@@ -251,14 +286,21 @@ def main():
                 and not non_exec
             ):
                 cw, cm = secs(c["wall"]), int(c["max_rss_kb"])
-                row.update({
-                    "cpp_wall_s": cw,
-                    "cpp_maxrss_kb": cm,
-                    "cpp_wall_ratio": round(cw / jw, 4),
-                    "cpp_rss_ratio": round(cm / jm, 4),
-                })
+                row.update(
+                    {
+                        "cpp_wall_s": cw,
+                        "cpp_maxrss_kb": cm,
+                        "cpp_wall_ratio": round(cw / jw, 4),
+                        "cpp_rss_ratio": round(cm / jm, 4),
+                    }
+                )
                 cpp_lim = cpp_overrides.get(n, cpp_default)
-                if cpp_lim is not None and not n.startswith("amplicon") and rw >= 0.05 and cw > 0:
+                if (
+                    cpp_lim is not None
+                    and not n.startswith("amplicon")
+                    and rw >= 0.05
+                    and cw > 0
+                ):
                     row["rust_vs_cpp_wall_ratio"] = round(rw / cw, 4)
                     if (rw / cw) > cpp_lim:
                         p = False
@@ -270,7 +312,9 @@ def main():
             row = {
                 "evidence_fingerprint": d.get("fingerprint", ""),
                 "result": res_val,
-                "rust_exit": int(d.get("rust_exit", 0)) if d.get("rust_exit") is not None else 0,
+                "rust_exit": int(d.get("rust_exit", 0))
+                if d.get("rust_exit") is not None
+                else 0,
                 "pass": p,
             }
             if rw is not None:
@@ -288,7 +332,11 @@ def main():
         if bam_w is None and isinstance(r, dict) and r.get("wall") is not None:
             bam_w = secs(r["wall"])
         cram_w = d.get("rust_cram_wall_s", extra.get("rust_cram_wall_s"))
-        if cram_w is None and isinstance(rc_time, dict) and rc_time.get("wall") is not None:
+        if (
+            cram_w is None
+            and isinstance(rc_time, dict)
+            and rc_time.get("wall") is not None
+        ):
             cram_w = secs(rc_time["wall"])
         if bam_w is not None and cram_w is not None:
             bam_wf, cram_wf = float(bam_w), float(cram_w)
@@ -305,9 +353,8 @@ def main():
         if base_dir is not None:
             _, bpath = resolve_target_path(n, base_dir, explicit_dir=True)
             if not bpath.is_file():
-                if n not in SUITE_NAMES:
-                    row["baseline_error"] = f"missing baseline file {bpath}"
-                    p = False
+                row["baseline_error"] = f"missing baseline file {bpath}"
+                p = False
             else:
                 with open(bpath, "r", encoding="utf-8") as bfh:
                     bd = json.load(bfh)
@@ -332,7 +379,13 @@ def main():
         ok = ok and p
         rows[n] = row
 
-    print(json.dumps({"budget": "rust<=java wall and peak RSS (A9)", "runs": rows, "pass": ok}, indent=2, sort_keys=True))
+    print(
+        json.dumps(
+            {"budget": "rust<=java wall and peak RSS (A9)", "runs": rows, "pass": ok},
+            indent=2,
+            sort_keys=True,
+        )
+    )
     sys.exit(0 if ok else 1)
 
 

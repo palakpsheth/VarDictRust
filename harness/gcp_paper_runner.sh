@@ -540,6 +540,10 @@ worker_preflight() {
   ensure_safe_work_dir
   mkdir -p "$WORK_DIR/data/g4" "$WORK_DIR/cells" scratch
   if [ ! -L scratch/g4 ]; then
+    if [ -d scratch/g4 ] && [ -n "$(ls -A scratch/g4 2>/dev/null)" ]; then
+      echo "FATAL: scratch/g4 is a real non-empty directory; refusing to replace it with a symlink to $WORK_DIR/data/g4" >&2
+      exit 2
+    fi
     rm -rf scratch/g4
     ln -sfn "$WORK_DIR/data/g4" scratch/g4
   fi
