@@ -3,7 +3,7 @@
 **Authoritative Technical Reference — Seven-Level Test Architecture & Verification Matrix**  
 **Governing Standard:** [rewrites.bio](https://rewrites.bio) Manifesto (§0 Evidence Before Completion, §0b Integrity, §5 Default `--compat=vardictjava` Parity on Valid Inputs + Opt-In `--compat=off` Diff-Confinement)  
 **Target Release:** VarDictRust v1.3.0 (`release/v1.3.0`)  
-**Certified Release Engine Fingerprint:** `1bb02714d94ebdaa` (Certified Invariant)  
+**Certified Release Engine Fingerprint:** `1bb02754d94ebdaa` (Certified Invariant)  
 **Repository:** [https://github.com/palakpsheth/VarDictRust](https://github.com/palakpsheth/VarDictRust)  
 **Author / Maintainer:** [Palak Sheth](https://www.linkedin.com/in/palak-p-sheth/) <palakpsheth@gmail.com>  
 **Companion Report:** [`docs/validation/omnibus-empirical-validation.md`](../validation/omnibus-empirical-validation.md) (Biological Truth & Empirical Parity)  
@@ -18,7 +18,7 @@ This architecture operates on two complementary pillars:
 - **Pillar A (Biological Parity & Empirical Truth):** Documented in the [Omnibus Master Empirical Validation Report](../validation/omnibus-empirical-validation.md), verifying variant-level concordance against gold-standard consortium benchmarks (NIST GIAB, FDA SEQC2, Hartwig) across GRCh38 and GRCh37.
 - **Pillar B (Engineering Mechanics & Verification Pipeline):** Documented in this report, establishing the software testing hierarchy, developer feedback loops, crash resilience corpus, statistical invariants, continuous performance budgets, and SLSA-attested CI/CD workflows.
 
-Across all testing layers, VarDictRust executes **981 automated Cargo workspace tests** ([Level 1](#level-1): Unit & Component Tests), **92 integration regression testcases** ([Level 2](#level-2): Upstream Integration Regression Corpus), **17 differential parity benchmarks** ([Level 3](#level-3): Dual-Engine Differential Parity Testing), **16 committed evidence JSONs** (spanning differential parity, robustness twins, truth concordance, performance budgets, and musl packaging), **5 ground truth concordance evaluations** via `rtg vcfeval` ([Level 4](#level-4): Ground Truth Concordance Benchmarking, all certified EQUAL), **5 continuous performance budgets** ([Level 5](#level-5): Performance & Memory Budgets), **42 diagnostic self-tests** ([Level 6](#level-6): Diagnostic Self-Tests), and **automated pre-PR and release acceptance compound gates** ([Level 7](#level-7): Pre-PR & Release Acceptance Compound Gates) alongside **7 automated cloud CI/CD pipelines**.
+Across all testing layers, VarDictRust executes **1028 automated Cargo workspace tests** ([Level 1](#level-1): Unit & Component Tests), **92 integration regression testcases** ([Level 2](#level-2): Upstream Integration Regression Corpus), **17 differential parity benchmarks** ([Level 3](#level-3): Dual-Engine Differential Parity Testing), **16 committed evidence JSONs** (spanning differential parity, robustness twins, truth concordance, performance budgets, and musl packaging), **5 ground truth concordance evaluations** via `rtg vcfeval` ([Level 4](#level-4): Ground Truth Concordance Benchmarking, all certified EQUAL), **5 continuous performance budgets** ([Level 5](#level-5): Performance & Memory Budgets), **42 diagnostic self-tests** ([Level 6](#level-6): Diagnostic Self-Tests), and **automated pre-PR and release acceptance compound gates** ([Level 7](#level-7): Pre-PR & Release Acceptance Compound Gates) alongside **7 automated cloud CI/CD pipelines**.
 
 ```mermaid
 flowchart TD
@@ -30,8 +30,8 @@ flowchart TD
         P1 & P2 -->|Checks| P_Leak["gitleaks protect --staged"]
     end
 
-    subgraph Level1 ["Level 1: Unit & Component Tests (981 Total)"]
-        C_Core["crates/vardictrust-core (714 lib + 110 corpus_parity + 76 engine_behavior + 2 amplicon_stream_mem + 3 cram_stack tests)"]
+    subgraph Level1 ["Level 1: Unit & Component Tests (1028 Total)"]
+        C_Core["crates/vardictrust-core (754 lib + 110 corpus_parity + 76 engine_behavior + 2 amplicon_stream_mem + 3 cram_stack tests)"]
         C_CLI["crates/vardictrust (39 cli tests)"]
         C_Prof["crates/vardictrust/tests/profile_smoke.rs (3 tests)"]
         C_Rob["crates/vardictrust/tests/robustness.rs (33 tests)"]
@@ -132,7 +132,7 @@ The table below summarizes the complete testing inventory executed across the de
 | :---: | :--- | :--- | :---: | :--- | :--- | :---: |
 | **Pre** | **Pre-Commit Hook (Track A)** | `.githooks/pre-commit` | 3 checks | `git commit` (local) | fmt, clippy, gitleaks clean | $<3\text{ s}$ |
 | **Pre** | **Pre-Commit Hook (Track B)** | `.pre-commit-config.yaml` | 7 hooks | `git commit` (local) | yaml, toml, EOF, whitespace, gitleaks, cargo-fmt, cargo-clippy | $<4\text{ s}$ |
-| **1** | [**Level 1: Core Library Tests**](#level-1) | `crates/vardictrust-core/src/` | 714 tests | `cargo test -p vardictrust-core --lib` | 0 failures, 0 panics | $\sim 2\text{ s}$ |
+| **1** | [**Level 1: Core Library Tests**](#level-1) | `crates/vardictrust-core/src/` | 754 tests | `cargo test -p vardictrust-core --lib` | 0 failures, 0 panics | $\sim 2\text{ s}$ |
 | **1** | [**Level 1: Corpus & Modality Parity**](#level-1) | `crates/vardictrust-core/tests/corpus_parity.rs` | 110 tests | `cargo test -p vardictrust-core --test corpus_parity` | 92-corpus + 17 modalities + manifest PASS | $\sim 1.5\text{ s}$ |
 | **1** | [**Level 1: Engine Behavior & Hostile Inputs**](#level-1) | `crates/vardictrust-core/tests/engine_behavior.rs` | 76 tests | `cargo test -p vardictrust-core --test engine_behavior` | CRAM, Fisher, SVs, filters, hostile inputs, tiled conservation, Perl `-A`/`-f`, all 56 `COMPAT_OFF` switches (`(only_i, loo_i)` 4-law matrix, `--compat=v1.1\|v1.2\|v1.3`, split-tile seam/spill, portable `BAM==CRAM`, acrocentric `--csi`, Wave-7/Wave-8 real-BAM confinement, `Switch 42` `fgumi`/`DRAGEN`/`UMI-tools` per-base duplex/MI interop, `Switch 46` `MSI12`/LOH, `Switch 49` SV/BND `bcftools concat/norm` interop, `Switch 50` `tile_span_100k` dynamic SV halo, `Switch 51` `consensus_n_exempt_with_include_n` `-K` consensus-`'N'` exemption, `Switch 52` `complex_non_conflicting_ref_depth` Complex/MNV `M_conflict` ref sweep, `Switch 53` `pileup_left_align_sort_and_seam` `-p` monotonic sort & seam dedup, `Switch 54` `cigar_rescue_anchored_dual_sclip`, `Switch 55` `cigar_mnv_no_plus5_qcliff`, `Switch 56` `somatic_is_noise_indel_strong`), `--hotspot` `Policy B` somatic rescue, learned `NetAsym` MAP EM `--orientation-bias`, `SA:Z` SV chaining & foldback-hairpin rejection, `HP:i`/`PS:i` `HapBias`, `--methylation` cis-CpG ASM/DMR, `--noise-model` `PolymerNoise`, `--preset wgs\|wes\|amplicon\|ctdna\|hifi\|ont`, `-sp`, `AstraZeneca-NGS/VarDict#172`, `AstraZeneca-NGS/VarDictJava#393` & `AstraZeneca-NGS/VarDictJava#378` PASS | $\sim 1.0\text{ s}$ |
 | **1** | [**Level 1: Amplicon Streaming Memory**](#level-1) | `crates/vardictrust-core/tests/amplicon_stream_mem.rs` | 2 tests | `cargo test -p vardictrust-core --test amplicon_stream_mem` | Bounded memory on huge BED intervals | $\sim 0.2\text{ s}$ |
@@ -170,13 +170,13 @@ The table below summarizes the complete testing inventory executed across the de
 
 <a id="level-1"></a>
 <a id="level-1-unit--component-tests-208-total"></a>
-## 3. Level 1: Unit & Component Tests (981 Cargo Workspace Tests & `> 90%` Line Coverage)
+## 3. Level 1: Unit & Component Tests (1028 Cargo Workspace Tests & `> 90%` Line Coverage)
 
-Executing `cargo test --workspace` validates **981 tests** across `crates/vardictrust-core`, `crates/vardictrust`, and integration test suites (enforcing **`> 90%` Rust line coverage** via `cargo llvm-cov report --ignore-filename-regex '(^|/)tests/' --fail-under-lines 90`):
+Executing `cargo test --workspace` validates **1028 tests** across `crates/vardictrust-core`, `crates/vardictrust`, and integration test suites (enforcing **`> 90%` Rust line coverage** via `cargo llvm-cov report --ignore-filename-regex '(^|/)tests/' --fail-under-lines 90`):
 
-### 3.1 `crates/vardictrust-core` (714 Library Tests + 191 Integration Tests)
+### 3.1 `crates/vardictrust-core` (754 Library Tests + 191 Integration Tests)
 
-The core variant calling engine enforces `#![forbid(unsafe_code)]` and zero unhandled panics. Its 714 library unit tests, 110 corpus and modality parity tests, 76 engine behavior tests, 2 amplicon streaming memory tests, and 3 CRAM stack integration tests are partitioned across the following modules:
+The core variant calling engine enforces `#![forbid(unsafe_code)]` and zero unhandled panics. Its 754 library unit tests, 110 corpus and modality parity tests, 76 engine behavior tests, 2 amplicon streaming memory tests, and 3 CRAM stack integration tests are partitioned across the following modules:
 
 1. **Output Formatting & Tables (`output/` — 90 tests):**
    - `output::table` (32 tests): verifies column schema counts (Simple 36/38, Amplicon 38/40, Somatic 55/61 `*_append` & `*_into`), `TableModeStyle` mode-specific float/precision quirk conservation (`ar09_table_mode_style_preserves_all_four_vardictjava_quirks`), `COMPAT_OFF` `exact_binary_half_even` binary tie rounding (`±5e-{4,5,6,9}`) and `continuous_pstd_qstd` sample SD rendering, raw float formatting vs banker's rounding, null-record row rendering for `-p` mode, and header generation.
@@ -319,24 +319,24 @@ VarDictRust maintains **16 committed, cryptographically fingerprinted evidence f
 
 | Benchmark Target | Evidence JSON | Modality / Assay | Variant Count | Gate Status | Certified Invariant Fingerprint |
 | :--- | :--- | :--- | :---: | :---: | :---: |
-| **Synthetic Micro** | *In-line execution* | Simple Germline (Synthetic) | 2 | **MATCH** | `1bb02714d94ebdaa` |
-| **10 Standard Slices** | *In-line execution* (`s1a`–`s9`) | Germline / Somatic Slices | 100+ | **MATCH** | `1bb02714d94ebdaa` |
-| **GIAB HG008 Somatic** | [`hg008-tier2.json`](../../benchmarks/evidence/hg008-tier2.json) | Somatic Paired WGS (PDAC) | 18,426 | **MATCH** | `1bb02714d94ebdaa` |
-| **GIAB HG008 CRAM Twin**| [`hg008-cram-twin.json`](../../benchmarks/evidence/hg008-cram-twin.json) | CRAM vs BAM Twin Parity | 18,426 | **MATCH** | `1bb02714d94ebdaa` |
-| **SEQC2 Somatic Exome** | [`seqc2-exome-tier2.json`](../../benchmarks/evidence/seqc2-exome-tier2.json) | Somatic Paired WES (HCC1395) | 623,444 | **MATCH** | `1bb02714d94ebdaa` |
-| **SEQC2 Somatic Slices**| [`seqc2-slices-tier2.json`](../../benchmarks/evidence/seqc2-slices-tier2.json) | Multi-Chr Slices (chr1-21) | 4,151 | **MATCH** | `1bb02714d94ebdaa` |
-| **GIAB HG002 Germline** | [`hg002-tier2.json`](../../benchmarks/evidence/hg002-tier2.json) | Germline WGS (chr20 20 Mbp) | 227,562 | **MATCH** | `1bb02714d94ebdaa` |
-| **Targeted Amplicon** | [`amplicon-tier2.json`](../../benchmarks/evidence/amplicon-tier2.json) | Overlapping Primer Panel | 2 | **MATCH** | `1bb02714d94ebdaa` |
-| **Extended Modalities** | [`extended-coverage-tier2.json`](../../benchmarks/evidence/extended-coverage-tier2.json) | 17 Modes (RNA, SVs, All Supported Flags) | 4,977 | **MATCH** | `1bb02714d94ebdaa` |
-| **Multi-Modal Slices** | [`multimodal-slices-tier2.json`](../../benchmarks/evidence/multimodal-slices-tier2.json) | 18 Slices across 6 Cohorts | 1,129 | **MATCH** | `1bb02714d94ebdaa` |
-| **GIAB HG002 Truth** | [`hg002-truth.json`](../../benchmarks/evidence/hg002-truth.json) | NIST v4.2.1 High-Confidence | $F_1 = 0.9699$ at optimal QUAL (raw $0.6622$) | **EQUAL** | `1bb02714d94ebdaa` |
-| **SEQC2 Somatic Truth** | [`seqc2-truth.json`](../../benchmarks/evidence/seqc2-truth.json) | SEQC2 v1.2.1 Somatic Truth | $F_1 = 0.1555$ | **EQUAL** | `1bb02714d94ebdaa` |
-| **GIAB HG008 Truth** | [`hg008-truth.json`](../../benchmarks/evidence/hg008-truth.json) | NIST Draft v0.3 Somatic Truth | $F_1 = 0.3856$ | **EQUAL** | `1bb02714d94ebdaa` |
-| **GIAB HG005 Truth** | [`hg005-truth.json`](../../benchmarks/evidence/hg005-truth.json) | NIST v4.2.1 Han Chinese WGS | $F_1 = 0.9667$ at optimal QUAL (raw $0.9508$) | **EQUAL** | `1bb02714d94ebdaa` |
-| **GIAB NA24385 b37 Truth** | [`na24385-b37-truth.json`](../../benchmarks/evidence/na24385-b37-truth.json) | NIST v4.2.1 Ashkenazi Son b37 | $F_1 = 1.0000$ at optimal QUAL (raw $0.1099$) | **EQUAL** | `1bb02714d94ebdaa` |
-| **Chr1 Scale Benchmark**| [`scale.json`](../../benchmarks/evidence/scale.json) | Chromosome 1 Full Scaling | $S_8 = 4.00\times$, RSS $1.33\times$ | **PASS** | `1bb02714d94ebdaa` |
-| **Continuous Perf Budget**| [`perf-budget.json`](../../benchmarks/evidence/perf-budget.json) | 5 Target Workload Regression | Wall/RAM gates | **PASS** | `1bb02714d94ebdaa` |
-| **Musl CI Distribution** | [`musl-ci.json`](../../benchmarks/evidence/musl-ci.json) | Static PIE Linux Packaging | Byte identity | **PASS** | `1bb02714d94ebdaa` |
+| **Synthetic Micro** | *In-line execution* | Simple Germline (Synthetic) | 2 | **MATCH** | `1bb02754d94ebdaa` |
+| **10 Standard Slices** | *In-line execution* (`s1a`–`s9`) | Germline / Somatic Slices | 100+ | **MATCH** | `1bb02754d94ebdaa` |
+| **GIAB HG008 Somatic** | [`hg008-tier2.json`](../../benchmarks/evidence/hg008-tier2.json) | Somatic Paired WGS (PDAC) | 18,426 | **MATCH** | `1bb02754d94ebdaa` |
+| **GIAB HG008 CRAM Twin**| [`hg008-cram-twin.json`](../../benchmarks/evidence/hg008-cram-twin.json) | CRAM vs BAM Twin Parity | 18,426 | **MATCH** | `1bb02754d94ebdaa` |
+| **SEQC2 Somatic Exome** | [`seqc2-exome-tier2.json`](../../benchmarks/evidence/seqc2-exome-tier2.json) | Somatic Paired WES (HCC1395) | 623,444 | **MATCH** | `1bb02754d94ebdaa` |
+| **SEQC2 Somatic Slices**| [`seqc2-slices-tier2.json`](../../benchmarks/evidence/seqc2-slices-tier2.json) | Multi-Chr Slices (chr1-21) | 4,151 | **MATCH** | `1bb02754d94ebdaa` |
+| **GIAB HG002 Germline** | [`hg002-tier2.json`](../../benchmarks/evidence/hg002-tier2.json) | Germline WGS (chr20 20 Mbp) | 227,562 | **MATCH** | `1bb02754d94ebdaa` |
+| **Targeted Amplicon** | [`amplicon-tier2.json`](../../benchmarks/evidence/amplicon-tier2.json) | Overlapping Primer Panel | 2 | **MATCH** | `1bb02754d94ebdaa` |
+| **Extended Modalities** | [`extended-coverage-tier2.json`](../../benchmarks/evidence/extended-coverage-tier2.json) | 17 Modes (RNA, SVs, All Supported Flags) | 4,977 | **MATCH** | `1bb02754d94ebdaa` |
+| **Multi-Modal Slices** | [`multimodal-slices-tier2.json`](../../benchmarks/evidence/multimodal-slices-tier2.json) | 18 Slices across 6 Cohorts | 1,129 | **MATCH** | `1bb02754d94ebdaa` |
+| **GIAB HG002 Truth** | [`hg002-truth.json`](../../benchmarks/evidence/hg002-truth.json) | NIST v4.2.1 High-Confidence | $F_1 = 0.9699$ at optimal QUAL (raw $0.6622$) | **EQUAL** | `1bb02754d94ebdaa` |
+| **SEQC2 Somatic Truth** | [`seqc2-truth.json`](../../benchmarks/evidence/seqc2-truth.json) | SEQC2 v1.2.1 Somatic Truth | $F_1 = 0.1555$ | **EQUAL** | `1bb02754d94ebdaa` |
+| **GIAB HG008 Truth** | [`hg008-truth.json`](../../benchmarks/evidence/hg008-truth.json) | NIST Draft v0.3 Somatic Truth | $F_1 = 0.3856$ | **EQUAL** | `1bb02754d94ebdaa` |
+| **GIAB HG005 Truth** | [`hg005-truth.json`](../../benchmarks/evidence/hg005-truth.json) | NIST v4.2.1 Han Chinese WGS | $F_1 = 0.9667$ at optimal QUAL (raw $0.9508$) | **EQUAL** | `1bb02754d94ebdaa` |
+| **GIAB NA24385 b37 Truth** | [`na24385-b37-truth.json`](../../benchmarks/evidence/na24385-b37-truth.json) | NIST v4.2.1 Ashkenazi Son b37 | $F_1 = 1.0000$ at optimal QUAL (raw $0.1099$) | **EQUAL** | `1bb02754d94ebdaa` |
+| **Chr1 Scale Benchmark**| [`scale.json`](../../benchmarks/evidence/scale.json) | Chromosome 1 Full Scaling | $S_8 = 4.00\times$, RSS $1.33\times$ | **PASS** | `1bb02754d94ebdaa` |
+| **Continuous Perf Budget**| [`perf-budget.json`](../../benchmarks/evidence/perf-budget.json) | 5 Target Workload Regression | Wall/RAM gates | **PASS** | `1bb02754d94ebdaa` |
+| **Musl CI Distribution** | [`musl-ci.json`](../../benchmarks/evidence/musl-ci.json) | Static PIE Linux Packaging | Byte identity | **PASS** | `1bb02754d94ebdaa` |
 
 ### Store-Served Oracle Baselines & Golden Provenance
 
@@ -456,7 +456,7 @@ The runner dynamically discovers and executes:
 Level 7 aggregates all lower levels into a two-tier verification lifecycle separating rapid per-PR verification from release-cut evidence certification:
 
 1. **Inner Developer Loop ([`harness/rgate.sh`](../../harness/rgate.sh)):** Fast-feedback developer loop (<15s) running formatting, Clippy, workspace tests, 92-fixture corpus (8 workers), and parallel micro/slice differential validation.
-2. **Tier A — Pre-PR Regression Gate ([`harness/pr_check.sh`](../../harness/pr_check.sh)):** Mandatory 6-stage per-PR gate running Hygiene (981 workspace tests) plus the 9-target `crates/vardictrust-core/fuzz` compile check, Crash Robustness, Level 2 Corpus (91/1 signature across 8 workers), Level 3 Parity (`micro`, `s1a..s9`, 17-modality extended coverage `--no-record`, zero-JVM portable CI invariant gate [`harness/run_portable_invariants.sh`](../../harness/run_portable_invariants.sh) including the Tier-1 portable 4-quadrant confusion-matrix ratchet, git anti-tamper monotonicity check `harness/confusion_ratchet.py --verify-git-monotonic origin/main`, 18-slice multimodal suite `--no-record`), Level 5 Performance Budget, and Security & Supply-Chain Hygiene (`gitleaks`, `cargo deny --all-features check advisories licenses bans sources`, and `cargo audit`) (<25s) without rewriting committed `benchmarks/evidence/*.json` files.
+2. **Tier A — Pre-PR Regression Gate ([`harness/pr_check.sh`](../../harness/pr_check.sh)):** Mandatory 6-stage per-PR gate running Hygiene (1028 workspace tests) plus the 9-target `crates/vardictrust-core/fuzz` compile check, Crash Robustness, Level 2 Corpus (91/1 signature across 8 workers), Level 3 Parity (`micro`, `s1a..s9`, 17-modality extended coverage `--no-record`, zero-JVM portable CI invariant gate [`harness/run_portable_invariants.sh`](../../harness/run_portable_invariants.sh) including the Tier-1 portable 4-quadrant confusion-matrix ratchet, git anti-tamper monotonicity check `harness/confusion_ratchet.py --verify-git-monotonic origin/main`, 18-slice multimodal suite `--no-record`), Level 5 Performance Budget, and Security & Supply-Chain Hygiene (`gitleaks`, `cargo deny --all-features check advisories licenses bans sources`, and `cargo audit`) (<25s) without rewriting committed `benchmarks/evidence/*.json` files.
 3. **Tier B — Master Release Recertification & Acceptance Gate ([`harness/recertify.sh`](../../harness/recertify.sh) & [`harness/acceptance.sh`](../../harness/acceptance.sh)):** Executed when cutting a release (`release/vX.Y.Z`) or certifying a milestone baseline. `recertify.sh` refreshes all 15 non-scale `benchmarks/evidence/*.json` files (reusing pinned `VarDictJava`/`vardictcpp` baselines and cached `rtg vcfeval` results), enforces the Tier-2 RWD 4-quadrant clinical confusion-matrix ratchet (`harness/confusion_ratchet.py --check-rwd --from-evidence --require-group evidence`), updates documentation SHA-256/fingerprint tables (`harness/sync_evidence_docs.py`), and runs `acceptance.sh` across all 8 release items (including the RWD 4-quadrant confusion-matrix ratchet in Item 6 and 9-target `crates/vardictrust-core/fuzz` compile hygiene in Item 7). Every item is strictly PASS or FAIL — there is no waiver mechanism.
 4. **Local Public-Data Omnibus Verifier ([`harness/verify_public_data.py`](../../harness/verify_public_data.py)):** Single-pass stdlib DAG runner (`--suite {wave4,wave5,presets,wave6,v120,hifi,ont,rnaseq,ablation,tiling,all}`, with compatibility shims `verify_{wave4,wave5,presets,wave6}_public_data.sh`) validating all 17 real-world sequencing modalities with singleflight `(cohort, mode, flags)` run caching (`-78%` BAM spawns), reuse of on-disk `.sdf` indices (`0` `rtg format` builds), universal `.var`/`.vcf`/VCFv4.2/`bcftools norm`/`tabix`/`bcftools view -r`/`bcftools view -Ob` BCF2 methylation round-trip auditing, 56-switch `only_1..56` & `loo_1..56` `CompatProfile` ablation across 16 real-BAM cases (plus `Switch 50` `tile_span_100k` RSS/speedup & 4-cohort `100k == 50k == untiled` + high-`-f` hotspot bypass checks, `Switches 51–53` consensus-`'N'` `-K`, Complex/MNV `M_conflict` ref-depth, & `-p` pileup sort/seam invariants, `Switches 54–56` anchored bilateral soft-clip rescue, `Q23` MNV quality-cliff removal, & zeroed-normal somatic indel `StrongSomatic` promotion, multi-tool `DRAGEN`/`UMI-tools` BAM/CRAM projection, `GRCh37` lineage hotspots, 4-tier `--compat` clinical ladder, and `aardvark` phasing F1 gates), `Spill == Unspilled`, `Tiled == Untiled` conservation, and live Tier-2 4-quadrant RWD clinical confusion-matrix ratchet enforcement (`harness/ratchets/rwd_clinical_confusion_ratchet.json`, Class-0 monotonicity `TP ↑=`, `FP ↓=`, `FN ↓=`, `TN ↑=`, `fp_hotspot_wt == 0`).
 
@@ -471,7 +471,7 @@ VarDictRust utilizes 7 automated GitHub Actions workflows with strict security h
 - **9 Numbered Pipeline Steps (`build-and-test`):**
   1. `1. Format & Lint Gate (rustfmt & clippy)` (`id: fmt-lint`): runs `cargo fmt --all -- --check`, `bash harness/lint_ratchet.sh --scan-only`, the 3-mode Clippy feature matrix (`--no-default-features`, default features, and `--all-features`) under `-D warnings`, `cargo test --benches -p vardictrust-core`, and `cargo check --manifest-path crates/vardictrust-core/fuzz/Cargo.toml --bins`.
   2. `2. Build Instrumented Workspace & Test Targets` (`id: build`): pre-compiles all instrumented library, binary, and integration test targets via `cargo llvm-cov --no-report --workspace --bins --tests -- --list`.
-  3. `3. Unit Tests (vardictrust-core & vardictrust)` (`id: unit-tests`): runs all 753 library and CLI binary unit tests (`714` core lib + `39` CLI bin; `--lib --bins -- --test-threads=2`).
+  3. `3. Unit Tests (vardictrust-core & vardictrust)` (`id: unit-tests`): runs all 794 library and CLI binary unit tests (`754` core lib + `40` CLI bin; `--lib --bins -- --test-threads=2`).
   4. `4. Integration & Hostile-Input Tests (Modes, Filters, CRAM & Bounded Memory)` (`id: integration-tests`): runs `engine_behavior` (76 tests), `amplicon_stream_mem` (2), `cram_stack` (3), `robustness` (33), `profile_smoke` (3), and `version` (1) (`118` tests total).
   5. `5. Corpus & Modality Parity Tests (110 Golden & Modality Cases)` (`id: parity-tests`): runs `corpus_parity` (110 tests across all 92 upstream corpus fixtures and 17 extended modalities).
   6. `6. Code Coverage Gate (cargo-llvm-cov >= 90% Lines)` (`id: coverage-gate`): aggregates coverage across steps 3–5 and enforces `--fail-under-lines 90`.
@@ -580,5 +580,5 @@ bash harness/pr_check.sh
 
 # 10. Level 7: Reproduce Release Acceptance Compound Gate (<1m)
 bash harness/acceptance.sh
-# Expected: 8/8 items PASS under certified release fingerprint 1bb02714d94ebdaa
+# Expected: 8/8 items PASS under certified release fingerprint 1bb02754d94ebdaa
 ```

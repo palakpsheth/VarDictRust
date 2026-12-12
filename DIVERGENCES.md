@@ -18,12 +18,12 @@ default `--compat=vardictjava` (`--parity`) specification: we either match it ex
 ```
 Verified Parity Baseline (release/v1.3.0, tag v1.3.0, base main 603cb24):
 - Integration Tests:  91 PASS / 1 XFAIL / 0 FAIL / 0 SKIP (100% of valid inputs pass; sole XFAIL is stale fixture [UB-4](docs/upstream-bugs.md#ub-4-hard_clip_casefa-fixture-drift-between-csv-chunks-and-reconstructed-fasta))
-- Core Library Tests: 714 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
-- Total Workspace:    981 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
+- Core Library Tests: 754 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
+- Total Workspace:    1028 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
 - [Tier-2](docs/testing/test-matrix-and-ci-audit.md#tier-2) Sweeps:      17/17 strict MATCH (micro, s1a-s9 all 10 slices, HG008, SEQC2 exome/slices, HG002, Amplicon, 17-mode extended, 18-slice multimodal)
 - [Tier-3](docs/testing/test-matrix-and-ci-audit.md#tier-3) Truth Concordance:  5/5 EQUAL (GIAB HG002 NIST v4.2.1, SEQC2 v1.2.1, GIAB HG008 NIST Draft v0.3, GIAB HG005 NIST v4.2.1, GIAB NA24385 b37 NIST v4.2.1)
 - Scaling Budget:     PASS (4.00x speedup, 1.33x flat RSS scaling across 249 Mbp chromosome 1)
-- Final Acceptance:   8/8 PASS under release engine fingerprint `1bb02714d94ebdaa`
+- Final Acceptance:   8/8 PASS under release engine fingerprint `1bb02754d94ebdaa`
 ```
 
 <a id="the-four-canonical-parity-classes-rewritesbio-5-8-11"></a>
@@ -494,7 +494,7 @@ Java computes for it).
 **Ordering narrowed further:** Java `findINV()` calls `findINVsub`×4 FIRST (lines
 481-484) and the 5'×5' nested loop AFTER (1138+) — the SAME order as Rust
 (`find_inv_sub` at sv.rs:1237-1265 before the 5'×5' loop at 2631+). So the nested
-loop's `invf5.used = true` (sv.rs:2714, matching Java 1196) runs AFTER `find_inv_sub`
+loop's `invf5.used = true` (sv.rs:2754, matching Java 1196) runs AFTER `find_inv_sub`
 and cannot block it. The 5'×5' pairing conditions match Java exactly (DISCPAIRQUAL>35,
 cnt+rcnt>minr+5, is_overlap). Therefore the svfinv5[20201754] cluster must already be
 marked `used` by **`findDEL`** (Java line 111, which runs before `findINV` at 115) via
