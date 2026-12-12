@@ -29,6 +29,7 @@ Options:
 
 Environment:
   FUZZ_OUT_DIR      Output directory for summary.json, logs/, and artifacts/ (default: scratch/fuzz-campaign)
+  FUZZ_CORPUS_DIR   Persistent per-target corpus directory kept across campaigns (default: scratch/fuzz-corpus)
   MIN_AVAIL_GB      Minimum available RAM in GiB required before live execution (default: 12)
   CARGO_BUILD_JOBS  Parallel rustc codegen jobs during sequential build (default: 4)
 EOF
@@ -127,6 +128,11 @@ case "$FUZZ_OUT_RAW" in
     /*) OUT_DIR="$FUZZ_OUT_RAW" ;;
     *)  OUT_DIR="$ROOT_DIR/$FUZZ_OUT_RAW" ;;
 esac
+FUZZ_CORPUS_RAW="${FUZZ_CORPUS_DIR:-scratch/fuzz-corpus}"
+case "$FUZZ_CORPUS_RAW" in
+    /*) CORPUS_ROOT="$FUZZ_CORPUS_RAW" ;;
+    *)  CORPUS_ROOT="$ROOT_DIR/$FUZZ_CORPUS_RAW" ;;
+esac
 
 total_targets="${#SCHEDULE_TARGETS[@]}"
 total_cpu_secs=0
@@ -138,7 +144,7 @@ for _tier in "${SCHEDULE_TIERS[@]}"; do
     fi
 done
 unset _tier
-echo "[deep-fuzz] Schedule: ${total_targets} targets | jobs=$JOBS | fast=${FAST_SECS}s | deep=${DEEP_SECS}s | total_cpu=${total_cpu_secs}s | out=$OUT_DIR"
+echo "[deep-fuzz] Schedule: ${total_targets} targets | jobs=$JOBS | fast=${FAST_SECS}s | deep=${DEEP_SECS}s | total_cpu=${total_cpu_secs}s | out=$OUT_DIR | corpus=$CORPUS_ROOT"
 
 idx=0
 batch_num=1
@@ -184,6 +190,10 @@ if ! (cd "$FUZZ_CRATE_DIR" && cargo +nightly fuzz --version >/dev/null 2>&1); th
     exit 1
 fi
 
+# Persistent corpus: seed it once from verbatim fixtures/v120 real reads so
+# campaigns resume from (and grow) the same per-target corpus.
+python3 "$FUZZ_DIR/seed_corpus.py" "$CORPUS_ROOT"
+
 BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 ART_OUT_DIR="$OUT_DIR/artifacts"
 LOG_OUT_DIR="$OUT_DIR/logs"
@@ -197,7 +207,7 @@ HAD_IN_TREE_ARTIFACTS=0
 rm -rf "$ART_OUT_DIR" "$LOG_OUT_DIR" "$SUMMARY_JSON"
 mkdir -p "$ART_OUT_DIR" "$LOG_OUT_DIR"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/vdr-deep-fuzz.XXXXXX")"
-mkdir -p "$TMP_ROOT/corpus" "$TMP_ROOT/artifacts" "$TMP_ROOT/meta"
+mkdir -p "$TMP_ROOT/artifacts" "$TMP_ROOT/meta"
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then
     SHM_CAMPAIGN_DIR="$(mktemp -d /dev/shm/vdr-fuzz-campaign.XXXXXX)"
 else
@@ -327,7 +337,7 @@ while [ "$idx" -lt "$total_targets" ]; do
         else
             secs="$FAST_SECS"
         fi
-        corp_dir="$TMP_ROOT/corpus/$target"
+        corp_dir="$CORPUS_ROOT/$target"
         art_dir="$TMP_ROOT/artifacts/$target"
         log_file="$LOG_OUT_DIR/${target}.log"
         meta_file="$TMP_ROOT/meta/${target}.tsv"

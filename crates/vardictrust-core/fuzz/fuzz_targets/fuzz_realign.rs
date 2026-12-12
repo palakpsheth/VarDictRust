@@ -18,8 +18,46 @@ use vardictrust_core::realign::{
 };
 use vardictrust_core::reference::{LoadedRegion, Reference};
 use vardictrust_core::regions::Region;
+use vardictrust_core::tovars::ToVarsBuilder;
 use vardictrust_core::types::Pos1;
 use vardictrust_core::variations::{MnpContextKey, Sclip, Variation, VariationData, VariationMap};
+
+#[path = "shared/accounting.rs"]
+mod accounting;
+
+use accounting::assert_accounting_invariants;
+
+/// Assert the structural accounting invariants of a realigned [`VariationData`]:
+/// reference coverage is never negative and every variation count is non-negative.
+/// Pileup maps are `JavaHashMap`-like bookkeeping keyed by `i32` positions, so a
+/// `p - 1` lookup at position 1 may legitimately leave a key at 0 (faithful to Java).
+fn assert_variation_data_invariants(vd: &VariationData) {
+    assert!(
+        vd.max_read_length >= 0,
+        "max_read_length must be non-negative: {}",
+        vd.max_read_length
+    );
+    for (&pos, &cov) in &vd.ref_coverage {
+        assert!(
+            cov >= 0,
+            "ref_coverage must be non-negative at {pos}: {cov}"
+        );
+    }
+    for map in [&vd.non_insertion_variants, &vd.insertion_variants] {
+        for (_, vm) in map.iter() {
+            for (allele, var) in &vm.map {
+                assert!(
+                    var.cnt >= 0 && var.fwd >= 0 && var.rev >= 0 && var.hicnt >= 0,
+                    "negative variation count for {allele}: cnt={}, fwd={}, rev={}, hicnt={}",
+                    var.cnt,
+                    var.fwd,
+                    var.rev,
+                    var.hicnt
+                );
+            }
+        }
+    }
+}
 
 /// 12-byte header + 2 * 258 bp max overhang.
 const MAX_FUZZ_INPUT_BYTES: usize = 528;
@@ -450,4 +488,22 @@ fuzz_target!(|data: &[u8]| {
         &mut vd,
     );
     adj_snv(&reference, "chr1", &config, &mut vd);
+
+    assert_variation_data_invariants(&vd);
+
+    // Same end-of-pipeline accounting invariants `fuzz_parse_and_realign` asserts:
+    // finalize the realigned `VariationData` through `ToVarsBuilder` and check every
+    // emitted variant row under the active `CompatProfile`.
+    let mut chr_lengths = std::collections::HashMap::new();
+    chr_lengths.insert("chr1".to_string(), chr_len as usize);
+    let builder = ToVarsBuilder::new(&reference, &region, &chr_lengths, &config);
+    let aligned = builder.build_aligned_variants(&vd);
+    for (_, vars) in aligned.iter() {
+        for v in &vars.variants {
+            assert_accounting_invariants(v, &config.compat, false, false);
+        }
+        if let Some(ref rv) = vars.ref_variant {
+            assert_accounting_invariants(rv, &config.compat, true, false);
+        }
+    }
 });

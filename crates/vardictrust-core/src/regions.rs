@@ -936,6 +936,12 @@ fn parse_amp_bed_from_source_with_limit<S: BedLineSource>(
         let chr = correct_chromosome(chromosomes_lengths, chr_col);
         let mut start = parse_int_with_commas(start_col)? as i32;
         let end = parse_int_with_commas(end_col)? as i32;
+        // Inverted intervals cannot form a usable region: Java would emit a
+        // Region with start > end that tiles to nothing. Skip them like the
+        // non-amplicon path skips inverted thick ranges.
+        if end < start {
+            continue;
+        }
         let gene = gene_col.to_string();
         validate_region_chr_and_gene(&chr, &gene)?;
         if total_regions >= max_regions {
@@ -1486,6 +1492,29 @@ Y\t59042860\t59047860\tY_59042860_5\t0\t.\t59042860\t59047860
                 }),
             }
         );
+    }
+
+    #[test]
+    fn amp_bed_inverted_region_is_skipped() {
+        // A row whose end precedes its start cannot form a usable Region (it
+        // tiles to nothing): it must be skipped, never accepted with start > end.
+        let mut config = Config::default();
+        config.amplicon = Some("10:0.95".to_string());
+        config.delimiter = "\t".to_string();
+        let raws = "\
+chr1\t100\t50\tINVERTED\t0\t.\t60\t70
+chr1\t100\t200\tFORWARD\t0\t.\t120\t180
+";
+        let mut chr_lengths = HashMap::new();
+        chr_lengths.insert("chr1".to_string(), 1_000);
+
+        let parsed = parse_bed_from_reader(raws.as_bytes(), &config, &chr_lengths, None).unwrap();
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].len(), 1);
+        assert_eq!(parsed[0][0].gene, "FORWARD");
+        assert_eq!(parsed[0][0].start, Pos1(100));
+        assert_eq!(parsed[0][0].end, Pos1(200));
     }
 
     #[test]

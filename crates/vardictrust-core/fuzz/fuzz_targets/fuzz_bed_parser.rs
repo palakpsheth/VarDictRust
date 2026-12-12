@@ -326,12 +326,40 @@ fuzz_target!(|data: &[u8]| {
         (&data[1..], None)
     };
 
-    let _ = parse_bed_from_reader(
+    let bed_result = parse_bed_from_reader(
         Cursor::new(payload),
         &config,
         &chromosomes_lengths,
         zero_override,
     );
+    if let Ok(segments) = &bed_result {
+        for segment in segments {
+            let mut prev_insert_start: Option<u32> = None;
+            for region in segment {
+                assert!(
+                    region.start.0 >= 1 && region.start.0 <= region.end.0,
+                    "accepted BED region must be a 1-based ordered interval: {}:{}-{}",
+                    region.chr,
+                    region.start.0,
+                    region.end.0
+                );
+                if let Some(amp) = &region.amplicon {
+                    if let Some(prev) = prev_insert_start {
+                        assert!(
+                            amp.insert_start.0 >= prev,
+                            "amplicon segment must be ordered by insert_start: {} < {} ({}:{}-{})",
+                            amp.insert_start.0,
+                            prev,
+                            region.chr,
+                            region.start.0,
+                            region.end.0
+                        );
+                    }
+                    prev_insert_start = Some(amp.insert_start.0);
+                }
+            }
+        }
+    }
     let _ = parse_hotspot_bytes(payload);
 
     if let Ok(region_str) = std::str::from_utf8(payload) {

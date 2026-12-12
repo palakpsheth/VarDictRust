@@ -10,6 +10,24 @@ use vardictrust_core::config::{
     COMPAT_VARDICTJAVA_1_8_3,
 };
 use vardictrust_core::reference::SeedMap;
+use vardictrust_core::types::VardictError;
+
+/// A rejected read must carry a legitimate rejection class: `JavaThrows` models
+/// the Java exception that skips the read, and `Parse` a malformed input. Any
+/// other class is an internal error, not hostile input.
+fn assert_legitimate_rejection(context: &str, err: VardictError) {
+    match err {
+        VardictError::JavaThrows(msg) => assert!(
+            !msg.is_empty(),
+            "{context}: JavaThrows rejection without a message"
+        ),
+        VardictError::Parse(msg) => assert!(
+            !msg.is_empty(),
+            "{context}: Parse rejection without a message"
+        ),
+        other => panic!("{context}: modify_cigar returned a non-rejection error class: {other:?}"),
+    }
+}
 
 fn decode_compat_profile(mode: u8, mask_bytes: &[u8]) -> CompatProfile {
     let mut raw = [0u8; 8];
@@ -84,6 +102,30 @@ fuzz_target!(|data: &[u8]| {
         .saturating_sub(1);
     seed.index_sequence(&ref_seq, seq_start, seq_end, seq_end);
 
+    // Regression guard: a well-formed read must be accepted, so a `modify_cigar`
+    // regression to always-`Err` cannot hide inside the rejection branches below.
+    {
+        let probe_ref = vec![b'A'; 64];
+        let mut probe_seed = SeedMap::new();
+        probe_seed.index_sequence(&probe_ref, 1, 64, 64);
+        let probe = CigarModifier::new(
+            1,
+            "10M".to_string(),
+            vec![b'A'; 10],
+            vec![b'!'; 10],
+            &probe_ref,
+            1,
+            &probe_seed,
+            10,
+            100,
+            &config,
+        );
+        assert!(
+            probe.modify_cigar().is_ok(),
+            "modify_cigar rejected a well-formed 10M read"
+        );
+    }
+
     // Pass 1: Raw hostile / arbitrary lengths (including `0` and `i32::MAX as u32` ops and `=`/`X`).
     let ops = [b'M', b'I', b'D', b'N', b'S', b'H', b'P', b'=', b'X'];
     let mut cigar = String::new();
@@ -101,14 +143,17 @@ fuzz_target!(|data: &[u8]| {
         let modifier = CigarModifier::new(
             pos, cigar, query_seq, query_qual, &ref_seq, offset, &seed, 10, max_rl, &config,
         );
-        if let Ok(modified) = modifier.modify_cigar() {
-            let parsed =
-                parse_cigar(&modified.cigar).expect("modify_cigar Ok must emit valid CIGAR syntax");
-            assert!(
-                parsed.iter().all(|&(len, _)| len > 0),
-                "modify_cigar emitted non-positive op length in {}",
-                modified.cigar
-            );
+        match modifier.modify_cigar() {
+            Ok(modified) => {
+                let parsed = parse_cigar(&modified.cigar)
+                    .expect("modify_cigar Ok must emit valid CIGAR syntax");
+                assert!(
+                    parsed.iter().all(|&(len, _)| len > 0),
+                    "modify_cigar emitted non-positive op length in {}",
+                    modified.cigar
+                );
+            }
+            Err(err) => assert_legitimate_rejection("raw hostile CIGAR", err),
         }
     }
 
@@ -167,30 +212,33 @@ fuzz_target!(|data: &[u8]| {
             max_rl,
             &config,
         );
-        if let Ok(modified) = modifier.modify_cigar() {
-            let parsed =
-                parse_cigar(&modified.cigar).expect("modify_cigar Ok must emit valid CIGAR syntax");
-            assert!(
-                parsed.iter().all(|&(len, _)| len > 0),
-                "modify_cigar emitted non-positive op length in {}",
-                modified.cigar
-            );
-            if config.compat.cigar_strip_outer_hard_clips {
+        match modifier.modify_cigar() {
+            Ok(modified) => {
+                let parsed = parse_cigar(&modified.cigar)
+                    .expect("modify_cigar Ok must emit valid CIGAR syntax");
                 assert!(
-                    !matches!(parsed.first(), Some(&(_, CigarKind::HardClip)))
-                        && !matches!(parsed.last(), Some(&(_, CigarKind::HardClip))),
-                    "cigar_strip_outer_hard_clips left outer H in {}",
+                    parsed.iter().all(|&(len, _)| len > 0),
+                    "modify_cigar emitted non-positive op length in {}",
                     modified.cigar
                 );
+                if config.compat.cigar_strip_outer_hard_clips {
+                    assert!(
+                        !matches!(parsed.first(), Some(&(_, CigarKind::HardClip)))
+                            && !matches!(parsed.last(), Some(&(_, CigarKind::HardClip))),
+                        "cigar_strip_outer_hard_clips left outer H in {}",
+                        modified.cigar
+                    );
+                }
+                if config.compat.cigar_homopolymer_merge {
+                    assert_eq!(
+                        query_consumed_len(&parsed),
+                        modified.query_seq.len() as u64,
+                        "cigar_homopolymer_merge modify_cigar must conserve query consumption: {}",
+                        modified.cigar
+                    );
+                }
             }
-            if config.compat.cigar_homopolymer_merge {
-                assert_eq!(
-                    query_consumed_len(&parsed),
-                    modified.query_seq.len() as u64,
-                    "cigar_homopolymer_merge modify_cigar must conserve query consumption: {}",
-                    modified.cigar
-                );
-            }
+            Err(err) => assert_legitimate_rejection("matched-query-length SAM CIGAR", err),
         }
     }
 
@@ -227,10 +275,13 @@ fuzz_target!(|data: &[u8]| {
         let dual_mod = CigarModifier::new(
             pos, dual_cigar, dual_seq, dual_qual, &ref_seq, offset, &seed, 10, max_rl, &config,
         );
-        if let Ok(modified) = dual_mod.modify_cigar() {
-            let parsed =
-                parse_cigar(&modified.cigar).expect("Pass 3 modify_cigar Ok must emit valid CIGAR");
-            assert!(parsed.iter().all(|&(len, _)| len > 0));
+        match dual_mod.modify_cigar() {
+            Ok(modified) => {
+                let parsed = parse_cigar(&modified.cigar)
+                    .expect("Pass 3 modify_cigar Ok must emit valid CIGAR");
+                assert!(parsed.iter().all(|&(len, _)| len > 0));
+            }
+            Err(err) => assert_legitimate_rejection("dual-sclip / cis-MNV CIGAR", err),
         }
     }
 });
