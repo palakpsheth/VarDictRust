@@ -19,7 +19,6 @@
 )]
 
 use crate::config::Config;
-use crate::realign::{btree_range_inclusive, btree_range_mut_inclusive};
 use crate::reference::{get_reference, is_loaded, Reference};
 use crate::types::{Pos1, VardictError};
 use crate::variations::{Cluster, Mate, Sclip, Variation};
@@ -436,6 +435,20 @@ fn is_has_and_not_equals_i64(reference: &Reference, chr: &str, pos64: i64, query
         .is_some_and(|pos| is_has_and_not_equals(reference, chr, pos, query_base))
 }
 
+/// Java `HashMap` iteration order for a `BTreeMap`-backed soft-clip map.
+///
+/// `StructuralVariantsProcessor` iterates `softClips5End`/`softClips3End`
+/// `entrySet()` in `java.util.HashMap` bucket order, while the Rust maps are
+/// `BTreeMap`s shared with `realign.rs`. Rebuild the same key set in a
+/// [`crate::javamap::JavaHashMap`] and return its iteration order.
+fn java_hashmap_order(keys: impl IntoIterator<Item = i32>) -> Vec<i32> {
+    let mut map: crate::javamap::JavaHashMap<i32, ()> = crate::javamap::JavaHashMap::new();
+    for k in keys {
+        map.insert(k, ());
+    }
+    map.keys().copied().collect()
+}
+
 /// Find matching position on reference with given seed length and mismatch limit.
 /// Ports `StructuralVariantsProcessor.findMatch` (both overloads, defaults MM=3).
 pub fn find_match(
@@ -712,7 +725,7 @@ pub fn find_match_rev(
                     }
                     return Match {
                         base_position: bp,
-                        matched_sequence: Vec::new(),
+                        matched_sequence: extra_slice.to_vec(),
                     };
                 }
             }
@@ -2370,9 +2383,15 @@ fn find_del_paths(
             } else {
                 (range_lo, hi64.min(i64::from(i32::MAX)) as i32)
             };
-            for (&i, scv) in
-                btree_range_mut_inclusive(&mut var_data.soft_clips_3_end, eff_lo, eff_hi)
-            {
+            // StructuralVariantsProcessor.java:251 iterates softClips3End.entrySet()
+            // in java.util.HashMap order, so emulate it instead of ascending keys.
+            for i in java_hashmap_order(var_data.soft_clips_3_end.keys().copied()) {
+                if i < eff_lo || i > eff_hi {
+                    continue;
+                }
+                let Some(scv) = var_data.soft_clips_3_end.get_mut(&i) else {
+                    continue;
+                };
                 if scv.used {
                     continue;
                 }
@@ -2678,7 +2697,7 @@ fn find_del_paths(
             let mut svfdel_mut_refs = [&mut var_data.sv_structures.svfdel];
             mark_sv(
                 bp,
-                softp_cand,
+                softp,
                 &mut svfdel_mut_refs,
                 config.effective_realign_window(var_data.max_read_length),
                 verbose,
@@ -2704,9 +2723,15 @@ fn find_del_paths(
             } else {
                 (lo64.max(i64::from(i32::MIN)) as i32, range_hi)
             };
-            for (&i, scv) in
-                btree_range_mut_inclusive(&mut var_data.soft_clips_5_end, eff_lo, eff_hi)
-            {
+            // StructuralVariantsProcessor.java:402 iterates softClips5End.entrySet()
+            // in java.util.HashMap order, so emulate it instead of ascending keys.
+            for i in java_hashmap_order(var_data.soft_clips_5_end.keys().copied()) {
+                if i < eff_lo || i > eff_hi {
+                    continue;
+                }
+                let Some(scv) = var_data.soft_clips_5_end.get_mut(&i) else {
+                    continue;
+                };
                 if scv.used {
                     continue;
                 }
@@ -2777,10 +2802,8 @@ fn find_del_paths(
                     sv.clusters = sv.clusters.saturating_add(1);
                 }
 
-                let ref_cov_val = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
-                if ref_cov_val < vars_count {
-                    var_data.ref_coverage.insert(bp, vars_count);
-                }
+                // StructuralVariantsProcessor.java:444-446: only seed when absent.
+                var_data.ref_coverage.entry(bp).or_insert(vars_count);
                 let softp_cov = var_data.ref_coverage.get(&softp).copied().unwrap_or(0);
                 let bp_cov = var_data.ref_coverage.get(&bp).copied().unwrap_or(0);
                 if bp_cov < softp_cov {
@@ -2833,7 +2856,7 @@ fn find_del_paths(
                 let mut svfdel_mut_refs = [&mut var_data.sv_structures.svfdel];
                 mark_sv(
                     bp,
-                    softp_cand,
+                    softp,
                     &mut svfdel_mut_refs,
                     config.effective_realign_window(var_data.max_read_length),
                     verbose,
@@ -3066,9 +3089,16 @@ fn find_sv_paths(
 
     // Ports StructuralVariantsProcessor.java:973 fillAndSortTmpSV:
     // if (position < CURSEG.start || position > CURSEG.end) continue;
+    // Java feeds the entrySet() (HashMap order) into a stable sort by count, so
+    // equal-count ties keep HashMap order - emulate it over the BTreeMap keys.
     let mut tmp5: Vec<SortPositionCount> =
-        btree_range_inclusive(&var_data.soft_clips_5_end, curseg_start, curseg_end)
-            .filter_map(|(&pos, scv)| {
+        java_hashmap_order(var_data.soft_clips_5_end.keys().copied())
+            .into_iter()
+            .filter_map(|pos| {
+                if !(curseg_start..=curseg_end).contains(&pos) {
+                    return None;
+                }
+                let scv = var_data.soft_clips_5_end.get(&pos)?;
                 if scv.used || scv.variation.cnt < minr {
                     None
                 } else {
@@ -3082,8 +3112,13 @@ fn find_sv_paths(
     tmp5.sort_by_key(|item| std::cmp::Reverse(item.count));
 
     let mut tmp3: Vec<SortPositionCount> =
-        btree_range_inclusive(&var_data.soft_clips_3_end, curseg_start, curseg_end)
-            .filter_map(|(&pos, scv)| {
+        java_hashmap_order(var_data.soft_clips_3_end.keys().copied())
+            .into_iter()
+            .filter_map(|pos| {
+                if !(curseg_start..=curseg_end).contains(&pos) {
+                    return None;
+                }
+                let scv = var_data.soft_clips_3_end.get(&pos)?;
                 if scv.used || scv.variation.cnt < minr {
                     None
                 } else {
@@ -3219,11 +3254,12 @@ fn find_sv_paths(
                 sv.splits = sv.splits.saturating_add(cnt5);
                 sv.clusters = sv.clusters.saturating_add(1);
 
-                let bp_cov = var_data.ref_coverage.get(&bp_adj).copied().unwrap_or(0);
+                // StructuralVariantsProcessor.java:745-747: only seed when absent.
                 let pair_split_cov = pairs.saturating_add(sc5v_variation.cnt);
-                if bp_cov < pair_split_cov {
-                    var_data.ref_coverage.insert(bp_adj, pair_split_cov);
-                }
+                var_data
+                    .ref_coverage
+                    .entry(bp_adj)
+                    .or_insert(pair_split_cov);
                 // Ports StructuralVariantsProcessor.java:732,748: Java mutates `p5--`
                 // at line 732 before `refCoverage.get(p5 + 1)` at line 748, so `p5 + 1`
                 // in Java is `p5_adj + 1` (the original `p5` before decrement).
@@ -7181,10 +7217,6 @@ fn partial_pipeline_subinterval_into(
             }
         }
     }
-    for (sp_key, [c0]) in sub_vd.splice_count {
-        let slot = var_data.splice_count.entry(sp_key).or_insert([0]);
-        slot[0] = slot[0].saturating_add(c0);
-    }
 
     let owning_range = var_data.owning_range;
     let mut delta_keys = 0usize;
@@ -7321,7 +7353,6 @@ fn partial_pipeline_paths(
         parser.soft_clips_3_end = std::mem::take(&mut var_data.soft_clips_3_end);
         parser.splice = std::mem::take(&mut var_data.splice);
         parser.mnp = std::mem::take(&mut var_data.mnp);
-        parser.splice_count = std::mem::take(&mut var_data.splice_count);
 
         let run_res: Result<(), VardictError> = (|| {
             let prefilter = crate::bam::BamPreFilter::from_config(config);
@@ -7366,7 +7397,6 @@ fn partial_pipeline_paths(
         var_data.soft_clips_3_end = parser.soft_clips_3_end;
         var_data.splice = parser.splice;
         var_data.mnp = parser.mnp;
-        var_data.splice_count = parser.splice_count;
         run_res
     };
     var_data.sv_structures = orig_sv_structures;
@@ -8090,6 +8120,175 @@ mod tests {
         }
     }
 
+    /// Builds the svrdel scan-branch scenario (`softp == 0`, scans `soft_clips_5_end`
+    /// in `find_del_paths`) with the given 5' soft clips and svrdel cluster.
+    fn build_svrdel_scan_scenario(
+        clips: &[(i32, &[u8])],
+        svrdel_start: i32,
+        svrdel_mend: i32,
+        svrdel_cnt: i32,
+        ref_seeds: &[(usize, &[u8])],
+    ) -> (
+        crate::variations::VariationData,
+        Reference,
+        HashMap<String, usize>,
+    ) {
+        use crate::variations::{Sclip, VariationData};
+
+        let chr = "chrT";
+        let mut reference = Reference::default();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: chr.to_string(),
+                sequence_start: 1,
+                sequence_end: 1000,
+            });
+        let mut ref_seq = vec![b'A'; 1000];
+        for &(start0, seed) in ref_seeds {
+            ref_seq[start0..start0 + seed.len()].copy_from_slice(seed);
+            reference
+                .seed
+                .insert(seed.to_vec(), vec![(start0 + 1) as u32]);
+        }
+        reference
+            .reference_sequences
+            .insert(chr.to_string(), ref_seq);
+
+        let mut var_data = VariationData::default();
+        var_data.max_read_length = 100;
+        let mut del = Sclip::default();
+        del.variation.cnt = svrdel_cnt;
+        del.start = svrdel_start;
+        del.end = svrdel_start.saturating_add(50);
+        del.mstart = 150;
+        del.mend = svrdel_mend;
+        var_data.sv_structures.svrdel.push(del);
+
+        for &(pos, seed) in clips {
+            let mut sc = Sclip::default();
+            sc.variation.cnt = 3;
+            let mut rev = seed.to_vec();
+            rev.reverse(); // 5' softclip stores reversed sequence
+            sc.sequence = Some(rev);
+            var_data.soft_clips_5_end.insert(pos, sc);
+        }
+
+        let mut chromosomes_lengths = HashMap::new();
+        chromosomes_lengths.insert(chr.to_string(), 1000usize);
+        (var_data, reference, chromosomes_lengths)
+    }
+
+    #[test]
+    fn test_find_del_sclip_scan_uses_java_hashmap_order() {
+        // Ports StructuralVariantsProcessor.java:402-464: Java iterates
+        // `softClips5End.entrySet()` in HashMap bucket order and breaks at the first
+        // matching clip. At capacity 16, 160 (bucket 0) precedes 155 (bucket 11), so
+        // the Java winner is the clip at 160 even though 155 sorts first.
+        let seed155 = b"ACGTACGTACGTACGTA"; // 17 bp
+        let seed160 = b"TGCATGCATGCATGCAT"; // 17 bp
+        let (mut var_data, mut reference, chromosomes_lengths) = build_svrdel_scan_scenario(
+            &[(155, seed155), (160, seed160)],
+            400,
+            100,
+            4,
+            &[(49, seed155), (99, seed160)],
+        );
+        let config = crate::config::Config::default();
+
+        find_del(
+            &mut var_data,
+            std::path::Path::new(""),
+            &mut reference,
+            "chrT",
+            &config,
+            &chromosomes_lengths,
+        )
+        .unwrap();
+
+        // Java order: clip 160 -> find_match bp = 116 -> bp + 1 = 117,
+        // softp = 159, dellen = 159 - 117 + 1 = 43.
+        let entry = var_data
+            .non_insertion_variants
+            .get(&117)
+            .expect("Java HashMap order must scan soft clip 160 before 155");
+        assert!(entry.map.contains_key("-43"));
+        assert!(
+            !var_data.non_insertion_variants.contains_key(&67),
+            "ascending key order would have picked clip 155 first (bp 67, -88)"
+        );
+    }
+
+    #[test]
+    fn test_find_del_scan_ref_coverage_keeps_existing_value() {
+        // Ports StructuralVariantsProcessor.java:444-446: Java seeds
+        // `refCoverage[bp]` only when the key is absent, so an existing smaller
+        // value survives instead of being overwritten by `del.varsCount`.
+        let seed = b"ACGTACGTACGTACGTA";
+        let (mut var_data, mut reference, chromosomes_lengths) =
+            build_svrdel_scan_scenario(&[(155, seed)], 400, 100, 4, &[(49, seed)]);
+        // Scan picks softp_i = 155 -> bp = 66 + 1 = 67; Java keeps the existing 2
+        // and then incCnt adds scv.varsCount (3) -> 5 (the old max-write gave 4 + 3).
+        var_data.ref_coverage.insert(67, 2);
+        let config = crate::config::Config::default();
+
+        find_del(
+            &mut var_data,
+            std::path::Path::new(""),
+            &mut reference,
+            "chrT",
+            &config,
+            &chromosomes_lengths,
+        )
+        .unwrap();
+
+        assert_eq!(
+            var_data.ref_coverage.get(&67).copied(),
+            Some(5),
+            "refCoverage[bp] must keep the existing value 2 and only add the split count"
+        );
+    }
+
+    #[test]
+    fn test_mark_sv_uses_decremented_softp() {
+        // Ports StructuralVariantsProcessor.java:226-228,297-299: Java decrements
+        // `softp` before `markSV`, so the marked range is one bp shorter. With
+        // rlen = 100 an overlap of exactly 3 * rlen stays unmarked; the old call
+        // with the pre-decrement softp made the span sum 299 and marked the SV.
+        let seed = b"ACGTACGTACGTACGTA";
+        let (mut var_data, mut reference, chromosomes_lengths) =
+            build_svrdel_scan_scenario(&[(51, seed)], 60, 40, 4, &[(2, seed)]);
+        // find_match bp = 2 + 17 - 0 - 1 = 18 -> bp + 1 = 19? No: bp = seed_start + 16,
+        // so seed at 1-based 3 -> bp = 19 -> 20 after increment. isOverlap(19, 51, 40, 60, 100)
+        // holds (span sum 30 < 300).
+        //
+        // Boundary cluster: start < mstart is false, so markSV uses (mend, start).
+        // markSV(20, 50, ...): span sum = (20-10) + (340-50) = 300 == 3 * rlen -> unmarked.
+        // markSV(20, 51, ...): span sum = 299 < 300 -> marked.
+        let mut boundary = Sclip::default();
+        boundary.variation.cnt = 0; // below minr: the svfdel loop skips it
+        boundary.start = 340;
+        boundary.mstart = 10;
+        boundary.mend = 10;
+        var_data.sv_structures.svfdel.push(boundary);
+        let config = crate::config::Config::default();
+
+        find_del(
+            &mut var_data,
+            std::path::Path::new(""),
+            &mut reference,
+            "chrT",
+            &config,
+            &chromosomes_lengths,
+        )
+        .unwrap();
+
+        assert!(
+            !var_data.sv_structures.svfdel[0].used,
+            "markSV must receive the decremented softp (50): overlap == 3 * rlen stays unmarked"
+        );
+    }
+
     #[test]
     fn test_is_best_sv_used_keeps_forward_before_reverse_tie() {
         // Equal-count tie at the same softp: the forward candidate is scanned
@@ -8326,6 +8525,83 @@ mod tests {
     }
 
     #[test]
+    fn test_find_sv_tmp5_ref_coverage_keeps_existing_value() {
+        // Ports StructuralVariantsProcessor.java:745-747: Java seeds `refCoverage[bp]`
+        // only when the key is absent (`pairs + sc5v.varsCount`); an existing value
+        // survives instead of being overwritten by the pair/split sum.
+        use crate::config::Config;
+        use crate::reference::{LoadedRegion, Reference};
+        use crate::variations::{Sclip, VariationData};
+        use std::collections::HashMap;
+
+        let chr = "chr1";
+        let mut bases = vec![b'A'; 600];
+        let seed_5p = b"CGTACGTACGTACGTAC"; // 17 bp
+        bases[183..200].copy_from_slice(seed_5p);
+
+        let mut reference = Reference::default();
+        reference.loaded_regions.push(LoadedRegion {
+            chr: chr.to_string(),
+            sequence_start: 1,
+            sequence_end: 600,
+        });
+        reference.seed.insert(seed_5p.to_vec(), vec![184]);
+        reference
+            .reference_sequences
+            .insert(chr.to_string(), bases.clone());
+        reference.region_sequences.push(bases);
+
+        let mut var_data = VariationData::default();
+        var_data.max_read_length = 100;
+
+        let mut rev_clip = seed_5p.to_vec();
+        rev_clip.reverse();
+        let mut sc5 = Sclip::default();
+        sc5.variation.cnt = 3;
+        sc5.variation.pmean = 60.0;
+        sc5.variation.qmean = 90.0;
+        sc5.sequence = Some(rev_clip);
+        var_data.soft_clips_5_end.insert(400, sc5);
+
+        let mut cluster = Sclip::default();
+        cluster.start = 150;
+        cluster.end = 200;
+        cluster.mstart = 400;
+        cluster.mend = 450;
+        cluster.softp = 400;
+        cluster.variation.cnt = 2;
+        cluster.variation.qmean = 60.0;
+        cluster.variation.pmean = 40.0;
+        var_data.sv_structures.svfdel.push(cluster);
+
+        // The 5' branch writes refCoverage[bp_adj = 201]; Java keeps this 2 rather
+        // than overwriting it with pairs + sc5v.varsCount (> 2).
+        var_data.ref_coverage.insert(201, 2);
+
+        let mut config = Config::default();
+        config.min_reads = 2;
+        let mut chr_lengths = HashMap::new();
+        chr_lengths.insert(chr.to_string(), 600usize);
+
+        find_sv(
+            &mut var_data,
+            &mut reference,
+            chr,
+            1,
+            600,
+            &config,
+            &chr_lengths,
+        )
+        .unwrap();
+
+        assert_eq!(
+            var_data.ref_coverage.get(&201).copied(),
+            Some(2),
+            "refCoverage[bp_adj] must keep the existing value instead of the pair/split sum"
+        );
+    }
+
+    #[test]
     fn test_find_sv_inversion_accumulates_existing_variation_count() {
         // Ports StructuralVariantsProcessor.java:781-795, 922-936:
         // Unlike the deletion branches in `findsv` (which set `vref.cnt = 0`),
@@ -8517,15 +8793,18 @@ mod tests {
     }
 
     #[test]
-    fn test_find_match_rev_failed_trimmed_seed_before_full_match_returns_empty_extra() {
+    fn test_find_match_rev_later_full_match_returns_accumulated_extra() {
         let chr = "chr1";
         // Complemented query `seq_vec` (len 21, seed_len = 17):
         // - At i = 4 (checked first in reverse loop): seed_b matches at ref pos 50,
-        //   where ref has 4 matching bases at 47..=50 so the trim loop sets `extra_slice`,
-        //   but the rest of ref (51..=66) is 'T' so `is_match_ref(sseq, ..., 1)` fails.
+        //   where ref has 5 matching bases at 46..=50 so the trim loop sets `extra_slice`
+        //   (substr(seq, 0, j): "A" at j = 1, then "AA" at j = 2), but the rest of ref
+        //   (51..=66) is 'T' so `is_match_ref(sseq, ..., 1)` fails.
         // - At i = 0 (checked later): seed_a matches at ref pos 150, where the entire
         //   21-bp `seq_vec` matches the reference at 150..=170.
-        // The full-match branch at i = 0 must return an empty `matched_sequence`.
+        // Ports StructuralVariantsProcessor.java:1814-1829: Java declares `extra` before
+        // the seed loop and the full-match branch returns it, so the extra accumulated by
+        // the earlier failed trimmed seed is returned ("AA"), never dropped.
         let seq_vec = b"AAAACCCCCCCCCCCCCCCCC";
         let seed_a = &seq_vec[0..17];
         let seed_b = &seq_vec[4..21];
@@ -8539,8 +8818,8 @@ mod tests {
                 sequence_end: 250,
             });
         let mut ref_seq = vec![b'T'; 250];
-        // At 1-based 46..=50 (0-based 45..50), place 'A' so at ii = 1 (bp_mut = 47),
-        // b0 = 'A' and b1 = 'A' match ref at 47 and 48, setting `extra_slice = "A"`,
+        // At 1-based 46..=50 (0-based 45..50), place 'A' so at ii = 2 (bp_mut = 48),
+        // b0 = 'A' and b1 = 'A' match ref at 48 and 49, setting `extra_slice = "AA"`,
         // while the trailing 'C's mismatch 'T' so `is_match_ref(..., 1)` fails.
         ref_seq[45..50].copy_from_slice(b"AAAAA");
         // At 1-based 150..=170 (0-based 149..170), place full `seq_vec`.
@@ -8557,9 +8836,11 @@ mod tests {
             .collect();
         let m = find_match_rev(&input_for_neg, &reference, 100, -1, 17, 1, chr, false);
         assert_eq!(m.base_position, 150);
-        assert!(
-            m.matched_sequence.is_empty(),
-            "full match after a failed trimmed seed must not leak extra_slice: {:?}",
+        assert_eq!(
+            m.matched_sequence,
+            b"AA",
+            "full match after a failed trimmed seed must return Java's accumulated extra \
+             (substr(seq, 0, 2) at j = 2), got {:?}",
             String::from_utf8_lossy(&m.matched_sequence)
         );
     }
@@ -9055,6 +9336,175 @@ mod tests {
             let _ = std::fs::remove_file(&bam_path);
             let _ = std::fs::remove_file(&bai_path);
         }
+    }
+
+    #[test]
+    fn test_mate_window_splice_count_is_not_doubled() {
+        // Ports CigarParser.java:65 (`this.spliceCount = new HashMap<>();`): the mate-window
+        // partial pipeline owns a FRESH spliceCount, so its junctions must never be merged
+        // into (or written back over) the primary region's map at the tile seam.
+        use noodles::core::Position;
+        use noodles::csi::binning_index::index::reference_sequence::{
+            bin::Chunk, index::LinearIndex,
+        };
+        use noodles::csi::binning_index::Indexer;
+        use noodles::sam::alignment::io::Write as AlignmentWrite;
+        use noodles::sam::alignment::record::cigar::op::Kind;
+        use noodles::sam::alignment::record::cigar::Op;
+        use noodles::sam::alignment::record::data::field::Tag;
+        use noodles::sam::alignment::record_buf::data::field::Value as BufValue;
+        use noodles::sam::alignment::record_buf::{
+            Cigar, Data, QualityScores, RecordBuf, Sequence,
+        };
+        use std::num::NonZeroUsize;
+
+        let chr = "chr1";
+        let pid = std::process::id();
+        let bam_path = std::env::temp_dir().join(format!("vr_sv_splice_{pid}.bam"));
+        let bai_path = bam_path.with_extension("bam.bai");
+        let header = noodles::sam::Header::builder()
+            .add_reference_sequence(
+                chr,
+                noodles::sam::header::record::value::map::Map::<
+                    noodles::sam::header::record::value::map::ReferenceSequence,
+                >::new(NonZeroUsize::new(200).unwrap()),
+            )
+            .build();
+        {
+            let file = std::fs::File::create(&bam_path).unwrap();
+            let mut writer = noodles::bam::io::Writer::new(file);
+            writer.write_header(&header).unwrap();
+            // One spliced read `20M50N20M` @ 10 -> junction key "29-99".
+            let cigar: Cigar = [
+                Op::new(Kind::Match, 20),
+                Op::new(Kind::Skip, 50),
+                Op::new(Kind::Match, 20),
+            ]
+            .into_iter()
+            .collect();
+            let data: Data = [(Tag::EDIT_DISTANCE, BufValue::from(0i32))]
+                .into_iter()
+                .collect();
+            let rec = RecordBuf::builder()
+                .set_name("spliced")
+                .set_flags(noodles::sam::alignment::record::Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(10usize).unwrap())
+                .set_mapping_quality(
+                    noodles::sam::alignment::record::MappingQuality::try_from(60).unwrap(),
+                )
+                .set_cigar(cigar)
+                .set_sequence(Sequence::from(vec![b'A'; 40]))
+                .set_quality_scores(QualityScores::from(vec![35u8; 40]))
+                .set_data(data)
+                .build();
+            let start_vp = writer.get_ref().virtual_position();
+            writer.write_alignment_record(&header, &rec).unwrap();
+            let end_vp = writer.get_ref().virtual_position();
+            writer.try_finish().unwrap();
+
+            let mut indexer = Indexer::<LinearIndex>::new(14, 5).unwrap();
+            indexer
+                .add_record(
+                    Some((
+                        0,
+                        Position::try_from(10usize).unwrap(),
+                        Position::try_from(99usize).unwrap(),
+                        true,
+                    )),
+                    Chunk::new(start_vp, end_vp),
+                )
+                .unwrap();
+            noodles::bam::bai::io::Writer::new(std::fs::File::create(&bai_path).unwrap())
+                .write_index(&indexer.build(1))
+                .unwrap();
+        }
+
+        let mut reference = Reference::new();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: chr.to_string(),
+                sequence_start: 1,
+                sequence_end: 200,
+            });
+        reference.region_sequences.push(vec![b'A'; 200]);
+        reference
+            .reference_sequences
+            .insert(chr.to_string(), vec![b'A'; 200]);
+        let mut chr_lens = HashMap::new();
+        chr_lens.insert(chr.to_string(), 200usize);
+        let config = crate::config::Config::default();
+
+        // Probe which junction key the spliced read records.
+        let mut probe = crate::variations::VariationData::default();
+        partial_pipeline(
+            &bam_path,
+            &mut probe,
+            &mut reference,
+            chr,
+            1,
+            150,
+            &config,
+            &chr_lens,
+        )
+        .unwrap();
+        let key = probe
+            .splice
+            .iter()
+            .next()
+            .expect("spliced read must record a splice junction")
+            .clone();
+
+        // Direct path (partial_pipeline_paths): the parser must not be seeded with,
+        // or write back, the primary region's spliceCount.
+        let mut direct = crate::variations::VariationData::default();
+        direct.splice.insert(key.clone());
+        direct.splice_count.insert(key.clone(), [1]);
+        partial_pipeline(
+            &bam_path,
+            &mut direct,
+            &mut reference,
+            chr,
+            1,
+            150,
+            &config,
+            &chr_lens,
+        )
+        .unwrap();
+        assert_eq!(
+            direct.splice_count.get(&key),
+            Some(&[1]),
+            "mate-window spliceCount must not double"
+        );
+
+        // Merge path (partial_pipeline_subinterval_into): sub_vd.spliceCount must not
+        // be merged back into the primary region's map.
+        let mut merged = crate::variations::VariationData::default();
+        merged.splice.insert(key.clone());
+        merged.splice_count.insert(key.clone(), [1]);
+        let mut piled_spans = vec![(1, 5)];
+        let bam_paths = vec![bam_path.to_string_lossy().into_owned()];
+        partial_pipeline_paths_subintervals(
+            &bam_paths,
+            &mut merged,
+            &mut reference,
+            chr,
+            1,
+            150,
+            &mut piled_spans,
+            &config,
+            &chr_lens,
+        )
+        .unwrap();
+        assert_eq!(
+            merged.splice_count.get(&key),
+            Some(&[1]),
+            "merged mate-window spliceCount must not double"
+        );
+
+        let _ = std::fs::remove_file(&bam_path);
+        let _ = std::fs::remove_file(&bai_path);
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub(crate) fn btree_range_inclusive<K: Ord + Copy, V>(
     .flatten()
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn btree_range_mut_inclusive<K: Ord + Copy, V>(
     map: &mut BTreeMap<K, V>,
