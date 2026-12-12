@@ -6139,11 +6139,14 @@ pub fn get_soft_clipped_length(cigar: &[(u32, CigarKind)]) -> u32 {
 }
 
 /// Parse the `-a` amplicon parameter "distance:fraction" into (distance, fraction).
-/// Falls back to (10, 0.95) on parse failure, matching Java parseCigarWithAmpCase.
+/// Ports `CigarParser.parseCigarWithAmpCase` (`CigarParser.java:1311-1321`):
+/// `split(":")[0]` via `Integer.parseInt` (strict, no whitespace) and `split[1]` via
+/// `Double.parseDouble` (trims surrounding whitespace). Falls back to (10, 0.95) on
+/// parse failure, matching the Java `NumberFormatException` catch.
 pub(crate) fn parse_amp_param(param: &str) -> (i32, f64) {
     let mut parts = param.split(':');
     let distance = parts.next().and_then(|s| s.parse::<i32>().ok());
-    let fraction = parts.next().and_then(|s| s.parse::<f64>().ok());
+    let fraction = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
     match (distance, fraction) {
         (Some(d), Some(f)) => (d, f),
         _ => (10, 0.95),
@@ -8554,6 +8557,9 @@ mod tests {
     fn parse_amp_param_iterator_parity() {
         assert_eq!(parse_amp_param("15:0.85"), (15, 0.85));
         assert_eq!(parse_amp_param("15:0.85:extra"), (15, 0.85));
+        // Double.parseDouble trims the fraction field; Integer.parseInt does not trim distance.
+        assert_eq!(parse_amp_param("15:0.85 "), (15, 0.85));
+        assert_eq!(parse_amp_param(" 15:0.85"), (10, 0.95));
         assert_eq!(parse_amp_param("bad"), (10, 0.95));
         assert_eq!(parse_amp_param(""), (10, 0.95));
         assert_eq!(parse_amp_param("15:"), (10, 0.95));
