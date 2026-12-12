@@ -5607,6 +5607,15 @@ pub fn create_output_writer(config: &config::Config) -> OutputDestination {
     }
 }
 
+/// Backwards-compatible alias for existing call sites.
+#[deprecated(
+    since = "1.0.10",
+    note = "use create_output_writer; removal planned for 2.0"
+)]
+pub fn get_output_writer(config: &config::Config) -> OutputDestination {
+    create_output_writer(config)
+}
+
 fn is_bgzf_output_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -5716,7 +5725,19 @@ impl<W: std::io::Write> std::io::Write for InjectedWriter<W> {
     }
 }
 
-impl<W: std::io::Write> EngineWriter for InjectedWriter<W> {}
+impl<W: std::io::Write> EngineWriter for InjectedWriter<W> {
+    fn emit_column_header(&mut self, config: &config::Config) -> Result<(), VardictError> {
+        // `-h` describes the intermediate `.var` columns. For VCF output the CLI's
+        // `--DP ERR` path prints it to stdout (Java's `System.out`) while variant rows go to
+        // stderr; an injected writer has a single stream, so never interleave the non-VCF
+        // header into the VCF.
+        if config.emit_intermediate || config.splice {
+            crate::output::table::print_header(self, config).map_err(VardictError::Io)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 const TABIX_MAX_COORD_BP: usize = 536_870_912;
 const CSI_MIN_SHIFT: u8 = 14;
@@ -15464,6 +15485,24 @@ mod tests {
             with_h,
             String::from_utf8(vcf_without_h).unwrap(),
             "-h must be a no-op for VCF output"
+        );
+
+        // `--DP ERR` keeps `-h` enabled because the CLI prints the header to stdout while the
+        // VCF goes to stderr; an injected writer has one stream, so the header must stay out.
+        let mut vcf_with_h_err = Vec::new();
+        crate::run_with_writer(
+            &crate::config::Config {
+                column_header: true,
+                debug_print: Some("ERR".to_string()),
+                ..base_cfg.clone()
+            },
+            &mut vcf_with_h_err,
+        )
+        .expect("-h --DP ERR must not fail VCF output");
+        let with_h_err = String::from_utf8(vcf_with_h_err).unwrap();
+        assert!(
+            with_h_err.starts_with("##fileformat=VCF"),
+            "-h --DP ERR must not prepend the .var column header to the VCF stream, got:\n{with_h_err}"
         );
 
         // `-h` still prints the column header for intermediate `.var` output.

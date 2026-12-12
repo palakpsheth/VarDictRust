@@ -503,6 +503,14 @@ pub fn left_align_cpra_with_window(
     )
 }
 
+/// Upstream window start for a 5' left-alignment retry: the span is measured from `pos1`.
+/// Halving an absolute window coordinate instead would fetch half the chromosome for a
+/// variant at a large position.
+#[inline]
+fn upstream_window_start(pos1: u32, span: u32) -> u32 {
+    pos1.saturating_sub(span).max(1)
+}
+
 /// Fully 5' left-align `(pos1, ref_in, alt_in)` against a reference accessor: the upstream window
 /// doubles until the repeat boundary (or the contig start) is reached, so an indel represented
 /// anywhere inside a repeat longer than the initial 64 bp window normalizes to the same CPRA as
@@ -526,7 +534,7 @@ where
 {
     let mut span = 64u32;
     loop {
-        let win_start = pos1.saturating_sub(span).max(1);
+        let win_start = upstream_window_start(pos1, span);
         let mut win = Vec::with_capacity(pos1.saturating_sub(win_start) as usize + 1);
         for p in win_start..=pos1 {
             win.push(base_at(p)?);
@@ -844,7 +852,8 @@ fn build_custom_table(
                                 "Hotspot allele {chrom}:{pos1} end coordinate {ref_end} exceeds u32::MAX"
                             ))
                         })?;
-                        let mut win_start = pos1.saturating_sub(64).max(1);
+                        let mut span = 64u32;
+                        let mut win_start = upstream_window_start(pos1, span);
                         loop {
                             let win_bytes = fetch_subsequence(
                                 fasta_path,
@@ -875,9 +884,11 @@ fn build_custom_table(
                                 alt_allele = la;
                                 break;
                             }
-                            // Clipped by the window: halve it and re-align against more upstream
-                            // reference until the real repeat boundary (or contig start) is hit.
-                            win_start /= 2;
+                            // Clipped by the window: double the span measured from `pos1` and
+                            // re-align against more upstream reference until the real repeat
+                            // boundary (or contig start) is hit.
+                            span = span.saturating_mul(2);
+                            win_start = upstream_window_start(pos1, span);
                         }
                     }
                 }
@@ -1302,19 +1313,15 @@ impl HotspotCatalog {
             && (reference.is_some() || self.overlaps_position_window(chr, variant.start_pos))
         {
             if let Ok(pos_u) = u32::try_from(variant.start_pos) {
-                // Cheap distance pre-check: indel left-alignment never moves right, while
-                // MNV trimming moves at most `min(ref, alt) - 1` right, so with no entry
-                // within reach nothing can match.
-                let max_lp = if variant.ref_allele.len() == variant.var_allele.len() {
-                    let lead_max = variant
-                        .ref_allele
-                        .len()
-                        .min(variant.var_allele.len())
-                        .saturating_sub(1);
-                    pos_u.saturating_add(u32::try_from(lead_max).unwrap_or(u32::MAX))
-                } else {
-                    pos_u
-                };
+                // Cheap distance pre-check: normalization can only move right by trimming a
+                // shared prefix, at most `min(ref, alt) - 1` (equal-length MNVs and
+                // unequal-length alleles alike), so with no entry within reach nothing can match.
+                let lead_max = variant
+                    .ref_allele
+                    .len()
+                    .min(variant.var_allele.len())
+                    .saturating_sub(1);
+                let max_lp = pos_u.saturating_add(u32::try_from(lead_max).unwrap_or(u32::MAX));
                 let Some(floor) = self
                     .leftmost_entry_pos(chr)
                     .filter(|&floor| floor <= max_lp)
@@ -1879,6 +1886,32 @@ mod tests {
             cat.matches_variant("chr1", &variant_at(100, "AC", "AG"), Some(&reference)),
             "MNV AC>AG at 100 trims to C>G at 101 and must match the catalog entry there"
         );
+    }
+
+    /// Unequal-length alleles also move right when a shared prefix is trimmed, so the
+    /// distance pre-check must allow that displacement too.
+    #[test]
+    fn indel_matches_entry_after_prefix_trim_to_the_right() {
+        let cat =
+            HotspotCatalog::Custom(parse_hotspot_bytes(b"chr20\t13675223\tGAGAA\tG\n").unwrap());
+        let reference = hg002_chr20_gaa_reference();
+        assert!(
+            cat.matches_variant(
+                "chr20",
+                &variant_at(13_675_222, "GGAGAA", "GG"),
+                Some(&reference)
+            ),
+            "GGAGAA>GG at 13675222 trims to GAGAA>G at 13675223 and must match the catalog entry"
+        );
+    }
+
+    /// The upstream retry window doubles the span measured from `pos1`; halving the
+    /// absolute start instead would fetch half the chromosome at a large position.
+    #[test]
+    fn upstream_retry_window_doubles_span_from_pos() {
+        let pos1 = 13_675_295;
+        assert_eq!(upstream_window_start(pos1, 64), 13_675_231);
+        assert_eq!(upstream_window_start(pos1, 128), 13_675_167);
     }
 
     /// Finding 22: a headerless VCF row with a numeric ID must not be parsed as BED.

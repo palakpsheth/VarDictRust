@@ -2109,6 +2109,76 @@ pub fn parse_java_number_u8(s: &str) -> Result<u8, String> {
     u8::try_from(v).map_err(|_| format!("Invalid u8 value '{s}'"))
 }
 
+/// Ports `Double.parseDouble`'s full grammar: surrounding whitespace, optional sign,
+/// `NaN`/`Infinity`, decimal and hexadecimal (`0x1.0p-1`) significands, and the optional
+/// `f`/`F`/`d`/`D` suffix.
+pub fn parse_java_double(s: &str) -> Result<f64, String> {
+    // Java's `String.trim()` strips only code points <= U+0020, not Unicode whitespace.
+    let trimmed = s.trim_matches(|c: char| c <= ' ');
+    let (negative, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if unsigned == "NaN" {
+        return Ok(f64::NAN);
+    }
+    if unsigned == "Infinity" {
+        return Ok(if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    let core = trimmed
+        .strip_suffix(['f', 'F', 'd', 'D'])
+        .unwrap_or(trimmed);
+    let unsigned_core = unsigned
+        .strip_suffix(['f', 'F', 'd', 'D'])
+        .unwrap_or(unsigned);
+    if let Some(hex) = unsigned_core
+        .strip_prefix("0x")
+        .or_else(|| unsigned_core.strip_prefix("0X"))
+    {
+        let magnitude =
+            parse_hex_float_magnitude(hex).ok_or_else(|| format!("Invalid numeric value '{s}'"))?;
+        return Ok(if negative { -magnitude } else { magnitude });
+    }
+    let value = core
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid numeric value '{s}'"))?;
+    // Rust also accepts `inf`/`infinity` (and `NaN` with a suffix), which Java rejects;
+    // overflow always contains a digit.
+    if !value.is_finite() && !core.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid numeric value '{s}'"));
+    }
+    Ok(value)
+}
+
+/// Magnitude of a Java hexadecimal floating-point significand (the part after `0x`):
+/// hex digits with an optional `.` and a mandatory `p`/`P` binary exponent.
+fn parse_hex_float_magnitude(body: &str) -> Option<f64> {
+    let (significand, exponent) = body.split_once(['p', 'P'])?;
+    let exponent: i64 = exponent.parse().ok()?;
+    let (int_part, frac_part) = significand.split_once('.').unwrap_or((significand, ""));
+    let mut mantissa = 0.0f64;
+    let mut digits = 0usize;
+    for c in int_part.bytes().chain(frac_part.bytes()) {
+        let digit = (c as char).to_digit(16)?;
+        mantissa = mantissa * 16.0 + f64::from(digit);
+        digits += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    if mantissa == 0.0 {
+        // `0 * 2^huge` would be NaN, but Java parses a zero significand as zero.
+        return Some(0.0);
+    }
+    let scale = exponent.saturating_sub(4 * i64::try_from(frac_part.len()).ok()?);
+    let scale = i32::try_from(scale).unwrap_or(if scale < 0 { i32::MIN } else { i32::MAX });
+    Some(mantissa * 2.0f64.powi(scale))
+}
+
 /// Strict `-a`/`--amplicon` `"distance:overlap[:ignored...]"` parser, matching
 /// `CigarParser.parseCigarWithAmpCase` (`CigarParser.java:1311-1321`):
 /// `split(":")[0]` via `Integer.parseInt` (strict, no whitespace) and `split[1]`
@@ -2117,7 +2187,7 @@ pub fn parse_java_number_u8(s: &str) -> Result<u8, String> {
 pub fn parse_amplicon_param(raw: &str) -> Option<(i32, f64)> {
     let mut fields = raw.split(':');
     let distance = fields.next()?.parse::<i32>().ok()?;
-    let overlap = fields.next()?.trim().parse::<f64>().ok()?;
+    let overlap = parse_java_double(fields.next()?).ok()?;
     Some((distance, overlap))
 }
 
@@ -3292,6 +3362,40 @@ mod tests {
             ..Config::default()
         };
         assert!(bad_af_inject.validate_vcf_thresholds().is_err());
+    }
+
+    #[test]
+    fn amplicon_overlap_accepts_full_java_double_grammar() {
+        assert_eq!(parse_amplicon_param("10:0.95d"), Some((10, 0.95)));
+        assert_eq!(parse_amplicon_param("10:0.95F"), Some((10, 0.95)));
+        assert_eq!(parse_amplicon_param("10: .5 "), Some((10, 0.5)));
+        assert_eq!(parse_amplicon_param("10:1e1"), Some((10, 10.0)));
+        assert_eq!(parse_amplicon_param("10:0x1.0p-1"), Some((10, 0.5)));
+        assert_eq!(parse_amplicon_param("10: 0x1.8p1 "), Some((10, 3.0)));
+        assert_eq!(parse_amplicon_param("10:-0x1p3"), Some((10, -8.0)));
+        assert_eq!(parse_amplicon_param("10:0x0p100000"), Some((10, 0.0)));
+        assert_eq!(
+            parse_amplicon_param("10:0x1p100000"),
+            Some((10, f64::INFINITY))
+        );
+        // Java's String.trim() strips code points <= U+0020 only.
+        assert_eq!(parse_amplicon_param("10:\t0.5\u{0}"), Some((10, 0.5)));
+        assert_eq!(
+            parse_amplicon_param("10:Infinity"),
+            Some((10, f64::INFINITY))
+        );
+        assert!(
+            parse_amplicon_param("10:NaN").is_some_and(|(_, v)| v.is_nan()),
+            "Double.parseDouble accepts NaN"
+        );
+        // Java rejects these spellings/grammars.
+        assert!(parse_amplicon_param("10:inf").is_none());
+        assert!(parse_amplicon_param("10:\u{a0}0.5").is_none());
+        assert!(parse_amplicon_param("10:NaNf").is_none());
+        assert!(parse_amplicon_param("10:Infinityd").is_none());
+        assert!(parse_amplicon_param("10:0x1p").is_none());
+        assert!(parse_amplicon_param("10:0x.p1").is_none());
+        assert!(parse_amplicon_param("10:0.95dd").is_none());
     }
 
     #[test]

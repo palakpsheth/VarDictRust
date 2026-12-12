@@ -320,7 +320,7 @@ jobs:
 
           try:
               cases = [
-                  ("compat_vardictjava_simple", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24385_chr_1_2461030051_2461030611.bam", "-N", "NA24385", "-R", "1:2461030051-2461030611", "-f", "0.01", "--compat=vardictjava", "-th", "2"]),
+                  ("compat_vardictjava_simple", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24385_chr_1_246981051_246981611.bam", "-N", "NA24385", "-R", "1:246981051-246981611", "-f", "0.01", "--compat=vardictjava", "-th", "2"]),
                   ("compat_vardictjava_somatic", [vdr, "-G", fa_hg19, "-b", f"{vjb}/HCC2218_BL_realigins.bam|{vjb}/HCC2218_C_realigins.bam", "-N", "HCC_T|HCC_N", "-R", "chrX:7811670-7811868", "-f", "0.001", "--fisher", "--compat=vardictjava", "-th", "2"]),
                   ("compat_v1_2_tile100k_simple", [vdr, "-G", fa_b37, "-b", f"{vjb}/NA24631_sorted.chr1.1000k.bam", "-N", "NA24631", "-R", "1:1-499702", "-f", "0.005", "--compat=v1.2", "-th", "2"]),
                   ("compat_v1_2_tile100k_somatic", [vdr, "-G", fa_hg1k, "-b", f"{vjb}/TumorA.StrongLOH.chr21.bam|{vjb}/NormalA.StrongLOH.chr21.bam", "-N", "TUMOR|NORMAL", "-R", "21:10996701-11186054", "-Q", "10", "-f", "0.01", "--fisher", "--compat=v1.2", "-th", "2"]),
