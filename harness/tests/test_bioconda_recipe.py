@@ -1057,12 +1057,12 @@ class TestNfCoreModulePackaging(unittest.TestCase):
         )
 
     def test_readme_container_uris_match_nfcore_meta(self):
-        readme = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
+        readme = (ROOT_DIR / "docs" / "usage.md").read_text(encoding="utf-8")
         meta_yml = (NFCORE_MOD_DIR / "meta.yml").read_text(encoding="utf-8")
         self.assertNotIn(
             "ghcr.io/palakpsheth/vardictrust",
             readme,
-            "README.md must not reference unpublished ghcr.io/palakpsheth/vardictrust images",
+            "docs/usage.md must not reference unpublished ghcr.io/palakpsheth/vardictrust images",
         )
         wave_uris = re.findall(
             r"(?:oras://)?community\.wave\.seqera\.io/library/htslib_vardictrust:[0-9a-f]{16}",
@@ -1071,13 +1071,13 @@ class TestNfCoreModulePackaging(unittest.TestCase):
         self.assertGreaterEqual(
             len(wave_uris),
             2,
-            "README.md must document verified multi-arch Seqera Wave container URIs",
+            "docs/usage.md must document verified multi-arch Seqera Wave container URIs",
         )
         for uri in wave_uris:
             self.assertIn(
                 uri,
                 meta_yml,
-                f"README.md Wave container URI {uri!r} not found in packaging/nf-core/modules/vardictrust/meta.yml",
+                f"docs/usage.md Wave container URI {uri!r} not found in packaging/nf-core/modules/vardictrust/meta.yml",
             )
 
     def test_prepare_nfcore_pr_pure_mit_and_wave_uri_sync(self):

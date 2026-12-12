@@ -304,34 +304,34 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
 
     require_regex(
         repo_root,
-        "README.md",
+        "docs/cli-reference.md",
         rf"`{n_flags}` CLI flags across {n_groups} functional groups",
-        f"README.md cites {n_flags} CLI flags across {n_groups} functional groups",
+        f"docs/cli-reference.md cites {n_flags} CLI flags across {n_groups} functional groups",
         errors,
     )
     forbid_regex(
         repo_root,
-        "README.md",
+        "docs/cli-reference.md",
         r"`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
-        "README.md stale 87–95 CLI flags or 6 functional groups",
+        "docs/cli-reference.md stale 87–95 CLI flags or 6 functional groups",
         errors,
     )
 
-    readme_text = read_text(repo_root, "README.md", errors)
-    if readme_text:
+    cli_doc_text = read_text(repo_root, "docs/cli-reference.md", errors)
+    if cli_doc_text:
         sec_m = re.search(
             r"^## CLI Parameter Reference\n(.*?)(?=^## |\Z)",
-            readme_text,
+            cli_doc_text,
             re.MULTILINE | re.DOTALL,
         )
         if not sec_m:
-            errors.append("README.md: missing '## CLI Parameter Reference' section")
+            errors.append("docs/cli-reference.md: missing '## CLI Parameter Reference' section")
         else:
             cli_sec = sec_m.group(1)
             found_headings = re.findall(r"^### (\d+\. [^\n]+)$", cli_sec, re.MULTILINE)
             if tuple(found_headings) != EXPECTED_CLI_HEADINGS:
                 errors.append(
-                    f"README.md: CLI Parameter Reference headings {found_headings} != {list(EXPECTED_CLI_HEADINGS)}"
+                    f"docs/cli-reference.md: CLI Parameter Reference headings {found_headings} != {list(EXPECTED_CLI_HEADINGS)}"
                 )
             data_rows = [
                 ln
@@ -342,9 +342,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             ]
             if len(data_rows) != n_flags:
                 errors.append(
-                    f"README.md: CLI Parameter Reference tables contain {len(data_rows)} flag rows, expected {n_flags}"
+                    f"docs/cli-reference.md: CLI Parameter Reference tables contain {len(data_rows)} flag rows, expected {n_flags}"
                 )
-            readme_specs: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
+            cli_doc_specs: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
             for row in data_rows:
                 cells = [c.strip() for c in re.split(r"(?<!\\)\|", row)[1:-1]]
                 if len(cells) < 2:
@@ -353,10 +353,10 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
                 is_pos = short_cell == "positional"
                 shorts = tuple(re.findall(r"`(-[^`]+)`", short_cell))
                 longs = tuple(re.findall(r"`(--[^`]+)`", long_cell))
-                readme_specs.append((shorts, longs, is_pos))
-            if len(set(readme_specs)) != len(readme_specs):
+                cli_doc_specs.append((shorts, longs, is_pos))
+            if len(set(cli_doc_specs)) != len(cli_doc_specs):
                 errors.append(
-                    "README.md: duplicate CLI flag row signature detected in CLI Parameter Reference"
+                    "docs/cli-reference.md: duplicate CLI flag row signature detected in CLI Parameter Reference"
                 )
 
             cli_rs = read_text(repo_root, "crates/vardictrust/src/cli.rs", errors)
@@ -403,11 +403,11 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
                         errors.append(
                             f"crates/vardictrust/src/cli.rs: parsed {len(cli_specs)} Cli fields, expected {n_flags}"
                         )
-                    missing_in_readme = sorted(set(cli_specs) - set(readme_specs))
-                    extra_in_readme = sorted(set(readme_specs) - set(cli_specs))
-                    if missing_in_readme or extra_in_readme:
+                    missing_in_doc = sorted(set(cli_specs) - set(cli_doc_specs))
+                    extra_in_doc = sorted(set(cli_doc_specs) - set(cli_specs))
+                    if missing_in_doc or extra_in_doc:
                         errors.append(
-                            f"README.md vs cli.rs 1:1 CLI flag mismatch: missing_in_readme={missing_in_readme}, extra_in_readme={extra_in_readme}"
+                            f"docs/cli-reference.md vs cli.rs 1:1 CLI flag mismatch: missing_in_doc={missing_in_doc}, extra_in_doc={extra_in_doc}"
                         )
 
     roadmap_text = read_text(repo_root, "ROADMAP.md", errors)
@@ -512,7 +512,6 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         rf"|(?<![=0-9–-]){stale_switch_tok}\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
     )
     for compat_doc in (
-        "README.md",
         "ROADMAP.md",
         "AGENTS.md",
         "DIVERGENCES.md",
@@ -544,6 +543,17 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             compat_doc,
             stale_41_switch_re,
             f"{compat_doc} stale 41–55 CompatProfile switch count (41–55 forbidden; expected {n_switches})",
+            errors,
+        )
+    for stale_only_doc in (
+        "docs/cli-reference.md",
+        "docs/usage.md",
+    ):
+        forbid_regex(
+            repo_root,
+            stale_only_doc,
+            stale_41_switch_re,
+            f"{stale_only_doc} stale 41–55 CompatProfile switch count (41–55 forbidden; expected {n_switches})",
             errors,
         )
     for extra_switch_doc in (
@@ -1415,6 +1425,7 @@ def check_scholarly_citation_integrity(
         "UPSTREAM.toml",
         "LICENSE-3RD-PARTY",
         "docs/migration.md",
+        "docs/attribution.md",
         "docs/validation/gcp-study-protocol.md",
         "docs/validation/omnibus-empirical-validation.md",
         "paper/README.md",

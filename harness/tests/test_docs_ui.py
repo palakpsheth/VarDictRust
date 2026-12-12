@@ -1393,17 +1393,17 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         self.assertIn('"cigar_mnv_no_plus5_qcliff"', cfg_src)
         self.assertIn('"somatic_is_noise_indel_strong"', cfg_src)
 
-        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        cli_sec_start = readme.index("## CLI Parameter Reference")
-        cli_sec_end = readme.index("*Commons-CLI Single-Dash", cli_sec_start)
-        cli_sec = readme[cli_sec_start:cli_sec_end]
+        cli_doc = (REPO_ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
+        cli_sec_start = cli_doc.index("## CLI Parameter Reference")
+        cli_sec_end = cli_doc.index("*Commons-CLI Single-Dash", cli_sec_start)
+        cli_sec = cli_doc[cli_sec_start:cli_sec_end]
         group_headings = re.findall(r"^### \d+\. .+$", cli_sec, flags=re.MULTILINE)
         self.assertEqual(len(group_headings), 7, f"Expected 7 CLI parameter groups, got {group_headings}")
         flag_rows = [
             ln for ln in cli_sec.splitlines()
             if ln.startswith("| ") and not ln.startswith("| Short ") and not ln.startswith("| :---")
         ]
-        self.assertEqual(len(flag_rows), 96, f"Expected 96 CLI flag rows across 7 groups in README.md, got {len(flag_rows)}")
+        self.assertEqual(len(flag_rows), 96, f"Expected 96 CLI flag rows across 7 groups in docs/cli-reference.md, got {len(flag_rows)}")
         self.assertIn(r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|learn[:MAX_FDR]\|annotate\|off]", cli_sec)
         self.assertIn(r"--hotspot[=FILE\|builtin\|builtin-solid\|builtin-heme[:MIN_AF:MIN_VD]\|off]", cli_sec)
         self.assertIn(r"--noise-model[=MAX_ERRP\|annotate\|off]", cli_sec)
@@ -1422,7 +1422,6 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         self.assertIn("--hotspot", wiki_home)
 
         for rel_name, doc_text in (
-            ("README.md", readme),
             ("ROADMAP.md", roadmap),
             ("docs/migration.md", migration),
         ):
@@ -1461,6 +1460,8 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
                 "crates/vardictrust/src/cli.rs",
                 "crates/vardictrust/src/completions_man.rs",
                 "README.md",
+                "docs/cli-reference.md",
+                "docs/usage.md",
                 "CITATION.cff",
                 "ROADMAP.md",
                 "AGENTS.md",
@@ -1936,6 +1937,9 @@ code {{ font-family: monospace; background-color: rgba(175, 184, 193, 0.2); padd
                     "https://github.com/roysomak4/VarDict-Go",
                     "https://pmc.ncbi.nlm.nih.gov/articles/PMC",
                     "https://doi.org/10.",
+                    "https://rewrites.bio",
+                    "DIVERGENCES.md",
+                    "ROADMAP.md",
                     "docs/",
                     "#",
                 )
