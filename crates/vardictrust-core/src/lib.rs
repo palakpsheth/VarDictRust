@@ -5347,6 +5347,40 @@ fn directory_target_io_error(label: &str, path: &Path) -> std::io::Error {
     )
 }
 
+/// Copies a fully staged output into its destination.
+///
+/// The source is drained before the first byte reaches `dst`, so a failed
+/// read can never leave the destination truncated (the old output survives).
+fn copy_staged(src: &mut impl std::io::Read, dst: &mut impl std::io::Write) -> std::io::Result<()> {
+    let mut staged = Vec::new();
+    std::io::Read::read_to_end(src, &mut staged)?;
+    std::io::Write::write_all(dst, &staged)?;
+    std::io::Write::flush(dst)
+}
+
+/// Pinned destination adapter that truncates the file lazily on the first
+/// write: `copy_staged` reads the whole staged source first, so a failed read
+/// leaves the previous output untouched instead of destroying it.
+struct TruncateOnFirstWrite<'a> {
+    file: &'a mut std::fs::File,
+    truncated: bool,
+}
+
+impl std::io::Write for TruncateOnFirstWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.truncated {
+            self.file.set_len(0)?;
+            std::io::Seek::seek(self.file, std::io::SeekFrom::Start(0))?;
+            self.truncated = true;
+        }
+        std::io::Write::write(self.file, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(self.file)
+    }
+}
+
 enum StagedFileTarget {
     AtomicTmp {
         final_path: std::path::PathBuf,
@@ -5459,11 +5493,13 @@ impl StagedFileTarget {
                 ..
             } => {
                 let mut src = std::fs::File::open(&*scratch_path)?;
-                dst_file.set_len(0)?;
-                std::io::Seek::seek(dst_file, std::io::SeekFrom::Start(0))?;
-                std::io::copy(&mut src, dst_file)?;
-                std::io::Write::flush(dst_file)?;
-                sync_file_ignoring_special(dst_file).map_err(|e| match e {
+                let mut dst = TruncateOnFirstWrite {
+                    file: dst_file,
+                    truncated: false,
+                };
+                copy_staged(&mut src, &mut dst)?;
+                std::io::Write::flush(&mut dst)?;
+                sync_file_ignoring_special(dst.file).map_err(|e| match e {
                     VardictError::Io(io_e) => io_e,
                     other => std::io::Error::other(other.to_string()),
                 })?;
@@ -6193,6 +6229,18 @@ fn resolve_effective_config(
     }
 
     validate_index_flags(&effective)?;
+
+    // `-h` describes the intermediate `.var` columns only. It must never be
+    // interleaved into the VCF stream (the oracle pipeline's R/Perl stages
+    // choke on or drop that line), so suppress it for VCF output unless the
+    // header goes to stdout while `--DP ERR` routes the VCF itself to stderr
+    // (VarDictJava prints the header to System.out in that case).
+    let vcf_output = !effective.emit_intermediate && !effective.splice;
+    let header_goes_to_stdout =
+        effective.output_path.is_none() && effective.debug_print.as_deref() == Some("ERR");
+    if vcf_output && !header_goes_to_stdout {
+        effective.column_header = false;
+    }
 
     Ok((effective, mode, preloaded_bed_lines))
 }
@@ -15304,6 +15352,136 @@ mod tests {
                 std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn column_header_is_suppressed_for_vcf_output() {
+        let micro_ref = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/micro/micro.ref.fa"
+        );
+        let micro_bam = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/micro/micro.bam"
+        );
+        let base_cfg = crate::config::Config {
+            reference: micro_ref.to_string(),
+            bam: micro_bam.to_string(),
+            region: Some("chr1:40-260".to_string()),
+            threads: 1,
+            ..Default::default()
+        };
+
+        // Oracle pipeline (`vardict-java -h | teststrandbias.R | var2vcf_valid.pl`):
+        // the `.var` column header is never part of the VCF (R chokes on it), so `-h`
+        // must be a no-op for VCF output instead of corrupting the stream.
+        let mut vcf_with_h = Vec::new();
+        crate::run_with_writer(
+            &crate::config::Config {
+                column_header: true,
+                ..base_cfg.clone()
+            },
+            &mut vcf_with_h,
+        )
+        .expect("-h must not fail VCF output");
+        let with_h = String::from_utf8(vcf_with_h).unwrap();
+        assert!(
+            with_h.starts_with("##fileformat=VCF"),
+            "-h must not prepend the .var column header to the VCF stream, got:\n{with_h}"
+        );
+        assert!(
+            !with_h.lines().any(|line| line.starts_with("Sample\t")),
+            "-h must not inject the .var column header into the VCF stream, got:\n{with_h}"
+        );
+        assert!(
+            with_h.lines().any(|line| line.starts_with("#CHROM\tPOS\t")),
+            "VCF column line required"
+        );
+
+        let mut vcf_without_h = Vec::new();
+        crate::run_with_writer(&base_cfg, &mut vcf_without_h).unwrap();
+        assert_eq!(
+            with_h,
+            String::from_utf8(vcf_without_h).unwrap(),
+            "-h must be a no-op for VCF output"
+        );
+
+        // `-h` still prints the column header for intermediate `.var` output.
+        let mut var_with_h = Vec::new();
+        crate::run_with_writer(
+            &crate::config::Config {
+                column_header: true,
+                emit_intermediate: true,
+                ..base_cfg
+            },
+            &mut var_with_h,
+        )
+        .unwrap();
+        let var = String::from_utf8(var_with_h).unwrap();
+        assert!(
+            var.starts_with("Sample\t"),
+            "-h must still print the .var column header for intermediate output, got:\n{var}"
+        );
+    }
+
+    #[test]
+    fn failed_direct_temp_commit_preserves_old_output() {
+        // Destination that accepts at most `budget` bytes and fails any chunk that
+        // would exceed it BEFORE writing a byte of that chunk (a failed `write`
+        // commits nothing, like a syscall returning -1).
+        struct FaultyDst {
+            content: Vec<u8>,
+            pos: usize,
+            budget: usize,
+        }
+
+        impl std::io::Write for FaultyDst {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if buf.len() > self.budget {
+                    return Err(std::io::Error::other("injected write failure"));
+                }
+                self.budget -= buf.len();
+                if self.pos + buf.len() > self.content.len() {
+                    self.content.resize(self.pos + buf.len(), 0);
+                }
+                self.content[self.pos..self.pos + buf.len()].copy_from_slice(buf);
+                self.pos += buf.len();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Larger than std::io::copy's 8 KiB chunk: a streaming copy would land
+        // the first chunk before failing, losing the old destination bytes.
+        let new_content = vec![b'N'; 20 * 1024];
+        let old_content = vec![b'O'; 1024];
+
+        let mut dst = FaultyDst {
+            content: old_content.clone(),
+            pos: 0,
+            budget: 10 * 1024,
+        };
+        let err = copy_staged(&mut std::io::Cursor::new(&new_content), &mut dst)
+            .expect_err("write failure must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(
+            dst.content, old_content,
+            "a failed copy must leave the old destination intact"
+        );
+
+        let mut dst = FaultyDst {
+            content: old_content,
+            pos: 0,
+            budget: usize::MAX,
+        };
+        copy_staged(&mut std::io::Cursor::new(&new_content), &mut dst).unwrap();
+        assert_eq!(
+            dst.content, new_content,
+            "a successful copy must replace the old destination"
+        );
     }
 
     #[test]
