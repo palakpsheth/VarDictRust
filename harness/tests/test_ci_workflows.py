@@ -53,6 +53,25 @@ class TestCiWorkflows(unittest.TestCase):
         )
         self.assertIn("--fail-under-lines 90 | tee /tmp/llvm_cov_summary.txt", block)
 
+    def test_self_test_step_runs_evidence_and_workflow_suites(self):
+        block = (
+            _step_block(
+                _ci_text(), "7. Harness Diagnostic Self-Tests (Zero-Conda Suites)"
+            )
+            or ""
+        )
+        self.assertTrue(block, "ci.yml missing the harness self-test step")
+        for suite in (
+            "harness/tests/test_ci_workflows.py",
+            "harness/tests/test_golden_provenance.py",
+            "harness/tests/test_verify_public_data.py",
+        ):
+            self.assertIn(
+                suite,
+                block,
+                f"ci.yml self-test step must run {suite} so its regressions fail CI",
+            )
+
     def test_msrv_job_builds_declared_msrv(self):
         cargo_toml = (ROOT_DIR / "Cargo.toml").read_text(encoding="utf-8")
         m = re.search(r'^rust-version = "([^"]+)"', cargo_toml, re.MULTILINE)

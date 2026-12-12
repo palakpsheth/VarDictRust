@@ -1022,6 +1022,7 @@ def check_doc_numbers(repo_root: pathlib.Path) -> list[str]:
     f1_re = re.compile(r"F_?1\s*[:=]\s*\$?\s*([0-9]+(?:\.[0-9]+)?)")
     labeled_re = re.compile(r"optimal|\bQUAL\b|threshold", re.IGNORECASE)
     for rel, no, line in docs:
+        named = sorted(name for name in truth_values if name in line)
         for m in f1_re.finditer(line):
             value = _fmt4(float(m.group(1)))
             raw_hits = sorted(
@@ -1040,6 +1041,18 @@ def check_doc_numbers(repo_root: pathlib.Path) -> list[str]:
                     f"({', '.join(optimal_hits)}) as the callset F_1; label it "
                     "'at optimal QUAL' or quote the raw value"
                 )
+            if named:
+                documented = {
+                    _fmt4(v)
+                    for name in named
+                    for v in truth_values[name]
+                    if v is not None
+                }
+                if value not in documented:
+                    errors.append(
+                        f"{rel}:{no} quotes F_1 = {m.group(1)}, which is neither the "
+                        f"raw nor the optimal F_1 of {', '.join(named)}"
+                    )
 
     # 3. Extended-modalities suite: the documented count is variants + .var rows.
     ext_path = ev_dir / "extended-coverage-tier2.json"

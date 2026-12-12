@@ -17,10 +17,11 @@ name: Release
 permissions:
   "contents": "read"
 
-# Serialize release runs per ref; never cancel an in-flight release mid-publish
-# (a rerun after a partial failure must queue behind it, not kill it).
+# Serialize release runs per target tag so a tag push and a workflow_dispatch
+# retry for the same tag share one concurrency group; never cancel an in-flight
+# release mid-publish (a rerun after a partial failure must queue behind it).
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 # This task will run whenever you push a git tag that looks like a version

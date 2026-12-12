@@ -148,6 +148,24 @@ class TestDocumentedNumbers(unittest.TestCase):
             ):
                 self.assertIn(expected, errors)
 
+            # A labeled F_1 that matches neither the raw nor the optimal value of
+            # the evidence artifact named on its row must still be rejected.
+            bench_readme = tpath / "benchmarks/README.md"
+            text = bench_readme.read_text(encoding="utf-8")
+            self.assertIn("**$F_1 = 0.9667$**", text)
+            bench_readme.write_text(
+                text.replace(
+                    "**$F_1 = 0.9667$**", "**$F_1 = 0.1234$ at optimal QUAL**", 1
+                ),
+                encoding="utf-8",
+            )
+            errors = "\n".join(sync_evidence_docs.check_doc_numbers(tpath))
+            self.assertIn("F_1 = 0.1234", errors)
+            self.assertNotIn("presents the optimal-threshold F_1 = 0.1234", errors)
+            # Correctly labeled optimal and raw values elsewhere still pass.
+            self.assertNotIn("F_1 = 0.9699", errors)
+            self.assertNotIn("F_1 = 0.6622", errors)
+
 
 if __name__ == "__main__":
     unittest.main()

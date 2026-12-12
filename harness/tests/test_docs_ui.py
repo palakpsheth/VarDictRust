@@ -537,7 +537,12 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         self.assertIn("javascripts/mathjax.js", extra_js)
         self.assertIn("javascripts/tex-mml-chtml.js", extra_js)
         self.assertFalse(
-            [src for src in extra_js if "unpkg.com" in src or "cdn.jsdelivr.net" in src],
+            [
+                src
+                for src in extra_js
+                if urllib.parse.urlparse(src).hostname
+                in ("unpkg.com", "cdn.jsdelivr.net")
+            ],
             "zensical.toml must load MathJax from docs/javascripts/, never from a CDN",
         )
         self.assertLess(

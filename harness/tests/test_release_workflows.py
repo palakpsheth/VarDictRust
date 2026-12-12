@@ -1101,15 +1101,19 @@ esac
             concurrency = (yaml_mod.safe_load(rel_text) or {}).get("concurrency")
             self.assertEqual(
                 concurrency,
-                {"group": "release-${{ github.ref }}", "cancel-in-progress": False},
-                "release.yml must declare concurrency at the top level",
+                {
+                    "group": "release-${{ github.event.inputs.tag || github.ref_name }}",
+                    "cancel-in-progress": False,
+                },
+                "release.yml must serialize tag-push and workflow_dispatch runs of the same tag",
             )
         else:
             self.assertRegex(
                 rel_text,
-                r"(?m)^concurrency:\n  group: release-\$\{\{ github\.ref \}\}\n"
+                r"(?m)^concurrency:\n"
+                r"  group: release-\$\{\{ github\.event\.inputs\.tag \|\| github\.ref_name \}\}\n"
                 r"  cancel-in-progress: false$",
-                "release.yml must declare concurrency at the top level",
+                "release.yml must serialize tag-push and workflow_dispatch runs of the same tag",
             )
 
     def test_release_guard_checks_ci(self):

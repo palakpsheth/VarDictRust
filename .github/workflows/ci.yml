@@ -120,13 +120,15 @@ jobs:
             harness/tests/test_docs_ui.py \
             harness/tests/test_evidence_inputs.py \
             harness/tests/test_fuzz_registry.py \
+            harness/tests/test_golden_provenance.py \
             harness/tests/test_golden_store.py \
             harness/tests/test_linkedin_carousel.py \
             harness/tests/test_perf_budget.py \
             harness/tests/test_profile_catalog.py \
             harness/tests/test_release_workflows.py \
             harness/tests/test_select_slice_regions.py \
-            harness/tests/test_stdlib_purity.py; do
+            harness/tests/test_stdlib_purity.py \
+            harness/tests/test_verify_public_data.py; do
             GOLDEN_STORE_DIR="$TMP_GS" python3 "$py_test"
           done
           for sh_test in \
