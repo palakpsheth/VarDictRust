@@ -58,6 +58,13 @@ fn peak_kb() -> Option<u64> {
 /// reference host in the debug test binary: 1,186,864 KiB with unbounded TLS
 /// vs 1,004,188 KiB bounded. The cap sits between them so a regression back to
 /// unbounded per-thread strong `Arc`s fails loudly.
+///
+/// This is a host pin, like the `amplicon_stream_mem` cap: VmHWM is
+/// allocator-dependent (glibc arena retention, system vs jemalloc in the test
+/// binary) and the margins are ~7–9% on each side, so a materially different
+/// host may need re-calibration. The unit-level
+/// `bam::tests::cram_tls_bytes_stay_within_the_cache_budget` is the exact,
+/// host-independent bound; this test only proves the end-to-end engine effect.
 const PEAK_KB_CAP: u64 = 1_100_000;
 const TILES: usize = 64;
 

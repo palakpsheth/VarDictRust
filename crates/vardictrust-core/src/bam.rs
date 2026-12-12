@@ -1248,13 +1248,35 @@ fn classify_pg_consensus_step(pn: Option<&str>, cl: &str) -> PgConsensusStep {
     }
 }
 
-/// Counts one `@PG` ordering comparison in test builds (zero-cost no-op otherwise),
+/// Counts one `@PG` ordering operation in test builds (zero-cost no-op otherwise),
 /// so `pg_order_is_linear` can pin the algorithmic complexity of
 /// [`pg_chronological_order`] instead of its wall time.
 #[inline(always)]
 fn pg_count() {
     #[cfg(test)]
     PG_COMPARISONS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// `@PG` id key whose equality is counted in test builds: a hash lookup compares
+/// one candidate, while any comparison-based (linear scan) lookup compares every
+/// candidate it walks, so the complexity assertion cannot be dodged by swapping
+/// the index for a scan that keeps a single counter call at the call site.
+#[derive(Clone, Copy)]
+struct PgId<'a>(&'a [u8]);
+
+impl PartialEq for PgId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        pg_count();
+        self.0 == other.0
+    }
+}
+
+impl Eq for PgId<'_> {}
+
+impl std::hash::Hash for PgId<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
 }
 
 #[cfg(test)]
@@ -1272,21 +1294,17 @@ fn pg_comparison_count() -> u64 {
 fn pg_chronological_order(ids: &[&[u8]], pps: &[Option<&[u8]>]) -> Vec<usize> {
     let n = ids.len();
     // Id -> first appearance index (`Vec::position` semantics for duplicate ids).
-    let mut index: std::collections::HashMap<&[u8], usize> =
+    let mut index: std::collections::HashMap<PgId<'_>, usize> =
         std::collections::HashMap::with_capacity(n);
     for (i, id) in ids.iter().enumerate() {
-        pg_count();
-        index.entry(*id).or_insert(i);
+        index.entry(PgId(id)).or_insert(i);
     }
     let parent: Vec<Option<usize>> = (0..n)
         .map(|i| {
             pps.get(i)
                 .copied()
                 .flatten()
-                .and_then(|pp| {
-                    pg_count();
-                    index.get(pp).copied()
-                })
+                .and_then(|pp| index.get(&PgId(pp)).copied())
                 .filter(|&j| j != i)
         })
         .collect();
@@ -7451,9 +7469,15 @@ fn cram_record_to_cached(
         .and_then(|id| contig_names.get(id))
         .cloned();
     let raw_mapq = record.mapping_quality().transpose()?;
-    // Unmapped (`0x4`) reads keep their stored MAPQ (htsjdk
-    // `SAMRecord.getMappingQuality()`).
-    let mapping_quality = Some(raw_mapq.map(|m| m.get()).unwrap_or(255));
+    // CRAM's unmapped-read encoding never stores MAPQ. htsjdk's
+    // `Cram2SamRecordFactory` explicitly sets `SAMRecord` MAPQ 0 for `0x4`
+    // records (htslib/samtools likewise emit 0), so default unmapped to 0 and
+    // mapped to 255 (SAM `*` = unavailable).
+    let mapping_quality = Some(match raw_mapq {
+        Some(m) => m.get(),
+        None if (flags & 0x4) != 0 => 0,
+        None => 255,
+    });
 
     // In `noodles-cram 0.100.0`, `Cigar::len()` calls `self.iter().count()`,
     // boxing and walking all CRAM features just to count ops. Buffer up to 8 ops
@@ -7751,6 +7775,10 @@ fn cram_record_to_cached(
         let mut check_sam = sam.clone();
         check_sam.reference_name = reference_name.as_deref().map(str::to_owned);
         check_sam.mate_reference_name = mate_reference_name.as_deref().map(str::to_owned);
+        if rec_buf.flags().is_unmapped() && rec_buf.mapping_quality().is_none() {
+            // CRAM unmapped-read encoding carries no MAPQ; htsjdk defaults it to 0.
+            expected_sam.mapping_quality = Some(0);
+        }
         assert_eq!(reference_sequence_id, rec_buf.reference_sequence_id());
         assert_eq!(alignment_start, rec_buf.alignment_start());
         assert_eq!(alignment_end, rec_buf.alignment_end());
@@ -10707,6 +10735,79 @@ mod tests {
         let mq60 = build(60);
         assert_eq!(mq60.mapping_quality, Some(60));
         assert!(prep.preprocess_record(&mq60, &cfg_q10));
+    }
+
+    /// CRAM decode must also keep a placed unmapped (`0x4`) read's stored MAPQ
+    /// (`cram_record_to_cached`), so `-Q` filters it exactly like the BAM feed.
+    #[test]
+    fn cram_unmapped_read_keeps_stored_mapq() {
+        use noodles::core::Position;
+        use noodles::sam::alignment::record::{
+            cigar::{op::Kind, Op},
+            Flags, MappingQuality,
+        };
+        use noodles::sam::alignment::record_buf::{Cigar, RecordBuf};
+        use noodles::sam::header::record::value::{
+            map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+        };
+
+        let contig = "chr1";
+        let contig_seq = vec![b'A'; 500];
+        let rs = HeaderMap::<RefSeqMap>::builder()
+            .set_length(std::num::NonZeroUsize::new(contig_seq.len()).unwrap())
+            .build()
+            .unwrap();
+        let header = noodles::sam::Header::builder()
+            .add_reference_sequence(contig, rs)
+            .build();
+        let rec = RecordBuf::builder()
+            .set_name("cram_unmapped_0x4_mq0")
+            .set_flags(Flags::UNMAPPED)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(0).unwrap())
+            .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 10)]))
+            .set_sequence(vec![b'A'; 10].into())
+            .set_quality_scores(vec![35u8; 10].into())
+            .build();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ref_fa, bam, cram) = write_indexed_bam_and_cram_from_bufs(
+            dir.path(),
+            "cram_mapq",
+            contig,
+            &contig_seq,
+            &header,
+            &[rec],
+        );
+        let config = Config {
+            reference: ref_fa.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let bam_recs = query_region(&bam, contig, Pos0(50), Pos0(150), &config).unwrap();
+        assert_eq!(
+            bam_recs.first().map(|r| r.mapping_quality),
+            Some(Some(0)),
+            "BAM 0x4 record keeps its stored MAPQ"
+        );
+        let recs = query_region(&cram, contig, Pos0(50), Pos0(150), &config).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            recs[0].mapping_quality,
+            Some(0),
+            "CRAM 0x4 records decode to MAPQ 0 like htsjdk's Cram2SamRecordFactory"
+        );
+        let cfg_q10 = Config {
+            map_qual: Some(10),
+            flag_filter: 0,
+            samfilter_raw: "0".to_string(),
+            ..config
+        };
+        let mut prep = RecordPreprocessor::new();
+        assert!(
+            !prep.preprocess_record(&recs[0], &cfg_q10),
+            "0x4 read with MAPQ 0 must be filtered by -Q 10 after CRAM decode"
+        );
     }
 
     /// `@PG` chronological ordering must be linear in the number of entries.
