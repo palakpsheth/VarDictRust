@@ -1090,7 +1090,7 @@ def check_pre_tag_surfaces(
     )
     require_regex(
         repo_root,
-        "README.md",
+        "docs/testing/test-matrix-and-ci-audit.md",
         (
             rf"{tc['total_workspace']} automated Cargo workspace tests "
             rf"\({tc['core_lib']} core library tests, "
@@ -1102,7 +1102,7 @@ def check_pre_tag_surfaces(
             rf"{tc['cli_integration']} CLI integration binary tests\)"
         ),
         (
-            f"README.md exact {tc['total_workspace']} test breakdown "
+            f"docs/testing/test-matrix-and-ci-audit.md exact {tc['total_workspace']} test breakdown "
             f"({tc['core_lib']} + {tc['corpus_parity']} + {tc['engine_behavior']} + "
             f"{tc['amplicon_stream_mem']} + {tc['cram_stack']} + {tc['cli_bin']} + "
             f"{tc['cli_integration']})"
@@ -1111,9 +1111,9 @@ def check_pre_tag_surfaces(
     )
     require_regex(
         repo_root,
-        "README.md",
+        "docs/testing/test-matrix-and-ci-audit.md",
         rf"{tc['harness_self_tests']} harness diagnostic self-tests",
-        f"README.md cites {tc['harness_self_tests']} harness diagnostic self-tests",
+        f"docs/testing/test-matrix-and-ci-audit.md cites {tc['harness_self_tests']} harness diagnostic self-tests",
         errors,
     )
     forbid_regex(

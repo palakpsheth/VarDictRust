@@ -8,7 +8,7 @@ The primary mission of the harness is **uncompromising fidelity verification**: 
 
 ## 1. Architecture Overview
 
-The harness operates in two distinct tiers:
+The harness works in two tiers:
 - **Intermediate Table Parity ([Tier 1](../docs/testing/test-matrix-and-ci-audit.md#tier-1)):** Evaluates intermediate `.var` tables generated via `--emit-intermediate` using `compare_var.py`. Validates column count integrity (Simple 36/38, Amplicon 38/40, Somatic 55/61), strand bias counters, Fisher p-values, odds ratios, and variant classifications prior to VCF serialization.
 - **VCF Differential Parity ([Tier 2](../docs/testing/test-matrix-and-ci-audit.md#tier-2)):** Evaluates final VCFv4.2 output against VarDictJava v1.8.3 running in an isolated reference oracle environment (`vardict-oracle`) using `compare_vcf.py`. Aligns records by `CHROM/POS/REF/ALT`, checks genotypes, filters, and info tags, enforcing banker's half-even rounding tolerances ($\varepsilon = 10^{-6}$).
 
@@ -90,7 +90,7 @@ The harness operates in two distinct tiers:
 
 ## 5. Slices Catalogue
 
-The [`slices.tsv`](slices.tsv) index and [`slices/`](slices/) directory define targeted genomic intervals extracted from deep sequencing datasets to exercise specific caller behaviors:
+The [`slices.tsv`](slices.tsv) index and [`slices/`](slices/) directory define targeted genomic intervals from deep sequencing datasets, each exercising a specific caller behavior:
 
 - `s1a`, `s1b`: GRCh37 NA24385 chr20 germline intervals (`chr20:20156208-20234556` and `chr20:38386265-38409801`, `-f 0.001`) exercising single-sample variant calling and `JavaHashMap` iteration stability.
 - `tiny`: 4-variant GRCh37 NA24385 chr20 micro interval (`chr20:20178900-20179200`, `-f 0.001`) for rapid inner-loop smoke testing. *(Note: `slices.tsv` defines 10 slices total and omits an `s2` ID.)*
@@ -127,7 +127,7 @@ The Golden Baseline Store (`harness/golden_store.sh`, implemented via `harness/g
 
 ### 7.1 Store Layout & Storage Mechanics
 
-By default, the store resides at `scratch/golden-store/` (configurable via `GOLDEN_STORE_DIR`). CI environments and fresh repository clones start with an empty store directory and therefore execute all oracle arms live:
+The store lives at `scratch/golden-store/` by default (configurable via `GOLDEN_STORE_DIR`). CI environments and fresh clones start empty, so every oracle arm runs live:
 
 ```
 scratch/golden-store/
@@ -220,7 +220,7 @@ Replay of `/usr/bin/time -v` resource metrics (`time` or `time.gz`) is strictly 
 
 ### 7.8 No-Waiver Gates & Scale Carry Rules
 
-- **Zero Acceptance Waivers:** Every acceptance gate in `harness/acceptance.sh` is strictly PASS or FAIL. The acceptance gate enforces zero waivers; every gate must pass cleanly or fail loudly.
+- **Zero Acceptance Waivers:** Every gate in `harness/acceptance.sh` is PASS or FAIL. The gate allows zero waivers: every check must pass cleanly or fail loudly.
 - **Scale Carry Rule:** Whole Chromosome 1 scale benchmarks (`benchmarks/evidence/scale.json`, Item 5) require substantial host compute time ($\sim 50\text{ m}$ across 3 median runs; `EST_MIN=55` in `harness/recertify.sh`). Benchmark evidence is carried forward between releases *only* while performance-relevant engine code remains unchanged, as validated by:
   ```bash
   bash harness/engine_fingerprint.sh --perf
@@ -264,7 +264,7 @@ bash harness/profile.sh baseline --only hg008-sub
 python3 harness/profile_catalog.py scratch/profiles/baseline/*/ -o scratch/profiles/baseline/catalog.md
 ```
 
-For detailed workflow guides on using the harness for profiling, pull request verification, issue triage, and multi-channel releases, see the repository Agent Skills in [`../.agents/skills/`](../AGENTS.md#19-repository-specific-agent-skills):
+For workflow guides on profiling, pull request verification, issue triage, and multi-channel releases, see the repository Agent Skills in [`../.agents/skills/`](../AGENTS.md#19-repository-specific-agent-skills):
 - [`vardictrust-profiling`](../.agents/skills/vardictrust-profiling/SKILL.md) ([Rust API & `MALLOC_CONF` reference](../.agents/skills/vardictrust-profiling/references/rust-profiling-api.md))
 - [`vardictrust-pr`](../.agents/skills/vardictrust-pr/SKILL.md)
 - [`vardictrust-issue`](../.agents/skills/vardictrust-issue/SKILL.md)

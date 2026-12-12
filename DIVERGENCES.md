@@ -57,7 +57,7 @@ When `process_deletion` handles a deletion followed by an insertion (`is_next_in
 it extends the variant description by scanning the subsequent match region for mismatches.
 The extension uses `vext` (default 2) to stop after N consecutive matches.
 
-**Historical Divergence:** Early in the port, Rust extended further into the match region on the stale `hard_clip_case.fa` fixture before live-oracle verification isolated UB-4 and the `find_inv_sub` / `merge_sclip` / `findMM5` root causes below.
+**Historical Divergence:** Early in the port, Rust extended further into the match region on the stale `hard_clip_case.fa` fixture. Live-oracle verification then isolated UB-4 and the `find_inv_sub` / `merge_sclip` / `findMM5` root causes below.
 
 ### Affected Tests
 
@@ -451,7 +451,7 @@ while Java outputs ONE. The two Rust variants have different insertion sequences
 
 Key difference: Java's SV info is `3-0-0` (pairs=0, clusters=0), meaning Java's
 find_inv_sub does NOT process this INV. Rust's SV info is `6-2-1` (pairs=2, clusters=1),
-meaning Rust's find_inv_sub DOES process it. The detection mechanism differs — Java
+meaning Rust's find_inv_sub DOES process it. The detection mechanism differs. Java
 detects this INV only via a splits-only path (likely realignlgdel), while Rust also
 detects it via find_inv_sub.
 
@@ -555,8 +555,8 @@ resolved by the same fix.
 
 ### Latent Divergences (Resolved)
 
-Rust-only behaviors in the `find_inv_sub` path with no counterpart in Java's
-findINVsub were investigated and eliminated:
+We investigated and eliminated the Rust-only behaviors in the `find_inv_sub`
+path that have no counterpart in Java's findINVsub:
 
 1. **mark_sv×4 sweep + shifted-softp used-marking in the find_inv_sub success
    path** — Rust marked the soft clip at the (side-swapped/shifted) `softp`
@@ -758,8 +758,8 @@ TumorA.StrongLOH and Colo829.MissedStrongLoh do not regress; corpus 87/5 → 88/
 ### The real root cause of the old regression (supersedes the realignlgdel theory)
 
 The hypothesized "combined-pipeline realignment fidelity gap" **does not exist**.
-Instrumented runs + oracle `-y` traces prove Rust's combined pipeline reproduces
-every traced variant, at exactly the keys Java looks up:
+Instrumented runs and oracle `-y` traces prove that Rust's combined pipeline
+reproduces every traced variant at exactly the keys Java looks up:
 
 | Variant | Java iteration key (`Start Combine`) | Rust combined-pipeline key | Verdict both |
 |---|---|---|---|
@@ -1019,7 +1019,7 @@ under UB-4).
    start, "-<dellen>")`) and derive the printed `.var` start as key−1 via the
    anchor-base prepend (ToVarsBuilder.java:735-739: `refallele =
    ref[position-1]; startPosition--`). The SNV `T>A` sits at map key 20202875.
-   Registration is IDENTICAL in both engines — this is not a registration bug.
+   Registration is IDENTICAL in both engines. This is not a registration bug.
 2. Within one position key the engines agree exactly: Java `sortVariants`
    (ToVarsBuilder.java:298-310: meanQuality×positionCoverage desc, then
    descriptionString asc) is ported verbatim (`tovars.rs sort_variants`). The
@@ -1052,7 +1052,7 @@ Somatic Differential Parity Evidence:
 
 `harness/convert_fastas.py` was re-run over all bundled fastas; an in-session
 md5 comparison observed every file regenerated **byte-identical** to its
-pre-regen state — however the md5 artifacts were not retained (pre-state
+pre-regen state. However, the md5 artifacts were not retained (pre-state
 unrecoverable, so no post-hoc re-verification is possible). The determinism
 conclusion remains behaviorally corroborated: post-regen corpus 91 PASS / 1 XFAIL (UB-4, pre-XFAIL-registry wording)
 on the hg19/hg1k cases, GRCh37 slices still MATCH, `regen.log` rc=0.
