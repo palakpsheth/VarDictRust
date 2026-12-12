@@ -10543,56 +10543,33 @@ fn build_unsplit_somatic_vcf_candidates(
         let multi_sv =
             config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
         let prefer_nonref_zero = config.pileup && config.compat.pileup_preserve_shifted_ref;
-        let mut buckets: std::collections::BTreeMap<
-            SingleAlleleBucketKey,
-            crate::postprocess::somatic::SomaticVariant,
-        > = std::collections::BTreeMap::new();
-        for sv in somatic_variants {
-            let bkey = single_allele_bucket_key_for_variant(&sv.variant1, multi_sv);
-            match buckets.entry(bkey) {
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(sv);
-                }
-                std::collections::btree_map::Entry::Occupied(mut e) => {
-                    let sv_af =
-                        crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie);
-                    let cur = &e.get().variant1;
-                    let cur_af = crate::types::round_half_even_compat(cur.frequency, 4, exact_tie);
-                    let nonref_beats_zero_ref = prefer_nonref_zero
-                        && sv_af == 0.0
-                        && cur_af == 0.0
-                        && sv.variant1.pos_coverage > 0
-                        && sv.variant1.ref_allele != sv.variant1.var_allele
-                        && cur.pos_coverage == 0
-                        && cur.ref_allele == cur.var_allele;
-                    if sv_af > cur_af || nonref_beats_zero_ref {
-                        e.insert(sv);
-                    }
-                }
+        select_vcf_rows(
+            somatic_variants,
+            exact_tie,
+            prefer_nonref_zero,
+            |sv| &sv.variant1,
+            |sv| single_allele_bucket_key_for_variant(&sv.variant1, multi_sv),
+        )
+        .into_iter()
+        .map(|sv| {
+            let start_pos = sv.variant1.start_pos;
+            let af_4dp = crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie);
+            let all_alleles = single_allele_sv_meta_opt_for_variant(&sv.variant1, multi_sv);
+            let record = if crate::output::vcf::perl_row_skipped(&sv.variant1.ref_allele) {
+                None
+            } else {
+                Some(crate::output::vcf::format_paired_vcf_record(
+                    &sv, chr, config,
+                ))
+            };
+            SomaticVcfCandidate {
+                start_pos,
+                af_4dp,
+                record,
+                all_alleles,
             }
-        }
-        buckets
-            .into_values()
-            .map(|sv| {
-                let start_pos = sv.variant1.start_pos;
-                let af_4dp =
-                    crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie);
-                let all_alleles = single_allele_sv_meta_opt_for_variant(&sv.variant1, multi_sv);
-                let record = if crate::output::vcf::perl_row_skipped(&sv.variant1.ref_allele) {
-                    None
-                } else {
-                    Some(crate::output::vcf::format_paired_vcf_record(
-                        &sv, chr, config,
-                    ))
-                };
-                SomaticVcfCandidate {
-                    start_pos,
-                    af_4dp,
-                    record,
-                    all_alleles,
-                }
-            })
-            .collect()
+        })
+        .collect()
     }
 }
 
@@ -20500,7 +20477,7 @@ mod shared_helper_tests {
     }
 
     #[test]
-    fn region_bounds_i32_matches_single_region_bounds() {
+    fn region_bounds_i32_clamps_start_and_saturates_end() {
         assert_eq!(region_bounds_i32(&region(100, 200)), [(100, 200)]);
         assert_eq!(region_bounds_i32(&region(0, 200)), [(1, 200)]);
         assert_eq!(region_bounds_i32(&region(1, u32::MAX)), [(1, i32::MAX)]);
@@ -20583,6 +20560,27 @@ mod shared_helper_tests {
         assert_eq!(split.len(), 2);
         assert_eq!(split[0].var_allele, "G");
         assert_eq!(split[1].var_allele, "<DEL>");
+    }
+
+    #[test]
+    fn select_vcf_rows_exact_binary_half_even_breaks_four_dp_tie() {
+        // 5e-5 formats as 0.0000 under the v1.8.3 DecimalFormat emulation but rounds to
+        // 0.0001 when the exact IEEE-754 binary value is used: the flag decides the tie.
+        let rows = vec![
+            variant(40, 40, "A", "G", 0.0, 5),
+            variant(40, 40, "A", "T", 5e-5, 5),
+        ];
+        let select = |exact: bool| {
+            select_vcf_rows(
+                rows.clone(),
+                exact,
+                false,
+                |v| v,
+                |v| single_allele_bucket_key_for_variant(v, false),
+            )
+        };
+        assert_eq!(select(false)[0].var_allele, "G");
+        assert_eq!(select(true)[0].var_allele, "T");
     }
 
     #[test]

@@ -411,62 +411,6 @@ fn skip_indel_next_to_intron(cigar: &[(u32, CigarKind)], ci: usize) -> bool {
                 .is_some_and(|&(_, k)| k == CigarKind::Skip))
 }
 
-/// Returns true when `record` is chimeric with its `SA:Z` mate: the SA contig matches,
-/// the SA strand agrees with `dir`, the SA position is within `2 * eff_max_rl` of
-/// `position`, and the SA CIGAR carries a 2-digit soft clip on the side matching
-/// `is_5_side`. Shared by `CigarParser` (with `verbose` logging) and complex-MNV
-/// realignment (silent).
-#[inline]
-pub(crate) fn is_read_chimeric_with_sa(
-    record: &SamRecord,
-    position: i32,
-    sa_tag_string: &str,
-    dir: bool,
-    is_5_side: bool,
-    eff_max_rl: i32,
-    verbose: bool,
-) -> bool {
-    let mut parts = sa_tag_string.split(',');
-    let (Some(sa_chromosome), Some(sa_pos_str), Some(sa_direction_string), Some(sa_cigar)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let Ok(sa_position) = sa_pos_str.parse::<i32>() else {
-        return false;
-    };
-    let sa_direction_is_forward = sa_direction_string == "+";
-    let is_chimeric = if is_5_side {
-        crate::cigar::modify::leading_2digit_s_len(sa_cigar).is_some()
-    } else {
-        crate::cigar::modify::trailing_2digit_s_len(sa_cigar).is_some()
-    };
-    let sa_chr_matches = record
-        .reference_name
-        .as_deref()
-        .is_some_and(|rn| sa_chromosome == rn);
-    let is_chimeric_flag = ((dir && sa_direction_is_forward) || (!dir && !sa_direction_is_forward))
-        && sa_chr_matches
-        && ((i64::from(sa_position) - i64::from(position)).abs() < 2 * i64::from(eff_max_rl))
-        && is_chimeric;
-
-    if verbose && is_chimeric_flag {
-        let ref_name = record.reference_name.as_deref().unwrap_or("*");
-        crate::verbose_eprintln!(
-            "{} {} {} {:?} is ignored as chimeric with SA: {},{},{}",
-            crate::util::SanitizedBytes(&record.name),
-            crate::util::SanitizedBytes(ref_name.as_bytes()),
-            position,
-            record.cigar,
-            sa_position,
-            crate::util::SanitizedBytes(sa_direction_string.as_bytes()),
-            crate::util::SanitizedBytes(sa_cigar.as_bytes())
-        );
-    }
-
-    is_chimeric_flag
-}
-
 /// Pre-load FASTA `[norm_s - MAX_REPEAT_AMBIG_SCAN_BP ..= norm_e + MAX_REPEAT_AMBIG_SCAN_BP]`
 /// (`extension >= 64` so `Reference::get_base`'s trailing `SEED_1 = 17` k-mer trim never clips
 /// the 3' edge, clamped to `1..=chr_len`) for every `Switch 52` Complex/MNV candidate in
@@ -1906,7 +1850,7 @@ fn walk_record_cigar_conflicts(
                         && {
                             if elen >= 20 && record.sa.is_some() {
                                 record.sa.as_deref().is_some_and(|sa| {
-                                    is_read_chimeric_with_sa(
+                                    crate::cigar::modify::is_read_chimeric_with_sa(
                                         record,
                                         prep.start_pos,
                                         sa,
@@ -1973,7 +1917,7 @@ fn walk_record_cigar_conflicts(
                         && {
                             if elen >= 20 && record.sa.is_some() {
                                 record.sa.as_deref().is_some_and(|sa| {
-                                    is_read_chimeric_with_sa(
+                                    crate::cigar::modify::is_read_chimeric_with_sa(
                                         record,
                                         prep.start_pos,
                                         sa,

@@ -4487,7 +4487,7 @@ impl<'a> CigarParser<'a> {
                 // there is no SA tag, including clips >= 20 without one.
                 if cigar_element_len >= 20 && record.sa.is_some() {
                     if let Some(sa_tag_string) = &record.sa {
-                        if crate::complex_ref::is_read_chimeric_with_sa(
+                        if crate::cigar::modify::is_read_chimeric_with_sa(
                             record,
                             position,
                             sa_tag_string,
@@ -4647,7 +4647,7 @@ impl<'a> CigarParser<'a> {
                 // there is no SA tag, including clips >= 20 without one.
                 if cigar_element_len >= 20 && record.sa.is_some() {
                     if let Some(sa_tag_string) = &record.sa {
-                        if crate::complex_ref::is_read_chimeric_with_sa(
+                        if crate::cigar::modify::is_read_chimeric_with_sa(
                             record,
                             position,
                             sa_tag_string,
@@ -7782,7 +7782,7 @@ mod tests {
             let mut config = Config::default();
             config.verbose = verbose;
             let mut parser = CigarParser::new(&reference, &region, &config, false, 0, 100, 100);
-            assert!(crate::complex_ref::is_read_chimeric_with_sa(
+            assert!(crate::cigar::modify::is_read_chimeric_with_sa(
                 &record_sa,
                 1,
                 "chrZ,10,-,5M24S,60,0",
@@ -8545,7 +8545,7 @@ mod tests {
             .config
             .effective_realign_window(parser.max_read_length);
         let chimeric = |sa: &str, dir: bool, is_5_side: bool| {
-            crate::complex_ref::is_read_chimeric_with_sa(
+            crate::cigar::modify::is_read_chimeric_with_sa(
                 &rec, 100, sa, dir, is_5_side, eff_max_rl, false,
             )
         };
@@ -8838,7 +8838,7 @@ mod tests {
             ..SamRecord::default()
         };
         parser.parse_cigar(&sa_rec).unwrap();
-        assert!(!crate::complex_ref::is_read_chimeric_with_sa(
+        assert!(!crate::cigar::modify::is_read_chimeric_with_sa(
             &sa_rec,
             -10,
             "chr1,2147483647,+,20S80M,60,0;",
