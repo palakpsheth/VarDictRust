@@ -12,11 +12,11 @@
 
 ## 1. Executive Summary & Architectural Overview
 
-To ensure that VarDictRust meets the exacting standards of the **rewrites.bio** manifesto and provides clinical-grade reliability for deep whole-genome sequencing (WGS), every release candidate is governed by a **Seven-Level Test Architecture** flanked by pre-commit hooks and cloud CI/CD pipelines.
+To meet the standards of the **rewrites.bio** manifesto and provide clinical-grade reliability for deep whole-genome sequencing (WGS), VarDictRust governs every release candidate with a **Seven-Level Test Architecture** flanked by pre-commit hooks and cloud CI/CD pipelines.
 
-This architecture operates on two complementary pillars:
+The architecture rests on two pillars:
 - **Pillar A (Biological Parity & Empirical Truth):** Documented in the [Omnibus Master Empirical Validation Report](../validation/omnibus-empirical-validation.md), verifying variant-level concordance against gold-standard consortium benchmarks (NIST GIAB, FDA SEQC2, Hartwig) across GRCh38 and GRCh37.
-- **Pillar B (Engineering Mechanics & Verification Pipeline):** Documented in this report, establishing the software testing hierarchy, developer feedback loops, crash resilience corpus, statistical invariants, continuous performance budgets, and SLSA-attested CI/CD workflows.
+- **Pillar B (Engineering Mechanics & Verification Pipeline):** Documented in this report, which establishes the software testing hierarchy, developer feedback loops, crash resilience corpus, statistical invariants, continuous performance budgets, and SLSA-attested CI/CD workflows.
 
 Across all testing layers, VarDictRust executes **981 automated Cargo workspace tests** ([Level 1](#level-1): Unit & Component Tests), **92 integration regression testcases** ([Level 2](#level-2): Upstream Integration Regression Corpus), **17 differential parity benchmarks** ([Level 3](#level-3): Dual-Engine Differential Parity Testing), **16 committed evidence JSONs** (spanning differential parity, robustness twins, truth concordance, performance budgets, and musl packaging), **5 ground truth concordance evaluations** via `rtg vcfeval` ([Level 4](#level-4): Ground Truth Concordance Benchmarking, all certified EQUAL), **5 continuous performance budgets** ([Level 5](#level-5): Performance & Memory Budgets), **39 diagnostic self-tests** ([Level 6](#level-6): Diagnostic Self-Tests), and **automated pre-PR and release acceptance compound gates** ([Level 7](#level-7): Pre-PR & Release Acceptance Compound Gates) alongside **6 automated cloud CI/CD pipelines**.
 
@@ -106,7 +106,7 @@ flowchart TD
 <a id="tier-3-biological-truth-concordance"></a>
 ### 1.1 Verification Tiers (Tier-1, Tier-2, Tier-3) vs Seven-Level Test Architecture
 
-VarDictRust organizes scientific variant calling validation into three rigorous **Verification Tiers**, mapped directly to its **Seven-Level Engineering Architecture**:
+VarDictRust organizes scientific variant calling validation into three **Verification Tiers** that map directly to its **Seven-Level Engineering Architecture**:
 
 #### Tier-1: Corpus Intermediate Table Parity (`.var` Tables)
 - **Definition:** Evaluates the engine's intermediate tabular output generated prior to VCF serialization using `python3 harness/compare_var.py golden/<case>.var <ours.var>`.
@@ -127,7 +127,7 @@ VarDictRust organizes scientific variant calling validation into three rigorous 
 
 ## 2. Master Verification Matrix
 
-The table below summarizes the complete testing inventory executed across the development and release lifecycle:
+The table below summarizes the full testing inventory run across the development and release lifecycle:
 
 | Level | Category | Target Suite / Location | Test Count | Execution Trigger | Pass Criterion | Typical Runtime |
 | :---: | :--- | :--- | :---: | :--- | :--- | :---: |
@@ -273,7 +273,7 @@ Located in `crates/vardictrust/tests/`:
 <a id="level-2-upstream-integration-regression-corpus-92-fixtures"></a>
 ## 4. Level 2: Upstream Integration Regression Corpus & UB-4 Audit Defense
 
-When executing Level 2 integration regression testing via `harness/run_integration.sh`, the test runner outputs:
+Level 2 integration regression testing runs through `harness/run_integration.sh`, which prints:
 ```
 PASS: 91  XFAIL: 1  FAIL: 0  SKIP: 0  XPASS: 0
 XFAIL: Simple;hard_clip_case.fa;hard_clip_next_to_del_test2.bam;test;6434-6564;-f 0.0 -p -r 1.txt (UB-4 upstream fixture defect, verified against live-oracle signature)
@@ -348,7 +348,7 @@ To guarantee fast, deterministic regression testing without repeatedly executing
 <a id="level-4-ground-truth-concordance-benchmarking-giab--seqc2"></a>
 ## 6. Level 4: Ground Truth Concordance Benchmarking (Tier-3 / GIAB / SEQC2)
 
-A foundational question in scientific verification is: **Why are certain datasets evaluated under Level 3 Live Oracle Parity while others are also evaluated under Level 4 Biological Ground Truth Concordance?**
+One question sits at the foundation of scientific verification: **Why are certain datasets evaluated under Level 3 Live Oracle Parity while others are also evaluated under Level 4 Biological Ground Truth Concordance?**
 
 - **Level 3 (Dual-Engine Differential Parity Gate, Tier-2):** Evaluates whether $\text{VarDictRust} \equiv \text{VarDictJava v1.8.3}$ on valid inputs ($\varepsilon \le 10^{-6}$, 0 variant diffs). **Requires only reference FASTA and input BAM/CRAM.** Can and *must* be run on 100% of sequencing datasets. Pinned **vardictcpp 3 `hc52dbad_0`** (bioconda, same `vardict-oracle` env) runs beside each Level 3 arm as an advisory third arm (never gating; `CPP_SKIP=1` escapes it).
 - **Level 4 (Ground Truth Concordance Gate, Tier-3):** Evaluates variant calling performance ($F_1$, Precision, Recall) using `rtg vcfeval` against physical biological reality. **Requires independent consortium ground truth VCF + high-confidence BED.**
@@ -380,7 +380,7 @@ Because VarDictRust in default `--compat=vardictjava` mode produces 0 variant di
 <a id="level-5-performance--memory-budgets"></a>
 ## 7. Level 5: Continuous Performance & Memory Budgets
 
-Level 5 guarantees that VarDictRust delivers decisive scaling improvements over VarDictJava while preventing memory regressions:
+Level 5 ensures VarDictRust scales decisively better than VarDictJava and does not regress memory:
 
 1. **Whole-Chromosome Scaling (`harness/scale_bench.sh`):**
    - Evaluated across all 249 Mbp of human chromosome 1 on HCC1395 (`SCALE_CPUS=0-7` / `taskset -c 0-7`, $P = 4$ physical cores under pin).
@@ -450,7 +450,7 @@ The runner dynamically discovers and executes:
 <a id="level-7-pre-pr--release-acceptance-compound-gates"></a>
 ## 9. Level 7: Pre-PR & Release Acceptance Compound Gates
 
-Level 7 aggregates all lower levels into a two-tier verification lifecycle separating rapid per-PR verification from release-cut evidence certification:
+Level 7 aggregates the lower levels into a two-tier lifecycle that separates rapid per-PR verification from evidence certification at release cut:
 
 1. **Inner Developer Loop ([`harness/rgate.sh`](../../harness/rgate.sh)):** Fast-feedback developer loop (<15s) running formatting, Clippy, workspace tests, 92-fixture corpus (8 workers), and parallel micro/slice differential validation.
 2. **Tier A — Pre-PR Regression Gate ([`harness/pr_check.sh`](../../harness/pr_check.sh)):** Mandatory 6-stage per-PR gate running Hygiene (981 workspace tests) plus the 9-target `crates/vardictrust-core/fuzz` compile check, Crash Robustness, Level 2 Corpus (91/1 signature across 8 workers), Level 3 Parity (`micro`, `s1a..s9`, 17-modality extended coverage `--no-record`, zero-JVM portable CI invariant gate [`harness/run_portable_invariants.sh`](../../harness/run_portable_invariants.sh) including the Tier-1 portable 4-quadrant confusion-matrix ratchet, git anti-tamper monotonicity check `harness/confusion_ratchet.py --verify-git-monotonic origin/main`, 18-slice multimodal suite `--no-record`), Level 5 Performance Budget, and Security & Supply-Chain Hygiene (`gitleaks`, `cargo deny --all-features check advisories licenses bans sources`, and `cargo audit`) (<25s) without rewriting committed `benchmarks/evidence/*.json` files.
@@ -532,7 +532,7 @@ Future contributors and clinical bioinformaticians can independently reproduce *
 
 ### 12.2 Zero-Virtualenv Architecture & Toolchain Segregation
 
-VarDictRust deliberately avoids requiring a Python virtual environment (`venv`) or root `pyproject.toml`:
+VarDictRust deliberately needs no Python virtual environment (`venv`) and no root `pyproject.toml`:
 1. **Engine Core (Rust):** Managed strictly by `cargo` and [`Cargo.lock`](../../Cargo.lock) (deterministic reproducible compilation).
 2. **Test & Metrology Harness (Python):** All Python scripts in `harness/` and `harness/tests/` depend exclusively on the **Python 3.8+ Standard Library** (`argparse`, `json`, `gzip`, `math`, `subprocess`, `unittest`). Contributors execute tests immediately with system `python3` without creating virtualenvs or running `pip install`. This zero-PyPI contract is verified by `harness/tests/test_stdlib_purity.py`.
 3. **Genomics Reference Oracle & Benchmarks (Bioconda):** Native non-Python binaries (`vardict-java=1.8.3`, `rtg-tools`, `samtools`, `bcftools`, `bwa`) are managed via isolated Conda environments ([`benchmarks/env/vardict-oracle.yml`](../../benchmarks/env/vardict-oracle.yml) and [`harness/env/g4-tools.yml`](../../harness/env/g4-tools.yml)).

@@ -67,7 +67,7 @@ Mechanism hypothesis (consistent with, not fitted to, the above):
   defect in the engine and toward a host-class mismatch in the bar.
 
 Post-hoc check only: 3.31x/3.57x ≥ 2.4 (the §1 rule's output for P=4) and
-1.365x ≤ 1.5x. This does not set the bar — §1 does.
+1.365x ≤ 1.5x. This does not set the bar. §1 does.
 
 ## 4. Re-measurement protocol (binding once signed off)
 
@@ -87,7 +87,7 @@ Cited tokens for verification: `3.57`, `3.31`, `1.365`, `taskset`.
 ## 5. Addendum: RSS-leg variance watch (no bar change)
 
 The RSS leg (`<= 1.5x`) is host-independent by construction (memory scaling,
-not topology), so no host-class rule is proposed for it — the 1.5 bar stands
+not topology), so no host-class rule is proposed for it: the 1.5 bar stands
 as written. What the signed campaign exposed instead is measurement noise:
 the median RSS ratio passed at 1.448 while an individual run reached 1.489,
 leaving ~1% headroom in which a noisy future run could flake the gate with
@@ -95,8 +95,8 @@ no engine change. Rule going forward (binding on the next scale campaign,
 no re-measurement of past runs): retain all three runs' per-cell `wall_s`
 and `maxrss_kb` tables (not just medians) alongside `extra.json`, and flag
 in the campaign report any single run whose RSS ratio exceeds the bar even
-when the median passes. A repeated flag across two campaigns — not a single
-noisy run — is the trigger for reopening the 1.5 value itself.
+when the median passes. A repeated flag across two campaigns, not a single
+noisy run, is the trigger for reopening the 1.5 value itself.
 
 ## Maintainer sign-off
 

@@ -753,12 +753,12 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             "README.md",
         )
         truth_rows = (
-            ("hg002-truth", "GIAB HG002 (operating point)", ("optimal",)),
-            ("hg002-truth", "GIAB HG002 (raw)", ("none",)),
-            ("hg005-truth", "GIAB HG005", ("optimal",)),
+            ("hg002-truth", "GIAB HG002 chr20 (operating point)", ("optimal",)),
+            ("hg002-truth", "GIAB HG002 chr20 (raw)", ("none",)),
+            ("hg005-truth", "GIAB HG005 10 kbp", ("optimal",)),
             ("na24385-b37-truth", "GIAB NA24385 b37", ("optimal",)),
-            ("seqc2-truth", "SEQC2 HCC1395", ()),
-            ("hg008-truth", "GIAB HG008", ()),
+            ("seqc2-truth", "SEQC2 HCC1395 exome", ()),
+            ("hg008-truth", "GIAB HG008 PDAC", ()),
         )
         for truth_name, truth_label, truth_path in truth_rows:
             truth_data = json.loads(
@@ -768,12 +768,20 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             node: object = java_metrics
             for part in truth_path:
                 node = node.get(part) if isinstance(node, dict) else None
-            if not isinstance(node, dict):
-                node = java_metrics
-            f1 = float(node.get("f_measure"))  # type: ignore[arg-type]
+            if not isinstance(node, dict) or node.get("f_measure") is None:
+                raise ValueError(
+                    f"{truth_name}: missing requested truth metric {truth_path} (f_measure)"
+                )
+            if node.get("threshold") is not None:
+                condition = f"QUAL >= {int(float(node['threshold']))}"
+            elif truth_path:
+                condition = "raw"
+            else:
+                condition = "somatic"
+            f1 = float(node["f_measure"])  # type: ignore[arg-type]
             text = sub_required(
-                rf"(\|\s*{re.escape(truth_label)}\s*\|\s*)[0-9]+\.[0-9]+(\s*\|)",
-                rf"\g<1>{f1:.4f}\g<2>",
+                rf"(\|\s*{re.escape(truth_label)}\s*\|\s*)[^|]*(\|\s*)[0-9]+\.[0-9]+(\s*\|)",
+                rf"\g<1>{condition} \g<2>{f1:.4f}\g<3>",
                 text,
                 "README.md",
             )

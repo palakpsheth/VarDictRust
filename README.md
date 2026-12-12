@@ -68,14 +68,16 @@ Default is VarDictJava parity. Add `--compat=off` or a `--preset` for opt-in cor
 
 Truth-set concordance (`rtg vcfeval`, Tier-3), matching VarDictJava v1.8.3 site for site:
 
-| Truth set | F1 |
-| :--- | ---: |
-| GIAB HG002 (operating point) | 0.9699 |
-| GIAB HG002 (raw) | 0.6622 |
-| GIAB HG005 | 0.9667 |
-| GIAB NA24385 b37 | 1.0000 |
-| SEQC2 HCC1395 | 0.1555 |
-| GIAB HG008 | 0.3856 |
+| Truth set | Condition | F1 |
+| :--- | :--- | ---: |
+| GIAB HG002 chr20 (operating point) | QUAL >= 128 | 0.9699 |
+| GIAB HG002 chr20 (raw) | raw | 0.6622 |
+| GIAB HG005 10 kbp | QUAL >= 226 | 0.9667 |
+| GIAB NA24385 b37 | QUAL >= 160 | 1.0000 |
+| SEQC2 HCC1395 exome | somatic | 0.1555 |
+| GIAB HG008 PDAC | somatic | 0.3856 |
+
+> Operating-point rows use each truth set's optimal `QUAL` cutoff. HG005 (10 kbp slice) and NA24385 b37 (20.7 kbp slice, 5 truth variants) are slice-level checks; SEQC2 and HG008 rows are filtered somatic calls. Full scope per evidence file in [benchmarks/README.md](https://github.com/palakpsheth/VarDictRust/blob/main/benchmarks/README.md).
 
 Benchmark scoreboards, scaling curves and the full test ledger: [benchmarks/README.md](https://github.com/palakpsheth/VarDictRust/blob/main/benchmarks/README.md), [Omnibus validation report](https://github.com/palakpsheth/VarDictRust/blob/main/docs/validation/omnibus-empirical-validation.md), [test matrix](https://github.com/palakpsheth/VarDictRust/blob/main/docs/testing/test-matrix-and-ci-audit.md).
 
