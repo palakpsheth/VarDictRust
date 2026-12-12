@@ -16,8 +16,61 @@ public class FisherOracle {
         seen.add(rf + "\t" + rr + "\t" + af + "\t" + ar);
     }
 
+    /**
+     * Reads a raw (unrounded) p-value field. `FisherExact`'s public getters apply R's
+     * 5-decimal half-even rounding, which is coarser than the 1e-6 differential tolerance;
+     * the fields are private in the pinned 1.8.3 jar, so reflection is the only accessor.
+     */
+    private static double rawPValue(FisherExact fe, String field) {
+        try {
+            java.lang.reflect.Field f = FisherExact.class.getDeclaredField(field);
+            f.setAccessible(true);
+            return f.getDouble(fe);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException("cannot read FisherExact." + field, e);
+        }
+    }
+
+    /**
+     * Cap-spanning tables for the dense/unimodal Fisher memory ceiling: support lengths
+     * below, at, just above, and well above 2^20 points, plus an asymmetric `n < k`
+     * table (`lo > 0`) and a boundary table (`x == hi`). P-values only: the conditional
+     * MLE (`getOddRatio`) is a root search over the full support and is not needed to
+     * validate the p-value window.
+     */
+    private static void emitCapSpan() {
+        System.out.println("# generator=fixtures/jvm-oracles/FisherOracle.java cap-span");
+        System.out.println("# vardict_java_commit=08862618f22fa54058902ac8e75ad2905b939bca");
+        System.out.println("# commons_math3=3.6.1");
+        System.out.println("# java.version=" + System.getProperty("java.version"));
+        System.out.println("# os.arch=" + System.getProperty("os.arch"));
+        System.out.println("# columns: ref_fwd\tref_rev\talt_fwd\talt_rev\tp_two\tp_less\tp_greater (raw, unrounded)");
+        int[][] tables = {
+            {262_000, 262_287, 262_288, 262_000}, // support 524_288 (below cap)
+            {524_000, 524_575, 524_576, 524_000}, // support 1_048_576 (at cap)
+            {523_646, 524_930, 524_930, 523_646}, // support 1_048_577 (just above cap)
+            {1_048_000, 1_049_151, 1_049_152, 1_048_000}, // support 2_097_152
+            {1_166_000, 834_000, 934_000, 666_000}, // support 1_500_001, lo > 0
+            {2_000_000, 0, 100_000, 1_600_000}, // support 1_600_001, x == hi
+        };
+        for (int[] t : tables) {
+            FisherExact fe = new FisherExact(t[0], t[1], t[2], t[3]);
+            System.out.printf(
+                "%d\t%d\t%d\t%d\t%s\t%s\t%s%n",
+                t[0], t[1], t[2], t[3],
+                Double.toString(rawPValue(fe, "PvalueTwoSided")),
+                Double.toString(rawPValue(fe, "PvalueLess")),
+                Double.toString(rawPValue(fe, "PvalueGreater"))
+            );
+        }
+    }
+
     public static void main(String[] args) {
         Locale.setDefault(Locale.US);
+        if (args.length > 0 && args[0].equals("cap-span")) {
+            emitCapSpan();
+            return;
+        }
         System.out.println("# generator=fixtures/jvm-oracles/FisherOracle.java");
         System.out.println("# vardict_java_commit=08862618f22fa54058902ac8e75ad2905b939bca");
         System.out.println("# commons_math3=3.6.1");

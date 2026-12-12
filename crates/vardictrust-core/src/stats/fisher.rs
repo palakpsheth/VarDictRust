@@ -2,12 +2,14 @@
 
 use crate::types::round_half_even;
 
-/// Maximum support length (`16,777,216` points = `128 MiB` per `Vec<f64>`) evaluated via
-/// the precomputed dense `logdc` path (`AR-11`). Tables with `support_len <= 16_777_216`
+/// Maximum support length (`1,048,576` points = `8 MiB` per `Vec<f64>`) evaluated via
+/// the precomputed dense `logdc` path (`AR-11`). Tables with `support_len <= 1_048_576`
 /// and `m + n <= i32::MAX` execute the untouched dense path for 100% bit-exact parity;
-/// ultra-high-depth tables above this threshold evaluate on the fly over the unimodal
-/// active window `[w_lo, w_hi]` where `ln P(j) - ln P(mode) >= -750.0` (`exp(-750) == 0.0`).
-const MAX_DENSE_FISHER_SUPPORT: usize = 16_777_216;
+/// larger tables evaluate on the fly over the unimodal active window `[w_lo, w_hi]`
+/// where `ln P(j) - ln P(mode) >= -750.0` (`exp(-750) == 0.0`). The cap keeps the
+/// per-instance `logdc` + scratch buffers at a few MiB instead of hundreds: instances
+/// are built per variant inside Rayon workers (audit finding 13).
+const MAX_DENSE_FISHER_SUPPORT: usize = 1_048_576;
 /// Log-probability relative cutoff (`-750.0`) bounding the unimodal active window where `exp(x) == 0.0` in IEEE-754 `f64`.
 const UNIMODAL_LOG_CUTOFF: f64 = -750.0;
 /// Exact IEEE-754 `f64` natural-log underflow threshold (`-746.0`): for all `d < -746.0`, `d.exp() == 0.0` (`-745.133...` is the smallest subnormal).
@@ -1858,6 +1860,77 @@ mod tests {
         assert!(count >= 250, "expected >= 250 oracle rows, got {count}");
     }
 
+    fn cap_span_rows(tsv: &str) -> Vec<(i32, i32, i32, i32, f64, f64, f64)> {
+        tsv.lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                let cols: Vec<&str> = l.split('\t').collect();
+                assert_eq!(cols.len(), 7, "malformed cap-span oracle row: {l}");
+                (
+                    cols[0].parse().expect("ref_fwd"),
+                    cols[1].parse().expect("ref_rev"),
+                    cols[2].parse().expect("alt_fwd"),
+                    cols[3].parse().expect("alt_rev"),
+                    cols[4].parse().expect("p_two"),
+                    cols[5].parse().expect("p_less"),
+                    cols[6].parse().expect("p_greater"),
+                )
+            })
+            .collect()
+    }
+
+    /// Differential against the pinned Java/R oracles on tables whose support
+    /// spans `MAX_DENSE_FISHER_SUPPORT` (dense below the cap, unimodal above it).
+    /// Tolerance 1e-6: unlike the exact-bit oracle tables above, the cap-spanning
+    /// rows may evaluate on the unimodal window.
+    #[test]
+    fn cap_span_oracle_differential() {
+        let tables = [
+            (
+                true,
+                include_str!("../../testdata/fisher/java_cap_span_fisher_oracle.tsv"),
+            ),
+            (
+                false,
+                include_str!("../../testdata/fisher/r_cap_span_fisher_oracle.tsv"),
+            ),
+        ];
+        for (java_mode, tsv) in tables {
+            let rows = cap_span_rows(tsv);
+            assert_eq!(rows.len(), 6, "cap-span oracle row count");
+            let mut below = 0usize;
+            let mut above = 0usize;
+            for (rf, rr, af, ar, p_two, p_less, p_greater) in rows {
+                let fe = FisherExact::new_with_mode(rf, rr, af, ar, java_mode);
+                if fe.support_len() <= MAX_DENSE_FISHER_SUPPORT {
+                    below += 1;
+                } else {
+                    above += 1;
+                }
+                let ctx = format!("({rf},{rr},{af},{ar}) java={java_mode}");
+                assert!(
+                    (fe.p_value_two_sided - p_two).abs() <= 1e-6,
+                    "p_two {ctx}: got {}, oracle {p_two}",
+                    fe.p_value_two_sided
+                );
+                assert!(
+                    (fe.p_value_less - p_less).abs() <= 1e-6,
+                    "p_less {ctx}: got {}, oracle {p_less}",
+                    fe.p_value_less
+                );
+                assert!(
+                    (fe.p_value_greater - p_greater).abs() <= 1e-6,
+                    "p_greater {ctx}: got {}, oracle {p_greater}",
+                    fe.p_value_greater
+                );
+            }
+            assert!(
+                below > 0 && above > 0,
+                "cap-span oracle must span MAX_DENSE_FISHER_SUPPORT (below={below}, above={above})"
+            );
+        }
+    }
+
     #[test]
     fn mu_at_1_reuse_and_boundary_invariants() {
         let interior_cases = [
@@ -2151,12 +2224,12 @@ mod tests {
 
     #[test]
     fn unimodal_window_matches_dense_and_bounds_ultra_high_depth() {
-        // 1. Just above MAX_DENSE_FISHER_SUPPORT (16,777,216): support_len = 16,777,217 must
+        // 1. Just above MAX_DENSE_FISHER_SUPPORT: support_len = 16,777,217 must
         //    leave `logdc` empty instead of allocating multi-hundred-MiB dense vectors.
         let just_over = FisherExact::new(8_388_608, 8_388_608, 8_388_608, 8_388_608);
         assert!(
             just_over.logdc.is_empty(),
-            "support_len > 16,777,216 must use unimodal window without allocating logdc"
+            "support_len > MAX_DENSE_FISHER_SUPPORT must use unimodal window without allocating logdc"
         );
         assert_eq!(just_over.get_p_value(), 1.0);
         assert_eq!(just_over.get_odds_ratio(), "1");
@@ -2337,6 +2410,32 @@ mod tests {
         }
     }
 
+    /// At the dense/unimodal boundary the two evaluation paths must agree within
+    /// 1e-12: the cap only changes how the hypergeometric is summed, not the value.
+    #[test]
+    fn cap_boundary_dense_and_unimodal_agree() {
+        let total = i32::try_from(MAX_DENSE_FISHER_SUPPORT).expect("cap fits i32");
+        let x = total / 2 - 642;
+        let (rf, rr, af, ar) = (x, total - x, total - x, x);
+        for java_mode in [false, true] {
+            let unimodal = FisherExact::new_with_mode(rf, rr, af, ar, java_mode);
+            assert!(unimodal.use_unimodal);
+            assert_eq!(unimodal.support_len(), MAX_DENSE_FISHER_SUPPORT + 1);
+            let dense = new_full_without_fast_return(rf, rr, af, ar, java_mode);
+            assert!(!dense.use_unimodal);
+            for (name, u, d) in [
+                ("p_two", unimodal.p_value_two_sided, dense.p_value_two_sided),
+                ("p_less", unimodal.p_value_less, dense.p_value_less),
+                ("p_greater", unimodal.p_value_greater, dense.p_value_greater),
+            ] {
+                assert!(
+                    (u - d).abs() < 1e-12,
+                    "{name} java={java_mode}: unimodal {u} vs dense {d}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_exp_underflow_ln_f64_zero_ulp_and_hoisted_p3_parity() {
         assert_eq!(EXP_UNDERFLOW_LN_F64, -746.0);
@@ -2429,12 +2528,14 @@ mod tests {
         assert_ne!(unimod_j.get_odds_ratio(), "Inf");
         assert!(unimod_j.mle(200_000_000.0).is_finite());
 
-        // Dense path (support_len = 5_000_002 <= 16_777_216, m + n = 2_005_000_002 <= i32::MAX, OR ≈ 5e15 > 1/eps)
-        let dense_r = FisherExact::new(5_000_000, 1, 1, 1_999_999_999);
+        // Dense path (support_len = 5_000_002, m + n = 2_005_000_002 <= i32::MAX, OR ≈ 5e15 > 1/eps).
+        // Forced explicitly: this support exceeds MAX_DENSE_FISHER_SUPPORT, so the
+        // production constructor would route it to the unimodal window.
+        let dense_r = new_full_without_fast_return(5_000_000, 1, 1, 1_999_999_999, false);
         assert!(!dense_r.use_unimodal);
         assert_eq!(dense_r.get_odds_ratio(), "Inf");
 
-        let dense_j = FisherExact::new_java(5_000_000, 1, 1, 1_999_999_999);
+        let dense_j = new_full_without_fast_return(5_000_000, 1, 1, 1_999_999_999, true);
         assert!(!dense_j.use_unimodal);
         assert_ne!(dense_j.get_odds_ratio(), "Inf");
         assert!(dense_j.mle(5_000_000.0).is_finite());
