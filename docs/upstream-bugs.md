@@ -323,7 +323,7 @@ Cpp numbers live in evidence `extra` (`cpp_version`, `cpp_head`, `cpp_f1`,
 | # | Divergence | Surface |
 |---|-----------|---------|
 | [CPP-1](#cpp-1) | VCF header provenance + `END` INFO key deltas | `harness/compare.sh` third arm (`compare_cpp.txt`) |
-| [CPP-2](#cpp-2) | `-J`/`-j` parsed but ignored | Extended-coverage M4 cell |
+| [CPP-2](#cpp-2) | `-J`/`-j` parsed but ignored | Extended-coverage CRISPR `-J/-j` cell |
 | [CPP-3](#cpp-3) | `-a` amplicon mode is TSV-only (`-vcf` ignored) | Tier-2 amplicon arm (honest SKIP) |
 | [CPP-4](#cpp-4) | Concatenated single-dash flags rejected | Tier-1 concatenated-flags fixtures |
 | [CPP-5](#cpp-5) | Boolean `-z`, positional BED, unpinned `--chunk` | `harness/run_cpp.sh` contract |
@@ -331,7 +331,7 @@ Cpp numbers live in evidence `extra` (`cpp_version`, `cpp_head`, `cpp_f1`,
 | [CPP-7](#cpp-7) | CHROM resolved from reference, not BAM, on duplicate-name FASTAs | b37 extended-coverage cells |
 | [CPP-8](#cpp-8) | N-REF null rows emitted in native `-vcf` | b37 extended-coverage cells |
 | [CPP-9](#cpp-9) | Caller deltas: MNP joining + large SV alleles | hg002/exome/hg008 Tier-2 arms |
-| [CPP-10](#cpp-10) | `-DP`/`--DP` parsed but ignored (printer stays stdout) | Extended-coverage M17 cell |
+| [CPP-10](#cpp-10) | `-DP`/`--DP` parsed but ignored (printer stays stdout) | Extended-coverage `--DP` cell |
 | [CPP-11](#cpp-11) | CRAM reference & decode divergence | CRAM twin cells (HG008, Ultima) |
 | [CPP-12](#cpp-12) | Transcriptome splice mode (`-i`) unimplemented | S3 RNA-Seq splice cell |
 
@@ -352,7 +352,7 @@ never an engine bug, never gating.
 ### CPP-2 — `-J`/`-j` parsed but ignored
 
 cpp accepts CRISPR cut-site flags (`-J 50454941 -j 25`) but its own banner warns
-"not all affect output yet": on the M4 cell it emits all regional rows where
+"not all affect output yet": on the CRISPR cell it emits all regional rows where
 Java target-windows to 3, so an advisory `CPP-MISMATCH` on row count is expected.
 
 <a id="cpp-3"></a>
@@ -461,8 +461,8 @@ differ too. No accuracy-rank claim is made from inter-caller comparison alone
 
 Pinned vardictcpp accepts `-DP`/`--DP ERR` (listed under "Accepted (parsed,
 VarDict-compatible; not all affect output yet)" in `vardictcpp --help`) but still
-prints variants to stdout, so the M17 stderr comparison reports an advisory
-`CPP-MISMATCH`; Java and Rust both honour it (M17 gate arm MATCH); advisory only,
+prints variants to stdout, so the `--DP` stderr comparison reports an advisory
+`CPP-MISMATCH`; Java and Rust both honour it (`--DP` gate arm MATCH); advisory only,
 no engine impact; reproduced with `-N` (without `-N` cpp exits 1; that was a
 harness omission fixed here).
 
