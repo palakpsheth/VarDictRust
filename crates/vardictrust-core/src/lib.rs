@@ -5347,32 +5347,51 @@ fn directory_target_io_error(label: &str, path: &Path) -> std::io::Error {
     )
 }
 
-/// Copies a fully staged output into its destination.
+/// Maximum bytes moved per write when committing a staged output.
+const STAGED_COPY_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Streams a staged output into its destination in bounded chunks.
 ///
-/// The source is drained before the first byte reaches `dst`, so a failed
-/// read can never leave the destination truncated (the old output survives).
+/// The caller is responsible for validating the source before the destination
+/// is truncated (see `StagedFileTarget::commit`).
 fn copy_staged(src: &mut impl std::io::Read, dst: &mut impl std::io::Write) -> std::io::Result<()> {
-    let mut staged = Vec::new();
-    std::io::Read::read_to_end(src, &mut staged)?;
-    std::io::Write::write_all(dst, &staged)?;
-    std::io::Write::flush(dst)
+    let mut buf = vec![0u8; STAGED_COPY_CHUNK_BYTES];
+    loop {
+        let read = std::io::Read::read(src, &mut buf)?;
+        if read == 0 {
+            return Ok(());
+        }
+        let chunk = buf.get(..read).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "staged copy read exceeded its buffer",
+            )
+        })?;
+        std::io::Write::write_all(dst, chunk)?;
+    }
 }
 
 /// Pinned destination adapter that truncates the file lazily on the first
-/// write: `copy_staged` reads the whole staged source first, so a failed read
-/// leaves the previous output untouched instead of destroying it.
+/// write, so the staged source is validated before old output is lost.
 struct TruncateOnFirstWrite<'a> {
     file: &'a mut std::fs::File,
     truncated: bool,
 }
 
-impl std::io::Write for TruncateOnFirstWrite<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+impl TruncateOnFirstWrite<'_> {
+    fn truncate(&mut self) -> std::io::Result<()> {
         if !self.truncated {
             self.file.set_len(0)?;
             std::io::Seek::seek(self.file, std::io::SeekFrom::Start(0))?;
             self.truncated = true;
         }
+        Ok(())
+    }
+}
+
+impl std::io::Write for TruncateOnFirstWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.truncate()?;
         std::io::Write::write(self.file, buf)
     }
 
@@ -5493,12 +5512,24 @@ impl StagedFileTarget {
                 ..
             } => {
                 let mut src = std::fs::File::open(&*scratch_path)?;
+                // First pass: prove the staged bytes are readable to EOF before
+                // the destination is touched, so a failed read cannot destroy
+                // the old output (the file is seekable, so the second pass is
+                // served from the page cache).
+                std::io::copy(&mut src, &mut std::io::sink())?;
+                std::io::Seek::seek(&mut src, std::io::SeekFrom::Start(0))?;
                 let mut dst = TruncateOnFirstWrite {
                     file: dst_file,
                     truncated: false,
                 };
                 copy_staged(&mut src, &mut dst)?;
+                // Truncate even when the staged output is empty (no write happened).
+                dst.truncate()?;
                 std::io::Write::flush(&mut dst)?;
+                // ponytail: a mid-write I/O error (e.g. ENOSPC) after truncation
+                // can still lose the old output: the pinned FD is write-only for
+                // O_NOFOLLOW safety, so the previous bytes cannot be read back
+                // for a restore.
                 sync_file_ignoring_special(dst.file).map_err(|e| match e {
                     VardictError::Io(io_e) => io_e,
                     other => std::io::Error::other(other.to_string()),
@@ -15454,8 +15485,8 @@ mod tests {
             }
         }
 
-        // Larger than std::io::copy's 8 KiB chunk: a streaming copy would land
-        // the first chunk before failing, losing the old destination bytes.
+        // The destination fails the whole chunk before committing any byte, so
+        // the old destination content must survive the propagated error.
         let new_content = vec![b'N'; 20 * 1024];
         let old_content = vec![b'O'; 1024];
 
@@ -15481,6 +15512,31 @@ mod tests {
         assert_eq!(
             dst.content, new_content,
             "a successful copy must replace the old destination"
+        );
+    }
+
+    #[test]
+    fn truncate_on_first_write_defers_truncation_until_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pinned.out");
+        std::fs::write(&path, b"OLD-CONTENT").unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+
+        let mut dst = TruncateOnFirstWrite {
+            file: &mut file,
+            truncated: false,
+        };
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"OLD-CONTENT",
+            "the adapter must not truncate before the first write"
+        );
+        std::io::Write::write_all(&mut dst, b"NEW").unwrap();
+        assert!(dst.truncated);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"NEW",
+            "the first write must truncate and replace the old destination"
         );
     }
 
