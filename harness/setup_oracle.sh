@@ -22,7 +22,7 @@ env_matches_yml() {
       exit 0
     }'
 }
-if ! conda env list | awk '/vardict-oracle/ { found=1 } END { exit !found }'; then
+if ! conda env list | awk '$1 == "vardict-oracle" { found=1 } END { exit !found }'; then
   conda env create -y -f "$ENV_YML" $solver_arg
 elif ! env_matches_yml; then
   conda env update -n vardict-oracle -f "$ENV_YML" --prune $solver_arg

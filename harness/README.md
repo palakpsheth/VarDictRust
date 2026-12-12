@@ -106,7 +106,7 @@ The [`slices.tsv`](slices.tsv) index and [`slices/`](slices/) directory define t
 
 ## 6. Meta-Test Suite (`harness/tests/`)
 
-The harness contains an internal self-test suite (42 test scripts: 25 shell tests and 17 Python unit test suites / 185 unit tests) verifying that the harness tools, comparators, fuzz target registration, 4-quadrant confusion-matrix ratchets, and zero-dependency environment contracts function correctly:
+The harness contains an internal self-test suite (42 test scripts: 25 shell tests and 17 Python unit test suites / 187 unit tests) verifying that the harness tools, comparators, fuzz target registration, 4-quadrant confusion-matrix ratchets, and zero-dependency environment contracts function correctly:
 
 ```bash
 # Run all harness meta-tests using the diagnostic self-test harness
@@ -115,7 +115,7 @@ bash harness/run_self_tests.sh
 
 The runner dynamically discovers and executes:
 - 25 Shell Tests: `test_bench_profile.sh`, `test_compare_sh.sh`, `test_concordance.sh`, `test_concordance_sv.sh`, `test_courtesy.sh`, `test_edge_cases.sh`, `test_env_pinned.sh`, `test_evidence.sh`, `test_fetch_data.sh`, `test_gate_command_parity.sh`, `test_gcp_paper_runner.sh`, `test_git_hooks.sh`, `test_golden_wiring.sh`, `test_no_gnu_isms.sh`, `test_oracle_platform.sh`, `test_oracle_r_canary.sh`, `test_perf_budget.sh`, `test_perf_pr.sh`, `test_portable_shell.sh`, `test_profile_sh.sh`, `test_release_deps.sh`, `test_run_cpp.sh`, `test_run_oracle.sh`, `test_scale_bench.sh`, `test_seqc2_align.sh`.
-- 17 Python Test Suites (185 unit tests): `test_bioconda_recipe.py` (25 tests), `test_ci_workflows.py` (2 tests), `test_compare_vcf.py` (18 tests), `test_confusion_ratchet.py` (8 tests), `test_docs_ui.py` (20 tests), `test_evidence_inputs.py` (10 tests), `test_fuzz_registry.py` (2 tests), `test_golden_provenance.py` (3 tests), `test_golden_store.py` (42 tests), `test_linkedin_carousel.py` (2 tests), `test_perf_budget.py` (7 tests), `test_profile_catalog.py` (20 tests), `test_release_workflows.py` (14 tests), `test_select_slice_regions.py` (4 tests), `test_stdlib_purity.py` (1 test, AST zero-PyPI import guard), `test_vcf_header.py` (4 tests), `test_verify_public_data.py` (3 tests).
+- 17 Python Test Suites (187 unit tests): `test_bioconda_recipe.py` (25 tests), `test_ci_workflows.py` (2 tests), `test_compare_vcf.py` (18 tests), `test_confusion_ratchet.py` (8 tests), `test_docs_ui.py` (20 tests), `test_evidence_inputs.py` (10 tests), `test_fuzz_registry.py` (3 tests), `test_golden_provenance.py` (4 tests), `test_golden_store.py` (42 tests), `test_linkedin_carousel.py` (2 tests), `test_perf_budget.py` (7 tests), `test_profile_catalog.py` (20 tests), `test_release_workflows.py` (14 tests), `test_select_slice_regions.py` (4 tests), `test_stdlib_purity.py` (1 test, AST zero-PyPI import guard), `test_vcf_header.py` (4 tests), `test_verify_public_data.py` (3 tests).
 
 All 42 diagnostic test scripts pass 100% green.
 

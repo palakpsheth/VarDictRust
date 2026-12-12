@@ -706,6 +706,46 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         self.assertIn("processEnvironments: true", mathjax_js_text)
         self.assertIn('typeof document$ !== "undefined"', mathjax_js_text)
 
+        # The pinned bundle still embeds CDN URLs for optional MathJax helper modules
+        # (speech-rule-engine, its mathmaps, wicked-good-xpath). They are inert while
+        # a11y/sre and a11y/explorer stay unconfigured, so the docs never fetch them;
+        # enabling either would first require vendoring those assets locally. The
+        # digest above pins the bundle, and these assertions guard the entry points.
+        tex_js_text = tex_js_path.read_text(encoding="utf-8", errors="replace")
+        for helper_ref in (
+            "sre-mathmaps-ie@",
+            "speech-rule-engine@",
+            "wicked-good-xpath@",
+        ):
+            self.assertIn(
+                helper_ref,
+                tex_js_text,
+                f"MathJax helper reference {helper_ref!r} disappeared from the pinned bundle; "
+                "re-audit the vendored tex-mml-chtml.js and update this inert-CDN documentation",
+            )
+        preload = re.search(r"\.Loader\.preLoad\(([^)]*)\)", tex_js_text)
+        self.assertIsNotNone(
+            preload, "Cannot locate MathJax Loader.preLoad in the vendored bundle"
+        )
+        for enabled_module in ("a11y/sre", "a11y/explorer"):
+            self.assertNotIn(
+                enabled_module,
+                preload.group(1),
+                f"{enabled_module} would fetch CDN-hosted helper assets; vendor them locally first",
+            )
+        for configured_text in (mathjax_js_text, zensical_raw):
+            self.assertNotIn(
+                "cdn.jsdelivr.net",
+                configured_text,
+                "Configured MathJax entry points must not reference the bundle's inert CDN helpers",
+            )
+            for helper_feature in ("semantic-enrich", "explorer"):
+                self.assertNotIn(
+                    helper_feature,
+                    configured_text,
+                    f"{helper_feature} would activate the bundle's CDN-hosted helpers",
+                )
+
         # Verify not_in_nav exclusions & complete nav coverage (omitted-files guard)
         not_in_nav_raw = proj.get("not_in_nav", "")
         self.assertTrue(

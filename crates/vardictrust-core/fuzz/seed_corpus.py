@@ -4,20 +4,29 @@
 Every seed is assembled from verbatim `REF` / `SAM` records in
 `fixtures/v120/v120_real_loci.tsv.gz` (`AGENTS.md §0c`), never synthetic
 sequence. Files that already exist are left untouched, so a campaign resumes
-from (and grows) the same corpus instead of restarting.
+from (and grows) the same corpus instead of restarting. `--prune` caps each
+target's corpus by file count/bytes (newest by mtime kept first) so campaigns
+cannot grow it without bound.
 
-Usage: python3 crates/vardictrust-core/fuzz/seed_corpus.py [CORPUS_ROOT]
+Usage: python3 crates/vardictrust-core/fuzz/seed_corpus.py [CORPUS_ROOT] [--prune]
        (default CORPUS_ROOT: scratch/fuzz-corpus, same as harness/run_deep_fuzz.sh)
+       Reset the persistent corpus with: rm -rf scratch/fuzz-corpus
 """
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import pathlib
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 FIXTURE = REPO_ROOT / "fixtures" / "v120" / "v120_real_loci.tsv.gz"
+
+# Per-target caps for --prune; libFuzzer corpora keep their value in the newest
+# entries, so older ones are dropped first.
+DEFAULT_MAX_CORPUS_FILES = 2048
+DEFAULT_MAX_CORPUS_BYTES = 64 * 1024 * 1024
 
 
 def load_v120() -> tuple[dict[str, str], list[tuple[str, str, int, str, str]]]:
@@ -45,12 +54,72 @@ def write_seed(path: pathlib.Path, data: bytes) -> None:
         path.write_bytes(data)
 
 
-def main() -> int:
-    corpus_root = (
-        pathlib.Path(sys.argv[1])
-        if len(sys.argv) > 1
-        else (REPO_ROOT / "scratch" / "fuzz-corpus")
+def prune_corpus(
+    corpus_root: pathlib.Path,
+    max_files: int = DEFAULT_MAX_CORPUS_FILES,
+    max_bytes: int = DEFAULT_MAX_CORPUS_BYTES,
+) -> list[pathlib.Path]:
+    """Cap every target corpus under `corpus_root`, keeping newest files first.
+
+    Returns the removed paths. Each immediate subdirectory (a fuzz target) is
+    pruned independently by mtime, so one busy target cannot evict another's
+    corpus.
+    """
+    removed: list[pathlib.Path] = []
+    if not corpus_root.is_dir():
+        return removed
+    for target_dir in sorted(p for p in corpus_root.iterdir() if p.is_dir()):
+        files = sorted(
+            (p for p in target_dir.rglob("*") if p.is_file()),
+            key=lambda p: (p.stat().st_mtime, str(p)),
+            reverse=True,
+        )
+        kept_bytes = 0
+        for idx, path in enumerate(files):
+            size = path.stat().st_size
+            if idx >= max_files or kept_bytes + size > max_bytes:
+                path.unlink()
+                removed.append(path)
+            else:
+                kept_bytes += size
+    return removed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Seed (and optionally prune) the persistent cargo-fuzz corpus."
     )
+    parser.add_argument(
+        "corpus_root",
+        nargs="?",
+        type=pathlib.Path,
+        default=REPO_ROOT / "scratch" / "fuzz-corpus",
+        help="Persistent corpus root (default: scratch/fuzz-corpus)",
+    )
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="Prune each target corpus to the caps before seeding",
+    )
+    parser.add_argument(
+        "--max-files",
+        type=int,
+        default=DEFAULT_MAX_CORPUS_FILES,
+        help=f"Max corpus files kept per target (default: {DEFAULT_MAX_CORPUS_FILES})",
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_CORPUS_BYTES,
+        help=f"Max corpus bytes kept per target (default: {DEFAULT_MAX_CORPUS_BYTES})",
+    )
+    args = parser.parse_args(argv)
+    corpus_root = args.corpus_root
+    if args.prune:
+        removed = prune_corpus(corpus_root, args.max_files, args.max_bytes)
+        print(
+            f"[seed-corpus] Pruned {len(removed)} stale corpus file(s) under {corpus_root}"
+        )
     refs, reads = load_v120()
     if not refs or not reads:
         print(f"ERROR: no REF/SAM records in {FIXTURE}", file=sys.stderr)

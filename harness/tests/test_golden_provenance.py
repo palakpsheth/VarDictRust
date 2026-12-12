@@ -167,5 +167,38 @@ class TestDocumentedNumbers(unittest.TestCase):
             self.assertNotIn("F_1 = 0.6622", errors)
 
 
+class TestHarnessSelfTestCounts(unittest.TestCase):
+    def test_counts_are_synced_and_stale_docs_are_detected(self):
+        surfaces = sync_evidence_docs.TEST_COUNT_SURFACES
+        self.assertTrue(surfaces, "TEST_COUNT_SURFACES must not be empty")
+        counts = sync_evidence_docs.test_count_values()
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = pathlib.Path(tmp)
+            for rel, _template in surfaces:
+                dst = tpath / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT_DIR / rel, dst)
+            self.assertEqual(sync_evidence_docs.sync_test_counts(tpath, check=True), [])
+
+            readme = tpath / "README.md"
+            original = readme.read_text(encoding="utf-8")
+            anchor = f"{counts['total']} harness diagnostic self-tests"
+            self.assertIn(anchor, original)
+            readme.write_text(
+                original.replace(
+                    anchor, f"{counts['total'] - 1} harness diagnostic self-tests", 1
+                ),
+                encoding="utf-8",
+            )
+            errors = sync_evidence_docs.sync_test_counts(tpath, check=True)
+            self.assertTrue(
+                any("README.md" in err for err in errors),
+                f"stale README.md count not reported: {errors}",
+            )
+            sync_evidence_docs.sync_test_counts(tpath, check=False)
+            self.assertEqual(readme.read_text(encoding="utf-8"), original)
+            self.assertEqual(sync_evidence_docs.sync_test_counts(tpath, check=True), [])
+
+
 if __name__ == "__main__":
     unittest.main()
