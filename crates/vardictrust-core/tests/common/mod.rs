@@ -3,6 +3,9 @@
 //! Zero `samtools`, `vardictrust`, or `sha256sum` subprocesses.
 
 #![allow(dead_code)]
+// `counting_alloc` must implement the unsafe `GlobalAlloc` trait; this allow is scoped
+// to the test helper module and does not affect the library crate.
+#![allow(unsafe_code)]
 
 use std::{
     collections::HashMap,
@@ -318,6 +321,19 @@ pub fn run_core_vcf(config: &Config) -> Result<String, VardictError> {
     let mut buf = Vec::with_capacity(4096);
     vardictrust_core::run_with_writer(&cfg, &mut buf)?;
     Ok(String::from_utf8(buf).expect("engine emitted valid UTF-8"))
+}
+
+/// Run the engine via [`vardictrust_core::run`] writing `tag.{var|vcf}` under `dir`,
+/// returning the emitted file contents.
+pub fn run_via_core_run(dir: &Path, base_cfg: &Config, tag: &str, intermediate: bool) -> String {
+    let ext = if intermediate { "var" } else { "vcf" };
+    let out_path = dir.join(format!("{tag}.{ext}"));
+    let mut cfg = base_cfg.clone();
+    cfg.emit_intermediate = intermediate;
+    cfg.output_path = Some(out_path.to_string_lossy().into_owned());
+    vardictrust_core::run(&cfg).unwrap_or_else(|e| panic!("{tag}.{ext} run failed: {e}"));
+    std::fs::read_to_string(&out_path)
+        .unwrap_or_else(|e| panic!("read {tag}.{ext} output failed: {e}"))
 }
 
 /// Extract non-header, non-empty VCF variant lines.
@@ -670,4 +686,134 @@ pub fn write_cram_from_bam_and_fasta(
     noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai)
         .expect("write CRAI");
     cram_path
+}
+
+/// Seeded LCG reference with homopolymer runs (`>= 6`) broken up.
+pub fn lcg_ref_bytes(mut seed: u64, len: usize) -> Vec<u8> {
+    let bases = [b'A', b'C', b'G', b'T'];
+    (0..len)
+        .map(|i| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let mut b = bases[((seed >> 33) & 3) as usize];
+            // Prevent accidental homopolymer >= 6 runs so synthetic non-MSI tests stay deterministic
+            if i % 5 == 0 {
+                b = bases[(i / 5) % 4];
+            }
+            b
+        })
+        .collect()
+}
+
+/// SYNTHETIC micro-test reference only: non-repetitive 4-base de Bruijn-style
+/// reference (adjacent bases & k-mers differ unless overridden). Never usable for
+/// real-data calling tests.
+pub fn non_rep_ref(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = lcg_ref_bytes(seed, len);
+    for idx in 1..len {
+        if out[idx] == out[idx - 1] {
+            out[idx] = match out[idx] {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            };
+        }
+        if idx >= 2
+            && out[idx] == out[idx - 2]
+            && out[idx - 1] == out.get(idx.wrapping_sub(3)).copied().unwrap_or(0)
+        {
+            out[idx] = match (out[idx - 1], out[idx]) {
+                (b'A', b'C') => b'G',
+                (b'C', b'G') => b'T',
+                (b'G', b'T') => b'A',
+                _ => b'C',
+            };
+        }
+    }
+    out
+}
+
+/// Counting global allocator wrapper for integration tests that assert on [`counting_alloc::peak`].
+///
+/// The allocator is process-global, so every test binary that asserts on `peak()` must register it:
+///
+/// ```ignore
+/// mod common;
+///
+/// #[global_allocator]
+/// static ALLOC: common::counting_alloc::CountingAlloc<std::alloc::System> =
+///     common::counting_alloc::CountingAlloc::new(std::alloc::System);
+/// ```
+///
+/// Counters are thread-local so parallel test threads cannot make assertions flaky.
+pub mod counting_alloc {
+    use std::{
+        alloc::{GlobalAlloc, Layout},
+        cell::Cell,
+    };
+
+    thread_local! {
+        static CURRENT: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Reset this thread's counters.
+    pub fn reset() {
+        CURRENT.with(|c| c.set(0));
+        PEAK.with(|p| p.set(0));
+    }
+
+    /// Bytes currently allocated on this thread.
+    pub fn current() -> usize {
+        CURRENT.with(Cell::get)
+    }
+
+    /// Maximum bytes concurrently allocated on this thread since [`reset`].
+    pub fn peak() -> usize {
+        PEAK.with(Cell::get)
+    }
+
+    fn record_alloc(size: usize) {
+        let _ = CURRENT.try_with(|current| {
+            let now = current.get().saturating_add(size);
+            current.set(now);
+            let _ = PEAK.try_with(|peak| {
+                if now > peak.get() {
+                    peak.set(now);
+                }
+            });
+        });
+    }
+
+    fn record_dealloc(size: usize) {
+        let _ = CURRENT.try_with(|current| current.set(current.get().saturating_sub(size)));
+    }
+
+    /// Forwards to `A` while tracking per-thread allocated bytes and their peak.
+    pub struct CountingAlloc<A> {
+        inner: A,
+    }
+
+    impl<A> CountingAlloc<A> {
+        pub const fn new(inner: A) -> Self {
+            Self { inner }
+        }
+    }
+
+    unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { self.inner.alloc(layout) };
+            if !ptr.is_null() {
+                record_alloc(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            record_dealloc(layout.size());
+            unsafe { self.inner.dealloc(ptr, layout) }
+        }
+    }
 }
