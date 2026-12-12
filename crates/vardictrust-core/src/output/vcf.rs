@@ -3695,11 +3695,13 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
         }
     }
 
-    // ports var2vcf_paired.pl:43-49,115 — sample names
-    let (sample, samplem) = match config.sample.split_once('|') {
-        Some((s, m)) if !m.is_empty() => (s.to_string(), m.to_string()),
-        Some((s, _)) => (s.to_string(), format!("{}-match", s)),
-        None => (config.sample.clone(), format!("{}-match", config.sample)),
+    // ports var2vcf_paired.pl:43-49,115 — sample names; Perl `split` keeps only the
+    // first two fields and drops trailing empties, so `-N A|B|C` names `A` and `B`.
+    let mut sample_fields = config.sample.split('|');
+    let sample = sample_fields.next().unwrap_or_default();
+    let samplem = match sample_fields.next() {
+        Some(m) if !m.is_empty() => m.to_string(),
+        _ => format!("{sample}-match"),
     };
     let sample_hdr = sample.replace(|c: char| c != ' ' && c.is_whitespace(), "_");
     let samplem_hdr = samplem.replace(|c: char| c != ' ' && c.is_whitespace(), "_");
@@ -5325,6 +5327,35 @@ mod tests {
         // FORMAT block carries the 19 paired keys incl ADJAF/BIAS (:94-112)
         assert!(h.contains(r#"##FORMAT=<ID=ADJAF"#));
         assert!(h.contains(r#"##FORMAT=<ID=ODDRATIO"#));
+    }
+
+    #[test]
+    fn paired_header_takes_only_first_two_sample_fields() {
+        let lengths = HashMap::new();
+
+        // ports var2vcf_paired.pl:46 — `($sample, $samplem) = split(/\|/, $opt_N)`
+        let mut config = Config::default();
+        config.sample = "TUMOR|NORMAL|extra".to_string();
+        let mut buf = Vec::new();
+        print_paired_vcf_header(&mut buf, &config, &lengths).unwrap();
+        let h = String::from_utf8(buf).unwrap();
+        assert!(
+            h.ends_with("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTUMOR\tNORMAL\n"),
+            "{h}"
+        );
+
+        // Perl `split` drops trailing empty fields, so `TUMOR|` falls back to `TUMOR-match`
+        // (var2vcf_paired.pl:46-47).
+        config.sample = "TUMOR|".to_string();
+        let mut buf = Vec::new();
+        print_paired_vcf_header(&mut buf, &config, &lengths).unwrap();
+        let h = String::from_utf8(buf).unwrap();
+        assert!(
+            h.ends_with(
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTUMOR\tTUMOR-match\n"
+            ),
+            "{h}"
+        );
     }
 
     #[test]
