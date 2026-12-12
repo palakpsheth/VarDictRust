@@ -747,7 +747,10 @@ pub fn non_rep_ref(seed: u64, len: usize) -> Vec<u8> {
 ///     common::counting_alloc::CountingAlloc::new(std::alloc::System);
 /// ```
 ///
-/// Counters are thread-local so parallel test threads cannot make assertions flaky.
+/// Counters are thread-local, so `peak()`/`current()` only see allocations made on the
+/// calling thread: with `threads > 1` worker allocations are invisible and cross-thread
+/// frees inflate the allocating thread's `current()`. Single-threaded runs only; use
+/// child-process RSS for multi-threaded measurements.
 pub mod counting_alloc {
     use std::{
         alloc::{GlobalAlloc, Layout},

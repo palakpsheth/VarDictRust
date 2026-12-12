@@ -11042,31 +11042,6 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         let dir = TempDir::new().expect("tempdir");
-        let non_rep = |seed: u64, len: usize| -> Vec<u8> {
-            let mut out = lcg_ref_bytes(seed, len);
-            for idx in 1..len {
-                if out[idx] == out[idx - 1] {
-                    out[idx] = match out[idx] {
-                        b'A' => b'C',
-                        b'C' => b'G',
-                        b'G' => b'T',
-                        _ => b'A',
-                    };
-                }
-                if idx >= 2
-                    && out[idx] == out[idx - 2]
-                    && out[idx - 1] == out.get(idx.wrapping_sub(3)).copied().unwrap_or(0)
-                {
-                    out[idx] = match (out[idx - 1], out[idx]) {
-                        (b'A', b'C') => b'G',
-                        (b'C', b'G') => b'T',
-                        (b'G', b'T') => b'A',
-                        _ => b'C',
-                    };
-                }
-            }
-            out
-        };
         let flip_nt = |b: u8| -> u8 {
             match b {
                 b'A' => b'C',
@@ -11588,7 +11563,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture F: `--eqx` (`=`/`X`) CIGAR read length with `-M 100` for switch 8
-        let eqx_seq = non_rep(0xE0E0_8888_1111_2222, 260);
+        let eqx_seq = non_rep_ref(0xE0E0_8888_1111_2222, 260);
         let eqx_fa = write_multi_contig_fasta(dir.path(), "m_eqx", &[("chr1", &eqx_seq)]);
         let eqx_bam = dir.path().join("m_eqx.bam");
         {
@@ -11722,7 +11697,7 @@ mod vcf_all_alleles_and_compat_off {
 
         // Fixture I: `sv_lazy_mate_pileup` (unmatched `svfinv3` FF cluster with `mstart=10 < loaded 50` under `region="chr1:100-350"`, `max_region_len=50`:
         // eager `find_inv_sub` mate pileup `[1..260]` double-piles `pos=180` from `DP=10;VD=4` to `DP=20;VD=8` when disabled!) for switch 11
-        let mut inv11_seq = non_rep(0xD15C_1470_0120_BEEF, 500);
+        let mut inv11_seq = non_rep_ref(0xD15C_1470_0120_BEEF, 500);
         inv11_seq[179] = b'A';
         let inv11_fa = write_multi_contig_fasta(dir.path(), "m_inv11", &[("chr1", &inv11_seq)]);
         let inv11_bam = dir.path().join("m_inv11.bam");
@@ -11767,7 +11742,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture J: `exact_binary_half_even` (`1 / 20_000 == 5e-5` with compact 11M reads) for switch 12
-        let mut tie_seq = non_rep(0x5E05_0001_2000_0000, 120);
+        let mut tie_seq = non_rep_ref(0x5E05_0001_2000_0000, 120);
         tie_seq[89] = b'A';
         let tie_fa = write_multi_contig_fasta(dir.path(), "m_tie", &[("chr1", &tie_seq)]);
         let tie_bam = dir.path().join("m_tie.bam");
@@ -11879,7 +11854,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture L: `coordinate_sorted_vars` (`[512, 260, 152, 511]`) + `AF=0.50` (`1/0` GT) for switches 14 & 31
-        let mut sort_ref = non_rep(0x2820_0034_BEEF_CAFE, 620);
+        let mut sort_ref = non_rep_ref(0x2820_0034_BEEF_CAFE, 620);
         for &p in &[152usize, 260, 511, 512] {
             sort_ref[p - 1] = b'A';
         }
@@ -12010,7 +11985,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture N: `exact_cigar_dlen_match` (`5D` vs downstream `15D`) for switch 16
-        let mut dlen_ref = non_rep(0xD15D_0005_1234_5678, 420);
+        let mut dlen_ref = non_rep_ref(0xD15D_0005_1234_5678, 420);
         dlen_ref[259] = b'A';
         dlen_ref[260] = b'C';
         dlen_ref[264] = b'G';
@@ -12070,7 +12045,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture O: `somatic_continue_after_bad_var` (bad Q12 'G' ahead of good Q38 'T') for switch 17
-        let mut s17_ref = non_rep(0x5017_0018_ABCD_EF01, 240);
+        let mut s17_ref = non_rep_ref(0x5017_0018_ABCD_EF01, 240);
         s17_ref[119] = b'A';
         let s17_fa = write_multi_contig_fasta(dir.path(), "m_s17", &[("chr1", &s17_ref)]);
         let s17_t = dir.path().join("m_s17_t.bam");
@@ -12204,7 +12179,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture Q: `paired_somatic_amplicon` for switch 20
-        let mut spe_seq = non_rep(0x5BE0_2121_0378_0303, 300);
+        let mut spe_seq = non_rep_ref(0x5BE0_2121_0378_0303, 300);
         spe_seq[129] = b'C';
         let spe_fa = write_multi_contig_fasta(dir.path(), "m_spe", &[("chr1", &spe_seq)]);
         let spe_t = dir.path().join("m_spe_t.bam");
@@ -12251,7 +12226,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture R: `cigar_strip_outer_hard_clips` (`12H90M3D15M3I20H`) for switch 21
-        let hc_ref = non_rep(0x3410_0103_ABCD_9999, 300);
+        let hc_ref = non_rep_ref(0x3410_0103_ABCD_9999, 300);
         let hc_fa = write_multi_contig_fasta(dir.path(), "m_hc21", &[("chr1", &hc_ref)]);
         let hc_bam = dir.path().join("m_hc21.bam");
         {
@@ -12303,7 +12278,7 @@ mod vcf_all_alleles_and_compat_off {
 
         // Fixture S: `nonnegative_subtracted_means` (`bcbio/bcbio-nextgen#1704` paired `combine_analysis`, switch 22)
         //            & `strict_vcf_ad_number_r` (`-p` wild-type `ALT=.`, switch 29)
-        let mut sub_ref = non_rep(0x1704_2229_BEEF_CAFE, 240);
+        let mut sub_ref = non_rep_ref(0x1704_2229_BEEF_CAFE, 240);
         sub_ref[100] = b'G'; // 101 anchor
         sub_ref[101] = b'C'; // 102 first deleted base
         sub_ref[112] = b'A'; // 113 last deleted base != 'G'
@@ -12410,7 +12385,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture T: `reconcile_strand_and_hq_sums` (`find_del_disc` stale `fwd`/`hicnt` on `-602`) for switch 23
-        let sv23_ref = non_rep(0x0316_2323_DEAD_BEEF, 950);
+        let sv23_ref = non_rep_ref(0x0316_2323_DEAD_BEEF, 950);
         let sv23_fa = write_multi_contig_fasta(dir.path(), "m_sv23", &[("chr1", &sv23_ref)]);
         let sv23_bam = dir.path().join("m_sv23.bam");
         {
@@ -12475,7 +12450,7 @@ mod vcf_all_alleles_and_compat_off {
         // Fixture U: `sanitize_iupac_alt_alleles` (`ALT=R`, switch 25),
         //            `recompute_vartype_after_adj_complex` (`2D2I -> SNV`, switch 28),
         //            `strict_vcf_ad_number_r` (FASTA `REF=R` reduced to `A` == `ALT=A` with `VD=6 > 0` under `-p`, switch 29)
-        let mut mix_ref = non_rep(0x2425_2800_1234_5678, 280);
+        let mut mix_ref = non_rep_ref(0x2425_2800_1234_5678, 280);
         mix_ref[159] = b'R'; // 160 FASTA IUPAC 'R' -> reduced REF="A" == ALT="A" (VD=6 > 0 on ALT=".")!
         mix_ref[189] = b'T'; // 190 IUPAC 'R' -> 'A'
         mix_ref[219..221].copy_from_slice(b"GA"); // 220..=221: 2D2I "GT" trims to 221 A->T
@@ -12621,7 +12596,7 @@ mod vcf_all_alleles_and_compat_off {
         // Fixtures W32..W37: Wave-6 switches 32..=37 (`sclip_majority_count_first`,
         // `mate_overlap_both_strands`, `canonical_vcf_complex_left_align`,
         // `somatic_reconcile_split_alleles`, `adj_snv_full_sclip_match`, `indel_only_shift3`)
-        let mut ref32 = non_rep(0x3333_0001_2026_1111, 220);
+        let mut ref32 = non_rep_ref(0x3333_0001_2026_1111, 220);
         ref32[99..103].copy_from_slice(b"GCGC");
         ref32[114] = b'C';
         ref32[115..130].copy_from_slice(b"AACGATCGCTAGCTA");
@@ -12683,7 +12658,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam32, &[("chr1", ref32.len())], recs).expect("m_w32");
         }
 
-        let mut ref33 = non_rep(0x3434_0002_2026_2222, 240);
+        let mut ref33 = non_rep_ref(0x3434_0002_2026_2222, 240);
         ref33[135..147].copy_from_slice(b"GTAGCTGATCGA"); // 140 == 'C'
         let fa33 = write_multi_contig_fasta(dir.path(), "m_w33", &[("chr1", &ref33)]);
         let bam33 = dir.path().join("m_w33.bam");
@@ -12748,7 +12723,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam33, &[("chr1", ref33.len())], recs).expect("m_w33");
         }
 
-        let mut ref34 = non_rep(0x3535_0003_2026_3333, 220);
+        let mut ref34 = non_rep_ref(0x3535_0003_2026_3333, 220);
         ref34[97..110].copy_from_slice(b"GCTAAGAAGCTGA");
         let fa34 = write_multi_contig_fasta(dir.path(), "m_w34", &[("chr1", &ref34)]);
         let bam34 = dir.path().join("m_w34.bam");
@@ -12796,7 +12771,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam34, &[("chr1", ref34.len())], recs).expect("m_w34");
         }
 
-        let mut ref35 = non_rep(0x3636_0004_2026_4444, 220);
+        let mut ref35 = non_rep_ref(0x3636_0004_2026_4444, 220);
         ref35[107..117].copy_from_slice(b"CGATCAGCTA");
         let fa35 = write_multi_contig_fasta(dir.path(), "m_w35", &[("chr1", &ref35)]);
         let bam35_t = dir.path().join("m_w35_t.bam");
@@ -12875,7 +12850,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam35_n, &[("chr1", ref35.len())], rn).expect("m_w35_n");
         }
 
-        let mut ref36 = non_rep(0x3737_0005_2026_5555, 220);
+        let mut ref36 = non_rep_ref(0x3737_0005_2026_5555, 220);
         ref36[146..158].copy_from_slice(b"CTGTCGATACGA"); // 150=='T', 151..=153=="CGA"
         let fa36 = write_multi_contig_fasta(dir.path(), "m_w36", &[("chr1", &ref36)]);
         let bam36 = dir.path().join("m_w36.bam");
@@ -12936,7 +12911,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam36, &[("chr1", ref36.len())], recs).expect("m_w36");
         }
 
-        let mut ref37 = non_rep(0x3838_0006_2026_6666, 250);
+        let mut ref37 = non_rep_ref(0x3838_0006_2026_6666, 250);
         ref37[117..128].copy_from_slice(b"GCAAAAAATCG");
         ref37[207..218].copy_from_slice(b"CTGGGGGGATC");
         let fa37 = write_multi_contig_fasta(dir.path(), "m_w37", &[("chr1", &ref37)]);
@@ -13798,7 +13773,7 @@ mod vcf_all_alleles_and_compat_off {
         // where matched normal carries a single low-quality noise observation (`VD=1`, `Q15 < 22.5`,
         // `AF < 2 * lofreq`, zeroed in place by `vtc.is_noise(base_qual, lofreq)`).
         let (fa55, bam55_t, bam55_n) = {
-            let ref55 = non_rep(0x5656_0199, 450);
+            let ref55 = non_rep_ref(0x5656_0199, 450);
             let fa55 = write_multi_contig_fasta(dir.path(), "m_w55", &[("chr17", &ref55)]);
             let mut t_recs: Vec<RecordBuf> = Vec::new();
             let mut n_recs: Vec<RecordBuf> = Vec::new();
