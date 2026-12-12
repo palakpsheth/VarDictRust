@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::sync::Mutex;
 
 /// Total number of registered work counters.
-pub const NUM_COUNTERS: usize = 16;
+pub const NUM_COUNTERS: usize = 17;
 
 /// Work counter identifiers keyed by engine mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,6 +50,8 @@ pub enum Ctr {
     ReaderOpens = 14,
     /// BAI/CRAI index bytes read.
     IndexBytesRead = 15,
+    /// Variant description comparisons in `Vars::variant_by_desc` / `update_variant_by_desc`.
+    VarDescComparisons = 16,
 }
 
 impl Ctr {
@@ -71,6 +73,7 @@ impl Ctr {
         Self::QueryRegionCalls,
         Self::ReaderOpens,
         Self::IndexBytesRead,
+        Self::VarDescComparisons,
     ];
 
     /// Stable snake_case key used in JSON reports.
@@ -93,6 +96,7 @@ impl Ctr {
             Self::QueryRegionCalls => "query_region_calls",
             Self::ReaderOpens => "reader_opens",
             Self::IndexBytesRead => "index_bytes_read",
+            Self::VarDescComparisons => "var_desc_comparisons",
         }
     }
 

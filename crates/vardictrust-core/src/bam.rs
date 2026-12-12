@@ -1248,29 +1248,85 @@ fn classify_pg_consensus_step(pn: Option<&str>, cl: &str) -> PgConsensusStep {
     }
 }
 
+/// Counts one `@PG` ordering operation in test builds (zero-cost no-op otherwise),
+/// so `pg_order_is_linear` can pin the algorithmic complexity of
+/// [`pg_chronological_order`] instead of its wall time.
+#[inline(always)]
+fn pg_count() {
+    #[cfg(test)]
+    PG_COMPARISONS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+/// `@PG` id key whose equality is counted in test builds: a hash lookup compares
+/// one candidate, while any comparison-based (linear scan) lookup compares every
+/// candidate it walks, so the complexity assertion cannot be dodged by swapping
+/// the index for a scan that keeps a single counter call at the call site.
+#[derive(Clone, Copy)]
+struct PgId<'a>(&'a [u8]);
+
+impl PartialEq for PgId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        pg_count();
+        self.0 == other.0
+    }
+}
+
+impl Eq for PgId<'_> {}
+
+impl std::hash::Hash for PgId<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PG_COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn pg_comparison_count() -> u64 {
+    PG_COMPARISONS.with(std::cell::Cell::get)
+}
+
 /// Chronological `@PG` order (`SAMv1 §1.3`): each entry is emitted after its `PP:` ancestors
 /// (root → leaf), cycle-safe, falling back to header appearance order when `PP:` links are absent.
 fn pg_chronological_order(ids: &[&[u8]], pps: &[Option<&[u8]>]) -> Vec<usize> {
     let n = ids.len();
+    // Id -> first appearance index (`Vec::position` semantics for duplicate ids).
+    let mut index: std::collections::HashMap<PgId<'_>, usize> =
+        std::collections::HashMap::with_capacity(n);
+    for (i, id) in ids.iter().enumerate() {
+        index.entry(PgId(id)).or_insert(i);
+    }
     let parent: Vec<Option<usize>> = (0..n)
         .map(|i| {
             pps.get(i)
                 .copied()
                 .flatten()
-                .and_then(|pp| ids.iter().position(|id| *id == pp))
+                .and_then(|pp| index.get(&PgId(pp)).copied())
                 .filter(|&j| j != i)
         })
         .collect();
     let mut emitted = vec![false; n];
+    let mut on_path = vec![false; n];
     let mut order = Vec::with_capacity(n);
     let mut path: Vec<usize> = Vec::new();
     for start in 0..n {
         path.clear();
         let mut cur = Some(start);
         while let Some(c) = cur {
-            if emitted.get(c).copied().unwrap_or(true) || path.contains(&c) {
+            pg_count();
+            let Some((&emitted_c, &on_path_c)) = emitted.get(c).zip(on_path.get(c)) else {
+                break;
+            };
+            if emitted_c || on_path_c {
                 break;
             }
+            let Some(on_path_c) = on_path.get_mut(c) else {
+                break;
+            };
+            *on_path_c = true;
             path.push(c);
             cur = parent.get(c).copied().flatten();
         }
@@ -1280,6 +1336,9 @@ fn pg_chronological_order(ids: &[&[u8]], pps: &[Option<&[u8]>]) -> Vec<usize> {
                     *e = true;
                     order.push(c);
                 }
+            }
+            if let Some(p) = on_path.get_mut(c) {
+                *p = false;
             }
         }
     }
@@ -2025,17 +2084,16 @@ impl SamRecord {
         let raw_start = record.alignment_start().and_then(Result::ok);
         self.alignment_start = raw_start.map(crate::types::Pos1::from);
 
-        self.mapping_quality = if (self.flags & 0x4) != 0 {
-            None
-        } else {
-            Some(
-                record
-                    .mapping_quality()
-                    .and_then(|m| m.ok())
-                    .map(|m| m.get())
-                    .unwrap_or(255),
-            )
-        };
+        // Keep the raw MAPQ even for unmapped (`0x4`) reads: htsjdk
+        // `SAMRecord.getMappingQuality()` never special-cases the flag, so `-Q`
+        // must be able to filter an unmapped read by its stored MAPQ.
+        self.mapping_quality = Some(
+            record
+                .mapping_quality()
+                .and_then(|m| m.ok())
+                .map(|m| m.get())
+                .unwrap_or(255),
+        );
 
         let cigar = record.cigar();
         self.cigar.clear();
@@ -2173,11 +2231,7 @@ impl SamRecord {
             None => None,
         };
 
-        self.mapping_quality = if (self.flags & 0x4) != 0 {
-            None
-        } else {
-            Some(record.mapping_quality().map(|m| m.get()).unwrap_or(255))
-        };
+        self.mapping_quality = Some(record.mapping_quality().map(|m| m.get()).unwrap_or(255));
 
         let cigar = record.cigar();
         self.cigar.clear();
@@ -2272,11 +2326,7 @@ impl SamRecord {
         self.alignment_start = alignment_start.map(crate::types::Pos1::from);
         self.alignment_end = alignment_end.map(crate::types::Pos1::from);
 
-        self.mapping_quality = if (self.flags & 0x4) != 0 {
-            None
-        } else {
-            Some(record.mapping_quality().map(|m| m.get()).unwrap_or(255))
-        };
+        self.mapping_quality = Some(record.mapping_quality().map(|m| m.get()).unwrap_or(255));
 
         std::mem::swap(&mut self.cigar, cigar_scratch);
 
@@ -3006,6 +3056,7 @@ impl IndexedSamReader {
                 let chunks = reader.index().query(reference_sequence_id, interval)?;
                 let mut csi_query = noodles::csi::io::Query::new(reader.get_mut(), chunks);
                 let mut record = noodles::bam::Record::default();
+                let mut record_buf = Vec::new();
                 let mut cigar_scratch = Vec::new();
                 let mut finished = false;
                 let iter = std::iter::from_fn(move || {
@@ -3013,7 +3064,8 @@ impl IndexedSamReader {
                         return None;
                     }
                     loop {
-                        match read_bounded_bam_record(&mut csi_query, &mut record) {
+                        match read_bounded_bam_record(&mut csi_query, &mut record, &mut record_buf)
+                        {
                             Ok(0) => {
                                 finished = true;
                                 return None;
@@ -3277,6 +3329,7 @@ fn read_validated_bam_header<R: std::io::Read>(
 fn read_bounded_bam_record<R: std::io::Read>(
     r: &mut R,
     record: &mut noodles::bam::Record,
+    raw_buf: &mut Vec<u8>,
 ) -> std::io::Result<usize> {
     use std::io::Read as _;
 
@@ -3319,16 +3372,17 @@ fn read_bounded_bam_record<R: std::io::Read>(
         let chained = std::io::Read::chain(&size_buf[..], r);
         noodles::bam::io::Reader::from(chained).read_record(record)
     } else {
-        let mut raw = Vec::with_capacity(4 + BAM_RECORD_FAST_PATH_BYTES);
-        raw.extend_from_slice(&size_buf);
-        let payload_read = r.take(block_size as u64).read_to_end(&mut raw)?;
+        raw_buf.clear();
+        raw_buf.reserve(block_size.saturating_add(4));
+        raw_buf.extend_from_slice(&size_buf);
+        let payload_read = r.take(block_size as u64).read_to_end(raw_buf)?;
         if payload_read < block_size {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 format!("truncated BAM record: expected {block_size} bytes, got {payload_read}"),
             ));
         }
-        noodles::bam::io::Reader::from(raw.as_slice()).read_record(record)
+        noodles::bam::io::Reader::from(raw_buf.as_slice()).read_record(record)
     }
 }
 
@@ -4933,8 +4987,9 @@ fn bam_alignment_end(
 /// - **Never** masks `0x800` supplementary alignments unless `(config.flag_filter & 0x800) != 0`,
 ///   preserving `RecordPreprocessor::total_reads`, `SA:Z` split-read voting, and
 ///   `CigarParser.max_read_length` updates (`CigarParser.java:307-315`).
-/// - Treats unmapped (`0x4`) or missing (`None`) `MAPQ` as `255`, matching
-///   [`SamRecord`] + [`RecordPreprocessor::preprocess_record`].
+/// - Treats missing (`None`) `MAPQ` as `255`, matching [`SamRecord`] +
+///   [`RecordPreprocessor::preprocess_record`]; unmapped (`0x4`) reads keep
+///   their stored `MAPQ` (htsjdk `SAMRecord.getMappingQuality()`).
 /// - Never drops missing-`QUAL` (`0xFF`) reads or corrupt `query_consumption > l_seq`
 ///   reads (so `preprocess_record` preserves its diagnostic warning).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -4981,13 +5036,9 @@ impl BamPreFilter {
             return false;
         }
         if let Some(min_mapq) = self.min_mapq {
-            let eff_mapq = if (flags & 0x0004) != 0 {
-                255u32
-            } else {
-                record
-                    .mapping_quality()
-                    .map_or(255u32, |m| u32::from(m.get()))
-            };
+            let eff_mapq = record
+                .mapping_quality()
+                .map_or(255u32, |m| u32::from(m.get()));
             if eff_mapq < min_mapq {
                 return false;
             }
@@ -5024,6 +5075,9 @@ struct BamFeedInner {
     chunks: std::vec::IntoIter<noodles::csi::binning_index::index::reference_sequence::bin::Chunk>,
     chunk_end: Option<noodles::bgzf::VirtualPosition>,
     record: noodles::bam::Record,
+    /// Reused staging buffer for records larger than [`BAM_RECORD_FAST_PATH_BYTES`]
+    /// so a long read never allocates a fresh buffer per record.
+    record_buf: Vec<u8>,
     cigar_scratch: Vec<(u32, CigarKind)>,
     sa_buf: String,
     mc_buf: String,
@@ -5219,7 +5273,11 @@ impl BamFeedInner {
                 }
                 Some(end) => {
                     if reader.get_mut().virtual_position() < end {
-                        let n = match read_bounded_bam_record(reader.get_mut(), &mut self.record) {
+                        let n = match read_bounded_bam_record(
+                            reader.get_mut(),
+                            &mut self.record,
+                            &mut self.record_buf,
+                        ) {
                             Ok(n) => n,
                             Err(e) => {
                                 self.tainted = true;
@@ -7063,6 +7121,19 @@ impl Drop for InflightCramGuard<'_> {
 
 type CramContainerTlsEntry = (u64, (u64, u64), CachedCramBlock);
 
+/// Maximum decoded heap size (`1 MiB`) of one CRAM container kept in the
+/// per-thread [`CRAM_LAST_CONTAINER_TLS`] MRU cursor.
+///
+/// The cursor is a lock-free shortcut for adjacent intra-tile queries, but it
+/// holds strong `Arc`s *outside* the sharded cache budget, so two full-size
+/// cached containers per thread would add `~2 GiB` at `-th 64` on top of the
+/// `160 MiB` cache. Oversized containers are served by the shard LRU instead.
+const MAX_CRAM_TLS_CONTAINER_BYTES: usize = 1024 * 1024;
+/// Hard ceiling (`2 slots × 1 MiB`) on decoded CRAM bytes retained by one
+/// thread's [`CRAM_LAST_CONTAINER_TLS`] outside the sharded cache budget.
+#[cfg(test)]
+const MAX_CRAM_TLS_BYTES: usize = 2 * MAX_CRAM_TLS_CONTAINER_BYTES;
+
 thread_local! {
     /// Two-slot thread-local MRU cursor (`tumor` + `normal`) so intra-tile SV mate rescue
     /// and intra-batch adjacent-exon queries reuse the worker's active [`CachedCramBlock`]
@@ -7103,6 +7174,11 @@ fn lookup_cram_container_tls(cur_epoch: u64, key: (u64, u64)) -> Option<CachedCr
 
 #[inline]
 fn store_cram_container_tls(cur_epoch: u64, key: (u64, u64), block: CachedCramBlock) {
+    // Never retain a container in TLS that the shard budget would itself reject:
+    // the two strong `Arc`s per thread are outside that budget (finding 12).
+    if approx_cram_container_bytes(&block) > MAX_CRAM_TLS_CONTAINER_BYTES {
+        return;
+    }
     let live_epoch = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let _ = CRAM_LAST_CONTAINER_TLS.try_with(|tls| {
         if let Ok(mut slots) = tls.try_borrow_mut() {
@@ -7121,6 +7197,20 @@ fn store_cram_container_tls(cur_epoch: u64, key: (u64, u64), block: CachedCramBl
             }
         }
     });
+}
+
+/// Decoded CRAM bytes currently retained by this thread's
+/// [`CRAM_LAST_CONTAINER_TLS`] slots, measured from the actual `Arc` contents
+/// (via the same estimator as the shard budget), not from a stored constant.
+#[cfg(test)]
+fn cram_retained_tls_bytes() -> usize {
+    CRAM_LAST_CONTAINER_TLS.with(|tls| {
+        tls.borrow()
+            .iter()
+            .flatten()
+            .map(|(_, _, block)| approx_cram_container_bytes(block))
+            .fold(0usize, usize::saturating_add)
+    })
 }
 
 static CRAM_CONTAINER_CACHE: std::sync::OnceLock<
@@ -7298,6 +7388,30 @@ fn validate_cram_aux_array(
     Ok(())
 }
 
+/// Effective MAPQ for a decoded CRAM record.
+///
+/// CRAM stores MAPQ as a byte where `255` means unavailable, which noodles
+/// represents as `None` (`MappingQuality::new(255) == None`); for unmapped
+/// reads writers emit no MAPQ at all, so `None` there means absent.
+///
+/// htsjdk 2.21.1 `CramRecordReader` only decodes the MAPQ data series on the
+/// mapped branch (`isSegmentUnmapped` jumps past `putfield
+/// CramCompressionRecord.mappingQuality`), leaving the Java default `0` for
+/// every unmapped record. `Cram2SamRecordFactory` then sets `0` explicitly on
+/// the detached (`sequenceId == -1`) branch and copies `mappingQuality` (`0`)
+/// for placed records. So: unmapped -> `0`; mapped -> stored value, or `255`
+/// when unavailable.
+#[inline]
+fn cram_effective_mapq(
+    raw: Option<noodles::sam::alignment::record::MappingQuality>,
+    unmapped: bool,
+) -> u8 {
+    if unmapped {
+        return 0;
+    }
+    raw.map(|m| m.get()).unwrap_or(255)
+}
+
 fn cram_record_to_cached(
     cram_path: &Path,
     record: &noodles::cram::Record<'_>,
@@ -7379,11 +7493,7 @@ fn cram_record_to_cached(
         .and_then(|id| contig_names.get(id))
         .cloned();
     let raw_mapq = record.mapping_quality().transpose()?;
-    let mapping_quality = if (flags & 0x4) != 0 {
-        None
-    } else {
-        Some(raw_mapq.map(|m| m.get()).unwrap_or(255))
-    };
+    let mapping_quality = Some(cram_effective_mapq(raw_mapq, (flags & 0x4) != 0));
 
     // In `noodles-cram 0.100.0`, `Cigar::len()` calls `self.iter().count()`,
     // boxing and walking all CRAM features just to count ops. Buffer up to 8 ops
@@ -7681,6 +7791,13 @@ fn cram_record_to_cached(
         let mut check_sam = sam.clone();
         check_sam.reference_name = reference_name.as_deref().map(str::to_owned);
         check_sam.mate_reference_name = mate_reference_name.as_deref().map(str::to_owned);
+        if rec_buf.flags().is_unmapped() {
+            // htsjdk's CRAM reader never decodes MAPQ for unmapped records
+            // (`isSegmentUnmapped` jumps past `putfield mappingQuality`), so the
+            // Java default 0 is what `SAMRecord.getMappingQuality()` reports;
+            // the generic SAM fill above would instead keep the stored byte.
+            expected_sam.mapping_quality = Some(0);
+        }
         assert_eq!(reference_sequence_id, rec_buf.reference_sequence_id());
         assert_eq!(alignment_start, rec_buf.alignment_start());
         assert_eq!(alignment_end, rec_buf.alignment_end());
@@ -9472,6 +9589,7 @@ pub(crate) fn query_region_iter_with_prefilter(
                     chunks: Vec::new().into_iter(),
                     chunk_end: None,
                     record: noodles::bam::Record::default(),
+                    record_buf: Vec::new(),
                     cigar_scratch: Vec::new(),
                     sa_buf: String::new(),
                     mc_buf: String::new(),
@@ -9526,6 +9644,7 @@ pub(crate) fn query_region_iter_with_prefilter(
                 chunks: chunks.into_iter(),
                 chunk_end: None,
                 record: noodles::bam::Record::default(),
+                record_buf: Vec::new(),
                 cigar_scratch: Vec::new(),
                 sa_buf: String::new(),
                 mc_buf: String::new(),
@@ -9791,17 +9910,12 @@ impl RecordPreprocessor {
         record: &SamRecord,
         config: &crate::config::Config,
     ) -> bool {
-        // 1. Mapping quality filter
+        // 1. Mapping quality filter (htsjdk `SAMRecord.getMappingQuality()`:
+        //    a missing MAPQ reads as 255 and unmapped reads keep their stored value)
         if let Some(min_mapq) = config.map_qual {
-            if let Some(mapq) = record.mapping_quality {
-                if (mapq as u32) < min_mapq {
-                    return false;
-                }
-            } else {
-                // Missing MAPQ is treated as 255 which passes
-                if 255 < min_mapq {
-                    return false;
-                }
+            let mapq = u32::from(record.mapping_quality.unwrap_or(255));
+            if mapq < min_mapq {
+                return false;
             }
         }
 
@@ -10603,6 +10717,162 @@ mod tests {
         assert!(!prep_hex_zero.preprocess_record(&sec_rec, &config_hex_zero));
     }
 
+    /// htsjdk `SAMRecord.getMappingQuality()` returns the stored MAPQ regardless
+    /// of the unmapped (`0x4`) flag, so `-Q` must see it: an unmapped read with
+    /// MAPQ 0 is filtered by `-Q 10`, and one with MAPQ 60 is kept.
+    #[test]
+    fn unmapped_read_uses_its_stored_mapq_for_q_filter() {
+        use noodles::sam::alignment::record::{
+            cigar::{op::Kind, Op},
+            Flags, MappingQuality,
+        };
+        use noodles::sam::alignment::record_buf::{Cigar, RecordBuf};
+
+        let build = |mapq: u8| -> SamRecord {
+            let rec = RecordBuf::builder()
+                .set_name("unmapped_mq")
+                .set_flags(Flags::UNMAPPED)
+                .set_mapping_quality(MappingQuality::try_from(mapq).unwrap())
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 10)]))
+                .set_sequence(vec![b'A'; 10].into())
+                .set_quality_scores(vec![35u8; 10].into())
+                .build();
+            SamRecord::from_alignment_record(&rec, &noodles::sam::Header::default()).unwrap()
+        };
+        let cfg_q10 = Config {
+            samfilter_raw: "0".to_string(),
+            flag_filter: 0,
+            map_qual: Some(10),
+            ..Default::default()
+        };
+
+        let mq0 = build(0);
+        assert_eq!(mq0.mapping_quality, Some(0));
+        let mut prep = RecordPreprocessor::new();
+        assert!(!prep.preprocess_record(&mq0, &cfg_q10));
+
+        let mq60 = build(60);
+        assert_eq!(mq60.mapping_quality, Some(60));
+        assert!(prep.preprocess_record(&mq60, &cfg_q10));
+    }
+
+    /// htsjdk yields MAPQ `0` for every unmapped CRAM read (the reader never
+    /// decodes MAPQ on the unmapped branch), so `-Q 10` rejects it. The BAM path
+    /// keeps the stored byte (here absent -> `255`) and is intentionally not
+    /// asserted equal: htsjdk itself is not cross-format-equal for unmapped reads.
+    #[test]
+    fn cram_unmapped_read_mapq_matches_htsjdk() {
+        use noodles::core::Position;
+        use noodles::sam::alignment::record::{
+            cigar::{op::Kind, Op},
+            Flags,
+        };
+        use noodles::sam::alignment::record_buf::{Cigar, RecordBuf};
+        use noodles::sam::header::record::value::{
+            map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+        };
+
+        let contig = "chr1";
+        let contig_seq = vec![b'A'; 500];
+        let rs = HeaderMap::<RefSeqMap>::builder()
+            .set_length(std::num::NonZeroUsize::new(contig_seq.len()).unwrap())
+            .build()
+            .unwrap();
+        let header = noodles::sam::Header::builder()
+            .add_reference_sequence(contig, rs)
+            .build();
+        let rec = RecordBuf::builder()
+            .set_name("cram_unmapped_0x4_mq255")
+            .set_flags(Flags::UNMAPPED)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(100).unwrap())
+            .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 10)]))
+            .set_sequence(vec![b'A'; 10].into())
+            .set_quality_scores(vec![35u8; 10].into())
+            .build();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ref_fa, bam, cram) = write_indexed_bam_and_cram_from_bufs(
+            dir.path(),
+            "cram_mapq",
+            contig,
+            &contig_seq,
+            &header,
+            &[rec],
+        );
+        let config = Config {
+            reference: ref_fa.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let bam_recs = query_region(&bam, contig, Pos0(50), Pos0(150), &config).unwrap();
+        assert_eq!(
+            bam_recs.first().map(|r| r.mapping_quality),
+            Some(Some(255)),
+            "BAM 0x4 record with no stored MAPQ reads as 255 (htsjdk keeps the stored byte)"
+        );
+        let recs = query_region(&cram, contig, Pos0(50), Pos0(150), &config).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            recs[0].mapping_quality,
+            Some(0),
+            "CRAM 0x4 records decode to MAPQ 0 like htsjdk (unmapped branch never reads MAPQ)"
+        );
+        assert_ne!(
+            recs[0].mapping_quality, bam_recs[0].mapping_quality,
+            "htsjdk is not cross-format-equal for unmapped reads: BAM keeps the stored byte, CRAM is 0"
+        );
+        let cfg_q10 = Config {
+            map_qual: Some(10),
+            flag_filter: 0,
+            samfilter_raw: "0".to_string(),
+            ..config
+        };
+        let mut prep = RecordPreprocessor::new();
+        assert!(
+            !prep.preprocess_record(&recs[0], &cfg_q10),
+            "CRAM 0x4 MAPQ 0 must be rejected by -Q 10"
+        );
+    }
+
+    /// htsjdk MAPQ arms: `CramRecordReader` leaves MAPQ at Java's default `0`
+    /// for unmapped records (`isSegmentUnmapped` jumps past the `putfield`), and
+    /// `Cram2SamRecordFactory` copies the stored value for mapped records
+    /// (`255` when unavailable, since `MappingQuality::new(255) == None`).
+    #[test]
+    fn cram_effective_mapq_matches_htsjdk_branches() {
+        use noodles::sam::alignment::record::MappingQuality;
+
+        assert_eq!(cram_effective_mapq(None, true), 0);
+        assert_eq!(cram_effective_mapq(MappingQuality::new(60), true), 0);
+        assert_eq!(cram_effective_mapq(None, false), 255);
+        assert_eq!(cram_effective_mapq(MappingQuality::new(0), false), 0);
+        assert_eq!(cram_effective_mapq(MappingQuality::new(60), false), 60);
+    }
+
+    /// `@PG` chronological ordering must be linear in the number of entries.
+    /// A reverse `PP:` chain is the worst case for the old algorithm (each
+    /// parent lookup scanned all preceding ids and each path step scanned the
+    /// whole path): `n = 1024` took ~1.5M comparisons there, while a hash id
+    /// index + `Vec<bool>` path marking needs only a few per entry.
+    #[test]
+    fn pg_order_is_linear() {
+        const N: usize = 1024;
+        let ids: Vec<Vec<u8>> = (0..N).map(|i| format!("pg{i}").into_bytes()).collect();
+        let id_refs: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+        // Reverse chain: parent(i) = i + 1.
+        let pps: Vec<Option<&[u8]>> = (0..N).map(|i| id_refs.get(i + 1).copied()).collect();
+
+        let before = pg_comparison_count();
+        let order = pg_chronological_order(&id_refs, &pps);
+        let comparisons = pg_comparison_count() - before;
+
+        assert_eq!(order, (0..N).rev().collect::<Vec<_>>());
+        assert!(
+            comparisons < 10 * N as u64,
+            "{comparisons} @PG comparisons for {N} entries is not linear"
+        );
+    }
+
     #[test]
     fn test_cram_twin_parity() {
         use noodles::bam::bai;
@@ -11053,17 +11323,13 @@ mod tests {
                 None
             };
 
-            self.mapping_quality = if (self.flags & 0x4) != 0 {
-                None
-            } else {
-                Some(
-                    record
-                        .mapping_quality()
-                        .and_then(|m| m.ok())
-                        .map(|m| m.get())
-                        .unwrap_or(255),
-                )
-            };
+            self.mapping_quality = Some(
+                record
+                    .mapping_quality()
+                    .and_then(|m| m.ok())
+                    .map(|m| m.get())
+                    .unwrap_or(255),
+            );
 
             self.cigar.clear();
             self.cigar.reserve(record.cigar().len());
@@ -16950,6 +17216,65 @@ mod tests {
         );
     }
 
+    /// The per-thread CRAM TLS cursor holds strong `Arc`s outside the sharded
+    /// cache budget, so it must be bounded by the actual decoded bytes it
+    /// retains and must refuse containers larger than its per-slot cap.
+    #[test]
+    fn cram_tls_bytes_stay_within_the_cache_budget() {
+        use noodles::core::Position;
+        use std::sync::Arc;
+
+        let build_block = |count: usize, read_len: usize| -> CachedCramBlock {
+            let mut out = Vec::with_capacity(count);
+            for idx in 0..count {
+                let mut sam = SamRecord::new();
+                sam.name = format!("r{idx:05}").into_bytes();
+                sam.cigar = vec![(read_len as u32, CigarKind::Match)];
+                sam.sequence = vec![b'A'; read_len];
+                sam.quality_scores = vec![35u8; read_len];
+                out.push(CachedCramRecord {
+                    reference_sequence_id: Some(0),
+                    alignment_start: Position::new(10),
+                    alignment_end: Position::new(10 + read_len - 1),
+                    reference_name: None,
+                    mate_reference_name: None,
+                    sam,
+                });
+            }
+            out.shrink_to_fit();
+            Arc::new(CachedCramContainer::from_records(out))
+        };
+
+        let epoch = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let meta_id = TEST_META_ID_BASE + 77;
+        CRAM_LAST_CONTAINER_TLS.with(|tls| *tls.borrow_mut() = [None, None]);
+
+        let small = build_block(32, 150);
+        let small_bytes = approx_cram_container_bytes(&small);
+        assert!(small_bytes <= MAX_CRAM_TLS_CONTAINER_BYTES);
+        store_cram_container_tls(epoch, (meta_id, 1), Arc::clone(&small));
+        store_cram_container_tls(epoch, (meta_id, 2), Arc::clone(&small));
+        // The counter is derived from the retained blocks themselves.
+        assert_eq!(cram_retained_tls_bytes(), 2 * small_bytes);
+        assert!(cram_retained_tls_bytes() <= MAX_CRAM_TLS_BYTES);
+
+        let big = build_block(10_000, 150);
+        assert!(approx_cram_container_bytes(&big) > MAX_CRAM_TLS_CONTAINER_BYTES);
+        store_cram_container_tls(epoch, (meta_id, 3), Arc::clone(&big));
+        assert!(
+            CRAM_LAST_CONTAINER_TLS.with(|tls| tls
+                .borrow()
+                .iter()
+                .flatten()
+                .all(|(_, k, _)| k.1 != 3)),
+            "oversized container must bypass the TLS cursor"
+        );
+        assert!(cram_retained_tls_bytes() <= MAX_CRAM_TLS_BYTES);
+
+        drop((small, big));
+        CRAM_LAST_CONTAINER_TLS.with(|tls| *tls.borrow_mut() = [None, None]);
+    }
+
     #[test]
     fn cram_4x4_shard_byte_budget_lru_eviction_and_somatic_contig_pin_guard() {
         use noodles::core::Position;
@@ -18938,8 +19263,8 @@ mod tests {
         noqual_cols[10] = "*".to_string();
         rows.push(noqual_cols);
 
-        // Unmapped 0x4 read placed at pos 610 with MAPQ=0 (passes under `-F 0 -Q 10` because
-        // SamRecord maps 0x4 -> mapping_quality: None -> 255 in RecordPreprocessor):
+        // Unmapped 0x4 read placed at pos 610 with MAPQ=0 (filtered under `-F 0 -Q 10`:
+        // SamRecord keeps the stored MAPQ for 0x4, matching htsjdk getMappingQuality()):
         let mut unmapped_cols = rows[0].clone();
         unmapped_cols[0] = "real_unmapped_0x4_mq0".to_string();
         unmapped_cols[1] = "4".to_string();
@@ -19012,7 +19337,8 @@ mod tests {
             }
         }
         let decoded_with_prefilter = bam_feed_decode_calls();
-        // 56 (0x400) + 1 (MAPQ=0) + 1 (0x100) + 1 (l_seq=0) + 1 (0x4) = 60 skipped undecoded -> 71 decoded!
+        // 131 total - 71 decoded = 60 skipped: 56 (0x400) + 1 (MAPQ=0) + 1 (0x100) + 1 (l_seq=0)
+        // + 1 (0x4, dropped by the 0x504 flag mask before MAPQ)!
         assert_eq!(
             decoded_with_prefilter, 71,
             "BamPreFilter must skip all 60 filtered records before fill_from_bam_feed_record"
@@ -19025,8 +19351,8 @@ mod tests {
         assert_eq!(preproc_pf.total_reads, preproc_none.total_reads);
         assert_eq!(preproc_pf.duplicate_reads, preproc_none.duplicate_reads);
 
-        // Under `-F 0 -Q 10`, unmapped 0x4 read with raw MAPQ=0 MUST pass BamPreFilter
-        // (matching SamRecord.mapping_quality = None -> 255 in RecordPreprocessor):
+        // Under `-F 0 -Q 10`, unmapped 0x4 read with raw MAPQ=0 MUST be filtered by both
+        // BamPreFilter and RecordPreprocessor (htsjdk keeps the stored MAPQ for 0x4):
         let cfg_f0_q10 = Config {
             samfilter_raw: "0".to_string(),
             flag_filter: 0,
@@ -19063,10 +19389,10 @@ mod tests {
         .filter(|rec| preproc_f0_pf.preprocess_record(rec, &cfg_f0_q10))
         .collect();
         assert!(
-            recs_f0_pf
+            !recs_f0_pf
                 .iter()
                 .any(|rec| rec.name == b"real_unmapped_0x4_mq0"),
-            "0x4 read with raw MAPQ=0 must pass under -F 0 -Q 10"
+            "0x4 read with raw MAPQ=0 must be filtered under -F 0 -Q 10"
         );
         assert_eq!(recs_f0_pf, recs_f0_none);
         assert_eq!(preproc_f0_pf.total_reads, preproc_f0_none.total_reads);

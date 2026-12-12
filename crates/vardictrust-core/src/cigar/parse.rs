@@ -2771,7 +2771,7 @@ impl<'a> CigarParser<'a> {
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = q;
-        hv.nm += nm.saturating_sub(nmoff) as f64;
+        hv.nm += nm.wrapping_sub(nmoff) as f64;
         if q >= self.config.base_qual {
             hv.hicnt = hv.hicnt.saturating_add(1);
         } else {
@@ -2840,7 +2840,7 @@ impl<'a> CigarParser<'a> {
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = q;
-        hv.nm += nm.saturating_sub(nmoff) as f64;
+        hv.nm += nm.wrapping_sub(nmoff) as f64;
         if q >= self.config.base_qual {
             hv.hicnt = hv.hicnt.saturating_add(1);
         } else {
@@ -3102,7 +3102,7 @@ impl<'a> CigarParser<'a> {
         hv.mqmean += mapping_quality as f64;
         hv.pp = tp;
         hv.pq = tmpq;
-        hv.nm += nm.saturating_sub(nmoff) as f64;
+        hv.nm += nm.wrapping_sub(nmoff) as f64;
 
         if tmpq >= self.config.base_qual {
             hv.hicnt = hv.hicnt.saturating_add(1);
@@ -4136,7 +4136,7 @@ impl<'a> CigarParser<'a> {
                 } else {
                     hv.locnt = hv.locnt.saturating_add(1);
                 }
-                hv.nm += adjusted_nm.saturating_sub(nmoff) as f64;
+                hv.nm += adjusted_nm.wrapping_sub(nmoff) as f64;
                 let (hv_pstd, hv_qstd) = (hv.pstd, hv.qstd);
                 if track_paired_rev && tmpq >= self.config.base_qual {
                     self.record_overlap_desc(insertion_position, true, ss.as_str());
@@ -4175,7 +4175,7 @@ impl<'a> CigarParser<'a> {
                                             tp,
                                             base_qual_val,
                                             record.mapping_quality.unwrap_or(0) as i32,
-                                            adjusted_nm.saturating_sub(nmoff) as f64,
+                                            adjusted_nm.wrapping_sub(nmoff) as f64,
                                             self.config.base_qual,
                                             sub_orient,
                                         );
@@ -4217,7 +4217,7 @@ impl<'a> CigarParser<'a> {
                         ttref.mqmean += record.mapping_quality.unwrap_or(0) as f64;
                         ttref.pp = tp;
                         ttref.pq = tmpq;
-                        ttref.nm += adjusted_nm.saturating_sub(nmoff) as f64;
+                        ttref.nm += adjusted_nm.wrapping_sub(nmoff) as f64;
                         inc_cnt(&mut self.ref_coverage, insertion_position, 1);
                         *read_min_cov_pos = Some(
                             read_min_cov_pos
@@ -4255,62 +4255,6 @@ impl<'a> CigarParser<'a> {
         self.scratch_f4_seg2 = quality_segment_sb;
 
         next_ci
-    }
-
-    fn is_read_chimeric_with_sa(
-        &self,
-        record: &SamRecord,
-        position: i32,
-        sa_tag_string: &str,
-        dir: bool,
-        is_5_side: bool,
-    ) -> bool {
-        let mut parts = sa_tag_string.split(',');
-        let (Some(sa_chromosome), Some(sa_pos_str), Some(sa_direction_string), Some(sa_cigar)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return false;
-        };
-        let sa_position: i32 = match sa_pos_str.parse() {
-            Ok(p) => p,
-            Err(_) => return false,
-        };
-        let sa_direction_is_forward = sa_direction_string == "+";
-
-        let is_chimeric = if is_5_side {
-            crate::cigar::modify::leading_2digit_s_len(sa_cigar).is_some()
-        } else {
-            crate::cigar::modify::trailing_2digit_s_len(sa_cigar).is_some()
-        };
-
-        let sa_chr_matches = if let Some(ref_name) = &record.reference_name {
-            sa_chromosome == ref_name
-        } else {
-            false
-        };
-
-        let eff_max_rl = self.config.effective_realign_window(self.max_read_length);
-        let is_chimeric_flag = ((dir && sa_direction_is_forward)
-            || (!dir && !sa_direction_is_forward))
-            && sa_chr_matches
-            && ((i64::from(sa_position) - i64::from(position)).abs() < 2 * i64::from(eff_max_rl))
-            && is_chimeric;
-
-        if self.config.verbose && is_chimeric_flag {
-            let ref_name = record.reference_name.as_deref().unwrap_or("*");
-            crate::verbose_eprintln!(
-                "{} {} {} {:?} is ignored as chimeric with SA: {},{},{}",
-                crate::util::SanitizedBytes(&record.name),
-                crate::util::SanitizedBytes(ref_name.as_bytes()),
-                position,
-                record.cigar,
-                sa_position,
-                crate::util::SanitizedBytes(sa_direction_string.as_bytes()),
-                crate::util::SanitizedBytes(sa_cigar.as_bytes())
-            );
-        }
-
-        is_chimeric_flag
     }
 
     #[expect(
@@ -4543,12 +4487,14 @@ impl<'a> CigarParser<'a> {
                 // there is no SA tag, including clips >= 20 without one.
                 if cigar_element_len >= 20 && record.sa.is_some() {
                     if let Some(sa_tag_string) = &record.sa {
-                        if self.is_read_chimeric_with_sa(
+                        if crate::cigar::modify::is_read_chimeric_with_sa(
                             record,
                             position,
                             sa_tag_string,
                             direction,
                             true,
+                            eff_max_rl,
+                            self.config.verbose,
                         ) {
                             *read_pos_inc += cigar_element_len as usize;
                             *offset = 0;
@@ -4701,12 +4647,14 @@ impl<'a> CigarParser<'a> {
                 // there is no SA tag, including clips >= 20 without one.
                 if cigar_element_len >= 20 && record.sa.is_some() {
                     if let Some(sa_tag_string) = &record.sa {
-                        if self.is_read_chimeric_with_sa(
+                        if crate::cigar::modify::is_read_chimeric_with_sa(
                             record,
                             position,
                             sa_tag_string,
                             direction,
                             false,
+                            eff_max_rl,
+                            self.config.verbose,
                         ) {
                             *read_pos_inc += cigar_element_len as usize;
                             *offset = 0;
@@ -6139,15 +6087,12 @@ pub fn get_soft_clipped_length(cigar: &[(u32, CigarKind)]) -> u32 {
 }
 
 /// Parse the `-a` amplicon parameter "distance:fraction" into (distance, fraction).
-/// Falls back to (10, 0.95) on parse failure, matching Java parseCigarWithAmpCase.
+/// Ports `CigarParser.parseCigarWithAmpCase` (`CigarParser.java:1311-1321`):
+/// `split(":")[0]` via `Integer.parseInt` (strict, no whitespace) and `split[1]` via
+/// `Double.parseDouble` (trims surrounding whitespace). Falls back to (10, 0.95) on
+/// parse failure, matching the Java `NumberFormatException` catch.
 pub(crate) fn parse_amp_param(param: &str) -> (i32, f64) {
-    let mut parts = param.split(':');
-    let distance = parts.next().and_then(|s| s.parse::<i32>().ok());
-    let fraction = parts.next().and_then(|s| s.parse::<f64>().ok());
-    match (distance, fraction) {
-        (Some(d), Some(f)) => (d, f),
-        _ => (10, 0.95),
-    }
+    crate::config::parse_amplicon_param(param).unwrap_or((10, 0.95))
 }
 
 /// Sum of `[MD=X]` segment lengths (`Patterns.java:152` `ALIGNED_LENGTH_MD = "(\\d+)[MD=X]"`,
@@ -6281,7 +6226,7 @@ pub(crate) fn parse_cigar_with_amp_case_ext(
         let te1 = segend.min(region_end);
         (segstart - region_start).abs() > distance_to_amplicon
             || (segend - region_end).abs() > distance_to_amplicon
-            || not_gt((ts1 - te1).abs() as f64 / (segend - segstart) as f64)
+            || (ts1 - te1).abs() as f64 / (segend - segstart) as f64 <= overlap_fraction
     }
 }
 
@@ -7831,12 +7776,16 @@ mod tests {
             let mut config = Config::default();
             config.verbose = verbose;
             let mut parser = CigarParser::new(&reference, &region, &config, false, 0, 100, 100);
-            assert!(parser.is_read_chimeric_with_sa(
+            assert!(crate::cigar::modify::is_read_chimeric_with_sa(
                 &record_sa,
                 1,
                 "chrZ,10,-,5M24S,60,0",
                 false,
                 false,
+                parser
+                    .config
+                    .effective_realign_window(parser.max_read_length),
+                parser.config.verbose,
             ));
             parser.parse_cigar(&record_sa).unwrap();
             assert!(parser.soft_clips_3_end.is_empty());
@@ -8554,6 +8503,9 @@ mod tests {
     fn parse_amp_param_iterator_parity() {
         assert_eq!(parse_amp_param("15:0.85"), (15, 0.85));
         assert_eq!(parse_amp_param("15:0.85:extra"), (15, 0.85));
+        // Double.parseDouble trims the fraction field; Integer.parseInt does not trim distance.
+        assert_eq!(parse_amp_param("15:0.85 "), (15, 0.85));
+        assert_eq!(parse_amp_param(" 15:0.85"), (10, 0.95));
         assert_eq!(parse_amp_param("bad"), (10, 0.95));
         assert_eq!(parse_amp_param(""), (10, 0.95));
         assert_eq!(parse_amp_param("15:"), (10, 0.95));
@@ -8583,19 +8535,27 @@ mod tests {
         };
 
         // < 4 comma-separated fields -> false
+        let eff_max_rl = parser
+            .config
+            .effective_realign_window(parser.max_read_length);
+        let chimeric = |sa: &str, dir: bool, is_5_side: bool| {
+            crate::cigar::modify::is_read_chimeric_with_sa(
+                &rec, 100, sa, dir, is_5_side, eff_max_rl, false,
+            )
+        };
         for short_sa in ["", "chr1", "chr1,110", "chr1,110,+"] {
             assert!(
-                !parser.is_read_chimeric_with_sa(&rec, 100, short_sa, true, true),
+                !chimeric(short_sa, true, true),
                 "expected false for SA tag with < 4 fields: {short_sa:?}"
             );
         }
 
         // >= 4 comma-separated fields -> parsed without Vec allocation
-        assert!(parser.is_read_chimeric_with_sa(&rec, 100, "chr1,110,+,25S75M", true, true));
-        assert!(parser.is_read_chimeric_with_sa(&rec, 100, "chr1,110,+,25S75M,60,0;", true, true));
-        assert!(parser.is_read_chimeric_with_sa(&rec, 100, "chr1,110,+,75M25S,60,0;", true, false));
-        assert!(!parser.is_read_chimeric_with_sa(&rec, 100, "chr1,bad,+,25S75M,60,0;", true, true));
-        assert!(!parser.is_read_chimeric_with_sa(&rec, 100, "chr2,110,+,25S75M,60,0;", true, true));
+        assert!(chimeric("chr1,110,+,25S75M", true, true));
+        assert!(chimeric("chr1,110,+,25S75M,60,0;", true, true));
+        assert!(chimeric("chr1,110,+,75M25S,60,0;", true, false));
+        assert!(!chimeric("chr1,bad,+,25S75M,60,0;", true, true));
+        assert!(!chimeric("chr2,110,+,25S75M,60,0;", true, true));
     }
 
     #[test]
@@ -8872,12 +8832,16 @@ mod tests {
             ..SamRecord::default()
         };
         parser.parse_cigar(&sa_rec).unwrap();
-        assert!(!parser.is_read_chimeric_with_sa(
+        assert!(!crate::cigar::modify::is_read_chimeric_with_sa(
             &sa_rec,
             -10,
             "chr1,2147483647,+,20S80M,60,0;",
             true,
             true,
+            parser
+                .config
+                .effective_realign_window(parser.max_read_length),
+            parser.config.verbose,
         ));
 
         // 3. Warm up all 7 scratch buffers (including scratch_cigar_str, scratch_s, scratch_ss, scratch_splice_key)
@@ -10442,6 +10406,86 @@ mod tests {
         }
     }
 
+    /// Finding 15: Java accumulates `nm - nmoff` as a wrapping `int`
+    /// (`CigarParser.java:1717`, `:1782`, `:1054`, `:1069`, `:1091`) and widens
+    /// it to `double`, so a missing/zero NM with an MNV-consumed mismatch
+    /// (`nmoff = 1`) contributes `-1`, and at the overflow extreme Java wraps
+    /// (`i32::MIN - 1 == i32::MAX`) where `saturating_sub` would clamp at
+    /// `i32::MIN`. (`i32::saturating_sub` does not clamp negatives at zero, so
+    /// the ordinary `-1` case already matches Java; the wrap case is the real
+    /// divergence.)
+    #[test]
+    fn nm_accumulates_signed_difference() {
+        let mut reference = Reference::new();
+        let ref_seq = vec![b'A'; 250];
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr1".to_string(),
+                sequence_start: 1,
+                sequence_end: 250,
+            });
+        reference.region_sequences.push(ref_seq.clone());
+        reference
+            .reference_sequences
+            .insert("chr1".to_string(), ref_seq);
+
+        let region = Region {
+            chr: "chr1".to_string(),
+            start: Pos1(100),
+            end: Pos1(180),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+
+        // Mismatch at 99..=100 starts before region_start and is consumed into the
+        // boundary MNV (`nmoff = 1`); the downstream SNV at 120 observes `nm - nmoff`.
+        let mut seq = vec![b'A'; 150];
+        seq[99 - 50] = b'T';
+        seq[100 - 50] = b'T';
+        seq[120 - 50] = b'C';
+
+        let rec = SamRecord {
+            name: b"r_no_nm".to_vec(),
+            flags: 0,
+            reference_name: Some("chr1".to_string()),
+            alignment_start: Some(Pos1(50)),
+            alignment_end: Some(Pos1(199)),
+            mapping_quality: Some(60),
+            cigar: vec![(150, CigarKind::Match)],
+            sequence: seq,
+            quality_scores: vec![b'I'; 150],
+            nm: None, // absent NM tag: Java's numberOfMismatches is 0
+            ..SamRecord::default()
+        };
+
+        let cfg = Config::default();
+        let run = |rec: &SamRecord| -> f64 {
+            let mut parser = CigarParser::new(&reference, &region, &cfg, false, 0, 0, 150);
+            parser.parse_cigar(rec).unwrap();
+            parser
+                .into_variation_data()
+                .non_insertion_variants
+                .get(&120)
+                .and_then(|vm| vm.map.get("C"))
+                .expect("expected C SNV at 120")
+                .nm
+        };
+
+        // 1. Absent NM tag: Java's numberOfMismatches is 0, so 0 - 1 = -1.
+        assert_eq!(run(&rec), -1.0, "Java accumulates nm - nmoff = 0 - 1 = -1");
+
+        // 2. Overflow extreme: Java `int` subtraction wraps i32::MIN - 1 to
+        //    i32::MAX; `saturating_sub` would clamp at i32::MIN instead.
+        let mut wrap_rec = rec;
+        wrap_rec.nm = Some(i32::MIN);
+        assert_eq!(
+            run(&wrap_rec),
+            f64::from(i32::MAX),
+            "Java int subtraction wraps; it does not saturate"
+        );
+    }
+
     fn cfg_nocigarmod(base: &Config) -> Config {
         let mut c = base.clone();
         c.realign = 0;
@@ -11267,6 +11311,51 @@ mod tests {
                 .and_then(|m| m.map.get("G"))
                 .is_some_and(|v| v.cnt == 1),
             "pileup with amplicon_single_primer=true must retain mate-anchored soft-clipped R2 SNV"
+        );
+    }
+
+    /// Finding 16: `CigarParser.java:1362` writes the final amplicon overlap check
+    /// as `abs((ts1 - te1) / (double)(segend - segstart)) <= overlapFraction`, which
+    /// keeps a read when the ratio is NaN (`NaN <= f` is false). The soft-clip
+    /// branches (`:1334`, `:1342`) keep Java's `!(ratio > f)`, which filters on NaN.
+    ///
+    /// Real-data provenance: `scratch/g4/v120/hifi/HG008-N.hifi.v06_sv_chr20.bam`,
+    /// QNAME `m84039_240114_032308_s2/262232/ccs` at `chr20:40896888` (CIGAR below is
+    /// verbatim). `getAlignedLength` counts only M/D, so the single `1D` gives
+    /// `read_length == 1` and `segstart == segend`; inside the region `ts1 == te1`,
+    /// so the Java ratio is `0/0 = NaN`. `scratch/g4/hg008` itself has no eligible
+    /// read (shortest M/D aligned length there is 19).
+    #[test]
+    fn single_base_alignment_is_not_filtered_by_nan_fraction() {
+        let rec = SamRecord {
+            name: b"m84039_240114_032308_s2/262232/ccs".to_vec(),
+            flags: 0,
+            reference_name: Some("chr20".to_string()),
+            alignment_start: Some(Pos1(40896888)),
+            alignment_end: Some(Pos1(40896888)),
+            mapping_quality: Some(60),
+            cigar: vec![
+                (21, CigarKind::SequenceMatch),
+                (1, CigarKind::Deletion),
+                (6203, CigarKind::SequenceMatch),
+                (1, CigarKind::Insertion),
+                (4841, CigarKind::SequenceMatch),
+            ],
+            nm: Some(0),
+            ..SamRecord::default()
+        };
+        let region = Region {
+            chr: "chr20".to_string(),
+            start: Pos1(40896883),
+            end: Pos1(40896893),
+            gene: "NAN".to_string(),
+            amplicon: None,
+        };
+        assert!(
+            !parse_cigar_with_amp_case_ext(
+                &rec.cigar, &rec, false, &region, 10, 0.95, false, false
+            ),
+            "NaN overlap ratio must be kept (Java `<=`), not filtered by `not_gt`"
         );
     }
 

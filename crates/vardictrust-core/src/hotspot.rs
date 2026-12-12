@@ -503,6 +503,42 @@ pub fn left_align_cpra_with_window(
     )
 }
 
+/// Fully 5' left-align `(pos1, ref_in, alt_in)` against a reference accessor: the upstream window
+/// doubles until the repeat boundary (or the contig start) is reached, so an indel represented
+/// anywhere inside a repeat longer than the initial 64 bp window normalizes to the same CPRA as
+/// its shifted counterparts (`Tan et al., Bioinformatics 2015`, `doi:10.1093/bioinformatics/btv112`).
+///
+/// `floor` is the leftmost hotspot entry position on the chromosome: a match can never normalize
+/// left of it, so doubling stops once the window reaches it (the returned partial normalization
+/// then simply fails the catalog lookup). This keeps the costly window doubling off variants that
+/// sit far from any hotspot.
+///
+/// Returns `None` when the reference is not available far enough upstream to cover the window.
+fn left_align_cpra_fully<F>(
+    pos1: u32,
+    ref_in: &[u8],
+    alt_in: &[u8],
+    floor: u32,
+    mut base_at: F,
+) -> Option<(u32, String, String)>
+where
+    F: FnMut(u32) -> Option<u8>,
+{
+    let mut span = 64u32;
+    loop {
+        let win_start = pos1.saturating_sub(span).max(1);
+        let mut win = Vec::with_capacity(pos1.saturating_sub(win_start) as usize + 1);
+        for p in win_start..=pos1 {
+            win.push(base_at(p)?);
+        }
+        let (lp, lr, la) = left_align_cpra_with_window(pos1, ref_in, alt_in, win_start, &win);
+        if lp > win_start || win_start == 1 || win_start <= floor {
+            return Some((lp, lr, la));
+        }
+        span = span.saturating_mul(2);
+    }
+}
+
 #[derive(Debug)]
 enum RawHotspotEntry {
     Allele {
@@ -574,6 +610,7 @@ fn parse_raw_hotspot_lines<R: BufRead>(
     let mut line_no = 0usize;
     let mut total_bytes = 0u64;
     let mut saw_vcf_header = false;
+    let mut first_data_line = true;
 
     loop {
         line_buf.clear();
@@ -631,22 +668,35 @@ fn parse_raw_hotspot_lines<R: BufRead>(
         let c1 = cols.get(1).copied().unwrap_or("");
         let c2 = cols.get(2).copied().unwrap_or("");
 
-        // Skip optional unprefixed TSV/BED header line (`CHROM\tPOS\tREF\tALT` or `chrom\tstart\tend`).
-        if line_no == 1
-            && (chrom.eq_ignore_ascii_case("chrom")
+        // Skip optional unprefixed TSV/BED header line (`CHROM\tPOS\tREF\tALT` or `chrom\tstart\tend`)
+        // on the first non-comment/non-track data line (a leading comment must not defeat it).
+        if first_data_line {
+            first_data_line = false;
+            if (chrom.eq_ignore_ascii_case("chrom")
                 || chrom.eq_ignore_ascii_case("chr")
                 || chrom.eq_ignore_ascii_case("chromosome"))
-            && c1.parse::<u32>().is_err()
-        {
-            continue;
+                && c1.parse::<u32>().is_err()
+            {
+                continue;
+            }
         }
 
-        // 1. VCF row (`##fileformat=VCF`/`#CHROM` header seen, or >= 8 cols with non-integer VCF ID & ACGT REF/ALT).
+        // 1. VCF row (`##fileformat=VCF`/`#CHROM` header seen, or >= 8 cols with allele REF/ALT
+        // that are not an 8+-column BED row: `+`/`-` strand at col 6 or numeric thickStart/thickEnd
+        // at cols 7-8). The ID column may be numeric, so it never decides the format.
+        let c3 = cols.get(3).copied().unwrap_or("");
+        let c4 = cols.get(4).copied().unwrap_or("");
+        let bed8_columns = matches!(cols.get(5).copied(), Some("+") | Some("-"))
+            || (cols.get(6).is_some_and(|c| c.parse::<u32>().is_ok())
+                && cols.get(7).is_some_and(|c| c.parse::<u32>().is_ok()));
         if saw_vcf_header
             || (cols.len() >= 8
-                && c2.parse::<u32>().is_err()
-                && c2.parse::<u64>().is_err()
-                && is_acgt_bytes(cols.get(3).copied().unwrap_or("").as_bytes()))
+                && !bed8_columns
+                && is_acgt_bytes(c3.as_bytes())
+                && (c4 == "."
+                    || c4.split(',').all(|a| {
+                        a == "." || a == "*" || a.starts_with('<') || is_acgt_bytes(a.as_bytes())
+                    })))
         {
             if cols.len() < 5 {
                 return Err(VardictError::Parse(format!(
@@ -789,38 +839,46 @@ fn build_custom_table(
                                 "Hotspot allele {chrom}:{pos1} {ref_allele}>{alt_allele} extends past contig end ({chr_len})"
                             )));
                         }
-                        let win_start = pos1.saturating_sub(64).max(1);
                         let win_end = u32::try_from(ref_end).map_err(|_| {
                             VardictError::Parse(format!(
                                 "Hotspot allele {chrom}:{pos1} end coordinate {ref_end} exceeds u32::MAX"
                             ))
                         })?;
-                        let win_bytes = fetch_subsequence(
-                            fasta_path,
-                            fasta_chr,
-                            Pos1(win_start),
-                            Pos1(win_end),
-                        )?;
-                        let ref_off = (pos1 - win_start) as usize;
-                        let expected_slice = win_bytes
-                            .get(ref_off..ref_off + ref_allele.len())
-                            .unwrap_or(&[]);
-                        if !expected_slice.eq_ignore_ascii_case(ref_allele.as_bytes()) {
-                            return Err(VardictError::Parse(format!(
-                                "Hotspot allele {chrom}:{pos1} REF '{ref_allele}' mismatches reference FASTA '{}'",
-                                String::from_utf8_lossy(expected_slice)
-                            )));
+                        let mut win_start = pos1.saturating_sub(64).max(1);
+                        loop {
+                            let win_bytes = fetch_subsequence(
+                                fasta_path,
+                                fasta_chr,
+                                Pos1(win_start),
+                                Pos1(win_end),
+                            )?;
+                            let ref_off = (pos1 - win_start) as usize;
+                            let expected_slice = win_bytes
+                                .get(ref_off..ref_off + ref_allele.len())
+                                .unwrap_or(&[]);
+                            if !expected_slice.eq_ignore_ascii_case(ref_allele.as_bytes()) {
+                                return Err(VardictError::Parse(format!(
+                                    "Hotspot allele {chrom}:{pos1} REF '{ref_allele}' mismatches reference FASTA '{}'",
+                                    String::from_utf8_lossy(expected_slice)
+                                )));
+                            }
+                            let (lp, lr, la) = left_align_cpra_with_window(
+                                pos1,
+                                ref_allele.as_bytes(),
+                                alt_allele.as_bytes(),
+                                win_start,
+                                &win_bytes,
+                            );
+                            if lp > win_start || win_start == 1 {
+                                pos1 = lp;
+                                ref_allele = lr;
+                                alt_allele = la;
+                                break;
+                            }
+                            // Clipped by the window: halve it and re-align against more upstream
+                            // reference until the real repeat boundary (or contig start) is hit.
+                            win_start /= 2;
                         }
-                        let (lp, lr, la) = left_align_cpra_with_window(
-                            pos1,
-                            ref_allele.as_bytes(),
-                            alt_allele.as_bytes(),
-                            win_start,
-                            &win_bytes,
-                        );
-                        pos1 = lp;
-                        ref_allele = lr;
-                        alt_allele = la;
                     }
                 }
                 let item = CustomHotspotAllele {
@@ -1070,6 +1128,51 @@ impl HotspotCatalog {
         }
     }
 
+    /// Leftmost hotspot position relevant to `chr` (allele position or interval start), if any.
+    ///
+    /// Used as the `floor` for full 5' left-alignment: a normalized CPRA can never sit left of
+    /// it, so alignment need not double its window past this point. Deliberately ignores the
+    /// lineage mask (a smaller floor only prunes less, never hides a match).
+    fn leftmost_entry_pos(&self, chr: &str) -> Option<u32> {
+        match self {
+            Self::Builtin(assembly)
+            | Self::BuiltinSolid(assembly)
+            | Self::BuiltinHeme(assembly) => {
+                let cid = canonical_chrom_id(chr)?;
+                let table = hotspots_for(*assembly);
+                let idx = table.partition_point(|e| e.chrom < cid);
+                table.get(idx).filter(|e| e.chrom == cid).map(|e| e.pos)
+            }
+            Self::Custom(custom) => {
+                let mut min_pos: Option<u32> = None;
+                let mut consider = |p: Option<u32>| {
+                    if let Some(p) = p {
+                        min_pos = Some(min_pos.map_or(p, |m| m.min(p)));
+                    }
+                };
+                let allele_min = |list: &[CustomHotspotAllele]| list.first().map(|e| e.pos);
+                let interval_min = |ivs: &[(u32, u32)]| ivs.first().map(|&(start1, _)| start1);
+                consider(custom.alleles_by_chr.get(chr).and_then(|l| allele_min(l)));
+                consider(
+                    custom
+                        .intervals_by_chr
+                        .get(chr)
+                        .and_then(|l| interval_min(l)),
+                );
+                if let Some(cid) = canonical_chrom_id(chr) {
+                    consider(custom.alleles_by_cid.get(&cid).and_then(|l| allele_min(l)));
+                    consider(
+                        custom
+                            .intervals_by_cid
+                            .get(&cid)
+                            .and_then(|l| interval_min(l)),
+                    );
+                }
+                min_pos
+            }
+        }
+    }
+
     /// Exact `O(log N)` CPRA / locus-interval lookup for normalized `(chr, pos1, ref_allele, alt_allele)`.
     #[inline]
     pub fn matches_cpra(&self, chr: &str, pos1: i32, ref_allele: &str, alt_allele: &str) -> bool {
@@ -1169,8 +1272,9 @@ impl HotspotCatalog {
     }
 
     /// Match a [`Variant`] against the hotspot catalog, checking raw `(start_pos, ref_allele, var_allele)`
-    /// first (`O(log N)`, `0` allocs) and falling back to 5' left-alignment on multi-bp variants within
-    /// a hotspot window so pre-`Switch 35` variants in `ToVarsBuilder` / `is_good_var` match cleanly.
+    /// first (`O(log N)`, `0` allocs) and falling back to full 5' left-alignment on multi-bp variants
+    /// so pre-`Switch 35` variants and shifted representations inside repeats longer than the
+    /// 64 bp window in `ToVarsBuilder` / `is_good_var` match cleanly.
     pub fn matches_variant(
         &self,
         chr: &str,
@@ -1195,51 +1299,56 @@ impl HotspotCatalog {
             return true;
         }
         if (variant.ref_allele.len() > 1 || variant.var_allele.len() > 1)
-            && self.overlaps_position_window(chr, variant.start_pos)
+            && (reference.is_some() || self.overlaps_position_window(chr, variant.start_pos))
         {
             if let Ok(pos_u) = u32::try_from(variant.start_pos) {
-                let win_start = pos_u.saturating_sub(64).max(1);
-                let ref_len_u32 = u32::try_from(variant.ref_allele.len()).unwrap_or(u32::MAX);
-                let win_end = pos_u.saturating_add(ref_len_u32).saturating_sub(1);
-                let mut win = Vec::new();
+                // Cheap distance pre-check: indel left-alignment never moves right, while
+                // MNV trimming moves at most `min(ref, alt) - 1` right, so with no entry
+                // within reach nothing can match.
+                let max_lp = if variant.ref_allele.len() == variant.var_allele.len() {
+                    let lead_max = variant
+                        .ref_allele
+                        .len()
+                        .min(variant.var_allele.len())
+                        .saturating_sub(1);
+                    pos_u.saturating_add(u32::try_from(lead_max).unwrap_or(u32::MAX))
+                } else {
+                    pos_u
+                };
+                let Some(floor) = self
+                    .leftmost_entry_pos(chr)
+                    .filter(|&floor| floor <= max_lp)
+                else {
+                    return false;
+                };
                 if let Some(r) = reference {
-                    win.reserve((win_end.saturating_sub(win_start) + 1) as usize);
-                    let mut all_ok = true;
-                    for p in win_start..=win_end {
-                        if let Some(b) = r.get_base(chr, p) {
-                            win.push(b);
-                        } else {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                    if !all_ok {
-                        win.clear();
-                    }
-                }
-                if win.is_empty() {
-                    let left_b = variant.left_seq.as_bytes();
-                    let left_len_u32 = u32::try_from(left_b.len()).unwrap_or(u32::MAX);
-                    let w_start = pos_u.saturating_sub(left_len_u32);
-                    if w_start >= 1 {
-                        win.extend_from_slice(left_b);
-                        win.extend_from_slice(variant.ref_allele.as_bytes());
-                        let (lp, lr, la) = left_align_cpra_with_window(
-                            pos_u,
-                            variant.ref_allele.as_bytes(),
-                            variant.var_allele.as_bytes(),
-                            w_start,
-                            &win,
-                        );
+                    // Normalize fully against the real repeat boundary: a hotspot entry may sit
+                    // at the far left of a repeat much longer than the 64 bp window. Doubling
+                    // stops at `floor`, the leftmost entry, so far-away variants stay cheap.
+                    if let Some((lp, lr, la)) = left_align_cpra_fully(
+                        pos_u,
+                        variant.ref_allele.as_bytes(),
+                        variant.var_allele.as_bytes(),
+                        floor,
+                        |p| r.get_base(chr, p),
+                    ) {
                         return i32::try_from(lp)
                             .is_ok_and(|lp_i32| self.matches_cpra(chr, lp_i32, &lr, &la));
                     }
-                } else {
+                }
+                // No reference (or it does not cover the upstream window): use `left_seq`.
+                let left_b = variant.left_seq.as_bytes();
+                let left_len_u32 = u32::try_from(left_b.len()).unwrap_or(u32::MAX);
+                let w_start = pos_u.saturating_sub(left_len_u32);
+                if w_start >= 1 {
+                    let mut win = Vec::with_capacity(left_b.len() + variant.ref_allele.len());
+                    win.extend_from_slice(left_b);
+                    win.extend_from_slice(variant.ref_allele.as_bytes());
                     let (lp, lr, la) = left_align_cpra_with_window(
                         pos_u,
                         variant.ref_allele.as_bytes(),
                         variant.var_allele.as_bytes(),
-                        win_start,
+                        w_start,
                         &win,
                     );
                     return i32::try_from(lp)
@@ -1686,5 +1795,110 @@ mod tests {
             ),
             "exceeding max_bytes on MultiGzDecoder must return VardictError::Parse"
         );
+    }
+
+    /// Real GRCh38 `chr20:13675100-13675400` window (`GRCh38_GIABv3.fasta`) around the HG002
+    /// `chr20` repeat indel `chr20:13675223 GAGAA>G` (`HG002.chr20.bam`): a `GAA` tandem repeat
+    /// whose equivalent right-shifted representation is `chr20:13675295 AAGAG>G` (72 bp apart).
+    const HG002_CHR20_GAA_WINDOW_START: u32 = 13_675_100;
+    const HG002_CHR20_GAA_WINDOW: &str = "GTGAGCAAAGACCGCACCACTGCACTCCAGCCTGGGCGACAAGAGCAAAATTCCATCTCGGAAAAAAAAAAAAAGAAAAAGAAAAGAAAGGAAGACAGAGAGAGAAAGACAGAAGGAAGGAAGGAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAGAAAGAAAGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAGGAAAGAAAGAAAGAGAAAGAAAGAAAGAAA";
+
+    fn hg002_chr20_gaa_reference() -> crate::reference::Reference {
+        let mut reference = crate::reference::Reference::new();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr20".to_string(),
+                sequence_start: HG002_CHR20_GAA_WINDOW_START,
+                sequence_end: HG002_CHR20_GAA_WINDOW_START
+                    + u32::try_from(HG002_CHR20_GAA_WINDOW.len()).unwrap()
+                    - 1,
+            });
+        reference
+            .region_sequences
+            .push(HG002_CHR20_GAA_WINDOW.as_bytes().to_vec());
+        reference.reference_sequences.insert(
+            "chr20".to_string(),
+            HG002_CHR20_GAA_WINDOW.as_bytes().to_vec(),
+        );
+        reference
+    }
+
+    fn variant_at(pos1: i32, ref_a: &str, alt: &str) -> Variant {
+        let mut v = Variant::new();
+        v.start_pos = pos1;
+        v.end_pos = pos1 + i32::try_from(ref_a.len()).unwrap() - 1;
+        v.ref_allele = ref_a.to_string();
+        v.var_allele = alt.to_string();
+        v
+    }
+
+    /// Finding 21: in a repeat longer than the 64 bp left-alignment window, the two equivalent
+    /// representations of one HG002 `chr20` indel must normalize to the same hotspot CPRA.
+    #[test]
+    fn hotspot_indel_in_long_repeat_matches_shifted_representation() {
+        let cat =
+            HotspotCatalog::Custom(parse_hotspot_bytes(b"chr20\t13675223\tGAGAA\tG\n").unwrap());
+        let reference = hg002_chr20_gaa_reference();
+        assert!(
+            cat.matches_variant(
+                "chr20",
+                &variant_at(13_675_295, "AAGAG", "G"),
+                Some(&reference)
+            ),
+            "right-shifted GAA repeat indel must 5' left-align to the catalog's 13675223 GAGAA>G"
+        );
+        assert!(
+            cat.matches_variant(
+                "chr20",
+                &variant_at(13_675_223, "GAGAA", "G"),
+                Some(&reference)
+            ),
+            "the left-normalized representation must keep matching"
+        );
+    }
+
+    /// MNV prefix trimming can move the normalized position right, so the distance
+    /// pre-check must still allow an entry up to `pos + min(ref, alt) - 1`.
+    #[test]
+    fn mnv_matches_entry_after_prefix_trim_to_the_right() {
+        let cat = HotspotCatalog::Custom(parse_hotspot_bytes(b"chr1\t101\tC\tG\n").unwrap());
+        let mut reference = crate::reference::Reference::new();
+        reference
+            .loaded_regions
+            .push(crate::reference::LoadedRegion {
+                chr: "chr1".to_string(),
+                sequence_start: 1,
+                sequence_end: 200,
+            });
+        reference.region_sequences.push(vec![b'A'; 200]);
+        reference
+            .reference_sequences
+            .insert("chr1".to_string(), vec![b'A'; 200]);
+        assert!(
+            cat.matches_variant("chr1", &variant_at(100, "AC", "AG"), Some(&reference)),
+            "MNV AC>AG at 100 trims to C>G at 101 and must match the catalog entry there"
+        );
+    }
+
+    /// Finding 22: a headerless VCF row with a numeric ID must not be parsed as BED.
+    #[test]
+    fn headerless_vcf_row_with_numeric_id_is_vcf_not_bed() {
+        let cat = HotspotCatalog::Custom(
+            parse_hotspot_bytes(b"chr17\t7674220\t123\tC\tT\t60\tPASS\t.\n").unwrap(),
+        );
+        assert!(
+            cat.matches_cpra("chr17", 7_674_220, "C", "T"),
+            "numeric-ID headerless VCF row must parse at 1-based POS 7674220 C>T"
+        );
+        assert!(!cat.matches_cpra("chr17", 7_674_221, "C", "T"));
+    }
+
+    /// Finding 24: the optional unprefixed header is skipped on the first data line, even after
+    /// leading `#` comments.
+    #[test]
+    fn unprefixed_header_after_comment_is_skipped() {
+        assert!(parse_hotspot_bytes(b"# c\nchrom\tstart\tend\nchr1\t100\t200\n").is_ok());
+        assert!(parse_hotspot_bytes(b"# c\nCHROM\tPOS\tREF\tALT\nchr1\t100\tA\tT\n").is_ok());
     }
 }

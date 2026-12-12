@@ -358,14 +358,6 @@ fn dispatch_somatic_position(
     }
 }
 
-#[inline]
-fn single_somatic_region_bounds_i32(region: &Region) -> [(i32, i32); 1] {
-    [(
-        i32::try_from(region.start.0.max(1)).unwrap_or(i32::MAX),
-        i32::try_from(region.end.0).unwrap_or(i32::MAX),
-    )]
-}
-
 /// Check whether `sv` falls inside `bounds` under `CompatProfile::strict_region_bounds`
 /// (`AstraZeneca-NGS/VarDictJava#369`), also retaining 1-bp-upstream-anchored symbolic SVs
 /// (`<DUP>`, `<INV>`, `<DEL>`) starting at `bp == region.start` (`start_pos == bp - 1`)
@@ -439,7 +431,7 @@ pub fn somatic_post_process_at(
     finalize_somatic_post_passes_tagged(config, &splice, &mut tagged);
 
     if config.compat.strict_region_bounds {
-        let single_bounds = single_somatic_region_bounds_i32(region);
+        let single_bounds = crate::region_bounds_i32(region);
         tagged.retain(|(_, sv)| somatic_variant_within_strict_bounds(config, &single_bounds, sv));
     }
 
@@ -459,7 +451,7 @@ pub(crate) fn somatic_post_process_owned(
     pipeline: Option<&PositionPipelineFn<'_>>,
     max_read_length: i32,
 ) -> Vec<SomaticVariant> {
-    let single_bounds = single_somatic_region_bounds_i32(region);
+    let single_bounds = crate::region_bounds_i32(region);
     somatic_post_process_owned_with_bounds(
         config,
         region,
@@ -1918,6 +1910,46 @@ fn print_variations_from_first_sample_inner(
     );
 }
 
+/// Description→index table over `Vars::variants`, later duplicates winning to match
+/// `Vars::variant_by_desc`'s reverse scan. Owned keys keep the table usable across
+/// `v2.to_mut()` mutations; it is only built when `var_desc_to_variant` is empty
+/// (the case where every lookup and update linearly rescans all alleles).
+type V2DescIndex = rustc_hash::FxHashMap<String, usize>;
+
+fn build_desc_index(vars: &Vars) -> Option<V2DescIndex> {
+    vars.var_desc_to_variant.is_empty().then(|| {
+        let mut index = V2DescIndex::default();
+        for (i, variant) in vars.variants.iter().enumerate() {
+            index.insert(variant.description.clone(), i);
+        }
+        index
+    })
+}
+
+fn lookup_v2_by_desc<'a>(
+    v2: &'a Vars,
+    index: Option<&V2DescIndex>,
+    desc: &str,
+) -> Option<&'a Variant> {
+    match index {
+        // Every variant description is indexed and updates preserve descriptions,
+        // so a miss cannot be hiding a variant that a reverse scan would find.
+        Some(index) => index.get(desc).and_then(|&i| v2.variants.get(i)),
+        None => v2.variant_by_desc(desc),
+    }
+}
+
+fn update_v2_by_desc(v2: &mut Vars, index: Option<&V2DescIndex>, desc: &str, updated: Variant) {
+    match index.and_then(|index| index.get(desc)) {
+        Some(&i) => {
+            if let Some(slot) = v2.variants.get_mut(i) {
+                *slot = updated;
+            }
+        }
+        None => v2.update_variant_by_desc(desc, updated),
+    }
+}
+
 fn print_variations_from_first_sample_inner_with_ref(
     config: &Config,
     position: i32,
@@ -1986,6 +2018,7 @@ fn print_variations_from_first_sample_inner_with_ref(
     // across the `v1` loop so `emit_v2_loh_fallback` still has `v1.variant_by_desc` and
     // `v1.ref_variant` (`build_var_for_print_from_v1_compat`).
     let run_trailing_v2 = rescue_trailing_v2 && !v2.variants.is_empty();
+    let v2_desc_index = build_desc_index(&v2);
     let mut v1_slot = Some(v1);
     let start_idx = results.len();
     {
@@ -2074,7 +2107,7 @@ fn print_variations_from_first_sample_inner_with_ref(
 
             let v2nt = match popped_v2nt {
                 Some(v) => Some(v),
-                None => v2.variant_by_desc(nt).cloned(),
+                None => lookup_v2_by_desc(&v2, v2_desc_index.as_ref(), nt).cloned(),
             };
 
             if let Some(mut v2nt_var) = v2nt {
@@ -2110,7 +2143,7 @@ fn print_variations_from_first_sample_inner_with_ref(
                     splice,
                 );
                 if has_more_v1 {
-                    v2.to_mut().update_variant_by_desc(nt, v2nt_var.clone());
+                    update_v2_by_desc(v2.to_mut(), v2_desc_index.as_ref(), nt, v2nt_var.clone());
                 }
                 results.push(SomaticVariant {
                     variant1: vref,
@@ -2142,8 +2175,12 @@ fn print_variations_from_first_sample_inner_with_ref(
                     splice,
                 );
                 if has_more_v1 {
-                    v2.to_mut()
-                        .update_variant_by_desc(&matched_desc, v2_matched.clone());
+                    update_v2_by_desc(
+                        v2.to_mut(),
+                        v2_desc_index.as_ref(),
+                        &matched_desc,
+                        v2_matched.clone(),
+                    );
                 }
                 called_from_first_sample.insert(matched_desc);
                 if indel_only_shift3
@@ -8255,5 +8292,45 @@ mod tests {
                 "Switch 56 must NOT promote symbolic/empty ({vt:?}, {alt_a:?}) to StrongSomatic"
             );
         }
+    }
+
+    /// Deep multi-allelic loci must resolve and update v2 alleles through a one-time
+    /// description index instead of rescanning `variants` per lookup (O(alleles²)).
+    /// The comparison count is only meaningful with `--features profile-counters`.
+    #[test]
+    fn allele_lookup_is_linear() {
+        const ALLELES: usize = 64;
+        let config = test_config();
+        let splice = rustc_hash::FxHashSet::default();
+        let mut v1 = Vars::new();
+        let mut v2 = Vars::new();
+        for i in 0..ALLELES {
+            let desc = format!("A{i}");
+            v1.variants.push(make_good_variant(&desc, "A", "G", 0.10));
+            v2.variants.push(make_good_variant(&desc, "A", "G", 0.40));
+        }
+        let mut splice_cow = std::borrow::Cow::Borrowed(&splice);
+        let mut results = Vec::new();
+        let mut max_read_length = 100;
+        let mut called_from_first_sample = rustc_hash::FxHashSet::default();
+        crate::counters::reset_local();
+        print_variations_from_first_sample_inner(
+            &config,
+            150,
+            std::borrow::Cow::Owned(v1),
+            std::borrow::Cow::Owned(v2),
+            "chr1",
+            &mut splice_cow,
+            &mut results,
+            None,
+            &mut max_read_length,
+            &mut called_from_first_sample,
+        );
+        let comparisons = crate::counters::get_local(crate::counters::Ctr::VarDescComparisons);
+        assert_eq!(results.len(), ALLELES);
+        assert!(
+            comparisons <= 4 * ALLELES as u64,
+            "description comparisons must stay linear in allele count, got {comparisons} for {ALLELES} alleles"
+        );
     }
 }

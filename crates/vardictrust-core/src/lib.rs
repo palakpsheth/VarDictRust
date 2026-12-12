@@ -390,6 +390,17 @@ pub(crate) fn variant_within_strict_bounds(
             && interval_set_contains(merged, v.start_pos.saturating_add(1)))
 }
 
+/// 1-based closed `[(i32, i32)]` bounds for a single region under
+/// `CompatProfile::strict_region_bounds` (`AstraZeneca-NGS/VarDictJava#369`), shared by
+/// Simple and Somatic post-processing.
+#[inline]
+pub(crate) fn region_bounds_i32(region: &crate::regions::Region) -> [(i32, i32); 1] {
+    [(
+        i32::try_from(region.start.0.max(1)).unwrap_or(i32::MAX),
+        i32::try_from(region.end.0).unwrap_or(i32::MAX),
+    )]
+}
+
 type StrictChrIntervals = Option<std::sync::Arc<HashMap<String, Vec<(i32, i32)>>>>;
 
 fn build_strict_chr_target_intervals(
@@ -538,6 +549,54 @@ pub(crate) fn single_allele_bucket_key_for_variant(
         &v.var_allele,
         multi_sv_enabled,
     )
+}
+
+/// Global top-1-per-bucket VCF row selection shared by Simple and Amplicon modes
+/// (ports `var2vcf_valid.pl:41,129-137`): bucket rows by the RAW `.var` start column
+/// (plus the symbolic-SV discriminant when `multi_sv` is active), keep the highest
+/// rounded AF per bucket (ties keep the first row in stream order), and emit buckets
+/// in ascending key order. `prefer_nonref_zero` lets a zero-AF non-reference row with
+/// coverage displace a zero-AF reference row (`pileup_preserve_shifted_ref`).
+pub(crate) fn select_vcf_rows<T, K: Ord>(
+    items: impl IntoIterator<Item = T>,
+    exact_binary_half_even: bool,
+    prefer_nonref_zero: bool,
+    variant_of: impl Fn(&T) -> &crate::variations::Variant,
+    bucket_key_of: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut buckets: std::collections::BTreeMap<K, T> = std::collections::BTreeMap::new();
+    for item in items {
+        let key = bucket_key_of(&item);
+        let (v_af, v_cov, v_nonref) = {
+            let v = variant_of(&item);
+            (
+                crate::types::round_half_even_compat(v.frequency, 4, exact_binary_half_even),
+                v.pos_coverage,
+                v.ref_allele != v.var_allele,
+            )
+        };
+        match buckets.entry(key) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(item);
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let cur = variant_of(e.get());
+                let cur_af =
+                    crate::types::round_half_even_compat(cur.frequency, 4, exact_binary_half_even);
+                let nonref_beats_zero_ref = prefer_nonref_zero
+                    && v_af == 0.0
+                    && cur_af == 0.0
+                    && v_cov > 0
+                    && v_nonref
+                    && cur.pos_coverage == 0
+                    && cur.ref_allele == cur.var_allele;
+                if v_af > cur_af || nonref_beats_zero_ref {
+                    e.insert(item);
+                }
+            }
+        }
+    }
+    buckets.into_values().collect()
 }
 
 #[inline]
@@ -1830,42 +1889,17 @@ impl BoundedParentRefScanner {
             }
         }
 
-        let quantum = u64::from(crate::reference::OVERHANG_QUANTUM_BP);
         for (bound_lo, bound_hi) in gaps {
-            if bound_hi < req_lo || bound_lo > req_hi {
+            let Some((chunk_lo, chunk_hi)) = crate::reference::quantize_overhang_span(
+                bound_lo,
+                bound_hi,
+                req_lo,
+                req_hi,
+                self.chr_len,
+            ) else {
                 continue;
-            }
-            let g_lo = u64::from(req_lo.max(bound_lo));
-            let g_hi = u64::from(req_hi.min(bound_hi));
-            let b_lo = u64::from(bound_lo);
-            let b_hi = u64::from(bound_hi);
-
-            let (chunk_lo_u64, chunk_hi_u64) = if bound_lo == 1 && bound_hi < self.chr_len {
-                let right_skip = ((b_hi - g_hi) / quantum) * quantum;
-                let c_hi = b_hi - right_skip;
-                let span = c_hi - g_lo + 1;
-                let quant_len = span.div_ceil(quantum) * quantum;
-                let mut c_lo = (c_hi + 1).saturating_sub(quant_len).max(b_lo);
-                let mut c_hi_final = c_hi;
-                if c_hi_final - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
-                    c_hi_final = (c_lo + quantum - 1).min(b_hi);
-                    c_lo = (c_hi_final + 1).saturating_sub(quantum).max(b_lo);
-                }
-                (c_lo, c_hi_final)
-            } else {
-                let left_skip = ((g_lo - b_lo) / quantum) * quantum;
-                let mut c_lo = b_lo + left_skip;
-                let span = g_hi - c_lo + 1;
-                let quant_len = span.div_ceil(quantum) * quantum;
-                let c_hi = (c_lo + quant_len - 1).min(b_hi);
-                if c_hi - c_lo + 1 < quantum && b_hi - b_lo + 1 >= quantum {
-                    c_lo = (b_hi + 1).saturating_sub(quantum).max(b_lo);
-                }
-                (c_lo, c_hi)
             };
 
-            let chunk_lo = chunk_lo_u64 as u32;
-            let chunk_hi = chunk_hi_u64 as u32;
             let sequence_end = chunk_hi.saturating_add(17).min(self.chr_len);
             let stored_end = if sequence_end == self.chr_len {
                 sequence_end
@@ -5347,6 +5381,59 @@ fn directory_target_io_error(label: &str, path: &Path) -> std::io::Error {
     )
 }
 
+/// Maximum bytes moved per write when committing a staged output.
+const STAGED_COPY_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Streams a staged output into its destination in bounded chunks.
+///
+/// The caller is responsible for validating the source before the destination
+/// is truncated (see `StagedFileTarget::commit`).
+fn copy_staged(src: &mut impl std::io::Read, dst: &mut impl std::io::Write) -> std::io::Result<()> {
+    let mut buf = vec![0u8; STAGED_COPY_CHUNK_BYTES];
+    loop {
+        let read = std::io::Read::read(src, &mut buf)?;
+        if read == 0 {
+            return Ok(());
+        }
+        let chunk = buf.get(..read).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "staged copy read exceeded its buffer",
+            )
+        })?;
+        std::io::Write::write_all(dst, chunk)?;
+    }
+}
+
+/// Pinned destination adapter that truncates the file lazily on the first
+/// write, so the staged source is validated before old output is lost.
+struct TruncateOnFirstWrite<'a> {
+    file: &'a mut std::fs::File,
+    truncated: bool,
+}
+
+impl TruncateOnFirstWrite<'_> {
+    fn truncate(&mut self) -> std::io::Result<()> {
+        if !self.truncated {
+            self.file.set_len(0)?;
+            std::io::Seek::seek(self.file, std::io::SeekFrom::Start(0))?;
+            self.truncated = true;
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Write for TruncateOnFirstWrite<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.truncate()?;
+        std::io::Write::write(self.file, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(self.file)
+    }
+}
+
 enum StagedFileTarget {
     AtomicTmp {
         final_path: std::path::PathBuf,
@@ -5459,11 +5546,25 @@ impl StagedFileTarget {
                 ..
             } => {
                 let mut src = std::fs::File::open(&*scratch_path)?;
-                dst_file.set_len(0)?;
-                std::io::Seek::seek(dst_file, std::io::SeekFrom::Start(0))?;
-                std::io::copy(&mut src, dst_file)?;
-                std::io::Write::flush(dst_file)?;
-                sync_file_ignoring_special(dst_file).map_err(|e| match e {
+                // First pass: prove the staged bytes are readable to EOF before
+                // the destination is touched, so a failed read cannot destroy
+                // the old output (the file is seekable, so the second pass is
+                // served from the page cache).
+                std::io::copy(&mut src, &mut std::io::sink())?;
+                std::io::Seek::seek(&mut src, std::io::SeekFrom::Start(0))?;
+                let mut dst = TruncateOnFirstWrite {
+                    file: dst_file,
+                    truncated: false,
+                };
+                copy_staged(&mut src, &mut dst)?;
+                // Truncate even when the staged output is empty (no write happened).
+                dst.truncate()?;
+                std::io::Write::flush(&mut dst)?;
+                // ponytail: a mid-write I/O error (e.g. ENOSPC) after truncation
+                // can still lose the old output: the pinned FD is write-only for
+                // O_NOFOLLOW safety, so the previous bytes cannot be read back
+                // for a restore.
+                sync_file_ignoring_special(dst.file).map_err(|e| match e {
                     VardictError::Io(io_e) => io_e,
                     other => std::io::Error::other(other.to_string()),
                 })?;
@@ -5957,12 +6058,6 @@ fn stage_vcf_csi_index(
     stage_vcf_csi_index_with_preflight(readable_vcf, final_vcf, None)
 }
 
-/// Backwards-compatible alias for existing call sites.
-#[deprecated(since = "1.0.10", note = "use create_output_writer")]
-pub fn get_output_writer(config: &config::Config) -> OutputDestination {
-    create_output_writer(config)
-}
-
 /// Writes a single line to the output handle, propagating I/O errors (including BrokenPipe)
 /// so parallel execution terminates promptly without spinning.
 pub fn write_output_line<W: std::io::Write>(
@@ -6069,6 +6164,13 @@ fn resolve_effective_config(
     }
     if let Some(ref raw) = effective.sample_regexp {
         crate::config::validate_sample_regexp(raw).map_err(VardictError::Parse)?;
+    }
+    if let Some(ref raw) = effective.amplicon {
+        if crate::config::parse_amplicon_param(raw).is_none() {
+            return Err(VardictError::Parse(format!(
+                "invalid -a/--amplicon value '{raw}': expected DISTANCE:OVERLAP (e.g. 10:0.95)"
+            )));
+        }
     }
     effective.validate_vcf_thresholds()?;
     if effective.hotspot.is_some() && effective.hotspot_catalog.is_none() {
@@ -6193,6 +6295,18 @@ fn resolve_effective_config(
     }
 
     validate_index_flags(&effective)?;
+
+    // `-h` describes the intermediate `.var` columns only. It must never be
+    // interleaved into the VCF stream (the oracle pipeline's R/Perl stages
+    // choke on or drop that line), so suppress it for VCF output unless the
+    // header goes to stdout while `--DP ERR` routes the VCF itself to stderr
+    // (VarDictJava prints the header to System.out in that case).
+    let vcf_output = !effective.emit_intermediate && !effective.splice;
+    let header_goes_to_stdout =
+        effective.output_path.is_none() && effective.debug_print.as_deref() == Some("ERR");
+    if vcf_output && !header_goes_to_stdout {
+        effective.column_header = false;
+    }
 
     Ok((effective, mode, preloaded_bed_lines))
 }
@@ -10430,56 +10544,33 @@ fn build_unsplit_somatic_vcf_candidates(
         let multi_sv =
             config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
         let prefer_nonref_zero = config.pileup && config.compat.pileup_preserve_shifted_ref;
-        let mut buckets: std::collections::BTreeMap<
-            SingleAlleleBucketKey,
-            crate::postprocess::somatic::SomaticVariant,
-        > = std::collections::BTreeMap::new();
-        for sv in somatic_variants {
-            let bkey = single_allele_bucket_key_for_variant(&sv.variant1, multi_sv);
-            match buckets.entry(bkey) {
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(sv);
-                }
-                std::collections::btree_map::Entry::Occupied(mut e) => {
-                    let sv_af =
-                        crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie);
-                    let cur = &e.get().variant1;
-                    let cur_af = crate::types::round_half_even_compat(cur.frequency, 4, exact_tie);
-                    let nonref_beats_zero_ref = prefer_nonref_zero
-                        && sv_af == 0.0
-                        && cur_af == 0.0
-                        && sv.variant1.pos_coverage > 0
-                        && sv.variant1.ref_allele != sv.variant1.var_allele
-                        && cur.pos_coverage == 0
-                        && cur.ref_allele == cur.var_allele;
-                    if sv_af > cur_af || nonref_beats_zero_ref {
-                        e.insert(sv);
-                    }
-                }
+        select_vcf_rows(
+            somatic_variants,
+            exact_tie,
+            prefer_nonref_zero,
+            |sv| &sv.variant1,
+            |sv| single_allele_bucket_key_for_variant(&sv.variant1, multi_sv),
+        )
+        .into_iter()
+        .map(|sv| {
+            let start_pos = sv.variant1.start_pos;
+            let af_4dp = crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie);
+            let all_alleles = single_allele_sv_meta_opt_for_variant(&sv.variant1, multi_sv);
+            let record = if crate::output::vcf::perl_row_skipped(&sv.variant1.ref_allele) {
+                None
+            } else {
+                Some(crate::output::vcf::format_paired_vcf_record(
+                    &sv, chr, config,
+                ))
+            };
+            SomaticVcfCandidate {
+                start_pos,
+                af_4dp,
+                record,
+                all_alleles,
             }
-        }
-        buckets
-            .into_values()
-            .map(|sv| {
-                let start_pos = sv.variant1.start_pos;
-                let af_4dp =
-                    crate::types::round_half_even_compat(sv.variant1.frequency, 4, exact_tie);
-                let all_alleles = single_allele_sv_meta_opt_for_variant(&sv.variant1, multi_sv);
-                let record = if crate::output::vcf::perl_row_skipped(&sv.variant1.ref_allele) {
-                    None
-                } else {
-                    Some(crate::output::vcf::format_paired_vcf_record(
-                        &sv, chr, config,
-                    ))
-                };
-                SomaticVcfCandidate {
-                    start_pos,
-                    af_4dp,
-                    record,
-                    all_alleles,
-                }
-            })
-            .collect()
+        })
+        .collect()
     }
 }
 
@@ -14026,6 +14117,23 @@ mod tests {
         assert_eq!(eff_amp9.amplicon.as_deref(), Some("15:0.90"));
         assert!(pre_amp9.is_none());
 
+        // 2b. Malformed -a is rejected by the engine itself (not only by the CLI), so direct
+        //     `vardictrust_core::run` callers never silently fall back to 10:0.95.
+        for bad in ["abc", "", "10", "10:", " 10:0.5"] {
+            let bad_cfg = crate::config::Config {
+                bam: "a.bam".to_string(),
+                amplicon: Some(bad.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_effective_config(&bad_cfg),
+                    Err(crate::types::VardictError::Parse(_))
+                ),
+                "-a {bad:?} must fail with VardictError::Parse"
+            );
+        }
+
         // 3. 8-column amplicon BED auto-detects even when -c 1 (column_for_chromosome) is set,
         //    preserves explicit -z 0 (`zero_based_defined = true, zero_based = false`), streams
         //    regular seekable files without `Vec<String>` slurp (`WF-4`: `pre_amp8_z0.is_none()`),
@@ -15304,6 +15412,161 @@ mod tests {
                 std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn column_header_is_suppressed_for_vcf_output() {
+        let micro_ref = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/micro/micro.ref.fa"
+        );
+        let micro_bam = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/micro/micro.bam"
+        );
+        let base_cfg = crate::config::Config {
+            reference: micro_ref.to_string(),
+            bam: micro_bam.to_string(),
+            region: Some("chr1:40-260".to_string()),
+            threads: 1,
+            ..Default::default()
+        };
+
+        // Oracle pipeline (`vardict-java -h | teststrandbias.R | var2vcf_valid.pl`):
+        // the `.var` column header is never part of the VCF (R chokes on it), so `-h`
+        // must be a no-op for VCF output instead of corrupting the stream.
+        let mut vcf_with_h = Vec::new();
+        crate::run_with_writer(
+            &crate::config::Config {
+                column_header: true,
+                ..base_cfg.clone()
+            },
+            &mut vcf_with_h,
+        )
+        .expect("-h must not fail VCF output");
+        let with_h = String::from_utf8(vcf_with_h).unwrap();
+        assert!(
+            with_h.starts_with("##fileformat=VCF"),
+            "-h must not prepend the .var column header to the VCF stream, got:\n{with_h}"
+        );
+        assert!(
+            !with_h.lines().any(|line| line.starts_with("Sample\t")),
+            "-h must not inject the .var column header into the VCF stream, got:\n{with_h}"
+        );
+        assert!(
+            with_h.lines().any(|line| line.starts_with("#CHROM\tPOS\t")),
+            "VCF column line required"
+        );
+
+        let mut vcf_without_h = Vec::new();
+        crate::run_with_writer(&base_cfg, &mut vcf_without_h).unwrap();
+        assert_eq!(
+            with_h,
+            String::from_utf8(vcf_without_h).unwrap(),
+            "-h must be a no-op for VCF output"
+        );
+
+        // `-h` still prints the column header for intermediate `.var` output.
+        let mut var_with_h = Vec::new();
+        crate::run_with_writer(
+            &crate::config::Config {
+                column_header: true,
+                emit_intermediate: true,
+                ..base_cfg
+            },
+            &mut var_with_h,
+        )
+        .unwrap();
+        let var = String::from_utf8(var_with_h).unwrap();
+        assert!(
+            var.starts_with("Sample\t"),
+            "-h must still print the .var column header for intermediate output, got:\n{var}"
+        );
+    }
+
+    #[test]
+    fn failed_direct_temp_commit_preserves_old_output() {
+        // Destination that accepts at most `budget` bytes and fails any chunk that
+        // would exceed it BEFORE writing a byte of that chunk (a failed `write`
+        // commits nothing, like a syscall returning -1).
+        struct FaultyDst {
+            content: Vec<u8>,
+            pos: usize,
+            budget: usize,
+        }
+
+        impl std::io::Write for FaultyDst {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if buf.len() > self.budget {
+                    return Err(std::io::Error::other("injected write failure"));
+                }
+                self.budget -= buf.len();
+                if self.pos + buf.len() > self.content.len() {
+                    self.content.resize(self.pos + buf.len(), 0);
+                }
+                self.content[self.pos..self.pos + buf.len()].copy_from_slice(buf);
+                self.pos += buf.len();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // The destination fails the whole chunk before committing any byte, so
+        // the old destination content must survive the propagated error.
+        let new_content = vec![b'N'; 20 * 1024];
+        let old_content = vec![b'O'; 1024];
+
+        let mut dst = FaultyDst {
+            content: old_content.clone(),
+            pos: 0,
+            budget: 10 * 1024,
+        };
+        let err = copy_staged(&mut std::io::Cursor::new(&new_content), &mut dst)
+            .expect_err("write failure must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(
+            dst.content, old_content,
+            "a failed copy must leave the old destination intact"
+        );
+
+        let mut dst = FaultyDst {
+            content: old_content,
+            pos: 0,
+            budget: usize::MAX,
+        };
+        copy_staged(&mut std::io::Cursor::new(&new_content), &mut dst).unwrap();
+        assert_eq!(
+            dst.content, new_content,
+            "a successful copy must replace the old destination"
+        );
+    }
+
+    #[test]
+    fn truncate_on_first_write_defers_truncation_until_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pinned.out");
+        std::fs::write(&path, b"OLD-CONTENT").unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+
+        let mut dst = TruncateOnFirstWrite {
+            file: &mut file,
+            truncated: false,
+        };
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"OLD-CONTENT",
+            "the adapter must not truncate before the first write"
+        );
+        std::io::Write::write_all(&mut dst, b"NEW").unwrap();
+        assert!(dst.truncated);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"NEW",
+            "the first write must truncate and replace the old destination"
+        );
     }
 
     #[test]
@@ -20212,5 +20475,161 @@ mod tests {
                 .indexed_intervals_len,
             lr_scanner.loaded_intervals.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_helper_tests {
+    use super::*;
+    use crate::types::Pos1;
+    use crate::variations::Variant;
+
+    fn region(start: u32, end: u32) -> crate::regions::Region {
+        crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: Pos1(start),
+            end: Pos1(end),
+            gene: "T".to_string(),
+            amplicon: None,
+        }
+    }
+
+    #[test]
+    fn region_bounds_i32_clamps_start_and_saturates_end() {
+        assert_eq!(region_bounds_i32(&region(100, 200)), [(100, 200)]);
+        assert_eq!(region_bounds_i32(&region(0, 200)), [(1, 200)]);
+        assert_eq!(region_bounds_i32(&region(1, u32::MAX)), [(1, i32::MAX)]);
+    }
+
+    fn variant(start: i32, end: i32, r: &str, a: &str, af: f64, cov: i32) -> Variant {
+        let mut v = Variant::new();
+        v.start_pos = start;
+        v.end_pos = end;
+        v.ref_allele = r.to_string();
+        v.var_allele = a.to_string();
+        v.frequency = af;
+        v.pos_coverage = cov;
+        v
+    }
+
+    #[test]
+    fn select_vcf_rows_top_af_per_bucket_stream_order_and_nonref_zero() {
+        let rows = vec![
+            (10, variant(10, 10, "A", "G", 0.10, 10)),
+            (10, variant(10, 10, "A", "T", 0.20, 10)),
+            (10, variant(10, 10, "A", "C", 0.20, 10)),
+            (20, variant(20, 20, "C", "G", 0.05, 5)),
+            (30, variant(30, 30, "G", "G", 0.0, 0)),
+            (30, variant(30, 30, "G", "T", 0.0, 7)),
+        ];
+        let select = |prefer_nonref_zero: bool| {
+            select_vcf_rows(
+                rows.clone(),
+                false,
+                prefer_nonref_zero,
+                |(_, v)| v,
+                |(_, v)| single_allele_bucket_key_for_variant(v, false),
+            )
+        };
+
+        // One row per raw start, ascending; AF ties keep the first stream row.
+        let selected = select(false);
+        let summary: Vec<(i32, String, f64)> = selected
+            .iter()
+            .map(|(pos, v)| (*pos, v.var_allele.clone(), v.frequency))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (10, "T".to_string(), 0.20),
+                (20, "G".to_string(), 0.05),
+                (30, "G".to_string(), 0.0),
+            ]
+        );
+
+        // `prefer_nonref_zero` swaps the zero-AF reference row for the covered non-ref row.
+        let preferred = select(true);
+        assert_eq!(preferred.len(), 3);
+        assert_eq!(preferred[2].1.var_allele, "T");
+        assert_eq!(preferred[0].1.var_allele, "T");
+    }
+
+    #[test]
+    fn select_vcf_rows_symbolic_sv_subkey_only_when_multi_sv() {
+        let rows = vec![
+            variant(10, 10, "A", "G", 0.30, 10),
+            variant(10, 900, "A", "<DEL>", 0.10, 4),
+        ];
+        let selected = |multi_sv: bool| {
+            select_vcf_rows(
+                rows.clone(),
+                false,
+                false,
+                |v| v,
+                |v| single_allele_bucket_key_for_variant(v, multi_sv),
+            )
+        };
+        // v1.8.3 buckets by raw start only: the higher-AF SNV displaces the SV.
+        let collapsed = selected(false);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].var_allele, "G");
+        // Multi-SV sub-keying keeps both distinct symbolic rows.
+        let split = selected(true);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].var_allele, "G");
+        assert_eq!(split[1].var_allele, "<DEL>");
+    }
+
+    #[test]
+    fn select_vcf_rows_exact_binary_half_even_breaks_four_dp_tie() {
+        // 5e-5 formats as 0.0000 under the v1.8.3 DecimalFormat emulation but rounds to
+        // 0.0001 when the exact IEEE-754 binary value is used: the flag decides the tie.
+        let rows = vec![
+            variant(40, 40, "A", "G", 0.0, 5),
+            variant(40, 40, "A", "T", 5e-5, 5),
+        ];
+        let select = |exact: bool| {
+            select_vcf_rows(
+                rows.clone(),
+                exact,
+                false,
+                |v| v,
+                |v| single_allele_bucket_key_for_variant(v, false),
+            )
+        };
+        assert_eq!(select(false)[0].var_allele, "G");
+        assert_eq!(select(true)[0].var_allele, "T");
+    }
+
+    #[test]
+    fn select_vcf_rows_generic_over_wrapped_row() {
+        struct Row {
+            payload: &'static str,
+            v: Variant,
+        }
+        let rows = vec![
+            Row {
+                payload: "first",
+                v: variant(5, 5, "A", "G", 0.1, 3),
+            },
+            Row {
+                payload: "second",
+                v: variant(5, 5, "A", "T", 0.4, 3),
+            },
+            Row {
+                payload: "third",
+                v: variant(7, 7, "C", "G", 0.2, 3),
+            },
+        ];
+        let selected = select_vcf_rows(
+            rows,
+            false,
+            false,
+            |r| &r.v,
+            |r| single_allele_bucket_key_for_variant(&r.v, false),
+        );
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].payload, "second");
+        assert_eq!(selected[1].payload, "third");
     }
 }

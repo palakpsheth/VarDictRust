@@ -22,8 +22,9 @@ use vardictrust_core::{
 
 mod common;
 use common::{
-    data_root, ensure_fastas_converted, extract_variants, indexed_bam, run_core_var, run_core_vcf,
-    snv_record, workspace_root, write_indexed_cram, write_ref,
+    data_root, ensure_fastas_converted, extract_variants, indexed_bam, lcg_ref_bytes, non_rep_ref,
+    run_core_var, run_core_vcf, run_via_core_run, snv_record, workspace_root, write_indexed_cram,
+    write_ref,
 };
 
 fn base_micro_config() -> Config {
@@ -1554,11 +1555,12 @@ mod hostile_inputs {
             &fa,
             &empty_bam,
         );
-        // Either succeeds after clamping OOB region or returns a clean Parse/Other error, never panicking.
-        let res = run_core_vcf(&cfg);
+        // Inverted (start > end) and past-end regions clamp to the reference: Ok + empty variants.
+        let vcf = run_core_vcf(&cfg).expect("OOB BED regions must clamp, not error");
+        assert!(vcf.contains("#CHROM"));
         assert!(
-            res.is_ok() || matches!(res, Err(VardictError::Parse(_) | VardictError::Other(_))),
-            "unexpected result on OOB BED: {res:?}"
+            extract_variants(&vcf).is_empty(),
+            "OOB BED regions on an empty BAM must yield no variants:\n{vcf}"
         );
     }
 
@@ -1578,7 +1580,7 @@ mod hostile_inputs {
     }
 
     #[test]
-    fn absent_chromosome_skips_cleanly() {
+    fn absent_chromosome_fails_fast_with_parse_error() {
         let dir = TempDir::new().expect("tempdir");
         let chrz_bam = dir.path().join("chrz.bam");
         indexed_bam(
@@ -1591,10 +1593,11 @@ mod hostile_inputs {
         let fa = write_ref(&dir, "chr1", 1000, true);
         let cfg = bed_config(&dir, "chrZ\t50\t200\tG5\n", &fa, &chrz_bam);
 
-        let res = run_core_vcf(&cfg);
+        // A BED region on a contig absent from the reference FASTA fails fast (AGENTS §11: no silent skip).
+        let err = run_core_vcf(&cfg).expect_err("absent reference contig must return Err");
         assert!(
-            res.is_ok() || matches!(res, Err(VardictError::Io(_) | VardictError::Parse(_))),
-            "absent chromosome must return clean result without panicking, got: {res:?}"
+            matches!(&err, VardictError::Parse(msg) if msg.contains("does not contain contig 'chrZ'")),
+            "expected Parse error naming the absent contig, got: {err:?}"
         );
     }
 
@@ -3714,23 +3717,6 @@ mod vcf_all_alleles_and_compat_off {
     use std::process::{Command, Stdio};
     use vardictrust_core::config::{VcfThreshold, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-    fn lcg_ref_bytes(mut seed: u64, len: usize) -> Vec<u8> {
-        let bases = [b'A', b'C', b'G', b'T'];
-        (0..len)
-            .map(|i| {
-                seed = seed
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                let mut b = bases[((seed >> 33) & 3) as usize];
-                // Prevent accidental homopolymer >= 6 runs so synthetic non-MSI tests stay deterministic
-                if i % 5 == 0 {
-                    b = bases[(i / 5) % 4];
-                }
-                b
-            })
-            .collect()
-    }
-
     fn write_multi_contig_fasta(dir: &Path, stem: &str, contigs: &[(&str, &[u8])]) -> PathBuf {
         let fa_path = dir.join(format!("{stem}.fa"));
         let fai_path = dir.join(format!("{stem}.fa.fai"));
@@ -5458,17 +5444,6 @@ mod vcf_all_alleles_and_compat_off {
     fn compat_off_wave2_eqx_pr402_ub5_ub6_lazy_sv_and_rounding_e2e() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        let run_via_core_run = |base_cfg: &Config, tag: &str, intermediate: bool| -> String {
-            let ext = if intermediate { "var" } else { "vcf" };
-            let out_path = dir.path().join(format!("{tag}.{ext}"));
-            let mut cfg = base_cfg.clone();
-            cfg.emit_intermediate = intermediate;
-            cfg.output_path = Some(out_path.to_string_lossy().into_owned());
-            vardictrust_core::run(&cfg).unwrap_or_else(|e| panic!("{tag}.{ext} run failed: {e}"));
-            fs::read_to_string(&out_path)
-                .unwrap_or_else(|e| panic!("read {tag}.{ext} output failed: {e}"))
-        };
-
         let to_eqx_ops = |pos_1b: usize,
                           ops_m: &[(usize, Kind)],
                           seq: &[u8],
@@ -5896,10 +5871,10 @@ mod vcf_all_alleles_and_compat_off {
             .expect("twin_eqx_norm.bam");
 
         let assert_m_eq_eqx_and_tiled = |m_cfg: &Config, eqx_cfg: &Config, label: &str| {
-            let m_var_u = run_via_core_run(m_cfg, &format!("{label}_m_u"), true);
-            let eqx_var_u = run_via_core_run(eqx_cfg, &format!("{label}_eqx_u"), true);
-            let m_vcf_u = run_via_core_run(m_cfg, &format!("{label}_m_u"), false);
-            let eqx_vcf_u = run_via_core_run(eqx_cfg, &format!("{label}_eqx_u"), false);
+            let m_var_u = run_via_core_run(dir.path(), m_cfg, &format!("{label}_m_u"), true);
+            let eqx_var_u = run_via_core_run(dir.path(), eqx_cfg, &format!("{label}_eqx_u"), true);
+            let m_vcf_u = run_via_core_run(dir.path(), m_cfg, &format!("{label}_m_u"), false);
+            let eqx_vcf_u = run_via_core_run(dir.path(), eqx_cfg, &format!("{label}_eqx_u"), false);
             assert!(
                 !m_var_u.trim().is_empty() && !extract_variants(&m_vcf_u).is_empty(),
                 "{label}: expected non-empty variants"
@@ -5914,10 +5889,12 @@ mod vcf_all_alleles_and_compat_off {
             eqx_tiled.tile_size = Some(60);
             eqx_tiled.threads = 4;
 
-            let m_var_t = run_via_core_run(&m_tiled, &format!("{label}_m_t60"), true);
-            let eqx_var_t = run_via_core_run(&eqx_tiled, &format!("{label}_eqx_t60"), true);
-            let m_vcf_t = run_via_core_run(&m_tiled, &format!("{label}_m_t60"), false);
-            let eqx_vcf_t = run_via_core_run(&eqx_tiled, &format!("{label}_eqx_t60"), false);
+            let m_var_t = run_via_core_run(dir.path(), &m_tiled, &format!("{label}_m_t60"), true);
+            let eqx_var_t =
+                run_via_core_run(dir.path(), &eqx_tiled, &format!("{label}_eqx_t60"), true);
+            let m_vcf_t = run_via_core_run(dir.path(), &m_tiled, &format!("{label}_m_t60"), false);
+            let eqx_vcf_t =
+                run_via_core_run(dir.path(), &eqx_tiled, &format!("{label}_eqx_t60"), false);
             assert_eq!(
                 m_var_t, eqx_var_t,
                 "{label}: --tile-size 60 .var M vs --eqx"
@@ -6053,8 +6030,8 @@ mod vcf_all_alleles_and_compat_off {
             threads: 1,
             ..Config::default()
         };
-        let pr402_vj_var = run_via_core_run(&pr402_vj_cfg, "pr402_vj", true);
-        let pr402_vj_vcf = run_via_core_run(&pr402_vj_cfg, "pr402_vj", false);
+        let pr402_vj_var = run_via_core_run(dir.path(), &pr402_vj_cfg, "pr402_vj", true);
+        let pr402_vj_vcf = run_via_core_run(dir.path(), &pr402_vj_cfg, "pr402_vj", false);
         assert!(
             pr402_vj_var.trim().is_empty() && extract_variants(&pr402_vj_vcf).is_empty(),
             "COMPAT_VARDICTJAVA_1_8_3 must skip PR #402 JavaThrows read and emit 0 variants"
@@ -6069,8 +6046,8 @@ mod vcf_all_alleles_and_compat_off {
         pr402_off_cfg.exception_counter =
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         pr402_off_cfg.compat = COMPAT_OFF;
-        let pr402_off_var = run_via_core_run(&pr402_off_cfg, "pr402_off", true);
-        let pr402_off_vcf = run_via_core_run(&pr402_off_cfg, "pr402_off", false);
+        let pr402_off_var = run_via_core_run(dir.path(), &pr402_off_cfg, "pr402_off", true);
+        let pr402_off_vcf = run_via_core_run(dir.path(), &pr402_off_cfg, "pr402_off", false);
         let pr402_off_vars = extract_variants(&pr402_off_vcf);
         assert_eq!(pr402_off_cfg.exception_counter.load(Ordering::Relaxed), 0);
         assert_eq!(
@@ -6094,8 +6071,12 @@ mod vcf_all_alleles_and_compat_off {
         let mut p_sw8 = COMPAT_VARDICTJAVA_1_8_3;
         p_sw8.cigar_homopolymer_merge = true;
         pr402_sw8_only.compat = p_sw8;
-        let pr402_sw8_vars =
-            extract_variants(&run_via_core_run(&pr402_sw8_only, "pr402_sw8", false));
+        let pr402_sw8_vars = extract_variants(&run_via_core_run(
+            dir.path(),
+            &pr402_sw8_only,
+            "pr402_sw8",
+            false,
+        ));
         assert_eq!(pr402_sw8_only.exception_counter.load(Ordering::Relaxed), 0);
         assert!(
             pr402_sw8_vars.len() == 2
@@ -6189,7 +6170,8 @@ mod vcf_all_alleles_and_compat_off {
             ..Config::default()
         };
         assert!(
-            extract_variants(&run_via_core_run(&ub5_vj_cfg, "ub5_vj", false)).is_empty(),
+            extract_variants(&run_via_core_run(dir.path(), &ub5_vj_cfg, "ub5_vj", false))
+                .is_empty(),
             "default VCF must drop discordant-only SVs (SPLITREAD=0;SPANPAIR=8)"
         );
 
@@ -6197,7 +6179,12 @@ mod vcf_all_alleles_and_compat_off {
         ub5_off_cfg.compat = COMPAT_OFF;
         assert_eq!(ub5_off_cfg.vcf_min_splitreads, 1);
         assert!(!ub5_off_cfg.vcf_min_splitreads_explicit);
-        let ub5_off_vars = extract_variants(&run_via_core_run(&ub5_off_cfg, "ub5_off", false));
+        let ub5_off_vars = extract_variants(&run_via_core_run(
+            dir.path(),
+            &ub5_off_cfg,
+            "ub5_off",
+            false,
+        ));
         assert!(
             ub5_off_vars
                 .iter()
@@ -6212,14 +6199,20 @@ mod vcf_all_alleles_and_compat_off {
         let mut ub5_exp1_cfg = ub5_off_cfg.clone();
         ub5_exp1_cfg.vcf_min_splitreads_explicit = true;
         assert!(
-            extract_variants(&run_via_core_run(&ub5_exp1_cfg, "ub5_exp1", false)).is_empty(),
+            extract_variants(&run_via_core_run(dir.path(), &ub5_exp1_cfg, "ub5_exp1", false)).is_empty(),
             "explicit vcf_min_splitreads_explicit=true (min=1) must drop SPLITREAD=0 SVs under COMPAT_OFF"
         );
 
         let mut ub5_min2_cfg = ub5_off_cfg.clone();
         ub5_min2_cfg.vcf_min_splitreads = 2;
         assert!(
-            extract_variants(&run_via_core_run(&ub5_min2_cfg, "ub5_min2", false)).is_empty(),
+            extract_variants(&run_via_core_run(
+                dir.path(),
+                &ub5_min2_cfg,
+                "ub5_min2",
+                false
+            ))
+            .is_empty(),
             "vcf_min_splitreads=2 must drop SPLITREAD=0 SVs under COMPAT_OFF"
         );
 
@@ -6298,9 +6291,9 @@ mod vcf_all_alleles_and_compat_off {
             threads: 1,
             ..Config::default()
         };
-        let ub6_vj_var = run_via_core_run(&ub6_cfg, "ub6_vj", true);
+        let ub6_vj_var = run_via_core_run(dir.path(), &ub6_cfg, "ub6_vj", true);
         ub6_cfg.compat = COMPAT_OFF;
-        let ub6_off_var = run_via_core_run(&ub6_cfg, "ub6_off", true);
+        let ub6_off_var = run_via_core_run(dir.path(), &ub6_cfg, "ub6_off", true);
         assert!(
             ub6_vj_var.lines().any(|l| l.ends_with("\t8-8-1")),
             "default UB-6 must leave mstart=499 svrdup unmarked (clusters=1: 8-8-1), got:\n{ub6_vj_var}"
@@ -6406,8 +6399,8 @@ mod vcf_all_alleles_and_compat_off {
             threads: 1,
             ..Config::default()
         };
-        let inv3_var_u = run_via_core_run(&inv3_untiled_cfg, "inv3_u", true);
-        let inv3_vcf_u = run_via_core_run(&inv3_untiled_cfg, "inv3_u", false);
+        let inv3_var_u = run_via_core_run(dir.path(), &inv3_untiled_cfg, "inv3_u", true);
+        let inv3_vcf_u = run_via_core_run(dir.path(), &inv3_untiled_cfg, "inv3_u", false);
         assert!(
             inv3_vcf_u.contains("chr1\t200\t.\t")
                 && inv3_vcf_u.contains("\t<INV>\t")
@@ -6419,8 +6412,8 @@ mod vcf_all_alleles_and_compat_off {
         let mut inv3_tiled_cfg = inv3_untiled_cfg.clone();
         inv3_tiled_cfg.tile_size = Some(1_000);
         inv3_tiled_cfg.threads = 4;
-        let inv3_var_t = run_via_core_run(&inv3_tiled_cfg, "inv3_t1000", true);
-        let inv3_vcf_t = run_via_core_run(&inv3_tiled_cfg, "inv3_t1000", false);
+        let inv3_var_t = run_via_core_run(dir.path(), &inv3_tiled_cfg, "inv3_t1000", true);
+        let inv3_vcf_t = run_via_core_run(dir.path(), &inv3_tiled_cfg, "inv3_t1000", false);
         assert_eq!(
             inv3_var_t, inv3_var_u,
             "COMPAT_OFF sv_lazy_mate_pileup Side::Three <INV> .var must match across tiled and untiled runs"
@@ -6488,7 +6481,7 @@ mod vcf_all_alleles_and_compat_off {
         // Without `-p`, default truncates 5e-5 -> 0.0 (`!(0.0 > 0.0)` drops the site),
         // whereas COMPAT_OFF rounds 5e-5 -> 0.0001 > 0.0 and emits it!
         assert!(
-            run_via_core_run(&tie_cfg, "tie_nop_vj", true)
+            run_via_core_run(dir.path(), &tie_cfg, "tie_nop_vj", true)
                 .trim()
                 .is_empty(),
             "default -f 0.0 without -p drops 1/20000 (5e-5 -> 0.0 <= 0.0)"
@@ -6496,7 +6489,7 @@ mod vcf_all_alleles_and_compat_off {
         let mut tie_nop_off = tie_cfg.clone();
         tie_nop_off.compat = COMPAT_OFF;
         assert_eq!(
-            run_via_core_run(&tie_nop_off, "tie_nop_off", true)
+            run_via_core_run(dir.path(), &tie_nop_off, "tie_nop_off", true)
                 .lines()
                 .next()
                 .unwrap()
@@ -6508,8 +6501,8 @@ mod vcf_all_alleles_and_compat_off {
 
         // With `-p` (`freq = -1.0`), default emits 0.0000 / AF=0 vs COMPAT_OFF 0.0001 / AF=0.0001
         tie_cfg.pileup = true;
-        let tie_vj_var = run_via_core_run(&tie_cfg, "tie_vj", true);
-        let tie_vj_vcf = run_via_core_run(&tie_cfg, "tie_vj", false);
+        let tie_vj_var = run_via_core_run(dir.path(), &tie_cfg, "tie_vj", true);
+        let tie_vj_vcf = run_via_core_run(dir.path(), &tie_cfg, "tie_vj", false);
         let tie_vj_snv_row = tie_vj_var
             .lines()
             .find(|l| l.split('\t').nth(6) == Some("G"))
@@ -6526,8 +6519,8 @@ mod vcf_all_alleles_and_compat_off {
         );
 
         tie_cfg.compat = COMPAT_OFF;
-        let tie_off_var = run_via_core_run(&tie_cfg, "tie_off", true);
-        let tie_off_vcf = run_via_core_run(&tie_cfg, "tie_off", false);
+        let tie_off_var = run_via_core_run(dir.path(), &tie_cfg, "tie_off", true);
+        let tie_off_vcf = run_via_core_run(dir.path(), &tie_cfg, "tie_off", false);
         let tie_off_snv_row = tie_off_var
             .lines()
             .find(|l| l.split('\t').nth(6) == Some("G"))
@@ -6654,14 +6647,22 @@ mod vcf_all_alleles_and_compat_off {
             ..Config::default()
         };
         assert!(
-            extract_variants(&run_via_core_run(&inv_disc_vj_cfg, "inv_disc_vj", false)).is_empty(),
+            extract_variants(&run_via_core_run(
+                dir.path(),
+                &inv_disc_vj_cfg,
+                "inv_disc_vj",
+                false
+            ))
+            .is_empty(),
             "COMPAT_VARDICTJAVA_1_8_3 must drop SPLITREAD=0 <INV> in VCF"
         );
 
         let mut inv_disc_off_cfg = inv_disc_vj_cfg.clone();
         inv_disc_off_cfg.compat = COMPAT_OFF;
-        let inv_disc_var_u = run_via_core_run(&inv_disc_off_cfg, "inv_disc_off_u", true);
-        let inv_disc_vcf_u = run_via_core_run(&inv_disc_off_cfg, "inv_disc_off_u", false);
+        let inv_disc_var_u =
+            run_via_core_run(dir.path(), &inv_disc_off_cfg, "inv_disc_off_u", true);
+        let inv_disc_vcf_u =
+            run_via_core_run(dir.path(), &inv_disc_off_cfg, "inv_disc_off_u", false);
         let inv_disc_vars_u = extract_variants(&inv_disc_vcf_u);
         assert_eq!(
             inv_disc_vars_u.len(),
@@ -6680,8 +6681,10 @@ mod vcf_all_alleles_and_compat_off {
         let mut inv_disc_tiled_cfg = inv_disc_off_cfg.clone();
         inv_disc_tiled_cfg.tile_size = Some(1_000);
         inv_disc_tiled_cfg.threads = 4;
-        let inv_disc_var_t = run_via_core_run(&inv_disc_tiled_cfg, "inv_disc_off_t1000", true);
-        let inv_disc_vcf_t = run_via_core_run(&inv_disc_tiled_cfg, "inv_disc_off_t1000", false);
+        let inv_disc_var_t =
+            run_via_core_run(dir.path(), &inv_disc_tiled_cfg, "inv_disc_off_t1000", true);
+        let inv_disc_vcf_t =
+            run_via_core_run(dir.path(), &inv_disc_tiled_cfg, "inv_disc_off_t1000", false);
         assert_eq!(
             inv_disc_var_t, inv_disc_var_u,
             "COMPAT_OFF discordant-only <INV> .var must match byte-for-byte across tiled and untiled runs"
@@ -6694,8 +6697,13 @@ mod vcf_all_alleles_and_compat_off {
         let mut inv_disc_exp_cfg = inv_disc_off_cfg.clone();
         inv_disc_exp_cfg.vcf_min_splitreads_explicit = true;
         assert!(
-            extract_variants(&run_via_core_run(&inv_disc_exp_cfg, "inv_disc_exp1", false))
-                .is_empty(),
+            extract_variants(&run_via_core_run(
+                dir.path(),
+                &inv_disc_exp_cfg,
+                "inv_disc_exp1",
+                false
+            ))
+            .is_empty(),
             "vcf_min_splitreads_explicit=true must drop SPLITREAD=0 <INV> again under COMPAT_OFF"
         );
     }
@@ -8996,43 +9004,6 @@ mod vcf_all_alleles_and_compat_off {
         use vardictrust_core::config::{CompatProfile, VcfThreshold, WorkflowPreset};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let run_via_core_run = |base_cfg: &Config, tag: &str, intermediate: bool| -> String {
-            let ext = if intermediate { "var" } else { "vcf" };
-            let out_path = dir.path().join(format!("{tag}.{ext}"));
-            let mut cfg = base_cfg.clone();
-            cfg.emit_intermediate = intermediate;
-            cfg.output_path = Some(out_path.to_string_lossy().into_owned());
-            vardictrust_core::run(&cfg).unwrap_or_else(|e| panic!("{tag}.{ext} run failed: {e}"));
-            fs::read_to_string(&out_path)
-                .unwrap_or_else(|e| panic!("read {tag}.{ext} output failed: {e}"))
-        };
-
-        // Non-repetitive 4-base de Bruijn-style reference (adjacent bases & k-mers differ unless overridden)
-        let non_rep_ref = |seed: u64, len: usize| -> Vec<u8> {
-            let mut out = lcg_ref_bytes(seed, len);
-            for idx in 1..len {
-                if out[idx] == out[idx - 1] {
-                    out[idx] = match out[idx] {
-                        b'A' => b'C',
-                        b'C' => b'G',
-                        b'G' => b'T',
-                        _ => b'A',
-                    };
-                }
-                if idx >= 2
-                    && out[idx] == out[idx - 2]
-                    && out[idx - 1] == out.get(idx.wrapping_sub(3)).copied().unwrap_or(0)
-                {
-                    out[idx] = match (out[idx - 1], out[idx]) {
-                        (b'A', b'C') => b'G',
-                        (b'C', b'G') => b'T',
-                        (b'G', b'T') => b'A',
-                        _ => b'C',
-                    };
-                }
-            }
-            out
-        };
 
         // =====================================================================
         // Case 33 (`sclip_majority_count_first`, `VariationUtils.java:90`):
@@ -9639,11 +9610,11 @@ mod vcf_all_alleles_and_compat_off {
 
         let baseline_vcfs: Vec<String> = cases
             .iter()
-            .map(|(cname, cfg)| run_via_core_run(cfg, &format!("vj_{cname}"), false))
+            .map(|(cname, cfg)| run_via_core_run(dir.path(), cfg, &format!("vj_{cname}"), false))
             .collect();
         let baseline_vars: Vec<String> = cases
             .iter()
-            .map(|(cname, cfg)| run_via_core_run(cfg, &format!("vj_{cname}"), true))
+            .map(|(cname, cfg)| run_via_core_run(dir.path(), cfg, &format!("vj_{cname}"), true))
             .collect();
 
         // 1. Verify legacy `COMPAT_VARDICTJAVA_1_8_3` behavior on all 6 cases
@@ -9733,8 +9704,18 @@ mod vcf_all_alleles_and_compat_off {
             for (case_idx, (case_name, base_cfg)) in cases.iter().enumerate() {
                 let mut cfg = (*base_cfg).clone();
                 cfg.compat = *sw_prof;
-                let got_vcf = run_via_core_run(&cfg, &format!("iso_{sw_name}_{case_name}"), false);
-                let got_var = run_via_core_run(&cfg, &format!("iso_{sw_name}_{case_name}"), true);
+                let got_vcf = run_via_core_run(
+                    dir.path(),
+                    &cfg,
+                    &format!("iso_{sw_name}_{case_name}"),
+                    false,
+                );
+                let got_var = run_via_core_run(
+                    dir.path(),
+                    &cfg,
+                    &format!("iso_{sw_name}_{case_name}"),
+                    true,
+                );
                 assert!(
                     got_vcf.contains("##VarDictRustCompat=off\n"),
                     "S-08: isolated {sw_name} must stamp ##VarDictRustCompat=off on {case_name}"
@@ -9971,7 +9952,7 @@ mod vcf_all_alleles_and_compat_off {
         for (cname, base_cfg) in &cases {
             let mut off_cfg = (*base_cfg).clone();
             off_cfg.compat = COMPAT_OFF;
-            let off_vcf = run_via_core_run(&off_cfg, &format!("off_{cname}"), false);
+            let off_vcf = run_via_core_run(dir.path(), &off_cfg, &format!("off_{cname}"), false);
             assert!(
                 off_vcf.contains("##VarDictRustCompat=off\n"),
                 "COMPAT_OFF must stamp ##VarDictRustCompat=off on {cname}"
@@ -10180,10 +10161,10 @@ mod vcf_all_alleles_and_compat_off {
             compat: COMPAT_OFF,
             ..Config::default()
         };
-        let dup2_var = run_via_core_run(&cfg_dup2, "dup2_var", true);
-        let dup2_vcf_all = run_via_core_run(&cfg_dup2, "dup2_vcf_all", false);
+        let dup2_var = run_via_core_run(dir.path(), &cfg_dup2, "dup2_var", true);
+        let dup2_vcf_all = run_via_core_run(dir.path(), &cfg_dup2, "dup2_vcf_all", false);
         cfg_dup2.vcf_all_alleles = false;
-        let dup2_vcf_one = run_via_core_run(&cfg_dup2, "dup2_vcf_one", false);
+        let dup2_vcf_one = run_via_core_run(dir.path(), &cfg_dup2, "dup2_vcf_one", false);
 
         let dup2_var_ends: Vec<&str> = dup2_var
             .lines()
@@ -10226,7 +10207,7 @@ mod vcf_all_alleles_and_compat_off {
         let mut cfg_dup2_vj = cfg_dup2.clone();
         cfg_dup2_vj.compat = COMPAT_VARDICTJAVA_1_8_3;
         cfg_dup2_vj.vcf_all_alleles = false;
-        let dup2_vj_one = run_via_core_run(&cfg_dup2_vj, "dup2_vj_one", false);
+        let dup2_vj_one = run_via_core_run(dir.path(), &cfg_dup2_vj, "dup2_vj_one", false);
         let dup2_vj_one_rows = extract_variants(&dup2_vj_one);
         assert!(
             dup2_vj_one_rows.len() == 1
@@ -11063,31 +11044,6 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         let dir = TempDir::new().expect("tempdir");
-        let non_rep = |seed: u64, len: usize| -> Vec<u8> {
-            let mut out = lcg_ref_bytes(seed, len);
-            for idx in 1..len {
-                if out[idx] == out[idx - 1] {
-                    out[idx] = match out[idx] {
-                        b'A' => b'C',
-                        b'C' => b'G',
-                        b'G' => b'T',
-                        _ => b'A',
-                    };
-                }
-                if idx >= 2
-                    && out[idx] == out[idx - 2]
-                    && out[idx - 1] == out.get(idx.wrapping_sub(3)).copied().unwrap_or(0)
-                {
-                    out[idx] = match (out[idx - 1], out[idx]) {
-                        (b'A', b'C') => b'G',
-                        (b'C', b'G') => b'T',
-                        (b'G', b'T') => b'A',
-                        _ => b'C',
-                    };
-                }
-            }
-            out
-        };
         let flip_nt = |b: u8| -> u8 {
             match b {
                 b'A' => b'C',
@@ -11609,7 +11565,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture F: `--eqx` (`=`/`X`) CIGAR read length with `-M 100` for switch 8
-        let eqx_seq = non_rep(0xE0E0_8888_1111_2222, 260);
+        let eqx_seq = non_rep_ref(0xE0E0_8888_1111_2222, 260);
         let eqx_fa = write_multi_contig_fasta(dir.path(), "m_eqx", &[("chr1", &eqx_seq)]);
         let eqx_bam = dir.path().join("m_eqx.bam");
         {
@@ -11743,7 +11699,7 @@ mod vcf_all_alleles_and_compat_off {
 
         // Fixture I: `sv_lazy_mate_pileup` (unmatched `svfinv3` FF cluster with `mstart=10 < loaded 50` under `region="chr1:100-350"`, `max_region_len=50`:
         // eager `find_inv_sub` mate pileup `[1..260]` double-piles `pos=180` from `DP=10;VD=4` to `DP=20;VD=8` when disabled!) for switch 11
-        let mut inv11_seq = non_rep(0xD15C_1470_0120_BEEF, 500);
+        let mut inv11_seq = non_rep_ref(0xD15C_1470_0120_BEEF, 500);
         inv11_seq[179] = b'A';
         let inv11_fa = write_multi_contig_fasta(dir.path(), "m_inv11", &[("chr1", &inv11_seq)]);
         let inv11_bam = dir.path().join("m_inv11.bam");
@@ -11788,7 +11744,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture J: `exact_binary_half_even` (`1 / 20_000 == 5e-5` with compact 11M reads) for switch 12
-        let mut tie_seq = non_rep(0x5E05_0001_2000_0000, 120);
+        let mut tie_seq = non_rep_ref(0x5E05_0001_2000_0000, 120);
         tie_seq[89] = b'A';
         let tie_fa = write_multi_contig_fasta(dir.path(), "m_tie", &[("chr1", &tie_seq)]);
         let tie_bam = dir.path().join("m_tie.bam");
@@ -11900,7 +11856,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture L: `coordinate_sorted_vars` (`[512, 260, 152, 511]`) + `AF=0.50` (`1/0` GT) for switches 14 & 31
-        let mut sort_ref = non_rep(0x2820_0034_BEEF_CAFE, 620);
+        let mut sort_ref = non_rep_ref(0x2820_0034_BEEF_CAFE, 620);
         for &p in &[152usize, 260, 511, 512] {
             sort_ref[p - 1] = b'A';
         }
@@ -12031,7 +11987,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture N: `exact_cigar_dlen_match` (`5D` vs downstream `15D`) for switch 16
-        let mut dlen_ref = non_rep(0xD15D_0005_1234_5678, 420);
+        let mut dlen_ref = non_rep_ref(0xD15D_0005_1234_5678, 420);
         dlen_ref[259] = b'A';
         dlen_ref[260] = b'C';
         dlen_ref[264] = b'G';
@@ -12091,7 +12047,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture O: `somatic_continue_after_bad_var` (bad Q12 'G' ahead of good Q38 'T') for switch 17
-        let mut s17_ref = non_rep(0x5017_0018_ABCD_EF01, 240);
+        let mut s17_ref = non_rep_ref(0x5017_0018_ABCD_EF01, 240);
         s17_ref[119] = b'A';
         let s17_fa = write_multi_contig_fasta(dir.path(), "m_s17", &[("chr1", &s17_ref)]);
         let s17_t = dir.path().join("m_s17_t.bam");
@@ -12225,7 +12181,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture Q: `paired_somatic_amplicon` for switch 20
-        let mut spe_seq = non_rep(0x5BE0_2121_0378_0303, 300);
+        let mut spe_seq = non_rep_ref(0x5BE0_2121_0378_0303, 300);
         spe_seq[129] = b'C';
         let spe_fa = write_multi_contig_fasta(dir.path(), "m_spe", &[("chr1", &spe_seq)]);
         let spe_t = dir.path().join("m_spe_t.bam");
@@ -12272,7 +12228,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture R: `cigar_strip_outer_hard_clips` (`12H90M3D15M3I20H`) for switch 21
-        let hc_ref = non_rep(0x3410_0103_ABCD_9999, 300);
+        let hc_ref = non_rep_ref(0x3410_0103_ABCD_9999, 300);
         let hc_fa = write_multi_contig_fasta(dir.path(), "m_hc21", &[("chr1", &hc_ref)]);
         let hc_bam = dir.path().join("m_hc21.bam");
         {
@@ -12324,7 +12280,7 @@ mod vcf_all_alleles_and_compat_off {
 
         // Fixture S: `nonnegative_subtracted_means` (`bcbio/bcbio-nextgen#1704` paired `combine_analysis`, switch 22)
         //            & `strict_vcf_ad_number_r` (`-p` wild-type `ALT=.`, switch 29)
-        let mut sub_ref = non_rep(0x1704_2229_BEEF_CAFE, 240);
+        let mut sub_ref = non_rep_ref(0x1704_2229_BEEF_CAFE, 240);
         sub_ref[100] = b'G'; // 101 anchor
         sub_ref[101] = b'C'; // 102 first deleted base
         sub_ref[112] = b'A'; // 113 last deleted base != 'G'
@@ -12431,7 +12387,7 @@ mod vcf_all_alleles_and_compat_off {
         }
 
         // Fixture T: `reconcile_strand_and_hq_sums` (`find_del_disc` stale `fwd`/`hicnt` on `-602`) for switch 23
-        let sv23_ref = non_rep(0x0316_2323_DEAD_BEEF, 950);
+        let sv23_ref = non_rep_ref(0x0316_2323_DEAD_BEEF, 950);
         let sv23_fa = write_multi_contig_fasta(dir.path(), "m_sv23", &[("chr1", &sv23_ref)]);
         let sv23_bam = dir.path().join("m_sv23.bam");
         {
@@ -12496,7 +12452,7 @@ mod vcf_all_alleles_and_compat_off {
         // Fixture U: `sanitize_iupac_alt_alleles` (`ALT=R`, switch 25),
         //            `recompute_vartype_after_adj_complex` (`2D2I -> SNV`, switch 28),
         //            `strict_vcf_ad_number_r` (FASTA `REF=R` reduced to `A` == `ALT=A` with `VD=6 > 0` under `-p`, switch 29)
-        let mut mix_ref = non_rep(0x2425_2800_1234_5678, 280);
+        let mut mix_ref = non_rep_ref(0x2425_2800_1234_5678, 280);
         mix_ref[159] = b'R'; // 160 FASTA IUPAC 'R' -> reduced REF="A" == ALT="A" (VD=6 > 0 on ALT=".")!
         mix_ref[189] = b'T'; // 190 IUPAC 'R' -> 'A'
         mix_ref[219..221].copy_from_slice(b"GA"); // 220..=221: 2D2I "GT" trims to 221 A->T
@@ -12642,7 +12598,7 @@ mod vcf_all_alleles_and_compat_off {
         // Fixtures W32..W37: Wave-6 switches 32..=37 (`sclip_majority_count_first`,
         // `mate_overlap_both_strands`, `canonical_vcf_complex_left_align`,
         // `somatic_reconcile_split_alleles`, `adj_snv_full_sclip_match`, `indel_only_shift3`)
-        let mut ref32 = non_rep(0x3333_0001_2026_1111, 220);
+        let mut ref32 = non_rep_ref(0x3333_0001_2026_1111, 220);
         ref32[99..103].copy_from_slice(b"GCGC");
         ref32[114] = b'C';
         ref32[115..130].copy_from_slice(b"AACGATCGCTAGCTA");
@@ -12704,7 +12660,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam32, &[("chr1", ref32.len())], recs).expect("m_w32");
         }
 
-        let mut ref33 = non_rep(0x3434_0002_2026_2222, 240);
+        let mut ref33 = non_rep_ref(0x3434_0002_2026_2222, 240);
         ref33[135..147].copy_from_slice(b"GTAGCTGATCGA"); // 140 == 'C'
         let fa33 = write_multi_contig_fasta(dir.path(), "m_w33", &[("chr1", &ref33)]);
         let bam33 = dir.path().join("m_w33.bam");
@@ -12769,7 +12725,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam33, &[("chr1", ref33.len())], recs).expect("m_w33");
         }
 
-        let mut ref34 = non_rep(0x3535_0003_2026_3333, 220);
+        let mut ref34 = non_rep_ref(0x3535_0003_2026_3333, 220);
         ref34[97..110].copy_from_slice(b"GCTAAGAAGCTGA");
         let fa34 = write_multi_contig_fasta(dir.path(), "m_w34", &[("chr1", &ref34)]);
         let bam34 = dir.path().join("m_w34.bam");
@@ -12817,7 +12773,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam34, &[("chr1", ref34.len())], recs).expect("m_w34");
         }
 
-        let mut ref35 = non_rep(0x3636_0004_2026_4444, 220);
+        let mut ref35 = non_rep_ref(0x3636_0004_2026_4444, 220);
         ref35[107..117].copy_from_slice(b"CGATCAGCTA");
         let fa35 = write_multi_contig_fasta(dir.path(), "m_w35", &[("chr1", &ref35)]);
         let bam35_t = dir.path().join("m_w35_t.bam");
@@ -12896,7 +12852,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam35_n, &[("chr1", ref35.len())], rn).expect("m_w35_n");
         }
 
-        let mut ref36 = non_rep(0x3737_0005_2026_5555, 220);
+        let mut ref36 = non_rep_ref(0x3737_0005_2026_5555, 220);
         ref36[146..158].copy_from_slice(b"CTGTCGATACGA"); // 150=='T', 151..=153=="CGA"
         let fa36 = write_multi_contig_fasta(dir.path(), "m_w36", &[("chr1", &ref36)]);
         let bam36 = dir.path().join("m_w36.bam");
@@ -12957,7 +12913,7 @@ mod vcf_all_alleles_and_compat_off {
             write_multi_contig_bam(&bam36, &[("chr1", ref36.len())], recs).expect("m_w36");
         }
 
-        let mut ref37 = non_rep(0x3838_0006_2026_6666, 250);
+        let mut ref37 = non_rep_ref(0x3838_0006_2026_6666, 250);
         ref37[117..128].copy_from_slice(b"GCAAAAAATCG");
         ref37[207..218].copy_from_slice(b"CTGGGGGGATC");
         let fa37 = write_multi_contig_fasta(dir.path(), "m_w37", &[("chr1", &ref37)]);
@@ -13819,7 +13775,7 @@ mod vcf_all_alleles_and_compat_off {
         // where matched normal carries a single low-quality noise observation (`VD=1`, `Q15 < 22.5`,
         // `AF < 2 * lofreq`, zeroed in place by `vtc.is_noise(base_qual, lofreq)`).
         let (fa55, bam55_t, bam55_n) = {
-            let ref55 = non_rep(0x5656_0199, 450);
+            let ref55 = non_rep_ref(0x5656_0199, 450);
             let fa55 = write_multi_contig_fasta(dir.path(), "m_w55", &[("chr17", &ref55)]);
             let mut t_recs: Vec<RecordBuf> = Vec::new();
             let mut n_recs: Vec<RecordBuf> = Vec::new();
@@ -22524,6 +22480,7 @@ mod vcf_all_alleles_and_compat_off {
             && sb_raw_bam.is_file()
             && spe_bed.is_file())
         {
+            eprintln!("SKIP: requires scratch/g4");
             return;
         }
 
@@ -22951,6 +22908,7 @@ mod vcf_all_alleles_and_compat_off {
             && colo_s1b_t.is_file()
             && colo_s1c_t.is_file())
         {
+            eprintln!("SKIP: requires scratch/g4");
             return;
         }
 

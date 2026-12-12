@@ -492,6 +492,11 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
     // bad variants (-D debug column)
     let mut bad_vars: Vec<(Option<Variant>, String)> = Vec::new();
     let preserve_shifted_ref = config.pileup && config.compat.pileup_preserve_shifted_ref;
+    // Allele identity (vref_list, GDAMP, bad-variant marking) keys symbolic SVs by
+    // (end, SvTag) whenever the compat fixes are on; `--vcf-all-alleles` only affects
+    // VCF row selection (see `amplicon_select_vcf_rows_for_config`).
+    let multi_sv =
+        config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
     let dedup_same_pos_sw29 = !config.pileup && refresh_vt && !do_left_align;
     let mut pos_out: Vec<AmpliconVariant> = Vec::new();
 
@@ -513,7 +518,6 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
         pos_out.clear();
 
         let mut maxcov: i32 = 0;
-        let mut maxaf: f64 = 0.0;
 
         for (amplicon_number, amp_region_item) in amplicon_regions {
             let amplicon_number = *amplicon_number;
@@ -548,9 +552,6 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                                 amplicon_number,
                                 amp_region,
                             );
-                            if tv.frequency > maxaf {
-                                maxaf = tv.frequency;
-                            }
                             gvs.push((tv, amplicon_number));
                             good_vars.push(tv);
                         }
@@ -679,7 +680,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 return Ok(());
             }
         } else {
-            fill_vref_list_into(&gvs, &mut vref_list);
+            fill_vref_list_into(&gvs, &mut vref_list, multi_sv);
         }
 
         // Detect amplicon bias (AmpliconPostProcessModule.java:135-137)
@@ -734,7 +735,8 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
             let good_variants: &[(&Variant, usize)] = if use_gcnt { &gcnt_buf } else { &gvs };
 
             // Count how many amplicons support this variant (initialGvscnt)
-            let initial_gvscnt = count_variant_on_amplicons(max_var, &good_variants_on_amp);
+            let initial_gvscnt =
+                count_variant_on_amplicons(max_var, &good_variants_on_amp, multi_sv);
             let mut current_gvscnt = initial_gvscnt;
 
             // Compute bad variants: amplicons where this variant is not good but falls
@@ -749,7 +751,8 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                         continue;
                     }
                     let is_in_goodmap = good_variants_on_amp.get(&amp_num).is_some_and(|vars| {
-                        vars.iter().any(|tv| same_amplicon_allele(tv, max_var))
+                        vars.iter()
+                            .any(|tv| same_amplicon_allele(tv, max_var, multi_sv))
                     });
                     if is_in_goodmap {
                         continue;
@@ -852,7 +855,7 @@ pub(crate) fn amplicon_post_process_streaming_with_ref<
                 let mut merged_ps = crate::variations::PhaseSetCounts::new();
                 let mut sum_hp_reads: u32 = 0;
                 for &(gv, _) in &gvs {
-                    if same_amplicon_allele(gv, max_var) {
+                    if same_amplicon_allele(gv, max_var, multi_sv) {
                         sum_f1 = sum_f1.saturating_add(gv.f1r2.max(0) as u64);
                         sum_f2 = sum_f2.saturating_add(gv.f2r1.max(0) as u64);
                         sum_dup = sum_dup.saturating_add(u64::from(gv.duplex_cnt));
@@ -1277,45 +1280,30 @@ fn amplicon_select_vcf_rows_inner(
     // bucket rows by the RAW .var start column, stable af-desc sort per bucket,
     // emit only the top row ($ALL = 1 without -A). Under `--compat=off` / `--preset`
     // (`F-05`), symbolic SVs additionally sub-key by `(end_pos, SvTag)`.
-    let mut buckets: BTreeMap<crate::SingleAlleleBucketKey, AmpliconVariant> = BTreeMap::new();
-    for av in results {
-        let v_af =
-            crate::types::round_half_even_compat(av.variant.frequency, 4, exact_binary_half_even);
-        let bkey = crate::single_allele_bucket_key(
-            av.variant.start_pos,
-            av.variant.symbolic_sv_discriminant(),
-            &av.variant.var_allele,
-            multi_sv,
-        );
-        match buckets.entry(bkey) {
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(av);
-            }
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                let cur = &e.get().variant;
-                let cur_af =
-                    crate::types::round_half_even_compat(cur.frequency, 4, exact_binary_half_even);
-                let nonref_beats_zero_ref = prefer_nonref_zero
-                    && v_af == 0.0
-                    && cur_af == 0.0
-                    && av.variant.pos_coverage > 0
-                    && av.variant.ref_allele != av.variant.var_allele
-                    && cur.pos_coverage == 0
-                    && cur.ref_allele == cur.var_allele;
-                if v_af > cur_af || nonref_beats_zero_ref {
-                    e.insert(av);
-                }
-            }
-        }
-    }
-    buckets.into_values().collect()
+    crate::select_vcf_rows(
+        results,
+        exact_binary_half_even,
+        prefer_nonref_zero,
+        |av| &av.variant,
+        |av| {
+            crate::single_allele_bucket_key(
+                av.variant.start_pos,
+                av.variant.symbolic_sv_discriminant(),
+                &av.variant.var_allele,
+                multi_sv,
+            )
+        },
+    )
 }
 
+/// Same ref+var allele, plus the symbolic-SV discriminant when `multi_sv` is active
+/// (matching VCF bucketing); v1.8.3 compares only ref+var allele.
 #[inline]
-fn same_amplicon_allele(a: &Variant, b: &Variant) -> bool {
+fn same_amplicon_allele(a: &Variant, b: &Variant, multi_sv: bool) -> bool {
     a.ref_allele == b.ref_allele
         && a.var_allele == b.var_allele
-        && (!b.var_allele.starts_with('<')
+        && (!multi_sv
+            || !b.var_allele.starts_with('<')
             || a.symbolic_sv_discriminant() == b.symbolic_sv_discriminant())
 }
 
@@ -1324,11 +1312,16 @@ fn same_amplicon_allele(a: &Variant, b: &Variant) -> bool {
 ///
 /// Ports `AmpliconPostProcessModule.fillVrefList()`.
 #[cfg(test)]
-fn fill_vref_list<'a, V: Borrow<Variant>, T>(gvs: &'a [(V, T)]) -> Vec<&'a Variant> {
+fn fill_vref_list<'a, V: Borrow<Variant>, T>(
+    gvs: &'a [(V, T)],
+    multi_sv: bool,
+) -> Vec<&'a Variant> {
     let mut vref_list: Vec<&'a Variant> = Vec::new();
     for (variant, _region_str) in gvs {
         let variant = variant.borrow();
-        let already_added = vref_list.iter().any(|v| same_amplicon_allele(v, variant));
+        let already_added = vref_list
+            .iter()
+            .any(|v| same_amplicon_allele(v, variant, multi_sv));
         if !already_added {
             vref_list.push(variant);
         }
@@ -1336,29 +1329,37 @@ fn fill_vref_list<'a, V: Borrow<Variant>, T>(gvs: &'a [(V, T)]) -> Vec<&'a Varia
     vref_list
 }
 
-fn fill_vref_list_into<'v, T>(gvs: &[(&'v Variant, T)], vref_list: &mut Vec<&'v Variant>) {
+fn fill_vref_list_into<'v, T>(
+    gvs: &[(&'v Variant, T)],
+    vref_list: &mut Vec<&'v Variant>,
+    multi_sv: bool,
+) {
     vref_list.clear();
     for &(variant, _) in gvs {
-        let already_added = vref_list.iter().any(|v| same_amplicon_allele(v, variant));
+        let already_added = vref_list
+            .iter()
+            .any(|v| same_amplicon_allele(v, variant, multi_sv));
         if !already_added {
             vref_list.push(variant);
         }
     }
 }
 
-/// Count amplicons where a good variant with matching ref/var allele (and end_pos for symbolic SVs) appears.
+/// Count amplicons where a good variant with matching ref/var allele (and end_pos for symbolic SVs
+/// when `multi_sv` is active) appears.
 /// Counts at most once per amplicon so `GDAMP <= TLAMP` always holds (`F-09`).
 ///
 /// Ports `AmpliconPostProcessModule.countVariantOnAmplicons()`.
 fn count_variant_on_amplicons<V: Borrow<Variant>>(
     vref: &Variant,
     good_variants_on_amp: &BTreeMap<usize, Vec<V>>,
+    multi_sv: bool,
 ) -> i32 {
     let mut gvscnt: i32 = 0;
     for variants in good_variants_on_amp.values() {
         if variants
             .iter()
-            .any(|variant| same_amplicon_allele(variant.borrow(), vref))
+            .any(|variant| same_amplicon_allele(variant.borrow(), vref, multi_sv))
         {
             gvscnt = gvscnt.saturating_add(1);
         }
@@ -1768,6 +1769,10 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
 ) {
     let exact_tie = config.compat.exact_binary_half_even;
     let canonical_sv_anchoring = config.compat.canonical_sv_vcf_anchoring;
+    // Allele identity for GDAMP / concordance; `--vcf-all-alleles` only affects VCF
+    // row selection (`amplicon_select_vcf_rows_for_config`).
+    let multi_sv =
+        config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
     let skip_eq_non_pileup = !config.pileup && config.compat.sanitize_iupac_alt_alleles;
     let refresh_vt = config.compat.recompute_vartype_after_adj_complex;
     let do_left_align = crate::variations::canonical_left_align_enabled(config);
@@ -2117,7 +2122,7 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
 
         for cand in best_by_desc.values() {
             let rep_var = cand.var;
-            let gdamp = count_variant_on_amplicons(rep_var, &good_variants_on_amp);
+            let gdamp = count_variant_on_amplicons(rep_var, &good_variants_on_amp, multi_sv);
             let rep_eff_start = paired_amp_effective_start(
                 rep_var.start_pos,
                 rep_var.end_pos,
@@ -2132,9 +2137,10 @@ fn aggregate_sample_amplicon_positions<R: Borrow<Region>, C: AsRef<[(usize, R)]>
                 if config.pileup && rep_var.ref_allele == rep_var.var_allele {
                     continue;
                 }
-                let is_in_goodmap = good_variants_on_amp
-                    .get(&amp_num)
-                    .is_some_and(|vars| vars.iter().any(|tv| same_amplicon_allele(tv, rep_var)));
+                let is_in_goodmap = good_variants_on_amp.get(&amp_num).is_some_and(|vars| {
+                    vars.iter()
+                        .any(|tv| same_amplicon_allele(tv, rep_var, multi_sv))
+                });
                 if is_in_goodmap {
                     continue;
                 }
@@ -2411,6 +2417,12 @@ mod tests {
         v.end_pos = pos;
         v.total_pos_cov = 100;
         v.pos_coverage = 10;
+        v
+    }
+
+    fn ins_variant(svlen: i32) -> Variant {
+        let mut v = make_good_variant(150, "A", "<INS>", 0.10);
+        v.genotype = Some(format!("A/<INS{svlen}>"));
         v
     }
 
@@ -2777,7 +2789,7 @@ mod tests {
                 "chr1:100-200".to_string(),
             ),
         ];
-        let vref_list = fill_vref_list(&gvs);
+        let vref_list = fill_vref_list(&gvs, false);
         // A>G appears twice but should be deduplicated (keep first = highest freq)
         assert_eq!(vref_list.len(), 2);
         assert_eq!(vref_list[0].var_allele, "G");
@@ -2789,7 +2801,7 @@ mod tests {
         let v_at = make_good_variant(150, "A", "T", 0.22);
         let v_ins = make_good_variant(150, "A", "ACC", 0.11);
         let borrowed_gvs = vec![(&v_ag_hi, 0usize), (&v_at, 1), (&v_ag_lo, 2), (&v_ins, 0)];
-        let borrowed_vrefs = fill_vref_list(&borrowed_gvs);
+        let borrowed_vrefs = fill_vref_list(&borrowed_gvs, false);
         assert_eq!(borrowed_vrefs.len(), 3);
         assert_eq!(borrowed_vrefs[0].var_allele, "G");
         assert_eq!(borrowed_vrefs[0].frequency, 0.35);
@@ -2805,19 +2817,36 @@ mod tests {
         good_variants_on_amp.insert(2, vec![make_good_variant(150, "A", "T", 0.08)]);
 
         let vref = make_good_variant(150, "A", "G", 0.12);
-        assert_eq!(count_variant_on_amplicons(&vref, &good_variants_on_amp), 2);
+        assert_eq!(
+            count_variant_on_amplicons(&vref, &good_variants_on_amp, false),
+            2
+        );
 
         let vref_t = make_good_variant(150, "A", "T", 0.08);
         assert_eq!(
-            count_variant_on_amplicons(&vref_t, &good_variants_on_amp),
+            count_variant_on_amplicons(&vref_t, &good_variants_on_amp, false),
             1
         );
 
         let mut borrowed_on_amp: BTreeMap<usize, Vec<&Variant>> = BTreeMap::new();
         borrowed_on_amp.insert(0, vec![&vref]);
         borrowed_on_amp.insert(2, vec![&vref, &vref_t]);
-        assert_eq!(count_variant_on_amplicons(&vref, &borrowed_on_amp), 2);
-        assert_eq!(count_variant_on_amplicons(&vref_t, &borrowed_on_amp), 1);
+        assert_eq!(
+            count_variant_on_amplicons(&vref, &borrowed_on_amp, false),
+            2
+        );
+        assert_eq!(
+            count_variant_on_amplicons(&vref_t, &borrowed_on_amp, false),
+            1
+        );
+    }
+
+    #[test]
+    fn default_profile_ignores_symbolic_end_when_deduping_amplicon_alleles() {
+        let a = ins_variant(120);
+        let b = ins_variant(360);
+        assert!(same_amplicon_allele(&a, &b, false));
+        assert!(!same_amplicon_allele(&a, &b, true));
     }
 
     #[test]

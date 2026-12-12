@@ -2382,7 +2382,10 @@ impl Vars {
                 return Some(v);
             }
         }
-        self.variants.iter().rfind(|v| v.description == desc)
+        self.variants.iter().rfind(|v| {
+            crate::count!(VarDescComparisons);
+            v.description == desc
+        })
     }
 
     /// Update an existing variant matching `desc` in place without inserting into an
@@ -2392,7 +2395,10 @@ impl Vars {
         if let Some(slot) = self.var_desc_to_variant.get_mut(desc) {
             *slot = updated.clone();
         }
-        if let Some(item) = self.variants.iter_mut().rfind(|v| v.description == desc) {
+        if let Some(item) = self.variants.iter_mut().rfind(|v| {
+            crate::count!(VarDescComparisons);
+            v.description == desc
+        }) {
             *item = updated;
         }
     }

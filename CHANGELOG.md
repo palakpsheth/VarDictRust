@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Deprecated
+
+- Deprecated (removal planned for `2.0`) the uncalled public API helpers in `vardictrust-core`: `sv::filter_all_sv_structures` (use `filter_all_sv_structures_with_config`), `output::vcf::load_contigs` (contig lengths are resolved internally by the VCF writer via `load_contigs_checked`), and `config::parse_java_number_u8` (use `parse_java_number_u32` or `parse_java_number_usize` with `try_from`). These remain as thin wrappers so `1.x` stays semver-compatible.
+
+### Removed
+
+- Removed the `get_output_writer` alias (use `create_output_writer`). This is acceptable in `1.x` because it had been deprecated since `1.0.10`.
+- Removed the unused direct `log` dependency from the `vardictrust` binary crate.
+
 ## [1.3.0] - 2026-12-09
 
 ### Added

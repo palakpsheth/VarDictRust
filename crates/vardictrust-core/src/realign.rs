@@ -50,6 +50,7 @@ pub(crate) fn btree_range_inclusive<K: Ord + Copy, V>(
     .flatten()
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn btree_range_mut_inclusive<K: Ord + Copy, V>(
     map: &mut BTreeMap<K, V>,
@@ -3978,6 +3979,9 @@ fn realignlgdel_with_split_origin(
     }
 
     // Work on 3' clipped reads
+    // Ports VariationRealigner.java:1201 `svcov = 0;`: the 5' phase's SV coverage must not
+    // leak into the 3' phase's `svcov == 0` removal check or `svcov > tv_cnt` factor.
+    svcov = 0;
     let mut tmp3 = Vec::new();
     for (&p, sc) in btree_range_inclusive(soft_clips_3_end, min_clip_pos, max_clip_pos) {
         tmp3.push((p, sc.variation.cnt));
@@ -4599,7 +4603,10 @@ pub fn realignlgins30(
                     );
                 }
                 let tmp = join_ref_int(reference, chr, p3, p5.saturating_sub(1));
-                let p3_minus_p5 = p3.saturating_sub(p5);
+                // Ports VariationRealigner.java:1478-1486: Java keeps the sign of `p3 - p5`
+                // for both the `"^"` key and the negative `substr` index; both coordinates
+                // are non-negative so plain subtraction cannot overflow.
+                let p3_minus_p5 = p3 - p5;
                 if tmp.len() > ins.len() {
                     ins_str = format!("{}^{}", p3_minus_p5, String::from_utf8_lossy(&ins));
                     bi = p3;
@@ -6837,6 +6844,13 @@ fn partial_pipeline_inner(
     );
     parser.split_parent_start = split_parent_bounds.0;
     parser.split_parent_end = split_parent_bounds.1;
+    // htsjdk `SamView.queryOverlapping(chr, tts, tte)` (the Java partial pipeline) is 1-based
+    // inclusive, so the 0-based query start is `tts - 1`. Key-bounds callers already pass
+    // `sub_lo - 1` (0-based), so their `tts` is used as-is.
+    let query_start = match key_bounds_1based {
+        Some(_) => tts.max(0),
+        None => tts.max(1).saturating_sub(1),
+    };
     for (idx, bam) in bams.iter().enumerate() {
         preprocessor.reset_for_next_bam();
         parser.reset_for_next_bam();
@@ -6844,7 +6858,7 @@ fn partial_pipeline_inner(
         let mut feed = crate::bam::query_region_iter_with_prefilter(
             bam_path,
             chr,
-            Pos0(tts.max(0) as u32),
+            Pos0(query_start as u32),
             Pos0(tte.max(0) as u32),
             config,
             crate::bam::BamPreFilter::from_config(config),
@@ -16610,6 +16624,275 @@ mod tests {
             cov_seq.get(&195).copied(),
             Some(2),
             "pos 195 must not be double-counted across Call 1 and Call 2"
+        );
+    }
+
+    /// Finding 6: `realignlgins30` `p5 > p3` complex-deletion branch must keep Java's negative
+    /// `p3 - p5` key. Ports `VariationRealigner.java:1478-1481`
+    /// (`ins = (p3 - p5) + "^" + ins`, `bi = p3`): with `p3 = 100`, `p5 = 130` the reference span
+    /// `joinRef(ref, 100, 129)` is 30 bp while the stitched insertion is 16 bp, so
+    /// `tmp.length() > ins.length()` and the key must be `-30^...`, never `0^...`.
+    #[test]
+    fn lgins30_deletion_branch_keeps_negative_key() {
+        let ref_len = 400usize;
+        let motif = b"ACGTACGTAGCTAGCTTGCAACGTTAGCATGC";
+        let ref_seq: Vec<u8> = (0..ref_len).map(|i| motif[i % motif.len()]).collect();
+        let mut reference = Reference::new();
+        reference.loaded_regions.push(LoadedRegion {
+            chr: "chr1".to_string(),
+            sequence_start: 1,
+            sequence_end: ref_len as u32,
+        });
+        reference.region_sequences.push(ref_seq);
+        let region = crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: Pos1(1),
+            end: Pos1(ref_len as u32),
+            gene: String::new(),
+            amplicon: None,
+        };
+        let config = crate::config::Config::default();
+
+        // `find_35_match` pairs seq5 = reverse(seq3) perfectly at i = 0, j = 1
+        // (score 16, matched_3_end = 1, matched_5_end = 0), so smscore = 8 and
+        // ins = seq3[0..8] + reverse(seq5[0..8]) = "ACGTACGTACGTACGT" (16 bp).
+        let seq3 = b"ACGTACGTACGTACGT".to_vec();
+        let seq5 = reverse(&seq3);
+        let mk = |seq: &[u8], cnt: i32| {
+            let mut sc = Sclip::new();
+            sc.variation.cnt = cnt;
+            sc.sequence = Some(seq.to_vec());
+            sc
+        };
+        let mut sc5 = BTreeMap::new();
+        sc5.insert(130, mk(&seq5, 6));
+        let mut sc3 = BTreeMap::new();
+        sc3.insert(100, mk(&seq3, 6));
+
+        let mut non_ins = crate::javamap::JavaHashMap::new();
+        let mut ins = crate::javamap::JavaHashMap::new();
+        let mut cov = rustc_hash::FxHashMap::default();
+        realignlgins30(
+            None,
+            &mut reference,
+            "chr1",
+            ref_len as u32,
+            &region,
+            &config,
+            &mut non_ins,
+            &mut ins,
+            &mut cov,
+            &mut sc5,
+            &mut sc3,
+            150,
+        );
+
+        let entry = non_ins
+            .get(&100)
+            .expect("p5 > p3 deletion branch anchors at bi = p3 = 100");
+        assert!(
+            entry.map.get("-30^ACGTACGTACGTACGT").is_some(),
+            "p3 - p5 must stay negative like Java: expected '-30^ACGTACGTACGTACGT', got {:?}",
+            entry.map.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            entry.map.get("0^ACGTACGTACGTACGT").is_none(),
+            "saturating_sub collapses the sign and must not produce '0^...'"
+        );
+    }
+
+    /// Finding 7: the mate-window query must start at the 0-based coordinate of 1-based `tts`
+    /// (`Pos0(tts - 1)`), matching htsjdk `SamView.queryOverlapping(chr, tts, tte)` which is
+    /// 1-based inclusive. Real read `A00733:738:HV5TMDSX7:1:1264:2040:10222`
+    /// (`chr1:1742907`, `151M`, `NM:i:0`) from the NIST GIAB HG008 slice ends exactly at
+    /// `tts = 1743057`; querying from `Pos0(1743057)` drops it, so its base at `tts` is never piled.
+    #[test]
+    fn mate_window_includes_read_ending_at_tts() {
+        use noodles::sam::alignment::io::Write as _;
+
+        // Perfect-match read (NM:i:0, MD:Z:151), so the read's own bases ARE the reference
+        // over its 151 bp alignment span.
+        let read_seq = b"AAGGGTCAGGTGGACTAACTTGGCTAAATGAAGAATTCTGTTTCACCAAAGTACACTACAAAGTGGGCCAGGCGCAGTGGCTCATGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGTGGGCGGATCACTTGAGGTCGGGAGCTCGAGACC";
+        let read_start_1based = 1_742_907;
+        let read_end_1based = read_start_1based + 151 - 1; // 1743057
+        assert_eq!(read_seq.len(), 151);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sam_txt = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1744000\n\
+             A00733:738:HV5TMDSX7:1:1264:2040:10222\t163\tchr1\t{read_start_1based}\t60\t151M\t=\t1743117\t361\t{}\t{}\n",
+            String::from_utf8_lossy(read_seq),
+            "I".repeat(151)
+        );
+        let mut rdr = noodles::sam::io::Reader::new(std::io::Cursor::new(sam_txt.as_bytes()));
+        let hdr = rdr.read_header().unwrap();
+        let bam_path = dir.path().join("hg008_read_ending_at_tts.bam");
+        let mut bw = noodles::bam::io::Writer::new(std::fs::File::create(&bam_path).unwrap());
+        bw.write_header(&hdr).unwrap();
+        for res in rdr.records() {
+            let rec = res.unwrap();
+            bw.write_alignment_record(&hdr, &rec).unwrap();
+        }
+        bw.try_finish().unwrap();
+        let noodles::bam::Index::Bai(bai) = noodles::bam::fs::index(&bam_path).unwrap() else {
+            panic!("expected BAI");
+        };
+        noodles::bam::bai::fs::write(bam_path.with_extension("bam.bai"), &bai).unwrap();
+        let bams = vec![bam_path.to_string_lossy().into_owned()];
+
+        let mut reference = Reference::new();
+        reference.loaded_regions.push(LoadedRegion {
+            chr: "chr1".to_string(),
+            sequence_start: read_start_1based as u32,
+            sequence_end: read_end_1based as u32,
+        });
+        reference.region_sequences.push(read_seq.to_vec());
+        reference
+            .reference_sequences
+            .insert("chr1".to_string(), read_seq.to_vec());
+        let region = crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: Pos1(read_start_1based as u32),
+            end: Pos1(read_end_1based as u32 + 100),
+            gene: String::new(),
+            amplicon: None,
+        };
+        let config = crate::config::Config::default();
+        let mut cov = rustc_hash::FxHashMap::default();
+        partial_pipeline_inner(
+            Some(&bams),
+            "chr1",
+            read_end_1based,
+            read_end_1based + 43,
+            None,
+            (None, None),
+            &mut reference,
+            &config,
+            &region,
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut cov,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+            &mut rustc_hash::FxHashSet::default(),
+            150,
+        )
+        .unwrap();
+        assert!(
+            cov.get(&read_end_1based).copied().unwrap_or(0) >= 1,
+            "read ending exactly at 1-based tts must be queried and piled at tts, got cov[{}] = {:?}",
+            read_end_1based,
+            cov.get(&read_end_1based)
+        );
+    }
+
+    /// Finding 20: `realignlgdel` must reset `svcov` before the 3' loop
+    /// (ports `VariationRealigner.java:1201 svcov = 0;`). A 5' clip that marks an SV
+    /// leaves `svcov > 0`; a weak 3' clip (`cnt == min_reads`, no SV support) must then
+    /// remove a pre-existing SV entry at its breakpoint. Without the reset the stale
+    /// `svcov` suppresses `VariationMap::remove_sv`.
+    #[test]
+    fn svcov_resets_before_3prime_phase() {
+        let ref_len = 1000usize;
+        // Deterministic xorshift64 reference: aperiodic so `find_bp` cannot lock onto a
+        // periodic motif across the 5' clip window.
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next_base = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            b"ACGT"[(state % 4) as usize]
+        };
+        let ref_seq: Vec<u8> = (0..ref_len).map(|_| next_base()).collect();
+        let mut reference = Reference::new();
+        reference.loaded_regions.push(LoadedRegion {
+            chr: "chr1".to_string(),
+            sequence_start: 1,
+            sequence_end: ref_len as u32,
+        });
+        reference.region_sequences.push(ref_seq.clone());
+        reference
+            .reference_sequences
+            .insert("chr1".to_string(), ref_seq.clone());
+
+        // 5' clip: find_bp fails (> indel_size away) but find_match succeeds at ref[130..150],
+        // so mark_sv runs and matches the pre-seeded `svfdel` SV -> svcov > 0.
+        let p5 = 300;
+        let match_lo = 130usize; // 0-based offset; 1-based 131
+        let seq5: Vec<u8> = ref_seq[match_lo..match_lo + 20]
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        // find_match reverses the 5' consensus back to ref[130..150] and derives
+        // bp = seed_start_1based + len - 1 = 131 + 20 - 1 = 150, then the caller does bp += 1.
+        reference.seed.insert(
+            ref_seq[match_lo..match_lo + 17].to_vec(),
+            vec![match_lo as u32 + 1],
+        );
+
+        let mut sc5 = Sclip::new();
+        sc5.variation.cnt = 5;
+        sc5.sequence = Some(seq5);
+        let mut soft_clips_5_end = BTreeMap::new();
+        soft_clips_5_end.insert(p5, sc5);
+
+        // 3' clip: exact reference match at p3 + 5 so find_bp succeeds (bp = p3 + 5) and the
+        // weak clip reaches the removal check with cnt == min_reads.
+        let p3: i32 = 500;
+        let p3u = p3 as usize;
+        let mut sc3 = Sclip::new();
+        sc3.variation.cnt = 2; // == Config::default().min_reads
+        sc3.sequence = Some(ref_seq[p3u + 5..p3u + 25].to_vec());
+        let mut soft_clips_3_end = BTreeMap::new();
+        soft_clips_3_end.insert(p3, sc3);
+
+        // SV supporting the 5' clip's mark_sv(bp = 151, p = 300) overlap test.
+        let mut sv = Sclip::new();
+        sv.start = 200;
+        sv.mstart = 250;
+        sv.end = 280;
+        sv.mend = 250;
+        sv.variation.cnt = 5;
+        let mut svfdel = vec![sv];
+        let mut svrdel = Vec::new();
+
+        // Pre-existing SV entry at the 3' breakpoint (bp = p3 after `bp = p`).
+        let mut non_ins = crate::javamap::JavaHashMap::new();
+        crate::variations::VariationMap::get_sv(&mut non_ins, p3);
+
+        let region = crate::regions::Region {
+            chr: "chr1".to_string(),
+            start: Pos1(100),
+            end: Pos1(900),
+            gene: String::new(),
+            amplicon: None,
+        };
+        let config = crate::config::Config::default();
+        realignlgdel(
+            None,
+            &mut reference,
+            "chr1",
+            ref_len as u32,
+            &region,
+            &config,
+            &mut non_ins,
+            &mut crate::javamap::JavaHashMap::new(),
+            &mut rustc_hash::FxHashMap::default(),
+            &mut soft_clips_5_end,
+            &mut soft_clips_3_end,
+            150,
+            &mut svfdel,
+            &mut svrdel,
+            &mut rustc_hash::FxHashSet::default(),
+        );
+        assert!(
+            svfdel[0].used,
+            "5' phase must have run mark_sv and matched the SV, leaving svcov > 0"
+        );
+        assert!(
+            non_ins.get(&p3).is_none_or(|e| e.sv.is_none()),
+            "svcov must reset before the 3' loop: weak 3' clip must remove the SV entry at {p3}"
         );
     }
 }
