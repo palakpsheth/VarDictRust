@@ -13927,7 +13927,7 @@ mod vcf_all_alleles_and_compat_off {
         // paired tumor `pSTD` tag, which only `--compat=off` suppresses when
         // `vcf_pstd_filter = false`.
         let (fa57, bam57_t, bam57_n) = {
-            let ref57 = non_rep(0x5757_0220, 300);
+            let ref57 = non_rep_ref(0x5757_0220, 300);
             let fa57 = write_multi_contig_fasta(dir.path(), "m_w57", &[("chr17", &ref57)]);
             let mk_pair_rec = |name: &str, rev: bool, alt: bool| -> RecordBuf {
                 let mut seq = ref57[99..189].to_vec();
