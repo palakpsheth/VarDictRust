@@ -809,8 +809,8 @@ mod tests {
         assert!(saw_methylation, "missing --methylation on Cli");
         assert!(saw_hotspot, "missing --hotspot on Cli");
         assert_eq!(
-            non_pos, 95,
-            "expected 95 non-positional CLI flags + 1 positional BED = 96"
+            non_pos, 96,
+            "expected 96 non-positional CLI flags + 1 positional BED = 97"
         );
 
         let mut man_buf = Vec::new();
