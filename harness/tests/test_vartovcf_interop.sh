@@ -79,7 +79,7 @@ assert_monotonic() { # <var> <label>
 # Assert non-decreasing Start per contig for positive rows; pos-0 companion rows are
 # deliberately ordered at origin_pos while printing Start=0, so they are exempt.
 assert_monotonic_positive() { # <var> <label>
-  awk -F'\t' 'NR > 1 && $4 > 0 {
+  awk -F'\t' '$4 > 0 {
       if ($3 == prevc && $4 < prev) { bad++; printf "%s:%s after %s\n", $3, $4, prev > "/dev/stderr" }
       prevc = $3; prev = $4
     } END { exit bad > 0 }' "$1" \
