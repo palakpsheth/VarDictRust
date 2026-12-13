@@ -1471,7 +1471,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(data.get("schema_version"), 2)
         self.assertEqual(data.get("prebake_pods"), ["P0", "P1"])
         items = data.get("items", [])
-        self.assertEqual(len(items), 1291)
+        self.assertEqual(len(items), 1393)
         item_ids = {it["id"] for it in items}
         self.assertFalse(
             any("/genome-stratifications/v3.5/" in u for it in items for u in (it.get("urls") or [])),
@@ -1488,6 +1488,7 @@ class TestPlane0Conveyor(unittest.TestCase):
             "P0_SOC_HG008_Ultima_ppmSeq_T_featuremap_parquet",
             "P0_SOC_HG008_NIH_minda_ensemble_vcf",
             "P0_SOC_HG008_UCLA_ND_Mutect2_SNV_vcf",
+            "P0_C06D4_PMC8760696_MOESM10_xlsx",
         ):
             self.assertIn(required_p0, item_ids)
         for dropped in (
@@ -1512,6 +1513,27 @@ class TestPlane0Conveyor(unittest.TestCase):
         for p8_pass_id in ("P8_C03D1_HG008_BCM_ILMN_p2", "P8_C03D1_HG008_BCM_ILMN_p13"):
             rec = next(it for it in items if it["id"] == p8_pass_id)
             self.assertEqual(rec.get("retain_until_pod"), "P8")
+        c06d4_items = [it for it in items if it.get("dataset_id") == "C06-D4"]
+        self.assertEqual(len(c06d4_items), 111)
+        c06d4_prjna754 = {
+            it["sra_accession"]
+            for it in c06d4_items
+            if it["dest"].startswith("a1_cram/C06-D4_MPN_SRR154615")
+        }
+        self.assertEqual(len(c06d4_prjna754), 10)
+        c06d4_calr_pos = {it["sra_accession"] for it in c06d4_items if "_CALRpos_" in it["id"]}
+        self.assertEqual(len(c06d4_calr_pos), 41)
+        c06d4_calr_wt = {it["sra_accession"] for it in c06d4_items if "_CALRwt_JAK2pos_" in it["id"]}
+        self.assertEqual(len(c06d4_calr_wt), 60)
+        truth_dir = STUDY_DIR / "config" / "truth"
+        for truth_name, min_lines in (
+            ("c06d4_prjna754686_pmc8760696_truth.tsv", 29),
+            ("c06d4_prjna754686_moesm10_grch38.bed", 218),
+            ("c06d4_wroclaw_ampliseq_calr_cohort.tsv", 102),
+        ):
+            tpath = truth_dir / truth_name
+            self.assertTrue(tpath.exists(), f"Missing tracked truth file: {tpath}")
+            self.assertGreaterEqual(len(tpath.read_text(encoding="utf-8").splitlines()), min_lines, truth_name)
         c08d3_itd = {it["sra_accession"] for it in items if it.get("dataset_id") == "C08-D3" and "ITDpos" in it["id"]}
         self.assertEqual(len(c08d3_itd), 114)
         c08d3_wt = {it["sra_accession"] for it in items if it.get("dataset_id") == "C08-D3" and "_WT_" in it["id"]}
@@ -1528,7 +1550,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertTrue(v_ok, v_rep)
         self.assertEqual(v_rep["primary_datasets_covered"], 72)
-        self.assertEqual(v_rep["total_items"], 1291)
+        self.assertEqual(v_rep["total_items"], 1393)
 
     def test_12_plane0_v130_recipe_hardening_mm2_hisat2_demux_fgumi_and_per_contig_cram(self):
         sandbox = self.mod.StudySandboxEnv(self.td_path / "v130_hardening_cache")

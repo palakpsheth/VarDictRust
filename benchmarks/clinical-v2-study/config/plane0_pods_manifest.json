@@ -5389,6 +5389,21 @@
       "md5": "410ef504fbff6249cf5c46a0511123e5"
     },
     {
+      "id": "P0_C06D4_PMC8760696_MOESM10_xlsx",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/PRJNA754686_MOESM10_ESM.xlsx",
+      "urls": [
+        "https://static-content.springer.com/esm/art%3A10.1186%2Fs12920-021-01145-0/MediaObjects/12920_2021_1145_MOESM10_ESM.xlsx"
+      ],
+      "est_dest_bytes": 140078,
+      "est_tmp_bytes": 140078,
+      "est_duration_sec": 5,
+      "md5": "b031eeae5f1cf12702baeb2f7bcf7176"
+    },
+    {
       "id": "P1_C04D1_HCC1395BL_bai",
       "pod_id": "P1",
       "dataset_id": "C04-D1",
@@ -8623,6 +8638,1622 @@
       "est_tmp_bytes": 122883357,
       "est_duration_sec": 59,
       "sra_accession": "SRR15461543",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766992",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766992.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766992/SRR32766992"
+      ],
+      "est_dest_bytes": 23762770,
+      "est_tmp_bytes": 162018890,
+      "est_duration_sec": 63,
+      "sra_accession": "SRR32766992",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766989",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766989.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766989/SRR32766989"
+      ],
+      "est_dest_bytes": 24466237,
+      "est_tmp_bytes": 166815252,
+      "est_duration_sec": 64,
+      "sra_accession": "SRR32766989",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766990",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766990.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766990/SRR32766990"
+      ],
+      "est_dest_bytes": 24927012,
+      "est_tmp_bytes": 169956900,
+      "est_duration_sec": 64,
+      "sra_accession": "SRR32766990",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766997",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766997.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766997/SRR32766997"
+      ],
+      "est_dest_bytes": 26121742,
+      "est_tmp_bytes": 178102790,
+      "est_duration_sec": 65,
+      "sra_accession": "SRR32766997",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869006",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869006.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869006/SRR30869006"
+      ],
+      "est_dest_bytes": 26131510,
+      "est_tmp_bytes": 178169384,
+      "est_duration_sec": 65,
+      "sra_accession": "SRR30869006",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869008",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869008.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869008/SRR30869008"
+      ],
+      "est_dest_bytes": 26153682,
+      "est_tmp_bytes": 178320558,
+      "est_duration_sec": 65,
+      "sra_accession": "SRR30869008",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869003",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869003.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869003/SRR30869003"
+      ],
+      "est_dest_bytes": 26266606,
+      "est_tmp_bytes": 179090496,
+      "est_duration_sec": 65,
+      "sra_accession": "SRR30869003",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766985",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766985.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766985/SRR32766985"
+      ],
+      "est_dest_bytes": 26499640,
+      "est_tmp_bytes": 180679365,
+      "est_duration_sec": 66,
+      "sra_accession": "SRR32766985",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766991",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766991.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766991/SRR32766991"
+      ],
+      "est_dest_bytes": 26559459,
+      "est_tmp_bytes": 181087221,
+      "est_duration_sec": 66,
+      "sra_accession": "SRR32766991",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869009",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869009.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869009/SRR30869009"
+      ],
+      "est_dest_bytes": 28514315,
+      "est_tmp_bytes": 194415782,
+      "est_duration_sec": 67,
+      "sra_accession": "SRR30869009",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869007",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869007.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869007/SRR30869007"
+      ],
+      "est_dest_bytes": 29831210,
+      "est_tmp_bytes": 203394616,
+      "est_duration_sec": 69,
+      "sra_accession": "SRR30869007",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766993",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766993.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766993/SRR32766993"
+      ],
+      "est_dest_bytes": 31576445,
+      "est_tmp_bytes": 215293946,
+      "est_duration_sec": 70,
+      "sra_accession": "SRR32766993",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869002",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869002.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869002/SRR30869002"
+      ],
+      "est_dest_bytes": 31928879,
+      "est_tmp_bytes": 217696905,
+      "est_duration_sec": 71,
+      "sra_accession": "SRR30869002",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766978",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766978.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766978/SRR32766978"
+      ],
+      "est_dest_bytes": 33576517,
+      "est_tmp_bytes": 228930798,
+      "est_duration_sec": 72,
+      "sra_accession": "SRR32766978",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869018",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869018.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869018/SRR30869018"
+      ],
+      "est_dest_bytes": 33757135,
+      "est_tmp_bytes": 230162284,
+      "est_duration_sec": 73,
+      "sra_accession": "SRR30869018",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766996",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766996.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766996/SRR32766996"
+      ],
+      "est_dest_bytes": 34112975,
+      "est_tmp_bytes": 232588464,
+      "est_duration_sec": 73,
+      "sra_accession": "SRR32766996",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766995",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766995.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766995/SRR32766995"
+      ],
+      "est_dest_bytes": 35116415,
+      "est_tmp_bytes": 239430105,
+      "est_duration_sec": 74,
+      "sra_accession": "SRR32766995",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869004",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869004.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869004/SRR30869004"
+      ],
+      "est_dest_bytes": 35999379,
+      "est_tmp_bytes": 245450312,
+      "est_duration_sec": 75,
+      "sra_accession": "SRR30869004",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766994",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766994.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766994/SRR32766994"
+      ],
+      "est_dest_bytes": 36040004,
+      "est_tmp_bytes": 245727297,
+      "est_duration_sec": 75,
+      "sra_accession": "SRR32766994",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869022",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869022.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869022/SRR30869022"
+      ],
+      "est_dest_bytes": 36622384,
+      "est_tmp_bytes": 249698072,
+      "est_duration_sec": 75,
+      "sra_accession": "SRR30869022",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767032",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767032.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767032/SRR32767032"
+      ],
+      "est_dest_bytes": 36717662,
+      "est_tmp_bytes": 250347696,
+      "est_duration_sec": 75,
+      "sra_accession": "SRR32767032",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766974",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766974.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766974/SRR32766974"
+      ],
+      "est_dest_bytes": 36834079,
+      "est_tmp_bytes": 251141446,
+      "est_duration_sec": 75,
+      "sra_accession": "SRR32766974",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869014",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869014.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869014/SRR30869014"
+      ],
+      "est_dest_bytes": 37132724,
+      "est_tmp_bytes": 253177664,
+      "est_duration_sec": 76,
+      "sra_accession": "SRR30869014",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767027",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767027.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767027/SRR32767027"
+      ],
+      "est_dest_bytes": 37490060,
+      "est_tmp_bytes": 255614048,
+      "est_duration_sec": 76,
+      "sra_accession": "SRR32767027",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868997",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868997.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868997/SRR30868997"
+      ],
+      "est_dest_bytes": 37764067,
+      "est_tmp_bytes": 257482272,
+      "est_duration_sec": 76,
+      "sra_accession": "SRR30868997",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869020",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869020.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869020/SRR30869020"
+      ],
+      "est_dest_bytes": 37788062,
+      "est_tmp_bytes": 257645877,
+      "est_duration_sec": 76,
+      "sra_accession": "SRR30869020",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767025",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767025.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767025/SRR32767025"
+      ],
+      "est_dest_bytes": 38304498,
+      "est_tmp_bytes": 261167030,
+      "est_duration_sec": 77,
+      "sra_accession": "SRR32767025",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766998",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766998.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766998/SRR32766998"
+      ],
+      "est_dest_bytes": 39116942,
+      "est_tmp_bytes": 266706423,
+      "est_duration_sec": 78,
+      "sra_accession": "SRR32766998",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766983",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766983.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766983/SRR32766983"
+      ],
+      "est_dest_bytes": 39274501,
+      "est_tmp_bytes": 267780686,
+      "est_duration_sec": 78,
+      "sra_accession": "SRR32766983",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869001",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869001.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869001/SRR30869001"
+      ],
+      "est_dest_bytes": 39681138,
+      "est_tmp_bytes": 270553215,
+      "est_duration_sec": 78,
+      "sra_accession": "SRR30869001",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766984",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766984.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766984/SRR32766984"
+      ],
+      "est_dest_bytes": 39800536,
+      "est_tmp_bytes": 271367292,
+      "est_duration_sec": 78,
+      "sra_accession": "SRR32766984",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767026",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767026.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767026/SRR32767026"
+      ],
+      "est_dest_bytes": 40004393,
+      "est_tmp_bytes": 272757224,
+      "est_duration_sec": 79,
+      "sra_accession": "SRR32767026",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767018",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767018.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767018/SRR32767018"
+      ],
+      "est_dest_bytes": 40140371,
+      "est_tmp_bytes": 273684348,
+      "est_duration_sec": 79,
+      "sra_accession": "SRR32767018",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869005",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869005.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869005/SRR30869005"
+      ],
+      "est_dest_bytes": 40365513,
+      "est_tmp_bytes": 275219406,
+      "est_duration_sec": 79,
+      "sra_accession": "SRR30869005",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766986",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766986.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766986/SRR32766986"
+      ],
+      "est_dest_bytes": 40473332,
+      "est_tmp_bytes": 275954538,
+      "est_duration_sec": 79,
+      "sra_accession": "SRR32766986",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767001",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767001.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767001/SRR32767001"
+      ],
+      "est_dest_bytes": 40749738,
+      "est_tmp_bytes": 277839122,
+      "est_duration_sec": 79,
+      "sra_accession": "SRR32767001",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868984",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868984.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868984/SRR30868984"
+      ],
+      "est_dest_bytes": 41052595,
+      "est_tmp_bytes": 279904059,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR30868984",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868999",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868999.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868999/SRR30868999"
+      ],
+      "est_dest_bytes": 41360110,
+      "est_tmp_bytes": 282000752,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR30868999",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766975",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766975.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766975/SRR32766975"
+      ],
+      "est_dest_bytes": 41437538,
+      "est_tmp_bytes": 282528668,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR32766975",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868996",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868996.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868996/SRR30868996"
+      ],
+      "est_dest_bytes": 41448901,
+      "est_tmp_bytes": 282606146,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR30868996",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767028",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767028.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767028/SRR32767028"
+      ],
+      "est_dest_bytes": 41547827,
+      "est_tmp_bytes": 283280636,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR32767028",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766982",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766982.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766982/SRR32766982"
+      ],
+      "est_dest_bytes": 41556447,
+      "est_tmp_bytes": 283339412,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR32766982",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868998",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868998.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868998/SRR30868998"
+      ],
+      "est_dest_bytes": 41671034,
+      "est_tmp_bytes": 284120686,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR30868998",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766981",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766981.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766981/SRR32766981"
+      ],
+      "est_dest_bytes": 41800104,
+      "est_tmp_bytes": 285000710,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR32766981",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767021",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767021.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767021/SRR32767021"
+      ],
+      "est_dest_bytes": 41821516,
+      "est_tmp_bytes": 285146700,
+      "est_duration_sec": 80,
+      "sra_accession": "SRR32767021",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767000",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767000.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767000/SRR32767000"
+      ],
+      "est_dest_bytes": 42113865,
+      "est_tmp_bytes": 287139987,
+      "est_duration_sec": 81,
+      "sra_accession": "SRR32767000",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868985",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868985.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868985/SRR30868985"
+      ],
+      "est_dest_bytes": 42478722,
+      "est_tmp_bytes": 289627653,
+      "est_duration_sec": 81,
+      "sra_accession": "SRR30868985",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869012",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869012.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869012/SRR30869012"
+      ],
+      "est_dest_bytes": 42612572,
+      "est_tmp_bytes": 290540262,
+      "est_duration_sec": 81,
+      "sra_accession": "SRR30869012",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767029",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767029.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767029/SRR32767029"
+      ],
+      "est_dest_bytes": 42742869,
+      "est_tmp_bytes": 291428655,
+      "est_duration_sec": 81,
+      "sra_accession": "SRR32767029",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766976",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766976.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766976/SRR32766976"
+      ],
+      "est_dest_bytes": 42881274,
+      "est_tmp_bytes": 292372323,
+      "est_duration_sec": 81,
+      "sra_accession": "SRR32766976",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767017",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767017.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767017/SRR32767017"
+      ],
+      "est_dest_bytes": 43017287,
+      "est_tmp_bytes": 293299682,
+      "est_duration_sec": 81,
+      "sra_accession": "SRR32767017",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869000",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869000.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869000/SRR30869000"
+      ],
+      "est_dest_bytes": 43090828,
+      "est_tmp_bytes": 293801102,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR30869000",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766988",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766988.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766988/SRR32766988"
+      ],
+      "est_dest_bytes": 43296505,
+      "est_tmp_bytes": 295203442,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR32766988",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767024",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767024.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767024/SRR32767024"
+      ],
+      "est_dest_bytes": 43296542,
+      "est_tmp_bytes": 295203698,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR32767024",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767019",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767019.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767019/SRR32767019"
+      ],
+      "est_dest_bytes": 43337795,
+      "est_tmp_bytes": 295484968,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR32767019",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868994",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868994.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868994/SRR30868994"
+      ],
+      "est_dest_bytes": 43431595,
+      "est_tmp_bytes": 296124513,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR30868994",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868988",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868988.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868988/SRR30868988"
+      ],
+      "est_dest_bytes": 43655108,
+      "est_tmp_bytes": 297648464,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR30868988",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767016",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767016.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767016/SRR32767016"
+      ],
+      "est_dest_bytes": 43857843,
+      "est_tmp_bytes": 299030745,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR32767016",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767015",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767015.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767015/SRR32767015"
+      ],
+      "est_dest_bytes": 43884284,
+      "est_tmp_bytes": 299211030,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR32767015",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767030",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767030.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767030/SRR32767030"
+      ],
+      "est_dest_bytes": 43920682,
+      "est_tmp_bytes": 299459194,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR32767030",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869019",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869019.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869019/SRR30869019"
+      ],
+      "est_dest_bytes": 44001380,
+      "est_tmp_bytes": 300009408,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR30869019",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869016",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869016.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869016/SRR30869016"
+      ],
+      "est_dest_bytes": 44066599,
+      "est_tmp_bytes": 300454083,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR30869016",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767003",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767003.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767003/SRR32767003"
+      ],
+      "est_dest_bytes": 44070948,
+      "est_tmp_bytes": 300483734,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR32767003",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767031",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767031.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767031/SRR32767031"
+      ],
+      "est_dest_bytes": 44074517,
+      "est_tmp_bytes": 300508071,
+      "est_duration_sec": 82,
+      "sra_accession": "SRR32767031",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766987",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766987.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766987/SRR32766987"
+      ],
+      "est_dest_bytes": 44443443,
+      "est_tmp_bytes": 303023472,
+      "est_duration_sec": 83,
+      "sra_accession": "SRR32766987",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766999",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766999.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766999/SRR32766999"
+      ],
+      "est_dest_bytes": 44510592,
+      "est_tmp_bytes": 303481310,
+      "est_duration_sec": 83,
+      "sra_accession": "SRR32766999",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868990",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868990.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868990/SRR30868990"
+      ],
+      "est_dest_bytes": 44565712,
+      "est_tmp_bytes": 303857128,
+      "est_duration_sec": 83,
+      "sra_accession": "SRR30868990",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869013",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869013.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869013/SRR30869013"
+      ],
+      "est_dest_bytes": 44939317,
+      "est_tmp_bytes": 306404436,
+      "est_duration_sec": 83,
+      "sra_accession": "SRR30869013",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868995",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868995.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868995/SRR30868995"
+      ],
+      "est_dest_bytes": 44970933,
+      "est_tmp_bytes": 306619995,
+      "est_duration_sec": 83,
+      "sra_accession": "SRR30868995",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766980",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766980.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766980/SRR32766980"
+      ],
+      "est_dest_bytes": 45072409,
+      "est_tmp_bytes": 307311879,
+      "est_duration_sec": 83,
+      "sra_accession": "SRR32766980",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767007",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767007.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767007/SRR32767007"
+      ],
+      "est_dest_bytes": 45180668,
+      "est_tmp_bytes": 308050008,
+      "est_duration_sec": 84,
+      "sra_accession": "SRR32767007",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767020",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767020.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767020/SRR32767020"
+      ],
+      "est_dest_bytes": 45332905,
+      "est_tmp_bytes": 309087988,
+      "est_duration_sec": 84,
+      "sra_accession": "SRR32767020",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766979",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766979.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766979/SRR32766979"
+      ],
+      "est_dest_bytes": 45761680,
+      "est_tmp_bytes": 312011452,
+      "est_duration_sec": 84,
+      "sra_accession": "SRR32766979",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869010",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869010.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869010/SRR30869010"
+      ],
+      "est_dest_bytes": 45961611,
+      "est_tmp_bytes": 313374618,
+      "est_duration_sec": 84,
+      "sra_accession": "SRR30869010",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869024",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869024.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869024/SRR30869024"
+      ],
+      "est_dest_bytes": 45978801,
+      "est_tmp_bytes": 313491825,
+      "est_duration_sec": 84,
+      "sra_accession": "SRR30869024",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767006",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767006.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767006/SRR32767006"
+      ],
+      "est_dest_bytes": 46078914,
+      "est_tmp_bytes": 314174415,
+      "est_duration_sec": 84,
+      "sra_accession": "SRR32767006",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767033",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767033.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767033/SRR32767033"
+      ],
+      "est_dest_bytes": 46498937,
+      "est_tmp_bytes": 317038209,
+      "est_duration_sec": 85,
+      "sra_accession": "SRR32767033",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32766977",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32766977.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32766977/SRR32766977"
+      ],
+      "est_dest_bytes": 46660252,
+      "est_tmp_bytes": 318138080,
+      "est_duration_sec": 85,
+      "sra_accession": "SRR32766977",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868987",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868987.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868987/SRR30868987"
+      ],
+      "est_dest_bytes": 47164105,
+      "est_tmp_bytes": 321573446,
+      "est_duration_sec": 85,
+      "sra_accession": "SRR30868987",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767002",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767002.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767002/SRR32767002"
+      ],
+      "est_dest_bytes": 47642028,
+      "est_tmp_bytes": 324832012,
+      "est_duration_sec": 86,
+      "sra_accession": "SRR32767002",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767004",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767004.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767004/SRR32767004"
+      ],
+      "est_dest_bytes": 47649656,
+      "est_tmp_bytes": 324884016,
+      "est_duration_sec": 86,
+      "sra_accession": "SRR32767004",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869021",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869021.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869021/SRR30869021"
+      ],
+      "est_dest_bytes": 47667038,
+      "est_tmp_bytes": 325002532,
+      "est_duration_sec": 86,
+      "sra_accession": "SRR30869021",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767008",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767008.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767008/SRR32767008"
+      ],
+      "est_dest_bytes": 47703055,
+      "est_tmp_bytes": 325248102,
+      "est_duration_sec": 86,
+      "sra_accession": "SRR32767008",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767022",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767022.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767022/SRR32767022"
+      ],
+      "est_dest_bytes": 47721918,
+      "est_tmp_bytes": 325376710,
+      "est_duration_sec": 86,
+      "sra_accession": "SRR32767022",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767013",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767013.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767013/SRR32767013"
+      ],
+      "est_dest_bytes": 48185223,
+      "est_tmp_bytes": 328535610,
+      "est_duration_sec": 86,
+      "sra_accession": "SRR32767013",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868986",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868986.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868986/SRR30868986"
+      ],
+      "est_dest_bytes": 48202237,
+      "est_tmp_bytes": 328651617,
+      "est_duration_sec": 86,
+      "sra_accession": "SRR30868986",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869023",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869023.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869023/SRR30869023"
+      ],
+      "est_dest_bytes": 48693355,
+      "est_tmp_bytes": 332000146,
+      "est_duration_sec": 87,
+      "sra_accession": "SRR30869023",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767010",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767010.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767010/SRR32767010"
+      ],
+      "est_dest_bytes": 49410913,
+      "est_tmp_bytes": 336892588,
+      "est_duration_sec": 88,
+      "sra_accession": "SRR32767010",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767014",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767014.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767014/SRR32767014"
+      ],
+      "est_dest_bytes": 49852391,
+      "est_tmp_bytes": 339902664,
+      "est_duration_sec": 88,
+      "sra_accession": "SRR32767014",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767011",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767011.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767011/SRR32767011"
+      ],
+      "est_dest_bytes": 50092624,
+      "est_tmp_bytes": 341540616,
+      "est_duration_sec": 88,
+      "sra_accession": "SRR32767011",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767023",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767023.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767023/SRR32767023"
+      ],
+      "est_dest_bytes": 50353389,
+      "est_tmp_bytes": 343318560,
+      "est_duration_sec": 89,
+      "sra_accession": "SRR32767023",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869017",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869017.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869017/SRR30869017"
+      ],
+      "est_dest_bytes": 51136326,
+      "est_tmp_bytes": 348656770,
+      "est_duration_sec": 89,
+      "sra_accession": "SRR30869017",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869015",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869015.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869015/SRR30869015"
+      ],
+      "est_dest_bytes": 51457310,
+      "est_tmp_bytes": 350845294,
+      "est_duration_sec": 90,
+      "sra_accession": "SRR30869015",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868992",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868992.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868992/SRR30868992"
+      ],
+      "est_dest_bytes": 51876466,
+      "est_tmp_bytes": 353703176,
+      "est_duration_sec": 90,
+      "sra_accession": "SRR30868992",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30869011",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30869011.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30869011/SRR30869011"
+      ],
+      "est_dest_bytes": 51928760,
+      "est_tmp_bytes": 354059730,
+      "est_duration_sec": 90,
+      "sra_accession": "SRR30869011",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767005",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767005.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767005/SRR32767005"
+      ],
+      "est_dest_bytes": 51985536,
+      "est_tmp_bytes": 354446840,
+      "est_duration_sec": 90,
+      "sra_accession": "SRR32767005",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868989",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868989.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868989/SRR30868989"
+      ],
+      "est_dest_bytes": 52205178,
+      "est_tmp_bytes": 355944398,
+      "est_duration_sec": 90,
+      "sra_accession": "SRR30868989",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767009",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767009.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767009/SRR32767009"
+      ],
+      "est_dest_bytes": 52958871,
+      "est_tmp_bytes": 361083212,
+      "est_duration_sec": 91,
+      "sra_accession": "SRR32767009",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRwt_JAK2pos_SRR32767012",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRwt_JAK2pos_SRR32767012.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR32767012/SRR32767012"
+      ],
+      "est_dest_bytes": 55126172,
+      "est_tmp_bytes": 375860264,
+      "est_duration_sec": 93,
+      "sra_accession": "SRR32767012",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868991",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868991.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868991/SRR30868991"
+      ],
+      "est_dest_bytes": 58953685,
+      "est_tmp_bytes": 401956941,
+      "est_duration_sec": 97,
+      "sra_accession": "SRR30868991",
+      "ref_fasta_id": "GRCh38.d1.vd1"
+    },
+    {
+      "id": "P1_C06D4_MPN_CALRpos_SRR30868993",
+      "pod_id": "P1",
+      "dataset_id": "C06-D4",
+      "retain_until_pod": "P1",
+      "transform_recipe": "SRA_STREAM_BWA_CRAM",
+      "dest": "a1_cram/C06-D4_MPN_CALRpos_SRR30868993.cram",
+      "urls": [
+        "https://sra-pub-run-odp.s3.amazonaws.com/sra/SRR30868993/SRR30868993"
+      ],
+      "est_dest_bytes": 66580596,
+      "est_tmp_bytes": 453958610,
+      "est_duration_sec": 104,
+      "sra_accession": "SRR30868993",
       "ref_fasta_id": "GRCh38.d1.vd1"
     },
     {
