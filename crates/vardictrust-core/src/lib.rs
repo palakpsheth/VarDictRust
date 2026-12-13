@@ -20136,7 +20136,7 @@ mod tests {
     }
 
     #[test]
-    fn pileup_sort_seam_finalizer_sorts_and_dedups_like_default() {
+    fn pileup_sort_seam_finalizer_matches_issue211_multiset_contract() {
         let mk = |pos: i32| -> crate::variations::Variant {
             let mut v = crate::variations::Variant::new();
             v.start_pos = pos;
@@ -20165,9 +20165,11 @@ mod tests {
             (true, 50, mk(50)),
         ];
         let out = dedup_simple_seam_owned_vec(&cfg, items);
-        // Ownership-only drops: the unowned duplicate is removed because an owned twin
-        // exists, while every owned row survives. The unowned pos-0 companion has no owned
-        // twin, so it is retained (and sorted at its origin position) like default output.
+        // #211 multiset contract: the unowned duplicate is removed because an owned twin
+        // exists and every owned row survives; the unowned pos-0 companion has no owned twin,
+        // so it is kept at its origin position. This differs from the Switch 53 branch, which
+        // drops bypass rows unconditionally; the dense NA24385 40 kb slice verifies 0/0
+        // multiset equality with default output for this rule.
         assert_eq!(
             out.len(),
             4,
@@ -20181,6 +20183,15 @@ mod tests {
             starts,
             vec![50, 100, 150, 210],
             "seam rows must be ordered: {starts:?}"
+        );
+
+        // Two identical unowned copies with no owned twin: keep only the first, matching the
+        // downstream SplitVarDeduper's cross-batch dedup (verified 0/0 on the dense slice).
+        let dup_unowned = vec![(false, 10, mk(10)), (false, 10, mk(10))];
+        assert_eq!(
+            dedup_simple_seam_owned_vec(&cfg, dup_unowned).len(),
+            1,
+            "repeat unowned copies are deduped like SplitVarDeduper"
         );
     }
 
