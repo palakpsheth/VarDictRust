@@ -12,13 +12,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](.github/SECURITY.md)
 
-**VarDictRust** is a fast, memory-safe Rust variant caller for NGS. By default it reproduces [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3 byte for byte (`--compat=vardictjava` / `--parity`), while running **3.3×–15.3× faster on WGS/WES** (up to **41.0× faster** on amplicons) in **7.6×–16.8× less memory**. One static binary replaces the Java, R and Perl pipeline.
+**VarDictRust** is a fast, memory-safe Rust variant caller for NGS. By default it reproduces [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3 output (`--compat=vardictjava` / `--parity`, float tolerance $\varepsilon = 10^{-6}$), while running **3.3×–15.3× faster on WGS/WES** (up to **41.0× faster** on amplicons) in **7.6×–16.8× less memory**. One static binary replaces the Java, R and Perl pipeline.
 
 ## Why VarDictRust
 
 - **Drop-in parity:** identical variant set, `FILTER`, `INFO`/`FORMAT`, genotypes, `TYPE` and somatic `STATUS` to VarDictJava v1.8.3.
-- **High-Throughput Speed:** **3.3×–15.3× faster** on WGS/WES, **41.0× faster** on amplicon panels, and **4.00× parallel scaling** on 8 threads across full chromosomes (`7:43.23` $\to$ `1:55.87` on `chr1`, where VarDictJava OOM-crashes on 31 GiB hosts).
-- **Bounded $O(1)$ Memory:** Flat RSS scaling ($1.33\times$ from 10 Mbp to 249 Mbp on Chr1, `1.49` $\to$ `1.98 GiB`), using **7.6×–16.8× less RAM** than VarDictJava on WGS/WES and **12.3× less RAM** than unchunked `vardictcpp` (`24.34 GiB`) on whole-chromosome 1.
+- **High-Throughput Speed:** **3.3×–15.3× faster** on WGS/WES, **41.0× faster** on amplicon panels, and **4.00× parallel scaling** from 1 to 8 threads (`7:43.23` $\to$ `1:55.87` on `chr1`, where VarDictJava OOM-crashes on 31 GiB hosts).
+- **Bounded $O(1)$ Memory:** Bounded RSS scaling ($1.33\times$ from 10 Mbp to 249 Mbp on Chr1, `1.49` $\to$ `1.98 GiB`), using **7.6×–16.8× less RAM** than VarDictJava on WGS/WES and **12.3× less RAM** than unchunked `vardictcpp` (`24.34 GiB`) on whole-chromosome 1.
 - **One binary:** native BAM/CRAM, multithreaded BGZF and `.tbi`/`.csi` indexing; no JVM, R or Perl at runtime.
 - **Memory-safe engine:** `#![forbid(unsafe_code)]`; malformed input returns an actionable error instead of crashing.
 
@@ -66,7 +66,20 @@ Default is VarDictJava parity. Add `--compat=off` or a `--preset` for opt-in cor
 
 ## Performance & validation
 
-Regression coverage: 1030 automated Cargo workspace tests (756 core library tests, 110 corpus and modality parity tests, 76 engine behavior tests, 2 amplicon streaming memory tests, 3 CRAM stack tests, 6 audit memory and allocator integration tests, 40 CLI tests, and 37 CLI integration binary tests), plus 42 harness diagnostic self-tests (25 shell tests and 17 Python test suites). Benchmark and truth-concordance evidence lives in [benchmarks/README.md](https://github.com/palakpsheth/VarDictRust/blob/main/benchmarks/README.md), the [Omnibus validation report](https://github.com/palakpsheth/VarDictRust/blob/main/docs/validation/omnibus-empirical-validation.md) and the [test matrix](https://github.com/palakpsheth/VarDictRust/blob/main/docs/testing/test-matrix-and-ci-audit.md).
+Accuracy against biological truth sets (`rtg vcfeval`, [Tier-3](docs/testing/test-matrix-and-ci-audit.md#tier-3)). VarDictRust and VarDictJava v1.8.3 call identical sites, so both share these F1 values:
+
+| Truth set | Condition | F1 vs truth |
+| :--- | :--- | ---: |
+| GIAB HG002 chr20 (operating point) | QUAL >= 128 | 0.9699 |
+| GIAB HG002 chr20 (raw) | raw | 0.6622 |
+| GIAB HG005 10 kbp | QUAL >= 226 | 0.9667 |
+| GIAB NA24385 b37 | QUAL >= 160 | 1.0000 |
+| SEQC2 HCC1395 exome | somatic | 0.1555 |
+| GIAB HG008 PDAC | somatic | 0.3856 |
+
+> Operating-point rows use each truth set's optimal `QUAL` cutoff. HG005 (10 kbp slice) and NA24385 b37 (20.7 kbp slice, 5 truth variants) are slice-level checks; SEQC2 and HG008 rows are filtered somatic calls. Full scope per evidence file in [benchmarks/README.md](https://github.com/palakpsheth/VarDictRust/blob/main/benchmarks/README.md).
+
+Benchmark scoreboards, scaling curves and the full test ledger: [benchmarks/README.md](https://github.com/palakpsheth/VarDictRust/blob/main/benchmarks/README.md), [Omnibus validation report](https://github.com/palakpsheth/VarDictRust/blob/main/docs/validation/omnibus-empirical-validation.md), [test matrix](https://github.com/palakpsheth/VarDictRust/blob/main/docs/testing/test-matrix-and-ci-audit.md).
 
 ## Attribution & Citation
 

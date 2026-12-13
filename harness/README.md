@@ -8,7 +8,7 @@ The primary mission of the harness is **uncompromising fidelity verification**: 
 
 ## 1. Architecture Overview
 
-The harness operates in two distinct tiers:
+The harness works in two tiers:
 - **Intermediate Table Parity ([Tier 1](../docs/testing/test-matrix-and-ci-audit.md#tier-1)):** Evaluates intermediate `.var` tables generated via `--emit-intermediate` using `compare_var.py`. Validates column count integrity (Simple 36/38, Amplicon 38/40, Somatic 55/61), strand bias counters, Fisher p-values, odds ratios, and variant classifications prior to VCF serialization.
 - **VCF Differential Parity ([Tier 2](../docs/testing/test-matrix-and-ci-audit.md#tier-2)):** Evaluates final VCFv4.2 output against VarDictJava v1.8.3 running in an isolated reference oracle environment (`vardict-oracle`) using `compare_vcf.py`. Aligns records by `CHROM/POS/REF/ALT`, checks genotypes, filters, and info tags, enforcing banker's half-even rounding tolerances ($\varepsilon = 10^{-6}$).
 
@@ -38,7 +38,7 @@ The harness operates in two distinct tiers:
 | [`acceptance.sh`](acceptance.sh) | **Master Acceptance Gate (Tier B Release Gate):** Executes the 8 mandatory release criteria defined in [`AGENTS.md` §15](../AGENTS.md#15-definition-of-done-every-change). Verifies workspace unit tests, 91/1 corpus parity, Tier-2 micro/macro parity, crash robustness, 5-target performance budget, truth concordance + 4-quadrant confusion-matrix ratchet (`confusion_ratchet.py`), hygiene (including 9-target `crates/vardictrust-core/fuzz` compile verification), and distribution equivalence. | $<1\text{m}$ |
 | [`recertify.sh`](recertify.sh) | **Release Recertification Driver (Tier B Release Gate):** One-command release recertifier that refreshes all 15 non-scale `benchmarks/evidence/*.json` files (reusing pinned `VarDictJava`/`vardictcpp` baselines and cached `rtg vcfeval` results), verifies the RWD 4-quadrant confusion-matrix ratchet (`confusion_ratchet.py`), syncs documentation SHA-256/fingerprint tables via `sync_evidence_docs.py`, and runs `acceptance.sh`. | $\sim 8\text{m}$ |
 | [`sync_evidence_docs.py`](sync_evidence_docs.py) | **Evidence Documentation Synchronizer:** Stdlib-only script updating `FP`, `PERF_FP`, scaling metrics, and the 16-row §13 SHA-256 table across `README.md`, `omnibus-empirical-validation.md`, `DIVERGENCES.md`, `test-matrix-and-ci-audit.md`, `benchmarks/README.md`, `docs/ecosystem-survey.md`, `docs/release/vX.Y.Z-pr.md`, and `version-surface-map.md`. | $<1\text{s}$ |
-| [`pr_check.sh`](pr_check.sh) | **Standard PR Regression Suite (Tier A Per-PR Gate):** Enforces a 6-stage verification gate on all PRs: Hygiene (`cargo fmt`, `lint_ratchet.sh --scan-only`, 3-mode `clippy -D warnings`, 9-target `crates/vardictrust-core/fuzz` compile check, 1030 workspace tests), Crash Robustness, 91/1 Corpus (8 workers), Tier-2 Parity (`micro`, `s1a..s9`, 17-modality `--no-record`, `run_portable_invariants.sh`, `confusion_ratchet.py --verify-git-monotonic origin/main`, 18-slice `--no-record`), 5-Target Performance Budget, and Security & Supply-Chain Hygiene (`gitleaks` secret scanning, `cargo-deny`, and `cargo-audit`). | $<25\text{s}$ |
+| [`pr_check.sh`](pr_check.sh) | **Standard PR Regression Suite (Tier A Per-PR Gate):** Enforces a 6-stage verification gate on all PRs: Hygiene (`cargo fmt`, `lint_ratchet.sh --scan-only`, 3-mode `clippy -D warnings`, 9-target `crates/vardictrust-core/fuzz` compile check, 1033 workspace tests), Crash Robustness, 91/1 Corpus (8 workers), Tier-2 Parity (`micro`, `s1a..s9`, 17-modality `--no-record`, `run_portable_invariants.sh`, `confusion_ratchet.py --verify-git-monotonic origin/main`, 18-slice `--no-record`), 5-Target Performance Budget, and Security & Supply-Chain Hygiene (`gitleaks` secret scanning, `cargo-deny`, and `cargo-audit`). | $<25\text{s}$ |
 | [`run_portable_invariants.sh`](run_portable_invariants.sh) | **Portable Zero-JVM CI Invariant Gate:** Fast ($<12\text{s}$), POSIX-clean gate running strictly on git-tracked BAM/FASTA/BED/SAM fixtures in `pr_check.sh` and `differential.yml` Step 5. Verifies `--compat=v1.1\|v1.2\|v1.3\|off --vcf-all-alleles --output out.vcf.gz --csi`, `--preset {wgs,wes,amplicon,ctdna,hifi,ont}`, `--hotspot` `Policy B` (`VD=1` duplex rescue vs `bd=0` overhang block), `fgumi`-free consensus-UMI (`Switch 42` `NM` neutralization, strict per-base `DuplexBalanced`, `-t` `MI` retention) & 24h FFPE `--orientation-bias[=learn\|annotate\|off]`, universal `.var`/`.vcf` schema & depth/`ALD` accounting, `bcftools norm --check-ref e` + `tabix`/`bcftools view -r`, multi-modal `Tiled == Untiled` conservation, live portable `BAM == CRAM` (`samtools view -C -T`), `--vcf-all-alleles` vs `var2vcf_{valid,paired}.pl -A`, and the Tier-1 portable 4-quadrant confusion-matrix ratchet (`confusion_ratchet.py --check-portable`). | $<12\text{s}$ |
 | [`confusion_ratchet.py`](confusion_ratchet.py) | **4-Quadrant Clinical Confusion-Matrix Monotonicity Ratchet (`Class-0`):** Permanent two-tier stdlib ratchet enforcing `TP ↑=`, `FP ↓=`, `FN ↓=`, `TN ↑=` (`fp_hotspot_wt == 0` on 0% WT blanks; exact `==` on frozen tiers `vardictjava`/`v1.1`/`v1.2`; one-way `--tighten` on active tiers `v1.3`/`off`/`--preset *`) over `harness/ratchets/{portable,rwd_clinical}_confusion_ratchet.json` plus git anti-tamper `--verify-git-monotonic origin/main`. | $<2\text{s}$ |
 | [`run_deep_fuzz.sh`](run_deep_fuzz.sh) | **9-Target ASan `cargo-fuzz` Campaign Runner:** Sequentially pre-builds all 9 fuzz binaries (4 deep + 5 fast, including `fuzz_complex_methylation_and_sv`), executes `<= 2` concurrent libFuzzer workers under `nice_idle`, and writes `scratch/fuzz-campaign/summary.json` (1:1 registered with `crates/vardictrust-core/fuzz/Cargo.toml`). | Configurable |
@@ -46,7 +46,7 @@ The harness operates in two distinct tiers:
 | [`setup_hooks.sh`](setup_hooks.sh) | **Git Hooks Configuration:** Configures repository Git hook path to `.githooks/` (`git config core.hooksPath .githooks`), activating fast local pre-commit hygiene and secret checks. | $<1\text{s}$ |
 | [`engine_fingerprint.sh`](engine_fingerprint.sh) | **Release Engine Fingerprinter:** Computes a 16-character SHA-256 hash across engine source code (`crates/*/src`), comparator drivers, and locked dependencies (`Cargo.lock`). Guarantees evidence records are tied to an exact, unmutated engine commit. | $<1\text{s}$ |
 | [`bin_equiv.sh`](bin_equiv.sh) | **Binary Equivalence Gate:** Validates that statically-compiled `x86_64-unknown-linux-musl` release binaries produce identical variant calls to glibc binaries. | $<30\text{s}$ |
-| [`check_release_consistency.py`](../.agents/skills/vardictrust-release/scripts/check_release_consistency.py) | **Release Consistency & Evidence Validator:** Stdlib-only validator ensuring all 20 version-bearing files, 1030 workspace test counts (with opt-in live `--verify-cargo-list`), engine fingerprints (`FP` & `PERF_FP`), and 16 `benchmarks/evidence/*.json` SHA-256 manifests match for `--phase {pre-tag,post-tag,post-bioconda,post-nfcore}` (with `--require-head-fingerprint` at release cut). | $<1\text{s}$ |
+| [`check_release_consistency.py`](../.agents/skills/vardictrust-release/scripts/check_release_consistency.py) | **Release Consistency & Evidence Validator:** Stdlib-only validator ensuring all 20 version-bearing files, 1033 workspace test counts (with opt-in live `--verify-cargo-list`), engine fingerprints (`FP` & `PERF_FP`), and 16 `benchmarks/evidence/*.json` SHA-256 manifests match for `--phase {pre-tag,post-tag,post-bioconda,post-nfcore}` (with `--require-head-fingerprint` at release cut). | $<1\text{s}$ |
 | [`lint_ratchet.sh`](lint_ratchet.sh) | **No-Panic & Zero-Allow Production Lint Ratchet:** Enforces zero `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `dbg!`, `print*!`, string-slice, and unchecked indexing calls plus `unsafe_code` discipline across `crates/vardictrust-core/src/` and `crates/vardictrust/src/` (`AGENTS.md §9`). | $<1\text{s}$ |
 
 ---
@@ -90,11 +90,11 @@ The harness operates in two distinct tiers:
 
 ## 5. Slices Catalogue
 
-The [`slices.tsv`](slices.tsv) index and [`slices/`](slices/) directory define targeted genomic intervals extracted from deep sequencing datasets to exercise specific caller behaviors:
+The [`slices.tsv`](slices.tsv) index and [`slices/`](slices/) directory define targeted genomic intervals from deep sequencing datasets, each exercising a specific caller behavior:
 
 - `s1a`, `s1b`: GRCh37 NA24385 chr20 germline intervals (`chr20:20156208-20234556` and `chr20:38386265-38409801`, `-f 0.001`) exercising single-sample variant calling and `JavaHashMap` iteration stability.
 - `tiny`: 4-variant GRCh37 NA24385 chr20 micro interval (`chr20:20178900-20179200`, `-f 0.001`) for rapid inner-loop smoke testing. *(Note: `slices.tsv` defines 10 slices total and omits an `s2` ID.)*
-- `s3`: Paired tumor/normal COLO829 `hg19` chr1 interval (`chr1:755917-756517`) exercising `SomaticMode` classification.
+- `s3`: Paired tumor/normal COLO829 `hg19` chr1 interval (`chr1:755917-759517`) exercising `SomaticMode` classification.
 - `s4`: Paired `HCC2218_BL` / `HCC2218_C` `hg19` chrX interval (`chrX:7811670-7811868`, `-f 0.001`) exercising somatic insertion realignment (`realigins`).
 - `s5`: Paired `Zero_in_DUPSV` tumor/normal `hg19` chr19 interval (`chr19:290742-291636`, `-f 0.001 -X 3`) exercising somatic duplication SV (`<DUP>`) calling.
 - `s6`: Single-sample COLO829 `hg19` chr1 8-column BED interval (`chr1:933866-934466`, `-a 10:0.95`) exercising `AmpliconMode` primer-trimming and `AMPBIAS` filtering.
@@ -127,7 +127,7 @@ The Golden Baseline Store (`harness/golden_store.sh`, implemented via `harness/g
 
 ### 7.1 Store Layout & Storage Mechanics
 
-By default, the store resides at `scratch/golden-store/` (configurable via `GOLDEN_STORE_DIR`). CI environments and fresh repository clones start with an empty store directory and therefore execute all oracle arms live:
+The store lives at `scratch/golden-store/` by default (configurable via `GOLDEN_STORE_DIR`). CI environments and fresh clones start empty, so every oracle arm runs live:
 
 ```
 scratch/golden-store/
@@ -220,7 +220,7 @@ Replay of `/usr/bin/time -v` resource metrics (`time` or `time.gz`) is strictly 
 
 ### 7.8 No-Waiver Gates & Scale Carry Rules
 
-- **Zero Acceptance Waivers:** Every acceptance gate in `harness/acceptance.sh` is strictly PASS or FAIL. The acceptance gate enforces zero waivers; every gate must pass cleanly or fail loudly.
+- **Zero Acceptance Waivers:** Every gate in `harness/acceptance.sh` is PASS or FAIL. The gate allows zero waivers: every check must pass cleanly or fail loudly.
 - **Scale Carry Rule:** Whole Chromosome 1 scale benchmarks (`benchmarks/evidence/scale.json`, Item 5) require substantial host compute time ($\sim 50\text{ m}$ across 3 median runs; `EST_MIN=55` in `harness/recertify.sh`). Benchmark evidence is carried forward between releases *only* while performance-relevant engine code remains unchanged, as validated by:
   ```bash
   bash harness/engine_fingerprint.sh --perf
@@ -264,7 +264,7 @@ bash harness/profile.sh baseline --only hg008-sub
 python3 harness/profile_catalog.py scratch/profiles/baseline/*/ -o scratch/profiles/baseline/catalog.md
 ```
 
-For detailed workflow guides on using the harness for profiling, pull request verification, issue triage, and multi-channel releases, see the repository Agent Skills in [`../.agents/skills/`](../AGENTS.md#19-repository-specific-agent-skills):
+For workflow guides on profiling, pull request verification, issue triage, and multi-channel releases, see the repository Agent Skills in [`../.agents/skills/`](../AGENTS.md#19-repository-specific-agent-skills):
 - [`vardictrust-profiling`](../.agents/skills/vardictrust-profiling/SKILL.md) ([Rust API & `MALLOC_CONF` reference](../.agents/skills/vardictrust-profiling/references/rust-profiling-api.md))
 - [`vardictrust-pr`](../.agents/skills/vardictrust-pr/SKILL.md)
 - [`vardictrust-issue`](../.agents/skills/vardictrust-issue/SKILL.md)

@@ -1,8 +1,6 @@
 # VarDictRust Contributor Guide
 
-Welcome to the **VarDictRust** developer and contributor guide! VarDictRust is an idiomatic, production-grade Rust rewrite of [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3, built under the principles of the [rewrites.bio](https://rewrites.bio) manifesto.
-
-This document serves as the authoritative, standalone manual for developing, testing, benchmarking, and submitting contributions to the VarDictRust codebase.
+This is the contributor guide for **VarDictRust**, an idiomatic Rust rewrite of [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3 built under the [rewrites.bio](https://rewrites.bio) manifesto. It is the authoritative manual for developing, testing, benchmarking, and submitting contributions to the codebase.
 
 ---
 
@@ -13,7 +11,7 @@ VarDictRust is built with one central commitment: **to produce output identical 
 ### 1.1 The Prime Directive ([AGENTS.md §5](AGENTS.md#5-emulate-exactly-the-rewritesbio-prime-directive))
 All variant calling output on valid genomic inputs must match VarDictJava v1.8.3 by default (`--compat=vardictjava` / `--parity`):
 - **Exact Variant Parity:** The variant set (`CHROM`, `POS`, `REF`, `ALT`), every `FILTER` decision, `INFO` and `FORMAT` tags, genotypes (`GT`), variant `TYPE`, and somatic `STATUS` must match upstream VarDictJava.
-- **Float Tolerance:** P-values, odds ratios, and allele frequencies must match within **$\varepsilon = 10^{-6}$**, adhering strictly to IEEE 756 half-even banker's rounding ([`round_half_even`](DIVERGENCES.md#statistical-rounding--floating-point-half-even)).
+- **Float Tolerance:** P-values, odds ratios, and allele frequencies must match within **$\varepsilon = 10^{-6}$**, adhering strictly to IEEE 759 half-even banker's rounding ([`round_half_even`](DIVERGENCES.md#statistical-rounding--floating-point-half-even)).
 - **Intermediate Column Counts:** Intermediate `.var` tables must strictly adhere to upstream column schemas:
   - **Simple Mode:** 36 columns (default) / 38 columns (`--fisher`).
   - **Amplicon Mode:** 38 columns (default) / 40 columns (`--fisher`).
@@ -29,7 +27,7 @@ All variant calling output on valid genomic inputs must match VarDictJava v1.8.3
 ## 2. Prerequisites & Repository Setup
 
 ### 2.1 Cloning the Repository with Submodules
-VarDictRust relies on the upstream `VarDictJava` test suite as a git submodule:
+The upstream `VarDictJava` test suite is a git submodule:
 ```bash
 # Clone with all submodules initialized:
 git clone --recurse-submodules https://github.com/palakpsheth/VarDictRust.git
@@ -68,7 +66,7 @@ git submodule update --init --recursive
      ```
 
 ### 2.3 The Three-Tier Environment Model (Zero-Virtualenv Architecture)
-VarDictRust enforces a clear separation of toolchains across three distinct environments:
+VarDictRust separates its toolchains into three environments:
 
 | Tier | Environment Scope | Managed By | Specification & Lockfile |
 | :--- | :--- | :--- | :--- |
@@ -102,7 +100,7 @@ cargo build --release
 
 ## 3. Automated Pre-Commit Hook Framework
 
-To catch formatting issues, lint warnings, and accidentally staged secrets before commits enter git history, VarDictRust supports automated pre-commit hooks.
+VarDictRust supports automated pre-commit hooks that catch formatting issues, lint warnings, and accidentally staged secrets before they enter git history.
 
 ### Track A: Zero-Dependency Native Git Hook (Recommended)
 VarDictRust includes a native bash pre-commit hook that requires no Python or pip dependencies:
@@ -134,7 +132,7 @@ pre-commit install
 <a id="agent-skills"></a>
 ### 3.4 Repository-Specific Agent Skills (`.agents/skills/`)
 
-VarDictRust ships four repository-specific [Agent Skills](AGENTS.md#19-repository-specific-agent-skills) under `.agents/skills/` that encode the repository's verification gates, profiling workflows, and release runbooks for both human contributors and AI coding agents:
+VarDictRust ships four repository-specific [Agent Skills](AGENTS.md#19-repository-specific-agent-skills) under `.agents/skills/` that encode its verification gates, profiling workflows, and release runbooks for human contributors and AI coding agents:
 
 | Skill | Path | When to Use & Bundled Tools |
 | :--- | :--- | :--- |
@@ -152,7 +150,7 @@ python3 .agents/skills/vardictrust-release/scripts/check_release_consistency.py 
 
 ## 4. Architectural Invariants & Safety
 
-All contributions to `crates/vardictrust-core/` and `crates/vardictrust/` must adhere strictly to the following architectural rules:
+Contributions to `crates/vardictrust-core/` and `crates/vardictrust/` must adhere to these architectural rules:
 
 ### 4.1 Memory Safety & The No-Panic Rule
 - **`#![forbid(unsafe_code)]`:** The core engine crate strictly forbids `unsafe` code.
@@ -165,7 +163,7 @@ All contributions to `crates/vardictrust-core/` and `crates/vardictrust/` must a
 - **Strict Conversions:** Always convert via `.to_one_based()` and `.to_zero_based()`. Never add a raw integer to a coordinate.
 
 ### 4.3 Determinism & Fidelity Hazards ([AGENTS.md §8](AGENTS.md#8-fidelity-hazards-these-break-output-equivalence-silently))
-- **Banker's Rounding:** Every floating-point metric written to table or VCF output must use IEEE 756 half-even rounding via [`round_half_even`](DIVERGENCES.md#statistical-rounding--floating-point-half-even) (default `--compat=vardictjava` OpenJDK `DecimalFormat` underflow-tie parity) or `round_half_even_compat` (exact binary IEEE 756 ties under `--compat=off`). Never use Rust's default formatter rounding.
+- **Banker's Rounding:** Every floating-point metric written to table or VCF output must use IEEE 759 half-even rounding via [`round_half_even`](DIVERGENCES.md#statistical-rounding--floating-point-half-even) (default `--compat=vardictjava` OpenJDK `DecimalFormat` underflow-tie parity) or `round_half_even_compat` (exact binary IEEE 759 ties under `--compat=off`). Never use Rust's default formatter rounding.
 - **Java HashMap Iteration Parity:** Java's `HashMap` iteration order is emulated using deterministic [`JavaHashMap`](DIVERGENCES.md#ub-3-var-row-order-across-positions-follows-hashmap-iteration-order-282-family), which reproduces OpenJDK 8+ hash bucket spread, binning, and iteration semantics. Never replace it with `std::collections::HashMap` in output or realignment paths.
 - **Sequences as Bytes:** Biological sequences are byte slices (`&[u8]` or `Vec<u8>`), never `String`.
 - **Phred Quality Scores:** Encoded as Phred+33: `Phred(byte.saturating_sub(33))`.
@@ -178,7 +176,7 @@ All contributions to `crates/vardictrust-core/` and `crates/vardictrust/` must a
 
 ## 5. Testing Hierarchy & Developer Inner Loop
 
-VarDictRust enforces a multi-tiered testing hierarchy designed for fast local iteration and exhaustive verification.
+The multi-tiered testing hierarchy is built for fast local iteration and exhaustive verification.
 
 ```mermaid
 flowchart LR
@@ -219,12 +217,12 @@ bash harness/compare.sh <ref.fa> "tumor.bam|normal.bam" <regions.bed> [sample_na
 ```
 
 ### 5.4 Comprehensive PR Verification (`pr_check.sh` — Tier A Per-PR Gate)
-Before submitting any pull request, run the 6-stage PR validation suite defined in [`harness/pr_check.sh`](harness/README.md#key-scripts--runners):
+Before opening a pull request, run the 6-stage PR validation suite in [`harness/pr_check.sh`](harness/README.md#key-scripts--runners):
 ```bash
 bash harness/pr_check.sh
 ```
 This suite completes in `<25s` using the pinned golden baseline store and automatically verifies:
-1. **Stage 1 (Hygiene & Unit Tests):** Formatting, Clippy lints, and all 1030 workspace unit and integration tests ([Level 1](docs/testing/test-matrix-and-ci-audit.md#level-1)).
+1. **Stage 1 (Hygiene & Unit Tests):** Formatting, Clippy lints, and all 1033 workspace unit and integration tests ([Level 1](docs/testing/test-matrix-and-ci-audit.md#level-1)).
 2. **Stage 2 (Crash Robustness):** PR #402, missing index #187, and Issue #341 family fixtures (executed within the workspace test run).
 3. **Stage 3 (Upstream Integration Corpus):** 92 fixtures ([Level 2](docs/testing/test-matrix-and-ci-audit.md#level-2-upstream-integration-regression-corpus-92-fixtures)) across 8 parallel workers, asserting `91 PASS / 1 XFAIL` ([UB-4](docs/upstream-bugs.md#ub-4) upstream fixture defect).
 4. **Stage 4 (Dual-Engine Differential Parity & Portable Invariants):** Micro differential fixture, all 10 standard slices (`s1a..s9`), 17-modality extended coverage (`--no-record`), zero-JVM portable invariants ([`harness/run_portable_invariants.sh`](harness/run_portable_invariants.sh)), and 18-slice multimodal suite (`--no-record`) against the VarDictJava oracle ([Level 3](docs/testing/test-matrix-and-ci-audit.md#level-3-dual-engine-differential-parity-testing)).
@@ -239,7 +237,7 @@ bash harness/acceptance.sh
 ```
 `harness/recertify.sh` refreshes all 15 non-scale evidence JSONs in `benchmarks/evidence/*.json` (reusing pinned `VarDictJava`/`vardictcpp` baselines and cached `rtg vcfeval` truth evaluations), synchronizes the 16-row SHA-256 and fingerprint tables across documentation via `python3 harness/sync_evidence_docs.py`, and executes `bash harness/acceptance.sh` to enforce the 8 acceptance criteria defined in [AGENTS.md §15](AGENTS.md#15-definition-of-done-every-change) and [docs/testing/test-matrix-and-ci-audit.md §2](docs/testing/test-matrix-and-ci-audit.md#2-master-verification-matrix). (`harness/scale_bench.sh` is required only when `bash harness/engine_fingerprint.sh --perf` changed since `benchmarks/evidence/scale.json`.)
 
-Additionally, contributors can execute the diagnostic self-test suite ([Level 6](docs/testing/test-matrix-and-ci-audit.md#level-6-diagnostic-self-tests)) at any time:
+Contributors can run the diagnostic self-test suite ([Level 6](docs/testing/test-matrix-and-ci-audit.md#level-6-diagnostic-self-tests)) at any time:
 ```bash
 bash harness/run_self_tests.sh   # Executes all 42 diagnostic test scripts in <10s
 ```
@@ -282,7 +280,7 @@ Before merging any pull request into `main`:
 
 ## 7. Governance & Repository Policies
 
-Contributors must adhere to the following governance policies:
+The following governance policies apply to all contributions:
 
 ### 7.1 Commit Trailer Hygiene Policy
 - **Strictly Zero `Co-Authored-By` Trailers:** Do **not** include `Co-Authored-By` trailers in commit messages.

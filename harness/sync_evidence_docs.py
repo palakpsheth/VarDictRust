@@ -732,7 +732,7 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             "README.md",
         )
         text = sub_required(
-            r"(- \*\*High-Throughput Speed:\*\* \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× faster(\*\* on WGS/WES, \*\*)[0-9]+\.[0-9]+× faster(\*\* on amplicon panels, and \*\*)[0-9]+\.[0-9]+× parallel scaling(\*\* on 8 threads across full chromosomes \(`)[0-9:]+(?:\.[0-9]+)?(` \$\\to\$ `)[0-9:]+(?:\.[0-9]+)?(` on `chr1`)",
+            r"(- \*\*High-Throughput Speed:\*\* \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× faster(\*\* on WGS/WES, \*\*)[0-9]+\.[0-9]+× faster(\*\* on amplicon panels, and \*\*)[0-9]+\.[0-9]+× parallel scaling(\*\* from 1 to 8 threads \(`)[0-9:]+(?:\.[0-9]+)?(` \$\\to\$ `)[0-9:]+(?:\.[0-9]+)?(` on `chr1`)",
             rf"\g<1>{wgs_min_speedup:.1f}×–{wgs_max_speedup:.1f}× faster\g<2>{amp_speedup:.1f}× faster\g<3>{s8:.2f}× parallel scaling\g<4>{th1_mmss}\g<5>{th8_mmss}\6",
             text,
             "README.md",
@@ -748,11 +748,44 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
                 "on whole-chromosome 1."
             )
         text = sub_required(
-            r"(- \*\*Bounded \$O\(1\)\$ Memory:\*\* Flat RSS scaling \(\$)[0-9]+\.[0-9]+(\\times\$ from 10 Mbp to 249 Mbp on Chr1, `)[0-9]+\.[0-9]+(` \$\\to\$ `)[0-9]+\.[0-9]+ GiB(`\), using \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× less RAM(\*\* than VarDictJava on WGS/WES)(?: and \*\*(?:[0-9]+\.[0-9]+×|—) less RAM\*\* than unchunked `vardictcpp` \(`(?:[0-9]+\.[0-9]+ GiB|—)`\) on whole-chromosome 1\.)",
+            r"(- \*\*Bounded \$O\(1\)\$ Memory:\*\* Bounded RSS scaling \(\$)[0-9]+\.[0-9]+(\\times\$ from 10 Mbp to 249 Mbp on Chr1, `)[0-9]+\.[0-9]+(` \$\\to\$ `)[0-9]+\.[0-9]+ GiB(`\), using \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× less RAM(\*\* than VarDictJava on WGS/WES)(?: and \*\*(?:[0-9]+\.[0-9]+×|—) less RAM\*\* than unchunked `vardictcpp` \(`(?:[0-9]+\.[0-9]+ GiB|—)`\) on whole-chromosome 1\.)",
             rf"\g<1>{rss_ratio:.2f}\g<2>{span10_rss_gib:.2f}\g<3>{chr1_rss_gib:.2f} GiB\g<4>{wgs_min_mem:.1f}×–{wgs_max_mem:.1f}× less RAM\g<5>{readme_cpp_mem_clause}",
             text,
             "README.md",
         )
+        truth_rows = (
+            ("hg002-truth", "GIAB HG002 chr20 (operating point)", ("optimal",)),
+            ("hg002-truth", "GIAB HG002 chr20 (raw)", ("none",)),
+            ("hg005-truth", "GIAB HG005 10 kbp", ("optimal",)),
+            ("na24385-b37-truth", "GIAB NA24385 b37", ("optimal",)),
+            ("seqc2-truth", "SEQC2 HCC1395 exome", ()),
+            ("hg008-truth", "GIAB HG008 PDAC", ()),
+        )
+        for truth_name, truth_label, truth_path in truth_rows:
+            truth_data = json.loads(
+                (ev_dir / f"{truth_name}.json").read_text(encoding="utf-8")
+            )
+            java_metrics = (truth_data.get("extra") or {}).get("java") or {}
+            node: object = java_metrics
+            for part in truth_path:
+                node = node.get(part) if isinstance(node, dict) else None
+            if not isinstance(node, dict) or node.get("f_measure") is None:
+                raise ValueError(
+                    f"{truth_name}: missing requested truth metric {truth_path} (f_measure)"
+                )
+            if node.get("threshold") is not None:
+                condition = f"QUAL >= {int(float(node['threshold']))}"
+            elif truth_path:
+                condition = "raw"
+            else:
+                condition = "somatic"
+            f1 = float(node["f_measure"])  # type: ignore[arg-type]
+            text = sub_required(
+                rf"(\|\s*{re.escape(truth_label)}\s*\|\s*)[^|]*(\|\s*)[0-9]+\.[0-9]+(\s*\|)",
+                rf"\g<1>{condition} \g<2>{f1:.4f}\g<3>",
+                text,
+                "README.md",
+            )
         if text != orig_text:
             mismatches.append(str(readme_path.relative_to(repo_root)))
             staged_writes.append((readme_path, text))
@@ -991,7 +1024,8 @@ def check_doc_numbers(repo_root: pathlib.Path) -> list[str]:
                 for name, (_, optimal) in truth_values.items()
                 if optimal is not None and _fmt4(optimal) == value
             )
-            if optimal_hits and not raw_hits and not labeled_re.search(line):
+            match_cell = line[m.start():].split("|", 1)[0]
+            if optimal_hits and not raw_hits and not labeled_re.search(match_cell):
                 errors.append(
                     f"{rel}:{no} presents the optimal-threshold F_1 = {m.group(1)} "
                     f"({', '.join(optimal_hits)}) as the callset F_1; label it "
@@ -1126,13 +1160,26 @@ def _release_checker():
     return module
 
 
-_CHECKER = _release_checker()
-TEST_COUNT_SURFACES = _CHECKER.TEST_COUNT_SURFACES
-test_count_pattern = _CHECKER.test_count_pattern
+_CHECKER = None
+
+
+def _checker():
+    """Lazily load the checker so importing this module never hard-fails."""
+    global _CHECKER
+    if _CHECKER is None:
+        _CHECKER = _release_checker()
+    return _CHECKER
+
+
+def __getattr__(name):
+    """Lazily expose checker-derived names without importing it eagerly."""
+    if name in ("TEST_COUNT_SURFACES", "test_count_pattern"):
+        return getattr(_checker(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def test_count_values() -> dict[str, int]:
-    return _CHECKER.test_count_values()
+    return _checker().test_count_values()
 
 
 def sync_test_counts(repo_root: pathlib.Path, check: bool = False) -> list[str]:
@@ -1144,7 +1191,8 @@ def sync_test_counts(repo_root: pathlib.Path, check: bool = False) -> list[str]:
     """
     values = test_count_values()
     errors: list[str] = []
-    for rel_path, template in TEST_COUNT_SURFACES:
+    checker = _checker()
+    for rel_path, template in checker.TEST_COUNT_SURFACES:
         path = repo_root / rel_path
         if not path.is_file():
             # Partial trees (tests copy only the surfaces they exercise) skip
@@ -1153,7 +1201,7 @@ def sync_test_counts(repo_root: pathlib.Path, check: bool = False) -> list[str]:
             continue
         text = path.read_text(encoding="utf-8")
         expected = template.format(**values)
-        pattern = test_count_pattern(template)
+        pattern = checker.test_count_pattern(template)
         matches = list(pattern.finditer(text))
         if not matches:
             errors.append(

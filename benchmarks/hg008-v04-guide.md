@@ -2,7 +2,7 @@
 
 Truth and timing artifacts behind the slice-to-WGS estimator and the three NIST
 example use-cases (plan: `2026-10-15-hg008-wgs-estimate-ladder`). All runs are
-compute-only `vardictrust` on a 20T/31GB/no-GPU box — no oracle involved.
+compute-only `vardictrust` on a 20T/31GB/no-GPU box, with no oracle involved.
 
 ## 1. V0.4 draft truth (`scratch/g4/hg008/truth/`, tracked in `harness/assets.tsv`)
 
@@ -16,7 +16,7 @@ Source: `.../HG008/Liss_lab/analysis/NIST_HG008-T_somatic-smvar_DraftBenchmark_V
 | `..._nogermlineinterference.bed` | 973K | `20872f86…` | Stratum excluding germline-interference zones |
 
 Left out deliberately: `..._nogermlinewithin50bp.bed` (77M) and
-`..._full_tumornormal.vcf.gz` (26M) — pull only if a stratum needs them.
+`..._full_tumornormal.vcf.gz` (26M). Pull them only if a stratum needs them.
 
 ## 2. Ladder artifacts (`scratch/g4/hg008/ladder/`)
 
@@ -58,12 +58,12 @@ Reusable inputs and evidence (all timings `/usr/bin/time -v`, flags
 * **V0.6 SV/CNV (BLOCKED, filed as finding):** truth pulled (368 KB, tracked in
   `assets.tsv`). truvari 5.5.0 bench of PASS somatic SV calls: 0 TP / 210 FN —
   engine SV records (`<DEL>`/`<DUP>`/`<INV>`) carry no SVLEN/END, so truvari
-  discards all 5 query SVs (`comp cnt: 0`). Only 5/28 SV-class calls are even
+  discards all 5 query SVs (`comp cnt: 0`). Only 5/28 SV-class calls are
   PASS+somatic. V0.6 eval is blocked on SV output representation, not biology;
   no engine tuning attempted here. CNV benchmarking has no established method
-  per the V0.6 README — not attempted.
+  per the V0.6 README, so it is not attempted here.
 * **Edge finding:** BED vs `-R` modes agree on keys/order; 5/97 records differ
-  in DP by ≤3 reads in MSI≥13 poly-A — always use BED mode for truth work.
+  in DP by ≤3 reads in MSI≥13 poly-A. Always use BED mode for truth work.
 
 ## 4. Reproduce
 

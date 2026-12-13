@@ -8,24 +8,23 @@
 > listed at the end; claims reflect pages as fetched that day). This document is
 > provenance for decisions consolidated into project specifications and external validation reports in
 > [`docs/validation/omnibus-empirical-validation.md`](validation/omnibus-empirical-validation.md).
-> Weaknesses are given equal standing to strengths — see §5.
+> Weaknesses get equal standing with strengths. See §5.
 
 ## 1. The wave
 
-AI coding assistants crossed a threshold where a domain expert can reimplement a
-mature tool in days. **rewrites.bio** (Seqera, Apr 2026) is the movement's anchor
-manifesto. Its principles:
+AI coding assistants crossed a threshold: a domain expert can now reimplement a
+mature tool in days. **rewrites.bio** (Seqera, Apr 2026) anchors the movement. Its principles:
 
-1. **Credit the original authors** — README, papers, downstream reports; citations flow to the original.
-2. **Emulate exactly** — byte-for-byte for deterministic tools; scientist-defined float tolerance otherwise; "everything counts": headers, column order, file naming.
-3. **Be transparent about AI** — which tools, what role, how correctness was verified, where validation is thin.
-4. **Think big / work small** — rethink architecture (fold pipeline steps, kill intermediate I/O), but implement in tight loops with output comparison at every step ("AI agents are unreliable for correctness — validate every step").
+1. **Credit the original authors**: README, papers, downstream reports; citations flow to the original.
+2. **Emulate exactly**: byte-for-byte for deterministic tools; scientist-defined float tolerance otherwise; "everything counts": headers, column order, file naming.
+3. **Be transparent about AI**: which tools, what role, how correctness was verified, where validation is thin.
+4. **Think big / work small**: rethink architecture (fold pipeline steps, kill intermediate I/O), but implement in tight loops with output comparison at every step ("AI agents are unreliable for correctness — validate every step").
 5. **Test and benchmark with real data**, documented hardware/datasets/commands.
-6. **Build only what you need** — unsupported features must fail loudly pointing at the original; never silently ignore flags.
-7. **Pin versions and document** — equivalence claims are about an exact version; document commands, data, dates, upstream-update policy.
-8. **Stewardship** — maintain what you ship; preserve hot-swappable compatibility; open source; contribute upstream responsibly (verify manually; *never* AI-generated bug-report evidence).
+6. **Build only what you need**: unsupported features must fail loudly pointing at the original; never silently ignore flags.
+7. **Pin versions and document**: equivalence claims are about an exact version; document commands, data, dates, upstream-update policy.
+8. **Stewardship**: maintain what you ship; preserve hot-swappable compatibility; open source; contribute upstream responsibly (verify manually; *never* AI-generated bug-report evidence).
 
-Origin story: RustQC began as dupRadar rewrite over lunch, became a 15-tool QC suite at >60× speedup; weeks of parity iteration followed the weekend beta ("Stringency in validation will be key to community adoption and trust").
+Origin story: RustQC began as a dupRadar rewrite over lunch and grew into a 15-tool QC suite at >60× speedup. Weeks of parity iteration followed the weekend beta: "Stringency in validation will be key to community adoption and trust".
 
 ## 2. Exemplar rewrites and their evidence models
 
@@ -49,13 +48,13 @@ gates before core aligner work").
 
 ## 3. Community feedback
 
-**Pro** (Heng Li, ["The AI Rewrite Dilemma"](https://lh3.github.io/2026/04/17/the-ai-rewrite-dilemma)): order-of-magnitude speedups for Python/R tools; static Rust binaries end dependency hell; welcomes rewrites of his own tools. Reversibility makes adoption risk-free — swap in, confirm on one run, roll back if needed.
+**Pro** (Heng Li, ["The AI Rewrite Dilemma"](https://lh3.github.io/2026/04/17/the-ai-rewrite-dilemma)): order-of-magnitude speedups for Python/R tools; static Rust binaries end dependency hell; welcomes rewrites of his own tools. Reversibility makes adoption risk-free: swap in, confirm on one run, roll back if needed.
 
-**Con/skepticism** (Kai Blin thread): *"Who will maintain vibe-rewritten tools? Original maintainers won't."* Unmergeable AI PRs burden maintainers; fragmentation risk — subtle rounding/multimap differences poison cross-study comparability.
+**Con/skepticism** (Kai Blin thread): *"Who will maintain vibe-rewritten tools? Original maintainers won't."* Unmergeable AI PRs burden maintainers; fragmentation risk: subtle rounding/multimap differences poison cross-study comparability.
 
 **Deeper critique** ([Clay McLeod](https://claymcleod.dev/blog/2026-07-13-beyond-bioinformatics-rewrites)): emulation preserves historical constraints without separating durable science from accidents; rewrites are seductively easy AI projects; noodles (spec-first foundation) may compound more than any single rewrite; **"a tool author can delegate implementation, but cannot delegate understanding"**; wants provenance-as-runtime-artifact.
 
-**Counter-example teardown** ([polars-bio on RastQC](https://biodatageeks.org/polars-bio/blog/2026/07/04/cheap-to-rewrite-expensive-to-get-right-the-fastqc-compatible-trap/)): claimed FastQC-compatible with wrong core outputs, non-thread-invariant sampling, "speedup" that was parallelism-not-port (slower than the JVM single-threaded, silently gated above 50 MB). Thesis: *a rewrite is a validation contract; cheap generation needs disciplined validation* — spec-driven + test-driven development, golden assertions not header greps, partition-invariance checks, like-for-like benchmarks.
+**Counter-example teardown** ([polars-bio on RastQC](https://biodatageeks.org/polars-bio/blog/2026/07/04/cheap-to-rewrite-expensive-to-get-right-the-fastqc-compatible-trap/)): claimed FastQC-compatible with wrong core outputs, non-thread-invariant sampling, "speedup" that was parallelism-not-port (slower than the JVM single-threaded, silently gated above 50 MB). Thesis: *a rewrite is a validation contract; cheap generation needs disciplined validation*: spec-driven + test-driven development, golden assertions not header greps, partition-invariance checks, like-for-like benchmarks.
 
 **Trust levers that convinced skeptics:** byte-diff against a pinned oracle on real data > any claim; published parity matrices; thread/partition-invariance proofs; manually-verified upstream bug reports; gating artifacts (not just source) before release.
 
@@ -113,10 +112,10 @@ gates before core aligner work").
 ## 7. Addendum 2026-10-11: vardictcpp third arm (this section only is newer than the snapshot)
 
 Every Java-vs-Rust comparison in this repo now runs beside **vardictcpp 3
-`hc52dbad_0` bioconda** (same `vardict-oracle` conda env as the VarDictJava
-oracle; upstream `MHH-Bioinformatics-Hematology/vardictcpp` `v4` `ce0beb86ce` / [`bioconda/bioconda-recipes#71981`](https://github.com/bioconda/bioconda-recipes/pull/71981) / [`MHH-Bioinformatics-Hematology/galaxytools#12`](https://github.com/MHH-Bioinformatics-Hematology/galaxytools/pull/12) / [Wolff, *GigaByte* 2026](https://doi.org/10.46471/gigabyte.194) adds `--vcfall` and raw `-f` filter strings while retaining `CPP-1`..`CPP-12`, and `bioconda::vardict-java` moved to `joachimwolff/VarDictJava` `v1.8.4` in [`bioconda/bioconda-recipes#67584`](https://github.com/bioconda/bioconda-recipes/pull/67584) while `vardict-oracle` keeps `vardict-java=1.8.3` pinned) as an **advisory third arm**: `CPP: MATCH/MISMATCH/SKIP` lines and
+`hc52dbad_0` bioconda** as an **advisory third arm**. It shares the `vardict-oracle` conda env with the VarDictJava
+oracle. Upstream `MHH-Bioinformatics-Hematology/vardictcpp` `v4` `ce0beb86ce` / [`bioconda/bioconda-recipes#71981`](https://github.com/bioconda/bioconda-recipes/pull/71981) / [`MHH-Bioinformatics-Hematology/galaxytools#12`](https://github.com/MHH-Bioinformatics-Hematology/galaxytools/pull/12) / [Wolff, *GigaByte* 2026](https://doi.org/10.46471/gigabyte.194) adds `--vcfall` and raw `-f` filter strings while retaining `CPP-1`..`CPP-12`. `bioconda::vardict-java` moved to `joachimwolff/VarDictJava` `v1.8.4` in [`bioconda/bioconda-recipes#67584`](https://github.com/bioconda/bioconda-recipes/pull/67584), while `vardict-oracle` keeps `vardict-java=1.8.3` pinned. The arm emits `CPP: MATCH/MISMATCH/SKIP` lines and
 `compare_cpp.txt` artifacts, evidence `extra` keys (`cpp_version`, `cpp_head`,
-`cpp_wall_s`, `cpp_maxrss_kb`, `cpp_f1`, `cpp_skip_reason`), `CPP_SKIP=1`
+`cpp_wall_s`, `cpp_maxrss_kb`, `cpp_f1`, `cpp_skip_reason`), and a `CPP_SKIP=1`
 escape. The release gate stays java==rust; cpp divergences are normalized in
 [`docs/upstream-bugs.md`](upstream-bugs.md#cpp-divergences),
 not silently dropped. Broader VarDict rewrites and clinical forks audited against `VarDictRust` include [`Crispy13/VarDictRust2`](https://github.com/Crispy13/VarDictRust2) (which surfaced the `CigarParser.java:1916` `-UN` unpaired-read `IllegalStateException` crash, fixed safely in `VarDictRust`), [`LeiHaoa/RabbitVar`](https://github.com/LeiHaoa/RabbitVar) (C++11/OpenMP VarDict port paired with *DeepFilter*), [`roysomak4/VarDict-Go`](https://github.com/roysomak4/VarDict-Go) (Go `teststrandbias` port), clinical UMI/amplicon/CVE forks ([`fengqing-dong/VarDictJava`](https://github.com/fengqing-dong/VarDictJava) `F1R2`/`F2R1` + duplex UMI, [`Schaudge/VarDictJava`](https://github.com/Schaudge/VarDictJava) `--hotspot` ctDNA, [`crutching/VarDictJava`](https://github.com/crutching/VarDictJava) `-sp` single-primer AMP, [`Kennedy-Lab-UW/VarDictJava`](https://github.com/Kennedy-Lab-UW/VarDictJava) outer-`H` indel clipping, [`hedera-dx/VarDictJava`](https://github.com/hedera-dx/VarDictJava) `AstraZeneca-NGS/VarDictJava#402`, [`invitae/VarDictJava`](https://github.com/invitae/VarDictJava), [`Belay-Diagnostics/VarDictJava`](https://github.com/Belay-Diagnostics/VarDictJava)), and clinical pipeline wrappers (`bcbio-nextgen`, Karolinska `BALSAMIC`, `MSK-ACCESS`, `SomaticSeq`, `PCGR`, and `clintval/vartovcf`). Galaxy wrapper distribution of VarDictRust itself stays a
@@ -165,7 +164,7 @@ This section synthesizes a 5-domain critical engineering and clinical oncology s
    * **Native 8-Column BED Amplicon Calling (`-a`):** Masks primer binding sites and flags single-amplicon PCR artifacts (`AMPBIAS`) without external trimming tools.
    * **Simultaneous Somatic, Germline & Candidate LOH Classification:** Heuristic `STATUS` classification in `postprocess/somatic.rs` (`StrongSomatic`, `LikelySomatic`, `Germline`, `StrongLOH`, `LikelyLOH`, `Deletion`), paired with Fisher exact strand-bias and somatic p-value annotations (`SBF`, `ODDRATIO`, `SSF`), identifies somatic variants alongside germline and candidate LOH events in a single pass.
 2. **Documented Scientific & Community Pain Points (Bian et al., 2018; Chen et al., 2020; Zhang et al., *DeepFilter* 2023; GitHub / Biostars / Reddit):**
-   * **Low-VAF Precision / FDR Without Post-Filtering:** Raw calling at `-f 0.01` yields elevated false positives in homopolymers (`MSI >= 5`) and repeats (on 30× **germline WGS** `HG002`, raw $F_1 = 0.6622$ improves to **$F_1 = 0.9699$** at `QUAL >= 128`; low-VAF somatic and ctDNA panels require separate depth- and VAF-aware calibration).
+   * **Low-VAF Precision / FDR Without Post-Filtering:** Raw calling at `-f 0.01` yields elevated false positives in homopolymers (`MSI >= 5`) and repeats (on 30× **germline WGS** `HG002` chr20 slice, raw $F_1 = 0.6622$ improves to **$F_1 = 0.9699$** at `QUAL >= 128`; low-VAF somatic and ctDNA panels require separate depth- and VAF-aware calibration).
    * **`F1R2`/`F2R1` Orientation Bias & UMI Consensus (Upstream Default vs Opt-In `v1.2.0`):** *Default `--compat=vardictjava`* lacks native FFPE deamination (`C>T`/`G>A`) / 8-oxoG (`C>A`/`G>T`) read-pair orientation modeling (vs. Mutect2 `LearnReadOrientationModel` or Pisces `VQR`) and native duplex UMI collapsing (vs. `fgumi`). Opt-in **`--orientation-bias`** ships both sample-adaptive 12-channel `NetAsym` MAP EM (`=learn`, default on `--preset wes|ctdna`) and fixed `F1R2`/`F2R1` filtering, while **`Switch 42`** (`consensus_bam_compat` under `--compat=v1.2|v1.3|off` / `--preset`) adds consensus-BAM/CRAM interop (`fgumi`/`fgbio`, `DRAGEN`, `UMI-tools`) keeping raw UMI collapsing permanently delegated externally.
    * **Upstream Output Quirks Replicated by Default (`--compat=vardictjava`):**
      * `VD > DP` and `AF > 1` (`VarDictJava#92`, `#242`, `#316`, `#323`, `#386`, `#400`) when soft-clip realignment adds supporting reads (`VD`) without incrementing locus `DP` (reconciled under opt-in `--compat=off` via `reconcile_vd_dp`).

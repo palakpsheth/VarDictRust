@@ -29,15 +29,15 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1030,
-    "core_lib": 756,
+    "total_workspace": 1033,
+    "core_lib": 759,
     "corpus_parity": 110,
     "engine_behavior": 76,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
     "cli_bin": 40,
-    "audit_integration": 6,
     "cli_integration": 37,
+    "audit_integration": 6,
     "harness_self_tests": 42,
     "harness_self_tests_sh": 25,
     "harness_self_tests_py": 17,
@@ -49,7 +49,7 @@ EXPECTED_TEST_COUNTS = {
 # harness/sync_evidence_docs.py, which rewrites stale docs in place.
 TEST_COUNT_SURFACES: tuple[tuple[str, str], ...] = (
     (
-        "README.md",
+        "docs/testing/test-matrix-and-ci-audit.md",
         "{total} harness diagnostic self-tests ({sh} shell tests and {py} Python test suites)",
     ),
     ("CONTRIBUTING.md", "all {total} diagnostic test scripts"),
@@ -1203,7 +1203,7 @@ def check_pre_tag_surfaces(
     )
     require_regex(
         repo_root,
-        "README.md",
+        "docs/testing/test-matrix-and-ci-audit.md",
         (
             rf"{tc['total_workspace']} automated Cargo workspace tests "
             rf"\({tc['core_lib']} core library tests, "
@@ -1211,12 +1211,11 @@ def check_pre_tag_surfaces(
             rf"{tc['engine_behavior']} engine behavior tests, "
             rf"{tc['amplicon_stream_mem']} amplicon streaming memory tests, "
             rf"{tc['cram_stack']} CRAM stack tests, "
-            rf"{tc['audit_integration']} audit memory and allocator integration tests, "
             rf"{tc['cli_bin']} CLI tests, and "
             rf"{tc['cli_integration']} CLI integration binary tests\)"
         ),
         (
-            f"README.md exact {tc['total_workspace']} test breakdown "
+            f"docs/testing/test-matrix-and-ci-audit.md exact {tc['total_workspace']} test breakdown "
             f"({tc['core_lib']} + {tc['corpus_parity']} + {tc['engine_behavior']} + "
             f"{tc['amplicon_stream_mem']} + {tc['cram_stack']} + {tc['cli_bin']} + "
             f"{tc['cli_integration']})"
@@ -1291,8 +1290,8 @@ def check_pre_tag_surfaces(
         tc["engine_behavior"]
         + tc["amplicon_stream_mem"]
         + tc["cram_stack"]
-        + tc["audit_integration"]
         + tc["cli_integration"]
+        + tc["audit_integration"]
     )
     require_regex(
         repo_root,
@@ -1436,8 +1435,8 @@ def check_pre_tag_surfaces(
         tc["engine_behavior"]
         + tc["amplicon_stream_mem"]
         + tc["cram_stack"]
-        + tc["audit_integration"]
         + tc["cli_integration"]
+        + tc["audit_integration"]
     )
     require_regex(
         repo_root,

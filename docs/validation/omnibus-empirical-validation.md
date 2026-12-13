@@ -53,7 +53,7 @@ To provide definitive, reproducible proof of compliance, VarDictRust was evaluat
 
 ## 2. Three-Tier Validation Hierarchy & Dual-Track Framework
 
-To guarantee computational fidelity to the upstream reference implementation, algorithmic robustness, and concordance with physical biological reality, VarDictRust organizes validation into a **Three-Tier Verification Hierarchy** operating across two rigorous tracks (detailed in [`docs/testing/test-matrix-and-ci-audit.md`](../testing/test-matrix-and-ci-audit.md)):
+VarDictRust organizes validation into a **Three-Tier Verification Hierarchy** across two tracks (detailed in [`docs/testing/test-matrix-and-ci-audit.md`](../testing/test-matrix-and-ci-audit.md)) to guarantee computational fidelity to the upstream reference implementation, algorithmic robustness, and concordance with physical biological reality:
 
 - **[Tier-1 (Intermediate Table & Engine Parity)](../testing/test-matrix-and-ci-audit.md#tier-1):** Evaluates raw intermediate TSV tables (`.var`, 36/38/55/61 columns) and upstream fixtures via [`harness/compare_var.py`](../../harness/compare_var.py) and [`harness/run_integration.sh`](../../harness/run_integration.sh) to ensure internal pileup, allele counts, strand statistics, and p-values match the Java engine before formatting.
 - **[Tier-2 (End-to-End VCF Differential Parity vs Live Oracle)](../testing/test-matrix-and-ci-audit.md#tier-2):** Evaluates final VCFv4.2 outputs generated from BAM/CRAM and target BEDs via [`harness/compare.sh`](../../harness/compare.sh) (driven by [`harness/compare_vcf.py`](../../harness/compare_vcf.py)), enforcing exact variant sets, identical FILTER tags, matching genotypes/alleles, and float tolerances $\varepsilon = 10^{-6}$.
@@ -100,7 +100,7 @@ flowchart TD
 
 ## 3. Master 10-Cohort Biological Validation Roster & FAIR Provenance
 
-All biological datasets, reference genomes, and truth standards were retrieved from public federal and consortium mirrors. In accordance with FAIR data principles, all persistent accessions, URLs, file sizes, and cryptographic checksums are cataloged below.
+All biological datasets, reference genomes, and truth standards came from public federal and consortium mirrors. Following FAIR data principles, the tables below catalog every persistent accession, URL, file size, and cryptographic checksum.
 
 ### 3.1 Master 10-Cohort Biological Roster
 
@@ -152,7 +152,7 @@ The table below contrasts the raw discovery baseline (`None`) against the optima
 | **Unfiltered Discovery** | `None` (Raw calls) | 23,062 | 22,803 | 22,458 | 813 | 50.38% | 96.59% | 0.6622 | **0 diffs (EQUAL)** |
 | **Standard Operating Point** | `QUAL >= 128.000` | 23,004 | 22,748 | **553** | 871 | **97.63%** | 96.35% | **0.9699** | **0 diffs (EQUAL)** |
 
-Evaluating SNPs and InDels independently demonstrates high performance across both classes:
+Evaluating SNPs and InDels separately shows high performance in both classes:
 
 | Variant Class | Threshold | Baseline TP | Call TP | False Positives (FP) | False Negatives (FN) | Precision | Sensitivity | $F_1$ Score | Parity |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -199,7 +199,7 @@ Evaluating the full receiver operating characteristic (ROC) curve from `weighted
 <a id="pillar-2"></a><a id="pillar-3"></a>
 ## 5. Pillar 2 & 3: FDA SEQC2 Somatic Whole Exome & Oncogenic Hotspots (HCC1395/BL)
 
-Evaluated against the FDA SEQC2 Somatic Reference Benchmark (triple-negative breast cancer line HCC1395 vs matched lymphoblastoid normal HCC1395BL):
+VarDictRust was evaluated against the FDA SEQC2 Somatic Reference Benchmark (triple-negative breast cancer line HCC1395 vs matched lymphoblastoid normal HCC1395BL):
 
 - **Whole Human Exome Target:** 150,000+ consensus target intervals covering the complete human exome.
 - **Somatic Calling Parameters:** `-f 0.05 --fisher` (5% minimum allele frequency with Fisher's exact test).
@@ -211,7 +211,7 @@ Evaluated against the FDA SEQC2 Somatic Reference Benchmark (triple-negative bre
 <a id="pillar-4"></a>
 ## 6. Pillar 4: GIAB HG008 Somatic PDAC Tumor/Normal WGS & CRAM Twin Parity
 
-Evaluated against high-depth pancreatic ductal adenocarcinoma WGS:
+VarDictRust was evaluated against high-depth pancreatic ductal adenocarcinoma WGS:
 
 - **Library & Depths:** Illumina NovaSeq 6000 paired WGS (195× tumor / 169× normal).
 - **Parity Result:** **18,426 variants** called across high-depth slices; **0 diffs** against live oracle (certified in [`hg008-tier2.json`](../../benchmarks/evidence/hg008-tier2.json) and somatic truth in [`hg008-truth.json`](../../benchmarks/evidence/hg008-truth.json)).
@@ -375,7 +375,7 @@ $$
 ## 10. Coordinate Contracts & Mathematical Formulations
 
 ### 10.1 BAM 0-Based Half-Open (`Pos0`) vs VCF 1-Based Inclusive (`Pos1`)
-To prevent off-by-one errors, VarDictRust enforces coordinate separation via strong Rust newtypes:
+VarDictRust uses strong Rust newtypes to keep coordinate systems separate and prevent off-by-one errors:
 - `Pos0`: 0-based half-open position $[\text{start}\_0, \text{end}\_0)$.
 - `Pos1`: 1-based inclusive position $[\text{start}\_1, \text{end}\_1]$.
 - Conversion: `pos0.to_one_based() = Pos1(pos0.0 + 1)` and `pos1.to_zero_based() = Pos0(pos1.0.saturating_sub(1))`.
@@ -445,7 +445,7 @@ All VCF-stage post-filter cutoffs below (plus `--pass-only`, `--paired-strict`, 
 
 ## 11. Preserved Upstream Filter Gates
 
-A comprehensive audit of the upstream Perl postprocessing scripts (`var2vcf_valid.pl` and `var2vcf_paired.pl`) reveals two legacy filter conditions that are mathematically unreachable under valid genomic inputs:
+An audit of the upstream Perl postprocessing scripts (`var2vcf_valid.pl` and `var2vcf_paired.pl`) found two legacy filter conditions that are mathematically unreachable on valid genomic inputs:
 
 ### The `Cluster0bp` Filter Gate
 In upstream `var2vcf_valid.pl` line 147:
@@ -471,7 +471,7 @@ $$
 The condition $start - pvs < 0$ is strictly unsatisfiable on sorted data.
 
 **Why Preserved in VarDictRust:**
-The `Cluster0bp` filter description is defined in the standard VCF header emitted by VarDictJava:
+VarDictJava defines the `Cluster0bp` filter description in the standard VCF header it emits:
 ```text
 ##FILTER=<ID=Cluster0bp,Description="Two variants are within 0 bp">
 ```
@@ -1146,16 +1146,16 @@ All comparisons evaluate end-to-end VCF output under float tolerance $\varepsilo
 <a id="2-ground-truth-concordance-tier-3-via-rtg-vcfeval-vardictcpp-advisory"></a>
 ### 2. Ground Truth Concordance ([Tier-3](../testing/test-matrix-and-ci-audit.md#tier-3) via RTG vcfeval)
 
-Evaluated against physical ground truth using Real Time Genomics [`rtg vcfeval`](../validation/omnibus-empirical-validation.md#pillar-1):
+VarDictRust was evaluated against physical ground truth using Real Time Genomics [`rtg vcfeval`](../validation/omnibus-empirical-validation.md#pillar-1):
 
 | Benchmark Dataset | Truth Standard | Assay / Threshold | Java & Rust Sites (TP / FP / FN) | vardictcpp Sites (TP / FP / FN)¹ | VarDictJava vcfeval | VarDictRust vcfeval | vardictcpp vcfeval¹ | Rust vs Java | vardictcpp Notes¹ |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| **GIAB HG002** (`chr20` Operating Point) | NIST v4.2.1 High-Confidence | Germline (`QUAL >= 128`) | `22,748 / 553 / 871` | `22,748 / 553 / 871` | `F1: 0.9699 (P: 0.9763, R: 0.9635)` | **`F1: 0.9699 (P: 0.9763, R: 0.9635)`** | `F1: 0.9699 (P: 0.9763, R: 0.9635)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6) |
+| **GIAB HG002** (`chr20` Operating Point) | NIST v4.2.1 High-Confidence | Germline (`QUAL >= 128`) | `22,748 / 553 / 871` | `22,748 / 553 / 871` | `F1: 0.9699 at optimal QUAL (P: 0.9763, R: 0.9635)` | **`F1: 0.9699 at optimal QUAL (P: 0.9763, R: 0.9635)`** | `F1: 0.9699 at optimal QUAL (P: 0.9763, R: 0.9635)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6) |
 | **GIAB HG002** (`chr20` Raw Baseline) | NIST v4.2.1 High-Confidence | Germline (`None` / raw) | `22,803 / 22,458 / 813` | `22,803 / 22,442 / 813` | `F1: 0.6622 (P: 0.5038, R: 0.9659)` | **`F1: 0.6622 (P: 0.5038, R: 0.9659)`** | `F1: 0.6624 (P: 0.5040, R: 0.9659)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6), [`CPP-9`](../upstream-bugs.md#cpp-9) |
 | **GIAB HG002** (`chr1..chr22` Operating Point) | NIST v4.2.1 High-Confidence | Full 22-Autosome WGS (`QUAL >= 103`) | `3,675,845 / 98,898 / 169,002` | `3,675,843 / 98,875 / 169,006` | `F1: 0.9651 (P: 0.9738, R: 0.9566)` | **`F1: 0.9651 (P: 0.9738, R: 0.9566)`** | `F1: 0.9651 (P: 0.9738, R: 0.9566)` | **EQUAL** | [`CPP-9`](../upstream-bugs.md#cpp-9) |
 | **GIAB HG002** (`chr1..chr22` Raw Baseline) | NIST v4.2.1 High-Confidence | Full 22-Autosome WGS (`None` / raw) | `3,688,079 / 3,604,334 / 156,281` | `3,688,070 / 3,604,277 / 156,295` | `F1: 0.6624 (P: 0.5057, R: 0.9598)` | **`F1: 0.6624 (P: 0.5057, R: 0.9598)`** | `F1: 0.6624 (P: 0.5057, R: 0.9598)` | **EQUAL** | [`CPP-9`](../upstream-bugs.md#cpp-9) (`+24/-15` TP) |
-| **GIAB HG005** (Operating Point) | NIST v4.2.1 Han Chinese | Germline (`QUAL >= 226`) | `29 / 1 / 1` | `29 / 1 / 1` | `F1: 0.9667 (P: 0.9667, R: 0.9667)` | **`F1: 0.9667 (P: 0.9667, R: 0.9667)`** | `F1: 0.9667 (P: 0.9667, R: 0.9667)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6) |
-| **GIAB NA24385 b37** (Operating Point) | NIST v4.2.1 Ashkenazi Son | Germline b37 (`QUAL >= 160`) | `5 / 0 / 0` | `5 / 0 / 0` | `F1: 1.0000 (P: 1.0000, R: 1.0000)` | **`F1: 1.0000 (P: 1.0000, R: 1.0000)`** | `F1: 1.0000 (P: 1.0000, R: 1.0000)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6), [`CPP-7`](../upstream-bugs.md#cpp-7) |
+| **GIAB HG005** (Operating Point) | NIST v4.2.1 Han Chinese | Germline (`QUAL >= 226`) | `29 / 1 / 1` | `29 / 1 / 1` | `F1: 0.9667 at optimal QUAL (P: 0.9667, R: 0.9667)` | **`F1: 0.9667 at optimal QUAL (P: 0.9667, R: 0.9667)`** | `F1: 0.9667 at optimal QUAL (P: 0.9667, R: 0.9667)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6) |
+| **GIAB NA24385 b37** (Operating Point) | NIST v4.2.1 Ashkenazi Son | Germline b37 (`QUAL >= 160`) | `5 / 0 / 0` | `5 / 0 / 0` | `F1: 1.0000 at optimal QUAL (P: 1.0000, R: 1.0000)` | **`F1: 1.0000 at optimal QUAL (P: 1.0000, R: 1.0000)`** | `F1: 1.0000 at optimal QUAL (P: 1.0000, R: 1.0000)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6), [`CPP-7`](../upstream-bugs.md#cpp-7) |
 | **SEQC2 HCC1395** (Raw Baseline) | SEQC2 v1.2.1 Somatic Truth | Somatic (`None` / raw) | `1,056 / 11,334 / 140` | `1,056 / 11,333 / 140` | `F1: 0.1555 (P: 0.0852, R: 0.8842)` | **`F1: 0.1555 (P: 0.0852, R: 0.8842)`** | `F1: 0.1555 (P: 0.0852, R: 0.8842)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6), [`CPP-9`](../upstream-bugs.md#cpp-9) |
 | **GIAB HG008** (Raw Baseline) | NIST Draft Benchmark v0.3 | Somatic (`None` / raw) | `575 / 1,565 / 288` | `575 / 1,563 / 288` | `F1: 0.3856 (P: 0.2687, R: 0.6825)` | **`F1: 0.3856 (P: 0.2687, R: 0.6825)`** | `F1: 0.3858 (P: 0.2689, R: 0.6825)` | **EQUAL** | [`CPP-6`](../upstream-bugs.md#cpp-6), [`CPP-9`](../upstream-bugs.md#cpp-9) |
 
