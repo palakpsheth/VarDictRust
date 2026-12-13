@@ -406,7 +406,7 @@ EXPECTED_CLI_HEADINGS = (
     "7. Performance & Concurrency",
 )
 EXPECTED_CLI_FLAG_COUNT = 96
-EXPECTED_COMPAT_SWITCH_COUNT = 56
+EXPECTED_COMPAT_SWITCH_COUNT = 57
 
 
 def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None:
@@ -642,6 +642,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             "cigar_rescue_anchored_dual_sclip",
             "cigar_mnv_no_plus5_qcliff",
             "somatic_is_noise_indel_strong",
+            "paired_pstd_respects_vcf_filter",
         ):
             require_regex(
                 repo_root,

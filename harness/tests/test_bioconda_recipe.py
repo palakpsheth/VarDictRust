@@ -702,7 +702,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn("  license: MIT\n", txt_def)
             default_ver_tuple = tuple(int(x) for x in default_ver.split("."))
             expected_def_switches = (
-                "56 switches"
+                "57 switches"
                 if default_ver_tuple >= (1, 3, 0)
                 else (
                     "53 switches"
@@ -730,7 +730,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn(f"Update vardictrust to {default_ver}", r_def.stdout)
             self.assertNotIn("add-vardictrust", r_def.stdout)
 
-            # 1c) Explicit 1.2.0 emits 50 switches, 1.2.1 emits 53 switches, and >= 1.3.0 emits 56 switches + --compat=v1.1|v1.2|v1.3|off
+            # 1c) Explicit 1.2.0 emits 50 switches, 1.2.1 emits 53 switches, and >= 1.3.0 emits 57 switches + --compat=v1.1|v1.2|v1.3|off
             r120 = subprocess.run(
                 [
                     "bash",
@@ -797,7 +797,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertEqual(r130.returncode, 0, f"prepare_bioconda_pr.sh 1.3.0 failed:\n{r130.stderr}")
             txt130 = tmp_meta.read_text(encoding="utf-8")
             self.assertIn('{% set version = "1.3.0" %}', txt130)
-            self.assertIn("56 switches", txt130)
+            self.assertIn("57 switches", txt130)
             self.assertIn("--compat=v1.1|v1.2|v1.3|off", txt130)
             self.assertNotIn("53 switches", txt130)
             self.assertNotIn("50 switches", txt130)

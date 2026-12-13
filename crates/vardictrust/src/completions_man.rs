@@ -824,8 +824,8 @@ mod tests {
             "manpage missing --orientation-bias, --noise-model, --methylation, or --hotspot"
         );
         assert!(
-            man_txt.contains("56 CompatProfile"),
-            "manpage missing 56 CompatProfile switch count"
+            man_txt.contains("57 CompatProfile"),
+            "manpage missing 57 CompatProfile switch count"
         );
     }
 }

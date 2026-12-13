@@ -7,7 +7,7 @@ abstract: >-
   into a single statically-compiled binary with bounded whole-genome memory and
   native multithreaded BGZF, Tabix (.tbi), and CSI (.csi) indexing. It delivers
   byte-identical output to VarDictJava v1.8.3 by default (--compat=vardictjava /
-  --parity), while adding opt-in --compat=v1.1|v1.2|v1.3|off (56 CompatProfile switches
+  --parity), while adding opt-in --compat=v1.1|v1.2|v1.3|off (57 CompatProfile switches
   including fgumi/fgbio, DRAGEN, and UMI-tools consensus-BAM/CRAM interop,
   100 kbp dynamic-halo region tiling, Complex/MNV non-conflicting reference-depth
   reconciliation, pileup left-alignment/coordinate sorting, anchored bilateral

@@ -45,7 +45,7 @@ about:
     multithreaded BGZF and Tabix/CSI VCF output, opt-in --compat=off
     (--compat=v1.1|v1.2|v1.3|off) correctness, SV, SAM =/X (--eqx), and
     fgumi/fgbio/DRAGEN/UMI-tools consensus-BAM/CRAM interop fixes
-    (56 switches), short- and long-read workflow presets
+    (57 switches), short- and long-read workflow presets
     (--preset wgs|wes|amplicon|ctdna|hifi|ont), --hotspot rescue,
     --orientation-bias FFPE/8-oxoG filtering, --noise-model polymer-stutter
     filtering, --methylation cis-CpG annotation, --amplicon-single-primer
