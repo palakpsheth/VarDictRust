@@ -21,8 +21,11 @@ command -v python3 >/dev/null 2>&1 || skip "python3 not available"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 ARMS_RUN=0
+FIRST_GVCF=""
 
 # Assert the pileup `.var` contract: non-empty, 36 columns, numeric in-bounds coordinates.
+# <bed> must carry the reference's contig names (the vartovcf BED), so rows are matched to
+# intervals by contig as well as coordinates.
 validate_var() { # <var> <bed> <label>
   python3 - "$@" <<'PY'
 import sys
@@ -33,7 +36,7 @@ with open(bed) as fh:
         if not line.strip() or line.startswith("#"):
             continue
         f = line.rstrip("\n").split("\t")
-        intervals.append((int(f[1]), int(f[2])))
+        intervals.append((f[0], int(f[1]), int(f[2])))
 rows, errs = 0, []
 for n, line in enumerate(open(var), 1):
     f = line.rstrip("\n").split("\t")
@@ -52,10 +55,11 @@ for n, line in enumerate(open(var), 1):
     # deleted/duplicated/inverted base and may lie outside the BED.
     symbolic = f[6].startswith("<") and f[6].endswith(">")
     if symbolic:
-        if not any(start >= s + 1 and start <= e for s, e in intervals):
-            errs.append(f"line {n}: SV anchor {f[2]}:{start} outside every BED interval")
-    elif not any(start >= s + 1 and end <= e for s, e in intervals):
-        errs.append(f"line {n}: {f[2]}:{start}-{end} outside every BED interval")
+        ok = any(c == f[2] and start >= s + 1 and start <= e for c, s, e in intervals)
+    else:
+        ok = any(c == f[2] and start >= s + 1 and end <= e for c, s, e in intervals)
+    if not ok:
+        errs.append(f"line {n}: {f[2]}:{start}-{end} outside every BED interval on that contig")
 if errs:
     print(f"FAIL {label}: .var contract violated:", *errs[:5], sep="\n  ")
     sys.exit(1)
@@ -152,13 +156,14 @@ run_arm() { # <label> <ref> <bam> <producer_bed> <sample> <min_fills>
       $1 = c; print }' "$ref.fai" "$bed" > "$WORK/$label.vtc.bed"
   "$VARDICT_BIN" --emit-intermediate -p -z 1 -th 4 \
     -G "$ref" -N "$sample" -b "$bam" -c 1 -S 2 -E 3 -g 4 "$bed" > "$var"
-  validate_var "$var" "$bed" "$label"
+  validate_var "$var" "$WORK/$label.vtc.bed" "$label"
   LC_ALL=C sort -s -t $'\t' -k3,3 -k4,4n "$var" > "$sorted"
   assert_monotonic "$sorted" "$label-sorted"
   vartovcf --sample "$sample" --reference "$ref" --context-3mer --fill-gvcf \
     --fill-gvcf-bed "$WORK/$label.vtc.bed" --output "$vcf" < "$sorted" 2> "$WORK/$label.vartovcf.err" \
     || { cat "$WORK/$label.vartovcf.err" >&2; fail "$label: vartovcf exited non-zero on sorted input"; }
   validate_gvcf "$vcf" "$WORK/$label.vtc.bed" "$label-sorted" "$min_fills"
+  [ -n "$FIRST_GVCF" ] || FIRST_GVCF="$vcf"
   vartovcf --sample "$sample" --reference "$ref" --context-3mer --fill-gvcf \
     --fill-gvcf-bed "$WORK/$label.vtc.bed" --output "$uvcf" < "$var" 2> "$WORK/$label.vartovcf_unsorted.err" \
     || { cat "$WORK/$label.vartovcf_unsorted.err" >&2; fail "$label: vartovcf exited non-zero on unsorted input"; }
@@ -221,14 +226,15 @@ else
   echo "SKIP arm qia: d1vd1 reference / SampleA_QGN1.bam / qiaseq_spe_grch38.amp8.bed not staged"
 fi
 
-# Optional MutSeqR read: only when Rscript and the Bioconductor package are installed.
-if [ -f "$WORK/s7.g.vcf" ] && command -v Rscript >/dev/null 2>&1 \
+[ "$ARMS_RUN" -gt 0 ] || { echo "SKIP: no real-world arm staged"; exit 0; }
+
+# Optional MutSeqR read of any arm's gVCF: only when Rscript and the Bioconductor package are installed.
+if command -v Rscript >/dev/null 2>&1 \
    && Rscript -e 'quit(status = !requireNamespace("MutSeqR", quietly = TRUE))' 2>/dev/null; then
-  Rscript -e 'm <- MutSeqR::import_vcf_data(commandArgs(TRUE)[1]); stopifnot(nrow(m) > 0)' "$WORK/s7.g.vcf"
-  echo "OK MutSeqR: import_vcf_data read the s7 gVCF"
+  Rscript -e 'm <- MutSeqR::import_vcf_data(commandArgs(TRUE)[1]); stopifnot(nrow(m) > 0)' "$FIRST_GVCF"
+  echo "OK MutSeqR: import_vcf_data read $(basename "$FIRST_GVCF")"
 else
   echo "SKIP: MutSeqR not installed (optional read check)"
 fi
 
-[ "$ARMS_RUN" -gt 0 ] || { echo "SKIP: no real-world arm staged"; exit 0; }
 echo "PASS test_vartovcf_interop"
