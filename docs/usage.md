@@ -2,6 +2,25 @@
 
 Install channels, workflow presets, BED coordinate rules and per-modality examples for `vardictrust`.
 
+## Terminology
+
+Several label families overlap. Use the qualified form in prose.
+
+| Label | Meaning | Reference |
+| :--- | :--- | :--- |
+| **Verification Tier-1 / 2 / 3** | `.var` table parity / full-VCF differential parity against VarDictJava / biological truth concordance via `rtg vcfeval` | [Test matrix](testing/test-matrix-and-ci-audit.md#tier-1) |
+| **Toolchain Tier 1 / 2 / 3** | Rust engine / stdlib-only Python harness / conda oracle and benchmark tools | [CONTRIBUTING §2.3](../CONTRIBUTING.md#23-the-three-tier-environment-model-zero-virtualenv-architecture) |
+| **Sample Tier P / E / G** | GCP study samples: targeted panel / whole exome / whole genome | [GCP protocol](validation/gcp-study-protocol.md) |
+| **Level 1-7** | Seven-level engineering test architecture | [Test matrix](testing/test-matrix-and-ci-audit.md#level-1) |
+| **Wave-N** | `CompatProfile` development waves 1-8 in `ROADMAP.md`. The unrelated harness suites are "public-data Wave-4/5/6" | [ROADMAP](../ROADMAP.md) |
+| **Stage N** | GCP study stage 1-6; also `pr_check.sh` stage 1-6 and release phases, always qualified in prose | [GCP protocol](validation/gcp-study-protocol.md) |
+| **Arm A / Arm B** | Full-genome BED geometries: whole chromosomes / pre-tiled GIAB intervals. The "cpp third arm" is the advisory vardictcpp comparator, not a BED arm | [Omnibus report](validation/omnibus-empirical-validation.md) |
+| **Cell / Cohort** | One benchmark execution cell / one biological sample group | [Paper package](../paper/README.md) |
+| **M1-M17** | Extended-coverage modality cells in `harness/run_extended_coverage.sh` order (`M4` = CRISPR `-J/-j`, `M17` = `--DP` stderr routing). Prefer the modality name in prose | [Harness guide](../harness/README.md) |
+| **UB-n / CPP-n / PB-n** | Upstream bug / vardictcpp divergence / parity-breaking optimization candidate from #34 | [Upstream bugs](upstream-bugs.md), [ROADMAP](../ROADMAP.md) |
+| **M-Dn / Switch N** | Ungated parity-restoration ID (`ROADMAP.md` "Landed as Default") / `CompatProfile` switch number | [ROADMAP](../ROADMAP.md) |
+| **v106 / v110 / v120 / v183** | Version shorthand in paths: v1.0.6 / v1.1.0 / v1.2.0 / VarDictJava 1.8.3 | - |
+
 ## Installation
 
 VarDictRust ships across five channels: pre-compiled static/native binaries (`cargo-dist` with SLSA Level 3 provenance), Cargo (`crates.io`), multi-arch Seqera Wave containers, Bioconda (`conda`/`mamba`/`pixi`), and Nextflow (`nf-core/modules`).

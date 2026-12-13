@@ -732,7 +732,7 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             "README.md",
         )
         text = sub_required(
-            r"(- \*\*High-Throughput Speed:\*\* \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× faster(\*\* on WGS/WES, \*\*)[0-9]+\.[0-9]+× faster(\*\* on amplicon panels, and \*\*)[0-9]+\.[0-9]+× parallel scaling(\*\* on 8 threads across full chromosomes \(`)[0-9:]+(?:\.[0-9]+)?(` \$\\to\$ `)[0-9:]+(?:\.[0-9]+)?(` on `chr1`)",
+            r"(- \*\*High-Throughput Speed:\*\* \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× faster(\*\* on WGS/WES, \*\*)[0-9]+\.[0-9]+× faster(\*\* on amplicon panels, and \*\*)[0-9]+\.[0-9]+× parallel scaling(\*\* from 1 to 8 threads \(`)[0-9:]+(?:\.[0-9]+)?(` \$\\to\$ `)[0-9:]+(?:\.[0-9]+)?(` on `chr1`)",
             rf"\g<1>{wgs_min_speedup:.1f}×–{wgs_max_speedup:.1f}× faster\g<2>{amp_speedup:.1f}× faster\g<3>{s8:.2f}× parallel scaling\g<4>{th1_mmss}\g<5>{th8_mmss}\6",
             text,
             "README.md",
@@ -748,7 +748,7 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
                 "on whole-chromosome 1."
             )
         text = sub_required(
-            r"(- \*\*Bounded \$O\(1\)\$ Memory:\*\* Flat RSS scaling \(\$)[0-9]+\.[0-9]+(\\times\$ from 10 Mbp to 249 Mbp on Chr1, `)[0-9]+\.[0-9]+(` \$\\to\$ `)[0-9]+\.[0-9]+ GiB(`\), using \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× less RAM(\*\* than VarDictJava on WGS/WES)(?: and \*\*(?:[0-9]+\.[0-9]+×|—) less RAM\*\* than unchunked `vardictcpp` \(`(?:[0-9]+\.[0-9]+ GiB|—)`\) on whole-chromosome 1\.)",
+            r"(- \*\*Bounded \$O\(1\)\$ Memory:\*\* Bounded RSS scaling \(\$)[0-9]+\.[0-9]+(\\times\$ from 10 Mbp to 249 Mbp on Chr1, `)[0-9]+\.[0-9]+(` \$\\to\$ `)[0-9]+\.[0-9]+ GiB(`\), using \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× less RAM(\*\* than VarDictJava on WGS/WES)(?: and \*\*(?:[0-9]+\.[0-9]+×|—) less RAM\*\* than unchunked `vardictcpp` \(`(?:[0-9]+\.[0-9]+ GiB|—)`\) on whole-chromosome 1\.)",
             rf"\g<1>{rss_ratio:.2f}\g<2>{span10_rss_gib:.2f}\g<3>{chr1_rss_gib:.2f} GiB\g<4>{wgs_min_mem:.1f}×–{wgs_max_mem:.1f}× less RAM\g<5>{readme_cpp_mem_clause}",
             text,
             "README.md",

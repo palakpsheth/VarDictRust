@@ -12,13 +12,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](.github/SECURITY.md)
 
-**VarDictRust** is a fast, memory-safe Rust variant caller for NGS. By default it reproduces [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3 byte for byte (`--compat=vardictjava` / `--parity`), while running **3.3×–15.3× faster on WGS/WES** (up to **41.0× faster** on amplicons) in **7.6×–16.8× less memory**. One static binary replaces the Java, R and Perl pipeline.
+**VarDictRust** is a fast, memory-safe Rust variant caller for NGS. By default it reproduces [VarDictJava](https://github.com/AstraZeneca-NGS/VarDictJava) v1.8.3 output (`--compat=vardictjava` / `--parity`, float tolerance $\varepsilon = 10^{-6}$), while running **3.3×–15.3× faster on WGS/WES** (up to **41.0× faster** on amplicons) in **7.6×–16.8× less memory**. One static binary replaces the Java, R and Perl pipeline.
 
 ## Why VarDictRust
 
 - **Drop-in parity:** identical variant set, `FILTER`, `INFO`/`FORMAT`, genotypes, `TYPE` and somatic `STATUS` to VarDictJava v1.8.3.
-- **High-Throughput Speed:** **3.3×–15.3× faster** on WGS/WES, **41.0× faster** on amplicon panels, and **4.00× parallel scaling** on 8 threads across full chromosomes (`7:43.23` $\to$ `1:55.87` on `chr1`, where VarDictJava OOM-crashes on 31 GiB hosts).
-- **Bounded $O(1)$ Memory:** Flat RSS scaling ($1.33\times$ from 10 Mbp to 249 Mbp on Chr1, `1.49` $\to$ `1.98 GiB`), using **7.6×–16.8× less RAM** than VarDictJava on WGS/WES and **12.3× less RAM** than unchunked `vardictcpp` (`24.34 GiB`) on whole-chromosome 1.
+- **High-Throughput Speed:** **3.3×–15.3× faster** on WGS/WES, **41.0× faster** on amplicon panels, and **4.00× parallel scaling** from 1 to 8 threads (`7:43.23` $\to$ `1:55.87` on `chr1`, where VarDictJava OOM-crashes on 31 GiB hosts).
+- **Bounded $O(1)$ Memory:** Bounded RSS scaling ($1.33\times$ from 10 Mbp to 249 Mbp on Chr1, `1.49` $\to$ `1.98 GiB`), using **7.6×–16.8× less RAM** than VarDictJava on WGS/WES and **12.3× less RAM** than unchunked `vardictcpp` (`24.34 GiB`) on whole-chromosome 1.
 - **One binary:** native BAM/CRAM, multithreaded BGZF and `.tbi`/`.csi` indexing; no JVM, R or Perl at runtime.
 - **Memory-safe engine:** `#![forbid(unsafe_code)]`; malformed input returns an actionable error instead of crashing.
 
@@ -66,9 +66,9 @@ Default is VarDictJava parity. Add `--compat=off` or a `--preset` for opt-in cor
 
 ## Performance & validation
 
-Truth-set concordance (`rtg vcfeval`, Tier-3), matching VarDictJava v1.8.3 site for site:
+Accuracy against biological truth sets (`rtg vcfeval`, [Tier-3](docs/testing/test-matrix-and-ci-audit.md#tier-3)). VarDictRust and VarDictJava v1.8.3 call identical sites, so both share these F1 values:
 
-| Truth set | Condition | F1 |
+| Truth set | Condition | F1 vs truth |
 | :--- | :--- | ---: |
 | GIAB HG002 chr20 (operating point) | QUAL >= 128 | 0.9699 |
 | GIAB HG002 chr20 (raw) | raw | 0.6622 |
