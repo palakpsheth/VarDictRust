@@ -20,6 +20,7 @@ command -v python3 >/dev/null 2>&1 || skip "python3 not available"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+ARMS_RUN=0
 
 # Assert the pileup `.var` contract: non-empty, 36 columns, numeric in-bounds coordinates.
 validate_var() { # <var> <bed> <label>
@@ -65,9 +66,9 @@ print(f"OK {label}: {rows} .var rows, 36 columns, coordinates inside the BED")
 PY
 }
 
-# Assert non-decreasing Start (the documented sort, or Switch 53's native sort).
+# Assert non-decreasing Start per contig (the documented sort is contig-major: -k3,3 -k4,4n).
 assert_monotonic() { # <var> <label>
-  awk -F'\t' 'NR > 1 && $4 < prev { bad++; printf "%s:%s after %s\n", $3, $4, prev > "/dev/stderr" } { prev = $4 } END { exit bad > 0 }' "$1" \
+  awk -F'\t' 'NR > 1 && $3 == prevc && $4 < prev { bad++; printf "%s:%s after %s\n", $3, $4, prev > "/dev/stderr" } { prevc = $3; prev = $4 } END { exit bad > 0 }' "$1" \
     || fail "$2: Start is not monotonic"
 }
 
@@ -140,6 +141,8 @@ PY
 #   default compat + documented sort, default compat unsorted (must equal), --compat=v1.2 native sort.
 run_arm() { # <label> <ref> <bam> <producer_bed> <sample> <min_fills>
   local label=$1 ref=$2 bam=$3 bed=$4 sample=$5 min_fills=$6
+  [ -f "$ref.fai" ] || { echo "SKIP arm $label: $ref.fai not staged"; return 0; }
+  ARMS_RUN=$((ARMS_RUN + 1))
   local var="$WORK/$label.var" sorted="$WORK/$label.sorted.var"
   local vcf="$WORK/$label.g.vcf" uvcf="$WORK/$label.unsorted.g.vcf" v12="$WORK/$label.v12.g.vcf"
   # vartovcf validates BED contigs against the reference: use the reference's own names.
@@ -227,4 +230,5 @@ else
   echo "SKIP: MutSeqR not installed (optional read check)"
 fi
 
+[ "$ARMS_RUN" -gt 0 ] || { echo "SKIP: no real-world arm staged"; exit 0; }
 echo "PASS test_vartovcf_interop"
