@@ -29,8 +29,8 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1033,
-    "core_lib": 759,
+    "total_workspace": 1034,
+    "core_lib": 760,
     "corpus_parity": 110,
     "engine_behavior": 76,
     "amplicon_stream_mem": 2,
