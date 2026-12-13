@@ -50,4 +50,21 @@ grep -q 'cpp_f1_normalized' harness/lib/concordance_cpp.sh || { echo "FAIL: lib/
 grep -Eq 'cpp_f1_normalized|concordance_cpp\.sh' harness/concordance_germline.sh || { echo "FAIL: concordance_germline missing cpp_f1_normalized"; fail=1; }
 grep -Eq 'cpp_f1_normalized|concordance_cpp\.sh' harness/concordance_pair.sh || { echo "FAIL: concordance_pair missing cpp_f1_normalized"; fail=1; }
 
+# run_self_tests.sh must fail closed when it discovers zero tests, and stay green on a non-empty suite.
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/bcftools"; chmod +x "$T/bin/bcftools"
+mk_tree() { # <dir>: runner + portable lib with an empty tests dir
+  mkdir -p "$1/harness/lib" "$1/harness/tests"
+  cp harness/run_self_tests.sh "$1/harness/"
+  cp harness/lib/portable.sh "$1/harness/lib/"
+}
+mk_tree "$T/empty"
+out=$(PATH="$T/bin:$PATH" bash "$T/empty/harness/run_self_tests.sh" 2>&1) && rc=0 || rc=$?
+[ "$rc" -ne 0 ] || { echo "FAIL: run_self_tests.sh exited 0 with zero discovered tests"; fail=1; }
+grep -qiE 'no .*tests? discovered|zero tests' <<<"$out" || { echo "FAIL: zero-test failure did not explain itself: $out"; fail=1; }
+mk_tree "$T/one"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$T/one/harness/tests/test_ok.sh"
+PATH="$T/bin:$PATH" bash "$T/one/harness/run_self_tests.sh" >/dev/null 2>&1 || { echo "FAIL: run_self_tests.sh rejected a one-test passing suite"; fail=1; }
+
 [ $fail -eq 0 ] && echo "PASS test_golden_wiring"; exit $fail

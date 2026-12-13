@@ -12,6 +12,7 @@ Conforms strictly to the Python Standard Library purity constraint (zero PyPI de
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import pathlib
 import re
@@ -131,6 +132,67 @@ class TestFuzzRegistry(unittest.TestCase):
             self.assertIn(f"Schedule: {len(EXPECTED_FUZZ_TARGETS)} targets", res.stdout)
             for tgt in sorted(EXPECTED_FUZZ_TARGETS):
                 self.assertIn(tgt, res.stdout, f"--dry-run output missing target {tgt}")
+
+
+class TestFuzzCorpusCap(unittest.TestCase):
+    def setUp(self):
+        self.seed_corpus_path = (
+            ROOT_DIR / "crates" / "vardictrust-core" / "fuzz" / "seed_corpus.py"
+        )
+
+    def _load_seed_corpus(self):
+        self.assertTrue(
+            self.seed_corpus_path.is_file(), f"Missing {self.seed_corpus_path}"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "seed_corpus", self.seed_corpus_path
+        )
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_prune_corpus_caps_files_and_bytes_per_target_by_mtime(self):
+        seed_corpus = self._load_seed_corpus()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            target = root / "fuzz_realign"
+            target.mkdir()
+            base_mtime = 1_700_000_000
+            for i in range(6):
+                path = target / f"seed_{i}"
+                path.write_bytes(b"x" * (i + 1))
+                os.utime(path, (base_mtime + i, base_mtime + i))
+            other = root / "fuzz_bed_parser"
+            other.mkdir()
+            (other / "only").write_bytes(b"y")
+
+            removed = seed_corpus.prune_corpus(root, max_files=3, max_bytes=1024)
+            self.assertEqual(
+                sorted(p.name for p in target.iterdir()),
+                ["seed_3", "seed_4", "seed_5"],
+                "prune must keep the newest files up to max_files",
+            )
+            self.assertEqual(len(removed), 3)
+            self.assertTrue(
+                (other / "only").is_file(),
+                "prune must not cross target directories",
+            )
+
+            removed = seed_corpus.prune_corpus(root, max_files=100, max_bytes=7)
+            self.assertEqual(
+                sorted(p.name for p in target.iterdir()),
+                ["seed_5"],
+                "prune must stop keeping files once max_bytes is exhausted",
+            )
+            self.assertEqual(len(removed), 2)
+
+            self.assertEqual(
+                seed_corpus.prune_corpus(root, max_files=100, max_bytes=7),
+                [],
+                "prune must be idempotent",
+            )
 
 
 if __name__ == "__main__":

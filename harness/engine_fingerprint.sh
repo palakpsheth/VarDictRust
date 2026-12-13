@@ -20,6 +20,14 @@ GATE_FILES=(
   benchmarks/env/vardict-oracle.yml
   harness/setup_oracle.sh
   harness/compare_vcf.py
+  harness/concordance.sh
+  harness/concordance_germline.sh
+  harness/concordance_multimodal.sh
+  harness/concordance_pair.sh
+  harness/concordance_sv.sh
+  harness/lib/concordance_cpp.sh
+  harness/record_evidence.py
+  harness/perf_budget.py
   harness/run_extended_coverage.sh
   harness/run_multimodal_slices.sh
   harness/slices.tsv
