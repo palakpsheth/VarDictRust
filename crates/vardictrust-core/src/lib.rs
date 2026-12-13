@@ -656,14 +656,63 @@ fn unowned_halo_v2_is_noise(
 
 fn dedup_simple_seam_owned_vec(
     config: &config::Config,
-    mut items: Vec<(bool, i32, crate::variations::Variant)>,
+    items: Vec<(bool, i32, crate::variations::Variant)>,
 ) -> Vec<(i32, crate::variations::Variant)> {
-    if config.pileup_sort_enabled() && !config.compat.pileup_left_align_sort_and_seam {
-        items.sort_by_key(|(_, orig, v)| v.effective_sort_pos(*orig));
-        return items.into_iter().map(|(_, orig, v)| (orig, v)).collect();
-    }
     if items.is_empty() {
         return Vec::new();
+    }
+    if config.pileup_sort_enabled() && !config.compat.pileup_left_align_sort_and_seam {
+        // `--pileup-sort` is order-only: holdback combines rows from many tiles into one
+        // batch, so keep every owned row and drop an unowned row only when an owned row
+        // with the same allele identity exists (default per-tile flushes keep the rest).
+        let keep_flags: Vec<bool> = {
+            let mut owned_keys: rustc_hash::FxHashSet<(i32, i32, &str, &str)> =
+                rustc_hash::FxHashSet::default();
+            for (owned, _, v) in &items {
+                if *owned {
+                    let sv_end = if v.var_allele.starts_with('<') {
+                        v.symbolic_sv_discriminant()
+                    } else {
+                        0
+                    };
+                    owned_keys.insert((
+                        v.start_pos,
+                        sv_end,
+                        v.ref_allele.as_str(),
+                        v.var_allele.as_str(),
+                    ));
+                }
+            }
+            let mut seen_unowned: rustc_hash::FxHashSet<(i32, i32, &str, &str)> =
+                rustc_hash::FxHashSet::default();
+            items
+                .iter()
+                .map(|(owned, _, v)| {
+                    if *owned {
+                        return true;
+                    }
+                    let sv_end = if v.var_allele.starts_with('<') {
+                        v.symbolic_sv_discriminant()
+                    } else {
+                        0
+                    };
+                    let key = (
+                        v.start_pos,
+                        sv_end,
+                        v.ref_allele.as_str(),
+                        v.var_allele.as_str(),
+                    );
+                    !owned_keys.contains(&key) && seen_unowned.insert(key)
+                })
+                .collect()
+        };
+        let mut out: Vec<(i32, crate::variations::Variant)> = items
+            .into_iter()
+            .zip(keep_flags)
+            .filter_map(|((_, orig, v), keep)| keep.then_some((orig, v)))
+            .collect();
+        out.sort_by_key(|&(orig, ref v)| v.effective_sort_pos(orig));
+        return out;
     }
     let mut keep_flags = vec![true; items.len()];
     for (idx, (owned, _, v)) in items.iter().enumerate() {
@@ -743,7 +792,7 @@ fn dedup_simple_seam_owned_vec(
     crate::variations::dedup_post_norm_vec(&mut out, |(_, v)| {
         (!v.bypasses_post_norm_dedup(config.pileup)).then_some((0u8, v, v))
     });
-    if config.compat.coordinate_sorted_vars {
+    if config.compat.coordinate_sorted_vars || config.pileup_sort_enabled() {
         out.sort_by_key(|&(orig, ref v)| v.effective_sort_pos(orig));
     }
     out
@@ -20087,7 +20136,7 @@ mod tests {
     }
 
     #[test]
-    fn pileup_sort_seam_finalizer_sorts_and_retains_every_row() {
+    fn pileup_sort_seam_finalizer_sorts_and_dedups_like_default() {
         let mk = |pos: i32| -> crate::variations::Variant {
             let mut v = crate::variations::Variant::new();
             v.start_pos = pos;
@@ -20116,17 +20165,21 @@ mod tests {
             (true, 50, mk(50)),
         ];
         let out = dedup_simple_seam_owned_vec(&cfg, items);
+        // Ownership-only drops: the unowned duplicate is removed because an owned twin
+        // exists, while every owned row survives. The unowned pos-0 companion has no owned
+        // twin, so it is retained (and sorted at its origin position) like default output.
         assert_eq!(
             out.len(),
-            5,
-            "sort-only must not drop rows; the downstream SplitVarDeduper owns dedup"
+            4,
+            "sort-only drops only unowned rows with an owned twin"
         );
         let starts: Vec<i32> = out
             .iter()
             .map(|&(orig, ref v)| v.effective_sort_pos(orig))
             .collect();
-        assert!(
-            starts.windows(2).all(|w| w[0] <= w[1]),
+        assert_eq!(
+            starts,
+            vec![50, 100, 150, 210],
             "seam rows must be ordered: {starts:?}"
         );
     }
