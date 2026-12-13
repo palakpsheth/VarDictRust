@@ -76,6 +76,16 @@ assert_monotonic() { # <var> <label>
     || fail "$2: Start is not monotonic"
 }
 
+# Assert non-decreasing Start per contig for positive rows; pos-0 companion rows are
+# deliberately ordered at origin_pos while printing Start=0, so they are exempt.
+assert_monotonic_positive() { # <var> <label>
+  awk -F'\t' 'NR > 1 && $4 > 0 {
+      if ($3 == prevc && $4 < prev) { bad++; printf "%s:%s after %s\n", $3, $4, prev > "/dev/stderr" }
+      prevc = $3; prev = $4
+    } END { exit bad > 0 }' "$1" \
+    || fail "$2: positive Start is not monotonic"
+}
+
 # Assert the gVCF contract: SITE_DP + CONTEXT_3mer on every record, non-decreasing POS,
 # complete unique positions over every BED interval, consistent SITE_DP, valid GVCF_FILL.
 validate_gvcf() { # <gvcf> <bed> <label> <min_fills>
@@ -177,6 +187,16 @@ run_arm() { # <label> <ref> <bam> <producer_bed> <sample> <min_fills>
     --fill-gvcf-bed "$WORK/$label.vtc.bed" --output "$v12" < "$WORK/$label.v12.var" 2> "$WORK/$label.v12.err" \
     || { cat "$WORK/$label.v12.err" >&2; fail "$label: vartovcf exited non-zero on --compat=v1.2 output"; }
   validate_gvcf "$v12" "$WORK/$label.vtc.bed" "$label-v1.2" 0
+  local psort="$WORK/$label.psort.var" pvcf="$WORK/$label.psort.g.vcf"
+  "$VARDICT_BIN" --emit-intermediate -p -z 1 -th 4 --pileup-sort \
+    -G "$ref" -N "$sample" -b "$bam" -c 1 -S 2 -E 3 -g 4 "$bed" > "$psort"
+  assert_monotonic_positive "$psort" "$label-pileup-sort"
+  vartovcf --sample "$sample" --reference "$ref" --context-3mer --fill-gvcf \
+    --fill-gvcf-bed "$WORK/$label.vtc.bed" --output "$pvcf" < "$psort" 2> "$WORK/$label.psort.err" \
+    || { cat "$WORK/$label.psort.err" >&2; fail "$label: vartovcf exited non-zero on --pileup-sort output"; }
+  diff <(grep -v '^#' "$vcf") <(grep -v '^#' "$pvcf") > "$WORK/$label.psort.diff" \
+    || { head -5 "$WORK/$label.psort.diff" >&2; fail "$label: --pileup-sort gVCF differs from externally sorted gVCF"; }
+  echo "OK $label: --pileup-sort gVCF == sorted gVCF"
 }
 
 # --- Arm s7: GRCh37 MRE11a amplicon (4-column insert BED + a no-coverage interval) ---
@@ -200,6 +220,42 @@ HG008_BED="$G4/hg008/slices.bed"
 if [ -f "$HG008_REF" ] && [ -f "$HG008_BAM" ] && [ -f "$HG008_BED" ]; then
   head -1 "$HG008_BED" > "$WORK/hg008_1.bed"
   run_arm hg008 "$HG008_REF" "$HG008_BAM" "$WORK/hg008_1.bed" HG008N 1
+  if [ -f "$HG008_REF" ] && [ -f "$HG008_BAM" ] && [ -f "$HG008_BED" ]; then
+    awk -F'\t' '!seen[$1]++ { print; if (++n == 2) exit }' "$HG008_BED" > "$WORK/hg008_2contig.bed"
+    if [ "$(cut -f1 "$WORK/hg008_2contig.bed" | sort -u | wc -l)" -eq 2 ]; then
+      "$VARDICT_BIN" --emit-intermediate -p -z 1 -th 4 --pileup-sort \
+        -G "$HG008_REF" -N HG008N -b "$HG008_BAM" -c 1 -S 2 -E 3 -g 4 "$WORK/hg008_2contig.bed" > "$WORK/hg008_2contig.var"
+      python3 - "$WORK/hg008_2contig.var" "$WORK/hg008_2contig.bed" <<'PY'
+import sys
+rows, bed = sys.argv[1], sys.argv[2]
+want = []
+for line in open(bed):
+    if line.strip() and not line.startswith("#"):
+        c = line.split("\t")[0]
+        if c not in want:
+            want.append(c)
+seen, errs, prev_c, prev_s = [], [], None, 0
+for n, line in enumerate(open(rows), 1):
+    f = line.rstrip("\n").split("\t")
+    c, s = f[2], int(f[3])
+    if not seen or seen[-1] != c:
+        seen.append(c)
+    if s > 0:
+        if c == prev_c and s < prev_s:
+            errs.append(f"line {n}: {c}:{s} after {prev_s}")
+        prev_c, prev_s = c, s
+if seen != want:
+    errs.append(f"contig blocks {seen} != BED order {want}")
+if errs:
+    print("FAIL two-contig:", *errs[:5], sep="\n  "); sys.exit(1)
+print(f"OK two-contig: {len(seen)} contig blocks in BED order")
+PY
+    else
+      echo "SKIP two-contig: HG008 BED has <2 contigs"
+    fi
+  else
+    echo "SKIP two-contig: HG008 data not staged"
+  fi
 else
   echo "SKIP arm hg008: GIABv3 reference / HG008-N.slice.bam / slices.bed not staged"
 fi
