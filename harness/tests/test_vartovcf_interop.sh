@@ -47,7 +47,13 @@ for n, line in enumerate(open(var), 1):
         continue
     if start > end:
         errs.append(f"line {n}: Start {start} > End {end}")
-    if not any(start >= s + 1 and end <= e for s, e in intervals):
+    # Symbolic SVs are anchored in the region but their End is the last
+    # deleted/duplicated/inverted base and may lie outside the BED.
+    symbolic = f[6].startswith("<") and f[6].endswith(">")
+    if symbolic:
+        if not any(start >= s + 1 and start <= e for s, e in intervals):
+            errs.append(f"line {n}: SV anchor {f[2]}:{start} outside every BED interval")
+    elif not any(start >= s + 1 and end <= e for s, e in intervals):
         errs.append(f"line {n}: {f[2]}:{start}-{end} outside every BED interval")
 if errs:
     print(f"FAIL {label}: .var contract violated:", *errs[:5], sep="\n  ")
@@ -59,13 +65,113 @@ print(f"OK {label}: {rows} .var rows, 36 columns, coordinates inside the BED")
 PY
 }
 
-# Assert non-decreasing Start after coordinate sorting.
+# Assert non-decreasing Start (the documented sort, or Switch 53's native sort).
 assert_monotonic() { # <var> <label>
   awk -F'\t' 'NR > 1 && $4 < prev { bad++; printf "%s:%s after %s\n", $3, $4, prev > "/dev/stderr" } { prev = $4 } END { exit bad > 0 }' "$1" \
     || fail "$2: Start is not monotonic"
 }
 
-# --- Arm s7: GRCh37 MRE11a amplicon (4-column insert BED) ---
+# Assert the gVCF contract: SITE_DP + CONTEXT_3mer on every record, non-decreasing POS,
+# complete unique positions over every BED interval, consistent SITE_DP, valid GVCF_FILL.
+validate_gvcf() { # <gvcf> <bed> <label> <min_fills>
+  python3 - "$@" <<'PY'
+import sys
+gvcf, bed, label, min_fills = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+intervals = []
+with open(bed) as fh:
+    for line in fh:
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.rstrip("\n").split("\t")
+        intervals.append((f[0], int(f[1]), int(f[2])))
+records, errs = [], []
+for line in open(gvcf):
+    if line.startswith("#"):
+        continue
+    records.append(line.rstrip("\n").split("\t"))
+if not records:
+    print(f"FAIL {label}: gVCF has no records")
+    sys.exit(1)
+prev_pos, site_dp, unique, fills = {}, {}, {}, 0
+for f in records:
+    chrom, pos = f[0], int(f[1])
+    if chrom in prev_pos and pos < prev_pos[chrom]:
+        errs.append(f"{chrom}:{pos} out of order after {prev_pos[chrom]}")
+    prev_pos[chrom] = pos
+    keys = f[8].split(":")
+    if "SITE_DP" not in keys:
+        errs.append(f"{chrom}:{pos} FORMAT lacks SITE_DP")
+    else:
+        i = keys.index("SITE_DP")
+        sample = f[9].split(":")
+        v = sample[i] if i < len(sample) else "."
+        if v in (".", ""):
+            errs.append(f"{chrom}:{pos} SITE_DP missing")
+        elif (chrom, pos) in site_dp and site_dp[(chrom, pos)] != v:
+            errs.append(f"{chrom}:{pos} SITE_DP {v} != {site_dp[(chrom, pos)]} for another record")
+        else:
+            site_dp[(chrom, pos)] = v
+    if "CONTEXT_3mer" not in f[7]:
+        errs.append(f"{chrom}:{pos} INFO lacks CONTEXT_3mer")
+    fill = ""
+    for kv in f[7].split(";"):
+        if kv.startswith("GVCF_FILL="):
+            fill = kv.split("=", 1)[1]
+    if fill:
+        fills += 1
+        if fill not in {"ROWS", "SPANNED", "NO_READS"}:
+            errs.append(f"{chrom}:{pos} unknown GVCF_FILL={fill}")
+    unique.setdefault(chrom, set()).add(pos)
+for chrom, start, end in intervals:
+    have = unique.get(chrom, set())
+    missing = [p for p in range(start + 1, end + 1) if p not in have]
+    if missing:
+        errs.append(f"{chrom}:{start}-{end} missing {len(missing)} positions, first {missing[:3]}")
+if fills < min_fills:
+    errs.append(f"{fills} filled positions, expected at least {min_fills}")
+if errs:
+    print(f"FAIL {label}: gVCF contract violated:", *errs[:5], sep="\n  ")
+    sys.exit(1)
+print(f"OK {label}: {len(records)} gVCF records, {sum(len(s) for s in unique.values())} positions, {fills} fills")
+PY
+}
+
+# Run one real-world arm end to end:
+#   default compat + documented sort, default compat unsorted (must equal), --compat=v1.2 native sort.
+run_arm() { # <label> <ref> <bam> <producer_bed> <sample> <min_fills>
+  local label=$1 ref=$2 bam=$3 bed=$4 sample=$5 min_fills=$6
+  local var="$WORK/$label.var" sorted="$WORK/$label.sorted.var"
+  local vcf="$WORK/$label.g.vcf" uvcf="$WORK/$label.unsorted.g.vcf" v12="$WORK/$label.v12.g.vcf"
+  # vartovcf validates BED contigs against the reference: use the reference's own names.
+  awk -v OFS='\t' 'NR == FNR { ref[$1] = 1; next }
+    { c = $1
+      if (!(c in ref)) { alt = (substr(c, 1, 3) == "chr") ? substr(c, 4) : "chr" c; if (alt in ref) c = alt }
+      $1 = c; print }' "$ref.fai" "$bed" > "$WORK/$label.vtc.bed"
+  "$VARDICT_BIN" --emit-intermediate -p -z 1 -th 4 \
+    -G "$ref" -N "$sample" -b "$bam" -c 1 -S 2 -E 3 -g 4 "$bed" > "$var"
+  validate_var "$var" "$bed" "$label"
+  LC_ALL=C sort -s -t $'\t' -k3,3 -k4,4n "$var" > "$sorted"
+  assert_monotonic "$sorted" "$label-sorted"
+  vartovcf --sample "$sample" --reference "$ref" --context-3mer --fill-gvcf \
+    --fill-gvcf-bed "$WORK/$label.vtc.bed" --output "$vcf" < "$sorted" 2> "$WORK/$label.vartovcf.err" \
+    || { cat "$WORK/$label.vartovcf.err" >&2; fail "$label: vartovcf exited non-zero on sorted input"; }
+  validate_gvcf "$vcf" "$WORK/$label.vtc.bed" "$label-sorted" "$min_fills"
+  vartovcf --sample "$sample" --reference "$ref" --context-3mer --fill-gvcf \
+    --fill-gvcf-bed "$WORK/$label.vtc.bed" --output "$uvcf" < "$var" 2> "$WORK/$label.vartovcf_unsorted.err" \
+    || { cat "$WORK/$label.vartovcf_unsorted.err" >&2; fail "$label: vartovcf exited non-zero on unsorted input"; }
+  diff <(grep -v '^#' "$vcf") <(grep -v '^#' "$uvcf") > "$WORK/$label.order.diff" \
+    || { head -5 "$WORK/$label.order.diff" >&2; fail "$label: gVCF content depends on input order"; }
+  echo "OK $label: sorted == unsorted gVCF records"
+  "$VARDICT_BIN" --emit-intermediate -p -z 1 -th 4 --compat=v1.2 \
+    -G "$ref" -N "$sample" -b "$bam" -c 1 -S 2 -E 3 -g 4 "$bed" > "$WORK/$label.v12.var"
+  assert_monotonic "$WORK/$label.v12.var" "$label-v1.2-native"
+  vartovcf --sample "$sample" --reference "$ref" --context-3mer --fill-gvcf \
+    --fill-gvcf-bed "$WORK/$label.vtc.bed" --output "$v12" < "$WORK/$label.v12.var" 2> "$WORK/$label.v12.err" \
+    || { cat "$WORK/$label.v12.err" >&2; fail "$label: vartovcf exited non-zero on --compat=v1.2 output"; }
+  validate_gvcf "$v12" "$WORK/$label.vtc.bed" "$label-v1.2" 0
+}
+
+# --- Arm s7: GRCh37 MRE11a amplicon (4-column insert BED + a no-coverage interval) ---
 S7_REF="$DATA_ROOT/VarDictJava/testdata/fastas/GRCh37.fa"
 S7_BAM="$DATA_ROOT/VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/MRE11a.bam"
 S7_BED="$ROOT_DIR/harness/slices/s7.bed"
@@ -74,16 +180,42 @@ if [ -f "$S7_REF" ] && [ -f "$S7_BAM" ] && [ -f "$S7_BED" ]; then
     printf 'chr11\t94150000\t94150096\tnocov\n'
     awk 'BEGIN{OFS="\t"}{print $1,$7,$8,$4}' "$S7_BED"
   } > "$WORK/s7_two_regions.bed"
-  "$VARDICT_BIN" --emit-intermediate -p -z 1 -th 4 \
-    -G "$S7_REF" -N SAMPLE -b "$S7_BAM" \
-    -c 1 -S 2 -E 3 -g 4 "$WORK/s7_two_regions.bed" > "$WORK/s7.var"
-  validate_var "$WORK/s7.var" "$WORK/s7_two_regions.bed" s7
-  LC_ALL=C sort -s -t $'\t' -k3,3 -k4,4n "$WORK/s7.var" > "$WORK/s7.sorted.var"
-  assert_monotonic "$WORK/s7.sorted.var" s7-sorted
-  CONTIG="$(awk -F'\t' 'NR == 1 { print $3 }' "$WORK/s7.var")"
-  awk -v OFS='\t' -v c="$CONTIG" '{$1 = c; print}' "$WORK/s7_two_regions.bed" > "$WORK/s7_two_regions_refnames.bed"
+  run_arm s7 "$S7_REF" "$S7_BAM" "$WORK/s7_two_regions.bed" SAMPLE 1
 else
   echo "SKIP arm s7: GRCh37.fa / MRE11a.bam / s7.bed not staged"
+fi
+
+# --- Arm hg008: GIAB HG008 normal WGS slice (GRCh38 GIABv3), first interval ---
+HG008_REF="$G4/ref/giabv3/GRCh38_GIABv3.fasta"
+HG008_BAM="$G4/hg008/HG008-N.slice.bam"
+HG008_BED="$G4/hg008/slices.bed"
+if [ -f "$HG008_REF" ] && [ -f "$HG008_BAM" ] && [ -f "$HG008_BED" ]; then
+  head -1 "$HG008_BED" > "$WORK/hg008_1.bed"
+  run_arm hg008 "$HG008_REF" "$HG008_BAM" "$WORK/hg008_1.bed" HG008N 1
+else
+  echo "SKIP arm hg008: GIABv3 reference / HG008-N.slice.bam / slices.bed not staged"
+fi
+
+# --- Arm seqc2: FDA SEQC2 HCC1395 tumor slice (GRCh38 d1vd1), first 5 kb ---
+SEQC2_REF="$G4/ref/d1vd1/GRCh38.d1.vd1.fa"
+SEQC2_BAM="$G4/seqc2/HCC1395.bam"
+SEQC2_BED="$G4/seqc2/slices.bed"
+if [ -f "$SEQC2_REF" ] && [ -f "$SEQC2_BAM" ] && [ -f "$SEQC2_BED" ]; then
+  awk 'BEGIN{OFS="\t"} NR == 1 { print $1, $2, $2 + 5000, $4 }' "$SEQC2_BED" > "$WORK/seqc2_5k.bed"
+  run_arm seqc2 "$SEQC2_REF" "$SEQC2_BAM" "$WORK/seqc2_5k.bed" HCC1395 1
+else
+  echo "SKIP arm seqc2: d1vd1 reference / HCC1395.bam / slices.bed not staged"
+fi
+
+# --- Arm qia: Wave-4 QIAseq SPE amplicon (GRCh38 d1vd1), first 5 primer pairs as insert BED ---
+QIA_REF="$G4/ref/d1vd1/GRCh38.d1.vd1.fa"
+QIA_BAM="$G4/wave4/bam/SampleA_QGN1.bam"
+QIA_BED="$G4/wave4/beds/qiaseq_spe_grch38.amp8.bed"
+if [ -f "$QIA_REF" ] && [ -f "$QIA_BAM" ] && [ -f "$QIA_BED" ]; then
+  awk 'BEGIN{OFS="\t"} NR <= 5 { print $1, $7, $8, $4 }' "$QIA_BED" > "$WORK/qia_ins.bed"
+  run_arm qia "$QIA_REF" "$QIA_BAM" "$WORK/qia_ins.bed" SampleA 1
+else
+  echo "SKIP arm qia: d1vd1 reference / SampleA_QGN1.bam / qiaseq_spe_grch38.amp8.bed not staged"
 fi
 
 echo "PASS test_vartovcf_interop"
