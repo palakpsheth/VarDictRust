@@ -2051,7 +2051,6 @@ dependencies = [
  "inferno",
  "jemalloc_pprof",
  "libc",
- "log",
  "noodles",
  "pprof",
  "tempfile",

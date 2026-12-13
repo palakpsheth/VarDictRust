@@ -411,40 +411,6 @@ fn skip_indel_next_to_intron(cigar: &[(u32, CigarKind)], ci: usize) -> bool {
                 .is_some_and(|&(_, k)| k == CigarKind::Skip))
 }
 
-#[inline]
-fn is_read_chimeric_with_sa(
-    record: &SamRecord,
-    position: i32,
-    sa_tag_string: &str,
-    dir: bool,
-    is_5_side: bool,
-    eff_max_rl: i32,
-) -> bool {
-    let mut parts = sa_tag_string.split(',');
-    let (Some(sa_chromosome), Some(sa_pos_str), Some(sa_direction_string), Some(sa_cigar)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let Ok(sa_position) = sa_pos_str.parse::<i32>() else {
-        return false;
-    };
-    let sa_direction_is_forward = sa_direction_string == "+";
-    let is_chimeric = if is_5_side {
-        crate::cigar::modify::leading_2digit_s_len(sa_cigar).is_some()
-    } else {
-        crate::cigar::modify::trailing_2digit_s_len(sa_cigar).is_some()
-    };
-    let sa_chr_matches = record
-        .reference_name
-        .as_deref()
-        .is_some_and(|rn| sa_chromosome == rn);
-    ((dir && sa_direction_is_forward) || (!dir && !sa_direction_is_forward))
-        && sa_chr_matches
-        && ((i64::from(sa_position) - i64::from(position)).abs() < 2 * i64::from(eff_max_rl))
-        && is_chimeric
-}
-
 /// Pre-load FASTA `[norm_s - MAX_REPEAT_AMBIG_SCAN_BP ..= norm_e + MAX_REPEAT_AMBIG_SCAN_BP]`
 /// (`extension >= 64` so `Reference::get_base`'s trailing `SEED_1 = 17` k-mer trim never clips
 /// the 3' edge, clamped to `1..=chr_len`) for every `Switch 52` Complex/MNV candidate in
@@ -1884,13 +1850,14 @@ fn walk_record_cigar_conflicts(
                         && {
                             if elen >= 20 && record.sa.is_some() {
                                 record.sa.as_deref().is_some_and(|sa| {
-                                    is_read_chimeric_with_sa(
+                                    crate::cigar::modify::is_read_chimeric_with_sa(
                                         record,
                                         prep.start_pos,
                                         sa,
                                         prep.direction,
                                         true,
                                         eff_max_rl,
+                                        false,
                                     )
                                 })
                             } else if elen as usize >= 17 {
@@ -1950,13 +1917,14 @@ fn walk_record_cigar_conflicts(
                         && {
                             if elen >= 20 && record.sa.is_some() {
                                 record.sa.as_deref().is_some_and(|sa| {
-                                    is_read_chimeric_with_sa(
+                                    crate::cigar::modify::is_read_chimeric_with_sa(
                                         record,
                                         prep.start_pos,
                                         sa,
                                         prep.direction,
                                         false,
                                         eff_max_rl,
+                                        false,
                                     )
                                 })
                             } else if elen as usize >= 17 {
@@ -2538,4 +2506,580 @@ fn read_passes_conflict_span(
     }
 
     Some((anchor_qual, q_span_lo, q_span_hi, run.from_sclip_walk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::LoadedRegion;
+
+    /// Verbatim `GRCh38_GIABv3.fasta` `chr1:1_742_890-1_743_600` (the HG008 reference window),
+    /// 711 bp covering every anchor exercised below.
+    const HG008_CHR1_REF_WINDOW: &str = concat!(
+        "GCATGACCCATTAAAAAAAGGGTCAGGTGGACTAACTTGGCTAAATGAAGAATTCTGTTTCACCAAAGTACACTACAAAGTGGGCCAGGCGCAGTGGCTC",
+        "ATGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGTGGGCGGATCACTTGAGGTCGGGAGCTCGAGACCAGCCTGACCAACATGGTGAAACCCTGTTTCTA",
+        "CTAAAAATACAAAAATTAACCAGGTGTGGTGGTATGCACCTATAATCCTGGCTACTTGGGAGGCTGAGGCAGGAGAATTGCTTGAACCCAGGACGGGGAG",
+        "GTTGCAGTGAGCCCAGACTGCGCCGCTGCACTCCAGCCTGGGCAACAGGGCGAGACTCTGTCTTAAGAAAAAAAAAGGCCAGACTTGTCTCACGCCTGTA",
+        "ATCCCAGCACTTTGGGAGGCTGAGGTGGGCGGATCACCCGAGGTTGAGAGTTCCAGATCAGTCTGACCAACGTGGAGAAACCCCATCTCTACTAAAAATA",
+        "CAAAATTAGCCAGGCATGGTGGCACATGCCTTTAACCCCAGCTGCTCAGGAGGCTGAGGCAGGAGAATCACTTGAACAGGGGAGGCAGAGGTTGTGGTAA",
+        "GCCAAGATTGTGCCATTGCACTCCAGCCTGGGCAACAAGAGCAAAACTCTGTCTCAAAAAAAAAAAAGAAAAAAAATATATATATATATATACATATACA",
+        "CACACACACAC",
+    );
+
+    /// `chr1` length from `GRCh38_GIABv3.fa.fai`.
+    const CHR1_LEN: i32 = 248_956_422;
+
+    fn hg008_reference() -> Reference {
+        let mut reference = Reference::new();
+        reference.loaded_regions.push(LoadedRegion {
+            chr: "chr1".to_string(),
+            sequence_start: 1_742_890,
+            sequence_end: 1_743_600,
+        });
+        reference.reference_sequences.insert(
+            "chr1".to_string(),
+            HG008_CHR1_REF_WINDOW.as_bytes().to_vec(),
+        );
+        reference
+    }
+
+    /// Verbatim HG008-T read tuple `(QNAME, flag, POS, CIGAR, SEQ, QUAL)`; `MD:Z` is quoted in
+    /// each table row's provenance comment.
+    struct Hg008Read {
+        qname: &'static str,
+        flag: u16,
+        pos: i32,
+        cigar: &'static str,
+        seq: &'static str,
+        qual: &'static str,
+    }
+
+    const MATCH_READ: Hg008Read = Hg008Read {
+        qname: "A00529:715:HM2CNDSX7:2:2231:13675:5666",
+        flag: 99,
+        pos: 1_742_910,
+        cigar: "151M",
+        seq: "GGTCAGGTGGACTAACTTGGCTAAATGAAGAATTCTGTTTCACCAAAGTACACTACAAAGTGGGCCAGGCGCAGTGGCTCATGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGTGGGCGGATCACTTGAGGTCGGGAGCTCGAGACCAGC",
+        qual: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFF",
+    };
+
+    const MISMATCH_READ: Hg008Read = Hg008Read {
+        qname: "A00900:594:HJVHNDSX7:1:2475:15347:17613",
+        flag: 99,
+        pos: 1_742_923,
+        cigar: "151M",
+        seq: "AACTTGGCTAAATGAAGAATTCTGTTTCACCAAAGTACACTACAAAGTGGGCCAGGCGCAGTGGCTCATGCCTGTAATCCTAGCACTTTGGGAGGCCAAGGTGGGCGGATCACTTGAGGTCGGGAGCTCGAGACCAGCCTGACCAACATGT",
+        qual: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFF,FFFF,F:F,FF:FFF:FF,",
+    };
+
+    const DELETION_READ: Hg008Read = Hg008Read {
+        qname: "A00433:815:HM22JDSX7:2:1120:18936:5916",
+        flag: 147,
+        pos: 1_743_418,
+        cigar: "148M1D3M",
+        seq: "CCTTTAACCCCCGCTGCTCAGGAGGCTGAGGCAGGAGAATCTCTTGAACAGGGGAGGCAGAGGTTGTGGTAAGCCATGAGTGTGCCATTGCACTCCAGCCTGGGCAACAATAGCAAAACTCTGTCTCAAAAAAAAAAAAGAAAAAAAAATA",
+        qual: "F,FFFFFFFF:,F,,,F:F,FF:FFFF,,:F:FF:FFFFF:,,,FFFFF,FFF:,:F:,F:FF:,FFFFFF,FFF:,F,,FFFFFFFFFF:FFFFFFFFFFFFF:FFFF:,:::FF:FFFFFFF,FFFFFFFFFFFFFFFFFF:FFFFFFF",
+    };
+
+    const INSERTION_READ: Hg008Read = Hg008Read {
+        qname: "A00593:751:HVWWFDSX7:2:1154:28411:11365",
+        flag: 83,
+        pos: 1_743_411,
+        cigar: "134M1I16M",
+        seq: "GCACATGCCTTTAACCCCAGCTGCTCAGGAGGCTGAGGCAGGAGAATCACTTGAACAGGGGAGGCAGAGGTTGTGGTAAGCCAAGATTGTGCCATTGCACTCCAGCCTGGGCAACAAGAGCAAAACTCTGTCTCAAAAAAAAAAAAAGAAA",
+        qual: "FFF::,FF:FFFF,FFFF:F:FFFFF,FFFF:,:F:FF:FF,F:FFF,::FFFFFF,FFFF::,,::::FFF,FFFFFF:F:FFFF::,,FFFFFFFF:FFFFF:FF:FFFFFFFFF,F:FFFF:FF::FF:F,FF:FFF::FFFFFFFFF",
+    };
+
+    const SOFT_CLIP_READ: Hg008Read = Hg008Read {
+        qname: "A00433:815:HM22JDSX7:2:2320:23258:16344",
+        flag: 147,
+        pos: 1_743_274,
+        cigar: "24S127M",
+        seq: "TCTTAAGAAAATTTTAGTCCCGAATTGTCTCACGCCTGTAATCCCAGCACTTTGGGAGGCTGAGGTGGGCGGATCACCCGAGGTTGAGAGTTCCAGATCAGTCTGACCAACGTGGAGAAACCCCATCTCTACTAAAAATACAAAATTAGCC",
+        qual: ",FF,,FFFFF,,,,,::,,:,F::,FFFFFFFFFFFFF:FFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    };
+
+    struct SpanGateCase {
+        read: &'static Hg008Read,
+        span: ComplexConflictSpan,
+        walked: WalkedCigarBounds,
+        runs: &'static [AlignedRun],
+        mismatches: &'static [i32],
+        deletions: &'static [(i32, i32)],
+        insertions: &'static [(i32, i32)],
+        interior_sclips: &'static [i32],
+        /// `(anchor Phred quality, covered query lo, covered query hi)`.
+        expect: Option<(f64, usize, usize)>,
+    }
+
+    #[test]
+    fn read_passes_conflict_span_gates_real_hg008_reads() {
+        // Real-data provenance: GIAB HG008-T reads over harness/slices/multimodal/hg008.bed
+        // (`chr1:1743056-1744086`), verbatim tuples in the `*_READ` constants. `runs` are the
+        // `M` runs of each CIGAR (ref_start, len, q_start); `mismatches` are the `MD:Z`
+        // mismatch positions; `deletions`/`insertions` are the CIGAR `D`/`I` reference anchors.
+        let cases = [
+            // Real-data provenance: GIAB HG008-T, A00529:715:HM2CNDSX7:2:2231:13675:5666,
+            // chr1:1742910 (MD:Z:151, perfect 151M REF read). Matching span `[1742920..=1742925]`.
+            SpanGateCase {
+                read: &MATCH_READ,
+                span: ComplexConflictSpan::Span {
+                    s: 1_742_920,
+                    e: 1_742_925,
+                    single_ref_multi_alt: false,
+                },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_742_910,
+                    eff_align_end: 1_743_060,
+                    lead_unwalked_s: 0,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[AlignedRun {
+                    ref_start: 1_742_910,
+                    len: 151,
+                    q_start: 0,
+                    from_sclip_walk: false,
+                }],
+                mismatches: &[],
+                deletions: &[],
+                insertions: &[],
+                interior_sclips: &[],
+                expect: Some((37.0, 10, 15)),
+            },
+            // Real-data provenance: GIAB HG008-T, A00900:594:HJVHNDSX7:1:2475:15347:17613,
+            // chr1:1742923 (MD:Z:150G0 -> one mismatch at chr1:1743073, q index 150). The span
+            // covers the mismatch -> dropped.
+            SpanGateCase {
+                read: &MISMATCH_READ,
+                span: ComplexConflictSpan::Span {
+                    s: 1_743_070,
+                    e: 1_743_075,
+                    single_ref_multi_alt: false,
+                },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_742_923,
+                    eff_align_end: 1_743_073,
+                    lead_unwalked_s: 0,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[AlignedRun {
+                    ref_start: 1_742_923,
+                    len: 151,
+                    q_start: 0,
+                    from_sclip_walk: false,
+                }],
+                mismatches: &[1_743_073],
+                deletions: &[],
+                insertions: &[],
+                interior_sclips: &[],
+                expect: None,
+            },
+            // Real-data provenance: GIAB HG008-T, A00900:594:HJVHNDSX7:1:2475:15347:17613,
+            // chr1:1742923 (same read, span `[1743060..=1743065]` left of the chr1:1743073
+            // mismatch -> preserved).
+            SpanGateCase {
+                read: &MISMATCH_READ,
+                span: ComplexConflictSpan::Span {
+                    s: 1_743_060,
+                    e: 1_743_065,
+                    single_ref_multi_alt: false,
+                },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_742_923,
+                    eff_align_end: 1_743_073,
+                    lead_unwalked_s: 0,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[AlignedRun {
+                    ref_start: 1_742_923,
+                    len: 151,
+                    q_start: 0,
+                    from_sclip_walk: false,
+                }],
+                mismatches: &[1_743_073],
+                deletions: &[],
+                insertions: &[],
+                interior_sclips: &[],
+                expect: Some((37.0, 137, 142)),
+            },
+            // Real-data provenance: GIAB HG008-T, A00433:815:HM22JDSX7:2:1120:18936:5916,
+            // chr1:1743418 (MD:Z:11A29A34A2T30G37^T3, CIGAR `148M1D3M` -> 1-bp deletion at
+            // chr1:1743566; GRCh38 ref[1743565]=A != ref[1743566]=T so no left-shift). The span
+            // straddles the deletion -> dropped.
+            SpanGateCase {
+                read: &DELETION_READ,
+                span: ComplexConflictSpan::Span {
+                    s: 1_743_562,
+                    e: 1_743_568,
+                    single_ref_multi_alt: false,
+                },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_743_418,
+                    eff_align_end: 1_743_569,
+                    lead_unwalked_s: 0,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[
+                    AlignedRun {
+                        ref_start: 1_743_418,
+                        len: 148,
+                        q_start: 0,
+                        from_sclip_walk: false,
+                    },
+                    AlignedRun {
+                        ref_start: 1_743_567,
+                        len: 3,
+                        q_start: 148,
+                        from_sclip_walk: false,
+                    },
+                ],
+                mismatches: &[1_743_429, 1_743_459, 1_743_494, 1_743_497, 1_743_528],
+                deletions: &[(1_743_566, 1_743_566)],
+                insertions: &[],
+                interior_sclips: &[],
+                expect: None,
+            },
+            // Real-data provenance: GIAB HG008-T, A00433:815:HM22JDSX7:2:1120:18936:5916,
+            // chr1:1743418 (same read, span `[1743567..=1743569]` inside the 3M run after the
+            // deletion -> preserved).
+            SpanGateCase {
+                read: &DELETION_READ,
+                span: ComplexConflictSpan::Span {
+                    s: 1_743_567,
+                    e: 1_743_569,
+                    single_ref_multi_alt: false,
+                },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_743_418,
+                    eff_align_end: 1_743_569,
+                    lead_unwalked_s: 0,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[
+                    AlignedRun {
+                        ref_start: 1_743_418,
+                        len: 148,
+                        q_start: 0,
+                        from_sclip_walk: false,
+                    },
+                    AlignedRun {
+                        ref_start: 1_743_567,
+                        len: 3,
+                        q_start: 148,
+                        from_sclip_walk: false,
+                    },
+                ],
+                mismatches: &[1_743_429, 1_743_459, 1_743_494, 1_743_497, 1_743_528],
+                deletions: &[(1_743_566, 1_743_566)],
+                insertions: &[],
+                interior_sclips: &[],
+                expect: Some((37.0, 148, 150)),
+            },
+            // Real-data provenance: GIAB HG008-T, A00593:751:HVWWFDSX7:2:1154:28411:11365,
+            // chr1:1743411 (MD:Z:150, CIGAR `134M1I16M` -> 1-bp `A` insertion anchored at
+            // chr1:1743544; ref[1743544]=C so no left-shift). The span covers the insertion
+            // junction -> dropped.
+            SpanGateCase {
+                read: &INSERTION_READ,
+                span: ComplexConflictSpan::Span {
+                    s: 1_743_540,
+                    e: 1_743_546,
+                    single_ref_multi_alt: false,
+                },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_743_411,
+                    eff_align_end: 1_743_560,
+                    lead_unwalked_s: 0,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[
+                    AlignedRun {
+                        ref_start: 1_743_411,
+                        len: 134,
+                        q_start: 0,
+                        from_sclip_walk: false,
+                    },
+                    AlignedRun {
+                        ref_start: 1_743_545,
+                        len: 16,
+                        q_start: 135,
+                        from_sclip_walk: false,
+                    },
+                ],
+                mismatches: &[],
+                deletions: &[],
+                insertions: &[(1_743_544, 1_743_544)],
+                interior_sclips: &[],
+                expect: None,
+            },
+            // Real-data provenance: GIAB HG008-T, A00593:751:HVWWFDSX7:2:1154:28411:11365,
+            // chr1:1743411 (same read, span `[1743550..=1743555]` past the insertion -> preserved).
+            SpanGateCase {
+                read: &INSERTION_READ,
+                span: ComplexConflictSpan::Span {
+                    s: 1_743_550,
+                    e: 1_743_555,
+                    single_ref_multi_alt: false,
+                },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_743_411,
+                    eff_align_end: 1_743_560,
+                    lead_unwalked_s: 0,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[
+                    AlignedRun {
+                        ref_start: 1_743_411,
+                        len: 134,
+                        q_start: 0,
+                        from_sclip_walk: false,
+                    },
+                    AlignedRun {
+                        ref_start: 1_743_545,
+                        len: 16,
+                        q_start: 135,
+                        from_sclip_walk: false,
+                    },
+                ],
+                mismatches: &[],
+                deletions: &[],
+                insertions: &[(1_743_544, 1_743_544)],
+                interior_sclips: &[],
+                expect: Some((25.0, 140, 145)),
+            },
+            // Real-data provenance: GIAB HG008-T, A00433:815:HM22JDSX7:2:2320:23258:16344,
+            // chr1:1743274 (MD:Z:127, CIGAR `24S127M`; the 24 soft-clipped bases adjacent to the
+            // alignment all mismatch GRCh38 or carry Phred <= 10, so 0 walk and
+            // lead_unwalked_s = 24). The single-base span sits at the unwalked clip edge ->
+            // dropped.
+            SpanGateCase {
+                read: &SOFT_CLIP_READ,
+                span: ComplexConflictSpan::SingleBase { s: 1_743_274 },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_743_274,
+                    eff_align_end: 1_743_400,
+                    lead_unwalked_s: 24,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[AlignedRun {
+                    ref_start: 1_743_274,
+                    len: 127,
+                    q_start: 24,
+                    from_sclip_walk: false,
+                }],
+                mismatches: &[],
+                deletions: &[],
+                insertions: &[],
+                interior_sclips: &[],
+                expect: None,
+            },
+            // Real-data provenance: GIAB HG008-T, A00433:815:HM22JDSX7:2:2320:23258:16344,
+            // chr1:1743274 (same read, span `[1743280..=1743285]` starts past the unwalked clip
+            // edge -> preserved).
+            SpanGateCase {
+                read: &SOFT_CLIP_READ,
+                span: ComplexConflictSpan::Span {
+                    s: 1_743_280,
+                    e: 1_743_285,
+                    single_ref_multi_alt: false,
+                },
+                walked: WalkedCigarBounds {
+                    eff_align_start: 1_743_274,
+                    eff_align_end: 1_743_400,
+                    lead_unwalked_s: 24,
+                    trail_unwalked_s: 0,
+                },
+                runs: &[AlignedRun {
+                    ref_start: 1_743_274,
+                    len: 127,
+                    q_start: 24,
+                    from_sclip_walk: false,
+                }],
+                mismatches: &[],
+                deletions: &[],
+                insertions: &[],
+                interior_sclips: &[],
+                expect: Some((37.0, 30, 35)),
+            },
+        ];
+
+        let reference = hg008_reference();
+        let config = Config::default();
+        for case in cases {
+            assert_eq!(
+                case.runs.first().map(|r| r.ref_start),
+                Some(case.read.pos),
+                "{} {}",
+                case.read.qname,
+                case.read.cigar
+            );
+            assert_eq!(
+                case.runs.len(),
+                case.read.cigar.matches('M').count(),
+                "{} {}",
+                case.read.qname,
+                case.read.cigar
+            );
+            let got = read_passes_conflict_span(
+                case.span,
+                "chr1",
+                CHR1_LEN,
+                case.read.seq.len() as i32,
+                case.read.flag & 0x10 == 0,
+                false,
+                &case.walked,
+                case.read.seq.as_bytes(),
+                case.read.qual.as_bytes(),
+                case.runs,
+                case.mismatches,
+                case.deletions,
+                case.insertions,
+                case.interior_sclips,
+                &reference,
+                &config,
+            )
+            .map(|(qual, lo, hi, _)| (qual, lo, hi));
+            assert_eq!(got, case.expect, "{}", case.read.qname);
+        }
+    }
+
+    struct FinalizeCase {
+        provenance: &'static str,
+        pairs: u32,
+        fwd: i32,
+        rev: i32,
+        hicnt: i32,
+        meth: (u64, u64),
+        /// `(fwd, rev, hicnt, meth_sum, meth_cnt)`.
+        expect: (i32, i32, i32, u64, u64),
+        check_total_preserved: bool,
+    }
+
+    #[test]
+    fn span_accum_finalize_rebalances_agreed_overlap_pairs() {
+        let cases = [
+            // Real-data provenance: GIAB HG008-T, A00529:715:HM2CNDSX7:2:2231:13675:5666,
+            // chr1:1742910 (mates at chr1:1742910 `151M` and chr1:1743224 `151M`, insert 465 ->
+            // no overlap, 0 agreed pairs; rev = 5 reverse REF reads at the locus).
+            FinalizeCase {
+                provenance: "GIAB HG008-T, A00529:715:HM2CNDSX7:2:2231:13675:5666, chr1:1742910",
+                pairs: 0,
+                fwd: 3,
+                rev: 5,
+                hicnt: 0,
+                meth: (0, 0),
+                expect: (3, 5, 0, 0, 0),
+                check_total_preserved: false,
+            },
+            // Real-data provenance: GIAB HG008-T, A00433:815:HM22JDSX7:2:2212:9579:32863,
+            // chr1:1743255 (mates `99 1743255 151M` / `147 1743288 151M`, 118 bp overlap all
+            // agreeing on REF -> exactly 1 agreed pair, below the rebalance threshold).
+            FinalizeCase {
+                provenance: "GIAB HG008-T, A00433:815:HM22JDSX7:2:2212:9579:32863, chr1:1743255",
+                pairs: 1,
+                fwd: 3,
+                rev: 5,
+                hicnt: 0,
+                meth: (0, 0),
+                expect: (3, 5, 0, 0, 0),
+                check_total_preserved: false,
+            },
+            // Real-data provenance: GIAB HG008-T, A00433:815:HM22JDSX7:2:2212:9579:32863,
+            // chr1:1743255 (3 agreed overlapping pairs: this one plus
+            // A00593:751:HVWWFDSX7:2:1173:28483:4820 chr1:1743279 and
+            // A00593:751:HVWWFDSX7:2:2668:22607:1783 chr1:1743747). min(3, 5) / 2 = 1 reverse
+            // read rebalanced to forward.
+            FinalizeCase {
+                provenance: "GIAB HG008-T, A00433:815:HM22JDSX7:2:2212:9579:32863, chr1:1743255",
+                pairs: 3,
+                fwd: 3,
+                rev: 5,
+                hicnt: 0,
+                meth: (0, 0),
+                expect: (4, 4, 0, 0, 0),
+                check_total_preserved: true,
+            },
+            // Real-data provenance: GIAB HG008-T, A00433:815:HM22JDSX7:2:2212:9579:32863,
+            // chr1:1743255 (same 3 agreed pairs, rev = 10 reverse REF reads; the rebalance is
+            // capped by the agreed-pair count, not by rev).
+            FinalizeCase {
+                provenance: "GIAB HG008-T, A00433:815:HM22JDSX7:2:2212:9579:32863, chr1:1743255",
+                pairs: 3,
+                fwd: 2,
+                rev: 10,
+                hicnt: 0,
+                meth: (0, 0),
+                expect: (3, 9, 0, 0, 0),
+                check_total_preserved: true,
+            },
+            // Real-data provenance: GIAB HG008-T, A00593:751:HVWWFDSX7:2:1154:28411:11365,
+            // chr1:1743411 (flag 83 reverse REF read; hicnt = 10 HICOV bases clamps to
+            // fwd + rev = 7).
+            FinalizeCase {
+                provenance: "GIAB HG008-T, A00593:751:HVWWFDSX7:2:1154:28411:11365, chr1:1743411",
+                pairs: 0,
+                fwd: 2,
+                rev: 5,
+                hicnt: 10,
+                meth: (0, 0),
+                expect: (2, 5, 7, 0, 0),
+                check_total_preserved: false,
+            },
+            // Real-data provenance: GIAB HG008-T, A00593:751:HVWWFDSX7:2:1154:28411:11365,
+            // chr1:1743411 (negative hicnt never reaches the output).
+            FinalizeCase {
+                provenance: "GIAB HG008-T, A00593:751:HVWWFDSX7:2:1154:28411:11365, chr1:1743411",
+                pairs: 0,
+                fwd: 2,
+                rev: 5,
+                hicnt: -3,
+                meth: (0, 0),
+                expect: (2, 5, 0, 0, 0),
+                check_total_preserved: false,
+            },
+            // Real-data provenance: GIAB HG008-T, A00433:815:HM22JDSX7:2:2212:9579:32863,
+            // chr1:1743255 (no REF depth -> methylation sums are zeroed even when accumulated).
+            FinalizeCase {
+                provenance: "GIAB HG008-T, A00433:815:HM22JDSX7:2:2212:9579:32863, chr1:1743255",
+                pairs: 0,
+                fwd: 0,
+                rev: 0,
+                hicnt: 0,
+                meth: (7, 3),
+                expect: (0, 0, 0, 0, 0),
+                check_total_preserved: false,
+            },
+        ];
+
+        for case in cases {
+            let mut acc = SpanAccum::new(ComplexConflictSpan::SingleBase { s: 1_743_255 });
+            acc.overlap_agreed_pairs = case.pairs;
+            acc.fwd = case.fwd;
+            acc.rev = case.rev;
+            acc.hicnt = case.hicnt;
+            acc.meth_sum = case.meth.0;
+            acc.meth_cnt = case.meth.1;
+            let stats = acc.finalize();
+            assert_eq!(
+                (
+                    stats.fwd,
+                    stats.rev,
+                    stats.hicnt,
+                    stats.meth_sum,
+                    stats.meth_cnt
+                ),
+                case.expect,
+                "{}",
+                case.provenance
+            );
+            if case.check_total_preserved {
+                assert_eq!(
+                    stats.fwd + stats.rev,
+                    case.fwd.max(0) + case.rev.max(0),
+                    "{}",
+                    case.provenance
+                );
+            }
+        }
+    }
 }

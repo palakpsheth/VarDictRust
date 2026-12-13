@@ -29,14 +29,15 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 981,
-    "core_lib": 714,
+    "total_workspace": 1034,
+    "core_lib": 760,
     "corpus_parity": 110,
     "engine_behavior": 76,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
-    "cli_bin": 39,
+    "cli_bin": 40,
     "cli_integration": 37,
+    "audit_integration": 6,
     "harness_self_tests": 42,
     "harness_self_tests_sh": 25,
     "harness_self_tests_py": 17,
@@ -1290,6 +1291,7 @@ def check_pre_tag_surfaces(
         + tc["amplicon_stream_mem"]
         + tc["cram_stack"]
         + tc["cli_integration"]
+        + tc["audit_integration"]
     )
     require_regex(
         repo_root,
@@ -1434,6 +1436,7 @@ def check_pre_tag_surfaces(
         + tc["amplicon_stream_mem"]
         + tc["cram_stack"]
         + tc["cli_integration"]
+        + tc["audit_integration"]
     )
     require_regex(
         repo_root,
@@ -1474,7 +1477,7 @@ def check_pre_tag_surfaces(
     require_regex(
         repo_root,
         surface_map_rel,
-        rf"`{tc['total_workspace']}` test breakdown \(`{tc['core_lib']} \+ {tc['corpus_parity']} \+ {tc['engine_behavior']} \+ {tc['amplicon_stream_mem']} \+ {tc['cram_stack']} \+ {tc['cli_bin']} \+ {tc['cli_integration']}`\)",
+        rf"`{tc['total_workspace']}` test breakdown \(`{tc['core_lib']} \+ {tc['corpus_parity']} \+ {tc['engine_behavior']} \+ {tc['amplicon_stream_mem']} \+ {tc['cram_stack']} \+ {tc['audit_integration']} \+ {tc['cli_bin']} \+ {tc['cli_integration']}`\)",
         f"{surface_map_rel} row 11 cites {tc['total_workspace']} test breakdown",
         errors,
     )
@@ -1836,6 +1839,10 @@ REGISTERED_INTEGRATION_TESTS: dict[str, tuple[str, ...]] = {
         "engine_behavior",
         "amplicon_stream_mem",
         "cram_stack",
+        "audit_alloc",
+        "audit_bam_alloc",
+        "audit_fisher_mem",
+        "cram_tls_mem",
     ),
     "vardictrust": ("profile_smoke", "robustness", "version"),
 }

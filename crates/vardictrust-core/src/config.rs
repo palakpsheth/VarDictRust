@@ -2100,9 +2100,184 @@ pub fn parse_java_number_usize(s: &str) -> Result<usize, String> {
 }
 
 /// Unsigned `u8` wrapper around [`parse_java_number_i32`] rejecting out-of-range results.
+#[deprecated(
+    since = "1.4.0",
+    note = "use parse_java_number_u32 or parse_java_number_usize with try_from; removal planned for 2.0"
+)]
 pub fn parse_java_number_u8(s: &str) -> Result<u8, String> {
     let v = parse_java_number_i32(s)?;
     u8::try_from(v).map_err(|_| format!("Invalid u8 value '{s}'"))
+}
+
+/// Ports `Double.parseDouble`'s full grammar: surrounding whitespace, optional sign,
+/// `NaN`/`Infinity`, decimal and hexadecimal (`0x1.0p-1`) significands, and the optional
+/// `f`/`F`/`d`/`D` suffix.
+pub fn parse_java_double(s: &str) -> Result<f64, String> {
+    // Java's `String.trim()` strips only code points <= U+0020, not Unicode whitespace.
+    let trimmed = s.trim_matches(|c: char| c <= ' ');
+    let (negative, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if unsigned == "NaN" {
+        return Ok(f64::NAN);
+    }
+    if unsigned == "Infinity" {
+        return Ok(if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    let core = trimmed
+        .strip_suffix(['f', 'F', 'd', 'D'])
+        .unwrap_or(trimmed);
+    let unsigned_core = unsigned
+        .strip_suffix(['f', 'F', 'd', 'D'])
+        .unwrap_or(unsigned);
+    if let Some(hex) = unsigned_core
+        .strip_prefix("0x")
+        .or_else(|| unsigned_core.strip_prefix("0X"))
+    {
+        let magnitude =
+            parse_hex_float_magnitude(hex).ok_or_else(|| format!("Invalid numeric value '{s}'"))?;
+        return Ok(if negative { -magnitude } else { magnitude });
+    }
+    let value = core
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid numeric value '{s}'"))?;
+    // Rust also accepts `inf`/`infinity` (and `NaN` with a suffix), which Java rejects;
+    // overflow always contains a digit.
+    if !value.is_finite() && !core.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid numeric value '{s}'"));
+    }
+    Ok(value)
+}
+
+/// Magnitude of a Java hexadecimal floating-point significand (the part after `0x`):
+/// hex digits with an optional `.` and a mandatory `p`/`P` binary exponent.
+///
+/// The significand is accumulated exactly in a `u128` window while digits that no
+/// longer fit only feed a sticky bit, so an arbitrarily long significand cannot
+/// overflow before its exponent compensates: `0x1` followed by 256 zeroes and
+/// `p-1024` is exactly `1.0`, which an `f64` accumulation turns into `Infinity`
+/// before the final scaling. The exact value is then rounded to nearest-even.
+fn parse_hex_float_magnitude(body: &str) -> Option<f64> {
+    let (significand, exponent) = body.split_once(['p', 'P'])?;
+    let exponent: i64 = exponent.parse().ok()?;
+    let (int_part, frac_part) = significand.split_once('.').unwrap_or((significand, ""));
+    let frac_len = i64::try_from(frac_part.len()).ok()?;
+    let mut mant: u128 = 0;
+    let mut sticky = false;
+    let mut dropped_digits: i64 = 0;
+    let mut any_digit = false;
+    for c in int_part.bytes().chain(frac_part.bytes()) {
+        let digit = (c as char).to_digit(16)?;
+        any_digit = true;
+        if mant == 0 && digit == 0 {
+            continue;
+        }
+        if mant >> 116 == 0 {
+            mant = mant * 16 + u128::from(digit);
+        } else {
+            dropped_digits = dropped_digits.saturating_add(1);
+            sticky |= digit != 0;
+        }
+    }
+    if !any_digit {
+        return None;
+    }
+    if mant == 0 {
+        // `0 * 2^huge` would be NaN, but Java parses a zero significand as zero.
+        return Some(0.0);
+    }
+    let exp2 = exponent
+        .saturating_sub(4_i64.saturating_mul(frac_len))
+        .saturating_add(4_i64.saturating_mul(dropped_digits));
+    round_hex_significand_to_f64(mant, exp2, sticky)
+}
+
+/// Rounds `(mant + fraction) * 2^exp2` to the nearest `f64`, ties to even, where
+/// `sticky` marks a nonzero fraction below `mant`'s last bit.
+fn round_hex_significand_to_f64(mant: u128, exp2: i64, sticky: bool) -> Option<f64> {
+    let hb = i64::from(127 - mant.leading_zeros());
+    let mut e = hb.saturating_add(exp2);
+    if e > 1023 {
+        return Some(f64::INFINITY);
+    }
+    if e < -1075 {
+        return Some(0.0);
+    }
+    if e >= -1022 {
+        // Normal result: keep a 53-bit significand.
+        let mut m = round_shift_right(mant, hb - 52, sticky);
+        if m == 1u128 << 53 {
+            m >>= 1;
+            e += 1;
+            if e > 1023 {
+                return Some(f64::INFINITY);
+            }
+        }
+        return Some((m as f64) * pow2(e - 52)?);
+    }
+    // Subnormal result: round to a multiple of 2^-1074.
+    let shift = exp2.saturating_add(1074);
+    let m = if shift >= 0 {
+        // `e < -1022` bounds the value below 2^-1022, so this cannot overflow.
+        mant << u32::try_from(shift).ok()?
+    } else {
+        round_shift_right(mant, -shift, sticky)
+    };
+    Some((m as f64) * pow2(-1074)?)
+}
+
+/// Shifts `mant` right by `shift` bits (left when negative), rounding to nearest
+/// with ties to even. Discarded bits and `sticky` form the inexact remainder.
+fn round_shift_right(mant: u128, shift: i64, sticky: bool) -> u128 {
+    if shift <= 0 {
+        // Callers only shift left within a 53-bit significand.
+        return mant << u32::try_from(-shift).unwrap_or(0);
+    }
+    let shift = u32::try_from(shift).unwrap_or(u32::MAX);
+    let kept = if shift >= 128 { 0 } else { mant >> shift };
+    let guard = shift <= 128 && (mant >> (shift - 1)) & 1 == 1;
+    let rest = sticky
+        || if shift > 128 {
+            mant != 0
+        } else if shift >= 2 {
+            mant & ((1u128 << (shift - 1)) - 1) != 0
+        } else {
+            false
+        };
+    if guard && (rest || kept & 1 == 1) {
+        kept + 1
+    } else {
+        kept
+    }
+}
+
+/// Exactly representable `2^exp`, or `None` outside `f64`'s finite range.
+fn pow2(exp: i64) -> Option<f64> {
+    if !(-1074..=1023).contains(&exp) {
+        return None;
+    }
+    Some(f64::from_bits(if exp >= -1022 {
+        ((exp + 1023) as u64) << 52
+    } else {
+        1u64 << (exp + 1074)
+    }))
+}
+
+/// Strict `-a`/`--amplicon` `"distance:overlap[:ignored...]"` parser, matching
+/// `CigarParser.parseCigarWithAmpCase` (`CigarParser.java:1311-1321`):
+/// `split(":")[0]` via `Integer.parseInt` (strict, no whitespace) and `split[1]`
+/// via `Double.parseDouble` (trims surrounding whitespace). Extra fields are
+/// ignored. `None` when either field is malformed.
+pub fn parse_amplicon_param(raw: &str) -> Option<(i32, f64)> {
+    let mut fields = raw.split(':');
+    let distance = fields.next()?.parse::<i32>().ok()?;
+    let overlap = parse_java_double(fields.next()?).ok()?;
+    Some((distance, overlap))
 }
 
 fn strip_outer_slashes(raw: &str) -> &str {
@@ -3276,6 +3451,69 @@ mod tests {
             ..Config::default()
         };
         assert!(bad_af_inject.validate_vcf_thresholds().is_err());
+    }
+
+    #[test]
+    fn amplicon_overlap_accepts_full_java_double_grammar() {
+        assert_eq!(parse_amplicon_param("10:0.95d"), Some((10, 0.95)));
+        assert_eq!(parse_amplicon_param("10:0.95F"), Some((10, 0.95)));
+        assert_eq!(parse_amplicon_param("10: .5 "), Some((10, 0.5)));
+        assert_eq!(parse_amplicon_param("10:1e1"), Some((10, 10.0)));
+        assert_eq!(parse_amplicon_param("10:0x1.0p-1"), Some((10, 0.5)));
+        assert_eq!(parse_amplicon_param("10: 0x1.8p1 "), Some((10, 3.0)));
+        assert_eq!(parse_amplicon_param("10:-0x1p3"), Some((10, -8.0)));
+        assert_eq!(parse_amplicon_param("10:0x0p100000"), Some((10, 0.0)));
+        assert_eq!(
+            parse_amplicon_param("10:0x1p100000"),
+            Some((10, f64::INFINITY))
+        );
+        // Java's String.trim() strips code points <= U+0020 only.
+        assert_eq!(parse_amplicon_param("10:\t0.5\u{0}"), Some((10, 0.5)));
+        assert_eq!(
+            parse_amplicon_param("10:Infinity"),
+            Some((10, f64::INFINITY))
+        );
+        assert!(
+            parse_amplicon_param("10:NaN").is_some_and(|(_, v)| v.is_nan()),
+            "Double.parseDouble accepts NaN"
+        );
+        // Java rejects these spellings/grammars.
+        assert!(parse_amplicon_param("10:inf").is_none());
+        assert!(parse_amplicon_param("10:\u{a0}0.5").is_none());
+        assert!(parse_amplicon_param("10:NaNf").is_none());
+        assert!(parse_amplicon_param("10:Infinityd").is_none());
+        assert!(parse_amplicon_param("10:0x1p").is_none());
+        assert!(parse_amplicon_param("10:0x.p1").is_none());
+        assert!(parse_amplicon_param("10:0.95dd").is_none());
+    }
+
+    #[test]
+    fn hex_float_long_significand_does_not_overflow_before_exponent_scales_it() {
+        // `0x1` followed by 256 zeroes is 2^1024; `p-1024` scales it back to exactly
+        // 1.0. Accumulating the significand in f64 reaches Infinity first, and no
+        // later multiplication by 2^-1024 can recover the finite value.
+        let zeros = "0".repeat(256);
+        assert_eq!(parse_java_double(&format!("0x1{zeros}p-1024")), Ok(1.0));
+        // Neighbours: dropped low digits only act through the sticky bit.
+        assert_eq!(
+            parse_java_double(&format!("0x1{}8p-1024", "0".repeat(255))),
+            Ok(1.0)
+        );
+        assert_eq!(
+            parse_java_double(&format!("0x1{}8p-1023", "0".repeat(255))),
+            Ok(2.0)
+        );
+        assert_eq!(parse_java_double(&format!("0x1{zeros}p-1025")), Ok(0.5));
+        // Rounding still applies at the edges of the exponent range.
+        assert_eq!(parse_java_double("0x1.00000000000008p0"), Ok(1.0));
+        assert_eq!(
+            parse_java_double("0x1.00000000000018p0"),
+            Ok(1.0 + 2.0f64.powi(-51))
+        );
+        assert_eq!(parse_java_double("0x1p-1074"), Ok(f64::from_bits(1)));
+        assert_eq!(parse_java_double("0x1p-1075"), Ok(0.0));
+        assert_eq!(parse_java_double("0x1.8p-1075"), Ok(f64::from_bits(1)));
+        assert_eq!(parse_java_double("0x1p1024"), Ok(f64::INFINITY));
     }
 
     #[test]

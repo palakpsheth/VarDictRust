@@ -391,6 +391,62 @@ pub(crate) fn trailing_2digit_s_len(s: &str) -> Option<usize> {
     Some(val as usize)
 }
 
+/// Returns true when `record` is chimeric with its `SA:Z` mate: the SA contig matches,
+/// the SA strand agrees with `dir`, the SA position is within `2 * eff_max_rl` of
+/// `position`, and the SA CIGAR carries a 2-digit soft clip on the side matching
+/// `is_5_side`. Shared by `CigarParser` (with `verbose` logging) and complex-MNV
+/// realignment (silent).
+#[inline]
+pub(crate) fn is_read_chimeric_with_sa(
+    record: &crate::bam::SamRecord,
+    position: i32,
+    sa_tag_string: &str,
+    dir: bool,
+    is_5_side: bool,
+    eff_max_rl: i32,
+    verbose: bool,
+) -> bool {
+    let mut parts = sa_tag_string.split(',');
+    let (Some(sa_chromosome), Some(sa_pos_str), Some(sa_direction_string), Some(sa_cigar)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(sa_position) = sa_pos_str.parse::<i32>() else {
+        return false;
+    };
+    let sa_direction_is_forward = sa_direction_string == "+";
+    let is_chimeric = if is_5_side {
+        leading_2digit_s_len(sa_cigar).is_some()
+    } else {
+        trailing_2digit_s_len(sa_cigar).is_some()
+    };
+    let sa_chr_matches = record
+        .reference_name
+        .as_deref()
+        .is_some_and(|rn| sa_chromosome == rn);
+    let is_chimeric_flag = ((dir && sa_direction_is_forward) || (!dir && !sa_direction_is_forward))
+        && sa_chr_matches
+        && ((i64::from(sa_position) - i64::from(position)).abs() < 2 * i64::from(eff_max_rl))
+        && is_chimeric;
+
+    if verbose && is_chimeric_flag {
+        let ref_name = record.reference_name.as_deref().unwrap_or("*");
+        crate::verbose_eprintln!(
+            "{} {} {} {:?} is ignored as chimeric with SA: {},{},{}",
+            crate::util::SanitizedBytes(&record.name),
+            crate::util::SanitizedBytes(ref_name.as_bytes()),
+            position,
+            record.cigar,
+            sa_position,
+            crate::util::SanitizedBytes(sa_direction_string.as_bytes()),
+            crate::util::SanitizedBytes(sa_cigar.as_bytes())
+        );
+    }
+
+    is_chimeric_flag
+}
+
 #[inline]
 fn match_begin_s_ior_d(s: &str) -> Option<(std::ops::Range<usize>, i32, i32, u8)> {
     let (g1, b'S', _, idx1) = next_cigar_op(s, 0)? else {

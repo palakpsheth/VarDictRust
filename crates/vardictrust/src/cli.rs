@@ -112,6 +112,18 @@ fn parse_vcf_pval_token(s: &str) -> Result<(f64, String), String> {
     vardictrust_core::config::parse_vcf_pval_token(s)
 }
 
+/// Parse `-a`/`--amplicon` `"distance:overlap[:ignored...]"` exactly like
+/// `CigarParser.parseCigarWithAmpCase` (`CigarParser.java:1311-1321`):
+/// `split(":")[0]` via `Integer.parseInt` (strict, no whitespace) and
+/// `split[1]` via `Double.parseDouble` (trims surrounding whitespace).
+/// Extra colon fields are ignored. Returns `None` when either field is malformed.
+///
+/// Single grammar source: delegates to [`vardictrust_core::config::parse_amplicon_param`];
+/// `vardictrust_core::run` re-validates `config.amplicon` in `resolve_effective_config`.
+fn parse_amplicon_opt(raw: &str) -> Option<(i32, f64)> {
+    vardictrust_core::config::parse_amplicon_param(raw)
+}
+
 macro_rules! def_vcf_cli_parsers {
     ($(($fn_name:ident, $flag:literal, $ty:ty, $delegate:path)),* $(,)?) => {
         $(
@@ -432,7 +444,9 @@ fn normalize_optional_or_passthrough(
                 return i + 1;
             }
             Some(next) if next.is_empty() => {
-                out.push("-a=10:0.95".to_string());
+                // Preserve the empty value so `-a ""` fails loudly in `to_config`
+                // instead of silently becoming the 10:0.95 default (AGENTS §12).
+                out.push("-a=".to_string());
                 return i + 2;
             }
             Some(next) if next.contains(':') || has_region || i + 2 < args.len() => {
@@ -1937,16 +1951,12 @@ impl Cli {
             .or(base.column_for_chromosome);
 
         let amplicon = if let Some(raw) = self.amplicon.first() {
-            let parsed = if let Some((d_str, o_str)) = raw.split_once(':') {
-                if d_str.parse::<i32>().is_ok() && o_str.parse::<f64>().is_ok() {
-                    raw.clone()
-                } else {
-                    "10:0.95".to_string()
-                }
-            } else {
-                "10:0.95".to_string()
-            };
-            Some(parsed)
+            if parse_amplicon_opt(raw).is_none() {
+                return Err(vardictrust_core::types::VardictError::Parse(format!(
+                    "invalid -a/--amplicon value '{raw}': expected DISTANCE:OVERLAP (e.g. 10:0.95)"
+                )));
+            }
+            Some(raw.clone())
         } else {
             base.amplicon
         };
@@ -2923,7 +2933,7 @@ mod tests {
         }
 
         // CLI integration: -P truncates float to int, -O accepts float, -x accepts negative,
-        // repeated scalar options use first-wins, -a "" falls back to 10:0.95, -z 0 disables zero_based.
+        // repeated scalar options use first-wins, -a keeps the raw amplicon string, -z 0 disables zero_based.
         let norm = normalize_args(&args(&[
             "-b",
             "a.bam",
@@ -2940,7 +2950,7 @@ mod tests {
             "-m",
             "10",
             "-a",
-            "",
+            "10:0.95",
             "-z",
             "0",
             "regions.bed",
@@ -3011,6 +3021,50 @@ mod tests {
             check_unsupported(&norm_t).unwrap();
             let cfg_t = Cli::try_parse_from(&norm_t).unwrap().to_config().unwrap();
             assert_eq!(cfg_t.trim_bases_after, expected_trim, "argv={trim_argv:?}");
+        }
+    }
+
+    #[test]
+    fn amplicon_value_uses_first_two_colon_fields_like_java() {
+        assert_eq!(parse_amplicon_opt("10:0.5:0.8"), Some((10, 0.5)));
+        assert_eq!(parse_amplicon_opt("10:0.5 "), Some((10, 0.5)));
+        assert!(parse_amplicon_opt("abc").is_none());
+        // Java's Integer.parseInt does not trim, only Double.parseDouble does.
+        assert!(parse_amplicon_opt(" 10:0.5").is_none());
+        assert!(parse_amplicon_opt("10").is_none());
+
+        // Java: `ampliconBasedCalling.split(":")` then `split[0]`/`split[1]`
+        // (`CigarParser.java:1311-1321`); extra colon fields are ignored.
+        let amp_cfg = |raw: &str| {
+            let norm = normalize_args(&args(&[
+                "-b",
+                "a.bam",
+                "-G",
+                "r.fa",
+                "-a",
+                raw,
+                "regions.bed",
+            ]));
+            Cli::try_parse_from(&norm).unwrap().to_config()
+        };
+        assert_eq!(
+            amp_cfg("10:0.5:0.8").unwrap().amplicon.as_deref(),
+            Some("10:0.5:0.8")
+        );
+        // Java's Double.parseDouble trims the overlap field, so a trailing space is valid.
+        assert_eq!(
+            amp_cfg("10:0.5 ").unwrap().amplicon.as_deref(),
+            Some("10:0.5 ")
+        );
+        // Malformed -a must fail loudly instead of silently defaulting to 10:0.95 (AGENTS §12).
+        for bad in ["abc", "", "10", "10:"] {
+            assert!(
+                matches!(
+                    amp_cfg(bad),
+                    Err(vardictrust_core::types::VardictError::Parse(_))
+                ),
+                "-a {bad:?} must fail with VardictError::Parse"
+            );
         }
     }
 

@@ -227,7 +227,10 @@ impl<'a> ParsedModSeries<'a> {
             let Some(kind) = target_kind else {
                 continue;
             };
-            let slot = out.cursors.get_mut(out.len)?;
+            let Some(slot) = out.cursors.get_mut(out.len) else {
+                // 9th+ series: keep the 8 already parsed; `ml_cursor` has already advanced.
+                continue;
+            };
             let mut rem_init = deltas_tail;
             let first_occ = pop_next_delta(&mut rem_init);
             *slot = ModSeriesCursor {
@@ -1066,6 +1069,39 @@ mod tests {
             idx.query_cis_window(10_020_969, &mixed_qm_dot, &asm_ref, "chr20"),
             (0, 0),
             "mixed C+m?;C+h.; must not fabricate implicit 0 methylation when a C+ series is ?-mode"
+        );
+    }
+
+    /// Real-data provenance: NIST GIAB `HG008-T` ONT Dorado `?`-mode read
+    /// `9187718a-b661-42ff-8cba-142f1cbb0701` (`hg008_ont_t_dmr_qmark` in
+    /// `fixtures/v120/v120_real_loci.tsv.gz`, verbatim `MM:Z:C+h?,<236 deltas>;C+m?,<236 deltas>;`
+    /// with `ML:B:C` of `472` values).
+    ///
+    /// SAMtags §1.7 allows arbitrarily many modification series per read; the engine tracks at
+    /// most `MAX_ACTIVE_MOD_SERIES` (`8`) cursors. A 9th target series must not discard the 8
+    /// already-parsed series (the `ML` cursor has already advanced past it).
+    #[test]
+    fn ninth_series_does_not_discard_first_eight() {
+        let (_refs, sams) = load_real_loci();
+        let rec = parse_sam_line_to_record(&sams["hg008_ont_t_dmr_qmark"][0]);
+        let real_mm = std::str::from_utf8(rec.mm.as_deref().unwrap()).unwrap();
+        let real_ml = rec.ml.as_deref().unwrap();
+        let first_series = real_mm.split(';').next().unwrap();
+        let first_delta: usize = first_series.split(',').nth(1).unwrap().parse().unwrap();
+        let per_series_ml = real_ml.len() / 2;
+
+        // Nine series: the verbatim two-series tag four times (8) plus one more real series (9th).
+        let mm9 = format!("{real_mm}{real_mm}{real_mm}{real_mm}{first_series};");
+        let mut ml9 = real_ml.repeat(4);
+        ml9.extend_from_slice(&real_ml[..per_series_ml]);
+
+        let parsed = ParsedModSeries::parse(mm9.as_bytes(), Some(&ml9))
+            .expect("a 9th modification series must not discard the first 8");
+        assert_eq!(parsed.len, MAX_ACTIVE_MOD_SERIES);
+        assert_eq!(parsed.cursors[0].next_occ, Some(first_delta));
+        assert_eq!(
+            parsed.cursors[MAX_ACTIVE_MOD_SERIES - 1].next_occ,
+            Some(first_delta)
         );
     }
 }

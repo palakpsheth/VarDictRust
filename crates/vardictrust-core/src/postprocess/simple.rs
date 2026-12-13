@@ -4,7 +4,6 @@
 use crate::config::Config;
 use crate::regions::Region;
 use crate::variations::{Variant, Vars};
-use std::collections::BTreeMap;
 
 /// Build the null-record row Java prints via `SimpleOutputVariant(null, …)`
 /// (SimpleOutputVariant.java:50-52): start/end = the alignedVariants map key,
@@ -21,14 +20,6 @@ fn make_null_record(position: i32) -> Variant {
     out
 }
 
-#[inline]
-fn single_region_bounds_i32(region: &Region) -> [(i32, i32); 1] {
-    [(
-        i32::try_from(region.start.0.max(1)).unwrap_or(i32::MAX),
-        i32::try_from(region.end.0).unwrap_or(i32::MAX),
-    )]
-}
-
 /// Single sample mode variant filtering and postprocessing.
 ///
 /// Filters the aligned variants list using is_good_var and pileup rules,
@@ -39,7 +30,7 @@ pub fn simple_post_process(
     aligned_variants: &crate::javamap::JavaHashMap<i32, Vars>,
     splice: &rustc_hash::FxHashSet<String>,
 ) -> Vec<Variant> {
-    let single_bounds = single_region_bounds_i32(region);
+    let single_bounds = crate::region_bounds_i32(region);
     let strict_bounds = config
         .compat
         .strict_region_bounds
@@ -92,7 +83,7 @@ pub(crate) fn simple_post_process_owned(
     aligned_variants: crate::javamap::JavaHashMap<i32, Vars>,
     splice: &rustc_hash::FxHashSet<String>,
 ) -> Vec<Variant> {
-    let single_bounds = single_region_bounds_i32(region);
+    let single_bounds = crate::region_bounds_i32(region);
     simple_post_process_owned_with_bounds(
         config,
         region,
@@ -480,31 +471,13 @@ fn simple_post_process_core<'a>(
         let multi_sv =
             config.compat.canonical_sv_vcf_anchoring || config.compat.standard_dup_symbolic_alt;
         let prefer_nonref_zero = config.pileup && config.compat.pileup_preserve_shifted_ref;
-        let mut buckets: BTreeMap<crate::SingleAlleleBucketKey, (i32, Variant)> = BTreeMap::new();
-        for (orig_pos, v) in vrefs {
-            let v_af = crate::types::round_half_even_compat(v.frequency, 4, exact_tie);
-            let bkey = crate::single_allele_bucket_key_for_variant(&v, multi_sv);
-            match buckets.entry(bkey) {
-                std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert((orig_pos, v));
-                }
-                std::collections::btree_map::Entry::Occupied(mut e) => {
-                    let (_, cur) = e.get();
-                    let cur_af = crate::types::round_half_even_compat(cur.frequency, 4, exact_tie);
-                    let nonref_beats_zero_ref = prefer_nonref_zero
-                        && v_af == 0.0
-                        && cur_af == 0.0
-                        && v.pos_coverage > 0
-                        && v.ref_allele != v.var_allele
-                        && cur.pos_coverage == 0
-                        && cur.ref_allele == cur.var_allele;
-                    if v_af > cur_af || nonref_beats_zero_ref {
-                        e.insert((orig_pos, v));
-                    }
-                }
-            }
-        }
-        vrefs = buckets.into_values().collect();
+        vrefs = crate::select_vcf_rows(
+            vrefs,
+            exact_tie,
+            prefer_nonref_zero,
+            |(_, v)| v,
+            |(_, v)| crate::single_allele_bucket_key_for_variant(v, multi_sv),
+        );
     }
 
     vrefs
@@ -1216,7 +1189,7 @@ mod tests {
             amplicon: None,
         };
         let splice = rustc_hash::FxHashSet::default();
-        let strict_bounds = single_region_bounds_i32(&region);
+        let strict_bounds = crate::region_bounds_i32(&region);
 
         // OpenJDK HashMap spread `(h ^ (h >>> 16)) & 15` at default capacity 16:
         // - 20_202_900 (0x0134_4594) -> bucket 0
