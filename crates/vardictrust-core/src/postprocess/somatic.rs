@@ -8296,7 +8296,9 @@ mod tests {
 
     /// Deep multi-allelic loci must resolve and update v2 alleles through a one-time
     /// description index instead of rescanning `variants` per lookup (O(alleles²)).
-    /// The comparison count is only meaningful with `--features profile-counters`.
+    /// `profile-counters` records the comparison count in profiling builds and the
+    /// `#[cfg(test)]` fallback records it under plain `cargo test`, so this bound is
+    /// enforced in both.
     #[test]
     fn allele_lookup_is_linear() {
         const ALLELES: usize = 64;

@@ -6,7 +6,7 @@
 //! default for all release/dist builds), [`add`], [`inc`], and `count!`
 //! compile down to zero-cost no-ops.
 
-#[cfg(feature = "profile-counters")]
+#[cfg(any(feature = "profile-counters", test))]
 use std::cell::Cell;
 #[cfg(feature = "profile-counters")]
 use std::sync::Mutex;
@@ -166,6 +166,27 @@ thread_local! {
 #[cfg(feature = "profile-counters")]
 static SHARDS: Mutex<[u64; NUM_COUNTERS]> = Mutex::new([0u64; NUM_COUNTERS]);
 
+// Test-only per-thread fallback so complexity assertions stay meaningful under
+// plain `cargo test`: with `profile-counters` off (the default build), the
+// `test_inc` hook records here instead of compiling to a no-op. Never present in
+// production builds, and the process-wide `snapshot` stays zero.
+#[cfg(all(test, not(feature = "profile-counters")))]
+thread_local! {
+    static TEST_LOCAL: [Cell<u64>; NUM_COUNTERS] = const { [const { Cell::new(0) }; NUM_COUNTERS] };
+}
+
+/// Records one `counter` increment for the `#[cfg(test)]` fallback used by default
+/// test builds; compiled out everywhere else.
+#[cfg(all(test, not(feature = "profile-counters")))]
+#[inline(always)]
+pub fn test_inc(counter: Ctr) {
+    TEST_LOCAL.with(|cells| {
+        if let Some(cell) = cells.get(counter.index()) {
+            cell.set(cell.get().saturating_add(1));
+        }
+    });
+}
+
 /// Returns `true` when `profile-counters` instrumentation is compiled in.
 #[inline(always)]
 pub const fn is_enabled() -> bool {
@@ -207,8 +228,16 @@ pub fn get_local(counter: Ctr) -> u64 {
 /// Reads the current thread's local counter value (0 when `profile-counters` is disabled).
 #[cfg(not(feature = "profile-counters"))]
 #[inline(always)]
-pub fn get_local(_counter: Ctr) -> u64 {
-    0
+pub fn get_local(counter: Ctr) -> u64 {
+    #[cfg(test)]
+    {
+        TEST_LOCAL.with(|cells| cells.get(counter.index()).map(Cell::get).unwrap_or(0))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = counter;
+        0
+    }
 }
 
 /// Flushes the current thread's local counters into the process-wide shard accumulator
@@ -296,7 +325,14 @@ pub fn reset_local() {
 /// Resets the current thread's local counters to zero (no-op when disabled).
 #[cfg(not(feature = "profile-counters"))]
 #[inline(always)]
-pub fn reset_local() {}
+pub fn reset_local() {
+    #[cfg(test)]
+    TEST_LOCAL.with(|cells| {
+        for cell in cells.iter() {
+            cell.set(0);
+        }
+    });
+}
 
 /// Resets both the current thread's local counters and the process-wide accumulator.
 #[cfg(feature = "profile-counters")]

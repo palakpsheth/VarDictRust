@@ -2330,6 +2330,16 @@ pub fn java_double_to_string(v: f64) -> String {
     out
 }
 
+/// Records one variant-description comparison for `profile-counters` builds and,
+/// under `cargo test`, the `#[cfg(test)]` fallback that keeps the complexity
+/// assertion in `postprocess::somatic` non-vacuous without the feature.
+#[inline(always)]
+fn count_desc_comparison() {
+    crate::count!(VarDescComparisons);
+    #[cfg(all(test, not(feature = "profile-counters")))]
+    crate::counters::test_inc(crate::counters::Ctr::VarDescComparisons);
+}
+
 /// Per-position variant container.
 ///
 /// Ports `variations/Vars.java`.
@@ -2383,7 +2393,7 @@ impl Vars {
             }
         }
         self.variants.iter().rfind(|v| {
-            crate::count!(VarDescComparisons);
+            count_desc_comparison();
             v.description == desc
         })
     }
@@ -2396,7 +2406,7 @@ impl Vars {
             *slot = updated.clone();
         }
         if let Some(item) = self.variants.iter_mut().rfind(|v| {
-            crate::count!(VarDescComparisons);
+            count_desc_comparison();
             v.description == desc
         }) {
             *item = updated;
