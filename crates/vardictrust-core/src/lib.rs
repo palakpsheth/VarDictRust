@@ -656,8 +656,12 @@ fn unowned_halo_v2_is_noise(
 
 fn dedup_simple_seam_owned_vec(
     config: &config::Config,
-    items: Vec<(bool, i32, crate::variations::Variant)>,
+    mut items: Vec<(bool, i32, crate::variations::Variant)>,
 ) -> Vec<(i32, crate::variations::Variant)> {
+    if config.pileup_sort_enabled() && !config.compat.pileup_left_align_sort_and_seam {
+        items.sort_by_key(|(_, orig, v)| v.effective_sort_pos(*orig));
+        return items.into_iter().map(|(_, orig, v)| (orig, v)).collect();
+    }
     if items.is_empty() {
         return Vec::new();
     }
@@ -7722,9 +7726,13 @@ fn run_with_writer_inner<W: EngineWriter>(
     }
 
     let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    // shortcut: --pileup-sort reuses Switch 53's 32,768 bp (163,840 long-read) seam halo.
+    // Without left-alignment the only backward displacement is the deletion P-1 anchor, so
+    // this is conservative; held rows are bounded by reads in the window. Derive a smaller
+    // halo only if RSS evidence demands it.
     let seam_reconcile_simple = !config.splice
-        && pileup_left_align_ok
-        && crate::variations::canonical_left_align_enabled(config);
+        && ((pileup_left_align_ok && crate::variations::canonical_left_align_enabled(config))
+            || config.pileup_sort_enabled());
     let mut vcf_acc: SpillableVcfAccumulator<RawVcfCandidate> =
         SpillableVcfAccumulator::from_config(config);
     let mut split_var_deduper: SplitVarDeduper<String> = SplitVarDeduper::default();
@@ -20075,6 +20083,51 @@ mod tests {
         assert_eq!(
             b1_out[0].1.variant2.as_ref().map_or(-1, |v| v.pos_coverage),
             0
+        );
+    }
+
+    #[test]
+    fn pileup_sort_seam_finalizer_sorts_and_retains_every_row() {
+        let mk = |pos: i32| -> crate::variations::Variant {
+            let mut v = crate::variations::Variant::new();
+            v.start_pos = pos;
+            v.end_pos = pos;
+            v.ref_allele = "A".to_string();
+            v.var_allele = "T".to_string();
+            v.pos_coverage = 4;
+            v.mean_quality = 30.0;
+            v
+        };
+        let pos0_companion = || {
+            let mut v = mk(0);
+            v.end_pos = 0; // is_pos0_pileup_companion: !null_record && start == end == 0
+            v
+        };
+        let cfg = crate::config::Config {
+            pileup: true,
+            pileup_sort: true,
+            ..Default::default()
+        };
+        let items = vec![
+            (true, 200, mk(210)),
+            (true, 100, mk(100)),
+            (false, 150, pos0_companion()),
+            (false, 100, mk(100)), // unowned duplicate of the owned row above
+            (true, 50, mk(50)),
+        ];
+        let out = dedup_simple_seam_owned_vec(&cfg, items);
+        assert_eq!(
+            out.len(),
+            5,
+            "sort-only must not drop rows; the downstream SplitVarDeduper owns dedup"
+        );
+        let starts: Vec<i32> = out
+            .iter()
+            .map(|&(orig, ref v)| v.effective_sort_pos(orig))
+            .collect();
+        assert!(
+            starts.windows(2).all(|w| w[0] <= w[1]),
+            "seam rows must be ordered: {starts:?}"
         );
     }
 
