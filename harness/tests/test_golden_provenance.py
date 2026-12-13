@@ -107,36 +107,38 @@ class TestDocumentedNumbers(unittest.TestCase):
 
             self.assertEqual(sync_evidence_docs.check_doc_numbers(tpath), [])
 
-            mutations = {
-                "docs/validation/omnibus-empirical-validation.md": (
+            mutations = [
+                (
+                    "docs/validation/omnibus-empirical-validation.md",
                     "7f3fea1ab86cfb084b391ef3da7104fb3f8e39335b7ec3e82e4c0576fa6d6df5",
                     "71fed8c08e0d81dab8ae6644e13a58fda3f96a3f8419ee14d3c6a1db1426b4b2",
                 ),
-                "benchmarks/README.md": (
+                (
+                    "benchmarks/README.md",
                     "**$F_1 = 0.9667$ at optimal QUAL**",
                     "**$F_1 = 0.9667$**",
                 ),
-                "README.md": ("`4,977` (`17/17 PASS`)", "`4,993` (`17/17 PASS`)"),
-                "docs/testing/test-matrix-and-ci-audit.md": (
+                (
+                    "docs/validation/omnibus-empirical-validation.md",
+                    "`4,977` variants + `16` .var rows (`17/17 PASS`)",
+                    "`4,993` variants + `16` .var rows (`17/17 PASS`)",
+                ),
+                (
+                    "docs/testing/test-matrix-and-ci-audit.md",
                     "Somatic 55/61 `*_append`",
                     "Somatic 36/55/61 `*_append`",
                 ),
-            }
-            for rel, (old, new) in mutations.items():
+                (
+                    "docs/validation/omnibus-empirical-validation.md",
+                    "| `N/A` | **`N/A` (timing-only)** | `N/A` |",
+                    "| `2,840,119` | **`N/A` (timing-only)** | `N/A` |",
+                ),
+            ]
+            for rel, old, new in mutations:
                 path = tpath / rel
                 text = path.read_text(encoding="utf-8")
                 self.assertIn(old, text, f"mutation anchor missing in {rel}: {old!r}")
                 path.write_text(text.replace(old, new, 1), encoding="utf-8")
-
-            readme = tpath / "README.md"
-            readme.write_text(
-                readme.read_text(encoding="utf-8").replace(
-                    "| `N/A` | **`N/A`** | `N/A` |",
-                    "| `2,840,119` | **`2,840,119`** | `2,840,119` |",
-                    1,
-                ),
-                encoding="utf-8",
-            )
 
             errors = "\n".join(sync_evidence_docs.check_doc_numbers(tpath))
             for expected in (
