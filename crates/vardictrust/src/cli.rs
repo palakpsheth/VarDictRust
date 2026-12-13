@@ -1456,6 +1456,15 @@ pub struct Cli {
     #[arg(short = 'p', help_heading = "Variant Calling & Quality Thresholds")]
     pub pileup: bool,
 
+    /// Sort `--emit-intermediate -p` rows by Start with split-tile seam holdback,
+    /// without activating `--compat` normalization switches. Simple pileup mode
+    /// only; BED intervals must be contig-grouped, Start-ascending, non-overlapping.
+    #[arg(
+        long = "pileup-sort",
+        help_heading = "Variant Calling & Quality Thresholds"
+    )]
+    pub pileup_sort: bool,
+
     /// Dedup: remove duplicated single-end / PNEXT < 10 reads and unmapped-mate
     /// paired reads (0x1 & 0x8); mapped paired-end reads (PNEXT >= 10) are not
     /// deduplicated (ports CmdParser.java:70, 229).
@@ -2116,6 +2125,7 @@ impl Cli {
             deldupvar: self.deldupvar || base.deldupvar,
             splice: self.splice || base.splice,
             pileup: self.pileup || base.pileup,
+            pileup_sort: self.pileup_sort || base.pileup_sort,
             debug: self.debug || base.debug,
             // ports CmdParser.java:171-176: bare -DP → "OUT"; unknown
             // values silently fall back to "OUT" (only ERR is honored).
@@ -2445,7 +2455,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
 
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 96);
+        assert_eq!(cmd.get_arguments().count(), 97);
         let short_about = cmd
             .get_about()
             .expect("Cli::command() must define short about")
@@ -4398,6 +4408,45 @@ mod tests {
     }
 
     #[test]
+    fn pileup_sort_flag_parses_and_merges() {
+        let parse_cfg = |raw_flags: &[&str]| -> Result<
+            vardictrust_core::config::Config,
+            vardictrust_core::types::VardictError,
+        > {
+            let norm = normalize_args(&args(raw_flags));
+            check_unsupported(&norm)?;
+            let cli = Cli::try_parse_from(&norm)
+                .map_err(|e| vardictrust_core::types::VardictError::Parse(e.to_string()))?;
+            cli.to_config()
+        };
+        let on = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "-p",
+            "--emit-intermediate",
+            "--pileup-sort",
+        ])
+        .expect("valid flags");
+        assert!(on.pileup_sort && on.pileup_sort_enabled());
+        let off = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "-p",
+            "--emit-intermediate",
+        ])
+        .expect("valid flags");
+        assert!(!off.pileup_sort);
+    }
+
+    #[test]
     fn compat_profile_and_vcf_all_alleles_cli_contract() {
         use vardictrust_core::config::{CompatTarget, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
         use vardictrust_core::types::VardictError;
@@ -5050,7 +5099,7 @@ mod tests {
         use clap::CommandFactory;
         use vardictrust_core::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-        assert_eq!(Cli::command().get_arguments().count(), 96);
+        assert_eq!(Cli::command().get_arguments().count(), 97);
 
         let parse_cfg = |raw_flags: &[&str]| -> vardictrust_core::config::Config {
             let norm = normalize_args(&args(raw_flags));
@@ -5270,7 +5319,7 @@ mod tests {
 
         // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 93
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 96);
+        assert_eq!(cmd.get_arguments().count(), 97);
         let short_help = cmd.render_help().to_string();
         let long_help = cmd.render_long_help().to_string();
         for hidden_alias in ["--vcfall", "--noend", "--vcfpass"] {

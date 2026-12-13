@@ -1366,6 +1366,10 @@ pub struct Config {
     pub splice: bool,
     /// Pileup-only mode.
     pub pileup: bool,
+    /// Explicit `-p` row-ordering capability (`--pileup-sort`): monotonic `Start`
+    /// order and split-tile seam holdback without activating any `CompatProfile`
+    /// normalization switch (`Switch 3/15/35/37/38/53`). Requires `--emit-intermediate -p`.
+    pub pileup_sort: bool,
     /// Debug mode (-D): append per-read debug columns to intermediate output.
     pub debug: bool,
     /// Debug print target.
@@ -1531,6 +1535,7 @@ impl Default for Config {
             deldupvar: false,
             splice: false,
             pileup: false,
+            pileup_sort: false,
             debug: false,
             debug_print: None,
             crispr_cutting_site: None,
@@ -1859,6 +1864,12 @@ impl Config {
             self.freq = -1.0;
             self.min_reads = 0;
         }
+    }
+
+    /// True when `-p` rows should be ordered by `--pileup-sort` independently of
+    /// `Switch 53` (`CompatProfile::pileup_left_align_sort_and_seam`).
+    pub fn pileup_sort_enabled(&self) -> bool {
+        self.pileup && self.pileup_sort
     }
 
     /// Ports `!conf.samfilter.equals("0")` in `SamView.java:101` (`0x100` secondary alignment skip)
@@ -3906,6 +3917,24 @@ mod tests {
                 assert_eq!((spec.get)(&without), i != j);
             }
         }
+    }
+
+    #[test]
+    fn pileup_sort_is_a_capability_not_a_compat_switch() {
+        assert!(!Config::default().pileup_sort);
+        assert!(!CompatProfile::all_switches()
+            .iter()
+            .any(|s| s.name == "pileup_sort"));
+        let mut cfg = Config {
+            pileup_sort: true,
+            ..Config::default()
+        };
+        assert!(
+            !cfg.pileup_sort_enabled(),
+            "flag without -p must not enable sorting"
+        );
+        cfg.pileup = true;
+        assert!(cfg.pileup_sort_enabled());
     }
 
     /// Real-data provenance:

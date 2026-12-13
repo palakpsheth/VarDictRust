@@ -661,6 +661,73 @@ fn dedup_simple_seam_owned_vec(
     if items.is_empty() {
         return Vec::new();
     }
+    if config.pileup_sort_enabled() && !config.compat.pileup_left_align_sort_and_seam {
+        // `--pileup-sort` is order-only: holdback combines rows from many tiles into one
+        // batch, so keep every owned row and drop an unowned row only when an owned row
+        // with the same allele identity exists (default per-tile flushes keep the rest).
+        let keep_flags: Vec<bool> = {
+            let mut owned_keys: rustc_hash::FxHashSet<(i32, i32, i32, &str, &str)> =
+                rustc_hash::FxHashSet::default();
+            for (owned, orig, v) in &items {
+                if *owned {
+                    let sv_end = if v.var_allele.starts_with('<') {
+                        v.symbolic_sv_discriminant()
+                    } else {
+                        0
+                    };
+                    // Pos-0 companions differ only by origin, so the origin is part of
+                    // their identity; ordinary alleles keep the origin slot at 0.
+                    let origin_key = if v.is_pos0_pileup_companion() {
+                        v.effective_sort_pos(*orig)
+                    } else {
+                        0
+                    };
+                    owned_keys.insert((
+                        origin_key,
+                        v.start_pos,
+                        sv_end,
+                        v.ref_allele.as_str(),
+                        v.var_allele.as_str(),
+                    ));
+                }
+            }
+            let mut seen_unowned: rustc_hash::FxHashSet<(i32, i32, i32, &str, &str)> =
+                rustc_hash::FxHashSet::default();
+            items
+                .iter()
+                .map(|(owned, orig, v)| {
+                    if *owned {
+                        return true;
+                    }
+                    let sv_end = if v.var_allele.starts_with('<') {
+                        v.symbolic_sv_discriminant()
+                    } else {
+                        0
+                    };
+                    let origin_key = if v.is_pos0_pileup_companion() {
+                        v.effective_sort_pos(*orig)
+                    } else {
+                        0
+                    };
+                    let key = (
+                        origin_key,
+                        v.start_pos,
+                        sv_end,
+                        v.ref_allele.as_str(),
+                        v.var_allele.as_str(),
+                    );
+                    !owned_keys.contains(&key) && seen_unowned.insert(key)
+                })
+                .collect()
+        };
+        let mut out: Vec<(i32, crate::variations::Variant)> = items
+            .into_iter()
+            .zip(keep_flags)
+            .filter_map(|((_, orig, v), keep)| keep.then_some((orig, v)))
+            .collect();
+        out.sort_by_key(|&(orig, ref v)| v.effective_sort_pos(orig));
+        return out;
+    }
     let mut keep_flags = vec![true; items.len()];
     for (idx, (owned, _, v)) in items.iter().enumerate() {
         if !*owned && v.bypasses_post_norm_dedup(config.pileup) {
@@ -739,7 +806,7 @@ fn dedup_simple_seam_owned_vec(
     crate::variations::dedup_post_norm_vec(&mut out, |(_, v)| {
         (!v.bypasses_post_norm_dedup(config.pileup)).then_some((0u8, v, v))
     });
-    if config.compat.coordinate_sorted_vars {
+    if config.compat.coordinate_sorted_vars || config.pileup_sort_enabled() {
         out.sort_by_key(|&(orig, ref v)| v.effective_sort_pos(orig));
     }
     out
@@ -6265,6 +6332,25 @@ fn resolve_effective_config(
         paired,
     );
 
+    if effective.pileup_sort {
+        if !effective.pileup {
+            return Err(VardictError::Parse(
+                "--pileup-sort requires -p/--pileup".to_string(),
+            ));
+        }
+        if !effective.emit_intermediate {
+            return Err(VardictError::Parse(
+                "--pileup-sort requires --emit-intermediate".to_string(),
+            ));
+        }
+        if mode != CallingMode::Simple {
+            return Err(VardictError::Unsupported(format!(
+                "--pileup-sort is only supported in Simple pileup mode (single BAM, no -a/-sp, no -i/--splice); resolved mode: {}",
+                mode.as_str()
+            )));
+        }
+    }
+
     let paired_somatic_amp =
         paired && mode == CallingMode::Amplicon && effective.compat.paired_somatic_amplicon;
 
@@ -7703,9 +7789,13 @@ fn run_with_writer_inner<W: EngineWriter>(
     }
 
     let pileup_left_align_ok = !config.pileup || config.compat.pileup_left_align_sort_and_seam;
+    // shortcut: --pileup-sort reuses Switch 53's 32,768 bp (163,840 long-read) seam halo.
+    // Without left-alignment the only backward displacement is the deletion P-1 anchor, so
+    // this is conservative; held rows are bounded by reads in the window. Derive a smaller
+    // halo only if RSS evidence demands it.
     let seam_reconcile_simple = !config.splice
-        && pileup_left_align_ok
-        && crate::variations::canonical_left_align_enabled(config);
+        && ((pileup_left_align_ok && crate::variations::canonical_left_align_enabled(config))
+            || config.pileup_sort_enabled());
     let mut vcf_acc: SpillableVcfAccumulator<RawVcfCandidate> =
         SpillableVcfAccumulator::from_config(config);
     let mut split_var_deduper: SplitVarDeduper<String> = SplitVarDeduper::default();
@@ -14104,6 +14194,83 @@ mod tests {
     }
 
     #[test]
+    fn pileup_sort_validation_uses_resolved_mode_and_flags() {
+        use crate::types::VardictError;
+        let micro_ref = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/micro/micro.ref.fa"
+        );
+        let micro_bam = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/micro/micro.bam"
+        );
+        let base = crate::config::Config {
+            reference: micro_ref.to_string(),
+            bam: micro_bam.to_string(),
+            region: Some("chr1:1-50".to_string()),
+            pileup: true,
+            emit_intermediate: true,
+            pileup_sort: true,
+            ..Default::default()
+        };
+        let (_, mode, _) = resolve_effective_config(&base).expect("Simple pileup is valid");
+        assert_eq!(mode, CallingMode::Simple);
+
+        let err = resolve_effective_config(&crate::config::Config {
+            pileup: false,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, VardictError::Parse(ref m) if m.contains("--pileup-sort requires -p"))
+        );
+
+        let err = resolve_effective_config(&crate::config::Config {
+            emit_intermediate: false,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, VardictError::Parse(ref m) if m.contains("--pileup-sort requires --emit-intermediate"))
+        );
+
+        let err = resolve_effective_config(&crate::config::Config {
+            splice: true,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(matches!(err, VardictError::Unsupported(ref m) if m.contains("--pileup-sort")));
+
+        let paired = format!("{micro_bam}|{micro_bam}");
+        let err = resolve_effective_config(&crate::config::Config {
+            bam: paired,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(matches!(err, VardictError::Unsupported(ref m) if m.contains("--pileup-sort")));
+
+        // 8-column amplicon BED auto-detected at :6243 must be seen by the check.
+        let dir = tempfile::TempDir::new().unwrap();
+        let amp8 = dir.path().join("amp8.bed");
+        std::fs::write(&amp8, "chr1\t100\t200\tG1\t0\t+\t120\t180\n").unwrap();
+        let err = resolve_effective_config(&crate::config::Config {
+            region: None,
+            bed: Some(amp8.to_string_lossy().into_owned()),
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(matches!(err, VardictError::Unsupported(ref m) if m.contains("--pileup-sort")));
+
+        // -a + -R resolves to Simple (amplicon cleared at :6230): must NOT be rejected.
+        let (_, mode, _) = resolve_effective_config(&crate::config::Config {
+            amplicon: Some("10:0.95".to_string()),
+            ..base.clone()
+        })
+        .expect("-a with -R is Simple mode");
+        assert_eq!(mode, CallingMode::Simple);
+    }
+
+    #[test]
     fn resolve_effective_config_splicing_amplicon_and_zero_based() {
         let dir = tempfile::TempDir::new().unwrap();
         let amp8_bed = dir.path().join("amp8.bed");
@@ -19979,6 +20146,94 @@ mod tests {
         assert_eq!(
             b1_out[0].1.variant2.as_ref().map_or(-1, |v| v.pos_coverage),
             0
+        );
+    }
+
+    #[test]
+    fn pileup_sort_seam_finalizer_matches_issue211_multiset_contract() {
+        let mk = |pos: i32| -> crate::variations::Variant {
+            let mut v = crate::variations::Variant::new();
+            v.start_pos = pos;
+            v.end_pos = pos;
+            v.ref_allele = "A".to_string();
+            v.var_allele = "T".to_string();
+            v.pos_coverage = 4;
+            v.mean_quality = 30.0;
+            v
+        };
+        let pos0_companion = || {
+            let mut v = mk(0);
+            v.end_pos = 0; // is_pos0_pileup_companion: !null_record && start == end == 0
+            v
+        };
+        let cfg = crate::config::Config {
+            pileup: true,
+            pileup_sort: true,
+            ..Default::default()
+        };
+        let items = vec![
+            (true, 200, mk(210)),
+            (true, 100, mk(100)),
+            (false, 150, pos0_companion()),
+            (false, 100, mk(100)), // unowned duplicate of the owned row above
+            (true, 50, mk(50)),
+        ];
+        let out = dedup_simple_seam_owned_vec(&cfg, items);
+        // #211 multiset contract: the unowned duplicate is removed because an owned twin
+        // exists and every owned row survives; the unowned pos-0 companion has no owned twin,
+        // so it is kept at its origin position. This differs from the Switch 53 branch, which
+        // drops bypass rows unconditionally; the dense NA24385 40 kb slice verifies 0/0
+        // multiset equality with default output for this rule.
+        assert_eq!(
+            out.len(),
+            4,
+            "sort-only drops only unowned rows with an owned twin"
+        );
+        let starts: Vec<i32> = out
+            .iter()
+            .map(|&(orig, ref v)| v.effective_sort_pos(orig))
+            .collect();
+        assert_eq!(
+            starts,
+            vec![50, 100, 150, 210],
+            "seam rows must be ordered: {starts:?}"
+        );
+
+        // (a) Pos-0 companions are identified by origin: an owned companion at origin 100
+        // must not suppress an unrelated unowned companion at origin 200.
+        let distinct_origin = vec![
+            (true, 100, pos0_companion()),
+            (false, 200, pos0_companion()),
+        ];
+        let out = dedup_simple_seam_owned_vec(&cfg, distinct_origin);
+        let origins: Vec<i32> = out.iter().map(|&(orig, _)| orig).collect();
+        assert_eq!(
+            origins,
+            vec![100, 200],
+            "companions at different origins are distinct rows: {origins:?}"
+        );
+
+        // (b) Same origin: the unowned companion duplicates the owned one and is suppressed.
+        let same_origin = vec![
+            (true, 100, pos0_companion()),
+            (false, 100, pos0_companion()),
+        ];
+        let out = dedup_simple_seam_owned_vec(&cfg, same_origin);
+        assert_eq!(
+            out.len(),
+            1,
+            "an unowned companion at an owned origin is suppressed"
+        );
+        assert_eq!(out[0].0, 100);
+
+        // Two identical unowned copies with no owned twin: keep only the first. Ceiling:
+        // carry duplicates and genuine multiplicity are indistinguishable without per-tile
+        // provenance; collapsing the repeat is what keeps the dense-slice multiset 0/0.
+        let dup_unowned = vec![(false, 10, mk(10)), (false, 10, mk(10))];
+        assert_eq!(
+            dedup_simple_seam_owned_vec(&cfg, dup_unowned).len(),
+            1,
+            "repeat unowned copies are deduped like SplitVarDeduper"
         );
     }
 

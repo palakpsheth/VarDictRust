@@ -1653,7 +1653,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
 
     def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
-        """Verify 96 CLI flags across 7 groups, 57 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --preset hifi|ont, and fgumi docs."""
+        """Verify 97 CLI flags across 7 groups, 57 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --preset hifi|ont, and fgumi docs."""
         cfg_src = (
             REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs"
         ).read_text(encoding="utf-8")
@@ -1688,8 +1688,8 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         ]
         self.assertEqual(
             len(flag_rows),
-            96,
-            f"Expected 96 CLI flag rows across 7 groups in docs/cli-reference.md, got {len(flag_rows)}",
+            97,
+            f"Expected 97 CLI flag rows across 7 groups in docs/cli-reference.md, got {len(flag_rows)}",
         )
         self.assertIn(
             r"--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|learn[:MAX_FDR]\|annotate\|off]",

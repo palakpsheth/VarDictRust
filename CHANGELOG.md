@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`--pileup-sort` sort-only `-p` row ordering (Closes [`palakpsheth/VarDictRust#211`](https://github.com/palakpsheth/VarDictRust/issues/211)):** emits monotonic `Start`-ordered `--emit-intermediate -p` rows with split-tile seam holdback, preserving BED contig order and every row (multiset-equal to default output), independent of `Switch 53`'s `v1.2+` left-alignment and 3-prime-shift bundle. `--compat=vardictjava|v1.1|v1.2|v1.3|off` output is unchanged when the flag is absent; the MutSeqR pipe no longer needs an external `sort` before `vartovcf --fill-gvcf`. Simple pileup mode only; BED intervals must be contig-grouped, Start-ascending, and non-overlapping.
+
 <<<<<<< HEAD
 ### Deprecated
 
