@@ -446,8 +446,9 @@ The runner dynamically discovers and executes:
 38. `test_select_slice_regions.py`: validates interval slicing, multi-interval BED grouping, and variant density sampling algorithms.
 39. `test_seqc2_align.sh`: verifies that required alignment pipeline commands (`bwa mem`, `samtools fixmate/sort/markdup/index`) are correctly invoked in SEQC2 alignment scripts.
 40. `test_stdlib_purity.py`: performs automated AST inspection of all Python files in `harness/`, asserting 100% Python standard library compliance (zero external PyPI dependencies).
-41. `test_vcf_header.py`: validates standards-compliant VCFv4.2 header generation and contig length extraction from FASTA `.fai` index files (resolving issue #320).
-42. `test_verify_public_data.py`: unit-tests `harness/verify_public_data.py` fail-closed gates: the RWD confusion-matrix ratchet is required for `--suite all` even with zero live cells, BAM vs CRAM parity compares full VCF rows (FORMAT/sample GT/DP included), and the explicit SV sequence ceiling rejects 32,768 bp (documented max is 32,767 bp).
+41. `test_vartovcf_interop.sh`: optional interop test for the documented MutSeqR gVCF pipe (`--emit-intermediate -p` piped into `vartovcf --context-3mer --fill-gvcf`), validating the 36-column pileup `.var` contract, monotonic gVCF positions, per-interval position completeness, `SITE_DP`/`CONTEXT_3mer` presence, valid `GVCF_FILL` tokens, sorted-vs-unsorted gVCF equivalence, and `--compat=v1.2` native `Switch 53` sorting across real-world s7/HG008/SEQC2/QIAseq arms; skips cleanly when `vartovcf` (or an arm's data) is absent.
+42. `test_vcf_header.py`: validates standards-compliant VCFv4.2 header generation and contig length extraction from FASTA `.fai` index files (resolving issue #320).
+43. `test_verify_public_data.py`: unit-tests `harness/verify_public_data.py` fail-closed gates: the RWD confusion-matrix ratchet is required for `--suite all` even with zero live cells, BAM vs CRAM parity compares full VCF rows (FORMAT/sample GT/DP included), and the explicit SV sequence ceiling rejects 32,768 bp (documented max is 32,767 bp).
 
 ---
 
