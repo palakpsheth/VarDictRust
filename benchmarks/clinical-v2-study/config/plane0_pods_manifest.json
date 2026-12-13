@@ -1961,6 +1961,21 @@
       "md5": "c27674ff0559893df02833e4e7b0e7ca"
     },
     {
+      "id": "P0_GRCh38_refseq_cds_plus_drivers_bed",
+      "pod_id": "P0",
+      "dataset_id": "STATIC",
+      "retain_until_pod": "PERMANENT",
+      "transform_recipe": "STATIC_DOWNLOAD",
+      "dest": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
+      "urls": [],
+      "source_path": "static/strat/v3.6/GRCh38_refseq_cds.bed.gz",
+      "extra_bed_path": "config/truth/grch38_clinical_noncoding_drivers_and_splice.bed",
+      "post_action": "merge_exome_plus_drivers_bed",
+      "est_dest_bytes": 4760890,
+      "est_tmp_bytes": 4760890,
+      "est_duration_sec": 5
+    },
+    {
       "id": "P0_SOC_SEQC2_SPP_SPP_GT_1_19_100X_bwa_somaticSniper_vcf_gz",
       "pod_id": "P0",
       "dataset_id": "SOC_VCF",
@@ -2907,7 +2922,8 @@
       ],
       "est_dest_bytes": 5242880,
       "est_tmp_bytes": 5242880,
-      "est_duration_sec": 5
+      "est_duration_sec": 5,
+      "md5": "9ba945389be46182c7e1cb54c1acc95f"
     },
     {
       "id": "P0_SOC_SEQC2_SPP_SPP_GT_1_1_100X_bwa_somaticSniper_vcf_gz",
@@ -19245,7 +19261,7 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/seqc/Somatic_Mutation_WG/data/FFX/FFX_IL_N_6h_2.bwa.dedup.bam"
       ],
       "est_dest_bytes": 26581596403,
-      "est_tmp_bytes": 7249526291,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 11821,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/seqc/Somatic_Mutation_WG/data/FFX/FFX_IL_N_6h_2.bwa.dedup.bai"
@@ -19460,7 +19476,7 @@
       "est_tmp_bytes": 801962644,
       "est_duration_sec": 207,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "bed_path": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/2009_Normal_Illumina.GRCh38.sorted.bam.bai"
     },
     {
@@ -19478,7 +19494,7 @@
       "est_tmp_bytes": 967432314,
       "est_duration_sec": 244,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "bed_path": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/1437_Normal_Illumina.GRCh38.sorted.bam.bai"
     },
     {
@@ -19496,7 +19512,7 @@
       "est_tmp_bytes": 1023297843,
       "est_duration_sec": 256,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "bed_path": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/1937_Normal_Illumina.GRCh38.sorted.bam.bai"
     },
     {
@@ -19547,7 +19563,7 @@
       "est_tmp_bytes": 1155336742,
       "est_duration_sec": 286,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "bed_path": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/1954_Normal_Illumina.GRCh38.sorted.bam.bai"
     },
     {
@@ -19967,7 +19983,7 @@
       "est_tmp_bytes": 1996827709,
       "est_duration_sec": 473,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "bed_path": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/1954_Tumor_Illumina.GRCh38.sorted.bam.bai"
     },
     {
@@ -20279,7 +20295,7 @@
       "est_tmp_bytes": 2667170943,
       "est_duration_sec": 622,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "bed_path": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/1437_Tumor_Illumina.GRCh38.sorted.bam.bai"
     },
     {
@@ -20426,7 +20442,7 @@
       "est_tmp_bytes": 2985388866,
       "est_duration_sec": 693,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "bed_path": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/2009_Tumor_Illumina.GRCh38.sorted.bam.bai"
     },
     {
@@ -20720,7 +20736,7 @@
       "est_tmp_bytes": 3281071954,
       "est_duration_sec": 759,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bed_path": "static/strat/GRCh38_refseq_cds.bed.gz",
+      "bed_path": "static/truth/GRCh38_refseq_cds_plus_drivers.bed",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/1937_Tumor_Illumina.GRCh38.sorted.bam.bai"
     },
     {
@@ -21131,7 +21147,7 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 39152007667,
-      "est_tmp_bytes": 9035078692,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 9872,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-LngInsert_34x_GRCh38-GIABv3.bam.bai"
@@ -21140,7 +21156,7 @@
       "id": "P3_C15D1_HG002_Revio_HiFi_48x",
       "pod_id": "P3",
       "dataset_id": "C15-D1",
-      "retain_until_pod": "P4",
+      "retain_until_pod": "P4a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P3/C15-D1_HG002_Revio_HiFi_48x.cram",
       "urls": [
@@ -21148,7 +21164,7 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 41820935735,
-      "est_tmp_bytes": 8961629086,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 9796,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data/AshkenazimTrio/HG002_NA24385_son/PacBio_HiFi-Revio_20231031/HG002_PacBio-HiFi-Revio_20231031_48x_GRCh38-GIABv3.bam.bai"
@@ -21165,7 +21181,7 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/NIST_BGIseq_2x150bp_100x/GRCh38/HG002_GRCh38_BGIseq-2x150-100x_NIST_20211126.bam"
       ],
       "est_dest_bytes": 58558812530,
-      "est_tmp_bytes": 48318382080,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 53485,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://giab.s3.amazonaws.com/data/AshkenazimTrio/HG002_NA24385_son/NIST_BGIseq_2x150bp_100x/GRCh38/HG002_GRCh38_BGIseq-2x150-100x_NIST_20211126.bam.bai"
@@ -21174,40 +21190,39 @@
       "id": "P3_C01D1_HG002_AVITI_80x",
       "pod_id": "P3",
       "dataset_id": "C01-D1",
-      "retain_until_pod": "P4",
+      "retain_until_pod": "P4a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P3/C01-D1_HG002_AVITI_80x.cram",
       "urls": [
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-StdInsert_80x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 68090323085,
-      "est_tmp_bytes": 15713151481,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 16949,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/Element_AVITI_20240920/HG002_Element-StdInsert_80x_GRCh38-GIABv3.bam.bai"
     },
     {
-      "id": "P3_C16D1_HG002_ONT_UL_phased",
+      "id": "P3_C16D1_HG002_ONT_R1041_SUP_PAW71238",
       "pod_id": "P3",
       "dataset_id": "C16-D1",
       "retain_until_pod": "P3",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
-      "dest": "pods/P3/C16-D1_HG002_ONT_UL.phased.cram",
+      "dest": "pods/P3/C16-D1_HG002_ONT_R1041_SUP_PAW71238.cram",
       "urls": [
-        "https://giab.s3.amazonaws.com/data/AshkenazimTrio/HG002_NA24385_son/UCSC_Ultralong_OxfordNanopore_Promethion/HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam",
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/UCSC_Ultralong_OxfordNanopore_Promethion/HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam"
+        "https://ont-open-data.s3.amazonaws.com/giab_2025.01/basecalling/sup/HG002/PAW71238/calls.sorted.bam"
       ],
-      "est_dest_bytes": 112508066976,
-      "est_tmp_bytes": 22501613395,
-      "est_duration_sec": 24143,
+      "est_dest_bytes": 83789709312,
+      "est_tmp_bytes": 268435456,
+      "est_duration_sec": 18500,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bai_url": "https://giab.s3.amazonaws.com/data/AshkenazimTrio/HG002_NA24385_son/UCSC_Ultralong_OxfordNanopore_Promethion/HG002_GRCh38_ONT-UL_UCSC_20200508.phased.bam.bai"
+      "bai_url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/basecalling/sup/HG002/PAW71238/calls.sorted.bam.bai"
     },
     {
       "id": "P4_HPC8c_HG004_Revio_HiFi_36x",
-      "pod_id": "P4",
+      "pod_id": "P4a",
       "dataset_id": "HPC-8",
-      "retain_until_pod": "P4",
+      "retain_until_pod": "P4a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P4/HPC-8c_HG004_Revio_HiFi_36x.cram",
       "urls": [
@@ -21215,16 +21230,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG004_NA24143_mother/PacBio_HiFi-Revio_20231031/HG004_PacBio-HiFi-Revio_20231031_36x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 32454673035,
-      "est_tmp_bytes": 6490934607,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 7176,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data/AshkenazimTrio/HG004_NA24143_mother/PacBio_HiFi-Revio_20231031/HG004_PacBio-HiFi-Revio_20231031_36x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P4_C15D2_HG003_Revio_HiFi_46x",
-      "pod_id": "P4",
+      "pod_id": "P4a",
       "dataset_id": "C15-D2",
-      "retain_until_pod": "P4",
+      "retain_until_pod": "P4a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P4/C15-D2_HG003_Revio_HiFi_46x.cram",
       "urls": [
@@ -21232,48 +21247,48 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG003_NA24149_father/PacBio_HiFi-Revio_20231031/HG003_PacBio-HiFi-Revio_20231031_46x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 40074855933,
-      "est_tmp_bytes": 8587469128,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 9399,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data/AshkenazimTrio/HG003_NA24149_father/PacBio_HiFi-Revio_20231031/HG003_PacBio-HiFi-Revio_20231031_46x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P4_C01D2_HG005_AVITI_78x",
-      "pod_id": "P4",
+      "pod_id": "P4b",
       "dataset_id": "C01-D2",
-      "retain_until_pod": "P4",
+      "retain_until_pod": "P4b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P4/C01-D2_HG005_AVITI_78x.cram",
       "urls": [
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/ChineseTrio/HG005_NA24631_son/Element_AVITI_20240920/HG005_Element-StdInsert_78x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 66486207050,
-      "est_tmp_bytes": 15342970857,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 16557,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/ChineseTrio/HG005_NA24631_son/Element_AVITI_20240920/HG005_Element-StdInsert_78x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P4_C01D4_HG003_AVITI_79x",
-      "pod_id": "P4",
+      "pod_id": "P4a",
       "dataset_id": "C01-D4",
-      "retain_until_pod": "P4",
+      "retain_until_pod": "P4a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P4/C01-D4_HG003_AVITI_79x.cram",
       "urls": [
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG003_NA24149_father/Element_AVITI_20240920/HG003_Element-StdInsert_79x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 68755045604,
-      "est_tmp_bytes": 15866548985,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 17112,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG003_NA24149_father/Element_AVITI_20240920/HG003_Element-StdInsert_79x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P4_C01D3_HG004_Illumina_2x250",
-      "pod_id": "P4",
+      "pod_id": "P4a",
       "dataset_id": "C01-D3",
-      "retain_until_pod": "P4",
+      "retain_until_pod": "P4a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P4/C01-D3_HG004_Illumina_2x250.cram",
       "urls": [
@@ -21281,33 +21296,32 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG004_NA24143_mother/NIST_Illumina_2x250bps/novoalign_bams/HG004.GRCh38.2x250.bam"
       ],
       "est_dest_bytes": 69787811858,
-      "est_tmp_bytes": 15508402635,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 16732,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://giab.s3.amazonaws.com/data/AshkenazimTrio/HG004_NA24143_mother/NIST_Illumina_2x250bps/novoalign_bams/HG004.GRCh38.2x250.bam.bai"
     },
     {
-      "id": "P4_C16D3_HG005_ONT_UL_phased",
-      "pod_id": "P4",
+      "id": "P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001",
+      "pod_id": "P4b",
       "dataset_id": "C16-D3",
-      "retain_until_pod": "P4",
+      "retain_until_pod": "P4b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
-      "dest": "pods/P4/C16-D3_HG005_ONT_UL.phased.cram",
+      "dest": "pods/P4b/C16-D3_HG005_ONT_R1041_SUP_PAW88001.cram",
       "urls": [
-        "https://giab.s3.amazonaws.com/data/ChineseTrio/HG005_NA24631_son/UCSC_Ultralong_OxfordNanopore_Promethion/HG005_GRCh38_ONT-UL_UCSC_20200109.phased.bam",
-        "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/ChineseTrio/HG005_NA24631_son/UCSC_Ultralong_OxfordNanopore_Promethion/HG005_GRCh38_ONT-UL_UCSC_20200109.phased.bam"
+        "https://ont-open-data.s3.amazonaws.com/giab_2025.01/basecalling/sup/HG005/PAW88001/calls.sorted.bam"
       ],
-      "est_dest_bytes": 116735999307,
-      "est_tmp_bytes": 23347199861,
-      "est_duration_sec": 25039,
+      "est_dest_bytes": 58922274845,
+      "est_tmp_bytes": 268435456,
+      "est_duration_sec": 14200,
       "ref_fasta_id": "GRCh38.d1.vd1",
-      "bai_url": "https://giab.s3.amazonaws.com/data/ChineseTrio/HG005_NA24631_son/UCSC_Ultralong_OxfordNanopore_Promethion/HG005_GRCh38_ONT-UL_UCSC_20200109.phased.bam.bai"
+      "bai_url": "https://ont-open-data.s3.amazonaws.com/giab_2025.01/basecalling/sup/HG005/PAW88001/calls.sorted.bam.bai"
     },
     {
       "id": "P5_HPC6a_HCC1395_TiN_1xT_33xN",
-      "pod_id": "P5",
+      "pod_id": "P5b",
       "dataset_id": "HPC-6",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/HPC-6a_HCC1395_TiN_1xT_33xN.cram",
       "urls": [
@@ -21315,16 +21329,16 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/titration_bams/1395_normal_purity_titration/1395_Illumina.GRCh38.1xT_33xN.bam"
       ],
       "est_dest_bytes": 25697931902,
-      "est_tmp_bytes": 5930291977,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 6583,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/titration_bams/1395_normal_purity_titration/1395_Illumina.GRCh38.1xT_33xN.bam.bai"
     },
     {
       "id": "P5_HPC6a_HCC1395_TiN_3xT_31xN",
-      "pod_id": "P5",
+      "pod_id": "P5b",
       "dataset_id": "HPC-6",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/HPC-6a_HCC1395_TiN_3xT_31xN.cram",
       "urls": [
@@ -21332,16 +21346,16 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/titration_bams/1395_normal_purity_titration/1395_Illumina.GRCh38.3xT_31xN.bam"
       ],
       "est_dest_bytes": 25895998923,
-      "est_tmp_bytes": 5975999751,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 6631,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/titration_bams/1395_normal_purity_titration/1395_Illumina.GRCh38.3xT_31xN.bam.bai"
     },
     {
       "id": "P5_HPC8b_HCC1395_HiFi_N",
-      "pod_id": "P5",
+      "pod_id": "P5a",
       "dataset_id": "HPC-8",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/HPC-8b_HCC1395_HiFi_N.cram",
       "urls": [
@@ -21349,16 +21363,16 @@
         "gs://deepvariant/deepsomatic-case-studies/deepsomatic-pacbio-case-study/HCC1395-BL.pacbio.normal.GRCh38.bam"
       ],
       "est_dest_bytes": 31681743948,
-      "est_tmp_bytes": 7311171680,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 8045,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/deepvariant/deepsomatic-case-studies/deepsomatic-pacbio-case-study/HCC1395-BL.pacbio.normal.GRCh38.bam.bai"
     },
     {
       "id": "P5_C12D4_FFG_IL_N_6h",
-      "pod_id": "P5",
+      "pod_id": "P5b",
       "dataset_id": "C12-D4",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/C12-D4_FFG_IL_N_6h.cram",
       "urls": [
@@ -21366,16 +21380,16 @@
         "gs://deepvariant/deepsomatic-case-studies/deepsomatic-ffpe-wgs-case-study/FFG_IL_N_6h.bwa.dedup.bam"
       ],
       "est_dest_bytes": 41794263690,
-      "est_tmp_bytes": 11145136984,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 12109,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/deepvariant/deepsomatic-case-studies/deepsomatic-ffpe-wgs-case-study/FFG_IL_N_6h.bwa.dedup.bam.bai"
     },
     {
       "id": "P5_HPC8b_HCC1395_HiFi_T",
-      "pod_id": "P5",
+      "pod_id": "P5a",
       "dataset_id": "HPC-8",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/HPC-8b_HCC1395_HiFi_T.cram",
       "urls": [
@@ -21383,16 +21397,16 @@
         "gs://deepvariant/deepsomatic-case-studies/deepsomatic-pacbio-case-study/HCC1395.pacbio.tumor.GRCh38.bam"
       ],
       "est_dest_bytes": 44035407705,
-      "est_tmp_bytes": 10162017162,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 11068,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/deepvariant/deepsomatic-case-studies/deepsomatic-pacbio-case-study/HCC1395.pacbio.tumor.GRCh38.bam.bai"
     },
     {
       "id": "P5_HPC9a_HCC1395_ONT_N",
-      "pod_id": "P5",
+      "pod_id": "P5a",
       "dataset_id": "HPC-9",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/HPC-9a_HCC1395_ONT_N.cram",
       "urls": [
@@ -21400,32 +21414,32 @@
         "gs://deepvariant/deepsomatic-case-studies/deepsomatic-ont-case-study/1395_Normal_ONT.GRCh38.sorted.bam"
       ],
       "est_dest_bytes": 56643141638,
-      "est_tmp_bytes": 10963188704,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 11916,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/deepvariant/deepsomatic-case-studies/deepsomatic-ont-case-study/1395_Normal_ONT.GRCh38.sorted.bam.bai"
     },
     {
       "id": "P5_C03D2_HCC1395_WGS_IL_N_1",
-      "pod_id": "P5",
+      "pod_id": "P5a",
       "dataset_id": "C03-D2",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/C03-D2_WGS_IL_N_1.cram",
       "urls": [
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/seqc/Somatic_Mutation_WG/data/WGS/WGS_IL_N_1.bwa.dedup.bam"
       ],
       "est_dest_bytes": 66053260561,
-      "est_tmp_bytes": 14678502346,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 15853,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/seqc/Somatic_Mutation_WG/data/WGS/WGS_IL_N_1.bwa.dedup.bai"
     },
     {
       "id": "P5_HPC9a_HCC1395_ONT_T",
-      "pod_id": "P5",
+      "pod_id": "P5a",
       "dataset_id": "HPC-9",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/HPC-9a_HCC1395_ONT_T.cram",
       "urls": [
@@ -21433,32 +21447,32 @@
         "gs://deepvariant/deepsomatic-case-studies/deepsomatic-ont-case-study/1395_Tumor_ONT.50x.GRCh38.sorted.bam"
       ],
       "est_dest_bytes": 73017468640,
-      "est_tmp_bytes": 14132413285,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 15274,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/deepvariant/deepsomatic-case-studies/deepsomatic-ont-case-study/1395_Tumor_ONT.50x.GRCh38.sorted.bam.bai"
     },
     {
       "id": "P5_C03D2_HCC1395_WGS_IL_T_1",
-      "pod_id": "P5",
+      "pod_id": "P5a",
       "dataset_id": "C03-D2",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/C03-D2_WGS_IL_T_1.cram",
       "urls": [
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/seqc/Somatic_Mutation_WG/data/WGS/WGS_IL_T_1.bwa.dedup.bam"
       ],
       "est_dest_bytes": 73933391686,
-      "est_tmp_bytes": 16429642597,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 17708,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/seqc/Somatic_Mutation_WG/data/WGS/WGS_IL_T_1.bwa.dedup.bai"
     },
     {
       "id": "P5_C12D4_FFG_IL_T_6h",
-      "pod_id": "P5",
+      "pod_id": "P5b",
       "dataset_id": "C12-D4",
-      "retain_until_pod": "P5",
+      "retain_until_pod": "P5b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P5/C12-D4_FFG_IL_T_6h.cram",
       "urls": [
@@ -21466,16 +21480,16 @@
         "gs://deepvariant/deepsomatic-case-studies/deepsomatic-ffpe-wgs-case-study/FFG_IL_T_6h.bwa.dedup.bam"
       ],
       "est_dest_bytes": 79650372497,
-      "est_tmp_bytes": 21240099332,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 22805,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/deepvariant/deepsomatic-case-studies/deepsomatic-ffpe-wgs-case-study/FFG_IL_T_6h.bwa.dedup.bam.bai"
     },
     {
       "id": "P6_C03D3_COLO829R_ERR2752449",
-      "pod_id": "P6",
+      "pod_id": "P6a",
       "dataset_id": "C03-D3",
-      "retain_until_pod": "P6",
+      "retain_until_pod": "P6b",
       "transform_recipe": "SRA_STREAM_BWA_CRAM",
       "dest": "pods/P6/C03-D3_COLO829R_ERR2752449.cram",
       "urls": [
@@ -21489,41 +21503,41 @@
     },
     {
       "id": "P6_C15D4_COLO829_Revio_HiFi_T",
-      "pod_id": "P6",
+      "pod_id": "P6a",
       "dataset_id": "C15-D4",
-      "retain_until_pod": "P6",
+      "retain_until_pod": "P6a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P6/C15-D4_COLO829_Revio_HiFi_T.cram",
       "urls": [
         "https://downloads.pacbcloud.com/public/revio/2023Q2/COLO829/COLO829/analysis/COLO829.GRCh38.bam"
       ],
       "est_dest_bytes": 55302359637,
-      "est_tmp_bytes": 14426702514,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 15586,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://downloads.pacbcloud.com/public/revio/2023Q2/COLO829/COLO829/analysis/COLO829.GRCh38.bam.bai"
     },
     {
       "id": "P6_C15D4_COLO829_Revio_HiFi_N",
-      "pod_id": "P6",
+      "pod_id": "P6a",
       "dataset_id": "C15-D4",
-      "retain_until_pod": "P6",
+      "retain_until_pod": "P6a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P6/C15-D4_COLO829_Revio_HiFi_N.cram",
       "urls": [
         "https://downloads.pacbcloud.com/public/revio/2023Q2/COLO829/COLO829-BL/analysis/COLO829-BL.GRCh38.bam"
       ],
       "est_dest_bytes": 58752531491,
-      "est_tmp_bytes": 15326747345,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 16540,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://downloads.pacbcloud.com/public/revio/2023Q2/COLO829/COLO829-BL/analysis/COLO829-BL.GRCh38.bam.bai"
     },
     {
       "id": "P6_C08D2_COLO829_75pct_ERR4093259",
-      "pod_id": "P6",
+      "pod_id": "P6b",
       "dataset_id": "C08-D2",
-      "retain_until_pod": "P6",
+      "retain_until_pod": "P6b",
       "transform_recipe": "SRA_STREAM_BWA_CRAM",
       "dest": "pods/P6/C08-D2_COLO829_75pct_ERR4093259.cram",
       "urls": [
@@ -21537,25 +21551,25 @@
     },
     {
       "id": "P6_C16D4_COLO829_ONT_SUP_T_PAU59949",
-      "pod_id": "P6",
+      "pod_id": "P6a",
       "dataset_id": "C16-D4",
-      "retain_until_pod": "P6",
+      "retain_until_pod": "P6a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P6/C16-D4_COLO829_ONT_SUP_T_PAU59949.cram",
       "urls": [
         "https://ont-open-data.s3.amazonaws.com/colo829_2024.03/basecalls/colo829/sup/PAU59949.d052sup4305mCG_5hmCGvHg38.bam"
       ],
       "est_dest_bytes": 72638813432,
-      "est_tmp_bytes": 17433315223,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 18772,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://ont-open-data.s3.amazonaws.com/colo829_2024.03/basecalls/colo829/sup/PAU59949.d052sup4305mCG_5hmCGvHg38.bam.bai"
     },
     {
       "id": "P6_C03D3_COLO829T_ERR2752450",
-      "pod_id": "P6",
+      "pod_id": "P6a",
       "dataset_id": "C03-D3",
-      "retain_until_pod": "P6",
+      "retain_until_pod": "P6a",
       "transform_recipe": "SRA_STREAM_BWA_CRAM",
       "dest": "pods/P6/C03-D3_COLO829T_ERR2752450.cram",
       "urls": [
@@ -21569,16 +21583,16 @@
     },
     {
       "id": "P6_C16D4_COLO829_ONT_SUP_N_PAU59807",
-      "pod_id": "P6",
+      "pod_id": "P6a",
       "dataset_id": "C16-D4",
-      "retain_until_pod": "P6",
+      "retain_until_pod": "P6a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P6/C16-D4_COLO829_ONT_SUP_N_PAU59807.cram",
       "urls": [
         "https://ont-open-data.s3.amazonaws.com/colo829_2024.03/basecalls/colo829bl/sup/PAU59807.d052sup4305mCG_5hmCGvHg38.bam"
       ],
       "est_dest_bytes": 89564217490,
-      "est_tmp_bytes": 21495412197,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 23076,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://ont-open-data.s3.amazonaws.com/colo829_2024.03/basecalls/colo829bl/sup/PAU59807.d052sup4305mCG_5hmCGvHg38.bam.bai"
@@ -21695,7 +21709,7 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/titration_bams/578_normal_purity_titration/578_Illumina.GRCh38.1xT_33xN.bam"
       ],
       "est_dest_bytes": 21005860841,
-      "est_tmp_bytes": 5041406601,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 5640,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/titration_bams/578_normal_purity_titration/578_Illumina.GRCh38.1xT_33xN.bam.bai"
@@ -21712,7 +21726,7 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/titration_bams/578_normal_purity_titration/578_Illumina.GRCh38.3xT_31xN.bam"
       ],
       "est_dest_bytes": 21017469603,
-      "est_tmp_bytes": 5044192704,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 5644,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/titration_bams/578_normal_purity_titration/578_Illumina.GRCh38.3xT_31xN.bam.bai"
@@ -21729,7 +21743,7 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/HiFi/pbmm2_grch38_bams/Hs578Bst_Normal_HiFi.GRCh38.sorted.bam"
       ],
       "est_dest_bytes": 21801890757,
-      "est_tmp_bytes": 3847392486,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 4376,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/HiFi/pbmm2_grch38_bams/Hs578Bst_Normal_HiFi.GRCh38.sorted.bam.bai"
@@ -21746,7 +21760,7 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/578_Normal_Illumina.GRCh38.sorted.bam"
       ],
       "est_dest_bytes": 21911719491,
-      "est_tmp_bytes": 5366135385,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 5984,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/578_Normal_Illumina.GRCh38.sorted.bam.bai"
@@ -21763,7 +21777,7 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/ONT/minimap2_grch38_bams/minimap2_grch38_bams/578_Normal_ONT.GRCh38.sorted.bam"
       ],
       "est_dest_bytes": 51381322910,
-      "est_tmp_bytes": 17127107636,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 18447,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/ONT/minimap2_grch38_bams/minimap2_grch38_bams/578_Normal_ONT.GRCh38.sorted.bam.bai"
@@ -21780,7 +21794,7 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/HiFi/pbmm2_grch38_bams/Hs578T_Tumor_HiFi.GRCh38.sorted.bam"
       ],
       "est_dest_bytes": 60581658124,
-      "est_tmp_bytes": 10690880845,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 11628,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/HiFi/pbmm2_grch38_bams/Hs578T_Tumor_HiFi.GRCh38.sorted.bam.bai"
@@ -21797,7 +21811,7 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/ONT/minimap2_grch38_bams/minimap2_grch38_bams/578_Tumor_ONT.GRCh38.sorted.bam"
       ],
       "est_dest_bytes": 91330044726,
-      "est_tmp_bytes": 30443348242,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 32557,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/ONT/minimap2_grch38_bams/minimap2_grch38_bams/578_Tumor_ONT.GRCh38.sorted.bam.bai"
@@ -21814,16 +21828,16 @@
         "gs://brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/578_Tumor_Illumina.GRCh38.sorted.bam"
       ],
       "est_dest_bytes": 111433413978,
-      "est_tmp_bytes": 27289815668,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 29216,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://storage.googleapis.com/brain-genomics-public/publications/park2024_deepsomatic/bams/illumina/bwa_mem2_grch38_bams/bwa_mem2_grch38_bams/578_Tumor_Illumina.GRCh38.sorted.bam.bai"
     },
     {
       "id": "P8_C08D1_HG008_Axelios1_N_D_44X",
-      "pod_id": "P8",
+      "pod_id": "P8c",
       "dataset_id": "C08-D1",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8c",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C08-D1_HG008_Axelios1_N_D_44X.cram",
       "urls": [
@@ -21831,16 +21845,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/Hartwig_Roche-Axelios1_20260904/HG008-N-D_Roche-Axelios1_44X_GRCh38.bam"
       ],
       "est_dest_bytes": 26566206362,
-      "est_tmp_bytes": 7084321696,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 7805,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/Hartwig_Roche-Axelios1_20260904/HG008-N-D_Roche-Axelios1_44X_GRCh38.bam.bai"
     },
     {
       "id": "P8_C03D1_HG008_BCM_ILMN_p13",
-      "pod_id": "P8",
+      "pod_id": "P8a",
       "dataset_id": "C03-D1",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8a",
       "transform_recipe": "DIRECT_CRAM",
       "dest": "pods/P8/C03-D1_HG008T_p13.cram",
       "urls": [
@@ -21855,9 +21869,9 @@
     },
     {
       "id": "P8_C03D1_HG008_BCM_ILMN_p2",
-      "pod_id": "P8",
+      "pod_id": "P8a",
       "dataset_id": "C03-D1",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C03-D1_HG008T_p2.cram",
       "urls": [
@@ -21865,16 +21879,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/other_passages/BCM_ILMN-HG008Tp2_20250521/BCM_HTB3066_MGH3066_p2_MGH3066_p2_1.cram"
       ],
       "est_dest_bytes": 48434532909,
-      "est_tmp_bytes": 5812143949,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 6458,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/other_passages/BCM_ILMN-HG008Tp2_20250521/BCM_HTB3066_MGH3066_p2_MGH3066_p2_1.cram.crai"
     },
     {
       "id": "P8_C11D1_HG008_Onso_N_D_48x",
-      "pod_id": "P8",
+      "pod_id": "P8b",
       "dataset_id": "C11-D1",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C11-D1_HG008_Onso_N_D_48x.cram",
       "urls": [
@@ -21882,16 +21896,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/PacBio_Onso_20240415/HG008-N-D_Pacbio-onso_48x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 54264114079,
-      "est_tmp_bytes": 13023387378,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 14100,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/PacBio_Onso_20240415/HG008-N-D_Pacbio-onso_48x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P8_C12D1_HG008_ND_3FLOWCELL_NovaSeqX",
-      "pod_id": "P8",
+      "pod_id": "P8a",
       "dataset_id": "C12-D1",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C12-D1_HG008-N-D_3-FLOWCELL-237CLHLT4.hgv.cram",
       "urls": [
@@ -21899,16 +21913,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/BCM_ILMN-WGS_20251124/2025-12-01T114005_ILWGS_NISTHD_HG008-N-D_335190_3-FLOWCELL-237CLHLT4.hgv.cram"
       ],
       "est_dest_bytes": 60062479429,
-      "est_tmp_bytes": 7207497531,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 7936,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_ILMN-WGS_20251124/2025-12-01T114005_ILWGS_NISTHD_HG008-N-D_335190_3-FLOWCELL-237CLHLT4.hgv.cram.crai"
     },
     {
       "id": "P8_C08D1_HG008_Axelios1_T_119X",
-      "pod_id": "P8",
+      "pod_id": "P8c",
       "dataset_id": "C08-D1",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8c",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C08-D1_HG008_Axelios1_T_119X.cram",
       "urls": [
@@ -21916,16 +21930,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/Hartwig_Roche-Axelios1_20260904/HG008-T_Roche-Axelios1_119X_GRCh38.bam"
       ],
       "est_dest_bytes": 76418935552,
-      "est_tmp_bytes": 20378382813,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 21893,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/Hartwig_Roche-Axelios1_20260904/HG008-T_Roche-Axelios1_119X_GRCh38.bam.bai"
     },
     {
       "id": "P8_C11D3_HG008_AVITI_T_111x",
-      "pod_id": "P8",
+      "pod_id": "P8c",
       "dataset_id": "C11-D3",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8c",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C11-D3_HG008_AVITI_T_111x.cram",
       "urls": [
@@ -21933,16 +21947,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/Element-AVITI-20241216/HG008-T_Element-StdInsert_111x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 78037228330,
-      "est_tmp_bytes": 18728934799,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 20144,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/Element-AVITI-20241216/HG008-T_Element-StdInsert_111x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P8_C11D3_HG008_AVITI_N_D_77x",
-      "pod_id": "P8",
+      "pod_id": "P8c",
       "dataset_id": "C11-D3",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8c",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C11-D3_HG008_AVITI_N_D_77x.cram",
       "urls": [
@@ -21950,16 +21964,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/Element-AVITI-20241216/HG008-N-D_Element-StdInsert_77x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 82948899455,
-      "est_tmp_bytes": 19907735869,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 21394,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/Element-AVITI-20241216/HG008-N-D_Element-StdInsert_77x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P8_C03D1_HG008_BCM_ILMN_T_195x",
-      "pod_id": "P8",
+      "pod_id": "P8a",
       "dataset_id": "C03-D1",
-      "retain_until_pod": "P10",
+      "retain_until_pod": "P10b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C03-D1_HG008_T_195x.cram",
       "urls": [
@@ -21967,16 +21981,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-T_Illumina_195x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 83191600987,
-      "est_tmp_bytes": 19198061766,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 20642,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-T_Illumina_195x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P8_C03D1_HG008_BCM_ILMN_N_D_169x",
-      "pod_id": "P8",
+      "pod_id": "P8a",
       "dataset_id": "C03-D1",
-      "retain_until_pod": "P10",
+      "retain_until_pod": "P10b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C03-D1_HG008_N_D_169x.cram",
       "urls": [
@@ -21984,16 +21998,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-N-D_Illumina_169x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 87859310353,
-      "est_tmp_bytes": 20275225466,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 21783,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Illumina-WGS_20240313/HG008-N-D_Illumina_169x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P8_C11D1_HG008_Onso_T_136x",
-      "pod_id": "P8",
+      "pod_id": "P8b",
       "dataset_id": "C11-D1",
-      "retain_until_pod": "P8",
+      "retain_until_pod": "P8b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P8/C11-D1_HG008_Onso_T_136x.cram",
       "urls": [
@@ -22001,7 +22015,7 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/PacBio_Onso_20240415/HG008-T_Pacbio-onso_136x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 100861955878,
-      "est_tmp_bytes": 24206869410,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 25949,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/PacBio_Onso_20240415/HG008-T_Pacbio-onso_136x_GRCh38-GIABv3.bam.bai"
@@ -22018,7 +22032,7 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/Ultima-ppmSeq-UG100-20241028/HG008-T_Ultima_157x_GRCh38.cram"
       ],
       "est_dest_bytes": 70149358454,
-      "est_tmp_bytes": 24051208613,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 25784,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/Ultima-ppmSeq-UG100-20241028/HG008-T_Ultima_157x_GRCh38.cram.crai",
@@ -22036,7 +22050,7 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/Ultima-ppmSeq-UG100-20241028/HG008-N-D_Ultima_160x_GRCh38.cram"
       ],
       "est_dest_bytes": 98359068930,
-      "est_tmp_bytes": 33723109347,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 36032,
       "ref_fasta_id": "GRCh38.d1.vd1",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/Ultima-ppmSeq-UG100-20241028/HG008-N-D_Ultima_160x_GRCh38.cram.crai",
@@ -22044,9 +22058,9 @@
     },
     {
       "id": "P10_C15D3_HG008_Revio_HiFi_N_D_68x",
-      "pod_id": "P10",
+      "pod_id": "P10a",
       "dataset_id": "C15-D3",
-      "retain_until_pod": "P10",
+      "retain_until_pod": "P10a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P10/C15-D3_HG008_Revio_HiFi_N_D_68x.cram",
       "urls": [
@@ -22054,16 +22068,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/BCM_Revio_20240313/HG008-N-D_PacBio-HiFi-Revio_20240313_68x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 52459606876,
-      "est_tmp_bytes": 11445732409,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 12428,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Revio_20240313/HG008-N-D_PacBio-HiFi-Revio_20240313_68x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P10_C15D3_HG008_Revio_HiFi_T_106x",
-      "pod_id": "P10",
+      "pod_id": "P10a",
       "dataset_id": "C15-D3",
-      "retain_until_pod": "P10",
+      "retain_until_pod": "P10a",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P10/C15-D3_HG008_Revio_HiFi_T_106x.cram",
       "urls": [
@@ -22071,16 +22085,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/BCM_Revio_20240313/HG008-T_PacBio-HiFi-Revio_20240313_106x_GRCh38-GIABv3.bam"
       ],
       "est_dest_bytes": 56278644898,
-      "est_tmp_bytes": 12278977068,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 13311,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/BCM_Revio_20240313/HG008-T_PacBio-HiFi-Revio_20240313_106x_GRCh38-GIABv3.bam.bai"
     },
     {
       "id": "P10_C16D2_HG008_T_ONT_UL_54x",
-      "pod_id": "P10",
+      "pod_id": "P10b",
       "dataset_id": "C16-D2",
-      "retain_until_pod": "P10",
+      "retain_until_pod": "P10b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P10/C16-D2_HG008-T_ONT_UL_54x.cram",
       "urls": [
@@ -22088,16 +22102,16 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/Northeastern-ONT-UL-20241216/HG008-T_GRCh38_GIABv3_ONT-UL-R10.4.1-dorado_0.8.1_sup.5mC_5hmC_54x_20241216.bam"
       ],
       "est_dest_bytes": 89533684668,
-      "est_tmp_bytes": 18524210621,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 19928,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/Northeastern-ONT-UL-20241216/HG008-T_GRCh38_GIABv3_ONT-UL-R10.4.1-dorado_0.8.1_sup.5mC_5hmC_54x_20241216.bam.bai"
     },
     {
       "id": "P10_C16D2_HG008_NP_ONT_41x",
-      "pod_id": "P10",
+      "pod_id": "P10b",
       "dataset_id": "C16-D2",
-      "retain_until_pod": "P10",
+      "retain_until_pod": "P10b",
       "transform_recipe": "PER_CONTIG_HTTPS_CRAM",
       "dest": "pods/P10/C16-D2_HG008-N-P_ONT_41x.cram",
       "urls": [
@@ -22105,7 +22119,7 @@
         "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab/Northeastern_ONT-std_20240422/HG008-N-P_GRCh38-GIABv3_ONT-R1041-dorado_0.5.3_5mC_5hmC_41x.bam"
       ],
       "est_dest_bytes": 107863891751,
-      "est_tmp_bytes": 22316667258,
+      "est_tmp_bytes": 268435456,
       "est_duration_sec": 23946,
       "ref_fasta_id": "GRCh38_GIABv3",
       "bai_url": "https://giab.s3.amazonaws.com/data_somatic/HG008/Liss_lab/Northeastern_ONT-std_20240422/HG008-N-P_GRCh38-GIABv3_ONT-R1041-dorado_0.5.3_5mC_5hmC_41x.bam.bai"

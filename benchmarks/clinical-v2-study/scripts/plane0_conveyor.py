@@ -52,11 +52,39 @@ USER_AGENT = "VarDictRust-Bench/1.0"
 DEFAULT_MIN_FREE_GB = 300.0
 DEFAULT_MIN_AVAIL_MEM_GB = 4.0
 MAX_TMP_BYTES_PER_ITEM = 45 * (1024**3)
+MAX_SUBPOD_ACTIVE_BYTES = 506 * (1024**3)
 
 DEFAULT_FGUMI_BIN = "/home/palak/miniconda3/envs/g4-tools/bin/fgumi"
 MEDIA_BACKUPS_PREFIX = "/mnt/media_backups/"
 
-VALID_PODS = frozenset(f"P{i}" for i in range(11))
+VALID_PODS = frozenset(
+    [f"P{i}" for i in range(11)]
+    + [
+        "P4a",
+        "P4b",
+        "P5a",
+        "P5b",
+        "P6a",
+        "P6b",
+        "P8a",
+        "P8b",
+        "P8c",
+        "P10a",
+        "P10b",
+    ]
+)
+
+
+def pod_sort_key(pod_id: str) -> tuple[int, str]:
+    """Return deterministic ordering key for coarse and lettered sub-pods (P0 < ... < P4a < P4b < ... < P10b)."""
+    if pod_id == "PERMANENT":
+        return (999, "z")
+    m = re.match(r"^P(\d+)([a-z]?)$", pod_id)
+    if not m:
+        return (998, pod_id)
+    return (int(m.group(1)), m.group(2))
+
+
 VALID_RECIPES = frozenset(
     {
         "INPLACE_SYMLINK",
@@ -82,6 +110,7 @@ VALID_POST_ACTIONS = frozenset(
         "liftover_bed",
         "normalize_colo829_sv_truth",
         "append_is_decoys",
+        "merge_exome_plus_drivers_bed",
     }
 )
 REQUIRED_REFERENCES = frozenset(
@@ -2397,6 +2426,73 @@ def _run_post_action(
         os.replace(combined_part, dest_path)
         return True, "append_is_decoys OK"
 
+    if action == "merge_exome_plus_drivers_bed":
+        extra_raw = item.get("extra_bed_path")
+        if extra_raw:
+            extra_p = pathlib.Path(str(extra_raw))
+            extra_bed = extra_p if extra_p.is_absolute() else (
+                STUDY_DIR / extra_p
+                if (STUDY_DIR / extra_p).exists()
+                else _resolve_manifest_path(str(extra_raw), study_cache_root, prestage_dir)
+            )
+        else:
+            extra_bed = STUDY_DIR / "config" / "truth" / "grch38_clinical_noncoding_drivers_and_splice.bed"
+        if not extra_bed.exists():
+            return False, f"merge_exome_plus_drivers_bed missing extra_bed_path: {extra_bed}"
+
+        intervals_by_chr: dict[str, list[tuple[int, int]]] = {}
+        for bed_src in (source_input, extra_bed):
+            with open(bed_src, "rb") as fh:
+                is_gz = fh.read(2) == b"\x1f\x8b"
+            opener = gzip.open if is_gz else open
+            with opener(bed_src, "rt", encoding="utf-8") as bfh:
+                for ln in bfh:
+                    s = ln.strip()
+                    if not s or s.startswith(("#", "track", "browser")):
+                        continue
+                    cols = s.split("\t")
+                    if len(cols) < 3:
+                        continue
+                    chrom, st_i, en_i = cols[0], int(cols[1]), int(cols[2])
+                    if en_i <= st_i:
+                        continue
+                    intervals_by_chr.setdefault(chrom, []).append((st_i, en_i))
+
+        if not intervals_by_chr:
+            return False, "merge_exome_plus_drivers_bed produced zero intervals"
+
+        def _chr_order(c: str) -> tuple[int, int, str]:
+            bare = c[3:] if c.startswith("chr") else c
+            if bare.isdigit():
+                return (0, int(bare), c)
+            special = {"X": 23, "Y": 24, "M": 25, "MT": 25}
+            if bare in special:
+                return (0, special[bare], c)
+            return (1, 0, c)
+
+        merged_lines: list[str] = []
+        for chrom in sorted(intervals_by_chr, key=_chr_order):
+            spans = sorted(intervals_by_chr[chrom])
+            cur_s, cur_e = spans[0]
+            for st_i, en_i in spans[1:]:
+                if st_i <= cur_e:
+                    if en_i > cur_e:
+                        cur_e = en_i
+                else:
+                    merged_lines.append(f"{chrom}\t{cur_s}\t{cur_e}")
+                    cur_s, cur_e = st_i, en_i
+            merged_lines.append(f"{chrom}\t{cur_s}\t{cur_e}")
+
+        part_bed = work_dir / f"{dest_path.name}.merged.part"
+        out_text = "\n".join(merged_lines) + "\n"
+        if dest_path.name.endswith(".gz"):
+            with gzip.open(part_bed, "wt", encoding="utf-8") as gf:
+                gf.write(out_text)
+        else:
+            part_bed.write_text(out_text, encoding="utf-8")
+        os.replace(part_bed, dest_path)
+        return True, f"merge_exome_plus_drivers_bed OK ({len(merged_lines)} intervals)"
+
     return False, f"unsupported post_action: {action}"
 
 
@@ -2564,77 +2660,115 @@ def stage_per_contig_https_cram(
 ) -> tuple[bool, str, int]:
     """
     Stream a remote indexed BAM or CRAM into CRAM 3.1 in a single pass (zero 2x
-    whole-genome ctg_*.cram duplication), honoring .crai index extensions on remote
-    CRAMs, skipping remote idxstats on .cram/.crai sources, and applying -x strip_tags.
+    whole-genome ctg_*.cram duplication), writing the partial CRAM alongside dest_path
+    so work_dir holds only the small index, with mirror failover and transient retries,
+    honoring .crai index extensions on remote CRAMs, skipping remote idxstats on
+    .cram/.crai sources, and applying -x strip_tags.
     """
+    if not urls:
+        return False, "PER_CONTIG_HTTPS_CRAM requires at least one URL", 0
+
     samtools = _resolve_tool("samtools", env)
     contigs = list(item.get("contigs") or [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"])
-    part_cram = work_dir / f"{dest_path.name}.part.cram"
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_cram = dest_path.with_name(f".{dest_path.name}.part.cram")
     part_crai = pathlib.Path(str(part_cram) + ".crai")
-    u = normalize_gcs_to_https_url(urls[0])
-    u_base = u.split("?", 1)[0].lower()
-    is_cram_src = u_base.endswith(".cram")
-    default_idx_url = u + (".crai" if is_cram_src else ".bai")
-    idx_url = normalize_gcs_to_https_url(str(item.get("bai_url") or item.get("crai_url") or default_idx_url))
-    idx_is_crai = is_cram_src or idx_url.split("?", 1)[0].lower().endswith(".crai")
-    local_idx = work_dir / ("wgs_source.cram.crai" if idx_is_crai else "wgs_source.bam.bai")
-
-    ok_idx, msg_idx = download_single_url(
-        idx_url, local_idx, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor
-    )
-    if not ok_idx:
-        return False, f"index download failed: {msg_idx}", 0
-
-    expected_sum: int | None = None
-    if is_cram_src:
-        target_contigs = contigs
-    else:
-        idx_remote = supervisor.run([samtools, "idxstats", "-X", u, str(local_idx)], env=env)
-        if idx_remote.returncode != 0:
-            return False, f"remote idxstats failed: {idx_remote.stderr.strip()}", 0
-        remote_counts = {
-            ln.split("\t")[0]: int(ln.split("\t")[2])
-            for ln in idx_remote.stdout.splitlines()
-            if len(ln.split("\t")) >= 3
-        }
-        target_contigs = [ctg for ctg in contigs if ctg in remote_counts]
-        if not target_contigs:
-            return False, "no matching contigs found in remote BAM idxstats", 0
-        expected_sum = sum(remote_counts[ctg] for ctg in target_contigs)
-
     strip_tags = str(item.get("strip_tags") or "").strip()
-    view_cmd: list[str] = [samtools, "view", "-@", "4", "-X", u, str(local_idx)]
-    if strip_tags:
-        view_cmd.extend(["-x", strip_tags])
-    view_cmd.extend(
-        [
-            "-T",
-            str(ref_fa),
-            "-O",
-            "cram,version=3.1",
-            "--write-index",
-            "-o",
-            str(part_cram),
-            *target_contigs,
-        ]
-    )
-    res_view = supervisor.run(view_cmd, env=env)
-    if res_view.returncode != 0:
-        return False, f"single-pass CRAM view failed: {res_view.stderr.strip()[-300:]}", 0
 
-    v_ok, v_msg = validate_cram_or_bam(
-        part_cram,
-        expected_sq_md5=expected_sq_md5,
-        expected_mapped_reads=expected_sum,
-        min_mapped_reads=(1 if expected_sum is None else 0),
-        env=env,
-    )
-    if not v_ok:
-        return False, v_msg, 0
-    sz = part_cram.stat().st_size + part_crai.stat().st_size
-    os.replace(part_crai, pathlib.Path(str(dest_path) + ".crai"))
-    os.replace(part_cram, dest_path)
-    return True, v_msg, sz
+    supervisor.register_temp_path(part_cram)
+    last_err = "no URLs succeeded"
+    try:
+        for url_idx, raw_u in enumerate(urls):
+            u = normalize_gcs_to_https_url(raw_u)
+            u_base = u.split("?", 1)[0].lower()
+            is_cram_src = u_base.endswith(".cram")
+            default_idx_url = u + (".crai" if is_cram_src else ".bai")
+            explicit_idx = item.get("bai_url") or item.get("crai_url")
+            if explicit_idx and url_idx == 0:
+                idx_url = normalize_gcs_to_https_url(str(explicit_idx))
+            elif explicit_idx and url_idx > 0:
+                # Mirror-match custom index extension (e.g. SEQC2 .bai vs .bam.bai) on secondary URLs
+                exp_s = str(explicit_idx)
+                if exp_s.endswith(".bai") and not exp_s.endswith(".bam.bai") and u_base.endswith(".bam"):
+                    idx_url = u[:-4] + ".bai"
+                else:
+                    idx_url = default_idx_url
+            else:
+                idx_url = default_idx_url
+            idx_is_crai = is_cram_src or idx_url.split("?", 1)[0].lower().endswith(".crai")
+            local_idx = work_dir / ("wgs_source.cram.crai" if idx_is_crai else "wgs_source.bam.bai")
+
+            _remove_path_and_aria2(local_idx)
+            ok_idx, msg_idx = download_single_url(
+                idx_url, local_idx, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor
+            )
+            if not ok_idx:
+                last_err = f"index download failed ({idx_url}): {msg_idx}"
+                continue
+
+            expected_sum: int | None = None
+            if is_cram_src:
+                target_contigs = contigs
+            else:
+                idx_remote = supervisor.run([samtools, "idxstats", "-X", u, str(local_idx)], env=env)
+                if idx_remote.returncode != 0:
+                    last_err = f"remote idxstats failed ({u}): {idx_remote.stderr.strip()}"
+                    continue
+                remote_counts = {
+                    ln.split("\t")[0]: int(ln.split("\t")[2])
+                    for ln in idx_remote.stdout.splitlines()
+                    if len(ln.split("\t")) >= 3
+                }
+                target_contigs = [ctg for ctg in contigs if ctg in remote_counts]
+                if not target_contigs:
+                    last_err = f"no matching contigs found in remote BAM idxstats ({u})"
+                    continue
+                expected_sum = sum(remote_counts[ctg] for ctg in target_contigs)
+
+            view_cmd: list[str] = [samtools, "view", "-@", "4", "-X", u, str(local_idx)]
+            if strip_tags:
+                view_cmd.extend(["-x", strip_tags])
+            view_cmd.extend(
+                [
+                    "-T",
+                    str(ref_fa),
+                    "-O",
+                    "cram,version=3.1",
+                    "--write-index",
+                    "-o",
+                    str(part_cram),
+                    *target_contigs,
+                ]
+            )
+
+            max_attempts = 2
+            for _attempt in range(max_attempts):
+                _remove_path_and_aria2(part_cram)
+                res_view = supervisor.run(view_cmd, env=env)
+                if res_view.returncode != 0:
+                    last_err = f"single-pass CRAM view failed ({u}): {res_view.stderr.strip()[-300:]}"
+                    continue
+
+                v_ok, v_msg = validate_cram_or_bam(
+                    part_cram,
+                    expected_sq_md5=expected_sq_md5,
+                    expected_mapped_reads=expected_sum,
+                    min_mapped_reads=(1 if expected_sum is None else 0),
+                    env=env,
+                )
+                if not v_ok:
+                    last_err = v_msg
+                    continue
+
+                sz = part_cram.stat().st_size + part_crai.stat().st_size
+                os.replace(part_crai, pathlib.Path(str(dest_path) + ".crai"))
+                os.replace(part_cram, dest_path)
+                return True, v_msg, sz
+
+        return False, last_err, 0
+    finally:
+        supervisor.unregister_temp_path(part_cram)
+        _remove_path_and_aria2(part_cram)
 
 
 def _atomic_write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
@@ -2871,11 +3005,10 @@ def _execute_item(
             for u in urls:
                 _remove_path_and_aria2(part_cram)
                 if u.endswith(".cram") and not strip_tags and dest_path.name.endswith(".cram"):
-                    ok_dl, dl_p, msg_dl = download_single_url(u, part_cram, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor)
+                    ok_dl, msg_dl = download_single_url(u, part_cram, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor)
                     if not ok_dl:
                         last_err = msg_dl
                         continue
-                    _ = dl_p
                     crai_url = item.get("bai_url") or (u + ".crai")
                     ok_idx, _ = download_single_url(crai_url, part_crai, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor)
                     if not ok_idx or not part_crai.exists():
@@ -3282,9 +3415,10 @@ def run_conveyor_worker(
                     continue
 
                 if not ignore_blackout:
+                    eff_blk_dur = min(est_dur, 10800.0)
                     in_blk, sleep_s = compute_projected_blackout_sleep(
                         datetime.datetime.now(),
-                        est_duration_sec=est_dur,
+                        est_duration_sec=eff_blk_dur,
                         start_hhmm=b_win.get("start", "03:35"),
                         end_hhmm=b_win.get("end", "05:20"),
                     )
@@ -3413,6 +3547,13 @@ def verify_manifest_and_cache(
     staged_valid = 0
     staged_corrupt = 0
     pending_unstaged = 0
+    declared_p0_dests: set[pathlib.Path] = set()
+    for it_pre in items:
+        if it_pre.get("pod_id") == "P0" and it_pre.get("dest"):
+            try:
+                declared_p0_dests.add(_resolve_dest_path(str(it_pre["dest"]), sandbox.prestage_dir))
+            except ValueError:
+                pass
 
     for idx, item in enumerate(items):
         iid = str(item.get("id") or f"<index_{idx}>")
@@ -3427,6 +3568,17 @@ def verify_manifest_and_cache(
         retain = str(item.get("retain_until_pod") or "")
         if retain != "PERMANENT" and retain not in VALID_PODS:
             errors.append(f"{iid}: invalid retain_until_pod={retain!r}")
+        elif pod_id in VALID_PODS and retain != "PERMANENT" and pod_sort_key(retain) < pod_sort_key(pod_id):
+            errors.append(f"{iid}: retain_until_pod={retain!r} precedes pod_id={pod_id!r}")
+
+        bed_raw = item.get("bed_path")
+        if bed_raw:
+            try:
+                bed_resolved = _resolve_manifest_path(str(bed_raw), sandbox.study_cache_root, sandbox.prestage_dir)
+                if not bed_resolved.exists() and bed_resolved not in declared_p0_dests:
+                    errors.append(f"{iid}: bed_path={bed_raw!r} neither exists on disk nor matches a declared P0 dest")
+            except ValueError as exc:
+                errors.append(f"{iid}: invalid bed_path={bed_raw!r}: {exc}")
 
         recipe = str(item.get("transform_recipe") or "")
         if recipe not in VALID_RECIPES:
@@ -3520,6 +3672,39 @@ def verify_manifest_and_cache(
         if missing_hpc:
             errors.append(f"Missing HPC-1..9 companion suites: {missing_hpc}")
 
+        # Verify every P3..P10b sub-pod satisfies <= 506 GiB active footprint (P0 + retained + active + peak tmp)
+        subpods_p3_plus = sorted(
+            {
+                str(it.get("pod_id"))
+                for it in items
+                if str(it.get("pod_id")) in VALID_PODS and pod_sort_key(str(it.get("pod_id"))) >= (3, "")
+            },
+            key=pod_sort_key,
+        )
+        p0_bytes = sum(int(it.get("est_dest_bytes") or 0) for it in items if it.get("pod_id") == "P0")
+        for sp_id in subpods_p3_plus:
+            sp_key = pod_sort_key(sp_id)
+            active_dest = sum(
+                int(it.get("est_dest_bytes") or 0)
+                for it in items
+                if it.get("pod_id") != "P0"
+                and str(it.get("pod_id")) in VALID_PODS
+                and pod_sort_key(str(it.get("pod_id"))) <= sp_key
+                and (
+                    str(it.get("retain_until_pod")) == "PERMANENT"
+                    or pod_sort_key(str(it.get("retain_until_pod"))) >= sp_key
+                )
+            )
+            peak_tmp = max(
+                (int(it.get("est_tmp_bytes") or 0) for it in items if it.get("pod_id") == sp_id),
+                default=0,
+            )
+            total_sp_bytes = p0_bytes + active_dest + peak_tmp
+            if total_sp_bytes > MAX_SUBPOD_ACTIVE_BYTES:
+                errors.append(
+                    f"Sub-pod {sp_id} active footprint {total_sp_bytes / (1024**3):.1f} GiB exceeds 506.0 GiB ceiling"
+                )
+
     if require_all_staged and pending_unstaged > 0:
         errors.append(f"{pending_unstaged} items are not yet staged on disk")
 
@@ -3588,7 +3773,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         f"--gid={os.getgid()}",
         "--collect",
         "-p",
-        "MemoryMax=9500M",
+        "MemoryMax=7200M",
         "-p",
         "MemorySwapMax=2000M",
         "-p",

@@ -862,7 +862,7 @@ class TestPlane0Conveyor(unittest.TestCase):
             f"--uid={os.getuid()}",
             f"--gid={os.getgid()}",
             "--collect",
-            "MemoryMax=9500M",
+            "MemoryMax=7200M",
             "MemorySwapMax=2000M",
             "Nice=19",
             "IOSchedulingClass=idle",
@@ -1471,7 +1471,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(data.get("schema_version"), 2)
         self.assertEqual(data.get("prebake_pods"), ["P0", "P1"])
         items = data.get("items", [])
-        self.assertEqual(len(items), 1393)
+        self.assertEqual(len(items), 1394)
         item_ids = {it["id"] for it in items}
         self.assertFalse(
             any("/genome-stratifications/v3.5/" in u for it in items for u in (it.get("urls") or [])),
@@ -1480,6 +1480,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         for required_p0 in (
             "P0_GA4GH_v36_alldifficult",
             "P0_GA4GH_v36_GRCh37_alldifficult",
+            "P0_GRCh38_refseq_cds_plus_drivers_bed",
             "P0_Platinum_NA12878_v121_smallvar_vcf",
             "P0_SOC_Platinum_CEPH1463_dragen_vcf",
             "P0_SOC_Platinum_CEPH1463_deepvariant_vcf",
@@ -1491,6 +1492,11 @@ class TestPlane0Conveyor(unittest.TestCase):
             "P0_C06D4_PMC8760696_MOESM10_xlsx",
         ):
             self.assertIn(required_p0, item_ids)
+        for required_r1041 in (
+            "P3_C16D1_HG002_ONT_R1041_SUP_PAW71238",
+            "P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001",
+        ):
+            self.assertIn(required_r1041, item_ids)
         for dropped in (
             "P1_C09D4_CD34_txid9606_SRR11609116",
             "P1_C09D4_CD34_txid9606_SRR11609117",
@@ -1512,7 +1518,8 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertTrue(all(it.get("paired") is False for it in se_items), se_ds)
         for p8_pass_id in ("P8_C03D1_HG008_BCM_ILMN_p2", "P8_C03D1_HG008_BCM_ILMN_p13"):
             rec = next(it for it in items if it["id"] == p8_pass_id)
-            self.assertEqual(rec.get("retain_until_pod"), "P8")
+            self.assertEqual(rec.get("pod_id"), "P8a")
+            self.assertEqual(rec.get("retain_until_pod"), "P8a")
         c06d4_items = [it for it in items if it.get("dataset_id") == "C06-D4"]
         self.assertEqual(len(c06d4_items), 111)
         c06d4_prjna754 = {
@@ -1550,7 +1557,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertTrue(v_ok, v_rep)
         self.assertEqual(v_rep["primary_datasets_covered"], 72)
-        self.assertEqual(v_rep["total_items"], 1393)
+        self.assertEqual(v_rep["total_items"], 1394)
 
     def test_12_plane0_v130_recipe_hardening_mm2_hisat2_demux_fgumi_and_per_contig_cram(self):
         sandbox = self.mod.StudySandboxEnv(self.td_path / "v130_hardening_cache")
@@ -1726,6 +1733,181 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertIn("-x", seen_cmds[0])
         self.assertEqual(seen_cmds[0][seen_cmds[0].index("-x") + 1], "tp,t0,tm")
         self.assertEqual(seen_cmds[0][-2:], ["chr1", "chr2"])
+
+    def test_13_direct_cram_2tuple_bed_path_validation_mirror_failover_and_subpod_506gib_budget(self):
+        cache_root = self.td_path / "direct_cram_and_bed_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root)
+        prestage = sandbox.prestage_dir
+        serve_dir = self.td_path / "cram_serve"
+        serve_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1) Build a real CRAM 3.1 + .crai from git-tracked VarDictJava NA12878 BAM + hs37d5.fa
+        real_bam = self.td_path / "real_na12878.bam"
+        real_bai = self.td_path / "real_na12878.bam.bai"
+        m5_1, _mapped = _prepare_real_hs37d5_aligned_bam(
+            self.na12878_bam, self.hs37d5_fa, real_bam, real_bai, sandbox.env
+        )
+        served_cram = serve_dir / "na12878_real.cram"
+        subprocess.check_call(
+            [
+                SAMTOOLS_BIN,
+                "view",
+                "-T",
+                str(self.hs37d5_fa),
+                "-O",
+                "cram,version=3.1",
+                "--write-index",
+                "-o",
+                str(served_cram),
+                str(real_bam),
+            ],
+            env=sandbox.env,
+        )
+
+        handler = lambda *a, **kw: _QuietHTTPHandler(*a, directory=str(serve_dir), **kw)
+        with _ReusableHTTPServer(("127.0.0.1", 0), handler) as httpd:
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{port}"
+            item_direct = {
+                "id": "P3_test_direct_cram",
+                "pod_id": "P3",
+                "dataset_id": "C12-D2",
+                "retain_until_pod": "P3",
+                "transform_recipe": "DIRECT_CRAM",
+                "dest": "pods/P3/na12878_real.cram",
+                "urls": [f"{base_url}/na12878_real.cram"],
+                "bai_url": f"{base_url}/na12878_real.cram.crai",
+                "ref_fasta_id": "hs37d5",
+                "est_dest_bytes": served_cram.stat().st_size,
+                "est_tmp_bytes": served_cram.stat().st_size,
+                "est_duration_sec": 5,
+            }
+            refs = {
+                "GRCh38.d1.vd1": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                "GRCh38_GIABv3": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                "GRCh38.d1.vd1_plus_IS_decoys": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                "hs37d5": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {"1": m5_1}},
+            }
+            sup = self.mod.ProcessGroupSupervisor()
+            dest_direct = prestage / "pods" / "P3" / "na12878_real.cram"
+            ok_dc, msg_dc, sz_dc = self.mod._execute_item(
+                item=item_direct,
+                dest_path=dest_direct,
+                references=refs,
+                sandbox=sandbox,
+                max_rate_mbps=50,
+                supervisor=sup,
+            )
+            httpd.shutdown()
+        self.assertTrue(ok_dc, msg_dc)
+        self.assertGreater(sz_dc, 0)
+        self.assertTrue(dest_direct.exists())
+        self.assertTrue(pathlib.Path(str(dest_direct) + ".crai").exists())
+
+        # 2) merge_exome_plus_drivers_bed merges CDS + TERT/MET supplement and verify rejects undeclared bed_path
+        src_cds_gz = prestage / "static" / "strat" / "v3.6" / "GRCh38_refseq_cds.bed.gz"
+        src_cds_gz.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(src_cds_gz, "wt", encoding="utf-8") as gf:
+            gf.write("chr7\t116771800\t116771990\tMET_CDS\nchr1\t1000\t2000\tEX1\n")
+        merged_out = prestage / "static" / "truth" / "GRCh38_refseq_cds_plus_drivers.bed"
+        ok_mb, msg_mb = self.mod._run_post_action(
+            "merge_exome_plus_drivers_bed",
+            src_cds_gz,
+            merged_out,
+            {"extra_bed_path": "config/truth/grch38_clinical_noncoding_drivers_and_splice.bed"},
+            refs,
+            sandbox.study_cache_root,
+            prestage,
+            sandbox.tmp_dir / "w_merge_bed",
+            sandbox.env,
+            sup,
+        )
+        self.assertTrue(ok_mb, msg_mb)
+        merged_txt = merged_out.read_text(encoding="utf-8")
+        self.assertIn("chr5\t1294950\t1295600", merged_txt)
+        self.assertIn("chr7\t116771700\t116772250", merged_txt)
+
+        bad_manifest = {
+            "schema_version": 2,
+            "min_free_gb": 0.001,
+            "min_avail_mem_gb": 0.01,
+            "blackout_window_local": {"start": "03:35", "end": "05:20"},
+            "prebake_pods": ["P0", "P1"],
+            "references": refs,
+            "items": [
+                {
+                    "id": "P2_bad_bed_item",
+                    "pod_id": "P2",
+                    "dataset_id": "HPC-2",
+                    "retain_until_pod": "P2",
+                    "transform_recipe": "HTTP_RANGE_EXOME_CRAM_M",
+                    "dest": "a1_cram/bad.cram",
+                    "urls": ["https://example.org/x.bam"],
+                    "bed_path": "static/strat/DOES_NOT_EXIST.bed.gz",
+                    "est_dest_bytes": 100,
+                    "est_tmp_bytes": 100,
+                    "est_duration_sec": 5,
+                }
+            ],
+        }
+        bad_mp = cache_root / "bad_bed_manifest.json"
+        bad_mp.write_text(json.dumps(bad_manifest), encoding="utf-8")
+        ok_bad, rep_bad = self.mod.verify_manifest_and_cache(
+            cache_dir=cache_root, manifest_path=bad_mp, allow_partial_matrix=True
+        )
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("bed_path" in e for e in rep_bad["errors"]), rep_bad)
+
+        # 3) stage_per_contig_https_cram fails over from mirror 0 to mirror 1 and writes .part.cram in dest_path.parent
+        failover_work = self.td_path / "w_failover"
+        failover_work.mkdir(parents=True, exist_ok=True)
+        dest_fo = self.td_path / "dest_dir" / "mirror_recovered.cram"
+        dl_urls: list[str] = []
+        view_outs: list[str] = []
+
+        def fake_dl_fo(url, part_path, **kwargs):
+            dl_urls.append(url)
+            if "mirror0.example.org" in url:
+                return False, "HTTP 503 mirror0"
+            part_path.write_bytes(b"CRAI")
+            return True, "OK"
+
+        def fake_run_fo(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            if "-o" in cl:
+                out_p = pathlib.Path(cl[cl.index("-o") + 1])
+                view_outs.append(str(out_p))
+                out_p.write_bytes(b"CRAM")
+                pathlib.Path(str(out_p) + ".crai").write_bytes(b"CRAI")
+            return subprocess.CompletedProcess(cl, 0, "", "")
+
+        with mock.patch.object(self.mod, "download_single_url", side_effect=fake_dl_fo), mock.patch.object(
+            sup, "run", side_effect=fake_run_fo
+        ), mock.patch.object(self.mod, "validate_cram_or_bam", return_value=(True, "OK")):
+            ok_fo, msg_fo, _sz_fo = self.mod.stage_per_contig_https_cram(
+                item={"contigs": ["chr1"]},
+                urls=["https://mirror0.example.org/a.cram", "https://mirror1.example.org/a.cram"],
+                ref_fa=self.hs37d5_fa,
+                expected_sq_md5=None,
+                dest_path=dest_fo,
+                work_dir=failover_work,
+                max_rate_mbps=50,
+                env=sandbox.env,
+                supervisor=sup,
+            )
+        self.assertTrue(ok_fo, msg_fo)
+        self.assertEqual(len(dl_urls), 2)
+        self.assertIn("mirror1.example.org", dl_urls[1])
+        self.assertEqual(pathlib.Path(view_outs[0]).parent, dest_fo.parent)
+
+        # 4) Verify MOESM10 GRCh38 BED uses HGNC ABL1 (zero bare |ABL| rows)
+        moesm10_txt = (STUDY_DIR / "config" / "truth" / "c06d4_prjna754686_moesm10_grch38.bed").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("|ABL|", moesm10_txt)
+        self.assertEqual(moesm10_txt.count("|ABL1|"), 8)
 
 
 if __name__ == "__main__":
