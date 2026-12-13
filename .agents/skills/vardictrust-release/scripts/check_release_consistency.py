@@ -39,8 +39,8 @@ EXPECTED_TEST_COUNTS = {
     "cli_bin": 40,
     "cli_integration": 37,
     "audit_integration": 6,
-    "harness_self_tests": 42,
-    "harness_self_tests_sh": 25,
+    "harness_self_tests": 43,
+    "harness_self_tests_sh": 26,
     "harness_self_tests_py": 17,
 }
 
