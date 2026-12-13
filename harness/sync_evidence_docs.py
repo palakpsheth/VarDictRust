@@ -1024,7 +1024,8 @@ def check_doc_numbers(repo_root: pathlib.Path) -> list[str]:
                 for name, (_, optimal) in truth_values.items()
                 if optimal is not None and _fmt4(optimal) == value
             )
-            if optimal_hits and not raw_hits and not labeled_re.search(line):
+            match_cell = line[m.start():].split("|", 1)[0]
+            if optimal_hits and not raw_hits and not labeled_re.search(match_cell):
                 errors.append(
                     f"{rel}:{no} presents the optimal-threshold F_1 = {m.group(1)} "
                     f"({', '.join(optimal_hits)}) as the callset F_1; label it "
@@ -1168,6 +1169,13 @@ def _checker():
     if _CHECKER is None:
         _CHECKER = _release_checker()
     return _CHECKER
+
+
+def __getattr__(name):
+    """Lazily expose checker-derived names without importing it eagerly."""
+    if name in ("TEST_COUNT_SURFACES", "test_count_pattern"):
+        return getattr(_checker(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def test_count_values() -> dict[str, int]:
