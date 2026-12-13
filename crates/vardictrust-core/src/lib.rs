@@ -6265,6 +6265,25 @@ fn resolve_effective_config(
         paired,
     );
 
+    if effective.pileup_sort {
+        if !effective.pileup {
+            return Err(VardictError::Parse(
+                "--pileup-sort requires -p/--pileup".to_string(),
+            ));
+        }
+        if !effective.emit_intermediate {
+            return Err(VardictError::Parse(
+                "--pileup-sort requires --emit-intermediate".to_string(),
+            ));
+        }
+        if mode != CallingMode::Simple {
+            return Err(VardictError::Unsupported(format!(
+                "--pileup-sort is only supported in Simple pileup mode (single BAM, no -a/-sp, no -i/--splice); resolved mode: {}",
+                mode.as_str()
+            )));
+        }
+    }
+
     let paired_somatic_amp =
         paired && mode == CallingMode::Amplicon && effective.compat.paired_somatic_amplicon;
 
@@ -14101,6 +14120,83 @@ mod tests {
             splice2.contains("19-39"),
             "second amplicon segment in cluster must preserve splice junctions from first segment"
         );
+    }
+
+    #[test]
+    fn pileup_sort_validation_uses_resolved_mode_and_flags() {
+        use crate::types::VardictError;
+        let micro_ref = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/micro/micro.ref.fa"
+        );
+        let micro_bam = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/micro/micro.bam"
+        );
+        let base = crate::config::Config {
+            reference: micro_ref.to_string(),
+            bam: micro_bam.to_string(),
+            region: Some("chr1:1-50".to_string()),
+            pileup: true,
+            emit_intermediate: true,
+            pileup_sort: true,
+            ..Default::default()
+        };
+        let (_, mode, _) = resolve_effective_config(&base).expect("Simple pileup is valid");
+        assert_eq!(mode, CallingMode::Simple);
+
+        let err = resolve_effective_config(&crate::config::Config {
+            pileup: false,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, VardictError::Parse(ref m) if m.contains("--pileup-sort requires -p"))
+        );
+
+        let err = resolve_effective_config(&crate::config::Config {
+            emit_intermediate: false,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, VardictError::Parse(ref m) if m.contains("--pileup-sort requires --emit-intermediate"))
+        );
+
+        let err = resolve_effective_config(&crate::config::Config {
+            splice: true,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(matches!(err, VardictError::Unsupported(ref m) if m.contains("--pileup-sort")));
+
+        let paired = format!("{micro_bam}|{micro_bam}");
+        let err = resolve_effective_config(&crate::config::Config {
+            bam: paired,
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(matches!(err, VardictError::Unsupported(ref m) if m.contains("--pileup-sort")));
+
+        // 8-column amplicon BED auto-detected at :6243 must be seen by the check.
+        let dir = tempfile::TempDir::new().unwrap();
+        let amp8 = dir.path().join("amp8.bed");
+        std::fs::write(&amp8, "chr1\t100\t200\tG1\t0\t+\t120\t180\n").unwrap();
+        let err = resolve_effective_config(&crate::config::Config {
+            region: None,
+            bed: Some(amp8.to_string_lossy().into_owned()),
+            ..base.clone()
+        })
+        .unwrap_err();
+        assert!(matches!(err, VardictError::Unsupported(ref m) if m.contains("--pileup-sort")));
+
+        // -a + -R resolves to Simple (amplicon cleared at :6230): must NOT be rejected.
+        let (_, mode, _) = resolve_effective_config(&crate::config::Config {
+            amplicon: Some("10:0.95".to_string()),
+            ..base.clone()
+        })
+        .expect("-a with -R is Simple mode");
+        assert_eq!(mode, CallingMode::Simple);
     }
 
     #[test]
