@@ -28,6 +28,7 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
         return None
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
+
 EXPECTED_TEST_COUNTS = {
     "total_workspace": 1034,
     "core_lib": 760,
@@ -129,7 +130,9 @@ def require_regex(
     if not content:
         return
     if not re.search(pattern, content, flags):
-        errors.append(f"{rel_path}: failed check [{description}] (pattern: {pattern!r})")
+        errors.append(
+            f"{rel_path}: failed check [{description}] (pattern: {pattern!r})"
+        )
 
 
 def forbid_regex(
@@ -437,7 +440,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             re.MULTILINE | re.DOTALL,
         )
         if not sec_m:
-            errors.append("docs/cli-reference.md: missing '## CLI Parameter Reference' section")
+            errors.append(
+                "docs/cli-reference.md: missing '## CLI Parameter Reference' section"
+            )
         else:
             cli_sec = sec_m.group(1)
             found_headings = re.findall(r"^### (\d+\. [^\n]+)$", cli_sec, re.MULTILINE)
@@ -615,7 +620,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
     )
 
     # 56-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, & Switches 54-56 synchronization across docs
-    stale_switch_tok = r"(?:`?(?:41|42|48|49|50|51|52|53|54|55)`?|`?(?:43|44|45|46|47)`?)"
+    stale_switch_tok = (
+        r"(?:`?(?:41|42|48|49|50|51|52|53|54|55)`?|`?(?:43|44|45|46|47)`?)"
+    )
     stale_41_switch_re = (
         rf"(?<![=0-9–-]){stale_switch_tok}\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
         rf"|(?<![=0-9–-]){stale_switch_tok}-switch\b"
@@ -1348,7 +1355,9 @@ def check_pre_tag_surfaces(
 
     # 17. zensical.toml, wiki/Home.md, wiki/_Sidebar.md
     if (repo_root / "mkdocs.yml").exists():
-        errors.append("mkdocs.yml: legacy file must be removed (migrated to zensical.toml)")
+        errors.append(
+            "mkdocs.yml: legacy file must be removed (migrated to zensical.toml)"
+        )
     zensical_text = read_text(repo_root, "zensical.toml", errors)
     if zensical_text:
         nav_entries = parse_zensical_nav_entries(zensical_text)
@@ -1474,7 +1483,9 @@ def check_pre_tag_surfaces(
         f"ci.yml Step 9 summary cites (`{tc['corpus_parity']}` cases)",
         errors,
     )
-    surface_map_rel = ".agents/skills/vardictrust-release/references/version-surface-map.md"
+    surface_map_rel = (
+        ".agents/skills/vardictrust-release/references/version-surface-map.md"
+    )
     require_regex(
         repo_root,
         surface_map_rel,
@@ -1508,9 +1519,7 @@ def check_pre_tag_surfaces(
     check_scholarly_citation_integrity(repo_root, errors)
 
 
-def check_scholarly_citation_integrity(
-    repo_root: Path, errors: list[str]
-) -> None:
+def check_scholarly_citation_integrity(repo_root: Path, errors: list[str]) -> None:
     """Prevent regression of verified scholarly author names, BioProjects, DOIs, and provenance."""
     checked_files = (
         "CITATION.cff",
@@ -1586,15 +1595,42 @@ def check_scholarly_citation_integrity(
             )
         )
         forbidden_cff_authors = (
-            (("Markovets", "Alena"), "wrong Lai et al. 2016 author name (expected Aleksandra Markovets)"),
-            (("Ahdesmaki", "Miika"), "missing diacritic on Lai et al. 2016 author (expected Miika Ahdesmäki)"),
-            (("Zhu", "Baolin"), "wrong Fang et al. 2021 author name (expected Bin Zhu)"),
-            (("Xu", "Leming"), "wrong Fang et al. 2021 author name (expected Liz Kerrigan)"),
-            (("Chapman", "Lindsay"), "wrong Zook et al. 2020 author name (expected Lesley Chapman)"),
-            (("Gaastra", "Kevin"), "wrong Cleary et al. 2015 author name (expected Kurt Gaastra)"),
-            (("Trigg", "Natalie P."), "wrong Cleary et al. 2015 author name (expected Len Trigg)"),
-            (("Trigg", "Natalie"), "wrong Cleary et al. 2015 author name (expected Len Trigg)"),
-            (("Fiddes", "Ian"), "wrong Cleary et al. 2015 author name (expected Kurt Gaastra / Len Trigg)"),
+            (
+                ("Markovets", "Alena"),
+                "wrong Lai et al. 2016 author name (expected Aleksandra Markovets)",
+            ),
+            (
+                ("Ahdesmaki", "Miika"),
+                "missing diacritic on Lai et al. 2016 author (expected Miika Ahdesmäki)",
+            ),
+            (
+                ("Zhu", "Baolin"),
+                "wrong Fang et al. 2021 author name (expected Bin Zhu)",
+            ),
+            (
+                ("Xu", "Leming"),
+                "wrong Fang et al. 2021 author name (expected Liz Kerrigan)",
+            ),
+            (
+                ("Chapman", "Lindsay"),
+                "wrong Zook et al. 2020 author name (expected Lesley Chapman)",
+            ),
+            (
+                ("Gaastra", "Kevin"),
+                "wrong Cleary et al. 2015 author name (expected Kurt Gaastra)",
+            ),
+            (
+                ("Trigg", "Natalie P."),
+                "wrong Cleary et al. 2015 author name (expected Len Trigg)",
+            ),
+            (
+                ("Trigg", "Natalie"),
+                "wrong Cleary et al. 2015 author name (expected Len Trigg)",
+            ),
+            (
+                ("Fiddes", "Ian"),
+                "wrong Cleary et al. 2015 author name (expected Kurt Gaastra / Len Trigg)",
+            ),
         )
         for pair, desc in forbidden_cff_authors:
             if pair in cff_pairs:
@@ -1706,7 +1742,11 @@ def check_evidence_and_fingerprints(
         expected_names = {jf.name for jf in json_files}
         seen_names = [fname for fname, _ in matches]
         unique_names = set(seen_names)
-        if len(matches) != 16 or len(unique_names) != 16 or unique_names != expected_names:
+        if (
+            len(matches) != 16
+            or len(unique_names) != 16
+            or unique_names != expected_names
+        ):
             dups = sorted({n for n in seen_names if seen_names.count(n) > 1})
             missing = sorted(expected_names - unique_names)
             extra = sorted(unique_names - expected_names)
@@ -1781,11 +1821,16 @@ def check_bioconda_meta_surface(
             errors,
         )
         if bioconda_ver_tuple >= (1, 3, 0):
+            # The pinned recipe describes that release: v1.3.0 shipped 56
+            # switches; Switch 57 (Issue #220) starts with v1.3.1.
+            expected_sw = (
+                EXPECTED_COMPAT_SWITCH_COUNT if bioconda_ver_tuple >= (1, 3, 1) else 56
+            )
             require_regex(
                 repo_root,
                 bioconda_meta_rel,
-                rf"\({EXPECTED_COMPAT_SWITCH_COUNT}\s+switches\)",
-                f"Bioconda meta.yaml description documents ({EXPECTED_COMPAT_SWITCH_COUNT} switches) for 1.3.0+",
+                rf"\({expected_sw}\s+switches\)",
+                f"Bioconda meta.yaml description documents ({expected_sw} switches) for {bioconda_pin_ver}",
                 errors,
             )
             require_regex(
@@ -2017,7 +2062,10 @@ def main() -> int:
             re.MULTILINE,
         )
         if not ver_m:
-            print("ERROR: could not read [workspace.package].version from Cargo.toml", file=sys.stderr)
+            print(
+                "ERROR: could not read [workspace.package].version from Cargo.toml",
+                file=sys.stderr,
+            )
             return 2
         version = ver_m.group(1)
     elif version.startswith("v") and re.match(rf"^v{SEMVER_RE}$", version):

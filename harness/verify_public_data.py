@@ -11581,7 +11581,7 @@ def run_suite_v120(
         )
 
     # Falsification 5 (Gap 8 — 4-tier --compat clinical ladder):
-    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3` (56 switches) -> `off` (57 switches)
+    # `vardictjava` (0 switches) -> `v1.1` (32 switches) -> `v1.2` (53 switches) -> `v1.3`/`off` (57 switches)
     dup_v11_txt = cache.run_text(
         "pr3_dup_compat_v11",
         p.grch38_ref,
@@ -12133,7 +12133,7 @@ def run_suite_v120(
         )
 
     # -------------------------------------------------------------------------
-    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` / `--compat=off` `1..=56`
+    # Issue #199 Continuous RWD Clinical Gate (`--compat=v1.3` / `--compat=off` `1..=57`
     # vs Permanently Frozen `--compat=v1.2` `1..=53` across Switches 54, 55, & 56)
     # -------------------------------------------------------------------------
     # Switch 54 (`cigar_rescue_anchored_dual_sclip`):
@@ -13103,7 +13103,16 @@ fn main() {
         let pstd_filter = spec.index != 56;
         let (_o_rows, o_hash) = run_mask(only_p, g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, pstd_filter);
         let (l_rows, l_hash) = run_mask(loo_p, g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, pstd_filter);
-        if o_hash != vj_hash || l_hash != off_hash {
+        // `vcf_pstd_filter` also changes single-sample output without Switch 57, so
+        // compare switch 57 against references run with the same flag value.
+        let (ref_o_hash, ref_l_hash) = if pstd_filter {
+            (vj_hash, off_hash)
+        } else {
+            let (_, a) = run_mask(COMPAT_VARDICTJAVA_1_8_3, g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, false);
+            let (_, b) = run_mask(COMPAT_OFF, g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, false);
+            (a, b)
+        };
+        if o_hash != ref_o_hash || l_hash != ref_l_hash {
             active_deltas += 1;
         }
         if sw_num == 33 {
@@ -13114,11 +13123,11 @@ fn main() {
         }
         if (39..=50).contains(&sw_num) || sw_num == 52 || (54..=57).contains(&sw_num) {
             assert!(
-                o_hash != vj_hash && l_hash != off_hash,
+                o_hash != ref_o_hash && l_hash != ref_l_hash,
                 "Switch {sw_num} ({}) must exhibit live real-BAM only_{sw_num} & loo_{sw_num} deltas (o_diff={}, l_diff={})",
                 spec.name,
-                o_hash != vj_hash,
-                l_hash != off_hash,
+                o_hash != ref_o_hash,
+                l_hash != ref_l_hash,
             );
         } else if sw_num == 51 {
             let (_, prereq_h) = run_mask(CompatProfile::from_mask(1u64 << 41), g4, w4, grch38, giab, hg19, hg1k, hg38, b37, vjb, hg002_w8_bed, hg008_w8_bed, threads, true);

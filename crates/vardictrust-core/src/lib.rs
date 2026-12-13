@@ -12,7 +12,7 @@
 //!   intermediate `.var` and `VCFv4.2` output across valid inputs.
 //! - **Opt-in corrections (`--compat=off` / `--compat=v1.1|v1.2|v1.3`):** [`config::COMPAT_OFF`]
 //!   ([`config::CompatTarget::Off`]) enables all 57 [`config::CompatProfile`] accuracy switches while
-//!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) pins `1..=56` (with immutable pins
+//!   [`config::COMPAT_V1_3`] ([`config::CompatTarget::V1_3`]) pins `1..=57` (with immutable pins
 //!   [`config::COMPAT_V1_1`] `1..=32` and [`config::COMPAT_V1_2`] `1..=53`),
 //!   bounded-scale (`tile_span_100k`), `VD <= DP` reconciliation, coordinate-sorted `.var` order, exact realignment
 //!   overlap/`dlen` matching, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `BND` VCFv4.2/v4.3 interop), `=`/`X` (`--eqx`) CIGAR,
