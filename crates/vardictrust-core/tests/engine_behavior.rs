@@ -24568,7 +24568,7 @@ mod vcf_all_alleles_and_compat_off {
 
         // 1. Switch 54 (`cigar_rescue_anchored_dual_sclip`):
         //    (a) Frozen `COMPAT_V1_2` (`1..=53`) drops `15S90M20S` (`total=125 > 100` normal WT reads),
-        //        whereas `COMPAT_V1_3` (`1..=56`) and `COMPAT_OFF` rescue it identically across
+        //        whereas `COMPAT_V1_3` (`1..=57`) and `COMPAT_OFF` rescue it identically across
         //        Untiled (`tile_size = None`) and Tiled (`tile_size = Some(120)`) runs (`scan_multi_tile_max_read_lengths`
         //        in `lib.rs` + `CigarParser` + `complex_ref` `M_conflict` reference depth)!
         //    (b) `eqx_cigar_read_length` (`=`/`X` CIGAR ops) + explicit `-M` (`minmatch`) floor + `< 50%` rejection!
@@ -24754,7 +24754,7 @@ mod vcf_all_alleles_and_compat_off {
         assert_eq!(
             extract_variants(&vcf_v13_untiled),
             extract_variants(&vcf_off_untiled),
-            "COMPAT_V1_3 (1..=56) and COMPAT_OFF (1..=57) variant rows must match identically at the default vcf_pstd_filter"
+            "COMPAT_V1_3 (1..=57) and COMPAT_OFF (1..=57) variant rows must match identically at the default vcf_pstd_filter"
         );
         let rows_v13 = extract_variants(&vcf_v13_untiled);
         assert!(

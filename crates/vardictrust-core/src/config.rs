@@ -55,7 +55,7 @@ pub enum CompatTarget {
     V1_1,
     /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=56` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`): pins switches `1..=56` (`Switch 57` is `--compat=off`-only) and stamps `##VarDictRustCompat=v1.3` in the VCF header.
+    /// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`): enables switches `1..=57` and stamps `##VarDictRustCompat=v1.3` in the VCF header.
     V1_3,
     /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=57`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
@@ -397,11 +397,9 @@ pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     paired_pstd_respects_vcf_filter: false,
 };
 
-/// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`) pinning switches `1..=56`
-/// (`Switch 57` is `--compat=off`-only).
+/// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`) enabling switches `1..=57`.
 pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     target: CompatTarget::V1_3,
-    paired_pstd_respects_vcf_filter: false,
     ..COMPAT_OFF
 };
 
@@ -500,7 +498,7 @@ impl CompatProfile {
         COMPAT_V1_2
     }
 
-    /// Return the version-pinned `v1.3` series compatibility profile (`1..=56` switches).
+    /// Return the version-pinned `v1.3` series compatibility profile (`1..=57` switches).
     #[inline]
     pub const fn v1_3() -> Self {
         COMPAT_V1_3
@@ -4187,7 +4185,7 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and version-pinned `v1.3` (`1..=56`)
+    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and version-pinned `v1.3` (`1..=57`)
     ///   compatibility profile contract validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.1`/`v1.3.0` cohorts.
     #[test]
     fn compat_v1_1_and_v1_2_profile_and_parse_contract() {
@@ -4243,18 +4241,15 @@ mod tests {
 
         assert_eq!(COMPAT_V1_3.target, CompatTarget::V1_3);
         for (idx, spec) in switches.iter().enumerate() {
-            // `--compat=v1.3` is pinned to the v1.3.0 switches `1..=56`; Switch 57 is `--compat=off`-only.
-            let expected = idx + 1 < COMPAT_SWITCH_COUNT;
-            assert_eq!(
+            assert!(
                 (spec.get)(&COMPAT_V1_3),
-                expected,
-                "COMPAT_V1_3 switch {} ({}) expected {expected}",
+                "COMPAT_V1_3 switch {} ({}) must be true",
                 idx + 1,
                 spec.name
             );
         }
         const {
-            assert!(!COMPAT_V1_3.paired_pstd_respects_vcf_filter);
+            assert!(COMPAT_V1_3.paired_pstd_respects_vcf_filter);
             assert!(COMPAT_OFF.paired_pstd_respects_vcf_filter);
         }
 

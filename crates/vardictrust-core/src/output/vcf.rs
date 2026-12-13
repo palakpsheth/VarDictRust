@@ -6335,9 +6335,9 @@ mod tests {
         );
         assert_eq!(rec_norm_bias_msi2.filter_str(), "Bias;MSI12");
 
-        // 4. Switch 57 (`paired_pstd_respects_vcf_filter`): rolling `--compat=off`
+        // 4. Switch 57 (`paired_pstd_respects_vcf_filter`): `--compat=v1.3|off`
         //    honors `vcf_pstd_filter=false` for the paired tumor pSTD tag. The
-        //    frozen pins (VJ/V1_1/V1_2) and the v1.3.0 pin (V1_3) keep upstream
+        //    immutable pins (VJ/V1_1/V1_2) keep upstream
         //    `var2vcf_paired.pl:168` unconditional behavior.
         use crate::config::{
             CompatProfile, VcfThreshold, WorkflowPreset, COMPAT_OFF, COMPAT_V1_1, COMPAT_V1_2,
@@ -6358,12 +6358,7 @@ mod tests {
             c
         };
         let has_pstd = |rec: &PairedVcfRecord| rec.filter_str().split(';').any(|f| f == "pSTD");
-        for compat in [
-            COMPAT_VARDICTJAVA_1_8_3,
-            COMPAT_V1_1,
-            COMPAT_V1_2,
-            COMPAT_V1_3,
-        ] {
+        for compat in [COMPAT_VARDICTJAVA_1_8_3, COMPAT_V1_1, COMPAT_V1_2] {
             assert!(
                 has_pstd(&format_paired_vcf_record(
                     &pstd_sv,
@@ -6386,6 +6381,14 @@ mod tests {
                 &mk_pstd_cfg(COMPAT_OFF, true)
             )),
             "vcf_pstd_filter=true must keep pSTD under Switch 57"
+        );
+        assert!(
+            !has_pstd(&format_paired_vcf_record(
+                &pstd_sv,
+                "chr1",
+                &mk_pstd_cfg(COMPAT_V1_3, false)
+            )),
+            "--compat=v1.3 tracks the v1.3 series latest and must honor --no-pstd-filter"
         );
         // Preset seeds: hifi/ont resolve to COMPAT_OFF and set the filter off.
         let hifi = Config::from_preset(WorkflowPreset::Hifi);
