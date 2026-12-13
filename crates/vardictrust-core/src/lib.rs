@@ -666,16 +666,24 @@ fn dedup_simple_seam_owned_vec(
         // batch, so keep every owned row and drop an unowned row only when an owned row
         // with the same allele identity exists (default per-tile flushes keep the rest).
         let keep_flags: Vec<bool> = {
-            let mut owned_keys: rustc_hash::FxHashSet<(i32, i32, &str, &str)> =
+            let mut owned_keys: rustc_hash::FxHashSet<(i32, i32, i32, &str, &str)> =
                 rustc_hash::FxHashSet::default();
-            for (owned, _, v) in &items {
+            for (owned, orig, v) in &items {
                 if *owned {
                     let sv_end = if v.var_allele.starts_with('<') {
                         v.symbolic_sv_discriminant()
                     } else {
                         0
                     };
+                    // Pos-0 companions differ only by origin, so the origin is part of
+                    // their identity; ordinary alleles keep the origin slot at 0.
+                    let origin_key = if v.is_pos0_pileup_companion() {
+                        v.effective_sort_pos(*orig)
+                    } else {
+                        0
+                    };
                     owned_keys.insert((
+                        origin_key,
                         v.start_pos,
                         sv_end,
                         v.ref_allele.as_str(),
@@ -683,11 +691,11 @@ fn dedup_simple_seam_owned_vec(
                     ));
                 }
             }
-            let mut seen_unowned: rustc_hash::FxHashSet<(i32, i32, &str, &str)> =
+            let mut seen_unowned: rustc_hash::FxHashSet<(i32, i32, i32, &str, &str)> =
                 rustc_hash::FxHashSet::default();
             items
                 .iter()
-                .map(|(owned, _, v)| {
+                .map(|(owned, orig, v)| {
                     if *owned {
                         return true;
                     }
@@ -696,7 +704,13 @@ fn dedup_simple_seam_owned_vec(
                     } else {
                         0
                     };
+                    let origin_key = if v.is_pos0_pileup_companion() {
+                        v.effective_sort_pos(*orig)
+                    } else {
+                        0
+                    };
                     let key = (
+                        origin_key,
                         v.start_pos,
                         sv_end,
                         v.ref_allele.as_str(),
@@ -20184,6 +20198,33 @@ mod tests {
             vec![50, 100, 150, 210],
             "seam rows must be ordered: {starts:?}"
         );
+
+        // (a) Pos-0 companions are identified by origin: an owned companion at origin 100
+        // must not suppress an unrelated unowned companion at origin 200.
+        let distinct_origin = vec![
+            (true, 100, pos0_companion()),
+            (false, 200, pos0_companion()),
+        ];
+        let out = dedup_simple_seam_owned_vec(&cfg, distinct_origin);
+        let origins: Vec<i32> = out.iter().map(|&(orig, _)| orig).collect();
+        assert_eq!(
+            origins,
+            vec![100, 200],
+            "companions at different origins are distinct rows: {origins:?}"
+        );
+
+        // (b) Same origin: the unowned companion duplicates the owned one and is suppressed.
+        let same_origin = vec![
+            (true, 100, pos0_companion()),
+            (false, 100, pos0_companion()),
+        ];
+        let out = dedup_simple_seam_owned_vec(&cfg, same_origin);
+        assert_eq!(
+            out.len(),
+            1,
+            "an unowned companion at an owned origin is suppressed"
+        );
+        assert_eq!(out[0].0, 100);
 
         // Two identical unowned copies with no owned twin: keep only the first. Ceiling:
         // carry duplicates and genuine multiplicity are indistinguishable without per-tile
