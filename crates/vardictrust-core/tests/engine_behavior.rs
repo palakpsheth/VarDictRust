@@ -105,6 +105,25 @@ fn n13532_pileup_config() -> (Config, String) {
     (cfg, region_spec)
 }
 
+/// True when every positive col-4 `Start` is non-decreasing and at least one is positive.
+fn is_monotonic_positive_start(rows: &[String]) -> bool {
+    let mut prev = 0i32;
+    for r in rows {
+        let s: i32 = r
+            .split('\t')
+            .nth(3)
+            .and_then(|tok| tok.parse().ok())
+            .unwrap_or(-1);
+        if s > 0 {
+            if s < prev {
+                return false;
+            }
+            prev = s;
+        }
+    }
+    prev > 0
+}
+
 // 1. mod cram (1 test)
 mod cram {
     use super::*;
@@ -2029,23 +2048,6 @@ mod concurrency {
         // tiled (`tile_size = Some(500)`) == untiled conservation, parent-region col-33 (`Seg`)
         // preservation, and monotonic positive col-4 `Start` ordering under `--compat=v1.2` / `--compat=off`.
         let (w1_base, w1_seg) = n13532_pileup_config();
-        let is_monotonic_positive_start = |rows: &[String]| -> bool {
-            let mut prev = 0i32;
-            for r in rows {
-                let s: i32 = r
-                    .split('\t')
-                    .nth(3)
-                    .and_then(|tok| tok.parse().ok())
-                    .unwrap_or(-1);
-                if s > 0 {
-                    if s < prev {
-                        return false;
-                    }
-                    prev = s;
-                }
-            }
-            prev > 0
-        };
         for (label, compat, expect_exact_order, expect_monotonic) in [
             (
                 "vardictjava",
@@ -2392,6 +2394,151 @@ mod concurrency {
                 .any(|r| r.contains("\t599\t") && r.contains("\tGermline\t")),
             "expected combine_analysis low-AF deletion at 599..611 rescued as Germline, got:\n{refmode_var}"
         );
+    }
+
+    /// `--pileup-sort` is order-only: the sorted output must equal a stable external
+    /// col-4 `Start` sort of the default output, tiled == untiled, idempotent with
+    /// Switch 53, and monotonic across the > halo hold/release split.
+    #[test]
+    fn pileup_sort_only_matches_external_sort_without_normalization() {
+        use vardictrust_core::config::{COMPAT_V1_1, COMPAT_V1_2, COMPAT_VARDICTJAVA_1_8_3};
+        let (base, _) = n13532_pileup_config();
+        let positive = |rows: &[String]| -> Vec<String> {
+            rows.iter()
+                .filter(|r| {
+                    r.split('\t')
+                        .nth(3)
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .is_some_and(|s| s > 0)
+                })
+                .cloned()
+                .collect()
+        };
+        let stable_start_sorted = |rows: &[String]| -> Vec<String> {
+            let mut out = rows.to_vec();
+            out.sort_by_key(|r| {
+                r.split('\t')
+                    .nth(3)
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(i32::MAX)
+            });
+            out
+        };
+        for compat in [COMPAT_VARDICTJAVA_1_8_3, COMPAT_V1_1] {
+            for include_n in [false, true] {
+                let run = |tile_size: Option<u32>, pileup_sort: bool| {
+                    normalize_var_rows(
+                        &run_core_var(&Config {
+                            include_n,
+                            compat,
+                            tile_size,
+                            pileup_sort,
+                            emit_intermediate: true,
+                            ..base.clone()
+                        })
+                        .expect("pileup run"),
+                        36,
+                    )
+                };
+                let default_rows = run(Some(500), false);
+                let sorted_rows = run(Some(500), true);
+                let untiled_rows = run(None, true);
+                assert!(
+                    is_monotonic_positive_start(&sorted_rows),
+                    "compat={compat:?} include_n={include_n}: positive Start must be monotonic"
+                );
+                let mut a = default_rows.clone();
+                let mut b = sorted_rows.clone();
+                a.sort();
+                b.sort();
+                assert_eq!(a, b, "order-only: row multiset must equal default output");
+                assert_eq!(
+                    positive(&sorted_rows),
+                    positive(&stable_start_sorted(&default_rows)),
+                    "compat={compat:?} include_n={include_n}: must equal stable external Start sort"
+                );
+                let mut t = sorted_rows.clone();
+                let mut u = untiled_rows;
+                t.sort();
+                u.sort();
+                assert_eq!(
+                    t, u,
+                    "tiled (500bp) and untiled --pileup-sort row sets must match"
+                );
+            }
+        }
+        let v12 = |pileup_sort: bool| {
+            normalize_var_rows(
+                &run_core_var(&Config {
+                    compat: COMPAT_V1_2,
+                    tile_size: Some(500),
+                    pileup_sort,
+                    emit_intermediate: true,
+                    ..base.clone()
+                })
+                .expect("v1.2 pileup run"),
+                36,
+            )
+        };
+        assert_eq!(
+            v12(true),
+            v12(false),
+            "--pileup-sort must be idempotent with Switch 53"
+        );
+
+        // All-alleles intermediate output: content must be order-independent too.
+        let all_alleles = |pileup_sort: bool| {
+            let mut rows = normalize_var_rows(
+                &run_core_var(&Config {
+                    pileup_sort,
+                    emit_intermediate: true,
+                    vcf_all_alleles: true,
+                    tile_size: Some(500),
+                    ..base.clone()
+                })
+                .expect("all-alleles pileup run"),
+                36,
+            );
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            all_alleles(true),
+            all_alleles(false),
+            "--vcf-all-alleles content must be unchanged"
+        );
+
+        // > halo: a 40 kb span forces the hold/release split (seam_halo_bp = 32,768).
+        // N13532's entire covered span is 11:1279163-1280444 (1,282 positions), so no
+        // 40 kb region overlapping its locus can reach 35,000 rows; keep the dense guard
+        // and use a fully covered GRCh37 WGS slice from the same VarDictJava testdata tree.
+        let mut long = Config {
+            bam: data_root()
+                .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_20_20525032_20604921.bam")
+                .to_string_lossy()
+                .into_owned(),
+            region: Some("20:20525032-20565032".to_string()),
+            tile_size: Some(500),
+            emit_intermediate: true,
+            ..base.clone()
+        };
+        let default_long = normalize_var_rows(&run_core_var(&long).expect("long default"), 36);
+        long.pileup_sort = true;
+        let sorted_long = normalize_var_rows(&run_core_var(&long).expect("long sorted"), 36);
+        assert!(
+            sorted_long.len() >= 35_000,
+            "expected a dense 40 kb pileup, got {}",
+            sorted_long.len()
+        );
+        assert!(
+            is_monotonic_positive_start(&sorted_long),
+            "40 kb hold/release path must stay monotonic"
+        );
+        let mut a = default_long;
+        let mut b = sorted_long;
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "40 kb order-only multiset");
     }
 
     #[test]
