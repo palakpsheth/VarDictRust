@@ -2675,6 +2675,72 @@ fn check_var2vcf_postfilter_flags_e2e(tmp: &Path) {
         expected_pass_subset(&l861q_no_pstd, "L861Q --no-pstd-filter")
     );
 
+    // 1b-2. Paired tumor|normal real BAMs (`Switch 57`): `--compat=off --no-pstd-filter`
+    //       suppresses the paired tumor `pSTD` tag; `--compat=vardictjava` keeps it.
+    let paired_tumor = bam_dir.join("threeIndels_zero_deletion_tumor.bam");
+    let paired_normal = bam_dir.join("threeIndels_zero_deletion_normal.bam");
+    if paired_tumor.is_file() && paired_normal.is_file() && ref_grch37.is_file() {
+        let paired_bam = format!("{}|{}", paired_tumor.display(), paired_normal.display());
+        let run_paired = |extra: &[&str], label: &str| -> Vec<Vec<u8>> {
+            let mut cmd = base_cmd();
+            cmd.arg("-G")
+                .arg(&ref_grch37)
+                .arg("-b")
+                .arg(&paired_bam)
+                .args([
+                    "-N",
+                    "T|N",
+                    "-R",
+                    "20:62355300-62355450",
+                    "--vcf",
+                    "--vcf-min-depth",
+                    "20",
+                    "--vcf-min-vd",
+                    "2",
+                    "--threads=1",
+                ]);
+            cmd.args(extra);
+            let raw = run_ok(&mut cmd, label);
+            split_vcf(&raw, label).1
+        };
+        let pstd_count = |recs: &[Vec<u8>]| -> usize {
+            recs.iter()
+                .filter(|rec| {
+                    std::str::from_utf8(rec)
+                        .expect("utf8 VCF record")
+                        .split('\t')
+                        .nth(6)
+                        .expect("FILTER column")
+                        .split(';')
+                        .any(|f| f == "pSTD")
+                })
+                .count()
+        };
+        let paired_default = run_paired(&[], "paired default");
+        assert!(
+            pstd_count(&paired_default) >= 2,
+            "expected >= 2 paired pSTD records by default"
+        );
+        let paired_no_pstd_off = run_paired(
+            &["--compat=off", "--no-pstd-filter"],
+            "paired off --no-pstd-filter",
+        );
+        assert_eq!(
+            pstd_count(&paired_no_pstd_off),
+            0,
+            "Switch 57 must suppress paired pSTD under --compat=off --no-pstd-filter"
+        );
+        let paired_no_pstd_vj = run_paired(
+            &["--compat=vardictjava", "--no-pstd-filter"],
+            "paired vardictjava --no-pstd-filter",
+        );
+        assert_eq!(
+            pstd_count(&paired_no_pstd_vj),
+            pstd_count(&paired_default),
+            "frozen --compat=vardictjava must keep upstream paired pSTD"
+        );
+    }
+
     // 1c. Amplicon `MRE11a.bam -a 10:0.95`: mixed `--pass-only` + header-only 0-record `--tbi` & `--csi`.
     let mre11a_bam = bam_dir.join("MRE11a.bam");
     let mre11a_bed = tmp.join("mre11a_amp.bed");

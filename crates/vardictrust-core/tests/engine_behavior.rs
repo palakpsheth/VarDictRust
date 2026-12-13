@@ -11032,13 +11032,13 @@ mod vcf_all_alleles_and_compat_off {
     #[test]
     fn compat_all_switches_four_law_isolation_matrix() {
         use std::time::{Duration, Instant};
-        use vardictrust_core::config::{CompatProfile, COMPAT_SWITCH_COUNT};
+        use vardictrust_core::config::{CompatProfile, VcfThreshold, COMPAT_SWITCH_COUNT};
         use vardictrust_core::types::round_half_even_compat;
 
         let t0 = Instant::now();
         let specs = CompatProfile::all_switches();
-        assert_eq!(COMPAT_SWITCH_COUNT, 56);
-        assert_eq!(specs.len(), 56);
+        assert_eq!(COMPAT_SWITCH_COUNT, 57);
+        assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(spec.index, i, "switch index must match position {i}");
         }
@@ -13922,8 +13922,50 @@ mod vcf_all_alleles_and_compat_off {
             (fa55, bam55_t, bam55_n)
         };
 
+        // Switch 57 (index 56, `paired_pstd_respects_vcf_filter` - Issue #220):
+        // co-starting tumor reads make `PSTD == 0`; a high VCF min depth forces the
+        // paired tumor `pSTD` tag, which only `--compat=off` suppresses when
+        // `vcf_pstd_filter = false`.
+        let (fa57, bam57_t, bam57_n) = {
+            let ref57 = non_rep_ref(0x5757_0220, 300);
+            let fa57 = write_multi_contig_fasta(dir.path(), "m_w57", &[("chr17", &ref57)]);
+            let mk_pair_rec = |name: &str, rev: bool, alt: bool| -> RecordBuf {
+                let mut seq = ref57[99..189].to_vec();
+                if alt {
+                    seq[50] = flip_nt(ref57[149]);
+                }
+                mk_contig_rec(
+                    name,
+                    0,
+                    if rev {
+                        Flags::REVERSE_COMPLEMENTED
+                    } else {
+                        Flags::empty()
+                    },
+                    100,
+                    &[(90, Kind::Match)],
+                    seq,
+                    vec![37; 90],
+                    None,
+                )
+            };
+            let mut t_recs: Vec<RecordBuf> = Vec::new();
+            let mut n_recs: Vec<RecordBuf> = Vec::new();
+            for k in 0..3usize {
+                t_recs.push(mk_pair_rec(&format!("w57_t_{k}"), k % 2 == 1, true));
+                n_recs.push(mk_pair_rec(&format!("w57_n_{k}"), k % 2 == 1, false));
+            }
+            let bam57_t = dir.path().join("m_w57_t.bam");
+            let bam57_n = dir.path().join("m_w57_n.bam");
+            write_multi_contig_bam(&bam57_t, &[("chr17", ref57.len())], t_recs)
+                .expect("write m_w57_t.bam");
+            write_multi_contig_bam(&bam57_n, &[("chr17", ref57.len())], n_recs)
+                .expect("write m_w57_n.bam");
+            (fa57, bam57_t, bam57_n)
+        };
+
         // -----------------------------------------------------------------
-        // Exhaustively execute all 56 switches across the 4 laws!
+        // Exhaustively execute all 57 switches across the 4 laws!
         // -----------------------------------------------------------------
         let mut exercised = [false; COMPAT_SWITCH_COUNT];
         let full_mask = (1u64 << COMPAT_SWITCH_COUNT) - 1;
@@ -14542,6 +14584,20 @@ mod vcf_all_alleles_and_compat_off {
                     af_threshold: 0.01,
                     ..Config::default()
                 },
+                56 => Config {
+                    reference: fa57.to_string_lossy().into_owned(),
+                    bam: format!("{}|{}", bam57_t.display(), bam57_n.display()),
+                    sample: "W57_T|W57_N".to_string(),
+                    sample_explicit: true,
+                    region: Some("chr17:1-300".to_string()),
+                    fisher: true,
+                    vcf_min_depth: Some(VcfThreshold::new(50)),
+                    vcf_pstd_filter: false,
+                    min_reads: 2,
+                    freq: 0.01,
+                    af_threshold: 0.01,
+                    ..Config::default()
+                },
                 _ => unreachable!(),
             };
 
@@ -14877,6 +14933,17 @@ mod vcf_all_alleles_and_compat_off {
                             r.contains("\tSTATUS=StrongSomatic;") && r.contains(";TYPE=Insertion;")
                         }) && rows.iter().any(|r| {
                             r.contains("\tSTATUS=StrongSomatic;") && r.contains(";TYPE=Complex;")
+                        })
+                    }
+                    56 => {
+                        // Switch 57 is observable only with `vcf_pstd_filter=false`
+                        // (base_cfg): it removes the paired tumor `pSTD` tag.
+                        rows.iter().all(|r| {
+                            !r.split('\t')
+                                .nth(6)
+                                .unwrap_or("")
+                                .split(';')
+                                .any(|f| f == "pSTD")
                         })
                     }
                     _ => unreachable!(),
@@ -24501,7 +24568,7 @@ mod vcf_all_alleles_and_compat_off {
 
         // 1. Switch 54 (`cigar_rescue_anchored_dual_sclip`):
         //    (a) Frozen `COMPAT_V1_2` (`1..=53`) drops `15S90M20S` (`total=125 > 100` normal WT reads),
-        //        whereas `COMPAT_V1_3` (`1..=56`) and `COMPAT_OFF` rescue it identically across
+        //        whereas `COMPAT_V1_3` (`1..=57`) and `COMPAT_OFF` rescue it identically across
         //        Untiled (`tile_size = None`) and Tiled (`tile_size = Some(120)`) runs (`scan_multi_tile_max_read_lengths`
         //        in `lib.rs` + `CigarParser` + `complex_ref` `M_conflict` reference depth)!
         //    (b) `eqx_cigar_read_length` (`=`/`X` CIGAR ops) + explicit `-M` (`minmatch`) floor + `< 50%` rejection!
@@ -24687,7 +24754,7 @@ mod vcf_all_alleles_and_compat_off {
         assert_eq!(
             extract_variants(&vcf_v13_untiled),
             extract_variants(&vcf_off_untiled),
-            "COMPAT_V1_3 (1..=56) and COMPAT_OFF (1..=56) variant rows must match identically"
+            "COMPAT_V1_3 (1..=57) and COMPAT_OFF (1..=57) variant rows must match identically at the default vcf_pstd_filter"
         );
         let rows_v13 = extract_variants(&vcf_v13_untiled);
         assert!(

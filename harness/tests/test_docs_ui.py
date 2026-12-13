@@ -1653,11 +1653,11 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
         )
 
     def test_v120_cli_flags_compat_switches_and_fgumi_docs(self):
-        """Verify 96 CLI flags across 7 groups, 56 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --preset hifi|ont, and fgumi docs."""
+        """Verify 96 CLI flags across 7 groups, 57 CompatProfile switches, --compat=v1.3, --hotspot, --orientation-bias, --noise-model, --methylation, --preset hifi|ont, and fgumi docs."""
         cfg_src = (
             REPO_ROOT / "crates" / "vardictrust-core" / "src" / "config.rs"
         ).read_text(encoding="utf-8")
-        self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 56;", cfg_src)
+        self.assertIn("pub const COMPAT_SWITCH_COUNT: usize = 57;", cfg_src)
         self.assertIn('"consensus_bam_compat"', cfg_src)
         self.assertIn('"continuous_pstd_qstd"', cfg_src)
         self.assertIn('"sv_downstream_vcf_interop"', cfg_src)
@@ -1725,7 +1725,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             ("docs/migration.md", migration),
         ):
             self.assertIn(
-                "56", doc_text, f"{rel_name} missing 56 CompatProfile switch count"
+                "57", doc_text, f"{rel_name} missing 57 CompatProfile switch count"
             )
             self.assertIn(
                 "consensus_bam_compat",
@@ -1906,7 +1906,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             orig_cff = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
             (td_p / "CITATION.cff").write_text(
                 orig_cff.replace(
-                    "56 CompatProfile switches", "42 CompatProfile switches"
+                    "57 CompatProfile switches", "42 CompatProfile switches"
                 ),
                 encoding="utf-8",
             )
@@ -1914,7 +1914,7 @@ class TestMarkdownStaticHygiene(unittest.TestCase):
             crc_mod.check_cli_and_migration_surfaces(td_p, cff_probe_errs)
             self.assertTrue(
                 any(
-                    "CITATION.cff" in e and "56 CompatProfile switches" in e
+                    "CITATION.cff" in e and "57 CompatProfile switches" in e
                     for e in cff_probe_errs
                 ),
                 f"Expected stale 42 CompatProfile switches in CITATION.cff to be rejected, got {cff_probe_errs}",
