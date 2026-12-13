@@ -218,4 +218,13 @@ else
   echo "SKIP arm qia: d1vd1 reference / SampleA_QGN1.bam / qiaseq_spe_grch38.amp8.bed not staged"
 fi
 
+# Optional MutSeqR read: only when Rscript and the Bioconductor package are installed.
+if [ -f "$WORK/s7.g.vcf" ] && command -v Rscript >/dev/null 2>&1 \
+   && Rscript -e 'quit(status = !requireNamespace("MutSeqR", quietly = TRUE))' 2>/dev/null; then
+  Rscript -e 'm <- MutSeqR::import_vcf_data(commandArgs(TRUE)[1]); stopifnot(nrow(m) > 0)' "$WORK/s7.g.vcf"
+  echo "OK MutSeqR: import_vcf_data read the s7 gVCF"
+else
+  echo "SKIP: MutSeqR not installed (optional read check)"
+fi
+
 echo "PASS test_vartovcf_interop"
