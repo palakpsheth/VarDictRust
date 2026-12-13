@@ -30,13 +30,13 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
 
 
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 1034,
-    "core_lib": 760,
+    "total_workspace": 1040,
+    "core_lib": 764,
     "corpus_parity": 110,
-    "engine_behavior": 76,
+    "engine_behavior": 77,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
-    "cli_bin": 40,
+    "cli_bin": 41,
     "cli_integration": 37,
     "audit_integration": 6,
     "harness_self_tests": 43,
@@ -408,7 +408,7 @@ EXPECTED_CLI_HEADINGS = (
     "6. Structural Variants & Complex Indels",
     "7. Performance & Concurrency",
 )
-EXPECTED_CLI_FLAG_COUNT = 96
+EXPECTED_CLI_FLAG_COUNT = 97
 EXPECTED_COMPAT_SWITCH_COUNT = 57
 
 

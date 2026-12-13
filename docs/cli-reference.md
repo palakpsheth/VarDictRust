@@ -4,7 +4,7 @@ Complete command-line reference for `vardictrust`. The binary's `--help`, `--com
 
 ## CLI Parameter Reference
 
-The CLI surface (`96` CLI flags across 7 functional groups) combines full VarDictJava v1.8.3 [`CmdParser.java`](https://github.com/AstraZeneca-NGS/VarDictJava/blob/0886261/src/main/java/com/astrazeneca/vardict/CmdParser.java) flag parity with `--amplicon-single-primer` (`-sp`), all 18/18 consolidated `var2vcf_valid.pl` / `var2vcf_paired.pl` post-filters plus `--hotspot`, `--orientation-bias`, `--noise-model`, and `--methylation`, `--compat=vardictjava|v1.1|v1.2|v1.3|off` profile selection, `--preset wgs|wes|amplicon|ctdna|hifi|ont` clinical workflow presets, and native compressed VCF/index/telemetry options. Differential testing verifies this surface; the [Migration Guide](migration.md) has side-by-side pipeline translation:
+The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDictJava v1.8.3 [`CmdParser.java`](https://github.com/AstraZeneca-NGS/VarDictJava/blob/0886261/src/main/java/com/astrazeneca/vardict/CmdParser.java) flag parity with `--amplicon-single-primer` (`-sp`), all 18/18 consolidated `var2vcf_valid.pl` / `var2vcf_paired.pl` post-filters plus `--hotspot`, `--orientation-bias`, `--noise-model`, and `--methylation`, `--compat=vardictjava|v1.1|v1.2|v1.3|off` profile selection, `--preset wgs|wes|amplicon|ctdna|hifi|ont` clinical workflow presets, and native compressed VCF/index/telemetry options. Differential testing verifies this surface; the [Migration Guide](migration.md) has side-by-side pipeline translation:
 
 *Evidence Status Vocabulary:*
 - `corpus` — Verified against integration corpus test cases or [Tier-2](testing/test-matrix-and-ci-audit.md#tier-2) oracle sweeps.
@@ -104,6 +104,7 @@ The CLI surface (`96` CLI flags across 7 functional groups) combines full VarDic
 | `-3` | — | Move indels to 3′ ([`moveIndelsTo3`](../ROADMAP.md)) | off | `corpus` |
 | `-K` | — | Include Ns in depth calculation | off | `corpus` |
 | `-p` | — | Pileup-only mode | off | `corpus` |
+| — | `--pileup-sort` | Sort `--emit-intermediate -p` rows by `Start` with split-tile seam holdback, without activating `--compat` normalization switches (Simple pileup mode only; BED intervals must be contig-grouped, Start-ascending, non-overlapping) | off | `corpus` |
 | `-t` | `--dedup` | Remove duplicated reads in `RecordPreprocessor`: deduplicates single-end and `PNEXT < 10` reads on `(start, mate_ref, mate_pos)` and paired unmapped-mate (`0x8`, `PNEXT >= 10`) reads on `(start, CIGAR)` (leaving mapped paired-end `PNEXT >= 10` reads unkeyed to SAM `0x400` under `-F 0x504`, while SV discordant mate clusters track `(start, mate_end)`; `Switch 42` preserves distinct `MI`/`UG` consensus molecules and `Switch 6` tracks live `u64` `DUPRATE`) | off | `corpus` |
 | `-u` | — | Unique mode: count overlapping mates once (forward read) | off | `corpus` |
 | `-UN` | `--UN` | Unique mode: count overlapping mates once (first read in pair) | off | `corpus` |
