@@ -84,7 +84,7 @@ jobs:
         run: |
           t0=$SECONDS
           echo "[$(date '+%H:%M:%S')] [Step 4/9] Running integration and hostile-input test suites..."
-          cargo llvm-cov --no-report -p vardictrust-core --test engine_behavior --test amplicon_stream_mem --test cram_stack -- --test-threads=2
+          cargo llvm-cov --no-report -p vardictrust-core --test engine_behavior --test amplicon_stream_mem --test cram_stack --test audit_alloc --test audit_bam_alloc --test audit_fisher_mem --test cram_tls_mem -- --test-threads=2
           cargo llvm-cov --no-report -p vardictrust --test robustness --test profile_smoke --test version -- --test-threads=2
           echo "STEP4_S=$((SECONDS - t0))" >> "$GITHUB_ENV"
           echo "STEP4_STATUS=PASS" >> "$GITHUB_ENV"
