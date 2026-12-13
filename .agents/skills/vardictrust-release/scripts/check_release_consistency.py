@@ -48,7 +48,7 @@ EXPECTED_TEST_COUNTS = {
 # harness/sync_evidence_docs.py, which rewrites stale docs in place.
 TEST_COUNT_SURFACES: tuple[tuple[str, str], ...] = (
     (
-        "README.md",
+        "docs/testing/test-matrix-and-ci-audit.md",
         "{total} harness diagnostic self-tests ({sh} shell tests and {py} Python test suites)",
     ),
     ("CONTRIBUTING.md", "all {total} diagnostic test scripts"),
