@@ -345,6 +345,12 @@ class TestPlane0Conveyor(unittest.TestCase):
 
             saw_bwa_indices: list[int] = []
             saw_fgumi_sort = False
+            saw_fgumi_extract = False
+            saw_fgumi_fastq = 0
+            saw_fgumi_group = False
+            saw_fgumi_consensus = False
+            saw_fgumi_filter = False
+            saw_fgumi_zipper = 0
             saw_sra_unlink = False
             for idx, step in enumerate(steps):
                 rendered = step.rendered_command()
@@ -359,6 +365,45 @@ class TestPlane0Conveyor(unittest.TestCase):
                         self.assertNotIn(banned_jvm, rendered, f"JVM flag {banned_jvm} passed to Rust fgumi: {rendered}")
                     # Never co-run bwa mem and fgumi in the same piped shell command!
                     self.assertNotIn("bwa mem", rendered, f"fgumi must not run concurrently in a pipe with bwa mem: {rendered}")
+                if step.argv and step.argv[0] == str(FGUMI_BIN) and len(step.argv) >= 2:
+                    subcmd = step.argv[1]
+                    if subcmd in ("group", "duplex", "simplex"):
+                        if subcmd == "group":
+                            saw_fgumi_group = True
+                        else:
+                            saw_fgumi_consensus = True
+                        th_idx = step.argv.index("--threads")
+                        self.assertEqual(
+                            step.argv[th_idx + 1],
+                            "2",
+                            f"Expected --threads 2 on fgumi {subcmd}: {rendered}",
+                        )
+                        mm_idx = step.argv.index("--max-memory")
+                        self.assertEqual(
+                            step.argv[mm_idx + 1],
+                            "256M",
+                            f"Expected --max-memory 256M on fgumi {subcmd}: {rendered}",
+                        )
+                    elif subcmd in ("extract", "fastq", "filter"):
+                        if subcmd == "extract":
+                            saw_fgumi_extract = True
+                        elif subcmd == "fastq":
+                            saw_fgumi_fastq += 1
+                        elif subcmd == "filter":
+                            saw_fgumi_filter = True
+                        mm_idx = step.argv.index("--max-memory")
+                        self.assertEqual(
+                            step.argv[mm_idx + 1],
+                            "256M",
+                            f"Expected --max-memory 256M on fgumi {subcmd}: {rendered}",
+                        )
+                    elif subcmd == "zipper":
+                        saw_fgumi_zipper += 1
+                        self.assertNotIn(
+                            "--max-memory",
+                            step.argv,
+                            f"fgumi zipper does not accept --max-memory: {rendered}",
+                        )
                 if "fgumi" in rendered and " sort " in f" {rendered} ":
                     saw_fgumi_sort = True
                     self.assertIn("-@", rendered)
@@ -371,6 +416,12 @@ class TestPlane0Conveyor(unittest.TestCase):
                     saw_sra_unlink = True
 
             self.assertTrue(saw_fgumi_sort, f"Expected fgumi sort -@ 4 -m 512M in {recipe}")
+            self.assertTrue(saw_fgumi_extract, f"Expected fgumi extract --max-memory 256M in {recipe}")
+            self.assertEqual(saw_fgumi_fastq, 2, f"Expected 2 fgumi fastq --max-memory 256M steps in {recipe}")
+            self.assertTrue(saw_fgumi_group, f"Expected fgumi group --threads 2 --max-memory 256M in {recipe}")
+            self.assertTrue(saw_fgumi_consensus, f"Expected fgumi duplex/simplex --threads 2 --max-memory 256M in {recipe}")
+            self.assertTrue(saw_fgumi_filter, f"Expected fgumi filter --max-memory 256M in {recipe}")
+            self.assertEqual(saw_fgumi_zipper, 2, f"Expected 2 fgumi zipper steps without --max-memory in {recipe}")
             self.assertGreaterEqual(len(saw_bwa_indices), 1, f"Expected serialized bwa mem step in {recipe}")
             self.assertTrue(saw_sra_unlink, f"Expected immediate .sra unlink after fasterq-dump in {recipe}")
             # Confirm post-alignment fgumi steps strictly follow bwa mem exit
@@ -862,8 +913,9 @@ class TestPlane0Conveyor(unittest.TestCase):
             f"--uid={os.getuid()}",
             f"--gid={os.getgid()}",
             "--collect",
-            "MemoryMax=7200M",
-            "MemorySwapMax=2000M",
+            "MemoryHigh=11G",
+            "MemoryMax=14G",
+            "MemorySwapMax=4G",
             "Nice=19",
             "IOSchedulingClass=idle",
         ):
