@@ -20185,8 +20185,9 @@ mod tests {
             "seam rows must be ordered: {starts:?}"
         );
 
-        // Two identical unowned copies with no owned twin: keep only the first, matching the
-        // downstream SplitVarDeduper's cross-batch dedup (verified 0/0 on the dense slice).
+        // Two identical unowned copies with no owned twin: keep only the first. Ceiling:
+        // carry duplicates and genuine multiplicity are indistinguishable without per-tile
+        // provenance; collapsing the repeat is what keeps the dense-slice multiset 0/0.
         let dup_unowned = vec![(false, 10, mk(10)), (false, 10, mk(10))];
         assert_eq!(
             dedup_simple_seam_owned_vec(&cfg, dup_unowned).len(),
