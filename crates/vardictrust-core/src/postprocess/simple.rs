@@ -455,6 +455,10 @@ fn simple_post_process_core<'a>(
         }
     }
 
+    if !seam_unfinalized && config.pileup_sort_enabled() {
+        vrefs.sort_by_key(|&(orig, ref v)| v.effective_sort_pos(orig));
+    }
+
     // VCF mode: ports var2vcf_valid.pl:41,129-137 — bucket rows by the RAW .var
     // start column ($hash{$chr}->{$a[3]}, column 3), walk buckets in ascending
     // numeric position (:129), sort each bucket by column 14 (af) descending
@@ -564,6 +568,51 @@ mod tests {
         v.hq_lq_ratio = 2.0;
         v.mean_mapping_quality = 30.0;
         v
+    }
+
+    #[test]
+    fn pileup_sort_orders_start_without_dedup() {
+        let mut config = Config::default();
+        config.freq = 0.01;
+        config.min_reads = 2;
+        config.read_pos = 5.0;
+        config.base_qual = 22.5;
+        config.qratio = 1.5;
+        config.pileup = true;
+        config.emit_intermediate = true; // skip VCF bucketing so parity order is the JavaHashMap order
+        let region = Region {
+            chr: "20".to_string(),
+            start: Pos1(100),
+            end: Pos1(200),
+            gene: "TEST".to_string(),
+            amplicon: None,
+        };
+        let mut aligned = crate::javamap::JavaHashMap::new();
+        // Default JavaHashMap capacity 16: buckets are 130 & 15 = 2, 120 & 15 = 8,
+        // so parity iteration order is 130 then 120, not numeric order.
+        for pos in [130, 120] {
+            let mut vars = Vars::new();
+            vars.variants.push(mk_variant(pos, pos, "A", "G", 0.05));
+            aligned.insert(pos, vars);
+        }
+        let splice = rustc_hash::FxHashSet::default();
+        let starts = |cfg: &Config| -> Vec<i32> {
+            simple_post_process(cfg, &region, &aligned, &splice)
+                .iter()
+                .map(|v| v.start_pos)
+                .collect()
+        };
+        assert_eq!(
+            starts(&config),
+            vec![130, 120],
+            "default parity keeps JavaHashMap order"
+        );
+        config.pileup_sort = true;
+        assert_eq!(
+            starts(&config),
+            vec![120, 130],
+            "--pileup-sort orders by Start"
+        );
     }
 
     /// Two rows share the raw .var start column but sit in different
