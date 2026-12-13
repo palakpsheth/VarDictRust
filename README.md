@@ -57,7 +57,7 @@ Default is VarDictJava parity. Add `--compat=off` or a `--preset` for opt-in cor
 | :--- | :--- |
 | [Installation & usage](https://github.com/palakpsheth/VarDictRust/blob/main/docs/usage.md) | Install channels, presets, BED coordinates, modalities |
 | [Migration guide](https://github.com/palakpsheth/VarDictRust/blob/main/docs/migration.md) | VarDictJava + R + Perl translation, `var2vcf` flag map |
-| [CLI reference](https://github.com/palakpsheth/VarDictRust/blob/main/docs/cli-reference.md) | All `96` flags across `7` groups |
+| [CLI reference](https://github.com/palakpsheth/VarDictRust/blob/main/docs/cli-reference.md) | Every flag, grouped by function |
 | [Testing matrix](https://github.com/palakpsheth/VarDictRust/blob/main/docs/testing/test-matrix-and-ci-audit.md) | Seven-level test architecture |
 | [Validation report](https://github.com/palakpsheth/VarDictRust/blob/main/docs/validation/omnibus-empirical-validation.md) | Cohort provenance and parity evidence |
 | [Benchmark ledger](https://github.com/palakpsheth/VarDictRust/blob/main/benchmarks/README.md) | Hardware, scoreboard, scaling |
