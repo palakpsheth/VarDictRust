@@ -2517,6 +2517,7 @@ mod concurrency {
                 .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_chr_20_20525032_20604921.bam")
                 .to_string_lossy()
                 .into_owned(),
+            sample: "NA24385".to_string(),
             region: Some("20:20525032-20565032".to_string()),
             tile_size: Some(500),
             emit_intermediate: true,
