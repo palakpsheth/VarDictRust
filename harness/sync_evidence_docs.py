@@ -1159,13 +1159,19 @@ def _release_checker():
     return module
 
 
-_CHECKER = _release_checker()
-TEST_COUNT_SURFACES = _CHECKER.TEST_COUNT_SURFACES
-test_count_pattern = _CHECKER.test_count_pattern
+_CHECKER = None
+
+
+def _checker():
+    """Lazily load the checker so importing this module never hard-fails."""
+    global _CHECKER
+    if _CHECKER is None:
+        _CHECKER = _release_checker()
+    return _CHECKER
 
 
 def test_count_values() -> dict[str, int]:
-    return _CHECKER.test_count_values()
+    return _checker().test_count_values()
 
 
 def sync_test_counts(repo_root: pathlib.Path, check: bool = False) -> list[str]:
@@ -1177,7 +1183,8 @@ def sync_test_counts(repo_root: pathlib.Path, check: bool = False) -> list[str]:
     """
     values = test_count_values()
     errors: list[str] = []
-    for rel_path, template in TEST_COUNT_SURFACES:
+    checker = _checker()
+    for rel_path, template in checker.TEST_COUNT_SURFACES:
         path = repo_root / rel_path
         if not path.is_file():
             # Partial trees (tests copy only the surfaces they exercise) skip
@@ -1186,7 +1193,7 @@ def sync_test_counts(repo_root: pathlib.Path, check: bool = False) -> list[str]:
             continue
         text = path.read_text(encoding="utf-8")
         expected = template.format(**values)
-        pattern = test_count_pattern(template)
+        pattern = checker.test_count_pattern(template)
         matches = list(pattern.finditer(text))
         if not matches:
             errors.append(
