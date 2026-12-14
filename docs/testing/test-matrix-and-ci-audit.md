@@ -224,7 +224,7 @@ The core variant calling engine enforces `#![forbid(unsafe_code)]` and zero unha
 
 ### 3.2 `crates/vardictrust` (41 Unit Tests)
 
-Located in `crates/vardictrust/src/cli.rs` and `crates/vardictrust/src/cli/completions_man.rs` (36 tests combined), `crates/vardictrust/src/profile.rs` (2 tests), and `crates/vardictrust/src/main.rs` (3 tests, including `malloc_conf_target_split_and_nul_termination` and C0/C1/OSC `sanitize_for_terminal` neutralization):
+Located in `crates/vardictrust/src/cli.rs` (including the `#[path = "completions_man.rs"]`-included completions module; 36 tests combined), `crates/vardictrust/src/profile.rs` (2 tests), and `crates/vardictrust/src/main.rs` (3 tests, including `malloc_conf_target_split_and_nul_termination` and C0/C1/OSC `sanitize_for_terminal` neutralization):
 - Verifies CLI argument parsing via `clap`, including Commons-CLI single-dash long-flag normalization (`-sp`, `-adaptor`, `-crispr`, `-fisher`, `-deldupvar`, `-nosv`, `-splice`, `-chimeric`, `-dedup`, `-amplicon`, `-trim`, `-VS`, etc.), hidden `vardictcpp v2..v4` aliases (`--vcfall`, `--noend`, `--vcfpass`, `--vcf`), and boolean-prefix short-option cluster splitting (`-pz`, `-uk`, `-ua`, `-pR`).
 - Thread count resolution: verifies explicit `-th 4`, bare `-th` / `--threads` (including positional-BED-safe `-th <bed>` and Commons-CLI duplicate first-wins parity), `RAYON_NUM_THREADS` fallback when `-th` is omitted (otherwise all cores), and `-th 0` normalization to 1 core.
 - Verifies header flag `-h` prints table headers (and does not trigger help), while `-H` / `-?` / `--help` render the 7-section grouped CLI help screen.

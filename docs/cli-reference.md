@@ -199,7 +199,7 @@ The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDic
 
 | Surface | Rule |
 | :--- | :--- |
-| every `--` option in the [CLI Parameter Reference](#cli-parameter-reference) | a single-dash typo (e.g. `-pass-only`) is rejected with an actionable `--` hint before short-flag cluster splitting (`crates/vardictrust/src/cli.rs:34-172`) |
+| every GNU-only long option (`GNU_ONLY_LONG_FLAGS_SINGLE_DASH`, `crates/vardictrust/src/cli.rs:34`) | a single-dash typo (e.g. `-pass-only`) is rejected with an actionable `--` hint before short-flag cluster splitting (`crates/vardictrust/src/cli.rs:34-172`) |
 
 ### Loud-error inputs (`AGENTS.md §12`)
 
