@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (981 total:
-714 core lib + 110 corpus_parity + 76 engine_behavior + 2 amplicon_stream_mem
-+ 3 cram_stack + 39 CLI bin + 37 CLI integration binary tests), engine
-fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
-manifests are synchronized for a target release version and phase.
+Verifies that all version-bearing files, workspace test counts (1040 total:
+764 core lib + 110 corpus_parity + 77 engine_behavior + 2 amplicon_stream_mem
++ 3 cram_stack + 6 audit integration + 41 CLI bin + 37 CLI integration binary
+tests), engine fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json
+SHA-256 manifests are synchronized for a target release version and phase.
 """
 
 from __future__ import annotations
@@ -28,25 +28,94 @@ def _parse_semver_core(ver: str) -> tuple[int, int, int] | None:
         return None
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
+
 EXPECTED_TEST_COUNTS = {
-    "total_workspace": 981,
-    "core_lib": 714,
+    "total_workspace": 1040,
+    "core_lib": 764,
     "corpus_parity": 110,
-    "engine_behavior": 76,
+    "engine_behavior": 77,
     "amplicon_stream_mem": 2,
     "cram_stack": 3,
-    "cli_bin": 39,
+    "cli_bin": 41,
     "cli_integration": 37,
-    "harness_self_tests": 39,
+    "audit_integration": 6,
+    "harness_self_tests": 43,
+    "harness_self_tests_sh": 26,
+    "harness_self_tests_py": 17,
 }
+
+# Every documentation surface that quotes the harness self-test counts.
+# EXPECTED_TEST_COUNTS is the single source of truth: templates use
+# {total}/{sh}/{py} (each at most once) and are rendered by
+# harness/sync_evidence_docs.py, which rewrites stale docs in place.
+TEST_COUNT_SURFACES: tuple[tuple[str, str], ...] = (
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "{total} harness diagnostic self-tests ({sh} shell tests and {py} Python test suites)",
+    ),
+    ("CONTRIBUTING.md", "all {total} diagnostic test scripts"),
+    ("CONTRIBUTING.md", "all {total} diagnostic self-tests"),
+    (
+        "harness/README.md",
+        "all {total} diagnostic test scripts ({sh} shell tests and {py} Python test suites in",
+    ),
+    (
+        "harness/README.md",
+        "({total} test scripts: {sh} shell tests and {py} Python unit test suites",
+    ),
+    ("harness/README.md", "All {total} diagnostic test scripts pass 100% green."),
+    (
+        "harness/run_self_tests.sh",
+        "all {total} harness diagnostic scripts ({sh} shell tests",
+    ),
+    ("harness/run_self_tests.sh", "and {py} python test suites in harness/tests/)"),
+    ("harness/run_self_tests.sh", "Exits 0 only if all {total} tests pass"),
+    ("docs/testing/test-matrix-and-ci-audit.md", "**{total} diagnostic self-tests**"),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "Level 6: Diagnostic Self-Tests ({total} Tests)",
+    ),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "{total} scripts | Automated Diagnostics Runner",
+    ),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "Exit code 0 across all {total} tests",
+    ),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "**{total} specialized scripts** ({sh} shell tests and {py} Python unit test suites)",
+    ),
+    (
+        "docs/testing/test-matrix-and-ci-audit.md",
+        "ALL {total} HARNESS DIAGNOSTIC TESTS PASSED SUCCESSFULLY",
+    ),
+    (".agents/skills/vardictrust-pr/SKILL.md", "Run all {total} harness self-tests"),
+    (
+        ".agents/skills/vardictrust-release/references/version-surface-map.md",
+        "`{total}` diagnostic test scripts",
+    ),
+)
+
+
+def _record_file_error(errors: list[str], rel_path: str, kind: str) -> None:
+    message = f"{kind} FILE: {rel_path}"
+    if message not in errors:
+        errors.append(message)
 
 
 def read_text(repo_root: Path, rel_path: str, errors: list[str]) -> str:
     path = repo_root / rel_path
     if not path.is_file():
-        errors.append(f"MISSING FILE: {rel_path}")
+        _record_file_error(errors, rel_path, "MISSING")
         return ""
-    return path.read_text(encoding="utf-8")
+    content = path.read_text(encoding="utf-8")
+    if not content.strip():
+        # An existing but empty/whitespace-only file (e.g. a truncated README) must fail the gate,
+        # not silently skip every regex check; dedupe because some files are read more than once.
+        _record_file_error(errors, rel_path, "EMPTY")
+    return content
 
 
 def require_regex(
@@ -61,7 +130,9 @@ def require_regex(
     if not content:
         return
     if not re.search(pattern, content, flags):
-        errors.append(f"{rel_path}: failed check [{description}] (pattern: {pattern!r})")
+        errors.append(
+            f"{rel_path}: failed check [{description}] (pattern: {pattern!r})"
+        )
 
 
 def forbid_regex(
@@ -80,6 +151,50 @@ def forbid_regex(
         errors.append(
             f"{rel_path}: found forbidden pattern [{description}]: {match.group(0)!r}"
         )
+
+
+def test_count_values() -> dict[str, int]:
+    """Render values for TEST_COUNT_SURFACES from the authoritative counts."""
+    return {
+        "total": EXPECTED_TEST_COUNTS["harness_self_tests"],
+        "sh": EXPECTED_TEST_COUNTS["harness_self_tests_sh"],
+        "py": EXPECTED_TEST_COUNTS["harness_self_tests_py"],
+    }
+
+
+def test_count_pattern(template: str) -> re.Pattern[str]:
+    """Compile a {total}/{sh}/{py} surface template into a capturing regex."""
+    parts = re.split(r"(\{total\}|\{sh\}|\{py\})", template)
+    rendered = []
+    for part in parts:
+        if part in ("{total}", "{sh}", "{py}"):
+            rendered.append(rf"(?P<{part[1:-1]}>\d+)")
+        else:
+            rendered.append(re.escape(part))
+    return re.compile("".join(rendered))
+
+
+def check_test_counts(repo_root: Path, errors: list[str]) -> None:
+    """Require every TEST_COUNT_SURFACES occurrence to match EXPECTED_TEST_COUNTS exactly."""
+    values = test_count_values()
+    for rel_path, template in TEST_COUNT_SURFACES:
+        content = read_text(repo_root, rel_path, errors)
+        if not content:
+            continue
+        expected = template.format(**values)
+        matches = list(test_count_pattern(template).finditer(content))
+        if not matches:
+            errors.append(
+                f"{rel_path}: missing harness self-test count surface {expected!r}; "
+                "re-sync with `python3 harness/sync_evidence_docs.py`"
+            )
+            continue
+        for match in matches:
+            if match.group(0) != expected:
+                errors.append(
+                    f"{rel_path}: found {match.group(0)!r}, expected {expected!r}; "
+                    "re-sync with `python3 harness/sync_evidence_docs.py`"
+                )
 
 
 _ZENSICAL_TOML_TOKEN_RE = re.compile(
@@ -293,8 +408,8 @@ EXPECTED_CLI_HEADINGS = (
     "6. Structural Variants & Complex Indels",
     "7. Performance & Concurrency",
 )
-EXPECTED_CLI_FLAG_COUNT = 96
-EXPECTED_COMPAT_SWITCH_COUNT = 56
+EXPECTED_CLI_FLAG_COUNT = 97
+EXPECTED_COMPAT_SWITCH_COUNT = 57
 
 
 def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None:
@@ -304,34 +419,36 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
 
     require_regex(
         repo_root,
-        "README.md",
+        "docs/cli-reference.md",
         rf"`{n_flags}` CLI flags across {n_groups} functional groups",
-        f"README.md cites {n_flags} CLI flags across {n_groups} functional groups",
+        f"docs/cli-reference.md cites {n_flags} CLI flags across {n_groups} functional groups",
         errors,
     )
     forbid_regex(
         repo_root,
-        "README.md",
+        "docs/cli-reference.md",
         r"`(?:87|88|89|90|91|92|93|94|95)` CLI flags|\b(?:87|88|89|90|91|92|93|94|95) CLI flags|\b(?:87|88|89|90|91|92|93|94|95)-flag|6 functional groups",
-        "README.md stale 87–95 CLI flags or 6 functional groups",
+        "docs/cli-reference.md stale 87–95 CLI flags or 6 functional groups",
         errors,
     )
 
-    readme_text = read_text(repo_root, "README.md", errors)
-    if readme_text:
+    cli_doc_text = read_text(repo_root, "docs/cli-reference.md", errors)
+    if cli_doc_text:
         sec_m = re.search(
             r"^## CLI Parameter Reference\n(.*?)(?=^## |\Z)",
-            readme_text,
+            cli_doc_text,
             re.MULTILINE | re.DOTALL,
         )
         if not sec_m:
-            errors.append("README.md: missing '## CLI Parameter Reference' section")
+            errors.append(
+                "docs/cli-reference.md: missing '## CLI Parameter Reference' section"
+            )
         else:
             cli_sec = sec_m.group(1)
             found_headings = re.findall(r"^### (\d+\. [^\n]+)$", cli_sec, re.MULTILINE)
             if tuple(found_headings) != EXPECTED_CLI_HEADINGS:
                 errors.append(
-                    f"README.md: CLI Parameter Reference headings {found_headings} != {list(EXPECTED_CLI_HEADINGS)}"
+                    f"docs/cli-reference.md: CLI Parameter Reference headings {found_headings} != {list(EXPECTED_CLI_HEADINGS)}"
                 )
             data_rows = [
                 ln
@@ -342,9 +459,9 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             ]
             if len(data_rows) != n_flags:
                 errors.append(
-                    f"README.md: CLI Parameter Reference tables contain {len(data_rows)} flag rows, expected {n_flags}"
+                    f"docs/cli-reference.md: CLI Parameter Reference tables contain {len(data_rows)} flag rows, expected {n_flags}"
                 )
-            readme_specs: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
+            cli_doc_specs: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
             for row in data_rows:
                 cells = [c.strip() for c in re.split(r"(?<!\\)\|", row)[1:-1]]
                 if len(cells) < 2:
@@ -353,10 +470,10 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
                 is_pos = short_cell == "positional"
                 shorts = tuple(re.findall(r"`(-[^`]+)`", short_cell))
                 longs = tuple(re.findall(r"`(--[^`]+)`", long_cell))
-                readme_specs.append((shorts, longs, is_pos))
-            if len(set(readme_specs)) != len(readme_specs):
+                cli_doc_specs.append((shorts, longs, is_pos))
+            if len(set(cli_doc_specs)) != len(cli_doc_specs):
                 errors.append(
-                    "README.md: duplicate CLI flag row signature detected in CLI Parameter Reference"
+                    "docs/cli-reference.md: duplicate CLI flag row signature detected in CLI Parameter Reference"
                 )
 
             cli_rs = read_text(repo_root, "crates/vardictrust/src/cli.rs", errors)
@@ -403,11 +520,11 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
                         errors.append(
                             f"crates/vardictrust/src/cli.rs: parsed {len(cli_specs)} Cli fields, expected {n_flags}"
                         )
-                    missing_in_readme = sorted(set(cli_specs) - set(readme_specs))
-                    extra_in_readme = sorted(set(readme_specs) - set(cli_specs))
-                    if missing_in_readme or extra_in_readme:
+                    missing_in_doc = sorted(set(cli_specs) - set(cli_doc_specs))
+                    extra_in_doc = sorted(set(cli_doc_specs) - set(cli_specs))
+                    if missing_in_doc or extra_in_doc:
                         errors.append(
-                            f"README.md vs cli.rs 1:1 CLI flag mismatch: missing_in_readme={missing_in_readme}, extra_in_readme={extra_in_readme}"
+                            f"docs/cli-reference.md vs cli.rs 1:1 CLI flag mismatch: missing_in_doc={missing_in_doc}, extra_in_doc={extra_in_doc}"
                         )
 
     roadmap_text = read_text(repo_root, "ROADMAP.md", errors)
@@ -502,8 +619,10 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         errors,
     )
 
-    # 56-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, & Switches 54-56 synchronization across docs
-    stale_switch_tok = r"(?:`?(?:41|42|48|49|50|51|52|53|54|55)`?|`?(?:43|44|45|46|47)`?)"
+    # 57-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, Switches 54-56, & Switch 57 synchronization across docs
+    stale_switch_tok = (
+        r"(?:`?(?:41|42|48|49|50|51|52|53|54|55)`?|`?(?:43|44|45|46|47)`?)"
+    )
     stale_41_switch_re = (
         rf"(?<![=0-9–-]){stale_switch_tok}\s+`?(?:config::)?(?:CompatProfile|COMPAT_OFF)`?"
         rf"|(?<![=0-9–-]){stale_switch_tok}-switch\b"
@@ -512,7 +631,6 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         rf"|(?<![=0-9–-]){stale_switch_tok}\s+(?:verified\s+)?(?:correctness\s+)?switches\b"
     )
     for compat_doc in (
-        "README.md",
         "ROADMAP.md",
         "AGENTS.md",
         "DIVERGENCES.md",
@@ -531,6 +649,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             "cigar_rescue_anchored_dual_sclip",
             "cigar_mnv_no_plus5_qcliff",
             "somatic_is_noise_indel_strong",
+            "paired_pstd_respects_vcf_filter",
         ):
             require_regex(
                 repo_root,
@@ -544,6 +663,17 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
             compat_doc,
             stale_41_switch_re,
             f"{compat_doc} stale 41–55 CompatProfile switch count (41–55 forbidden; expected {n_switches})",
+            errors,
+        )
+    for stale_only_doc in (
+        "docs/cli-reference.md",
+        "docs/usage.md",
+    ):
+        forbid_regex(
+            repo_root,
+            stale_only_doc,
+            stale_41_switch_re,
+            f"{stale_only_doc} stale 41–55 CompatProfile switch count (41–55 forbidden; expected {n_switches})",
             errors,
         )
     for extra_switch_doc in (
@@ -1027,10 +1157,17 @@ def check_pre_tag_surfaces(
     sh_cnt = len(list((repo_root / "harness" / "tests").glob("test_*.sh")))
     py_cnt = len(list((repo_root / "harness" / "tests").glob("test_*.py")))
     total_self_tests = sh_cnt + py_cnt
-    if sh_cnt != 25 or py_cnt != 14 or total_self_tests != tc["harness_self_tests"]:
+    if (
+        sh_cnt != tc["harness_self_tests_sh"]
+        or py_cnt != tc["harness_self_tests_py"]
+        or total_self_tests != tc["harness_self_tests"]
+    ):
         errors.append(
             f"harness/tests/ has {total_self_tests} scripts ({sh_cnt} .sh + {py_cnt} .py), "
-            f"expected {tc['harness_self_tests']} (25 .sh + 14 .py)"
+            f"expected {tc['harness_self_tests']} "
+            f"({tc['harness_self_tests_sh']} .sh + {tc['harness_self_tests_py']} .py); "
+            "update EXPECTED_TEST_COUNTS, then re-sync docs with "
+            "`python3 harness/sync_evidence_docs.py`"
         )
     require_regex(
         repo_root,
@@ -1039,13 +1176,7 @@ def check_pre_tag_surfaces(
         f"harness/run_self_tests.sh header == v{version}",
         errors,
     )
-    require_regex(
-        repo_root,
-        "harness/run_self_tests.sh",
-        rf"all {tc['harness_self_tests']} harness diagnostic scripts \(25 shell tests\s*\n#\s*and 14 python test suites",
-        f"harness/run_self_tests.sh cites {tc['harness_self_tests']} diagnostic scripts (25 shell + 14 python)",
-        errors,
-    )
+    check_test_counts(repo_root, errors)
 
     # 10. docs/release/vX.Y.Z-pr.md
     require_regex(
@@ -1080,7 +1211,7 @@ def check_pre_tag_surfaces(
     )
     require_regex(
         repo_root,
-        "README.md",
+        "docs/testing/test-matrix-and-ci-audit.md",
         (
             rf"{tc['total_workspace']} automated Cargo workspace tests "
             rf"\({tc['core_lib']} core library tests, "
@@ -1088,22 +1219,16 @@ def check_pre_tag_surfaces(
             rf"{tc['engine_behavior']} engine behavior tests, "
             rf"{tc['amplicon_stream_mem']} amplicon streaming memory tests, "
             rf"{tc['cram_stack']} CRAM stack tests, "
+            rf"{tc['audit_integration']} audit integration tests, "
             rf"{tc['cli_bin']} CLI tests, and "
             rf"{tc['cli_integration']} CLI integration binary tests\)"
         ),
         (
-            f"README.md exact {tc['total_workspace']} test breakdown "
+            f"docs/testing/test-matrix-and-ci-audit.md exact {tc['total_workspace']} test breakdown "
             f"({tc['core_lib']} + {tc['corpus_parity']} + {tc['engine_behavior']} + "
-            f"{tc['amplicon_stream_mem']} + {tc['cram_stack']} + {tc['cli_bin']} + "
+            f"{tc['amplicon_stream_mem']} + {tc['cram_stack']} + {tc['audit_integration']} + {tc['cli_bin']} + "
             f"{tc['cli_integration']})"
         ),
-        errors,
-    )
-    require_regex(
-        repo_root,
-        "README.md",
-        rf"{tc['harness_self_tests']} harness diagnostic self-tests",
-        f"README.md cites {tc['harness_self_tests']} harness diagnostic self-tests",
         errors,
     )
     forbid_regex(
@@ -1157,13 +1282,6 @@ def check_pre_tag_surfaces(
     require_regex(
         repo_root,
         "harness/README.md",
-        rf"{tc['harness_self_tests']} diagnostic test scripts",
-        f"harness/README.md cites {tc['harness_self_tests']} diagnostic test scripts",
-        errors,
-    )
-    require_regex(
-        repo_root,
-        "harness/README.md",
         rf"\b{tc['total_workspace']}\b workspace test",
         f"harness/README.md cites {tc['total_workspace']} workspace tests",
         errors,
@@ -1182,6 +1300,7 @@ def check_pre_tag_surfaces(
         + tc["amplicon_stream_mem"]
         + tc["cram_stack"]
         + tc["cli_integration"]
+        + tc["audit_integration"]
     )
     require_regex(
         repo_root,
@@ -1218,13 +1337,6 @@ def check_pre_tag_surfaces(
         f"test-matrix-and-ci-audit.md §10.1 Step 4 cites engine_behavior ({tc['engine_behavior']} tests) and ({int_suite_total} tests total)",
         errors,
     )
-    require_regex(
-        repo_root,
-        "docs/testing/test-matrix-and-ci-audit.md",
-        rf"{tc['harness_self_tests']} specialized scripts(?:\*\*)? \(25 shell tests and 14 Python unit test suites\)",
-        f"test-matrix-and-ci-audit.md cites {tc['harness_self_tests']} specialized scripts (25 shell + 14 Python)",
-        errors,
-    )
     forbid_regex(
         repo_root,
         "docs/testing/test-matrix-and-ci-audit.md",
@@ -1244,7 +1356,9 @@ def check_pre_tag_surfaces(
 
     # 17. zensical.toml, wiki/Home.md, wiki/_Sidebar.md
     if (repo_root / "mkdocs.yml").exists():
-        errors.append("mkdocs.yml: legacy file must be removed (migrated to zensical.toml)")
+        errors.append(
+            "mkdocs.yml: legacy file must be removed (migrated to zensical.toml)"
+        )
     zensical_text = read_text(repo_root, "zensical.toml", errors)
     if zensical_text:
         nav_entries = parse_zensical_nav_entries(zensical_text)
@@ -1301,7 +1415,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 96-flag / 7-group, 56-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 97-flag / 7-group, 57-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
@@ -1333,6 +1447,7 @@ def check_pre_tag_surfaces(
         + tc["amplicon_stream_mem"]
         + tc["cram_stack"]
         + tc["cli_integration"]
+        + tc["audit_integration"]
     )
     require_regex(
         repo_root,
@@ -1369,11 +1484,13 @@ def check_pre_tag_surfaces(
         f"ci.yml Step 9 summary cites (`{tc['corpus_parity']}` cases)",
         errors,
     )
-    surface_map_rel = ".agents/skills/vardictrust-release/references/version-surface-map.md"
+    surface_map_rel = (
+        ".agents/skills/vardictrust-release/references/version-surface-map.md"
+    )
     require_regex(
         repo_root,
         surface_map_rel,
-        rf"`{tc['total_workspace']}` test breakdown \(`{tc['core_lib']} \+ {tc['corpus_parity']} \+ {tc['engine_behavior']} \+ {tc['amplicon_stream_mem']} \+ {tc['cram_stack']} \+ {tc['cli_bin']} \+ {tc['cli_integration']}`\)",
+        rf"`{tc['total_workspace']}` test breakdown \(`{tc['core_lib']} \+ {tc['corpus_parity']} \+ {tc['engine_behavior']} \+ {tc['amplicon_stream_mem']} \+ {tc['cram_stack']} \+ {tc['audit_integration']} \+ {tc['cli_bin']} \+ {tc['cli_integration']}`\)",
         f"{surface_map_rel} row 11 cites {tc['total_workspace']} test breakdown",
         errors,
     )
@@ -1403,9 +1520,7 @@ def check_pre_tag_surfaces(
     check_scholarly_citation_integrity(repo_root, errors)
 
 
-def check_scholarly_citation_integrity(
-    repo_root: Path, errors: list[str]
-) -> None:
+def check_scholarly_citation_integrity(repo_root: Path, errors: list[str]) -> None:
     """Prevent regression of verified scholarly author names, BioProjects, DOIs, and provenance."""
     checked_files = (
         "CITATION.cff",
@@ -1415,6 +1530,7 @@ def check_scholarly_citation_integrity(
         "UPSTREAM.toml",
         "LICENSE-3RD-PARTY",
         "docs/migration.md",
+        "docs/attribution.md",
         "docs/validation/gcp-study-protocol.md",
         "docs/validation/omnibus-empirical-validation.md",
         "paper/README.md",
@@ -1480,15 +1596,42 @@ def check_scholarly_citation_integrity(
             )
         )
         forbidden_cff_authors = (
-            (("Markovets", "Alena"), "wrong Lai et al. 2016 author name (expected Aleksandra Markovets)"),
-            (("Ahdesmaki", "Miika"), "missing diacritic on Lai et al. 2016 author (expected Miika Ahdesmäki)"),
-            (("Zhu", "Baolin"), "wrong Fang et al. 2021 author name (expected Bin Zhu)"),
-            (("Xu", "Leming"), "wrong Fang et al. 2021 author name (expected Liz Kerrigan)"),
-            (("Chapman", "Lindsay"), "wrong Zook et al. 2020 author name (expected Lesley Chapman)"),
-            (("Gaastra", "Kevin"), "wrong Cleary et al. 2015 author name (expected Kurt Gaastra)"),
-            (("Trigg", "Natalie P."), "wrong Cleary et al. 2015 author name (expected Len Trigg)"),
-            (("Trigg", "Natalie"), "wrong Cleary et al. 2015 author name (expected Len Trigg)"),
-            (("Fiddes", "Ian"), "wrong Cleary et al. 2015 author name (expected Kurt Gaastra / Len Trigg)"),
+            (
+                ("Markovets", "Alena"),
+                "wrong Lai et al. 2016 author name (expected Aleksandra Markovets)",
+            ),
+            (
+                ("Ahdesmaki", "Miika"),
+                "missing diacritic on Lai et al. 2016 author (expected Miika Ahdesmäki)",
+            ),
+            (
+                ("Zhu", "Baolin"),
+                "wrong Fang et al. 2021 author name (expected Bin Zhu)",
+            ),
+            (
+                ("Xu", "Leming"),
+                "wrong Fang et al. 2021 author name (expected Liz Kerrigan)",
+            ),
+            (
+                ("Chapman", "Lindsay"),
+                "wrong Zook et al. 2020 author name (expected Lesley Chapman)",
+            ),
+            (
+                ("Gaastra", "Kevin"),
+                "wrong Cleary et al. 2015 author name (expected Kurt Gaastra)",
+            ),
+            (
+                ("Trigg", "Natalie P."),
+                "wrong Cleary et al. 2015 author name (expected Len Trigg)",
+            ),
+            (
+                ("Trigg", "Natalie"),
+                "wrong Cleary et al. 2015 author name (expected Len Trigg)",
+            ),
+            (
+                ("Fiddes", "Ian"),
+                "wrong Cleary et al. 2015 author name (expected Kurt Gaastra / Len Trigg)",
+            ),
         )
         for pair, desc in forbidden_cff_authors:
             if pair in cff_pairs:
@@ -1600,7 +1743,11 @@ def check_evidence_and_fingerprints(
         expected_names = {jf.name for jf in json_files}
         seen_names = [fname for fname, _ in matches]
         unique_names = set(seen_names)
-        if len(matches) != 16 or len(unique_names) != 16 or unique_names != expected_names:
+        if (
+            len(matches) != 16
+            or len(unique_names) != 16
+            or unique_names != expected_names
+        ):
             dups = sorted({n for n in seen_names if seen_names.count(n) > 1})
             missing = sorted(expected_names - unique_names)
             extra = sorted(unique_names - expected_names)
@@ -1675,11 +1822,16 @@ def check_bioconda_meta_surface(
             errors,
         )
         if bioconda_ver_tuple >= (1, 3, 0):
+            # The pinned recipe describes that release: v1.3.0 shipped 56
+            # switches; Switch 57 (Issue #220) starts with v1.3.1.
+            expected_sw = (
+                EXPECTED_COMPAT_SWITCH_COUNT if bioconda_ver_tuple >= (1, 3, 1) else 56
+            )
             require_regex(
                 repo_root,
                 bioconda_meta_rel,
-                rf"\({EXPECTED_COMPAT_SWITCH_COUNT}\s+switches\)",
-                f"Bioconda meta.yaml description documents ({EXPECTED_COMPAT_SWITCH_COUNT} switches) for 1.3.0+",
+                rf"\({expected_sw}\s+switches\)",
+                f"Bioconda meta.yaml description documents ({expected_sw} switches) for {bioconda_pin_ver}",
                 errors,
             )
             require_regex(
@@ -1734,6 +1886,10 @@ REGISTERED_INTEGRATION_TESTS: dict[str, tuple[str, ...]] = {
         "engine_behavior",
         "amplicon_stream_mem",
         "cram_stack",
+        "audit_alloc",
+        "audit_bam_alloc",
+        "audit_fisher_mem",
+        "cram_tls_mem",
     ),
     "vardictrust": ("profile_smoke", "robustness", "version"),
 }
@@ -1907,7 +2063,10 @@ def main() -> int:
             re.MULTILINE,
         )
         if not ver_m:
-            print("ERROR: could not read [workspace.package].version from Cargo.toml", file=sys.stderr)
+            print(
+                "ERROR: could not read [workspace.package].version from Cargo.toml",
+                file=sys.stderr,
+            )
             return 2
         version = ver_m.group(1)
     elif version.startswith("v") and re.match(rf"^v{SEMVER_RE}$", version):

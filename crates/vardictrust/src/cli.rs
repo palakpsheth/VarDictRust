@@ -112,6 +112,18 @@ fn parse_vcf_pval_token(s: &str) -> Result<(f64, String), String> {
     vardictrust_core::config::parse_vcf_pval_token(s)
 }
 
+/// Parse `-a`/`--amplicon` `"distance:overlap[:ignored...]"` exactly like
+/// `CigarParser.parseCigarWithAmpCase` (`CigarParser.java:1311-1321`):
+/// `split(":")[0]` via `Integer.parseInt` (strict, no whitespace) and
+/// `split[1]` via `Double.parseDouble` (trims surrounding whitespace).
+/// Extra colon fields are ignored. Returns `None` when either field is malformed.
+///
+/// Single grammar source: delegates to [`vardictrust_core::config::parse_amplicon_param`];
+/// `vardictrust_core::run` re-validates `config.amplicon` in `resolve_effective_config`.
+fn parse_amplicon_opt(raw: &str) -> Option<(i32, f64)> {
+    vardictrust_core::config::parse_amplicon_param(raw)
+}
+
 macro_rules! def_vcf_cli_parsers {
     ($(($fn_name:ident, $flag:literal, $ty:ty, $delegate:path)),* $(,)?) => {
         $(
@@ -432,7 +444,9 @@ fn normalize_optional_or_passthrough(
                 return i + 1;
             }
             Some(next) if next.is_empty() => {
-                out.push("-a=10:0.95".to_string());
+                // Preserve the empty value so `-a ""` fails loudly in `to_config`
+                // instead of silently becoming the 10:0.95 default (AGENTS §12).
+                out.push("-a=".to_string());
                 return i + 2;
             }
             Some(next) if next.contains(':') || has_region || i + 2 < args.len() => {
@@ -945,7 +959,7 @@ pub struct Cli {
     #[arg(long = "parity", help_heading = "Core Inputs & Outputs")]
     pub parity: bool,
 
-    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, 'v1.1' [alias: '1.1'] to pin immutable v1.1.0 switches (1..=32; stamps ##VarDictRustCompat=v1.1), 'v1.2' [alias: '1.2'] to pin immutable v1.2.x series switches (1..=53; stamps ##VarDictRustCompat=v1.2), 'v1.3' [alias: '1.3'] to pin v1.3.x series switches (1..=56; stamps ##VarDictRustCompat=v1.3), or 'off' to enable 56 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, sv_downstream_vcf_interop [palakpsheth/VarDictRust#160], tile_span_100k, consensus_n_exempt_with_include_n [palakpsheth/VarDictRust#190], complex_non_conflicting_ref_depth [palakpsheth/VarDictRust#188], pileup_left_align_sort_and_seam [palakpsheth/VarDictRust#190], cigar_rescue_anchored_dual_sclip [palakpsheth/VarDictRust#199], cigar_mnv_no_plus5_qcliff [palakpsheth/VarDictRust#199], and somatic_is_noise_indel_strong [palakpsheth/VarDictRust#199]; stamps ##VarDictRustCompat=off). [default: vardictjava]
+    /// Compatibility profile: 'vardictjava' [aliases: 'vardictjava-1.8.3', '1.8.3'] for 100% v1.8.3 parity, 'v1.1' [alias: '1.1'] to pin immutable v1.1.0 switches (1..=32; stamps ##VarDictRustCompat=v1.1), 'v1.2' [alias: '1.2'] to pin immutable v1.2.x series switches (1..=53; stamps ##VarDictRustCompat=v1.2), 'v1.3' [alias: '1.3'] to pin v1.3 series switches (1..=57; stamps ##VarDictRustCompat=v1.3), or 'off' to enable 57 CompatProfile accuracy/scale/SV/amplicon/consensus-BAM/RNA-splice/VCF/--eqx fixes (including somatic_continue_after_bad_var [joachimwolff/VarDictJava#4], adaptor_all_consensus_dirs [AstraZeneca-NGS/VarDictJava#240], canonical_sv_vcf_anchoring [AstraZeneca-NGS/VarDictJava#398], paired_somatic_amplicon [AstraZeneca-NGS/VarDictJava#378], cigar_strip_outer_hard_clips [AstraZeneca-NGS/VarDictJava#341], strict_vcf_ad_number_r [clintval/vartovcf#101], omit_nonsv_vcf_end [clintval/vartovcf#105], canonical_vcf_gt [clintval/vartovcf#99], mate_overlap_both_strands [Clinical-Genomics/BALSAMIC#1396], canonical_vcf_complex_left_align [AstraZeneca-NGS/VarDictJava#264], somatic_reconcile_split_alleles [clintval/vartovcf#191], indel_only_shift3 [AstraZeneca-NGS/VarDictJava#263], somatic_loh_homozygous_alt [SomaticPostProcessModule.java:238], mnp_exact_right_fold [clintval/vartovcf#160], strict_unspanned_lgins_stitch [AstraZeneca-NGS/VarDictJava#363], consensus_bam_compat [palakpsheth/VarDictRust#96], insertion_hicov_and_local_amp_dp, mnp_cis_haplotype_phasing, complex_indel_and_lgins_concordance, spliced_overhang_and_homopolymer_filter, somatic_multiallelic_loh_rescue, continuous_pstd_qstd, sv_downstream_vcf_interop [palakpsheth/VarDictRust#160], tile_span_100k, consensus_n_exempt_with_include_n [palakpsheth/VarDictRust#190], complex_non_conflicting_ref_depth [palakpsheth/VarDictRust#188], pileup_left_align_sort_and_seam [palakpsheth/VarDictRust#190], cigar_rescue_anchored_dual_sclip [palakpsheth/VarDictRust#199], cigar_mnv_no_plus5_qcliff [palakpsheth/VarDictRust#199], somatic_is_noise_indel_strong [palakpsheth/VarDictRust#199], and paired_pstd_respects_vcf_filter [palakpsheth/VarDictRust#220]; stamps ##VarDictRustCompat=off). [default: vardictjava]
     #[arg(
         long = "compat",
         value_name = "TARGET",
@@ -1056,7 +1070,7 @@ pub struct Cli {
     )]
     pub min_splitreads: Vec<i32>,
 
-    /// Disable the PSTD=0 single-position read filter in single-sample VCF output (ports var2vcf_valid.pl -P 0).
+    /// Disable the PSTD=0 read filter in VCF output (ports var2vcf_valid.pl -P 0; paired mode honors it under --compat=off / Switch 57).
     #[arg(long = "no-pstd-filter", help_heading = "VCF Post-Filtering (var2vcf)")]
     pub no_pstd_filter: bool,
 
@@ -1441,6 +1455,15 @@ pub struct Cli {
     /// Pileup-only mode.
     #[arg(short = 'p', help_heading = "Variant Calling & Quality Thresholds")]
     pub pileup: bool,
+
+    /// Sort `--emit-intermediate -p` rows by Start with split-tile seam holdback,
+    /// without activating `--compat` normalization switches. Simple pileup mode
+    /// only; BED intervals must be contig-grouped, Start-ascending, non-overlapping.
+    #[arg(
+        long = "pileup-sort",
+        help_heading = "Variant Calling & Quality Thresholds"
+    )]
+    pub pileup_sort: bool,
 
     /// Dedup: remove duplicated single-end / PNEXT < 10 reads and unmapped-mate
     /// paired reads (0x1 & 0x8); mapped paired-end reads (PNEXT >= 10) are not
@@ -1937,16 +1960,12 @@ impl Cli {
             .or(base.column_for_chromosome);
 
         let amplicon = if let Some(raw) = self.amplicon.first() {
-            let parsed = if let Some((d_str, o_str)) = raw.split_once(':') {
-                if d_str.parse::<i32>().is_ok() && o_str.parse::<f64>().is_ok() {
-                    raw.clone()
-                } else {
-                    "10:0.95".to_string()
-                }
-            } else {
-                "10:0.95".to_string()
-            };
-            Some(parsed)
+            if parse_amplicon_opt(raw).is_none() {
+                return Err(vardictrust_core::types::VardictError::Parse(format!(
+                    "invalid -a/--amplicon value '{raw}': expected DISTANCE:OVERLAP (e.g. 10:0.95)"
+                )));
+            }
+            Some(raw.clone())
         } else {
             base.amplicon
         };
@@ -2106,6 +2125,7 @@ impl Cli {
             deldupvar: self.deldupvar || base.deldupvar,
             splice: self.splice || base.splice,
             pileup: self.pileup || base.pileup,
+            pileup_sort: self.pileup_sort || base.pileup_sort,
             debug: self.debug || base.debug,
             // ports CmdParser.java:171-176: bare -DP → "OUT"; unknown
             // values silently fall back to "OUT" (only ERR is honored).
@@ -2435,7 +2455,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
 
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 96);
+        assert_eq!(cmd.get_arguments().count(), 97);
         let short_about = cmd
             .get_about()
             .expect("Cli::command() must define short about")
@@ -2458,7 +2478,7 @@ mod tests {
             "expected --compat=off in short help:\n{rendered_help}"
         );
         assert!(
-            rendered_help.contains("56 CompatProfile")
+            rendered_help.contains("57 CompatProfile")
                 && !rendered_help.contains("55 CompatProfile")
                 && !rendered_help.contains("54 CompatProfile")
                 && !rendered_help.contains("53 CompatProfile")
@@ -2474,7 +2494,7 @@ mod tests {
                 && !rendered_help.contains("21 CompatProfile")
                 && !rendered_help.contains("17 CompatProfile")
                 && !rendered_help.contains("13 CompatProfile"),
-            "expected 56 CompatProfile switches in short help:\n{rendered_help}"
+            "expected 57 CompatProfile switches in short help:\n{rendered_help}"
         );
         assert!(
             rendered_help.contains("-h / --header"),
@@ -2482,7 +2502,7 @@ mod tests {
         );
         let rendered_long_help = cmd.render_long_help().to_string();
         assert!(
-            rendered_long_help.contains("56 CompatProfile")
+            rendered_long_help.contains("57 CompatProfile")
                 && !rendered_long_help.contains("55 CompatProfile")
                 && !rendered_long_help.contains("54 CompatProfile")
                 && !rendered_long_help.contains("53 CompatProfile")
@@ -2498,7 +2518,7 @@ mod tests {
                 && !rendered_long_help.contains("21 CompatProfile")
                 && !rendered_long_help.contains("17 CompatProfile")
                 && !rendered_long_help.contains("13 CompatProfile"),
-            "expected 56 CompatProfile switches in long help:\n{rendered_long_help}"
+            "expected 57 CompatProfile switches in long help:\n{rendered_long_help}"
         );
         assert!(
             rendered_long_help.contains("18/18 var2vcf"),
@@ -2646,7 +2666,7 @@ mod tests {
             r"\-\-noise\-model",
             r"\-\-methylation",
             r"\-\-compat=off",
-            "56 CompatProfile",
+            "57 CompatProfile",
             r"\-\-completions",
             r"\-H",
             r"\-h",
@@ -2923,7 +2943,7 @@ mod tests {
         }
 
         // CLI integration: -P truncates float to int, -O accepts float, -x accepts negative,
-        // repeated scalar options use first-wins, -a "" falls back to 10:0.95, -z 0 disables zero_based.
+        // repeated scalar options use first-wins, -a keeps the raw amplicon string, -z 0 disables zero_based.
         let norm = normalize_args(&args(&[
             "-b",
             "a.bam",
@@ -2940,7 +2960,7 @@ mod tests {
             "-m",
             "10",
             "-a",
-            "",
+            "10:0.95",
             "-z",
             "0",
             "regions.bed",
@@ -3011,6 +3031,50 @@ mod tests {
             check_unsupported(&norm_t).unwrap();
             let cfg_t = Cli::try_parse_from(&norm_t).unwrap().to_config().unwrap();
             assert_eq!(cfg_t.trim_bases_after, expected_trim, "argv={trim_argv:?}");
+        }
+    }
+
+    #[test]
+    fn amplicon_value_uses_first_two_colon_fields_like_java() {
+        assert_eq!(parse_amplicon_opt("10:0.5:0.8"), Some((10, 0.5)));
+        assert_eq!(parse_amplicon_opt("10:0.5 "), Some((10, 0.5)));
+        assert!(parse_amplicon_opt("abc").is_none());
+        // Java's Integer.parseInt does not trim, only Double.parseDouble does.
+        assert!(parse_amplicon_opt(" 10:0.5").is_none());
+        assert!(parse_amplicon_opt("10").is_none());
+
+        // Java: `ampliconBasedCalling.split(":")` then `split[0]`/`split[1]`
+        // (`CigarParser.java:1311-1321`); extra colon fields are ignored.
+        let amp_cfg = |raw: &str| {
+            let norm = normalize_args(&args(&[
+                "-b",
+                "a.bam",
+                "-G",
+                "r.fa",
+                "-a",
+                raw,
+                "regions.bed",
+            ]));
+            Cli::try_parse_from(&norm).unwrap().to_config()
+        };
+        assert_eq!(
+            amp_cfg("10:0.5:0.8").unwrap().amplicon.as_deref(),
+            Some("10:0.5:0.8")
+        );
+        // Java's Double.parseDouble trims the overlap field, so a trailing space is valid.
+        assert_eq!(
+            amp_cfg("10:0.5 ").unwrap().amplicon.as_deref(),
+            Some("10:0.5 ")
+        );
+        // Malformed -a must fail loudly instead of silently defaulting to 10:0.95 (AGENTS §12).
+        for bad in ["abc", "", "10", "10:"] {
+            assert!(
+                matches!(
+                    amp_cfg(bad),
+                    Err(vardictrust_core::types::VardictError::Parse(_))
+                ),
+                "-a {bad:?} must fail with VardictError::Parse"
+            );
         }
     }
 
@@ -4344,6 +4408,45 @@ mod tests {
     }
 
     #[test]
+    fn pileup_sort_flag_parses_and_merges() {
+        let parse_cfg = |raw_flags: &[&str]| -> Result<
+            vardictrust_core::config::Config,
+            vardictrust_core::types::VardictError,
+        > {
+            let norm = normalize_args(&args(raw_flags));
+            check_unsupported(&norm)?;
+            let cli = Cli::try_parse_from(&norm)
+                .map_err(|e| vardictrust_core::types::VardictError::Parse(e.to_string()))?;
+            cli.to_config()
+        };
+        let on = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "-p",
+            "--emit-intermediate",
+            "--pileup-sort",
+        ])
+        .expect("valid flags");
+        assert!(on.pileup_sort && on.pileup_sort_enabled());
+        let off = parse_cfg(&[
+            "-G",
+            "ref.fa",
+            "-b",
+            "a.bam",
+            "-R",
+            "chr1:1-10",
+            "-p",
+            "--emit-intermediate",
+        ])
+        .expect("valid flags");
+        assert!(!off.pileup_sort);
+    }
+
+    #[test]
     fn compat_profile_and_vcf_all_alleles_cli_contract() {
         use vardictrust_core::config::{CompatTarget, COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
         use vardictrust_core::types::VardictError;
@@ -4996,7 +5099,7 @@ mod tests {
         use clap::CommandFactory;
         use vardictrust_core::config::{COMPAT_OFF, COMPAT_VARDICTJAVA_1_8_3};
 
-        assert_eq!(Cli::command().get_arguments().count(), 96);
+        assert_eq!(Cli::command().get_arguments().count(), 97);
 
         let parse_cfg = |raw_flags: &[&str]| -> vardictrust_core::config::Config {
             let norm = normalize_args(&args(raw_flags));
@@ -5216,7 +5319,7 @@ mod tests {
 
         // 3. Hidden vardictcpp v2..v4 aliases (--vcfall, --noend, --vcfpass, --vcf) keeping count == 93
         let mut cmd = Cli::command();
-        assert_eq!(cmd.get_arguments().count(), 96);
+        assert_eq!(cmd.get_arguments().count(), 97);
         let short_help = cmd.render_help().to_string();
         let long_help = cmd.render_long_help().to_string();
         for hidden_alias in ["--vcfall", "--noend", "--vcfpass"] {

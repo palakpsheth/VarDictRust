@@ -109,7 +109,7 @@ replacements = [
 ]
 
 if ver_tuple >= (1, 2, 0):
-    n_switches = 56 if ver_tuple >= (1, 3, 0) else (53 if ver_tuple >= (1, 2, 1) else 50)
+    n_switches = 57 if ver_tuple >= (1, 3, 1) else (56 if ver_tuple >= (1, 3, 0) else (53 if ver_tuple >= (1, 2, 1) else 50))
     compat_targets = "--compat=v1.1|v1.2|v1.3|off" if ver_tuple >= (1, 3, 0) else "--compat=v1.1|v1.2|off"
     v12_description = (
         "\\g<1>"

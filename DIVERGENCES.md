@@ -18,12 +18,16 @@ default `--compat=vardictjava` (`--parity`) specification: we either match it ex
 ```
 Verified Parity Baseline (release/v1.3.0, tag v1.3.0, base main 603cb24):
 - Integration Tests:  91 PASS / 1 XFAIL / 0 FAIL / 0 SKIP (100% of valid inputs pass; sole XFAIL is stale fixture [UB-4](docs/upstream-bugs.md#ub-4-hard_clip_casefa-fixture-drift-between-csv-chunks-and-reconstructed-fasta))
-- Core Library Tests: 714 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
-- Total Workspace:    981 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
+- Core Library Tests: 760 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
+- Total Workspace:    1034 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
 - [Tier-2](docs/testing/test-matrix-and-ci-audit.md#tier-2) Sweeps:      17/17 strict MATCH (micro, s1a-s9 all 10 slices, HG008, SEQC2 exome/slices, HG002, Amplicon, 17-mode extended, 18-slice multimodal)
 - [Tier-3](docs/testing/test-matrix-and-ci-audit.md#tier-3) Truth Concordance:  5/5 EQUAL (GIAB HG002 NIST v4.2.1, SEQC2 v1.2.1, GIAB HG008 NIST Draft v0.3, GIAB HG005 NIST v4.2.1, GIAB NA24385 b37 NIST v4.2.1)
 - Scaling Budget:     PASS (4.00x speedup, 1.33x flat RSS scaling across 249 Mbp chromosome 1)
 - Final Acceptance:   8/8 PASS under release engine fingerprint `1bb02714d94ebdaa`
+
+Current Workspace Test Suite (main / pre-v1.3.1):
+- Core Library Tests: 764 PASS / 0 FAIL (`cargo test -p vardictrust-core --lib`)
+- Total Workspace:    1040 PASS / 0 FAIL (`cargo test --workspace` across core, corpus_parity, engine_behavior, amplicon_stream_mem, cram_stack, cli, profile_smoke, robustness, version)
 ```
 
 <a id="the-four-canonical-parity-classes-rewritesbio-5-8-11"></a>
@@ -35,7 +39,7 @@ Verified Parity Baseline (release/v1.3.0, tag v1.3.0, base main 603cb24):
 
 | Class | Designation | Tracked Items | v1.0.x Parity Contract | Roadmap Stance ([`ROADMAP.md`](ROADMAP.md)) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Class A** | **Faithfully Emulated Upstream Quirks** | [**UB-1**](docs/upstream-bugs.md#ub-1--p-spurious-all-zero-record-at-position-00) (`-p` pos-0 row), [**UB-2**](docs/upstream-bugs.md#ub-2--p-null-record-row-cell-formatting-empty-geno-00-bias-empty-flank-seqs) (`-p` null formatting), [**UB-3**](docs/upstream-bugs.md#ub-3-var-row-order-across-positions-follows-hashmap-iteration-order-282-family) (HashMap iteration order via `JavaHashMap`), [**UB-5**](docs/upstream-bugs.md#ub-5-simplemode-structural-variant-split-read-requirement-var2vcf_validpl197-205) (SimpleMode SV split-read filter), [**UB-6**](docs/upstream-bugs.md#ub-6-mate-pair-boundary-parameter-in-mark_dup_sv-structuralvariantsprocessorjava1468) (`markDUPSV` boundary), [**UB-7**](docs/upstream-bugs.md#ub-7-multi-allelic-site-single-winner-collapsing-var2vcf_validpl135-205) (single-winner collapsing) | **Byte-for-byte replication**. VarDictRust output matches VarDictJava v1.8.3 exactly on valid inputs ([AGENTS.md §5](AGENTS.md)). | Default `--compat=vardictjava` (`--parity`) preserves byte parity; opt-in `--compat=v1.1` (`1..=32`, immutable `v1.1.0`), `--compat=v1.2` (`1..=53`, immutable `v1.2.1`), `--compat=v1.3` (`1..=56`, tracking `v1.3` series latest), and rolling `--compat=off` (`CompatProfile`, `56` switches) activate `suppress_pileup_sentinels` (`UB-1`/`UB-2`), `coordinate_sorted_vars` (`UB-3`), `preserve_discordant_svs` (`UB-5`), `mark_dup_sv_inclusive_end` (`UB-6`), `somatic_continue_after_bad_var` (`joachimwolff/VarDictJava#4`), `adaptor_all_consensus_dirs` (`AstraZeneca-NGS/VarDictJava#240`), `canonical_sv_vcf_anchoring` (`AstraZeneca-NGS/VarDictJava#398`; [Danecek et al. 2021](https://doi.org/10.1093/gigascience/giab008), [English et al. 2022](https://doi.org/10.1186/s13059-022-02840-6)), `paired_somatic_amplicon` (`AstraZeneca-NGS/VarDictJava#378`), Wave-5 switches `22`–`32` (`cigar_strip_outer_hard_clips`, `nonnegative_subtracted_means`, `reconcile_strand_and_hq_sums`, `reconcile_rd_vd_dp`, `sanitize_iupac_alt_alleles` [[Cornish-Bowden 1985](https://doi.org/10.1093/nar/13.9.3021)], `sv_respect_min_len`, `pileup_preserve_shifted_ref`, `recompute_vartype_after_adj_complex`, `strict_vcf_ad_number_r`, `omit_nonsv_vcf_end`, and `canonical_vcf_gt`), Wave-6 switches `33`–`38` (`sclip_majority_count_first`, `mate_overlap_both_strands`, `canonical_vcf_complex_left_align` [[Tan et al. 2015](https://doi.org/10.1093/bioinformatics/btv112)], `somatic_reconcile_split_alleles`, `adj_snv_full_sclip_match`, and `indel_only_shift3`), Wave-7 switches `39`–`41` (`somatic_loh_homozygous_alt`, `mnp_exact_right_fold`, and `strict_unspanned_lgins_stitch`), Switch `42` (`consensus_bam_compat` `fgumi`/`fgbio`/`DRAGEN`/`UMI-tools` consensus-BAM/CRAM interop; [Schmitt et al. 2012](https://doi.org/10.1073/pnas.1208715109), [Smith et al. 2017](https://doi.org/10.1101/gr.209601.116), [Nachmanson et al. 2018](https://doi.org/10.1101/gr.235291.118), [Behera et al. 2025](https://doi.org/10.1038/s41587-024-02382-1)), Wave-8 switches `43`–`48` (`insertion_hicov_and_local_amp_dp`, `mnp_cis_haplotype_phasing`, `complex_indel_and_lgins_concordance`, `spliced_overhang_and_homopolymer_filter`, `somatic_multiallelic_loh_rescue`, and `continuous_pstd_qstd` [[Welford 1962](https://doi.org/10.1080/00401706.1962.10490022), [Chan et al. 1983](https://doi.org/10.1080/00031305.1983.10483115)]), Switch `49` (`sv_downstream_vcf_interop`), Switch `50` (`tile_span_100k` `100 kbp` dynamic-halo auto-tiling), Switch `51` (`consensus_n_exempt_with_include_n` `#190` keeping consensus-`'N'` `NM`/clipping exemption active under `-K`), Switch `52` (`complex_non_conflicting_ref_depth` `#188` coalesced per-tile non-conflicting `M_conflict` Complex/MNV reference-depth sweep), Switch `53` (`pileup_left_align_sort_and_seam` `#190` `-p` pileup left-alignment, monotonic `Start` sort, and split-tile seam dedup), Switch `54` (`cigar_rescue_anchored_dual_sclip` `#199`/`AstraZeneca-NGS/VarDictJava#362` anchored `>= 25 bp` & `>= 50%` bilateral soft-clip rescue), Switch `55` (`cigar_mnv_no_plus5_qcliff` `#199` removing the `+5.0` Phred cliff on *cis*-MNV extension), and Switch `56` (`somatic_is_noise_indel_strong` `#199` promoting concrete non-symbolic `is_noise`-zeroed normal somatic indels/complex calls to `StrongSomatic`), while `--vcf-all-alleles` (`--all-alleles` / `--vcfall`) resolves `UB-7`, `--hotspot` (`Policy B`, `INFO/HOTSPOT`; [Chang et al. 2016](https://doi.org/10.1038/nbt.3391), [Chang et al. 2018](https://doi.org/10.1158/2159-8290.CD-17-0321), [Gao et al. 2017](https://doi.org/10.1186/s13073-016-0393-x), [Griffith et al. 2017](https://doi.org/10.1038/ng.3774), [Landrum et al. 2020](https://doi.org/10.1093/nar/gkz972), [Ainscough et al. 2016](https://doi.org/10.1038/nmeth.4000), [Jaiswal et al. 2014](https://doi.org/10.1056/NEJMoa1408617), [Bick et al. 2020](https://doi.org/10.1038/s41586-020-2819-2), [Vlasschaert et al. 2023](https://doi.org/10.1182/blood.2022018825)) rescues curated somatic hotspot alleles, `--orientation-bias` (`NetAsym` MAP EM & fixed `F1R2`/`F2R1`; [Costello et al. 2013](https://doi.org/10.1093/nar/gks1443), [Chen et al. 2017](https://doi.org/10.1126/science.aai8690), [Benjamin et al. 2019](https://doi.org/10.1101/861054), [Alexandrov et al. 2020](https://doi.org/10.1038/s41586-020-1943-3), [Xiao et al. 2021](https://doi.org/10.1038/s41587-021-00994-5), [Zhang et al. 2022](https://doi.org/10.1186/s13059-022-02709-8)) filters low-AF FFPE/8-oxoG strand-orientation artifacts, `--noise-model` ([Prentice 1986](https://doi.org/10.1080/01621459.1986.10478275), [Wenger et al. 2019](https://doi.org/10.1038/s41587-019-0217-9), [Sereika et al. 2022](https://doi.org/10.1038/s41592-022-01539-7)) filters sub-ceiling polymer-stutter indels, and `--methylation` ([Li 2018](https://doi.org/10.1093/bioinformatics/bty191), [Martin et al. 2016](https://doi.org/10.1101/085050), [Holt et al. 2024](https://doi.org/10.1093/bioinformatics/btae042)) annotates cis-CpG 5mC+5hmC fractions. |
+| **Class A** | **Faithfully Emulated Upstream Quirks** | [**UB-1**](docs/upstream-bugs.md#ub-1--p-spurious-all-zero-record-at-position-00) (`-p` pos-0 row), [**UB-2**](docs/upstream-bugs.md#ub-2--p-null-record-row-cell-formatting-empty-geno-00-bias-empty-flank-seqs) (`-p` null formatting), [**UB-3**](docs/upstream-bugs.md#ub-3-var-row-order-across-positions-follows-hashmap-iteration-order-282-family) (HashMap iteration order via `JavaHashMap`), [**UB-5**](docs/upstream-bugs.md#ub-5-simplemode-structural-variant-split-read-requirement-var2vcf_validpl197-205) (SimpleMode SV split-read filter), [**UB-6**](docs/upstream-bugs.md#ub-6-mate-pair-boundary-parameter-in-mark_dup_sv-structuralvariantsprocessorjava1468) (`markDUPSV` boundary), [**UB-7**](docs/upstream-bugs.md#ub-7-multi-allelic-site-single-winner-collapsing-var2vcf_validpl135-205) (single-winner collapsing) | **Byte-for-byte replication**. VarDictRust output matches VarDictJava v1.8.3 exactly on valid inputs ([AGENTS.md §5](AGENTS.md)). | Default `--compat=vardictjava` (`--parity`) preserves byte parity; opt-in `--compat=v1.1` (`1..=32`, immutable `v1.1.0`), `--compat=v1.2` (`1..=53`, immutable `v1.2.1`), `--compat=v1.3` (`1..=57`, tracking `v1.3` series latest), and rolling `--compat=off` (`CompatProfile`, `56` switches) activate `suppress_pileup_sentinels` (`UB-1`/`UB-2`), `coordinate_sorted_vars` (`UB-3`), `preserve_discordant_svs` (`UB-5`), `mark_dup_sv_inclusive_end` (`UB-6`), `somatic_continue_after_bad_var` (`joachimwolff/VarDictJava#4`), `adaptor_all_consensus_dirs` (`AstraZeneca-NGS/VarDictJava#240`), `canonical_sv_vcf_anchoring` (`AstraZeneca-NGS/VarDictJava#398`; [Danecek et al. 2021](https://doi.org/10.1093/gigascience/giab008), [English et al. 2022](https://doi.org/10.1186/s13059-022-02840-6)), `paired_somatic_amplicon` (`AstraZeneca-NGS/VarDictJava#378`), Wave-5 switches `22`–`32` (`cigar_strip_outer_hard_clips`, `nonnegative_subtracted_means`, `reconcile_strand_and_hq_sums`, `reconcile_rd_vd_dp`, `sanitize_iupac_alt_alleles` [[Cornish-Bowden 1985](https://doi.org/10.1093/nar/13.9.3021)], `sv_respect_min_len`, `pileup_preserve_shifted_ref`, `recompute_vartype_after_adj_complex`, `strict_vcf_ad_number_r`, `omit_nonsv_vcf_end`, and `canonical_vcf_gt`), Wave-6 switches `33`–`38` (`sclip_majority_count_first`, `mate_overlap_both_strands`, `canonical_vcf_complex_left_align` [[Tan et al. 2015](https://doi.org/10.1093/bioinformatics/btv112)], `somatic_reconcile_split_alleles`, `adj_snv_full_sclip_match`, and `indel_only_shift3`), Wave-7 switches `39`–`41` (`somatic_loh_homozygous_alt`, `mnp_exact_right_fold`, and `strict_unspanned_lgins_stitch`), Switch `42` (`consensus_bam_compat` `fgumi`/`fgbio`/`DRAGEN`/`UMI-tools` consensus-BAM/CRAM interop; [Schmitt et al. 2012](https://doi.org/10.1073/pnas.1208715109), [Smith et al. 2017](https://doi.org/10.1101/gr.209601.116), [Nachmanson et al. 2018](https://doi.org/10.1101/gr.235291.118), [Behera et al. 2025](https://doi.org/10.1038/s41587-024-02382-1)), Wave-8 switches `43`–`48` (`insertion_hicov_and_local_amp_dp`, `mnp_cis_haplotype_phasing`, `complex_indel_and_lgins_concordance`, `spliced_overhang_and_homopolymer_filter`, `somatic_multiallelic_loh_rescue`, and `continuous_pstd_qstd` [[Welford 1962](https://doi.org/10.1080/00401706.1962.10490022), [Chan et al. 1983](https://doi.org/10.1080/00031305.1983.10483115)]), Switch `49` (`sv_downstream_vcf_interop`), Switch `50` (`tile_span_100k` `100 kbp` dynamic-halo auto-tiling), Switch `51` (`consensus_n_exempt_with_include_n` `#190` keeping consensus-`'N'` `NM`/clipping exemption active under `-K`), Switch `52` (`complex_non_conflicting_ref_depth` `#188` coalesced per-tile non-conflicting `M_conflict` Complex/MNV reference-depth sweep), Switch `53` (`pileup_left_align_sort_and_seam` `#190` `-p` pileup left-alignment, monotonic `Start` sort, and split-tile seam dedup), Switch `54` (`cigar_rescue_anchored_dual_sclip` `#199`/`AstraZeneca-NGS/VarDictJava#362` anchored `>= 25 bp` & `>= 50%` bilateral soft-clip rescue), Switch `55` (`cigar_mnv_no_plus5_qcliff` `#199` removing the `+5.0` Phred cliff on *cis*-MNV extension), and Switch `56` (`somatic_is_noise_indel_strong` `#199` promoting concrete non-symbolic `is_noise`-zeroed normal somatic indels/complex calls to `StrongSomatic`), while `--vcf-all-alleles` (`--all-alleles` / `--vcfall`) resolves `UB-7`, `--hotspot` (`Policy B`, `INFO/HOTSPOT`; [Chang et al. 2016](https://doi.org/10.1038/nbt.3391), [Chang et al. 2018](https://doi.org/10.1158/2159-8290.CD-17-0321), [Gao et al. 2017](https://doi.org/10.1186/s13073-016-0393-x), [Griffith et al. 2017](https://doi.org/10.1038/ng.3774), [Landrum et al. 2020](https://doi.org/10.1093/nar/gkz972), [Ainscough et al. 2016](https://doi.org/10.1038/nmeth.4000), [Jaiswal et al. 2014](https://doi.org/10.1056/NEJMoa1408617), [Bick et al. 2020](https://doi.org/10.1038/s41586-020-2819-2), [Vlasschaert et al. 2023](https://doi.org/10.1182/blood.2022018825)) rescues curated somatic hotspot alleles, `--orientation-bias` (`NetAsym` MAP EM & fixed `F1R2`/`F2R1`; [Costello et al. 2013](https://doi.org/10.1093/nar/gks1443), [Chen et al. 2017](https://doi.org/10.1126/science.aai8690), [Benjamin et al. 2019](https://doi.org/10.1101/861054), [Alexandrov et al. 2020](https://doi.org/10.1038/s41586-020-1943-3), [Xiao et al. 2021](https://doi.org/10.1038/s41587-021-00994-5), [Zhang et al. 2022](https://doi.org/10.1186/s13059-022-02709-8)) filters low-AF FFPE/8-oxoG strand-orientation artifacts, `--noise-model` ([Prentice 1986](https://doi.org/10.1080/01621459.1986.10478275), [Wenger et al. 2019](https://doi.org/10.1038/s41587-019-0217-9), [Sereika et al. 2022](https://doi.org/10.1038/s41592-022-01539-7)) filters sub-ceiling polymer-stutter indels, and `--methylation` ([Li 2018](https://doi.org/10.1093/bioinformatics/bty191), [Martin et al. 2016](https://doi.org/10.1101/085050), [Holt et al. 2024](https://doi.org/10.1093/bioinformatics/btae042)) annotates cis-CpG 5mC+5hmC fractions. |
 | **Class B** | **Accepted Divergences by Design** | **`.fai` contig lengths** (fixes [`AstraZeneca-NGS/VarDictJava#320`](https://github.com/AstraZeneca-NGS/VarDictJava/issues/320); `##source=VarDict_v1.8.2` retained verbatim for byte parity), **CLI arg splitting, consolidated `var2vcf` `--vcf-*` overrides (`defined()` zero semantics vs legacy `-f 0` parity), & ergonomics** (`-f 0.001`, `--amplicon-single-primer`/`-sp`, `--output`, `--tbi`/`--csi`, `--no-end`/`--noend`, `--pass-only`/`--vcfpass`, `--paired-strict`, `--vcf-all-alleles`/`--all-alleles`/`--vcfall`, `--hotspot[=FILE\|builtin\|builtin-solid\|builtin-heme[:MIN_AF:MIN_VD]]`, `--orientation-bias[=MAX_AF:MIN_SOB:MAX_OBP\|learn[:MAX_FDR]\|annotate\|off]`, `--noise-model[=MAX_ERRP\|annotate\|off]`, `--methylation`, `--vcf`, `--vcf-pval`, `--min-splitreads`, `--no-pstd-filter`, `--vcf-af`, `--vcf-min-depth`, `--vcf-min-vd`, `--vcf-qmean`, `--vcf-mapq`, `--vcf-pmean`, `--vcf-sn`, `--vcf-max-nm`, `--vcf-gt-freq`, `--vcf-msi`, `--vcf-cluster-dist`, `--stats-json`, `--parity`, `--compat=vardictjava\|v1.1\|v1.2\|v1.3\|off`, `--preset=wgs\|wes\|amplicon\|ctdna\|hifi\|ont`, `--completions`, `--manpage`, `-VS SILENT\|LENIENT`, `RAYON_NUM_THREADS`), **Splice-mode stdout order** | **Functional variant record parity**. Default variant records and `##source=VarDict_v1.8.2` match upstream byte-for-byte; deviations confined strictly to `.fai` contig headers, explicit opt-in CLI flags, or sorted `-i` stdout order. | Permanent design standards; opt-in flags off by default. |
 | **Class C** | **Crash-Resilience & Robustness** | [**PR #402**](https://github.com/AstraZeneca-NGS/VarDictJava/pull/402) `modifyCigar` negative match length, [**Issue #187**](https://github.com/AstraZeneca-NGS/VarDictJava/issues/187) missing index fail-fast, [**Issue #393**](https://github.com/AstraZeneca-NGS/VarDictJava/issues/393) missing `.fai` contig & out-of-bounds BED/region coordinates past `.fai` contig end fail-fast (`VardictError::Parse`), [**VarDict #172**](https://github.com/AstraZeneca-NGS/VarDict/issues/172) `'` apostrophes in BED column 4 region/gene names (`3'_UTR`, native TSV/VCF handling without R `read.table` quote truncation), [**Issues #197 / #384**](https://github.com/AstraZeneca-NGS/VarDictJava/issues/197) bounded halo tiling (1.98 GiB peak RSS across the full 249 Mbp chromosome in the 3-run median certified series, 1.33× flat RSS ratio vs 10 Mbp) | **Zero crash, zero panic** (`#![forbid(unsafe_code)]`). Produces identical output on valid inputs; safely skips/recovers or fails fast on malformed inputs. | Permanent engine baseline; opt-in `--compat=off` (`CompatProfile::cigar_homopolymer_merge`) repairs `PR #402` homopolymer multi-indel CIGAR topology. |
 | **Class D** | **Known Non-Bugs / Upstream Flaws (incl. environmental UB-8)** | [**UB-4**](docs/upstream-bugs.md#ub-4-hard_clip_casefa-fixture-drift-between-csv-chunks-and-reconstructed-fasta) (`hard_clip_case.fa` conflicting CSV reference chunks; pinned SHA-256 `96abe5...`), **GRCh37.fa** Colo829 chr20 all-N fixture drift | **Proven parity vs live Java oracle**. Confirmed that live Java under same inputs produces 100% byte-identical output (0 diffs). Cryptographically pinned in [`harness/integration_xfail.tsv`](harness/integration_xfail.tsv). | Documented permanent fixture artifacts; tracked as verified `XFAIL` in the 91/1 corpus. |
@@ -57,7 +61,7 @@ When `process_deletion` handles a deletion followed by an insertion (`is_next_in
 it extends the variant description by scanning the subsequent match region for mismatches.
 The extension uses `vext` (default 2) to stop after N consecutive matches.
 
-**Historical Divergence:** Early in the port, Rust extended further into the match region on the stale `hard_clip_case.fa` fixture before live-oracle verification isolated UB-4 and the `find_inv_sub` / `merge_sclip` / `findMM5` root causes below.
+**Historical Divergence:** Early in the port, Rust extended further into the match region on the stale `hard_clip_case.fa` fixture. Live-oracle verification then isolated UB-4 and the `find_inv_sub` / `merge_sclip` / `findMM5` root causes below.
 
 ### Affected Tests
 
@@ -108,7 +112,7 @@ Instrumented Java ToVarsBuilder showed Java had a **T SNV at 62360386 with
 varsCount=2, hq=2** that Rust did NOT retain (pre-fix Rust non-insertion at 62360386:
 C cnt=50/hicnt=45, A cnt=1/hicnt=0; no T). The missing T's hicnt=2 was the entire
 hicov gap. The 2 T reads (tumor BAM, chrom `20`, both qual 37 / MAPQ 60,
-non-duplicate, surviving `-F 0x700`): `A00130:81:HFFWLDSXX:2:1307:7563:3662`
+non-duplicate, surviving `-F 0x700`): `A00130:81:HFFWLDSXX:2:1307:7603:3662`
 (pos 62360262, `140M11S`, T at qpos124) and `A00130:81:HFFWLDSXX:3:2520:15374:21136`
 (pos 62360380, `150M`, NM=3, T at qpos6).
 
@@ -150,7 +154,7 @@ Closed across commits `a7870b4`, `c0f36a6`, and `8fda935`, plus `-p` null-record
 
 RESOLVED across all 5 listed cases (4 closed directly here and the 5th closed in Category 11):
 
-- The three Colo829 cases (chr1 755917-756517, chr10 1368753-1369353,
+- The three Colo829 cases (chr1 755917-760517, chr10 1368753-1369353,
   chr10 684892-685492) were fixed by live `merge_sclip` partial-pipeline
   soft-clip sharing (commits `a7870b4` and `c0f36a6`), not by realignlgdel consensus changes.
   Re-verified MATCH at commit `c0f36a6`.
@@ -180,14 +184,14 @@ The 5' section of `realignlgdel` creates deletions from soft clips. It:
 2. Searches for breakpoint via `find_bp` (within indel_size=50) or `find_match` (SEED=17)
 3. Creates deletion variant and absorbs matching 3' soft clip (no min_reads gate on 3' clip)
 
-**Initial Hypothesis (Superseded):** Our `find_conseq` produced an 11bp consensus at position 756260
+**Initial Hypothesis (Superseded):** Our `find_conseq` produced an 11bp consensus at position 760260
 in the Colo829 tumor BAM (2 reads, 7S and 11S), failing both `find_bp` and `find_match` (11 < SEED=17).
 Subsequent tracing showed the Colo829 cases instead came from overlapping partial-pipeline soft-clip
 accumulation (`merge_sclip`, commits `a7870b4` and `c0f36a6`).
 
 ### Affected Tests (all now MATCH)
 
-- `Somatic;hg19.fa;Colo829-18_S3-sort.bam-Colo829-19_S4-sort.bam;chr1;755917-756517;`
+- `Somatic;hg19.fa;Colo829-18_S3-sort.bam-Colo829-19_S4-sort.bam;chr1;755917-760517;`
 - `Somatic;hg19.fa;Colo829-18_S3-sort.bam-Colo829-19_S4-sort.bam;chr10;1368753-1369353;`
 - `Somatic;hg19.fa;Colo829-18_S3-sort.bam-Colo829-19_S4-sort.bam;chr10;684892-685492;`
 - `Somatic;hg19.fa;HCC2218_BL_realigins.bam-HCC2218_C_realigins.bam;chrX;7811670-7811868;-f0.001;`
@@ -195,12 +199,12 @@ accumulation (`merge_sclip`, commits `a7870b4` and `c0f36a6`).
 
 ### Historical Investigation Notes (Superseded)
 
-- Normal BAM creates "-40^CACTA" at 756220 from read with CIGAR `68M9D5M26D77M` (pileup)
-- Tumor BAM has NO such read; Java trace confirmed tumor's realigndel only processes 35D at 756286/756278
-- **Java trace finding:** The "-40^CACTA" at 756220 appeared initially only in the normal BAM's
+- Normal BAM creates "-40^CACTA" at 760220 from read with CIGAR `68M9D5M26D77M` (pileup)
+- Tumor BAM has NO such read; Java trace confirmed tumor's realigndel only processes 35D at 760286/760278
+- **Java trace finding:** The "-40^CACTA" at 760220 appeared initially only in the normal BAM's
   realigndel while Java's final output showed tumor VD=2, STATUS=Germline via shared partial-pipeline
   soft-clip accumulation (`merge_sclip`) and `combineAnalysis`.
-- 5' soft clip at 756260: count=2, consensus="ATCACACCTAG" (11bp) (`find_bp` / `find_match` / `realignlgins` all skipped as expected).
+- 5' soft clip at 760260: count=2, consensus="ATCACACCTAG" (11bp) (`find_bp` / `find_match` / `realignlgins` all skipped as expected).
 
 ### Resolution Summary
 
@@ -438,20 +442,20 @@ Implemented `end_is_variant2: bool` on `SomaticVariant` in commit `b3e2c38` (tru
 
 ---
 
-## Category 8: Duplicate INV with Different Insertion Sequences (20201754) — RESOLVED
+## Category 8: Duplicate INV with Different Insertion Sequences (20201760) — RESOLVED
 
 > **Status: RESOLVED (commit `676d6c6` + latent `find_inv_sub` parity fixes).** Historical investigation log preserved below for provenance.
 
 ### Root Cause (Historical Investigation Log)
 
-Rust outputs TWO INV variants at position 20201754 (both display as `T/<INV303>`),
+Rust outputs TWO INV variants at position 20201760 (both display as `T/<INV303>`),
 while Java outputs ONE. The two Rust variants have different insertion sequences:
 - Variant 1: `-303^CTACTTGTTTGGGGGCTATTATTTAATTGGAAACAAGTG...<inv203>...` (extra 39-base prefix)
 - Variant 2: `-303^TCACTTGTTTCC...<inv203>...`
 
 Key difference: Java's SV info is `3-0-0` (pairs=0, clusters=0), meaning Java's
 find_inv_sub does NOT process this INV. Rust's SV info is `6-2-1` (pairs=2, clusters=1),
-meaning Rust's find_inv_sub DOES process it. The detection mechanism differs — Java
+meaning Rust's find_inv_sub DOES process it. The detection mechanism differs. Java
 detects this INV only via a splits-only path (likely realignlgdel), while Rust also
 detects it via find_inv_sub.
 
@@ -469,9 +473,9 @@ why Rust builds two consensus sequences (two soft-clip clusters survive) where J
 builds one — likely a difference in which soft-clip clusters qualify (cnt/used/consensus
 length ≥17) or how `find_conseq`/`find_match_rev` resolves the breakpoint.
 
-**Java `-y` pinpoints it:** Java's `findINVsub` produces exactly ONE INV at 20201754
+**Java `-y` pinpoints it:** Java's `findINVsub` produces exactly ONE INV at 20201760
 — consensus `-303^TCACTTGTTTCCAATTAAATAATAGCCCCCAAACAAGTAGCTCATATGAT<inv203>...`,
-Cnt:3 (the "Found INV: 20201754 BP: 20202056 Cov: 109 109 ... EXTRA:" trace). Rust
+Cnt:3 (the "Found INV: 20201760 BP: 20202056 Cov: 109 109 ... EXTRA:" trace). Rust
 produces that SAME variant PLUS an extra `-303^CTACTTGTTTGGGGGCTATT...<inv203>`
 variant. So the fix is narrow: find why Rust's `find_inv_sub` processes one additional
 soft-clip cluster that Java's `findINVsub` skips — a difference in the consensus-length,
@@ -481,54 +485,54 @@ yielding the `CTACTTGTTTGGGGGCTATT` consensus and compare its seq/bp/mlen agains
 Java gate.
 
 **Rust `INVSUB_TRACE` result:** the extra `CTACTTGTTTGGGGGCTATT` variant is created by
-`find_inv_sub` from svfinv5 (svref_idx=0, dir=1, softp=20201754, bp=20202056, len=303,
+`find_inv_sub` from svfinv5 (svref_idx=0, dir=1, softp=20201760, bp=20202056, len=303,
 mlen=520, cnt=2). It PASSES Rust's gate (303/520 = 0.58 < 1.5), and Java's identical gate
 (line 627) would also pass it — so Java skips this cluster EARLIER, via the `used` flag
 set by a prior INV detection across the four ordered `findINVsub` calls (svfinv5, svrinv5,
 svfinv3, svrinv3), or a clustering count difference (Java may cluster cnt<2 here). The
 Java-matching `TCACTTGTTTCC` variant is produced by a SEPARATE Rust path (not find_inv_sub).
 Fix direction: reproduce Java's cross-call used-marking order so the svfinv5 cluster at
-20201754 is already `used` when `find_inv_sub` reaches it (or match the cluster cnt that
+20201760 is already `used` when `find_inv_sub` reaches it (or match the cluster cnt that
 Java computes for it).
 
 **Ordering narrowed further:** Java `findINV()` calls `findINVsub`×4 FIRST (lines
 481-484) and the 5'×5' nested loop AFTER (1138+) — the SAME order as Rust
 (`find_inv_sub` at sv.rs:1237-1265 before the 5'×5' loop at 2631+). So the nested
-loop's `invf5.used = true` (sv.rs:2714, matching Java 1196) runs AFTER `find_inv_sub`
+loop's `invf5.used = true` (sv.rs:2760, matching Java 1196) runs AFTER `find_inv_sub`
 and cannot block it. The 5'×5' pairing conditions match Java exactly (DISCPAIRQUAL>35,
-cnt+rcnt>minr+5, is_overlap). Therefore the svfinv5[20201754] cluster must already be
+cnt+rcnt>minr+5, is_overlap). Therefore the svfinv5[20201760] cluster must already be
 marked `used` by **`findDEL`** (Java line 111, which runs before `findINV` at 115) via
 `markSV`/`is_best_sv_used`. The fix is to find why Rust's `find_del` (or the
-`mark_sv`/`is_best_sv_used` flow) does not mark the svfinv5 cluster at 20201754 used
+`mark_sv`/`is_best_sv_used` flow) does not mark the svfinv5 cluster at 20201760 used
 before `find_inv_sub` reaches it — trace `mark_sv` calls in `find_del` for positions
-overlapping 20201754 in both implementations.
+overlapping 20201760 in both implementations.
 
 **ROOT CAUSE (final):** `find_del` only marks deletion structures (svfdel/svrdel — Java
 markSV at 228/299/391/464), NOT INV clusters, so the used-marking hypothesis is wrong.
 The actual cause is a **soft-clip consensus difference**: the SAME `findINVsub(svfinv5)`
-at softp=20201754 builds Java consensus `TCACTTGTTTCCAATTAAATAATAGCCCCCAAACAAGT...` but
+at softp=20201760 builds Java consensus `TCACTTGTTTCCAATTAAATAATAGCCCCCAAACAAGT...` but
 Rust builds `CTACTTGTTTGGGGGCTATTATTTAATTGGAAACAAGTG` + that same Java consensus (i.e.
 the Java consensus with an extra ~39-base prefix). So Rust's soft-clip cluster at
-20201754 yields a LONGER `find_conseq` consensus than Java's — Rust includes extra
+20201760 yields a LONGER `find_conseq` consensus than Java's — Rust includes extra
 reads in the cluster or extends the consensus further. The fix is in the soft-clip
-clustering / `find_conseq` for the 20201754 cluster (compare which reads populate
-`soft_clips_5_end[20201754]` / `svfinv5` and how `find_conseq` builds the consensus in
+clustering / `find_conseq` for the 20201760 cluster (compare which reads populate
+`soft_clips_5_end[20201760]` / `svfinv5` and how `find_conseq` builds the consensus in
 both implementations).
 
 **Bottom layer:** `Sclip.nt` is `BTreeMap<i32, BTreeMap<u8,i32>>` — sorted, matching
 Java's `TreeMap<Character,Integer>` (same A<C<G<T iteration order), so the consensus
 difference is NOT from map iteration/tie-breaking. The longer Rust consensus therefore
-comes from **different reads populating the soft-clip cluster at 20201754** — the
+comes from **different reads populating the soft-clip cluster at 20201760** — the
 divergence is one level deeper, in pileup soft-clip clustering (which reads are grouped
-into `soft_clips_5_end[20201754]` and how their clipped sequences populate `nt`). Next
-step: dump the reads/`nt` counts in `soft_clips_5_end[20201754]` in both implementations
+into `soft_clips_5_end[20201760]` and how their clipped sequences populate `nt`). Next
+step: dump the reads/`nt` counts in `soft_clips_5_end[20201760]` in both implementations
 and find the read(s) Rust includes that Java excludes (or vice versa) — likely a
 difference in how soft clips are assigned to a position during `add_variation`/pileup.
 
 ### RESOLVED: Java findINVsub Early Return
 
 After initial soft-clip tracking fixes the case had collapsed to a single differing record
-(`T/<INV303>` @20201754: Rust DP=92/SV=`3-2-1` vs Java DP=109/SV=`3-0-0`; desc and
+(`T/<INV303>` @20201760: Rust DP=92/SV=`3-2-1` vs Java DP=109/SV=`3-0-0`; desc and
 splits already matched). Read-level dumps of the four INV cluster lists via an
 instrumented-Java classpath override (`javac` of an isolated temporary source copy shadowing
 `VarDict-1.8.3.jar`) showed:
@@ -540,9 +544,9 @@ instrumented-Java classpath override (`javac` of an isolated temporary source co
   cluster is NEVER considered by any findINVsub call.
 - Rust's `find_inv_sub` looped through ALL clusters. It reached `20201601`, took the
   softp==0 scan branch (SC3@20201755, varsCount=3), built the SAME `-303^...<inv303>`
-  INV at softp=20201754 that Java's *nested* loop later builds, marked the soft clips
+  INV at softp=20201760 that Java's *nested* loop later builds, marked the soft clips
   used, and stamped `sv.pairs += 2 / sv.clusters += 1` plus
-  `refCoverage[20201754] = refCoverage[20201753] (=92)`.
+  `refCoverage[20201760] = refCoverage[20201753] (=92)`.
 - Java's record instead comes from the nested 3' loop ("Found INV:" trace, Cov: 109 109,
   Cnt: 3) which sets `pairs+=0/clusters+=0` and `incCnt(cov)+max(cov(bp))=109`.
 
@@ -555,8 +559,8 @@ resolved by the same fix.
 
 ### Latent Divergences (Resolved)
 
-Rust-only behaviors in the `find_inv_sub` path with no counterpart in Java's
-findINVsub were investigated and eliminated:
+We investigated and eliminated the Rust-only behaviors in the `find_inv_sub`
+path that have no counterpart in Java's findINVsub:
 
 1. **mark_sv×4 sweep + shifted-softp used-marking in the find_inv_sub success
    path** — Rust marked the soft clip at the (side-swapped/shifted) `softp`
@@ -758,8 +762,8 @@ TumorA.StrongLOH and Colo829.MissedStrongLoh do not regress; corpus 87/5 → 88/
 ### The real root cause of the old regression (supersedes the realignlgdel theory)
 
 The hypothesized "combined-pipeline realignment fidelity gap" **does not exist**.
-Instrumented runs + oracle `-y` traces prove Rust's combined pipeline reproduces
-every traced variant, at exactly the keys Java looks up:
+Instrumented runs and oracle `-y` traces prove that Rust's combined pipeline
+reproduces every traced variant at exactly the keys Java looks up:
 
 | Variant | Java iteration key (`Start Combine`) | Rust combined-pipeline key | Verdict both |
 |---|---|---|---|
@@ -836,7 +840,7 @@ field (splits-pairs-clusters) differences:
 
 **RESOLVED (commit `676d6c6`):** both symptoms on this case are fixed and the case
 matches end-to-end (both -f0.001 variants). The pairs -1 was the spurious own-MAPQ<15
-filter (commit `676d6c6`). The splits over-count + duplicate INV at 20201754/20229671
+filter (commit `676d6c6`). The splits over-count + duplicate INV at 20201760/20229671
 was Rust's `find_inv_sub` continuing past its first success where Java's findINVsub
 returns (`StructuralVariantsProcessor.java:675`) — see Category 8 "RESOLVED".
 The remaining FAILs on other NA24385 chr20 cases (38386265, 44885701) were extra
@@ -1019,7 +1023,7 @@ under UB-4).
    start, "-<dellen>")`) and derive the printed `.var` start as key−1 via the
    anchor-base prepend (ToVarsBuilder.java:735-739: `refallele =
    ref[position-1]; startPosition--`). The SNV `T>A` sits at map key 20202875.
-   Registration is IDENTICAL in both engines — this is not a registration bug.
+   Registration is IDENTICAL in both engines. This is not a registration bug.
 2. Within one position key the engines agree exactly: Java `sortVariants`
    (ToVarsBuilder.java:298-310: meanQuality×positionCoverage desc, then
    descriptionString asc) is ported verbatim (`tovars.rs sort_variants`). The
@@ -1043,7 +1047,7 @@ most a one-record VCF difference per such locus (known instance: this one).
 Upstream issue draft: consolidated as UB-3 in [docs/upstream-bugs.md](docs/upstream-bugs.md).
 
 Somatic Differential Parity Evidence:
-- Colo829-18/19 chr1:755917-756517 (defaults): MATCH (16 variants).
+- Colo829-18/19 chr1:755917-760517 (defaults): MATCH (16 variants).
 - HCC2218 BL/C chrX:7811670-7811868 (-f 0.001): MATCH (14 variants).
 - Zero_in_DUPSV chr19:290742-291636 (-f 0.001 -X3): MATCH (61 variants).
 - Full corpus rerun unchanged: 91 PASS / 1 XFAIL (UB-4, pre-XFAIL-registry wording).
@@ -1052,7 +1056,7 @@ Somatic Differential Parity Evidence:
 
 `harness/convert_fastas.py` was re-run over all bundled fastas; an in-session
 md5 comparison observed every file regenerated **byte-identical** to its
-pre-regen state — however the md5 artifacts were not retained (pre-state
+pre-regen state. However, the md5 artifacts were not retained (pre-state
 unrecoverable, so no post-hoc re-verification is possible). The determinism
 conclusion remains behaviorally corroborated: post-regen corpus 91 PASS / 1 XFAIL (UB-4, pre-XFAIL-registry wording)
 on the hg19/hg1k cases, GRCh37 slices still MATCH, `regen.log` rc=0.
@@ -1101,7 +1105,7 @@ are consolidated with filing-ready draft issue texts in
 | compare.sh passes `-z` to both sides by default | Mirrors corpus and upstream IntegrationTest DEFAULT_ARGS (`IntegrationTest.java:26`); amplicon mode lacks the 4-column-BED auto-default, so omitting it is a real flag divergence |
 | Unconditional `##reference` + `##contig` VCF headers from `.fai` (issue [#320](https://github.com/AstraZeneca-NGS/VarDictJava/issues/320)) | `VarDictRust` implements the issue [#320](https://github.com/AstraZeneca-NGS/VarDictJava/issues/320) fix (`##contig` lengths from `${REF}.fai`, with BAM header fallback) and emits `##reference` + `##contig` unconditionally, whereas bare `var2vcf_valid.pl` / `var2vcf_paired.pl` omit them unless passed `-G`/`-b`. `harness/run_oracle.sh` synthesizes a temporary contig BED from `${REF}.fai` and passes `-G "$REF" -b "$tmp_contigs"` to `var2vcf_*.pl` whenever `${REF}.fai` exists; `compare_vcf.py` compares variant records rather than `#`-headers, while `harness/tests/test_vcf_header.py` validates VCFv4.2 header parity directly. |
 | Splice-mode stdout intron-count lines emitted in deterministic sorted order (vs Java unordered HashMap) | Java's `spliceCount` is a plain `HashMap<String,int[]>` (`CigarParser.java:65`) printed via unordered iteration (`:102`), causing run-to-run row-order nondeterminism ([#282](https://github.com/AstraZeneca-NGS/VarDictJava/issues/282) family). `VarDictRust` emits anchor-owned `-i` splice-junction rows in deterministic sorted key order (`BTreeMap` / sorted emission in `lib.rs`). The junction line SET and counts are 100% identical; comparators sort before diffing. |
-| Native file output, indexing, consolidated `var2vcf` post-filters & telemetry (`--output`, `--tbi`/`--index`, `--csi`, `--no-end`, `--pass-only`, `--paired-strict`, `--vcf-all-alleles`/`--all-alleles`, `--orientation-bias`, `--noise-model`, `--methylation`, `--vcf-pval`, `--min-splitreads`, `--no-pstd-filter`, `--vcf-af`, `--vcf-min-depth`, `--vcf-min-vd`, `--vcf-qmean`, `--vcf-mapq`, `--vcf-pmean`, `--vcf-sn`, `--vcf-max-nm`, `--vcf-gt-freq`, `--vcf-msi`, `--vcf-cluster-dist`, `--stats-json`, `--completions`, `--manpage`, `--parity` / `--compat=vardictjava\|v1.1\|v1.2\|v1.3\|off`, `--preset=wgs\|wes\|amplicon\|ctdna\|hifi\|ont`) | Rust-native CLI additions consolidating external `bgzip`/`tabix`/`bcftools` and all 18/18 live `var2vcf_valid.pl` / `var2vcf_paired.pl` threshold, genotype, multi-allelic, and post-filter flags (`-A`, `-E`, `-S`, `-T`, `-M`, `-P`, `-m`, `-f`, `-d`, `-v`, `-q`, `-Q`, `-p`, `-o`, `-F`, `-I`, `-c`) plus `--orientation-bias`, `--noise-model`, and `--methylation` via `StagedFileTarget` atomic staging, `noodles::tabix` (with actionable `--csi` hint above `512 Mbp`), `noodles::csi` (`.vcf.gz.csi` built via `Indexer::<LinearIndex>::new(14, 6)` converted to `Index<BinnedIndex>` with 16 kbp linear window `loffset` propagation so ancestor-bin spanning SVs across multiple BGZF blocks are never pruned by `tabix` / `bcftools view -r`, fixing [`clintval/vartovcf#161`](https://github.com/clintval/vartovcf/pull/161)), `SingleRecordStreamer` bounded-memory cluster buffering across `> 1 Mbp` default tiles (`> 100 kbp` under Switch 50 `tile_span_100k`, `COMPAT_UNTILED_SPAN_MAX = 100_000`, active in `--compat=v1.2\|v1.3\|off` and all `--preset`s with dynamic SV halo `max(base_halo, min(sv_min_len, 32_768) + 500)`, `500 bp` short-read / `25 kbp` `hifi\|ont`) and disk spills, `CompatProfile` (`--compat=vardictjava` default vs immutable `--compat=v1.1` [`1..=32`, alias `1.1`], immutable `--compat=v1.2` [`1..=53`, frozen `v1.2.1`, alias `1.2`], `--compat=v1.3` [`1..=56`, tracking `v1.3` series latest, alias `1.3`], and rolling `--compat=off` 56 correctness switches stamping `##VarDictRustCompat={v1.1\|v1.2\|v1.3\|off}` across Waves 1–8 plus Switch 42 `consensus_bam_compat`, Switch 49 `sv_downstream_vcf_interop`, Switch 50 `tile_span_100k`, `v1.2.1` Switches 51–53 `consensus_n_exempt_with_include_n`, `complex_non_conflicting_ref_depth`, & `pileup_left_align_sort_and_seam`, and `v1.3.0` Switches 54–56 `cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, & `somatic_is_noise_indel_strong`), and GNU-only single-dash typo guards. All new flags are off or default to upstream thresholds (`--compat vardictjava`, `--vcf-pval 0.05`, `--min-splitreads 1`, `--vcf-min-depth 3`/`5`, `--vcf-min-vd 2`/`3`, `--vcf-qmean 22.5`, `--vcf-mapq 10`/`0`, `--vcf-pmean 8`, `--vcf-sn 1.5`, `--vcf-max-nm 5.25`, `--vcf-gt-freq 0.2`, `--vcf-msi 12`, `--vcf-cluster-dist 0`), so default `stdout` VCF output remains 100% byte-identical. |
+| Native file output, indexing, consolidated `var2vcf` post-filters & telemetry (`--output`, `--tbi`/`--index`, `--csi`, `--no-end`, `--pass-only`, `--paired-strict`, `--vcf-all-alleles`/`--all-alleles`, `--orientation-bias`, `--noise-model`, `--methylation`, `--vcf-pval`, `--min-splitreads`, `--no-pstd-filter`, `--vcf-af`, `--vcf-min-depth`, `--vcf-min-vd`, `--vcf-qmean`, `--vcf-mapq`, `--vcf-pmean`, `--vcf-sn`, `--vcf-max-nm`, `--vcf-gt-freq`, `--vcf-msi`, `--vcf-cluster-dist`, `--stats-json`, `--completions`, `--manpage`, `--parity` / `--compat=vardictjava\|v1.1\|v1.2\|v1.3\|off`, `--preset=wgs\|wes\|amplicon\|ctdna\|hifi\|ont`) | Rust-native CLI additions consolidating external `bgzip`/`tabix`/`bcftools` and all 18/18 live `var2vcf_valid.pl` / `var2vcf_paired.pl` threshold, genotype, multi-allelic, and post-filter flags (`-A`, `-E`, `-S`, `-T`, `-M`, `-P`, `-m`, `-f`, `-d`, `-v`, `-q`, `-Q`, `-p`, `-o`, `-F`, `-I`, `-c`) plus `--orientation-bias`, `--noise-model`, and `--methylation` via `StagedFileTarget` atomic staging, `noodles::tabix` (with actionable `--csi` hint above `512 Mbp`), `noodles::csi` (`.vcf.gz.csi` built via `Indexer::<LinearIndex>::new(14, 6)` converted to `Index<BinnedIndex>` with 16 kbp linear window `loffset` propagation so ancestor-bin spanning SVs across multiple BGZF blocks are never pruned by `tabix` / `bcftools view -r`, fixing [`clintval/vartovcf#161`](https://github.com/clintval/vartovcf/pull/161)), `SingleRecordStreamer` bounded-memory cluster buffering across `> 1 Mbp` default tiles (`> 100 kbp` under Switch 50 `tile_span_100k`, `COMPAT_UNTILED_SPAN_MAX = 100_000`, active in `--compat=v1.2\|v1.3\|off` and all `--preset`s with dynamic SV halo `max(base_halo, min(sv_min_len, 32_768) + 500)`, `500 bp` short-read / `25 kbp` `hifi\|ont`) and disk spills, `CompatProfile` (`--compat=vardictjava` default vs immutable `--compat=v1.1` [`1..=32`, alias `1.1`], immutable `--compat=v1.2` [`1..=53`, frozen `v1.2.1`, alias `1.2`], `--compat=v1.3` [`1..=57`, tracking `v1.3` series latest, alias `1.3`], and rolling `--compat=off` 57 correctness switches stamping `##VarDictRustCompat={v1.1\|v1.2\|v1.3\|off}` across Waves 1–8 plus Switch 42 `consensus_bam_compat`, Switch 49 `sv_downstream_vcf_interop`, Switch 50 `tile_span_100k`, `v1.2.1` Switches 51–53 `consensus_n_exempt_with_include_n`, `complex_non_conflicting_ref_depth`, & `pileup_left_align_sort_and_seam`, and `v1.3.0` Switches 54–56 `cigar_rescue_anchored_dual_sclip`, `cigar_mnv_no_plus5_qcliff`, & `somatic_is_noise_indel_strong`, & `paired_pstd_respects_vcf_filter`), and GNU-only single-dash typo guards. All new flags are off or default to upstream thresholds (`--compat vardictjava`, `--vcf-pval 0.05`, `--min-splitreads 1`, `--vcf-min-depth 3`/`5`, `--vcf-min-vd 2`/`3`, `--vcf-qmean 22.5`, `--vcf-mapq 10`/`0`, `--vcf-pmean 8`, `--vcf-sn 1.5`, `--vcf-max-nm 5.25`, `--vcf-gt-freq 0.2`, `--vcf-msi 12`, `--vcf-cluster-dist 0`), so default `stdout` VCF output remains 100% byte-identical. |
 | Explicit GNU `--vcf-*` `defined()` zero semantics vs legacy `-f 0` parity | Upstream `var2vcf_valid.pl:19-29` evaluates `$opt_X ? $opt_X : default` (Perl truthiness), which silently ignores `"0"` on numeric flags (e.g., `-Q 0` reverts to `10`, `-d 0` reverts to `3`, and bare `-f 0` reverts to `0.02` in single-sample VCF as reported in [`AstraZeneca-NGS/VarDictJava#329`](https://github.com/AstraZeneca-NGS/VarDictJava/issues/329), whereas `-f 0.0` is truthy in Perl). Explicit Rust GNU `--vcf-*` overrides (`--vcf-af`, `--vcf-min-depth`, `--vcf-min-vd`, `--vcf-qmean`, `--vcf-mapq`, `--vcf-pmean`, `--vcf-sn`, `--vcf-max-nm`, `--vcf-gt-freq`, `--vcf-msi`, `--vcf-cluster-dist`, `--vcf-pval`, `--min-splitreads`) use `Option::Some` (`defined()`) semantics so passing `0` (such as `--vcf-mapq 0` on `MAPQ=0` alignments, `--vcf-af 0`, or `--vcf-min-depth 0`) honors `0` directly, whereas bare legacy `-f 0` (without `--vcf-af`) preserves `af_threshold_truthy_zero = 0.02` single-sample VCF parity. |
 | `-VS` / `--VS` accepts `SILENT` and `LENIENT`; `-VS STRICT` fails fast | `noodles` decodes SAM/BAM/CRAM records leniently by default without Picard JVM global state, so `-VS SILENT` and `-VS LENIENT` are accepted as compatibility no-ops while `-VS STRICT` fails loudly with `VardictError::Unsupported("-VS STRICT not implemented in VarDictRust; use VarDictJava")` per `AGENTS.md §12`. |
 | `RAYON_NUM_THREADS` fallback when `-th` / `--threads` is omitted | Standard Rust Rayon pool convention (`explicit -th` > `RAYON_NUM_THREADS >= 1` > `available_parallelism`); worker thread count never alters deterministic variant output (`AGENTS.md §10`). |
@@ -1110,7 +1114,7 @@ are consolidated with filing-ready draft issue texts in
 <a id="htsjdk-ad-and-bcf2-meth-interop"></a>
 ### HTSJDK `FORMAT/AD` & BCF2 `FORMAT/METH` Interoperability (`#188`)
 
-- **Integer `FORMAT/AD` preservation for HTSJDK `AbstractVCFCodec.decodeInts` & Complex/MNV `M_conflict` reference depth (`#188` A2 + `Switch 52`):** Single-sample and paired VCF emission (`crates/vardictrust-core/src/output/vcf.rs`) always serializes zero allele depth in `FORMAT/AD` (`Number=R,Type=Integer`) as integer `0` (for example `AD=0,VD` when `RD == 0`, `AD=RD,0` when `VD == 0` with `ALT != "."` in paired mode or single-sample `Switch 30` (`CompatProfile::strict_vcf_ad_number_r`) [default single-sample emits bare `AD=RD` when `VD == 0`], and single-element `AD=RD` when `ALT == "."` in single-sample mode or paired `Switch 30` (`CompatProfile::strict_vcf_ad_number_r`)), never VCF missing `.`. Preserving integer `0` keeps `FORMAT/AD` compliant with HTSJDK `AbstractVCFCodec.decodeInts` (which drops sample `AD` attributes on missing `.` slots) across homozygous calls, `Switch 43` (`CompatProfile::insertion_hicov_and_local_amp_dp`) `&`-insertion `Complex` variants (`NA24385` `20:20159322 TC>CCG`, `AD=0,58` and `REFBIAS=0:0`), and `v1.2.1+` `Switch 52` (`CompatProfile::complex_non_conflicting_ref_depth`, active under `--compat=v1.2` [`1..=53`], `--compat=v1.3` [`1..=56`], and `--compat=off`), which refreshes Complex and MNV non-conflicting reference depth (`AD[0]`, `REFBIAS`, `BIAS`, `F1R2`/`F2R1`, `ref_hp1`/`ref_hp2`, `HPS`/`dom_ps`, `METH`/`DMETH`, and `Sw14`/`Sw25` `DP`/`AF`/`HICOV <= DP`) across the canonical span in one coalesced streaming sweep per tile (`crates/vardictrust-core/src/complex_ref.rs`; e.g., `HG008-T|N.ont chr20:10017840 CA>TG` `HG008T AD=0,43, METH=.,0.5867` with `DMETH` omitted, `HG002.hifi chr20:10118102` `DP=43, AD=3,37, METH=0.8118,0.5885, DMETH=-0.2234`, and `SEQC2 chr17:82036311` `232-bp` Complex `HCC1395 AD=143,0`).
+- **Integer `FORMAT/AD` preservation for HTSJDK `AbstractVCFCodec.decodeInts` & Complex/MNV `M_conflict` reference depth (`#188` A2 + `Switch 52`):** Single-sample and paired VCF emission (`crates/vardictrust-core/src/output/vcf.rs`) always serializes zero allele depth in `FORMAT/AD` (`Number=R,Type=Integer`) as integer `0` (for example `AD=0,VD` when `RD == 0`, `AD=RD,0` when `VD == 0` with `ALT != "."` in paired mode or single-sample `Switch 30` (`CompatProfile::strict_vcf_ad_number_r`) [default single-sample emits bare `AD=RD` when `VD == 0`], and single-element `AD=RD` when `ALT == "."` in single-sample mode or paired `Switch 30` (`CompatProfile::strict_vcf_ad_number_r`)), never VCF missing `.`. Preserving integer `0` keeps `FORMAT/AD` compliant with HTSJDK `AbstractVCFCodec.decodeInts` (which drops sample `AD` attributes on missing `.` slots) across homozygous calls, `Switch 43` (`CompatProfile::insertion_hicov_and_local_amp_dp`) `&`-insertion `Complex` variants (`NA24385` `20:20159322 TC>CCG`, `AD=0,58` and `REFBIAS=0:0`), and `v1.2.1+` `Switch 52` (`CompatProfile::complex_non_conflicting_ref_depth`, active under `--compat=v1.2` [`1..=53`], `--compat=v1.3` [`1..=57`], and `--compat=off`), which refreshes Complex and MNV non-conflicting reference depth (`AD[0]`, `REFBIAS`, `BIAS`, `F1R2`/`F2R1`, `ref_hp1`/`ref_hp2`, `HPS`/`dom_ps`, `METH`/`DMETH`, and `Sw14`/`Sw25` `DP`/`AF`/`HICOV <= DP`) across the canonical span in one coalesced streaming sweep per tile (`crates/vardictrust-core/src/complex_ref.rs`; e.g., `HG008-T|N.ont chr20:10017840 CA>TG` `HG008T AD=0,43, METH=.,0.5867` with `DMETH` omitted, `HG002.hifi chr20:10118102` `DP=43, AD=3,37, METH=0.8118,0.5885, DMETH=-0.2234`, and `SEQC2 chr17:82036311` `232-bp` Complex `HCC1395 AD=143,0`).
 - **BCF2 leading-missing `FORMAT/METH` Float vector caveat (`#188` A3):** Under `--methylation`, `FORMAT/METH` (`Number=R,Type=Float`) writes `.` for any allele slot with zero covered CpG observations (`METH=.,x` when `RD == 0, VD > 0`, `METH=x,.` when `RD > 0, VD == 0` on two-element rows, single-element `METH=x` [or `METH=.` when `ML:B:C` is absent] when `ALT == "."` in single-sample mode or paired `Switch 30` (`CompatProfile::strict_vcf_ad_number_r`), and `METH=.,.` on two-element rows when `ML:B:C` is absent). `INFO/DMETH` is emitted only when `ALT != "."` and both alleles have at least one covered CpG observation within 200 bp (`RD > 0 && ref_meth_cnt > 0` and `VD > 0 && alt_meth_cnt > 0` in single-sample mode, or via tumor-to-normal fallback in paired mode — so a tumor `RD == 0, VD > 0` call with normal `RD > 0, VD == 0` still emits tumor-ALT minus normal-REF `DMETH`, whereas CpG-free or `ML:B:C`-absent loci omit `DMETH` even when `RD > 0` and `VD > 0`). Leading-missing `METH=.,x` conforms to VCFv4.2/v4.3 `Number=R` `Float` semantics, passes `gatk ValidateVariants` on `.vcf`/`.vcf.gz`, and round-trips cleanly through `bcftools`/htslib BCF2; however, avoid writing `--methylation` VCFs to BCF2 through HTSJDK's `BCF2Codec` encoder, which exhibits a leading-missing Float vector bug. Keep `--methylation` outputs in BGZF VCF format (`--output calls.vcf.gz --tbi`) or convert to BCF2 via `bcftools view -Ob`.
 
 ---
@@ -1140,7 +1144,7 @@ are consolidated with filing-ready draft issue texts in
 | merge_sclip dropped SV state on re-merge | The count-summing merge kept Variation/nt/seq but discarded mates, soft-position counts, disc and the start/end/mstart/mend min/maxes; Java's shared-entry accumulation (CigarParser.addSV/addisccnt, CigarParser.java:2295-2341) keeps all of them. merge_sclip now unions mates, sums soft/disc and applies the addSV min/max conditionals (zero source fields skipped so SV-less entries don't clobber) | `c0f36a6` |
 | -M flag conflated with -m (minmatch vs mismatch) | Java -m=mismatch filter (default 8), -M=separate minmatch read-length filter (default 0, CigarParser.java:303). Rust aliased -M to max_mismatches, so -M20 raised the mismatch threshold instead of setting minmatch. Added minmatch Config field + -M option + read-length filter. Fixed ArgumentNA x2 (Category 12) | `bc93c0c` |
 | Spurious own-MAPQ<15 filter in discordant-pair collection | Java filters discordant pairs only on the MC soft-clip pattern and the mate's MAPQ (MQ tag < 15); it does NOT filter on the read's own MAPQ. Rust had an extra `if mapping_quality < 15 { return; }` dropping ~1 pair per SV cluster → systematic pairs -1 (e.g. 3-18-2 vs 3-17-2). Removed the filter (kept the mq binding passed to add_sv). Fixed the NA24385 pairs under-count | `676d6c6` |
-| find_inv_sub missing Java early-return | Java findINVsub returns after its FIRST successful INV (StructuralVariantsProcessor.java:675 `return vref;`); Rust's loop kept scanning and built an extra INV from a later svfinv5 cluster (20201601) Java never reached — stamping pairs/clusters into the record at 20201754 (`3-2-1`, DP=92 via refCoverage[softp-1]) where Java's nested loop yields `3-0-0`, DP=109. Added `return Ok(())` after the success block + regression test. Fixed NA24385 chr20:20201754 INV (both -f0.001 variants) and Cat 13 splits over-count | `676d6c6` |
+| find_inv_sub missing Java early-return | Java findINVsub returns after its FIRST successful INV (StructuralVariantsProcessor.java:675 `return vref;`); Rust's loop kept scanning and built an extra INV from a later svfinv5 cluster (20201601) Java never reached — stamping pairs/clusters into the record at 20201760 (`3-2-1`, DP=92 via refCoverage[softp-1]) where Java's nested loop yields `3-0-0`, DP=109. Added `return Ok(())` after the success block + regression test. Fixed NA24385 chr20:20201760 INV (both -f0.001 variants) and Cat 13 splits over-count | `676d6c6` |
 | Missing amplicon read filter (parseCigarWithAmpCase) | Rust never ported CigarParser.parseCigarWithAmpCase: in amplicon mode, reads whose edges are >the -a distance from the amplicon or whose overlap fraction is below the -a threshold must be skipped. Without it Rust counted extra reads (MRE11a totalCov 847 vs 846). Implemented the -a "distance:fraction" parse (fallback 10:0.95) and the soft-clip/no-soft-clip overlap+distance checks. Fixed MRE11a amplicon | `9088d1a` |
 | Somatic pipeline missing find_all_sv + adj_snv | Added both calls for BAM1 and BAM2 | core engine |
 | Oracle script crashes on concatenated options | Split `-fX` → `-f X` in run_oracle.sh | harness |
@@ -1153,7 +1157,7 @@ are consolidated with filing-ready draft issue texts in
 | SimpleMode SV splitread filter | Emulate var2vcf_valid.pl:197-205 dropping `<DUP>`/`<INV>` when splitreads < 1 in simple mode | `a2d6c81` |
 | JDK `DecimalFormat` sub-ulp underflow tie (`M-D1`) | Replicate OpenJDK `DigitList` fixed-point underflow tie (`-decimalAt == maximumDigits`) in `round_half_even` for `d in {3, 4, 5, 8}` by default (`--compat=vardictjava`), where `±5e-(d+1)` rounds to `±0.0` under `HALF_EVEN` despite exact binary `f64` exceeding `5×10^-(d+1)` (validated across 100% of `testdata/format/java_fmt_oracle.tsv` rows); opt-in `--compat=off` (`CompatProfile::exact_binary_half_even`) switches to `round_half_even_compat` so exact binary `f64` values exceeding `5×10^-(d+1)` round up to `±10^-d` | `core engine` |
 | Java `--fisher` hypergeometric `logProbability` and cumulative tails (`M-D2`) | Port Apache Commons Math 3.6.1 `SaddlePointExpansion.logBinomialProbability` and `HypergeometricDistribution.innerCumulativeProbability` in `FisherExact` (`java_fisher` mode) so `logdc` and one-sided `pnhyper` tails match VarDictJava `--fisher` bit-for-bit across all 260 `testdata/fisher/java_fisher_oracle.tsv` tables (e.g. `(0,63,1,0)` `p_less=0.01563`, `(86,41,0,1)` `p_greater=0.32812`, `(27,17,3,8)` `OR=4.12258`) | `core engine` |
-| R 4.x `fround` 5-decimal tie breaking in `FisherExact` R mode (`M-D3`) | IEEE-754 5-decimal candidate distance comparison (`floor(x*1e5)/1e5` vs `ceil(x*1e5)/1e5` against `x` in `f64` before tie-breaking to even) in `round_as_r_fround5` (non-`--fisher` mode). Validated across all 259 `testdata/fisher/r_fisher_oracle.tsv` tables (e.g. `(60,259,1,0)` `p_two=0.19063`, `(6,313,1,0)` `p_two=0.02187`) | `core engine` |
+| R 4.x `fround` 5-decimal tie breaking in `FisherExact` R mode (`M-D3`) | IEEE-760 5-decimal candidate distance comparison (`floor(x*1e5)/1e5` vs `ceil(x*1e5)/1e5` against `x` in `f64` before tie-breaking to even) in `round_as_r_fround5` (non-`--fisher` mode). Validated across all 259 `testdata/fisher/r_fisher_oracle.tsv` tables (e.g. `(60,259,1,0)` `p_two=0.19063`, `(6,313,1,0)` `p_two=0.02187`) | `core engine` |
 | Whole-stream VCF `$hash{chr}{start}` accumulation & `sub reorder` (`perl_reorder_chromosomes`) | Replicate `var2vcf_valid.pl:46-143,254-288` and `var2vcf_paired.pl:37-140,260-294`: accumulate VCF candidates across all BED regions/segments per `(chr, start)` (selecting the top 4-decimal HALF_EVEN AF winner before `next unless ($ref)` / `splitreads < 1`), emit chromosomes in Perl `sub reorder` order (including the upstream `X`+`chrX`/`Y`+`chrY`/`MT`+`chrM`/`M` `elsif` drop quirk; preserved under default `--compat=vardictjava` and resolved under opt-in `--compat=off` via `CompatProfile::preserve_mixed_sex_contigs`), and preserve `> 1 Mbp` parent-region `max_read_length` and `-t` boundary duplicate continuity across 100 kb tiles | `fix/issue-f` |
 | `--fisher` VCF raw-cell float formatting (`NM`/`HIAF`/`PMEAN`/`QUAL`/`SN`/`DUPRATE`/`SBF`/`SSF`) | Closed by pipeline-aware `push_vcf_rounded` / `push_java_rounded` (`output/vcf.rs`, `output/table.rs`), emitting Java `Utils.getRoundedValueToPrint` strings directly under `--fisher` (where `var2vcf_*.pl` skips R `write.table` trailing-dot stripping) and R-stripped forms otherwise; verified via `compare_vcf.py --strict-bytes` (`0` textual differences) across single-sample (`s1a`, `s8`), amplicon (`s6`, `s7`), and paired somatic (`s3`, `s4`) VCF outputs and in-process `corpus_parity` assertions | `0c0827e` ([PR #76](https://github.com/palakpsheth/VarDictRust/pull/76)) |
 

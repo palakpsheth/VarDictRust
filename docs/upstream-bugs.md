@@ -2,7 +2,7 @@
 
 Consolidated, actionable list of VarDictJava v1.8.3 behaviors that are part of the
 default parity specification (`--compat=vardictjava`, aliases `vardictjava-1.8.3` / `1.8.3`, or `--parity`) under [rewrites.bio](https://rewrites.bio) §5 (replicate output bugs byte-for-byte by default, track
-upstream, never silently fix; with `v1.1.0+` opt-in corrections gated behind `--compat=v1.1` (`1..=32`, immutable `v1.1.0`, alias `1.1`), `--compat=v1.2` (`1..=53`, immutable `v1.2.1`, alias `1.2`), `--compat=v1.3` (`1..=56`, tracking `v1.3` series latest, alias `1.3`), rolling `--compat=off` (`1..=56`), and `--vcf-all-alleles` per [`ROADMAP.md`](../ROADMAP.md)), plus non-engine validation/environmental items (`UB-4`, `UB-8`) that affect validation
+upstream, never silently fix; with `v1.1.0+` opt-in corrections gated behind `--compat=v1.1` (`1..=32`, immutable `v1.1.0`, alias `1.1`), `--compat=v1.2` (`1..=53`, immutable `v1.2.1`, alias `1.2`), `--compat=v1.3` (`1..=57`, tracking `v1.3` series latest, alias `1.3`), rolling `--compat=off` (`1..=57`), and `--vcf-all-alleles` per [`ROADMAP.md`](../ROADMAP.md)), plus non-engine validation/environmental items (`UB-4`, `UB-8`) that affect validation
 infrastructure. Supersedes the drafts formerly embedded in [`DIVERGENCES.md`](../DIVERGENCES.md).
 
 **Version pin:** VarDictJava **v1.8.3 @ [`0886261`](https://github.com/AstraZeneca-NGS/VarDictJava/commit/0886261)**, Perl/R submodule @ [`009e017`](https://github.com/AstraZeneca-NGS/VarDict/commit/009e017).
@@ -18,11 +18,12 @@ All line references below are to that pin.
 | [UB-6](#ub-6) | [Class A](../DIVERGENCES.md#the-four-canonical-parity-classes-rewritesbio-5-8-11) | Mate-pair boundary parameter in `mark_dup_sv` (`pe` decrement) | **Replicated** by default (`--compat=vardictjava`, [`sv.rs`](../crates/vardictrust-core/src/sv.rs) `find_dup_disc_paths`); pre-decrement `mark_pe` passed under opt-in `--compat=off` (`mark_dup_sv_inclusive_end`) |
 | [UB-7](#ub-7) | [Class A](../DIVERGENCES.md#the-four-canonical-parity-classes-rewritesbio-5-8-11) | Multi-allelic site single-winner collapsing without `-A` | **Replicated** by default (`--compat=vardictjava`, [`postprocess/simple.rs`](../crates/vardictrust-core/src/postprocess/simple.rs), [`lib.rs`](../crates/vardictrust-core/src/lib.rs)); all qualifying alleles emitted via opt-in `--vcf-all-alleles` (`--all-alleles`) |
 | [UB-8](#ub-8) | [Class D](../DIVERGENCES.md#the-four-canonical-parity-classes-rewritesbio-5-8-11) | Oracle JVM SIGKILL flake under shared-host memory pressure (exit 137, no output change) | **Tracked** (environmental; diagnostics in [`harness/run_oracle.sh`](../harness/run_oracle.sh)) |
+| [UB-9](#ub-9) | [Class A](../DIVERGENCES.md#the-four-canonical-parity-classes-rewritesbio-5-8-11) | Paired somatic `pSTD` has no `-P` opt-out (`var2vcf_paired.pl:168,179`) | **Replicated** by default and on `--compat=v1.1\|v1.2`; honored via `--no-pstd-filter` under opt-in `--compat=v1.3\|off` (`paired_pstd_respects_vcf_filter`) |
 
 **Third arm:** pinned **vardictcpp 3 `hc52dbad_0` bioconda** runs beside every gate
 arm (advisory only; gate stays java==rust; `CPP_SKIP=1` escapes; note upstream `MHH-Bioinformatics-Hematology/vardictcpp` `v4` [`ce0beb86ce`](https://github.com/MHH-Bioinformatics-Hematology/vardictcpp/commit/ce0beb86ce) / [`bioconda/bioconda-recipes#71981`](https://github.com/bioconda/bioconda-recipes/pull/71981) / [`MHH-Bioinformatics-Hematology/galaxytools#12`](https://github.com/MHH-Bioinformatics-Hematology/galaxytools/pull/12) / [Wolff, *GigaByte* 2026](https://doi.org/10.46471/gigabyte.194) adds `--vcfall` and raw `-f` filter text while retaining `CPP-1`..`CPP-12`, and `bioconda::vardict-java` moved to `joachimwolff/VarDictJava` `v1.8.4` in [`bioconda/bioconda-recipes#67584`](https://github.com/bioconda/bioconda-recipes/pull/67584) while `vardict-oracle` stays strictly pinned to `vardict-java=1.8.3` and `vardictcpp=3` per `AGENTS.md §14`). Its known
-divergences below are **normalized, not engine bugs** — see
-[Known vardictcpp third-arm divergences](#cpp-divergences). For the complete `56`-switch `CompatProfile` (`--compat=v1.1` [`1..=32`, immutable `v1.1.0`], `--compat=v1.2` [`1..=53`, immutable `v1.2.1`], `--compat=v1.3` [`1..=56`, tracking `v1.3` series latest], and rolling `--compat=off` [`1..=56`]) catalog — including Wave-5 switches `22`–`32` (`AstraZeneca-NGS/VarDictJava#341`/`AstraZeneca-NGS/VarDictJava#103` outer `<N>[HP]` CIGAR stripping, `bcbio/bcbio-nextgen#1704` non-negative `QUAL`/`PMEAN`, `AstraZeneca-NGS/VarDictJava#316`/`AstraZeneca-NGS/VarDict#168` `ALD`/`HICNT`/`RD+VD<=DP` accounting, `AstraZeneca-NGS/VarDictJava#267`/`bcbio/bcbio-nextgen#3321` IUPAC `ALT` reduction [[Cornish-Bowden 1985](https://doi.org/10.1093/nar/13.9.3021)], `AstraZeneca-NGS/VarDictJava#328`/`AstraZeneca-NGS/VarDict#157` `-L` enforcement, `AstraZeneca-NGS/VarDictJava#330` `-p` shifted-reference retention, and `clintval/vartovcf#99`/`clintval/vartovcf#101`/`clintval/vartovcf#105`/`clintval/vartovcf#109` strict VCF schema & `GT`), Wave-6 switches `33`–`38` (`sclip_majority_count_first`, `mate_overlap_both_strands` `Clinical-Genomics/BALSAMIC#1396`, `canonical_vcf_complex_left_align` `AstraZeneca-NGS/VarDictJava#264`, `somatic_reconcile_split_alleles` `clintval/vartovcf#191`, `adj_snv_full_sclip_match` `clintval/vartovcf#181`, and `indel_only_shift3` `AstraZeneca-NGS/VarDictJava#263`), Wave-7 switches `39`–`41` (`somatic_loh_homozygous_alt` `SomaticPostProcessModule.java:221,238`, `mnp_exact_right_fold` `clintval/vartovcf#160`, and `strict_unspanned_lgins_stitch` `AstraZeneca-NGS/VarDictJava#363`), Switch `42` (`consensus_bam_compat` `palakpsheth/VarDictRust#96` `fgumi`/`fgbio` `cD`/`aD`/`bD`/`MI` + per-base `ad`/`bd`/`ae`/`be`/`cd`/`ce`/`ac`/`bc` [`ac == bc` non-`N`, `0x10` auto-reversal], `DRAGEN` `XV`/`XW` [including `NM` `'N'`/`'n'` deduction fallback], `UMI-tools` `UG`, unified `last-seen-wins` duplicate-tag semantics, and untagged consensus `-t` bypass), Wave-8 switches `43`–`48` (`insertion_hicov_and_local_amp_dp`, `mnp_cis_haplotype_phasing`, `complex_indel_and_lgins_concordance`, `spliced_overhang_and_homopolymer_filter`, `somatic_multiallelic_loh_rescue`, and `continuous_pstd_qstd`), Switch `49` (`sv_downstream_vcf_interop` VCFv4.2/v4.3 `SVLEN Number=A`, `##ALT=<ID=INS>`, and paired `SPLITREAD`/`SPANPAIR` SV/BND interop), Switch `50` (`tile_span_100k` `100 kbp` dynamic-halo auto-tiling), Switch `51` (`consensus_n_exempt_with_include_n` `palakpsheth/VarDictRust#190` keeping consensus-`'N'` `NM`/clipping exemption active under `-K`), Switch `52` (`complex_non_conflicting_ref_depth` `palakpsheth/VarDictRust#188` coalesced per-tile non-conflicting `M_conflict` Complex/MNV reference-depth sweep), Switch `53` (`pileup_left_align_sort_and_seam` `palakpsheth/VarDictRust#190` `-p` pileup left-alignment, monotonic `Start` sort, and split-tile seam dedup), Switch `54` (`cigar_rescue_anchored_dual_sclip` `palakpsheth/VarDictRust#199`/`AstraZeneca-NGS/VarDictJava#362` anchored `>= 25 bp` & `>= 50%` bilateral soft-clip rescue), Switch `55` (`cigar_mnv_no_plus5_qcliff` `palakpsheth/VarDictRust#199` removing the `+5.0` Phred cliff on *cis*-MNV extension), Switch `56` (`somatic_is_noise_indel_strong` `palakpsheth/VarDictRust#199` promoting concrete non-symbolic `is_noise`-zeroed normal somatic indels/complex calls to `StrongSomatic`), `--orientation-bias`, `--noise-model`, `--methylation`, `--preset hifi|ont`, ungated `--csi` linear-window `loffset` indexing (`clintval/vartovcf#161`), `-f 0` Perl truthiness (`AstraZeneca-NGS/VarDictJava#329`), unpaired `-UN` crash safety (`Crispy13/VarDictRust2`), and the distinction between `AstraZeneca-NGS/VarDictJava#248` (unimplemented `<FUS>` emitter) and `svffus`/`svrfus` `SOFTP2SV[p][0].used` side effects (`chr18:18518111`) — see [`ROADMAP.md`](../ROADMAP.md).
+divergences below are **normalized, not engine bugs**; see
+[Known vardictcpp third-arm divergences](#cpp-divergences). For the complete `56`-switch `CompatProfile` (`--compat=v1.1` [`1..=32`, immutable `v1.1.0`], `--compat=v1.2` [`1..=53`, immutable `v1.2.1`], `--compat=v1.3` [`1..=57`, tracking `v1.3` series latest], and rolling `--compat=off` [`1..=57`]) catalog — including Wave-5 switches `22`–`32` (`AstraZeneca-NGS/VarDictJava#341`/`AstraZeneca-NGS/VarDictJava#103` outer `<N>[HP]` CIGAR stripping, `bcbio/bcbio-nextgen#1704` non-negative `QUAL`/`PMEAN`, `AstraZeneca-NGS/VarDictJava#316`/`AstraZeneca-NGS/VarDict#168` `ALD`/`HICNT`/`RD+VD<=DP` accounting, `AstraZeneca-NGS/VarDictJava#267`/`bcbio/bcbio-nextgen#3321` IUPAC `ALT` reduction [[Cornish-Bowden 1985](https://doi.org/10.1093/nar/13.9.3021)], `AstraZeneca-NGS/VarDictJava#328`/`AstraZeneca-NGS/VarDict#157` `-L` enforcement, `AstraZeneca-NGS/VarDictJava#330` `-p` shifted-reference retention, and `clintval/vartovcf#99`/`clintval/vartovcf#101`/`clintval/vartovcf#105`/`clintval/vartovcf#109` strict VCF schema & `GT`), Wave-6 switches `33`–`38` (`sclip_majority_count_first`, `mate_overlap_both_strands` `Clinical-Genomics/BALSAMIC#1396`, `canonical_vcf_complex_left_align` `AstraZeneca-NGS/VarDictJava#264`, `somatic_reconcile_split_alleles` `clintval/vartovcf#191`, `adj_snv_full_sclip_match` `clintval/vartovcf#181`, and `indel_only_shift3` `AstraZeneca-NGS/VarDictJava#263`), Wave-7 switches `39`–`41` (`somatic_loh_homozygous_alt` `SomaticPostProcessModule.java:221,238`, `mnp_exact_right_fold` `clintval/vartovcf#160`, and `strict_unspanned_lgins_stitch` `AstraZeneca-NGS/VarDictJava#363`), Switch `42` (`consensus_bam_compat` `palakpsheth/VarDictRust#96` `fgumi`/`fgbio` `cD`/`aD`/`bD`/`MI` + per-base `ad`/`bd`/`ae`/`be`/`cd`/`ce`/`ac`/`bc` [`ac == bc` non-`N`, `0x10` auto-reversal], `DRAGEN` `XV`/`XW` [including `NM` `'N'`/`'n'` deduction fallback], `UMI-tools` `UG`, unified `last-seen-wins` duplicate-tag semantics, and untagged consensus `-t` bypass), Wave-8 switches `43`–`48` (`insertion_hicov_and_local_amp_dp`, `mnp_cis_haplotype_phasing`, `complex_indel_and_lgins_concordance`, `spliced_overhang_and_homopolymer_filter`, `somatic_multiallelic_loh_rescue`, and `continuous_pstd_qstd`), Switch `49` (`sv_downstream_vcf_interop` VCFv4.2/v4.3 `SVLEN Number=A`, `##ALT=<ID=INS>`, and paired `SPLITREAD`/`SPANPAIR` SV/BND interop), Switch `50` (`tile_span_100k` `100 kbp` dynamic-halo auto-tiling), Switch `51` (`consensus_n_exempt_with_include_n` `palakpsheth/VarDictRust#190` keeping consensus-`'N'` `NM`/clipping exemption active under `-K`), Switch `52` (`complex_non_conflicting_ref_depth` `palakpsheth/VarDictRust#188` coalesced per-tile non-conflicting `M_conflict` Complex/MNV reference-depth sweep), Switch `53` (`pileup_left_align_sort_and_seam` `palakpsheth/VarDictRust#190` `-p` pileup left-alignment, monotonic `Start` sort, and split-tile seam dedup), Switch `54` (`cigar_rescue_anchored_dual_sclip` `palakpsheth/VarDictRust#199`/`AstraZeneca-NGS/VarDictJava#362` anchored `>= 25 bp` & `>= 50%` bilateral soft-clip rescue), Switch `55` (`cigar_mnv_no_plus5_qcliff` `palakpsheth/VarDictRust#199` removing the `+5.0` Phred cliff on *cis*-MNV extension), Switch `56` (`somatic_is_noise_indel_strong` `palakpsheth/VarDictRust#199` promoting concrete non-symbolic `is_noise`-zeroed normal somatic indels/complex calls to `StrongSomatic`), `--orientation-bias`, `--noise-model`, `--methylation`, `--preset hifi|ont`, ungated `--csi` linear-window `loffset` indexing (`clintval/vartovcf#161`), `-f 0` Perl truthiness (`AstraZeneca-NGS/VarDictJava#329`), unpaired `-UN` crash safety (`Crispy13/VarDictRust2`), and the distinction between `AstraZeneca-NGS/VarDictJava#248` (unimplemented `<FUS>` emitter) and `svffus`/`svrfus` `SOFTP2SV[p][0].used` side effects (`chr18:18518111`) — see [`ROADMAP.md`](../ROADMAP.md).
 
 ---
 
@@ -38,7 +39,7 @@ entry whose single variant has `startPosition != position`, with pileup on and
 and then continues processing with `refVar = new Variant()` (:78). That default
 `Variant` keeps `startPosition = endPosition = 0`; it is added to `vrefs` and
 printed at :100-101 via `SimpleOutputVariant`'s non-null path, whose ternaries map
-every zero/default field to `"0"` (`SimpleOutputVariant.java:64/:81-82`) — leaking
+every zero/default field to `"0"` (`SimpleOutputVariant.java:64/:81-82`), leaking
 the constructor sentinel into output coordinates. One bogus all-zero 36-col row at
 position 0/0 per occurrence (position 0 is outside any requested region; the
 downstream Perl VCF conversion receives a REF/ALT-less row at pos 0).
@@ -105,7 +106,7 @@ genomic positions follows hash-table slot order rather than coordinate order
 (`SimplePostProcessModule.java:35`). Deterministic for identical inputs/JVM, but
 changes when upstream insertion history changes; downstream, `var2vcf_valid.pl`
 keeps only the highest-AF row per raw-start bucket and breaks exact AF ties
-first-in-stream — so WHICH allele survives a tie depends on hash layout.
+first-in-stream. So WHICH allele survives a tie depends on hash layout.
 
 **Our replication stance:** **Replicated** by default (`--compat=vardictjava` / `--parity`) via JavaHashMap Determinism Engine in
 [`vardictrust_core::javamap::JavaHashMap`](../crates/vardictrust-core/src/javamap.rs).
@@ -288,12 +289,12 @@ _: line 18: 1178932 Killed                  vardict-java -G "$1" -f "$2" ...
 oracle-stage-fail: vardict-java exit 137
 ```
 
-Prime suspect: `systemd-oomd` — controller ground truth confirms it is active on
+Prime suspect: `systemd-oomd`. Controller ground truth confirms it is active on
 this host, with journal policy kills on `user.slice` pressure >50% for >20s
 (Oct 11 18:19, 22:32, whole scopes). oomd kills are journal-only by design, so a
 silent kernel ring through this run's kill window matches that signature exactly
 rather than ruling oomd out. The in-run sender stays unattributed (no journal
-entries that day) — prime suspect, not a confirmed attribution.
+entries that day): prime suspect, not a confirmed attribution.
 
 Ruled out: our wrapper (pipe/trap/timeout/env verified; exit code faithfully
 propagated), JVM heap exhaustion (4.1 GB < 8 GB cap, no Java exception), and
@@ -301,7 +302,7 @@ system-wide exhaustion (`free -h` ~23 GB available at kill time). Context is
 shared-host userspace pressure (parallel agent sessions; this box has a
 documented history of host-pressure kills and manual `kill -9` cleanups).
 
-**Our stance:** nothing to replicate (no output effect — killed runs produce no
+**Our stance:** nothing to replicate (no output effect: killed runs produce no
 VCF) and nothing to fix in our wrapper; retry loops are forbidden as a fix.
 [`harness/run_oracle.sh`](../harness/run_oracle.sh) now persists
 `$KEEP_DIR/oracle-fail-<stage>.log` (stage stderr + exit code + `free -h`) on any
@@ -309,6 +310,18 @@ engine-stage failure so future flakes arrive with their signature attached.
 Guidance: re-run `compare.sh`; keep ambient load down
 ([`harness/courtesy.sh`](../harness/README.md), `-th 8`); do not chase this by
 retuning oracle heap/threads.
+
+---
+
+<a id="ub-9"></a>
+<a id="ub-9-paired-somatic-pstd-has-no--p-opt-out-var2vcf_pairedpl168179"></a>
+## UB-9 — Paired somatic `pSTD` has no `-P` opt-out (`var2vcf_paired.pl:168,179`)
+
+**Parity Class:** [Class A (Faithfully Emulated Upstream Quirks)](../DIVERGENCES.md#the-four-canonical-parity-classes-rewritesbio-5-8-11)
+
+**Perl behavior:** `var2vcf_valid.pl:30,161` defines `$opt_P` (default `1`) and gates `pSTD` on it, but `var2vcf_paired.pl` reuses `-P` for the Fisher p-value (`:9`, `:27`) and pushes `pSTD` unconditionally for the tumor (`:168`) and normal (`:179`) filters.
+
+**Our replication stance:** default (`--compat=vardictjava`) and the immutable pins (`--compat=v1.1|v1.2`) reproduce it byte-for-byte. `--compat=v1.3|off` (`paired_pstd_respects_vcf_filter`, [`palakpsheth/VarDictRust#220`](https://github.com/palakpsheth/VarDictRust/issues/220)) honors `--no-pstd-filter` / `--preset hifi|ont` for the tumor `pSTD` tag; the normal-side `pSTD` term in `normal_clean` remains upstream because it also gates the `PolymerNoise` context.
 
 ---
 
@@ -323,7 +336,7 @@ Cpp numbers live in evidence `extra` (`cpp_version`, `cpp_head`, `cpp_f1`,
 | # | Divergence | Surface |
 |---|-----------|---------|
 | [CPP-1](#cpp-1) | VCF header provenance + `END` INFO key deltas | `harness/compare.sh` third arm (`compare_cpp.txt`) |
-| [CPP-2](#cpp-2) | `-J`/`-j` parsed but ignored | Extended-coverage M4 cell |
+| [CPP-2](#cpp-2) | `-J`/`-j` parsed but ignored | Extended-coverage CRISPR `-J/-j` cell |
 | [CPP-3](#cpp-3) | `-a` amplicon mode is TSV-only (`-vcf` ignored) | Tier-2 amplicon arm (honest SKIP) |
 | [CPP-4](#cpp-4) | Concatenated single-dash flags rejected | Tier-1 concatenated-flags fixtures |
 | [CPP-5](#cpp-5) | Boolean `-z`, positional BED, unpinned `--chunk` | `harness/run_cpp.sh` contract |
@@ -331,7 +344,7 @@ Cpp numbers live in evidence `extra` (`cpp_version`, `cpp_head`, `cpp_f1`,
 | [CPP-7](#cpp-7) | CHROM resolved from reference, not BAM, on duplicate-name FASTAs | b37 extended-coverage cells |
 | [CPP-8](#cpp-8) | N-REF null rows emitted in native `-vcf` | b37 extended-coverage cells |
 | [CPP-9](#cpp-9) | Caller deltas: MNP joining + large SV alleles | hg002/exome/hg008 Tier-2 arms |
-| [CPP-10](#cpp-10) | `-DP`/`--DP` parsed but ignored (printer stays stdout) | Extended-coverage M17 cell |
+| [CPP-10](#cpp-10) | `-DP`/`--DP` parsed but ignored (printer stays stdout) | Extended-coverage `--DP` cell |
 | [CPP-11](#cpp-11) | CRAM reference & decode divergence | CRAM twin cells (HG008, Ultima) |
 | [CPP-12](#cpp-12) | Transcriptome splice mode (`-i`) unimplemented | S3 RNA-Seq splice cell |
 
@@ -352,7 +365,7 @@ never an engine bug, never gating.
 ### CPP-2 — `-J`/`-j` parsed but ignored
 
 cpp accepts CRISPR cut-site flags (`-J 50454941 -j 25`) but its own banner warns
-"not all affect output yet": on the M4 cell it emits all regional rows where
+"not all affect output yet": on the CRISPR cell it emits all regional rows where
 Java target-windows to 3, so an advisory `CPP-MISMATCH` on row count is expected.
 
 <a id="cpp-3"></a>
@@ -383,7 +396,7 @@ identical-flags contract).
 ### CPP-5 — Boolean `-z`, positional BED, unpinned `--chunk` (retired `-R` noise)
 
 `run_cpp.sh` mirrors the oracle exactly: BED travels positionally and bare
-`-z` stays bare — cpp's `-z` takes no value, and a mirrored `-z 1` leaks a
+`-z` stays bare. cpp's `-z` takes no value, and a mirrored `-z 1` leaks a
 stray positional that cpp opens as a BED file (`cannot open BED file '1'`;
 `-R` runs only survived because the stray was ignored with a warning).
 `--chunk` is deliberately unpinned (cpp default rewrites the `Seg` column);
@@ -395,7 +408,7 @@ the peak jobs-per-node selector stays out of the gate by design.
 cpp's native `-vcf` emitter carries zero `##contig` lines, so `tabix -p vcf`
 refuses to index its calls file. Truth concordance completes the missing lines
 from the truth header (truth first, awk-ID dedup; `##fileformat` stays line 1)
-as evaluation scaffolding only — no record, FILTER, QUAL, or INFO byte is
+as evaluation scaffolding only: no record, FILTER, QUAL, or INFO byte is
 touched, so the reported cpp F1 is unaffected. Handled forward-compatibly if a
 future pin emits contigs.
 
@@ -451,9 +464,9 @@ while `rust == java` `MATCH` holds on the same inputs:
 - **Full-genome `chr1..chr22` `--chunk 50000` boundary duplication (`HG002` `130.8 GB` `2×250` WGS, `-th 32`):** On `hg002_full_22contigs.bed` (`22` un-chunked whole-chromosome intervals, `2.875 Gbp`), `vardictcpp --chunk 50000` subdivides each chromosome without halo deduplication, emitting **`9,953,338` calls vs `VarDictRust`'s `9,643,746` calls (`+309,592` boundary-duplicated/divergent records)** while consuming **`31.91 GB` peak RSS** (`6.48×` `VarDictRust`'s **`4.92 GB` RSS**). On `hg002_full_giab_50kb.bed` (`56,642` intervals already `≤ 50,000 bp` where `--chunk 50000` never splits an interval), the call-count delta shrinks to **`+394`** (`8,111,565` vs `8,111,171` in `VarDictJava`/`VarDictRust`) while `vardictcpp` still consumes **`28.35 GB` peak RSS** (`19.1×` `VarDictRust`'s **`1.48 GB` RSS**).
 
 Directionally this favors vardictrust's Java fidelity on these datasets,
-but the absolute rates are small, mode-dependent (germline MNP vs somatic
-SV), and paper-protocol data (hg19 WES, operating-point filtered) may
-differ — no accuracy-rank claim is made from inter-caller comparison alone
+but the absolute rates are small and depend on the mode (germline MNP vs
+somatic SV). Paper-protocol data (hg19 WES, operating-point filtered) may
+differ too. No accuracy-rank claim is made from inter-caller comparison alone
 (the Fig-3 no-truth caveat applies). Recorded advisory, never gating.
 
 <a id="cpp-10"></a>
@@ -461,9 +474,9 @@ differ — no accuracy-rank claim is made from inter-caller comparison alone
 
 Pinned vardictcpp accepts `-DP`/`--DP ERR` (listed under "Accepted (parsed,
 VarDict-compatible; not all affect output yet)" in `vardictcpp --help`) but still
-prints variants to stdout, so the M17 stderr comparison reports an advisory
-`CPP-MISMATCH`; Java and Rust both honour it (M17 gate arm MATCH); advisory only,
-no engine impact; reproduced with `-N` (without `-N` cpp exits 1 — that was a
+prints variants to stdout, so the `--DP` stderr comparison reports an advisory
+`CPP-MISMATCH`; Java and Rust both honour it (`--DP` gate arm MATCH); advisory only,
+no engine impact; reproduced with `-N` (without `-N` cpp exits 1; that was a
 harness omission fixed here).
 
 <a id="cpp-11"></a>

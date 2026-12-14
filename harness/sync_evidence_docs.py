@@ -17,19 +17,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import pathlib
 import re
 import sys
-
-README_TIER2_CPP_TAGS: dict[str, str] = {
-    "amplicon-tier2": "CPP-3",
-    "hg002-tier2": "CPP-9",
-    "seqc2-exome-tier2": "CPP-9",
-    "seqc2-slices-tier2": "CPP-1",
-    "hg008-tier2": "CPP-9",
-}
 
 CPP_SKIP_PREFIXES = (
     "disabled via CPP_SKIP",
@@ -371,13 +364,7 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             cpp_wall_cell = "—"
             cpp_rss_cell = "—"
         else:
-            if label == "README.md" and name in README_TIER2_CPP_TAGS:
-                tag = README_TIER2_CPP_TAGS[name]
-                cpp_wall_cell = (
-                    f"`{m['cpp_wall']}` ([`{tag}`](docs/upstream-bugs.md#{tag.lower()}))"
-                )
-            else:
-                cpp_wall_cell = f"`{m['cpp_wall']}`"
+            cpp_wall_cell = f"`{m['cpp_wall']}`"
             cpp_rss_cell = f"`{m['cpp_rss']}`"
 
         pattern = (
@@ -482,7 +469,7 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
         else:
             omnibus_p7_cpp = "advisory — ([CPP-5](../upstream-bugs.md#cpp-5))"
         text = sub_required(
-            r"(\|\s*\*\*7\*\*\s*\|\s*\*\*Chromosome 1 Scale\*\*[^\n]*?\|\s*\*\*MATCH \(0 diffs\)\*\*\s*\|\s*\*\*)[0-9]+\.[0-9]+× speedup, [0-9]+\.[0-9]+× flat RSS(\*\*\s*\|\s*)(?:advisory [0-9]+\.[0-9]+ GiB unchunked `-R` RSS / [0-9]+\.[0-9]+ s BED wall \(\[CPP-5\]\(\.\./upstream-bugs\.md#cpp-5\)\)|advisory — \(\[CPP-5\]\(\.\./upstream-bugs\.md#cpp-5\)\))(\s*\|)",
+            r"(\|\s*\*\*7\*\*\s*\|\s*\*\*Chromosome 1 Scale\*\*[^\n]*?\|\s*\*\*N/A \(timing-only\)\*\*\s*\|\s*\*\*)[0-9]+\.[0-9]+× speedup, [0-9]+\.[0-9]+× flat RSS(\*\*\s*\|\s*)(?:advisory [0-9]+\.[0-9]+ GiB unchunked `-R` RSS / [0-9]+\.[0-9]+ s BED wall \(\[CPP-5\]\(\.\./upstream-bugs\.md#cpp-5\)\)|advisory — \(\[CPP-5\]\(\.\./upstream-bugs\.md#cpp-5\)\))(\s*\|)",
             rf"\g<1>{s8:.2f}× speedup, {rss_ratio:.2f}× flat RSS\g<2>{omnibus_p7_cpp}\3",
             text,
             "docs/validation/omnibus-empirical-validation.md",
@@ -745,7 +732,7 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             "README.md",
         )
         text = sub_required(
-            r"(- \*\*High-Throughput Speed:\*\* \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× faster(\*\* on WGS/WES, \*\*)[0-9]+\.[0-9]+× faster(\*\* on amplicon panels, and \*\*)[0-9]+\.[0-9]+× parallel scaling(\*\* on 8 threads across full chromosomes \(`)[0-9:]+(?:\.[0-9]+)?(` \$\\to\$ `)[0-9:]+(?:\.[0-9]+)?(` on `chr1`)",
+            r"(- \*\*High-Throughput Speed:\*\* \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× faster(\*\* on WGS/WES, \*\*)[0-9]+\.[0-9]+× faster(\*\* on amplicon panels, and \*\*)[0-9]+\.[0-9]+× parallel scaling(\*\* from 1 to 8 threads \(`)[0-9:]+(?:\.[0-9]+)?(` \$\\to\$ `)[0-9:]+(?:\.[0-9]+)?(` on `chr1`)",
             rf"\g<1>{wgs_min_speedup:.1f}×–{wgs_max_speedup:.1f}× faster\g<2>{amp_speedup:.1f}× faster\g<3>{s8:.2f}× parallel scaling\g<4>{th1_mmss}\g<5>{th8_mmss}\6",
             text,
             "README.md",
@@ -761,42 +748,44 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
                 "on whole-chromosome 1."
             )
         text = sub_required(
-            r"(- \*\*Bounded \$O\(1\)\$ Memory:\*\* Flat RSS scaling \(\$)[0-9]+\.[0-9]+(\\times\$ from 10 Mbp to 249 Mbp on Chr1, `)[0-9]+\.[0-9]+(` \$\\to\$ `)[0-9]+\.[0-9]+ GiB(`\), using \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× less RAM(\*\* than VarDictJava on WGS/WES)(?: and \*\*(?:[0-9]+\.[0-9]+×|—) less RAM\*\* than unchunked `vardictcpp` \(`(?:[0-9]+\.[0-9]+ GiB|—)`\) on whole-chromosome 1\.)",
+            r"(- \*\*Bounded \$O\(1\)\$ Memory:\*\* Bounded RSS scaling \(\$)[0-9]+\.[0-9]+(\\times\$ from 10 Mbp to 249 Mbp on Chr1, `)[0-9]+\.[0-9]+(` \$\\to\$ `)[0-9]+\.[0-9]+ GiB(`\), using \*\*)[0-9]+\.[0-9]+×–[0-9]+\.[0-9]+× less RAM(\*\* than VarDictJava on WGS/WES)(?: and \*\*(?:[0-9]+\.[0-9]+×|—) less RAM\*\* than unchunked `vardictcpp` \(`(?:[0-9]+\.[0-9]+ GiB|—)`\) on whole-chromosome 1\.)",
             rf"\g<1>{rss_ratio:.2f}\g<2>{span10_rss_gib:.2f}\g<3>{chr1_rss_gib:.2f} GiB\g<4>{wgs_min_mem:.1f}×–{wgs_max_mem:.1f}× less RAM\g<5>{readme_cpp_mem_clause}",
             text,
             "README.md",
         )
-        for t2_name in tier2_names:
-            text = sub_tier2_row(text, t2_name, "README.md")
-        text = sub_cram_twin_row(text, "README.md")
-        readme_scale_cpp_wall = (
-            f"`{cpp_th8_mmss}` ([`CPP-5`](docs/upstream-bugs.md#cpp-5))"
-            if cpp_th8_mmss is not None
-            else "— ([`CPP-5`](docs/upstream-bugs.md#cpp-5))"
+        truth_rows = (
+            ("hg002-truth", "GIAB HG002 chr20 (operating point)", ("optimal",)),
+            ("hg002-truth", "GIAB HG002 chr20 (raw)", ("none",)),
+            ("hg005-truth", "GIAB HG005 10 kbp", ("optimal",)),
+            ("na24385-b37-truth", "GIAB NA24385 b37", ("optimal",)),
+            ("seqc2-truth", "SEQC2 HCC1395 exome", ()),
+            ("hg008-truth", "GIAB HG008 PDAC", ()),
         )
-        readme_scale_cpp_rss = (
-            f"`{cpp_chr1_rss_gib:.2f} GiB` ([`CPP-5`](docs/upstream-bugs.md#cpp-5))"
-            if cpp_chr1_rss_gib is not None
-            else "— ([`CPP-5`](docs/upstream-bugs.md#cpp-5))"
-        )
-        text = sub_required(
-            r"(\|\s*\*\*Whole Chromosome 1 Scale \(249 Mbp\)\*\*\s*\|\s*[^|]+\|\s*`)[0-9:]+(?:\.[0-9]+)?(` \(Rust `-th 1`³; Java `OOM`\)\s*\|\s*)(?:`[0-9:]+(?:\.[0-9]+)?`|—) \(\[`CPP-5`\]\([^)]+\)\)(\s*\|\s*\*\*`)[0-9:]+(?:\.[0-9]+)?(`\*\*\s*\|\s*\*\*)[0-9]+\.[0-9]+× parallel(\*\*\s*\|\s*`>31\.0 GiB` \(`OOM`³\)\s*\|\s*)(?:`[0-9]+\.[0-9]+ GiB`|—) \(\[`CPP-5`\]\([^)]+\)\)(\s*\|\s*\*\*`)[0-9]+\.[0-9]+ GiB(`\*\*\s*\|\s*\*\*)[0-9]+\.[0-9]+× flat RSS(\*\*⁴\s*\|\s*\[`scale\.json`\]\([^)]+\)\s*\|)",
-            rf"\g<1>{th1_mmss}\g<2>{readme_scale_cpp_wall}\g<3>{th8_mmss}\g<4>{s8:.2f}× parallel\g<5>{readme_scale_cpp_rss}\g<6>{chr1_rss_gib:.2f} GiB\g<7>{rss_ratio:.2f}× flat RSS\8",
-            text,
-            "README.md",
-        )
-        text = sub_required(
-            r"(;\s*`)[0-9:]+(?:\.[0-9]+)?(` \(`)[0-9]+\.[0-9]+ s(`\) → \*\*`)[0-9:]+(?:\.[0-9]+)?(`\*\* \(`)[0-9]+\.[0-9]+ s(`\) reports the 3-run median 1-core vs 8-core `VarDictRust` parallel scaling on `chr1`\.)",
-            rf"\g<1>{th1_mmss}\g<2>{th1_s:.2f} s\g<3>{th8_mmss}\g<4>{th8_s:.2f} s\5",
-            text,
-            "README.md",
-        )
-        text = sub_required(
-            r"(keeps peak RSS at `)[0-9]+\.[0-9]+ GiB(` \(`)[0-9,]+ KB(`\) across all 249 Mbp of `chr1` vs `)[0-9]+\.[0-9]+ GiB(` \(`)[0-9,]+ KB(`\) on a 10 Mbp slice \(\*\*)[0-9]+\.[0-9]+× RSS ratio(\*\* across a 25× span increase)",
-            rf"\g<1>{chr1_rss_gib:.2f} GiB\g<2>{chr1_rss_kb:,} KB\g<3>{span10_rss_gib:.2f} GiB\g<4>{span10_rss_kb:,} KB\g<5>{rss_ratio:.2f}× RSS ratio\6",
-            text,
-            "README.md",
-        )
+        for truth_name, truth_label, truth_path in truth_rows:
+            truth_data = json.loads(
+                (ev_dir / f"{truth_name}.json").read_text(encoding="utf-8")
+            )
+            java_metrics = (truth_data.get("extra") or {}).get("java") or {}
+            node: object = java_metrics
+            for part in truth_path:
+                node = node.get(part) if isinstance(node, dict) else None
+            if not isinstance(node, dict) or node.get("f_measure") is None:
+                raise ValueError(
+                    f"{truth_name}: missing requested truth metric {truth_path} (f_measure)"
+                )
+            if node.get("threshold") is not None:
+                condition = f"QUAL >= {int(float(node['threshold']))}"
+            elif truth_path:
+                condition = "raw"
+            else:
+                condition = "somatic"
+            f1 = float(node["f_measure"])  # type: ignore[arg-type]
+            text = sub_required(
+                rf"(\|\s*{re.escape(truth_label)}\s*\|\s*)[^|]*(\|\s*)[0-9]+\.[0-9]+(\s*\|)",
+                rf"\g<1>{condition} \g<2>{f1:.4f}\g<3>",
+                text,
+                "README.md",
+            )
         if text != orig_text:
             mismatches.append(str(readme_path.relative_to(repo_root)))
             staged_writes.append((readme_path, text))
@@ -888,6 +877,12 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
             print(err, file=sys.stderr)
         return 1
 
+    artifact_errors = check_doc_numbers(repo_root)
+    if artifact_errors:
+        for err in artifact_errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
     if check:
         if mismatches:
             print(
@@ -909,6 +904,324 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
     return 0
 
 
+DOC_SURFACES: tuple[str, ...] = (
+    "README.md",
+    "DIVERGENCES.md",
+    "benchmarks/README.md",
+    "docs/testing/test-matrix-and-ci-audit.md",
+    "docs/validation/omnibus-empirical-validation.md",
+)
+
+
+def _fmt4(value: float) -> str:
+    return f"{value:.4f}"
+
+
+def check_doc_numbers(repo_root: pathlib.Path) -> list[str]:
+    """Recompute hand-maintained documentation numbers from the primary artifacts.
+
+    Sources of truth: ``benchmarks/gcp-study-v106/SHA256SUMS.tsv`` (and the files
+    it hashes), ``benchmarks/evidence/*.json``, and the ``TableModeStyle``
+    variants in ``crates/vardictrust-core/src/output/table.rs``. Returns one
+    human-readable error string per disagreement (empty means the docs agree).
+    """
+    errors: list[str] = []
+    docs: list[tuple[str, int, str]] = []
+    for rel in DOC_SURFACES:
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            docs.append((rel, no, line))
+    ev_dir = repo_root / "benchmarks" / "evidence"
+
+    # 1. GCP study ledger: documentation rows vs SHA256SUMS.tsv and the artifacts.
+    gcp_dir = repo_root / "benchmarks" / "gcp-study-v106"
+    manifest_path = gcp_dir / "SHA256SUMS.tsv"
+    manifest: dict[str, tuple[str, int]] = {}
+    if manifest_path.is_file():
+        for row in manifest_path.read_text(encoding="utf-8").splitlines()[1:]:
+            if not row.strip():
+                continue
+            fields = row.split("\t")
+            if (
+                len(fields) < 3
+                or not re.fullmatch(r"[0-9a-f]{64}", fields[0])
+                or not re.fullmatch(r"\d+", fields[2])
+            ):
+                errors.append(
+                    f"benchmarks/gcp-study-v106/SHA256SUMS.tsv has a malformed row: {row!r}"
+                )
+                continue
+            manifest[fields[1]] = (fields[0], int(fields[2]))
+        for rel, (sha, size) in sorted(manifest.items()):
+            artifact = gcp_dir / rel
+            if not artifact.is_file():
+                errors.append(
+                    f"benchmarks/gcp-study-v106/SHA256SUMS.tsv lists missing artifact {rel}"
+                )
+                continue
+            raw = artifact.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != sha or len(raw) != size:
+                errors.append(
+                    f"benchmarks/gcp-study-v106/SHA256SUMS.tsv disagrees with {rel} (size/SHA-256)"
+                )
+        ledger_re = re.compile(
+            r"^\|\s*`benchmarks/gcp-study-v106/([^`]+)`\s*\|\s*`([\d,]+)`\s*\|\s*`([0-9a-f]{64})`"
+        )
+        for rel, no, line in docs:
+            m = ledger_re.match(line)
+            if not m:
+                continue
+            artifact_rel, size_txt, sha = m.group(1), m.group(2), m.group(3)
+            size = int(size_txt.replace(",", ""))
+            artifact = gcp_dir / artifact_rel
+            if not artifact.is_file():
+                errors.append(
+                    f"{rel}:{no} ledger row names missing artifact {artifact_rel}"
+                )
+                continue
+            raw = artifact.read_bytes()
+            expected_sha, expected_size = manifest.get(
+                artifact_rel, (hashlib.sha256(raw).hexdigest(), len(raw))
+            )
+            if (sha, size) != (expected_sha, expected_size):
+                source = (
+                    "SHA256SUMS.tsv" if artifact_rel in manifest else "the artifact"
+                )
+                errors.append(
+                    f"{rel}:{no} GCP ledger row for {artifact_rel} disagrees with "
+                    f"{source}: doc `{size_txt}`/`{sha[:12]}…`, actual "
+                    f"`{expected_size:,}`/`{expected_sha[:12]}…`"
+                )
+
+    # 2. Truth-set F1: a quoted value that only exists at the optimal QUAL
+    #    threshold must say so (the callset F1 is the untresholded value).
+    truth_values: dict[str, tuple[float | None, float | None]] = {}
+    if ev_dir.is_dir():
+        for path in sorted(ev_dir.glob("*-truth.json")):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            rust = (data.get("extra") or {}).get("rust") or {}
+            raw = rust.get("f_measure")
+            optimal = (rust.get("optimal") or {}).get("f_measure")
+            truth_values[path.name] = (
+                float(raw) if isinstance(raw, (int, float)) else None,
+                float(optimal) if isinstance(optimal, (int, float)) else None,
+            )
+    f1_re = re.compile(r"F_?1\s*[:=]\s*\$?\s*([0-9]+(?:\.[0-9]+)?)")
+    labeled_re = re.compile(r"optimal|\bQUAL\b|threshold", re.IGNORECASE)
+    for rel, no, line in docs:
+        named = sorted(name for name in truth_values if name in line)
+        for m in f1_re.finditer(line):
+            value = _fmt4(float(m.group(1)))
+            raw_hits = sorted(
+                name
+                for name, (raw, _) in truth_values.items()
+                if raw is not None and _fmt4(raw) == value
+            )
+            optimal_hits = sorted(
+                name
+                for name, (_, optimal) in truth_values.items()
+                if optimal is not None and _fmt4(optimal) == value
+            )
+            match_cell = line[m.start():].split("|", 1)[0]
+            if optimal_hits and not raw_hits and not labeled_re.search(match_cell):
+                errors.append(
+                    f"{rel}:{no} presents the optimal-threshold F_1 = {m.group(1)} "
+                    f"({', '.join(optimal_hits)}) as the callset F_1; label it "
+                    "'at optimal QUAL' or quote the raw value"
+                )
+            if named:
+                documented = {
+                    _fmt4(v)
+                    for name in named
+                    for v in truth_values[name]
+                    if v is not None
+                }
+                if value not in documented:
+                    errors.append(
+                        f"{rel}:{no} quotes F_1 = {m.group(1)}, which is neither the "
+                        f"raw nor the optimal F_1 of {', '.join(named)}"
+                    )
+
+    # 3. Extended-modalities suite: the documented count is variants + .var rows.
+    ext_path = ev_dir / "extended-coverage-tier2.json"
+    if ext_path.is_file():
+        data = json.loads(ext_path.read_text(encoding="utf-8"))
+        modalities = data.get("modalities") or {}
+        variants_total = sum(
+            int(m.get("variants") or 0)
+            for m in modalities.values()
+            if isinstance(m, dict)
+        )
+        rows_total = sum(
+            int(m.get("rows") or 0) for m in modalities.values() if isinstance(m, dict)
+        )
+        grand_total = variants_total + rows_total
+        grand_txt = f"{grand_total:,}"
+        for rel, no, line in docs:
+            if grand_txt in line and not re.search(
+                rf"{re.escape(grand_txt)}\s+(?:total\s+)?rows", line
+            ):
+                errors.append(
+                    f"{rel}:{no} attributes {grand_txt} variants to the extended suite; "
+                    f"evidence records {variants_total:,} variants + {rows_total:,} .var rows"
+                )
+            if "extended-coverage-tier2.json" in line:
+                for m in re.finditer(r"([\d,]+)\s+variants", line):
+                    count = int(m.group(1).replace(",", ""))
+                    if count != variants_total and count != grand_total:
+                        errors.append(
+                            f"{rel}:{no} quotes {m.group(1)} variants for the extended "
+                            f"suite; evidence records {variants_total:,}"
+                        )
+
+    # 4. Chromosome 1 scale: scale.json records timing/RSS only, no variant count.
+    scale_path = ev_dir / "scale.json"
+    if scale_path.is_file():
+        data = json.loads(scale_path.read_text(encoding="utf-8"))
+        extra = data.get("extra") or {}
+        scale_count = data.get("n_variants") or extra.get("n_variants")
+        scale_marker = re.compile(
+            r"scale\.json|Chr1 Scale|Chromosome 1 Scale|Whole Chromosome 1 Scale"
+        )
+        for rel, no, line in docs:
+            if not scale_marker.search(line):
+                continue
+            if scale_count is None:
+                if "2,840,119" in line or re.search(r"[\d,]+\s+variants", line):
+                    errors.append(
+                        f"{rel}:{no} claims a Chr1 variant count; scale.json records none"
+                    )
+            else:
+                for m in re.finditer(r"([\d,]+)\s+variants", line):
+                    if int(m.group(1).replace(",", "")) != int(scale_count):
+                        errors.append(
+                            f"{rel}:{no} quotes {m.group(1)} Chr1 variants; "
+                            f"scale.json records {int(scale_count):,}"
+                        )
+
+    # 5. Intermediate-table schema: the TableModeStyle variants are authoritative.
+    table_rs = repo_root / "crates" / "vardictrust-core" / "src" / "output" / "table.rs"
+    if table_rs.is_file():
+        text = table_rs.read_text(encoding="utf-8")
+        enum_match = re.search(
+            r"enum\s+TableModeStyle\s*\{(.*?)\n\s*\}", text, re.DOTALL
+        )
+        expected: dict[str, list[int]] = {}
+        if enum_match:
+            for mode, num in re.findall(
+                r"\b(Simple|Amplicon|Somatic)(\d+)\b", enum_match.group(1)
+            ):
+                expected.setdefault(mode, []).append(int(num))
+            for mode in expected:
+                expected[mode] = sorted(set(expected[mode]))
+        schema_re = re.compile(
+            r"\b(Simple|Amplicon|Somatic)\s*:?\s+(\d+(?:\s*/\s*\d+)+)"
+        )
+        for rel, no, line in docs:
+            for m in schema_re.finditer(line):
+                mode = m.group(1)
+                if mode not in expected:
+                    continue
+                got = sorted({int(x) for x in re.findall(r"\d+", m.group(2))})
+                if got != expected[mode]:
+                    want = "/".join(str(x) for x in expected[mode])
+                    have = "/".join(str(x) for x in got)
+                    errors.append(
+                        f"{rel}:{no} lists {mode} columns {have}; "
+                        f"output/table.rs defines {want}"
+                    )
+
+    return errors
+
+
+def _release_checker():
+    """Load the release consistency checker, owner of EXPECTED_TEST_COUNTS.
+
+    Imported by path because it lives under .agents/skills/, outside the
+    harness package; it is a plain module with a __main__ guard.
+    """
+    checker_path = (
+        pathlib.Path(__file__).resolve().parent.parent
+        / ".agents"
+        / "skills"
+        / "vardictrust-release"
+        / "scripts"
+        / "check_release_consistency.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "check_release_consistency", checker_path
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load release checker from {checker_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_CHECKER = None
+
+
+def _checker():
+    """Lazily load the checker so importing this module never hard-fails."""
+    global _CHECKER
+    if _CHECKER is None:
+        _CHECKER = _release_checker()
+    return _CHECKER
+
+
+def __getattr__(name):
+    """Lazily expose checker-derived names without importing it eagerly."""
+    if name in ("TEST_COUNT_SURFACES", "test_count_pattern"):
+        return getattr(_checker(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def test_count_values() -> dict[str, int]:
+    return _checker().test_count_values()
+
+
+def sync_test_counts(repo_root: pathlib.Path, check: bool = False) -> list[str]:
+    """Sync every TEST_COUNT_SURFACES occurrence from EXPECTED_TEST_COUNTS.
+
+    Returns one error string per missing or stale surface. In check mode
+    nothing is written; in write mode stale occurrences are rewritten in place
+    and only unrepairable surfaces (missing file or anchor) are returned.
+    """
+    values = test_count_values()
+    errors: list[str] = []
+    checker = _checker()
+    for rel_path, template in checker.TEST_COUNT_SURFACES:
+        path = repo_root / rel_path
+        if not path.is_file():
+            # Partial trees (tests copy only the surfaces they exercise) skip
+            # absent files; the release checker still requires every surface
+            # in the full repository.
+            continue
+        text = path.read_text(encoding="utf-8")
+        expected = template.format(**values)
+        pattern = checker.test_count_pattern(template)
+        matches = list(pattern.finditer(text))
+        if not matches:
+            errors.append(
+                f"{rel_path}: missing harness self-test count surface {expected!r}"
+            )
+            continue
+        new_text = pattern.sub(lambda _match: expected, text)
+        if new_text == text:
+            continue
+        if check:
+            for match in matches:
+                if match.group(0) != expected:
+                    errors.append(
+                        f"{rel_path}: found {match.group(0)!r}, expected {expected!r}"
+                    )
+        else:
+            path.write_text(new_text, encoding="utf-8")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Synchronize documentation fingerprints and SHA-256 evidence tables from benchmarks/evidence/*.json."
@@ -925,7 +1238,15 @@ def main() -> int:
         help="Check whether documentation surfaces are in sync without writing changes (exits 1 if out of sync)",
     )
     args = parser.parse_args()
-    return sync_docs(args.repo_root, check=args.check)
+    rc = sync_docs(args.repo_root, check=args.check)
+    if rc != 0:
+        return rc
+    count_errors = sync_test_counts(args.repo_root, check=args.check)
+    if count_errors:
+        for err in count_errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

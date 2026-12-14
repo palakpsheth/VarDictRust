@@ -571,13 +571,35 @@ impl<R: BufRead> BedLineSource for ReaderBedLines<R> {
                 .unwrap_or(usize::MAX)
                 .min(available.len());
             let window = available.get(..cap).unwrap_or(available);
-            if let Some(nl_idx) = window.iter().position(|&b| b == b'\n') {
-                let take_len = nl_idx.saturating_add(1);
+            // BufferedReader.readLine semantics: `\n`, `\r\n`, or a lone `\r` terminate a line.
+            if let Some(term_idx) = window.iter().position(|&b| b == b'\n' || b == b'\r') {
+                let is_cr = window.get(term_idx) == Some(&b'\r');
+                let mut take_len = term_idx.saturating_add(1);
+                if is_cr && window.get(term_idx.saturating_add(1)) == Some(&b'\n') {
+                    take_len = take_len.saturating_add(1);
+                }
+                let cr_at_window_end = is_cr && term_idx.saturating_add(1) == window.len();
                 if let Some(slice) = window.get(..take_len) {
                     self.raw_buf.extend_from_slice(slice);
                 }
                 self.reader.consume(take_len);
                 bytes_read = bytes_read.saturating_add(take_len as u64);
+                // A CRLF split across fill_buf chunks must stay one separator, not an empty line.
+                if cr_at_window_end && rem > bytes_read {
+                    loop {
+                        match self.reader.fill_buf() {
+                            Ok(next) => {
+                                if next.first() == Some(&b'\n') {
+                                    self.reader.consume(1);
+                                    bytes_read = bytes_read.saturating_add(1);
+                                }
+                                break;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(VardictError::Io(e)),
+                        }
+                    }
+                }
                 break;
             }
             self.raw_buf.extend_from_slice(window);
@@ -721,8 +743,12 @@ fn parse_non_amp_bed_from_source_with_limit<S: BedLineSource>(
     zero_based_override: Option<bool>,
     max_regions: usize,
 ) -> Result<Vec<Vec<Region>>, VardictError> {
-    let is_zero_based = config.zero_based;
-    let format = BedRowFormat {
+    let effective_override =
+        zero_based_override.or_else(|| config.zero_based_defined.then_some(config.zero_based));
+    // RegionBuilder.java:42-55: the 4-column auto-detect mutates `isZeroBased`/`format` for the
+    // whole file, so both persist across lines.
+    let mut is_zero_based = effective_override.unwrap_or(config.zero_based);
+    let mut format = BedRowFormat {
         chr_column: config.col_chr,
         start_column: config.col_start,
         end_column: config.col_end,
@@ -745,24 +771,17 @@ fn parse_non_amp_bed_from_source_with_limit<S: BedLineSource>(
 
         let cols = java_split(line, &config.delimiter)?;
 
-        let mut current_format = format;
-        let mut current_zero_based = is_zero_based;
-
-        // Auto-detect 4-column BED format (RegionBuilder.java:58-68)
-        let effective_override =
-            zero_based_override.or_else(|| config.zero_based_defined.then_some(config.zero_based));
+        // Auto-detect 4-column BED format (RegionBuilder.java:48-62)
         if let (None, [_, c1, c2, _]) = (config.column_for_chromosome, cols.as_slice()) {
             let a1 = parse_int_with_commas(c1)?;
             let a2 = parse_int_with_commas(c2)?;
             if a1 <= a2 {
-                current_format = CUSTOM_BED_ROW_FORMAT;
+                format = CUSTOM_BED_ROW_FORMAT;
                 if effective_override.is_none() {
-                    current_zero_based = true;
+                    is_zero_based = true;
                 }
             }
         }
-
-        let active_zero_based = effective_override.unwrap_or(current_zero_based);
 
         let (
             Some(&chr_col),
@@ -771,17 +790,17 @@ fn parse_non_amp_bed_from_source_with_limit<S: BedLineSource>(
             Some(&thick_start_col),
             Some(&thick_end_col),
         ) = (
-            cols.get(current_format.chr_column),
-            cols.get(current_format.start_column),
-            cols.get(current_format.end_column),
-            cols.get(current_format.thick_start_column),
-            cols.get(current_format.thick_end_column),
+            cols.get(format.chr_column),
+            cols.get(format.start_column),
+            cols.get(format.end_column),
+            cols.get(format.thick_start_column),
+            cols.get(format.thick_end_column),
         )
         else {
             return Err(VardictError::Parse(format!(
                 "Region line has {} columns, expected at least {} (for 3-, 5-, or 6-column non-amplicon BED files, pass -c 1 -S 2 -E 3 -z for standard 0-based BED or -c 1 -S 2 -E 3 for 1-based regions)",
                 cols.len(),
-                current_format.thick_end_column.saturating_add(1)
+                format.thick_end_column.saturating_add(1)
             )));
         };
 
@@ -789,7 +808,7 @@ fn parse_non_amp_bed_from_source_with_limit<S: BedLineSource>(
         let cds_start = parse_int_with_commas(start_col)?;
         let cds_end = parse_int_with_commas(end_col)?;
 
-        let gene = match cols.get(current_format.gene_column) {
+        let gene = match cols.get(format.gene_column) {
             Some(&g) => g.to_string(),
             None => chr.clone(),
         };
@@ -825,7 +844,7 @@ fn parse_non_amp_bed_from_source_with_limit<S: BedLineSource>(
             thick_start = thick_start.saturating_sub(config.extension);
             thick_end = thick_end.saturating_add(config.extension);
 
-            if active_zero_based && thick_start < thick_end {
+            if is_zero_based && thick_start < thick_end {
                 thick_start = thick_start.saturating_add(1);
             }
 
@@ -1927,6 +1946,54 @@ Y\t59042860\t59047860\tY_59042860_5\t0\t.\t59042860\t59047860
         // 4. 4-col BED with non-numeric col 1/2 errors loudly (RegionBuilderTest.testIncorrectRegions)
         let bad_4col = "chr1\tbad\t200\tGENE\n";
         assert!(parse_non_amp_bed_from_reader(bad_4col.as_bytes(), &cfg, &chrs, None).is_err());
+    }
+
+    #[test]
+    fn bed_4col_format_state_persists_across_lines() {
+        // RegionBuilder.java:44-55 mutates `format`/`isZeroBased` once for the whole file, so a
+        // later 5-column row keeps CUSTOM_BED_ROW_FORMAT after a 4-column row.
+        let mut cfg = Config::default();
+        cfg.delimiter = "\t".to_string();
+        let mut chr_lengths = HashMap::new();
+        chr_lengths.insert("chr1".to_string(), 1_000_000);
+        let lines = vec![
+            "chr1\t100\t200\t5".to_string(),
+            "chr1\t100\t200\t5\textra".to_string(),
+        ];
+        let regs = parse_bed_from_lines(&lines, &cfg, &chr_lengths, None)
+            .expect("Java accepts this mixed-width BED");
+        assert_eq!(regs.len(), 2);
+    }
+
+    #[test]
+    fn bed_reader_splits_on_lone_cr() {
+        // BufferedReader.readLine terminates on a lone CR as well as LF / CRLF.
+        let mut cfg = Config::default();
+        cfg.delimiter = "\t".to_string();
+        cfg.col_chr = 0;
+        cfg.col_start = 1;
+        cfg.col_end = 2;
+        cfg.col_seg_start = 1;
+        cfg.col_seg_end = 2;
+        cfg.col_gene = Some(3);
+        cfg.column_for_chromosome = Some(0);
+        let mut chr_lengths = HashMap::new();
+        chr_lengths.insert("chr1".to_string(), 1_000_000);
+        let raw = b"chr1\t100\t200\tG\rchr1\t300\t400\tG\r";
+        let regs =
+            parse_bed_from_reader(std::io::Cursor::new(raw), &cfg, &chr_lengths, None).unwrap();
+        assert_eq!(regs.len(), 2);
+        assert_eq!(regs[0][0].start, Pos1(100));
+        assert_eq!(regs[1][0].start, Pos1(300));
+    }
+
+    #[test]
+    fn bed_reader_crlf_across_chunk_boundary_is_one_line() {
+        // A fill_buf chunk boundary between CR and LF must not yield an empty line.
+        let raw = b"chr1\t100\t200\tG\r\nchr1\t300\t400\tG\r\n";
+        let reader = std::io::BufReader::with_capacity(1, std::io::Cursor::new(raw.as_slice()));
+        let lines = read_bed_lines_with_limit(reader, MAX_BED_BYTES).unwrap();
+        assert_eq!(lines, vec!["chr1\t100\t200\tG", "chr1\t300\t400\tG"]);
     }
 
     #[test]

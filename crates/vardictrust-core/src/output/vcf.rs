@@ -189,6 +189,10 @@ fn load_contigs_checked(
 
 /// Load contig lengths from reference .fai index, falling back to BAM header.
 /// Ports print_contigs / print_reference logic and fixes issue #320.
+#[deprecated(
+    since = "1.4.0",
+    note = "contig lengths are resolved internally by the VCF writer via load_contigs_checked; removal planned for 2.0"
+)]
 pub fn load_contigs(
     reference_path: &str,
     bam_chrom_lengths: &HashMap<String, usize>,
@@ -3695,11 +3699,13 @@ pub(crate) fn print_paired_vcf_header_with_contigs_and_prior<W: Write>(
         }
     }
 
-    // ports var2vcf_paired.pl:43-49,115 — sample names
-    let (sample, samplem) = match config.sample.split_once('|') {
-        Some((s, m)) if !m.is_empty() => (s.to_string(), m.to_string()),
-        Some((s, _)) => (s.to_string(), format!("{}-match", s)),
-        None => (config.sample.clone(), format!("{}-match", config.sample)),
+    // ports var2vcf_paired.pl:43-49,115 — sample names; Perl `split` keeps only the
+    // first two fields and drops trailing empties, so `-N A|B|C` names `A` and `B`.
+    let mut sample_fields = config.sample.split('|');
+    let sample = sample_fields.next().unwrap_or_default();
+    let samplem = match sample_fields.next() {
+        Some(m) if !m.is_empty() => m.to_string(),
+        _ => format!("{sample}-match"),
     };
     let sample_hdr = sample.replace(|c: char| c != ' ' && c.is_whitespace(), "_");
     let samplem_hdr = samplem.replace(|c: char| c != ' ' && c.is_whitespace(), "_");
@@ -4232,6 +4238,11 @@ pub fn format_paired_vcf_record(
         .as_ref()
         .map_or(PAIRED_OPT_I, |t| sanitize_nonneg_f64(t.value, PAIRED_OPT_I));
     let eff_gt_freq = effective_gt_freq(config);
+    // Issue #220: `var2vcf_paired.pl:168` has no `-P` pSTD opt-out. Under Switch 57
+    // honor the unified `--no-pstd-filter` / preset seed for the tumor tag; frozen
+    // profiles keep the unconditional upstream behavior. The `normal_clean` pSTD term
+    // is deliberately left upstream because it also gates the PolymerNoise context.
+    let paired_pstd_gate = !config.compat.paired_pstd_respects_vcf_filter || config.vcf_pstd_filter;
 
     // Normal depth & quality filters (:162-163, :177-183); Q gate dead at MQMEAN=0,
     // kept for fidelity. Without -M (`!config.vcf_paired_strict`), a fully clean NORMAL
@@ -4334,7 +4345,12 @@ pub fn format_paired_vcf_record(
                 filters.push(FilterTag::Text("p8"));
             }
         }
-        if amp_tuple.is_none() && !v1.pstd && !hs_exempt_pstd_v1 && vd1 < eff_min_depth {
+        if paired_pstd_gate
+            && amp_tuple.is_none()
+            && !v1.pstd
+            && !hs_exempt_pstd_v1
+            && vd1 < eff_min_depth
+        {
             filters.push(FilterTag::Text("pSTD"));
         }
         if qual1 < eff_qmean {
@@ -5328,6 +5344,35 @@ mod tests {
     }
 
     #[test]
+    fn paired_header_takes_only_first_two_sample_fields() {
+        let lengths = HashMap::new();
+
+        // ports var2vcf_paired.pl:46 — `($sample, $samplem) = split(/\|/, $opt_N)`
+        let mut config = Config::default();
+        config.sample = "TUMOR|NORMAL|extra".to_string();
+        let mut buf = Vec::new();
+        print_paired_vcf_header(&mut buf, &config, &lengths).unwrap();
+        let h = String::from_utf8(buf).unwrap();
+        assert!(
+            h.ends_with("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTUMOR\tNORMAL\n"),
+            "{h}"
+        );
+
+        // Perl `split` drops trailing empty fields, so `TUMOR|` falls back to `TUMOR-match`
+        // (var2vcf_paired.pl:46-47).
+        config.sample = "TUMOR|".to_string();
+        let mut buf = Vec::new();
+        print_paired_vcf_header(&mut buf, &config, &lengths).unwrap();
+        let h = String::from_utf8(buf).unwrap();
+        assert!(
+            h.ends_with(
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTUMOR\tTUMOR-match\n"
+            ),
+            "{h}"
+        );
+    }
+
+    #[test]
     fn test_paired_germline_passthrough_and_status_annotation() {
         let config = Config::default(); // freq 0.01
                                         // Tumor fails q22.5 only; normal is clean → germline passthrough (:217-219).
@@ -6289,6 +6334,94 @@ mod tests {
             &config,
         );
         assert_eq!(rec_norm_bias_msi2.filter_str(), "Bias;MSI12");
+
+        // 4. Switch 57 (`paired_pstd_respects_vcf_filter`): `--compat=v1.3|off`
+        //    honors `vcf_pstd_filter=false` for the paired tumor pSTD tag. The
+        //    immutable pins (VJ/V1_1/V1_2) keep upstream
+        //    `var2vcf_paired.pl:168` unconditional behavior.
+        use crate::config::{
+            CompatProfile, VcfThreshold, WorkflowPreset, COMPAT_OFF, COMPAT_V1_1, COMPAT_V1_2,
+            COMPAT_V1_3, COMPAT_VARDICTJAVA_1_8_3,
+        };
+        let mut pstd_tumor = clean_normal();
+        pstd_tumor.var_type = "SNV".to_string();
+        pstd_tumor.pstd = false; // PSTD == 0
+        pstd_tumor.pos_coverage = 4; // VD=4: < 10 explicit depth, >= preset min_vd
+        let mut dirty_normal = clean_normal();
+        dirty_normal.pos_coverage = 0; // VD2=0 keeps normal_clean false
+        let pstd_sv = somatic_sv(pstd_tumor, Some(dirty_normal), "Somatic");
+        let mk_pstd_cfg = |compat: CompatProfile, filter: bool| {
+            let mut c = Config::default();
+            c.vcf_min_depth = Some(VcfThreshold::new(10));
+            c.vcf_pstd_filter = filter;
+            c.compat = compat;
+            c
+        };
+        let has_pstd = |rec: &PairedVcfRecord| rec.filter_str().split(';').any(|f| f == "pSTD");
+        for compat in [COMPAT_VARDICTJAVA_1_8_3, COMPAT_V1_1, COMPAT_V1_2] {
+            assert!(
+                has_pstd(&format_paired_vcf_record(
+                    &pstd_sv,
+                    "chr1",
+                    &mk_pstd_cfg(compat, false)
+                )),
+                "pinned profile {compat:?} must keep upstream paired pSTD"
+            );
+        }
+        assert_eq!(
+            format_paired_vcf_record(&pstd_sv, "chr1", &mk_pstd_cfg(COMPAT_OFF, false))
+                .filter_str(),
+            "PASS",
+            "Switch 57 + vcf_pstd_filter=false must suppress paired tumor pSTD"
+        );
+        assert!(
+            has_pstd(&format_paired_vcf_record(
+                &pstd_sv,
+                "chr1",
+                &mk_pstd_cfg(COMPAT_OFF, true)
+            )),
+            "vcf_pstd_filter=true must keep pSTD under Switch 57"
+        );
+        assert!(
+            !has_pstd(&format_paired_vcf_record(
+                &pstd_sv,
+                "chr1",
+                &mk_pstd_cfg(COMPAT_V1_3, false)
+            )),
+            "--compat=v1.3 tracks the v1.3 series latest and must honor --no-pstd-filter"
+        );
+        // Preset seeds: hifi/ont resolve to COMPAT_OFF and set the filter off.
+        let hifi = Config::from_preset(WorkflowPreset::Hifi);
+        assert!(!hifi.vcf_pstd_filter);
+        assert!(
+            !has_pstd(&format_paired_vcf_record(&pstd_sv, "chr1", &hifi)),
+            "--preset hifi must suppress paired pSTD"
+        );
+        let mut hifi_v12 = hifi.clone();
+        hifi_v12.compat = COMPAT_V1_2;
+        assert!(
+            has_pstd(&format_paired_vcf_record(&pstd_sv, "chr1", &hifi_v12)),
+            "--preset hifi + --compat=v1.2 keeps the frozen upstream pSTD"
+        );
+
+        // 5. Switch 57 deliberately does NOT gate the normal-side pSTD term:
+        //    `normal_clean` stays false (preserving the PolymerNoise context), so
+        //    a tumor q22.5 is not overridden to PASS.
+        let mut dirty_pstd_normal = clean_normal();
+        dirty_pstd_normal.pstd = false;
+        dirty_pstd_normal.pos_coverage = 4; // >= min_vd 3 but < min_depth 10 -> only the pSTD term
+        let mut low_q_tumor = clean_normal();
+        low_q_tumor.mean_quality = 10.0; // q22.5
+        assert_eq!(
+            format_paired_vcf_record(
+                &somatic_sv(low_q_tumor, Some(dirty_pstd_normal), "Somatic"),
+                "chr1",
+                &mk_pstd_cfg(COMPAT_OFF, false),
+            )
+            .filter_str(),
+            "q22.5",
+            "normal-side pSTD remains upstream under Switch 57"
+        );
 
         check_paired_strict_and_pval_semantics();
     }

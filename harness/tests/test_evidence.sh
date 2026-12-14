@@ -165,6 +165,15 @@ if ! [[ "$fp_default" =~ ^[0-9a-f]{16}$ && "$fp_perf" =~ ^[0-9a-f]{16}$ ]]; then
   fail=1
 fi
 
+# 5b. Every truth evaluator that can change a concordance verdict must be in GATE_FILES,
+#     so editing one changes the engine fingerprint.
+gate_has() { sed -n '/^GATE_FILES=(/,/^)/p' harness/engine_fingerprint.sh | grep -qx "[[:space:]]*$1"; }
+for evaluator in harness/concordance.sh harness/concordance_germline.sh harness/concordance_multimodal.sh \
+                 harness/concordance_pair.sh harness/concordance_sv.sh harness/lib/concordance_cpp.sh \
+                 harness/record_evidence.py harness/perf_budget.py; do
+  gate_has "$evaluator" || { echo "FAIL: truth evaluator $evaluator missing from engine_fingerprint.sh GATE_FILES" >&2; fail=1; }
+done
+
 # 6. ev_scale (acceptance.sh item 5): the scale bench is carried only while the perf-relevant code is unchanged
 #    (extra.perf_fingerprint); there is no waiver. P>=4 / bar>=2.4 is the pre-registered bar.
 eval "$(sed -n '/^ev_scale()/,/^}/p' harness/acceptance.sh)"

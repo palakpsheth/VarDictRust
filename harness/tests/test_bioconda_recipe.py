@@ -702,12 +702,16 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn("  license: MIT\n", txt_def)
             default_ver_tuple = tuple(int(x) for x in default_ver.split("."))
             expected_def_switches = (
-                "56 switches"
-                if default_ver_tuple >= (1, 3, 0)
+                "57 switches"
+                if default_ver_tuple >= (1, 3, 1)
                 else (
-                    "53 switches"
-                    if default_ver_tuple >= (1, 2, 1)
-                    else ("50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches")
+                    "56 switches"
+                    if default_ver_tuple >= (1, 3, 0)
+                    else (
+                        "53 switches"
+                        if default_ver_tuple >= (1, 2, 1)
+                        else ("50 switches" if default_ver_tuple >= (1, 2, 0) else "32 switches")
+                    )
                 )
             )
             expected_def_compat = (
@@ -730,7 +734,7 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn(f"Update vardictrust to {default_ver}", r_def.stdout)
             self.assertNotIn("add-vardictrust", r_def.stdout)
 
-            # 1c) Explicit 1.2.0 emits 50 switches, 1.2.1 emits 53 switches, and >= 1.3.0 emits 56 switches + --compat=v1.1|v1.2|v1.3|off
+            # 1c) Explicit 1.2.0 emits 50 switches, 1.2.1 emits 53 switches, 1.3.0 emits 56, and >= 1.3.1 emits 57 + --compat=v1.1|v1.2|v1.3|off
             r120 = subprocess.run(
                 [
                     "bash",
@@ -799,9 +803,33 @@ class TestBiocondaRecipe(unittest.TestCase):
             self.assertIn('{% set version = "1.3.0" %}', txt130)
             self.assertIn("56 switches", txt130)
             self.assertIn("--compat=v1.1|v1.2|v1.3|off", txt130)
+            self.assertNotIn("57 switches", txt130)
             self.assertNotIn("53 switches", txt130)
             self.assertNotIn("50 switches", txt130)
             self.assertIn("Update vardictrust to 1.3.0", r130.stdout)
+
+            r131 = subprocess.run(
+                [
+                    "bash",
+                    str(prep_script),
+                    "1.3.1",
+                    "--offline-sha256",
+                    "d8" * 32,
+                    "--meta-yaml",
+                    str(tmp_meta),
+                ],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r131.returncode, 0, f"prepare_bioconda_pr.sh 1.3.1 failed:\n{r131.stderr}")
+            txt131 = tmp_meta.read_text(encoding="utf-8")
+            self.assertIn('{% set version = "1.3.1" %}', txt131)
+            self.assertIn("57 switches", txt131)
+            self.assertNotIn("56 switches", txt131)
+            self.assertIn("--compat=v1.1|v1.2|v1.3|off", txt131)
+            self.assertIn("Update vardictrust to 1.3.1", r131.stdout)
 
             # 2) 1.1.0 transitions cleanly to pure MIT + 32 switches + presets + -sp
             r11 = subprocess.run(
@@ -1057,12 +1085,12 @@ class TestNfCoreModulePackaging(unittest.TestCase):
         )
 
     def test_readme_container_uris_match_nfcore_meta(self):
-        readme = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
+        readme = (ROOT_DIR / "docs" / "usage.md").read_text(encoding="utf-8")
         meta_yml = (NFCORE_MOD_DIR / "meta.yml").read_text(encoding="utf-8")
         self.assertNotIn(
             "ghcr.io/palakpsheth/vardictrust",
             readme,
-            "README.md must not reference unpublished ghcr.io/palakpsheth/vardictrust images",
+            "docs/usage.md must not reference unpublished ghcr.io/palakpsheth/vardictrust images",
         )
         wave_uris = re.findall(
             r"(?:oras://)?community\.wave\.seqera\.io/library/htslib_vardictrust:[0-9a-f]{16}",
@@ -1071,13 +1099,13 @@ class TestNfCoreModulePackaging(unittest.TestCase):
         self.assertGreaterEqual(
             len(wave_uris),
             2,
-            "README.md must document verified multi-arch Seqera Wave container URIs",
+            "docs/usage.md must document verified multi-arch Seqera Wave container URIs",
         )
         for uri in wave_uris:
             self.assertIn(
                 uri,
                 meta_yml,
-                f"README.md Wave container URI {uri!r} not found in packaging/nf-core/modules/vardictrust/meta.yml",
+                f"docs/usage.md Wave container URI {uri!r} not found in packaging/nf-core/modules/vardictrust/meta.yml",
             )
 
     def test_prepare_nfcore_pr_pure_mit_and_wave_uri_sync(self):
@@ -1647,13 +1675,19 @@ class TestRepoAgentSkills(unittest.TestCase):
 
             valid_130 = stale_130.replace(
                 "(--compat=v1.1|v1.2|off)", "(--compat=v1.1|v1.2|v1.3|off)"
-            ).replace(
-                "(53 switches)", f"({mod.EXPECTED_COMPAT_SWITCH_COUNT} switches)"
-            )
+            ).replace("(53 switches)", "(56 switches)")
             (bc_dir / "meta.yaml").write_text(valid_130, encoding="utf-8")
             bc_130_errs: list[str] = []
             mod.check_bioconda_meta_surface(fake_root, "1.3.0", bc_130_errs)
             self.assertEqual(bc_130_errs, [], f"Valid 1.3.0 meta.yaml rejected: {bc_130_errs}")
+
+            valid_131 = valid_130.replace("(56 switches)", "(57 switches)").replace(
+                '{% set version = "1.3.0" %}', '{% set version = "1.3.1" %}'
+            )
+            (bc_dir / "meta.yaml").write_text(valid_131, encoding="utf-8")
+            bc_131_errs: list[str] = []
+            mod.check_bioconda_meta_surface(fake_root, "1.3.1", bc_131_errs)
+            self.assertEqual(bc_131_errs, [], f"Valid 1.3.1 meta.yaml rejected: {bc_131_errs}")
 
             sec_stale_errs: list[str] = []
             mod.check_security_policy_surface(fake_root, "1.2.0", sec_stale_errs)

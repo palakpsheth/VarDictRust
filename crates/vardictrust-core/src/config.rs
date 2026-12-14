@@ -55,9 +55,9 @@ pub enum CompatTarget {
     V1_1,
     /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`): permanently freezes switches `1..=53` (`v1.2.1`, keeping `54..=56` disabled) and stamps `##VarDictRustCompat=v1.2` in the VCF header.
     V1_2,
-    /// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`): enables switches `1..=56` and stamps `##VarDictRustCompat=v1.3` in the VCF header.
+    /// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`): enables switches `1..=57` and stamps `##VarDictRustCompat=v1.3` in the VCF header.
     V1_3,
-    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=56`) and stamps `##VarDictRustCompat=off` in the VCF header.
+    /// Compatibility off (`--compat=off`): rolling alias for the latest [`CompatProfile`] (`1..=57`) and stamps `##VarDictRustCompat=off` in the VCF header.
     Off,
 }
 
@@ -87,7 +87,7 @@ impl CompatTarget {
     }
 }
 
-/// Resolved compatibility behavior switches (56 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, and `Issues #188`/`#190`/`#199` flags) derived from [`CompatTarget`].
+/// Resolved compatibility behavior switches (57 independent correctness, scale, SV/BND interop, amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 `Issue #160`, `Issues #188`/`#190`/`#199`, and paired `pSTD` flags) derived from [`CompatTarget`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompatProfile {
@@ -204,9 +204,12 @@ pub struct CompatProfile {
     pub cigar_mnv_no_plus5_qcliff: bool,
     /// Issue #199 (`Switch 56`): When `vtc.is_noise(config.base_qual, config.lofreq)` zeroes normal support in `determinate_type` (`SomaticPostProcessModule.java:365-367`), promote all concrete non-symbolic alleles (`!vartype.is_empty() && !var_allele.contains('<')`) to `StrongSomatic`.
     pub somatic_is_noise_indel_strong: bool,
+    /// Issue #220 (`var2vcf_paired.pl:168,179`): Honor [`Config::vcf_pstd_filter`]
+    /// (`--no-pstd-filter`, `--preset hifi|ont`) for the paired tumor `FILTER=pSTD`.
+    pub paired_pstd_respects_vcf_filter: bool,
 }
 
-/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 56 [`CompatProfile`] fixes disabled).
+/// Default `v1.x` VarDictJava v1.8.3 / `var2vcf_*.pl` parity profile (`--compat=vardictjava`, all 57 [`CompatProfile`] fixes disabled).
 pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     target: CompatTarget::VardictJava183,
     sanitize_sample_info: false,
@@ -265,10 +268,11 @@ pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {
     cigar_rescue_anchored_dual_sclip: false,
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
+    paired_pstd_respects_vcf_filter: false,
 };
 
 /// Immutable `v1.1.0` compatibility profile (`--compat=v1.1`) enabling the exact 32 `v1.1.0`
-/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=56` disabled.
+/// switches (`1..=32`: `sanitize_sample_info` through `canonical_vcf_gt`) while keeping `33..=57` disabled.
 pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     target: CompatTarget::V1_1,
     sanitize_sample_info: true,
@@ -327,10 +331,11 @@ pub const COMPAT_V1_1: CompatProfile = CompatProfile {
     cigar_rescue_anchored_dual_sclip: false,
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
+    paired_pstd_respects_vcf_filter: false,
 };
 
 /// Immutable `v1.2` series compatibility profile (`--compat=v1.2`) permanently freezing switches
-/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=56` disabled.
+/// `1..=53` (`sanitize_sample_info` through `pileup_left_align_sort_and_seam`) while keeping `54..=57` disabled.
 pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     target: CompatTarget::V1_2,
     sanitize_sample_info: true,
@@ -389,15 +394,16 @@ pub const COMPAT_V1_2: CompatProfile = CompatProfile {
     cigar_rescue_anchored_dual_sclip: false,
     cigar_mnv_no_plus5_qcliff: false,
     somatic_is_noise_indel_strong: false,
+    paired_pstd_respects_vcf_filter: false,
 };
 
-/// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`) enabling switches `1..=56`.
+/// Version-pinned `v1.3` series compatibility profile (`--compat=v1.3`) enabling switches `1..=57`.
 pub const COMPAT_V1_3: CompatProfile = CompatProfile {
     target: CompatTarget::V1_3,
     ..COMPAT_OFF
 };
 
-/// Compatibility-off profile (`--compat=off`) enabling all 56 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199` fixes.
+/// Compatibility-off profile (`--compat=off`) enabling all 57 [`CompatProfile`] accuracy, scale, symbolic SV (`<DUP>`, `<INV>`, `<DEL>`, `<INS>`), paired somatic amplicon, VCF schema, `--eqx`, consensus-BAM/CRAM, Wave-8 (`Issue #160`), SV downstream interop, `100 kbp` dynamic-halo tiling, and `Issues #188`/`#190`/`#199` fixes.
 pub const COMPAT_OFF: CompatProfile = CompatProfile {
     target: CompatTarget::Off,
     sanitize_sample_info: true,
@@ -456,6 +462,7 @@ pub const COMPAT_OFF: CompatProfile = CompatProfile {
     cigar_rescue_anchored_dual_sclip: true,
     cigar_mnv_no_plus5_qcliff: true,
     somatic_is_noise_indel_strong: true,
+    paired_pstd_respects_vcf_filter: true,
 };
 
 impl Default for CompatProfile {
@@ -465,8 +472,8 @@ impl Default for CompatProfile {
     }
 }
 
-/// Canonical count of [`CompatProfile`] switches (`1..=56`).
-pub const COMPAT_SWITCH_COUNT: usize = 56;
+/// Canonical count of [`CompatProfile`] switches (`1..=57`).
+pub const COMPAT_SWITCH_COUNT: usize = 57;
 const _: () = assert!(COMPAT_SWITCH_COUNT < 64);
 
 /// Descriptor for one [`CompatProfile`] boolean switch (`0..COMPAT_SWITCH_COUNT`).
@@ -491,13 +498,13 @@ impl CompatProfile {
         COMPAT_V1_2
     }
 
-    /// Return the version-pinned `v1.3` series compatibility profile (`1..=56` switches).
+    /// Return the version-pinned `v1.3` series compatibility profile (`1..=57` switches).
     #[inline]
     pub const fn v1_3() -> Self {
         COMPAT_V1_3
     }
 
-    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=56` order.
+    /// Return all [`COMPAT_SWITCH_COUNT`] switches in canonical `1..=57` order.
     ///
     /// Includes a compile-time-exhaustive destructure of [`CompatProfile`] so adding
     /// a new switch field is a compile error until [`COMPAT_SWITCH_COUNT`] and
@@ -561,6 +568,7 @@ impl CompatProfile {
             cigar_rescue_anchored_dual_sclip: _,
             cigar_mnv_no_plus5_qcliff: _,
             somatic_is_noise_indel_strong: _,
+            paired_pstd_respects_vcf_filter: _,
         } = COMPAT_OFF;
 
         [
@@ -900,6 +908,12 @@ impl CompatProfile {
                 get: |p| p.somatic_is_noise_indel_strong,
                 set: |p, v| p.somatic_is_noise_indel_strong = v,
             },
+            CompatSwitchSpec {
+                index: 56,
+                name: "paired_pstd_respects_vcf_filter",
+                get: |p| p.paired_pstd_respects_vcf_filter,
+                set: |p, v| p.paired_pstd_respects_vcf_filter = v,
+            },
         ]
     }
 
@@ -922,7 +936,7 @@ impl CompatProfile {
         Some(p)
     }
 
-    /// Construct a [`CompatProfile`] from a 56-bit bitmask (`bit i` controls switch `i`).
+    /// Construct a [`CompatProfile`] from a [`COMPAT_SWITCH_COUNT`]-bit bitmask (`bit i` controls switch `i`).
     pub fn from_mask(mask: u64) -> Self {
         let active_mask = mask & ((1u64 << COMPAT_SWITCH_COUNT) - 1);
         let mut p = COMPAT_VARDICTJAVA_1_8_3;
@@ -1352,6 +1366,10 @@ pub struct Config {
     pub splice: bool,
     /// Pileup-only mode.
     pub pileup: bool,
+    /// Explicit `-p` row-ordering capability (`--pileup-sort`): monotonic `Start`
+    /// order and split-tile seam holdback without activating any `CompatProfile`
+    /// normalization switch (`Switch 3/15/35/37/38/53`). Requires `--emit-intermediate -p`.
+    pub pileup_sort: bool,
     /// Debug mode (-D): append per-read debug columns to intermediate output.
     pub debug: bool,
     /// Debug print target.
@@ -1517,6 +1535,7 @@ impl Default for Config {
             deldupvar: false,
             splice: false,
             pileup: false,
+            pileup_sort: false,
             debug: false,
             debug_print: None,
             crispr_cutting_site: None,
@@ -1847,6 +1866,12 @@ impl Config {
         }
     }
 
+    /// True when `-p` rows should be ordered by `--pileup-sort` independently of
+    /// `Switch 53` (`CompatProfile::pileup_left_align_sort_and_seam`).
+    pub fn pileup_sort_enabled(&self) -> bool {
+        self.pileup && self.pileup_sort
+    }
+
     /// Ports `!conf.samfilter.equals("0")` in `SamView.java:101` (`0x100` secondary alignment skip)
     /// and `CigarParser.java:367` (`0x800` supplementary alignment skip).
     /// When `samfilter_raw` was updated from default `"0x504"`, checks `samfilter_raw != "0"`;
@@ -2100,9 +2125,184 @@ pub fn parse_java_number_usize(s: &str) -> Result<usize, String> {
 }
 
 /// Unsigned `u8` wrapper around [`parse_java_number_i32`] rejecting out-of-range results.
+#[deprecated(
+    since = "1.4.0",
+    note = "use parse_java_number_u32 or parse_java_number_usize with try_from; removal planned for 2.0"
+)]
 pub fn parse_java_number_u8(s: &str) -> Result<u8, String> {
     let v = parse_java_number_i32(s)?;
     u8::try_from(v).map_err(|_| format!("Invalid u8 value '{s}'"))
+}
+
+/// Ports `Double.parseDouble`'s full grammar: surrounding whitespace, optional sign,
+/// `NaN`/`Infinity`, decimal and hexadecimal (`0x1.0p-1`) significands, and the optional
+/// `f`/`F`/`d`/`D` suffix.
+pub fn parse_java_double(s: &str) -> Result<f64, String> {
+    // Java's `String.trim()` strips only code points <= U+0020, not Unicode whitespace.
+    let trimmed = s.trim_matches(|c: char| c <= ' ');
+    let (negative, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if unsigned == "NaN" {
+        return Ok(f64::NAN);
+    }
+    if unsigned == "Infinity" {
+        return Ok(if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    let core = trimmed
+        .strip_suffix(['f', 'F', 'd', 'D'])
+        .unwrap_or(trimmed);
+    let unsigned_core = unsigned
+        .strip_suffix(['f', 'F', 'd', 'D'])
+        .unwrap_or(unsigned);
+    if let Some(hex) = unsigned_core
+        .strip_prefix("0x")
+        .or_else(|| unsigned_core.strip_prefix("0X"))
+    {
+        let magnitude =
+            parse_hex_float_magnitude(hex).ok_or_else(|| format!("Invalid numeric value '{s}'"))?;
+        return Ok(if negative { -magnitude } else { magnitude });
+    }
+    let value = core
+        .parse::<f64>()
+        .map_err(|_| format!("Invalid numeric value '{s}'"))?;
+    // Rust also accepts `inf`/`infinity` (and `NaN` with a suffix), which Java rejects;
+    // overflow always contains a digit.
+    if !value.is_finite() && !core.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid numeric value '{s}'"));
+    }
+    Ok(value)
+}
+
+/// Magnitude of a Java hexadecimal floating-point significand (the part after `0x`):
+/// hex digits with an optional `.` and a mandatory `p`/`P` binary exponent.
+///
+/// The significand is accumulated exactly in a `u128` window while digits that no
+/// longer fit only feed a sticky bit, so an arbitrarily long significand cannot
+/// overflow before its exponent compensates: `0x1` followed by 256 zeroes and
+/// `p-1024` is exactly `1.0`, which an `f64` accumulation turns into `Infinity`
+/// before the final scaling. The exact value is then rounded to nearest-even.
+fn parse_hex_float_magnitude(body: &str) -> Option<f64> {
+    let (significand, exponent) = body.split_once(['p', 'P'])?;
+    let exponent: i64 = exponent.parse().ok()?;
+    let (int_part, frac_part) = significand.split_once('.').unwrap_or((significand, ""));
+    let frac_len = i64::try_from(frac_part.len()).ok()?;
+    let mut mant: u128 = 0;
+    let mut sticky = false;
+    let mut dropped_digits: i64 = 0;
+    let mut any_digit = false;
+    for c in int_part.bytes().chain(frac_part.bytes()) {
+        let digit = (c as char).to_digit(16)?;
+        any_digit = true;
+        if mant == 0 && digit == 0 {
+            continue;
+        }
+        if mant >> 116 == 0 {
+            mant = mant * 16 + u128::from(digit);
+        } else {
+            dropped_digits = dropped_digits.saturating_add(1);
+            sticky |= digit != 0;
+        }
+    }
+    if !any_digit {
+        return None;
+    }
+    if mant == 0 {
+        // `0 * 2^huge` would be NaN, but Java parses a zero significand as zero.
+        return Some(0.0);
+    }
+    let exp2 = exponent
+        .saturating_sub(4_i64.saturating_mul(frac_len))
+        .saturating_add(4_i64.saturating_mul(dropped_digits));
+    round_hex_significand_to_f64(mant, exp2, sticky)
+}
+
+/// Rounds `(mant + fraction) * 2^exp2` to the nearest `f64`, ties to even, where
+/// `sticky` marks a nonzero fraction below `mant`'s last bit.
+fn round_hex_significand_to_f64(mant: u128, exp2: i64, sticky: bool) -> Option<f64> {
+    let hb = i64::from(127 - mant.leading_zeros());
+    let mut e = hb.saturating_add(exp2);
+    if e > 1023 {
+        return Some(f64::INFINITY);
+    }
+    if e < -1075 {
+        return Some(0.0);
+    }
+    if e >= -1022 {
+        // Normal result: keep a 53-bit significand.
+        let mut m = round_shift_right(mant, hb - 52, sticky);
+        if m == 1u128 << 53 {
+            m >>= 1;
+            e += 1;
+            if e > 1023 {
+                return Some(f64::INFINITY);
+            }
+        }
+        return Some((m as f64) * pow2(e - 52)?);
+    }
+    // Subnormal result: round to a multiple of 2^-1074.
+    let shift = exp2.saturating_add(1074);
+    let m = if shift >= 0 {
+        // `e < -1022` bounds the value below 2^-1022, so this cannot overflow.
+        mant << u32::try_from(shift).ok()?
+    } else {
+        round_shift_right(mant, -shift, sticky)
+    };
+    Some((m as f64) * pow2(-1074)?)
+}
+
+/// Shifts `mant` right by `shift` bits (left when negative), rounding to nearest
+/// with ties to even. Discarded bits and `sticky` form the inexact remainder.
+fn round_shift_right(mant: u128, shift: i64, sticky: bool) -> u128 {
+    if shift <= 0 {
+        // Callers only shift left within a 53-bit significand.
+        return mant << u32::try_from(-shift).unwrap_or(0);
+    }
+    let shift = u32::try_from(shift).unwrap_or(u32::MAX);
+    let kept = if shift >= 128 { 0 } else { mant >> shift };
+    let guard = shift <= 128 && (mant >> (shift - 1)) & 1 == 1;
+    let rest = sticky
+        || if shift > 128 {
+            mant != 0
+        } else if shift >= 2 {
+            mant & ((1u128 << (shift - 1)) - 1) != 0
+        } else {
+            false
+        };
+    if guard && (rest || kept & 1 == 1) {
+        kept + 1
+    } else {
+        kept
+    }
+}
+
+/// Exactly representable `2^exp`, or `None` outside `f64`'s finite range.
+fn pow2(exp: i64) -> Option<f64> {
+    if !(-1074..=1023).contains(&exp) {
+        return None;
+    }
+    Some(f64::from_bits(if exp >= -1022 {
+        ((exp + 1023) as u64) << 52
+    } else {
+        1u64 << (exp + 1074)
+    }))
+}
+
+/// Strict `-a`/`--amplicon` `"distance:overlap[:ignored...]"` parser, matching
+/// `CigarParser.parseCigarWithAmpCase` (`CigarParser.java:1311-1321`):
+/// `split(":")[0]` via `Integer.parseInt` (strict, no whitespace) and `split[1]`
+/// via `Double.parseDouble` (trims surrounding whitespace). Extra fields are
+/// ignored. `None` when either field is malformed.
+pub fn parse_amplicon_param(raw: &str) -> Option<(i32, f64)> {
+    let mut fields = raw.split(':');
+    let distance = fields.next()?.parse::<i32>().ok()?;
+    let overlap = parse_java_double(fields.next()?).ok()?;
+    Some((distance, overlap))
 }
 
 fn strip_outer_slashes(raw: &str) -> &str {
@@ -2506,9 +2706,10 @@ mod tests {
             cigar_rescue_anchored_dual_sclip,
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
+            paired_pstd_respects_vcf_filter,
         } = vj;
         assert_eq!(vj_target, CompatTarget::VardictJava183);
-        let vj_switches: [bool; 56] = [
+        let vj_switches: [bool; 57] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2565,6 +2766,7 @@ mod tests {
             cigar_rescue_anchored_dual_sclip,
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
+            paired_pstd_respects_vcf_filter,
         ];
         assert!(vj_switches.iter().all(|&flag| !flag));
 
@@ -2627,9 +2829,10 @@ mod tests {
             cigar_rescue_anchored_dual_sclip,
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
+            paired_pstd_respects_vcf_filter,
         } = off;
         assert_eq!(off_target, CompatTarget::Off);
-        let off_switches: [bool; 56] = [
+        let off_switches: [bool; 57] = [
             sanitize_sample_info,
             standard_dup_symbolic_alt,
             shift3_3prime_alleles,
@@ -2686,6 +2889,7 @@ mod tests {
             cigar_rescue_anchored_dual_sclip,
             cigar_mnv_no_plus5_qcliff,
             somatic_is_noise_indel_strong,
+            paired_pstd_respects_vcf_filter,
         ];
         assert!(off_switches.iter().all(|&flag| flag));
 
@@ -3279,6 +3483,69 @@ mod tests {
     }
 
     #[test]
+    fn amplicon_overlap_accepts_full_java_double_grammar() {
+        assert_eq!(parse_amplicon_param("10:0.95d"), Some((10, 0.95)));
+        assert_eq!(parse_amplicon_param("10:0.95F"), Some((10, 0.95)));
+        assert_eq!(parse_amplicon_param("10: .5 "), Some((10, 0.5)));
+        assert_eq!(parse_amplicon_param("10:1e1"), Some((10, 10.0)));
+        assert_eq!(parse_amplicon_param("10:0x1.0p-1"), Some((10, 0.5)));
+        assert_eq!(parse_amplicon_param("10: 0x1.8p1 "), Some((10, 3.0)));
+        assert_eq!(parse_amplicon_param("10:-0x1p3"), Some((10, -8.0)));
+        assert_eq!(parse_amplicon_param("10:0x0p100000"), Some((10, 0.0)));
+        assert_eq!(
+            parse_amplicon_param("10:0x1p100000"),
+            Some((10, f64::INFINITY))
+        );
+        // Java's String.trim() strips code points <= U+0020 only.
+        assert_eq!(parse_amplicon_param("10:\t0.5\u{0}"), Some((10, 0.5)));
+        assert_eq!(
+            parse_amplicon_param("10:Infinity"),
+            Some((10, f64::INFINITY))
+        );
+        assert!(
+            parse_amplicon_param("10:NaN").is_some_and(|(_, v)| v.is_nan()),
+            "Double.parseDouble accepts NaN"
+        );
+        // Java rejects these spellings/grammars.
+        assert!(parse_amplicon_param("10:inf").is_none());
+        assert!(parse_amplicon_param("10:\u{a0}0.5").is_none());
+        assert!(parse_amplicon_param("10:NaNf").is_none());
+        assert!(parse_amplicon_param("10:Infinityd").is_none());
+        assert!(parse_amplicon_param("10:0x1p").is_none());
+        assert!(parse_amplicon_param("10:0x.p1").is_none());
+        assert!(parse_amplicon_param("10:0.95dd").is_none());
+    }
+
+    #[test]
+    fn hex_float_long_significand_does_not_overflow_before_exponent_scales_it() {
+        // `0x1` followed by 256 zeroes is 2^1024; `p-1024` scales it back to exactly
+        // 1.0. Accumulating the significand in f64 reaches Infinity first, and no
+        // later multiplication by 2^-1024 can recover the finite value.
+        let zeros = "0".repeat(256);
+        assert_eq!(parse_java_double(&format!("0x1{zeros}p-1024")), Ok(1.0));
+        // Neighbours: dropped low digits only act through the sticky bit.
+        assert_eq!(
+            parse_java_double(&format!("0x1{}8p-1024", "0".repeat(255))),
+            Ok(1.0)
+        );
+        assert_eq!(
+            parse_java_double(&format!("0x1{}8p-1023", "0".repeat(255))),
+            Ok(2.0)
+        );
+        assert_eq!(parse_java_double(&format!("0x1{zeros}p-1025")), Ok(0.5));
+        // Rounding still applies at the edges of the exponent range.
+        assert_eq!(parse_java_double("0x1.00000000000008p0"), Ok(1.0));
+        assert_eq!(
+            parse_java_double("0x1.00000000000018p0"),
+            Ok(1.0 + 2.0f64.powi(-51))
+        );
+        assert_eq!(parse_java_double("0x1p-1074"), Ok(f64::from_bits(1)));
+        assert_eq!(parse_java_double("0x1p-1075"), Ok(0.0));
+        assert_eq!(parse_java_double("0x1.8p-1075"), Ok(f64::from_bits(1)));
+        assert_eq!(parse_java_double("0x1p1024"), Ok(f64::INFINITY));
+    }
+
+    #[test]
     fn workflow_preset_display_parse_and_from_preset_contract() {
         use crate::types::VardictError;
 
@@ -3419,9 +3686,10 @@ mod tests {
                 cigar_rescue_anchored_dual_sclip,
                 cigar_mnv_no_plus5_qcliff,
                 somatic_is_noise_indel_strong,
+                paired_pstd_respects_vcf_filter,
             } = cfg.compat;
             assert_eq!(preset_target, CompatTarget::Off);
-            let preset_switches: [bool; 56] = [
+            let preset_switches: [bool; 57] = [
                 sanitize_sample_info,
                 standard_dup_symbolic_alt,
                 shift3_3prime_alleles,
@@ -3478,10 +3746,11 @@ mod tests {
                 cigar_rescue_anchored_dual_sclip,
                 cigar_mnv_no_plus5_qcliff,
                 somatic_is_noise_indel_strong,
+                paired_pstd_respects_vcf_filter,
             ];
             assert!(
                 preset_switches.iter().all(|&flag| flag),
-                "expected all 56 CompatProfile switches enabled for preset {preset}"
+                "expected all 57 CompatProfile switches enabled for preset {preset}"
             );
             assert!(cfg.zero_based);
             assert!(!cfg.zero_based_defined);
@@ -3553,7 +3822,7 @@ mod tests {
     fn test_lane3_compat_profile_all_switches_exhaustive_roundtrip() {
         let specs = CompatProfile::all_switches();
         assert_eq!(specs.len(), COMPAT_SWITCH_COUNT);
-        assert_eq!(COMPAT_SWITCH_COUNT, 56);
+        assert_eq!(COMPAT_SWITCH_COUNT, 57);
         assert_eq!(specs[0].name, "sanitize_sample_info");
         assert_eq!(specs[40].name, "strict_unspanned_lgins_stitch");
         assert_eq!(specs[41].name, "consensus_bam_compat");
@@ -3572,7 +3841,7 @@ mod tests {
         assert_eq!(specs[54].name, "cigar_mnv_no_plus5_qcliff");
         assert_eq!(
             specs[COMPAT_SWITCH_COUNT - 1].name,
-            "somatic_is_noise_indel_strong"
+            "paired_pstd_respects_vcf_filter"
         );
 
         let mut seen_names = std::collections::HashSet::new();
@@ -3613,7 +3882,7 @@ mod tests {
         }
         assert_eq!(built_vj, COMPAT_VARDICTJAVA_1_8_3);
 
-        // only_switch(0..56) and without_switch(0..56) + out-of-range None
+        // only_switch(0..57) and without_switch(0..57) + out-of-range None
         assert_eq!(CompatProfile::only_switch(COMPAT_SWITCH_COUNT), None);
         assert_eq!(CompatProfile::only_switch(usize::MAX), None);
         assert_eq!(CompatProfile::without_switch(COMPAT_SWITCH_COUNT), None);
@@ -3631,13 +3900,13 @@ mod tests {
 
         for i in 0..COMPAT_SWITCH_COUNT {
             let only =
-                CompatProfile::only_switch(i).expect("only_switch in 0..56 must return Some");
+                CompatProfile::only_switch(i).expect("only_switch in 0..57 must return Some");
             assert_eq!(only.target, CompatTarget::Off);
             assert_ne!(only, COMPAT_VARDICTJAVA_1_8_3);
             assert_eq!(CompatProfile::from_mask(1u64 << i), only);
 
             let without =
-                CompatProfile::without_switch(i).expect("without_switch in 0..56 must return Some");
+                CompatProfile::without_switch(i).expect("without_switch in 0..57 must return Some");
             assert_eq!(without.target, CompatTarget::Off);
             assert_ne!(without, COMPAT_OFF);
             assert_ne!(without, COMPAT_VARDICTJAVA_1_8_3);
@@ -3648,6 +3917,24 @@ mod tests {
                 assert_eq!((spec.get)(&without), i != j);
             }
         }
+    }
+
+    #[test]
+    fn pileup_sort_is_a_capability_not_a_compat_switch() {
+        assert!(!Config::default().pileup_sort);
+        assert!(!CompatProfile::all_switches()
+            .iter()
+            .any(|s| s.name == "pileup_sort"));
+        let mut cfg = Config {
+            pileup_sort: true,
+            ..Config::default()
+        };
+        assert!(
+            !cfg.pileup_sort_enabled(),
+            "flag without -p must not enable sorting"
+        );
+        cfg.pileup = true;
+        assert!(cfg.pileup_sort_enabled());
     }
 
     /// Real-data provenance:
@@ -3927,7 +4214,7 @@ mod tests {
     }
 
     /// Real-data provenance:
-    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and version-pinned `v1.3` (`1..=56`)
+    /// - Immutable `v1.1` (`1..=32`), immutable `v1.2` (`1..=53`), and version-pinned `v1.3` (`1..=57`)
     ///   compatibility profile contract validated against git-tracked `VarDictJava/` fixtures and `v1.1.0`/`v1.2.1`/`v1.3.0` cohorts.
     #[test]
     fn compat_v1_1_and_v1_2_profile_and_parse_contract() {
@@ -3942,7 +4229,7 @@ mod tests {
         assert_eq!(CompatProfile::v1_3(), COMPAT_V1_3);
 
         let switches = CompatProfile::all_switches();
-        assert_eq!(switches.len(), 56);
+        assert_eq!(switches.len(), COMPAT_SWITCH_COUNT);
         assert_eq!(COMPAT_V1_1.target, CompatTarget::V1_1);
         for (idx, spec) in switches.iter().enumerate() {
             let expected = idx < 32;
@@ -3989,6 +4276,10 @@ mod tests {
                 idx + 1,
                 spec.name
             );
+        }
+        const {
+            assert!(COMPAT_V1_3.paired_pstd_respects_vcf_filter);
+            assert!(COMPAT_OFF.paired_pstd_respects_vcf_filter);
         }
 
         for raw in ["v1.1", "V1.1", "1.1", " v1.1 "] {

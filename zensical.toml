@@ -14,7 +14,7 @@ site_dir = "site"
 
 extra_javascript = [
   "javascripts/mathjax.js",
-  "https://unpkg.com/mathjax@3.2.2/es5/tex-mml-chtml.js",
+  "javascripts/tex-mml-chtml.js",
 ]
 
 not_in_nav = """
@@ -29,6 +29,8 @@ paper/tables/*.md
 
 nav = [
   { "Overview" = "README.md" },
+  { "Usage & Installation" = "docs/usage.md" },
+  { "CLI Reference" = "docs/cli-reference.md" },
   { "Migration Guide" = "docs/migration.md" },
   { "Empirical Validation" = [
     { "Benchmark Ledger" = "benchmarks/README.md" },
@@ -54,6 +56,7 @@ nav = [
     { "Test Harness Guide" = "harness/README.md" },
   ] },
   { "Governance & Community" = [
+    { "Attribution & AI Disclosure" = "docs/attribution.md" },
     { "Contributing Guide" = "CONTRIBUTING.md" },
     { "Pull Request Template" = "community/pull_request_template.md" },
     { "Universal Agent Contract" = "AGENTS.md" },
