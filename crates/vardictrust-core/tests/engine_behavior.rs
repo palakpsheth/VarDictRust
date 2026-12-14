@@ -1,4 +1,4 @@
-//! First-class functional engine behavior integration suite (`72` tests).
+//! First-class functional engine behavior integration suite (`77` tests).
 //!
 //! Exercises CRAM decoding, Fisher exact test tables/VCFs, VCF filter edge cases,
 //! structural variant calling, read/pileup filtering flags, hostile inputs,

@@ -13,7 +13,7 @@ Reference companion for [`.agents/skills/vardictrust-release/SKILL.md`](../SKILL
 | 1 | `Cargo.toml` | `[workspace.package]` $\to$ `version = "X.Y.Z"` | Workspace package version inherited by both crates |
 | 2 | `crates/vardictrust/Cargo.toml` | `vardictrust-core = { path = "../vardictrust-core", version = "X.Y.Z" }` | Pin required by `cargo publish -p vardictrust` on Crates.io |
 | 3 | `Cargo.lock` | `name = "vardictrust"` & `name = "vardictrust-core"` $\to$ `version = "X.Y.Z"` | Updated via `cargo update -w` |
-| 4 | `CITATION.cff` | `version: X.Y.Z`, `date-released: "YYYY-MM-DD"`, `abstract:` (`56 CompatProfile switches`), and `references:` (`Lai et al. 2016` `10.1093/nar/gkw227` first) | Zenodo / scholarly citation metadata |
+| 4 | `CITATION.cff` | `version: X.Y.Z`, `date-released: "YYYY-MM-DD"`, `abstract:` (`57 CompatProfile switches`), and `references:` (`Lai et al. 2016` `10.1093/nar/gkw227` first) | Zenodo / scholarly citation metadata |
 | 5 | `CHANGELOG.md` | `## [Unreleased]`, `## [X.Y.Z] - YYYY-MM-DD`, `[Unreleased]: .../vX.Y.Z...HEAD`, `[X.Y.Z]: .../vPrev...vX.Y.Z` | Keep-a-Changelog release history & diff links |
 | 6 | `.github/ISSUE_TEMPLATE/bug_report.yml` | `placeholder: "vardictrust X.Y.Z (commit ...)"` | Issue template version example |
 | 7 | `packaging/bioconda/prepare_bioconda_pr.sh` | `VERSION="${1:-X.Y.Z}"` | Default version fallback for Phase 3A Bioconda script |

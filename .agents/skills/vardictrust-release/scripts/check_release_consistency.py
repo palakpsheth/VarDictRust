@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """VarDictRust Release Consistency & Evidence Validator (stdlib-only).
 
-Verifies that all version-bearing files, workspace test counts (981 total:
-714 core lib + 110 corpus_parity + 76 engine_behavior + 2 amplicon_stream_mem
-+ 3 cram_stack + 39 CLI bin + 37 CLI integration binary tests), engine
-fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json SHA-256
-manifests are synchronized for a target release version and phase.
+Verifies that all version-bearing files, workspace test counts (1040 total:
+764 core lib + 110 corpus_parity + 77 engine_behavior + 2 amplicon_stream_mem
++ 3 cram_stack + 6 audit integration + 41 CLI bin + 37 CLI integration binary
+tests), engine fingerprints (FP & PERF_FP), and 16 benchmarks/evidence/*.json
+SHA-256 manifests are synchronized for a target release version and phase.
 """
 
 from __future__ import annotations
@@ -619,7 +619,7 @@ def check_cli_and_migration_surfaces(repo_root: Path, errors: list[str]) -> None
         errors,
     )
 
-    # 56-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, & Switches 54-56 synchronization across docs
+    # 57-switch CompatProfile, consensus_bam_compat, Wave-8, Phase-2, Switch 50, Switches 51-53, Switches 54-56, & Switch 57 synchronization across docs
     stale_switch_tok = (
         r"(?:`?(?:41|42|48|49|50|51|52|53|54|55)`?|`?(?:43|44|45|46|47)`?)"
     )
