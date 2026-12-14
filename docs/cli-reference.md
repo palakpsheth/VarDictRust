@@ -4,7 +4,7 @@ Complete command-line reference for `vardictrust`. The binary's `--help`, `--com
 
 ## CLI Parameter Reference
 
-The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDictJava v1.8.3 [`CmdParser.java`](https://github.com/AstraZeneca-NGS/VarDictJava/blob/0886261/src/main/java/com/astrazeneca/vardict/CmdParser.java) flag parity with `--amplicon-single-primer` (`-sp`), all 18/18 consolidated `var2vcf_valid.pl` / `var2vcf_paired.pl` post-filters plus `--hotspot`, `--orientation-bias`, `--noise-model`, and `--methylation`, `--compat=vardictjava|v1.1|v1.2|v1.3|off` profile selection, `--preset wgs|wes|amplicon|ctdna|hifi|ont` clinical workflow presets, and native compressed VCF/index/telemetry options. Differential testing verifies this surface; the [Migration Guide](migration.md) has side-by-side pipeline translation:
+The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDictJava v1.8.3 [`CmdParser.java`](https://github.com/AstraZeneca-NGS/VarDictJava/blob/0886261/src/main/java/com/astrazeneca/vardict/CmdParser.java) flag parity with governed opt-in capabilities (compatibility profiles, clinical presets, and native compressed VCF/index/telemetry options), all documented in the tables below. Differential testing verifies this surface; the [Migration Guide](migration.md) has side-by-side pipeline translation:
 
 *Evidence Status Vocabulary:*
 - `corpus` — Verified against integration corpus test cases or [Tier-2](testing/test-matrix-and-ci-audit.md#tier-2) oracle sweeps.
@@ -68,7 +68,7 @@ The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDic
 | — | `--noise-model` | Annotate calibrated Beta-Binomial polymer-stutter upper-tail p-value `INFO/ERRP` and optionally apply `FILTER=PolymerNoise` via `--noise-model[=MAX_ERRP\|annotate\|off]` (`0.005` when bare and enabled by default in `--preset hifi\|ont`; `=annotate` emits `ERRP` without filtering; `=off` disables both; `100%` immunity on SNVs, SVs, and non-repeat indels) | off (`0.005` on `--preset hifi\|ont`) | `parity-exempt` |
 | — | `--methylation` | Annotate 5mC+5hmC cis-CpG epigenetic fractions within `±200 bp` (`FORMAT/METH` `Number=R` and `INFO/DMETH` `ALT - REF` difference) from SAM `MM:Z` and `ML:B:C` tags | off | `parity-exempt` |
 
-*Additional Opt-In VCF Headers & Long-Read Tags:* Learned orientation-bias runs (`--orientation-bias=learn`, including `--preset wes|ctdna`) stamp `##VarDictRustOrientationPrior=model=NetAsym12;iters=8;n=<N>;A>C=<f1>:<f2>;...` (12 directional SNV channels). Long-read presets (`--preset hifi|ont`) emit phased `FORMAT/GT` (`1|0`, `0|1`, `1|1`) with `FORMAT/PS` (`Number=1,Type=Integer`: phase set identifier, `.` when unphased), `INFO/HAP` (`Number=2,Type=Integer`: phased ALT counts on `HP:i:1,HP:i:2`), `INFO/HPS` (`Number=1,Type=Integer`: dominant `PS:i` phase set ID), and `FILTER=HapBias` (`Unphased homopolymer/repeat indel artifact contradicting local HP:i haplotype structure`, evaluated in single-sample mode and on paired somatic tumor calls when normal `VD == 0`).
+
 
 ### 3. Coordinate & BED Column Mapping
 
@@ -146,8 +146,90 @@ The CLI surface (`97` CLI flags across 7 functional groups) combines full VarDic
 | — | `--threads` | Thread count (`-th`/`--th`/`-th<N>` aliases; bare `-th` = all cores; falls back to `RAYON_NUM_THREADS` when `-th` is omitted) | `RAYON_NUM_THREADS` or all cores | `no-output` |
 | — | `--tile-size` | Region tile size in bp (bounded-memory WGS) | auto (`<= 1 Mbp` untiled under `--compat=vardictjava\|v1.1`; `<= 100 kbp` untiled under `--compat=v1.2\|v1.3\|off` / `--preset` [`Switch 50`]; `100 kbp` tiles above ceiling with dynamic SV halo `max(base_halo, min(sv_min_len, 32_768) + 500)`; max `500 Mbp`) | `no-output` |
 
-*Commons-CLI Single-Dash & `vardictcpp` Alias Compatibility:* Upstream Java single-dash long options (`-th`, `-th<N>`, `-UN`, `-sp`, `-fisher`, `-chimeric`, `-deldupvar`, `-nosv`, `-splice`, `-header`, `-dedup`, `-debug`, `-verbose`, `-amplicon`, `-DP`, `-default-printer`, `-defaultPrinter`, `-adaptor`, `-mfreq`, `-nmfreq`, `-insert-std`, `-insert-size`, `-ref-extension`, `-crispr`, `-trim`, `-VS`; plus unsupported `-downsample`, recognized before cluster splitting and rejected loudly), hidden double-dash `vardictcpp v2..v4` drop-in CLI aliases (`--vcfall` for `--vcf-all-alleles`, `--noend` for `--no-end`, `--vcfpass` for `--pass-only`, and `--vcf` for explicit VCF mode; [`MHH-Bioinformatics-Hematology/vardictcpp#4`](https://github.com/MHH-Bioinformatics-Hematology/vardictcpp/pull/4)), and boolean-prefix short-option clusters (`-pz`, `-pz0`, `-uk`, `-ua`, `-pR`) are normalized transparently alongside standard `--` GNU long flags. `--vcf` errors loudly with `VardictError::Parse` if combined with `--emit-intermediate` or `-i` / `-splice` / `--splice`, whereas legacy `-v` stays accepted and ignored. All 48 GNU-only long flags reject single-dash typos (`-pass-only`, `-vcfpass`, `-paired-strict`, `-vcf-all-alleles`, `-all-alleles`, `-vcfall`, `-orientation-bias`, `-noise-model`, `-methylation`, `-hotspot`, `-vcf-pval`, `-min-splitreads`, `-no-pstd-filter`, `-vcf-af`, `-vcf-min-depth`, `-vcf-min-vd`, `-vcf-qmean`, `-vcf-mapq`, `-vcf-pmean`, `-vcf-sn`, `-vcf-max-nm`, `-vcf-gt-freq`, `-vcf-msi`, `-vcf-cluster-dist`, `-no-end`, `-noend`, `-vcf`, `-amplicon-single-primer`, `-output`, `-tbi`, `-csi`, `-index`, `-stats-json`, `-parity`, `-compat`, `-preset`, `-completions`, `-manpage`, `-reference`, `-bam`, `-af-threshold`, `-name`, `-region`, `-threads`, `-emit-intermediate`, `-tile-size`, `-version`, `-help`) with an actionable `--` hint before short-flag cluster splitting (`crates/vardictrust/src/cli.rs:34-172`).
+## Alias, Compatibility & Error Surface
 
-*Loud-Error Legacy Flags (`AGENTS.md §12`):* Passing either of the 2 remaining unimplemented VarDictJava options (`-C`, `-Z` / `-downsample` / `--downsample`) or `-VS STRICT` fails fast with `VardictError::Unsupported`. Paired BAM (`-b "tumor|normal"`) combined with amplicon mode (`-a`) in default `--compat=vardictjava` VCF mode also fails fast with `VardictError::Unsupported` (`AstraZeneca-NGS/VarDictJava#378`; supported under `--compat=off` and `--preset amplicon`). Unknown `--compat` targets fail fast with `VardictError::Unsupported`. Unknown `--preset` values or conflicting `--compat`/`--parity`/`--preset` flags fail fast with `VardictError::Parse` rather than being ignored.
+*Commons-CLI Single-Dash & `vardictcpp` Alias Compatibility:* Upstream Java-style single-dash long options, hidden `vardictcpp` drop-in aliases, and boolean-prefix short-option clusters are normalized transparently alongside standard `--` GNU long flags ([`MHH-Bioinformatics-Hematology/vardictcpp#4`](https://github.com/MHH-Bioinformatics-Hematology/vardictcpp/pull/4)).
 
-*Reproducible Profiling Hooks:* When compiled with opt-in Cargo features (`profile-cpu`, `profile-heap`, or `profile-dhat`), `vardictrust` honors `VARDICT_PROFILE_CPU`, `VARDICT_PROFILE_HEAP`, and `VARDICT_PROFILE_DHAT` output directory environment variables (driven via [`harness/profile.sh`](../harness/README.md)).
+### Accepted single-dash long options
+
+| Single-dash form | Canonical flag |
+| :--- | :--- |
+| `-th`, `-th<N>` | `--threads` (bare `-th` = all cores) |
+| `-UN` | `--UN` |
+| `-sp` | `--amplicon-single-primer` |
+| `-fisher` | `--fisher` |
+| `-chimeric` | `--chimeric` |
+| `-deldupvar` | `--deldupvar` |
+| `-nosv` | `--nosv` |
+| `-splice` | `-i` / `--splice` |
+| `-header` | `-h` / `--header` |
+| `-dedup` | `-t` / `--dedup` |
+| `-debug` | `-D` / `--debug` |
+| `-verbose` | `-y` / `--verbose` |
+| `-amplicon` | `-a` / `--amplicon` |
+| `-DP` | `--DP` / `--default-printer` |
+| `-default-printer`, `-defaultPrinter` | `--default-printer` |
+| `-adaptor` | `--adaptor` |
+| `-mfreq` | `--mfreq` |
+| `-nmfreq` | `--nmfreq` |
+| `-insert-std` | `-W` / `--insert-std` |
+| `-insert-size` | `-w` / `--insert-size` |
+| `-ref-extension` | `-Y` / `--ref-extension` |
+| `-crispr` | `-J` / `--crispr` |
+| `-trim` | `-T` / `--trim` |
+| `-VS` | `--VS` |
+| `-downsample` | rejected: `VardictError::Unsupported` |
+
+### Hidden double-dash aliases (`vardictcpp` drop-in)
+
+| Alias | Canonical flag | Notes |
+| :--- | :--- | :--- |
+| `--vcfall` | `--vcf-all-alleles` / `--all-alleles` | hidden |
+| `--noend` | `--no-end` | hidden |
+| `--vcfpass` | `--pass-only` | hidden |
+| `--vcf` | explicit VCF mode | hidden; `VardictError::Parse` when combined with `--emit-intermediate` or `-i` / `-splice` / `--splice` |
+
+### Boolean-prefix short-option clusters
+
+| Cluster examples | Behavior |
+| :--- | :--- |
+| `-pz`, `-pz0`, `-uk`, `-ua`, `-pR` | split into their constituent short options before parsing |
+
+### GNU-only long flags
+
+| Surface | Rule |
+| :--- | :--- |
+| every `--` option in the tables above | a single-dash typo (e.g. `-pass-only`) is rejected with an actionable `--` hint before short-flag cluster splitting (`crates/vardictrust/src/cli.rs:34-172`) |
+
+### Loud-error inputs (`AGENTS.md §12`)
+
+| Input | Result |
+| :--- | :--- |
+| `-C` | `VardictError::Unsupported` |
+| `-Z`, `-downsample`, `--downsample` | `VardictError::Unsupported` |
+| `-VS STRICT` | `VardictError::Unsupported` |
+| paired `-b "tumor\|normal"` + `-a` in default `--compat=vardictjava` VCF mode | `VardictError::Unsupported`; supported under `--compat=off` / `--preset amplicon` (`AstraZeneca-NGS/VarDictJava#378`) |
+| unknown `--compat` target | `VardictError::Unsupported` |
+| unknown `--preset`, or conflicting `--compat` / `--parity` / `--preset` | `VardictError::Parse` |
+
+### Profiling hooks
+
+| Environment variable | Cargo feature | Output |
+| :--- | :--- | :--- |
+| `VARDICT_PROFILE_CPU` | `profile-cpu` | CPU profile output directory |
+| `VARDICT_PROFILE_HEAP` | `profile-heap` | heap profile output directory |
+| `VARDICT_PROFILE_DHAT` | `profile-dhat` | allocation profile output directory |
+
+Driven via [`harness/profile.sh`](../harness/README.md).
+
+### Opt-in VCF headers & long-read tags
+
+| Header / tag | Type | Meaning |
+| :--- | :--- | :--- |
+| `##VarDictRustOrientationPrior` | header metadata | learned orientation-bias runs (`--orientation-bias=learn`, including `--preset wes\|ctdna`): `model=NetAsym12;iters=8;n=<N>;A>C=<f1>:<f2>;...` (12 directional SNV channels) |
+| `FORMAT/GT`, `FORMAT/PS` | phased genotype, phase-set ID | `--preset hifi\|ont`: `GT` `1\|0`, `0\|1`, `1\|1`; `PS` `Number=1,Type=Integer`, `.` when unphased |
+| `INFO/HAP` | `Number=2,Type=Integer` | phased ALT counts on `HP:i:1,HP:i:2` |
+| `INFO/HPS` | `Number=1,Type=Integer` | dominant `PS:i` phase-set ID |
+| `FILTER=HapBias` | filter | unphased homopolymer/repeat indel artifact contradicting local `HP:i` haplotype structure (single-sample, and paired somatic tumor calls when normal `VD == 0`) |
+
+

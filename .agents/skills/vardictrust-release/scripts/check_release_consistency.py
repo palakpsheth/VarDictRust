@@ -1219,13 +1219,14 @@ def check_pre_tag_surfaces(
             rf"{tc['engine_behavior']} engine behavior tests, "
             rf"{tc['amplicon_stream_mem']} amplicon streaming memory tests, "
             rf"{tc['cram_stack']} CRAM stack tests, "
+            rf"{tc['audit_integration']} audit integration tests, "
             rf"{tc['cli_bin']} CLI tests, and "
             rf"{tc['cli_integration']} CLI integration binary tests\)"
         ),
         (
             f"docs/testing/test-matrix-and-ci-audit.md exact {tc['total_workspace']} test breakdown "
             f"({tc['core_lib']} + {tc['corpus_parity']} + {tc['engine_behavior']} + "
-            f"{tc['amplicon_stream_mem']} + {tc['cram_stack']} + {tc['cli_bin']} + "
+            f"{tc['amplicon_stream_mem']} + {tc['cram_stack']} + {tc['audit_integration']} + {tc['cli_bin']} + "
             f"{tc['cli_integration']})"
         ),
         errors,
@@ -1414,7 +1415,7 @@ def check_pre_tag_surfaces(
     # 18. .github/SECURITY.md Supported Versions SemVer branch
     check_security_policy_surface(repo_root, version, errors)
 
-    # G1. CLI 96-flag / 7-group, 56-switch CompatProfile, & Migration Guide surfaces
+    # G1. CLI 97-flag / 7-group, 57-switch CompatProfile, & Migration Guide surfaces
     check_cli_and_migration_surfaces(repo_root, errors)
 
     # G2. UPSTREAM.toml commit & comparator pins
