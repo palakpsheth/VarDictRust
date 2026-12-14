@@ -11,7 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`--pileup-sort` sort-only `-p` row ordering (Closes [`palakpsheth/VarDictRust#211`](https://github.com/palakpsheth/VarDictRust/issues/211)):** emits monotonic `Start`-ordered `--emit-intermediate -p` rows with split-tile seam holdback, preserving BED contig order and every row (multiset-equal to default output), independent of `Switch 53`'s `v1.2+` left-alignment and 3-prime-shift bundle. `--compat=vardictjava|v1.1|v1.2|v1.3|off` output is unchanged when the flag is absent; the MutSeqR pipe no longer needs an external `sort` before `vartovcf --fill-gvcf`. Simple pileup mode only; BED intervals must be contig-grouped, Start-ascending, and non-overlapping.
 
-<<<<<<< HEAD
 ### Deprecated
 
 - Deprecated (removal planned for `2.0`) the uncalled public API helpers in `vardictrust-core`: `sv::filter_all_sv_structures` (use `filter_all_sv_structures_with_config`), `output::vcf::load_contigs` (contig lengths are resolved internally by the VCF writer via `load_contigs_checked`), `config::parse_java_number_u8` (use `parse_java_number_u32` or `parse_java_number_usize` with `try_from`), and `get_output_writer` (use `create_output_writer`; deprecated since `1.0.10`). These remain as thin wrappers so `1.x` stays semver-compatible.
