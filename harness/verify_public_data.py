@@ -3,8 +3,8 @@
 harness/verify_public_data.py
 
 Single-pass, Python 3 stdlib-only DAG omnibus verifier for VarDictRust public
-sequencing cohorts across Waves 1-8 & v1.2.x/v1.3.x, clinical workflow presets, 56-switch
-CompatProfile ablation (only_1..56 & loo_1..56), Spill == Unspilled, and
+sequencing cohorts across Waves 1-8 & v1.2.x/v1.3.x, clinical workflow presets, full
+CompatProfile ablation (every switch, only_N & loo_N), Spill == Unspilled, and
 Tiled == Untiled conservation across all 17 real-world sequencing modalities.
 
 Key properties:
@@ -8250,7 +8250,7 @@ def run_suite_tiling(
 
 
 # =============================================================================
-# Suite 6: 56-Switch Real-Data CompatProfile Ablation (only_1..56 & loo_1..56)
+# Suite 6: Full-Switch Real-Data CompatProfile Ablation (every switch, only_N & loo_N)
 # =============================================================================
 def _parse_cargo_lock_packages(lock_path: str | Path) -> set[tuple[str, str, str]]:
     with open(lock_path, "r", encoding="utf-8") as fh:
@@ -12789,7 +12789,7 @@ def run_suite_ablation(
     metrics_lock: threading.Lock,
 ) -> None:
     print(
-        "[Ablation] Compiling & running 56-switch real-data (only_1..56, loo_1..56) ablation driver across 16 cases..."
+        "[Ablation] Compiling & running full-switch real-data (only_N, loo_N) ablation driver across 16 cases..."
     )
     drv_dir = os.path.join(p.work_tmp, "ablation_driver")
     os.makedirs(os.path.join(drv_dir, "src"), exist_ok=True)
@@ -13376,7 +13376,7 @@ fn main() {
     with metrics_lock:
         metrics["ablation"] = ab_data
     print(
-        f"  [PASS Ablation] 56/56 only_1..56 & loo_1..56 masks green across 16 cases "
+        f"  [PASS Ablation] {ab_data['switches']}/{ab_data['switches']} only_N & loo_N masks green across 16 cases "
         f"(vj={ab_data['vj_rows']} -> off={ab_data['off_rows']} rows, active_deltas={ab_data['active_deltas']}, "
         f"loo_33={ab_data['loo_33_rows']}, loo_37={ab_data['loo_37_rows']}, "
         f"SEQC2 {js_s_10m['elapsed_ms']}ms->{js_s_100k['elapsed_ms']}ms [{js_s_10m['tiles_count']}->{js_s_100k['tiles_count']} tiles], "
