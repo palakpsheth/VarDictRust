@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import zipfile
 from typing import Any, Mapping, Sequence
 
@@ -716,6 +717,32 @@ def normalize_gcs_to_https_url(url_or_path: str | pathlib.Path) -> str:
     if raw.startswith("gs://"):
         return "https://storage.googleapis.com/" + raw[len("gs://") :]
     return raw
+
+
+def _url_hostname(url: str) -> str:
+    """Return lowercased RFC-parsed hostname from URL (empty string if absent/invalid)."""
+    try:
+        return (urllib.parse.urlsplit(str(url)).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_ebi_mirror_url(url: str) -> bool:
+    """Return True iff the parsed URL host is EBI's mirror (ftp.sra.ebi.ac.uk)."""
+    return _url_hostname(url) == "ftp.sra.ebi.ac.uk"
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    """Return True iff the parsed URL targets a local loopback HTTP endpoint."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        return False
+    return parsed.scheme.lower() == "http" and (parsed.hostname or "").lower() in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    )
 
 
 def slice_bam_exome_to_cram(
@@ -1813,12 +1840,13 @@ def download_single_url(
             # Fallback to HTTPS storage.googleapis.com
             url = normalize_gcs_to_https_url(url)
 
-        is_ebi = "://ftp.sra.ebi.ac.uk/" in url
+        is_ebi = _is_ebi_mirror_url(url)
         aria2 = shutil.which("aria2c", path=(env or os.environ).get("PATH"))
+        parsed_scheme = urllib.parse.urlsplit(url).scheme.lower()
         use_aria = (
             aria2 is not None
-            and url.startswith(("http://", "https://"))
-            and not url.startswith(("http://127.0.0.1", "http://localhost"))
+            and parsed_scheme in ("http", "https")
+            and not _is_loopback_http_url(url)
         )
         if use_aria:
             conns = "1" if is_ebi else "6"
@@ -3620,9 +3648,9 @@ def verify_manifest_and_cache(
 
         urls = item.get("urls") or []
         if urls:
-            first_ebi = next((i for i, u in enumerate(urls) if "ftp.sra.ebi.ac.uk" in str(u)), None)
+            first_ebi = next((i for i, u in enumerate(urls) if _is_ebi_mirror_url(str(u))), None)
             last_cloud = max(
-                (i for i, u in enumerate(urls) if "ftp.sra.ebi.ac.uk" not in str(u)),
+                (i for i, u in enumerate(urls) if not _is_ebi_mirror_url(str(u))),
                 default=None,
             )
             if first_ebi is not None and last_cloud is not None and first_ebi < last_cloud:

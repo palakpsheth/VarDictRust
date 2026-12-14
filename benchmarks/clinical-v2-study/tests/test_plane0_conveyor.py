@@ -37,6 +37,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import zipfile
 from unittest import mock
 
@@ -1921,7 +1922,7 @@ class TestPlane0Conveyor(unittest.TestCase):
 
         def fake_dl_fo(url, part_path, **kwargs):
             dl_urls.append(url)
-            if "mirror0.example.org" in url:
+            if urllib.parse.urlsplit(url).hostname == "mirror0.example.org":
                 return False, "HTTP 503 mirror0"
             part_path.write_bytes(b"CRAI")
             return True, "OK"
@@ -1951,7 +1952,8 @@ class TestPlane0Conveyor(unittest.TestCase):
             )
         self.assertTrue(ok_fo, msg_fo)
         self.assertEqual(len(dl_urls), 2)
-        self.assertIn("mirror1.example.org", dl_urls[1])
+        self.assertEqual(dl_urls[1], "https://mirror1.example.org/a.cram.crai")
+        self.assertEqual(urllib.parse.urlsplit(dl_urls[1]).hostname, "mirror1.example.org")
         self.assertEqual(pathlib.Path(view_outs[0]).parent, dest_fo.parent)
 
         # 4) Verify MOESM10 GRCh38 BED uses HGNC ABL1 (zero bare |ABL| rows)
@@ -1960,6 +1962,19 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertNotIn("|ABL|", moesm10_txt)
         self.assertEqual(moesm10_txt.count("|ABL1|"), 8)
+
+        # 5) RFC URL hostname helpers reject spoofed host substrings (CodeQL alerts #89/#90/#93)
+        self.assertTrue(self.mod._is_ebi_mirror_url("https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR1/SRR1.fastq.gz"))
+        self.assertTrue(self.mod._is_ebi_mirror_url("ftp://ftp.sra.ebi.ac.uk/vol1/fastq/SRR1/SRR1.fastq.gz"))
+        self.assertFalse(
+            self.mod._is_ebi_mirror_url("https://evil.example.org/https://ftp.sra.ebi.ac.uk/fake")
+        )
+        self.assertFalse(self.mod._is_ebi_mirror_url("https://ftp.sra.ebi.ac.uk.evil.org/vol1/run.sra"))
+        self.assertTrue(self.mod._is_loopback_http_url("http://127.0.0.1:8080/a"))
+        self.assertTrue(self.mod._is_loopback_http_url("http://localhost:8080/a"))
+        self.assertFalse(self.mod._is_loopback_http_url("http://127.0.0.1.evil.org/a"))
+        self.assertFalse(self.mod._is_loopback_http_url("http://localhost.evil.org/a"))
+        self.assertFalse(self.mod._is_loopback_http_url("https://127.0.0.1:8080/a"))
 
 
 if __name__ == "__main__":
