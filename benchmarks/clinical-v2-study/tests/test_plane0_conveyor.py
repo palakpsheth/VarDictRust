@@ -1976,6 +1976,226 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertFalse(self.mod._is_loopback_http_url("http://localhost.evil.org/a"))
         self.assertFalse(self.mod._is_loopback_http_url("https://127.0.0.1:8080/a"))
 
+    def test_14_csra_vdb_refseq_precache_and_only_id_filter(self):
+        cache_root = self.td_path / "csra_refseq_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root)
+        fake_bin = self.td_path / "fake_vdb_bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        marker_ref_called = self.td_path / "ref_table_called.txt"
+
+        vdb_dump_script = fake_bin / "vdb-dump"
+        vdb_dump_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "target = args[-1]\n"
+            "if '-E' in args:\n"
+            "    if 'unaligned' in target:\n"
+            "        print('enumerating the tables of database')\n"
+            "        print('tbl : SEQUENCE')\n"
+            "    else:\n"
+            "        print('enumerating the tables of database')\n"
+            "        print('tbl : PRIMARY_ALIGNMENT')\n"
+            "        print('tbl : REFERENCE')\n"
+            "        print('tbl : SEQUENCE')\n"
+            "    sys.exit(0)\n"
+            "if '-T' in args and 'REFERENCE' in args:\n"
+            f"    pathlib.Path({str(marker_ref_called)!r}).write_text('called', encoding='ascii')\n"
+            "    if 'corrupt_ref' in target:\n"
+            "        print('CM000999.1\\t')\n"
+            "    elif 'missing_dl' in target:\n"
+            "        print('CM000888.1\\t')\n"
+            "    else:\n"
+            "        print('CM000663.1\\t')\n"
+            "        print('CM000663.1\\t')\n"
+            "        print('LOCAL_CONTIG_1\\tACGTACGT')\n"
+            "        print('NC_012920.1\\t')\n"
+            "        print('../bad_path\\t')\n"
+            "        print('CM000663.1\\t')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        vdb_dump_script.chmod(0o755)
+
+        vdb_val_script = fake_bin / "vdb-validate"
+        vdb_val_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "if p.read_bytes() == b'CORRUPT_VDB':\n"
+            "    sys.stderr.write('corrupt refseq object\\n')\n"
+            "    sys.exit(3)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        vdb_val_script.chmod(0o755)
+
+        srapath_script = fake_bin / "srapath"
+        srapath_script.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+        srapath_script.chmod(0o755)
+
+        test_env = dict(sandbox.env)
+        test_env["PATH"] = f"{fake_bin}{os.pathsep}{sandbox.env['PATH']}"
+
+        # (a) extract_csra_refseq_ids skips unaligned archives & deduplicates external REFERENCE SEQ_IDs
+        unaligned_sra = self.td_path / "unaligned.sra"
+        unaligned_sra.write_bytes(b"SRA")
+        self.assertEqual(self.mod.extract_csra_refseq_ids(unaligned_sra, env=test_env), [])
+        self.assertFalse(marker_ref_called.exists(), "Unaligned SRA must not stream REFERENCE table")
+
+        aligned_sra = self.td_path / "aligned_csra.sra"
+        aligned_sra.write_bytes(b"CSRA")
+        self.assertEqual(
+            self.mod.extract_csra_refseq_ids(aligned_sra, env=test_env),
+            ["CM000663.1", "NC_012920.1"],
+        )
+        self.assertTrue(marker_ref_called.exists())
+
+        # Fallback to align-info -r when vdb-dump is absent
+        fallback_bin = self.td_path / "fake_align_info_only"
+        fallback_bin.mkdir(parents=True, exist_ok=True)
+        align_info_script = fallback_bin / "align-info"
+        align_info_script.write_text(
+            f"#!{sys.executable}\n"
+            "print('CM000675.1,13,false,remote')\n"
+            "print('NC_012920.1,MT,true,local::/tmp/NC_012920.1')\n"
+            "print('LOCAL_EMBEDDED,ctg1,false,local')\n",
+            encoding="utf-8",
+        )
+        align_info_script.chmod(0o755)
+        fb_env = dict(sandbox.env)
+        fb_env["PATH"] = str(fallback_bin)
+        self.assertEqual(
+            self.mod.extract_csra_refseq_ids(aligned_sra, env=fb_env),
+            ["CM000675.1", "NC_012920.1"],
+        )
+
+        # (b) ensure_csra_refseq_cache skips cached objects, validates & promotes missing ones, and fails closed
+        refseq_dir = sandbox.ncbi_public_dir / "refseq"
+        cached_mt = refseq_dir / "NC_012920.1"
+        cached_mt.write_bytes(b"CACHED_MT_VDB")
+
+        seen_dl_calls: list[tuple[list[str], str]] = []
+
+        def fake_dl_mirrors(urls, tmp_dir, dest_name, **kwargs):
+            seen_dl_calls.append((list(urls), dest_name))
+            if dest_name == "CM000888.1":
+                return False, None, "HTTP 503"
+            part = pathlib.Path(tmp_dir) / f"{dest_name}.part"
+            part.write_bytes(b"CORRUPT_VDB" if dest_name == "CM000999.1" else b"VALID_VDB_OBJ")
+            return True, part, "OK"
+
+        work_dir = sandbox.tmp_dir / "w_csra_test"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(self.mod, "download_with_mirrors", side_effect=fake_dl_mirrors):
+            ok_rs, msg_rs = self.mod.ensure_csra_refseq_cache(
+                sra_path=aligned_sra,
+                sandbox=sandbox,
+                work_dir=work_dir,
+                env=test_env,
+            )
+            self.assertTrue(ok_rs, msg_rs)
+            self.assertEqual(
+                seen_dl_calls,
+                [([f"{self.mod.NCBI_TRACES_REFSEQ_BASE}/CM000663.1"], "CM000663.1")],
+            )
+            self.assertEqual((refseq_dir / "CM000663.1").read_bytes(), b"VALID_VDB_OBJ")
+            self.assertEqual(cached_mt.read_bytes(), b"CACHED_MT_VDB")
+
+            # Fail closed on download failure
+            miss_sra = self.td_path / "missing_dl.sra"
+            miss_sra.write_bytes(b"CSRA")
+            ok_miss, _msg_miss = self.mod.ensure_csra_refseq_cache(
+                sra_path=miss_sra,
+                sandbox=sandbox,
+                work_dir=work_dir,
+                env=test_env,
+            )
+            self.assertFalse(ok_miss)
+            self.assertFalse((refseq_dir / "CM000888.1").exists())
+
+            # Fail closed on vdb-validate failure
+            bad_sra = self.td_path / "corrupt_ref.sra"
+            bad_sra.write_bytes(b"CSRA")
+            ok_bad, _msg_bad = self.mod.ensure_csra_refseq_cache(
+                sra_path=bad_sra,
+                sandbox=sandbox,
+                work_dir=work_dir,
+                env=test_env,
+            )
+            self.assertFalse(ok_bad)
+            self.assertFalse((refseq_dir / "CM000999.1").exists())
+
+        # (c) CLI --only-id parser + run_conveyor_worker(..., only_ids=[...]) single-item recovery filter
+        parsed_rw = self.mod.build_parser().parse_args(
+            ["run-worker", "--only-id", "ITEM_A", "--only-id", "ITEM_B"]
+        )
+        self.assertEqual(parsed_rw.only_ids, ["ITEM_A", "ITEM_B"])
+        parsed_st = self.mod.build_parser().parse_args(["start", "--only-id", "ITEM_A"])
+        self.assertEqual(parsed_st.only_ids, ["ITEM_A"])
+
+        only_cache = self.td_path / "only_id_cache"
+        only_manifest = only_cache / "only_id_manifest.json"
+        only_cache.mkdir(parents=True, exist_ok=True)
+        only_manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "min_free_gb": 0.001,
+                    "min_avail_mem_gb": 0.01,
+                    "blackout_window_local": {"start": "03:35", "end": "05:20"},
+                    "prebake_pods": ["P0", "P1"],
+                    "references": {
+                        "GRCh38.d1.vd1": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                        "GRCh38_GIABv3": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                        "GRCh38.d1.vd1_plus_IS_decoys": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                        "hs37d5": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                    },
+                    "items": [
+                        {
+                            "id": "ITEM_A",
+                            "pod_id": "P1",
+                            "dataset_id": "C01-D1",
+                            "retain_until_pod": "P1",
+                            "transform_recipe": "INPLACE_SYMLINK",
+                            "source_path": str(self.na12878_bam),
+                            "dest": "a1_local/item_a.bam",
+                            "est_dest_bytes": 100,
+                            "est_tmp_bytes": 0,
+                            "est_duration_sec": 1,
+                        },
+                        {
+                            "id": "ITEM_B",
+                            "pod_id": "P1",
+                            "dataset_id": "C01-D2",
+                            "retain_until_pod": "P1",
+                            "transform_recipe": "INPLACE_SYMLINK",
+                            "source_path": str(self.na12878_bam),
+                            "dest": "a1_local/item_b.bam",
+                            "est_dest_bytes": 100,
+                            "est_tmp_bytes": 0,
+                            "est_duration_sec": 1,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_only = self.mod.run_conveyor_worker(
+            cache_dir=only_cache,
+            manifest_path=only_manifest,
+            min_free_gb=0.001,
+            min_avail_mem_gb=0.01,
+            ignore_blackout=True,
+            only_ids=["ITEM_B"],
+        )
+        self.assertEqual(res_only["state"], "COMPLETED")
+        self.assertEqual(res_only["completed"], 1)
+        self.assertEqual(res_only["failed"], 0)
+        self.assertFalse((only_cache / "prestage" / "a1_local" / "item_a.bam").exists())
+        self.assertTrue((only_cache / "prestage" / "a1_local" / "item_b.bam").is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

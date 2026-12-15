@@ -57,6 +57,8 @@ MAX_SUBPOD_ACTIVE_BYTES = 506 * (1024**3)
 
 DEFAULT_FGUMI_BIN = "/home/palak/miniconda3/envs/g4-tools/bin/fgumi"
 MEDIA_BACKUPS_PREFIX = "/mnt/media_backups/"
+NCBI_TRACES_REFSEQ_BASE = "https://sra-download.ncbi.nlm.nih.gov/traces/refseq"
+_REFSEQ_ID_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.\d+)?$")
 
 VALID_PODS = frozenset(
     [f"P{i}" for i in range(11)]
@@ -1936,6 +1938,159 @@ def download_with_mirrors(
     return False, None, "; ".join(errors[-3:]) if errors else "no URLs supplied"
 
 
+def extract_csra_refseq_ids(
+    sra_path: pathlib.Path,
+    env: Mapping[str, str] | None = None,
+    supervisor: ProcessGroupSupervisor | None = None,
+) -> list[str]:
+    """
+    Return deduplicated external VDB REFERENCE SEQ_IDs required by a local cSRA
+    archive in first-seen order (or [] for unaligned/embedded-only archives).
+    """
+    search_path = (env or os.environ).get("PATH")
+    sup = supervisor or ProcessGroupSupervisor()
+    vdb_dump = shutil.which("vdb-dump", path=search_path)
+    if vdb_dump is not None:
+        enum_res = sup.run([vdb_dump, "-E", str(sra_path)], env=env)
+        if enum_res.returncode == 0:
+            if not re.search(r"\bREFERENCE\b", enum_res.stdout):
+                return []
+            proc = sup.popen(
+                [vdb_dump, "-T", "REFERENCE", "-C", "SEQ_ID,CMP_READ", "-f", "tab", str(sra_path)],
+                env=dict(env) if env is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            seen: set[str] = set()
+            refseq_ids: list[str] = []
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    parts = line.split("\t", 1)
+                    seq_id = parts[0].strip()
+                    cmp_read = parts[1].strip() if len(parts) > 1 else ""
+                    if cmp_read:
+                        continue
+                    if _REFSEQ_ID_RE.fullmatch(seq_id) and seq_id not in seen:
+                        seen.add(seq_id)
+                        refseq_ids.append(seq_id)
+                proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.read()
+                    proc.stderr.close()
+                proc.wait()
+            finally:
+                with sup._lock:
+                    sup._procs.pop(proc.pid, None)
+            if proc.returncode == 0:
+                return refseq_ids
+
+    align_info = shutil.which("align-info", path=search_path)
+    if align_info is not None:
+        ai_res = sup.run([align_info, "-r", str(sra_path)], env=env)
+        seen_ai: set[str] = set()
+        ai_ids: list[str] = []
+        for ln in ai_res.stdout.splitlines():
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) < 4:
+                continue
+            seq_id, loc = parts[0], parts[3]
+            if not (loc == "remote" or loc.startswith("local::")):
+                continue
+            if _REFSEQ_ID_RE.fullmatch(seq_id) and seq_id not in seen_ai:
+                seen_ai.add(seq_id)
+                ai_ids.append(seq_id)
+        return ai_ids
+
+    return []
+
+
+def ensure_csra_refseq_cache(
+    sra_path: pathlib.Path,
+    sandbox: StudySandboxEnv,
+    work_dir: pathlib.Path,
+    max_rate_mbps: int = 50,
+    env: Mapping[str, str] | None = None,
+    supervisor: ProcessGroupSupervisor | None = None,
+) -> tuple[bool, str]:
+    """
+    Detect external VDB REFERENCE SEQ_IDs required by a cSRA archive and
+    pre-populate validated refseq objects under sandbox.ncbi_public_dir/refseq
+    so fasterq-dump / sam-dump resolve locally without NCBI SDL-2 HTTP 500s.
+    """
+    run_env = dict(sandbox.env if env is None else env)
+    sup = supervisor or ProcessGroupSupervisor()
+    seq_ids = extract_csra_refseq_ids(sra_path, env=run_env, supervisor=sup)
+    if not seq_ids:
+        return True, "non-cSRA or embedded references only"
+
+    refseq_dir = sandbox.ncbi_public_dir / "refseq"
+    refseq_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = work_dir / "refseq_stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    vdb_val = shutil.which("vdb-validate", path=run_env.get("PATH"))
+    srapath_bin = shutil.which("srapath", path=run_env.get("PATH"))
+    cached_count = 0
+    downloaded_count = 0
+
+    try:
+        for seq_id in seq_ids:
+            target = refseq_dir / seq_id
+            if target.exists() and target.stat().st_size > 0:
+                cached_count += 1
+                continue
+
+            last_err = ""
+            staged = False
+            for attempt in range(2):
+                candidate_urls = [f"{NCBI_TRACES_REFSEQ_BASE}/{seq_id}"]
+                if attempt > 0 and srapath_bin is not None:
+                    sp_res = sup.run([srapath_bin, seq_id], env=run_env)
+                    if sp_res.returncode == 0 and sp_res.stdout.strip():
+                        cand = sp_res.stdout.strip().splitlines()[0].strip()
+                        parsed_scheme = urllib.parse.urlsplit(cand).scheme.lower()
+                        if parsed_scheme in ("https", "http") and cand not in candidate_urls:
+                            candidate_urls.append(cand)
+
+                dl_ok, part_path, dl_msg = download_with_mirrors(
+                    urls=candidate_urls,
+                    tmp_dir=stage_dir,
+                    dest_name=seq_id,
+                    max_rate_mbps=max_rate_mbps,
+                    env=run_env,
+                    supervisor=sup,
+                )
+                if not dl_ok or part_path is None or not part_path.exists() or part_path.stat().st_size <= 0:
+                    last_err = f"refseq download failed for {seq_id}: {dl_msg}"
+                    if part_path is not None:
+                        _remove_path_and_aria2(part_path)
+                    continue
+
+                if vdb_val is not None:
+                    vr = sup.run([vdb_val, str(part_path)], env=run_env)
+                    if vr.returncode != 0:
+                        last_err = f"vdb-validate failed for refseq {seq_id}: {vr.stderr.strip()[-250:]}"
+                        _remove_path_and_aria2(part_path)
+                        continue
+
+                os.replace(part_path, target)
+                downloaded_count += 1
+                staged = True
+                break
+
+            if not staged:
+                return False, last_err or f"failed to stage VDB refseq {seq_id}"
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    return True, f"cSRA refseq ready (total={len(seq_ids)}, cached={cached_count}, downloaded={downloaded_count})"
+
+
 def sweep_prestage_cache(cache_dir: pathlib.Path | str) -> dict[str, Any]:
     """
     Reclaim prestage/tmp/ and prestage/a1_fastq/, delete ONLY orphan HPC1_*.crai
@@ -3261,6 +3416,18 @@ def _execute_item(
                     _remove_path_and_aria2(sra_local)
                     return False, f"vdb-validate failed on {acc}: {vr.stderr.strip()[-250:]}", 0
 
+            ok_refseq, msg_refseq = ensure_csra_refseq_cache(
+                sra_path=sra_local,
+                sandbox=sandbox,
+                work_dir=work_dir,
+                max_rate_mbps=max_rate_mbps,
+                env=env,
+                supervisor=supervisor,
+            )
+            if not ok_refseq:
+                _remove_path_and_aria2(sra_local)
+                return False, f"cSRA refseq pre-cache failed for {acc}: {msg_refseq}", 0
+
             acc_work = work_dir / f"run_{acc_idx}_{acc}"
             acc_cram = work_dir / f"acc_{acc_idx}_{acc}.cram"
             if recipe in ("SRA_FGUMI_DUPLEX_CRAM", "SRA_FGUMI_SIMPLEX_CRAM", "SRA_TECH_FGUMI_SIMPLEX_CRAM"):
@@ -3349,6 +3516,7 @@ def run_conveyor_worker(
     max_rate_mbps: int = 50,
     pods: Sequence[str] | None = None,
     ignore_blackout: bool = False,
+    only_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Execute sequential, checkpointed Plane-0 pre-bake under study_compute.lock."""
     sandbox = StudySandboxEnv(cache_dir)
@@ -3386,10 +3554,27 @@ def run_conveyor_worker(
                 else manifest.get("min_avail_mem_gb", DEFAULT_MIN_AVAIL_MEM_GB)
             )
             b_win = manifest.get("blackout_window_local", {"start": "03:35", "end": "05:20"})
-            active_pods = set(pods if pods is not None else manifest.get("prebake_pods", ["P0", "P1"]))
+            only_set = (
+                {tok.strip() for raw in only_ids for tok in str(raw).split(",") if tok.strip()}
+                if only_ids
+                else set()
+            )
             references = manifest.get("references", {})
             all_items: list[dict[str, Any]] = manifest.get("items", [])
-            selected_items = [it for it in all_items if it.get("pod_id", "P0") in active_pods]
+            if only_set:
+                if pods is not None:
+                    active_pods = set(pods)
+                    selected_items = [
+                        it
+                        for it in all_items
+                        if it.get("pod_id", "P0") in active_pods and it.get("id") in only_set
+                    ]
+                else:
+                    selected_items = [it for it in all_items if it.get("id") in only_set]
+                    active_pods = {str(it.get("pod_id", "P0")) for it in selected_items}
+            else:
+                active_pods = set(pods if pods is not None else manifest.get("prebake_pods", ["P0", "P1"]))
+                selected_items = [it for it in all_items if it.get("pod_id", "P0") in active_pods]
             done_ids = _load_completed_ids(legacy_ledger, ledger_path)
 
             completed = 0
@@ -3840,6 +4025,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     ]
     if args.pods:
         cmd.extend(["--pods", args.pods])
+    for oid in args.only_ids or []:
+        cmd.extend(["--only-id", oid])
 
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
     if res.returncode != 0:
@@ -3959,6 +4146,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--min-avail-mem-gb", type=float, default=DEFAULT_MIN_AVAIL_MEM_GB)
         sp.add_argument("--max-rate-mbps", type=int, default=50)
         sp.add_argument("--pods", default=None, help="Optional comma-separated pod override (e.g. P0,P1,P2)")
+        sp.add_argument(
+            "--only-id",
+            action="append",
+            dest="only_ids",
+            default=None,
+            help="Optional repeatable manifest item ID filter for single-item recovery",
+        )
 
     for name in ("status", "stop", "sweep-tmp"):
         sp = sub.add_parser(name)
@@ -3994,6 +4188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_avail_mem_gb=args.min_avail_mem_gb,
             max_rate_mbps=args.max_rate_mbps,
             pods=pod_list,
+            only_ids=args.only_ids,
         )
         return 0
     if args.subcmd == "status":
