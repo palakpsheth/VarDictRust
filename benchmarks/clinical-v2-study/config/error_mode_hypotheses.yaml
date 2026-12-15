@@ -1,0 +1,206 @@
+schema_version: "1.0.0"
+id_pattern: "^HP-(0[1-9]|[1-9][0-9]+)$"
+core_ids:
+  - HP-01
+  - HP-02
+  - HP-03
+  - HP-04
+  - HP-05
+  - HP-06
+  - HP-07
+  - HP-08
+  - HP-09
+  - HP-10
+  - HP-11
+  - HP-12
+  - HP-13
+  - HP-14
+extensibility:
+  enabled: true
+  extended_range: "HP-15..HP-NN"
+  policy: "Plane 1-3 forensic discoveries may append sequential HP-15..HP-NN hypotheses matching id_pattern without mutating core HP-01..HP-14 definitions."
+
+hypotheses:
+  - id: HP-01
+    name: "Amplicon BED8 vs 4-column BED routing and SPE (-a/-sp) endpoint bias"
+    probe_type: "amplicon_bed_and_spe"
+    category_focus: ["IMP", "REG", "GAP"]
+    claims: ["C05", "C06"]
+    switches: ["paired_somatic_amplicon", "insertion_hicov_and_local_amp_dp"]
+    null_hypothesis: "4-column BEDs routed without -a/-sp and SPE unprimed 3'-end UFEC show zero systematic primer-boundary FP inflation."
+    acceptance_criterion: "Zero invalid -a/-sp invocations on non-BED8 targets; SPE unprimed UFEC eliminates primed 5'-end jitter."
+    default_params:
+      require_bed8_for_amplicon: true
+      max_unexplained_primer_fp_rate: 0.05
+    evidence_artifacts: ["amplicon_bed8_audit.json"]
+
+  - id: HP-02
+    name: "WGS tile-span (100k vs untiled) seam-boundary parity"
+    probe_type: "tile_seam_parity"
+    category_focus: ["IMP", "REG"]
+    claims: ["C01", "C03", "C12"]
+    switches: ["tile_span_100k", "pileup_left_align_sort_and_seam", "strict_region_bounds"]
+    null_hypothesis: "100 kb tiled WGS execution produces zero seam-boundary variant losses or duplicates vs untiled execution."
+    acceptance_criterion: "tile_seam_discordant_count == 0."
+    default_params:
+      max_seam_discordances: 0
+    evidence_artifacts: ["tile_seam_diff.json"]
+
+  - id: HP-03
+    name: "FFPE C>T / G>A orientation-bias suppression (--orientation-bias=learn)"
+    probe_type: "orientation_bias_ffpe"
+    category_focus: ["IMP", "GAP"]
+    claims: ["C04", "C14"]
+    switches: ["mate_overlap_both_strands"]
+    null_hypothesis: "Adaptive orientation-bias learning reduces F1R2/F2R1 FFPE damage FPs without losing true somatic recall."
+    acceptance_criterion: "ffpe_fp_reduction_ratio >= 0.30 and somatic_recall_delta >= -0.01."
+    default_params:
+      min_fp_reduction_ratio: 0.30
+      min_recall_delta: -0.01
+    evidence_artifacts: ["ffpe_orientation_probe.json"]
+
+  - id: HP-04
+    name: "Homopolymer and tandem-repeat indel drift across sequencing chemistries"
+    probe_type: "homopolymer_indel_drift"
+    category_focus: ["IMP", "GAP"]
+    claims: ["C11", "C15", "C16"]
+    switches: ["cigar_homopolymer_merge", "indel_only_shift3", "shift3_3prime_alleles"]
+    null_hypothesis: "Homopolymer merge and noise-model filtering control repeat-associated indel FPs across SBS, Avidity, UG100, HiFi, and ONT."
+    acceptance_criterion: "homopolymer_fp_rate <= 0.10."
+    default_params:
+      min_homopolymer_len: 5
+      max_homopolymer_fp_rate: 0.10
+    evidence_artifacts: ["homopolymer_probe.json"]
+
+  - id: HP-05
+    name: "Complex indel, MNV, and cis-haplotype phasing concordance (Aardvark 300 bp / 2.5 Mb)"
+    probe_type: "complex_mnv_phasing"
+    category_focus: ["IMP", "REG", "GAP"]
+    claims: ["C01", "C02", "C03", "C04", "C15"]
+    switches: ["canonical_vcf_complex_left_align", "mnp_cis_haplotype_phasing", "cigar_mnv_no_plus5_qcliff", "complex_indel_and_lgins_concordance"]
+    null_hypothesis: "Compat=off MNV/complex left-alignment improves Aardvark haplotype-equivalent F1 without raising phase switch/flip rates."
+    acceptance_criterion: "complex_f1_delta >= 0.0 and switch_flip_rate_delta <= 0.01."
+    default_params:
+      min_f1_delta: 0.0
+      max_switch_flip_delta: 0.01
+    evidence_artifacts: ["aardvark_complex_phasing.json"]
+
+  - id: HP-06
+    name: "Spliced RNA-Seq intron overhang and homopolymer junction filtering (-i/--splice)"
+    probe_type: "rna_splice_overhang"
+    category_focus: ["IMP", "REG", "GAP"]
+    claims: ["C10", "C17"]
+    switches: ["spliced_overhang_and_homopolymer_filter"]
+    null_hypothesis: "Spliced overhang filtering suppresses junction-proximal FPs while preserving exonic expressed variant recall."
+    acceptance_criterion: "splice_fp_reduction_ratio >= 0.20 and exonic_recall_delta >= -0.02."
+    default_params:
+      min_fp_reduction_ratio: 0.20
+      min_recall_delta: -0.02
+    evidence_artifacts: ["rna_splice_probe.json"]
+
+  - id: HP-07
+    name: "Structural variant / large complex indel anchoring and <1 kb symbolic VCF interop (Switch 49)"
+    probe_type: "sv_and_biomarker_interop"
+    category_focus: ["IMP", "REG", "GAP"]
+    claims: ["C08"]
+    switches: ["canonical_sv_vcf_anchoring", "sv_downstream_vcf_interop", "strict_unspanned_lgins_stitch", "preserve_discordant_svs"]
+    null_hypothesis: "Switch 49 eliminates bcftools norm warnings and <1 kb symbolic SV NCCN Tier-1 representation failures."
+    acceptance_criterion: "switch49_warning_count == 0 and sub_1kb_symbolic_hard_fails == 0."
+    default_params:
+      max_switch49_warnings: 0
+      max_sub_1kb_symbolic_fails: 0
+    evidence_artifacts: ["sv_switch49_probe.json"]
+
+  - id: HP-08
+    name: "Ultra-low VAF ctDNA, UMI consensus compatibility, and Policy B hotspot rescue"
+    probe_type: "ctdna_umi_hotspot"
+    category_focus: ["IMP", "GAP"]
+    claims: ["C07", "C13", "C18"]
+    switches: ["consensus_bam_compat", "consensus_n_exempt_with_include_n", "adaptor_all_consensus_dirs"]
+    null_hypothesis: "Consensus BAM compatibility and Policy B hotspot rescue improve sub-1% VAF LoD95 while keeping Stratum B1/B2/B3 WT blank hotspot FP == 0."
+    acceptance_criterion: "wt_blank_hotspot_fp == 0 and hotspot_recall_delta >= 0.0."
+    default_params:
+      max_wt_blank_hotspot_fp: 0
+      min_hotspot_recall_delta: 0.0
+    evidence_artifacts: ["ctdna_umi_hotspot_probe.json"]
+
+  - id: HP-09
+    name: "Paired somatic LOH, multiallelic rescue, and is_noise indel specificity"
+    probe_type: "paired_somatic_loh"
+    category_focus: ["IMP", "REG", "GAP"]
+    claims: ["C03", "C04"]
+    switches: ["somatic_loh_homozygous_alt", "somatic_multiallelic_loh_rescue", "somatic_is_noise_indel_strong", "paired_pstd_respects_vcf_filter"]
+    null_hypothesis: "Somatic LOH and indel noise switches improve paired tumor/normal F1 without normal-sample germline leakage."
+    acceptance_criterion: "somatic_f1_delta >= 0.0 and germline_leakage_fp_delta <= 0.05."
+    default_params:
+      min_f1_delta: 0.0
+      max_germline_leakage_delta: 0.05
+    evidence_artifacts: ["paired_somatic_probe.json"]
+
+  - id: HP-10
+    name: "CRISPR editing-window anchored dual-softclip indel rescue (-J/-j)"
+    probe_type: "crispr_dual_softclip"
+    category_focus: ["IMP", "GAP"]
+    claims: ["C09"]
+    switches: ["cigar_rescue_anchored_dual_sclip", "sclip_majority_count_first"]
+    null_hypothesis: "Anchored dual-softclip rescue improves CRISPR cut-site deletion/insertion quantification concordance against CRISPResso2."
+    acceptance_criterion: "crispr_af_mae <= 0.03."
+    default_params:
+      max_af_mae: 0.03
+    evidence_artifacts: ["crispr_softclip_probe.json"]
+
+  - id: HP-11
+    name: "Long-read (PacBio HiFi / ONT R10.4.1) =X CIGAR accounting, noise-model, and methylation calling"
+    probe_type: "long_read_eqx_noise_meth"
+    category_focus: ["IMP", "GAP"]
+    claims: ["C15", "C16"]
+    switches: ["eqx_cigar_read_length", "continuous_pstd_qstd"]
+    null_hypothesis: "Long-read presets with =X CIGAR length handling and --noise-model suppress low-AF sequencing noise without degrading germline/somatic recall."
+    acceptance_criterion: "long_read_f1_delta >= 0.0."
+    default_params:
+      min_f1_delta: 0.0
+    evidence_artifacts: ["long_read_probe.json"]
+
+  - id: HP-12
+    name: "Tier D1 fragmentomics (UFEC, fmed_alt vs fmed_ref) orthogonal lift & Gate E additive log-odds equivalence"
+    probe_type: "tier_d1_gate_e"
+    category_focus: ["IMP", "GAP"]
+    claims: ["C07", "C13", "C14", "C18"]
+    switches: []
+    null_hypothesis: "Compact 16-byte Tier D1 fragmentomics provides additive log-odds discrimination verifiable within Gate E <= 1e-4 equivalence."
+    acceptance_criterion: "gate_e_max_abs_diff <= 1e-4 and option_2c_minus_2a_f1 >= 0.0."
+    default_params:
+      gate_e_tolerance: 0.0001
+    evidence_artifacts: ["tier_d1_gate_e_probe.json"]
+
+  - id: HP-13
+    name: "Multi-platform joint calling (L0 @SQ M5 vs L1 Switch 49 vs L2) and Gate C M5 benchmark-only bar"
+    probe_type: "multiplatform_l0_l1_l2"
+    category_focus: ["IMP", "GAP"]
+    claims: ["C11", "C15", "C16"]
+    switches: ["sv_downstream_vcf_interop"]
+    null_hypothesis: "L0 enforces strict same-FASTA @SQ M5 integrity, L1/L2 handle cross-FASTA reconciliation, and M5 benchmark-only pairings are barred from Gate C GO."
+    acceptance_criterion: "m5_barred_from_gate_c_go == true and l0_cross_fasta_rejected == true."
+    default_params:
+      require_m5_barred: true
+    evidence_artifacts: ["multiplatform_probe.json"]
+
+  - id: HP-14
+    name: "Issue #185 --compat=off wall-time and peak-RSS performance regression budget"
+    probe_type: "perf_budget_issue185"
+    issue: 185
+    category_focus: ["REG"]
+    claims: ["C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08", "C09", "C10", "C11", "C12", "C13", "C14", "C15", "C16", "C17", "C18"]
+    switches: ["ALL_57_COMPAT_OFF"]
+    null_hypothesis: "Activating all 57 --compat=off switches incurs <= 10.0% wall-time and <= 10.0% peak-RSS overhead relative to --compat=vardictjava baseline."
+    acceptance_criterion: "harness/perf_budget.py --baseline <cache>/perf_budget_issue185/baseline --current <cache>/perf_budget_issue185/candidate --tolerance 10.0 exits 0 with 0 edits to benchmarks/evidence/*.json."
+    default_params:
+      tolerance_pct: 10.0
+      receipt_subdir: "perf_budget_issue185"
+      required_receipt_keys: ["rust_wall_s", "rust_rss_kb", "rust_exit", "result"]
+      forbidden_receipt_keys: ["rust_time", "java_time"]
+      zero_edits_to_benchmarks_evidence: true
+    evidence_artifacts:
+      - "perf_budget_issue185/baseline/*.json"
+      - "perf_budget_issue185/candidate/*.json"
+      - "perf_budget_issue185/perf_budget_result.json"
