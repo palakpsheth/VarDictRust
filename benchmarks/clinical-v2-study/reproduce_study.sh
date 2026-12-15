@@ -691,34 +691,69 @@ run_rca() {
 }
 
 run_stage_curated_spec() {
+  local out_dir="${RESULTS_DIR}/curated_spec"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    printf '[DRY-RUN] [STAGE stage-curated-spec] Would validate curated spec manifest under %s/curated_spec (0 gh calls invoked)\n' "${RESULTS_DIR}"
+    printf '[DRY-RUN] [STAGE stage-curated-spec] Would validate curated spec manifest under %s (0 gh calls invoked)\n' "${out_dir}"
+    local -a dry_cmd=(
+      "${PYTHON_BIN}"
+      "-m"
+      "lib.issue_generator"
+      "--results-dir"
+      "${RESULTS_DIR}"
+      "--out-dir"
+      "${out_dir}"
+      "--spec-out"
+      "${RESULTS_DIR}/v200_curated_spec.md"
+      "--tsv-out"
+      "${out_dir}/v200_curated_tickets.tsv"
+      "--ledger-out"
+      "${RESULTS_DIR}/v200_feature_evaluation_ledger.tsv"
+      "--dry-run-only"
+      "--lock-held"
+    )
+    run_cmd "${dry_cmd[@]}"
     return 0
   fi
   if [[ "${CONFIRM_OWNER_APPROVED}" -ne 1 ]]; then
     printf 'ERROR: --stage stage-curated-spec requires --confirm-owner-approved for non-dry-run execution (0 gh calls invoked)\n' >&2
     exit 2
   fi
-  printf '[STAGE stage-curated-spec] Staging owner-approved curated spec manifest under %s/curated_spec\n' "${RESULTS_DIR}"
+  printf '[STAGE stage-curated-spec] Staging owner-approved curated spec manifest under %s (0 gh calls invoked)\n' "${out_dir}"
   local -a cmd=(
     "${PYTHON_BIN}"
-    -c
-    'import json, sys; from pathlib import Path; out = Path(sys.argv[1]) / "curated_spec"; out.mkdir(parents=True, exist_ok=True); mf = out / "staged_spec_manifest.json"; mf.write_text(json.dumps({"stage": "stage-curated-spec", "owner_approved": True, "gh_calls": 0}, indent=2) + "\n", encoding="utf-8"); print(mf)'
+    "-m"
+    "lib.issue_generator"
+    "--results-dir"
     "${RESULTS_DIR}"
-    --lock-held
+    "--out-dir"
+    "${out_dir}"
+    "--spec-out"
+    "${RESULTS_DIR}/v200_curated_spec.md"
+    "--tsv-out"
+    "${out_dir}/v200_curated_tickets.tsv"
+    "--ledger-out"
+    "${RESULTS_DIR}/v200_feature_evaluation_ledger.tsv"
+    "--confirm-owner-approved"
+    "--lock-held"
   )
   run_cmd "${cmd[@]}"
 }
 
 run_slides() {
-  printf '[STAGE slides] Rendering publication figures and slides under %s/slides (MPLCONFIGDIR=%s, lock-held)\n' \
-    "${RESULTS_DIR}" "${MPLCONFIGDIR}"
+  local out_dir="${RESULTS_DIR}/slides"
+  printf '[STAGE slides] Rendering publication figures and slides under %s (MPLCONFIGDIR=%s, lock-held)\n' \
+    "${out_dir}" "${MPLCONFIGDIR}"
   local -a cmd=(
     "${PYTHON_BIN}"
-    -c
-    'import json, sys; from pathlib import Path; out = Path(sys.argv[1]) / "slides"; out.mkdir(parents=True, exist_ok=True); print(json.dumps({"stage": "slides", "out_dir": str(out), "lock_held": True}))'
+    "-m"
+    "lib.build_slide_deck"
+    "--results-dir"
     "${RESULTS_DIR}"
-    --lock-held
+    "--out-dir"
+    "${out_dir}"
+    "--cache-dir"
+    "${CACHE_DIR}"
+    "--lock-held"
   )
   run_cmd "${cmd[@]}"
 }
