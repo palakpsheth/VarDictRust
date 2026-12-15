@@ -45,3 +45,6 @@
 __pycache__/
 .pytest_cache/
 rust_ablator/target/
+.venv/
+.egg-info/
+*.egg-info/
