@@ -420,7 +420,8 @@ run_bootstrap() {
 
   local -a introspect_cmd=(
     "${PYTHON_BIN}"
-    "${SCRIPT_DIR}/lib/engine_introspector.py"
+    "-m"
+    "lib.engine_introspector"
     --repo-root "${REPO_ROOT}"
     --bin "${VARDICTRUST_BIN}"
     --out "${RESULTS_DIR}/engine_capabilities.json"
@@ -452,7 +453,7 @@ run_gate_g_issue185() {
   local -a gate_g_cmd=(
     "${PYTHON_BIN}"
     -c
-    'import sys; from lib.hypothesis_probes import run_hypothesis_probes; cache_dir, out_dir, bin_path, repo_root = sys.argv[1:5]; p = run_hypothesis_probes(cache_dir=cache_dir, out_dir=out_dir, hypothesis_ids=["HP-14"], bin_path=bin_path, repo_root=repo_root, tolerance_pct=10.0); print(p)'
+    'import pathlib, sys; from lib.hypothesis_probes import run_hypothesis_probes; cache_dir, out_dir, bin_path, repo_root = sys.argv[1:5]; rr = pathlib.Path(repo_root); probe_inputs = {"HP-14": {"name": "issue185_colo829_s3_live", "bam_path": str(rr / "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829-18_S3-sort.bam"), "bed_path": str(rr / "harness/slices/s3.bed"), "fasta_path": str(rr / "VarDictJava/testdata/fastas/hg19.fa"), "repeats": 3}}; p = run_hypothesis_probes(cache_dir=cache_dir, out_dir=out_dir, hypothesis_ids=["HP-14"], probe_inputs=probe_inputs, bin_path=bin_path, repo_root=repo_root, tolerance_pct=10.0); print(p)'
     "${CACHE_DIR}"
     "${RESULTS_DIR}/gate_g"
     "${VARDICTRUST_BIN}"
@@ -680,7 +681,7 @@ run_rca() {
   local -a cmd=(
     "${PYTHON_BIN}"
     -c
-    'import json, sys; from lib.hypothesis_probes import run_hypothesis_probes; cache_dir, results_dir, bin_path, repo_root = sys.argv[1:5]; p = run_hypothesis_probes(cache_dir=cache_dir, out_dir=f"{results_dir}/probes", bin_path=bin_path, repo_root=repo_root); print(json.dumps({"stage": "rca", "report": str(p), "lock_held": True}))'
+    'import json, pathlib, sys; from lib.hypothesis_probes import run_hypothesis_probes; cache_dir, results_dir, bin_path, repo_root = sys.argv[1:5]; rr = pathlib.Path(repo_root); probe_inputs = {"HP-14": {"name": "issue185_colo829_s3_live", "bam_path": str(rr / "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829-18_S3-sort.bam"), "bed_path": str(rr / "harness/slices/s3.bed"), "fasta_path": str(rr / "VarDictJava/testdata/fastas/hg19.fa"), "repeats": 3}}; p = run_hypothesis_probes(cache_dir=cache_dir, out_dir=f"{results_dir}/probes", probe_inputs=probe_inputs, bin_path=bin_path, repo_root=repo_root); print(json.dumps({"stage": "rca", "report": str(p), "lock_held": True}))'
     "${CACHE_DIR}"
     "${RESULTS_DIR}"
     "${VARDICTRUST_BIN}"

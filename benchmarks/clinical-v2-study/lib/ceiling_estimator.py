@@ -421,13 +421,18 @@ def _extract_feature_matrix(
     records: Sequence[Mapping[str, Any]],
     feature_names: Sequence[str],
 ) -> tuple[list[str], np.ndarray]:
+    """
+    Extract raw numeric feature columns preserving NaN for missing / non-finite entries.
+    Imputation MUST happen strictly inside each LOSO training fold via `_impute_fold_medians`
+    to guarantee zero train/test preprocessing leakage.
+    """
     present: list[str] = [
         name for name in feature_names if any(r.get(name) is not None for r in records)
     ]
     if not present:
         return [], np.zeros((len(records), 0), dtype=np.float64)
 
-    mat = np.zeros((len(records), len(present)), dtype=np.float64)
+    mat = np.full((len(records), len(present)), math.nan, dtype=np.float64)
     for j, name in enumerate(present):
         vals: list[float] = []
         for r in records:
@@ -435,13 +440,34 @@ def _extract_feature_matrix(
             if v is None or v == "":
                 vals.append(math.nan)
             else:
-                vals.append(float(v))
-        col = np.asarray(vals, dtype=np.float64)
-        finite = col[np.isfinite(col)]
-        fill = float(np.median(finite)) if finite.size > 0 else 0.0
-        col = np.where(np.isfinite(col), col, fill)
-        mat[:, j] = col
+                fv = float(v)
+                vals.append(fv if math.isfinite(fv) else math.nan)
+        mat[:, j] = np.asarray(vals, dtype=np.float64)
     return present, mat
+
+
+def _impute_fold_medians(
+    X_train: np.ndarray,
+    X_test: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Compute per-column finite medians strictly on `X_train` and apply those training medians
+    to impute non-finite entries in both `X_train` and `X_test` (zero held-out fold leakage).
+    Columns with zero finite training values fall back to 0.0.
+    """
+    n_cols = X_train.shape[1]
+    tr_imp = np.array(X_train, dtype=np.float64, copy=True)
+    te_imp = np.array(X_test, dtype=np.float64, copy=True)
+    medians = np.zeros(n_cols, dtype=np.float64)
+    for j in range(n_cols):
+        col_tr = tr_imp[:, j]
+        finite_tr = col_tr[np.isfinite(col_tr)]
+        fill = float(np.median(finite_tr)) if finite_tr.size > 0 else 0.0
+        medians[j] = fill
+        tr_imp[:, j] = np.where(np.isfinite(col_tr), col_tr, fill)
+        col_te = te_imp[:, j]
+        te_imp[:, j] = np.where(np.isfinite(col_te), col_te, fill)
+    return tr_imp, te_imp, medians
 
 
 def _compute_binary_metrics(
@@ -637,9 +663,14 @@ def estimate_theoretical_ceilings(
         if len(np.unique(y_tr)) < 2:
             raise ValueError(f"LOSO fold {fold_name!r} training split contains only one class")
 
+        # Compute per-column medians strictly on training fold X[tr] and apply to X[tr] and X[te]
+        X_2c_tr, X_2c_te, _ = _impute_fold_medians(X_2c_all[tr], X_2c_all[te])
+        X_base_tr = X_2c_tr[:, :n_base]
+        X_base_te = X_2c_te[:, :n_base]
+
         # --- Option 2A: pure threshold cuts on core VarDict features ---
-        cuts_2a, signs_2a = _fit_option_2a_thresholds(X_base[tr], y_tr, base_present)
-        pred_2a, score_2a = _predict_option_2a(X_base[tr], X_base[te], cuts_2a, signs_2a)
+        cuts_2a, signs_2a = _fit_option_2a_thresholds(X_base_tr, y_tr, base_present)
+        pred_2a, score_2a = _predict_option_2a(X_base_tr, X_base_te, cuts_2a, signs_2a)
         m2a_fold = _compute_binary_metrics(y_te, pred_2a, score_2a, eval_bed_mb=eval_bed_mb)
         m2a_fold["fold_group"] = fold_name
         m2a_fold["n_test"] = int(te.size)
@@ -647,8 +678,8 @@ def estimate_theoretical_ceilings(
 
         # --- Option 2C: standardized additive L2 logistic regression (core + Tier D1/aux) ---
         scaler = StandardScaler()
-        X_tr_std = scaler.fit_transform(X_2c_all[tr])
-        X_te_std = scaler.transform(X_2c_all[te])
+        X_tr_std = scaler.fit_transform(X_2c_tr)
+        X_te_std = scaler.transform(X_2c_te)
 
         clf = LogisticRegression(max_iter=1000, solver="lbfgs")
         clf.fit(X_tr_std, y_tr)
@@ -671,10 +702,10 @@ def estimate_theoretical_ceilings(
         b_raw = b_std - float(np.dot(w_raw, mu))
 
         comp_map: dict[str, np.ndarray] = {
-            "base_caller": X_2c_all[te, :n_base] @ w_raw[:n_base],
+            "base_caller": X_2c_te[:, :n_base] @ w_raw[:n_base],
         }
         if X_aux.shape[1] > 0:
-            comp_map["aux_fragmentomics"] = X_2c_all[te, n_base:] @ w_raw[n_base:]
+            comp_map["aux_fragmentomics"] = X_2c_te[:, n_base:] @ w_raw[n_base:]
 
         ge_fold = validate_gate_e_additive_log_odds(
             reference_logits=ref_logits,

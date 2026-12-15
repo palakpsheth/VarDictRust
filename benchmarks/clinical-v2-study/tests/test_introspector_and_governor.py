@@ -604,3 +604,30 @@ def test_engine_introspector_cli_runs_without_pythonpath(
     assert data["cli_entry_count"] == 97
     assert data["live_help_ok"] is True
 
+    # Direct script execution without PYTHONPATH must also work via sys.path guard
+    direct_res = subprocess.run(
+        [
+            sys.executable,
+            str(STUDY_DIR / "lib" / "engine_introspector.py"),
+            "--help",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    assert direct_res.returncode == 0, f"direct stderr={direct_res.stderr}\nstdout={direct_res.stdout}"
+
+
+def test_conftest_zero_spill_redirects_tmp_path_under_media_backups(tmp_path: pathlib.Path) -> None:
+    import tempfile
+
+    if STUDY_CACHE_DIR.is_dir():
+        resolved = tmp_path.resolve()
+        assert str(resolved).startswith("/mnt/media_backups/"), (
+            f"tmp_path leaked outside /mnt/media_backups/: {resolved}"
+        )
+        assert str(pathlib.Path(tempfile.gettempdir()).resolve()).startswith("/mnt/media_backups/")
+

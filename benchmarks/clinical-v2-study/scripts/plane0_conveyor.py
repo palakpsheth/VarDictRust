@@ -18,6 +18,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime
 import fcntl
@@ -3517,8 +3518,9 @@ def run_conveyor_worker(
     pods: Sequence[str] | None = None,
     ignore_blackout: bool = False,
     only_ids: Sequence[str] | None = None,
+    lock_held: bool = False,
 ) -> dict[str, Any]:
-    """Execute sequential, checkpointed Plane-0 pre-bake under study_compute.lock."""
+    """Execute sequential, checkpointed Plane-0 pre-bake under study_compute.lock (skipping re-acquisition when lock_held=True)."""
     sandbox = StudySandboxEnv(cache_dir)
     os.environ.update(sandbox.env)
 
@@ -3543,7 +3545,8 @@ def run_conveyor_worker(
             lf.flush()
 
     try:
-        with SingleInstanceLock(lock_path):
+        lock_ctx = contextlib.nullcontext() if lock_held else SingleInstanceLock(lock_path)
+        with lock_ctx:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             eff_min_free = float(
                 min_free_gb if min_free_gb is not None else manifest.get("min_free_gb", DEFAULT_MIN_FREE_GB)

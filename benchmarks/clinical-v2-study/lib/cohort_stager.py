@@ -666,6 +666,7 @@ def materialize_pod(
             cache_dir=study_root,
             manifest_path=Path(manifest_path),
             pods=[pod_id],
+            lock_held=lock_held,
         )
         if int(res.get("failed") or 0) > 0:
             raise RuntimeError(f"Conveyor failed materializing pod {pod_id}: {res}")

@@ -16,6 +16,11 @@ import subprocess
 import sys
 from typing import Any, Sequence
 
+# Support direct execution (`python3 lib/engine_introspector.py`) and `-m lib.engine_introspector`
+_STUDY_ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(_STUDY_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(_STUDY_ROOT_DIR))
+
 from lib._conveyor import DEFAULT_CACHE_DIR, REPO_ROOT
 
 COMPAT_CONST_TO_TARGET: tuple[tuple[str, str], ...] = (

@@ -15,7 +15,9 @@ Strict Isolation:
 
 from __future__ import annotations
 
+import datetime
 import json
+import os
 import pathlib
 import subprocess
 import uuid
@@ -331,6 +333,81 @@ def test_materialize_pod_dry_run_and_delegation(
         mock_worker.assert_called_once()
         _, kwargs = mock_worker.call_args
         assert kwargs["pods"] == ["P2"]
+        assert kwargs["lock_held"] is False
+
+
+def test_materialize_pod_lock_held_succeeds_while_study_compute_lock_is_held(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression test: materialize_pod(..., lock_held=True) must not self-deadlock on study_compute.lock."""
+    resolved_tmp = tmp_path.resolve()
+    assert str(resolved_tmp).startswith("/mnt/media_backups/"), (
+        f"Expected tmp_path under /mnt/media_backups/, got {resolved_tmp}"
+    )
+    cache_dir = resolved_tmp / "lock_held_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pick a 1-minute blackout window guaranteed not to overlap current local time
+    now = datetime.datetime.now()
+    blk_window = (
+        {"start": "12:00", "end": "12:01"} if now.hour == 0 else {"start": "00:00", "end": "00:01"}
+    )
+    mini_manifest = {
+        "schema_version": 2,
+        "prebake_pods": ["P0", "P1"],
+        "min_free_gb": 0.1,
+        "min_avail_mem_gb": 0.1,
+        "blackout_window_local": blk_window,
+        "references": {},
+        "items": [
+            {
+                "id": "P2_LOCAL_SYMLINK",
+                "dataset_id": "C05-D1",
+                "pod_id": "P2",
+                "retain_until_pod": "P2",
+                "transform_recipe": "INPLACE_SYMLINK",
+                "source_path": str(S7_BED),
+                "dest": "pods/P2/s7.bed",
+                "est_dest_bytes": 0,
+                "est_tmp_bytes": 0,
+                "est_duration_sec": 0,
+            }
+        ],
+    }
+    manifest_p = cache_dir / "tmp" / "lock_held_manifest.json"
+    manifest_p.parent.mkdir(parents=True, exist_ok=True)
+    manifest_p.write_text(json.dumps(mini_manifest), encoding="utf-8")
+
+    lock_path = cache_dir / "study_compute.lock"
+    orig_env = dict(os.environ)
+    try:
+        with _conveyor.SingleInstanceLock(lock_path):
+            # Without lock_held=True, run_conveyor_worker must still fail fast with AlreadyRunningError
+            with pytest.raises(_conveyor.AlreadyRunningError):
+                materialize_pod(
+                    "P2",
+                    cache_dir,
+                    manifest_path=manifest_p,
+                    dry_run=False,
+                    lock_held=False,
+                )
+
+            # With lock_held=True, materialize_pod succeeds without self-deadlock while lock is held
+            pm = materialize_pod(
+                "P2",
+                cache_dir,
+                manifest_path=manifest_p,
+                dry_run=False,
+                lock_held=True,
+            )
+            assert pm.pod_id == "P2"
+            assert pm.dry_run is False
+            staged_link = cache_dir / "prestage" / "pods" / "P2" / "s7.bed"
+            assert staged_link.is_symlink()
+            assert staged_link.resolve() == S7_BED.resolve()
+    finally:
+        os.environ.clear()
+        os.environ.update(orig_env)
 
 
 def test_evict_pod_guards_permanent_symlink_retain_and_cross_pod_sweep(

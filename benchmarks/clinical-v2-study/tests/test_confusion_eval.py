@@ -1174,3 +1174,17 @@ def test_evaluate_unit_arms_writes_zstd_parquet_and_reuses_confusion_ratchet(
     parity = compare_arm_vcfs_parity(real_bam_vcfs["mre11a_vcf"], real_bam_vcfs["mre11a_vcf"])
     assert parity["match"] is True
     assert parity["ref_count"] == 2
+
+
+def test_confusion_eval_media_backups_trailing_slash_rejects_sibling_prefix(
+    media_tmp_dir: Path,
+) -> None:
+    from lib.confusion_eval import _build_tool_env
+
+    # Sibling prefix `/mnt/media_backups_evil/cache` MUST NOT be treated as under `/mnt/media_backups/`
+    evil_env = _build_tool_env(env={"STUDY_CACHE_DIR": "/mnt/media_backups_evil/cache", "PATH": "/usr/bin"})
+    assert "TMPDIR" not in evil_env
+
+    # Valid path strictly under `/mnt/media_backups/` gets TMPDIR set cleanly
+    good_env = _build_tool_env(env={"STUDY_CACHE_DIR": str(media_tmp_dir), "PATH": "/usr/bin"})
+    assert good_env.get("TMPDIR") == str((media_tmp_dir / "tmp").resolve())

@@ -590,8 +590,16 @@ def test_pilot_pods_dry_run_schedules_gate_g_before_p1_p2_p3_pilot_audit(tmp_pat
         < m_audit_step.start()
     )
     assert "--lock-held" in out
+    assert "Colo829-18_S3-sort.bam" in out
+    assert "harness/slices/s3.bed" in out
+    assert "VarDictJava/testdata/fastas/hg19.fa" in out
     # Dry-run MUST skip acquiring/creating study_compute.lock
     assert not (cache_dir / "study_compute.lock").exists()
+
+    # Bootstrap dry-run invokes `python -m lib.engine_introspector`
+    boot_res = _run_reproduce(["--bootstrap", "--dry-run", "--cache-dir", str(cache_dir)])
+    assert boot_res.returncode == 0, f"stderr={boot_res.stderr}\nstdout={boot_res.stdout}"
+    assert "-m lib.engine_introspector" in boot_res.stdout
 
 
 def test_pods_p1_p2_p3_and_dry_run_only_and_verify(tmp_path: Path) -> None:

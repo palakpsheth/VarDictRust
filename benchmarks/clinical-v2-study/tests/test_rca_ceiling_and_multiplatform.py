@@ -653,6 +653,101 @@ def test_estimate_theoretical_ceilings_2a_vs_2c_and_gate_e_equivalence(tmp_path:
     assert failed_gate_e.max_abs_logit_diff > 1e-4
 
 
+def test_loso_median_imputation_isolated_to_training_fold(tmp_path: Path) -> None:
+    """
+    Regression test: `_extract_feature_matrix` must preserve NaNs and per-fold median
+    imputation must be fitted strictly on `X[tr]` so mutating held-out fold values/NaNs
+    causes zero change in training imputation or fitted fold predictions.
+    """
+    from lib.ceiling_estimator import (
+        DEFAULT_AUX_FEATURES,
+        DEFAULT_BASE_FEATURES,
+        _extract_feature_matrix,
+        _impute_fold_medians,
+        estimate_theoretical_ceilings,
+    )
+
+    rows_clean = [dict(r) for r in _build_synthetic_loso_records()]
+    # Inject missing values into BOTH training donors (HG002, DONOR_A..C) and held-out DONOR_D
+    for idx, r in enumerate(rows_clean):
+        if r["donor_group_id"] in {"HG002", "DONOR_A", "DONOR_B"} and idx % 5 == 0:
+            r["qual"] = None
+            r["fmed_delta"] = None
+        if r["donor_group_id"] == "DONOR_D" and idx % 7 == 0:
+            r["qual"] = None
+            r["fmed_delta"] = None
+
+    # 1. Raw extraction MUST preserve NaNs (no global pre-split median imputation)
+    base_names, X_base_raw = _extract_feature_matrix(rows_clean, DEFAULT_BASE_FEATURES)
+    aux_names, X_aux_raw = _extract_feature_matrix(rows_clean, DEFAULT_AUX_FEATURES)
+    qual_col = base_names.index("qual")
+    fmed_col = aux_names.index("fmed_delta")
+    assert np.isnan(X_base_raw[:, qual_col]).any()
+    assert np.isnan(X_aux_raw[:, fmed_col]).any()
+
+    # 2. Mutating held-out fold (DONOR_D) values & NaNs must leave training imputation bit-identical
+    rows_mutated = [dict(r) for r in rows_clean]
+    for i, r in enumerate(rows_mutated):
+        if r["donor_group_id"] == "DONOR_D":
+            r["qual"] = 999_999.0 if (i % 2 == 0) else None
+            r["fmed_delta"] = -999_999.0 if (i % 3 == 0) else None
+            r["af"] = 0.999 if (i % 2 == 1) else None
+
+    _, X_base_mut = _extract_feature_matrix(rows_mutated, DEFAULT_BASE_FEATURES)
+    _, X_aux_mut = _extract_feature_matrix(rows_mutated, DEFAULT_AUX_FEATURES)
+
+    tr_idx = np.asarray(
+        [i for i, r in enumerate(rows_clean) if r["donor_group_id"] not in {"DONOR_C", "DONOR_D"}],
+        dtype=np.int64,
+    )
+    te_donor_d = np.asarray(
+        [i for i, r in enumerate(rows_clean) if r["donor_group_id"] == "DONOR_D"],
+        dtype=np.int64,
+    )
+    te_probe_c = [i for i, r in enumerate(rows_clean) if r["donor_group_id"] == "DONOR_C"]
+
+    tr_imp_a, _, med_a = _impute_fold_medians(X_base_raw[tr_idx], X_base_raw[te_donor_d])
+    tr_imp_b, _, med_b = _impute_fold_medians(X_base_mut[tr_idx], X_base_mut[te_donor_d])
+    assert np.array_equal(med_a, med_b)
+    assert np.array_equal(tr_imp_a, tr_imp_b)
+    assert np.isfinite(tr_imp_a).all()
+
+    aux_tr_a, _, aux_med_a = _impute_fold_medians(X_aux_raw[tr_idx], X_aux_raw[te_donor_d])
+    aux_tr_b, _, aux_med_b = _impute_fold_medians(X_aux_mut[tr_idx], X_aux_mut[te_donor_d])
+    assert np.array_equal(aux_med_a, aux_med_b)
+    assert np.array_equal(aux_tr_a, aux_tr_b)
+
+    # 3. End-to-end estimate_theoretical_ceilings: held-out DONOR_D mutations MUST NOT shift
+    #    fitted Option 2A/2C metrics on an independent held-out fold (DONOR_C) trained on tr_idx
+    rep_clean = estimate_theoretical_ceilings(
+        rows_clean,
+        cache_dir=tmp_path,
+        worker_id="loso_imp_clean",
+        custom_folds=[(tr_idx.tolist(), te_probe_c)],
+    )
+    rep_mut = estimate_theoretical_ceilings(
+        rows_mutated,
+        cache_dir=tmp_path,
+        worker_id="loso_imp_mut",
+        custom_folds=[(tr_idx.tolist(), te_probe_c)],
+    )
+    assert rep_clean.option_2a.to_dict() == rep_mut.option_2a.to_dict()
+    assert rep_clean.option_2c.to_dict() == rep_mut.option_2c.to_dict()
+    assert rep_clean.gate_e.passed is True
+    assert rep_mut.gate_e.passed is True
+
+    # 4. Full LOSO with NaNs in both train and test completes cleanly and passes Gate E <= 1e-4
+    full_rep = estimate_theoretical_ceilings(
+        rows_clean,
+        cache_dir=tmp_path,
+        worker_id="loso_imp_full",
+    )
+    assert full_rep.leakage_verified is True
+    assert full_rep.gate_e.passed is True
+    assert full_rep.gate_e.max_abs_logit_diff <= 1e-4
+    assert full_rep.gate_e.max_abs_prob_diff <= 1e-4
+
+
 # ---------------------------------------------------------------------------
 # 4. Multi-platform L0 (@SQ M5) vs L1 (Switch 49) vs L2 & M5 Gate C bar
 # ---------------------------------------------------------------------------
@@ -961,16 +1056,34 @@ def test_hp01_to_hp14_probes_and_live_perf_budget_issue185(tmp_path: Path) -> No
 
     evidence_before = _snapshot_benchmarks_evidence()
 
-    # Run live binary pair on a tiny synthetic BAM to confirm real execution of --compat=vardictjava vs --compat=off
+    # 1. Real-data live measurement on bundled Colo829-18_S3-sort.bam + harness/slices/s3.bed + hg19.fa
     vardict_bin = Path(os.environ.get("VARDICTRUST_BIN", str(DEFAULT_VARDICTRUST_BIN)))
     assert vardict_bin.is_file(), f"Release binary missing at {vardict_bin}"
-    fa_p, bed_p, bam_p = _make_mini_fasta_and_bam(tmp_path / "mini_bin", "issue185_smoke")
+    colo_bam = (
+        REPO_ROOT
+        / "VarDictJava"
+        / "src"
+        / "test"
+        / "resources"
+        / "com"
+        / "astrazeneca"
+        / "vardict"
+        / "integrationtests"
+        / "Colo829-18_S3-sort.bam"
+    )
+    s3_bed = REPO_ROOT / "harness" / "slices" / "s3.bed"
+    hg19_fa = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hg19.fa"
+    assert colo_bam.is_file(), f"Missing real BAM: {colo_bam}"
+    assert s3_bed.is_file(), f"Missing real BED: {s3_bed}"
+    assert hg19_fa.is_file(), f"Missing real FASTA: {hg19_fa}"
+
     measured = measure_issue185_compat_pair(
         bin_path=vardict_bin,
-        fasta_path=fa_p,
-        bam_path=bam_p,
-        bed_path=bed_p,
-        work_dir=tmp_path / "mini_bin_out",
+        fasta_path=hg19_fa,
+        bam_path=colo_bam,
+        bed_path=s3_bed,
+        work_dir=tmp_path / "colo829_live_measure",
+        repeats=3,
     )
     assert measured["baseline_exit"] == 0
     assert measured["candidate_exit"] == 0
@@ -978,9 +1091,61 @@ def test_hp01_to_hp14_probes_and_live_perf_budget_issue185(tmp_path: Path) -> No
     assert measured["candidate_wall_s"] > 0.0
     assert measured["baseline_rss_kb"] > 0
     assert measured["candidate_rss_kb"] > 0
+    assert measured["provenance"] == "live_vardictrust_binary"
 
-    # Deterministic suite-schema receipts emitted under <cache>/perf_budget_issue185/{baseline,candidate}/*.json
-    # verifying live harness/perf_budget.py --tolerance 10.0 exits 0
+    # Emit genuine measured Colo829 timings/RSS via live run_hypothesis_probes (no fabricated wall ratios)
+    live_cache = tmp_path / "live_hp14_cache"
+    live_out = tmp_path / "live_hp14_out"
+    live_report_path = run_hypothesis_probes(
+        cache_dir=live_cache,
+        out_dir=live_out,
+        hypothesis_ids=["HP-14"],
+        probe_inputs={
+            "HP-14": {
+                "name": "issue185_colo829_s3_live",
+                "bam_path": str(colo_bam),
+                "bed_path": str(s3_bed),
+                "fasta_path": str(hg19_fa),
+                "repeats": 3,
+            }
+        },
+        bin_path=vardict_bin,
+        repo_root=REPO_ROOT,
+        tolerance_pct=10.0,
+    )
+    assert live_report_path.is_file()
+    live_base_receipt = json.loads(
+        (live_cache / "perf_budget_issue185" / "baseline" / "issue185_colo829_s3_live.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    live_cand_receipt = json.loads(
+        (live_cache / "perf_budget_issue185" / "candidate" / "issue185_colo829_s3_live.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    for rec in (live_base_receipt, live_cand_receipt):
+        assert rec["provenance"] == "live_vardictrust_binary"
+        assert rec["rust_wall_s"] > 0.0
+        assert rec["rust_rss_kb"] > 0
+        assert rec["rust_exit"] == 0
+        assert rec["result"] == "PASS"
+        assert "rust_time" not in rec
+        assert "java_time" not in rec
+
+    # Normalized Gate G receipt MUST be mirrored to out_dir / "perf_budget_result.json"
+    cache_gate_g = live_cache / "perf_budget_issue185" / "perf_budget_result.json"
+    mirrored_gate_g = live_out / "perf_budget_result.json"
+    assert cache_gate_g.is_file()
+    assert mirrored_gate_g.is_file()
+    mirrored_payload = json.loads(mirrored_gate_g.read_text(encoding="utf-8"))
+    assert mirrored_payload == json.loads(cache_gate_g.read_text(encoding="utf-8"))
+    assert isinstance(mirrored_payload["perf_budget_passed"], bool)
+    assert mirrored_payload["wall_overhead_pct"] is not None
+    assert mirrored_payload["rss_overhead_pct"] is not None
+    assert mirrored_payload["returncode"] in (0, 1)
+
+    # 2. Clearly separated deterministic tolerance-boundary receipts (+2% pass <= 10%, +25% fail > 10%)
     probe_inputs = {
         "HP-14": {
             "workloads": [
@@ -988,19 +1153,11 @@ def test_hp01_to_hp14_probes_and_live_perf_budget_issue185(tmp_path: Path) -> No
                     "name": "issue185_compat_off_wgs_slice",
                     "baseline_wall_s": 1.200,
                     "baseline_rss_kb": 42000,
-                    "candidate_wall_s": 1.248,  # +4.0% <= 10.0%
+                    "candidate_wall_s": 1.224,  # +2.0% <= 10.0%
                     "candidate_rss_kb": 43260,  # +3.0% <= 10.0%
                     "rust_exit": 0,
                     "result": "PASS",
-                },
-                {
-                    "name": "issue185_compat_off_smoke_live",
-                    "baseline_wall_s": max(measured["baseline_wall_s"], 0.100),
-                    "baseline_rss_kb": measured["baseline_rss_kb"],
-                    "candidate_wall_s": max(measured["baseline_wall_s"], 0.100) * 1.02,
-                    "candidate_rss_kb": measured["candidate_rss_kb"],
-                    "rust_exit": 0,
-                    "result": "PASS",
+                    "provenance": "deterministic_tolerance_boundary_pass",
                 },
             ]
         }
@@ -1024,13 +1181,23 @@ def test_hp01_to_hp14_probes_and_live_perf_budget_issue185(tmp_path: Path) -> No
     assert hp14_res["passed"] is True
     assert hp14_res["metrics"]["perf_budget_returncode"] == 0
     assert hp14_res["metrics"]["perf_budget_pass"] is True
+    assert hp14_res["metrics"]["perf_budget_passed"] is True
+    assert hp14_res["metrics"]["wall_overhead_pct"] == pytest.approx(2.0)
+    assert hp14_res["metrics"]["rss_overhead_pct"] == pytest.approx(3.0)
+
+    mirrored_det = tmp_path / "probe_reports" / "perf_budget_result.json"
+    assert mirrored_det.is_file()
+    det_payload = json.loads(mirrored_det.read_text(encoding="utf-8"))
+    assert det_payload["perf_budget_passed"] is True
+    assert det_payload["wall_overhead_pct"] == pytest.approx(2.0)
+    assert det_payload["rss_overhead_pct"] == pytest.approx(3.0)
 
     base_dir = tmp_path / "perf_budget_issue185" / "baseline"
     cand_dir = tmp_path / "perf_budget_issue185" / "candidate"
     assert base_dir.is_dir() and cand_dir.is_dir()
 
     receipt_files = sorted(cand_dir.glob("*.json"))
-    assert len(receipt_files) == 2
+    assert len(receipt_files) == 1
     for rf in list(base_dir.glob("*.json")) + receipt_files:
         payload = json.loads(rf.read_text(encoding="utf-8"))
         assert "rust_wall_s" in payload and payload["rust_wall_s"] > 0

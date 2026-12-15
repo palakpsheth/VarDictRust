@@ -204,8 +204,8 @@ def _build_tool_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     ]
     existing = [p for p in merged.get("PATH", "").split(os.pathsep) if p and p not in prepend]
     merged["PATH"] = os.pathsep.join(prepend + existing)
-    if "TMPDIR" not in merged and str(cache_root).startswith("/mnt/media_backups"):
-        tmp_dir = cache_root / "tmp"
+    if "TMPDIR" not in merged and str(cache_root.resolve()).startswith("/mnt/media_backups/"):
+        tmp_dir = validate_media_backups_path(cache_root / "tmp", label="TMPDIR")
         tmp_dir.mkdir(parents=True, exist_ok=True)
         merged["TMPDIR"] = str(tmp_dir)
     return merged
@@ -1042,7 +1042,12 @@ def evaluate_nccn_tier1_biomarker_gate(
     # Optional local bcftools csq annotation (0 network)
     bcsq_map: dict[tuple[str, int, str, str], str] = {}
     if ensembl_gff3 is not None and Path(ensembl_gff3).is_file():
-        tmp_parent = vcf_p.parent if str(vcf_p.resolve()).startswith("/mnt/media_backups") else DEFAULT_CACHE_DIR / "tmp"
+        vcf_parent_resolved = vcf_p.resolve().parent
+        tmp_parent = (
+            validate_media_backups_path(vcf_parent_resolved, label="nccn_csq_tmp")
+            if str(vcf_parent_resolved).startswith("/mnt/media_backups/")
+            else DEFAULT_CACHE_DIR / "tmp"
+        )
         tmp_parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=tmp_parent, prefix=".nccn_csq_") as td:
             bcsq_map = _maybe_annotate_with_bcftools_csq(vcf_p, ref_p, Path(ensembl_gff3), Path(td))

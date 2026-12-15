@@ -161,6 +161,87 @@ def _opt_bool(mapping: Mapping[str, Any], key: str) -> bool | None:
     return bool(val)
 
 
+def _extract_runs_overhead_pcts(runs: Any) -> tuple[float | None, float | None]:
+    """Extract worst-case wall and peak RSS overhead percentages from perf_budget runs."""
+    if not isinstance(runs, Mapping) or not runs:
+        return None, None
+    wall_deltas: list[float] = []
+    rss_deltas: list[float] = []
+    for row in runs.values():
+        if not isinstance(row, Mapping):
+            continue
+        curr_w = _opt_float(row, "rust_wall_s")
+        base_w = _opt_float(row, "baseline_wall_s")
+        if curr_w is not None and base_w is not None and base_w > 0.0:
+            wall_deltas.append(((curr_w / base_w) - 1.0) * 100.0)
+        else:
+            w_ratio = _opt_float(row, "baseline_wall_ratio")
+            if w_ratio is not None:
+                wall_deltas.append((w_ratio - 1.0) * 100.0)
+
+        curr_r = _opt_float(row, "rust_rss_kb")
+        base_r = _opt_float(row, "baseline_rss_kb")
+        if curr_r is not None and base_r is not None and base_r > 0.0:
+            rss_deltas.append(((curr_r / base_r) - 1.0) * 100.0)
+        else:
+            r_ratio = _opt_float(row, "baseline_rss_ratio")
+            if r_ratio is not None:
+                rss_deltas.append((r_ratio - 1.0) * 100.0)
+
+    wall_oh = round(max(wall_deltas), 6) if wall_deltas else None
+    rss_oh = round(max(rss_deltas), 6) if rss_deltas else None
+    return wall_oh, rss_oh
+
+
+def _normalize_gate_g_perf_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Normalize a perf_budget_result.json payload into Gate G keys while keeping
+    unpopulated truth-blind / frozen-tier fields strictly absent (fail-closed).
+    """
+    norm: dict[str, Any] = dict(raw)
+    if norm.get("perf_budget_passed") is None:
+        if raw.get("passed") is not None:
+            norm["perf_budget_passed"] = _opt_bool(raw, "passed")
+        elif raw.get("perf_budget_pass") is not None:
+            norm["perf_budget_passed"] = _opt_bool(raw, "perf_budget_pass")
+        elif isinstance(raw.get("parsed_stdout"), Mapping) and raw["parsed_stdout"].get("pass") is not None:
+            norm["perf_budget_passed"] = _opt_bool(raw["parsed_stdout"], "pass")
+
+    parsed_stdout = raw.get("parsed_stdout")
+    runs = parsed_stdout.get("runs") if isinstance(parsed_stdout, Mapping) else raw.get("runs")
+    wall_oh, rss_oh = _extract_runs_overhead_pcts(runs)
+    if norm.get("wall_overhead_pct") is None and wall_oh is not None:
+        norm["wall_overhead_pct"] = wall_oh
+    if norm.get("rss_overhead_pct") is None and rss_oh is not None:
+        norm["rss_overhead_pct"] = rss_oh
+    return norm
+
+
+def _extract_gate_g_from_probes_report(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized Gate G HP-14 fields from hypothesis_probes_report.json (fail-closed)."""
+    results = report.get("results")
+    if not isinstance(results, list):
+        return {}
+    hp14_entry: Mapping[str, Any] | None = None
+    for item in results:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("hypothesis_id") or "") == "HP-14" or str(item.get("probe_type") or "") == "perf_budget_issue185":
+            hp14_entry = item
+            break
+    if hp14_entry is None:
+        return {}
+
+    metrics = hp14_entry.get("metrics") if isinstance(hp14_entry.get("metrics"), Mapping) else {}
+    raw: dict[str, Any] = dict(metrics)
+    if raw.get("perf_budget_passed") is None:
+        if metrics.get("perf_budget_pass") is not None:
+            raw["perf_budget_passed"] = _opt_bool(metrics, "perf_budget_pass")
+        elif hp14_entry.get("passed") is not None:
+            raw["perf_budget_passed"] = _opt_bool(hp14_entry, "passed")
+    return _normalize_gate_g_perf_payload(raw)
+
+
 def _load_gate_evidence_from_results_dir(results_dir: Path) -> dict[str, Any]:
     """Best-effort loader of gate evidence artifacts from a study results directory."""
     evidence: dict[str, Any] = {}
@@ -173,15 +254,28 @@ def _load_gate_evidence_from_results_dir(results_dir: Path) -> dict[str, Any]:
         if isinstance(loaded, dict):
             evidence.update(loaded)
 
-    # Supplement Gate G from HP-14 perf_budget_result.json if present
-    for candidate_g in (
-        results_dir / "gate_g" / "perf_budget_result.json",
-        results_dir / "probes" / "perf_budget_result.json",
-    ):
-        if candidate_g.is_file() and "G" not in evidence:
-            raw = json.loads(candidate_g.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                evidence["G"] = raw
+    # Supplement Gate G from HP-14 perf_budget_result.json and/or hypothesis_probes_report.json
+    if "G" not in evidence:
+        gate_g_merged: dict[str, Any] = {}
+        for sub_dir in (results_dir / "gate_g", results_dir / "probes"):
+            perf_json = sub_dir / "perf_budget_result.json"
+            if perf_json.is_file():
+                raw = json.loads(perf_json.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    norm = _normalize_gate_g_perf_payload(raw)
+                    for k, v in norm.items():
+                        if k not in gate_g_merged or gate_g_merged[k] is None:
+                            gate_g_merged[k] = v
+            report_json = sub_dir / "hypothesis_probes_report.json"
+            if report_json.is_file():
+                raw_rep = json.loads(report_json.read_text(encoding="utf-8"))
+                if isinstance(raw_rep, dict):
+                    hp14_norm = _extract_gate_g_from_probes_report(raw_rep)
+                    for k, v in hp14_norm.items():
+                        if k not in gate_g_merged or gate_g_merged[k] is None:
+                            gate_g_merged[k] = v
+            if gate_g_merged:
+                evidence["G"] = gate_g_merged
                 break
 
     # Supplement Gate E / LOSO metrics from ceiling_report.json if present

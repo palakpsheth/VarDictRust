@@ -485,11 +485,47 @@ def _evaluate_standard_probe(
     )
 
 
+def _extract_perf_budget_overheads(
+    runs: Mapping[str, Any] | None,
+) -> tuple[float | None, float | None]:
+    """Compute worst-case (max) wall and peak RSS overhead percentages across perf_budget runs."""
+    if not isinstance(runs, Mapping) or not runs:
+        return None, None
+
+    wall_deltas: list[float] = []
+    rss_deltas: list[float] = []
+    for row in runs.values():
+        if not isinstance(row, Mapping):
+            continue
+        curr_w = row.get("rust_wall_s")
+        base_w = row.get("baseline_wall_s")
+        if curr_w is not None and base_w is not None:
+            bw = float(base_w)
+            if bw > 0.0:
+                wall_deltas.append(((float(curr_w) / bw) - 1.0) * 100.0)
+        elif row.get("baseline_wall_ratio") is not None:
+            wall_deltas.append((float(row["baseline_wall_ratio"]) - 1.0) * 100.0)
+
+        curr_r = row.get("rust_rss_kb")
+        base_r = row.get("baseline_rss_kb")
+        if curr_r is not None and base_r is not None:
+            br = float(base_r)
+            if br > 0.0:
+                rss_deltas.append(((float(curr_r) / br) - 1.0) * 100.0)
+        elif row.get("baseline_rss_ratio") is not None:
+            rss_deltas.append((float(row["baseline_rss_ratio"]) - 1.0) * 100.0)
+
+    wall_oh = round(max(wall_deltas), 6) if wall_deltas else None
+    rss_oh = round(max(rss_deltas), 6) if rss_deltas else None
+    return wall_oh, rss_oh
+
+
 def _evaluate_hp14_perf_budget(
     entry: Mapping[str, Any],
     probe_data: Mapping[str, Any] | None,
     *,
     cache_dir: Path,
+    out_dir: Path | None = None,
     bin_path: Path | str | None,
     repo_root: Path,
     tolerance_pct: float,
@@ -556,8 +592,32 @@ def _evaluate_hp14_perf_budget(
         tolerance_pct=eff_tol,
     )
 
+    runs_map = (verdict["parsed_stdout"] or {}).get("runs", {})
+    wall_overhead_pct, rss_overhead_pct = _extract_perf_budget_overheads(runs_map)
+    normalized_receipt = {
+        **verdict,
+        "perf_budget_passed": bool(verdict["passed"]),
+        "wall_overhead_pct": wall_overhead_pct,
+        "rss_overhead_pct": rss_overhead_pct,
+    }
+    receipt_text = json.dumps(normalized_receipt, indent=2, sort_keys=True) + "\n"
+
     result_json_path = Path(emitted["root_dir"]) / "perf_budget_result.json"
-    result_json_path.write_text(json.dumps(verdict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    result_json_path.write_text(receipt_text, encoding="utf-8")
+
+    evidence_paths = [
+        *emitted["baseline_files"],
+        *emitted["candidate_files"],
+        str(result_json_path),
+    ]
+    if out_dir is not None:
+        out_p = Path(out_dir)
+        _assert_not_benchmarks_evidence(out_p, repo_root=repo_root)
+        out_p.mkdir(parents=True, exist_ok=True)
+        mirrored_result_path = out_p / "perf_budget_result.json"
+        if mirrored_result_path.resolve() != result_json_path.resolve():
+            mirrored_result_path.write_text(receipt_text, encoding="utf-8")
+            evidence_paths.append(str(mirrored_result_path))
 
     return ProbeResult(
         hypothesis_id="HP-14",
@@ -570,14 +630,13 @@ def _evaluate_hp14_perf_budget(
             "tolerance_pct": eff_tol,
             "perf_budget_returncode": verdict["returncode"],
             "perf_budget_pass": verdict["passed"],
-            "runs": (verdict["parsed_stdout"] or {}).get("runs", {}),
+            "perf_budget_passed": bool(verdict["passed"]),
+            "wall_overhead_pct": wall_overhead_pct,
+            "rss_overhead_pct": rss_overhead_pct,
+            "runs": runs_map,
             "zero_edits_to_benchmarks_evidence": True,
         },
-        evidence_paths=[
-            *emitted["baseline_files"],
-            *emitted["candidate_files"],
-            str(result_json_path),
-        ],
+        evidence_paths=evidence_paths,
         switches=[str(s) for s in (entry.get("switches") or [])],
         claims=[str(c) for c in (entry.get("claims") or [])],
         summary=(
@@ -636,6 +695,7 @@ def run_hypothesis_probes(
                 entry,
                 pdata,
                 cache_dir=cache_p,
+                out_dir=out_p,
                 bin_path=bin_path,
                 repo_root=repo_p,
                 tolerance_pct=tolerance_pct,

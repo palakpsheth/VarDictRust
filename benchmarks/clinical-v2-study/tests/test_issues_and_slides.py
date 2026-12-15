@@ -259,6 +259,128 @@ def test_evaluate_gates_blocks_on_gate_g_nccn_loss_m5_and_empty_evidence() -> No
     assert res_m5["gates"]["C"]["decision"] != "GO"
 
 
+def test_load_gate_g_from_perf_budget_and_probes_report_stays_fail_closed(tmp_path: Path) -> None:
+    from lib.hypothesis_probes import run_hypothesis_probes
+    from lib.issue_generator import _load_gate_evidence_from_results_dir, evaluate_gates_g_through_a
+
+    # 1. Raw perf_budget_result.json (unnormalized `passed` + `parsed_stdout["runs"]`)
+    res_raw = tmp_path / "results_raw_perf"
+    (res_raw / "gate_g").mkdir(parents=True, exist_ok=True)
+    (res_raw / "gate_g" / "perf_budget_result.json").write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "returncode": 0,
+                "parsed_stdout": {
+                    "pass": True,
+                    "runs": {
+                        "issue185_slice": {
+                            "baseline_wall_s": 1.0,
+                            "rust_wall_s": 1.02,
+                            "baseline_wall_ratio": 1.02,
+                            "baseline_rss_kb": 40000,
+                            "rust_rss_kb": 41200,
+                            "baseline_rss_ratio": 1.03,
+                            "pass": True,
+                        }
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_raw = _load_gate_evidence_from_results_dir(res_raw)
+    assert ev_raw["G"]["perf_budget_passed"] is True
+    assert ev_raw["G"]["wall_overhead_pct"] == pytest.approx(2.0)
+    assert ev_raw["G"]["rss_overhead_pct"] == pytest.approx(3.0)
+    assert "unintended_pass_regressions" not in ev_raw["G"]
+    assert "frozen_tier_diffs" not in ev_raw["G"]
+    assert "truth_blind_pass_invariant" not in ev_raw["G"]
+
+    verdict_raw = evaluate_gates_g_through_a(results_dir=res_raw)
+    assert verdict_raw["gates"]["G"]["passed"] is False
+    assert verdict_raw["v200_verdict"] == "NO_GO"
+    g_reasons = "\n".join(verdict_raw["gates"]["G"]["reasons"])
+    assert "unintended_pass_regressions" in g_reasons
+    assert "frozen_tier_diffs" in g_reasons
+    assert "truth_blind_pass_invariant" in g_reasons
+    assert "wall_overhead_pct" not in g_reasons
+    assert "rss_overhead_pct" not in g_reasons
+
+    # 2. Only hypothesis_probes_report.json present (with failing +25% regression)
+    res_rep = tmp_path / "results_probes_only"
+    (res_rep / "probes").mkdir(parents=True, exist_ok=True)
+    (res_rep / "probes" / "hypothesis_probes_report.json").write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "hypothesis_id": "HP-14",
+                        "probe_type": "perf_budget_issue185",
+                        "passed": False,
+                        "metrics": {
+                            "perf_budget_pass": False,
+                            "runs": {
+                                "issue185_regressed": {
+                                    "baseline_wall_s": 1.0,
+                                    "rust_wall_s": 1.25,
+                                    "baseline_rss_kb": 40000,
+                                    "rust_rss_kb": 40000,
+                                    "pass": False,
+                                }
+                            },
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_rep = _load_gate_evidence_from_results_dir(res_rep)
+    assert ev_rep["G"]["perf_budget_passed"] is False
+    assert ev_rep["G"]["wall_overhead_pct"] == pytest.approx(25.0)
+    assert ev_rep["G"]["rss_overhead_pct"] == pytest.approx(0.0)
+    verdict_rep = evaluate_gates_g_through_a(results_dir=res_rep)
+    assert verdict_rep["gates"]["G"]["passed"] is False
+    rep_reasons = "\n".join(verdict_rep["gates"]["G"]["reasons"])
+    assert "wall_overhead_pct" in rep_reasons
+    assert "perf_budget.py" in rep_reasons
+    assert "truth_blind_pass_invariant" in rep_reasons
+
+    # 3. Live integration: run_hypothesis_probes mirrors perf_budget_result.json into results_dir/gate_g
+    res_live = tmp_path / "results_hp14_mirror"
+    run_hypothesis_probes(
+        cache_dir=tmp_path / "cache_hp14_mirror",
+        out_dir=res_live / "gate_g",
+        hypothesis_ids=["HP-14"],
+        probe_inputs={
+            "HP-14": {
+                "workloads": [
+                    {
+                        "name": "issue185_mirror_check",
+                        "baseline_wall_s": 1.0,
+                        "baseline_rss_kb": 40000,
+                        "candidate_wall_s": 1.02,
+                        "candidate_rss_kb": 40800,
+                        "rust_exit": 0,
+                        "result": "PASS",
+                    }
+                ]
+            }
+        },
+        repo_root=REPO_ROOT,
+        tolerance_pct=10.0,
+    )
+    assert (res_live / "gate_g" / "perf_budget_result.json").is_file()
+    assert (res_live / "gate_g" / "hypothesis_probes_report.json").is_file()
+    ev_live = _load_gate_evidence_from_results_dir(res_live)
+    assert ev_live["G"]["perf_budget_passed"] is True
+    assert ev_live["G"]["wall_overhead_pct"] == pytest.approx(2.0)
+    assert ev_live["G"]["rss_overhead_pct"] == pytest.approx(2.0)
+    verdict_live = evaluate_gates_g_through_a(results_dir=res_live)
+    assert verdict_live["gates"]["G"]["passed"] is False  # fail-closed on unpopulated truth-blind/frozen-tier
+
+
 # ---------------------------------------------------------------------------
 # 2. Spec Staging, Zero-gh Guard, No Ticket Cap, Ledger, Routing, Issue #185
 # ---------------------------------------------------------------------------
