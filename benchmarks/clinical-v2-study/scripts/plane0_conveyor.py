@@ -1999,7 +1999,7 @@ def extract_csra_refseq_ids(
             if len(parts) < 4:
                 continue
             seq_id, loc = parts[0], parts[3]
-            if not (loc == "remote" or loc.startswith("local::")):
+            if not (loc == "remote" or loc.startswith(("remote:", "local::"))):
                 continue
             if _REFSEQ_ID_RE.fullmatch(seq_id) and seq_id not in seen_ai:
                 seen_ai.add(seq_id)

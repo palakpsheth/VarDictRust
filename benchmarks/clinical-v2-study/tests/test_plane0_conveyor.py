@@ -2059,7 +2059,8 @@ class TestPlane0Conveyor(unittest.TestCase):
         align_info_script.write_text(
             f"#!{sys.executable}\n"
             "print('CM000675.1,13,false,remote')\n"
-            "print('NC_012920.1,MT,true,local::/tmp/NC_012920.1')\n"
+            "print('GL000191.1,GL000191.1,false,remote::https://sra-download.ncbi.nlm.nih.gov/traces/refseq/GL000191.1')\n"
+            "print('NC_012920.1,MT,true,remote:/mnt/media_backups/vardictrust-clinical-v2-study-cache/ncbi/public/refseq/NC_012920.1')\n"
             "print('LOCAL_EMBEDDED,ctg1,false,local')\n",
             encoding="utf-8",
         )
@@ -2068,7 +2069,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         fb_env["PATH"] = str(fallback_bin)
         self.assertEqual(
             self.mod.extract_csra_refseq_ids(aligned_sra, env=fb_env),
-            ["CM000675.1", "NC_012920.1"],
+            ["CM000675.1", "GL000191.1", "NC_012920.1"],
         )
 
         # (b) ensure_csra_refseq_cache skips cached objects, validates & promotes missing ones, and fails closed
