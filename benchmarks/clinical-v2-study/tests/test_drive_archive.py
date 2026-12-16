@@ -1726,4 +1726,178 @@ def test_bootstrap_remote_custom_oauth_client_json_and_chrome_shim(
     assert ns.browser == str(fake_chrome)
 
 
+def test_remote_file_info_retries_timeout_without_crashing_archive(
+    drive_env: dict[str, pathlib.Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_remote_file_info retries TimeoutExpired and returns None cleanly; archive continues remaining items."""
+    import lib.drive_archive as da
+
+    cache_dir = drive_env["cache_dir"]
+    prestage_dir = drive_env["prestage_dir"]
+    rclone_conf = drive_env["rclone_conf"]
+
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    def flaky_run(cmd, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=90.0)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"Path": "a.cram", "Size": 42}), "")
+
+    monkeypatch.setattr(subprocess, "run", flaky_run)
+    info = da._remote_file_info(
+        "vardictrust_gdrive:clinical-v2-study/prestage/a.cram",
+        rclone_bin=str(RCLONE_BIN),
+        rclone_config=rclone_conf,
+        env=os.environ,
+        retries=3,
+        retry_backoff_sec=1.5,
+        sleep_fn=sleeps.append,
+    )
+    assert info is not None and info["Size"] == 42
+    assert sleeps == [1.5, 3.0]
+
+    # Exhausted timeouts return None rather than raising TimeoutExpired
+    sleeps.clear()
+
+    def always_timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=90.0)
+
+    monkeypatch.setattr(subprocess, "run", always_timeout)
+    assert (
+        da._remote_file_info(
+            "vardictrust_gdrive:clinical-v2-study/prestage/stuck.cram",
+            rclone_bin=str(RCLONE_BIN),
+            rclone_config=rclone_conf,
+            env=os.environ,
+            retries=3,
+            retry_backoff_sec=1.0,
+            sleep_fn=sleeps.append,
+        )
+        is None
+    )
+    assert sleeps == [1.0, 2.0]
+    monkeypatch.undo()
+
+    # End-to-end: 1 item's post-upload stat times out (returns None), item 2 still archives cleanly
+    b1 = prestage_dir / "static" / "kb" / "timeout_item1.bed"
+    b2 = prestage_dir / "static" / "kb" / "healthy_item2.bed"
+    b1.parent.mkdir(parents=True, exist_ok=True)
+    b1.write_text("chr1\t1\t10\n", encoding="ascii")
+    b2.write_text("chr1\t20\t30\n", encoding="ascii")
+
+    manifest_p = drive_env["root"] / "manifest_timeout_cont.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "references": {},
+                "items": [
+                    {"id": "ITEM_TIMEOUT", "pod_id": "P1", "transform_recipe": "STATIC_DOWNLOAD", "post_action": "liftover_bed", "dest": "static/kb/timeout_item1.bed"},
+                    {"id": "ITEM_HEALTHY", "pod_id": "P1", "transform_recipe": "STATIC_DOWNLOAD", "post_action": "liftover_bed", "dest": "static/kb/healthy_item2.bed"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    orig_remote_info = da._remote_file_info
+
+    def selective_timeout(remote_target: str, **kwargs):
+        if remote_target.endswith("timeout_item1.bed"):
+            return None
+        return orig_remote_info(remote_target, **kwargs)
+
+    monkeypatch.setattr(da, "_remote_file_info", selective_timeout)
+    rep = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert [f["id"] for f in rep["failed"]] == ["ITEM_TIMEOUT"]
+    assert [a["id"] for a in rep["archived"]] == ["ITEM_HEALTHY"]
+
+
+def test_archive_preindex_skips_already_uploaded_with_zero_per_file_stats(
+    drive_env: dict[str, pathlib.Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """archive_pod_items_to_drive uses 1 upfront lsjson -R pre-index and 0 _remote_file_info calls on already-archived items."""
+    import lib.drive_archive as da
+
+    cache_dir = drive_env["cache_dir"]
+    prestage_dir = drive_env["prestage_dir"]
+    rclone_conf = drive_env["rclone_conf"]
+
+    items = []
+    for i in range(4):
+        p = prestage_dir / "static" / "kb" / f"preidx_{i}.bed"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"chr1\t{i*10}\t{i*10+5}\n", encoding="ascii")
+        items.append(
+            {
+                "id": f"PREIDX_{i}",
+                "pod_id": "P1",
+                "transform_recipe": "STATIC_DOWNLOAD",
+                "post_action": "liftover_bed",
+                "dest": f"static/kb/preidx_{i}.bed",
+            }
+        )
+    manifest_p = drive_env["root"] / "manifest_preidx.json"
+    manifest_p.write_text(json.dumps({"references": {}, "items": items}), encoding="utf-8")
+
+    # Pass 1: upload all 4 items
+    rep1 = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert rep1["ok"] is True
+    assert len(rep1["archived"]) == 4
+
+    # Pass 2: must invoke _list_remote_files_recursive once and _remote_file_info ZERO times
+    list_calls = 0
+    stat_calls = 0
+    orig_list = da._list_remote_files_recursive
+    orig_stat = da._remote_file_info
+
+    def spy_list(*args, **kwargs):
+        nonlocal list_calls
+        list_calls += 1
+        return orig_list(*args, **kwargs)
+
+    def spy_stat(*args, **kwargs):
+        nonlocal stat_calls
+        stat_calls += 1
+        return orig_stat(*args, **kwargs)
+
+    monkeypatch.setattr(da, "_list_remote_files_recursive", spy_list)
+    monkeypatch.setattr(da, "_remote_file_info", spy_stat)
+
+    rep2 = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert rep2["ok"] is True
+    assert len(rep2["already_archived"]) == 4
+    assert len(rep2["archived"]) == 0
+    assert list_calls == 1
+    assert stat_calls == 0
+
+
+
 

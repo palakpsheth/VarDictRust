@@ -758,6 +758,27 @@ def run_rclone_with_live_qos(
             pass
 
 
+_TRANSIENT_RCLONE_ERR_TOKENS: tuple[str, ...] = (
+    "timeout",
+    "timed out",
+    "rate",
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "temporary",
+    "connection reset",
+    "eof",
+    "tls handshake",
+)
+
+
+def _is_transient_rclone_stderr(stderr_text: str) -> bool:
+    low = (stderr_text or "").lower()
+    return any(tok in low for tok in _TRANSIENT_RCLONE_ERR_TOKENS)
+
+
 def probe_drive_quota(
     remote: str = DEFAULT_RCLONE_REMOTE,
     *,
@@ -766,7 +787,10 @@ def probe_drive_quota(
     rclone_bin: str | None = None,
     tier2_min_free_bytes: int = TIER2_MIN_DRIVE_FREE_BYTES,
     env: Mapping[str, str] | None = None,
-    timeout_sec: float = 30.0,
+    timeout_sec: float = 90.0,
+    retries: int = 3,
+    retry_backoff_sec: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> DriveQuotaInfo:
     """
     Query `rclone about --json <remote>:` and compute Tier-2 eligibility.
@@ -779,17 +803,36 @@ def probe_drive_quota(
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
 
     remote_name = remote.rstrip(":")
-    res = subprocess.run(
-        [rc_bin, "about", "--json", "--config", str(conf_path), f"{remote_name}:"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=run_env,
-        timeout=timeout_sec,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"rclone about failed on {remote_name}: {res.stderr.strip()[-300:]}")
+    attempts = max(1, int(retries))
+    last_err = ""
+    res: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(attempts):
+        try:
+            res = subprocess.run(
+                [rc_bin, "about", "--json", "--config", str(conf_path), f"{remote_name}:"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=run_env,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            res = None
+            last_err = str(exc)
+            if attempt + 1 < attempts:
+                sleep_fn(float(retry_backoff_sec) * (2**attempt))
+                continue
+            raise RuntimeError(f"rclone about timed out/failed on {remote_name}: {last_err}") from exc
+        if res.returncode == 0:
+            break
+        last_err = res.stderr.strip()[-300:]
+        if attempt + 1 < attempts and _is_transient_rclone_stderr(res.stderr):
+            sleep_fn(float(retry_backoff_sec) * (2**attempt))
+            continue
+        raise RuntimeError(f"rclone about failed on {remote_name}: {last_err}")
+    if res is None or res.returncode != 0:
+        raise RuntimeError(f"rclone about failed on {remote_name}: {last_err}")
     try:
         raw = json.loads(res.stdout)
     except ValueError as exc:
@@ -921,28 +964,51 @@ def _remote_file_info(
     rclone_bin: str,
     rclone_config: Path,
     env: Mapping[str, str],
-    timeout_sec: float = 30.0,
+    timeout_sec: float = 90.0,
+    retries: int = 3,
+    retry_backoff_sec: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any] | None:
-    """Return remote object metadata via `rclone lsjson --stat`, or None if absent."""
-    res = subprocess.run(
-        [
-            rclone_bin,
-            "lsjson",
-            "--stat",
-            "--config",
-            str(rclone_config),
-            "--no-modtime",
-            "--no-mimetype",
-            remote_target,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=dict(env),
-        timeout=timeout_sec,
-        check=False,
-    )
-    if res.returncode != 0:
+    """
+    Return remote object metadata via `rclone lsjson --stat`, or None if absent or
+    unreachable after retries. Catches subprocess.TimeoutExpired / OSError so a
+    single transient Google Drive p99 latency spike never crashes a multi-hour sync.
+    """
+    attempts = max(1, int(retries))
+    res: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(attempts):
+        try:
+            res = subprocess.run(
+                [
+                    rclone_bin,
+                    "lsjson",
+                    "--stat",
+                    "--config",
+                    str(rclone_config),
+                    "--no-modtime",
+                    "--no-mimetype",
+                    remote_target,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=dict(env),
+                timeout=timeout_sec,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            res = None
+            if attempt + 1 < attempts:
+                sleep_fn(float(retry_backoff_sec) * (2**attempt))
+                continue
+            return None
+        if res.returncode == 0:
+            break
+        if attempt + 1 < attempts and _is_transient_rclone_stderr(res.stderr):
+            sleep_fn(float(retry_backoff_sec) * (2**attempt))
+            continue
+        return None
+    if res is None or res.returncode != 0:
         return None
     try:
         parsed = json.loads(res.stdout)
@@ -988,41 +1054,57 @@ def _list_remote_files_recursive(
     rclone_bin: str,
     rclone_config: Path,
     env: Mapping[str, str],
-    timeout_sec: float = 60.0,
+    timeout_sec: float = 180.0,
+    retries: int = 2,
+    retry_backoff_sec: float = 3.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, dict[str, dict[str, Any]]]:
     """
     List remote files recursively via `rclone lsjson -R --files-only`.
     Returns `(listing_ok, {rel_posix_path: entry})`. Missing remote directories
     return `(True, {})`; config/auth/transport errors return `(False, {})`.
     """
-    try:
-        res = subprocess.run(
-            [
-                rclone_bin,
-                "lsjson",
-                "-R",
-                "--files-only",
-                "--no-mimetype",
-                "--config",
-                str(rclone_config),
-                remote_dir,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=dict(env),
-            timeout=timeout_sec,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False, {}
-    if res.returncode != 0:
+    attempts = max(1, int(retries))
+    res: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(attempts):
+        try:
+            res = subprocess.run(
+                [
+                    rclone_bin,
+                    "lsjson",
+                    "-R",
+                    "--files-only",
+                    "--no-mimetype",
+                    "--config",
+                    str(rclone_config),
+                    remote_dir,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=dict(env),
+                timeout=timeout_sec,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            res = None
+            if attempt + 1 < attempts:
+                sleep_fn(float(retry_backoff_sec) * (2**attempt))
+                continue
+            return False, {}
+        if res.returncode == 0:
+            break
         err_low = (res.stderr or "").lower()
         is_config_err = "didn't find section" in err_low or ("config" in err_low and "not found" in err_low)
         if not is_config_err and (
             res.returncode == 3 or "directory not found" in err_low or "doesn't exist" in err_low
         ):
             return True, {}
+        if attempt + 1 < attempts and _is_transient_rclone_stderr(res.stderr):
+            sleep_fn(float(retry_backoff_sec) * (2**attempt))
+            continue
+        return False, {}
+    if res is None or res.returncode != 0:
         return False, {}
     try:
         parsed = json.loads(res.stdout)
@@ -1110,6 +1192,14 @@ def _measure_post_failure_uploaded_bytes(
     return uploaded
 
 
+def _remote_prestage_root(remote: str, remote_prefix: str) -> str:
+    prefix = remote_prefix.strip("/")
+    remote_name = remote.rstrip(":")
+    if prefix:
+        return f"{remote_name}:{prefix}/prestage"
+    return f"{remote_name}:prestage"
+
+
 def _remote_target_for_prestage_file(
     local_file: Path,
     prestage_dir: Path,
@@ -1117,11 +1207,7 @@ def _remote_target_for_prestage_file(
     remote_prefix: str,
 ) -> str:
     rel_posix = _relative_posix_under(local_file, prestage_dir)
-    prefix = remote_prefix.strip("/")
-    remote_name = remote.rstrip(":")
-    if prefix:
-        return f"{remote_name}:{prefix}/prestage/{rel_posix}"
-    return f"{remote_name}:prestage/{rel_posix}"
+    return f"{_remote_prestage_root(remote, remote_prefix)}/{rel_posix}"
 
 
 def _load_manifest_and_items(
@@ -1251,6 +1337,11 @@ def archive_pod_items_to_drive(
     deferred_daily_cap: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
 
+    preindex_fetched = False
+    preindex_ok = False
+    preindex_map: dict[str, dict[str, Any]] = {}
+    prestage_remote_root = _remote_prestage_root(remote, remote_prefix)
+
     for tier, it in ordered_work:
         iid = str(it.get("id") or it.get("dest") or "")
         dest_raw = str(it.get("dest") or "")
@@ -1302,41 +1393,54 @@ def archive_pod_items_to_drive(
                 continue
 
         # Determine which files in bundle actually need upload vs already verified on remote
-        file_plan: list[tuple[Path, str, int, bool]] = []
+        if not dry_run and not preindex_fetched:
+            preindex_fetched = True
+            preindex_ok, preindex_map = _list_remote_files_recursive(
+                prestage_remote_root,
+                rclone_bin=rc_bin,
+                rclone_config=conf_path,
+                env=run_env,
+            )
+
+        file_plan: list[tuple[Path, str, str, int, bool]] = []
         plan_err: str | None = None
         for local_file in bundle:
             sz = int(local_file.stat().st_size)
             try:
+                rel_posix = _relative_posix_under(local_file, prestage_dir)
                 remote_target = _remote_target_for_prestage_file(local_file, prestage_dir, remote, remote_prefix)
             except ValueError as exc:
                 plan_err = str(exc)
                 break
             already_ok = False
             if not dry_run:
-                info = _remote_file_info(
-                    remote_target,
-                    rclone_bin=rc_bin,
-                    rclone_config=conf_path,
-                    env=run_env,
-                )
+                if preindex_ok:
+                    info = preindex_map.get(rel_posix)
+                else:
+                    info = _remote_file_info(
+                        remote_target,
+                        rclone_bin=rc_bin,
+                        rclone_config=conf_path,
+                        env=run_env,
+                    )
                 if info is not None and int(info.get("Size", -1)) == sz:
                     already_ok = True
-            file_plan.append((local_file, remote_target, sz, already_ok))
+            file_plan.append((local_file, rel_posix, remote_target, sz, already_ok))
 
         if plan_err is not None:
             failed.append({"id": iid, "tier": tier, "reason": plan_err})
             continue
 
-        needed_bytes = sum(sz for _, _, sz, ok_rem in file_plan if not ok_rem)
-        total_bundle_bytes = sum(sz for _, _, sz, _ in file_plan)
+        needed_bytes = sum(sz for _, _, _, sz, ok_rem in file_plan if not ok_rem)
+        total_bundle_bytes = sum(sz for _, _, _, sz, _ in file_plan)
 
         if needed_bytes == 0 and not dry_run:
             already_archived.append(
                 {
                     "id": iid,
                     "tier": tier,
-                    "files": [str(p) for p, _, _, _ in file_plan],
-                    "remote_paths": [r for _, r, _, _ in file_plan],
+                    "files": [str(p) for p, _, _, _, _ in file_plan],
+                    "remote_paths": [r for _, _, r, _, _ in file_plan],
                     "bytes": total_bundle_bytes,
                     "verified": True,
                 }
@@ -1365,8 +1469,8 @@ def archive_pod_items_to_drive(
                 {
                     "id": iid,
                     "tier": tier,
-                    "files": [str(p) for p, _, _, _ in file_plan],
-                    "remote_paths": [r for _, r, _, _ in file_plan],
+                    "files": [str(p) for p, _, _, _, _ in file_plan],
+                    "remote_paths": [r for _, _, r, _, _ in file_plan],
                     "bytes": total_bundle_bytes,
                     "verified": False,
                     "dry_run": True,
@@ -1382,7 +1486,7 @@ def archive_pod_items_to_drive(
 
         item_err: str | None = None
         uploaded_bytes_item = 0
-        for local_file, remote_target, sz, already_ok in file_plan:
+        for local_file, _rel_posix, remote_target, sz, already_ok in file_plan:
             if already_ok:
                 continue
             res = run_rclone_with_live_qos(
@@ -1405,7 +1509,9 @@ def archive_pod_items_to_drive(
             uploaded_bytes_item += sz
 
         if item_err is None and verify_remote:
-            for local_file, remote_target, sz, _ in file_plan:
+            for local_file, rel_posix, remote_target, sz, already_ok in file_plan:
+                if already_ok and preindex_ok:
+                    continue
                 info = _remote_file_info(
                     remote_target,
                     rclone_bin=rc_bin,
@@ -1419,11 +1525,13 @@ def archive_pod_items_to_drive(
                 if rem_sz != sz:
                     item_err = f"remote verification size mismatch for {local_file.name}: local={sz}, remote={rem_sz}"
                     break
+                if preindex_ok:
+                    preindex_map[rel_posix] = info
 
         if uploaded_bytes_item > 0:
             ledger.record_upload(
                 iid,
-                file_plan[0][1],
+                file_plan[0][2],
                 uploaded_bytes_item,
                 tier=tier,
                 now_epoch=float(get_now()),
@@ -1444,8 +1552,8 @@ def archive_pod_items_to_drive(
             {
                 "id": iid,
                 "tier": tier,
-                "files": [str(p) for p, _, _, _ in file_plan],
-                "remote_paths": [r for _, r, _, _ in file_plan],
+                "files": [str(p) for p, _, _, _, _ in file_plan],
+                "remote_paths": [r for _, _, r, _, _ in file_plan],
                 "bytes": total_bundle_bytes,
                 "uploaded_bytes": uploaded_bytes_item,
                 "verified": bool(verify_remote),
@@ -1614,6 +1722,11 @@ def restore_pod_items_from_drive(
     missing_on_remote: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
 
+    preindex_fetched = False
+    preindex_ok = False
+    preindex_map: dict[str, dict[str, Any]] = {}
+    prestage_remote_root = _remote_prestage_root(remote, remote_prefix)
+
     for it in selected_items:
         iid = str(it.get("id") or it.get("dest") or "")
         tier = classify_item_prep_tier(it)
@@ -1648,17 +1761,30 @@ def restore_pod_items_from_drive(
                 already_present.append(iid)
                 continue
 
-        # Probe remote for required + optional bundle files
+        # Probe remote for required + optional bundle files (using 1 lazy lsjson -R pre-index when not dry_run)
+        if not dry_run and not preindex_fetched:
+            preindex_fetched = True
+            preindex_ok, preindex_map = _list_remote_files_recursive(
+                prestage_remote_root,
+                rclone_bin=rc_bin,
+                rclone_config=conf_path,
+                env=run_env,
+            )
+
         missing_req: list[str] = []
         download_plan: list[tuple[Path, str]] = []
         plan_err: str | None = None
         for req_p in required_paths:
             try:
+                rel_posix = _relative_posix_under(req_p, prestage_dir)
                 rem_t = _remote_target_for_prestage_file(req_p, prestage_dir, remote, remote_prefix)
             except ValueError as exc:
                 plan_err = str(exc)
                 break
-            info = _remote_file_info(rem_t, rclone_bin=rc_bin, rclone_config=conf_path, env=run_env)
+            if preindex_ok:
+                info = preindex_map.get(rel_posix)
+            else:
+                info = _remote_file_info(rem_t, rclone_bin=rc_bin, rclone_config=conf_path, env=run_env)
             if info is None or int(info.get("Size", 0)) <= 0:
                 missing_req.append(rem_t)
             else:
@@ -1674,10 +1800,14 @@ def restore_pod_items_from_drive(
 
         for opt_p in optional_paths:
             try:
+                rel_posix = _relative_posix_under(opt_p, prestage_dir)
                 rem_t = _remote_target_for_prestage_file(opt_p, prestage_dir, remote, remote_prefix)
             except ValueError:
                 continue
-            info = _remote_file_info(rem_t, rclone_bin=rc_bin, rclone_config=conf_path, env=run_env)
+            if preindex_ok:
+                info = preindex_map.get(rel_posix)
+            else:
+                info = _remote_file_info(rem_t, rclone_bin=rc_bin, rclone_config=conf_path, env=run_env)
             if info is not None and int(info.get("Size", 0)) > 0:
                 download_plan.append((opt_p, rem_t))
 
