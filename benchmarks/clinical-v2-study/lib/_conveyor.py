@@ -106,28 +106,68 @@ verify_manifest_and_cache = _conveyor.verify_manifest_and_cache
 DEFAULT_MANIFEST = _conveyor.DEFAULT_MANIFEST
 DEFAULT_CACHE_DIR = _conveyor.DEFAULT_CACHE_DIR
 VALID_PODS = _conveyor.VALID_PODS
+APPEND_DECOYS_SIDECARS = _conveyor.APPEND_DECOYS_SIDECARS
+_verify_post_action_outputs = _conveyor._verify_post_action_outputs
+normalize_gcs_to_https_url = _conveyor.normalize_gcs_to_https_url
+DEFAULT_MEDIA_QOS_STATE_PATHS = _conveyor.DEFAULT_MEDIA_QOS_STATE_PATHS
+DEFAULT_MINIMAL_MODE_PATHS = _conveyor.DEFAULT_MINIMAL_MODE_PATHS
+DEFAULT_MEDIA_LOCK_DIR = _conveyor.DEFAULT_MEDIA_LOCK_DIR
+BACKUP_ENGINE_LOCK_NAME = _conveyor.BACKUP_ENGINE_LOCK_NAME
+NIGHTLY_MAINT_LOCK_NAME = _conveyor.NIGHTLY_MAINT_LOCK_NAME
+DEFAULT_PROC_LOCKS_PATH = _conveyor.DEFAULT_PROC_LOCKS_PATH
+MEDIA_QOS_MAX_STALE_SEC = _conveyor.MEDIA_QOS_MAX_STALE_SEC
+MEDIA_QOS_HYSTERESIS_SEC = _conveyor.MEDIA_QOS_HYSTERESIS_SEC
+MEDIA_QOS_RPC_POLL_SEC = _conveyor.MEDIA_QOS_RPC_POLL_SEC
+GRACEFUL_RELOAD_FLAG_NAME = _conveyor.GRACEFUL_RELOAD_FLAG_NAME
+QoSTier = _conveyor.QoSTier
+MediaQoSSnapshot = _conveyor.MediaQoSSnapshot
+StudyNetworkQoSBudget = _conveyor.StudyNetworkQoSBudget
+probe_media_qos_snapshot = _conveyor.probe_media_qos_snapshot
+solve_study_network_qos = _conveyor.solve_study_network_qos
+QoSHysteresisController = _conveyor.QoSHysteresisController
+wait_for_media_qos_clear = _conveyor.wait_for_media_qos_clear
 
 __all__ = [
+    "APPEND_DECOYS_SIDECARS",
+    "BACKUP_ENGINE_LOCK_NAME",
     "CONVEYOR_SCRIPT_PATH",
     "DEFAULT_CACHE_DIR",
     "DEFAULT_MANIFEST",
+    "DEFAULT_MEDIA_LOCK_DIR",
+    "DEFAULT_MEDIA_QOS_STATE_PATHS",
+    "DEFAULT_MINIMAL_MODE_PATHS",
+    "DEFAULT_PROC_LOCKS_PATH",
+    "GRACEFUL_RELOAD_FLAG_NAME",
+    "MEDIA_QOS_HYSTERESIS_SEC",
+    "MEDIA_QOS_MAX_STALE_SEC",
+    "MEDIA_QOS_RPC_POLL_SEC",
+    "NIGHTLY_MAINT_LOCK_NAME",
     "REPO_ROOT",
     "STUDY_DIR",
     "VALID_PODS",
     "AlreadyRunningError",
+    "MediaQoSSnapshot",
     "ProcessGroupSupervisor",
+    "QoSHysteresisController",
+    "QoSTier",
     "SingleInstanceLock",
+    "StudyNetworkQoSBudget",
     "StudySandboxEnv",
+    "_verify_post_action_outputs",
     "check_statvfs_headroom",
     "compute_projected_blackout_sleep",
     "extract_sq_m5_map",
     "get_conveyor_module",
     "load_harness_module",
+    "normalize_gcs_to_https_url",
     "pod_sort_key",
+    "probe_media_qos_snapshot",
     "read_mem_available_bytes",
     "resolve_cache_paths",
     "run_conveyor_worker",
+    "solve_study_network_qos",
     "validate_cram_or_bam",
     "validate_media_backups_path",
     "verify_manifest_and_cache",
+    "wait_for_media_qos_clear",
 ]

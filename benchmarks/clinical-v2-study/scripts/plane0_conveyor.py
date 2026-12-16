@@ -30,16 +30,20 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zipfile
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve()
 STUDY_DIR = SCRIPT_PATH.parent.parent
@@ -200,12 +204,14 @@ class StudySandboxEnv:
         self.prestage_tmp_dir = self.prestage_dir / "tmp"
         self.xdg_cache_home = self.study_cache_root / "xdg_cache"
         self.xdg_config_home = self.study_cache_root / "xdg_config"
+        self.xdg_runtime_dir = self.study_cache_root / "xdg_runtime"
         self.conda_pkgs_dirs = self.study_cache_root / "conda-pkgs"
         self.ref_cache_dir = self.study_cache_root / "hts_ref_cache"
         self.gsutil_state_dir = self.study_cache_root / "gsutil_state"
         self.ncbi_settings_path = self.study_cache_root / "ncbi" / "user-settings.mkfg"
         self.ncbi_public_dir = self.study_cache_root / "ncbi" / "public"
         self.boto_config_path = self.study_cache_root / "boto" / "boto.cfg"
+        self.rclone_config_path = self.xdg_config_home / "rclone" / "rclone.conf"
 
         for candidate in (
             self.home_dir,
@@ -213,12 +219,14 @@ class StudySandboxEnv:
             self.prestage_tmp_dir,
             self.xdg_cache_home,
             self.xdg_config_home,
+            self.xdg_runtime_dir,
             self.conda_pkgs_dirs,
             self.ref_cache_dir,
             self.gsutil_state_dir,
             self.ncbi_settings_path,
             self.ncbi_public_dir,
             self.boto_config_path,
+            self.rclone_config_path,
         ):
             validate_media_backups_path(candidate, label=candidate.name)
 
@@ -259,9 +267,12 @@ class StudySandboxEnv:
                 "REF_PATH": ref_pattern,
                 "XDG_CACHE_HOME": str(self.xdg_cache_home),
                 "XDG_CONFIG_HOME": str(self.xdg_config_home),
+                "XDG_RUNTIME_DIR": str(self.xdg_runtime_dir),
                 "JAVA_TOOL_OPTIONS": java_opts,
                 "CONDA_PKGS_DIRS": str(self.conda_pkgs_dirs),
                 "BOTO_CONFIG": str(self.boto_config_path),
+                "RCLONE_CONFIG": str(self.rclone_config_path),
+                "RCLONE_TEMP_DIR": str(self.tmp_dir),
             }
         )
         self.env: dict[str, str] = src_env
@@ -275,6 +286,7 @@ class StudySandboxEnv:
             self.prestage_tmp_dir,
             self.xdg_cache_home,
             self.xdg_config_home,
+            self.xdg_runtime_dir,
             self.conda_pkgs_dirs,
             self.ref_cache_dir,
             self.gsutil_state_dir,
@@ -284,6 +296,10 @@ class StudySandboxEnv:
             self.boto_config_path.parent,
         ):
             d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.xdg_runtime_dir, 0o700)
+        except OSError:
+            pass
 
         ncbi_payload = (
             '/LIBS/GUID = "vardictrust-plane0-conveyor"\n'
@@ -316,9 +332,12 @@ class StudySandboxEnv:
             "REF_PATH",
             "XDG_CACHE_HOME",
             "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
             "JAVA_TOOL_OPTIONS",
             "CONDA_PKGS_DIRS",
             "BOTO_CONFIG",
+            "RCLONE_CONFIG",
+            "RCLONE_TEMP_DIR",
         )
         return [f"--setenv={k}={self.env[k]}" for k in exported_keys]
 
@@ -433,6 +452,705 @@ def compute_blackout_sleep(
 ) -> tuple[bool, int]:
     """Point-in-time wrapper around compute_projected_blackout_sleep."""
     return compute_projected_blackout_sleep(now, 0, start_hhmm=start_hhmm, end_hhmm=end_hhmm)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Stdlib Read-Only Media-Stack & DOMAIN_BACKUP QoS Governor
+# ---------------------------------------------------------------------------
+
+DEFAULT_MEDIA_QOS_STATE_PATHS: tuple[pathlib.Path, ...] = (
+    pathlib.Path("/dev/shm/media_streaming_state.json"),
+    pathlib.Path("/tmp/media_streaming_state.json"),
+)
+DEFAULT_MINIMAL_MODE_PATHS: tuple[pathlib.Path, ...] = (
+    pathlib.Path("/dev/shm/media_stack_minimal_mode.flag"),
+    pathlib.Path("/home/palak/Documents/.minimal_mode_state.json"),
+)
+DEFAULT_MEDIA_LOCK_DIR = pathlib.Path("/dev/shm/locks")
+BACKUP_ENGINE_LOCK_NAME = "media_stack_backup_engine.lock"
+NIGHTLY_MAINT_LOCK_NAME = "stack_nightly_maintenance.lock"
+DEFAULT_PROC_LOCKS_PATH = pathlib.Path("/proc/locks")
+MEDIA_QOS_MAX_STALE_SEC = 90.0
+MEDIA_QOS_HYSTERESIS_SEC = 45.0
+MEDIA_QOS_RPC_POLL_SEC = 5.0
+GRACEFUL_RELOAD_FLAG_NAME = "plane0_graceful_reload.flag"
+
+QoSTier = Literal[
+    "minimal_sprint",
+    "normal_idle",
+    "interactive_tv_or_lan",
+    "tier1_single_remote",
+    "tier2_multi_remote",
+    "tier3_livetv_or_4k",
+    "paused_bus_or_backup",
+]
+
+_QOS_TIER_SEVERITY: dict[str, int] = {
+    "minimal_sprint": 0,
+    "normal_idle": 1,
+    "interactive_tv_or_lan": 2,
+    "tier1_single_remote": 3,
+    "tier2_multi_remote": 4,
+    "tier3_livetv_or_4k": 5,
+    "paused_bus_or_backup": 6,
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class MediaQoSSnapshot:
+    """18-field read-only snapshot of live media-stack & DOMAIN_BACKUP QoS telemetry."""
+
+    state_fresh: bool
+    state_age_sec: float | None
+    minimal_mode_active: bool
+    is_video_streaming: bool
+    audio_only_abs_excluded: bool
+    remote_video_count: int
+    local_video_count: int
+    livetv_count: int
+    high_bitrate_4k_count: int
+    video_transcode_count: int
+    teamviewer_active: bool
+    load_1min: float
+    load_shed_applied: bool
+    domain_backup_saturated: bool
+    domain_backup_util_pct: float
+    domain_backup_total_mb_s: float
+    backup_or_maintenance_lock_active: bool
+    in_maintenance_blackout: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class StudyNetworkQoSBudget:
+    """Solved 7-tier network, concurrency, and heavy-I/O pacing budget for all study workers."""
+
+    tier: QoSTier
+    download_mb_s: int
+    upload_kib_s: int
+    rclone_bwlimit: str
+    max_connections: int
+    rclone_transfers: int
+    rclone_checkers: int
+    rclone_tpslimit: float
+    samtools_threads: int
+    defer_heavy_io: bool
+    reason: str
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _probe_readonly_locks_active(
+    lock_dir: pathlib.Path | str = DEFAULT_MEDIA_LOCK_DIR,
+    lock_names: Sequence[str] = (BACKUP_ENGINE_LOCK_NAME, NIGHTLY_MAINT_LOCK_NAME),
+    proc_locks_path: pathlib.Path | str = DEFAULT_PROC_LOCKS_PATH,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+) -> bool:
+    """
+    Detect active kernel flock/fcntl locks strictly read-only via os.stat() inode matching
+    against /proc/locks + PID liveness. Never opens lock files for write or creates files.
+    """
+    base_dir = pathlib.Path(lock_dir)
+    target_inodes: set[tuple[int, int, int]] = set()
+    for name in lock_names:
+        cand = base_dir / name
+        try:
+            st = os.stat(cand)
+        except OSError:
+            continue
+        target_inodes.add((os.major(st.st_dev), os.minor(st.st_dev), int(st.st_ino)))
+
+    if not target_inodes:
+        return False
+
+    check_alive = pid_alive_fn or _is_pid_alive
+    try:
+        with open(proc_locks_path, "r", encoding="ascii", errors="replace") as fh:
+            for raw in fh:
+                parts = raw.split()
+                if len(parts) < 6 or parts[1] == "->":
+                    continue
+                dev_ino_parts = parts[5].split(":")
+                if len(dev_ino_parts) != 3:
+                    continue
+                try:
+                    maj = int(dev_ino_parts[0], 16)
+                    minor = int(dev_ino_parts[1], 16)
+                    ino = int(dev_ino_parts[2], 10)
+                except ValueError:
+                    continue
+                if (maj, minor, ino) not in target_inodes:
+                    continue
+                try:
+                    lock_pid = int(parts[4])
+                except ValueError:
+                    continue
+                if lock_pid == -1 or check_alive(lock_pid):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _probe_minimal_mode_active(
+    minimal_mode_paths: Sequence[pathlib.Path | str] = DEFAULT_MINIMAL_MODE_PATHS,
+) -> bool:
+    """Read-only probe of media-stack minimal mode flag and persistent JSON fallback."""
+    for raw_path in minimal_mode_paths:
+        p = pathlib.Path(raw_path)
+        try:
+            if not p.is_file():
+                continue
+            raw_txt = p.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not raw_txt:
+            continue
+        try:
+            parsed = json.loads(raw_txt)
+        except ValueError:
+            if raw_txt.lower() not in ("0", "false", "off", "inactive", "no"):
+                return True
+            continue
+        if isinstance(parsed, dict):
+            if bool(parsed.get("active") or parsed.get("entered_at")):
+                return True
+        elif isinstance(parsed, bool):
+            if parsed:
+                return True
+        elif isinstance(parsed, str):
+            if parsed.strip().lower() not in ("", "0", "false", "off", "inactive", "no"):
+                return True
+        elif parsed:
+            return True
+    return False
+
+
+def _read_first_json_dict(paths: Sequence[pathlib.Path | str]) -> dict[str, Any] | None:
+    for raw_path in paths:
+        p = pathlib.Path(raw_path)
+        try:
+            if not p.is_file():
+                continue
+            with open(p, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _is_abs_or_audio_only_stream(stream: Mapping[str, Any]) -> bool:
+    svc = str(stream.get("service", "")).strip().lower()
+    if svc in ("audiobookshelf", "abs"):
+        return True
+    if bool(stream.get("is_livetv")):
+        return False
+    if stream.get("is_video") is False:
+        return True
+    return False
+
+
+def _stream_is_livetv(stream: Mapping[str, Any]) -> bool:
+    svc = str(stream.get("service", "")).strip().lower()
+    return bool(stream.get("is_livetv")) or svc in ("threadfin", "tunarr")
+
+
+def _stream_is_high_bitrate_4k_wan(stream: Mapping[str, Any]) -> bool:
+    if bool(stream.get("is_local", False)):
+        return False
+    if bool(stream.get("is_4k")):
+        return True
+    res = str(stream.get("video_resolution") or stream.get("resolution") or "").strip().lower()
+    if res in ("4k", "2160", "2160p", "uhd"):
+        return True
+    try:
+        height = int(stream.get("video_height") or stream.get("height") or 0)
+    except (TypeError, ValueError):
+        height = 0
+    if height >= 2160:
+        return True
+    try:
+        bw_kbps = int(stream.get("bandwidth_kbps") or 0)
+    except (TypeError, ValueError):
+        bw_kbps = 0
+    return bw_kbps >= 30000
+
+
+def _safe_float_qos(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        f = float(val)
+        return default if (math.isnan(f) or math.isinf(f)) else f
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int_qos(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _read_host_load1() -> float:
+    try:
+        return float(os.getloadavg()[0])
+    except (OSError, AttributeError):
+        return 0.0
+
+
+def probe_media_qos_snapshot(
+    *,
+    state_paths: Sequence[pathlib.Path | str] = DEFAULT_MEDIA_QOS_STATE_PATHS,
+    minimal_mode_paths: Sequence[pathlib.Path | str] = DEFAULT_MINIMAL_MODE_PATHS,
+    lock_dir: pathlib.Path | str = DEFAULT_MEDIA_LOCK_DIR,
+    lock_names: Sequence[str] = (BACKUP_ENGINE_LOCK_NAME, NIGHTLY_MAINT_LOCK_NAME),
+    proc_locks_path: pathlib.Path | str = DEFAULT_PROC_LOCKS_PATH,
+    max_stale_sec: float = MEDIA_QOS_MAX_STALE_SEC,
+    now_epoch: float | None = None,
+    now_dt: datetime.datetime | None = None,
+    ignore_blackout: bool = False,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    loadavg_fn: Callable[[], float] | None = None,
+) -> MediaQoSSnapshot:
+    """
+    Probe read-only media-stack QoS telemetry, minimal-mode state, kernel /proc/locks
+    for backup/maintenance locks, host loadavg, and 03:35-05:20 local blackout window.
+    Stale (>90s), missing, or corrupt state files fail open cleanly.
+    """
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    raw_state = _read_first_json_dict(state_paths)
+
+    state_fresh = False
+    state_age_sec: float | None = None
+    if raw_state is not None:
+        ts = _safe_float_qos(raw_state.get("updated_at") or raw_state.get("timestamp"), 0.0)
+        if ts > 0.0:
+            state_age_sec = now_ts - ts
+            if ts <= (now_ts + 30.0) and state_age_sec <= float(max_stale_sec):
+                state_fresh = True
+
+    state: dict[str, Any] = raw_state if (state_fresh and raw_state is not None) else {}
+
+    minimal_mode_active = _probe_minimal_mode_active(minimal_mode_paths)
+    backup_lock_active = _probe_readonly_locks_active(
+        lock_dir=lock_dir,
+        lock_names=lock_names,
+        proc_locks_path=proc_locks_path,
+        pid_alive_fn=pid_alive_fn,
+    )
+    if ignore_blackout:
+        in_blackout = False
+    else:
+        dt = datetime.datetime.now() if now_dt is None else now_dt
+        in_blackout = compute_blackout_sleep(dt)[0]
+
+    is_video_streaming = False
+    audio_only_abs_excluded = False
+    remote_video_count = 0
+    local_video_count = 0
+    livetv_count = 0
+    high_bitrate_4k_count = 0
+    video_transcode_count = 0
+    teamviewer_active = False
+    load_shed_applied = False
+    domain_backup_saturated = False
+    domain_backup_util_pct = 0.0
+    domain_backup_total_mb_s = 0.0
+
+    if state_fresh:
+        raw_streams = state.get("streams")
+        streams = [s for s in raw_streams if isinstance(s, dict)] if isinstance(raw_streams, list) else []
+        active_streams = [
+            s for s in streams if str(s.get("state", "playing")).strip().lower() in ("playing", "buffering")
+        ]
+
+        if streams:
+            active_video = [s for s in active_streams if not _is_abs_or_audio_only_stream(s)]
+            active_audio_abs = [s for s in active_streams if _is_abs_or_audio_only_stream(s)]
+            livetv_count = sum(1 for s in active_video if _stream_is_livetv(s))
+            remote_video_count = sum(1 for s in active_video if not bool(s.get("is_local", False)))
+            local_video_count = sum(1 for s in active_video if bool(s.get("is_local", False)))
+            video_transcode_count = sum(1 for s in active_video if bool(s.get("is_video_transcode", False)))
+            high_bitrate_4k_count = sum(1 for s in active_video if _stream_is_high_bitrate_4k_wan(s))
+            if high_bitrate_4k_count == 0 and remote_video_count > 0:
+                total_remote_bw = sum(
+                    _safe_int_qos(s.get("bandwidth_kbps"), 0)
+                    for s in active_video
+                    if not bool(s.get("is_local", False))
+                )
+                if total_remote_bw >= 30000:
+                    high_bitrate_4k_count = 1
+            if active_video:
+                is_video_streaming = True
+                audio_only_abs_excluded = False
+            elif active_audio_abs:
+                # Blanket ABS exclusion: audio/Audiobookshelf sessions NEVER assert video QoS
+                is_video_streaming = False
+                audio_only_abs_excluded = True
+            else:
+                # All listed streams paused; honor daemon cooldown flag ONLY if non-ABS video service present
+                non_abs_services = [
+                    str(svc).strip().lower()
+                    for svc in (state.get("active_services") or [])
+                    if str(svc).strip().lower() not in ("audiobookshelf", "abs")
+                ]
+                is_video_streaming = bool(state.get("is_streaming", False)) and bool(non_abs_services)
+        else:
+            raw_svcs = [str(svc).strip().lower() for svc in (state.get("active_services") or []) if str(svc).strip()]
+            abs_only_services = bool(raw_svcs) and all(svc in ("audiobookshelf", "abs") for svc in raw_svcs)
+            vid_cnt = _safe_int_qos(state.get("video_stream_count"), 0)
+            aud_cnt = _safe_int_qos(state.get("audio_stream_count"), 0)
+            if abs_only_services and vid_cnt == 0:
+                is_video_streaming = False
+                audio_only_abs_excluded = aud_cnt > 0 or True
+            else:
+                remote_video_count = _safe_int_qos(state.get("remote_video_count"), 0)
+                local_video_count = _safe_int_qos(state.get("local_video_count"), 0)
+                livetv_count = _safe_int_qos(state.get("livetv_count"), 0)
+                high_bitrate_4k_count = _safe_int_qos(state.get("high_bitrate_4k_count"), 0)
+                video_transcode_count = _safe_int_qos(state.get("video_transcode_count"), 0)
+                is_video_streaming = bool(
+                    state.get("is_streaming", False)
+                    or remote_video_count > 0
+                    or local_video_count > 0
+                    or livetv_count > 0
+                )
+                if not is_video_streaming and aud_cnt > 0:
+                    audio_only_abs_excluded = True
+
+        teamviewer_active = bool(state.get("teamviewer_active") or state.get("teamviewer_throttle_applied"))
+        load_shed_applied = bool(state.get("load_shed_applied", False))
+
+        bus_metrics = state.get("storage_bus_metrics")
+        if isinstance(bus_metrics, dict):
+            backup_bus = bus_metrics.get("DOMAIN_BACKUP")
+            if isinstance(backup_bus, dict):
+                domain_backup_saturated = bool(backup_bus.get("saturated", False))
+                domain_backup_util_pct = _safe_float_qos(backup_bus.get("peak_util_pct"), 0.0)
+                domain_backup_total_mb_s = _safe_float_qos(backup_bus.get("total_mb_s"), 0.0)
+
+    if loadavg_fn is not None:
+        load_1min = float(loadavg_fn())
+    elif state_fresh and state.get("load_1min") is not None:
+        load_1min = _safe_float_qos(state.get("load_1min"), 0.0)
+    else:
+        load_1min = _read_host_load1()
+
+    return MediaQoSSnapshot(
+        state_fresh=state_fresh,
+        state_age_sec=state_age_sec,
+        minimal_mode_active=minimal_mode_active,
+        is_video_streaming=is_video_streaming,
+        audio_only_abs_excluded=audio_only_abs_excluded,
+        remote_video_count=remote_video_count,
+        local_video_count=local_video_count,
+        livetv_count=livetv_count,
+        high_bitrate_4k_count=high_bitrate_4k_count,
+        video_transcode_count=video_transcode_count,
+        teamviewer_active=teamviewer_active,
+        load_1min=load_1min,
+        load_shed_applied=load_shed_applied,
+        domain_backup_saturated=domain_backup_saturated,
+        domain_backup_util_pct=domain_backup_util_pct,
+        domain_backup_total_mb_s=domain_backup_total_mb_s,
+        backup_or_maintenance_lock_active=backup_lock_active,
+        in_maintenance_blackout=in_blackout,
+    )
+
+
+def solve_study_network_qos(snap: MediaQoSSnapshot) -> StudyNetworkQoSBudget:
+    """Resolve a MediaQoSSnapshot into one of the 7 deterministic StudyNetworkQoSBudget tiers."""
+    pause_reasons: list[str] = []
+    if snap.in_maintenance_blackout:
+        pause_reasons.append("maintenance_blackout_0335_0520")
+    if snap.backup_or_maintenance_lock_active:
+        pause_reasons.append("backup_or_maintenance_lock_active")
+    if snap.domain_backup_saturated:
+        pause_reasons.append(
+            f"domain_backup_saturated(util={snap.domain_backup_util_pct:.1f}%,mb_s={snap.domain_backup_total_mb_s:.1f})"
+        )
+    if snap.load_shed_applied:
+        pause_reasons.append(f"load_shed_applied(load={snap.load_1min:.2f})")
+
+    if pause_reasons:
+        return StudyNetworkQoSBudget(
+            tier="paused_bus_or_backup",
+            download_mb_s=1,
+            upload_kib_s=128,
+            rclone_bwlimit="128k:512k",
+            max_connections=1,
+            rclone_transfers=1,
+            rclone_checkers=1,
+            rclone_tpslimit=1.0,
+            samtools_threads=1,
+            defer_heavy_io=True,
+            reason="+".join(pause_reasons),
+        )
+
+    wan_score = float(snap.remote_video_count) + (0.25 * float(snap.local_video_count))
+    if snap.livetv_count > 0 or snap.high_bitrate_4k_count > 0 or snap.remote_video_count >= 3 or wan_score >= 3.0:
+        t3_reasons: list[str] = []
+        if snap.livetv_count > 0:
+            t3_reasons.append(f"livetv={snap.livetv_count}")
+        if snap.high_bitrate_4k_count > 0:
+            t3_reasons.append(f"4k_wan={snap.high_bitrate_4k_count}")
+        if snap.remote_video_count >= 3 or wan_score >= 3.0:
+            t3_reasons.append(f"remote_video={snap.remote_video_count}")
+        return StudyNetworkQoSBudget(
+            tier="tier3_livetv_or_4k",
+            download_mb_s=2,
+            upload_kib_s=256,
+            rclone_bwlimit="256k:2M",
+            max_connections=1,
+            rclone_transfers=1,
+            rclone_checkers=2,
+            rclone_tpslimit=2.0,
+            samtools_threads=1,
+            defer_heavy_io=False,
+            reason="+".join(t3_reasons),
+        )
+
+    if snap.remote_video_count >= 2 or (snap.remote_video_count > 0 and wan_score > 1.0):
+        return StudyNetworkQoSBudget(
+            tier="tier2_multi_remote",
+            download_mb_s=5,
+            upload_kib_s=768,
+            rclone_bwlimit="768k:5M",
+            max_connections=1,
+            rclone_transfers=1,
+            rclone_checkers=2,
+            rclone_tpslimit=2.0,
+            samtools_threads=2,
+            defer_heavy_io=False,
+            reason=f"multi_remote_video(remote={snap.remote_video_count},local={snap.local_video_count})",
+        )
+
+    if snap.remote_video_count >= 1:
+        return StudyNetworkQoSBudget(
+            tier="tier1_single_remote",
+            download_mb_s=10,
+            upload_kib_s=1536,
+            rclone_bwlimit="1536k:10M",
+            max_connections=2,
+            rclone_transfers=1,
+            rclone_checkers=2,
+            rclone_tpslimit=3.0,
+            samtools_threads=2,
+            defer_heavy_io=False,
+            reason=f"single_remote_video(remote={snap.remote_video_count})",
+        )
+
+    if snap.teamviewer_active or snap.local_video_count > 0 or snap.is_video_streaming:
+        tv_lan_reasons: list[str] = []
+        if snap.teamviewer_active:
+            tv_lan_reasons.append("teamviewer_active")
+        if snap.local_video_count > 0:
+            tv_lan_reasons.append(f"local_video={snap.local_video_count}")
+        if not tv_lan_reasons and snap.is_video_streaming:
+            tv_lan_reasons.append("video_streaming_cooldown")
+        return StudyNetworkQoSBudget(
+            tier="interactive_tv_or_lan",
+            download_mb_s=10,
+            upload_kib_s=4096,
+            rclone_bwlimit="4M:10M",
+            max_connections=2,
+            rclone_transfers=1,
+            rclone_checkers=2,
+            rclone_tpslimit=3.0,
+            samtools_threads=2,
+            defer_heavy_io=False,
+            reason="+".join(tv_lan_reasons),
+        )
+
+    if snap.minimal_mode_active:
+        return StudyNetworkQoSBudget(
+            tier="minimal_sprint",
+            download_mb_s=50,
+            upload_kib_s=32768,
+            rclone_bwlimit="32M:64M",
+            max_connections=6,
+            rclone_transfers=3,
+            rclone_checkers=6,
+            rclone_tpslimit=6.0,
+            samtools_threads=4,
+            defer_heavy_io=False,
+            reason="minimal_mode_active" + ("+abs_excluded" if snap.audio_only_abs_excluded else ""),
+        )
+
+    return StudyNetworkQoSBudget(
+        tier="normal_idle",
+        download_mb_s=25,
+        upload_kib_s=16384,
+        rclone_bwlimit="16M:30M",
+        max_connections=4,
+        rclone_transfers=2,
+        rclone_checkers=4,
+        rclone_tpslimit=4.0,
+        samtools_threads=4,
+        defer_heavy_io=False,
+        reason=(
+            "idle_abs_excluded"
+            if snap.audio_only_abs_excluded
+            else ("idle_state_fail_open" if not snap.state_fresh else "idle")
+        ),
+    )
+
+
+class QoSHysteresisController:
+    """
+    Asymmetric QoS rate-shaping controller:
+    - Tightens (more restrictive tier) IMMEDIATELY with zero delay.
+    - Holds the tighter tier for `cooldown_sec` (default 45.0s) continuous relaxation
+      before ramping back up to a less restrictive tier.
+    """
+
+    def __init__(
+        self,
+        cooldown_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
+        monotonic_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.cooldown_sec = max(0.0, float(cooldown_sec))
+        self._monotonic = monotonic_fn or time.monotonic
+        self._active_budget: StudyNetworkQoSBudget | None = None
+        self._pending_relax_since: float | None = None
+        self._pending_relax_budget: StudyNetworkQoSBudget | None = None
+
+    @property
+    def current_budget(self) -> StudyNetworkQoSBudget | None:
+        return self._active_budget
+
+    def cooldown_remaining_sec(self, now_mono: float | None = None) -> float:
+        if self._pending_relax_since is None or self.cooldown_sec <= 0.0:
+            return 0.0
+        now = self._monotonic() if now_mono is None else float(now_mono)
+        return max(0.0, self.cooldown_sec - (now - self._pending_relax_since))
+
+    def update(
+        self,
+        target: StudyNetworkQoSBudget,
+        now_mono: float | None = None,
+    ) -> StudyNetworkQoSBudget:
+        now = self._monotonic() if now_mono is None else float(now_mono)
+        if self._active_budget is None:
+            self._active_budget = target
+            self._pending_relax_since = None
+            self._pending_relax_budget = None
+            return target
+
+        cur_sev = _QOS_TIER_SEVERITY[self._active_budget.tier]
+        tgt_sev = _QOS_TIER_SEVERITY[target.tier]
+
+        if tgt_sev >= cur_sev:
+            # Immediate tighten (or refresh at equal severity)
+            self._active_budget = target
+            self._pending_relax_since = None
+            self._pending_relax_budget = None
+            return self._active_budget
+
+        # Relaxation requested (tgt_sev < cur_sev)
+        if self.cooldown_sec <= 0.0:
+            self._active_budget = target
+            self._pending_relax_since = None
+            self._pending_relax_budget = None
+            return self._active_budget
+
+        if self._pending_relax_since is None:
+            self._pending_relax_since = now
+            self._pending_relax_budget = target
+            return self._active_budget
+
+        if (
+            self._pending_relax_budget is not None
+            and _QOS_TIER_SEVERITY[target.tier] > _QOS_TIER_SEVERITY[self._pending_relax_budget.tier]
+        ):
+            # Target partially worsened mid-cooldown -> restart stabilization timer
+            self._pending_relax_since = now
+
+        self._pending_relax_budget = target
+        if (now - self._pending_relax_since) >= self.cooldown_sec:
+            self._active_budget = target
+            self._pending_relax_since = None
+            self._pending_relax_budget = None
+            return self._active_budget
+
+        return self._active_budget
+
+    def evaluate(
+        self,
+        snap: MediaQoSSnapshot,
+        now_mono: float | None = None,
+    ) -> StudyNetworkQoSBudget:
+        return self.update(solve_study_network_qos(snap), now_mono=now_mono)
+
+
+def wait_for_media_qos_clear(
+    *,
+    poll_sec: float = 15.0,
+    max_wait_sec: float | None = None,
+    block_tiers: Sequence[QoSTier] = ("paused_bus_or_backup",),
+    probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+    on_pause: Callable[[StudyNetworkQoSBudget, MediaQoSSnapshot], None] | None = None,
+    ignore_blackout: bool = False,
+) -> StudyNetworkQoSBudget:
+    """
+    Poll MediaQoSSnapshot until the solved tier exits `block_tiers` (default:
+    `paused_bus_or_backup`, i.e., defer_heavy_io=True), or until `max_wait_sec` expires.
+    """
+    get_snap = probe_fn or (lambda: probe_media_qos_snapshot(ignore_blackout=ignore_blackout))
+    do_sleep = sleep_fn or time.sleep
+    get_mono = monotonic_fn or time.monotonic
+    blocked = frozenset(block_tiers)
+    deadline = (get_mono() + float(max_wait_sec)) if max_wait_sec is not None else None
+
+    while True:
+        snap = get_snap()
+        if ignore_blackout and snap.in_maintenance_blackout:
+            snap = dataclasses.replace(snap, in_maintenance_blackout=False)
+        budget = solve_study_network_qos(snap)
+        if budget.tier not in blocked:
+            return budget
+        if on_pause is not None:
+            on_pause(budget, snap)
+        if deadline is not None:
+            rem = deadline - get_mono()
+            if rem <= 0.0:
+                return budget
+            do_sleep(min(max(0.01, float(poll_sec)), rem))
+        else:
+            do_sleep(max(0.01, float(poll_sec)))
+
+
+def _wrap_low_priority_cmd(
+    cmd: Sequence[str],
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Prepend `nice -n 19` and `ionice -c 3` when available on PATH."""
+    prefix: list[str] = []
+    search_path = (env or os.environ).get("PATH")
+    nice_bin = shutil.which("nice", path=search_path) or shutil.which("nice")
+    if nice_bin:
+        prefix.extend([nice_bin, "-n", "19"])
+    ionice_bin = shutil.which("ionice", path=search_path) or shutil.which("ionice")
+    if ionice_bin:
+        prefix.extend([ionice_bin, "-c", "3"])
+    return [*prefix, *(str(tok) for tok in cmd)]
 
 
 class ProcessGroupSupervisor:
@@ -757,31 +1475,46 @@ def slice_bam_exome_to_cram(
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
     cmd_recorder: list[list[str]] | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    ignore_blackout: bool = False,
 ) -> tuple[bool, str]:
     """
     Slice target intervals from an indexed local or remote HTTPS BAM using
-    `samtools view -M -L <bed> -X <bam> <bai> -T <ref> -O cram,version=3.1 --write-index`.
+    `samtools view -@ <qos_threads> -M -L <bed> -X <bam> <bai> -T <ref> -O cram,version=3.1 --write-index`,
+    gated by `wait_for_media_qos_clear()` and wrapped in `nice -n 19 ionice -c 3`.
     """
+    budget = wait_for_media_qos_clear(
+        probe_fn=qos_probe_fn,
+        sleep_fn=qos_sleep_fn,
+        ignore_blackout=ignore_blackout,
+    )
+    sam_threads = max(1, min(4, int(budget.samtools_threads)))
     out_cram.parent.mkdir(parents=True, exist_ok=True)
     samtools = _resolve_tool("samtools", env)
     bam_target = normalize_gcs_to_https_url(bam_source)
-    cmd = [
-        samtools,
-        "view",
-        "-M",
-        "-L",
-        str(bed_path),
-        "-X",
-        bam_target,
-        str(bai_path),
-        "-T",
-        str(ref_fasta),
-        "-O",
-        "cram,version=3.1",
-        "--write-index",
-        "-o",
-        str(out_cram),
-    ]
+    cmd = _wrap_low_priority_cmd(
+        [
+            samtools,
+            "view",
+            "-@",
+            str(sam_threads),
+            "-M",
+            "-L",
+            str(bed_path),
+            "-X",
+            bam_target,
+            str(bai_path),
+            "-T",
+            str(ref_fasta),
+            "-O",
+            "cram,version=3.1",
+            "--write-index",
+            "-o",
+            str(out_cram),
+        ],
+        env=env,
+    )
     if cmd_recorder is not None:
         cmd_recorder.append(list(cmd))
 
@@ -1483,14 +2216,28 @@ def execute_serialized_steps(
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
     event_log: list[tuple[str, float, float]] | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    on_qos_pause: Callable[[str, StudyNetworkQoSBudget, MediaQoSSnapshot], None] | None = None,
+    ignore_blackout: bool = False,
 ) -> tuple[bool, str]:
-    """Execute PipelineSteps one at a time, verifying exit=0 and unlinking intermediates."""
+    """Execute PipelineSteps one at a time, yielding on PAUSED_MEDIA_QOS between steps and unlinking intermediates."""
     work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / "fgumi_spill").mkdir(parents=True, exist_ok=True)
     (work_dir / "fasterq_tmp").mkdir(parents=True, exist_ok=True)
     sup = supervisor or ProcessGroupSupervisor()
 
     for step in steps:
+        wait_for_media_qos_clear(
+            probe_fn=qos_probe_fn,
+            sleep_fn=qos_sleep_fn,
+            on_pause=(
+                (lambda b, s, lbl=step.label: on_qos_pause(lbl, b, s))
+                if on_qos_pause is not None
+                else None
+            ),
+            ignore_blackout=ignore_blackout,
+        )
         t_start = time.monotonic()
         cmd: Sequence[str] = step.argv if step.argv is not None else ("bash", "-c", step.shell_cmd or "")
         res = sup.run(cmd, env=env)
@@ -1820,27 +2567,292 @@ def _remap_sam_stream_to_fai(
     return 0
 
 
+def _resolve_aria2_runtime_dir(
+    part_path: pathlib.Path,
+    env: Mapping[str, str] | None = None,
+) -> pathlib.Path:
+    """Resolve a 0700 runtime directory strictly under /mnt/media_backups/ for ephemeral 0600 aria2 RPC configs."""
+    src_env = env or os.environ
+    for cand_raw in (
+        src_env.get("XDG_RUNTIME_DIR"),
+        str(pathlib.Path(src_env["XDG_CONFIG_HOME"]).parent / "xdg_runtime")
+        if src_env.get("XDG_CONFIG_HOME")
+        else None,
+        str(pathlib.Path(src_env["STUDY_CACHE_DIR"]) / "xdg_runtime")
+        if src_env.get("STUDY_CACHE_DIR")
+        else None,
+    ):
+        if cand_raw:
+            try:
+                rt = validate_media_backups_path(cand_raw, label="XDG_RUNTIME_DIR")
+                rt.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(rt, 0o700)
+                except OSError:
+                    pass
+                return rt
+            except ValueError:
+                continue
+
+    part_parent = validate_media_backups_path(part_path.parent, label="aria2_runtime_dir")
+    part_parent.mkdir(parents=True, exist_ok=True)
+    return part_parent
+
+
+def _aria2_jsonrpc_call(
+    rpc_port: int,
+    rpc_secret: str,
+    method: str,
+    params: Sequence[Any] = (),
+    timeout_sec: float = 2.0,
+) -> dict[str, Any] | None:
+    """Invoke aria2c loopback 127.0.0.1 JSON-RPC bypassing any HTTP proxy env vars."""
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "vrd",
+            "method": method,
+            "params": [f"token:{rpc_secret}", *params],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{int(rpc_port)}/jsonrpc",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=float(timeout_sec)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def _run_aria2_with_live_qos(
+    *,
+    aria2_bin: str,
+    url: str,
+    part_path: pathlib.Path,
+    conns: str,
+    initial_rate_mbps: int,
+    max_rate_mbps: int,
+    qos_ctrl: QoSHysteresisController,
+    probe_fn: Callable[[], MediaQoSSnapshot],
+    ignore_blackout: bool,
+    qos_poll_sec: float,
+    env: Mapping[str, str] | None,
+    supervisor: ProcessGroupSupervisor,
+) -> tuple[bool, str]:
+    """
+    Run aria2c with an ephemeral 0600 RPC conf file in $STUDY_CACHE_DIR/xdg_runtime/
+    (zero CLI secret leak) and a 5s loopback JSON-RPC watcher updating
+    `max-overall-download-limit` mid-download without aborting the transfer.
+    """
+    runtime_dir = _resolve_aria2_runtime_dir(part_path, env)
+    rpc_secret = secrets.token_hex(24)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        rpc_port = int(sock.getsockname()[1])
+
+    conf_path = runtime_dir / f"aria2_rpc_{os.getpid()}_{secrets.token_hex(6)}.conf"
+    conf_body = (
+        "enable-rpc=true\n"
+        "rpc-listen-all=false\n"
+        f"rpc-listen-port={rpc_port}\n"
+        f"rpc-secret={rpc_secret}\n"
+    ).encode("ascii")
+
+    fd = os.open(str(conf_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, conf_body)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(conf_path, 0o600)
+    except OSError:
+        pass
+
+    supervisor.register_temp_path(conf_path)
+    aria_cmd = [
+        aria2_bin,
+        f"--conf-path={conf_path}",
+        f"--stop-with-process={os.getpid()}",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--continue=true",
+        "-x",
+        conns,
+        "-s",
+        conns,
+        f"--max-overall-download-limit={int(initial_rate_mbps)}M",
+        f"--user-agent={USER_AGENT}",
+        "--file-allocation=none",
+        "--retry-wait=5",
+        "--max-tries=5",
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "-d",
+        str(part_path.parent),
+        "-o",
+        part_path.name,
+        url,
+    ]
+    aria_ctrl = pathlib.Path(str(part_path) + ".aria2")
+    proc: subprocess.Popen[Any] | None = None
+    stderr_chunks: list[str] = []
+
+    try:
+        proc = supervisor.popen(
+            aria_cmd,
+            env=dict(env) if env is not None else None,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def _drain_stderr(stream: Any) -> None:
+            try:
+                for chunk in stream:
+                    if len(stderr_chunks) < 64:
+                        stderr_chunks.append(chunk)
+            except Exception:
+                pass
+
+        err_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+        err_thread.start()
+
+        current_rate = int(initial_rate_mbps)
+        poll_interval = max(0.05, float(qos_poll_sec))
+        tick_sleep = min(0.2, max(0.05, poll_interval / 2.0))
+        last_qos_check = time.monotonic()
+        stopped_items: list[dict[str, Any]] | None = None
+
+        while proc.poll() is None:
+            now_mono = time.monotonic()
+            if (now_mono - last_qos_check) >= poll_interval:
+                last_qos_check = now_mono
+                snap = probe_fn()
+                if ignore_blackout and snap.in_maintenance_blackout:
+                    snap = dataclasses.replace(snap, in_maintenance_blackout=False)
+                new_budget = qos_ctrl.update(solve_study_network_qos(snap), now_mono=now_mono)
+                new_rate = max(1, min(int(max_rate_mbps), int(new_budget.download_mb_s)))
+                if new_rate != current_rate:
+                    upd_res = _aria2_jsonrpc_call(
+                        rpc_port,
+                        rpc_secret,
+                        "aria2.changeGlobalOption",
+                        [{"max-overall-download-limit": f"{new_rate}M"}],
+                    )
+                    if isinstance(upd_res, dict) and upd_res.get("result") == "OK":
+                        current_rate = new_rate
+
+            stat_res = _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.getGlobalStat")
+            if isinstance(stat_res, dict) and isinstance(stat_res.get("result"), dict):
+                gstat = stat_res["result"]
+                num_active = _safe_int_qos(gstat.get("numActive"), 0)
+                num_waiting = _safe_int_qos(gstat.get("numWaiting"), 0)
+                num_stopped = _safe_int_qos(gstat.get("numStopped"), 0)
+                if num_active == 0 and num_waiting == 0 and num_stopped >= 1:
+                    ts_res = _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.tellStopped", [0, 10])
+                    if isinstance(ts_res, dict) and isinstance(ts_res.get("result"), list):
+                        stopped_items = [x for x in ts_res["result"] if isinstance(x, dict)]
+                    _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.forceShutdown")
+                    try:
+                        proc.wait(timeout=8.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    break
+
+            time.sleep(tick_sleep)
+
+        err_thread.join(timeout=1.0)
+        if stopped_items is not None:
+            dl_ok = bool(stopped_items) and all(
+                str(it.get("status", "")).lower() == "complete"
+                and str(it.get("errorCode", "0")) in ("0", "")
+                for it in stopped_items
+            )
+            if dl_ok and part_path.exists() and not aria_ctrl.exists():
+                return True, "aria2c OK"
+            err_msg = "; ".join(
+                f"code={it.get('errorCode')} {it.get('errorMessage', '')}".strip() for it in stopped_items
+            )
+            return False, f"aria2c RPC stopped with error: {err_msg}"
+
+        if proc.returncode == 0 and part_path.exists() and not aria_ctrl.exists():
+            return True, "aria2c OK"
+        return False, f"aria2c failed (rc={proc.returncode}): {''.join(stderr_chunks).strip()[-250:]}"
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            with supervisor._lock:
+                supervisor._procs.pop(proc.pid, None)
+        supervisor.unregister_temp_path(conf_path)
+        try:
+            if conf_path.exists() or conf_path.is_symlink():
+                conf_path.unlink()
+        except OSError:
+            pass
+
+
 def download_single_url(
     url: str,
     part_path: pathlib.Path,
     max_rate_mbps: int = 50,
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_poll_sec: float = MEDIA_QOS_RPC_POLL_SEC,
+    qos_cooldown_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
+    ignore_blackout: bool = False,
+    allow_loopback_aria2: bool = False,
 ) -> tuple[bool, str]:
-    """Download a single Cloud-First URL into collision-isolated <name>.<url_sha8>.part."""
+    """Download a single Cloud-First URL into collision-isolated <name>.<url_sha8>.part with unified media-stack QoS."""
     part_path.parent.mkdir(parents=True, exist_ok=True)
     _remove_path_and_aria2(part_path)
     sup = supervisor or ProcessGroupSupervisor()
     sup.register_temp_path(part_path)
 
+    probe_fn = qos_probe_fn or (lambda: probe_media_qos_snapshot(ignore_blackout=ignore_blackout))
+    qos_ctrl = QoSHysteresisController(cooldown_sec=qos_cooldown_sec)
+    initial_snap = probe_fn()
+    if ignore_blackout and initial_snap.in_maintenance_blackout:
+        initial_snap = dataclasses.replace(initial_snap, in_maintenance_blackout=False)
+    initial_budget = qos_ctrl.update(solve_study_network_qos(initial_snap))
+    eff_rate_mbps = max(1, min(int(max_rate_mbps), int(initial_budget.download_mb_s)))
+
     try:
         if url.startswith("gs://"):
-            gsutil = _resolve_tool("gsutil", env)
-            res = sup.run([gsutil, "-q", "cp", url, str(part_path)], env=env)
-            if res.returncode == 0 and part_path.exists():
-                return True, "gsutil OK"
-            _remove_path_and_aria2(part_path)
-            # Fallback to HTTPS storage.googleapis.com
+            if initial_budget.tier == "minimal_sprint":
+                gsutil = _resolve_tool("gsutil", env)
+                res = sup.run([gsutil, "-q", "cp", url, str(part_path)], env=env)
+                if res.returncode == 0 and part_path.exists():
+                    return True, "gsutil OK"
+                _remove_path_and_aria2(part_path)
+            # Route gs:// through HTTPS rate-capped aria2c/curl whenever tier != minimal_sprint (or on fallback)
             url = normalize_gcs_to_https_url(url)
 
         is_ebi = _is_ebi_mirror_url(url)
@@ -1849,36 +2861,27 @@ def download_single_url(
         use_aria = (
             aria2 is not None
             and parsed_scheme in ("http", "https")
-            and not _is_loopback_http_url(url)
+            and (allow_loopback_aria2 or not _is_loopback_http_url(url))
         )
         if use_aria:
-            conns = "1" if is_ebi else "6"
-            aria_cmd = [
-                aria2,
-                "--allow-overwrite=true",
-                "--auto-file-renaming=false",
-                "--continue=true",
-                "-x",
-                conns,
-                "-s",
-                conns,
-                f"--max-overall-download-limit={int(max_rate_mbps)}M",
-                f"--user-agent={USER_AGENT}",
-                "--file-allocation=none",
-                "--retry-wait=5",
-                "--max-tries=5",
-                "--console-log-level=warn",
-                "--summary-interval=0",
-                "-d",
-                str(part_path.parent),
-                "-o",
-                part_path.name,
-                url,
-            ]
-            aria_ctrl = pathlib.Path(str(part_path) + ".aria2")
-            res = sup.run(aria_cmd, env=env)
-            if res.returncode == 0 and part_path.exists() and not aria_ctrl.exists():
-                return True, "aria2c OK"
+            assert aria2 is not None
+            conns = "1" if is_ebi else str(max(1, min(6, int(initial_budget.max_connections))))
+            ok_ar, msg_ar = _run_aria2_with_live_qos(
+                aria2_bin=aria2,
+                url=url,
+                part_path=part_path,
+                conns=conns,
+                initial_rate_mbps=eff_rate_mbps,
+                max_rate_mbps=int(max_rate_mbps),
+                qos_ctrl=qos_ctrl,
+                probe_fn=probe_fn,
+                ignore_blackout=ignore_blackout,
+                qos_poll_sec=qos_poll_sec,
+                env=env,
+                supervisor=sup,
+            )
+            if ok_ar:
+                return True, msg_ar
             _remove_path_and_aria2(part_path)
 
         curl_bin = _resolve_tool("curl", env)
@@ -1890,7 +2893,7 @@ def download_single_url(
             "--retry-delay",
             "5",
             "--limit-rate",
-            f"{int(max_rate_mbps)}M",
+            f"{eff_rate_mbps}M",
             "-A",
             USER_AGENT,
         ]
@@ -1914,6 +2917,10 @@ def download_with_mirrors(
     expected_md5: str | None = None,
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_poll_sec: float = MEDIA_QOS_RPC_POLL_SEC,
+    qos_cooldown_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
+    ignore_blackout: bool = False,
 ) -> tuple[bool, pathlib.Path | None, str]:
     """Try Cloud-First mirror URLs in priority order using URL-hashed .part files."""
     errors: list[str] = []
@@ -1925,6 +2932,10 @@ def download_with_mirrors(
             max_rate_mbps=max_rate_mbps,
             env=env,
             supervisor=supervisor,
+            qos_probe_fn=qos_probe_fn,
+            qos_poll_sec=qos_poll_sec,
+            qos_cooldown_sec=qos_cooldown_sec,
+            ignore_blackout=ignore_blackout,
         )
         if not ok:
             errors.append(msg)
@@ -2017,6 +3028,9 @@ def ensure_csra_refseq_cache(
     max_rate_mbps: int = 50,
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    ignore_blackout: bool = False,
 ) -> tuple[bool, str]:
     """
     Detect external VDB REFERENCE SEQ_IDs required by a cSRA archive and
@@ -2046,6 +3060,13 @@ def ensure_csra_refseq_cache(
                 cached_count += 1
                 continue
 
+            budget = wait_for_media_qos_clear(
+                probe_fn=qos_probe_fn,
+                sleep_fn=qos_sleep_fn,
+                ignore_blackout=ignore_blackout,
+            )
+            eff_rate = max(1, min(int(max_rate_mbps), int(budget.download_mb_s)))
+
             last_err = ""
             staged = False
             for attempt in range(2):
@@ -2062,9 +3083,11 @@ def ensure_csra_refseq_cache(
                     urls=candidate_urls,
                     tmp_dir=stage_dir,
                     dest_name=seq_id,
-                    max_rate_mbps=max_rate_mbps,
+                    max_rate_mbps=eff_rate,
                     env=run_env,
                     supervisor=sup,
+                    qos_probe_fn=qos_probe_fn,
+                    ignore_blackout=ignore_blackout,
                 )
                 if not dl_ok or part_path is None or not part_path.exists() or part_path.stat().st_size <= 0:
                     last_err = f"refseq download failed for {seq_id}: {dl_msg}"
@@ -2853,13 +3876,17 @@ def stage_per_contig_https_cram(
     max_rate_mbps: int,
     env: Mapping[str, str],
     supervisor: ProcessGroupSupervisor,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    ignore_blackout: bool = False,
 ) -> tuple[bool, str, int]:
     """
     Stream a remote indexed BAM or CRAM into CRAM 3.1 in a single pass (zero 2x
     whole-genome ctg_*.cram duplication), writing the partial CRAM alongside dest_path
     so work_dir holds only the small index, with mirror failover and transient retries,
     honoring .crai index extensions on remote CRAMs, skipping remote idxstats on
-    .cram/.crai sources, and applying -x strip_tags.
+    .cram/.crai sources, applying -x strip_tags, and enforcing media-stack QoS gating,
+    dynamic `-@` clamping, and `nice -n 19 ionice -c 3`.
     """
     if not urls:
         return False, "PER_CONTIG_HTTPS_CRAM requires at least one URL", 0
@@ -2875,6 +3902,11 @@ def stage_per_contig_https_cram(
     last_err = "no URLs succeeded"
     try:
         for url_idx, raw_u in enumerate(urls):
+            wait_for_media_qos_clear(
+                probe_fn=qos_probe_fn,
+                sleep_fn=qos_sleep_fn,
+                ignore_blackout=ignore_blackout,
+            )
             u = normalize_gcs_to_https_url(raw_u)
             u_base = u.split("?", 1)[0].lower()
             is_cram_src = u_base.endswith(".cram")
@@ -2896,7 +3928,13 @@ def stage_per_contig_https_cram(
 
             _remove_path_and_aria2(local_idx)
             ok_idx, msg_idx = download_single_url(
-                idx_url, local_idx, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor
+                idx_url,
+                local_idx,
+                max_rate_mbps=max_rate_mbps,
+                env=env,
+                supervisor=supervisor,
+                qos_probe_fn=qos_probe_fn,
+                ignore_blackout=ignore_blackout,
             )
             if not ok_idx:
                 last_err = f"index download failed ({idx_url}): {msg_idx}"
@@ -2921,26 +3959,32 @@ def stage_per_contig_https_cram(
                     continue
                 expected_sum = sum(remote_counts[ctg] for ctg in target_contigs)
 
-            view_cmd: list[str] = [samtools, "view", "-@", "4", "-X", u, str(local_idx)]
-            if strip_tags:
-                view_cmd.extend(["-x", strip_tags])
-            view_cmd.extend(
-                [
-                    "-T",
-                    str(ref_fa),
-                    "-O",
-                    "cram,version=3.1",
-                    "--write-index",
-                    "-o",
-                    str(part_cram),
-                    *target_contigs,
-                ]
-            )
-
             max_attempts = 2
             for _attempt in range(max_attempts):
+                budget = wait_for_media_qos_clear(
+                    probe_fn=qos_probe_fn,
+                    sleep_fn=qos_sleep_fn,
+                    ignore_blackout=ignore_blackout,
+                )
+                sam_threads = max(1, min(4, int(budget.samtools_threads)))
+                view_cmd: list[str] = [samtools, "view", "-@", str(sam_threads), "-X", u, str(local_idx)]
+                if strip_tags:
+                    view_cmd.extend(["-x", strip_tags])
+                view_cmd.extend(
+                    [
+                        "-T",
+                        str(ref_fa),
+                        "-O",
+                        "cram,version=3.1",
+                        "--write-index",
+                        "-o",
+                        str(part_cram),
+                        *target_contigs,
+                    ]
+                )
+                wrapped_view_cmd = _wrap_low_priority_cmd(view_cmd, env=env)
                 _remove_path_and_aria2(part_cram)
-                res_view = supervisor.run(view_cmd, env=env)
+                res_view = supervisor.run(wrapped_view_cmd, env=env)
                 if res_view.returncode != 0:
                     last_err = f"single-pass CRAM view failed ({u}): {res_view.stderr.strip()[-300:]}"
                     continue
@@ -3052,6 +4096,10 @@ def _execute_item(
     sandbox: StudySandboxEnv,
     max_rate_mbps: int,
     supervisor: ProcessGroupSupervisor,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    on_qos_pause: Callable[[str, StudyNetworkQoSBudget, MediaQoSSnapshot], None] | None = None,
+    ignore_blackout: bool = False,
 ) -> tuple[bool, str, int]:
     """Execute one manifest item's transform_recipe (+ optional post_action) and promote atomically."""
     iid = str(item["id"])
@@ -3159,6 +4207,8 @@ def _execute_item(
                     expected_md5=item.get("md5"),
                     env=env,
                     supervisor=supervisor,
+                    qos_probe_fn=qos_probe_fn,
+                    ignore_blackout=ignore_blackout,
                 )
                 if not dl_ok or part_file is None:
                     return False, dl_msg, 0
@@ -3201,12 +4251,28 @@ def _execute_item(
             for u in urls:
                 _remove_path_and_aria2(part_cram)
                 if u.endswith(".cram") and not strip_tags and dest_path.name.endswith(".cram"):
-                    ok_dl, msg_dl = download_single_url(u, part_cram, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor)
+                    ok_dl, msg_dl = download_single_url(
+                        u,
+                        part_cram,
+                        max_rate_mbps=max_rate_mbps,
+                        env=env,
+                        supervisor=supervisor,
+                        qos_probe_fn=qos_probe_fn,
+                        ignore_blackout=ignore_blackout,
+                    )
                     if not ok_dl:
                         last_err = msg_dl
                         continue
                     crai_url = item.get("bai_url") or (u + ".crai")
-                    ok_idx, _ = download_single_url(crai_url, part_crai, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor)
+                    ok_idx, _ = download_single_url(
+                        crai_url,
+                        part_crai,
+                        max_rate_mbps=max_rate_mbps,
+                        env=env,
+                        supervisor=supervisor,
+                        qos_probe_fn=qos_probe_fn,
+                        ignore_blackout=ignore_blackout,
+                    )
                     if not ok_idx or not part_crai.exists():
                         idx_r = supervisor.run([samtools, "index", str(part_cram)], env=env)
                         if idx_r.returncode != 0:
@@ -3215,18 +4281,28 @@ def _execute_item(
                 else:
                     if ref_fa is None:
                         return False, f"DIRECT_CRAM transcode requires ref_fasta_id on {iid}", 0
-                    extra_x = f"-x {shlex.quote(str(strip_tags))} " if strip_tags else ""
-                    src_stream = (
-                        f"{shlex.quote(_resolve_tool('gsutil', env))} cat {shlex.quote(u)}"
-                        if u.startswith("gs://")
-                        else f"curl -fsSL --retry 5 --retry-delay 5 --limit-rate {int(max_rate_mbps)}M -A {shlex.quote(USER_AGENT)} {shlex.quote(u)}"
+                    budget = wait_for_media_qos_clear(
+                        probe_fn=qos_probe_fn,
+                        sleep_fn=qos_sleep_fn,
+                        ignore_blackout=ignore_blackout,
                     )
+                    eff_rate = max(1, min(int(max_rate_mbps), int(budget.download_mb_s)))
+                    sam_threads = max(1, min(4, int(budget.samtools_threads)))
+                    extra_x = f"-x {shlex.quote(str(strip_tags))} " if strip_tags else ""
+                    if u.startswith("gs://") and budget.tier == "minimal_sprint":
+                        src_stream = f"{shlex.quote(_resolve_tool('gsutil', env))} cat {shlex.quote(u)}"
+                    else:
+                        stream_u = normalize_gcs_to_https_url(u)
+                        src_stream = (
+                            f"curl -fsSL --retry 5 --retry-delay 5 --limit-rate {eff_rate}M "
+                            f"-A {shlex.quote(USER_AGENT)} {shlex.quote(stream_u)}"
+                        )
                     sh_cmd = (
                         f"set -euo pipefail; {src_stream} | "
-                        f"{shlex.quote(samtools)} view -@ 4 {extra_x}-T {shlex.quote(str(ref_fa))} "
+                        f"{shlex.quote(samtools)} view -@ {sam_threads} {extra_x}-T {shlex.quote(str(ref_fa))} "
                         f"-O cram,version=3.1 --write-index -o {shlex.quote(str(part_cram))} -"
                     )
-                    res = supervisor.run(["bash", "-c", sh_cmd], env=env)
+                    res = supervisor.run(_wrap_low_priority_cmd(["bash", "-c", sh_cmd], env=env), env=env)
                     if res.returncode != 0:
                         last_err = res.stderr.strip()[-300:]
                         continue
@@ -3249,7 +4325,15 @@ def _execute_item(
             for u in urls:
                 bai_url = str(item.get("bai_url") or (u + ".bai"))
                 local_bai = work_dir / "remote_exome.bam.bai"
-                ok_bai, msg_bai = download_single_url(bai_url, local_bai, max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor)
+                ok_bai, msg_bai = download_single_url(
+                    bai_url,
+                    local_bai,
+                    max_rate_mbps=max_rate_mbps,
+                    env=env,
+                    supervisor=supervisor,
+                    qos_probe_fn=qos_probe_fn,
+                    ignore_blackout=ignore_blackout,
+                )
                 if not ok_bai:
                     last_err = f"bai download failed: {msg_bai}"
                     continue
@@ -3261,6 +4345,9 @@ def _execute_item(
                     out_cram=part_cram,
                     env=env,
                     supervisor=supervisor,
+                    qos_probe_fn=qos_probe_fn,
+                    qos_sleep_fn=qos_sleep_fn,
+                    ignore_blackout=ignore_blackout,
                 )
                 if not ok_sl:
                     last_err = msg_sl
@@ -3287,6 +4374,9 @@ def _execute_item(
                 max_rate_mbps=max_rate_mbps,
                 env=env,
                 supervisor=supervisor,
+                qos_probe_fn=qos_probe_fn,
+                qos_sleep_fn=qos_sleep_fn,
+                ignore_blackout=ignore_blackout,
             )
 
         if recipe == "BAM_REHEADER_COLLATE_BWA_CRAM":
@@ -3297,7 +4387,14 @@ def _execute_item(
             except RuntimeError as exc:
                 return False, str(exc), 0
             dl_ok, src_bam_part, dl_msg = download_with_mirrors(
-                urls=urls, tmp_dir=work_dir, dest_name="input.bam", max_rate_mbps=max_rate_mbps, env=env, supervisor=supervisor
+                urls=urls,
+                tmp_dir=work_dir,
+                dest_name="input.bam",
+                max_rate_mbps=max_rate_mbps,
+                env=env,
+                supervisor=supervisor,
+                qos_probe_fn=qos_probe_fn,
+                ignore_blackout=ignore_blackout,
             )
             if not dl_ok or src_bam_part is None:
                 return False, dl_msg, 0
@@ -3353,7 +4450,16 @@ def _execute_item(
                     unlink_paths=(unsorted_bam,),
                 ),
             ]
-            ok_st, msg_st = execute_serialized_steps(collate_steps, work_dir=work_dir, env=env, supervisor=supervisor)
+            ok_st, msg_st = execute_serialized_steps(
+                collate_steps,
+                work_dir=work_dir,
+                env=env,
+                supervisor=supervisor,
+                qos_probe_fn=qos_probe_fn,
+                qos_sleep_fn=qos_sleep_fn,
+                on_qos_pause=on_qos_pause,
+                ignore_blackout=ignore_blackout,
+            )
             if not ok_st:
                 return False, msg_st, 0
             v_ok, v_msg = validate_cram_or_bam(part_cram, expected_sq_md5=expected_sq_md5, min_mapped_reads=1, env=env)
@@ -3405,6 +4511,8 @@ def _execute_item(
                 max_rate_mbps=max_rate_mbps,
                 env=env,
                 supervisor=supervisor,
+                qos_probe_fn=qos_probe_fn,
+                ignore_blackout=ignore_blackout,
             )
             if not dl_ok or sra_part is None:
                 return False, f"SRA download failed for {acc}: {dl_msg}", 0
@@ -3424,6 +4532,9 @@ def _execute_item(
                 max_rate_mbps=max_rate_mbps,
                 env=env,
                 supervisor=supervisor,
+                qos_probe_fn=qos_probe_fn,
+                qos_sleep_fn=qos_sleep_fn,
+                ignore_blackout=ignore_blackout,
             )
             if not ok_refseq:
                 _remove_path_and_aria2(sra_local)
@@ -3464,7 +4575,16 @@ def _execute_item(
                     env=env,
                 )
 
-            ok_run, msg_run = execute_serialized_steps(steps, work_dir=acc_work, env=env, supervisor=supervisor)
+            ok_run, msg_run = execute_serialized_steps(
+                steps,
+                work_dir=acc_work,
+                env=env,
+                supervisor=supervisor,
+                qos_probe_fn=qos_probe_fn,
+                qos_sleep_fn=qos_sleep_fn,
+                on_qos_pause=on_qos_pause,
+                ignore_blackout=ignore_blackout,
+            )
             shutil.rmtree(acc_work, ignore_errors=True)
             if not ok_run:
                 return False, msg_run, 0
@@ -3519,6 +4639,9 @@ def run_conveyor_worker(
     ignore_blackout: bool = False,
     only_ids: Sequence[str] | None = None,
     lock_held: bool = False,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    qos_poll_sec: float = 15.0,
 ) -> dict[str, Any]:
     """Execute sequential, checkpointed Plane-0 pre-bake under study_compute.lock (skipping re-acquisition when lock_held=True)."""
     sandbox = StudySandboxEnv(cache_dir)
@@ -3586,31 +4709,53 @@ def run_conveyor_worker(
             bytes_staged = 0
             started_ts = time.time()
 
-            def write_status(state: str, current_item: str | None, pod_id: str | None, note: str = "") -> None:
+            def write_status(
+                state: str,
+                current_item: str | None,
+                pod_id: str | None,
+                note: str = "",
+                qos_budget: StudyNetworkQoSBudget | None = None,
+            ) -> None:
                 st = os.statvfs(str(sandbox.study_cache_root))
                 free_gb = (st.f_bavail * st.f_frsize) / (1024**3)
-                _atomic_write_json(
-                    status_path,
-                    {
-                        "pid": os.getpid(),
-                        "unit": UNIT_NAME,
-                        "state": state,
-                        "pod_id": pod_id,
-                        "active_pods": sorted(active_pods),
-                        "current_item": current_item,
-                        "completed": completed,
-                        "skipped": skipped,
-                        "failed": failed,
-                        "total_selected_items": len(selected_items),
-                        "bytes_staged_gb": round(bytes_staged / (1024**3), 3),
-                        "free_disk_gb": round(free_gb, 2),
-                        "min_free_gb": eff_min_free,
-                        "min_avail_mem_gb": eff_min_mem,
-                        "elapsed_sec": round(time.time() - started_ts, 1),
-                        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                        "note": note,
-                    },
-                )
+                payload: dict[str, Any] = {
+                    "pid": os.getpid(),
+                    "unit": UNIT_NAME,
+                    "state": state,
+                    "pod_id": pod_id,
+                    "active_pods": sorted(active_pods),
+                    "current_item": current_item,
+                    "completed": completed,
+                    "skipped": skipped,
+                    "failed": failed,
+                    "total_selected_items": len(selected_items),
+                    "bytes_staged_gb": round(bytes_staged / (1024**3), 3),
+                    "free_disk_gb": round(free_gb, 2),
+                    "min_free_gb": eff_min_free,
+                    "min_avail_mem_gb": eff_min_mem,
+                    "elapsed_sec": round(time.time() - started_ts, 1),
+                    "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "note": note,
+                }
+                if qos_budget is not None:
+                    payload["qos_tier"] = qos_budget.tier
+                    payload["qos_download_mb_s"] = qos_budget.download_mb_s
+                _atomic_write_json(status_path, payload)
+
+            reload_flag_candidates = (
+                sandbox.prestage_dir / GRACEFUL_RELOAD_FLAG_NAME,
+                sandbox.study_cache_root / GRACEFUL_RELOAD_FLAG_NAME,
+            )
+
+            def _consume_graceful_reload_flag() -> pathlib.Path | None:
+                for rf in reload_flag_candidates:
+                    if rf.exists() or rf.is_symlink():
+                        try:
+                            rf.unlink()
+                        except OSError:
+                            pass
+                        return rf
+                return None
 
             log(
                 f"Starting {UNIT_NAME} pid={os.getpid()} selected={len(selected_items)}/{len(all_items)} "
@@ -3622,6 +4767,23 @@ def run_conveyor_worker(
                 iid = str(item["id"])
                 pod_id = str(item.get("pod_id", "P0"))
                 recipe = str(item["transform_recipe"])
+
+                consumed_flag = _consume_graceful_reload_flag()
+                if consumed_flag is not None:
+                    log(
+                        f"Graceful reload requested via {GRACEFUL_RELOAD_FLAG_NAME} ({consumed_flag}) "
+                        f"before {iid}; exiting cleanly"
+                    )
+                    write_status("RELOAD_REQUESTED", None, pod_id, f"consumed {GRACEFUL_RELOAD_FLAG_NAME}")
+                    return {
+                        "state": "RELOAD_REQUESTED",
+                        "completed": completed,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "bytes_staged": bytes_staged,
+                        "reload_requested": True,
+                    }
+
                 dest_path = _resolve_dest_path(str(item["dest"]), sandbox.prestage_dir)
                 est_dest = int(item.get("est_dest_bytes") or 0)
                 est_tmp = int(item.get("est_tmp_bytes") or 0)
@@ -3671,7 +4833,56 @@ def run_conveyor_worker(
                         break
                     time.sleep(300)
 
-                write_status("RUNNING", iid, pod_id, f"executing {recipe}")
+                def _on_item_qos_pause(
+                    budget: StudyNetworkQoSBudget,
+                    _snap: MediaQoSSnapshot,
+                    _iid: str = iid,
+                    _pod: str = pod_id,
+                ) -> None:
+                    log(f"PAUSED_MEDIA_QOS on {_iid}: {budget.reason}")
+                    write_status("PAUSED_MEDIA_QOS", _iid, _pod, budget.reason, qos_budget=budget)
+
+                item_budget = wait_for_media_qos_clear(
+                    poll_sec=qos_poll_sec,
+                    probe_fn=qos_probe_fn,
+                    sleep_fn=qos_sleep_fn,
+                    on_pause=_on_item_qos_pause,
+                    ignore_blackout=ignore_blackout,
+                )
+
+                consumed_after_pause = _consume_graceful_reload_flag()
+                if consumed_after_pause is not None:
+                    log(
+                        f"Graceful reload requested via {GRACEFUL_RELOAD_FLAG_NAME} ({consumed_after_pause}) "
+                        f"before {iid}; exiting cleanly"
+                    )
+                    write_status("RELOAD_REQUESTED", None, pod_id, f"consumed {GRACEFUL_RELOAD_FLAG_NAME}")
+                    return {
+                        "state": "RELOAD_REQUESTED",
+                        "completed": completed,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "bytes_staged": bytes_staged,
+                        "reload_requested": True,
+                    }
+
+                def _on_step_qos_pause(
+                    step_label: str,
+                    budget: StudyNetworkQoSBudget,
+                    _snap: MediaQoSSnapshot,
+                    _iid: str = iid,
+                    _pod: str = pod_id,
+                ) -> None:
+                    log(f"PAUSED_MEDIA_QOS on {_iid} step={step_label}: {budget.reason}")
+                    write_status(
+                        "PAUSED_MEDIA_QOS",
+                        _iid,
+                        _pod,
+                        f"step={step_label}: {budget.reason}",
+                        qos_budget=budget,
+                    )
+
+                write_status("RUNNING", iid, pod_id, f"executing {recipe}", qos_budget=item_budget)
                 t0 = time.time()
                 ok_item, msg_item, sz_bytes = _execute_item(
                     item=item,
@@ -3680,6 +4891,10 @@ def run_conveyor_worker(
                     sandbox=sandbox,
                     max_rate_mbps=max_rate_mbps,
                     supervisor=supervisor,
+                    qos_probe_fn=qos_probe_fn,
+                    qos_sleep_fn=qos_sleep_fn,
+                    on_qos_pause=_on_step_qos_pause,
+                    ignore_blackout=ignore_blackout,
                 )
                 elapsed = round(time.time() - t0, 2)
                 if ok_item:
@@ -4070,6 +5285,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "legacy_active": legacy_svc.stdout.strip() or "inactive",
         "study_cache_root": str(study_root),
         "free_disk_gib": round((st.f_bavail * st.f_frsize) / (1024**3), 2),
+        "media_qos": dataclasses.asdict(solve_study_network_qos(probe_media_qos_snapshot())),
     }
     worker_status: dict[str, Any] | None = None
     if status_path.exists():

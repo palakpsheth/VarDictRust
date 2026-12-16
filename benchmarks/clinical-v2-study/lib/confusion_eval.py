@@ -49,6 +49,7 @@ from lib._conveyor import (
 )
 from lib.caller_arms import ArmInvocation
 from lib.cohort_stager import CohortRow, iter_loso_donor_folds, load_claims_matrix
+from lib.media_qos_bridge import MediaQoSSnapshot, wait_for_media_qos_clear
 from lib.resource_governor import ComputeSlot, ensure_media_backups_only_paths
 
 # Reuse existing pure-stdlib harness comparators & confusion-matrix ratchet directly
@@ -997,6 +998,8 @@ def evaluate_nccn_tier1_biomarker_gate(
     isoform_aliases: Mapping[str, str] | None = None,
     uta_oracle: Callable[[str, int, str, str], dict[str, Any]] | None = None,
     max_nonsymbolic_len: int = 1000,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Evaluate all 11 mandatory NCCN Tier-1 clinical biomarker rows (i)-(xi) on a VCF:
@@ -1101,7 +1104,15 @@ def evaluate_nccn_tier1_biomarker_gate(
         if hit is not None:
             return dict(hit)
         if online_requested:
-            # Online UTA path guarded strictly behind HGVS_UTA_ONLINE=1 + confined SEQREPO_DIR
+            # Online UTA path guarded strictly behind HGVS_UTA_ONLINE=1 + confined SEQREPO_DIR,
+            # paced during media-stack defer_heavy_io and tier3_livetv_or_4k windows.
+            wait_for_media_qos_clear(
+                poll_sec=5.0,
+                max_wait_sec=60.0,
+                block_tiers=("paused_bus_or_backup", "tier3_livetv_or_4k"),
+                probe_fn=qos_probe_fn,
+                sleep_fn=qos_sleep_fn,
+            )
             network_calls += 1
             return None
         return None

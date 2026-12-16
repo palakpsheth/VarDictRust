@@ -23,18 +23,26 @@ from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 from lib._conveyor import (
     CONVEYOR_SCRIPT_PATH,
     REPO_ROOT,
+    MediaQoSSnapshot,
     SingleInstanceLock,
+    StudyNetworkQoSBudget,
     StudySandboxEnv,
     check_statvfs_headroom,
     compute_projected_blackout_sleep,
+    probe_media_qos_snapshot,
     read_mem_available_bytes,
     resolve_cache_paths,
+    solve_study_network_qos,
     validate_media_backups_path,
+    wait_for_media_qos_clear,
 )
 
 WorkloadKind = Literal["short_read", "deep_or_long_read", "aardvark", "plane2a_shard"]
+ComputeTier = Literal["qos_throttled", "baseline", "minimal_sprint"]
 
 MINIMAL_SPRINT_MEM_BYTES = 22 * (1024**3)
+MINIMAL_MODE_SPRINT_MEM_BYTES = 14 * (1024**3)
+COMPUTE_QOS_LOAD_CEILING = 18.0
 LEGACY_ARM_A_TIMEOUT_SEC = 5400
 DEFAULT_BLACKOUT_SLEEP_CAP_SEC = 3 * 3600
 COURTESY_RETRY_CODES = frozenset({3, 4, 5})
@@ -45,22 +53,39 @@ _WORKLOAD_SPECS: dict[
     dict[str, tuple[str, int, tuple[str, ...], str | None]],
 ] = {
     "short_read": {
+        "qos_throttled": ("4G", 2, ("-th", "2"), None),
         "baseline": ("6G", 6, ("-th", "6"), None),
         "minimal_sprint": ("12G", 10, ("-th", "10"), None),
     },
     "deep_or_long_read": {
+        "qos_throttled": ("4G", 2, ("-th", "2"), None),
         "baseline": ("6G", 4, ("-th", "4"), None),
         "minimal_sprint": ("12G", 8, ("-th", "8"), None),
     },
     "aardvark": {
+        "qos_throttled": ("4G", 1, ("--threads", "1"), None),
         "baseline": ("6800M", 2, ("--threads", "2"), None),
         "minimal_sprint": ("12G", 4, ("--threads", "4"), None),
     },
     "plane2a_shard": {
+        "qos_throttled": ("800M", 1, (), "256MB"),
         "baseline": ("1200M", 2, (), "512MB"),
         "minimal_sprint": ("2G", 4, (), "1GB"),
     },
 }
+
+
+def _is_compute_qos_throttled(snap: MediaQoSSnapshot) -> bool:
+    """Return True when active media compute/bus/load contention requires ComputeSlot throttling."""
+    return bool(
+        snap.backup_or_maintenance_lock_active
+        or snap.domain_backup_saturated
+        or snap.load_shed_applied
+        or snap.video_transcode_count > 0
+        or snap.livetv_count > 0
+        or snap.high_bitrate_4k_count > 0
+        or snap.load_1min >= COMPUTE_QOS_LOAD_CEILING
+    )
 
 _SANDBOX_EXPORT_KEYS: tuple[str, ...] = (
     "PATH",
@@ -80,6 +105,8 @@ _SANDBOX_EXPORT_KEYS: tuple[str, ...] = (
     "FONTCONFIG_CACHE",
     "CONDA_PKGS_DIRS",
     "BOTO_CONFIG",
+    "RCLONE_CONFIG",
+    "RCLONE_TEMP_DIR",
     "UV_CACHE_DIR",
     "UV_PYTHON_INSTALL_DIR",
     "UV_TOOL_DIR",
@@ -145,6 +172,12 @@ def ensure_media_backups_only_paths(
                 pass
         sandbox.env[env_key] = str(validated)
 
+    rclone_cfg = validate_media_backups_path(
+        study_root / "xdg_config" / "rclone" / "rclone.conf",
+        label="RCLONE_CONFIG",
+    )
+    sandbox.env["RCLONE_CONFIG"] = str(rclone_cfg)
+    sandbox.env["RCLONE_TEMP_DIR"] = str(sandbox.tmp_dir)
     sandbox.env["RTG_MEM"] = "2G"
 
     venv_bin = str(validate_media_backups_path(study_root / "venv" / "bin", label="VENV_BIN"))
@@ -201,6 +234,7 @@ class ComputeSlot:
         legacy_arm_a: bool = False,
         worker_id: str = "main",
         repo_root: Path | None = None,
+        qos_snapshot: MediaQoSSnapshot | None = None,
     ) -> None:
         if workload not in _WORKLOAD_SPECS:
             raise ValueError(
@@ -217,9 +251,19 @@ class ComputeSlot:
         self.mem_available_bytes: int = (
             read_mem_available_bytes() if mem_available_bytes is None else int(mem_available_bytes)
         )
-        self.tier: Literal["baseline", "minimal_sprint"] = (
-            "minimal_sprint" if self.mem_available_bytes >= MINIMAL_SPRINT_MEM_BYTES else "baseline"
+        self.qos_snapshot: MediaQoSSnapshot = (
+            qos_snapshot if qos_snapshot is not None else probe_media_qos_snapshot()
         )
+        self.qos_budget: StudyNetworkQoSBudget = solve_study_network_qos(self.qos_snapshot)
+        if _is_compute_qos_throttled(self.qos_snapshot):
+            self.tier: ComputeTier = "qos_throttled"
+        elif self.mem_available_bytes >= MINIMAL_SPRINT_MEM_BYTES or (
+            self.qos_snapshot.minimal_mode_active
+            and self.mem_available_bytes >= MINIMAL_MODE_SPRINT_MEM_BYTES
+        ):
+            self.tier = "minimal_sprint"
+        else:
+            self.tier = "baseline"
         mem_max, threads, thread_args, duckdb_mem = _WORKLOAD_SPECS[workload][self.tier]
         self.memory_max: str = mem_max
         self.swap_max: str = "1G"
@@ -313,11 +357,13 @@ class ComputeSlot:
         now_fn: Callable[[], datetime.datetime] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+        qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+        qos_poll_sec: float = 15.0,
     ) -> subprocess.CompletedProcess[Any]:
         """
-        Check projected blackout window (03:35-05:20, capped at 3h) before launching
-        courtesy.sh, retry on rc in (3, 4, 5) with sleep, and enforce 5400s timeout
-        strictly when legacy_arm_a=True.
+        Check projected blackout window (03:35-05:20, capped at 3h) and backup/bus QoS
+        before launching courtesy.sh, retry on rc in (3, 4, 5) with sleep, and enforce
+        5400s timeout strictly when legacy_arm_a=True.
         """
         get_now = now_fn or datetime.datetime.now
         do_sleep = sleep_fn or time.sleep
@@ -336,6 +382,13 @@ class ComputeSlot:
             )
             if overlaps and blackout_sec > 0:
                 do_sleep(min(int(blackout_sec), int(blackout_sleep_cap_sec)))
+
+            wait_for_media_qos_clear(
+                poll_sec=qos_poll_sec,
+                probe_fn=qos_probe_fn,
+                sleep_fn=do_sleep,
+                ignore_blackout=True,
+            )
 
             res = exec_fn(
                 full_cmd,

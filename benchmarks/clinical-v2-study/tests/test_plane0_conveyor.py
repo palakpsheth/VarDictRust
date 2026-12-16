@@ -2197,6 +2197,392 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertFalse((only_cache / "prestage" / "a1_local" / "item_a.bam").exists())
         self.assertTrue((only_cache / "prestage" / "a1_local" / "item_b.bam").is_symlink())
 
+    def test_15_media_qos_downloader_routing_live_aria2_rpc_samtools_clamp_and_graceful_reload(self):
+        cache_root = self.td_path / "qos_conveyor_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root)
+        self.assertIn("XDG_RUNTIME_DIR", sandbox.env)
+        self.assertTrue(sandbox.env["XDG_RUNTIME_DIR"].startswith("/mnt/media_backups/"))
+        self.assertTrue(sandbox.xdg_runtime_dir.is_dir())
+
+        def _snap(**overrides):
+            base = {
+                "state_fresh": True,
+                "state_age_sec": 1.0,
+                "minimal_mode_active": False,
+                "is_video_streaming": False,
+                "audio_only_abs_excluded": False,
+                "remote_video_count": 0,
+                "local_video_count": 0,
+                "livetv_count": 0,
+                "high_bitrate_4k_count": 0,
+                "video_transcode_count": 0,
+                "teamviewer_active": False,
+                "load_1min": 1.0,
+                "load_shed_applied": False,
+                "domain_backup_saturated": False,
+                "domain_backup_util_pct": 0.0,
+                "domain_backup_total_mb_s": 0.0,
+                "backup_or_maintenance_lock_active": False,
+                "in_maintenance_blackout": False,
+            }
+            base.update(overrides)
+            return self.mod.MediaQoSSnapshot(**base)
+
+        # (a) gs:// URL under throttled tier MUST route via normalize_gcs_to_https_url to capped curl/aria2c,
+        #     NEVER invoking unthrottled gsutil! Under minimal_sprint, gsutil IS allowed.
+        sup = self.mod.ProcessGroupSupervisor()
+        seen_gs_cmds: list[list[str]] = []
+
+        def fake_sup_run(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            seen_gs_cmds.append(cl)
+            if "-o" in cl:
+                out_tok = cl[cl.index("-o") + 1]
+                out_p = pathlib.Path(cl[cl.index("-d") + 1]) / out_tok if "-d" in cl else pathlib.Path(out_tok)
+                out_p.write_bytes(b"CAPPED_GCS_PAYLOAD")
+            elif len(cl) >= 4 and cl[2] == "cp":
+                pathlib.Path(cl[-1]).write_bytes(b"GSUTIL_MINIMAL_PAYLOAD")
+            return subprocess.CompletedProcess(cl, 0, "", "")
+
+        gs_part_throttled = sandbox.tmp_dir / "gcs_throttled.part"
+        real_which = shutil.which
+        with mock.patch.object(sup, "run", side_effect=fake_sup_run), mock.patch.object(
+            self.mod.shutil, "which", side_effect=lambda name, path=None: None if name == "aria2c" else real_which(name, path=path)
+        ):
+            ok_g1, msg_g1 = self.mod.download_single_url(
+                url="gs://test-bucket/sample.bam.bai",
+                part_path=gs_part_throttled,
+                max_rate_mbps=50,
+                env=sandbox.env,
+                supervisor=sup,
+                qos_probe_fn=lambda: _snap(is_video_streaming=True, remote_video_count=2),  # tier2: 5M
+            )
+        self.assertTrue(ok_g1, msg_g1)
+        self.assertEqual(len(seen_gs_cmds), 1)
+        self.assertFalse(any("gsutil" in tok for tok in seen_gs_cmds[0]), f"gsutil bypassed QoS: {seen_gs_cmds[0]}")
+        self.assertIn("https://storage.googleapis.com/test-bucket/sample.bam.bai", seen_gs_cmds[0])
+        self.assertIn("--limit-rate", seen_gs_cmds[0])
+        self.assertEqual(seen_gs_cmds[0][seen_gs_cmds[0].index("--limit-rate") + 1], "5M")
+
+        seen_gs_cmds.clear()
+        gs_part_minimal = sandbox.tmp_dir / "gcs_minimal.part"
+        with mock.patch.object(sup, "run", side_effect=fake_sup_run):
+            ok_g2, msg_g2 = self.mod.download_single_url(
+                url="gs://test-bucket/sample.bam.bai",
+                part_path=gs_part_minimal,
+                max_rate_mbps=50,
+                env=sandbox.env,
+                supervisor=sup,
+                qos_probe_fn=lambda: _snap(minimal_mode_active=True),
+            )
+        self.assertTrue(ok_g2, msg_g2)
+        self.assertTrue(any("gsutil" in tok for tok in seen_gs_cmds[0]), f"Expected gsutil under minimal_sprint: {seen_gs_cmds[0]}")
+
+        # (b) Real aria2c live mid-download JSON-RPC rate throttle with 0600 conf in xdg_runtime & zero CLI secret
+        aria2_bin = shutil.which("aria2c", path=sandbox.env.get("PATH"))
+        self.assertIsNotNone(aria2_bin, "Expected aria2c binary in StudySandboxEnv PATH")
+        payload_bytes = self.na12878_bam.read_bytes() * 4  # Real sequencing BAM bytes (~160+ KiB)
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+        class _PacedStreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload_bytes)))
+                self.send_header("Accept-Ranges", "none")
+                self.end_headers()
+                chunk_sz = max(1024, len(payload_bytes) // 8)
+                for off in range(0, len(payload_bytes), chunk_sz):
+                    self.wfile.write(payload_bytes[off : off + chunk_sz])
+                    self.wfile.flush()
+                    time.sleep(0.12)
+
+        probe_calls = [0]
+        seen_aria_argv: list[list[str]] = []
+        seen_conf_modes: list[int] = []
+        seen_conf_paths: list[pathlib.Path] = []
+        seen_rpc_updates: list[tuple[str, object]] = []
+
+        orig_popen = sup.popen
+        orig_rpc = self.mod._aria2_jsonrpc_call
+
+        def spy_popen(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            seen_aria_argv.append(cl)
+            for tok in cl:
+                if tok.startswith("--conf-path="):
+                    cp = pathlib.Path(tok.split("=", 1)[1])
+                    seen_conf_paths.append(cp)
+                    if cp.exists():
+                        seen_conf_modes.append(os.stat(cp).st_mode & 0o777)
+            return orig_popen(cmd, **kwargs)
+
+        def spy_rpc(rpc_port, rpc_secret, method, params=(), timeout_sec=2.0):
+            res = orig_rpc(rpc_port, rpc_secret, method, params=params, timeout_sec=timeout_sec)
+            if method == "aria2.changeGlobalOption" and res is not None:
+                seen_rpc_updates.append((method, params))
+            return res
+
+        def dynamic_qos_probe():
+            probe_calls[0] += 1
+            if probe_calls[0] <= 1:
+                return _snap()  # normal_idle -> starts at 25M
+            return _snap(is_video_streaming=True, livetv_count=1)  # spike mid-download -> live throttle to 2M!
+
+        aria_part = sandbox.tmp_dir / "live_aria2_qos.part"
+        with _ReusableHTTPServer(("127.0.0.1", 0), _PacedStreamHandler) as httpd:
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            try:
+                with mock.patch.object(sup, "popen", side_effect=spy_popen), mock.patch.object(
+                    self.mod, "_aria2_jsonrpc_call", side_effect=spy_rpc
+                ):
+                    ok_ar, msg_ar = self.mod.download_single_url(
+                        url=f"http://127.0.0.1:{port}/na12878_chunked.bam",
+                        part_path=aria_part,
+                        max_rate_mbps=50,
+                        env=sandbox.env,
+                        supervisor=sup,
+                        qos_probe_fn=dynamic_qos_probe,
+                        qos_poll_sec=0.1,
+                        qos_cooldown_sec=45.0,
+                        allow_loopback_aria2=True,
+                    )
+            finally:
+                httpd.shutdown()
+
+        self.assertTrue(ok_ar, msg_ar)
+        self.assertEqual(hashlib.sha256(aria_part.read_bytes()).hexdigest(), payload_sha)
+        self.assertEqual(len(seen_aria_argv), 1)
+        aria_argv = seen_aria_argv[0]
+        # Zero --rpc-secret leak in argv; initial limit clamped to 25M (normal_idle)
+        self.assertFalse(any("rpc-secret" in tok for tok in aria_argv), f"Secret leaked in argv: {aria_argv}")
+        self.assertIn("--max-overall-download-limit=25M", aria_argv)
+        self.assertEqual(len(seen_conf_paths), 1)
+        self.assertEqual(seen_conf_paths[0].parent, sandbox.xdg_runtime_dir)
+        self.assertEqual(seen_conf_modes, [0o600], f"Expected 0600 conf permissions, got {seen_conf_modes}")
+        self.assertFalse(seen_conf_paths[0].exists(), "Temporary aria2 RPC conf must be unlinked in finally")
+        self.assertTrue(
+            any(
+                isinstance(p, (list, tuple)) and p and p[0] == {"max-overall-download-limit": "2M"}
+                for _m, p in seen_rpc_updates
+            ),
+            f"Expected live aria2.changeGlobalOption -> 2M update, observed: {seen_rpc_updates}",
+        )
+
+        # (c) slice_bam_exome_to_cram & stage_per_contig_https_cram: wait_for_media_qos_clear + -@ 1 clamp + nice/ionice
+        slice_snaps = iter([_snap(domain_backup_saturated=True), _snap(is_video_streaming=True, livetv_count=1)])
+        slice_sleeps: list[float] = []
+        slice_cmds: list[list[str]] = []
+
+        def fake_slice_run(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            if "-o" in cl:
+                op = pathlib.Path(cl[cl.index("-o") + 1])
+                op.write_bytes(b"CRAM")
+                pathlib.Path(str(op) + ".crai").write_bytes(b"CRAI")
+            return subprocess.CompletedProcess(cl, 0, "", "")
+
+        with mock.patch.object(sup, "run", side_effect=fake_slice_run):
+            ok_sl, msg_sl = self.mod.slice_bam_exome_to_cram(
+                bam_source="https://example.org/x.bam",
+                bai_path=self.td_path / "x.bai",
+                bed_path=self.td_path / "x.bed",
+                ref_fasta=self.hs37d5_fa,
+                out_cram=self.td_path / "sliced_qos.cram",
+                env=sandbox.env,
+                supervisor=sup,
+                cmd_recorder=slice_cmds,
+                qos_probe_fn=lambda: next(slice_snaps),
+                qos_sleep_fn=slice_sleeps.append,
+            )
+        self.assertTrue(ok_sl, msg_sl)
+        self.assertEqual(len(slice_sleeps), 1)
+        self.assertEqual(len(slice_cmds), 1)
+        scmd = slice_cmds[0]
+        self.assertIn("-@", scmd)
+        self.assertEqual(scmd[scmd.index("-@") + 1], "1")
+        self.assertTrue(any(os.path.basename(tok) == "nice" for tok in scmd), scmd)
+        self.assertTrue(any(os.path.basename(tok) == "ionice" for tok in scmd), scmd)
+
+        pc_snaps = iter(
+            [
+                _snap(backup_or_maintenance_lock_active=True),
+                _snap(is_video_streaming=True, livetv_count=1),
+                _snap(is_video_streaming=True, livetv_count=1),
+            ]
+        )
+        pc_sleeps: list[float] = []
+        pc_cmds: list[list[str]] = []
+
+        def fake_pc_dl(url, part_path, **kwargs):
+            part_path.parent.mkdir(parents=True, exist_ok=True)
+            part_path.write_bytes(b"CRAI")
+            return True, "OK"
+
+        def fake_pc_run(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            pc_cmds.append(cl)
+            if "-o" in cl:
+                op = pathlib.Path(cl[cl.index("-o") + 1])
+                op.write_bytes(b"CRAM")
+                pathlib.Path(str(op) + ".crai").write_bytes(b"CRAI")
+            return subprocess.CompletedProcess(cl, 0, "", "")
+
+        with mock.patch.object(self.mod, "download_single_url", side_effect=fake_pc_dl), mock.patch.object(
+            sup, "run", side_effect=fake_pc_run
+        ), mock.patch.object(self.mod, "validate_cram_or_bam", return_value=(True, "OK")):
+            ok_pc, msg_pc, _sz = self.mod.stage_per_contig_https_cram(
+                item={"contigs": ["chr1"]},
+                urls=["https://example.org/wgs.cram"],
+                ref_fa=self.hs37d5_fa,
+                expected_sq_md5=None,
+                dest_path=self.td_path / "pc_qos.cram",
+                work_dir=sandbox.tmp_dir / "pc_qos_work",
+                max_rate_mbps=50,
+                env=sandbox.env,
+                supervisor=sup,
+                qos_probe_fn=lambda: next(pc_snaps, _snap(is_video_streaming=True, livetv_count=1)),
+                qos_sleep_fn=pc_sleeps.append,
+            )
+        self.assertTrue(ok_pc, msg_pc)
+        self.assertGreaterEqual(len(pc_sleeps), 1)
+        self.assertEqual(pc_cmds[0][pc_cmds[0].index("-@") + 1], "1")
+        self.assertTrue(any(os.path.basename(tok) == "nice" for tok in pc_cmds[0]))
+        self.assertTrue(any(os.path.basename(tok) == "ionice" for tok in pc_cmds[0]))
+
+        # (d) execute_serialized_steps inter-step PAUSED_MEDIA_QOS yield
+        step_snaps = iter([_snap(), _snap(domain_backup_saturated=True), _snap()])
+        step_sleeps: list[float] = []
+        step_pauses: list[tuple[str, str]] = []
+        ok_st, msg_st = self.mod.execute_serialized_steps(
+            [
+                self.mod.PipelineStep(label="step1", argv=("true",)),
+                self.mod.PipelineStep(label="step2", argv=("true",)),
+            ],
+            work_dir=sandbox.tmp_dir / "step_qos_work",
+            env=sandbox.env,
+            supervisor=sup,
+            qos_probe_fn=lambda: next(step_snaps),
+            qos_sleep_fn=step_sleeps.append,
+            on_qos_pause=lambda lbl, b, _s: step_pauses.append((lbl, b.tier)),
+        )
+        self.assertTrue(ok_st, msg_st)
+        self.assertEqual(len(step_sleeps), 1)
+        self.assertEqual(step_pauses, [("step2", "paused_bus_or_backup")])
+
+        # (e) run_conveyor_worker: PAUSED_MEDIA_QOS between items + plane0_graceful_reload.flag clean exit
+        worker_cache = self.td_path / "qos_worker_cache"
+        worker_cache.mkdir(parents=True, exist_ok=True)
+        w_manifest = worker_cache / "qos_worker_manifest.json"
+        w_manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "min_free_gb": 0.001,
+                    "min_avail_mem_gb": 0.01,
+                    "blackout_window_local": {"start": "03:35", "end": "05:20"},
+                    "prebake_pods": ["P1"],
+                    "references": {
+                        "GRCh38.d1.vd1": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                        "GRCh38_GIABv3": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                        "GRCh38.d1.vd1_plus_IS_decoys": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                        "hs37d5": {"fasta_path": str(self.hs37d5_fa), "expected_sq_md5_subset": {}},
+                    },
+                    "items": [
+                        {
+                            "id": "ITEM_1",
+                            "pod_id": "P1",
+                            "dataset_id": "C01-D1",
+                            "retain_until_pod": "P1",
+                            "transform_recipe": "INPLACE_SYMLINK",
+                            "source_path": str(self.na12878_bam),
+                            "dest": "a1_local/item1.bam",
+                            "est_dest_bytes": 100,
+                            "est_tmp_bytes": 0,
+                            "est_duration_sec": 1,
+                        },
+                        {
+                            "id": "ITEM_2",
+                            "pod_id": "P1",
+                            "dataset_id": "C01-D2",
+                            "retain_until_pod": "P1",
+                            "transform_recipe": "INPLACE_SYMLINK",
+                            "source_path": str(self.l861q_bam),
+                            "dest": "a1_local/item2.bam",
+                            "est_dest_bytes": 100,
+                            "est_tmp_bytes": 0,
+                            "est_duration_sec": 1,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        worker_snaps = iter([_snap(domain_backup_saturated=True), _snap(), _snap()])
+        worker_sleeps: list[float] = []
+        reload_flag = worker_cache / "prestage" / self.mod.GRACEFUL_RELOAD_FLAG_NAME
+        orig_exec_item = self.mod._execute_item
+
+        def exec_then_request_reload(**kwargs):
+            res = orig_exec_item(**kwargs)
+            if kwargs["item"]["id"] == "ITEM_1":
+                reload_flag.write_text("reload\n", encoding="ascii")
+            return res
+
+        with mock.patch.object(self.mod, "_execute_item", side_effect=exec_then_request_reload):
+            w_res = self.mod.run_conveyor_worker(
+                cache_dir=worker_cache,
+                manifest_path=w_manifest,
+                min_free_gb=0.001,
+                min_avail_mem_gb=0.01,
+                ignore_blackout=True,
+                qos_probe_fn=lambda: next(worker_snaps, _snap()),
+                qos_sleep_fn=worker_sleeps.append,
+            )
+        self.assertGreaterEqual(len(worker_sleeps), 1, "Expected PAUSED_MEDIA_QOS yield before ITEM_1")
+        self.assertEqual(w_res["state"], "RELOAD_REQUESTED")
+        self.assertEqual(w_res["completed"], 1)
+        self.assertTrue((worker_cache / "prestage" / "a1_local" / "item1.bam").is_symlink())
+        self.assertFalse((worker_cache / "prestage" / "a1_local" / "item2.bam").exists())
+        self.assertFalse(reload_flag.exists(), "Graceful reload flag must be unlinked after clean exit")
+        log_txt = (worker_cache / "prestage" / "logs" / "plane0_conveyor.log").read_text(encoding="utf-8")
+        self.assertIn("PAUSED_MEDIA_QOS", log_txt)
+        self.assertIn("plane0_graceful_reload.flag", log_txt)
+
+        # (f) ensure_csra_refseq_cache honors wait_for_media_qos_clear and clamps max_rate_mbps to QoS budget
+        rs_snaps = iter([_snap(domain_backup_saturated=True), _snap(is_video_streaming=True, remote_video_count=2)])
+        rs_sleeps: list[float] = []
+        rs_rates: list[int] = []
+
+        def fake_rs_dl(urls, tmp_dir, dest_name, max_rate_mbps=50, **kwargs):
+            rs_rates.append(int(max_rate_mbps))
+            p = pathlib.Path(tmp_dir) / f"{dest_name}.part"
+            p.write_bytes(b"VDB_OK")
+            return True, p, "OK"
+
+        dummy_sra = self.td_path / "dummy_qos.sra"
+        dummy_sra.write_bytes(b"SRA")
+        with mock.patch.object(self.mod, "extract_csra_refseq_ids", return_value=["CM000663.1"]), mock.patch.object(
+            self.mod, "download_with_mirrors", side_effect=fake_rs_dl
+        ), mock.patch.object(self.mod.shutil, "which", return_value=None):
+            ok_rs, msg_rs = self.mod.ensure_csra_refseq_cache(
+                sra_path=dummy_sra,
+                sandbox=sandbox,
+                work_dir=sandbox.tmp_dir / "rs_qos_work",
+                max_rate_mbps=50,
+                env=sandbox.env,
+                supervisor=sup,
+                qos_probe_fn=lambda: next(rs_snaps, _snap(is_video_streaming=True, remote_video_count=2)),
+                qos_sleep_fn=rs_sleeps.append,
+            )
+        self.assertTrue(ok_rs, msg_rs)
+        self.assertEqual(len(rs_sleeps), 1)
+        self.assertEqual(rs_rates, [5])
+
 
 if __name__ == "__main__":
     unittest.main()

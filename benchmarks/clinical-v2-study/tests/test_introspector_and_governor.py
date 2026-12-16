@@ -631,3 +631,154 @@ def test_conftest_zero_spill_redirects_tmp_path_under_media_backups(tmp_path: pa
         )
         assert str(pathlib.Path(tempfile.gettempdir()).resolve()).startswith("/mnt/media_backups/")
 
+
+# ---------------------------------------------------------------------------
+# Task R1: ComputeSlot QoS throttling, minimal_mode_active promotion, & bridge exports
+# ---------------------------------------------------------------------------
+
+
+def test_conveyor_reexports_media_qos_symbols() -> None:
+    for sym in (
+        "QoSTier",
+        "MediaQoSSnapshot",
+        "StudyNetworkQoSBudget",
+        "probe_media_qos_snapshot",
+        "solve_study_network_qos",
+        "QoSHysteresisController",
+        "wait_for_media_qos_clear",
+    ):
+        assert hasattr(_conveyor, sym), f"lib._conveyor missing QoS re-export: {sym}"
+
+
+def test_compute_slot_qos_throttled_and_minimal_mode_active_promotion(
+    media_tmp_cache: pathlib.Path,
+) -> None:
+    gib = 1024**3
+    snap_cls = _conveyor.MediaQoSSnapshot
+
+    def _snap(**overrides: object):
+        base: dict[str, object] = {
+            "state_fresh": True,
+            "state_age_sec": 1.0,
+            "minimal_mode_active": False,
+            "is_video_streaming": False,
+            "audio_only_abs_excluded": False,
+            "remote_video_count": 0,
+            "local_video_count": 0,
+            "livetv_count": 0,
+            "high_bitrate_4k_count": 0,
+            "video_transcode_count": 0,
+            "teamviewer_active": False,
+            "load_1min": 2.0,
+            "load_shed_applied": False,
+            "domain_backup_saturated": False,
+            "domain_backup_util_pct": 0.0,
+            "domain_backup_total_mb_s": 0.0,
+            "backup_or_maintenance_lock_active": False,
+            "in_maintenance_blackout": False,
+        }
+        base.update(overrides)
+        return snap_cls(**base)
+
+    # 1. Compute contention (transcode / Live TV / load_shed / DOMAIN_BACKUP saturated / backup lock / load>=18)
+    #    forces tier == "qos_throttled" across ALL 4 workloads even when 24 GiB RAM + minimal_mode_active!
+    throttled_expected = {
+        "short_read": ("4G", 2, ["-th", "2"], None),
+        "deep_or_long_read": ("4G", 2, ["-th", "2"], None),
+        "aardvark": ("4G", 1, ["--threads", "1"], None),
+        "plane2a_shard": ("800M", 1, [], "256MB"),
+    }
+    for workload, exp in throttled_expected.items():
+        slot_th = ComputeSlot(
+            media_tmp_cache,
+            workload=workload,  # type: ignore[arg-type]
+            est_min=15,
+            mem_available_bytes=24 * gib,
+            worker_id="qos_th",
+            repo_root=REPO_ROOT,
+            qos_snapshot=_snap(minimal_mode_active=True, video_transcode_count=1),
+        )
+        assert slot_th.tier == "qos_throttled"
+        assert slot_th.memory_max == exp[0]
+        assert slot_th.threads == exp[1]
+        assert slot_th.thread_args == exp[2]
+        assert slot_th.duckdb_memory_limit == exp[3]
+
+    for trigger_kwargs in (
+        {"domain_backup_saturated": True},
+        {"backup_or_maintenance_lock_active": True},
+        {"load_shed_applied": True},
+        {"livetv_count": 1, "is_video_streaming": True},
+        {"high_bitrate_4k_count": 1, "is_video_streaming": True},
+        {"load_1min": 19.5},
+    ):
+        slot_trig = ComputeSlot(
+            media_tmp_cache,
+            workload="short_read",
+            mem_available_bytes=24 * gib,
+            worker_id="qos_trig",
+            repo_root=REPO_ROOT,
+            qos_snapshot=_snap(**trigger_kwargs),
+        )
+        assert slot_trig.tier == "qos_throttled", f"Expected qos_throttled for {trigger_kwargs}"
+
+    # 2. minimal_mode_active promotion at 16 GiB (>= 14 GiB floor, < 22 GiB default threshold),
+    #    while safely staying "baseline" at 8 GiB to avoid 12G memcg OOM.
+    slot_16g_normal = ComputeSlot(
+        media_tmp_cache,
+        workload="short_read",
+        mem_available_bytes=16 * gib,
+        worker_id="w16n",
+        repo_root=REPO_ROOT,
+        qos_snapshot=_snap(minimal_mode_active=False),
+    )
+    assert slot_16g_normal.tier == "baseline"
+
+    slot_16g_minimal = ComputeSlot(
+        media_tmp_cache,
+        workload="short_read",
+        mem_available_bytes=16 * gib,
+        worker_id="w16m",
+        repo_root=REPO_ROOT,
+        qos_snapshot=_snap(minimal_mode_active=True),
+    )
+    assert slot_16g_minimal.tier == "minimal_sprint"
+    assert slot_16g_minimal.threads == 10
+    assert slot_16g_minimal.memory_max == "12G"
+
+    slot_8g_minimal = ComputeSlot(
+        media_tmp_cache,
+        workload="short_read",
+        mem_available_bytes=8 * gib,
+        worker_id="w8m",
+        repo_root=REPO_ROOT,
+        qos_snapshot=_snap(minimal_mode_active=True),
+    )
+    assert slot_8g_minimal.tier == "baseline"
+
+    # 3. TeamViewer + Audiobookshelf audio-only MUST NOT force ComputeSlot into qos_throttled
+    slot_tv_abs = ComputeSlot(
+        media_tmp_cache,
+        workload="short_read",
+        mem_available_bytes=8 * gib,
+        worker_id="wtv",
+        repo_root=REPO_ROOT,
+        qos_snapshot=_snap(teamviewer_active=True, audio_only_abs_excluded=True),
+    )
+    assert slot_tv_abs.tier == "baseline"
+
+    # 4. ComputeSlot.run() yields while backup lock / DOMAIN_BACKUP saturation active
+    run_snaps = iter([_snap(backup_or_maintenance_lock_active=True), _snap()])
+    run_sleeps: list[float] = []
+    res = slot_tv_abs.run(
+        ["echo", "ok"],
+        now_fn=lambda: datetime.datetime(2026, 12, 15, 14, 0, 0),
+        sleep_fn=run_sleeps.append,
+        runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+        qos_probe_fn=lambda: next(run_snaps),
+        qos_poll_sec=3.0,
+    )
+    assert res.returncode == 0
+    assert run_sleeps == [3.0]
+
+
