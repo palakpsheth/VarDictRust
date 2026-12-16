@@ -193,7 +193,7 @@ Archived bundles include the primary file plus all generated sidecars (`.crai`, 
 
 - **VDB cSRA `refseq` cache (`159` objects):** `$STUDY_CACHE_DIR/ncbi/public/refseq/` synced to `clinical-v2-study/ncbi/public/refseq`.
 - **Harvested `G1`–`G4` goldens:** `$STUDY_CACHE_DIR/goldens/` synced to `clinical-v2-study/goldens`.
-- **Versioned run outputs:** `$STUDY_CACHE_DIR/runs/<engine_tag>/` synced to `clinical-v2-study/runs/<engine_tag>`.
+- **Versioned run outputs:** `$STUDY_CACHE_DIR/runs/<engine_tag>/` synced to `clinical-v2-study/runs/<engine_tag>` (when `--engine-tag` is omitted, `--stage drive-sync` pushes `$RESULTS_DIR` to `clinical-v2-study/runs/default-results`; an explicit `--results-dir` override is honored when set).
 
 **Security, quota, pod lifecycle, and FUSE guardrails:**
 

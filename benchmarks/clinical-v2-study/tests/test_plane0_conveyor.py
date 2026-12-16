@@ -2583,6 +2583,286 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(len(rs_sleeps), 1)
         self.assertEqual(rs_rates, [5])
 
+    def test_r5_fixes_minimal_mode_post_actions_aria2_fallback_sigkill_and_direct_cram(self):
+        """Regression tests for CRIT-2, IMP-3, IMP-7, and MIN-9 in scripts/plane0_conveyor.py."""
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "r5_cache", materialize=True)
+        sup = self.mod.ProcessGroupSupervisor()
+
+        def _snap(**overrides):
+            base = {
+                "state_fresh": True,
+                "state_age_sec": 1.0,
+                "minimal_mode_active": False,
+                "is_video_streaming": False,
+                "audio_only_abs_excluded": False,
+                "remote_video_count": 0,
+                "local_video_count": 0,
+                "livetv_count": 0,
+                "high_bitrate_4k_count": 0,
+                "video_transcode_count": 0,
+                "teamviewer_active": False,
+                "load_1min": 1.0,
+                "load_shed_applied": False,
+                "domain_backup_saturated": False,
+                "domain_backup_util_pct": 0.0,
+                "domain_backup_total_mb_s": 0.0,
+                "backup_or_maintenance_lock_active": False,
+                "in_maintenance_blackout": False,
+            }
+            base.update(overrides)
+            return self.mod.MediaQoSSnapshot(**base)
+
+        # (1) CRIT-2: _probe_minimal_mode_active strictly honors active=False & exited_at
+        f_inactive = self.td_path / "r5_min_inactive.json"
+        f_inactive.write_text(json.dumps({"active": False, "entered_at": 1700000000}), encoding="utf-8")
+        self.assertFalse(self.mod._probe_minimal_mode_active((f_inactive,)))
+        f_exited = self.td_path / "r5_min_exited.json"
+        f_exited.write_text(json.dumps({"entered_at": 1700000000, "exited_at": 1700003600}), encoding="utf-8")
+        self.assertFalse(self.mod._probe_minimal_mode_active((f_exited,)))
+        f_legacy = self.td_path / "r5_min_legacy.json"
+        f_legacy.write_text(json.dumps({"entered_at": 1700000000}), encoding="utf-8")
+        self.assertTrue(self.mod._probe_minimal_mode_active((f_inactive, f_legacy)))
+
+        # (2) IMP-3: _verify_post_action_outputs validates liftover_bed, merge_exome_plus_drivers_bed,
+        #     and normalize_colo829_sv_truth (.vcf.gz gzip magic + non-empty .tbi), and
+        #     _normalize_colo829_sv_truth fails closed on bcftools index failure
+        empty_bed = self.td_path / "empty_lifted.bed"
+        empty_bed.write_bytes(b"")
+        for pa in ("liftover_bed", "merge_exome_plus_drivers_bed"):
+            ok_pa, _ = self.mod._verify_post_action_outputs(empty_bed, {"post_action": pa})
+            self.assertFalse(ok_pa)
+        nonempty_bed = self.td_path / "ok_lifted.bed"
+        nonempty_bed.write_text("chr1\t0\t10\n", encoding="ascii")
+        for pa in ("liftover_bed", "merge_exome_plus_drivers_bed"):
+            ok_pa, _ = self.mod._verify_post_action_outputs(nonempty_bed, {"post_action": pa})
+            self.assertTrue(ok_pa)
+
+        sv_vcf = self.td_path / "colo829.norm.vcf.gz"
+        sv_vcf.write_bytes(b"NOT-GZIP-MAGIC")
+        ok_bad_gz, msg_bad_gz = self.mod._verify_post_action_outputs(
+            sv_vcf, {"post_action": "normalize_colo829_sv_truth"}
+        )
+        self.assertFalse(ok_bad_gz)
+        self.assertIn("gzip", msg_bad_gz.lower())
+
+        with gzip.open(sv_vcf, "wb") as gfh:
+            gfh.write(b"##fileformat=VCFv4.2\n")
+        ok_no_tbi, msg_no_tbi = self.mod._verify_post_action_outputs(
+            sv_vcf, {"post_action": "normalize_colo829_sv_truth"}
+        )
+        self.assertFalse(ok_no_tbi)
+        self.assertIn("tbi", msg_no_tbi.lower())
+
+        pathlib.Path(f"{sv_vcf}.tbi").write_bytes(b"TBI-OK")
+        ok_sv, _ = self.mod._verify_post_action_outputs(sv_vcf, {"post_action": "normalize_colo829_sv_truth"})
+        self.assertTrue(ok_sv)
+
+        src_sv = self.td_path / "src_colo829.vcf"
+        src_sv.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", encoding="ascii")
+        fail_dest_vcf = self.td_path / "colo829_idx_fail.vcf.gz"
+
+        def fake_sv_run(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            if "liftOver" in cl[0]:
+                pathlib.Path(cl[3]).write_text("", encoding="ascii")
+                return subprocess.CompletedProcess(cl, 0, "", "")
+            if len(cl) >= 2 and cl[1] == "sort":
+                out_p = pathlib.Path(cl[cl.index("-o") + 1])
+                with gzip.open(out_p, "wb") as gfh:
+                    gfh.write(b"##fileformat=VCFv4.2\n")
+                return subprocess.CompletedProcess(cl, 0, "", "")
+            if len(cl) >= 2 and cl[1] == "index":
+                return subprocess.CompletedProcess(cl, 1, "", "tabix failed")
+            return subprocess.CompletedProcess(cl, 0, "", "")
+
+        sv_work = sandbox.tmp_dir / "sv_fail_work"
+        sv_work.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(sup, "run", side_effect=fake_sv_run):
+            ok_idx_fail, msg_idx_fail = self.mod._normalize_colo829_sv_truth(
+                src_vcf=src_sv,
+                dest_vcf=fail_dest_vcf,
+                item={},
+                references={},
+                study_cache_root=sandbox.study_cache_root,
+                prestage_dir=sandbox.prestage_dir,
+                work_dir=sv_work,
+                env=sandbox.env,
+                supervisor=sup,
+            )
+        self.assertFalse(ok_idx_fail)
+        self.assertIn("bcftools index failed", msg_idx_fail)
+        self.assertFalse(fail_dest_vcf.exists(), "Failed bcftools index must not promote dest_vcf")
+
+        # (3) IMP-7: aria2c -> curl fallback re-checks wait_for_media_qos_clear AND honors tightened qos_ctrl rate
+        fb_snaps = iter(
+            [
+                _snap(),  # initial probe: normal_idle -> 25M
+                _snap(domain_backup_saturated=True),  # fallback wait yields!
+                _snap(is_video_streaming=True, livetv_count=1),  # fallback resumes at tier3 -> 2M
+            ]
+        )
+        fb_sleeps: list[float] = []
+        curl_cmds: list[list[str]] = []
+
+        def fake_aria2_fail(**kwargs):
+            return False, "simulated aria2c failure"
+
+        def fake_curl_run(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            curl_cmds.append(cl)
+            out_p = pathlib.Path(cl[cl.index("-o") + 1])
+            out_p.write_bytes(b"CURL-OK")
+            return subprocess.CompletedProcess(cl, 0, "", "")
+
+        with mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/aria2c"), mock.patch.object(
+            self.mod, "_run_aria2_with_live_qos", side_effect=fake_aria2_fail
+        ), mock.patch.object(sup, "run", side_effect=fake_curl_run):
+            ok_fb, msg_fb = self.mod.download_single_url(
+                url="https://example.org/payload.bin",
+                part_path=sandbox.tmp_dir / "fb_test.part",
+                max_rate_mbps=50,
+                env=sandbox.env,
+                supervisor=sup,
+                qos_probe_fn=lambda: next(fb_snaps, _snap(is_video_streaming=True, livetv_count=1)),
+                qos_sleep_fn=fb_sleeps.append,
+                ignore_blackout=True,
+            )
+        self.assertTrue(ok_fb, msg_fb)
+        self.assertEqual(len(fb_sleeps), 1, "Fallback curl must yield on paused_bus_or_backup via wait_for_media_qos_clear")
+        self.assertEqual(len(curl_cmds), 1)
+        self.assertEqual(
+            curl_cmds[0][curl_cmds[0].index("--limit-rate") + 1],
+            "2M",
+            f"Expected tightened 2M fallback rate, got {curl_cmds[0]}",
+        )
+
+        # Also verify live qos_ctrl hysteresis rate is honored on fallback even if fallback probe relaxes to normal_idle
+        hyst_curl_cmds: list[list[str]] = []
+
+        def fake_aria2_tighten_then_fail(**kwargs):
+            kwargs["qos_ctrl"].update(
+                self.mod.solve_study_network_qos(_snap(is_video_streaming=True, livetv_count=1))
+            )
+            return False, "simulated aria2c failure after mid-download tighten"
+
+        def fake_hyst_curl_run(cmd, **kwargs):
+            cl = [str(x) for x in cmd]
+            hyst_curl_cmds.append(cl)
+            out_p = pathlib.Path(cl[cl.index("-o") + 1])
+            out_p.write_bytes(b"CURL-HYST-OK")
+            return subprocess.CompletedProcess(cl, 0, "", "")
+
+        with mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/aria2c"), mock.patch.object(
+            self.mod, "_run_aria2_with_live_qos", side_effect=fake_aria2_tighten_then_fail
+        ), mock.patch.object(sup, "run", side_effect=fake_hyst_curl_run):
+            ok_hyst, msg_hyst = self.mod.download_single_url(
+                url="https://example.org/payload2.bin",
+                part_path=sandbox.tmp_dir / "fb_hyst.part",
+                max_rate_mbps=50,
+                env=sandbox.env,
+                supervisor=sup,
+                qos_probe_fn=lambda: _snap(),  # normal_idle (25M) before & at fallback
+                qos_cooldown_sec=45.0,
+                ignore_blackout=True,
+            )
+        self.assertTrue(ok_hyst, msg_hyst)
+        self.assertEqual(
+            hyst_curl_cmds[0][hyst_curl_cmds[0].index("--limit-rate") + 1],
+            "2M",
+            f"Expected hysteresis-held 2M fallback rate, got {hyst_curl_cmds[0]}",
+        )
+
+        # (4) IMP-7: _run_aria2_with_live_qos finally escalates SIGTERM -> SIGKILL on stubborn child
+        class _StubbornProc:
+            def __init__(self):
+                self.pid = 424242
+                self.returncode = None
+                self.stderr = io.StringIO("")
+                self._wait_calls = 0
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                self._wait_calls += 1
+                if self._wait_calls == 1:
+                    raise subprocess.TimeoutExpired("aria2c", timeout or 2.0)
+                return -9
+
+        stubborn = _StubbornProc()
+        sent_signals: list[tuple[int, int]] = []
+
+        def fake_killpg(pgid, sig):
+            sent_signals.append((pgid, int(sig)))
+
+        def raise_mid_loop(*args, **kwargs):
+            raise RuntimeError("abort to trigger finally")
+
+        qos_ctrl = self.mod.QoSHysteresisController(cooldown_sec=45.0)
+        with mock.patch.object(sup, "popen", return_value=stubborn), mock.patch.object(
+            self.mod.os, "getpgid", return_value=424242
+        ), mock.patch.object(self.mod.os, "killpg", side_effect=fake_killpg), mock.patch.object(
+            self.mod.time, "sleep", side_effect=raise_mid_loop
+        ):
+            with self.assertRaises(RuntimeError):
+                self.mod._run_aria2_with_live_qos(
+                    aria2_bin="aria2c",
+                    url="https://example.org/x.bin",
+                    part_path=sandbox.tmp_dir / "stubborn.part",
+                    conns="1",
+                    initial_rate_mbps=5,
+                    max_rate_mbps=50,
+                    qos_ctrl=qos_ctrl,
+                    probe_fn=lambda: _snap(),
+                    ignore_blackout=True,
+                    qos_poll_sec=5.0,
+                    env=sandbox.env,
+                    supervisor=sup,
+                )
+        self.assertEqual(
+            sent_signals,
+            [(424242, int(signal.SIGTERM)), (424242, int(signal.SIGKILL))],
+            f"Expected SIGTERM -> SIGKILL escalation in finally, got {sent_signals}",
+        )
+
+        # (5) MIN-9: DIRECT_CRAM strips ?query on .cram URLs and honors crai_url
+        seen_direct_urls: list[str] = []
+
+        def fake_direct_dl(url, part_path, **kwargs):
+            seen_direct_urls.append(url)
+            part_path.parent.mkdir(parents=True, exist_ok=True)
+            part_path.write_bytes(b"DIRECT-OK")
+            return True, "OK"
+
+        direct_dest = sandbox.prestage_dir / "pods" / "P2" / "signed.cram"
+        with mock.patch.object(self.mod, "download_single_url", side_effect=fake_direct_dl), mock.patch.object(
+            self.mod, "validate_cram_or_bam", return_value=(True, "OK")
+        ):
+            ok_dc, msg_dc, _ = self.mod._execute_item(
+                item={
+                    "id": "DIRECT_SIGNED_CRAM",
+                    "transform_recipe": "DIRECT_CRAM",
+                    "urls": ["https://example.org/sample.cram?X-Amz-Signature=abc123"],
+                    "crai_url": "https://example.org/custom_index.cram.crai?token=xyz",
+                    "dest": "pods/P2/signed.cram",
+                },
+                dest_path=direct_dest,
+                references={},
+                sandbox=sandbox,
+                max_rate_mbps=25,
+                supervisor=sup,
+                qos_probe_fn=lambda: _snap(),
+                ignore_blackout=True,
+            )
+        self.assertTrue(ok_dc, msg_dc)
+        self.assertEqual(
+            seen_direct_urls,
+            [
+                "https://example.org/sample.cram?X-Amz-Signature=abc123",
+                "https://example.org/custom_index.cram.crai?token=xyz",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

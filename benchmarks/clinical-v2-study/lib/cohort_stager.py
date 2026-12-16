@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 import json
+import logging
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -39,6 +40,7 @@ from lib.resource_governor import CheckpointLedger, acquire_study_compute_lock
 
 DriveArchiveMode = Literal["auto", "on", "off"]
 VALID_DRIVE_ARCHIVE_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_CLAIMS_MATRIX = STUDY_DIR / "config" / "claims_72_matrix.tsv"
 C06D4_MOESM10_BED = STUDY_DIR / "config" / "truth" / "c06d4_prjna754686_moesm10_grch38.bed"
@@ -710,9 +712,40 @@ def materialize_pod(
         rclone_config=rclone_config,
         context=f"materialize_pod({pod_id})",
     )
-    drive_satisfied_all = False
+
+    def _run_conveyor_fallback(*, p0_ok: bool, worker_lock_held: bool) -> None:
+        prebake_pods = set(manifest.get("prebake_pods") or ["P0", "P1"])
+        all_present = bool(staged_paths) and all(p.exists() or p.is_symlink() for p in staged_paths)
+        if pod_id in prebake_pods and all_present and p0_ok:
+            with acquire_study_compute_lock(study_root, stop_plane0=False, lock_held=worker_lock_held):
+                ok, report = verify_manifest_and_cache(
+                    study_root,
+                    manifest_path=Path(manifest_path),
+                    allow_partial_matrix=True,
+                    require_all_staged=False,
+                )
+                if not ok:
+                    raise RuntimeError(f"Pre-baked pod {pod_id} failed verification: {report.get('errors')}")
+        else:
+            fallback_pods = ["P0", pod_id] if (not p0_ok and pod_id != "P0") else [pod_id]
+            res = run_conveyor_worker(
+                cache_dir=study_root,
+                manifest_path=Path(manifest_path),
+                pods=fallback_pods,
+                lock_held=worker_lock_held,
+                qos_probe_fn=qos_probe_fn,
+            )
+            if res.get("reload_requested") or res.get("state") == "RELOAD_REQUESTED":
+                raise RuntimeError(
+                    f"Conveyor exited early with RELOAD_REQUESTED while materializing pod {pod_id}: {res}"
+                )
+            if int(res.get("failed") or 0) > 0:
+                raise RuntimeError(f"Conveyor failed materializing pod {pod_id}: {res}")
+
     if drive_active:
         with acquire_study_compute_lock(study_root, stop_plane0=False, lock_held=lock_held):
+            drive_satisfied_all = False
+            p0_ok = True
             if pod_id != "P0":
                 p0_prepped = [
                     dict(it)
@@ -736,6 +769,7 @@ def materialize_pod(
                             f"Drive restore failed for P0 prepped reference(s) while materializing {pod_id}: "
                             f"{p0_res['failed']}"
                         )
+                    p0_ok = not p0_res.get("missing_on_remote") and not p0_res.get("failed")
 
             pod_prepped = [it for it in pod_items if requires_any_prep(it)]
             pod_res: dict[str, Any] | None = None
@@ -754,9 +788,8 @@ def materialize_pod(
                 if drive_archive == "on" and pod_res.get("failed"):
                     raise RuntimeError(f"Drive restore failed for pod {pod_id}: {pod_res['failed']}")
 
-            prepped_ok = (
-                bool(pod_prepped)
-                and pod_res is not None
+            prepped_ok = (not pod_prepped) or (
+                pod_res is not None
                 and not pod_res.get("missing_on_remote")
                 and not pod_res.get("failed")
             )
@@ -765,32 +798,13 @@ def materialize_pod(
                 for it in pod_items
                 if not requires_any_prep(it) and it.get("dest")
             ]
-            if prepped_ok and all(p.exists() or p.is_symlink() for p in tier0_paths):
+            if p0_ok and prepped_ok and bool(pod_items) and all(p.exists() or p.is_symlink() for p in tier0_paths):
                 drive_satisfied_all = True
 
-    if not drive_satisfied_all:
-        prebake_pods = set(manifest.get("prebake_pods") or ["P0", "P1"])
-        all_present = bool(staged_paths) and all(p.exists() or p.is_symlink() for p in staged_paths)
-        if pod_id in prebake_pods and all_present:
-            with acquire_study_compute_lock(study_root, stop_plane0=False, lock_held=lock_held):
-                ok, report = verify_manifest_and_cache(
-                    study_root,
-                    manifest_path=Path(manifest_path),
-                    allow_partial_matrix=True,
-                    require_all_staged=False,
-                )
-                if not ok:
-                    raise RuntimeError(f"Pre-baked pod {pod_id} failed verification: {report.get('errors')}")
-        else:
-            # Note: run_conveyor_worker acquires study_compute.lock itself when lock_held=False.
-            res = run_conveyor_worker(
-                cache_dir=study_root,
-                manifest_path=Path(manifest_path),
-                pods=[pod_id],
-                lock_held=lock_held,
-            )
-            if int(res.get("failed") or 0) > 0:
-                raise RuntimeError(f"Conveyor failed materializing pod {pod_id}: {res}")
+            if not drive_satisfied_all:
+                _run_conveyor_fallback(p0_ok=p0_ok, worker_lock_held=True)
+    else:
+        _run_conveyor_fallback(p0_ok=True, worker_lock_held=lock_held)
 
     return PodManifest(
         pod_id=pod_id,
@@ -966,6 +980,12 @@ def evict_pod(
                         raise RuntimeError(
                             f"Refusing eviction at {pod_id}: Tier-1 Drive archive failed before unlink: {exc}"
                         ) from exc
+                    _LOGGER.warning(
+                        "Drive archive failed during evict_pod(%s) in drive_archive='auto' mode; "
+                        "continuing eviction without remote backup: %s",
+                        pod_id,
+                        exc,
+                    )
 
                 if drive_archive == "on" and arch_res is not None:
                     t1_failed = [f for f in (arch_res.get("failed") or []) if int(f.get("tier", 1)) == 1]

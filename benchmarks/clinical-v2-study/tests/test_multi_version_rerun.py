@@ -849,3 +849,197 @@ def test_reproduce_study_sh_candidate_rerun_dry_run_and_lock_free_drive_sync(
     )
     assert sync_off.returncode == 0
     assert "skip" in sync_off.stdout.lower()
+
+    # MIN-10: --stage drive-sync honors explicit --results-dir (with and without --engine-tag)
+    custom_res = rerun_drive_env["root"] / "custom_explicit_results"
+    custom_res.mkdir(parents=True, exist_ok=True)
+    (custom_res / "custom_summary.tsv").write_text("arm\ttp\nArm_B1\t99\n", encoding="utf-8")
+
+    dry_explicit_tag = _run_reproduce(
+        [
+            "--stage",
+            "drive-sync",
+            "--engine-tag",
+            "v2.0.0-rc1",
+            "--results-dir",
+            str(custom_res),
+            "--cache-dir",
+            str(cache_dir),
+            "--dry-run",
+        ]
+    )
+    assert dry_explicit_tag.returncode == 0
+    assert "--source-dir" in dry_explicit_tag.stdout and str(custom_res) in dry_explicit_tag.stdout
+
+    dry_default_res = _run_reproduce(
+        [
+            "--stage",
+            "drive-sync",
+            "--results-dir",
+            str(custom_res),
+            "--cache-dir",
+            str(cache_dir),
+            "--dry-run",
+        ]
+    )
+    assert dry_default_res.returncode == 0
+    assert "default-results" in dry_default_res.stdout and str(custom_res) in dry_default_res.stdout
+
+
+# ---------------------------------------------------------------------------
+# 5. Task R5 Regression Tests (IMP-6, MIN-10)
+# ---------------------------------------------------------------------------
+
+
+def test_imp6_materialize_p0_missing_single_lock_reload_error_and_evict_auto_warning(
+    rerun_drive_env: dict[str, pathlib.Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """IMP-6: p0_ok gating, pods=['P0', pod_id], single lock across Drive+conveyor, RELOAD_REQUESTED error, auto warn."""
+    assert RCLONE_BIN.is_file(), f"Missing rclone: {RCLONE_BIN}"
+    cache_dir = rerun_drive_env["cache_dir"]
+    prestage_dir = rerun_drive_env["prestage_dir"]
+
+    ref_fa_gz, cram_path, crai_path, sq_m5 = _prepare_real_172t_cram_and_ref(prestage_dir)
+    ref_fa = prestage_dir / "static" / "refs" / "hs38DH_mini.fa"
+    ref_fai = pathlib.Path(f"{ref_fa}.fai")
+
+    manifest_obj = {
+        "schema_version": 2,
+        "prebake_pods": ["P0", "P1"],
+        "references": {"hs38DH_mini": {"fasta_path": str(ref_fa), "expected_sq_md5_subset": sq_m5}},
+        "items": [
+            {
+                "id": "P0_HS38DH_GUNZIP_FAIDX",
+                "dataset_id": "STATIC",
+                "pod_id": "P0",
+                "retain_until_pod": "PERMANENT",
+                "transform_recipe": "STATIC_DOWNLOAD",
+                "post_action": "gunzip_faidx",
+                "dest": "static/refs/hs38DH_mini.fa.gz",
+                "est_dest_bytes": ref_fa_gz.stat().st_size,
+                "est_tmp_bytes": 0,
+            },
+            {
+                "id": "P3_172T_TIER1_CRAM",
+                "dataset_id": "C08-D2",
+                "pod_id": "P3",
+                "retain_until_pod": "P3",
+                "ref_fasta_id": "hs38DH_mini",
+                "transform_recipe": "SRA_STREAM_BWA_CRAM",
+                "dest": "pods/P3/172T_S8.cram",
+                "est_dest_bytes": cram_path.stat().st_size,
+                "est_tmp_bytes": 0,
+            },
+        ],
+    }
+    manifest_p = cache_dir / "tmp" / "imp6_manifest.json"
+    manifest_p.parent.mkdir(parents=True, exist_ok=True)
+    manifest_p.write_text(json.dumps(manifest_obj), encoding="utf-8")
+
+    # Archive ONLY P3 to Drive (P0 prepped ref intentionally MISSING on Drive!)
+    push_p3 = archive_pod_items_to_drive(
+        pod_id="P3",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        remote=DEFAULT_RCLONE_REMOTE,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=_idle_snapshot,
+        ignore_blackout=True,
+    )
+    assert push_p3["ok"] is True
+
+    # Wipe BOTH local P0 and P3
+    for p in (ref_fa_gz, ref_fa, ref_fai, cram_path, crai_path):
+        p.unlink()
+
+    # (a) materialize_pod MUST detect p0_ok=False, hold study_compute.lock continuously,
+    #     and invoke run_conveyor_worker(pods=["P0", "P3"], lock_held=True)!
+    observed_calls: list[dict[str, Any]] = []
+    lock_file = cache_dir / "study_compute.lock"
+
+    def fake_worker(**kwargs: Any) -> dict[str, Any]:
+        # Prove study_compute.lock is ALREADY exclusively held by materialize_pod!
+        lock_contested = False
+        with open(lock_file, "a+", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_contested = True
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        observed_calls.append({"kwargs": kwargs, "lock_contested": lock_contested})
+        return {"state": "COMPLETED", "completed": 1, "skipped": 0, "failed": 0}
+
+    with mock.patch("lib.cohort_stager.run_conveyor_worker", side_effect=fake_worker):
+        materialize_pod(
+            "P3",
+            cache_dir,
+            manifest_path=manifest_p,
+            dry_run=False,
+            lock_held=False,
+            drive_archive="on",
+            rclone_remote=DEFAULT_RCLONE_REMOTE,
+            rclone_bin=str(RCLONE_BIN),
+            qos_probe_fn=_idle_snapshot,
+        )
+
+    assert len(observed_calls) == 1
+    assert observed_calls[0]["kwargs"]["pods"] == ["P0", "P3"]
+    assert observed_calls[0]["kwargs"]["lock_held"] is True
+    assert observed_calls[0]["lock_contested"] is True, "study_compute.lock must stay held across Drive + conveyor"
+
+    # (b) RELOAD_REQUESTED from run_conveyor_worker MUST raise RuntimeError
+    with mock.patch(
+        "lib.cohort_stager.run_conveyor_worker",
+        return_value={"state": "RELOAD_REQUESTED", "reload_requested": True, "failed": 0},
+    ):
+        with pytest.raises(RuntimeError, match="RELOAD_REQUESTED"):
+            materialize_pod(
+                "P3",
+                cache_dir,
+                manifest_path=manifest_p,
+                dry_run=False,
+                drive_archive="off",
+            )
+
+    # (c) evict_pod in drive_archive="auto" logs warning on archive exception and proceeds cleanly
+    assert cram_path.is_file()  # Restored by Drive in step (a)!
+    ledger = CheckpointLedger(cache_dir / "tmp" / "imp6_evict_ledger.jsonl")
+    record_pod_completed(ledger, "P3")
+    record_pod_harvested(ledger, "P3")
+    with caplog.at_level("WARNING", logger="lib.cohort_stager"), mock.patch(
+        "lib.cohort_stager.archive_pod_items_to_drive",
+        side_effect=RuntimeError("simulated Drive outage"),
+    ):
+        evicted = evict_pod(
+            "P3",
+            cache_dir,
+            ledger,
+            manifest_path=manifest_p,
+            drive_archive="auto",
+            rclone_remote=DEFAULT_RCLONE_REMOTE,
+        )
+    assert cram_path in evicted and not cram_path.exists()
+    assert any("simulated Drive outage" in rec.message for rec in caplog.records)
+
+
+def test_min10_seed_baseline_summaries_underscore_leading_delimiter(
+    rerun_drive_env: dict[str, pathlib.Path],
+) -> None:
+    """MIN-10: seed_baseline_summaries matches both dot- and underscore-prefixed Arm_A/Arm_SoC filenames."""
+    cache_dir = rerun_drive_env["cache_dir"]
+    base_res = cache_dir / "runs" / "baseline_u" / "results"
+    cand_res = cache_dir / "runs" / "cand_u" / "results"
+    _write_summary_tsv(base_res / "C01" / "C01-D1_Arm_A_summary.tsv", arm_tp=900, arm_fp=5)
+    _write_summary_tsv(base_res / "C01" / "C01-D1_Arm_SoC_published.tsv", arm_tp=910, arm_fp=4)
+    _write_summary_tsv(base_res / "C01" / "notArm_A_summary.tsv", arm_tp=800, arm_fp=50)
+    _write_summary_tsv(base_res / "C01" / "C01-D1_Arm_B1_summary.tsv", arm_tp=950, arm_fp=2)
+
+    rep = seed_baseline_summaries(base_res, cand_res)
+    assert rep["seeded_count"] == 2
+    assert (cand_res / "C01" / "C01-D1_Arm_A_summary.tsv").is_file()
+    assert (cand_res / "C01" / "C01-D1_Arm_SoC_published.tsv").is_file()
+    assert not (cand_res / "C01" / "notArm_A_summary.tsv").exists()
+    assert not (cand_res / "C01" / "C01-D1_Arm_B1_summary.tsv").exists()
+

@@ -552,3 +552,60 @@ def test_media_qos_bridge_cli_status_runs_without_pythonpath() -> None:
         "tier3_livetv_or_4k",
         "paused_bus_or_backup",
     )
+
+
+def test_crit2_minimal_mode_active_strictly_honors_active_false_and_exited_at(
+    media_tmp_dir: pathlib.Path,
+) -> None:
+    """CRIT-2: exited minimal-mode state JSON with entered_at must NEVER stay stuck in minimal_sprint."""
+    now = 1_800_000_000.0
+    day_dt = datetime.datetime(2026, 12, 15, 14, 0, 0)
+
+    def _probe(paths: tuple[pathlib.Path, ...]) -> MediaQoSSnapshot:
+        return probe_media_qos_snapshot(
+            state_paths=(media_tmp_dir / "absent_state.json",),
+            minimal_mode_paths=paths,
+            lock_dir=media_tmp_dir / "absent_locks",
+            now_epoch=now,
+            now_dt=day_dt,
+            loadavg_fn=lambda: 1.0,
+        )
+
+    # 1. Explicit active=False with entered_at MUST return False (not minimal_sprint)
+    f_inactive_entered = media_tmp_dir / "min_inactive_entered.json"
+    f_inactive_entered.write_text(
+        json.dumps({"active": False, "entered_at": now - 600, "exited_at": now - 60}),
+        encoding="utf-8",
+    )
+    snap1 = _probe((f_inactive_entered,))
+    assert snap1.minimal_mode_active is False
+    assert solve_study_network_qos(snap1).tier == "normal_idle"
+
+    # 2. Explicit active=False with entered_at and NO exited_at MUST still return False
+    f_inactive_no_exit = media_tmp_dir / "min_inactive_no_exit.json"
+    f_inactive_no_exit.write_text(
+        json.dumps({"active": False, "entered_at": now - 600}),
+        encoding="utf-8",
+    )
+    assert _probe((f_inactive_no_exit,)).minimal_mode_active is False
+
+    # 3. No active key, BOTH entered_at and exited_at present -> exited -> False
+    f_exited_only = media_tmp_dir / "min_exited_only.json"
+    f_exited_only.write_text(
+        json.dumps({"entered_at": now - 600, "exited_at": now - 60}),
+        encoding="utf-8",
+    )
+    assert _probe((f_exited_only,)).minimal_mode_active is False
+
+    # 4. Legacy format: BOTH active and exited_at absent, entered_at present -> infer True
+    f_legacy_entered = media_tmp_dir / "min_legacy_entered.json"
+    f_legacy_entered.write_text(json.dumps({"entered_at": now - 60}), encoding="utf-8")
+    snap4 = _probe((f_legacy_entered,))
+    assert snap4.minimal_mode_active is True
+    assert solve_study_network_qos(snap4).tier == "minimal_sprint"
+
+    # 5. Chained paths: first file active=False continues to second file active=True -> True
+    f_active_true = media_tmp_dir / "min_active_true.json"
+    f_active_true.write_text(json.dumps({"active": True}), encoding="utf-8")
+    assert _probe((f_inactive_entered, f_active_true)).minimal_mode_active is True
+

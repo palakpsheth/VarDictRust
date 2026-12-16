@@ -1140,7 +1140,7 @@ def seed_baseline_summaries(
             "skipped_count": 0,
         }
 
-    patterns = [re.compile(rf"(?:^|[.]){re.escape(pref)}(?:[._]|$)") for pref in norm_prefixes]
+    patterns = [re.compile(rf"(?:^|[._]){re.escape(pref)}(?:[._]|$)") for pref in norm_prefixes]
     seeded: list[str] = []
     skipped_existing: list[str] = []
 

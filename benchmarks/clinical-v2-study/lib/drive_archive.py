@@ -22,6 +22,8 @@ from __future__ import annotations
 import argparse
 import configparser
 import dataclasses
+import datetime
+import hashlib
 import json
 import math
 import os
@@ -129,6 +131,7 @@ class RcloneRunResult:
     initial_budget: StudyNetworkQoSBudget
     final_budget: StudyNetworkQoSBudget
     bwlimit_updates: tuple[dict[str, Any], ...]
+    bytes_transferred: int | None = None
 
 
 def classify_item_prep_tier(item: Mapping[str, Any]) -> Literal[0, 1, 2]:
@@ -254,12 +257,21 @@ def _enumerate_item_bundle_candidates(
         for ext in _BWA_INDEX_EXTS:
             optional.append(Path(f"{target_fa}{ext}"))
     elif post_action == "hisat2_build":
-        hs_prefix = _conveyor._resolve_hisat2_prefix(dest_path, item, references, study_root, prestage_dir)
+        default_prestage = DEFAULT_CACHE_DIR / "prestage"
+        remapped_refs = _remap_references_for_staging(references, default_prestage, prestage_dir)
+        remapped_item = dict(item)
+        if remapped_item.get("hisat2_prefix"):
+            remapped_item["hisat2_prefix"] = _remap_path_prefix(
+                str(remapped_item["hisat2_prefix"]), default_prestage, prestage_dir
+            )
+        hs_prefix = _conveyor._resolve_hisat2_prefix(dest_path, remapped_item, remapped_refs, study_root, prestage_dir)
+        hs_prefix = Path(_remap_path_prefix(str(hs_prefix), default_prestage, prestage_dir))
         for shard_idx in range(1, 9):
             required.append(Path(f"{hs_prefix}.{shard_idx}.ht2"))
     elif post_action == "normalize_colo829_sv_truth":
         if name.endswith(".gz"):
-            optional.extend([Path(f"{dest_path}.tbi"), Path(f"{dest_path}.csi")])
+            required.append(Path(f"{dest_path}.tbi"))
+            optional.append(Path(f"{dest_path}.csi"))
     elif post_action in ("liftover_bed", "merge_exome_plus_drivers_bed"):
         optional.extend([Path(f"{dest_path}.tbi"), Path(f"{dest_path}.csi")])
 
@@ -387,20 +399,28 @@ def _build_rclone_env(
     study_root: Path,
     conf_path: Path,
     base_env: Mapping[str, str] | None = None,
+    *,
+    materialize: bool = True,
 ) -> dict[str, str]:
-    sandbox = StudySandboxEnv(study_root, base_env=base_env, materialize=True)
+    sandbox = StudySandboxEnv(study_root, base_env=base_env, materialize=materialize)
     run_env = dict(sandbox.env)
     run_env["RCLONE_CONFIG"] = str(conf_path)
     run_env["RCLONE_TEMP_DIR"] = str(sandbox.tmp_dir)
     return run_env
 
 
-def _resolve_rclone_rc_socket_path(study_root: Path, env: Mapping[str, str] | None = None) -> Path:
+def _resolve_rclone_rc_socket_path(
+    study_root: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    sock_name: str | None = None,
+    materialize: bool = True,
+) -> Path:
     """
     Create a 0700 Unix-domain RC socket path strictly under `/mnt/media_backups/`
     respecting Linux's 108-byte `sockaddr_un.sun_path` ceiling.
     """
-    sock_name = f"rclone_rc_{secrets.token_hex(6)}.sock"
+    eff_name = sock_name or f"rclone_rc_{secrets.token_hex(6)}.sock"
     candidates: list[Path] = [study_root / "xdg_runtime"]
     if env and env.get("XDG_RUNTIME_DIR"):
         candidates.append(Path(env["XDG_RUNTIME_DIR"]))
@@ -411,23 +431,41 @@ def _resolve_rclone_rc_socket_path(study_root: Path, env: Mapping[str, str] | No
             validated_dir = validate_media_backups_path(cand_dir, label="xdg_runtime")
         except ValueError:
             continue
-        sock_path = validated_dir / sock_name
+        sock_path = validated_dir / eff_name
         if len(str(sock_path).encode("utf-8")) <= _MAX_UNIX_SOCK_BYTES:
-            validated_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(validated_dir, 0o700)
-            except OSError:
-                pass
+            if materialize:
+                validated_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(validated_dir, 0o700)
+                except OSError:
+                    pass
             return sock_path
 
     # Shortest valid directory under /mnt/media_backups/ (study_root itself or its parent)
     fallback_dir = validate_media_backups_path(DEFAULT_CACHE_DIR / "xdg_runtime", label="xdg_runtime")
-    fallback_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(fallback_dir, 0o700)
-    except OSError:
-        pass
-    return fallback_dir / sock_name
+    if materialize:
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(fallback_dir, 0o700)
+        except OSError:
+            pass
+    return fallback_dir / eff_name
+
+
+def _resolve_mount_rc_socket_path(
+    study_root: Path,
+    mount_point: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    materialize: bool = True,
+) -> Path:
+    mp_hash = hashlib.sha256(str(mount_point.resolve()).encode("utf-8")).hexdigest()[:12]
+    return _resolve_rclone_rc_socket_path(
+        study_root,
+        env,
+        sock_name=f"rclone_mount_{mp_hash}.sock",
+        materialize=materialize,
+    )
 
 
 def _has_flag(args: Sequence[str], flag: str) -> bool:
@@ -473,6 +511,44 @@ def _rclone_rc_set_bwlimit(
         return parsed if isinstance(parsed, dict) else {"raw": res.stdout.strip()}
     except ValueError:
         return {"raw": res.stdout.strip()}
+
+
+def _rclone_rc_get_stats(
+    rclone_bin: str,
+    sock_path: Path,
+    *,
+    rclone_config: Path,
+    env: Mapping[str, str],
+    timeout_sec: float = 4.0,
+) -> dict[str, Any] | None:
+    cmd = [
+        rclone_bin,
+        "rc",
+        "--config",
+        str(rclone_config),
+        "--unix-socket",
+        str(sock_path),
+        "core/stats",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=dict(env),
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        parsed = json.loads(res.stdout)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        return None
 
 
 def run_rclone_with_live_qos(
@@ -554,6 +630,7 @@ def run_rclone_with_live_qos(
     bwlimit_updates: list[dict[str, Any]] = []
     current_applied_bwlimit = initial_budget.rclone_bwlimit
     desired_budget = initial_budget
+    observed_bytes_transferred: int | None = None
 
     try:
         proc = sup.popen(
@@ -591,6 +668,20 @@ def run_rclone_with_live_qos(
                 if ignore_blackout and snap.in_maintenance_blackout:
                     snap = dataclasses.replace(snap, in_maintenance_blackout=False)
                 desired_budget = qos_ctrl.update(solve_study_network_qos(snap), now_mono=now_mono)
+                if is_transfer and sock_path.exists():
+                    stats_resp = _rclone_rc_get_stats(
+                        rc_bin,
+                        sock_path,
+                        rclone_config=conf_path,
+                        env=run_env,
+                    )
+                    if isinstance(stats_resp, dict) and stats_resp.get("bytes") is not None:
+                        try:
+                            b_val = int(stats_resp["bytes"])
+                            if b_val >= 0:
+                                observed_bytes_transferred = max(observed_bytes_transferred or 0, b_val)
+                        except (TypeError, ValueError):
+                            pass
 
             if (
                 desired_budget.rclone_bwlimit != current_applied_bwlimit
@@ -633,6 +724,7 @@ def run_rclone_with_live_qos(
             initial_budget=initial_budget,
             final_budget=desired_budget,
             bwlimit_updates=tuple(bwlimit_updates),
+            bytes_transferred=observed_bytes_transferred,
         )
     finally:
         if proc is not None:
@@ -865,6 +957,157 @@ def _remote_file_info(
     return None
 
 
+def _parse_iso_epoch(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}:\d{2})?$", text)
+    if m:
+        base, frac, tz = m.groups()
+        if frac and len(frac) > 7:
+            frac = frac[:7]
+        text = f"{base}{frac or ''}{tz or ''}"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def _list_remote_files_recursive(
+    remote_dir: str,
+    *,
+    rclone_bin: str,
+    rclone_config: Path,
+    env: Mapping[str, str],
+    timeout_sec: float = 60.0,
+) -> tuple[bool, dict[str, dict[str, Any]]]:
+    """
+    List remote files recursively via `rclone lsjson -R --files-only`.
+    Returns `(listing_ok, {rel_posix_path: entry})`. Missing remote directories
+    return `(True, {})`; config/auth/transport errors return `(False, {})`.
+    """
+    try:
+        res = subprocess.run(
+            [
+                rclone_bin,
+                "lsjson",
+                "-R",
+                "--files-only",
+                "--no-mimetype",
+                "--config",
+                str(rclone_config),
+                remote_dir,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=dict(env),
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, {}
+    if res.returncode != 0:
+        err_low = (res.stderr or "").lower()
+        is_config_err = "didn't find section" in err_low or ("config" in err_low and "not found" in err_low)
+        if not is_config_err and (
+            res.returncode == 3 or "directory not found" in err_low or "doesn't exist" in err_low
+        ):
+            return True, {}
+        return False, {}
+    try:
+        parsed = json.loads(res.stdout)
+    except ValueError:
+        return False, {}
+    if not isinstance(parsed, list):
+        return False, {}
+    out: dict[str, dict[str, Any]] = {}
+    for entry in parsed:
+        if not isinstance(entry, dict) or entry.get("IsDir"):
+            continue
+        rel = str(entry.get("Path") or "").lstrip("/")
+        if rel:
+            out[rel] = entry
+    return True, out
+
+
+def _compute_directory_upload_delta(
+    local_root: Path,
+    local_files: Sequence[Path],
+    remote_dir: str,
+    *,
+    rclone_bin: str,
+    rclone_config: Path,
+    env: Mapping[str, str],
+) -> tuple[bool, dict[str, dict[str, Any]], int, int]:
+    """
+    Compute `(remote_listing_ok, remote_map, delta_bytes, delta_files_count)` so unchanged
+    files already present on Drive do not burn the 700 GiB/24h upload ledger.
+    """
+    remote_ok, remote_map = _list_remote_files_recursive(
+        remote_dir,
+        rclone_bin=rclone_bin,
+        rclone_config=rclone_config,
+        env=env,
+    )
+    delta_bytes = 0
+    delta_files = 0
+    for f in local_files:
+        rel = f.relative_to(local_root).as_posix()
+        st = f.stat()
+        sz = int(st.st_size)
+        if remote_ok:
+            rem = remote_map.get(rel)
+            if rem is not None and int(rem.get("Size", -1)) == sz:
+                rem_mtime = _parse_iso_epoch(rem.get("ModTime"))
+                if rem_mtime is None or abs(float(st.st_mtime) - rem_mtime) <= 1.0:
+                    continue
+        delta_bytes += sz
+        delta_files += 1
+    return remote_ok, remote_map, delta_bytes, delta_files
+
+
+def _measure_post_failure_uploaded_bytes(
+    pre_remote_map: Mapping[str, Mapping[str, Any]] | None,
+    remote_dir: str,
+    *,
+    rclone_bin: str,
+    rclone_config: Path,
+    env: Mapping[str, str],
+    rc_bytes_transferred: int | None,
+) -> int:
+    if rc_bytes_transferred is not None and rc_bytes_transferred > 0:
+        return int(rc_bytes_transferred)
+    if pre_remote_map is None:
+        return 0
+    post_ok, post_map = _list_remote_files_recursive(
+        remote_dir,
+        rclone_bin=rclone_bin,
+        rclone_config=rclone_config,
+        env=env,
+    )
+    if not post_ok:
+        return 0
+    uploaded = 0
+    for rel, post_entry in post_map.items():
+        sz = int(post_entry.get("Size", 0) or 0)
+        if sz <= 0:
+            continue
+        pre_entry = pre_remote_map.get(rel)
+        if pre_entry is None:
+            uploaded += sz
+        elif int(pre_entry.get("Size", -1)) != sz or pre_entry.get("ModTime") != post_entry.get("ModTime"):
+            uploaded += sz
+    return uploaded
+
+
 def _remote_target_for_prestage_file(
     local_file: Path,
     prestage_dir: Path,
@@ -930,11 +1173,13 @@ def archive_pod_items_to_drive(
     """
     study_root, prestage_dir = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
-    _enforce_rclone_conf_permissions(conf_path)
-    run_env = _build_rclone_env(study_root, conf_path, base_env=env)
+    if not dry_run:
+        _enforce_rclone_conf_permissions(conf_path)
+    run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
 
     references, selected_items = _load_manifest_and_items(manifest_path, pod_id, items)
+    references = _remap_references_for_staging(references, DEFAULT_CACHE_DIR / "prestage", prestage_dir)
     ledger_p = Path(upload_ledger_path) if upload_ledger_path is not None else (study_root / DEFAULT_UPLOAD_LEDGER_NAME)
     ledger = RollingUploadLedger(ledger_p, max_daily_bytes=max_daily_upload_bytes)
     get_now = now_fn or time.time
@@ -1018,6 +1263,26 @@ def archive_pod_items_to_drive(
             skipped_partial.append({"id": iid, "tier": tier, "reason": str(exc)})
             continue
 
+        if not dest_path.exists() or dest_path.is_symlink() or not dest_path.is_file():
+            skipped_missing.append(iid)
+            continue
+
+        required_paths, _ = _enumerate_item_bundle_candidates(dest_path, it, references, study_root, prestage_dir)
+        missing_req = [
+            req_p.name
+            for req_p in required_paths
+            if req_p.is_symlink() or not req_p.is_file() or req_p.stat().st_size <= 0
+        ]
+        if missing_req:
+            failed.append(
+                {
+                    "id": iid,
+                    "tier": tier,
+                    "reason": f"incomplete bundle: missing or empty required file(s): {', '.join(missing_req)}",
+                }
+            )
+            continue
+
         if not bundle:
             skipped_missing.append(iid)
             continue
@@ -1036,9 +1301,14 @@ def archive_pod_items_to_drive(
 
         # Determine which files in bundle actually need upload vs already verified on remote
         file_plan: list[tuple[Path, str, int, bool]] = []
+        plan_err: str | None = None
         for local_file in bundle:
             sz = int(local_file.stat().st_size)
-            remote_target = _remote_target_for_prestage_file(local_file, prestage_dir, remote, remote_prefix)
+            try:
+                remote_target = _remote_target_for_prestage_file(local_file, prestage_dir, remote, remote_prefix)
+            except ValueError as exc:
+                plan_err = str(exc)
+                break
             already_ok = False
             if not dry_run:
                 info = _remote_file_info(
@@ -1050,6 +1320,10 @@ def archive_pod_items_to_drive(
                 if info is not None and int(info.get("Size", -1)) == sz:
                     already_ok = True
             file_plan.append((local_file, remote_target, sz, already_ok))
+
+        if plan_err is not None:
+            failed.append({"id": iid, "tier": tier, "reason": plan_err})
+            continue
 
         needed_bytes = sum(sz for _, _, sz, ok_rem in file_plan if not ok_rem)
         total_bundle_bytes = sum(sz for _, _, sz, _ in file_plan)
@@ -1098,12 +1372,11 @@ def archive_pod_items_to_drive(
             )
             continue
 
-        if qos_probe_fn is not None or qos_sleep_fn is not None:
-            wait_for_media_qos_clear(
-                probe_fn=qos_probe_fn,
-                sleep_fn=qos_sleep_fn,
-                ignore_blackout=ignore_blackout,
-            )
+        wait_for_media_qos_clear(
+            probe_fn=qos_probe_fn,
+            sleep_fn=qos_sleep_fn,
+            ignore_blackout=ignore_blackout,
+        )
 
         item_err: str | None = None
         uploaded_bytes_item = 0
@@ -1123,6 +1396,8 @@ def archive_pod_items_to_drive(
                 supervisor=supervisor,
             )
             if not res.ok:
+                if res.bytes_transferred is not None and res.bytes_transferred > 0:
+                    uploaded_bytes_item += int(res.bytes_transferred)
                 item_err = f"rclone copyto failed for {local_file.name} (rc={res.returncode}): {res.stderr.strip()[-250:]}"
                 break
             uploaded_bytes_item += sz
@@ -1143,10 +1418,6 @@ def archive_pod_items_to_drive(
                     item_err = f"remote verification size mismatch for {local_file.name}: local={sz}, remote={rem_sz}"
                     break
 
-        if item_err is not None:
-            failed.append({"id": iid, "tier": tier, "reason": item_err})
-            continue
-
         if uploaded_bytes_item > 0:
             ledger.record_upload(
                 iid,
@@ -1155,6 +1426,17 @@ def archive_pod_items_to_drive(
                 tier=tier,
                 now_epoch=float(get_now()),
             )
+
+        if item_err is not None:
+            failed.append(
+                {
+                    "id": iid,
+                    "tier": tier,
+                    "reason": item_err,
+                    "uploaded_bytes": uploaded_bytes_item,
+                }
+            )
+            continue
 
         archived.append(
             {
@@ -1208,6 +1490,7 @@ def _remap_references_for_staging(
     old_prestage: Path,
     stage_prestage: Path,
 ) -> dict[str, Any]:
+    default_prestage = DEFAULT_CACHE_DIR / "prestage"
     remapped: dict[str, Any] = {}
     for ref_id, cfg in references.items():
         if not isinstance(cfg, Mapping):
@@ -1216,7 +1499,11 @@ def _remap_references_for_staging(
         copy_cfg = dict(cfg)
         for key in ("fasta_path", "bwa_prefix", "hisat2_prefix"):
             if copy_cfg.get(key):
-                copy_cfg[key] = _remap_path_prefix(str(copy_cfg[key]), old_prestage, stage_prestage)
+                raw = str(copy_cfg[key])
+                val = _remap_path_prefix(raw, old_prestage, stage_prestage)
+                if val == raw:
+                    val = _remap_path_prefix(raw, default_prestage, stage_prestage)
+                copy_cfg[key] = val
         remapped[ref_id] = copy_cfg
     return remapped
 
@@ -1237,9 +1524,11 @@ def _verify_staged_item_before_promotion(
     stage_refs = _remap_references_for_staging(references, real_prestage, stage_prestage)
     stage_item = dict(item)
     if stage_item.get("hisat2_prefix"):
-        stage_item["hisat2_prefix"] = _remap_path_prefix(
-            str(stage_item["hisat2_prefix"]), real_prestage, stage_prestage
-        )
+        raw_hs = str(stage_item["hisat2_prefix"])
+        remapped_hs = _remap_path_prefix(raw_hs, real_prestage, stage_prestage)
+        if remapped_hs == raw_hs:
+            remapped_hs = _remap_path_prefix(raw_hs, DEFAULT_CACHE_DIR / "prestage", stage_prestage)
+        stage_item["hisat2_prefix"] = remapped_hs
 
     if stage_item.get("post_action"):
         pa_ok, pa_msg = _verify_post_action_outputs(
@@ -1308,11 +1597,13 @@ def restore_pod_items_from_drive(
     """
     study_root, prestage_dir = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
-    _enforce_rclone_conf_permissions(conf_path)
-    run_env = _build_rclone_env(study_root, conf_path, base_env=env)
+    if not dry_run:
+        _enforce_rclone_conf_permissions(conf_path)
+    run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
 
     references, selected_items = _load_manifest_and_items(manifest_path, pod_id, items)
+    references = _remap_references_for_staging(references, DEFAULT_CACHE_DIR / "prestage", prestage_dir)
     sup = supervisor or ProcessGroupSupervisor()
 
     restored: list[dict[str, Any]] = []
@@ -1331,10 +1622,14 @@ def restore_pod_items_from_drive(
         dest_raw = str(it.get("dest") or "")
         if not dest_raw:
             continue
-        dest_path = _resolve_dest_lexical(dest_raw, prestage_dir)
-        required_paths, optional_paths = _enumerate_item_bundle_candidates(
-            dest_path, it, references, study_root, prestage_dir
-        )
+        try:
+            dest_path = _resolve_dest_lexical(dest_raw, prestage_dir)
+            required_paths, optional_paths = _enumerate_item_bundle_candidates(
+                dest_path, it, references, study_root, prestage_dir
+            )
+        except ValueError as exc:
+            failed.append({"id": iid, "tier": tier, "reason": str(exc)})
+            continue
 
         # Skip if already locally valid and overwrite=False
         if not overwrite and all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in required_paths):
@@ -1354,20 +1649,32 @@ def restore_pod_items_from_drive(
         # Probe remote for required + optional bundle files
         missing_req: list[str] = []
         download_plan: list[tuple[Path, str]] = []
+        plan_err: str | None = None
         for req_p in required_paths:
-            rem_t = _remote_target_for_prestage_file(req_p, prestage_dir, remote, remote_prefix)
+            try:
+                rem_t = _remote_target_for_prestage_file(req_p, prestage_dir, remote, remote_prefix)
+            except ValueError as exc:
+                plan_err = str(exc)
+                break
             info = _remote_file_info(rem_t, rclone_bin=rc_bin, rclone_config=conf_path, env=run_env)
             if info is None or int(info.get("Size", 0)) <= 0:
                 missing_req.append(rem_t)
             else:
                 download_plan.append((req_p, rem_t))
 
+        if plan_err is not None:
+            failed.append({"id": iid, "tier": tier, "reason": plan_err})
+            continue
+
         if missing_req:
             missing_on_remote.append({"id": iid, "tier": tier, "missing": missing_req})
             continue
 
         for opt_p in optional_paths:
-            rem_t = _remote_target_for_prestage_file(opt_p, prestage_dir, remote, remote_prefix)
+            try:
+                rem_t = _remote_target_for_prestage_file(opt_p, prestage_dir, remote, remote_prefix)
+            except ValueError:
+                continue
             info = _remote_file_info(rem_t, rclone_bin=rc_bin, rclone_config=conf_path, env=run_env)
             if info is not None and int(info.get("Size", 0)) > 0:
                 download_plan.append((opt_p, rem_t))
@@ -1383,12 +1690,11 @@ def restore_pod_items_from_drive(
             )
             continue
 
-        if qos_probe_fn is not None or qos_sleep_fn is not None:
-            wait_for_media_qos_clear(
-                probe_fn=qos_probe_fn,
-                sleep_fn=qos_sleep_fn,
-                ignore_blackout=ignore_blackout,
-            )
+        wait_for_media_qos_clear(
+            probe_fn=qos_probe_fn,
+            sleep_fn=qos_sleep_fn,
+            ignore_blackout=ignore_blackout,
+        )
 
         safe_iid = re.sub(r"[^A-Za-z0-9_.-]+", "_", iid)[:64]
         stage_root = study_root / "tmp" / f"drive_restore_{safe_iid}_{os.getpid()}_{secrets.token_hex(4)}"
@@ -1516,6 +1822,7 @@ def sync_csra_refseq_cache_with_drive(
     max_daily_upload_bytes: int = MAX_DAILY_UPLOAD_BYTES,
     upload_ledger_path: Path | str | None = None,
     qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
     qos_poll_sec: float = MEDIA_QOS_RPC_POLL_SEC,
     hysteresis_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
     ignore_blackout: bool = False,
@@ -1530,8 +1837,9 @@ def sync_csra_refseq_cache_with_drive(
 
     study_root, _ = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
-    _enforce_rclone_conf_permissions(conf_path)
-    run_env = _build_rclone_env(study_root, conf_path, base_env=env)
+    if not dry_run:
+        _enforce_rclone_conf_permissions(conf_path)
+    run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
 
     local_refseq = validate_media_backups_path(study_root / "ncbi" / "public" / "refseq", label="refseq_dir")
@@ -1542,21 +1850,8 @@ def sync_csra_refseq_cache_with_drive(
     get_now = now_fn or time.time
 
     if direction == "push":
-        local_refseq.mkdir(parents=True, exist_ok=True)
         files = _collect_regular_files_non_temp(local_refseq)
         total_bytes = sum(p.stat().st_size for p in files)
-        now_ts = float(get_now())
-        if not ledger.can_upload(total_bytes, now_epoch=now_ts):
-            return {
-                "direction": "push",
-                "local_dir": str(local_refseq),
-                "remote_dir": remote_dir,
-                "files_count": len(files),
-                "bytes": total_bytes,
-                "deferred_daily_cap": True,
-                "ok": False,
-                "reason": "daily_upload_cap_700gib_reached",
-            }
         if dry_run:
             return {
                 "direction": "push",
@@ -1564,7 +1859,50 @@ def sync_csra_refseq_cache_with_drive(
                 "remote_dir": remote_dir,
                 "files_count": len(files),
                 "bytes": total_bytes,
+                "delta_bytes": total_bytes,
                 "dry_run": True,
+                "ok": True,
+            }
+        local_refseq.mkdir(parents=True, exist_ok=True)
+        wait_for_media_qos_clear(
+            probe_fn=qos_probe_fn,
+            sleep_fn=qos_sleep_fn,
+            ignore_blackout=ignore_blackout,
+        )
+        remote_ok, pre_remote_map, delta_bytes, delta_files = _compute_directory_upload_delta(
+            local_refseq,
+            files,
+            remote_dir,
+            rclone_bin=rc_bin,
+            rclone_config=conf_path,
+            env=run_env,
+        )
+        now_ts = float(get_now())
+        if not ledger.can_upload(delta_bytes, now_epoch=now_ts):
+            return {
+                "direction": "push",
+                "local_dir": str(local_refseq),
+                "remote_dir": remote_dir,
+                "files_count": len(files),
+                "bytes": total_bytes,
+                "delta_bytes": delta_bytes,
+                "uploaded_bytes": 0,
+                "deferred_daily_cap": True,
+                "ok": False,
+                "reason": "daily_upload_cap_700gib_reached",
+            }
+        if remote_ok and delta_files == 0:
+            return {
+                "direction": "push",
+                "local_dir": str(local_refseq),
+                "remote_dir": remote_dir,
+                "files_count": len(files),
+                "bytes": total_bytes,
+                "delta_bytes": 0,
+                "uploaded_bytes": 0,
+                "skipped_unchanged": len(files),
+                "returncode": 0,
+                "stderr": "",
                 "ok": True,
             }
         res = run_rclone_with_live_qos(
@@ -1579,14 +1917,27 @@ def sync_csra_refseq_cache_with_drive(
             env=run_env,
             supervisor=supervisor,
         )
-        if res.ok and total_bytes > 0:
-            ledger.record_upload("VDB_CSRA_REFSEQ", remote_dir, total_bytes, tier=1, now_epoch=float(get_now()))
+        if res.ok:
+            uploaded_bytes = delta_bytes
+        else:
+            uploaded_bytes = _measure_post_failure_uploaded_bytes(
+                pre_remote_map if remote_ok else None,
+                remote_dir,
+                rclone_bin=rc_bin,
+                rclone_config=conf_path,
+                env=run_env,
+                rc_bytes_transferred=res.bytes_transferred,
+            )
+        if uploaded_bytes > 0:
+            ledger.record_upload("VDB_CSRA_REFSEQ", remote_dir, uploaded_bytes, tier=1, now_epoch=float(get_now()))
         return {
             "direction": "push",
             "local_dir": str(local_refseq),
             "remote_dir": remote_dir,
             "files_count": len(files),
             "bytes": total_bytes,
+            "delta_bytes": delta_bytes,
+            "uploaded_bytes": uploaded_bytes,
             "returncode": res.returncode,
             "stderr": res.stderr.strip()[-300:],
             "ok": res.ok,
@@ -1601,6 +1952,12 @@ def sync_csra_refseq_cache_with_drive(
             "dry_run": True,
             "ok": True,
         }
+
+    wait_for_media_qos_clear(
+        probe_fn=qos_probe_fn,
+        sleep_fn=qos_sleep_fn,
+        ignore_blackout=ignore_blackout,
+    )
 
     sup = supervisor or ProcessGroupSupervisor()
     stage_dir = study_root / "tmp" / f"drive_refseq_pull_{os.getpid()}_{secrets.token_hex(4)}"
@@ -1671,6 +2028,7 @@ def sync_run_artifacts_to_drive(
     max_daily_upload_bytes: int = MAX_DAILY_UPLOAD_BYTES,
     upload_ledger_path: Path | str | None = None,
     qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
     qos_poll_sec: float = MEDIA_QOS_RPC_POLL_SEC,
     hysteresis_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
     ignore_blackout: bool = False,
@@ -1683,8 +2041,9 @@ def sync_run_artifacts_to_drive(
     tag = _validate_engine_tag(engine_tag)
     study_root, _ = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
-    _enforce_rclone_conf_permissions(conf_path)
-    run_env = _build_rclone_env(study_root, conf_path, base_env=env)
+    if not dry_run:
+        _enforce_rclone_conf_permissions(conf_path)
+    run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
 
     local_run = validate_media_backups_path(
@@ -1708,18 +2067,6 @@ def sync_run_artifacts_to_drive(
     ledger_p = Path(upload_ledger_path) if upload_ledger_path is not None else (study_root / DEFAULT_UPLOAD_LEDGER_NAME)
     ledger = RollingUploadLedger(ledger_p, max_daily_bytes=max_daily_upload_bytes)
     get_now = now_fn or time.time
-    now_ts = float(get_now())
-    if not ledger.can_upload(total_bytes, now_epoch=now_ts):
-        return {
-            "engine_tag": tag,
-            "local_dir": str(local_run),
-            "remote_dir": remote_dir,
-            "files_count": len(files),
-            "bytes": total_bytes,
-            "deferred_daily_cap": True,
-            "ok": False,
-            "reason": "daily_upload_cap_700gib_reached",
-        }
 
     if dry_run:
         return {
@@ -1728,7 +2075,50 @@ def sync_run_artifacts_to_drive(
             "remote_dir": remote_dir,
             "files_count": len(files),
             "bytes": total_bytes,
+            "delta_bytes": total_bytes,
             "dry_run": True,
+            "ok": True,
+        }
+
+    wait_for_media_qos_clear(
+        probe_fn=qos_probe_fn,
+        sleep_fn=qos_sleep_fn,
+        ignore_blackout=ignore_blackout,
+    )
+    remote_ok, pre_remote_map, delta_bytes, delta_files = _compute_directory_upload_delta(
+        local_run,
+        files,
+        remote_dir,
+        rclone_bin=rc_bin,
+        rclone_config=conf_path,
+        env=run_env,
+    )
+    now_ts = float(get_now())
+    if not ledger.can_upload(delta_bytes, now_epoch=now_ts):
+        return {
+            "engine_tag": tag,
+            "local_dir": str(local_run),
+            "remote_dir": remote_dir,
+            "files_count": len(files),
+            "bytes": total_bytes,
+            "delta_bytes": delta_bytes,
+            "uploaded_bytes": 0,
+            "deferred_daily_cap": True,
+            "ok": False,
+            "reason": "daily_upload_cap_700gib_reached",
+        }
+    if remote_ok and delta_files == 0:
+        return {
+            "engine_tag": tag,
+            "local_dir": str(local_run),
+            "remote_dir": remote_dir,
+            "files_count": len(files),
+            "bytes": total_bytes,
+            "delta_bytes": 0,
+            "uploaded_bytes": 0,
+            "skipped_unchanged": len(files),
+            "returncode": 0,
+            "stderr": "",
             "ok": True,
         }
 
@@ -1744,14 +2134,175 @@ def sync_run_artifacts_to_drive(
         env=run_env,
         supervisor=supervisor,
     )
-    if res.ok and total_bytes > 0:
-        ledger.record_upload(f"RUN:{tag}", remote_dir, total_bytes, tier=1, now_epoch=float(get_now()))
+    if res.ok:
+        uploaded_bytes = delta_bytes
+    else:
+        uploaded_bytes = _measure_post_failure_uploaded_bytes(
+            pre_remote_map if remote_ok else None,
+            remote_dir,
+            rclone_bin=rc_bin,
+            rclone_config=conf_path,
+            env=run_env,
+            rc_bytes_transferred=res.bytes_transferred,
+        )
+    if uploaded_bytes > 0:
+        ledger.record_upload(f"RUN:{tag}", remote_dir, uploaded_bytes, tier=1, now_epoch=float(get_now()))
     return {
         "engine_tag": tag,
         "local_dir": str(local_run),
         "remote_dir": remote_dir,
         "files_count": len(files),
         "bytes": total_bytes,
+        "delta_bytes": delta_bytes,
+        "uploaded_bytes": uploaded_bytes,
+        "returncode": res.returncode,
+        "stderr": res.stderr.strip()[-300:],
+        "ok": res.ok,
+    }
+
+
+def sync_goldens_to_drive(
+    *,
+    cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    source_dir: Path | str | None = None,
+    remote: str = DEFAULT_RCLONE_REMOTE,
+    remote_prefix: str = DEFAULT_REMOTE_PREFIX,
+    rclone_config: Path | str | None = None,
+    rclone_bin: str | None = None,
+    max_daily_upload_bytes: int = MAX_DAILY_UPLOAD_BYTES,
+    upload_ledger_path: Path | str | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    qos_poll_sec: float = MEDIA_QOS_RPC_POLL_SEC,
+    hysteresis_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
+    ignore_blackout: bool = False,
+    now_fn: Callable[[], float] | None = None,
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+    supervisor: ProcessGroupSupervisor | None = None,
+) -> dict[str, Any]:
+    """Push harvested G1-G4 goldens under `$STUDY_CACHE_DIR/goldens/` to Google Drive with delta ledgering."""
+    study_root, _ = resolve_cache_paths(cache_dir)
+    conf_path = resolve_rclone_config_path(study_root, rclone_config)
+    if not dry_run:
+        _enforce_rclone_conf_permissions(conf_path)
+    run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
+    rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
+
+    local_goldens = validate_media_backups_path(
+        Path(source_dir) if source_dir is not None else (study_root / "goldens"),
+        label="goldens_dir",
+    )
+    prefix = remote_prefix.strip("/")
+    remote_dir = f"{remote.rstrip(':')}:{prefix}/goldens" if prefix else f"{remote.rstrip(':')}:goldens"
+    files = _collect_regular_files_non_temp(local_goldens)
+    total_bytes = sum(f.stat().st_size for f in files)
+
+    ledger_p = Path(upload_ledger_path) if upload_ledger_path is not None else (study_root / DEFAULT_UPLOAD_LEDGER_NAME)
+    ledger = RollingUploadLedger(ledger_p, max_daily_bytes=max_daily_upload_bytes)
+    get_now = now_fn or time.time
+
+    if dry_run:
+        return {
+            "stage": "drive-sync-goldens",
+            "local_dir": str(local_goldens),
+            "remote_dir": remote_dir,
+            "files_count": len(files),
+            "bytes": total_bytes,
+            "delta_bytes": total_bytes,
+            "dry_run": True,
+            "ok": True,
+        }
+
+    wait_for_media_qos_clear(
+        probe_fn=qos_probe_fn,
+        sleep_fn=qos_sleep_fn,
+        ignore_blackout=ignore_blackout,
+    )
+    if not local_goldens.is_dir():
+        return {
+            "stage": "drive-sync-goldens",
+            "local_dir": str(local_goldens),
+            "remote_dir": remote_dir,
+            "files_count": 0,
+            "bytes": 0,
+            "delta_bytes": 0,
+            "uploaded_bytes": 0,
+            "returncode": 0,
+            "stderr": "",
+            "ok": True,
+        }
+
+    remote_ok, pre_remote_map, delta_bytes, delta_files = _compute_directory_upload_delta(
+        local_goldens,
+        files,
+        remote_dir,
+        rclone_bin=rc_bin,
+        rclone_config=conf_path,
+        env=run_env,
+    )
+    now_ts = float(get_now())
+    if not ledger.can_upload(delta_bytes, now_epoch=now_ts):
+        return {
+            "stage": "drive-sync-goldens",
+            "local_dir": str(local_goldens),
+            "remote_dir": remote_dir,
+            "files_count": len(files),
+            "bytes": total_bytes,
+            "delta_bytes": delta_bytes,
+            "uploaded_bytes": 0,
+            "deferred_daily_cap": True,
+            "ok": False,
+            "reason": "daily_upload_cap_700gib_reached",
+        }
+    if remote_ok and delta_files == 0:
+        return {
+            "stage": "drive-sync-goldens",
+            "local_dir": str(local_goldens),
+            "remote_dir": remote_dir,
+            "files_count": len(files),
+            "bytes": total_bytes,
+            "delta_bytes": 0,
+            "uploaded_bytes": 0,
+            "skipped_unchanged": len(files),
+            "returncode": 0,
+            "stderr": "",
+            "ok": True,
+        }
+
+    res = run_rclone_with_live_qos(
+        ["copy", str(local_goldens), remote_dir, *_exclude_args()],
+        cache_dir=study_root,
+        rclone_config=conf_path,
+        rclone_bin=rc_bin,
+        qos_probe_fn=qos_probe_fn,
+        qos_poll_sec=qos_poll_sec,
+        hysteresis_sec=hysteresis_sec,
+        ignore_blackout=ignore_blackout,
+        env=run_env,
+        supervisor=supervisor,
+    )
+    if res.ok:
+        uploaded_bytes = delta_bytes
+    else:
+        uploaded_bytes = _measure_post_failure_uploaded_bytes(
+            pre_remote_map if remote_ok else None,
+            remote_dir,
+            rclone_bin=rc_bin,
+            rclone_config=conf_path,
+            env=run_env,
+            rc_bytes_transferred=res.bytes_transferred,
+        )
+    if uploaded_bytes > 0:
+        ledger.record_upload("GOLDENS_G1_G4", remote_dir, uploaded_bytes, tier=1, now_epoch=float(get_now()))
+    return {
+        "stage": "drive-sync-goldens",
+        "local_dir": str(local_goldens),
+        "remote_dir": remote_dir,
+        "files_count": len(files),
+        "bytes": total_bytes,
+        "delta_bytes": delta_bytes,
+        "uploaded_bytes": uploaded_bytes,
         "returncode": res.returncode,
         "stderr": res.stderr.strip()[-300:],
         "ok": res.ok,
@@ -1769,6 +2320,7 @@ def pull_baseline_results_from_drive(
     rclone_bin: str | None = None,
     results_only: bool = False,
     qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
     qos_poll_sec: float = MEDIA_QOS_RPC_POLL_SEC,
     hysteresis_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
     ignore_blackout: bool = False,
@@ -1780,8 +2332,9 @@ def pull_baseline_results_from_drive(
     tag = _validate_engine_tag(engine_tag)
     study_root, _ = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
-    _enforce_rclone_conf_permissions(conf_path)
-    run_env = _build_rclone_env(study_root, conf_path, base_env=env)
+    if not dry_run:
+        _enforce_rclone_conf_permissions(conf_path)
+    run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
 
     target_dir = validate_media_backups_path(
@@ -1802,6 +2355,12 @@ def pull_baseline_results_from_drive(
             "dry_run": True,
             "ok": True,
         }
+
+    wait_for_media_qos_clear(
+        probe_fn=qos_probe_fn,
+        sleep_fn=qos_sleep_fn,
+        ignore_blackout=ignore_blackout,
+    )
 
     sup = supervisor or ProcessGroupSupervisor()
     stage_dir = study_root / "tmp" / f"drive_run_pull_{tag}_{os.getpid()}_{secrets.token_hex(4)}"
@@ -1903,8 +2462,9 @@ def mount_drive_readonly(
     """
     study_root, _ = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
-    _enforce_rclone_conf_permissions(conf_path)
-    run_env = _build_rclone_env(study_root, conf_path, base_env=env)
+    if not dry_run:
+        _enforce_rclone_conf_permissions(conf_path)
+    run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
 
     raw_mp = Path(mount_point) if mount_point is not None else (study_root / DEFAULT_MOUNT_DIR_NAME)
@@ -1917,7 +2477,7 @@ def mount_drive_readonly(
         snap = dataclasses.replace(snap, in_maintenance_blackout=False)
     budget = solve_study_network_qos(snap)
 
-    sock_path = _resolve_rclone_rc_socket_path(study_root, run_env)
+    sock_path = _resolve_mount_rc_socket_path(study_root, mp, run_env, materialize=not dry_run)
     prefix = remote_prefix.strip("/")
     remote_spec = f"{remote.rstrip(':')}:{prefix}" if prefix else f"{remote.rstrip(':')}:"
 
@@ -1961,6 +2521,11 @@ def mount_drive_readonly(
 
     mp.mkdir(parents=True, exist_ok=True)
     vfs_cache.mkdir(parents=True, exist_ok=True)
+    try:
+        if sock_path.exists() or sock_path.is_symlink():
+            sock_path.unlink()
+    except OSError:
+        pass
     res = subprocess.run(
         wrapped_cmd,
         stdout=subprocess.PIPE,
@@ -1969,6 +2534,12 @@ def mount_drive_readonly(
         env=run_env,
         check=False,
     )
+    if res.returncode != 0:
+        try:
+            if sock_path.exists() or sock_path.is_symlink():
+                sock_path.unlink()
+        except OSError:
+            pass
     return {
         "mount_point": str(mp),
         "remote_spec": remote_spec,
@@ -1985,21 +2556,43 @@ def unmount_drive(
     *,
     mount_point: Path | str | None = None,
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    rc_socket_path: Path | str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Unmount a read-only rclone FUSE mount cleanly via `fusermount3 -u` (fallback `fusermount`/`umount`)."""
+    """Unmount a read-only rclone FUSE mount cleanly and unlink its Unix-domain RC socket."""
     study_root, _ = resolve_cache_paths(cache_dir)
     raw_mp = Path(mount_point) if mount_point is not None else (study_root / DEFAULT_MOUNT_DIR_NAME)
     mp = validate_media_backups_path(raw_mp, label="mount_point")
+    sock_path = (
+        validate_media_backups_path(rc_socket_path, label="rc_socket_path")
+        if rc_socket_path is not None
+        else _resolve_mount_rc_socket_path(study_root, mp, materialize=False)
+    )
 
     fusermount = shutil.which("fusermount3") or shutil.which("fusermount")
     cmd = [fusermount, "-u", str(mp)] if fusermount else ["umount", str(mp)]
     if dry_run:
-        return {"mount_point": str(mp), "cmd": cmd, "dry_run": True, "ok": True}
+        return {
+            "mount_point": str(mp),
+            "rc_socket_path": str(sock_path),
+            "cmd": cmd,
+            "dry_run": True,
+            "ok": True,
+        }
 
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    unlinked = False
+    if res.returncode == 0:
+        try:
+            if sock_path.exists() or sock_path.is_symlink():
+                sock_path.unlink()
+                unlinked = True
+        except OSError:
+            pass
     return {
         "mount_point": str(mp),
+        "rc_socket_path": str(sock_path),
+        "rc_socket_unlinked": unlinked,
         "cmd": cmd,
         "returncode": res.returncode,
         "stderr": res.stderr.strip()[-300:],
@@ -2025,9 +2618,7 @@ def bootstrap_rclone_remote(
     """
     study_root, _ = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
-    conf_path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(conf_path.parent, 0o700)
-    run_env = _build_rclone_env(study_root, conf_path, base_env=env)
+    run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
 
     remote_name = remote.rstrip(":")
@@ -2055,6 +2646,8 @@ def bootstrap_rclone_remote(
             "ok": True,
         }
 
+    conf_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(conf_path.parent, 0o700)
     res = subprocess.run(cmd, env=run_env, check=False)
     _enforce_rclone_conf_permissions(conf_path)
     return {
@@ -2082,14 +2675,25 @@ def _manifest_prep_counts(manifest_path: Path | str) -> dict[str, int]:
     }
 
 
-def _add_common_args(p: argparse.ArgumentParser) -> None:
+def _add_common_args(
+    p: argparse.ArgumentParser,
+    *,
+    include_remote: bool = True,
+    include_remote_prefix: bool = True,
+    include_ignore_blackout: bool = True,
+    include_dry_run: bool = True,
+) -> None:
     p.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR), help="Study cache directory under /mnt/media_backups/")
-    p.add_argument("--remote", default=DEFAULT_RCLONE_REMOTE, help="rclone remote name")
-    p.add_argument("--remote-prefix", default=DEFAULT_REMOTE_PREFIX, help="Remote path prefix inside Drive folder")
-    p.add_argument("--rclone-config", default=None, help="Explicit rclone.conf path under /mnt/media_backups/")
-    p.add_argument("--rclone-bin", default=None, help="Explicit rclone binary path")
-    p.add_argument("--ignore-blackout", action="store_true", help="Ignore 03:35-05:20 local maintenance blackout")
-    p.add_argument("--dry-run", action="store_true", help="Plan actions without invoking remote writes/mounts")
+    if include_remote:
+        p.add_argument("--remote", default=DEFAULT_RCLONE_REMOTE, help="rclone remote name")
+        if include_remote_prefix:
+            p.add_argument("--remote-prefix", default=DEFAULT_REMOTE_PREFIX, help="Remote path prefix inside Drive folder")
+        p.add_argument("--rclone-config", default=None, help="Explicit rclone.conf path under /mnt/media_backups/")
+        p.add_argument("--rclone-bin", default=None, help="Explicit rclone binary path")
+    if include_ignore_blackout:
+        p.add_argument("--ignore-blackout", action="store_true", help="Ignore 03:35-05:20 local maintenance blackout")
+    if include_dry_run:
+        p.add_argument("--dry-run", action="store_true", help="Plan actions without mutating local/remote state or mounting")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2099,12 +2703,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Print archive configuration, manifest prep counts, QoS, and upload quota")
-    _add_common_args(p_status)
+    _add_common_args(p_status, include_dry_run=False)
     p_status.add_argument("--manifest", default=str(DEFAULT_MANIFEST), help="Path to plane0_pods_manifest.json")
     p_status.add_argument("--probe-quota", action="store_true", help="Also run live rclone about --json")
 
     p_boot = sub.add_parser("bootstrap-remote", help="Create 0600 rclone.conf entry for Google Drive archive folder")
-    _add_common_args(p_boot)
+    _add_common_args(p_boot, include_remote_prefix=False, include_ignore_blackout=False)
     p_boot.add_argument("--folder-id", default=DEFAULT_DRIVE_FOLDER_ID, help="Google Drive root_folder_id")
     p_boot.add_argument("--headless", action="store_true", help="Set config_is_local=false for headless OAuth")
 
@@ -2132,20 +2736,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_push_run.add_argument("--source-dir", default=None, help="Optional override source directory")
     p_push_run.add_argument("--results-only", action="store_true", help="Exclude raw calls/ directory")
 
-    p_pull_run = sub.add_parser("pull-run", help="Pull versioned baseline run summaries from Drive")
+    p_pull_run = sub.add_parser(
+        "pull-run",
+        help="Pull versioned run artifacts from Drive (pass --results-only to exclude calls/)",
+    )
     _add_common_args(p_pull_run)
     p_pull_run.add_argument("--engine-tag", required=True, help="Versioned run tag (e.g. v1.0.0-baseline)")
     p_pull_run.add_argument("--dest-dir", default=None, help="Optional override destination directory")
     p_pull_run.add_argument("--results-only", action="store_true", help="Exclude raw calls/ directory")
 
-    p_mount = sub.add_parser("mount", help="Mount Drive archive strictly read-only with live QoS RC socket")
+    p_mount = sub.add_parser(
+        "mount",
+        help="Mount Drive archive strictly read-only with initial QoS limits and Unix-domain RC socket",
+    )
     _add_common_args(p_mount)
     p_mount.add_argument("--mount-point", default=None, help="Read-only mount point under /mnt/media_backups/")
     p_mount.add_argument("--foreground", action="store_true", help="Run rclone mount in foreground")
 
-    p_umount = sub.add_parser("unmount", help="Unmount read-only Drive FUSE mount")
-    _add_common_args(p_umount)
+    p_umount = sub.add_parser("unmount", help="Unmount read-only Drive FUSE mount and unlink its RC socket")
+    _add_common_args(p_umount, include_remote=False, include_ignore_blackout=False)
     p_umount.add_argument("--mount-point", default=None, help="Read-only mount point under /mnt/media_backups/")
+    p_umount.add_argument("--rc-socket", default=None, help="Optional explicit mount RC socket path to unlink")
 
     return parser
 
@@ -2298,6 +2909,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rep = unmount_drive(
             mount_point=args.mount_point,
             cache_dir=args.cache_dir,
+            rc_socket_path=args.rc_socket,
             dry_run=bool(args.dry_run),
         )
         print(json.dumps(rep, indent=2, sort_keys=True))

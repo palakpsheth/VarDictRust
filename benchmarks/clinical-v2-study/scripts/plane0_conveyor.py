@@ -622,8 +622,13 @@ def _probe_minimal_mode_active(
                 return True
             continue
         if isinstance(parsed, dict):
-            if bool(parsed.get("active") or parsed.get("entered_at")):
+            if "active" in parsed:
+                if bool(parsed["active"]):
+                    return True
+                continue
+            if "exited_at" not in parsed and bool(parsed.get("entered_at")):
                 return True
+            continue
         elif isinstance(parsed, bool):
             if parsed:
                 return True
@@ -2726,8 +2731,10 @@ def _run_aria2_with_live_qos(
 
         current_rate = int(initial_rate_mbps)
         poll_interval = max(0.05, float(qos_poll_sec))
+        stat_poll_interval = min(1.0, max(0.2, poll_interval))
         tick_sleep = min(0.2, max(0.05, poll_interval / 2.0))
         last_qos_check = time.monotonic()
+        last_stat_check = last_qos_check
         stopped_items: list[dict[str, Any]] | None = None
 
         while proc.poll() is None:
@@ -2749,29 +2756,31 @@ def _run_aria2_with_live_qos(
                     if isinstance(upd_res, dict) and upd_res.get("result") == "OK":
                         current_rate = new_rate
 
-            stat_res = _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.getGlobalStat")
-            if isinstance(stat_res, dict) and isinstance(stat_res.get("result"), dict):
-                gstat = stat_res["result"]
-                num_active = _safe_int_qos(gstat.get("numActive"), 0)
-                num_waiting = _safe_int_qos(gstat.get("numWaiting"), 0)
-                num_stopped = _safe_int_qos(gstat.get("numStopped"), 0)
-                if num_active == 0 and num_waiting == 0 and num_stopped >= 1:
-                    ts_res = _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.tellStopped", [0, 10])
-                    if isinstance(ts_res, dict) and isinstance(ts_res.get("result"), list):
-                        stopped_items = [x for x in ts_res["result"] if isinstance(x, dict)]
-                    _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.forceShutdown")
-                    try:
-                        proc.wait(timeout=8.0)
-                    except subprocess.TimeoutExpired:
+            if (now_mono - last_stat_check) >= stat_poll_interval:
+                last_stat_check = now_mono
+                stat_res = _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.getGlobalStat")
+                if isinstance(stat_res, dict) and isinstance(stat_res.get("result"), dict):
+                    gstat = stat_res["result"]
+                    num_active = _safe_int_qos(gstat.get("numActive"), 0)
+                    num_waiting = _safe_int_qos(gstat.get("numWaiting"), 0)
+                    num_stopped = _safe_int_qos(gstat.get("numStopped"), 0)
+                    if num_active == 0 and num_waiting == 0 and num_stopped >= 1:
+                        ts_res = _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.tellStopped", [0, 10])
+                        if isinstance(ts_res, dict) and isinstance(ts_res.get("result"), list):
+                            stopped_items = [x for x in ts_res["result"] if isinstance(x, dict)]
+                        _aria2_jsonrpc_call(rpc_port, rpc_secret, "aria2.forceShutdown")
                         try:
-                            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                        except OSError:
-                            pass
-                        try:
-                            proc.wait(timeout=2.0)
+                            proc.wait(timeout=8.0)
                         except subprocess.TimeoutExpired:
-                            pass
-                    break
+                            try:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                            except OSError:
+                                pass
+                            try:
+                                proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        break
 
             time.sleep(tick_sleep)
 
@@ -2796,13 +2805,24 @@ def _run_aria2_with_live_qos(
         if proc is not None:
             if proc.poll() is None:
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    pgid = os.getpgid(proc.pid)
+                except OSError:
+                    pgid = proc.pid
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
                 except OSError:
                     pass
                 try:
                     proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
-                    pass
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
@@ -2825,6 +2845,7 @@ def download_single_url(
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
     qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
     qos_poll_sec: float = MEDIA_QOS_RPC_POLL_SEC,
     qos_cooldown_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
     ignore_blackout: bool = False,
@@ -2883,6 +2904,14 @@ def download_single_url(
             if ok_ar:
                 return True, msg_ar
             _remove_path_and_aria2(part_path)
+            # Re-check QoS clear & live qos_ctrl rate right before aria2c -> curl fallback
+            fb_budget = wait_for_media_qos_clear(
+                probe_fn=probe_fn,
+                sleep_fn=qos_sleep_fn,
+                ignore_blackout=ignore_blackout,
+            )
+            live_budget = qos_ctrl.update(fb_budget)
+            eff_rate_mbps = max(1, min(int(max_rate_mbps), int(live_budget.download_mb_s)))
 
         curl_bin = _resolve_tool("curl", env)
         curl_cmd = [
@@ -3441,6 +3470,35 @@ def _verify_post_action_outputs(
                 return False, f"missing or empty HISAT2 shard: {ht2.name}"
         return True, "OK"
 
+    if post_action in ("liftover_bed", "merge_exome_plus_drivers_bed"):
+        if not dest_path.exists() or dest_path.stat().st_size <= 0:
+            return False, f"missing or empty {post_action} output: {dest_path}"
+        if dest_path.name.endswith((".gz", ".bgz")):
+            try:
+                with open(dest_path, "rb") as fh:
+                    magic = fh.read(2)
+            except OSError as exc:
+                return False, f"cannot read {post_action} output {dest_path}: {exc}"
+            if magic != b"\x1f\x8b":
+                return False, f"invalid gzip header magic on {post_action} output: {dest_path.name}"
+        return True, "OK"
+
+    if post_action == "normalize_colo829_sv_truth":
+        if not dest_path.exists() or dest_path.stat().st_size <= 0:
+            return False, f"missing or empty normalize_colo829_sv_truth output: {dest_path}"
+        if dest_path.name.endswith(".gz"):
+            try:
+                with open(dest_path, "rb") as fh:
+                    magic = fh.read(2)
+            except OSError as exc:
+                return False, f"cannot read normalize_colo829_sv_truth output {dest_path}: {exc}"
+            if magic != b"\x1f\x8b":
+                return False, f"invalid gzip header magic on normalize_colo829_sv_truth VCF: {dest_path.name}"
+            tbi_path = pathlib.Path(str(dest_path) + ".tbi")
+            if not tbi_path.exists() or tbi_path.stat().st_size <= 0:
+                return False, f"missing or empty tabix sidecar: {tbi_path.name}"
+        return True, "OK"
+
     return True, "OK"
 
 
@@ -3855,13 +3913,23 @@ def _normalize_colo829_sv_truth(
     unsorted_vcf = work_dir / "colo829_norm.unsorted.vcf"
     unsorted_vcf.write_text("\n".join(vcf_rows) + "\n", encoding="utf-8")
     out_fmt = "-Oz" if dest_vcf.name.endswith(".gz") else "-Ov"
-    sorted_part = work_dir / f"{dest_vcf.name}.sorted.part"
+    sorted_part = work_dir / f"sorted.part.{dest_vcf.name}"
     sort_res = supervisor.run([bcftools, "sort", out_fmt, "-o", str(sorted_part), str(unsorted_vcf)], env=env)
     if sort_res.returncode != 0:
+        _remove_path_and_aria2(sorted_part)
         return False, f"bcftools sort failed on COLO829 SV truth: {sort_res.stderr.strip()}"
-    os.replace(sorted_part, dest_vcf)
     if dest_vcf.name.endswith(".gz"):
-        supervisor.run([bcftools, "index", "-f", "-t", str(dest_vcf)], env=env)
+        idx_res = supervisor.run([bcftools, "index", "-f", "-t", str(sorted_part)], env=env)
+        sorted_tbi = pathlib.Path(f"{sorted_part}.tbi")
+        if idx_res.returncode != 0 or not sorted_tbi.exists() or sorted_tbi.stat().st_size <= 0:
+            _remove_path_and_aria2(sorted_part)
+            _remove_path_and_aria2(sorted_tbi)
+            return (
+                False,
+                f"bcftools index failed on COLO829 SV truth (rc={idx_res.returncode}): {idx_res.stderr.strip()}",
+            )
+        os.replace(sorted_tbi, pathlib.Path(f"{dest_vcf}.tbi"))
+    os.replace(sorted_part, dest_vcf)
     return True, "normalize_colo829_sv_truth OK"
 
 
@@ -4248,9 +4316,12 @@ def _execute_item(
             part_crai = pathlib.Path(str(part_cram) + ".crai")
             strip_tags = item.get("strip_tags")
             last_err = "no URLs supplied"
-            for u in urls:
+            for url_idx, u in enumerate(urls):
                 _remove_path_and_aria2(part_cram)
-                if u.endswith(".cram") and not strip_tags and dest_path.name.endswith(".cram"):
+                u_norm = normalize_gcs_to_https_url(u)
+                u_base = u_norm.split("?", 1)[0].strip().lower()
+                is_cram_src = u_base.endswith(".cram")
+                if is_cram_src and not strip_tags and dest_path.name.lower().endswith(".cram"):
                     ok_dl, msg_dl = download_single_url(
                         u,
                         part_cram,
@@ -4258,12 +4329,20 @@ def _execute_item(
                         env=env,
                         supervisor=supervisor,
                         qos_probe_fn=qos_probe_fn,
+                        qos_sleep_fn=qos_sleep_fn,
                         ignore_blackout=ignore_blackout,
                     )
                     if not ok_dl:
                         last_err = msg_dl
                         continue
-                    crai_url = item.get("bai_url") or (u + ".crai")
+                    explicit_idx = item.get("bai_url") or item.get("crai_url")
+                    if explicit_idx and url_idx == 0:
+                        crai_url = normalize_gcs_to_https_url(str(explicit_idx))
+                    elif "?" in u_norm:
+                        base_part, query_part = u_norm.split("?", 1)
+                        crai_url = f"{base_part}.crai?{query_part}"
+                    else:
+                        crai_url = u_norm + ".crai"
                     ok_idx, _ = download_single_url(
                         crai_url,
                         part_crai,
@@ -4271,6 +4350,7 @@ def _execute_item(
                         env=env,
                         supervisor=supervisor,
                         qos_probe_fn=qos_probe_fn,
+                        qos_sleep_fn=qos_sleep_fn,
                         ignore_blackout=ignore_blackout,
                     )
                     if not ok_idx or not part_crai.exists():

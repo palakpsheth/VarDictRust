@@ -73,6 +73,7 @@ from lib.drive_archive import (  # noqa: E402
     restore_pod_items_from_drive,
     run_rclone_with_live_qos,
     sync_csra_refseq_cache_with_drive,
+    sync_goldens_to_drive,
     sync_run_artifacts_to_drive,
     unmount_drive,
 )
@@ -1125,4 +1126,518 @@ def test_unlimited_drive_ordering_partial_skip_and_all_10_cli_subcommands(
     assert [x["id"] for x in rep["archived"]] == ["W_T1", "W_T2"]
     assert [x["id"] for x in rep["skipped_partial"]] == ["W_PART"]
     assert not (drive_env["remote_backing"] / DEFAULT_REMOTE_PREFIX / "prestage" / "a1_cram" / "half.part.cram").exists()
+
+
+# ---------------------------------------------------------------------------
+# Task R5 Regression Tests (CRIT-1, IMP-3, IMP-4, IMP-5, MIN-8)
+# ---------------------------------------------------------------------------
+
+
+def test_crit1_unconditional_wait_for_media_qos_clear_without_custom_callbacks(
+    drive_env: dict[str, pathlib.Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CRIT-1: All 6 Drive ops invoke wait_for_media_qos_clear unconditionally when dry_run=False."""
+    import lib.drive_archive as da
+
+    cache_dir = drive_env["cache_dir"]
+    prestage_dir = drive_env["prestage_dir"]
+    rclone_conf = drive_env["rclone_conf"]
+
+    # Stage 1 Tier-1 item, refseq, run, and goldens
+    bed_p = prestage_dir / "static" / "kb" / "lifted.bed"
+    bed_p.parent.mkdir(parents=True, exist_ok=True)
+    bed_p.write_text("chr1\t10\t20\n", encoding="ascii")
+    manifest_p = drive_env["root"] / "manifest_crit1.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "references": {},
+                "items": [
+                    {
+                        "id": "CRIT1_BED",
+                        "pod_id": "P1",
+                        "transform_recipe": "STATIC_DOWNLOAD",
+                        "post_action": "liftover_bed",
+                        "dest": "static/kb/lifted.bed",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    refseq_dir = cache_dir / "ncbi" / "public" / "refseq"
+    refseq_dir.mkdir(parents=True, exist_ok=True)
+    (refseq_dir / "NC_000001.11").write_bytes(b"REFSEQ")
+
+    run_dir = cache_dir / "runs" / "v2-crit1"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "summary.tsv").write_text("ok\n", encoding="ascii")
+
+    goldens_dir = cache_dir / "goldens" / "G1"
+    goldens_dir.mkdir(parents=True, exist_ok=True)
+    (goldens_dir / "g1.bam").write_bytes(b"GOLD")
+
+    wait_calls: list[dict[str, object]] = []
+    sleeps: list[float] = []
+    probe_state = {"paused_next": True}
+
+    def fake_probe(*, ignore_blackout: bool = False) -> MediaQoSSnapshot:
+        if probe_state["paused_next"]:
+            probe_state["paused_next"] = False
+            return _make_snapshot(domain_backup_saturated=True)
+        return _make_snapshot()
+
+    orig_wait = da.wait_for_media_qos_clear
+
+    def spy_wait(*, probe_fn=None, sleep_fn=None, ignore_blackout: bool = False, **kwargs):
+        wait_calls.append({"probe_fn": probe_fn, "sleep_fn": sleep_fn, "ignore_blackout": ignore_blackout})
+        probe_state["paused_next"] = True
+        return orig_wait(
+            probe_fn=probe_fn or (lambda: fake_probe(ignore_blackout=ignore_blackout)),
+            sleep_fn=sleep_fn or sleeps.append,
+            ignore_blackout=ignore_blackout,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(da, "wait_for_media_qos_clear", spy_wait)
+    monkeypatch.setattr(da, "probe_media_qos_snapshot", lambda ignore_blackout=False: _make_snapshot())
+
+    # dry_run=True must NOT call wait_for_media_qos_clear
+    assert archive_pod_items_to_drive(
+        pod_id="P1", cache_dir=cache_dir, manifest_path=manifest_p, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN), dry_run=True
+    )["ok"]
+    assert sync_csra_refseq_cache_with_drive(
+        direction="push", cache_dir=cache_dir, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN), dry_run=True
+    )["ok"]
+    assert sync_run_artifacts_to_drive(
+        engine_tag="v2-crit1", cache_dir=cache_dir, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN), dry_run=True
+    )["ok"]
+    assert pull_baseline_results_from_drive(
+        engine_tag="v2-crit1", cache_dir=cache_dir, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN), dry_run=True
+    )["ok"]
+    assert sync_goldens_to_drive(
+        cache_dir=cache_dir, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN), dry_run=True
+    )["ok"]
+    assert wait_calls == []
+
+    # Production defaults (qos_probe_fn=None, qos_sleep_fn=None, dry_run=False) MUST call wait_for_media_qos_clear on ALL 6 ops!
+    assert archive_pod_items_to_drive(
+        pod_id="P1", cache_dir=cache_dir, manifest_path=manifest_p, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN)
+    )["ok"]
+    bed_p.unlink()
+    assert restore_pod_items_from_drive(
+        pod_id="P1", cache_dir=cache_dir, manifest_path=manifest_p, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN)
+    )["ok"]
+    assert sync_csra_refseq_cache_with_drive(
+        direction="push", cache_dir=cache_dir, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN)
+    )["ok"]
+    assert sync_csra_refseq_cache_with_drive(
+        direction="pull", cache_dir=cache_dir, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN)
+    )["ok"]
+    assert sync_run_artifacts_to_drive(
+        engine_tag="v2-crit1", cache_dir=cache_dir, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN)
+    )["ok"]
+    assert pull_baseline_results_from_drive(
+        engine_tag="v2-crit1",
+        dest_dir=cache_dir / "runs" / "v2-crit1-pulled",
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+    )["ok"]
+    assert sync_goldens_to_drive(
+        cache_dir=cache_dir, rclone_config=rclone_conf, rclone_bin=str(RCLONE_BIN)
+    )["ok"]
+
+    assert len(wait_calls) == 7, f"Expected 7 unconditional wait_for_media_qos_clear calls, got {len(wait_calls)}"
+    assert len(sleeps) == 7, f"Expected 7 QoS pause sleeps across all Drive ops, got {len(sleeps)}"
+    assert all(c["probe_fn"] is None and c["sleep_fn"] is None for c in wait_calls)
+
+
+def test_imp3_archive_fails_when_required_crai_or_colo829_tbi_missing(
+    drive_env: dict[str, pathlib.Path],
+) -> None:
+    """IMP-3: archive_pod_items_to_drive fails closed if .crai or normalize_colo829_sv_truth .tbi is missing/empty."""
+    cache_dir = drive_env["cache_dir"]
+    prestage_dir = drive_env["prestage_dir"]
+    rclone_conf = drive_env["rclone_conf"]
+
+    cram_no_crai = prestage_dir / "a1_cram" / "orphan.cram"
+    cram_no_crai.parent.mkdir(parents=True, exist_ok=True)
+    cram_no_crai.write_bytes(b"CRAM-WITHOUT-INDEX")
+
+    cram_empty_crai = prestage_dir / "a1_cram" / "zero_idx.cram"
+    cram_empty_crai.write_bytes(b"CRAM-ZERO-INDEX")
+    pathlib.Path(f"{cram_empty_crai}.crai").write_bytes(b"")
+
+    sv_no_tbi = prestage_dir / "static" / "truth" / "colo829.normalized.vcf.gz"
+    sv_no_tbi.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(sv_no_tbi, "wb") as gfh:
+        gfh.write(b"##fileformat=VCFv4.2\n")
+
+    manifest_p = drive_env["root"] / "manifest_imp3.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "references": {},
+                "items": [
+                    {"id": "ORPHAN_CRAM", "pod_id": "P1", "transform_recipe": "SRA_STREAM_BWA_CRAM", "dest": "a1_cram/orphan.cram"},
+                    {"id": "EMPTY_CRAI", "pod_id": "P1", "transform_recipe": "SRA_STREAM_BWA_CRAM", "dest": "a1_cram/zero_idx.cram"},
+                    {
+                        "id": "SV_NO_TBI",
+                        "pod_id": "P1",
+                        "transform_recipe": "STATIC_DOWNLOAD",
+                        "post_action": "normalize_colo829_sv_truth",
+                        "dest": "static/truth/colo829.normalized.vcf.gz",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert rep["ok"] is False
+    assert rep["archived"] == []
+    assert rep["tier1_failed_count"] == 3
+    failed_ids = {f["id"] for f in rep["failed"]}
+    assert failed_ids == {"ORPHAN_CRAM", "EMPTY_CRAI", "SV_NO_TBI"}
+    assert not (drive_env["remote_backing"] / DEFAULT_REMOTE_PREFIX / "prestage" / "a1_cram" / "orphan.cram").exists()
+    assert not (drive_env["remote_backing"] / DEFAULT_REMOTE_PREFIX / "prestage" / "static" / "truth" / "colo829.normalized.vcf.gz").exists()
+
+
+def test_imp4_custom_cache_dir_remaps_live_manifest_hisat2_prefix_and_catches_escape(
+    drive_env: dict[str, pathlib.Path],
+) -> None:
+    """IMP-4: Custom --cache-dir remaps DEFAULT_CACHE_DIR/prestage -> prestage_dir & catches out-of-prestage ValueError."""
+    cache_dir = drive_env["cache_dir"]
+    prestage_dir = drive_env["prestage_dir"]
+    rclone_conf = drive_env["rclone_conf"]
+
+    live_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    live_refs = live_manifest["references"]
+    # Confirm live manifest still contains the absolute DEFAULT_CACHE_DIR/prestage hisat2_prefix
+    assert live_refs["GRCh38.d1.vd1"]["hisat2_prefix"].startswith(
+        "/mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/"
+    )
+
+    hs_dest = prestage_dir / "static" / "ref" / "hisat2" / "grch38_snptran.tar.gz"
+    hs_dest.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(hs_dest, "wb") as gfh:
+        gfh.write(b"hisat2-tar")
+    hs_prefix_custom = prestage_dir / "static" / "ref" / "hisat2" / "grch38_snp_tran" / "genome_snp_tran"
+    hs_prefix_custom.parent.mkdir(parents=True, exist_ok=True)
+    for idx in range(1, 9):
+        pathlib.Path(f"{hs_prefix_custom}.{idx}.ht2").write_bytes(f"shard-{idx}".encode("ascii"))
+
+    hisat_item = {
+        "id": "P0_HISAT2_LIVE_REFS",
+        "pod_id": "P0",
+        "transform_recipe": "STATIC_DOWNLOAD",
+        "post_action": "hisat2_build",
+        "dest": "static/ref/hisat2/grch38_snptran.tar.gz",
+        "ref_fasta_id": "GRCh38.d1.vd1",
+    }
+    manifest_p = drive_env["root"] / "manifest_imp4.json"
+    manifest_p.write_text(json.dumps({"references": live_refs, "items": [hisat_item]}), encoding="utf-8")
+
+    # Archive + wipe + restore under custom cache_dir using LIVE manifest references
+    push_rep = archive_pod_items_to_drive(
+        pod_id="P0",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert push_rep["ok"] is True, push_rep
+    assert len(push_rep["archived"]) == 1
+    assert len(push_rep["archived"][0]["files"]) == 9
+
+    shutil.rmtree(prestage_dir)
+    prestage_dir.mkdir(parents=True, exist_ok=True)
+    pull_rep = restore_pod_items_from_drive(
+        pod_id="P0",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert pull_rep["ok"] is True, pull_rep
+    assert len(pull_rep["restored"]) == 1
+    assert pathlib.Path(f"{hs_prefix_custom}.8.ht2").is_file()
+
+    # Escaping hisat2_prefix outside BOTH DEFAULT_CACHE_DIR/prestage and custom prestage_dir is caught cleanly into failed
+    escaped_dir = drive_env["root"] / "outside_prestage_hs"
+    escaped_dir.mkdir(parents=True, exist_ok=True)
+    escaped_prefix = escaped_dir / "genome_snp_tran"
+    for idx in range(1, 9):
+        pathlib.Path(f"{escaped_prefix}.{idx}.ht2").write_bytes(f"esc-{idx}".encode("ascii"))
+    esc_item = dict(hisat_item, id="P0_HISAT2_ESCAPED", hisat2_prefix=str(escaped_prefix))
+    esc_manifest = drive_env["root"] / "manifest_imp4_esc.json"
+    esc_manifest.write_text(json.dumps({"references": {}, "items": [esc_item]}), encoding="utf-8")
+
+    esc_push = archive_pod_items_to_drive(
+        pod_id="P0",
+        cache_dir=cache_dir,
+        manifest_path=esc_manifest,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert esc_push["ok"] is False
+    assert len(esc_push["failed"]) == 1 and "escapes prestage_dir" in esc_push["failed"][0]["reason"]
+
+    shutil.rmtree(prestage_dir)
+    prestage_dir.mkdir(parents=True, exist_ok=True)
+    esc_pull = restore_pod_items_from_drive(
+        pod_id="P0",
+        cache_dir=cache_dir,
+        manifest_path=esc_manifest,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert esc_pull["ok"] is False
+    assert len(esc_pull["failed"]) == 1 and "escapes prestage_dir" in esc_pull["failed"][0]["reason"]
+
+
+def test_imp5_delta_upload_ledger_and_partial_mid_bundle_failure_accounting(
+    drive_env: dict[str, pathlib.Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IMP-5: Unchanged push-refseq/push-run/goldens burn 0 ledger bytes; mid-bundle failure records uploaded bytes."""
+    import lib.drive_archive as da
+
+    cache_dir = drive_env["cache_dir"]
+    prestage_dir = drive_env["prestage_dir"]
+    rclone_conf = drive_env["rclone_conf"]
+    ledger_p = cache_dir / "drive_upload_ledger.jsonl"
+    now = 1_800_000_000.0
+    ledger = RollingUploadLedger(ledger_p, max_daily_bytes=10_000)
+
+    # 1. Refseq, run, and goldens initial push
+    refseq_dir = cache_dir / "ncbi" / "public" / "refseq"
+    refseq_dir.mkdir(parents=True, exist_ok=True)
+    (refseq_dir / "NC_000001.11").write_bytes(b"A" * 100)
+
+    run_dir = cache_dir / "runs" / "v2-imp5"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "res.tsv").write_bytes(b"B" * 200)
+
+    goldens_dir = cache_dir / "goldens" / "G1"
+    goldens_dir.mkdir(parents=True, exist_ok=True)
+    (goldens_dir / "g1.bam").write_bytes(b"C" * 300)
+
+    r1 = sync_csra_refseq_cache_with_drive(
+        direction="push",
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        max_daily_upload_bytes=10_000,
+        upload_ledger_path=ledger_p,
+        qos_probe_fn=lambda: _make_snapshot(),
+        now_fn=lambda: now,
+        ignore_blackout=True,
+    )
+    assert r1["ok"] and r1["uploaded_bytes"] == 100
+    r2 = sync_run_artifacts_to_drive(
+        engine_tag="v2-imp5",
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        max_daily_upload_bytes=10_000,
+        upload_ledger_path=ledger_p,
+        qos_probe_fn=lambda: _make_snapshot(),
+        now_fn=lambda: now,
+        ignore_blackout=True,
+    )
+    assert r2["ok"] and r2["uploaded_bytes"] == 200
+    r3 = sync_goldens_to_drive(
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        max_daily_upload_bytes=10_000,
+        upload_ledger_path=ledger_p,
+        qos_probe_fn=lambda: _make_snapshot(),
+        now_fn=lambda: now,
+        ignore_blackout=True,
+    )
+    assert r3["ok"] and r3["uploaded_bytes"] == 300
+    assert ledger.uploaded_bytes_in_window(now_epoch=now) == 600
+
+    # Re-run all 3 unchanged EVEN WITH max_daily_upload_bytes=600 (0 remaining!) -> 0 delta bytes burned!
+    r1_again = sync_csra_refseq_cache_with_drive(
+        direction="push",
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        max_daily_upload_bytes=600,
+        upload_ledger_path=ledger_p,
+        qos_probe_fn=lambda: _make_snapshot(),
+        now_fn=lambda: now,
+        ignore_blackout=True,
+    )
+    assert r1_again["ok"] and r1_again["delta_bytes"] == 0 and r1_again["uploaded_bytes"] == 0
+    r2_again = sync_run_artifacts_to_drive(
+        engine_tag="v2-imp5",
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        max_daily_upload_bytes=600,
+        upload_ledger_path=ledger_p,
+        qos_probe_fn=lambda: _make_snapshot(),
+        now_fn=lambda: now,
+        ignore_blackout=True,
+    )
+    assert r2_again["ok"] and r2_again["delta_bytes"] == 0 and r2_again["uploaded_bytes"] == 0
+    r3_again = sync_goldens_to_drive(
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        max_daily_upload_bytes=600,
+        upload_ledger_path=ledger_p,
+        qos_probe_fn=lambda: _make_snapshot(),
+        now_fn=lambda: now,
+        ignore_blackout=True,
+    )
+    assert r3_again["ok"] and r3_again["delta_bytes"] == 0 and r3_again["uploaded_bytes"] == 0
+    assert ledger.uploaded_bytes_in_window(now_epoch=now) == 600
+
+    # Adding one 25-byte file burns ONLY 25 bytes (not 125!)
+    (refseq_dir / "NC_000002.12").write_bytes(b"D" * 25)
+    r1_delta = sync_csra_refseq_cache_with_drive(
+        direction="push",
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        max_daily_upload_bytes=10_000,
+        upload_ledger_path=ledger_p,
+        qos_probe_fn=lambda: _make_snapshot(),
+        now_fn=lambda: now,
+        ignore_blackout=True,
+    )
+    assert r1_delta["ok"] and r1_delta["delta_bytes"] == 25 and r1_delta["uploaded_bytes"] == 25
+    assert ledger.uploaded_bytes_in_window(now_epoch=now) == 625
+
+    # 2. Mid-bundle failure in archive_pod_items_to_drive MUST record uploaded_bytes_item > 0 before continue
+    cram_p = prestage_dir / "a1_cram" / "midfail.cram"
+    cram_p.parent.mkdir(parents=True, exist_ok=True)
+    cram_p.write_bytes(b"X" * 1000)
+    pathlib.Path(f"{cram_p}.crai").write_bytes(b"Y" * 200)
+    manifest_mf = drive_env["root"] / "manifest_midfail.json"
+    manifest_mf.write_text(
+        json.dumps(
+            {
+                "references": {},
+                "items": [
+                    {"id": "MIDFAIL_CRAM", "pod_id": "P1", "transform_recipe": "SRA_STREAM_BWA_CRAM", "dest": "a1_cram/midfail.cram"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    orig_run = da.run_rclone_with_live_qos
+    call_n = {"n": 0}
+
+    def fail_on_second_file(rclone_args, **kwargs):
+        call_n["n"] += 1
+        if call_n["n"] == 1:
+            return orig_run(rclone_args, **kwargs)
+        b = da.solve_study_network_qos(_make_snapshot())
+        return da.RcloneRunResult(
+            returncode=1,
+            ok=False,
+            stdout="",
+            stderr="simulated mid-bundle failure on .crai",
+            cmd=("rclone",),
+            rc_socket_path=cache_dir / "xdg_runtime" / "fake.sock",
+            initial_budget=b,
+            final_budget=b,
+            bwlimit_updates=(),
+            bytes_transferred=0,
+        )
+
+    monkeypatch.setattr(da, "run_rclone_with_live_qos", fail_on_second_file)
+    mf_rep = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=manifest_mf,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        max_daily_upload_bytes=10_000,
+        upload_ledger_path=ledger_p,
+        qos_probe_fn=lambda: _make_snapshot(),
+        now_fn=lambda: now,
+        ignore_blackout=True,
+    )
+    assert mf_rep["ok"] is False
+    assert len(mf_rep["failed"]) == 1
+    assert mf_rep["failed"][0]["uploaded_bytes"] == 1000
+    assert ledger.uploaded_bytes_in_window(now_epoch=now) == 625 + 1000
+
+
+def test_min8_dry_run_no_mutation_unmount_unlinks_socket_and_cli_help(
+    drive_env: dict[str, pathlib.Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MIN-8: dry_run creates zero dirs; unmount_drive unlinks mount RC socket; CLI flags aligned."""
+    from lib.drive_archive import build_parser
+
+    fresh_cache = drive_env["root"] / "untouched_dry_cache"
+    assert not fresh_cache.exists()
+
+    boot = bootstrap_rclone_remote(cache_dir=fresh_cache, dry_run=True)
+    assert boot["ok"] is True
+    assert not fresh_cache.exists(), "bootstrap_rclone_remote(dry_run=True) must not mkdir/chmod"
+
+    mnt = mount_drive_readonly(
+        cache_dir=fresh_cache,
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+        dry_run=True,
+    )
+    assert mnt["ok"] is True
+    assert not fresh_cache.exists(), "mount_drive_readonly(dry_run=True) must not materialize sandbox/runtime dirs"
+
+    # Simulate live unmount unlinking the deterministic mount RC socket
+    sock_p = pathlib.Path(mnt["rc_socket_path"])
+    sock_p.parent.mkdir(parents=True, exist_ok=True)
+    sock_p.write_bytes(b"")
+    assert sock_p.exists()
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    umnt = unmount_drive(mount_point=fresh_cache / "drive_ro_mount", cache_dir=fresh_cache, dry_run=False)
+    assert umnt["ok"] is True
+    assert umnt["rc_socket_unlinked"] is True
+    assert not sock_p.exists(), "unmount_drive must unlink mount RC socket"
+
+    # CLI help / argument alignment
+    parser = build_parser()
+    ns_um = parser.parse_args(["unmount", "--mount-point", str(fresh_cache / "drive_ro_mount"), "--rc-socket", str(sock_p), "--dry-run"])
+    assert ns_um.rc_socket == str(sock_p)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["unmount", "--remote", "foo"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["status", "--dry-run"])
+
 

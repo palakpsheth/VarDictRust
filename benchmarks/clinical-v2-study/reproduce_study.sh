@@ -26,6 +26,7 @@ WORKERS="2"
 SCOPE="all"
 CACHE_DIR="${DEFAULT_CACHE_DIR}"
 RESULTS_DIR=""
+RESULTS_DIR_EXPLICIT=0
 ENGINE_TAG=""
 ARMS_RAW=""
 BASELINE_RESULTS_DIR=""
@@ -331,12 +332,14 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die_usage "--results-dir requires a value"
       validate_media_backups_dir "--results-dir" "$2"
       RESULTS_DIR="$2"
+      RESULTS_DIR_EXPLICIT=1
       shift 2
       ;;
     --results-dir=*)
       val="${1#--results-dir=}"
       validate_media_backups_dir "--results-dir" "${val}"
       RESULTS_DIR="${val}"
+      RESULTS_DIR_EXPLICIT=1
       shift
       ;;
     --engine-tag)
@@ -1049,16 +1052,34 @@ run_drive_sync() {
     local -a push_goldens_cmd=(
       "${PYTHON_BIN}"
       -c
-      'import json, pathlib, sys; from lib.drive_archive import DEFAULT_REMOTE_PREFIX, DEFAULT_UPLOAD_LEDGER_NAME, RollingUploadLedger, _collect_regular_files_non_temp, _exclude_args, run_rclone_with_live_qos; cache_dir, remote = sys.argv[1:3]; gdir = pathlib.Path(cache_dir) / "goldens"; files = _collect_regular_files_non_temp(gdir); total_bytes = sum(f.stat().st_size for f in files); ledger = RollingUploadLedger(pathlib.Path(cache_dir) / DEFAULT_UPLOAD_LEDGER_NAME); colon = ":"; target = f"{remote.rstrip(colon)}:{DEFAULT_REMOTE_PREFIX}/goldens"; (print(json.dumps({"stage": "drive-sync-goldens", "ok": False, "deferred_daily_cap": True, "bytes": total_bytes})) or sys.exit(1)) if not ledger.can_upload(total_bytes) else None; res = run_rclone_with_live_qos(["copy", str(gdir), target, *_exclude_args()], cache_dir=cache_dir); ledger.record_upload("GOLDENS_G1_G4", target, total_bytes, tier=1) if (res.ok and total_bytes > 0) else None; print(json.dumps({"stage": "drive-sync-goldens", "local_dir": str(gdir), "remote_dir": target, "files_count": len(files), "bytes": total_bytes, "ok": res.ok, "returncode": res.returncode})); raise SystemExit(0 if res.ok else 1)'
+      'import json, sys; from lib.drive_archive import sync_goldens_to_drive; cache_dir, remote = sys.argv[1:3]; rep = sync_goldens_to_drive(cache_dir=cache_dir, remote=remote); print(json.dumps(rep, sort_keys=True)); raise SystemExit(0 if rep.get("ok") else 1)'
       "${CACHE_DIR}"
       "${RCLONE_REMOTE}"
     )
     run_cmd "${push_goldens_cmd[@]}"
   fi
 
-  # 4. Versioned run outputs ($CACHE_DIR/runs/<engine_tag>/ or default $RESULTS_DIR)
+  # 4. Versioned run outputs ($CACHE_DIR/runs/<engine_tag>/ or explicit/default $RESULTS_DIR)
   if [[ -n "${ENGINE_TAG}" ]]; then
-    if [[ "${DRY_RUN}" -eq 1 || -d "${CACHE_DIR}/runs/${ENGINE_TAG}" ]]; then
+    if [[ "${RESULTS_DIR_EXPLICIT}" -eq 1 ]]; then
+      if [[ "${DRY_RUN}" -eq 1 || -d "${RESULTS_DIR}" ]]; then
+        local -a push_run_explicit_cmd=(
+          "${PYTHON_BIN}"
+          "-m"
+          "lib.drive_archive"
+          "push-run"
+          "--engine-tag"
+          "${ENGINE_TAG}"
+          "--source-dir"
+          "${RESULTS_DIR}"
+          "--cache-dir"
+          "${CACHE_DIR}"
+          "--remote"
+          "${RCLONE_REMOTE}"
+        )
+        run_cmd "${push_run_explicit_cmd[@]}"
+      fi
+    elif [[ "${DRY_RUN}" -eq 1 || -d "${CACHE_DIR}/runs/${ENGINE_TAG}" ]]; then
       local -a push_run_cmd=(
         "${PYTHON_BIN}"
         "-m"
