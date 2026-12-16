@@ -28,8 +28,10 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import pwd
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -2600,6 +2602,93 @@ def unmount_drive(
     }
 
 
+def _load_oauth_client_credentials(oauth_client_json: Path | str) -> tuple[str, str, str | None]:
+    """Load (client_id, client_secret, project_id) from a Google OAuth client JSON file."""
+    p = Path(oauth_client_json).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"OAuth client JSON not found: {p}")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid OAuth client JSON object: {p}")
+    section = raw.get("installed") if isinstance(raw.get("installed"), dict) else raw.get("web")
+    if not isinstance(section, dict):
+        raise ValueError(f"OAuth client JSON missing 'installed' or 'web' section: {p}")
+    client_id = str(section.get("client_id") or "").strip()
+    client_secret = str(section.get("client_secret") or "").strip()
+    if not client_id or not client_secret:
+        raise ValueError(f"OAuth client JSON missing non-empty client_id/client_secret: {p}")
+    project_id = str(section.get("project_id")).strip() if section.get("project_id") else None
+    return client_id, client_secret, project_id
+
+
+def _resolve_browser_binary(browser: str | None) -> str | None:
+    """Resolve explicit browser binary or prefer Google Chrome over system default xdg-open."""
+    if browser is not None:
+        tok = str(browser).strip()
+        if not tok or tok.lower() in ("none", "default"):
+            return None
+        cand = Path(tok)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+        found = shutil.which(tok)
+        if not found:
+            raise FileNotFoundError(f"Requested browser binary not found: {browser!r}")
+        return found
+    for default_name in ("google-chrome", "google-chrome-stable"):
+        found = shutil.which(default_name)
+        if found:
+            return found
+    return None
+
+
+def _create_browser_xdg_shim(
+    tmp_dir: Path,
+    browser_bin: str,
+    base_env: Mapping[str, str] | None = None,
+) -> Path:
+    """Create a temporary 0700 xdg-open shim forwarding desktop display env directly to browser_bin."""
+    src_env = os.environ if base_env is None else base_env
+    uid = os.getuid()
+    try:
+        real_home = pwd.getpwuid(uid).pw_dir
+    except KeyError:
+        real_home = src_env.get("HOME", "")
+    runtime_dir = f"/run/user/{uid}"
+    env_pairs: list[str] = []
+    if real_home:
+        env_pairs.append(f"HOME={shlex.quote(real_home)}")
+    if Path(runtime_dir).is_dir():
+        env_pairs.append(f"XDG_RUNTIME_DIR={shlex.quote(runtime_dir)}")
+        dbus_sock = Path(runtime_dir) / "bus"
+        dbus_addr = src_env.get("DBUS_SESSION_BUS_ADDRESS") or (
+            f"unix:path={dbus_sock}" if dbus_sock.exists() else ""
+        )
+        if dbus_addr:
+            env_pairs.append(f"DBUS_SESSION_BUS_ADDRESS={shlex.quote(dbus_addr)}")
+    display = src_env.get("DISPLAY") or ":0"
+    env_pairs.append(f"DISPLAY={shlex.quote(display)}")
+    xauth = src_env.get("XAUTHORITY") or (
+        f"{runtime_dir}/gdm/Xauthority" if Path(f"{runtime_dir}/gdm/Xauthority").is_file() else ""
+    )
+    if xauth:
+        env_pairs.append(f"XAUTHORITY={shlex.quote(xauth)}")
+
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    shim_dir = tmp_dir / f"xdg_browser_{secrets.token_hex(6)}"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(shim_dir, 0o700)
+    shim_path = shim_dir / "xdg-open"
+    shim_body = (
+        "#!/usr/bin/env bash\n"
+        f"exec env {' '.join(env_pairs)} {shlex.quote(browser_bin)} \"$@\" >/dev/null 2>&1 &\n"
+    )
+    fd = os.open(str(shim_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(shim_body)
+    os.chmod(shim_path, 0o700)
+    return shim_dir
+
+
 def bootstrap_rclone_remote(
     *,
     remote: str = DEFAULT_RCLONE_REMOTE,
@@ -2607,6 +2696,8 @@ def bootstrap_rclone_remote(
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
     rclone_config: Path | str | None = None,
     rclone_bin: str | None = None,
+    oauth_client_json: Path | str | None = None,
+    browser: str | None = None,
     headless: bool = False,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
@@ -2614,33 +2705,65 @@ def bootstrap_rclone_remote(
     """
     Bootstrap `$STUDY_CACHE_DIR/xdg_config/rclone/rclone.conf` (`chmod 0600`) with
     `scope=drive` and `root_folder_id=1EH_OmbI22Ldl-M5ZgKnI-gaGBFOyYUR1`.
-    Never accepts or prints OAuth tokens on argv/stdout.
+    When `oauth_client_json` is supplied, writes `client_id` + `client_secret` directly
+    into `0600` `rclone.conf` in-memory (zero secrets on argv/stdout) and reconnects
+    via `rclone config reconnect --auto-confirm` to avoid rclone's shared-client rate cap.
+    Never accepts or prints OAuth tokens or client_secret on argv/stdout.
     """
     study_root, _ = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
     run_env = _build_rclone_env(study_root, conf_path, base_env=env, materialize=not dry_run)
     rc_bin = _resolve_rclone_bin(rclone_bin, run_env)
+    browser_bin = None if headless else _resolve_browser_binary(browser)
+
+    client_creds: tuple[str, str, str | None] | None = None
+    if oauth_client_json is not None:
+        client_creds = _load_oauth_client_credentials(oauth_client_json)
 
     remote_name = remote.rstrip(":")
-    cmd: list[str] = [
-        rc_bin,
-        "config",
-        "create",
-        remote_name,
-        "drive",
-        "scope=drive",
-        f"root_folder_id={folder_id}",
-        "--config",
-        str(conf_path),
-    ]
-    if headless:
-        cmd.extend(["config_is_local=false"])
+    if client_creds is not None:
+        if headless:
+            cmd = [
+                rc_bin,
+                "config",
+                "update",
+                remote_name,
+                "config_is_local=false",
+                "--config",
+                str(conf_path),
+            ]
+        else:
+            cmd = [
+                rc_bin,
+                "config",
+                "reconnect",
+                f"{remote_name}:",
+                "--config",
+                str(conf_path),
+                "--auto-confirm",
+            ]
+    else:
+        cmd = [
+            rc_bin,
+            "config",
+            "create",
+            remote_name,
+            "drive",
+            "scope=drive",
+            f"root_folder_id={folder_id}",
+            "--config",
+            str(conf_path),
+        ]
+        if headless:
+            cmd.extend(["config_is_local=false"])
 
     if dry_run:
         return {
             "remote": remote_name,
             "folder_id": folder_id,
             "rclone_config": str(conf_path),
+            "browser_bin": browser_bin,
+            "oauth_client_project_id": client_creds[2] if client_creds is not None else None,
             "cmd": cmd,
             "dry_run": True,
             "ok": True,
@@ -2648,12 +2771,39 @@ def bootstrap_rclone_remote(
 
     conf_path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(conf_path.parent, 0o700)
-    res = subprocess.run(cmd, env=run_env, check=False)
+    if client_creds is not None:
+        cid, csec, _proj = client_creds
+        cp = configparser.ConfigParser(interpolation=None)
+        if conf_path.is_file():
+            cp.read(conf_path, encoding="utf-8")
+        cp[remote_name] = {
+            "type": "drive",
+            "scope": "drive",
+            "root_folder_id": str(folder_id),
+            "client_id": cid,
+            "client_secret": csec,
+        }
+        fd = os.open(str(conf_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            cp.write(fh)
+        os.chmod(conf_path, 0o600)
+
+    shim_dir: Path | None = None
+    try:
+        if browser_bin is not None:
+            shim_dir = _create_browser_xdg_shim(study_root / "tmp", browser_bin, base_env=env)
+            run_env["PATH"] = f"{shim_dir}{os.pathsep}{run_env.get('PATH', '')}"
+        res = subprocess.run(cmd, env=run_env, check=False)
+    finally:
+        if shim_dir is not None:
+            shutil.rmtree(shim_dir, ignore_errors=True)
     _enforce_rclone_conf_permissions(conf_path)
     return {
         "remote": remote_name,
         "folder_id": folder_id,
         "rclone_config": str(conf_path),
+        "browser_bin": browser_bin,
+        "oauth_client_project_id": client_creds[2] if client_creds is not None else None,
         "remote_configured": is_rclone_remote_configured(remote_name, cache_dir=study_root, rclone_config=conf_path),
         "returncode": res.returncode,
         "ok": res.returncode == 0,
@@ -2710,6 +2860,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot = sub.add_parser("bootstrap-remote", help="Create 0600 rclone.conf entry for Google Drive archive folder")
     _add_common_args(p_boot, include_remote_prefix=False, include_ignore_blackout=False)
     p_boot.add_argument("--folder-id", default=DEFAULT_DRIVE_FOLDER_ID, help="Google Drive root_folder_id")
+    p_boot.add_argument(
+        "--oauth-client-json",
+        default=None,
+        help="Optional GCP Desktop OAuth client_secret_*.json (written to 0600 rclone.conf with zero argv leak)",
+    )
+    p_boot.add_argument(
+        "--browser",
+        default=None,
+        help="Browser binary for OAuth popup (defaults to google-chrome when installed; 'none' for system default)",
+    )
     p_boot.add_argument("--headless", action="store_true", help="Set config_is_local=false for headless OAuth")
 
     p_push_pod = sub.add_parser("push-pod", help="Archive requires_any_prep items (+ sidecars) for a pod to Drive")
@@ -2806,6 +2966,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             rclone_config=args.rclone_config,
             rclone_bin=args.rclone_bin,
+            oauth_client_json=args.oauth_client_json,
+            browser=args.browser,
             headless=bool(args.headless),
             dry_run=bool(args.dry_run),
         )

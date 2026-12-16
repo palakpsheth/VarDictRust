@@ -1641,3 +1641,89 @@ def test_min8_dry_run_no_mutation_unmount_unlinks_socket_and_cli_help(
         parser.parse_args(["status", "--dry-run"])
 
 
+def test_bootstrap_remote_custom_oauth_client_json_and_chrome_shim(
+    drive_env: dict[str, pathlib.Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom GCP OAuth JSON writes 0600 rclone.conf with zero argv secret leak and cleans up Chrome xdg-open shim."""
+    from lib.drive_archive import build_parser
+
+    fresh_cache = drive_env["root"] / "oauth_client_cache"
+    client_json = drive_env["root"] / "fake_oauth_client.json"
+    fake_secret = "FAKE_SYNTHETIC_OAUTH_TEST_VALUE_0000"
+    client_json.write_text(
+        json.dumps(
+            {
+                "installed": {
+                    "client_id": "1234567890-synthetic.apps.googleusercontent.com",
+                    "client_secret": fake_secret,
+                    "project_id": "synthetic-drive-proj",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_chrome = drive_env["root"] / "fake-google-chrome"
+    fake_chrome.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_chrome, 0o700)
+
+    # Dry-run creates zero files and never leaks client_secret
+    dry = bootstrap_rclone_remote(
+        cache_dir=fresh_cache,
+        oauth_client_json=client_json,
+        browser=str(fake_chrome),
+        dry_run=True,
+    )
+    assert dry["ok"] is True
+    assert not fresh_cache.exists()
+    assert dry["oauth_client_project_id"] == "synthetic-drive-proj"
+    assert dry["browser_bin"] == str(fake_chrome)
+    assert "reconnect" in dry["cmd"]
+    assert "--auto-confirm" in dry["cmd"]
+    assert fake_secret not in json.dumps(dry)
+
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        run_env = kwargs.get("env") or {}
+        path_head = pathlib.Path(str(run_env.get("PATH", "")).split(os.pathsep)[0])
+        captured["shim_dir"] = path_head
+        shim_file = path_head / "xdg-open"
+        captured["shim_exists_during_run"] = shim_file.is_file()
+        captured["shim_mode"] = shim_file.stat().st_mode & 0o777 if shim_file.is_file() else 0
+        captured["shim_text"] = shim_file.read_text(encoding="utf-8") if shim_file.is_file() else ""
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    live = bootstrap_rclone_remote(
+        cache_dir=fresh_cache,
+        oauth_client_json=client_json,
+        browser=str(fake_chrome),
+        dry_run=False,
+    )
+    assert live["ok"] is True
+    assert live["remote_configured"] is True
+    assert fake_secret not in json.dumps(live)
+    assert all(fake_secret not in tok for tok in captured["cmd"])
+    assert captured["shim_exists_during_run"] is True
+    assert captured["shim_mode"] == 0o700
+    assert str(fake_chrome) in str(captured["shim_text"])
+    assert not pathlib.Path(captured["shim_dir"]).exists(), "temporary xdg-open shim must be cleaned up"
+
+    conf_path = pathlib.Path(live["rclone_config"])
+    assert (conf_path.stat().st_mode & 0o777) == 0o600
+    conf_text = conf_path.read_text(encoding="utf-8")
+    assert "client_id = 1234567890-synthetic.apps.googleusercontent.com" in conf_text
+    assert f"client_secret = {fake_secret}" in conf_text
+
+    # CLI flags parsed cleanly
+    ns = build_parser().parse_args(
+        ["bootstrap-remote", "--oauth-client-json", str(client_json), "--browser", str(fake_chrome), "--dry-run"]
+    )
+    assert ns.oauth_client_json == str(client_json)
+    assert ns.browser == str(fake_chrome)
+
+
+
