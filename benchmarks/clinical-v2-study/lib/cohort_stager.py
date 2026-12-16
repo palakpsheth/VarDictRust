@@ -10,12 +10,13 @@ import csv
 from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from lib._conveyor import (
     DEFAULT_MANIFEST,
     STUDY_DIR,
     VALID_PODS,
+    MediaQoSSnapshot,
     pod_sort_key,
     resolve_cache_paths,
     run_conveyor_worker,
@@ -23,7 +24,21 @@ from lib._conveyor import (
     validate_media_backups_path,
     verify_manifest_and_cache,
 )
+from lib.drive_archive import (
+    DEFAULT_RCLONE_REMOTE,
+    DEFAULT_REMOTE_PREFIX,
+    DriveQuotaInfo,
+    archive_pod_items_to_drive,
+    classify_item_prep_tier,
+    is_rclone_remote_configured,
+    requires_any_prep,
+    resolve_rclone_config_path,
+    restore_pod_items_from_drive,
+)
 from lib.resource_governor import CheckpointLedger, acquire_study_compute_lock
+
+DriveArchiveMode = Literal["auto", "on", "off"]
+VALID_DRIVE_ARCHIVE_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
 
 DEFAULT_CLAIMS_MATRIX = STUDY_DIR / "config" / "claims_72_matrix.tsv"
 C06D4_MOESM10_BED = STUDY_DIR / "config" / "truth" / "c06d4_prjna754686_moesm10_grch38.bed"
@@ -598,20 +613,59 @@ def is_pod_completed_and_harvested(ledger: CheckpointLedger, pod_id: str) -> boo
     return completed and harvested
 
 
+def _resolve_drive_archive_active(
+    drive_archive: DriveArchiveMode,
+    *,
+    study_root: Path,
+    rclone_remote: str,
+    rclone_config: Path | str | None = None,
+    context: str,
+) -> bool:
+    if drive_archive not in VALID_DRIVE_ARCHIVE_MODES:
+        raise ValueError(
+            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off'"
+        )
+    if drive_archive == "off":
+        return False
+    configured = is_rclone_remote_configured(
+        rclone_remote,
+        cache_dir=study_root,
+        rclone_config=rclone_config,
+    )
+    if drive_archive == "on" and not configured:
+        conf_path = resolve_rclone_config_path(study_root, rclone_config)
+        raise RuntimeError(
+            f"{context}: drive_archive='on' requires configured rclone remote {rclone_remote!r} in {conf_path}"
+        )
+    return configured
+
+
 def materialize_pod(
     pod_id: str,
     cache_dir: Path | str,
     manifest_path: Path = DEFAULT_MANIFEST,
     dry_run: bool = False,
     lock_held: bool = False,
+    drive_archive: DriveArchiveMode = "off",
+    rclone_remote: str = DEFAULT_RCLONE_REMOTE,
+    *,
+    remote_prefix: str = DEFAULT_REMOTE_PREFIX,
+    rclone_config: Path | str | None = None,
+    rclone_bin: str | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
 ) -> PodManifest:
     """
     Validate pod_id in VALID_PODS and <= 506 GiB active footprint.
-    When dry_run=False, validates pre-baked P1 via verify_manifest_and_cache if already
-    on disk or delegates directly to plane0_conveyor.run_conveyor_worker(..., pods=[pod_id]).
+    When dry_run=False and drive_archive is active ('on', or 'auto' with configured remote),
+    attempts Drive-first restore of missing P0 prepped references/indexes and pod prepped
+    items before falling back to plane0_conveyor.run_conveyor_worker(..., pods=[pod_id]).
     """
     if pod_id not in VALID_PODS:
         raise ValueError(f"Invalid pod_id {pod_id!r}; expected one of {sorted(VALID_PODS, key=pod_sort_key)}")
+    if drive_archive not in VALID_DRIVE_ARCHIVE_MODES:
+        raise ValueError(
+            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off'"
+        )
 
     study_root, prestage_dir = resolve_cache_paths(cache_dir)
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
@@ -628,7 +682,8 @@ def materialize_pod(
                 f"Pod {pod_id} peak footprint {peak_bytes / (1024**3):.2f} GiB exceeds 506 GiB limit"
             )
 
-    pod_items = [dict(it) for it in (manifest.get("items") or []) if it.get("pod_id") == pod_id]
+    all_items = manifest.get("items") or []
+    pod_items = [dict(it) for it in all_items if it.get("pod_id") == pod_id]
     total_bytes = sum(
         max(0, int(it.get("est_dest_bytes") or 0))
         for it in pod_items
@@ -648,28 +703,94 @@ def materialize_pod(
             dry_run=True,
         )
 
-    prebake_pods = set(manifest.get("prebake_pods") or ["P0", "P1"])
-    all_present = bool(staged_paths) and all(p.exists() or p.is_symlink() for p in staged_paths)
-    if pod_id in prebake_pods and all_present:
+    drive_active = _resolve_drive_archive_active(
+        drive_archive,
+        study_root=study_root,
+        rclone_remote=rclone_remote,
+        rclone_config=rclone_config,
+        context=f"materialize_pod({pod_id})",
+    )
+    drive_satisfied_all = False
+    if drive_active:
         with acquire_study_compute_lock(study_root, stop_plane0=False, lock_held=lock_held):
-            ok, report = verify_manifest_and_cache(
-                study_root,
-                manifest_path=Path(manifest_path),
-                allow_partial_matrix=True,
-                require_all_staged=False,
+            if pod_id != "P0":
+                p0_prepped = [
+                    dict(it)
+                    for it in all_items
+                    if str(it.get("pod_id") or "") == "P0" and requires_any_prep(it)
+                ]
+                if p0_prepped:
+                    p0_res = restore_pod_items_from_drive(
+                        pod_id="P0",
+                        items=p0_prepped,
+                        cache_dir=study_root,
+                        manifest_path=Path(manifest_path),
+                        remote=rclone_remote,
+                        remote_prefix=remote_prefix,
+                        rclone_config=rclone_config,
+                        rclone_bin=rclone_bin,
+                        qos_probe_fn=qos_probe_fn,
+                    )
+                    if drive_archive == "on" and p0_res.get("failed"):
+                        raise RuntimeError(
+                            f"Drive restore failed for P0 prepped reference(s) while materializing {pod_id}: "
+                            f"{p0_res['failed']}"
+                        )
+
+            pod_prepped = [it for it in pod_items if requires_any_prep(it)]
+            pod_res: dict[str, Any] | None = None
+            if pod_prepped:
+                pod_res = restore_pod_items_from_drive(
+                    pod_id=pod_id,
+                    items=pod_prepped,
+                    cache_dir=study_root,
+                    manifest_path=Path(manifest_path),
+                    remote=rclone_remote,
+                    remote_prefix=remote_prefix,
+                    rclone_config=rclone_config,
+                    rclone_bin=rclone_bin,
+                    qos_probe_fn=qos_probe_fn,
+                )
+                if drive_archive == "on" and pod_res.get("failed"):
+                    raise RuntimeError(f"Drive restore failed for pod {pod_id}: {pod_res['failed']}")
+
+            prepped_ok = (
+                bool(pod_prepped)
+                and pod_res is not None
+                and not pod_res.get("missing_on_remote")
+                and not pod_res.get("failed")
             )
-            if not ok:
-                raise RuntimeError(f"Pre-baked pod {pod_id} failed verification: {report.get('errors')}")
-    else:
-        # Note: run_conveyor_worker acquires study_compute.lock itself when lock_held=False.
-        res = run_conveyor_worker(
-            cache_dir=study_root,
-            manifest_path=Path(manifest_path),
-            pods=[pod_id],
-            lock_held=lock_held,
-        )
-        if int(res.get("failed") or 0) > 0:
-            raise RuntimeError(f"Conveyor failed materializing pod {pod_id}: {res}")
+            tier0_paths = [
+                _resolve_dest_lexical(str(it["dest"]), prestage_dir)
+                for it in pod_items
+                if not requires_any_prep(it) and it.get("dest")
+            ]
+            if prepped_ok and all(p.exists() or p.is_symlink() for p in tier0_paths):
+                drive_satisfied_all = True
+
+    if not drive_satisfied_all:
+        prebake_pods = set(manifest.get("prebake_pods") or ["P0", "P1"])
+        all_present = bool(staged_paths) and all(p.exists() or p.is_symlink() for p in staged_paths)
+        if pod_id in prebake_pods and all_present:
+            with acquire_study_compute_lock(study_root, stop_plane0=False, lock_held=lock_held):
+                ok, report = verify_manifest_and_cache(
+                    study_root,
+                    manifest_path=Path(manifest_path),
+                    allow_partial_matrix=True,
+                    require_all_staged=False,
+                )
+                if not ok:
+                    raise RuntimeError(f"Pre-baked pod {pod_id} failed verification: {report.get('errors')}")
+        else:
+            # Note: run_conveyor_worker acquires study_compute.lock itself when lock_held=False.
+            res = run_conveyor_worker(
+                cache_dir=study_root,
+                manifest_path=Path(manifest_path),
+                pods=[pod_id],
+                lock_held=lock_held,
+            )
+            if int(res.get("failed") or 0) > 0:
+                raise RuntimeError(f"Conveyor failed materializing pod {pod_id}: {res}")
 
     return PodManifest(
         pod_id=pod_id,
@@ -696,18 +817,33 @@ def evict_pod(
     ledger: CheckpointLedger,
     manifest_path: Path = DEFAULT_MANIFEST,
     lock_held: bool = False,
+    drive_archive: DriveArchiveMode = "off",
+    rclone_remote: str = DEFAULT_RCLONE_REMOTE,
+    *,
+    remote_prefix: str = DEFAULT_REMOTE_PREFIX,
+    rclone_config: Path | str | None = None,
+    rclone_bin: str | None = None,
+    quota_probe_fn: Callable[[], DriveQuotaInfo] | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
 ) -> list[Path]:
     """
     Evict expired staged artifacts at pod_id under study_compute.lock:
     - Computes max(pod_sort_key(retain_until_pod)) per resolved dest path across the manifest.
     - Refuses eviction (RuntimeError) unless EVERY pod <= pod_id referencing that dest
       is recorded COMPLETED AND HARVESTED in ledger.
+    - When drive_archive is active ('on', or 'auto' with configured remote), archives
+      all `requires_any_prep(item)` artifacts before unlinking; if `drive_archive == "on"`
+      and any Tier-1 remote verification fails, raises RuntimeError with ZERO unlinks.
     - Never unlinks P0/PERMANENT items or INPLACE_SYMLINK targets (for symlinks, only unlinks
       the link itself if explicitly marked disposable_symlink=True, never following targets).
     - Sweeps cross-pod earlier items whose max_retain <= pod_id, unlinking files + sidecars.
     """
     if pod_id not in VALID_PODS:
         raise ValueError(f"Invalid pod_id {pod_id!r}")
+    if drive_archive not in VALID_DRIVE_ARCHIVE_MODES:
+        raise ValueError(
+            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off'"
+        )
     if pod_id == "P0":
         return []
 
@@ -725,7 +861,7 @@ def evict_pod(
             dest_path = _resolve_dest_lexical(str(dest_raw), prestage_dir)
             by_dest.setdefault(dest_path, []).append(it)
 
-        eligible_dests: list[tuple[Path, bool]] = []  # (dest_path, is_disposable_symlink)
+        eligible_dests: list[tuple[Path, bool, list[dict[str, Any]]]] = []
         missing_pods: dict[str, set[str]] = {}
 
         for dest_path, group in by_dest.items():
@@ -772,9 +908,9 @@ def evict_pod(
                 if not is_pod_completed_and_harvested(ledger, rp):
                     missing_pods.setdefault(rp, set()).add(str(dest_path))
 
-            eligible_dests.append((dest_path, is_sym_recipe or is_sym_on_disk))
+            eligible_dests.append((dest_path, is_sym_recipe or is_sym_on_disk, group))
 
-        # Fail closed BEFORE unlinking anything if any referencing pod is not COMPLETED && HARVESTED
+        # Fail closed BEFORE archiving or unlinking anything if any referencing pod is not COMPLETED && HARVESTED
         if missing_pods:
             details = "; ".join(
                 f"{p} (not COMPLETED && HARVESTED for {len(paths)} dest(s))"
@@ -782,8 +918,85 @@ def evict_pod(
             )
             raise RuntimeError(f"Refusing eviction at {pod_id}: {details}")
 
+        drive_active = _resolve_drive_archive_active(
+            drive_archive,
+            study_root=study_root,
+            rclone_remote=rclone_remote,
+            rclone_config=rclone_config,
+            context=f"Refusing eviction at {pod_id}",
+        )
+        if drive_active:
+            items_to_archive: list[dict[str, Any]] = []
+            seen_item_keys: set[tuple[str, str]] = set()
+            expected_tier1_ids: set[str] = set()
+            for dest_path, is_disp_symlink, group in eligible_dests:
+                if is_disp_symlink or not dest_path.exists() or dest_path.is_symlink():
+                    continue
+                for it in group:
+                    tier = classify_item_prep_tier(it)
+                    if tier <= 0:
+                        continue
+                    iid = str(it.get("id") or it.get("dest") or "")
+                    dedupe_key = (iid, str(it.get("dest") or ""))
+                    if dedupe_key in seen_item_keys:
+                        continue
+                    seen_item_keys.add(dedupe_key)
+                    items_to_archive.append(dict(it))
+                    if tier == 1:
+                        expected_tier1_ids.add(iid)
+
+            if items_to_archive:
+                arch_res: dict[str, Any] | None = None
+                try:
+                    arch_res = archive_pod_items_to_drive(
+                        pod_id=pod_id,
+                        items=items_to_archive,
+                        cache_dir=study_root,
+                        manifest_path=Path(manifest_path),
+                        remote=rclone_remote,
+                        remote_prefix=remote_prefix,
+                        rclone_config=rclone_config,
+                        rclone_bin=rclone_bin,
+                        verify_remote=True,
+                        quota_probe_fn=quota_probe_fn,
+                        qos_probe_fn=qos_probe_fn,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if drive_archive == "on":
+                        raise RuntimeError(
+                            f"Refusing eviction at {pod_id}: Tier-1 Drive archive failed before unlink: {exc}"
+                        ) from exc
+
+                if drive_archive == "on" and arch_res is not None:
+                    t1_failed = [f for f in (arch_res.get("failed") or []) if int(f.get("tier", 1)) == 1]
+                    t1_partial = [
+                        p for p in (arch_res.get("skipped_partial") or []) if int(p.get("tier", 1)) == 1
+                    ]
+                    t1_cap = [
+                        d for d in (arch_res.get("deferred_daily_cap") or []) if int(d.get("tier", 1)) == 1
+                    ]
+                    verified_t1_ids = {
+                        str(rec.get("id") or "")
+                        for rec in list(arch_res.get("archived") or [])
+                        + list(arch_res.get("already_archived") or [])
+                        if int(rec.get("tier", 1)) == 1 and rec.get("verified") is True
+                    }
+                    unverified_t1 = sorted(expected_tier1_ids - verified_t1_ids)
+                    if (
+                        int(arch_res.get("tier1_failed_count") or 0) > 0
+                        or t1_failed
+                        or t1_partial
+                        or t1_cap
+                        or unverified_t1
+                    ):
+                        raise RuntimeError(
+                            f"Refusing eviction at {pod_id}: Tier-1 Drive remote verification failed "
+                            f"(failed={t1_failed}, partial={t1_partial}, daily_cap={t1_cap}, "
+                            f"unverified={unverified_t1}); 0 local files unlinked"
+                        )
+
         evicted: list[Path] = []
-        for dest_path, is_disp_symlink in eligible_dests:
+        for dest_path, is_disp_symlink, _group in eligible_dests:
             # Verify parent containment strictly under /mnt/media_backups/ (never following leaf symlink)
             validate_media_backups_path(dest_path.parent, label="evict_parent")
             if is_disp_symlink:

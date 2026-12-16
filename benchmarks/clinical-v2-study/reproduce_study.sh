@@ -26,6 +26,13 @@ WORKERS="2"
 SCOPE="all"
 CACHE_DIR="${DEFAULT_CACHE_DIR}"
 RESULTS_DIR=""
+ENGINE_TAG=""
+ARMS_RAW=""
+BASELINE_RESULTS_DIR=""
+DRIVE_ARCHIVE="auto"
+RCLONE_REMOTE="vardictrust_gdrive"
+VARDICTRUST_BIN_OVERRIDE=""
+VARDICTRUST_BIN_EXPLICIT=0
 GCP_BURST="off"
 GCP_BUDGET_USD=""
 CONFIRM_OWNER_APPROVED=0
@@ -39,10 +46,11 @@ Usage: reproduce_study.sh [OPTIONS]
 
 Options:
   --bootstrap                     Initialize zero-spill sandbox dirs and engine capability inventory.
-  --stage <stage>                 Run study stage. Allowed values:
+  --stage <stage>                 Run study stage. Allowed values (14 stages):
                                     plane0-prebake, pilot-pods, remaining-pods, precompute-shards,
                                     materialize-pod, compute-pod, harvest-goldens, evict-pod,
-                                    pilot-audit, aggregate, rca, stage-curated-spec, slides
+                                    pilot-audit, aggregate, rca, stage-curated-spec, slides,
+                                    drive-sync
   --pod <pod>                     Single pod ID (P0..P10b).
   --pods <p1,p2,...>              Comma-separated list of pod IDs (e.g. P1,P2,P3).
   --workers <N>                   Worker concurrency (integer 1..64, default: 2).
@@ -50,6 +58,13 @@ Options:
                                   or comma-separated C01..C18 / HPC).
   --cache-dir <path>              Study cache directory strictly under /mnt/media_backups/.
   --results-dir <path>            Study results directory strictly under /mnt/media_backups/.
+  --engine-tag <tag>              Versioned candidate run tag isolating outputs under
+                                  $CACHE_DIR/runs/<tag>/{calls,stats,results,checkpoint_ledger.jsonl}.
+  --arms <a1,a2,...>              Comma-separated arm allowlist (e.g. Arm_B1,Arm_B2,Arm_B2_cal).
+  --baseline-results-dir <path>   Frozen baseline results dir under /mnt/media_backups/ to seed Arm_A/Arm_SoC.
+  --drive-archive=<auto|on|off>   Google Drive rclone archive mode (default: auto).
+  --rclone-remote <name>          rclone remote name (default: vardictrust_gdrive).
+  --vardictrust-bin <path>        Explicit absolute path to candidate vardictrust binary.
   --gcp-burst=<off|soc|pods>      GCP burst mode (default: off). Non-off requires --confirm-gcp-budget-usd <= 50.
   --confirm-gcp-budget-usd <usd>  Explicit GCP budget cap matching ^[0-9]+(\.[0-9]{1,2})?$ and <= 50.
   --confirm-owner-approved        Explicit owner approval for gated stages (e.g. stage-curated-spec).
@@ -67,11 +82,11 @@ die_usage() {
 validate_stage() {
   local val="$1"
   case "${val}" in
-    plane0-prebake|pilot-pods|remaining-pods|precompute-shards|materialize-pod|compute-pod|harvest-goldens|evict-pod|pilot-audit|aggregate|rca|stage-curated-spec|slides)
+    plane0-prebake|pilot-pods|remaining-pods|precompute-shards|materialize-pod|compute-pod|harvest-goldens|evict-pod|pilot-audit|aggregate|rca|stage-curated-spec|slides|drive-sync)
       return 0
       ;;
     *)
-      die_usage "Invalid --stage '${val}'; must be one of the 13 allowlisted stages"
+      die_usage "Invalid --stage '${val}'; must be one of the 14 allowlisted stages"
       ;;
   esac
 }
@@ -174,6 +189,60 @@ validate_gcp_budget_usd() {
   fi
 }
 
+validate_engine_tag() {
+  local val="$1"
+  if [[ ! "${val}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "${val}" == *".."* ]]; then
+    die_usage "Invalid --engine-tag '${val}'; expected safe tag matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\$ without '..'"
+  fi
+}
+
+validate_arms_csv() {
+  local raw="$1"
+  if [[ -z "${raw}" || "${raw}" == ,* || "${raw}" == *, || "${raw}" == *",,"* ]]; then
+    die_usage "Invalid --arms list '${raw}'"
+  fi
+  local -a parsed=()
+  IFS=',' read -r -a parsed <<< "${raw}"
+  if [[ "${#parsed[@]}" -eq 0 ]]; then
+    die_usage "Empty --arms list"
+  fi
+  local arm
+  for arm in "${parsed[@]}"; do
+    if [[ ! "${arm}" =~ ^(Arm_A|Arm_B1|Arm_B1_gateG|Arm_B2|Arm_B2_cal|Arm_SoC|Arm_SoC_[A-Za-z0-9_-]+|SubArms|SubArm_[A-Za-z0-9_-]+|UC|UC-([1-9]|1[0-4])_[A-Za-z0-9_-]+)$ ]]; then
+      die_usage "Invalid arm token '${arm}' in --arms '${raw}'"
+    fi
+  done
+}
+
+validate_drive_archive_mode() {
+  local val="$1"
+  case "${val}" in
+    auto|on|off)
+      return 0
+      ;;
+    *)
+      die_usage "Invalid --drive-archive '${val}'; expected one of auto, on, off"
+      ;;
+  esac
+}
+
+validate_rclone_remote() {
+  local val="$1"
+  if [[ ! "${val}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]; then
+    die_usage "Invalid --rclone-remote '${val}'; expected safe remote name matching ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\$"
+  fi
+}
+
+validate_vardictrust_bin() {
+  local val="$1"
+  if [[ -z "${val}" || ! "${val}" =~ ^/[A-Za-z0-9._/+:@=-]+$ ]]; then
+    die_usage "Invalid --vardictrust-bin '${val}'; expected safe absolute path"
+  fi
+  if [[ "/${val}/" == *"/../"* || "${val}" == *"/.." ]]; then
+    die_usage "Invalid --vardictrust-bin '${val}'; must not contain '..' traversal segments"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Strict CLI argument parser (allowlist + regex, zero dynamic code execution)
 # ---------------------------------------------------------------------------
@@ -270,6 +339,80 @@ while [[ $# -gt 0 ]]; do
       RESULTS_DIR="${val}"
       shift
       ;;
+    --engine-tag)
+      [[ $# -ge 2 ]] || die_usage "--engine-tag requires a value"
+      validate_engine_tag "$2"
+      ENGINE_TAG="$2"
+      shift 2
+      ;;
+    --engine-tag=*)
+      val="${1#--engine-tag=}"
+      validate_engine_tag "${val}"
+      ENGINE_TAG="${val}"
+      shift
+      ;;
+    --arms)
+      [[ $# -ge 2 ]] || die_usage "--arms requires a value"
+      validate_arms_csv "$2"
+      ARMS_RAW="$2"
+      shift 2
+      ;;
+    --arms=*)
+      val="${1#--arms=}"
+      validate_arms_csv "${val}"
+      ARMS_RAW="${val}"
+      shift
+      ;;
+    --baseline-results-dir)
+      [[ $# -ge 2 ]] || die_usage "--baseline-results-dir requires a value"
+      validate_media_backups_dir "--baseline-results-dir" "$2"
+      BASELINE_RESULTS_DIR="$2"
+      shift 2
+      ;;
+    --baseline-results-dir=*)
+      val="${1#--baseline-results-dir=}"
+      validate_media_backups_dir "--baseline-results-dir" "${val}"
+      BASELINE_RESULTS_DIR="${val}"
+      shift
+      ;;
+    --drive-archive)
+      [[ $# -ge 2 ]] || die_usage "--drive-archive requires a value"
+      validate_drive_archive_mode "$2"
+      DRIVE_ARCHIVE="$2"
+      shift 2
+      ;;
+    --drive-archive=*)
+      val="${1#--drive-archive=}"
+      validate_drive_archive_mode "${val}"
+      DRIVE_ARCHIVE="${val}"
+      shift
+      ;;
+    --rclone-remote)
+      [[ $# -ge 2 ]] || die_usage "--rclone-remote requires a value"
+      validate_rclone_remote "$2"
+      RCLONE_REMOTE="$2"
+      shift 2
+      ;;
+    --rclone-remote=*)
+      val="${1#--rclone-remote=}"
+      validate_rclone_remote "${val}"
+      RCLONE_REMOTE="${val}"
+      shift
+      ;;
+    --vardictrust-bin)
+      [[ $# -ge 2 ]] || die_usage "--vardictrust-bin requires a value"
+      validate_vardictrust_bin "$2"
+      VARDICTRUST_BIN_OVERRIDE="$2"
+      VARDICTRUST_BIN_EXPLICIT=1
+      shift 2
+      ;;
+    --vardictrust-bin=*)
+      val="${1#--vardictrust-bin=}"
+      validate_vardictrust_bin "${val}"
+      VARDICTRUST_BIN_OVERRIDE="${val}"
+      VARDICTRUST_BIN_EXPLICIT=1
+      shift
+      ;;
     --gcp-burst)
       [[ $# -ge 2 ]] || die_usage "--gcp-burst requires a value"
       validate_gcp_burst_mode "$2"
@@ -327,11 +470,21 @@ if [[ "${GCP_BURST}" != "off" ]]; then
   validate_gcp_budget_usd "${GCP_BUDGET_USD}"
 fi
 
+if [[ -n "${ENGINE_TAG}" ]]; then
+  RUN_ROOT="${CACHE_DIR}/runs/${ENGINE_TAG}"
+else
+  RUN_ROOT="${CACHE_DIR}"
+fi
+LEDGER_PATH="${RUN_ROOT}/checkpoint_ledger.jsonl"
+
 if [[ -z "${RESULTS_DIR}" ]]; then
-  RESULTS_DIR="${CACHE_DIR}/results"
+  RESULTS_DIR="${RUN_ROOT}/results"
 fi
 validate_media_backups_dir "--cache-dir" "${CACHE_DIR}"
 validate_media_backups_dir "--results-dir" "${RESULTS_DIR}"
+if [[ -n "${BASELINE_RESULTS_DIR}" ]]; then
+  validate_media_backups_dir "--baseline-results-dir" "${BASELINE_RESULTS_DIR}"
+fi
 
 if [[ "${BOOTSTRAP}" -eq 0 && "${VERIFY_ONLY}" -eq 0 && -z "${STAGE}" && "${#POD_LIST[@]}" -eq 0 ]]; then
   die_usage "Specify at least one action: --stage <stage>, --bootstrap, --verify, or --pods <list>"
@@ -356,7 +509,12 @@ resolve_python_bin() {
 }
 
 PYTHON_BIN="$(resolve_python_bin)"
-VARDICTRUST_BIN="${VARDICTRUST_BIN:-${DEFAULT_VARDICTRUST_BIN}}"
+if [[ -n "${VARDICTRUST_BIN_OVERRIDE}" ]]; then
+  VARDICTRUST_BIN="${VARDICTRUST_BIN_OVERRIDE}"
+else
+  VARDICTRUST_BIN="${VARDICTRUST_BIN:-${DEFAULT_VARDICTRUST_BIN}}"
+fi
+validate_vardictrust_bin "${VARDICTRUST_BIN}"
 
 # Zero-spill sandbox environment variables (strictly under $CACHE_DIR)
 export STUDY_CACHE_DIR="${CACHE_DIR}"
@@ -366,8 +524,15 @@ export TEMP="${CACHE_DIR}/tmp"
 export MPLCONFIGDIR="${CACHE_DIR}/tmp/mplconfig"
 export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 export VARDICTRUST_BIN
+export STUDY_ENGINE_TAG="${ENGINE_TAG}"
+export STUDY_ARMS_FILTER="${ARMS_RAW}"
+export STUDY_BASELINE_RESULTS_DIR="${BASELINE_RESULTS_DIR}"
+export STUDY_DRIVE_ARCHIVE="${DRIVE_ARCHIVE}"
+export STUDY_RCLONE_REMOTE="${RCLONE_REMOTE}"
 
-# Top-level study_compute.lock exclusive flock (skipped under --dry-run / --dry-run-only)
+# Top-level study_compute.lock exclusive flock (skipped under --dry-run / --dry-run-only
+# AND strictly skipped under standalone --stage drive-sync so Drive backups run lock-free
+# alongside live Plane 0).
 LOCK_FILE="${CACHE_DIR}/study_compute.lock"
 cleanup_lock() {
   if [[ -n "${STUDY_LOCK_FD}" ]]; then
@@ -379,6 +544,10 @@ trap cleanup_lock EXIT
 
 acquire_top_level_lock() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ "${STAGE}" == "drive-sync" && "${BOOTSTRAP}" -eq 0 && "${VERIFY_ONLY}" -eq 0 ]]; then
+    mkdir -p "${CACHE_DIR}" "${CACHE_DIR}/tmp" "${CACHE_DIR}/tmp/mplconfig"
     return 0
   fi
   mkdir -p "${CACHE_DIR}" "${CACHE_DIR}/tmp" "${CACHE_DIR}/tmp/mplconfig" "${RESULTS_DIR}"
@@ -406,14 +575,32 @@ run_cmd() {
 # Stage implementations (quoted bash arrays only; child workers receive --lock-held)
 # ---------------------------------------------------------------------------
 
+run_seed_baseline_if_configured() {
+  if [[ -z "${BASELINE_RESULTS_DIR}" ]]; then
+    return 0
+  fi
+  printf '[SEED] Seeding frozen baseline Arm_A/Arm_SoC summaries from %s -> %s\n' \
+    "${BASELINE_RESULTS_DIR}" "${RESULTS_DIR}"
+  local -a seed_cmd=(
+    "${PYTHON_BIN}"
+    -c
+    'import json, sys; from lib.caller_arms import seed_baseline_summaries; rep = seed_baseline_summaries(sys.argv[1], sys.argv[2]); print(json.dumps(rep))'
+    "${BASELINE_RESULTS_DIR}"
+    "${RESULTS_DIR}"
+  )
+  run_cmd "${seed_cmd[@]}"
+}
+
 run_bootstrap() {
-  printf '[STAGE bootstrap] Initializing zero-spill sandbox under %s\n' "${CACHE_DIR}"
+  printf '[STAGE bootstrap] Initializing zero-spill sandbox under %s (run_root=%s)\n' "${CACHE_DIR}" "${RUN_ROOT}"
   local -a mkdir_cmd=(
     mkdir -p
     "${CACHE_DIR}/tmp"
     "${CACHE_DIR}/tmp/mplconfig"
     "${CACHE_DIR}/shards"
     "${CACHE_DIR}/logs"
+    "${RUN_ROOT}/calls"
+    "${RUN_ROOT}/stats"
     "${RESULTS_DIR}"
   )
   run_cmd "${mkdir_cmd[@]}"
@@ -426,7 +613,11 @@ run_bootstrap() {
     --bin "${VARDICTRUST_BIN}"
     --out "${RESULTS_DIR}/engine_capabilities.json"
   )
+  if [[ "${VARDICTRUST_BIN_EXPLICIT}" -eq 1 || -n "${ENGINE_TAG}" ]]; then
+    introspect_cmd+=(--allow-detached-bin)
+  fi
   run_cmd "${introspect_cmd[@]}"
+  run_seed_baseline_if_configured
 }
 
 run_verify() {
@@ -465,13 +656,16 @@ run_gate_g_issue185() {
 
 run_materialize_pod() {
   local pod="$1"
-  printf '[POD %s] materialize-pod (cache=%s, lock-held)\n' "${pod}" "${CACHE_DIR}"
+  printf '[POD %s] materialize-pod (cache=%s, drive-archive=%s, remote=%s, lock-held)\n' \
+    "${pod}" "${CACHE_DIR}" "${DRIVE_ARCHIVE}" "${RCLONE_REMOTE}"
   local -a cmd=(
     "${PYTHON_BIN}"
     -c
-    'import json, sys; from lib.cohort_stager import materialize_pod; pod_id, cache_dir = sys.argv[1:3]; pm = materialize_pod(pod_id, cache_dir, dry_run=False, lock_held=True); print(json.dumps({"pod_id": pm.pod_id, "items": len(pm.items), "active_bytes": pm.active_bytes}))'
+    'import json, sys; from lib.cohort_stager import materialize_pod; pod_id, cache_dir, drive_archive, rclone_remote = sys.argv[1:5]; pm = materialize_pod(pod_id, cache_dir, dry_run=False, lock_held=True, drive_archive=drive_archive, rclone_remote=rclone_remote); print(json.dumps({"pod_id": pm.pod_id, "items": len(pm.items), "active_bytes": pm.active_bytes, "drive_archive": drive_archive, "rclone_remote": rclone_remote}))'
     "${pod}"
     "${CACHE_DIR}"
+    "${DRIVE_ARCHIVE}"
+    "${RCLONE_REMOTE}"
     --lock-held
   )
   run_cmd "${cmd[@]}"
@@ -479,15 +673,20 @@ run_materialize_pod() {
 
 run_compute_pod() {
   local pod="$1"
-  printf '[POD %s] compute-pod (cache=%s, results=%s, workers=%s, gcp-burst=%s, lock-held)\n' \
-    "${pod}" "${CACHE_DIR}" "${RESULTS_DIR}" "${WORKERS}" "${GCP_BURST}"
+  run_seed_baseline_if_configured
+  printf '[POD %s] compute-pod (cache=%s, results=%s, engine-tag=%s, arms=%s, workers=%s, gcp-burst=%s, lock-held)\n' \
+    "${pod}" "${CACHE_DIR}" "${RESULTS_DIR}" "${ENGINE_TAG:-default}" "${ARMS_RAW:-all}" "${WORKERS}" "${GCP_BURST}"
   local -a cmd=(
     "${PYTHON_BIN}"
     -c
-    'import json, sys; from lib.cohort_stager import load_claims_matrix; from lib.resource_governor import CheckpointLedger; pod_id, cache_dir, results_dir = sys.argv[1:4]; rows = [r.dataset_id for r in load_claims_matrix() if pod_id in r.pod_ids]; print(json.dumps({"stage": "compute-pod", "pod_id": pod_id, "datasets": rows, "results_dir": results_dir, "lock_held": True}))'
+    'import json, sys; from lib.cohort_stager import load_claims_matrix; pod_id, cache_dir, results_dir, engine_tag, arms_raw, baseline_dir, vt_bin = sys.argv[1:8]; rows = [r.dataset_id for r in load_claims_matrix() if pod_id in r.pod_ids]; print(json.dumps({"stage": "compute-pod", "pod_id": pod_id, "datasets": rows, "results_dir": results_dir, "engine_tag": engine_tag or None, "arms": arms_raw.split(",") if arms_raw else None, "baseline_results_dir": baseline_dir or None, "vardictrust_bin": vt_bin, "lock_held": True}))'
     "${pod}"
     "${CACHE_DIR}"
     "${RESULTS_DIR}"
+    "${ENGINE_TAG}"
+    "${ARMS_RAW}"
+    "${BASELINE_RESULTS_DIR}"
+    "${VARDICTRUST_BIN}"
     --lock-held
   )
   run_cmd "${cmd[@]}"
@@ -510,13 +709,17 @@ run_harvest_goldens() {
 
 run_evict_pod() {
   local pod="$1"
-  printf '[POD %s] evict-pod (COMPLETED && HARVESTED guard, cache=%s, lock-held)\n' "${pod}" "${CACHE_DIR}"
+  printf '[POD %s] evict-pod (COMPLETED && HARVESTED guard, cache=%s, ledger=%s, drive-archive=%s, remote=%s, lock-held)\n' \
+    "${pod}" "${CACHE_DIR}" "${LEDGER_PATH}" "${DRIVE_ARCHIVE}" "${RCLONE_REMOTE}"
   local -a cmd=(
     "${PYTHON_BIN}"
     -c
-    'import json, sys; from pathlib import Path; from lib.cohort_stager import evict_pod; from lib.resource_governor import CheckpointLedger; pod_id, cache_dir = sys.argv[1:3]; ledger = CheckpointLedger(Path(cache_dir) / "checkpoint_ledger.jsonl"); evicted = evict_pod(pod_id, cache_dir, ledger, lock_held=True); print(json.dumps({"pod_id": pod_id, "evicted_count": len(evicted)}))'
+    'import json, sys; from pathlib import Path; from lib.cohort_stager import evict_pod; from lib.resource_governor import CheckpointLedger; pod_id, cache_dir, ledger_path, drive_archive, rclone_remote = sys.argv[1:6]; ledger = CheckpointLedger(Path(ledger_path)); evicted = evict_pod(pod_id, cache_dir, ledger, lock_held=True, drive_archive=drive_archive, rclone_remote=rclone_remote); print(json.dumps({"pod_id": pod_id, "ledger_path": ledger_path, "drive_archive": drive_archive, "rclone_remote": rclone_remote, "evicted_count": len(evicted)}))'
     "${pod}"
     "${CACHE_DIR}"
+    "${LEDGER_PATH}"
+    "${DRIVE_ARCHIVE}"
+    "${RCLONE_REMOTE}"
     --lock-held
   )
   run_cmd "${cmd[@]}"
@@ -570,6 +773,7 @@ resolve_shard_claims() {
 }
 
 run_precompute_shards() {
+  run_seed_baseline_if_configured
   printf '[STAGE precompute-shards] Pre-computing Plane 2A claim shards (scope=%s, workers=%s, lock-held)\n' \
     "${SCOPE}" "${WORKERS}"
   local -a claims=()
@@ -664,6 +868,7 @@ run_remaining_pods() {
 }
 
 run_aggregate() {
+  run_seed_baseline_if_configured
   printf '[STAGE aggregate] Aggregating Plane 1 results, LOSO ceilings (2A vs 2C, Gate E), and multi-platform Gate C (lock-held)\n'
   local -a cmd=(
     "${PYTHON_BIN}"
@@ -759,6 +964,134 @@ run_slides() {
   run_cmd "${cmd[@]}"
 }
 
+run_drive_sync() {
+  if [[ "${DRIVE_ARCHIVE}" == "off" ]]; then
+    printf '[STAGE drive-sync] Skipping Drive backup (--drive-archive=off)\n'
+    return 0
+  fi
+
+  printf '[STAGE drive-sync] Lock-free read-only backup of finalized non-.part artifacts -> remote=%s (mode=%s, cache=%s)\n' \
+    "${RCLONE_REMOTE}" "${DRIVE_ARCHIVE}" "${CACHE_DIR}"
+
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    local -a check_remote_cmd=(
+      "${PYTHON_BIN}"
+      -c
+      'import sys; from lib.drive_archive import is_rclone_remote_configured; raise SystemExit(0 if is_rclone_remote_configured(sys.argv[1], cache_dir=sys.argv[2]) else 1)'
+      "${RCLONE_REMOTE}"
+      "${CACHE_DIR}"
+    )
+    if ! "${check_remote_cmd[@]}"; then
+      if [[ "${DRIVE_ARCHIVE}" == "on" ]]; then
+        printf 'ERROR: --stage drive-sync --drive-archive=on requires configured rclone remote %s under %s/xdg_config/rclone/rclone.conf\n' \
+          "${RCLONE_REMOTE}" "${CACHE_DIR}" >&2
+        exit 1
+      fi
+      printf '[STAGE drive-sync] Skipping Drive backup: remote %s is not configured (--drive-archive=auto)\n' \
+        "${RCLONE_REMOTE}"
+      return 0
+    fi
+  fi
+
+  # 1. Finalized non-.part requires_any_prep manifest items (+ generated sidecars)
+  if [[ "${#POD_LIST[@]}" -gt 0 ]]; then
+    local pod
+    for pod in "${POD_LIST[@]}"; do
+      local -a push_pod_cmd=(
+        "${PYTHON_BIN}"
+        "-m"
+        "lib.drive_archive"
+        "push-pod"
+        "--pod"
+        "${pod}"
+        "--cache-dir"
+        "${CACHE_DIR}"
+        "--manifest"
+        "${MANIFEST_PATH}"
+        "--remote"
+        "${RCLONE_REMOTE}"
+      )
+      run_cmd "${push_pod_cmd[@]}"
+    done
+  else
+    local -a push_all_cmd=(
+      "${PYTHON_BIN}"
+      "-m"
+      "lib.drive_archive"
+      "push-pod"
+      "--cache-dir"
+      "${CACHE_DIR}"
+      "--manifest"
+      "${MANIFEST_PATH}"
+      "--remote"
+      "${RCLONE_REMOTE}"
+    )
+    run_cmd "${push_all_cmd[@]}"
+  fi
+
+  # 2. VDB cSRA refseq cache ($CACHE_DIR/ncbi/public/refseq/)
+  if [[ "${DRY_RUN}" -eq 1 || -d "${CACHE_DIR}/ncbi/public/refseq" ]]; then
+    local -a push_refseq_cmd=(
+      "${PYTHON_BIN}"
+      "-m"
+      "lib.drive_archive"
+      "push-refseq"
+      "--cache-dir"
+      "${CACHE_DIR}"
+      "--remote"
+      "${RCLONE_REMOTE}"
+    )
+    run_cmd "${push_refseq_cmd[@]}"
+  fi
+
+  # 3. G1-G4 harvested goldens ($CACHE_DIR/goldens/, strictly excluding .part/.tmp/.aria2/.lock)
+  if [[ "${DRY_RUN}" -eq 1 || -d "${CACHE_DIR}/goldens" ]]; then
+    local -a push_goldens_cmd=(
+      "${PYTHON_BIN}"
+      -c
+      'import json, pathlib, sys; from lib.drive_archive import DEFAULT_REMOTE_PREFIX, DEFAULT_UPLOAD_LEDGER_NAME, RollingUploadLedger, _collect_regular_files_non_temp, _exclude_args, run_rclone_with_live_qos; cache_dir, remote = sys.argv[1:3]; gdir = pathlib.Path(cache_dir) / "goldens"; files = _collect_regular_files_non_temp(gdir); total_bytes = sum(f.stat().st_size for f in files); ledger = RollingUploadLedger(pathlib.Path(cache_dir) / DEFAULT_UPLOAD_LEDGER_NAME); colon = ":"; target = f"{remote.rstrip(colon)}:{DEFAULT_REMOTE_PREFIX}/goldens"; (print(json.dumps({"stage": "drive-sync-goldens", "ok": False, "deferred_daily_cap": True, "bytes": total_bytes})) or sys.exit(1)) if not ledger.can_upload(total_bytes) else None; res = run_rclone_with_live_qos(["copy", str(gdir), target, *_exclude_args()], cache_dir=cache_dir); ledger.record_upload("GOLDENS_G1_G4", target, total_bytes, tier=1) if (res.ok and total_bytes > 0) else None; print(json.dumps({"stage": "drive-sync-goldens", "local_dir": str(gdir), "remote_dir": target, "files_count": len(files), "bytes": total_bytes, "ok": res.ok, "returncode": res.returncode})); raise SystemExit(0 if res.ok else 1)'
+      "${CACHE_DIR}"
+      "${RCLONE_REMOTE}"
+    )
+    run_cmd "${push_goldens_cmd[@]}"
+  fi
+
+  # 4. Versioned run outputs ($CACHE_DIR/runs/<engine_tag>/ or default $RESULTS_DIR)
+  if [[ -n "${ENGINE_TAG}" ]]; then
+    if [[ "${DRY_RUN}" -eq 1 || -d "${CACHE_DIR}/runs/${ENGINE_TAG}" ]]; then
+      local -a push_run_cmd=(
+        "${PYTHON_BIN}"
+        "-m"
+        "lib.drive_archive"
+        "push-run"
+        "--engine-tag"
+        "${ENGINE_TAG}"
+        "--cache-dir"
+        "${CACHE_DIR}"
+        "--remote"
+        "${RCLONE_REMOTE}"
+      )
+      run_cmd "${push_run_cmd[@]}"
+    fi
+  elif [[ "${DRY_RUN}" -eq 1 || -d "${RESULTS_DIR}" ]]; then
+    local -a push_results_cmd=(
+      "${PYTHON_BIN}"
+      "-m"
+      "lib.drive_archive"
+      "push-run"
+      "--engine-tag"
+      "default-results"
+      "--source-dir"
+      "${RESULTS_DIR}"
+      "--cache-dir"
+      "${CACHE_DIR}"
+      "--remote"
+      "${RCLONE_REMOTE}"
+    )
+    run_cmd "${push_results_cmd[@]}"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # Main execution flow
 # ---------------------------------------------------------------------------
@@ -821,6 +1154,9 @@ if [[ -n "${STAGE}" ]]; then
       ;;
     slides)
       run_slides
+      ;;
+    drive-sync)
+      run_drive_sync
       ;;
   esac
 elif [[ "${#POD_LIST[@]}" -gt 0 ]]; then

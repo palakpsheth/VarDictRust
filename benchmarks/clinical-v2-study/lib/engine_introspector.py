@@ -1,20 +1,21 @@
 """
-Static and live capability introspector for VarDictRust (57 CompatProfile switches,
-97 CLI entries, Hotspot/Noise/Orientation models, docs operational coverage across
-C01..C18, git ancestry, and Aardvark 1.3.x check).
+Static and live capability introspector for VarDictRust (>=57 CompatProfile switches,
+dynamic COMPAT_* discovery, >=97 CLI entries, Hotspot/Noise/Orientation models,
+detached-binary live --help introspection, docs operational coverage across C01..C18,
+git ancestry, and Aardvark 1.3.x check).
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 # Support direct execution (`python3 lib/engine_introspector.py`) and `-m lib.engine_introspector`
 _STUDY_ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -117,6 +118,8 @@ class EngineCapabilities:
     aardvark_path: str
     aardvark_version: str
     aardvark_is_1_3_x: bool
+    detached_binary: bool = False
+    live_help_preset_tokens: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -345,11 +348,143 @@ def _parse_rust_int_const(src_no_comments: str, const_name: str) -> int:
     return int(m.group(1).replace("_", ""))
 
 
+def _compat_const_to_target_label(const_name: str) -> str:
+    """Map Rust `COMPAT_*` constant names dynamically to CLI target labels."""
+    if const_name == "COMPAT_VARDICTJAVA_1_8_3":
+        return "vardictjava"
+    if const_name == "COMPAT_OFF":
+        return "off"
+    ver_m = re.match(r"^COMPAT_V(\d+)_(\d+)(?:_(\d+))?$", const_name)
+    if ver_m:
+        parts = [g for g in ver_m.groups() if g is not None]
+        return "v" + ".".join(parts)
+    if const_name.startswith("COMPAT_"):
+        return const_name[len("COMPAT_") :].lower().replace("_", "-")
+    return const_name.lower().replace("_", "-")
+
+
+def _compat_target_sort_key(const_name: str, target_label: str) -> tuple[int, tuple[int, ...], str]:
+    if target_label == "vardictjava":
+        return (0, (), target_label)
+    if target_label == "off":
+        return (3, (), target_label)
+    ver_m = re.match(r"^v(\d+)\.(\d+)(?:\.(\d+))?$", target_label)
+    if ver_m:
+        nums = tuple(int(g) for g in ver_m.groups() if g is not None)
+        return (1, nums, target_label)
+    return (2, (), const_name)
+
+
+def discover_compat_targets(raw_const_names: Iterable[str]) -> list[tuple[str, str]]:
+    """Return canonically ordered `(CONST_NAME, target_label)` pairs for all discovered `COMPAT_*` constants."""
+    pairs = [(name, _compat_const_to_target_label(name)) for name in raw_const_names]
+    pairs.sort(key=lambda pair: _compat_target_sort_key(pair[0], pair[1]))
+    return pairs
+
+
+def _enum_variant_to_cli_token(variant: str) -> str:
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", variant).lower()
+
+
+def _cli_token_to_enum_variant(token: str) -> str:
+    parts = [p for p in re.split(r"[-_]+", token.strip()) if p]
+    return "".join(p[:1].upper() + p[1:].lower() for p in parts)
+
+
+def parse_live_help_presets(help_text: str) -> list[str]:
+    """Extract `--preset` values advertised in live `vardictrust --help` output."""
+    lines = help_text.splitlines()
+    block_lines: list[str] = []
+    collecting = False
+    for line in lines:
+        if not collecting:
+            if re.match(r"^\s*--preset\b", line):
+                collecting = True
+                block_lines.append(line)
+            continue
+        if not line.strip():
+            break
+        if re.match(r"^\s{1,6}(?:-[A-Za-z0-9]|--[A-Za-z0-9])", line):
+            break
+        block_lines.append(line)
+
+    if not block_lines:
+        return []
+
+    block = " ".join(s.strip() for s in block_lines)
+    tokens: list[str] = []
+
+    pv_m = re.search(r"\[possible values:\s*([^\]]+)\]", block, re.IGNORECASE)
+    if pv_m:
+        for raw in pv_m.group(1).split(","):
+            tok = raw.strip().strip("'\"`").lower()
+            if tok and re.match(r"^[a-z0-9][a-z0-9_-]*$", tok) and tok not in tokens:
+                tokens.append(tok)
+        if tokens:
+            return tokens
+
+    paren_m = re.search(r"preset\s*\(([^)]+)\)", block, re.IGNORECASE)
+    if paren_m:
+        for q_m in re.finditer(r"'([a-z0-9][a-z0-9_-]*)'", paren_m.group(1), re.IGNORECASE):
+            tok = q_m.group(1).lower()
+            if tok not in tokens:
+                tokens.append(tok)
+    return tokens
+
+
+def parse_live_help_cli_flags(help_text: str) -> list[dict[str, Any]]:
+    """Extract CLI options and positional BED entry from live `vardictrust --help` output."""
+    entries: list[dict[str, Any]] = []
+    for line in help_text.splitlines():
+        m = re.match(r"^\s{1,8}(-[A-Za-z0-9](?:,\s*--[A-Za-z0-9-]+)?|--[A-Za-z0-9-]+)", line)
+        if not m:
+            continue
+        spec = m.group(1)
+        shorts = re.findall(r"(?<!-)(-[A-Za-z0-9])\b", spec)
+        longs = re.findall(r"(--[A-Za-z0-9-]+)", spec)
+        if not shorts and not longs:
+            continue
+        field_name = (longs[0].lstrip("-") if longs else shorts[0].lstrip("-")).replace("-", "_")
+        entries.append(
+            {
+                "field_name": field_name,
+                "shorts": shorts,
+                "longs": longs,
+                "is_positional": False,
+            }
+        )
+    if re.search(r"\[BED\]", help_text):
+        entries.append(
+            {
+                "field_name": "bed",
+                "shorts": [],
+                "longs": [],
+                "is_positional": True,
+            }
+        )
+    return entries
+
+
+def _read_cargo_workspace_version(repo_root: Path) -> str:
+    cargo_toml = repo_root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return ""
+    text = cargo_toml.read_text(encoding="utf-8")
+    m = re.search(r'^\s*version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+def _extract_semver(raw: str) -> str:
+    m = re.search(r"(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)", raw or "")
+    return m.group(1) if m else ""
+
+
 def parse_compat_profiles(config_rs_text: str) -> tuple[list[SwitchSpec], dict[str, int]]:
     """
-    Parse CompatProfile::all_switches() and all COMPAT_* profile constants from
-    crates/vardictrust-core/src/config.rs, resolving Rust struct-update inheritance
-    (`..COMPAT_OFF`, `..COMPAT_V1_2`, etc.) BEFORE applying explicit field overrides.
+    Parse CompatProfile::all_switches() and dynamically discover ALL `COMPAT_*`
+    profile constants from crates/vardictrust-core/src/config.rs, resolving Rust
+    struct-update inheritance (`..COMPAT_OFF`, `..COMPAT_V1_2`, etc.) BEFORE
+    applying explicit field overrides.
     """
     clean = _strip_rust_comments(config_rs_text)
 
@@ -383,7 +518,7 @@ def parse_compat_profiles(config_rs_text: str) -> tuple[list[SwitchSpec], dict[s
     if actual_indices != expected_indices:
         raise ValueError(f"Non-canonical switch indices in all_switches(): {actual_indices}")
 
-    # 2. Parse raw COMPAT_* constants (base struct-update ref + explicit bool overrides)
+    # 2. Dynamically discover ALL pub const COMPAT_* : CompatProfile constants
     raw_consts: dict[str, tuple[str | None, dict[str, bool]]] = {}
     const_pattern = re.compile(
         r"\bpub\s+const\s+(COMPAT_[A-Z0-9_]+)\s*:\s*CompatProfile\s*=\s*CompatProfile\s*\{"
@@ -397,6 +532,11 @@ def parse_compat_profiles(config_rs_text: str) -> tuple[list[SwitchSpec], dict[s
         for fm in re.finditer(r"\b([a-z][A-Za-z0-9_]*)\s*:\s*(true|false)\b", body):
             overrides[fm.group(1)] = fm.group(2) == "true"
         raw_consts[const_name] = (base_name, overrides)
+
+    if not raw_consts:
+        raise ValueError("No `pub const COMPAT_* : CompatProfile` definitions found in config.rs")
+
+    discovered_targets = discover_compat_targets(raw_consts.keys())
 
     # 3. Resolve struct-update inheritance recursively BEFORE applying explicit overrides
     resolved_cache: dict[str, dict[str, bool]] = {}
@@ -419,13 +559,13 @@ def parse_compat_profiles(config_rs_text: str) -> tuple[list[SwitchSpec], dict[s
         return merged
 
     resolved_by_target: dict[str, dict[str, bool]] = {}
-    for const_name, target_label in COMPAT_CONST_TO_TARGET:
+    for const_name, target_label in discovered_targets:
         resolved_by_target[target_label] = resolve_const(const_name, set())
 
     switches: list[SwitchSpec] = []
     for idx, sw_name in raw_switches:
         targets: dict[str, bool] = {}
-        for _, target_label in COMPAT_CONST_TO_TARGET:
+        for _, target_label in discovered_targets:
             prof = resolved_by_target[target_label]
             if sw_name not in prof:
                 raise ValueError(
@@ -436,7 +576,7 @@ def parse_compat_profiles(config_rs_text: str) -> tuple[list[SwitchSpec], dict[s
 
     target_counts = {
         target_label: sum(1 for sw in switches if sw.targets[target_label])
-        for _, target_label in COMPAT_CONST_TO_TARGET
+        for _, target_label in discovered_targets
     }
     return switches, target_counts
 
@@ -584,17 +724,128 @@ def _check_aardvark() -> tuple[str, str, bool]:
     return str(aardvark_bin), ver, (res.returncode == 0 and ver.startswith("1.3."))
 
 
-def introspect_main_head(repo_root: Path | str, bin_path: Path | str | None = None) -> EngineCapabilities:
-    """Introspect VarDictRust source tree, live binary --help, docs coverage, git ancestry, and aardvark."""
-    root = Path(repo_root).resolve()
+def introspect_main_head(
+    repo_root: Path | str | None,
+    bin_path: Path | str | None = None,
+    *,
+    allow_detached_bin: bool = False,
+) -> EngineCapabilities:
+    """
+    Introspect VarDictRust source tree, live binary --help, docs coverage, git ancestry,
+    and aardvark. When `allow_detached_bin=True`, permits introspecting a candidate binary
+    whose version or source tree differs from `repo_root` (merging live `--help` presets
+    and supporting source-less detached binaries).
+    """
+    root = Path(repo_root).resolve() if repo_root is not None else REPO_ROOT.resolve()
     resolved_bin = _resolve_binary_path(root, Path(bin_path) if bin_path is not None else None)
 
-    # 1. config.rs: 57 switches, CompatTarget profiles, WorkflowPreset, Config::pileup_sort
-    config_rs = (root / "crates" / "vardictrust-core" / "src" / "config.rs").read_text(encoding="utf-8")
+    # Probe live binary --help & --version first so detached-binary validation is fail-closed
+    live_help_flags: dict[str, bool] = {flag: False for flag in LIVE_HELP_REQUIRED_FLAGS}
+    live_help_preset_tokens: list[str] = []
+    help_text = ""
+    binary_version = ""
+    if resolved_bin.is_file():
+        help_res = subprocess.run(
+            [str(resolved_bin), "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        help_text = help_res.stdout + "\n" + help_res.stderr
+        if help_res.returncode == 0:
+            for flag in LIVE_HELP_REQUIRED_FLAGS:
+                live_help_flags[flag] = bool(
+                    re.search(rf"(?<!\S){re.escape(flag)}(?=[=\[\s,]|$)", help_text)
+                )
+            live_help_preset_tokens = parse_live_help_presets(help_text)
+        ver_res = subprocess.run(
+            [str(resolved_bin), "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if ver_res.returncode == 0:
+            first_line = ver_res.stdout.strip().splitlines()[0] if ver_res.stdout.strip() else ""
+            binary_version = first_line
+    live_help_ok = all(live_help_flags.values())
+
+    config_path = root / "crates" / "vardictrust-core" / "src" / "config.rs"
+    cli_path = root / "crates" / "vardictrust" / "src" / "cli.rs"
+    has_rust_sources = config_path.is_file() and cli_path.is_file()
+    git_head, is_anc_main, is_anc_v130 = _check_git_ancestry(root)
+    aardvark_path, aardvark_version, aardvark_ok = _check_aardvark()
+
+    if not has_rust_sources:
+        if not allow_detached_bin:
+            raise FileNotFoundError(
+                f"Rust source tree missing under {root} ({config_path}); "
+                "pass --allow-detached-bin to introspect a detached candidate binary"
+            )
+        if not resolved_bin.is_file():
+            raise FileNotFoundError(f"Detached binary not found: {resolved_bin}")
+        cli_entries = parse_live_help_cli_flags(help_text)
+        cli_positional_count = sum(1 for e in cli_entries if e["is_positional"])
+        cli_option_count = len(cli_entries) - cli_positional_count
+        return EngineCapabilities(
+            repo_root=str(root),
+            binary_path=str(resolved_bin),
+            binary_version=binary_version,
+            git_head=git_head,
+            is_ancestor_origin_main=is_anc_main,
+            is_ancestor_v1_3_0=is_anc_v130,
+            switch_count=0,
+            switches=[],
+            compat_target_counts={},
+            workflow_presets=[_cli_token_to_enum_variant(t) for t in live_help_preset_tokens],
+            workflow_preset_tokens=list(live_help_preset_tokens),
+            config_has_pileup_sort=bool(live_help_flags.get("--pileup-sort")),
+            hotspot_sources=[],
+            hotspot_config_fields={},
+            hotspot_defaults={},
+            noise_model_config_fields={},
+            noise_model_default_max_errp=0.0,
+            orientation_bias_modes=[],
+            dirichlet_alpha_bio=0.0,
+            orientation_constants={},
+            cli_entry_count=len(cli_entries),
+            cli_option_count=cli_option_count,
+            cli_positional_count=cli_positional_count,
+            cli_entries=cli_entries,
+            live_help_flags=live_help_flags,
+            live_help_ok=live_help_ok,
+            docs_operational_diff=_diff_docs_operational_coverage(root),
+            aardvark_path=aardvark_path,
+            aardvark_version=aardvark_version,
+            aardvark_is_1_3_x=aardvark_ok,
+            detached_binary=True,
+            live_help_preset_tokens=live_help_preset_tokens,
+        )
+
+    repo_cargo_version = _read_cargo_workspace_version(root)
+    bin_semver = _extract_semver(binary_version)
+    version_mismatch = bool(repo_cargo_version and bin_semver and bin_semver != repo_cargo_version)
+    if version_mismatch and not allow_detached_bin:
+        raise ValueError(
+            f"Binary version {bin_semver!r} ({resolved_bin}) does not match repo Cargo.toml "
+            f"version {repo_cargo_version!r} ({root}); pass --allow-detached-bin to introspect "
+            "a detached candidate binary"
+        )
+
+    # 1. config.rs: >=57 switches, dynamic COMPAT_* profiles, WorkflowPreset, Config::pileup_sort
+    config_rs = config_path.read_text(encoding="utf-8")
     switches, compat_target_counts = parse_compat_profiles(config_rs)
     config_clean = _strip_rust_comments(config_rs)
     workflow_presets = _parse_enum_variants(_extract_named_item_body(config_clean, "enum", "WorkflowPreset"))
-    workflow_preset_tokens = [v.lower() for v in workflow_presets]
+    workflow_preset_tokens = [_enum_variant_to_cli_token(v) for v in workflow_presets]
+    detached_binary = version_mismatch
+    if allow_detached_bin and live_help_preset_tokens:
+        for tok in live_help_preset_tokens:
+            if tok not in workflow_preset_tokens:
+                workflow_preset_tokens.append(tok)
+                workflow_presets.append(_cli_token_to_enum_variant(tok))
+                detached_binary = True
     config_fields = _parse_struct_fields(_extract_named_item_body(config_clean, "struct", "Config"))
     config_has_pileup_sort = "pileup_sort" in config_fields
 
@@ -634,47 +885,14 @@ def introspect_main_head(repo_root: Path | str, bin_path: Path | str | None = No
         "default_learned_max_fdr": _parse_rust_float_const(orient_clean, "DEFAULT_LEARNED_MAX_FDR"),
     }
 
-    # 5. cli.rs: 97 CLI entries (96 options + 1 positional bed)
-    cli_rs = (root / "crates" / "vardictrust" / "src" / "cli.rs").read_text(encoding="utf-8")
+    # 5. cli.rs: >=97 CLI entries (>=96 options + 1 positional bed)
+    cli_rs = cli_path.read_text(encoding="utf-8")
     cli_entries = parse_cli_entries(cli_rs)
     cli_positional_count = sum(1 for e in cli_entries if e["is_positional"])
     cli_option_count = len(cli_entries) - cli_positional_count
 
-    # 6. Live binary --help & --version cross-check
-    live_help_flags: dict[str, bool] = {flag: False for flag in LIVE_HELP_REQUIRED_FLAGS}
-    binary_version = ""
-    if resolved_bin.is_file():
-        help_res = subprocess.run(
-            [str(resolved_bin), "--help"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        help_text = help_res.stdout + "\n" + help_res.stderr
-        if help_res.returncode == 0:
-            for flag in LIVE_HELP_REQUIRED_FLAGS:
-                live_help_flags[flag] = bool(
-                    re.search(rf"(?<!\S){re.escape(flag)}(?=[=\[\s,]|$)", help_text)
-                )
-        ver_res = subprocess.run(
-            [str(resolved_bin), "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        if ver_res.returncode == 0:
-            first_line = ver_res.stdout.strip().splitlines()[0] if ver_res.stdout.strip() else ""
-            binary_version = first_line
-    live_help_ok = all(live_help_flags.values())
-
-    # 7. Docs operational coverage diff across C01..C18
+    # 6. Docs operational coverage diff across C01..C18
     docs_diff = _diff_docs_operational_coverage(root)
-
-    # 8. Git ancestry + Aardvark 1.3.x check
-    git_head, is_anc_main, is_anc_v130 = _check_git_ancestry(root)
-    aardvark_path, aardvark_version, aardvark_ok = _check_aardvark()
 
     return EngineCapabilities(
         repo_root=str(root),
@@ -707,12 +925,14 @@ def introspect_main_head(repo_root: Path | str, bin_path: Path | str | None = No
         aardvark_path=aardvark_path,
         aardvark_version=aardvark_version,
         aardvark_is_1_3_x=aardvark_ok,
+        detached_binary=detached_binary,
+        live_help_preset_tokens=live_help_preset_tokens,
     )
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Introspect VarDictRust 57-switch / 97-flag engine capabilities to JSON."
+        description="Introspect VarDictRust (>=57 switches / >=97 CLI entries) engine capabilities to JSON."
     )
     p.add_argument("--out", required=True, help="Output JSON file path.")
     p.add_argument(
@@ -726,12 +946,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit path to vardictrust release binary.",
     )
+    p.add_argument(
+        "--allow-detached-bin",
+        action="store_true",
+        help="Allow introspecting a candidate binary whose version/source tree differs from --repo-root.",
+    )
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(list(argv) if argv is not None else None)
-    caps = introspect_main_head(args.repo_root, bin_path=args.bin_path)
+    caps = introspect_main_head(
+        args.repo_root,
+        bin_path=args.bin_path,
+        allow_detached_bin=bool(args.allow_detached_bin),
+    )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(caps.to_json() + "\n", encoding="utf-8")

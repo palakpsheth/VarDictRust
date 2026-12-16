@@ -11,7 +11,7 @@ Task A6 TDD suite covering:
    - Writes `$CACHE/shards/{claim_id}_digest.md` strictly <= 2048 UTF-8 bytes.
 2. `reproduce_study.sh` Orchestrator (`chmod +x`):
    - Valid bash syntax (`bash -n`), executable bit set, zero `eval` statements.
-   - Strict allowlist/regex CLI parser across all 13 stages and options.
+   - Strict allowlist/regex CLI parser across all 14 stages and options.
    - `--stage pilot-pods --dry-run` schedules Stage-1 `Gate G` (`Issue #185`) strictly before
      `P1 -> P2 -> P3 -> pilot-audit`.
    - `--pods P1,P2,P3`, `--verify` / `--verify-only`, `--dry-run` / `--dry-run-only`.
@@ -59,6 +59,7 @@ ALL_ALLOWED_STAGES: tuple[str, ...] = (
     "rca",
     "stage-curated-spec",
     "slides",
+    "drive-sync",
 )
 
 
@@ -811,7 +812,8 @@ def test_isolated_dir_flock_contention_and_lock_held_worker_handoff(tmp_path: Pa
         assert (cache_dir / "tmp" / "duckdb" / cid).is_dir()
 
 
-def test_all_13_stages_accepted_and_invalid_cli_args_rejected(tmp_path: Path) -> None:
+def test_all_14_stages_accepted_and_invalid_cli_args_rejected(tmp_path: Path) -> None:
+    assert len(ALL_ALLOWED_STAGES) == 14
     cache_dir = tmp_path / "cache_all_stages"
     for stage in ALL_ALLOWED_STAGES:
         extra = ["--pod", "P1"] if stage in {"materialize-pod", "compute-pod", "harvest-goldens", "evict-pod"} else []

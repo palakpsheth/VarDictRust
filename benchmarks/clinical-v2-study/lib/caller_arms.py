@@ -19,10 +19,14 @@ VarDictRust clinical-v2-study caller-arm builder enforcing exact CLI contracts:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+import re
+import secrets
+import shutil
+from typing import Any, Literal, Mapping, Sequence
 
-from lib._conveyor import REPO_ROOT, STUDY_DIR, resolve_cache_paths
+from lib._conveyor import REPO_ROOT, STUDY_DIR, resolve_cache_paths, validate_media_backups_path
 from lib.cohort_stager import (
     C06D4_MOESM10_BED,
     C06D4_PRJNA754686_DEST_PREFIX,
@@ -31,6 +35,9 @@ from lib.cohort_stager import (
 
 ALIGNMENT_SUFFIXES: tuple[str, ...] = (".bam", ".cram")
 BGZF_VCF_SUFFIXES: tuple[str, ...] = (".vcf.gz", ".bgz")
+ENGINE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+ARM_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+DEFAULT_BASELINE_SEED_ARMS: tuple[str, ...] = ("Arm_A", "Arm_SoC")
 
 # Reference contig-1 lengths for default unmasked WGS -R <chr>:1-<len> spans
 DEFAULT_CONTIG_SPAN_BY_REF: dict[str, str] = {
@@ -238,24 +245,156 @@ def _resolve_fasta_path(ref_fasta_id: str, references: Mapping[str, Any]) -> str
     raise ValueError(f"Unknown ref_fasta_id {ref_fasta_id!r} in references map")
 
 
-def _select_arm_b2_preset(cohort: CohortRow, bed8_valid: bool) -> str | None:
-    """Return verbatim Config::from_preset token or None (strictly None on C09/C10/C17 and non-BED8 amplicons)."""
+def validate_engine_tag(engine_tag: str) -> str:
+    """Validate a candidate engine_tag for safe isolated runs/<engine_tag>/ paths."""
+    tag = str(engine_tag or "").strip()
+    if not tag or "/" in tag or "\\" in tag or ".." in tag or not ENGINE_TAG_RE.match(tag):
+        raise ValueError(
+            f"Invalid engine_tag {engine_tag!r}; expected safe identifier matching {ENGINE_TAG_RE.pattern}"
+        )
+    return tag
+
+
+def resolve_run_layout(
+    cache_dir: Path | str,
+    engine_tag: str | None = None,
+) -> dict[str, Path]:
+    """
+    Resolve run output paths for legacy default runs (engine_tag=None) or isolated
+    versioned runs under `$STUDY_CACHE_DIR/runs/<engine_tag>/{calls,stats,results,checkpoint_ledger.jsonl}`.
+    """
+    study_root, _ = resolve_cache_paths(cache_dir)
+    if engine_tag is None or engine_tag == "":
+        run_root = study_root
+    else:
+        tag = validate_engine_tag(engine_tag)
+        run_root = validate_media_backups_path(study_root / "runs" / tag, label="run_root")
+    return {
+        "run_root": run_root,
+        "calls_dir": run_root / "calls",
+        "stats_dir": run_root / "stats",
+        "results_dir": run_root / "results",
+        "soc_dir": run_root / "soc",
+        "ledger_path": run_root / "checkpoint_ledger.jsonl",
+    }
+
+
+def _normalize_preset_token(token: str) -> str:
+    s = str(token).strip()
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", s)
+    return s.replace("_", "-").lower()
+
+
+def _parse_arms_filter(arms_filter: Sequence[str] | str | None) -> set[str] | None:
+    if arms_filter is None:
+        return None
+    if isinstance(arms_filter, str):
+        raw_tokens = [tok.strip() for tok in arms_filter.split(",")]
+        if any(tok == "" for tok in raw_tokens):
+            raise ValueError(f"Invalid arms_filter {arms_filter!r}: empty token")
+    else:
+        raw_tokens = [str(tok).strip() for tok in arms_filter]
+    if not raw_tokens:
+        raise ValueError("arms_filter must be non-empty when provided")
+    cleaned: set[str] = set()
+    for tok in raw_tokens:
+        if not tok or not ARM_TOKEN_RE.match(tok):
+            raise ValueError(f"Invalid arm token in arms_filter: {tok!r}")
+        cleaned.add(tok)
+    return cleaned
+
+
+def _arm_matches_filter(arm_id: str, allowed_arms: set[str] | None) -> bool:
+    if allowed_arms is None:
+        return True
+    if arm_id in allowed_arms:
+        return True
+    if "Arm_SoC" in allowed_arms and arm_id.startswith("Arm_SoC_"):
+        return True
+    if "SubArms" in allowed_arms and arm_id.startswith("SubArm_"):
+        return True
+    if "UC" in allowed_arms and arm_id.startswith("UC-"):
+        return True
+    return False
+
+
+def _select_arm_b2_preset(
+    cohort: CohortRow,
+    bed8_valid: bool,
+    available_presets: Sequence[str] | None = None,
+) -> str | None:
+    """
+    Return verbatim Config::from_preset token or None.
+    When available_presets is None, preserves exact v1.3.0 6-preset routing (strictly None on
+    C09/C10/C17 and non-BED8 amplicons). When available_presets is supplied, auto-routes
+    future `rna`, `crispr`, `umi-duplex`, and `germline`/`somatic` presets when available
+    while still enforcing the BED8 guard on C05/C06.
+    """
     claim = cohort.claim_id
     ds = cohort.dataset_id
-    if claim in ("C09", "C10", "C17") or ds == "HPC-7":
+
+    if available_presets is None:
+        if claim in ("C09", "C10", "C17") or ds == "HPC-7":
+            return None
+        if claim in ("C05", "C06"):
+            return "amplicon" if bed8_valid else None
+        if claim in ("C01", "C03", "C11", "C12") or ds in ("C08-D1", "C08-D2", "C08-D4", "HPC-1", "HPC-3", "HPC-6a", "HPC-6b"):
+            return "wgs"
+        if claim == "C02" or ds in ("C04-D1", "C04-D2", "C04-D4", "C14-D1", "C14-D2", "C14-D4", "HPC-2", "HPC-4"):
+            return "wes"
+        if claim in ("C07", "C13", "C18") or ds in ("C04-D3", "C08-D3", "C14-D3", "HPC-5"):
+            return "ctdna"
+        if claim == "C15" or ds.startswith("HPC-8"):
+            return "hifi"
+        if claim == "C16" or ds.startswith("HPC-9"):
+            return "ont"
         return None
+
+    avail_map: dict[str, str] = {}
+    for raw in available_presets:
+        norm = _normalize_preset_token(raw)
+        if not norm:
+            continue
+        avail_map[norm] = norm
+        compact = norm.replace("-", "")
+        avail_map.setdefault(compact, norm)
+
+    def _pick(*candidates: str) -> str | None:
+        for cand in candidates:
+            norm = _normalize_preset_token(cand)
+            if norm in avail_map:
+                return avail_map[norm]
+            compact = norm.replace("-", "")
+            if compact in avail_map:
+                return avail_map[compact]
+        return None
+
+    if claim == "C09" or ds == "HPC-7":
+        return _pick("crispr")
+    if claim in ("C10", "C17"):
+        return _pick("rna")
     if claim in ("C05", "C06"):
-        return "amplicon" if bed8_valid else None
-    if claim in ("C01", "C03", "C11", "C12") or ds in ("C08-D1", "C08-D2", "C08-D4", "HPC-1", "HPC-3", "HPC-6a", "HPC-6b"):
-        return "wgs"
-    if claim == "C02" or ds in ("C04-D1", "C04-D2", "C04-D4", "C14-D1", "C14-D2", "C14-D4", "HPC-2", "HPC-4"):
-        return "wes"
-    if claim in ("C07", "C13", "C18") or ds in ("C04-D3", "C08-D3", "C14-D3", "HPC-5"):
-        return "ctdna"
+        return _pick("amplicon") if bed8_valid else None
     if claim == "C15" or ds.startswith("HPC-8"):
-        return "hifi"
+        return _pick("hifi")
     if claim == "C16" or ds.startswith("HPC-9"):
-        return "ont"
+        return _pick("ont")
+    if claim == "C13" or cohort.library_prep == "DUPLEX_UMI_CAPTURE":
+        return _pick("umi-duplex", "ctdna")
+    if claim in ("C07", "C18") or ds in ("C04-D3", "C08-D3", "C14-D3", "HPC-5"):
+        return _pick("ctdna")
+    if claim == "C01" or ds == "HPC-1":
+        return _pick("germline", "wgs")
+    if claim == "C02" or ds == "HPC-4":
+        return _pick("germline", "wes")
+    if claim == "C03" or ds in ("C08-D1", "C11-D1", "C11-D2", "C11-D3", "C12-D4", "HPC-6a", "HPC-6b"):
+        return _pick("somatic", "wgs")
+    if ds in ("C04-D1", "C04-D2", "C04-D4", "C14-D1", "C14-D2", "C14-D4", "HPC-2"):
+        return _pick("somatic", "wes")
+    if claim in ("C11", "C12") or ds in ("C08-D2", "C08-D4", "HPC-3"):
+        if cohort.specimen_biological_class == "EBV_LCL":
+            return _pick("germline", "wgs")
+        return _pick("somatic", "wgs")
     return None
 
 
@@ -486,16 +625,28 @@ def build_arm_invocations(
     gate_g_bin: Path | None = None,
     gate_g_mask: str | None = None,
     include_subarms: bool = True,
+    *,
+    engine_tag: str | None = None,
+    arms_filter: Sequence[str] | str | None = None,
+    available_presets: Sequence[str] | None = None,
 ) -> list[ArmInvocation]:
     """
     Build all validated VarDictRust arm invocations (Arm A, Arm B1, Arm B1_gateG,
     Arm B2, Arm B2_cal, targeted sub-arms, published-first/<=2Mb Arm SoC, and
     UC-1..UC-14 Hybrid 2A+2C grids) for a cohort and its resolved manifest item entries.
+
+    Supports multi-version incremental reruns via `engine_tag` (isolating outputs under
+    `$STUDY_CACHE_DIR/runs/<engine_tag>/{calls,stats,soc}`), `arms_filter` (subsetting
+    candidate arms while reusing baseline `Arm_A`/`Arm_SoC`), and `available_presets`
+    (auto-routing future `rna`, `crispr`, `umi-duplex`, `germline`, `somatic` presets).
     """
-    study_root, prestage_dir = resolve_cache_paths(cache_dir)
+    _study_root, prestage_dir = resolve_cache_paths(cache_dir)
+    layout = resolve_run_layout(cache_dir, engine_tag=engine_tag)
+    allowed_arms = _parse_arms_filter(arms_filter)
     bin_p = Path(bin_path)
-    out_base = study_root / "calls" / cohort.dataset_id
-    stats_base = study_root / "stats" / cohort.dataset_id
+    out_base = layout["calls_dir"] / cohort.dataset_id
+    stats_base = layout["stats_dir"] / cohort.dataset_id
+    soc_base = layout["soc_dir"] / cohort.dataset_id
 
     units = _pair_or_singleton_units(cohort, item_entries, prestage_dir)
     invocations: list[ArmInvocation] = []
@@ -658,8 +809,12 @@ def build_arm_invocations(
                 )
             )
 
-        # 4. Arm B2: verbatim Config::from_preset (preset=None + --compat=off on C09/C10/C17 & non-BED8)
-        b2_preset = _select_arm_b2_preset(cohort, bed8_valid=bed8_valid)
+        # 4. Arm B2: verbatim Config::from_preset (preset=None + --compat=off on C09/C10/C17 & non-BED8 unless in available_presets)
+        b2_preset = _select_arm_b2_preset(
+            cohort,
+            bed8_valid=bed8_valid,
+            available_presets=available_presets,
+        )
         b2_extra = list(base_extra)
         if is_long_read:
             b2_extra.append("--methylation")
@@ -897,7 +1052,7 @@ def build_arm_invocations(
         local_soc = SOC_LOCAL_2MB_CALLERS.get(cohort.dataset_id) or SOC_LOCAL_2MB_CALLERS.get(cohort.claim_id)
         if local_soc is not None:
             tool_name, soc_note = local_soc
-            soc_out = study_root / "soc" / cohort.dataset_id / f"{item_id}.{tool_name}.vcf.gz"
+            soc_out = soc_base / f"{item_id}.{tool_name}.vcf.gz"
             soc_stats = stats_base / f"{item_id}.Arm_SoC_{tool_name}.stats.json"
             invocations.append(
                 ArmInvocation(
@@ -931,7 +1086,113 @@ def build_arm_invocations(
                 )
             )
 
+    if allowed_arms is not None:
+        return [inv for inv in invocations if _arm_matches_filter(inv.arm_id, allowed_arms)]
     return invocations
+
+
+def seed_baseline_summaries(
+    baseline_results_dir: Path | str,
+    target_results_dir: Path | str,
+    *,
+    arm_prefixes: Sequence[str] = DEFAULT_BASELINE_SEED_ARMS,
+    mode: Literal["symlink", "copy"] = "symlink",
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """
+    Seed frozen baseline summaries (`Arm_A`, `Arm_SoC*` by default) from a completed
+    baseline run (`--baseline-results-dir`) into a candidate run's isolated results
+    directory (`$STUDY_CACHE_DIR/runs/<engine_tag>/results/`), never overwriting fresh
+    candidate arm outputs unless `overwrite=True`.
+    """
+    if mode not in ("symlink", "copy"):
+        raise ValueError(f"Invalid seed mode {mode!r}; expected 'symlink' or 'copy'")
+    norm_prefixes = tuple(str(p).strip() for p in arm_prefixes if str(p).strip())
+    if not norm_prefixes:
+        raise ValueError("arm_prefixes must contain at least one non-empty arm prefix")
+
+    src_root = validate_media_backups_path(baseline_results_dir, label="baseline_results_dir")
+    dst_root = validate_media_backups_path(target_results_dir, label="target_results_dir")
+    if not src_root.is_dir():
+        raise FileNotFoundError(f"Baseline results directory not found: {src_root}")
+
+    # Convenience: if caller passed runs/<tag> instead of runs/<tag>/results, descend cleanly
+    if (
+        (src_root / "results").is_dir()
+        and not any(
+            child.is_dir() and re.match(r"^(C\d\d|HPC)$", child.name)
+            for child in src_root.iterdir()
+        )
+        and not any(child.is_file() and child.name.endswith(".tsv") for child in src_root.iterdir())
+    ):
+        src_root = validate_media_backups_path(src_root / "results", label="baseline_results_dir")
+
+    dst_root.mkdir(parents=True, exist_ok=True)
+    if src_root.resolve() == dst_root.resolve():
+        return {
+            "baseline_results_dir": str(src_root),
+            "target_results_dir": str(dst_root),
+            "arm_prefixes": list(norm_prefixes),
+            "mode": mode,
+            "seeded": [],
+            "skipped_existing": [],
+            "seeded_count": 0,
+            "skipped_count": 0,
+        }
+
+    patterns = [re.compile(rf"(?:^|[.]){re.escape(pref)}(?:[._]|$)") for pref in norm_prefixes]
+    seeded: list[str] = []
+    skipped_existing: list[str] = []
+
+    for src_file in sorted(src_root.rglob("*")):
+        if not src_file.is_file():
+            continue
+        low_name = src_file.name.lower()
+        if any(
+            low_name.endswith(suf)
+            for suf in (".part", ".tmp", ".aria2", ".lock", ".duckdb.wal")
+        ) or ".part." in low_name or ".tmp." in low_name:
+            continue
+
+        rel = src_file.relative_to(src_root)
+        matches_arm = any(pat.search(src_file.name) for pat in patterns) or any(
+            part == pref or part.startswith(f"{pref}_")
+            for part in rel.parts[:-1]
+            for pref in norm_prefixes
+        )
+        if not matches_arm:
+            continue
+
+        dst_file = validate_media_backups_path(dst_root / rel, label="seeded_target_file")
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        if dst_file.exists() or dst_file.is_symlink():
+            if not overwrite:
+                skipped_existing.append(str(dst_file))
+                continue
+            dst_file.unlink()
+
+        if mode == "symlink":
+            dst_file.symlink_to(src_file.resolve())
+        else:
+            tmp_dst = dst_file.with_name(f".{dst_file.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+            try:
+                shutil.copy2(src_file, tmp_dst)
+                os.replace(tmp_dst, dst_file)
+            finally:
+                if tmp_dst.exists():
+                    tmp_dst.unlink(missing_ok=True)
+        seeded.append(str(dst_file))
+
+    return {
+        "baseline_results_dir": str(src_root),
+        "target_results_dir": str(dst_root),
+        "arm_prefixes": list(norm_prefixes),
+        "mode": mode,
+        "seeded": seeded,
+        "skipped_existing": skipped_existing,
+        "seeded_count": len(seeded),
+        "skipped_count": len(skipped_existing),
+    }
 
 
 def build_l0_multibam_invocation(
@@ -949,13 +1210,15 @@ def build_l0_multibam_invocation(
     compat: str = "off",
     preset: str | None = None,
     extra_args: Sequence[str] = (),
+    engine_tag: str | None = None,
 ) -> ArmInvocation:
     """
     Build a same-FASTA L0 multi-BAM `-b "T1:T2"` / `-b "T1:T2|N1:N2"` invocation.
     Raises ValueError if joined items have missing or mismatched ref_fasta_id
     (routing cross-FASTA pairs like HG008 GIABv3 + Ultima d1.vd1 to L1/L2).
     """
-    study_root, prestage_dir = resolve_cache_paths(cache_dir)
+    _study_root, prestage_dir = resolve_cache_paths(cache_dir)
+    layout = resolve_run_layout(cache_dir, engine_tag=engine_tag)
     all_items = list(items) + list(normal_items or [])
     if len(items) < 2 and not normal_items:
         raise ValueError("build_l0_multibam_invocation requires >= 2 tumor items or paired tumor+normal items")
@@ -996,8 +1259,8 @@ def build_l0_multibam_invocation(
         eff_region = DEFAULT_CONTIG_SPAN_BY_REF.get(ref_id, "chr1:1-248956422")
 
     item_id = "+".join(str(it.get("id") or "item") for it in items)
-    out_path = study_root / "calls" / dataset_id / f"{item_id}.{arm_id}.vcf.gz"
-    stats_path = study_root / "stats" / dataset_id / f"{item_id}.{arm_id}.stats.json"
+    out_path = layout["calls_dir"] / dataset_id / f"{item_id}.{arm_id}.vcf.gz"
+    stats_path = layout["stats_dir"] / dataset_id / f"{item_id}.{arm_id}.stats.json"
 
     argv = _assemble_vardictrust_argv(
         bin_path=Path(bin_path),

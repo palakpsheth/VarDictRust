@@ -104,43 +104,42 @@ def test_a_introspect_main_head_switches_cli_models_help_and_aardvark() -> None:
     caps = introspect_main_head(REPO_ROOT, bin_path=READONLY_BIN)
     assert isinstance(caps, EngineCapabilities)
 
-    # 57 switches in canonical order with exact struct-update inheritance resolution
-    assert caps.switch_count == 57
-    assert len(caps.switches) == 57
+    # >= 57 switches in canonical order with exact struct-update inheritance resolution
+    assert caps.switch_count >= 57
+    assert len(caps.switches) == caps.switch_count
     assert all(isinstance(sw, SwitchSpec) for sw in caps.switches)
-    assert [sw.index for sw in caps.switches] == list(range(57))
+    assert [sw.index for sw in caps.switches] == list(range(caps.switch_count))
     assert caps.switches[0].name == "sanitize_sample_info"
     assert caps.switches[56].name == "paired_pstd_respects_vcf_filter"
 
-    expected_counts = {
-        "vardictjava": 0,
-        "v1.1": 32,
-        "v1.2": 53,
-        "v1.3": 57,
-        "off": 57,
-    }
-    assert caps.compat_target_counts == expected_counts
-    for target, expected_n in expected_counts.items():
+    # Frozen historical tiers stay pinned exactly (0 / 32 / 53); v1.3 >= 57; off == switch_count
+    assert caps.compat_target_counts["vardictjava"] == 0
+    assert caps.compat_target_counts["v1.1"] == 32
+    assert caps.compat_target_counts["v1.2"] == 53
+    assert 57 <= caps.compat_target_counts["v1.3"] <= caps.switch_count
+    assert caps.compat_target_counts["off"] == caps.switch_count
+    for target, expected_n in caps.compat_target_counts.items():
         actual_n = sum(1 for sw in caps.switches if sw.targets[target])
         assert actual_n == expected_n, f"target={target}: expected {expected_n}, got {actual_n}"
 
-    # Verify v1.1 enables 0..31 and disables 32..56; v1.2 enables 0..52 and disables 53..56
+    # Verify v1.1 enables 0..31 and disables 32..; v1.2 enables 0..52 and disables 53..
     assert all(sw.targets["v1.1"] for sw in caps.switches[:32])
     assert not any(sw.targets["v1.1"] for sw in caps.switches[32:])
     assert all(sw.targets["v1.2"] for sw in caps.switches[:53])
     assert not any(sw.targets["v1.2"] for sw in caps.switches[53:])
-    assert all(sw.targets["v1.3"] for sw in caps.switches)
+    assert all(sw.targets["v1.3"] for sw in caps.switches[:57])
     assert all(sw.targets["off"] for sw in caps.switches)
 
-    # WorkflowPreset variants & Config::pileup_sort
-    assert caps.workflow_presets == ["Wgs", "Wes", "Amplicon", "Ctdna", "Hifi", "Ont"]
+    # WorkflowPreset baseline variants present & Config::pileup_sort
+    assert {"Wgs", "Wes", "Amplicon", "Ctdna", "Hifi", "Ont"} <= set(caps.workflow_presets)
     assert caps.config_has_pileup_sort is True
 
-    # 97 CLI entries (96 options + 1 positional bed)
-    assert caps.cli_entry_count == 97
-    assert caps.cli_option_count == 96
+    # >= 97 CLI entries (>= 96 options + 1 positional bed)
+    assert caps.cli_entry_count >= 97
+    assert caps.cli_option_count >= 96
     assert caps.cli_positional_count == 1
-    assert len(caps.cli_entries) == 97
+    assert len(caps.cli_entries) == caps.cli_entry_count
+    assert caps.cli_option_count + caps.cli_positional_count == caps.cli_entry_count
 
     # OrientationBiasMode 4 variants incl. Off + DIRICHLET_ALPHA_BIO
     assert caps.orientation_bias_modes == ["Off", "Fixed", "AnnotateOnly", "Learned"]
@@ -190,8 +189,8 @@ def test_a_introspect_main_head_switches_cli_models_help_and_aardvark() -> None:
     as_dict = caps.to_dict()
     as_json = caps.to_json()
     parsed = json.loads(as_json)
-    assert parsed["switch_count"] == 57
-    assert parsed["cli_entry_count"] == 97
+    assert parsed["switch_count"] == caps.switch_count >= 57
+    assert parsed["cli_entry_count"] == caps.cli_entry_count >= 97
     assert parsed == as_dict
 
 
@@ -600,8 +599,8 @@ def test_engine_introspector_cli_runs_without_pythonpath(
     )
     assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
     data = json.loads(out_json.read_text(encoding="utf-8"))
-    assert data["switch_count"] == 57
-    assert data["cli_entry_count"] == 97
+    assert data["switch_count"] >= 57
+    assert data["cli_entry_count"] >= 97
     assert data["live_help_ok"] is True
 
     # Direct script execution without PYTHONPATH must also work via sys.path guard
@@ -780,5 +779,144 @@ def test_compute_slot_qos_throttled_and_minimal_mode_active_promotion(
     )
     assert res.returncode == 0
     assert run_sleeps == [3.0]
+
+
+# ---------------------------------------------------------------------------
+# Task R3: Forward-compatible dynamic COMPAT_* discovery & --allow-detached-bin
+# ---------------------------------------------------------------------------
+
+
+def test_forward_compat_dynamic_compat_v2_0_and_detached_bin_introspection(
+    media_tmp_cache: pathlib.Path,
+) -> None:
+    # 1. Dynamic COMPAT_* discovery across 58 switches with frozen 0 / 32 / 53 / 57 pins + COMPAT_V2_0
+    sw_names = [f"sw_{i:02d}" for i in range(58)]
+    fields_false = "\n".join(f"        {n}: false," for n in sw_names)
+    fields_true = "\n".join(f"        {n}: true," for n in sw_names)
+    v11_overrides = "\n".join(f"        {n}: true," for n in sw_names[:32])
+    v12_overrides = "\n".join(f"        {n}: false," for n in sw_names[53:])
+    v13_overrides = f"        {sw_names[57]}: false,"
+    all_sw_entries = "\n".join(
+        f'                CompatSwitchSpec {{ index: {i}, name: "{n}", get: |p| p.{n}, set: |p, v| p.{n} = v }},'
+        for i, n in enumerate(sw_names)
+    )
+    snippet_58 = f"""
+    pub const COMPAT_SWITCH_COUNT: usize = 58;
+    pub const COMPAT_VARDICTJAVA_1_8_3: CompatProfile = CompatProfile {{
+        target: CompatTarget::VardictJava183,
+{fields_false}
+    }};
+    pub const COMPAT_V1_1: CompatProfile = CompatProfile {{
+        target: CompatTarget::V1_1,
+{v11_overrides}
+        ..COMPAT_VARDICTJAVA_1_8_3
+    }};
+    pub const COMPAT_V1_2: CompatProfile = CompatProfile {{
+        target: CompatTarget::V1_2,
+{v12_overrides}
+        ..COMPAT_OFF
+    }};
+    pub const COMPAT_V1_3: CompatProfile = CompatProfile {{
+        target: CompatTarget::V1_3,
+{v13_overrides}
+        ..COMPAT_OFF
+    }};
+    pub const COMPAT_V2_0: CompatProfile = CompatProfile {{
+        target: CompatTarget::V2_0,
+        ..COMPAT_OFF
+    }};
+    pub const COMPAT_OFF: CompatProfile = CompatProfile {{
+        target: CompatTarget::Off,
+{fields_true}
+    }};
+    impl CompatProfile {{
+        pub fn all_switches() -> [CompatSwitchSpec; COMPAT_SWITCH_COUNT] {{
+            [
+{all_sw_entries}
+            ]
+        }}
+    }}
+    """
+    switches, counts = parse_compat_profiles(snippet_58)
+    assert len(switches) == 58
+    assert counts == {
+        "vardictjava": 0,
+        "v1.1": 32,
+        "v1.2": 53,
+        "v1.3": 57,
+        "v2.0": 58,
+        "off": 58,
+    }
+    assert switches[57].targets["v1.3"] is False
+    assert switches[57].targets["v2.0"] is True
+    assert switches[57].targets["off"] is True
+
+    # 2. Detached candidate binary v2.0.0-rc1 with --preset rna|crispr|umi-duplex
+    mock_bin = media_tmp_cache / "tmp" / "vardictrust-v2.0.0-rc1"
+    mock_bin.parent.mkdir(parents=True, exist_ok=True)
+    mock_bin.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--version" ]]; then\n'
+        '  echo "vardictrust 2.0.0-rc1"\n'
+        "  exit 0\n"
+        "fi\n"
+        "cat <<'EOF'\n"
+        "Usage: vardictrust [OPTIONS] [BED]\n\n"
+        "Arguments:\n"
+        "  [BED]  Positional BED file\n\n"
+        "Options:\n"
+        "      --preset <PRESET>  Clinical workflow preset ('wgs', 'wes', 'amplicon', 'ctdna', 'hifi', 'ont', 'rna', 'crispr', or 'umi-duplex')\n"
+        "      --pileup-sort\n"
+        "      --hotspot[=<SPEC>]\n"
+        "      --orientation-bias[=<SPEC>]\n"
+        "      --noise-model[=<SPEC>]\n"
+        "      --methylation\n"
+        "      --stats-json <FILE>\n"
+        "      --tbi\n"
+        "      --csi\n"
+        "EOF\n",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(0o755)
+
+    # Without allow_detached_bin, version mismatch against REPO_ROOT fails closed
+    with pytest.raises(ValueError, match="allow-detached-bin"):
+        introspect_main_head(REPO_ROOT, bin_path=mock_bin, allow_detached_bin=False)
+
+    # With allow_detached_bin=True against REPO_ROOT: merges live --help presets & flags detached_binary=True
+    caps_det = introspect_main_head(REPO_ROOT, bin_path=mock_bin, allow_detached_bin=True)
+    assert caps_det.detached_binary is True
+    assert caps_det.binary_version == "vardictrust 2.0.0-rc1"
+    assert caps_det.live_help_ok is True
+    assert {"rna", "crispr", "umi-duplex"} <= set(caps_det.workflow_preset_tokens)
+
+    # Source-less repo_root + allow_detached_bin=True also succeeds cleanly via CLI --allow-detached-bin
+    empty_repo = media_tmp_cache / "tmp" / "empty_repo_for_detached"
+    empty_repo.mkdir(parents=True, exist_ok=True)
+    out_json = media_tmp_cache / "tmp" / "detached_caps.json"
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "lib.engine_introspector",
+            "--repo-root",
+            str(empty_repo),
+            "--bin",
+            str(mock_bin),
+            "--allow-detached-bin",
+            "--out",
+            str(out_json),
+        ],
+        cwd=str(STUDY_DIR),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    det_data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert det_data["detached_binary"] is True
+    assert det_data["binary_version"] == "vardictrust 2.0.0-rc1"
+    assert {"rna", "crispr", "umi-duplex"} <= set(det_data["workflow_preset_tokens"])
+
 
 
