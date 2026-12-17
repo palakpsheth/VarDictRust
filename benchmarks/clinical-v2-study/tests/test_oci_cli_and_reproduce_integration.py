@@ -644,3 +644,46 @@ def test_reproduce_study_sh_wires_non_stub_oci_colocated_orchestrator(oci_tmp_di
             f"Expected -m lib.oci_colocated_orchestrator {expected_subcmd} for {args}, got:\n{res.stdout}"
         )
         assert "--lock-held" in res.stdout
+
+
+def test_oci_burst_cli_drain_x86_head_role_and_continuous_drain_dry_run(
+    oci_tmp_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc_x86 = oci_cli_main(
+        ["bootstrap-a1", "--head-role", "drain_x86", "--cache-dir", str(oci_tmp_dir), "--dry-run"]
+    )
+    assert rc_x86 == 0
+    x86_out = json.loads(capsys.readouterr().out)
+    assert x86_out["head_role"] == "drain_x86"
+    assert x86_out["shape"] == "VM.Standard.E5.Flex"
+    assert x86_out["ocpus"] == 1
+    assert x86_out["memory_gbs"] == 4
+    assert x86_out["hourly_usd"] == pytest.approx(0.038)
+    assert x86_out["runtime_max_sec"] == 7 * 86400
+    assert x86_out["fallback_used"] is True
+
+    rc_cont = oci_cli_main(
+        [
+            "drain-loop",
+            "--manifest",
+            str(MANIFEST_PATH),
+            "--cache-dir",
+            str(oci_tmp_dir),
+            "--continuous",
+            "--max-cycles",
+            "1",
+            "--oauth-poll-sec",
+            "5",
+            "--quota-cooldown-sec",
+            "60",
+            "--dry-run",
+        ]
+    )
+    assert rc_cont == 0
+    cont_out = json.loads(capsys.readouterr().out)
+    assert cont_out["command"] == "drain-loop"
+    assert cont_out["continuous"] is True
+    assert cont_out["ok"] is True
+    assert cont_out["daemon_report"]["state"] == "COMPLETED"
+

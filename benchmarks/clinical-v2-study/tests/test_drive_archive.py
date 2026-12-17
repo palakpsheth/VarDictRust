@@ -2011,6 +2011,188 @@ def test_archive_preindex_miss_reprobes_remote_file_info_and_avoids_duplicate_up
     assert stat_calls == 2  # .cram + .crai re-checked on stale preindex_map miss
 
 
+def test_drive_chunk_size_error_classification_pre_file_hook_and_transient_retry(
+    drive_env: dict[str, pathlib.Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lib.drive_archive as da
+
+    # 1. Error classification ordering: daily_quota & oauth_stale strictly before transient
+    assert da.classify_rclone_drive_error("", 0) == "ok"
+    assert da.classify_rclone_drive_error("googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded", 1) == "daily_quota"
+    assert da.classify_rclone_drive_error("Error 403: storageQuotaExceeded (750 GB daily limit)", 1) == "daily_quota"
+    assert da.classify_rclone_drive_error("oauth2: cannot fetch token: 400 Bad Request invalid_grant", 1) == "oauth_stale"
+    assert da.classify_rclone_drive_error("automated queries ... support.google.com/websearch/answer/86640", 1) == "oauth_stale"
+    assert da.classify_rclone_drive_error("googleapi: Error 503: Backend Error, backendError", 1) == "transient"
+    assert da.classify_rclone_drive_error("429 rateLimitExceeded", 1) == "transient"
+    assert da.classify_rclone_drive_error("permission denied", 1) == "fatal"
+
+    # 2. _is_drive_remote_in_conf enables 64M chunking strictly on `type = drive` remotes
+    alias_conf = drive_env["rclone_conf"]
+    assert da._is_drive_remote_in_conf(alias_conf, ["copyto", "/tmp/a", f"{DEFAULT_RCLONE_REMOTE}:x/y"]) is False
+    drive_conf = drive_env["cache_dir"] / "xdg_config" / "rclone" / "drive_type.conf"
+    drive_conf.write_text(f"[{DEFAULT_RCLONE_REMOTE}]\ntype = drive\nscope = drive\n", encoding="utf-8")
+    os.chmod(drive_conf, 0o600)
+    assert da._is_drive_remote_in_conf(drive_conf, ["copyto", "/tmp/a", f"{DEFAULT_RCLONE_REMOTE}:x/y"]) is True
+
+    # 3. Real 172T_S8 CRAM archive: transient 503 -> backoff + dedupe -> success, and 403 userRateLimitExceeded -> quota cooldown
+    cache_dir = drive_env["cache_dir"]
+    prestage_dir = drive_env["prestage_dir"]
+    cram_p, crai_p, ref_fa, m5 = _prepare_real_172t_cram(drive_env["root"] / "resilience_cram")
+    dest_cram = prestage_dir / "a1_cram" / "C06-D1_QGN1_SampleC_SRR13224712.cram"
+    dest_cram.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cram_p, dest_cram)
+    shutil.copy2(crai_p, pathlib.Path(f"{dest_cram}.crai"))
+
+    manifest_p = drive_env["root"] / "manifest_resilience.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "references": {
+                    "GRCh38.d1.vd1": {"fasta_path": str(ref_fa), "expected_sq_md5_subset": {"1": m5}}
+                },
+                "items": [
+                    {
+                        "id": "P1_C06D1_QGN1_SampleC_SRR13224712",
+                        "pod_id": "P1",
+                        "transform_recipe": "SRA_FGUMI_SIMPLEX_CRAM",
+                        "dest": "a1_cram/C06-D1_QGN1_SampleC_SRR13224712.cram",
+                        "ref_fasta_id": "GRCh38.d1.vd1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(da, "_list_remote_files_recursive", lambda *a, **k: (True, {}))
+    monkeypatch.setattr(da, "_remote_file_info", lambda *a, **k: None)
+
+    hook_calls: list[str] = []
+    sleeps: list[float] = []
+    dedupe_calls: list[list[str]] = []
+    copy_attempts = {"n": 0}
+    real_subproc_run = subprocess.run
+
+    def spy_subproc(cmd, *a, **kw):
+        if isinstance(cmd, list) and "dedupe" in cmd:
+            dedupe_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_subproc_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(da.subprocess, "run", spy_subproc)
+
+    def flaky_rclone(args, **kw):
+        copy_attempts["n"] += 1
+        if copy_attempts["n"] == 1:
+            return da.RcloneRunResult(
+                returncode=1,
+                ok=False,
+                stdout="",
+                stderr="googleapi: Error 503: Backend Error, backendError",
+                cmd=tuple(args),
+                rc_socket_path=cache_dir / "xdg_runtime" / "fake.sock",
+                initial_budget=da.solve_study_network_qos(_make_snapshot()),
+                final_budget=da.solve_study_network_qos(_make_snapshot()),
+                bwlimit_updates=(),
+                bytes_transferred=128,
+            )
+        return da.RcloneRunResult(
+            returncode=0,
+            ok=True,
+            stdout="",
+            stderr="",
+            cmd=tuple(args),
+            rc_socket_path=cache_dir / "xdg_runtime" / "fake.sock",
+            initial_budget=da.solve_study_network_qos(_make_snapshot()),
+            final_budget=da.solve_study_network_qos(_make_snapshot()),
+            bwlimit_updates=(),
+            bytes_transferred=1024,
+        )
+
+    monkeypatch.setattr(da, "run_rclone_with_live_qos", flaky_rclone)
+    rep_ok = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=alias_conf,
+        rclone_bin=str(RCLONE_BIN),
+        verify_remote=False,
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+        pre_file_transfer_hook=lambda lf, _rt, _sz: hook_calls.append(lf.name),
+        per_file_max_attempts=3,
+        per_file_retry_backoff_sec=5.0,
+        retry_sleep_fn=sleeps.append,
+    )
+    assert rep_ok["ok"] is True
+    assert rep_ok["quota_cooldown_triggered"] is False
+    assert sleeps == [5.0]
+    assert len(dedupe_calls) == 1
+    assert "--dedupe-mode" in dedupe_calls[0]
+    assert len(hook_calls) == 3  # attempt 1 + retry attempt 2 on file 1 + attempt 1 on file 2
+
+    # 4. Daily quota 403 userRateLimitExceeded triggers quota_cooldown_triggered & defers without failing
+    def quota_rclone(args, **kw):
+        return da.RcloneRunResult(
+            returncode=1,
+            ok=False,
+            stdout="",
+            stderr="googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded",
+            cmd=tuple(args),
+            rc_socket_path=cache_dir / "xdg_runtime" / "fake.sock",
+            initial_budget=da.solve_study_network_qos(_make_snapshot()),
+            final_budget=da.solve_study_network_qos(_make_snapshot()),
+            bwlimit_updates=(),
+            bytes_transferred=256,
+        )
+
+    monkeypatch.setattr(da, "run_rclone_with_live_qos", quota_rclone)
+    rep_q = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=alias_conf,
+        rclone_bin=str(RCLONE_BIN),
+        verify_remote=False,
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert rep_q["quota_cooldown_triggered"] is True
+    assert rep_q["ok"] is True
+    assert len(rep_q["deferred_daily_cap"]) == 1
+    assert rep_q["deferred_daily_cap"][0]["reason"] == "drive_api_user_rate_limit_exceeded"
+
+    # 5. OAuth stale stderr raises RcloneOAuthHoldError cleanly
+    def oauth_rclone(args, **kw):
+        return da.RcloneRunResult(
+            returncode=1,
+            ok=False,
+            stdout="",
+            stderr="oauth2: cannot fetch token: automated queries support.google.com/websearch/answer/86640",
+            cmd=tuple(args),
+            rc_socket_path=cache_dir / "xdg_runtime" / "fake.sock",
+            initial_budget=da.solve_study_network_qos(_make_snapshot()),
+            final_budget=da.solve_study_network_qos(_make_snapshot()),
+            bwlimit_updates=(),
+            bytes_transferred=0,
+        )
+
+    monkeypatch.setattr(da, "run_rclone_with_live_qos", oauth_rclone)
+    with pytest.raises(da.RcloneOAuthHoldError):
+        archive_pod_items_to_drive(
+            pod_id="P1",
+            cache_dir=cache_dir,
+            manifest_path=manifest_p,
+            rclone_config=alias_conf,
+            rclone_bin=str(RCLONE_BIN),
+            verify_remote=False,
+            qos_probe_fn=lambda: _make_snapshot(),
+            ignore_blackout=True,
+        )
+
+
+
 
 
 

@@ -1604,22 +1604,167 @@ def _worker_run_batch_impl(
 # ---------------------------------------------------------------------------
 
 
-def _refresh_and_read_rclone_conf_b64(cache_dir: Path | str, rclone_config: Path | str | None = None) -> str:
-    """Refresh Google OAuth access_token via rclone about and base64-encode 0600 rclone.conf in memory."""
+def _parse_rfc3339_epoch(raw: str) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}:\d{2})?$", text)
+    if m:
+        base, frac, tz = m.groups()
+        if frac and len(frac) > 7:
+            frac = frac[:7]
+        text = f"{base}{frac or ''}{tz or ''}"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.timestamp()
+
+
+def parse_rclone_token_expiry_epoch(
+    conf_text: str,
+    remote: str = DEFAULT_RCLONE_REMOTE,
+) -> float | None:
+    """Extract UTC epoch seconds for `[remote]` `token = {\"expiry\": ...}` from rclone.conf text."""
+    target_sec = f"[{remote.rstrip(':')}]"
+    in_section = False
+    for raw_line in str(conf_text or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped == target_sec
+            continue
+        if not in_section:
+            continue
+        m = re.match(r"^token\s*=\s*(\{.*\})\s*$", stripped)
+        if not m:
+            continue
+        try:
+            tok_obj = json.loads(m.group(1))
+        except ValueError:
+            return None
+        if not isinstance(tok_obj, Mapping):
+            return None
+        exp_raw = tok_obj.get("expiry")
+        if not isinstance(exp_raw, str):
+            return None
+        return _parse_rfc3339_epoch(exp_raw)
+    return None
+
+
+def _atomic_write_0600(path: Path, payload: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _force_expire_rclone_token_if_needed(
+    conf_path: Path,
+    *,
+    remote: str = DEFAULT_RCLONE_REMOTE,
+    min_remaining_ttl_sec: float = 3000.0,
+    now_epoch: float | None = None,
+) -> bytes | None:
+    """
+    If `[remote]` token expiry has `< min_remaining_ttl_sec` (default 50m) left, atomically
+    mark `expiry` as `1970-01-01T00:00:00Z` so `rclone about` unconditionally exchanges
+    `refresh_token` on the home IP for a fresh 60m access token. Returns original bytes backup
+    if rewritten, else None.
+    """
+    if not conf_path.is_file():
+        return None
+    orig_bytes = conf_path.read_bytes()
+    orig_text = orig_bytes.decode("utf-8", errors="replace")
+    now = time.time() if now_epoch is None else float(now_epoch)
+    exp_epoch = parse_rclone_token_expiry_epoch(orig_text, remote=remote)
+    if exp_epoch is None or (exp_epoch - now) >= float(min_remaining_ttl_sec):
+        return None
+
+    target_sec = f"[{remote.rstrip(':')}]"
+    in_section = False
+    rewritten = False
+    out_lines: list[str] = []
+    for raw_line in orig_text.splitlines(keepends=True):
+        stripped = raw_line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped == target_sec
+            out_lines.append(raw_line)
+            continue
+        if in_section and not rewritten:
+            m = re.match(r"^(\s*token\s*=\s*)(\{.*\})(\s*)$", raw_line.rstrip("\r\n"))
+            if m:
+                try:
+                    tok_obj = json.loads(m.group(2))
+                except ValueError:
+                    tok_obj = None
+                if isinstance(tok_obj, dict) and "expiry" in tok_obj:
+                    tok_obj["expiry"] = "1970-01-01T00:00:00Z"
+                    eol = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+                    out_lines.append(
+                        f"{m.group(1)}{json.dumps(tok_obj, separators=(',', ':'))}{m.group(3)}{eol}"
+                    )
+                    rewritten = True
+                    continue
+        out_lines.append(raw_line)
+
+    if not rewritten:
+        return None
+    _atomic_write_0600(conf_path, "".join(out_lines).encode("utf-8"))
+    return orig_bytes
+
+
+def _refresh_and_read_rclone_conf_b64(
+    cache_dir: Path | str,
+    rclone_config: Path | str | None = None,
+    *,
+    remote: str = DEFAULT_RCLONE_REMOTE,
+    min_remaining_ttl_sec: float = 3000.0,
+) -> str:
+    """Proactively refresh Google OAuth access_token via rclone about and base64-encode 0600 rclone.conf in memory."""
     study_root, _ = resolve_cache_paths(cache_dir)
     conf_p = resolve_rclone_config_path(study_root, rclone_config)
     rclone_bin = str(study_root / "conda-cli" / "bin" / "rclone")
     if not Path(rclone_bin).is_file():
         rclone_bin = shutil.which("rclone") or "rclone"
-    res = subprocess.run(
-        [rclone_bin, "about", "--config", str(conf_p), f"{DEFAULT_RCLONE_REMOTE}:"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
+    backup_bytes = _force_expire_rclone_token_if_needed(
+        conf_p,
+        remote=remote,
+        min_remaining_ttl_sec=min_remaining_ttl_sec,
     )
+    try:
+        res = subprocess.run(
+            [rclone_bin, "about", "--config", str(conf_p), f"{remote.rstrip(':')}:"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        if backup_bytes is not None:
+            _atomic_write_0600(conf_p, backup_bytes)
+        raise
     if res.returncode != 0:
-        raise RuntimeError(f"rclone about OAuth pre-refresh failed (rc={res.returncode}): {res.stderr.strip()[-300:]}")
+        if backup_bytes is not None:
+            _atomic_write_0600(conf_p, backup_bytes)
+        err = redact_secret_text(res.stderr.strip()[-300:])
+        raise RuntimeError(f"rclone about OAuth pre-refresh failed (rc={res.returncode}): {err}")
     raw_bytes = conf_p.read_bytes()
     return base64.b64encode(raw_bytes).decode("ascii")
 

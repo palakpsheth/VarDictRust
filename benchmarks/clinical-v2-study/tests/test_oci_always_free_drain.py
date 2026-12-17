@@ -518,3 +518,180 @@ def test_cross_arch_determinism_handles_vcf_gz_and_missing_keys(oci_tmp_dir: Pat
     mismatch_keys = verify_aarch64_vs_x86_64_vcf_determinism({"G2_gz": x86_gz}, {})
     assert mismatch_keys.matched is False
     assert "G2_gz" in mismatch_keys.mismatches
+
+
+def test_token_expiry_gate_resilient_drain_daemon_and_head_shape_fallback(
+    oci_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from datetime import datetime, timedelta, timezone
+    from lib.oci_always_free_drain import (
+        MIN_OAUTH_EXPIRY_REMAINING_SEC,
+        OAuthTokenStaleError,
+        _check_rclone_token_age,
+        run_resilient_drain_daemon,
+        select_drain_head_shape_and_ad,
+    )
+
+    now_ts = time.time()
+    # 1. Fresh mtime (0s) with short JSON token expiry (10m < 25m) MUST fail closed with OAuthTokenStaleError
+    exp_short = (datetime.fromtimestamp(now_ts, tz=timezone.utc) + timedelta(minutes=10)).isoformat()
+    exp_fresh = (datetime.fromtimestamp(now_ts, tz=timezone.utc) + timedelta(minutes=58)).isoformat()
+    conf_dir = oci_tmp_dir / "xdg_config" / "rclone"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    conf_p = conf_dir / "rclone.conf"
+
+    def _write_expiry_conf(exp_iso: str) -> None:
+        tok_json = json.dumps({"access_token": "dummy", "expiry": exp_iso}, separators=(",", ":"))
+        tmp_p = conf_dir / f".rclone.conf.{uuid.uuid4().hex[:6]}.tmp"
+        tmp_p.write_text(
+            f"[vardictrust_gdrive]\ntype = drive\nscope = drive\ntoken = {tok_json}\n",
+            encoding="utf-8",
+        )
+        os.chmod(tmp_p, 0o400)
+        os.replace(tmp_p, conf_p)
+
+    _write_expiry_conf(exp_short)
+    assert MIN_OAUTH_EXPIRY_REMAINING_SEC == 1500.0
+    with pytest.raises(OAuthTokenStaleError, match="expiry"):
+        _check_rclone_token_age(conf_p, now_epoch=now_ts)
+
+    _write_expiry_conf(exp_fresh)
+    assert _check_rclone_token_age(conf_p, now_epoch=now_ts) < 5.0
+
+    # 2. Resilient drain daemon: Cycle 1 PAUSED_OAUTH_WAIT (short expiry) -> home refreshes ->
+    #    Cycle 2 PAUSED_DAILY_QUOTA -> Cycle 3 verified COMPLETED (zero premature volume delete)
+    manifest_slice = _load_real_manifest_slice({"P2_HPC5_ILM1_SampleA_SRR13289963"})
+    t1_item = manifest_slice["items"][0]
+    mf_path = oci_tmp_dir / "manifest_daemon.json"
+    mf_path.write_text(json.dumps(manifest_slice), encoding="utf-8")
+
+    prestage_dir = oci_tmp_dir / "prestage"
+    cram_path = prestage_dir / t1_item["dest"]
+    crai_path = Path(f"{cram_path}.crai")
+    cram_path.parent.mkdir(parents=True, exist_ok=True)
+    cram_bytes = b"CRAM_DAEMON_REAL_P2"
+    crai_bytes = b"CRAI_DAEMON_REAL_P2"
+    cram_path.write_bytes(cram_bytes)
+    crai_path.write_bytes(crai_bytes)
+
+    _write_expiry_conf(exp_short)
+    coord = CoordinatedUploadLedger(oci_tmp_dir / "logs" / "oci_upload_ledger.jsonl")
+
+    class _FakeOciRunner(OciCliRunner):
+        def __init__(self) -> None:
+            super().__init__(dry_run=False)
+            self.calls: list[list[str]] = []
+
+        def run_json(self, args, **kwargs):
+            self.calls.append(list(args))
+            if args[:3] == ["compute", "compute-capacity-report", "create"]:
+                return {
+                    "data": {
+                        "shape-availabilities": [
+                            {"instance-shape": "VM.Standard.A1.Flex", "instance-shape-config": {"ocpus": 2.0, "memory-in-gbs": 12.0}, "availability-status": "OUT_OF_HOST_CAPACITY"},
+                            {"instance-shape": "VM.Standard.A1.Flex", "instance-shape-config": {"ocpus": 1.0, "memory-in-gbs": 6.0}, "availability-status": "OUT_OF_HOST_CAPACITY"},
+                            {"instance-shape": "VM.Standard.E5.Flex", "instance-shape-config": {"ocpus": 1.0, "memory-in-gbs": 4.0}, "availability-status": "AVAILABLE"},
+                        ]
+                    }
+                }
+            return {"data": {"deleted": True}}
+
+    oci_runner = _FakeOciRunner()
+    sleeps: list[float] = []
+    archive_call_count = {"n": 0}
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        # Simulate home 40m timer refreshing tmpfs rclone.conf while daemon is parked in PAUSED_OAUTH_WAIT
+        if len(sleeps) == 1:
+            os.chmod(conf_p, 0o600)
+            _write_expiry_conf(exp_fresh)
+
+    def fake_archive(*, pod_id, items, pre_file_transfer_hook=None, **kw):
+        archive_call_count["n"] += 1
+        if pre_file_transfer_hook is not None:
+            pre_file_transfer_hook(cram_path, "remote:p2", len(cram_bytes))
+        if archive_call_count["n"] == 1:
+            return {
+                "ok": True,
+                "archived": [],
+                "deferred_daily_cap": [{"id": t1_item["id"], "reason": "drive_api_user_rate_limit_exceeded"}],
+                "quota_cooldown_triggered": True,
+                "failed": [],
+            }
+        return {
+            "ok": True,
+            "archived": [{"id": t1_item["id"], "bytes": len(cram_bytes) + len(crai_bytes)}],
+            "deferred_daily_cap": [],
+            "quota_cooldown_triggered": False,
+            "failed": [],
+        }
+
+    monkeypatch.setattr("lib.oci_always_free_drain.archive_pod_items_to_drive", fake_archive)
+    monkeypatch.setattr(
+        "lib.oci_always_free_drain.sync_csra_refseq_cache_with_drive",
+        lambda **kw: {"ok": True, "direction": "push"},
+    )
+    monkeypatch.setattr("lib.oci_always_free_drain.validate_sq_m5_preflight", lambda *a, **kw: None)
+
+    def fake_lsjson(cmd, **kw):
+        target = cmd[-1]
+        data = crai_bytes if target.endswith(".crai") else cram_bytes
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps([{"ID": "id-daemon-1", "Size": len(data), "Hashes": {"md5": _md5_bytes(data)}}]),
+            stderr="",
+        )
+
+    daemon_rep = run_resilient_drain_daemon(
+        pod_volume_map={"P2": "ocid1.vol.p2_daemon_test"},
+        manifest_path=mf_path,
+        cache_dir=oci_tmp_dir,
+        coordinated_ledger=coord,
+        oci_runner=oci_runner,
+        rclone_config=conf_p,
+        oauth_poll_sec=60.0,
+        quota_cooldown_sec=1800.0,
+        max_cycles=5,
+        sleep_fn=fake_sleep,
+        now_fn=lambda: now_ts,
+        statvfs_fn=lambda _: _FakeStatVfs(80 * (1024**3)),
+        subprocess_runner=fake_lsjson,
+    )
+    assert daemon_rep.ok is True
+    assert daemon_rep.state == "COMPLETED"
+    assert daemon_rep.cycles_run == 3
+    assert daemon_rep.oauth_waits == 1
+    assert daemon_rep.quota_cooldowns == 1
+    assert sleeps == [60.0, 1800.0]
+    assert daemon_rep.verified_pods == ("P2",)
+    assert daemon_rep.deleted_volume_ocids == ("ocid1.vol.p2_daemon_test",)
+    assert Path(daemon_rep.status_path).is_file()
+    status_doc = json.loads(Path(daemon_rep.status_path).read_text(encoding="utf-8"))
+    assert status_doc["state"] == "COMPLETED"
+
+    # 3. select_drain_head_shape_and_ad falls back from OUT_OF_HOST_CAPACITY A1.Flex to 1 OCPU/4 GB E5.Flex
+    pick = select_drain_head_shape_and_ad(
+        oci_runner,
+        tenancy_ocid="ocid1.tenancy.oc1..dummy0000",
+        availability_domains=("JkfB:PHX-AD-1", "JkfB:PHX-AD-2", "JkfB:PHX-AD-3"),
+        allow_e5_fallback=True,
+    )
+    assert pick["shape"] == "VM.Standard.E5.Flex"
+    assert pick["role"] == "drain_x86"
+    assert pick["ocpus"] == 1
+    assert pick["memory_gbs"] == 4
+    assert pick["hourly_usd"] == pytest.approx(0.038)
+    assert pick["fallback_used"] is True
+    assert pick["always_free"] is False
+    assert pick["runtime_max_sec"] == 7 * 86400
+
+    with pytest.raises(RuntimeError, match="No available drain head capacity"):
+        select_drain_head_shape_and_ad(
+            oci_runner,
+            tenancy_ocid="ocid1.tenancy.oc1..dummy0000",
+            availability_domains=("JkfB:PHX-AD-1",),
+            allow_e5_fallback=False,
+        )
+

@@ -477,6 +477,31 @@ def _has_flag(args: Sequence[str], flag: str) -> bool:
     return any(tok == flag or tok.startswith(prefix) for tok in args)
 
 
+def _is_drive_remote_in_conf(conf_path: Path, rclone_args: Sequence[str]) -> bool:
+    """Return True iff any remote:path token in rclone_args targets a `type = drive` section in conf_path."""
+    if not conf_path.is_file():
+        return False
+    remote_names: set[str] = set()
+    for tok in rclone_args:
+        s = str(tok)
+        if not s or s.startswith("-") or s.startswith("/") or "://" in s or ":" not in s:
+            continue
+        rem = s.split(":", 1)[0].strip()
+        if rem and "/" not in rem:
+            remote_names.add(rem)
+    if not remote_names:
+        return False
+    cfg = configparser.ConfigParser(interpolation=None)
+    try:
+        cfg.read(str(conf_path), encoding="utf-8")
+    except (OSError, configparser.Error):
+        return False
+    for rem in remote_names:
+        if cfg.has_section(rem) and cfg.get(rem, "type", fallback="").strip().lower() == "drive":
+            return True
+    return False
+
+
 def _rclone_rc_set_bwlimit(
     rclone_bin: str,
     sock_path: Path,
@@ -623,6 +648,11 @@ def run_rclone_with_live_qos(
             base_cmd.extend(["--low-level-retries", "10"])
         if not _has_flag(args_list, "--retries"):
             base_cmd.extend(["--retries", "3"])
+        if _is_drive_remote_in_conf(conf_path, args_list):
+            if not _has_flag(args_list, "--drive-chunk-size"):
+                base_cmd.extend(["--drive-chunk-size", "64M"])
+            if not _has_flag(args_list, "--drive-upload-cutoff"):
+                base_cmd.extend(["--drive-upload-cutoff", "64M"])
 
     wrapped_cmd = _conveyor._wrap_low_priority_cmd(base_cmd, env=run_env)
     sup = supervisor or ProcessGroupSupervisor()
@@ -779,6 +809,67 @@ _TRANSIENT_RCLONE_ERR_TOKENS: tuple[str, ...] = (
 def _is_transient_rclone_stderr(stderr_text: str) -> bool:
     low = (stderr_text or "").lower()
     return any(tok in low for tok in _TRANSIENT_RCLONE_ERR_TOKENS)
+
+
+class RcloneOAuthHoldError(RuntimeError):
+    """Raised when Google Drive OAuth token is stale/expired or blocked by cloud-NAT challenge."""
+
+
+_OAUTH_STALE_RCLONE_ERR_TOKENS: tuple[str, ...] = (
+    "oauth2:",
+    "invalid_grant",
+    "token expired",
+    "token has been expired",
+    "401 unauthorized",
+    "error 401",
+    "unauthenticated",
+    "automated queries",
+    "support.google.com/websearch/answer/86640",
+)
+
+_DAILY_QUOTA_RCLONE_ERR_TOKENS: tuple[str, ...] = (
+    "userratelimitexceeded",
+    "storagequotaexceeded",
+    "daily limit",
+    "750 gb",
+    "upload limit",
+)
+
+_EXTRA_TRANSIENT_RCLONE_ERR_TOKENS: tuple[str, ...] = (
+    "ratelimitexceeded",
+    "backenderror",
+    "internalerror",
+    "broken pipe",
+    "unexpected eof",
+)
+
+
+def _redact_rclone_stderr(stderr_text: str) -> str:
+    out = str(stderr_text or "")
+    out = re.sub(r'("(?:access_token|refresh_token|client_secret)"\s*:\s*")[^"]+(")', r"\1<REDACTED>\2", out)
+    out = re.sub(r"((?:client_secret|access_token|refresh_token)\s*=\s*)[^\s,;\"']+", r"\1<REDACTED>", out)
+    out = re.sub(r"\bya29\.[A-Za-z0-9._-]+", "<REDACTED>", out)
+    out = re.sub(r"1//0[A-Za-z0-9._-]+", "<REDACTED>", out)
+    out = re.sub(r"\bGOCSPX-[A-Za-z0-9._-]+", "<REDACTED>", out)
+    return out
+
+
+def classify_rclone_drive_error(stderr: str, returncode: int) -> str:
+    """
+    Classify an rclone Google Drive invocation outcome into one of:
+    `'ok'`, `'daily_quota'`, `'oauth_stale'`, `'transient'`, or `'fatal'`.
+    Checks daily quota and OAuth errors strictly before generic transient tokens.
+    """
+    if int(returncode) == 0:
+        return "ok"
+    low = (stderr or "").lower()
+    if any(tok in low for tok in _DAILY_QUOTA_RCLONE_ERR_TOKENS):
+        return "daily_quota"
+    if any(tok in low for tok in _OAUTH_STALE_RCLONE_ERR_TOKENS):
+        return "oauth_stale"
+    if _is_transient_rclone_stderr(stderr) or any(tok in low for tok in _EXTRA_TRANSIENT_RCLONE_ERR_TOKENS):
+        return "transient"
+    return "fatal"
 
 
 def probe_drive_quota(
@@ -1291,6 +1382,10 @@ def archive_pod_items_to_drive(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
+    pre_file_transfer_hook: Callable[[Path, str, int], None] | None = None,
+    per_file_max_attempts: int = 1,
+    per_file_retry_backoff_sec: float = 15.0,
+    retry_sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """
     Archive all `requires_any_prep(item)` artifacts (+ all generated sidecars) for `pod_id`
@@ -1380,8 +1475,9 @@ def archive_pod_items_to_drive(
     preindex_ok = False
     preindex_map: dict[str, dict[str, Any]] = {}
     prestage_remote_root = _remote_prestage_root(remote, remote_prefix)
+    quota_cooldown_triggered = False
 
-    for tier, it in ordered_work:
+    for work_idx, (tier, it) in enumerate(ordered_work):
         iid = str(it.get("id") or it.get("dest") or "")
         dest_raw = str(it.get("dest") or "")
         if not dest_raw:
@@ -1532,27 +1628,144 @@ def archive_pod_items_to_drive(
 
         item_err: str | None = None
         uploaded_bytes_item = 0
+        hit_daily_quota = False
+        max_attempts = max(1, int(per_file_max_attempts))
         for local_file, _rel_posix, remote_target, sz, already_ok in file_plan:
             if already_ok:
                 continue
-            res = run_rclone_with_live_qos(
-                ["copyto", str(local_file), remote_target],
-                cache_dir=study_root,
-                rclone_config=conf_path,
-                rclone_bin=rc_bin,
-                qos_probe_fn=qos_probe_fn,
-                qos_poll_sec=qos_poll_sec,
-                hysteresis_sec=hysteresis_sec,
-                ignore_blackout=ignore_blackout,
-                env=run_env,
-                supervisor=supervisor,
-            )
-            if not res.ok:
+            file_ok = False
+            for attempt in range(max_attempts):
+                if pre_file_transfer_hook is not None:
+                    try:
+                        pre_file_transfer_hook(local_file, remote_target, sz)
+                    except RcloneOAuthHoldError:
+                        if uploaded_bytes_item > 0:
+                            ledger.record_upload(
+                                iid,
+                                file_plan[0][2],
+                                uploaded_bytes_item,
+                                tier=tier,
+                                now_epoch=float(get_now()),
+                            )
+                        raise
+                    except RuntimeError as exc:
+                        if uploaded_bytes_item > 0:
+                            ledger.record_upload(
+                                iid,
+                                file_plan[0][2],
+                                uploaded_bytes_item,
+                                tier=tier,
+                                now_epoch=float(get_now()),
+                            )
+                        raise RcloneOAuthHoldError(_redact_rclone_stderr(str(exc))) from exc
+
+                res = run_rclone_with_live_qos(
+                    ["copyto", str(local_file), remote_target],
+                    cache_dir=study_root,
+                    rclone_config=conf_path,
+                    rclone_bin=rc_bin,
+                    qos_probe_fn=qos_probe_fn,
+                    qos_poll_sec=qos_poll_sec,
+                    hysteresis_sec=hysteresis_sec,
+                    ignore_blackout=ignore_blackout,
+                    env=run_env,
+                    supervisor=supervisor,
+                )
+                if res.ok:
+                    uploaded_bytes_item += sz
+                    file_ok = True
+                    break
+
                 if res.bytes_transferred is not None and res.bytes_transferred > 0:
                     uploaded_bytes_item += int(res.bytes_transferred)
-                item_err = f"rclone copyto failed for {local_file.name} (rc={res.returncode}): {res.stderr.strip()[-250:]}"
+
+                err_kind = classify_rclone_drive_error(res.stderr, res.returncode)
+                redacted_tail = _redact_rclone_stderr(res.stderr.strip()[-250:])
+
+                if err_kind == "oauth_stale":
+                    if uploaded_bytes_item > 0:
+                        ledger.record_upload(
+                            iid,
+                            file_plan[0][2],
+                            uploaded_bytes_item,
+                            tier=tier,
+                            now_epoch=float(get_now()),
+                        )
+                    raise RcloneOAuthHoldError(
+                        f"rclone copyto OAuth hold on {local_file.name} (rc={res.returncode}): {redacted_tail}"
+                    )
+
+                if err_kind == "daily_quota":
+                    hit_daily_quota = True
+                    quota_cooldown_triggered = True
+                    warnings.append(
+                        f"Drive API daily quota hit on {iid}/{local_file.name}; entering cooldown: {redacted_tail}"
+                    )
+                    break
+
+                if err_kind == "transient" and (attempt + 1) < max_attempts:
+                    backoff = min(300.0, max(0.0, float(per_file_retry_backoff_sec)) * (2**attempt))
+                    retry_sleep_fn(backoff)
+                    remote_parent = remote_target.rsplit("/", 1)[0]
+                    try:
+                        subprocess.run(
+                            [
+                                rc_bin,
+                                "dedupe",
+                                "--config",
+                                str(conf_path),
+                                "--dedupe-mode",
+                                "newest",
+                                "--non-interactive",
+                                remote_parent,
+                            ],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            env=run_env,
+                            timeout=120.0,
+                            check=False,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                    continue
+
+                item_err = f"rclone copyto failed for {local_file.name} (rc={res.returncode}): {redacted_tail}"
                 break
-            uploaded_bytes_item += sz
+
+            if hit_daily_quota or not file_ok:
+                break
+
+        if hit_daily_quota:
+            if uploaded_bytes_item > 0:
+                ledger.record_upload(
+                    iid,
+                    file_plan[0][2],
+                    uploaded_bytes_item,
+                    tier=tier,
+                    now_epoch=float(get_now()),
+                )
+            rem_now = ledger.remaining_bytes(now_epoch=float(get_now()))
+            deferred_daily_cap.append(
+                {
+                    "id": iid,
+                    "tier": tier,
+                    "needed_bytes": needed_bytes,
+                    "remaining_daily_bytes": rem_now,
+                    "reason": "drive_api_user_rate_limit_exceeded",
+                }
+            )
+            for rem_tier, rem_it in ordered_work[work_idx + 1 :]:
+                deferred_daily_cap.append(
+                    {
+                        "id": str(rem_it.get("id") or rem_it.get("dest") or ""),
+                        "tier": rem_tier,
+                        "needed_bytes": int(rem_it.get("est_dest_bytes") or 0),
+                        "remaining_daily_bytes": rem_now,
+                        "reason": "drive_api_user_rate_limit_exceeded",
+                    }
+                )
+            break
 
         if item_err is None and verify_remote:
             for local_file, rel_posix, remote_target, sz, already_ok in file_plan:
@@ -1621,6 +1834,7 @@ def archive_pod_items_to_drive(
         "skipped_partial": skipped_partial,
         "deferred_tier2_quota": deferred_tier2_quota,
         "deferred_daily_cap": deferred_daily_cap,
+        "quota_cooldown_triggered": quota_cooldown_triggered,
         "failed": failed,
         "tier1_failed_count": tier1_failed_count,
         "warnings": warnings,

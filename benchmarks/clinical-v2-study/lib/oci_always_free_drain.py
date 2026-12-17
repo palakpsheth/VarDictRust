@@ -54,6 +54,7 @@ from lib.drive_archive import (  # noqa: E402
     DAILY_UPLOAD_WINDOW_SEC,
     DEFAULT_RCLONE_REMOTE,
     DEFAULT_REMOTE_PREFIX,
+    RcloneOAuthHoldError,
     RollingUploadLedger,
     _build_rclone_env,
     _enumerate_item_bundle_candidates,
@@ -74,9 +75,16 @@ from lib.drive_archive import (  # noqa: E402
 )
 from lib.modal_plane0_burst import (  # noqa: E402
     cloud_unthrottled_qos_probe,
+    parse_rclone_token_expiry_epoch,
     redact_secret_text,
 )
-from lib.oci_control_plane import OciCliRunner, scale_block_volume_vpu  # noqa: E402
+from lib.oci_control_plane import (  # noqa: E402
+    DEFAULT_PHOENIX_AARCH64_IMAGE_OCID,
+    DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
+    PHOENIX_ADS,
+    OciCliRunner,
+    scale_block_volume_vpu,
+)
 
 # Cross-host Google Drive 24h upload coordination (620 + 50 <= 670 GiB < 750 GiB cliff)
 OCI_MAX_DAILY_UPLOAD_BYTES: int = 620 * (1024**3)
@@ -87,14 +95,21 @@ GOOGLE_DRIVE_DAILY_CLIFF_BYTES: int = 750 * (1024**3)
 # Always-Free Object Storage hard cap: 9.0 GB DECIMAL (< 10.0 GB Oracle Always Free tier)
 MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES: int = 9_000_000_000
 
-# Peer ledger staleness, OAuth token age, rclone bounded duration, and A1.Flex root headroom
+# Peer ledger staleness, OAuth token age/expiry, rclone bounded duration, and head-node root headroom
 MAX_PEER_LEDGER_STALENESS_SEC: float = 7200.0  # 2h fail-closed ceiling
 RCLONE_MAX_DURATION_FLAG: str = "40m"
 RCLONE_CUTOFF_MODE_FLAG: str = "soft"
+RCLONE_DRIVE_CHUNK_SIZE_FLAG: str = "64M"
 MAX_OAUTH_TOKEN_AGE_SEC: float = 45.0 * 60.0  # 45m (< 60m Google OAuth access token expiry)
+MIN_OAUTH_EXPIRY_REMAINING_SEC: float = 25.0 * 60.0  # 25m min parsed JSON token expiry TTL before starting upload
 MIN_A1_ROOT_FREE_BYTES: int = 40 * (1024**3)  # >= 40 GiB free on /
+DEFAULT_DRAIN_X86_DEADMAN_SEC: int = 7 * 86400  # 7d hard safety cap ($6.38 max on 1 OCPU/4 GB E5.Flex)
 
 _ZSTD_MAGIC: bytes = b"\x28\xb5\x2f\xfd"
+
+
+class OAuthTokenStaleError(RcloneOAuthHoldError):
+    """Raised when tmpfs rclone.conf mtime is stale (>= 45m) or parsed JSON token expiry has < 25m left."""
 
 
 @dataclass(frozen=True)
@@ -178,10 +193,13 @@ def _build_bounded_drain_env(
     *,
     max_duration: str = RCLONE_MAX_DURATION_FLAG,
     cutoff_mode: str = RCLONE_CUTOFF_MODE_FLAG,
+    drive_chunk_size: str = RCLONE_DRIVE_CHUNK_SIZE_FLAG,
 ) -> dict[str, str]:
     env_out = dict(os.environ if base_env is None else base_env)
     env_out["RCLONE_MAX_DURATION"] = str(max_duration)
     env_out["RCLONE_CUTOFF_MODE"] = str(cutoff_mode)
+    env_out["RCLONE_DRIVE_CHUNK_SIZE"] = str(drive_chunk_size)
+    env_out["RCLONE_DRIVE_UPLOAD_CUTOFF"] = str(drive_chunk_size)
     return env_out
 
 
@@ -200,6 +218,8 @@ def _check_rclone_token_age(
     conf_path: Path,
     *,
     max_token_age_sec: float = MAX_OAUTH_TOKEN_AGE_SEC,
+    min_expiry_remaining_sec: float = MIN_OAUTH_EXPIRY_REMAINING_SEC,
+    remote: str = DEFAULT_RCLONE_REMOTE,
     now_epoch: float | None = None,
 ) -> float:
     if not conf_path.is_file():
@@ -207,10 +227,23 @@ def _check_rclone_token_age(
     now = time.time() if now_epoch is None else float(now_epoch)
     age = max(0.0, now - float(conf_path.stat().st_mtime))
     if age >= float(max_token_age_sec):
-        raise RuntimeError(
+        raise OAuthTokenStaleError(
             f"Stale rclone OAuth config ({age:.1f}s >= {float(max_token_age_sec):.1f}s limit): "
             f"{conf_path}; refresh via 40m systemd timer before starting transfer"
         )
+    try:
+        conf_text = conf_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise OAuthTokenStaleError(f"Unable to read rclone OAuth config {conf_path}: {exc}") from exc
+    exp_epoch = parse_rclone_token_expiry_epoch(conf_text, remote=remote)
+    if exp_epoch is not None:
+        remaining = exp_epoch - now
+        if remaining < float(min_expiry_remaining_sec):
+            raise OAuthTokenStaleError(
+                f"Stale rclone OAuth token expiry ({remaining:.1f}s remaining < "
+                f"{float(min_expiry_remaining_sec):.1f}s minimum TTL) in {conf_path}; "
+                "awaiting proactive home-IP refresh before starting transfer"
+            )
     return age
 
 
@@ -552,7 +585,7 @@ def run_priority0_fast_handoff(
         raise ValueError("object_storage_bucket and object_storage_namespace must be non-empty")
 
     if not dry_run:
-        _check_rclone_token_age(conf_path, now_epoch=now_epoch)
+        _check_rclone_token_age(conf_path, remote=remote, now_epoch=now_epoch)
 
     max_daily_bytes = (
         coordinated_ledger.oci_remaining_bytes(now_epoch=now_epoch)
@@ -942,6 +975,10 @@ def run_priority_drive_drain_cycle(
     root_mount_path: Path | str = "/",
     min_root_free_bytes: int = MIN_A1_ROOT_FREE_BYTES,
     max_token_age_sec: float = MAX_OAUTH_TOKEN_AGE_SEC,
+    min_expiry_remaining_sec: float = MIN_OAUTH_EXPIRY_REMAINING_SEC,
+    per_file_max_attempts: int = 3,
+    per_file_retry_backoff_sec: float = 15.0,
+    retry_sleep_fn: Callable[[float], None] = time.sleep,
     now_epoch: float | None = None,
     statvfs_fn: Callable[[Path | str], Any] = os.statvfs,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -983,7 +1020,13 @@ def run_priority_drive_drain_cycle(
             token_age_sec = -1.0
             warnings.append(f"Dry-run warning: rclone.conf not yet materialized at {conf_path}")
     else:
-        token_age_sec = _check_rclone_token_age(conf_path, max_token_age_sec=max_token_age_sec, now_epoch=now)
+        token_age_sec = _check_rclone_token_age(
+            conf_path,
+            max_token_age_sec=max_token_age_sec,
+            min_expiry_remaining_sec=min_expiry_remaining_sec,
+            remote=remote,
+            now_epoch=now,
+        )
 
     # 3. Fail-closed coordinated peer ledger check
     coordinated_ledger.oci_remaining_bytes(now_epoch=now)
@@ -1010,6 +1053,17 @@ def run_priority_drive_drain_cycle(
     drain_env = _build_bounded_drain_env()
     pod_results: dict[str, dict[str, Any]] = {}
 
+    def _pre_file_oauth_gate(_local_file: Path, _remote_target: str, _sz: int) -> None:
+        if dry_run:
+            return
+        _check_rclone_token_age(
+            conf_path,
+            max_token_age_sec=max_token_age_sec,
+            min_expiry_remaining_sec=min_expiry_remaining_sec,
+            remote=remote,
+            now_epoch=now_epoch,
+        )
+
     def _run_pod_tier_archive(pod_id: str, items_subset: list[dict[str, Any]]) -> dict[str, Any]:
         rem_bytes = coordinated_ledger.oci_remaining_bytes(now_epoch=now)
         cycle_ledger = study_root / "tmp" / f"oci_drain_cycle_{pod_id}_{os.getpid()}_{secrets.token_hex(4)}.jsonl"
@@ -1030,6 +1084,10 @@ def run_priority_drive_drain_cycle(
                 ignore_blackout=True,
                 dry_run=dry_run,
                 env=drain_env,
+                pre_file_transfer_hook=_pre_file_oauth_gate,
+                per_file_max_attempts=per_file_max_attempts,
+                per_file_retry_backoff_sec=per_file_retry_backoff_sec,
+                retry_sleep_fn=retry_sleep_fn,
             )
             _sync_cycle_ledger_into_coordinated(cycle_ledger, coordinated_ledger)
             return res
@@ -1181,6 +1239,434 @@ def run_priority_drive_drain_cycle(
     )
 
 
+@dataclass(frozen=True)
+class DrainDaemonReport:
+    """Structured receipt from the continuous resilient OCI head-node Drive drain daemon."""
+
+    state: str
+    cycles_run: int
+    oauth_waits: int
+    quota_cooldowns: int
+    transient_retries: int
+    verified_pods: tuple[str, ...]
+    remaining_unverified_pods: dict[str, list[str]]
+    deleted_volume_ocids: tuple[str, ...]
+    status_path: str
+    last_cycle_report: DrainCycleReport | None
+    dry_run: bool
+    ok: bool
+    warnings: tuple[str, ...] = ()
+
+
+def _write_drain_status_atomic(status_path: Path, payload: Mapping[str, Any]) -> None:
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = status_path.with_name(f".{status_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    raw = redact_secret_text(json.dumps(dict(payload), indent=2, sort_keys=True, default=str)) + "\n"
+    fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, raw.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, status_path)
+
+
+def _is_peer_ledger_pause_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "peer upload ledger is missing" in msg or "peer upload ledger is stale" in msg
+
+
+def _report_hit_daily_quota(report: DrainCycleReport) -> bool:
+    if report.remaining_oci_daily_bytes <= 0:
+        return True
+    for tiers in (report.pod_results or {}).values():
+        if not isinstance(tiers, Mapping):
+            continue
+        for res in tiers.values():
+            if not isinstance(res, Mapping):
+                continue
+            if res.get("quota_cooldown_triggered"):
+                return True
+            if res.get("deferred_daily_cap"):
+                return True
+    return False
+
+
+def run_resilient_drain_daemon(
+    *,
+    pod_volume_map: Mapping[str, str],
+    manifest_path: Path | str,
+    cache_dir: Path | str,
+    coordinated_ledger: CoordinatedUploadLedger,
+    oci_runner: OciCliRunner,
+    rclone_config: Path | str,
+    pod_volume_map_fn: Callable[[], Mapping[str, str]] | None = None,
+    protected_volume_ocids: Sequence[str] = (),
+    remote: str = DEFAULT_RCLONE_REMOTE,
+    remote_prefix: str = DEFAULT_REMOTE_PREFIX,
+    rclone_bin: str | None = None,
+    root_mount_path: Path | str = "/",
+    min_root_free_bytes: int = MIN_A1_ROOT_FREE_BYTES,
+    max_token_age_sec: float = MAX_OAUTH_TOKEN_AGE_SEC,
+    min_expiry_remaining_sec: float = MIN_OAUTH_EXPIRY_REMAINING_SEC,
+    oauth_poll_sec: float = 60.0,
+    quota_cooldown_sec: float = 1800.0,
+    transient_backoff_sec: float = 60.0,
+    max_transient_errors: int = 10,
+    max_cycles: int = 0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] | None = None,
+    statvfs_fn: Callable[[Path | str], Any] = os.statvfs,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    dry_run: bool = False,
+) -> DrainDaemonReport:
+    """
+    Continuous fault-tolerant head-node Drive drain daemon.
+
+    Never crashes permanently or deletes unverified staging volumes when Google Drive hits
+    rate limits, the home PC temporarily goes offline, or OAuth tokens near expiry:
+    - `PAUSED_OAUTH_WAIT`: parks quietly on missing/stale `rclone.conf` (`< 25m` expiry TTL
+      or `>= 45m` mtime), `RcloneOAuthHoldError`, or stale/missing peer ledger (`> 2h`),
+      polling every `oauth_poll_sec` until fresh home push arrives.
+    - `PAUSED_DAILY_QUOTA`: sleeps `quota_cooldown_sec` (default 30m) whenever the rolling
+      24h ledger hits `0 B` or Google returns `403 userRateLimitExceeded`.
+    - `TRANSIENT_BACKOFF`: exponential backoff (`60s -> 300s`) on unexpected transient errors.
+    """
+    study_root, prestage_dir = resolve_cache_paths(cache_dir)
+    status_path = validate_media_backups_path(
+        prestage_dir / "oci_drain_status.json",
+        label="oci_drain_status_path",
+    )
+    get_now = now_fn or time.time
+
+    cycles_run = 0
+    oauth_waits = 0
+    quota_cooldowns = 0
+    transient_retries = 0
+    transient_streak = 0
+    verified_all: set[str] = set()
+    deleted_all: list[str] = []
+    remaining_unverified: dict[str, list[str]] = {}
+    warnings: list[str] = []
+    last_report: DrainCycleReport | None = None
+    state = "RUNNING"
+
+    while True:
+        if max_cycles > 0 and cycles_run >= max_cycles:
+            state = "STOPPED_MAX_CYCLES"
+            break
+
+        cur_map = dict(pod_volume_map_fn()) if pod_volume_map_fn is not None else dict(pod_volume_map)
+        pending_map = {pid: vol for pid, vol in cur_map.items() if pid not in verified_all}
+        if not pending_map:
+            state = "COMPLETED"
+            remaining_unverified = {}
+            break
+
+        cycles_run += 1
+        cur_now = float(get_now())
+        _write_drain_status_atomic(
+            status_path,
+            {
+                "state": "RUNNING",
+                "cycle": cycles_run,
+                "timestamp": cur_now,
+                "pending_pods": sorted(pending_map.keys()),
+                "verified_pods": sorted(verified_all),
+                "oauth_waits": oauth_waits,
+                "quota_cooldowns": quota_cooldowns,
+                "transient_retries": transient_retries,
+            },
+        )
+
+        try:
+            rep = run_priority_drive_drain_cycle(
+                pod_volume_map=pending_map,
+                manifest_path=manifest_path,
+                cache_dir=study_root,
+                coordinated_ledger=coordinated_ledger,
+                oci_runner=oci_runner,
+                rclone_config=rclone_config,
+                protected_volume_ocids=protected_volume_ocids,
+                remote=remote,
+                remote_prefix=remote_prefix,
+                rclone_bin=rclone_bin,
+                root_mount_path=root_mount_path,
+                min_root_free_bytes=min_root_free_bytes,
+                max_token_age_sec=max_token_age_sec,
+                min_expiry_remaining_sec=min_expiry_remaining_sec,
+                retry_sleep_fn=sleep_fn,
+                now_epoch=cur_now if now_fn is not None else None,
+                statvfs_fn=statvfs_fn,
+                subprocess_runner=subprocess_runner,
+                dry_run=dry_run,
+            )
+        except (FileNotFoundError, OAuthTokenStaleError, RcloneOAuthHoldError) as exc:
+            oauth_waits += 1
+            state = "PAUSED_OAUTH_WAIT"
+            msg = redact_secret_text(str(exc))
+            warnings.append(f"cycle {cycles_run} PAUSED_OAUTH_WAIT: {msg}")
+            _write_drain_status_atomic(
+                status_path,
+                {
+                    "state": state,
+                    "cycle": cycles_run,
+                    "timestamp": float(get_now()),
+                    "reason": msg,
+                    "oauth_waits": oauth_waits,
+                    "pending_pods": sorted(pending_map.keys()),
+                },
+            )
+            if max_cycles > 0 and cycles_run >= max_cycles:
+                break
+            sleep_fn(max(0.0, float(oauth_poll_sec)))
+            continue
+        except RuntimeError as exc:
+            if _is_peer_ledger_pause_error(exc):
+                oauth_waits += 1
+                state = "PAUSED_OAUTH_WAIT"
+                msg = redact_secret_text(str(exc))
+                warnings.append(f"cycle {cycles_run} PAUSED_OAUTH_WAIT (peer ledger): {msg}")
+                _write_drain_status_atomic(
+                    status_path,
+                    {
+                        "state": state,
+                        "cycle": cycles_run,
+                        "timestamp": float(get_now()),
+                        "reason": msg,
+                        "oauth_waits": oauth_waits,
+                        "pending_pods": sorted(pending_map.keys()),
+                    },
+                )
+                if max_cycles > 0 and cycles_run >= max_cycles:
+                    break
+                sleep_fn(max(0.0, float(oauth_poll_sec)))
+                continue
+            transient_streak += 1
+            transient_retries += 1
+            state = "TRANSIENT_BACKOFF"
+            msg = redact_secret_text(str(exc))
+            warnings.append(f"cycle {cycles_run} TRANSIENT_BACKOFF ({transient_streak}): {msg}")
+            _write_drain_status_atomic(
+                status_path,
+                {
+                    "state": state,
+                    "cycle": cycles_run,
+                    "timestamp": float(get_now()),
+                    "reason": msg,
+                    "transient_streak": transient_streak,
+                },
+            )
+            if transient_streak >= max(1, int(max_transient_errors)):
+                state = "FAILED"
+                break
+            if max_cycles > 0 and cycles_run >= max_cycles:
+                break
+            sleep_fn(min(300.0, max(0.0, float(transient_backoff_sec)) * (2 ** (transient_streak - 1))))
+            continue
+        except (OSError, subprocess.SubprocessError) as exc:
+            transient_streak += 1
+            transient_retries += 1
+            state = "TRANSIENT_BACKOFF"
+            msg = redact_secret_text(str(exc))
+            warnings.append(f"cycle {cycles_run} TRANSIENT_BACKOFF ({transient_streak}): {msg}")
+            _write_drain_status_atomic(
+                status_path,
+                {
+                    "state": state,
+                    "cycle": cycles_run,
+                    "timestamp": float(get_now()),
+                    "reason": msg,
+                    "transient_streak": transient_streak,
+                },
+            )
+            if transient_streak >= max(1, int(max_transient_errors)):
+                state = "FAILED"
+                break
+            if max_cycles > 0 and cycles_run >= max_cycles:
+                break
+            sleep_fn(min(300.0, max(0.0, float(transient_backoff_sec)) * (2 ** (transient_streak - 1))))
+            continue
+
+        transient_streak = 0
+        last_report = rep
+        verified_all.update(rep.verified_pods)
+        for v_id in rep.deleted_volume_ocids:
+            if v_id not in deleted_all:
+                deleted_all.append(v_id)
+        remaining_unverified = dict(rep.unverified_pods)
+
+        if rep.ok and not remaining_unverified:
+            state = "COMPLETED"
+            break
+
+        if _report_hit_daily_quota(rep):
+            quota_cooldowns += 1
+            state = "PAUSED_DAILY_QUOTA"
+            warnings.append(
+                f"cycle {cycles_run} PAUSED_DAILY_QUOTA: remaining_oci_daily_bytes={rep.remaining_oci_daily_bytes}"
+            )
+            _write_drain_status_atomic(
+                status_path,
+                {
+                    "state": state,
+                    "cycle": cycles_run,
+                    "timestamp": float(get_now()),
+                    "remaining_oci_daily_bytes": rep.remaining_oci_daily_bytes,
+                    "quota_cooldowns": quota_cooldowns,
+                    "unverified_pods": sorted(remaining_unverified.keys()),
+                },
+            )
+            if max_cycles > 0 and cycles_run >= max_cycles:
+                break
+            sleep_fn(max(0.0, float(quota_cooldown_sec)))
+            continue
+
+        # Partial unverified pods without quota cliff -> back off before retry cycle
+        transient_retries += 1
+        state = "TRANSIENT_BACKOFF"
+        if max_cycles > 0 and cycles_run >= max_cycles:
+            break
+        sleep_fn(min(300.0, max(0.0, float(transient_backoff_sec))))
+
+    overall_ok = state == "COMPLETED" or (dry_run and state == "STOPPED_MAX_CYCLES" and not remaining_unverified)
+    _write_drain_status_atomic(
+        status_path,
+        {
+            "state": state,
+            "ok": overall_ok,
+            "cycles_run": cycles_run,
+            "oauth_waits": oauth_waits,
+            "quota_cooldowns": quota_cooldowns,
+            "transient_retries": transient_retries,
+            "verified_pods": sorted(verified_all),
+            "remaining_unverified_pods": sorted(remaining_unverified.keys()),
+            "deleted_volume_ocids": deleted_all,
+            "timestamp": float(get_now()),
+        },
+    )
+    return DrainDaemonReport(
+        state=state,
+        cycles_run=cycles_run,
+        oauth_waits=oauth_waits,
+        quota_cooldowns=quota_cooldowns,
+        transient_retries=transient_retries,
+        verified_pods=tuple(sorted(verified_all)),
+        remaining_unverified_pods=remaining_unverified,
+        deleted_volume_ocids=tuple(deleted_all),
+        status_path=str(status_path),
+        last_cycle_report=last_report,
+        dry_run=dry_run,
+        ok=overall_ok,
+        warnings=tuple(warnings),
+    )
+
+
+def select_drain_head_shape_and_ad(
+    oci_runner: OciCliRunner,
+    tenancy_ocid: str,
+    availability_domains: Sequence[str] = PHOENIX_ADS,
+    *,
+    allow_e5_fallback: bool = True,
+    x86_image_ocid: str = DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
+    aarch64_image_ocid: str = DEFAULT_PHOENIX_AARCH64_IMAGE_OCID,
+) -> dict[str, Any]:
+    """
+    Probe live OCI capacity across Phoenix ADs for the Always-Free A1.Flex drain head first
+    (2 OCPU / 12 GB, then 1 OCPU / 6 GB, $0.00/hr). Only if all ADs report A1.Flex unavailable
+    and `allow_e5_fallback=True`, select On-Demand 1 OCPU / 4 GB VM.Standard.E5.Flex
+    ($0.038/hr deducted from the $300 Free Trial credits -> $0.00 card charge).
+    """
+    probe_specs = [
+        {"instanceShape": "VM.Standard.A1.Flex", "instanceShapeConfig": {"ocpus": 2.0, "memoryInGBs": 12.0}},
+        {"instanceShape": "VM.Standard.A1.Flex", "instanceShapeConfig": {"ocpus": 1.0, "memoryInGBs": 6.0}},
+        {"instanceShape": "VM.Standard.E5.Flex", "instanceShapeConfig": {"ocpus": 1.0, "memoryInGBs": 4.0}},
+    ]
+    payload = json.dumps(probe_specs, separators=(",", ":"))
+    a1_2c: dict[str, Any] | None = None
+    a1_1c: dict[str, Any] | None = None
+    e5_1c: dict[str, Any] | None = None
+    observed: list[dict[str, Any]] = []
+
+    for ad in availability_domains:
+        resp = oci_runner.run_json(
+            [
+                "compute",
+                "compute-capacity-report",
+                "create",
+                "--compartment-id",
+                tenancy_ocid,
+                "--availability-domain",
+                ad,
+                "--shape-availabilities",
+                payload,
+            ]
+        )
+        data = resp.get("data") if isinstance(resp, Mapping) else {}
+        avails = data.get("shape-availabilities") if isinstance(data, Mapping) else []
+        if not isinstance(avails, list):
+            avails = []
+        for entry in avails:
+            if not isinstance(entry, Mapping):
+                continue
+            shape = str(entry.get("instance-shape") or "")
+            status = str(entry.get("availability-status") or "").upper()
+            cfg = entry.get("instance-shape-config") or {}
+            ocpus = float(cfg.get("ocpus") or 0.0)
+            mem = float(cfg.get("memory-in-gbs") or 0.0)
+            observed.append({"ad": ad, "shape": shape, "ocpus": ocpus, "memory_gbs": mem, "status": status})
+            if status != "AVAILABLE":
+                continue
+            if shape == "VM.Standard.A1.Flex" and ocpus >= 2.0 and a1_2c is None:
+                a1_2c = {
+                    "availability_domain": ad,
+                    "shape": "VM.Standard.A1.Flex",
+                    "role": "drain_a1",
+                    "ocpus": 2,
+                    "memory_gbs": 12,
+                    "hourly_usd": 0.0,
+                    "always_free": True,
+                    "runtime_max_sec": 0,
+                    "image_ocid": aarch64_image_ocid,
+                }
+            elif shape == "VM.Standard.A1.Flex" and ocpus >= 1.0 and a1_1c is None:
+                a1_1c = {
+                    "availability_domain": ad,
+                    "shape": "VM.Standard.A1.Flex",
+                    "role": "drain_a1",
+                    "ocpus": 1,
+                    "memory_gbs": 6,
+                    "hourly_usd": 0.0,
+                    "always_free": True,
+                    "runtime_max_sec": 0,
+                    "image_ocid": aarch64_image_ocid,
+                }
+            elif shape == "VM.Standard.E5.Flex" and ocpus >= 1.0 and e5_1c is None:
+                e5_1c = {
+                    "availability_domain": ad,
+                    "shape": "VM.Standard.E5.Flex",
+                    "role": "drain_x86",
+                    "ocpus": 1,
+                    "memory_gbs": 4,
+                    "hourly_usd": 0.038,
+                    "always_free": False,
+                    "runtime_max_sec": DEFAULT_DRAIN_X86_DEADMAN_SEC,
+                    "image_ocid": x86_image_ocid,
+                }
+
+    chosen = a1_2c or a1_1c or (e5_1c if allow_e5_fallback else None)
+    if chosen is None:
+        raise RuntimeError(
+            "No available drain head capacity found across Phoenix ADs "
+            f"(allow_e5_fallback={allow_e5_fallback}): {observed}"
+        )
+    return {
+        **chosen,
+        "fallback_used": chosen["role"] != "drain_a1",
+        "observed_capacity": observed,
+    }
+
+
 def _load_vcf_via_compare_vcf(path: Path, compare_vcf_mod: Any) -> tuple[list[str], list[list[str]]]:
     """Load plain `.vcf` via `harness/compare_vcf.load_vcf`, or `.vcf.gz`/`.bgz` with identical rules."""
     if not path.is_file():
@@ -1315,24 +1801,31 @@ def verify_aarch64_vs_x86_64_vcf_determinism(
 
 __all__ = [
     "COMBINED_DAILY_CEILING_BYTES",
+    "DEFAULT_DRAIN_X86_DEADMAN_SEC",
     "GOOGLE_DRIVE_DAILY_CLIFF_BYTES",
     "LOCAL_HOST_RESERVE_BYTES",
     "MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES",
     "MAX_OAUTH_TOKEN_AGE_SEC",
     "MAX_PEER_LEDGER_STALENESS_SEC",
     "MIN_A1_ROOT_FREE_BYTES",
+    "MIN_OAUTH_EXPIRY_REMAINING_SEC",
     "OCI_MAX_DAILY_UPLOAD_BYTES",
     "RCLONE_CUTOFF_MODE_FLAG",
+    "RCLONE_DRIVE_CHUNK_SIZE_FLAG",
     "RCLONE_MAX_DURATION_FLAG",
     "CoordinatedUploadLedger",
     "CrossArchDeterminismReport",
     "DrainCycleReport",
+    "DrainDaemonReport",
+    "OAuthTokenStaleError",
     "Priority0HandoffReport",
     "build_drain_rclone_args",
     "purge_interrupted_preemptible_partials",
     "run_priority0_fast_handoff",
     "run_priority_drive_drain_cycle",
+    "run_resilient_drain_daemon",
     "scale_block_volume_vpu",
+    "select_drain_head_shape_and_ad",
     "verify_aarch64_vs_x86_64_vcf_determinism",
     "verify_bundle_remote_md5_and_sq_m5",
 ]

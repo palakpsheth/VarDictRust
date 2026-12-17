@@ -53,6 +53,7 @@ REMOTE_PEER_LEDGERS_DIR: str = "/mnt/media_backups/vardictrust-clinical-v2-study
 DEFAULT_OAUTH_REFRESH_INTERVAL_SEC: float = 2400.0
 MAX_OAUTH_REFRESH_INTERVAL_SEC: float = 2700.0
 MAX_WORKER_DEADMAN_SEC: int = 86400
+MAX_DRAIN_X86_DEADMAN_SEC: int = 7 * 86400
 TMPFS_SIZE_MIB: int = 16
 
 PINNED_OCI_CONTAINER_IMAGES: dict[str, str] = {
@@ -161,8 +162,62 @@ def _indent_block(text: str, spaces: int = 6) -> str:
     return "\n".join(f"{pad}{ln}" if ln else "" for ln in text.splitlines())
 
 
+def render_drain_daemon_systemd_unit(
+    cache_dir: Path | str = DEFAULT_CACHE_DIR,
+    *,
+    study_dir: Path | str | None = None,
+    oauth_poll_sec: int = 60,
+    quota_cooldown_sec: int = 1800,
+) -> str:
+    """
+    Render a zero-secret `Restart=always` systemd unit running `lib.oci_burst_cli drain-loop --continuous`
+    on the head/drain VM so transient OAuth, network, or Drive rate-limit issues pause and auto-resume.
+    """
+    cache_root = validate_media_backups_path(cache_dir, label="drain_daemon_cache_dir")
+    eff_study_dir = (
+        validate_media_backups_path(study_dir, label="drain_daemon_study_dir")
+        if study_dir is not None
+        else (cache_root / "repo" / "benchmarks" / "clinical-v2-study")
+    )
+    py_bin = cache_root / "conda-cli" / "bin" / "python"
+    exec_cmd = (
+        f"{shlex.quote(str(py_bin))} -m lib.oci_burst_cli drain-loop "
+        f"--cache-dir {shlex.quote(str(cache_root))} "
+        f"--continuous --oauth-poll-sec {max(5, int(oauth_poll_sec))} "
+        f"--quota-cooldown-sec {max(60, int(quota_cooldown_sec))}"
+    )
+    unit_text = "\n".join(
+        [
+            "[Unit]",
+            "Description=VarDictRust OCI Resilient Continuous Google Drive Drain Daemon",
+            "After=network-online.target",
+            "Wants=network-online.target",
+            "",
+            "[Service]",
+            "Type=simple",
+            "User=ubuntu",
+            f"WorkingDirectory={eff_study_dir}",
+            f"Environment=STUDY_CACHE_DIR={cache_root}",
+            "Environment=VARDICTRUST_CLOUD_BURST=1",
+            "Environment=SKIP_BLACKOUT=1",
+            "Environment=STUDY_OCI_PATH_OVERRIDE=1",
+            f"Environment=RCLONE_CONFIG={cache_root}/xdg_config/rclone/rclone.conf",
+            f"ExecStart={exec_cmd}",
+            "Restart=always",
+            "RestartSec=30",
+            "StartLimitIntervalSec=0",
+            "",
+            "[Install]",
+            "WantedBy=multi-user.target",
+            "",
+        ]
+    )
+    assert_cloud_init_has_no_secrets(unit_text)
+    return unit_text
+
+
 def render_worker_cloud_init(
-    role: Literal["compute_x86", "drain_a1"],
+    role: Literal["compute_x86", "drain_a1", "drain_x86"],
     *,
     runtime_max_sec: int,
     block_mount_point: str = "/mnt/media_backups",
@@ -180,17 +235,23 @@ def render_worker_cloud_init(
     - `drain_a1`: Always-Free `aarch64` `A1.Flex` Drive drain & cross-arch node with RAM `tmpfs`,
       `rclone=1.76.0`, `samtools=1.24`, and `aarch64` `vardictrust` (zero `RuntimeMaxSec`,
       zero `x86_64`-only tools).
+    - `drain_x86`: On-Demand `1 OCPU / 4 GB E5.Flex` (`$0.038/hr` trial-credit fallback when
+      `A1.Flex` is `OUT_OF_HOST_CAPACITY`) with RAM `tmpfs`, `rclone=1.76.0`, `samtools=1.24`,
+      `Restart=always` `vardictrust-oci-drain.service`, and Instance-Principal dead-man cap
+      `1 <= runtime_max_sec <= 604800` (`7d` / `$6.38` hard ceiling).
     """
-    if role not in ("compute_x86", "drain_a1"):
-        raise ValueError(f"Unsupported OCI worker role: {role!r}; expected 'compute_x86' or 'drain_a1'")
+    if role not in ("compute_x86", "drain_a1", "drain_x86"):
+        raise ValueError(f"Unsupported OCI worker role: {role!r}; expected 'compute_x86', 'drain_a1', or 'drain_x86'")
     if isinstance(runtime_max_sec, bool) or not isinstance(runtime_max_sec, int):
         raise ValueError(f"runtime_max_sec must be an int, got {runtime_max_sec!r}")
-    if runtime_max_sec < 0 or runtime_max_sec > MAX_WORKER_DEADMAN_SEC:
+    if role == "compute_x86" and (runtime_max_sec <= 0 or runtime_max_sec > MAX_WORKER_DEADMAN_SEC):
         raise ValueError(
-            f"runtime_max_sec must be in [0, {MAX_WORKER_DEADMAN_SEC}], got {runtime_max_sec}"
+            f"Paid compute_x86 workers require 1 <= runtime_max_sec <= {MAX_WORKER_DEADMAN_SEC}, got {runtime_max_sec}"
         )
-    if role == "compute_x86" and runtime_max_sec <= 0:
-        raise ValueError("Paid compute_x86 workers require 1 <= runtime_max_sec <= 86400 dead-man cap")
+    if role == "drain_x86" and (runtime_max_sec <= 0 or runtime_max_sec > MAX_DRAIN_X86_DEADMAN_SEC):
+        raise ValueError(
+            f"Trial drain_x86 head nodes require 1 <= runtime_max_sec <= {MAX_DRAIN_X86_DEADMAN_SEC}, got {runtime_max_sec}"
+        )
     if role == "drain_a1" and runtime_max_sec != 0:
         raise ValueError("Always-Free drain_a1 nodes must set runtime_max_sec=0 (no self-termination)")
 
@@ -309,14 +370,66 @@ def render_worker_cloud_init(
                     f"docker pull {PINNED_OCI_CONTAINER_IMAGES['clairs']}",
                 ]
             )
+    elif role == "drain_x86":
+        deadman_script = "\n".join(
+            [
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                f'export PATH="{cache_path}/oci-venv/bin:${{PATH}}"',
+                'INSTANCE_OCID="$(curl -fsSL -H "Authorization: Bearer Oracle" http://169.254.169.254/opc/v2/instance/id)"',
+                "oci compute instance terminate --auth instance_principal "
+                '--preserve-boot-volume false --force --instance-id "$INSTANCE_OCID"',
+            ]
+        )
+        deadman_unit = "\n".join(
+            [
+                "[Unit]",
+                "Description=VarDictRust OCI Trial Drain Head Dead-Man Self-Terminator",
+                "After=network-online.target",
+                "Wants=network-online.target",
+                "",
+                "[Service]",
+                "Type=simple",
+                f"RuntimeMaxSec={runtime_max_sec}",
+                "ExecStart=/bin/sleep infinity",
+                "ExecStopPost=/usr/local/bin/vardictrust-oci-self-terminate.sh",
+                "Restart=no",
+                "",
+                "[Install]",
+                "WantedBy=multi-user.target",
+            ]
+        )
+        drain_unit = render_drain_daemon_systemd_unit(cache_path)
+        write_files.extend(
+            [
+                ("/usr/local/bin/vardictrust-oci-self-terminate.sh", "0755", deadman_script),
+                ("/etc/systemd/system/vardictrust-deadman.service", "0644", deadman_unit),
+                ("/etc/systemd/system/vardictrust-oci-drain.service", "0644", drain_unit),
+            ]
+        )
+        runcmd_lines.extend(
+            [
+                'test "$(uname -m)" = "x86_64"',
+                "systemctl daemon-reload",
+                "systemctl enable --now vardictrust-deadman.service",
+                "curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xj -C /usr/local/bin --strip-components=1 bin/micromamba",
+                f"micromamba create -y -p {cache_path}/conda-cli -c conda-forge -c bioconda "
+                "python=3.12 rclone=1.76.0 samtools=1.24 pigz=2.8 zstd",
+                "mkdir -p /opt/vardictrust/bin",
+                "chmod 0755 /opt/vardictrust/bin",
+            ]
+        )
     else:
         # Always-Free ARM64 A1.Flex drain + aarch64 cross-arch determinism verifier (NO RuntimeMaxSec!)
+        drain_unit = render_drain_daemon_systemd_unit(cache_path)
+        write_files.append(("/etc/systemd/system/vardictrust-oci-drain.service", "0644", drain_unit))
         runcmd_lines.extend(
             [
                 'test "$(uname -m)" = "aarch64"',
+                "systemctl daemon-reload",
                 "curl -fsSL https://micro.mamba.pm/api/micromamba/linux-aarch64/latest | tar -xj -C /usr/local/bin --strip-components=1 bin/micromamba",
                 f"micromamba create -y -p {cache_path}/conda-cli -c conda-forge -c bioconda "
-                "rclone=1.76.0 samtools=1.24 pigz=2.8 zstd",
+                "python=3.12 rclone=1.76.0 samtools=1.24 pigz=2.8 zstd",
                 # Native aarch64 vardictrust binary staging location
                 "mkdir -p /opt/vardictrust/bin",
                 "chmod 0755 /opt/vardictrust/bin",
@@ -641,6 +754,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
 
 __all__ = [
     "DEFAULT_OAUTH_REFRESH_INTERVAL_SEC",
+    "MAX_DRAIN_X86_DEADMAN_SEC",
     "MAX_OAUTH_REFRESH_INTERVAL_SEC",
     "MAX_WORKER_DEADMAN_SEC",
     "PINNED_AARDVARK_TARBALL",
@@ -652,6 +766,7 @@ __all__ = [
     "TMPFS_SIZE_MIB",
     "assert_cloud_init_has_no_secrets",
     "push_rclone_conf_and_ledgers_to_vm_tmpfs",
+    "render_drain_daemon_systemd_unit",
     "render_home_oauth_refresh_systemd_units",
     "render_worker_cloud_init",
 ]

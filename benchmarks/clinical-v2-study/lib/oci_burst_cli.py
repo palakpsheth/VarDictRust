@@ -294,6 +294,19 @@ def build_parser() -> argparse.ArgumentParser:
                 default=False,
                 help="Allow deleting staging volumes without verified Drive drain receipt (default: False)",
             )
+        elif subcmd == "bootstrap-a1":
+            sp.add_argument(
+                "--head-role",
+                choices=("drain_a1", "drain_x86", "auto"),
+                default="drain_a1",
+                help="Drain head VM role: Always-Free drain_a1 (default), trial fallback drain_x86, or auto capacity probe",
+            )
+            sp.add_argument(
+                "--allow-e5-fallback",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="When --head-role=auto and A1.Flex is OUT_OF_HOST_CAPACITY, allow 1 OCPU/4 GB E5.Flex fallback",
+            )
         elif subcmd == "drain-loop":
             sp.add_argument(
                 "--object-storage-bucket",
@@ -304,6 +317,30 @@ def build_parser() -> argparse.ArgumentParser:
                 "--object-storage-namespace",
                 default="",
                 help="Optional OCI Object Storage namespace",
+            )
+            sp.add_argument(
+                "--continuous",
+                action="store_true",
+                default=False,
+                help="Run continuous resilient drain daemon (PAUSED_OAUTH_WAIT / PAUSED_DAILY_QUOTA / backoff)",
+            )
+            sp.add_argument(
+                "--max-cycles",
+                type=int,
+                default=0,
+                help="Max cycles for --continuous mode (0 = run until all staging volumes are drained)",
+            )
+            sp.add_argument(
+                "--oauth-poll-sec",
+                type=float,
+                default=60.0,
+                help="Poll interval in seconds while paused in PAUSED_OAUTH_WAIT (default: 60)",
+            )
+            sp.add_argument(
+                "--quota-cooldown-sec",
+                type=float,
+                default=1800.0,
+                help="Cooldown sleep in seconds while paused in PAUSED_DAILY_QUOTA (default: 1800)",
             )
     return parser
 
@@ -480,7 +517,12 @@ def _handle_plan(args: argparse.Namespace, cache_dir: Path, manifest_path: Path,
 
 
 def _handle_bootstrap_a1(args: argparse.Namespace, cache_dir: Path) -> int:
-    from lib.oci_control_plane import DEFAULT_PHOENIX_AARCH64_IMAGE_OCID, PHOENIX_ADS
+    from lib.oci_always_free_drain import select_drain_head_shape_and_ad
+    from lib.oci_control_plane import (
+        DEFAULT_PHOENIX_AARCH64_IMAGE_OCID,
+        DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
+        PHOENIX_ADS,
+    )
     from lib.oci_lifecycle_guard import (
         A1_PERMANENT_BOOT_GB,
         ALWAYS_FREE_MAX_VPUS,
@@ -489,16 +531,66 @@ def _handle_bootstrap_a1(args: argparse.Namespace, cache_dir: Path) -> int:
         render_anti_reclamation_systemd_units,
     )
     from lib.oci_vm_bootstrap import (
+        MAX_DRAIN_X86_DEADMAN_SEC,
         REMOTE_TMPFS_RCLONE_DIR,
         assert_cloud_init_has_no_secrets,
         render_home_oauth_refresh_systemd_units,
         render_worker_cloud_init,
     )
 
-    cloud_init = render_worker_cloud_init("drain_a1", runtime_max_sec=0)
-    assert_cloud_init_has_no_secrets(cloud_init)
-    anti_reclaim_units = render_anti_reclamation_systemd_units()
     infra, infra_path, warnings = _load_optional_infra_manifest(cache_dir)
+    if not args.dry_run and infra is None:
+        _emit_error(f"Missing required OCI infra manifest for live bootstrap-a1: {infra_path}")
+        return 2
+
+    requested_role = str(getattr(args, "head_role", "drain_a1") or "drain_a1")
+    allow_e5_fallback = bool(getattr(args, "allow_e5_fallback", True))
+    aarch64_img = getattr(infra, "aarch64_image_ocid", DEFAULT_PHOENIX_AARCH64_IMAGE_OCID)
+    x86_img = getattr(infra, "x86_64_image_ocid", DEFAULT_PHOENIX_X86_64_IMAGE_OCID)
+
+    selected_ad = PHOENIX_ADS[0]
+    selected_role = "drain_a1"
+    selected_shape = "VM.Standard.A1.Flex"
+    selected_ocpus = DEFAULT_CONSERVATIVE_A1_FREE_OCPUS
+    selected_ram_gbs = DEFAULT_CONSERVATIVE_A1_FREE_RAM_GIB
+    selected_runtime_max = 0
+    selected_image = aarch64_img
+    selected_hourly_usd = 0.0
+    fallback_used = False
+
+    if requested_role == "drain_x86":
+        selected_role = "drain_x86"
+        selected_shape = "VM.Standard.E5.Flex"
+        selected_ocpus = 1
+        selected_ram_gbs = 4
+        selected_runtime_max = MAX_DRAIN_X86_DEADMAN_SEC
+        selected_image = x86_img
+        selected_hourly_usd = 0.038
+        fallback_used = True
+    elif requested_role == "auto" and not args.dry_run and infra is not None:
+        runner = _build_oci_runner(cache_dir, dry_run=False)
+        ads = tuple(getattr(infra, "availability_domains", ())) or PHOENIX_ADS
+        pick = select_drain_head_shape_and_ad(
+            runner,
+            infra.tenancy_ocid,
+            availability_domains=ads,
+            allow_e5_fallback=allow_e5_fallback,
+            x86_image_ocid=x86_img,
+            aarch64_image_ocid=aarch64_img,
+        )
+        selected_ad = str(pick["availability_domain"])
+        selected_role = str(pick["role"])
+        selected_shape = str(pick["shape"])
+        selected_ocpus = int(pick["ocpus"])
+        selected_ram_gbs = int(pick["memory_gbs"])
+        selected_runtime_max = int(pick["runtime_max_sec"])
+        selected_image = str(pick["image_ocid"])
+        selected_hourly_usd = float(pick["hourly_usd"])
+        fallback_used = bool(pick["fallback_used"])
+
+    cloud_init = render_worker_cloud_init(selected_role, runtime_max_sec=selected_runtime_max)  # type: ignore[arg-type]
+    assert_cloud_init_has_no_secrets(cloud_init)
+    anti_reclaim_units = render_anti_reclamation_systemd_units() if selected_role == "drain_a1" else {}
     ssh_key = (
         Path(infra.ssh_private_key_path)
         if infra is not None
@@ -510,22 +602,22 @@ def _handle_bootstrap_a1(args: argparse.Namespace, cache_dir: Path) -> int:
         cache_dir=cache_dir,
     )
 
-    if not args.dry_run and infra is None:
-        _emit_error(f"Missing required OCI infra manifest for live bootstrap-a1: {infra_path}")
-        return 2
-
     _emit_json(
         {
             "command": "bootstrap-a1",
             "ok": True,
             "dry_run": bool(args.dry_run),
-            "availability_domain": PHOENIX_ADS[0],
-            "shape": "VM.Standard.A1.Flex",
-            "ocpus": DEFAULT_CONSERVATIVE_A1_FREE_OCPUS,
-            "memory_gbs": DEFAULT_CONSERVATIVE_A1_FREE_RAM_GIB,
+            "availability_domain": selected_ad,
+            "head_role": selected_role,
+            "fallback_used": fallback_used,
+            "shape": selected_shape,
+            "ocpus": selected_ocpus,
+            "memory_gbs": selected_ram_gbs,
+            "hourly_usd": selected_hourly_usd,
+            "runtime_max_sec": selected_runtime_max,
             "boot_volume_gb": A1_PERMANENT_BOOT_GB,
             "boot_volume_vpus": ALWAYS_FREE_MAX_VPUS,
-            "image_ocid": getattr(infra, "aarch64_image_ocid", DEFAULT_PHOENIX_AARCH64_IMAGE_OCID),
+            "image_ocid": selected_image,
             "remote_tmpfs_rclone_dir": REMOTE_TMPFS_RCLONE_DIR,
             "cloud_init_sha256": hashlib.sha256(cloud_init.encode("utf-8")).hexdigest(),
             "cloud_init_bytes": len(cloud_init.encode("utf-8")),
@@ -646,6 +738,7 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
         purge_interrupted_preemptible_partials,
         run_priority0_fast_handoff,
         run_priority_drive_drain_cycle,
+        run_resilient_drain_daemon,
     )
     from lib.oci_control_plane import PHOENIX_ADS
     from lib.oci_lifecycle_guard import collect_live_tenancy_inventory
@@ -664,9 +757,12 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
     )
 
     infra, _, warnings = _load_optional_infra_manifest(cache_dir)
-    pod_volume_map: dict[str, str] = {}
-    if infra is not None and not args.dry_run:
-        runner = _build_oci_runner(cache_dir, dry_run=False)
+    runner = _build_oci_runner(cache_dir, dry_run=bool(args.dry_run or infra is None))
+
+    def _discover_pod_volumes() -> dict[str, str]:
+        discovered: dict[str, str] = {}
+        if infra is None or args.dry_run:
+            return discovered
         ads = tuple(getattr(infra, "availability_domains", ())) or PHOENIX_ADS
         try:
             raw_inv = collect_live_tenancy_inventory(
@@ -679,12 +775,12 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
                     continue
                 tags = vol.get("freeform-tags") or {}
                 if tags.get("vardictrust_role") == "staging" and tags.get("vardictrust_pod"):
-                    pod_volume_map[str(tags["vardictrust_pod"])] = str(vol["id"])
+                    discovered[str(tags["vardictrust_pod"])] = str(vol["id"])
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"collect_live_tenancy_inventory: {_redact_string(str(exc))}")
-    else:
-        runner = _build_oci_runner(cache_dir, dry_run=True)
+        return discovered
 
+    pod_volume_map = _discover_pod_volumes()
     rclone_conf = resolve_rclone_config_path(cache_dir)
     priority0_report: Any = None
     bucket = str(getattr(args, "object_storage_bucket", "") or "").strip()
@@ -702,8 +798,28 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
             dry_run=bool(args.dry_run),
         )
 
+    continuous = bool(getattr(args, "continuous", False))
     drain_report: Any = None
-    if pod_volume_map:
+    daemon_report: Any = None
+    overall_ok = True
+    if continuous:
+        daemon_report = run_resilient_drain_daemon(
+            pod_volume_map=pod_volume_map,
+            pod_volume_map_fn=_discover_pod_volumes if (infra is not None and not args.dry_run) else None,
+            manifest_path=manifest_path,
+            cache_dir=cache_dir,
+            coordinated_ledger=coord_ledger,
+            oci_runner=runner,
+            rclone_config=rclone_conf,
+            remote=args.rclone_remote,
+            oauth_poll_sec=float(getattr(args, "oauth_poll_sec", 60.0)),
+            quota_cooldown_sec=float(getattr(args, "quota_cooldown_sec", 1800.0)),
+            max_cycles=max(0, int(getattr(args, "max_cycles", 0))),
+            dry_run=bool(args.dry_run),
+        )
+        drain_report = daemon_report.last_cycle_report
+        overall_ok = bool(daemon_report.ok)
+    elif pod_volume_map:
         drain_report = run_priority_drive_drain_cycle(
             pod_volume_map=pod_volume_map,
             manifest_path=manifest_path,
@@ -715,10 +831,16 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
             dry_run=bool(args.dry_run),
         )
 
+    drained_vols = (
+        list(daemon_report.deleted_volume_ocids)
+        if daemon_report is not None
+        else ([] if drain_report is None else list(drain_report.deleted_volume_ocids))
+    )
     _emit_json(
         {
             "command": "drain-loop",
-            "ok": True,
+            "ok": overall_ok,
+            "continuous": continuous,
             "dry_run": bool(args.dry_run),
             "cache_dir": cache_dir,
             "manifest_path": manifest_path,
@@ -726,15 +848,16 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
             "rclone_remote": args.rclone_remote,
             "purged_partials": [str(p) for p in purged],
             "pod_volume_map": pod_volume_map,
-            "drained_volumes": [] if drain_report is None else list(drain_report.deleted_volume_ocids),
+            "drained_volumes": drained_vols,
             "priority0_report": priority0_report,
             "drain_report": drain_report,
+            "daemon_report": daemon_report,
             "oci_remaining_daily_bytes": coord_ledger.oci_remaining_bytes(),
             "gcp_burst": "off",
             "warnings": warnings,
         }
     )
-    return 0
+    return 0 if overall_ok else 1
 
 
 def _handle_cross_arch_verify(args: argparse.Namespace, cache_dir: Path) -> int:

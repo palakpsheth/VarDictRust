@@ -277,3 +277,73 @@ def test_push_rclone_conf_redacts_secrets_on_ssh_error(oci_tmp_dir, monkeypatch)
     assert dummy_secret not in str(exc_info.value)
     assert dummy_access not in str(exc_info.value)
     assert "<REDACTED>" in str(exc_info.value)
+
+
+def test_proactive_oauth_expiry_reset_and_drain_x86_cloud_init(oci_tmp_dir, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import json
+    import time
+    from lib.modal_plane0_burst import (
+        _force_expire_rclone_token_if_needed,
+        _refresh_and_read_rclone_conf_b64,
+        parse_rclone_token_expiry_epoch,
+    )
+    from lib.oci_vm_bootstrap import MAX_DRAIN_X86_DEADMAN_SEC, render_drain_daemon_systemd_unit
+
+    # 1. drain_x86 cloud-init (1 OCPU / 4 GB E5.Flex trial fallback head) + Restart=always systemd unit
+    assert MAX_DRAIN_X86_DEADMAN_SEC == 7 * 86400
+    x86_drain_ci = render_worker_cloud_init("drain_x86", runtime_max_sec=MAX_DRAIN_X86_DEADMAN_SEC)
+    assert x86_drain_ci.startswith("#cloud-config")
+    assert_cloud_init_has_no_secrets(x86_drain_ci)
+    assert "uname -m" in x86_drain_ci and "x86_64" in x86_drain_ci
+    assert "linux-64" in x86_drain_ci
+    assert "vardictrust-deadman.service" in x86_drain_ci
+    assert f"RuntimeMaxSec={MAX_DRAIN_X86_DEADMAN_SEC}" in x86_drain_ci
+    assert "vardictrust-oci-drain.service" in x86_drain_ci
+    assert "Restart=always" in x86_drain_ci
+    assert "drain-loop" in x86_drain_ci and "--continuous" in x86_drain_ci
+
+    drain_unit = render_drain_daemon_systemd_unit(oci_tmp_dir)
+    assert_cloud_init_has_no_secrets(drain_unit)
+    assert "Restart=always" in drain_unit and "RestartSec=30" in drain_unit
+
+    with pytest.raises(ValueError):
+        render_worker_cloud_init("drain_x86", runtime_max_sec=0)
+    with pytest.raises(ValueError):
+        render_worker_cloud_init("drain_x86", runtime_max_sec=MAX_DRAIN_X86_DEADMAN_SEC + 1)
+
+    # 2. Proactive < 50m OAuth expiry reset forces rclone about refresh & restores original bytes on failure
+    now_ts = time.time()
+    conf_dir = oci_tmp_dir / "xdg_config" / "rclone"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    conf_p = conf_dir / "rclone.conf"
+    short_exp = (datetime.fromtimestamp(now_ts, tz=timezone.utc) + timedelta(minutes=12)).isoformat()
+    fresh_exp = (datetime.fromtimestamp(now_ts, tz=timezone.utc) + timedelta(minutes=59)).isoformat()
+    orig_tok = json.dumps({"access_token": "tok_old_0001", "expiry": short_exp}, separators=(",", ":"))
+    orig_text = f"[vardictrust_gdrive]\ntype = drive\ntoken = {orig_tok}\n"
+    conf_p.write_text(orig_text, encoding="utf-8")
+    os.chmod(conf_p, 0o600)
+
+    parsed_short = parse_rclone_token_expiry_epoch(orig_text)
+    assert parsed_short is not None and abs(parsed_short - (now_ts + 720.0)) < 2.0
+
+    # Fresh 59m token should NOT be rewritten
+    fresh_text = f"[vardictrust_gdrive]\ntype = drive\ntoken = {json.dumps({'access_token': 'tok_new_0002', 'expiry': fresh_exp})}\n"
+    conf_p.write_text(fresh_text, encoding="utf-8")
+    assert _force_expire_rclone_token_if_needed(conf_p, min_remaining_ttl_sec=3000.0, now_epoch=now_ts) is None
+
+    # Short 12m token MUST be forced to 1970-01-01T00:00:00Z before rclone about, and rolled back on failure
+    conf_p.write_text(orig_text, encoding="utf-8")
+    seen_during_about: list[str] = []
+
+    def fail_about(cmd, **kw):
+        seen_during_about.append(conf_p.read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="network unreachable")
+
+    monkeypatch.setattr("lib.modal_plane0_burst.subprocess.run", fail_about)
+    with pytest.raises(RuntimeError, match="pre-refresh failed"):
+        _refresh_and_read_rclone_conf_b64(oci_tmp_dir, rclone_config=conf_p)
+    assert len(seen_during_about) == 1
+    assert "1970-01-01T00:00:00Z" in seen_during_about[0]
+    assert conf_p.read_text(encoding="utf-8") == orig_text  # rolled back cleanly
+
