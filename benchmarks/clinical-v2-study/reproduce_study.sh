@@ -5,7 +5,7 @@
 # - Top-level exclusive flock on $CACHE_DIR/study_compute.lock (skipped under --dry-run/--dry-run-only)
 # - Passes --lock-held to child Python workers to prevent self-deadlock
 # - Schedules Stage-1 Gate G (Issue #185) strictly before P1 -> P2 -> P3 -> pilot-audit
-# - Enforces --gcp-burst={off,soc,pods} budget cap <= $50 USD and owner approval on stage-curated-spec
+# - Enforces --gcp-burst={off,soc,pods} budget cap <= $50 USD, --oci-burst={off,phase1,rerun,drain,teardown-paid} budget cap <= $240 USD (mutually exclusive), and owner approval on stage-curated-spec
 
 set -euo pipefail
 
@@ -36,6 +36,8 @@ VARDICTRUST_BIN_OVERRIDE=""
 VARDICTRUST_BIN_EXPLICIT=0
 GCP_BURST="off"
 GCP_BUDGET_USD=""
+OCI_BURST="off"
+OCI_BUDGET_USD=""
 CONFIRM_OWNER_APPROVED=0
 VERIFY_ONLY=0
 DRY_RUN=0
@@ -63,11 +65,16 @@ Options:
                                   $CACHE_DIR/runs/<tag>/{calls,stats,results,checkpoint_ledger.jsonl}.
   --arms <a1,a2,...>              Comma-separated arm allowlist (e.g. Arm_B1,Arm_B2,Arm_B2_cal).
   --baseline-results-dir <path>   Frozen baseline results dir under /mnt/media_backups/ to seed Arm_A/Arm_SoC.
-  --drive-archive=<auto|on|off>   Google Drive rclone archive mode (default: auto).
+  --drive-archive=<auto|on|off|restore-only>
+                                  Google Drive rclone archive mode (default: auto).
   --rclone-remote <name>          rclone remote name (default: vardictrust_gdrive).
   --vardictrust-bin <path>        Explicit absolute path to candidate vardictrust binary.
   --gcp-burst=<off|soc|pods>      GCP burst mode (default: off). Non-off requires --confirm-gcp-budget-usd <= 50.
   --confirm-gcp-budget-usd <usd>  Explicit GCP budget cap matching ^[0-9]+(\.[0-9]{1,2})?$ and <= 50.
+  --oci-burst=<off|phase1|rerun|drain|teardown-paid>
+                                  OCI burst mode (default: off). phase1/rerun require --confirm-oci-budget-usd <= 240.00;
+                                  rerun also requires --engine-tag; mutually exclusive with non-off --gcp-burst.
+  --confirm-oci-budget-usd <usd>  Explicit OCI budget cap matching ^[0-9]+(\.[0-9]{1,2})?$ and <= 240.00.
   --confirm-owner-approved        Explicit owner approval for gated stages (e.g. stage-curated-spec).
   --verify | --verify-only        Run read-only manifest and study configuration verification.
   --dry-run | --dry-run-only      Print execution plan without locking or mutating state.
@@ -190,6 +197,40 @@ validate_gcp_budget_usd() {
   fi
 }
 
+validate_oci_burst_mode() {
+  local val="$1"
+  case "${val}" in
+    off|phase1|rerun|drain|teardown-paid)
+      return 0
+      ;;
+    *)
+      die_usage "Invalid --oci-burst '${val}'; expected one of off, phase1, rerun, drain, teardown-paid"
+      ;;
+  esac
+}
+
+validate_oci_budget_usd() {
+  local raw="$1"
+  if [[ ! "${raw}" =~ ^[0-9]+(\.[0-9]{1,2})?$ ]]; then
+    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; must match ^[0-9]+(\\.[0-9]{1,2})?\$ and be <= 240.00"
+  fi
+  local whole="${raw%%.*}"
+  local frac=""
+  if [[ "${raw}" == *.* ]]; then
+    frac="${raw#*.}"
+  fi
+  if (( ${#whole} > 6 )); then
+    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; budget exceeds 240.00 USD ceiling"
+  fi
+  while (( ${#frac} < 2 )); do
+    frac="${frac}0"
+  done
+  local cents=$(( 10#${whole} * 100 + 10#${frac} ))
+  if (( cents <= 0 || cents > 24000 )); then
+    die_usage "Invalid --confirm-oci-budget-usd '${raw}'; budget must be > 0 and <= 240.00 USD"
+  fi
+}
+
 validate_engine_tag() {
   local val="$1"
   if [[ ! "${val}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ || "${val}" == *".."* ]]; then
@@ -218,11 +259,11 @@ validate_arms_csv() {
 validate_drive_archive_mode() {
   local val="$1"
   case "${val}" in
-    auto|on|off)
+    auto|on|off|restore-only)
       return 0
       ;;
     *)
-      die_usage "Invalid --drive-archive '${val}'; expected one of auto, on, off"
+      die_usage "Invalid --drive-archive '${val}'; expected one of auto, on, off, restore-only"
       ;;
   esac
 }
@@ -440,6 +481,30 @@ while [[ $# -gt 0 ]]; do
       GCP_BUDGET_USD="${val}"
       shift
       ;;
+    --oci-burst)
+      [[ $# -ge 2 ]] || die_usage "--oci-burst requires a value"
+      validate_oci_burst_mode "$2"
+      OCI_BURST="$2"
+      shift 2
+      ;;
+    --oci-burst=*)
+      val="${1#--oci-burst=}"
+      validate_oci_burst_mode "${val}"
+      OCI_BURST="${val}"
+      shift
+      ;;
+    --confirm-oci-budget-usd)
+      [[ $# -ge 2 ]] || die_usage "--confirm-oci-budget-usd requires a value"
+      validate_oci_budget_usd "$2"
+      OCI_BUDGET_USD="$2"
+      shift 2
+      ;;
+    --confirm-oci-budget-usd=*)
+      val="${1#--confirm-oci-budget-usd=}"
+      validate_oci_budget_usd "${val}"
+      OCI_BUDGET_USD="${val}"
+      shift
+      ;;
     --confirm-owner-approved)
       CONFIRM_OWNER_APPROVED=1
       shift
@@ -466,11 +531,26 @@ if [[ -n "${SINGLE_POD}" ]]; then
   POD_LIST=("${SINGLE_POD}")
 fi
 
+if [[ "${OCI_BURST}" != "off" && "${GCP_BURST}" != "off" ]]; then
+  die_usage "Cannot combine non-off --oci-burst=${OCI_BURST} with --gcp-burst=${GCP_BURST}; choose at most one burst provider"
+fi
+
 if [[ "${GCP_BURST}" != "off" ]]; then
   if [[ -z "${GCP_BUDGET_USD}" ]]; then
     die_usage "--gcp-burst=${GCP_BURST} requires explicit --confirm-gcp-budget-usd <= 50"
   fi
   validate_gcp_budget_usd "${GCP_BUDGET_USD}"
+fi
+
+if [[ "${OCI_BURST}" == "phase1" || "${OCI_BURST}" == "rerun" ]]; then
+  if [[ -z "${OCI_BUDGET_USD}" ]]; then
+    die_usage "--oci-burst=${OCI_BURST} requires explicit --confirm-oci-budget-usd <= 240.00"
+  fi
+  validate_oci_budget_usd "${OCI_BUDGET_USD}"
+fi
+
+if [[ "${OCI_BURST}" == "rerun" && -z "${ENGINE_TAG}" ]]; then
+  die_usage "--oci-burst=rerun requires explicit --engine-tag <tag>"
 fi
 
 if [[ -n "${ENGINE_TAG}" ]]; then
@@ -489,8 +569,8 @@ if [[ -n "${BASELINE_RESULTS_DIR}" ]]; then
   validate_media_backups_dir "--baseline-results-dir" "${BASELINE_RESULTS_DIR}"
 fi
 
-if [[ "${BOOTSTRAP}" -eq 0 && "${VERIFY_ONLY}" -eq 0 && -z "${STAGE}" && "${#POD_LIST[@]}" -eq 0 ]]; then
-  die_usage "Specify at least one action: --stage <stage>, --bootstrap, --verify, or --pods <list>"
+if [[ "${BOOTSTRAP}" -eq 0 && "${VERIFY_ONLY}" -eq 0 && -z "${STAGE}" && "${#POD_LIST[@]}" -eq 0 && "${OCI_BURST}" == "off" ]]; then
+  die_usage "Specify at least one action: --stage <stage>, --bootstrap, --verify, --pods <list>, or --oci-burst=<mode>"
 fi
 
 case "${STAGE}" in
@@ -532,6 +612,8 @@ export STUDY_ARMS_FILTER="${ARMS_RAW}"
 export STUDY_BASELINE_RESULTS_DIR="${BASELINE_RESULTS_DIR}"
 export STUDY_DRIVE_ARCHIVE="${DRIVE_ARCHIVE}"
 export STUDY_RCLONE_REMOTE="${RCLONE_REMOTE}"
+export STUDY_OCI_BURST="${OCI_BURST}"
+export STUDY_OCI_BUDGET_USD="${OCI_BUDGET_USD}"
 
 # Top-level study_compute.lock exclusive flock (skipped under --dry-run / --dry-run-only
 # AND strictly skipped under standalone --stage drive-sync so Drive backups run lock-free
@@ -549,7 +631,11 @@ acquire_top_level_lock() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     return 0
   fi
-  if [[ "${STAGE}" == "drive-sync" && "${BOOTSTRAP}" -eq 0 && "${VERIFY_ONLY}" -eq 0 ]]; then
+  if [[ "${STAGE}" == "drive-sync" && "${BOOTSTRAP}" -eq 0 && "${VERIFY_ONLY}" -eq 0 && "${OCI_BURST}" == "off" ]]; then
+    mkdir -p "${CACHE_DIR}" "${CACHE_DIR}/tmp" "${CACHE_DIR}/tmp/mplconfig"
+    return 0
+  fi
+  if [[ "${OCI_BURST}" == "drain" && -z "${STAGE}" && "${BOOTSTRAP}" -eq 0 && "${VERIFY_ONLY}" -eq 0 && "${#POD_LIST[@]}" -eq 0 && -z "${SINGLE_POD}" ]]; then
     mkdir -p "${CACHE_DIR}" "${CACHE_DIR}/tmp" "${CACHE_DIR}/tmp/mplconfig"
     return 0
   fi
@@ -681,17 +767,35 @@ run_compute_pod() {
     "${pod}" "${CACHE_DIR}" "${RESULTS_DIR}" "${ENGINE_TAG:-default}" "${ARMS_RAW:-all}" "${WORKERS}" "${GCP_BURST}"
   local -a cmd=(
     "${PYTHON_BIN}"
-    -c
-    'import json, sys; from lib.cohort_stager import load_claims_matrix; pod_id, cache_dir, results_dir, engine_tag, arms_raw, baseline_dir, vt_bin = sys.argv[1:8]; rows = [r.dataset_id for r in load_claims_matrix() if pod_id in r.pod_ids]; print(json.dumps({"stage": "compute-pod", "pod_id": pod_id, "datasets": rows, "results_dir": results_dir, "engine_tag": engine_tag or None, "arms": arms_raw.split(",") if arms_raw else None, "baseline_results_dir": baseline_dir or None, "vardictrust_bin": vt_bin, "lock_held": True}))'
+    "-m"
+    "lib.oci_colocated_orchestrator"
+    "compute-pod"
+    "--pod"
     "${pod}"
+    "--manifest"
+    "${MANIFEST_PATH}"
+    "--cache-dir"
     "${CACHE_DIR}"
-    "${RESULTS_DIR}"
-    "${ENGINE_TAG}"
-    "${ARMS_RAW}"
-    "${BASELINE_RESULTS_DIR}"
+    "--engine-tag"
+    "${ENGINE_TAG:-v1.3.x-baseline}"
+    "--vardictrust-bin"
     "${VARDICTRUST_BIN}"
-    --lock-held
+    "--drive-archive"
+    "${DRIVE_ARCHIVE}"
+    "--rclone-remote"
+    "${RCLONE_REMOTE}"
+    "--compute-only"
+    "--lock-held"
   )
+  if [[ -n "${ARMS_RAW}" ]]; then
+    cmd+=("--arms" "${ARMS_RAW}")
+  fi
+  if [[ -n "${BASELINE_RESULTS_DIR}" ]]; then
+    cmd+=("--baseline-results-dir" "${BASELINE_RESULTS_DIR}")
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    cmd+=("--dry-run")
+  fi
   run_cmd "${cmd[@]}"
 }
 
@@ -700,13 +804,24 @@ run_harvest_goldens() {
   printf '[POD %s] harvest-goldens (G1-G4 gates, cache=%s, lock-held)\n' "${pod}" "${CACHE_DIR}"
   local -a cmd=(
     "${PYTHON_BIN}"
-    -c
-    'import json, sys; pod_id, cache_dir, results_dir = sys.argv[1:4]; print(json.dumps({"stage": "harvest-goldens", "pod_id": pod_id, "cache_dir": cache_dir, "results_dir": results_dir, "lock_held": True}))'
+    "-m"
+    "lib.oci_colocated_orchestrator"
+    "harvest-goldens"
+    "--pod"
     "${pod}"
+    "--manifest"
+    "${MANIFEST_PATH}"
+    "--cache-dir"
     "${CACHE_DIR}"
-    "${RESULTS_DIR}"
-    --lock-held
+    "--engine-tag"
+    "${ENGINE_TAG:-v1.3.x-baseline}"
+    "--vardictrust-bin"
+    "${VARDICTRUST_BIN}"
+    "--lock-held"
   )
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    cmd+=("--dry-run")
+  fi
   run_cmd "${cmd[@]}"
 }
 
@@ -875,12 +990,18 @@ run_aggregate() {
   printf '[STAGE aggregate] Aggregating Plane 1 results, LOSO ceilings (2A vs 2C, Gate E), and multi-platform Gate C (lock-held)\n'
   local -a cmd=(
     "${PYTHON_BIN}"
-    -c
-    'import json, sys; cache_dir, results_dir = sys.argv[1:3]; print(json.dumps({"stage": "aggregate", "cache_dir": cache_dir, "results_dir": results_dir, "lock_held": True}))'
+    "-m"
+    "lib.oci_colocated_orchestrator"
+    "global-plane2a"
+    "--cache-dir"
     "${CACHE_DIR}"
-    "${RESULTS_DIR}"
-    --lock-held
+    "--engine-tag"
+    "${ENGINE_TAG:-v1.3.x-baseline}"
+    "--lock-held"
   )
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    cmd+=("--dry-run")
+  fi
   run_cmd "${cmd[@]}"
 }
 
@@ -968,8 +1089,8 @@ run_slides() {
 }
 
 run_drive_sync() {
-  if [[ "${DRIVE_ARCHIVE}" == "off" ]]; then
-    printf '[STAGE drive-sync] Skipping Drive backup (--drive-archive=off)\n'
+  if [[ "${DRIVE_ARCHIVE}" == "off" || "${DRIVE_ARCHIVE}" == "restore-only" ]]; then
+    printf '[STAGE drive-sync] Skipping Drive backup (--drive-archive=%s)\n' "${DRIVE_ARCHIVE}"
     return 0
   fi
 
@@ -1113,6 +1234,61 @@ run_drive_sync() {
   fi
 }
 
+run_oci_burst() {
+  local subcmd=""
+  case "${OCI_BURST}" in
+    phase1)
+      subcmd="run-phase1"
+      ;;
+    rerun)
+      subcmd="run-rerun"
+      ;;
+    drain)
+      subcmd="drain-loop"
+      ;;
+    teardown-paid)
+      subcmd="teardown-paid"
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  printf '[OCI-BURST %s] Dispatching lib.oci_burst_cli %s (cache=%s, engine-tag=%s, drive-archive=%s, remote=%s)\n' \
+    "${OCI_BURST}" "${subcmd}" "${CACHE_DIR}" "${ENGINE_TAG:-default}" "${DRIVE_ARCHIVE}" "${RCLONE_REMOTE}"
+  local -a oci_cmd=(
+    "${PYTHON_BIN}"
+    "-m"
+    "lib.oci_burst_cli"
+    "${subcmd}"
+    "--manifest"
+    "${MANIFEST_PATH}"
+    "--cache-dir"
+    "${CACHE_DIR}"
+    "--vardictrust-bin"
+    "${VARDICTRUST_BIN}"
+    "--drive-archive"
+    "${DRIVE_ARCHIVE}"
+    "--rclone-remote"
+    "${RCLONE_REMOTE}"
+  )
+  if [[ -n "${ENGINE_TAG}" ]]; then
+    oci_cmd+=("--engine-tag" "${ENGINE_TAG}")
+  fi
+  if [[ -n "${ARMS_RAW}" ]]; then
+    oci_cmd+=("--arms" "${ARMS_RAW}")
+  fi
+  if [[ -n "${BASELINE_RESULTS_DIR}" ]]; then
+    oci_cmd+=("--baseline-results-dir" "${BASELINE_RESULTS_DIR}")
+  fi
+  if [[ -n "${OCI_BUDGET_USD}" ]]; then
+    oci_cmd+=("--confirm-oci-budget-usd" "${OCI_BUDGET_USD}")
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    oci_cmd+=("--dry-run")
+  fi
+  run_cmd "${oci_cmd[@]}"
+}
+
 # ---------------------------------------------------------------------------
 # Main execution flow
 # ---------------------------------------------------------------------------
@@ -1185,4 +1361,8 @@ elif [[ "${#POD_LIST[@]}" -gt 0 ]]; then
   for pod in "${POD_LIST[@]}"; do
     run_pod_lifecycle "${pod}"
   done
+fi
+
+if [[ "${OCI_BURST}" != "off" ]]; then
+  run_oci_burst
 fi
