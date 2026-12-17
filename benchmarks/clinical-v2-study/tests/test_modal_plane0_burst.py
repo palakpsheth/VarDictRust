@@ -77,6 +77,8 @@ from lib.modal_plane0_burst import (  # noqa: E402
     REF_PROVENANCE,
     SPAWN_CUTOFF_BUDGET_USD,
     ModalSpendLedger,
+    _validate_modal_refs_mount,
+    build_parser,
     cloud_unthrottled_qos_probe,
     compute_metered_run_cost_usd,
     compute_profile_ceiling_hourly_usd,
@@ -84,6 +86,7 @@ from lib.modal_plane0_burst import (  # noqa: E402
     plan_budget_bounded_waves,
     prepare_container_rclone_config,
     profile_for_item,
+    pull_p1_under_compute_lock,
     read_cgroup_usage,
     redact_secret_text,
     rewrite_references_for_modal_volume,
@@ -430,3 +433,54 @@ def test_real_cram_upload_crai_before_cram_and_single_id_md5_verification(
     cpu_us, mem_pk = read_cgroup_usage(cg_dir)
     assert cpu_us == 12345678
     assert mem_pk == 8589934592
+
+
+def test_validate_modal_refs_mount_accepts_modal_volume_symlink_only_in_cloud_burst(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Modal mounts /mnt/media_backups/modal_refs -> /__modal/volumes/vo-...; allow ONLY that symlink in cloud burst."""
+    real_resolve = pathlib.Path.resolve
+    real_is_dir = pathlib.Path.is_dir
+
+    def _fake_resolve(self: pathlib.Path, strict: bool = False) -> pathlib.Path:
+        s = str(self)
+        if s == MODAL_REFS_MOUNT:
+            return pathlib.Path("/__modal/volumes/vo-test123")
+        if s == "/mnt/media_backups/other_link":
+            return pathlib.Path("/__modal/volumes/vo-other")
+        if s == "/mnt/media_backups/evil_link":
+            return pathlib.Path("/etc")
+        return real_resolve(self, strict=strict)
+
+    def _fake_is_dir(self: pathlib.Path) -> bool:
+        if str(self) in (MODAL_REFS_MOUNT, "/mnt/media_backups/other_link", "/mnt/media_backups/evil_link"):
+            return True
+        return real_is_dir(self)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", _fake_resolve)
+    monkeypatch.setattr(pathlib.Path, "is_dir", _fake_is_dir)
+
+    # Without VARDICTRUST_CLOUD_BURST=1, external symlink MUST be rejected
+    monkeypatch.delenv("VARDICTRUST_CLOUD_BURST", raising=False)
+    with pytest.raises(ValueError, match="strictly under /mnt/media_backups/"):
+        _validate_modal_refs_mount(MODAL_REFS_MOUNT)
+
+    # With VARDICTRUST_CLOUD_BURST=1, exact MODAL_REFS_MOUNT -> /__modal/volumes/... is accepted
+    monkeypatch.setenv("VARDICTRUST_CLOUD_BURST", "1")
+    assert _validate_modal_refs_mount(MODAL_REFS_MOUNT) == pathlib.Path(MODAL_REFS_MOUNT)
+
+    # Non-MODAL_REFS_MOUNT paths and non-/__modal/volumes/ targets remain rejected even in cloud burst
+    with pytest.raises(ValueError):
+        _validate_modal_refs_mount("/mnt/media_backups/other_link")
+    with pytest.raises(ValueError):
+        _validate_modal_refs_mount("/mnt/media_backups/evil_link")
+    with pytest.raises(ValueError):
+        _validate_modal_refs_mount("/tmp/modal_refs")
+
+    # --no-compute-lock requires explicit disjoint item_ids and --no-local-daemon-disjoint parses cleanly
+    with pytest.raises(ValueError, match="explicit disjoint item_ids"):
+        pull_p1_under_compute_lock(item_ids=None, require_compute_lock=False)
+    args_no = build_parser().parse_args(["run-waves", "--no-local-daemon-disjoint"])
+    assert args_no.local_daemon_disjoint is False
+    args_pull = build_parser().parse_args(["pull-p1", "--item-ids", "P1_A", "--no-compute-lock"])
+    assert args_pull.require_compute_lock is False

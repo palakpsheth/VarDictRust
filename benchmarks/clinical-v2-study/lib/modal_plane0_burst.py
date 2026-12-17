@@ -1004,6 +1004,25 @@ def _download_url_verified(urls: Sequence[str], dst_path: Path, expected_sha256:
     raise RuntimeError(f"Failed verified download for {dst_path.name}: {last_err}")
 
 
+def _validate_modal_refs_mount(raw_path: Path | str = MODAL_REFS_MOUNT) -> Path:
+    """Validate Modal refs mount under /mnt/media_backups/, allowing Modal's /__modal/volumes/ symlink in cloud burst."""
+    abs_str = os.path.abspath(str(raw_path))
+    if not abs_str.startswith("/mnt/media_backups/"):
+        raise ValueError(f"modal_refs must reside strictly under /mnt/media_backups/, got {raw_path!r}")
+    try:
+        return validate_media_backups_path(raw_path, label="modal_refs")
+    except ValueError:
+        p = Path(raw_path)
+        if (
+            os.environ.get("VARDICTRUST_CLOUD_BURST") == "1"
+            and abs_str == MODAL_REFS_MOUNT
+            and str(p.resolve()).startswith("/__modal/volumes/")
+            and p.is_dir()
+        ):
+            return p
+        raise
+
+
 def _worker_micro_smoke_impl() -> dict[str, Any]:
     """Container-side micro-smoke verifying binaries, paths, cgroup metering, secret scrub, and Drive lsd."""
     t0 = time.monotonic()
@@ -1027,7 +1046,7 @@ def _worker_micro_smoke_impl() -> dict[str, Any]:
         secret_tokens = _extract_secret_tokens_from_conf(conf_path.read_text(encoding="utf-8"))
 
         # Check /mnt/media_backups/modal_refs mount & statvfs free space
-        refs_p = validate_media_backups_path(MODAL_REFS_MOUNT, label="modal_refs")
+        refs_p = _validate_modal_refs_mount(MODAL_REFS_MOUNT)
         st = os.statvfs(str(task_cache_dir))
         free_gib = round((st.f_bavail * st.f_frsize) / float(1024**3), 2)
 
@@ -1113,7 +1132,7 @@ def _worker_seed_refs_impl(*, ref_subset: str = "all") -> dict[str, Any]:
     if not raw_b64:
         raise RuntimeError(f"Missing {RCLONE_SECRET_ENV_KEY} for ref seeding")
 
-    refs_root = validate_media_backups_path(MODAL_REFS_MOUNT, label="modal_refs")
+    refs_root = _validate_modal_refs_mount(MODAL_REFS_MOUNT)
     refs_root.mkdir(parents=True, exist_ok=True)
     task_cache_dir = Path(f"/mnt/media_backups/modal_seed_{os.getpid()}_{uuid.uuid4().hex[:8]}")
     task_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1535,17 +1554,17 @@ def _build_modal_runtime(rclone_conf_b64: str) -> dict[str, Any]:
             }
         )
         .run_commands(
-            "bwa 2>&1 | grep -q '0.7.19'",
-            "fgumi --version | grep -q '0.9.0'",
-            "samtools --version | head -n 1 | grep -q '1.24'",
-            "minimap2 --version | grep -q '2.31'",
-            "hisat2 --version | head -n 1 | grep -q '2.2.3'",
-            "fasterq-dump --version | grep -q '3.4.1'",
-            "sam-dump --version | grep -q '3.4.1'",
-            "vdb-dump --version | grep -q '3.4.1'",
-            "pigz --version 2>&1 | grep -q '2.8'",
-            "rclone version | head -n 1 | grep -q 'v1.76.0'",
-            "aria2c --version | head -n 1 | grep -q '1.37.0'",
+            "(bwa 2>&1 || true) | grep '0.7.19'",
+            "(fgumi --version 2>&1 || true) | grep '0.9.0'",
+            "(samtools --version 2>&1 || true) | grep 'samtools 1.24'",
+            "(minimap2 --version 2>&1 || true) | grep '2.31'",
+            "(hisat2 --version 2>&1 || true) | grep '2.2.3'",
+            "(fasterq-dump --version 2>&1 || true) | grep '3.4.1'",
+            "(sam-dump --version 2>&1 || true) | grep '3.4.1'",
+            "(vdb-dump --version 2>&1 || true) | grep '3.4.1'",
+            "(pigz --version 2>&1 || true) | grep '2.8'",
+            "(rclone version 2>&1 || true) | grep 'v1.76.0'",
+            "(aria2c --version 2>&1 || true) | grep '1.37.0'",
             "mkdir -p /mnt/media_backups && chmod 0755 /mnt/media_backups",
         )
         .add_local_dir(
@@ -1597,11 +1616,10 @@ def _build_modal_runtime(rclone_conf_b64: str) -> dict[str, Any]:
         include_source=False,
     )
     def fn_seed_refs(ref_subset: str = "all") -> dict[str, Any]:
-        import modal as _m
-        from lib.modal_plane0_burst import MODAL_VOL_NAME as _VN, _worker_seed_refs_impl
+        from lib.modal_plane0_burst import _worker_seed_refs_impl
 
         res = _worker_seed_refs_impl(ref_subset=ref_subset)
-        _m.Volume.from_name(_VN).commit()
+        vol.commit()
         return res
 
     def _make_worker(prof: ModalProfileSpec, fn_name: str):
@@ -1884,46 +1902,43 @@ def run_micro_smoke(cache_dir: Path | str = DEFAULT_CACHE_DIR) -> dict[str, Any]
 
 
 def seed_modal_refs_volume(cache_dir: Path | str = DEFAULT_CACHE_DIR) -> dict[str, Any]:
-    """Seed GRCh38.d1.vd1 + hisat2 + refseq and GRCh38_GIABv3 concurrently into modal_refs Volume."""
+    """Seed GRCh38.d1.vd1 + hisat2 + refseq + GRCh38_GIABv3 atomically in a single Volume v1 writer container."""
     study_root, prestage_dir = resolve_cache_paths(cache_dir)
     spend_ledger = ModalSpendLedger(prestage_dir / DEFAULT_SPEND_LEDGER_REL)
     rclone_b64 = _refresh_and_read_rclone_conf_b64(study_root)
     rt = _build_modal_runtime(rclone_b64)
     t0 = time.monotonic()
     with rt["app"].run():
-        # Run d1vd1+hisat2+refseq and giabv3+bwa_index in parallel on 2 cheap setup_refs containers!
-        c_d1 = rt["fn_seed_refs"].spawn("d1vd1")
-        c_giab = rt["fn_seed_refs"].spawn("giabv3")
-        r_d1 = c_d1.get()
-        r_giab = c_giab.get()
+        # Single writer prevents Modal VOLUME_FS_VERSION_V1 concurrent-commit clobber.
+        r_all = rt["fn_seed_refs"].remote("all")
+    top_entries = sorted({e.path.strip("/") for e in rt["vol"].listdir("/", recursive=False)})
+    required_top = {"GRCh38.d1.vd1", "GRCh38_GIABv3", "hisat2", "ncbi"}
+    missing_top = sorted(required_top - set(top_entries))
+    if missing_top:
+        raise RuntimeError(f"Volume {MODAL_VOL_NAME} missing committed directories after seed: {missing_top} (got {top_entries})")
     wall_sec = time.monotonic() - t0
-    total_metered = 0.0
-    total_ceiling = 0.0
-    for name, r in (("d1vd1", r_d1), ("giabv3", r_giab)):
-        m, c = compute_metered_run_cost_usd(
-            float(r.get("elapsed_sec", wall_sec)),
-            MODAL_PROFILES["setup_refs"],
-            cpu_usage_usec=r.get("cgroup_cpu_usec"),
-            memory_peak_bytes=r.get("cgroup_mem_peak_bytes"),
-        )
-        total_metered += m
-        total_ceiling += c
-        spend_ledger.record(
-            phase="setup-refs",
-            profile="setup_refs",
-            item_ids=[f"ref_{name}"],
-            status="SETUP",
-            elapsed_sec=float(r.get("elapsed_sec", wall_sec)),
-            metered_usd=m,
-            conservative_usd=c,
-        )
+    m, c = compute_metered_run_cost_usd(
+        float(r_all.get("elapsed_sec", wall_sec)),
+        MODAL_PROFILES["setup_refs"],
+        cpu_usage_usec=r_all.get("cgroup_cpu_usec"),
+        memory_peak_bytes=r_all.get("cgroup_mem_peak_bytes"),
+    )
+    spend_ledger.record(
+        phase="setup-refs",
+        profile="setup_refs",
+        item_ids=["ref_all"],
+        status="SETUP",
+        elapsed_sec=float(r_all.get("elapsed_sec", wall_sec)),
+        metered_usd=m,
+        conservative_usd=c,
+    )
     return {
         "ok": True,
-        "d1vd1": r_d1,
-        "giabv3": r_giab,
+        "volume_top_dirs": top_entries,
+        "seed": r_all,
         "wall_sec": round(wall_sec, 2),
-        "metered_usd": round(total_metered, 6),
-        "conservative_usd": round(total_ceiling, 6),
+        "metered_usd": round(m, 6),
+        "conservative_usd": round(c, 6),
     }
 
 
@@ -2042,10 +2057,14 @@ def pull_p1_under_compute_lock(
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
     manifest_path: Path | str = DEFAULT_MANIFEST,
     item_ids: Sequence[str] | None = None,
+    require_compute_lock: bool = True,
 ) -> dict[str, Any]:
     """Restore Modal-produced P1 CRAMs into local prestage/a1_cram under study_compute.lock + media QoS."""
+    if not require_compute_lock and not item_ids:
+        raise ValueError("require_compute_lock=False is only allowed when explicit disjoint item_ids are provided")
     study_root, _ = resolve_cache_paths(cache_dir)
-    with SingleInstanceLock(study_root / "study_compute.lock"):
+    lock_cm = SingleInstanceLock(study_root / "study_compute.lock") if require_compute_lock else contextlib.nullcontext()
+    with lock_cm:
         return restore_pod_items_from_drive(
             pod_id="P1",
             cache_dir=study_root,
@@ -2141,12 +2160,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     sp_run.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
     sp_run.add_argument("--waves", default="wave1,wave2,wave3,wave4")
-    sp_run.add_argument("--local-daemon-disjoint", action="store_true", default=True)
+    sp_run.add_argument("--local-daemon-disjoint", action=argparse.BooleanOptionalAction, default=True)
 
     sp_pull = sub.add_parser("pull-p1")
     sp_pull.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     sp_pull.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
     sp_pull.add_argument("--item-ids", default="")
+    sp_pull.add_argument("--no-compute-lock", dest="require_compute_lock", action="store_false", default=True)
 
     return p
 
@@ -2178,7 +2198,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.subcmd == "pull-p1":
         ids = [x.strip() for x in args.item_ids.split(",") if x.strip()] or None
-        rep = pull_p1_under_compute_lock(cache_dir=args.cache_dir, manifest_path=args.manifest, item_ids=ids)
+        rep = pull_p1_under_compute_lock(
+            cache_dir=args.cache_dir,
+            manifest_path=args.manifest,
+            item_ids=ids,
+            require_compute_lock=bool(args.require_compute_lock),
+        )
         print(json.dumps(rep, indent=2))
         return 0 if rep.get("ok") else 1
     if args.subcmd == "teardown":
