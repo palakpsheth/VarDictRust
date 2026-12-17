@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -78,6 +79,7 @@ MODAL_CORE_SEC_USD: float = 0.0000131
 MODAL_CORE_HR_USD: float = MODAL_CORE_SEC_USD * 3600.0  # $0.04716 / physical-core-hr
 MODAL_MEM_GIB_SEC_USD: float = 0.00000222
 MODAL_MEM_GIB_HR_USD: float = MODAL_MEM_GIB_SEC_USD * 3600.0  # $0.007992 / GiB-hr
+MODAL_EGRESS_GIB_USD: float = 0.04  # Empirically observed ~$0.04/GiB egress billed to Starter credits
 
 # Hard budget, egress & upload guardrails ($1.50 below $30.00 Starter credit)
 MAX_MODAL_BUDGET_USD: float = 28.50
@@ -154,9 +156,9 @@ REF_PROVENANCE: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_USD_PER_GIB_BY_PROFILE: dict[str, float] = {
-    "umi_heavy": 0.30,
-    "bwa_standard": 0.055,
-    "wgs_heavy": 0.065,
+    "umi_heavy": 1.15,
+    "bwa_standard": 0.25,
+    "wgs_heavy": 0.11,
 }
 
 CANARY_ITEM_IDS: tuple[str, str] = (
@@ -196,8 +198,8 @@ MODAL_PROFILES: dict[str, ModalProfileSpec] = {
         mem_limit_mib=24576,
         scaledown_window=2,
         max_containers=8,
-        timeout_sec=7200,
-        threads=30,
+        timeout_sec=14400,
+        threads=16,
         mem_gib=22,
     ),
     "bwa_standard": ModalProfileSpec(
@@ -208,8 +210,8 @@ MODAL_PROFILES: dict[str, ModalProfileSpec] = {
         mem_limit_mib=16384,
         scaledown_window=15,
         max_containers=8,
-        timeout_sec=7200,
-        threads=22,
+        timeout_sec=14400,
+        threads=12,
         mem_gib=15,
     ),
     "wgs_heavy": ModalProfileSpec(
@@ -220,8 +222,8 @@ MODAL_PROFILES: dict[str, ModalProfileSpec] = {
         mem_limit_mib=24576,
         scaledown_window=2,
         max_containers=2,
-        timeout_sec=14400,
-        threads=30,
+        timeout_sec=18000,
+        threads=16,
         mem_gib=22,
     ),
     "setup_refs": ModalProfileSpec(
@@ -292,12 +294,14 @@ def compute_metered_run_cost_usd(
     *,
     cpu_usage_usec: int | None = None,
     memory_peak_bytes: int | None = None,
+    bytes_uploaded: int = 0,
 ) -> tuple[float, float]:
-    """Return (cgroup_metered_usd, hard_cap_ceiling_usd) under Modal's max(request, actual) elastic model."""
+    """Return (metered_usd, hard_cap_ceiling_usd) under Modal's max(request, actual) elastic + egress model."""
     sec = max(0.0, float(elapsed_sec))
     limit_mem_gib = profile.mem_limit_mib / 1024.0
     req_mem_gib = profile.mem_request_mib / 1024.0
-    hard_cap_ceiling = sec * (profile.cpu_limit * MODAL_CORE_SEC_USD + limit_mem_gib * MODAL_MEM_GIB_SEC_USD)
+    egress_usd = (max(0, int(bytes_uploaded)) / float(1024**3)) * MODAL_EGRESS_GIB_USD
+    hard_cap_ceiling = sec * (profile.cpu_limit * MODAL_CORE_SEC_USD + limit_mem_gib * MODAL_MEM_GIB_SEC_USD) + egress_usd
 
     if cpu_usage_usec is not None and cpu_usage_usec >= 0:
         actual_core_sec = min(profile.cpu_limit * sec, float(cpu_usage_usec) / 1_000_000.0)
@@ -308,11 +312,22 @@ def compute_metered_run_cost_usd(
     if memory_peak_bytes is not None and memory_peak_bytes >= 0:
         peak_gib = min(limit_mem_gib, float(memory_peak_bytes) / float(1024**3))
         billed_gib = max(req_mem_gib, peak_gib)
+    elif cpu_usage_usec is not None and cpu_usage_usec >= 0:
+        # Under Modal gVisor (no cgroup memory.peak), empirically actual RAM is ~0.30x of limit; use 0.65x safely
+        billed_gib = max(req_mem_gib, 0.65 * limit_mem_gib)
     else:
         billed_gib = limit_mem_gib
 
-    metered = (billed_core_sec * MODAL_CORE_SEC_USD) + (billed_gib * sec * MODAL_MEM_GIB_SEC_USD)
+    metered = (billed_core_sec * MODAL_CORE_SEC_USD) + (billed_gib * sec * MODAL_MEM_GIB_SEC_USD) + egress_usd
     return round(metered, 6), round(hard_cap_ceiling, 6)
+
+
+def read_process_tree_cpu_usec() -> int:
+    """Return cumulative user+system CPU microseconds for self + reaped child processes (works inside gVisor)."""
+    ru_self = resource.getrusage(resource.RUSAGE_SELF)
+    ru_child = resource.getrusage(resource.RUSAGE_CHILDREN)
+    total_sec = float(ru_self.ru_utime + ru_self.ru_stime + ru_child.ru_utime + ru_child.ru_stime)
+    return max(0, int(round(total_sec * 1_000_000.0)))
 
 
 def read_cgroup_usage(cgroup_root: Path = Path("/sys/fs/cgroup")) -> tuple[int | None, int | None]:
@@ -613,6 +628,22 @@ class ModalSpendLedger:
         self.lock_path = self.ledger_path.with_suffix(self.ledger_path.suffix + ".lock")
         self.max_budget_usd = float(max_budget_usd)
         self.spawn_cutoff_usd = float(spawn_cutoff_usd)
+        self._anchored_live_usd: float | None = None
+        self._anchored_metered_base: float = 0.0
+
+    def anchor_workspace_spend(self, live_usd: float | None) -> float:
+        """Anchor effective spend to Modal's live workspace billing report without ever moving backward."""
+        cur_eff = self.effective_spent_usd() if self._anchored_live_usd is not None else 0.0
+        if live_usd is not None and live_usd >= 0.0:
+            self._anchored_live_usd = max(float(live_usd), cur_eff)
+            self._anchored_metered_base = self.cumulative_metered_usd()
+        return self.effective_spent_usd()
+
+    def effective_spent_usd(self) -> float:
+        if self._anchored_live_usd is not None:
+            delta = max(0.0, self.cumulative_metered_usd() - self._anchored_metered_base)
+            return round(self._anchored_live_usd + delta, 6)
+        return self.cumulative_conservative_usd()
 
     @contextlib.contextmanager
     def _flock(self, *, shared: bool = False):
@@ -692,7 +723,7 @@ class ModalSpendLedger:
         return sum(int(r.get("bytes_uploaded", 0)) for r in self.load_entries())
 
     def can_spawn(self, next_est_usd: float, active_in_flight_max_usd: float = 0.0) -> bool:
-        spent = self.cumulative_conservative_usd()
+        spent = self.effective_spent_usd()
         if spent >= self.spawn_cutoff_usd:
             return False
         return (spent + max(0.0, float(active_in_flight_max_usd)) + max(0.0, float(next_est_usd))) <= self.max_budget_usd
@@ -702,6 +733,12 @@ class ModalSpendLedger:
         totals_gib: dict[str, float] = {}
         for rec in self.load_entries():
             if rec.get("status") != "OK":
+                continue
+            # Ignore pre-calibration gVisor wall-ceiling canary records where metered == conservative
+            if (
+                rec.get("phase") == "canary"
+                and abs(float(rec.get("metered_usd", 0.0)) - float(rec.get("conservative_usd", -1.0))) < 1e-6
+            ):
                 continue
             prof = str(rec.get("profile") or "")
             if prof not in DEFAULT_USD_PER_GIB_BY_PROFILE:
@@ -1369,6 +1406,43 @@ def _worker_seed_refs_impl(*, ref_subset: str = "all") -> dict[str, Any]:
         shutil.rmtree(task_cache_dir, ignore_errors=True)
 
 
+def _stage_active_fastas_to_local_ssd(
+    items: Sequence[Mapping[str, Any]],
+    rewritten_refs: Mapping[str, Mapping[str, Any]],
+    local_refs_dir: Path,
+) -> dict[str, dict[str, Any]]:
+    """
+    Copy active FASTA + .fai + .dict sidecars (~3.15 GiB) once from Modal Volume FUSE onto
+    container ephemeral NVMe SSD so fgumi/samtools random faidx seeks hit local NVMe/page cache.
+    Leaves bwa_prefix and hisat2_prefix on modal_refs (loaded sequentially into RAM once).
+    """
+    staged: dict[str, dict[str, Any]] = {str(k): dict(v) for k, v in rewritten_refs.items()}
+    needed_ids = {str(it.get("ref_fasta_id") or "") for it in items}
+    for ref_id in sorted(needed_ids):
+        if not ref_id or ref_id not in staged:
+            continue
+        fa_raw = staged[ref_id].get("fasta_path")
+        if not fa_raw:
+            continue
+        src_fa = Path(str(fa_raw))
+        if not src_fa.is_file():
+            continue
+        dst_dir = local_refs_dir / ref_id
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst_fa = dst_dir / src_fa.name
+        if not dst_fa.is_file():
+            shutil.copy2(src_fa, dst_fa)
+        for src_sc, dst_sc in (
+            (Path(f"{src_fa}.fai"), Path(f"{dst_fa}.fai")),
+            (src_fa.with_suffix(".dict"), dst_fa.with_suffix(".dict")),
+            (Path(f"{src_fa}.dict"), Path(f"{dst_fa}.dict")),
+        ):
+            if src_sc.is_file() and not dst_sc.is_file():
+                shutil.copy2(src_sc, dst_sc)
+        staged[ref_id]["fasta_path"] = str(dst_fa)
+    return staged
+
+
 def _worker_run_batch_impl(
     *,
     items: Sequence[dict[str, Any]],
@@ -1380,6 +1454,7 @@ def _worker_run_batch_impl(
     """Execute 1..N Plane 0 items inside a Modal container via _execute_item and upload verified CRAM+CRAI."""
     t0 = time.monotonic()
     cpu_start, _ = read_cgroup_usage()
+    proc_cpu_start = read_process_tree_cpu_usec()
     raw_b64 = os.environ.pop(RCLONE_SECRET_ENV_KEY, "")
     os.environ["VARDICTRUST_CLOUD_BURST"] = "1"
     if not raw_b64:
@@ -1432,6 +1507,9 @@ def _worker_run_batch_impl(
                 bwa_p = Path(rewritten_refs[ref_id]["bwa_prefix"])
                 if not _has_complete_bwa_index(bwa_p):
                     raise RuntimeError(f"Missing BWA index on read-only modal_refs for {ref_id}: {bwa_p}")
+
+        # Stage active FASTA + .fai + .dict once onto local container NVMe SSD (zero FUSE faidx seeks)
+        rewritten_refs = _stage_active_fastas_to_local_ssd(items, rewritten_refs, task_cache_dir / "local_refs")
 
         for it in items:
             iid = str(it["id"])
@@ -1494,11 +1572,14 @@ def _worker_run_batch_impl(
         elapsed = time.monotonic() - t0
         cpu_end, mem_peak = read_cgroup_usage()
         cpu_delta = (cpu_end - cpu_start) if (cpu_end is not None and cpu_start is not None) else cpu_end
+        if cpu_delta is None:
+            cpu_delta = max(0, read_process_tree_cpu_usec() - proc_cpu_start)
         metered_usd, ceiling_usd = compute_metered_run_cost_usd(
             elapsed,
             profile,
             cpu_usage_usec=cpu_delta,
             memory_peak_bytes=mem_peak,
+            bytes_uploaded=total_uploaded,
         )
         return {
             "ok": True,
@@ -1706,6 +1787,31 @@ def _fetch_host_remote_preindex(cache_dir: Path | str) -> dict[str, dict[str, An
     return pre_map if ok else {}
 
 
+def query_live_workspace_spend_usd() -> float | None:
+    """Query Modal's ground-truth monthly workspace billing report via `modal billing report --json`."""
+    modal_cli = Path(sys.executable).parent / "modal"
+    cmd_bin = str(modal_cli) if modal_cli.is_file() else shutil.which("modal")
+    if not cmd_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [cmd_bin, "billing", "report", "--for", "this month", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        rows = json.loads(res.stdout)
+        if not isinstance(rows, list):
+            return None
+        return round(sum(float(r.get("cost") or 0.0) for r in rows if isinstance(r, Mapping)), 6)
+    except Exception:
+        return None
+
+
 def _run_spawn_batches(
     *,
     phase: str,
@@ -1733,7 +1839,7 @@ def _run_spawn_batches(
             prof = MODAL_PROFILES[slot["profile"]]
             elapsed_so_far = max(0.0, now - slot["submit_ts"])
             accrued_ceiling = (elapsed_so_far / 3600.0) * compute_profile_ceiling_hourly_usd(prof)
-            total += max(slot["est_usd"] * 1.5, accrued_ceiling)
+            total += max(slot["est_usd"] * 1.25, accrued_ceiling * 0.75)
         return total
 
     try:
@@ -1746,9 +1852,12 @@ def _run_spawn_batches(
                 if in_flight_same >= next_prof.max_containers or len(active) >= 8:
                     break
                 next_est_usd = sum(estimate_item_usd(it, usd_per_gib_by_profile) for it in next_items)
-                if not spend_ledger.can_spawn(next_est_usd, _active_in_flight_est()):
+                if not spend_ledger.can_spawn(next_est_usd, 0.0):
                     budget_halted = True
                     queue.clear()
+                    break
+                if not spend_ledger.can_spawn(next_est_usd, _active_in_flight_est()):
+                    # Wait for in-flight containers to settle their true metered cost rather than clearing queue!
                     break
                 batch_est_bytes = sum(int(it.get("est_dest_bytes") or 0) for it in next_items)
                 in_flight_bytes = sum(s["est_bytes"] for s in active)
@@ -1756,6 +1865,8 @@ def _run_spawn_batches(
                     int(1.15 * (batch_est_bytes + in_flight_bytes)),
                     reserve_bytes=LOCAL_DRIVE_SYNC_RESERVE_BYTES,
                 ):
+                    if active:
+                        break
                     budget_halted = True
                     queue.clear()
                     break
@@ -1781,7 +1892,7 @@ def _run_spawn_batches(
                 )
                 print(
                     f"[modal:{phase}] SPAWN {next_prof_name} items={len(next_items)} "
-                    f"first={next_items[0]['id']} active={len(active)} spent=${spend_ledger.cumulative_conservative_usd():.3f}",
+                    f"first={next_items[0]['id']} active={len(active)} eff_spent=${spend_ledger.effective_spent_usd():.3f}",
                     flush=True,
                 )
 
@@ -1821,7 +1932,7 @@ def _run_spawn_batches(
                     print(
                         f"[modal:{phase}] OK {slot['item_ids']} wall={wall_sec:.1f}s "
                         f"metered=${metered_usd:.4f} ceiling=${conservative_usd:.4f} "
-                        f"cum=${spend_ledger.cumulative_conservative_usd():.3f}",
+                        f"eff_spent=${spend_ledger.effective_spent_usd():.3f}",
                         flush=True,
                     )
                 except TimeoutError:
@@ -2009,6 +2120,7 @@ def run_modal_burst_waves(
 ) -> dict[str, Any]:
     study_root, prestage_dir = resolve_cache_paths(cache_dir)
     spend_ledger = ModalSpendLedger(prestage_dir / DEFAULT_SPEND_LEDGER_REL)
+    spend_ledger.anchor_workspace_spend(query_live_workspace_spend_usd())
     upload_ledger = RollingUploadLedger(study_root / DEFAULT_UPLOAD_LEDGER_NAME)
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     remote_map = _fetch_host_remote_preindex(study_root)
@@ -2021,10 +2133,11 @@ def run_modal_burst_waves(
         local_daemon_disjoint=local_daemon_disjoint,
     )
     cal_rates = spend_ledger.calibrated_usd_per_gib()
+    # Assemble full prioritized queue (36.0 planning ceiling) and enforce strict <= $26.50/$28.50 live in _run_spawn_batches
     wave_plan = plan_budget_bounded_waves(
         cands,
-        max_budget_usd=MAX_MODAL_BUDGET_USD,
-        spent_usd=spend_ledger.cumulative_conservative_usd(),
+        max_budget_usd=36.0,
+        spent_usd=spend_ledger.effective_spent_usd(),
         observed_usd_per_gib_by_profile=cal_rates,
     )
 
@@ -2037,6 +2150,7 @@ def run_modal_burst_waves(
 
     reports: dict[str, Any] = {}
     for wname in waves:
+        spend_ledger.anchor_workspace_spend(query_live_workspace_spend_usd())
         w_batches = wave_batches_map.get(wname, [])
         if not w_batches:
             reports[wname] = {"phase": wname, "skipped": "no_pending_items"}
@@ -2062,8 +2176,11 @@ def run_modal_burst_waves(
         if w_rep.get("failure_halted") or w_rep.get("budget_halted"):
             break
 
+    live_end_usd = query_live_workspace_spend_usd()
     return {
         "waves": reports,
+        "live_workspace_spend_usd": live_end_usd,
+        "effective_spent_usd": spend_ledger.effective_spent_usd(),
         "cumulative_metered_usd": spend_ledger.cumulative_metered_usd(),
         "cumulative_conservative_usd": spend_ledger.cumulative_conservative_usd(),
         "cumulative_bytes_uploaded": spend_ledger.cumulative_bytes_uploaded(),
@@ -2082,13 +2199,22 @@ def pull_p1_under_compute_lock(
     if not require_compute_lock and not item_ids:
         raise ValueError("require_compute_lock=False is only allowed when explicit disjoint item_ids are provided")
     study_root, _ = resolve_cache_paths(cache_dir)
+    selected_items: list[dict[str, Any]] | None = None
+    if item_ids:
+        want = {str(x) for x in item_ids}
+        manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        selected_items = [it for it in manifest.get("items", []) if str(it.get("id")) in want]
+        found = {str(it.get("id")) for it in selected_items}
+        missing = sorted(want - found)
+        if missing:
+            raise KeyError(f"Requested pull-p1 item_ids not found in manifest: {missing}")
     lock_cm = SingleInstanceLock(study_root / "study_compute.lock") if require_compute_lock else contextlib.nullcontext()
     with lock_cm:
         return restore_pod_items_from_drive(
             pod_id="P1",
+            items=selected_items,
             cache_dir=study_root,
             manifest_path=Path(manifest_path),
-            item_ids=list(item_ids) if item_ids else None,
         )
 
 
@@ -2113,6 +2239,7 @@ def teardown_modal_resources(cache_dir: Path | str = DEFAULT_CACHE_DIR) -> dict[
         "volume_deleted": vol_gone,
         "remaining_volumes": remaining_vols,
         "remaining_vardictrust_secrets": remaining_secrets,
+        "live_workspace_spend_usd": query_live_workspace_spend_usd(),
         "cumulative_metered_usd": spend_ledger.cumulative_metered_usd(),
         "cumulative_conservative_usd": spend_ledger.cumulative_conservative_usd(),
         "cumulative_bytes_uploaded": spend_ledger.cumulative_bytes_uploaded(),

@@ -79,6 +79,8 @@ from lib.modal_plane0_burst import (  # noqa: E402
     SPAWN_CUTOFF_BUDGET_USD,
     ModalSpendLedger,
     _resolve_downloaded_d1vd1_fasta,
+    _run_spawn_batches,
+    _stage_active_fastas_to_local_ssd,
     _validate_modal_refs_mount,
     build_parser,
     cloud_unthrottled_qos_probe,
@@ -185,17 +187,21 @@ def test_pricing_profiles_and_reference_provenance_match_assets_tsv() -> None:
     umi = MODAL_PROFILES["umi_heavy"]
     assert (umi.cpu_request, umi.cpu_limit) == (2.0, 16.0)
     assert (umi.mem_request_mib, umi.mem_limit_mib) == (6144, 24576)
-    assert umi.timeout_sec == 7200
+    assert umi.timeout_sec == 14400
+    assert umi.threads == 16
 
     bwa = MODAL_PROFILES["bwa_standard"]
     assert (bwa.cpu_request, bwa.cpu_limit) == (2.0, 12.0)
     assert (bwa.mem_request_mib, bwa.mem_limit_mib) == (4096, 16384)
     assert bwa.scaledown_window == 15
+    assert bwa.timeout_sec == 14400
+    assert bwa.threads == 12
 
     wgs = MODAL_PROFILES["wgs_heavy"]
     assert (wgs.cpu_request, wgs.cpu_limit) == (2.0, 16.0)
     assert (wgs.mem_request_mib, wgs.mem_limit_mib) == (8192, 24576)
-    assert wgs.timeout_sec == 14400
+    assert wgs.timeout_sec == 18000
+    assert wgs.threads == 16
 
     # Elastic billing math: 1h on umi_heavy with 1.0 core actual & 4 GiB peak -> billed at (2.0 core, 6 GiB)
     metered, ceiling = compute_metered_run_cost_usd(
@@ -528,3 +534,114 @@ def test_resolve_downloaded_d1vd1_fasta_handles_plain_fasta_and_targz(
     giab_urls = REF_PROVENANCE["GRCh38_GIABv3"]["fasta_gz_urls"]
     assert giab_urls[0].startswith("https://ftp-trace.ncbi.nlm.nih.gov/")
     assert giab_urls[1].startswith("https://ftp.ncbi.nlm.nih.gov/")
+
+
+def test_billing_anchor_nonclearing_inflight_wait_and_local_ssd_fasta_staging(
+    modal_env: dict[str, pathlib.Path],
+) -> None:
+    """Verify live billing anchor, non-clearing in-flight spawn throttling, and local SSD fasta staging."""
+    # 1. Billing anchor reconciles uncalibrated canary ceiling down to live workspace spend and tracks new deltas
+    spend_p = modal_env["prestage_dir"] / "logs" / "anchor_spend.jsonl"
+    ledger = ModalSpendLedger(spend_p, max_budget_usd=10.0, spawn_cutoff_usd=8.5)
+    ledger.record(
+        phase="canary",
+        profile="umi_heavy",
+        item_ids=["P1_CANARY"],
+        status="OK",
+        elapsed_sec=3600.0,
+        metered_usd=2.50,
+        conservative_usd=2.50,
+        bytes_uploaded=1024**3,
+    )
+    assert ledger.effective_spent_usd() == pytest.approx(2.50)
+    # Pre-fix canary record (metered == conservative) is ignored by calibrated_usd_per_gib
+    assert ledger.calibrated_usd_per_gib()["umi_heavy"] == pytest.approx(1.15)
+
+    # Anchoring to live $1.85 lowers effective spend and never moves backward on lagged lower report
+    assert ledger.anchor_workspace_spend(1.85) == pytest.approx(1.85)
+    ledger.record(
+        phase="wave1",
+        profile="umi_heavy",
+        item_ids=["P1_W1"],
+        status="OK",
+        elapsed_sec=1800.0,
+        metered_usd=0.80,
+        conservative_usd=1.20,
+        bytes_uploaded=1024**3,
+    )
+    assert ledger.effective_spent_usd() == pytest.approx(2.65)
+    assert ledger.anchor_workspace_spend(2.10) == pytest.approx(2.65)
+
+    # 2. _run_spawn_batches waits for active container instead of clearing queue when in-flight headroom is tight
+    spawned_ids: list[str] = []
+
+    class _FakeCall:
+        def __init__(self, iid: str) -> None:
+            self.iid = iid
+            self.polls = 0
+
+        def get(self, timeout: float = 0.5) -> dict:
+            self.polls += 1
+            if self.polls == 1:
+                raise TimeoutError()
+            return {
+                "ok": True,
+                "items": [{"id": self.iid, "remote_cram": f"r:{self.iid}", "bytes_uploaded": 1000}],
+                "bytes_uploaded": 1000,
+                "metered_usd": 1.0,
+                "ceiling_usd": 1.5,
+            }
+
+        def cancel(self) -> None:
+            pass
+
+    class _FakeWorker:
+        def spawn(self, items, *_args):
+            iid = items[0]["id"]
+            spawned_ids.append(iid)
+            return _FakeCall(iid)
+
+    tight_ledger = ModalSpendLedger(modal_env["prestage_dir"] / "logs" / "tight_spend.jsonl", max_budget_usd=6.0, spawn_cutoff_usd=5.5)
+    tight_ledger.anchor_workspace_spend(1.0)
+    up_ledger = RollingUploadLedger(modal_env["cache_dir"] / "tight_up.jsonl")
+    batches = [
+        ("bwa_standard", [{"id": f"P1_ITEM_{i}", "pod_id": "P1", "transform_recipe": "SRA_STREAM_BWA_CRAM", "est_dest_bytes": 10 * (1024**3)}])
+        for i in range(3)
+    ]
+    # Each item est_usd = 10 * 0.25 = $2.50 -> 1.25x in-flight = $3.125.
+    # At t=0 spent=$1.0: item0 spawns ($1.0 + $2.50 <= $6.0), item1 waits ($1.0 + $3.125 + $2.50 = $6.625 > $6.0).
+    # After item0 settles at actual $1.0 (spent=$2.0), item1 spawns ($2.0 + $2.50 <= $6.0), then item2 spawns ($3.0 + $2.50 <= $6.0)!
+    rep = _run_spawn_batches(
+        phase="wave2",
+        batches=batches,
+        manifest_references={},
+        workers={"bwa_standard": _FakeWorker()},
+        spend_ledger=tight_ledger,
+        upload_ledger=up_ledger,
+        usd_per_gib_by_profile={"bwa_standard": 0.25},
+    )
+    assert rep["completed_items"] == 3
+    assert rep["budget_halted"] is False
+    assert spawned_ids == ["P1_ITEM_0", "P1_ITEM_1", "P1_ITEM_2"]
+
+    # 3. _stage_active_fastas_to_local_ssd copies real FASTA + .fai + .dict and keeps bwa_prefix on modal_refs
+    vol_dir = modal_env["root"] / "fake_vol" / "GRCh38.d1.vd1"
+    vol_dir.mkdir(parents=True)
+    src_fa = vol_dir / "GRCh38.d1.vd1.fa"
+    with open(VARDICTJAVA_HS38DH_FA, "rb") as fh:
+        src_fa.write_bytes(fh.read(2048))
+    pathlib.Path(f"{src_fa}.fai").write_text("chr1\t2000\t6\t60\t61\n", encoding="utf-8")
+    src_fa.with_suffix(".dict").write_text("@HD\tVN:1.6\n", encoding="utf-8")
+    refs = {
+        "GRCh38.d1.vd1": {
+            "fasta_path": str(src_fa),
+            "bwa_prefix": str(src_fa),
+            "hisat2_prefix": str(modal_env["root"] / "fake_vol" / "hisat2" / "genome"),
+        }
+    }
+    local_dir = modal_env["root"] / "local_ssd_refs"
+    staged = _stage_active_fastas_to_local_ssd([{"id": "X", "ref_fasta_id": "GRCh38.d1.vd1"}], refs, local_dir)
+    dst_fa = pathlib.Path(staged["GRCh38.d1.vd1"]["fasta_path"])
+    assert dst_fa.parent == local_dir / "GRCh38.d1.vd1"
+    assert dst_fa.is_file() and pathlib.Path(f"{dst_fa}.fai").is_file() and dst_fa.with_suffix(".dict").is_file()
+    assert staged["GRCh38.d1.vd1"]["bwa_prefix"] == str(src_fa)
