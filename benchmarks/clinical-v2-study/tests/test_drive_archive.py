@@ -46,6 +46,7 @@ VARDICTJAVA_172T_BAM = (
     / "172T_S8.final.chr1_sliced_SOOBE.bam"
 )
 VARDICTJAVA_HS38DH_FA = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hs38DH.fa"
+VARDICTJAVA_HS37D5_FA = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hs37d5.fa"
 
 from lib._conveyor import (  # noqa: E402
     APPEND_DECOYS_SIDECARS,
@@ -359,12 +360,21 @@ def test_post_action_sidecar_bundles_roundtrip_and_pass_verify_on_restore(
         },
     }
 
+    # Real-data provenance: slice real human sequence from git-tracked VarDictJava/testdata/fastas/hs37d5.fa
+    assert VARDICTJAVA_HS37D5_FA.is_file(), f"Missing real hs37d5 FASTA: {VARDICTJAVA_HS37D5_FA}"
+    real_hs37_contig_bytes = subprocess.check_output(
+        [str(SAMTOOLS_BIN), "faidx", str(VARDICTJAVA_HS37D5_FA), "1:1-1000"]
+    )
+    real_hs37_contig_clean = b">1\n" + b"".join(real_hs37_contig_bytes.splitlines(keepends=True)[1:])
+
     # 1. append_is_decoys: FASTA + all 6 APPEND_DECOYS_SIDECARS (.fai, .amb, .ann, .bwt, .pac, .sa)
     decoy_dest = prestage_dir / "static" / "ref" / "GRCh38.d1.vd1_plus_IS_decoys.fa"
     decoy_dest.parent.mkdir(parents=True, exist_ok=True)
-    decoy_dest.write_text(">chr1\nACGTACGT\n>IS_SpikeIn_1\nTGCATGCA\n", encoding="ascii")
+    decoy_dest.write_bytes(real_hs37_contig_clean)
+    subprocess.check_call([str(SAMTOOLS_BIN), "faidx", str(decoy_dest)])
     for ext in APPEND_DECOYS_SIDECARS:
-        pathlib.Path(f"{decoy_dest}{ext}").write_bytes(f"sidecar-{ext}".encode("ascii"))
+        if ext != ".fai":
+            pathlib.Path(f"{decoy_dest}{ext}").write_bytes(f"sidecar-{ext}".encode("ascii"))
     decoy_item = {
         "id": "P0_GRCh38_d1vd1_plus_IS_decoys_fa",
         "pod_id": "P0",
@@ -376,10 +386,11 @@ def test_post_action_sidecar_bundles_roundtrip_and_pass_verify_on_restore(
 
     # 2. gunzip_faidx: uncompressed .fa + .fai + .dict + .fa.dict (and also test .fa.gz variant)
     hs37_dest = prestage_dir / "static" / "ref" / "hs37d5.fa"
-    hs37_dest.write_text(">1\nACGTACGT\n", encoding="ascii")
-    pathlib.Path(f"{hs37_dest}.fai").write_text("1\t8\t3\t8\t9\n", encoding="ascii")
-    hs37_dest.with_suffix(".dict").write_text("@HD\tVN:1.6\n@SQ\tSN:1\tLN:8\n", encoding="ascii")
-    pathlib.Path(f"{hs37_dest}.dict").write_text("@HD\tVN:1.6\n@SQ\tSN:1\tLN:8\n", encoding="ascii")
+    hs37_dest.write_bytes(real_hs37_contig_clean)
+    subprocess.check_call([str(SAMTOOLS_BIN), "faidx", str(hs37_dest)])
+    real_dict_txt = subprocess.check_output([str(SAMTOOLS_BIN), "dict", str(hs37_dest)], text=True)
+    hs37_dest.with_suffix(".dict").write_text(real_dict_txt, encoding="utf-8")
+    pathlib.Path(f"{hs37_dest}.dict").write_text(real_dict_txt, encoding="utf-8")
     gunzip_item = {
         "id": "P0_hs37d5_fa_uncompressed",
         "pod_id": "P0",
@@ -392,11 +403,11 @@ def test_post_action_sidecar_bundles_roundtrip_and_pass_verify_on_restore(
     # 2b. gunzip_faidx (.fa.gz dest variant): .fa.gz + uncompressed .fa + .fai + .dict
     gz_dest = prestage_dir / "static" / "ref" / "hs37d5_gz.fa.gz"
     with gzip.open(gz_dest, "wb") as gfh:
-        gfh.write(b">1\nACGTACGT\n")
+        gfh.write(real_hs37_contig_clean)
     gz_uncomp = prestage_dir / "static" / "ref" / "hs37d5_gz.fa"
-    gz_uncomp.write_text(">1\nACGTACGT\n", encoding="ascii")
-    pathlib.Path(f"{gz_uncomp}.fai").write_text("1\t8\t3\t8\t9\n", encoding="ascii")
-    gz_uncomp.with_suffix(".dict").write_text("@HD\tVN:1.6\n@SQ\tSN:1\tLN:8\n", encoding="ascii")
+    gz_uncomp.write_bytes(real_hs37_contig_clean)
+    subprocess.check_call([str(SAMTOOLS_BIN), "faidx", str(gz_uncomp)])
+    gz_uncomp.with_suffix(".dict").write_text(real_dict_txt, encoding="utf-8")
     gunzip_gz_item = {
         "id": "P0_hs37d5_fa_gz_variant",
         "pod_id": "P0",
@@ -1897,6 +1908,108 @@ def test_archive_preindex_skips_already_uploaded_with_zero_per_file_stats(
     assert len(rep2["archived"]) == 0
     assert list_calls == 1
     assert stat_calls == 0
+
+
+def test_rolling_upload_ledger_flock_and_atomic_try_reserve_or_check(
+    drive_env: dict[str, pathlib.Path],
+) -> None:
+    """RollingUploadLedger acquires companion flock lockfile and enforces atomic reserve checks."""
+    cache_dir = drive_env["cache_dir"]
+    ledger_p = cache_dir / "drive_upload_ledger.jsonl"
+    ledger = RollingUploadLedger(ledger_p, max_daily_bytes=100 * (1024**3))
+    now = 1_800_000_000.0
+
+    assert ledger.try_reserve_or_check(40 * (1024**3), reserve_bytes=50 * (1024**3), now_epoch=now) is True
+    assert ledger.try_reserve_or_check(60 * (1024**3), reserve_bytes=50 * (1024**3), now_epoch=now) is False
+
+    ledger.record_upload(
+        "P1_C06D1_QGN1_SampleC_SRR13224712",
+        "vardictrust_gdrive:clinical-v2-study/prestage/a1_cram/C06-D1_QGN1_SampleC_SRR13224712.cram",
+        40 * (1024**3),
+        tier=1,
+        now_epoch=now,
+    )
+    lock_p = ledger_p.with_suffix(ledger_p.suffix + ".lock")
+    assert lock_p.exists()
+    assert ledger.try_reserve_or_check(10 * (1024**3), reserve_bytes=50 * (1024**3), now_epoch=now) is True
+    assert ledger.try_reserve_or_check(11 * (1024**3), reserve_bytes=50 * (1024**3), now_epoch=now) is False
+
+
+def test_archive_preindex_miss_reprobes_remote_file_info_and_avoids_duplicate_upload(
+    drive_env: dict[str, pathlib.Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    When a concurrent Modal worker uploads an artifact after preindex_map was snapshotted,
+    archive_pod_items_to_drive re-checks _remote_file_info on preindex_map misses and skips upload.
+    Real-data provenance: uses git-tracked VarDictJava 172T_S8 CRAM 3.1 + hs38DH contig 1.
+    """
+    import lib.drive_archive as da
+
+    cache_dir = drive_env["cache_dir"]
+    prestage_dir = drive_env["prestage_dir"]
+    rclone_conf = drive_env["rclone_conf"]
+    cram_src, crai_src, ref_fa, m5 = _prepare_real_172t_cram(drive_env["root"] / "midpass_172t")
+    dest_cram = prestage_dir / "a1_cram" / "C06-D1_QGN1_SampleC_SRR13224712.cram"
+    dest_cram.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cram_src, dest_cram)
+    shutil.copy2(crai_src, pathlib.Path(f"{dest_cram}.crai"))
+
+    # Simulate Modal already having uploaded both files remotely, while preindex_map returns empty (stale snapshot)
+    remote_a1 = drive_env["remote_backing"] / DEFAULT_REMOTE_PREFIX / "prestage" / "a1_cram"
+    remote_a1.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(dest_cram, remote_a1 / dest_cram.name)
+    shutil.copy2(pathlib.Path(f"{dest_cram}.crai"), remote_a1 / f"{dest_cram.name}.crai")
+
+    manifest_p = drive_env["root"] / "manifest_midpass.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "references": {
+                    "GRCh38.d1.vd1": {
+                        "fasta_path": str(ref_fa),
+                        "expected_sq_md5_subset": {"1": m5},
+                    }
+                },
+                "items": [
+                    {
+                        "id": "P1_C06D1_QGN1_SampleC_SRR13224712",
+                        "pod_id": "P1",
+                        "transform_recipe": "SRA_FGUMI_SIMPLEX_CRAM",
+                        "dest": "a1_cram/C06-D1_QGN1_SampleC_SRR13224712.cram",
+                        "ref_fasta_id": "GRCh38.d1.vd1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(da, "_list_remote_files_recursive", lambda *a, **k: (True, {}))
+    stat_calls = 0
+    orig_stat = da._remote_file_info
+
+    def spy_stat(*a, **k):
+        nonlocal stat_calls
+        stat_calls += 1
+        return orig_stat(*a, **k)
+
+    monkeypatch.setattr(da, "_remote_file_info", spy_stat)
+
+    rep = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=manifest_p,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=lambda: _make_snapshot(),
+        ignore_blackout=True,
+    )
+    assert rep["ok"] is True
+    assert len(rep["archived"]) == 0
+    assert len(rep["already_archived"]) == 1
+    assert stat_calls == 2  # .cram + .crai re-checked on stale preindex_map miss
+
 
 
 

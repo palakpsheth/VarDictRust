@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import contextlib
 import dataclasses
 import datetime
+import fcntl
 import hashlib
 import json
 import math
@@ -881,10 +883,24 @@ class RollingUploadLedger:
         window_sec: float = DAILY_UPLOAD_WINDOW_SEC,
     ) -> None:
         self.ledger_path = validate_media_backups_path(ledger_path, label="upload_ledger_path")
+        self.lock_path = self.ledger_path.with_suffix(self.ledger_path.suffix + ".lock")
         self.max_daily_bytes = max(0, int(max_daily_bytes))
         self.window_sec = max(1.0, float(window_sec))
 
-    def load_entries(self) -> list[dict[str, Any]]:
+    @contextlib.contextmanager
+    def _flock(self, *, shared: bool = False):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _load_entries_unlocked(self) -> list[dict[str, Any]]:
         if not self.ledger_path.is_file():
             return []
         entries: list[dict[str, Any]] = []
@@ -901,11 +917,11 @@ class RollingUploadLedger:
                     entries.append(rec)
         return entries
 
-    def uploaded_bytes_in_window(self, now_epoch: float | None = None) -> int:
+    def _uploaded_bytes_in_window_unlocked(self, now_epoch: float | None = None) -> int:
         now = time.time() if now_epoch is None else float(now_epoch)
         cutoff = now - self.window_sec
         total = 0
-        for rec in self.load_entries():
+        for rec in self._load_entries_unlocked():
             try:
                 ts = float(rec.get("timestamp", 0.0))
                 b = int(rec.get("bytes_uploaded", 0))
@@ -915,6 +931,14 @@ class RollingUploadLedger:
                 total += b
         return total
 
+    def load_entries(self) -> list[dict[str, Any]]:
+        with self._flock(shared=True):
+            return self._load_entries_unlocked()
+
+    def uploaded_bytes_in_window(self, now_epoch: float | None = None) -> int:
+        with self._flock(shared=True):
+            return self._uploaded_bytes_in_window_unlocked(now_epoch)
+
     def remaining_bytes(self, now_epoch: float | None = None) -> int:
         return max(0, self.max_daily_bytes - self.uploaded_bytes_in_window(now_epoch))
 
@@ -923,6 +947,20 @@ class RollingUploadLedger:
         if need == 0:
             return True
         return need <= self.remaining_bytes(now_epoch)
+
+    def try_reserve_or_check(
+        self,
+        needed_bytes: int,
+        *,
+        reserve_bytes: int = 0,
+        now_epoch: float | None = None,
+    ) -> bool:
+        need = max(0, int(needed_bytes))
+        res = max(0, int(reserve_bytes))
+        with self._flock(shared=False):
+            used = self._uploaded_bytes_in_window_unlocked(now_epoch)
+            rem = max(0, self.max_daily_bytes - used)
+            return (need + res) <= rem
 
     def record_upload(
         self,
@@ -942,10 +980,11 @@ class RollingUploadLedger:
             "tier": int(tier),
         }
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.ledger_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        with self._flock(shared=False):
+            with open(self.ledger_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
         return rec
 
     def state(self, now_epoch: float | None = None) -> UploadQuotaState:
@@ -1416,6 +1455,13 @@ def archive_pod_items_to_drive(
             if not dry_run:
                 if preindex_ok:
                     info = preindex_map.get(rel_posix)
+                    if info is None:
+                        info = _remote_file_info(
+                            remote_target,
+                            rclone_bin=rc_bin,
+                            rclone_config=conf_path,
+                            env=run_env,
+                        )
                 else:
                     info = _remote_file_info(
                         remote_target,

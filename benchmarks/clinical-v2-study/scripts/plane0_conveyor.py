@@ -983,6 +983,20 @@ def solve_study_network_qos(snap: MediaQoSSnapshot) -> StudyNetworkQoSBudget:
         )
 
     if snap.minimal_mode_active:
+        if os.environ.get("VARDICTRUST_CLOUD_BURST") == "1":
+            return StudyNetworkQoSBudget(
+                tier="minimal_sprint",
+                download_mb_s=500,
+                upload_kib_s=524288,
+                rclone_bwlimit="off",
+                max_connections=8,
+                rclone_transfers=4,
+                rclone_checkers=8,
+                rclone_tpslimit=4.0,
+                samtools_threads=8,
+                defer_heavy_io=False,
+                reason="cloud_burst_unthrottled",
+            )
         return StudyNetworkQoSBudget(
             tier="minimal_sprint",
             download_mb_s=50,
@@ -3025,7 +3039,9 @@ def download_single_url(
 
     try:
         if url.startswith("gs://"):
-            if initial_budget.tier == "minimal_sprint":
+            if initial_budget.tier == "minimal_sprint" and shutil.which(
+                "gsutil", path=(env or os.environ).get("PATH")
+            ):
                 gsutil = _resolve_tool("gsutil", env)
                 res = sup.run([gsutil, "-q", "cp", url, str(part_path)], env=env)
                 if res.returncode == 0 and part_path.exists():
@@ -4532,7 +4548,11 @@ def _execute_item(
                         else max(1, min(4, int(budget.samtools_threads)))
                     )
                     extra_x = f"-x {shlex.quote(str(strip_tags))} " if strip_tags else ""
-                    if u.startswith("gs://") and budget.tier == "minimal_sprint":
+                    if (
+                        u.startswith("gs://")
+                        and budget.tier == "minimal_sprint"
+                        and shutil.which("gsutil", path=(env or os.environ).get("PATH"))
+                    ):
                         src_stream = f"{shlex.quote(_resolve_tool('gsutil', env))} cat {shlex.quote(u)}"
                     else:
                         stream_u = normalize_gcs_to_https_url(u)
