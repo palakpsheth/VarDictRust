@@ -32,6 +32,7 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import tarfile
 import uuid
 
 import pytest
@@ -77,6 +78,7 @@ from lib.modal_plane0_burst import (  # noqa: E402
     REF_PROVENANCE,
     SPAWN_CUTOFF_BUDGET_USD,
     ModalSpendLedger,
+    _resolve_downloaded_d1vd1_fasta,
     _validate_modal_refs_mount,
     build_parser,
     cloud_unthrottled_qos_probe,
@@ -484,3 +486,45 @@ def test_validate_modal_refs_mount_accepts_modal_volume_symlink_only_in_cloud_bu
     assert args_no.local_daemon_disjoint is False
     args_pull = build_parser().parse_args(["pull-p1", "--item-ids", "P1_A", "--no-compute-lock"])
     assert args_pull.require_compute_lock is False
+
+
+def test_resolve_downloaded_d1vd1_fasta_handles_plain_fasta_and_targz(
+    modal_env: dict[str, pathlib.Path],
+) -> None:
+    """Verify GRCh38.d1.vd1.fa payload resolver handles plain FASTA, gzipped tarballs, and rejects garbage."""
+    assert VARDICTJAVA_HS38DH_FA.is_file(), f"Missing real reference fixture: {VARDICTJAVA_HS38DH_FA}"
+    with open(VARDICTJAVA_HS38DH_FA, "rb") as fh:
+        real_fa_slice = fh.read(4096)
+    assert real_fa_slice.startswith(b">")
+
+    # 1. Plain uncompressed FASTA (NCBI FTP live behavior)
+    dl_plain = modal_env["root"] / "d1.fa.download"
+    dl_plain.write_bytes(real_fa_slice)
+    ext_plain = modal_env["root"] / "ext_plain"
+    out_plain = _resolve_downloaded_d1vd1_fasta(dl_plain, ext_plain, min_bytes=100)
+    assert out_plain.is_file()
+    assert out_plain.read_bytes() == real_fa_slice
+    assert not dl_plain.exists()
+
+    # 2. Gzipped tarball containing *.fa (legacy mirror behavior)
+    src_fa = modal_env["root"] / "GRCh38.d1.vd1.fa"
+    src_fa.write_bytes(real_fa_slice)
+    dl_tgz = modal_env["root"] / "d1.fa.tar.gz"
+    with tarfile.open(dl_tgz, "w:gz") as tf:
+        tf.add(src_fa, arcname="GRCh38.d1.vd1.fa")
+    ext_tgz = modal_env["root"] / "ext_tgz"
+    out_tgz = _resolve_downloaded_d1vd1_fasta(dl_tgz, ext_tgz, min_bytes=100)
+    assert out_tgz.is_file()
+    assert out_tgz.read_bytes() == real_fa_slice
+    assert not dl_tgz.exists()
+
+    # 3. Unrecognized binary header raises RuntimeError
+    dl_bad = modal_env["root"] / "d1.bad"
+    dl_bad.write_bytes(b"\x00\x01\x02\x03notfasta")
+    with pytest.raises(RuntimeError, match="Unrecognized GRCh38.d1.vd1.fa payload header"):
+        _resolve_downloaded_d1vd1_fasta(dl_bad, modal_env["root"] / "ext_bad", min_bytes=100)
+
+    # 4. GIABv3 NCBI HTTPS mirrors come before legacy S3 URL
+    giab_urls = REF_PROVENANCE["GRCh38_GIABv3"]["fasta_gz_urls"]
+    assert giab_urls[0].startswith("https://ftp-trace.ncbi.nlm.nih.gov/")
+    assert giab_urls[1].startswith("https://ftp.ncbi.nlm.nih.gov/")

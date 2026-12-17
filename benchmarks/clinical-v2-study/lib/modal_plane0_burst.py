@@ -138,11 +138,11 @@ REF_PROVENANCE: dict[str, dict[str, Any]] = {
         "subdir": "GRCh38_GIABv3",
         "fasta_filename": "GRCh38_GIABv3.fasta",
         "fasta_gz_urls": (
-            "https://giab.s3.amazonaws.com/release/references/GRCh38/"
-            "GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta.gz",
             "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/"
             "GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta.gz",
             "https://ftp.ncbi.nlm.nih.gov/giab/ftp/release/references/GRCh38/"
+            "GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta.gz",
+            "https://giab.s3.amazonaws.com/release/references/GRCh38/"
             "GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta.gz",
         ),
         "fasta_gz_sha256": "b37cb9a9c0f8716fdb13e2c5c60f08cb8be40de39c3088176f1f62d9e8eeeed8",
@@ -1120,6 +1120,31 @@ def _worker_micro_smoke_impl() -> dict[str, Any]:
         shutil.rmtree(task_cache_dir, ignore_errors=True)
 
 
+def _resolve_downloaded_d1vd1_fasta(
+    dl_path: Path,
+    ext_dir: Path,
+    *,
+    min_bytes: int = 1_000_000_000,
+) -> Path:
+    """Resolve GRCh38.d1.vd1.fa download whether served as plain FASTA ('>') or gzipped tarball (0x1f 0x8b)."""
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    with open(dl_path, "rb") as fh:
+        magic = fh.read(2)
+    if magic == b"\x1f\x8b":
+        with tarfile.open(dl_path, "r:gz") as tf:
+            tf.extractall(ext_dir)
+        dl_path.unlink(missing_ok=True)
+        found_fa = next((p for p in ext_dir.rglob("*.fa") if p.is_file() and p.stat().st_size > min_bytes), None)
+        if found_fa is None:
+            raise RuntimeError("Extracted GRCh38.d1.vd1 archive did not contain FASTA > 1 GB")
+        return found_fa
+    if magic.startswith(b">"):
+        out_fa = ext_dir / "GRCh38.d1.vd1.fa"
+        os.replace(dl_path, out_fa)
+        return out_fa
+    raise RuntimeError(f"Unrecognized GRCh38.d1.vd1.fa payload header: {magic!r}")
+
+
 def _worker_seed_refs_impl(*, ref_subset: str = "all") -> dict[str, Any]:
     """
     Seed /mnt/media_backups/modal_refs with SHA-256-verified GRCh38.d1.vd1 (+ pre-built BWA),
@@ -1169,16 +1194,10 @@ def _worker_seed_refs_impl(*, ref_subset: str = "all") -> dict[str, Any]:
                 and d1_dict2.is_file()
             )
             if need_fa:
-                fa_tar = sandbox.tmp_dir / "GRCh38.d1.vd1.fa.tar.gz"
-                _download_url_verified([prov["fasta_archive_url"]], fa_tar, prov["fasta_archive_sha256"])
+                fa_dl = sandbox.tmp_dir / "GRCh38.d1.vd1.fa.download"
+                _download_url_verified([prov["fasta_archive_url"]], fa_dl, prov["fasta_archive_sha256"])
                 ext_dir = sandbox.tmp_dir / "ext_d1_fa"
-                ext_dir.mkdir(parents=True, exist_ok=True)
-                with tarfile.open(fa_tar, "r:gz") as tf:
-                    tf.extractall(ext_dir)
-                fa_tar.unlink(missing_ok=True)
-                found_fa = next((p for p in ext_dir.rglob("*.fa") if p.is_file() and p.stat().st_size > 10**9), None)
-                if found_fa is None:
-                    raise RuntimeError("Extracted GRCh38.d1.vd1 archive did not contain FASTA > 1 GB")
+                found_fa = _resolve_downloaded_d1vd1_fasta(fa_dl, ext_dir)
                 if found_fa.stat().st_size != prov["fasta_uncompressed_bytes"]:
                     raise RuntimeError(f"GRCh38.d1.vd1.fa size {found_fa.stat().st_size} != {prov['fasta_uncompressed_bytes']}")
                 subprocess.check_call([samtools, "faidx", str(found_fa)], env=sandbox.env)
