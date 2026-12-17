@@ -5,7 +5,7 @@
 # - Top-level exclusive flock on $CACHE_DIR/study_compute.lock (skipped under --dry-run/--dry-run-only)
 # - Passes --lock-held to child Python workers to prevent self-deadlock
 # - Schedules Stage-1 Gate G (Issue #185) strictly before P1 -> P2 -> P3 -> pilot-audit
-# - Enforces --gcp-burst={off,soc,pods} budget cap <= $50 USD, --oci-burst={off,phase1,rerun,drain,teardown-paid} budget cap <= $240 USD (mutually exclusive), and owner approval on stage-curated-spec
+# - Enforces --gcp-burst={off,soc,pods} budget cap <= $50 USD, --oci-burst={off,phase1,rerun,drain,teardown-paid,smoke-live} budget cap <= $240 USD (mutually exclusive), and owner approval on stage-curated-spec
 
 set -euo pipefail
 
@@ -71,8 +71,8 @@ Options:
   --vardictrust-bin <path>        Explicit absolute path to candidate vardictrust binary.
   --gcp-burst=<off|soc|pods>      GCP burst mode (default: off). Non-off requires --confirm-gcp-budget-usd <= 50.
   --confirm-gcp-budget-usd <usd>  Explicit GCP budget cap matching ^[0-9]+(\.[0-9]{1,2})?$ and <= 50.
-  --oci-burst=<off|phase1|rerun|drain|teardown-paid>
-                                  OCI burst mode (default: off). phase1/rerun require --confirm-oci-budget-usd <= 240.00;
+  --oci-burst=<off|phase1|rerun|drain|teardown-paid|smoke-live>
+                                  OCI burst mode (default: off). phase1/rerun/smoke-live require --confirm-oci-budget-usd <= 240.00;
                                   rerun also requires --engine-tag; mutually exclusive with non-off --gcp-burst.
   --confirm-oci-budget-usd <usd>  Explicit OCI budget cap matching ^[0-9]+(\.[0-9]{1,2})?$ and <= 240.00.
   --confirm-owner-approved        Explicit owner approval for gated stages (e.g. stage-curated-spec).
@@ -200,11 +200,11 @@ validate_gcp_budget_usd() {
 validate_oci_burst_mode() {
   local val="$1"
   case "${val}" in
-    off|phase1|rerun|drain|teardown-paid)
+    off|phase1|rerun|drain|teardown-paid|smoke-live)
       return 0
       ;;
     *)
-      die_usage "Invalid --oci-burst '${val}'; expected one of off, phase1, rerun, drain, teardown-paid"
+      die_usage "Invalid --oci-burst '${val}'; expected one of off, phase1, rerun, drain, teardown-paid, smoke-live"
       ;;
   esac
 }
@@ -542,7 +542,7 @@ if [[ "${GCP_BURST}" != "off" ]]; then
   validate_gcp_budget_usd "${GCP_BUDGET_USD}"
 fi
 
-if [[ "${OCI_BURST}" == "phase1" || "${OCI_BURST}" == "rerun" ]]; then
+if [[ "${OCI_BURST}" == "phase1" || "${OCI_BURST}" == "rerun" || "${OCI_BURST}" == "smoke-live" ]]; then
   if [[ -z "${OCI_BUDGET_USD}" ]]; then
     die_usage "--oci-burst=${OCI_BURST} requires explicit --confirm-oci-budget-usd <= 240.00"
   fi
@@ -1248,6 +1248,9 @@ run_oci_burst() {
       ;;
     teardown-paid)
       subcmd="teardown-paid"
+      ;;
+    smoke-live)
+      subcmd="smoke-live"
       ;;
     *)
       return 0

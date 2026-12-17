@@ -349,7 +349,16 @@ def render_worker_cloud_init(
                 "curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
                 f"STUDY_REPO={shlex.quote(str(cache_path / 'repo' / 'benchmarks' / 'clinical-v2-study'))}",
                 f"if [ -f \"$STUDY_REPO/env/study-cli-tools.yml\" ]; then "
-                f"micromamba create -y -p {cache_path}/conda-cli -f \"$STUDY_REPO/env/study-cli-tools.yml\"; fi",
+                f"micromamba create -y -p {cache_path}/conda-cli -f \"$STUDY_REPO/env/study-cli-tools.yml\" && "
+                f"micromamba install -y -p {cache_path}/conda-cli -c conda-forge -c bioconda "
+                f"python=3.12 samtools=1.24 bcftools bedtools bwa fgumi=3.1.2 rtg-tools zstd; "
+                f"else "
+                f"micromamba create -y -p {cache_path}/conda-cli -c conda-forge -c bioconda "
+                f"python=3.12 samtools=1.24 bcftools bedtools bwa fgumi=3.1.2 minimap2=2.28 "
+                f"hisat2=2.2.1 sra-tools=3.2.1 pigz=2.8 aria2 rclone=1.76.0 rtg-tools zstd; fi",
+                f"micromamba create -y -p {cache_path}/conda-truvari -c conda-forge -c bioconda "
+                f"python=3.11 truvari && "
+                f"ln -sf {cache_path}/conda-truvari/bin/truvari {cache_path}/conda-cli/bin/truvari",
                 f"if [ -f \"$STUDY_REPO/env/study-clair3.yml\" ]; then "
                 f"micromamba create -y -p {cache_path}/conda-clair3 -f \"$STUDY_REPO/env/study-clair3.yml\"; fi",
                 f"if [ -f \"$STUDY_REPO/pyproject.toml\" ] && [ -f \"$STUDY_REPO/uv.lock\" ]; then "
@@ -358,7 +367,9 @@ def render_worker_cloud_init(
                 f"mkdir -p {cache_path}/conda-cli/bin /opt/vardictrust/aardvark",
                 f"curl -fsSL {shlex.quote(PINNED_AARDVARK_URL)} -o {cache_path}/tmp/{PINNED_AARDVARK_TARBALL}",
                 f"tar -xzf {cache_path}/tmp/{PINNED_AARDVARK_TARBALL} -C /opt/vardictrust/aardvark",
-                f"ln -sf /opt/vardictrust/aardvark/aardvark {cache_path}/conda-cli/bin/aardvark",
+                f"AARD_BIN=\"$(find /opt/vardictrust/aardvark -type f -name aardvark | head -n 1)\" && "
+                f"test -n \"$AARD_BIN\" && chmod 0755 \"$AARD_BIN\" && "
+                f"ln -sf \"$AARD_BIN\" {cache_path}/conda-cli/bin/aardvark",
                 # VarDictJava v1.8.3 + VarDictRust staging hooks
                 "mkdir -p /opt/vardictrust/VarDictJava /opt/vardictrust/bin",
             ]

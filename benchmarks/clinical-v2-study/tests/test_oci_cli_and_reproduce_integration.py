@@ -4,10 +4,10 @@ Task O6 TDD integration suite covering:
 1. Pure-stdlib purity (`harness/tests/test_stdlib_purity.py`) & zero top-level `import oci`
    by locating `oci_burst_cli.py` strictly under `lib/` (never `scripts/`).
 2. `lib/oci_burst_cli.py`:
-   - `build_parser()` & `main(argv=None) -> int` covering all 11 subcommands
+   - `build_parser()` & `main(argv=None) -> int` covering all 12 subcommands
      (`status`, `plan`, `bootstrap-a1`, `bootstrap-p0`, `run-phase1`,
      `run-global-plane2a`, `drain-loop`, `cross-arch-verify`, `run-rerun`,
-     `audit-always-free`, `teardown-paid`).
+     `audit-always-free`, `teardown-paid`, `smoke-live`).
    - Strict `--confirm-oci-budget-usd <= 240.00` enforcement (rc=2 on violation),
      `--mode={always-free-sentinel,zero-footprint}` defaulting to `always-free-sentinel`,
      JSON stdout receipts, secret redaction, and `gcp_burst == "off"`.
@@ -162,7 +162,7 @@ def test_stdlib_purity_and_reproduce_sh_oci_allowlist() -> None:
 
 
 def test_oci_burst_cli_parser_covers_all_11_subcommands_and_defaults(oci_tmp_dir: Path) -> None:
-    assert len(ALL_SUBCOMMANDS) == 11
+    assert len(ALL_SUBCOMMANDS) == 12
     parser = build_parser()
     for subcmd in ALL_SUBCOMMANDS:
         ns = parser.parse_args(
@@ -258,6 +258,8 @@ def test_oci_burst_cli_validation_guards_rc2(oci_tmp_dir: Path) -> None:
             "v2.0.0-rc1",
         ]
     ) == 2
+    # Live smoke-live requires --confirm-oci-budget-usd
+    assert oci_cli_main(["smoke-live", "--cache-dir", str(oci_tmp_dir)]) == 2
 
 
 def test_oci_burst_cli_plan_and_all_11_subcommands_dry_run_json_receipts(
@@ -448,6 +450,28 @@ def test_oci_burst_cli_plan_and_all_11_subcommands_dry_run_json_receipts(
     assert td_zf["mode"] == "zero-footprint"
     assert td_zf["anti_reclamation_systemd_units"] == []
 
+    # 12. smoke-live (--dry-run)
+    assert (
+        oci_cli_main(
+            [
+                "smoke-live",
+                "--cache-dir",
+                str(oci_tmp_dir),
+                "--confirm-oci-budget-usd",
+                "1.00",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    smoke_out = json.loads(capsys.readouterr().out)
+    assert smoke_out["command"] == "smoke-live"
+    assert smoke_out["ok"] is True
+    assert smoke_out["keep_head"] is True
+    assert smoke_out["skip_stage_s2"] is False
+    assert smoke_out["gcp_burst"] == "off"
+    assert smoke_out["report"]["projected_smoke_usd"] <= 0.25
+
 
 def test_oci_burst_cli_secret_redaction_preserves_valid_json() -> None:
     dummy_tok = "tok_" + "redaction_unit_check_12345"
@@ -481,9 +505,10 @@ def test_oci_burst_cli_secret_redaction_preserves_valid_json() -> None:
 @pytest.mark.parametrize(
     "bad_args",
     [
-        # Missing --confirm-oci-budget-usd on phase1 / rerun
+        # Missing --confirm-oci-budget-usd on phase1 / rerun / smoke-live
         ["--oci-burst=phase1", "--dry-run"],
         ["--oci-burst=rerun", "--engine-tag", "v2.0.0-rc1", "--dry-run"],
+        ["--oci-burst=smoke-live", "--dry-run"],
         # Missing --engine-tag on rerun
         ["--oci-burst=rerun", "--confirm-oci-budget-usd", "40.00", "--dry-run"],
         # Budget ceiling & regex violations
@@ -582,11 +607,12 @@ def test_reproduce_study_sh_forwards_all_rerun_flags_and_accepts_restore_only(
     assert "--dry-run" in argv
     assert not (oci_tmp_dir / "study_compute.lock").exists()
 
-    # Also verify phase1, drain, teardown-paid dry-run dispatch and restore-only on drive-sync
+    # Also verify phase1, drain, teardown-paid, smoke-live dry-run dispatch and restore-only on drive-sync
     for burst_mode, extra, expected_subcmd in (
         ("phase1", ["--confirm-oci-budget-usd", "240.00"], "run-phase1"),
         ("drain", [], "drain-loop"),
         ("teardown-paid", [], "teardown-paid"),
+        ("smoke-live", ["--confirm-oci-budget-usd", "1.00"], "smoke-live"),
     ):
         r = _run_reproduce([f"--oci-burst={burst_mode}", *extra, "--cache-dir", str(oci_tmp_dir), "--dry-run"])
         assert r.returncode == 0, f"mode={burst_mode} stderr={r.stderr}\nstdout={r.stdout}"

@@ -9,9 +9,10 @@ Exposes:
   - `build_parser() -> argparse.ArgumentParser`
   - `main(argv: Sequence[str] | None = None) -> int`
 
-Supports 11 subcommands:
+Supports 12 subcommands:
   status, plan, bootstrap-a1, bootstrap-p0, run-phase1, run-global-plane2a,
-  drain-loop, cross-arch-verify, run-rerun, audit-always-free, teardown-paid.
+  drain-loop, cross-arch-verify, run-rerun, audit-always-free, teardown-paid,
+  smoke-live.
 
 Emits structured JSON receipts to stdout with secret redaction, enforces
 `--confirm-oci-budget-usd <= 240.00` (rc=2 on violation), and defaults to
@@ -56,6 +57,7 @@ ALL_SUBCOMMANDS: tuple[str, ...] = (
     "run-rerun",
     "audit-always-free",
     "teardown-paid",
+    "smoke-live",
 )
 
 _BUDGET_RE = re.compile(r"^[0-9]+(?:\.[0-9]{1,2})?$")
@@ -253,7 +255,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the OCI burst CLI argument parser covering all 11 subcommands."""
+    """Build the OCI burst CLI argument parser covering all 12 subcommands."""
     common = argparse.ArgumentParser(add_help=False)
     _add_common_args(common)
 
@@ -275,6 +277,7 @@ def build_parser() -> argparse.ArgumentParser:
         "run-rerun": "Run/plan Phase-2 / v2.x incremental rerun in drive_archive=restore-only mode.",
         "audit-always-free": "Read-only Always-Free compliance audit (2/12 vs 4/24 cap, <= 200 GB, <= 9 GB OS).",
         "teardown-paid": "Day-27 mandatory paid-resource teardown gate (always-free-sentinel | zero-footprint).",
+        "smoke-live": "Run/plan 2-stage <$0.06 pre-burst live OCI infrastructure smoke gate (VCN, Head OAuth/OS, Preemptible canary + BV handoff).",
     }
 
     for subcmd in ALL_SUBCOMMANDS:
@@ -341,6 +344,29 @@ def build_parser() -> argparse.ArgumentParser:
                 type=float,
                 default=1800.0,
                 help="Cooldown sleep in seconds while paused in PAUSED_DAILY_QUOTA (default: 1800)",
+            )
+        elif subcmd == "smoke-live":
+            sp.add_argument(
+                "--keep-head",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="Keep the On-Demand Head drain VM running after Stage S1/S2 pass (default: True)",
+            )
+            sp.add_argument(
+                "--skip-stage-s2",
+                action="store_true",
+                default=False,
+                help="Run Stage S0 + S1 only and skip the Stage S2 2-OCPU Preemptible worker canary",
+            )
+            sp.add_argument(
+                "--object-storage-bucket",
+                default="",
+                help="Always-Free Object Storage bucket (auto-resolved from bootstrap_state.json or vt-clinical-v2-free)",
+            )
+            sp.add_argument(
+                "--object-storage-namespace",
+                default="",
+                help="OCI Object Storage namespace (auto-resolved from bootstrap_state.json or axwlaaa2nx28)",
             )
     return parser
 
@@ -1113,6 +1139,59 @@ def _handle_teardown_paid(args: argparse.Namespace, cache_dir: Path) -> int:
     return 0
 
 
+def _handle_smoke_live(args: argparse.Namespace, cache_dir: Path, budget_usd: float) -> int:
+    from lib.oci_smoke_runner import resolve_object_storage_config, run_oci_live_smoke_suite
+
+    if not args.dry_run and args.confirm_oci_budget_usd is None:
+        _emit_error("smoke-live requires explicit --confirm-oci-budget-usd <= 240.00")
+        return 2
+
+    infra, infra_path, warnings = _load_optional_infra_manifest(cache_dir)
+    if not args.dry_run and infra is None:
+        _emit_error(f"Missing required OCI infra manifest for live smoke-live: {infra_path}")
+        return 2
+
+    bucket, namespace = resolve_object_storage_config(
+        cache_dir,
+        bucket=str(getattr(args, "object_storage_bucket", "") or ""),
+        namespace=str(getattr(args, "object_storage_namespace", "") or ""),
+    )
+    runner = _build_oci_runner(cache_dir, dry_run=bool(args.dry_run))
+    keep_head = bool(getattr(args, "keep_head", True))
+    skip_stage_s2 = bool(getattr(args, "skip_stage_s2", False))
+
+    report = run_oci_live_smoke_suite(
+        infra=infra,
+        cache_dir=cache_dir,
+        oci_runner=runner,
+        remote=args.rclone_remote,
+        object_storage_bucket=bucket,
+        object_storage_namespace=namespace,
+        keep_head=keep_head,
+        skip_stage_s2=skip_stage_s2,
+        dry_run=bool(args.dry_run),
+        max_budget_usd=budget_usd,
+    )
+    _emit_json(
+        {
+            "command": "smoke-live",
+            "ok": bool(report.ok),
+            "dry_run": bool(args.dry_run),
+            "cache_dir": cache_dir,
+            "infra_manifest_present": infra is not None,
+            "keep_head": keep_head,
+            "skip_stage_s2": skip_stage_s2,
+            "object_storage_bucket": bucket,
+            "object_storage_namespace": namespace,
+            "max_budget_usd": budget_usd,
+            "gcp_burst": "off",
+            "report": report,
+            "warnings": warnings,
+        }
+    )
+    return 0 if report.ok else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning POSIX exit code (0=success, 2=usage/validation error)."""
     parser = build_parser()
@@ -1171,6 +1250,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_audit_always_free(args, cache_dir)
         if cmd == "teardown-paid":
             return _handle_teardown_paid(args, cache_dir)
+        if cmd == "smoke-live":
+            return _handle_smoke_live(args, cache_dir, budget_usd)
         _emit_error(f"Unknown subcommand: {cmd}")
         return 2
     except (ValueError, PermissionError) as exc:
