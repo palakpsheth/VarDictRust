@@ -495,6 +495,10 @@ def test_run_oci_live_smoke_suite_full_s0_s1_s2_success_keeps_head(oci_tmp_dir: 
     assert report.stage_s2.vpu_downgraded_to_zero is True
     assert report.stage_s2.head_reattach_verified is True
     assert report.stage_s2.drive_upload_md5_sq_m5_verified is True
+    assert any(
+        "--drive-upload-cutoff 0" in script and "172T_S8.final.cram" in script
+        for _host, script in ssh_scripts
+    )
     assert report.stage_s2.drive_smoke_cleaned is True
     assert report.stage_s2.smoke_volume_deleted is True
 

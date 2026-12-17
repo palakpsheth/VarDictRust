@@ -1240,7 +1240,7 @@ def _build_stage2_head_drive_verify_script(
         f'RCLONE_CONF="{REMOTE_TMPFS_RCLONE_CONF}"\n'
         'REMOTE_DIR="${REMOTE}:${SMOKE_PREFIX}/prestage/smoke_172t"\n'
         'trap \'rclone purge --config "$RCLONE_CONF" "${REMOTE}:${SMOKE_PREFIX}" >/dev/null 2>&1 || true\' EXIT\n'
-        'rclone copyto --config "$RCLONE_CONF" --drive-chunk-size 64M --drive-upload-cutoff 64M "$CRAM" "${REMOTE_DIR}/172T_S8.final.cram"\n'
+        'rclone copyto --config "$RCLONE_CONF" --drive-chunk-size 64M --drive-upload-cutoff 0 "$CRAM" "${REMOTE_DIR}/172T_S8.final.cram"\n'
         'rclone copyto --config "$RCLONE_CONF" --drive-chunk-size 64M --drive-upload-cutoff 64M "$CRAI" "${REMOTE_DIR}/172T_S8.final.cram.crai"\n'
         f'M5_CONTIG_1={q_m5} REMOTE_NAME="$REMOTE" SMOKE_PREFIX="$SMOKE_PREFIX" "$STUDY_CACHE_DIR/conda-cli/bin/python" - <<\'PY\'\n'
         "import json, os\n"
