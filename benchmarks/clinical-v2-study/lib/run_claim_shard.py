@@ -475,6 +475,7 @@ def precompute_claim_shard(
     results_dir: Path | str,
     cache_dir: Path | str,
     *,
+    shards_dir: Path | str | None = None,
     max_pileups: int = DEFAULT_MAX_PILEUPS,
     mem_mb: int = DEFAULT_DUCKDB_MEM_MB,
     threads: int = DEFAULT_DUCKDB_THREADS,
@@ -487,16 +488,19 @@ def precompute_claim_shard(
       3. Opens bounded DuckDB (`mem_mb=512`, `threads=2`, worker temp dir `$CACHE/tmp/duckdb/{claim_id}`).
       4. Reads pre-computed Plane 1 Aardvark `.tsv`s (0 `aardvark` subprocesses) and Forensics Parquets.
       5. Renders top discordant PNG/SVG pileups via `render_locus_pileup`.
-      6. Writes `$CACHE/shards/{claim_id}_digest.md` (strictly <= 2048 UTF-8 bytes) and returns its Path.
+      6. Writes `<shards_dir>/{claim_id}_digest.md` (defaulting to `$CACHE/shards`, strictly <= 2048 UTF-8 bytes) and returns its Path.
     """
     cid = _validate_claim_id(claim_id)
     results_p = Path(results_dir)
     study_root, _ = resolve_cache_paths(cache_dir)
 
     mpl_dir = _configure_tmp_mpl(study_root)
-    shards_dir = validate_media_backups_path(study_root / "shards", label="shards_dir")
-    pileups_dir = validate_media_backups_path(shards_dir / f"{cid}_pileups", label="pileups_dir")
-    shards_dir.mkdir(parents=True, exist_ok=True)
+    target_shards_dir = validate_media_backups_path(
+        Path(shards_dir) if shards_dir is not None else (study_root / "shards"),
+        label="shards_dir",
+    )
+    pileups_dir = validate_media_backups_path(target_shards_dir / f"{cid}_pileups", label="pileups_dir")
+    target_shards_dir.mkdir(parents=True, exist_ok=True)
 
     with acquire_study_compute_lock(study_root, stop_plane0=False, lock_held=lock_held):
         tsv_paths = _discover_claim_files(cid, results_p, "*.tsv")
@@ -590,7 +594,7 @@ def precompute_claim_shard(
             )
 
         digest_path = validate_media_backups_path(
-            shards_dir / f"{cid}_digest.md",
+            target_shards_dir / f"{cid}_digest.md",
             label="digest_path",
         )
         _atomic_write_text(digest_path, digest_md)
@@ -614,7 +618,7 @@ def precompute_claim_shard(
             "lock_held": bool(lock_held),
         }
         receipt_path = validate_media_backups_path(
-            shards_dir / f"{cid}_shard.json",
+            target_shards_dir / f"{cid}_shard.json",
             label="receipt_path",
         )
         _atomic_write_text(
@@ -648,6 +652,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Study cache root strictly inside /mnt/media_backups/.",
     )
     parser.add_argument(
+        "--shards-dir",
+        default=None,
+        help="Optional output shards directory strictly inside /mnt/media_backups/ (defaults to <cache-dir>/shards).",
+    )
+    parser.add_argument(
         "--lock-held",
         action="store_true",
         help="Skip acquiring study_compute.lock when already held by reproduce_study.sh.",
@@ -679,6 +688,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         claim_id=args.claim,
         results_dir=Path(args.results_dir),
         cache_dir=Path(args.cache_dir),
+        shards_dir=Path(args.shards_dir) if args.shards_dir else None,
         max_pileups=args.max_pileups,
         mem_mb=args.mem_mb,
         threads=args.threads,

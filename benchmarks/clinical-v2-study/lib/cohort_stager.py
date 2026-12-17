@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+import inspect
 import json
 import logging
+import os
 from pathlib import Path, PurePosixPath
+import secrets
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 from lib._conveyor import (
@@ -38,9 +41,17 @@ from lib.drive_archive import (
 )
 from lib.resource_governor import CheckpointLedger, acquire_study_compute_lock
 
-DriveArchiveMode = Literal["auto", "on", "off"]
-VALID_DRIVE_ARCHIVE_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
+DriveArchiveMode = Literal["auto", "on", "off", "restore-only"]
+VALID_DRIVE_ARCHIVE_MODES: frozenset[str] = frozenset({"auto", "on", "off", "restore-only"})
 _LOGGER = logging.getLogger(__name__)
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 DEFAULT_CLAIMS_MATRIX = STUDY_DIR / "config" / "claims_72_matrix.tsv"
 C06D4_MOESM10_BED = STUDY_DIR / "config" / "truth" / "c06d4_prjna754686_moesm10_grch38.bed"
@@ -625,7 +636,7 @@ def _resolve_drive_archive_active(
 ) -> bool:
     if drive_archive not in VALID_DRIVE_ARCHIVE_MODES:
         raise ValueError(
-            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off'"
+            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off', 'restore-only'"
         )
     if drive_archive == "off":
         return False
@@ -634,10 +645,10 @@ def _resolve_drive_archive_active(
         cache_dir=study_root,
         rclone_config=rclone_config,
     )
-    if drive_archive == "on" and not configured:
+    if drive_archive in ("on", "restore-only") and not configured:
         conf_path = resolve_rclone_config_path(study_root, rclone_config)
         raise RuntimeError(
-            f"{context}: drive_archive='on' requires configured rclone remote {rclone_remote!r} in {conf_path}"
+            f"{context}: drive_archive={drive_archive!r} requires configured rclone remote {rclone_remote!r} in {conf_path}"
         )
     return configured
 
@@ -655,19 +666,23 @@ def materialize_pod(
     rclone_config: Path | str | None = None,
     rclone_bin: str | None = None,
     qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    ignore_blackout: bool = False,
+    min_free_gb: int | None = None,
 ) -> PodManifest:
     """
     Validate pod_id in VALID_PODS and <= 506 GiB active footprint.
-    When dry_run=False and drive_archive is active ('on', or 'auto' with configured remote),
-    attempts Drive-first restore of missing P0 prepped references/indexes and pod prepped
-    items before falling back to plane0_conveyor.run_conveyor_worker(..., pods=[pod_id]).
+    When dry_run=False and drive_archive is active ('on', 'restore-only', or 'auto' with
+    configured remote), attempts Drive-first restore of missing P0 prepped references/indexes
+    and pod prepped items before falling back to plane0_conveyor.run_conveyor_worker(..., pods=[pod_id]).
     """
     if pod_id not in VALID_PODS:
         raise ValueError(f"Invalid pod_id {pod_id!r}; expected one of {sorted(VALID_PODS, key=pod_sort_key)}")
     if drive_archive not in VALID_DRIVE_ARCHIVE_MODES:
         raise ValueError(
-            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off'"
+            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off', 'restore-only'"
         )
+    if min_free_gb is not None and int(min_free_gb) < 0:
+        raise ValueError(f"min_free_gb must be >= 0 when specified, got {min_free_gb!r}")
 
     study_root, prestage_dir = resolve_cache_paths(cache_dir)
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
@@ -728,13 +743,51 @@ def materialize_pod(
                     raise RuntimeError(f"Pre-baked pod {pod_id} failed verification: {report.get('errors')}")
         else:
             fallback_pods = ["P0", pod_id] if (not p0_ok and pod_id != "P0") else [pod_id]
-            res = run_conveyor_worker(
-                cache_dir=study_root,
-                manifest_path=Path(manifest_path),
-                pods=fallback_pods,
-                lock_held=worker_lock_held,
-                qos_probe_fn=qos_probe_fn,
+            worker_kwargs: dict[str, Any] = {}
+            accepts_ib = _accepts_kwarg(run_conveyor_worker, "ignore_blackout")
+            accepts_mf = _accepts_kwarg(run_conveyor_worker, "min_free_gb")
+            if accepts_ib and ignore_blackout:
+                worker_kwargs["ignore_blackout"] = True
+            if accepts_mf and min_free_gb is not None:
+                worker_kwargs["min_free_gb"] = int(min_free_gb)
+
+            eff_manifest_path = Path(manifest_path)
+            tmp_manifest: Path | None = None
+            need_manifest_override = (min_free_gb is not None and not accepts_mf) or (
+                ignore_blackout and not accepts_ib
             )
+            if need_manifest_override:
+                overridden = dict(manifest)
+                if min_free_gb is not None:
+                    overridden["min_free_gb"] = float(min_free_gb)
+                if ignore_blackout:
+                    overridden.pop("blackout_window_local", None)
+                tmp_dir = validate_media_backups_path(study_root / "tmp", label="manifest_override_tmp")
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                tmp_manifest = tmp_dir / f".manifest_override_{pod_id}_{os.getpid()}_{secrets.token_hex(4)}.json"
+                tmp_manifest.write_text(json.dumps(overridden) + "\n", encoding="utf-8")
+                eff_manifest_path = tmp_manifest
+
+            prev_skip = os.environ.get("SKIP_BLACKOUT")
+            try:
+                if ignore_blackout and not accepts_ib:
+                    os.environ["SKIP_BLACKOUT"] = "1"
+                res = run_conveyor_worker(
+                    cache_dir=study_root,
+                    manifest_path=eff_manifest_path,
+                    pods=fallback_pods,
+                    lock_held=worker_lock_held,
+                    qos_probe_fn=qos_probe_fn,
+                    **worker_kwargs,
+                )
+            finally:
+                if ignore_blackout and not accepts_ib:
+                    if prev_skip is None:
+                        os.environ.pop("SKIP_BLACKOUT", None)
+                    else:
+                        os.environ["SKIP_BLACKOUT"] = prev_skip
+                if tmp_manifest is not None:
+                    tmp_manifest.unlink(missing_ok=True)
             if res.get("reload_requested") or res.get("state") == "RELOAD_REQUESTED":
                 raise RuntimeError(
                     f"Conveyor exited early with RELOAD_REQUESTED while materializing pod {pod_id}: {res}"
@@ -743,6 +796,9 @@ def materialize_pod(
                 raise RuntimeError(f"Conveyor failed materializing pod {pod_id}: {res}")
 
     if drive_active:
+        restore_extra: dict[str, Any] = {}
+        if _accepts_kwarg(restore_pod_items_from_drive, "ignore_blackout"):
+            restore_extra["ignore_blackout"] = bool(ignore_blackout)
         with acquire_study_compute_lock(study_root, stop_plane0=False, lock_held=lock_held):
             drive_satisfied_all = False
             p0_ok = True
@@ -763,8 +819,9 @@ def materialize_pod(
                         rclone_config=rclone_config,
                         rclone_bin=rclone_bin,
                         qos_probe_fn=qos_probe_fn,
+                        **restore_extra,
                     )
-                    if drive_archive == "on" and p0_res.get("failed"):
+                    if drive_archive in ("on", "restore-only") and p0_res.get("failed"):
                         raise RuntimeError(
                             f"Drive restore failed for P0 prepped reference(s) while materializing {pod_id}: "
                             f"{p0_res['failed']}"
@@ -784,8 +841,9 @@ def materialize_pod(
                     rclone_config=rclone_config,
                     rclone_bin=rclone_bin,
                     qos_probe_fn=qos_probe_fn,
+                    **restore_extra,
                 )
-                if drive_archive == "on" and pod_res.get("failed"):
+                if drive_archive in ("on", "restore-only") and pod_res.get("failed"):
                     raise RuntimeError(f"Drive restore failed for pod {pod_id}: {pod_res['failed']}")
 
             prepped_ok = (not pod_prepped) or (
@@ -839,6 +897,8 @@ def evict_pod(
     rclone_bin: str | None = None,
     quota_probe_fn: Callable[[], DriveQuotaInfo] | None = None,
     qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    ignore_blackout: bool = False,
+    min_free_gb: int | None = None,
 ) -> list[Path]:
     """
     Evict expired staged artifacts at pod_id under study_compute.lock:
@@ -846,7 +906,8 @@ def evict_pod(
     - Refuses eviction (RuntimeError) unless EVERY pod <= pod_id referencing that dest
       is recorded COMPLETED AND HARVESTED in ledger.
     - When drive_archive is active ('on', or 'auto' with configured remote), archives
-      all `requires_any_prep(item)` artifacts before unlinking; if `drive_archive == "on"`
+      all `requires_any_prep(item)` artifacts before unlinking; when `drive_archive == "restore-only"`,
+      skips re-uploading already-archived CRAMs to Drive; if `drive_archive == "on"`
       and any Tier-1 remote verification fails, raises RuntimeError with ZERO unlinks.
     - Never unlinks P0/PERMANENT items or INPLACE_SYMLINK targets (for symlinks, only unlinks
       the link itself if explicitly marked disposable_symlink=True, never following targets).
@@ -856,8 +917,10 @@ def evict_pod(
         raise ValueError(f"Invalid pod_id {pod_id!r}")
     if drive_archive not in VALID_DRIVE_ARCHIVE_MODES:
         raise ValueError(
-            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off'"
+            f"Invalid drive_archive mode {drive_archive!r}; expected one of 'auto', 'on', 'off', 'restore-only'"
         )
+    if min_free_gb is not None and int(min_free_gb) < 0:
+        raise ValueError(f"min_free_gb must be >= 0 when specified, got {min_free_gb!r}")
     if pod_id == "P0":
         return []
 
@@ -932,12 +995,16 @@ def evict_pod(
             )
             raise RuntimeError(f"Refusing eviction at {pod_id}: {details}")
 
-        drive_active = _resolve_drive_archive_active(
-            drive_archive,
-            study_root=study_root,
-            rclone_remote=rclone_remote,
-            rclone_config=rclone_config,
-            context=f"Refusing eviction at {pod_id}",
+        drive_active = (
+            False
+            if drive_archive == "restore-only"
+            else _resolve_drive_archive_active(
+                drive_archive,
+                study_root=study_root,
+                rclone_remote=rclone_remote,
+                rclone_config=rclone_config,
+                context=f"Refusing eviction at {pod_id}",
+            )
         )
         if drive_active:
             items_to_archive: list[dict[str, Any]] = []
@@ -961,6 +1028,9 @@ def evict_pod(
 
             if items_to_archive:
                 arch_res: dict[str, Any] | None = None
+                archive_extra: dict[str, Any] = {}
+                if _accepts_kwarg(archive_pod_items_to_drive, "ignore_blackout"):
+                    archive_extra["ignore_blackout"] = bool(ignore_blackout)
                 try:
                     arch_res = archive_pod_items_to_drive(
                         pod_id=pod_id,
@@ -974,6 +1044,7 @@ def evict_pod(
                         verify_remote=True,
                         quota_probe_fn=quota_probe_fn,
                         qos_probe_fn=qos_probe_fn,
+                        **archive_extra,
                     )
                 except Exception as exc:  # noqa: BLE001
                     if drive_archive == "on":
