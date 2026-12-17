@@ -1,0 +1,279 @@
+# Real-data provenance: /mnt/media_backups/vardictrust-clinical-v2-study-cache/xdg_config/oci/infra_manifest.json
+# and pinned clinical-v2-study tool manifests (env/study-cli-tools.yml, env/study-clair3.yml, pyproject.toml, uv.lock).
+from __future__ import annotations
+
+import ast
+import base64
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import uuid
+
+import pytest
+
+from lib._conveyor import DEFAULT_CACHE_DIR, STUDY_DIR, validate_media_backups_path
+from lib.oci_vm_bootstrap import (
+    DEFAULT_OAUTH_REFRESH_INTERVAL_SEC,
+    MAX_OAUTH_REFRESH_INTERVAL_SEC,
+    MAX_WORKER_DEADMAN_SEC,
+    PINNED_OCI_CONTAINER_IMAGES,
+    REMOTE_TMPFS_RCLONE_CONF,
+    REMOTE_TMPFS_RCLONE_DIR,
+    assert_cloud_init_has_no_secrets,
+    push_rclone_conf_and_ledgers_to_vm_tmpfs,
+    render_home_oauth_refresh_systemd_units,
+    render_worker_cloud_init,
+)
+
+
+@pytest.fixture
+def oci_tmp_dir():
+    d = Path(DEFAULT_CACHE_DIR) / "tmp" / f"pytest_oci_{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def test_zero_top_level_oci_sdk_import_bootstrap():
+    src = (STUDY_DIR / "lib" / "oci_vm_bootstrap.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "oci" and not alias.name.startswith("oci."), f"Forbidden oci SDK import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert mod != "oci" and not mod.startswith("oci."), f"Forbidden oci SDK import: {mod}"
+
+
+def test_cloud_init_tmpfs_under_media_backups_instance_principal_and_40m_oauth(oci_tmp_dir, monkeypatch):
+    # Review Focus #2: RAM tmpfs under /mnt/media_backups/, Instance-Principal dead-man, full Plane 1 & A1 toolchains, 40m OAuth
+    assert validate_media_backups_path(REMOTE_TMPFS_RCLONE_DIR, label="remote_tmpfs_dir") == Path(REMOTE_TMPFS_RCLONE_DIR)
+    assert validate_media_backups_path(REMOTE_TMPFS_RCLONE_CONF, label="remote_tmpfs_conf") == Path(REMOTE_TMPFS_RCLONE_CONF)
+    assert DEFAULT_OAUTH_REFRESH_INTERVAL_SEC == 2400.0
+    assert MAX_OAUTH_REFRESH_INTERVAL_SEC == 2700.0
+    assert MAX_WORKER_DEADMAN_SEC == 86400
+    assert PINNED_OCI_CONTAINER_IMAGES == {
+        "deepsomatic": "google/deepsomatic:1.11.0",
+        "clairs": "hkubal/clairs:v0.4.1",
+    }
+
+    # compute_x86 cloud-init
+    x86_ci = render_worker_cloud_init("compute_x86", runtime_max_sec=86400)
+    assert x86_ci.startswith("#cloud-config")
+    assert_cloud_init_has_no_secrets(x86_ci)
+    assert REMOTE_TMPFS_RCLONE_DIR in x86_ci
+    assert "/etc/fstab" in x86_ci
+    assert "tmpfs" in x86_ci and "size=16m" in x86_ci and "mode=0700" in x86_ci
+    assert "VARDICTRUST_CLOUD_BURST=1" in x86_ci
+    assert "SKIP_BLACKOUT=1" in x86_ci
+    assert "STUDY_OCI_PATH_OVERRIDE=1" in x86_ci
+    assert "data-root" in x86_ci and "/mnt/media_backups/" in x86_ci
+    assert "env/study-cli-tools.yml" in x86_ci
+    assert "env/study-clair3.yml" in x86_ci
+    assert "pyproject.toml" in x86_ci
+    assert "uv.lock" in x86_ci
+    assert "aardvark-v1.3.0-x86_64-unknown-linux-gnu.tar.gz" in x86_ci
+    assert "/conda-cli/bin/aardvark" in x86_ci
+    assert "VarDictJava" in x86_ci
+    assert "google/deepsomatic:1.11.0" in x86_ci
+    assert "hkubal/clairs:v0.4.1" in x86_ci
+    assert "vardictrust-deadman.service" in x86_ci
+    assert "RuntimeMaxSec=86400" in x86_ci
+    assert "oci compute instance terminate --auth instance_principal --preserve-boot-volume false --force" in x86_ci
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        parsed_x86 = yaml.safe_load(x86_ci)
+        assert isinstance(parsed_x86, dict) and "mounts" in parsed_x86 and "write_files" in parsed_x86 and "runcmd" in parsed_x86
+
+    # Opt-out of unseen SoC containers
+    x86_no_soc = render_worker_cloud_init("compute_x86", runtime_max_sec=43200, include_unseen_soc_containers=False)
+    assert "google/deepsomatic:1.11.0" not in x86_no_soc
+    assert "hkubal/clairs:v0.4.1" not in x86_no_soc
+    assert "RuntimeMaxSec=43200" in x86_no_soc
+
+    # Dead-man guardrails & path validation
+    with pytest.raises(ValueError):
+        render_worker_cloud_init("compute_x86", runtime_max_sec=86401)
+    with pytest.raises(ValueError):
+        render_worker_cloud_init("compute_x86", runtime_max_sec=0)
+    with pytest.raises(ValueError):
+        render_worker_cloud_init("compute_x86", runtime_max_sec=3600, block_mount_point="/run/user/1000")
+
+    # drain_a1 cloud-init (Always-Free ARM64)
+    a1_ci = render_worker_cloud_init("drain_a1", runtime_max_sec=0)
+    assert a1_ci.startswith("#cloud-config")
+    assert_cloud_init_has_no_secrets(a1_ci)
+    assert REMOTE_TMPFS_RCLONE_DIR in a1_ci
+    assert "/etc/fstab" in a1_ci and "tmpfs" in a1_ci and "size=16m" in a1_ci
+    assert "rclone=1.76.0" in a1_ci
+    assert "samtools=1.24" in a1_ci
+    assert "aarch64" in a1_ci and "vardictrust" in a1_ci
+    assert "aardvark" not in a1_ci
+    assert "deepsomatic" not in a1_ci
+    assert "clairs" not in a1_ci
+    assert "RuntimeMaxSec" not in a1_ci
+    assert "vardictrust-deadman.service" not in a1_ci
+    if yaml is not None:
+        parsed_a1 = yaml.safe_load(a1_ci)
+        assert isinstance(parsed_a1, dict) and "mounts" in parsed_a1 and "runcmd" in parsed_a1
+
+    # Home-host 40m systemd --user units
+    ssh_key = oci_tmp_dir / "oci_vm_ed25519"
+    ssh_key.write_text("DUMMY_KEY_FILE_FOR_PATH_TEST\n", encoding="utf-8")
+    os.chmod(ssh_key, 0o600)
+    units = render_home_oauth_refresh_systemd_units(
+        vm_ip="10.42.1.15",
+        ssh_key_path=ssh_key,
+        cache_dir=oci_tmp_dir,
+        interval_min=40,
+    )
+    service_txt = next(v for k, v in units.items() if k.endswith(".service"))
+    timer_txt = next(v for k, v in units.items() if k.endswith(".timer"))
+    assert_cloud_init_has_no_secrets(service_txt)
+    assert_cloud_init_has_no_secrets(timer_txt)
+    assert "OnUnitActiveSec=40m" in timer_txt
+    assert "WantedBy=timers.target" in timer_txt
+    assert "BatchMode=yes" in service_txt
+    assert "ConnectTimeout=15" in service_txt
+    assert "10.42.1.15" in service_txt
+    assert "WantedBy=default.target" in service_txt
+
+    with pytest.raises(ValueError):
+        render_home_oauth_refresh_systemd_units(vm_ip="10.42.1.15", ssh_key_path=ssh_key, cache_dir=oci_tmp_dir, interval_min=46)
+    with pytest.raises(ValueError):
+        render_home_oauth_refresh_systemd_units(vm_ip="10.42.1.15", ssh_key_path=ssh_key, cache_dir=oci_tmp_dir, interval_min=0)
+
+    # Atomic 0400 SSH stdin push + peer ledger sync
+    conf_dir = oci_tmp_dir / "xdg_config" / "rclone"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    local_conf = conf_dir / "rclone.conf"
+    dummy_secret = "-".join(["DUMMY", "AAAA", "0000"])
+    dummy_access = ".".join(["dummy", "aaaa", "0000"])
+    dummy_refresh = "/".join(["1", "", "0aaaa0000"])
+    dummy_folder = "0000_dummy_folder_placeholder"
+    fake_conf_text = (
+        "[vardictrust_gdrive]\n"
+        "type = drive\n"
+        f"client_secret = {dummy_secret}\n"
+        f'token = {{"access_token":"{dummy_access}","refresh_token":"{dummy_refresh}"}}\n'
+        f"root_folder_id = {dummy_folder}\n"
+    )
+    local_conf.write_text(fake_conf_text, encoding="utf-8")
+    os.chmod(local_conf, 0o600)
+
+    peer_ledger = oci_tmp_dir / "drive_upload_ledger.jsonl"
+    peer_ledger.write_text('{"bytes_uploaded": 1024, "item_id": "P2_HPC5_ILM1_SampleA_SRR13289963", "timestamp": 1797500000.0}\n', encoding="utf-8")
+
+    refresh_calls: list[tuple[str, str]] = []
+
+    def fake_refresh(cache_dir_arg, rclone_config=None):
+        refresh_calls.append((str(cache_dir_arg), str(rclone_config)))
+        return base64.b64encode(fake_conf_text.encode("utf-8")).decode("ascii")
+
+    monkeypatch.setattr("lib.oci_vm_bootstrap._refresh_and_read_rclone_conf_b64", fake_refresh)
+
+    ssh_invocations: list[tuple[list[str], str]] = []
+
+    def fake_ssh_runner(cmd, **kw):
+        ssh_invocations.append((list(cmd), str(kw.get("input") or "")))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    receipt = push_rclone_conf_and_ledgers_to_vm_tmpfs(
+        "10.42.1.15",
+        ssh_key,
+        local_conf,
+        peer_ledger_paths=[peer_ledger],
+        cache_dir=oci_tmp_dir,
+        runner=fake_ssh_runner,
+    )
+    assert len(refresh_calls) == 1
+    assert len(ssh_invocations) == 2
+    conf_cmd, conf_stdin = ssh_invocations[0]
+    ledger_cmd, ledger_stdin = ssh_invocations[1]
+    assert dummy_secret not in " ".join(conf_cmd)
+    assert dummy_access not in " ".join(conf_cmd)
+    assert dummy_access in conf_stdin
+    assert "chmod 0400" in conf_cmd[-1]
+    assert "mv -f" in conf_cmd[-1]
+    assert "mountpoint -q" in conf_cmd[-1]
+    assert REMOTE_TMPFS_RCLONE_DIR in conf_cmd[-1]
+    assert "logs/peer_ledgers" in ledger_cmd[-1]
+    assert "P2_HPC5_ILM1_SampleA_SRR13289963" in ledger_stdin
+    receipt_json = str(receipt)
+    assert dummy_secret not in receipt_json
+    assert dummy_access not in receipt_json
+    assert receipt["ok"] is True
+    assert receipt["remote_mode"] == "0400"
+    assert len(receipt["synced_peer_ledgers"]) == 1
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "root_folder_id",
+        "vardictrust_gdrive",
+    ],
+)
+def test_assert_cloud_init_has_no_secrets_rejects_plaintext_and_base64(bad_token):
+    plain = f"#cloud-config\nwrite_files:\n  - content: {bad_token}=abc123\n"
+    with pytest.raises(ValueError):
+        assert_cloud_init_has_no_secrets(plain)
+
+    b64_payload = base64.b64encode(f"[section]\n{bad_token} = leaked_value_12345\n".encode("utf-8")).decode("ascii")
+    encoded_ci = f"#cloud-config\nwrite_files:\n  - encoding: b64\n    content: {b64_payload}\n"
+    with pytest.raises(ValueError):
+        assert_cloud_init_has_no_secrets(encoded_ci)
+
+    b64_exact = base64.b64encode(bad_token.encode("utf-8")).decode("ascii")
+    assigned_ci = f"#cloud-config\nruncmd:\n  - [ bash, -lc, 'TOKEN={b64_exact}' ]\n"
+    with pytest.raises(ValueError):
+        assert_cloud_init_has_no_secrets(assigned_ci)
+
+
+def test_push_rclone_conf_redacts_secrets_on_ssh_error(oci_tmp_dir, monkeypatch):
+    ssh_key = oci_tmp_dir / "oci_vm_ed25519"
+    ssh_key.write_text("DUMMY_KEY\n", encoding="utf-8")
+    conf_dir = oci_tmp_dir / "xdg_config" / "rclone"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    local_conf = conf_dir / "rclone.conf"
+    dummy_secret = "-".join(["DUMMY", "BBBB", "9999"])
+    dummy_access = ".".join(["dummy", "bbbb", "8888"])
+    secret_conf = (
+        "[vardictrust_gdrive]\n"
+        f"client_secret = {dummy_secret}\n"
+        f'token = {{"access_token":"{dummy_access}"}}\n'
+    )
+    local_conf.write_text(secret_conf, encoding="utf-8")
+
+    monkeypatch.setattr(
+        "lib.oci_vm_bootstrap._refresh_and_read_rclone_conf_b64",
+        lambda *_a, **_kw: base64.b64encode(secret_conf.encode("utf-8")).decode("ascii"),
+    )
+
+    def failing_ssh(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            255,
+            stdout="",
+            stderr=f"ssh failure echoing {dummy_secret} and {dummy_access}",
+        )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        push_rclone_conf_and_ledgers_to_vm_tmpfs(
+            "10.42.1.15",
+            ssh_key,
+            local_conf,
+            cache_dir=oci_tmp_dir,
+            runner=failing_ssh,
+        )
+    assert dummy_secret not in str(exc_info.value)
+    assert dummy_access not in str(exc_info.value)
+    assert "<REDACTED>" in str(exc_info.value)
