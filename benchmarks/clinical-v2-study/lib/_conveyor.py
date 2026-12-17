@@ -126,6 +126,10 @@ probe_media_qos_snapshot = _conveyor.probe_media_qos_snapshot
 solve_study_network_qos = _conveyor.solve_study_network_qos
 QoSHysteresisController = _conveyor.QoSHysteresisController
 wait_for_media_qos_clear = _conveyor.wait_for_media_qos_clear
+RecipeThreadPlan = _conveyor.RecipeThreadPlan
+solve_recipe_thread_plan = _conveyor.solve_recipe_thread_plan
+_execute_item = _conveyor._execute_item
+_has_complete_bwa_index = _conveyor._has_complete_bwa_index
 
 __all__ = [
     "APPEND_DECOYS_SIDECARS",
@@ -150,9 +154,12 @@ __all__ = [
     "ProcessGroupSupervisor",
     "QoSHysteresisController",
     "QoSTier",
+    "RecipeThreadPlan",
     "SingleInstanceLock",
     "StudyNetworkQoSBudget",
     "StudySandboxEnv",
+    "_execute_item",
+    "_has_complete_bwa_index",
     "_verify_post_action_outputs",
     "check_statvfs_headroom",
     "compute_projected_blackout_sleep",
@@ -165,6 +172,7 @@ __all__ = [
     "read_mem_available_bytes",
     "resolve_cache_paths",
     "run_conveyor_worker",
+    "solve_recipe_thread_plan",
     "solve_study_network_qos",
     "validate_cram_or_bam",
     "validate_media_backups_path",

@@ -1146,7 +1146,9 @@ def _wrap_low_priority_cmd(
     cmd: Sequence[str],
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Prepend `nice -n 19` and `ionice -c 3` when available on PATH."""
+    """Prepend `nice -n 19` and `ionice -c 3` when available on PATH (bypassed when VARDICTRUST_CLOUD_BURST=1)."""
+    if (env or os.environ).get("VARDICTRUST_CLOUD_BURST") == "1":
+        return [str(tok) for tok in cmd]
     prefix: list[str] = []
     search_path = (env or os.environ).get("PATH")
     nice_bin = shutil.which("nice", path=search_path) or shutil.which("nice")
@@ -1578,6 +1580,74 @@ def _split_read_structures(umi_read_structure: str | Sequence[str] | None, expec
     return parts
 
 
+@dataclasses.dataclass(frozen=True)
+class RecipeThreadPlan:
+    threads: int
+    mem_gib: int
+    align_threads: int
+    minimap2_threads: int
+    sort_threads: int
+    sort_mem_mib: int
+    view_threads: int
+    dump_threads: int
+    pigz_threads: int
+    fgumi_threads: int
+    fgumi_group_cons_threads: int
+    fgumi_max_mem_mib: int
+    bwa_explicit_batch_bases: int | None
+    demux_pigz_threads: int
+
+
+def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThreadPlan:
+    """Compute RAM-bounded per-stage thread plan; threads <= 4 reproduces exact legacy Plane 0 args."""
+    t = max(1, int(threads))
+    m_gib = max(4, int(mem_gib))
+    if t <= 4:
+        return RecipeThreadPlan(
+            threads=t,
+            mem_gib=m_gib,
+            align_threads=4,
+            minimap2_threads=3,
+            sort_threads=4,
+            sort_mem_mib=512,
+            view_threads=2,
+            dump_threads=2,
+            pigz_threads=2,
+            fgumi_threads=4,
+            fgumi_group_cons_threads=2,
+            fgumi_max_mem_mib=256,
+            bwa_explicit_batch_bases=None,
+            demux_pigz_threads=0,
+        )
+    align_t = max(4, t - 2)
+    minimap2_t = min(8, align_t)
+    sort_t = min(8, max(4, t // 3))
+    sort_mem_m = max(128, min(512, int((m_gib * 1024 * 0.25) // sort_t)))
+    view_t = min(8, max(4, t // 4))
+    dump_t = min(8, max(2, t // 3))
+    pigz_t = min(8, max(2, t // 3))
+    fgumi_t = min(16, max(4, t - 2))
+    fgumi_gc_t = min(16, max(4, t // 2))
+    fgumi_mm = 2048 if m_gib >= 16 else (1024 if m_gib >= 12 else 512)
+    demux_pz_t = min(4, max(2, t // 6))
+    return RecipeThreadPlan(
+        threads=t,
+        mem_gib=m_gib,
+        align_threads=align_t,
+        minimap2_threads=minimap2_t,
+        sort_threads=sort_t,
+        sort_mem_mib=sort_mem_m,
+        view_threads=view_t,
+        dump_threads=dump_t,
+        pigz_threads=pigz_t,
+        fgumi_threads=fgumi_t,
+        fgumi_group_cons_threads=fgumi_gc_t,
+        fgumi_max_mem_mib=fgumi_mm,
+        bwa_explicit_batch_bases=40_000_000,
+        demux_pigz_threads=demux_pz_t,
+    )
+
+
 def _build_post_fq_fgumi_steps(
     *,
     recipe: str,
@@ -1593,15 +1663,26 @@ def _build_post_fq_fgumi_steps(
     min_reads: int = 1,
     fgumi_bin: str = DEFAULT_FGUMI_BIN,
     env: Mapping[str, str] | None = None,
+    thread_plan: RecipeThreadPlan | None = None,
 ) -> list[PipelineStep]:
     """
     Build strictly serialized native-Rust fgumi + bwa mem steps starting from
-    compressed .fq.gz inputs (ZERO JVM flags, sort -@ 4 -m 512M, fgumi strictly
+    compressed .fq.gz inputs (ZERO JVM flags, RAM-bounded sort, fgumi strictly
     after bwa mem exits, ZERO uncompressed .fastq on disk).
     """
     for banned in ("-Xmx", "-Xms", "-XX:", "java"):
         if banned in fgumi_bin:
             raise ValueError(f"JVM launcher/flag forbidden for native Rust fgumi: {fgumi_bin}")
+
+    plan = thread_plan if thread_plan is not None else solve_recipe_thread_plan(4, 12)
+    fg_t = str(plan.fgumi_threads)
+    fg_gc_t = str(plan.fgumi_group_cons_threads)
+    fg_mm = f"{plan.fgumi_max_mem_mib}M"
+    s_t = str(plan.sort_threads)
+    s_m = f"{plan.sort_mem_mib}M"
+    bwa_t = str(plan.align_threads)
+    v_t = str(plan.view_threads)
+    cram_v_t = str(max(4, plan.view_threads))
 
     bwa = _resolve_tool("bwa", env)
     samtools = _resolve_tool("samtools", env)
@@ -1647,23 +1728,23 @@ def _build_post_fq_fgumi_steps(
             "--library",
             library_id,
             "--threads",
-            "4",
+            fg_t,
             "--max-memory",
-            "256M",
+            fg_mm,
         ]
     )
 
     bwa_pass1_shell = (
         f"set -euo pipefail; "
         f"{shlex.quote(pigz)} -dc {shlex.quote(str(align_fq_gz))} | "
-        f"{shlex.quote(bwa)} mem -t 4 -p -K 100000000 -Y {shlex.quote(str(bwa_prefix))} - | "
-        f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(raw_mapped_bam))} -"
+        f"{shlex.quote(bwa)} mem -t {bwa_t} -p -K 100000000 -Y {shlex.quote(str(bwa_prefix))} - | "
+        f"{shlex.quote(samtools)} view -@ {v_t} -b -1 -o {shlex.quote(str(raw_mapped_bam))} -"
     )
     bwa_pass2_shell = (
         f"set -euo pipefail; "
         f"{shlex.quote(pigz)} -dc {shlex.quote(str(cons_fq_gz))} | "
-        f"{shlex.quote(bwa)} mem -t 4 -p -K 100000000 -Y {shlex.quote(str(bwa_prefix))} - | "
-        f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(cons_raw_mapped_bam))} -"
+        f"{shlex.quote(bwa)} mem -t {bwa_t} -p -K 100000000 -Y {shlex.quote(str(bwa_prefix))} - | "
+        f"{shlex.quote(samtools)} view -@ {v_t} -b -1 -o {shlex.quote(str(cons_raw_mapped_bam))} -"
     )
 
     steps: list[PipelineStep] = [
@@ -1684,9 +1765,9 @@ def _build_post_fq_fgumi_steps(
                 "--order",
                 "queryname",
                 "-@",
-                "4",
+                s_t,
                 "-m",
-                "512M",
+                s_m,
                 "-T",
                 str(fgumi_tmp),
             ),
@@ -1702,9 +1783,9 @@ def _build_post_fq_fgumi_steps(
                 "-o",
                 str(align_fq_gz),
                 "-@",
-                "4",
+                fg_t,
                 "--max-memory",
-                "256M",
+                fg_mm,
             ),
         ),
         PipelineStep(
@@ -1724,9 +1805,9 @@ def _build_post_fq_fgumi_steps(
                 "--order",
                 "queryname",
                 "-@",
-                "4",
+                s_t,
                 "-m",
-                "512M",
+                s_m,
                 "-T",
                 str(fgumi_tmp),
             ),
@@ -1746,7 +1827,7 @@ def _build_post_fq_fgumi_steps(
                 "-o",
                 str(zipped_bam),
                 "-t",
-                "4",
+                fg_t,
             ),
             unlink_paths=(mapped_qname_bam, qname_ubam),
         ),
@@ -1762,9 +1843,9 @@ def _build_post_fq_fgumi_steps(
                 "--order",
                 "template-coordinate",
                 "-@",
-                "4",
+                s_t,
                 "-m",
-                "512M",
+                s_m,
                 "-T",
                 str(fgumi_tmp),
             ),
@@ -1784,9 +1865,9 @@ def _build_post_fq_fgumi_steps(
                 "--edits",
                 "1",
                 "--threads",
-                "2",
+                fg_gc_t,
                 "--max-memory",
-                "256M",
+                fg_mm,
             ),
             unlink_paths=(tc_sorted_bam,),
         ),
@@ -1802,9 +1883,9 @@ def _build_post_fq_fgumi_steps(
                 "--min-reads",
                 str(int(min_reads)),
                 "--threads",
-                "2",
+                fg_gc_t,
                 "--max-memory",
-                "256M",
+                fg_mm,
             ),
             unlink_paths=(grouped_bam,),
         ),
@@ -1820,9 +1901,9 @@ def _build_post_fq_fgumi_steps(
                 "--order",
                 "queryname",
                 "-@",
-                "4",
+                s_t,
                 "-m",
-                "512M",
+                s_m,
                 "-T",
                 str(fgumi_tmp),
             ),
@@ -1838,9 +1919,9 @@ def _build_post_fq_fgumi_steps(
                 "-o",
                 str(cons_fq_gz),
                 "-@",
-                "4",
+                fg_t,
                 "--max-memory",
-                "256M",
+                fg_mm,
             ),
         ),
         PipelineStep(
@@ -1860,9 +1941,9 @@ def _build_post_fq_fgumi_steps(
                 "--order",
                 "queryname",
                 "-@",
-                "4",
+                s_t,
                 "-m",
-                "512M",
+                s_m,
                 "-T",
                 str(fgumi_tmp),
             ),
@@ -1886,7 +1967,7 @@ def _build_post_fq_fgumi_steps(
                 "-o",
                 str(cons_zipped_bam),
                 "-t",
-                "4",
+                fg_t,
             ),
             unlink_paths=(cons_mapped_qname_bam, cons_qname_ubam),
         ),
@@ -1904,9 +1985,9 @@ def _build_post_fq_fgumi_steps(
                 "-M",
                 str(int(min_reads)),
                 "--threads",
-                "4",
+                fg_t,
                 "--max-memory",
-                "256M",
+                fg_mm,
             ),
             unlink_paths=(cons_zipped_bam,),
         ),
@@ -1922,9 +2003,9 @@ def _build_post_fq_fgumi_steps(
                 "--order",
                 "coordinate",
                 "-@",
-                "4",
+                s_t,
                 "-m",
-                "512M",
+                s_m,
                 "-T",
                 str(fgumi_tmp),
             ),
@@ -1936,7 +2017,7 @@ def _build_post_fq_fgumi_steps(
                 samtools,
                 "view",
                 "-@",
-                "4",
+                cram_v_t,
                 "-T",
                 str(ref_fasta),
                 "-O",
@@ -1966,14 +2047,16 @@ def build_fgumi_serialized_steps(
     min_reads: int = 1,
     fgumi_bin: str = DEFAULT_FGUMI_BIN,
     env: Mapping[str, str] | None = None,
+    thread_plan: RecipeThreadPlan | None = None,
 ) -> list[PipelineStep]:
     """
     Build complete SRA -> compressed .fq.gz (+ immediate .sra unlink) -> serialized
     native-Rust fgumi consensus -> CRAM 3.1 step sequence with zero uncompressed .fastq.
     """
+    plan = thread_plan if thread_plan is not None else solve_recipe_thread_plan(4, 12)
     fasterq = _resolve_tool("fasterq-dump", env)
-    pigz = _resolve_tool("pigz", env)
     sra_tmp = work_dir / "fasterq_tmp"
+    demux_pz_flag = f" --pigz-threads {plan.demux_pigz_threads}" if plan.demux_pigz_threads > 0 else ""
 
     if recipe == "SRA_TECH_FGUMI_SIMPLEX_CRAM":
         r1_gz = work_dir / "00_tech_r1.fq.gz"
@@ -1984,9 +2067,9 @@ def build_fgumi_serialized_steps(
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} "
             f"--split-spot --include-technical --stdout -m 100MB "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' "
-            f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
+            f"-t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
             f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
-            f"_demux-spots-gz --count 3 "
+            f"_demux-spots-gz --count 3{demux_pz_flag} "
             f"--outputs {shlex.quote(str(r1_gz))} {shlex.quote(str(r2_gz))} {shlex.quote(str(r3_gz))}"
         )
         dump_step = PipelineStep(
@@ -2004,9 +2087,9 @@ def build_fgumi_serialized_steps(
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} "
             f"--split-spot --stdout -m 100MB "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' "
-            f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
+            f"-t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
             f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
-            f"_demux-spots-gz --count 2 "
+            f"_demux-spots-gz --count 2{demux_pz_flag} "
             f"--outputs {shlex.quote(str(r1_gz))} {shlex.quote(str(r2_gz))}"
         )
         dump_step = PipelineStep(
@@ -2031,6 +2114,7 @@ def build_fgumi_serialized_steps(
         min_reads=min_reads,
         fgumi_bin=fgumi_bin,
         env=env,
+        thread_plan=thread_plan,
     )
     return [dump_step, *tail_steps]
 
@@ -2047,11 +2131,16 @@ def build_sra_align_steps(
     library_id: str,
     paired: bool = True,
     env: Mapping[str, str] | None = None,
+    thread_plan: RecipeThreadPlan | None = None,
 ) -> list[PipelineStep]:
     """
     Build zero-uncompressed-FASTQ streaming SRA -> aligner -> unsorted.bam (+ .sra unlink)
     followed by serialized samtools sort -> CRAM 3.1.
     """
+    plan = thread_plan if thread_plan is not None else solve_recipe_thread_plan(4, 12)
+    bwa_k_flag = f"-K {plan.bwa_explicit_batch_bases} " if plan.bwa_explicit_batch_bases is not None else ""
+    demux_pz_flag = f" --pigz-threads {plan.demux_pigz_threads}" if plan.demux_pigz_threads > 0 else ""
+
     fasterq = _resolve_tool("fasterq-dump", env)
     samtools = _resolve_tool("samtools", env)
     pigz = _resolve_tool("pigz", env)
@@ -2069,15 +2158,15 @@ def build_sra_align_steps(
         dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
-            f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e 2 | "
-            f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(bwa_fq_gz))}"
+            f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
+            f"{shlex.quote(pigz)} -1 -p {plan.pigz_threads} > {shlex.quote(str(bwa_fq_gz))}"
         )
         steps.append(PipelineStep(label="sra_bwa_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
         align_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(bwa)} mem -t 4 {pe_flag}-Y -R {shlex.quote(rg_str)} "
+            f"{shlex.quote(bwa)} mem -t {plan.align_threads} {pe_flag}{bwa_k_flag}-Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(align_index))} {shlex.quote(str(bwa_fq_gz))} | "
-            f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
+            f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -o {shlex.quote(str(unsorted_bam))} -"
         )
         steps.append(PipelineStep(label="sra_bwa_align", shell_cmd=align_shell, unlink_paths=(bwa_fq_gz,)))
 
@@ -2089,16 +2178,16 @@ def build_sra_align_steps(
         dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
-            f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e 2 | "
-            f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(mm2_fq_gz))}"
+            f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
+            f"{shlex.quote(pigz)} -1 -p {plan.pigz_threads} > {shlex.quote(str(mm2_fq_gz))}"
         )
         steps.append(PipelineStep(label="sra_mm2_sr_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
         align_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(mm2)} -ax sr {frag_flag}--eqx --split-prefix={shlex.quote(str(mm2_split_prefix))} "
-            f"-t 3 -I 500M -K 25M -Y -R {shlex.quote(rg_str)} "
+            f"-t {plan.minimap2_threads} -I 500M -K 25M -Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_fq_gz))} | "
-            f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
+            f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
         )
         steps.append(PipelineStep(label="sra_mm2_sr_align", shell_cmd=align_shell, unlink_paths=(mm2_fq_gz,)))
 
@@ -2109,16 +2198,16 @@ def build_sra_align_steps(
         dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
-            f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
-            f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(mm2_splice_gz))}"
+            f"-t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
+            f"{shlex.quote(pigz)} -1 -p {plan.pigz_threads} > {shlex.quote(str(mm2_splice_gz))}"
         )
         steps.append(PipelineStep(label="sra_mm2_splice_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
         align_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(mm2)} -ax splice:hq -uf --eqx --split-prefix={shlex.quote(str(mm2_split_prefix))} "
-            f"-t 3 -I 500M -K 25M -Y -R {shlex.quote(rg_str)} "
+            f"-t {plan.minimap2_threads} -I 500M -K 25M -Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_splice_gz))} | "
-            f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
+            f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
         )
         steps.append(PipelineStep(label="sra_mm2_splice_align", shell_cmd=align_shell, unlink_paths=(mm2_splice_gz,)))
 
@@ -2135,33 +2224,34 @@ def build_sra_align_steps(
             demux = (
                 f"set -euo pipefail; "
                 f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
-                f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e 2 | "
+                f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
                 f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
-                f"_demux-spots-gz --count 2 --outputs {shlex.quote(str(r1_gz))} {shlex.quote(str(r2_gz))}"
+                f"_demux-spots-gz --count 2{demux_pz_flag} --outputs {shlex.quote(str(r1_gz))} {shlex.quote(str(r2_gz))}"
             )
             steps.append(PipelineStep(label="sra_hisat2_demux_gz", shell_cmd=demux, unlink_paths=(sra_path,)))
             hs_shell = (
                 f"set -euo pipefail; "
-                f"{shlex.quote(hisat2)} -p 4 --dta --rg-id {shlex.quote(library_id)} --rg SM:{shlex.quote(sample_name)} "
+                f"{shlex.quote(hisat2)} -p {plan.align_threads} --dta --rg-id {shlex.quote(library_id)} --rg SM:{shlex.quote(sample_name)} "
                 f"-x {shlex.quote(str(align_index))} -1 {shlex.quote(str(r1_gz))} -2 {shlex.quote(str(r2_gz))} | "
                 f"{remap_pipe} | "
-                f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
+                f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
             )
             steps.append(PipelineStep(label="hisat2_align_pe", shell_cmd=hs_shell, unlink_paths=(r1_gz, r2_gz)))
         else:
+            se_pigz_t = max(4, plan.pigz_threads)
             dump_se = (
                 f"set -euo pipefail; "
                 f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
-                f"-t {shlex.quote(str(sra_tmp))} -e 2 | "
-                f"{shlex.quote(pigz)} -1 -p 4 > {shlex.quote(str(r1_gz))}"
+                f"-t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
+                f"{shlex.quote(pigz)} -1 -p {se_pigz_t} > {shlex.quote(str(r1_gz))}"
             )
             steps.append(PipelineStep(label="sra_hisat2_se_gz", shell_cmd=dump_se, unlink_paths=(sra_path,)))
             hs_shell = (
                 f"set -euo pipefail; "
-                f"{shlex.quote(hisat2)} -p 4 --dta --rg-id {shlex.quote(library_id)} --rg SM:{shlex.quote(sample_name)} "
+                f"{shlex.quote(hisat2)} -p {plan.align_threads} --dta --rg-id {shlex.quote(library_id)} --rg SM:{shlex.quote(sample_name)} "
                 f"-x {shlex.quote(str(align_index))} -U {shlex.quote(str(r1_gz))} | "
                 f"{remap_pipe} | "
-                f"{shlex.quote(samtools)} view -@ 2 -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
+                f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
             )
             steps.append(PipelineStep(label="hisat2_align_se", shell_cmd=hs_shell, unlink_paths=(r1_gz,)))
 
@@ -2173,16 +2263,16 @@ def build_sra_align_steps(
         dump_rx = (
             f"set -euo pipefail; "
             f"{shlex.quote(samdump)} -u {shlex.quote(str(sra_path))} | "
-            f"{shlex.quote(samtools)} collate -@ 2 -u -O - {shlex.quote(str(col_prefix))} | "
-            f"{shlex.quote(samtools)} fastq -@ 2 -T RX,QX,MI -N -0 /dev/null -s /dev/null - | "
-            f"{shlex.quote(pigz)} -1 -p 2 > {shlex.quote(str(rx_fq_gz))}"
+            f"{shlex.quote(samtools)} collate -@ {plan.view_threads} -u -O - {shlex.quote(str(col_prefix))} | "
+            f"{shlex.quote(samtools)} fastq -@ {plan.view_threads} -T RX,QX,MI -N -0 /dev/null -s /dev/null - | "
+            f"{shlex.quote(pigz)} -1 -p {plan.pigz_threads} > {shlex.quote(str(rx_fq_gz))}"
         )
         steps.append(PipelineStep(label="samdump_rx_to_gz", shell_cmd=dump_rx, unlink_paths=(sra_path,)))
         align_rx = (
             f"set -euo pipefail; "
             f"{shlex.quote(pigz)} -dc {shlex.quote(str(rx_fq_gz))} | "
-            f"{shlex.quote(bwa)} mem -t 4 -p -C -Y -R {shlex.quote(rg_str)} {shlex.quote(str(align_index))} - | "
-            f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
+            f"{shlex.quote(bwa)} mem -t {plan.align_threads} -p -C {bwa_k_flag}-Y -R {shlex.quote(rg_str)} {shlex.quote(str(align_index))} - | "
+            f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -o {shlex.quote(str(unsorted_bam))} -"
         )
         steps.append(PipelineStep(label="bwa_mem_rx_tags", shell_cmd=align_rx, unlink_paths=(rx_fq_gz,)))
     else:
@@ -2195,9 +2285,9 @@ def build_sra_align_steps(
                 samtools,
                 "sort",
                 "-@",
-                "4",
+                str(plan.sort_threads),
                 "-m",
-                "512M",
+                f"{plan.sort_mem_mib}M",
                 "-T",
                 str(sort_tmp),
                 "-O",
@@ -2349,12 +2439,54 @@ def _demux_spots_to_gzip(
     spot_count: int,
     out_paths: Sequence[pathlib.Path],
     in_stream: io.BufferedIOBase | Any | None = None,
+    *,
+    pigz_threads: int = 0,
+    env: Mapping[str, str] | None = None,
 ) -> int:
     """Stream 4-line FASTQ records into N gzipped files with spot-ID synchronization and zero disk temp."""
     if len(out_paths) != spot_count or spot_count < 1:
         raise ValueError(f"Expected {spot_count} outputs, got {len(out_paths)}")
     src = in_stream if in_stream is not None else sys.stdin.buffer
-    handles = [gzip.open(p, "wb", compresslevel=1) for p in out_paths]
+    pz_t = max(0, int(pigz_threads))
+    pigz_bin = (
+        shutil.which("pigz", path=(env or os.environ).get("PATH")) or shutil.which("pigz")
+        if pz_t > 0
+        else None
+    )
+    pigz_procs: list[subprocess.Popen[bytes]] = []
+    out_raw_fhs: list[Any] = []
+    if pigz_bin is not None:
+        proc_env = dict(env) if env is not None else None
+        try:
+            for p in out_paths:
+                ofh = open(p, "wb")
+                out_raw_fhs.append(ofh)
+                proc = subprocess.Popen(
+                    [pigz_bin, "-1", "-p", str(pz_t), "-c"],
+                    stdin=subprocess.PIPE,
+                    stdout=ofh,
+                    stderr=subprocess.PIPE,
+                    env=proc_env,
+                )
+                pigz_procs.append(proc)
+            handles: list[Any] = [proc.stdin for proc in pigz_procs]
+        except Exception:
+            for proc in pigz_procs:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            for ofh in out_raw_fhs:
+                try:
+                    ofh.close()
+                except Exception:
+                    pass
+            raise
+    else:
+        handles = [gzip.open(p, "wb", compresslevel=1) for p in out_paths]
+
+    body_exc: BaseException | None = None
     try:
         total_records = 0
         emitted_tuples = 0
@@ -2418,9 +2550,35 @@ def _demux_spots_to_gzip(
             raise RuntimeError(
                 f"Unbalanced FASTQ stream: {total_records} records not divisible by spot_count={spot_count}"
             )
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
         for fh in handles:
-            fh.close()
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        pigz_errs: list[str] = []
+        for idx, proc in enumerate(pigz_procs):
+            err_b = b""
+            try:
+                if proc.stderr is not None:
+                    err_b = proc.stderr.read()
+                    proc.stderr.close()
+                rc = proc.wait()
+                if rc != 0:
+                    pigz_errs.append(f"pigz[{idx}] rc={rc}: {err_b.decode('utf-8', errors='replace').strip()[:200]}")
+            except Exception as exc:
+                pigz_errs.append(f"pigz[{idx}] wait error: {exc}")
+        for ofh in out_raw_fhs:
+            try:
+                ofh.close()
+            except Exception:
+                pass
+        if body_exc is None and pigz_errs:
+            raise RuntimeError("; ".join(pigz_errs))
     return 0
 
 
@@ -4168,6 +4326,7 @@ def _execute_item(
     qos_sleep_fn: Callable[[float], None] | None = None,
     on_qos_pause: Callable[[str, StudyNetworkQoSBudget, MediaQoSSnapshot], None] | None = None,
     ignore_blackout: bool = False,
+    thread_plan: RecipeThreadPlan | None = None,
 ) -> tuple[bool, str, int]:
     """Execute one manifest item's transform_recipe (+ optional post_action) and promote atomically."""
     iid = str(item["id"])
@@ -4367,7 +4526,11 @@ def _execute_item(
                         ignore_blackout=ignore_blackout,
                     )
                     eff_rate = max(1, min(int(max_rate_mbps), int(budget.download_mb_s)))
-                    sam_threads = max(1, min(4, int(budget.samtools_threads)))
+                    sam_threads = (
+                        thread_plan.view_threads
+                        if thread_plan is not None
+                        else max(1, min(4, int(budget.samtools_threads)))
+                    )
                     extra_x = f"-x {shlex.quote(str(strip_tags))} " if strip_tags else ""
                     if u.startswith("gs://") and budget.tier == "minimal_sprint":
                         src_stream = f"{shlex.quote(_resolve_tool('gsutil', env))} cat {shlex.quote(u)}"
@@ -4486,14 +4649,17 @@ def _execute_item(
             pigz = _resolve_tool("pigz", env)
             sample = str(item.get("sample_name") or item.get("dataset_id") or iid)
             rg = f"@RG\\tID:{iid}\\tSM:{sample}\\tLB:{iid}\\tPL:ILLUMINA"
+            c_plan = thread_plan if thread_plan is not None else solve_recipe_thread_plan(4, 12)
+            c_bwa_k = f"-K {c_plan.bwa_explicit_batch_bases} " if c_plan.bwa_explicit_batch_bases is not None else ""
+            c_pigz_t = max(4, c_plan.pigz_threads)
             collate_steps = [
                 PipelineStep(
                     label="collate_bam_to_fq_gz",
                     shell_cmd=(
                         f"set -euo pipefail; "
-                        f"{shlex.quote(samtools)} collate -@ 2 -u -O {shlex.quote(str(src_bam_part))} {shlex.quote(str(work_dir / 'col'))} | "
-                        f"{shlex.quote(samtools)} fastq -@ 2 -N -0 /dev/null -s /dev/null - | "
-                        f"{shlex.quote(pigz)} -1 -p 4 > {shlex.quote(str(fq_gz))}"
+                        f"{shlex.quote(samtools)} collate -@ {c_plan.view_threads} -u -O {shlex.quote(str(src_bam_part))} {shlex.quote(str(work_dir / 'col'))} | "
+                        f"{shlex.quote(samtools)} fastq -@ {c_plan.view_threads} -N -0 /dev/null -s /dev/null - | "
+                        f"{shlex.quote(pigz)} -1 -p {c_pigz_t} > {shlex.quote(str(fq_gz))}"
                     ),
                     unlink_paths=(src_bam_part,),
                 ),
@@ -4502,8 +4668,8 @@ def _execute_item(
                     shell_cmd=(
                         f"set -euo pipefail; "
                         f"{shlex.quote(pigz)} -dc {shlex.quote(str(fq_gz))} | "
-                        f"{shlex.quote(bwa)} mem -t 4 -p -Y -R {shlex.quote(rg)} {shlex.quote(str(bwa_prefix))} - | "
-                        f"{shlex.quote(samtools)} view -@ 2 -b -1 -o {shlex.quote(str(unsorted_bam))} -"
+                        f"{shlex.quote(bwa)} mem -t {c_plan.align_threads} -p {c_bwa_k}-Y -R {shlex.quote(rg)} {shlex.quote(str(bwa_prefix))} - | "
+                        f"{shlex.quote(samtools)} view -@ {c_plan.view_threads} -b -1 -o {shlex.quote(str(unsorted_bam))} -"
                     ),
                     unlink_paths=(fq_gz,),
                 ),
@@ -4513,9 +4679,9 @@ def _execute_item(
                         samtools,
                         "sort",
                         "-@",
-                        "4",
+                        str(c_plan.sort_threads),
                         "-m",
-                        "512M",
+                        f"{c_plan.sort_mem_mib}M",
                         "-T",
                         str(work_dir / "sort"),
                         "-O",
@@ -4638,6 +4804,7 @@ def _execute_item(
                     min_reads=int(item.get("min_reads", 1)),
                     fgumi_bin=_resolve_tool("fgumi", env),
                     env=env,
+                    thread_plan=thread_plan,
                 )
             else:
                 align_idx = hisat2_prefix if recipe == "SRA_HISAT2_CRAM" else (bwa_prefix or ref_fa)
@@ -4653,6 +4820,7 @@ def _execute_item(
                     library_id=f"{iid}_{acc}",
                     paired=bool(item.get("paired", True)),
                     env=env,
+                    thread_plan=thread_plan,
                 )
 
             ok_run, msg_run = execute_serialized_steps(
@@ -4676,12 +4844,13 @@ def _execute_item(
             os.replace(per_acc_crams[0], part_cram)
             os.replace(pathlib.Path(str(per_acc_crams[0]) + ".crai"), part_crai)
         else:
+            merge_threads = str(max(4, thread_plan.view_threads) if thread_plan is not None else 4)
             merge_res = supervisor.run(
                 [
                     samtools,
                     "merge",
                     "-@",
-                    "4",
+                    merge_threads,
                     "--reference",
                     str(ref_fa),
                     "-O",
@@ -5466,6 +5635,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     dp = sub.add_parser("_demux-spots-gz")
     dp.add_argument("--count", type=int, required=True)
+    dp.add_argument("--pigz-threads", type=int, default=0)
     dp.add_argument("--outputs", nargs="+", required=True)
 
     rp = sub.add_parser("_remap-sam-to-fai")
@@ -5499,7 +5669,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.subcmd == "sweep-tmp":
         return cmd_sweep_tmp(args)
     if args.subcmd == "_demux-spots-gz":
-        return _demux_spots_to_gzip(args.count, [pathlib.Path(x) for x in args.outputs])
+        return _demux_spots_to_gzip(
+            args.count,
+            [pathlib.Path(x) for x in args.outputs],
+            pigz_threads=int(getattr(args, "pigz_threads", 0) or 0),
+        )
     if args.subcmd == "_remap-sam-to-fai":
         return _remap_sam_stream_to_fai(pathlib.Path(args.fai))
     return 1

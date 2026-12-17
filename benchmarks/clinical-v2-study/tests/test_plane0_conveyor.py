@@ -2863,6 +2863,302 @@ class TestPlane0Conveyor(unittest.TestCase):
             ],
         )
 
+    def test_17_recipe_thread_plan_legacy_parity_and_modal_scaling(self):
+        """
+        Real-data provenance: loads verbatim manifest entries from
+        benchmarks/clinical-v2-study/config/plane0_pods_manifest.json
+        (P1_C06D1_QGN1_SampleC_SRR13224712, P1_C13D4_ILM2_SampleDf_ST23_SRR13385616,
+        P1_C18D2_AGL1_SampleB_ST03_SRR18185258, P1_C04D3_ROC1_SampleB_ST18_SRR13386657,
+        P1_C10D4_Kinnex_Hs578T_SRR40571718, P1_C10D3_HS746T_RNA_SRR8615322,
+        P1_C02D4_HG003_Oslo_GRCh38_cram) and extracts real sequencing reads from
+        git-tracked VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/
+        172T_S8.final.chr1_sliced_SOOBE.bam for _demux_spots_to_gzip pigz parity.
+        """
+        manifest = json.loads((STUDY_DIR / "config" / "plane0_pods_manifest.json").read_text(encoding="utf-8"))
+        by_id = {it["id"]: it for it in manifest["items"]}
+        cache_root = self.td_path / "m1_thread_plan_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root)
+        work_dir = sandbox.tmp_dir / "work_m1"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        ref_fa = self.hs37d5_fa
+        bwa_prefix = self.hs37d5_fa
+        hs_prefix = work_dir / "genome_snp_tran"
+
+        # 1. Legacy parity: solve_recipe_thread_plan(4, 12) must emit byte-identical steps to None
+        legacy_plan = self.mod.solve_recipe_thread_plan(threads=4, mem_gib=12)
+        self.assertEqual(legacy_plan.align_threads, 4)
+        self.assertEqual(legacy_plan.minimap2_threads, 3)
+        self.assertEqual(legacy_plan.sort_threads, 4)
+        self.assertEqual(legacy_plan.sort_mem_mib, 512)
+        self.assertEqual(legacy_plan.fgumi_max_mem_mib, 256)
+        self.assertIsNone(legacy_plan.bwa_explicit_batch_bases)
+        self.assertEqual(legacy_plan.demux_pigz_threads, 0)
+
+        fgumi_ids = (
+            "P1_C06D1_QGN1_SampleC_SRR13224712",
+            "P1_C13D4_ILM2_SampleDf_ST23_SRR13385616",
+            "P1_C18D2_AGL1_SampleB_ST03_SRR18185258",
+        )
+        for iid in fgumi_ids:
+            it = by_id[iid]
+            kwargs = dict(
+                recipe=it["transform_recipe"],
+                sra_path=work_dir / f"{it['sra_accession']}.sra",
+                work_dir=work_dir / iid,
+                ref_fasta=ref_fa,
+                bwa_prefix=bwa_prefix,
+                out_cram=work_dir / f"{iid}.cram",
+                sample_name=it["dataset_id"],
+                library_id=iid,
+                umi_read_structure=it.get("umi_read_structure"),
+                min_reads=int(it.get("min_reads", 1)),
+                fgumi_bin=str(FGUMI_BIN) if FGUMI_BIN.exists() else "fgumi",
+                env=sandbox.env,
+            )
+            default_steps = self.mod.build_fgumi_serialized_steps(**kwargs)
+            explicit_steps = self.mod.build_fgumi_serialized_steps(**kwargs, thread_plan=legacy_plan)
+            self.assertEqual(default_steps, explicit_steps, f"Legacy parity broke on {iid}")
+
+        sra_ids = (
+            ("P1_C13D4_TSO500_SRR19345719", bwa_prefix),
+            ("P1_C04D3_ROC1_SampleB_ST18_SRR13386657", bwa_prefix),
+            ("P1_C10D4_Kinnex_Hs578T_SRR40571718", ref_fa),
+            ("P1_C10D3_HS746T_RNA_SRR8615322", hs_prefix),
+        )
+        for iid, align_idx in sra_ids:
+            it = by_id[iid]
+            kwargs = dict(
+                recipe=it["transform_recipe"],
+                sra_path=work_dir / f"{it['sra_accession']}.sra",
+                work_dir=work_dir / iid,
+                ref_fasta=ref_fa,
+                align_index=align_idx,
+                out_cram=work_dir / f"{iid}.cram",
+                sample_name=it["dataset_id"],
+                library_id=iid,
+                paired=bool(it.get("paired", True)),
+                env=sandbox.env,
+            )
+            default_steps = self.mod.build_sra_align_steps(**kwargs)
+            explicit_steps = self.mod.build_sra_align_steps(**kwargs, thread_plan=legacy_plan)
+            self.assertEqual(default_steps, explicit_steps, f"Legacy parity broke on {iid}")
+
+        # 2. Modal high-vCPU RAM-bounded plans
+        plan_24 = self.mod.solve_recipe_thread_plan(threads=24, mem_gib=16)
+        plan_30 = self.mod.solve_recipe_thread_plan(threads=30, mem_gib=24)
+        plan_12g = self.mod.solve_recipe_thread_plan(threads=16, mem_gib=12)
+        self.assertEqual(plan_12g.fgumi_max_mem_mib, 1024)
+        for p in (plan_24, plan_30):
+            self.assertEqual(p.sort_threads, min(8, max(4, p.threads // 3)))
+            self.assertLessEqual(p.sort_threads * p.sort_mem_mib, int(p.mem_gib * 1024 * 0.25))
+            self.assertGreaterEqual(p.sort_mem_mib, 128)
+            self.assertLessEqual(p.sort_mem_mib, 512)
+            self.assertEqual(p.fgumi_max_mem_mib, 2048)
+            self.assertEqual(p.bwa_explicit_batch_bases, 40_000_000)
+            self.assertGreaterEqual(p.demux_pigz_threads, 2)
+
+        # Verify scaled fgumi steps on real QGN1 / AGL1 manifest entries
+        qgn_it = by_id["P1_C06D1_QGN1_SampleC_SRR13224712"]
+        fg_scaled = self.mod.build_fgumi_serialized_steps(
+            recipe=qgn_it["transform_recipe"],
+            sra_path=work_dir / "SRR13224712.sra",
+            work_dir=work_dir / "qgn_scaled",
+            ref_fasta=ref_fa,
+            bwa_prefix=bwa_prefix,
+            out_cram=work_dir / "qgn_scaled.cram",
+            sample_name=qgn_it["dataset_id"],
+            library_id=qgn_it["id"],
+            umi_read_structure=qgn_it["umi_read_structure"],
+            min_reads=1,
+            fgumi_bin=str(FGUMI_BIN) if FGUMI_BIN.exists() else "fgumi",
+            env=sandbox.env,
+            thread_plan=plan_30,
+        )
+        self.assertIn(f"--pigz-threads {plan_30.demux_pigz_threads}", fg_scaled[0].shell_cmd or "")
+        self.assertIn(f"-e {plan_30.dump_threads}", fg_scaled[0].shell_cmd or "")
+        sort_steps = [s for s in fg_scaled if s.argv and len(s.argv) > 1 and s.argv[1] == "sort"]
+        self.assertEqual(len(sort_steps), 6)
+        for st in sort_steps:
+            self.assertIn(str(plan_30.sort_threads), st.argv)
+            self.assertIn(f"{plan_30.sort_mem_mib}M", st.argv)
+        zipper_steps = [s for s in fg_scaled if s.argv and len(s.argv) > 1 and s.argv[1] == "zipper"]
+        self.assertEqual(len(zipper_steps), 2)
+        for st in zipper_steps:
+            self.assertIn(str(plan_30.fgumi_threads), st.argv)
+        max_mem_steps = [s for s in fg_scaled if s.argv and "--max-memory" in s.argv]
+        self.assertEqual(len(max_mem_steps), 6)
+        for st in max_mem_steps:
+            idx_mm = st.argv.index("--max-memory")
+            self.assertEqual(st.argv[idx_mm + 1], "2048M")
+        bwa_fg_steps = [s for s in fg_scaled if s.shell_cmd and " mem " in s.shell_cmd]
+        self.assertEqual(len(bwa_fg_steps), 2)
+        for st in bwa_fg_steps:
+            self.assertIn(f"mem -t {plan_30.align_threads} -p -K 100000000 -Y", st.shell_cmd)
+
+        # Verify scaled SRA_STREAM_BWA_CRAM, SRA_SAMDUMP_RX_CRAM, SRA_MINIMAP2_SPLICE_CRAM, SRA_HISAT2_CRAM
+        bwa_it = by_id["P1_C13D4_TSO500_SRR19345719"]
+        bwa_steps = self.mod.build_sra_align_steps(
+            recipe=bwa_it["transform_recipe"],
+            sra_path=work_dir / "SRR19345719.sra",
+            work_dir=work_dir / "bwa_s",
+            ref_fasta=ref_fa,
+            align_index=bwa_prefix,
+            out_cram=work_dir / "bwa_s.cram",
+            sample_name=bwa_it["dataset_id"],
+            library_id=bwa_it["id"],
+            paired=True,
+            env=sandbox.env,
+            thread_plan=plan_24,
+        )
+        self.assertIn(f"mem -t {plan_24.align_threads} -p -K 40000000 -Y", bwa_steps[1].shell_cmd or "")
+        self.assertIn(str(plan_24.sort_threads), bwa_steps[2].argv or ())
+        self.assertIn(f"{plan_24.sort_mem_mib}M", bwa_steps[2].argv or ())
+
+        roc_it = by_id["P1_C04D3_ROC1_SampleB_ST18_SRR13386657"]
+        roc_steps = self.mod.build_sra_align_steps(
+            recipe=roc_it["transform_recipe"],
+            sra_path=work_dir / "SRR13386657.sra",
+            work_dir=work_dir / "roc_s",
+            ref_fasta=ref_fa,
+            align_index=bwa_prefix,
+            out_cram=work_dir / "roc_s.cram",
+            sample_name=roc_it["dataset_id"],
+            library_id=roc_it["id"],
+            paired=True,
+            env=sandbox.env,
+            thread_plan=plan_24,
+        )
+        self.assertIn(f"collate -@ {plan_24.view_threads}", roc_steps[0].shell_cmd or "")
+        self.assertIn(f"fastq -@ {plan_24.view_threads}", roc_steps[0].shell_cmd or "")
+        self.assertIn(f"pigz' -1 -p {plan_24.pigz_threads}" if "'" in (roc_steps[0].shell_cmd or "") else f"-1 -p {plan_24.pigz_threads}", roc_steps[0].shell_cmd or "")
+        self.assertIn(f"mem -t {plan_24.align_threads} -p -C -K 40000000 -Y", roc_steps[1].shell_cmd or "")
+
+        kin_it = by_id["P1_C10D4_Kinnex_Hs578T_SRR40571718"]
+        kin_steps = self.mod.build_sra_align_steps(
+            recipe=kin_it["transform_recipe"],
+            sra_path=work_dir / "SRR40571718.sra",
+            work_dir=work_dir / "kin_s",
+            ref_fasta=ref_fa,
+            align_index=ref_fa,
+            out_cram=work_dir / "kin_s.cram",
+            sample_name=kin_it["dataset_id"],
+            library_id=kin_it["id"],
+            paired=bool(kin_it.get("paired", True)),
+            env=sandbox.env,
+            thread_plan=plan_24,
+        )
+        self.assertIn(f"-t {plan_24.minimap2_threads} -I 500M -K 25M -Y", kin_steps[1].shell_cmd or "")
+        self.assertLessEqual(plan_24.minimap2_threads, 8)
+
+        rna_it = by_id["P1_C10D3_HS746T_RNA_SRR8615322"]
+        rna_steps = self.mod.build_sra_align_steps(
+            recipe=rna_it["transform_recipe"],
+            sra_path=work_dir / "SRR8615322.sra",
+            work_dir=work_dir / "rna_s",
+            ref_fasta=ref_fa,
+            align_index=hs_prefix,
+            out_cram=work_dir / "rna_s.cram",
+            sample_name=rna_it["dataset_id"],
+            library_id=rna_it["id"],
+            paired=True,
+            env=sandbox.env,
+            thread_plan=plan_24,
+        )
+        self.assertIn(f"--pigz-threads {plan_24.demux_pigz_threads}", rna_steps[0].shell_cmd or "")
+        self.assertIn(f"-p {plan_24.align_threads} --dta", rna_steps[1].shell_cmd or "")
+
+        # 3. _wrap_low_priority_cmd skips nice/ionice under VARDICTRUST_CLOUD_BURST=1
+        self.assertEqual(
+            self.mod._wrap_low_priority_cmd(["echo", "ok"], env={"VARDICTRUST_CLOUD_BURST": "1", "PATH": sandbox.env["PATH"]}),
+            ["echo", "ok"],
+        )
+        host_wrapped = self.mod._wrap_low_priority_cmd(["echo", "ok"], env={"PATH": sandbox.env["PATH"]})
+        self.assertEqual(host_wrapped[-2:], ["echo", "ok"])
+        if shutil.which("nice"):
+            self.assertIn("-n", host_wrapped)
+
+        # 4. _demux_spots_to_gzip pigz_threads=2 matches gzip.open output on real 172T_S8 reads
+        real_bam = VARDICTJAVA_INT_BAMS_DIR / "172T_S8.final.chr1_sliced_SOOBE.bam"
+        self.assertTrue(real_bam.is_file(), f"Missing real BAM fixture: {real_bam}")
+        fq_bytes = subprocess.check_output([SAMTOOLS_BIN, "fastq", str(real_bam)], env=sandbox.env)
+        fq_lines = fq_bytes.splitlines(keepends=True)
+        n_recs = (len(fq_lines) // 4)
+        n_even = (n_recs // 2) * 2
+        self.assertGreaterEqual(n_even, 4, "Need at least 4 real FASTQ records from 172T_S8")
+        # Build paired /1 and /2 spot stream from consecutive real reads
+        spot_stream_chunks: list[bytes] = []
+        for idx in range(0, min(n_even, 40), 2):
+            spot_id = (idx // 2) + 1
+            for mate_i, rec_i in ((1, idx), (2, idx + 1)):
+                base = rec_i * 4
+                spot_stream_chunks.append(f"@172T_S8.{spot_id}/{mate_i}\n".encode("ascii"))
+                spot_stream_chunks.append(fq_lines[base + 1])
+                spot_stream_chunks.append(b"+\n")
+                spot_stream_chunks.append(fq_lines[base + 3])
+        real_spot_payload = b"".join(spot_stream_chunks)
+
+        gz_r1 = work_dir / "demux_gz_r1.fq.gz"
+        gz_r2 = work_dir / "demux_gz_r2.fq.gz"
+        pz_r1 = work_dir / "demux_pz_r1.fq.gz"
+        pz_r2 = work_dir / "demux_pz_r2.fq.gz"
+        self.assertEqual(
+            self.mod._demux_spots_to_gzip(2, [gz_r1, gz_r2], in_stream=io.BytesIO(real_spot_payload), pigz_threads=0, env=sandbox.env),
+            0,
+        )
+        self.assertEqual(
+            self.mod._demux_spots_to_gzip(2, [pz_r1, pz_r2], in_stream=io.BytesIO(real_spot_payload), pigz_threads=2, env=sandbox.env),
+            0,
+        )
+        self.assertEqual(gzip.open(gz_r1, "rb").read(), gzip.open(pz_r1, "rb").read())
+        self.assertEqual(gzip.open(gz_r2, "rb").read(), gzip.open(pz_r2, "rb").read())
+
+        # 5. BAM_REHEADER_COLLATE_BWA_CRAM inside _execute_item uses scaled thread_plan
+        oslo_it = by_id["P1_C02D4_HG003_Oslo_GRCh38_cram"]
+        captured_steps: list[object] = []
+
+        def fake_dl_mirrors(**kwargs):
+            p = kwargs["tmp_dir"] / kwargs["dest_name"]
+            p.write_bytes(b"BAM")
+            return True, p, "OK"
+
+        def fake_exec_steps(steps, **kwargs):
+            captured_steps.extend(steps)
+            for st in steps:
+                if st.argv and "-o" in st.argv:
+                    out_p = pathlib.Path(st.argv[st.argv.index("-o") + 1])
+                    out_p.write_bytes(b"CRAM")
+                    pathlib.Path(str(out_p) + ".crai").write_bytes(b"CRAI")
+            return True, "OK"
+
+        sup = self.mod.ProcessGroupSupervisor()
+        refs_map = {
+            oslo_it["ref_fasta_id"]: {
+                "fasta_path": str(ref_fa),
+                "bwa_prefix": str(bwa_prefix),
+            }
+        }
+        with mock.patch.object(self.mod, "ensure_bwa_index", return_value=bwa_prefix), mock.patch.object(
+            self.mod, "download_with_mirrors", side_effect=fake_dl_mirrors
+        ), mock.patch.object(self.mod, "execute_serialized_steps", side_effect=fake_exec_steps), mock.patch.object(
+            self.mod, "validate_cram_or_bam", return_value=(True, "OK")
+        ):
+            ok_oslo, msg_oslo, _ = self.mod._execute_item(
+                item=oslo_it,
+                dest_path=sandbox.prestage_dir / "a1_cram" / "oslo_test.cram",
+                references=refs_map,
+                sandbox=sandbox,
+                max_rate_mbps=500,
+                supervisor=sup,
+                ignore_blackout=True,
+                thread_plan=plan_24,
+            )
+        self.assertTrue(ok_oslo, msg_oslo)
+        self.assertEqual(len(captured_steps), 3)
+        self.assertIn(f"collate -@ {plan_24.view_threads}", captured_steps[0].shell_cmd or "")
+        self.assertIn(f"mem -t {plan_24.align_threads} -p -K 40000000 -Y", captured_steps[1].shell_cmd or "")
+        self.assertIn(str(plan_24.sort_threads), captured_steps[2].argv or ())
+        self.assertIn(f"{plan_24.sort_mem_mib}M", captured_steps[2].argv or ())
+
 
 if __name__ == "__main__":
     unittest.main()
