@@ -467,3 +467,127 @@ def test_oci_cli_runner_preserves_head_and_tail_of_long_service_error(oci_tmp_di
     assert cmd_no_retry[-3:] == ["compute", "instance", "launch"]
 
 
+def test_enforce_zero_true_spend_guard_triggers_teardown_on_budget_deadline_and_rogue_od(oci_tmp_dir: Path) -> None:
+    from lib.drive_archive import _parse_iso_epoch
+    from lib.oci_control_plane import (
+        OCI_ZERO_SPEND_HARD_DEADLINE_UTC,
+        OciInfraManifest,
+        enforce_zero_true_spend_guard,
+    )
+
+    ssh_priv = oci_tmp_dir / "id_ed25519"
+    ssh_pub = oci_tmp_dir / "id_ed25519.pub"
+    ssh_priv.write_text("dummy", encoding="utf-8")
+    ssh_pub.write_text("dummy", encoding="utf-8")
+    infra = OciInfraManifest(
+        tenancy_name="paul62285",
+        tenancy_ocid="ocid1.tenancy.oc1..testtenancy",
+        user_ocid="ocid1.user.oc1..testuser",
+        region="us-phoenix-1",
+        availability_domains=PHOENIX_ADS,
+        compartment_ocid="ocid1.compartment.oc1..testcomp",
+        vcn_ocid="ocid1.vcn.oc1..testvcn",
+        public_subnet_ocid="ocid1.subnet.oc1..testsub",
+        budget_ocid="ocid1.budget.oc1..testbud",
+        ssh_private_key_path=ssh_priv,
+        ssh_public_key_path=ssh_pub,
+        raw={"promo_start_utc": "2026-12-17T00:00:00Z", "promo_hard_deadline_utc": OCI_ZERO_SPEND_HARD_DEADLINE_UTC},
+    )
+
+    def _make_runner(terminated_ids: list[str], instances: list[dict], usage_usd: float = 0.0) -> OciCliRunner:
+        class _FakeRunner(OciCliRunner):
+            def query_live_usage_usd(self, *args, **kwargs):
+                return usage_usd
+
+            def run_json(self, args, **kw):
+                if args[:3] == ["compute", "instance", "list"]:
+                    return {"data": instances}
+                if args[:3] == ["compute", "instance", "terminate"]:
+                    terminated_ids.append(args[args.index("--instance-id") + 1])
+                    return {"data": {}}
+                return {"data": []}
+
+        return _FakeRunner(dry_run=False)
+
+    # (a) Active unbilled burn / ledger >= $240 triggers emergency teardown even when Usage API lags at $0.00
+    ledger_budget = OciSpendLedger(oci_tmp_dir / "spend_budget.jsonl", max_budget_usd=240.0)
+    ledger_budget.record(
+        phase="phase1",
+        resource_id="ocid1.instance.oc1..spot1",
+        shape_or_sku="VM.Standard.E5.Flex",
+        status="RUNNING",
+        elapsed_sec=3600.0,
+        estimated_usd=241.0,
+        conservative_usd=241.0,
+    )
+    term_budget: list[str] = []
+    spot_and_head = [
+        {
+            "id": "ocid1.instance.oc1..head1",
+            "shape": "VM.Standard.E5.Flex",
+            "lifecycle-state": "RUNNING",
+            "time-created": "2026-12-18T00:00:00Z",
+            "shape-config": {"ocpus": 1, "memory-in-gbs": 4},
+            "freeform-tags": {"vardictrust_role": "drain_head", "vardictrust_max_runtime_sec": "604800"},
+        },
+        {
+            "id": "ocid1.instance.oc1..spot1",
+            "shape": "VM.Standard3.Flex",
+            "lifecycle-state": "RUNNING",
+            "time-created": "2026-12-18T01:00:00Z",
+            "shape-config": {"ocpus": 7, "memory-in-gbs": 56},
+            "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+            "freeform-tags": {"vardictrust_role": "phase1_worker"},
+        },
+    ]
+    rep_budget = enforce_zero_true_spend_guard(
+        _make_runner(term_budget, spot_and_head, usage_usd=0.0),
+        infra=infra,
+        spend_ledger=ledger_budget,
+        now_epoch=_parse_iso_epoch("2026-12-19T00:00:00Z"),
+    )
+    assert rep_budget["emergency_teardown_triggered"] is True
+    assert rep_budget["ok"] is False
+    assert any("budget_cap_reached" in r for r in rep_budget["trigger_reasons"])
+    assert set(term_budget) == {"ocid1.instance.oc1..head1", "ocid1.instance.oc1..spot1"}
+
+    # (b) Day-27 hard deadline (2027-01-13T00:00:00Z, 72h before Promo expiry) triggers immediate teardown
+    ledger_dl = OciSpendLedger(oci_tmp_dir / "spend_dl.jsonl", max_budget_usd=240.0)
+    term_dl: list[str] = []
+    rep_dl = enforce_zero_true_spend_guard(
+        _make_runner(term_dl, spot_and_head, usage_usd=15.0),
+        infra=infra,
+        spend_ledger=ledger_dl,
+        now_epoch=_parse_iso_epoch("2027-01-13T00:05:00Z"),
+    )
+    assert rep_dl["emergency_teardown_triggered"] is True
+    assert any("promo_hard_deadline_reached" in r for r in rep_dl["trigger_reasons"])
+    assert set(term_dl) == {"ocid1.instance.oc1..head1", "ocid1.instance.oc1..spot1"}
+
+    # (c) Rogue non-Head On-Demand VM is terminated immediately even when well under budget
+    ledger_rogue = OciSpendLedger(oci_tmp_dir / "spend_rogue.jsonl", max_budget_usd=240.0)
+    term_rogue: list[str] = []
+    rogue_vms = [
+        spot_and_head[0],
+        {
+            "id": "ocid1.instance.oc1..rogueod",
+            "shape": "VM.Standard.E5.Flex",
+            "lifecycle-state": "RUNNING",
+            "time-created": "2026-12-18T02:00:00Z",
+            "shape-config": {"ocpus": 10, "memory-in-gbs": 96},
+            "preemptible-instance-config": None,
+            "freeform-tags": {"vardictrust_role": "phase1_worker"},
+        },
+    ]
+    rep_rogue = enforce_zero_true_spend_guard(
+        _make_runner(term_rogue, rogue_vms, usage_usd=1.0),
+        infra=infra,
+        spend_ledger=ledger_rogue,
+        now_epoch=_parse_iso_epoch("2026-12-18T03:00:00Z"),
+    )
+    assert rep_rogue["emergency_teardown_triggered"] is False
+    assert rep_rogue["terminated_rogue_on_demand_ocids"] == ["ocid1.instance.oc1..rogueod"]
+    assert "ocid1.instance.oc1..rogueod" in term_rogue
+
+
+

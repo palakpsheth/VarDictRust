@@ -445,7 +445,7 @@ def test_all_preemptible_exhausted_never_falls_back_to_on_demand(phase1_tmp_dir:
             preemptible_only=True,
             sleep_fn=lambda _s: None,
         )
-    assert len(launch_calls) == 36
+    assert len(launch_calls) == 27  # 3 RAM-safe rungs (>=32 GB) x 3 shapes x 3 ADs (16 GB rung excluded)
     assert vol_calls == [], "Zero Block Volumes may be created when all Preemptible probes fail"
 
 
@@ -813,3 +813,82 @@ def test_supervise_phase1_once_terminates_and_parks_0vpu_on_remote_worker_failed
     reloaded = json.loads(state_p.read_text(encoding="utf-8"))
     assert reloaded["workers"]["p0_bootstrap"]["state"] == "FAILED"
     assert reloaded["workers"]["p0_bootstrap"]["last_error"] == "exit_code=1"
+
+
+def test_soc_ram_floors_payg_cap_ttl_and_auto_head_teardown(phase1_tmp_dir: Path) -> None:
+    from lib.oci_phase1_runner import DISCOVERED_SPOT_CAP_TTL_SEC, _active_discovered_spot_cap
+
+    # (a) Unseen SoC workers (w04_soc_p6, w05_soc_p7) enforce min_ram_gbs=56 & preferred_ram_gbs=128
+    soc_specs = {s.worker_id: s for s in WAVE1_WORKER_SPECS if s.unseen_soc}
+    assert set(soc_specs) == {"w04_soc_p6", "w05_soc_p7"}
+    for spec in soc_specs.values():
+        assert spec.min_ram_gbs == 56
+        assert spec.preferred_ram_gbs == 128
+        cands = build_preemptible_worker_candidates(
+            spec.preferred_ad,
+            min_ram_gbs=spec.preferred_ram_gbs,
+            hard_min_ram_gbs=spec.min_ram_gbs,
+        )
+        assert cands and all(mem >= 56 for _sh, _ad, _oc, mem, _pr in cands)
+        assert cands[0][2] >= 10 and cands[0][3] == 128
+
+    # (b) discovered_spot_cap expires cleanly after 30m TTL so PAYG upgrade auto-unlocks full Rung 1
+    fresh = _active_discovered_spot_cap(
+        {"max_ocpus": 7, "max_mem_gbs": 56, "discovered_at_epoch": 1000.0},
+        now_epoch=1000.0 + DISCOVERED_SPOT_CAP_TTL_SEC - 10.0,
+    )
+    assert fresh == {"max_ocpus": 7, "max_mem_gbs": 56}
+    expired = _active_discovered_spot_cap(
+        {"max_ocpus": 7, "max_mem_gbs": 56, "discovered_at_epoch": 1000.0},
+        now_epoch=1000.0 + DISCOVERED_SPOT_CAP_TTL_SEC + 1.0,
+    )
+    assert expired == {}
+    legacy_no_ts = _active_discovered_spot_cap({"max_ocpus": 7, "max_mem_gbs": 56}, now_epoch=2000.0)
+    assert legacy_no_ts == {}
+
+    # (c) Auto-terminates On-Demand Head VM once global_plane2a_done + all Wave-1 HANDED_OFF + 0 staging vols
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_head_td.jsonl", max_budget_usd=240.0)
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    all_done_workers = {
+        "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED"},
+        **{s.worker_id: {"worker_id": s.worker_id, "state": "HANDED_OFF"} for s in WAVE1_WORKER_SPECS},
+    }
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "global_plane2a_done": True,
+            "head": {"instance_ocid": "ocid1.instance.oc1.phx.headod1", "state": "RUNNING"},
+            "workers": all_done_workers,
+        },
+    )
+    terminated_heads: list[str] = []
+
+    def fake_oci(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance terminate" in joined:
+            terminated_heads.append(cmd[cmd.index("--instance-id") + 1])
+            return _ok_proc(json.dumps({"data": {}}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "TERMINATED"}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep["ok"] is True
+    assert "auto_terminated_on_demand_head_zero_burn" in rep["actions"]
+    assert terminated_heads == ["ocid1.instance.oc1.phx.headod1"]
+    reloaded = json.loads(state_p.read_text(encoding="utf-8"))
+    assert reloaded["head"]["state"] == "TERMINATED"
+

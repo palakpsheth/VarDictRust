@@ -88,6 +88,7 @@ from lib.oci_control_plane import (  # noqa: E402
     OciInfraManifest,
     OciSpendLedger,
     compute_vm_hourly_usd,
+    enforce_zero_true_spend_guard,
     load_oci_infra_manifest,
     scale_block_volume_vpu,
 )
@@ -130,6 +131,8 @@ PHASE1_REMOTE_REPO_STUDY_DIR: str = f"{PHASE1_REMOTE_CACHE_DIR}/repo/benchmarks/
 PHASE1_BOOTSTRAP_ARCHIVE_REL: str = "_oci_bootstrap/binaries_and_gate_g.tar.zst"
 PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
 MAX_CONCURRENT_PHASE1_WORKERS: int = 11
+DISCOVERED_SPOT_CAP_TTL_SEC: float = 1800.0
+ZERO_SPEND_GUARD_INTERVAL_SEC: float = 1800.0
 
 # Per-AD compute shape ceilings (verified via `oci limits value list --service-name compute`)
 _PER_AD_SHAPE_SPECS: tuple[tuple[str, int, int, int], ...] = (
@@ -165,6 +168,8 @@ class Phase1WorkerSpec:
     unseen_soc: bool = False
     pending_p1_only: bool = False
     runtime_max_sec: int = MAX_WORKER_DEADMAN_SEC
+    min_ram_gbs: int = 32
+    preferred_ram_gbs: int = 96
 
 
 WAVE0_P0_SPEC: Phase1WorkerSpec = Phase1WorkerSpec(
@@ -220,6 +225,8 @@ WAVE1_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
         preferred_ad="JkfB:PHX-AD-2",
         estimated_hours=9.0,
         unseen_soc=True,
+        min_ram_gbs=56,
+        preferred_ram_gbs=128,
     ),
     Phase1WorkerSpec(
         worker_id="w05_soc_p7",
@@ -230,6 +237,8 @@ WAVE1_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
         preferred_ad="JkfB:PHX-AD-3",
         estimated_hours=7.5,
         unseen_soc=True,
+        min_ram_gbs=56,
+        preferred_ram_gbs=128,
     ),
     Phase1WorkerSpec(
         worker_id="w06_p8a",
@@ -422,12 +431,39 @@ def collect_active_ocpus_by_ad_shape(
     return usage
 
 
+def _active_discovered_spot_cap(
+    raw_cap: Any,
+    *,
+    now_epoch: float | None = None,
+    ttl_sec: float = DISCOVERED_SPOT_CAP_TTL_SEC,
+) -> dict[str, int]:
+    """
+    Return cached `(max_ocpus, max_mem_gbs)` cap ONLY while younger than `ttl_sec` (default 30m),
+    so pending PAYG account upgrades automatically re-probe full-AD Rung 1 (`10-16 OCPU / 96-128 GB`).
+    """
+    if not isinstance(raw_cap, Mapping):
+        return {}
+    if raw_cap.get("max_ocpus") is None or raw_cap.get("discovered_at_epoch") is None:
+        return {}
+    now = time.time() if now_epoch is None else float(now_epoch)
+    try:
+        discovered_at = float(raw_cap["discovered_at_epoch"])
+        max_oc = int(raw_cap["max_ocpus"])
+        max_mem = int(raw_cap.get("max_mem_gbs") or (max_oc * 8))
+    except (TypeError, ValueError):
+        return {}
+    if (now - discovered_at) >= float(ttl_sec):
+        return {}
+    return {"max_ocpus": max_oc, "max_mem_gbs": max_mem}
+
+
 def build_preemptible_worker_candidates(
     preferred_ad: str,
     *,
     active_ocpus_by_ad_shape: Mapping[tuple[str, str], int] | None = None,
     allowed_ads: Sequence[str] | None = None,
     min_ram_gbs: int = 96,
+    hard_min_ram_gbs: int = 16,
     max_ocpu_cap: int | None = None,
     max_mem_cap_gbs: int | None = None,
     preemptible_only: bool = PREEMPTIBLE_ONLY_DEFAULT,
@@ -467,7 +503,7 @@ def build_preemptible_worker_candidates(
                     continue
                 if rung_ocpus is None:
                     eff_ocpus = avail
-                    eff_mem = max(min_ram_gbs, min(default_mem, avail * 8))
+                    eff_mem = min(eff_ocpus * 16, max(min_ram_gbs, min(default_mem, avail * 8)))
                 else:
                     eff_ocpus = min(avail, rung_ocpus)
                     eff_mem = int(rung_mem or max(16, eff_ocpus * 8))
@@ -478,6 +514,8 @@ def build_preemptible_worker_candidates(
                 if pricing is not None:
                     eff_mem = min(eff_mem, pricing.max_mem_gbs_per_ad)
                 eff_mem = max(eff_ocpus * 2, eff_mem)
+                if eff_mem < int(hard_min_ram_gbs):
+                    continue
                 key = (shape, ad, eff_ocpus, eff_mem)
                 if key in seen:
                     continue
@@ -1229,6 +1267,8 @@ def launch_preemptible_phase1_worker(
         existing_volume_ad or spec.preferred_ad,
         active_ocpus_by_ad_shape=active_usage,
         allowed_ads=allowed_ads,
+        min_ram_gbs=spec.preferred_ram_gbs,
+        hard_min_ram_gbs=spec.min_ram_gbs,
         max_ocpu_cap=max_ocpu_cap,
         max_mem_cap_gbs=max_mem_cap_gbs,
         preemptible_only=True,
@@ -1595,7 +1635,7 @@ def start_or_resume_live_phase1(
                 p0_already_active = False
 
     if not p0_already_active:
-        disc_cap = state.get("discovered_spot_cap") if isinstance(state.get("discovered_spot_cap"), Mapping) else {}
+        disc_cap = _active_discovered_spot_cap(state.get("discovered_spot_cap"))
         p0_rec = launch_preemptible_phase1_worker(
             WAVE0_P0_SPEC,
             infra=infra,
@@ -1619,7 +1659,10 @@ def start_or_resume_live_phase1(
             state["discovered_spot_cap"] = {
                 "max_ocpus": int(p0_rec["discovered_spot_ocpus"]),
                 "max_mem_gbs": int(p0_rec["discovered_spot_mem_gbs"]),
+                "discovered_at_epoch": round(time.time(), 2),
             }
+        elif int(p0_rec.get("ocpus") or 0) >= 8:
+            state.pop("discovered_spot_cap", None)
         state["workers"]["p0_bootstrap"] = p0_rec
     save_phase1_state(state_path, state)
     return {
@@ -1697,6 +1740,7 @@ def supervise_phase1_once(
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
     max_parallel_spot_workers: int | None = None,
     preemptible_only: bool = PREEMPTIBLE_ONLY_DEFAULT,
+    enforce_spend_guard: bool = False,
     repo_root: Path | str = REPO_ROOT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     push_oauth_fn: Callable[..., dict[str, Any]] = push_rclone_conf_and_ledgers_to_vm_tmpfs,
@@ -1705,13 +1749,16 @@ def supervise_phase1_once(
 ) -> dict[str, Any]:
     """
     Execute one idempotent reconciliation tick of the Phase-1 home supervisor:
+    - Enforces PAYG `$0.00` true-spend circuit breaker (`enforce_spend_guard=True`),
     - Verifies compartment-wide invariant that ONLY the tiny drain Head VM is On-Demand,
     - Polls active Spot workers, recovers preempted workers on their surviving Block Volumes,
-    - Transitions completed Wave-0 `p0_bootstrap` -> fans out up to 11 parallel Preemptible Wave-1 workers,
+    - Transitions completed Wave-0 `p0_bootstrap` -> fans out up to 11 parallel Preemptible Wave-1 workers
+      (re-probing expired `30m` `discovered_spot_cap` to auto-unlock PAYG `96-128 GB` capacity),
     - Triggers local `Pod P1` `Plane 1` once `P1_tail` uploads, locks `Gate G`,
     - Cleans up completed Spot workers (deleting direct-Drive-archived volumes immediately or
       downgrading `20 -> 0 VPU` without ever overflowing Head VM's `150 GB` boot disk),
-    - Runs global `Plane 2A` once all `P1..P10b` complete.
+    - Runs global `Plane 2A` once all `P1..P10b` complete and auto-terminates the On-Demand
+      Head VM once all Wave-1 workers are archived and 0 staging volumes remain.
     """
     assert_only_head_is_on_demand(oci_runner, infra.compartment_ocid)
     cache_root = validate_media_backups_path(cache_dir, label="phase1_cache_dir")
@@ -1719,6 +1766,42 @@ def supervise_phase1_once(
     state = load_phase1_state(state_path)
     workers: dict[str, dict[str, Any]] = state.setdefault("workers", {})
     actions: list[str] = []
+    now_wall = time.time()
+
+    if enforce_spend_guard:
+        last_guard = float(state.get("last_zero_spend_guard_epoch") or 0.0)
+        if (now_wall - last_guard) >= ZERO_SPEND_GUARD_INTERVAL_SEC:
+            guard_rep = enforce_zero_true_spend_guard(
+                oci_runner,
+                infra=infra,
+                spend_ledger=spend_ledger,
+                now_epoch=now_wall,
+                query_usage_api=True,
+            )
+            state["last_zero_spend_guard_epoch"] = round(now_wall, 2)
+            state["last_zero_spend_guard_summary"] = {
+                "ok": bool(guard_rep.get("ok")),
+                "guarded_spend_usd": guard_rep.get("guarded_spend_usd"),
+                "spawn_allowed": bool(guard_rep.get("spawn_allowed")),
+                "emergency_teardown_triggered": bool(guard_rep.get("emergency_teardown_triggered")),
+                "trigger_reasons": guard_rep.get("trigger_reasons") or [],
+            }
+            if guard_rep.get("emergency_teardown_triggered"):
+                for rec in workers.values():
+                    if str(rec.get("state") or "").upper() in ("RUNNING", "WAITING_GATE_G"):
+                        rec["state"] = "STOPPED_BUDGET_GUARD"
+                actions.append("emergency_zero_spend_teardown")
+                save_phase1_state(state_path, state)
+                return {
+                    "ok": False,
+                    "emergency_teardown_triggered": True,
+                    "trigger_reasons": guard_rep.get("trigger_reasons") or [],
+                    "actions": actions,
+                    "gate_g_locked": bool(state.get("gate_g_locked")),
+                    "global_plane2a_done": bool(state.get("global_plane2a_done")),
+                    "workers": {k: v.get("state") for k, v in workers.items()},
+                }
+
     max_workers = max(
         1,
         min(
@@ -1730,7 +1813,7 @@ def supervise_phase1_once(
             ),
         ),
     )
-    disc_cap = state.get("discovered_spot_cap") if isinstance(state.get("discovered_spot_cap"), Mapping) else {}
+    disc_cap = _active_discovered_spot_cap(state.get("discovered_spot_cap"), now_epoch=now_wall)
 
     spec_by_id: dict[str, Phase1WorkerSpec] = {
         WAVE0_P0_SPEC.worker_id: WAVE0_P0_SPEC,
@@ -1949,8 +2032,12 @@ def supervise_phase1_once(
                     disc_cap = {
                         "max_ocpus": int(w_rec["discovered_spot_ocpus"]),
                         "max_mem_gbs": int(w_rec["discovered_spot_mem_gbs"]),
+                        "discovered_at_epoch": round(time.time(), 2),
                     }
                     state["discovered_spot_cap"] = disc_cap
+                elif int(w_rec.get("ocpus") or 0) >= 8:
+                    state.pop("discovered_spot_cap", None)
+                    disc_cap = {}
                 workers[wspec.worker_id] = w_rec
                 launched_this_tick += 1
                 actions.append(
@@ -2060,6 +2147,31 @@ def supervise_phase1_once(
             state["global_plane2a_done"] = True
             actions.append("global_plane2a_and_priority0_completed")
 
+    # 6. Auto-terminate On-Demand Head VM ($0.038/hr -> $0.00/hr) once Phase 1 + archiving are 100% finished
+    if state.get("global_plane2a_done"):
+        head = state.get("head") if isinstance(state.get("head"), dict) else {}
+        head_ocid = str(head.get("instance_ocid") or "").strip()
+        head_state = str(head.get("state") or "RUNNING").upper()
+        all_wave1_done = all(
+            str((workers.get(s.worker_id) or {}).get("state") or "").upper() in ("COMPLETED", "HANDED_OFF")
+            for s in WAVE1_WORKER_SPECS
+        )
+        if head_ocid and head_state not in _TERMINATED_STATES and all_wave1_done:
+            live_vols = _as_list(
+                oci_runner.run_json(["bv", "volume", "list", "--compartment-id", infra.compartment_ocid, "--all"])
+            )
+            remaining_staging = [
+                v
+                for v in live_vols
+                if str(v.get("lifecycle-state") or "").upper() not in _TERMINATED_STATES
+                and str((v.get("freeform-tags") or {}).get("vardictrust_role") or "").strip().lower() == "staging"
+            ]
+            if not remaining_staging:
+                _terminate_instance_and_wait(oci_runner, head_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                head["state"] = "TERMINATED"
+                state["head"] = head
+                actions.append("auto_terminated_on_demand_head_zero_burn")
+
     save_phase1_state(state_path, state)
     return {
         "ok": True,
@@ -2112,8 +2224,11 @@ def run_phase1_supervisor_loop(
                 engine_tag=engine_tag,
                 max_parallel_spot_workers=max_parallel_spot_workers,
                 preemptible_only=True,
+                enforce_spend_guard=True,
             )
             print(json.dumps({"tick": tick, **rep}, sort_keys=True), flush=True)
+            if rep.get("emergency_teardown_triggered"):
+                return 0
             if rep.get("global_plane2a_done"):
                 return 0
             if max_ticks > 0 and tick >= max_ticks:

@@ -52,6 +52,7 @@ from lib._conveyor import (  # noqa: E402
     REPO_ROOT,
     VALID_PODS,
     pod_sort_key,
+    read_mem_available_bytes,
     resolve_cache_paths,
     validate_media_backups_path,
 )
@@ -1130,7 +1131,9 @@ def _build_unseen_soc_invocations_for_pod(
 
         ds_out = soc_dir / ds_id / f"{item_id}.Arm_SoC_deepsomatic.vcf.gz"
         ds_stats = stats_dir / ds_id / f"{item_id}.Arm_SoC_deepsomatic.stats.json"
-        soc_threads = max(2, min(26, os.cpu_count() or 8))
+        avail_mem_gib = max(8, int(read_mem_available_bytes() // (1024**3)))
+        mem_safe_threads = max(2, avail_mem_gib // 4)
+        soc_threads = max(2, min(26, os.cpu_count() or 8, mem_safe_threads))
         invocations.append(
             ArmInvocation(
                 arm_id="Arm_SoC_deepsomatic",

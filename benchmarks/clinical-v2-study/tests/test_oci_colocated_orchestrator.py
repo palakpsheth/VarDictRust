@@ -531,3 +531,30 @@ def test_cohort_stager_restore_only_pulls_on_materialize_and_skips_reupload_on_e
     assert len(archive_calls) == 0
     assert pod_mf.staged_paths[0] in evicted
     assert not pod_mf.staged_paths[0].exists()
+
+
+def test_unseen_soc_threads_capped_by_available_memory(oci_tmp_dir, monkeypatch):
+    # Real-data provenance: config/plane0_pods_manifest.json P6a COLO829 tumor+normal pair
+    import lib.oci_colocated_orchestrator as orch
+
+    sliced_mf = oci_tmp_dir / "p6a_soc_manifest.json"
+    _write_verbatim_manifest_slice(
+        sliced_mf,
+        {"P6_C03D3_COLO829T_ERR2752450", "P6_C03D3_COLO829R_ERR2752449"},
+    )
+    monkeypatch.setattr(orch, "read_mem_available_bytes", lambda: 24 * (1024**3))
+    monkeypatch.setattr(orch.os, "cpu_count", lambda: 26)
+    plan = build_colocated_pod_execution_plan(
+        "P6a",
+        manifest_path=sliced_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=True,
+        arms_filter=("Arm_SoC",),
+    )
+    assert plan.unseen_soc_invocations
+    ds_inv = next(i for i in plan.unseen_soc_invocations if i.arm_id == "Arm_SoC_deepsomatic")
+    cs_inv = next(i for i in plan.unseen_soc_invocations if i.arm_id == "Arm_SoC_clairs")
+    assert "--num_shards=6" in ds_inv.argv
+    assert cs_inv.argv[cs_inv.argv.index("--threads") + 1] == "6"
+

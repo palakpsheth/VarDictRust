@@ -20,6 +20,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import dataclasses
 import datetime
@@ -53,6 +54,9 @@ MAX_OCI_BUDGET_USD: float = 240.00
 SPAWN_CUTOFF_OCI_USD: float = 215.00
 OCI_BUDGET_ALERT_USD: float = 250.00
 OCI_TRIAL_CREDIT_USD: float = 300.00
+OCI_PROMO_START_UTC: str = "2026-12-17T00:00:00Z"
+OCI_PROMO_EXPIRY_UTC: str = "2027-01-16T00:00:00Z"
+OCI_ZERO_SPEND_HARD_DEADLINE_UTC: str = "2027-01-13T00:00:00Z"
 MAX_OCI_MONTHLY_EGRESS_TIB: float = 8.5
 MAX_OCI_MONTHLY_EGRESS_BYTES: int = int(MAX_OCI_MONTHLY_EGRESS_TIB * (1024**4))
 
@@ -1160,6 +1164,327 @@ def reap_orphan_paid_resources(
     )
 
 
+def estimate_live_compartment_unbilled_accrual_usd(
+    runner: OciCliRunner,
+    *,
+    compartment_ocid: str,
+    availability_domains: Sequence[str] = PHOENIX_ADS,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """
+    Compute real-time active hourly burn and accrued USD across all live (non-TERMINATED)
+    VMs, block volumes, and per-AD boot volumes in `compartment_ocid` to defeat Oracle
+    Usage-API reporting lag under PAYG, and detect any rogue non-Head On-Demand VMs.
+    """
+    comp_id = _require_ocid(compartment_ocid, "compartment_ocid")
+    now = time.time() if now_epoch is None else float(now_epoch)
+
+    active_paid_vms = 0
+    rogue_on_demand_ocids: list[str] = []
+    active_hourly_burn_usd = 0.0
+    live_active_accrued_usd = 0.0
+
+    instances = _as_list(
+        runner.run_json(["compute", "instance", "list", "--compartment-id", comp_id, "--all"])
+    )
+    for inst in instances:
+        inst_id = str(inst.get("id") or "").strip()
+        state = str(inst.get("lifecycle-state") or "").strip().upper()
+        if not inst_id or state in ("TERMINATED", "TERMINATING"):
+            continue
+        shape = str(inst.get("shape") or "").strip()
+        cfg = inst.get("shape-config") if isinstance(inst.get("shape-config"), Mapping) else {}
+        try:
+            ocpus = max(0.0, float(cfg.get("ocpus") or 1.0))
+        except (TypeError, ValueError):
+            ocpus = 1.0
+        try:
+            mem_gbs = max(0.0, float(cfg.get("memory-in-gbs") or (ocpus * 8.0)))
+        except (TypeError, ValueError):
+            mem_gbs = ocpus * 8.0
+        preemptible = inst.get("preemptible-instance-config") is not None
+        tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
+        role = str(tags.get("vardictrust_role") or "").strip().lower()
+
+        if shape in OCI_SHAPE_PRICING:
+            vm_hr = compute_vm_hourly_usd(
+                shape,
+                ocpus,
+                mem_gbs,
+                preemptible=preemptible,
+                bill_boot_volume=False,
+            )
+        else:
+            mult = 0.5 if preemptible else 1.0
+            vm_hr = round(((ocpus * 0.040) + (mem_gbs * 0.002)) * mult, 6)
+
+        if vm_hr > 0.0:
+            active_paid_vms += 1
+            active_hourly_burn_usd += vm_hr
+            created_ep = _parse_iso_epoch(inst.get("time-created"))
+            elapsed_hrs = max(0.0, (now - created_ep) / 3600.0) if created_ep is not None else 0.0
+            live_active_accrued_usd += vm_hr * elapsed_hrs
+            if (
+                not preemptible
+                and shape not in ALWAYS_FREE_COMPUTE_SHAPES
+                and not (role == "drain_head" and ocpus <= 2.0)
+            ):
+                rogue_on_demand_ocids.append(inst_id)
+
+    # Enumerate block volumes + per-AD boot volumes against the 200 GB @ <=10 VPU Always-Free pool
+    all_vols: list[dict[str, Any]] = []
+    for vol in _as_list(runner.run_json(["bv", "volume", "list", "--compartment-id", comp_id, "--all"])):
+        st = str(vol.get("lifecycle-state") or "").strip().upper()
+        if st not in ("TERMINATED", "TERMINATING"):
+            all_vols.append(vol)
+    for ad in availability_domains:
+        for bvol in _as_list(
+            runner.run_json(
+                [
+                    "bv",
+                    "boot-volume",
+                    "list",
+                    "--compartment-id",
+                    comp_id,
+                    "--availability-domain",
+                    str(ad),
+                    "--all",
+                ]
+            )
+        ):
+            st = str(bvol.get("lifecycle-state") or "").strip().upper()
+            if st not in ("TERMINATED", "TERMINATING"):
+                all_vols.append(bvol)
+
+    total_storage_gb = 0.0
+    free_pool_remaining_gb = 200.0
+    for vol in all_vols:
+        try:
+            sz_gb = max(0.0, float(vol.get("size-in-gbs") or 0.0))
+        except (TypeError, ValueError):
+            sz_gb = 0.0
+        try:
+            vpus = max(0, min(120, int(vol.get("vpus-per-gb") or 10)))
+        except (TypeError, ValueError):
+            vpus = 10
+        total_storage_gb += sz_gb
+        if sz_gb <= 0.0:
+            continue
+        created_ep = _parse_iso_epoch(vol.get("time-created"))
+        elapsed_hrs = max(0.0, (now - created_ep) / 3600.0) if created_ep is not None else 0.0
+
+        free_covered_gb = min(sz_gb, free_pool_remaining_gb)
+        free_pool_remaining_gb = max(0.0, free_pool_remaining_gb - free_covered_gb)
+        billable_base_gb = max(0.0, sz_gb - free_covered_gb)
+
+        vol_hr = 0.0
+        if billable_base_gb > 0.0:
+            vol_hr += compute_block_volume_cost_usd(billable_base_gb, vpus, 1.0)
+        if free_covered_gb > 0.0 and vpus > 10:
+            # Always-Free covers <=10 VPU only; excess VPU above 10 is billable
+            vol_hr += round(
+                free_covered_gb * float(vpus - 10) * BLOCK_VOL_VPU_USD_PER_GB_MO / BLOCK_VOL_HOURS_PER_MONTH,
+                6,
+            )
+        active_hourly_burn_usd += vol_hr
+        live_active_accrued_usd += vol_hr * elapsed_hrs
+
+    return {
+        "active_paid_vms": active_paid_vms,
+        "rogue_on_demand_ocids": rogue_on_demand_ocids,
+        "active_hourly_burn_usd": round(active_hourly_burn_usd, 6),
+        "live_active_accrued_usd": round(live_active_accrued_usd, 6),
+        "total_storage_gb": round(total_storage_gb, 2),
+    }
+
+
+def enforce_zero_true_spend_guard(
+    runner: OciCliRunner,
+    *,
+    infra: OciInfraManifest,
+    spend_ledger: OciSpendLedger,
+    now_epoch: float | None = None,
+    query_usage_api: bool = True,
+    promo_start_utc: str | None = None,
+    hard_deadline_utc: str | None = None,
+) -> dict[str, Any]:
+    """
+    Active PAYG `$0.00` true out-of-pocket spend circuit breaker:
+    1. Anchors live `oci usage-api` cost (when reachable) into `OciSpendLedger`.
+    2. Measures real-time active compartment VM + Block/Boot Volume burn & accrual
+       with an 8-hour Usage-API reporting-lag buffer.
+    3. Immediately terminates any rogue non-Head paid On-Demand VM (`--force`).
+    4. Triggers immediate full paid-resource teardown (`run_day27_paid_teardown`) if:
+       - guarded spend >= `spend_ledger.max_budget_usd` ($240.00 = $60 buffer under $300 Promo), OR
+       - outbound egress >= `spend_ledger.max_monthly_egress_bytes` (8.5 TiB < 10 TiB free), OR
+       - `now_epoch` >= `hard_deadline_utc` (Day 27 = 72h before 30-day Promo expiry).
+    5. Otherwise runs `reap_orphan_paid_resources` to purge STOPPED VMs / orphan boot volumes / IPs.
+    """
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    eff_start = str(promo_start_utc or infra.raw.get("promo_start_utc") or OCI_PROMO_START_UTC).strip()
+    if hard_deadline_utc is not None:
+        eff_deadline: str | None = str(hard_deadline_utc).strip() or None
+    else:
+        raw_dl = infra.raw.get("promo_hard_deadline_utc")
+        eff_deadline = str(raw_dl).strip() if raw_dl else None
+
+    warnings: list[str] = []
+    live_usage_usd: float | None = None
+    if query_usage_api and not runner.dry_run:
+        start_day = eff_start[:10]
+        tomorrow_day = (
+            datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc).date()
+            + datetime.timedelta(days=1)
+        ).isoformat()
+        end_day = tomorrow_day if tomorrow_day >= start_day else start_day
+        try:
+            live_usage_usd = runner.query_live_usage_usd(infra.tenancy_ocid, start_day, end_day)
+            if live_usage_usd is not None:
+                spend_ledger.anchor_oci_usage_spend(
+                    live_usage_usd,
+                    note="zero_spend_guard",
+                    now_epoch=now_ts,
+                )
+        except RuntimeError as exc:
+            warnings.append(f"usage_api_warning:{redact_secret_text(str(exc))[:200]}")
+
+    accrual = estimate_live_compartment_unbilled_accrual_usd(
+        runner,
+        compartment_ocid=infra.compartment_ocid,
+        availability_domains=infra.availability_domains,
+        now_epoch=now_ts,
+    )
+
+    # Terminate any rogue non-Head paid On-Demand VM immediately
+    terminated_rogue_on_demand: list[str] = []
+    for rogue_id in accrual["rogue_on_demand_ocids"]:
+        runner.run_json(
+            [
+                "compute",
+                "instance",
+                "terminate",
+                "--instance-id",
+                rogue_id,
+                "--preserve-boot-volume",
+                "false",
+                "--force",
+            ]
+        )
+        terminated_rogue_on_demand.append(rogue_id)
+
+    ledger_effective = spend_ledger.effective_spent_usd()
+    lag_buffered_usage = (float(live_usage_usd) if live_usage_usd is not None else 0.0) + (
+        float(accrual["active_hourly_burn_usd"]) * 8.0
+    )
+    guarded_spend_usd = round(
+        max(ledger_effective, lag_buffered_usage, float(accrual["live_active_accrued_usd"])),
+        6,
+    )
+
+    trigger_reasons: list[str] = []
+    if guarded_spend_usd >= spend_ledger.max_budget_usd:
+        trigger_reasons.append(
+            f"budget_cap_reached:${guarded_spend_usd:.2f}>=${spend_ledger.max_budget_usd:.2f}"
+        )
+    if spend_ledger.cumulative_egress_bytes() >= spend_ledger.max_monthly_egress_bytes:
+        trigger_reasons.append(
+            f"egress_cap_reached:{spend_ledger.cumulative_egress_bytes()}>={spend_ledger.max_monthly_egress_bytes}"
+        )
+    if eff_deadline:
+        dl_ep = _parse_iso_epoch(eff_deadline)
+        if dl_ep is not None and now_ts >= dl_ep:
+            trigger_reasons.append(f"promo_hard_deadline_reached:{eff_deadline}")
+
+    has_paid_footprint = (int(accrual["active_paid_vms"]) > 0) or (float(accrual["total_storage_gb"]) > 200.0)
+    if trigger_reasons and has_paid_footprint:
+        from lib.oci_lifecycle_guard import run_day27_paid_teardown  # lazy to avoid circular import
+
+        td = run_day27_paid_teardown(
+            runner,
+            compartment_ocid=infra.compartment_ocid,
+            availability_domains=infra.availability_domains,
+            mode="always-free-sentinel",
+            force_delete_undrained=True,
+            dry_run=runner.dry_run,
+        )
+        return {
+            "ok": False,
+            "emergency_teardown_triggered": True,
+            "trigger_reasons": trigger_reasons,
+            "guarded_spend_usd": guarded_spend_usd,
+            "ledger_effective_usd": ledger_effective,
+            "live_usage_usd": live_usage_usd,
+            "accrual": accrual,
+            "terminated_rogue_on_demand_ocids": terminated_rogue_on_demand,
+            "teardown_report": dataclasses.asdict(td),
+            "spawn_allowed": False,
+            "hard_deadline_utc": eff_deadline,
+            "warnings": warnings,
+        }
+
+    reap = reap_orphan_paid_resources(
+        runner,
+        compartment_ocid=infra.compartment_ocid,
+        availability_domains=infra.availability_domains,
+        now_epoch=now_ts,
+    )
+    spawn_allowed = (not trigger_reasons) and (guarded_spend_usd < spend_ledger.spawn_cutoff_usd)
+    return {
+        "ok": True,
+        "emergency_teardown_triggered": False,
+        "trigger_reasons": trigger_reasons,
+        "guarded_spend_usd": guarded_spend_usd,
+        "ledger_effective_usd": ledger_effective,
+        "live_usage_usd": live_usage_usd,
+        "accrual": accrual,
+        "terminated_rogue_on_demand_ocids": terminated_rogue_on_demand,
+        "reap_report": dataclasses.asdict(reap),
+        "spawn_allowed": spawn_allowed,
+        "hard_deadline_utc": eff_deadline,
+        "warnings": warnings,
+    }
+
+
+def _cli_main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="OCI Control Plane & $0.00 true-spend watchdog CLI.")
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+    p_guard = sub.add_parser("guard-once", help="Run one PAYG zero-true-spend watchdog check.")
+    p_guard.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+    p_guard.add_argument("--max-budget-usd", type=float, default=MAX_OCI_BUDGET_USD)
+    p_guard.add_argument("--skip-usage-api", action="store_true")
+    ns = parser.parse_args(list(argv) if argv is not None else None)
+
+    if ns.subcmd == "guard-once":
+        cache_root = validate_media_backups_path(ns.cache_dir, label="oci_cache_dir")
+        infra = load_oci_infra_manifest(cache_dir=cache_root, enforce_mode_0600=True)
+        cfg = cache_root / "xdg_config" / "oci" / "config"
+        runner = OciCliRunner(config_file=cfg if cfg.is_file() else None, dry_run=False)
+        ledger = OciSpendLedger(
+            cache_root / DEFAULT_OCI_SPEND_LEDGER_REL,
+            max_budget_usd=float(ns.max_budget_usd),
+        )
+        rep = enforce_zero_true_spend_guard(
+            runner,
+            infra=infra,
+            spend_ledger=ledger,
+            query_usage_api=not bool(ns.skip_usage_api),
+        )
+        if rep.get("emergency_teardown_triggered"):
+            subprocess.run(
+                ["systemctl", "--user", "stop", "vardictrust-oci-phase1-supervisor.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        print(json.dumps(rep, indent=2, sort_keys=True), flush=True)
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
+
+
 __all__ = [
     "ALLOWED_BLOCK_VOLUME_VPUS",
     "ALWAYS_FREE_COMPUTE_SHAPES",
@@ -1177,8 +1502,11 @@ __all__ = [
     "MAX_OCI_MONTHLY_EGRESS_BYTES",
     "MAX_OCI_MONTHLY_EGRESS_TIB",
     "OCI_BUDGET_ALERT_USD",
+    "OCI_PROMO_EXPIRY_UTC",
+    "OCI_PROMO_START_UTC",
     "OCI_SHAPE_PRICING",
     "OCI_TRIAL_CREDIT_USD",
+    "OCI_ZERO_SPEND_HARD_DEADLINE_UTC",
     "PHOENIX_ADS",
     "PROTECTED_DATA_VOLUME_ROLES",
     "SPAWN_CUTOFF_OCI_USD",
@@ -1189,6 +1517,8 @@ __all__ = [
     "OciSpendLedger",
     "compute_block_volume_cost_usd",
     "compute_vm_hourly_usd",
+    "enforce_zero_true_spend_guard",
+    "estimate_live_compartment_unbilled_accrual_usd",
     "load_oci_infra_manifest",
     "reap_orphan_paid_resources",
     "scale_block_volume_vpu",
