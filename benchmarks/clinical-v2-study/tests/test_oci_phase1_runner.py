@@ -23,6 +23,7 @@ import pytest
 from lib._conveyor import DEFAULT_CACHE_DIR
 from lib.cohort_stager import record_pod_completed, record_pod_harvested
 from lib.hypothesis_probes import _evaluate_hp14_perf_budget
+from lib.modal_plane0_burst import REF_PROVENANCE
 from lib.oci_colocated_orchestrator import (
     PILOT_PODS,
     RETENTION_AFFINITY_CHAINS,
@@ -620,9 +621,15 @@ def test_build_oci_remapped_manifest_real_manifest_and_scripts(phase1_tmp_dir: P
     p0_sh = _render_p0_bootstrap_worker_script("vardictrust_gdrive", "clinical-v2-study")
     assert "--min-free-gb 20" in p0_sh
     assert "_resolve_downloaded_d1vd1_fasta" in p0_sh
+    assert "$REF_DIR/.ext_d1_fa" in p0_sh
+    assert "shutil.move" in p0_sh
+    assert REF_PROVENANCE["GRCh38_GIABv3"]["fasta_gz_urls"][0] in p0_sh
+    assert "GIAB_DL_OK=1" in p0_sh
+    assert "RTG_TALKBACK=false" in p0_sh
     for wspec in WAVE1_WORKER_SPECS:
         w_sh = _render_chain_worker_script(wspec, "vardictrust_gdrive", "clinical-v2-study")
         assert "--min-free-gb 20" in w_sh
+        assert "RTG_TALKBACK=false" in w_sh
         syn = subprocess.run(["bash", "-n"], input=w_sh, text=True, capture_output=True, check=False)
         assert syn.returncode == 0, f"bash -n failed for {wspec.worker_id}: {syn.stderr}"
 
@@ -735,3 +742,74 @@ def test_oci_vm_bootstrap_cli_fans_out_oauth_to_active_phase1_workers(
     out = json.loads(capsys.readouterr().out)
     assert len(out["worker_pushes"]) == 2
     assert all(w["ok"] is True for w in out["worker_pushes"])
+
+
+def test_supervise_phase1_once_terminates_and_parks_0vpu_on_remote_worker_failed(phase1_tmp_dir: Path) -> None:
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl", max_budget_usd=240.0)
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "workers": {
+                "p0_bootstrap": {
+                    "worker_id": "p0_bootstrap",
+                    "wave": 0,
+                    "pods": ["P0"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.failedspot1",
+                    "volume_ocid": "ocid1.volume.oc1.phx.failedvol1",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.failedatt1",
+                    "availability_domain": "JkfB:PHX-AD-2",
+                    "shape": "VM.Standard3.Flex",
+                    "public_ip": "129.146.23.41",
+                    "private_ip": "10.42.1.154",
+                    "state": "RUNNING",
+                    "preemptible": True,
+                }
+            },
+        },
+    )
+
+    terminated: list[str] = []
+    vpus: list[int] = []
+
+    def fake_oci(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance get" in joined:
+            lc = "TERMINATED" if terminated else "RUNNING"
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": lc}}))
+        if "compute instance terminate" in joined:
+            assert "--preserve-boot-volume" in cmd and "false" in cmd
+            terminated.append(cmd[cmd.index("--instance-id") + 1])
+            return _ok_proc(json.dumps({"data": {}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume update" in joined:
+            vpus.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.failedvol1"}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _ok_proc(json.dumps({"worker_id": "p0_bootstrap", "state": "FAILED", "detail": "exit_code=1"}))
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        subprocess_runner=fake_ssh,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep["ok"] is True
+    assert "failed_and_terminated_0vpu:p0_bootstrap:exit_code=1" in rep["actions"]
+    assert terminated == ["ocid1.instance.oc1.phx.failedspot1"]
+    assert vpus == [0]
+    reloaded = json.loads(state_p.read_text(encoding="utf-8"))
+    assert reloaded["workers"]["p0_bootstrap"]["state"] == "FAILED"
+    assert reloaded["workers"]["p0_bootstrap"]["last_error"] == "exit_code=1"

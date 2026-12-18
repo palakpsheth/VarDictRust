@@ -879,6 +879,7 @@ def _render_p0_bootstrap_worker_script(remote: str, remote_prefix: str) -> str:
     pfx = remote_prefix.strip("/")
     d1 = REF_PROVENANCE["GRCh38.d1.vd1"]
     giab = REF_PROVENANCE["GRCh38_GIABv3"]
+    giab_urls_quoted = " ".join(shlex.quote(u) for u in giab["fasta_gz_urls"])
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 export STUDY_CACHE_DIR="{PHASE1_REMOTE_CACHE_DIR}"
@@ -889,6 +890,7 @@ export VARDICTRUST_CLOUD_BURST=1
 export SKIP_BLACKOUT=1
 export STUDY_OCI_PATH_OVERRIDE=1
 export TMPDIR="$STUDY_CACHE_DIR/tmp"
+export RTG_TALKBACK=false
 STATUS_FILE="$STUDY_CACHE_DIR/logs/phase1_worker_status.json"
 REMOTE={shlex.quote(remote)}
 PREFIX={shlex.quote(pfx)}
@@ -925,20 +927,30 @@ REF_DIR="$STUDY_CACHE_DIR/prestage/static/ref"
 write_status "RUNNING" "materializing_grch38_d1_vd1_and_giabv3"
 
 if [ ! -s "$REF_DIR/GRCh38.d1.vd1.fa" ]; then
-  aria2c -x 8 -s 8 -d "$STUDY_CACHE_DIR/tmp" -o GRCh38.d1.vd1.fa.download {shlex.quote(d1["fasta_archive_url"])}
-  echo {shlex.quote(f'{d1["fasta_archive_sha256"]}  GRCh38.d1.vd1.fa.download')} | (cd "$STUDY_CACHE_DIR/tmp" && sha256sum -c -)
-  "$STUDY_CACHE_DIR/conda-cli/bin/python" - "$STUDY_CACHE_DIR/tmp/GRCh38.d1.vd1.fa.download" "$STUDY_CACHE_DIR/tmp/ext_d1_fa" "$REF_DIR/GRCh38.d1.vd1.fa" <<'PY'
+  mkdir -p "$REF_DIR/.ext_d1_fa"
+  if [ -s "$STUDY_CACHE_DIR/tmp/ext_d1_fa/GRCh38.d1.vd1.fa" ] && [ ! -s "$REF_DIR/.ext_d1_fa/GRCh38.d1.vd1.fa.download" ]; then
+    mv -f "$STUDY_CACHE_DIR/tmp/ext_d1_fa/GRCh38.d1.vd1.fa" "$REF_DIR/.ext_d1_fa/GRCh38.d1.vd1.fa.download"
+  elif [ -s "$STUDY_CACHE_DIR/tmp/GRCh38.d1.vd1.fa.download" ] && [ ! -s "$REF_DIR/.ext_d1_fa/GRCh38.d1.vd1.fa.download" ]; then
+    mv -f "$STUDY_CACHE_DIR/tmp/GRCh38.d1.vd1.fa.download" "$REF_DIR/.ext_d1_fa/GRCh38.d1.vd1.fa.download"
+  fi
+  if [ ! -s "$REF_DIR/.ext_d1_fa/GRCh38.d1.vd1.fa.download" ]; then
+    aria2c -c -x 8 -s 8 -d "$REF_DIR/.ext_d1_fa" -o GRCh38.d1.vd1.fa.download {shlex.quote(d1["fasta_archive_url"])}
+  fi
+  echo {shlex.quote(f'{d1["fasta_archive_sha256"]}  GRCh38.d1.vd1.fa.download')} | (cd "$REF_DIR/.ext_d1_fa" && sha256sum -c -)
+  "$STUDY_CACHE_DIR/conda-cli/bin/python" - "$REF_DIR/.ext_d1_fa/GRCh38.d1.vd1.fa.download" "$REF_DIR/.ext_d1_fa" "$REF_DIR/GRCh38.d1.vd1.fa" <<'PY'
 import os, shutil, sys
 from pathlib import Path
 from lib.modal_plane0_burst import _resolve_downloaded_d1vd1_fasta
 dl_p, ext_d, out_fa = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 resolved = _resolve_downloaded_d1vd1_fasta(dl_p, ext_d)
-os.replace(resolved, out_fa)
+out_part = out_fa.with_name(out_fa.name + ".part")
+shutil.move(str(resolved), str(out_part))
+os.replace(out_part, out_fa)
 shutil.rmtree(ext_d, ignore_errors=True)
 PY
 fi
 if [ ! -s "$REF_DIR/GRCh38.d1.vd1.fa.bwt" ]; then
-  aria2c -x 8 -s 8 -d "$STUDY_CACHE_DIR/tmp" -o GRCh38.d1.vd1_BWA.tar.gz {shlex.quote(d1["bwa_archive_url"])}
+  aria2c -c -x 8 -s 8 -d "$STUDY_CACHE_DIR/tmp" -o GRCh38.d1.vd1_BWA.tar.gz {shlex.quote(d1["bwa_archive_url"])}
   echo {shlex.quote(f'{d1["bwa_archive_sha256"]}  GRCh38.d1.vd1_BWA.tar.gz')} | (cd "$STUDY_CACHE_DIR/tmp" && sha256sum -c -)
   rm -rf "$STUDY_CACHE_DIR/tmp/ext_d1_bwa" && mkdir -p "$STUDY_CACHE_DIR/tmp/ext_d1_bwa"
   tar -xzf "$STUDY_CACHE_DIR/tmp/GRCh38.d1.vd1_BWA.tar.gz" -C "$STUDY_CACHE_DIR/tmp/ext_d1_bwa"
@@ -951,11 +963,20 @@ if [ ! -s "$REF_DIR/GRCh38.d1.vd1.fa.bwt" ]; then
   rm -rf "$STUDY_CACHE_DIR/tmp/ext_d1_bwa"
 fi
 if [ ! -s "$REF_DIR/GRCh38_GIABv3.fasta" ]; then
-  aria2c -x 8 -s 8 -d "$STUDY_CACHE_DIR/tmp" -o GRCh38_GIABv3.fasta.gz {shlex.quote(giab["fasta_gz_urls"][2])}
-  echo {shlex.quote(f'{giab["fasta_gz_sha256"]}  GRCh38_GIABv3.fasta.gz')} | (cd "$STUDY_CACHE_DIR/tmp" && sha256sum -c -)
+  GIAB_DL_OK=0
+  for _giab_url in {giab_urls_quoted}; do
+    rm -f "$STUDY_CACHE_DIR/tmp/GRCh38_GIABv3.fasta.gz" "$STUDY_CACHE_DIR/tmp/GRCh38_GIABv3.fasta.gz.aria2"
+    if aria2c -x 8 -s 8 -d "$STUDY_CACHE_DIR/tmp" -o GRCh38_GIABv3.fasta.gz "$_giab_url"; then
+      if echo {shlex.quote(f'{giab["fasta_gz_sha256"]}  GRCh38_GIABv3.fasta.gz')} | (cd "$STUDY_CACHE_DIR/tmp" && sha256sum -c -); then
+        GIAB_DL_OK=1
+        break
+      fi
+    fi
+  done
+  test "$GIAB_DL_OK" -eq 1
   pigz -dc "$STUDY_CACHE_DIR/tmp/GRCh38_GIABv3.fasta.gz" > "$REF_DIR/GRCh38_GIABv3.fasta.part"
   rm -f "$STUDY_CACHE_DIR/tmp/GRCh38_GIABv3.fasta.gz"
-  mv "$REF_DIR/GRCh38_GIABv3.fasta.part" "$REF_DIR/GRCh38_GIABv3.fasta"
+  mv -f "$REF_DIR/GRCh38_GIABv3.fasta.part" "$REF_DIR/GRCh38_GIABv3.fasta"
 fi
 
 write_status "RUNNING" "indexing_4_reference_fastas"
@@ -966,7 +987,7 @@ for fa in "$REF_DIR/GRCh38.d1.vd1.fa" "$REF_DIR/GRCh38.d1.vd1_plus_IS_decoys.fa"
   [ -s "$dict_p" ] || samtools dict "$fa" -o "$dict_p"
   [ -s "${{fa}}.dict" ] || cp -f "$dict_p" "${{fa}}.dict"
   [ -s "${{fa}}.bwt" ] || bwa index "$fa"
-  [ -f "${{fa}}.sdf/mainIndex" ] || rtg format -o "${{fa}}.sdf" "$fa"
+  [ -f "${{fa}}.sdf/mainIndex" ] || {{ rm -rf "${{fa}}.sdf"; RTG_TALKBACK=false rtg format -o "${{fa}}.sdf" "$fa"; }}
 done
 
 write_status "RUNNING" "materializing_p0_350_static_truths"
@@ -1052,6 +1073,7 @@ export VARDICTRUST_CLOUD_BURST=1
 export SKIP_BLACKOUT=1
 export STUDY_OCI_PATH_OVERRIDE=1
 export TMPDIR="$STUDY_CACHE_DIR/tmp"
+export RTG_TALKBACK=false
 PY="$STUDY_CACHE_DIR/conda-cli/bin/python"
 STATUS_FILE="$STUDY_CACHE_DIR/logs/phase1_worker_status.json"
 REMOTE={shlex.quote(remote)}
@@ -1718,7 +1740,7 @@ def supervise_phase1_once(
     # 1. Inspect every active worker for completion OR Spot/Preemptible eviction
     for wid, rec in list(workers.items()):
         w_state = str(rec.get("state") or "").upper()
-        if w_state in ("COMPLETED", "HANDED_OFF"):
+        if w_state in ("COMPLETED", "HANDED_OFF", "FAILED"):
             continue
         inst_ocid = str(rec.get("instance_ocid") or "")
         vol_ocid = str(rec.get("volume_ocid") or "")
@@ -1785,6 +1807,22 @@ def supervise_phase1_once(
                 except RuntimeError as exc:
                     rec["state"] = "PREEMPTED_AWAITING_CAPACITY"
                     rec["last_error"] = redact_secret_text(str(exc))[:240]
+            continue
+
+        # Handle failed remote worker script: terminate immediately & park volume at 0 VPU (zero idle burn)
+        if remote_st and str(remote_st.get("state") or "").upper() == "FAILED":
+            detail = str(remote_st.get("detail") or "worker_failed")
+            if inst_ocid and inst_lc not in _TERMINATED_STATES:
+                _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+            if rec.get("attachment_ocid"):
+                _poll_volume_attachment_detached(
+                    oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                )
+            if vol_ocid:
+                scale_block_volume_vpu(oci_runner, vol_ocid, 0)
+            rec["state"] = "FAILED"
+            rec["last_error"] = detail
+            actions.append(f"failed_and_terminated_0vpu:{wid}:{detail}")
             continue
 
         # Handle clean completion
