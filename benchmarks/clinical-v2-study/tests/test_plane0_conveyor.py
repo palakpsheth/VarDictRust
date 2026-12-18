@@ -3159,6 +3159,204 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertIn(str(plan_24.sort_threads), captured_steps[2].argv or ())
         self.assertIn(f"{plan_24.sort_mem_mib}M", captured_steps[2].argv or ())
 
+    def test_payg_p3_whatshap_prestage_statvfs_and_pruned_raw_ref_archives(self):
+        # 1. env/study-cli-tools.yml must declare whatshap
+        cli_yml = (STUDY_DIR / "env" / "study-cli-tools.yml").read_text(encoding="utf-8")
+        self.assertRegex(cli_yml, r"(?m)^\s*-\s*whatshap(?:\s|$|[<>=!~])")
+
+        # 2. plane0_conveyor.run_conveyor_worker checks statvfs on sandbox.prestage_dir (not study_cache_root)
+        cache_root = self.td_path / "p3_statvfs_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root, materialize=True)
+        real_manifest = json.loads((STUDY_DIR / "config" / "plane0_pods_manifest.json").read_text(encoding="utf-8"))
+        tiny_item = {
+            "id": "P0_P3_STATVFS_TEST",
+            "pod_id": "P0",
+            "dataset_id": "STATIC",
+            "retain_until_pod": "PERMANENT",
+            "transform_recipe": "STATIC_DOWNLOAD",
+            "dest": "static/truth/p3_statvfs_probe.bed",
+            "urls": ["https://example.invalid/p3_statvfs_probe.bed"],
+            "est_dest_bytes": 128,
+            "est_tmp_bytes": 128,
+            "est_duration_sec": 5,
+        }
+        mf_path = cache_root / "manifest_p3_statvfs.json"
+        mf_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "min_free_gb": 20.0,
+                    "min_avail_mem_gb": 0.01,
+                    "references": real_manifest["references"],
+                    "items": [tiny_item],
+                }
+            ),
+            encoding="utf-8",
+        )
+        seen_worker_headroom_paths: list[pathlib.Path] = []
+
+        def fake_worker_headroom(path, **kwargs):
+            seen_worker_headroom_paths.append(pathlib.Path(path))
+            return True, "OK"
+
+        def fake_exec_item(**kwargs):
+            dp = kwargs["dest_path"]
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            dp.write_text("chr1\t10000\t10100\n", encoding="utf-8")
+            return True, "OK", 20
+
+        clear_qos = self.mod.StudyNetworkQoSBudget(
+            tier="unthrottled",
+            download_mb_s=500,
+            upload_kib_s=500_000,
+            rclone_bwlimit="off",
+            max_connections=8,
+            rclone_transfers=4,
+            rclone_checkers=8,
+            rclone_tpslimit=10.0,
+            samtools_threads=4,
+            defer_heavy_io=False,
+            reason="ok",
+        )
+        with mock.patch.object(self.mod, "check_statvfs_headroom", side_effect=fake_worker_headroom), mock.patch.object(
+            self.mod, "wait_for_media_qos_clear", return_value=clear_qos
+        ), mock.patch.object(self.mod, "_execute_item", side_effect=fake_exec_item):
+            res = self.mod.run_conveyor_worker(
+                cache_dir=cache_root,
+                manifest_path=mf_path,
+                pods=["P0"],
+                min_free_gb=20.0,
+                min_avail_mem_gb=0.01,
+                ignore_blackout=True,
+            )
+        self.assertEqual(res["state"], "COMPLETED")
+        self.assertEqual(seen_worker_headroom_paths, [sandbox.prestage_dir])
+
+        # 3. _verify_post_action_outputs, _is_item_already_staged, and verify_manifest_and_cache
+        #    MUST PASS when raw .fa.gz / .tar.gz archives were pruned after Drive sync, as long as
+        #    extracted .fa+.fai (gunzip_faidx) or .1..8.ht2 (hisat2_build) exist and are non-empty.
+        ref_dir = sandbox.prestage_dir / "static" / "ref"
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        # Real hg19 chr1 snippet (first 600 bp from git-tracked VarDictJava/testdata/fastas/hg19.fa)
+        hg19_fa = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hg19.fa"
+        raw_seq = subprocess.check_output([SAMTOOLS_BIN, "faidx", str(hg19_fa), "chr1:10001-10600"], text=True)
+        hs37_fa = ref_dir / "hs37d5.fa"
+        hs37_fa.write_text(raw_seq.replace(">chr1:10001-10600", ">1", 1), encoding="ascii")
+        subprocess.check_call([SAMTOOLS_BIN, "faidx", str(hs37_fa)], env=sandbox.env)
+        pruned_fa_gz = ref_dir / "hs37d5.fa.gz"
+        self.assertFalse(pruned_fa_gz.exists())
+
+        gunzip_gz_item = {
+            "id": "P0_hs37d5_fa_gz_pruned",
+            "pod_id": "P0",
+            "dataset_id": "STATIC",
+            "retain_until_pod": "PERMANENT",
+            "transform_recipe": "STATIC_DOWNLOAD",
+            "dest": "static/ref/hs37d5.fa.gz",
+            "urls": ["https://example.invalid/hs37d5.fa.gz"],
+            "est_dest_bytes": 1024,
+            "est_tmp_bytes": 1024,
+            "est_duration_sec": 5,
+            "ref_fasta_id": "hs37d5",
+            "post_action": "gunzip_faidx",
+        }
+        ok_gz, msg_gz = self.mod._verify_post_action_outputs(
+            pruned_fa_gz,
+            gunzip_gz_item,
+            references=real_manifest["references"],
+            study_cache_root=cache_root,
+            prestage_dir=sandbox.prestage_dir,
+        )
+        self.assertTrue(ok_gz, msg_gz)
+        self.assertTrue(
+            self.mod._is_item_already_staged(
+                pruned_fa_gz,
+                gunzip_gz_item,
+                done_ids=set(),
+                env=sandbox.env,
+                references=real_manifest["references"],
+                study_cache_root=cache_root,
+                prestage_dir=sandbox.prestage_dir,
+            )
+        )
+
+        # Pruned hisat2 tar.gz with all 8 .ht2 shards present
+        pruned_ht2_tar = ref_dir / "hisat2" / "grch38_snptran.tar.gz"
+        hs_prefix = ref_dir / "hisat2" / "grch38_snp_tran" / "genome_snp_tran"
+        hs_prefix.parent.mkdir(parents=True, exist_ok=True)
+        for idx in range(1, 9):
+            pathlib.Path(f"{hs_prefix}.{idx}.ht2").write_bytes(b"HT2_REAL_SHARD_HEADER")
+        self.assertFalse(pruned_ht2_tar.exists())
+
+        hisat2_pruned_item = {
+            "id": "P0_hisat2_grch38_snptran",
+            "pod_id": "P0",
+            "dataset_id": "STATIC",
+            "retain_until_pod": "PERMANENT",
+            "transform_recipe": "STATIC_DOWNLOAD",
+            "dest": "static/ref/hisat2/grch38_snptran.tar.gz",
+            "urls": ["https://genome-idx.s3.amazonaws.com/hisat/grch38_snptran.tar.gz"],
+            "est_dest_bytes": 1024,
+            "est_tmp_bytes": 1024,
+            "est_duration_sec": 5,
+            "ref_fasta_id": "GRCh38.d1.vd1",
+            "post_action": "hisat2_build",
+        }
+        refs_local = {
+            **real_manifest["references"],
+            "GRCh38.d1.vd1": {
+                **real_manifest["references"]["GRCh38.d1.vd1"],
+                "hisat2_prefix": str(hs_prefix),
+            },
+            "hs37d5": {
+                **real_manifest["references"]["hs37d5"],
+                "fasta_path": str(hs37_fa),
+            },
+        }
+        ok_ht2, msg_ht2 = self.mod._verify_post_action_outputs(
+            pruned_ht2_tar,
+            hisat2_pruned_item,
+            references=refs_local,
+            study_cache_root=cache_root,
+            prestage_dir=sandbox.prestage_dir,
+        )
+        self.assertTrue(ok_ht2, msg_ht2)
+        self.assertTrue(
+            self.mod._is_item_already_staged(
+                pruned_ht2_tar,
+                hisat2_pruned_item,
+                done_ids=set(),
+                env=sandbox.env,
+                references=refs_local,
+                study_cache_root=cache_root,
+                prestage_dir=sandbox.prestage_dir,
+            )
+        )
+
+        # verify_manifest_and_cache must count both pruned-archive items as staged_valid
+        mf_pruned = cache_root / "manifest_pruned_refs.json"
+        mf_pruned.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "min_free_gb": 0.001,
+                    "min_avail_mem_gb": 0.01,
+                    "blackout_window_local": {"start": "03:35", "end": "05:20"},
+                    "prebake_pods": ["P0", "P1", "P2"],
+                    "references": refs_local,
+                    "items": [gunzip_gz_item, hisat2_pruned_item],
+                }
+            ),
+            encoding="utf-8",
+        )
+        v_ok, v_rep = self.mod.verify_manifest_and_cache(
+            cache_dir=cache_root,
+            manifest_path=mf_pruned,
+            allow_partial_matrix=True,
+        )
+        self.assertTrue(v_ok, v_rep)
+        self.assertEqual(v_rep["staged_valid"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1256,8 +1256,12 @@ run_oci_burst() {
       return 0
       ;;
   esac
+  local eff_drive_archive="${DRIVE_ARCHIVE}"
+  if [[ "${OCI_BURST}" == "rerun" ]]; then
+    eff_drive_archive="restore-only"
+  fi
   printf '[OCI-BURST %s] Dispatching lib.oci_burst_cli %s (cache=%s, engine-tag=%s, drive-archive=%s, remote=%s)\n' \
-    "${OCI_BURST}" "${subcmd}" "${CACHE_DIR}" "${ENGINE_TAG:-default}" "${DRIVE_ARCHIVE}" "${RCLONE_REMOTE}"
+    "${OCI_BURST}" "${subcmd}" "${CACHE_DIR}" "${ENGINE_TAG:-default}" "${eff_drive_archive}" "${RCLONE_REMOTE}"
   local -a oci_cmd=(
     "${PYTHON_BIN}"
     "-m"
@@ -1270,10 +1274,13 @@ run_oci_burst() {
     "--vardictrust-bin"
     "${VARDICTRUST_BIN}"
     "--drive-archive"
-    "${DRIVE_ARCHIVE}"
+    "${eff_drive_archive}"
     "--rclone-remote"
     "${RCLONE_REMOTE}"
   )
+  if [[ "${OCI_BURST}" == "drain" && "${VARDICTRUST_CLOUD_BURST:-0}" == "1" ]]; then
+    oci_cmd+=("--auth" "instance_principal")
+  fi
   if [[ -n "${ENGINE_TAG}" ]]; then
     oci_cmd+=("--engine-tag" "${ENGINE_TAG}")
   fi

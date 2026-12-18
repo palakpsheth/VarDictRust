@@ -27,16 +27,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 import gzip
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import time
 from typing import Any, Callable, Mapping, Sequence
+import urllib.request
 
 _STUDY_DIR = Path(__file__).resolve().parent.parent
 if str(_STUDY_DIR) not in sys.path:
@@ -54,10 +58,13 @@ from lib.drive_archive import (  # noqa: E402
     DAILY_UPLOAD_WINDOW_SEC,
     DEFAULT_RCLONE_REMOTE,
     DEFAULT_REMOTE_PREFIX,
+    LARGE_UPLOAD_DRIVE_CHUNK_SIZE,
+    LARGE_UPLOAD_THRESHOLD_BYTES,
     RcloneOAuthHoldError,
     RollingUploadLedger,
     _build_rclone_env,
     _enumerate_item_bundle_candidates,
+    _per_invocation_tmpfs_rclone_conf,
     _relative_posix_under,
     _remap_references_for_staging,
     _remote_prestage_root,
@@ -102,8 +109,13 @@ RCLONE_CUTOFF_MODE_FLAG: str = "soft"
 RCLONE_DRIVE_CHUNK_SIZE_FLAG: str = "64M"
 MAX_OAUTH_TOKEN_AGE_SEC: float = 45.0 * 60.0  # 45m (< 60m Google OAuth access token expiry)
 MIN_OAUTH_EXPIRY_REMAINING_SEC: float = 25.0 * 60.0  # 25m min parsed JSON token expiry TTL before starting upload
+LARGE_UPLOAD_MIN_OAUTH_EXPIRY_SEC: float = 50.0 * 60.0  # 50m min TTL for >= 40 GiB uploads (with 128M chunks)
 MIN_A1_ROOT_FREE_BYTES: int = 40 * (1024**3)  # >= 40 GiB free on /
 DEFAULT_DRAIN_X86_DEADMAN_SEC: int = 7 * 86400  # 7d hard safety cap ($6.38 max on 1 OCPU/4 GB E5.Flex)
+DEFAULT_VOLUME_MOUNT_ROOT: Path = Path("/mnt/media_backups/oci_volumes")
+_OCI_VCN_NETWORK = ipaddress.ip_network("10.42.0.0/16")
+_SAFE_WID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TERMINATED_VOL_STATES: frozenset[str] = frozenset({"TERMINATED", "TERMINATING"})
 
 _ZSTD_MAGIC: bytes = b"\x28\xb5\x2f\xfd"
 
@@ -171,6 +183,548 @@ class CrossArchDeterminismReport:
     @property
     def ok(self) -> bool:
         return self.matched
+
+
+def split_pod_tag(raw_tag: str) -> tuple[str, ...]:
+    """Split comma-joined OCI `vardictrust_pod` tags (e.g. `'P5a,P5b'`) into normalized pod IDs."""
+    out: list[str] = []
+    for tok in str(raw_tag or "").split(","):
+        cleaned = tok.strip()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return tuple(out)
+
+
+def normalize_pod_volume_map(pod_volume_map: Mapping[str, str]) -> dict[str, str]:
+    """Expand any comma-joined `vardictrust_pod` keys into individual `pod_id -> volume_ocid` mappings."""
+    expanded: dict[str, str] = {}
+    for raw_key, vol_ocid in pod_volume_map.items():
+        vol_s = str(vol_ocid or "").strip()
+        if not vol_s:
+            continue
+        for pod_id in split_pod_tag(raw_key):
+            expanded[pod_id] = vol_s
+    return expanded
+
+
+def discover_imds_instance_metadata(
+    *,
+    timeout_sec: float = 5.0,
+    urlopen_fn: Callable[..., Any] | None = None,
+) -> dict[str, str]:
+    """Query OCI IMDSv2 (`169.254.169.254/opc/v2/instance/`) for instance, compartment, and AD OCIDs."""
+    opener = urlopen_fn or urllib.request.urlopen
+    req = urllib.request.Request(
+        "http://169.254.169.254/opc/v2/instance/",
+        headers={"Authorization": "Bearer Oracle"},
+    )
+    with opener(req, timeout=float(timeout_sec)) as resp:
+        raw = resp.read()
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    data = json.loads(text)
+    if not isinstance(data, Mapping):
+        raise RuntimeError(f"Unexpected IMDSv2 instance payload: {type(data)!r}")
+    return {
+        "instance_ocid": str(data.get("id") or "").strip(),
+        "compartment_ocid": str(data.get("compartmentId") or "").strip(),
+        "availability_domain": str(data.get("availabilityDomain") or "").strip(),
+        "region": str(data.get("region") or "").strip(),
+    }
+
+
+def _sanitize_volume_worker_id(raw_wid: str, volume_ocid: str) -> str:
+    cand = str(raw_wid or "").strip()
+    if cand and _SAFE_WID_RE.fullmatch(cand) and cand not in (".", ".."):
+        return cand
+    tail = re.sub(r"[^A-Za-z0-9._-]+", "_", str(volume_ocid).rsplit(".", 1)[-1])[-16:]
+    return f"vol_{tail or 'staging'}"
+
+
+def discover_attached_staging_volumes(
+    oci_runner: OciCliRunner,
+    *,
+    compartment_ocid: str,
+    instance_ocid: str,
+    availability_domain: str | None = None,
+) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    """
+    Discover `0-VPU` staging Block Volumes currently `ATTACHED` to the Head VM (`instance_ocid`),
+    splitting comma-joined `vardictrust_pod` freeform tags into individual pod mappings.
+    """
+    att_resp = oci_runner.run_json(
+        [
+            "compute",
+            "volume-attachment",
+            "list",
+            "--compartment-id",
+            compartment_ocid,
+            "--instance-id",
+            instance_ocid,
+            "--all",
+        ]
+    )
+    raw_atts = att_resp.get("data") if isinstance(att_resp, Mapping) else []
+    att_by_vol: dict[str, dict[str, Any]] = {}
+    for att in (raw_atts or []):
+        if not isinstance(att, Mapping):
+            continue
+        if str(att.get("lifecycle-state") or "").upper() != "ATTACHED":
+            continue
+        vid = str(att.get("volume-id") or "").strip()
+        if vid:
+            att_by_vol[vid] = dict(att)
+
+    vol_resp = oci_runner.run_json(
+        ["bv", "volume", "list", "--compartment-id", compartment_ocid, "--all"]
+    )
+    raw_vols = vol_resp.get("data") if isinstance(vol_resp, Mapping) else []
+    pod_volume_map: dict[str, str] = {}
+    volume_meta: dict[str, dict[str, Any]] = {}
+    for vol in (raw_vols or []):
+        if not isinstance(vol, Mapping):
+            continue
+        vid = str(vol.get("id") or "").strip()
+        if not vid or vid not in att_by_vol:
+            continue
+        if str(vol.get("lifecycle-state") or "").upper() in _TERMINATED_VOL_STATES:
+            continue
+        if availability_domain and str(vol.get("availability-domain") or "").strip() != availability_domain:
+            continue
+        tags = vol.get("freeform-tags") if isinstance(vol.get("freeform-tags"), Mapping) else {}
+        if str(tags.get("vardictrust_role") or "").strip().lower() != "staging":
+            continue
+        pods = split_pod_tag(str(tags.get("vardictrust_pod") or ""))
+        if not pods:
+            continue
+        att = att_by_vol[vid]
+        raw_vpus = vol.get("vpus-per-gb")
+        vpus = int(raw_vpus) if raw_vpus is not None else 10
+        wid = _sanitize_volume_worker_id(str(tags.get("vardictrust_worker") or ""), vid)
+        for pid in pods:
+            pod_volume_map[pid] = vid
+        volume_meta[vid] = {
+            "volume_ocid": vid,
+            "attachment_ocid": str(att.get("id") or "").strip(),
+            "device": str(att.get("device") or "").strip(),
+            "worker_id": wid,
+            "pods": list(pods),
+            "vpus_per_gb": vpus,
+            "size_in_gbs": int(vol.get("size-in-gbs") or 0),
+            "availability_domain": str(vol.get("availability-domain") or "").strip(),
+        }
+    return pod_volume_map, volume_meta
+
+
+def mount_attached_staging_volume(
+    device_hint: str,
+    mount_point: Path | str,
+    *,
+    volume_label: str | None = None,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> Path:
+    """Idempotently mount an attached `0-VPU` staging Block Volume at `/mnt/media_backups/oci_volumes/<wid>`."""
+    mnt = validate_media_backups_path(mount_point, label="staging_volume_mount_point")
+    q_mnt = shlex.quote(str(mnt))
+    q_dev = shlex.quote(str(device_hint or "").strip())
+    q_lbl = shlex.quote(str(volume_label or "").strip())
+    script = (
+        "set -euo pipefail\n"
+        f"MNT={q_mnt}\n"
+        f"DEV_HINT={q_dev}\n"
+        f"VOL_LBL={q_lbl}\n"
+        'sudo mkdir -p "$MNT"\n'
+        'if mountpoint -q "$MNT"; then exit 0; fi\n'
+        'DEV=""\n'
+        'for _i in $(seq 1 15); do\n'
+        '  if [ -n "$DEV_HINT" ] && [ -b "$DEV_HINT" ]; then DEV="$DEV_HINT"; fi\n'
+        '  if [ -z "$DEV" ] && [ -n "$VOL_LBL" ] && [ -b "/dev/disk/by-label/$VOL_LBL" ]; then DEV="/dev/disk/by-label/$VOL_LBL"; fi\n'
+        '  if [ -n "$DEV" ] && [ -b "$DEV" ]; then break; fi\n'
+        '  sudo udevadm settle 2>/dev/null || true\n'
+        '  sleep 1\n'
+        'done\n'
+        'test -n "$DEV" && test -b "$DEV"\n'
+        'sudo mount "$DEV" "$MNT"\n'
+    )
+    res = subprocess_runner(
+        ["bash", "-lc", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120.0,
+        check=False,
+    )
+    if res.returncode != 0:
+        err = redact_secret_text((res.stderr or "").strip()[-400:])
+        raise RuntimeError(f"Failed mounting attached staging volume {device_hint} at {mnt} (rc={res.returncode}): {err}")
+    return mnt
+
+
+def unmount_staging_volume(
+    mount_point: Path | str,
+    *,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Flush and cleanly unmount `/mnt/media_backups/oci_volumes/<wid>` before OCI detach/delete."""
+    mnt = validate_media_backups_path(mount_point, label="staging_volume_mount_point")
+    q_mnt = shlex.quote(str(mnt))
+    script = (
+        "set -euo pipefail\n"
+        f"MNT={q_mnt}\n"
+        "sync\n"
+        'if mountpoint -q "$MNT"; then sudo umount "$MNT"; fi\n'
+    )
+    res = subprocess_runner(
+        ["bash", "-lc", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120.0,
+        check=False,
+    )
+    if res.returncode != 0:
+        err = redact_secret_text((res.stderr or "").strip()[-400:])
+        raise RuntimeError(f"Failed unmounting staging volume at {mnt} (rc={res.returncode}): {err}")
+
+
+def _is_not_found_oci_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return "404" in low or "notauthorizedornotfound" in low or "not found" in low
+
+
+def _detach_volume_attachments_for_volume(
+    oci_runner: OciCliRunner,
+    volume_ocid: str,
+    *,
+    attachment_ocids: Sequence[str] = (),
+    compartment_ocid: str | None = None,
+    timeout_sec: float = 300.0,
+    poll_sec: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    """Explicitly detach all active attachments for `volume_ocid` and wait for DETACHED + AVAILABLE."""
+    to_detach: list[str] = [str(a).strip() for a in attachment_ocids if str(a).strip()]
+    if not to_detach and compartment_ocid:
+        resp = oci_runner.run_json(
+            [
+                "compute",
+                "volume-attachment",
+                "list",
+                "--compartment-id",
+                compartment_ocid,
+                "--volume-id",
+                volume_ocid,
+                "--all",
+            ]
+        )
+        rows = resp.get("data") if isinstance(resp, Mapping) else []
+        for row in (rows or []):
+            if not isinstance(row, Mapping):
+                continue
+            st = str(row.get("lifecycle-state") or "").upper()
+            aid = str(row.get("id") or "").strip()
+            if aid and st not in ("DETACHED", "DETACHING"):
+                to_detach.append(aid)
+
+    detached: list[str] = []
+    for att_id in to_detach:
+        oci_runner.run_json(
+            [
+                "compute",
+                "volume-attachment",
+                "detach",
+                "--volume-attachment-id",
+                att_id,
+                "--force",
+            ],
+            timeout_sec=120.0,
+        )
+        deadline = monotonic_fn() + float(timeout_sec)
+        while monotonic_fn() <= deadline:
+            try:
+                g = oci_runner.run_json(
+                    ["compute", "volume-attachment", "get", "--volume-attachment-id", att_id]
+                )
+            except RuntimeError as exc:
+                if _is_not_found_oci_error(exc):
+                    break
+                raise
+            st = str((g.get("data") if isinstance(g, Mapping) else {}).get("lifecycle-state") or "").upper()
+            if st in ("", "DETACHED"):
+                break
+            sleep_fn(float(poll_sec))
+        detached.append(att_id)
+
+    if detached:
+        deadline = monotonic_fn() + float(timeout_sec)
+        while monotonic_fn() <= deadline:
+            g = oci_runner.run_json(["bv", "volume", "get", "--volume-id", volume_ocid])
+            st = str((g.get("data") if isinstance(g, Mapping) else {}).get("lifecycle-state") or "").upper()
+            if st in ("", "AVAILABLE"):
+                break
+            sleep_fn(float(poll_sec))
+    return detached
+
+
+def transfer_cross_ad_volume_via_receiver(
+    oci_runner: OciCliRunner,
+    *,
+    compartment_ocid: str,
+    worker_id: str,
+    pods: Sequence[str],
+    worker_instance_ocid: str,
+    worker_volume_ocid: str,
+    worker_attachment_ocid: str,
+    worker_volume_gbs: int,
+    worker_ad: str,
+    worker_private_ip: str,
+    head_instance_ocid: str,
+    head_ad: str,
+    head_public_ip: str,
+    ssh_key_path: Path | str,
+    worker_public_ip: str = "",
+    ssh_user: str = "ubuntu",
+    volume_mount_root: Path | str = DEFAULT_VOLUME_MOUNT_ROOT,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """
+    Cross-AD (`worker_ad != head_ad`) fallback when `head_ad` hit OOC:
+    1. Provision a `10-VPU` receiver volume in `head_ad` tagged with `vardictrust_role=staging`
+       and comma-joined `vardictrust_pod`, attach to `head_instance_ocid`, format `-m 0`, and
+       mount at `/mnt/media_backups/oci_volumes/<worker_id>_recv`.
+    2. Run checked private-VCN (`10.42.*`) `rsync` from `worker_private_ip` onto the receiver volume
+       (never overflowing Head VM's `150 GB` boot disk!).
+    3. Scale receiver volume `10 -> 0 VPU` for Head's coordinated `<= 620 GiB/24h` Drive drain.
+    4. Cleanly unmount/terminate cross-AD source worker, detach source volume, and delete source
+       volume (`bv volume delete --force`). Cleans up partial receiver in `finally:` on any error.
+    """
+    if ipaddress.ip_address(str(worker_private_ip).strip()) not in _OCI_VCN_NETWORK:
+        raise ValueError(f"Cross-AD rsync requires private VCN IP in {_OCI_VCN_NETWORK}, got {worker_private_ip!r}")
+    key_p = validate_media_backups_path(ssh_key_path, label="ssh_key_path")
+    wid = _sanitize_volume_worker_id(worker_id, worker_volume_ocid)
+    recv_wid = f"{wid}_recv"
+    recv_mnt = validate_media_backups_path(Path(volume_mount_root) / recv_wid, label="receiver_mount_point")
+    recv_lbl = f"vt_{recv_wid}"[:16]
+
+    tags_json = json.dumps(
+        {
+            "vardictrust_role": "staging",
+            "vardictrust_worker": recv_wid,
+            "vardictrust_pod": ",".join(str(p).strip() for p in pods if str(p).strip()),
+            "vardictrust_cross_ad_source": worker_ad,
+        },
+        separators=(",", ":"),
+    )
+    recv_vol_ocid = ""
+    recv_att_ocid = ""
+    transfer_ok = False
+    ssh_base = [
+        "ssh",
+        "-i",
+        str(key_p),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ConnectTimeout=15",
+    ]
+    try:
+        vol_resp = oci_runner.run_json(
+            [
+                "bv",
+                "volume",
+                "create",
+                "--compartment-id",
+                compartment_ocid,
+                "--availability-domain",
+                head_ad,
+                "--display-name",
+                f"vardictrust-recv-{wid}",
+                "--size-in-gbs",
+                str(int(worker_volume_gbs)),
+                "--vpus-per-gb",
+                "10",
+                "--freeform-tags",
+                tags_json,
+                "--wait-for-state",
+                "AVAILABLE",
+            ],
+            timeout_sec=300.0,
+        )
+        recv_vol_ocid = str((vol_resp.get("data") if isinstance(vol_resp, Mapping) else {}).get("id") or "").strip()
+        if not recv_vol_ocid.startswith("ocid1."):
+            raise RuntimeError(f"Receiver volume create did not return valid OCID: {vol_resp}")
+
+        att_resp = oci_runner.run_json(
+            [
+                "compute",
+                "volume-attachment",
+                "attach-paravirtualized-volume",
+                "--instance-id",
+                head_instance_ocid,
+                "--volume-id",
+                recv_vol_ocid,
+                "--is-read-only",
+                "false",
+                "--wait-for-state",
+                "ATTACHED",
+            ],
+            timeout_sec=300.0,
+        )
+        att_data = att_resp.get("data") if isinstance(att_resp, Mapping) else {}
+        recv_att_ocid = str(att_data.get("id") or "").strip()
+        recv_dev = str(att_data.get("device") or "").strip()
+
+        q_mnt = shlex.quote(str(recv_mnt))
+        q_dev = shlex.quote(recv_dev)
+        q_lbl = shlex.quote(recv_lbl)
+        q_src_ip = shlex.quote(str(worker_private_ip).strip())
+        sync_script = (
+            "set -euo pipefail\n"
+            f"MNT={q_mnt}\n"
+            f"DEV_HINT={q_dev}\n"
+            'DEV=""\n'
+            'for _i in $(seq 1 15); do\n'
+            '  if [ -n "$DEV_HINT" ] && [ -b "$DEV_HINT" ]; then DEV="$DEV_HINT"; break; fi\n'
+            '  sudo udevadm settle 2>/dev/null || true\n'
+            '  sleep 1\n'
+            'done\n'
+            'test -n "$DEV" && test -b "$DEV"\n'
+            f'sudo mkfs.ext4 -F -m 0 -L {q_lbl} "$DEV"\n'
+            'sudo mkdir -p "$MNT"\n'
+            'sudo mount "$DEV" "$MNT"\n'
+            'sudo chown ubuntu:ubuntu "$MNT"\n'
+            'mkdir -p "$MNT/prestage"\n'
+            f'rsync -a --info=stats1 -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20" '
+            f'ubuntu@{q_src_ip}:/mnt/media_backups/vardictrust-clinical-v2-study-cache/prestage/ "$MNT/prestage/"\n'
+            'sync\n'
+        )
+        res = subprocess_runner(
+            [*ssh_base, f"{ssh_user}@{head_public_ip}", f"bash -lc {shlex.quote(sync_script)}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=14400.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            err = redact_secret_text((res.stderr or "").strip()[-400:])
+            raise RuntimeError(f"Cross-AD private-VCN rsync from {worker_private_ip} failed (rc={res.returncode}): {err}")
+
+        # Downgrade receiver 10 -> 0 VPU while awaiting coordinated A1.Flex Drive drain
+        scale_block_volume_vpu(oci_runner, recv_vol_ocid, 0)
+        transfer_ok = True
+
+        # Cleanly unmount & terminate cross-AD source worker, then detach & delete source volume
+        if worker_public_ip:
+            unmount_src = (
+                "set -euo pipefail\n"
+                'CACHE="/mnt/media_backups/vardictrust-clinical-v2-study-cache"\n'
+                "sudo systemctl stop docker.socket docker.service 2>/dev/null || true\n"
+                "sync\n"
+                'sudo umount "$CACHE/xdg_config/rclone" 2>/dev/null || true\n'
+                'sudo umount "$CACHE" 2>/dev/null || true\n'
+            )
+            subprocess_runner(
+                [*ssh_base, f"{ssh_user}@{worker_public_ip}", f"bash -lc {shlex.quote(unmount_src)}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120.0,
+                check=False,
+            )
+
+        if worker_instance_ocid:
+            oci_runner.run_json(
+                [
+                    "compute",
+                    "instance",
+                    "terminate",
+                    "--instance-id",
+                    worker_instance_ocid,
+                    "--preserve-boot-volume",
+                    "false",
+                    "--force",
+                ],
+                timeout_sec=120.0,
+            )
+            deadline = monotonic_fn() + 300.0
+            while monotonic_fn() <= deadline:
+                try:
+                    ig = oci_runner.run_json(["compute", "instance", "get", "--instance-id", worker_instance_ocid])
+                except RuntimeError as exc:
+                    if _is_not_found_oci_error(exc):
+                        break
+                    raise
+                st = str((ig.get("data") if isinstance(ig, Mapping) else {}).get("lifecycle-state") or "").upper()
+                if st in ("", "TERMINATED"):
+                    break
+                sleep_fn(5.0)
+
+        if worker_attachment_ocid:
+            _detach_volume_attachments_for_volume(
+                oci_runner,
+                worker_volume_ocid,
+                attachment_ocids=(worker_attachment_ocid,),
+                compartment_ocid=compartment_ocid,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+            )
+        if worker_volume_ocid:
+            oci_runner.run_json(["bv", "volume", "delete", "--volume-id", worker_volume_ocid, "--force"])
+
+        return {
+            "ok": True,
+            "mode": "cross_ad_10vpu_to_0vpu_receiver",
+            "worker_id": wid,
+            "worker_ad": worker_ad,
+            "head_ad": head_ad,
+            "receiver_volume_ocid": recv_vol_ocid,
+            "receiver_attachment_ocid": recv_att_ocid,
+            "receiver_mount_point": str(recv_mnt),
+            "receiver_vpu": 0,
+            "source_volume_deleted": bool(worker_volume_ocid),
+        }
+    finally:
+        if not transfer_ok:
+            if recv_mnt:
+                try:
+                    subprocess_runner(
+                        [
+                            *ssh_base,
+                            f"{ssh_user}@{head_public_ip}",
+                            f"bash -lc {shlex.quote(f'sync; sudo umount {shlex.quote(str(recv_mnt))} 2>/dev/null || true')}",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=60.0,
+                        check=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            if recv_att_ocid:
+                try:
+                    _detach_volume_attachments_for_volume(
+                        oci_runner,
+                        recv_vol_ocid,
+                        attachment_ocids=(recv_att_ocid,),
+                        compartment_ocid=compartment_ocid,
+                        sleep_fn=sleep_fn,
+                        monotonic_fn=monotonic_fn,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            if recv_vol_ocid:
+                try:
+                    oci_runner.run_json(["bv", "volume", "delete", "--volume-id", recv_vol_ocid, "--force"])
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def build_drain_rclone_args(
@@ -982,21 +1536,32 @@ def run_priority_drive_drain_cycle(
     now_epoch: float | None = None,
     statvfs_fn: Callable[[Path | str], Any] = os.statvfs,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    volume_mount_root: Path | str = DEFAULT_VOLUME_MOUNT_ROOT,
+    volume_attachments: Mapping[str, Mapping[str, Any]] | None = None,
+    compartment_ocid: str | None = None,
+    head_instance_ocid: str | None = None,
+    mount_volume_fn: Callable[..., Path] | None = None,
+    unmount_volume_fn: Callable[..., None] | None = None,
     dry_run: bool = False,
 ) -> DrainCycleReport:
     """
     Execute a bounded-duration (`--max-duration 40m --cutoff-mode=soft`) A1.Flex Drive drain cycle:
-    1. Enforce `>= 40 GiB` free on `/`, `< 45m` OAuth token age, and fail-closed peer ledger freshness.
-    2. Purge stale Preemptible partials (`*.part*`, `*.aria2`, `tmp/item_*`).
-    3. Drain Priority-1 (Tier-1) pod items + VDB cSRA `refseq` strictly BEFORE Priority-2 (Tier-2),
+    1. Enforce `>= 40 GiB` free on `/`, `< 45m` OAuth token age (`>= 50m` TTL + `128M` chunks +
+       per-invocation `0600` tmpfs copy for `>= 40 GiB` files), and fail-closed peer ledger freshness.
+    2. Split comma-joined `vardictrust_pod` tags and mount attached `0-VPU` staging volumes at
+       `/mnt/media_backups/oci_volumes/<wid>` when `volume_attachments` are supplied.
+    3. Purge stale Preemptible partials (`*.part*`, `*.aria2`, `tmp/item_*`).
+    4. Drain Priority-1 (Tier-1) pod items + VDB cSRA `refseq` strictly BEFORE Priority-2 (Tier-2),
        passing `max_daily_upload_bytes=coordinated_ledger.oci_remaining_bytes()` into `drive_archive.py`.
-    4. Run unified `collect_item_bundle_paths` + `verify_bundle_remote_md5_and_sq_m5` across EVERY
-       Tier-1/2 item of each pod; issue `oci bv volume delete --force` ONLY when ALL pods mapped to
-       a `0-VPU` volume are 100% verified and the volume is not protected.
+    5. Run unified `collect_item_bundle_paths` + `verify_bundle_remote_md5_and_sq_m5` (+ single-ID
+       `dedupe`) across EVERY Tier-1/2 item of each pod; unmount -> explicit detach -> issue
+       `oci bv volume delete --force` ONLY when ALL pods mapped to a `0-VPU` volume are 100% verified
+       and the volume is not protected.
     """
     study_root, prestage_dir = resolve_cache_paths(cache_dir)
     conf_path = resolve_rclone_config_path(study_root, rclone_config)
     now = time.time() if now_epoch is None else float(now_epoch)
+    norm_pod_volume_map = normalize_pod_volume_map(pod_volume_map)
 
     # 1. Root filesystem headroom check (>= 40 GiB free on /)
     st = statvfs_fn(root_mount_path)
@@ -1031,47 +1596,97 @@ def run_priority_drive_drain_cycle(
     # 3. Fail-closed coordinated peer ledger check
     coordinated_ledger.oci_remaining_bytes(now_epoch=now)
 
+    # 3b. Mount attached 0-VPU staging volumes at /mnt/media_backups/oci_volumes/<wid> when supplied
+    eff_vol_meta: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in (volume_attachments or {}).items()
+    }
+    if not eff_vol_meta and compartment_ocid and head_instance_ocid and not dry_run:
+        try:
+            disc_map, disc_meta = discover_attached_staging_volumes(
+                oci_runner,
+                compartment_ocid=compartment_ocid,
+                instance_ocid=head_instance_ocid,
+            )
+            eff_vol_meta = disc_meta
+            if not norm_pod_volume_map:
+                norm_pod_volume_map = disc_map
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"discover_attached_staging_volumes failed: {redact_secret_text(str(exc))}")
+
+    mount_fn = mount_volume_fn or (
+        lambda dev, mp, **kw: mount_attached_staging_volume(dev, mp, subprocess_runner=subprocess_runner, **kw)
+    )
+    unmount_fn = unmount_volume_fn or (
+        lambda mp, **kw: unmount_staging_volume(mp, subprocess_runner=subprocess_runner, **kw)
+    )
+    mounted_vol_dirs: dict[str, Path] = {}
+    if eff_vol_meta and not dry_run:
+        mnt_root = validate_media_backups_path(volume_mount_root, label="volume_mount_root")
+        for vol_ocid in sorted(set(norm_pod_volume_map.values())):
+            meta = eff_vol_meta.get(vol_ocid)
+            if not meta:
+                continue
+            wid = _sanitize_volume_worker_id(str(meta.get("worker_id") or ""), vol_ocid)
+            mp = validate_media_backups_path(mnt_root / wid, label="staging_volume_mount_point")
+            dev_hint = str(meta.get("device") or "").strip()
+            lbl = f"vt_{wid}"[:16]
+            mounted_vol_dirs[vol_ocid] = Path(mount_fn(dev_hint, mp, volume_label=lbl))
+
     # 4. Purge interrupted Preemptible partials before resuming drain
-    purged_paths = purge_interrupted_preemptible_partials(study_root) if not dry_run else []
+    purged_paths: list[Path] = []
+    if not dry_run:
+        purged_paths.extend(purge_interrupted_preemptible_partials(study_root))
+        for mnt_dir in mounted_vol_dirs.values():
+            if mnt_dir.is_dir():
+                purged_paths.extend(purge_interrupted_preemptible_partials(mnt_dir))
 
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    references = _remap_references_for_staging(
-        dict(manifest.get("references") or {}),
-        DEFAULT_CACHE_DIR / "prestage",
-        prestage_dir,
-    )
+    raw_references = dict(manifest.get("references") or {})
     all_items = [dict(it) for it in (manifest.get("items") or [])]
 
     pod_tier1: dict[str, list[dict[str, Any]]] = {}
     pod_tier2: dict[str, list[dict[str, Any]]] = {}
-    for pod_id in pod_volume_map:
+    for pod_id in norm_pod_volume_map:
         pod_items = [it for it in all_items if str(it.get("pod_id") or "") == pod_id]
         pod_tier1[pod_id] = [it for it in pod_items if classify_item_prep_tier(it) == 1]
         pod_tier2[pod_id] = [it for it in pod_items if classify_item_prep_tier(it) == 2]
+
+    def _pod_cache_and_prestage(pod_id: str) -> tuple[Path, Path]:
+        vol_ocid = norm_pod_volume_map.get(pod_id, "")
+        mnt_dir = mounted_vol_dirs.get(vol_ocid)
+        if mnt_dir is not None:
+            return mnt_dir, mnt_dir / "prestage"
+        return study_root, prestage_dir
 
     rclone_flags = tuple(build_drain_rclone_args())
     drain_env = _build_bounded_drain_env()
     pod_results: dict[str, dict[str, Any]] = {}
 
-    def _pre_file_oauth_gate(_local_file: Path, _remote_target: str, _sz: int) -> None:
+    def _pre_file_oauth_gate(_local_file: Path, _remote_target: str, sz: int) -> None:
         if dry_run:
             return
+        eff_min_expiry = (
+            max(float(min_expiry_remaining_sec), LARGE_UPLOAD_MIN_OAUTH_EXPIRY_SEC)
+            if int(sz) >= LARGE_UPLOAD_THRESHOLD_BYTES
+            else float(min_expiry_remaining_sec)
+        )
         _check_rclone_token_age(
             conf_path,
             max_token_age_sec=max_token_age_sec,
-            min_expiry_remaining_sec=min_expiry_remaining_sec,
+            min_expiry_remaining_sec=eff_min_expiry,
             remote=remote,
             now_epoch=now_epoch,
         )
 
     def _run_pod_tier_archive(pod_id: str, items_subset: list[dict[str, Any]]) -> dict[str, Any]:
         rem_bytes = coordinated_ledger.oci_remaining_bytes(now_epoch=now)
+        pod_cache, _ = _pod_cache_and_prestage(pod_id)
         cycle_ledger = study_root / "tmp" / f"oci_drain_cycle_{pod_id}_{os.getpid()}_{secrets.token_hex(4)}.jsonl"
         try:
             res = archive_pod_items_to_drive(
                 pod_id=pod_id,
                 items=items_subset,
-                cache_dir=study_root,
+                cache_dir=pod_cache,
                 manifest_path=Path(manifest_path),
                 remote=remote,
                 remote_prefix=remote_prefix,
@@ -1096,7 +1711,7 @@ def run_priority_drive_drain_cycle(
             cycle_ledger.with_suffix(cycle_ledger.suffix + ".lock").unlink(missing_ok=True)
 
     # Pass 1: Priority-1 (Tier-1) pod items strictly BEFORE Priority-2
-    for pod_id in pod_volume_map:
+    for pod_id in norm_pod_volume_map:
         t1_items = pod_tier1.get(pod_id) or []
         if not t1_items:
             continue
@@ -1125,7 +1740,7 @@ def run_priority_drive_drain_cycle(
         refseq_cycle_ledger.with_suffix(refseq_cycle_ledger.suffix + ".lock").unlink(missing_ok=True)
 
     # Pass 2: Priority-2 (Tier-2) pod items
-    for pod_id in pod_volume_map:
+    for pod_id in norm_pod_volume_map:
         t2_items = pod_tier2.get(pod_id) or []
         if not t2_items:
             continue
@@ -1135,7 +1750,7 @@ def run_priority_drive_drain_cycle(
     verified_pods: list[str] = []
     unverified_pods: dict[str, list[str]] = {}
 
-    for pod_id in pod_volume_map:
+    for pod_id in norm_pod_volume_map:
         pod_errs: list[str] = []
         tier12_items = (pod_tier1.get(pod_id) or []) + (pod_tier2.get(pod_id) or [])
         if not tier12_items:
@@ -1151,14 +1766,20 @@ def run_priority_drive_drain_cycle(
                 pod_errs.append(f"{pod_id}/{tier_label}: deferred by Drive free-space quota")
 
         if not dry_run:
+            pod_cache, pod_prestage = _pod_cache_and_prestage(pod_id)
+            pod_references = _remap_references_for_staging(
+                raw_references,
+                DEFAULT_CACHE_DIR / "prestage",
+                pod_prestage,
+            )
             for item in tier12_items:
                 iid = str(item.get("id") or item.get("dest") or "")
                 dest_raw = str(item.get("dest") or "")
                 try:
-                    dest_path = _resolve_dest_lexical(dest_raw, prestage_dir)
-                    bundle_paths = collect_item_bundle_paths(dest_path, item, references, study_root, prestage_dir)
+                    dest_path = _resolve_dest_lexical(dest_raw, pod_prestage)
+                    bundle_paths = collect_item_bundle_paths(dest_path, item, pod_references, pod_cache, pod_prestage)
                     req_paths, _ = _enumerate_item_bundle_candidates(
-                        dest_path, item, references, study_root, prestage_dir
+                        dest_path, item, pod_references, pod_cache, pod_prestage
                     )
                 except ValueError as exc:
                     pod_errs.append(f"{iid}: bundle collection failed: {exc}")
@@ -1171,7 +1792,7 @@ def run_priority_drive_drain_cycle(
                     pod_errs.append(f"{iid}: missing required local bundle file(s): {', '.join(missing_req)}")
                     continue
 
-                ref_entry = references.get(str(item.get("ref_fasta_id") or ""), {})
+                ref_entry = pod_references.get(str(item.get("ref_fasta_id") or ""), {})
                 ref_fasta = Path(ref_entry["fasta_path"]) if isinstance(ref_entry, Mapping) and ref_entry.get("fasta_path") else None
                 exp_sq = item.get("expected_sq_md5_subset") or (
                     ref_entry.get("expected_sq_md5_subset") if isinstance(ref_entry, Mapping) else None
@@ -1183,7 +1804,7 @@ def run_priority_drive_drain_cycle(
                     remote=remote,
                     remote_prefix=remote_prefix,
                     ref_fasta=ref_fasta,
-                    prestage_dir=prestage_dir,
+                    prestage_dir=pod_prestage,
                     expected_sq_md5=exp_sq,
                     rclone_bin=rclone_bin,
                     env=drain_env,
@@ -1197,10 +1818,11 @@ def run_priority_drive_drain_cycle(
         else:
             verified_pods.append(pod_id)
 
-    # Pass 4: Group volume deletion by volume_ocid so shared chain volumes delete ONLY if ALL mapped pods verified
+    # Pass 4: Group volume deletion by volume_ocid so shared chain volumes delete ONLY if ALL mapped pods verified.
+    # Enforce strict unmount -> explicit detach -> bv volume delete --force ordering!
     protected_set = {str(v) for v in protected_volume_ocids if str(v).strip()}
     vol_to_pods: dict[str, list[str]] = {}
-    for pod_id, vol_ocid in pod_volume_map.items():
+    for pod_id, vol_ocid in norm_pod_volume_map.items():
         vol_to_pods.setdefault(str(vol_ocid), []).append(pod_id)
 
     deleted_volumes: list[str] = []
@@ -1217,6 +1839,19 @@ def run_priority_drive_drain_cycle(
             skipped_protected.append(vol_ocid)
             continue
         if not dry_run:
+            mnt_dir = mounted_vol_dirs.get(vol_ocid)
+            if mnt_dir is not None:
+                unmount_fn(mnt_dir)
+            meta = eff_vol_meta.get(vol_ocid) or {}
+            att_id = str(meta.get("attachment_ocid") or "").strip()
+            if att_id or compartment_ocid:
+                _detach_volume_attachments_for_volume(
+                    oci_runner,
+                    vol_ocid,
+                    attachment_ocids=(att_id,) if att_id else (),
+                    compartment_ocid=compartment_ocid,
+                    sleep_fn=retry_sleep_fn,
+                )
             oci_runner.run_json(["bv", "volume", "delete", "--volume-id", vol_ocid, "--force"])
             deleted_volumes.append(vol_ocid)
 
@@ -1318,6 +1953,12 @@ def run_resilient_drain_daemon(
     now_fn: Callable[[], float] | None = None,
     statvfs_fn: Callable[[Path | str], Any] = os.statvfs,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    volume_mount_root: Path | str = DEFAULT_VOLUME_MOUNT_ROOT,
+    volume_attachments: Mapping[str, Mapping[str, Any]] | None = None,
+    compartment_ocid: str | None = None,
+    head_instance_ocid: str | None = None,
+    mount_volume_fn: Callable[..., Path] | None = None,
+    unmount_volume_fn: Callable[..., None] | None = None,
     dry_run: bool = False,
 ) -> DrainDaemonReport:
     """
@@ -1356,7 +1997,9 @@ def run_resilient_drain_daemon(
             state = "STOPPED_MAX_CYCLES"
             break
 
-        cur_map = dict(pod_volume_map_fn()) if pod_volume_map_fn is not None else dict(pod_volume_map)
+        cur_map = normalize_pod_volume_map(
+            dict(pod_volume_map_fn()) if pod_volume_map_fn is not None else dict(pod_volume_map)
+        )
         pending_map = {pid: vol for pid, vol in cur_map.items() if pid not in verified_all}
         if not pending_map:
             state = "COMPLETED"
@@ -1399,6 +2042,12 @@ def run_resilient_drain_daemon(
                 now_epoch=cur_now if now_fn is not None else None,
                 statvfs_fn=statvfs_fn,
                 subprocess_runner=subprocess_runner,
+                volume_mount_root=volume_mount_root,
+                volume_attachments=volume_attachments,
+                compartment_ocid=compartment_ocid,
+                head_instance_ocid=head_instance_ocid,
+                mount_volume_fn=mount_volume_fn,
+                unmount_volume_fn=unmount_volume_fn,
                 dry_run=dry_run,
             )
         except (FileNotFoundError, OAuthTokenStaleError, RcloneOAuthHoldError) as exc:
@@ -1802,7 +2451,11 @@ def verify_aarch64_vs_x86_64_vcf_determinism(
 __all__ = [
     "COMBINED_DAILY_CEILING_BYTES",
     "DEFAULT_DRAIN_X86_DEADMAN_SEC",
+    "DEFAULT_VOLUME_MOUNT_ROOT",
     "GOOGLE_DRIVE_DAILY_CLIFF_BYTES",
+    "LARGE_UPLOAD_DRIVE_CHUNK_SIZE",
+    "LARGE_UPLOAD_MIN_OAUTH_EXPIRY_SEC",
+    "LARGE_UPLOAD_THRESHOLD_BYTES",
     "LOCAL_HOST_RESERVE_BYTES",
     "MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES",
     "MAX_OAUTH_TOKEN_AGE_SEC",
@@ -1820,12 +2473,19 @@ __all__ = [
     "OAuthTokenStaleError",
     "Priority0HandoffReport",
     "build_drain_rclone_args",
+    "discover_attached_staging_volumes",
+    "discover_imds_instance_metadata",
+    "mount_attached_staging_volume",
+    "normalize_pod_volume_map",
     "purge_interrupted_preemptible_partials",
     "run_priority0_fast_handoff",
     "run_priority_drive_drain_cycle",
     "run_resilient_drain_daemon",
     "scale_block_volume_vpu",
     "select_drain_head_shape_and_ad",
+    "split_pod_tag",
+    "transfer_cross_ad_volume_via_receiver",
+    "unmount_staging_volume",
     "verify_aarch64_vs_x86_64_vcf_determinism",
     "verify_bundle_remote_md5_and_sq_m5",
 ]

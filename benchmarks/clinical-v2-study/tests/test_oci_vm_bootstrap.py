@@ -455,3 +455,140 @@ def test_push_rclone_conf_shell_command_executes_and_overwrites_0400_atomically(
     assert list(remote_tmpfs_dir.glob(".rclone.conf.*")) == []
 
 
+def test_bootcmd_deadman_opt_oci_venv_deadline_clamp_rest_fallback_and_fleet_oauth_push(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Real-data provenance: live PAYG promo hard deadline 2027-01-13T00:00:00Z (OCS-10528018)
+    # and live Phase-1 worker state lifecycle (BOOTSTRAPPING / RUNNING / WAITING_GATE_G).
+    import json
+    import threading
+    from lib.drive_archive import _parse_iso_epoch
+    from lib.oci_vm_bootstrap import refresh_and_push_rclone_conf_to_fleet
+
+    # 1. compute_x86 cloud-init: bootcmd BEFORE packages, /opt/vardictrust/oci-venv + $CACHE/oci-venv symlink,
+    #    vardictrust-deadman.service preserved, volume 20->0 VPU + post-2027-01-13 compartmentId sweep BEFORE
+    #    5x retry self-terminate + IMDSv2+openssl REST fallback, and usermod -aG docker ubuntu.
+    ci = render_worker_cloud_init("compute_x86", runtime_max_sec=86400)
+    assert_cloud_init_has_no_secrets(ci)
+    assert "vardictrust-deadman.service" in ci
+    assert "bootcmd:" in ci
+    assert ci.index("bootcmd:") < ci.index("packages:")
+    assert "/opt/vardictrust/oci-venv" in ci
+    assert "ln -sfn /opt/vardictrust/oci-venv /mnt/media_backups/vardictrust-clinical-v2-study-cache/oci-venv" in ci
+    assert "usermod -aG docker ubuntu" in ci
+    assert "2027-01-13T00:00:00Z" in ci
+    assert "openssl" in ci
+    assert "169.254.169.254/opc/v2/identity" in ci
+    assert "--vpus-per-gb 0" in ci
+    assert "compartmentId" in ci
+    # Volume downgrade + post-2027-01-13 sweep MUST appear before self-terminate of $INSTANCE_OCID in self-terminate script
+    vpu_idx = ci.index("--vpus-per-gb 0")
+    term_self_idx = ci.rindex('--instance-id "$INSTANCE_OCID"')
+    assert vpu_idx < term_self_idx
+    assert "for attempt in 1 2 3 4 5" in ci
+
+    # 2. Render-time RuntimeMaxSec clamping to hard_deadline_utc (2027-01-13T00:00:00Z)
+    near_dl_now = (_parse_iso_epoch("2027-01-13T00:00:00Z") or 0.0) - 7200.0  # 2h before Day-27 deadline
+    clamped_ci = render_worker_cloud_init(
+        "drain_x86",
+        runtime_max_sec=7 * 86400,
+        hard_deadline_utc="2027-01-13T00:00:00Z",
+        now_epoch=near_dl_now,
+    )
+    assert_cloud_init_has_no_secrets(clamped_ci)
+    assert "RuntimeMaxSec=7200" in clamped_ci
+    assert clamped_ci.index("bootcmd:") < clamped_ci.index("packages:")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        parsed = yaml.safe_load(ci)
+        assert isinstance(parsed, dict) and "bootcmd" in parsed and "packages" in parsed
+        bootcmd_sh = parsed["bootcmd"][0][2]
+        assert subprocess.run(["/bin/bash", "-n"], input=bootcmd_sh, text=True, capture_output=True).returncode == 0
+        wf_by_path = {entry["path"]: entry["content"] for entry in parsed["write_files"]}
+        deadman_sh = wf_by_path["/usr/local/bin/vardictrust-oci-self-terminate.sh"]
+        bootstrap_sh = wf_by_path["/usr/local/sbin/vardictrust-cloud-init-bootstrap.sh"]
+        assert subprocess.run(["/bin/bash", "-n"], input=deadman_sh, text=True, capture_output=True).returncode == 0
+        assert subprocess.run(["/bin/bash", "-n"], input=bootstrap_sh, text=True, capture_output=True).returncode == 0
+        py_rest = deadman_sh.split("<<'PY_REST_FALLBACK'\n", 1)[1].split("\nPY_REST_FALLBACK", 1)[0]
+        ast.parse(py_rest)
+
+    # 3. refresh_and_push_rclone_conf_to_fleet: isolated Head push (try/except) + BOOTSTRAPPING/RUNNING/WAITING_GATE_G
+    #    parallelized via ThreadPoolExecutor(max_workers=8)
+    ssh_key = oci_tmp_dir / "oci_vm_ed25519"
+    ssh_key.write_text("DUMMY_KEY\n", encoding="utf-8")
+    os.chmod(ssh_key, 0o600)
+
+    conf_dir = oci_tmp_dir / "xdg_config" / "rclone"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    local_conf = conf_dir / "rclone.conf"
+    sample_conf = "[vardictrust_gdrive]\ntype = drive\nscope = drive\n"
+    local_conf.write_text(sample_conf, encoding="utf-8")
+    os.chmod(local_conf, 0o600)
+
+    refresh_count = 0
+
+    def _fake_refresh(cache_dir_arg, rclone_config=None):
+        nonlocal refresh_count
+        refresh_count += 1
+        return base64.b64encode(sample_conf.encode("utf-8")).decode("ascii")
+
+    monkeypatch.setattr("lib.oci_vm_bootstrap._refresh_and_read_rclone_conf_b64", _fake_refresh)
+
+    state_file = oci_tmp_dir / "logs" / "oci_phase1_state.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps(
+            {
+                "workers": {
+                    "w01": {"worker_id": "w01", "state": "BOOTSTRAPPING", "public_ip": "10.42.1.21"},
+                    "w02": {"worker_id": "w02", "state": "RUNNING", "public_ip": "10.42.1.22"},
+                    "w03": {"worker_id": "w03", "state": "WAITING_GATE_G", "public_ip": "10.42.1.23"},
+                    "w04": {"worker_id": "w04", "state": "COMPLETED", "public_ip": "10.42.1.24"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pushed_ips: list[str] = []
+    thread_ids: set[int] = set()
+    lock = threading.Lock()
+    barrier = threading.Barrier(3, timeout=5.0)
+
+    def _fake_push(vm_ip, *a, **kw):
+        if vm_ip == "10.42.1.10":
+            raise RuntimeError("Head drain_x86 unreachable during A1.Flex migration")
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+        with lock:
+            pushed_ips.append(str(vm_ip))
+            thread_ids.add(threading.get_ident())
+        assert kw.get("refresh_first") is False
+        return {"ok": True, "vm_ip": vm_ip, "remote_mode": "0400"}
+
+    fleet_rep = refresh_and_push_rclone_conf_to_fleet(
+        "10.42.1.10",
+        ssh_key,
+        local_conf,
+        phase1_state_file=state_file,
+        cache_dir=oci_tmp_dir,
+        max_workers=8,
+        push_fn=_fake_push,
+    )
+    assert refresh_count == 1
+    assert fleet_rep["head_ok"] is False
+    assert fleet_rep["ok"] is True
+    assert set(pushed_ips) == {"10.42.1.21", "10.42.1.22", "10.42.1.23"}
+    assert "10.42.1.24" not in pushed_ips  # COMPLETED skipped
+    assert len(thread_ids) >= 2  # concurrent ThreadPoolExecutor execution
+    assert [w["vm_ip"] for w in fleet_rep["worker_pushes"]] == ["10.42.1.21", "10.42.1.22", "10.42.1.23"]
+
+
+

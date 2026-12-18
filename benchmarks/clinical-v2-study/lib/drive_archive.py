@@ -75,6 +75,8 @@ DEFAULT_RCLONE_REMOTE = "vardictrust_gdrive"
 DEFAULT_REMOTE_PREFIX = "clinical-v2-study"
 MAX_DAILY_UPLOAD_BYTES = 700 * (1024**3)
 TIER2_MIN_DRIVE_FREE_BYTES = 3200 * (1024**3)
+LARGE_UPLOAD_THRESHOLD_BYTES = 40 * (1024**3)
+LARGE_UPLOAD_DRIVE_CHUNK_SIZE = "128M"
 
 DAILY_UPLOAD_WINDOW_SEC = 24.0 * 3600.0
 DEFAULT_UPLOAD_LEDGER_NAME = "drive_upload_ledger.jsonl"
@@ -381,6 +383,31 @@ def _enforce_rclone_conf_permissions(conf_path: Path) -> None:
         pass
 
 
+@contextlib.contextmanager
+def _per_invocation_tmpfs_rclone_conf(conf_path: Path):
+    """
+    Create an isolated per-invocation `0600` copy of `rclone.conf` strictly inside the same
+    tmpfs directory (`conf_path.parent`) for long `>= 40 GiB` uploads, unlinking it in `finally:`.
+    """
+    validated = validate_media_backups_path(conf_path, label="rclone_config")
+    if not validated.is_file():
+        yield validated
+        return
+    inv_conf = validated.parent / f".rclone_inv_{os.getpid()}_{secrets.token_hex(4)}.conf"
+    raw_bytes = validated.read_bytes()
+    fd = os.open(str(inv_conf), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+        os.chmod(inv_conf, 0o600)
+        yield inv_conf
+    finally:
+        try:
+            inv_conf.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def is_rclone_remote_configured(
     remote: str = DEFAULT_RCLONE_REMOTE,
     *,
@@ -649,10 +676,12 @@ def run_rclone_with_live_qos(
         if not _has_flag(args_list, "--retries"):
             base_cmd.extend(["--retries", "3"])
         if _is_drive_remote_in_conf(conf_path, args_list):
+            eff_chunk = str(run_env.get("RCLONE_DRIVE_CHUNK_SIZE") or "64M").strip() or "64M"
+            eff_cutoff = str(run_env.get("RCLONE_DRIVE_UPLOAD_CUTOFF") or eff_chunk).strip() or eff_chunk
             if not _has_flag(args_list, "--drive-chunk-size"):
-                base_cmd.extend(["--drive-chunk-size", "64M"])
+                base_cmd.extend(["--drive-chunk-size", eff_chunk])
             if not _has_flag(args_list, "--drive-upload-cutoff"):
-                base_cmd.extend(["--drive-upload-cutoff", "64M"])
+                base_cmd.extend(["--drive-upload-cutoff", eff_cutoff])
 
     wrapped_cmd = _conveyor._wrap_low_priority_cmd(base_cmd, env=run_env)
     sup = supervisor or ProcessGroupSupervisor()
@@ -1659,18 +1688,43 @@ def archive_pod_items_to_drive(
                             )
                         raise RcloneOAuthHoldError(_redact_rclone_stderr(str(exc))) from exc
 
-                res = run_rclone_with_live_qos(
-                    ["copyto", str(local_file), remote_target],
-                    cache_dir=study_root,
-                    rclone_config=conf_path,
-                    rclone_bin=rc_bin,
-                    qos_probe_fn=qos_probe_fn,
-                    qos_poll_sec=qos_poll_sec,
-                    hysteresis_sec=hysteresis_sec,
-                    ignore_blackout=ignore_blackout,
-                    env=run_env,
-                    supervisor=supervisor,
+                is_large_upload = int(sz) >= LARGE_UPLOAD_THRESHOLD_BYTES
+                copyto_args = (
+                    [
+                        "copyto",
+                        "--drive-chunk-size",
+                        LARGE_UPLOAD_DRIVE_CHUNK_SIZE,
+                        "--drive-upload-cutoff",
+                        LARGE_UPLOAD_DRIVE_CHUNK_SIZE,
+                        str(local_file),
+                        remote_target,
+                    ]
+                    if is_large_upload
+                    else ["copyto", str(local_file), remote_target]
                 )
+                conf_cm = (
+                    _per_invocation_tmpfs_rclone_conf(conf_path)
+                    if is_large_upload
+                    else contextlib.nullcontext(conf_path)
+                )
+                with conf_cm as eff_conf_path:
+                    inv_env = dict(run_env)
+                    inv_env["RCLONE_CONFIG"] = str(eff_conf_path)
+                    if is_large_upload:
+                        inv_env["RCLONE_DRIVE_CHUNK_SIZE"] = LARGE_UPLOAD_DRIVE_CHUNK_SIZE
+                        inv_env["RCLONE_DRIVE_UPLOAD_CUTOFF"] = LARGE_UPLOAD_DRIVE_CHUNK_SIZE
+                    res = run_rclone_with_live_qos(
+                        copyto_args,
+                        cache_dir=study_root,
+                        rclone_config=eff_conf_path,
+                        rclone_bin=rc_bin,
+                        qos_probe_fn=qos_probe_fn,
+                        qos_poll_sec=qos_poll_sec,
+                        hysteresis_sec=hysteresis_sec,
+                        ignore_blackout=ignore_blackout,
+                        env=inv_env,
+                        supervisor=supervisor,
+                    )
                 if res.ok:
                     uploaded_bytes_item += sz
                     file_ok = True
@@ -3378,6 +3432,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=bool(args.dry_run),
         )
         print(json.dumps(rep, indent=2, sort_keys=True))
+        if (
+            rep.get("deferred_daily_cap")
+            or rep.get("deferred_tier2_quota")
+            or rep.get("quota_cooldown_triggered")
+        ):
+            return 2
         return 0 if rep.get("ok") else 1
 
     if cmd == "pull-pod":

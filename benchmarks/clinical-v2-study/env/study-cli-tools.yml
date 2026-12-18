@@ -28,6 +28,7 @@ dependencies:
   - filt3r
   - msisensor-pro
   - ont-modkit
+  - whatshap
   - aardvark>=1.3.0
   - ferro-hgvs
   - rclone

@@ -55,18 +55,22 @@ def test_day27_full_inventory_daily_p95_timer_and_restore_only_rerun(oci_tmp_dir
     assert DEFAULT_CONSERVATIVE_A1_FREE_OCPUS == 2
     assert DEFAULT_CONSERVATIVE_A1_FREE_RAM_GIB == 12
 
-    # 1) Live usage-api B93297/B93298 cap probe
+    # 1) Live usage-api B93297/B93298 cap probe (requires >=48h uptime AND non-zero tenancy Usage rows)
     class _UsageRunner(OciCliRunner):
-        def __init__(self, amount: float | None) -> None:
+        def __init__(self, amount: float | None, *, tenancy_amount: float | None = 1.25) -> None:
             super().__init__(dry_run=True)
             self.amount = amount
+            self.tenancy_amount = tenancy_amount
             self.seen_skus: list[tuple[str, ...]] = []
 
         def query_live_usage_usd(self, tenancy_ocid, start_date_utc, end_date_utc, *, sku_part_numbers=None):
-            self.seen_skus.append(tuple(sku_part_numbers or ()))
+            skus = tuple(sku_part_numbers or ())
+            self.seen_skus.append(skus)
+            if not skus:
+                return self.tenancy_amount
             return self.amount
 
-    free_runner = _UsageRunner(0.0)
+    free_runner = _UsageRunner(0.0, tenancy_amount=1.25)
     assert detect_live_a1_always_free_cap(
         free_runner,
         "ocid1.tenancy.oc1..test",
@@ -74,10 +78,32 @@ def test_day27_full_inventory_daily_p95_timer_and_restore_only_rerun(oci_tmp_dir
         probed_ram_gib=24,
         start_date_utc="2026-12-17",
         end_date_utc="2026-12-19",
+        a1_uptime_hours=48.0,
     ) == (4, 24)
-    assert free_runner.seen_skus == [("B93297", "B93298")]
+    assert ("B93297", "B93298") in free_runner.seen_skus
 
-    billed_runner = _UsageRunner(0.48)
+    # Lagged $0.00 tenancy Usage API OR < 48h uptime MUST reject 4/24 and stay at conservative (2, 12)
+    lagged_tenancy_runner = _UsageRunner(0.0, tenancy_amount=0.0)
+    assert detect_live_a1_always_free_cap(
+        lagged_tenancy_runner,
+        "ocid1.tenancy.oc1..test",
+        probed_ocpus=4,
+        probed_ram_gib=24,
+        start_date_utc="2026-12-17",
+        end_date_utc="2026-12-19",
+        a1_uptime_hours=72.0,
+    ) == (2, 12)
+    assert detect_live_a1_always_free_cap(
+        _UsageRunner(0.0, tenancy_amount=1.25),
+        "ocid1.tenancy.oc1..test",
+        probed_ocpus=4,
+        probed_ram_gib=24,
+        start_date_utc="2026-12-17",
+        end_date_utc="2026-12-19",
+        a1_uptime_hours=47.5,
+    ) == (2, 12)
+
+    billed_runner = _UsageRunner(0.48, tenancy_amount=1.25)
     assert detect_live_a1_always_free_cap(
         billed_runner,
         "ocid1.tenancy.oc1..test",
@@ -85,9 +111,10 @@ def test_day27_full_inventory_daily_p95_timer_and_restore_only_rerun(oci_tmp_dir
         probed_ram_gib=24,
         start_date_utc="2026-12-17",
         end_date_utc="2026-12-19",
+        a1_uptime_hours=48.0,
     ) == (2, 12)
 
-    # Probe window < 24h stays conservative (2, 12) even if usage returns 0.0
+    # Probe window < 24h stays conservative (2, 12) even if usage returns 0.0 and uptime >= 48h
     assert detect_live_a1_always_free_cap(
         free_runner,
         "ocid1.tenancy.oc1..test",
@@ -95,6 +122,7 @@ def test_day27_full_inventory_daily_p95_timer_and_restore_only_rerun(oci_tmp_dir
         probed_ram_gib=24,
         start_date_utc="2026-12-17",
         end_date_utc="2026-12-17",
+        a1_uptime_hours=48.0,
     ) == (2, 12)
 
     # 2) Always-Free compliance auditor
@@ -263,7 +291,7 @@ def test_day27_full_inventory_daily_p95_timer_and_restore_only_rerun(oci_tmp_dir
     assert td_rep.ok is False  # undrained volume refused!
     # Every destructive call MUST pass --force, and all 3 ADs must have bv boot-volume list called
     bv_boot_list_ads = [c[c.index("--availability-domain") + 1] for c in teardown_calls if c[:3] == ["bv", "boot-volume", "list"]]
-    assert tuple(bv_boot_list_ads) == PHOENIX_ADS
+    assert tuple(dict.fromkeys(bv_boot_list_ads)) == PHOENIX_ADS
     for call in teardown_calls:
         if any(op in call[:4] for op in ("terminate", "delete")):
             assert "--force" in call
@@ -451,3 +479,180 @@ def test_live_inventory_audit_dry_run_teardown_and_rerun_budget_guards(oci_tmp_d
     assert local_plan.projected_usd == 0.0
     assert local_plan.budget_ok is True
     assert local_plan.drive_archive == "restore-only"
+
+
+def test_teardown_halt_flag_supervisor_lock_detach_409_recovery_dual_comp_and_8x16c_rerun(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Real-data provenance: live PAYG infra_manifest.json (paul62285 / us-phoenix-1) and E5.Flex 16c/128GB SKU rates.
+    import fcntl
+    import json
+    import os
+    from lib.oci_control_plane import compute_block_volume_cost_usd, compute_vm_hourly_usd
+
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("lib.oci_lifecycle_guard.time.sleep", lambda s: sleep_calls.append(float(s)))
+
+    comp_id = "ocid1.compartment.oc1..studycomp"
+    ten_id = "ocid1.tenancy.oc1..roottenancy"
+    (oci_tmp_dir / "xdg_config" / "oci").mkdir(parents=True, exist_ok=True)
+    (oci_tmp_dir / "xdg_config" / "oci" / "infra_manifest.json").write_text(
+        json.dumps({"tenancy_ocid": ten_id, "compartment_ocid": comp_id}),
+        encoding="utf-8",
+    )
+
+    events: list[str] = []
+    supervisor_stopped = False
+
+    def _stop_sup() -> None:
+        nonlocal supervisor_stopped
+        supervisor_stopped = True
+        events.append("stop_supervisor")
+
+    vol1_attempts = 0
+    vol1_deleted = False
+    vm_terminated = False
+    detached_atts: list[str] = []
+    deleted_ips: list[str] = []
+    cleaned_buckets: list[str] = []
+    lock_held_during_terminate: list[bool] = []
+
+    class _HardenedTeardownRunner(OciCliRunner):
+        def run_json(self, args, **kw):
+            nonlocal vol1_attempts, vol1_deleted, vm_terminated
+            cid = args[args.index("--compartment-id") + 1] if "--compartment-id" in args else ""
+            if args[:3] == ["compute", "instance", "list"]:
+                if cid == comp_id and not vm_terminated:
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.instance.spot_paid",
+                                "shape": "VM.Standard.E5.Flex",
+                                "availability-domain": "JkfB:PHX-AD-1",
+                                "lifecycle-state": "RUNNING",
+                                "shape-config": {"ocpus": 16, "memory-in-gbs": 128},
+                            }
+                        ]
+                    }
+                return {"data": []}
+            if args[:3] == ["compute", "instance", "terminate"]:
+                assert "--wait-for-state" in args and "TERMINATED" in args
+                assert "--preserve-boot-volume" in args and "false" in args and "--force" in args
+                sup_lock = oci_tmp_dir / "logs" / "oci_phase1_supervisor.lock"
+                assert sup_lock.is_file()
+                pfd = os.open(str(sup_lock), os.O_RDWR)
+                try:
+                    try:
+                        fcntl.flock(pfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(pfd, fcntl.LOCK_UN)
+                        lock_held_during_terminate.append(False)
+                    except BlockingIOError:
+                        lock_held_during_terminate.append(True)
+                finally:
+                    os.close(pfd)
+                vm_terminated = True
+                events.append("terminate_vm")
+                return {"data": {}}
+            if args[:3] == ["compute", "volume-attachment", "list"]:
+                if cid == comp_id and not detached_atts:
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.volumeattachment.att1",
+                                "instance-id": "ocid1.instance.spot_paid",
+                                "volume-id": "ocid1.vol.flaky409",
+                                "lifecycle-state": "ATTACHED",
+                            }
+                        ]
+                    }
+                return {"data": []}
+            if args[:3] == ["compute", "volume-attachment", "detach"]:
+                att_id = args[args.index("--volume-attachment-id") + 1]
+                detached_atts.append(att_id)
+                events.append(f"detach:{att_id}")
+                return {"data": {}}
+            if args[:3] == ["bv", "volume", "list"]:
+                if cid == comp_id and not vol1_deleted:
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.vol.flaky409",
+                                "lifecycle-state": "AVAILABLE",
+                                "size-in-gbs": 650,
+                                "vpus-per-gb": 20,
+                            }
+                        ]
+                    }
+                return {"data": []}
+            if args[:3] == ["bv", "volume", "delete"]:
+                vid = args[args.index("--volume-id") + 1]
+                events.append(f"delete_vol_attempt:{vid}")
+                if vid == "ocid1.vol.flaky409":
+                    vol1_attempts += 1
+                    if vol1_attempts == 1:
+                        raise RuntimeError("OCI CLI failed (rc=1): status=409 Conflict volume still detaching")
+                    vol1_deleted = True
+                return {"data": {}}
+            if args[:3] == ["network", "public-ip", "list"] and cid == ten_id and not deleted_ips:
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.pubip.root_tenancy_stray",
+                            "lifetime": "RESERVED",
+                            "lifecycle-state": "AVAILABLE",
+                            "assigned-entity-id": None,
+                        }
+                    ]
+                }
+            if args[:3] == ["network", "public-ip", "delete"]:
+                ip_id = args[args.index("--public-ip-id") + 1]
+                deleted_ips.append(ip_id)
+                events.append(f"delete_ip:{ip_id}")
+                return {"data": {}}
+            if args[:3] == ["os", "ns", "get"]:
+                return {"data": "axwlaaa2nx28"}
+            if args[:3] == ["os", "bucket", "list"] and cid == comp_id and not cleaned_buckets:
+                return {"data": [{"name": "vt-over-cap-bucket", "approximate-size": 9_500_000_000}]}
+            if args[:3] in (["os", "object", "bulk-delete"], ["os", "bucket", "delete"]):
+                bname = args[args.index("--bucket-name") + 1]
+                cleaned_buckets.append(bname)
+                events.append(f"clean_bucket:{bname}")
+                return {"data": {}}
+            return {"data": []}
+
+    rep = run_day27_paid_teardown(
+        _HardenedTeardownRunner(dry_run=False),
+        compartment_ocid=comp_id,
+        availability_domains=PHOENIX_ADS,
+        mode="always-free-sentinel",
+        force_delete_undrained=True,
+        dry_run=False,
+        cache_dir=oci_tmp_dir,
+        stop_supervisor_fn=_stop_sup,
+        scan_tenancy_root=True,
+    )
+    assert supervisor_stopped is True
+    assert (oci_tmp_dir / "logs" / "oci_emergency_halt.flag").is_file()
+    assert lock_held_during_terminate == [True]
+    # Ordering: stop_supervisor -> terminate_vm -> detach -> delete_vol_attempt (409) -> root IP & bucket NOT aborted -> 30s rescan -> retry delete_vol succeeds!
+    assert events.index("stop_supervisor") < events.index("terminate_vm")
+    assert events.index("terminate_vm") < events.index("detach:ocid1.volumeattachment.att1")
+    assert events.index("detach:ocid1.volumeattachment.att1") < events.index("delete_vol_attempt:ocid1.vol.flaky409")
+    assert "ocid1.pubip.root_tenancy_stray" in deleted_ips
+    assert "vt-over-cap-bucket" in cleaned_buckets
+    assert any(abs(s - 30.0) < 1e-6 for s in sleep_calls)
+    assert vol1_attempts == 2
+    assert vol1_deleted is True
+    assert "ocid1.vol.flaky409" in rep.deleted_volume_ocids
+    assert rep.ok is True
+
+    # Verify build_incremental_rerun_plan prices 8x 16c/128GB Preemptible Spot workers (<= $40.00/RC)
+    plan_8x16 = build_incremental_rerun_plan("v2.0.0-rc1", cache_dir=oci_tmp_dir, introspect=False)
+    vm_16c_128g_hr = compute_vm_hourly_usd(
+        "VM.Standard.E5.Flex", 16, 128, preemptible=True, boot_volume_gb=50.0, bill_boot_volume=True
+    )
+    expected_8x16 = round((8 * 7.0 * vm_16c_128g_hr) + compute_block_volume_cost_usd(8 * 500.0, 20, 7.0), 2)
+    assert plan_8x16.projected_usd == pytest.approx(expected_8x16, abs=0.05)
+    assert plan_8x16.projected_usd <= 40.00
+

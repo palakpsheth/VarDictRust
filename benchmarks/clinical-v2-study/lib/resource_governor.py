@@ -134,10 +134,10 @@ def ensure_media_backups_only_paths(
     and materialize/extend StudySandboxEnv with uv, cargo, matplotlib, XDG,
     fontconfig, seqrepo, and RTG memory settings.
     """
-    study_root, _ = resolve_cache_paths(cache_dir)
+    study_root, prestage_dir = resolve_cache_paths(cache_dir)
     if min_free_gb > 0:
         ok, msg = check_statvfs_headroom(
-            study_root,
+            prestage_dir,
             est_dest_bytes=0,
             est_tmp_bytes=0,
             min_free_gb=min_free_gb,

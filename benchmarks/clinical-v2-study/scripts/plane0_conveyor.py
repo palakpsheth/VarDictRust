@@ -3612,13 +3612,13 @@ def _verify_post_action_outputs(
         return True, "OK"
 
     if post_action == "gunzip_faidx":
-        if not dest_path.exists() or dest_path.stat().st_size <= 0:
-            return False, f"missing or empty gunzip_faidx dest: {dest_path}"
         target_fa = (
             pathlib.Path(str(dest_path)[: -len(".gz")])
             if dest_path.name.endswith(".gz")
             else dest_path
         )
+        if dest_path.exists() and dest_path.stat().st_size <= 0:
+            return False, f"empty gunzip_faidx dest: {dest_path}"
         if not target_fa.exists() or target_fa.stat().st_size <= 0:
             return False, f"missing or empty gunzip_faidx FASTA: {target_fa}"
         fai_path = pathlib.Path(str(target_fa) + ".fai")
@@ -3627,8 +3627,8 @@ def _verify_post_action_outputs(
         return True, "OK"
 
     if post_action == "hisat2_build":
-        if not dest_path.exists() or dest_path.stat().st_size <= 0:
-            return False, f"missing or empty hisat2_build dest: {dest_path}"
+        if dest_path.exists() and dest_path.stat().st_size <= 0:
+            return False, f"empty hisat2_build dest: {dest_path}"
         if prestage_dir is None or study_cache_root is None:
             anc = dest_path.resolve()
             inferred_prestage = next((p for p in anc.parents if p.name == "prestage"), None)
@@ -4303,6 +4303,26 @@ def _is_item_already_staged(
     recipe = item["transform_recipe"]
     if recipe in ("INPLACE_SYMLINK", "INPLACE_G4"):
         return dest_path.is_symlink() and dest_path.exists()
+    post_action = item.get("post_action")
+    if post_action in ("gunzip_faidx", "hisat2_build") and not dest_path.exists():
+        pa_ok, _ = _verify_post_action_outputs(
+            dest_path,
+            item,
+            references=references,
+            study_cache_root=study_cache_root,
+            prestage_dir=prestage_dir,
+        )
+        if not pa_ok:
+            return False
+        if post_action == "gunzip_faidx":
+            target_fa = (
+                pathlib.Path(str(dest_path)[: -len(".gz")])
+                if dest_path.name.endswith(".gz")
+                else dest_path
+            )
+            ok, _ = verify_artifact(target_fa, check_md5=False, env=env)
+            return ok
+        return True
     if not dest_path.exists() or dest_path.stat().st_size <= 0:
         return False
     pa_ok, _ = _verify_post_action_outputs(
@@ -4985,7 +5005,8 @@ def run_conveyor_worker(
                 note: str = "",
                 qos_budget: StudyNetworkQoSBudget | None = None,
             ) -> None:
-                st = os.statvfs(str(sandbox.study_cache_root))
+                statvfs_target = sandbox.prestage_dir if sandbox.prestage_dir.exists() else sandbox.study_cache_root
+                st = os.statvfs(str(statvfs_target))
                 free_gb = (st.f_bavail * st.f_frsize) / (1024**3)
                 payload: dict[str, Any] = {
                     "pid": os.getpid(),
@@ -5088,7 +5109,7 @@ def run_conveyor_worker(
 
                 while True:
                     ok_hr, hr_reason = check_statvfs_headroom(
-                        sandbox.study_cache_root,
+                        sandbox.prestage_dir,
                         est_dest_bytes=est_dest,
                         est_tmp_bytes=est_tmp,
                         min_free_gb=eff_min_free,
@@ -5371,6 +5392,18 @@ def verify_manifest_and_cache(
             else:
                 staged_corrupt += 1
                 errors.append(f"{iid}: corrupt staged artifact {dest_path}: {v_msg}")
+        elif item.get("post_action") in ("gunzip_faidx", "hisat2_build"):
+            pa_ok, _pa_msg = _verify_post_action_outputs(
+                dest_path,
+                item,
+                references=refs,
+                study_cache_root=sandbox.study_cache_root,
+                prestage_dir=sandbox.prestage_dir,
+            )
+            if pa_ok:
+                staged_valid += 1
+            else:
+                pending_unstaged += 1
         else:
             pending_unstaged += 1
 

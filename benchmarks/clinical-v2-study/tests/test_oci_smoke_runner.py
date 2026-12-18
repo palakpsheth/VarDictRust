@@ -787,4 +787,79 @@ def test_run_oci_live_smoke_suite_waits_for_volume_available_and_retries_attach_
     assert runner._injected_head_attach_404 is True
 
 
+def test_smoke_runner_syncs_repo_harness_entries_to_head_and_worker(oci_tmp_dir: Path) -> None:
+    import base64
+    import io
+    import tarfile
+    from lib.oci_smoke_runner import _REPO_HARNESS_SYNC_ENTRIES, _tar_gz_b64_entries
+
+    expected_harness = (
+        "harness/confusion_ratchet.py",
+        "harness/compare_vcf.py",
+        "harness/perf_budget.py",
+        "harness/courtesy.sh",
+        "harness/sysscope.sh",
+    )
+    assert _REPO_HARNESS_SYNC_ENTRIES == expected_harness
+
+    b64_blob = _tar_gz_b64_entries(REPO_ROOT, _REPO_HARNESS_SYNC_ENTRIES)
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64_blob)), mode="r:gz") as tf:
+        names = set(tf.getnames())
+    assert set(expected_harness).issubset(names)
+
+    infra = _make_infra_manifest(oci_tmp_dir)
+    rclone_conf = _write_dummy_rclone_conf(oci_tmp_dir)
+    runner = _FakeSmokeOciRunner(sl_ocid=infra.default_security_list_ocid)
+    spend_ledger = OciSpendLedger(oci_tmp_dir / "logs" / "oci_spend_harness.jsonl", max_budget_usd=5.0)
+    streamed_dests: list[tuple[str, set[str]]] = []
+
+    def _fake_ssh(cmd, **kw):
+        script = cmd[-1]
+        inp = kw.get("input")
+        if inp and "tar -xzf -" in script:
+            try:
+                with tarfile.open(fileobj=io.BytesIO(base64.b64decode(inp)), mode="r:gz") as tf:
+                    streamed_dests.append((script, set(tf.getnames())))
+            except Exception:
+                pass
+        if "oci os bucket get" in script:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"live_bytes": 512, "bundle_bytes": 128, "ok": true}\n', stderr=""
+            )
+        if "vardictrust-oci-self-terminate.sh" in script:
+            runner.mark_worker_self_terminated("ocid1.instance.oc1.phx.smokeworker01")
+            return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="Connection closed by remote host")
+        if "verify_bundle_remote_md5_and_sq_m5" in script:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"verified": true, "files": 2, "sq_m5": 1}\n', stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+
+    rep = run_oci_live_smoke_suite(
+        infra=infra,
+        cache_dir=oci_tmp_dir,
+        oci_runner=runner,
+        spend_ledger=spend_ledger,
+        rclone_config=rclone_conf,
+        keep_head=True,
+        skip_stage_s2=False,
+        dry_run=False,
+        max_budget_usd=1.00,
+        repo_root=REPO_ROOT,
+        samtools_bin=SAMTOOLS_BIN,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda ip, *a, **kw: {"ok": True, "vm_ip": ip},
+        sleep_fn=lambda _: None,
+    )
+    assert rep.ok is True
+    harness_streams = [
+        (sc, names)
+        for sc, names in streamed_dests
+        if set(expected_harness).issubset(names)
+        and "/mnt/media_backups/vardictrust-clinical-v2-study-cache/repo" in sc
+    ]
+    assert len(harness_streams) >= 2, f"Expected harness sync to BOTH Head and Worker, got {len(harness_streams)}"
+
+
+
 

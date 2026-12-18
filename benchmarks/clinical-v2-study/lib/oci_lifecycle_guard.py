@@ -28,8 +28,10 @@ Design invariants:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -38,14 +40,16 @@ import platform
 import re
 import shlex
 import struct
+import subprocess
 import sys
-from typing import Any, Literal, Mapping, Sequence
+import time
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 _STUDY_DIR = Path(__file__).resolve().parent.parent
 if str(_STUDY_DIR) not in sys.path:
     sys.path.insert(0, str(_STUDY_DIR))
 
-from lib._conveyor import DEFAULT_CACHE_DIR  # noqa: E402
+from lib._conveyor import DEFAULT_CACHE_DIR, validate_media_backups_path  # noqa: E402
 from lib.caller_arms import (  # noqa: E402
     DEFAULT_BASELINE_SEED_ARMS,
     seed_baseline_summaries,
@@ -65,6 +69,7 @@ from lib.oci_control_plane import (  # noqa: E402
     PHOENIX_ADS,
     compute_block_volume_cost_usd,
     compute_vm_hourly_usd,
+    write_atomic_emergency_halt_flag,
 )
 
 # Day-27 transition & Always Free resource bounds ($0.00/mo forever)
@@ -182,13 +187,17 @@ def detect_live_a1_always_free_cap(
     probed_ram_gib: int = 24,
     start_date_utc: str,
     end_date_utc: str,
+    a1_uptime_hours: float = 0.0,
 ) -> tuple[int, int]:
     """
     Query live OCI Usage API on `VM.Standard.A1.Flex` SKUs `B93297` (OCPU) and `B93298` (RAM).
 
-    Returns `(min(probed_ocpus, 4), min(probed_ram_gib, 24))` ONLY if the probe window spans
-    at least 24h (`end_day > start_day`) AND live `computed-amount == 0.0`. Otherwise returns
-    the conservative `(2, 12)` cap so post-trial Day-30 reclamation never deletes A1 instances.
+    Returns `(min(probed_ocpus, 4), min(probed_ram_gib, 24))` ONLY if:
+    1. `a1_uptime_hours >= 48.0` and the probe window spans at least 24h (`end_day > start_day`),
+    2. Tenancy-wide Usage API reports non-zero spend (`tenancy_usd > 0.0`), proving Usage API
+       has posted real billing rows for the window rather than lagging at `$0.00` / 0 rows, AND
+    3. `B93297`/`B93298` `computed-amount == 0.0`.
+    Otherwise returns the conservative `(2, 12)` cap.
     """
     p_ocpus = int(probed_ocpus)
     p_ram = int(probed_ram_gib)
@@ -200,8 +209,17 @@ def detect_live_a1_always_free_cap(
     if end_day < start_day:
         raise ValueError(f"end_date_utc ({end_day}) must be >= start_date_utc ({start_day})")
 
-    # Require >= 24h billing window before trusting a $0.00 reading above conservative 2/12
-    if (end_day - start_day).days < 1:
+    # Require >= 48h measured A1 uptime and >= 24h billing date span before certifying 4/24
+    if float(a1_uptime_hours) < 48.0 or (end_day - start_day).days < 1:
+        return (DEFAULT_CONSERVATIVE_A1_FREE_OCPUS, DEFAULT_CONSERVATIVE_A1_FREE_RAM_GIB)
+
+    # Reject lagged $0.00 tenancy Usage API windows (0 rows / unposted usage lag)
+    tenancy_usd = runner.query_live_usage_usd(
+        tenancy_ocid,
+        start_date_utc,
+        end_date_utc,
+    )
+    if tenancy_usd is None or float(tenancy_usd) <= 0.0:
         return (DEFAULT_CONSERVATIVE_A1_FREE_OCPUS, DEFAULT_CONSERVATIVE_A1_FREE_RAM_GIB)
 
     billed_usd = runner.query_live_usage_usd(
@@ -603,10 +621,55 @@ def render_anti_reclamation_systemd_units(
     }
 
 
+def _append_unique(items: list[str], value: str) -> None:
+    if value and value not in items:
+        items.append(value)
+
+
+@contextlib.contextmanager
+def _acquire_supervisor_lock_for_teardown(
+    cache_dir: Path | None,
+    *,
+    timeout_sec: float = 10.0,
+    warnings_out: list[str] | None = None,
+):
+    if cache_dir is None:
+        yield
+        return
+    lock_path = cache_dir / "logs" / "oci_phase1_supervisor.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    deadline = time.monotonic() + max(0.1, float(timeout_sec))
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    if warnings_out is not None:
+                        warnings_out.append(
+                            f"Timed out waiting {timeout_sec:.1f}s for {lock_path}; proceeding with emergency teardown"
+                        )
+                    break
+                time.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 def run_day27_paid_teardown(
     runner: OciCliRunner,
     *,
     compartment_ocid: str,
+    tenancy_ocid: str | None = None,
     availability_domains: Sequence[str] = PHOENIX_ADS,
     mode: Literal["always-free-sentinel", "zero-footprint"] = "always-free-sentinel",
     verified_drained_volume_ocids: Sequence[str] = (),
@@ -614,21 +677,23 @@ def run_day27_paid_teardown(
     detected_a1_free_ram_gib_cap: int = DEFAULT_CONSERVATIVE_A1_FREE_RAM_GIB,
     force_delete_undrained: bool = False,
     dry_run: bool = False,
+    cache_dir: Path | str | None = None,
+    stop_supervisor_fn: Callable[[], Any] | None = None,
+    scan_tenancy_root: bool = True,
+    object_storage_namespace: str | None = None,
+    rescan_delay_sec: float | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> TeardownReport:
     """
-    Mandatory Day-27 paid-resource teardown gate guaranteeing `$0.00/mo` post-trial:
-    - Enumerates ALL compute instances (incl. `STOPPED`), block volumes, per-AD boot volumes
-      (`bv boot-volume list`), block + boot backups, and unattached Reserved Public IPs.
-    - Passes `--force` on every destructive call (`terminate` with `--preserve-boot-volume false --force`,
-      `volume delete --force`, `boot-volume delete --force`, `backup delete --force`, `public-ip delete --force`).
-    - Mode A (`always-free-sentinel`, default): keeps 1x `VM.Standard.A1.Flex` (resizing to
-      `detected_a1_free_ocpu_cap`/`detected_a1_free_ram_gib_cap` if oversized) + its attached
-      boot volume (downgrading `>10 VPU` to `10 VPU`), keeps `<= 5` newest backups, and removes
-      100% of paid VMs/volumes/orphan boot volumes/unattached Reserved IPs.
-    - Mode B (`zero-footprint`): terminates 100% of VMs (incl. `A1.Flex`) and deletes 100% of
-      verified block volumes, boot volumes, backups, and unattached Reserved IPs.
-    - Refuses to delete undrained block volumes (not in `verified_drained_volume_ocids`) unless
-      `force_delete_undrained=True`.
+    Mandatory Day-27 / emergency paid-resource teardown gate guaranteeing `$0.00/mo` post-trial:
+    - Writes atomic `<cache_dir>/logs/oci_emergency_halt.flag`, stops Phase-1 supervisor, and
+      acquires `<cache_dir>/logs/oci_phase1_supervisor.lock` before destructive OCI mutations.
+    - Scans BOTH `compartment_ocid` and `tenancy_ocid` (when `scan_tenancy_root=True`).
+    - Terminates paid VMs synchronously with `--preserve-boot-volume false --force --wait-for-state TERMINATED`.
+    - Explicitly detaches all `volume-attachment`s before per-resource `try/except` `bv volume delete --force`,
+      per-AD `bv boot-volume delete --force`, backup cleanup, unattached Reserved-IP / NAT-GW / LB cleanup,
+      and over-cap / zero-footprint Object Storage cleanup.
+    - Executes a 30-second post-teardown rescan pass to catch and clean any stragglers or transient 409s.
     """
     if mode not in ("always-free-sentinel", "zero-footprint"):
         raise ValueError(f"Invalid teardown mode {mode!r}; expected 'always-free-sentinel' or 'zero-footprint'")
@@ -637,6 +702,43 @@ def run_day27_paid_teardown(
     verified_set = {str(v) for v in verified_drained_volume_ocids if str(v).strip()}
     ocpu_cap = int(detected_a1_free_ocpu_cap)
     ram_cap = int(detected_a1_free_ram_gib_cap)
+
+    eff_cache_dir: Path | None = None
+    if cache_dir is not None:
+        eff_cache_dir = validate_media_backups_path(cache_dir, label="teardown_cache_dir")
+    elif (
+        not dry_run
+        and not runner.dry_run
+        and runner.config_file is not None
+        and runner.config_file.parent.name == "oci"
+        and runner.config_file.parent.parent.name == "xdg_config"
+    ):
+        try:
+            eff_cache_dir = validate_media_backups_path(
+                runner.config_file.parent.parent.parent,
+                label="teardown_inferred_cache_dir",
+            )
+        except ValueError:
+            eff_cache_dir = None
+
+    eff_tenancy_ocid = str(tenancy_ocid or "").strip() or None
+    eff_os_ns = str(object_storage_namespace or "").strip() or None
+    if eff_cache_dir is not None and (eff_tenancy_ocid is None or eff_os_ns is None):
+        mf_candidate = eff_cache_dir / "xdg_config" / "oci" / "infra_manifest.json"
+        if mf_candidate.is_file():
+            try:
+                mf_raw = json.loads(mf_candidate.read_text(encoding="utf-8"))
+                if isinstance(mf_raw, Mapping):
+                    if eff_tenancy_ocid is None and str(mf_raw.get("tenancy_ocid") or "").startswith("ocid1."):
+                        eff_tenancy_ocid = str(mf_raw["tenancy_ocid"]).strip()
+                    if eff_os_ns is None and mf_raw.get("object_storage_namespace"):
+                        eff_os_ns = str(mf_raw["object_storage_namespace"]).strip()
+            except (OSError, ValueError):
+                pass
+
+    compartments: list[str] = [str(compartment_ocid).strip()]
+    if scan_tenancy_root and eff_tenancy_ocid and eff_tenancy_ocid not in compartments:
+        compartments.append(eff_tenancy_ocid)
 
     terminated_vms: list[str] = []
     kept_a1_vms: list[str] = []
@@ -647,207 +749,554 @@ def run_day27_paid_teardown(
     deleted_backups: list[str] = []
     deleted_public_ips: list[str] = []
     warnings: list[str] = []
+    failed_ocids: set[str] = set()
 
-    # 1. Enumerate ALL compute instances (including STOPPED, which still bill in OCI)
-    instances = _as_list(
-        runner.run_json(["compute", "instance", "list", "--compartment-id", compartment_ocid, "--all"])
-    )
-    for inst in instances:
-        inst_id = str(inst.get("id") or "")
-        if not inst_id:
-            continue
-        state = str(inst.get("lifecycle-state") or "").upper()
-        if state in _TERMINATED_STATES:
-            continue
-        shape = str(inst.get("shape") or "")
+    if not dry_run:
+        if eff_cache_dir is not None:
+            try:
+                write_atomic_emergency_halt_flag(
+                    eff_cache_dir,
+                    reasons=("day27_paid_teardown", f"mode={mode}"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"halt_flag_warning:{exc}")
+        if stop_supervisor_fn is not None:
+            try:
+                stop_supervisor_fn()
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"stop_supervisor_warning:{exc}")
+        elif eff_cache_dir is not None and not runner.dry_run:
+            try:
+                subprocess.run(
+                    ["systemctl", "--user", "stop", "vardictrust-oci-phase1-supervisor.service"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"stop_supervisor_warning:{exc}")
 
-        if mode == "always-free-sentinel" and shape == "VM.Standard.A1.Flex" and not kept_a1_vms:
-            kept_a1_vms.append(inst_id)
-            cfg = inst.get("shape-config") or {}
-            cur_ocpus = float(cfg.get("ocpus") or 0.0)
-            cur_ram = float(cfg.get("memory-in-gbs") or 0.0)
-            if cur_ocpus > ocpu_cap or cur_ram > ram_cap:
-                shape_cfg_json = json.dumps({"ocpus": ocpu_cap, "memoryInGBs": ram_cap})
-                if not dry_run:
+    def _run_teardown_pass(*, is_rescan: bool) -> None:
+        # 1. Enumerate ALL compute instances across compartments (incl. STOPPED, which still bill in OCI)
+        seen_inst_ids: set[str] = set()
+        instances: list[tuple[str, dict[str, Any]]] = []
+        for cid in compartments:
+            try:
+                rows = _as_list(
+                    runner.run_json(["compute", "instance", "list", "--compartment-id", cid, "--all"])
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"instance_list_error({cid}):{exc}")
+                continue
+            for inst in rows:
+                iid = str(inst.get("id") or "").strip()
+                if iid and iid not in seen_inst_ids:
+                    seen_inst_ids.add(iid)
+                    instances.append((cid, inst))
+
+        for cid, inst in instances:
+            inst_id = str(inst.get("id") or "").strip()
+            if not inst_id:
+                continue
+            state = str(inst.get("lifecycle-state") or "").upper()
+            if state in _TERMINATED_STATES:
+                failed_ocids.discard(inst_id)
+                continue
+            shape = str(inst.get("shape") or "")
+
+            if (
+                mode == "always-free-sentinel"
+                and shape == "VM.Standard.A1.Flex"
+                and (inst_id in kept_a1_vms or (not kept_a1_vms and cid == compartments[0]))
+            ):
+                _append_unique(kept_a1_vms, inst_id)
+                cfg = inst.get("shape-config") or {}
+                cur_ocpus = float(cfg.get("ocpus") or 0.0)
+                cur_ram = float(cfg.get("memory-in-gbs") or 0.0)
+                if (cur_ocpus > ocpu_cap or cur_ram > ram_cap) and inst_id not in resized_a1_vms:
+                    shape_cfg_json = json.dumps({"ocpus": ocpu_cap, "memoryInGBs": ram_cap})
+                    if not dry_run:
+                        try:
+                            runner.run_json(
+                                [
+                                    "compute",
+                                    "instance",
+                                    "update",
+                                    "--instance-id",
+                                    inst_id,
+                                    "--shape-config",
+                                    shape_cfg_json,
+                                    "--force",
+                                ]
+                            )
+                            failed_ocids.discard(inst_id)
+                            _append_unique(resized_a1_vms, inst_id)
+                        except Exception as exc:  # noqa: BLE001
+                            failed_ocids.add(inst_id)
+                            warnings.append(f"a1_resize_error({inst_id}):{exc}")
+                    else:
+                        _append_unique(resized_a1_vms, inst_id)
+                continue
+
+            if is_rescan and inst_id in terminated_vms and inst_id not in failed_ocids:
+                continue
+
+            if not dry_run:
+                try:
                     runner.run_json(
                         [
                             "compute",
                             "instance",
-                            "update",
+                            "terminate",
                             "--instance-id",
                             inst_id,
-                            "--shape-config",
-                            shape_cfg_json,
+                            "--preserve-boot-volume",
+                            "false",
                             "--force",
+                            "--wait-for-state",
+                            "TERMINATED",
                         ]
                     )
-                resized_a1_vms.append(inst_id)
-            continue
+                    failed_ocids.discard(inst_id)
+                    _append_unique(terminated_vms, inst_id)
+                except Exception as exc:  # noqa: BLE001
+                    failed_ocids.add(inst_id)
+                    warnings.append(f"instance_terminate_error({inst_id}):{exc}")
+            else:
+                _append_unique(terminated_vms, inst_id)
 
+        kept_a1_set = set(kept_a1_vms)
+
+        # 2. Explicitly detach ALL active volume-attachments BEFORE bv volume delete --force
         if not dry_run:
-            runner.run_json(
-                [
-                    "compute",
-                    "instance",
-                    "terminate",
-                    "--instance-id",
-                    inst_id,
-                    "--preserve-boot-volume",
-                    "false",
-                    "--force",
-                ]
-            )
-        terminated_vms.append(inst_id)
+            seen_att_ids: set[str] = set()
+            for cid in compartments:
+                try:
+                    vol_atts = _as_list(
+                        runner.run_json(["compute", "volume-attachment", "list", "--compartment-id", cid, "--all"])
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    warnings.append(f"volume_attachment_list_error({cid}):{exc}")
+                    continue
+                for att in vol_atts:
+                    att_id = str(att.get("id") or "").strip()
+                    att_st = str(att.get("lifecycle-state") or "").upper()
+                    if not att_id or att_id in seen_att_ids or att_st in {"DETACHED", "DETACHING"}:
+                        continue
+                    seen_att_ids.add(att_id)
+                    att_inst = str(att.get("instance-id") or "").strip()
+                    att_vol = str(att.get("volume-id") or "").strip()
+                    if att_inst in kept_a1_set and att_vol not in verified_set and not force_delete_undrained:
+                        continue
+                    try:
+                        runner.run_json(
+                            [
+                                "compute",
+                                "volume-attachment",
+                                "detach",
+                                "--volume-attachment-id",
+                                att_id,
+                                "--force",
+                                "--wait-for-state",
+                                "DETACHED",
+                            ]
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        warnings.append(f"volume_detach_error({att_id}):{exc}")
 
-    # 2. Enumerate ALL block volumes (refuse deleting undrained staging/data volumes!)
-    volumes = _as_list(
-        runner.run_json(["bv", "volume", "list", "--compartment-id", compartment_ocid, "--all"])
-    )
-    for vol in volumes:
-        vol_id = str(vol.get("id") or "")
-        if not vol_id:
-            continue
-        state = str(vol.get("lifecycle-state") or "").upper()
-        if state in _TERMINATED_STATES:
-            continue
-        if vol_id not in verified_set and not force_delete_undrained:
-            refused_undrained.append(vol_id)
-            warnings.append(
-                f"Refused to delete undrained block volume {vol_id} (not in verified_drained_volume_ocids)"
-            )
-            continue
-        if not dry_run:
-            runner.run_json(["bv", "volume", "delete", "--volume-id", vol_id, "--force"])
-        deleted_vols.append(vol_id)
+        # 3. Enumerate ALL block volumes across compartments (refuse deleting undrained unless forced)
+        seen_vol_ids: set[str] = set()
+        for cid in compartments:
+            try:
+                volumes = _as_list(
+                    runner.run_json(["bv", "volume", "list", "--compartment-id", cid, "--all"])
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"volume_list_error({cid}):{exc}")
+                continue
+            for vol in volumes:
+                vol_id = str(vol.get("id") or "").strip()
+                if not vol_id or vol_id in seen_vol_ids:
+                    continue
+                seen_vol_ids.add(vol_id)
+                state = str(vol.get("lifecycle-state") or "").upper()
+                if state in _TERMINATED_STATES:
+                    failed_ocids.discard(vol_id)
+                    continue
+                if vol_id not in verified_set and not force_delete_undrained:
+                    if vol_id not in refused_undrained:
+                        refused_undrained.append(vol_id)
+                        warnings.append(
+                            f"Refused to delete undrained block volume {vol_id} (not in verified_drained_volume_ocids)"
+                        )
+                    continue
+                if is_rescan and vol_id in deleted_vols and vol_id not in failed_ocids:
+                    continue
+                if not dry_run:
+                    try:
+                        runner.run_json(["bv", "volume", "delete", "--volume-id", vol_id, "--force"])
+                        failed_ocids.discard(vol_id)
+                        _append_unique(deleted_vols, vol_id)
+                    except Exception as exc:  # noqa: BLE001
+                        failed_ocids.add(vol_id)
+                        warnings.append(f"volume_delete_error({vol_id}):{exc}")
+                else:
+                    _append_unique(deleted_vols, vol_id)
 
-    # 3. Enumerate per-AD boot volumes + boot-volume attachments (protect kept A1 sentinel boot vol)
-    kept_a1_set = set(kept_a1_vms)
-    protected_boot_vol_ids: set[str] = set()
-    for ad in ads:
-        bv_attachments = _as_list(
-            runner.run_json(
-                [
-                    "compute",
-                    "boot-volume-attachment",
-                    "list",
-                    "--availability-domain",
-                    ad,
-                    "--compartment-id",
-                    compartment_ocid,
-                    "--all",
-                ]
-            )
-        )
-        for att in bv_attachments:
-            att_state = str(att.get("lifecycle-state") or "").upper()
-            if att_state in {"DETACHED", "DETACHING"}:
-                continue
-            if str(att.get("instance-id") or "") in kept_a1_set:
-                bv_id = str(att.get("boot-volume-id") or "")
-                if bv_id:
-                    protected_boot_vol_ids.add(bv_id)
+        # 4. Enumerate per-AD boot volumes + boot-volume attachments across compartments
+        protected_boot_vol_ids: set[str] = set()
+        seen_bv_ids: set[str] = set()
+        for cid in compartments:
+            for ad in ads:
+                try:
+                    bv_attachments = _as_list(
+                        runner.run_json(
+                            [
+                                "compute",
+                                "boot-volume-attachment",
+                                "list",
+                                "--availability-domain",
+                                ad,
+                                "--compartment-id",
+                                cid,
+                                "--all",
+                            ]
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    warnings.append(f"boot_volume_attachment_list_error({cid},{ad}):{exc}")
+                    bv_attachments = []
+                for att in bv_attachments:
+                    att_state = str(att.get("lifecycle-state") or "").upper()
+                    if att_state in {"DETACHED", "DETACHING"}:
+                        continue
+                    if str(att.get("instance-id") or "") in kept_a1_set:
+                        bv_id = str(att.get("boot-volume-id") or "")
+                        if bv_id:
+                            protected_boot_vol_ids.add(bv_id)
 
-        boot_vols = _as_list(
-            runner.run_json(
-                [
-                    "bv",
-                    "boot-volume",
-                    "list",
-                    "--availability-domain",
-                    ad,
-                    "--compartment-id",
-                    compartment_ocid,
-                    "--all",
-                ]
-            )
-        )
-        for bv in boot_vols:
-            bv_id = str(bv.get("id") or "")
-            if not bv_id:
-                continue
-            if str(bv.get("lifecycle-state") or "").upper() in _TERMINATED_STATES:
-                continue
-            if bv_id in protected_boot_vol_ids:
-                cur_vpu = int(bv.get("vpus-per-gb") or 0)
-                if cur_vpu > ALWAYS_FREE_MAX_VPUS and not dry_run:
+                try:
+                    boot_vols = _as_list(
+                        runner.run_json(
+                            [
+                                "bv",
+                                "boot-volume",
+                                "list",
+                                "--availability-domain",
+                                ad,
+                                "--compartment-id",
+                                cid,
+                                "--all",
+                            ]
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    warnings.append(f"boot_volume_list_error({cid},{ad}):{exc}")
+                    continue
+
+                for bv in boot_vols:
+                    bv_id = str(bv.get("id") or "").strip()
+                    if not bv_id or bv_id in seen_bv_ids:
+                        continue
+                    seen_bv_ids.add(bv_id)
+                    if str(bv.get("lifecycle-state") or "").upper() in _TERMINATED_STATES:
+                        failed_ocids.discard(bv_id)
+                        continue
+                    if bv_id in protected_boot_vol_ids:
+                        raw_vpu = bv.get("vpus-per-gb")
+                        cur_vpu = int(raw_vpu if raw_vpu is not None else 0)
+                        if cur_vpu > ALWAYS_FREE_MAX_VPUS and not dry_run and not is_rescan:
+                            try:
+                                runner.run_json(
+                                    [
+                                        "bv",
+                                        "boot-volume",
+                                        "update",
+                                        "--boot-volume-id",
+                                        bv_id,
+                                        "--vpus-per-gb",
+                                        str(ALWAYS_FREE_MAX_VPUS),
+                                        "--force",
+                                    ]
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                failed_ocids.add(bv_id)
+                                warnings.append(f"boot_volume_vpu_update_error({bv_id}):{exc}")
+                        continue
+                    if is_rescan and bv_id in deleted_boot_vols and bv_id not in failed_ocids:
+                        continue
+                    if not dry_run:
+                        try:
+                            runner.run_json(["bv", "boot-volume", "delete", "--boot-volume-id", bv_id, "--force"])
+                            failed_ocids.discard(bv_id)
+                            _append_unique(deleted_boot_vols, bv_id)
+                        except Exception as exc:  # noqa: BLE001
+                            failed_ocids.add(bv_id)
+                            warnings.append(f"boot_volume_delete_error({bv_id}):{exc}")
+                    else:
+                        _append_unique(deleted_boot_vols, bv_id)
+
+        # 5. Enumerate block + boot volume backups across compartments (keep <= 5 newest in Mode A, 0 in Mode B)
+        seen_bak_ids: set[str] = set()
+        all_backups: list[tuple[float, str, str]] = []
+        for cid in compartments:
+            try:
+                vol_backups = _as_list(
+                    runner.run_json(["bv", "backup", "list", "--compartment-id", cid, "--all"])
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"backup_list_error({cid}):{exc}")
+                vol_backups = []
+            try:
+                boot_backups = _as_list(
+                    runner.run_json(["bv", "boot-volume-backup", "list", "--compartment-id", cid, "--all"])
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"boot_backup_list_error({cid}):{exc}")
+                boot_backups = []
+            for b in vol_backups:
+                bid = str(b.get("id") or "").strip()
+                if bid and bid not in seen_bak_ids and str(b.get("lifecycle-state") or "").upper() not in _TERMINATED_STATES:
+                    seen_bak_ids.add(bid)
+                    if is_rescan and bid in deleted_backups and bid not in failed_ocids:
+                        continue
+                    ts = _parse_iso_epoch(b.get("time-created")) or 0.0
+                    all_backups.append((ts, "volume", bid))
+            for b in boot_backups:
+                bid = str(b.get("id") or "").strip()
+                if bid and bid not in seen_bak_ids and str(b.get("lifecycle-state") or "").upper() not in _TERMINATED_STATES:
+                    seen_bak_ids.add(bid)
+                    if is_rescan and bid in deleted_backups and bid not in failed_ocids:
+                        continue
+                    ts = _parse_iso_epoch(b.get("time-created")) or 0.0
+                    all_backups.append((ts, "boot", bid))
+
+        allowed_backups = ALWAYS_FREE_MAX_BACKUPS if mode == "always-free-sentinel" else 0
+        if len(all_backups) > allowed_backups:
+            all_backups.sort(key=lambda item: (item[0], item[2]))
+            excess = all_backups[: len(all_backups) - allowed_backups]
+            for _ts, kind, bid in excess:
+                if not dry_run:
+                    try:
+                        if kind == "volume":
+                            runner.run_json(["bv", "backup", "delete", "--volume-backup-id", bid, "--force"])
+                        else:
+                            runner.run_json(["bv", "boot-volume-backup", "delete", "--boot-volume-backup-id", bid, "--force"])
+                        failed_ocids.discard(bid)
+                        _append_unique(deleted_backups, bid)
+                    except Exception as exc:  # noqa: BLE001
+                        failed_ocids.add(bid)
+                        warnings.append(f"backup_delete_error({bid}):{exc}")
+                else:
+                    _append_unique(deleted_backups, bid)
+
+        # 6. Enumerate unattached Reserved Public IPs + NAT Gateways + Load Balancers across compartments
+        seen_ip_ids: set[str] = set()
+        for cid in compartments:
+            try:
+                public_ips = _as_list(
                     runner.run_json(
                         [
-                            "bv",
-                            "boot-volume",
-                            "update",
-                            "--boot-volume-id",
-                            bv_id,
-                            "--vpus-per-gb",
-                            str(ALWAYS_FREE_MAX_VPUS),
-                            "--force",
+                            "network",
+                            "public-ip",
+                            "list",
+                            "--compartment-id",
+                            cid,
+                            "--scope",
+                            "REGION",
+                            "--lifetime",
+                            "RESERVED",
+                            "--all",
                         ]
                     )
-                continue
-            if not dry_run:
-                runner.run_json(["bv", "boot-volume", "delete", "--boot-volume-id", bv_id, "--force"])
-            deleted_boot_vols.append(bv_id)
-
-    # 4. Enumerate block volume backups + boot volume backups (keep <= 5 newest in Mode A, 0 in Mode B)
-    vol_backups = _as_list(
-        runner.run_json(["bv", "backup", "list", "--compartment-id", compartment_ocid, "--all"])
-    )
-    boot_backups = _as_list(
-        runner.run_json(["bv", "boot-volume-backup", "list", "--compartment-id", compartment_ocid, "--all"])
-    )
-    all_backups: list[tuple[float, str, str]] = []
-    for b in vol_backups:
-        bid = str(b.get("id") or "")
-        if bid and str(b.get("lifecycle-state") or "").upper() not in _TERMINATED_STATES:
-            ts = _parse_iso_epoch(b.get("time-created")) or 0.0
-            all_backups.append((ts, "volume", bid))
-    for b in boot_backups:
-        bid = str(b.get("id") or "")
-        if bid and str(b.get("lifecycle-state") or "").upper() not in _TERMINATED_STATES:
-            ts = _parse_iso_epoch(b.get("time-created")) or 0.0
-            all_backups.append((ts, "boot", bid))
-
-    allowed_backups = ALWAYS_FREE_MAX_BACKUPS if mode == "always-free-sentinel" else 0
-    if len(all_backups) > allowed_backups:
-        all_backups.sort(key=lambda item: (item[0], item[2]))
-        excess = all_backups[: len(all_backups) - allowed_backups]
-        for _ts, kind, bid in excess:
-            if not dry_run:
-                if kind == "volume":
-                    runner.run_json(["bv", "backup", "delete", "--volume-backup-id", bid, "--force"])
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"public_ip_list_error({cid}):{exc}")
+                public_ips = []
+            for ip in public_ips:
+                ip_id = str(ip.get("id") or "").strip()
+                if not ip_id or ip_id in seen_ip_ids:
+                    continue
+                seen_ip_ids.add(ip_id)
+                if str(ip.get("lifecycle-state") or "").upper() in _TERMINATED_STATES:
+                    failed_ocids.discard(ip_id)
+                    continue
+                if str(ip.get("lifetime") or "").upper() != "RESERVED":
+                    continue
+                if ip.get("assigned-entity-id") or ip.get("private-ip-id"):
+                    continue
+                if is_rescan and ip_id in deleted_public_ips and ip_id not in failed_ocids:
+                    continue
+                if not dry_run:
+                    try:
+                        runner.run_json(["network", "public-ip", "delete", "--public-ip-id", ip_id, "--force"])
+                        failed_ocids.discard(ip_id)
+                        _append_unique(deleted_public_ips, ip_id)
+                    except Exception as exc:  # noqa: BLE001
+                        failed_ocids.add(ip_id)
+                        warnings.append(f"public_ip_delete_error({ip_id}):{exc}")
                 else:
-                    runner.run_json(["bv", "boot-volume-backup", "delete", "--boot-volume-backup-id", bid, "--force"])
-            deleted_backups.append(bid)
+                    _append_unique(deleted_public_ips, ip_id)
 
-    # 5. Enumerate unattached Reserved Public IPs ($0.01/hr paid SKU!)
-    public_ips = _as_list(
-        runner.run_json(
-            [
-                "network",
-                "public-ip",
-                "list",
-                "--compartment-id",
-                compartment_ocid,
-                "--scope",
-                "REGION",
-                "--lifetime",
-                "RESERVED",
-                "--all",
-            ]
-        )
-    )
-    for ip in public_ips:
-        ip_id = str(ip.get("id") or "")
-        if not ip_id:
-            continue
-        if str(ip.get("lifecycle-state") or "").upper() in _TERMINATED_STATES:
-            continue
-        if str(ip.get("lifetime") or "").upper() != "RESERVED":
-            continue
-        if ip.get("assigned-entity-id") or ip.get("private-ip-id"):
-            continue
+            if not dry_run and not runner.dry_run:
+                try:
+                    nat_gws = _as_list(
+                        runner.run_json(["network", "nat-gateway", "list", "--compartment-id", cid, "--all"])
+                    )
+                except Exception:  # noqa: BLE001
+                    nat_gws = []
+                for ngw in nat_gws:
+                    nid = str(ngw.get("id") or "").strip()
+                    if not nid or str(ngw.get("lifecycle-state") or "").upper() in _TERMINATED_STATES:
+                        continue
+                    try:
+                        runner.run_json(["network", "nat-gateway", "delete", "--nat-gateway-id", nid, "--force"])
+                        failed_ocids.discard(nid)
+                    except Exception as exc:  # noqa: BLE001
+                        failed_ocids.add(nid)
+                        warnings.append(f"nat_gateway_delete_error({nid}):{exc}")
+
+                try:
+                    lbs = _as_list(
+                        runner.run_json(["lb", "load-balancer", "list", "--compartment-id", cid, "--all"])
+                    )
+                except Exception:  # noqa: BLE001
+                    lbs = []
+                for lb in lbs:
+                    lbid = str(lb.get("id") or "").strip()
+                    if not lbid or str(lb.get("lifecycle-state") or "").upper() in (_TERMINATED_STATES | {"FAILED"}):
+                        continue
+                    try:
+                        runner.run_json(["lb", "load-balancer", "delete", "--load-balancer-id", lbid, "--force"])
+                        failed_ocids.discard(lbid)
+                    except Exception as exc:  # noqa: BLE001
+                        failed_ocids.add(lbid)
+                        warnings.append(f"load_balancer_delete_error({lbid}):{exc}")
+
+        # 7. Object Storage cleanup across compartments (> 9.0 GB decimal cap or zero-footprint)
+        if not dry_run and (eff_os_ns or not runner.dry_run):
+            ns = eff_os_ns or ""
+            if not ns:
+                try:
+                    ns_resp = runner.run_json(["os", "ns", "get"])
+                    ns_data = ns_resp.get("data") if isinstance(ns_resp, Mapping) else None
+                    if isinstance(ns_data, str):
+                        ns = ns_data.strip()
+                except Exception:  # noqa: BLE001
+                    ns = ""
+            if ns:
+                seen_buckets: set[str] = set()
+                bucket_entries: list[tuple[str, str, int]] = []
+                total_os_bytes = 0
+                for cid in compartments:
+                    try:
+                        buckets = _as_list(
+                            runner.run_json(
+                                [
+                                    "os",
+                                    "bucket",
+                                    "list",
+                                    "--compartment-id",
+                                    cid,
+                                    "--namespace-name",
+                                    ns,
+                                    "--all",
+                                ]
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        buckets = []
+                    for b in buckets:
+                        bname = str(b.get("name") or "").strip()
+                        if not bname or bname in seen_buckets:
+                            continue
+                        seen_buckets.add(bname)
+                        raw_sz = b.get("approximate-size")
+                        if raw_sz is None:
+                            raw_sz = b.get("approximateSize")
+                        if raw_sz is None:
+                            try:
+                                b_get = runner.run_json(
+                                    [
+                                        "os",
+                                        "bucket",
+                                        "get",
+                                        "--namespace-name",
+                                        ns,
+                                        "--bucket-name",
+                                        bname,
+                                        "--fields",
+                                        "approximateSize",
+                                    ]
+                                )
+                                b_data = b_get.get("data") if isinstance(b_get, Mapping) else {}
+                                if isinstance(b_data, Mapping):
+                                    raw_sz = b_data.get("approximate-size")
+                                    if raw_sz is None:
+                                        raw_sz = b_data.get("approximateSize")
+                            except Exception:  # noqa: BLE001
+                                raw_sz = 0
+                        try:
+                            bsz = max(0, int(raw_sz or 0))
+                        except (TypeError, ValueError):
+                            bsz = 0
+                        total_os_bytes += bsz
+                        bucket_entries.append((cid, bname, bsz))
+
+                for cid, bname, bsz in bucket_entries:
+                    should_clean = (
+                        mode == "zero-footprint"
+                        or total_os_bytes > MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES
+                        or (cid != compartments[0] and bsz > 0)
+                    )
+                    if not should_clean:
+                        continue
+                    try:
+                        runner.run_json(
+                            [
+                                "os",
+                                "object",
+                                "bulk-delete",
+                                "--namespace-name",
+                                ns,
+                                "--bucket-name",
+                                bname,
+                                "--force",
+                            ]
+                        )
+                        if mode == "zero-footprint":
+                            runner.run_json(
+                                [
+                                    "os",
+                                    "bucket",
+                                    "delete",
+                                    "--namespace-name",
+                                    ns,
+                                    "--bucket-name",
+                                    bname,
+                                    "--empty",
+                                    "--force",
+                                ]
+                            )
+                        failed_ocids.discard(f"bucket:{bname}")
+                    except Exception as exc:  # noqa: BLE001
+                        failed_ocids.add(f"bucket:{bname}")
+                        warnings.append(f"object_storage_cleanup_error({bname}):{exc}")
+
+    lock_target = eff_cache_dir if not dry_run else None
+    with _acquire_supervisor_lock_for_teardown(lock_target, warnings_out=warnings):
+        _run_teardown_pass(is_rescan=False)
         if not dry_run:
-            runner.run_json(["network", "public-ip", "delete", "--public-ip-id", ip_id, "--force"])
-        deleted_public_ips.append(ip_id)
+            eff_sleep = sleep_fn if sleep_fn is not None else time.sleep
+            delay = (
+                max(0.0, float(rescan_delay_sec))
+                if rescan_delay_sec is not None
+                else (0.0 if runner.dry_run else 30.0)
+            )
+            if delay > 0.0:
+                eff_sleep(delay)
+            _run_teardown_pass(is_rescan=True)
 
     return TeardownReport(
         mode=mode,
@@ -861,7 +1310,7 @@ def run_day27_paid_teardown(
         refused_undrained_volume_ocids=tuple(refused_undrained),
         enumerated_ads=ads,
         dry_run=dry_run,
-        ok=(len(refused_undrained) == 0),
+        ok=(len(refused_undrained) == 0 and len(failed_ocids) == 0),
         warnings=tuple(warnings),
     )
 
@@ -986,18 +1435,21 @@ def build_incremental_rerun_plan(
     if execution_backend in ("local_host", "a1_always_free"):
         projected_usd = 0.0
     else:
-        # Calibrated against Phoenix E5.Flex 13 OCPU / 104 GB Preemptible ($0.302/hr incl. 50 GB boot)
-        # + 2.0 TiB 20-VPU scratch for 16h (~$2.71): 4 candidate arms = 64 worker-hrs -> ~$22.04 <= $40.00
+        # Calibrated against 8x parallel Phoenix E5.Flex 16 OCPU / 128 GB Preemptible Spot workers
+        # ($0.371/hr incl. 50 GB boot) + 8x 500 GB (4,000 GB) 20-VPU scratch volumes:
+        # 4 candidate arms = 56 summed worker-hrs (~7h wall across 8 workers) -> ~$23.09 <= $40.00/RC
+        rerun_spot_workers = 8
         vm_hourly = compute_vm_hourly_usd(
             "VM.Standard.E5.Flex",
-            13,
-            104,
+            16,
+            128,
             preemptible=True,
             boot_volume_gb=50.0,
             bill_boot_volume=True,
         )
-        worker_hours = 16.0 + 12.0 * len(arm_tuple)
-        scratch_vol_usd = compute_block_volume_cost_usd(2.0 * 1024.0, 20, 16.0)
+        wall_hours = 1.0 + 1.5 * len(arm_tuple)
+        worker_hours = float(rerun_spot_workers) * wall_hours
+        scratch_vol_usd = compute_block_volume_cost_usd(float(rerun_spot_workers) * 500.0, 20, wall_hours)
         projected_usd = round((worker_hours * vm_hourly) + scratch_vol_usd, 2)
 
     cap_usd = float(max_rerun_usd)

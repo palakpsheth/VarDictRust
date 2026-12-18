@@ -135,6 +135,13 @@ _STUDY_SYNC_ENTRIES: tuple[str, ...] = (
     "pyproject.toml",
     "uv.lock",
 )
+_REPO_HARNESS_SYNC_ENTRIES: tuple[str, ...] = (
+    "harness/confusion_ratchet.py",
+    "harness/compare_vcf.py",
+    "harness/perf_budget.py",
+    "harness/courtesy.sh",
+    "harness/sysscope.sh",
+)
 
 
 @dataclass(frozen=True)
@@ -764,6 +771,8 @@ def _stream_tar_gz_b64_to_vm(
 def _find_existing_running_head_vm(
     oci_runner: OciCliRunner,
     compartment_ocid: str,
+    *,
+    shape: str | None = None,
 ) -> dict[str, Any] | None:
     instances = _as_list(
         oci_runner.run_json(["compute", "instance", "list", "--compartment-id", compartment_ocid, "--all"])
@@ -771,6 +780,8 @@ def _find_existing_running_head_vm(
     for inst in instances:
         state = str(inst.get("lifecycle-state") or "").upper()
         if state != "RUNNING":
+            continue
+        if shape and str(inst.get("shape") or "").strip() != str(shape).strip():
             continue
         tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
         role = str(tags.get("vardictrust_role") or "").strip().lower()
@@ -1320,7 +1331,7 @@ def _build_stage1_object_storage_script(bucket: str, namespace: str) -> str:
     cap = int(MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES)
     return (
         "set -euo pipefail\n"
-        'export PATH="/mnt/media_backups/vardictrust-clinical-v2-study-cache/conda-cli/bin:/mnt/media_backups/vardictrust-clinical-v2-study-cache/oci-venv/bin:$PATH"\n'
+        'export PATH="/mnt/media_backups/vardictrust-clinical-v2-study-cache/conda-cli/bin:/opt/vardictrust/oci-venv/bin:/mnt/media_backups/vardictrust-clinical-v2-study-cache/oci-venv/bin:$PATH"\n'
         f"BKT={q_bkt}\n"
         f"NS={q_ns}\n"
         'TMP_DIR="/mnt/media_backups/vardictrust-clinical-v2-study-cache/tmp/smoke_os_s1"\n'
@@ -1399,7 +1410,7 @@ def _build_stage2_head_drive_verify_script(
         "set -euo pipefail\n"
         'export STUDY_CACHE_DIR="/mnt/media_backups/vardictrust-clinical-v2-study-cache"\n'
         'export PYTHONPATH="$STUDY_CACHE_DIR/repo/benchmarks/clinical-v2-study"\n'
-        'export PATH="$STUDY_CACHE_DIR/conda-cli/bin:$STUDY_CACHE_DIR/oci-venv/bin:$PATH"\n'
+        'export PATH="$STUDY_CACHE_DIR/conda-cli/bin:/opt/vardictrust/oci-venv/bin:$STUDY_CACHE_DIR/oci-venv/bin:$PATH"\n'
         f"MNT={q_mnt}\n"
         f"REMOTE={q_rem}\n"
         f"SMOKE_PREFIX={q_pfx}\n"
@@ -1695,14 +1706,24 @@ def run_oci_live_smoke_suite(
             monotonic_fn=monotonic_fn,
         )
 
-        # Sync study Python code onto Head VM so `run_resilient_drain_daemon` and `verify_bundle_remote_md5_and_sq_m5` run natively
-        study_src_dir = (Path(repo_root) / "benchmarks" / "clinical-v2-study") if repo_root else _STUDY_DIR
+        # Sync study Python code + REPO_ROOT/harness/ onto Head VM so `run_resilient_drain_daemon`,
+        # `verify_bundle_remote_md5_and_sq_m5`, and `compare_vcf.py` run natively
+        eff_repo_root = Path(repo_root) if repo_root else Path(REPO_ROOT)
+        study_src_dir = (eff_repo_root / "benchmarks" / "clinical-v2-study") if repo_root else _STUDY_DIR
         study_b64 = _tar_gz_b64_entries(study_src_dir, _STUDY_SYNC_ENTRIES)
         _stream_tar_gz_b64_to_vm(
             head_public_ip,
             infra.ssh_private_key_path,
             study_b64,
             "/mnt/media_backups/vardictrust-clinical-v2-study-cache/repo/benchmarks/clinical-v2-study",
+            subprocess_runner=subprocess_runner,
+        )
+        harness_b64 = _tar_gz_b64_entries(eff_repo_root, _REPO_HARNESS_SYNC_ENTRIES)
+        _stream_tar_gz_b64_to_vm(
+            head_public_ip,
+            infra.ssh_private_key_path,
+            harness_b64,
+            "/mnt/media_backups/vardictrust-clinical-v2-study-cache/repo",
             subprocess_runner=subprocess_runner,
         )
 
@@ -1715,7 +1736,7 @@ def run_oci_live_smoke_suite(
         )
         s1_verify_script = (
             "set -euo pipefail\n"
-            'export PATH="/mnt/media_backups/vardictrust-clinical-v2-study-cache/conda-cli/bin:/mnt/media_backups/vardictrust-clinical-v2-study-cache/oci-venv/bin:$PATH"\n'
+            'export PATH="/mnt/media_backups/vardictrust-clinical-v2-study-cache/conda-cli/bin:/opt/vardictrust/oci-venv/bin:/mnt/media_backups/vardictrust-clinical-v2-study-cache/oci-venv/bin:$PATH"\n'
             f"mountpoint -q {shlex.quote(REMOTE_TMPFS_RCLONE_DIR)}\n"
             f'test "$(stat -c \'%a\' {shlex.quote(REMOTE_TMPFS_RCLONE_DIR)})" = "700"\n'
             f'test "$(stat -f -c \'%T\' {shlex.quote(REMOTE_TMPFS_RCLONE_DIR)})" = "tmpfs"\n'
@@ -1911,11 +1932,20 @@ def run_oci_live_smoke_suite(
                 subprocess_runner=subprocess_runner,
             )
 
+            # Sync REPO_ROOT/harness/ onto worker VM into $CACHE/repo/harness/
+            _stream_tar_gz_b64_to_vm(
+                worker_public_ip,
+                infra.ssh_private_key_path,
+                harness_b64,
+                "/mnt/media_backups/vardictrust-clinical-v2-study-cache/repo",
+                subprocess_runner=subprocess_runner,
+            )
+
             # Verify Plane 0/1 binaries & Docker data-root under /mnt/media_backups/
             worker_bin_checks = _render_fail_closed_binary_checks((*REQUIRED_WORKER_BINARIES, "python"))
             worker_verify_script = (
                 "set -euo pipefail\n"
-                'export PATH="/mnt/media_backups/vardictrust-clinical-v2-study-cache/conda-cli/bin:/mnt/media_backups/vardictrust-clinical-v2-study-cache/oci-venv/bin:$PATH"\n'
+                'export PATH="/mnt/media_backups/vardictrust-clinical-v2-study-cache/conda-cli/bin:/opt/vardictrust/oci-venv/bin:/mnt/media_backups/vardictrust-clinical-v2-study-cache/oci-venv/bin:$PATH"\n'
                 f"{worker_bin_checks}\n"
                 'python3 -c \'import json; d=json.load(open("/etc/docker/daemon.json")); assert str(d.get("data-root","")).startswith("/mnt/media_backups/"), d\'\n'
                 'echo "WORKER_BINS_OK"\n'

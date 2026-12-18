@@ -1273,3 +1273,355 @@ def test_hp01_to_hp14_probes_and_live_perf_budget_issue185(tmp_path: Path) -> No
     # Zero edits to benchmarks/evidence/*.json
     evidence_after = _snapshot_benchmarks_evidence()
     assert evidence_after == evidence_before
+
+
+def test_emit_issue185_perf_budget_receipts_purges_stale_schema_smoke(tmp_path: Path) -> None:
+    """
+    Regression test (B-09): `emit_issue185_perf_budget_receipts` must auto-purge any pre-existing
+    `*schema_smoke*.json` (and any stale receipt carrying `schema_smoke` provenance) inside
+    `perf_budget_issue185/{baseline,candidate}/` when emitting live receipts, while propagating
+    optional `gate_g_mask` metadata cleanly into `perf_budget_result.json`.
+    """
+    from lib.hypothesis_probes import (
+        emit_issue185_perf_budget_receipts,
+        run_hypothesis_probes,
+        verify_issue185_perf_budget,
+    )
+
+    perf_root = tmp_path / "perf_budget_issue185"
+    base_dir = perf_root / "baseline"
+    cand_dir = perf_root / "candidate"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    cand_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed stale schema-smoke artifacts (both filename-matched and provenance-matched)
+    stale_payload = {
+        "workload": "issue185_compat_off_schema_smoke",
+        "hypothesis_id": "HP-14",
+        "issue": 185,
+        "rust_wall_s": 1.0,
+        "rust_rss_kb": 40000,
+        "rust_exit": 0,
+        "result": "PASS",
+        "provenance": "schema_smoke_default",
+    }
+    for sub in (base_dir, cand_dir):
+        (sub / "issue185_compat_off_schema_smoke.json").write_text(
+            json.dumps(stale_payload), encoding="utf-8"
+        )
+        (sub / "stale_prov_only.json").write_text(
+            json.dumps({**stale_payload, "workload": "stale_prov_only"}), encoding="utf-8"
+        )
+
+    emitted = emit_issue185_perf_budget_receipts(
+        tmp_path,
+        [
+            {
+                "name": "issue185_colo829_s3_live",
+                "baseline_wall_s": 0.050,
+                "baseline_rss_kb": 240000,
+                "candidate_wall_s": 0.051,
+                "candidate_rss_kb": 241000,
+                "rust_exit": 0,
+                "result": "PASS",
+                "provenance": "live_vardictrust_binary",
+            }
+        ],
+        repo_root=REPO_ROOT,
+    )
+    assert [Path(p).name for p in sorted(base_dir.glob("*.json"))] == ["issue185_colo829_s3_live.json"]
+    assert [Path(p).name for p in sorted(cand_dir.glob("*.json"))] == ["issue185_colo829_s3_live.json"]
+    assert len(emitted.get("purged_schema_smoke_files", [])) == 4
+
+    verdict = verify_issue185_perf_budget(
+        emitted["baseline_dir"],
+        emitted["candidate_dir"],
+        repo_root=REPO_ROOT,
+        tolerance_pct=10.0,
+    )
+    assert verdict["passed"] is True
+    runs = (verdict["parsed_stdout"] or {}).get("runs") or {}
+    assert set(runs.keys()) == {"issue185_colo829_s3_live"}
+
+    # Re-seed stale schema_smoke and verify run_hypothesis_probes purges it and records gate_g_mask
+    for sub in (base_dir, cand_dir):
+        (sub / "issue185_compat_off_schema_smoke.json").write_text(
+            json.dumps(stale_payload), encoding="utf-8"
+        )
+    report_path = run_hypothesis_probes(
+        cache_dir=tmp_path,
+        out_dir=tmp_path / "out_probes",
+        hypothesis_ids=["HP-14"],
+        probe_inputs={
+            "HP-14": {
+                "gate_g_mask": "0x3F",
+                "workloads": [
+                    {
+                        "name": "issue185_colo829_s3_live",
+                        "baseline_wall_s": 0.050,
+                        "baseline_rss_kb": 240000,
+                        "candidate_wall_s": 0.051,
+                        "candidate_rss_kb": 241000,
+                        "rust_exit": 0,
+                        "result": "PASS",
+                        "provenance": "live_vardictrust_binary",
+                    }
+                ],
+            }
+        },
+        repo_root=REPO_ROOT,
+        tolerance_pct=10.0,
+    )
+    assert report_path.is_file()
+    assert not (base_dir / "issue185_compat_off_schema_smoke.json").exists()
+    assert not (cand_dir / "issue185_compat_off_schema_smoke.json").exists()
+    res_json = json.loads((perf_root / "perf_budget_result.json").read_text(encoding="utf-8"))
+    assert res_json["perf_budget_passed"] is True
+    assert res_json["gate_g_mask"] == "0x3F"
+    assert set(res_json["parsed_stdout"]["runs"].keys()) == {"issue185_colo829_s3_live"}
+
+
+def test_standalone_rust_ablator_contract_and_live_real_bam_loo(tmp_path: Path) -> None:
+    """
+    Task P2 contract test:
+    1. `benchmarks/clinical-v2-study/.gitignore` ignores `rust_ablator/target/`.
+    2. `rust_ablator/Cargo.toml` declares an explicit empty `[workspace]` table, zero `build.rs`,
+       and `rust_ablator/src/main.rs` enforces `#![forbid(unsafe_code)]` with zero non-test
+       `unwrap()`/`expect()`/`panic!()`.
+    3. `git diff -- crates/ Cargo.toml Cargo.lock` in the study worktree is empty (hard firewall).
+    4. Live `rust_ablator --help`, `--list` (57 switches + 6 pre-VCF modules), and `--mode switch-loo`
+       execute cleanly on real git-tracked `Colo829-18_S3-sort.bam` + `s3.bed` + `hg19.fa`.
+    """
+    # Real-data provenance: VarDictJava integration BAM Colo829-18_S3-sort.bam + harness/slices/s3.bed + hg19.fa
+    study_dir = REPO_ROOT / "benchmarks" / "clinical-v2-study"
+    ablator_dir = study_dir / "rust_ablator"
+    cargo_toml = ablator_dir / "Cargo.toml"
+    cargo_lock = ablator_dir / "Cargo.lock"
+    main_rs = ablator_dir / "src" / "main.rs"
+    gitignore_txt = (study_dir / ".gitignore").read_text(encoding="utf-8")
+
+    assert "rust_ablator/target/" in gitignore_txt.splitlines()
+    assert cargo_toml.is_file() and cargo_lock.is_file() and main_rs.is_file()
+    assert not (ablator_dir / "build.rs").exists()
+
+    toml_lines = [ln.strip() for ln in cargo_toml.read_text(encoding="utf-8").splitlines()]
+    assert "[workspace]" in toml_lines
+
+    src_txt = main_rs.read_text(encoding="utf-8")
+    assert "#![forbid(unsafe_code)]" in src_txt
+    non_test_src = src_txt.split("#[cfg(test)]", 1)[0]
+    assert ".unwrap(" not in non_test_src
+    assert ".expect(" not in non_test_src
+    assert "panic!(" not in non_test_src
+
+    diff_proc = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "diff", "--", "crates/", "Cargo.toml", "Cargo.lock"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert diff_proc.stdout == ""
+
+    cache_dir = Path("/mnt/media_backups/vardictrust-clinical-v2-study-cache")
+    ablator_bin = cache_dir / "cargo-target" / "release" / "rust_ablator"
+    if not ablator_bin.is_file():
+        ablator_bin = cache_dir / "ablator-target" / "release" / "rust_ablator"
+    assert ablator_bin.is_file(), f"Expected compiled rust_ablator binary at {ablator_bin}"
+
+    help_proc = subprocess.run([str(ablator_bin), "--help"], capture_output=True, text=True, check=True)
+    assert "switch-loo" in help_proc.stdout and "pre-vcf-sweep" in help_proc.stdout
+
+    list_proc = subprocess.run([str(ablator_bin), "--list"], capture_output=True, text=True, check=True)
+    inv = json.loads(list_proc.stdout)
+    assert inv["compat_switch_count"] == 57
+    assert inv["pre_vcf_module_count"] == 6
+    assert len(inv["switches"]) == 57
+    assert len(inv["pre_vcf_modules"]) == 6
+
+    colo_fa = REPO_ROOT / "VarDictJava/testdata/fastas/hg19.fa"
+    colo_bam = (
+        REPO_ROOT
+        / "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829-18_S3-sort.bam"
+    )
+    colo_bed = REPO_ROOT / "harness/slices/s3.bed"
+    loo_out = tmp_path / "colo829_loo"
+    subprocess.run(
+        [
+            str(ablator_bin),
+            "--mode",
+            "switch-loo",
+            "-G",
+            str(colo_fa),
+            "-b",
+            str(colo_bam),
+            "--bed",
+            str(colo_bed),
+            "-N",
+            "COLO829_S3",
+            "--switches",
+            "1,14,57",
+            "--threads",
+            "2",
+            "--out-dir",
+            str(loo_out),
+        ],
+        check=True,
+    )
+    summary_js = json.loads((loo_out / "switch_loo_summary.json").read_text(encoding="utf-8"))
+    assert summary_js["compat_switch_count"] == 57
+    assert summary_js["evaluated_rows"] == 3
+    assert summary_js["baseline_compat_off"]["vd_gt_dp_violations"] == 0
+    assert all(row["vd_gt_dp_violations"] == 0 for row in summary_js["rows"])
+
+
+def test_issue185_overlay_pre_vcf_gate_mask_pin_and_pass_invariance_on_real_bam(
+    tmp_path: Path,
+) -> None:
+    """
+    Task P2 Issue #185 overlay contract test on real git-tracked `Colo829-18_S3-sort.bam`:
+    - Unset `--pre-vcf-gate-mask` and `--pre-vcf-gate-mask=0x00` match stock `vardictrust`
+      100% line-for-line across `--compat={vardictjava,v1.1,v1.2,v1.3,off}`.
+    - `--pre-vcf-gate-mask=0x3F` (and `"all"` / `"switch_185_audit"`) preserves 100% exact
+      `PASS` lines, introduces zero `VD > DP` or coordinate-ordering violations, and runs
+      cleanly through `rust_ablator --mode pre-vcf-sweep`.
+    """
+    # Real-data provenance: VarDictJava integration BAM Colo829-18_S3-sort.bam + harness/slices/s3.bed + hg19.fa
+    cache_dir = Path("/mnt/media_backups/vardictrust-clinical-v2-study-cache")
+    gate_g_bin = cache_dir / "cargo-target" / "release" / "vardictrust-gate-g"
+    if not gate_g_bin.is_file():
+        gate_g_bin = cache_dir / "ablator-target" / "release" / "vardictrust"
+    ablator_bin = cache_dir / "cargo-target" / "release" / "rust_ablator"
+    if not ablator_bin.is_file():
+        ablator_bin = cache_dir / "ablator-target" / "release" / "rust_ablator"
+    stock_bin = Path("/mnt/media_backups/VarDictRust/target/release/vardictrust")
+    assert gate_g_bin.is_file() and ablator_bin.is_file() and stock_bin.is_file()
+
+    colo_fa = REPO_ROOT / "VarDictJava/testdata/fastas/hg19.fa"
+    colo_bam = (
+        REPO_ROOT
+        / "VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829-18_S3-sort.bam"
+    )
+    colo_bed = REPO_ROOT / "harness/slices/s3.bed"
+
+    def _pass_lines(vcf_p: Path) -> list[str]:
+        out = []
+        for ln in vcf_p.read_text(encoding="utf-8").splitlines():
+            if ln and not ln.startswith("#"):
+                cols = ln.split("\t")
+                if cols[6] in ("PASS", "."):
+                    out.append(ln)
+        return out
+
+    for tier in ("vardictjava", "v1.1", "v1.2", "v1.3", "off"):
+        stock_vcf = tmp_path / f"stock_{tier}.vcf"
+        unset_vcf = tmp_path / f"unset_{tier}.vcf"
+        zero_vcf = tmp_path / f"zero_{tier}.vcf"
+        mask_vcf = tmp_path / f"mask_{tier}.vcf"
+        base_args = [
+            "-G",
+            str(colo_fa),
+            "-b",
+            str(colo_bam),
+            "-N",
+            "COLO829_S3",
+            "-th",
+            "2",
+            f"--compat={tier}",
+            "-c",
+            "1",
+            "-S",
+            "2",
+            "-E",
+            "3",
+            "-g",
+            "4",
+            "-z",
+            str(colo_bed),
+        ]
+        subprocess.run([str(stock_bin), "--output", str(stock_vcf), *base_args], check=True)
+        subprocess.run([str(gate_g_bin), "--output", str(unset_vcf), *base_args], check=True)
+        subprocess.run(
+            [str(gate_g_bin), "--pre-vcf-gate-mask=0x00", "--output", str(zero_vcf), *base_args],
+            check=True,
+        )
+        subprocess.run(
+            [str(gate_g_bin), "--pre-vcf-gate-mask=0x3F", "--output", str(mask_vcf), *base_args],
+            check=True,
+        )
+        assert stock_vcf.read_text(encoding="utf-8") == unset_vcf.read_text(encoding="utf-8")
+        assert stock_vcf.read_text(encoding="utf-8") == zero_vcf.read_text(encoding="utf-8")
+        assert _pass_lines(unset_vcf) == _pass_lines(mask_vcf)
+
+    # Verify alias spellings ("all" and "switch_185_audit") match "0x3F"
+    all_vcf = tmp_path / "alias_all.vcf"
+    sw185_vcf = tmp_path / "alias_sw185.vcf"
+    off_args = [
+        "-G",
+        str(colo_fa),
+        "-b",
+        str(colo_bam),
+        "-N",
+        "COLO829_S3",
+        "-th",
+        "2",
+        "--compat=off",
+        "-c",
+        "1",
+        "-S",
+        "2",
+        "-E",
+        "3",
+        "-g",
+        "4",
+        "-z",
+        str(colo_bed),
+    ]
+    subprocess.run(
+        [str(gate_g_bin), "--pre-vcf-gate-mask=all", "--output", str(all_vcf), *off_args],
+        check=True,
+    )
+    subprocess.run(
+        [
+            str(gate_g_bin),
+            "--pre-vcf-gate-mask=switch_185_audit",
+            "--output",
+            str(sw185_vcf),
+            *off_args,
+        ],
+        check=True,
+    )
+    assert all_vcf.read_text(encoding="utf-8") == (tmp_path / "mask_off.vcf").read_text(
+        encoding="utf-8"
+    )
+    assert sw185_vcf.read_text(encoding="utf-8") == (tmp_path / "mask_off.vcf").read_text(
+        encoding="utf-8"
+    )
+
+    sweep_out = tmp_path / "pre_vcf_sweep"
+    subprocess.run(
+        [
+            str(ablator_bin),
+            "--mode",
+            "pre-vcf-sweep",
+            "-G",
+            str(colo_fa),
+            "-b",
+            str(colo_bam),
+            "--bed",
+            str(colo_bed),
+            "-N",
+            "COLO829_S3",
+            "--threads",
+            "2",
+            "--gate-g-bin",
+            str(gate_g_bin),
+            "--out-dir",
+            str(sweep_out),
+        ],
+        check=True,
+    )
+    sweep_js = json.loads((sweep_out / "pre_vcf_sweep_summary.json").read_text(encoding="utf-8"))
+    assert sweep_js["all_pass_invariant"] is True
+    assert sweep_js["recommended_gate_mask"] == "0x3F"
+
+

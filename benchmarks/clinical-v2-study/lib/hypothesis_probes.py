@@ -169,6 +169,24 @@ def emit_issue185_perf_budget_receipts(
     baseline_dir.mkdir(parents=True, exist_ok=True)
     candidate_dir.mkdir(parents=True, exist_ok=True)
 
+    purged_paths: list[str] = []
+    for sub_dir in (baseline_dir, candidate_dir):
+        for existing_p in sorted(sub_dir.glob("*.json")):
+            should_purge = "schema_smoke" in existing_p.name.lower()
+            if not should_purge:
+                try:
+                    existing_data = json.loads(existing_p.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    existing_data = None
+                if isinstance(existing_data, Mapping):
+                    prov_s = str(existing_data.get("provenance") or "").lower()
+                    wl_s = str(existing_data.get("workload") or "").lower()
+                    if "schema_smoke" in prov_s or "schema_smoke" in wl_s:
+                        should_purge = True
+            if should_purge:
+                existing_p.unlink(missing_ok=True)
+                purged_paths.append(str(existing_p))
+
     baseline_paths: list[str] = []
     candidate_paths: list[str] = []
 
@@ -226,6 +244,7 @@ def emit_issue185_perf_budget_receipts(
         "candidate_dir": str(candidate_dir),
         "baseline_files": baseline_paths,
         "candidate_files": candidate_paths,
+        "purged_schema_smoke_files": purged_paths,
     }
 
 
@@ -268,11 +287,15 @@ def measure_issue185_compat_pair(
     sample_name: str = "ISSUE185",
     work_dir: Path | str,
     repeats: int = 1,
+    gate_g_mask: str | None = None,
+    baseline_compat_mode: str = "vardictjava",
+    threads: int | None = None,
 ) -> dict[str, Any]:
     """
-    Run `vardictrust` live in both `--compat=vardictjava` (baseline) and `--compat=off`
-    (candidate) modes on a shared FASTA/BAM/BED or region, returning median wall time
-    (seconds), median peak RSS (KiB), and exit codes.
+    Run `vardictrust` live in both baseline (`--compat=<baseline_compat_mode>`, default
+    `vardictjava`) and candidate (`--compat=off` [+ optional `--pre-vcf-gate-mask`]) modes
+    on a shared FASTA/BAM/BED or region, returning median wall time (seconds), median child
+    peak RSS (KiB from `--stats-json` when present, falling back to `os.wait4`), and exit codes.
     """
     bp = Path(bin_path)
     if not bp.is_file():
@@ -285,9 +308,15 @@ def measure_issue185_compat_pair(
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
 
-    def _build_argv(compat_mode: str, rep: int) -> list[str]:
-        out_vcf = wd / f"{compat_mode}.rep{rep}.vcf"
-        stats_js = wd / f"{compat_mode}.rep{rep}.stats.json"
+    def _build_argv(
+        compat_mode: str,
+        rep: int,
+        *,
+        apply_mask: bool,
+        tag_prefix: str,
+    ) -> tuple[list[str], Path]:
+        out_vcf = wd / f"{tag_prefix}_{compat_mode}.rep{rep}.vcf"
+        stats_js = wd / f"{tag_prefix}_{compat_mode}.rep{rep}.stats.json"
         argv = [
             str(bp),
             "-G",
@@ -298,14 +327,30 @@ def measure_issue185_compat_pair(
             sample_name,
             f"--compat={compat_mode}",
         ]
+        if threads is not None:
+            argv.extend(["-th", str(max(1, int(threads)))])
         if region is not None:
             argv.extend(["-R", str(region)])
         else:
             argv.extend(["-c", "1", "-S", "2", "-E", "3", "-g", "4", "-z"])
+        if apply_mask and gate_g_mask is not None and str(gate_g_mask).strip():
+            argv.append(f"--pre-vcf-gate-mask={str(gate_g_mask).strip()}")
         argv.extend(["--output", str(out_vcf), "--stats-json", str(stats_js)])
         if bed_path is not None and region is None:
             argv.append(str(bed_path))
-        return argv
+        return argv, stats_js
+
+    def _resolve_child_rss_kb(stats_js: Path, fallback_rss_kb: int) -> int:
+        if stats_js.is_file():
+            try:
+                parsed = json.loads(stats_js.read_text(encoding="utf-8"))
+                if isinstance(parsed, Mapping):
+                    raw_rss = parsed.get("peak_rss_kb")
+                    if isinstance(raw_rss, (int, float)) and not isinstance(raw_rss, bool) and int(raw_rss) > 0:
+                        return int(raw_rss)
+            except (OSError, ValueError):
+                pass
+        return fallback_rss_kb
 
     base_walls: list[float] = []
     base_rsss: list[int] = []
@@ -315,19 +360,25 @@ def measure_issue185_compat_pair(
     cand_exits: list[int] = []
 
     for rep in range(repeats):
+        base_argv, base_stats = _build_argv(
+            baseline_compat_mode, rep, apply_mask=False, tag_prefix="baseline"
+        )
         rc_b, w_b, m_b = _run_vardictrust_timed(
-            _build_argv("vardictjava", rep), log_dir=wd / "logs", tag=f"baseline_rep{rep}"
+            base_argv, log_dir=wd / "logs", tag=f"baseline_rep{rep}"
         )
         base_exits.append(rc_b)
         base_walls.append(w_b)
-        base_rsss.append(m_b)
+        base_rsss.append(_resolve_child_rss_kb(base_stats, m_b))
 
+        cand_argv, cand_stats = _build_argv(
+            "off", rep, apply_mask=True, tag_prefix="candidate"
+        )
         rc_c, w_c, m_c = _run_vardictrust_timed(
-            _build_argv("off", rep), log_dir=wd / "logs", tag=f"candidate_rep{rep}"
+            cand_argv, log_dir=wd / "logs", tag=f"candidate_rep{rep}"
         )
         cand_exits.append(rc_c)
         cand_walls.append(w_c)
-        cand_rsss.append(m_c)
+        cand_rsss.append(_resolve_child_rss_kb(cand_stats, m_c))
 
     def _med_f(vals: Sequence[float]) -> float:
         s = sorted(vals)
@@ -535,6 +586,8 @@ def _evaluate_hp14_perf_budget(
     eff_tol = float(tolerance_pct if tolerance_pct is not None else params.get("tolerance_pct", 10.0))
 
     workloads: list[dict[str, Any]] = []
+    raw_mask = probe_data.get("gate_g_mask") if probe_data is not None else None
+    mask_str = str(raw_mask).strip() if raw_mask is not None and str(raw_mask).strip() else None
     if probe_data is not None and probe_data.get("workloads"):
         workloads = [dict(w) for w in probe_data["workloads"]]
     elif probe_data is not None and probe_data.get("bam_path") and probe_data.get("fasta_path"):
@@ -548,6 +601,7 @@ def _evaluate_hp14_perf_budget(
             region=probe_data.get("region"),
             work_dir=cache_dir / subdir / "live_runs",
             repeats=int(probe_data.get("repeats", 1)),
+            gate_g_mask=mask_str,
         )
         workloads = [
             {
@@ -595,7 +649,7 @@ def _evaluate_hp14_perf_budget(
     runs_map = (verdict["parsed_stdout"] or {}).get("runs", {})
     wall_overhead_pct, rss_overhead_pct = _extract_perf_budget_overheads(runs_map)
     top_prov = str(workloads[0].get("provenance") or "") if workloads else ""
-    normalized_receipt = {
+    normalized_receipt: dict[str, Any] = {
         **verdict,
         "perf_budget_passed": bool(verdict["passed"]),
         "wall_overhead_pct": wall_overhead_pct,
@@ -603,6 +657,8 @@ def _evaluate_hp14_perf_budget(
         "provenance": top_prov,
         "gate_g_bin": str(bin_path) if bin_path is not None else "",
     }
+    if mask_str is not None:
+        normalized_receipt["gate_g_mask"] = mask_str
     receipt_text = json.dumps(normalized_receipt, indent=2, sort_keys=True) + "\n"
 
     result_json_path = Path(emitted["root_dir"]) / "perf_budget_result.json"

@@ -1,6 +1,8 @@
 # Real-data provenance:
 # - /mnt/media_backups/VarDictRust-clinical-v2-study/golden/vardict.simple.vcf
 #   (SHA-256 0cbf8cab766540cca629911b605cc1ae3f5a9dc5377f3034c716f022c642a278)
+# - /mnt/media_backups/VarDictRust-clinical-v2-study/VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829-18_S3-sort.bam
+#   reheadered to match /mnt/media_backups/VarDictRust-clinical-v2-study/VarDictJava/testdata/fastas/hg19.fa.fai (CRAM 3.1 + @SQ M5)
 # - /mnt/media_backups/VarDictRust-clinical-v2-study/benchmarks/clinical-v2-study/config/plane0_pods_manifest.json
 #   (verbatim rows P2_HPC5_ILM1_SampleA_SRR13289963 [Tier-1], P2_HPC1_AFR_NA19240_NA19240.final.cram [Tier-0],
 #    and P3_C12D3_HG002_AVITI_LngInsert_34x [Tier-2])
@@ -40,6 +42,129 @@ from lib.oci_control_plane import OciCliRunner
 
 GOLDEN_SIMPLE_VCF = REPO_ROOT / "golden" / "vardict.simple.vcf"
 EXPECTED_GOLDEN_VCF_SHA256 = "0cbf8cab766540cca629911b605cc1ae3f5a9dc5377f3034c716f022c642a278"
+COLO829_S3_BAM = (
+    REPO_ROOT
+    / "VarDictJava"
+    / "src"
+    / "test"
+    / "resources"
+    / "com"
+    / "astrazeneca"
+    / "vardict"
+    / "integrationtests"
+    / "Colo829-18_S3-sort.bam"
+)
+HG19_FASTA = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hg19.fa"
+SAMTOOLS_BIN = Path(DEFAULT_CACHE_DIR) / "conda-cli" / "bin" / "samtools"
+_REAL_COLO829_CACHE: dict[str, Any] = {}
+
+
+def _build_real_colo829_hg19_cram(out_dir: Path) -> tuple[Path, Path, Path, str]:
+    """
+    Build a real CRAM 3.1 + `.crai` slice reheadered from git-tracked `Colo829-18_S3-sort.bam`
+    onto `hg19.fa` (`hg19.fa.fai` `chr1`), preserving real sequencing reads and real `@SQ M5`.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cached = _REAL_COLO829_CACHE.get("slice")
+    if cached is not None and all(Path(cached[k]).is_file() for k in ("cram", "crai", "ref_fa", "fai", "dict")):
+        cram_dst = out_dir / "Colo829-18_S3.chr1.cram"
+        crai_dst = out_dir / "Colo829-18_S3.chr1.cram.crai"
+        ref_dst = out_dir / "hg19_chr1.fa"
+        shutil.copy2(cached["cram"], cram_dst)
+        shutil.copy2(cached["crai"], crai_dst)
+        shutil.copy2(cached["ref_fa"], ref_dst)
+        shutil.copy2(cached["fai"], Path(f"{ref_dst}.fai"))
+        shutil.copy2(cached["dict"], ref_dst.with_suffix(".dict"))
+        return cram_dst, crai_dst, ref_dst, str(cached["m5"])
+
+    assert COLO829_S3_BAM.is_file(), f"Missing git-tracked Colo829 BAM: {COLO829_S3_BAM}"
+    assert HG19_FASTA.is_file(), f"Missing git-tracked hg19 FASTA: {HG19_FASTA}"
+    st_bin = str(SAMTOOLS_BIN if SAMTOOLS_BIN.is_file() else (shutil.which("samtools") or "samtools"))
+
+    ref_fa = out_dir / "hg19_chr1.fa"
+    with open(ref_fa, "wb") as fh:
+        subprocess.check_call([st_bin, "faidx", str(HG19_FASTA), "chr1"], stdout=fh)
+    subprocess.check_call([st_bin, "faidx", str(ref_fa)])
+    dict_txt = subprocess.check_output([st_bin, "dict", str(ref_fa)], text=True)
+    dict_path = ref_fa.with_suffix(".dict")
+    dict_path.write_text(dict_txt, encoding="utf-8")
+
+    m5_chr1 = ""
+    chr1_len = 0
+    hdr_lines: list[str] = []
+    for line in dict_txt.splitlines():
+        if line.startswith("@HD"):
+            hdr_lines.append("@HD\tVN:1.6\tSO:coordinate")
+        elif line.startswith("@SQ"):
+            hdr_lines.append(line)
+            kv = dict(tok.split(":", 1) for tok in line.split("\t")[1:] if ":" in tok)
+            if kv.get("SN") == "chr1":
+                m5_chr1 = kv["M5"].lower()
+                chr1_len = int(kv["LN"])
+    assert len(m5_chr1) == 32 and chr1_len > 0
+
+    orig_hdr = subprocess.check_output([st_bin, "view", "-H", str(COLO829_S3_BAM)], text=True)
+    for line in orig_hdr.splitlines():
+        if line.startswith("@RG"):
+            hdr_lines.append(line)
+    if not any(ln.startswith("@RG") for ln in hdr_lines):
+        hdr_lines.append("@RG\tID:Colo829-18_S3\tSM:Colo829-18_S3\tPL:ILLUMINA")
+
+    raw_reads = subprocess.check_output([st_bin, "view", str(COLO829_S3_BAM), "chr1"], text=True).splitlines()
+    kept: list[str] = []
+    for rline in raw_reads:
+        cols = rline.split("\t")
+        if len(cols) < 10 or cols[2] != "chr1":
+            continue
+        pos = int(cols[3])
+        if pos + len(cols[9]) > chr1_len:
+            continue
+        rnext, pnext = cols[6], int(cols[7])
+        if rnext not in ("=", "*", "chr1"):
+            continue
+        if rnext in ("=", "chr1") and pnext > chr1_len:
+            continue
+        kept.append(rline)
+    assert len(kept) >= 50, f"Expected >= 50 real Colo829 chr1 reads, got {len(kept)}"
+
+    sam_path = out_dir / "Colo829-18_S3.chr1.reheader.sam"
+    sam_path.write_text("\n".join(hdr_lines + kept) + "\n", encoding="utf-8")
+    cram_path = out_dir / "Colo829-18_S3.chr1.cram"
+    crai_path = out_dir / "Colo829-18_S3.chr1.cram.crai"
+    subprocess.check_call(
+        [
+            st_bin,
+            "sort",
+            "-O",
+            "cram,version=3.1",
+            "--reference",
+            str(ref_fa),
+            "--write-index",
+            "-o",
+            f"{cram_path}##idx##{crai_path}",
+            str(sam_path),
+        ]
+    )
+    sam_path.unlink(missing_ok=True)
+    cache_dir = Path(DEFAULT_CACHE_DIR) / "tmp" / f"_pytest_colo829_cram_cache_{os.getpid()}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_cram = cache_dir / cram_path.name
+    cached_crai = cache_dir / crai_path.name
+    cached_ref = cache_dir / ref_fa.name
+    shutil.copy2(cram_path, cached_cram)
+    shutil.copy2(crai_path, cached_crai)
+    shutil.copy2(ref_fa, cached_ref)
+    shutil.copy2(Path(f"{ref_fa}.fai"), Path(f"{cached_ref}.fai"))
+    shutil.copy2(dict_path, cached_ref.with_suffix(".dict"))
+    _REAL_COLO829_CACHE["slice"] = {
+        "cram": cached_cram,
+        "crai": cached_crai,
+        "ref_fa": cached_ref,
+        "fai": Path(f"{cached_ref}.fai"),
+        "dict": cached_ref.with_suffix(".dict"),
+        "m5": m5_chr1,
+    }
+    return cram_path, crai_path, ref_fa, m5_chr1
 
 
 @pytest.fixture
@@ -170,17 +295,18 @@ def test_coordinated_ledger_staleness_unified_md5_delete_gate_and_real_golden_vc
     cram_path = prestage_dir / t1_item["dest"]
     crai_path = Path(f"{cram_path}.crai")
     cram_path.parent.mkdir(parents=True, exist_ok=True)
-    cram_bytes = b"CRAM_VERBATIM_PAYLOAD_P2_HPC5"
-    crai_bytes = b"CRAI_INDEX_PAYLOAD_P2_HPC5"
-    cram_path.write_bytes(cram_bytes)
-    crai_path.write_bytes(crai_bytes)
+    real_cram, real_crai, real_ref_fa, real_m5 = _build_real_colo829_hg19_cram(oci_tmp_dir / "real_colo829_t1")
+    shutil.copy2(real_cram, cram_path)
+    shutil.copy2(real_crai, crai_path)
+    cram_bytes = cram_path.read_bytes()
+    crai_bytes = crai_path.read_bytes()
 
     part_cram = cram_path.with_name(f".{cram_path.name}.part.cram")
     aria2_f = Path(f"{cram_path}.aria2")
     item_tmp = prestage_dir / "tmp" / "item_P2_HPC5_ILM1_SampleA_SRR13289963"
     item_tmp.mkdir(parents=True, exist_ok=True)
-    (item_tmp / "chunk.bin").write_bytes(b"partial")
-    part_cram.write_bytes(b"partial")
+    (item_tmp / "chunk.bin").write_bytes(cram_bytes[:64])
+    part_cram.write_bytes(cram_bytes[:64])
     aria2_f.write_bytes(b"aria2")
 
     purged = purge_interrupted_preemptible_partials(oci_tmp_dir)
@@ -190,9 +316,9 @@ def test_coordinated_ledger_staleness_unified_md5_delete_gate_and_real_golden_vc
     assert cram_path.is_file() and crai_path.is_file()
     assert len(purged) >= 3
 
-    # Unified bundle verify: missing MD5 on .crai MUST fail; @SQ M5 failure MUST fail; dedupe + valid MD5 + @SQ M5 MUST pass
+    # Unified bundle verify: missing MD5 on .crai MUST fail; @SQ M5 failure MUST fail; dedupe + valid MD5 + REAL @SQ M5 MUST pass
     rclone_conf = _write_mock_rclone_conf(oci_tmp_dir, age_sec=120.0, now_epoch=now_ts)
-    expected_sq = manifest_slice["references"]["GRCh38.d1.vd1"]["expected_sq_md5_subset"]
+    expected_sq = {"chr1": real_m5}
 
     def _runner_missing_crai_md5(cmd, **kw):
         target = cmd[-1]
@@ -204,11 +330,11 @@ def test_coordinated_ledger_staleness_unified_md5_delete_gate_and_real_golden_vc
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
 
-    monkeypatch.setattr("lib.oci_always_free_drain.validate_sq_m5_preflight", lambda p, sq, env=None: None)
     res_no_md5 = verify_bundle_remote_md5_and_sq_m5(
         t1_item,
         [cram_path, crai_path],
         rclone_config=rclone_conf,
+        ref_fasta=real_ref_fa,
         prestage_dir=prestage_dir,
         expected_sq_md5=expected_sq,
         runner=_runner_missing_crai_md5,
@@ -216,7 +342,7 @@ def test_coordinated_ledger_staleness_unified_md5_delete_gate_and_real_golden_vc
     assert res_no_md5["verified"] is False
     assert any("md5" in e.lower() for e in res_no_md5["errors"])
 
-    # Now test @SQ M5 failure refuses verification even when MD5 is valid
+    # Now test REAL @SQ M5 failure (mismatched M5 against real CRAM 3.1 header) refuses verification even when MD5 is valid
     dedupe_calls: list[list[str]] = []
     ls_counts = {"cram": 0}
 
@@ -238,35 +364,33 @@ def test_coordinated_ledger_staleness_unified_md5_delete_gate_and_real_golden_vc
                 payload = [{"Path": cram_path.name, "Size": len(cram_bytes), "ID": "id-dup-2", "Hashes": {"md5": _md5_bytes(cram_bytes)}}]
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
 
-    def _fail_sq(p, sq, env=None):
-        raise ValueError("@SQ M5 mismatch on chr1")
-
-    monkeypatch.setattr("lib.oci_always_free_drain.validate_sq_m5_preflight", _fail_sq)
     res_bad_sq = verify_bundle_remote_md5_and_sq_m5(
         t1_item,
         [cram_path, crai_path],
         rclone_config=rclone_conf,
+        ref_fasta=real_ref_fa,
         prestage_dir=prestage_dir,
-        expected_sq_md5=expected_sq,
+        expected_sq_md5={"chr1": "0" * 32},
         runner=_runner_dedupe_then_ok,
     )
     assert res_bad_sq["verified"] is False
     assert len(dedupe_calls) == 1
     assert any("@sq m5" in e.lower() for e in res_bad_sq["errors"])
 
-    # With @SQ M5 passing and valid MD5 + dedupe, volume delete is allowed
-    monkeypatch.setattr("lib.oci_always_free_drain.validate_sq_m5_preflight", lambda p, sq, env=None: None)
+    # With REAL @SQ M5 passing and valid MD5 + dedupe, volume delete is allowed
     ls_counts["cram"] = 0
     res_ok = verify_bundle_remote_md5_and_sq_m5(
         t1_item,
         [cram_path, crai_path],
         rclone_config=rclone_conf,
+        ref_fasta=real_ref_fa,
         prestage_dir=prestage_dir,
         expected_sq_md5=expected_sq,
         runner=_runner_dedupe_then_ok,
     )
     assert res_ok["verified"] is True
     assert res_ok["dedupe_invoked"] is True
+    assert res_ok["sq_m5_checked"] == [str(cram_path)]
 
 
 def test_priority0_fast_handoff_tar_zst_and_9gb_decimal_cap(oci_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch):
@@ -343,6 +467,10 @@ def test_drain_cycle_enforces_token_age_disk_free_priority_order_and_safe_delete
     manifest_slice = _load_real_manifest_slice(
         {"P2_HPC5_ILM1_SampleA_SRR13289963", "P3_C12D3_HG002_AVITI_LngInsert_34x"}
     )
+    real_cram, real_crai, real_ref_fa, real_m5 = _build_real_colo829_hg19_cram(oci_tmp_dir / "real_colo829_cycle")
+    for ref_cfg in manifest_slice["references"].values():
+        ref_cfg["fasta_path"] = str(real_ref_fa)
+        ref_cfg["expected_sq_md5_subset"] = {"chr1": real_m5}
     mf_path = oci_tmp_dir / "manifest_slice.json"
     mf_path.write_text(json.dumps(manifest_slice), encoding="utf-8")
 
@@ -351,9 +479,9 @@ def test_drain_cycle_enforces_token_age_disk_free_priority_order_and_safe_delete
     for it in manifest_slice["items"]:
         p = prestage_dir / it["dest"]
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(f"CRAM:{it['id']}".encode("utf-8"))
+        shutil.copy2(real_cram, p)
         crai = Path(f"{p}.crai")
-        crai.write_bytes(f"CRAI:{it['id']}".encode("utf-8"))
+        shutil.copy2(real_crai, crai)
         local_files[it["id"]] = (p, crai)
 
     oci_ledger_p = oci_tmp_dir / "logs" / "oci_upload_ledger.jsonl"
@@ -421,7 +549,6 @@ def test_drain_cycle_enforces_token_age_disk_free_priority_order_and_safe_delete
 
     monkeypatch.setattr("lib.oci_always_free_drain.archive_pod_items_to_drive", _fake_archive)
     monkeypatch.setattr("lib.oci_always_free_drain.sync_csra_refseq_cache_with_drive", _fake_refseq)
-    monkeypatch.setattr("lib.oci_always_free_drain.validate_sq_m5_preflight", lambda p, sq, env=None: None)
 
     def _fake_rclone_verify(cmd, **kw):
         target = cmd[-1]
@@ -562,6 +689,10 @@ def test_token_expiry_gate_resilient_drain_daemon_and_head_shape_fallback(
     #    Cycle 2 PAUSED_DAILY_QUOTA -> Cycle 3 verified COMPLETED (zero premature volume delete)
     manifest_slice = _load_real_manifest_slice({"P2_HPC5_ILM1_SampleA_SRR13289963"})
     t1_item = manifest_slice["items"][0]
+    real_cram_d, real_crai_d, real_ref_d, real_m5_d = _build_real_colo829_hg19_cram(oci_tmp_dir / "real_colo829_daemon")
+    for ref_cfg in manifest_slice["references"].values():
+        ref_cfg["fasta_path"] = str(real_ref_d)
+        ref_cfg["expected_sq_md5_subset"] = {"chr1": real_m5_d}
     mf_path = oci_tmp_dir / "manifest_daemon.json"
     mf_path.write_text(json.dumps(manifest_slice), encoding="utf-8")
 
@@ -569,10 +700,10 @@ def test_token_expiry_gate_resilient_drain_daemon_and_head_shape_fallback(
     cram_path = prestage_dir / t1_item["dest"]
     crai_path = Path(f"{cram_path}.crai")
     cram_path.parent.mkdir(parents=True, exist_ok=True)
-    cram_bytes = b"CRAM_DAEMON_REAL_P2"
-    crai_bytes = b"CRAI_DAEMON_REAL_P2"
-    cram_path.write_bytes(cram_bytes)
-    crai_path.write_bytes(crai_bytes)
+    shutil.copy2(real_cram_d, cram_path)
+    shutil.copy2(real_crai_d, crai_path)
+    cram_bytes = cram_path.read_bytes()
+    crai_bytes = crai_path.read_bytes()
 
     _write_expiry_conf(exp_short)
     coord = CoordinatedUploadLedger(oci_tmp_dir / "logs" / "oci_upload_ledger.jsonl")
@@ -632,7 +763,6 @@ def test_token_expiry_gate_resilient_drain_daemon_and_head_shape_fallback(
         "lib.oci_always_free_drain.sync_csra_refseq_cache_with_drive",
         lambda **kw: {"ok": True, "direction": "push"},
     )
-    monkeypatch.setattr("lib.oci_always_free_drain.validate_sq_m5_preflight", lambda *a, **kw: None)
 
     def fake_lsjson(cmd, **kw):
         target = cmd[-1]
@@ -694,4 +824,271 @@ def test_token_expiry_gate_resilient_drain_daemon_and_head_shape_fallback(
             availability_domains=("JkfB:PHX-AD-1",),
             allow_e5_fallback=False,
         )
+
+
+def test_same_ad_0vpu_mount_comma_tags_large_file_50m_128m_detach_and_cross_ad_fallback(
+    oci_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from lib.oci_always_free_drain import (
+        LARGE_UPLOAD_DRIVE_CHUNK_SIZE,
+        LARGE_UPLOAD_MIN_OAUTH_EXPIRY_SEC,
+        LARGE_UPLOAD_THRESHOLD_BYTES,
+        OAuthTokenStaleError,
+        discover_attached_staging_volumes,
+        normalize_pod_volume_map,
+        split_pod_tag,
+        transfer_cross_ad_volume_via_receiver,
+    )
+
+    assert LARGE_UPLOAD_THRESHOLD_BYTES == 40 * (1024**3)
+    assert LARGE_UPLOAD_MIN_OAUTH_EXPIRY_SEC == 50.0 * 60.0
+    assert LARGE_UPLOAD_DRIVE_CHUNK_SIZE == "128M"
+    assert split_pod_tag("P5a, P5b") == ("P5a", "P5b")
+    assert normalize_pod_volume_map({"P5a,P5b": "ocid1.vol.p5"}) == {
+        "P5a": "ocid1.vol.p5",
+        "P5b": "ocid1.vol.p5",
+    }
+
+    # 1. Discover attached 0-VPU staging volumes & split comma-joined vardictrust_pod tags
+    class _DiscoverRunner(OciCliRunner):
+        def __init__(self) -> None:
+            super().__init__(dry_run=False)
+            self.calls: list[list[str]] = []
+
+        def run_json(self, args, **kw):
+            cmd = [str(a) for a in args]
+            self.calls.append(cmd)
+            if cmd[:3] == ["compute", "volume-attachment", "list"]:
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.volumeattachment.oc1.phx.attp23",
+                            "volume-id": "ocid1.volume.oc1.phx.volp23",
+                            "instance-id": "ocid1.instance.oc1.phx.a1head",
+                            "device": "/dev/oracleoci/oraclevdb",
+                            "lifecycle-state": "ATTACHED",
+                        }
+                    ]
+                }
+            if cmd[:3] == ["bv", "volume", "list"]:
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.volume.oc1.phx.volp23",
+                            "availability-domain": "JkfB:PHX-AD-1",
+                            "lifecycle-state": "AVAILABLE",
+                            "vpus-per-gb": 0,
+                            "size-in-gbs": 1250,
+                            "freeform-tags": {
+                                "vardictrust_role": "staging",
+                                "vardictrust_worker": "w01_pilot",
+                                "vardictrust_pod": "P2,P3",
+                            },
+                        }
+                    ]
+                }
+            if cmd[:3] == ["compute", "volume-attachment", "detach"]:
+                return {"data": {}}
+            if cmd[:3] == ["compute", "volume-attachment", "get"]:
+                return {"data": {"lifecycle-state": "DETACHED"}}
+            if cmd[:3] == ["bv", "volume", "get"]:
+                return {"data": {"lifecycle-state": "AVAILABLE"}}
+            if cmd[:3] == ["bv", "volume", "delete"]:
+                return {"data": {}}
+            return {"data": {}}
+
+    disc_runner = _DiscoverRunner()
+    p_map, v_meta = discover_attached_staging_volumes(
+        disc_runner,
+        compartment_ocid="ocid1.compartment.oc1..comp",
+        instance_ocid="ocid1.instance.oc1.phx.a1head",
+    )
+    assert p_map == {"P2": "ocid1.volume.oc1.phx.volp23", "P3": "ocid1.volume.oc1.phx.volp23"}
+    assert v_meta["ocid1.volume.oc1.phx.volp23"]["worker_id"] == "w01_pilot"
+    assert v_meta["ocid1.volume.oc1.phx.volp23"]["attachment_ocid"] == "ocid1.volumeattachment.oc1.phx.attp23"
+
+    # 2. >= 40 GiB upload requires >= 50m OAuth expiry TTL (40m fails, 55m succeeds)
+    now_ts = time.time()
+    conf_dir = oci_tmp_dir / "xdg_config" / "rclone"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    conf_p = conf_dir / "rclone.conf"
+
+    def _set_exp(mins: int) -> None:
+        exp_iso = (datetime.fromtimestamp(now_ts, tz=timezone.utc) + timedelta(minutes=mins)).isoformat()
+        tok = json.dumps({"access_token": "tok", "expiry": exp_iso}, separators=(",", ":"))
+        tmp = conf_dir / f".rclone.{uuid.uuid4().hex[:6]}.tmp"
+        tmp.write_text(f"[vardictrust_gdrive]\ntype = drive\nscope = drive\ntoken = {tok}\n", encoding="utf-8")
+        os.chmod(tmp, 0o400)
+        os.replace(tmp, conf_p)
+
+    # 3. Cross-AD 10-VPU -> 0-VPU receiver fallback
+    ssh_calls: list[str] = []
+
+    class _CrossAdRunner(OciCliRunner):
+        def __init__(self) -> None:
+            super().__init__(dry_run=False)
+            self.calls: list[list[str]] = []
+
+        def run_json(self, args, **kw):
+            cmd = [str(a) for a in args]
+            self.calls.append(cmd)
+            if cmd[:3] == ["bv", "volume", "create"]:
+                assert cmd[cmd.index("--vpus-per-gb") + 1] == "10"
+                assert cmd[cmd.index("--availability-domain") + 1] == "JkfB:PHX-AD-1"
+                return {"data": {"id": "ocid1.volume.oc1.phx.recvvol01"}}
+            if cmd[:3] == ["compute", "volume-attachment", "attach-paravirtualized-volume"]:
+                return {"data": {"id": "ocid1.volumeattachment.oc1.phx.recvatt01", "device": "/dev/oracleoci/oraclevdc"}}
+            if cmd[:3] == ["bv", "volume", "update"]:
+                return {"data": {"id": cmd[cmd.index("--volume-id") + 1], "vpus-per-gb": int(cmd[cmd.index("--vpus-per-gb") + 1])}}
+            if cmd[:3] == ["bv", "volume", "get"]:
+                return {"data": {"lifecycle-state": "AVAILABLE"}}
+            if cmd[:3] == ["compute", "instance", "get"]:
+                return {"data": {"lifecycle-state": "TERMINATED"}}
+            if cmd[:3] == ["compute", "volume-attachment", "get"]:
+                return {"data": {"lifecycle-state": "DETACHED"}}
+            return {"data": {}}
+
+    def _fake_ssh_cross(cmd, **kw):
+        ssh_calls.append(" ".join(str(x) for x in cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+
+    ssh_key = oci_tmp_dir / "oci_vm_ed25519"
+    ssh_key.write_text("dummy\n", encoding="utf-8")
+    os.chmod(ssh_key, 0o600)
+    cross_runner = _CrossAdRunner()
+    cross_rec = transfer_cross_ad_volume_via_receiver(
+        cross_runner,
+        compartment_ocid="ocid1.compartment.oc1..comp",
+        worker_id="w03_p5",
+        pods=("P5a", "P5b"),
+        worker_instance_ocid="ocid1.instance.oc1.phx.w03",
+        worker_volume_ocid="ocid1.volume.oc1.phx.w03vol",
+        worker_attachment_ocid="ocid1.volumeattachment.oc1.phx.w03att",
+        worker_volume_gbs=850,
+        worker_ad="JkfB:PHX-AD-2",
+        worker_private_ip="10.42.1.55",
+        head_instance_ocid="ocid1.instance.oc1.phx.a1head",
+        head_ad="JkfB:PHX-AD-1",
+        head_public_ip="198.51.100.10",
+        ssh_key_path=ssh_key,
+        subprocess_runner=_fake_ssh_cross,
+        sleep_fn=lambda _: None,
+    )
+    assert cross_rec["ok"] is True
+    assert cross_rec["receiver_volume_ocid"] == "ocid1.volume.oc1.phx.recvvol01"
+    assert cross_rec["receiver_vpu"] == 0
+    assert cross_rec["source_volume_deleted"] is True
+    assert ["bv", "volume", "update", "--volume-id", "ocid1.volume.oc1.phx.recvvol01", "--vpus-per-gb", "0", "--force"] in cross_runner.calls
+    assert ["bv", "volume", "delete", "--volume-id", "ocid1.volume.oc1.phx.w03vol", "--force"] in cross_runner.calls
+    assert any("10.42.1.55" in c and "rsync" in c for c in ssh_calls)
+
+    # 4. Mount attached 0-VPU volume at /mnt/media_backups/oci_volumes/<wid>, verify 50m large-file gate,
+    #    unmount -> explicit detach -> bv volume delete --force ordering!
+    _set_exp(40)
+    vol_mount_dir = oci_tmp_dir / "oci_volumes" / "w01_pilot"
+    manifest_slice = _load_real_manifest_slice({"P2_HPC5_ILM1_SampleA_SRR13289963"})
+    t1_item = manifest_slice["items"][0]
+    mf_path = oci_tmp_dir / "manifest_vol_mount.json"
+    mf_path.write_text(json.dumps(manifest_slice), encoding="utf-8")
+
+    prestage_vol = vol_mount_dir / "prestage"
+    cram_p = prestage_vol / t1_item["dest"]
+    crai_p = Path(f"{cram_p}.crai")
+    cram_p.parent.mkdir(parents=True, exist_ok=True)
+    # Build real Colo829 CRAM 3.1 + .crai reheadered to hg19.fa.fai
+    real_cram, real_crai, real_ref_fa, real_m5 = _build_real_colo829_hg19_cram(oci_tmp_dir / "real_colo829_slice")
+    shutil.copy2(real_cram, cram_p)
+    shutil.copy2(real_crai, crai_p)
+
+    coord = CoordinatedUploadLedger(oci_tmp_dir / "logs" / "oci_upload_ledger_mount.jsonl")
+    events: list[str] = []
+
+    def _fake_mount(dev_hint: str, mount_pt: Path, **kw) -> Path:
+        events.append(f"mount:{mount_pt.name}")
+        return mount_pt
+
+    def _fake_unmount(mount_pt: Path, **kw) -> None:
+        events.append(f"unmount:{mount_pt.name}")
+
+    def _fake_archive_trigger_large(**kw):
+        hook = kw.get("pre_file_transfer_hook")
+        if hook is not None:
+            hook(cram_p, "remote:p2_large.cram", LARGE_UPLOAD_THRESHOLD_BYTES)
+        return {"ok": True, "archived": [{"id": t1_item["id"]}], "failed": [], "deferred_daily_cap": []}
+
+    monkeypatch.setattr("lib.oci_always_free_drain.archive_pod_items_to_drive", _fake_archive_trigger_large)
+    monkeypatch.setattr("lib.oci_always_free_drain.sync_csra_refseq_cache_with_drive", lambda **kw: {"ok": True})
+
+    # 40m remaining < 50m floor for >= 40 GiB upload MUST raise OAuthTokenStaleError!
+    with pytest.raises(OAuthTokenStaleError, match="expiry"):
+        run_priority_drive_drain_cycle(
+            pod_volume_map={"P2": "ocid1.volume.oc1.phx.volp23"},
+            manifest_path=mf_path,
+            cache_dir=oci_tmp_dir,
+            coordinated_ledger=coord,
+            oci_runner=disc_runner,
+            rclone_config=conf_p,
+            volume_mount_root=oci_tmp_dir / "oci_volumes",
+            volume_attachments={
+                "ocid1.volume.oc1.phx.volp23": {
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.attp23",
+                    "device": "/dev/oracleoci/oraclevdb",
+                    "worker_id": "w01_pilot",
+                }
+            },
+            mount_volume_fn=_fake_mount,
+            unmount_volume_fn=_fake_unmount,
+            now_epoch=now_ts,
+            statvfs_fn=lambda _: _FakeStatVfs(80 * (1024**3)),
+        )
+
+    # Refresh to 55m remaining -> passes >= 50m large-file gate, verifies REAL CRAM 3.1 @SQ M5 + MD5,
+    # then executes strict unmount -> explicit detach -> bv volume delete --force!
+    _set_exp(55)
+    events.clear()
+    disc_runner.calls.clear()
+    manifest_slice["references"]["GRCh38.d1.vd1"]["fasta_path"] = str(real_ref_fa)
+    manifest_slice["references"]["GRCh38.d1.vd1"]["expected_sq_md5_subset"] = {"chr1": real_m5}
+    mf_path.write_text(json.dumps(manifest_slice), encoding="utf-8")
+
+    def _fake_lsjson_real(cmd, **kw):
+        target = cmd[-1]
+        src = crai_p if target.endswith(".crai") else cram_p
+        raw = src.read_bytes()
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps([{"ID": f"id-{src.name}", "Size": len(raw), "Hashes": {"md5": _md5_bytes(raw)}}]),
+            stderr="",
+        )
+
+    rep_ok = run_priority_drive_drain_cycle(
+        pod_volume_map={"P2": "ocid1.volume.oc1.phx.volp23"},
+        manifest_path=mf_path,
+        cache_dir=oci_tmp_dir,
+        coordinated_ledger=coord,
+        oci_runner=disc_runner,
+        rclone_config=conf_p,
+        volume_mount_root=oci_tmp_dir / "oci_volumes",
+        volume_attachments={
+            "ocid1.volume.oc1.phx.volp23": {
+                "attachment_ocid": "ocid1.volumeattachment.oc1.phx.attp23",
+                "device": "/dev/oracleoci/oraclevdb",
+                "worker_id": "w01_pilot",
+            }
+        },
+        mount_volume_fn=_fake_mount,
+        unmount_volume_fn=_fake_unmount,
+        now_epoch=now_ts,
+        statvfs_fn=lambda _: _FakeStatVfs(80 * (1024**3)),
+        subprocess_runner=_fake_lsjson_real,
+    )
+    assert rep_ok.ok is True
+    assert rep_ok.deleted_volume_ocids == ("ocid1.volume.oc1.phx.volp23",)
+    assert events == ["mount:w01_pilot", "unmount:w01_pilot"]
+    detach_idx = next(i for i, c in enumerate(disc_runner.calls) if c[:3] == ["compute", "volume-attachment", "detach"])
+    del_idx = next(i for i, c in enumerate(disc_runner.calls) if c[:3] == ["bv", "volume", "delete"])
+    assert detach_idx < del_idx, "Explicit detach MUST precede bv volume delete --force"
+
 

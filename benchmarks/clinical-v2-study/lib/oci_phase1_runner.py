@@ -48,6 +48,7 @@ if str(_STUDY_DIR) not in sys.path:
     sys.path.insert(0, str(_STUDY_DIR))
 
 from lib._conveyor import (  # noqa: E402
+    APPEND_DECOYS_SIDECARS,
     DEFAULT_CACHE_DIR,
     DEFAULT_MANIFEST,
     REPO_ROOT,
@@ -67,6 +68,7 @@ from lib.modal_plane0_burst import REF_PROVENANCE, redact_secret_text  # noqa: E
 from lib.oci_always_free_drain import (  # noqa: E402
     CoordinatedUploadLedger,
     run_priority0_fast_handoff,
+    transfer_cross_ad_volume_via_receiver,
 )
 from lib.oci_colocated_orchestrator import (  # noqa: E402
     ALL_COMPUTE_PODS,
@@ -82,17 +84,20 @@ from lib.oci_colocated_orchestrator import (  # noqa: E402
 from lib.oci_control_plane import (  # noqa: E402
     DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
     MAX_OCI_BUDGET_USD,
+    OCI_EMERGENCY_HALT_FLAG_REL,
     OCI_SHAPE_PRICING,
     PHOENIX_ADS,
     OciCliRunner,
     OciInfraManifest,
     OciSpendLedger,
+    compute_block_volume_cost_usd,
     compute_vm_hourly_usd,
     enforce_zero_true_spend_guard,
     load_oci_infra_manifest,
     scale_block_volume_vpu,
 )
 from lib.oci_smoke_runner import (  # noqa: E402
+    _REPO_HARNESS_SYNC_ENTRIES,
     _STUDY_SYNC_ENTRIES,
     _TERMINATED_STATES,
     _as_list,
@@ -125,38 +130,67 @@ from lib.resource_governor import CheckpointLedger  # noqa: E402
 
 PREEMPTIBLE_ONLY_DEFAULT: bool = True
 PHASE1_WORKER_BOOT_GB: int = 50
-PHASE1_INTER_CANDIDATE_SLEEP_SEC: float = 65.0
+PHASE1_INTER_CANDIDATE_SLEEP_SEC: float = 8.0
 PHASE1_REMOTE_CACHE_DIR: str = "/mnt/media_backups/vardictrust-clinical-v2-study-cache"
 PHASE1_REMOTE_REPO_STUDY_DIR: str = f"{PHASE1_REMOTE_CACHE_DIR}/repo/benchmarks/clinical-v2-study"
 PHASE1_BOOTSTRAP_ARCHIVE_REL: str = "_oci_bootstrap/binaries_and_gate_g.tar.zst"
 PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
-MAX_CONCURRENT_PHASE1_WORKERS: int = 11
+MAX_CONCURRENT_PHASE1_WORKERS: int = 16
+MAX_PREEMPTION_RECOVERIES: int = 3
+RC2_HEADROOM_GATE_USD: float = 185.0
 DISCOVERED_SPOT_CAP_TTL_SEC: float = 1800.0
 ZERO_SPEND_GUARD_INTERVAL_SEC: float = 1800.0
 
-# Per-AD compute shape ceilings (verified via `oci limits value list --service-name compute`)
+_GIAB_S3_PREFIX: str = "https://giab.s3.amazonaws.com/"
+_GIAB_NCBI_MIRROR_PREFIX: str = "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/"
+_SEQC2_HG38_BED_ID_RE = re.compile(r"^P0_SEQC2_([A-Z0-9]+)_hg38_bed$")
+_HG002_2X250_EXACT_BYTES: dict[str, tuple[int, int]] = {
+    "P3_C08D4_HG002_2x250_bam": (130_770_531_934, 268_435_456),
+    "P3_C08D4_HG002_2x250_bai": (9_451_360, 9_451_360),
+}
+
+# Per-AD PAYG compute shape ceilings (verified via `oci limits value list --service-name compute`)
+# Decoupled from per-worker Rung-1 caps (16c/128GB standard; 32c/128GB w00 & unseen SoC).
 _PER_AD_SHAPE_SPECS: tuple[tuple[str, int, int, int], ...] = (
-    # (shape, max_ocpus_per_ad, target_mem_gbs, min_usable_ocpus)
-    ("VM.Standard.E5.Flex", 13, 104, 2),
-    ("VM.Standard3.Flex", 10, 96, 2),
-    ("VM.Standard.E3.Flex", 16, 96, 2),
+    # (shape, max_ocpus_per_ad, max_mem_gbs_per_ad, min_usable_ocpus)
+    ("VM.Standard.E5.Flex", 83, 1250, 2),
+    ("VM.Standard3.Flex", 62, 1666, 2),
+    ("VM.Standard.E3.Flex", 100, 1666, 2),
 )
 
-# Adaptive 4-rung Preemptible sizing ladder (None = full available AD OCPU pool >= 8)
-_PREEMPTIBLE_SIZING_RUNGS: tuple[tuple[int | None, int | None, int], ...] = (
+# Adaptive 4-rung Preemptible sizing ladder for standard 16c/128GB workers
+_PREEMPTIBLE_SIZING_RUNGS: tuple[tuple[int, int, int], ...] = (
     # (target_ocpus, target_mem_gbs, min_avail_ocpus)
-    (None, None, 8),   # Rung 1: full-AD Spot (12-13 E5 / 10 Std3 / 16 E3)
-    (7, 56, 7),        # Rung 2: Trial-7 Spot (fits <=8 OCPU total alongside 1-OCPU Head)
-    (4, 32, 4),        # Rung 3: Parallel-4 Spot (8 vCPU / 32 GB, multiple VMs per AD)
-    (2, 16, 2),        # Rung 4: Compact-2 Spot (4 vCPU / 16 GB, max parallel Spot density)
+    (16, 128, 8),      # Rung 1: PAYG 16 OCPU / 128 GB Spot
+    (8, 64, 8),        # Rung 2: 8 OCPU / 64 GB Spot
+    (4, 32, 4),        # Rung 3: 4 OCPU / 32 GB Spot
+    (2, 16, 2),        # Rung 4: 2 OCPU / 16 GB Spot
 )
 
 _ALWAYS_FREE_SHAPES: frozenset[str] = frozenset({"VM.Standard.A1.Flex", "VM.Standard.E2.1.Micro"})
 
+P1_RETAINED_ITEM_IDS: tuple[str, ...] = (
+    "P1_C10D1_HG002_MASseq_bai",
+    "P1_C10D1_HG002_MASseq_bam",
+    "P1_C10D1_HG002_mRNA",
+    "P1_C14D1_FFX_IL_T6h",
+    "P1_C14D1_FFX_IL_N2h",
+    "P1_C14D1_FFX_IL_T1h",
+    "P1_C14D1_FFX_IL_T2h",
+    "P1_C14D1_FFX_IL_T24h",
+    "P1_C14D1_FFX_IL_N24h",
+    "P1_C14D1_FFX_IL_N6h",
+)
+
+P8A_C03D1_ANCHOR_ITEM_IDS: tuple[str, ...] = (
+    "P8_C03D1_HG008_BCM_ILMN_T_195x",
+    "P8_C03D1_HG008_BCM_ILMN_N_D_169x",
+)
+
 
 @dataclass(frozen=True)
 class Phase1WorkerSpec:
-    """Declarative specification for one Phase-1 Preemptible worker wave."""
+    """Declarative specification for one Phase-1 / Phase-2 Preemptible worker."""
 
     worker_id: str
     wave: int
@@ -169,7 +203,19 @@ class Phase1WorkerSpec:
     pending_p1_only: bool = False
     runtime_max_sec: int = MAX_WORKER_DEADMAN_SEC
     min_ram_gbs: int = 32
-    preferred_ram_gbs: int = 96
+    preferred_ram_gbs: int = 128
+    target_ocpus: int = 16
+    depends_on: tuple[str, ...] = ()
+    restore_retained_item_ids: tuple[str, ...] = ()
+    restore_only: bool = False
+    arms_filter: str | None = None
+    unseen_soc_mode: str | None = None
+    unseen_soc_target_pair: str | None = None
+    selective_arm_a_dataset: str | None = None
+    run_rust_ablator_loo: bool = False
+    priority_anchor_item_ids: tuple[str, ...] = ()
+    anchor_fallback_direct_download: bool = False
+    skip_bulk_cram_drain: bool = False
 
 
 WAVE0_P0_SPEC: Phase1WorkerSpec = Phase1WorkerSpec(
@@ -183,20 +229,40 @@ WAVE0_P0_SPEC: Phase1WorkerSpec = Phase1WorkerSpec(
     unseen_soc=False,
     pending_p1_only=False,
     runtime_max_sec=21600,
+    min_ram_gbs=32,
+    preferred_ram_gbs=128,
+    target_ocpus=16,
 )
 
-# 11 maximal retention-safe parallel Spot work-units distributed round-robin across Phoenix ADs
-WAVE1_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
+# 12 right-sized Core Wave-1 workers (co-located in dynamic head_ad at launch, ZERO mid-chain eviction)
+WAVE1_CORE_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
+    Phase1WorkerSpec(
+        worker_id="w00_p1_ablator",
+        wave=1,
+        pods=("P1",),
+        volume_gbs=1000,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=5.0,
+        unseen_soc=False,
+        pending_p1_only=False,
+        min_ram_gbs=64,
+        preferred_ram_gbs=128,
+        target_ocpus=32,
+        run_rust_ablator_loo=True,
+        skip_bulk_cram_drain=True,
+    ),
     Phase1WorkerSpec(
         worker_id="w01_pilot",
         wave=1,
-        pods=("P1", "P2", "P3", "P4a"),
-        volume_gbs=1100,
+        pods=("P2", "P3", "P4a"),
+        volume_gbs=1250,
         volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-2",
-        estimated_hours=16.0,
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=12.0,
         unseen_soc=False,
-        pending_p1_only=True,
+        pending_p1_only=False,
+        restore_retained_item_ids=P1_RETAINED_ITEM_IDS,
     ),
     Phase1WorkerSpec(
         worker_id="w02_p4b",
@@ -211,34 +277,30 @@ WAVE1_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
         worker_id="w03_p5",
         wave=1,
         pods=("P5a", "P5b"),
-        volume_gbs=650,
+        volume_gbs=850,
         volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-1",
+        preferred_ad="JkfB:PHX-AD-3",
         estimated_hours=8.0,
     ),
     Phase1WorkerSpec(
-        worker_id="w04_soc_p6",
+        worker_id="w04_p6",
         wave=1,
         pods=("P6a", "P6b"),
-        volume_gbs=650,
-        volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-2",
-        estimated_hours=9.0,
-        unseen_soc=True,
-        min_ram_gbs=56,
-        preferred_ram_gbs=128,
-    ),
-    Phase1WorkerSpec(
-        worker_id="w05_soc_p7",
-        wave=1,
-        pods=("P7",),
-        volume_gbs=600,
+        volume_gbs=750,
         volume_role="staging",
         preferred_ad="JkfB:PHX-AD-3",
-        estimated_hours=7.5,
-        unseen_soc=True,
-        min_ram_gbs=56,
-        preferred_ram_gbs=128,
+        estimated_hours=7.0,
+        unseen_soc=False,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w05_p7",
+        wave=1,
+        pods=("P7",),
+        volume_gbs=700,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=6.0,
+        unseen_soc=False,
     ),
     Phase1WorkerSpec(
         worker_id="w06_p8a",
@@ -246,55 +308,347 @@ WAVE1_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
         pods=("P8a",),
         volume_gbs=650,
         volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-1",
+        preferred_ad="JkfB:PHX-AD-3",
         estimated_hours=7.0,
+        priority_anchor_item_ids=P8A_C03D1_ANCHOR_ITEM_IDS,
     ),
     Phase1WorkerSpec(
         worker_id="w07_p8b",
         wave=1,
         pods=("P8b",),
-        volume_gbs=400,
+        volume_gbs=600,
         volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-2",
+        preferred_ad="JkfB:PHX-AD-3",
         estimated_hours=4.5,
+        depends_on=("w06_p8a",),
+        restore_retained_item_ids=P8A_C03D1_ANCHOR_ITEM_IDS,
+        anchor_fallback_direct_download=True,
     ),
     Phase1WorkerSpec(
         worker_id="w08_p8c",
         wave=1,
         pods=("P8c",),
-        volume_gbs=600,
+        volume_gbs=750,
         volume_role="staging",
         preferred_ad="JkfB:PHX-AD-3",
         estimated_hours=6.5,
+        depends_on=("w06_p8a",),
+        restore_retained_item_ids=P8A_C03D1_ANCHOR_ITEM_IDS,
+        anchor_fallback_direct_download=True,
     ),
     Phase1WorkerSpec(
         worker_id="w09_p9",
         wave=1,
         pods=("P9",),
-        volume_gbs=450,
+        volume_gbs=650,
         volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-1",
+        preferred_ad="JkfB:PHX-AD-3",
         estimated_hours=4.5,
+        depends_on=("w06_p8a",),
+        restore_retained_item_ids=P8A_C03D1_ANCHOR_ITEM_IDS,
+        anchor_fallback_direct_download=True,
     ),
     Phase1WorkerSpec(
         worker_id="w10_p10a",
         wave=1,
         pods=("P10a",),
-        volume_gbs=350,
+        volume_gbs=550,
         volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-2",
+        preferred_ad="JkfB:PHX-AD-3",
         estimated_hours=4.0,
+        depends_on=("w06_p8a",),
+        restore_retained_item_ids=P8A_C03D1_ANCHOR_ITEM_IDS,
+        anchor_fallback_direct_download=True,
     ),
     Phase1WorkerSpec(
         worker_id="w11_p10b",
         wave=1,
         pods=("P10b",),
-        volume_gbs=450,
+        volume_gbs=650,
         volume_role="staging",
         preferred_ad="JkfB:PHX-AD-3",
         estimated_hours=5.0,
+        depends_on=("w06_p8a",),
+        restore_retained_item_ids=P8A_C03D1_ANCHOR_ITEM_IDS,
+        anchor_fallback_direct_download=True,
     ),
 )
+
+# 6 dedicated 32c/128GB restore-only unseen SoC (DeepSomatic + ClairS) workers (350 GB volumes)
+WAVE1_UNSEEN_SOC_SPECS: tuple[Phase1WorkerSpec, ...] = (
+    Phase1WorkerSpec(
+        worker_id="w12_soc_colo829_ilmn",
+        wave=1,
+        pods=("P6a",),
+        volume_gbs=350,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-2",
+        estimated_hours=4.0,
+        unseen_soc=True,
+        min_ram_gbs=64,
+        preferred_ram_gbs=128,
+        target_ocpus=32,
+        depends_on=("w04_p6",),
+        restore_retained_item_ids=("P6_C03D3_COLO829T_ERR2752450", "P6_C03D3_COLO829R_ERR2752449"),
+        restore_only=True,
+        arms_filter="Arm_SoC",
+        unseen_soc_mode="auto-canary",
+        unseen_soc_target_pair="COLO829_ilmn",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w13_soc_colo829_hifi",
+        wave=1,
+        pods=("P6a",),
+        volume_gbs=350,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=4.0,
+        unseen_soc=True,
+        min_ram_gbs=64,
+        preferred_ram_gbs=128,
+        target_ocpus=32,
+        depends_on=("w04_p6",),
+        restore_retained_item_ids=("P6_C15D4_COLO829_Revio_HiFi_T", "P6_C15D4_COLO829_Revio_HiFi_N"),
+        restore_only=True,
+        arms_filter="Arm_SoC",
+        unseen_soc_mode="auto-canary",
+        unseen_soc_target_pair="COLO829_hifi",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w14_soc_colo829_ont",
+        wave=1,
+        pods=("P6a",),
+        volume_gbs=350,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-1",
+        estimated_hours=4.0,
+        unseen_soc=True,
+        min_ram_gbs=64,
+        preferred_ram_gbs=128,
+        target_ocpus=32,
+        depends_on=("w04_p6",),
+        restore_retained_item_ids=("P6_C16D4_COLO829_ONT_SUP_T_PAU59949", "P6_C16D4_COLO829_ONT_SUP_N_PAU59807"),
+        restore_only=True,
+        arms_filter="Arm_SoC",
+        unseen_soc_mode="auto-canary",
+        unseen_soc_target_pair="COLO829_ont",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w15_soc_hs578t_ilmn",
+        wave=1,
+        pods=("P7",),
+        volume_gbs=350,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-2",
+        estimated_hours=4.0,
+        unseen_soc=True,
+        min_ram_gbs=64,
+        preferred_ram_gbs=128,
+        target_ocpus=32,
+        depends_on=("w05_p7",),
+        restore_retained_item_ids=("P7_C03D4_Hs578_Tumor_Illumina", "P7_C03D4_Hs578_Normal_Illumina"),
+        restore_only=True,
+        arms_filter="Arm_SoC",
+        unseen_soc_mode="auto-canary",
+        unseen_soc_target_pair="HS578T_ilmn",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w16_soc_hs578t_hifi",
+        wave=1,
+        pods=("P7",),
+        volume_gbs=350,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=4.0,
+        unseen_soc=True,
+        min_ram_gbs=64,
+        preferred_ram_gbs=128,
+        target_ocpus=32,
+        depends_on=("w05_p7",),
+        restore_retained_item_ids=("P7_HPC8a_Hs578_Tumor_HiFi", "P7_HPC8a_Hs578_Normal_HiFi"),
+        restore_only=True,
+        arms_filter="Arm_SoC",
+        unseen_soc_mode="auto-canary",
+        unseen_soc_target_pair="HS578T_hifi",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w17_soc_hs578t_ont",
+        wave=1,
+        pods=("P7",),
+        volume_gbs=350,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-1",
+        estimated_hours=4.0,
+        unseen_soc=True,
+        min_ram_gbs=64,
+        preferred_ram_gbs=128,
+        target_ocpus=32,
+        depends_on=("w05_p7",),
+        restore_retained_item_ids=("P7_HPC9b_Hs578_Tumor_ONT", "P7_HPC9b_Hs578_Normal_ONT"),
+        restore_only=True,
+        arms_filter="Arm_SoC",
+        unseen_soc_mode="auto-canary",
+        unseen_soc_target_pair="HS578T_ont",
+        skip_bulk_cram_drain=True,
+    ),
+)
+
+# 5 dedicated 16c/128GB restore-only selective full-autosome Arm A (VarDictJava v1.8.3) workers (300 GB volumes)
+WAVE1_SELECTIVE_ARM_A_SPECS: tuple[Phase1WorkerSpec, ...] = (
+    Phase1WorkerSpec(
+        worker_id="w18_arma_c08d4",
+        wave=1,
+        pods=("P3",),
+        volume_gbs=300,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-2",
+        estimated_hours=5.0,
+        min_ram_gbs=32,
+        preferred_ram_gbs=128,
+        target_ocpus=16,
+        depends_on=("w01_pilot",),
+        restore_retained_item_ids=("P3_C08D4_HG002_2x250_bam", "P3_C08D4_HG002_2x250_bai"),
+        restore_only=True,
+        arms_filter="Arm_A",
+        selective_arm_a_dataset="C08-D4",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w19_arma_c03d1",
+        wave=1,
+        pods=("P8a",),
+        volume_gbs=300,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=5.0,
+        min_ram_gbs=32,
+        preferred_ram_gbs=128,
+        target_ocpus=16,
+        depends_on=("w06_p8a",),
+        restore_retained_item_ids=P8A_C03D1_ANCHOR_ITEM_IDS,
+        restore_only=True,
+        arms_filter="Arm_A",
+        selective_arm_a_dataset="C03-D1",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w20_arma_c03d2",
+        wave=1,
+        pods=("P5a",),
+        volume_gbs=300,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-1",
+        estimated_hours=5.0,
+        min_ram_gbs=32,
+        preferred_ram_gbs=128,
+        target_ocpus=16,
+        depends_on=("w03_p5",),
+        restore_retained_item_ids=("P5_C03D2_HCC1395_WGS_IL_T_1", "P5_C03D2_HCC1395_WGS_IL_N_1"),
+        restore_only=True,
+        arms_filter="Arm_A",
+        selective_arm_a_dataset="C03-D2",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w21_arma_c03d3",
+        wave=1,
+        pods=("P6a",),
+        volume_gbs=300,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-2",
+        estimated_hours=5.0,
+        min_ram_gbs=32,
+        preferred_ram_gbs=128,
+        target_ocpus=16,
+        depends_on=("w04_p6",),
+        restore_retained_item_ids=("P6_C03D3_COLO829T_ERR2752450", "P6_C03D3_COLO829R_ERR2752449"),
+        restore_only=True,
+        arms_filter="Arm_A",
+        selective_arm_a_dataset="C03-D3",
+        skip_bulk_cram_drain=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w22_arma_c03d4",
+        wave=1,
+        pods=("P7",),
+        volume_gbs=300,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=5.0,
+        min_ram_gbs=32,
+        preferred_ram_gbs=128,
+        target_ocpus=16,
+        depends_on=("w05_p7",),
+        restore_retained_item_ids=("P7_C03D4_Hs578_Tumor_Illumina", "P7_C03D4_Hs578_Normal_Illumina"),
+        restore_only=True,
+        arms_filter="Arm_A",
+        selective_arm_a_dataset="C03-D4",
+        skip_bulk_cram_drain=True,
+    ),
+)
+
+# Full Wave-1 execution DAG: 12 Core + 6 Unseen SoC + 5 Selective Arm A = 23 specs
+WAVE1_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
+    *WAVE1_CORE_WORKER_SPECS,
+    *WAVE1_UNSEEN_SOC_SPECS,
+    *WAVE1_SELECTIVE_ARM_A_SPECS,
+)
+
+
+def build_phase2_rerun_worker_specs(
+    engine_tag: str,
+    *,
+    preferred_ad: str = "JkfB:PHX-AD-3",
+) -> tuple[Phase1WorkerSpec, ...]:
+    """Build 8 parallel 16c/128GB `restore-only` Phase-2 rerun workers covering all 16 compute pods."""
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(engine_tag or "rerun")).strip("_") or "rerun"
+    pod_groups: tuple[tuple[str, ...], ...] = (
+        ("P1", "P2"),
+        ("P3", "P4a"),
+        ("P4b", "P5a"),
+        ("P5b", "P6a"),
+        ("P6b", "P7"),
+        ("P8a", "P8b"),
+        ("P8c", "P9"),
+        ("P10a", "P10b"),
+    )
+    ad_cycle = (preferred_ad, *[a for a in PHOENIX_ADS if a != preferred_ad])
+    specs: list[Phase1WorkerSpec] = []
+    for idx, pods in enumerate(pod_groups, start=1):
+        specs.append(
+            Phase1WorkerSpec(
+                worker_id=f"r{idx:02d}_{safe_tag}_{pods[0].lower()}_{pods[-1].lower()}",
+                wave=2,
+                pods=pods,
+                volume_gbs=450,
+                volume_role="staging",
+                preferred_ad=ad_cycle[(idx - 1) % len(ad_cycle)],
+                estimated_hours=4.0,
+                unseen_soc=False,
+                min_ram_gbs=32,
+                preferred_ram_gbs=128,
+                target_ocpus=16,
+                restore_only=True,
+                skip_bulk_cram_drain=True,
+            )
+        )
+    return tuple(specs)
+
+
+def can_launch_rc2_under_headroom(
+    spend_ledger: OciSpendLedger,
+    *,
+    headroom_gate_usd: float = RC2_HEADROOM_GATE_USD,
+) -> tuple[bool, float]:
+    """Return `(allowed, effective_spent_usd)` enforcing `< $185.00` headroom gate before `v2.0.0-rc2`."""
+    summary = spend_ledger.summary()
+    eff_usd = float(summary.get("effective_spent_usd", 0.0))
+    return (eff_usd < float(headroom_gate_usd), round(eff_usd, 4))
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -462,18 +816,20 @@ def build_preemptible_worker_candidates(
     *,
     active_ocpus_by_ad_shape: Mapping[tuple[str, str], int] | None = None,
     allowed_ads: Sequence[str] | None = None,
-    min_ram_gbs: int = 96,
+    target_ocpus: int = 16,
+    min_ram_gbs: int = 128,
     hard_min_ram_gbs: int = 16,
     max_ocpu_cap: int | None = None,
     max_mem_cap_gbs: int | None = None,
+    prefer_same_ad: bool = False,
     preemptible_only: bool = PREEMPTIBLE_ONLY_DEFAULT,
 ) -> list[tuple[str, str, int, int, bool]]:
     """
     Build strictly Preemptible (`preemptible=True`) `(shape, ad, ocpus, memory_gbs, preemptible)`
-    candidates across a 4-rung adaptive parallel Spot sizing ladder (`full-AD -> 7 OCPU/56 GB ->
-    4 OCPU/32 GB -> 2 OCPU/16 GB`), ordered per rung by shape (`E5.Flex -> Standard3.Flex ->
-    E3.Flex`) and AD (`preferred_ad` first, then remaining Phoenix ADs), subtracting already-active
-    OCPUs in `(ad, shape)` so multiple parallel Spot workers pack cleanly inside every AD/shape pool.
+    candidates decoupling PAYG AD quotas (`83 E5 / 62 Std3 / 100 E3`) from per-worker Rung-1 caps
+    (`16c/128GB` standard; `32c/128GB` for `w00_p1_ablator` and unseen SoC), stepping down across
+    `16 -> 8 -> 4 -> 2` (or `32 -> 16 -> 8 -> 4 -> 2`). When `prefer_same_ad=True`, exhausts all 3
+    shapes in `preferred_ad` (`head_ad`) per rung before spilling cross-AD.
     """
     if not preemptible_only:
         raise ValueError("Major compute workers require preemptible_only=True (Spot/Preemptible enforced)")
@@ -489,39 +845,72 @@ def build_preemptible_worker_candidates(
         if ad not in ordered_ads:
             ordered_ads.append(ad)
 
+    req_ocpus = max(2, int(target_ocpus))
+    req_ram = max(16, int(min_ram_gbs))
+    if req_ocpus >= 32:
+        rungs: tuple[tuple[int, int, int], ...] = (
+            (32, req_ram, 16),
+            (16, req_ram, 8),
+            (8, 64, 8),
+            (4, 32, 4),
+            (2, 16, 2),
+        )
+    else:
+        rungs = (
+            (req_ocpus, req_ram, min(8, req_ocpus)),
+            (8, 64, 8),
+            (4, 32, 4),
+            (2, 16, 2),
+        )
+
+    valid_shapes = [
+        (shape, max_ocpus, max_mem, min_ocpus)
+        for shape, max_ocpus, max_mem, min_ocpus in _PER_AD_SHAPE_SPECS
+        if OCI_SHAPE_PRICING.get(shape) is None or OCI_SHAPE_PRICING[shape].supports_preemptible
+    ]
+
     candidates: list[tuple[str, str, int, int, bool]] = []
     seen: set[tuple[str, str, int, int]] = set()
-    for rung_ocpus, rung_mem, rung_min_avail in _PREEMPTIBLE_SIZING_RUNGS:
-        for shape, max_ocpus, default_mem, min_ocpus in _PER_AD_SHAPE_SPECS:
+    for rung_ocpus, rung_mem, rung_min_avail in rungs:
+        pairs = (
+            [(ad, sh_spec) for ad in ordered_ads for sh_spec in valid_shapes]
+            if prefer_same_ad
+            else [(ad, sh_spec) for sh_spec in valid_shapes for ad in ordered_ads]
+        )
+        for ad, (shape, max_ocpus, max_shape_mem, min_ocpus) in pairs:
             pricing = OCI_SHAPE_PRICING.get(shape)
-            if pricing is not None and not pricing.supports_preemptible:
+            used = int(usage.get((ad, shape), 0))
+            avail = max_ocpus - used
+            if avail < max(min_ocpus, rung_min_avail):
                 continue
-            for ad in ordered_ads:
-                used = int(usage.get((ad, shape), 0))
-                avail = max_ocpus - used
-                if avail < max(min_ocpus, rung_min_avail):
-                    continue
-                if rung_ocpus is None:
-                    eff_ocpus = avail
-                    eff_mem = min(eff_ocpus * 16, max(min_ram_gbs, min(default_mem, avail * 8)))
-                else:
-                    eff_ocpus = min(avail, rung_ocpus)
-                    eff_mem = int(rung_mem or max(16, eff_ocpus * 8))
-                if max_ocpu_cap is not None and eff_ocpus > int(max_ocpu_cap):
-                    continue
-                if max_mem_cap_gbs is not None and eff_mem > int(max_mem_cap_gbs):
-                    eff_mem = min(eff_mem, int(max_mem_cap_gbs))
-                if pricing is not None:
-                    eff_mem = min(eff_mem, pricing.max_mem_gbs_per_ad)
-                eff_mem = max(eff_ocpus * 2, eff_mem)
-                if eff_mem < int(hard_min_ram_gbs):
-                    continue
-                key = (shape, ad, eff_ocpus, eff_mem)
-                if key in seen:
-                    continue
-                seen.add(key)
-                candidates.append((shape, ad, eff_ocpus, eff_mem, True))
+            eff_ocpus = min(avail, rung_ocpus)
+            eff_mem = min(eff_ocpus * 16, int(rung_mem or max(16, eff_ocpus * 8)))
+            if max_ocpu_cap is not None and eff_ocpus > int(max_ocpu_cap):
+                continue
+            if max_mem_cap_gbs is not None and eff_mem > int(max_mem_cap_gbs):
+                eff_mem = min(eff_mem, int(max_mem_cap_gbs))
+            if pricing is not None:
+                eff_mem = min(eff_mem, pricing.max_mem_gbs_per_ad)
+            eff_mem = min(eff_mem, max_shape_mem)
+            eff_mem = max(eff_ocpus * 2, eff_mem)
+            if eff_mem < int(hard_min_ram_gbs):
+                continue
+            key = (shape, ad, eff_ocpus, eff_mem)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append((shape, ad, eff_ocpus, eff_mem, True))
     return candidates
+
+
+def _extracted_ref_archives_present(oci_prestage: Path) -> tuple[bool, bool]:
+    ref_dir = oci_prestage / "static" / "ref"
+    hs37d5_ready = (ref_dir / "hs37d5.fa").is_file() and (ref_dir / "hs37d5.fa.fai").is_file()
+    sist_base = ref_dir / "GRCh38.d1.vd1_plus_IS_decoys.fa"
+    sist_ready = sist_base.is_file() and all(
+        (ref_dir / f"{sist_base.name}{ext}").is_file() for ext in APPEND_DECOYS_SIDECARS
+    )
+    return hs37d5_ready, sist_ready
 
 
 def build_oci_remapped_manifest(
@@ -530,13 +919,20 @@ def build_oci_remapped_manifest(
     *,
     pending_p1_only: bool = False,
     local_cache_dir_for_p1: Path | str | None = None,
+    skip_extracted_raw_ref_archives: bool | None = None,
 ) -> dict[str, Any]:
     """
     Build an OCI-ready copy of `plane0_pods_manifest.json`:
     - Remaps `references` to `<oci_cache_dir>/prestage/static/ref/...`
-    - Rewrites `P0` `INPLACE_SYMLINK` items to point to their Drive-restored `prestage/<dest>` paths
-    - Rewrites `P3_C08D4_HG002_2x250_{bam,bai}` to `STATIC_DOWNLOAD` from public GIAB S3
-    - Optionally filters `P1` down to ONLY pending `P1_tail` items absent from `local_cache_dir_for_p1`
+    - Remaps all 7 `P0_SEQC2_<PANEL>_hg38_bed` `source_path`s to `$OCI_PRESTAGE/static/truth/SEQC2_<PANEL>_hg19.bed`
+    - Appends `https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/...` fallbacks to all single-URL `giab.s3` items
+    - Rewrites `P0` `INPLACE_SYMLINK` items to Drive-backed `STATIC_DOWNLOAD` (`urls=[]`)
+    - Rewrites all 7 `P1` `INPLACE_SYMLINK` items to Drive-backed `STATIC_DOWNLOAD` when `pending_p1_only=False`
+      (and drops them when `pending_p1_only=True`)
+    - Rewrites `P3_C08D4_HG002_2x250_{bam,bai}` to `STATIC_DOWNLOAD` from public GIAB S3 with exact byte sizes
+      (`130_770_531_934` / `9_451_360`)
+    - Skips `P0_hs37d5_fa_gz` and `P0_AccuGenomics_SIST_REFS_zip` when extracted FASTAs+indexes already exist
+      (or when `skip_extracted_raw_ref_archives=True`)
     - Sets `min_free_gb = 25.0` and removes `blackout_window_local`
     """
     oci_root, oci_prestage = resolve_cache_paths(oci_cache_dir)
@@ -545,6 +941,13 @@ def build_oci_remapped_manifest(
     out["references"] = _remap_and_sanitize_oci_references(raw.get("references") or {}, oci_prestage)
     out["min_free_gb"] = 25.0
     out.pop("blackout_window_local", None)
+
+    if skip_extracted_raw_ref_archives is True:
+        skip_hs37d5_gz, skip_sist_zip = True, True
+    elif skip_extracted_raw_ref_archives is False:
+        skip_hs37d5_gz, skip_sist_zip = False, False
+    else:
+        skip_hs37d5_gz, skip_sist_zip = _extracted_ref_archives_present(oci_prestage)
 
     local_prestage: Path | None = None
     if pending_p1_only and local_cache_dir_for_p1 is not None:
@@ -556,18 +959,49 @@ def build_oci_remapped_manifest(
         iid = str(it.get("id") or "")
         pod_id = str(it.get("pod_id") or "")
         dest_rel = str(it.get("dest") or "").lstrip("/")
+        recipe = str(it.get("transform_recipe") or "")
+
+        if iid == "P0_hs37d5_fa_gz" and skip_hs37d5_gz:
+            continue
+        if iid == "P0_AccuGenomics_SIST_REFS_zip" and skip_sist_zip:
+            continue
+
+        m_seqc2 = _SEQC2_HG38_BED_ID_RE.match(iid)
+        if m_seqc2 is not None:
+            panel = m_seqc2.group(1)
+            it["source_path"] = str(oci_prestage / "static" / "truth" / f"SEQC2_{panel}_hg19.bed")
 
         if iid in _HG002_2X250_GIAB_S3_URLS:
             it["transform_recipe"] = "STATIC_DOWNLOAD"
             it["urls"] = list(_HG002_2X250_GIAB_S3_URLS[iid])
             it.pop("source_path", None)
+            if iid in _HG002_2X250_EXACT_BYTES:
+                est_dest, est_tmp = _HG002_2X250_EXACT_BYTES[iid]
+                it["est_dest_bytes"] = est_dest
+                it["est_tmp_bytes"] = est_tmp
+
+        urls = list(it.get("urls") or [])
+        if len(urls) == 1 and str(urls[0]).startswith(_GIAB_S3_PREFIX):
+            rel_giab = str(urls[0])[len(_GIAB_S3_PREFIX) :]
+            it["urls"] = [urls[0], f"{_GIAB_NCBI_MIRROR_PREFIX}{rel_giab}"]
+
+        if iid in _HG002_2X250_GIAB_S3_URLS:
             new_items.append(it)
             continue
 
-        if pod_id == "P0" and str(it.get("transform_recipe") or "") == "INPLACE_SYMLINK" and dest_rel:
+        if pod_id == "P0" and recipe == "INPLACE_SYMLINK" and dest_rel:
             # Restored as a real file on OCI from Drive or NCBI/GIAB S3; rewrite to STATIC_DOWNLOAD
             # so `_is_item_already_staged` recognizes the materialized regular file without replacing
             # it with a broken self-symlink loop.
+            it["transform_recipe"] = "STATIC_DOWNLOAD"
+            it["urls"] = []
+            it.pop("source_path", None)
+            new_items.append(it)
+            continue
+
+        if pod_id == "P1" and recipe == "INPLACE_SYMLINK":
+            if pending_p1_only:
+                continue
             it["transform_recipe"] = "STATIC_DOWNLOAD"
             it["urls"] = []
             it.pop("source_path", None)
@@ -741,6 +1175,29 @@ def ensure_local_gate_g_and_seed_drive_bootstrap(
     try:
         with tarfile.open(tar_path, mode="w") as tf:
             tf.add(vt_bin, arcname="cargo-target/release/vardictrust")
+            gate_g_candidates = (
+                vt_bin.parent / "vardictrust-gate-g",
+                cache_root / "cargo-target" / "release" / "vardictrust-gate-g",
+                rr / "target" / "release" / "vardictrust-gate-g",
+            )
+            for gg_bin in gate_g_candidates:
+                if gg_bin.is_file():
+                    tf.add(gg_bin, arcname="cargo-target/release/vardictrust-gate-g")
+                    break
+            ablator_candidates = (
+                vt_bin.parent / "rust_ablator",
+                cache_root / "cargo-target" / "release" / "rust_ablator",
+                rr / "benchmarks" / "clinical-v2-study" / "rust_ablator" / "target" / "release" / "rust_ablator",
+                rr / "target" / "release" / "rust_ablator",
+            )
+            for ab_bin in ablator_candidates:
+                if ab_bin.is_file():
+                    tf.add(ab_bin, arcname="cargo-target/release/rust_ablator")
+                    break
+            for log_name in ("gate_g_locked.json", "engine_capabilities.json"):
+                lp = cache_root / "logs" / log_name
+                if lp.is_file():
+                    tf.add(lp, arcname=f"logs/{log_name}")
             pb_dir = cache_root / "perf_budget_issue185"
             if pb_dir.is_dir():
                 for sub_name in ("perf_budget_result.json", "baseline", "candidate"):
@@ -863,6 +1320,16 @@ def _build_bind_mount_volume_script(
     *,
     format_ext4: bool,
 ) -> str:
+    """
+    Mount the Block Volume directly onto `$STUDY_CACHE_DIR` as a single `vfsmount` (zero `EXDEV`
+    on `os.replace(tmp -> prestage)` and accurate `statvfs` on `prestage_dir`):
+      1. Stop `docker.socket` + `docker.service` and lazy-unmount any existing tmpfs at `$CACHE/xdg_config/rclone`.
+      2. Mount `$DEV` temporarily at `$VOL_MNT` and `rsync -a --exclude xdg_config/rclone` any missing
+         boot-disk envs (`conda-cli`, `conda-truvari`, `conda-clair3`, `venv`) onto `$VOL_MNT`.
+      3. `umount "$VOL_MNT"` and mount `$DEV` directly onto `$CACHE`.
+      4. Recreate `16 MiB` `0700` RAM `tmpfs` at `$CACHE/xdg_config/rclone`, ensure `$CACHE/docker-data-root`
+         is `root:root` (NEVER `chown -R`!), and restart Docker.
+    """
     vol_mnt = f"/mnt/media_backups/oci_volumes/{worker_id}"
     vol_lbl = f"vt_{worker_id}"[:16]
     q_mnt = shlex.quote(vol_mnt)
@@ -870,14 +1337,6 @@ def _build_bind_mount_volume_script(
     q_lbl = shlex.quote(vol_lbl)
     q_cache = shlex.quote(PHASE1_REMOTE_CACHE_DIR)
     fmt_line = f'sudo mkfs.ext4 -F -m 0 -L {q_lbl} "$DEV"\n' if format_ext4 else ""
-    subdirs = ("prestage", "runs", "goldens", "tmp", "docker-data-root", "ncbi", "hts_ref_cache")
-    bind_lines = "\n".join(
-        [
-            f'mkdir -p "$VOL_MNT/{sd}" "$CACHE/{sd}"\n'
-            f'mountpoint -q "$CACHE/{sd}" || sudo mount --bind "$VOL_MNT/{sd}" "$CACHE/{sd}"'
-            for sd in subdirs
-        ]
-    )
     return (
         "set -euo pipefail\n"
         f"VOL_MNT={q_mnt}\n"
@@ -899,17 +1358,98 @@ def _build_bind_mount_volume_script(
         '  sleep 1\n'
         'done\n'
         'test -n "$DEV" && test -b "$DEV"\n'
+        'sudo systemctl stop docker.socket docker.service 2>/dev/null || true\n'
+        'sudo umount -l "$CACHE/xdg_config/rclone" 2>/dev/null || true\n'
         f"{fmt_line}"
-        'sudo mkdir -p "$VOL_MNT"\n'
-        'mountpoint -q "$VOL_MNT" || sudo mount "$DEV" "$VOL_MNT"\n'
-        'sudo chown ubuntu:ubuntu "$VOL_MNT"\n'
-        'sudo systemctl stop docker 2>/dev/null || true\n'
-        f"{bind_lines}\n"
-        'sudo chown -R ubuntu:ubuntu "$VOL_MNT" "$CACHE/logs" 2>/dev/null || true\n'
-        'sudo systemctl start docker 2>/dev/null || true\n'
+        'sudo mkdir -p "$VOL_MNT" "$CACHE"\n'
+        'if ! mountpoint -q "$CACHE"; then\n'
+        '  mountpoint -q "$VOL_MNT" || sudo mount "$DEV" "$VOL_MNT"\n'
+        '  sudo chown ubuntu:ubuntu "$VOL_MNT"\n'
+        '  for _env in conda-cli conda-truvari conda-clair3 venv; do\n'
+        '    if [ -d "$CACHE/$_env" ] && [ ! -d "$VOL_MNT/$_env" ]; then\n'
+        '      rsync -a --exclude xdg_config/rclone "$CACHE/$_env/" "$VOL_MNT/$_env/"\n'
+        '    fi\n'
+        '  done\n'
+        '  sudo umount "$VOL_MNT"\n'
+        '  sudo mount "$DEV" "$CACHE"\n'
+        'fi\n'
+        'sudo chown ubuntu:ubuntu "$CACHE"\n'
+        'mkdir -p "$CACHE/prestage" "$CACHE/runs" "$CACHE/goldens" "$CACHE/tmp" "$CACHE/logs" "$CACHE/ncbi" "$CACHE/hts_ref_cache" "$CACHE/xdg_config/rclone"\n'
+        'sudo mkdir -p "$CACHE/docker-data-root"\n'
+        'sudo chown root:root "$CACHE/docker-data-root"\n'
+        'mountpoint -q "$CACHE/xdg_config/rclone" || sudo mount -t tmpfs -o size=16m,mode=0700,uid=$(id -u ubuntu),gid=$(id -g ubuntu) tmpfs "$CACHE/xdg_config/rclone"\n'
+        'sudo systemctl start docker.socket docker.service 2>/dev/null || sudo systemctl start docker 2>/dev/null || true\n'
         'find "$CACHE/prestage" -type f \\( -name "*.part*" -o -name "*.aria2" \\) -delete 2>/dev/null || true\n'
         'rm -rf "$CACHE/prestage/tmp/"* 2>/dev/null || true\n'
         'echo "BIND_MOUNT_OK"\n'
+    )
+
+
+def _build_unmount_volume_script(worker_id: str) -> str:
+    """Stop worker + Docker cleanly and unmount tmpfs + single-vfsmount `$CACHE` before detach."""
+    q_cache = shlex.quote(PHASE1_REMOTE_CACHE_DIR)
+    q_wid = shlex.quote(worker_id)
+    return (
+        "set -euo pipefail\n"
+        f"CACHE={q_cache}\n"
+        f"WORKER_ID={q_wid}\n"
+        "sudo systemctl stop vardictrust-phase1-worker.service 2>/dev/null || true\n"
+        "sudo systemctl stop docker.socket docker.service 2>/dev/null || true\n"
+        "sync\n"
+        'if mountpoint -q "$CACHE/xdg_config/rclone" && mountpoint -q "$CACHE"; then\n'
+        '  sudo umount "$CACHE/xdg_config/rclone" && sudo umount "$CACHE"\n'
+        "else\n"
+        '  if mountpoint -q "$CACHE/xdg_config/rclone"; then sudo umount "$CACHE/xdg_config/rclone"; fi\n'
+        '  if mountpoint -q "$CACHE"; then sudo umount "$CACHE"; fi\n'
+        "fi\n"
+        'echo "UNMOUNT_OK:${WORKER_ID}"\n'
+    )
+
+
+def _build_post_sync_env_bootstrap_script() -> str:
+    """
+    Post-sync worker environment bootstrap:
+      1. `uv sync --project "$REPO" --frozen --no-install-project` into `$CACHE/venv`
+      2. `micromamba install -y -p "$CACHE/conda-cli"` filtering out `aardvark` (preserving v1.3.0 symlink)
+      3. `micromamba create/install -y -p "$CACHE/conda-clair3" -f "$REPO/env/study-clair3.yml"`
+    """
+    q_cache = shlex.quote(PHASE1_REMOTE_CACHE_DIR)
+    q_repo = shlex.quote(PHASE1_REMOTE_REPO_STUDY_DIR)
+    return (
+        "set -euo pipefail\n"
+        f"CACHE={q_cache}\n"
+        f"REPO={q_repo}\n"
+        'export PATH="$CACHE/venv/bin:$CACHE/conda-cli/bin:$CACHE/conda-clair3/bin:/opt/vardictrust/bin:/opt/vardictrust/oci-venv/bin:$HOME/.local/bin:$PATH"\n'
+        'export UV_PROJECT_ENVIRONMENT="$CACHE/venv"\n'
+        'if command -v uv >/dev/null 2>&1 && [ -f "$REPO/pyproject.toml" ]; then\n'
+        '  uv sync --project "$REPO" --frozen --no-install-project\n'
+        "fi\n"
+        'MM_BIN="$(command -v micromamba || true)"\n'
+        'if [ -n "$MM_BIN" ] && [ -f "$REPO/env/study-cli-tools.yml" ]; then\n'
+        '  AARDVARK_LINK=""\n'
+        '  if [ -L "$CACHE/conda-cli/bin/aardvark" ]; then\n'
+        '    AARDVARK_LINK="$(readlink -f "$CACHE/conda-cli/bin/aardvark")"\n'
+        "  fi\n"
+        '  FILTERED_YML="$CACHE/tmp/study-cli-tools.no-aardvark.yml"\n'
+        '  grep -v -E "^[[:space:]]*-[[:space:]]*aardvark([[:space:]=<>!]|$)" "$REPO/env/study-cli-tools.yml" > "$FILTERED_YML"\n'
+        '  if [ -d "$CACHE/conda-cli" ]; then\n'
+        '    "$MM_BIN" install -y -p "$CACHE/conda-cli" -f "$FILTERED_YML"\n'
+        "  else\n"
+        '    "$MM_BIN" create -y -p "$CACHE/conda-cli" -f "$FILTERED_YML"\n'
+        "  fi\n"
+        '  rm -f "$FILTERED_YML"\n'
+        '  if [ -n "$AARDVARK_LINK" ] && [ -x "$AARDVARK_LINK" ]; then\n'
+        '    ln -sf "$AARDVARK_LINK" "$CACHE/conda-cli/bin/aardvark"\n'
+        "  fi\n"
+        "fi\n"
+        'if [ -n "$MM_BIN" ] && [ -f "$REPO/env/study-clair3.yml" ]; then\n'
+        '  if [ -d "$CACHE/conda-clair3" ]; then\n'
+        '    "$MM_BIN" install -y -p "$CACHE/conda-clair3" -f "$REPO/env/study-clair3.yml"\n'
+        "  else\n"
+        '    "$MM_BIN" create -y -p "$CACHE/conda-clair3" -f "$REPO/env/study-clair3.yml"\n'
+        "  fi\n"
+        "fi\n"
+        'echo "POST_SYNC_ENV_OK"\n'
     )
 
 
@@ -922,13 +1462,15 @@ def _render_p0_bootstrap_worker_script(remote: str, remote_prefix: str) -> str:
 set -euo pipefail
 export STUDY_CACHE_DIR="{PHASE1_REMOTE_CACHE_DIR}"
 export PYTHONPATH="{PHASE1_REMOTE_REPO_STUDY_DIR}"
-export PATH="$STUDY_CACHE_DIR/conda-cli/bin:$STUDY_CACHE_DIR/oci-venv/bin:/opt/vardictrust/bin:$PATH"
+export PATH="$STUDY_CACHE_DIR/venv/bin:$STUDY_CACHE_DIR/conda-cli/bin:$STUDY_CACHE_DIR/conda-clair3/bin:$STUDY_CACHE_DIR/VarDictJava/build/install/VarDict/bin:$STUDY_CACHE_DIR/VarDictJava/VarDict:/opt/vardictrust/bin:/opt/vardictrust/oci-venv/bin:$PATH"
 export RCLONE_CONFIG="{REMOTE_TMPFS_RCLONE_CONF}"
 export VARDICTRUST_CLOUD_BURST=1
 export SKIP_BLACKOUT=1
 export STUDY_OCI_PATH_OVERRIDE=1
 export TMPDIR="$STUDY_CACHE_DIR/tmp"
 export RTG_TALKBACK=false
+PY="$STUDY_CACHE_DIR/venv/bin/python"
+[ -x "$PY" ] || PY="$STUDY_CACHE_DIR/conda-cli/bin/python"
 STATUS_FILE="$STUDY_CACHE_DIR/logs/phase1_worker_status.json"
 REMOTE={shlex.quote(remote)}
 PREFIX={shlex.quote(pfx)}
@@ -936,7 +1478,7 @@ PREFIX={shlex.quote(pfx)}
 write_status() {{
   local st="$1"
   local detail="$2"
-  "$STUDY_CACHE_DIR/conda-cli/bin/python" - "$STATUS_FILE" "$st" "$detail" <<'PY'
+  "$PY" - "$STATUS_FILE" "$st" "$detail" <<'PY'
 import json, os, sys, time
 p, st, detail = sys.argv[1:4]
 tmp = p + ".tmp"
@@ -955,8 +1497,12 @@ rclone copyto --config "$RCLONE_CONFIG" "${{REMOTE}}:${{PREFIX}}/{PHASE1_BOOTSTR
 zstd -d -f "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst" -o "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar"
 tar -xf "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar" -C "$STUDY_CACHE_DIR"
 rm -f "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst" "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar"
-chmod 0755 "$STUDY_CACHE_DIR/cargo-target/release/vardictrust"
-ln -sf "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" /opt/vardictrust/bin/vardictrust 2>/dev/null || true
+for _bin in vardictrust vardictrust-gate-g rust_ablator; do
+  if [ -f "$STUDY_CACHE_DIR/cargo-target/release/$_bin" ]; then
+    chmod 0755 "$STUDY_CACHE_DIR/cargo-target/release/$_bin"
+    ln -sf "$STUDY_CACHE_DIR/cargo-target/release/$_bin" "/opt/vardictrust/bin/$_bin" 2>/dev/null || true
+  fi
+done
 
 rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/prestage/static" "$STUDY_CACHE_DIR/prestage/static"
 rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/ncbi/public/refseq" "$STUDY_CACHE_DIR/ncbi/public/refseq" 2>/dev/null || true
@@ -975,7 +1521,7 @@ if [ ! -s "$REF_DIR/GRCh38.d1.vd1.fa" ]; then
     aria2c -c -x 8 -s 8 -d "$REF_DIR/.ext_d1_fa" -o GRCh38.d1.vd1.fa.download {shlex.quote(d1["fasta_archive_url"])}
   fi
   echo {shlex.quote(f'{d1["fasta_archive_sha256"]}  GRCh38.d1.vd1.fa.download')} | (cd "$REF_DIR/.ext_d1_fa" && sha256sum -c -)
-  "$STUDY_CACHE_DIR/conda-cli/bin/python" - "$REF_DIR/.ext_d1_fa/GRCh38.d1.vd1.fa.download" "$REF_DIR/.ext_d1_fa" "$REF_DIR/GRCh38.d1.vd1.fa" <<'PY'
+  "$PY" - "$REF_DIR/.ext_d1_fa/GRCh38.d1.vd1.fa.download" "$REF_DIR/.ext_d1_fa" "$REF_DIR/GRCh38.d1.vd1.fa" <<'PY'
 import os, shutil, sys
 from pathlib import Path
 from lib.modal_plane0_burst import _resolve_downloaded_d1vd1_fasta
@@ -1029,7 +1575,7 @@ for fa in "$REF_DIR/GRCh38.d1.vd1.fa" "$REF_DIR/GRCh38.d1.vd1_plus_IS_decoys.fa"
 done
 
 write_status "RUNNING" "materializing_p0_350_static_truths"
-"$STUDY_CACHE_DIR/conda-cli/bin/python" "{PHASE1_REMOTE_REPO_STUDY_DIR}/scripts/plane0_conveyor.py" run-worker \\
+"$PY" "{PHASE1_REMOTE_REPO_STUDY_DIR}/scripts/plane0_conveyor.py" run-worker \\
   --cache-dir "$STUDY_CACHE_DIR" \\
   --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" \\
   --min-free-gb 20 \\
@@ -1053,15 +1599,171 @@ def _render_chain_worker_script(
 ) -> str:
     pfx = remote_prefix.strip("/")
     pods_csv = " ".join(spec.pods)
+    q_tag = shlex.quote(engine_tag)
+
     docker_pull_block = (
-        f"write_status RUNNING pulling_unseen_soc_containers\n"
+        "write_status RUNNING pulling_unseen_soc_containers\n"
         f"docker pull {shlex.quote(PINNED_OCI_CONTAINER_IMAGES['deepsomatic'])}\n"
         f"docker pull {shlex.quote(PINNED_OCI_CONTAINER_IMAGES['clairs'])}\n"
         if spec.unseen_soc
         else ""
     )
+
+    # Restore Drive-backed retained items (P1->P2/P3 retained, P8a C03-D1 anchor, SoC/Arm A targets)
+    restore_retained_block = ""
+    if spec.restore_retained_item_ids:
+        ids_json = shlex.quote(json.dumps(list(spec.restore_retained_item_ids)))
+        fallback_flag = "1" if spec.anchor_fallback_direct_download else "0"
+        restore_retained_block = f"""
+write_status "RUNNING" "restoring_retained_items_from_drive"
+"$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" "$REMOTE" "$PREFIX" "$RCLONE_CONFIG" {ids_json} {fallback_flag} <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+mf_p, cache_s, rem, pfx, conf, ids_raw, allow_fb = sys.argv[1:8]
+target_ids = set(json.loads(ids_raw))
+mf = json.loads(Path(mf_p).read_text(encoding="utf-8"))
+prestage = Path(cache_s) / "prestage"
+for it in mf.get("items") or []:
+    iid = str(it.get("id") or "")
+    if iid not in target_ids:
+        continue
+    dest_rel = str(it.get("dest") or "").lstrip("/")
+    if not dest_rel:
+        continue
+    rels = [dest_rel]
+    if dest_rel.endswith(".cram"):
+        rels.append(dest_rel + ".crai")
+    elif dest_rel.endswith(".bam"):
+        rels.append(dest_rel + ".bai")
+    for rel in rels:
+        dst = prestage / rel
+        if dst.is_file() and dst.stat().st_size > 0:
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            ["rclone", "copyto", "--config", conf, f"{{rem}}:{{pfx}}/prestage/{{rel}}", str(dst)],
+            check=False,
+        )
+        if res.returncode != 0 and allow_fb != "1":
+            # Allow plane0_conveyor to materialize if not yet archived on Drive
+            pass
+PY
+"""
+
+    compute_extra_flags: list[str] = []
+    if spec.unseen_soc:
+        if spec.unseen_soc_mode:
+            compute_extra_flags.extend(["--unseen-soc-mode", shlex.quote(spec.unseen_soc_mode)])
+    else:
+        compute_extra_flags.append("--no-unseen-soc")
+    if spec.arms_filter:
+        compute_extra_flags.extend(["--arms", shlex.quote(spec.arms_filter)])
+    drive_archive_mode = "restore-only" if spec.restore_only else "off"
+    compute_extra_str = (" " + " ".join(compute_extra_flags)) if compute_extra_flags else ""
+
+    # w00_p1_ablator: Drive-first restore of P1 + materialize missing tail + Plane 1 P1 + 57-switch rust_ablator LOO
+    w00_ablator_block = ""
+    if spec.run_rust_ablator_loo:
+        p1_ret_json = shlex.quote(json.dumps(list(P1_RETAINED_ITEM_IDS)))
+        w00_ablator_block = f"""
+write_status "RUNNING" "drive_first_restore_p1_a1_cram_and_local"
+rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 --ignore-existing "${{REMOTE}}:${{PREFIX}}/prestage/a1_cram" "$STUDY_CACHE_DIR/prestage/a1_cram" || true
+rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 --ignore-existing "${{REMOTE}}:${{PREFIX}}/prestage/a1_local" "$STUDY_CACHE_DIR/prestage/a1_local" || true
+write_status "RUNNING" "plane0_p1_missing_tail"
+"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods P1
+write_status "RUNNING" "plane1_p1"
+"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod P1 --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" --engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" --drive-archive off --no-unseen-soc
+write_status "RUNNING" "running_57_switch_rust_ablator_loo"
+ABL_OUT="$STUDY_CACHE_DIR/runs/{engine_tag}/ablation"
+mkdir -p "$ABL_OUT"
+ABL_BIN="$STUDY_CACHE_DIR/cargo-target/release/rust_ablator"
+if [ -x "$ABL_BIN" ]; then
+  "$ABL_BIN" --list > "$ABL_OUT/switch_inventory.json"
+  if [ -s "$STUDY_CACHE_DIR/prestage/a1_local/C04-D1_HCC1395.bam" ] && [ -s "$STUDY_CACHE_DIR/prestage/a1_local/C04-D1_HCC1395BL.bam" ]; then
+    ABL_BED="$STUDY_CACHE_DIR/prestage/static/truth/SEQC2_v1.2.1_HC.bed"
+    [ -s "$ABL_BED" ] || ABL_BED="$STUDY_CACHE_DIR/prestage/static/truth/SEQC2_ILM_hg19.bed"
+    if [ -s "$ABL_BED" ]; then
+      "$ABL_BIN" --mode switch-loo --reference "$STUDY_CACHE_DIR/prestage/static/ref/GRCh38.d1.vd1.fa" \\
+        --bam "$STUDY_CACHE_DIR/prestage/a1_local/C04-D1_HCC1395.bam|$STUDY_CACHE_DIR/prestage/a1_local/C04-D1_HCC1395BL.bam" \\
+        --bed "$ABL_BED" --sample "HCC1395|HCC1395BL" --threads "$(nproc)" --out-dir "$ABL_OUT/c04d1_loo" --switches all --direction loo || true
+    fi
+  fi
+fi
+write_status "RUNNING" "uploading_p1_retained_items_to_drive"
+"$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" "$REMOTE" "$PREFIX" "$RCLONE_CONFIG" {p1_ret_json} <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+mf_p, cache_s, rem, pfx, conf, ids_raw = sys.argv[1:7]
+target_ids = set(json.loads(ids_raw))
+mf = json.loads(Path(mf_p).read_text(encoding="utf-8"))
+prestage = Path(cache_s) / "prestage"
+for it in mf.get("items") or []:
+    if str(it.get("id") or "") not in target_ids:
+        continue
+    dest_rel = str(it.get("dest") or "").lstrip("/")
+    if not dest_rel:
+        continue
+    rels = [dest_rel] + ([dest_rel + ".crai"] if dest_rel.endswith(".cram") else [])
+    for rel in rels:
+        src = prestage / rel
+        if src.is_file() and src.stat().st_size > 0:
+            subprocess.run(
+                ["rclone", "copyto", "--config", conf, "--drive-chunk-size", "64M", str(src), f"{{rem}}:{{pfx}}/prestage/{{rel}}"],
+                check=False,
+            )
+PY
+"""
+
+    # w06_p8a: immediately elevate C03-D1 anchor to Drive with 128M chunks + per-invocation 0600 tmpfs copy
+    priority_anchor_block = ""
+    if spec.priority_anchor_item_ids:
+        anchor_json = shlex.quote(json.dumps(list(spec.priority_anchor_item_ids)))
+        priority_anchor_block = f"""
+write_status "RUNNING" "uploading_c03d1_priority_anchor_to_drive"
+"$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" "$REMOTE" "$PREFIX" "$RCLONE_CONFIG" {anchor_json} <<'PY'
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+mf_p, cache_s, rem, pfx, conf, ids_raw = sys.argv[1:7]
+target_ids = set(json.loads(ids_raw))
+mf = json.loads(Path(mf_p).read_text(encoding="utf-8"))
+prestage = Path(cache_s) / "prestage"
+conf_p = Path(conf)
+all_ok = True
+for it in mf.get("items") or []:
+    if str(it.get("id") or "") not in target_ids:
+        continue
+    dest_rel = str(it.get("dest") or "").lstrip("/")
+    if not dest_rel:
+        continue
+    rels = [dest_rel] + ([dest_rel + ".crai"] if dest_rel.endswith(".cram") else [])
+    for rel in rels:
+        src = prestage / rel
+        if not (src.is_file() and src.stat().st_size > 0):
+            all_ok = False
+            continue
+        tmp_conf = conf_p.parent / f".rclone_anchor_{{os.getpid()}}_{{Path(rel).name}}.conf"
+        shutil.copyfile(conf_p, tmp_conf)
+        os.chmod(tmp_conf, 0o600)
+        try:
+            res = subprocess.run(
+                [
+                    "rclone", "copyto", "--config", str(tmp_conf),
+                    "--drive-chunk-size", "128M", "--drive-upload-cutoff", "128M",
+                    str(src), f"{{rem}}:{{pfx}}/prestage/{{rel}}",
+                ],
+                check=False,
+            )
+            if res.returncode != 0:
+                all_ok = False
+        finally:
+            tmp_conf.unlink(missing_ok=True)
+if all_ok:
+    (Path(cache_s) / "logs" / "c03d1_anchor_uploaded.flag").touch()
+PY
+"""
+
     p1_tail_upload_block = ""
-    if spec.pending_p1_only and "P1" in spec.pods:
+    if spec.pending_p1_only and "P1" in spec.pods and not spec.run_rust_ablator_loo:
         p1_tail_upload_block = """
 write_status "RUNNING" "materializing_p1_tail_35_items"
 "$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods P1
@@ -1070,49 +1772,96 @@ rclone copy --config "$RCLONE_CONFIG" --max-duration 40m --cutoff-mode=soft --dr
 touch "$STUDY_CACHE_DIR/logs/p1_tail_uploaded.flag"
 write_status "RUNNING" "p1_tail_uploaded"
 """
-    pilot_pods = [p for p in spec.pods if p in ("P2", "P3")]
-    non_pilot_pods = [p for p in spec.pods if p not in ("P1", "P2", "P3")]
-    non_pilot_csv = " ".join(non_pilot_pods)
-    pilot_block = "\n".join(
-        [
-            f'write_status "RUNNING" "plane0_and_plane1_{p}"\n'
-            f'"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods {p}\n'
-            f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" --engine-tag {shlex.quote(engine_tag)} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" --drive-archive off'
-            for p in pilot_pods
-        ]
-    )
-    if pilot_pods:
-        pilot_block += '\ntouch "$STUDY_CACHE_DIR/logs/pilot_p2_p3_completed.flag"\nwrite_status "RUNNING" "pilot_p2_p3_completed"\n'
 
-    plane0_non_pilot_block = "\n".join(
-        [
-            f'write_status "RUNNING" "plane0_{p}"\n'
-            f'"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods {p}'
-            for p in non_pilot_pods
-        ]
+    # Build pod execution blocks (ZERO mid-chain evict_pod on Wave-1 bulk-CRAM workers!)
+    evict_after_pod = bool(spec.wave >= 2 and spec.restore_only)
+    if spec.run_rust_ablator_loo:
+        pilot_block = ""
+        plane0_non_pilot_block = ""
+        plane1_non_pilot_block = ""
+        non_pilot_csv = ""
+    elif spec.restore_only:
+        pilot_block = ""
+        plane0_non_pilot_block = ""
+        non_pilot_pods = list(spec.pods)
+        non_pilot_csv = " ".join(non_pilot_pods)
+        lines: list[str] = []
+        for p in non_pilot_pods:
+            lines.append(f'write_status "RUNNING" "restore_only_plane1_{p}"')
+            lines.append(
+                f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} '
+                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" '
+                f'--engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" '
+                f'--drive-archive {drive_archive_mode}{compute_extra_str}'
+            )
+            if evict_after_pod:
+                lines.append(
+                    f'"$PY" -c \'import sys; from lib.cohort_stager import evict_pod; '
+                    f'evict_pod(sys.argv[1], manifest_path=sys.argv[2], cache_dir=sys.argv[3])\' '
+                    f'{shlex.quote(p)} "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" || true'
+                )
+        plane1_non_pilot_block = "\n".join(lines)
+    else:
+        pilot_pods = [p for p in spec.pods if p in ("P2", "P3")]
+        non_pilot_pods = [p for p in spec.pods if p not in ("P1", "P2", "P3")]
+        non_pilot_csv = " ".join(non_pilot_pods)
+        pilot_lines: list[str] = []
+        for p in pilot_pods:
+            pilot_lines.append(f'write_status "RUNNING" "plane0_and_plane1_{p}"')
+            pilot_lines.append(
+                f'"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" '
+                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods {p}'
+            )
+            pilot_lines.append(
+                f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} '
+                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" '
+                f'--engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" '
+                f'--drive-archive {drive_archive_mode}{compute_extra_str}'
+            )
+        pilot_block = "\n".join(pilot_lines)
+        if pilot_pods:
+            pilot_block += '\ntouch "$STUDY_CACHE_DIR/logs/pilot_p2_p3_completed.flag"\nwrite_status "RUNNING" "pilot_p2_p3_completed"\n'
+
+        plane0_non_pilot_block = "\n".join(
+            [
+                f'write_status "RUNNING" "plane0_{p}"\n'
+                f'"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" '
+                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods {p}'
+                for p in non_pilot_pods
+            ]
+        )
+        plane1_non_pilot_block = "\n".join(
+            [
+                f'write_status "RUNNING" "plane1_{p}"\n'
+                f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} '
+                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" '
+                f'--engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" '
+                f'--drive-archive {drive_archive_mode}{compute_extra_str}'
+                for p in non_pilot_pods
+            ]
+        )
+
+    # Priority-0 ONLY Drive upload on workers; bulk CRAMs drain asynchronously via 0-VPU re-attach on A1.Flex Head!
+    flag_archived_block = (
+        'if [ "$ARCHIVE_OK" -eq 1 ]; then\n  touch "$STUDY_CACHE_DIR/logs/worker_drive_archived.flag"\nfi\n'
+        if spec.skip_bulk_cram_drain
+        else ""
     )
-    plane1_non_pilot_block = "\n".join(
-        [
-            f'write_status "RUNNING" "plane1_{p}"\n'
-            f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" --engine-tag {shlex.quote(engine_tag)} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" --drive-archive off'
-            for p in non_pilot_pods
-        ]
-    )
-    archive_pods = [p for p in spec.pods if p != "P0"]
-    archive_pods_csv = " ".join(archive_pods)
+
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 export STUDY_CACHE_DIR="{PHASE1_REMOTE_CACHE_DIR}"
 export REPO="{PHASE1_REMOTE_REPO_STUDY_DIR}"
 export PYTHONPATH="$REPO"
-export PATH="$STUDY_CACHE_DIR/conda-cli/bin:$STUDY_CACHE_DIR/oci-venv/bin:/opt/vardictrust/bin:$PATH"
+export PATH="$STUDY_CACHE_DIR/venv/bin:$STUDY_CACHE_DIR/conda-cli/bin:$STUDY_CACHE_DIR/conda-clair3/bin:$STUDY_CACHE_DIR/VarDictJava/build/install/VarDict/bin:$STUDY_CACHE_DIR/VarDictJava/VarDict:/opt/vardictrust/bin:/opt/vardictrust/oci-venv/bin:$PATH"
 export RCLONE_CONFIG="{REMOTE_TMPFS_RCLONE_CONF}"
 export VARDICTRUST_CLOUD_BURST=1
 export SKIP_BLACKOUT=1
 export STUDY_OCI_PATH_OVERRIDE=1
 export TMPDIR="$STUDY_CACHE_DIR/tmp"
 export RTG_TALKBACK=false
-PY="$STUDY_CACHE_DIR/conda-cli/bin/python"
+PY="$STUDY_CACHE_DIR/venv/bin/python"
+[ -x "$PY" ] || PY="$STUDY_CACHE_DIR/conda-cli/bin/python"
 STATUS_FILE="$STUDY_CACHE_DIR/logs/phase1_worker_status.json"
 REMOTE={shlex.quote(remote)}
 PREFIX={shlex.quote(pfx)}
@@ -1132,6 +1881,7 @@ payload = {{
     "detail": detail,
     "p1_tail_uploaded": (logs / "p1_tail_uploaded.flag").is_file(),
     "pilot_p2_p3_completed": (logs / "pilot_p2_p3_completed.flag").is_file(),
+    "c03d1_anchor_uploaded": (logs / "c03d1_anchor_uploaded.flag").is_file(),
     "drive_archived": (logs / "worker_drive_archived.flag").is_file(),
     "updated_epoch": round(time.time(), 2),
 }}
@@ -1149,37 +1899,40 @@ rclone copyto --config "$RCLONE_CONFIG" "${{REMOTE}}:${{PREFIX}}/{PHASE1_BOOTSTR
 zstd -d -f "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst" -o "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar"
 tar -xf "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar" -C "$STUDY_CACHE_DIR"
 rm -f "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst" "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar"
-chmod 0755 "$STUDY_CACHE_DIR/cargo-target/release/vardictrust"
-ln -sf "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" /opt/vardictrust/bin/vardictrust 2>/dev/null || true
+for _bin in vardictrust vardictrust-gate-g rust_ablator; do
+  if [ -f "$STUDY_CACHE_DIR/cargo-target/release/$_bin" ]; then
+    chmod 0755 "$STUDY_CACHE_DIR/cargo-target/release/$_bin"
+    ln -sf "$STUDY_CACHE_DIR/cargo-target/release/$_bin" "/opt/vardictrust/bin/$_bin" 2>/dev/null || true
+  fi
+done
 
 rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/prestage/static" "$STUDY_CACHE_DIR/prestage/static"
 rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/ncbi/public/refseq" "$STUDY_CACHE_DIR/ncbi/public/refseq" 2>/dev/null || true
 "$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods P0
 
 {docker_pull_block}
+{restore_retained_block}
+{w00_ablator_block}
 {p1_tail_upload_block}
 {pilot_block}
 {plane0_non_pilot_block}
+{priority_anchor_block}
 
 if [ -n "{non_pilot_csv}" ]; then
-  write_status "WAITING_GATE_G" "awaiting_gate_g_locked_json"
-  while [ ! -f "$STUDY_CACHE_DIR/logs/gate_g_locked.json" ]; do
-    sleep 30
-  done
+  if [ ! -f "$STUDY_CACHE_DIR/logs/gate_g_locked.json" ]; then
+    write_status "WAITING_GATE_G" "awaiting_gate_g_locked_json"
+    while [ ! -f "$STUDY_CACHE_DIR/logs/gate_g_locked.json" ]; do
+      sleep 30
+    done
+  fi
   {plane1_non_pilot_block}
 fi
 
-write_status "RUNNING" "archiving_completed_pods_to_drive"
+write_status "RUNNING" "archiving_priority0_runs_and_goldens_to_drive"
 ARCHIVE_OK=1
-for _pod in {archive_pods_csv}; do
-  "$PY" -m lib.drive_archive push-pod --pod "$_pod" --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --remote "$REMOTE" || ARCHIVE_OK=0
-done
-"$PY" -m lib.drive_archive push-run --engine-tag {shlex.quote(engine_tag)} --cache-dir "$STUDY_CACHE_DIR" --remote "$REMOTE" || ARCHIVE_OK=0
+"$PY" -m lib.drive_archive push-run --engine-tag {q_tag} --cache-dir "$STUDY_CACHE_DIR" --remote "$REMOTE" || ARCHIVE_OK=0
 "$PY" -c 'import sys; from lib.drive_archive import sync_goldens_to_drive; r=sync_goldens_to_drive(cache_dir=sys.argv[1], remote=sys.argv[2]); raise SystemExit(0 if r.get("ok") else 1)' "$STUDY_CACHE_DIR" "$REMOTE" || ARCHIVE_OK=0
-if [ "$ARCHIVE_OK" -eq 1 ]; then
-  touch "$STUDY_CACHE_DIR/logs/worker_drive_archived.flag"
-fi
-
+{flag_archived_block}
 write_status "COMPLETED" "pods_completed:{pods_csv}"
 """
 
@@ -1227,6 +1980,46 @@ def _install_and_start_worker_service(
     _run_ssh(vm_ip, ssh_key_path, install_cmd, timeout_sec=120.0, subprocess_runner=subprocess_runner)
 
 
+def _is_emergency_halt_active(cache_root: Path) -> bool:
+    return (cache_root / OCI_EMERGENCY_HALT_FLAG_REL).is_file()
+
+
+def _reconcile_worker_spend(
+    spend_ledger: OciSpendLedger,
+    rec: Mapping[str, Any],
+    *,
+    now_epoch: float | None = None,
+    note: str = "",
+) -> None:
+    if not hasattr(spend_ledger, "reconcile_terminated_resource"):
+        return
+    rid = str(rec.get("instance_ocid") or "").strip()
+    if not rid:
+        return
+    now = time.time() if now_epoch is None else float(now_epoch)
+    try:
+        launched = float(rec.get("launched_epoch") or now)
+    except (TypeError, ValueError):
+        launched = now
+    elapsed_hrs = max(0.0, (now - launched) / 3600.0)
+    try:
+        hourly = max(0.0, float(rec.get("hourly_usd") or 0.0))
+    except (TypeError, ValueError):
+        hourly = 0.0
+    vol_gb = float(rec.get("volume_gbs") or 0.0)
+    vol_cost = compute_block_volume_cost_usd(vol_gb, 20, elapsed_hrs) if vol_gb > 0.0 else 0.0
+    actual_usd = round((hourly * elapsed_hrs) + vol_cost, 6)
+    try:
+        spend_ledger.reconcile_terminated_resource(
+            rid,
+            actual_accrued_usd=actual_usd,
+            terminated_epoch=now,
+            note=note,
+        )
+    except (OSError, ValueError):
+        pass
+
+
 def launch_preemptible_phase1_worker(
     spec: Phase1WorkerSpec,
     *,
@@ -1241,6 +2034,8 @@ def launch_preemptible_phase1_worker(
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
     existing_volume_ocid: str | None = None,
     existing_volume_ad: str | None = None,
+    preferred_ad_override: str | None = None,
+    prefer_same_ad: bool | None = None,
     max_ocpu_cap: int | None = None,
     max_mem_cap_gbs: int | None = None,
     preemptible_only: bool = PREEMPTIBLE_ONLY_DEFAULT,
@@ -1251,26 +2046,37 @@ def launch_preemptible_phase1_worker(
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """
-    Launch a strictly Preemptible (`preemptible_only=True`) Phase-1 worker VM FIRST across Phoenix
-    ADs, shapes, and the 4-rung Spot sizing ladder, THEN create (or re-attach during preemption
-    recovery) its `20-VPU` Block Volume in `chosen_ad`, bind-mount storage, push `0400` OAuth,
-    and start detached worker execution.
+    Launch a strictly Preemptible (`preemptible_only=True`) Phase-1/2 worker VM FIRST across Phoenix
+    ADs, shapes, and the decoupled PAYG Spot sizing ladder, THEN create (or re-attach during preemption
+    recovery) its `20-VPU` Block Volume in `chosen_ad`, mount `$DEV` directly onto `$CACHE` (single
+    vfsmount, 0 EXDEV), sync study + `REPO_ROOT/harness/`, run post-sync env bootstrap, push `0400`
+    OAuth, and start detached worker execution.
     """
     if not preemptible_only:
         raise RuntimeError("Phase-1 major compute strictly enforces preemptible_only=True (Spot/Preemptible)")
 
     assert_only_head_is_on_demand(oci_runner, infra.compartment_ocid)
     cache_root = validate_media_backups_path(cache_dir, label="phase1_cache_dir")
+    if _is_emergency_halt_active(cache_root):
+        raise RuntimeError(
+            f"Emergency halt flag active ({cache_root / OCI_EMERGENCY_HALT_FLAG_REL}); "
+            f"refusing to launch {spec.worker_id}"
+        )
+
     allowed_ads = (existing_volume_ad,) if existing_volume_ad else infra.availability_domains
+    eff_preferred_ad = existing_volume_ad or preferred_ad_override or spec.preferred_ad
+    eff_prefer_same_ad = (spec.wave >= 1 and not spec.restore_only) if prefer_same_ad is None else bool(prefer_same_ad)
     active_usage = collect_active_ocpus_by_ad_shape(oci_runner, infra.compartment_ocid)
     candidates = build_preemptible_worker_candidates(
-        existing_volume_ad or spec.preferred_ad,
+        eff_preferred_ad,
         active_ocpus_by_ad_shape=active_usage,
         allowed_ads=allowed_ads,
+        target_ocpus=spec.target_ocpus,
         min_ram_gbs=spec.preferred_ram_gbs,
         hard_min_ram_gbs=spec.min_ram_gbs,
         max_ocpu_cap=max_ocpu_cap,
         max_mem_cap_gbs=max_mem_cap_gbs,
+        prefer_same_ad=eff_prefer_same_ad,
         preemptible_only=True,
     )
     if not candidates:
@@ -1312,6 +2118,8 @@ def launch_preemptible_phase1_worker(
     for idx, (cand_shape, cand_ad, cand_ocpus, cand_mem, cand_preempt) in enumerate(candidates):
         if cand_preempt is not True:
             raise RuntimeError("Refusing non-preemptible launch for major compute worker")
+        if _is_emergency_halt_active(cache_root):
+            raise RuntimeError(f"Emergency halt flag detected during capacity probing for {spec.worker_id}")
         if any(
             (r_shape in (cand_shape, "*")) and cand_ocpus >= r_ocpus and cand_mem >= r_mem
             for r_shape, r_ocpus, r_mem in limit_rejected_shapes
@@ -1386,9 +2194,13 @@ def launch_preemptible_phase1_worker(
 
     vol_ocid = existing_volume_ocid or ""
     created_new_vol = False
+    upgraded_existing_vol = False
     att_ocid = ""
     setup_ok = False
+    launched_epoch = round(time.time(), 2)
     try:
+        if _is_emergency_halt_active(cache_root):
+            raise RuntimeError(f"Emergency halt flag detected before volume provisioning for {spec.worker_id}")
         if not vol_ocid:
             vol_ocid = _create_phase1_block_volume(
                 oci_runner,
@@ -1403,6 +2215,7 @@ def launch_preemptible_phase1_worker(
             created_new_vol = True
         else:
             scale_block_volume_vpu(oci_runner, vol_ocid, 20)
+            upgraded_existing_vol = True
             _wait_for_volume_available(oci_runner, vol_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
 
         att_ocid, dev_hint = _attach_paravirtualized_volume(
@@ -1417,7 +2230,7 @@ def launch_preemptible_phase1_worker(
             monotonic_fn=monotonic_fn,
         )
 
-        # Mount & bind-mount 20-VPU Block Volume
+        # Single-vfsmount Block Volume mount directly onto $STUDY_CACHE_DIR (0 EXDEV)
         _run_ssh(
             pub_ip,
             infra.ssh_private_key_path,
@@ -1426,8 +2239,9 @@ def launch_preemptible_phase1_worker(
             subprocess_runner=subprocess_runner,
         )
 
-        # Stream study Python code + OCI-remapped manifest
-        study_src = (Path(repo_root) / "benchmarks" / "clinical-v2-study") if repo_root else _STUDY_DIR
+        # Stream study Python code + REPO_ROOT/harness/ + OCI-remapped manifest
+        eff_repo_root = Path(repo_root) if repo_root else REPO_ROOT
+        study_src = (eff_repo_root / "benchmarks" / "clinical-v2-study") if repo_root else _STUDY_DIR
         study_b64 = _tar_gz_b64_entries(study_src, _STUDY_SYNC_ENTRIES)
         _stream_tar_gz_b64_to_vm(
             pub_ip,
@@ -1436,11 +2250,32 @@ def launch_preemptible_phase1_worker(
             PHASE1_REMOTE_REPO_STUDY_DIR,
             subprocess_runner=subprocess_runner,
         )
+        harness_entries = [e for e in _REPO_HARNESS_SYNC_ENTRIES if (eff_repo_root / e).exists()]
+        if harness_entries:
+            harness_b64 = _tar_gz_b64_entries(eff_repo_root, harness_entries)
+            _stream_tar_gz_b64_to_vm(
+                pub_ip,
+                infra.ssh_private_key_path,
+                harness_b64,
+                f"{PHASE1_REMOTE_CACHE_DIR}/repo",
+                subprocess_runner=subprocess_runner,
+            )
+
+        # Post-sync uv + micromamba conda-cli (filtering aardvark) + conda-clair3 bootstrap
+        _run_ssh(
+            pub_ip,
+            infra.ssh_private_key_path,
+            _build_post_sync_env_bootstrap_script(),
+            timeout_sec=900.0,
+            subprocess_runner=subprocess_runner,
+        )
+
         remapped_mf = build_oci_remapped_manifest(
             manifest_path,
             PHASE1_REMOTE_CACHE_DIR,
             pending_p1_only=spec.pending_p1_only,
             local_cache_dir_for_p1=cache_root if spec.pending_p1_only else None,
+            skip_extracted_raw_ref_archives=(spec.wave >= 1),
         )
         _run_ssh(
             pub_ip,
@@ -1450,6 +2285,18 @@ def launch_preemptible_phase1_worker(
             timeout_sec=120.0,
             subprocess_runner=subprocess_runner,
         )
+
+        # Seed pre-locked gate_g_locked.json immediately if available locally
+        local_gate_lock = cache_root / "logs" / "gate_g_locked.json"
+        if local_gate_lock.is_file():
+            _run_ssh(
+                pub_ip,
+                infra.ssh_private_key_path,
+                f"mkdir -p {PHASE1_REMOTE_CACHE_DIR}/logs && cat > {PHASE1_REMOTE_CACHE_DIR}/logs/gate_g_locked.json",
+                input_text=local_gate_lock.read_text(encoding="utf-8"),
+                timeout_sec=60.0,
+                subprocess_runner=subprocess_runner,
+            )
 
         # Push 0400 OAuth + peer ledger to worker RAM tmpfs
         local_conf = resolve_rclone_config_path(cache_root, rclone_config)
@@ -1515,7 +2362,7 @@ def launch_preemptible_phase1_worker(
             "public_ip": pub_ip,
             "private_ip": priv_ip,
             "state": "RUNNING",
-            "launched_epoch": round(time.time(), 2),
+            "launched_epoch": launched_epoch,
             "probe_warnings": probe_errors,
             "reused_existing_volume": not created_new_vol,
             "discovered_spot_ocpus": chosen_ocpus if saw_limit_exceeded else None,
@@ -1533,9 +2380,24 @@ def launch_preemptible_phase1_worker(
                     _terminate_instance_and_wait(oci_runner, worker_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
                 except Exception:  # noqa: BLE001
                     pass
+                _reconcile_worker_spend(
+                    spend_ledger,
+                    {
+                        "instance_ocid": worker_ocid,
+                        "launched_epoch": launched_epoch,
+                        "hourly_usd": est_hourly,
+                        "volume_gbs": spec.volume_gbs if created_new_vol else 0,
+                    },
+                    note=f"setup_failed:{spec.worker_id}",
+                )
             if created_new_vol and vol_ocid:
                 try:
                     oci_runner.run_json(["bv", "volume", "delete", "--volume-id", vol_ocid, "--force"])
+                except Exception:  # noqa: BLE001
+                    pass
+            elif upgraded_existing_vol and vol_ocid:
+                try:
+                    scale_block_volume_vpu(oci_runner, vol_ocid, 0)
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -1705,27 +2567,162 @@ def _poll_remote_worker_status(
         return None
 
 
+def _checkpoint_ledger_key(rec: Mapping[str, Any]) -> tuple[str, str, str]:
+    primary = str(
+        rec.get("key")
+        or rec.get("id")
+        or rec.get("item_id")
+        or rec.get("task_id")
+        or rec.get("pod_id")
+        or ""
+    )
+    phase = str(rec.get("phase") or rec.get("pod_id") or "")
+    status = str(rec.get("status") or "")
+    return (primary, phase, status)
+
+
+def union_merge_checkpoint_ledgers(
+    master_ledger_path: Path | str,
+    worker_ledger_paths: Sequence[Path | str],
+) -> int:
+    """
+    Atomically union-merge one or more per-worker `checkpoint_ledger.jsonl` files into
+    `master_ledger_path` under an exclusive `fcntl.flock`, deduplicating on
+    `(key/id/item_id/task_id/pod_id, phase/pod_id, status)` and replacing via `os.fsync` + `os.replace`.
+    """
+    master_p = validate_media_backups_path(master_ledger_path, label="master_checkpoint_ledger_path")
+    master_p.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = master_p.with_suffix(master_p.suffix + ".lock")
+    fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        merged: dict[tuple[str, str, str], dict[str, Any]] = {}
+        fallback_rows: dict[str, dict[str, Any]] = {}
+        sources: list[Path] = []
+        if master_p.is_file():
+            sources.append(master_p)
+        for wp in worker_ledger_paths:
+            p = Path(wp)
+            if p.is_file():
+                sources.append(p)
+        for src in sources:
+            try:
+                text = src.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            for raw_ln in text.splitlines():
+                s = raw_ln.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                k = _checkpoint_ledger_key(rec)
+                if any(k):
+                    merged[k] = rec
+                else:
+                    fallback_rows[json.dumps(rec, sort_keys=True)] = rec
+
+        all_rows = [*merged.values(), *fallback_rows.values()]
+        tmp_p = master_p.with_name(f".{master_p.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        with open(tmp_p, "w", encoding="utf-8") as fh:
+            for row in all_rows:
+                fh.write(json.dumps(row, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, master_p)
+        return len(all_rows)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _sync_remote_dir_to_local(
     vm_ip: str,
     ssh_key_path: Path,
     remote_dir: str,
     local_dir: Path,
     *,
+    excludes: Sequence[str] = (),
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
     local_dir.mkdir(parents=True, exist_ok=True)
     ssh_opt = (
-        f"ssh -i {shlex.quote(str(ssh_key_path))} -o BatchMode=yes -o StrictHostKeyChecking=no "
+        f"ssh -i {shlex.quote(str(ssh_key_path))} -o BatchMode=yes -o StrictHostKeyChecking=accept-new "
         "-o UserKnownHostsFile=/dev/null -o ConnectTimeout=20"
     )
-    subprocess_runner(
-        ["rsync", "-az", "-e", ssh_opt, f"ubuntu@{vm_ip}:{remote_dir.rstrip('/')}/", f"{local_dir}/"],
+    cmd: list[str] = ["rsync", "-az"]
+    for ex in excludes:
+        cmd.extend(["--exclude", str(ex)])
+    cmd.extend(["-e", ssh_opt, f"ubuntu@{vm_ip}:{remote_dir.rstrip('/')}/", f"{local_dir}/"])
+    res = subprocess_runner(
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         timeout=1800,
         check=False,
     )
+    if res.returncode != 0:
+        err = redact_secret_text((res.stderr or res.stdout or "").strip()[-300:])
+        raise RuntimeError(f"rsync failed (rc={res.returncode}) syncing {remote_dir} from {vm_ip}: {err}")
+
+
+def _pull_and_merge_worker_checkpoint_ledger(
+    vm_ip: str,
+    ssh_key_path: Path,
+    worker_id: str,
+    cache_root: Path,
+    engine_tag: str,
+    *,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> int:
+    res = subprocess_runner(
+        [
+            *_ssh_base_cmd(vm_ip, ssh_key_path),
+            f"cat {PHASE1_REMOTE_CACHE_DIR}/runs/{shlex.quote(engine_tag)}/checkpoint_ledger.jsonl 2>/dev/null || true",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60.0,
+        check=False,
+    )
+    txt = (res.stdout or "").strip()
+    if not txt:
+        return 0
+    w_dir = cache_root / "logs" / "worker_ledgers"
+    w_dir.mkdir(parents=True, exist_ok=True)
+    w_ledger = w_dir / f"{worker_id}.checkpoint_ledger.jsonl"
+    w_ledger.write_text(txt + "\n", encoding="utf-8")
+    master_ledger = cache_root / "runs" / engine_tag / "checkpoint_ledger.jsonl"
+    return union_merge_checkpoint_ledgers(master_ledger, [w_ledger])
+
+
+def _is_worker_dependency_satisfied(
+    spec: Phase1WorkerSpec,
+    workers: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    for dep_wid in spec.depends_on:
+        dep_rec = workers.get(dep_wid)
+        if not isinstance(dep_rec, Mapping):
+            return False
+        dep_st = str(dep_rec.get("state") or "").upper()
+        if dep_st in ("COMPLETED", "HANDED_OFF"):
+            continue
+        if spec.anchor_fallback_direct_download:
+            if dep_st == "FAILED":
+                continue
+            rem = dep_rec.get("remote_status")
+            if isinstance(rem, Mapping) and rem.get("c03d1_anchor_uploaded"):
+                continue
+        return False
+    return True
 
 
 def supervise_phase1_once(
@@ -1749,16 +2746,15 @@ def supervise_phase1_once(
 ) -> dict[str, Any]:
     """
     Execute one idempotent reconciliation tick of the Phase-1 home supervisor:
-    - Enforces PAYG `$0.00` true-spend circuit breaker (`enforce_spend_guard=True`),
-    - Verifies compartment-wide invariant that ONLY the tiny drain Head VM is On-Demand,
-    - Polls active Spot workers, recovers preempted workers on their surviving Block Volumes,
-    - Transitions completed Wave-0 `p0_bootstrap` -> fans out up to 11 parallel Preemptible Wave-1 workers
-      (re-probing expired `30m` `discovered_spot_cap` to auto-unlock PAYG `96-128 GB` capacity),
-    - Triggers local `Pod P1` `Plane 1` once `P1_tail` uploads, locks `Gate G`,
-    - Cleans up completed Spot workers (deleting direct-Drive-archived volumes immediately or
-      downgrading `20 -> 0 VPU` without ever overflowing Head VM's `150 GB` boot disk),
-    - Runs global `Plane 2A` once all `P1..P10b` complete and auto-terminates the On-Demand
-      Head VM once all Wave-1 workers are archived and 0 staging volumes remain.
+    - Enforces `oci_emergency_halt.flag` and PAYG `$0.00` true-spend circuit breaker (`spawn_allowed`,
+      `trigger_reasons`, `emergency_teardown_triggered`),
+    - Persists `oci_phase1_state.json` via `save_phase1_state` immediately after EVERY state transition,
+    - Polls active Spot workers, reconciles terminated resource spend, caps preemption recovery at
+      `preemption_recoveries < 3` and `active_now < max_workers`,
+    - Co-locates bulk-CRAM Wave-1 workers dynamically in `head_ad`, enforces `depends_on` (with
+      `C03-D1` anchor direct-download fallback on `w07..w11`), union-merges checkpoint ledgers safely,
+    - Unmounts single-vfsmount `$CACHE` cleanly before detach/termination, preserves Always-Free
+      `VM.Standard.A1.Flex` Head at auto-teardown, and runs Global `Plane 2A` once all pods complete.
     """
     assert_only_head_is_on_demand(oci_runner, infra.compartment_ocid)
     cache_root = validate_media_backups_path(cache_dir, label="phase1_cache_dir")
@@ -1767,6 +2763,11 @@ def supervise_phase1_once(
     workers: dict[str, dict[str, Any]] = state.setdefault("workers", {})
     actions: list[str] = []
     now_wall = time.time()
+
+    emergency_halt_active = _is_emergency_halt_active(cache_root)
+    spawns_allowed = not emergency_halt_active
+    if emergency_halt_active:
+        actions.append("emergency_halt_flag_active")
 
     if enforce_spend_guard:
         last_guard = float(state.get("last_zero_spend_guard_epoch") or 0.0)
@@ -1801,6 +2802,17 @@ def supervise_phase1_once(
                     "global_plane2a_done": bool(state.get("global_plane2a_done")),
                     "workers": {k: v.get("state") for k, v in workers.items()},
                 }
+            if (not bool(guard_rep.get("spawn_allowed", True))) or bool(guard_rep.get("trigger_reasons")):
+                spawns_allowed = False
+                reasons_str = ",".join(str(r) for r in (guard_rep.get("trigger_reasons") or ["spawn_allowed_false"]))
+                actions.append(f"spawns_halted_by_spend_guard:{reasons_str}")
+                save_phase1_state(state_path, state)
+        else:
+            prev_guard = state.get("last_zero_spend_guard_summary")
+            if isinstance(prev_guard, Mapping):
+                if (not bool(prev_guard.get("spawn_allowed", True))) or bool(prev_guard.get("trigger_reasons")):
+                    spawns_allowed = False
+                    actions.append("spawns_halted_by_cached_spend_guard")
 
     max_workers = max(
         1,
@@ -1820,14 +2832,69 @@ def supervise_phase1_once(
         **{s.worker_id: s for s in WAVE1_WORKER_SPECS},
     }
 
-    # 1. Inspect every active worker for completion OR Spot/Preemptible eviction
+    def _active_worker_count(exclude_wid: str | None = None) -> int:
+        return sum(
+            1
+            for k, r in workers.items()
+            if k != exclude_wid and str(r.get("state") or "").upper() in ("RUNNING", "WAITING_GATE_G")
+        )
+
+    # 1. Inspect every active / preempted-awaiting worker for completion OR Spot/Preemptible eviction
     for wid, rec in list(workers.items()):
         w_state = str(rec.get("state") or "").upper()
-        if w_state in ("COMPLETED", "HANDED_OFF", "FAILED"):
+        if w_state in ("COMPLETED", "HANDED_OFF", "FAILED", "STOPPED_BUDGET_GUARD", "DEADMAN_EXPIRED"):
             continue
+
         inst_ocid = str(rec.get("instance_ocid") or "")
         vol_ocid = str(rec.get("volume_ocid") or "")
         pub_ip = str(rec.get("public_ip") or "")
+
+        # Retry PREEMPTED_AWAITING_CAPACITY workers only when spawns_allowed, active_now < max_workers,
+        # and preemption_recoveries < MAX_PREEMPTION_RECOVERIES (3).
+        if w_state == "PREEMPTED_AWAITING_CAPACITY":
+            recoveries = int(rec.get("preemption_recoveries", 0))
+            if recoveries >= MAX_PREEMPTION_RECOVERIES:
+                if vol_ocid:
+                    scale_block_volume_vpu(oci_runner, vol_ocid, 0)
+                rec["state"] = "FAILED"
+                rec["last_error"] = f"exceeded_max_preemption_recoveries:{MAX_PREEMPTION_RECOVERIES}"
+                actions.append(f"preemption_cap_reached_failed_0vpu:{wid}")
+                save_phase1_state(state_path, state)
+                continue
+            if not spawns_allowed or _is_emergency_halt_active(cache_root) or _active_worker_count(wid) >= max_workers:
+                continue
+            spec = spec_by_id.get(wid)
+            if spec is not None and vol_ocid:
+                try:
+                    recovered = launch_preemptible_phase1_worker(
+                        spec,
+                        infra=infra,
+                        oci_runner=oci_runner,
+                        spend_ledger=spend_ledger,
+                        cache_dir=cache_root,
+                        manifest_path=manifest_path,
+                        remote=remote,
+                        remote_prefix=remote_prefix,
+                        engine_tag=engine_tag,
+                        existing_volume_ocid=vol_ocid,
+                        existing_volume_ad=str(rec.get("availability_domain") or spec.preferred_ad),
+                        max_ocpu_cap=disc_cap.get("max_ocpus"),
+                        max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
+                        preemptible_only=preemptible_only,
+                        repo_root=repo_root,
+                        subprocess_runner=subprocess_runner,
+                        push_oauth_fn=push_oauth_fn,
+                        sleep_fn=sleep_fn,
+                        monotonic_fn=monotonic_fn,
+                    )
+                    recovered["preemption_recoveries"] = recoveries + 1
+                    workers[wid] = recovered
+                    actions.append(f"recovered_preemptible_worker:{wid}:{recovered['instance_ocid']}")
+                    save_phase1_state(state_path, state)
+                except RuntimeError as exc:
+                    rec["last_error"] = redact_secret_text(str(exc))[:240]
+                    save_phase1_state(state_path, state)
+            continue
 
         # Check OCI lifecycle state first (detects Preemptible eviction immediately)
         inst_lc = ""
@@ -1853,6 +2920,7 @@ def supervise_phase1_once(
         # Handle Spot/Preemptible reclamation mid-run -> recover on surviving Block Volume!
         if inst_lc in _TERMINATED_STATES and (not remote_st or remote_st.get("state") != "COMPLETED"):
             actions.append(f"preempted_recovery:{wid}")
+            _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"preempted:{wid}")
             if rec.get("attachment_ocid"):
                 _poll_volume_attachment_detached(
                     oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
@@ -1860,6 +2928,21 @@ def supervise_phase1_once(
             if vol_ocid:
                 scale_block_volume_vpu(oci_runner, vol_ocid, 0)
                 _wait_for_volume_available(oci_runner, vol_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+
+            recoveries = int(rec.get("preemption_recoveries", 0))
+            if recoveries >= MAX_PREEMPTION_RECOVERIES:
+                rec["state"] = "FAILED"
+                rec["last_error"] = f"exceeded_max_preemption_recoveries:{MAX_PREEMPTION_RECOVERIES}"
+                actions.append(f"preemption_cap_reached_failed_0vpu:{wid}")
+                save_phase1_state(state_path, state)
+                continue
+
+            if not spawns_allowed or _is_emergency_halt_active(cache_root) or _active_worker_count(wid) >= max_workers:
+                rec["state"] = "PREEMPTED_AWAITING_CAPACITY"
+                rec["last_error"] = "spawns_halted_or_at_concurrency_cap"
+                save_phase1_state(state_path, state)
+                continue
+
             spec = spec_by_id.get(wid)
             if spec is not None and vol_ocid:
                 try:
@@ -1884,19 +2967,33 @@ def supervise_phase1_once(
                         sleep_fn=sleep_fn,
                         monotonic_fn=monotonic_fn,
                     )
-                    recovered["preemption_recoveries"] = int(rec.get("preemption_recoveries", 0)) + 1
+                    recovered["preemption_recoveries"] = recoveries + 1
                     workers[wid] = recovered
                     actions.append(f"recovered_preemptible_worker:{wid}:{recovered['instance_ocid']}")
+                    save_phase1_state(state_path, state)
                 except RuntimeError as exc:
                     rec["state"] = "PREEMPTED_AWAITING_CAPACITY"
                     rec["last_error"] = redact_secret_text(str(exc))[:240]
+                    save_phase1_state(state_path, state)
             continue
 
-        # Handle failed remote worker script: terminate immediately & park volume at 0 VPU (zero idle burn)
+        # Handle failed remote worker script: clean unmount, terminate immediately & park volume at 0 VPU
         if remote_st and str(remote_st.get("state") or "").upper() == "FAILED":
             detail = str(remote_st.get("detail") or "worker_failed")
+            if pub_ip and inst_lc not in _TERMINATED_STATES:
+                try:
+                    _run_ssh(
+                        pub_ip,
+                        infra.ssh_private_key_path,
+                        _build_unmount_volume_script(wid),
+                        allowed_rcs=(0, 1),
+                        subprocess_runner=subprocess_runner,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if inst_ocid and inst_lc not in _TERMINATED_STATES:
                 _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"failed:{wid}")
             if rec.get("attachment_ocid"):
                 _poll_volume_attachment_detached(
                     oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
@@ -1906,6 +3003,7 @@ def supervise_phase1_once(
             rec["state"] = "FAILED"
             rec["last_error"] = detail
             actions.append(f"failed_and_terminated_0vpu:{wid}:{detail}")
+            save_phase1_state(state_path, state)
             continue
 
         # Handle clean completion
@@ -1914,11 +3012,12 @@ def supervise_phase1_once(
                 _run_ssh(
                     pub_ip,
                     infra.ssh_private_key_path,
-                    f"sync && sudo umount -l /mnt/media_backups/oci_volumes/{wid} 2>/dev/null || true",
+                    _build_unmount_volume_script(wid),
                     allowed_rcs=(0, 1),
                     subprocess_runner=subprocess_runner,
                 )
                 _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note="completed:p0_bootstrap")
                 if rec.get("attachment_ocid"):
                     _poll_volume_attachment_detached(
                         oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
@@ -1927,13 +3026,24 @@ def supervise_phase1_once(
                     scale_block_volume_vpu(oci_runner, vol_ocid, 0)
                 rec["state"] = "COMPLETED"
                 actions.append("completed_and_downgraded:p0_bootstrap")
+                save_phase1_state(state_path, state)
             else:
-                # Pull Priority-0 runs & goldens locally before handoff
+                # Pull Priority-0 runs & goldens locally via checked rsync excluding mutable ledgers,
+                # then union-merge per-worker checkpoint_ledger.jsonl safely under fcntl.flock!
                 _sync_remote_dir_to_local(
                     pub_ip,
                     infra.ssh_private_key_path,
                     f"{PHASE1_REMOTE_CACHE_DIR}/runs/{engine_tag}",
                     cache_root / "runs" / engine_tag,
+                    excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
+                    subprocess_runner=subprocess_runner,
+                )
+                _pull_and_merge_worker_checkpoint_ledger(
+                    pub_ip,
+                    infra.ssh_private_key_path,
+                    wid,
+                    cache_root,
+                    engine_tag,
                     subprocess_runner=subprocess_runner,
                 )
                 _sync_remote_dir_to_local(
@@ -1946,6 +3056,7 @@ def supervise_phase1_once(
                 head = state.get("head") or {}
                 head_ad = str(head.get("availability_domain") or PHOENIX_ADS[0])
                 head_priv = str(head.get("private_ip") or "")
+                head_pub = str(head.get("public_ip") or "")
                 head_ocid = str(head.get("instance_ocid") or "")
                 w_ad = str(rec.get("availability_domain") or "")
                 w_priv = str(rec.get("private_ip") or "")
@@ -1954,12 +3065,13 @@ def supervise_phase1_once(
                 _run_ssh(
                     pub_ip,
                     infra.ssh_private_key_path,
-                    f"sync && sudo umount -l /mnt/media_backups/oci_volumes/{wid} 2>/dev/null || true",
+                    _build_unmount_volume_script(wid),
                     allowed_rcs=(0, 1),
                     subprocess_runner=subprocess_runner,
                 )
                 if drive_archived:
                     _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                    _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"completed_drive:{wid}")
                     if rec.get("attachment_ocid"):
                         _poll_volume_attachment_detached(
                             oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
@@ -1980,11 +3092,48 @@ def supervise_phase1_once(
                         drain_private_ip=head_priv,
                         drain_instance_ocid=head_ocid,
                     )
+                    _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"handed_off_same_ad:{wid}")
                     rec["state"] = "HANDED_OFF"
                     actions.append(f"handed_off_same_ad_0vpu:{wid}")
-                else:
-                    # Park cross-AD volume at 0 VPU instead of overflowing Head VM's 150 GB boot disk
+                elif (
+                    head_ocid
+                    and head_ad
+                    and head_priv
+                    and head_pub
+                    and w_priv
+                    and bool(head.get("enable_cross_ad_receiver"))
+                ):
+                    # Cross-AD 10-VPU -> 0-VPU receiver fallback on Head VM
+                    rcv = transfer_cross_ad_volume_via_receiver(
+                        oci_runner,
+                        compartment_ocid=infra.compartment_ocid,
+                        source_worker_ip=w_priv,
+                        source_worker_id=wid,
+                        source_volume_ocid=vol_ocid,
+                        head_instance_ocid=head_ocid,
+                        head_ad=head_ad,
+                        head_ssh_ip=head_pub,
+                        ssh_key_path=infra.ssh_private_key_path,
+                        size_gbs=int(rec.get("volume_gbs") or 350),
+                        pods=list(rec.get("pods") or []),
+                        subprocess_runner=subprocess_runner,
+                    )
                     _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                    _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"handed_off_cross_ad:{wid}")
+                    if rec.get("attachment_ocid"):
+                        _poll_volume_attachment_detached(
+                            oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                        )
+                    if vol_ocid:
+                        _wait_for_volume_available(oci_runner, vol_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                        oci_runner.run_json(["bv", "volume", "delete", "--volume-id", vol_ocid, "--force"])
+                    rec["receiver_volume_ocid"] = rcv.get("receiver_volume_ocid")
+                    rec["state"] = "HANDED_OFF"
+                    actions.append(f"handed_off_cross_ad_receiver_0vpu:{wid}")
+                else:
+                    # Park cross-AD volume at 0 VPU instead of overflowing Head VM's boot disk
+                    _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                    _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"handed_off_parked:{wid}")
                     if rec.get("attachment_ocid"):
                         _poll_volume_attachment_detached(
                             oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
@@ -1993,22 +3142,29 @@ def supervise_phase1_once(
                         scale_block_volume_vpu(oci_runner, vol_ocid, 0)
                     rec["state"] = "HANDED_OFF"
                     actions.append(f"handed_off_parked_0vpu:{wid}")
+                save_phase1_state(state_path, state)
 
     # 2. If Wave-0 p0_bootstrap is COMPLETED, fan out up to `max_workers` parallel Preemptible Wave-1 workers
+    #    respecting `depends_on`, dynamic `head_ad` co-location for bulk-CRAM workers, and halt guards.
     p0_rec = workers.get("p0_bootstrap")
-    if isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
+    if spawns_allowed and not _is_emergency_halt_active(cache_root) and isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
+        head_obj = state.get("head") if isinstance(state.get("head"), Mapping) else {}
+        dynamic_head_ad = str(head_obj.get("availability_domain") or "").strip() or None
         launched_this_tick = 0
         for wspec in WAVE1_WORKER_SPECS:
             if wspec.worker_id in workers:
                 continue
-            active_now = sum(
-                1 for r in workers.values() if str(r.get("state") or "").upper() in ("RUNNING", "WAITING_GATE_G")
-            )
-            if active_now >= max_workers:
+            if not _is_worker_dependency_satisfied(wspec, workers):
+                continue
+            if _active_worker_count() >= max_workers:
+                break
+            if _is_emergency_halt_active(cache_root):
+                actions.append("emergency_halt_flag_mid_fanout")
                 break
             if launched_this_tick > 0:
                 sleep_fn(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
             try:
+                coloc_ad = dynamic_head_ad if (dynamic_head_ad and not wspec.restore_only) else None
                 w_rec = launch_preemptible_phase1_worker(
                     wspec,
                     infra=infra,
@@ -2019,6 +3175,8 @@ def supervise_phase1_once(
                     remote=remote,
                     remote_prefix=remote_prefix,
                     engine_tag=engine_tag,
+                    preferred_ad_override=coloc_ad,
+                    prefer_same_ad=(not wspec.restore_only),
                     max_ocpu_cap=disc_cap.get("max_ocpus"),
                     max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                     preemptible_only=preemptible_only,
@@ -2043,13 +3201,23 @@ def supervise_phase1_once(
                 actions.append(
                     f"launched_wave1_preemptible:{wspec.worker_id}:{w_rec['shape']}@{w_rec['availability_domain']}({w_rec['ocpus']}ocpu)"
                 )
+                save_phase1_state(state_path, state)
             except RuntimeError as exc:
                 actions.append(f"wave1_launch_deferred:{wspec.worker_id}:{_summarize_oci_service_error(exc)[:200]}")
 
-    # 3. Check if w01_pilot (or legacy w1_pilot) uploaded P1_tail -> run local Pod P1 Plane 1 + harvest once
+    # 3 & 4. Gate off obsolete blocking local Pod P1 + WAITING_GATE_G broadcast when w00_p1_ablator
+    #        + pre-locked gate_g_locked.json are active.
+    gate_lock_file = cache_root / "logs" / "gate_g_locked.json"
+    if gate_lock_file.is_file() and not state.get("gate_g_locked"):
+        state["gate_g_locked"] = True
+    has_w00_ablator = any(s.worker_id == "w00_p1_ablator" for s in WAVE1_WORKER_SPECS)
+    has_prelocked_gate_g = bool(state.get("gate_g_locked")) or gate_lock_file.is_file()
+    legacy_local_p1_enabled = not (has_w00_ablator and has_prelocked_gate_g)
+
     w1_rec = workers.get("w01_pilot") or workers.get("w1_pilot")
     if (
-        isinstance(w1_rec, Mapping)
+        legacy_local_p1_enabled
+        and isinstance(w1_rec, Mapping)
         and isinstance(w1_rec.get("remote_status"), Mapping)
         and w1_rec["remote_status"].get("p1_tail_uploaded")
         and not state.get("local_p1_plane1_done")
@@ -2092,9 +3260,9 @@ def supervise_phase1_once(
         if p1_res.returncode == 0:
             state["local_p1_plane1_done"] = True
             actions.append("local_pod_p1_completed")
+            save_phase1_state(state_path, state)
 
-    # 4. Gate G causal lock once P1 (local) + P2, P3 (w1_pilot) are COMPLETED && HARVESTED
-    if not state.get("gate_g_locked") and state.get("local_p1_plane1_done"):
+    if legacy_local_p1_enabled and not state.get("gate_g_locked") and state.get("local_p1_plane1_done"):
         if (
             isinstance(w1_rec, Mapping)
             and isinstance(w1_rec.get("remote_status"), Mapping)
@@ -2106,24 +3274,33 @@ def supervise_phase1_once(
                 infra.ssh_private_key_path,
                 f"{PHASE1_REMOTE_CACHE_DIR}/runs/{engine_tag}",
                 cache_root / "runs" / engine_tag,
+                excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
+                subprocess_runner=subprocess_runner,
+            )
+            _pull_and_merge_worker_checkpoint_ledger(
+                str(w1_rec["public_ip"]),
+                infra.ssh_private_key_path,
+                str(w1_rec.get("worker_id") or "w01_pilot"),
+                cache_root,
+                engine_tag,
                 subprocess_runner=subprocess_runner,
             )
             ledger_p = CheckpointLedger(cache_root / "runs" / engine_tag / "checkpoint_ledger.jsonl")
             if all(is_pod_completed_and_harvested(ledger_p, p) for p in PILOT_PODS):
                 gate_lock = assert_pilot_gate_g_locked(cache_root, ledger_p)
-                lock_file = cache_root / "logs" / "gate_g_locked.json"
-                _atomic_write_json(lock_file, gate_lock)
+                _atomic_write_json(gate_lock_file, gate_lock)
                 for wid, rec in workers.items():
-                    if wid != "p0_bootstrap" and rec.get("public_ip") and rec.get("state") == "RUNNING":
+                    if wid != "p0_bootstrap" and rec.get("public_ip") and rec.get("state") in ("RUNNING", "WAITING_GATE_G"):
                         _run_ssh(
                             str(rec["public_ip"]),
                             infra.ssh_private_key_path,
                             f"cat > {PHASE1_REMOTE_CACHE_DIR}/logs/gate_g_locked.json",
-                            input_text=lock_file.read_text(encoding="utf-8"),
+                            input_text=gate_lock_file.read_text(encoding="utf-8"),
                             subprocess_runner=subprocess_runner,
                         )
                 state["gate_g_locked"] = True
                 actions.append("gate_g_locked_and_broadcast")
+                save_phase1_state(state_path, state)
 
     # 5. Global Plane 2A once all P1..P10b are COMPLETED && HARVESTED
     if not state.get("global_plane2a_done"):
@@ -2146,17 +3323,20 @@ def supervise_phase1_once(
             )
             state["global_plane2a_done"] = True
             actions.append("global_plane2a_and_priority0_completed")
+            save_phase1_state(state_path, state)
 
-    # 6. Auto-terminate On-Demand Head VM ($0.038/hr -> $0.00/hr) once Phase 1 + archiving are 100% finished
+    # 6. Auto-terminate paid On-Demand Head VM ($0.038/hr -> $0.00/hr) once Phase 1 + archiving are 100% finished;
+    #    NEVER terminate Always-Free `VM.Standard.A1.Flex` Head!
     if state.get("global_plane2a_done"):
         head = state.get("head") if isinstance(state.get("head"), dict) else {}
         head_ocid = str(head.get("instance_ocid") or "").strip()
         head_state = str(head.get("state") or "RUNNING").upper()
+        head_shape = str(head.get("shape") or "").strip()
         all_wave1_done = all(
             str((workers.get(s.worker_id) or {}).get("state") or "").upper() in ("COMPLETED", "HANDED_OFF")
             for s in WAVE1_WORKER_SPECS
         )
-        if head_ocid and head_state not in _TERMINATED_STATES and all_wave1_done:
+        if head_ocid and head_shape != "VM.Standard.A1.Flex" and head_state not in _TERMINATED_STATES and all_wave1_done:
             live_vols = _as_list(
                 oci_runner.run_json(["bv", "volume", "list", "--compartment-id", infra.compartment_ocid, "--all"])
             )
@@ -2168,6 +3348,7 @@ def supervise_phase1_once(
             ]
             if not remaining_staging:
                 _terminate_instance_and_wait(oci_runner, head_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                _reconcile_worker_spend(spend_ledger, head, now_epoch=now_wall, note="auto_terminated_head")
                 head["state"] = "TERMINATED"
                 state["head"] = head
                 actions.append("auto_terminated_on_demand_head_zero_burn")

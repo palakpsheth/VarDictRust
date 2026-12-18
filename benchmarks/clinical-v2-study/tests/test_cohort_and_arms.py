@@ -869,3 +869,372 @@ def test_live_vardictrust_mre11a_amplicon_sp_exceptions_caught_zero(
     assert inv.stats_json_path.is_file()
     stats = json.loads(inv.stats_json_path.read_text(encoding="utf-8"))
     assert stats["exceptions_caught"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Task P4: soc_local_wrappers.py, is_wgs-only contigs, 5-dataset Arm A
+# ---------------------------------------------------------------------------
+
+
+def test_soc_local_wrappers_all_9_cohorts_and_conditional_whatshap(
+    media_tmp_cache: pathlib.Path,
+    live_manifest: dict,
+) -> None:
+    # Real-data provenance: VarDictJava Colo829-18_S3-sort.bam, hg19.fa, golden/vardict.simple.vcf,
+    # config/plane0_pods_manifest.json, config/claims_72_matrix.tsv.
+    import pysam
+
+    from lib.caller_arms import SOC_LOCAL_2MB_CALLERS
+    from lib.soc_local_wrappers import (
+        HAPLOTAG_CANDIDATE_DATASETS,
+        alignment_has_hp_tags,
+        maybe_run_whatshap_haplotag,
+        run_crispresso_pipeline,
+        run_filt3r_pipeline,
+        run_lofreq_pipeline,
+        run_modkit_pileup_pipeline,
+        run_msisensor_pro_pipeline,
+        run_mutect2_pipeline,
+    )
+
+    assert HAPLOTAG_CANDIDATE_DATASETS == frozenset({"C16-D1", "C16-D3", "C15-D3", "C16-D2"})
+
+    rows = {r.dataset_id: r for r in load_claims_matrix(MATRIX_PATH)}
+    refs = live_manifest["references"]
+
+    # 1. Verify caller_arms wires all 9 local SoC cohorts through lib.soc_local_wrappers (zero placeholders)
+    sample_datasets = {
+        "C04-D4": "mutect2",
+        "C08-D3": "filt3r",
+        "C09-D1": "crispresso2",
+        "C14-D3": "lofreq",
+        "C14-D4": "mutect2",
+        "C15-D3": "ont-modkit",
+        "C16-D1": "ont-modkit",
+        "HPC-5": "msisensor-pro",
+        "HPC-7": "crispresso2",
+    }
+    assert set(SOC_LOCAL_2MB_CALLERS.keys()) == {
+        "C04-D4",
+        "C08-D3",
+        "C09",
+        "C14-D3",
+        "C14-D4",
+        "C15",
+        "C16",
+        "HPC-5",
+        "HPC-7",
+    }
+    for ds_id, tool in sample_datasets.items():
+        items = [
+            it
+            for it in resolve_cohort_items(rows[ds_id], live_manifest)
+            if str(it.get("dest", "")).endswith((".bam", ".cram"))
+        ][:2]
+        invs = build_arm_invocations(
+            rows[ds_id],
+            items,
+            READONLY_BIN,
+            media_tmp_cache,
+            refs,
+            include_subarms=False,
+            arms_filter="Arm_SoC",
+        )
+        assert invs, f"Missing Arm_SoC invocation for {ds_id}"
+        soc_inv = invs[0]
+        assert soc_inv.mode == "soc_local"
+        assert soc_inv.arm_id == f"Arm_SoC_{tool}"
+        assert soc_inv.argv[1:4] == ["-m", "lib.soc_local_wrappers", tool], soc_inv.argv
+        if tool == "ont-modkit":
+            assert not str(soc_inv.out_path).endswith((".vcf", ".vcf.gz", ".bgz"))
+            assert "--haplotag-if-missing" in soc_inv.argv
+        elif tool in ("msisensor-pro", "crispresso2"):
+            assert not str(soc_inv.out_path).endswith((".vcf", ".vcf.gz", ".bgz"))
+        else:
+            assert str(soc_inv.out_path).endswith(".vcf.gz")
+
+    # 2. Prepare real BAM & CRAM 3.1 slice from Colo829-18_S3-sort.bam + hg19.fa
+    colo_bam = VJ_BAMS_DIR / "Colo829-18_S3-sort.bam"
+    hg19_fa = VJ_FASTAS_DIR / "hg19.fa"
+    s3_bed = REPO_ROOT / "harness" / "slices" / "s3.bed"
+    golden_vcf = REPO_ROOT / "golden" / "vardict.simple.vcf"
+    assert colo_bam.is_file() and hg19_fa.is_file() and s3_bed.is_file() and golden_vcf.is_file()
+
+    # Verify modkit strictly forbids .vcf.gz output
+    with pytest.raises(ValueError, match="bedMethyl|vcf"):
+        run_modkit_pileup_pipeline(
+            str(colo_bam),
+            hg19_fa,
+            media_tmp_cache / "bad.vcf.gz",
+            tmpdir=media_tmp_cache / "tmp",
+        )
+
+    # 3. Verify conditional whatshap haplotag: absent HP -> invokes whatshap; present HP -> skips
+    assert alignment_has_hp_tags(colo_bam) is False
+    hp_bam = media_tmp_cache / "tmp" / "colo_hp_tagged.bam"
+    hp_bam.parent.mkdir(parents=True, exist_ok=True)
+    with pysam.AlignmentFile(str(colo_bam), "rb") as src:
+        with pysam.AlignmentFile(str(hp_bam), "wb", header=src.header) as dst:
+            for idx, r in enumerate(src.fetch(until_eof=True)):
+                if idx >= 10:
+                    break
+                r.set_tag("HP", 1 if idx % 2 == 0 else 2)
+                dst.write(r)
+    pysam.index(str(hp_bam))
+    assert alignment_has_hp_tags(hp_bam) is True
+
+    phased_vcf = media_tmp_cache / "tmp" / "real_phased.vcf.gz"
+    subprocess.check_call(
+        [str(STUDY_CACHE_DIR / "conda-cli" / "bin" / "bgzip"), "-c", str(golden_vcf)],
+        stdout=open(phased_vcf, "wb"),
+    )
+
+    wh_cmds: list[list[str]] = []
+
+    def fake_wh_runner(cmd, **kw):
+        wh_cmds.append(list(cmd))
+        if any("whatshap" in str(c) for c in cmd) and "-o" in cmd:
+            out_p = pathlib.Path(cmd[cmd.index("-o") + 1])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(hp_bam.read_bytes())
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    # Skip when HP tags already present
+    out_p_skip, ran_skip = maybe_run_whatshap_haplotag(
+        hp_bam,
+        hg19_fa,
+        phased_vcf,
+        media_tmp_cache / "tmp" / "should_not_exist.bam",
+        runner=fake_wh_runner,
+    )
+    assert ran_skip is False and out_p_skip == hp_bam and wh_cmds == []
+
+    # Run when HP tags absent
+    out_p_run, ran_run = maybe_run_whatshap_haplotag(
+        colo_bam,
+        hg19_fa,
+        phased_vcf,
+        media_tmp_cache / "tmp" / "tagged_out.bam",
+        runner=fake_wh_runner,
+    )
+    assert ran_run is True
+    assert any("whatshap" in str(c[0]) and "haplotag" in c for c in wh_cmds)
+
+    # 4. Verify Mutect2 -> LearnReadOrientationModel -> FilterMutectCalls, LoFreq, FiLT3r,
+    #    CRISPResso, cached msisensor-pro scan + msi, and modkit pileup pipelines
+    recorded: list[list[str]] = []
+
+    def fake_pipeline_runner(cmd, **kw):
+        c_list = [str(x) for x in cmd]
+        recorded.append(c_list)
+        joined = " ".join(c_list)
+        if "Mutect2" in c_list and "-O" in c_list:
+            pathlib.Path(c_list[c_list.index("-O") + 1]).write_bytes(phased_vcf.read_bytes())
+            if "--f1r2-tar-gz" in c_list:
+                pathlib.Path(c_list[c_list.index("--f1r2-tar-gz") + 1]).write_bytes(b"F1R2")
+        elif "LearnReadOrientationModel" in c_list and "-O" in c_list:
+            pathlib.Path(c_list[c_list.index("-O") + 1]).write_bytes(b"OBM")
+        elif "FilterMutectCalls" in c_list and "-O" in c_list:
+            pathlib.Path(c_list[c_list.index("-O") + 1]).write_bytes(phased_vcf.read_bytes())
+        elif "lofreq" in c_list[0] and "call" in c_list and "-o" in c_list:
+            pathlib.Path(c_list[c_list.index("-o") + 1]).write_text(
+                golden_vcf.read_text(encoding="utf-8")[:2048], encoding="utf-8"
+            )
+        elif "lofreq" in c_list[0] and "indelqual" in c_list and "-o" in c_list:
+            pathlib.Path(c_list[c_list.index("-o") + 1]).write_bytes(colo_bam.read_bytes())
+        elif "filt3r" in c_list[0].lower() and "--out" in c_list:
+            out_j = pathlib.Path(c_list[c_list.index("--out") + 1])
+            out_j.write_text("{}\n", encoding="utf-8")
+            out_v = out_j.with_suffix(".vcf")
+            out_v.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", encoding="utf-8")
+        elif "CRISPResso" in c_list[0] and "-o" in c_list:
+            od = pathlib.Path(c_list[c_list.index("-o") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "CRISPResso_quantification_of_editing_frequency.txt").write_text("Unmodified\t100\n", encoding="utf-8")
+        elif "msisensor-pro" in c_list[0] and "scan" in c_list and "-o" in c_list:
+            pathlib.Path(c_list[c_list.index("-o") + 1]).write_text("chr1\t756000\t1\t10\n", encoding="utf-8")
+        elif "msisensor-pro" in c_list[0] and ("msi" in c_list or "pro" in c_list) and "-o" in c_list:
+            pathlib.Path(c_list[c_list.index("-o") + 1]).write_text("Total_Number_of_Sites\t1\n", encoding="utf-8")
+        elif "modkit" in c_list[0] and "pileup" in c_list and "--help" in c_list:
+            return subprocess.CompletedProcess(c_list, 0, "--phased\n", "")
+        elif "modkit" in c_list[0] and "pileup" in c_list:
+            target = pathlib.Path(c_list[-1])
+            if "--phased" in c_list or "--partition-tag" in c_list:
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "combined.bedmethyl").write_text("chr1\t756000\t756001\tm\t10\t+\n", encoding="utf-8")
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("chr1\t756000\t756001\tm\t10\t+\n", encoding="utf-8")
+        elif "samtools" in c_list[0] and "view" in c_list and "-o" in c_list:
+            pathlib.Path(c_list[c_list.index("-o") + 1]).write_bytes(colo_bam.read_bytes())
+        elif "samtools" in c_list[0] and "collate" in c_list and "-o" in c_list:
+            pathlib.Path(c_list[c_list.index("-o") + 1]).write_bytes(colo_bam.read_bytes())
+        elif "samtools" in c_list[0] and "fastq" in c_list:
+            for fl in ("-1", "-2", "-0"):
+                if fl in c_list:
+                    dest_fq = c_list[c_list.index(fl) + 1]
+                    if dest_fq != "/dev/null":
+                        pathlib.Path(dest_fq).write_bytes(b"@r1\nACGT\n+\nIIII\n")
+        elif "bgzip" in c_list[0] or "bcftools" in c_list[0]:
+            if "-o" in c_list:
+                pathlib.Path(c_list[c_list.index("-o") + 1]).write_bytes(phased_vcf.read_bytes())
+        elif "whatshap" in c_list[0] and "-o" in c_list:
+            pathlib.Path(c_list[c_list.index("-o") + 1]).write_bytes(hp_bam.read_bytes())
+        return subprocess.CompletedProcess(c_list, 0, "", "")
+
+    # Mutect2 3-step chain
+    recorded.clear()
+    m2_out = media_tmp_cache / "soc" / "m2.vcf.gz"
+    run_mutect2_pipeline(f"{colo_bam}|{colo_bam}", hg19_fa, m2_out, bed_path=s3_bed, tmpdir=media_tmp_cache / "tmp", runner=fake_pipeline_runner)
+    gatk_steps = [c[1] for c in recorded if "gatk" in c[0]]
+    assert gatk_steps == ["Mutect2", "LearnReadOrientationModel", "FilterMutectCalls"]
+
+    # LoFreq
+    recorded.clear()
+    lf_out = media_tmp_cache / "soc" / "lf.vcf.gz"
+    run_lofreq_pipeline(str(colo_bam), hg19_fa, lf_out, bed_path=s3_bed, tmpdir=media_tmp_cache / "tmp", runner=fake_pipeline_runner)
+    assert any("lofreq" in c[0] and "call" in c for c in recorded)
+
+    # FiLT3r (CRAM/BAM -> FASTQ -> filt3r --vcf)
+    recorded.clear()
+    f3_out = media_tmp_cache / "soc" / "f3.vcf.gz"
+    run_filt3r_pipeline(str(colo_bam), hg19_fa, f3_out, bed_path=s3_bed, tmpdir=media_tmp_cache / "tmp", runner=fake_pipeline_runner)
+    assert any("samtools" in c[0] and "fastq" in c for c in recorded)
+    assert any("filt3r" in c[0].lower() and "--vcf" in c for c in recorded)
+
+    # CRISPResso (CRAM/BAM -> FASTQ -> CRISPResso)
+    recorded.clear()
+    cr_out = media_tmp_cache / "soc" / "crispr_out"
+    run_crispresso_pipeline(str(colo_bam), hg19_fa, cr_out, region="chr1:755918-756117", tmpdir=media_tmp_cache / "tmp", runner=fake_pipeline_runner)
+    assert any("samtools" in c[0] and "fastq" in c for c in recorded)
+    assert any("CRISPResso" in c[0] and "-a" in c for c in recorded)
+
+    # msisensor-pro cached scan + msi (2nd call reuses cache!)
+    recorded.clear()
+    scan_cache = media_tmp_cache / "msisensor_cache"
+    run_msisensor_pro_pipeline(f"{colo_bam}|{colo_bam}", hg19_fa, media_tmp_cache / "soc" / "msi1.tsv", scan_cache_dir=scan_cache, tmpdir=media_tmp_cache / "tmp", runner=fake_pipeline_runner)
+    assert sum(1 for c in recorded if "msisensor-pro" in c[0] and "scan" in c) == 1
+    assert sum(1 for c in recorded if "msisensor-pro" in c[0] and "msi" in c) == 1
+    run_msisensor_pro_pipeline(f"{colo_bam}|{colo_bam}", hg19_fa, media_tmp_cache / "soc" / "msi2.tsv", scan_cache_dir=scan_cache, tmpdir=media_tmp_cache / "tmp", runner=fake_pipeline_runner)
+    assert sum(1 for c in recorded if "msisensor-pro" in c[0] and "scan" in c) == 1, "scan list must be cached!"
+    assert sum(1 for c in recorded if "msisensor-pro" in c[0] and "msi" in c) == 2
+
+    # modkit pileup with conditional whatshap haplotag on C16-D1
+    recorded.clear()
+    mk_out = media_tmp_cache / "soc" / "c16_d1.bedmethyl"
+    run_modkit_pileup_pipeline(
+        str(colo_bam),
+        hg19_fa,
+        mk_out,
+        dataset_id="C16-D1",
+        phased_vcf=phased_vcf,
+        haplotag_if_missing=True,
+        tmpdir=media_tmp_cache / "tmp",
+        runner=fake_pipeline_runner,
+    )
+    assert any("whatshap" in c[0] and "haplotag" in c for c in recorded)
+    assert any("modkit" in c[0] and "pileup" in c for c in recorded)
+
+
+def test_is_wgs_only_contig_expansion_hs37d5_naming_and_selective_5_dataset_arm_a(
+    media_tmp_cache: pathlib.Path,
+    live_manifest: dict,
+) -> None:
+    # Real-data provenance: config/plane0_pods_manifest.json, config/claims_72_matrix.tsv,
+    # VarDictJava Colo829-18_S3-sort.bam (idxstats covered contigs: chr1, chr10).
+    from lib.caller_arms import (
+        GRCH38_PRIMARY_CONTIGS,
+        HS37D5_PRIMARY_CONTIGS,
+        SELECTIVE_FULL_AUTOSOME_ARM_A_DATASETS,
+    )
+
+    assert SELECTIVE_FULL_AUTOSOME_ARM_A_DATASETS == frozenset({"C08-D4", "C03-D1", "C03-D2", "C03-D3", "C03-D4"})
+    assert len(GRCH38_PRIMARY_CONTIGS) == 24 and GRCH38_PRIMARY_CONTIGS[0] == "chr1" and GRCH38_PRIMARY_CONTIGS[-1] == "chrY"
+    assert len(HS37D5_PRIMARY_CONTIGS) == 24 and HS37D5_PRIMARY_CONTIGS[0] == "1" and HS37D5_PRIMARY_CONTIGS[-1] == "Y"
+
+    rows = {r.dataset_id: r for r in load_claims_matrix(MATRIX_PATH)}
+    refs = live_manifest["references"]
+
+    # 1. Non-WGS BED-less cohorts C08-D3 & C18-D3 MUST stay unexpanded (NEVER 24 contigs!)
+    for non_wgs_ds in ("C08-D3", "C18-D3"):
+        items = resolve_cohort_items(rows[non_wgs_ds], live_manifest)[:1]
+        invs = build_arm_invocations(
+            rows[non_wgs_ds], items, READONLY_BIN, media_tmp_cache, refs, include_subarms=False, arms_filter=("Arm_A", "Arm_B1", "Arm_B2")
+        )
+        for inv in invs:
+            assert len(inv.contig_shards) == 0, f"{non_wgs_ds} {inv.arm_id} must NOT expand to 24 contigs"
+
+    # Non-WGS BED-less with real BAM on disk -> scoped strictly to non-empty idxstats contigs (chr1, chr10)
+    colo_bam = VJ_BAMS_DIR / "Colo829-18_S3-sort.bam"
+    idx_item = {
+        "id": "C08D3_IDXSTATS_REAL",
+        "dataset_id": "C08-D3",
+        "ref_fasta_id": "GRCh38.d1.vd1",
+        "dest": str(colo_bam),
+        "bam_path": str(colo_bam),
+    }
+    invs_idx = build_arm_invocations(
+        rows["C08-D3"], [idx_item], READONLY_BIN, media_tmp_cache, refs, include_subarms=False, arms_filter=("Arm_B1",)
+    )
+    assert len(invs_idx) == 1
+    assert [s.contig for s in invs_idx[0].contig_shards] == ["chr1", "chr10"]
+
+    # 2. WGS modern arms expand to exact 24 single-region -R shards; hs37d5 derives 1..22,X,Y
+    hs37_wgs_item = {
+        "id": "WGS_HS37_SAMPLE",
+        "dataset_id": "C01-D1",
+        "ref_fasta_id": "hs37d5",
+        "dest": "pods/P3/hs37_wgs.cram",
+    }
+    invs_hs37 = build_arm_invocations(
+        rows["C01-D1"], [hs37_wgs_item], READONLY_BIN, media_tmp_cache, refs, include_subarms=False, arms_filter=("Arm_A", "Arm_B1", "Arm_B2")
+    )
+    by_arm_hs37 = {i.arm_id: i for i in invs_hs37}
+    assert [s.contig for s in by_arm_hs37["Arm_B1"].contig_shards] == list(HS37D5_PRIMARY_CONTIGS)
+    assert [s.contig for s in by_arm_hs37["Arm_B2"].contig_shards] == list(HS37D5_PRIMARY_CONTIGS)
+    # Non-selective WGS Arm_A stays on 3-contig stratum (1, 21, 22)
+    assert [s.contig for s in by_arm_hs37["Arm_A"].contig_shards] == ["1", "21", "22"]
+    for shard in (*by_arm_hs37["Arm_B1"].contig_shards, *by_arm_hs37["Arm_A"].contig_shards):
+        reg = shard.argv[shard.argv.index("-R") + 1]
+        assert "," not in reg and ":" in reg and "-" in reg
+        assert "-z" not in shard.argv and "-E" not in shard.argv and "--no-end" not in shard.argv
+
+    # 3. Selective full-autosome Arm A (22 autosomes) on exact 5 canonical datasets + C03-D1 ref_fasta_id equality
+    for sel_ds in ("C08-D4", "C03-D2", "C03-D3", "C03-D4"):
+        items = resolve_cohort_items(rows[sel_ds], live_manifest)
+        invs = build_arm_invocations(
+            rows[sel_ds], items, READONLY_BIN, media_tmp_cache, refs, include_subarms=False, arms_filter=("Arm_A", "Arm_B1")
+        )
+        arm_a_list = [i for i in invs if i.arm_id == "Arm_A"]
+        arm_b1_list = [i for i in invs if i.arm_id == "Arm_B1"]
+        assert len(arm_a_list) == 1
+        assert [s.contig for s in arm_a_list[0].contig_shards] == [f"chr{i}" for i in range(1, 23)]
+        assert [s.contig for s in arm_b1_list[0].contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
+
+    # C03-D1: enforces ref_fasta_id equality -> GIABv3 T_195x+N_169x pair gets 22-autosome Arm_A,
+    # while GRCh38.d1.vd1 passages p2/p13 stay unpaired on 3-contig Arm_A stratum!
+    c03d1_items = resolve_cohort_items(rows["C03-D1"], live_manifest)
+    c03d1_invs = build_arm_invocations(
+        rows["C03-D1"], c03d1_items, READONLY_BIN, media_tmp_cache, refs, include_subarms=False, arms_filter=("Arm_A",)
+    )
+    giab_pair = [i for i in c03d1_invs if i.ref_fasta_id == "GRCh38_GIABv3"]
+    d1vd1_singles = [i for i in c03d1_invs if i.ref_fasta_id == "GRCh38.d1.vd1"]
+    assert len(giab_pair) == 1
+    assert "|" in giab_pair[0].argv[giab_pair[0].argv.index("-b") + 1]
+    assert "T_195x" in giab_pair[0].item_id and "N_D_169x" in giab_pair[0].item_id
+    assert [s.contig for s in giab_pair[0].contig_shards] == [f"chr{i}" for i in range(1, 23)]
+    assert len(d1vd1_singles) == 2
+    for single in d1vd1_singles:
+        assert "|" not in single.argv[single.argv.index("-b") + 1], "Must never pair mismatched ref_fasta_id!"
+        assert [s.contig for s in single.contig_shards] == ["chr1", "chr21", "chr22"]
+
+    # 4. HiFi/ONT WGS Arm_A stays on 3-contig stratum while Arm_B1 expands to 24 contigs
+    for lr_ds in ("C15-D1", "C16-D1"):
+        items = resolve_cohort_items(rows[lr_ds], live_manifest)
+        invs = build_arm_invocations(
+            rows[lr_ds], items, READONLY_BIN, media_tmp_cache, refs, include_subarms=False, arms_filter=("Arm_A", "Arm_B1")
+        )
+        by_arm = {i.arm_id: i for i in invs}
+        assert [s.contig for s in by_arm["Arm_A"].contig_shards] == ["chr1", "chr21", "chr22"]
+        assert [s.contig for s in by_arm["Arm_B1"].contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
+

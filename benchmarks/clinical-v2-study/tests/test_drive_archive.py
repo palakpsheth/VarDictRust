@@ -2192,6 +2192,58 @@ def test_drive_chunk_size_error_classification_pre_file_hook_and_transient_retry
         )
 
 
+def test_push_pod_cli_exits_rc2_on_any_deferral_or_cooldown_and_128m_large_upload_tmpfs_copy(
+    drive_env: dict[str, pathlib.Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import lib.drive_archive as da
+
+    cache_dir = drive_env["cache_dir"] / "cache_push_rc2"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Fail-closed push-pod exit code 2 whenever deferred_daily_cap, deferred_tier2_quota,
+    #    or quota_cooldown_triggered is truthy (even if ok=True).
+    for case_name, overrides, expected_rc in [
+        ("deferred_daily_cap", {"ok": True, "deferred_daily_cap": [{"id": "X"}]}, 2),
+        ("deferred_tier2_quota", {"ok": True, "deferred_tier2_quota": [{"id": "Y"}]}, 2),
+        ("quota_cooldown_triggered", {"ok": True, "quota_cooldown_triggered": True}, 2),
+        ("all_clean", {"ok": True, "deferred_daily_cap": [], "deferred_tier2_quota": [], "quota_cooldown_triggered": False}, 0),
+        ("hard_failure", {"ok": False, "deferred_daily_cap": [], "deferred_tier2_quota": [], "quota_cooldown_triggered": False}, 1),
+    ]:
+        payload = {
+            "pod_id": "P2",
+            "ok": True,
+            "deferred_daily_cap": [],
+            "deferred_tier2_quota": [],
+            "quota_cooldown_triggered": False,
+            **overrides,
+        }
+        monkeypatch.setattr(da, "archive_pod_items_to_drive", lambda **_kw: payload)
+        rc = da.main(["push-pod", "--pod", "P2", "--cache-dir", str(cache_dir)])
+        assert rc == expected_rc, f"Case {case_name}: expected rc={expected_rc}, got {rc}"
+        capsys.readouterr()
+
+    # 2. >= 40 GiB upload uses --drive-chunk-size 128M + per-invocation 0600 tmpfs copy (unlinked after upload)
+    assert da.LARGE_UPLOAD_THRESHOLD_BYTES == 40 * (1024**3)
+    assert da.LARGE_UPLOAD_DRIVE_CHUNK_SIZE == "128M"
+    assert hasattr(da, "_per_invocation_tmpfs_rclone_conf")
+
+    conf_dir = cache_dir / "xdg_config" / "rclone"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    ro_conf = conf_dir / "rclone.conf"
+    ro_conf.write_text("[vardictrust_gdrive]\ntype = drive\nscope = drive\n", encoding="utf-8")
+    os.chmod(ro_conf, 0o400)
+
+    with da._per_invocation_tmpfs_rclone_conf(ro_conf) as inv_conf:
+        assert inv_conf != ro_conf
+        assert inv_conf.parent == ro_conf.parent
+        assert inv_conf.is_file()
+        assert (inv_conf.stat().st_mode & 0o777) == 0o600
+        assert inv_conf.read_text(encoding="utf-8") == ro_conf.read_text(encoding="utf-8")
+        inv_copy_path = inv_conf
+    assert not inv_copy_path.exists(), "Per-invocation 0600 tmpfs copy must be unlinked in finally"
+
+
+
 
 
 

@@ -22,13 +22,15 @@ Emits structured JSON receipts to stdout with secret redaction, enforces
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any, Mapping, Sequence
 
 from lib._conveyor import DEFAULT_CACHE_DIR, validate_media_backups_path
@@ -67,6 +69,8 @@ _ARM_TOKEN_RE = re.compile(
 )
 _RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+:@=-]+$")
+_RC2_OR_LATER_TAG_RE = re.compile(r"(?:^|[._-])rc([2-9]|[1-9][0-9]+)(?:$|[._-])", re.IGNORECASE)
+_DEFAULT_RC2_HEADROOM_GATE_USD = 185.0
 _EXTRA_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"ya29\.[A-Za-z0-9._-]+"),
     re.compile(r"1//[A-Za-z0-9._-]+"),
@@ -249,8 +253,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--max-parallel-spot-workers",
         type=int,
-        default=11,
-        help="Maximum concurrent Preemptible/Spot compute workers (default: 11; 1..32)",
+        default=16,
+        help="Maximum concurrent Preemptible/Spot compute workers (default: 16; 1..32)",
     )
     parser.add_argument(
         "--dry-run",
@@ -318,6 +322,12 @@ def build_parser() -> argparse.ArgumentParser:
             )
         elif subcmd == "drain-loop":
             sp.add_argument(
+                "--auth",
+                choices=("auto", "api_key", "instance_principal"),
+                default="auto",
+                help="OCI CLI authentication mode (auto|api_key|instance_principal; default: auto)",
+            )
+            sp.add_argument(
                 "--object-storage-bucket",
                 default="",
                 help="Optional OCI Always-Free Object Storage bucket for Priority-0 .tar.zst mirror",
@@ -350,6 +360,26 @@ def build_parser() -> argparse.ArgumentParser:
                 type=float,
                 default=1800.0,
                 help="Cooldown sleep in seconds while paused in PAUSED_DAILY_QUOTA (default: 1800)",
+            )
+        elif subcmd == "run-rerun":
+            sp.add_argument(
+                "--execute",
+                action="store_true",
+                default=False,
+                help="Optional alias confirming live Phase-2 rerun launch (live launch is default when --dry-run is unset)",
+            )
+            sp.add_argument(
+                "--rc2-headroom-gate-usd",
+                type=float,
+                default=_DEFAULT_RC2_HEADROOM_GATE_USD,
+                help="Maximum cumulative effective OCI spend (USD) allowed before launching an rc2+ rerun (default: 185.00)",
+            )
+        elif subcmd == "audit-always-free":
+            sp.add_argument(
+                "--a1-uptime-hours",
+                type=float,
+                default=None,
+                help="Optional measured A1.Flex uptime in hours (default: derived from instance time-created, else 0.0)",
             )
         elif subcmd == "smoke-live":
             sp.add_argument(
@@ -392,14 +422,62 @@ def _load_optional_infra_manifest(cache_dir: Path) -> tuple[Any | None, Path, li
     return manifest, mf_path, warnings
 
 
-def _build_oci_runner(cache_dir: Path, *, dry_run: bool) -> Any:
-    from lib.oci_control_plane import OciCliRunner
+def _build_oci_runner(cache_dir: Path, *, dry_run: bool, auth: str | None = None) -> Any:
+    from lib.oci_control_plane import DEFAULT_OCI_CLI_BIN, OciCliRunner
 
+    oci_bin: Path | None = None
+    for cand in (
+        cache_dir / "oci-venv" / "bin" / "oci",
+        Path("/opt/vardictrust/oci-venv/bin/oci"),
+        DEFAULT_OCI_CLI_BIN,
+    ):
+        if cand.is_file():
+            oci_bin = cand
+            break
+
+    eff_auth = str(auth).strip() if auth else None
+    if eff_auth == "instance_principal":
+        return OciCliRunner(
+            oci_bin=oci_bin,
+            config_file=None,
+            dry_run=dry_run,
+            auth="instance_principal",
+        )
     local_cfg = cache_dir / "xdg_config" / "oci" / "config"
     return OciCliRunner(
+        oci_bin=oci_bin,
         config_file=local_cfg if local_cfg.is_file() else None,
         dry_run=dry_run,
+        auth=None if eff_auth in (None, "", "api_key") else eff_auth,
     )
+
+
+def _is_rc2_or_later_tag(engine_tag: str) -> bool:
+    return bool(_RC2_OR_LATER_TAG_RE.search(str(engine_tag or "").strip()))
+
+
+def _compute_a1_uptime_hours(
+    raw_inventory: Mapping[str, Any],
+    *,
+    now_epoch: float | None = None,
+) -> float:
+    from lib.drive_archive import _parse_iso_epoch
+
+    terminated = {"TERMINATED", "TERMINATING"}
+    now = datetime.now(timezone.utc).timestamp() if now_epoch is None else float(now_epoch)
+    uptimes: list[float] = []
+    for inst in raw_inventory.get("instances") or []:
+        if not isinstance(inst, Mapping):
+            continue
+        if str(inst.get("lifecycle-state") or "").upper() in terminated:
+            continue
+        if str(inst.get("shape") or "") != "VM.Standard.A1.Flex":
+            continue
+        created_ep = _parse_iso_epoch(inst.get("time-created"))
+        if created_ep is None:
+            return 0.0
+        uptimes.append(max(0.0, (now - created_ep) / 3600.0))
+    return round(min(uptimes), 3) if uptimes else 0.0
 
 
 def _summarize_inventory(raw_inventory: Mapping[str, Any]) -> dict[str, Any]:
@@ -821,10 +899,13 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
         COMBINED_DAILY_CEILING_BYTES,
         OCI_MAX_DAILY_UPLOAD_BYTES,
         CoordinatedUploadLedger,
+        discover_attached_staging_volumes,
+        discover_imds_instance_metadata,
         purge_interrupted_preemptible_partials,
         run_priority0_fast_handoff,
         run_priority_drive_drain_cycle,
         run_resilient_drain_daemon,
+        split_pod_tag,
     )
     from lib.oci_control_plane import PHOENIX_ADS
     from lib.oci_lifecycle_guard import collect_live_tenancy_inventory
@@ -842,18 +923,70 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
         combined_cap_bytes=COMBINED_DAILY_CEILING_BYTES,
     )
 
+    requested_auth = str(getattr(args, "auth", "auto") or "auto").strip()
     infra, _, warnings = _load_optional_infra_manifest(cache_dir)
-    runner = _build_oci_runner(cache_dir, dry_run=bool(args.dry_run or infra is None))
+    use_instance_principal = requested_auth == "instance_principal" or (
+        requested_auth == "auto"
+        and infra is None
+        and not args.dry_run
+        and os.environ.get("VARDICTRUST_CLOUD_BURST") == "1"
+    )
+    effective_auth = "instance_principal" if use_instance_principal else "api_key"
+    runner_dry_run = bool(args.dry_run) or (infra is None and not use_instance_principal)
+    runner = _build_oci_runner(
+        cache_dir,
+        dry_run=runner_dry_run,
+        auth=("instance_principal" if use_instance_principal else None),
+    )
+
+    compartment_ocid: str | None = infra.compartment_ocid if infra is not None else None
+    head_instance_ocid: str | None = None
+    imds_ad: str | None = None
+
+    if use_instance_principal and not args.dry_run:
+        try:
+            imds_meta = discover_imds_instance_metadata()
+            if imds_meta.get("compartment_ocid"):
+                compartment_ocid = imds_meta["compartment_ocid"]
+            if imds_meta.get("instance_ocid"):
+                head_instance_ocid = imds_meta["instance_ocid"]
+            if imds_meta.get("availability_domain"):
+                imds_ad = imds_meta["availability_domain"]
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"discover_imds_instance_metadata: {_redact_string(str(exc))}")
+        if not compartment_ocid:
+            _emit_error(
+                "drain-loop --auth instance_principal failed to discover compartment_ocid via IMDSv2 "
+                "and no infra_manifest.json is present"
+            )
+            return 1
+
+    discovered_vol_meta: dict[str, dict[str, Any]] = {}
+    can_discover_live = (not args.dry_run) and (compartment_ocid is not None) and (not runner_dry_run)
 
     def _discover_pod_volumes() -> dict[str, str]:
         discovered: dict[str, str] = {}
-        if infra is None or args.dry_run:
+        if not can_discover_live or not compartment_ocid:
             return discovered
+        if head_instance_ocid:
+            try:
+                disc_map, disc_meta = discover_attached_staging_volumes(
+                    runner,
+                    compartment_ocid=compartment_ocid,
+                    instance_ocid=head_instance_ocid,
+                    availability_domain=imds_ad,
+                )
+                discovered_vol_meta.clear()
+                discovered_vol_meta.update(disc_meta)
+                return disc_map
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"discover_attached_staging_volumes: {_redact_string(str(exc))}")
+                return discovered
         ads = tuple(getattr(infra, "availability_domains", ())) or PHOENIX_ADS
         try:
             raw_inv = collect_live_tenancy_inventory(
                 runner,
-                compartment_ocid=infra.compartment_ocid,
+                compartment_ocid=compartment_ocid,
                 availability_domains=ads,
             )
             for vol in raw_inv.get("volumes", []):
@@ -861,7 +994,8 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
                     continue
                 tags = vol.get("freeform-tags") or {}
                 if tags.get("vardictrust_role") == "staging" and tags.get("vardictrust_pod"):
-                    discovered[str(tags["vardictrust_pod"])] = str(vol["id"])
+                    for pod_id in split_pod_tag(str(tags["vardictrust_pod"])):
+                        discovered[pod_id] = str(vol["id"])
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"collect_live_tenancy_inventory: {_redact_string(str(exc))}")
         return discovered
@@ -887,11 +1021,11 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
     continuous = bool(getattr(args, "continuous", False))
     drain_report: Any = None
     daemon_report: Any = None
-    overall_ok = True
+    overall_ok = True if priority0_report is None else bool(priority0_report.ok)
     if continuous:
         daemon_report = run_resilient_drain_daemon(
             pod_volume_map=pod_volume_map,
-            pod_volume_map_fn=_discover_pod_volumes if (infra is not None and not args.dry_run) else None,
+            pod_volume_map_fn=_discover_pod_volumes if can_discover_live else None,
             manifest_path=manifest_path,
             cache_dir=cache_dir,
             coordinated_ledger=coord_ledger,
@@ -901,10 +1035,13 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
             oauth_poll_sec=float(getattr(args, "oauth_poll_sec", 60.0)),
             quota_cooldown_sec=float(getattr(args, "quota_cooldown_sec", 1800.0)),
             max_cycles=max(0, int(getattr(args, "max_cycles", 0))),
+            volume_attachments=discovered_vol_meta,
+            compartment_ocid=compartment_ocid,
+            head_instance_ocid=head_instance_ocid,
             dry_run=bool(args.dry_run),
         )
         drain_report = daemon_report.last_cycle_report
-        overall_ok = bool(daemon_report.ok)
+        overall_ok = overall_ok and bool(daemon_report.ok)
     elif pod_volume_map:
         drain_report = run_priority_drive_drain_cycle(
             pod_volume_map=pod_volume_map,
@@ -914,8 +1051,12 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
             oci_runner=runner,
             rclone_config=rclone_conf,
             remote=args.rclone_remote,
+            volume_attachments=discovered_vol_meta,
+            compartment_ocid=compartment_ocid,
+            head_instance_ocid=head_instance_ocid,
             dry_run=bool(args.dry_run),
         )
+        overall_ok = overall_ok and bool(drain_report.ok)
 
     drained_vols = (
         list(daemon_report.deleted_volume_ocids)
@@ -926,6 +1067,9 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
         {
             "command": "drain-loop",
             "ok": overall_ok,
+            "auth": effective_auth,
+            "compartment_ocid": compartment_ocid,
+            "head_instance_ocid": head_instance_ocid,
             "continuous": continuous,
             "dry_run": bool(args.dry_run),
             "cache_dir": cache_dir,
@@ -934,6 +1078,7 @@ def _handle_drain_loop(args: argparse.Namespace, cache_dir: Path, manifest_path:
             "rclone_remote": args.rclone_remote,
             "purged_partials": [str(p) for p in purged],
             "pod_volume_map": pod_volume_map,
+            "volume_attachments": discovered_vol_meta,
             "drained_volumes": drained_vols,
             "priority0_report": priority0_report,
             "drain_report": drain_report,
@@ -997,6 +1142,165 @@ def _handle_cross_arch_verify(args: argparse.Namespace, cache_dir: Path) -> int:
     return 0 if ok else 1
 
 
+def launch_live_phase2_rerun(
+    *,
+    engine_tag: str,
+    baseline_tag: str,
+    candidate_bin: Path,
+    arms: tuple[str, ...],
+    rerun_plan: Any,
+    worker_specs: Sequence[Any],
+    infra: Any,
+    oci_runner: Any,
+    spend_ledger: Any,
+    cache_dir: Path,
+    manifest_path: Path,
+    remote: str = DEFAULT_RCLONE_REMOTE,
+    baseline_results_dir: Path | None = None,
+    max_parallel_spot_workers: int = 8,
+    rc2_headroom_gate: Mapping[str, Any] | None = None,
+    sleep_fn: Any = None,
+) -> dict[str, Any]:
+    """Launch 8x 16c/128GB Preemptible Spot restore-only Phase-2 rerun workers."""
+    from lib.caller_arms import seed_baseline_summaries
+    from lib.oci_control_plane import OCI_EMERGENCY_HALT_FLAG_REL
+    from lib.oci_phase1_runner import (
+        PHASE1_INTER_CANDIDATE_SLEEP_SEC,
+        assert_only_head_is_on_demand,
+        ensure_local_gate_g_and_seed_drive_bootstrap,
+        launch_preemptible_phase1_worker,
+        load_phase1_state,
+        save_phase1_state,
+    )
+
+    eff_sleep = sleep_fn if sleep_fn is not None else time.sleep
+    halt_flag = cache_dir / OCI_EMERGENCY_HALT_FLAG_REL
+    if halt_flag.is_file():
+        return {
+            "ok": False,
+            "blocked_reason": "emergency_halt_flag_active",
+            "launched_count": 0,
+            "planned_worker_count": len(worker_specs),
+            "preemptible_only": True,
+            "drive_archive": "restore-only",
+            "skip_plane0_prep": True,
+        }
+
+    on_demand_audit = assert_only_head_is_on_demand(oci_runner, infra.compartment_ocid)
+
+    layout = resolve_run_layout(cache_dir, engine_tag=engine_tag)
+    baseline_src = (
+        baseline_results_dir
+        if baseline_results_dir is not None
+        else (cache_dir / "runs" / baseline_tag / "results")
+    )
+    baseline_seed_report: dict[str, Any] | None = None
+    if baseline_src.is_dir():
+        baseline_seed_report = seed_baseline_summaries(
+            baseline_src,
+            layout["results_dir"],
+            arm_prefixes=getattr(rerun_plan, "seed_baseline_arms", ("Arm_A", "Arm_SoC")),
+        )
+
+    local_boot = ensure_local_gate_g_and_seed_drive_bootstrap(
+        cache_dir,
+        manifest_path,
+        vardictrust_bin=candidate_bin,
+        repo_root=STUDY_DIR.parent.parent,
+        remote=remote,
+    )
+
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", engine_tag).strip("_") or "rerun"
+    state_path = cache_dir / "logs" / f"oci_phase2_rerun_{safe_tag}_state.json"
+    state = load_phase1_state(state_path)
+    state["phase"] = "phase2_rerun"
+    state["engine_tag"] = engine_tag
+    state["baseline_tag"] = baseline_tag
+    state["drive_archive"] = "restore-only"
+    state["skip_plane0_prep"] = True
+    state["arms"] = list(arms)
+    state["seed_baseline_arms"] = list(getattr(rerun_plan, "seed_baseline_arms", ("Arm_A", "Arm_SoC")))
+    state["candidate_bin"] = str(candidate_bin)
+    state["binary_sha256"] = getattr(rerun_plan, "binary_sha256", "")
+    state["preemptible_only"] = True
+    state["rc2_headroom_gate"] = dict(rc2_headroom_gate or {})
+    state["local_bootstrap"] = local_boot
+    state["baseline_seed_report"] = baseline_seed_report
+    workers: dict[str, dict[str, Any]] = state.setdefault("workers", {})
+
+    max_workers = max(1, min(len(worker_specs), int(max_parallel_spot_workers)))
+    launched_workers: list[dict[str, Any]] = []
+    reused_workers: list[str] = []
+    pending_worker_ids: list[str] = []
+    deferred_workers: dict[str, str] = {}
+
+    def _active_count() -> int:
+        return sum(
+            1
+            for rec in workers.values()
+            if isinstance(rec, Mapping) and str(rec.get("state") or "").upper() in ("RUNNING", "WAITING_GATE_G")
+        )
+
+    for spec in worker_specs:
+        existing = workers.get(spec.worker_id)
+        if isinstance(existing, Mapping) and str(existing.get("state") or "").upper() in (
+            "RUNNING",
+            "COMPLETED",
+            "HANDED_OFF",
+        ):
+            reused_workers.append(spec.worker_id)
+            continue
+        if _active_count() >= max_workers:
+            pending_worker_ids.append(spec.worker_id)
+            continue
+        if halt_flag.is_file():
+            deferred_workers[spec.worker_id] = "emergency_halt_flag_active"
+            break
+        if launched_workers:
+            eff_sleep(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
+        try:
+            w_rec = launch_preemptible_phase1_worker(
+                spec,
+                infra=infra,
+                oci_runner=oci_runner,
+                spend_ledger=spend_ledger,
+                cache_dir=cache_dir,
+                manifest_path=manifest_path,
+                remote=remote,
+                engine_tag=engine_tag,
+                prefer_same_ad=False,
+                preemptible_only=True,
+                repo_root=STUDY_DIR.parent.parent,
+                sleep_fn=eff_sleep,
+            )
+            workers[spec.worker_id] = w_rec
+            launched_workers.append(w_rec)
+            save_phase1_state(state_path, state)
+        except RuntimeError as exc:
+            deferred_workers[spec.worker_id] = _redact_string(str(exc))[:240]
+            save_phase1_state(state_path, state)
+
+    save_phase1_state(state_path, state)
+    return {
+        "ok": len(deferred_workers) == 0 and (len(launched_workers) > 0 or len(reused_workers) > 0),
+        "state_path": str(state_path),
+        "preemptible_only": True,
+        "drive_archive": "restore-only",
+        "skip_plane0_prep": True,
+        "arms": list(arms),
+        "seed_baseline_arms": list(getattr(rerun_plan, "seed_baseline_arms", ("Arm_A", "Arm_SoC"))),
+        "planned_worker_count": len(worker_specs),
+        "launched_count": len(launched_workers),
+        "reused_count": len(reused_workers),
+        "pending_worker_ids": pending_worker_ids,
+        "deferred_workers": deferred_workers,
+        "workers": workers,
+        "only_head_on_demand_audit": on_demand_audit,
+        "local_bootstrap": local_boot,
+        "baseline_seed_report": baseline_seed_report,
+    }
+
+
 def _handle_run_rerun(
     args: argparse.Namespace,
     cache_dir: Path,
@@ -1005,18 +1309,34 @@ def _handle_run_rerun(
     arms: tuple[str, ...] | None,
     vardictrust_bin: Path | None,
 ) -> int:
-    from lib.oci_control_plane import OciSpendLedger
+    from lib.oci_control_plane import OCI_EMERGENCY_HALT_FLAG_REL, PHOENIX_ADS, OciSpendLedger
     from lib.oci_lifecycle_guard import (
         DEFAULT_RERUN_ARMS,
         PHASE2_TARGET_MAX_USD,
         build_incremental_rerun_plan,
     )
+    from lib.oci_phase1_runner import (
+        RC2_HEADROOM_GATE_USD,
+        build_phase2_rerun_worker_specs,
+        can_launch_rc2_under_headroom,
+        load_phase1_state,
+    )
 
     if not args.engine_tag:
         _emit_error("run-rerun requires explicit --engine-tag <tag>")
         return 2
+    if bool(getattr(args, "execute", False)) and bool(args.dry_run):
+        _emit_error("run-rerun cannot combine --execute with --dry-run")
+        return 2
     if not args.dry_run and args.confirm_oci_budget_usd is None:
         _emit_error("run-rerun requires explicit --confirm-oci-budget-usd <= 240.00")
+        return 2
+
+    rc2_gate_usd = float(getattr(args, "rc2_headroom_gate_usd", RC2_HEADROOM_GATE_USD))
+    if rc2_gate_usd <= 0.0 or rc2_gate_usd > DEFAULT_OCI_BUDGET_CAP_USD:
+        _emit_error(
+            f"Invalid --rc2-headroom-gate-usd {rc2_gate_usd}; must be in (0, {DEFAULT_OCI_BUDGET_CAP_USD:.2f}]"
+        )
         return 2
 
     spend_ledger = OciSpendLedger(cache_dir / "logs" / "oci_spend_ledger.jsonl", max_budget_usd=budget_usd)
@@ -1035,33 +1355,99 @@ def _handle_run_rerun(
         repo_root=STUDY_DIR.parent.parent,
     )
 
-    if not args.dry_run:
+    p1_state = load_phase1_state(cache_dir / "logs" / "oci_phase1_state.json")
+    head_obj = p1_state.get("head") if isinstance(p1_state.get("head"), Mapping) else {}
+    preferred_ad = str(head_obj.get("availability_domain") or "").strip() or PHOENIX_ADS[-1]
+    arms_csv = ",".join(effective_arms)
+    worker_specs = tuple(
+        replace(spec, arms_filter=arms_csv)
+        for spec in build_phase2_rerun_worker_specs(args.engine_tag, preferred_ad=preferred_ad)
+    )
+
+    is_rc2_tag = _is_rc2_or_later_tag(args.engine_tag)
+    rc2_under_cap, eff_spent_usd = can_launch_rc2_under_headroom(
+        spend_ledger,
+        headroom_gate_usd=rc2_gate_usd,
+    )
+    rc2_gate_info = {
+        "applies": is_rc2_tag,
+        "allowed": (rc2_under_cap if is_rc2_tag else True),
+        "effective_spent_usd": eff_spent_usd,
+        "headroom_gate_usd": rc2_gate_usd,
+    }
+
+    blocked_reason: str | None = None
+    live_rerun: dict[str, Any] | None = None
+    overall_ok = True
+
+    if is_rc2_tag and not rc2_under_cap:
+        overall_ok = False
+        blocked_reason = "rc2_headroom_gate_exceeded"
+    elif not args.dry_run:
         infra, infra_path, _ = _load_optional_infra_manifest(cache_dir)
         if infra is None:
             _emit_error(f"Missing required OCI infra manifest for live run-rerun: {infra_path}")
             return 2
+        if not rerun_plan.binary_exists:
+            _emit_error(f"Candidate vardictrust binary does not exist for live run-rerun: {candidate_bin}")
+            return 2
+        if not rerun_plan.budget_ok:
+            overall_ok = False
+            blocked_reason = "rerun_budget_blocked"
+        elif (cache_dir / OCI_EMERGENCY_HALT_FLAG_REL).is_file():
+            overall_ok = False
+            blocked_reason = "emergency_halt_flag_active"
+        else:
+            live_rerun = launch_live_phase2_rerun(
+                engine_tag=args.engine_tag,
+                baseline_tag=args.baseline_tag,
+                candidate_bin=candidate_bin,
+                arms=effective_arms,
+                rerun_plan=rerun_plan,
+                worker_specs=worker_specs,
+                infra=infra,
+                oci_runner=_build_oci_runner(cache_dir, dry_run=False),
+                spend_ledger=spend_ledger,
+                cache_dir=cache_dir,
+                manifest_path=manifest_path,
+                remote=args.rclone_remote,
+                baseline_results_dir=(Path(args.baseline_results_dir) if args.baseline_results_dir else None),
+                max_parallel_spot_workers=int(getattr(args, "max_parallel_spot_workers", len(worker_specs))),
+                rc2_headroom_gate=rc2_gate_info,
+            )
+            overall_ok = bool(live_rerun.get("ok"))
+            if not overall_ok and live_rerun.get("blocked_reason"):
+                blocked_reason = str(live_rerun["blocked_reason"])
 
-    _emit_json(
-        {
-            "command": "run-rerun",
-            "ok": True,
-            "dry_run": bool(args.dry_run),
-            "manifest_path": manifest_path,
-            "cache_dir": cache_dir,
-            "engine_tag": args.engine_tag,
-            "baseline_tag": args.baseline_tag,
-            "baseline_results_dir": args.baseline_results_dir,
-            "vardictrust_bin": candidate_bin,
-            "arms": list(effective_arms),
-            "requested_drive_archive": args.drive_archive,
-            "drive_archive": getattr(rerun_plan, "drive_archive", "restore-only"),
-            "rclone_remote": args.rclone_remote,
-            "max_budget_usd": budget_usd,
-            "gcp_burst": "off",
-            "rerun_plan": rerun_plan,
-        }
-    )
-    return 0
+    payload: dict[str, Any] = {
+        "command": "run-rerun",
+        "ok": overall_ok,
+        "dry_run": bool(args.dry_run),
+        "execute": bool(getattr(args, "execute", False)) or (not bool(args.dry_run)),
+        "manifest_path": manifest_path,
+        "cache_dir": cache_dir,
+        "engine_tag": args.engine_tag,
+        "baseline_tag": args.baseline_tag,
+        "baseline_results_dir": args.baseline_results_dir,
+        "vardictrust_bin": candidate_bin,
+        "arms": list(effective_arms),
+        "seed_baseline_arms": list(getattr(rerun_plan, "seed_baseline_arms", ("Arm_A", "Arm_SoC"))),
+        "requested_drive_archive": args.drive_archive,
+        "drive_archive": getattr(rerun_plan, "drive_archive", "restore-only"),
+        "skip_plane0_prep": bool(getattr(rerun_plan, "skip_plane0_prep", True)),
+        "rclone_remote": args.rclone_remote,
+        "max_budget_usd": budget_usd,
+        "rc2_headroom_gate": rc2_gate_info,
+        "worker_specs": worker_specs,
+        "live_rerun": live_rerun,
+        "gcp_burst": "off",
+        "preemptible_only": True,
+        "rerun_plan": rerun_plan,
+    }
+    if blocked_reason is not None:
+        payload["blocked_reason"] = blocked_reason
+    _emit_json(payload)
+    return 0 if overall_ok else 1
 
 
 def _handle_audit_always_free(args: argparse.Namespace, cache_dir: Path) -> int:
@@ -1073,6 +1459,11 @@ def _handle_audit_always_free(args: argparse.Namespace, cache_dir: Path) -> int:
         detect_live_a1_always_free_cap,
         probe_always_free_compliance,
     )
+
+    explicit_uptime = getattr(args, "a1_uptime_hours", None)
+    if explicit_uptime is not None and float(explicit_uptime) < 0.0:
+        _emit_error(f"Invalid --a1-uptime-hours {explicit_uptime}; must be >= 0.0")
+        return 2
 
     infra, infra_path, warnings = _load_optional_infra_manifest(cache_dir)
     raw_inventory: dict[str, Any] = {
@@ -1086,6 +1477,8 @@ def _handle_audit_always_free(args: argparse.Namespace, cache_dir: Path) -> int:
     }
     cap_ocpus = DEFAULT_CONSERVATIVE_A1_FREE_OCPUS
     cap_ram_gib = DEFAULT_CONSERVATIVE_A1_FREE_RAM_GIB
+    inventory_ok = True
+    a1_uptime_hours = float(explicit_uptime) if explicit_uptime is not None else 0.0
 
     if infra is not None and not args.dry_run:
         runner = _build_oci_runner(cache_dir, dry_run=False)
@@ -1097,9 +1490,12 @@ def _handle_audit_always_free(args: argparse.Namespace, cache_dir: Path) -> int:
                 availability_domains=ads,
             )
         except Exception as exc:  # noqa: BLE001
+            inventory_ok = False
             warnings.append(f"collect_live_tenancy_inventory: {_redact_string(str(exc))}")
 
         inv_summary = _summarize_inventory(raw_inventory)
+        if explicit_uptime is None:
+            a1_uptime_hours = _compute_a1_uptime_hours(raw_inventory)
         # Only probe 4/24 entitlement via Usage API when an A1.Flex > 2/12 is actually running;
         # otherwise stay strictly on the conservative 2 OCPU / 12 GB default.
         if (
@@ -1115,6 +1511,7 @@ def _handle_audit_always_free(args: argparse.Namespace, cache_dir: Path) -> int:
                     infra.tenancy_ocid,
                     start_date_utc=start_utc,
                     end_date_utc=end_utc,
+                    a1_uptime_hours=a1_uptime_hours,
                 )
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"detect_live_a1_always_free_cap: {_redact_string(str(exc))}")
@@ -1126,15 +1523,17 @@ def _handle_audit_always_free(args: argparse.Namespace, cache_dir: Path) -> int:
         detected_a1_free_ocpu_cap=cap_ocpus,
         detected_a1_free_ram_gib_cap=cap_ram_gib,
     )
+    overall_ok = bool(compliance.compliant) and inventory_ok
 
     _emit_json(
         {
             "command": "audit-always-free",
-            "ok": bool(compliance.compliant),
+            "ok": overall_ok,
             "dry_run": bool(args.dry_run),
             "cache_dir": cache_dir,
             "infra_manifest_path": infra_path,
             "infra_manifest_present": infra is not None,
+            "a1_uptime_hours": a1_uptime_hours,
             "detected_a1_free_cap": {"ocpus": cap_ocpus, "ram_gib": cap_ram_gib},
             "inventory": inv_summary,
             "compliance": compliance,
@@ -1142,7 +1541,7 @@ def _handle_audit_always_free(args: argparse.Namespace, cache_dir: Path) -> int:
             "warnings": warnings,
         }
     )
-    return 0
+    return 0 if overall_ok else 1
 
 
 def _handle_teardown_paid(args: argparse.Namespace, cache_dir: Path) -> int:
@@ -1164,17 +1563,21 @@ def _handle_teardown_paid(args: argparse.Namespace, cache_dir: Path) -> int:
         if infra is not None
         else "ocid1.compartment.oc1..dryrunplaceholder"
     )
+    tenancy_ocid = infra.tenancy_ocid if infra is not None else None
     ads = tuple(getattr(infra, "availability_domains", ())) or PHOENIX_ADS
     runner = _build_oci_runner(cache_dir, dry_run=bool(args.dry_run))
     report = run_day27_paid_teardown(
         runner,
         compartment_ocid=compartment_ocid,
+        tenancy_ocid=tenancy_ocid,
         availability_domains=ads,
         mode=args.mode,
         detected_a1_free_ocpu_cap=DEFAULT_CONSERVATIVE_A1_FREE_OCPUS,
         detected_a1_free_ram_gib_cap=DEFAULT_CONSERVATIVE_A1_FREE_RAM_GIB,
         force_delete_undrained=bool(getattr(args, "force_delete_undrained", False)),
         dry_run=bool(args.dry_run),
+        cache_dir=cache_dir,
+        scan_tenancy_root=True,
     )
 
     anti_reclaim_units = (
@@ -1182,21 +1585,23 @@ def _handle_teardown_paid(args: argparse.Namespace, cache_dir: Path) -> int:
         if args.mode == "always-free-sentinel"
         else []
     )
+    overall_ok = bool(report.ok)
     _emit_json(
         {
             "command": "teardown-paid",
-            "ok": True,
+            "ok": overall_ok,
             "dry_run": bool(args.dry_run),
             "mode": args.mode,
             "cache_dir": cache_dir,
             "infra_manifest_present": infra is not None,
+            "scan_tenancy_root": True,
             "anti_reclamation_systemd_units": anti_reclaim_units,
             "teardown_report": report,
             "gcp_burst": "off",
             "warnings": warnings,
         }
     )
-    return 0
+    return 0 if overall_ok else 1
 
 
 def _handle_smoke_live(args: argparse.Namespace, cache_dir: Path, budget_usd: float) -> int:
@@ -1278,6 +1683,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             budget_usd = parse_and_validate_budget_usd(args.confirm_oci_budget_usd)
         else:
             budget_usd = DEFAULT_OCI_BUDGET_CAP_USD
+        if not (1 <= int(args.max_parallel_spot_workers) <= 32):
+            raise ValueError(
+                f"Invalid --max-parallel-spot-workers {args.max_parallel_spot_workers}; expected 1..32"
+            )
     except (ValueError, PermissionError) as exc:
         _emit_error(str(exc))
         return 2

@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import subprocess
 from typing import Any, Literal, Mapping, Sequence
 
 from lib._conveyor import REPO_ROOT, STUDY_DIR, resolve_cache_paths, validate_media_backups_path
@@ -32,6 +33,7 @@ from lib.cohort_stager import (
     C06D4_PRJNA754686_DEST_PREFIX,
     CohortRow,
 )
+from lib.soc_local_wrappers import build_local_soc_wrapper_argv, local_soc_output_path
 
 ALIGNMENT_SUFFIXES: tuple[str, ...] = (".bam", ".cram")
 BGZF_VCF_SUFFIXES: tuple[str, ...] = (".vcf.gz", ".bgz")
@@ -46,6 +48,74 @@ DEFAULT_CONTIG_SPAN_BY_REF: dict[str, str] = {
     "GRCh38.d1.vd1_plus_IS_decoys": "chr1:1-248956422",
     "hs37d5": "1:1-249250621",
 }
+
+GRCH38_CONTIG_LENGTHS: dict[str, int] = {
+    "chr1": 248956422,
+    "chr2": 242193529,
+    "chr3": 198295559,
+    "chr4": 190214555,
+    "chr5": 181538259,
+    "chr6": 170805979,
+    "chr7": 159345973,
+    "chr8": 145138636,
+    "chr9": 138394717,
+    "chr10": 133797422,
+    "chr11": 135086622,
+    "chr12": 133275309,
+    "chr13": 114364328,
+    "chr14": 107043718,
+    "chr15": 101991189,
+    "chr16": 90338345,
+    "chr17": 83257441,
+    "chr18": 80373285,
+    "chr19": 58617616,
+    "chr20": 64444167,
+    "chr21": 46709983,
+    "chr22": 50818468,
+    "chrX": 156040895,
+    "chrY": 57227415,
+}
+HS37D5_CONTIG_LENGTHS: dict[str, int] = {
+    "1": 249250621,
+    "2": 243199373,
+    "3": 198022430,
+    "4": 191154276,
+    "5": 180915260,
+    "6": 171115067,
+    "7": 159138663,
+    "8": 146364022,
+    "9": 141213431,
+    "10": 135534747,
+    "11": 135006516,
+    "12": 133851895,
+    "13": 115169878,
+    "14": 107349540,
+    "15": 102531392,
+    "16": 90354753,
+    "17": 81195210,
+    "18": 78077248,
+    "19": 59128983,
+    "20": 63025520,
+    "21": 48129895,
+    "22": 51304566,
+    "X": 155270560,
+    "Y": 59373566,
+}
+GRCH38_PRIMARY_CONTIGS: tuple[str, ...] = tuple(GRCH38_CONTIG_LENGTHS.keys())
+HS37D5_PRIMARY_CONTIGS: tuple[str, ...] = tuple(HS37D5_CONTIG_LENGTHS.keys())
+GRCH38_AUTOSOME_CONTIGS: tuple[str, ...] = tuple(f"chr{i}" for i in range(1, 23))
+HS37D5_AUTOSOME_CONTIGS: tuple[str, ...] = tuple(str(i) for i in range(1, 23))
+GRCH38_STRATUM_3_CONTIGS: tuple[str, ...] = ("chr1", "chr21", "chr22")
+HS37D5_STRATUM_3_CONTIGS: tuple[str, ...] = ("1", "21", "22")
+
+# Canonical 5 SR-WGS cohorts approved for selective full-autosome Arm A (--compat=vardictjava);
+# HiFi/ONT and remaining WGS Arm A stay on 3-contig (chr1,chr21,chr22 / 1,21,22) shards.
+SELECTIVE_FULL_AUTOSOME_ARM_A_DATASETS: frozenset[str] = frozenset(
+    {"C08-D4", "C03-D1", "C03-D2", "C03-D3", "C03-D4"}
+)
+WGS_LIBRARY_PREPS: frozenset[str] = frozenset(
+    {"PCR_FREE_WGS", "FFPE_WGS", "HIFI_SMRTBELL", "ONT_LSK114_UL"}
+)
 
 # Published-first vs <= 2 Mb local-only Arm SoC descriptors
 SOC_LOCAL_2MB_CALLERS: dict[str, tuple[str, str]] = {
@@ -167,6 +237,116 @@ class ArmInvocation:
     mode: str
     ref_fasta_id: str
     notes: str
+    contig_shards: tuple["ArmInvocation", ...] = ()
+    contig: str | None = None
+
+
+def is_grch37_ref(ref_fasta_id: str) -> bool:
+    """Return True iff `ref_fasta_id` names a GRCh37/hs37d5/b37 reference (1..22,X,Y)."""
+    low = str(ref_fasta_id or "").strip().lower()
+    if "38" in low:
+        return False
+    return low in {"hs37d5", "grch37", "b37"} or low.startswith(("hs37", "grch37"))
+
+
+def _read_fai_lengths(fasta_path: Path | str | None) -> dict[str, int]:
+    if not fasta_path:
+        return {}
+    fai_p = Path(f"{fasta_path}.fai")
+    if not fai_p.is_file():
+        return {}
+    out: dict[str, int] = {}
+    try:
+        with open(fai_p, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                cols = raw.strip().split("\t")
+                if len(cols) >= 2 and cols[0] and cols[1].isdigit():
+                    out[cols[0]] = int(cols[1])
+    except OSError:
+        return {}
+    return out
+
+
+def get_contig_spans_for_ref(
+    ref_fasta_id: str,
+    *,
+    mode: Literal["primary24", "autosome22", "stratum3"] = "primary24",
+    fasta_path: Path | str | None = None,
+) -> list[tuple[str, str]]:
+    """Derive ordered `(contig, '<contig>:1-<len>')` spans strictly from `ref_fasta_id`."""
+    use_37 = is_grch37_ref(ref_fasta_id)
+    lengths_map = HS37D5_CONTIG_LENGTHS if use_37 else GRCH38_CONTIG_LENGTHS
+    if mode == "primary24":
+        contigs = HS37D5_PRIMARY_CONTIGS if use_37 else GRCH38_PRIMARY_CONTIGS
+    elif mode == "autosome22":
+        contigs = HS37D5_AUTOSOME_CONTIGS if use_37 else GRCH38_AUTOSOME_CONTIGS
+    elif mode == "stratum3":
+        contigs = HS37D5_STRATUM_3_CONTIGS if use_37 else GRCH38_STRATUM_3_CONTIGS
+    else:
+        raise ValueError(f"Invalid contig span mode {mode!r}")
+
+    fai_lens = _read_fai_lengths(fasta_path)
+    spans: list[tuple[str, str]] = []
+    for ctg in contigs:
+        clen = fai_lens.get(ctg, lengths_map[ctg])
+        spans.append((ctg, f"{ctg}:1-{clen}"))
+    return spans
+
+
+def discover_nonempty_idxstats_contigs(
+    alignment_path: Path | str,
+    fasta_path: Path | str | None = None,
+) -> list[tuple[str, int]]:
+    """
+    Return `[(contig, length), ...]` for contigs with >= 1 mapped read via indexed `idxstats`.
+    Returns `[]` safely when the alignment or its index is not yet staged on disk.
+    """
+    aln_p = Path(alignment_path)
+    if not aln_p.is_file():
+        return []
+    has_index = any(
+        Path(f"{aln_p}{ext}").is_file()
+        for ext in (".bai", ".crai", ".csi")
+    ) or aln_p.with_suffix(".bai").is_file()
+    if not has_index:
+        return []
+
+    fai_lens = _read_fai_lengths(fasta_path)
+    try:
+        import pysam
+
+        raw_txt = pysam.idxstats(str(aln_p))
+    except Exception:
+        samtools_bin = shutil.which("samtools")
+        if not samtools_bin:
+            return []
+        proc = subprocess.run(
+            [samtools_bin, "idxstats", str(aln_p)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        raw_txt = proc.stdout
+
+    covered: list[tuple[str, int]] = []
+    for line in str(raw_txt).splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) < 3:
+            continue
+        ctg = parts[0]
+        if not ctg or ctg == "*":
+            continue
+        try:
+            clen = int(parts[1])
+            mapped = int(parts[2])
+        except ValueError:
+            continue
+        if mapped > 0 and clen > 0:
+            eff_len = min(clen, fai_lens[ctg]) if ctg in fai_lens and fai_lens[ctg] > 0 else clen
+            covered.append((ctg, eff_len))
+    return covered
 
 
 def validate_bed8_for_amplicon(bed_path: Path | str) -> bool:
@@ -422,6 +602,20 @@ def _validate_vardictrust_argv(
         or any(tok.startswith("--region=") for tok in argv)
     )
     if uses_region:
+        reg_val = ""
+        if "-R" in argv and argv.index("-R") + 1 < len(argv):
+            reg_val = argv[argv.index("-R") + 1]
+        elif "--region" in argv and argv.index("--region") + 1 < len(argv):
+            reg_val = argv[argv.index("--region") + 1]
+        else:
+            for tok in argv:
+                if tok.startswith("--region="):
+                    reg_val = tok.split("=", 1)[1]
+                    break
+        if "," in reg_val or ":" not in reg_val:
+            raise ValueError(
+                f"{arm_id}: -R/--region must be a single <contig>:<start>-<end> region (regions.rs:1207), got {reg_val!r}"
+            )
         if "-z" in argv or any(tok.startswith("-z=") for tok in argv):
             raise ValueError(f"{arm_id}: -z is forbidden whenever -R/--region is used (regions.rs:1187)")
         if "-E" in argv or "--no-end" in argv or "--noend" in argv:
@@ -572,9 +766,17 @@ def _pair_or_singleton_units(
                 tumors.append((it, p))
         if tumors and normals:
             units: list[dict[str, Any]] = []
+            default_ref = cohort.ref_fasta_ids[0] if len(cohort.ref_fasta_ids) == 1 else ""
             for idx, (t_it, t_p) in enumerate(tumors):
-                t_ref = str(t_it.get("ref_fasta_id") or cohort.ref_fasta_ids[0])
-                matching_n = [n for n in normals if str(n[0].get("ref_fasta_id") or t_ref) == t_ref]
+                t_ref = str(t_it.get("ref_fasta_id") or default_ref).strip()
+                matching_n = [
+                    n
+                    for n in normals
+                    if (n_ref := str(n[0].get("ref_fasta_id") or default_ref).strip())
+                    and t_ref
+                    and n_ref == t_ref
+                ]
+                eff_ref = t_ref or cohort.ref_fasta_ids[0]
                 if matching_n:
                     n_it, n_p = matching_n[min(idx, len(matching_n) - 1)]
                     units.append(
@@ -582,7 +784,7 @@ def _pair_or_singleton_units(
                             "item_id": f"{t_it.get('id', 'T')}_vs_{n_it.get('id', 'N')}",
                             "bam_spec": f"{t_p}|{n_p}",
                             "sample_name": f"{t_it.get('sample_name', t_it.get('id', 'TUMOR'))}|{n_it.get('sample_name', n_it.get('id', 'NORMAL'))}",
-                            "ref_fasta_id": t_ref,
+                            "ref_fasta_id": eff_ref,
                             "item": t_it,
                             "paired": True,
                         }
@@ -593,7 +795,7 @@ def _pair_or_singleton_units(
                             "item_id": str(t_it.get("id") or "ITEM"),
                             "bam_spec": str(t_p),
                             "sample_name": str(t_it.get("sample_name") or t_it.get("id") or "SAMPLE"),
-                            "ref_fasta_id": t_ref,
+                            "ref_fasta_id": eff_ref,
                             "item": t_it,
                             "paired": False,
                         }
@@ -657,7 +859,7 @@ def build_arm_invocations(
     is_rna_var = cohort.claim_id == "C17"
     is_long_read = cohort.claim_id in ("C15", "C16") or cohort.dataset_id.startswith(("HPC-8", "HPC-9"))
     is_ffpe = cohort.claim_id == "C14" or cohort.dataset_id == "C12-D4"
-    is_wgs = cohort.library_prep in ("PCR_FREE_WGS", "FFPE_WGS", "HIFI_SMRTBELL", "ONT_LSK114_UL")
+    is_wgs = cohort.library_prep in WGS_LIBRARY_PREPS
 
     for unit in units:
         item = unit["item"]
@@ -667,6 +869,7 @@ def build_arm_invocations(
         ref_id = unit["ref_fasta_id"]
         is_paired = bool(unit["paired"])
         fasta_path = _resolve_fasta_path(ref_id, references)
+        primary_aln_path = Path(bam_spec.split("|", 1)[0].split(":", 1)[0])
 
         # Resolve per-item BED (with C06-D4 PRJNA754686 10-SRR -> 4-col MOESM10 routing)
         raw_bed = item.get("bed_path")
@@ -678,9 +881,45 @@ def build_arm_invocations(
         bed_path = _resolve_bed_path(str(raw_bed) if raw_bed else None, prestage_dir)
         bed8_valid = bed_path is not None and validate_bed8_for_amplicon(bed_path)
 
+        explicit_region = str(item.get("region") or "").strip() or None
         region: str | None = None
+        wgs_modern_spans: list[tuple[str, str]] | None = None
+        wgs_arm_a_spans: list[tuple[str, str]] | None = None
+        wgs_stratum3_spans: list[tuple[str, str]] | None = None
+        non_wgs_idxstats_spans: list[tuple[str, str]] | None = None
+
         if bed_path is None:
-            region = str(item.get("region") or DEFAULT_CONTIG_SPAN_BY_REF.get(ref_id, "chr1:1-248956422"))
+            if explicit_region is not None:
+                region = explicit_region
+            elif is_wgs:
+                # Restrict 24-contig expansion STRICTLY to is_wgs, deriving naming from ref_fasta_id
+                wgs_modern_spans = get_contig_spans_for_ref(ref_id, mode="primary24", fasta_path=fasta_path)
+                wgs_stratum3_spans = get_contig_spans_for_ref(ref_id, mode="stratum3", fasta_path=fasta_path)
+                # Pin 5-dataset selective full-autosome Arm A, enforcing ref_fasta_id equality on C03-D1
+                is_selective_arm_a = (
+                    cohort.dataset_id in SELECTIVE_FULL_AUTOSOME_ARM_A_DATASETS
+                    and (cohort.dataset_id != "C03-D1" or (is_paired and ref_id == "GRCh38_GIABv3"))
+                )
+                wgs_arm_a_spans = (
+                    get_contig_spans_for_ref(ref_id, mode="autosome22", fasta_path=fasta_path)
+                    if is_selective_arm_a
+                    else list(wgs_stratum3_spans)
+                )
+                region = wgs_modern_spans[0][1]
+            else:
+                # Non-WGS BED-less cohorts NEVER expand to 24 contigs: use non-empty idxstats contigs when staged
+                covered = discover_nonempty_idxstats_contigs(primary_aln_path, fasta_path=fasta_path)
+                if len(covered) == 1:
+                    region = f"{covered[0][0]}:1-{covered[0][1]}"
+                elif len(covered) > 1:
+                    non_wgs_idxstats_spans = [(ctg, f"{ctg}:1-{clen}") for ctg, clen in covered]
+                    region = non_wgs_idxstats_spans[0][1]
+                else:
+                    default_span = DEFAULT_CONTIG_SPAN_BY_REF.get(
+                        ref_id,
+                        "1:1-249250621" if is_grch37_ref(ref_id) else "chr1:1-248956422",
+                    )
+                    region = default_span
 
         base_extra: list[str] = []
         if is_crispr:
@@ -693,78 +932,190 @@ def build_arm_invocations(
         mode_label = "splicing" if is_splice else ("somatic" if is_paired else "simple")
         out_ext = ".splice.tsv" if is_splice else ".vcf.gz"
 
-        # 1. Arm A: --compat=vardictjava (C05-D3 paired 8-col amplicon VCF -> expected_unsupported=True)
-        arm_a_unsupported = cohort.dataset_id == "C05-D3"
-        arm_a_out = out_base / f"{item_id}.Arm_A{out_ext}"
-        arm_a_stats = stats_base / f"{item_id}.Arm_A.stats.json"
-        arm_a_argv = _assemble_vardictrust_argv(
-            bin_path=bin_p,
-            fasta_path=fasta_path,
-            bam_spec=bam_spec,
-            sample_name=sample_name,
-            out_path=arm_a_out,
-            stats_json_path=arm_a_stats,
-            compat="vardictjava",
-            bed_path=bed_path,
-            bed8_valid=bed8_valid,
-            region=region,
-            amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
-            single_primer=is_spe and bed8_valid,
-            splice_mode=is_splice,
-            index_kind="tbi",
-            extra_args=base_extra,
-            arm_id="Arm_A",
-            is_wgs_sv_arm_a=is_wgs,
-        )
-        invocations.append(
-            ArmInvocation(
-                arm_id="Arm_A",
+        def _make_invocation(
+            *,
+            arm_id: str,
+            exec_bin: Path,
+            out_file: Path,
+            stats_file: Path,
+            compat: str | None = None,
+            preset: str | None = None,
+            amplicon_spec: str | None = None,
+            single_primer: bool = False,
+            splice_mode: bool = False,
+            pileup_mode: bool = False,
+            pileup_sort: bool = False,
+            emit_intermediate: bool = False,
+            column_header: bool = False,
+            index_kind: str | None = "tbi",
+            extra_args: Sequence[str] = (),
+            expected_unsupported: bool = False,
+            inv_mode: str = mode_label,
+            notes: str = "",
+            is_wgs_sv_arm_a: bool = False,
+            shard_spans: list[tuple[str, str]] | None = None,
+            shard_ext: str = out_ext,
+        ) -> ArmInvocation:
+            eff_spans = shard_spans if (bed_path is None and explicit_region is None) else None
+            if eff_spans and len(eff_spans) >= 2:
+                shards: list[ArmInvocation] = []
+                for ctg, ctg_span in eff_spans:
+                    sh_out = out_base / f"{item_id}.{arm_id}.shard_{ctg}{shard_ext}"
+                    sh_stats = stats_base / f"{item_id}.{arm_id}.shard_{ctg}.stats.json"
+                    sh_argv = _assemble_vardictrust_argv(
+                        bin_path=exec_bin,
+                        fasta_path=fasta_path,
+                        bam_spec=bam_spec,
+                        sample_name=sample_name,
+                        out_path=sh_out,
+                        stats_json_path=sh_stats,
+                        compat=compat,
+                        preset=preset,
+                        bed_path=None,
+                        bed8_valid=False,
+                        region=ctg_span,
+                        amplicon_spec=None,
+                        single_primer=False,
+                        splice_mode=splice_mode,
+                        pileup_mode=pileup_mode,
+                        pileup_sort=pileup_sort,
+                        emit_intermediate=emit_intermediate,
+                        column_header=column_header,
+                        index_kind=index_kind,
+                        extra_args=extra_args,
+                        arm_id=arm_id,
+                        is_wgs_sv_arm_a=is_wgs_sv_arm_a,
+                    )
+                    shards.append(
+                        ArmInvocation(
+                            arm_id=arm_id,
+                            dataset_id=cohort.dataset_id,
+                            item_id=item_id,
+                            argv=sh_argv,
+                            out_path=sh_out,
+                            stats_json_path=sh_stats,
+                            expected_unsupported=expected_unsupported,
+                            mode=inv_mode,
+                            ref_fasta_id=ref_id,
+                            notes=f"{notes} [shard {ctg}]",
+                            contig=ctg,
+                        )
+                    )
+                parent_argv = _assemble_vardictrust_argv(
+                    bin_path=exec_bin,
+                    fasta_path=fasta_path,
+                    bam_spec=bam_spec,
+                    sample_name=sample_name,
+                    out_path=out_file,
+                    stats_json_path=stats_file,
+                    compat=compat,
+                    preset=preset,
+                    bed_path=None,
+                    bed8_valid=False,
+                    region=eff_spans[0][1],
+                    amplicon_spec=None,
+                    single_primer=False,
+                    splice_mode=splice_mode,
+                    pileup_mode=pileup_mode,
+                    pileup_sort=pileup_sort,
+                    emit_intermediate=emit_intermediate,
+                    column_header=column_header,
+                    index_kind=index_kind,
+                    extra_args=extra_args,
+                    arm_id=arm_id,
+                    is_wgs_sv_arm_a=is_wgs_sv_arm_a,
+                )
+                return ArmInvocation(
+                    arm_id=arm_id,
+                    dataset_id=cohort.dataset_id,
+                    item_id=item_id,
+                    argv=parent_argv,
+                    out_path=out_file,
+                    stats_json_path=stats_file,
+                    expected_unsupported=expected_unsupported,
+                    mode=inv_mode,
+                    ref_fasta_id=ref_id,
+                    notes=notes,
+                    contig_shards=tuple(shards),
+                )
+
+            single_region = eff_spans[0][1] if (eff_spans and len(eff_spans) == 1) else region
+            single_ctg = eff_spans[0][0] if (eff_spans and len(eff_spans) == 1) else None
+            argv = _assemble_vardictrust_argv(
+                bin_path=exec_bin,
+                fasta_path=fasta_path,
+                bam_spec=bam_spec,
+                sample_name=sample_name,
+                out_path=out_file,
+                stats_json_path=stats_file,
+                compat=compat,
+                preset=preset,
+                bed_path=bed_path,
+                bed8_valid=bed8_valid,
+                region=single_region if bed_path is None else None,
+                amplicon_spec=amplicon_spec,
+                single_primer=single_primer,
+                splice_mode=splice_mode,
+                pileup_mode=pileup_mode,
+                pileup_sort=pileup_sort,
+                emit_intermediate=emit_intermediate,
+                column_header=column_header,
+                index_kind=index_kind,
+                extra_args=extra_args,
+                arm_id=arm_id,
+                is_wgs_sv_arm_a=is_wgs_sv_arm_a,
+            )
+            return ArmInvocation(
+                arm_id=arm_id,
                 dataset_id=cohort.dataset_id,
                 item_id=item_id,
-                argv=arm_a_argv,
-                out_path=arm_a_out,
-                stats_json_path=arm_a_stats,
-                expected_unsupported=arm_a_unsupported,
-                mode=mode_label,
+                argv=argv,
+                out_path=out_file,
+                stats_json_path=stats_file,
+                expected_unsupported=expected_unsupported,
+                mode=inv_mode,
                 ref_fasta_id=ref_id,
+                notes=notes,
+                contig=single_ctg,
+            )
+
+        # 1. Arm A: --compat=vardictjava (C05-D3 paired 8-col amplicon VCF -> expected_unsupported=True)
+        arm_a_unsupported = cohort.dataset_id == "C05-D3"
+        invocations.append(
+            _make_invocation(
+                arm_id="Arm_A",
+                exec_bin=bin_p,
+                out_file=out_base / f"{item_id}.Arm_A{out_ext}",
+                stats_file=stats_base / f"{item_id}.Arm_A.stats.json",
+                compat="vardictjava",
+                amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
+                single_primer=is_spe and bed8_valid,
+                splice_mode=is_splice,
+                index_kind="tbi",
+                extra_args=base_extra,
+                expected_unsupported=arm_a_unsupported,
                 notes="VarDictJava v1.8.3 parity baseline"
                 + (" (paired amplicon VCF unsupported in parity mode)" if arm_a_unsupported else ""),
+                is_wgs_sv_arm_a=is_wgs,
+                shard_spans=wgs_arm_a_spans if is_wgs else non_wgs_idxstats_spans,
             )
         )
 
         # 2. Arm B1: --compat=off
-        arm_b1_out = out_base / f"{item_id}.Arm_B1{out_ext}"
-        arm_b1_stats = stats_base / f"{item_id}.Arm_B1.stats.json"
-        arm_b1_argv = _assemble_vardictrust_argv(
-            bin_path=bin_p,
-            fasta_path=fasta_path,
-            bam_spec=bam_spec,
-            sample_name=sample_name,
-            out_path=arm_b1_out,
-            stats_json_path=arm_b1_stats,
-            compat="off",
-            bed_path=bed_path,
-            bed8_valid=bed8_valid,
-            region=region,
-            amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
-            single_primer=is_spe and bed8_valid,
-            splice_mode=is_splice,
-            index_kind="tbi",
-            extra_args=base_extra,
-            arm_id="Arm_B1",
-        )
         invocations.append(
-            ArmInvocation(
+            _make_invocation(
                 arm_id="Arm_B1",
-                dataset_id=cohort.dataset_id,
-                item_id=item_id,
-                argv=arm_b1_argv,
-                out_path=arm_b1_out,
-                stats_json_path=arm_b1_stats,
-                expected_unsupported=False,
-                mode=mode_label,
-                ref_fasta_id=ref_id,
+                exec_bin=bin_p,
+                out_file=out_base / f"{item_id}.Arm_B1{out_ext}",
+                stats_file=stats_base / f"{item_id}.Arm_B1.stats.json",
+                compat="off",
+                amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
+                single_primer=is_spe and bed8_valid,
+                splice_mode=is_splice,
+                index_kind="tbi",
+                extra_args=base_extra,
                 notes="Full 57-switch CompatProfile (--compat=off)",
+                shard_spans=wgs_modern_spans if is_wgs else non_wgs_idxstats_spans,
             )
         )
 
@@ -774,38 +1125,20 @@ def build_arm_invocations(
             gg_extra = list(base_extra)
             if gate_g_mask:
                 gg_extra.append(f"--pre-vcf-gate-mask={gate_g_mask}")
-            gg_out = out_base / f"{item_id}.Arm_B1_gateG{out_ext}"
-            gg_stats = stats_base / f"{item_id}.Arm_B1_gateG.stats.json"
-            gg_argv = _assemble_vardictrust_argv(
-                bin_path=gg_bin,
-                fasta_path=fasta_path,
-                bam_spec=bam_spec,
-                sample_name=sample_name,
-                out_path=gg_out,
-                stats_json_path=gg_stats,
-                compat="off",
-                bed_path=bed_path,
-                bed8_valid=bed8_valid,
-                region=region,
-                amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
-                single_primer=is_spe and bed8_valid,
-                splice_mode=is_splice,
-                index_kind="tbi",
-                extra_args=gg_extra,
-                arm_id="Arm_B1_gateG",
-            )
             invocations.append(
-                ArmInvocation(
+                _make_invocation(
                     arm_id="Arm_B1_gateG",
-                    dataset_id=cohort.dataset_id,
-                    item_id=item_id,
-                    argv=gg_argv,
-                    out_path=gg_out,
-                    stats_json_path=gg_stats,
-                    expected_unsupported=False,
-                    mode=mode_label,
-                    ref_fasta_id=ref_id,
+                    exec_bin=gg_bin,
+                    out_file=out_base / f"{item_id}.Arm_B1_gateG{out_ext}",
+                    stats_file=stats_base / f"{item_id}.Arm_B1_gateG.stats.json",
+                    compat="off",
+                    amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
+                    single_primer=is_spe and bed8_valid,
+                    splice_mode=is_splice,
+                    index_kind="tbi",
+                    extra_args=gg_extra,
                     notes=f"Issue #185 Gate G pre-VCF audit (mask={gate_g_mask or 'all'})",
+                    shard_spans=wgs_modern_spans if is_wgs else non_wgs_idxstats_spans,
                 )
             )
 
@@ -818,39 +1151,21 @@ def build_arm_invocations(
         b2_extra = list(base_extra)
         if is_long_read:
             b2_extra.append("--methylation")
-        arm_b2_out = out_base / f"{item_id}.Arm_B2{out_ext}"
-        arm_b2_stats = stats_base / f"{item_id}.Arm_B2.stats.json"
-        arm_b2_argv = _assemble_vardictrust_argv(
-            bin_path=bin_p,
-            fasta_path=fasta_path,
-            bam_spec=bam_spec,
-            sample_name=sample_name,
-            out_path=arm_b2_out,
-            stats_json_path=arm_b2_stats,
-            compat=None if b2_preset is not None else "off",
-            preset=b2_preset,
-            bed_path=bed_path,
-            bed8_valid=bed8_valid,
-            region=region,
-            amplicon_spec="10:0.95" if (b2_preset == "amplicon" and bed8_valid) else None,
-            single_primer=is_spe and bed8_valid,
-            splice_mode=is_splice,
-            index_kind="tbi",
-            extra_args=b2_extra,
-            arm_id="Arm_B2",
-        )
         invocations.append(
-            ArmInvocation(
+            _make_invocation(
                 arm_id="Arm_B2",
-                dataset_id=cohort.dataset_id,
-                item_id=item_id,
-                argv=arm_b2_argv,
-                out_path=arm_b2_out,
-                stats_json_path=arm_b2_stats,
-                expected_unsupported=False,
-                mode=mode_label,
-                ref_fasta_id=ref_id,
+                exec_bin=bin_p,
+                out_file=out_base / f"{item_id}.Arm_B2{out_ext}",
+                stats_file=stats_base / f"{item_id}.Arm_B2.stats.json",
+                compat=None if b2_preset is not None else "off",
+                preset=b2_preset,
+                amplicon_spec="10:0.95" if (b2_preset == "amplicon" and bed8_valid) else None,
+                single_primer=is_spe and bed8_valid,
+                splice_mode=is_splice,
+                index_kind="tbi",
+                extra_args=b2_extra,
                 notes=f"Verbatim Config::from_preset ({b2_preset or 'preset=None --compat=off'})",
+                shard_spans=wgs_modern_spans if is_wgs else non_wgs_idxstats_spans,
             )
         )
 
@@ -867,199 +1182,167 @@ def build_arm_invocations(
         if cohort.dataset_id in ("C06-D4", "C08-D3") or cohort.claim_id in ("C13", "C18"):
             cal_extra.append("--vcf-all-alleles")
 
-        arm_b2cal_out = out_base / f"{item_id}.Arm_B2_cal{out_ext}"
-        arm_b2cal_stats = stats_base / f"{item_id}.Arm_B2_cal.stats.json"
-        arm_b2cal_argv = _assemble_vardictrust_argv(
-            bin_path=bin_p,
-            fasta_path=fasta_path,
-            bam_spec=bam_spec,
-            sample_name=sample_name,
-            out_path=arm_b2cal_out,
-            stats_json_path=arm_b2cal_stats,
-            compat=None if b2_preset is not None else "off",
-            preset=b2_preset,
-            bed_path=bed_path,
-            bed8_valid=bed8_valid,
-            region=region,
-            amplicon_spec="10:0.95" if (b2_preset == "amplicon" and bed8_valid) else None,
-            single_primer=is_spe and bed8_valid,
-            splice_mode=is_splice,
-            index_kind="tbi",
-            extra_args=cal_extra,
-            arm_id="Arm_B2_cal",
-        )
         invocations.append(
-            ArmInvocation(
+            _make_invocation(
                 arm_id="Arm_B2_cal",
-                dataset_id=cohort.dataset_id,
-                item_id=item_id,
-                argv=arm_b2cal_argv,
-                out_path=arm_b2cal_out,
-                stats_json_path=arm_b2cal_stats,
-                expected_unsupported=False,
-                mode=mode_label,
-                ref_fasta_id=ref_id,
+                exec_bin=bin_p,
+                out_file=out_base / f"{item_id}.Arm_B2_cal{out_ext}",
+                stats_file=stats_base / f"{item_id}.Arm_B2_cal.stats.json",
+                compat=None if b2_preset is not None else "off",
+                preset=b2_preset,
+                amplicon_spec="10:0.95" if (b2_preset == "amplicon" and bed8_valid) else None,
+                single_primer=is_spe and bed8_valid,
+                splice_mode=is_splice,
+                index_kind="tbi",
+                extra_args=cal_extra,
                 notes="Calibrated study arm (=-attached hotspot/orientation-bias/noise-model)",
+                shard_spans=wgs_modern_spans if is_wgs else non_wgs_idxstats_spans,
             )
         )
 
         if not include_subarms:
-            continue
-
-        # 6. Targeted sub-arms (--fisher, -u, -k 0, -X, -x, --chimeric, --deldupvar, --pileup-sort, Switch 57 loo, -K, --csi, -h)
-        subarm_specs: list[dict[str, Any]] = [
-            {"id": "SubArm_fisher", "extra": ["--fisher"], "note": "In-engine Fisher test sub-arm"},
-            {"id": "SubArm_unique_u", "extra": ["-u"], "note": "Overlapping mate-pair dedup (-u)"},
-            {"id": "SubArm_no_realign_k0", "extra": ["-k", "0"], "note": "Local realignment disabled (-k 0)"},
-            {"id": "SubArm_ext_nuc_X", "extra": ["-X", "3"], "note": "Nucleotide extension (-X 3)"},
-        ]
-        if not bed8_valid:
-            subarm_specs.append({"id": "SubArm_ext_reg_x", "extra": ["-x", "10"], "note": "Region extension (-x 10)"})
-        if cohort.claim_id in ("C08", "C12", "C15", "C16"):
-            subarm_specs.append({"id": "SubArm_chimeric", "extra": ["--chimeric"], "note": "Chimeric read handling"})
-        if cohort.claim_id == "C08" or cohort.dataset_id == "C06-D4":
-            subarm_specs.append({"id": "SubArm_deldupvar", "extra": ["--deldupvar"], "note": "Del/dup variant handling"})
-        if is_paired:
-            subarm_specs.append(
-                {
-                    "id": "SubArm_switch57_loo",
-                    "extra": ["--no-pstd-filter"],
-                    "note": "Switch 57 paired pSTD leave-one-out ablation",
-                }
-            )
-        if cohort.claim_id == "C13":
-            subarm_specs.append({"id": "SubArm_switch51_K", "extra": ["-K"], "note": "Switch 51 consensus-N -K audit"})
-        if cohort.claim_id == "C12":
-            subarm_specs.extend(
-                [
+            # Still emit Arm SoC below when filtered for Arm_SoC with include_subarms=False
+            pass
+        else:
+            # 6. Targeted sub-arms (--fisher, -u, -k 0, -X, -x, --chimeric, --deldupvar, --pileup-sort, Switch 57 loo, -K, --csi, -h)
+            subarm_specs: list[dict[str, Any]] = [
+                {"id": "SubArm_fisher", "extra": ["--fisher"], "note": "In-engine Fisher test sub-arm"},
+                {"id": "SubArm_unique_u", "extra": ["-u"], "note": "Overlapping mate-pair dedup (-u)"},
+                {"id": "SubArm_no_realign_k0", "extra": ["-k", "0"], "note": "Local realignment disabled (-k 0)"},
+                {"id": "SubArm_ext_nuc_X", "extra": ["-X", "3"], "note": "Nucleotide extension (-X 3)"},
+            ]
+            if not bed8_valid:
+                subarm_specs.append({"id": "SubArm_ext_reg_x", "extra": ["-x", "10"], "note": "Region extension (-x 10)"})
+            if cohort.claim_id in ("C08", "C12", "C15", "C16"):
+                subarm_specs.append({"id": "SubArm_chimeric", "extra": ["--chimeric"], "note": "Chimeric read handling"})
+            if cohort.claim_id == "C08" or cohort.dataset_id == "C06-D4":
+                subarm_specs.append({"id": "SubArm_deldupvar", "extra": ["--deldupvar"], "note": "Del/dup variant handling"})
+            if is_paired:
+                subarm_specs.append(
                     {
-                        "id": "SubArm_pileup_sort",
-                        "extra": [],
-                        "pileup_mode": True,
-                        "pileup_sort": True,
-                        "emit_intermediate": True,
-                        "ext": ".pileup.var",
-                        "index_kind": None,
-                        "note": "Issue #211 --emit-intermediate -p --pileup-sort (index suppressed)",
-                    },
-                    {
-                        "id": "SubArm_header_h",
-                        "extra": [],
-                        "emit_intermediate": True,
-                        "column_header": True,
-                        "ext": ".header.var",
-                        "index_kind": None,
-                        "note": "Intermediate -h header check (index suppressed)",
-                    },
-                    {
-                        "id": "SubArm_csi",
-                        "extra": [],
-                        "index_kind": "csi",
-                        "note": "CSI index twin (--csi without --tbi)",
-                    },
-                ]
-            )
+                        "id": "SubArm_switch57_loo",
+                        "extra": ["--no-pstd-filter"],
+                        "note": "Switch 57 paired pSTD leave-one-out ablation",
+                    }
+                )
+            if cohort.claim_id == "C13":
+                subarm_specs.append({"id": "SubArm_switch51_K", "extra": ["-K"], "note": "Switch 51 consensus-N -K audit"})
+            if cohort.claim_id == "C12":
+                subarm_specs.extend(
+                    [
+                        {
+                            "id": "SubArm_pileup_sort",
+                            "extra": [],
+                            "pileup_mode": True,
+                            "pileup_sort": True,
+                            "emit_intermediate": True,
+                            "ext": ".pileup.var",
+                            "index_kind": None,
+                            "note": "Issue #211 --emit-intermediate -p --pileup-sort (index suppressed)",
+                        },
+                        {
+                            "id": "SubArm_header_h",
+                            "extra": [],
+                            "emit_intermediate": True,
+                            "column_header": True,
+                            "ext": ".header.var",
+                            "index_kind": None,
+                            "note": "Intermediate -h header check (index suppressed)",
+                        },
+                        {
+                            "id": "SubArm_csi",
+                            "extra": [],
+                            "index_kind": "csi",
+                            "note": "CSI index twin (--csi without --tbi)",
+                        },
+                    ]
+                )
 
-        for sa in subarm_specs:
-            sa_id = str(sa["id"])
-            sa_ext = str(sa.get("ext", out_ext))
-            sa_out = out_base / f"{item_id}.{sa_id}{sa_ext}"
-            sa_stats = stats_base / f"{item_id}.{sa_id}.stats.json"
-            sa_argv = _assemble_vardictrust_argv(
-                bin_path=bin_p,
-                fasta_path=fasta_path,
-                bam_spec=bam_spec,
-                sample_name=sample_name,
-                out_path=sa_out,
-                stats_json_path=sa_stats,
-                compat="off",
-                bed_path=bed_path,
-                bed8_valid=bed8_valid,
-                region=region,
-                amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
-                single_primer=is_spe and bed8_valid,
-                splice_mode=is_splice and not sa.get("pileup_mode", False),
-                pileup_mode=bool(sa.get("pileup_mode", False)),
-                pileup_sort=bool(sa.get("pileup_sort", False)),
-                emit_intermediate=bool(sa.get("emit_intermediate", False)),
-                column_header=bool(sa.get("column_header", False)),
-                index_kind=sa.get("index_kind", "tbi"),
-                extra_args=[*base_extra, *sa["extra"]],
-                arm_id=sa_id,
-            )
-            invocations.append(
-                ArmInvocation(
-                    arm_id=sa_id,
-                    dataset_id=cohort.dataset_id,
-                    item_id=item_id,
-                    argv=sa_argv,
-                    out_path=sa_out,
-                    stats_json_path=sa_stats,
-                    expected_unsupported=False,
-                    mode="pileup" if sa.get("pileup_mode") else mode_label,
-                    ref_fasta_id=ref_id,
-                    notes=str(sa["note"]),
-                )
-            )
-
-        # 7. UC-1..UC-14 Hybrid 2A + 2C parameter-tuning grid
-        for uc_id in cohort.usecase_id_tuple:
-            for grid_label, grid_flags in USECASE_TUNING_GRIDS.get(uc_id, ()):
-                uc_arm_id = f"{uc_id}_{grid_label}"
-                uc_out = out_base / f"{item_id}.{uc_arm_id}{out_ext}"
-                uc_stats = stats_base / f"{item_id}.{uc_arm_id}.stats.json"
-                # Avoid duplicate -j flag on C09 when grid overrides -j
-                uc_base_extra = (
-                    [tok for i, tok in enumerate(base_extra) if tok != "-j" and (i == 0 or base_extra[i - 1] != "-j")]
-                    if "-j" in grid_flags
-                    else list(base_extra)
-                )
-                uc_argv = _assemble_vardictrust_argv(
-                    bin_path=bin_p,
-                    fasta_path=fasta_path,
-                    bam_spec=bam_spec,
-                    sample_name=sample_name,
-                    out_path=uc_out,
-                    stats_json_path=uc_stats,
-                    compat=None if b2_preset is not None else "off",
-                    preset=b2_preset,
-                    bed_path=bed_path,
-                    bed8_valid=bed8_valid,
-                    region=region,
-                    amplicon_spec="10:0.95" if (b2_preset == "amplicon" and bed8_valid) else None,
-                    single_primer=is_spe and bed8_valid,
-                    splice_mode=is_splice,
-                    index_kind="tbi",
-                    extra_args=[*uc_base_extra, *grid_flags],
-                    arm_id=uc_arm_id,
-                )
+            for sa in subarm_specs:
+                sa_id = str(sa["id"])
+                sa_ext = str(sa.get("ext", out_ext))
+                sa_is_inter = bool(sa.get("emit_intermediate", False) or sa.get("pileup_mode", False))
                 invocations.append(
-                    ArmInvocation(
-                        arm_id=uc_arm_id,
-                        dataset_id=cohort.dataset_id,
-                        item_id=item_id,
-                        argv=uc_argv,
-                        out_path=uc_out,
-                        stats_json_path=uc_stats,
-                        expected_unsupported=False,
-                        mode=mode_label,
-                        ref_fasta_id=ref_id,
-                        notes=f"{uc_id} Hybrid 2A+2C LOSO tuning grid ({grid_label})",
+                    _make_invocation(
+                        arm_id=sa_id,
+                        exec_bin=bin_p,
+                        out_file=out_base / f"{item_id}.{sa_id}{sa_ext}",
+                        stats_file=stats_base / f"{item_id}.{sa_id}.stats.json",
+                        compat="off",
+                        amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
+                        single_primer=is_spe and bed8_valid,
+                        splice_mode=is_splice and not sa.get("pileup_mode", False),
+                        pileup_mode=bool(sa.get("pileup_mode", False)),
+                        pileup_sort=bool(sa.get("pileup_sort", False)),
+                        emit_intermediate=bool(sa.get("emit_intermediate", False)),
+                        column_header=bool(sa.get("column_header", False)),
+                        index_kind=sa.get("index_kind", "tbi"),
+                        extra_args=[*base_extra, *sa["extra"]],
+                        inv_mode="pileup" if sa.get("pileup_mode") else mode_label,
+                        notes=str(sa["note"]),
+                        shard_spans=(
+                            None
+                            if sa_is_inter
+                            else (wgs_stratum3_spans if is_wgs else non_wgs_idxstats_spans)
+                        ),
+                        shard_ext=sa_ext,
                     )
                 )
 
-        # 8. Published-first Arm SoC descriptor (<= 2 Mb-only local external callers)
+            # 7. UC-1..UC-14 Hybrid 2A + 2C parameter-tuning grid
+            for uc_id in cohort.usecase_id_tuple:
+                for grid_label, grid_flags in USECASE_TUNING_GRIDS.get(uc_id, ()):
+                    uc_arm_id = f"{uc_id}_{grid_label}"
+                    uc_base_extra = (
+                        [tok for i, tok in enumerate(base_extra) if tok != "-j" and (i == 0 or base_extra[i - 1] != "-j")]
+                        if "-j" in grid_flags
+                        else list(base_extra)
+                    )
+                    invocations.append(
+                        _make_invocation(
+                            arm_id=uc_arm_id,
+                            exec_bin=bin_p,
+                            out_file=out_base / f"{item_id}.{uc_arm_id}{out_ext}",
+                            stats_file=stats_base / f"{item_id}.{uc_arm_id}.stats.json",
+                            compat=None if b2_preset is not None else "off",
+                            preset=b2_preset,
+                            amplicon_spec="10:0.95" if (b2_preset == "amplicon" and bed8_valid) else None,
+                            single_primer=is_spe and bed8_valid,
+                            splice_mode=is_splice,
+                            index_kind="tbi",
+                            extra_args=[*uc_base_extra, *grid_flags],
+                            notes=f"{uc_id} Hybrid 2A+2C LOSO tuning grid ({grid_label})",
+                            shard_spans=wgs_stratum3_spans if is_wgs else non_wgs_idxstats_spans,
+                        )
+                    )
+
+        # 8. Published-first Arm SoC descriptor (<= 2 Mb-only local external callers wired to soc_local_wrappers)
         local_soc = SOC_LOCAL_2MB_CALLERS.get(cohort.dataset_id) or SOC_LOCAL_2MB_CALLERS.get(cohort.claim_id)
         if local_soc is not None:
             tool_name, soc_note = local_soc
-            soc_out = soc_base / f"{item_id}.{tool_name}.vcf.gz"
+            soc_out = local_soc_output_path(soc_base, item_id, tool_name)
             soc_stats = stats_base / f"{item_id}.Arm_SoC_{tool_name}.stats.json"
+            soc_argv = build_local_soc_wrapper_argv(
+                tool_name=tool_name,
+                bam_spec=bam_spec,
+                fasta_path=fasta_path,
+                out_path=soc_out,
+                stats_json_path=soc_stats,
+                dataset_id=cohort.dataset_id,
+                bed_path=bed_path,
+                region=region if bed_path is None else None,
+                paired=bool(item.get("paired", True)),
+                cut_site=str(item.get("crispr_cut_site") or "") or None if is_crispr else None,
+                flank=str(item.get("crispr_flank") or "") or None if is_crispr else None,
+                phased_vcf=item.get("phased_vcf"),
+                scan_cache_dir=_study_root / "tmp" / "msisensor_scan_cache",
+            )
             invocations.append(
                 ArmInvocation(
                     arm_id=f"Arm_SoC_{tool_name}",
                     dataset_id=cohort.dataset_id,
                     item_id=item_id,
-                    argv=[tool_name, "--input", bam_spec, "--reference", fasta_path, "--output", str(soc_out)],
+                    argv=soc_argv,
                     out_path=soc_out,
                     stats_json_path=soc_stats,
                     expected_unsupported=False,

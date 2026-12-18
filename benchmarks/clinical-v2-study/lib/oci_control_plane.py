@@ -52,11 +52,16 @@ DEFAULT_OCI_SPEND_LEDGER_REL: str = "logs/oci_spend_ledger.jsonl"
 # Hard trial budget & Always-Free egress ceilings ($0.00 card-charge guarantee)
 MAX_OCI_BUDGET_USD: float = 240.00
 SPAWN_CUTOFF_OCI_USD: float = 215.00
-OCI_BUDGET_ALERT_USD: float = 250.00
+OCI_BUDGET_ALERT_USD: float = 200.00
 OCI_TRIAL_CREDIT_USD: float = 300.00
 OCI_PROMO_START_UTC: str = "2026-12-17T00:00:00Z"
 OCI_PROMO_EXPIRY_UTC: str = "2027-01-16T00:00:00Z"
 OCI_ZERO_SPEND_HARD_DEADLINE_UTC: str = "2027-01-13T00:00:00Z"
+POST_TERMINATION_USAGE_LAG_SEC: int = 16 * 3600
+OCI_EMERGENCY_HALT_FLAG_REL: str = "logs/oci_emergency_halt.flag"
+OCI_REAP_LOCK_REL: str = "logs/oci_reap.lock"
+OCI_PHASE1_STATE_REL: str = "logs/oci_phase1_state.json"
+MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD: int = 9_000_000_000
 MAX_OCI_MONTHLY_EGRESS_TIB: float = 8.5
 MAX_OCI_MONTHLY_EGRESS_BYTES: int = int(MAX_OCI_MONTHLY_EGRESS_TIB * (1024**4))
 
@@ -121,8 +126,8 @@ OCI_SHAPE_PRICING: dict[str, OciShapePricing] = {
         supports_preemptible=True,
         ocpu_sku="B97384",
         mem_sku="B97385",
-        max_ocpus_per_ad=13,
-        max_mem_gbs_per_ad=208,
+        max_ocpus_per_ad=83,
+        max_mem_gbs_per_ad=1250,
     ),
     "VM.Standard.E3.Flex": OciShapePricing(
         shape="VM.Standard.E3.Flex",
@@ -133,8 +138,8 @@ OCI_SHAPE_PRICING: dict[str, OciShapePricing] = {
         supports_preemptible=True,
         ocpu_sku="B92306",
         mem_sku="B92307",
-        max_ocpus_per_ad=16,
-        max_mem_gbs_per_ad=277,
+        max_ocpus_per_ad=100,
+        max_mem_gbs_per_ad=1666,
     ),
     "VM.Standard3.Flex": OciShapePricing(
         shape="VM.Standard3.Flex",
@@ -145,8 +150,8 @@ OCI_SHAPE_PRICING: dict[str, OciShapePricing] = {
         supports_preemptible=True,
         ocpu_sku="B94176",
         mem_sku="B94177",
-        max_ocpus_per_ad=10,
-        max_mem_gbs_per_ad=277,
+        max_ocpus_per_ad=62,
+        max_mem_gbs_per_ad=1666,
     ),
     "VM.Standard.A2.Flex": OciShapePricing(
         shape="VM.Standard.A2.Flex",
@@ -157,8 +162,8 @@ OCI_SHAPE_PRICING: dict[str, OciShapePricing] = {
         supports_preemptible=True,
         ocpu_sku="B109529",
         mem_sku="B109530",
-        max_ocpus_per_ad=29,
-        max_mem_gbs_per_ad=208,
+        max_ocpus_per_ad=178,
+        max_mem_gbs_per_ad=1250,
     ),
     "VM.Standard.A1.Flex": OciShapePricing(
         shape="VM.Standard.A1.Flex",
@@ -169,8 +174,8 @@ OCI_SHAPE_PRICING: dict[str, OciShapePricing] = {
         supports_preemptible=True,
         ocpu_sku="B93297",
         mem_sku="B93298",
-        max_ocpus_per_ad=16,
-        max_mem_gbs_per_ad=96,
+        max_ocpus_per_ad=250,
+        max_mem_gbs_per_ad=1666,
         is_always_free_eligible=True,
     ),
     "VM.Standard.E2.1.Micro": OciShapePricing(
@@ -462,13 +467,30 @@ class OciSpendLedger:
             os.fsync(fh.fileno())
 
     @staticmethod
-    def _summarize_rows(rows: Sequence[Mapping[str, Any]]) -> tuple[float, float, float, int]:
-        """Return `(effective_spent_usd, cum_estimated_usd, cum_conservative_usd, cum_egress_bytes)`."""
+    def _summarize_rows(
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        now_epoch: float | None = None,
+    ) -> tuple[float, float, float, int]:
+        """
+        Return `(effective_spent_usd, cum_estimated_usd, cum_conservative_usd, cum_egress_bytes)`.
+
+        Reconciles per-`resource_id` upfront `conservative_usd` via `max(upfront, actual)` so
+        post-termination reconciliation never 2x double-counts upfront reservations, while
+        maintaining a monotonic 16-hour (`POST_TERMINATION_USAGE_LAG_SEC`) post-termination
+        Usage-API lag floor across `usage_anchor_at_term_usd + active_window_reconciled + active_unreconciled`.
+        """
         cum_estimated = 0.0
         cum_conservative = 0.0
         cum_egress = 0
         last_anchor_usd: float | None = None
         last_anchor_conservative_base = 0.0
+        persisted_floor_usd = 0.0
+
+        booked_est_by_rid: dict[str, float] = {}
+        booked_cons_by_rid: dict[str, float] = {}
+        reconciled_rids: dict[str, tuple[float, float, float]] = {}
+        unreconciled_spend_rows: list[tuple[str, float, float]] = []
 
         for row in rows:
             rtype = str(row.get("row_type") or "SPEND").upper()
@@ -479,13 +501,69 @@ class OciSpendLedger:
                     continue
                 if anch_val >= 0.0:
                     prev_eff = (
-                        max(cum_conservative, last_anchor_usd + max(0.0, cum_conservative - last_anchor_conservative_base))
+                        max(
+                            cum_conservative,
+                            persisted_floor_usd,
+                            last_anchor_usd + max(0.0, cum_conservative - last_anchor_conservative_base),
+                        )
                         if last_anchor_usd is not None
-                        else cum_conservative
+                        else max(cum_conservative, persisted_floor_usd)
                     )
                     last_anchor_usd = max(anch_val, prev_eff)
                     last_anchor_conservative_base = cum_conservative
+                    persisted_floor_usd = max(persisted_floor_usd, last_anchor_usd)
             elif rtype == "EGRESS":
+                try:
+                    eg = int(row.get("egress_bytes", 0))
+                except (TypeError, ValueError):
+                    eg = 0
+                if eg > 0:
+                    cum_egress += eg
+            elif rtype == "RECONCILE":
+                rid = str(row.get("resource_id") or "").strip()
+                try:
+                    actual = max(0.0, float(row.get("actual_accrued_usd", 0.0)))
+                except (TypeError, ValueError):
+                    actual = 0.0
+                try:
+                    raw_term = row.get("terminated_epoch")
+                    t_term = float(raw_term if raw_term is not None else row.get("timestamp", 0.0))
+                except (TypeError, ValueError):
+                    t_term = 0.0
+                try:
+                    anch_at_term = max(0.0, float(row.get("usage_anchor_at_term_usd", 0.0)))
+                except (TypeError, ValueError):
+                    anch_at_term = 0.0
+                try:
+                    row_floor = max(0.0, float(row.get("effective_floor_usd", 0.0)))
+                except (TypeError, ValueError):
+                    row_floor = 0.0
+
+                if rid:
+                    prev_est = booked_est_by_rid.get(rid, 0.0)
+                    new_est = max(prev_est, actual)
+                    booked_est_by_rid[rid] = new_est
+                    cum_estimated += new_est - prev_est
+
+                    prev_cons = booked_cons_by_rid.get(rid, 0.0)
+                    new_cons = max(prev_cons, actual)
+                    booked_cons_by_rid[rid] = new_cons
+                    cum_conservative += new_cons - prev_cons
+
+                    prev_rec = reconciled_rids.get(rid)
+                    if prev_rec is not None:
+                        reconciled_rids[rid] = (
+                            new_cons,
+                            max(prev_rec[1], t_term),
+                            max(prev_rec[2], anch_at_term),
+                        )
+                    else:
+                        reconciled_rids[rid] = (new_cons, t_term, anch_at_term)
+                else:
+                    cum_estimated += actual
+                    cum_conservative += actual
+
+                persisted_floor_usd = max(persisted_floor_usd, row_floor)
                 try:
                     eg = int(row.get("egress_bytes", 0))
                 except (TypeError, ValueError):
@@ -498,6 +576,18 @@ class OciSpendLedger:
                     cons = float(row.get("conservative_usd", est))
                 except (TypeError, ValueError):
                     est, cons = 0.0, 0.0
+                est = max(0.0, est)
+                cons = max(0.0, cons)
+                rid = str(row.get("resource_id") or "").strip()
+                try:
+                    row_ts = float(row.get("timestamp") or 0.0)
+                except (TypeError, ValueError):
+                    row_ts = 0.0
+                if rid:
+                    booked_est_by_rid[rid] = booked_est_by_rid.get(rid, 0.0) + est
+                    booked_cons_by_rid[rid] = booked_cons_by_rid.get(rid, 0.0) + cons
+                    if cons > 0.0:
+                        unreconciled_spend_rows.append((rid, row_ts, cons))
                 if est > 0.0:
                     cum_estimated += est
                 if cons > 0.0:
@@ -511,9 +601,30 @@ class OciSpendLedger:
 
         if last_anchor_usd is not None:
             delta_after_anchor = max(0.0, cum_conservative - last_anchor_conservative_base)
-            effective = max(cum_conservative, last_anchor_usd + delta_after_anchor)
+            effective = max(cum_conservative, persisted_floor_usd, last_anchor_usd + delta_after_anchor)
         else:
-            effective = cum_conservative
+            effective = max(cum_conservative, persisted_floor_usd)
+
+        if reconciled_rids:
+            eval_now = time.time() if now_epoch is None else float(now_epoch)
+            lag_sec = float(POST_TERMINATION_USAGE_LAG_SEC)
+            active_lag_recs = [
+                (rid, r_cons, r_term, r_anch)
+                for rid, (r_cons, r_term, r_anch) in reconciled_rids.items()
+                if 0.0 <= (eval_now - r_term) < lag_sec
+            ]
+            for _k_rid, _k_cons, k_term, k_anch in active_lag_recs:
+                window_reconciled_sum = sum(
+                    r_cons
+                    for _j_rid, r_cons, j_term, _j_anch in active_lag_recs
+                    if j_term >= k_term
+                )
+                active_unreconciled_after_k = sum(
+                    s_cons
+                    for s_rid, s_ts, s_cons in unreconciled_spend_rows
+                    if s_rid not in reconciled_rids and s_ts >= k_term
+                )
+                effective = max(effective, k_anch + window_reconciled_sum + active_unreconciled_after_k)
 
         return (
             round(effective, 6),
@@ -563,6 +674,49 @@ class OciSpendLedger:
             self._append_unlocked(rec)
         return rec
 
+    def reconcile_terminated_resource(
+        self,
+        resource_id: str,
+        *,
+        actual_accrued_usd: float,
+        terminated_epoch: float | None = None,
+        usage_anchor_at_term_usd: float = 0.0,
+        note: str = "",
+    ) -> float:
+        """
+        Reconcile a terminated resource's upfront `conservative_usd` reservation against its
+        measured `actual_accrued_usd` via `max(upfront, actual)` (zero 2x double-counting), and
+        anchor a 16-hour post-termination Usage-API lag floor on `usage_anchor_at_term_usd`.
+        """
+        rid = str(resource_id or "").strip()
+        if not rid:
+            raise ValueError("resource_id must be a non-empty string")
+        actual = float(actual_accrued_usd)
+        anch_term = float(usage_anchor_at_term_usd)
+        if actual < 0.0:
+            raise ValueError(f"actual_accrued_usd must be >= 0, got {actual}")
+        if anch_term < 0.0:
+            raise ValueError(f"usage_anchor_at_term_usd must be >= 0, got {anch_term}")
+        ts = time.time() if terminated_epoch is None else float(terminated_epoch)
+        iso_utc = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).isoformat()
+        with self._flock(shared=False):
+            rows = self._load_unlocked()
+            provisional = {
+                "row_type": "RECONCILE",
+                "timestamp": ts,
+                "iso_utc": iso_utc,
+                "resource_id": rid,
+                "actual_accrued_usd": round(actual, 6),
+                "terminated_epoch": ts,
+                "usage_anchor_at_term_usd": round(anch_term, 6),
+                "effective_floor_usd": 0.0,
+                "note": str(note)[:300],
+            }
+            eff_now, _, _, _ = self._summarize_rows([*rows, provisional], now_epoch=ts)
+            provisional["effective_floor_usd"] = eff_now
+            self._append_unlocked(provisional)
+            return eff_now
+
     def anchor_oci_usage_spend(
         self,
         live_usage_usd: float | None,
@@ -576,14 +730,14 @@ class OciSpendLedger:
         """
         if live_usage_usd is not None and float(live_usage_usd) < 0.0:
             raise ValueError(f"live_usage_usd must be >= 0 or None, got {live_usage_usd}")
+        ts = time.time() if now_epoch is None else float(now_epoch)
         with self._flock(shared=False):
             rows = self._load_unlocked()
-            cur_eff, cum_est, cum_cons, _ = self._summarize_rows(rows)
+            cur_eff, cum_est, cum_cons, _ = self._summarize_rows(rows, now_epoch=ts)
             if live_usage_usd is None:
                 return cur_eff
             observed = float(live_usage_usd)
             new_anchor = round(max(observed, cur_eff), 6)
-            ts = time.time() if now_epoch is None else float(now_epoch)
             anchor_rec = {
                 "row_type": "ANCHOR",
                 "timestamp": ts,
@@ -620,12 +774,12 @@ class OciSpendLedger:
         with self._flock(shared=False):
             self._append_unlocked(rec)
             rows = self._load_unlocked()
-            _, _, _, cum_egress = self._summarize_rows(rows)
+            _, _, _, cum_egress = self._summarize_rows(rows, now_epoch=ts)
             return cum_egress
 
-    def effective_spent_usd(self) -> float:
+    def effective_spent_usd(self, now_epoch: float | None = None) -> float:
         with self._flock(shared=True):
-            eff, _, _, _ = self._summarize_rows(self._load_unlocked())
+            eff, _, _, _ = self._summarize_rows(self._load_unlocked(), now_epoch=now_epoch)
             return eff
 
     def cumulative_estimated_usd(self) -> float:
@@ -643,8 +797,8 @@ class OciSpendLedger:
             _, _, _, eg = self._summarize_rows(self._load_unlocked())
             return eg
 
-    def remaining_spawn_budget_usd(self) -> float:
-        return round(max(0.0, self.max_budget_usd - self.effective_spent_usd()), 6)
+    def remaining_spawn_budget_usd(self, now_epoch: float | None = None) -> float:
+        return round(max(0.0, self.max_budget_usd - self.effective_spent_usd(now_epoch=now_epoch)), 6)
 
     def remaining_egress_bytes(self) -> int:
         return max(0, self.max_monthly_egress_bytes - self.cumulative_egress_bytes())
@@ -654,9 +808,11 @@ class OciSpendLedger:
         next_est_usd: float,
         active_in_flight_max_usd: float = 0.0,
         next_egress_bytes: int = 0,
+        *,
+        now_epoch: float | None = None,
     ) -> bool:
         with self._flock(shared=True):
-            spent, _, _, egress = self._summarize_rows(self._load_unlocked())
+            spent, _, _, egress = self._summarize_rows(self._load_unlocked(), now_epoch=now_epoch)
         if (egress + max(0, int(next_egress_bytes))) > self.max_monthly_egress_bytes:
             return False
         if spent >= self.spawn_cutoff_usd:
@@ -664,9 +820,9 @@ class OciSpendLedger:
         projected = spent + max(0.0, float(active_in_flight_max_usd)) + max(0.0, float(next_est_usd))
         return projected <= self.max_budget_usd
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, *, now_epoch: float | None = None) -> dict[str, Any]:
         with self._flock(shared=True):
-            eff, est, cons, eg = self._summarize_rows(self._load_unlocked())
+            eff, est, cons, eg = self._summarize_rows(self._load_unlocked(), now_epoch=now_epoch)
         return {
             "ledger_path": str(self.ledger_path),
             "effective_spent_usd": eff,
@@ -893,305 +1049,554 @@ def scale_block_volume_vpu(
     )
 
 
-def _as_list(resp: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _as_list(resp: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(resp, Mapping):
+        return []
     data = resp.get("data")
     if not isinstance(data, list):
         return []
     return [row for row in data if isinstance(row, dict)]
 
 
+def _infer_cache_dir_from_ledger_path(ledger_path: Path) -> Path:
+    parent = ledger_path.parent
+    if parent.name == "logs":
+        return parent.parent
+    return parent
+
+
+def write_atomic_emergency_halt_flag(
+    cache_dir: Path | str,
+    *,
+    reasons: Sequence[str],
+    guarded_spend_usd: float | None = None,
+    now_epoch: float | None = None,
+) -> Path:
+    """
+    Atomically write `<cache_dir>/logs/oci_emergency_halt.flag` (`0600` + `fsync` + `os.replace`)
+    so Phase-1 supervisor and worker launchers immediately halt new spawns/recoveries.
+    """
+    cache_root = validate_media_backups_path(cache_dir, label="oci_halt_flag_cache_dir")
+    flag_path = cache_root / OCI_EMERGENCY_HALT_FLAG_REL
+    flag_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = time.time() if now_epoch is None else float(now_epoch)
+    payload = {
+        "halted": True,
+        "timestamp": ts,
+        "iso_utc": datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).isoformat(),
+        "reasons": [str(r) for r in reasons],
+        "guarded_spend_usd": round(float(guarded_spend_usd), 6) if guarded_spend_usd is not None else None,
+    }
+    tmp_path = flag_path.parent / f".{flag_path.name}.{os.getpid()}.{int(ts * 1000)}.tmp"
+    fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, flag_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return flag_path
+
+
+_INACTIVE_PHASE1_WORKER_STATES: frozenset[str] = frozenset(
+    {
+        "COMPLETED",
+        "FAILED",
+        "HANDED_OFF",
+        "STOPPED_BUDGET_GUARD",
+        "DEADMAN_EXPIRED",
+        "TERMINATED",
+    }
+)
+
+
+def load_active_phase1_protected_ocids(cache_dir: Path | str | None) -> tuple[str, ...]:
+    """
+    Read `<cache_dir>/logs/oci_phase1_state.json` via stdlib `json.loads` (zero circular imports)
+    and return active/recovering Head + Worker instance, volume, boot-volume, and attachment OCIDs.
+    """
+    if cache_dir is None:
+        return ()
+    try:
+        cache_root = validate_media_backups_path(cache_dir, label="oci_phase1_state_cache_dir")
+    except ValueError:
+        return ()
+    state_path = cache_root / OCI_PHASE1_STATE_REL
+    if not state_path.is_file():
+        return ()
+    try:
+        raw_obj = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(raw_obj, Mapping):
+        return ()
+
+    seen: list[str] = []
+
+    def _add_ocid(val: Any) -> None:
+        s = str(val or "").strip()
+        if s.startswith("ocid1.") and s not in seen:
+            seen.append(s)
+
+    head = raw_obj.get("head")
+    if isinstance(head, Mapping):
+        head_state = str(head.get("state") or "").strip().upper()
+        if head_state not in ("TERMINATED", "COMPLETED"):
+            for k in ("instance_ocid", "volume_ocid", "boot_volume_ocid", "attachment_ocid"):
+                _add_ocid(head.get(k))
+
+    raw_workers = raw_obj.get("workers")
+    worker_records: Sequence[Any] = ()
+    if isinstance(raw_workers, Mapping):
+        worker_records = tuple(raw_workers.values())
+    elif isinstance(raw_workers, list):
+        worker_records = raw_workers
+
+    for rec in worker_records:
+        if not isinstance(rec, Mapping):
+            continue
+        st = str(rec.get("state") or "").strip().upper()
+        if st in _INACTIVE_PHASE1_WORKER_STATES:
+            continue
+        for k in ("instance_ocid", "volume_ocid", "boot_volume_ocid", "attachment_ocid"):
+            _add_ocid(rec.get(k))
+
+    return tuple(seen)
+
+
+@contextlib.contextmanager
+def _reap_lock_context(cache_dir: Path | str | None):
+    if cache_dir is None:
+        yield
+        return
+    cache_root = validate_media_backups_path(cache_dir, label="oci_reap_cache_dir")
+    lock_path = cache_root / OCI_REAP_LOCK_REL
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _ordered_compartments(compartment_ocid: str, tenancy_ocid: str | None) -> list[str]:
+    comp_id = _require_ocid(compartment_ocid, "compartment_ocid")
+    out = [comp_id]
+    if tenancy_ocid is not None and str(tenancy_ocid).strip():
+        ten_id = _require_ocid(tenancy_ocid, "tenancy_ocid")
+        if ten_id not in out:
+            out.append(ten_id)
+    return out
+
+
 def reap_orphan_paid_resources(
     runner: OciCliRunner,
     *,
     compartment_ocid: str,
+    tenancy_ocid: str | None = None,
     availability_domains: Sequence[str] = PHOENIX_ADS,
     protected_ocids: Sequence[str] = (),
+    cache_dir: Path | str | None = None,
     max_unattached_age_sec: float = 1800.0,
     max_free_backups: int = 5,
     now_epoch: float | None = None,
 ) -> OciReapReport:
     """
-    Enumerate and safely reap orphaned paid OCI resources across the compartment:
-    - VMs (including `STOPPED`, which remain billed in OCI, plus expired runaway paid VMs)
-      terminated with `--preserve-boot-volume false --force`.
+    Enumerate and safely reap orphaned paid OCI resources across `compartment_ocid` (and optional
+    `tenancy_ocid`), serialized under `<cache_dir>/logs/oci_reap.lock`:
+    - Auto-merges active instance+volume OCIDs from `logs/oci_phase1_state.json` when `cache_dir` is set.
+    - VMs (including `STOPPED`, which remain billed in OCI, expired runaway paid VMs, and any excess
+      `A1.Flex` exceeding the single tenancy-wide `2/12` free pool) terminated with
+      `--preserve-boot-volume false --force`.
     - Block volumes: NEVER deletes `vardictrust_role=staging` (or `drain`/`p0_refs`/`persistent`)
       volumes — downgrades unattached staging volumes `20 -> 0 VPU` ONLY!
     - Per-AD unattached boot volumes (`bv boot-volume list --availability-domain <ad> --all`).
     - Excess block/boot volume backups above Always-Free `max_free_backups` (`5`).
     - Unattached Reserved Public IPs (`--scope REGION --lifetime RESERVED --all`).
     """
-    comp_id = _require_ocid(compartment_ocid, "compartment_ocid")
+    compartments = _ordered_compartments(compartment_ocid, tenancy_ocid)
+    primary_comp = compartments[0]
     now = time.time() if now_epoch is None else float(now_epoch)
     min_age = max(0.0, float(max_unattached_age_sec))
     protected = {str(x).strip() for x in protected_ocids if str(x).strip()}
+    if cache_dir is not None:
+        protected.update(load_active_phase1_protected_ocids(cache_dir))
 
-    terminated_vms: list[str] = []
-    downgraded_vols: list[str] = []
-    deleted_vols: list[str] = []
-    deleted_boot_vols: list[str] = []
-    deleted_backups: list[str] = []
-    deleted_public_ips: list[str] = []
-    skipped_protected: list[str] = []
-    warnings: list[str] = []
+    with _reap_lock_context(cache_dir):
+        terminated_vms: list[str] = []
+        downgraded_vols: list[str] = []
+        deleted_vols: list[str] = []
+        deleted_boot_vols: list[str] = []
+        deleted_backups: list[str] = []
+        deleted_public_ips: list[str] = []
+        skipped_protected: list[str] = []
+        warnings: list[str] = []
 
-    # 1. Compute instances (catch STOPPED billed VMs and expired runaway paid VMs)
-    instances = _as_list(
-        runner.run_json(["compute", "instance", "list", "--compartment-id", comp_id, "--all"])
-    )
-    for inst in instances:
-        inst_id = str(inst.get("id") or "").strip()
-        state = str(inst.get("lifecycle-state") or "").strip().upper()
-        shape = str(inst.get("shape") or "").strip()
-        tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
-        if not inst_id or state in ("TERMINATED", "TERMINATING"):
-            continue
-        if inst_id in protected:
-            skipped_protected.append(inst_id)
-            continue
-        role = str(tags.get("vardictrust_role") or "").strip().lower()
-        if shape in ALWAYS_FREE_COMPUTE_SHAPES or role == "always_free_sentinel":
-            if state == "STOPPED":
-                warnings.append(f"Always-Free instance {inst_id} ({shape}) is STOPPED; not auto-terminated")
-            continue
+        # 1. Compute instances across compartments (deduplicated; single tenancy-wide 2/12 A1 free pool)
+        seen_inst_ids: set[str] = set()
+        instances_with_comp: list[tuple[str, dict[str, Any]]] = []
+        for cid in compartments:
+            for inst in _as_list(
+                runner.run_json(["compute", "instance", "list", "--compartment-id", cid, "--all"])
+            ):
+                iid = str(inst.get("id") or "").strip()
+                if iid and iid not in seen_inst_ids:
+                    seen_inst_ids.add(iid)
+                    instances_with_comp.append((cid, inst))
 
-        should_terminate = False
-        if state in ("STOPPED", "STOPPING"):
-            should_terminate = True
-        elif state in ("RUNNING", "PROVISIONING", "STARTING"):
-            created_ep = _parse_iso_epoch(inst.get("time-created"))
-            max_rt = DEFAULT_PAID_VM_MAX_RUNTIME_SEC
-            if tags.get("vardictrust_max_runtime_sec") is not None:
-                try:
-                    max_rt = max(60.0, float(tags["vardictrust_max_runtime_sec"]))
-                except (TypeError, ValueError):
-                    max_rt = DEFAULT_PAID_VM_MAX_RUNTIME_SEC
-            if created_ep is not None and (now - created_ep) > max_rt:
-                should_terminate = True
-
-        if should_terminate:
-            runner.run_json(
-                [
-                    "compute",
-                    "instance",
-                    "terminate",
-                    "--instance-id",
-                    inst_id,
-                    "--preserve-boot-volume",
-                    "false",
-                    "--force",
-                ]
-            )
-            terminated_vms.append(inst_id)
-
-    # 2. Volume attachments + Block volumes (NEVER delete staging volumes; downgrade 20->0 VPU only)
-    attachments = _as_list(
-        runner.run_json(["compute", "volume-attachment", "list", "--compartment-id", comp_id, "--all"])
-    )
-    attached_vol_ids = {
-        str(att.get("volume-id") or "").strip()
-        for att in attachments
-        if str(att.get("lifecycle-state") or "").strip().upper() not in ("DETACHED", "DETACHING")
-        and str(att.get("volume-id") or "").strip()
-    }
-
-    volumes = _as_list(runner.run_json(["bv", "volume", "list", "--compartment-id", comp_id, "--all"]))
-    for vol in volumes:
-        vol_id = str(vol.get("id") or "").strip()
-        state = str(vol.get("lifecycle-state") or "").strip().upper()
-        if not vol_id or state in ("TERMINATED", "TERMINATING"):
-            continue
-        if vol_id in protected:
-            skipped_protected.append(vol_id)
-            continue
-        if vol_id in attached_vol_ids:
-            continue
-
-        created_ep = _parse_iso_epoch(vol.get("time-created"))
-        age_sec = (now - created_ep) if created_ep is not None else 0.0
-        if created_ep is not None and age_sec < min_age:
-            continue
-
-        tags = vol.get("freeform-tags") if isinstance(vol.get("freeform-tags"), Mapping) else {}
-        role = str(tags.get("vardictrust_role") or "").strip().lower()
-        try:
-            vpus = int(vol.get("vpus-per-gb") or 0)
-        except (TypeError, ValueError):
-            vpus = 0
-
-        if role in PROTECTED_DATA_VOLUME_ROLES:
-            if vpus > 0:
-                scale_block_volume_vpu(runner, vol_id, 0)
-                downgraded_vols.append(vol_id)
-            continue
-
-        if created_ep is not None and age_sec >= min_age:
-            runner.run_json(["bv", "volume", "delete", "--volume-id", vol_id, "--force"])
-            deleted_vols.append(vol_id)
-
-    # 3. Per-AD Boot volumes (skip attached, protected, or Always-Free sentinel boot volumes)
-    for ad in availability_domains:
-        boot_vols = _as_list(
-            runner.run_json(
-                [
-                    "bv",
-                    "boot-volume",
-                    "list",
-                    "--compartment-id",
-                    comp_id,
-                    "--availability-domain",
-                    str(ad),
-                    "--all",
-                ]
-            )
-        )
-        if not boot_vols:
-            continue
-        bv_atts = _as_list(
-            runner.run_json(
-                [
-                    "compute",
-                    "boot-volume-attachment",
-                    "list",
-                    "--compartment-id",
-                    comp_id,
-                    "--availability-domain",
-                    str(ad),
-                    "--all",
-                ]
-            )
-        )
-        attached_bv_ids = {
-            str(att.get("boot-volume-id") or "").strip()
-            for att in bv_atts
-            if str(att.get("lifecycle-state") or "").strip().upper() not in ("DETACHED", "DETACHING")
-            and str(att.get("boot-volume-id") or "").strip()
-        }
-        for bv in boot_vols:
-            bv_id = str(bv.get("id") or "").strip()
-            state = str(bv.get("lifecycle-state") or "").strip().upper()
-            if not bv_id or state in ("TERMINATED", "TERMINATING"):
-                continue
-            if bv_id in protected:
-                skipped_protected.append(bv_id)
-                continue
-            if bv_id in attached_bv_ids:
-                continue
-            tags = bv.get("freeform-tags") if isinstance(bv.get("freeform-tags"), Mapping) else {}
+        # Sort so study-compartment sentinel/head A1.Flex claims the single 2/12 free pool first
+        def _inst_sort_key(pair: tuple[str, dict[str, Any]]) -> tuple[int, int]:
+            cid, inst = pair
+            tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
             role = str(tags.get("vardictrust_role") or "").strip().lower()
-            if role in PROTECTED_DATA_VOLUME_ROLES or role == "always_free_sentinel":
-                continue
-            created_ep = _parse_iso_epoch(bv.get("time-created"))
-            if created_ep is not None and (now - created_ep) >= min_age:
-                runner.run_json(["bv", "boot-volume", "delete", "--boot-volume-id", bv_id, "--force"])
-                deleted_boot_vols.append(bv_id)
+            is_primary = 0 if cid == primary_comp else 1
+            is_sentinel = 0 if role in ("always_free_sentinel", "drain_head") else 1
+            return (is_primary, is_sentinel)
 
-    # 4. Block & Boot volume backups (preserve <= max_free_backups Always-Free allowance)
-    vol_backups = _as_list(runner.run_json(["bv", "backup", "list", "--compartment-id", comp_id, "--all"]))
-    boot_backups = _as_list(
-        runner.run_json(["bv", "boot-volume-backup", "list", "--compartment-id", comp_id, "--all"])
-    )
-    active_backups: list[tuple[float, str, str]] = []
-    protected_backup_count = 0
-    for kind, rows in (("volume", vol_backups), ("boot", boot_backups)):
-        for b in rows:
-            b_id = str(b.get("id") or "").strip()
-            state = str(b.get("lifecycle-state") or "").strip().upper()
-            if not b_id or state in ("TERMINATED", "TERMINATING"):
-                continue
-            if b_id in protected:
-                skipped_protected.append(b_id)
-                protected_backup_count += 1
-                continue
-            created_ep = _parse_iso_epoch(b.get("time-created")) or 0.0
-            active_backups.append((created_ep, b_id, kind))
+        instances_with_comp.sort(key=_inst_sort_key)
+        free_a1_ocpus_rem = 2.0
+        free_a1_ram_rem = 12.0
 
-    total_backups = protected_backup_count + len(active_backups)
-    excess = total_backups - max(0, int(max_free_backups))
-    if excess > 0:
-        active_backups.sort(key=lambda t: (t[0], t[1]))
-        for _, b_id, kind in active_backups[:excess]:
-            if kind == "volume":
-                runner.run_json(["bv", "backup", "delete", "--volume-backup-id", b_id, "--force"])
-            else:
+        for _cid, inst in instances_with_comp:
+            inst_id = str(inst.get("id") or "").strip()
+            state = str(inst.get("lifecycle-state") or "").strip().upper()
+            shape = str(inst.get("shape") or "").strip()
+            tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
+            if not inst_id or state in ("TERMINATED", "TERMINATING"):
+                continue
+
+            role = str(tags.get("vardictrust_role") or "").strip().lower()
+            is_within_always_free_pool = False
+            if shape == "VM.Standard.A1.Flex":
+                cfg = inst.get("shape-config") if isinstance(inst.get("shape-config"), Mapping) else {}
+                try:
+                    ocpus = max(0.0, float(cfg.get("ocpus") or 2.0))
+                except (TypeError, ValueError):
+                    ocpus = 2.0
+                try:
+                    mem_gbs = max(0.0, float(cfg.get("memory-in-gbs") or 12.0))
+                except (TypeError, ValueError):
+                    mem_gbs = 12.0
+                free_oc = min(ocpus, free_a1_ocpus_rem)
+                free_mem = min(mem_gbs, free_a1_ram_rem)
+                free_a1_ocpus_rem = max(0.0, free_a1_ocpus_rem - free_oc)
+                free_a1_ram_rem = max(0.0, free_a1_ram_rem - free_mem)
+                if (ocpus - free_oc) <= 1e-6 and (mem_gbs - free_mem) <= 1e-6:
+                    is_within_always_free_pool = True
+            elif shape == "VM.Standard.E2.1.Micro":
+                is_within_always_free_pool = True
+
+            if inst_id in protected:
+                skipped_protected.append(inst_id)
+                continue
+
+            if is_within_always_free_pool or (role == "always_free_sentinel" and shape == "VM.Standard.A1.Flex" and is_within_always_free_pool):
+                if state == "STOPPED":
+                    warnings.append(f"Always-Free instance {inst_id} ({shape}) is STOPPED; not auto-terminated")
+                continue
+
+            should_terminate = False
+            if state in ("STOPPED", "STOPPING"):
+                should_terminate = True
+            elif state in ("RUNNING", "PROVISIONING", "STARTING"):
+                created_ep = _parse_iso_epoch(inst.get("time-created"))
+                max_rt = DEFAULT_PAID_VM_MAX_RUNTIME_SEC
+                if tags.get("vardictrust_max_runtime_sec") is not None:
+                    try:
+                        max_rt = max(60.0, float(tags["vardictrust_max_runtime_sec"]))
+                    except (TypeError, ValueError):
+                        max_rt = DEFAULT_PAID_VM_MAX_RUNTIME_SEC
+                if created_ep is not None and (now - created_ep) > max_rt:
+                    should_terminate = True
+
+            if should_terminate:
                 runner.run_json(
-                    ["bv", "boot-volume-backup", "delete", "--boot-volume-backup-id", b_id, "--force"]
+                    [
+                        "compute",
+                        "instance",
+                        "terminate",
+                        "--instance-id",
+                        inst_id,
+                        "--preserve-boot-volume",
+                        "false",
+                        "--force",
+                    ]
                 )
-            deleted_backups.append(b_id)
+                terminated_vms.append(inst_id)
 
-    # 5. Unattached Reserved Public IPs ($0.01/hr when unattached)
-    pub_ips = _as_list(
-        runner.run_json(
-            [
-                "network",
-                "public-ip",
-                "list",
-                "--compartment-id",
-                comp_id,
-                "--scope",
-                "REGION",
-                "--lifetime",
-                "RESERVED",
-                "--all",
-            ]
+        # 2. Volume attachments + Block volumes (NEVER delete staging volumes; downgrade 20->0 VPU only)
+        attached_vol_ids: set[str] = set()
+        seen_vol_ids: set[str] = set()
+        volumes: list[dict[str, Any]] = []
+        for cid in compartments:
+            for att in _as_list(
+                runner.run_json(["compute", "volume-attachment", "list", "--compartment-id", cid, "--all"])
+            ):
+                if str(att.get("lifecycle-state") or "").strip().upper() not in ("DETACHED", "DETACHING"):
+                    avid = str(att.get("volume-id") or "").strip()
+                    if avid:
+                        attached_vol_ids.add(avid)
+            for vol in _as_list(runner.run_json(["bv", "volume", "list", "--compartment-id", cid, "--all"])):
+                vid = str(vol.get("id") or "").strip()
+                if vid and vid not in seen_vol_ids:
+                    seen_vol_ids.add(vid)
+                    volumes.append(vol)
+
+        for vol in volumes:
+            vol_id = str(vol.get("id") or "").strip()
+            state = str(vol.get("lifecycle-state") or "").strip().upper()
+            if not vol_id or state in ("TERMINATED", "TERMINATING"):
+                continue
+            if vol_id in protected:
+                skipped_protected.append(vol_id)
+                continue
+            if vol_id in attached_vol_ids:
+                continue
+
+            created_ep = _parse_iso_epoch(vol.get("time-created"))
+            age_sec = (now - created_ep) if created_ep is not None else 0.0
+            if created_ep is not None and age_sec < min_age:
+                continue
+
+            tags = vol.get("freeform-tags") if isinstance(vol.get("freeform-tags"), Mapping) else {}
+            role = str(tags.get("vardictrust_role") or "").strip().lower()
+            raw_vpu = vol.get("vpus-per-gb")
+            try:
+                vpus = int(raw_vpu if raw_vpu is not None else 0)
+            except (TypeError, ValueError):
+                vpus = 0
+
+            if role in PROTECTED_DATA_VOLUME_ROLES:
+                if vpus > 0:
+                    scale_block_volume_vpu(runner, vol_id, 0)
+                    downgraded_vols.append(vol_id)
+                continue
+
+            if created_ep is not None and age_sec >= min_age:
+                runner.run_json(["bv", "volume", "delete", "--volume-id", vol_id, "--force"])
+                deleted_vols.append(vol_id)
+
+        # 3. Per-AD Boot volumes (skip attached, protected, or Always-Free sentinel boot volumes)
+        seen_bv_ids: set[str] = set()
+        for cid in compartments:
+            for ad in availability_domains:
+                boot_vols = _as_list(
+                    runner.run_json(
+                        [
+                            "bv",
+                            "boot-volume",
+                            "list",
+                            "--compartment-id",
+                            cid,
+                            "--availability-domain",
+                            str(ad),
+                            "--all",
+                        ]
+                    )
+                )
+                if not boot_vols:
+                    continue
+                bv_atts = _as_list(
+                    runner.run_json(
+                        [
+                            "compute",
+                            "boot-volume-attachment",
+                            "list",
+                            "--compartment-id",
+                            cid,
+                            "--availability-domain",
+                            str(ad),
+                            "--all",
+                        ]
+                    )
+                )
+                attached_bv_ids = {
+                    str(att.get("boot-volume-id") or "").strip()
+                    for att in bv_atts
+                    if str(att.get("lifecycle-state") or "").strip().upper() not in ("DETACHED", "DETACHING")
+                    and str(att.get("boot-volume-id") or "").strip()
+                }
+                for bv in boot_vols:
+                    bv_id = str(bv.get("id") or "").strip()
+                    if not bv_id or bv_id in seen_bv_ids:
+                        continue
+                    seen_bv_ids.add(bv_id)
+                    state = str(bv.get("lifecycle-state") or "").strip().upper()
+                    if state in ("TERMINATED", "TERMINATING"):
+                        continue
+                    if bv_id in protected:
+                        skipped_protected.append(bv_id)
+                        continue
+                    if bv_id in attached_bv_ids:
+                        continue
+                    tags = bv.get("freeform-tags") if isinstance(bv.get("freeform-tags"), Mapping) else {}
+                    role = str(tags.get("vardictrust_role") or "").strip().lower()
+                    if role in PROTECTED_DATA_VOLUME_ROLES or role == "always_free_sentinel":
+                        continue
+                    created_ep = _parse_iso_epoch(bv.get("time-created"))
+                    if created_ep is not None and (now - created_ep) >= min_age:
+                        runner.run_json(["bv", "boot-volume", "delete", "--boot-volume-id", bv_id, "--force"])
+                        deleted_boot_vols.append(bv_id)
+
+        # 4. Block & Boot volume backups across compartments (preserve <= max_free_backups tenancy-wide)
+        seen_backup_ids: set[str] = set()
+        active_backups: list[tuple[float, str, str]] = []
+        protected_backup_count = 0
+        for cid in compartments:
+            vol_backups = _as_list(runner.run_json(["bv", "backup", "list", "--compartment-id", cid, "--all"]))
+            boot_backups = _as_list(
+                runner.run_json(["bv", "boot-volume-backup", "list", "--compartment-id", cid, "--all"])
+            )
+            for kind, rows in (("volume", vol_backups), ("boot", boot_backups)):
+                for b in rows:
+                    b_id = str(b.get("id") or "").strip()
+                    state = str(b.get("lifecycle-state") or "").strip().upper()
+                    if not b_id or b_id in seen_backup_ids or state in ("TERMINATED", "TERMINATING"):
+                        continue
+                    seen_backup_ids.add(b_id)
+                    if b_id in protected:
+                        skipped_protected.append(b_id)
+                        protected_backup_count += 1
+                        continue
+                    created_ep = _parse_iso_epoch(b.get("time-created")) or 0.0
+                    active_backups.append((created_ep, b_id, kind))
+
+        total_backups = protected_backup_count + len(active_backups)
+        excess = total_backups - max(0, int(max_free_backups))
+        if excess > 0:
+            active_backups.sort(key=lambda t: (t[0], t[1]))
+            for _, b_id, kind in active_backups[:excess]:
+                if kind == "volume":
+                    runner.run_json(["bv", "backup", "delete", "--volume-backup-id", b_id, "--force"])
+                else:
+                    runner.run_json(
+                        ["bv", "boot-volume-backup", "delete", "--boot-volume-backup-id", b_id, "--force"]
+                    )
+                deleted_backups.append(b_id)
+
+        # 5. Unattached Reserved Public IPs ($0.01/hr when unattached)
+        seen_ip_ids: set[str] = set()
+        for cid in compartments:
+            pub_ips = _as_list(
+                runner.run_json(
+                    [
+                        "network",
+                        "public-ip",
+                        "list",
+                        "--compartment-id",
+                        cid,
+                        "--scope",
+                        "REGION",
+                        "--lifetime",
+                        "RESERVED",
+                        "--all",
+                    ]
+                )
+            )
+            for ip in pub_ips:
+                ip_id = str(ip.get("id") or "").strip()
+                state = str(ip.get("lifecycle-state") or "").strip().upper()
+                lifetime = str(ip.get("lifetime") or "RESERVED").strip().upper()
+                if not ip_id or ip_id in seen_ip_ids or state in ("TERMINATED", "TERMINATING") or lifetime != "RESERVED":
+                    continue
+                seen_ip_ids.add(ip_id)
+                if ip_id in protected:
+                    skipped_protected.append(ip_id)
+                    continue
+                assigned = ip.get("assigned-entity-id") or ip.get("private-ip-id")
+                if assigned:
+                    continue
+                created_ep = _parse_iso_epoch(ip.get("time-created"))
+                if created_ep is None or (now - created_ep) >= min_age:
+                    runner.run_json(["network", "public-ip", "delete", "--public-ip-id", ip_id, "--force"])
+                    deleted_public_ips.append(ip_id)
+
+        return OciReapReport(
+            terminated_vm_ocids=tuple(terminated_vms),
+            downgraded_volume_ocids=tuple(downgraded_vols),
+            deleted_volume_ocids=tuple(deleted_vols),
+            deleted_boot_volume_ocids=tuple(deleted_boot_vols),
+            deleted_backup_ocids=tuple(deleted_backups),
+            deleted_public_ip_ocids=tuple(deleted_public_ips),
+            skipped_protected_ocids=tuple(dict.fromkeys(skipped_protected)),
+            warnings=tuple(warnings),
         )
-    )
-    for ip in pub_ips:
-        ip_id = str(ip.get("id") or "").strip()
-        state = str(ip.get("lifecycle-state") or "").strip().upper()
-        lifetime = str(ip.get("lifetime") or "RESERVED").strip().upper()
-        if not ip_id or state in ("TERMINATED", "TERMINATING") or lifetime != "RESERVED":
-            continue
-        if ip_id in protected:
-            skipped_protected.append(ip_id)
-            continue
-        assigned = ip.get("assigned-entity-id") or ip.get("private-ip-id")
-        if assigned:
-            continue
-        created_ep = _parse_iso_epoch(ip.get("time-created"))
-        if created_ep is None or (now - created_ep) >= min_age:
-            runner.run_json(["network", "public-ip", "delete", "--public-ip-id", ip_id, "--force"])
-            deleted_public_ips.append(ip_id)
-
-    return OciReapReport(
-        terminated_vm_ocids=tuple(terminated_vms),
-        downgraded_volume_ocids=tuple(downgraded_vols),
-        deleted_volume_ocids=tuple(deleted_vols),
-        deleted_boot_volume_ocids=tuple(deleted_boot_vols),
-        deleted_backup_ocids=tuple(deleted_backups),
-        deleted_public_ip_ocids=tuple(deleted_public_ips),
-        skipped_protected_ocids=tuple(skipped_protected),
-        warnings=tuple(warnings),
-    )
 
 
 def estimate_live_compartment_unbilled_accrual_usd(
     runner: OciCliRunner,
     *,
     compartment_ocid: str,
+    tenancy_ocid: str | None = None,
     availability_domains: Sequence[str] = PHOENIX_ADS,
     now_epoch: float | None = None,
+    always_free_a1_ocpus: float = 2.0,
+    always_free_a1_ram_gbs: float = 12.0,
+    object_storage_namespace: str | None = None,
 ) -> dict[str, Any]:
     """
-    Compute real-time active hourly burn and accrued USD across all live (non-TERMINATED)
-    VMs, block volumes, and per-AD boot volumes in `compartment_ocid` to defeat Oracle
-    Usage-API reporting lag under PAYG, and detect any rogue non-Head On-Demand VMs.
+    Compute real-time active hourly burn, accrued USD, and full paid-footprint audit across BOTH
+    `compartment_ocid` and `tenancy_ocid` (deduplicated by resource ID):
+    - Enforces ONE tenancy-wide `2/12` (`always_free_a1_ocpus`/`always_free_a1_ram_gbs`) `A1.Flex`
+      Always-Free pool across all live `A1.Flex` instances.
+    - Fixes `0-VPU` Lower Cost block volume pricing (`vpus_per_gb if vpus_per_gb is not None else 10`).
+    - Audits VMs, block volumes, per-AD boot volumes (`> 200 GB` total or `vpus > 10`), backups (`> 5`),
+      unattached Reserved Public IPs (`$0.01/hr`), NAT Gateways / Load Balancers, Object Storage
+      (`> 9,000,000,000` bytes decimal), and any stray resources in root `tenancy_ocid`.
     """
-    comp_id = _require_ocid(compartment_ocid, "compartment_ocid")
+    compartments = _ordered_compartments(compartment_ocid, tenancy_ocid)
+    primary_comp = compartments[0]
     now = time.time() if now_epoch is None else float(now_epoch)
 
     active_paid_vms = 0
     rogue_on_demand_ocids: list[str] = []
+    root_tenancy_stray_ocids: list[str] = []
     active_hourly_burn_usd = 0.0
     live_active_accrued_usd = 0.0
+    total_a1_ocpus = 0.0
+    total_a1_ram_gbs = 0.0
 
-    instances = _as_list(
-        runner.run_json(["compute", "instance", "list", "--compartment-id", comp_id, "--all"])
-    )
-    for inst in instances:
+    # 1. Compute instances across compartment_ocid + tenancy_ocid
+    seen_inst_ids: set[str] = set()
+    instances_with_comp: list[tuple[str, dict[str, Any]]] = []
+    for cid in compartments:
+        for inst in _as_list(
+            runner.run_json(["compute", "instance", "list", "--compartment-id", cid, "--all"])
+        ):
+            inst_id = str(inst.get("id") or "").strip()
+            state = str(inst.get("lifecycle-state") or "").strip().upper()
+            if not inst_id or inst_id in seen_inst_ids or state in ("TERMINATED", "TERMINATING"):
+                continue
+            seen_inst_ids.add(inst_id)
+            instances_with_comp.append((cid, inst))
+            if cid != primary_comp:
+                root_tenancy_stray_ocids.append(inst_id)
+
+    def _accrual_inst_order(pair: tuple[str, dict[str, Any]]) -> tuple[int, int]:
+        cid, inst = pair
+        tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
+        role = str(tags.get("vardictrust_role") or "").strip().lower()
+        return (
+            0 if cid == primary_comp else 1,
+            0 if role in ("always_free_sentinel", "drain_head") else 1,
+        )
+
+    instances_with_comp.sort(key=_accrual_inst_order)
+    free_a1_ocpus_rem = max(0.0, float(always_free_a1_ocpus))
+    free_a1_ram_rem = max(0.0, float(always_free_a1_ram_gbs))
+
+    for cid, inst in instances_with_comp:
         inst_id = str(inst.get("id") or "").strip()
-        state = str(inst.get("lifecycle-state") or "").strip().upper()
-        if not inst_id or state in ("TERMINATED", "TERMINATING"):
-            continue
         shape = str(inst.get("shape") or "").strip()
         cfg = inst.get("shape-config") if isinstance(inst.get("shape-config"), Mapping) else {}
         try:
@@ -1206,7 +1611,23 @@ def estimate_live_compartment_unbilled_accrual_usd(
         tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
         role = str(tags.get("vardictrust_role") or "").strip().lower()
 
-        if shape in OCI_SHAPE_PRICING:
+        if shape == "VM.Standard.A1.Flex":
+            total_a1_ocpus += ocpus
+            total_a1_ram_gbs += mem_gbs
+            free_oc = min(ocpus, free_a1_ocpus_rem)
+            free_mem = min(mem_gbs, free_a1_ram_rem)
+            free_a1_ocpus_rem = max(0.0, free_a1_ocpus_rem - free_oc)
+            free_a1_ram_rem = max(0.0, free_a1_ram_rem - free_mem)
+            vm_hr = compute_vm_hourly_usd(
+                shape,
+                ocpus,
+                mem_gbs,
+                preemptible=preemptible,
+                bill_boot_volume=False,
+                always_free_a1_ocpus=free_oc,
+                always_free_a1_ram_gbs=free_mem,
+            )
+        elif shape in OCI_SHAPE_PRICING:
             vm_hr = compute_vm_hourly_usd(
                 shape,
                 ocpus,
@@ -1224,49 +1645,76 @@ def estimate_live_compartment_unbilled_accrual_usd(
             created_ep = _parse_iso_epoch(inst.get("time-created"))
             elapsed_hrs = max(0.0, (now - created_ep) / 3600.0) if created_ep is not None else 0.0
             live_active_accrued_usd += vm_hr * elapsed_hrs
-            if (
-                not preemptible
-                and shape not in ALWAYS_FREE_COMPUTE_SHAPES
-                and not (role == "drain_head" and ocpus <= 2.0)
-            ):
+            is_authorized_head = (
+                cid == primary_comp
+                and (
+                    (role == "drain_head" and ocpus <= 2.0)
+                    or (role == "always_free_sentinel" and shape == "VM.Standard.A1.Flex" and ocpus <= 4.0 and mem_gbs <= 24.0)
+                )
+            )
+            if not preemptible and shape != "VM.Standard.E2.1.Micro" and not is_authorized_head:
                 rogue_on_demand_ocids.append(inst_id)
 
-    # Enumerate block volumes + per-AD boot volumes against the 200 GB @ <=10 VPU Always-Free pool
-    all_vols: list[dict[str, Any]] = []
-    for vol in _as_list(runner.run_json(["bv", "volume", "list", "--compartment-id", comp_id, "--all"])):
-        st = str(vol.get("lifecycle-state") or "").strip().upper()
-        if st not in ("TERMINATED", "TERMINATING"):
-            all_vols.append(vol)
-    for ad in availability_domains:
-        for bvol in _as_list(
-            runner.run_json(
-                [
-                    "bv",
-                    "boot-volume",
-                    "list",
-                    "--compartment-id",
-                    comp_id,
-                    "--availability-domain",
-                    str(ad),
-                    "--all",
-                ]
-            )
-        ):
-            st = str(bvol.get("lifecycle-state") or "").strip().upper()
-            if st not in ("TERMINATED", "TERMINATING"):
-                all_vols.append(bvol)
+    # 2. Boot volumes + Block volumes across compartments against the single 200 GB @ <=10 VPU Always-Free pool
+    seen_vol_ids: set[str] = set()
+    boot_vols_list: list[dict[str, Any]] = []
+    block_vols_list: list[dict[str, Any]] = []
+    for cid in compartments:
+        for ad in availability_domains:
+            for bvol in _as_list(
+                runner.run_json(
+                    [
+                        "bv",
+                        "boot-volume",
+                        "list",
+                        "--compartment-id",
+                        cid,
+                        "--availability-domain",
+                        str(ad),
+                        "--all",
+                    ]
+                )
+            ):
+                bvid = str(bvol.get("id") or "").strip()
+                st = str(bvol.get("lifecycle-state") or "").strip().upper()
+                if st in ("TERMINATED", "TERMINATING"):
+                    continue
+                if bvid and bvid in seen_vol_ids:
+                    continue
+                if bvid:
+                    seen_vol_ids.add(bvid)
+                    if cid != primary_comp:
+                        root_tenancy_stray_ocids.append(bvid)
+                boot_vols_list.append(bvol)
+        for vol in _as_list(runner.run_json(["bv", "volume", "list", "--compartment-id", cid, "--all"])):
+            vid = str(vol.get("id") or "").strip()
+            st = str(vol.get("lifecycle-state") or "").strip().upper()
+            if st in ("TERMINATED", "TERMINATING"):
+                continue
+            if vid and vid in seen_vol_ids:
+                continue
+            if vid:
+                seen_vol_ids.add(vid)
+                if cid != primary_comp:
+                    root_tenancy_stray_ocids.append(vid)
+            block_vols_list.append(vol)
 
+    all_vols = [*boot_vols_list, *block_vols_list]
     total_storage_gb = 0.0
+    max_volume_vpus = 0
     free_pool_remaining_gb = 200.0
     for vol in all_vols:
         try:
             sz_gb = max(0.0, float(vol.get("size-in-gbs") or 0.0))
         except (TypeError, ValueError):
             sz_gb = 0.0
+        raw_vpus = vol.get("vpus-per-gb")
+        vpus_val = raw_vpus if raw_vpus is not None else 10
         try:
-            vpus = max(0, min(120, int(vol.get("vpus-per-gb") or 10)))
+            vpus = max(0, min(120, int(vpus_val)))
         except (TypeError, ValueError):
             vpus = 10
+        max_volume_vpus = max(max_volume_vpus, vpus)
         total_storage_gb += sz_gb
         if sz_gb <= 0.0:
             continue
@@ -1281,7 +1729,6 @@ def estimate_live_compartment_unbilled_accrual_usd(
         if billable_base_gb > 0.0:
             vol_hr += compute_block_volume_cost_usd(billable_base_gb, vpus, 1.0)
         if free_covered_gb > 0.0 and vpus > 10:
-            # Always-Free covers <=10 VPU only; excess VPU above 10 is billable
             vol_hr += round(
                 free_covered_gb * float(vpus - 10) * BLOCK_VOL_VPU_USD_PER_GB_MO / BLOCK_VOL_HOURS_PER_MONTH,
                 6,
@@ -1289,12 +1736,232 @@ def estimate_live_compartment_unbilled_accrual_usd(
         active_hourly_burn_usd += vol_hr
         live_active_accrued_usd += vol_hr * elapsed_hrs
 
+    # 3. Block & Boot volume backups (> 5 Always-Free limit)
+    seen_bak_ids: set[str] = set()
+    all_baks: list[dict[str, Any]] = []
+    for cid in compartments:
+        for bak in (
+            *_as_list(runner.run_json(["bv", "backup", "list", "--compartment-id", cid, "--all"])),
+            *_as_list(runner.run_json(["bv", "boot-volume-backup", "list", "--compartment-id", cid, "--all"])),
+        ):
+            bid = str(bak.get("id") or "").strip()
+            st = str(bak.get("lifecycle-state") or "").strip().upper()
+            if st in ("TERMINATED", "TERMINATING"):
+                continue
+            if bid and bid in seen_bak_ids:
+                continue
+            if bid:
+                seen_bak_ids.add(bid)
+                if cid != primary_comp:
+                    root_tenancy_stray_ocids.append(bid)
+            all_baks.append(bak)
+    backup_count = len(all_baks)
+    if backup_count > 5:
+        for bak in all_baks[5:]:
+            try:
+                bak_gb = max(1.0, float(bak.get("size-in-gbs") or 50.0))
+            except (TypeError, ValueError):
+                bak_gb = 50.0
+            bak_hr = compute_block_volume_cost_usd(bak_gb, 0, 1.0)
+            created_ep = _parse_iso_epoch(bak.get("time-created"))
+            elapsed_hrs = max(0.0, (now - created_ep) / 3600.0) if created_ep is not None else 0.0
+            active_hourly_burn_usd += bak_hr
+            live_active_accrued_usd += bak_hr * elapsed_hrs
+
+    # 4. Unattached Reserved Public IPs ($0.01/hr)
+    seen_ip_ids: set[str] = set()
+    unattached_reserved_ips = 0
+    for cid in compartments:
+        for ip in _as_list(
+            runner.run_json(
+                [
+                    "network",
+                    "public-ip",
+                    "list",
+                    "--compartment-id",
+                    cid,
+                    "--scope",
+                    "REGION",
+                    "--lifetime",
+                    "RESERVED",
+                    "--all",
+                ]
+            )
+        ):
+            ip_id = str(ip.get("id") or "").strip()
+            st = str(ip.get("lifecycle-state") or "").strip().upper()
+            lifetime = str(ip.get("lifetime") or "RESERVED").strip().upper()
+            if st in ("TERMINATED", "TERMINATING") or lifetime != "RESERVED":
+                continue
+            if ip_id and ip_id in seen_ip_ids:
+                continue
+            if ip_id:
+                seen_ip_ids.add(ip_id)
+            if ip.get("assigned-entity-id") or ip.get("private-ip-id"):
+                continue
+            unattached_reserved_ips += 1
+            if cid != primary_comp and ip_id:
+                root_tenancy_stray_ocids.append(ip_id)
+            created_ep = _parse_iso_epoch(ip.get("time-created"))
+            elapsed_hrs = max(0.0, (now - created_ep) / 3600.0) if created_ep is not None else 0.0
+            active_hourly_burn_usd += 0.01
+            live_active_accrued_usd += 0.01 * elapsed_hrs
+
+    # 5. NAT Gateways ($0.045/hr) & Load Balancers ($0.0113/hr)
+    seen_net_ids: set[str] = set()
+    nat_gw_or_lb = 0
+    for cid in compartments:
+        try:
+            nat_gws = _as_list(
+                runner.run_json(["network", "nat-gateway", "list", "--compartment-id", cid, "--all"])
+            )
+        except RuntimeError:
+            nat_gws = []
+        for ngw in nat_gws:
+            nid = str(ngw.get("id") or "").strip()
+            st = str(ngw.get("lifecycle-state") or "").strip().upper()
+            if st in ("TERMINATED", "TERMINATING") or (nid and nid in seen_net_ids):
+                continue
+            if nid:
+                seen_net_ids.add(nid)
+                if cid != primary_comp:
+                    root_tenancy_stray_ocids.append(nid)
+            nat_gw_or_lb += 1
+            created_ep = _parse_iso_epoch(ngw.get("time-created"))
+            elapsed_hrs = max(0.0, (now - created_ep) / 3600.0) if created_ep is not None else 0.0
+            active_hourly_burn_usd += 0.045
+            live_active_accrued_usd += 0.045 * elapsed_hrs
+
+        try:
+            lbs = _as_list(
+                runner.run_json(["lb", "load-balancer", "list", "--compartment-id", cid, "--all"])
+            )
+        except RuntimeError:
+            lbs = []
+        for lb in lbs:
+            lbid = str(lb.get("id") or "").strip()
+            st = str(lb.get("lifecycle-state") or "").strip().upper()
+            if st in ("TERMINATED", "TERMINATING", "FAILED") or (lbid and lbid in seen_net_ids):
+                continue
+            if lbid:
+                seen_net_ids.add(lbid)
+                if cid != primary_comp:
+                    root_tenancy_stray_ocids.append(lbid)
+            nat_gw_or_lb += 1
+            created_ep = _parse_iso_epoch(lb.get("time-created"))
+            elapsed_hrs = max(0.0, (now - created_ep) / 3600.0) if created_ep is not None else 0.0
+            active_hourly_burn_usd += 0.0113
+            live_active_accrued_usd += 0.0113 * elapsed_hrs
+
+    # 6. Object Storage (> 9.0 GB decimal = 9,000,000,000 bytes)
+    object_storage_bytes = 0
+    ns = str(object_storage_namespace or "").strip()
+    if not ns and not runner.dry_run:
+        try:
+            ns_resp = runner.run_json(["os", "ns", "get"])
+            ns_data = ns_resp.get("data") if isinstance(ns_resp, Mapping) else None
+            if isinstance(ns_data, str):
+                ns = ns_data.strip()
+        except RuntimeError:
+            ns = ""
+    if ns:
+        seen_buckets: set[str] = set()
+        for cid in compartments:
+            try:
+                buckets = _as_list(
+                    runner.run_json(
+                        [
+                            "os",
+                            "bucket",
+                            "list",
+                            "--compartment-id",
+                            cid,
+                            "--namespace-name",
+                            ns,
+                            "--all",
+                        ]
+                    )
+                )
+            except RuntimeError:
+                buckets = []
+            for b in buckets:
+                bname = str(b.get("name") or "").strip()
+                if not bname or bname in seen_buckets:
+                    continue
+                seen_buckets.add(bname)
+                raw_sz = b.get("approximate-size")
+                if raw_sz is None:
+                    raw_sz = b.get("approximateSize")
+                if raw_sz is None:
+                    try:
+                        b_get = runner.run_json(
+                            [
+                                "os",
+                                "bucket",
+                                "get",
+                                "--namespace-name",
+                                ns,
+                                "--bucket-name",
+                                bname,
+                                "--fields",
+                                "approximateSize",
+                            ]
+                        )
+                        b_data = b_get.get("data") if isinstance(b_get, Mapping) else {}
+                        if isinstance(b_data, Mapping):
+                            raw_sz = b_data.get("approximate-size")
+                            if raw_sz is None:
+                                raw_sz = b_data.get("approximateSize")
+                    except RuntimeError:
+                        raw_sz = 0
+                try:
+                    bsz = max(0, int(raw_sz or 0))
+                except (TypeError, ValueError):
+                    bsz = 0
+                object_storage_bytes += bsz
+                if cid != primary_comp and bsz > 0:
+                    root_tenancy_stray_ocids.append(f"bucket:{bname}")
+
+    if object_storage_bytes > MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD:
+        excess_os_gb = (object_storage_bytes - MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD) / 1_000_000_000.0
+        active_hourly_burn_usd += round(excess_os_gb * 0.0255 / BLOCK_VOL_HOURS_PER_MONTH, 6)
+
+    paid_footprint_reasons: list[str] = []
+    if active_paid_vms > 0:
+        paid_footprint_reasons.append(f"active_paid_vms={active_paid_vms}")
+    if total_storage_gb > 200.0:
+        paid_footprint_reasons.append(f"total_storage_gb={total_storage_gb:.2f}>200.0")
+    if max_volume_vpus > 10:
+        paid_footprint_reasons.append(f"max_volume_vpus={max_volume_vpus}>10")
+    if backup_count > 5:
+        paid_footprint_reasons.append(f"backup_count={backup_count}>5")
+    if unattached_reserved_ips > 0:
+        paid_footprint_reasons.append(f"unattached_reserved_ips={unattached_reserved_ips}")
+    if nat_gw_or_lb > 0:
+        paid_footprint_reasons.append(f"nat_gw_or_lb={nat_gw_or_lb}")
+    if object_storage_bytes > MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD:
+        paid_footprint_reasons.append(
+            f"object_storage_bytes={object_storage_bytes}>{MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD}"
+        )
+    if root_tenancy_stray_ocids:
+        paid_footprint_reasons.append(f"root_tenancy_stray_count={len(root_tenancy_stray_ocids)}")
+
     return {
         "active_paid_vms": active_paid_vms,
         "rogue_on_demand_ocids": rogue_on_demand_ocids,
         "active_hourly_burn_usd": round(active_hourly_burn_usd, 6),
         "live_active_accrued_usd": round(live_active_accrued_usd, 6),
         "total_storage_gb": round(total_storage_gb, 2),
+        "max_volume_vpus": max_volume_vpus,
+        "backup_count": backup_count,
+        "unattached_reserved_ips": unattached_reserved_ips,
+        "nat_gw_or_lb": nat_gw_or_lb,
+        "object_storage_bytes": object_storage_bytes,
+        "total_a1_ocpus": round(total_a1_ocpus, 2),
+        "total_a1_ram_gbs": round(total_a1_ram_gbs, 2),
+        "root_tenancy_stray_ocids": list(dict.fromkeys(root_tenancy_stray_ocids)),
+        "has_paid_footprint": bool(paid_footprint_reasons),
+        "paid_footprint_reasons": paid_footprint_reasons,
     }
 
 
@@ -1303,6 +1970,7 @@ def enforce_zero_true_spend_guard(
     *,
     infra: OciInfraManifest,
     spend_ledger: OciSpendLedger,
+    cache_dir: Path | str | None = None,
     now_epoch: float | None = None,
     query_usage_api: bool = True,
     promo_start_utc: str | None = None,
@@ -1311,21 +1979,28 @@ def enforce_zero_true_spend_guard(
     """
     Active PAYG `$0.00` true out-of-pocket spend circuit breaker:
     1. Anchors live `oci usage-api` cost (when reachable) into `OciSpendLedger`.
-    2. Measures real-time active compartment VM + Block/Boot Volume burn & accrual
-       with an 8-hour Usage-API reporting-lag buffer.
+    2. Measures real-time active compartment + root-tenancy VM, Block/Boot Volume, Backup,
+       Reserved-IP, NAT GW/LB, and Object-Storage burn & accrual with a 16-hour Usage-API lag buffer.
     3. Immediately terminates any rogue non-Head paid On-Demand VM (`--force`).
-    4. Triggers immediate full paid-resource teardown (`run_day27_paid_teardown`) if:
+    4. Writes atomic `logs/oci_emergency_halt.flag` whenever `trigger_reasons` is non-empty and
+       triggers immediate full paid-resource teardown (`run_day27_paid_teardown`) on ANY paid footprint:
        - guarded spend >= `spend_ledger.max_budget_usd` ($240.00 = $60 buffer under $300 Promo), OR
        - outbound egress >= `spend_ledger.max_monthly_egress_bytes` (8.5 TiB < 10 TiB free), OR
-       - `now_epoch` >= `hard_deadline_utc` (Day 27 = 72h before 30-day Promo expiry).
-    5. Otherwise runs `reap_orphan_paid_resources` to purge STOPPED VMs / orphan boot volumes / IPs.
+       - `now_epoch` >= `hard_deadline_utc` (Day 27 = `2027-01-13T00:00:00Z`, 72h before Promo expiry).
+    5. Otherwise auto-loads active `oci_phase1_state.json` OCIDs as `protected_ocids` into
+       `reap_orphan_paid_resources` serialized under `logs/oci_reap.lock`.
     """
     now_ts = time.time() if now_epoch is None else float(now_epoch)
+    eff_cache_dir = (
+        validate_media_backups_path(cache_dir, label="oci_guard_cache_dir")
+        if cache_dir is not None
+        else _infer_cache_dir_from_ledger_path(spend_ledger.ledger_path)
+    )
     eff_start = str(promo_start_utc or infra.raw.get("promo_start_utc") or OCI_PROMO_START_UTC).strip()
     if hard_deadline_utc is not None:
         eff_deadline: str | None = str(hard_deadline_utc).strip() or None
     else:
-        raw_dl = infra.raw.get("promo_hard_deadline_utc")
+        raw_dl = infra.raw.get("promo_hard_deadline_utc") or OCI_ZERO_SPEND_HARD_DEADLINE_UTC
         eff_deadline = str(raw_dl).strip() if raw_dl else None
 
     warnings: list[str] = []
@@ -1351,6 +2026,7 @@ def enforce_zero_true_spend_guard(
     accrual = estimate_live_compartment_unbilled_accrual_usd(
         runner,
         compartment_ocid=infra.compartment_ocid,
+        tenancy_ocid=infra.tenancy_ocid,
         availability_domains=infra.availability_domains,
         now_epoch=now_ts,
     )
@@ -1372,9 +2048,10 @@ def enforce_zero_true_spend_guard(
         )
         terminated_rogue_on_demand.append(rogue_id)
 
-    ledger_effective = spend_ledger.effective_spent_usd()
+    ledger_effective = spend_ledger.effective_spent_usd(now_epoch=now_ts)
+    lag_hours = float(POST_TERMINATION_USAGE_LAG_SEC) / 3600.0
     lag_buffered_usage = (float(live_usage_usd) if live_usage_usd is not None else 0.0) + (
-        float(accrual["active_hourly_burn_usd"]) * 8.0
+        float(accrual["active_hourly_burn_usd"]) * lag_hours
     )
     guarded_spend_usd = round(
         max(ledger_effective, lag_buffered_usage, float(accrual["live_active_accrued_usd"])),
@@ -1395,17 +2072,28 @@ def enforce_zero_true_spend_guard(
         if dl_ep is not None and now_ts >= dl_ep:
             trigger_reasons.append(f"promo_hard_deadline_reached:{eff_deadline}")
 
-    has_paid_footprint = (int(accrual["active_paid_vms"]) > 0) or (float(accrual["total_storage_gb"]) > 200.0)
+    if trigger_reasons and not runner.dry_run:
+        write_atomic_emergency_halt_flag(
+            eff_cache_dir,
+            reasons=trigger_reasons,
+            guarded_spend_usd=guarded_spend_usd,
+            now_epoch=now_ts,
+        )
+
+    has_paid_footprint = bool(accrual.get("has_paid_footprint"))
     if trigger_reasons and has_paid_footprint:
         from lib.oci_lifecycle_guard import run_day27_paid_teardown  # lazy to avoid circular import
 
         td = run_day27_paid_teardown(
             runner,
             compartment_ocid=infra.compartment_ocid,
+            tenancy_ocid=infra.tenancy_ocid,
             availability_domains=infra.availability_domains,
             mode="always-free-sentinel",
             force_delete_undrained=True,
             dry_run=runner.dry_run,
+            cache_dir=eff_cache_dir,
+            scan_tenancy_root=True,
         )
         return {
             "ok": False,
@@ -1422,10 +2110,14 @@ def enforce_zero_true_spend_guard(
             "warnings": warnings,
         }
 
+    protected_ocids = load_active_phase1_protected_ocids(eff_cache_dir)
     reap = reap_orphan_paid_resources(
         runner,
         compartment_ocid=infra.compartment_ocid,
+        tenancy_ocid=infra.tenancy_ocid,
         availability_domains=infra.availability_domains,
+        protected_ocids=protected_ocids,
+        cache_dir=eff_cache_dir,
         now_epoch=now_ts,
     )
     spawn_allowed = (not trigger_reasons) and (guarded_spend_usd < spend_ledger.spawn_cutoff_usd)
@@ -1467,6 +2159,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
             runner,
             infra=infra,
             spend_ledger=ledger,
+            cache_dir=cache_root,
             query_usage_api=not bool(ns.skip_usage_api),
         )
         if rep.get("emergency_teardown_triggered"):
@@ -1498,16 +2191,21 @@ __all__ = [
     "DEFAULT_PAID_VM_MAX_RUNTIME_SEC",
     "DEFAULT_PHOENIX_AARCH64_IMAGE_OCID",
     "DEFAULT_PHOENIX_X86_64_IMAGE_OCID",
+    "MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD",
     "MAX_OCI_BUDGET_USD",
     "MAX_OCI_MONTHLY_EGRESS_BYTES",
     "MAX_OCI_MONTHLY_EGRESS_TIB",
     "OCI_BUDGET_ALERT_USD",
+    "OCI_EMERGENCY_HALT_FLAG_REL",
+    "OCI_PHASE1_STATE_REL",
     "OCI_PROMO_EXPIRY_UTC",
     "OCI_PROMO_START_UTC",
+    "OCI_REAP_LOCK_REL",
     "OCI_SHAPE_PRICING",
     "OCI_TRIAL_CREDIT_USD",
     "OCI_ZERO_SPEND_HARD_DEADLINE_UTC",
     "PHOENIX_ADS",
+    "POST_TERMINATION_USAGE_LAG_SEC",
     "PROTECTED_DATA_VOLUME_ROLES",
     "SPAWN_CUTOFF_OCI_USD",
     "OciCliRunner",
@@ -1519,7 +2217,9 @@ __all__ = [
     "compute_vm_hourly_usd",
     "enforce_zero_true_spend_guard",
     "estimate_live_compartment_unbilled_accrual_usd",
+    "load_active_phase1_protected_ocids",
     "load_oci_infra_manifest",
     "reap_orphan_paid_resources",
     "scale_block_volume_vpu",
+    "write_atomic_emergency_halt_flag",
 ]
