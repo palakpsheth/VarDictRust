@@ -2427,11 +2427,23 @@ def run_pod_compute_and_harvest_live(
     tool_env["PATH"] = os.pathsep.join(extra_bins + existing_path)
     eval_runner = eval_subprocess_runner or subprocess.run
 
+    last_arm_stderr: dict[tuple[str, str, str | None], str] = {}
+
     def _default_arm_runner(inv: ArmInvocation) -> int:
         inv.out_path.parent.mkdir(parents=True, exist_ok=True)
         inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(inv.argv, env=tool_env, capture_output=True, text=True, check=False)
-        return int(proc.returncode)
+        rc = int(proc.returncode)
+        if rc != 0 and not inv.expected_unsupported:
+            tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
+            last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = tail
+            print(
+                f"[arm_runner] FAILED arm={inv.arm_id} item={inv.item_id} shard={inv.contig} "
+                f"rc={rc} stderr={tail}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return rc
 
     exec_fn = arm_runner or _default_arm_runner
     executed_arms = 0
@@ -2477,9 +2489,11 @@ def run_pod_compute_and_harvest_live(
                     if sh.expected_unsupported:
                         continue
                     if rc != 0:
+                        err_tail = last_arm_stderr.get((sh.arm_id, sh.item_id, sh.contig), "")
+                        err_suffix = f": {err_tail}" if err_tail else ""
                         raise RuntimeError(
                             f"Pod {plan.pod_id} Plane 1 arm {sh.arm_id!r} ({sh.item_id}, shard={sh.contig}) "
-                            f"failed with exit code {rc}"
+                            f"failed with exit code {rc}{err_suffix}"
                         )
                 if not inv.expected_unsupported:
                     if inv.out_path.name.endswith((".vcf.gz", ".bgz")):
@@ -2491,8 +2505,11 @@ def run_pod_compute_and_harvest_live(
                 if inv.expected_unsupported:
                     continue
                 if rc != 0:
+                    err_tail = last_arm_stderr.get((inv.arm_id, inv.item_id, inv.contig), "")
+                    err_suffix = f": {err_tail}" if err_tail else ""
                     raise RuntimeError(
-                        f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) failed with exit code {rc}"
+                        f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) "
+                        f"failed with exit code {rc}{err_suffix}"
                     )
 
         # 2. Execute Unseen SoC (with 2-phase auto-canary driver + ClairS per-item output finalization)

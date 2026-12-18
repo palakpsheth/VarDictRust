@@ -2977,10 +2977,23 @@ def supervise_phase1_once(
                     save_phase1_state(state_path, state)
             continue
 
-        # Handle failed remote worker script: clean unmount, terminate immediately & park volume at 0 VPU
+        # Handle failed remote worker script: capture log tail, clean unmount, terminate immediately & park volume at 0 VPU
         if remote_st and str(remote_st.get("state") or "").upper() == "FAILED":
             detail = str(remote_st.get("detail") or "worker_failed")
             if pub_ip and inst_lc not in _TERMINATED_STATES:
+                try:
+                    tail_res = _run_ssh(
+                        pub_ip,
+                        infra.ssh_private_key_path,
+                        f"tail -n 40 {PHASE1_REMOTE_CACHE_DIR}/logs/phase1_worker.log 2>/dev/null || true",
+                        allowed_rcs=(0, 1),
+                        subprocess_runner=subprocess_runner,
+                    )
+                    log_tail = redact_secret_text((tail_res.stdout or "").strip())[-1500:]
+                    if log_tail:
+                        rec["last_error_log_tail"] = log_tail
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     _run_ssh(
                         pub_ip,
