@@ -556,14 +556,16 @@ def push_rclone_conf_and_ledgers_to_vm_tmpfs(
     q_rtmp_tmpl = shlex.quote(f"{remote_dir}/.rclone.conf.XXXXXX")
     push_conf_cmd = (
         f"set -euo pipefail; "
-        f"mkdir -p {q_rdir} && "
-        f"chmod 0700 {q_rdir} && "
-        f"mountpoint -q {q_rdir} && "
-        f"umask 0377 && "
-        f'tmpf=$(mktemp {q_rtmp_tmpl}) && '
-        f'trap \'rm -f "$tmpf"\' ERR && '
-        f'cat > "$tmpf" && '
-        f'chmod 0400 "$tmpf" && '
+        f'tmpf=""; '
+        f'trap \'rm -f "${{tmpf:-}}"\' EXIT; '
+        f"mkdir -p {q_rdir}; "
+        f"chmod 0700 {q_rdir}; "
+        f"mountpoint -q {q_rdir}; "
+        f"find {q_rdir} -maxdepth 1 -name '.rclone.conf.*' -mmin +1 -delete 2>/dev/null || true; "
+        f"umask 0177; "
+        f'tmpf=$(mktemp {q_rtmp_tmpl}); '
+        f'cat > "$tmpf"; '
+        f'chmod 0400 "$tmpf"; '
         f'mv -f "$tmpf" {q_rconf}'
     )
 
@@ -593,12 +595,13 @@ def push_rclone_conf_and_ledgers_to_vm_tmpfs(
         q_ptmp_tmpl = shlex.quote(f"{eff_peer_dir}/.{lp.name}.XXXXXX")
         peer_cmd = (
             f"set -euo pipefail; "
-            f"mkdir -p {q_pdir} && "
-            f"umask 0077 && "
-            f'tmpf=$(mktemp {q_ptmp_tmpl}) && '
-            f'trap \'rm -f "$tmpf"\' ERR && '
-            f'cat > "$tmpf" && '
-            f'chmod 0600 "$tmpf" && '
+            f'tmpf=""; '
+            f'trap \'rm -f "${{tmpf:-}}"\' EXIT; '
+            f"mkdir -p {q_pdir}; "
+            f"umask 0077; "
+            f'tmpf=$(mktemp {q_ptmp_tmpl}); '
+            f'cat > "$tmpf"; '
+            f'chmod 0600 "$tmpf"; '
             f'mv -f "$tmpf" {q_dst_peer}'
         )
         lp_text = lp.read_text(encoding="utf-8")

@@ -347,3 +347,94 @@ def test_proactive_oauth_expiry_reset_and_drain_x86_cloud_init(oci_tmp_dir, monk
     assert "1970-01-01T00:00:00Z" in seen_during_about[0]
     assert conf_p.read_text(encoding="utf-8") == orig_text  # rolled back cleanly
 
+
+def test_push_rclone_conf_shell_command_executes_and_overwrites_0400_atomically(oci_tmp_dir, monkeypatch):
+    import stat
+
+    ssh_key = oci_tmp_dir / "oci_vm_ed25519"
+    ssh_key.write_text("DUMMY_KEY\n", encoding="utf-8")
+    os.chmod(ssh_key, 0o600)
+
+    local_conf_dir = oci_tmp_dir / "local_rclone"
+    local_conf_dir.mkdir(parents=True, exist_ok=True)
+    local_conf = local_conf_dir / "rclone.conf"
+    payload_v1 = "[vardictrust_gdrive]\ntype = drive\nscope = drive\n# v1\n"
+    payload_v2 = "[vardictrust_gdrive]\ntype = drive\nscope = drive\n# v2-refreshed\n"
+    local_conf.write_text(payload_v1, encoding="utf-8")
+    os.chmod(local_conf, 0o600)
+
+    peer_ledger = oci_tmp_dir / "drive_upload_ledger.jsonl"
+    peer_ledger.write_text('{"bytes_uploaded": 2048, "item_id": "SMOKE_ITEM", "timestamp": 1797500000.0}\n', encoding="utf-8")
+
+    remote_tmpfs_dir = oci_tmp_dir / "sim_tmpfs" / "xdg_config" / "rclone"
+    remote_tmpfs_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(remote_tmpfs_dir, 0o700)
+    remote_tmpfs_conf = remote_tmpfs_dir / "rclone.conf"
+    remote_peer_dir = oci_tmp_dir / "sim_tmpfs" / "logs" / "peer_ledgers"
+
+    # Pre-seed a stale 0-byte 0400 temp file (like the umask-0377 leftover) with old mtime
+    stale_tmp = remote_tmpfs_dir / ".rclone.conf.stale0"
+    stale_tmp.write_text("", encoding="utf-8")
+    os.chmod(stale_tmp, 0o400)
+    old_ts = stale_tmp.stat().st_mtime - 600.0
+    os.utime(stale_tmp, (old_ts, old_ts))
+
+    def _local_bash_runner(cmd, **kw):
+        remote_script = str(cmd[-1])
+        # Replace only `mountpoint -q` with `test -d` so unprivileged local bash runs the exact generated pipeline
+        assert "umask 0177" in remote_script or "umask 0077" in remote_script
+        assert "umask 0377" not in remote_script
+        local_script = remote_script.replace("mountpoint -q", "test -d")
+        return subprocess.run(
+            ["/bin/bash", "-c", local_script],
+            input=kw.get("input"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    # First push: initial 0400 write + stale temp sweep + 0600 peer ledger
+    r1 = push_rclone_conf_and_ledgers_to_vm_tmpfs(
+        "10.42.1.15",
+        ssh_key,
+        local_conf,
+        peer_ledger_paths=[peer_ledger],
+        remote_tmpfs_path=str(remote_tmpfs_conf),
+        remote_peer_ledger_dir=str(remote_peer_dir),
+        refresh_first=False,
+        cache_dir=oci_tmp_dir,
+        runner=_local_bash_runner,
+    )
+    assert r1["ok"] is True
+    assert remote_tmpfs_conf.is_file()
+    assert stat.S_IMODE(remote_tmpfs_conf.stat().st_mode) == 0o400
+    assert remote_tmpfs_conf.read_text(encoding="utf-8") == payload_v1
+    assert not stale_tmp.exists()
+    assert list(remote_tmpfs_dir.glob(".rclone.conf.*")) == []
+
+    dst_peer = remote_peer_dir / peer_ledger.name
+    assert dst_peer.is_file()
+    assert stat.S_IMODE(dst_peer.stat().st_mode) == 0o600
+    assert "SMOKE_ITEM" in dst_peer.read_text(encoding="utf-8")
+
+    # Second push: overwrite existing read-only 0400 rclone.conf atomically
+    local_conf.write_text(payload_v2, encoding="utf-8")
+    r2 = push_rclone_conf_and_ledgers_to_vm_tmpfs(
+        "10.42.1.15",
+        ssh_key,
+        local_conf,
+        peer_ledger_paths=[peer_ledger],
+        remote_tmpfs_path=str(remote_tmpfs_conf),
+        remote_peer_ledger_dir=str(remote_peer_dir),
+        refresh_first=False,
+        cache_dir=oci_tmp_dir,
+        runner=_local_bash_runner,
+    )
+    assert r2["ok"] is True
+    assert stat.S_IMODE(remote_tmpfs_conf.stat().st_mode) == 0o400
+    assert remote_tmpfs_conf.read_text(encoding="utf-8") == payload_v2
+    assert list(remote_tmpfs_dir.glob(".rclone.conf.*")) == []
+
+

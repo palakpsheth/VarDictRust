@@ -353,8 +353,9 @@ class _FakeSmokeOciRunner(OciCliRunner):
             inst_id = cmd[cmd.index("--instance-id") + 1]
             assert "--preserve-boot-volume" in cmd and cmd[cmd.index("--preserve-boot-volume") + 1] == "false"
             assert "--force" in cmd
+            assert "--wait-for-state" not in cmd
             self.mark_worker_self_terminated(inst_id)
-            return {"data": self.instances[inst_id]}
+            return {"data": []}
 
         if cmd[:3] == ["bv", "volume", "create"]:
             vol_id = "ocid1.volume.oc1.phx.smokevol01"
@@ -395,10 +396,16 @@ class _FakeSmokeOciRunner(OciCliRunner):
             }
             return {"data": self.attachments[att_id]}
 
+        if cmd[:3] == ["compute", "volume-attachment", "get"]:
+            att_id = cmd[cmd.index("--volume-attachment-id") + 1]
+            return {"data": self.attachments[att_id]}
+
         if cmd[:3] == ["compute", "volume-attachment", "detach"]:
             att_id = cmd[cmd.index("--volume-attachment-id") + 1]
+            assert "--force" in cmd
+            assert "--wait-for-state" not in cmd
             self.attachments[att_id]["lifecycle-state"] = "DETACHED"
-            return {"data": self.attachments[att_id]}
+            return {"data": []}
 
         if cmd[:3] == ["bv", "boot-volume", "list"]:
             return {"data": list(self.boot_volumes.values())}

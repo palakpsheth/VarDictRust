@@ -39,6 +39,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 _STUDY_DIR = Path(__file__).resolve().parent.parent
@@ -1613,6 +1614,81 @@ def run_global_plane2a_live(
     }
 
 
+def _is_not_found_oci_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "404" in msg or "notauthorizedornotfound" in msg or "not found" in msg
+
+
+def _terminate_instance_and_wait_handoff(
+    runner: OciCliRunner,
+    instance_ocid: str,
+    *,
+    timeout_sec: float = 300.0,
+    poll_sec: float = 10.0,
+) -> None:
+    runner.run_json(
+        [
+            "compute",
+            "instance",
+            "terminate",
+            "--instance-id",
+            instance_ocid,
+            "--preserve-boot-volume",
+            "false",
+            "--force",
+        ]
+    )
+    deadline = time.monotonic() + float(timeout_sec)
+    while time.monotonic() <= deadline:
+        try:
+            resp = runner.run_json(["compute", "instance", "get", "--instance-id", instance_ocid])
+        except RuntimeError as exc:
+            if _is_not_found_oci_error(exc):
+                return
+            raise
+        data = resp.get("data") if isinstance(resp, Mapping) else {}
+        state = str((data if isinstance(data, Mapping) else {}).get("lifecycle-state") or "").upper()
+        if state in ("", "TERMINATED"):
+            return
+        time.sleep(float(poll_sec))
+    raise RuntimeError(f"Instance {instance_ocid} did not reach TERMINATED within {timeout_sec}s")
+
+
+def _detach_volume_and_wait_handoff(
+    runner: OciCliRunner,
+    attachment_ocid: str,
+    *,
+    timeout_sec: float = 300.0,
+    poll_sec: float = 5.0,
+) -> None:
+    runner.run_json(
+        [
+            "compute",
+            "volume-attachment",
+            "detach",
+            "--volume-attachment-id",
+            attachment_ocid,
+            "--force",
+        ]
+    )
+    deadline = time.monotonic() + float(timeout_sec)
+    while time.monotonic() <= deadline:
+        try:
+            resp = runner.run_json(
+                ["compute", "volume-attachment", "get", "--volume-attachment-id", attachment_ocid]
+            )
+        except RuntimeError as exc:
+            if _is_not_found_oci_error(exc):
+                return
+            raise
+        data = resp.get("data") if isinstance(resp, Mapping) else {}
+        state = str((data if isinstance(data, Mapping) else {}).get("lifecycle-state") or "").upper()
+        if state in ("", "DETACHED"):
+            return
+        time.sleep(float(poll_sec))
+    raise RuntimeError(f"Volume attachment {attachment_ocid} did not reach DETACHED within {timeout_sec}s")
+
+
 def handoff_completed_worker_to_drain(
     runner: OciCliRunner,
     *,
@@ -1653,20 +1729,7 @@ def handoff_completed_worker_to_drain(
         sync_fn(src_ip, dst_ip)
 
         # 2. Terminate worker VM cleanly without preserving paid boot volume
-        runner.run_json(
-            [
-                "compute",
-                "instance",
-                "terminate",
-                "--instance-id",
-                instance_ocid,
-                "--preserve-boot-volume",
-                "false",
-                "--force",
-                "--wait-for-state",
-                "TERMINATED",
-            ]
-        )
+        _terminate_instance_and_wait_handoff(runner, instance_ocid)
 
         # 3. Poll/detach any residual volume attachment, then delete remote AD-2/3 source volume
         att_resp = runner.run_json(
@@ -1686,18 +1749,7 @@ def handoff_completed_worker_to_drain(
                 "",
                 "DETACHED",
             ):
-                runner.run_json(
-                    [
-                        "compute",
-                        "volume-attachment",
-                        "detach",
-                        "--volume-attachment-id",
-                        str(att["id"]),
-                        "--force",
-                        "--wait-for-state",
-                        "DETACHED",
-                    ]
-                )
+                _detach_volume_and_wait_handoff(runner, str(att["id"]))
 
         runner.run_json(
             [
@@ -1729,20 +1781,7 @@ def handoff_completed_worker_to_drain(
     if drain_private_ip:
         _assert_private_vcn_ip(drain_private_ip, label="drain_private_ip")
 
-    runner.run_json(
-        [
-            "compute",
-            "instance",
-            "terminate",
-            "--instance-id",
-            instance_ocid,
-            "--preserve-boot-volume",
-            "false",
-            "--force",
-            "--wait-for-state",
-            "TERMINATED",
-        ]
-    )
+    _terminate_instance_and_wait_handoff(runner, instance_ocid)
 
     att_resp = runner.run_json(
         [
@@ -1761,18 +1800,7 @@ def handoff_completed_worker_to_drain(
             "",
             "DETACHED",
         ):
-            runner.run_json(
-                [
-                    "compute",
-                    "volume-attachment",
-                    "detach",
-                    "--volume-attachment-id",
-                    str(att["id"]),
-                    "--force",
-                    "--wait-for-state",
-                    "DETACHED",
-                ]
-            )
+            _detach_volume_and_wait_handoff(runner, str(att["id"]))
 
     scale_block_volume_vpu(runner, volume_ocid, 0)
 

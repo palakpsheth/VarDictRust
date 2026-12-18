@@ -950,7 +950,48 @@ def _attach_paravirtualized_volume(
     return att_id, dev
 
 
-def _detach_volume_and_wait(oci_runner: OciCliRunner, attachment_ocid: str) -> None:
+def _is_oci_not_found_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "404" in msg or "notauthorizedornotfound" in msg or "not found" in msg
+
+
+def _poll_volume_attachment_detached(
+    oci_runner: OciCliRunner,
+    attachment_ocid: str,
+    *,
+    timeout_sec: float = 300.0,
+    poll_sec: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    if oci_runner.dry_run:
+        return True
+    deadline = monotonic_fn() + float(timeout_sec)
+    while monotonic_fn() <= deadline:
+        try:
+            resp = oci_runner.run_json(
+                ["compute", "volume-attachment", "get", "--volume-attachment-id", attachment_ocid]
+            )
+        except RuntimeError as exc:
+            if _is_oci_not_found_error(exc):
+                return True
+            raise
+        state = str(_extract_data_dict(resp).get("lifecycle-state") or "").upper()
+        if state in ("", "DETACHED"):
+            return True
+        sleep_fn(float(poll_sec))
+    return False
+
+
+def _detach_volume_and_wait(
+    oci_runner: OciCliRunner,
+    attachment_ocid: str,
+    *,
+    timeout_sec: float = 300.0,
+    poll_sec: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> None:
     oci_runner.run_json(
         [
             "compute",
@@ -959,11 +1000,18 @@ def _detach_volume_and_wait(oci_runner: OciCliRunner, attachment_ocid: str) -> N
             "--volume-attachment-id",
             attachment_ocid,
             "--force",
-            "--wait-for-state",
-            "DETACHED",
         ],
-        timeout_sec=300.0,
+        timeout_sec=120.0,
     )
+    if not _poll_volume_attachment_detached(
+        oci_runner,
+        attachment_ocid,
+        timeout_sec=timeout_sec,
+        poll_sec=poll_sec,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    ):
+        raise RuntimeError(f"Volume attachment {attachment_ocid} did not reach DETACHED within {timeout_sec}s")
 
 
 def _poll_instance_terminated(
@@ -975,14 +1023,54 @@ def _poll_instance_terminated(
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> bool:
+    if oci_runner.dry_run:
+        return True
     deadline = monotonic_fn() + float(timeout_sec)
     while monotonic_fn() <= deadline:
-        resp = oci_runner.run_json(["compute", "instance", "get", "--instance-id", instance_ocid])
+        try:
+            resp = oci_runner.run_json(["compute", "instance", "get", "--instance-id", instance_ocid])
+        except RuntimeError as exc:
+            if _is_oci_not_found_error(exc):
+                return True
+            raise
         state = str(_extract_data_dict(resp).get("lifecycle-state") or "").upper()
-        if state == "TERMINATED":
+        if state in ("", "TERMINATED"):
             return True
         sleep_fn(float(poll_sec))
     return False
+
+
+def _terminate_instance_and_wait(
+    oci_runner: OciCliRunner,
+    instance_ocid: str,
+    *,
+    timeout_sec: float = 300.0,
+    poll_sec: float = 10.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> None:
+    oci_runner.run_json(
+        [
+            "compute",
+            "instance",
+            "terminate",
+            "--instance-id",
+            instance_ocid,
+            "--preserve-boot-volume",
+            "false",
+            "--force",
+        ],
+        timeout_sec=120.0,
+    )
+    if not _poll_instance_terminated(
+        oci_runner,
+        instance_ocid,
+        timeout_sec=timeout_sec,
+        poll_sec=poll_sec,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    ):
+        raise RuntimeError(f"Instance {instance_ocid} did not reach TERMINATED within {timeout_sec}s")
 
 
 def _count_unattached_boot_volumes(
@@ -1811,9 +1899,23 @@ def run_oci_live_smoke_suite(
             ):
                 raise RuntimeError(f"Worker VM {worker_ocid} did not reach TERMINATED after self-terminate trigger")
             worker_terminated = True
+            worker_att_ocid = active_attachment_ocid
             active_attachment_ocid = ""
+            if worker_att_ocid and not _poll_volume_attachment_detached(
+                runner,
+                worker_att_ocid,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+            ):
+                raise RuntimeError(
+                    f"Worker volume attachment {worker_att_ocid} did not reach DETACHED after worker termination"
+                )
 
+            bv_deadline = monotonic_fn() + 60.0
             orphan_bvs = _count_unattached_boot_volumes(runner, infra.compartment_ocid, head_ad)
+            while orphan_bvs != 0 and monotonic_fn() < bv_deadline:
+                sleep_fn(5.0)
+                orphan_bvs = _count_unattached_boot_volumes(runner, infra.compartment_ocid, head_ad)
             if orphan_bvs != 0:
                 raise RuntimeError(
                     f"Expected 0 orphan unattached worker boot volumes in {head_ad}, found {orphan_bvs}"
@@ -1842,7 +1944,12 @@ def run_oci_live_smoke_suite(
             drive_smoke_cleaned = True
 
             # Detach & delete 50 GB smoke Block Volume (--force)
-            _detach_volume_and_wait(runner, active_attachment_ocid)
+            _detach_volume_and_wait(
+                runner,
+                active_attachment_ocid,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+            )
             active_attachment_ocid = ""
             runner.run_json(["bv", "volume", "delete", "--volume-id", smoke_vol_ocid, "--force"])
             smoke_vol_deleted = True
@@ -1873,20 +1980,11 @@ def run_oci_live_smoke_suite(
 
         # If caller explicitly asked --no-keep-head, terminate our launched Head VM before leak audit
         if head_launched_by_us and not keep_head and head_ocid:
-            runner.run_json(
-                [
-                    "compute",
-                    "instance",
-                    "terminate",
-                    "--instance-id",
-                    head_ocid,
-                    "--preserve-boot-volume",
-                    "false",
-                    "--force",
-                    "--wait-for-state",
-                    "TERMINATED",
-                ],
-                timeout_sec=300.0,
+            _terminate_instance_and_wait(
+                runner,
+                head_ocid,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
             )
             cleanup_actions.append(f"terminated_head:{head_ocid}")
             head_ocid_kept: str | None = None
@@ -1926,7 +2024,12 @@ def run_oci_live_smoke_suite(
         # delete smoke volume, purge temporary Drive objects, and reap unverified/unwanted Head VM.
         if active_attachment_ocid:
             try:
-                _detach_volume_and_wait(runner, active_attachment_ocid)
+                _detach_volume_and_wait(
+                    runner,
+                    active_attachment_ocid,
+                    sleep_fn=sleep_fn,
+                    monotonic_fn=monotonic_fn,
+                )
                 cleanup_actions.append(f"finally_detached_volume:{active_attachment_ocid}")
                 active_attachment_ocid = ""
             except Exception as exc:  # noqa: BLE001
@@ -1934,20 +2037,11 @@ def run_oci_live_smoke_suite(
 
         if worker_ocid and not worker_terminated:
             try:
-                runner.run_json(
-                    [
-                        "compute",
-                        "instance",
-                        "terminate",
-                        "--instance-id",
-                        worker_ocid,
-                        "--preserve-boot-volume",
-                        "false",
-                        "--force",
-                        "--wait-for-state",
-                        "TERMINATED",
-                    ],
-                    timeout_sec=300.0,
+                _terminate_instance_and_wait(
+                    runner,
+                    worker_ocid,
+                    sleep_fn=sleep_fn,
+                    monotonic_fn=monotonic_fn,
                 )
                 cleanup_actions.append(f"finally_terminated_worker:{worker_ocid}")
                 worker_terminated = True
@@ -1982,20 +2076,11 @@ def run_oci_live_smoke_suite(
 
         if head_launched_by_us and head_ocid and ((not keep_head) or (not s1_passed)):
             try:
-                runner.run_json(
-                    [
-                        "compute",
-                        "instance",
-                        "terminate",
-                        "--instance-id",
-                        head_ocid,
-                        "--preserve-boot-volume",
-                        "false",
-                        "--force",
-                        "--wait-for-state",
-                        "TERMINATED",
-                    ],
-                    timeout_sec=300.0,
+                _terminate_instance_and_wait(
+                    runner,
+                    head_ocid,
+                    sleep_fn=sleep_fn,
+                    monotonic_fn=monotonic_fn,
                 )
                 cleanup_actions.append(f"finally_terminated_head:{head_ocid}")
             except Exception as exc:  # noqa: BLE001

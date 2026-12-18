@@ -301,12 +301,21 @@ def test_affinity_chains_real_gate_g_preterm_vcn_sync_and_chr22_soc_canary(oci_t
             cmd = list(args)
             if cmd[:3] == ["compute", "instance", "terminate"]:
                 assert "--preserve-boot-volume" in cmd and "false" in cmd
-                assert "--force" in cmd and "--wait-for-state" in cmd and "TERMINATED" in cmd
+                assert "--force" in cmd
+                assert "--wait-for-state" not in cmd
                 events.append("terminate")
-                return {"data": {}}
+                return {"data": []}
+            if cmd[:3] == ["compute", "instance", "get"]:
+                return {"data": {"id": cmd[cmd.index("--instance-id") + 1], "lifecycle-state": "TERMINATED"}}
             if cmd[:3] == ["compute", "volume-attachment", "list"]:
                 events.append("poll_attachments")
                 return {"data": []}
+            if cmd[:3] == ["compute", "volume-attachment", "detach"]:
+                assert "--force" in cmd
+                assert "--wait-for-state" not in cmd
+                return {"data": []}
+            if cmd[:3] == ["compute", "volume-attachment", "get"]:
+                return {"data": {"id": cmd[cmd.index("--volume-attachment-id") + 1], "lifecycle-state": "DETACHED"}}
             if cmd[:3] == ["bv", "volume", "delete"]:
                 assert "--force" in cmd
                 events.append("delete_volume")
