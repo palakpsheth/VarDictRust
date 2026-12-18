@@ -938,29 +938,65 @@ def _create_smoke_block_volume(
     return vol_id
 
 
+def _wait_for_volume_available(
+    oci_runner: OciCliRunner,
+    volume_ocid: str,
+    *,
+    timeout_sec: float = 180.0,
+    poll_sec: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> None:
+    if oci_runner.dry_run:
+        return
+    deadline = monotonic_fn() + float(timeout_sec)
+    while monotonic_fn() <= deadline:
+        resp = oci_runner.run_json(["bv", "volume", "get", "--volume-id", volume_ocid])
+        state = str(_extract_data_dict(resp).get("lifecycle-state") or "").upper()
+        if state in ("", "AVAILABLE"):
+            return
+        sleep_fn(float(poll_sec))
+    raise RuntimeError(f"Block volume {volume_ocid} did not reach AVAILABLE within {timeout_sec}s")
+
+
 def _attach_paravirtualized_volume(
     oci_runner: OciCliRunner,
     instance_ocid: str,
     volume_ocid: str,
     *,
     is_read_only: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[str, str]:
-    resp = oci_runner.run_json(
-        [
-            "compute",
-            "volume-attachment",
-            "attach-paravirtualized-volume",
-            "--instance-id",
-            instance_ocid,
-            "--volume-id",
-            volume_ocid,
-            "--is-read-only",
-            "true" if is_read_only else "false",
-            "--wait-for-state",
-            "ATTACHED",
-        ],
-        timeout_sec=300.0,
-    )
+    resp: dict[str, Any] | None = None
+    for attempt in range(18):
+        try:
+            resp = oci_runner.run_json(
+                [
+                    "compute",
+                    "volume-attachment",
+                    "attach-paravirtualized-volume",
+                    "--instance-id",
+                    instance_ocid,
+                    "--volume-id",
+                    volume_ocid,
+                    "--is-read-only",
+                    "true" if is_read_only else "false",
+                    "--wait-for-state",
+                    "ATTACHED",
+                ],
+                timeout_sec=300.0,
+                no_retry=True,
+            )
+            break
+        except RuntimeError as exc:
+            low = str(exc).lower()
+            if attempt < 17 and any(
+                tok in low for tok in ("available volume matching id", "conflict", "incorrectstate")
+            ):
+                sleep_fn(5.0)
+                continue
+            raise
+    assert resp is not None
     data = _extract_data_dict(resp)
     att_id = str(data.get("id") or "").strip()
     dev = str(data.get("device") or "").strip()
@@ -1897,7 +1933,7 @@ def run_oci_live_smoke_suite(
                         continue
                     raise
             active_attachment_ocid, worker_dev_hint = _attach_paravirtualized_volume(
-                runner, worker_ocid, smoke_vol_ocid, is_read_only=False
+                runner, worker_ocid, smoke_vol_ocid, is_read_only=False, sleep_fn=sleep_fn
             )
             worker_public_ip, _worker_private_ip = _resolve_instance_ips(
                 runner, infra.compartment_ocid, worker_ocid, infra.vcn_cidr
@@ -2029,10 +2065,16 @@ def run_oci_live_smoke_suite(
                     f"Expected 0 orphan unattached worker boot volumes in {head_ad}, found {orphan_bvs}"
                 )
 
-            # 20 -> 0 VPU downgrade + zero-copy re-attach to Head VM
+            # 20 -> 0 VPU downgrade + wait for AVAILABLE + zero-copy re-attach to Head VM
             scale_block_volume_vpu(runner, smoke_vol_ocid, 0)
+            _wait_for_volume_available(
+                runner,
+                smoke_vol_ocid,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+            )
             active_attachment_ocid, head_dev_hint = _attach_paravirtualized_volume(
-                runner, head_ocid, smoke_vol_ocid, is_read_only=False
+                runner, head_ocid, smoke_vol_ocid, is_read_only=False, sleep_fn=sleep_fn
             )
             _run_ssh(
                 head_public_ip,
@@ -2059,7 +2101,16 @@ def run_oci_live_smoke_suite(
                 monotonic_fn=monotonic_fn,
             )
             active_attachment_ocid = ""
-            runner.run_json(["bv", "volume", "delete", "--volume-id", smoke_vol_ocid, "--force"])
+            for del_attempt in range(6):
+                try:
+                    runner.run_json(["bv", "volume", "delete", "--volume-id", smoke_vol_ocid, "--force"])
+                    break
+                except RuntimeError as exc:
+                    low = str(exc).lower()
+                    if del_attempt < 5 and any(tok in low for tok in ("conflict", "incorrectstate", "attached")):
+                        sleep_fn(5.0)
+                        continue
+                    raise
             smoke_vol_deleted = True
 
             s2_receipt = StageS2WorkerCanaryReceipt(

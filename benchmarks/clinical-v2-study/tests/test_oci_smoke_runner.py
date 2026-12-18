@@ -375,6 +375,10 @@ class _FakeSmokeOciRunner(OciCliRunner):
             self.volumes[vol_id]["vpus-per-gb"] = int(cmd[cmd.index("--vpus-per-gb") + 1])
             return {"data": self.volumes[vol_id]}
 
+        if cmd[:3] == ["bv", "volume", "get"]:
+            vol_id = cmd[cmd.index("--volume-id") + 1]
+            return {"data": self.volumes[vol_id]}
+
         if cmd[:3] == ["bv", "volume", "delete"]:
             vol_id = cmd[cmd.index("--volume-id") + 1]
             assert "--force" in cmd
@@ -450,7 +454,7 @@ def test_run_oci_live_smoke_suite_full_s0_s1_s2_success_keeps_head(oci_tmp_dir: 
             )
         return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
 
-    t_vals = iter([100.0 + i * 5.0 for i in range(50)])
+    t_vals = iter([100.0 + i * 5.0 for i in range(200)])
     report = run_oci_live_smoke_suite(
         infra=infra,
         cache_dir=oci_tmp_dir,
@@ -708,6 +712,11 @@ def test_run_oci_live_smoke_suite_skips_preemptible_on_zero_quota_free_trial(oci
     spend_ledger = OciSpendLedger(oci_tmp_dir / "logs" / "oci_spend_freetrial.jsonl", max_budget_usd=5.0)
 
     class _FreeTrialRunner(_FakeSmokeOciRunner):
+        def __init__(self, *, sl_ocid: str) -> None:
+            super().__init__(sl_ocid=sl_ocid)
+            self._vol_get_calls = 0
+            self._injected_head_attach_404 = False
+
         def run_json(self, args, **kw):
             cmd = [str(a) for a in args]
             if cmd[:3] == ["limits", "value", "list"]:
@@ -715,6 +724,25 @@ def test_run_oci_live_smoke_suite_skips_preemptible_on_zero_quota_free_trial(oci
                 return {"data": [{"name": "standard-e5-core-count", "value": 13}]}
             if cmd[:3] == ["compute", "instance", "launch"]:
                 assert "--preemptible-instance-config" not in cmd
+            if cmd[:3] == ["bv", "volume", "get"]:
+                self.calls.append(cmd)
+                self._vol_get_calls += 1
+                vol_id = cmd[cmd.index("--volume-id") + 1]
+                if self._vol_get_calls == 1:
+                    return {"data": {**self.volumes[vol_id], "lifecycle-state": "PROVISIONING"}}
+                return {"data": {**self.volumes[vol_id], "lifecycle-state": "AVAILABLE"}}
+            if (
+                cmd[:3] == ["compute", "volume-attachment", "attach-paravirtualized-volume"]
+                and "ocid1.instance.oc1.phx.smokehead01" in cmd
+                and not self._injected_head_attach_404
+            ):
+                self._injected_head_attach_404 = True
+                self.calls.append(cmd)
+                raise RuntimeError(
+                    'OCI CLI failed (rc=1) for compute volume-attachment attach-paravirtualized-volume: '
+                    'ServiceError: {"code": "NotAuthorizedOrNotFound", '
+                    '"message": "Available volume matching id ocid1.volume.oc1.phx.smokevol01 not found"}'
+                )
             return super().run_json(args, **kw)
 
     runner = _FreeTrialRunner(sl_ocid=infra.default_security_list_ocid)

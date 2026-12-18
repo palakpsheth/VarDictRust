@@ -1806,21 +1806,42 @@ def handoff_completed_worker_to_drain(
 
     attached_target: str | None = None
     if str(drain_instance_ocid).strip():
-        runner.run_json(
-            [
-                "compute",
-                "volume-attachment",
-                "attach",
-                "--instance-id",
-                str(drain_instance_ocid).strip(),
-                "--volume-id",
-                volume_ocid,
-                "--type",
-                "paravirtualized",
-                "--wait-for-state",
-                "ATTACHED",
-            ]
-        )
+        if not runner.dry_run:
+            vol_deadline = time.monotonic() + 180.0
+            while time.monotonic() <= vol_deadline:
+                v_resp = runner.run_json(["bv", "volume", "get", "--volume-id", volume_ocid])
+                v_data = v_resp.get("data") if isinstance(v_resp, Mapping) else {}
+                v_state = str((v_data if isinstance(v_data, Mapping) else {}).get("lifecycle-state") or "").upper()
+                if v_state in ("", "AVAILABLE"):
+                    break
+                time.sleep(5.0)
+        for att_attempt in range(18):
+            try:
+                runner.run_json(
+                    [
+                        "compute",
+                        "volume-attachment",
+                        "attach",
+                        "--instance-id",
+                        str(drain_instance_ocid).strip(),
+                        "--volume-id",
+                        volume_ocid,
+                        "--type",
+                        "paravirtualized",
+                        "--wait-for-state",
+                        "ATTACHED",
+                    ],
+                    no_retry=True,
+                )
+                break
+            except RuntimeError as exc:
+                low = str(exc).lower()
+                if att_attempt < 17 and any(
+                    tok in low for tok in ("available volume matching id", "conflict", "incorrectstate")
+                ):
+                    time.sleep(5.0)
+                    continue
+                raise
         attached_target = str(drain_instance_ocid).strip()
 
     return {
