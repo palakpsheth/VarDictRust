@@ -715,9 +715,11 @@ class OciCliRunner:
         self.auth = str(auth).strip() if auth else None
         self._subprocess_runner = subprocess_runner
 
-    def build_command(self, args: Sequence[str]) -> list[str]:
+    def build_command(self, args: Sequence[str], *, no_retry: bool = False) -> list[str]:
         arg_list = [str(a) for a in args]
         cmd: list[str] = [str(self.oci_bin)]
+        if no_retry and "--no-retry" not in arg_list:
+            cmd.append("--no-retry")
         has_auth = "--auth" in arg_list
         has_cfg = "--config-file" in arg_list
         has_prof = "--profile" in arg_list
@@ -730,8 +732,14 @@ class OciCliRunner:
         cmd.extend(arg_list)
         return cmd
 
-    def run_json(self, args: Sequence[str], *, timeout_sec: float = 120.0) -> dict[str, Any]:
-        cmd = self.build_command(args)
+    def run_json(
+        self,
+        args: Sequence[str],
+        *,
+        timeout_sec: float = 120.0,
+        no_retry: bool = False,
+    ) -> dict[str, Any]:
+        cmd = self.build_command(args, no_retry=no_retry)
         if self.dry_run:
             return {"dry_run": True, "cmd": cmd, "data": []}
         try:

@@ -97,8 +97,8 @@ SMOKE_CANARY_WORKER_BOOT_GB: int = 50
 SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC: int = 3600
 SMOKE_CANARY_FALLBACK_CANDIDATES: tuple[tuple[str, bool], ...] = (
     ("VM.Standard.E5.Flex", True),
-    ("VM.Standard3.Flex", True),
     ("VM.Standard.E5.Flex", False),
+    ("VM.Standard3.Flex", True),
     ("VM.Standard3.Flex", False),
 )
 SMOKE_VOLUME_LABEL: str = "vt_smoke"
@@ -795,6 +795,7 @@ def _launch_oci_vm(
     cloud_init_text: str,
     freeform_tags: Mapping[str, str],
     preemptible: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
     assert_cloud_init_has_no_secrets(cloud_init_text)
     tmp_dir = validate_media_backups_path(cache_dir / "tmp", label="oci_smoke_tmp_dir")
@@ -845,7 +846,18 @@ def _launch_oci_vm(
             )
             args.extend(["--preemptible-instance-config", preempt_cfg])
 
-        resp = oci_runner.run_json(args, timeout_sec=600.0)
+        resp: dict[str, Any] | None = None
+        for attempt in range(3):
+            try:
+                resp = oci_runner.run_json(args, timeout_sec=600.0, no_retry=True)
+                break
+            except RuntimeError as exc:
+                low = str(exc).lower()
+                if attempt < 2 and ("toomanyrequests" in low or "too many requests" in low or '"status": 429' in low or "status: 429" in low):
+                    sleep_fn(25.0)
+                    continue
+                raise
+        assert resp is not None
         data = _extract_data_dict(resp)
         inst_id = str(data.get("id") or "").strip()
         if not inst_id.startswith("ocid1."):
@@ -1630,6 +1642,7 @@ def run_oci_live_smoke_suite(
                 cloud_init_text=head_ci,
                 freeform_tags=head_tags,
                 preemptible=False,
+                sleep_fn=sleep_fn,
             )
             head_launched_by_us = True
             reused_existing = False
@@ -1823,6 +1836,7 @@ def run_oci_live_smoke_suite(
                             "vardictrust_max_runtime_sec": str(SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC),
                         },
                         preemptible=cand_preempt,
+                        sleep_fn=sleep_fn,
                     )
                     worker_shape = cand_shape
                     worker_preemptible = cand_preempt
@@ -1834,6 +1848,7 @@ def run_oci_live_smoke_suite(
                             f"Stage S2 canary fallback from {cand_shape} (preemptible={cand_preempt}): "
                             f"{redact_secret_text(str(exc))[:240]}"
                         )
+                        sleep_fn(5.0)
                         continue
                     raise
             active_attachment_ocid, worker_dev_hint = _attach_paravirtualized_volume(

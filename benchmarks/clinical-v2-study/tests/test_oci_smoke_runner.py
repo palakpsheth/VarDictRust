@@ -627,17 +627,32 @@ def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_to_ondemand(oci_
     spend_ledger = OciSpendLedger(oci_tmp_dir / "logs" / "oci_spend_fallback.jsonl", max_budget_usd=5.0)
 
     class _PreemptibleOocRunner(_FakeSmokeOciRunner):
+        def __init__(self, *, sl_ocid: str) -> None:
+            super().__init__(sl_ocid=sl_ocid)
+            self.launch_no_retry_flags: list[bool] = []
+            self._injected_429 = False
+
         def run_json(self, args, **kw):
             cmd = [str(a) for a in args]
-            if cmd[:3] == ["compute", "instance", "launch"] and "--preemptible-instance-config" in cmd:
-                self.calls.append(cmd)
-                raise RuntimeError(
-                    'OCI CLI failed (rc=1) for compute instance launch --availability-domain: '
-                    'ServiceError: {"code": "InternalError", "message": "Out of host capacity.", "status": 500}'
-                )
+            if cmd[:3] == ["compute", "instance", "launch"]:
+                self.launch_no_retry_flags.append(bool(kw.get("no_retry")))
+                if "--preemptible-instance-config" in cmd:
+                    self.calls.append(cmd)
+                    raise RuntimeError(
+                        'OCI CLI failed (rc=1) for compute instance launch --availability-domain: '
+                        'ServiceError: {"code": "InternalError", "message": "Out of host capacity.", "status": 500}'
+                    )
+                if not self._injected_429 and "vardictrust-oci-smoke-s2-canary" in cmd:
+                    self._injected_429 = True
+                    self.calls.append(cmd)
+                    raise RuntimeError(
+                        'OCI CLI failed (rc=1) for compute instance launch --availability-domain: '
+                        'ServiceError: {"code": "TooManyRequests", "message": "Too many requests for the tenant", "status": 429}'
+                    )
             return super().run_json(args, **kw)
 
     runner = _PreemptibleOocRunner(sl_ocid=infra.default_security_list_ocid)
+    sleeps: list[float] = []
 
     def _fake_ssh(cmd, **kw):
         script = cmd[-1]
@@ -668,7 +683,7 @@ def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_to_ondemand(oci_
         samtools_bin=SAMTOOLS_BIN,
         subprocess_runner=_fake_ssh,
         push_oauth_fn=lambda ip, *a, **kw: {"ok": True, "vm_ip": ip, "remote_mode": "0400"},
-        sleep_fn=lambda _: None,
+        sleep_fn=lambda sec: sleeps.append(float(sec)),
     )
 
     assert report.ok is True
@@ -677,8 +692,9 @@ def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_to_ondemand(oci_
     assert report.stage_s2.preemptible is False
     assert report.leaked_worker_vms == 0
     assert report.leaked_smoke_volumes == 0
+    assert runner.launch_no_retry_flags and all(runner.launch_no_retry_flags)
+    assert 5.0 in sleeps and 25.0 in sleeps
     assert any("Stage S2 canary fallback from VM.Standard.E5.Flex (preemptible=True)" in w for w in report.warnings)
-    assert any("Stage S2 canary fallback from VM.Standard3.Flex (preemptible=True)" in w for w in report.warnings)
     worker_launch = runner.launch_args_by_id["ocid1.instance.oc1.phx.smokeworker01"]
     assert "--preemptible-instance-config" not in worker_launch
 

@@ -460,3 +460,10 @@ def test_oci_cli_runner_preserves_head_and_tail_of_long_service_error(oci_tmp_di
     assert "Out of host capacity." in msg
     assert '"status": 500' in msg
 
+    cmd_default = runner.build_command(["compute", "instance", "launch"])
+    cmd_no_retry = runner.build_command(["compute", "instance", "launch"], no_retry=True)
+    assert "--no-retry" not in cmd_default
+    assert cmd_no_retry[1] == "--no-retry"
+    assert cmd_no_retry[-3:] == ["compute", "instance", "launch"]
+
+
