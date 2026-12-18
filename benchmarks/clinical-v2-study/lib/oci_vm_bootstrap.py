@@ -72,6 +72,8 @@ MAX_OAUTH_REFRESH_INTERVAL_SEC: float = 2700.0
 MAX_WORKER_DEADMAN_SEC: int = 86400
 MAX_DRAIN_X86_DEADMAN_SEC: int = 7 * 86400
 TMPFS_SIZE_MIB: int = 16
+OCI_INSTANCE_METADATA_MAX_BYTES: int = 32_000
+MAX_CLOUD_INIT_BASE64_BYTES: int = 29_500
 
 PINNED_OCI_CONTAINER_IMAGES: dict[str, str] = {
     "deepsomatic": "google/deepsomatic:1.11.0",
@@ -488,17 +490,11 @@ def render_worker_cloud_init(
         bootcmd_script = "\n".join(
             [
                 "mkdir -p /usr/local/bin /etc/systemd/system",
-                "cat <<'EOF_VARDICTRUST_DEADMAN_SH' > /usr/local/bin/vardictrust-oci-self-terminate.sh",
-                deadman_script,
-                "EOF_VARDICTRUST_DEADMAN_SH",
-                "chmod 0755 /usr/local/bin/vardictrust-oci-self-terminate.sh",
                 f"REQ_SEC={eff_runtime_max_sec}",
                 f"DL_EP=$(date -u -d {shlex.quote(eff_deadline_utc)} +%s 2>/dev/null || echo {int(dl_epoch)})",
                 "NOW_EP=$(date -u +%s)",
                 "REM_SEC=$(( DL_EP - NOW_EP ))",
-                'if [ "$REM_SEC" -le 0 ]; then /usr/local/bin/vardictrust-oci-self-terminate.sh || true; exit 1; fi',
-                'if [ "$REM_SEC" -lt 60 ]; then REM_SEC=60; fi',
-                'if [ "$REM_SEC" -lt "$REQ_SEC" ]; then EFF_SEC="$REM_SEC"; else EFF_SEC="$REQ_SEC"; fi',
+                'if [ "$REM_SEC" -le 15 ]; then EFF_SEC=15; elif [ "$REM_SEC" -lt "$REQ_SEC" ]; then EFF_SEC="$REM_SEC"; else EFF_SEC="$REQ_SEC"; fi',
                 "cat <<EOF_VARDICTRUST_DEADMAN_UNIT > /etc/systemd/system/vardictrust-deadman.service",
                 "[Unit]",
                 f"Description={deadman_desc}",
@@ -685,6 +681,13 @@ def render_worker_cloud_init(
 
     rendered = "\n".join(lines) + "\n"
     assert_cloud_init_has_no_secrets(rendered)
+    b64_bytes = len(base64.b64encode(rendered.encode("utf-8")))
+    if b64_bytes > MAX_CLOUD_INIT_BASE64_BYTES:
+        raise ValueError(
+            f"Rendered cloud-init for role={role!r} is {b64_bytes} base64 bytes, "
+            f"exceeding MAX_CLOUD_INIT_BASE64_BYTES={MAX_CLOUD_INIT_BASE64_BYTES} "
+            f"(OCI_INSTANCE_METADATA_MAX_BYTES={OCI_INSTANCE_METADATA_MAX_BYTES})"
+        )
     return rendered
 
 
@@ -1122,9 +1125,11 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "ACTIVE_FLEET_OAUTH_WORKER_STATES",
     "DEFAULT_OAUTH_REFRESH_INTERVAL_SEC",
+    "MAX_CLOUD_INIT_BASE64_BYTES",
     "MAX_DRAIN_X86_DEADMAN_SEC",
     "MAX_OAUTH_REFRESH_INTERVAL_SEC",
     "MAX_WORKER_DEADMAN_SEC",
+    "OCI_INSTANCE_METADATA_MAX_BYTES",
     "OPT_OCI_VENV_DIR",
     "PINNED_AARDVARK_TARBALL",
     "PINNED_AARDVARK_URL",

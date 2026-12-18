@@ -15,8 +15,11 @@ import pytest
 from lib._conveyor import DEFAULT_CACHE_DIR, STUDY_DIR, validate_media_backups_path
 from lib.oci_vm_bootstrap import (
     DEFAULT_OAUTH_REFRESH_INTERVAL_SEC,
+    MAX_CLOUD_INIT_BASE64_BYTES,
+    MAX_DRAIN_X86_DEADMAN_SEC,
     MAX_OAUTH_REFRESH_INTERVAL_SEC,
     MAX_WORKER_DEADMAN_SEC,
+    OCI_INSTANCE_METADATA_MAX_BYTES,
     PINNED_OCI_CONTAINER_IMAGES,
     REMOTE_TMPFS_RCLONE_CONF,
     REMOTE_TMPFS_RCLONE_DIR,
@@ -589,6 +592,40 @@ def test_bootcmd_deadman_opt_oci_venv_deadline_clamp_rest_fallback_and_fleet_oau
     assert "10.42.1.24" not in pushed_ips  # COMPLETED skipped
     assert len(thread_ids) >= 2  # concurrent ThreadPoolExecutor execution
     assert [w["vm_ip"] for w in fleet_rep["worker_pushes"]] == ["10.42.1.21", "10.42.1.22", "10.42.1.23"]
+
+
+def test_all_cloud_init_roles_fit_oci_32kb_metadata_cap():
+    from unittest.mock import patch
+
+    cases = [
+        ("compute_x86", MAX_WORKER_DEADMAN_SEC, True),
+        ("compute_x86", MAX_WORKER_DEADMAN_SEC, False),
+        ("drain_x86", MAX_DRAIN_X86_DEADMAN_SEC, True),
+        ("drain_a1", 0, True),
+    ]
+    for role, runtime_max_sec, include_unseen in cases:
+        ci = render_worker_cloud_init(
+            role,
+            runtime_max_sec=runtime_max_sec,
+            include_unseen_soc_containers=include_unseen,
+        )
+        assert_cloud_init_has_no_secrets(ci)
+        b64 = len(base64.b64encode(ci.encode("utf-8")))
+        assert b64 <= MAX_CLOUD_INIT_BASE64_BYTES, (
+            f"{role} (include_unseen={include_unseen}) b64={b64} > {MAX_CLOUD_INIT_BASE64_BYTES}"
+        )
+        assert b64 + 512 <= OCI_INSTANCE_METADATA_MAX_BYTES, (
+            f"{role} (include_unseen={include_unseen}) b64+512={b64 + 512} > {OCI_INSTANCE_METADATA_MAX_BYTES}"
+        )
+        if role in ("compute_x86", "drain_x86"):
+            assert ci.count("PY_REST_FALLBACK") == 2
+        else:
+            assert ci.count("PY_REST_FALLBACK") == 0
+
+    with patch("lib.oci_vm_bootstrap.MAX_CLOUD_INIT_BASE64_BYTES", 1024):
+        with pytest.raises(ValueError, match="MAX_CLOUD_INIT_BASE64_BYTES"):
+            render_worker_cloud_init("drain_a1", runtime_max_sec=0)
+
 
 
 
