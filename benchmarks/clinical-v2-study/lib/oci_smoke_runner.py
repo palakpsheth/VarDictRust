@@ -847,14 +847,15 @@ def _launch_oci_vm(
             args.extend(["--preemptible-instance-config", preempt_cfg])
 
         resp: dict[str, Any] | None = None
-        for attempt in range(3):
+        retry_delays = (35.0, 70.0, 70.0)
+        for attempt in range(4):
             try:
                 resp = oci_runner.run_json(args, timeout_sec=600.0, no_retry=True)
                 break
             except RuntimeError as exc:
                 low = str(exc).lower()
-                if attempt < 2 and ("toomanyrequests" in low or "too many requests" in low or '"status": 429' in low or "status: 429" in low):
-                    sleep_fn(25.0)
+                if attempt < 3 and ("toomanyrequests" in low or "too many requests" in low or '"status": 429' in low or "status: 429" in low):
+                    sleep_fn(retry_delays[attempt])
                     continue
                 raise
         assert resp is not None
@@ -987,6 +988,40 @@ def _is_oci_capacity_or_preemptible_error(exc: Exception) -> bool:
             "preemptible",
         )
     )
+
+
+def _tenancy_supports_preemptible(
+    oci_runner: OciCliRunner,
+    tenancy_ocid: str,
+) -> bool:
+    try:
+        items = _as_list(
+            oci_runner.run_json(
+                [
+                    "limits",
+                    "value",
+                    "list",
+                    "--compartment-id",
+                    tenancy_ocid,
+                    "--service-name",
+                    "compute",
+                    "--all",
+                ]
+            )
+        )
+    except RuntimeError:
+        return True
+    for item in items:
+        name = str(item.get("name") or "").lower()
+        if "preemptible" not in name:
+            continue
+        try:
+            val = float(item.get("value") or 0)
+        except (TypeError, ValueError):
+            val = 0.0
+        if val > 0:
+            return True
+    return False
 
 
 def _poll_volume_attachment_detached(
@@ -1815,9 +1850,19 @@ def run_oci_live_smoke_suite(
                 runtime_max_sec=SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC,
                 include_unseen_soc_containers=False,
             )
-            worker_shape: str = "VM.Standard.E5.Flex"
-            worker_preemptible: bool = True
-            for cand_idx, (cand_shape, cand_preempt) in enumerate(SMOKE_CANARY_FALLBACK_CANDIDATES):
+            supports_preemptible = _tenancy_supports_preemptible(runner, infra.tenancy_ocid)
+            if supports_preemptible:
+                stage2_candidates = list(SMOKE_CANARY_FALLBACK_CANDIDATES)
+            else:
+                warnings.append(
+                    "Stage S2 tenancy compute limits report 0 preemptible quota (Free Trial); "
+                    "skipping preemptible probes and launching On-Demand directly"
+                )
+                stage2_candidates = [c for c in SMOKE_CANARY_FALLBACK_CANDIDATES if not c[1]]
+
+            worker_shape: str = stage2_candidates[0][0]
+            worker_preemptible: bool = stage2_candidates[0][1]
+            for cand_idx, (cand_shape, cand_preempt) in enumerate(stage2_candidates):
                 try:
                     worker_ocid = _launch_oci_vm(
                         runner,
@@ -1842,13 +1887,13 @@ def run_oci_live_smoke_suite(
                     worker_preemptible = cand_preempt
                     break
                 except RuntimeError as exc:
-                    has_more = cand_idx + 1 < len(SMOKE_CANARY_FALLBACK_CANDIDATES)
+                    has_more = cand_idx + 1 < len(stage2_candidates)
                     if has_more and _is_oci_capacity_or_preemptible_error(exc):
                         warnings.append(
                             f"Stage S2 canary fallback from {cand_shape} (preemptible={cand_preempt}): "
                             f"{redact_secret_text(str(exc))[:240]}"
                         )
-                        sleep_fn(5.0)
+                        sleep_fn(65.0)
                         continue
                     raise
             active_attachment_ocid, worker_dev_hint = _attach_paravirtualized_volume(
