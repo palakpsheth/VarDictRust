@@ -657,7 +657,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertTrue(ok_slice, msg_slice)
         self.assertEqual(len(recorded_cmds), 1)
         cmd = recorded_cmds[0]
-        # Verify exact samtools view -M -L <bed> -X <bam> <bai> -T <ref> -O cram,version=3.1 flags
+        # Verify exact samtools view -M -L <bed> -X <bam> <bai> -T <ref> -O cram,version=3.1,use_tok=0 flags
         self.assertIn("-M", cmd)
         self.assertIn("-L", cmd)
         self.assertIn(str(bed_path), cmd)
@@ -666,7 +666,13 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(cmd[x_idx + 2], str(detached_bai))
         self.assertIn("-T", cmd)
         self.assertIn(str(self.hs37d5_fa), cmd)
-        self.assertIn("cram,version=3.1", cmd)
+        self.assertIn("cram,version=3.1,use_tok=0", cmd)
+        # Guard against unguarded `cram,version=3.1` without `use_tok=0` in plane0_conveyor.py
+        conveyor_src = (pathlib.Path(__file__).resolve().parent.parent / "scripts" / "plane0_conveyor.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn('"cram,version=3.1"', conveyor_src)
+        self.assertNotIn("-O cram,version=3.1 ", conveyor_src)
 
         # Compute exact expected sliced mapped count directly with samtools idxstats
         idx_lines = subprocess.check_output([SAMTOOLS_BIN, "idxstats", str(sliced_cram)], text=True, env=sandbox.env).splitlines()

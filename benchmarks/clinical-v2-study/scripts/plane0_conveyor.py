@@ -1502,8 +1502,10 @@ def slice_bam_exome_to_cram(
 ) -> tuple[bool, str]:
     """
     Slice target intervals from an indexed local or remote HTTPS BAM using
-    `samtools view -@ <qos_threads> -M -L <bed> -X <bam> <bai> -T <ref> -O cram,version=3.1 --write-index`,
+    `samtools view -@ <qos_threads> -M -L <bed> -X <bam> <bai> -T <ref> -O cram,version=3.1,use_tok=0 --write-index`,
     gated by `wait_for_media_qos_clear()` and wrapped in `nice -n 19 ionice -c 3`.
+    Note: `use_tok=0` disables CRAM 3.1 `name_tokenizer` so htslib never emits `tok_dup` -> `DZLen` (`ty=4`),
+    which triggers `noodles-cram 0.103.0` `unimplemented!()` / `bam.rs:8464` on Element AVITI QNAMEs under frozen `v1.3.0`.
     """
     budget = wait_for_media_qos_clear(
         probe_fn=qos_probe_fn,
@@ -1529,7 +1531,7 @@ def slice_bam_exome_to_cram(
             "-T",
             str(ref_fasta),
             "-O",
-            "cram,version=3.1",
+            "cram,version=3.1,use_tok=0",
             "--write-index",
             "-o",
             str(out_cram),
@@ -2035,7 +2037,7 @@ def _build_post_fq_fgumi_steps(
                 "-T",
                 str(ref_fasta),
                 "-O",
-                "cram,version=3.1",
+                "cram,version=3.1,use_tok=0",
                 "--write-index",
                 "-o",
                 str(out_cram),
@@ -2305,7 +2307,7 @@ def build_sra_align_steps(
                 "-T",
                 str(sort_tmp),
                 "-O",
-                "cram,version=3.1",
+                "cram,version=3.1,use_tok=0",
                 "--reference",
                 str(ref_fasta),
                 "--write-index",
@@ -4217,7 +4219,7 @@ def stage_per_contig_https_cram(
                         "-T",
                         str(ref_fa),
                         "-O",
-                        "cram,version=3.1",
+                        "cram,version=3.1,use_tok=0",
                         "--write-index",
                         "-o",
                         str(part_cram),
@@ -4583,7 +4585,7 @@ def _execute_item(
                     sh_cmd = (
                         f"set -euo pipefail; {src_stream} | "
                         f"{shlex.quote(samtools)} view -@ {sam_threads} {extra_x}-T {shlex.quote(str(ref_fa))} "
-                        f"-O cram,version=3.1 --write-index -o {shlex.quote(str(part_cram))} -"
+                        f"-O cram,version=3.1,use_tok=0 --write-index -o {shlex.quote(str(part_cram))} -"
                     )
                     res = supervisor.run(_wrap_low_priority_cmd(["bash", "-c", sh_cmd], env=env), env=env)
                     if res.returncode != 0:
@@ -4725,7 +4727,7 @@ def _execute_item(
                         "-T",
                         str(work_dir / "sort"),
                         "-O",
-                        "cram,version=3.1",
+                        "cram,version=3.1,use_tok=0",
                         "--reference",
                         str(ref_fa),
                         "--write-index",
@@ -4894,7 +4896,7 @@ def _execute_item(
                     "--reference",
                     str(ref_fa),
                     "-O",
-                    "cram,version=3.1",
+                    "cram,version=3.1,use_tok=0",
                     "--write-index",
                     "-o",
                     str(part_cram),
