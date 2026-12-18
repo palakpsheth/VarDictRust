@@ -780,6 +780,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     parser.add_argument("--remote-tmpfs-path", default=REMOTE_TMPFS_RCLONE_CONF)
     parser.add_argument("--peer-ledger", action="append", default=[])
+    parser.add_argument("--phase1-state-file", default=None)
     parser.add_argument("--no-refresh", action="store_true")
     ns = parser.parse_args(list(argv) if argv is not None else None)
     existing_peers = [Path(p) for p in ns.peer_ledger if Path(p).is_file()]
@@ -793,6 +794,57 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
         refresh_first=not ns.no_refresh,
         cache_dir=ns.cache_dir,
     )
+    worker_pushes: list[dict[str, Any]] = []
+    if ns.phase1_state_file:
+        state_p = validate_media_backups_path(ns.phase1_state_file, label="phase1_state_file")
+        if state_p.is_file():
+            try:
+                state_obj = json.loads(state_p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                state_obj = {}
+            raw_workers = state_obj.get("workers") if isinstance(state_obj, dict) else None
+            worker_entries: list[dict[str, Any]] = []
+            if isinstance(raw_workers, dict):
+                worker_entries = [v for v in raw_workers.values() if isinstance(v, dict)]
+            elif isinstance(raw_workers, list):
+                worker_entries = [v for v in raw_workers if isinstance(v, dict)]
+            seen_ips = {str(ns.vm_ip).strip()}
+            for w in worker_entries:
+                w_state = str(w.get("state") or "").upper()
+                w_ip = str(w.get("public_ip") or "").strip()
+                if w_state not in ("BOOTSTRAPPING", "RUNNING") or not w_ip or w_ip in seen_ips:
+                    continue
+                seen_ips.add(w_ip)
+                try:
+                    w_rec = push_rclone_conf_and_ledgers_to_vm_tmpfs(
+                        w_ip,
+                        ns.ssh_key,
+                        ns.rclone_conf,
+                        peer_ledger_paths=existing_peers,
+                        ssh_user=ns.ssh_user,
+                        remote_tmpfs_path=ns.remote_tmpfs_path,
+                        refresh_first=False,
+                        cache_dir=ns.cache_dir,
+                    )
+                    worker_pushes.append(
+                        {
+                            "worker_id": str(w.get("worker_id") or ""),
+                            "vm_ip": w_ip,
+                            "ok": bool(w_rec.get("ok")),
+                            "remote_mode": w_rec.get("remote_mode"),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    worker_pushes.append(
+                        {
+                            "worker_id": str(w.get("worker_id") or ""),
+                            "vm_ip": w_ip,
+                            "ok": False,
+                            "warning": redact_secret_text(str(exc))[:240],
+                        }
+                    )
+    if worker_pushes:
+        receipt["worker_pushes"] = worker_pushes
     print(json.dumps(receipt, sort_keys=True))
     return 0
 

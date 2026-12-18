@@ -594,11 +594,14 @@ def _evaluate_hp14_perf_budget(
 
     runs_map = (verdict["parsed_stdout"] or {}).get("runs", {})
     wall_overhead_pct, rss_overhead_pct = _extract_perf_budget_overheads(runs_map)
+    top_prov = str(workloads[0].get("provenance") or "") if workloads else ""
     normalized_receipt = {
         **verdict,
         "perf_budget_passed": bool(verdict["passed"]),
         "wall_overhead_pct": wall_overhead_pct,
         "rss_overhead_pct": rss_overhead_pct,
+        "provenance": top_prov,
+        "gate_g_bin": str(bin_path) if bin_path is not None else "",
     }
     receipt_text = json.dumps(normalized_receipt, indent=2, sort_keys=True) + "\n"
 

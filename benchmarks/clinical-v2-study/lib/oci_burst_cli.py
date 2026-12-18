@@ -656,21 +656,55 @@ def _handle_bootstrap_a1(args: argparse.Namespace, cache_dir: Path) -> int:
     return 0
 
 
-def _handle_bootstrap_p0(args: argparse.Namespace, cache_dir: Path, manifest_path: Path) -> int:
+def _handle_bootstrap_p0(
+    args: argparse.Namespace,
+    cache_dir: Path,
+    manifest_path: Path,
+    budget_usd: float,
+    vardictrust_bin: Path | None,
+) -> int:
     from lib.oci_colocated_orchestrator import plan_p0_and_scratch_g4_bootstrap
+    from lib.oci_control_plane import OciSpendLedger
 
     p0_plan = plan_p0_and_scratch_g4_bootstrap(manifest_path, cache_dir)
-    _emit_json(
-        {
-            "command": "bootstrap-p0",
-            "ok": True,
-            "dry_run": bool(args.dry_run),
-            "manifest_path": manifest_path,
-            "cache_dir": cache_dir,
-            "gcp_burst": "off",
-            "p0_bootstrap": p0_plan,
-        }
-    )
+    live_receipt: dict[str, Any] | None = None
+    if not args.dry_run:
+        if args.confirm_oci_budget_usd is None:
+            _emit_error("bootstrap-p0 requires explicit --confirm-oci-budget-usd <= 240.00")
+            return 2
+        infra, infra_path, _ = _load_optional_infra_manifest(cache_dir)
+        if infra is None:
+            _emit_error(f"Missing required OCI infra manifest for live bootstrap-p0: {infra_path}")
+            return 2
+        from lib.oci_phase1_runner import start_or_resume_live_phase1
+
+        spend_ledger = OciSpendLedger(cache_dir / "logs" / "oci_spend_ledger.jsonl", max_budget_usd=budget_usd)
+        live_receipt = start_or_resume_live_phase1(
+            infra=infra,
+            cache_dir=cache_dir,
+            manifest_path=manifest_path,
+            oci_runner=_build_oci_runner(cache_dir, dry_run=False),
+            spend_ledger=spend_ledger,
+            vardictrust_bin=vardictrust_bin or "/mnt/media_backups/VarDictRust/target/release/vardictrust",
+            remote=args.rclone_remote,
+            engine_tag=args.engine_tag or DEFAULT_BASELINE_TAG,
+            max_budget_usd=budget_usd,
+            preemptible_only=True,
+        )
+
+    payload: dict[str, Any] = {
+        "command": "bootstrap-p0",
+        "ok": True,
+        "dry_run": bool(args.dry_run),
+        "manifest_path": manifest_path,
+        "cache_dir": cache_dir,
+        "gcp_burst": "off",
+        "preemptible_only": True,
+        "p0_bootstrap": p0_plan,
+    }
+    if live_receipt is not None:
+        payload["live_phase1"] = live_receipt
+    _emit_json(payload)
     return 0
 
 
@@ -680,6 +714,7 @@ def _handle_run_phase1(
     manifest_path: Path,
     budget_usd: float,
     arms: tuple[str, ...] | None,
+    vardictrust_bin: Path | None,
 ) -> int:
     from lib.oci_colocated_orchestrator import (
         plan_oci_pod_waves,
@@ -700,34 +735,51 @@ def _handle_run_phase1(
     cloud_init = render_worker_cloud_init("compute_x86", runtime_max_sec=86400)
     assert_cloud_init_has_no_secrets(cloud_init)
 
+    live_receipt: dict[str, Any] | None = None
     if not args.dry_run:
         infra, infra_path, _ = _load_optional_infra_manifest(cache_dir)
         if infra is None:
             _emit_error(f"Missing required OCI infra manifest for live run-phase1: {infra_path}")
             return 2
+        from lib.oci_phase1_runner import start_or_resume_live_phase1
 
-    _emit_json(
-        {
-            "command": "run-phase1",
-            "ok": True,
-            "dry_run": bool(args.dry_run),
-            "manifest_path": manifest_path,
-            "cache_dir": cache_dir,
-            "engine_tag": args.engine_tag or DEFAULT_BASELINE_TAG,
-            "arms": list(arms) if arms else None,
-            "drive_archive": args.drive_archive,
-            "rclone_remote": args.rclone_remote,
-            "max_budget_usd": budget_usd,
-            "spawn_cutoff_usd": SPAWN_CUTOFF_OCI_USD,
-            "effective_spent_usd": spend_ledger.effective_spent_usd(),
-            "can_spawn": spend_ledger.can_spawn(0.0),
-            "gcp_burst": "off",
-            "p0_bootstrap": p0_plan,
-            "phase1_plan": phase1_plan,
-            "placement_candidates": candidates,
-            "compute_cloud_init_sha256": hashlib.sha256(cloud_init.encode("utf-8")).hexdigest(),
-        }
-    )
+        live_receipt = start_or_resume_live_phase1(
+            infra=infra,
+            cache_dir=cache_dir,
+            manifest_path=manifest_path,
+            oci_runner=_build_oci_runner(cache_dir, dry_run=False),
+            spend_ledger=spend_ledger,
+            vardictrust_bin=vardictrust_bin or "/mnt/media_backups/VarDictRust/target/release/vardictrust",
+            remote=args.rclone_remote,
+            engine_tag=args.engine_tag or DEFAULT_BASELINE_TAG,
+            max_budget_usd=budget_usd,
+            preemptible_only=True,
+        )
+
+    payload: dict[str, Any] = {
+        "command": "run-phase1",
+        "ok": True,
+        "dry_run": bool(args.dry_run),
+        "manifest_path": manifest_path,
+        "cache_dir": cache_dir,
+        "engine_tag": args.engine_tag or DEFAULT_BASELINE_TAG,
+        "arms": list(arms) if arms else None,
+        "drive_archive": args.drive_archive,
+        "rclone_remote": args.rclone_remote,
+        "max_budget_usd": budget_usd,
+        "spawn_cutoff_usd": SPAWN_CUTOFF_OCI_USD,
+        "effective_spent_usd": spend_ledger.effective_spent_usd(),
+        "can_spawn": spend_ledger.can_spawn(0.0),
+        "gcp_burst": "off",
+        "preemptible_only": True,
+        "p0_bootstrap": p0_plan,
+        "phase1_plan": phase1_plan,
+        "placement_candidates": candidates,
+        "compute_cloud_init_sha256": hashlib.sha256(cloud_init.encode("utf-8")).hexdigest(),
+    }
+    if live_receipt is not None:
+        payload["live_phase1"] = live_receipt
+    _emit_json(payload)
     return 0
 
 
@@ -1235,9 +1287,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd == "bootstrap-a1":
             return _handle_bootstrap_a1(args, cache_dir)
         if cmd == "bootstrap-p0":
-            return _handle_bootstrap_p0(args, cache_dir, manifest_path)
+            return _handle_bootstrap_p0(args, cache_dir, manifest_path, budget_usd, vardictrust_bin)
         if cmd == "run-phase1":
-            return _handle_run_phase1(args, cache_dir, manifest_path, budget_usd, arms)
+            return _handle_run_phase1(args, cache_dir, manifest_path, budget_usd, arms, vardictrust_bin)
         if cmd == "run-global-plane2a":
             return _handle_run_global_plane2a(args, cache_dir)
         if cmd == "drain-loop":

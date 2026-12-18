@@ -702,16 +702,17 @@ def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_to_ondemand(oci_
     assert runner.launch_no_retry_flags and all(runner.launch_no_retry_flags)
     assert 65.0 in sleeps and 35.0 in sleeps
     assert any("Stage S2 canary fallback from VM.Standard.E5.Flex (preemptible=True)" in w for w in report.warnings)
+    assert any("Stage S2 canary fallback from VM.Standard3.Flex (preemptible=True)" in w for w in report.warnings)
     worker_launch = runner.launch_args_by_id["ocid1.instance.oc1.phx.smokeworker01"]
     assert "--preemptible-instance-config" not in worker_launch
 
 
-def test_run_oci_live_smoke_suite_skips_preemptible_on_zero_quota_free_trial(oci_tmp_dir: Path) -> None:
+def test_run_oci_live_smoke_suite_waits_for_volume_available_and_retries_attach_404(oci_tmp_dir: Path) -> None:
     infra = _make_infra_manifest(oci_tmp_dir)
     rclone_conf = _write_dummy_rclone_conf(oci_tmp_dir)
-    spend_ledger = OciSpendLedger(oci_tmp_dir / "logs" / "oci_spend_freetrial.jsonl", max_budget_usd=5.0)
+    spend_ledger = OciSpendLedger(oci_tmp_dir / "logs" / "oci_spend_attachretry.jsonl", max_budget_usd=5.0)
 
-    class _FreeTrialRunner(_FakeSmokeOciRunner):
+    class _AttachLagRunner(_FakeSmokeOciRunner):
         def __init__(self, *, sl_ocid: str) -> None:
             super().__init__(sl_ocid=sl_ocid)
             self._vol_get_calls = 0
@@ -719,11 +720,6 @@ def test_run_oci_live_smoke_suite_skips_preemptible_on_zero_quota_free_trial(oci
 
         def run_json(self, args, **kw):
             cmd = [str(a) for a in args]
-            if cmd[:3] == ["limits", "value", "list"]:
-                self.calls.append(cmd)
-                return {"data": [{"name": "standard-e5-core-count", "value": 13}]}
-            if cmd[:3] == ["compute", "instance", "launch"]:
-                assert "--preemptible-instance-config" not in cmd
             if cmd[:3] == ["bv", "volume", "get"]:
                 self.calls.append(cmd)
                 self._vol_get_calls += 1
@@ -745,7 +741,7 @@ def test_run_oci_live_smoke_suite_skips_preemptible_on_zero_quota_free_trial(oci
                 )
             return super().run_json(args, **kw)
 
-    runner = _FreeTrialRunner(sl_ocid=infra.default_security_list_ocid)
+    runner = _AttachLagRunner(sl_ocid=infra.default_security_list_ocid)
 
     def _fake_ssh(cmd, **kw):
         script = cmd[-1]
@@ -781,13 +777,9 @@ def test_run_oci_live_smoke_suite_skips_preemptible_on_zero_quota_free_trial(oci
 
     assert report.ok is True
     assert report.stage_s2.ok is True
-    assert report.stage_s2.shape == "VM.Standard.E5.Flex"
-    assert report.stage_s2.preemptible is False
-    assert any("0 preemptible quota" in w for w in report.warnings)
-    worker_launches = [
-        c for c in runner.calls if c[:3] == ["compute", "instance", "launch"] and "vardictrust-oci-smoke-s2-canary" in c
-    ]
-    assert len(worker_launches) == 1
+    assert report.stage_s2.preemptible is True
+    assert runner._vol_get_calls >= 2
+    assert runner._injected_head_attach_404 is True
 
 
 

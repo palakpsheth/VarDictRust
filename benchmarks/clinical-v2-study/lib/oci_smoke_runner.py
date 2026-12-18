@@ -97,8 +97,8 @@ SMOKE_CANARY_WORKER_BOOT_GB: int = 50
 SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC: int = 3600
 SMOKE_CANARY_FALLBACK_CANDIDATES: tuple[tuple[str, bool], ...] = (
     ("VM.Standard.E5.Flex", True),
-    ("VM.Standard.E5.Flex", False),
     ("VM.Standard3.Flex", True),
+    ("VM.Standard.E5.Flex", False),
     ("VM.Standard3.Flex", False),
 )
 SMOKE_VOLUME_LABEL: str = "vt_smoke"
@@ -1026,40 +1026,6 @@ def _is_oci_capacity_or_preemptible_error(exc: Exception) -> bool:
     )
 
 
-def _tenancy_supports_preemptible(
-    oci_runner: OciCliRunner,
-    tenancy_ocid: str,
-) -> bool:
-    try:
-        items = _as_list(
-            oci_runner.run_json(
-                [
-                    "limits",
-                    "value",
-                    "list",
-                    "--compartment-id",
-                    tenancy_ocid,
-                    "--service-name",
-                    "compute",
-                    "--all",
-                ]
-            )
-        )
-    except RuntimeError:
-        return True
-    for item in items:
-        name = str(item.get("name") or "").lower()
-        if "preemptible" not in name:
-            continue
-        try:
-            val = float(item.get("value") or 0)
-        except (TypeError, ValueError):
-            val = 0.0
-        if val > 0:
-            return True
-    return False
-
-
 def _poll_volume_attachment_detached(
     oci_runner: OciCliRunner,
     attachment_ocid: str,
@@ -1886,16 +1852,7 @@ def run_oci_live_smoke_suite(
                 runtime_max_sec=SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC,
                 include_unseen_soc_containers=False,
             )
-            supports_preemptible = _tenancy_supports_preemptible(runner, infra.tenancy_ocid)
-            if supports_preemptible:
-                stage2_candidates = list(SMOKE_CANARY_FALLBACK_CANDIDATES)
-            else:
-                warnings.append(
-                    "Stage S2 tenancy compute limits report 0 preemptible quota (Free Trial); "
-                    "skipping preemptible probes and launching On-Demand directly"
-                )
-                stage2_candidates = [c for c in SMOKE_CANARY_FALLBACK_CANDIDATES if not c[1]]
-
+            stage2_candidates = list(SMOKE_CANARY_FALLBACK_CANDIDATES)
             worker_shape: str = stage2_candidates[0][0]
             worker_preemptible: bool = stage2_candidates[0][1]
             for cand_idx, (cand_shape, cand_preempt) in enumerate(stage2_candidates):
