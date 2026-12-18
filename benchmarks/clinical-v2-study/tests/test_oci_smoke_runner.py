@@ -41,6 +41,7 @@ from lib.oci_smoke_runner import (
     DEFAULT_SMOKE_OBJECT_STORAGE_BUCKET,
     DEFAULT_SMOKE_OBJECT_STORAGE_NAMESPACE,
     SMOKE_MAX_BUDGET_USD,
+    _render_fail_closed_binary_checks,
     ensure_intra_vcn_ssh_ingress,
     prepare_real_172t_smoke_inputs,
     resolve_object_storage_config,
@@ -602,3 +603,20 @@ def test_run_oci_live_smoke_suite_fail_closed_cleanup_on_s2_and_s1_errors(oci_tm
         c[:3] == ["compute", "instance", "terminate"] and "ocid1.instance.oc1.phx.smokehead01" in c
         for c in runner_b.calls
     )
+
+
+def test_render_fail_closed_binary_checks_aborts_under_set_e() -> None:
+    checks = _render_fail_closed_binary_checks(("bash", "__nonexistent_vardictrust_bin__", "true"))
+    script = f"set -euo pipefail\n{checks}\necho 'HEAD_OK'\n"
+    res = subprocess.run(
+        ["/bin/bash", "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 1
+    assert "MISSING_BIN:__nonexistent_vardictrust_bin__" in res.stderr
+    assert "HEAD_OK" not in res.stdout
+

@@ -286,6 +286,8 @@ def render_worker_cloud_init(
     ]
     runcmd_lines: list[str] = [
         "set -euo pipefail",
+        'export HOME="${HOME:-/root}"',
+        f'export MAMBA_ROOT_PREFIX="{cache_path}/tmp/mamba_root"',
         f"mkdir -p {cache_path}/tmp {cache_path}/logs {peer_ledgers_dir} "
         f"{cache_path}/prestage {cache_path}/runs {cache_path}/goldens "
         f"{cache_path}/xdg_config {tmpfs_dir} {cache_path}/xdg_runtime /opt/vardictrust/bin",
@@ -346,16 +348,17 @@ def render_worker_cloud_init(
                 "systemctl enable --now vardictrust-deadman.service",
                 # Micromamba + uv + pinned study environments
                 "curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xj -C /usr/local/bin --strip-components=1 bin/micromamba",
-                "curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+                "curl -fsSL https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 UV_INSTALL_DIR=/usr/local/bin sh",
                 f"STUDY_REPO={shlex.quote(str(cache_path / 'repo' / 'benchmarks' / 'clinical-v2-study'))}",
                 f"if [ -f \"$STUDY_REPO/env/study-cli-tools.yml\" ]; then "
-                f"micromamba create -y -p {cache_path}/conda-cli -f \"$STUDY_REPO/env/study-cli-tools.yml\" && "
+                f"grep -v 'aardvark' \"$STUDY_REPO/env/study-cli-tools.yml\" > {cache_path}/tmp/study-cli-tools-filtered.yml && "
+                f"micromamba create -y -p {cache_path}/conda-cli -f {cache_path}/tmp/study-cli-tools-filtered.yml && "
                 f"micromamba install -y -p {cache_path}/conda-cli -c conda-forge -c bioconda "
-                f"python=3.12 samtools=1.24 bcftools bedtools bwa fgumi=3.1.2 rtg-tools zstd; "
+                f"samtools=1.24 bcftools=1.24 bedtools=2.31.1 bwa=0.7.19 fgumi=0.9.0 rtg-tools=3.13 zstd; "
                 f"else "
                 f"micromamba create -y -p {cache_path}/conda-cli -c conda-forge -c bioconda "
-                f"python=3.12 samtools=1.24 bcftools bedtools bwa fgumi=3.1.2 minimap2=2.28 "
-                f"hisat2=2.2.1 sra-tools=3.2.1 pigz=2.8 aria2 rclone=1.76.0 rtg-tools zstd; fi",
+                f"python=3.12 samtools=1.24 bcftools=1.24 bedtools=2.31.1 bwa=0.7.19 fgumi=0.9.0 minimap2=2.31 "
+                f"hisat2=2.2.3 sra-tools=3.4.1 pigz=2.8 aria2=1.37.0 rclone=1.76.0 rtg-tools=3.13 zstd; fi",
                 f"micromamba create -y -p {cache_path}/conda-truvari -c conda-forge -c bioconda "
                 f"python=3.11 truvari && "
                 f"ln -sf {cache_path}/conda-truvari/bin/truvari {cache_path}/conda-cli/bin/truvari",
@@ -448,10 +451,39 @@ def render_worker_cloud_init(
             ]
         )
 
+    runcmd_lines.extend(
+        [
+            f'rm -rf "{cache_path}/tmp/mamba_root"',
+            f"chown -R ubuntu:ubuntu {cache_path}",
+            f"chmod 0700 {tmpfs_dir} {cache_path}/xdg_runtime",
+            "touch /var/lib/cloud/instance/vardictrust_bootstrap_ok",
+        ]
+    )
+    write_files.append(
+        (
+            "/usr/local/sbin/vardictrust-cloud-init-bootstrap.sh",
+            "0755",
+            "#!/usr/bin/env bash\n" + "\n".join(runcmd_lines) + "\n",
+        )
+    )
+
     packages = (
-        ["ca-certificates", "curl", "docker.io", "jq", "openjdk-17-jre-headless", "perl", "python3-venv", "r-base-core", "rsync", "zstd"]
+        [
+            "bzip2",
+            "ca-certificates",
+            "curl",
+            "docker.io",
+            "jq",
+            "openjdk-17-jre-headless",
+            "perl",
+            "python3-venv",
+            "r-base-core",
+            "rsync",
+            "unzip",
+            "zstd",
+        ]
         if role == "compute_x86"
-        else ["ca-certificates", "curl", "jq", "python3-venv", "rsync", "zstd"]
+        else ["bzip2", "ca-certificates", "curl", "jq", "python3-venv", "rsync", "unzip", "zstd"]
     )
 
     lines: list[str] = [
@@ -469,8 +501,7 @@ def render_worker_cloud_init(
         lines.append("    content: |")
         lines.append(_indent_block(content, 6))
     lines.append("runcmd:")
-    for cmd in runcmd_lines:
-        lines.append(f"  - [ bash, -lc, {json.dumps(cmd)} ]")
+    lines.append("  - [ /usr/local/sbin/vardictrust-cloud-init-bootstrap.sh ]")
 
     rendered = "\n".join(lines) + "\n"
     assert_cloud_init_has_no_secrets(rendered)

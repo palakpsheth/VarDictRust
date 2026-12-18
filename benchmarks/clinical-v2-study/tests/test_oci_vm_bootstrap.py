@@ -82,6 +82,10 @@ def test_cloud_init_tmpfs_under_media_backups_instance_principal_and_40m_oauth(o
     assert "vardictrust-deadman.service" in x86_ci
     assert "RuntimeMaxSec=86400" in x86_ci
     assert "oci compute instance terminate --auth instance_principal --preserve-boot-volume false --force" in x86_ci
+    assert "fgumi=0.9.0" in x86_ci
+    assert "fgumi=3.1.2" not in x86_ci
+    assert "/usr/local/sbin/vardictrust-cloud-init-bootstrap.sh" in x86_ci
+    assert "/var/lib/cloud/instance/vardictrust_bootstrap_ok" in x86_ci
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
@@ -89,6 +93,7 @@ def test_cloud_init_tmpfs_under_media_backups_instance_principal_and_40m_oauth(o
     if yaml is not None:
         parsed_x86 = yaml.safe_load(x86_ci)
         assert isinstance(parsed_x86, dict) and "mounts" in parsed_x86 and "write_files" in parsed_x86 and "runcmd" in parsed_x86
+        assert "bzip2" in parsed_x86["packages"] and "unzip" in parsed_x86["packages"]
 
     # Opt-out of unseen SoC containers
     x86_no_soc = render_worker_cloud_init("compute_x86", runtime_max_sec=43200, include_unseen_soc_containers=False)
@@ -118,9 +123,12 @@ def test_cloud_init_tmpfs_under_media_backups_instance_principal_and_40m_oauth(o
     assert "clairs" not in a1_ci
     assert "RuntimeMaxSec" not in a1_ci
     assert "vardictrust-deadman.service" not in a1_ci
+    assert "/usr/local/sbin/vardictrust-cloud-init-bootstrap.sh" in a1_ci
+    assert "/var/lib/cloud/instance/vardictrust_bootstrap_ok" in a1_ci
     if yaml is not None:
         parsed_a1 = yaml.safe_load(a1_ci)
         assert isinstance(parsed_a1, dict) and "mounts" in parsed_a1 and "runcmd" in parsed_a1
+        assert "bzip2" in parsed_a1["packages"] and "unzip" in parsed_a1["packages"]
 
     # Home-host 40m systemd --user units
     ssh_key = oci_tmp_dir / "oci_vm_ed25519"
@@ -302,6 +310,15 @@ def test_proactive_oauth_expiry_reset_and_drain_x86_cloud_init(oci_tmp_dir, monk
     assert "vardictrust-oci-drain.service" in x86_drain_ci
     assert "Restart=always" in x86_drain_ci
     assert "drain-loop" in x86_drain_ci and "--continuous" in x86_drain_ci
+    assert "/usr/local/sbin/vardictrust-cloud-init-bootstrap.sh" in x86_drain_ci
+    assert "/var/lib/cloud/instance/vardictrust_bootstrap_ok" in x86_drain_ci
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        parsed_drain_x86 = yaml.safe_load(x86_drain_ci)
+        assert "bzip2" in parsed_drain_x86["packages"] and "unzip" in parsed_drain_x86["packages"]
 
     drain_unit = render_drain_daemon_systemd_unit(oci_tmp_dir)
     assert_cloud_init_has_no_secrets(drain_unit)

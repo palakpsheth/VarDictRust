@@ -706,9 +706,9 @@ def _wait_for_ssh_and_cloud_init(
         raise RuntimeError(f"Timed out waiting for SSH on {vm_ip}: {last_err}")
 
     ci_cmd = (
-        "cloud-init status --wait || "
+        "(cloud-init status --wait && test -f /var/lib/cloud/instance/vardictrust_bootstrap_ok) || "
         "{ echo '--- cloud-init-output.log tail ---' >&2; "
-        "sudo tail -n 60 /var/log/cloud-init-output.log >&2 || true; exit 1; }"
+        "sudo tail -n 80 /var/log/cloud-init-output.log >&2 || true; exit 1; }"
     )
     _run_ssh(
         vm_ip,
@@ -1270,6 +1270,13 @@ def _build_stage1_object_storage_script(bucket: str, namespace: str) -> str:
     )
 
 
+def _render_fail_closed_binary_checks(binaries: Sequence[str]) -> str:
+    return "\n".join(
+        f"command -v {shlex.quote(b)} >/dev/null || {{ echo {shlex.quote(f'MISSING_BIN:{b}')} >&2; exit 1; }}"
+        for b in binaries
+    )
+
+
 def _build_stage2_mount_format_script(device_hint: str, *, format_ext4: bool) -> str:
     q_mnt = shlex.quote(SMOKE_VOLUME_MOUNT_DIR)
     q_dev = shlex.quote(device_hint)
@@ -1283,15 +1290,20 @@ def _build_stage2_mount_format_script(device_hint: str, *, format_ext4: bool) ->
         "set -euo pipefail\n"
         f"DEV_HINT={q_dev}\n"
         'DEV=""\n'
-        'if [ -n "$DEV_HINT" ] && [ -b "$DEV_HINT" ]; then DEV="$DEV_HINT"; fi\n'
-        f'if [ -z "$DEV" ] && [ -b "/dev/disk/by-label/{SMOKE_VOLUME_LABEL}" ]; then DEV="/dev/disk/by-label/{SMOKE_VOLUME_LABEL}"; fi\n'
-        'if [ -z "$DEV" ]; then\n'
-        '  ROOT_SRC="$(findmnt -n -o SOURCE /)"\n'
-        '  ROOT_PK="$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null || basename "$ROOT_SRC")"\n'
-        '  for cand in $(lsblk -dn -o NAME,TYPE | awk \'$2=="disk"{print $1}\'); do\n'
-        '    if [ "$cand" != "$ROOT_PK" ]; then DEV="/dev/$cand"; break; fi\n'
-        '  done\n'
-        'fi\n'
+        'for _attempt in $(seq 1 15); do\n'
+        '  if [ -n "$DEV_HINT" ] && [ -b "$DEV_HINT" ]; then DEV="$DEV_HINT"; fi\n'
+        f'  if [ -z "$DEV" ] && [ -b "/dev/disk/by-label/{SMOKE_VOLUME_LABEL}" ]; then DEV="/dev/disk/by-label/{SMOKE_VOLUME_LABEL}"; fi\n'
+        '  if [ -z "$DEV" ]; then\n'
+        '    ROOT_SRC="$(findmnt -n -o SOURCE /)"\n'
+        '    ROOT_PK="$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null || basename "$ROOT_SRC")"\n'
+        '    for cand in $(lsblk -dn -o NAME,TYPE | awk \'$2=="disk"{print $1}\'); do\n'
+        '      if [ "$cand" != "$ROOT_PK" ]; then DEV="/dev/$cand"; break; fi\n'
+        '    done\n'
+        '  fi\n'
+        '  if [ -n "$DEV" ] && [ -b "$DEV" ]; then break; fi\n'
+        '  sudo udevadm settle 2>/dev/null || true\n'
+        '  sleep 1\n'
+        'done\n'
         'test -n "$DEV" && test -b "$DEV"\n'
         f"{fmt_block}"
         f"sudo mkdir -p {q_mnt}\n"
@@ -1623,7 +1635,7 @@ def run_oci_live_smoke_suite(
         )
 
         # Verify tmpfs mount, mode 0700, Head binaries, and deadman service
-        head_bin_checks = " && ".join(f"command -v {shlex.quote(b)} >/dev/null" for b in REQUIRED_HEAD_BINARIES)
+        head_bin_checks = _render_fail_closed_binary_checks((*REQUIRED_HEAD_BINARIES, "python"))
         deadman_check = (
             "systemctl is-active --quiet vardictrust-deadman.service"
             if head_role == "drain_x86"
@@ -1809,9 +1821,7 @@ def run_oci_live_smoke_suite(
             )
 
             # Verify Plane 0/1 binaries & Docker data-root under /mnt/media_backups/
-            worker_bin_checks = " && ".join(
-                f"command -v {shlex.quote(b)} >/dev/null" for b in REQUIRED_WORKER_BINARIES
-            )
+            worker_bin_checks = _render_fail_closed_binary_checks((*REQUIRED_WORKER_BINARIES, "python"))
             worker_verify_script = (
                 "set -euo pipefail\n"
                 'export PATH="/mnt/media_backups/vardictrust-clinical-v2-study-cache/conda-cli/bin:/mnt/media_backups/vardictrust-clinical-v2-study-cache/oci-venv/bin:$PATH"\n'
