@@ -620,3 +620,66 @@ def test_render_fail_closed_binary_checks_aborts_under_set_e() -> None:
     assert "MISSING_BIN:__nonexistent_vardictrust_bin__" in res.stderr
     assert "HEAD_OK" not in res.stdout
 
+
+def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_to_ondemand(oci_tmp_dir: Path) -> None:
+    infra = _make_infra_manifest(oci_tmp_dir)
+    rclone_conf = _write_dummy_rclone_conf(oci_tmp_dir)
+    spend_ledger = OciSpendLedger(oci_tmp_dir / "logs" / "oci_spend_fallback.jsonl", max_budget_usd=5.0)
+
+    class _PreemptibleOocRunner(_FakeSmokeOciRunner):
+        def run_json(self, args, **kw):
+            cmd = [str(a) for a in args]
+            if cmd[:3] == ["compute", "instance", "launch"] and "--preemptible-instance-config" in cmd:
+                self.calls.append(cmd)
+                raise RuntimeError(
+                    'OCI CLI failed (rc=1) for compute instance launch --availability-domain: '
+                    'ServiceError: {"code": "InternalError", "message": "Out of host capacity.", "status": 500}'
+                )
+            return super().run_json(args, **kw)
+
+    runner = _PreemptibleOocRunner(sl_ocid=infra.default_security_list_ocid)
+
+    def _fake_ssh(cmd, **kw):
+        script = cmd[-1]
+        if "oci os bucket get" in script:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"live_bytes": 512, "bundle_bytes": 128, "ok": true}\n', stderr=""
+            )
+        if "vardictrust-oci-self-terminate.sh" in script:
+            runner.mark_worker_self_terminated("ocid1.instance.oc1.phx.smokeworker01")
+            return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="Connection closed by remote host")
+        if "verify_bundle_remote_md5_and_sq_m5" in script:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"verified": true, "files": 2, "sq_m5": 1}\n', stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+
+    report = run_oci_live_smoke_suite(
+        infra=infra,
+        cache_dir=oci_tmp_dir,
+        oci_runner=runner,
+        spend_ledger=spend_ledger,
+        rclone_config=rclone_conf,
+        keep_head=True,
+        skip_stage_s2=False,
+        dry_run=False,
+        max_budget_usd=1.00,
+        repo_root=REPO_ROOT,
+        samtools_bin=SAMTOOLS_BIN,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda ip, *a, **kw: {"ok": True, "vm_ip": ip, "remote_mode": "0400"},
+        sleep_fn=lambda _: None,
+    )
+
+    assert report.ok is True
+    assert report.stage_s2.ok is True
+    assert report.stage_s2.shape == "VM.Standard.E5.Flex"
+    assert report.stage_s2.preemptible is False
+    assert report.leaked_worker_vms == 0
+    assert report.leaked_smoke_volumes == 0
+    assert any("Stage S2 canary fallback from VM.Standard.E5.Flex (preemptible=True)" in w for w in report.warnings)
+    assert any("Stage S2 canary fallback from VM.Standard3.Flex (preemptible=True)" in w for w in report.warnings)
+    worker_launch = runner.launch_args_by_id["ocid1.instance.oc1.phx.smokeworker01"]
+    assert "--preemptible-instance-config" not in worker_launch
+
+

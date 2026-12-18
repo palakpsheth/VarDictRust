@@ -429,3 +429,34 @@ def test_reap_orphan_paid_resources_full_inventory_enumeration():
     assert any(c[:3] == ["bv", "boot-volume", "delete"] and "--force" in c for c in calls)
     assert any(c[:3] == ["bv", "backup", "delete"] and "--force" in c for c in calls)
     assert any(c[:3] == ["network", "public-ip", "delete"] and "--force" in c for c in calls)
+
+
+def test_oci_cli_runner_preserves_head_and_tail_of_long_service_error(oci_tmp_dir: Path) -> None:
+    long_stderr = (
+        'ServiceError: {\n'
+        '    "code": "InternalError",\n'
+        '    "message": "Out of host capacity.",\n'
+        '    "opc-request-id": "req-123456",\n'
+        + ("    \"padding\": \"" + ("x" * 600) + "\",\n")
+        + '    "status": 500,\n'
+        '    "target_service": "compute",\n'
+        '    "troubleshooting_tips": "See docs"\n'
+        '}'
+    )
+    assert len(long_stderr) > 750
+
+    def _fail_runner(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=long_stderr)
+
+    runner = OciCliRunner(
+        config_file=oci_tmp_dir / "config",
+        dry_run=False,
+        subprocess_runner=_fail_runner,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        runner.run_json(["compute", "instance", "launch"])
+    msg = str(exc_info.value)
+    assert "InternalError" in msg
+    assert "Out of host capacity." in msg
+    assert '"status": 500' in msg
+

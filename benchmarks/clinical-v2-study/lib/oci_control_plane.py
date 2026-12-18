@@ -749,7 +749,10 @@ class OciCliRunner:
             ) from exc
 
         if res.returncode != 0:
-            err_snip = redact_secret_text((res.stderr or "").strip()[-500:])
+            raw_err = (res.stderr or "").strip()
+            if len(raw_err) > 750:
+                raw_err = f"{raw_err[:420]} ... {raw_err[-320:]}"
+            err_snip = redact_secret_text(raw_err)
             raise RuntimeError(
                 f"OCI CLI failed (rc={res.returncode}) for {' '.join(str(a) for a in args[:4])}: {err_snip}"
             )

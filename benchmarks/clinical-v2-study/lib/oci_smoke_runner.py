@@ -95,6 +95,12 @@ SMOKE_CANARY_WORKER_OCPUS: int = 2
 SMOKE_CANARY_WORKER_MEM_GBS: int = 16
 SMOKE_CANARY_WORKER_BOOT_GB: int = 50
 SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC: int = 3600
+SMOKE_CANARY_FALLBACK_CANDIDATES: tuple[tuple[str, bool], ...] = (
+    ("VM.Standard.E5.Flex", True),
+    ("VM.Standard3.Flex", True),
+    ("VM.Standard.E5.Flex", False),
+    ("VM.Standard3.Flex", False),
+)
 SMOKE_VOLUME_LABEL: str = "vt_smoke"
 SMOKE_VOLUME_MOUNT_DIR: str = "/mnt/media_backups/oci_volumes/smoke_s2"
 SMOKE_REMOTE_PREFIX_SUFFIX: str = "_oci_smoke"
@@ -955,6 +961,22 @@ def _is_oci_not_found_error(exc: Exception) -> bool:
     return "404" in msg or "notauthorizedornotfound" in msg or "not found" in msg
 
 
+def _is_oci_capacity_or_preemptible_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "out of host capacity",
+            "outofhostcapacity",
+            "internalerror",
+            '"status": 500',
+            "status: 500",
+            "limitexceeded",
+            "preemptible",
+        )
+    )
+
+
 def _poll_volume_attachment_detached(
     oci_runner: OciCliRunner,
     attachment_ocid: str,
@@ -1780,24 +1802,40 @@ def run_oci_live_smoke_suite(
                 runtime_max_sec=SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC,
                 include_unseen_soc_containers=False,
             )
-            worker_ocid = _launch_oci_vm(
-                runner,
-                infra,
-                cache_root,
-                display_name="vardictrust-oci-smoke-s2-canary",
-                availability_domain=head_ad,
-                shape="VM.Standard.E5.Flex",
-                ocpus=SMOKE_CANARY_WORKER_OCPUS,
-                memory_gbs=SMOKE_CANARY_WORKER_MEM_GBS,
-                image_ocid=infra.x86_64_image_ocid or DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
-                boot_volume_gb=SMOKE_CANARY_WORKER_BOOT_GB,
-                cloud_init_text=worker_ci,
-                freeform_tags={
-                    "vardictrust_role": "smoke_canary",
-                    "vardictrust_max_runtime_sec": str(SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC),
-                },
-                preemptible=True,
-            )
+            worker_shape: str = "VM.Standard.E5.Flex"
+            worker_preemptible: bool = True
+            for cand_idx, (cand_shape, cand_preempt) in enumerate(SMOKE_CANARY_FALLBACK_CANDIDATES):
+                try:
+                    worker_ocid = _launch_oci_vm(
+                        runner,
+                        infra,
+                        cache_root,
+                        display_name="vardictrust-oci-smoke-s2-canary",
+                        availability_domain=head_ad,
+                        shape=cand_shape,
+                        ocpus=SMOKE_CANARY_WORKER_OCPUS,
+                        memory_gbs=SMOKE_CANARY_WORKER_MEM_GBS,
+                        image_ocid=infra.x86_64_image_ocid or DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
+                        boot_volume_gb=SMOKE_CANARY_WORKER_BOOT_GB,
+                        cloud_init_text=worker_ci,
+                        freeform_tags={
+                            "vardictrust_role": "smoke_canary",
+                            "vardictrust_max_runtime_sec": str(SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC),
+                        },
+                        preemptible=cand_preempt,
+                    )
+                    worker_shape = cand_shape
+                    worker_preemptible = cand_preempt
+                    break
+                except RuntimeError as exc:
+                    has_more = cand_idx + 1 < len(SMOKE_CANARY_FALLBACK_CANDIDATES)
+                    if has_more and _is_oci_capacity_or_preemptible_error(exc):
+                        warnings.append(
+                            f"Stage S2 canary fallback from {cand_shape} (preemptible={cand_preempt}): "
+                            f"{redact_secret_text(str(exc))[:240]}"
+                        )
+                        continue
+                    raise
             active_attachment_ocid, worker_dev_hint = _attach_paravirtualized_volume(
                 runner, worker_ocid, smoke_vol_ocid, is_read_only=False
             )
@@ -1969,10 +2007,10 @@ def run_oci_live_smoke_suite(
                 worker_ocid=worker_ocid,
                 smoke_volume_ocid=smoke_vol_ocid,
                 availability_domain=head_ad,
-                shape="VM.Standard.E5.Flex",
+                shape=worker_shape,
                 ocpus=SMOKE_CANARY_WORKER_OCPUS,
                 memory_gbs=SMOKE_CANARY_WORKER_MEM_GBS,
-                preemptible=True,
+                preemptible=worker_preemptible,
                 binaries_verified=REQUIRED_WORKER_BINARIES,
                 docker_data_root_verified=True,
                 cram_sq_m5_verified=True,
