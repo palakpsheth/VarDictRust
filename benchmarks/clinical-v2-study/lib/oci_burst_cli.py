@@ -247,6 +247,12 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Post-trial / teardown operating mode (default: always-free-sentinel)",
     )
     parser.add_argument(
+        "--max-parallel-spot-workers",
+        type=int,
+        default=11,
+        help="Maximum concurrent Preemptible/Spot compute workers (default: 11; 1..32)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         default=False,
@@ -689,6 +695,7 @@ def _handle_bootstrap_p0(
             remote=args.rclone_remote,
             engine_tag=args.engine_tag or DEFAULT_BASELINE_TAG,
             max_budget_usd=budget_usd,
+            max_parallel_spot_workers=int(getattr(args, "max_parallel_spot_workers", 11)),
             preemptible_only=True,
         )
 
@@ -753,6 +760,7 @@ def _handle_run_phase1(
             remote=args.rclone_remote,
             engine_tag=args.engine_tag or DEFAULT_BASELINE_TAG,
             max_budget_usd=budget_usd,
+            max_parallel_spot_workers=int(getattr(args, "max_parallel_spot_workers", 11)),
             preemptible_only=True,
         )
 

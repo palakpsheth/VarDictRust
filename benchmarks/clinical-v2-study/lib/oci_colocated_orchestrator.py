@@ -144,7 +144,12 @@ RETENTION_AFFINITY_CHAINS: tuple[tuple[str, ...], ...] = (
     ("P5a", "P5b"),
     ("P6a", "P6b"),
     ("P7",),
-    ("P8a", "P8b", "P8c", "P9", "P10a", "P10b"),
+    ("P8a",),
+    ("P8b",),
+    ("P8c",),
+    ("P9",),
+    ("P10a",),
+    ("P10b",),
 )
 UNSEEN_SOC_PODS: tuple[str, ...] = ("P6a", "P6b", "P7")
 UNSEEN_SOC_TARGETS: tuple[str, ...] = ("COLO829", "Hs578T")
@@ -643,50 +648,65 @@ def select_oci_shape_and_ad(
     ooc_blacklist: set[tuple[str, str, bool]] | None = None,
     min_ram_gib: int = 96,
     allow_preemptible: bool = True,
+    preemptible_only: bool = True,
 ) -> list[ShapePlacementCandidate]:
     """
     Select deterministic x86_64 worker placement candidates (PHX-AD-1 first, E5 -> E3 -> Standard3,
-    Preemptible -> On-Demand fallback), unconditionally enforcing preemption_preserve_boot_volume=False.
+    Preemptible-only by default across full-AD and parallel-swarm Spot tiers), unconditionally
+    enforcing preemption_preserve_boot_volume=False. Only the tiny drain head node may be On-Demand.
     """
     ads = tuple(str(ad) for ad in preferred_ads if str(ad).strip()) or PHOENIX_ADS
     blacklist = ooc_blacklist or set()
     req_ram = max(16, int(min_ram_gib))
 
-    preempt_tiers: tuple[bool, ...] = (True, False) if allow_preemptible else (False,)
-    candidates: list[ShapePlacementCandidate] = []
+    if preemptible_only:
+        if not allow_preemptible:
+            raise ValueError("preemptible_only=True conflicts with allow_preemptible=False")
+        preempt_tiers: tuple[bool, ...] = (True,)
+    else:
+        preempt_tiers = (True, False) if allow_preemptible else (False,)
 
+    sizing_rungs: list[tuple[tuple[str, int, int], ...]] = [
+        tuple((shape, default_ocpus, max(default_ram, req_ram)) for shape, default_ocpus, default_ram in _CANDIDATE_X86_SHAPES),
+    ]
+    if req_ram <= 96:
+        sizing_rungs.append(
+            tuple((shape, 4, 32) for shape, _default_ocpus, _default_ram in _CANDIDATE_X86_SHAPES)
+        )
+
+    candidates: list[ShapePlacementCandidate] = []
     for is_preempt in preempt_tiers:
-        for shape, default_ocpus, default_ram in _CANDIDATE_X86_SHAPES:
-            pricing = OCI_SHAPE_PRICING.get(shape)
-            max_ram = pricing.max_mem_gbs_per_ad if pricing is not None else 256
-            if req_ram > max_ram:
-                continue
-            if is_preempt and pricing is not None and not pricing.supports_preemptible:
-                continue
-            eff_ram = max(default_ram, req_ram)
-            hourly = compute_vm_hourly_usd(
-                shape,
-                default_ocpus,
-                eff_ram,
-                preemptible=is_preempt,
-                boot_volume_gb=50.0,
-                bill_boot_volume=True,
-            )
-            for ad in ads:
-                if (shape, ad, is_preempt) in blacklist or (ad, shape, is_preempt) in blacklist:
+        for rung in sizing_rungs:
+            for shape, eff_ocpus, eff_ram in rung:
+                pricing = OCI_SHAPE_PRICING.get(shape)
+                max_ram = pricing.max_mem_gbs_per_ad if pricing is not None else 256
+                if eff_ram > max_ram:
                     continue
-                candidates.append(
-                    ShapePlacementCandidate(
-                        shape=shape,
-                        availability_domain=ad,
-                        ocpus=default_ocpus,
-                        memory_gbs=eff_ram,
-                        preemptible=is_preempt,
-                        hourly_usd=round(hourly, 6),
-                        preemption_preserve_boot_volume=False,
-                        arch="x86_64",
-                    )
+                if is_preempt and pricing is not None and not pricing.supports_preemptible:
+                    continue
+                hourly = compute_vm_hourly_usd(
+                    shape,
+                    eff_ocpus,
+                    eff_ram,
+                    preemptible=is_preempt,
+                    boot_volume_gb=50.0,
+                    bill_boot_volume=True,
                 )
+                for ad in ads:
+                    if (shape, ad, is_preempt) in blacklist or (ad, shape, is_preempt) in blacklist:
+                        continue
+                    candidates.append(
+                        ShapePlacementCandidate(
+                            shape=shape,
+                            availability_domain=ad,
+                            ocpus=eff_ocpus,
+                            memory_gbs=eff_ram,
+                            preemptible=is_preempt,
+                            hourly_usd=round(hourly, 6),
+                            preemption_preserve_boot_volume=False,
+                            arch="x86_64",
+                        )
+                    )
     return candidates
 
 
@@ -1110,6 +1130,7 @@ def _build_unseen_soc_invocations_for_pod(
 
         ds_out = soc_dir / ds_id / f"{item_id}.Arm_SoC_deepsomatic.vcf.gz"
         ds_stats = stats_dir / ds_id / f"{item_id}.Arm_SoC_deepsomatic.stats.json"
+        soc_threads = max(2, min(26, os.cpu_count() or 8))
         invocations.append(
             ArmInvocation(
                 arm_id="Arm_SoC_deepsomatic",
@@ -1128,7 +1149,7 @@ def _build_unseen_soc_invocations_for_pod(
                     f"--reads_tumor={t_path}",
                     f"--reads_normal={n_path}",
                     f"--output_vcf={ds_out}",
-                    "--num_shards=26",
+                    f"--num_shards={soc_threads}",
                     *region_args_ds,
                 ],
                 out_path=ds_out,
@@ -1164,7 +1185,7 @@ def _build_unseen_soc_invocations_for_pod(
                     "--platform",
                     cs_platform,
                     "--threads",
-                    "26",
+                    str(soc_threads),
                     "--output_dir",
                     str(cs_out.parent),
                     *region_args_cs,

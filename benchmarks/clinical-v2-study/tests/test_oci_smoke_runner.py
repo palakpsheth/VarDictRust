@@ -628,7 +628,11 @@ def test_render_fail_closed_binary_checks_aborts_under_set_e() -> None:
     assert "HEAD_OK" not in res.stdout
 
 
-def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_to_ondemand(oci_tmp_dir: Path) -> None:
+def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_across_preemptible_shapes_only(oci_tmp_dir: Path) -> None:
+    from lib.oci_smoke_runner import SMOKE_CANARY_FALLBACK_CANDIDATES
+
+    assert all(is_preempt is True for _shape, is_preempt in SMOKE_CANARY_FALLBACK_CANDIDATES)
+
     infra = _make_infra_manifest(oci_tmp_dir)
     rclone_conf = _write_dummy_rclone_conf(oci_tmp_dir)
     spend_ledger = OciSpendLedger(oci_tmp_dir / "logs" / "oci_spend_fallback.jsonl", max_budget_usd=5.0)
@@ -643,19 +647,21 @@ def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_to_ondemand(oci_
             cmd = [str(a) for a in args]
             if cmd[:3] == ["compute", "instance", "launch"]:
                 self.launch_no_retry_flags.append(bool(kw.get("no_retry")))
-                if "--preemptible-instance-config" in cmd:
-                    self.calls.append(cmd)
-                    raise RuntimeError(
-                        'OCI CLI failed (rc=1) for compute instance launch --availability-domain: '
-                        'ServiceError: {"code": "InternalError", "message": "Out of host capacity.", "status": 500}'
-                    )
-                if not self._injected_429 and "vardictrust-oci-smoke-s2-canary" in cmd:
-                    self._injected_429 = True
-                    self.calls.append(cmd)
-                    raise RuntimeError(
-                        'OCI CLI failed (rc=1) for compute instance launch --availability-domain: '
-                        'ServiceError: {"code": "TooManyRequests", "message": "Too many requests for the tenant", "status": 429}'
-                    )
+                if "vardictrust-oci-smoke-s2-canary" in cmd:
+                    assert "--preemptible-instance-config" in cmd, "Stage-S2 worker MUST stay Preemptible-only"
+                    if "VM.Standard.E5.Flex" in cmd:
+                        self.calls.append(cmd)
+                        raise RuntimeError(
+                            'OCI CLI failed (rc=1) for compute instance launch --availability-domain: '
+                            'ServiceError: {"code": "InternalError", "message": "Out of host capacity.", "status": 500}'
+                        )
+                    if not self._injected_429 and "VM.Standard3.Flex" in cmd:
+                        self._injected_429 = True
+                        self.calls.append(cmd)
+                        raise RuntimeError(
+                            'OCI CLI failed (rc=1) for compute instance launch --availability-domain: '
+                            'ServiceError: {"code": "TooManyRequests", "message": "Too many requests for the tenant", "status": 429}'
+                        )
             return super().run_json(args, **kw)
 
     runner = _PreemptibleOocRunner(sl_ocid=infra.default_security_list_ocid)
@@ -695,16 +701,15 @@ def test_run_oci_live_smoke_suite_s2_preemptible_500_falls_back_to_ondemand(oci_
 
     assert report.ok is True
     assert report.stage_s2.ok is True
-    assert report.stage_s2.shape == "VM.Standard.E5.Flex"
-    assert report.stage_s2.preemptible is False
+    assert report.stage_s2.shape == "VM.Standard3.Flex"
+    assert report.stage_s2.preemptible is True
     assert report.leaked_worker_vms == 0
     assert report.leaked_smoke_volumes == 0
     assert runner.launch_no_retry_flags and all(runner.launch_no_retry_flags)
     assert 65.0 in sleeps and 35.0 in sleeps
     assert any("Stage S2 canary fallback from VM.Standard.E5.Flex (preemptible=True)" in w for w in report.warnings)
-    assert any("Stage S2 canary fallback from VM.Standard3.Flex (preemptible=True)" in w for w in report.warnings)
     worker_launch = runner.launch_args_by_id["ocid1.instance.oc1.phx.smokeworker01"]
-    assert "--preemptible-instance-config" not in worker_launch
+    assert "--preemptible-instance-config" in worker_launch
 
 
 def test_run_oci_live_smoke_suite_waits_for_volume_available_and_retries_attach_404(oci_tmp_dir: Path) -> None:

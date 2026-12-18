@@ -98,8 +98,7 @@ SMOKE_CANARY_WORKER_RUNTIME_MAX_SEC: int = 3600
 SMOKE_CANARY_FALLBACK_CANDIDATES: tuple[tuple[str, bool], ...] = (
     ("VM.Standard.E5.Flex", True),
     ("VM.Standard3.Flex", True),
-    ("VM.Standard.E5.Flex", False),
-    ("VM.Standard3.Flex", False),
+    ("VM.Standard.E3.Flex", True),
 )
 SMOKE_VOLUME_LABEL: str = "vt_smoke"
 SMOKE_VOLUME_MOUNT_DIR: str = "/mnt/media_backups/oci_volumes/smoke_s2"
@@ -1021,6 +1020,7 @@ def _is_oci_capacity_or_preemptible_error(exc: Exception) -> bool:
             '"status": 500',
             "status: 500",
             "limitexceeded",
+            "limit exceeded",
             "preemptible",
         )
     )

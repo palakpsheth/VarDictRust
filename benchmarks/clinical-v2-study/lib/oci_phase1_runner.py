@@ -34,6 +34,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import subprocess
@@ -128,15 +129,26 @@ PHASE1_REMOTE_CACHE_DIR: str = "/mnt/media_backups/vardictrust-clinical-v2-study
 PHASE1_REMOTE_REPO_STUDY_DIR: str = f"{PHASE1_REMOTE_CACHE_DIR}/repo/benchmarks/clinical-v2-study"
 PHASE1_BOOTSTRAP_ARCHIVE_REL: str = "_oci_bootstrap/binaries_and_gate_g.tar.zst"
 PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
-MAX_CONCURRENT_PHASE1_WORKERS: int = 4
+MAX_CONCURRENT_PHASE1_WORKERS: int = 11
 
 # Per-AD compute shape ceilings (verified via `oci limits value list --service-name compute`)
 _PER_AD_SHAPE_SPECS: tuple[tuple[str, int, int, int], ...] = (
     # (shape, max_ocpus_per_ad, target_mem_gbs, min_usable_ocpus)
-    ("VM.Standard.E5.Flex", 13, 104, 8),
-    ("VM.Standard3.Flex", 10, 96, 8),
-    ("VM.Standard.E3.Flex", 16, 96, 8),
+    ("VM.Standard.E5.Flex", 13, 104, 2),
+    ("VM.Standard3.Flex", 10, 96, 2),
+    ("VM.Standard.E3.Flex", 16, 96, 2),
 )
+
+# Adaptive 4-rung Preemptible sizing ladder (None = full available AD OCPU pool >= 8)
+_PREEMPTIBLE_SIZING_RUNGS: tuple[tuple[int | None, int | None, int], ...] = (
+    # (target_ocpus, target_mem_gbs, min_avail_ocpus)
+    (None, None, 8),   # Rung 1: full-AD Spot (12-13 E5 / 10 Std3 / 16 E3)
+    (7, 56, 7),        # Rung 2: Trial-7 Spot (fits <=8 OCPU total alongside 1-OCPU Head)
+    (4, 32, 4),        # Rung 3: Parallel-4 Spot (8 vCPU / 32 GB, multiple VMs per AD)
+    (2, 16, 2),        # Rung 4: Compact-2 Spot (4 vCPU / 16 GB, max parallel Spot density)
+)
+
+_ALWAYS_FREE_SHAPES: frozenset[str] = frozenset({"VM.Standard.A1.Flex", "VM.Standard.E2.1.Micro"})
 
 
 @dataclass(frozen=True)
@@ -168,47 +180,110 @@ WAVE0_P0_SPEC: Phase1WorkerSpec = Phase1WorkerSpec(
     runtime_max_sec=21600,
 )
 
+# 11 maximal retention-safe parallel Spot work-units distributed round-robin across Phoenix ADs
 WAVE1_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
     Phase1WorkerSpec(
-        worker_id="w1_pilot",
+        worker_id="w01_pilot",
         wave=1,
         pods=("P1", "P2", "P3", "P4a"),
         volume_gbs=1100,
         volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-1",
-        estimated_hours=17.5,
+        preferred_ad="JkfB:PHX-AD-2",
+        estimated_hours=16.0,
         unseen_soc=False,
         pending_p1_only=True,
     ),
     Phase1WorkerSpec(
-        worker_id="w2_p5_p4b",
+        worker_id="w02_p4b",
         wave=1,
-        pods=("P5a", "P5b", "P4b"),
-        volume_gbs=850,
-        volume_role="staging",
-        preferred_ad="JkfB:PHX-AD-2",
-        estimated_hours=10.0,
-        unseen_soc=False,
-    ),
-    Phase1WorkerSpec(
-        worker_id="w3_p8_p10",
-        wave=1,
-        pods=("P8a", "P8b", "P8c", "P9", "P10a", "P10b"),
-        volume_gbs=1550,
+        pods=("P4b",),
+        volume_gbs=350,
         volume_role="staging",
         preferred_ad="JkfB:PHX-AD-3",
-        estimated_hours=19.5,
-        unseen_soc=False,
+        estimated_hours=4.0,
     ),
     Phase1WorkerSpec(
-        worker_id="w4_soc_p6_p7",
+        worker_id="w03_p5",
         wave=1,
-        pods=("P6a", "P6b", "P7"),
-        volume_gbs=1150,
+        pods=("P5a", "P5b"),
+        volume_gbs=650,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-1",
+        estimated_hours=8.0,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w04_soc_p6",
+        wave=1,
+        pods=("P6a", "P6b"),
+        volume_gbs=650,
         volume_role="staging",
         preferred_ad="JkfB:PHX-AD-2",
-        estimated_hours=13.5,
+        estimated_hours=9.0,
         unseen_soc=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w05_soc_p7",
+        wave=1,
+        pods=("P7",),
+        volume_gbs=600,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=7.5,
+        unseen_soc=True,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w06_p8a",
+        wave=1,
+        pods=("P8a",),
+        volume_gbs=650,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-1",
+        estimated_hours=7.0,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w07_p8b",
+        wave=1,
+        pods=("P8b",),
+        volume_gbs=400,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-2",
+        estimated_hours=4.5,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w08_p8c",
+        wave=1,
+        pods=("P8c",),
+        volume_gbs=600,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=6.5,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w09_p9",
+        wave=1,
+        pods=("P9",),
+        volume_gbs=450,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-1",
+        estimated_hours=4.5,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w10_p10a",
+        wave=1,
+        pods=("P10a",),
+        volume_gbs=350,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-2",
+        estimated_hours=4.0,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w11_p10b",
+        wave=1,
+        pods=("P10b",),
+        volume_gbs=450,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=5.0,
     ),
 )
 
@@ -241,6 +316,88 @@ def save_phase1_state(state_path: Path, state: Mapping[str, Any]) -> None:
     _atomic_write_json(state_path, out)
 
 
+def _summarize_oci_service_error(exc: Exception) -> str:
+    """Extract verbatim OCI ServiceError status/code/message without truncating before `message`."""
+    raw = redact_secret_text(str(exc)).strip()
+    m_start = raw.find("{")
+    m_end = raw.rfind("}")
+    if m_start != -1 and m_end > m_start:
+        try:
+            obj = json.loads(raw[m_start : m_end + 1])
+            if isinstance(obj, Mapping):
+                status = obj.get("status")
+                code = obj.get("code")
+                msg = obj.get("message")
+                if code or msg:
+                    return f"status={status} code={code} message={msg}"
+        except ValueError:
+            pass
+    # Regex fallback for partially truncated ServiceError text
+    code_m = re.search(r'"code"\s*:\s*"([^"]+)"', raw)
+    msg_m = re.search(r'"message"\s*:\s*"([^"]+)"', raw)
+    st_m = re.search(r'"status"\s*:\s*(\d+)', raw)
+    if code_m or msg_m:
+        return (
+            f"status={st_m.group(1) if st_m else '?'} "
+            f"code={code_m.group(1) if code_m else '?'} "
+            f"message={msg_m.group(1) if msg_m else raw[-240:]}"
+        )
+    if len(raw) <= 460:
+        return raw
+    return f"{raw[:200]} ... {raw[-240:]}"
+
+
+def assert_only_head_is_on_demand(
+    oci_runner: OciCliRunner,
+    compartment_ocid: str,
+) -> dict[str, Any]:
+    """
+    Fail-closed live compartment invariant verifier: ONLY the tiny drain head VM
+    (`vardictrust_role == "drain_head"` with `<= 2` OCPUs) or Always-Free shapes
+    (`VM.Standard.A1.Flex`, `VM.Standard.E2.1.Micro`) may run without `preemptible-instance-config`.
+    """
+    if oci_runner.dry_run:
+        return {"ok": True, "checked": 0, "preemptible_workers": 0, "head_on_demand": 0}
+    instances = _as_list(
+        oci_runner.run_json(["compute", "instance", "list", "--compartment-id", compartment_ocid, "--all"])
+    )
+    preempt_count = 0
+    head_od_count = 0
+    violations: list[str] = []
+    for inst in instances:
+        state = str(inst.get("lifecycle-state") or "").upper()
+        if state in _TERMINATED_STATES:
+            continue
+        p_cfg = inst.get("preemptible-instance-config")
+        if p_cfg is not None:
+            preempt_count += 1
+            continue
+        shape = str(inst.get("shape") or "").strip()
+        if shape in _ALWAYS_FREE_SHAPES:
+            continue
+        tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
+        role = str(tags.get("vardictrust_role") or "").strip()
+        cfg = inst.get("shape-config") if isinstance(inst.get("shape-config"), Mapping) else {}
+        ocpus = float(cfg.get("ocpus") or 1.0)
+        if role == "drain_head" and ocpus <= 2.0:
+            head_od_count += 1
+            continue
+        violations.append(
+            f"{inst.get('display-name') or inst.get('id')} ({shape}, {ocpus} OCPU, role={role!r}, state={state})"
+        )
+    if violations:
+        raise RuntimeError(
+            "Non-Head On-Demand compute instance(s) detected in compartment "
+            "(only tiny drain_head <=2 OCPU may be On-Demand): " + "; ".join(violations)
+        )
+    return {
+        "ok": True,
+        "checked": len(instances),
+        "preemptible_workers": preempt_count,
+        "head_on_demand": head_od_count,
+    }
+
+
 def collect_active_ocpus_by_ad_shape(
     oci_runner: OciCliRunner,
     compartment_ocid: str,
@@ -271,22 +428,22 @@ def build_preemptible_worker_candidates(
     active_ocpus_by_ad_shape: Mapping[tuple[str, str], int] | None = None,
     allowed_ads: Sequence[str] | None = None,
     min_ram_gbs: int = 96,
+    max_ocpu_cap: int | None = None,
+    max_mem_cap_gbs: int | None = None,
     preemptible_only: bool = PREEMPTIBLE_ONLY_DEFAULT,
 ) -> list[tuple[str, str, int, int, bool]]:
     """
     Build strictly Preemptible (`preemptible=True`) `(shape, ad, ocpus, memory_gbs, preemptible)`
-    candidates ordered by shape (`E5.Flex -> Standard3.Flex -> E3.Flex`) and AD (`preferred_ad`
-    first, then remaining Phoenix ADs), subtracting already-active OCPUs in `(ad, shape)` so
-    `JkfB:PHX-AD-1` caps `E5.Flex` at `12` OCPUs alongside the `1`-OCPU Head VM (`1 + 12 = 13`).
+    candidates across a 4-rung adaptive parallel Spot sizing ladder (`full-AD -> 7 OCPU/56 GB ->
+    4 OCPU/32 GB -> 2 OCPU/16 GB`), ordered per rung by shape (`E5.Flex -> Standard3.Flex ->
+    E3.Flex`) and AD (`preferred_ad` first, then remaining Phoenix ADs), subtracting already-active
+    OCPUs in `(ad, shape)` so multiple parallel Spot workers pack cleanly inside every AD/shape pool.
     """
     if not preemptible_only:
         raise ValueError("Major compute workers require preemptible_only=True (Spot/Preemptible enforced)")
     usage = dict(active_ocpus_by_ad_shape or {})
-    # Prefer AD-2 -> AD-3 -> AD-1 by default (leaving AD-1 last since it hosts the Head VM
-    # and had prior Preemptible Out-of-host-capacity), while always placing `preferred_ad` first.
     default_ad_order = ("JkfB:PHX-AD-2", "JkfB:PHX-AD-3", "JkfB:PHX-AD-1")
     pool_ads = tuple(allowed_ads) if allowed_ads else default_ad_order
-    # When caller passes PHOENIX_ADS (AD-1, AD-2, AD-3), still prefer AD-2/AD-3 over AD-1 unless AD-1 is preferred
     if set(pool_ads) == set(default_ad_order) and allowed_ads is not None:
         pool_ads = default_ad_order
     ordered_ads: list[str] = []
@@ -297,19 +454,35 @@ def build_preemptible_worker_candidates(
             ordered_ads.append(ad)
 
     candidates: list[tuple[str, str, int, int, bool]] = []
-    for shape, max_ocpus, default_mem, min_ocpus in _PER_AD_SHAPE_SPECS:
-        pricing = OCI_SHAPE_PRICING.get(shape)
-        if pricing is not None and not pricing.supports_preemptible:
-            continue
-        for ad in ordered_ads:
-            used = int(usage.get((ad, shape), 0))
-            avail = max_ocpus - used
-            if avail < min_ocpus:
+    seen: set[tuple[str, str, int, int]] = set()
+    for rung_ocpus, rung_mem, rung_min_avail in _PREEMPTIBLE_SIZING_RUNGS:
+        for shape, max_ocpus, default_mem, min_ocpus in _PER_AD_SHAPE_SPECS:
+            pricing = OCI_SHAPE_PRICING.get(shape)
+            if pricing is not None and not pricing.supports_preemptible:
                 continue
-            mem_gbs = max(min_ram_gbs, min(default_mem, avail * 8))
-            if pricing is not None:
-                mem_gbs = min(mem_gbs, pricing.max_mem_gbs_per_ad)
-            candidates.append((shape, ad, avail, mem_gbs, True))
+            for ad in ordered_ads:
+                used = int(usage.get((ad, shape), 0))
+                avail = max_ocpus - used
+                if avail < max(min_ocpus, rung_min_avail):
+                    continue
+                if rung_ocpus is None:
+                    eff_ocpus = avail
+                    eff_mem = max(min_ram_gbs, min(default_mem, avail * 8))
+                else:
+                    eff_ocpus = min(avail, rung_ocpus)
+                    eff_mem = int(rung_mem or max(16, eff_ocpus * 8))
+                if max_ocpu_cap is not None and eff_ocpus > int(max_ocpu_cap):
+                    continue
+                if max_mem_cap_gbs is not None and eff_mem > int(max_mem_cap_gbs):
+                    eff_mem = min(eff_mem, int(max_mem_cap_gbs))
+                if pricing is not None:
+                    eff_mem = min(eff_mem, pricing.max_mem_gbs_per_ad)
+                eff_mem = max(eff_ocpus * 2, eff_mem)
+                key = (shape, ad, eff_ocpus, eff_mem)
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append((shape, ad, eff_ocpus, eff_mem, True))
     return candidates
 
 
@@ -364,13 +537,17 @@ def build_oci_remapped_manifest(
             continue
 
         if pending_p1_only and pod_id == "P1" and local_prestage is not None and dest_rel:
-            local_p = local_prestage / dest_rel
-            if local_p.name.endswith(".cram"):
-                crai_p = Path(f"{local_p}.crai")
-                if local_p.is_file() and local_p.stat().st_size > 0 and crai_p.is_file() and crai_p.stat().st_size > 0:
+            # Always keep P1 items retained into P2/P3 (e.g. C14D1 FFX, C10D1 MAS-seq) so w01_pilot
+            # materializes or restores them for P2/P3 Plane 1 calling.
+            ret_pod = str(it.get("retain_until_pod") or "P1").strip()
+            if ret_pod == "P1":
+                local_p = local_prestage / dest_rel
+                if local_p.name.endswith(".cram"):
+                    crai_p = Path(f"{local_p}.crai")
+                    if local_p.is_file() and local_p.stat().st_size > 0 and crai_p.is_file() and crai_p.stat().st_size > 0:
+                        continue
+                elif local_p.is_file() and local_p.stat().st_size > 0:
                     continue
-            elif local_p.is_file() and local_p.stat().st_size > 0:
-                continue
 
         new_items.append(it)
 
@@ -862,6 +1039,8 @@ write_status "RUNNING" "p1_tail_uploaded"
             for p in non_pilot_pods
         ]
     )
+    archive_pods = [p for p in spec.pods if p != "P0"]
+    archive_pods_csv = " ".join(archive_pods)
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 export STUDY_CACHE_DIR="{PHASE1_REMOTE_CACHE_DIR}"
@@ -893,6 +1072,7 @@ payload = {{
     "detail": detail,
     "p1_tail_uploaded": (logs / "p1_tail_uploaded.flag").is_file(),
     "pilot_p2_p3_completed": (logs / "pilot_p2_p3_completed.flag").is_file(),
+    "drive_archived": (logs / "worker_drive_archived.flag").is_file(),
     "updated_epoch": round(time.time(), 2),
 }}
 tmp = p + ".tmp"
@@ -927,6 +1107,17 @@ if [ -n "{non_pilot_csv}" ]; then
     sleep 30
   done
   {plane1_non_pilot_block}
+fi
+
+write_status "RUNNING" "archiving_completed_pods_to_drive"
+ARCHIVE_OK=1
+for _pod in {archive_pods_csv}; do
+  "$PY" -m lib.drive_archive push-pod --pod "$_pod" --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --remote "$REMOTE" || ARCHIVE_OK=0
+done
+"$PY" -m lib.drive_archive push-run --engine-tag {shlex.quote(engine_tag)} --cache-dir "$STUDY_CACHE_DIR" --remote "$REMOTE" || ARCHIVE_OK=0
+"$PY" -c 'import sys; from lib.drive_archive import sync_goldens_to_drive; r=sync_goldens_to_drive(cache_dir=sys.argv[1], remote=sys.argv[2]); raise SystemExit(0 if r.get("ok") else 1)' "$STUDY_CACHE_DIR" "$REMOTE" || ARCHIVE_OK=0
+if [ "$ARCHIVE_OK" -eq 1 ]; then
+  touch "$STUDY_CACHE_DIR/logs/worker_drive_archived.flag"
 fi
 
 write_status "COMPLETED" "pods_completed:{pods_csv}"
@@ -990,6 +1181,8 @@ def launch_preemptible_phase1_worker(
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
     existing_volume_ocid: str | None = None,
     existing_volume_ad: str | None = None,
+    max_ocpu_cap: int | None = None,
+    max_mem_cap_gbs: int | None = None,
     preemptible_only: bool = PREEMPTIBLE_ONLY_DEFAULT,
     repo_root: Path | str | None = None,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -999,12 +1192,14 @@ def launch_preemptible_phase1_worker(
 ) -> dict[str, Any]:
     """
     Launch a strictly Preemptible (`preemptible_only=True`) Phase-1 worker VM FIRST across Phoenix
-    ADs and shapes, THEN create (or re-attach during preemption recovery) its `20-VPU` Block Volume
-    in `chosen_ad`, bind-mount storage, push `0400` OAuth, and start detached worker execution.
+    ADs, shapes, and the 4-rung Spot sizing ladder, THEN create (or re-attach during preemption
+    recovery) its `20-VPU` Block Volume in `chosen_ad`, bind-mount storage, push `0400` OAuth,
+    and start detached worker execution.
     """
     if not preemptible_only:
         raise RuntimeError("Phase-1 major compute strictly enforces preemptible_only=True (Spot/Preemptible)")
 
+    assert_only_head_is_on_demand(oci_runner, infra.compartment_ocid)
     cache_root = validate_media_backups_path(cache_dir, label="phase1_cache_dir")
     allowed_ads = (existing_volume_ad,) if existing_volume_ad else infra.availability_domains
     active_usage = collect_active_ocpus_by_ad_shape(oci_runner, infra.compartment_ocid)
@@ -1012,12 +1207,14 @@ def launch_preemptible_phase1_worker(
         existing_volume_ad or spec.preferred_ad,
         active_ocpus_by_ad_shape=active_usage,
         allowed_ads=allowed_ads,
+        max_ocpu_cap=max_ocpu_cap,
+        max_mem_cap_gbs=max_mem_cap_gbs,
         preemptible_only=True,
     )
     if not candidates:
         raise RuntimeError(
-            f"No Preemptible x86_64 candidate shapes have >=8 free OCPUs across {allowed_ads} "
-            f"(active_usage={active_usage})"
+            f"No Preemptible x86_64 candidate shapes have >=2 free OCPUs across {allowed_ads} "
+            f"(active_usage={active_usage}, max_ocpu_cap={max_ocpu_cap})"
         )
 
     # Budget gate before provisioning anything
@@ -1047,10 +1244,17 @@ def launch_preemptible_phase1_worker(
     chosen_ocpus = 0
     chosen_mem = 0
     probe_errors: list[str] = []
+    limit_rejected_shapes: list[tuple[str, int, int]] = []
+    saw_limit_exceeded = False
 
     for idx, (cand_shape, cand_ad, cand_ocpus, cand_mem, cand_preempt) in enumerate(candidates):
         if cand_preempt is not True:
             raise RuntimeError("Refusing non-preemptible launch for major compute worker")
+        if any(
+            (r_shape in (cand_shape, "*")) and cand_ocpus >= r_ocpus and cand_mem >= r_mem
+            for r_shape, r_ocpus, r_mem in limit_rejected_shapes
+        ):
+            continue
         try:
             worker_ocid = _launch_oci_vm(
                 oci_runner,
@@ -1079,16 +1283,44 @@ def launch_preemptible_phase1_worker(
             chosen_mem = cand_mem
             break
         except RuntimeError as exc:
-            err_short = redact_secret_text(str(exc))[:260]
-            probe_errors.append(f"{cand_shape}@{cand_ad}(preemptible=True): {err_short}")
-            has_more = idx + 1 < len(candidates)
-            if has_more and _is_oci_capacity_or_preemptible_error(exc):
+            err_summary = _summarize_oci_service_error(exc)
+            low_err = err_summary.lower()
+            probe_errors.append(
+                f"{cand_shape}@{cand_ad}({cand_ocpus}ocpu/{cand_mem}gb,preemptible=True): {err_summary}"
+            )
+            is_limit = "limitexceeded" in low_err or "limit exceeded" in low_err
+            if is_limit:
+                saw_limit_exceeded = True
+                # Fail fast if OCI explicitly declares 0 preemptible quota on this tenancy
+                if "preemptible" in low_err and re.search(r"\b0\b", low_err):
+                    raise RuntimeError(
+                        f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
+                        + " | ".join(probe_errors)
+                    ) from exc
+                # Fast-step down the sizing ladder instead of repeating the same oversized tier across ADs/shapes
+                is_ad_local = any(tok in low_err for tok in ("phx-ad-", "availability domain", "availability-domain"))
+                limit_rejected_shapes.append((cand_shape if is_ad_local else "*", cand_ocpus, cand_mem))
+
+            remaining_viable = any(
+                not any(
+                    (r_shape in (cs, "*")) and co >= r_ocpus and cm >= r_mem
+                    for r_shape, r_ocpus, r_mem in limit_rejected_shapes
+                )
+                for cs, _ca, co, cm, _cp in candidates[idx + 1 :]
+            )
+            if remaining_viable and _is_oci_capacity_or_preemptible_error(exc):
                 sleep_fn(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
                 continue
             raise RuntimeError(
                 f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
                 + " | ".join(probe_errors)
             ) from exc
+
+    if not worker_ocid:
+        raise RuntimeError(
+            f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
+            + " | ".join(probe_errors)
+        )
 
     vol_ocid = existing_volume_ocid or ""
     created_new_vol = False
@@ -1224,6 +1456,8 @@ def launch_preemptible_phase1_worker(
             "launched_epoch": round(time.time(), 2),
             "probe_warnings": probe_errors,
             "reused_existing_volume": not created_new_vol,
+            "discovered_spot_ocpus": chosen_ocpus if saw_limit_exceeded else None,
+            "discovered_spot_mem_gbs": chosen_mem if saw_limit_exceeded else None,
         }
     finally:
         if not setup_ok:
@@ -1256,6 +1490,7 @@ def start_or_resume_live_phase1(
     remote_prefix: str = DEFAULT_REMOTE_PREFIX,
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
     max_budget_usd: float = MAX_OCI_BUDGET_USD,
+    max_parallel_spot_workers: int = MAX_CONCURRENT_PHASE1_WORKERS,
     preemptible_only: bool = PREEMPTIBLE_ONLY_DEFAULT,
     repo_root: Path | str = REPO_ROOT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -1265,9 +1500,10 @@ def start_or_resume_live_phase1(
 ) -> dict[str, Any]:
     """
     Idempotent live Phase-1 launcher:
-    1. Runs live local Stage-1 Gate G (HP-14) + seeds 40 P0 scratch/g4 truths + binaries to Drive.
-    2. Records kept Head VM metadata in `logs/oci_phase1_state.json`.
-    3. Launches (or reuses if already RUNNING) strictly Preemptible Wave-0 `p0_bootstrap` worker.
+    1. Verifies compartment-wide invariant that ONLY the tiny drain Head VM is On-Demand.
+    2. Runs live local Stage-1 Gate G (HP-14) + seeds P0 scratch/g4 truths + binaries to Drive.
+    3. Records kept Head VM metadata and max parallel Spot worker setting in `logs/oci_phase1_state.json`.
+    4. Launches (or reuses if already RUNNING) strictly Preemptible Wave-0 `p0_bootstrap` worker.
     """
     if not preemptible_only:
         raise RuntimeError("Phase-1 major compute strictly requires preemptible_only=True")
@@ -1286,6 +1522,9 @@ def start_or_resume_live_phase1(
         max_budget_usd=float(max_budget_usd),
     )
 
+    # 0. Enforce only tiny Head node may be On-Demand across compartment
+    on_demand_audit = assert_only_head_is_on_demand(runner, infra.compartment_ocid)
+
     # 1. Local Gate G + Drive bootstrap assets
     local_boot = ensure_local_gate_g_and_seed_drive_bootstrap(
         cache_root,
@@ -1301,6 +1540,7 @@ def start_or_resume_live_phase1(
     state = load_phase1_state(state_path)
     state["engine_tag"] = engine_tag
     state["preemptible_only"] = True
+    state["max_parallel_spot_workers"] = max(1, min(32, int(max_parallel_spot_workers)))
     state["local_bootstrap"] = local_boot
 
     # 2. Record Head VM if running
@@ -1333,6 +1573,7 @@ def start_or_resume_live_phase1(
                 p0_already_active = False
 
     if not p0_already_active:
+        disc_cap = state.get("discovered_spot_cap") if isinstance(state.get("discovered_spot_cap"), Mapping) else {}
         p0_rec = launch_preemptible_phase1_worker(
             WAVE0_P0_SPEC,
             infra=infra,
@@ -1343,6 +1584,8 @@ def start_or_resume_live_phase1(
             remote=remote,
             remote_prefix=remote_prefix,
             engine_tag=engine_tag,
+            max_ocpu_cap=disc_cap.get("max_ocpus"),
+            max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
             preemptible_only=True,
             repo_root=repo_root,
             subprocess_runner=subprocess_runner,
@@ -1350,12 +1593,20 @@ def start_or_resume_live_phase1(
             sleep_fn=sleep_fn,
             monotonic_fn=monotonic_fn,
         )
+        if p0_rec.get("discovered_spot_ocpus"):
+            state["discovered_spot_cap"] = {
+                "max_ocpus": int(p0_rec["discovered_spot_ocpus"]),
+                "max_mem_gbs": int(p0_rec["discovered_spot_mem_gbs"]),
+            }
         state["workers"]["p0_bootstrap"] = p0_rec
     save_phase1_state(state_path, state)
     return {
         "ok": True,
         "state_path": str(state_path),
         "preemptible_only": True,
+        "max_parallel_spot_workers": state["max_parallel_spot_workers"],
+        "only_head_on_demand_audit": on_demand_audit,
+        "discovered_spot_cap": state.get("discovered_spot_cap"),
         "local_bootstrap": local_boot,
         "head": state.get("head"),
         "p0_bootstrap": state["workers"].get("p0_bootstrap"),
@@ -1422,6 +1673,7 @@ def supervise_phase1_once(
     remote: str = DEFAULT_RCLONE_REMOTE,
     remote_prefix: str = DEFAULT_REMOTE_PREFIX,
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
+    max_parallel_spot_workers: int | None = None,
     preemptible_only: bool = PREEMPTIBLE_ONLY_DEFAULT,
     repo_root: Path | str = REPO_ROOT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -1431,17 +1683,32 @@ def supervise_phase1_once(
 ) -> dict[str, Any]:
     """
     Execute one idempotent reconciliation tick of the Phase-1 home supervisor:
-    - Polls active workers, recovers preempted workers on their surviving Block Volumes,
-    - Transitions completed Wave-0 `p0_bootstrap` -> launches 4 Preemptible Wave-1 workers,
+    - Verifies compartment-wide invariant that ONLY the tiny drain Head VM is On-Demand,
+    - Polls active Spot workers, recovers preempted workers on their surviving Block Volumes,
+    - Transitions completed Wave-0 `p0_bootstrap` -> fans out up to 11 parallel Preemptible Wave-1 workers,
     - Triggers local `Pod P1` `Plane 1` once `P1_tail` uploads, locks `Gate G`,
-    - Hands off completed workers via private VCN `10.42.1.x` or `20 -> 0 VPU` downgrade,
+    - Cleans up completed Spot workers (deleting direct-Drive-archived volumes immediately or
+      downgrading `20 -> 0 VPU` without ever overflowing Head VM's `150 GB` boot disk),
     - Runs global `Plane 2A` once all `P1..P10b` complete.
     """
+    assert_only_head_is_on_demand(oci_runner, infra.compartment_ocid)
     cache_root = validate_media_backups_path(cache_dir, label="phase1_cache_dir")
     state_path = cache_root / "logs" / "oci_phase1_state.json"
     state = load_phase1_state(state_path)
     workers: dict[str, dict[str, Any]] = state.setdefault("workers", {})
     actions: list[str] = []
+    max_workers = max(
+        1,
+        min(
+            32,
+            int(
+                max_parallel_spot_workers
+                if max_parallel_spot_workers is not None
+                else state.get("max_parallel_spot_workers", MAX_CONCURRENT_PHASE1_WORKERS)
+            ),
+        ),
+    )
+    disc_cap = state.get("discovered_spot_cap") if isinstance(state.get("discovered_spot_cap"), Mapping) else {}
 
     spec_by_id: dict[str, Phase1WorkerSpec] = {
         WAVE0_P0_SPEC.worker_id: WAVE0_P0_SPEC,
@@ -1503,6 +1770,8 @@ def supervise_phase1_once(
                         engine_tag=engine_tag,
                         existing_volume_ocid=vol_ocid,
                         existing_volume_ad=str(rec.get("availability_domain") or spec.preferred_ad),
+                        max_ocpu_cap=disc_cap.get("max_ocpus"),
+                        max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                         preemptible_only=preemptible_only,
                         repo_root=repo_root,
                         subprocess_runner=subprocess_runner,
@@ -1559,32 +1828,27 @@ def supervise_phase1_once(
                 head_ocid = str(head.get("instance_ocid") or "")
                 w_ad = str(rec.get("availability_domain") or "")
                 w_priv = str(rec.get("private_ip") or "")
+                drive_archived = bool(remote_st.get("drive_archived"))
 
-                if w_ad != head_ad and head_priv and w_priv:
-                    def _vcn_sync(src_priv_ip: str, dst_priv_ip: str) -> None:
-                        _run_ssh(
-                            pub_ip,
-                            infra.ssh_private_key_path,
-                            (
-                                f"rsync -az -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no' "
-                                f"{PHASE1_REMOTE_CACHE_DIR}/prestage/ "
-                                f"ubuntu@{dst_priv_ip}:{PHASE1_REMOTE_CACHE_DIR}/prestage/"
-                            ),
-                            timeout_sec=14400.0,
-                            subprocess_runner=subprocess_runner,
+                _run_ssh(
+                    pub_ip,
+                    infra.ssh_private_key_path,
+                    f"sync && sudo umount -l /mnt/media_backups/oci_volumes/{wid} 2>/dev/null || true",
+                    allowed_rcs=(0, 1),
+                    subprocess_runner=subprocess_runner,
+                )
+                if drive_archived:
+                    _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                    if rec.get("attachment_ocid"):
+                        _poll_volume_attachment_detached(
+                            oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
                         )
-
-                    handoff_completed_worker_to_drain(
-                        oci_runner,
-                        instance_ocid=inst_ocid,
-                        volume_ocid=vol_ocid,
-                        worker_ad=w_ad,
-                        worker_private_ip=w_priv,
-                        drain_ad=head_ad,
-                        drain_private_ip=head_priv,
-                        sync_fn=_vcn_sync,
-                    )
-                else:
+                    if vol_ocid:
+                        _wait_for_volume_available(oci_runner, vol_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                        oci_runner.run_json(["bv", "volume", "delete", "--volume-id", vol_ocid, "--force"])
+                    rec["state"] = "HANDED_OFF"
+                    actions.append(f"handed_off_direct_drive_and_deleted_vol:{wid}")
+                elif w_ad == head_ad and head_ocid:
                     handoff_completed_worker_to_drain(
                         oci_runner,
                         instance_ocid=inst_ocid,
@@ -1595,10 +1859,21 @@ def supervise_phase1_once(
                         drain_private_ip=head_priv,
                         drain_instance_ocid=head_ocid,
                     )
-                rec["state"] = "HANDED_OFF"
-                actions.append(f"handed_off:{wid}")
+                    rec["state"] = "HANDED_OFF"
+                    actions.append(f"handed_off_same_ad_0vpu:{wid}")
+                else:
+                    # Park cross-AD volume at 0 VPU instead of overflowing Head VM's 150 GB boot disk
+                    _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+                    if rec.get("attachment_ocid"):
+                        _poll_volume_attachment_detached(
+                            oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                        )
+                    if vol_ocid:
+                        scale_block_volume_vpu(oci_runner, vol_ocid, 0)
+                    rec["state"] = "HANDED_OFF"
+                    actions.append(f"handed_off_parked_0vpu:{wid}")
 
-    # 2. If Wave-0 p0_bootstrap is COMPLETED, launch any not-yet-launched Wave-1 Preemptible workers (<= 4)
+    # 2. If Wave-0 p0_bootstrap is COMPLETED, fan out up to `max_workers` parallel Preemptible Wave-1 workers
     p0_rec = workers.get("p0_bootstrap")
     if isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
         launched_this_tick = 0
@@ -1608,7 +1883,7 @@ def supervise_phase1_once(
             active_now = sum(
                 1 for r in workers.values() if str(r.get("state") or "").upper() in ("RUNNING", "WAITING_GATE_G")
             )
-            if active_now >= MAX_CONCURRENT_PHASE1_WORKERS:
+            if active_now >= max_workers:
                 break
             if launched_this_tick > 0:
                 sleep_fn(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
@@ -1623,6 +1898,8 @@ def supervise_phase1_once(
                     remote=remote,
                     remote_prefix=remote_prefix,
                     engine_tag=engine_tag,
+                    max_ocpu_cap=disc_cap.get("max_ocpus"),
+                    max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                     preemptible_only=preemptible_only,
                     repo_root=repo_root,
                     subprocess_runner=subprocess_runner,
@@ -1630,14 +1907,22 @@ def supervise_phase1_once(
                     sleep_fn=sleep_fn,
                     monotonic_fn=monotonic_fn,
                 )
+                if w_rec.get("discovered_spot_ocpus"):
+                    disc_cap = {
+                        "max_ocpus": int(w_rec["discovered_spot_ocpus"]),
+                        "max_mem_gbs": int(w_rec["discovered_spot_mem_gbs"]),
+                    }
+                    state["discovered_spot_cap"] = disc_cap
                 workers[wspec.worker_id] = w_rec
                 launched_this_tick += 1
-                actions.append(f"launched_wave1_preemptible:{wspec.worker_id}:{w_rec['shape']}@{w_rec['availability_domain']}")
+                actions.append(
+                    f"launched_wave1_preemptible:{wspec.worker_id}:{w_rec['shape']}@{w_rec['availability_domain']}({w_rec['ocpus']}ocpu)"
+                )
             except RuntimeError as exc:
-                actions.append(f"wave1_launch_deferred:{wspec.worker_id}:{redact_secret_text(str(exc))[:160]}")
+                actions.append(f"wave1_launch_deferred:{wspec.worker_id}:{_summarize_oci_service_error(exc)[:200]}")
 
-    # 3. Check if w1_pilot uploaded P1_tail -> run local Pod P1 Plane 1 + harvest once
-    w1_rec = workers.get("w1_pilot")
+    # 3. Check if w01_pilot (or legacy w1_pilot) uploaded P1_tail -> run local Pod P1 Plane 1 + harvest once
+    w1_rec = workers.get("w01_pilot") or workers.get("w1_pilot")
     if (
         isinstance(w1_rec, Mapping)
         and isinstance(w1_rec.get("remote_status"), Mapping)
@@ -1754,6 +2039,7 @@ def run_phase1_supervisor_loop(
     max_budget_usd: float = MAX_OCI_BUDGET_USD,
     poll_interval_sec: float = 60.0,
     max_ticks: int = 0,
+    max_parallel_spot_workers: int = MAX_CONCURRENT_PHASE1_WORKERS,
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
     remote: str = DEFAULT_RCLONE_REMOTE,
     remote_prefix: str = DEFAULT_REMOTE_PREFIX,
@@ -1786,6 +2072,7 @@ def run_phase1_supervisor_loop(
                 remote=remote,
                 remote_prefix=remote_prefix,
                 engine_tag=engine_tag,
+                max_parallel_spot_workers=max_parallel_spot_workers,
                 preemptible_only=True,
             )
             print(json.dumps({"tick": tick, **rep}, sort_keys=True), flush=True)
@@ -1810,6 +2097,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     p_sup.add_argument("--confirm-oci-budget-usd", type=float, default=MAX_OCI_BUDGET_USD)
     p_sup.add_argument("--poll-sec", type=float, default=60.0)
     p_sup.add_argument("--max-ticks", type=int, default=0)
+    p_sup.add_argument("--max-parallel-spot-workers", type=int, default=MAX_CONCURRENT_PHASE1_WORKERS)
     p_sup.add_argument("--engine-tag", default=PHASE1_ENGINE_TAG_DEFAULT)
     p_sup.add_argument("--rclone-remote", default=DEFAULT_RCLONE_REMOTE)
     ns = parser.parse_args(list(argv) if argv is not None else None)
@@ -1820,6 +2108,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
             max_budget_usd=float(ns.confirm_oci_budget_usd),
             poll_interval_sec=float(ns.poll_sec),
             max_ticks=int(ns.max_ticks),
+            max_parallel_spot_workers=int(ns.max_parallel_spot_workers),
             engine_tag=ns.engine_tag,
             remote=ns.rclone_remote,
         )

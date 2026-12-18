@@ -23,15 +23,23 @@ import pytest
 from lib._conveyor import DEFAULT_CACHE_DIR
 from lib.cohort_stager import record_pod_completed, record_pod_harvested
 from lib.hypothesis_probes import _evaluate_hp14_perf_budget
-from lib.oci_colocated_orchestrator import PILOT_PODS, assert_pilot_gate_g_locked
+from lib.oci_colocated_orchestrator import (
+    PILOT_PODS,
+    RETENTION_AFFINITY_CHAINS,
+    assert_pilot_gate_g_locked,
+    select_oci_shape_and_ad,
+)
 from lib.oci_control_plane import OciCliRunner, OciInfraManifest, OciSpendLedger, PHOENIX_ADS
 from lib.oci_phase1_runner import (
+    MAX_CONCURRENT_PHASE1_WORKERS,
     PHASE1_INTER_CANDIDATE_SLEEP_SEC,
     WAVE0_P0_SPEC,
     WAVE1_WORKER_SPECS,
     _build_bind_mount_volume_script,
     _render_chain_worker_script,
     _render_p0_bootstrap_worker_script,
+    _summarize_oci_service_error,
+    assert_only_head_is_on_demand,
     build_oci_remapped_manifest,
     build_preemptible_worker_candidates,
     launch_preemptible_phase1_worker,
@@ -128,7 +136,12 @@ def test_preemptible_only_hard_guards_reject_on_demand(phase1_tmp_dir: Path) -> 
         )
 
 
-def test_preemptible_candidates_respect_head_vm_ad1_cap_and_order() -> None:
+def test_preemptible_candidates_respect_head_vm_ad1_cap_and_4_rung_ladder() -> None:
+    assert MAX_CONCURRENT_PHASE1_WORKERS == 11
+    assert len(WAVE1_WORKER_SPECS) == 11
+    assert len(RETENTION_AFFINITY_CHAINS) == 11
+    assert all(c.preemptible is True for c in select_oci_shape_and_ad())
+
     # 1 OCPU Head VM active in PHX-AD-1 caps E5.Flex there at 12 OCPUs (1 + 12 == 13)
     active = {("JkfB:PHX-AD-1", "VM.Standard.E5.Flex"): 1}
     cands = build_preemptible_worker_candidates(
@@ -136,15 +149,159 @@ def test_preemptible_candidates_respect_head_vm_ad1_cap_and_order() -> None:
         active_ocpus_by_ad_shape=active,
         preemptible_only=True,
     )
-    assert len(cands) == 9
+    # 4 rungs x 3 shapes x 3 ADs = 36 strictly Preemptible candidates
+    assert len(cands) == 36
     assert all(c[4] is True for c in cands), "Every candidate must enforce preemptible=True"
+    # Rung 1: full-AD Spot
     assert cands[0] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-2", 13, 104, True)
     assert cands[1] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-3", 13, 104, True)
     assert cands[2] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-1", 12, 96, True)
-    # Standard3.Flex follows E5.Flex across AD-2 -> AD-3 -> AD-1
     assert cands[3][0] == "VM.Standard3.Flex"
-    assert cands[3][1] == "JkfB:PHX-AD-2"
     assert cands[6][0] == "VM.Standard.E3.Flex"
+    # Rung 2 (7 OCPU/56 GB), Rung 3 (4 OCPU/32 GB), Rung 4 (2 OCPU/16 GB)
+    assert cands[9] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-2", 7, 56, True)
+    assert cands[18] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-2", 4, 32, True)
+    assert cands[27] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-2", 2, 16, True)
+
+
+def test_assert_only_head_is_on_demand_allows_head_and_spots_rejects_compute_od() -> None:
+    def fake_ok(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _ok_proc(
+            json.dumps(
+                {
+                    "data": [
+                        {
+                            "id": "ocid1.instance.oc1.phx.head",
+                            "display-name": "vardictrust-drain_x86-head",
+                            "lifecycle-state": "RUNNING",
+                            "shape": "VM.Standard.E5.Flex",
+                            "shape-config": {"ocpus": 1.0},
+                            "freeform-tags": {"vardictrust_role": "drain_head"},
+                            "preemptible-instance-config": None,
+                        },
+                        {
+                            "id": "ocid1.instance.oc1.phx.spot1",
+                            "display-name": "vardictrust-p1-w01",
+                            "lifecycle-state": "RUNNING",
+                            "shape": "VM.Standard.E5.Flex",
+                            "shape-config": {"ocpus": 4.0},
+                            "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                            "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+                        },
+                    ]
+                }
+            )
+        )
+
+    audit = assert_only_head_is_on_demand(
+        OciCliRunner(subprocess_runner=fake_ok, dry_run=False), "ocid1.compartment.oc1..c"
+    )
+    assert audit["ok"] is True
+    assert audit["head_on_demand"] == 1
+    assert audit["preemptible_workers"] == 1
+
+    def fake_violation(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _ok_proc(
+            json.dumps(
+                {
+                    "data": [
+                        {
+                            "id": "ocid1.instance.oc1.phx.badod",
+                            "display-name": "vardictrust-p1-rogue-od",
+                            "lifecycle-state": "RUNNING",
+                            "shape": "VM.Standard.E5.Flex",
+                            "shape-config": {"ocpus": 8.0},
+                            "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                            "preemptible-instance-config": None,
+                        }
+                    ]
+                }
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="Non-Head On-Demand"):
+        assert_only_head_is_on_demand(
+            OciCliRunner(subprocess_runner=fake_violation, dry_run=False), "ocid1.compartment.oc1..c"
+        )
+
+
+def test_limit_exceeded_fast_steps_across_spot_rungs_and_preserves_verbatim_message(phase1_tmp_dir: Path) -> None:
+    err_exc = RuntimeError(
+        'OCI CLI failed (rc=1): ServiceError: {"client_version": "Oracle-PythonSDK/2.195.0", '
+        '"code": "LimitExceeded", "logging_tips": "Please run --debug", '
+        '"message": "The following service limits were exceeded: standard-trial-core-count = 8", "status": 400}'
+    )
+    summary = _summarize_oci_service_error(err_exc)
+    assert "code=LimitExceeded" in summary
+    assert "standard-trial-core-count = 8" in summary
+
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    attempted_ocpus: list[int] = []
+
+    def fake_rung_step(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "161.153.9.10", "private-ip": "10.42.1.44"}]}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            assert "--preemptible-instance-config" in cmd, "Must stay Preemptible-only across all rungs"
+            sc = json.loads(cmd[cmd.index("--shape-config") + 1])
+            oc = int(sc["ocpus"])
+            attempted_ocpus.append(oc)
+            if oc > 4:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=1,
+                    stdout="",
+                    stderr='ServiceError: {"status": 400, "code": "LimitExceeded", "message": "Requested OCPU exceeds trial cap"}',
+                )
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.spot4ocpu"}}))
+        if "bv volume create" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.vol4ocpu"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.att4", "device": "/dev/oracleoci/oraclevdb"}})
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "ssh":
+            rcmd = cmd[-1]
+            if "vardictrust_bootstrap_ok" in rcmd:
+                return _ok_proc("done\n")
+            if "BIND_MOUNT_OK" in rcmd:
+                return _ok_proc("BIND_MOUNT_OK\n")
+            if "WORKER_SERVICE_ACTIVE" in rcmd:
+                return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    rec = launch_preemptible_phase1_worker(
+        WAVE0_P0_SPEC,
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_rung_step, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        rclone_config=rclone_conf,
+        preemptible_only=True,
+        subprocess_runner=fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True, "remote_mode": "0400"},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    # Fast-stepped directly across descending OCPU tiers 13 -> 10 -> 7 -> 4 (4 probes instead of 19!)
+    assert attempted_ocpus == [13, 10, 7, 4]
+    assert rec["preemptible"] is True
+    assert rec["ocpus"] == 4
+    assert rec["memory_gbs"] == 32
+    assert rec["discovered_spot_ocpus"] == 4
+    assert rec["discovered_spot_mem_gbs"] == 32
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +336,8 @@ def test_vm_first_volume_second_placement_across_phoenix_ads(phase1_tmp_dir: Pat
                                 "availability-domain": "JkfB:PHX-AD-1",
                                 "shape": "VM.Standard.E5.Flex",
                                 "shape-config": {"ocpus": 1.0},
+                                "freeform-tags": {"vardictrust_role": "drain_head"},
+                                "preemptible-instance-config": None,
                             }
                         ]
                     }
@@ -285,7 +444,7 @@ def test_all_preemptible_exhausted_never_falls_back_to_on_demand(phase1_tmp_dir:
             preemptible_only=True,
             sleep_fn=lambda _s: None,
         )
-    assert len(launch_calls) == 9
+    assert len(launch_calls) == 36
     assert vol_calls == [], "Zero Block Volumes may be created when all Preemptible probes fail"
 
 
@@ -413,15 +572,29 @@ def test_supervise_phase1_once_recovers_preempted_worker_without_reformatting(ph
 
 
 def test_build_oci_remapped_manifest_real_manifest_and_scripts(phase1_tmp_dir: Path) -> None:
-    # Stage one synthetic P1 CRAM+CRAI locally to verify pending_p1_only filtering
+    # Stage one non-retained P1 CRAM+CRAI AND one P1->P2 retained CRAM+CRAI locally
     raw_mf = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    p1_crams = [it for it in raw_mf["items"] if it.get("pod_id") == "P1" and str(it.get("dest", "")).endswith(".cram")]
-    assert p1_crams, "Real manifest must contain P1 CRAM items"
-    staged_item = p1_crams[0]
-    staged_p = phase1_tmp_dir / "prestage" / str(staged_item["dest"])
-    staged_p.parent.mkdir(parents=True, exist_ok=True)
-    staged_p.write_bytes(b"CRAM_PLACEHOLDER")
-    Path(f"{staged_p}.crai").write_bytes(b"CRAI_PLACEHOLDER")
+    p1_non_retained = [
+        it
+        for it in raw_mf["items"]
+        if it.get("pod_id") == "P1"
+        and str(it.get("retain_until_pod") or "P1") == "P1"
+        and str(it.get("dest", "")).endswith(".cram")
+    ]
+    p1_retained_for_p2 = [
+        it
+        for it in raw_mf["items"]
+        if it.get("pod_id") == "P1" and str(it.get("retain_until_pod") or "P1") == "P2"
+    ]
+    assert p1_non_retained and p1_retained_for_p2
+    staged_item = p1_non_retained[0]
+    retained_item = p1_retained_for_p2[0]
+    for it in (staged_item, retained_item):
+        staged_p = phase1_tmp_dir / "prestage" / str(it["dest"])
+        staged_p.parent.mkdir(parents=True, exist_ok=True)
+        staged_p.write_bytes(b"CRAM_PLACEHOLDER")
+        if staged_p.name.endswith(".cram"):
+            Path(f"{staged_p}.crai").write_bytes(b"CRAI_PLACEHOLDER")
 
     remapped = build_oci_remapped_manifest(
         MANIFEST_PATH,
@@ -435,7 +608,8 @@ def test_build_oci_remapped_manifest_real_manifest_and_scripts(phase1_tmp_dir: P
         assert "scratch/g4" not in str(ref_cfg.get("fasta_path") or "")
 
     items_by_id = {it["id"]: it for it in remapped["items"]}
-    assert staged_item["id"] not in items_by_id, "Already-staged P1 CRAM+CRAI must be skipped under pending_p1_only"
+    assert staged_item["id"] not in items_by_id, "Already-staged non-retained P1 CRAM+CRAI must be skipped"
+    assert retained_item["id"] in items_by_id, "P1->P2 retained item MUST be preserved for w01_pilot P2/P3!"
     assert items_by_id["P0_HG002_CMRG_bed"]["transform_recipe"] == "STATIC_DOWNLOAD"
     assert items_by_id["P0_HG002_CMRG_bed"]["urls"] == []
     assert "source_path" not in items_by_id["P0_HG002_CMRG_bed"]
