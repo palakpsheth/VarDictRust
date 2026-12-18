@@ -513,7 +513,8 @@ def render_worker_cloud_init(
                 "EOF_VARDICTRUST_DEADMAN_UNIT",
                 "chmod 0644 /etc/systemd/system/vardictrust-deadman.service",
                 "systemctl daemon-reload",
-                "systemctl enable --now vardictrust-deadman.service",
+                "systemctl enable vardictrust-deadman.service",
+                "systemctl start --no-block vardictrust-deadman.service",
             ]
         )
 

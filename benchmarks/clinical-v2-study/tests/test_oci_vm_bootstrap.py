@@ -511,7 +511,14 @@ def test_bootcmd_deadman_opt_oci_venv_deadline_clamp_rest_fallback_and_fleet_oau
         parsed = yaml.safe_load(ci)
         assert isinstance(parsed, dict) and "bootcmd" in parsed and "packages" in parsed
         bootcmd_sh = parsed["bootcmd"][0][2]
+        assert "systemctl start --no-block vardictrust-deadman.service" in bootcmd_sh
+        assert "systemctl enable --now vardictrust-deadman.service" not in bootcmd_sh
         assert subprocess.run(["/bin/bash", "-n"], input=bootcmd_sh, text=True, capture_output=True).returncode == 0
+        parsed_clamped = yaml.safe_load(clamped_ci)
+        assert isinstance(parsed_clamped, dict) and "bootcmd" in parsed_clamped
+        clamped_bootcmd_sh = parsed_clamped["bootcmd"][0][2]
+        assert "systemctl start --no-block vardictrust-deadman.service" in clamped_bootcmd_sh
+        assert "systemctl enable --now vardictrust-deadman.service" not in clamped_bootcmd_sh
         wf_by_path = {entry["path"]: entry["content"] for entry in parsed["write_files"]}
         deadman_sh = wf_by_path["/usr/local/bin/vardictrust-oci-self-terminate.sh"]
         bootstrap_sh = wf_by_path["/usr/local/sbin/vardictrust-cloud-init-bootstrap.sh"]
