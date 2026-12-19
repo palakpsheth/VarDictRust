@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -300,7 +301,7 @@ print("VCN_RO_SYNC_OK")
             "-o",
             "ConnectTimeout=15",
             f"{ssh_user}@{str(vm_ip).strip()}",
-            "python3 -c " + json.dumps(remote_py),
+            "python3 -c " + shlex.quote(remote_py),
         ],
         input=payload_json,
         stdout=subprocess.PIPE,
@@ -381,7 +382,7 @@ def probe_items_on_head_volumes(
                 "-o",
                 "ConnectTimeout=15",
                 f"{ssh_user}@{host}",
-                "python3 -c " + json.dumps(probe_py),
+                "python3 -c " + shlex.quote(probe_py),
             ],
             input=json.dumps(valid_rels),
             stdout=subprocess.PIPE,
