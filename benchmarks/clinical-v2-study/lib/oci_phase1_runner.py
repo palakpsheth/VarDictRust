@@ -2034,6 +2034,7 @@ def launch_preemptible_phase1_worker(
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
     existing_volume_ocid: str | None = None,
     existing_volume_ad: str | None = None,
+    existing_instance_ocid: str | None = None,
     preferred_ad_override: str | None = None,
     prefer_same_ad: bool | None = None,
     max_ocpu_cap: int | None = None,
@@ -2063,49 +2064,8 @@ def launch_preemptible_phase1_worker(
             f"refusing to launch {spec.worker_id}"
         )
 
-    allowed_ads = (existing_volume_ad,) if existing_volume_ad else infra.availability_domains
-    eff_preferred_ad = existing_volume_ad or preferred_ad_override or spec.preferred_ad
-    eff_prefer_same_ad = (spec.wave >= 1 and not spec.restore_only) if prefer_same_ad is None else bool(prefer_same_ad)
-    active_usage = collect_active_ocpus_by_ad_shape(oci_runner, infra.compartment_ocid)
-    candidates = build_preemptible_worker_candidates(
-        eff_preferred_ad,
-        active_ocpus_by_ad_shape=active_usage,
-        allowed_ads=allowed_ads,
-        target_ocpus=spec.target_ocpus,
-        min_ram_gbs=spec.preferred_ram_gbs,
-        hard_min_ram_gbs=spec.min_ram_gbs,
-        max_ocpu_cap=max_ocpu_cap,
-        max_mem_cap_gbs=max_mem_cap_gbs,
-        prefer_same_ad=eff_prefer_same_ad,
-        preemptible_only=True,
-    )
-    if not candidates:
-        raise RuntimeError(
-            f"No Preemptible x86_64 candidate shapes have >=2 free OCPUs across {allowed_ads} "
-            f"(active_usage={active_usage}, max_ocpu_cap={max_ocpu_cap})"
-        )
-
-    # Budget gate before provisioning anything
-    est_hourly = compute_vm_hourly_usd(
-        candidates[0][0],
-        candidates[0][2],
-        candidates[0][3],
-        preemptible=True,
-        boot_volume_gb=PHASE1_WORKER_BOOT_GB,
-    )
-    est_usd = round(est_hourly * spec.estimated_hours, 4)
-    if not spend_ledger.can_spawn(est_usd):
-        raise RuntimeError(
-            f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
-            f"summary={spend_ledger.summary()})"
-        )
-
-    worker_ci = render_worker_cloud_init(
-        "compute_x86",
-        runtime_max_sec=spec.runtime_max_sec,
-        include_unseen_soc_containers=False,
-    )
-
+    existing_instance_id = str(existing_instance_ocid or "").strip()
+    adopted_existing_vm = False
     worker_ocid = ""
     chosen_shape = ""
     chosen_ad = ""
@@ -2115,82 +2075,170 @@ def launch_preemptible_phase1_worker(
     limit_rejected_shapes: list[tuple[str, int, int]] = []
     saw_limit_exceeded = False
 
-    for idx, (cand_shape, cand_ad, cand_ocpus, cand_mem, cand_preempt) in enumerate(candidates):
-        if cand_preempt is not True:
-            raise RuntimeError("Refusing non-preemptible launch for major compute worker")
-        if _is_emergency_halt_active(cache_root):
-            raise RuntimeError(f"Emergency halt flag detected during capacity probing for {spec.worker_id}")
-        if any(
-            (r_shape in (cand_shape, "*")) and cand_ocpus >= r_ocpus and cand_mem >= r_mem
-            for r_shape, r_ocpus, r_mem in limit_rejected_shapes
-        ):
-            continue
-        try:
-            worker_ocid = _launch_oci_vm(
-                oci_runner,
-                infra,
-                cache_root,
-                display_name=f"vardictrust-p1-{spec.worker_id}",
-                availability_domain=cand_ad,
-                shape=cand_shape,
-                ocpus=cand_ocpus,
-                memory_gbs=cand_mem,
-                image_ocid=infra.x86_64_image_ocid or DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
-                boot_volume_gb=PHASE1_WORKER_BOOT_GB,
-                cloud_init_text=worker_ci,
-                freeform_tags={
-                    "vardictrust_role": "phase1_worker",
-                    "vardictrust_worker": spec.worker_id,
-                    "vardictrust_pod": ",".join(spec.pods),
-                    "vardictrust_max_runtime_sec": str(spec.runtime_max_sec),
-                },
-                preemptible=True,
-                sleep_fn=sleep_fn,
+    if existing_instance_id:
+        inst_data = _extract_data_dict(
+            oci_runner.run_json(["compute", "instance", "get", "--instance-id", existing_instance_id])
+        )
+        inst_lc = str(inst_data.get("lifecycle-state") or "").strip().upper()
+        if inst_lc != "RUNNING":
+            raise RuntimeError(
+                f"Cannot adopt {existing_instance_id} for {spec.worker_id}: lifecycle-state={inst_lc!r} != 'RUNNING'"
             )
-            chosen_shape = cand_shape
-            chosen_ad = cand_ad
-            chosen_ocpus = cand_ocpus
-            chosen_mem = cand_mem
-            break
-        except RuntimeError as exc:
-            err_summary = _summarize_oci_service_error(exc)
-            low_err = err_summary.lower()
-            probe_errors.append(
-                f"{cand_shape}@{cand_ad}({cand_ocpus}ocpu/{cand_mem}gb,preemptible=True): {err_summary}"
+        if inst_data.get("preemptible-instance-config") is None:
+            raise RuntimeError(
+                f"Refusing non-preemptible adoption of {existing_instance_id} for {spec.worker_id}"
             )
-            is_limit = "limitexceeded" in low_err or "limit exceeded" in low_err
-            if is_limit:
-                saw_limit_exceeded = True
-                # Fail fast if OCI explicitly declares 0 preemptible quota on this tenancy
-                if "preemptible" in low_err and re.search(r"\b0\b", low_err):
-                    raise RuntimeError(
-                        f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
-                        + " | ".join(probe_errors)
-                    ) from exc
-                # Fast-step down the sizing ladder instead of repeating the same oversized tier across ADs/shapes
-                is_ad_local = any(tok in low_err for tok in ("phx-ad-", "availability domain", "availability-domain"))
-                limit_rejected_shapes.append((cand_shape if is_ad_local else "*", cand_ocpus, cand_mem))
+        chosen_ad = str(inst_data.get("availability-domain") or "").strip()
+        if existing_volume_ad and chosen_ad != existing_volume_ad:
+            raise RuntimeError(
+                f"Cannot adopt {existing_instance_id} for {spec.worker_id}: ad={chosen_ad!r} != volume ad={existing_volume_ad!r}"
+            )
+        chosen_shape = str(inst_data.get("shape") or "").strip()
+        sc = inst_data.get("shape-config") or {}
+        chosen_ocpus = int(float(sc.get("ocpus") or 0))
+        chosen_mem = int(float(sc.get("memory-in-gbs") or 0))
+        if not chosen_shape or not chosen_ad or chosen_ocpus <= 0 or chosen_mem <= 0:
+            raise RuntimeError(
+                f"Incomplete metadata on adopted instance {existing_instance_id}: "
+                f"shape={chosen_shape!r} ad={chosen_ad!r} ocpus={chosen_ocpus} mem={chosen_mem}"
+            )
+        est_hourly = compute_vm_hourly_usd(
+            chosen_shape,
+            chosen_ocpus,
+            chosen_mem,
+            preemptible=True,
+            boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+        )
+        est_usd = round(est_hourly * spec.estimated_hours, 4)
+        if not spend_ledger.can_spawn(est_usd):
+            raise RuntimeError(
+                f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
+                f"summary={spend_ledger.summary()})"
+            )
+        worker_ocid = existing_instance_id
+        adopted_existing_vm = True
+    else:
+        allowed_ads = (existing_volume_ad,) if existing_volume_ad else infra.availability_domains
+        eff_preferred_ad = existing_volume_ad or preferred_ad_override or spec.preferred_ad
+        eff_prefer_same_ad = (
+            (spec.wave >= 1 and not spec.restore_only) if prefer_same_ad is None else bool(prefer_same_ad)
+        )
+        active_usage = collect_active_ocpus_by_ad_shape(oci_runner, infra.compartment_ocid)
+        candidates = build_preemptible_worker_candidates(
+            eff_preferred_ad,
+            active_ocpus_by_ad_shape=active_usage,
+            allowed_ads=allowed_ads,
+            target_ocpus=spec.target_ocpus,
+            min_ram_gbs=spec.preferred_ram_gbs,
+            hard_min_ram_gbs=spec.min_ram_gbs,
+            max_ocpu_cap=max_ocpu_cap,
+            max_mem_cap_gbs=max_mem_cap_gbs,
+            prefer_same_ad=eff_prefer_same_ad,
+            preemptible_only=True,
+        )
+        if not candidates:
+            raise RuntimeError(
+                f"No Preemptible x86_64 candidate shapes have >=2 free OCPUs across {allowed_ads} "
+                f"(active_usage={active_usage}, max_ocpu_cap={max_ocpu_cap})"
+            )
 
-            remaining_viable = any(
-                not any(
-                    (r_shape in (cs, "*")) and co >= r_ocpus and cm >= r_mem
-                    for r_shape, r_ocpus, r_mem in limit_rejected_shapes
-                )
-                for cs, _ca, co, cm, _cp in candidates[idx + 1 :]
+        # Budget gate before provisioning anything
+        est_hourly = compute_vm_hourly_usd(
+            candidates[0][0],
+            candidates[0][2],
+            candidates[0][3],
+            preemptible=True,
+            boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+        )
+        est_usd = round(est_hourly * spec.estimated_hours, 4)
+        if not spend_ledger.can_spawn(est_usd):
+            raise RuntimeError(
+                f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
+                f"summary={spend_ledger.summary()})"
             )
-            if remaining_viable and _is_oci_capacity_or_preemptible_error(exc):
-                sleep_fn(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
+
+        worker_ci = render_worker_cloud_init(
+            "compute_x86",
+            runtime_max_sec=spec.runtime_max_sec,
+            include_unseen_soc_containers=False,
+        )
+
+        for idx, (cand_shape, cand_ad, cand_ocpus, cand_mem, cand_preempt) in enumerate(candidates):
+            if cand_preempt is not True:
+                raise RuntimeError("Refusing non-preemptible launch for major compute worker")
+            if _is_emergency_halt_active(cache_root):
+                raise RuntimeError(f"Emergency halt flag detected during capacity probing for {spec.worker_id}")
+            if any(
+                (r_shape in (cand_shape, "*")) and cand_ocpus >= r_ocpus and cand_mem >= r_mem
+                for r_shape, r_ocpus, r_mem in limit_rejected_shapes
+            ):
                 continue
+            try:
+                worker_ocid = _launch_oci_vm(
+                    oci_runner,
+                    infra,
+                    cache_root,
+                    display_name=f"vardictrust-p1-{spec.worker_id}",
+                    availability_domain=cand_ad,
+                    shape=cand_shape,
+                    ocpus=cand_ocpus,
+                    memory_gbs=cand_mem,
+                    image_ocid=infra.x86_64_image_ocid or DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
+                    boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+                    cloud_init_text=worker_ci,
+                    freeform_tags={
+                        "vardictrust_role": "phase1_worker",
+                        "vardictrust_worker": spec.worker_id,
+                        "vardictrust_pod": ",".join(spec.pods),
+                        "vardictrust_max_runtime_sec": str(spec.runtime_max_sec),
+                    },
+                    preemptible=True,
+                    sleep_fn=sleep_fn,
+                )
+                chosen_shape = cand_shape
+                chosen_ad = cand_ad
+                chosen_ocpus = cand_ocpus
+                chosen_mem = cand_mem
+                break
+            except RuntimeError as exc:
+                err_summary = _summarize_oci_service_error(exc)
+                low_err = err_summary.lower()
+                probe_errors.append(
+                    f"{cand_shape}@{cand_ad}({cand_ocpus}ocpu/{cand_mem}gb,preemptible=True): {err_summary}"
+                )
+                is_limit = "limitexceeded" in low_err or "limit exceeded" in low_err
+                if is_limit:
+                    saw_limit_exceeded = True
+                    # Fail fast if OCI explicitly declares 0 preemptible quota on this tenancy
+                    if "preemptible" in low_err and re.search(r"\b0\b", low_err):
+                        raise RuntimeError(
+                            f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
+                            + " | ".join(probe_errors)
+                        ) from exc
+                    # Fast-step down the sizing ladder instead of repeating the same oversized tier across ADs/shapes
+                    is_ad_local = any(tok in low_err for tok in ("phx-ad-", "availability domain", "availability-domain"))
+                    limit_rejected_shapes.append((cand_shape if is_ad_local else "*", cand_ocpus, cand_mem))
+
+                remaining_viable = any(
+                    not any(
+                        (r_shape in (cs, "*")) and co >= r_ocpus and cm >= r_mem
+                        for r_shape, r_ocpus, r_mem in limit_rejected_shapes
+                    )
+                    for cs, _ca, co, cm, _cp in candidates[idx + 1 :]
+                )
+                if remaining_viable and _is_oci_capacity_or_preemptible_error(exc):
+                    sleep_fn(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
+                    continue
+                raise RuntimeError(
+                    f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
+                    + " | ".join(probe_errors)
+                ) from exc
+
+        if not worker_ocid:
             raise RuntimeError(
                 f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
                 + " | ".join(probe_errors)
-            ) from exc
-
-    if not worker_ocid:
-        raise RuntimeError(
-            f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
-            + " | ".join(probe_errors)
-        )
+            )
 
     vol_ocid = existing_volume_ocid or ""
     created_new_vol = False
@@ -2375,7 +2423,7 @@ def launch_preemptible_phase1_worker(
                     _detach_volume_and_wait(oci_runner, att_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
                 except Exception:  # noqa: BLE001
                     pass
-            if worker_ocid:
+            if worker_ocid and not adopted_existing_vm:
                 try:
                     _terminate_instance_and_wait(oci_runner, worker_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
                 except Exception:  # noqa: BLE001

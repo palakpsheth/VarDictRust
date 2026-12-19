@@ -1752,4 +1752,113 @@ def test_fail_closed_push_pod_exact_ledger_keys_same_ad_drain_and_payg_caps(
     rc2_ok, rc2_spent = can_launch_rc2_under_headroom(ledger)
     assert rc2_ok is True and rc2_spent < 185.0
 
+    # 10. existing_instance_ocid adopts running Preemptible VM without launch, rejects non-Preemptible or wrong-AD
+    w00_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w00_p1_ablator")
+    adopt_mount_cmds: list[str] = []
+
+    def _make_adopt_oci(inst_payload: dict[str, Any]):
+        def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            joined = " ".join(cmd)
+            if "compute instance launch" in joined:
+                raise AssertionError("Must NOT call compute instance launch when existing_instance_ocid is provided")
+            if "list-vnics" in joined:
+                return _ok_proc(json.dumps({"data": [{"public-ip": "144.24.9.88", "private-ip": "10.42.1.88"}]}))
+            if "compute instance list" in joined:
+                return _ok_proc(json.dumps({"data": []}))
+            if "compute instance get" in joined:
+                return _ok_proc(json.dumps({"data": inst_payload}))
+            if "bv volume update" in joined:
+                return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.w00surv", "vpus-per-gb": 20}}))
+            if "bv volume get" in joined:
+                return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE", "vpus-per-gb": 20}}))
+            if "volume-attachment attach" in joined:
+                return _ok_proc(
+                    json.dumps(
+                        {"data": {"id": "ocid1.volumeattachment.oc1.phx.adopt1", "device": "/dev/oracleoci/oraclevdb"}}
+                    )
+                )
+            return _ok_proc(json.dumps({"data": {}}))
+
+        return _fake_oci
+
+    def _fake_adopt_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "BIND_MOUNT_OK" in joined:
+            adopt_mount_cmds.append(joined)
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "vardictrust_bootstrap_ok" in joined or "cloud-init status" in joined:
+            return _ok_proc("done\n")
+        if "POST_SYNC_ENV_OK" in joined:
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in joined:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    valid_adopt_vm = {
+        "id": "ocid1.instance.oc1.phx.adoptw00",
+        "lifecycle-state": "RUNNING",
+        "availability-domain": "JkfB:PHX-AD-1",
+        "shape": "VM.Standard.E3.Flex",
+        "shape-config": {"ocpus": 8.0, "memory-in-gbs": 64.0},
+        "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+    }
+    rec_adopt = launch_preemptible_phase1_worker(
+        w00_spec,
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=_make_adopt_oci(valid_adopt_vm), dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        rclone_config=rclone_conf,
+        existing_instance_ocid="ocid1.instance.oc1.phx.adoptw00",
+        existing_volume_ocid="ocid1.volume.oc1.phx.w00surv",
+        existing_volume_ad="JkfB:PHX-AD-1",
+        subprocess_runner=_fake_adopt_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rec_adopt["state"] == "RUNNING"
+    assert rec_adopt["instance_ocid"] == "ocid1.instance.oc1.phx.adoptw00"
+    assert rec_adopt["ocpus"] == 8 and rec_adopt["memory_gbs"] == 64
+    assert rec_adopt["reused_existing_volume"] is True
+    assert adopt_mount_cmds and "mkfs.ext4" not in adopt_mount_cmds[0], "Adopted volume must mount with format_ext4=False"
+
+    with pytest.raises(RuntimeError, match="non-preemptible"):
+        launch_preemptible_phase1_worker(
+            w00_spec,
+            infra=infra,
+            oci_runner=OciCliRunner(
+                subprocess_runner=_make_adopt_oci({**valid_adopt_vm, "preemptible-instance-config": None}),
+                dry_run=False,
+            ),
+            spend_ledger=ledger,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            rclone_config=rclone_conf,
+            existing_instance_ocid="ocid1.instance.oc1.phx.adoptw00",
+            existing_volume_ocid="ocid1.volume.oc1.phx.w00surv",
+            existing_volume_ad="JkfB:PHX-AD-1",
+            subprocess_runner=_fake_adopt_subproc,
+        )
+
+    with pytest.raises(RuntimeError, match="volume ad"):
+        launch_preemptible_phase1_worker(
+            w00_spec,
+            infra=infra,
+            oci_runner=OciCliRunner(
+                subprocess_runner=_make_adopt_oci({**valid_adopt_vm, "availability-domain": "JkfB:PHX-AD-2"}),
+                dry_run=False,
+            ),
+            spend_ledger=ledger,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            rclone_config=rclone_conf,
+            existing_instance_ocid="ocid1.instance.oc1.phx.adoptw00",
+            existing_volume_ocid="ocid1.volume.oc1.phx.w00surv",
+            existing_volume_ad="JkfB:PHX-AD-1",
+            subprocess_runner=_fake_adopt_subproc,
+        )
+
+
 
