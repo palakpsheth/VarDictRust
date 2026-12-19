@@ -1667,9 +1667,12 @@ PY
     if spec.run_rust_ablator_loo:
         p1_ret_json = shlex.quote(json.dumps(list(P1_RETAINED_ITEM_IDS)))
         w00_ablator_block = f"""
-write_status "RUNNING" "drive_first_restore_p1_a1_cram_and_local"
-rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 --ignore-existing "${{REMOTE}}:${{PREFIX}}/prestage/a1_cram" "$STUDY_CACHE_DIR/prestage/a1_cram" || true
-rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 --ignore-existing "${{REMOTE}}:${{PREFIX}}/prestage/a1_local" "$STUDY_CACHE_DIR/prestage/a1_local" || true
+if [ ! -f "$STUDY_CACHE_DIR/logs/.p1_drive_restored.flag" ]; then
+  write_status "RUNNING" "drive_first_restore_p1_a1_cram_and_local"
+  rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 --ignore-existing "${{REMOTE}}:${{PREFIX}}/prestage/a1_cram" "$STUDY_CACHE_DIR/prestage/a1_cram" || true
+  rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 --ignore-existing "${{REMOTE}}:${{PREFIX}}/prestage/a1_local" "$STUDY_CACHE_DIR/prestage/a1_local" || true
+  touch "$STUDY_CACHE_DIR/logs/.p1_drive_restored.flag"
+fi
 write_status "RUNNING" "plane0_p1_missing_tail"
 "$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods P1
 write_status "RUNNING" "plane1_p1"
@@ -1914,13 +1917,15 @@ os.replace(tmp, p)
 PY
 }}
 
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then write_status "FAILED" "exit_code=$rc"; fi' EXIT
+trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ]; then write_status "FAILED" "exit_code=$rc"; fi' EXIT
 
 write_status "RUNNING" "restoring_bootstrap_and_p0_static"
-rclone copyto --config "$RCLONE_CONFIG" "${{REMOTE}}:${{PREFIX}}/{PHASE1_BOOTSTRAP_ARCHIVE_REL}" "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst"
-zstd -d -f "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst" -o "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar"
-tar -xf "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar" -C "$STUDY_CACHE_DIR"
-rm -f "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst" "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar"
+if [ ! -x "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" ]; then
+  rclone copyto --config "$RCLONE_CONFIG" "${{REMOTE}}:${{PREFIX}}/{PHASE1_BOOTSTRAP_ARCHIVE_REL}" "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst"
+  zstd -d -f "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst" -o "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar"
+  tar -xf "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar" -C "$STUDY_CACHE_DIR"
+  rm -f "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar.zst" "$STUDY_CACHE_DIR/tmp/binaries_and_gate_g.tar"
+fi
 for _bin in vardictrust vardictrust-gate-g rust_ablator; do
   if [ -f "$STUDY_CACHE_DIR/cargo-target/release/$_bin" ]; then
     chmod 0755 "$STUDY_CACHE_DIR/cargo-target/release/$_bin"
@@ -1928,8 +1933,10 @@ for _bin in vardictrust vardictrust-gate-g rust_ablator; do
   fi
 done
 
-rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/prestage/static" "$STUDY_CACHE_DIR/prestage/static"
-rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/ncbi/public/refseq" "$STUDY_CACHE_DIR/ncbi/public/refseq" 2>/dev/null || true
+if [ ! -s "$STUDY_CACHE_DIR/prestage/static/ref/GRCh38.d1.vd1.fa" ] || [ ! -s "$STUDY_CACHE_DIR/prestage/static/ref/hs37d5.fa" ]; then
+  rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/prestage/static" "$STUDY_CACHE_DIR/prestage/static"
+  rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/ncbi/public/refseq" "$STUDY_CACHE_DIR/ncbi/public/refseq" 2>/dev/null || true
+fi
 "$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods P0
 
 {docker_pull_block}
