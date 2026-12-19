@@ -292,6 +292,27 @@ def test_harvest_pod_g1_g4_all_gates_pass_and_marks_ledger_harvested(
     # CheckpointLedger now unlocks COMPLETED && HARVESTED for P1
     assert is_pod_completed_and_harvested(ledger, "P1") is True
 
+    # Second call with identical cases & binary hits case_harvest_receipt.json resume-skip
+    for cid in ("strongloh_chr21_sw50", "hardclip_insv_chr7", "mre11a_amplicon_s7"):
+        assert (media_tmp_dir / "harvest_p1" / cid / "case_harvest_receipt.json").is_file()
+    import lib.golden_fixture_harvester as gh
+
+    orig_extract = gh.extract_closed_locus_bam
+    gh.extract_closed_locus_bam = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should resume-skip"))  # type: ignore[assignment]
+    try:
+        resumed = harvest_pod_goldens_and_fixtures(
+            pod_id="P1",
+            cache_dir=STUDY_CACHE_DIR,
+            cases=cases,
+            out_dir=media_tmp_dir / "harvest_p1",
+            ledger=ledger,
+            vardictrust_bin=READONLY_BIN,
+        )
+        assert resumed.all_gates_passed is True
+        assert resumed.switch50_results["strongloh_chr21_sw50"]["passed"] is True
+    finally:
+        gh.extract_closed_locus_bam = orig_extract  # type: ignore[assignment]
+
 
 def test_switch49_and_harvest_fail_closed_never_marks_harvested(
     media_tmp_dir: pathlib.Path,

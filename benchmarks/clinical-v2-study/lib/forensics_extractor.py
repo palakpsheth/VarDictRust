@@ -35,6 +35,8 @@ _CONFUSION_RATCHET = load_harness_module("confusion_ratchet")
 WGS_TERRITORY_THRESHOLD_BP = 60_000_000
 WGS_CAP_MIN_VD = 2
 WGS_CAP_MIN_AF = 0.01
+DEFAULT_WGS_MAX_PILEUP_LOCI = 2_500
+DEFAULT_WGS_MAX_MINIBAM_WINDOWS = 500
 
 FORENSICS_PARQUET_SCHEMA = pa.schema(
     [
@@ -357,6 +359,8 @@ def extract_unit_forensics_and_minibam(
     single_primer: bool = False,
     flank_bp: int = 250,
     force_wgs: bool = False,
+    wgs_max_pileup_loci: int = DEFAULT_WGS_MAX_PILEUP_LOCI,
+    wgs_max_minibam_windows: int = DEFAULT_WGS_MAX_MINIBAM_WINDOWS,
 ) -> ForensicsExtractResult:
     """
     Extract read-level forensics Parquet (ZSTD) and a coordinate-sorted indexed mini-BAM
@@ -420,6 +424,14 @@ def extract_unit_forensics_and_minibam(
         reg_keys = a_pass - b_pass
         tp_keys = a_pass & b_pass
 
+    if wgs_cap_applied and arm_a_map:
+        arm_a_contigs: set[str] = set()
+        for ctg, _, _, _ in arm_a_map:
+            arm_a_contigs.add(ctg)
+            arm_a_contigs.add(ctg[3:] if ctg.startswith("chr") else f"chr{ctg}")
+        imp_keys = {k for k in imp_keys if k[0] in arm_a_contigs}
+        reg_keys = {k for k in reg_keys if k[0] in arm_a_contigs}
+
     all_candidate_keys: set[tuple[str, int, str, str]] = (
         truth_keys | set(arm_a_map.keys()) | set(arm_b_map.keys()) | set(explicit_loci)
     )
@@ -434,8 +446,49 @@ def extract_unit_forensics_and_minibam(
     dropped_by_wgs_cap = 0
     windows_by_chrom: dict[str, list[tuple[int, int]]] = {}
 
+    surviving_keys: list[tuple[str, int, str, str]] = []
+    for key in sorted(all_candidate_keys, key=lambda x: (x[0], x[1], x[2], x[3])):
+        is_fn = key in fn_keys
+        is_imp = key in imp_keys
+        is_reg = key in reg_keys
+        is_fp = key in fp_keys
+        is_priority = is_fn or is_imp or is_reg or is_fp or (key in explicit_set)
+        if not is_priority and wgs_cap_applied:
+            src_rec = arm_b_map.get(key) or arm_a_map.get(key) or truth_map.get(key) or {}
+            vd = int(src_rec.get("vd") or 0)
+            af_val = float(src_rec.get("af") or 0.0)
+            if vd < WGS_CAP_MIN_VD and af_val < WGS_CAP_MIN_AF:
+                dropped_by_wgs_cap += 1
+                continue
+        surviving_keys.append(key)
+
+    def _wgs_priority_tier(k: tuple[str, int, str, str]) -> int:
+        if k in explicit_set or k in reg_keys:
+            return 0
+        if k in imp_keys or k in fp_keys:
+            return 1
+        if k in fn_keys:
+            return 2
+        return 3
+
+    minibam_keys: set[tuple[str, int, str, str]] | None = None
+    if wgs_cap_applied:
+        ranked_keys = sorted(
+            surviving_keys,
+            key=lambda k: (_wgs_priority_tier(k), k[0], k[1], k[2], k[3]),
+        )
+        max_loci = max(0, int(wgs_max_pileup_loci))
+        if len(ranked_keys) > max_loci:
+            dropped_by_wgs_cap += len(ranked_keys) - max_loci
+            ranked_keys = ranked_keys[:max_loci]
+        max_wins = max(0, int(wgs_max_minibam_windows))
+        minibam_keys = set(ranked_keys[:max_wins])
+        selected_keys = sorted(ranked_keys, key=lambda x: (x[0], x[1], x[2], x[3]))
+    else:
+        selected_keys = surviving_keys
+
     with pysam.AlignmentFile(str(aln_p), open_mode, **open_kwargs) as af:
-        for key in sorted(all_candidate_keys, key=lambda x: (x[0], x[1], x[2], x[3])):
+        for key in selected_keys:
             chrom, pos1, ref_a, alt_a = key
             a_rec = arm_a_map.get(key)
             b_rec = arm_b_map.get(key)
@@ -451,12 +504,6 @@ def extract_unit_forensics_and_minibam(
             vd = int(src_rec.get("vd") or 0)
             dp = int(src_rec.get("dp") or 0)
             af_val = float(src_rec.get("af") or 0.0)
-
-            # Enforce WGS Parquet cap strictly on non-priority background loci before fetch
-            if not is_priority and wgs_cap_applied:
-                if vd < WGS_CAP_MIN_VD and af_val < WGS_CAP_MIN_AF:
-                    dropped_by_wgs_cap += 1
-                    continue
 
             pileup_info = _collect_locus_pileup_forensics(
                 af,
@@ -501,12 +548,13 @@ def extract_unit_forensics_and_minibam(
             }
             records.append(row)
 
-            bam_chrom = resolve_bam_contig(af, chrom)
-            if bam_chrom is not None:
-                pos0 = max(0, pos1 - 1)
-                win_lo = max(0, pos0 - int(flank_bp))
-                win_hi = pos0 + max(1, len(ref_a)) + int(flank_bp)
-                windows_by_chrom.setdefault(bam_chrom, []).append((win_lo, win_hi))
+            if minibam_keys is None or key in minibam_keys:
+                bam_chrom = resolve_bam_contig(af, chrom)
+                if bam_chrom is not None:
+                    pos0 = max(0, pos1 - 1)
+                    win_lo = max(0, pos0 - int(flank_bp))
+                    win_hi = pos0 + max(1, len(ref_a)) + int(flank_bp)
+                    windows_by_chrom.setdefault(bam_chrom, []).append((win_lo, win_hi))
 
         # Extract reads across merged forensic windows via indexed fetch -> coordinate-sorted mini-BAM
         stem = f"{dataset_id}.{item_id}.{arm_id}"
@@ -576,6 +624,8 @@ def extract_unit_forensics_and_minibam(
 
 
 __all__ = [
+    "DEFAULT_WGS_MAX_MINIBAM_WINDOWS",
+    "DEFAULT_WGS_MAX_PILEUP_LOCI",
     "FORENSICS_PARQUET_SCHEMA",
     "WGS_CAP_MIN_AF",
     "WGS_CAP_MIN_VD",

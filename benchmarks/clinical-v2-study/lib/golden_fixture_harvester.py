@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 from typing import Any, Mapping, Sequence
 
@@ -741,9 +742,52 @@ def harvest_pod_goldens_and_fixtures(
             raise ValueError(f"Invalid HarvestCase.case_id: {case.case_id!r}")
         case_dir = harvest_dir / case.case_id
         case_dir.mkdir(parents=True, exist_ok=True)
+        mini_bam = case_dir / f"{case.case_id}.closed.bam"
+        mini_bai = Path(f"{mini_bam}.bai")
+        receipt_p = case_dir / "case_harvest_receipt.json"
+        bin_st = bin_p.stat()
+        expected_key = {
+            "bin_path": str(bin_p),
+            "bin_size": bin_st.st_size,
+            "bin_mtime": round(bin_st.st_mtime, 3),
+            "chrom": case.chrom,
+            "start0": int(case.start0),
+            "end0": int(case.end0),
+            "extra_args": [str(a) for a in case.extra_args],
+            "pad_bp": int(case.pad_bp),
+            "check_slice_equivalence": bool(case.check_slice_equivalence),
+            "check_switch50": bool(case.check_switch50),
+            "check_switch49": bool(case.check_switch49),
+        }
+        if receipt_p.is_file() and mini_bam.is_file() and mini_bai.is_file():
+            try:
+                prev_rec = json.loads(receipt_p.read_text(encoding="utf-8"))
+                prev_closure = prev_rec.get("closure_stats") or {}
+                prev_artifacts = list(prev_rec.get("artifacts") or [])
+                if (
+                    isinstance(prev_rec, Mapping)
+                    and prev_rec.get("passed") is True
+                    and prev_rec.get("key") == expected_key
+                    and int(prev_closure.get("seed_reads") or 0) > 0
+                    and all(Path(str(a.get("path") or "")).is_file() for a in prev_artifacts)
+                ):
+                    print(f"[harvest] RESUME-SKIP passed case={case.case_id}", flush=True)
+                    closure_stats_map[case.case_id] = dict(prev_closure)
+                    if isinstance(prev_rec.get("slice_result"), Mapping):
+                        slice_results[case.case_id] = dict(prev_rec["slice_result"])
+                    if isinstance(prev_rec.get("sw50_result"), Mapping):
+                        sw50_results[case.case_id] = dict(prev_rec["sw50_result"])
+                    if isinstance(prev_rec.get("sw49_result"), Mapping):
+                        sw49_results[case.case_id] = dict(prev_rec["sw49_result"])
+                    artifacts.extend(prev_artifacts)
+                    continue
+            except (OSError, ValueError, TypeError):
+                pass
+
+        err_count_before = len(errors)
+        art_idx_before = len(artifacts)
 
         # G1: 2-pass QNAME / mate / SA:Z / UMI closure
-        mini_bam = case_dir / f"{case.case_id}.closed.bam"
         c_stats = extract_closed_locus_bam(
             source_path=case.source_bam,
             out_bam=mini_bam,
@@ -833,6 +877,24 @@ def harvest_pod_goldens_and_fixtures(
                     f"{case.case_id}: Switch 49 bcftools norm FAILED (rc={sw49.returncode}, "
                     f"warnings={sw49.warning_count}: {'; '.join(sw49.warnings[:3])})"
                 )
+
+        if len(errors) == err_count_before:
+            receipt_payload = {
+                "case_id": case.case_id,
+                "passed": True,
+                "key": expected_key,
+                "closure_stats": c_stats,
+                "slice_result": slice_results.get(case.case_id),
+                "sw50_result": sw50_results.get(case.case_id),
+                "sw49_result": sw49_results.get(case.case_id),
+                "artifacts": artifacts[art_idx_before:],
+            }
+            tmp_rec = receipt_p.with_name(f".{receipt_p.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+            try:
+                tmp_rec.write_text(json.dumps(receipt_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(tmp_rec, receipt_p)
+            finally:
+                tmp_rec.unlink(missing_ok=True)
 
     all_passed = len(errors) == 0
     marked = False

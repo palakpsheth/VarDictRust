@@ -1103,3 +1103,238 @@ def test_eval_subprocesses_is_wgs_contigs_soc_wrappers_6_pairs_and_bed_g2(oci_tm
         run_pod_compute_and_harvest_live(plan_bed, ledger=zero_ledger, harvest_only=True)
     assert not is_pod_completed_and_harvested(zero_ledger, "P2")
 
+
+def test_plane1_arm_resume_skips_completed_shards_and_dmr_bed_intersection(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Plane-1 shard/arm resume skips valid outputs, re-runs corrupt/missing ones, and intersects DMR eval BED."""
+    import lib.oci_colocated_orchestrator as orch
+    from lib.caller_arms import C15_C16_METHYLATION_DMR_BED
+    from lib.oci_colocated_orchestrator import _intersect_bed_files, _is_arm_invocation_complete
+
+    # 1. Test _intersect_bed_files against C15_C16_METHYLATION_DMR_BED (chr20:58835000-58855000)
+    auto_bed = oci_tmp_dir / "auto_eval.bed"
+    auto_bed.write_text(
+        "chr1\t0\t100000\nchr20\t58840000\t58860000\nchr20\t58885000\t58895000\n",
+        encoding="utf-8",
+    )
+    dst_bed = oci_tmp_dir / "dmr_intersected.bed"
+    res_bed = _intersect_bed_files(auto_bed, C15_C16_METHYLATION_DMR_BED, dst_bed)
+    assert res_bed == dst_bed
+    assert dst_bed.read_text(encoding="utf-8").splitlines() == [
+        "chr20\t58840000\t58855000",
+        "chr20\t58885000\t58895000",
+    ]
+
+    # 2. Prepare P4b / C16-D3 manifest slice with real CRAM on disk (no chr1/chr24 re-run of completed shards)
+    p4b_slice = oci_tmp_dir / "p4b_resume.json"
+    _write_verbatim_manifest_slice(p4b_slice, {"P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001"})
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    cram_dst = oci_tmp_dir / "prestage" / "pods" / "P4b" / "C16-D3_HG005_ONT_R1041_SUP_PAW88001.cram"
+    _write_real_colo829_cram31_slice(cram_dst, ref_fa=ref_dst)
+
+    plan = build_colocated_pod_execution_plan(
+        "P4b",
+        manifest_path=p4b_slice,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_A",),
+    )
+    arm_a = [inv for inv in plan.arm_invocations if inv.arm_id == "Arm_A"][0]
+    assert len(arm_a.contig_shards) == 3
+
+    # Pre-seed shards 0 and 1 validly; leave shard 2 corrupt (truncated non-BGZF VCF, missing .tbi)
+    sh0, sh1, sh2 = arm_a.contig_shards
+    _write_real_golden_vcf_gz(sh0.out_path, max_records=3, chrom_override="chr1")
+    sh0.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+    sh0.stats_json_path.write_text('{"cpu_seconds": 1.0, "exceptions_caught": 0}\n', encoding="utf-8")
+    assert _is_arm_invocation_complete(sh0) is True
+
+    _write_real_golden_vcf_gz(sh1.out_path, max_records=3, chrom_override="chr1")
+    sh1.stats_json_path.write_text('{"cpu_seconds": 1.5, "exceptions_caught": 0}\n', encoding="utf-8")
+    assert _is_arm_invocation_complete(sh1) is True
+
+    sh2.out_path.parent.mkdir(parents=True, exist_ok=True)
+    sh2.out_path.write_bytes(b"corrupt")
+    sh2.stats_json_path.write_text('{"cpu_seconds": 0.1}\n', encoding="utf-8")
+    assert _is_arm_invocation_complete(sh2) is False
+
+    # Missing stats JSON also causes False
+    sh1_bad_stats = sh1.stats_json_path.read_text(encoding="utf-8")
+    sh1.stats_json_path.write_text("{", encoding="utf-8")
+    assert _is_arm_invocation_complete(sh1) is False
+    sh1.stats_json_path.write_text(sh1_bad_stats, encoding="utf-8")
+
+    ran_cmds: list[list[str]] = []
+    orig_run = subprocess.run
+
+    def fake_subproc_run(cmd, **kw):
+        c_list = [str(x) for x in cmd]
+        ran_cmds.append(c_list)
+        if "--stats-json" in c_list:
+            out_p = Path(c_list[c_list.index("--output") + 1])
+            st_p = Path(c_list[c_list.index("--stats-json") + 1])
+            _write_real_golden_vcf_gz(out_p, max_records=3, chrom_override="chr1")
+            st_p.write_text('{"cpu_seconds": 2.0, "exceptions_caught": 0}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        return orig_run(c_list, **kw)
+
+    monkeypatch.setattr(orch.subprocess, "run", fake_subproc_run)
+    resume_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "resume_ledger.jsonl")
+    run_pod_compute_and_harvest_live(
+        plan,
+        ledger=resume_ledger,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_run,
+        compute_only=True,
+    )
+
+    # Default arm runner skipped sh0 & sh1 and ran ONLY sh2!
+    ran_outputs = [c[c.index("--output") + 1] for c in ran_cmds if "--stats-json" in c]
+    assert ran_outputs == [str(sh2.out_path)]
+    assert _is_arm_invocation_complete(arm_a) is True
+    assert json.loads(arm_a.stats_json_path.read_text(encoding="utf-8"))["cpu_seconds"] == pytest.approx(4.5)
+
+    # Second run when all shards AND merged output exist skips BOTH shard calls and bcftools concat!
+    ran_cmds.clear()
+    merge_calls: list[Path] = []
+    orig_merge = orch._merge_wgs_shard_vcfs
+
+    def spy_merge(*a, **kw):
+        merge_calls.append(a[1])
+        return orig_merge(*a, **kw)
+
+    monkeypatch.setattr(orch, "_merge_wgs_shard_vcfs", spy_merge)
+    run_pod_compute_and_harvest_live(
+        plan,
+        ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "resume_ledger2.jsonl"),
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_run,
+        compute_only=True,
+    )
+    assert [c for c in ran_cmds if "--stats-json" in c] == []
+    assert merge_calls == []
+
+    # Third run: pod-level COMPLETED resume skips Plane 1 & eval completely when arm_runner & eval_subprocess_runner are None
+    ran_cmds.clear()
+    pod_skip_res = run_pod_compute_and_harvest_live(
+        plan,
+        ledger=resume_ledger,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=None,
+        compute_only=True,
+    )
+    assert pod_skip_res["completed_recorded"] is True
+    assert pod_skip_res["executed_arms"] == 0
+    assert ran_cmds == []
+
+
+def test_stratum3_eval_bed_filter_longread_harvest_presets_and_preemption_cap(
+    oci_tmp_dir: Path,
+) -> None:
+    """Verify _filter_bed_to_contigs, long-read harvest presets/pad/cap, and MAX_PREEMPTION_RECOVERIES == 12."""
+    from lib.oci_colocated_orchestrator import _filter_bed_to_contigs
+    from lib.oci_phase1_runner import MAX_PREEMPTION_RECOVERIES
+
+    assert MAX_PREEMPTION_RECOVERIES == 12
+
+    # 1. _filter_bed_to_contigs scopes 22-autosome BED strictly to stratum3 (chr1, chr21, chr22)
+    full_bed = oci_tmp_dir / "full22.bed"
+    full_bed.write_text(
+        "\n".join(f"chr{i}\t0\t10000" for i in range(1, 23)) + "\n",
+        encoding="utf-8",
+    )
+    stratum_bed = _filter_bed_to_contigs(
+        full_bed,
+        ("chr1", "chr21", "chr22"),
+        oci_tmp_dir / "stratum3.bed",
+    )
+    assert stratum_bed == oci_tmp_dir / "stratum3.bed"
+    assert stratum_bed.read_text(encoding="utf-8").splitlines() == [
+        "chr1\t0\t10000",
+        "chr21\t0\t10000",
+        "chr22\t0\t10000",
+    ]
+    # Note: stratum3 Arm_A in P4b has arm_shard_contigs == ('chr1', 'chr21', 'chr22')
+    p4b_mf = oci_tmp_dir / "p4b_stratum.json"
+    _write_verbatim_manifest_slice(p4b_mf, {"P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001"})
+    plan_p4b = build_colocated_pod_execution_plan(
+        "P4b",
+        manifest_path=p4b_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+    )
+    assert plan_p4b.evaluation_units[0].arm_shard_contigs["Arm_A"] == ("chr1", "chr21", "chr22")
+    assert len(plan_p4b.evaluation_units[0].arm_shard_contigs["Arm_B2"]) == 24
+
+    # 2. _derive_default_harvest_cases routes C16 (--preset ont) & C15 (--preset hifi) with pad_bp=25000
+    lr_cases = _derive_default_harvest_cases(plan_p4b)
+    assert len(lr_cases) == 1
+    assert lr_cases[0].extra_args == ("--preset", "ont")
+    assert lr_cases[0].pad_bp == 25_000
+
+    p3_mf = oci_tmp_dir / "p3_hifi_harvest.json"
+    _write_verbatim_manifest_slice(p3_mf, {"P3_C15D1_HG002_Revio_HiFi_48x"})
+    plan_p3_lr = build_colocated_pod_execution_plan(
+        "P3",
+        manifest_path=p3_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+    )
+    p3_cases = _derive_default_harvest_cases(plan_p3_lr)
+    assert len(p3_cases) == 1
+    assert p3_cases[0].extra_args == ("--preset", "hifi")
+    assert p3_cases[0].pad_bp == 25_000
+
+    # 3. _derive_default_harvest_cases caps default harvest to <=2 representative alignments per (dataset_id, has_bed)
+    full_mf = json.loads(Path(DEFAULT_MANIFEST).read_text(encoding="utf-8"))
+    c06d4_4items = [
+        dict(it)
+        for it in full_mf["items"]
+        if it.get("pod_id") == "P1"
+        and str(it.get("dataset_id") or "") == "C06-D4"
+        and str(it.get("dest") or "").endswith(".cram")
+        and not str(it.get("dest") or "").startswith("a1_cram/C06-D4_MPN_SRR154615")
+    ][:4]
+    assert len(c06d4_4items) == 4
+    p1_cap_mf = oci_tmp_dir / "p1_cap.json"
+    p1_cap_mf.write_text(
+        json.dumps(
+            {
+                "schema_version": full_mf["schema_version"],
+                "description": full_mf["description"],
+                "min_free_gb": full_mf["min_free_gb"],
+                "min_avail_mem_gb": full_mf["min_avail_mem_gb"],
+                "blackout_window_local": dict(full_mf["blackout_window_local"]),
+                "prebake_pods": list(full_mf["prebake_pods"]),
+                "references": json.loads(json.dumps(full_mf["references"])),
+                "items": c06d4_4items,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    plan_cap = build_colocated_pod_execution_plan(
+        "P1",
+        manifest_path=p1_cap_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+    )
+    capped_cases = _derive_default_harvest_cases(plan_cap)
+    assert len(capped_cases) == 2
+
+
+
+

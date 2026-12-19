@@ -436,3 +436,80 @@ def test_build_igv_html_report_max_exemplars_25_and_xss_escaping(
     assert html_txt.count('class="exemplar-card"') == 25
     assert "<script>alert('xss')</script>" not in html_txt
     assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;" in html_txt
+
+
+def test_forensics_extractor_wgs_scopes_arm_a_contigs_and_priority_caps_loci_and_windows(
+    media_tmp_dir: pathlib.Path,
+) -> None:
+    """
+    Verify on WGS (>60 Mb):
+    1. Arm_A IMP/REG comparisons are scoped strictly to contigs present in Arm_A (zero fake chr2 IMPs
+       when 3-contig Arm_A omits chr2).
+    2. `wgs_max_pileup_loci` and `wgs_max_minibam_windows` keep REG/IMP/FP/FN priority loci ahead of TP.
+    """
+    assert BAM_STRONGLOH_T.is_file() and FA_HG1K.is_file()
+    wgs_bed = media_tmp_dir / "wgs_multi.bed"
+    wgs_bed.write_text("21\t10900000\t48000000\twgs_chr21\n2\t1\t40000000\twgs_chr2\n", encoding="utf-8")
+
+    # Arm_A only called contig "21", whereas truth + Arm_B include real loci on "21" plus uncalled contig "2"
+    truth_vcf = _write_minimal_vcf(
+        media_tmp_dir / "truth_multi.vcf",
+        "21",
+        48129895,
+        [
+            ("21", 11004987, "T", "C", "PASS", "SNV", 20, 10, 0.50),  # REG
+            ("21", 11023618, "T", "C", "PASS", "SNV", 20, 10, 0.50),  # IMP
+            ("21", 11027188, "G", "C", "PASS", "SNV", 20, 10, 0.50),  # TP
+            ("21", 11005010, "A", "G", "PASS", "SNV", 20, 0, 0.0),    # FN
+            ("2", 10000, "A", "G", "PASS", "SNV", 20, 10, 0.50),       # Truth TP on uncalled contig "2"
+        ],
+    )
+    arm_a_vcf = _write_minimal_vcf(
+        media_tmp_dir / "arm_a_chr21_only.vcf",
+        "21",
+        48129895,
+        [
+            ("21", 11004987, "T", "C", "PASS", "SNV", 20, 10, 0.50),
+            ("21", 11023618, "T", "C", "v2", "SNV", 20, 10, 0.50),
+            ("21", 11027188, "G", "C", "PASS", "SNV", 20, 10, 0.50),
+        ],
+    )
+    arm_b_vcf = _write_minimal_vcf(
+        media_tmp_dir / "arm_b_multi.vcf",
+        "21",
+        48129895,
+        [
+            ("21", 11004987, "T", "C", "v2", "SNV", 20, 10, 0.50),    # REG
+            ("21", 11023618, "T", "C", "PASS", "SNV", 20, 10, 0.50),  # IMP
+            ("21", 11027188, "G", "C", "PASS", "SNV", 20, 10, 0.50),  # TP
+            ("21", 11033264, "T", "TA", "PASS", "Insertion", 20, 10, 0.50),  # FP
+            ("2", 10000, "A", "G", "PASS", "SNV", 20, 10, 0.50),       # TP on "2" - MUST NOT be misclassified as IMP!
+        ],
+    )
+
+    res = extract_unit_forensics_and_minibam(
+        alignment_path=BAM_STRONGLOH_T,
+        ref_fa=FA_HG1K,
+        eval_bed=wgs_bed,
+        out_dir=media_tmp_dir / "forensics_wgs_cap",
+        dataset_id="C01-D2",
+        item_id="StrongLOH_wgs",
+        arm_id="Arm_B1",
+        arm_a_vcf=arm_a_vcf,
+        arm_b_vcf=arm_b_vcf,
+        truth_vcf=truth_vcf,
+        flank_bp=50,
+        wgs_max_pileup_loci=4,
+        wgs_max_minibam_windows=2,
+    )
+    assert res.wgs_cap_applied is True
+    assert res.dropped_by_wgs_cap >= 2
+    assert res.loci_total == 4
+    by_key = {(r["chrom"], int(r["pos"])): r for r in res.records}
+    # Tier-0 REG, Tier-1 IMP/FP, Tier-2 FN beat Tier-3 TP (including fake-IMP-avoided contig "2" TP)
+    assert ("2", 10000) not in by_key
+    assert by_key[("21", 11004987)]["is_reg"] is True
+    assert by_key[("21", 11023618)]["is_imp"] is True
+    assert by_key[("21", 11033264)]["is_fp"] is True
+    assert by_key[("21", 11005010)]["is_fn"] is True
+

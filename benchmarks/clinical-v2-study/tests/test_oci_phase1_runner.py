@@ -1483,8 +1483,11 @@ def test_fail_closed_push_pod_exact_ledger_keys_same_ad_drain_and_payg_caps(
     assert launch_attempts == []
     assert any("spawns_halted" in a for a in rep_guard_halt["actions"])
 
-    # 5. preemption_recoveries >= 3 transitions to FAILED + 0-VPU park (zero infinite respawn),
+    # 5. preemption_recoveries >= MAX_PREEMPTION_RECOVERIES (12) transitions to FAILED + 0-VPU park (zero infinite respawn),
     #    and failed setup on reused volume rolls back 20 -> 0 VPU in finally!
+    from lib.oci_phase1_runner import MAX_PREEMPTION_RECOVERIES
+
+    assert MAX_PREEMPTION_RECOVERIES == 12
     save_phase1_state(
         state_p,
         {
@@ -1502,7 +1505,7 @@ def test_fail_closed_push_pod_exact_ledger_keys_same_ad_drain_and_payg_caps(
                     "attachment_ocid": "ocid1.volumeattachment.oc1.phx.att3",
                     "availability_domain": "JkfB:PHX-AD-3",
                     "state": "RUNNING",
-                    "preemption_recoveries": 3,
+                    "preemption_recoveries": MAX_PREEMPTION_RECOVERIES,
                 }
             },
         },
@@ -1521,7 +1524,7 @@ def test_fail_closed_push_pod_exact_ledger_keys_same_ad_drain_and_payg_caps(
         if "bv volume get" in joined:
             return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
         if "compute instance launch" in joined:
-            raise AssertionError("Must NOT respawn worker with preemption_recoveries >= 3")
+            raise AssertionError(f"Must NOT respawn worker with preemption_recoveries >= {MAX_PREEMPTION_RECOVERIES}")
         return _ok_proc(json.dumps({"data": []}))
 
     rep_cap3 = supervise_phase1_once(

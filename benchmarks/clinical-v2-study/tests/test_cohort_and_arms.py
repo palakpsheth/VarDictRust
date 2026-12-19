@@ -1238,3 +1238,101 @@ def test_is_wgs_only_contig_expansion_hs37d5_naming_and_selective_5_dataset_arm_
         assert [s.contig for s in by_arm["Arm_A"].contig_shards] == ["chr1", "chr21", "chr22"]
         assert [s.contig for s in by_arm["Arm_B1"].contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
 
+
+def test_long_read_methylation_decoupled_into_scoped_dmr_subarm_and_modkit(
+    media_tmp_cache: pathlib.Path,
+    live_manifest: dict,
+) -> None:
+    """
+    Verify `--methylation` is decoupled from 24-contig WGS Arm_B2 / Arm_B2_cal onto
+    scoped <=20 kb DMR BED `SubArm_methylation` and `Arm_SoC_ont-modkit`.
+    """
+    from lib.caller_arms import C15_C16_METHYLATION_DMR_BED, GRCH38_PRIMARY_CONTIGS
+
+    assert C15_C16_METHYLATION_DMR_BED.is_file()
+    dmr_intervals: list[tuple[str, int, int]] = []
+    for raw in C15_C16_METHYLATION_DMR_BED.read_text(encoding="utf-8").splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        cols = ln.split("\t")
+        assert len(cols) >= 4
+        s0, e0 = int(cols[1]), int(cols[2])
+        assert e0 - s0 == 20_000, f"DMR interval must be <= 20 kb to avoid MAX_STACK_CPGS=1024 overflow: {ln}"
+        dmr_intervals.append((cols[0], s0, e0))
+
+    total_bp = sum(e0 - s0 for _, s0, e0 in dmr_intervals)
+    assert len(dmr_intervals) == 15
+    assert total_bp == 300_000 and total_bp <= 2_000_000
+
+    by_ctg: dict[str, list[tuple[int, int]]] = {}
+    for ctg, s0, e0 in dmr_intervals:
+        by_ctg.setdefault(ctg, []).append((s0, e0))
+    for ctg, spans in by_ctg.items():
+        spans.sort()
+        for prev, nxt in zip(spans, spans[1:]):
+            assert nxt[0] - prev[1] >= 25_000, f"DMR intervals on {ctg} too close: {prev} vs {nxt}"
+
+    rows = {r.dataset_id: r for r in load_claims_matrix(MATRIX_PATH)}
+    refs = live_manifest["references"]
+
+    for lr_ds in ("C16-D3", "C15-D1", "HPC-9a"):
+        items = [
+            it
+            for it in resolve_cohort_items(rows[lr_ds], live_manifest)
+            if str(it.get("dest", "")).endswith((".cram", ".bam"))
+        ][:2]
+        invs = build_arm_invocations(
+            rows[lr_ds],
+            items,
+            READONLY_BIN,
+            media_tmp_cache,
+            refs,
+            include_subarms=True,
+        )
+        b2_list = [i for i in invs if i.arm_id in ("Arm_B2", "Arm_B2_cal")]
+        assert len(b2_list) >= 2
+        for inv in b2_list:
+            assert [s.contig for s in inv.contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
+            assert "--methylation" not in inv.argv
+            for sh in inv.contig_shards:
+                assert "--methylation" not in sh.argv
+
+        meth_invs = [i for i in invs if i.arm_id == "SubArm_methylation"]
+        assert len(meth_invs) >= 1
+        for minv in meth_invs:
+            assert len(minv.contig_shards) == 0
+            assert "--methylation" in minv.argv
+            assert "-R" not in minv.argv
+            assert minv.argv[-1] == str(C15_C16_METHYLATION_DMR_BED)
+
+        # Also selectable when include_subarms=False + explicit arms_filter=("SubArm_methylation",)
+        filtered_meth = build_arm_invocations(
+            rows[lr_ds],
+            items,
+            READONLY_BIN,
+            media_tmp_cache,
+            refs,
+            include_subarms=False,
+            arms_filter=("SubArm_methylation",),
+        )
+        assert len(filtered_meth) == len(meth_invs)
+
+    # C16-D3 Arm_SoC_ont-modkit must receive the scoped DMR BED, never chr1:1-248956422
+    c16d3_items = resolve_cohort_items(rows["C16-D3"], live_manifest)[:1]
+    modkit_invs = build_arm_invocations(
+        rows["C16-D3"],
+        c16d3_items,
+        READONLY_BIN,
+        media_tmp_cache,
+        refs,
+        include_subarms=False,
+        arms_filter=("Arm_SoC",),
+    )
+    assert len(modkit_invs) == 1
+    mk = modkit_invs[0]
+    assert mk.arm_id == "Arm_SoC_ont-modkit"
+    assert "--bed" in mk.argv and mk.argv[mk.argv.index("--bed") + 1] == str(C15_C16_METHYLATION_DMR_BED)
+    assert "--region" not in mk.argv
+
+

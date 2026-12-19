@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import json
 import math
@@ -64,6 +64,7 @@ from lib._conveyor import (  # noqa: E402
 )
 from lib.caller_arms import (  # noqa: E402
     ArmInvocation,
+    C15_C16_METHYLATION_DMR_BED,
     DEFAULT_CONTIG_SPAN_BY_REF,
     WGS_LIBRARY_PREPS,
     _resolve_bed_path,
@@ -390,6 +391,7 @@ class EvaluationUnitSpec:
     arm_stats_jsons: dict[str, Path]
     arm_modes: dict[str, str]
     arm_notes: dict[str, str]
+    arm_shard_contigs: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1645,6 +1647,10 @@ def build_colocated_pod_execution_plan(
             acc["arm_stats_jsons"][inv.arm_id] = inv.stats_json_path
             acc["arm_modes"][inv.arm_id] = inv.mode
             acc["arm_notes"][inv.arm_id] = inv.notes
+            if inv.contig_shards:
+                acc.setdefault("arm_shard_contigs", {})[inv.arm_id] = tuple(
+                    sh.contig for sh in inv.contig_shards if sh.contig
+                )
 
     soc_requested_by_filter = True
     if arms_filter is not None:
@@ -1853,27 +1859,47 @@ def _derive_harvest_window_for_item(
     return chrom, 1_000_000, 1_150_000
 
 
-def _derive_default_harvest_cases(plan: ColocatedPodExecutionPlan) -> list[HarvestCase]:
+def _derive_default_harvest_cases(
+    plan: ColocatedPodExecutionPlan,
+    *,
+    max_items_per_dataset: int = 2,
+) -> list[HarvestCase]:
     """Derive deterministic G1-G4 HarvestCase entries from item `bed_path` or non-empty `idxstats` contigs."""
     _, prestage_dir = resolve_cache_paths(plan.cache_dir)
     cases: list[HarvestCase] = []
+    seen_per_group: dict[tuple[str, bool], int] = {}
+    eff_threads = min(8, max(2, os.cpu_count() or 2))
     for it in plan.pod_items:
         dest_s = str(it.get("dest") or "")
         if not dest_s.endswith((".cram", ".bam")):
             continue
+        ds_id = str(it.get("dataset_id") or "")
+        raw_bed = it.get("bed_path")
+        raw_id_orig = str(it.get("id") or "")
+        if ds_id == "C06-D4" and (
+            dest_s.startswith(C06D4_PRJNA754686_DEST_PREFIX) or "SRR154615" in raw_id_orig
+        ):
+            raw_bed = str(C06D4_MOESM10_BED)
+        gkey = (ds_id, bool(raw_bed))
+        if max_items_per_dataset > 0 and seen_per_group.get(gkey, 0) >= max_items_per_dataset:
+            continue
+        seen_per_group[gkey] = seen_per_group.get(gkey, 0) + 1
         aln_path = _resolve_dest_under_prestage(dest_s, prestage_dir)
         ref_id = str(it.get("ref_fasta_id") or "GRCh38.d1.vd1")
         ref_cfg = plan.remapped_references.get(ref_id) or {}
         ref_fa = Path(str(ref_cfg.get("fasta_path") or (prestage_dir / "static" / "ref" / "GRCh38.d1.vd1.fa")))
-        raw_bed = it.get("bed_path")
-        raw_id_orig = str(it.get("id") or "")
-        if str(it.get("dataset_id") or "") == "C06-D4" and (
-            dest_s.startswith(C06D4_PRJNA754686_DEST_PREFIX) or "SRR154615" in raw_id_orig
-        ):
-            raw_bed = str(C06D4_MOESM10_BED)
         bed_path = _resolve_bed_path(str(raw_bed) if raw_bed else None, prestage_dir)
         chrom, start0, end0 = _derive_harvest_window_for_item(aln_path, ref_fa, ref_id, bed_path)
-        raw_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(it.get("id") or aln_path.stem))
+        raw_id = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_id_orig or aln_path.stem)
+        if ds_id.startswith(("C15", "HPC-8")):
+            case_extra: tuple[str, ...] = ("--preset", "hifi")
+            case_pad = 25_000
+        elif ds_id.startswith(("C16", "HPC-9")):
+            case_extra = ("--preset", "ont")
+            case_pad = 25_000
+        else:
+            case_extra = ("--compat=off",)
+            case_pad = 500
         cases.append(
             HarvestCase(
                 case_id=raw_id,
@@ -1884,12 +1910,165 @@ def _derive_default_harvest_cases(plan: ColocatedPodExecutionPlan) -> list[Harve
                 end0=end0,
                 sample_name=str(it.get("sample_name") or raw_id),
                 region=f"{chrom}:{start0 + 1}-{end0}",
+                extra_args=case_extra,
+                pad_bp=case_pad,
                 check_slice_equivalence=True,
-                check_switch50=(str(it.get("dataset_id") or "").startswith("C12")),
+                check_switch50=ds_id.startswith("C12"),
                 check_switch49=True,
+                threads=eff_threads,
             )
         )
     return cases
+
+
+def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
+    """Return True iff `inv` has non-empty, valid outputs, expected index, and stats JSON on disk."""
+    if inv.expected_unsupported:
+        return False
+    try:
+        stats_p = inv.stats_json_path
+        if not (stats_p.is_file() and stats_p.stat().st_size > 2):
+            return False
+        stats_obj = json.loads(stats_p.read_text(encoding="utf-8"))
+        if not isinstance(stats_obj, Mapping):
+            return False
+
+        out_p = inv.out_path
+        if inv.mode == "soc_local" and out_p.is_dir():
+            return any(p.is_file() and p.stat().st_size > 0 for p in out_p.rglob("*"))
+
+        if not (out_p.is_file() and out_p.stat().st_size > 0):
+            return False
+        if out_p.name.endswith((".vcf.gz", ".bgz")):
+            if out_p.stat().st_size < 28:
+                return False
+            with open(out_p, "rb") as fh:
+                if fh.read(2) != b"\x1f\x8b":
+                    return False
+            if "--csi" in inv.argv:
+                csi_p = Path(f"{out_p}.csi")
+                if not (csi_p.is_file() and csi_p.stat().st_size > 0):
+                    return False
+            elif "--tbi" in inv.argv or "--index" in inv.argv or bool(inv.contig_shards):
+                tbi_p = Path(f"{out_p}.tbi")
+                if not (tbi_p.is_file() and tbi_p.stat().st_size > 0):
+                    return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _intersect_bed_files(a_bed: Path, b_bed: Path, dst_bed: Path) -> Path:
+    """Intersect two 0-based BED files and merge overlapping intervals atomically into `dst_bed`."""
+
+    def _read_intervals(bed_p: Path) -> dict[str, list[tuple[int, int]]]:
+        by_chr: dict[str, list[tuple[int, int]]] = {}
+        with open(bed_p, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if not ln or ln.startswith(("#", "track ", "browser ")):
+                    continue
+                cols = ln.split("\t")
+                if len(cols) < 3:
+                    continue
+                try:
+                    s0, e0 = int(cols[1]), int(cols[2])
+                except ValueError:
+                    continue
+                if e0 <= s0:
+                    continue
+                by_chr.setdefault(cols[0], []).append((s0, e0))
+        merged_chr: dict[str, list[tuple[int, int]]] = {}
+        for ctg, spans in by_chr.items():
+            spans.sort()
+            merged: list[tuple[int, int]] = []
+            for s0, e0 in spans:
+                if merged and s0 <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], e0))
+                else:
+                    merged.append((s0, e0))
+            merged_chr[ctg] = merged
+        return merged_chr
+
+    ivs_a = _read_intervals(a_bed)
+    ivs_b = _read_intervals(b_bed)
+    out_lines: list[str] = []
+    for ctg, b_spans in ivs_b.items():
+        a_spans = ivs_a.get(ctg)
+        if not a_spans:
+            continue
+        ia = ib = 0
+        ctg_merged: list[tuple[int, int]] = []
+        while ia < len(a_spans) and ib < len(b_spans):
+            as0, ae0 = a_spans[ia]
+            bs0, be0 = b_spans[ib]
+            lo = max(as0, bs0)
+            hi = min(ae0, be0)
+            if hi > lo:
+                if ctg_merged and lo <= ctg_merged[-1][1]:
+                    ctg_merged[-1] = (ctg_merged[-1][0], max(ctg_merged[-1][1], hi))
+                else:
+                    ctg_merged.append((lo, hi))
+            if ae0 < be0:
+                ia += 1
+            else:
+                ib += 1
+        for s0, e0 in ctg_merged:
+            out_lines.append(f"{ctg}\t{s0}\t{e0}\n")
+
+    if not out_lines:
+        return b_bed
+    dst_bed.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_bed.with_name(f".{dst_bed.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        tmp.write_text("".join(out_lines), encoding="utf-8")
+        os.replace(tmp, dst_bed)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dst_bed
+
+
+def _filter_bed_to_contigs(
+    src_bed: Path,
+    allowed_contigs: Sequence[str],
+    dst_bed: Path,
+) -> Path:
+    """Filter `src_bed` atomically to `allowed_contigs` when strictly narrower than `src_bed`."""
+    exact_set = {str(c).strip() for c in allowed_contigs if str(c).strip()}
+    if not exact_set or not src_bed.is_file():
+        return src_bed
+    toggled_set = exact_set | {
+        (c[3:] if c.startswith("chr") else f"chr{c}") for c in exact_set
+    }
+    total_rows = 0
+    exact_lines: list[str] = []
+    toggled_lines: list[str] = []
+    with open(src_bed, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            ln = raw.strip()
+            if not ln or ln.startswith(("#", "track ", "browser ")):
+                continue
+            cols = ln.split("\t")
+            if len(cols) < 3:
+                continue
+            total_rows += 1
+            ctg = cols[0]
+            out_ln = ln + "\n"
+            if ctg in exact_set:
+                exact_lines.append(out_ln)
+            if ctg in toggled_set:
+                toggled_lines.append(out_ln)
+    chosen = exact_lines if exact_lines else toggled_lines
+    if not chosen or len(chosen) >= total_rows:
+        return src_bed
+    dst_bed.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_bed.with_name(f".{dst_bed.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        tmp.write_text("".join(chosen), encoding="utf-8")
+        os.replace(tmp, dst_bed)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dst_bed
 
 
 def _merge_wgs_shard_vcfs(
@@ -2118,13 +2297,18 @@ def _evaluate_and_extract_unit(
     study_root: Path,
     env: Mapping[str, str],
     eval_runner: Callable[..., subprocess.CompletedProcess[str]],
-    eval_threads: int = 2,
+    eval_threads: int | None = None,
 ) -> dict[str, Any]:
     """
     Run serialized `rtg vcfeval` + `aardvark v1.3.0` (`compare` + optional `phase-compare`),
     then invoke `evaluate_unit_arms` and `extract_unit_forensics_and_minibam` into
     `results_dir/<claim_id>/`.
     """
+    eff_eval_threads = (
+        max(1, int(eval_threads))
+        if eval_threads is not None
+        else min(16, max(2, os.cpu_count() or 2))
+    )
     claim_out_dir = validate_media_backups_path(results_dir / ev_unit.claim_id, label="claim_results_dir")
     claim_out_dir.mkdir(parents=True, exist_ok=True)
     eval_bed_path = _ensure_autosome_eval_bed(
@@ -2153,9 +2337,43 @@ def _evaluate_and_extract_unit(
 
         stem = f"{ev_unit.dataset_id}.{ev_unit.item_id}.{arm_id}"
         summary_tsv = claim_out_dir / f"{stem}.summary.tsv"
+        phase_tsv = claim_out_dir / f"{stem}.phase_summary.tsv"
         rtg_dir = claim_out_dir / "rtg" / stem
         av_dir = claim_out_dir / "aardvark" / stem
         av_phase_dir = claim_out_dir / "aardvark_phase" / stem
+
+        phase_needed = bool(ev_unit.enable_phase_compare and can_run_aardvark and truth_vcf_gz is not None)
+        if (
+            eval_runner is subprocess.run
+            and summary_tsv.is_file()
+            and summary_tsv.stat().st_size > 0
+            and summary_tsv.stat().st_mtime >= arm_vcf.stat().st_mtime
+            and (not phase_needed or (phase_tsv.is_file() and phase_tsv.stat().st_size > 0))
+        ):
+            print(f"[eval] RESUME-SKIP complete arm={arm_id} item={ev_unit.item_id}", flush=True)
+            summary_tsvs.append(str(summary_tsv))
+            evaluated_arms += 1
+            continue
+
+        arm_eval_bed_path = eval_bed_path
+        if (
+            arm_id == "SubArm_methylation"
+            and not is_grch37_ref(ev_unit.ref_fasta_id)
+            and C15_C16_METHYLATION_DMR_BED.is_file()
+        ):
+            arm_eval_bed_path = _intersect_bed_files(
+                eval_bed_path,
+                C15_C16_METHYLATION_DMR_BED,
+                prep_dir / f"{stem}.dmr_eval.bed",
+            )
+        elif ev_unit.is_wgs:
+            sh_ctgs = ev_unit.arm_shard_contigs.get(arm_id, ())
+            if 0 < len(sh_ctgs) < 22:
+                arm_eval_bed_path = _filter_bed_to_contigs(
+                    eval_bed_path,
+                    sh_ctgs,
+                    prep_dir / f"{stem}.stratum_eval.bed",
+                )
 
         rtg_used: Path | None = None
         av_tsv_used: Path | None = None
@@ -2202,11 +2420,11 @@ def _evaluate_and_extract_unit(
                         "-t",
                         str(sdf_path),
                         "-e",
-                        str(eval_bed_path),
+                        str(arm_eval_bed_path),
                         "-o",
                         str(rtg_dir),
                         "--threads",
-                        str(max(1, int(eval_threads))),
+                        str(eff_eval_threads),
                     ]
                     if ev_unit.paired_somatic:
                         rtg_cmd.append("--squash-ploidy")
@@ -2229,11 +2447,11 @@ def _evaluate_and_extract_unit(
                     "--query-vcf",
                     str(query_for_eval),
                     "--regions",
-                    str(eval_bed_path),
+                    str(arm_eval_bed_path),
                     "--output-dir",
                     str(av_dir),
                     "--threads",
-                    str(max(1, int(eval_threads))),
+                    str(eff_eval_threads),
                     "--compare-label",
                     f"{ev_unit.dataset_id}.{arm_id}",
                 ]
@@ -2267,7 +2485,7 @@ def _evaluate_and_extract_unit(
                     "--query-vcf",
                     str(phase_query),
                     "--regions",
-                    str(eval_bed_path),
+                    str(arm_eval_bed_path),
                     "--max-window-length",
                     "2500000" if ev_unit.is_wgs else "300",
                     "--output-dir",
@@ -2293,7 +2511,7 @@ def _evaluate_and_extract_unit(
         eval_res = evaluate_unit_arms(
             ev_unit.cohort,
             arm_inv_stub,
-            eval_bed=eval_bed_path,
+            eval_bed=arm_eval_bed_path,
             out_dir=claim_out_dir,
             truth_vcf=truth_vcf_gz,
             ref_fa=ev_unit.ref_fasta_path if ev_unit.ref_fasta_path.is_file() else None,
@@ -2322,6 +2540,25 @@ def _evaluate_and_extract_unit(
                 if p.is_file() and p.name.endswith((".vcf", ".vcf.gz", ".bgz"))
             ][:1]
         for f_arm_id in primary_forensics_arms:
+            f_stem = f"{ev_unit.dataset_id}.{ev_unit.item_id}.{f_arm_id}"
+            pq_p = claim_out_dir / f"{f_stem}.forensics.parquet"
+            mb_p = claim_out_dir / f"{f_stem}.forensics.minibam.bam"
+            bai_p = Path(f"{mb_p}.bai")
+            arm_b_p = ev_unit.arm_vcfs[f_arm_id]
+            if (
+                eval_runner is subprocess.run
+                and pq_p.is_file()
+                and pq_p.stat().st_size > 0
+                and mb_p.is_file()
+                and bai_p.is_file()
+                and pq_p.stat().st_mtime >= arm_b_p.stat().st_mtime
+            ):
+                print(
+                    f"[forensics] RESUME-SKIP complete arm={f_arm_id} item={ev_unit.item_id}",
+                    flush=True,
+                )
+                forensics_files.append(str(pq_p))
+                continue
             f_res = extract_unit_forensics_and_minibam(
                 ev_unit.alignment_path,
                 ev_unit.ref_fasta_path,
@@ -2430,6 +2667,12 @@ def run_pod_compute_and_harvest_live(
     last_arm_stderr: dict[tuple[str, str, str | None], str] = {}
 
     def _default_arm_runner(inv: ArmInvocation) -> int:
+        if _is_arm_invocation_complete(inv):
+            print(
+                f"[arm_runner] RESUME-SKIP complete arm={inv.arm_id} item={inv.item_id} shard={inv.contig}",
+                flush=True,
+            )
+            return 0
         inv.out_path.parent.mkdir(parents=True, exist_ok=True)
         inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(inv.argv, env=tool_env, capture_output=True, text=True, check=False)
@@ -2450,8 +2693,24 @@ def run_pod_compute_and_harvest_live(
     executed_unseen_soc = 0
     unseen_soc_canary_receipt: dict[str, Any] | None = None
     eval_receipts: list[dict[str, Any]] = []
+    summary_path = plan.results_dir / f"pod_{plan.pod_id}_plane1_summary.json"
 
-    if not harvest_only:
+    if (
+        not harvest_only
+        and arm_runner is None
+        and eval_subprocess_runner is None
+        and _is_pod_completed_in_ledger(ledger, plan.pod_id)
+        and summary_path.is_file()
+    ):
+        print(f"[compute-pod] RESUME-SKIP already COMPLETED pod={plan.pod_id}", flush=True)
+        try:
+            prev_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            if isinstance(prev_summary, Mapping):
+                eval_receipts = list(prev_summary.get("evaluation_receipts") or [])
+                unseen_soc_canary_receipt = prev_summary.get("unseen_soc_canary")
+        except (OSError, ValueError):
+            pass
+    elif not harvest_only:
         expected_staged = [
             _resolve_dest_under_prestage(str(it["dest"]), prestage_dir)
             for it in plan.pod_items
@@ -2483,6 +2742,9 @@ def run_pod_compute_and_harvest_live(
             if not inv.argv or inv.mode == "soc_published":
                 continue
             if inv.contig_shards:
+                all_shards_preexisting = (arm_runner is None) and all(
+                    _is_arm_invocation_complete(sh) for sh in inv.contig_shards
+                )
                 for sh in inv.contig_shards:
                     rc = int(exec_fn(sh))
                     executed_arms += 1
@@ -2496,9 +2758,24 @@ def run_pod_compute_and_harvest_live(
                             f"failed with exit code {rc}{err_suffix}"
                         )
                 if not inv.expected_unsupported:
-                    if inv.out_path.name.endswith((".vcf.gz", ".bgz")):
-                        _merge_wgs_shard_vcfs(inv.contig_shards, inv.out_path, env=tool_env, runner=eval_runner)
-                    _merge_wgs_shard_stats_json(inv.contig_shards, inv.stats_json_path)
+                    newest_shard_mtime = max(
+                        (sh.out_path.stat().st_mtime for sh in inv.contig_shards if sh.out_path.is_file()),
+                        default=0.0,
+                    )
+                    skip_merge = (
+                        all_shards_preexisting
+                        and _is_arm_invocation_complete(inv)
+                        and inv.out_path.stat().st_mtime >= newest_shard_mtime
+                    )
+                    if skip_merge:
+                        print(
+                            f"[arm_runner] RESUME-SKIP merge arm={inv.arm_id} item={inv.item_id}",
+                            flush=True,
+                        )
+                    else:
+                        if inv.out_path.name.endswith((".vcf.gz", ".bgz")):
+                            _merge_wgs_shard_vcfs(inv.contig_shards, inv.out_path, env=tool_env, runner=eval_runner)
+                        _merge_wgs_shard_stats_json(inv.contig_shards, inv.stats_json_path)
             else:
                 rc = int(exec_fn(inv))
                 executed_arms += 1
@@ -2601,7 +2878,6 @@ def run_pod_compute_and_harvest_live(
             )
             eval_receipts.append(ev_rec)
 
-        summary_path = plan.results_dir / f"pod_{plan.pod_id}_plane1_summary.json"
         summary_payload = {
             "pod_id": plan.pod_id,
             "engine_tag": plan.engine_tag,
@@ -2616,32 +2892,41 @@ def run_pod_compute_and_harvest_live(
         record_pod_completed(ledger, plan.pod_id)
 
     harvest_manifest_path: str | None = None
+    harvest_mf_file = plan.goldens_out_dir / "harvest_manifest.json"
     if not compute_only:
-        cases = list(harvest_cases) if harvest_cases is not None else _derive_default_harvest_cases(plan)
-        if not cases:
-            raise RuntimeError(f"Pod {plan.pod_id} resolved 0 alignment cases for G1-G4 golden harvest")
-        h_manifest = harvest_pod_goldens_and_fixtures(
-            plan.pod_id,
-            plan.cache_dir,
-            cases=cases,
-            out_dir=plan.goldens_out_dir,
-            ledger=None,
-            vardictrust_bin=plan.vardictrust_bin,
-            strict=True,
-        )
-        zero_seed_cases = [
-            cid
-            for cid, cstats in (h_manifest.closure_stats or {}).items()
-            if isinstance(cstats, Mapping) and int(cstats.get("seed_reads") or 0) <= 0
-        ]
-        if zero_seed_cases:
-            raise RuntimeError(
-                f"Pod {plan.pod_id} G2 harvest FAILED: seed_reads == 0 on case(s) {zero_seed_cases} "
-                "(refusing vacuous 0==0 slice equivalence and refusing HARVESTED ledger marker)"
+        if (
+            harvest_cases is None
+            and _is_pod_harvested_in_ledger(ledger, plan.pod_id)
+            and harvest_mf_file.is_file()
+        ):
+            print(f"[compute-pod] RESUME-SKIP already HARVESTED pod={plan.pod_id}", flush=True)
+            harvest_manifest_path = str(harvest_mf_file)
+        else:
+            cases = list(harvest_cases) if harvest_cases is not None else _derive_default_harvest_cases(plan)
+            if not cases:
+                raise RuntimeError(f"Pod {plan.pod_id} resolved 0 alignment cases for G1-G4 golden harvest")
+            h_manifest = harvest_pod_goldens_and_fixtures(
+                plan.pod_id,
+                plan.cache_dir,
+                cases=cases,
+                out_dir=plan.goldens_out_dir,
+                ledger=None,
+                vardictrust_bin=plan.vardictrust_bin,
+                strict=True,
             )
-        if h_manifest.all_gates_passed and not _is_pod_harvested_in_ledger(ledger, plan.pod_id):
-            record_pod_harvested(ledger, plan.pod_id)
-        harvest_manifest_path = str(h_manifest.manifest_path)
+            zero_seed_cases = [
+                cid
+                for cid, cstats in (h_manifest.closure_stats or {}).items()
+                if isinstance(cstats, Mapping) and int(cstats.get("seed_reads") or 0) <= 0
+            ]
+            if zero_seed_cases:
+                raise RuntimeError(
+                    f"Pod {plan.pod_id} G2 harvest FAILED: seed_reads == 0 on case(s) {zero_seed_cases} "
+                    "(refusing vacuous 0==0 slice equivalence and refusing HARVESTED ledger marker)"
+                )
+            if h_manifest.all_gates_passed and not _is_pod_harvested_in_ledger(ledger, plan.pod_id):
+                record_pod_harvested(ledger, plan.pod_id)
+            harvest_manifest_path = str(h_manifest.manifest_path)
 
     return {
         "pod_id": plan.pod_id,

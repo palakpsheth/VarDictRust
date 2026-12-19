@@ -136,7 +136,7 @@ PHASE1_REMOTE_REPO_STUDY_DIR: str = f"{PHASE1_REMOTE_CACHE_DIR}/repo/benchmarks/
 PHASE1_BOOTSTRAP_ARCHIVE_REL: str = "_oci_bootstrap/binaries_and_gate_g.tar.zst"
 PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
 MAX_CONCURRENT_PHASE1_WORKERS: int = 16
-MAX_PREEMPTION_RECOVERIES: int = 3
+MAX_PREEMPTION_RECOVERIES: int = 12
 RC2_HEADROOM_GATE_USD: float = 185.0
 DISCOVERED_SPOT_CAP_TTL_SEC: float = 1800.0
 ZERO_SPEND_GUARD_INTERVAL_SEC: float = 1800.0
@@ -1723,8 +1723,9 @@ PY
     if spec.priority_anchor_item_ids:
         anchor_json = shlex.quote(json.dumps(list(spec.priority_anchor_item_ids)))
         priority_anchor_block = f"""
-write_status "RUNNING" "uploading_c03d1_priority_anchor_to_drive"
-"$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" "$REMOTE" "$PREFIX" "$RCLONE_CONFIG" {anchor_json} <<'PY'
+if [ ! -f "$STUDY_CACHE_DIR/logs/c03d1_anchor_uploaded.flag" ]; then
+  write_status "RUNNING" "uploading_c03d1_priority_anchor_to_drive"
+  "$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" "$REMOTE" "$PREFIX" "$RCLONE_CONFIG" {anchor_json} <<'PY'
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 mf_p, cache_s, rem, pfx, conf, ids_raw = sys.argv[1:7]
@@ -1764,6 +1765,7 @@ for it in mf.get("items") or []:
 if all_ok:
     (Path(cache_s) / "logs" / "c03d1_anchor_uploaded.flag").touch()
 PY
+fi
 """
 
     p1_tail_upload_block = ""
@@ -3019,7 +3021,7 @@ def supervise_phase1_once(
         pub_ip = str(rec.get("public_ip") or "")
 
         # Retry PREEMPTED_AWAITING_CAPACITY workers only when spawns_allowed, active_now < max_workers,
-        # and preemption_recoveries < MAX_PREEMPTION_RECOVERIES (3).
+        # and preemption_recoveries < MAX_PREEMPTION_RECOVERIES (12).
         if w_state == "PREEMPTED_AWAITING_CAPACITY":
             recoveries = int(rec.get("preemption_recoveries", 0))
             if recoveries >= MAX_PREEMPTION_RECOVERIES:

@@ -40,6 +40,9 @@ BGZF_VCF_SUFFIXES: tuple[str, ...] = (".vcf.gz", ".bgz")
 ENGINE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ARM_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 DEFAULT_BASELINE_SEED_ARMS: tuple[str, ...] = ("Arm_A", "Arm_SoC")
+C15_C16_METHYLATION_DMR_BED: Path = (
+    STUDY_DIR / "config" / "truth" / "c15_c16_methylation_dmr_grch38.bed"
+)
 
 # Reference contig-1 lengths for default unmasked WGS -R <chr>:1-<len> spans
 DEFAULT_CONTIG_SPAN_BY_REF: dict[str, str] = {
@@ -955,8 +958,15 @@ def build_arm_invocations(
             is_wgs_sv_arm_a: bool = False,
             shard_spans: list[tuple[str, str]] | None = None,
             shard_ext: str = out_ext,
+            bed_path_override: Path | None = None,
         ) -> ArmInvocation:
-            eff_spans = shard_spans if (bed_path is None and explicit_region is None) else None
+            eff_bed = bed_path_override if bed_path_override is not None else bed_path
+            eff_bed8 = (
+                validate_bed8_for_amplicon(eff_bed)
+                if bed_path_override is not None
+                else bed8_valid
+            )
+            eff_spans = shard_spans if (eff_bed is None and explicit_region is None) else None
             if eff_spans and len(eff_spans) >= 2:
                 shards: list[ArmInvocation] = []
                 for ctg, ctg_span in eff_spans:
@@ -1050,9 +1060,9 @@ def build_arm_invocations(
                 stats_json_path=stats_file,
                 compat=compat,
                 preset=preset,
-                bed_path=bed_path,
-                bed8_valid=bed8_valid,
-                region=single_region if bed_path is None else None,
+                bed_path=eff_bed,
+                bed8_valid=eff_bed8,
+                region=single_region if eff_bed is None else None,
                 amplicon_spec=amplicon_spec,
                 single_primer=single_primer,
                 splice_mode=splice_mode,
@@ -1149,8 +1159,6 @@ def build_arm_invocations(
             available_presets=available_presets,
         )
         b2_extra = list(base_extra)
-        if is_long_read:
-            b2_extra.append("--methylation")
         invocations.append(
             _make_invocation(
                 arm_id="Arm_B2",
@@ -1316,12 +1324,56 @@ def build_arm_invocations(
                         )
                     )
 
+        if is_long_read and (
+            include_subarms
+            or (
+                allowed_arms is not None
+                and ("SubArm_methylation" in allowed_arms or "SubArms" in allowed_arms)
+            )
+        ):
+            dmr_bed_override = (
+                C15_C16_METHYLATION_DMR_BED
+                if (
+                    bed_path is None
+                    and explicit_region is None
+                    and not is_grch37_ref(ref_id)
+                    and C15_C16_METHYLATION_DMR_BED.is_file()
+                )
+                else None
+            )
+            invocations.append(
+                _make_invocation(
+                    arm_id="SubArm_methylation",
+                    exec_bin=bin_p,
+                    out_file=out_base / f"{item_id}.SubArm_methylation{out_ext}",
+                    stats_file=stats_base / f"{item_id}.SubArm_methylation.stats.json",
+                    compat=None if b2_preset is not None else "off",
+                    preset=b2_preset,
+                    index_kind="tbi",
+                    extra_args=[*base_extra, "--methylation"],
+                    notes="Scoped <=2Mb DMR + CpG-island cis-CpG methylation sub-arm (<=20kb intervals avoiding MAX_STACK_CPGS=1024 overflow)",
+                    shard_spans=None,
+                    bed_path_override=dmr_bed_override,
+                )
+            )
+
         # 8. Published-first Arm SoC descriptor (<= 2 Mb-only local external callers wired to soc_local_wrappers)
         local_soc = SOC_LOCAL_2MB_CALLERS.get(cohort.dataset_id) or SOC_LOCAL_2MB_CALLERS.get(cohort.claim_id)
         if local_soc is not None:
             tool_name, soc_note = local_soc
             soc_out = local_soc_output_path(soc_base, item_id, tool_name)
             soc_stats = stats_base / f"{item_id}.Arm_SoC_{tool_name}.stats.json"
+            soc_bed = (
+                C15_C16_METHYLATION_DMR_BED
+                if (
+                    tool_name == "ont-modkit"
+                    and bed_path is None
+                    and explicit_region is None
+                    and not is_grch37_ref(ref_id)
+                    and C15_C16_METHYLATION_DMR_BED.is_file()
+                )
+                else bed_path
+            )
             soc_argv = build_local_soc_wrapper_argv(
                 tool_name=tool_name,
                 bam_spec=bam_spec,
@@ -1329,8 +1381,8 @@ def build_arm_invocations(
                 out_path=soc_out,
                 stats_json_path=soc_stats,
                 dataset_id=cohort.dataset_id,
-                bed_path=bed_path,
-                region=region if bed_path is None else None,
+                bed_path=soc_bed,
+                region=region if soc_bed is None else None,
                 paired=bool(item.get("paired", True)),
                 cut_site=str(item.get("crispr_cut_site") or "") or None if is_crispr else None,
                 flank=str(item.get("crispr_flank") or "") or None if is_crispr else None,
