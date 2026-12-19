@@ -56,7 +56,7 @@ def test_cloud_init_tmpfs_under_media_backups_instance_principal_and_40m_oauth(o
     assert validate_media_backups_path(REMOTE_TMPFS_RCLONE_CONF, label="remote_tmpfs_conf") == Path(REMOTE_TMPFS_RCLONE_CONF)
     assert DEFAULT_OAUTH_REFRESH_INTERVAL_SEC == 2400.0
     assert MAX_OAUTH_REFRESH_INTERVAL_SEC == 2700.0
-    assert MAX_WORKER_DEADMAN_SEC == 86400
+    assert MAX_WORKER_DEADMAN_SEC == 259200
     assert PINNED_OCI_CONTAINER_IMAGES == {
         "deepsomatic": "google/deepsomatic:1.11.0",
         "clairs": "hkubal/clairs:v0.4.1",
@@ -98,7 +98,9 @@ def test_cloud_init_tmpfs_under_media_backups_instance_principal_and_40m_oauth(o
         assert isinstance(parsed_x86, dict) and "mounts" in parsed_x86 and "write_files" in parsed_x86 and "runcmd" in parsed_x86
         assert "bzip2" in parsed_x86["packages"] and "unzip" in parsed_x86["packages"]
 
-    # Opt-out of unseen SoC containers
+    # Opt-out of unseen SoC containers & 72h dead-man max cap
+    x86_72h = render_worker_cloud_init("compute_x86", runtime_max_sec=259200)
+    assert "RuntimeMaxSec=259200" in x86_72h
     x86_no_soc = render_worker_cloud_init("compute_x86", runtime_max_sec=43200, include_unseen_soc_containers=False)
     assert "google/deepsomatic:1.11.0" not in x86_no_soc
     assert "hkubal/clairs:v0.4.1" not in x86_no_soc
@@ -106,7 +108,7 @@ def test_cloud_init_tmpfs_under_media_backups_instance_principal_and_40m_oauth(o
 
     # Dead-man guardrails & path validation
     with pytest.raises(ValueError):
-        render_worker_cloud_init("compute_x86", runtime_max_sec=86401)
+        render_worker_cloud_init("compute_x86", runtime_max_sec=259201)
     with pytest.raises(ValueError):
         render_worker_cloud_init("compute_x86", runtime_max_sec=0)
     with pytest.raises(ValueError):

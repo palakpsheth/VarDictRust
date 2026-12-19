@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Zero-Secret Cloud-Init Renderer (RAM `tmpfs` Under `/mnt/media_backups/`), Instance-Principal
-`RuntimeMaxSec <= 86400` Dead-Man Self-Terminator, Full `compute_x86` / `drain_a1` Toolchains,
+`RuntimeMaxSec <= 259200` Dead-Man Self-Terminator, Full `compute_x86` / `drain_a1` Toolchains,
 Atomic `0400` SSH Stdin OAuth+Ledger Pusher, and Persistent `40m` Home-Host `systemd --user`
 Unit Generator for the VarDictRust clinical-v2-study.
 
@@ -14,7 +14,7 @@ Security & operational invariants:
   `mv -f` inside the mounted `tmpfs`, never exposing tokens on `argv` or in return receipts.
 - Configures paid `compute_x86` workers with `vardictrust-deadman.service` calling
   `oci compute instance terminate --auth instance_principal --preserve-boot-volume false --force`
-  at `RuntimeMaxSec <= 86400`, full `Plane 1` toolchains (`env/study-cli-tools.yml`,
+  at `RuntimeMaxSec <= 259200`, full `Plane 1` toolchains (`env/study-cli-tools.yml`,
   `env/study-clair3.yml`, `pyproject.toml`, `uv.lock`, Docker `data-root` on Block Volume,
   `aardvark` symlink, `VarDictJava`, `SKIP_BLACKOUT=1`), and Always-Free `drain_a1` with
   `rclone=1.76.0`, `samtools=1.24`, and `aarch64` `vardictrust` (zero `RuntimeMaxSec`).
@@ -69,7 +69,7 @@ REMOTE_PEER_LEDGERS_DIR: str = "/mnt/media_backups/vardictrust-clinical-v2-study
 
 DEFAULT_OAUTH_REFRESH_INTERVAL_SEC: float = 2400.0
 MAX_OAUTH_REFRESH_INTERVAL_SEC: float = 2700.0
-MAX_WORKER_DEADMAN_SEC: int = 86400
+MAX_WORKER_DEADMAN_SEC: int = 259200
 MAX_DRAIN_X86_DEADMAN_SEC: int = 7 * 86400
 TMPFS_SIZE_MIB: int = 16
 OCI_INSTANCE_METADATA_MAX_BYTES: int = 32_000
@@ -381,7 +381,7 @@ def render_worker_cloud_init(
     Render zero-secret `#cloud-config` user-data for either:
     - `compute_x86`: ephemeral paid `x86_64` worker with `/etc/fstab` `16 MiB` RAM `tmpfs` at
       `/mnt/media_backups/.../xdg_config/rclone`, `bootcmd:`-armed Instance-Principal
-      `vardictrust-deadman.service` (`RuntimeMaxSec <= 86400` clamped to `hard_deadline_utc`),
+      `vardictrust-deadman.service` (`RuntimeMaxSec <= 259200` clamped to `hard_deadline_utc`),
       boot-disk `/opt/vardictrust/oci-venv` (symlinked at `$CACHE/oci-venv` pre-mount),
       Docker `data-root` on Block Volume, full `Plane 1` toolchains, and `usermod -aG docker ubuntu`.
     - `drain_a1`: Always-Free `aarch64` `A1.Flex` Drive drain & cross-arch node with RAM `tmpfs`,
