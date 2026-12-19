@@ -634,5 +634,31 @@ def test_all_cloud_init_roles_fit_oci_32kb_metadata_cap():
             render_worker_cloud_init("drain_a1", runtime_max_sec=0)
 
 
+def test_drain_daemon_unit_start_limit_in_unit_and_cli_without_pysam():
+    import subprocess
+    import sys
+    from pathlib import Path
+    from lib.oci_vm_bootstrap import OPT_OCI_VENV_DIR, render_drain_daemon_systemd_unit
+
+    unit_text = render_drain_daemon_systemd_unit()
+    assert_cloud_init_has_no_secrets(unit_text)
+    unit_sec, _, svc_sec = unit_text.partition("[Service]")
+    assert "StartLimitIntervalSec=0" in unit_sec
+    assert "StartLimitIntervalSec=0" not in svc_sec
+    assert f"Environment=PATH={OPT_OCI_VENV_DIR}/bin:" in svc_sec
+
+    study_dir = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys; sys.modules['pysam'] = None; import lib.oci_burst_cli; print('IMPORT_OK')"],
+        cwd=str(study_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    assert "IMPORT_OK" in proc.stdout
+
+
+
 
 

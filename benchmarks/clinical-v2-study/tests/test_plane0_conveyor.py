@@ -3451,6 +3451,110 @@ class TestPlane0Conveyor(unittest.TestCase):
                     sleep_mock.assert_not_called()
                     self.assertEqual(summary["completed"], 1)
 
+    def test_20_cloud_burst_auto_thread_plan_and_cli_overrides(self):
+        # 1. Local default (VARDICTRUST_CLOUD_BURST unset) keeps legacy 4 threads / 12 GiB
+        clean_env = {k: v for k, v in os.environ.items() if k != "VARDICTRUST_CLOUD_BURST"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            local_plan = self.mod.resolve_worker_thread_plan()
+            self.assertEqual(local_plan.threads, 4)
+            self.assertEqual(local_plan.mem_gib, 12)
+            self.assertEqual(local_plan.align_threads, 4)
+
+        # 2. Cloud burst auto-scales to os.cpu_count() & MemTotal
+        with mock.patch.dict(os.environ, {"VARDICTRUST_CLOUD_BURST": "1"}, clear=False):
+            with mock.patch.object(self.mod.os, "cpu_count", return_value=16), mock.patch.object(
+                self.mod, "read_mem_total_gib", return_value=64
+            ):
+                cloud_plan = self.mod.resolve_worker_thread_plan()
+                self.assertEqual(cloud_plan.threads, 16)
+                self.assertEqual(cloud_plan.mem_gib, 64)
+                self.assertEqual(cloud_plan.align_threads, 14)
+
+            # Explicit override beats auto-detection
+            override_plan = self.mod.resolve_worker_thread_plan(threads=24, mem_gib=96)
+            self.assertEqual(override_plan.threads, 24)
+            self.assertEqual(override_plan.mem_gib, 96)
+            self.assertEqual(override_plan.align_threads, 22)
+
+        # 3. CLI parser & cmd_start omit --threads/--mem-gib unless specified, and forward when given
+        args_default = self.mod.build_parser().parse_args(["start"])
+        self.assertIsNone(args_default.threads)
+        self.assertIsNone(args_default.mem_gib)
+        args_scaled = self.mod.build_parser().parse_args(["run-worker", "--threads", "16", "--mem-gib", "64"])
+        self.assertEqual(args_scaled.threads, 16)
+        self.assertEqual(args_scaled.mem_gib, 64)
+
+        cache_cli = self.td_path / "thread_cli_cache"
+        mf_cli = cache_cli / "manifest.json"
+        mf_cli.parent.mkdir(parents=True, exist_ok=True)
+        mf_cli.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "min_free_gb": 0.001,
+                    "min_avail_mem_gb": 0.01,
+                    "prebake_pods": ["P1"],
+                    "references": {},
+                    "items": [
+                        {
+                            "id": "P1_thread_scale_item",
+                            "pod_id": "P1",
+                            "dataset_id": "C02-D1",
+                            "retain_until_pod": "P1",
+                            "transform_recipe": "INPLACE_SYMLINK",
+                            "source_path": str(self.l861q_bam),
+                            "dest": "a1_local/thread_test.bam",
+                            "est_dest_bytes": 0,
+                            "est_tmp_bytes": 0,
+                            "est_duration_sec": 1,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        seen_plans = []
+        orig_exec = self.mod._execute_item
+
+        def capture_exec(**kwargs):
+            seen_plans.append(kwargs.get("thread_plan"))
+            return orig_exec(**kwargs)
+
+        clear_qos = self.mod.StudyNetworkQoSBudget(
+            tier="unthrottled",
+            download_mb_s=500,
+            upload_kib_s=500_000,
+            rclone_bwlimit="off",
+            max_connections=8,
+            rclone_transfers=4,
+            rclone_checkers=8,
+            rclone_tpslimit=10.0,
+            samtools_threads=4,
+            defer_heavy_io=False,
+            reason="ok",
+        )
+        with mock.patch.dict(os.environ, {"VARDICTRUST_CLOUD_BURST": "1"}, clear=False):
+            with mock.patch.object(self.mod.os, "cpu_count", return_value=16), mock.patch.object(
+                self.mod, "read_mem_total_gib", return_value=64
+            ), mock.patch.object(
+                self.mod, "wait_for_media_qos_clear", return_value=clear_qos
+            ), mock.patch.object(
+                self.mod, "_execute_item", side_effect=capture_exec
+            ):
+                res = self.mod.run_conveyor_worker(
+                    cache_dir=cache_cli,
+                    manifest_path=mf_cli,
+                    min_free_gb=0.001,
+                    min_avail_mem_gb=0.01,
+                    pods=["P1"],
+                )
+        self.assertEqual(res["completed"], 1)
+        self.assertEqual(len(seen_plans), 1)
+        self.assertEqual(seen_plans[0].align_threads, 14)
+        status_doc = json.loads((cache_cli / "prestage" / "plane0_status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status_doc["threads"], 16)
+        self.assertEqual(status_doc["align_threads"], 14)
+
 
 if __name__ == "__main__":
     unittest.main()

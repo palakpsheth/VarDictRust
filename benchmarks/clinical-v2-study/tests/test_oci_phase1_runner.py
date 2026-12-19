@@ -1861,4 +1861,163 @@ def test_fail_closed_push_pod_exact_ledger_keys_same_ad_drain_and_payg_caps(
         )
 
 
+def test_restore_only_scoped_manifest_and_drive_readiness_gate(phase1_tmp_dir: Path) -> None:
+    from lib.oci_phase1_runner import build_phase2_rerun_worker_specs, load_phase1_state
+
+    # 1. Scoped manifest + --compute-only on w12..w22 vs unscoped Phase-2 reruns + --threads "$(nproc)"
+    w12_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w12_soc_colo829_ilmn")
+    w18_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w18_arma_c08d4")
+    for sp in (w12_spec, w18_spec):
+        sh = _render_chain_worker_script(sp, "vardictrust_gdrive", "clinical-v2-study")
+        assert "manifest_worker_scoped.json" in sh
+        assert "--compute-only" in sh
+        syn = subprocess.run(["bash", "-n"], input=sh, text=True, capture_output=True, check=False)
+        assert syn.returncode == 0, f"bash -n failed for {sp.worker_id}: {syn.stderr}"
+
+    w01_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w01_pilot")
+    w01_sh = _render_chain_worker_script(w01_spec, "vardictrust_gdrive", "clinical-v2-study")
+    assert '--threads "$(nproc)"' in w01_sh
+
+    p2_spec = build_phase2_rerun_worker_specs("v2.0.0-rc1")[0]
+    p2_sh = _render_chain_worker_script(p2_spec, "vardictrust_gdrive", "clinical-v2-study", engine_tag="v2.0.0-rc1")
+    assert "manifest_worker_scoped.json" not in p2_sh
+    assert "--compute-only" not in p2_sh
+
+    # 2. Drive readiness gate holds w12 with awaiting_drive_drain + 300s negative cache until .cram+.crai exist on Drive
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text('[vardictrust_gdrive]\ntype = drive\ntoken = {"expiry":"2099-01-01T00:00:00Z"}\n', encoding="utf-8")
+
+    # Mark prerequisite Core workers completed/handed off so w12_soc_colo829_ilmn is the first eligible queued worker
+    pre_workers = {
+        "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED", "pods": ["P0"]},
+    }
+    for sp in WAVE1_WORKER_SPECS:
+        if not sp.restore_only:
+            pre_workers[sp.worker_id] = {
+                "worker_id": sp.worker_id,
+                "state": "HANDED_OFF",
+                "pods": list(sp.pods),
+            }
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.head1",
+                "availability_domain": "JkfB:PHX-AD-1",
+                "public_ip": "144.24.2.245",
+                "private_ip": "10.42.1.60",
+                "shape": "VM.Standard.A1.Flex",
+            },
+            "workers": pre_workers,
+        },
+    )
+
+    drive_ready = {"ok": False}
+    lsjson_calls: list[str] = []
+    launched_wids: list[str] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "144.24.9.91", "private-ip": "10.42.1.91"}]}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "RUNNING"}}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            launched_wids.append(cmd[cmd.index("--display-name") + 1])
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.instance.oc1.phx.{len(launched_wids)}"}}))
+        if "bv volume create" in joined:
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.volume.oc1.phx.{len(launched_wids)}"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps({"data": {"id": f"ocid1.volumeattachment.oc1.phx.{len(launched_wids)}", "device": "/dev/oracleoci/oraclevdb"}})
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "lsjson" in joined:
+            lsjson_calls.append(str(cmd[-1]))
+            if not drive_ready["ok"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="object not found")
+            return _ok_proc(json.dumps({"Name": Path(str(cmd[-1])).name, "Size": 1048576, "IsDir": False}))
+        if "vardictrust_bootstrap_ok" in joined or "cloud-init status" in joined:
+            return _ok_proc("done\n")
+        if "BIND_MOUNT_OK" in joined:
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "POST_SYNC_ENV_OK" in joined:
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in joined:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+
+    # First tick: Drive not ready -> all w12..w22 awaiting_drive_drain, 0 launched
+    rep1 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=2,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert "awaiting_drive_drain:w12_soc_colo829_ilmn" in rep1["actions"]
+    assert launched_wids == []
+    first_probe_count = len(lsjson_calls)
+    assert first_probe_count >= 1
+    st1 = load_phase1_state(state_p)
+    assert "P6_C03D3_COLO829T_ERR2752450" in st1.get("drive_probe_negative_ts", {})
+
+    # Second tick immediately after: 300s negative TTL cache avoids duplicate lsjson subprocess calls
+    rep2 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=2,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert "awaiting_drive_drain:w12_soc_colo829_ilmn" in rep2["actions"]
+    assert len(lsjson_calls) == first_probe_count
+
+    # Age negative cache > 300s and mark Drive ready -> w12 launches and verified IDs are cached
+    st1["drive_probe_negative_ts"] = {k: 0.0 for k in st1.get("drive_probe_negative_ts", {})}
+    save_phase1_state(state_p, st1)
+    drive_ready["ok"] = True
+    rep3 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=1,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep3["workers"]["w12_soc_colo829_ilmn"] == "RUNNING"
+    st3 = load_phase1_state(state_p)
+    assert "P6_C03D3_COLO829T_ERR2752450" in st3.get("drive_verified_item_ids", [])
+    assert "P6_C03D3_COLO829R_ERR2752449" in st3.get("drive_verified_item_ids", [])
+
+
+
 

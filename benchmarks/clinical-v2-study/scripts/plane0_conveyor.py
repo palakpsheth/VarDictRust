@@ -355,6 +355,19 @@ def read_mem_available_bytes() -> int:
     return 8 * (1024**3)
 
 
+def read_mem_total_gib() -> int:
+    """Read MemTotal from /proc/meminfo rounded down to whole GiB (fallback 12)."""
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    return max(4, kb // (1024 * 1024))
+    except OSError:
+        pass
+    return 12
+
+
 def evaluate_headroom(
     free_disk_bytes: int,
     avail_mem_bytes: int,
@@ -718,11 +731,15 @@ def _read_host_load1() -> float:
         return 0.0
 
 
+def _is_truthy_env(val: str | None) -> bool:
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _should_ignore_blackout(explicit: bool = False) -> bool:
     if explicit:
         return True
     for key in ("SKIP_BLACKOUT", "VARDICTRUST_CLOUD_BURST"):
-        if os.environ.get(key, "").strip().lower() in ("1", "true", "yes", "on"):
+        if _is_truthy_env(os.environ.get(key)):
             return True
     return False
 
@@ -1671,6 +1688,25 @@ def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThrea
         bwa_explicit_batch_bases=40_000_000,
         demux_pigz_threads=demux_pz_t,
     )
+
+
+def resolve_worker_thread_plan(
+    threads: int | None = None,
+    mem_gib: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> RecipeThreadPlan:
+    """Resolve per-worker thread/memory plan (cloud burst scales to os.cpu_count/MemTotal; local stays 4/12)."""
+    env_map = os.environ if env is None else env
+    cloud_burst = _is_truthy_env(env_map.get("VARDICTRUST_CLOUD_BURST"))
+    if threads is not None and int(threads) > 0:
+        eff_threads = int(threads)
+    else:
+        eff_threads = (os.cpu_count() or 4) if cloud_burst else 4
+    if mem_gib is not None and int(mem_gib) > 0:
+        eff_mem_gib = int(mem_gib)
+    else:
+        eff_mem_gib = read_mem_total_gib() if cloud_burst else 12
+    return solve_recipe_thread_plan(threads=eff_threads, mem_gib=eff_mem_gib)
 
 
 def _build_post_fq_fgumi_steps(
@@ -4942,11 +4978,14 @@ def run_conveyor_worker(
     qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
     qos_sleep_fn: Callable[[float], None] | None = None,
     qos_poll_sec: float = 15.0,
+    threads: int | None = None,
+    mem_gib: int | None = None,
 ) -> dict[str, Any]:
     """Execute sequential, checkpointed Plane-0 pre-bake under study_compute.lock (skipping re-acquisition when lock_held=True)."""
     ignore_blackout = _should_ignore_blackout(ignore_blackout)
     sandbox = StudySandboxEnv(cache_dir)
     os.environ.update(sandbox.env)
+    eff_thread_plan = resolve_worker_thread_plan(threads=threads, mem_gib=mem_gib, env=sandbox.env)
 
     log_dir = sandbox.prestage_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -5035,6 +5074,8 @@ def run_conveyor_worker(
                     "free_disk_gb": round(free_gb, 2),
                     "min_free_gb": eff_min_free,
                     "min_avail_mem_gb": eff_min_mem,
+                    "threads": eff_thread_plan.threads,
+                    "align_threads": eff_thread_plan.align_threads,
                     "elapsed_sec": round(time.time() - started_ts, 1),
                     "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     "note": note,
@@ -5061,7 +5102,8 @@ def run_conveyor_worker(
 
             log(
                 f"Starting {UNIT_NAME} pid={os.getpid()} selected={len(selected_items)}/{len(all_items)} "
-                f"pods={sorted(active_pods)} cache={sandbox.study_cache_root}"
+                f"pods={sorted(active_pods)} threads={eff_thread_plan.threads} "
+                f"align_threads={eff_thread_plan.align_threads} cache={sandbox.study_cache_root}"
             )
             write_status("RUNNING", None, "INIT")
 
@@ -5197,6 +5239,7 @@ def run_conveyor_worker(
                     qos_sleep_fn=qos_sleep_fn,
                     on_qos_pause=_on_step_qos_pause,
                     ignore_blackout=ignore_blackout,
+                    thread_plan=eff_thread_plan,
                 )
                 elapsed = round(time.time() - t0, 2)
                 if ok_item:
@@ -5559,6 +5602,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         cmd.extend(["--pods", args.pods])
     if getattr(args, "ignore_blackout", False):
         cmd.append("--ignore-blackout")
+    if getattr(args, "threads", None) is not None:
+        cmd.extend(["--threads", str(args.threads)])
+    if getattr(args, "mem_gib", None) is not None:
+        cmd.extend(["--mem-gib", str(args.mem_gib)])
     for oid in args.only_ids or []:
         cmd.extend(["--only-id", oid])
 
@@ -5697,6 +5744,18 @@ def build_parser() -> argparse.ArgumentParser:
                 "(also enabled via SKIP_BLACKOUT=1 or VARDICTRUST_CLOUD_BURST=1)"
             ),
         )
+        sp.add_argument(
+            "--threads",
+            type=int,
+            default=None,
+            help="Explicit worker vCPU thread budget override (cloud burst auto-scales when omitted)",
+        )
+        sp.add_argument(
+            "--mem-gib",
+            type=int,
+            default=None,
+            help="Explicit worker RAM GiB budget override (cloud burst auto-scales when omitted)",
+        )
 
     for name in ("status", "stop", "sweep-tmp"):
         sp = sub.add_parser(name)
@@ -5735,6 +5794,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             pods=pod_list,
             ignore_blackout=bool(getattr(args, "ignore_blackout", False)),
             only_ids=args.only_ids,
+            threads=getattr(args, "threads", None),
+            mem_gib=getattr(args, "mem_gib", None),
         )
         return 0
     if args.subcmd == "status":

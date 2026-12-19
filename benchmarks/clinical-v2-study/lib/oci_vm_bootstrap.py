@@ -199,6 +199,10 @@ def render_drain_daemon_systemd_unit(
         else (cache_root / "repo" / "benchmarks" / "clinical-v2-study")
     )
     py_bin = cache_root / "conda-cli" / "bin" / "python"
+    path_env = (
+        f"{OPT_OCI_VENV_DIR}/bin:{cache_root}/oci-venv/bin:{cache_root}/conda-cli/bin:"
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    )
     exec_cmd = (
         f"{shlex.quote(str(py_bin))} -m lib.oci_burst_cli drain-loop "
         f"--cache-dir {shlex.quote(str(cache_root))} "
@@ -211,11 +215,13 @@ def render_drain_daemon_systemd_unit(
             "Description=VarDictRust OCI Resilient Continuous Google Drive Drain Daemon",
             "After=network-online.target",
             "Wants=network-online.target",
+            "StartLimitIntervalSec=0",
             "",
             "[Service]",
             "Type=simple",
             "User=ubuntu",
             f"WorkingDirectory={eff_study_dir}",
+            f"Environment=PATH={path_env}",
             f"Environment=STUDY_CACHE_DIR={cache_root}",
             "Environment=VARDICTRUST_CLOUD_BURST=1",
             "Environment=SKIP_BLACKOUT=1",
@@ -224,7 +230,6 @@ def render_drain_daemon_systemd_unit(
             f"ExecStart={exec_cmd}",
             "Restart=always",
             "RestartSec=30",
-            "StartLimitIntervalSec=0",
             "",
             "[Install]",
             "WantedBy=multi-user.target",

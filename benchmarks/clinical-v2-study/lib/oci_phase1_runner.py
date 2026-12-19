@@ -1580,6 +1580,7 @@ write_status "RUNNING" "materializing_p0_350_static_truths"
   --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" \\
   --min-free-gb 20 \\
   --max-rate-mbps 500 \\
+  --threads "$(nproc)" \\
   --pods P0
 
 write_status "RUNNING" "archiving_built_reference_indexes_to_drive"
@@ -1670,7 +1671,7 @@ write_status "RUNNING" "drive_first_restore_p1_a1_cram_and_local"
 rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 --ignore-existing "${{REMOTE}}:${{PREFIX}}/prestage/a1_cram" "$STUDY_CACHE_DIR/prestage/a1_cram" || true
 rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 --ignore-existing "${{REMOTE}}:${{PREFIX}}/prestage/a1_local" "$STUDY_CACHE_DIR/prestage/a1_local" || true
 write_status "RUNNING" "plane0_p1_missing_tail"
-"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods P1
+"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods P1
 write_status "RUNNING" "plane1_p1"
 "$PY" -m lib.oci_colocated_orchestrator compute-pod --pod P1 --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" --engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" --drive-archive off --no-unseen-soc
 write_status "RUNNING" "running_57_switch_rust_ablator_loo"
@@ -1766,7 +1767,7 @@ PY
     if spec.pending_p1_only and "P1" in spec.pods and not spec.run_rust_ablator_loo:
         p1_tail_upload_block = """
 write_status "RUNNING" "materializing_p1_tail_35_items"
-"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods P1
+"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods P1
 write_status "RUNNING" "uploading_p1_tail_to_drive_for_local_p1_plane1"
 rclone copy --config "$RCLONE_CONFIG" --max-duration 40m --cutoff-mode=soft --drive-chunk-size 64M "$STUDY_CACHE_DIR/prestage/a1_cram" "${REMOTE}:${PREFIX}/prestage/a1_cram"
 touch "$STUDY_CACHE_DIR/logs/p1_tail_uploaded.flag"
@@ -1786,13 +1787,34 @@ write_status "RUNNING" "p1_tail_uploaded"
         non_pilot_pods = list(spec.pods)
         non_pilot_csv = " ".join(non_pilot_pods)
         lines: list[str] = []
+        manifest_arg = "$STUDY_CACHE_DIR/config/manifest_oci.json"
+        extra_compute_only = ""
+        if spec.restore_retained_item_ids:
+            scoped_ids_json = shlex.quote(json.dumps(list(spec.restore_retained_item_ids)))
+            lines.append(
+                f"""write_status "RUNNING" "scoping_worker_manifest"
+"$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR/config/manifest_worker_scoped.json" {scoped_ids_json} <<'PY'
+import json, sys
+from pathlib import Path
+src_p, dst_p, ids_raw = sys.argv[1:4]
+keep_ids = set(json.loads(ids_raw))
+mf = json.loads(Path(src_p).read_text(encoding="utf-8"))
+mf["items"] = [
+    it for it in (mf.get("items") or [])
+    if str(it.get("pod_id") or "") == "P0" or str(it.get("id") or "") in keep_ids
+]
+Path(dst_p).write_text(json.dumps(mf, indent=2) + "\\n", encoding="utf-8")
+PY"""
+            )
+            manifest_arg = "$STUDY_CACHE_DIR/config/manifest_worker_scoped.json"
+            extra_compute_only = " --compute-only"
         for p in non_pilot_pods:
             lines.append(f'write_status "RUNNING" "restore_only_plane1_{p}"')
             lines.append(
                 f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} '
-                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" '
+                f'--manifest "{manifest_arg}" --cache-dir "$STUDY_CACHE_DIR" '
                 f'--engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" '
-                f'--drive-archive {drive_archive_mode}{compute_extra_str}'
+                f'--drive-archive {drive_archive_mode}{compute_extra_str}{extra_compute_only}'
             )
             if evict_after_pod:
                 lines.append(
@@ -1810,7 +1832,7 @@ write_status "RUNNING" "p1_tail_uploaded"
             pilot_lines.append(f'write_status "RUNNING" "plane0_and_plane1_{p}"')
             pilot_lines.append(
                 f'"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" '
-                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods {p}'
+                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods {p}'
             )
             pilot_lines.append(
                 f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} '
@@ -1826,7 +1848,7 @@ write_status "RUNNING" "p1_tail_uploaded"
             [
                 f'write_status "RUNNING" "plane0_{p}"\n'
                 f'"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" '
-                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods {p}'
+                f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods {p}'
                 for p in non_pilot_pods
             ]
         )
@@ -1908,7 +1930,7 @@ done
 
 rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/prestage/static" "$STUDY_CACHE_DIR/prestage/static"
 rclone copy --config "$RCLONE_CONFIG" --transfers 8 --checkers 16 "${{REMOTE}}:${{PREFIX}}/ncbi/public/refseq" "$STUDY_CACHE_DIR/ncbi/public/refseq" 2>/dev/null || true
-"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --pods P0
+"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods P0
 
 {docker_pull_block}
 {restore_retained_block}
@@ -2752,9 +2774,98 @@ def _pull_and_merge_worker_checkpoint_ledger(
     return union_merge_checkpoint_ledgers(master_ledger, [w_ledger])
 
 
+def _probe_retained_items_ready_on_drive(
+    item_ids: Sequence[str],
+    *,
+    manifest_items_by_id: Mapping[str, Mapping[str, Any]],
+    rclone_conf: Path,
+    remote: str,
+    remote_prefix: str,
+    state: dict[str, Any],
+    now_epoch: float,
+    negative_ttl_sec: float = 300.0,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """
+    Verify all retained `item_ids` (and `.crai`/`.bai` sidecars) are present on Google Drive
+    with non-zero size, caching positive IDs forever and negative lookups for `negative_ttl_sec`.
+    """
+    verified: set[str] = {str(x) for x in (state.get("drive_verified_item_ids") or []) if str(x)}
+    raw_neg = state.get("drive_probe_negative_ts") or {}
+    neg_ts: dict[str, float] = {str(k): float(v) for k, v in raw_neg.items()} if isinstance(raw_neg, Mapping) else {}
+    pfx = remote_prefix.strip("/")
+    try:
+        rc_bin = _resolve_rclone_bin()
+    except FileNotFoundError:
+        rc_bin = "rclone"
+
+    for raw_iid in item_ids:
+        iid = str(raw_iid or "").strip()
+        if not iid or iid in verified:
+            continue
+        prev_fail = float(neg_ts.get(iid) or 0.0)
+        if prev_fail > 0.0 and (float(now_epoch) - prev_fail) < float(negative_ttl_sec):
+            return False
+        it = manifest_items_by_id.get(iid)
+        dest_rel = str((it or {}).get("dest") or "").lstrip("/") if isinstance(it, Mapping) else ""
+        if not dest_rel:
+            neg_ts[iid] = round(float(now_epoch), 2)
+            state["drive_probe_negative_ts"] = neg_ts
+            return False
+
+        rels = [dest_rel]
+        if dest_rel.endswith(".cram"):
+            rels.append(dest_rel + ".crai")
+        elif dest_rel.endswith(".bam"):
+            rels.append(dest_rel + ".bai")
+
+        item_ok = True
+        for rel in rels:
+            remote_target = f"{remote}:{pfx}/prestage/{rel}" if pfx else f"{remote}:prestage/{rel}"
+            try:
+                res = subprocess_runner(
+                    [rc_bin, "lsjson", "--stat", "--config", str(rclone_conf), remote_target],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30.0,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                item_ok = False
+                break
+            if int(getattr(res, "returncode", 1)) != 0:
+                item_ok = False
+                break
+            try:
+                parsed = json.loads(str(getattr(res, "stdout", "") or ""))
+            except ValueError:
+                item_ok = False
+                break
+            if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], Mapping):
+                parsed = parsed[0]
+            if not isinstance(parsed, Mapping) or bool(parsed.get("IsDir")) or int(parsed.get("Size") or 0) <= 0:
+                item_ok = False
+                break
+
+        if not item_ok:
+            neg_ts[iid] = round(float(now_epoch), 2)
+            state["drive_probe_negative_ts"] = neg_ts
+            return False
+
+        verified.add(iid)
+        neg_ts.pop(iid, None)
+        state["drive_verified_item_ids"] = sorted(verified)
+        state["drive_probe_negative_ts"] = neg_ts
+
+    return True
+
+
 def _is_worker_dependency_satisfied(
     spec: Phase1WorkerSpec,
     workers: Mapping[str, Mapping[str, Any]],
+    *,
+    drive_item_probe_fn: Callable[[Sequence[str]], bool] | None = None,
 ) -> bool:
     for dep_wid in spec.depends_on:
         dep_rec = workers.get(dep_wid)
@@ -2770,6 +2881,8 @@ def _is_worker_dependency_satisfied(
             if isinstance(rem, Mapping) and rem.get("c03d1_anchor_uploaded"):
                 continue
         return False
+    if spec.restore_only and spec.restore_retained_item_ids and drive_item_probe_fn is not None:
+        return bool(drive_item_probe_fn(spec.restore_retained_item_ids))
     return True
 
 
@@ -2789,6 +2902,7 @@ def supervise_phase1_once(
     repo_root: Path | str = REPO_ROOT,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     push_oauth_fn: Callable[..., dict[str, Any]] = push_rclone_conf_and_ledgers_to_vm_tmpfs,
+    drive_item_probe_fn: Callable[[Sequence[str]], bool] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
@@ -3206,9 +3320,43 @@ def supervise_phase1_once(
                 save_phase1_state(state_path, state)
 
     # 2. If Wave-0 p0_bootstrap is COMPLETED, fan out up to `max_workers` parallel Preemptible Wave-1 workers
-    #    respecting `depends_on`, dynamic `head_ad` co-location for bulk-CRAM workers, and halt guards.
+    #    respecting `depends_on`, Drive readiness for `restore_only` CRAMs, dynamic `head_ad` co-location, and halt guards.
     p0_rec = workers.get("p0_bootstrap")
     if spawns_allowed and not _is_emergency_halt_active(cache_root) and isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
+        eff_drive_probe_fn = drive_item_probe_fn
+        if eff_drive_probe_fn is None:
+            try:
+                rclone_conf_probe = resolve_rclone_config_path(cache_root, None)
+                has_live_rclone = rclone_conf_probe.is_file() and "token" in rclone_conf_probe.read_text(
+                    encoding="utf-8", errors="ignore"
+                )
+            except Exception:  # noqa: BLE001
+                has_live_rclone = False
+            if has_live_rclone:
+                _cached_manifest_items_by_id: dict[str, Mapping[str, Any]] | None = None
+
+                def _default_drive_probe(target_item_ids: Sequence[str]) -> bool:
+                    nonlocal _cached_manifest_items_by_id
+                    if _cached_manifest_items_by_id is None:
+                        raw_mf = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+                        _cached_manifest_items_by_id = {
+                            str(it.get("id") or ""): it
+                            for it in (raw_mf.get("items") or [])
+                            if isinstance(it, Mapping) and it.get("id")
+                        }
+                    return _probe_retained_items_ready_on_drive(
+                        target_item_ids,
+                        manifest_items_by_id=_cached_manifest_items_by_id,
+                        rclone_conf=rclone_conf_probe,
+                        remote=remote,
+                        remote_prefix=remote_prefix,
+                        state=state,
+                        now_epoch=now_wall,
+                        subprocess_runner=subprocess_runner,
+                    )
+
+                eff_drive_probe_fn = _default_drive_probe
+
         head_obj = state.get("head") if isinstance(state.get("head"), Mapping) else {}
         dynamic_head_ad = str(head_obj.get("availability_domain") or "").strip() or None
         launched_this_tick = 0
@@ -3219,6 +3367,14 @@ def supervise_phase1_once(
                 continue
             if _active_worker_count() >= max_workers:
                 break
+            if (
+                eff_drive_probe_fn is not None
+                and wspec.restore_only
+                and wspec.restore_retained_item_ids
+                and not _is_worker_dependency_satisfied(wspec, workers, drive_item_probe_fn=eff_drive_probe_fn)
+            ):
+                actions.append(f"awaiting_drive_drain:{wspec.worker_id}")
+                continue
             if _is_emergency_halt_active(cache_root):
                 actions.append("emergency_halt_flag_mid_fanout")
                 break

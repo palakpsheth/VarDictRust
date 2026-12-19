@@ -29,7 +29,10 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-import pysam
+try:
+    import pysam  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover - optional on lightweight head/drain hosts without pysam
+    pysam = None
 
 _STUDY_DIR = Path(__file__).resolve().parent.parent
 if str(_STUDY_DIR) not in sys.path:
@@ -152,7 +155,7 @@ def _detect_bam_sample_name(
     ref_fa: Path | None = None,
     fallback: str = "NORMAL",
 ) -> str:
-    if not alignment_path.is_file():
+    if not alignment_path.is_file() or pysam is None:
         return fallback
     is_cram = alignment_path.suffix.lower() == ".cram"
     mode = "rc" if is_cram else "rb"
@@ -181,6 +184,8 @@ def alignment_has_hp_tags(
     sample_reads: int = 200,
 ) -> bool:
     """Inspect up to `sample_reads` mapped primary alignments for `HP` haplotype tags."""
+    if pysam is None:
+        raise RuntimeError("pysam is required for alignment_has_hp_tags")
     aln_p = Path(alignment_path)
     if not aln_p.is_file():
         return False
@@ -463,6 +468,8 @@ def _extract_region_sequence_from_fasta(
                     end0 = max(start0 + 1, int(cols[2]))
                     break
 
+    if pysam is None:
+        raise RuntimeError("pysam is required for FASTA extraction")
     with pysam.FastaFile(str(ref_fa)) as fa:
         if chrom is None or chrom not in fa.references:
             if not fa.references:
