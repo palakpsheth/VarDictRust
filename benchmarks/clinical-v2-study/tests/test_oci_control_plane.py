@@ -479,6 +479,10 @@ def test_enforce_zero_true_spend_guard_triggers_teardown_on_budget_deadline_and_
     )
 
     monkeypatch.setattr("lib.oci_lifecycle_guard.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "lib.oci_lifecycle_guard.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", ""),
+    )
 
     ssh_priv = oci_tmp_dir / "id_ed25519"
     ssh_pub = oci_tmp_dir / "id_ed25519.pub"
@@ -615,6 +619,10 @@ def test_payg_teardown_lock_reconciled_lag_floor_full_footprint_and_a1_guard(
     )
 
     monkeypatch.setattr("lib.oci_lifecycle_guard.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "lib.oci_lifecycle_guard.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", ""),
+    )
 
     # 1. PAYG constants & per-AD quotas (live infra_manifest.json + OCI_SHAPE_PRICING)
     assert OCI_BUDGET_ALERT_USD == pytest.approx(200.0)
@@ -952,6 +960,93 @@ def test_payg_teardown_lock_reconciled_lag_floor_full_footprint_and_a1_guard(
     assert "ocid1.vol.done_scratch" in deleted_during_guard
     assert (reap_tmp / "logs" / "oci_reap.lock").is_file()
     assert reap_lock_observed_held and all(reap_lock_observed_held)
+
+
+def test_scale_block_volume_vpu_handles_provisioning_conflict_and_600s_default():
+    import inspect
+    from lib.oci_smoke_runner import _wait_for_volume_available
+
+    assert inspect.signature(_wait_for_volume_available).parameters["timeout_sec"].default == 600.0
+
+    # Case A: volume transitions PROVISIONING -> AVAILABLE already at target vpus-per-gb (no second update)
+    calls_a: list[list[str]] = []
+    polls_a = 0
+    tick_a = [0.0]
+
+    class FakeRunnerAlreadyAtTarget:
+        dry_run = False
+
+        def run_json(self, args):
+            nonlocal polls_a
+            calls_a.append(list(args))
+            if args[:3] == ["bv", "volume", "update"]:
+                raise RuntimeError(
+                    'ServiceError: {"code": "Conflict", "message": "Volume ocid1.vol.a cannot be updated in state PROVISIONING. Volume must be in state AVAILABLE"}'
+                )
+            if args[:3] == ["bv", "volume", "get"]:
+                polls_a += 1
+                if polls_a == 1:
+                    return {"data": {"id": "ocid1.vol.a", "lifecycle-state": "PROVISIONING", "vpus-per-gb": 20}}
+                return {"data": {"id": "ocid1.vol.a", "lifecycle-state": "AVAILABLE", "vpus-per-gb": 0}}
+            return {"data": {}}
+
+    res_a = scale_block_volume_vpu(
+        FakeRunnerAlreadyAtTarget(),
+        "ocid1.vol.a",
+        0,
+        poll_sec=5.0,
+        sleep_fn=lambda s: tick_a.__setitem__(0, tick_a[0] + s),
+        monotonic_fn=lambda: tick_a[0],
+    )
+    assert res_a["data"]["vpus-per-gb"] == 0
+    assert [c[:3] for c in calls_a] == [
+        ["bv", "volume", "update"],
+        ["bv", "volume", "get"],
+        ["bv", "volume", "get"],
+    ]
+
+    # Case B: volume transitions PROVISIONING -> AVAILABLE at a different VPU -> retries update once
+    calls_b: list[list[str]] = []
+    update_attempts_b = 0
+    polls_b = 0
+    tick_b = [0.0]
+
+    class FakeRunnerRetryUpdate:
+        dry_run = False
+
+        def run_json(self, args):
+            nonlocal update_attempts_b, polls_b
+            calls_b.append(list(args))
+            if args[:3] == ["bv", "volume", "update"]:
+                update_attempts_b += 1
+                if update_attempts_b == 1:
+                    raise RuntimeError(
+                        'ServiceError: {"code": "Conflict", "message": "Volume ocid1.vol.b cannot be updated in state PROVISIONING. Volume must be in state AVAILABLE"}'
+                    )
+                return {"data": {"id": "ocid1.vol.b", "lifecycle-state": "PROVISIONING", "vpus-per-gb": 20}}
+            if args[:3] == ["bv", "volume", "get"]:
+                polls_b += 1
+                if polls_b == 1:
+                    return {"data": {"id": "ocid1.vol.b", "lifecycle-state": "PROVISIONING", "vpus-per-gb": 0}}
+                return {"data": {"id": "ocid1.vol.b", "lifecycle-state": "AVAILABLE", "vpus-per-gb": 0}}
+            return {"data": {}}
+
+    res_b = scale_block_volume_vpu(
+        FakeRunnerRetryUpdate(),
+        "ocid1.vol.b",
+        20,
+        poll_sec=5.0,
+        sleep_fn=lambda s: tick_b.__setitem__(0, tick_b[0] + s),
+        monotonic_fn=lambda: tick_b[0],
+    )
+    assert res_b["data"]["vpus-per-gb"] == 20
+    assert [c[:3] for c in calls_b] == [
+        ["bv", "volume", "update"],
+        ["bv", "volume", "get"],
+        ["bv", "volume", "get"],
+        ["bv", "volume", "update"],
+    ]
+
 
 
 

@@ -952,7 +952,7 @@ def _wait_for_volume_available(
     oci_runner: OciCliRunner,
     volume_ocid: str,
     *,
-    timeout_sec: float = 180.0,
+    timeout_sec: float = 600.0,
     poll_sec: float = 5.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,

@@ -1028,6 +1028,11 @@ def scale_block_volume_vpu(
     runner: OciCliRunner,
     volume_ocid: str,
     vpus_per_gb: int,
+    *,
+    wait_if_provisioning_sec: float = 600.0,
+    poll_sec: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Scale an OCI Block Volume's elastic performance tier (`0`, `10`, or `20` VPU/GB)."""
     vol_id = _require_ocid(volume_ocid, "volume_ocid")
@@ -1035,18 +1040,43 @@ def scale_block_volume_vpu(
         raise ValueError(
             f"Unsupported OCI block volume vpus_per_gb={vpus_per_gb!r}; allowed: {ALLOWED_BLOCK_VOLUME_VPUS}"
         )
-    return runner.run_json(
-        [
-            "bv",
-            "volume",
-            "update",
-            "--volume-id",
-            vol_id,
-            "--vpus-per-gb",
-            str(vpus_per_gb),
-            "--force",
-        ]
-    )
+    update_args = [
+        "bv",
+        "volume",
+        "update",
+        "--volume-id",
+        vol_id,
+        "--vpus-per-gb",
+        str(vpus_per_gb),
+        "--force",
+    ]
+    try:
+        return runner.run_json(update_args)
+    except RuntimeError as exc:
+        err_u = str(exc).upper()
+        if getattr(runner, "dry_run", False) or not ("PROVISIONING" in err_u and "CONFLICT" in err_u):
+            raise
+        deadline = monotonic_fn() + float(wait_if_provisioning_sec)
+        while monotonic_fn() <= deadline:
+            get_resp = runner.run_json(["bv", "volume", "get", "--volume-id", vol_id])
+            data = get_resp.get("data") if isinstance(get_resp, Mapping) else None
+            if not isinstance(data, Mapping):
+                data = {}
+            lc = str(data.get("lifecycle-state") or "").strip().upper()
+            if lc in ("", "AVAILABLE"):
+                raw_vpu = data.get("vpus-per-gb")
+                if raw_vpu is not None and not isinstance(raw_vpu, bool):
+                    try:
+                        if int(raw_vpu) == vpus_per_gb:
+                            return get_resp
+                    except (TypeError, ValueError):
+                        pass
+                return runner.run_json(update_args)
+            sleep_fn(float(poll_sec))
+        raise RuntimeError(
+            f"Block volume {vol_id} remained in PROVISIONING beyond {wait_if_provisioning_sec}s "
+            f"during VPU update to {vpus_per_gb}"
+        ) from exc
 
 
 def _as_list(resp: Mapping[str, Any] | None) -> list[dict[str, Any]]:

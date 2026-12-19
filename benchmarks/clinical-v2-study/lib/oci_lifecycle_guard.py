@@ -765,7 +765,7 @@ def run_day27_paid_teardown(
                 stop_supervisor_fn()
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"stop_supervisor_warning:{exc}")
-        elif eff_cache_dir is not None and not runner.dry_run:
+        elif eff_cache_dir is not None and not runner.dry_run and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 subprocess.run(
                     ["systemctl", "--user", "stop", "vardictrust-oci-phase1-supervisor.service"],
