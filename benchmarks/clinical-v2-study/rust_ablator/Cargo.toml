@@ -1,0 +1,23 @@
+[package]
+name = "rust_ablator"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91.0"
+license = "MIT"
+description = "Standalone 57-switch CompatProfile LOO and Issue #185 6-module pre-VCF sweep ablator for VarDictRust clinical-v2-study"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "rust_ablator"
+path = "src/main.rs"
+
+[dependencies]
+vardictrust-core = { path = "../../../crates/vardictrust-core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3"

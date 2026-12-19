@@ -1,0 +1,1053 @@
+# Real-data provenance: /mnt/media_backups/vardictrust-clinical-v2-study-cache/xdg_config/oci/infra_manifest.json
+# and official Oracle SKU rates (B97384/B97385, B92306/B92307, B109529/B109530, B93297/B93298, B91961/B91962).
+from __future__ import annotations
+
+import ast
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import uuid
+
+import pytest
+
+from lib._conveyor import DEFAULT_CACHE_DIR, STUDY_DIR
+from lib.oci_control_plane import (
+    DEFAULT_OCI_MANIFEST_PATH,
+    DEFAULT_PHOENIX_AARCH64_IMAGE_OCID,
+    DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
+    MAX_OCI_BUDGET_USD,
+    MAX_OCI_MONTHLY_EGRESS_BYTES,
+    PHOENIX_ADS,
+    SPAWN_CUTOFF_OCI_USD,
+    OciCliRunner,
+    OciSpendLedger,
+    compute_block_volume_cost_usd,
+    compute_vm_hourly_usd,
+    load_oci_infra_manifest,
+    reap_orphan_paid_resources,
+    scale_block_volume_vpu,
+)
+
+
+@pytest.fixture
+def oci_tmp_dir():
+    d = Path(DEFAULT_CACHE_DIR) / "tmp" / f"pytest_oci_{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def test_zero_top_level_oci_sdk_import():
+    src = (STUDY_DIR / "lib" / "oci_control_plane.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "oci" and not alias.name.startswith("oci."), f"Forbidden oci SDK import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert mod != "oci" and not mod.startswith("oci."), f"Forbidden oci SDK import: {mod}"
+
+
+def test_shape_and_block_pricing_matches_verified_phoenix_rates():
+    assert compute_vm_hourly_usd("VM.Standard.E5.Flex", 13, 104, preemptible=False, bill_boot_volume=False) == pytest.approx(0.598, abs=1e-4)
+    assert compute_vm_hourly_usd("VM.Standard.E5.Flex", 13, 104, preemptible=True, bill_boot_volume=False) == pytest.approx(0.299, abs=1e-4)
+    assert compute_vm_hourly_usd("VM.Standard.E5.Flex", 13, 104, preemptible=True, bill_boot_volume=True, boot_volume_gb=50.0) == pytest.approx(0.299 + (50.0 * 0.0425 / 720.0), abs=1e-5)
+    assert compute_vm_hourly_usd("VM.Standard.E3.Flex", 16, 96, preemptible=True, bill_boot_volume=False) == pytest.approx(0.272, abs=1e-4)
+    assert compute_vm_hourly_usd("VM.Standard3.Flex", 10, 100, preemptible=False, bill_boot_volume=False) == pytest.approx(0.550, abs=1e-4)
+    assert compute_vm_hourly_usd("VM.Standard.A2.Flex", 10, 64, preemptible=True, bill_boot_volume=False) == pytest.approx(0.134, abs=1e-4)
+    assert compute_vm_hourly_usd("VM.Standard.A1.Flex", 2, 12, preemptible=False, bill_boot_volume=False) == 0.0
+    assert compute_vm_hourly_usd(
+        "VM.Standard.A1.Flex",
+        4,
+        24,
+        preemptible=False,
+        bill_boot_volume=False,
+        always_free_a1_ocpus=2.0,
+        always_free_a1_ram_gbs=12.0,
+    ) == pytest.approx(0.038, abs=1e-4)
+    assert compute_vm_hourly_usd("VM.Standard.E2.1.Micro", 1, 1, preemptible=False, bill_boot_volume=False) == 0.0
+    assert compute_block_volume_cost_usd(2.5 * 1024, 20, 2.5 * 24) == pytest.approx(12.69, abs=0.01)
+    assert compute_block_volume_cost_usd(3.6 * 1024, 0, 5.5 * 24) == pytest.approx(17.24, abs=0.02)
+    with pytest.raises(ValueError):
+        compute_vm_hourly_usd("VM.Standard.NonExistent", 4, 16)
+
+
+def test_live_schema_monotonic_anchor_usage_api_and_safe_orphan_reaper(oci_tmp_dir):
+    # Review Focus #1: exact live infra_manifest.json schema, persisted Usage API anchor, UTC midnight query, safe reaper
+    mf = oci_tmp_dir / "infra_manifest.json"
+    mf.write_text(
+        json.dumps(
+            {
+                "tenancy_name": "example-tenancy",
+                "tenancy_ocid": "ocid1.tenancy.oc1..exampletenancy0000",
+                "user_ocid": "ocid1.user.oc1..exampleuser0000",
+                "region": "us-phoenix-1",
+                "availability_domains": ["JkfB:PHX-AD-1", "JkfB:PHX-AD-2", "JkfB:PHX-AD-3"],
+                "budget": {"budget_ocid": "ocid1.budget.oc1.phx.examplebudget0000"},
+                "compartment_ocid": "ocid1.compartment.oc1..examplecompartment0000",
+                "vcn_ocid": "ocid1.vcn.oc1.phx.examplevcn0000",
+                "public_subnet_ocid": "ocid1.subnet.oc1.phx.examplesubnet0000",
+                "ssh_private_key_path": str(oci_tmp_dir / "oci_vm_ed25519"),
+                "ssh_public_key_path": str(oci_tmp_dir / "oci_vm_ed25519.pub"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(mf, 0o644)
+    with pytest.raises(PermissionError):
+        load_oci_infra_manifest(mf)
+    os.chmod(mf, 0o600)
+    loaded = load_oci_infra_manifest(mf)
+    assert loaded.public_subnet_ocid.startswith("ocid1.subnet.oc1.phx.")
+    assert loaded.budget_ocid.startswith("ocid1.budget.oc1.phx.")
+    assert loaded.x86_64_image_ocid == DEFAULT_PHOENIX_X86_64_IMAGE_OCID
+    assert loaded.aarch64_image_ocid == DEFAULT_PHOENIX_AARCH64_IMAGE_OCID
+
+    if DEFAULT_OCI_MANIFEST_PATH.is_file():
+        live_loaded = load_oci_infra_manifest(DEFAULT_OCI_MANIFEST_PATH, enforce_mode_0600=False)
+        assert live_loaded.region == "us-phoenix-1"
+        assert tuple(live_loaded.availability_domains) == PHOENIX_ADS
+        assert live_loaded.public_subnet_ocid.startswith("ocid1.subnet.oc1.phx.")
+        assert live_loaded.budget_ocid.startswith("ocid1.budget.oc1.phx.")
+
+    ledger_path = oci_tmp_dir / "oci_spend_ledger.jsonl"
+    ledger = OciSpendLedger(ledger_path)
+    ledger.record(
+        phase="phase1",
+        resource_id="vm1",
+        shape_or_sku="VM.Standard.E5.Flex",
+        status="OK",
+        elapsed_sec=3600,
+        estimated_usd=180.0,
+        conservative_usd=180.0,
+    )
+    assert ledger.anchor_oci_usage_spend(120.0) == pytest.approx(180.0)
+    assert ledger.anchor_oci_usage_spend(216.0) == pytest.approx(216.0)
+    # Persisted anchor survives reload
+    reloaded = OciSpendLedger(ledger_path)
+    assert reloaded.effective_spent_usd() == pytest.approx(216.0)
+    assert reloaded.can_spawn(1.0) is False
+    assert reloaded.can_spawn(0.0, next_egress_bytes=MAX_OCI_MONTHLY_EGRESS_BYTES + 1) is False
+
+    calls: list[list[str]] = []
+
+    class FakeRunner(OciCliRunner):
+        def run_json(self, args, **kw):
+            calls.append(list(args))
+            if args[:3] == ["usage-api", "usage-summary", "request-summarized-usages"]:
+                assert "--tenant-id" in args and "DAILY" in args and "COST" in args
+                assert any(a.endswith("T00:00:00Z") for a in args)
+                return {"data": {"items": [{"computed-amount": 42.5}, {"computed-amount": None}]}}
+            if args[:3] == ["compute", "instance", "list"]:
+                assert "--all" in args
+                return {
+                    "data": [
+                        {"id": "ocid1.instance.a1", "shape": "VM.Standard.A1.Flex", "lifecycle-state": "RUNNING", "freeform-tags": {}},
+                        {"id": "ocid1.instance.stopped", "shape": "VM.Standard.E5.Flex", "lifecycle-state": "STOPPED", "freeform-tags": {}},
+                    ]
+                }
+            if args[:3] == ["bv", "volume", "list"]:
+                assert "--all" in args
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.vol.staging",
+                            "vpus-per-gb": 20,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": "2026-12-17T00:00:00Z",
+                            "freeform-tags": {"vardictrust_role": "staging"},
+                        },
+                    ]
+                }
+            if args[:3] in (
+                ["compute", "volume-attachment", "list"],
+                ["bv", "boot-volume", "list"],
+                ["bv", "backup", "list"],
+                ["bv", "boot-volume-backup", "list"],
+                ["network", "public-ip", "list"],
+            ):
+                assert "--all" in args
+                return {"data": []}
+            return {"data": {}}
+
+    fr = FakeRunner(dry_run=True)
+    assert fr.query_live_usage_usd(loaded.tenancy_ocid, "2026-12-01", "2026-12-18") == pytest.approx(42.5)
+    rep = reap_orphan_paid_resources(
+        fr,
+        compartment_ocid=loaded.compartment_ocid,
+        protected_ocids=("ocid1.instance.a1",),
+        now_epoch=1797500000.0,
+    )
+    assert rep.terminated_vm_ocids == ("ocid1.instance.stopped",)
+    assert rep.downgraded_volume_ocids == ("ocid1.vol.staging",)
+    assert rep.deleted_volume_ocids == ()  # NEVER auto-delete unverified staging volumes!
+    assert any("--preserve-boot-volume" in c and "false" in c and "--force" in c for c in calls)
+    with pytest.raises(ValueError):
+        scale_block_volume_vpu(fr, "ocid1.vol.x", 15)
+
+
+def test_oci_cli_runner_empty_stdout_sku_filter_and_secret_redaction(oci_tmp_dir):
+    seen_cmds: list[list[str]] = []
+
+    def fake_empty_stdout(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    cfg = oci_tmp_dir / "oci_config"
+    cfg.write_text("[DEFAULT]\nregion=us-phoenix-1\n", encoding="utf-8")
+    runner = OciCliRunner(config_file=cfg, subprocess_runner=fake_empty_stdout)
+    res = runner.run_json(["bv", "volume", "list", "--compartment-id", "ocid1.compartment.oc1..abc", "--all"])
+    assert res == {"data": []}
+    assert seen_cmds[0][0].endswith("/oci-venv/bin/oci")
+    assert "--config-file" in seen_cmds[0] and str(cfg) in seen_cmds[0]
+
+    # Dry-run never invokes subprocess
+    dry_called = False
+
+    def should_not_run(*a, **kw):
+        nonlocal dry_called
+        dry_called = True
+        raise AssertionError("subprocess should not be called in dry_run mode")
+
+    dry_runner = OciCliRunner(config_file=cfg, dry_run=True, subprocess_runner=should_not_run)
+    dry_res = dry_runner.run_json(["compute", "instance", "list", "--all"])
+    assert dry_called is False
+    assert dry_res["dry_run"] is True
+    assert dry_runner.query_live_usage_usd("ocid1.tenancy.oc1..abc", "2026-12-01", "2026-12-02") is None
+
+    # SKU-filtered usage query formats UTC midnight and filters SKUs cleanly
+    sku_cmds: list[list[str]] = []
+
+    def fake_usage(cmd, **kw):
+        sku_cmds.append(list(cmd))
+        payload = {
+            "data": {
+                "items": [
+                    {"sku-part-number": "B93297", "computed-amount": 0.0},
+                    {"sku-part-number": "B93298", "computed-amount": 1.25},
+                    {"sku-part-number": "B97384", "computed-amount": 99.0},
+                ]
+            }
+        }
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+    usage_runner = OciCliRunner(config_file=cfg, subprocess_runner=fake_usage)
+    a1_cost = usage_runner.query_live_usage_usd(
+        "ocid1.tenancy.oc1..abc",
+        "2026-12-01T14:30:00Z",
+        "2026-12-03",
+        sku_part_numbers=("B93297", "B93298"),
+    )
+    assert a1_cost == pytest.approx(1.25)
+    assert "2026-12-01T00:00:00Z" in sku_cmds[0]
+    assert "2026-12-03T00:00:00Z" in sku_cmds[0]
+    assert "--filter" in sku_cmds[0]
+
+    with pytest.raises(ValueError):
+        usage_runner.query_live_usage_usd("ocid1.tenancy.oc1..abc", "2026-12-05", "2026-12-01")
+
+    # Non-zero exit redacts secrets
+    dummy_tok = ".".join(["ya29", "aaaa0000aaaa"])
+
+    def fake_fail(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f'error: "access_token": "{dummy_tok}"')
+
+    fail_runner = OciCliRunner(config_file=cfg, subprocess_runner=fake_fail)
+    with pytest.raises(RuntimeError) as exc_info:
+        fail_runner.run_json(["compute", "instance", "list", "--all"])
+    assert dummy_tok not in str(exc_info.value)
+    assert "<REDACTED>" in str(exc_info.value)
+
+
+def test_spend_ledger_post_anchor_delta_egress_and_hard_caps(oci_tmp_dir):
+    ledger_path = oci_tmp_dir / "spend.jsonl"
+    with pytest.raises(ValueError):
+        OciSpendLedger(ledger_path, max_budget_usd=MAX_OCI_BUDGET_USD + 1.0)
+    with pytest.raises(ValueError):
+        OciSpendLedger(ledger_path, max_monthly_egress_bytes=MAX_OCI_MONTHLY_EGRESS_BYTES + 1)
+
+    ledger = OciSpendLedger(ledger_path)
+    ledger.record(
+        phase="phase1",
+        resource_id="vm-e5-1",
+        shape_or_sku="VM.Standard.E5.Flex",
+        status="OK",
+        elapsed_sec=7200,
+        estimated_usd=40.0,
+        conservative_usd=50.0,
+    )
+    assert ledger.anchor_oci_usage_spend(60.0) == pytest.approx(60.0)
+    # Post-anchor spend accumulates on top of persisted anchor
+    ledger.record(
+        phase="phase1",
+        resource_id="vm-e5-2",
+        shape_or_sku="VM.Standard.E5.Flex",
+        status="OK",
+        elapsed_sec=3600,
+        estimated_usd=10.0,
+        conservative_usd=15.0,
+    )
+    reloaded = OciSpendLedger(ledger_path)
+    assert reloaded.effective_spent_usd() == pytest.approx(75.0)
+    # Laggy usage API report must not move effective spend backward
+    assert reloaded.anchor_oci_usage_spend(62.0) == pytest.approx(75.0)
+    assert reloaded.can_spawn(20.0, active_in_flight_max_usd=140.0) is True
+    assert reloaded.can_spawn(26.0, active_in_flight_max_usd=140.0) is False  # 75 + 140 + 26 = 241 > 240
+
+    # Egress tracking persists across reload and enforces 8.5 TiB cap
+    tot_egress = reloaded.record_outbound_egress(4 * (1024**4), resource_id="a1-drain-1", note="P1+P2")
+    assert tot_egress == 4 * (1024**4)
+    reloaded2 = OciSpendLedger(ledger_path)
+    assert reloaded2.cumulative_egress_bytes() == 4 * (1024**4)
+    assert reloaded2.can_spawn(1.0, next_egress_bytes=4 * (1024**4)) is True
+    assert reloaded2.can_spawn(1.0, next_egress_bytes=5 * (1024**4)) is False  # 9 TiB > 8.5 TiB
+
+
+def test_reap_orphan_paid_resources_full_inventory_enumeration():
+    calls: list[list[str]] = []
+
+    class FullInventoryRunner(OciCliRunner):
+        def run_json(self, args, **kw):
+            calls.append(list(args))
+            if args[:3] == ["compute", "instance", "list"]:
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.instance.a1",
+                            "shape": "VM.Standard.A1.Flex",
+                            "lifecycle-state": "RUNNING",
+                            "time-created": "2026-12-01T00:00:00Z",
+                            "freeform-tags": {},
+                        },
+                        {
+                            "id": "ocid1.instance.expired",
+                            "shape": "VM.Standard.E3.Flex",
+                            "lifecycle-state": "RUNNING",
+                            "time-created": "2026-12-15T00:00:00Z",
+                            "freeform-tags": {"vardictrust_max_runtime_sec": "3600"},
+                        },
+                    ]
+                }
+            if args[:3] == ["compute", "volume-attachment", "list"]:
+                return {"data": [{"volume-id": "ocid1.vol.attached", "lifecycle-state": "ATTACHED"}]}
+            if args[:3] == ["bv", "volume", "list"]:
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.vol.attached",
+                            "vpus-per-gb": 20,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": "2026-12-16T00:00:00Z",
+                            "freeform-tags": {"vardictrust_role": "scratch"},
+                        },
+                        {
+                            "id": "ocid1.vol.staging",
+                            "vpus-per-gb": 20,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": "2026-12-16T00:00:00Z",
+                            "freeform-tags": {"vardictrust_role": "staging"},
+                        },
+                        {
+                            "id": "ocid1.vol.orphan_scratch",
+                            "vpus-per-gb": 20,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": "2026-12-16T00:00:00Z",
+                            "freeform-tags": {"vardictrust_role": "scratch"},
+                        },
+                    ]
+                }
+            if args[:3] == ["bv", "boot-volume", "list"]:
+                ad = args[args.index("--availability-domain") + 1]
+                if ad == "JkfB:PHX-AD-1":
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.bootvolume.a1boot",
+                                "lifecycle-state": "AVAILABLE",
+                                "time-created": "2026-12-16T00:00:00Z",
+                                "freeform-tags": {},
+                            },
+                            {
+                                "id": "ocid1.bootvolume.orphan",
+                                "lifecycle-state": "AVAILABLE",
+                                "time-created": "2026-12-16T00:00:00Z",
+                                "freeform-tags": {},
+                            },
+                        ]
+                    }
+                return {"data": []}
+            if args[:3] == ["compute", "boot-volume-attachment", "list"]:
+                return {"data": [{"boot-volume-id": "ocid1.bootvolume.a1boot", "lifecycle-state": "ATTACHED"}]}
+            if args[:3] == ["bv", "backup", "list"]:
+                return {
+                    "data": [
+                        {"id": f"ocid1.volumebackup.{i}", "lifecycle-state": "AVAILABLE", "time-created": f"2026-12-1{i}T00:00:00Z"}
+                        for i in range(1, 7)
+                    ]
+                }
+            if args[:3] == ["bv", "boot-volume-backup", "list"]:
+                return {"data": []}
+            if args[:3] == ["network", "public-ip", "list"]:
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.publicip.unattached",
+                            "lifetime": "RESERVED",
+                            "lifecycle-state": "AVAILABLE",
+                            "assigned-entity-id": None,
+                            "time-created": "2026-12-16T00:00:00Z",
+                        },
+                        {
+                            "id": "ocid1.publicip.attached",
+                            "lifetime": "RESERVED",
+                            "lifecycle-state": "ASSIGNED",
+                            "assigned-entity-id": "ocid1.privateip.1",
+                            "time-created": "2026-12-16T00:00:00Z",
+                        },
+                    ]
+                }
+            return {"data": {}}
+
+    runner = FullInventoryRunner(dry_run=True)
+    rep = reap_orphan_paid_resources(
+        runner,
+        compartment_ocid="ocid1.compartment.oc1..test",
+        availability_domains=PHOENIX_ADS,
+        now_epoch=1797500000.0,
+    )
+    assert rep.terminated_vm_ocids == ("ocid1.instance.expired",)
+    assert rep.downgraded_volume_ocids == ("ocid1.vol.staging",)
+    assert rep.deleted_volume_ocids == ("ocid1.vol.orphan_scratch",)
+    assert rep.deleted_boot_volume_ocids == ("ocid1.bootvolume.orphan",)
+    assert rep.deleted_backup_ocids == ("ocid1.volumebackup.1",)  # 6 -> keep 5 Always Free, reap oldest 1
+    assert rep.deleted_public_ip_ocids == ("ocid1.publicip.unattached",)
+    assert any(c[:3] == ["bv", "boot-volume", "list"] and "JkfB:PHX-AD-3" in c for c in calls)
+    assert any(c[:3] == ["bv", "volume", "delete"] and "--force" in c for c in calls)
+    assert any(c[:3] == ["bv", "boot-volume", "delete"] and "--force" in c for c in calls)
+    assert any(c[:3] == ["bv", "backup", "delete"] and "--force" in c for c in calls)
+    assert any(c[:3] == ["network", "public-ip", "delete"] and "--force" in c for c in calls)
+
+
+def test_oci_cli_runner_preserves_head_and_tail_of_long_service_error(oci_tmp_dir: Path) -> None:
+    long_stderr = (
+        'ServiceError: {\n'
+        '    "code": "InternalError",\n'
+        '    "message": "Out of host capacity.",\n'
+        '    "opc-request-id": "req-123456",\n'
+        + ("    \"padding\": \"" + ("x" * 600) + "\",\n")
+        + '    "status": 500,\n'
+        '    "target_service": "compute",\n'
+        '    "troubleshooting_tips": "See docs"\n'
+        '}'
+    )
+    assert len(long_stderr) > 750
+
+    def _fail_runner(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=long_stderr)
+
+    runner = OciCliRunner(
+        config_file=oci_tmp_dir / "config",
+        dry_run=False,
+        subprocess_runner=_fail_runner,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        runner.run_json(["compute", "instance", "launch"])
+    msg = str(exc_info.value)
+    assert "InternalError" in msg
+    assert "Out of host capacity." in msg
+    assert '"status": 500' in msg
+
+    cmd_default = runner.build_command(["compute", "instance", "launch"])
+    cmd_no_retry = runner.build_command(["compute", "instance", "launch"], no_retry=True)
+    assert "--no-retry" not in cmd_default
+    assert cmd_no_retry[1] == "--no-retry"
+    assert cmd_no_retry[-3:] == ["compute", "instance", "launch"]
+
+
+def test_enforce_zero_true_spend_guard_triggers_teardown_on_budget_deadline_and_rogue_od(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lib.drive_archive import _parse_iso_epoch
+    from lib.oci_control_plane import (
+        OCI_ZERO_SPEND_HARD_DEADLINE_UTC,
+        OciInfraManifest,
+        enforce_zero_true_spend_guard,
+    )
+
+    monkeypatch.setattr("lib.oci_lifecycle_guard.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "lib.oci_lifecycle_guard.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", ""),
+    )
+
+    ssh_priv = oci_tmp_dir / "id_ed25519"
+    ssh_pub = oci_tmp_dir / "id_ed25519.pub"
+    ssh_priv.write_text("dummy", encoding="utf-8")
+    ssh_pub.write_text("dummy", encoding="utf-8")
+    infra = OciInfraManifest(
+        tenancy_name="paul62285",
+        tenancy_ocid="ocid1.tenancy.oc1..testtenancy",
+        user_ocid="ocid1.user.oc1..testuser",
+        region="us-phoenix-1",
+        availability_domains=PHOENIX_ADS,
+        compartment_ocid="ocid1.compartment.oc1..testcomp",
+        vcn_ocid="ocid1.vcn.oc1..testvcn",
+        public_subnet_ocid="ocid1.subnet.oc1..testsub",
+        budget_ocid="ocid1.budget.oc1..testbud",
+        ssh_private_key_path=ssh_priv,
+        ssh_public_key_path=ssh_pub,
+        raw={"promo_start_utc": "2026-12-17T00:00:00Z", "promo_hard_deadline_utc": OCI_ZERO_SPEND_HARD_DEADLINE_UTC},
+    )
+
+    def _make_runner(terminated_ids: list[str], instances: list[dict], usage_usd: float = 0.0) -> OciCliRunner:
+        class _FakeRunner(OciCliRunner):
+            def query_live_usage_usd(self, *args, **kwargs):
+                return usage_usd
+
+            def run_json(self, args, **kw):
+                if args[:3] == ["compute", "instance", "list"]:
+                    return {"data": instances}
+                if args[:3] == ["compute", "instance", "terminate"]:
+                    terminated_ids.append(args[args.index("--instance-id") + 1])
+                    return {"data": {}}
+                return {"data": []}
+
+        return _FakeRunner(dry_run=False)
+
+    # (a) Active unbilled burn / ledger >= $240 triggers emergency teardown even when Usage API lags at $0.00
+    ledger_budget = OciSpendLedger(oci_tmp_dir / "spend_budget.jsonl", max_budget_usd=240.0)
+    ledger_budget.record(
+        phase="phase1",
+        resource_id="ocid1.instance.oc1..spot1",
+        shape_or_sku="VM.Standard.E5.Flex",
+        status="RUNNING",
+        elapsed_sec=3600.0,
+        estimated_usd=241.0,
+        conservative_usd=241.0,
+    )
+    term_budget: list[str] = []
+    spot_and_head = [
+        {
+            "id": "ocid1.instance.oc1..head1",
+            "shape": "VM.Standard.E5.Flex",
+            "lifecycle-state": "RUNNING",
+            "time-created": "2026-12-18T00:00:00Z",
+            "shape-config": {"ocpus": 1, "memory-in-gbs": 4},
+            "freeform-tags": {"vardictrust_role": "drain_head", "vardictrust_max_runtime_sec": "604800"},
+        },
+        {
+            "id": "ocid1.instance.oc1..spot1",
+            "shape": "VM.Standard3.Flex",
+            "lifecycle-state": "RUNNING",
+            "time-created": "2026-12-18T01:00:00Z",
+            "shape-config": {"ocpus": 7, "memory-in-gbs": 56},
+            "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+            "freeform-tags": {"vardictrust_role": "phase1_worker"},
+        },
+    ]
+    rep_budget = enforce_zero_true_spend_guard(
+        _make_runner(term_budget, spot_and_head, usage_usd=0.0),
+        infra=infra,
+        spend_ledger=ledger_budget,
+        now_epoch=_parse_iso_epoch("2026-12-19T00:00:00Z"),
+    )
+    assert rep_budget["emergency_teardown_triggered"] is True
+    assert rep_budget["ok"] is False
+    assert any("budget_cap_reached" in r for r in rep_budget["trigger_reasons"])
+    assert set(term_budget) == {"ocid1.instance.oc1..head1", "ocid1.instance.oc1..spot1"}
+
+    # (b) Day-27 hard deadline (2027-01-13T00:00:00Z, 72h before Promo expiry) triggers immediate teardown
+    ledger_dl = OciSpendLedger(oci_tmp_dir / "spend_dl.jsonl", max_budget_usd=240.0)
+    term_dl: list[str] = []
+    rep_dl = enforce_zero_true_spend_guard(
+        _make_runner(term_dl, spot_and_head, usage_usd=15.0),
+        infra=infra,
+        spend_ledger=ledger_dl,
+        now_epoch=_parse_iso_epoch("2027-01-13T00:05:00Z"),
+    )
+    assert rep_dl["emergency_teardown_triggered"] is True
+    assert any("promo_hard_deadline_reached" in r for r in rep_dl["trigger_reasons"])
+    assert set(term_dl) == {"ocid1.instance.oc1..head1", "ocid1.instance.oc1..spot1"}
+
+    # (c) Rogue non-Head On-Demand VM is terminated immediately even when well under budget
+    ledger_rogue = OciSpendLedger(oci_tmp_dir / "spend_rogue.jsonl", max_budget_usd=240.0)
+    term_rogue: list[str] = []
+    rogue_vms = [
+        spot_and_head[0],
+        {
+            "id": "ocid1.instance.oc1..rogueod",
+            "shape": "VM.Standard.E5.Flex",
+            "lifecycle-state": "RUNNING",
+            "time-created": "2026-12-18T02:00:00Z",
+            "shape-config": {"ocpus": 10, "memory-in-gbs": 96},
+            "preemptible-instance-config": None,
+            "freeform-tags": {"vardictrust_role": "phase1_worker"},
+        },
+    ]
+    rep_rogue = enforce_zero_true_spend_guard(
+        _make_runner(term_rogue, rogue_vms, usage_usd=1.0),
+        infra=infra,
+        spend_ledger=ledger_rogue,
+        now_epoch=_parse_iso_epoch("2026-12-18T03:00:00Z"),
+    )
+    assert rep_rogue["emergency_teardown_triggered"] is False
+    assert rep_rogue["terminated_rogue_on_demand_ocids"] == ["ocid1.instance.oc1..rogueod"]
+    assert "ocid1.instance.oc1..rogueod" in term_rogue
+
+
+def test_payg_teardown_lock_reconciled_lag_floor_full_footprint_and_a1_guard(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Real-data provenance: live PAYG infra_manifest.json (paul62285 / us-phoenix-1 / OCS-10528018)
+    # and official Oracle PAYG SKU pricing (B97384/B97385, B94176/B94177, B92306/B92307, B93297/B93298, B91961/B91962).
+    import fcntl
+    from lib.drive_archive import _parse_iso_epoch
+    from lib.oci_control_plane import (
+        OCI_BUDGET_ALERT_USD,
+        OCI_EMERGENCY_HALT_FLAG_REL,
+        OCI_SHAPE_PRICING,
+        OCI_ZERO_SPEND_HARD_DEADLINE_UTC,
+        POST_TERMINATION_USAGE_LAG_SEC,
+        OciInfraManifest,
+        enforce_zero_true_spend_guard,
+        estimate_live_compartment_unbilled_accrual_usd,
+    )
+
+    monkeypatch.setattr("lib.oci_lifecycle_guard.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "lib.oci_lifecycle_guard.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", ""),
+    )
+
+    # 1. PAYG constants & per-AD quotas (live infra_manifest.json + OCI_SHAPE_PRICING)
+    assert OCI_BUDGET_ALERT_USD == pytest.approx(200.0)
+    assert POST_TERMINATION_USAGE_LAG_SEC == 16 * 3600
+    assert OCI_EMERGENCY_HALT_FLAG_REL == "logs/oci_emergency_halt.flag"
+    assert OCI_SHAPE_PRICING["VM.Standard.E5.Flex"].max_ocpus_per_ad == 83
+    assert OCI_SHAPE_PRICING["VM.Standard.E5.Flex"].max_mem_gbs_per_ad == 1250
+    assert OCI_SHAPE_PRICING["VM.Standard3.Flex"].max_ocpus_per_ad == 62
+    assert OCI_SHAPE_PRICING["VM.Standard3.Flex"].max_mem_gbs_per_ad == 1666
+    assert OCI_SHAPE_PRICING["VM.Standard.E3.Flex"].max_ocpus_per_ad == 100
+    assert OCI_SHAPE_PRICING["VM.Standard.E3.Flex"].max_mem_gbs_per_ad == 1666
+    assert OCI_SHAPE_PRICING["VM.Standard.A1.Flex"].max_ocpus_per_ad == 250
+    assert OCI_SHAPE_PRICING["VM.Standard.A1.Flex"].max_mem_gbs_per_ad == 1666
+    assert OCI_SHAPE_PRICING["VM.Standard.A2.Flex"].max_ocpus_per_ad == 178
+
+    if DEFAULT_OCI_MANIFEST_PATH.is_file():
+        live_mf = load_oci_infra_manifest(DEFAULT_OCI_MANIFEST_PATH, enforce_mode_0600=True)
+        assert live_mf.budget_amount_usd == pytest.approx(200.0)
+        comp_lim = live_mf.raw["compute_limits"]
+        assert comp_lim["standard-e5-core-count"]["JkfB:PHX-AD-1"] == 83
+        assert comp_lim["standard3-core-count"]["JkfB:PHX-AD-1"] == 62
+        assert comp_lim["standard-e3-core-ad-count"]["JkfB:PHX-AD-1"] == 100
+        assert comp_lim["standard-a1-core-count"]["JkfB:PHX-AD-1"] == 250
+        assert comp_lim["standard-a2-core-count"]["JkfB:PHX-AD-1"] == 178
+        assert live_mf.raw["block_storage_limits"]["total-storage-gb"]["JkfB:PHX-AD-1"] == 61440
+        assert live_mf.raw.get("promo_window_budget_ocid", "").startswith("ocid1.budget.oc1.phx.")
+
+    # 2. OciSpendLedger.reconcile_terminated_resource: max(upfront, actual) (ZERO 2x double-count) + 16h monotonic lag
+    ledger_p = oci_tmp_dir / "logs" / "oci_spend_ledger.jsonl"
+    ledger = OciSpendLedger(ledger_p)
+    t_base = _parse_iso_epoch("2026-12-18T10:00:00Z")
+    assert t_base is not None
+
+    # Case A: upfront=8.0, actual=5.5 -> reconciled via max(8.0, 5.5) = 8.0 (NOT 8.0 + 5.5 = 13.5!)
+    ledger.record(
+        phase="phase1",
+        resource_id="ocid1.instance.oc1.phx.worker_a",
+        shape_or_sku="VM.Standard.E5.Flex",
+        status="LAUNCHED",
+        elapsed_sec=0.0,
+        estimated_usd=6.0,
+        conservative_usd=8.0,
+        now_epoch=t_base,
+    )
+    eff_a = ledger.reconcile_terminated_resource(
+        "ocid1.instance.oc1.phx.worker_a",
+        actual_accrued_usd=5.5,
+        terminated_epoch=t_base + 3600.0,
+        usage_anchor_at_term_usd=0.0,
+    )
+    assert eff_a == pytest.approx(8.0)
+    assert ledger.effective_spent_usd(now_epoch=t_base + 7200.0) == pytest.approx(8.0)
+
+    # Case B: upfront=8.0, actual=11.25 -> reconciled via max(8.0, 11.25) = 11.25 (NOT 8.0 + 11.25 = 19.25!)
+    ledger.record(
+        phase="phase1",
+        resource_id="ocid1.instance.oc1.phx.worker_b",
+        shape_or_sku="VM.Standard.E5.Flex",
+        status="LAUNCHED",
+        elapsed_sec=0.0,
+        estimated_usd=7.0,
+        conservative_usd=8.0,
+        now_epoch=t_base + 4000.0,
+    )
+    # Lagged Usage API reports $50.00 AFTER worker_b's upfront $8.00 was booked (swallowing upfront into base!)
+    ledger.anchor_oci_usage_spend(50.0, now_epoch=t_base + 5000.0)
+    eff_b = ledger.reconcile_terminated_resource(
+        "ocid1.instance.oc1.phx.worker_b",
+        actual_accrued_usd=11.25,
+        terminated_epoch=t_base + 7200.0,
+        usage_anchor_at_term_usd=50.0,
+    )
+    # Must equal 50.0 + 11.25 = 61.25 (neither 50 + 3.25 = 53.25 lag drop, nor 50 + 8 + 11.25 = 69.25 double-count!)
+    assert eff_b == pytest.approx(61.25)
+    # Idempotent re-reconcile
+    assert ledger.reconcile_terminated_resource(
+        "ocid1.instance.oc1.phx.worker_b",
+        actual_accrued_usd=11.25,
+        terminated_epoch=t_base + 7200.0,
+        usage_anchor_at_term_usd=50.0,
+    ) == pytest.approx(61.25)
+    # Monotonic across 1h, 15h, Usage-API catch-up, and >16h
+    assert ledger.effective_spent_usd(now_epoch=t_base + 7200.0 + 3600.0) == pytest.approx(61.25)
+    assert ledger.effective_spent_usd(now_epoch=t_base + 7200.0 + 15 * 3600.0) == pytest.approx(61.25)
+    # Usage API catches up to 61.25 inside 16h window -> must stay 61.25 (zero double-count!)
+    assert ledger.anchor_oci_usage_spend(61.25, now_epoch=t_base + 7200.0 + 10 * 3600.0) == pytest.approx(61.25)
+    assert ledger.effective_spent_usd(now_epoch=t_base + 7200.0 + 20 * 3600.0) == pytest.approx(61.25)
+
+    # 3. 0-VPU pricing fix + ONE tenancy-wide 2/12 A1.Flex pool + dual tenancy_ocid & compartment_ocid scan
+    ten_id = "ocid1.tenancy.oc1..roottenancy"
+    comp_id = "ocid1.compartment.oc1..studycomp"
+    now_ep = _parse_iso_epoch("2026-12-18T12:00:00Z")
+    assert now_ep is not None
+
+    class _DualScanRunner(OciCliRunner):
+        def run_json(self, args, **kw):
+            cid = args[args.index("--compartment-id") + 1] if "--compartment-id" in args else ""
+            if args[:3] == ["compute", "instance", "list"]:
+                if cid == comp_id:
+                    # First 2c/12g A1.Flex in study compartment (consumes tenancy-wide 2/12 free pool)
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.instance.a1_head",
+                                "shape": "VM.Standard.A1.Flex",
+                                "lifecycle-state": "RUNNING",
+                                "time-created": "2026-12-18T10:00:00Z",
+                                "shape-config": {"ocpus": 2, "memory-in-gbs": 12},
+                                "freeform-tags": {"vardictrust_role": "always_free_sentinel"},
+                            }
+                        ]
+                    }
+                if cid == ten_id:
+                    # Second 2c/12g A1.Flex in root tenancy MUST be billed as paid (exceeds single 2/12 free pool!)
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.instance.a1_stray_root",
+                                "shape": "VM.Standard.A1.Flex",
+                                "lifecycle-state": "RUNNING",
+                                "time-created": "2026-12-18T11:00:00Z",
+                                "shape-config": {"ocpus": 2, "memory-in-gbs": 12},
+                                "freeform-tags": {},
+                            }
+                        ]
+                    }
+            if args[:3] == ["bv", "volume", "list"]:
+                if cid == comp_id:
+                    # 200 GB free pool covered by 200 GB boot vol below, so this 1000 GB @ 0-VPU volume MUST price at 0-VPU ($0.0255/GB-mo), NOT 10-VPU ($0.0425/GB-mo)!
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.vol.0vpu",
+                                "size-in-gbs": 1000,
+                                "vpus-per-gb": 0,
+                                "lifecycle-state": "AVAILABLE",
+                                "time-created": "2026-12-18T11:00:00Z",
+                            }
+                        ]
+                    }
+                return {"data": []}
+            if args[:3] == ["bv", "boot-volume", "list"]:
+                ad = args[args.index("--availability-domain") + 1]
+                if cid == comp_id and ad == "JkfB:PHX-AD-1":
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.boot.a1",
+                                "size-in-gbs": 200,
+                                "vpus-per-gb": 10,
+                                "lifecycle-state": "AVAILABLE",
+                                "time-created": "2026-12-18T10:00:00Z",
+                            }
+                        ]
+                    }
+                return {"data": []}
+            if args[:3] == ["bv", "backup", "list"] and cid == ten_id:
+                return {
+                    "data": [
+                        {"id": f"ocid1.bak.{i}", "lifecycle-state": "AVAILABLE", "time-created": "2026-12-18T10:00:00Z"}
+                        for i in range(6)
+                    ]
+                }
+            if args[:3] == ["network", "public-ip", "list"] and cid == ten_id:
+                return {
+                    "data": [
+                        {"id": "ocid1.pubip.root_unattached", "lifetime": "RESERVED", "lifecycle-state": "AVAILABLE", "assigned-entity-id": None, "time-created": "2026-12-18T11:00:00Z"}
+                    ]
+                }
+            if args[:3] == ["network", "nat-gateway", "list"] and cid == ten_id:
+                return {"data": [{"id": "ocid1.natgw.root1", "lifecycle-state": "AVAILABLE", "time-created": "2026-12-18T11:00:00Z"}]}
+            if args[:3] == ["os", "ns", "get"]:
+                return {"data": "axwlaaa2nx28"}
+            if args[:3] == ["os", "bucket", "list"] and cid == comp_id:
+                return {"data": [{"name": "vt-clinical-v2-free", "approximate-size": 9_500_000_000}]}
+            return {"data": []}
+
+    accrual = estimate_live_compartment_unbilled_accrual_usd(
+        _DualScanRunner(dry_run=False),
+        compartment_ocid=comp_id,
+        tenancy_ocid=ten_id,
+        availability_domains=PHOENIX_ADS,
+        now_epoch=now_ep,
+    )
+    assert accrual["active_paid_vms"] == 1  # second 2/12 A1 in root tenancy exceeds single 2/12 free pool!
+    assert accrual["backup_count"] == 6
+    assert accrual["unattached_reserved_ips"] == 1
+    assert accrual["nat_gw_or_lb"] == 1
+    assert accrual["object_storage_bytes"] == 9_500_000_000
+    assert accrual["has_paid_footprint"] is True
+    # Verify 0-VPU volume priced at 0-VPU ($0.035417/hr for 1000 GB), NOT 10-VPU ($0.059028/hr):
+    expected_0vpu_hr = compute_block_volume_cost_usd(1000.0, 0, 1.0)
+    expected_2nd_a1_hr = compute_vm_hourly_usd(
+        "VM.Standard.A1.Flex", 2, 12, preemptible=False, bill_boot_volume=False, always_free_a1_ocpus=0.0, always_free_a1_ram_gbs=0.0
+    )
+    assert expected_0vpu_hr == pytest.approx(0.035417, abs=1e-5)
+    assert accrual["active_hourly_burn_usd"] >= expected_0vpu_hr + expected_2nd_a1_hr + 0.01 + 0.045
+
+    # 4. Non-VM paid footprint (>9.0 GB Object Storage / root stray) triggers teardown + atomic oci_emergency_halt.flag
+    ssh_priv = oci_tmp_dir / "id_ed25519"
+    ssh_pub = oci_tmp_dir / "id_ed25519.pub"
+    ssh_priv.write_text("dummy", encoding="utf-8")
+    ssh_pub.write_text("dummy", encoding="utf-8")
+    infra = OciInfraManifest(
+        tenancy_name="paul62285",
+        tenancy_ocid=ten_id,
+        user_ocid="ocid1.user.oc1..testuser",
+        region="us-phoenix-1",
+        availability_domains=PHOENIX_ADS,
+        compartment_ocid=comp_id,
+        vcn_ocid="ocid1.vcn.oc1..testvcn",
+        public_subnet_ocid="ocid1.subnet.oc1..testsub",
+        budget_ocid="ocid1.budget.oc1..testbud",
+        ssh_private_key_path=ssh_priv,
+        ssh_public_key_path=ssh_pub,
+        raw={"promo_start_utc": "2026-12-17T00:00:00Z", "promo_hard_deadline_utc": OCI_ZERO_SPEND_HARD_DEADLINE_UTC},
+    )
+
+    deleted_root_ips: list[str] = []
+
+    class _NonVmPaidFootprintRunner(OciCliRunner):
+        def query_live_usage_usd(self, *a, **kw):
+            return 0.0
+
+        def run_json(self, args, **kw):
+            cid = args[args.index("--compartment-id") + 1] if "--compartment-id" in args else ""
+            if args[:3] == ["network", "public-ip", "list"] and cid == ten_id:
+                return {
+                    "data": [
+                        {"id": "ocid1.pubip.root_stray", "lifetime": "RESERVED", "lifecycle-state": "AVAILABLE", "assigned-entity-id": None, "time-created": "2026-12-17T00:00:00Z"}
+                    ]
+                }
+            if args[:3] == ["network", "public-ip", "delete"]:
+                deleted_root_ips.append(args[args.index("--public-ip-id") + 1])
+                return {"data": {}}
+            return {"data": []}
+
+    dl_ledger = OciSpendLedger(oci_tmp_dir / "logs" / "dl_nonvm_spend.jsonl", max_budget_usd=240.0)
+    rep_nonvm = enforce_zero_true_spend_guard(
+        _NonVmPaidFootprintRunner(dry_run=False),
+        infra=infra,
+        spend_ledger=dl_ledger,
+        now_epoch=_parse_iso_epoch("2027-01-13T00:01:00Z"),
+    )
+    assert rep_nonvm["emergency_teardown_triggered"] is True
+    assert "ocid1.pubip.root_stray" in deleted_root_ips
+    halt_flag = oci_tmp_dir / OCI_EMERGENCY_HALT_FLAG_REL
+    assert halt_flag.is_file()
+
+    # 5. Auto-load active instance+volume OCIDs from logs/oci_phase1_state.json as protected_ocids under logs/oci_reap.lock
+    reap_tmp = oci_tmp_dir / "reap_guard_cache"
+    (reap_tmp / "logs").mkdir(parents=True, exist_ok=True)
+    (reap_tmp / "logs" / "oci_phase1_state.json").write_text(
+        json.dumps(
+            {
+                "head": {"instance_ocid": "ocid1.instance.head_active", "shape": "VM.Standard.A1.Flex"},
+                "workers": {
+                    "w01_pilot": {
+                        "state": "PREEMPTED_AWAITING_CAPACITY",
+                        "instance_ocid": "",
+                        "volume_ocid": "ocid1.vol.recovering_20vpu",
+                    },
+                    "w02_done": {
+                        "state": "COMPLETED",
+                        "instance_ocid": "ocid1.instance.done_old",
+                        "volume_ocid": "ocid1.vol.done_scratch",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    downgraded_during_guard: list[str] = []
+    deleted_during_guard: list[str] = []
+    reap_lock_observed_held: list[bool] = []
+
+    class _StateProtectedReapRunner(OciCliRunner):
+        def query_live_usage_usd(self, *a, **kw):
+            return 1.0
+
+        def run_json(self, args, **kw):
+            cid = args[args.index("--compartment-id") + 1] if "--compartment-id" in args else ""
+            if args[:3] == ["bv", "volume", "list"] and cid == comp_id:
+                # Verify logs/oci_reap.lock is held with LOCK_EX while reap_orphan_paid_resources executes!
+                reap_lock_p = reap_tmp / "logs" / "oci_reap.lock"
+                if reap_lock_p.is_file():
+                    probe_fd = os.open(str(reap_lock_p), os.O_RDWR)
+                    try:
+                        try:
+                            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                            reap_lock_observed_held.append(False)
+                        except BlockingIOError:
+                            reap_lock_observed_held.append(True)
+                    finally:
+                        os.close(probe_fd)
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.vol.recovering_20vpu",
+                            "vpus-per-gb": 20,
+                            "size-in-gbs": 500,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": "2026-12-17T00:00:00Z",
+                            "freeform-tags": {"vardictrust_role": "staging"},
+                        },
+                        {
+                            "id": "ocid1.vol.done_scratch",
+                            "vpus-per-gb": 20,
+                            "size-in-gbs": 100,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": "2026-12-17T00:00:00Z",
+                            "freeform-tags": {"vardictrust_role": "scratch"},
+                        },
+                    ]
+                }
+            if args[:3] == ["bv", "volume", "update"]:
+                downgraded_during_guard.append(args[args.index("--volume-id") + 1])
+                return {"data": {}}
+            if args[:3] == ["bv", "volume", "delete"]:
+                deleted_during_guard.append(args[args.index("--volume-id") + 1])
+                return {"data": {}}
+            return {"data": []}
+
+    reap_ledger = OciSpendLedger(reap_tmp / "logs" / "oci_spend_ledger.jsonl", max_budget_usd=240.0)
+    rep_guard = enforce_zero_true_spend_guard(
+        _StateProtectedReapRunner(dry_run=False),
+        infra=infra,
+        spend_ledger=reap_ledger,
+        now_epoch=_parse_iso_epoch("2026-12-18T12:00:00Z"),
+    )
+    assert rep_guard["ok"] is True
+    assert "ocid1.vol.recovering_20vpu" not in downgraded_during_guard
+    assert "ocid1.vol.recovering_20vpu" in rep_guard["reap_report"]["skipped_protected_ocids"]
+    assert "ocid1.vol.done_scratch" in deleted_during_guard
+    assert (reap_tmp / "logs" / "oci_reap.lock").is_file()
+    assert reap_lock_observed_held and all(reap_lock_observed_held)
+
+
+def test_scale_block_volume_vpu_handles_provisioning_conflict_and_600s_default():
+    import inspect
+    from lib.oci_smoke_runner import _wait_for_volume_available
+
+    assert inspect.signature(_wait_for_volume_available).parameters["timeout_sec"].default == 600.0
+
+    # Case A: volume transitions PROVISIONING -> AVAILABLE already at target vpus-per-gb (no second update)
+    calls_a: list[list[str]] = []
+    polls_a = 0
+    tick_a = [0.0]
+
+    class FakeRunnerAlreadyAtTarget:
+        dry_run = False
+
+        def run_json(self, args):
+            nonlocal polls_a
+            calls_a.append(list(args))
+            if args[:3] == ["bv", "volume", "update"]:
+                raise RuntimeError(
+                    'ServiceError: {"code": "Conflict", "message": "Volume ocid1.vol.a cannot be updated in state PROVISIONING. Volume must be in state AVAILABLE"}'
+                )
+            if args[:3] == ["bv", "volume", "get"]:
+                polls_a += 1
+                if polls_a == 1:
+                    return {"data": {"id": "ocid1.vol.a", "lifecycle-state": "PROVISIONING", "vpus-per-gb": 20}}
+                return {"data": {"id": "ocid1.vol.a", "lifecycle-state": "AVAILABLE", "vpus-per-gb": 0}}
+            return {"data": {}}
+
+    res_a = scale_block_volume_vpu(
+        FakeRunnerAlreadyAtTarget(),
+        "ocid1.vol.a",
+        0,
+        poll_sec=5.0,
+        sleep_fn=lambda s: tick_a.__setitem__(0, tick_a[0] + s),
+        monotonic_fn=lambda: tick_a[0],
+    )
+    assert res_a["data"]["vpus-per-gb"] == 0
+    assert [c[:3] for c in calls_a] == [
+        ["bv", "volume", "update"],
+        ["bv", "volume", "get"],
+        ["bv", "volume", "get"],
+    ]
+
+    # Case B: volume transitions PROVISIONING -> AVAILABLE at a different VPU -> retries update once
+    calls_b: list[list[str]] = []
+    update_attempts_b = 0
+    polls_b = 0
+    tick_b = [0.0]
+
+    class FakeRunnerRetryUpdate:
+        dry_run = False
+
+        def run_json(self, args):
+            nonlocal update_attempts_b, polls_b
+            calls_b.append(list(args))
+            if args[:3] == ["bv", "volume", "update"]:
+                update_attempts_b += 1
+                if update_attempts_b == 1:
+                    raise RuntimeError(
+                        'ServiceError: {"code": "Conflict", "message": "Volume ocid1.vol.b cannot be updated in state PROVISIONING. Volume must be in state AVAILABLE"}'
+                    )
+                return {"data": {"id": "ocid1.vol.b", "lifecycle-state": "PROVISIONING", "vpus-per-gb": 20}}
+            if args[:3] == ["bv", "volume", "get"]:
+                polls_b += 1
+                if polls_b == 1:
+                    return {"data": {"id": "ocid1.vol.b", "lifecycle-state": "PROVISIONING", "vpus-per-gb": 0}}
+                return {"data": {"id": "ocid1.vol.b", "lifecycle-state": "AVAILABLE", "vpus-per-gb": 0}}
+            return {"data": {}}
+
+    res_b = scale_block_volume_vpu(
+        FakeRunnerRetryUpdate(),
+        "ocid1.vol.b",
+        20,
+        poll_sec=5.0,
+        sleep_fn=lambda s: tick_b.__setitem__(0, tick_b[0] + s),
+        monotonic_fn=lambda: tick_b[0],
+    )
+    assert res_b["data"]["vpus-per-gb"] == 20
+    assert [c[:3] for c in calls_b] == [
+        ["bv", "volume", "update"],
+        ["bv", "volume", "get"],
+        ["bv", "volume", "get"],
+        ["bv", "volume", "update"],
+    ]
+
+
+
+
+

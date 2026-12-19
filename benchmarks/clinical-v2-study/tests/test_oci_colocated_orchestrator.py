@@ -1,0 +1,1105 @@
+# Real-data provenance: config/plane0_pods_manifest.json (4 reference FASTAs, 350 P0 Tier-0 static truths,
+# P0 INPLACE_SYMLINK scratch/g4 truths/BEDs, P3_C08D4_HG002_2x250_bam, P2_C14D4_PRJEB44073_ERR5644726,
+# P4_C01D3_HG004_Illumina_2x250, P6_C03D3_COLO829T_ERR2752450, P6_C03D3_COLO829R_ERR2752449,
+# P6_C08D2_COLO829_75pct_ERR4093259, P7_C03D4_Hs578_Tumor_Illumina, P7_C03D4_Hs578_Normal_Illumina)
+# and config/claims_72_matrix.tsv (72 primary + 14 companion study cohorts).
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import uuid
+
+import pytest
+
+from lib._conveyor import DEFAULT_CACHE_DIR, DEFAULT_MANIFEST, REPO_ROOT, extract_sq_m5_map
+import lib.cohort_stager as cohort_stager
+from lib.cohort_stager import (
+    VALID_DRIVE_ARCHIVE_MODES,
+    evict_pod,
+    is_pod_completed_and_harvested,
+    materialize_pod,
+    record_pod_completed,
+    record_pod_harvested,
+    validate_sq_m5_preflight,
+)
+from lib.golden_fixture_harvester import HarvestManifest
+from lib.oci_colocated_orchestrator import (
+    PILOT_PODS,
+    RETENTION_AFFINITY_CHAINS,
+    UNSEEN_SOC_CALLERS,
+    UNSEEN_SOC_PODS,
+    UNSEEN_SOC_TARGETS,
+    EvaluationUnitSpec,
+    _derive_default_harvest_cases,
+    assert_pilot_gate_g_locked,
+    build_colocated_pod_execution_plan,
+    build_global_plane2a_plan,
+    evaluate_unseen_soc_chr22_canary,
+    handoff_completed_worker_to_drain,
+    main as orch_main,
+    plan_oci_pod_waves,
+    plan_p0_and_scratch_g4_bootstrap,
+    run_pod_compute_and_harvest_live,
+    select_oci_shape_and_ad,
+)
+from lib.oci_control_plane import OciCliRunner, OciSpendLedger, PHOENIX_ADS
+from lib.resource_governor import CheckpointLedger
+from lib.run_claim_shard import precompute_claim_shard
+
+SAMTOOLS_BIN = Path(DEFAULT_CACHE_DIR) / "conda-cli" / "bin" / "samtools"
+BGZIP_BIN = Path(DEFAULT_CACHE_DIR) / "conda-cli" / "bin" / "bgzip"
+TABIX_BIN = Path(DEFAULT_CACHE_DIR) / "conda-cli" / "bin" / "tabix"
+COLO829_S3_BAM = (
+    REPO_ROOT
+    / "VarDictJava"
+    / "src"
+    / "test"
+    / "resources"
+    / "com"
+    / "astrazeneca"
+    / "vardict"
+    / "integrationtests"
+    / "Colo829-18_S3-sort.bam"
+)
+HG19_TEST_FA = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hg19.fa"
+S3_TEST_BED = REPO_ROOT / "harness" / "slices" / "s3.bed"
+GOLDEN_SIMPLE_VCF = REPO_ROOT / "golden" / "vardict.simple.vcf"
+
+ALL_STUDY_COMPUTE_PODS: tuple[str, ...] = (
+    "P1",
+    "P2",
+    "P3",
+    "P4a",
+    "P4b",
+    "P5a",
+    "P5b",
+    "P6a",
+    "P6b",
+    "P7",
+    "P8a",
+    "P8b",
+    "P8c",
+    "P9",
+    "P10a",
+    "P10b",
+)
+
+
+@pytest.fixture
+def oci_tmp_dir():
+    d = Path(DEFAULT_CACHE_DIR) / "tmp" / f"pytest_oci_{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _write_verbatim_manifest_slice(dst_path: Path, item_ids: set[str]) -> dict:
+    """Extract a verbatim real-data item slice from config/plane0_pods_manifest.json."""
+    full_manifest = json.loads(Path(DEFAULT_MANIFEST).read_text(encoding="utf-8"))
+    selected = [dict(it) for it in full_manifest["items"] if str(it.get("id")) in item_ids]
+    found_ids = {str(it["id"]) for it in selected}
+    missing = sorted(item_ids - found_ids)
+    assert not missing, f"Missing expected real manifest item IDs: {missing}"
+    sliced = {
+        "schema_version": full_manifest["schema_version"],
+        "description": full_manifest["description"],
+        "min_free_gb": full_manifest["min_free_gb"],
+        "min_avail_mem_gb": full_manifest["min_avail_mem_gb"],
+        "blackout_window_local": dict(full_manifest["blackout_window_local"]),
+        "prebake_pods": list(full_manifest["prebake_pods"]),
+        "references": json.loads(json.dumps(full_manifest["references"])),
+        "items": selected,
+    }
+    dst_path.write_text(json.dumps(sliced, indent=2) + "\n", encoding="utf-8")
+    return sliced
+
+
+def _write_real_colo829_cram31_slice(
+    dst_cram: Path,
+    *,
+    ref_fa: Path = HG19_TEST_FA,
+    source_bam: Path = COLO829_S3_BAM,
+) -> tuple[Path, Path, dict[str, str]]:
+    """
+    Real-data provenance: encode a valid CRAM 3.1 + .crai slice with true `@SQ M5` digests
+    from git-tracked `VarDictJava` `Colo829-18_S3-sort.bam` reheadered to match `hg19.fa.fai`.
+    """
+    assert SAMTOOLS_BIN.is_file(), f"Missing samtools: {SAMTOOLS_BIN}"
+    assert source_bam.is_file(), f"Missing VarDictJava BAM: {source_bam}"
+    assert ref_fa.is_file(), f"Missing VarDictJava FASTA: {ref_fa}"
+    fai_p = Path(f"{ref_fa}.fai")
+    assert fai_p.is_file(), f"Missing FASTA index: {fai_p}"
+
+    dict_txt = subprocess.check_output([str(SAMTOOLS_BIN), "dict", str(ref_fa)], text=True)
+    sq_lens: dict[str, int] = {}
+    sq_m5: dict[str, str] = {}
+    hdr_lines: list[str] = []
+    for line in dict_txt.splitlines():
+        if line.startswith("@HD"):
+            hdr_lines.append("@HD\tVN:1.6\tSO:coordinate")
+        elif line.startswith("@SQ"):
+            hdr_lines.append(line)
+            fields = dict(tok.split(":", 1) for tok in line.split("\t")[1:] if ":" in tok)
+            sn = fields.get("SN", "")
+            if sn and "LN" in fields:
+                sq_lens[sn] = int(fields["LN"])
+            if sn and "M5" in fields:
+                sq_m5[sn] = fields["M5"].lower()
+    assert "chr1" in sq_lens and "chr1" in sq_m5
+
+    orig_hdr = subprocess.check_output([str(SAMTOOLS_BIN), "view", "-H", str(source_bam)], text=True)
+    for line in orig_hdr.splitlines():
+        if line.startswith("@RG"):
+            hdr_lines.append(line)
+    if not any(ln.startswith("@RG") for ln in hdr_lines):
+        hdr_lines.append("@RG\tID:COLO829_S3\tSM:COLO829_S3\tPL:ILLUMINA")
+
+    raw_reads = subprocess.check_output([str(SAMTOOLS_BIN), "view", str(source_bam)], text=True).splitlines()
+    kept: list[str] = []
+    for rline in raw_reads:
+        cols = rline.split("\t")
+        rname = cols[2]
+        if rname not in sq_lens:
+            continue
+        pos = int(cols[3])
+        if pos <= 0 or pos + len(cols[9]) > sq_lens[rname]:
+            continue
+        rnext, pnext = cols[6], int(cols[7])
+        if rnext not in ("=", "*") and rnext not in sq_lens:
+            cols[6] = "*"
+            cols[7] = "0"
+            cols[8] = "0"
+            rline = "\t".join(cols)
+        elif rnext in ("=", rname) and pnext > sq_lens[rname]:
+            cols[6] = "*"
+            cols[7] = "0"
+            cols[8] = "0"
+            rline = "\t".join(cols)
+        kept.append(rline)
+    assert len(kept) >= 50
+
+    dst_cram.parent.mkdir(parents=True, exist_ok=True)
+    sam_tmp = dst_cram.with_suffix(".reheader.sam")
+    sam_tmp.write_text("\n".join(hdr_lines + kept) + "\n", encoding="utf-8")
+    try:
+        subprocess.check_call(
+            [
+                str(SAMTOOLS_BIN),
+                "sort",
+                "-O",
+                "cram,version=3.1",
+                "--reference",
+                str(ref_fa),
+                "--write-index",
+                "-o",
+                str(dst_cram),
+                str(sam_tmp),
+            ]
+        )
+    finally:
+        sam_tmp.unlink(missing_ok=True)
+
+    crai_p = Path(f"{dst_cram}.crai")
+    assert dst_cram.is_file() and dst_cram.stat().st_size > 0
+    assert crai_p.is_file() and crai_p.stat().st_size > 0
+    extracted = extract_sq_m5_map(dst_cram)
+    validate_sq_m5_preflight(dst_cram, {"chr1": sq_m5["chr1"]})
+    assert extracted["chr1"] == sq_m5["chr1"]
+    return dst_cram, crai_p, {"chr1": sq_m5["chr1"]}
+
+
+def _write_real_golden_vcf_gz(
+    dst_vcf_gz: Path,
+    *,
+    max_records: int = 12,
+    chrom_override: str | None = None,
+    fai_path: Path = Path(f"{HG19_TEST_FA}.fai"),
+) -> Path:
+    """Real-data provenance: slice git-tracked `golden/vardict.simple.vcf` into BGZF .vcf.gz + .tbi."""
+    assert GOLDEN_SIMPLE_VCF.is_file()
+    dst_vcf_gz.parent.mkdir(parents=True, exist_ok=True)
+    plain = dst_vcf_gz.with_suffix("")
+    if not plain.name.endswith(".vcf"):
+        plain = dst_vcf_gz.with_suffix(".vcf")
+    contig_headers: list[str] = []
+    if fai_path.is_file():
+        for raw_f in fai_path.read_text(encoding="utf-8").splitlines():
+            cols_f = raw_f.split("\t")
+            if len(cols_f) >= 2 and cols_f[0] and cols_f[1].isdigit():
+                contig_headers.append(f"##contig=<ID={cols_f[0]},length={cols_f[1]}>\n")
+    lines: list[str] = []
+    rec_n = 0
+    has_contig_hdr = False
+    with open(GOLDEN_SIMPLE_VCF, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            if raw.startswith("##contig="):
+                has_contig_hdr = True
+                lines.append(raw)
+                continue
+            if raw.startswith("#CHROM"):
+                if not has_contig_hdr and contig_headers:
+                    lines.extend(contig_headers)
+                lines.append(raw)
+                continue
+            if raw.startswith("#"):
+                lines.append(raw)
+                continue
+            if rec_n >= max_records:
+                break
+            if chrom_override:
+                cols = raw.split("\t")
+                cols[0] = chrom_override
+                lines.append("\t".join(cols))
+            else:
+                lines.append(raw)
+            rec_n += 1
+    plain.write_text("".join(lines), encoding="utf-8")
+    with open(dst_vcf_gz, "wb") as out_fh:
+        subprocess.check_call([str(BGZIP_BIN), "-c", str(plain)], stdout=out_fh)
+    subprocess.check_call([str(TABIX_BIN), "-p", "vcf", "-f", str(dst_vcf_gz)])
+    plain.unlink(missing_ok=True)
+    return dst_vcf_gz
+
+
+def test_p0_and_scratch_g4_bootstrap_remaps_refs_and_enumerates_all_real_manifest_assets(oci_tmp_dir):
+    # Real-data provenance: config/plane0_pods_manifest.json (full production manifest)
+    plan = plan_p0_and_scratch_g4_bootstrap(DEFAULT_MANIFEST, oci_tmp_dir)
+
+    assert set(plan.reference_fasta_ids) == {
+        "GRCh38.d1.vd1",
+        "GRCh38_GIABv3",
+        "GRCh38.d1.vd1_plus_IS_decoys",
+        "hs37d5",
+    }
+    assert len(plan.reference_fasta_ids) == 4
+    expected_prestage_prefix = str(oci_tmp_dir / "prestage")
+    for ref_id, cfg in plan.remapped_references.items():
+        assert str(cfg["fasta_path"]).startswith(expected_prestage_prefix), ref_id
+        assert str(cfg["bwa_prefix"]).startswith(expected_prestage_prefix), ref_id
+        assert "/scratch/g4/" not in str(cfg["bwa_prefix"]), ref_id
+        if cfg.get("hisat2_prefix"):
+            assert str(cfg["hisat2_prefix"]).startswith(expected_prestage_prefix), ref_id
+        idx_plan = plan.reference_index_plan[ref_id]
+        assert str(idx_plan["rtg_sdf_dir"]).startswith(expected_prestage_prefix)
+
+    # Exact 350 Tier-0 static truths (~24.7 GiB) + P0 INPLACE_SYMLINK truths/BEDs + HG002 S3 + Gate G fixtures
+    assert len(plan.p0_tier0_static_items) == 350
+    assert plan.p0_static_total_bytes > 20 * (1024**3)
+    assert len(plan.p0_inplace_symlink_items) >= 24
+    hg002_ids = {str(it["id"]) for it in plan.hg002_s3_items}
+    assert "P3_C08D4_HG002_2x250_bam" in hg002_ids
+    bam_entry = next(it for it in plan.hg002_s3_items if it["id"] == "P3_C08D4_HG002_2x250_bam")
+    assert any("giab.s3.amazonaws.com" in u for u in bam_entry["urls"])
+    assert len(plan.gate_g_fixtures) >= 1
+
+
+def test_select_oci_shape_and_ad_prefers_phx_ad1_preemptible_and_never_preserves_boot_vol():
+    cands = select_oci_shape_and_ad()
+    assert len(cands) >= 12
+    first = cands[0]
+    assert first.shape == "VM.Standard.E5.Flex"
+    assert first.availability_domain == "JkfB:PHX-AD-1"
+    assert first.preemptible is True
+    assert all(c.preemption_preserve_boot_volume is False for c in cands)
+
+    # Blacklist E5 in AD-1..3 Preemptible -> next candidate must fall back to E3.Flex in PHX-AD-1 Preemptible
+    blacklist = {("VM.Standard.E5.Flex", ad, True) for ad in PHOENIX_ADS}
+    fallback = select_oci_shape_and_ad(ooc_blacklist=blacklist)
+    assert fallback[0].shape == "VM.Standard.E3.Flex"
+    assert fallback[0].availability_domain == "JkfB:PHX-AD-1"
+    assert fallback[0].preemptible is True
+    assert all(c.preemption_preserve_boot_volume is False for c in fallback)
+
+
+def test_affinity_chains_real_gate_g_preterm_vcn_sync_and_chr22_soc_canary(oci_tmp_dir):
+    # Review Focus #3 + Real-data provenance: config/plane0_pods_manifest.json & config/claims_72_matrix.tsv
+    spend_ledger_path = oci_tmp_dir / "logs" / "oci_spend_ledger.jsonl"
+    spend_ledger = OciSpendLedger(spend_ledger_path)
+
+    # 1. Retention affinity wave planner (strictly side-effect-free, local P1 Plane 1 + Gate G)
+    phase1_plan = plan_oci_pod_waves(
+        DEFAULT_MANIFEST,
+        oci_tmp_dir,
+        spend_ledger,
+        remote_preindex_map={},
+        local_p1_plane1=True,
+    )
+    assert not spend_ledger_path.exists()
+    assert tuple(w.pods for w in phase1_plan.waves) == RETENTION_AFFINITY_CHAINS
+    assert phase1_plan.local_p1_plane1 is True
+    assert phase1_plan.gcp_burst == "off"
+    assert phase1_plan.waves[0].placement_candidates[0].availability_domain == "JkfB:PHX-AD-1"
+
+    # 2. Real perf_budget_result.json Gate G lock
+    ckpt = CheckpointLedger(oci_tmp_dir / "checkpoint_ledger.jsonl")
+    with pytest.raises(RuntimeError, match="perf_budget_result.json"):
+        assert_pilot_gate_g_locked(oci_tmp_dir, ckpt)
+
+    perf_dir = oci_tmp_dir / "perf_budget_issue185"
+    perf_dir.mkdir(parents=True, exist_ok=True)
+    perf_json = perf_dir / "perf_budget_result.json"
+
+    for p in PILOT_PODS:
+        record_pod_completed(ckpt, p)
+        record_pod_harvested(ckpt, p)
+
+    # Reject perf_budget_passed=False
+    perf_json.write_text(
+        json.dumps({"perf_budget_passed": False, "provenance": "live_vardictrust_binary"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="perf_budget_passed"):
+        assert_pilot_gate_g_locked(oci_tmp_dir, ckpt)
+
+    # Reject schema_smoke_default provenance
+    perf_json.write_text(
+        json.dumps({"perf_budget_passed": True, "provenance": "schema_smoke_default"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="schema_smoke_default"):
+        assert_pilot_gate_g_locked(oci_tmp_dir, ckpt)
+
+    # Reject if P3 is not COMPLETED && HARVESTED
+    ckpt_incomplete = CheckpointLedger(oci_tmp_dir / "checkpoint_incomplete.jsonl")
+    for p in ("P1", "P2"):
+        record_pod_completed(ckpt_incomplete, p)
+        record_pod_harvested(ckpt_incomplete, p)
+    live_gate_bin = str(oci_tmp_dir / "cargo-target" / "release" / "vardictrust_gate_g")
+    perf_json.write_text(
+        json.dumps(
+            {
+                "perf_budget_passed": True,
+                "provenance": "live_vardictrust_binary",
+                "gate_g_bin": live_gate_bin,
+                "gate_g_mask": "switch_185_audit",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="P3"):
+        assert_pilot_gate_g_locked(oci_tmp_dir, ckpt_incomplete)
+
+    # Unlock when live perf_budget_passed=True AND P1..P3 COMPLETED && HARVESTED
+    gate_g_info = assert_pilot_gate_g_locked(oci_tmp_dir, ckpt)
+    assert gate_g_info["gate_g_bin"] == live_gate_bin
+    assert gate_g_info["gate_g_mask"] == "switch_185_audit"
+    assert any(e.get("key") == "gate_g:issue185:locked" for e in ckpt.load_entries())
+
+    # 3. Co-located pod execution plans: Unseen SoC ONLY on P6a/P6b/P7 (COLO829/Hs578T), NEVER germline P4a
+    sliced_mf = oci_tmp_dir / "sliced_manifest.json"
+    _write_verbatim_manifest_slice(
+        sliced_mf,
+        {
+            "P4_C01D3_HG004_Illumina_2x250",
+            "P6_C03D3_COLO829T_ERR2752450",
+            "P6_C03D3_COLO829R_ERR2752449",
+            "P6_C08D2_COLO829_75pct_ERR4093259",
+            "P7_C03D4_Hs578_Tumor_Illumina",
+            "P7_C03D4_Hs578_Normal_Illumina",
+        },
+    )
+    assert UNSEEN_SOC_PODS == ("P6a", "P6b", "P7")
+    assert UNSEEN_SOC_TARGETS == ("COLO829", "Hs578T")
+    assert UNSEEN_SOC_CALLERS == ("DeepSomatic:v1.11.0", "ClairS:v0.4.1")
+
+    p4a_plan = build_colocated_pod_execution_plan(
+        "P4a",
+        manifest_path=sliced_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        gate_g_info=gate_g_info,
+        available_presets=("wgs", "somatic"),
+        include_unseen_soc=True,
+    )
+    assert p4a_plan.unseen_soc_enabled is False
+    assert len(p4a_plan.unseen_soc_invocations) == 0
+    assert "plane2a_claim_shards" not in p4a_plan.stages
+    assert p4a_plan.goldens_out_dir == oci_tmp_dir / "goldens" / "P4a"
+    assert any(inv.arm_id == "Arm_B1_gateG" and "--pre-vcf-gate-mask=switch_185_audit" in inv.argv for inv in p4a_plan.arm_invocations)
+
+    for soc_pod in ("P6a", "P6b", "P7"):
+        soc_plan = build_colocated_pod_execution_plan(
+            soc_pod,
+            manifest_path=sliced_mf,
+            cache_dir=oci_tmp_dir,
+            engine_tag="v1.3.x-baseline",
+            gate_g_info=gate_g_info,
+            include_unseen_soc=True,
+        )
+        assert soc_plan.unseen_soc_enabled is True, soc_pod
+        assert "plane2a_claim_shards" not in soc_plan.stages
+        assert soc_plan.goldens_out_dir == oci_tmp_dir / "goldens" / soc_pod
+        if soc_pod == "P6b":
+            # C08-D2 is filtered out of unseen SoC before tumor/normal split
+            assert len(soc_plan.unseen_soc_invocations) == 0
+        else:
+            assert len(soc_plan.unseen_soc_invocations) >= 2, soc_pod
+            callers_seen = {inv.notes.split()[0] for inv in soc_plan.unseen_soc_invocations}
+            assert {"DeepSomatic:v1.11.0", "ClairS:v0.4.1"}.issubset(callers_seen)
+
+    # 4. chr22 unseen-SoC cost canary: auto-selects stratum_320mb_oci (gcp_burst="off") if full-WGS > $215
+    spend_ledger.record(
+        phase="phase1",
+        resource_id="ocid1.instance.pilot",
+        shape_or_sku="VM.Standard.E5.Flex",
+        status="OK",
+        elapsed_sec=3600,
+        estimated_usd=130.0,
+        conservative_usd=130.0,
+    )
+    canary_cheap = evaluate_unseen_soc_chr22_canary(
+        chr22_elapsed_sec=300.0,
+        vm_hourly_usd=0.299,
+        pair_count=6,
+        spend_ledger=spend_ledger,
+    )
+    assert canary_cheap.selected_mode == "full_autosome_oci"
+    assert canary_cheap.gcp_burst == "off"
+
+    canary_expensive = evaluate_unseen_soc_chr22_canary(
+        chr22_elapsed_sec=2400.0,
+        vm_hourly_usd=0.598,
+        pair_count=6,
+        spend_ledger=spend_ledger,
+    )
+    assert canary_expensive.selected_mode == "stratum_320mb_oci"
+    assert canary_expensive.gcp_burst == "off"
+    assert canary_expensive.projected_full_autosome_total_usd > 215.0
+
+    # 5. Pre-termination private-VCN sync (AD-2 -> AD-1) & PHX-AD-1 20->0 VPU downgrade
+    events: list[str] = []
+
+    class FakeHandoffRunner(OciCliRunner):
+        def run_json(self, args, **kw):
+            cmd = list(args)
+            if cmd[:3] == ["compute", "instance", "terminate"]:
+                assert "--preserve-boot-volume" in cmd and "false" in cmd
+                assert "--force" in cmd
+                assert "--wait-for-state" not in cmd
+                events.append("terminate")
+                return {"data": []}
+            if cmd[:3] == ["compute", "instance", "get"]:
+                return {"data": {"id": cmd[cmd.index("--instance-id") + 1], "lifecycle-state": "TERMINATED"}}
+            if cmd[:3] == ["compute", "volume-attachment", "list"]:
+                events.append("poll_attachments")
+                return {"data": []}
+            if cmd[:3] == ["compute", "volume-attachment", "detach"]:
+                assert "--force" in cmd
+                assert "--wait-for-state" not in cmd
+                return {"data": []}
+            if cmd[:3] == ["compute", "volume-attachment", "get"]:
+                return {"data": {"id": cmd[cmd.index("--volume-attachment-id") + 1], "lifecycle-state": "DETACHED"}}
+            if cmd[:3] == ["bv", "volume", "delete"]:
+                assert "--force" in cmd
+                events.append("delete_volume")
+                return {"data": {}}
+            if cmd[:3] == ["bv", "volume", "update"]:
+                vpu_idx = cmd.index("--vpus-per-gb") + 1
+                events.append(f"scale_vpu_{cmd[vpu_idx]}")
+                return {"data": {"vpus-per-gb": int(cmd[vpu_idx])}}
+            return {"data": {}}
+
+    runner = FakeHandoffRunner(dry_run=True)
+
+    # Reject public IP on cross-AD sync before any sync or OCI call
+    with pytest.raises(ValueError, match="10\\.42\\."):
+        handoff_completed_worker_to_drain(
+            runner,
+            instance_ocid="ocid1.instance.ad2",
+            volume_ocid="ocid1.volume.ad2",
+            worker_ad="JkfB:PHX-AD-2",
+            worker_private_ip="129.146.10.25",
+            drain_ad="JkfB:PHX-AD-1",
+            drain_private_ip="10.42.1.10",
+            sync_fn=lambda src, dst: events.append(f"sync:{src}->{dst}"),
+        )
+    assert events == []
+
+    # Cross-AD (PHX-AD-2 -> PHX-AD-1): sync FIRST over 10.42.1.x, THEN terminate, THEN delete source AD-2 volume
+    res_ad2 = handoff_completed_worker_to_drain(
+        runner,
+        instance_ocid="ocid1.instance.ad2",
+        volume_ocid="ocid1.volume.ad2",
+        worker_ad="JkfB:PHX-AD-2",
+        worker_private_ip="10.42.1.22",
+        drain_ad="JkfB:PHX-AD-1",
+        drain_private_ip="10.42.1.10",
+        sync_fn=lambda src, dst: events.append(f"sync:{src}->{dst}"),
+    )
+    assert events[0] == "sync:10.42.1.22->10.42.1.10"
+    assert events.index("sync:10.42.1.22->10.42.1.10") < events.index("terminate")
+    assert events.index("terminate") < events.index("delete_volume")
+    assert res_ad2["source_volume_deleted"] is True
+
+    # Same-AD (PHX-AD-1 -> PHX-AD-1): terminate --wait-for-state TERMINATED, poll attachments, scale 20 -> 0 VPU
+    events.clear()
+    res_ad1 = handoff_completed_worker_to_drain(
+        runner,
+        instance_ocid="ocid1.instance.ad1",
+        volume_ocid="ocid1.volume.ad1",
+        worker_ad="JkfB:PHX-AD-1",
+        worker_private_ip="10.42.1.15",
+        drain_ad="JkfB:PHX-AD-1",
+    )
+    assert events.index("terminate") < events.index("scale_vpu_0")
+    assert "delete_volume" not in events
+    assert res_ad1["source_volume_deleted"] is False
+    assert res_ad1["downgraded_vpu"] == 0
+
+
+def test_concrete_pod_worker_and_global_plane2a_after_all_pods_completed(oci_tmp_dir, monkeypatch):
+    # Real-data provenance: config/plane0_pods_manifest.json (P4_C01D3_HG004_Illumina_2x250),
+    # VarDictJava Colo829-18_S3-sort.bam reheadered to hg19.fa.fai (CRAM 3.1 @SQ M5), golden/vardict.simple.vcf
+    import lib.oci_colocated_orchestrator as orch
+
+    sliced_mf = oci_tmp_dir / "p4a_manifest.json"
+    mf_obj = _write_verbatim_manifest_slice(sliced_mf, {"P4_C01D3_HG004_Illumina_2x250"})
+    # Point GRCh38.d1.vd1 in this sliced test manifest at git-tracked hg19.fa matching the real CRAM 3.1 slice
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    cram_p = oci_tmp_dir / "prestage" / "pods" / "P4" / "C01-D3_HG004_Illumina_2x250.cram"
+    _write_real_colo829_cram31_slice(cram_p, ref_fa=ref_dst)
+
+    plan = build_colocated_pod_execution_plan(
+        "P4a",
+        manifest_path=sliced_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        arms_filter=("Arm_B1", "Arm_B2"),
+    )
+    ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "checkpoint_ledger.jsonl")
+
+    # Dry-run does not record COMPLETED/HARVESTED
+    dry_receipt = run_pod_compute_and_harvest_live(plan, ledger=ledger, dry_run=True)
+    assert dry_receipt["dry_run"] is True
+    assert not is_pod_completed_and_harvested(ledger, "P4a")
+
+    # Live worker invokes arms + harvests to $CACHE_DIR/goldens/P4a and records COMPLETED && HARVESTED
+    harvest_calls: list[Path] = []
+
+    def fake_harvest(pod_id, cache_dir, *, cases, out_dir=None, ledger=None, vardictrust_bin=None, strict=True):
+        out_p = Path(out_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        harvest_calls.append(out_p)
+        if ledger is not None:
+            record_pod_harvested(ledger, pod_id)
+        mf_p = out_p / "harvest_manifest.json"
+        mf_p.write_text("{}\n", encoding="utf-8")
+        return HarvestManifest(
+            pod_id=pod_id,
+            manifest_path=mf_p,
+            harvest_dir=out_p,
+            artifacts=[],
+            slice_equivalence_results={},
+            switch50_results={},
+            switch49_results={},
+            closure_stats={c.case_id: {"seed_reads": 50, "closed_reads": 50} for c in cases},
+            all_gates_passed=True,
+            marked_harvested=True,
+            created_utc="2026-12-17T00:00:00Z",
+        )
+
+    def fake_arm_runner(inv) -> int:
+        n_recs = 4 if inv.contig in ("chr1", None) else 0
+        _write_real_golden_vcf_gz(inv.out_path, max_records=n_recs, chrom_override="chr1")
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.write_text(
+            json.dumps({"cpu_seconds": 1.25, "wall_seconds": 1.0, "max_rss_kb": 4096, "exceptions_caught": 0}) + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(orch, "harvest_pod_goldens_and_fixtures", fake_harvest)
+    live_receipt = run_pod_compute_and_harvest_live(
+        plan,
+        ledger=ledger,
+        dry_run=False,
+        arm_runner=fake_arm_runner,
+    )
+    assert live_receipt["plane2a_executed"] is False
+    assert harvest_calls == [oci_tmp_dir / "goldens" / "P4a"]
+    assert is_pod_completed_and_harvested(ledger, "P4a")
+
+    # Global Plane 2A refuses launch until ALL P1..P10b are COMPLETED
+    with pytest.raises(RuntimeError, match="P1"):
+        build_global_plane2a_plan(cache_dir=oci_tmp_dir, engine_tag="v1.3.x-baseline", ledger=ledger)
+
+    for pod in ALL_STUDY_COMPUTE_PODS:
+        record_pod_completed(ledger, pod)
+
+    g2a = build_global_plane2a_plan(cache_dir=oci_tmp_dir, engine_tag="v1.3.x-baseline", ledger=ledger)
+    assert g2a.shards_dir == oci_tmp_dir / "runs" / "v1.3.x-baseline" / "shards"
+    assert len(g2a.claim_ids) == 18
+    assert g2a.claim_ids[0] == "C01" and g2a.claim_ids[-1] == "C18"
+
+    # Verify run_claim_shard.precompute_claim_shard honors explicit shards_dir=$RUN_ROOT/shards
+    results_dir = oci_tmp_dir / "runs" / "v1.3.x-baseline" / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    digest_p = precompute_claim_shard(
+        "C01",
+        results_dir=results_dir,
+        cache_dir=oci_tmp_dir,
+        shards_dir=g2a.shards_dir,
+        max_pileups=0,
+    )
+    assert digest_p == g2a.shards_dir / "C01_digest.md"
+    assert digest_p.is_file()
+
+
+def test_cohort_stager_restore_only_pulls_on_materialize_and_skips_reupload_on_evict(oci_tmp_dir, monkeypatch):
+    # Real-data provenance: config/plane0_pods_manifest.json (P2_C14D4_PRJEB44073_ERR5644726 Tier-1 SRA_STREAM_BWA_CRAM)
+    assert "restore-only" in VALID_DRIVE_ARCHIVE_MODES
+
+    sliced_mf = oci_tmp_dir / "p2_manifest.json"
+    _write_verbatim_manifest_slice(sliced_mf, {"P2_C14D4_PRJEB44073_ERR5644726"})
+    rclone_dir = oci_tmp_dir / "xdg_config" / "rclone"
+    rclone_dir.mkdir(parents=True, exist_ok=True)
+    rclone_conf = rclone_dir / "rclone.conf"
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    restore_calls: list[dict] = []
+    archive_calls: list[dict] = []
+
+    def fake_restore(**kwargs):
+        restore_calls.append(dict(kwargs))
+        cram_p = oci_tmp_dir / "prestage" / "a1_cram" / "C14-D4_PRJEB44073_ERR5644726.cram"
+        _write_real_colo829_cram31_slice(cram_p)
+        return {
+            "pod_id": kwargs.get("pod_id"),
+            "restored": [{"id": "P2_C14D4_PRJEB44073_ERR5644726", "tier": 1, "verified": True}],
+            "already_present": [],
+            "skipped_tier0": [],
+            "missing_on_remote": [],
+            "failed": [],
+            "ok": True,
+        }
+
+    def fake_archive(**kwargs):
+        archive_calls.append(dict(kwargs))
+        raise AssertionError("archive_pod_items_to_drive must NEVER be called in restore-only mode!")
+
+    monkeypatch.setattr(cohort_stager, "restore_pod_items_from_drive", fake_restore)
+    monkeypatch.setattr(cohort_stager, "archive_pod_items_to_drive", fake_archive)
+
+    pod_mf = materialize_pod(
+        "P2",
+        oci_tmp_dir,
+        manifest_path=sliced_mf,
+        drive_archive="restore-only",
+        rclone_config=rclone_conf,
+        ignore_blackout=True,
+        min_free_gb=25,
+    )
+    assert len(restore_calls) == 1
+    assert restore_calls[0]["ignore_blackout"] is True
+    assert pod_mf.staged_paths[0].is_file()
+
+    ckpt = CheckpointLedger(oci_tmp_dir / "ckpt.jsonl")
+    record_pod_completed(ckpt, "P2")
+    record_pod_harvested(ckpt, "P2")
+    evicted = evict_pod(
+        "P2",
+        oci_tmp_dir,
+        ckpt,
+        manifest_path=sliced_mf,
+        drive_archive="restore-only",
+        rclone_config=rclone_conf,
+        ignore_blackout=True,
+    )
+    assert len(archive_calls) == 0
+    assert pod_mf.staged_paths[0] in evicted
+    assert not pod_mf.staged_paths[0].exists()
+
+
+def test_unseen_soc_threads_capped_by_available_memory(oci_tmp_dir, monkeypatch):
+    # Real-data provenance: config/plane0_pods_manifest.json P6a COLO829 tumor+normal pair
+    import lib.oci_colocated_orchestrator as orch
+
+    sliced_mf = oci_tmp_dir / "p6a_soc_manifest.json"
+    _write_verbatim_manifest_slice(
+        sliced_mf,
+        {"P6_C03D3_COLO829T_ERR2752450", "P6_C03D3_COLO829R_ERR2752449"},
+    )
+    monkeypatch.setattr(orch, "read_mem_available_bytes", lambda: 24 * (1024**3))
+    monkeypatch.setattr(orch.os, "cpu_count", lambda: 26)
+    plan = build_colocated_pod_execution_plan(
+        "P6a",
+        manifest_path=sliced_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=True,
+        arms_filter=("Arm_SoC",),
+    )
+    assert plan.unseen_soc_invocations
+    ds_inv = next(i for i in plan.unseen_soc_invocations if i.arm_id == "Arm_SoC_deepsomatic")
+    cs_inv = next(i for i in plan.unseen_soc_invocations if i.arm_id == "Arm_SoC_clairs")
+    assert "--num_shards=12" in ds_inv.argv
+    assert cs_inv.argv[cs_inv.argv.index("--threads") + 1] == "12"
+
+    # On 32 OCPU (64 vCPU) / 128 GB Spot worker: uncapped up to 64 (min(64, max(2, 120 // 2)) == 60)
+    monkeypatch.setattr(orch, "read_mem_available_bytes", lambda: 120 * (1024**3))
+    monkeypatch.setattr(orch.os, "cpu_count", lambda: 64)
+    plan_32c = build_colocated_pod_execution_plan(
+        "P6a",
+        manifest_path=sliced_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=True,
+        arms_filter=("Arm_SoC",),
+    )
+    ds_32 = next(i for i in plan_32c.unseen_soc_invocations if i.arm_id == "Arm_SoC_deepsomatic")
+    cs_32 = next(i for i in plan_32c.unseen_soc_invocations if i.arm_id == "Arm_SoC_clairs")
+    assert "--num_shards=60" in ds_32.argv
+    assert cs_32.argv[cs_32.argv.index("--threads") + 1] == "60"
+
+
+def test_eval_subprocesses_is_wgs_contigs_soc_wrappers_6_pairs_and_bed_g2(oci_tmp_dir, monkeypatch):
+    # Real-data provenance: config/plane0_pods_manifest.json (full live manifest for exact 6 unseen SoC pairs),
+    # VarDictJava Colo829-18_S3-sort.bam reheadered to hg19.fa.fai (CRAM 3.1 @SQ M5), harness/slices/s3.bed,
+    # golden/vardict.simple.vcf.
+    import lib.oci_colocated_orchestrator as orch
+
+    # 1. Local Stage-1 Gate G lock (require_pilot_pods=False) + gate_g_bin_rel resolution + compute-pod autoload
+    perf_dir = oci_tmp_dir / "perf_budget_issue185"
+    perf_dir.mkdir(parents=True, exist_ok=True)
+    (perf_dir / "perf_budget_result.json").write_text(
+        json.dumps(
+            {
+                "perf_budget_passed": True,
+                "provenance": "live_issue185_local_stage1",
+                "gate_g_bin": "/home/remote-host/stale/vardictrust-gate-g",
+                "gate_g_bin_rel": "cargo-target/release/vardictrust-gate-g",
+                "gate_g_mask": "all",
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_ckpt = CheckpointLedger(oci_tmp_dir / "empty_ckpt.jsonl")
+    # Default require_pilot_pods=True STILL fails without P1..P3
+    with pytest.raises(RuntimeError, match="P1"):
+        assert_pilot_gate_g_locked(oci_tmp_dir, empty_ckpt)
+    # require_pilot_pods=False passes local Stage-1 Gate G lock
+    stage1_lock = assert_pilot_gate_g_locked(oci_tmp_dir, empty_ckpt, require_pilot_pods=False)
+    assert stage1_lock["locked"] is True
+    assert stage1_lock["gate_g_bin_rel"] == "cargo-target/release/vardictrust-gate-g"
+
+    logs_dir = oci_tmp_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "gate_g_locked.json").write_text(json.dumps(stage1_lock) + "\n", encoding="utf-8")
+    (logs_dir / "engine_capabilities.json").write_text(
+        json.dumps({"workflow_preset_tokens": ["wgs", "wes", "germline", "somatic"]}) + "\n",
+        encoding="utf-8",
+    )
+
+    sliced_p4a = oci_tmp_dir / "p4a_eval_manifest.json"
+    _write_verbatim_manifest_slice(sliced_p4a, {"P4_C01D3_HG004_Illumina_2x250"})
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    cram_p4a = oci_tmp_dir / "prestage" / "pods" / "P4" / "C01-D3_HG004_Illumina_2x250.cram"
+    _write_real_colo829_cram31_slice(cram_p4a, ref_fa=ref_dst)
+    # Stage real truth VCF + truth HC BED for HG004 so rtg vcfeval + aardvark run end-to-end
+    truth_dir = oci_tmp_dir / "prestage" / "static" / "truth"
+    truth_vcf = _write_real_golden_vcf_gz(
+        truth_dir / "HG004_GRCh38_1_22_v4.2.1_benchmark.vcf.gz", max_records=6, chrom_override="chr1"
+    )
+    truth_bed = truth_dir / "HG004_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+    shutil.copy2(S3_TEST_BED, truth_bed)
+    sdf_dir = Path(f"{ref_dst}.sdf")
+    sdf_dir.mkdir(parents=True, exist_ok=True)
+
+    # compute-pod dry-run auto-loads gate_g_locked.json & engine_capabilities.json and resolves gate_g_bin_rel
+    rc = orch_main(
+        [
+            "compute-pod",
+            "--pod",
+            "P4a",
+            "--manifest",
+            str(sliced_p4a),
+            "--cache-dir",
+            str(oci_tmp_dir),
+            "--engine-tag",
+            "v1.3.x-baseline",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+
+    plan_p4a = build_colocated_pod_execution_plan(
+        "P4a",
+        manifest_path=sliced_p4a,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        arms_filter=("Arm_A", "Arm_B1", "Arm_B1_gateG"),
+    )
+    assert plan_p4a.gate_g_bin == oci_tmp_dir / "cargo-target" / "release" / "vardictrust-gate-g"
+    assert plan_p4a.available_presets == ("wgs", "wes", "germline", "somatic")
+    assert len(plan_p4a.evaluation_units) == 1
+    ev_unit = plan_p4a.evaluation_units[0]
+    assert isinstance(ev_unit, EvaluationUnitSpec)
+    assert ev_unit.truth_vcf == truth_vcf
+    assert ev_unit.eval_bed == truth_bed
+    assert {"Arm_A", "Arm_B1", "Arm_B1_gateG"}.issubset(set(ev_unit.arm_vcfs.keys()))
+
+    # 2. Live execution: merge per-contig WGS VCF shards + summed stats.json + serialized rtg vcfeval
+    #    & aardvark compare/phase-compare + evaluate_unit_arms + extract_unit_forensics_and_minibam BEFORE COMPLETED!
+    eval_cmds: list[list[str]] = []
+    phase_order: list[str] = []
+
+    orig_record_completed = orch.record_pod_completed
+
+    def tracked_record_completed(led, pod_id):
+        phase_order.append("record_pod_completed")
+        return orig_record_completed(led, pod_id)
+
+    monkeypatch.setattr(orch, "record_pod_completed", tracked_record_completed)
+
+    def fake_arm_runner(inv) -> int:
+        n_recs = 3 if inv.contig in ("chr1", None) else 0
+        _write_real_golden_vcf_gz(inv.out_path, max_records=n_recs, chrom_override="chr1")
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.write_text(
+            json.dumps({"cpu_seconds": 0.5, "wall_seconds": 0.25, "max_rss_kb": 8192, "exceptions_caught": 0}) + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    def fake_eval_runner(cmd, **kw):
+        c_list = [str(x) for x in cmd]
+        eval_cmds.append(c_list)
+        if "vcfeval" in c_list:
+            phase_order.append("rtg_vcfeval")
+            od = Path(c_list[c_list.index("-o") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "summary.txt").write_text(
+                "Threshold  True-pos-baseline  True-pos-call  False-pos  False-neg  Precision  Sensitivity  F-measure\n"
+                "---------------------------------------------------------------------------------------------------\n"
+                "None                       4              4          1          2     0.8000       0.6667     0.7273\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        if "aardvark" in Path(c_list[0]).name and "compare" in c_list:
+            phase_order.append("aardvark_compare")
+            od = Path(c_list[c_list.index("--output-dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "summary.tsv").write_text(
+                "##aardvark_version 1.3.0\n"
+                "comparison\tregion_label\tvariant_type\ttruth_total\ttruth_tp\ttruth_fn\t"
+                "query_total\tquery_tp\tquery_fp\tmetric_recall\tmetric_precision\tmetric_f1\n"
+                "GT\tALL\tALL\t6\t4\t2\t5\t4\t1\t0.6667\t0.8000\t0.7273\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        if "aardvark" in Path(c_list[0]).name and "phase-compare" in c_list:
+            phase_order.append("aardvark_phase_compare")
+            od = Path(c_list[c_list.index("--output-dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "phase_summary.tsv").write_text(
+                "##aardvark_version 1.3.0\n"
+                "region_label\ttruth_total\ttruth_tp\ttruth_fn\tquery_total\tquery_tp\tquery_fp\t"
+                "switches\tflips\tswitchflips\tmetric_recall\tmetric_precision\tmetric_f1\n"
+                "ALL\t4\t4\t0\t4\t4\t0\t0\t0\t0\t1.0\t1.0\t1.0\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        return subprocess.run(c_list, **kw)
+
+    eval_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "eval_ledger.jsonl")
+    live_res = run_pod_compute_and_harvest_live(
+        plan_p4a,
+        ledger=eval_ledger,
+        dry_run=False,
+        arm_runner=fake_arm_runner,
+        eval_subprocess_runner=fake_eval_runner,
+        compute_only=True,
+    )
+    assert live_res["completed_recorded"] is True
+    # Merged WGS VCF + summed stats.json exist (Arm_B1 has 24 shards * 0.5 cpu_sec = 12.0!)
+    b1_merged = ev_unit.arm_vcfs["Arm_B1"]
+    b1_stats = ev_unit.arm_stats_jsons["Arm_B1"]
+    assert b1_merged.is_file() and Path(f"{b1_merged}.tbi").is_file()
+    b1_stats_data = json.loads(b1_stats.read_text(encoding="utf-8"))
+    assert b1_stats_data["shard_count"] == 24
+    assert b1_stats_data["cpu_seconds"] == pytest.approx(12.0)
+
+    # rtg vcfeval + aardvark compare ran strictly BEFORE record_pod_completed
+    assert "rtg_vcfeval" in phase_order and "aardvark_compare" in phase_order
+    assert "record_pod_completed" in phase_order
+    rec_idx = phase_order.index("record_pod_completed")
+    assert all(idx < rec_idx for idx, ev in enumerate(phase_order) if ev in ("rtg_vcfeval", "aardvark_compare"))
+
+    claim_dir = plan_p4a.results_dir / "C01"
+    summary_tsvs = sorted(claim_dir.glob("*.summary.tsv"))
+    forensics_pqs = sorted(claim_dir.glob("*.forensics.parquet"))
+    assert len(summary_tsvs) >= 3, f"Expected >=3 *.summary.tsv in {claim_dir}, got {summary_tsvs}"
+    assert len(forensics_pqs) >= 1, f"Expected >=1 *.forensics.parquet in {claim_dir}, got {forensics_pqs}"
+
+    # Verify aardvark phase-compare runs on phased long-read cohort (C15-D1 -> enable_phase_compare=True)
+    p3_hifi_slice = oci_tmp_dir / "p3_hifi.json"
+    _write_verbatim_manifest_slice(p3_hifi_slice, {"P3_C15D1_HG002_Revio_HiFi_48x"})
+    giab_ref = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38_GIABv3.fasta"
+    giab_ref.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, giab_ref)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{giab_ref}.fai"))
+    Path(f"{giab_ref}.sdf").mkdir(parents=True, exist_ok=True)
+    hifi_cram = oci_tmp_dir / "prestage" / "pods" / "P3" / "C15-D1_HG002_Revio_HiFi_48x.cram"
+    _write_real_colo829_cram31_slice(hifi_cram, ref_fa=giab_ref)
+    _write_real_golden_vcf_gz(
+        truth_dir / "HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz", max_records=6, chrom_override="chr1"
+    )
+    shutil.copy2(S3_TEST_BED, truth_dir / "HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed")
+    plan_hifi = build_colocated_pod_execution_plan(
+        "P3", manifest_path=p3_hifi_slice, cache_dir=oci_tmp_dir, engine_tag="v1.3.x-baseline", arms_filter=("Arm_B2",)
+    )
+    assert plan_hifi.evaluation_units[0].enable_phase_compare is True
+    hifi_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "hifi_ledger.jsonl")
+    run_pod_compute_and_harvest_live(
+        plan_hifi,
+        ledger=hifi_ledger,
+        dry_run=False,
+        arm_runner=fake_arm_runner,
+        eval_subprocess_runner=fake_eval_runner,
+        compute_only=True,
+    )
+    assert "aardvark_phase_compare" in phase_order
+    assert list((plan_hifi.results_dir / "C15").glob("*.phase_summary.tsv"))
+
+    # 3. Live plane0_pods_manifest.json unseen SoC across P6a, P6b, P7 yields EXACTLY 6 pairs
+    #    (COLO829 + Hs578T x ILMN/HiFi/ONT), 0 TiN / HPC-6, 0 C08-D2, space-separated --regions,
+    #    distinct per-item ClairS --output_dir, Docker --user uid:gid, + 2-phase auto-canary driver!
+    all_soc_invs = []
+    for pod_id in ("P6a", "P6b", "P7"):
+        p_plan = build_colocated_pod_execution_plan(
+            pod_id,
+            manifest_path=DEFAULT_MANIFEST,
+            cache_dir=oci_tmp_dir,
+            engine_tag="v1.3.x-baseline",
+            include_unseen_soc=True,
+            arms_filter=("Arm_SoC",),
+            unseen_soc_mode="stratum_320mb_oci",
+        )
+        all_soc_invs.extend(p_plan.unseen_soc_invocations)
+
+    ds_invs = [i for i in all_soc_invs if i.arm_id == "Arm_SoC_deepsomatic"]
+    cs_invs = [i for i in all_soc_invs if i.arm_id == "Arm_SoC_clairs"]
+    assert len(ds_invs) == 6, f"Expected EXACTLY 6 DeepSomatic unseen SoC pairs, got {[i.item_id for i in ds_invs]}"
+    assert len(cs_invs) == 6, f"Expected EXACTLY 6 ClairS unseen SoC pairs, got {[i.item_id for i in cs_invs]}"
+    expected_uid_gid = f"{os.getuid()}:{os.getgid()}"
+    cs_out_dirs: set[str] = set()
+    for inv in ds_invs:
+        assert "TIN" not in inv.item_id.upper() and inv.dataset_id != "HPC-6" and inv.dataset_id != "C08-D2"
+        assert "--user" in inv.argv and inv.argv[inv.argv.index("--user") + 1] == expected_uid_gid
+        assert "--regions" in inv.argv
+        reg_val = inv.argv[inv.argv.index("--regions") + 1]
+        assert "," not in reg_val and reg_val == "chr1 chr21 chr22"
+    for inv in cs_invs:
+        assert "TIN" not in inv.item_id.upper() and inv.dataset_id != "HPC-6" and inv.dataset_id != "C08-D2"
+        assert "--user" in inv.argv and inv.argv[inv.argv.index("--user") + 1] == expected_uid_gid
+        od = inv.argv[inv.argv.index("--output_dir") + 1]
+        cs_out_dirs.add(od)
+    assert len(cs_out_dirs) == 6, f"ClairS --output_dir must be isolated per item_id, got {cs_out_dirs}"
+
+    # Verify 2-phase auto-canary driver + ClairS output.vcf.gz rename -> cs_out
+    p6a_slice = oci_tmp_dir / "p6a_canary.json"
+    _write_verbatim_manifest_slice(p6a_slice, {"P6_C03D3_COLO829T_ERR2752450", "P6_C03D3_COLO829R_ERR2752449"})
+    t_cram = oci_tmp_dir / "prestage" / "pods" / "P6" / "C03-D3_COLO829T_ERR2752450.cram"
+    n_cram = oci_tmp_dir / "prestage" / "pods" / "P6" / "C03-D3_COLO829R_ERR2752449.cram"
+    _write_real_colo829_cram31_slice(t_cram, ref_fa=ref_dst)
+    _write_real_colo829_cram31_slice(n_cram, ref_fa=ref_dst)
+    plan_canary = build_colocated_pod_execution_plan(
+        "P6a",
+        manifest_path=p6a_slice,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=True,
+        arms_filter=("Arm_SoC",),
+        unseen_soc_mode="auto-canary",
+    )
+    canary_ran: list[tuple[str, list[str]]] = []
+
+    def fake_soc_runner(inv) -> int:
+        canary_ran.append((inv.arm_id, list(inv.argv)))
+        if inv.arm_id == "Arm_SoC_clairs":
+            od = Path(inv.argv[inv.argv.index("--output_dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            _write_real_golden_vcf_gz(od / "output.vcf.gz", max_records=3, chrom_override="chr1")
+        else:
+            _write_real_golden_vcf_gz(inv.out_path, max_records=3, chrom_override="chr1")
+        return 0
+
+    spend_l = OciSpendLedger(oci_tmp_dir / "logs" / "canary_spend.jsonl")
+    canary_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "canary_ledger.jsonl")
+    canary_res = run_pod_compute_and_harvest_live(
+        plan_canary,
+        ledger=canary_ledger,
+        dry_run=False,
+        arm_runner=fake_soc_runner,
+        eval_subprocess_runner=fake_eval_runner,
+        spend_ledger=spend_l,
+        vm_hourly_usd=0.611,
+        compute_only=True,
+    )
+    assert canary_res["unseen_soc_canary"]["selected_mode"] == "full_autosome_oci"
+    # Phase 1 ran chr22 canary, Phase 2 ran full_autosome_oci and renamed ClairS output.vcf.gz -> cs_out
+    assert any("--regions" in argv and argv[argv.index("--regions") + 1] == "chr22" for _, argv in canary_ran)
+    assert any("chr22" in argv and "--ctg_name" in argv for _, argv in canary_ran)
+    cs_expected = (
+        plan_canary.soc_dir
+        / "C03-D3"
+        / "P6_C03D3_COLO829T_ERR2752450_vs_P6_C03D3_COLO829R_ERR2752449.Arm_SoC_clairs.vcf.gz"
+    )
+    assert cs_expected.is_file() and Path(f"{cs_expected}.tbi").is_file()
+
+    # 4. _derive_default_harvest_cases derives from bed_path / non-empty idxstats, and G2 fails on seed_reads == 0
+    cases_idx = _derive_default_harvest_cases(plan_p4a)
+    assert len(cases_idx) == 1
+    # Colo829-18_S3-sort.bam reads start around chr1:9996 (NOT hardcoded 1,000,000..1,150,000!)
+    assert cases_idx[0].chrom == "chr1"
+    assert cases_idx[0].start0 < 100_000
+
+    # With explicit bed_path (s3.bed: chr1 755917..756517) on non-WGS WES item, derives window directly from bed_path
+    p2_bed_mf = oci_tmp_dir / "p2_with_bed.json"
+    mf_bed_data = _write_verbatim_manifest_slice(p2_bed_mf, {"P2_C14D4_PRJEB44073_ERR5644726"})
+    mf_bed_data["items"][0]["bed_path"] = str(S3_TEST_BED)
+    p2_bed_mf.write_text(json.dumps(mf_bed_data, indent=2) + "\n", encoding="utf-8")
+    p2_cram = oci_tmp_dir / "prestage" / "a1_cram" / "C14-D4_PRJEB44073_ERR5644726.cram"
+    _write_real_colo829_cram31_slice(p2_cram, ref_fa=ref_dst)
+    plan_bed = build_colocated_pod_execution_plan(
+        "P2", manifest_path=p2_bed_mf, cache_dir=oci_tmp_dir, engine_tag="v1.3.x-baseline", arms_filter=("Arm_B1",)
+    )
+    cases_bed = _derive_default_harvest_cases(plan_bed)
+    assert cases_bed[0].start0 == 755917 and cases_bed[0].end0 == 756517
+
+    # Fail G2 harvest if seed_reads == 0 (never records HARVESTED!)
+    zero_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "zero_seed_ledger.jsonl")
+
+    def fake_zero_seed_harvest(pod_id, cache_dir, *, cases, out_dir=None, ledger=None, vardictrust_bin=None, strict=True):
+        out_p = Path(out_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        mf_p = out_p / "harvest_manifest.json"
+        mf_p.write_text("{}\n", encoding="utf-8")
+        return HarvestManifest(
+            pod_id=pod_id,
+            manifest_path=mf_p,
+            harvest_dir=out_p,
+            artifacts=[],
+            slice_equivalence_results={},
+            switch50_results={},
+            switch49_results={},
+            closure_stats={c.case_id: {"seed_reads": 0, "closed_reads": 0} for c in cases},
+            all_gates_passed=True,
+            marked_harvested=False,
+            created_utc="2026-12-17T00:00:00Z",
+        )
+
+    monkeypatch.setattr(orch, "harvest_pod_goldens_and_fixtures", fake_zero_seed_harvest)
+    with pytest.raises(RuntimeError, match="seed_reads"):
+        run_pod_compute_and_harvest_live(plan_bed, ledger=zero_ledger, harvest_only=True)
+    assert not is_pod_completed_and_harvested(zero_ledger, "P2")
+

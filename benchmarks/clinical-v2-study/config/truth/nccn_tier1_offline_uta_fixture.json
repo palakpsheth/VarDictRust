@@ -1,0 +1,478 @@
+{
+  "schema_version": 1,
+  "description": "Offline deterministic UTA/HGVSp replay fixture for the 11 mandatory NCCN Tier-1 clinical biomarker rows (i)-(xi) and 7 FDA-label oncology isoform aliases. All reference bases verified directly against GRCh38.d1.vd1.fa.",
+  "genome_build": "GRCh38.d1.vd1",
+  "offline_only_default": true,
+  "max_nonsymbolic_len_bp": 1000,
+  "nccn_tier1_rows": [
+    {
+      "row_index": "(i)",
+      "row_id": "egfr_ex19del_ex20ins_erbb2_yvma",
+      "biomarker_class": "NSCLC EGFR exon 19 deletion, EGFR exon 20 insertion, & ERBB2 exon 20 YVMA insertion",
+      "genes": ["EGFR", "ERBB2"],
+      "loci": [
+        {"chrom": "chr7", "start": 55174700, "end": 55174900, "gene": "EGFR", "transcript": "NM_005228.5"},
+        {"chrom": "chr7", "start": 55181250, "end": 55181450, "gene": "EGFR", "transcript": "NM_005228.5"},
+        {"chrom": "chr17", "start": 39724600, "end": 39725000, "gene": "ERBB2", "transcript": "NM_004448.4"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "notes": "Requires sequence-resolved non-symbolic allele emission for 9-24 bp therapeutic indels."
+    },
+    {
+      "row_index": "(ii)",
+      "row_id": "flt3_itd_calr_52bp_5bp",
+      "biomarker_class": "Myeloid FLT3-ITD & CALR Type 1 (52 bp del) / Type 2 (5 bp ins)",
+      "genes": ["FLT3", "CALR"],
+      "loci": [
+        {"chrom": "chr13", "start": 28033888, "end": 28034350, "gene": "FLT3", "transcript": "NM_004119.3"},
+        {"chrom": "chr19", "start": 12943650, "end": 12943950, "gene": "CALR", "transcript": "NM_004343.4"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "notes": "Symbolic <DEL>/<DUP>/<INS> with |SVLEN| < 1000 bp hard-fails clinical reporting."
+    },
+    {
+      "row_index": "(iii)",
+      "row_id": "npm1_tctg_asxl1_g646wfs12",
+      "biomarker_class": "AML/MDS NPM1 exon 12 TCTG dup & ASXL1 G646Wfs*12 homopolymer insertion",
+      "genes": ["NPM1", "ASXL1"],
+      "loci": [
+        {"chrom": "chr5", "start": 171410500, "end": 171410600, "gene": "NPM1", "transcript": "NM_002520.7"},
+        {"chrom": "chr20", "start": 32434600, "end": 32434700, "gene": "ASXL1", "transcript": "NM_015338.6"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "notes": "Evaluates 8-G homopolymer slippage specificity on ASXL1 c.1934dup and 4-bp TCTG recall on NPM1."
+    },
+    {
+      "row_index": "(iv)",
+      "row_id": "braf_v600k_kras_g12_mnv_vs_trans",
+      "biomarker_class": "BRAF V600K / KRAS G12 dinucleotide MNV (cis) vs trans disambiguation",
+      "genes": ["BRAF", "KRAS"],
+      "loci": [
+        {"chrom": "chr7", "start": 140753200, "end": 140753500, "gene": "BRAF", "transcript": "NM_004333.6"},
+        {"chrom": "chr12", "start": 25245300, "end": 25245400, "gene": "KRAS", "transcript": "NM_004985.5"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "notes": "Adjacent cis dinucleotide substitutions must emit merged MNV rather than split SNVs."
+    },
+    {
+      "row_index": "(v)",
+      "row_id": "polyclonal_multiallelic_drivers",
+      "biomarker_class": "Polyclonal multiallelic driver heterogeneity at shared hotspot codons",
+      "genes": ["KRAS", "EGFR", "TP53"],
+      "loci": [
+        {"chrom": "chr12", "start": 25245340, "end": 25245360, "gene": "KRAS", "transcript": "NM_004985.5"},
+        {"chrom": "chr7", "start": 55181370, "end": 55181410, "gene": "EGFR", "transcript": "NM_005228.5"},
+        {"chrom": "chr17", "start": 7668400, "end": 7687600, "gene": "TP53", "transcript": "NM_000546.6"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "notes": "Preserves subclonal distinct alt alleles at identical hotspot coordinates (--vcf-all-alleles)."
+    },
+    {
+      "row_index": "(vi)",
+      "row_id": "somatic_cis_trans_phasing_3_300bp",
+      "biomarker_class": "Somatic cis/trans phasing (3-300 bp short-read window; 0.0 pre-v2.0.0 short-read baseline)",
+      "genes": ["EGFR", "BRAF", "KRAS"],
+      "loci": [
+        {"chrom": "chr7", "start": 55181360, "end": 55181430, "gene": "EGFR", "transcript": "NM_005228.5"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "requires_phased_ps_window_bp": [3, 300],
+      "pre_v2_short_read_expected_score": 0.0,
+      "notes": "Pre-v2.0.0 VarDictRust emits unphased short-read GTs without FORMAT/PS -> scores 0.0."
+    },
+    {
+      "row_index": "(vii)",
+      "row_id": "cebpa_bzip_inframe_indels",
+      "biomarker_class": "AML CEBPA bZIP domain in-frame indels (codons 278-358)",
+      "genes": ["CEBPA"],
+      "loci": [
+        {"chrom": "chr19", "start": 33299800, "end": 33300150, "gene": "CEBPA", "transcript": "NM_004364.5"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "notes": "GC-rich single-exon bZIP in-frame indel detection without symbolic truncation."
+    },
+    {
+      "row_index": "(viii)",
+      "row_id": "flt3_itd_ex14_intron14_vaf_ar",
+      "biomarker_class": "FLT3-ITD exon 14 / intron 14 boundary & allelic ratio (VAF = AR / (1 + AR))",
+      "genes": ["FLT3"],
+      "loci": [
+        {"chrom": "chr13", "start": 28033888, "end": 28034350, "gene": "FLT3", "transcript": "NM_004119.3"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "allelic_ratio_formula": "VAF = AR / (1 + AR)",
+      "notes": "Checks sequence-resolved ITD emission and ELN allelic ratio to VAF conversion."
+    },
+    {
+      "row_index": "(ix)",
+      "row_id": "met_ex14_c3028p1gt_rna_psi",
+      "biomarker_class": "MET exon 14 skipping c.3028+1G>T (NM_000245.4) 1-bp SNV + RNA PSI",
+      "genes": ["MET"],
+      "loci": [
+        {"chrom": "chr7", "start": 116771700, "end": 116772250, "gene": "MET", "transcript": "NM_000245.4"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "canonical_transcript": "NM_000245.4",
+      "notes": "Canonical exon 14 donor splice SNV paired with RNA-Seq Percent Spliced In (PSI) confirmation."
+    },
+    {
+      "row_index": "(x)",
+      "row_id": "brca1_brca2_hrd_r1751x_loh",
+      "biomarker_class": "BRCA1/2 HRD truncating variant (p.R1751*) + Loss of Heterozygosity (LOH)",
+      "genes": ["BRCA1", "BRCA2"],
+      "loci": [
+        {"chrom": "chr17", "start": 43044200, "end": 43125500, "gene": "BRCA1", "transcript": "NM_007294.4"},
+        {"chrom": "chr13", "start": 32315400, "end": 32400300, "gene": "BRCA2", "transcript": "NM_000059.4"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "notes": "Verifies germline/somatic truncating call co-reported with StrongLOH/LikelyLOH or biallelic AF."
+    },
+    {
+      "row_index": "(xi)",
+      "row_id": "tert_promoter_c228t_c250t",
+      "biomarker_class": "TERT core promoter non-coding hotspots C228T (c.-124C>T) & C250T (c.-146C>T)",
+      "genes": ["TERT"],
+      "loci": [
+        {"chrom": "chr5", "start": 1294950, "end": 1295600, "gene": "TERT", "transcript": "NM_198253.3"}
+      ],
+      "forbid_symbolic_lt_1kb": true,
+      "notes": "High-GC non-coding promoter hotspot evaluation outside coding MANE CDS."
+    }
+  ],
+  "isoform_aliases": {
+    "ABL1": {
+      "fda_transcript": "NM_005157.6",
+      "fda_isoform_label": "Type Ia",
+      "mane_transcript": "NM_007313.3",
+      "mane_isoform_label": "Type Ib (MANE Select)",
+      "aa_offset_mane_minus_fda": 19,
+      "protein_aliases": {
+        "NM_007313.3:p.T334I": "NM_005157.6:p.T315I",
+        "p.T334I": "p.T315I",
+        "NM_005157.6:p.T315I": "NM_005157.6:p.T315I",
+        "p.T315I": "p.T315I"
+      }
+    },
+    "CDKN2A": {
+      "fda_transcript": "NM_000077.5",
+      "fda_isoform_label": "p16INK4a",
+      "mane_transcript": "NM_000077.5",
+      "mane_isoform_label": "p16INK4a (MANE Select; alt p14ARF NM_058195.4)",
+      "alt_transcript": "NM_058195.4",
+      "aa_offset_mane_minus_fda": 0,
+      "protein_aliases": {
+        "NM_058195.4:p.R98Q": "NM_000077.5:p.R80*",
+        "NM_000077.5:p.R80*": "NM_000077.5:p.R80*"
+      }
+    },
+    "FGFR2": {
+      "fda_transcript": "NM_022970.3",
+      "fda_isoform_label": "FGFR2-IIIc (FDA label)",
+      "mane_transcript": "NM_000141.5",
+      "mane_isoform_label": "FGFR2-IIIb (MANE Select)",
+      "aa_offset_mane_minus_fda": 1,
+      "protein_aliases": {
+        "NM_000141.5:p.N549K": "NM_022970.3:p.N548K",
+        "NM_000141.5:p.V564F": "NM_022970.3:p.V563F",
+        "NM_022970.3:p.N548K": "NM_022970.3:p.N548K"
+      }
+    },
+    "KRAS": {
+      "fda_transcript": "NM_004985.5",
+      "fda_isoform_label": "KRAS4B (MANE Select / FDA label)",
+      "mane_transcript": "NM_004985.5",
+      "mane_isoform_label": "KRAS4B (alt KRAS4A NM_033360.4)",
+      "alt_transcript": "NM_033360.4",
+      "aa_offset_mane_minus_fda": 0,
+      "protein_aliases": {
+        "NM_033360.4:p.G12C": "NM_004985.5:p.G12C",
+        "NM_033360.4:p.G12D": "NM_004985.5:p.G12D",
+        "NM_033360.4:p.G12V": "NM_004985.5:p.G12V"
+      }
+    },
+    "DNMT3A": {
+      "fda_transcript": "NM_022552.5",
+      "fda_isoform_label": "DNMT3A1 (MANE Select / AML label)",
+      "mane_transcript": "NM_022552.5",
+      "mane_isoform_label": "DNMT3A1 (alt DNMT3A2 NM_153759.3)",
+      "alt_transcript": "NM_153759.3",
+      "aa_offset_mane_minus_fda": 189,
+      "protein_aliases": {
+        "NM_153759.3:p.R693H": "NM_022552.5:p.R882H",
+        "p.R693H": "p.R882H",
+        "NM_022552.5:p.R882H": "NM_022552.5:p.R882H"
+      }
+    },
+    "MITF": {
+      "fda_transcript": "NM_000248.4",
+      "fda_isoform_label": "MITF-M (melanocyte clinical isoform)",
+      "mane_transcript": "NM_198159.3",
+      "mane_isoform_label": "MITF-A (MANE Select)",
+      "aa_offset_mane_minus_fda": 101,
+      "protein_aliases": {
+        "NM_198159.3:p.E419K": "NM_000248.4:p.E318K",
+        "p.E419K": "p.E318K",
+        "NM_000248.4:p.E318K": "NM_000248.4:p.E318K"
+      }
+    },
+    "WT1": {
+      "fda_transcript": "NM_024426.6",
+      "fda_isoform_label": "WT1 +Ex5/+KTS (MANE Select)",
+      "mane_transcript": "NM_024426.6",
+      "mane_isoform_label": "WT1 +Ex5/+KTS (alt NM_000378.6 -Ex5/-KTS)",
+      "alt_transcript": "NM_000378.6",
+      "aa_offset_mane_minus_fda": 17,
+      "protein_aliases": {
+        "NM_000378.6:p.R369*": "NM_024426.6:p.R386*",
+        "NM_024426.6:p.R386*": "NM_024426.6:p.R386*"
+      }
+    }
+  },
+  "variant_oracle": [
+    {
+      "row_index": "(i)",
+      "gene": "EGFR",
+      "chrom": "chr7",
+      "pos": 55174772,
+      "ref": "GGAATTAAGAGAAGCA",
+      "alt": "G",
+      "transcript": "NM_005228.5",
+      "hgvsc": "NM_005228.5:c.2235_2249del",
+      "hgvsp": "NM_005228.5:p.E746_A750del",
+      "consequence": "inframe_deletion"
+    },
+    {
+      "row_index": "(i)",
+      "gene": "EGFR",
+      "chrom": "chr7",
+      "pos": 55181319,
+      "ref": "C",
+      "alt": "CAACCCCCAC",
+      "transcript": "NM_005228.5",
+      "hgvsc": "NM_005228.5:c.2300_2308dup",
+      "hgvsp": "NM_005228.5:p.A767_V769dup",
+      "consequence": "inframe_insertion"
+    },
+    {
+      "row_index": "(i)",
+      "gene": "ERBB2",
+      "chrom": "chr17",
+      "pos": 39724730,
+      "ref": "C",
+      "alt": "CTACGTGATGGCT",
+      "transcript": "NM_004448.4",
+      "hgvsc": "NM_004448.4:c.2313_2324dup",
+      "hgvsp": "NM_004448.4:p.Y772_A775dup",
+      "hgvsp_alias": "p.A775_G776insYVMA",
+      "consequence": "inframe_insertion"
+    },
+    {
+      "row_index": "(ii)",
+      "gene": "CALR",
+      "chrom": "chr19",
+      "pos": 12943750,
+      "ref": "AGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAG",
+      "alt": "A",
+      "transcript": "NM_004343.4",
+      "hgvsc": "NM_004343.4:c.1099_1150del",
+      "hgvsp": "NM_004343.4:p.L367Tfs*46",
+      "consequence": "frameshift_variant"
+    },
+    {
+      "row_index": "(ii)",
+      "gene": "CALR",
+      "chrom": "chr19",
+      "pos": 12943805,
+      "ref": "G",
+      "alt": "GTTGTC",
+      "transcript": "NM_004343.4",
+      "hgvsc": "NM_004343.4:c.1154_1155insTTGTC",
+      "hgvsp": "NM_004343.4:p.K385Nfs*47",
+      "consequence": "frameshift_variant"
+    },
+    {
+      "row_index": "(iii)",
+      "gene": "NPM1",
+      "chrom": "chr5",
+      "pos": 171410539,
+      "ref": "C",
+      "alt": "CTCTG",
+      "transcript": "NM_002520.7",
+      "hgvsc": "NM_002520.7:c.860_863dup",
+      "hgvsp": "NM_002520.7:p.W288Cfs*12",
+      "consequence": "frameshift_variant"
+    },
+    {
+      "row_index": "(iii)",
+      "gene": "ASXL1",
+      "chrom": "chr20",
+      "pos": 32434638,
+      "ref": "A",
+      "alt": "AG",
+      "transcript": "NM_015338.6",
+      "hgvsc": "NM_015338.6:c.1934dup",
+      "hgvsp": "NM_015338.6:p.G646Wfs*12",
+      "consequence": "frameshift_variant"
+    },
+    {
+      "row_index": "(iv)",
+      "gene": "BRAF",
+      "chrom": "chr7",
+      "pos": 140753336,
+      "ref": "AC",
+      "alt": "TT",
+      "transcript": "NM_004333.6",
+      "hgvsc": "NM_004333.6:c.1798_1799delinsAA",
+      "hgvsp": "NM_004333.6:p.V600K",
+      "consequence": "missense_variant"
+    },
+    {
+      "row_index": "(iv)",
+      "gene": "KRAS",
+      "chrom": "chr12",
+      "pos": 25245350,
+      "ref": "CC",
+      "alt": "AA",
+      "transcript": "NM_004985.5",
+      "hgvsc": "NM_004985.5:c.34_35delinsTT",
+      "hgvsp": "NM_004985.5:p.G12F",
+      "consequence": "missense_variant"
+    },
+    {
+      "row_index": "(v)",
+      "gene": "KRAS",
+      "chrom": "chr12",
+      "pos": 25245350,
+      "ref": "C",
+      "alt": "T",
+      "transcript": "NM_004985.5",
+      "hgvsc": "NM_004985.5:c.35G>A",
+      "hgvsp": "NM_004985.5:p.G12D",
+      "consequence": "missense_variant"
+    },
+    {
+      "row_index": "(v)",
+      "gene": "KRAS",
+      "chrom": "chr12",
+      "pos": 25245350,
+      "ref": "C",
+      "alt": "A",
+      "transcript": "NM_004985.5",
+      "hgvsc": "NM_004985.5:c.35G>T",
+      "hgvsp": "NM_004985.5:p.G12V",
+      "consequence": "missense_variant"
+    },
+    {
+      "row_index": "(vi)",
+      "gene": "EGFR",
+      "chrom": "chr7",
+      "pos": 55181378,
+      "ref": "C",
+      "alt": "T",
+      "transcript": "NM_005228.5",
+      "hgvsc": "NM_005228.5:c.2369C>T",
+      "hgvsp": "NM_005228.5:p.T790M",
+      "consequence": "missense_variant"
+    },
+    {
+      "row_index": "(vi)",
+      "gene": "EGFR",
+      "chrom": "chr7",
+      "pos": 55181399,
+      "ref": "G",
+      "alt": "C",
+      "transcript": "NM_005228.5",
+      "hgvsc": "NM_005228.5:c.2390G>C",
+      "hgvsp": "NM_005228.5:p.C797S",
+      "consequence": "missense_variant"
+    },
+    {
+      "row_index": "(vii)",
+      "gene": "CEBPA",
+      "chrom": "chr19",
+      "pos": 33299895,
+      "ref": "T",
+      "alt": "TTGG",
+      "transcript": "NM_004364.5",
+      "hgvsc": "NM_004364.5:c.937_939dup",
+      "hgvsp": "NM_004364.5:p.K313dup",
+      "consequence": "inframe_insertion"
+    },
+    {
+      "row_index": "(viii)",
+      "gene": "FLT3",
+      "chrom": "chr13",
+      "pos": 28034105,
+      "ref": "A",
+      "alt": "AACTCCCATTTGAGATCATATTCATATTCTC",
+      "transcript": "NM_004119.3",
+      "hgvsc": "NM_004119.3:c.1770_1799dup",
+      "hgvsp": "NM_004119.3:p.Y591_D600dup",
+      "consequence": "inframe_insertion"
+    },
+    {
+      "row_index": "(ix)",
+      "gene": "MET",
+      "chrom": "chr7",
+      "pos": 116771990,
+      "ref": "G",
+      "alt": "T",
+      "transcript": "NM_000245.4",
+      "hgvsc": "NM_000245.4:c.3028+1G>T",
+      "hgvsp": "NM_000245.4:p.?",
+      "consequence": "splice_donor_variant"
+    },
+    {
+      "row_index": "(x)",
+      "gene": "BRCA1",
+      "chrom": "chr17",
+      "pos": 43063903,
+      "ref": "G",
+      "alt": "A",
+      "transcript": "NM_007294.4",
+      "hgvsc": "NM_007294.4:c.5251C>T",
+      "hgvsp": "NM_007294.4:p.R1751*",
+      "consequence": "stop_gained"
+    },
+    {
+      "row_index": "(xi)",
+      "gene": "TERT",
+      "chrom": "chr5",
+      "pos": 1295113,
+      "ref": "G",
+      "alt": "A",
+      "transcript": "NM_198253.3",
+      "hgvsc": "NM_198253.3:c.-124C>T",
+      "hgvsp": "NM_198253.3:p.?",
+      "hgvsp_alias": "TERT_C228T",
+      "consequence": "upstream_gene_variant"
+    },
+    {
+      "row_index": "(xi)",
+      "gene": "TERT",
+      "chrom": "chr5",
+      "pos": 1295135,
+      "ref": "G",
+      "alt": "A",
+      "transcript": "NM_198253.3",
+      "hgvsc": "NM_198253.3:c.-146C>T",
+      "hgvsp": "NM_198253.3:p.?",
+      "hgvsp_alias": "TERT_C250T",
+      "consequence": "upstream_gene_variant"
+    },
+    {
+      "row_index": "(v)",
+      "gene": "ABL1",
+      "chrom": "chr9",
+      "pos": 130872896,
+      "ref": "C",
+      "alt": "T",
+      "transcript": "NM_005157.6",
+      "mane_transcript": "NM_007313.3",
+      "hgvsc": "NM_005157.6:c.944C>T",
+      "hgvsp": "NM_005157.6:p.T315I",
+      "mane_hgvsp": "NM_007313.3:p.T334I",
+      "consequence": "missense_variant"
+    }
+  ]
+}

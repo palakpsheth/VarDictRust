@@ -1,0 +1,1864 @@
+#!/usr/bin/env python3
+"""
+Unit & contract tests for Preemptible-Only OCI Phase-1 Runner (`lib/oci_phase1_runner.py`),
+`HP-14 -> assert_pilot_gate_g_locked` provenance round-trip, and multi-VM OAuth fan-out.
+
+Real-data provenance:
+- benchmarks/clinical-v2-study/config/plane0_pods_manifest.json (schema_version=2)
+- /mnt/media_backups/VarDictRust/golden/vardict.simple.vcf (real VarDictJava/VarDictRust golden)
+- VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/Colo829-18_S3-sort.bam
+  reheadered to match VarDictJava/testdata/fastas/hg19.fa.fai (real CRAM 3.1 + @SQ M5)
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import uuid
+from typing import Any
+
+import pytest
+
+from lib._conveyor import DEFAULT_CACHE_DIR
+from lib.cohort_stager import record_pod_completed, record_pod_harvested
+from lib.hypothesis_probes import _evaluate_hp14_perf_budget
+from lib.modal_plane0_burst import REF_PROVENANCE
+from lib.oci_colocated_orchestrator import (
+    PILOT_PODS,
+    RETENTION_AFFINITY_CHAINS,
+    assert_pilot_gate_g_locked,
+    select_oci_shape_and_ad,
+)
+from lib.oci_control_plane import OciCliRunner, OciInfraManifest, OciSpendLedger, PHOENIX_ADS
+from lib.oci_phase1_runner import (
+    MAX_CONCURRENT_PHASE1_WORKERS,
+    PHASE1_INTER_CANDIDATE_SLEEP_SEC,
+    WAVE0_P0_SPEC,
+    WAVE1_WORKER_SPECS,
+    _build_bind_mount_volume_script,
+    _render_chain_worker_script,
+    _render_p0_bootstrap_worker_script,
+    _summarize_oci_service_error,
+    assert_only_head_is_on_demand,
+    build_oci_remapped_manifest,
+    build_preemptible_worker_candidates,
+    launch_preemptible_phase1_worker,
+    save_phase1_state,
+    start_or_resume_live_phase1,
+    supervise_phase1_once,
+)
+from lib.oci_vm_bootstrap import _cli_main as bootstrap_cli_main
+from lib.resource_governor import CheckpointLedger
+
+STUDY_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = STUDY_DIR.parent.parent
+MANIFEST_PATH = STUDY_DIR / "config" / "plane0_pods_manifest.json"
+PHASE1_RUNNER_PATH = STUDY_DIR / "lib" / "oci_phase1_runner.py"
+COLO829_S3_BAM = (
+    REPO_ROOT
+    / "VarDictJava"
+    / "src"
+    / "test"
+    / "resources"
+    / "com"
+    / "astrazeneca"
+    / "vardict"
+    / "integrationtests"
+    / "Colo829-18_S3-sort.bam"
+)
+HG19_FASTA = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hg19.fa"
+SAMTOOLS_BIN = Path(DEFAULT_CACHE_DIR) / "conda-cli" / "bin" / "samtools"
+_REAL_CRAM_CACHE: dict[str, Any] = {}
+
+
+def _build_real_colo829_hg19_cram(out_dir: Path) -> tuple[Path, Path, Path, str]:
+    """Build real CRAM 3.1 + `.crai` slice reheadered from git-tracked Colo829-18_S3-sort.bam onto hg19.fa.fai."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cached = _REAL_CRAM_CACHE.get("slice")
+    if cached is not None and all(Path(cached[k]).is_file() for k in ("cram", "crai", "ref_fa", "fai", "dict")):
+        cram_dst = out_dir / "Colo829-18_S3.chr1.cram"
+        crai_dst = out_dir / "Colo829-18_S3.chr1.cram.crai"
+        ref_dst = out_dir / "hg19_chr1.fa"
+        shutil.copy2(cached["cram"], cram_dst)
+        shutil.copy2(cached["crai"], crai_dst)
+        shutil.copy2(cached["ref_fa"], ref_dst)
+        shutil.copy2(cached["fai"], Path(f"{ref_dst}.fai"))
+        shutil.copy2(cached["dict"], ref_dst.with_suffix(".dict"))
+        return cram_dst, crai_dst, ref_dst, str(cached["m5"])
+
+    st_bin = str(SAMTOOLS_BIN if SAMTOOLS_BIN.is_file() else (shutil.which("samtools") or "samtools"))
+    ref_fa = out_dir / "hg19_chr1.fa"
+    with open(ref_fa, "wb") as fh:
+        subprocess.check_call([st_bin, "faidx", str(HG19_FASTA), "chr1"], stdout=fh)
+    subprocess.check_call([st_bin, "faidx", str(ref_fa)])
+    dict_txt = subprocess.check_output([st_bin, "dict", str(ref_fa)], text=True)
+    dict_path = ref_fa.with_suffix(".dict")
+    dict_path.write_text(dict_txt, encoding="utf-8")
+
+    m5_chr1 = ""
+    chr1_len = 0
+    hdr_lines: list[str] = []
+    for line in dict_txt.splitlines():
+        if line.startswith("@HD"):
+            hdr_lines.append("@HD\tVN:1.6\tSO:coordinate")
+        elif line.startswith("@SQ"):
+            hdr_lines.append(line)
+            kv = dict(tok.split(":", 1) for tok in line.split("\t")[1:] if ":" in tok)
+            if kv.get("SN") == "chr1":
+                m5_chr1 = kv["M5"].lower()
+                chr1_len = int(kv["LN"])
+    assert len(m5_chr1) == 32 and chr1_len > 0
+
+    orig_hdr = subprocess.check_output([st_bin, "view", "-H", str(COLO829_S3_BAM)], text=True)
+    for line in orig_hdr.splitlines():
+        if line.startswith("@RG"):
+            hdr_lines.append(line)
+    if not any(ln.startswith("@RG") for ln in hdr_lines):
+        hdr_lines.append("@RG\tID:Colo829-18_S3\tSM:Colo829-18_S3\tPL:ILLUMINA")
+
+    raw_reads = subprocess.check_output([st_bin, "view", str(COLO829_S3_BAM), "chr1"], text=True).splitlines()
+    kept: list[str] = []
+    for rline in raw_reads:
+        cols = rline.split("\t")
+        if len(cols) < 10 or cols[2] != "chr1":
+            continue
+        pos = int(cols[3])
+        if pos + len(cols[9]) > chr1_len:
+            continue
+        rnext, pnext = cols[6], int(cols[7])
+        if rnext not in ("=", "*", "chr1"):
+            continue
+        if rnext in ("=", "chr1") and pnext > chr1_len:
+            continue
+        kept.append(rline)
+    assert len(kept) >= 50
+
+    sam_path = out_dir / "Colo829-18_S3.chr1.reheader.sam"
+    sam_path.write_text("\n".join(hdr_lines + kept) + "\n", encoding="utf-8")
+    cram_path = out_dir / "Colo829-18_S3.chr1.cram"
+    crai_path = out_dir / "Colo829-18_S3.chr1.cram.crai"
+    subprocess.check_call(
+        [
+            st_bin,
+            "sort",
+            "-O",
+            "cram,version=3.1",
+            "--reference",
+            str(ref_fa),
+            "--write-index",
+            "-o",
+            f"{cram_path}##idx##{crai_path}",
+            str(sam_path),
+        ]
+    )
+    sam_path.unlink(missing_ok=True)
+    _REAL_CRAM_CACHE["slice"] = {
+        "cram": cram_path,
+        "crai": crai_path,
+        "ref_fa": ref_fa,
+        "fai": Path(f"{ref_fa}.fai"),
+        "dict": dict_path,
+        "m5": m5_chr1,
+    }
+    return cram_path, crai_path, ref_fa, m5_chr1
+
+
+@pytest.fixture
+def phase1_tmp_dir() -> Path:
+    d = Path(DEFAULT_CACHE_DIR) / "tmp" / f"pytest_oci_p1_{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _make_infra(tmp_dir: Path) -> OciInfraManifest:
+    ssh_identity_path = tmp_dir / "oci_vm_ed25519"
+    ssh_identity_path.write_text("dummy-test-placeholder\n", encoding="utf-8")
+    ssh_identity_path.chmod(0o600)
+    pub_p = tmp_dir / "oci_vm_ed25519.pub"
+    pub_p.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPlaceholder test@host\n", encoding="utf-8")
+    return OciInfraManifest(
+        tenancy_name="paul62285",
+        tenancy_ocid="ocid1.tenancy.oc1..testtenancy",
+        user_ocid="ocid1.user.oc1..testuser",
+        region="us-phoenix-1",
+        availability_domains=PHOENIX_ADS,
+        compartment_ocid="ocid1.compartment.oc1..testcompartment",
+        vcn_ocid="ocid1.vcn.oc1..testvcn",
+        public_subnet_ocid="ocid1.subnet.oc1..testsubnet",
+        budget_ocid="ocid1.budget.oc1..testbudget",
+        ssh_public_key_path=pub_p,
+        ssh_private_key_path=ssh_identity_path,
+        vcn_cidr="10.42.0.0/16",
+        x86_64_image_ocid="ocid1.image.oc1.phx.testx86image",
+        aarch64_image_ocid="ocid1.image.oc1.phx.testarmimage",
+    )
+
+
+def _ok_proc(stdout: str = "OK\n", rc: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=["stub"], returncode=rc, stdout=stdout, stderr="")
+
+
+# ---------------------------------------------------------------------------
+# 1. Zero `import oci` AST guard & strict preemptible_only enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_phase1_runner_has_zero_oci_sdk_imports() -> None:
+    tree = ast.parse(PHASE1_RUNNER_PATH.read_text(encoding="utf-8"), filename=str(PHASE1_RUNNER_PATH))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] != "oci", f"Forbidden import oci at line {node.lineno}"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] != "oci", f"Forbidden from oci import at line {node.lineno}"
+
+
+def test_preemptible_only_hard_guards_reject_on_demand(phase1_tmp_dir: Path) -> None:
+    with pytest.raises(ValueError, match="preemptible_only=True"):
+        build_preemptible_worker_candidates("JkfB:PHX-AD-2", preemptible_only=False)
+
+    infra = _make_infra(phase1_tmp_dir)
+    runner = OciCliRunner(dry_run=True)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl")
+    with pytest.raises(RuntimeError, match="preemptible_only=True"):
+        launch_preemptible_phase1_worker(
+            WAVE0_P0_SPEC,
+            infra=infra,
+            oci_runner=runner,
+            spend_ledger=ledger,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            preemptible_only=False,
+        )
+
+    with pytest.raises(RuntimeError, match="preemptible_only=True"):
+        start_or_resume_live_phase1(
+            infra=infra,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            oci_runner=runner,
+            spend_ledger=ledger,
+            preemptible_only=False,
+        )
+
+
+def test_preemptible_candidates_respect_head_vm_ad1_cap_and_4_rung_ladder() -> None:
+    from lib.oci_phase1_runner import (
+        WAVE1_CORE_WORKER_SPECS,
+        WAVE1_SELECTIVE_ARM_A_SPECS,
+        WAVE1_UNSEEN_SOC_SPECS,
+    )
+
+    assert MAX_CONCURRENT_PHASE1_WORKERS == 16
+    assert PHASE1_INTER_CANDIDATE_SLEEP_SEC == 8.0
+    assert len(WAVE1_CORE_WORKER_SPECS) == 12
+    assert len(WAVE1_UNSEEN_SOC_SPECS) == 6
+    assert len(WAVE1_SELECTIVE_ARM_A_SPECS) == 5
+    assert len(WAVE1_WORKER_SPECS) == 23
+    assert len(RETENTION_AFFINITY_CHAINS) == 11
+    assert all(c.preemptible is True for c in select_oci_shape_and_ad())
+
+    # PAYG AD ceilings (83 E5 / 62 Std3 / 100 E3) decoupled from 16c/128GB & 32c/128GB Rung-1 caps!
+    active = {("JkfB:PHX-AD-1", "VM.Standard.E5.Flex"): 1}
+    cands = build_preemptible_worker_candidates(
+        "JkfB:PHX-AD-2",
+        active_ocpus_by_ad_shape=active,
+        preemptible_only=True,
+    )
+    # 4 rungs (16c/128GB -> 8c/64GB -> 4c/32GB -> 2c/16GB) x 3 shapes x 3 ADs = 36 strictly Preemptible candidates
+    assert len(cands) == 36
+    assert all(c[4] is True for c in cands), "Every candidate must enforce preemptible=True"
+    # Rung 1: capped strictly at 16 OCPU / 128 GB (NEVER 83 OCPU!)
+    assert cands[0] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-2", 16, 128, True)
+    assert cands[1] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-3", 16, 128, True)
+    assert cands[2] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-1", 16, 128, True)
+    assert cands[3][0] == "VM.Standard3.Flex"
+    assert cands[6][0] == "VM.Standard.E3.Flex"
+    # Rung 2 (8 OCPU/64 GB), Rung 3 (4 OCPU/32 GB), Rung 4 (2 OCPU/16 GB)
+    assert cands[9] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-2", 8, 64, True)
+    assert cands[18] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-2", 4, 32, True)
+    assert cands[27] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-2", 2, 16, True)
+
+    # 32c/128GB workers (w00_p1_ablator & 6x unseen SoC) cap Rung 1 at 32 OCPU / 128 GB
+    cands_32 = build_preemptible_worker_candidates(
+        "JkfB:PHX-AD-1",
+        target_ocpus=32,
+        min_ram_gbs=128,
+        hard_min_ram_gbs=64,
+        preemptible_only=True,
+    )
+    assert cands_32[0] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-1", 32, 128, True)
+    assert all(oc <= 32 and mem >= 64 for _sh, _ad, oc, mem, _pr in cands_32)
+
+
+def test_assert_only_head_is_on_demand_allows_head_and_spots_rejects_compute_od() -> None:
+    def fake_ok(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _ok_proc(
+            json.dumps(
+                {
+                    "data": [
+                        {
+                            "id": "ocid1.instance.oc1.phx.head",
+                            "display-name": "vardictrust-drain_x86-head",
+                            "lifecycle-state": "RUNNING",
+                            "shape": "VM.Standard.E5.Flex",
+                            "shape-config": {"ocpus": 1.0},
+                            "freeform-tags": {"vardictrust_role": "drain_head"},
+                            "preemptible-instance-config": None,
+                        },
+                        {
+                            "id": "ocid1.instance.oc1.phx.spot1",
+                            "display-name": "vardictrust-p1-w01",
+                            "lifecycle-state": "RUNNING",
+                            "shape": "VM.Standard.E5.Flex",
+                            "shape-config": {"ocpus": 4.0},
+                            "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                            "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+                        },
+                    ]
+                }
+            )
+        )
+
+    audit = assert_only_head_is_on_demand(
+        OciCliRunner(subprocess_runner=fake_ok, dry_run=False), "ocid1.compartment.oc1..c"
+    )
+    assert audit["ok"] is True
+    assert audit["head_on_demand"] == 1
+    assert audit["preemptible_workers"] == 1
+
+    def fake_violation(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _ok_proc(
+            json.dumps(
+                {
+                    "data": [
+                        {
+                            "id": "ocid1.instance.oc1.phx.badod",
+                            "display-name": "vardictrust-p1-rogue-od",
+                            "lifecycle-state": "RUNNING",
+                            "shape": "VM.Standard.E5.Flex",
+                            "shape-config": {"ocpus": 8.0},
+                            "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                            "preemptible-instance-config": None,
+                        }
+                    ]
+                }
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="Non-Head On-Demand"):
+        assert_only_head_is_on_demand(
+            OciCliRunner(subprocess_runner=fake_violation, dry_run=False), "ocid1.compartment.oc1..c"
+        )
+
+
+def test_limit_exceeded_fast_steps_across_spot_rungs_and_preserves_verbatim_message(phase1_tmp_dir: Path) -> None:
+    err_exc = RuntimeError(
+        'OCI CLI failed (rc=1): ServiceError: {"client_version": "Oracle-PythonSDK/2.195.0", '
+        '"code": "LimitExceeded", "logging_tips": "Please run --debug", '
+        '"message": "The following service limits were exceeded: standard-trial-core-count = 8", "status": 400}'
+    )
+    summary = _summarize_oci_service_error(err_exc)
+    assert "code=LimitExceeded" in summary
+    assert "standard-trial-core-count = 8" in summary
+
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    attempted_ocpus: list[int] = []
+
+    def fake_rung_step(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "161.153.9.10", "private-ip": "10.42.1.44"}]}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            assert "--preemptible-instance-config" in cmd, "Must stay Preemptible-only across all rungs"
+            sc = json.loads(cmd[cmd.index("--shape-config") + 1])
+            oc = int(sc["ocpus"])
+            attempted_ocpus.append(oc)
+            if oc > 4:
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=1,
+                    stdout="",
+                    stderr='ServiceError: {"status": 400, "code": "LimitExceeded", "message": "Requested OCPU exceeds trial cap"}',
+                )
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.spot4ocpu"}}))
+        if "bv volume create" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.vol4ocpu"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.att4", "device": "/dev/oracleoci/oraclevdb"}})
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "ssh":
+            rcmd = cmd[-1]
+            if "vardictrust_bootstrap_ok" in rcmd:
+                return _ok_proc("done\n")
+            if "BIND_MOUNT_OK" in rcmd:
+                return _ok_proc("BIND_MOUNT_OK\n")
+            if "WORKER_SERVICE_ACTIVE" in rcmd:
+                return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    rec = launch_preemptible_phase1_worker(
+        WAVE0_P0_SPEC,
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_rung_step, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        rclone_config=rclone_conf,
+        preemptible_only=True,
+        subprocess_runner=fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True, "remote_mode": "0400"},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    # Fast-stepped directly across descending OCPU tiers 16 -> 8 -> 4 (3 probes instead of 27!)
+    assert attempted_ocpus == [16, 8, 4]
+    assert rec["preemptible"] is True
+    assert rec["ocpus"] == 4
+    assert rec["memory_gbs"] == 32
+    assert rec["discovered_spot_ocpus"] == 4
+    assert rec["discovered_spot_mem_gbs"] == 32
+
+
+# ---------------------------------------------------------------------------
+# 2. VM-first, Volume-second placement & zero On-Demand fallback
+# ---------------------------------------------------------------------------
+
+
+def test_vm_first_volume_second_placement_across_phoenix_ads(phase1_tmp_dir: Path) -> None:
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+    ssh_cmds: list[str] = []
+
+    def fake_oci_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "161.153.9.9", "private-ip": "10.42.1.42"}]}))
+        if "compute instance list" in joined:
+            return _ok_proc(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "ocid1.instance.oc1.phx.head1",
+                                "lifecycle-state": "RUNNING",
+                                "availability-domain": "JkfB:PHX-AD-1",
+                                "shape": "VM.Standard.E5.Flex",
+                                "shape-config": {"ocpus": 1.0},
+                                "freeform-tags": {"vardictrust_role": "drain_head"},
+                                "preemptible-instance-config": None,
+                            }
+                        ]
+                    }
+                )
+            )
+        if "compute instance launch" in joined:
+            assert "--preemptible-instance-config" in cmd, f"Missing preemptible flag: {cmd}"
+            assert "--no-retry" in cmd, f"Missing --no-retry: {cmd}"
+            ad_idx = cmd.index("--availability-domain") + 1
+            if cmd[ad_idx] == "JkfB:PHX-AD-2":
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=1,
+                    stdout="",
+                    stderr='ServiceError: {"status": 500, "code": "InternalError", "message": "Out of host capacity."}',
+                )
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.p0spot1"}}))
+        if "bv volume create" in joined:
+            ad_idx = cmd.index("--availability-domain") + 1
+            assert cmd[ad_idx] == "JkfB:PHX-AD-3", f"Volume must be created in chosen_ad PHX-AD-3, got {cmd[ad_idx]}"
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.p0vol1"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.att1", "device": "/dev/oracleoci/oraclevdb"}})
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "ssh":
+            remote_cmd = cmd[-1]
+            ssh_cmds.append(remote_cmd)
+            if "cloud-init status" in remote_cmd or "vardictrust_bootstrap_ok" in remote_cmd:
+                return _ok_proc("done\n")
+            if "BIND_MOUNT_OK" in remote_cmd:
+                assert "mkfs.ext4" in remote_cmd
+                return _ok_proc("BIND_MOUNT_OK\n")
+            if "WORKER_SERVICE_ACTIVE" in remote_cmd:
+                return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=fake_oci_runner, dry_run=False)
+    rec = launch_preemptible_phase1_worker(
+        WAVE0_P0_SPEC,
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        rclone_config=rclone_conf,
+        preemptible_only=True,
+        subprocess_runner=fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True, "remote_mode": "0400"},
+        sleep_fn=lambda s: sleeps.append(float(s)),
+        monotonic_fn=lambda: 100.0,
+    )
+
+    assert rec["preemptible"] is True
+    assert rec["availability_domain"] == "JkfB:PHX-AD-3"
+    assert rec["shape"] == "VM.Standard.E5.Flex"
+    assert rec["ocpus"] == 16
+    assert rec["reused_existing_volume"] is False
+    assert PHASE1_INTER_CANDIDATE_SLEEP_SEC in sleeps
+
+    # Verify ordering: second launch (AD-3) completed BEFORE bv volume create
+    launch_indices = [i for i, c in enumerate(calls) if "launch" in c]
+    vol_indices = [i for i, c in enumerate(calls) if "volume" in c and "create" in c]
+    assert len(launch_indices) == 2
+    assert len(vol_indices) == 1
+    assert vol_indices[0] > launch_indices[-1]
+
+
+def test_all_preemptible_exhausted_never_falls_back_to_on_demand(phase1_tmp_dir: Path) -> None:
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl", max_budget_usd=240.0)
+    launch_calls: list[list[str]] = []
+    vol_calls: list[list[str]] = []
+
+    def fake_all_500(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            assert "--preemptible-instance-config" in cmd, "Must NEVER attempt On-Demand launch"
+            launch_calls.append(list(cmd))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=1,
+                stdout="",
+                stderr='ServiceError: {"status": 500, "code": "InternalError", "message": "Out of host capacity."}',
+            )
+        if "bv volume create" in joined:
+            vol_calls.append(list(cmd))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    runner = OciCliRunner(subprocess_runner=fake_all_500, dry_run=False)
+    with pytest.raises(RuntimeError, match=r"All Preemptible candidates failed.*0 volumes created"):
+        launch_preemptible_phase1_worker(
+            WAVE0_P0_SPEC,
+            infra=infra,
+            oci_runner=runner,
+            spend_ledger=ledger,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            preemptible_only=True,
+            sleep_fn=lambda _s: None,
+        )
+    assert len(launch_calls) == 27  # 3 RAM-safe rungs (>=32 GB) x 3 shapes x 3 ADs (16 GB rung excluded)
+    assert vol_calls == [], "Zero Block Volumes may be created when all Preemptible probes fail"
+
+
+# ---------------------------------------------------------------------------
+# 3. Preemption eviction recovery (re-attach existing volume, format_ext4=False)
+# ---------------------------------------------------------------------------
+
+
+def test_supervise_phase1_once_recovers_preempted_worker_without_reformatting(phase1_tmp_dir: Path) -> None:
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.head1",
+                "availability_domain": "JkfB:PHX-AD-1",
+                "public_ip": "161.153.3.8",
+                "private_ip": "10.42.1.18",
+            },
+            "workers": {
+                "p0_bootstrap": {
+                    "worker_id": "p0_bootstrap",
+                    "wave": 0,
+                    "pods": ["P0"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.evicted1",
+                    "volume_ocid": "ocid1.volume.oc1.phx.survivingvol1",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.oldatt1",
+                    "availability_domain": "JkfB:PHX-AD-2",
+                    "shape": "VM.Standard.E5.Flex",
+                    "public_ip": "161.153.8.8",
+                    "private_ip": "10.42.1.30",
+                    "state": "RUNNING",
+                    "preemptible": True,
+                    "preemption_recoveries": 0,
+                }
+            },
+        },
+    )
+
+    vpu_updates: list[int] = []
+    vol_creates: list[list[str]] = []
+    bind_scripts: list[str] = []
+
+    def fake_oci(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "TERMINATED"}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume update" in joined:
+            vpu_updates.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.survivingvol1"}}))
+        if "bv volume get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
+        if "bv volume create" in joined:
+            vol_creates.append(list(cmd))
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.unexpected"}}))
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "161.153.8.9", "private-ip": "10.42.1.31"}]}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            assert "--preemptible-instance-config" in cmd
+            assert cmd[cmd.index("--availability-domain") + 1] == "JkfB:PHX-AD-2"
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.recovered2"}}))
+        if "volume-attachment attach" in joined:
+            assert cmd[cmd.index("--volume-id") + 1] == "ocid1.volume.oc1.phx.survivingvol1"
+            return _ok_proc(
+                json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.newatt2", "device": "/dev/oracleoci/oraclevdb"}})
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "ssh":
+            remote_cmd = cmd[-1]
+            if "BIND_MOUNT_OK" in remote_cmd:
+                bind_scripts.append(remote_cmd)
+                return _ok_proc("BIND_MOUNT_OK\n")
+            if "vardictrust_bootstrap_ok" in remote_cmd:
+                return _ok_proc("done\n")
+            if "WORKER_SERVICE_ACTIVE" in remote_cmd:
+                return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        preemptible_only=True,
+        subprocess_runner=fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True, "remote_mode": "0400"},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+
+    assert rep["ok"] is True
+    assert "preempted_recovery:p0_bootstrap" in rep["actions"]
+    assert any(a.startswith("recovered_preemptible_worker:p0_bootstrap:ocid1.instance.oc1.phx.recovered2") for a in rep["actions"])
+    assert vpu_updates == [0, 20], f"Expected 20->0 downgrade then 0->20 upgrade, got {vpu_updates}"
+    assert vol_creates == [], "Recovery must reuse surviving volume without creating a new one"
+    assert len(bind_scripts) == 1
+    assert "mkfs.ext4" not in bind_scripts[0], "Recovery bind-mount MUST NOT reformat surviving Block Volume!"
+
+    reloaded = json.loads(state_p.read_text(encoding="utf-8"))
+    w = reloaded["workers"]["p0_bootstrap"]
+    assert w["instance_ocid"] == "ocid1.instance.oc1.phx.recovered2"
+    assert w["volume_ocid"] == "ocid1.volume.oc1.phx.survivingvol1"
+    assert w["reused_existing_volume"] is True
+    assert w["preemption_recoveries"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Real-data remapped manifest & worker scripts
+# ---------------------------------------------------------------------------
+
+
+def test_build_oci_remapped_manifest_real_manifest_and_scripts(phase1_tmp_dir: Path) -> None:
+    # Stage one non-retained P1 CRAM+CRAI AND one P1->P2 retained CRAM+CRAI locally
+    raw_mf = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    p1_non_retained = [
+        it
+        for it in raw_mf["items"]
+        if it.get("pod_id") == "P1"
+        and str(it.get("retain_until_pod") or "P1") == "P1"
+        and str(it.get("dest", "")).endswith(".cram")
+    ]
+    p1_retained_for_p2 = [
+        it
+        for it in raw_mf["items"]
+        if it.get("pod_id") == "P1" and str(it.get("retain_until_pod") or "P1") == "P2"
+    ]
+    assert p1_non_retained and p1_retained_for_p2
+    staged_item = p1_non_retained[0]
+    retained_item = p1_retained_for_p2[0]
+    real_cram, real_crai, real_ref_fa, real_m5 = _build_real_colo829_hg19_cram(phase1_tmp_dir / "real_colo829_p1")
+    for it in (staged_item, retained_item):
+        staged_p = phase1_tmp_dir / "prestage" / str(it["dest"])
+        staged_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_cram, staged_p)
+        if staged_p.name.endswith(".cram"):
+            shutil.copy2(real_crai, Path(f"{staged_p}.crai"))
+    # Verify real CRAM 3.1 @SQ M5 on the staged file
+    from lib.cohort_stager import validate_sq_m5_preflight
+    validate_sq_m5_preflight(phase1_tmp_dir / "prestage" / str(staged_item["dest"]), {"chr1": real_m5})
+
+    remapped = build_oci_remapped_manifest(
+        MANIFEST_PATH,
+        pending_p1_only=True,
+        local_cache_dir_for_p1=phase1_tmp_dir,
+    )
+    assert remapped["min_free_gb"] == 25.0
+    assert "blackout_window_local" not in remapped
+    for ref_cfg in remapped["references"].values():
+        assert "scratch/g4" not in str(ref_cfg.get("bwa_prefix") or "")
+        assert "scratch/g4" not in str(ref_cfg.get("fasta_path") or "")
+
+    items_by_id = {it["id"]: it for it in remapped["items"]}
+    assert staged_item["id"] not in items_by_id, "Already-staged non-retained P1 CRAM+CRAI must be skipped"
+    assert retained_item["id"] in items_by_id, "P1->P2 retained item MUST be preserved for w01_pilot P2/P3!"
+    assert items_by_id["P0_HG002_CMRG_bed"]["transform_recipe"] == "STATIC_DOWNLOAD"
+    assert items_by_id["P0_HG002_CMRG_bed"]["urls"] == []
+    assert "source_path" not in items_by_id["P0_HG002_CMRG_bed"]
+    assert items_by_id["P3_C08D4_HG002_2x250_bam"]["transform_recipe"] == "STATIC_DOWNLOAD"
+    assert any("giab.s3.amazonaws.com" in u for u in items_by_id["P3_C08D4_HG002_2x250_bam"]["urls"])
+
+    # Verify rendered bash scripts syntax & flags
+    p0_sh = _render_p0_bootstrap_worker_script("vardictrust_gdrive", "clinical-v2-study")
+    assert "--min-free-gb 20" in p0_sh
+    assert "_resolve_downloaded_d1vd1_fasta" in p0_sh
+    assert "$REF_DIR/.ext_d1_fa" in p0_sh
+    assert "shutil.move" in p0_sh
+    assert REF_PROVENANCE["GRCh38_GIABv3"]["fasta_gz_urls"][0] in p0_sh
+    assert "GIAB_DL_OK=1" in p0_sh
+    assert "RTG_TALKBACK=false" in p0_sh
+    for wspec in WAVE1_WORKER_SPECS:
+        w_sh = _render_chain_worker_script(wspec, "vardictrust_gdrive", "clinical-v2-study")
+        assert "--min-free-gb 20" in w_sh
+        assert "RTG_TALKBACK=false" in w_sh
+        syn = subprocess.run(["bash", "-n"], input=w_sh, text=True, capture_output=True, check=False)
+        assert syn.returncode == 0, f"bash -n failed for {wspec.worker_id}: {syn.stderr}"
+
+    syn_p0 = subprocess.run(["bash", "-n"], input=p0_sh, text=True, capture_output=True, check=False)
+    assert syn_p0.returncode == 0, f"bash -n failed for p0_bootstrap: {syn_p0.stderr}"
+
+    bind_fmt = _build_bind_mount_volume_script("p0_bootstrap", "/dev/oracleoci/oraclevdb", format_ext4=True)
+    bind_nofmt = _build_bind_mount_volume_script("p0_bootstrap", "/dev/oracleoci/oraclevdb", format_ext4=False)
+    assert "mkfs.ext4" in bind_fmt
+    assert "mkfs.ext4" not in bind_nofmt
+
+
+# ---------------------------------------------------------------------------
+# 5. HP-14 provenance -> assert_pilot_gate_g_locked & multi-VM OAuth push
+# ---------------------------------------------------------------------------
+
+
+def test_hp14_perf_budget_receipt_passes_assert_pilot_gate_g_locked(phase1_tmp_dir: Path) -> None:
+    fake_bin = phase1_tmp_dir / "vardictrust_test_bin"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    res = _evaluate_hp14_perf_budget(
+        entry={"id": "HP-14", "title": "Issue #185 perf budget", "default_params": {"tolerance_pct": 10.0}},
+        probe_data={
+            "workloads": [
+                {
+                    "name": "issue185_colo829_s3_live",
+                    "baseline_wall_s": 1.000,
+                    "baseline_rss_kb": 40000,
+                    "candidate_wall_s": 1.012,
+                    "candidate_rss_kb": 40200,
+                    "baseline_exit": 0,
+                    "candidate_exit": 0,
+                    "result": "PASS",
+                    "provenance": "live_vardictrust_binary",
+                }
+            ]
+        },
+        cache_dir=phase1_tmp_dir,
+        out_dir=phase1_tmp_dir / "gate_g_out",
+        bin_path=fake_bin,
+        repo_root=REPO_ROOT,
+        tolerance_pct=10.0,
+    )
+    assert res.status == "PASS"
+
+    receipt = json.loads((phase1_tmp_dir / "perf_budget_issue185" / "perf_budget_result.json").read_text(encoding="utf-8"))
+    assert receipt["perf_budget_passed"] is True
+    assert receipt["provenance"] == "live_vardictrust_binary"
+    assert receipt["gate_g_bin"] == str(fake_bin)
+
+    ledger = CheckpointLedger(phase1_tmp_dir / "runs" / "v1.3.x-baseline" / "checkpoint_ledger.jsonl")
+    for p in PILOT_PODS:
+        record_pod_completed(ledger, p)
+        record_pod_harvested(ledger, p)
+    lock_doc = assert_pilot_gate_g_locked(phase1_tmp_dir, ledger)
+    assert lock_doc["locked"] is True
+
+
+def test_oci_vm_bootstrap_cli_fans_out_oauth_to_active_phase1_workers(
+    phase1_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import base64
+    import lib.oci_vm_bootstrap as vm_boot
+
+    ssh_identity_path = phase1_tmp_dir / "oci_vm_ed25519"
+    ssh_identity_path.write_text("dummy\n", encoding="utf-8")
+    conf_p = phase1_tmp_dir / "rclone.conf"
+    conf_p.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "RUNNING", "public_ip": "161.153.10.1"},
+                "w1_pilot": {"worker_id": "w1_pilot", "state": "BOOTSTRAPPING", "public_ip": "161.153.10.2"},
+                "done_w": {"worker_id": "done_w", "state": "COMPLETED", "public_ip": "161.153.10.3"},
+                "dup_head": {"worker_id": "dup_head", "state": "RUNNING", "public_ip": "161.153.3.8"},
+            }
+        },
+    )
+
+    pushed: list[tuple[str, bool]] = []
+    refreshes: list[Path] = []
+
+    def fake_refresh(_cache_dir: Any, *, rclone_config: Any = None, **_kw: Any) -> str:
+        refreshes.append(Path(rclone_config or conf_p))
+        return base64.b64encode(conf_p.read_bytes()).decode("ascii")
+
+    def fake_push(vm_ip: str, _ssh_identity: Any, _rclone_conf: Any, **kwargs: Any) -> dict[str, Any]:
+        pushed.append((str(vm_ip), bool(kwargs.get("refresh_first"))))
+        return {"ok": True, "vm_ip": str(vm_ip), "remote_mode": "0400"}
+
+    orig_fleet = vm_boot.refresh_and_push_rclone_conf_to_fleet
+
+    def wrapped_fleet(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["push_fn"] = fake_push
+        return orig_fleet(*args, **kwargs)
+
+    monkeypatch.setattr(vm_boot, "_refresh_and_read_rclone_conf_b64", fake_refresh)
+    monkeypatch.setattr(vm_boot, "refresh_and_push_rclone_conf_to_fleet", wrapped_fleet)
+    rc = bootstrap_cli_main(
+        [
+            "--vm-ip",
+            "161.153.3.8",
+            "--ssh-key",
+            str(ssh_identity_path),
+            "--rclone-conf",
+            str(conf_p),
+            "--cache-dir",
+            str(phase1_tmp_dir),
+            "--phase1-state-file",
+            str(state_p),
+        ]
+    )
+    assert rc == 0
+    assert len(refreshes) == 1, "OAuth must be refreshed once upfront before fleet fan-out"
+    assert pushed[0] == ("161.153.3.8", False)
+    assert set(pushed[1:]) == {("161.153.10.1", False), ("161.153.10.2", False)}
+    out = json.loads(capsys.readouterr().out)
+    assert out["refreshed_oauth"] is True
+    assert out["head_ok"] is True
+    assert len(out["worker_pushes"]) == 2
+    assert all(w["ok"] is True for w in out["worker_pushes"])
+
+
+def test_supervise_phase1_once_terminates_and_parks_0vpu_on_remote_worker_failed(phase1_tmp_dir: Path) -> None:
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend.jsonl", max_budget_usd=240.0)
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "workers": {
+                "p0_bootstrap": {
+                    "worker_id": "p0_bootstrap",
+                    "wave": 0,
+                    "pods": ["P0"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.failedspot1",
+                    "volume_ocid": "ocid1.volume.oc1.phx.failedvol1",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.failedatt1",
+                    "availability_domain": "JkfB:PHX-AD-2",
+                    "shape": "VM.Standard3.Flex",
+                    "public_ip": "129.146.23.41",
+                    "private_ip": "10.42.1.154",
+                    "state": "RUNNING",
+                    "preemptible": True,
+                }
+            },
+        },
+    )
+
+    terminated: list[str] = []
+    vpus: list[int] = []
+
+    def fake_oci(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance get" in joined:
+            lc = "TERMINATED" if terminated else "RUNNING"
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": lc}}))
+        if "compute instance terminate" in joined:
+            assert "--preserve-boot-volume" in cmd and "false" in cmd
+            terminated.append(cmd[cmd.index("--instance-id") + 1])
+            return _ok_proc(json.dumps({"data": {}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume update" in joined:
+            vpus.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.failedvol1"}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return _ok_proc(json.dumps({"worker_id": "p0_bootstrap", "state": "FAILED", "detail": "exit_code=1"}))
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        subprocess_runner=fake_ssh,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep["ok"] is True
+    assert "failed_and_terminated_0vpu:p0_bootstrap:exit_code=1" in rep["actions"]
+    assert terminated == ["ocid1.instance.oc1.phx.failedspot1"]
+    assert vpus == [0]
+    reloaded = json.loads(state_p.read_text(encoding="utf-8"))
+    assert reloaded["workers"]["p0_bootstrap"]["state"] == "FAILED"
+    assert reloaded["workers"]["p0_bootstrap"]["last_error"] == "exit_code=1"
+
+
+def test_soc_ram_floors_payg_cap_ttl_and_auto_head_teardown(phase1_tmp_dir: Path) -> None:
+    from lib.oci_phase1_runner import DISCOVERED_SPOT_CAP_TTL_SEC, _active_discovered_spot_cap
+
+    # (a) Core w04_p6/w05_p7 run unseen_soc=False; dedicated 6x 32c/128GB restore-only unseen SoC specs enforce min_ram_gbs=64 & preferred_ram_gbs=128
+    core_by_id = {s.worker_id: s for s in WAVE1_WORKER_SPECS}
+    assert core_by_id["w04_p6"].unseen_soc is False
+    assert core_by_id["w05_p7"].unseen_soc is False
+    soc_specs = {s.worker_id: s for s in WAVE1_WORKER_SPECS if s.unseen_soc}
+    assert len(soc_specs) == 6
+    for spec in soc_specs.values():
+        assert spec.restore_only is True
+        assert spec.volume_gbs == 350
+        assert spec.target_ocpus == 32
+        assert spec.min_ram_gbs == 64
+        assert spec.preferred_ram_gbs == 128
+        cands = build_preemptible_worker_candidates(
+            spec.preferred_ad,
+            target_ocpus=spec.target_ocpus,
+            min_ram_gbs=spec.preferred_ram_gbs,
+            hard_min_ram_gbs=spec.min_ram_gbs,
+        )
+        assert cands and all(mem >= 64 for _sh, _ad, _oc, mem, _pr in cands)
+        assert cands[0][2] == 32 and cands[0][3] == 128
+
+    # (b) discovered_spot_cap expires cleanly after 30m TTL so PAYG upgrade auto-unlocks full Rung 1
+    fresh = _active_discovered_spot_cap(
+        {"max_ocpus": 7, "max_mem_gbs": 56, "discovered_at_epoch": 1000.0},
+        now_epoch=1000.0 + DISCOVERED_SPOT_CAP_TTL_SEC - 10.0,
+    )
+    assert fresh == {"max_ocpus": 7, "max_mem_gbs": 56}
+    expired = _active_discovered_spot_cap(
+        {"max_ocpus": 7, "max_mem_gbs": 56, "discovered_at_epoch": 1000.0},
+        now_epoch=1000.0 + DISCOVERED_SPOT_CAP_TTL_SEC + 1.0,
+    )
+    assert expired == {}
+    legacy_no_ts = _active_discovered_spot_cap({"max_ocpus": 7, "max_mem_gbs": 56}, now_epoch=2000.0)
+    assert legacy_no_ts == {}
+
+    # (c) Auto-terminates On-Demand Head VM once global_plane2a_done + all Wave-1 HANDED_OFF + 0 staging vols
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_head_td.jsonl", max_budget_usd=240.0)
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    all_done_workers = {
+        "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED"},
+        **{s.worker_id: {"worker_id": s.worker_id, "state": "HANDED_OFF"} for s in WAVE1_WORKER_SPECS},
+    }
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "global_plane2a_done": True,
+            "head": {"instance_ocid": "ocid1.instance.oc1.phx.headod1", "state": "RUNNING"},
+            "workers": all_done_workers,
+        },
+    )
+    terminated_heads: list[str] = []
+
+    def fake_oci(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance terminate" in joined:
+            terminated_heads.append(cmd[cmd.index("--instance-id") + 1])
+            return _ok_proc(json.dumps({"data": {}}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "TERMINATED"}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep["ok"] is True
+    assert "auto_terminated_on_demand_head_zero_burn" in rep["actions"]
+    assert terminated_heads == ["ocid1.instance.oc1.phx.headod1"]
+    reloaded = json.loads(state_p.read_text(encoding="utf-8"))
+    assert reloaded["head"]["state"] == "TERMINATED"
+
+
+def test_resource_governor_checks_prestage_dir_statvfs(
+    phase1_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import lib.resource_governor as rg
+
+    seen: list[Path] = []
+
+    def fake_statvfs(path: Path | str, **_kw: Any) -> tuple[bool, str]:
+        seen.append(Path(path))
+        return True, "OK"
+
+    monkeypatch.setattr(rg, "check_statvfs_headroom", fake_statvfs)
+    sb = rg.ensure_media_backups_only_paths(phase1_tmp_dir, min_free_gb=25.0)
+    assert seen == [sb.prestage_dir]
+
+
+def test_single_vfsmount_mount_unmount_harness_sync_and_conda_paths(phase1_tmp_dir: Path) -> None:
+    import base64
+    import io
+    import tarfile
+    from lib.oci_phase1_runner import (
+        _REPO_HARNESS_SYNC_ENTRIES,
+        _build_post_sync_env_bootstrap_script,
+        _build_unmount_volume_script,
+    )
+
+    # 1. Single-vfsmount mount script: stop docker.socket+docker.service, umount -l tmpfs,
+    #    mount $DEV at $VOL_MNT, rsync -a --exclude xdg_config/rclone missing boot-disk envs,
+    #    umount $VOL_MNT, mount $DEV directly onto $CACHE, recreate 16 MiB 0700 tmpfs,
+    #    keep docker-data-root root:root (NEVER chown -R!), restart docker.
+    mount_sh = _build_bind_mount_volume_script("w01_pilot", "/dev/oracleoci/oraclevdb", format_ext4=True)
+    syn_m = subprocess.run(["bash", "-n"], input=mount_sh, text=True, capture_output=True, check=False)
+    assert syn_m.returncode == 0, f"bash -n failed on mount script: {syn_m.stderr}"
+    assert "docker.socket" in mount_sh and "docker.service" in mount_sh
+    assert 'umount -l "$CACHE/xdg_config/rclone"' in mount_sh
+    assert "rsync -a --exclude xdg_config/rclone" in mount_sh
+    for env_name in ("conda-cli", "conda-truvari", "conda-clair3", "venv"):
+        assert env_name in mount_sh
+    assert 'umount "$VOL_MNT"' in mount_sh
+    assert 'mount "$DEV" "$CACHE"' in mount_sh
+    assert "mount --bind" not in mount_sh, "Single-vfsmount must mount $DEV directly onto $CACHE (0 EXDEV)"
+    assert "size=16m,mode=0700" in mount_sh
+    assert 'chown root:root "$CACHE/docker-data-root"' in mount_sh
+    assert "chown -R" not in mount_sh, "NEVER chown -R over $CACHE or docker-data-root"
+
+    # 2. Clean unmount script before detach: stops docker.socket+docker.service and unmounts tmpfs + $CACHE
+    unmount_sh = _build_unmount_volume_script("w01_pilot")
+    syn_u = subprocess.run(["bash", "-n"], input=unmount_sh, text=True, capture_output=True, check=False)
+    assert syn_u.returncode == 0, f"bash -n failed on unmount script: {syn_u.stderr}"
+    assert "docker.socket" in unmount_sh and "docker.service" in unmount_sh
+    assert 'umount "$CACHE/xdg_config/rclone" && sudo umount "$CACHE"' in unmount_sh
+
+    # 3. Post-sync env bootstrap: uv sync --frozen, micromamba install conda-cli filtering aardvark,
+    #    micromamba create/install conda-clair3
+    env_sh = _build_post_sync_env_bootstrap_script()
+    syn_e = subprocess.run(["bash", "-n"], input=env_sh, text=True, capture_output=True, check=False)
+    assert syn_e.returncode == 0, f"bash -n failed on post-sync env script: {syn_e.stderr}"
+    assert "uv sync" in env_sh and "--frozen" in env_sh
+    assert "aardvark" in env_sh and "micromamba" in env_sh
+    assert "conda-clair3" in env_sh and "study-clair3.yml" in env_sh
+
+    # 4. Worker PY & PATH prepend order
+    wspec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w01_pilot")
+    w_sh = _render_chain_worker_script(wspec, "vardictrust_gdrive", "clinical-v2-study")
+    assert 'PY="$STUDY_CACHE_DIR/venv/bin/python"' in w_sh
+    expected_path_prefix = (
+        "$STUDY_CACHE_DIR/venv/bin:$STUDY_CACHE_DIR/conda-cli/bin:$STUDY_CACHE_DIR/conda-clair3/bin:"
+        "$STUDY_CACHE_DIR/VarDictJava/build/install/VarDict/bin:$STUDY_CACHE_DIR/VarDictJava/VarDict:"
+        "/opt/vardictrust/bin:/opt/vardictrust/oci-venv/bin"
+    )
+    assert expected_path_prefix in w_sh
+
+    # 5. REPO_ROOT/harness/ sync entries streamed into $CACHE/repo on launch
+    expected_harness = (
+        "harness/confusion_ratchet.py",
+        "harness/compare_vcf.py",
+        "harness/perf_budget.py",
+        "harness/courtesy.sh",
+        "harness/sysscope.sh",
+    )
+    assert _REPO_HARNESS_SYNC_ENTRIES == expected_harness
+
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_sync.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    streamed: list[tuple[str, set[str]]] = []
+    ran_post_sync = {"seen": False}
+
+    def fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "161.153.9.20", "private-ip": "10.42.1.20"}]}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.wsync1"}}))
+        if "bv volume create" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.vsync1"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.as1", "device": "/dev/oracleoci/oraclevdb"}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        rcmd = cmd[-1]
+        inp = kw.get("input")
+        if inp and "tar -xzf -" in rcmd:
+            try:
+                with tarfile.open(fileobj=io.BytesIO(base64.b64decode(inp)), mode="r:gz") as tf:
+                    streamed.append((rcmd, set(tf.getnames())))
+            except Exception:
+                pass
+        if "vardictrust_bootstrap_ok" in rcmd or "cloud-init status" in rcmd:
+            return _ok_proc("done\n")
+        if "BIND_MOUNT_OK" in rcmd:
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "POST_SYNC_ENV_OK" in rcmd:
+            ran_post_sync["seen"] = True
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in rcmd:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    rec = launch_preemptible_phase1_worker(
+        wspec,
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        rclone_config=rclone_conf,
+        preemptible_only=True,
+        subprocess_runner=fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rec["state"] == "RUNNING"
+    assert ran_post_sync["seen"] is True
+    assert any(
+        set(expected_harness).issubset(names) and "/mnt/media_backups/vardictrust-clinical-v2-study-cache/repo" in rcmd
+        for rcmd, names in streamed
+    )
+
+
+def test_manifest_remap_exact_bytes_p1_symlinks_and_all_worker_margins(phase1_tmp_dir: Path) -> None:
+    from lib.oci_phase1_runner import (
+        P1_RETAINED_ITEM_IDS,
+        P8A_C03D1_ANCHOR_ITEM_IDS,
+        WAVE1_CORE_WORKER_SPECS,
+        WAVE1_SELECTIVE_ARM_A_SPECS,
+        WAVE1_UNSEEN_SOC_SPECS,
+    )
+
+    # 1. Full Drive-backed remap (pending_p1_only=False) + extracted FASTAs present on disk
+    ref_dir = phase1_tmp_dir / "prestage" / "static" / "ref"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    for fname in (
+        "hs37d5.fa",
+        "hs37d5.fa.fai",
+        "GRCh38.d1.vd1_plus_IS_decoys.fa",
+        "GRCh38.d1.vd1_plus_IS_decoys.fa.fai",
+        "GRCh38.d1.vd1_plus_IS_decoys.fa.amb",
+        "GRCh38.d1.vd1_plus_IS_decoys.fa.ann",
+        "GRCh38.d1.vd1_plus_IS_decoys.fa.bwt",
+        "GRCh38.d1.vd1_plus_IS_decoys.fa.pac",
+        "GRCh38.d1.vd1_plus_IS_decoys.fa.sa",
+    ):
+        (ref_dir / fname).write_bytes(b"REF_PRESENT")
+
+    remapped_full = build_oci_remapped_manifest(
+        MANIFEST_PATH,
+        oci_cache_dir=phase1_tmp_dir,
+        pending_p1_only=False,
+    )
+    by_id_full = {it["id"]: it for it in remapped_full["items"]}
+
+    # (a) 7 P0_SEQC2_*_hg38_bed source_paths remapped to $OCI_PRESTAGE/static/truth/SEQC2_<PANEL>_hg19.bed
+    for panel in ("AGL", "BRP", "IDT", "IGT", "ILM", "QGN", "TFS"):
+        iid = f"P0_SEQC2_{panel}_hg38_bed"
+        assert iid in by_id_full
+        assert by_id_full[iid]["source_path"] == str(
+            phase1_tmp_dir / "prestage" / "static" / "truth" / f"SEQC2_{panel}_hg19.bed"
+        )
+        assert "scratch/g4" not in by_id_full[iid]["source_path"]
+
+    # (b) All 20 single-URL giab.s3 items now have https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/... fallback
+    raw_mf = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    raw_giab_single_ids = [
+        it["id"]
+        for it in raw_mf["items"]
+        if len(list(it.get("urls") or [])) == 1 and "giab.s3.amazonaws.com" in it["urls"][0]
+    ]
+    assert len(raw_giab_single_ids) == 20
+    for gid in raw_giab_single_ids:
+        urls = by_id_full[gid]["urls"]
+        assert len(urls) == 2
+        assert urls[0].startswith("https://giab.s3.amazonaws.com/")
+        assert urls[1].startswith("https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/")
+
+    # (c) 7 P1 INPLACE_SYMLINK items rewritten to Drive-backed STATIC_DOWNLOAD when pending_p1_only=False,
+    #     and DROPPED when pending_p1_only=True
+    raw_p1_sym_ids = [
+        it["id"]
+        for it in raw_mf["items"]
+        if it.get("pod_id") == "P1" and it.get("transform_recipe") == "INPLACE_SYMLINK"
+    ]
+    assert len(raw_p1_sym_ids) == 7
+    for sid in raw_p1_sym_ids:
+        assert by_id_full[sid]["transform_recipe"] == "STATIC_DOWNLOAD"
+        assert by_id_full[sid]["urls"] == []
+        assert "source_path" not in by_id_full[sid]
+
+    remapped_p1_pending = build_oci_remapped_manifest(
+        MANIFEST_PATH,
+        oci_cache_dir=phase1_tmp_dir,
+        pending_p1_only=True,
+        local_cache_dir_for_p1=phase1_tmp_dir,
+    )
+    by_id_pending = {it["id"]: it for it in remapped_p1_pending["items"]}
+    for sid in raw_p1_sym_ids:
+        assert sid not in by_id_pending, f"P1 INPLACE_SYMLINK {sid} must be dropped when pending_p1_only=True"
+
+    # (d) Exact HG002.GRCh38.2x250.bam = 130_770_531_934 & .bai = 9_451_360
+    assert by_id_full["P3_C08D4_HG002_2x250_bam"]["est_dest_bytes"] == 130_770_531_934
+    assert by_id_full["P3_C08D4_HG002_2x250_bai"]["est_dest_bytes"] == 9_451_360
+
+    # (e) Skip P0_hs37d5_fa_gz & P0_AccuGenomics_SIST_REFS_zip when extracted FASTAs+indexes exist
+    assert "P0_hs37d5_fa_gz" not in by_id_full
+    assert "P0_AccuGenomics_SIST_REFS_zip" not in by_id_full
+
+    # When extracted FASTAs do NOT exist yet, keep them
+    empty_cache = phase1_tmp_dir / "empty_oci_cache"
+    empty_cache.mkdir(parents=True, exist_ok=True)
+    remapped_fresh = build_oci_remapped_manifest(MANIFEST_PATH, oci_cache_dir=empty_cache, pending_p1_only=False)
+    by_id_fresh = {it["id"]: it for it in remapped_fresh["items"]}
+    assert "P0_hs37d5_fa_gz" in by_id_fresh
+    assert "P0_AccuGenomics_SIST_REFS_zip" in by_id_fresh
+
+    # 2. Right-sized -m 0 volumes across all Core, SoC, and selective Arm A specs
+    expected_core_vols = {
+        "w00_p1_ablator": 1000,
+        "w01_pilot": 1250,
+        "w02_p4b": 350,
+        "w03_p5": 850,
+        "w04_p6": 750,
+        "w05_p7": 700,
+        "w06_p8a": 650,
+        "w07_p8b": 600,
+        "w08_p8c": 750,
+        "w09_p9": 650,
+        "w10_p10a": 550,
+        "w11_p10b": 650,
+    }
+    core_map = {s.worker_id: s for s in WAVE1_CORE_WORKER_SPECS}
+    assert {k: v.volume_gbs for k, v in core_map.items()} == expected_core_vols
+    assert core_map["w00_p1_ablator"].pods == ("P1",)
+    assert core_map["w00_p1_ablator"].target_ocpus == 32
+    assert core_map["w01_pilot"].pods == ("P2", "P3", "P4a")
+    assert len(P1_RETAINED_ITEM_IDS) == 10
+    assert core_map["w01_pilot"].restore_retained_item_ids == P1_RETAINED_ITEM_IDS
+    assert core_map["w06_p8a"].priority_anchor_item_ids == P8A_C03D1_ANCHOR_ITEM_IDS
+    for dep_wid in ("w07_p8b", "w08_p8c", "w09_p9", "w10_p10a", "w11_p10b"):
+        assert core_map[dep_wid].depends_on == ("w06_p8a",)
+        assert core_map[dep_wid].anchor_fallback_direct_download is True
+    assert len(WAVE1_UNSEEN_SOC_SPECS) == 6
+    assert all(s.volume_gbs == 350 and s.target_ocpus == 32 and s.restore_only and s.depends_on for s in WAVE1_UNSEEN_SOC_SPECS)
+    assert len(WAVE1_SELECTIVE_ARM_A_SPECS) == 5
+    assert all(s.volume_gbs == 300 and s.target_ocpus == 16 and s.restore_only and s.depends_on for s in WAVE1_SELECTIVE_ARM_A_SPECS)
+
+
+def test_fail_closed_push_pod_exact_ledger_keys_same_ad_drain_and_payg_caps(
+    phase1_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tarfile
+    from lib.oci_phase1_runner import (
+        OCI_EMERGENCY_HALT_FLAG_REL,
+        _sync_remote_dir_to_local,
+        ensure_local_gate_g_and_seed_drive_bootstrap,
+        union_merge_checkpoint_ledgers,
+    )
+
+    # 1. union_merge_checkpoint_ledgers keys on (key/id/item_id/task_id/pod_id, phase/pod_id, status)
+    #    under fcntl.flock + os.replace without overwriting prior workers' rows
+    master_p = phase1_tmp_dir / "runs" / "v1.3.x-baseline" / "checkpoint_ledger.jsonl"
+    master_p.parent.mkdir(parents=True, exist_ok=True)
+    w1_p = phase1_tmp_dir / "logs" / "worker_ledgers" / "w01.jsonl"
+    w2_p = phase1_tmp_dir / "logs" / "worker_ledgers" / "w02.jsonl"
+    w1_p.parent.mkdir(parents=True, exist_ok=True)
+    master_p.write_text(
+        json.dumps({"pod_id": "P1", "phase": "COMPLETED", "status": "done"}) + "\n",
+        encoding="utf-8",
+    )
+    w1_p.write_text(
+        json.dumps({"pod_id": "P1", "phase": "COMPLETED", "status": "done"}) + "\n"
+        + json.dumps({"pod_id": "P2", "phase": "COMPLETED", "status": "done"}) + "\n"
+        + json.dumps({"item_id": "ITEM_A", "phase": "STAGE", "status": "ok"}) + "\n",
+        encoding="utf-8",
+    )
+    w2_p.write_text(
+        json.dumps({"pod_id": "P2", "phase": "HARVESTED", "status": "done"}) + "\n"
+        + json.dumps({"task_id": "T_1", "status": "ok"}) + "\n",
+        encoding="utf-8",
+    )
+    merged_n = union_merge_checkpoint_ledgers(master_p, [w1_p, w2_p])
+    assert merged_n == 5
+    rows = [json.loads(ln) for ln in master_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 5
+    assert any(r.get("pod_id") == "P1" and r.get("phase") == "COMPLETED" for r in rows)
+    assert any(r.get("pod_id") == "P2" and r.get("phase") == "COMPLETED" for r in rows)
+    assert any(r.get("pod_id") == "P2" and r.get("phase") == "HARVESTED" for r in rows)
+
+    # 2. Checked rsync raises on non-zero returncode and supports --exclude
+    identity_file = phase1_tmp_dir / "oci_vm_ed25519"
+    identity_file.write_text("dummy\n", encoding="utf-8")
+    seen_rsync: list[list[str]] = []
+
+    def fake_rsync_fail(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_rsync.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 23, stdout="", stderr="rsync partial transfer")
+
+    with pytest.raises(RuntimeError, match="rsync"):
+        _sync_remote_dir_to_local(
+            "161.153.9.10",
+            identity_file,
+            "/mnt/media_backups/remote/runs",
+            phase1_tmp_dir / "local_runs",
+            excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
+            subprocess_runner=fake_rsync_fail,
+        )
+    assert "--exclude" in seen_rsync[0] and "checkpoint_ledger.jsonl" in seen_rsync[0]
+    assert "StrictHostKeyChecking=accept-new" in " ".join(seen_rsync[0])
+
+    # 3. Guard :2159 preserves Always-Free VM.Standard.A1.Flex Head even when global_plane2a_done + 0 staging vols
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_a1_keep.jsonl", max_budget_usd=240.0)
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    all_done = {
+        "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED"},
+        **{s.worker_id: {"worker_id": s.worker_id, "state": "HANDED_OFF"} for s in WAVE1_WORKER_SPECS},
+    }
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "global_plane2a_done": True,
+            "gate_g_locked": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.heada1free",
+                "availability_domain": "JkfB:PHX-AD-3",
+                "shape": "VM.Standard.A1.Flex",
+                "state": "RUNNING",
+            },
+            "workers": all_done,
+        },
+    )
+    term_calls: list[str] = []
+
+    def fake_oci_a1(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance terminate" in joined:
+            term_calls.append(cmd[cmd.index("--instance-id") + 1])
+        return _ok_proc(json.dumps({"data": []}))
+
+    rep_a1 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci_a1, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        sleep_fn=lambda _s: None,
+    )
+    assert rep_a1["ok"] is True
+    assert term_calls == [], "Always-Free VM.Standard.A1.Flex Head MUST NEVER be auto-terminated!"
+
+    # 4. Halt spawns on oci_emergency_halt.flag AND on not spawn_allowed / trigger_reasons
+    halt_p = phase1_tmp_dir / OCI_EMERGENCY_HALT_FLAG_REL
+    halt_p.parent.mkdir(parents=True, exist_ok=True)
+    halt_p.write_text("budget_cutoff\n", encoding="utf-8")
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "head": {"instance_ocid": "ocid1.instance.oc1.phx.heada1", "availability_domain": "JkfB:PHX-AD-3", "shape": "VM.Standard.A1.Flex"},
+            "workers": {"p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED"}},
+        },
+    )
+    launch_attempts: list[list[str]] = []
+
+    def fake_oci_halt(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if "launch" in cmd:
+            launch_attempts.append(list(cmd))
+        return _ok_proc(json.dumps({"data": []}))
+
+    rep_halt = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci_halt, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        sleep_fn=lambda _s: None,
+    )
+    assert launch_attempts == []
+    assert any("emergency_halt" in a for a in rep_halt["actions"])
+    halt_p.unlink()
+
+    # Now test guard returning spawn_allowed=False (without emergency_teardown) halts spawns
+    monkeypatch.setattr(
+        "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
+        lambda *a, **kw: {
+            "ok": True,
+            "guarded_spend_usd": 220.0,
+            "spawn_allowed": False,
+            "emergency_teardown_triggered": False,
+            "trigger_reasons": ["spawn_cutoff_215_reached"],
+        },
+    )
+    rep_guard_halt = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci_halt, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        enforce_spend_guard=True,
+        sleep_fn=lambda _s: None,
+    )
+    assert launch_attempts == []
+    assert any("spawns_halted" in a for a in rep_guard_halt["actions"])
+
+    # 5. preemption_recoveries >= 3 transitions to FAILED + 0-VPU park (zero infinite respawn),
+    #    and failed setup on reused volume rolls back 20 -> 0 VPU in finally!
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "head": {"availability_domain": "JkfB:PHX-AD-3", "shape": "VM.Standard.A1.Flex"},
+            "workers": {
+                "w02_p4b": {
+                    "worker_id": "w02_p4b",
+                    "wave": 1,
+                    "pods": ["P4b"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.evicted3",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol3",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.att3",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "state": "RUNNING",
+                    "preemption_recoveries": 3,
+                }
+            },
+        },
+    )
+    vpus_capped: list[int] = []
+
+    def fake_oci_cap3(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "TERMINATED"}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume update" in joined:
+            vpus_capped.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.vol3"}}))
+        if "bv volume get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
+        if "compute instance launch" in joined:
+            raise AssertionError("Must NOT respawn worker with preemption_recoveries >= 3")
+        return _ok_proc(json.dumps({"data": []}))
+
+    rep_cap3 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci_cap3, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        sleep_fn=lambda _s: None,
+    )
+    assert rep_cap3["workers"]["w02_p4b"] == "FAILED"
+    assert 0 in vpus_capped
+
+    # 6. Failed setup on reused existing volume rolls back 20 -> 0 VPU in finally!
+    vpus_rollback: list[int] = []
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    def fake_oci_rollback(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "161.153.9.55", "private-ip": "10.42.1.55"}]}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.rb1"}}))
+        if "bv volume update" in joined:
+            vpus_rollback.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.reused1"}}))
+        if "bv volume get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.rbatt", "device": "/dev/oracleoci/oraclevdb"}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "TERMINATED"}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh_fail_mount(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if "BIND_MOUNT_OK" in cmd[-1]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated mount error")
+        return _ok_proc("done\n")
+
+    w02_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w02_p4b")
+    with pytest.raises(RuntimeError, match="simulated mount error"):
+        launch_preemptible_phase1_worker(
+            w02_spec,
+            infra=infra,
+            oci_runner=OciCliRunner(subprocess_runner=fake_oci_rollback, dry_run=False),
+            spend_ledger=ledger,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            rclone_config=rclone_conf,
+            existing_volume_ocid="ocid1.volume.oc1.phx.reused1",
+            existing_volume_ad="JkfB:PHX-AD-3",
+            subprocess_runner=fake_ssh_fail_mount,
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: 100.0,
+        )
+    assert vpus_rollback == [20, 0], f"Expected 0->20 upgrade then 20->0 finally rollback, got {vpus_rollback}"
+
+    # 7. ensure_local_gate_g_and_seed_drive_bootstrap packs vardictrust, vardictrust-gate-g,
+    #    rust_ablator, logs/gate_g_locked.json, and logs/engine_capabilities.json
+    bin_dir = phase1_tmp_dir / "cargo-target" / "release"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for bname in ("vardictrust", "vardictrust-gate-g", "rust_ablator"):
+        bp = bin_dir / bname
+        bp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        bp.chmod(0o755)
+    pb_dir = phase1_tmp_dir / "perf_budget_issue185"
+    pb_dir.mkdir(parents=True, exist_ok=True)
+    (pb_dir / "perf_budget_result.json").write_text(
+        json.dumps({"perf_budget_passed": True, "provenance": "live_vardictrust_binary"}),
+        encoding="utf-8",
+    )
+    logs_dir = phase1_tmp_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "gate_g_locked.json").write_text(
+        json.dumps({"gate_g_locked": True, "gate_g_bin_rel": "cargo-target/release/vardictrust-gate-g"}),
+        encoding="utf-8",
+    )
+    (logs_dir / "engine_capabilities.json").write_text(
+        json.dumps({"version": "1.3.1", "switches": 57}),
+        encoding="utf-8",
+    )
+
+    packed_members: list[str] = []
+
+    def fake_boot_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and Path(cmd[0]).name == "zstd":
+            tar_in = Path(cmd[cmd.index("-3") + 1])
+            zst_out = Path(cmd[cmd.index("-o") + 1])
+            with tarfile.open(tar_in, "r") as tf:
+                packed_members.extend(tf.getnames())
+            zst_out.write_bytes(b"\x28\xb5\x2f\xfdDUMMY_ZST")
+            return _ok_proc("")
+        return _ok_proc("")
+
+    boot_rep = ensure_local_gate_g_and_seed_drive_bootstrap(
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        vardictrust_bin=bin_dir / "vardictrust",
+        repo_root=REPO_ROOT,
+        rclone_config=rclone_conf,
+        subprocess_runner=fake_boot_subproc,
+    )
+    assert boot_rep["gate_g_ok"] is True
+    for req_member in (
+        "cargo-target/release/vardictrust",
+        "cargo-target/release/vardictrust-gate-g",
+        "cargo-target/release/rust_ablator",
+        "logs/gate_g_locked.json",
+        "logs/engine_capabilities.json",
+    ):
+        assert req_member in packed_members, f"Missing {req_member} in bootstrap archive: {packed_members}"
+
+    # 8. Dynamic head_ad co-location + save_phase1_state after EVERY launch + gate off local Pod P1
+    save_calls: list[int] = []
+    orig_save = save_phase1_state
+
+    def counting_save(path: Path, st: Any) -> None:
+        save_calls.append(len(st.get("workers") or {}))
+        orig_save(path, st)
+
+    monkeypatch.setattr("lib.oci_phase1_runner.save_phase1_state", counting_save)
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.heada1",
+                "availability_domain": "JkfB:PHX-AD-3",
+                "shape": "VM.Standard.A1.Flex",
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED"},
+                "w01_pilot": {
+                    "worker_id": "w01_pilot",
+                    "state": "RUNNING",
+                    "instance_ocid": "ocid1.instance.oc1.phx.w01",
+                    "public_ip": "161.153.9.1",
+                    "remote_status": {"p1_tail_uploaded": True, "state": "RUNNING"},
+                },
+            },
+        },
+    )
+    save_calls.clear()
+    launched_ads: list[tuple[str, str]] = []
+    local_p1_invoked = {"called": False}
+
+    def fake_oci_coloc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "161.153.9.77", "private-ip": "10.42.1.77"}]}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "RUNNING"}}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            ad = cmd[cmd.index("--availability-domain") + 1]
+            dn = cmd[cmd.index("--display-name") + 1]
+            launched_ads.append((dn, ad))
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.instance.oc1.phx.{len(launched_ads)}"}}))
+        if "bv volume create" in joined:
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.volume.oc1.phx.{len(launched_ads)}"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.volumeattachment.oc1.phx.{len(launched_ads)}", "device": "/dev/oracleoci/oraclevdb"}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_subproc_coloc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if cmd and cmd[0] != "ssh" and "compute-pod" in joined and "--pod P1" in joined:
+            local_p1_invoked["called"] = True
+        if "phase1_worker_status.json" in joined:
+            return _ok_proc(json.dumps({"state": "RUNNING", "p1_tail_uploaded": True}))
+        if "vardictrust_bootstrap_ok" in joined or "cloud-init status" in joined:
+            return _ok_proc("done\n")
+        if "BIND_MOUNT_OK" in joined:
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "POST_SYNC_ENV_OK" in joined:
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in joined:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    rep_coloc = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci_coloc, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=4,
+        subprocess_runner=fake_subproc_coloc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep_coloc["ok"] is True
+    assert len(launched_ads) == 3  # 1 already running (w01_pilot) + 3 launched = max_parallel_spot_workers=4
+    assert all(ad == "JkfB:PHX-AD-3" for _dn, ad in launched_ads), f"All bulk-CRAM workers must co-locate in dynamic head_ad PHX-AD-3, got {launched_ads}"
+    assert len(save_calls) >= 4, f"Expected save_phase1_state after EVERY launch + end of tick, got {save_calls}"
+    assert local_p1_invoked["called"] is False, "Obsolete blocking local Pod P1 must be gated off when w00_p1_ablator + pre-locked gate_g_locked.json are active"
+
+    # 9. depends_on + C03-D1 direct-S3 fallback on w07..w11 + Phase-2 rerun specs & rc2 headroom gate
+    from lib.oci_phase1_runner import (
+        _is_worker_dependency_satisfied,
+        build_phase2_rerun_worker_specs,
+        can_launch_rc2_under_headroom,
+    )
+
+    w07_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w07_p8b")
+    w12_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w12_soc_colo829_ilmn")
+    assert not _is_worker_dependency_satisfied(w07_spec, {"w06_p8a": {"state": "RUNNING"}})
+    assert _is_worker_dependency_satisfied(
+        w07_spec, {"w06_p8a": {"state": "RUNNING", "remote_status": {"c03d1_anchor_uploaded": True}}}
+    )
+    assert _is_worker_dependency_satisfied(w07_spec, {"w06_p8a": {"state": "FAILED"}})
+    assert not _is_worker_dependency_satisfied(w12_spec, {"w04_p6": {"state": "FAILED"}})
+    assert _is_worker_dependency_satisfied(w12_spec, {"w04_p6": {"state": "HANDED_OFF"}})
+
+    rerun_specs = build_phase2_rerun_worker_specs("v2.0.0-rc1")
+    assert len(rerun_specs) == 8
+    assert all(s.target_ocpus == 16 and s.preferred_ram_gbs == 128 and s.restore_only for s in rerun_specs)
+    rc2_ok, rc2_spent = can_launch_rc2_under_headroom(ledger)
+    assert rc2_ok is True and rc2_spent < 185.0
+
+    # 10. existing_instance_ocid adopts running Preemptible VM without launch, rejects non-Preemptible or wrong-AD
+    w00_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w00_p1_ablator")
+    adopt_mount_cmds: list[str] = []
+
+    def _make_adopt_oci(inst_payload: dict[str, Any]):
+        def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            joined = " ".join(cmd)
+            if "compute instance launch" in joined:
+                raise AssertionError("Must NOT call compute instance launch when existing_instance_ocid is provided")
+            if "list-vnics" in joined:
+                return _ok_proc(json.dumps({"data": [{"public-ip": "144.24.9.88", "private-ip": "10.42.1.88"}]}))
+            if "compute instance list" in joined:
+                return _ok_proc(json.dumps({"data": []}))
+            if "compute instance get" in joined:
+                return _ok_proc(json.dumps({"data": inst_payload}))
+            if "bv volume update" in joined:
+                return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.w00surv", "vpus-per-gb": 20}}))
+            if "bv volume get" in joined:
+                return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE", "vpus-per-gb": 20}}))
+            if "volume-attachment attach" in joined:
+                return _ok_proc(
+                    json.dumps(
+                        {"data": {"id": "ocid1.volumeattachment.oc1.phx.adopt1", "device": "/dev/oracleoci/oraclevdb"}}
+                    )
+                )
+            return _ok_proc(json.dumps({"data": {}}))
+
+        return _fake_oci
+
+    def _fake_adopt_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "BIND_MOUNT_OK" in joined:
+            adopt_mount_cmds.append(joined)
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "vardictrust_bootstrap_ok" in joined or "cloud-init status" in joined:
+            return _ok_proc("done\n")
+        if "POST_SYNC_ENV_OK" in joined:
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in joined:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    valid_adopt_vm = {
+        "id": "ocid1.instance.oc1.phx.adoptw00",
+        "lifecycle-state": "RUNNING",
+        "availability-domain": "JkfB:PHX-AD-1",
+        "shape": "VM.Standard.E3.Flex",
+        "shape-config": {"ocpus": 8.0, "memory-in-gbs": 64.0},
+        "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+    }
+    rec_adopt = launch_preemptible_phase1_worker(
+        w00_spec,
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=_make_adopt_oci(valid_adopt_vm), dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        rclone_config=rclone_conf,
+        existing_instance_ocid="ocid1.instance.oc1.phx.adoptw00",
+        existing_volume_ocid="ocid1.volume.oc1.phx.w00surv",
+        existing_volume_ad="JkfB:PHX-AD-1",
+        subprocess_runner=_fake_adopt_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rec_adopt["state"] == "RUNNING"
+    assert rec_adopt["instance_ocid"] == "ocid1.instance.oc1.phx.adoptw00"
+    assert rec_adopt["ocpus"] == 8 and rec_adopt["memory_gbs"] == 64
+    assert rec_adopt["reused_existing_volume"] is True
+    assert adopt_mount_cmds and "mkfs.ext4" not in adopt_mount_cmds[0], "Adopted volume must mount with format_ext4=False"
+
+    with pytest.raises(RuntimeError, match="non-preemptible"):
+        launch_preemptible_phase1_worker(
+            w00_spec,
+            infra=infra,
+            oci_runner=OciCliRunner(
+                subprocess_runner=_make_adopt_oci({**valid_adopt_vm, "preemptible-instance-config": None}),
+                dry_run=False,
+            ),
+            spend_ledger=ledger,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            rclone_config=rclone_conf,
+            existing_instance_ocid="ocid1.instance.oc1.phx.adoptw00",
+            existing_volume_ocid="ocid1.volume.oc1.phx.w00surv",
+            existing_volume_ad="JkfB:PHX-AD-1",
+            subprocess_runner=_fake_adopt_subproc,
+        )
+
+    with pytest.raises(RuntimeError, match="volume ad"):
+        launch_preemptible_phase1_worker(
+            w00_spec,
+            infra=infra,
+            oci_runner=OciCliRunner(
+                subprocess_runner=_make_adopt_oci({**valid_adopt_vm, "availability-domain": "JkfB:PHX-AD-2"}),
+                dry_run=False,
+            ),
+            spend_ledger=ledger,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            rclone_config=rclone_conf,
+            existing_instance_ocid="ocid1.instance.oc1.phx.adoptw00",
+            existing_volume_ocid="ocid1.volume.oc1.phx.w00surv",
+            existing_volume_ad="JkfB:PHX-AD-1",
+            subprocess_runner=_fake_adopt_subproc,
+        )
+
+
+
