@@ -718,6 +718,15 @@ def _read_host_load1() -> float:
         return 0.0
 
 
+def _should_ignore_blackout(explicit: bool = False) -> bool:
+    if explicit:
+        return True
+    for key in ("SKIP_BLACKOUT", "VARDICTRUST_CLOUD_BURST"):
+        if os.environ.get(key, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
 def probe_media_qos_snapshot(
     *,
     state_paths: Sequence[pathlib.Path | str] = DEFAULT_MEDIA_QOS_STATE_PATHS,
@@ -758,7 +767,7 @@ def probe_media_qos_snapshot(
         proc_locks_path=proc_locks_path,
         pid_alive_fn=pid_alive_fn,
     )
-    if ignore_blackout:
+    if _should_ignore_blackout(ignore_blackout):
         in_blackout = False
     else:
         dt = datetime.datetime.now() if now_dt is None else now_dt
@@ -4935,6 +4944,7 @@ def run_conveyor_worker(
     qos_poll_sec: float = 15.0,
 ) -> dict[str, Any]:
     """Execute sequential, checkpointed Plane-0 pre-bake under study_compute.lock (skipping re-acquisition when lock_held=True)."""
+    ignore_blackout = _should_ignore_blackout(ignore_blackout)
     sandbox = StudySandboxEnv(cache_dir)
     os.environ.update(sandbox.env)
 
@@ -5547,6 +5557,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     ]
     if args.pods:
         cmd.extend(["--pods", args.pods])
+    if getattr(args, "ignore_blackout", False):
+        cmd.append("--ignore-blackout")
     for oid in args.only_ids or []:
         cmd.extend(["--only-id", oid])
 
@@ -5676,6 +5688,15 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help="Optional repeatable manifest item ID filter for single-item recovery",
         )
+        sp.add_argument(
+            "--ignore-blackout",
+            action="store_true",
+            default=False,
+            help=(
+                "Bypass local 03:35-05:20 maintenance blackout window "
+                "(also enabled via SKIP_BLACKOUT=1 or VARDICTRUST_CLOUD_BURST=1)"
+            ),
+        )
 
     for name in ("status", "stop", "sweep-tmp"):
         sp = sub.add_parser(name)
@@ -5712,6 +5733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_avail_mem_gb=args.min_avail_mem_gb,
             max_rate_mbps=args.max_rate_mbps,
             pods=pod_list,
+            ignore_blackout=bool(getattr(args, "ignore_blackout", False)),
             only_ids=args.only_ids,
         )
         return 0

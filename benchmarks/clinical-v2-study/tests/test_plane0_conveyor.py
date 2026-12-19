@@ -3363,6 +3363,94 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertTrue(v_ok, v_rep)
         self.assertEqual(v_rep["staged_valid"], 2)
 
+    def test_19_skip_blackout_and_cloud_burst_env_bypass_maintenance_blackout(self):
+        # Clean environment defaults to respecting blackout unless explicitly overridden
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SKIP_BLACKOUT", None)
+            os.environ.pop("VARDICTRUST_CLOUD_BURST", None)
+            self.assertFalse(self.mod._should_ignore_blackout(False))
+            self.assertTrue(self.mod._should_ignore_blackout(True))
+            snap_default = self.mod.probe_media_qos_snapshot(
+                state_paths=(),
+                minimal_mode_paths=(),
+                lock_names=(),
+                now_dt=datetime.datetime(2026, 12, 19, 3, 45, 0),
+            )
+            self.assertTrue(snap_default.in_maintenance_blackout)
+
+        for env_key in ("SKIP_BLACKOUT", "VARDICTRUST_CLOUD_BURST"):
+            with mock.patch.dict(os.environ, {env_key: "1"}, clear=False):
+                if env_key == "SKIP_BLACKOUT":
+                    os.environ.pop("VARDICTRUST_CLOUD_BURST", None)
+                else:
+                    os.environ.pop("SKIP_BLACKOUT", None)
+                self.assertTrue(self.mod._should_ignore_blackout(False))
+                snap_bypass = self.mod.probe_media_qos_snapshot(
+                    state_paths=(),
+                    minimal_mode_paths=(),
+                    lock_names=(),
+                    now_dt=datetime.datetime(2026, 12, 19, 3, 45, 0),
+                )
+                self.assertFalse(snap_bypass.in_maintenance_blackout)
+
+        args = self.mod.build_parser().parse_args(["run-worker", "--ignore-blackout"])
+        self.assertTrue(args.ignore_blackout)
+
+        # run_conveyor_worker under SKIP_BLACKOUT=1 must skip both projected blackout sleep and QoS pause
+        cache_blk = self.td_path / "skip_blackout_worker"
+        mf_blk = cache_blk / "manifest.json"
+        mf_blk.parent.mkdir(parents=True, exist_ok=True)
+        mf_blk.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "min_free_gb": 0.001,
+                    "min_avail_mem_gb": 0.01,
+                    "blackout_window_local": {"start": "03:35", "end": "05:20"},
+                    "prebake_pods": ["P7"],
+                    "references": {},
+                    "items": [
+                        {
+                            "id": "P7_blackout_test_item",
+                            "pod_id": "P7",
+                            "dataset_id": "HPC9",
+                            "retain_until_pod": "P7",
+                            "transform_recipe": "INPLACE_SYMLINK",
+                            "source_path": str(self.l861q_bam),
+                            "dest": "a1_local/L861Q.bam",
+                            "est_dest_bytes": 0,
+                            "est_tmp_bytes": 0,
+                            "est_duration_sec": 60,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"SKIP_BLACKOUT": "1"}, clear=False):
+            with mock.patch.object(
+                self.mod,
+                "compute_projected_blackout_sleep",
+                side_effect=AssertionError("must not evaluate blackout sleep when SKIP_BLACKOUT=1"),
+            ):
+                with mock.patch.object(self.mod.time, "sleep") as sleep_mock:
+                    summary = self.mod.run_conveyor_worker(
+                        cache_dir=cache_blk,
+                        manifest_path=mf_blk,
+                        min_free_gb=0.001,
+                        min_avail_mem_gb=0.01,
+                        pods=["P7"],
+                        qos_probe_fn=lambda: self.mod.probe_media_qos_snapshot(
+                            state_paths=(),
+                            minimal_mode_paths=(),
+                            lock_names=(),
+                            now_dt=datetime.datetime(2026, 12, 19, 3, 45, 0),
+                            loadavg_fn=lambda: 0.0,
+                        ),
+                    )
+                    sleep_mock.assert_not_called()
+                    self.assertEqual(summary["completed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
