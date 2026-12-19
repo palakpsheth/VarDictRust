@@ -47,8 +47,11 @@ MAX_DIGEST_BYTES = 2048
 DEFAULT_MAX_PILEUPS = 3
 CLAIM_ID_RE = re.compile(r"^(?:C(?:0[1-9]|1[0-8])|HPC(?:-[1-9][a-c]?)?)$")
 _DATASET_ID_RE = re.compile(r"(C(?:0[1-9]|1[0-8])-D[1-4]|HPC-[1-9][a-c]?)")
-_ARM_ID_RE = re.compile(r"(Arm_[A-Za-z0-9_]+|L[012]_[A-Za-z0-9_]+)")
+_ARM_ID_RE = re.compile(
+    r"(Arm_[A-Za-z0-9_-]+|SubArm_[A-Za-z0-9_-]+|UC-\d+_[A-Za-z0-9_-]+|L[012]_[A-Za-z0-9_-]+)"
+)
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MANIFEST_REF_INDEX_CACHE: dict[str, tuple[dict[str, str], dict[str, str], dict[str, str]]] = {}
 
 
 def _sql_quote(val: str) -> str:
@@ -314,9 +317,67 @@ def _query_top_discordant_loci_duckdb(
     return [dict(zip(col_names, row)) for row in rel.fetchall()]
 
 
+def _load_manifest_ref_lookup(study_root: Path | None) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Return `(item_id->ref_id, dataset_id->ref_id, ref_id->fasta_basename)` from staged/repo manifest."""
+    candidates: list[Path] = []
+    if study_root is not None:
+        candidates.append(study_root / "config" / "manifest_oci.json")
+        candidates.append(study_root / "config" / "plane0_pods_manifest.json")
+    candidates.append(_STUDY_ROOT_DIR / "config" / "plane0_pods_manifest.json")
+    mf_path = next((p for p in candidates if p.is_file()), None)
+    if mf_path is None:
+        return {}, {}, {}
+    cache_key = str(mf_path)
+    cached = _MANIFEST_REF_INDEX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    item_to_ref: dict[str, str] = {}
+    dataset_to_ref: dict[str, str] = {}
+    ref_to_fasta_name: dict[str, str] = {}
+    try:
+        raw = json.loads(mf_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}, {}
+
+    for rid, rinfo in (raw.get("references") or {}).items():
+        if isinstance(rinfo, dict) and rinfo.get("fasta_path"):
+            ref_to_fasta_name[str(rid)] = Path(str(rinfo["fasta_path"])).name
+    for it in raw.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        ref_id = str(it.get("ref_fasta_id") or "").strip()
+        if not ref_id:
+            continue
+        iid = str(it.get("id") or "").strip()
+        ds = str(it.get("dataset_id") or "").strip()
+        if iid and iid not in item_to_ref:
+            item_to_ref[iid] = ref_id
+        if ds and ds not in dataset_to_ref:
+            dataset_to_ref[ds] = ref_id
+
+    out = (item_to_ref, dataset_to_ref, ref_to_fasta_name)
+    _MANIFEST_REF_INDEX_CACHE[cache_key] = out
+    return out
+
+
+def _fai_has_contig(fai_path: Path, chrom: str) -> bool:
+    if not chrom or not fai_path.is_file():
+        return False
+    try:
+        with open(fai_path, "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.split("\t", 1)[0] == chrom:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _resolve_locus_bam_and_ref(
     locus: dict[str, Any],
     results_dir: Path,
+    study_root: Path | None = None,
 ) -> tuple[Path | None, Path | None]:
     """Locate sibling mini-BAM/CRAM and reference FASTA for a discordant locus."""
     src_pq = Path(str(locus.get("filename") or ""))
@@ -362,6 +423,45 @@ def _resolve_locus_bam_and_ref(
             if hits:
                 ref_p = hits[0]
                 break
+    if ref_p is None and study_root is not None:
+        static_ref_dir = study_root / "prestage" / "static" / "ref"
+        if static_ref_dir.is_dir():
+            item_to_ref, dataset_to_ref, ref_to_fasta_name = _load_manifest_ref_lookup(study_root)
+            primary_item = str(locus.get("item_id") or "").split("_vs_", 1)[0].strip()
+            ds_id = str(locus.get("dataset_id") or "").strip()
+            if not ds_id and src_pq.name:
+                ds_m = _DATASET_ID_RE.search(src_pq.name)
+                if ds_m:
+                    ds_id = ds_m.group(1)
+            ref_id = item_to_ref.get(primary_item) or dataset_to_ref.get(ds_id) or ""
+            fasta_name = ref_to_fasta_name.get(ref_id, "")
+            if fasta_name:
+                cand_ref = static_ref_dir / fasta_name
+                if cand_ref.is_file():
+                    ref_p = cand_ref
+            if ref_p is None:
+                chrom = str(locus.get("chrom") or "").strip()
+                pref_order = (
+                    ("hs37d5.fa", "GRCh38.d1.vd1.fa", "GRCh38_GIABv3.fasta")
+                    if chrom and not chrom.startswith("chr")
+                    else ("GRCh38.d1.vd1.fa", "GRCh38_GIABv3.fasta", "GRCh38.d1.vd1_plus_IS_decoys.fa", "hs37d5.fa")
+                )
+                all_refs: list[Path] = []
+                for pname in pref_order:
+                    pp = static_ref_dir / pname
+                    if pp.is_file():
+                        all_refs.append(pp)
+                for pat in ("*.fa", "*.fasta"):
+                    for hp in sorted(static_ref_dir.glob(pat)):
+                        if hp not in all_refs:
+                            all_refs.append(hp)
+                if chrom:
+                    for cand_ref in all_refs:
+                        if _fai_has_contig(Path(f"{cand_ref}.fai"), chrom):
+                            ref_p = cand_ref
+                            break
+                if ref_p is None and all_refs:
+                    ref_p = all_refs[0]
 
     return bam_p, ref_p
 
@@ -531,7 +631,7 @@ def precompute_claim_shard(
         for idx, loc in enumerate(discordant_loci):
             if len(rendered_pileups) >= cap:
                 break
-            bam_p, ref_p = _resolve_locus_bam_and_ref(loc, results_p)
+            bam_p, ref_p = _resolve_locus_bam_and_ref(loc, results_p, study_root=study_root)
             if bam_p is None or ref_p is None:
                 continue
             chrom = str(loc.get("chrom") or "")

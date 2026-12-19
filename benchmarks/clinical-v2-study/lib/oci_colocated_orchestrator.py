@@ -104,6 +104,7 @@ from lib.drive_archive import (  # noqa: E402
     DEFAULT_REMOTE_PREFIX,
     _remap_references_for_staging,
     classify_item_prep_tier,
+    resolve_rclone_config_path,
 )
 from lib import engine_introspector as _engine_introspector  # noqa: E402
 from lib.forensics_extractor import extract_unit_forensics_and_minibam  # noqa: E402
@@ -134,6 +135,7 @@ from lib.oci_vm_bootstrap import (  # noqa: E402
 )
 from lib.resource_governor import CheckpointLedger  # noqa: E402
 from lib.run_claim_shard import precompute_claim_shard  # noqa: E402
+from lib.vcn_prestage_peer import restore_retained_items_multi_tier  # noqa: E402
 
 introspect_engine = getattr(
     _engine_introspector,
@@ -444,6 +446,7 @@ class ColocatedPodExecutionPlan:
     rclone_remote: str = DEFAULT_RCLONE_REMOTE
     baseline_results_dir: Path | None = None
     evaluation_units: tuple[EvaluationUnitSpec, ...] = ()
+    required_retained_item_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1570,6 +1573,8 @@ def build_colocated_pod_execution_plan(
 
     arm_invocations: list[ArmInvocation] = []
     eval_units_acc: dict[tuple[str, str], dict[str, Any]] = {}
+    required_retained_ids: list[str] = []
+    seen_retained_ids: set[str] = set()
 
     for cohort in cohorts:
         if pod_id not in cohort.pod_ids and pod_id not in cohort.retain_until_pods:
@@ -1577,6 +1582,12 @@ def build_colocated_pod_execution_plan(
         resolved_items = resolve_cohort_items(cohort, active_manifest_for_pod)
         if not any(str(it.get("pod_id") or "") == pod_id for it in resolved_items):
             continue
+        for it in resolved_items:
+            it_id = str(it.get("id") or "").strip()
+            it_pod = str(it.get("pod_id") or "").strip()
+            if it_id and it_pod not in ("", "P0", pod_id) and it_id not in seen_retained_ids:
+                seen_retained_ids.add(it_id)
+                required_retained_ids.append(it_id)
         item_lookup = {str(it.get("id") or ""): it for it in resolved_items}
         cohort_invs = build_arm_invocations(
             cohort=cohort,
@@ -1789,6 +1800,7 @@ def build_colocated_pod_execution_plan(
         rclone_remote=rclone_remote,
         baseline_results_dir=base_res_p,
         evaluation_units=evaluation_units,
+        required_retained_item_ids=tuple(required_retained_ids),
     )
 
 
@@ -2728,6 +2740,44 @@ def run_pod_compute_and_harvest_live(
                 qos_probe_fn=cloud_unthrottled_qos_probe,
                 ignore_blackout=True,
             )
+
+        if arm_runner is None and plan.required_retained_item_ids and plan.manifest_path.is_file():
+            try:
+                _mf_items = {
+                    str(it.get("id") or ""): it
+                    for it in (json.loads(plan.manifest_path.read_text(encoding="utf-8")).get("items") or [])
+                    if isinstance(it, Mapping) and it.get("id")
+                }
+            except (OSError, ValueError):
+                _mf_items = {}
+            missing_retained_ids: list[str] = []
+            for _ret_id in plan.required_retained_item_ids:
+                _ret_it = _mf_items.get(_ret_id)
+                _dest_s = str((_ret_it or {}).get("dest") or "").strip() if isinstance(_ret_it, Mapping) else ""
+                if not _dest_s:
+                    continue
+                _p_main = _resolve_dest_under_prestage(_dest_s, prestage_dir)
+                _checks = [_p_main]
+                if _dest_s.endswith(".cram"):
+                    _checks.append(Path(f"{_p_main}.crai"))
+                elif _dest_s.endswith(".bam"):
+                    _checks.append(Path(f"{_p_main}.bai"))
+                if any((not _cp.exists() or (_cp.is_file() and _cp.stat().st_size <= 0)) for _cp in _checks):
+                    missing_retained_ids.append(_ret_id)
+            if missing_retained_ids:
+                try:
+                    _rc_conf = resolve_rclone_config_path(study_root)
+                except Exception:  # noqa: BLE001
+                    _rc_conf = None
+                restore_retained_items_multi_tier(
+                    missing_retained_ids,
+                    manifest_path=plan.manifest_path,
+                    cache_dir=study_root,
+                    rclone_config=_rc_conf if (_rc_conf and _rc_conf.is_file()) else None,
+                    remote=plan.rclone_remote,
+                    allow_direct_conveyor_fallback=True,
+                    env=tool_env,
+                )
 
         if plan.baseline_results_dir is not None and plan.baseline_results_dir.is_dir():
             seed_baseline_summaries(plan.baseline_results_dir, plan.results_dir)

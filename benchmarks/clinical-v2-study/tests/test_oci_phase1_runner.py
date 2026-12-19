@@ -1964,7 +1964,7 @@ def test_restore_only_scoped_manifest_and_drive_readiness_gate(phase1_tmp_dir: P
 
     runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
 
-    # First tick: Drive not ready -> all w12..w22 awaiting_drive_drain, 0 launched
+    # First tick: Tier-1/2 w12..w17 & w19..w22 await Drive drain; Tier-0 w18_arma_c08d4 bypasses Drive wait immediately
     rep1 = supervise_phase1_once(
         infra=infra,
         oci_runner=runner,
@@ -1978,7 +1978,8 @@ def test_restore_only_scoped_manifest_and_drive_readiness_gate(phase1_tmp_dir: P
         monotonic_fn=lambda: 100.0,
     )
     assert "awaiting_drive_drain:w12_soc_colo829_ilmn" in rep1["actions"]
-    assert launched_wids == []
+    assert "awaiting_drive_drain:w18_arma_c08d4" not in rep1["actions"]
+    assert launched_wids == ["vardictrust-p1-w18_arma_c08d4"]
     first_probe_count = len(lsjson_calls)
     assert first_probe_count >= 1
     st1 = load_phase1_state(state_p)
@@ -2000,7 +2001,7 @@ def test_restore_only_scoped_manifest_and_drive_readiness_gate(phase1_tmp_dir: P
     assert "awaiting_drive_drain:w12_soc_colo829_ilmn" in rep2["actions"]
     assert len(lsjson_calls) == first_probe_count
 
-    # Age negative cache > 300s and mark Drive ready -> w12 launches and verified IDs are cached
+    # Age negative cache > 300s and mark Drive ready -> w12 launches into 2nd slot and verified IDs are cached
     st1["drive_probe_negative_ts"] = {k: 0.0 for k in st1.get("drive_probe_negative_ts", {})}
     save_phase1_state(state_p, st1)
     drive_ready["ok"] = True
@@ -2010,7 +2011,7 @@ def test_restore_only_scoped_manifest_and_drive_readiness_gate(phase1_tmp_dir: P
         spend_ledger=ledger,
         cache_dir=phase1_tmp_dir,
         manifest_path=MANIFEST_PATH,
-        max_parallel_spot_workers=1,
+        max_parallel_spot_workers=2,
         subprocess_runner=_fake_subproc,
         push_oauth_fn=lambda *a, **kw: {"ok": True},
         sleep_fn=lambda _s: None,

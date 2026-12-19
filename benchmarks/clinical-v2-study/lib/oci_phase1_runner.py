@@ -61,6 +61,7 @@ from lib.drive_archive import (  # noqa: E402
     DEFAULT_REMOTE_PREFIX,
     RollingUploadLedger,
     _resolve_rclone_bin,
+    classify_item_prep_tier,
     resolve_rclone_config_path,
 )
 from lib.hypothesis_probes import run_hypothesis_probes  # noqa: E402
@@ -69,6 +70,10 @@ from lib.oci_always_free_drain import (  # noqa: E402
     CoordinatedUploadLedger,
     run_priority0_fast_handoff,
     transfer_cross_ad_volume_via_receiver,
+)
+from lib.vcn_prestage_peer import (  # noqa: E402
+    probe_items_on_head_volumes,
+    sync_vcn_ro_credentials_to_vm,
 )
 from lib.oci_colocated_orchestrator import (  # noqa: E402
     ALL_COMPUTE_PODS,
@@ -1610,44 +1615,30 @@ def _render_chain_worker_script(
         else ""
     )
 
-    # Restore Drive-backed retained items (P1->P2/P3 retained, P8a C03-D1 anchor, SoC/Arm A targets)
+    # Restore Drive/VCN-backed retained items (P1->P2/P3 retained, P8a C03-D1 anchor, SoC/Arm A targets)
     restore_retained_block = ""
     if spec.restore_retained_item_ids:
         ids_json = shlex.quote(json.dumps(list(spec.restore_retained_item_ids)))
-        fallback_flag = "1" if spec.anchor_fallback_direct_download else "0"
+        strict_restore_flag = "1" if spec.restore_only else "0"
         restore_retained_block = f"""
-write_status "RUNNING" "restoring_retained_items_from_drive"
-"$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" "$REMOTE" "$PREFIX" "$RCLONE_CONFIG" {ids_json} {fallback_flag} <<'PY'
-import json, subprocess, sys
-from pathlib import Path
-mf_p, cache_s, rem, pfx, conf, ids_raw, allow_fb = sys.argv[1:8]
-target_ids = set(json.loads(ids_raw))
-mf = json.loads(Path(mf_p).read_text(encoding="utf-8"))
-prestage = Path(cache_s) / "prestage"
-for it in mf.get("items") or []:
-    iid = str(it.get("id") or "")
-    if iid not in target_ids:
-        continue
-    dest_rel = str(it.get("dest") or "").lstrip("/")
-    if not dest_rel:
-        continue
-    rels = [dest_rel]
-    if dest_rel.endswith(".cram"):
-        rels.append(dest_rel + ".crai")
-    elif dest_rel.endswith(".bam"):
-        rels.append(dest_rel + ".bai")
-    for rel in rels:
-        dst = prestage / rel
-        if dst.is_file() and dst.stat().st_size > 0:
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(
-            ["rclone", "copyto", "--config", conf, f"{{rem}}:{{pfx}}/prestage/{{rel}}", str(dst)],
-            check=False,
-        )
-        if res.returncode != 0 and allow_fb != "1":
-            # Allow plane0_conveyor to materialize if not yet archived on Drive
-            pass
+write_status "RUNNING" "restoring_retained_items_multi_tier"
+"$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" "$REMOTE" "$PREFIX" "$RCLONE_CONFIG" {ids_json} {strict_restore_flag} <<'PY'
+import json, sys
+from lib.vcn_prestage_peer import restore_retained_items_multi_tier
+mf_p, cache_s, rem, pfx, conf, ids_raw, strict_flag = sys.argv[1:8]
+target_ids = json.loads(ids_raw)
+rep = restore_retained_items_multi_tier(
+    target_ids,
+    manifest_path=mf_p,
+    cache_dir=cache_s,
+    rclone_config=conf,
+    remote=rem,
+    remote_prefix=pfx,
+    allow_direct_conveyor_fallback=True,
+)
+print(json.dumps(rep, sort_keys=True), flush=True)
+if strict_flag == "1" and rep.get("still_missing"):
+    raise SystemExit(f"restore_only missing retained files: {{rep['still_missing']}}")
 PY
 """
 
@@ -1712,7 +1703,12 @@ for it in mf.get("items") or []:
         src = prestage / rel
         if src.is_file() and src.stat().st_size > 0:
             subprocess.run(
-                ["rclone", "copyto", "--config", conf, "--drive-chunk-size", "64M", str(src), f"{{rem}}:{{pfx}}/prestage/{{rel}}"],
+                [
+                    "rclone", "copyto", "--config", conf,
+                    "--retries", "1", "--low-level-retries", "2",
+                    "--drive-chunk-size", "64M",
+                    str(src), f"{{rem}}:{{pfx}}/prestage/{{rel}}",
+                ],
                 check=False,
             )
 PY
@@ -1753,6 +1749,7 @@ for it in mf.get("items") or []:
             res = subprocess.run(
                 [
                     "rclone", "copyto", "--config", str(tmp_conf),
+                    "--retries", "1", "--low-level-retries", "2",
                     "--drive-chunk-size", "128M", "--drive-upload-cutoff", "128M",
                     str(src), f"{{rem}}:{{pfx}}/prestage/{{rel}}",
                 ],
@@ -2392,6 +2389,27 @@ def launch_preemptible_phase1_worker(
         if not bool(push_rec.get("ok")):
             raise RuntimeError(f"Initial OAuth push failed for {spec.worker_id} ({pub_ip})")
 
+        if subprocess_runner is subprocess.run and not oci_runner.dry_run:
+            cur_st = load_phase1_state(cache_root / "logs" / "oci_phase1_state.json")
+            head_priv = str((cur_st.get("head") or {}).get("private_ip") or "").strip()
+            peer_privs: list[str] = [priv_ip] if priv_ip else []
+            for _wrec in (cur_st.get("workers") or {}).values():
+                if isinstance(_wrec, Mapping) and str(_wrec.get("state") or "").upper() in (
+                    "BOOTSTRAPPING",
+                    "RUNNING",
+                    "WAITING_GATE_G",
+                ):
+                    _pip = str(_wrec.get("private_ip") or "").strip()
+                    if _pip and _pip not in peer_privs:
+                        peer_privs.append(_pip)
+            sync_vcn_ro_credentials_to_vm(
+                pub_ip,
+                infra.ssh_private_key_path,
+                cache_root,
+                peer_privs,
+                head_private_ip=head_priv,
+            )
+
         # Render & start detached worker service
         script_txt = (
             _render_p0_bootstrap_worker_script(remote, remote_prefix)
@@ -2793,11 +2811,17 @@ def _probe_retained_items_ready_on_drive(
     state: dict[str, Any],
     now_epoch: float,
     negative_ttl_sec: float = 300.0,
+    head_public_ip: str = "",
+    ssh_key_path: Path | None = None,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> bool:
     """
-    Verify all retained `item_ids` (and `.crai`/`.bai` sidecars) are present on Google Drive
-    with non-zero size, caching positive IDs forever and negative lookups for `negative_ttl_sec`.
+    Verify all retained `item_ids` (and `.crai`/`.bai` sidecars) are either:
+      - Tier-0 direct public downloads (immediately ready, no Drive wait),
+      - present on Google Drive with non-zero size (cached forever in `drive_verified_item_ids`), or
+      - present on mounted `drain_a1` staging volumes over private VCN (non-cached so Drive
+        archival verification continues independently).
+    Negative lookups are cached for `negative_ttl_sec`.
     """
     verified: set[str] = {str(x) for x in (state.get("drive_verified_item_ids") or []) if str(x)}
     raw_neg = state.get("drive_probe_negative_ts") or {}
@@ -2812,10 +2836,16 @@ def _probe_retained_items_ready_on_drive(
         iid = str(raw_iid or "").strip()
         if not iid or iid in verified:
             continue
+        it = manifest_items_by_id.get(iid)
+        if isinstance(it, Mapping) and classify_item_prep_tier(it) == 0:
+            verified.add(iid)
+            neg_ts.pop(iid, None)
+            state["drive_verified_item_ids"] = sorted(verified)
+            state["drive_probe_negative_ts"] = neg_ts
+            continue
         prev_fail = float(neg_ts.get(iid) or 0.0)
         if prev_fail > 0.0 and (float(now_epoch) - prev_fail) < float(negative_ttl_sec):
             return False
-        it = manifest_items_by_id.get(iid)
         dest_rel = str((it or {}).get("dest") or "").lstrip("/") if isinstance(it, Mapping) else ""
         if not dest_rel:
             neg_ts[iid] = round(float(now_epoch), 2)
@@ -2829,6 +2859,7 @@ def _probe_retained_items_ready_on_drive(
             rels.append(dest_rel + ".bai")
 
         item_ok = True
+        verified_on_drive = True
         for rel in rels:
             remote_target = f"{remote}:{pfx}/prestage/{rel}" if pfx else f"{remote}:prestage/{rel}"
             try:
@@ -2842,30 +2873,40 @@ def _probe_retained_items_ready_on_drive(
                 )
             except (OSError, subprocess.TimeoutExpired):
                 item_ok = False
+                verified_on_drive = False
                 break
             if int(getattr(res, "returncode", 1)) != 0:
                 item_ok = False
+                verified_on_drive = False
                 break
             try:
                 parsed = json.loads(str(getattr(res, "stdout", "") or ""))
             except ValueError:
                 item_ok = False
+                verified_on_drive = False
                 break
             if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], Mapping):
                 parsed = parsed[0]
             if not isinstance(parsed, Mapping) or bool(parsed.get("IsDir")) or int(parsed.get("Size") or 0) <= 0:
                 item_ok = False
+                verified_on_drive = False
                 break
+
+        if not item_ok and head_public_ip and ssh_key_path is not None and subprocess_runner is subprocess.run:
+            if probe_items_on_head_volumes(head_public_ip, ssh_key_path, rels):
+                item_ok = True
+                verified_on_drive = False
 
         if not item_ok:
             neg_ts[iid] = round(float(now_epoch), 2)
             state["drive_probe_negative_ts"] = neg_ts
             return False
 
-        verified.add(iid)
         neg_ts.pop(iid, None)
-        state["drive_verified_item_ids"] = sorted(verified)
         state["drive_probe_negative_ts"] = neg_ts
+        if verified_on_drive:
+            verified.add(iid)
+            state["drive_verified_item_ids"] = sorted(verified)
 
     return True
 
@@ -3276,6 +3317,31 @@ def supervise_phase1_once(
                         drain_private_ip=head_priv,
                         drain_instance_ocid=head_ocid,
                     )
+                    if subprocess_runner is subprocess.run and not oci_runner.dry_run and head_pub and vol_ocid:
+                        vol_lbl = f"vt_{wid}"[:16]
+                        mnt_dir = f"/mnt/media_backups/oci_volumes/{wid}"
+                        mount_now_sh = (
+                            "set -euo pipefail\n"
+                            f"MNT={shlex.quote(mnt_dir)}\n"
+                            f"LBL={shlex.quote(vol_lbl)}\n"
+                            'sudo mkdir -p "$MNT"\n'
+                            'if ! mountpoint -q "$MNT"; then\n'
+                            '  DEV=""\n'
+                            '  for _i in $(seq 1 15); do\n'
+                            '    if [ -b "/dev/disk/by-label/$LBL" ]; then DEV="/dev/disk/by-label/$LBL"; break; fi\n'
+                            '    sudo udevadm settle 2>/dev/null || true\n'
+                            '    sleep 1\n'
+                            '  done\n'
+                            '  if [ -n "$DEV" ] && [ -b "$DEV" ]; then sudo mount "$DEV" "$MNT"; fi\n'
+                            'fi\n'
+                        )
+                        _run_ssh(
+                            head_pub,
+                            infra.ssh_private_key_path,
+                            mount_now_sh,
+                            allowed_rcs=(0, 1),
+                            subprocess_runner=subprocess_runner,
+                        )
                     _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"handed_off_same_ad:{wid}")
                     rec["state"] = "HANDED_OFF"
                     actions.append(f"handed_off_same_ad_0vpu:{wid}")
@@ -3353,6 +3419,7 @@ def supervise_phase1_once(
                             for it in (raw_mf.get("items") or [])
                             if isinstance(it, Mapping) and it.get("id")
                         }
+                    head_obj_probe = state.get("head") if isinstance(state.get("head"), Mapping) else {}
                     return _probe_retained_items_ready_on_drive(
                         target_item_ids,
                         manifest_items_by_id=_cached_manifest_items_by_id,
@@ -3361,6 +3428,12 @@ def supervise_phase1_once(
                         remote_prefix=remote_prefix,
                         state=state,
                         now_epoch=now_wall,
+                        head_public_ip=str(head_obj_probe.get("public_ip") or "").strip(),
+                        ssh_key_path=(
+                            infra.ssh_private_key_path
+                            if (subprocess_runner is subprocess.run and not oci_runner.dry_run)
+                            else None
+                        ),
                         subprocess_runner=subprocess_runner,
                     )
 
@@ -3578,6 +3651,46 @@ def supervise_phase1_once(
                 head["state"] = "TERMINATED"
                 state["head"] = head
                 actions.append("auto_terminated_on_demand_head_zero_burn")
+
+    # Sync intra-VCN read-only credentials across active fleet & drain head whenever peer membership changes
+    if subprocess_runner is subprocess.run and not oci_runner.dry_run:
+        head_rec = state.get("head") if isinstance(state.get("head"), Mapping) else {}
+        head_pub = str(head_rec.get("public_ip") or "").strip()
+        head_priv = str(head_rec.get("private_ip") or "").strip()
+        active_targets: list[tuple[str, str]] = []
+        active_privs: list[str] = []
+        for _wrec in workers.values():
+            if not isinstance(_wrec, Mapping):
+                continue
+            if str(_wrec.get("state") or "").upper() in ("BOOTSTRAPPING", "RUNNING", "WAITING_GATE_G"):
+                _wpub = str(_wrec.get("public_ip") or "").strip()
+                _wpriv = str(_wrec.get("private_ip") or "").strip()
+                if _wpub:
+                    active_targets.append((str(_wrec.get("worker_id") or ""), _wpub))
+                if _wpriv and _wpriv not in active_privs:
+                    active_privs.append(_wpriv)
+        if head_pub and str(head_rec.get("state") or "RUNNING").upper() not in _TERMINATED_STATES:
+            active_targets.insert(0, ("head", head_pub))
+        peer_sig = json.dumps(
+            {"head": head_priv, "peers": sorted(active_privs), "targets": sorted(t[0] for t in active_targets)},
+            sort_keys=True,
+        )
+        if active_targets and state.get("vcn_peer_sync_signature") != peer_sig:
+            all_synced = True
+            for _label, _t_ip in active_targets:
+                try:
+                    sync_vcn_ro_credentials_to_vm(
+                        _t_ip,
+                        infra.ssh_private_key_path,
+                        cache_root,
+                        active_privs,
+                        head_private_ip=head_priv,
+                    )
+                except Exception:  # noqa: BLE001
+                    all_synced = False
+            if all_synced:
+                state["vcn_peer_sync_signature"] = peer_sig
+                actions.append(f"synced_vcn_ro_peers:{len(active_targets)}")
 
     save_phase1_state(state_path, state)
     return {
