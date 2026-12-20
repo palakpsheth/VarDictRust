@@ -988,7 +988,7 @@ def test_soc_ram_floors_payg_cap_ttl_and_auto_head_teardown(phase1_tmp_dir: Path
     assert len(soc_specs) == 6
     for spec in soc_specs.values():
         assert spec.restore_only is True
-        assert spec.volume_gbs == 350
+        assert spec.volume_gbs == (450 if spec.worker_id in ("w14_soc_colo829_ont", "w17_soc_hs578t_ont") else 350)
         assert spec.target_ocpus == 32
         assert spec.min_ram_gbs == 64
         assert spec.preferred_ram_gbs == 128
@@ -1338,7 +1338,15 @@ def test_manifest_remap_exact_bytes_p1_symlinks_and_all_worker_margins(phase1_tm
         assert core_map[dep_wid].depends_on == ("w06_p8a",)
         assert core_map[dep_wid].anchor_fallback_direct_download is True
     assert len(WAVE1_UNSEEN_SOC_SPECS) == 6
-    assert all(s.volume_gbs == 350 and s.target_ocpus == 32 and s.restore_only and s.depends_on for s in WAVE1_UNSEEN_SOC_SPECS)
+    assert {s.worker_id: s.volume_gbs for s in WAVE1_UNSEEN_SOC_SPECS} == {
+        "w12_soc_colo829_ilmn": 350,
+        "w13_soc_colo829_hifi": 350,
+        "w14_soc_colo829_ont": 450,
+        "w15_soc_hs578t_ilmn": 350,
+        "w16_soc_hs578t_hifi": 350,
+        "w17_soc_hs578t_ont": 450,
+    }
+    assert all(s.target_ocpus == 32 and s.restore_only and s.depends_on for s in WAVE1_UNSEEN_SOC_SPECS)
     assert len(WAVE1_SELECTIVE_ARM_A_SPECS) == 5
     assert all(s.volume_gbs == 300 and s.target_ocpus == 16 and s.restore_only and s.depends_on for s in WAVE1_SELECTIVE_ARM_A_SPECS)
 

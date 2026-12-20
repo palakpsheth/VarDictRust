@@ -413,7 +413,7 @@ WAVE1_CORE_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
     ),
 )
 
-# 6 dedicated 32c/128GB restore-only unseen SoC (DeepSomatic + ClairS) workers (350 GB volumes)
+# 6 dedicated 32c/128GB restore-only unseen SoC (DeepSomatic + ClairS) workers (350 GB ILMN/HiFi, 450 GB ONT volumes)
 WAVE1_UNSEEN_SOC_SPECS: tuple[Phase1WorkerSpec, ...] = (
     Phase1WorkerSpec(
         worker_id="w12_soc_colo829_ilmn",
@@ -459,7 +459,7 @@ WAVE1_UNSEEN_SOC_SPECS: tuple[Phase1WorkerSpec, ...] = (
         worker_id="w14_soc_colo829_ont",
         wave=1,
         pods=("P6a",),
-        volume_gbs=350,
+        volume_gbs=450,
         volume_role="staging",
         preferred_ad="JkfB:PHX-AD-1",
         estimated_hours=4.0,
@@ -519,7 +519,7 @@ WAVE1_UNSEEN_SOC_SPECS: tuple[Phase1WorkerSpec, ...] = (
         worker_id="w17_soc_hs578t_ont",
         wave=1,
         pods=("P7",),
-        volume_gbs=350,
+        volume_gbs=450,
         volume_role="staging",
         preferred_ad="JkfB:PHX-AD-1",
         estimated_hours=4.0,
