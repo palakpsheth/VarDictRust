@@ -2085,6 +2085,7 @@ def _install_and_start_worker_service(
         "VT_UNIT_EOF\n"
         "sudo systemctl daemon-reload\n"
         "sudo systemctl reset-failed vardictrust-phase1-worker.service 2>/dev/null || true\n"
+        f"rm -f {PHASE1_REMOTE_CACHE_DIR}/logs/phase1_worker_status.json\n"
         "sudo systemctl start vardictrust-phase1-worker.service\n"
         "sleep 2\n"
         "systemctl is-active --quiet vardictrust-phase1-worker.service || "

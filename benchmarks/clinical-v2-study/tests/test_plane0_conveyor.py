@@ -3577,6 +3577,135 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(status_doc["threads"], 16)
         self.assertEqual(status_doc["align_threads"], 14)
 
+    def test_21_stage_per_contig_https_cram_reconciles_same_length_masked_sq_m5(self):
+        # 1. Pure header helper unit checks: reconciles matching-LN M5, preserves ALT M5, fails closed on LN mismatch
+        ref_map = {"1": (1000, "a" * 32), "2": (2000, "b" * 32)}
+        raw_hdr = "\n".join(
+            [
+                "@HD\tVN:1.6\tSO:coordinate",
+                "@SQ\tSN:1\tLN:1000\tM5:" + ("0" * 32) + "\tUR:file:/masked.fa",
+                "@SQ\tSN:2\tLN:2000\tM5:" + ("b" * 32),
+                "@SQ\tSN:HLA_ALT_1\tLN:500\tM5:" + ("c" * 32),
+            ]
+        )
+        reconciled_hdr, fixed_sqs = self.mod._reconcile_same_length_sq_m5_header(raw_hdr, ref_map, ["1", "2"])
+        self.assertEqual(fixed_sqs, ["1"])
+        self.assertIn(f"@SQ\tSN:1\tLN:1000\tM5:{'a' * 32}", reconciled_hdr)
+        self.assertNotIn("UR:file:/masked.fa", reconciled_hdr)
+        self.assertIn(f"@SQ\tSN:HLA_ALT_1\tLN:500\tM5:{'c' * 32}", reconciled_hdr)
+
+        bad_len_hdr = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:1\tLN:1001\tM5:" + ("0" * 32) + "\n"
+        with self.assertRaises(ValueError):
+            self.mod._reconcile_same_length_sq_m5_header(bad_len_hdr, ref_map, ["1"])
+
+        # 2. Real NA12878 BAM + hs37d5.fa integration via local HTTP byte-range samtools -X
+        cache_root = self.td_path / "sqm5_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root)
+        work_dir = self.td_path / "sqm5_work"
+        serve_dir = self.td_path / "sqm5_serve"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        serve_dir.mkdir(parents=True, exist_ok=True)
+
+        local_ref = work_dir / "hs37d5.fa"
+        shutil.copy2(self.hs37d5_fa, local_ref)
+        subprocess.check_call([SAMTOOLS_BIN, "faidx", str(local_ref)], env=sandbox.env)
+        dict_out = subprocess.check_output([SAMTOOLS_BIN, "dict", str(local_ref)], text=True, env=sandbox.env)
+        (work_dir / "hs37d5.fa.dict").write_text(dict_out, encoding="utf-8")
+
+        clean_bam = work_dir / "clean.bam"
+        clean_bai = work_dir / "clean.bam.bai"
+        m5_chr1, mapped_total = _prepare_real_hs37d5_aligned_bam(
+            self.na12878_bam, local_ref, clean_bam, clean_bai, sandbox.env
+        )
+        self.assertGreater(mapped_total, 50)
+
+        clean_hdr = subprocess.check_output([SAMTOOLS_BIN, "view", "-H", str(clean_bam)], text=True, env=sandbox.env)
+        masked_lines: list[str] = []
+        mismatch_lines: list[str] = []
+        for ln in clean_hdr.splitlines():
+            if ln.startswith("@SQ\tSN:1\t"):
+                parts = ln.split("\t")
+                ln_tok = next(t for t in parts if t.startswith("LN:"))
+                masked_lines.append(f"@SQ\tSN:1\t{ln_tok}\tM5:{'0' * 32}")
+                ln_num = int(ln_tok.split(":", 1)[1]) + 100
+                mismatch_lines.append(f"@SQ\tSN:1\tLN:{ln_num}\tM5:{'0' * 32}")
+            else:
+                masked_lines.append(ln)
+                mismatch_lines.append(ln)
+        masked_lines.append("@SQ\tSN:HLA_MASKED_ALT\tLN:500\tM5:" + ("d" * 32))
+        mismatch_lines.append("@SQ\tSN:HLA_MASKED_ALT\tLN:500\tM5:" + ("d" * 32))
+
+        masked_hdr_p = work_dir / "masked_hdr.sam"
+        masked_hdr_p.write_text("\n".join(masked_lines) + "\n", encoding="utf-8")
+        masked_bam = serve_dir / "masked.bam"
+        with open(masked_bam, "wb") as out_fh:
+            subprocess.check_call(
+                [SAMTOOLS_BIN, "reheader", "--no-PG", str(masked_hdr_p), str(clean_bam)],
+                stdout=out_fh,
+                env=sandbox.env,
+            )
+        subprocess.check_call([SAMTOOLS_BIN, "index", str(masked_bam)], env=sandbox.env)
+
+        mismatch_hdr_p = work_dir / "mismatch_hdr.sam"
+        mismatch_hdr_p.write_text("\n".join(mismatch_lines) + "\n", encoding="utf-8")
+        mismatch_bam = serve_dir / "mismatch.bam"
+        with open(mismatch_bam, "wb") as out_fh:
+            subprocess.check_call(
+                [SAMTOOLS_BIN, "reheader", "--no-PG", str(mismatch_hdr_p), str(clean_bam)],
+                stdout=out_fh,
+                env=sandbox.env,
+            )
+        subprocess.check_call([SAMTOOLS_BIN, "index", str(mismatch_bam)], env=sandbox.env)
+
+        sup = self.mod.ProcessGroupSupervisor()
+        handler = lambda *a, **kw: _QuietHTTPHandler(*a, directory=str(serve_dir), **kw)
+        with _ReusableHTTPServer(("127.0.0.1", 0), handler) as httpd:
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                dest_cram = work_dir / "out_reconciled.cram"
+                ok, msg, sz = self.mod.stage_per_contig_https_cram(
+                    item={"id": "P8_masked_m5_test", "contigs": ["1"]},
+                    urls=[f"{base_url}/masked.bam"],
+                    ref_fa=local_ref,
+                    expected_sq_md5={"1": m5_chr1},
+                    dest_path=dest_cram,
+                    work_dir=work_dir / "w_ok",
+                    max_rate_mbps=500,
+                    env=sandbox.env,
+                    supervisor=sup,
+                    ignore_blackout=True,
+                )
+                self.assertTrue(ok, msg)
+                self.assertGreater(sz, 0)
+                self.assertTrue(dest_cram.is_file())
+                self.assertTrue(pathlib.Path(str(dest_cram) + ".crai").is_file())
+
+                actual_m5 = self.mod.extract_sq_m5_map(dest_cram, env=sandbox.env)
+                self.assertEqual(actual_m5.get("1"), m5_chr1)
+                self.assertEqual(actual_m5.get("HLA_MASKED_ALT"), "d" * 32)
+
+                bad_cram = work_dir / "out_mismatch.cram"
+                ok_bad, msg_bad, _ = self.mod.stage_per_contig_https_cram(
+                    item={"id": "P8_bad_ln_test", "contigs": ["1"]},
+                    urls=[f"{base_url}/mismatch.bam"],
+                    ref_fa=local_ref,
+                    expected_sq_md5={"1": m5_chr1},
+                    dest_path=bad_cram,
+                    work_dir=work_dir / "w_bad",
+                    max_rate_mbps=500,
+                    env=sandbox.env,
+                    supervisor=sup,
+                    ignore_blackout=True,
+                )
+                self.assertFalse(ok_bad)
+                self.assertIn("SQ M5 reconciliation rejected", msg_bad)
+                self.assertFalse(bad_cram.exists())
+            finally:
+                httpd.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

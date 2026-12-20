@@ -1477,8 +1477,15 @@ def test_modkit_include_bed_adds_cpg_and_unseen_soc_worker_syncs_spend_ledger(me
     bed_cmds = [c for c in recorded_modkit_argvs if "modkit" in Path(c[0]).name and "pileup" in c and "--help" not in c]
     assert len(bed_cmds) == 1
     assert "--cpg" in bed_cmds[0] and "--include-bed" in bed_cmds[0]
-    assert bed_cmds[0][bed_cmds[0].index("--cpg") + 1] == "--include-bed"
-    assert bed_cmds[0][bed_cmds[0].index("--include-bed") + 1] == str(dmr_bed)
+    cpg_idx = bed_cmds[0].index("--cpg")
+    assert bed_cmds[0][cpg_idx : cpg_idx + 6] == [
+        "--cpg",
+        "--modified-bases",
+        "5mC",
+        "5hmC",
+        "--include-bed",
+        str(dmr_bed),
+    ]
 
     recorded_modkit_argvs.clear()
     run_modkit_pileup_pipeline(
@@ -1492,6 +1499,7 @@ def test_modkit_include_bed_adds_cpg_and_unseen_soc_worker_syncs_spend_ledger(me
     nobed_cmds = [c for c in recorded_modkit_argvs if "modkit" in Path(c[0]).name and "pileup" in c and "--help" not in c]
     assert len(nobed_cmds) == 1
     assert "--cpg" not in nobed_cmds[0]
+    assert "--modified-bases" not in nobed_cmds[0]
     assert "--include-bed" not in nobed_cmds[0]
 
     # 2. _render_chain_worker_script for w12 unseen SoC passes canary cutoff + total hourly USD & validates with bash -n

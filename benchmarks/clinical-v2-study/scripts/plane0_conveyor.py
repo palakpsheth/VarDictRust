@@ -4155,6 +4155,102 @@ def _normalize_colo829_sv_truth(
     return True, "normalize_colo829_sv_truth OK"
 
 
+def _parse_sq_dict_lines(text: str) -> dict[str, tuple[int, str]]:
+    """Parse `@SQ` header/dict lines into `{contig: (ln_int, m5_lower)}`."""
+    out: dict[str, tuple[int, str]] = {}
+    for line in str(text).splitlines():
+        if not line.startswith("@SQ\t"):
+            continue
+        sn = ""
+        ln_val = 0
+        m5 = ""
+        for tok in line.split("\t")[1:]:
+            if tok.startswith("SN:"):
+                sn = tok[3:].strip()
+            elif tok.startswith("LN:"):
+                raw_ln = tok[3:].strip()
+                if raw_ln.isdigit():
+                    ln_val = int(raw_ln)
+            elif tok.startswith("M5:"):
+                m5 = tok[3:].strip().lower()
+        if sn and ln_val > 0 and m5:
+            out[sn] = (ln_val, m5)
+    return out
+
+
+def _load_ref_sq_ln_m5(
+    ref_fa: pathlib.Path,
+    samtools: str,
+    env: Mapping[str, str],
+    supervisor: ProcessGroupSupervisor,
+) -> dict[str, tuple[int, str]]:
+    """Load `(LN, M5)` per contig from `<ref_fa>.dict`, `<ref_stem>.dict`, or `samtools dict`."""
+    for dict_cand in (pathlib.Path(str(ref_fa) + ".dict"), ref_fa.with_suffix(".dict")):
+        if dict_cand.is_file():
+            try:
+                parsed = _parse_sq_dict_lines(dict_cand.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                parsed = {}
+            if parsed:
+                return parsed
+    res = supervisor.run([samtools, "dict", str(ref_fa)], env=env)
+    if res.returncode != 0:
+        return {}
+    return _parse_sq_dict_lines(res.stdout)
+
+
+def _reconcile_same_length_sq_m5_header(
+    raw_header_text: str,
+    ref_sq_ln_m5: Mapping[str, tuple[int, str]],
+    target_contigs: Sequence[str],
+) -> tuple[str, list[str]]:
+    """
+    Reconcile masked-reference `@SQ M5` tags ONLY when contig length `LN` matches
+    `ref_sq_ln_m5` identically. Fails closed (`ValueError`) on target-contig length
+    mismatch, and preserves non-reference ALT `@SQ M5` tags untouched.
+    """
+    target_set = set(target_contigs)
+    out_lines: list[str] = []
+    reconciled_sqs: list[str] = []
+    for line in str(raw_header_text).splitlines():
+        if not line.startswith("@SQ\t"):
+            out_lines.append(line)
+            continue
+        fields = line.split("\t")
+        sn = ""
+        ln_val: int | None = None
+        m5_val: str | None = None
+        for tok in fields[1:]:
+            if tok.startswith("SN:"):
+                sn = tok[3:].strip()
+            elif tok.startswith("LN:"):
+                raw_ln = tok[3:].strip()
+                if raw_ln.isdigit():
+                    ln_val = int(raw_ln)
+            elif tok.startswith("M5:"):
+                m5_val = tok[3:].strip()
+        if sn in ref_sq_ln_m5:
+            ref_ln, ref_m5 = ref_sq_ln_m5[sn]
+            if ln_val != ref_ln:
+                if sn in target_set:
+                    raise ValueError(
+                        f"Target contig {sn} length mismatch: remote LN={ln_val} != ref LN={ref_ln}"
+                    )
+                out_lines.append(line)
+                continue
+            if m5_val is not None and m5_val.lower() != ref_m5.lower():
+                kept = [fields[0]]
+                for tok in fields[1:]:
+                    if not tok.startswith(("M5:", "UR:")):
+                        kept.append(tok)
+                kept.append(f"M5:{ref_m5.lower()}")
+                out_lines.append("\t".join(kept))
+                reconciled_sqs.append(sn)
+                continue
+        out_lines.append(line)
+    return ("\n".join(out_lines) + "\n", reconciled_sqs)
+
+
 def stage_per_contig_https_cram(
     *,
     item: Mapping[str, Any],
@@ -4275,6 +4371,59 @@ def stage_per_contig_https_cram(
                 wrapped_view_cmd = _wrap_low_priority_cmd(view_cmd, env=env)
                 _remove_path_and_aria2(part_cram)
                 res_view = supervisor.run(wrapped_view_cmd, env=env)
+                if res_view.returncode != 0 and (
+                    "validate_md5" in res_view.stderr or "M5 tag discrepancy" in res_view.stderr
+                ):
+                    hdr_res = supervisor.run([samtools, "view", "-H", "-X", u, str(local_idx)], env=env)
+                    ref_sq_ln_m5 = _load_ref_sq_ln_m5(ref_fa, samtools, env, supervisor)
+                    if hdr_res.returncode == 0 and ref_sq_ln_m5:
+                        try:
+                            reconciled_hdr, fixed_sqs = _reconcile_same_length_sq_m5_header(
+                                hdr_res.stdout,
+                                ref_sq_ln_m5,
+                                target_contigs,
+                            )
+                        except ValueError as exc:
+                            last_err = f"SQ M5 reconciliation rejected ({u}): {exc}"
+                            break
+                        if fixed_sqs:
+                            clean_hdr_p = work_dir / "reconciled_sq_m5_header.sam"
+                            clean_hdr_p.write_text(reconciled_hdr, encoding="utf-8")
+                            stage1_cmd: list[str] = [samtools, "view", "-u", "-@", str(sam_threads)]
+                            if strip_tags:
+                                stage1_cmd.extend(["-x", strip_tags])
+                            stage1_cmd.extend(["-X", u, str(local_idx), *target_contigs])
+                            stage2_cmd: list[str] = [samtools, "reheader", "--no-PG", str(clean_hdr_p), "-"]
+                            stage3_cmd: list[str] = [
+                                samtools,
+                                "view",
+                                "-@",
+                                str(sam_threads),
+                                "-T",
+                                str(ref_fa),
+                                "-O",
+                                "cram,version=3.1,use_tok=0",
+                                "--write-index",
+                                "-o",
+                                str(part_cram),
+                                "-",
+                            ]
+                            pipe_script = (
+                                "set -euo pipefail; "
+                                + " ".join(shlex.quote(tok) for tok in stage1_cmd)
+                                + " | "
+                                + " ".join(shlex.quote(tok) for tok in stage2_cmd)
+                                + " | "
+                                + " ".join(shlex.quote(tok) for tok in stage3_cmd)
+                            )
+                            _remove_path_and_aria2(part_cram)
+                            try:
+                                res_view = supervisor.run(
+                                    _wrap_low_priority_cmd(["bash", "-c", pipe_script], env=env),
+                                    env=env,
+                                )
+                            finally:
+                                clean_hdr_p.unlink(missing_ok=True)
                 if res_view.returncode != 0:
                     last_err = f"single-pass CRAM view failed ({u}): {res_view.stderr.strip()[-300:]}"
                     continue
