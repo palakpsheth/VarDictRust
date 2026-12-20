@@ -255,10 +255,10 @@ def test_preemptible_candidates_respect_head_vm_ad1_cap_and_4_rung_ladder() -> N
 
     assert MAX_CONCURRENT_PHASE1_WORKERS == 16
     assert PHASE1_INTER_CANDIDATE_SLEEP_SEC == 8.0
-    assert len(WAVE1_CORE_WORKER_SPECS) == 12
+    assert len(WAVE1_CORE_WORKER_SPECS) == 14
     assert len(WAVE1_UNSEEN_SOC_SPECS) == 6
     assert len(WAVE1_SELECTIVE_ARM_A_SPECS) == 5
-    assert len(WAVE1_WORKER_SPECS) == 23
+    assert len(WAVE1_WORKER_SPECS) == 25
     assert len(RETENTION_AFFINITY_CHAINS) == 11
     assert all(c.preemptible is True for c in select_oci_shape_and_ad())
 
@@ -293,6 +293,19 @@ def test_preemptible_candidates_respect_head_vm_ad1_cap_and_4_rung_ladder() -> N
     )
     assert cands_32[0] == ("VM.Standard.E5.Flex", "JkfB:PHX-AD-1", 32, 128, True)
     assert all(oc <= 32 and mem >= 64 for _sh, _ad, oc, mem, _pr in cands_32)
+
+    # Under 4-OCPU / 32-GB discovered_spot_cap, 64-GB-floor workers still receive (4 OCPU, 64 GB) Flex rung
+    cands_soc_throttled = build_preemptible_worker_candidates(
+        "JkfB:PHX-AD-2",
+        target_ocpus=32,
+        min_ram_gbs=128,
+        hard_min_ram_gbs=64,
+        max_ocpu_cap=4,
+        max_mem_cap_gbs=32,
+        preemptible_only=True,
+    )
+    assert len(cands_soc_throttled) == 9
+    assert all(oc == 4 and mem == 64 and pr is True for _sh, _ad, oc, mem, pr in cands_soc_throttled)
 
 
 def test_assert_only_head_is_on_demand_allows_head_and_spots_rejects_compute_od() -> None:
@@ -1198,6 +1211,7 @@ def test_single_vfsmount_mount_unmount_harness_sync_and_conda_paths(phase1_tmp_d
 
 def test_manifest_remap_exact_bytes_p1_symlinks_and_all_worker_margins(phase1_tmp_dir: Path) -> None:
     from lib.oci_phase1_runner import (
+        P1_P3_RETAINED_ITEM_IDS,
         P1_RETAINED_ITEM_IDS,
         P8A_C03D1_ANCHOR_ITEM_IDS,
         WAVE1_CORE_WORKER_SPECS,
@@ -1294,6 +1308,8 @@ def test_manifest_remap_exact_bytes_p1_symlinks_and_all_worker_margins(phase1_tm
     expected_core_vols = {
         "w00_p1_ablator": 1000,
         "w01_pilot": 1250,
+        "w01b_p3": 650,
+        "w01c_p4a": 550,
         "w02_p4b": 350,
         "w03_p5": 850,
         "w04_p6": 750,
@@ -1309,9 +1325,14 @@ def test_manifest_remap_exact_bytes_p1_symlinks_and_all_worker_margins(phase1_tm
     assert {k: v.volume_gbs for k, v in core_map.items()} == expected_core_vols
     assert core_map["w00_p1_ablator"].pods == ("P1",)
     assert core_map["w00_p1_ablator"].target_ocpus == 32
-    assert core_map["w01_pilot"].pods == ("P2", "P3", "P4a")
+    assert core_map["w01_pilot"].pods == ("P2",)
     assert len(P1_RETAINED_ITEM_IDS) == 10
     assert core_map["w01_pilot"].restore_retained_item_ids == P1_RETAINED_ITEM_IDS
+    assert core_map["w01b_p3"].pods == ("P3",)
+    assert core_map["w01b_p3"].restore_retained_item_ids == P1_P3_RETAINED_ITEM_IDS
+    assert core_map["w01c_p4a"].pods == ("P4a",)
+    arma_map = {s.worker_id: s for s in WAVE1_SELECTIVE_ARM_A_SPECS}
+    assert arma_map["w18_arma_c08d4"].depends_on == ("w01b_p3",)
     assert core_map["w06_p8a"].priority_anchor_item_ids == P8A_C03D1_ANCHOR_ITEM_IDS
     for dep_wid in ("w07_p8b", "w08_p8c", "w09_p9", "w10_p10a", "w11_p10b"):
         assert core_map[dep_wid].depends_on == ("w06_p8a",)

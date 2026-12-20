@@ -192,6 +192,12 @@ P1_RETAINED_ITEM_IDS: tuple[str, ...] = (
     "P1_C14D1_FFX_IL_N6h",
 )
 
+P1_P3_RETAINED_ITEM_IDS: tuple[str, ...] = (
+    "P1_C10D1_HG002_MASseq_bai",
+    "P1_C10D1_HG002_MASseq_bam",
+    "P1_C10D1_HG002_mRNA",
+)
+
 P8A_C03D1_ANCHOR_ITEM_IDS: tuple[str, ...] = (
     "P8_C03D1_HG008_BCM_ILMN_T_195x",
     "P8_C03D1_HG008_BCM_ILMN_N_D_169x",
@@ -265,14 +271,37 @@ WAVE1_CORE_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
     Phase1WorkerSpec(
         worker_id="w01_pilot",
         wave=1,
-        pods=("P2", "P3", "P4a"),
+        pods=("P2",),
         volume_gbs=1250,
         volume_role="staging",
         preferred_ad="JkfB:PHX-AD-3",
-        estimated_hours=12.0,
+        estimated_hours=6.0,
         unseen_soc=False,
         pending_p1_only=False,
         restore_retained_item_ids=P1_RETAINED_ITEM_IDS,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w01b_p3",
+        wave=1,
+        pods=("P3",),
+        volume_gbs=650,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=8.0,
+        unseen_soc=False,
+        pending_p1_only=False,
+        restore_retained_item_ids=P1_P3_RETAINED_ITEM_IDS,
+    ),
+    Phase1WorkerSpec(
+        worker_id="w01c_p4a",
+        wave=1,
+        pods=("P4a",),
+        volume_gbs=550,
+        volume_role="staging",
+        preferred_ad="JkfB:PHX-AD-3",
+        estimated_hours=6.0,
+        unseen_soc=False,
+        pending_p1_only=False,
     ),
     Phase1WorkerSpec(
         worker_id="w02_p4b",
@@ -521,7 +550,7 @@ WAVE1_SELECTIVE_ARM_A_SPECS: tuple[Phase1WorkerSpec, ...] = (
         min_ram_gbs=32,
         preferred_ram_gbs=128,
         target_ocpus=16,
-        depends_on=("w01_pilot",),
+        depends_on=("w01b_p3",),
         restore_retained_item_ids=("P3_C08D4_HG002_2x250_bam", "P3_C08D4_HG002_2x250_bai"),
         restore_only=True,
         arms_filter="Arm_A",
@@ -926,11 +955,13 @@ def build_preemptible_worker_candidates(
 
     req_ocpus = max(2, int(target_ocpus))
     req_ram = max(16, int(min_ram_gbs))
+    high_ram_4ocpu: tuple[tuple[int, int, int], ...] = ((4, 64, 4),) if int(hard_min_ram_gbs) > 32 else ()
     if req_ocpus >= 32:
         rungs: tuple[tuple[int, int, int], ...] = (
             (32, req_ram, 16),
             (16, req_ram, 8),
             (8, 64, 8),
+            *high_ram_4ocpu,
             (4, 32, 4),
             (2, 16, 2),
         )
@@ -938,6 +969,7 @@ def build_preemptible_worker_candidates(
         rungs = (
             (req_ocpus, req_ram, min(8, req_ocpus)),
             (8, 64, 8),
+            *high_ram_4ocpu,
             (4, 32, 4),
             (2, 16, 2),
         )
@@ -966,7 +998,11 @@ def build_preemptible_worker_candidates(
             eff_mem = min(eff_ocpus * 16, int(rung_mem or max(16, eff_ocpus * 8)))
             if max_ocpu_cap is not None and eff_ocpus > int(max_ocpu_cap):
                 continue
-            if max_mem_cap_gbs is not None and eff_mem > int(max_mem_cap_gbs):
+            if (
+                max_mem_cap_gbs is not None
+                and int(max_mem_cap_gbs) >= int(hard_min_ram_gbs)
+                and eff_mem > int(max_mem_cap_gbs)
+            ):
                 eff_mem = min(eff_mem, int(max_mem_cap_gbs))
             if pricing is not None:
                 eff_mem = min(eff_mem, pricing.max_mem_gbs_per_ad)
@@ -1929,7 +1965,7 @@ PY"""
                 f'--drive-archive {drive_archive_mode}{compute_extra_str}'
             )
         pilot_block = "\n".join(pilot_lines)
-        if pilot_pods:
+        if "P3" in pilot_pods:
             pilot_block += '\ntouch "$STUDY_CACHE_DIR/logs/pilot_p2_p3_completed.flag"\nwrite_status "RUNNING" "pilot_p2_p3_completed"\n'
 
         plane0_non_pilot_block = "\n".join(
