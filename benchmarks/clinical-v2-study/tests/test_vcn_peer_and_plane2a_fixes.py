@@ -16,8 +16,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
+from typing import Any
 import uuid
 
 import pyarrow as pa
@@ -25,7 +27,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from lib._conveyor import DEFAULT_CACHE_DIR
+from lib.cohort_stager import record_pod_completed, record_pod_harvested
 from lib.oci_colocated_orchestrator import (
+    ALL_COMPUTE_PODS,
     _resolve_plane1_summary_path,
     build_colocated_pod_execution_plan,
     run_pod_compute_and_harvest_live,
@@ -37,6 +41,7 @@ from lib.oci_phase1_runner import (
     _is_worker_dependency_satisfied,
     _probe_retained_items_ready_on_drive,
     _render_chain_worker_script,
+    launch_preemptible_phase1_worker,
     load_phase1_state,
     save_phase1_state,
     supervise_phase1_once,
@@ -903,3 +908,338 @@ def test_selective_arm_a_auto_completed_from_core_w07_vcn_unblock_and_ledger_gua
     assert (cache_root / "logs" / "worker_ledgers" / "w12_soc_colo829_ilmn.checkpoint_ledger.jsonl").is_file()
     master_ledger_p = run_root / "checkpoint_ledger.jsonl"
     assert not master_ledger_p.exists() or "P6a" not in master_ledger_p.read_text(encoding="utf-8")
+
+
+def _make_phase1_test_infra(tmp_dir: Path) -> OciInfraManifest:
+    ssh_priv = tmp_dir / "oci_vm_ed25519"
+    ssh_priv.write_text("dummy\n", encoding="utf-8")
+    ssh_priv.chmod(0o600)
+    ssh_pub = tmp_dir / "oci_vm_ed25519.pub"
+    ssh_pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host\n", encoding="utf-8")
+    return OciInfraManifest(
+        tenancy_name="paul62285",
+        tenancy_ocid="ocid1.tenancy.oc1..t",
+        user_ocid="ocid1.user.oc1..u",
+        region="us-phoenix-1",
+        availability_domains=PHOENIX_ADS,
+        compartment_ocid="ocid1.compartment.oc1..c",
+        vcn_ocid="ocid1.vcn.oc1..v",
+        public_subnet_ocid="ocid1.subnet.oc1..s",
+        budget_ocid="ocid1.budget.oc1..b",
+        ssh_public_key_path=ssh_pub,
+        ssh_private_key_path=ssh_priv,
+        vcn_cidr="10.42.0.0/16",
+        x86_64_image_ocid="ocid1.image.oc1.phx.x86",
+        aarch64_image_ocid="ocid1.image.oc1.phx.arm",
+    )
+
+
+def test_global_plane2a_waits_for_unseen_soc_wave1_workers(
+    media_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import lib.oci_phase1_runner as p1r
+
+    cache_root = media_tmp / "p2a_gate_cache"
+    (cache_root / "logs").mkdir(parents=True, exist_ok=True)
+    infra = _make_phase1_test_infra(media_tmp)
+    engine_tag = "v1.3.x-baseline"
+
+    master_ledger = CheckpointLedger(cache_root / "runs" / engine_tag / "checkpoint_ledger.jsonl")
+    for pod in ALL_COMPUTE_PODS:
+        record_pod_completed(master_ledger, pod)
+        record_pod_harvested(master_ledger, pod)
+
+    workers_state: dict[str, Any] = {
+        "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED", "pods": ["P0"]},
+        **{
+            sp.worker_id: {
+                "worker_id": sp.worker_id,
+                "state": "COMPLETED" if sp.selective_arm_a_dataset else "HANDED_OFF",
+                "pods": list(sp.pods),
+            }
+            for sp in WAVE1_WORKER_SPECS
+        },
+    }
+    workers_state["w12_soc_colo829_ilmn"] = {
+        "worker_id": "w12_soc_colo829_ilmn",
+        "state": "RUNNING",
+        "pods": ["P6a"],
+        "instance_ocid": "ocid1.instance.oc1.phx.w12",
+        "public_ip": "144.24.9.12",
+        "private_ip": "10.42.1.12",
+    }
+    state_p = cache_root / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.head",
+                "availability_domain": "JkfB:PHX-AD-1",
+                "shape": "VM.Standard.A1.Flex",
+            },
+            "workers": workers_state,
+        },
+    )
+
+    p2a_calls: list[Any] = []
+    handoff_calls: list[Any] = []
+    monkeypatch.setattr(p1r, "run_global_plane2a_live", lambda plan, **_kw: p2a_calls.append(plan) or {"ok": True})
+    monkeypatch.setattr(p1r, "resolve_object_storage_config", lambda _c: ("vt-bucket", "vt-ns"))
+    monkeypatch.setattr(p1r, "run_priority0_fast_handoff", lambda **kw: handoff_calls.append(kw) or {"ok": True})
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance list" in joined:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": []}), "")
+        if "compute instance get" in joined:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "RUNNING"}}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if "phase1_worker_status.json" in " ".join(str(c) for c in cmd):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"state": "RUNNING"}), "")
+        return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+
+    rep1 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=_fake_oci, dry_run=False),
+        spend_ledger=OciSpendLedger(cache_root / "logs" / "spend.jsonl"),
+        cache_dir=cache_root,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=1,
+        subprocess_runner=_fake_subproc,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep1["ok"] is True
+    assert rep1["global_plane2a_done"] is False
+    assert p2a_calls == [] and handoff_calls == [], "Global Plane 2A must wait while w12 SoC is still RUNNING"
+
+    st_upd = load_phase1_state(state_p)
+    st_upd["workers"]["w12_soc_colo829_ilmn"] = {"worker_id": "w12_soc_colo829_ilmn", "state": "COMPLETED", "pods": ["P6a"]}
+    save_phase1_state(state_p, st_upd)
+
+    rep2 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=_fake_oci, dry_run=False),
+        spend_ledger=OciSpendLedger(cache_root / "logs" / "spend.jsonl"),
+        cache_dir=cache_root,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=1,
+        subprocess_runner=_fake_subproc,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep2["global_plane2a_done"] is True
+    assert "global_plane2a_and_priority0_completed" in rep2["actions"]
+    assert len(p2a_calls) == 1 and len(handoff_calls) == 1
+
+
+def test_sigterm_bootstrap_presave_and_unattached_orphan_reaper(media_tmp: Path) -> None:
+    cache_root = media_tmp / "sigterm_orphan_cache"
+    (cache_root / "logs").mkdir(parents=True, exist_ok=True)
+    rclone_conf = cache_root / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text('[vardictrust_gdrive]\ntype = drive\ntoken = {"expiry":"2099-01-01T00:00:00Z"}\n', encoding="utf-8")
+    infra = _make_phase1_test_infra(media_tmp)
+
+    # Scenario A + B: Reaper terminates 0-attachment untracked orphan, spares attached VM,
+    # and cleans stale BOOTSTRAPPING reused-volume worker back to PREEMPTED_AWAITING_CAPACITY (0 VPU)
+    workers_init: dict[str, Any] = {
+        "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED", "pods": ["P0"]},
+        **{
+            sp.worker_id: {"worker_id": sp.worker_id, "state": "HANDED_OFF", "pods": list(sp.pods)}
+            for sp in WAVE1_WORKER_SPECS
+            if not sp.restore_only
+        },
+        "w02_p4b": {
+            "worker_id": "w02_p4b",
+            "state": "BOOTSTRAPPING",
+            "pods": ["P4b"],
+            "instance_ocid": "ocid1.instance.oc1.phx.staleboot",
+            "volume_ocid": "ocid1.volume.oc1.phx.w02vol",
+            "attachment_ocid": "ocid1.att.oc1.phx.w02att",
+            "availability_domain": "JkfB:PHX-AD-1",
+            "preemption_recoveries": 1,
+            "reused_existing_volume": True,
+        },
+    }
+    state_p = cache_root / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.head",
+                "availability_domain": "JkfB:PHX-AD-1",
+                "shape": "VM.Standard.A1.Flex",
+            },
+            "workers": workers_init,
+        },
+    )
+
+    terminated_ids: list[str] = []
+    vpu_updates: list[tuple[str, int]] = []
+
+    def _fake_oci_reap(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        j = " ".join(cmd)
+        if "compute instance launch" in j:
+            raise AssertionError(f"Must not launch new VMs while awaiting Drive drain: {j}")
+        if "compute instance list" in j:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "ocid1.instance.oc1.phx.head",
+                                "display-name": "vardictrust-drain_a1-head",
+                                "lifecycle-state": "RUNNING",
+                                "shape": "VM.Standard.A1.Flex",
+                                "preemptible-instance-config": None,
+                            },
+                            {
+                                "id": "ocid1.instance.oc1.phx.orphan0",
+                                "display-name": "vardictrust-p1-w03_p5",
+                                "lifecycle-state": "RUNNING",
+                                "shape": "VM.Standard.E3.Flex",
+                                "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                                "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+                            },
+                            {
+                                "id": "ocid1.instance.oc1.phx.orphan_att",
+                                "display-name": "vardictrust-p1-w04_p6",
+                                "lifecycle-state": "RUNNING",
+                                "shape": "VM.Standard.E3.Flex",
+                                "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                                "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+                            },
+                        ]
+                    }
+                ),
+                "",
+            )
+        if "compute volume-attachment list" in j:
+            iid = cmd[cmd.index("--instance-id") + 1]
+            if iid == "ocid1.instance.oc1.phx.orphan_att":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({"data": [{"id": "att_imp", "lifecycle-state": "ATTACHED"}]}),
+                    "",
+                )
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": []}), "")
+        if "compute instance terminate" in j:
+            terminated_ids.append(cmd[cmd.index("--instance-id") + 1])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if "compute instance get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "TERMINATED"}}), "")
+        if "volume-attachment get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "DETACHED"}}), "")
+        if "bv volume update" in j:
+            vpu_updates.append((cmd[cmd.index("--volume-id") + 1], int(cmd[cmd.index("--vpus-per-gb") + 1])))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+
+    rep_reap = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=_fake_oci_reap, dry_run=False),
+        spend_ledger=OciSpendLedger(cache_root / "logs" / "spend_reap.jsonl"),
+        cache_dir=cache_root,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=1,
+        drive_item_probe_fn=lambda _ids: False,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep_reap["ok"] is True
+    assert "reaped_untracked_orphan_vm:ocid1.instance.oc1.phx.orphan0" in rep_reap["actions"]
+    assert "ocid1.instance.oc1.phx.orphan0" in terminated_ids
+    assert "ocid1.instance.oc1.phx.orphan_att" not in terminated_ids
+    assert "ocid1.instance.oc1.phx.staleboot" in terminated_ids
+    assert "cleaned_interrupted_bootstrap_to_awaiting:w02_p4b" in rep_reap["actions"]
+    assert ("ocid1.volume.oc1.phx.w02vol", 0) in vpu_updates
+    st_after = load_phase1_state(state_p)
+    assert st_after["workers"]["w02_p4b"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+    assert st_after["workers"]["w02_p4b"]["instance_ocid"] == ""
+    assert st_after["workers"]["w02_p4b"]["attachment_ocid"] == ""
+    assert st_after["workers"]["w02_p4b"]["preemption_recoveries"] == 1
+
+    # Scenario C: SIGTERM during launch_preemptible_phase1_worker SSH wait runs finally rollback & restores handler
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    boot_snaps: list[dict[str, Any]] = []
+    sig_terminated: list[str] = []
+    sig_detached: list[str] = []
+    sig_vpus: list[int] = []
+
+    def _fake_oci_sig(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        j = " ".join(cmd)
+        if "list-vnics" in j:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"data": [{"public-ip": "129.146.9.55", "private-ip": "10.42.1.55"}]}), ""
+            )
+        if "compute instance list" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": []}), "")
+        if "compute instance launch" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"id": "ocid1.instance.oc1.phx.sigvm"}}), "")
+        if "bv volume update" in j:
+            sig_vpus.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if "bv volume get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}), "")
+        if "volume-attachment attach" in j:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({"data": {"id": "ocid1.att.oc1.phx.sigatt", "device": "/dev/oracleoci/oraclevdb"}}),
+                "",
+            )
+        if "volume-attachment detach" in j:
+            sig_detached.append(cmd[cmd.index("--volume-attachment-id") + 1])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if "volume-attachment get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "DETACHED"}}), "")
+        if "compute instance terminate" in j:
+            sig_terminated.append(cmd[cmd.index("--instance-id") + 1])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if "compute instance get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "TERMINATED"}}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+
+    def _fake_ssh_sigterm(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return subprocess.CompletedProcess(cmd, 0, "done\n", "")
+
+    w03_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w03_p5")
+    with pytest.raises(KeyboardInterrupt, match="SIGTERM"):
+        launch_preemptible_phase1_worker(
+            w03_spec,
+            infra=infra,
+            oci_runner=OciCliRunner(subprocess_runner=_fake_oci_sig, dry_run=False),
+            spend_ledger=OciSpendLedger(cache_root / "logs" / "spend_sig.jsonl"),
+            cache_dir=cache_root,
+            manifest_path=MANIFEST_PATH,
+            rclone_config=rclone_conf,
+            existing_volume_ocid="ocid1.volume.oc1.phx.reused_sig",
+            existing_volume_ad="JkfB:PHX-AD-1",
+            subprocess_runner=_fake_ssh_sigterm,
+            on_bootstrapping_fn=lambda rec: boot_snaps.append(dict(rec)),
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: 100.0,
+        )
+
+    assert len(boot_snaps) == 2
+    assert boot_snaps[0]["state"] == "BOOTSTRAPPING"
+    assert boot_snaps[0]["instance_ocid"] == "ocid1.instance.oc1.phx.sigvm"
+    assert boot_snaps[0]["attachment_ocid"] == ""
+    assert boot_snaps[1]["attachment_ocid"] == "ocid1.att.oc1.phx.sigatt"
+    assert sig_detached == ["ocid1.att.oc1.phx.sigatt"]
+    assert sig_terminated == ["ocid1.instance.oc1.phx.sigvm"]
+    assert sig_vpus == [20, 0]
+    assert signal.getsignal(signal.SIGTERM) is prev_handler

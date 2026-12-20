@@ -37,9 +37,11 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -715,20 +717,22 @@ def _summarize_oci_service_error(exc: Exception) -> str:
     return f"{raw[:200]} ... {raw[-240:]}"
 
 
-def assert_only_head_is_on_demand(
+def _audit_only_head_is_on_demand_with_instances(
     oci_runner: OciCliRunner,
     compartment_ocid: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
     """
-    Fail-closed live compartment invariant verifier: ONLY the tiny drain head VM
-    (`vardictrust_role == "drain_head"` with `<= 2` OCPUs) or Always-Free shapes
-    (`VM.Standard.A1.Flex`, `VM.Standard.E2.1.Micro`) may run without `preemptible-instance-config`.
+    Fail-closed live compartment invariant verifier returning `(summary, instances)`:
+    ONLY the tiny drain head VM (`vardictrust_role == "drain_head"` with `<= 2` OCPUs)
+    or Always-Free shapes (`VM.Standard.A1.Flex`, `VM.Standard.E2.1.Micro`) may run
+    without `preemptible-instance-config`.
     """
     if oci_runner.dry_run:
-        return {"ok": True, "checked": 0, "preemptible_workers": 0, "head_on_demand": 0}
-    instances = _as_list(
+        return {"ok": True, "checked": 0, "preemptible_workers": 0, "head_on_demand": 0}, []
+    raw_instances = _as_list(
         oci_runner.run_json(["compute", "instance", "list", "--compartment-id", compartment_ocid, "--all"])
     )
+    instances: list[Mapping[str, Any]] = [inst for inst in raw_instances if isinstance(inst, Mapping)]
     preempt_count = 0
     head_od_count = 0
     violations: list[str] = []
@@ -763,7 +767,74 @@ def assert_only_head_is_on_demand(
         "checked": len(instances),
         "preemptible_workers": preempt_count,
         "head_on_demand": head_od_count,
-    }
+    }, instances
+
+
+def assert_only_head_is_on_demand(
+    oci_runner: OciCliRunner,
+    compartment_ocid: str,
+) -> dict[str, Any]:
+    """
+    Fail-closed live compartment invariant verifier: ONLY the tiny drain head VM
+    (`vardictrust_role == "drain_head"` with `<= 2` OCPUs) or Always-Free shapes
+    (`VM.Standard.A1.Flex`, `VM.Standard.E2.1.Micro`) may run without `preemptible-instance-config`.
+    """
+    summary, _instances = _audit_only_head_is_on_demand_with_instances(oci_runner, compartment_ocid)
+    return summary
+
+
+def _reap_untracked_unattached_worker_orphans(
+    oci_runner: OciCliRunner,
+    compartment_ocid: str,
+    instances: Sequence[Mapping[str, Any]],
+    tracked_ocids: set[str],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    """
+    Terminate untracked `vardictrust-p1-*` orphan worker VMs left by an abrupt
+    supervisor kill ONLY when verified to have zero active Block Volume attachments.
+    """
+    reaped: list[str] = []
+    if oci_runner.dry_run:
+        return reaped
+    for inst in instances:
+        state = str(inst.get("lifecycle-state") or "").upper()
+        if state in _TERMINATED_STATES:
+            continue
+        inst_id = str(inst.get("id") or "").strip()
+        if not inst_id or inst_id in tracked_ocids:
+            continue
+        tags = inst.get("freeform-tags") if isinstance(inst.get("freeform-tags"), Mapping) else {}
+        role = str(tags.get("vardictrust_role") or "").strip()
+        dname = str(inst.get("display-name") or "").strip()
+        if role != "phase1_worker" and not dname.startswith("vardictrust-p1-"):
+            continue
+        atts = _as_list(
+            oci_runner.run_json(
+                [
+                    "compute",
+                    "volume-attachment",
+                    "list",
+                    "--compartment-id",
+                    compartment_ocid,
+                    "--instance-id",
+                    inst_id,
+                    "--all",
+                ]
+            )
+        )
+        has_active_att = any(
+            isinstance(a, Mapping)
+            and str(a.get("lifecycle-state") or "").upper() not in ("DETACHED", "DETACHING", "")
+            for a in atts
+        )
+        if has_active_att:
+            continue
+        _terminate_instance_and_wait(oci_runner, inst_id, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
+        reaped.append(f"reaped_untracked_orphan_vm:{inst_id}")
+    return reaped
 
 
 def collect_active_ocpus_by_ad_shape(
@@ -2071,6 +2142,7 @@ def launch_preemptible_phase1_worker(
     repo_root: Path | str | None = None,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     push_oauth_fn: Callable[..., dict[str, Any]] = push_rclone_conf_and_ledgers_to_vm_tmpfs,
+    on_bootstrapping_fn: Callable[[dict[str, Any]], None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
@@ -2102,34 +2174,214 @@ def launch_preemptible_phase1_worker(
     probe_errors: list[str] = []
     limit_rejected_shapes: list[tuple[str, int, int]] = []
     saw_limit_exceeded = False
+    vol_ocid = existing_volume_ocid or ""
+    created_new_vol = False
+    upgraded_existing_vol = False
+    att_ocid = ""
+    setup_ok = False
+    est_hourly = 0.0
+    launched_epoch = round(time.time(), 2)
 
-    if existing_instance_id:
-        inst_data = _extract_data_dict(
-            oci_runner.run_json(["compute", "instance", "get", "--instance-id", existing_instance_id])
+    prev_sigterm_handler: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        def _sigterm_to_interrupt(_signum: int, _frame: Any) -> None:
+            raise KeyboardInterrupt("SIGTERM received during Phase-1 worker bootstrap")
+
+        prev_sigterm_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _sigterm_to_interrupt)
+        installed_sigterm = True
+
+    def _emit_bootstrapping() -> None:
+        if on_bootstrapping_fn is None:
+            return
+        on_bootstrapping_fn(
+            {
+                "worker_id": spec.worker_id,
+                "wave": spec.wave,
+                "pods": list(spec.pods),
+                "state": "BOOTSTRAPPING",
+                "instance_ocid": worker_ocid,
+                "volume_ocid": vol_ocid,
+                "attachment_ocid": att_ocid,
+                "availability_domain": chosen_ad,
+                "shape": chosen_shape,
+                "ocpus": chosen_ocpus,
+                "memory_gbs": chosen_mem,
+                "preemptible": True,
+                "hourly_usd": round(est_hourly, 6),
+                "volume_gbs": spec.volume_gbs,
+                "launched_epoch": launched_epoch,
+                "reused_existing_volume": bool(existing_volume_ocid),
+            }
         )
-        inst_lc = str(inst_data.get("lifecycle-state") or "").strip().upper()
-        if inst_lc != "RUNNING":
-            raise RuntimeError(
-                f"Cannot adopt {existing_instance_id} for {spec.worker_id}: lifecycle-state={inst_lc!r} != 'RUNNING'"
+
+    try:
+        if existing_instance_id:
+            inst_data = _extract_data_dict(
+                oci_runner.run_json(["compute", "instance", "get", "--instance-id", existing_instance_id])
             )
-        if inst_data.get("preemptible-instance-config") is None:
-            raise RuntimeError(
-                f"Refusing non-preemptible adoption of {existing_instance_id} for {spec.worker_id}"
+            inst_lc = str(inst_data.get("lifecycle-state") or "").strip().upper()
+            if inst_lc != "RUNNING":
+                raise RuntimeError(
+                    f"Cannot adopt {existing_instance_id} for {spec.worker_id}: lifecycle-state={inst_lc!r} != 'RUNNING'"
+                )
+            if inst_data.get("preemptible-instance-config") is None:
+                raise RuntimeError(
+                    f"Refusing non-preemptible adoption of {existing_instance_id} for {spec.worker_id}"
+                )
+            chosen_ad = str(inst_data.get("availability-domain") or "").strip()
+            if existing_volume_ad and chosen_ad != existing_volume_ad:
+                raise RuntimeError(
+                    f"Cannot adopt {existing_instance_id} for {spec.worker_id}: ad={chosen_ad!r} != volume ad={existing_volume_ad!r}"
+                )
+            chosen_shape = str(inst_data.get("shape") or "").strip()
+            sc = inst_data.get("shape-config") or {}
+            chosen_ocpus = int(float(sc.get("ocpus") or 0))
+            chosen_mem = int(float(sc.get("memory-in-gbs") or 0))
+            if not chosen_shape or not chosen_ad or chosen_ocpus <= 0 or chosen_mem <= 0:
+                raise RuntimeError(
+                    f"Incomplete metadata on adopted instance {existing_instance_id}: "
+                    f"shape={chosen_shape!r} ad={chosen_ad!r} ocpus={chosen_ocpus} mem={chosen_mem}"
+                )
+            est_hourly = compute_vm_hourly_usd(
+                chosen_shape,
+                chosen_ocpus,
+                chosen_mem,
+                preemptible=True,
+                boot_volume_gb=PHASE1_WORKER_BOOT_GB,
             )
-        chosen_ad = str(inst_data.get("availability-domain") or "").strip()
-        if existing_volume_ad and chosen_ad != existing_volume_ad:
-            raise RuntimeError(
-                f"Cannot adopt {existing_instance_id} for {spec.worker_id}: ad={chosen_ad!r} != volume ad={existing_volume_ad!r}"
+            est_usd = round(est_hourly * spec.estimated_hours, 4)
+            if not spend_ledger.can_spawn(est_usd):
+                raise RuntimeError(
+                    f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
+                    f"summary={spend_ledger.summary()})"
+                )
+            worker_ocid = existing_instance_id
+            adopted_existing_vm = True
+        else:
+            allowed_ads = (existing_volume_ad,) if existing_volume_ad else infra.availability_domains
+            eff_preferred_ad = existing_volume_ad or preferred_ad_override or spec.preferred_ad
+            eff_prefer_same_ad = (
+                (spec.wave >= 1 and not spec.restore_only) if prefer_same_ad is None else bool(prefer_same_ad)
             )
-        chosen_shape = str(inst_data.get("shape") or "").strip()
-        sc = inst_data.get("shape-config") or {}
-        chosen_ocpus = int(float(sc.get("ocpus") or 0))
-        chosen_mem = int(float(sc.get("memory-in-gbs") or 0))
-        if not chosen_shape or not chosen_ad or chosen_ocpus <= 0 or chosen_mem <= 0:
-            raise RuntimeError(
-                f"Incomplete metadata on adopted instance {existing_instance_id}: "
-                f"shape={chosen_shape!r} ad={chosen_ad!r} ocpus={chosen_ocpus} mem={chosen_mem}"
+            active_usage = collect_active_ocpus_by_ad_shape(oci_runner, infra.compartment_ocid)
+            candidates = build_preemptible_worker_candidates(
+                eff_preferred_ad,
+                active_ocpus_by_ad_shape=active_usage,
+                allowed_ads=allowed_ads,
+                target_ocpus=spec.target_ocpus,
+                min_ram_gbs=spec.preferred_ram_gbs,
+                hard_min_ram_gbs=spec.min_ram_gbs,
+                max_ocpu_cap=max_ocpu_cap,
+                max_mem_cap_gbs=max_mem_cap_gbs,
+                prefer_same_ad=eff_prefer_same_ad,
+                preemptible_only=True,
             )
+            if not candidates:
+                raise RuntimeError(
+                    f"No Preemptible x86_64 candidate shapes have >=2 free OCPUs across {allowed_ads} "
+                    f"(active_usage={active_usage}, max_ocpu_cap={max_ocpu_cap})"
+                )
+
+            # Budget gate before provisioning anything
+            est_hourly = compute_vm_hourly_usd(
+                candidates[0][0],
+                candidates[0][2],
+                candidates[0][3],
+                preemptible=True,
+                boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+            )
+            est_usd = round(est_hourly * spec.estimated_hours, 4)
+            if not spend_ledger.can_spawn(est_usd):
+                raise RuntimeError(
+                    f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
+                    f"summary={spend_ledger.summary()})"
+                )
+
+            worker_ci = render_worker_cloud_init(
+                "compute_x86",
+                runtime_max_sec=spec.runtime_max_sec,
+                include_unseen_soc_containers=False,
+            )
+
+            for idx, (cand_shape, cand_ad, cand_ocpus, cand_mem, cand_preempt) in enumerate(candidates):
+                if cand_preempt is not True:
+                    raise RuntimeError("Refusing non-preemptible launch for major compute worker")
+                if _is_emergency_halt_active(cache_root):
+                    raise RuntimeError(f"Emergency halt flag detected during capacity probing for {spec.worker_id}")
+                if any(
+                    (r_shape in (cand_shape, "*")) and cand_ocpus >= r_ocpus and cand_mem >= r_mem
+                    for r_shape, r_ocpus, r_mem in limit_rejected_shapes
+                ):
+                    continue
+                try:
+                    worker_ocid = _launch_oci_vm(
+                        oci_runner,
+                        infra,
+                        cache_root,
+                        display_name=f"vardictrust-p1-{spec.worker_id}",
+                        availability_domain=cand_ad,
+                        shape=cand_shape,
+                        ocpus=cand_ocpus,
+                        memory_gbs=cand_mem,
+                        image_ocid=infra.x86_64_image_ocid or DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
+                        boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+                        cloud_init_text=worker_ci,
+                        freeform_tags={
+                            "vardictrust_role": "phase1_worker",
+                            "vardictrust_worker": spec.worker_id,
+                            "vardictrust_pod": ",".join(spec.pods),
+                            "vardictrust_max_runtime_sec": str(spec.runtime_max_sec),
+                        },
+                        preemptible=True,
+                        sleep_fn=sleep_fn,
+                    )
+                    chosen_shape = cand_shape
+                    chosen_ad = cand_ad
+                    chosen_ocpus = cand_ocpus
+                    chosen_mem = cand_mem
+                    break
+                except RuntimeError as exc:
+                    err_summary = _summarize_oci_service_error(exc)
+                    low_err = err_summary.lower()
+                    probe_errors.append(
+                        f"{cand_shape}@{cand_ad}({cand_ocpus}ocpu/{cand_mem}gb,preemptible=True): {err_summary}"
+                    )
+                    is_limit = "limitexceeded" in low_err or "limit exceeded" in low_err
+                    if is_limit:
+                        saw_limit_exceeded = True
+                        # Fail fast if OCI explicitly declares 0 preemptible quota on this tenancy
+                        if "preemptible" in low_err and re.search(r"\b0\b", low_err):
+                            raise RuntimeError(
+                                f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
+                                + " | ".join(probe_errors)
+                            ) from exc
+                        # Fast-step down the sizing ladder instead of repeating the same oversized tier across ADs/shapes
+                        is_ad_local = any(tok in low_err for tok in ("phx-ad-", "availability domain", "availability-domain"))
+                        limit_rejected_shapes.append((cand_shape if is_ad_local else "*", cand_ocpus, cand_mem))
+
+                    remaining_viable = any(
+                        not any(
+                            (r_shape in (cs, "*")) and co >= r_ocpus and cm >= r_mem
+                            for r_shape, r_ocpus, r_mem in limit_rejected_shapes
+                        )
+                        for cs, _ca, co, cm, _cp in candidates[idx + 1 :]
+                    )
+                    if remaining_viable and _is_oci_capacity_or_preemptible_error(exc):
+                        sleep_fn(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
+                        continue
+                    raise RuntimeError(
+                        f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
+                        + " | ".join(probe_errors)
+                    ) from exc
+
+            if not worker_ocid:
+                raise RuntimeError(
+                    f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
+                    + " | ".join(probe_errors)
+                )
+
         est_hourly = compute_vm_hourly_usd(
             chosen_shape,
             chosen_ocpus,
@@ -2137,144 +2389,9 @@ def launch_preemptible_phase1_worker(
             preemptible=True,
             boot_volume_gb=PHASE1_WORKER_BOOT_GB,
         )
-        est_usd = round(est_hourly * spec.estimated_hours, 4)
-        if not spend_ledger.can_spawn(est_usd):
-            raise RuntimeError(
-                f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
-                f"summary={spend_ledger.summary()})"
-            )
-        worker_ocid = existing_instance_id
-        adopted_existing_vm = True
-    else:
-        allowed_ads = (existing_volume_ad,) if existing_volume_ad else infra.availability_domains
-        eff_preferred_ad = existing_volume_ad or preferred_ad_override or spec.preferred_ad
-        eff_prefer_same_ad = (
-            (spec.wave >= 1 and not spec.restore_only) if prefer_same_ad is None else bool(prefer_same_ad)
-        )
-        active_usage = collect_active_ocpus_by_ad_shape(oci_runner, infra.compartment_ocid)
-        candidates = build_preemptible_worker_candidates(
-            eff_preferred_ad,
-            active_ocpus_by_ad_shape=active_usage,
-            allowed_ads=allowed_ads,
-            target_ocpus=spec.target_ocpus,
-            min_ram_gbs=spec.preferred_ram_gbs,
-            hard_min_ram_gbs=spec.min_ram_gbs,
-            max_ocpu_cap=max_ocpu_cap,
-            max_mem_cap_gbs=max_mem_cap_gbs,
-            prefer_same_ad=eff_prefer_same_ad,
-            preemptible_only=True,
-        )
-        if not candidates:
-            raise RuntimeError(
-                f"No Preemptible x86_64 candidate shapes have >=2 free OCPUs across {allowed_ads} "
-                f"(active_usage={active_usage}, max_ocpu_cap={max_ocpu_cap})"
-            )
+        launched_epoch = round(time.time(), 2)
+        _emit_bootstrapping()
 
-        # Budget gate before provisioning anything
-        est_hourly = compute_vm_hourly_usd(
-            candidates[0][0],
-            candidates[0][2],
-            candidates[0][3],
-            preemptible=True,
-            boot_volume_gb=PHASE1_WORKER_BOOT_GB,
-        )
-        est_usd = round(est_hourly * spec.estimated_hours, 4)
-        if not spend_ledger.can_spawn(est_usd):
-            raise RuntimeError(
-                f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
-                f"summary={spend_ledger.summary()})"
-            )
-
-        worker_ci = render_worker_cloud_init(
-            "compute_x86",
-            runtime_max_sec=spec.runtime_max_sec,
-            include_unseen_soc_containers=False,
-        )
-
-        for idx, (cand_shape, cand_ad, cand_ocpus, cand_mem, cand_preempt) in enumerate(candidates):
-            if cand_preempt is not True:
-                raise RuntimeError("Refusing non-preemptible launch for major compute worker")
-            if _is_emergency_halt_active(cache_root):
-                raise RuntimeError(f"Emergency halt flag detected during capacity probing for {spec.worker_id}")
-            if any(
-                (r_shape in (cand_shape, "*")) and cand_ocpus >= r_ocpus and cand_mem >= r_mem
-                for r_shape, r_ocpus, r_mem in limit_rejected_shapes
-            ):
-                continue
-            try:
-                worker_ocid = _launch_oci_vm(
-                    oci_runner,
-                    infra,
-                    cache_root,
-                    display_name=f"vardictrust-p1-{spec.worker_id}",
-                    availability_domain=cand_ad,
-                    shape=cand_shape,
-                    ocpus=cand_ocpus,
-                    memory_gbs=cand_mem,
-                    image_ocid=infra.x86_64_image_ocid or DEFAULT_PHOENIX_X86_64_IMAGE_OCID,
-                    boot_volume_gb=PHASE1_WORKER_BOOT_GB,
-                    cloud_init_text=worker_ci,
-                    freeform_tags={
-                        "vardictrust_role": "phase1_worker",
-                        "vardictrust_worker": spec.worker_id,
-                        "vardictrust_pod": ",".join(spec.pods),
-                        "vardictrust_max_runtime_sec": str(spec.runtime_max_sec),
-                    },
-                    preemptible=True,
-                    sleep_fn=sleep_fn,
-                )
-                chosen_shape = cand_shape
-                chosen_ad = cand_ad
-                chosen_ocpus = cand_ocpus
-                chosen_mem = cand_mem
-                break
-            except RuntimeError as exc:
-                err_summary = _summarize_oci_service_error(exc)
-                low_err = err_summary.lower()
-                probe_errors.append(
-                    f"{cand_shape}@{cand_ad}({cand_ocpus}ocpu/{cand_mem}gb,preemptible=True): {err_summary}"
-                )
-                is_limit = "limitexceeded" in low_err or "limit exceeded" in low_err
-                if is_limit:
-                    saw_limit_exceeded = True
-                    # Fail fast if OCI explicitly declares 0 preemptible quota on this tenancy
-                    if "preemptible" in low_err and re.search(r"\b0\b", low_err):
-                        raise RuntimeError(
-                            f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
-                            + " | ".join(probe_errors)
-                        ) from exc
-                    # Fast-step down the sizing ladder instead of repeating the same oversized tier across ADs/shapes
-                    is_ad_local = any(tok in low_err for tok in ("phx-ad-", "availability domain", "availability-domain"))
-                    limit_rejected_shapes.append((cand_shape if is_ad_local else "*", cand_ocpus, cand_mem))
-
-                remaining_viable = any(
-                    not any(
-                        (r_shape in (cs, "*")) and co >= r_ocpus and cm >= r_mem
-                        for r_shape, r_ocpus, r_mem in limit_rejected_shapes
-                    )
-                    for cs, _ca, co, cm, _cp in candidates[idx + 1 :]
-                )
-                if remaining_viable and _is_oci_capacity_or_preemptible_error(exc):
-                    sleep_fn(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
-                    continue
-                raise RuntimeError(
-                    f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
-                    + " | ".join(probe_errors)
-                ) from exc
-
-        if not worker_ocid:
-            raise RuntimeError(
-                f"All Preemptible candidates failed for {spec.worker_id} ($0.00 spent, 0 volumes created): "
-                + " | ".join(probe_errors)
-            )
-
-    vol_ocid = existing_volume_ocid or ""
-    created_new_vol = False
-    upgraded_existing_vol = False
-    att_ocid = ""
-    setup_ok = False
-    launched_epoch = round(time.time(), 2)
-    try:
         if _is_emergency_halt_active(cache_root):
             raise RuntimeError(f"Emergency halt flag detected before volume provisioning for {spec.worker_id}")
         if not vol_ocid:
@@ -2297,6 +2414,7 @@ def launch_preemptible_phase1_worker(
         att_ocid, dev_hint = _attach_paravirtualized_volume(
             oci_runner, worker_ocid, vol_ocid, is_read_only=False, sleep_fn=sleep_fn
         )
+        _emit_bootstrapping()
         pub_ip, priv_ip = _resolve_instance_ips(oci_runner, infra.compartment_ocid, worker_ocid, infra.vcn_cidr)
         _wait_for_ssh_and_cloud_init(
             pub_ip,
@@ -2497,6 +2615,8 @@ def launch_preemptible_phase1_worker(
                     scale_block_volume_vpu(oci_runner, vol_ocid, 0)
                 except Exception:  # noqa: BLE001
                     pass
+        if installed_sigterm and prev_sigterm_handler is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm_handler)
 
 
 def start_or_resume_live_phase1(
@@ -3024,13 +3144,33 @@ def supervise_phase1_once(
     - Unmounts single-vfsmount `$CACHE` cleanly before detach/termination, preserves Always-Free
       `VM.Standard.A1.Flex` Head at auto-teardown, and runs Global `Plane 2A` once all pods complete.
     """
-    assert_only_head_is_on_demand(oci_runner, infra.compartment_ocid)
+    _, live_comp_instances = _audit_only_head_is_on_demand_with_instances(
+        oci_runner, infra.compartment_ocid
+    )
     cache_root = validate_media_backups_path(cache_dir, label="phase1_cache_dir")
     state_path = cache_root / "logs" / "oci_phase1_state.json"
     state = load_phase1_state(state_path)
     workers: dict[str, dict[str, Any]] = state.setdefault("workers", {})
     actions: list[str] = []
     now_wall = time.time()
+
+    tracked_ocids: set[str] = set()
+    head_rec_chk = state.get("head")
+    if isinstance(head_rec_chk, Mapping) and head_rec_chk.get("instance_ocid"):
+        tracked_ocids.add(str(head_rec_chk["instance_ocid"]).strip())
+    for w_rec_chk in workers.values():
+        if isinstance(w_rec_chk, Mapping) and w_rec_chk.get("instance_ocid"):
+            tracked_ocids.add(str(w_rec_chk["instance_ocid"]).strip())
+    actions.extend(
+        _reap_untracked_unattached_worker_orphans(
+            oci_runner,
+            infra.compartment_ocid,
+            live_comp_instances,
+            tracked_ocids,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+        )
+    )
 
     emergency_halt_active = _is_emergency_halt_active(cache_root)
     spawns_allowed = not emergency_halt_active
@@ -3104,10 +3244,11 @@ def supervise_phase1_once(
         return sum(
             1
             for k, r in workers.items()
-            if k != exclude_wid and str(r.get("state") or "").upper() in ("RUNNING", "WAITING_GATE_G")
+            if k != exclude_wid
+            and str(r.get("state") or "").upper() in ("BOOTSTRAPPING", "RUNNING", "WAITING_GATE_G")
         )
 
-    # 1. Inspect every active / preempted-awaiting worker for completion OR Spot/Preemptible eviction
+    # 1. Inspect every active / bootstrapping / preempted-awaiting worker for completion OR Spot eviction
     for wid, rec in list(workers.items()):
         w_state = str(rec.get("state") or "").upper()
         if w_state in ("COMPLETED", "HANDED_OFF", "FAILED", "STOPPED_BUDGET_GUARD", "DEADMAN_EXPIRED"):
@@ -3116,6 +3257,39 @@ def supervise_phase1_once(
         inst_ocid = str(rec.get("instance_ocid") or "")
         vol_ocid = str(rec.get("volume_ocid") or "")
         pub_ip = str(rec.get("public_ip") or "")
+
+        if w_state == "BOOTSTRAPPING":
+            if inst_ocid:
+                try:
+                    _terminate_instance_and_wait(
+                        oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                    )
+                except RuntimeError:
+                    pass
+                _reconcile_worker_spend(
+                    spend_ledger, rec, now_epoch=now_wall, note=f"interrupted_bootstrap:{wid}"
+                )
+            if rec.get("attachment_ocid"):
+                _poll_volume_attachment_detached(
+                    oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
+                )
+            if vol_ocid and bool(rec.get("reused_existing_volume")):
+                scale_block_volume_vpu(oci_runner, vol_ocid, 0)
+                rec["state"] = "PREEMPTED_AWAITING_CAPACITY"
+                rec["instance_ocid"] = ""
+                rec["attachment_ocid"] = ""
+                actions.append(f"cleaned_interrupted_bootstrap_to_awaiting:{wid}")
+                save_phase1_state(state_path, state)
+            else:
+                if vol_ocid:
+                    try:
+                        oci_runner.run_json(["bv", "volume", "delete", "--volume-id", vol_ocid, "--force"])
+                    except Exception:  # noqa: BLE001
+                        pass
+                workers.pop(wid, None)
+                actions.append(f"cleaned_interrupted_fresh_bootstrap:{wid}")
+                save_phase1_state(state_path, state)
+            continue
 
         # Retry PREEMPTED_AWAITING_CAPACITY workers only when spawns_allowed, active_now < max_workers,
         # and preemption_recoveries < MAX_PREEMPTION_RECOVERIES (12).
@@ -3133,6 +3307,10 @@ def supervise_phase1_once(
                 continue
             spec = spec_by_id.get(wid)
             if spec is not None and vol_ocid:
+                def _persist_awaiting_boot(b_rec: dict[str, Any]) -> None:
+                    workers[wid] = {**b_rec, "preemption_recoveries": recoveries}
+                    save_phase1_state(state_path, state)
+
                 try:
                     recovered = launch_preemptible_phase1_worker(
                         spec,
@@ -3152,6 +3330,7 @@ def supervise_phase1_once(
                         repo_root=repo_root,
                         subprocess_runner=subprocess_runner,
                         push_oauth_fn=push_oauth_fn,
+                        on_bootstrapping_fn=_persist_awaiting_boot,
                         sleep_fn=sleep_fn,
                         monotonic_fn=monotonic_fn,
                     )
@@ -3159,8 +3338,27 @@ def supervise_phase1_once(
                     workers[wid] = recovered
                     actions.append(f"recovered_preemptible_worker:{wid}:{recovered['instance_ocid']}")
                     save_phase1_state(state_path, state)
+                except KeyboardInterrupt:
+                    workers[wid] = {
+                        **rec,
+                        "state": "PREEMPTED_AWAITING_CAPACITY",
+                        "instance_ocid": "",
+                        "attachment_ocid": "",
+                        "volume_ocid": vol_ocid,
+                        "preemption_recoveries": recoveries,
+                    }
+                    save_phase1_state(state_path, state)
+                    raise
                 except RuntimeError as exc:
-                    rec["last_error"] = redact_secret_text(str(exc))[:240]
+                    workers[wid] = {
+                        **rec,
+                        "state": "PREEMPTED_AWAITING_CAPACITY",
+                        "instance_ocid": "",
+                        "attachment_ocid": "",
+                        "volume_ocid": vol_ocid,
+                        "preemption_recoveries": recoveries,
+                        "last_error": redact_secret_text(str(exc))[:240],
+                    }
                     save_phase1_state(state_path, state)
             continue
 
@@ -3213,6 +3411,10 @@ def supervise_phase1_once(
 
             spec = spec_by_id.get(wid)
             if spec is not None and vol_ocid:
+                def _persist_evicted_boot(b_rec: dict[str, Any]) -> None:
+                    workers[wid] = {**b_rec, "preemption_recoveries": recoveries}
+                    save_phase1_state(state_path, state)
+
                 try:
                     recovered = launch_preemptible_phase1_worker(
                         spec,
@@ -3232,6 +3434,7 @@ def supervise_phase1_once(
                         repo_root=repo_root,
                         subprocess_runner=subprocess_runner,
                         push_oauth_fn=push_oauth_fn,
+                        on_bootstrapping_fn=_persist_evicted_boot,
                         sleep_fn=sleep_fn,
                         monotonic_fn=monotonic_fn,
                     )
@@ -3239,9 +3442,27 @@ def supervise_phase1_once(
                     workers[wid] = recovered
                     actions.append(f"recovered_preemptible_worker:{wid}:{recovered['instance_ocid']}")
                     save_phase1_state(state_path, state)
+                except KeyboardInterrupt:
+                    workers[wid] = {
+                        **rec,
+                        "state": "PREEMPTED_AWAITING_CAPACITY",
+                        "instance_ocid": "",
+                        "attachment_ocid": "",
+                        "volume_ocid": vol_ocid,
+                        "preemption_recoveries": recoveries,
+                    }
+                    save_phase1_state(state_path, state)
+                    raise
                 except RuntimeError as exc:
-                    rec["state"] = "PREEMPTED_AWAITING_CAPACITY"
-                    rec["last_error"] = redact_secret_text(str(exc))[:240]
+                    workers[wid] = {
+                        **rec,
+                        "state": "PREEMPTED_AWAITING_CAPACITY",
+                        "instance_ocid": "",
+                        "attachment_ocid": "",
+                        "volume_ocid": vol_ocid,
+                        "preemption_recoveries": recoveries,
+                        "last_error": redact_secret_text(str(exc))[:240],
+                    }
                     save_phase1_state(state_path, state)
             continue
 
@@ -3544,6 +3765,10 @@ def supervise_phase1_once(
                 break
             if launched_this_tick > 0:
                 sleep_fn(PHASE1_INTER_CANDIDATE_SLEEP_SEC)
+            def _persist_wave1_boot(b_rec: dict[str, Any]) -> None:
+                workers[wspec.worker_id] = b_rec
+                save_phase1_state(state_path, state)
+
             try:
                 coloc_ad = dynamic_head_ad if (dynamic_head_ad and not wspec.restore_only) else None
                 w_rec = launch_preemptible_phase1_worker(
@@ -3564,6 +3789,7 @@ def supervise_phase1_once(
                     repo_root=repo_root,
                     subprocess_runner=subprocess_runner,
                     push_oauth_fn=push_oauth_fn,
+                    on_bootstrapping_fn=_persist_wave1_boot,
                     sleep_fn=sleep_fn,
                     monotonic_fn=monotonic_fn,
                 )
@@ -3583,7 +3809,13 @@ def supervise_phase1_once(
                     f"launched_wave1_preemptible:{wspec.worker_id}:{w_rec['shape']}@{w_rec['availability_domain']}({w_rec['ocpus']}ocpu)"
                 )
                 save_phase1_state(state_path, state)
+            except KeyboardInterrupt:
+                workers.pop(wspec.worker_id, None)
+                save_phase1_state(state_path, state)
+                raise
             except RuntimeError as exc:
+                workers.pop(wspec.worker_id, None)
+                save_phase1_state(state_path, state)
                 actions.append(f"wave1_launch_deferred:{wspec.worker_id}:{_summarize_oci_service_error(exc)[:200]}")
 
     # 3 & 4. Gate off obsolete blocking local Pod P1 + WAITING_GATE_G broadcast when w00_p1_ablator
@@ -3683,8 +3915,12 @@ def supervise_phase1_once(
                 actions.append("gate_g_locked_and_broadcast")
                 save_phase1_state(state_path, state)
 
-    # 5. Global Plane 2A once all P1..P10b are COMPLETED && HARVESTED
-    if not state.get("global_plane2a_done"):
+    # 5. Global Plane 2A once all P1..P10b are COMPLETED && HARVESTED AND all Wave-1 workers (including w12..w17 SoC) finished
+    all_wave1_done = all(
+        str((workers.get(s.worker_id) or {}).get("state") or "").upper() in ("COMPLETED", "HANDED_OFF")
+        for s in WAVE1_WORKER_SPECS
+    )
+    if not state.get("global_plane2a_done") and all_wave1_done:
         ledger_p = CheckpointLedger(cache_root / "runs" / engine_tag / "checkpoint_ledger.jsonl")
         if all(is_pod_completed_and_harvested(ledger_p, p) for p in ALL_COMPUTE_PODS):
             g_plan = build_global_plane2a_plan(cache_dir=cache_root, engine_tag=engine_tag, ledger=ledger_p)
@@ -3713,10 +3949,6 @@ def supervise_phase1_once(
         head_ocid = str(head.get("instance_ocid") or "").strip()
         head_state = str(head.get("state") or "RUNNING").upper()
         head_shape = str(head.get("shape") or "").strip()
-        all_wave1_done = all(
-            str((workers.get(s.worker_id) or {}).get("state") or "").upper() in ("COMPLETED", "HANDED_OFF")
-            for s in WAVE1_WORKER_SPECS
-        )
         if head_ocid and head_shape != "VM.Standard.A1.Flex" and head_state not in _TERMINATED_STATES and all_wave1_done:
             live_vols = _as_list(
                 oci_runner.run_json(["bv", "volume", "list", "--compartment-id", infra.compartment_ocid, "--all"])
