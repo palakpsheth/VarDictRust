@@ -35,10 +35,20 @@ from lib.oci_colocated_orchestrator import (
     ALL_COMPUTE_PODS,
     _resolve_plane1_summary_path,
     build_colocated_pod_execution_plan,
+    evaluate_unseen_soc_chr22_canary,
     run_pod_compute_and_harvest_live,
 )
-from lib.oci_control_plane import OciCliRunner, OciInfraManifest, OciSpendLedger, PHOENIX_ADS
+from lib.oci_control_plane import (
+    OciCliRunner,
+    OciInfraManifest,
+    OciSpendLedger,
+    PHOENIX_ADS,
+    compute_block_volume_cost_usd,
+    compute_vm_hourly_usd,
+)
 from lib.oci_phase1_runner import (
+    PHASE1_WORKER_BOOT_GB,
+    UNSEEN_SOC_CANARY_CUTOFF_USD,
     WAVE1_CORE_WORKER_SPECS,
     WAVE1_WORKER_SPECS,
     _is_selective_arm_a_satisfied_locally,
@@ -57,6 +67,7 @@ from lib.run_claim_shard import (
     _resolve_locus_bam_and_ref,
     precompute_claim_shard,
 )
+from lib.soc_local_wrappers import run_modkit_pileup_pipeline
 from lib.vcn_prestage_peer import (
     build_vcn_ro_authorized_keys_entry,
     restore_retained_items_multi_tier,
@@ -1435,4 +1446,196 @@ def test_w00_bulk_drain_override_upload_ledger_sync_and_master_checkpoint_push(m
     assert push_cmd[-1] == "vardictrust_gdrive:clinical-v2-study/runs/v1.3.x-baseline/checkpoint_ledger.jsonl"
     assert '"pod_id": "P4b"' in pushed_txt
     assert '"pod_id": "P1"' in pushed_txt
+
+
+def test_modkit_include_bed_adds_cpg_and_unseen_soc_worker_syncs_spend_ledger(media_tmp: Path) -> None:
+    # 1. `modkit pileup` emits `--cpg` immediately before `--include-bed` when BED is provided, and omits it otherwise
+    recorded_modkit_argvs: list[list[str]] = []
+
+    def _fake_modkit_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        c_list = [str(c) for c in cmd]
+        recorded_modkit_argvs.append(c_list)
+        if "samtools" in Path(c_list[0]).name and "view" in c_list and "-o" in c_list:
+            Path(c_list[c_list.index("-o") + 1]).write_bytes(COLO829_S3_BAM.read_bytes())
+        elif "modkit" in Path(c_list[0]).name and "pileup" in c_list and "--help" in c_list:
+            return subprocess.CompletedProcess(c_list, 0, "--cpg\n--include-bed\n", "")
+        elif "modkit" in Path(c_list[0]).name and "pileup" in c_list:
+            Path(c_list[-1]).parent.mkdir(parents=True, exist_ok=True)
+            Path(c_list[-1]).write_text("chr1\t756000\t756001\tm\t1\t+\n", encoding="utf-8")
+        return subprocess.CompletedProcess(c_list, 0, "", "")
+
+    dmr_bed = media_tmp / "dmr.bed"
+    dmr_bed.write_text("chr1\t755917\t756517\n", encoding="utf-8")
+    run_modkit_pileup_pipeline(
+        str(COLO829_S3_BAM),
+        HG19_FASTA,
+        media_tmp / "soc" / "with_bed.bedmethyl",
+        bed_path=dmr_bed,
+        tmpdir=media_tmp / "tmp",
+        runner=_fake_modkit_runner,
+    )
+    bed_cmds = [c for c in recorded_modkit_argvs if "modkit" in Path(c[0]).name and "pileup" in c and "--help" not in c]
+    assert len(bed_cmds) == 1
+    assert "--cpg" in bed_cmds[0] and "--include-bed" in bed_cmds[0]
+    assert bed_cmds[0][bed_cmds[0].index("--cpg") + 1] == "--include-bed"
+    assert bed_cmds[0][bed_cmds[0].index("--include-bed") + 1] == str(dmr_bed)
+
+    recorded_modkit_argvs.clear()
+    run_modkit_pileup_pipeline(
+        str(COLO829_S3_BAM),
+        HG19_FASTA,
+        media_tmp / "soc" / "no_bed.bedmethyl",
+        bed_path=None,
+        tmpdir=media_tmp / "tmp",
+        runner=_fake_modkit_runner,
+    )
+    nobed_cmds = [c for c in recorded_modkit_argvs if "modkit" in Path(c[0]).name and "pileup" in c and "--help" not in c]
+    assert len(nobed_cmds) == 1
+    assert "--cpg" not in nobed_cmds[0]
+    assert "--include-bed" not in nobed_cmds[0]
+
+    # 2. _render_chain_worker_script for w12 unseen SoC passes canary cutoff + total hourly USD & validates with bash -n
+    w12_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w12_soc_colo829_ilmn")
+    w12_sh = _render_chain_worker_script(
+        w12_spec,
+        "vardictrust_gdrive",
+        "clinical-v2-study",
+        worker_total_hourly_usd=0.234567,
+    )
+    assert f"--unseen-soc-canary-cutoff-usd {UNSEEN_SOC_CANARY_CUTOFF_USD:.2f}" in w12_sh
+    assert "--vm-hourly-usd 0.234567" in w12_sh
+    syn_w12 = subprocess.run(["bash", "-n"], input=w12_sh, text=True, capture_output=True, check=False)
+    assert syn_w12.returncode == 0, f"bash -n failed for w12_soc_colo829_ilmn: {syn_w12.stderr}"
+
+    # 3. evaluate_unseen_soc_chr22_canary respects canary_cutoff_usd=165.0 while default stays 215.0
+    spend_canary = OciSpendLedger(media_tmp / "canary_cutoff_spend.jsonl")
+    spend_canary.record(
+        phase="phase1",
+        resource_id="ocid1.instance.prior",
+        shape_or_sku="VM.Standard.E3.Flex",
+        status="OK",
+        elapsed_sec=3600,
+        estimated_usd=130.0,
+        conservative_usd=130.0,
+    )
+    default_dec = evaluate_unseen_soc_chr22_canary(
+        chr22_elapsed_sec=1200.0,
+        vm_hourly_usd=0.35,
+        pair_count=6,
+        spend_ledger=spend_canary,
+    )
+    assert default_dec.spawn_cutoff_usd == 215.0
+    assert default_dec.selected_mode == "full_autosome_oci"
+    assert default_dec.approved_full_autosome is True
+
+    capped_dec = evaluate_unseen_soc_chr22_canary(
+        chr22_elapsed_sec=1200.0,
+        vm_hourly_usd=0.35,
+        pair_count=6,
+        spend_ledger=spend_canary,
+        canary_cutoff_usd=165.0,
+    )
+    assert capped_dec.spawn_cutoff_usd == 165.0
+    assert 165.0 < capped_dec.projected_full_autosome_total_usd <= 215.0
+    assert capped_dec.selected_mode == "stratum_320mb_oci"
+    assert capped_dec.approved_full_autosome is False
+
+    # 4. launch_preemptible_phase1_worker syncs logs/oci_spend_ledger.jsonl onto the worker VM
+    cache_root = media_tmp / "launch_w12_cache"
+    (cache_root / "logs").mkdir(parents=True, exist_ok=True)
+    rclone_conf = cache_root / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text('[vardictrust_gdrive]\ntype = drive\ntoken = {"expiry":"2099-01-01T00:00:00Z"}\n', encoding="utf-8")
+    infra = _make_phase1_test_infra(media_tmp)
+
+    spend_ledger_p = cache_root / "logs" / "oci_spend_ledger.jsonl"
+    spend_launch = OciSpendLedger(spend_ledger_p)
+    spend_launch.record(
+        phase="prior-wave",
+        resource_id="ocid1.instance.prior.wave",
+        shape_or_sku="VM.Standard.E3.Flex",
+        status="TERMINATED",
+        elapsed_sec=7200,
+        estimated_usd=55.0,
+        conservative_usd=55.0,
+    )
+    expected_ledger_txt = spend_ledger_p.read_text(encoding="utf-8")
+
+    ssh_invocations: list[tuple[str, str]] = []
+
+    def _fake_oci_launch(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        j = " ".join(cmd)
+        if "list-vnics" in j:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"data": [{"public-ip": "129.146.9.120", "private-ip": "10.42.1.120"}]}), ""
+            )
+        if "compute instance list" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": []}), "")
+        if "compute instance launch" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"id": "ocid1.instance.oc1.phx.w12launch"}}), "")
+        if "compute instance get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "RUNNING"}}), "")
+        if "bv volume create" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"id": "ocid1.volume.oc1.phx.w12vol"}}), "")
+        if "bv volume get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}), "")
+        if "volume-attachment attach" in j:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({"data": {"id": "ocid1.att.oc1.phx.w12att", "device": "/dev/oracleoci/oraclevdb"}}),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+
+    def _fake_ssh_launch(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        c_list = [str(c) for c in cmd]
+        remote_cmd = c_list[-1] if c_list else ""
+        stdin_txt = str(kw.get("input") or "")
+        ssh_invocations.append((remote_cmd, stdin_txt))
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    _t = [100.0]
+
+    def _adv_monotonic() -> float:
+        _t[0] += 5.0
+        return _t[0]
+
+    w12_launched = launch_preemptible_phase1_worker(
+        w12_spec,
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=_fake_oci_launch, dry_run=False),
+        spend_ledger=spend_launch,
+        cache_dir=cache_root,
+        manifest_path=MANIFEST_PATH,
+        rclone_config=rclone_conf,
+        subprocess_runner=_fake_ssh_launch,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=_adv_monotonic,
+    )
+    ledger_uploads = [
+        (cmd_s, in_s) for cmd_s, in_s in ssh_invocations if "oci_spend_ledger.jsonl" in cmd_s
+    ]
+    assert len(ledger_uploads) == 1
+    assert ledger_uploads[0][1] == expected_ledger_txt
+
+    service_uploads = [
+        cmd_s for cmd_s, _ in ssh_invocations if "run_phase1_worker.sh" in cmd_s
+    ]
+    assert len(service_uploads) == 1
+    expected_vm_hr = compute_vm_hourly_usd(
+        w12_launched["shape"],
+        w12_launched["ocpus"],
+        w12_launched["memory_gbs"],
+        preemptible=True,
+        boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+    )
+    expected_tot_hr = round(
+        expected_vm_hr + compute_block_volume_cost_usd(w12_spec.volume_gbs, 20, 1.0),
+        6,
+    )
+    assert f"--unseen-soc-canary-cutoff-usd {UNSEEN_SOC_CANARY_CUTOFF_USD:.2f}" in service_uploads[0]
+    assert f"--vm-hourly-usd {expected_tot_hr:.6f}" in service_uploads[0]
+
 

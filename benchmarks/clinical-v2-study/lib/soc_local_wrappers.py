@@ -1071,7 +1071,7 @@ def run_modkit_pileup_pipeline(
             str(max(1, int(threads))),
         ]
         if bed_p is not None and bed_p.is_file():
-            cmd.extend(["--include-bed", str(bed_p)])
+            cmd.extend(["--cpg", "--include-bed", str(bed_p)])
         elif region:
             cmd.extend(["--region", str(region)])
         if has_hp:

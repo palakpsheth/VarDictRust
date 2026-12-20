@@ -147,6 +147,7 @@ PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
 MAX_CONCURRENT_PHASE1_WORKERS: int = 16
 MAX_PREEMPTION_RECOVERIES: int = 12
 RC2_HEADROOM_GATE_USD: float = 185.0
+UNSEEN_SOC_CANARY_CUTOFF_USD: float = 165.0
 DISCOVERED_SPOT_CAP_TTL_SEC: float = 1800.0
 ZERO_SPEND_GUARD_INTERVAL_SEC: float = 1800.0
 
@@ -1675,6 +1676,8 @@ def _render_chain_worker_script(
     remote: str,
     remote_prefix: str,
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
+    *,
+    worker_total_hourly_usd: float | None = None,
 ) -> str:
     pfx = remote_prefix.strip("/")
     pods_csv = " ".join(spec.pods)
@@ -1719,6 +1722,9 @@ PY
     if spec.unseen_soc:
         if spec.unseen_soc_mode:
             compute_extra_flags.extend(["--unseen-soc-mode", shlex.quote(spec.unseen_soc_mode)])
+        compute_extra_flags.extend(["--unseen-soc-canary-cutoff-usd", f"{UNSEEN_SOC_CANARY_CUTOFF_USD:.2f}"])
+        if worker_total_hourly_usd is not None and worker_total_hourly_usd > 0.0:
+            compute_extra_flags.extend(["--vm-hourly-usd", f"{float(worker_total_hourly_usd):.6f}"])
     else:
         compute_extra_flags.append("--no-unseen-soc")
     if spec.arms_filter:
@@ -2501,6 +2507,26 @@ def launch_preemptible_phase1_worker(
                 subprocess_runner=subprocess_runner,
             )
 
+        # Seed live cumulative OCI spend ledger so remote chr22 unseen-SoC canary accounts for spend to date
+        raw_ledger_p = getattr(spend_ledger, "ledger_path", None)
+        local_spend_ledger = Path(raw_ledger_p) if raw_ledger_p else (cache_root / "logs" / "oci_spend_ledger.jsonl")
+        if not local_spend_ledger.is_file():
+            local_spend_ledger = cache_root / "logs" / "oci_spend_ledger.jsonl"
+        if local_spend_ledger.is_file():
+            _run_ssh(
+                pub_ip,
+                infra.ssh_private_key_path,
+                (
+                    f"mkdir -p {PHASE1_REMOTE_CACHE_DIR}/logs && umask 0077 && "
+                    f"cat > {PHASE1_REMOTE_CACHE_DIR}/logs/.oci_spend_ledger.jsonl.tmp && "
+                    f"mv -f {PHASE1_REMOTE_CACHE_DIR}/logs/.oci_spend_ledger.jsonl.tmp "
+                    f"{PHASE1_REMOTE_CACHE_DIR}/logs/oci_spend_ledger.jsonl"
+                ),
+                input_text=local_spend_ledger.read_text(encoding="utf-8"),
+                timeout_sec=60.0,
+                subprocess_runner=subprocess_runner,
+            )
+
         # Push 0400 OAuth + peer ledger to worker RAM tmpfs
         local_conf = resolve_rclone_config_path(cache_root, rclone_config)
         peer_ledgers = [p for p in (cache_root / "drive_upload_ledger.jsonl",) if p.is_file()]
@@ -2537,25 +2563,32 @@ def launch_preemptible_phase1_worker(
                 head_private_ip=head_priv,
             )
 
-        # Render & start detached worker service
-        script_txt = (
-            _render_p0_bootstrap_worker_script(remote, remote_prefix)
-            if spec.wave == 0
-            else _render_chain_worker_script(spec, remote, remote_prefix, engine_tag=engine_tag)
-        )
-        _install_and_start_worker_service(
-            pub_ip,
-            infra.ssh_private_key_path,
-            script_txt,
-            subprocess_runner=subprocess_runner,
-        )
-
         hourly_usd = compute_vm_hourly_usd(
             chosen_shape,
             chosen_ocpus,
             chosen_mem,
             preemptible=True,
             boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+        )
+        vol_hourly_usd = compute_block_volume_cost_usd(spec.volume_gbs, 20, 1.0) if spec.volume_gbs > 0 else 0.0
+
+        # Render & start detached worker service
+        script_txt = (
+            _render_p0_bootstrap_worker_script(remote, remote_prefix)
+            if spec.wave == 0
+            else _render_chain_worker_script(
+                spec,
+                remote,
+                remote_prefix,
+                engine_tag=engine_tag,
+                worker_total_hourly_usd=round(hourly_usd + vol_hourly_usd, 6),
+            )
+        )
+        _install_and_start_worker_service(
+            pub_ip,
+            infra.ssh_private_key_path,
+            script_txt,
+            subprocess_runner=subprocess_runner,
         )
         spend_ledger.record(
             phase=f"phase1-{spec.worker_id}",

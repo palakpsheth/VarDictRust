@@ -1082,6 +1082,7 @@ def evaluate_unseen_soc_chr22_canary(
     vm_hourly_usd: float,
     pair_count: int,
     spend_ledger: OciSpendLedger,
+    canary_cutoff_usd: float | None = None,
 ) -> UnseenSocCanaryDecision:
     """
     Project 6-pair COLO829/Hs578T DeepSomatic + ClairS CPU spend from a live chr22 canary.
@@ -1106,7 +1107,15 @@ def evaluate_unseen_soc_chr22_canary(
     stratum_added_usd = round(stratum_hours * float(vm_hourly_usd), 4)
 
     current_spent = float(spend_ledger.effective_spent_usd())
-    cutoff = min(float(getattr(spend_ledger, "spawn_cutoff_usd", SPAWN_CUTOFF_OCI_USD)), SPAWN_CUTOFF_OCI_USD)
+    base_cutoff = min(
+        float(getattr(spend_ledger, "spawn_cutoff_usd", SPAWN_CUTOFF_OCI_USD)),
+        SPAWN_CUTOFF_OCI_USD,
+    )
+    cutoff = (
+        min(base_cutoff, float(canary_cutoff_usd))
+        if canary_cutoff_usd is not None
+        else base_cutoff
+    )
     projected_full_total = round(current_spent + full_added_usd, 4)
 
     approved = (projected_full_total <= cutoff) and bool(spend_ledger.can_spawn(full_added_usd))
@@ -2696,6 +2705,7 @@ def run_pod_compute_and_harvest_live(
     spend_ledger: OciSpendLedger | None = None,
     vm_hourly_usd: float = 0.611,
     unseen_soc_mode: Literal["auto-canary", "full_autosome_oci", "stratum_320mb_oci"] | None = None,
+    unseen_soc_canary_cutoff_usd: float | None = None,
 ) -> dict[str, Any]:
     """
     Concrete non-stub single-pod worker shared with `reproduce_study.sh`:
@@ -3014,6 +3024,7 @@ def run_pod_compute_and_harvest_live(
                         vm_hourly_usd=vm_hourly_usd,
                         pair_count=6,
                         spend_ledger=eff_spend_ledger,
+                        canary_cutoff_usd=unseen_soc_canary_cutoff_usd,
                     )
                     unseen_soc_canary_receipt = decision.to_dict()
                     selected_canary_mode = decision.selected_mode
@@ -3514,6 +3525,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="2-phase unseen SoC execution mode (default: auto-canary).",
     )
     p_comp.add_argument("--no-unseen-soc", action="store_true", help="Disable unseen DeepSomatic/ClairS SoC.")
+    p_comp.add_argument("--vm-hourly-usd", type=float, default=0.611)
+    p_comp.add_argument("--unseen-soc-canary-cutoff-usd", type=float, default=None)
     p_comp.add_argument("--compute-only", action="store_true")
     p_comp.add_argument("--lock-held", action="store_true")
     p_comp.add_argument("--dry-run", action="store_true")
@@ -3567,6 +3580,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             compute_only=bool(args.compute_only),
             lock_held=bool(args.lock_held),
             unseen_soc_mode=args.unseen_soc_mode,
+            vm_hourly_usd=float(args.vm_hourly_usd),
+            unseen_soc_canary_cutoff_usd=args.unseen_soc_canary_cutoff_usd,
         )
         print(json.dumps(res, sort_keys=True))
         return 0
