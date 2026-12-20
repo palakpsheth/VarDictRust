@@ -1639,6 +1639,7 @@ class RecipeThreadPlan:
     fgumi_max_mem_mib: int
     bwa_explicit_batch_bases: int | None
     demux_pigz_threads: int
+    fasterq_mem_mb: int = 100
 
 
 def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThreadPlan:
@@ -1661,6 +1662,7 @@ def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThrea
             fgumi_max_mem_mib=256,
             bwa_explicit_batch_bases=None,
             demux_pigz_threads=0,
+            fasterq_mem_mb=100,
         )
     align_t = max(4, t - 2)
     minimap2_t = min(8, align_t)
@@ -1673,6 +1675,7 @@ def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThrea
     fgumi_gc_t = min(16, max(4, t // 2))
     fgumi_mm = 2048 if m_gib >= 16 else (1024 if m_gib >= 12 else 512)
     demux_pz_t = min(4, max(2, t // 6))
+    fasterq_mm = 2048 if m_gib >= 24 else (1024 if m_gib >= 16 else 512)
     return RecipeThreadPlan(
         threads=t,
         mem_gib=m_gib,
@@ -1688,6 +1691,7 @@ def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThrea
         fgumi_max_mem_mib=fgumi_mm,
         bwa_explicit_batch_bases=40_000_000,
         demux_pigz_threads=demux_pz_t,
+        fasterq_mem_mb=fasterq_mm,
     )
 
 
@@ -2127,7 +2131,7 @@ def build_fgumi_serialized_steps(
         demux_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} "
-            f"--split-spot --include-technical --stdout -m 100MB "
+            f"--split-spot --include-technical --stdout -m {plan.fasterq_mem_mb}MB --size-check off "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' "
             f"-t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
             f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
@@ -2147,7 +2151,7 @@ def build_fgumi_serialized_steps(
         dump_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} "
-            f"--split-spot --stdout -m 100MB "
+            f"--split-spot --stdout -m {plan.fasterq_mem_mb}MB --size-check off "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' "
             f"-t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
             f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
@@ -2219,7 +2223,7 @@ def build_sra_align_steps(
         pe_flag = "-p " if paired else ""
         dump_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
+            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m {plan.fasterq_mem_mb}MB --size-check off "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
             f"{shlex.quote(pigz)} -1 -p {plan.pigz_threads} > {shlex.quote(str(bwa_fq_gz))}"
         )
@@ -2239,7 +2243,7 @@ def build_sra_align_steps(
         frag_flag = "--frag=yes " if paired else ""
         dump_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
+            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m {plan.fasterq_mem_mb}MB --size-check off "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
             f"{shlex.quote(pigz)} -1 -p {plan.pigz_threads} > {shlex.quote(str(mm2_fq_gz))}"
         )
@@ -2259,7 +2263,7 @@ def build_sra_align_steps(
         mm2_split_prefix = work_dir / "mm2_sp_split"
         dump_shell = (
             f"set -euo pipefail; "
-            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
+            f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m {plan.fasterq_mem_mb}MB --size-check off "
             f"-t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
             f"{shlex.quote(pigz)} -1 -p {plan.pigz_threads} > {shlex.quote(str(mm2_splice_gz))}"
         )
@@ -2285,7 +2289,7 @@ def build_sra_align_steps(
         if paired:
             demux = (
                 f"set -euo pipefail; "
-                f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
+                f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m {plan.fasterq_mem_mb}MB --size-check off "
                 f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
                 f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} "
                 f"_demux-spots-gz --count 2{demux_pz_flag} --outputs {shlex.quote(str(r1_gz))} {shlex.quote(str(r2_gz))}"
@@ -2303,7 +2307,7 @@ def build_sra_align_steps(
             se_pigz_t = max(4, plan.pigz_threads)
             dump_se = (
                 f"set -euo pipefail; "
-                f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m 100MB "
+                f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m {plan.fasterq_mem_mb}MB --size-check off "
                 f"-t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
                 f"{shlex.quote(pigz)} -1 -p {se_pigz_t} > {shlex.quote(str(r1_gz))}"
             )

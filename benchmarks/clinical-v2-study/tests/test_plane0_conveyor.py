@@ -456,6 +456,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertIn("--split-spot", bwa_dump_cmd)
         self.assertIn("--stdout", bwa_dump_cmd)
         self.assertIn("-m 100MB", bwa_dump_cmd)
+        self.assertIn("--size-check off", bwa_dump_cmd)
         self.assertIn("pigz -1 -p 2", bwa_dump_cmd)
         self.assertIn("00_bwa.fq.gz", bwa_dump_cmd)
         self.assertNotIn("bwa mem", bwa_dump_cmd)
@@ -2899,6 +2900,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         self.assertEqual(legacy_plan.fgumi_max_mem_mib, 256)
         self.assertIsNone(legacy_plan.bwa_explicit_batch_bases)
         self.assertEqual(legacy_plan.demux_pigz_threads, 0)
+        self.assertEqual(legacy_plan.fasterq_mem_mb, 100)
 
         fgumi_ids = (
             "P1_C06D1_QGN1_SampleC_SRR13224712",
@@ -2962,6 +2964,7 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertEqual(p.fgumi_max_mem_mib, 2048)
             self.assertEqual(p.bwa_explicit_batch_bases, 40_000_000)
             self.assertGreaterEqual(p.demux_pigz_threads, 2)
+        self.assertEqual(plan_30.fasterq_mem_mb, 2048)
 
         # Verify scaled fgumi steps on real QGN1 / AGL1 manifest entries
         qgn_it = by_id["P1_C06D1_QGN1_SampleC_SRR13224712"]
@@ -2982,6 +2985,7 @@ class TestPlane0Conveyor(unittest.TestCase):
         )
         self.assertIn(f"--pigz-threads {plan_30.demux_pigz_threads}", fg_scaled[0].shell_cmd or "")
         self.assertIn(f"-e {plan_30.dump_threads}", fg_scaled[0].shell_cmd or "")
+        self.assertIn("-m 2048MB --size-check off", fg_scaled[0].shell_cmd or "")
         sort_steps = [s for s in fg_scaled if s.argv and len(s.argv) > 1 and s.argv[1] == "sort"]
         self.assertEqual(len(sort_steps), 6)
         for st in sort_steps:
