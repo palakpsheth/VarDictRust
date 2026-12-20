@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from typing import Any
 import uuid
 
@@ -28,6 +29,8 @@ import pytest
 
 from lib._conveyor import DEFAULT_CACHE_DIR
 from lib.cohort_stager import record_pod_completed, record_pod_harvested
+from lib.drive_archive import RollingUploadLedger
+from lib.oci_always_free_drain import CoordinatedUploadLedger
 from lib.oci_colocated_orchestrator import (
     ALL_COMPUTE_PODS,
     _resolve_plane1_summary_path,
@@ -36,6 +39,7 @@ from lib.oci_colocated_orchestrator import (
 )
 from lib.oci_control_plane import OciCliRunner, OciInfraManifest, OciSpendLedger, PHOENIX_ADS
 from lib.oci_phase1_runner import (
+    WAVE1_CORE_WORKER_SPECS,
     WAVE1_WORKER_SPECS,
     _is_selective_arm_a_satisfied_locally,
     _is_worker_dependency_satisfied,
@@ -45,6 +49,7 @@ from lib.oci_phase1_runner import (
     load_phase1_state,
     save_phase1_state,
     supervise_phase1_once,
+    union_merge_upload_ledgers,
 )
 from lib.resource_governor import CheckpointLedger
 from lib.run_claim_shard import (
@@ -1243,3 +1248,191 @@ def test_sigterm_bootstrap_presave_and_unattached_orphan_reaper(media_tmp: Path)
     assert sig_terminated == ["ocid1.instance.oc1.phx.sigvm"]
     assert sig_vpus == [20, 0]
     assert signal.getsignal(signal.SIGTERM) is prev_handler
+
+
+def test_w00_bulk_drain_override_upload_ledger_sync_and_master_checkpoint_push(media_tmp: Path) -> None:
+    w00_spec = WAVE1_CORE_WORKER_SPECS[0]
+    assert w00_spec.worker_id == "w00_p1_ablator"
+    assert w00_spec.skip_bulk_cram_drain is False
+
+    w00_sh = _render_chain_worker_script(w00_spec, "vardictrust_gdrive", "clinical-v2-study")
+    assert ".rclone_p1ret_" in w00_sh
+    assert "0o600" in w00_sh
+    syn = subprocess.run(["bash", "-n"], input=w00_sh, text=True, capture_output=True, check=False)
+    assert syn.returncode == 0, f"bash -n failed for w00_p1_ablator: {syn.stderr}"
+
+    cache_root = media_tmp / "cache"
+    run_root = cache_root / "runs" / "v1.3.x-baseline"
+    run_root.mkdir(parents=True, exist_ok=True)
+    master_ckpt_p = run_root / "checkpoint_ledger.jsonl"
+    master_ckpt_p.write_text(
+        json.dumps({"pod_id": "P4b", "phase": "COMPLETED", "status": "done"}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    rclone_conf = cache_root / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text('[vardictrust_gdrive]\ntype = drive\ntoken = {"expiry":"2099-01-01T00:00:00Z"}\n', encoding="utf-8")
+
+    infra = _make_phase1_test_infra(media_tmp)
+    save_phase1_state(
+        cache_root / "logs" / "oci_phase1_state.json",
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.heada1",
+                "availability_domain": "JkfB:PHX-AD-1",
+                "shape": "VM.Standard.A1.Flex",
+                "public_ip": "144.24.2.245",
+                "private_ip": "10.42.1.60",
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED", "pods": ["P0"]},
+                "w00_p1_ablator": {
+                    "worker_id": "w00_p1_ablator",
+                    "state": "RUNNING",
+                    "pods": ["P1"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w00vm",
+                    "volume_ocid": "ocid1.volume.oc1.phx.w00vol",
+                    "attachment_ocid": "ocid1.att.oc1.phx.w00att",
+                    "availability_domain": "JkfB:PHX-AD-1",
+                    "public_ip": "129.146.211.20",
+                    "private_ip": "10.42.1.20",
+                    "hourly_usd": 0.150951,
+                    "launched_epoch": 100.0,
+                    "volume_gbs": 1000,
+                },
+                "w01_pilot": {
+                    "worker_id": "w01_pilot",
+                    "state": "RUNNING",
+                    "pods": ["P2", "P3", "P4a"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w01vm",
+                    "volume_ocid": "ocid1.volume.oc1.phx.w01vol",
+                    "attachment_ocid": "ocid1.att.oc1.phx.w01att",
+                    "availability_domain": "JkfB:PHX-AD-1",
+                    "public_ip": "161.153.96.109",
+                    "private_ip": "10.42.1.21",
+                    "hourly_usd": 0.150951,
+                    "launched_epoch": 100.0,
+                    "volume_gbs": 1250,
+                },
+            },
+        },
+    )
+
+    now_ts = time.time()
+    w00_upload_rows = "".join(
+        json.dumps(r, sort_keys=True) + "\n"
+        for r in (
+            {
+                "timestamp": now_ts - 120.0,
+                "item_id": "RUN:v1.3.x-baseline",
+                "remote_path": "vardictrust_gdrive:clinical-v2-study/runs/v1.3.x-baseline",
+                "bytes_uploaded": 7_500_000_000,
+                "tier": 1,
+            },
+            {
+                "timestamp": now_ts - 60.0,
+                "item_id": "P1_C10D1_HG002_MASseq_bam",
+                "remote_path": "vardictrust_gdrive:clinical-v2-study/prestage/a1_cram/C10-D1_HG002_MASseq.bam",
+                "bytes_uploaded": 500_000_000,
+                "tier": 1,
+            },
+        )
+    )
+    oci_calls: list[str] = []
+    w00_terminated = {"done": False}
+    w00_detached = {"done": False}
+    w00_attached_head = {"done": False}
+    copyto_pushes: list[tuple[list[str], str]] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        j = " ".join(cmd)
+        oci_calls.append(j)
+        if "compute instance launch" in j:
+            raise AssertionError(f"Unexpected launch: {j}")
+        if "bv volume delete" in j:
+            raise AssertionError(f"Must NOT delete w00 volume when bulk tail CRAMs need A1 drain: {j}")
+        if "compute instance list" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": []}), "")
+        if "compute instance terminate" in j and "w00vm" in j:
+            w00_terminated["done"] = True
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if "compute instance get" in j and "w00vm" in j:
+            lc = "TERMINATED" if w00_terminated["done"] else "RUNNING"
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": lc}}), "")
+        if "compute instance get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "RUNNING"}}), "")
+        if "volume-attachment list" in j:
+            atts = [] if w00_detached["done"] else [{"id": "ocid1.att.oc1.phx.w00att", "lifecycle-state": "ATTACHED"}]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": atts}), "")
+        if "volume-attachment detach" in j:
+            w00_detached["done"] = True
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if "volume-attachment get" in j:
+            if w00_attached_head["done"] and "headatt" in j:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "ATTACHED"}}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "DETACHED"}}), "")
+        if "volume-attachment attach" in j:
+            w00_attached_head["done"] = True
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"data": {"id": "ocid1.att.oc1.phx.headatt", "lifecycle-state": "ATTACHED"}}), ""
+            )
+        if "bv volume get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "AVAILABLE", "vpus-per-gb": 0}}), "")
+        if "bv volume update" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"id": "ocid1.volume.oc1.phx.w00vol", "vpus-per-gb": 0}}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        j = " ".join(str(c) for c in cmd)
+        if "phase1_worker_status.json" in j:
+            if "129.146.211.20" in j:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"state": "COMPLETED", "drive_archived": True}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"state": "RUNNING"}), "")
+        if "checkpoint_ledger.jsonl" in j and "129.146.211.20" in j:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"pod_id": "P1", "phase": "COMPLETED", "status": "done"}, sort_keys=True) + "\n", ""
+            )
+        if "drive_upload_ledger.jsonl" in j and "129.146.211.20" in j:
+            return subprocess.CompletedProcess(cmd, 0, w00_upload_rows, "")
+        if len(cmd) >= 2 and cmd[1] == "copyto":
+            copyto_pushes.append(([str(c) for c in cmd], Path(str(cmd[-2])).read_text(encoding="utf-8")))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=_fake_oci, dry_run=False),
+        spend_ledger=OciSpendLedger(cache_root / "logs" / "spend.jsonl"),
+        cache_dir=cache_root,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=1,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep["ok"] is True
+    assert "handed_off_same_ad_0vpu:w00_p1_ablator" in rep["actions"]
+    assert not any("bv volume delete" in call for call in oci_calls)
+
+    home_ledger_p = cache_root / "drive_upload_ledger.jsonl"
+    oci_ledger_p = cache_root / "logs" / "oci_upload_ledger.jsonl"
+    assert RollingUploadLedger(home_ledger_p).uploaded_bytes_in_window() == 8_000_000_000
+    assert CoordinatedUploadLedger(oci_ledger_p).local_uploaded_bytes() == 8_000_000_000
+
+    parsed_rows = [json.loads(ln) for ln in w00_upload_rows.splitlines() if ln.strip()]
+    for row in parsed_rows:
+        row["worker_id"] = "w00_p1_ablator"
+    assert union_merge_upload_ledgers(home_ledger_p, parsed_rows) == 0
+    assert union_merge_upload_ledgers(oci_ledger_p, parsed_rows) == 0
+
+    assert len(copyto_pushes) == 1
+    push_cmd, pushed_txt = copyto_pushes[0]
+    assert push_cmd[-1] == "vardictrust_gdrive:clinical-v2-study/runs/v1.3.x-baseline/checkpoint_ledger.jsonl"
+    assert '"pod_id": "P4b"' in pushed_txt
+    assert '"pod_id": "P1"' in pushed_txt
+

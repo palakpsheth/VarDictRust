@@ -32,11 +32,13 @@ import argparse
 from dataclasses import dataclass
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -257,7 +259,7 @@ WAVE1_CORE_WORKER_SPECS: tuple[Phase1WorkerSpec, ...] = (
         preferred_ram_gbs=128,
         target_ocpus=32,
         run_rust_ablator_loo=True,
-        skip_bulk_cram_drain=True,
+        skip_bulk_cram_drain=False,
     ),
     Phase1WorkerSpec(
         worker_id="w01_pilot",
@@ -1757,12 +1759,13 @@ if [ -x "$ABL_BIN" ]; then
 fi
 write_status "RUNNING" "uploading_p1_retained_items_to_drive"
 "$PY" - "$STUDY_CACHE_DIR/config/manifest_oci.json" "$STUDY_CACHE_DIR" "$REMOTE" "$PREFIX" "$RCLONE_CONFIG" {p1_ret_json} <<'PY'
-import json, subprocess, sys
+import json, os, shutil, subprocess, sys
 from pathlib import Path
 mf_p, cache_s, rem, pfx, conf, ids_raw = sys.argv[1:7]
 target_ids = set(json.loads(ids_raw))
 mf = json.loads(Path(mf_p).read_text(encoding="utf-8"))
 prestage = Path(cache_s) / "prestage"
+conf_p = Path(conf)
 for it in mf.get("items") or []:
     if str(it.get("id") or "") not in target_ids:
         continue
@@ -1773,15 +1776,21 @@ for it in mf.get("items") or []:
     for rel in rels:
         src = prestage / rel
         if src.is_file() and src.stat().st_size > 0:
-            subprocess.run(
-                [
-                    "rclone", "copyto", "--config", conf,
-                    "--retries", "1", "--low-level-retries", "2",
-                    "--drive-chunk-size", "64M",
-                    str(src), f"{{rem}}:{{pfx}}/prestage/{{rel}}",
-                ],
-                check=False,
-            )
+            tmp_conf = conf_p.parent / f".rclone_p1ret_{{os.getpid()}}_{{Path(rel).name}}.conf"
+            shutil.copyfile(conf_p, tmp_conf)
+            os.chmod(tmp_conf, 0o600)
+            try:
+                subprocess.run(
+                    [
+                        "rclone", "copyto", "--config", str(tmp_conf),
+                        "--retries", "1", "--low-level-retries", "2",
+                        "--drive-chunk-size", "64M",
+                        str(src), f"{{rem}}:{{pfx}}/prestage/{{rel}}",
+                    ],
+                    check=False,
+                )
+            finally:
+                tmp_conf.unlink(missing_ok=True)
 PY
 """
 
@@ -2924,6 +2933,233 @@ def _pull_and_merge_worker_checkpoint_ledger(
     return union_merge_checkpoint_ledgers(master_ledger, [w_ledger])
 
 
+def _upload_ledger_dedup_key(rec: Mapping[str, Any]) -> tuple[str, float, str, str, int] | None:
+    ts_raw = rec.get("timestamp", 0.0)
+    b_raw = rec.get("bytes_uploaded", 0)
+    if isinstance(ts_raw, bool) or isinstance(b_raw, bool):
+        return None
+    try:
+        ts = float(ts_raw)
+        b = int(b_raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(ts) or math.isinf(ts) or ts <= 0.0 or b <= 0:
+        return None
+    return (
+        str(rec.get("worker_id") or ""),
+        round(ts, 3),
+        str(rec.get("item_id") or ""),
+        str(rec.get("remote_path") or ""),
+        b,
+    )
+
+
+def union_merge_upload_ledgers(
+    target_ledger_path: Path | str,
+    records: Sequence[Mapping[str, Any]],
+) -> int:
+    """
+    Atomically append unseen upload ledger rows into `target_ledger_path` under `fcntl.flock`,
+    deduplicating on `(worker_id, round(timestamp, 3), item_id, remote_path, bytes_uploaded)`,
+    and return newly appended `bytes_uploaded`.
+    """
+    target_p = validate_media_backups_path(target_ledger_path, label="upload_ledger_path")
+    target_p.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = target_p.with_suffix(target_p.suffix + ".lock")
+    fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        seen: set[tuple[str, float, str, str, int]] = set()
+        if target_p.is_file():
+            try:
+                existing_txt = target_p.read_text(encoding="utf-8")
+            except OSError:
+                existing_txt = ""
+            for raw_ln in existing_txt.splitlines():
+                s = raw_ln.strip()
+                if not s:
+                    continue
+                try:
+                    existing_rec = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(existing_rec, Mapping):
+                    k = _upload_ledger_dedup_key(existing_rec)
+                    if k is not None:
+                        seen.add(k)
+
+        to_append: list[dict[str, Any]] = []
+        added_bytes = 0
+        for rec in records:
+            if not isinstance(rec, Mapping):
+                continue
+            k = _upload_ledger_dedup_key(rec)
+            if k is None or k in seen:
+                continue
+            seen.add(k)
+            to_append.append(dict(rec))
+            added_bytes += k[4]
+
+        if to_append:
+            with open(target_p, "a", encoding="utf-8") as fh:
+                for row in to_append:
+                    fh.write(json.dumps(row, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        return added_bytes
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _pull_and_merge_worker_upload_ledger(
+    vm_ip: str,
+    ssh_key_path: Path,
+    worker_id: str,
+    cache_root: Path,
+    *,
+    head_public_ip: str = "",
+    sync_to_head: bool = True,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> int:
+    """Pull worker's `drive_upload_ledger.jsonl` before unmount and merge into home + OCI rolling ledgers."""
+    res = subprocess_runner(
+        [
+            *_ssh_base_cmd(vm_ip, ssh_key_path),
+            f"cat {PHASE1_REMOTE_CACHE_DIR}/drive_upload_ledger.jsonl 2>/dev/null || true",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60.0,
+        check=False,
+    )
+    if int(getattr(res, "returncode", 1)) != 0:
+        return 0
+    txt = (res.stdout or "").strip()
+    if not txt:
+        return 0
+
+    valid_records: list[dict[str, Any]] = []
+    for raw_ln in txt.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        try:
+            parsed = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        stamped = dict(parsed)
+        stamped["worker_id"] = worker_id
+        if _upload_ledger_dedup_key(stamped) is None:
+            continue
+        valid_records.append(stamped)
+
+    if not valid_records:
+        return 0
+
+    w_dir = cache_root / "logs" / "worker_ledgers"
+    w_dir.mkdir(parents=True, exist_ok=True)
+    w_ledger = w_dir / f"{worker_id}.drive_upload_ledger.jsonl"
+    w_ledger.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in valid_records), encoding="utf-8")
+
+    home_ledger_p = cache_root / "drive_upload_ledger.jsonl"
+    oci_ledger_p = cache_root / "logs" / "oci_upload_ledger.jsonl"
+    added_home = union_merge_upload_ledgers(home_ledger_p, valid_records)
+    added_oci = union_merge_upload_ledgers(oci_ledger_p, valid_records)
+    added_bytes = max(added_home, added_oci)
+
+    if added_bytes > 0 and sync_to_head and head_public_ip and home_ledger_p.is_file():
+        remote_peer_dir = f"{PHASE1_REMOTE_CACHE_DIR}/logs/peer_ledgers"
+        remote_peer_dst = f"{remote_peer_dir}/drive_upload_ledger.jsonl"
+        peer_cmd = (
+            "set -euo pipefail; "
+            'tmpf=""; '
+            'trap \'rm -f "${tmpf:-}"\' EXIT; '
+            f"mkdir -p {shlex.quote(remote_peer_dir)}; "
+            "umask 0077; "
+            f'tmpf=$(mktemp {shlex.quote(remote_peer_dir + "/.drive_upload_ledger.jsonl.XXXXXX")}); '
+            'cat > "$tmpf"; '
+            'chmod 0600 "$tmpf"; '
+            f'mv -f "$tmpf" {shlex.quote(remote_peer_dst)}'
+        )
+        try:
+            subprocess_runner(
+                [*_ssh_base_cmd(head_public_ip, ssh_key_path), peer_cmd],
+                input=home_ledger_p.read_text(encoding="utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    return added_bytes
+
+
+def _push_master_checkpoint_ledger_to_drive(
+    cache_root: Path,
+    engine_tag: str,
+    *,
+    remote: str = DEFAULT_RCLONE_REMOTE,
+    remote_prefix: str = DEFAULT_REMOTE_PREFIX,
+    rclone_config: Path | str | None = None,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Push the union-merged master `checkpoint_ledger.jsonl` to Drive via isolated 0600 tmp config."""
+    master_ledger = cache_root / "runs" / engine_tag / "checkpoint_ledger.jsonl"
+    if not master_ledger.is_file() or master_ledger.stat().st_size <= 0:
+        return False
+    conf_p = resolve_rclone_config_path(cache_root, rclone_config)
+    if not conf_p.is_file():
+        return False
+    try:
+        rc_bin = _resolve_rclone_bin()
+    except FileNotFoundError:
+        rc_bin = "rclone"
+    pfx = remote_prefix.strip("/")
+    remote_clean = remote.rstrip(":")
+    remote_target = (
+        f"{remote_clean}:{pfx}/runs/{engine_tag}/checkpoint_ledger.jsonl"
+        if pfx
+        else f"{remote_clean}:runs/{engine_tag}/checkpoint_ledger.jsonl"
+    )
+    tmp_conf = conf_p.parent / f".rclone_ckpt_{os.getpid()}_{secrets.token_hex(4)}.conf"
+    try:
+        shutil.copyfile(conf_p, tmp_conf)
+        os.chmod(tmp_conf, 0o600)
+        res = subprocess_runner(
+            [
+                rc_bin,
+                "copyto",
+                "--config",
+                str(tmp_conf),
+                "--retries",
+                "2",
+                "--low-level-retries",
+                "3",
+                str(master_ledger),
+                remote_target,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120.0,
+            check=False,
+        )
+        return int(getattr(res, "returncode", 1)) == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        tmp_conf.unlink(missing_ok=True)
+
+
 def _probe_retained_items_ready_on_drive(
     item_ids: Sequence[str],
     *,
@@ -3553,6 +3789,15 @@ def supervise_phase1_once(
                     merge_to_master=(not is_scoped_partial),
                     subprocess_runner=subprocess_runner,
                 )
+                if not is_scoped_partial:
+                    _push_master_checkpoint_ledger_to_drive(
+                        cache_root,
+                        engine_tag,
+                        remote=remote,
+                        remote_prefix=remote_prefix,
+                        rclone_config=None,
+                        subprocess_runner=subprocess_runner,
+                    )
                 _sync_remote_dir_to_local(
                     pub_ip,
                     infra.ssh_private_key_path,
@@ -3567,7 +3812,18 @@ def supervise_phase1_once(
                 head_ocid = str(head.get("instance_ocid") or "")
                 w_ad = str(rec.get("availability_domain") or "")
                 w_priv = str(rec.get("private_ip") or "")
-                drive_archived = bool(remote_st.get("drive_archived"))
+                _pull_and_merge_worker_upload_ledger(
+                    pub_ip,
+                    infra.ssh_private_key_path,
+                    wid,
+                    cache_root,
+                    head_public_ip=head_pub,
+                    sync_to_head=(subprocess_runner is subprocess.run and not oci_runner.dry_run),
+                    subprocess_runner=subprocess_runner,
+                )
+                drive_archived = bool(remote_st.get("drive_archived")) and (
+                    done_spec is None or bool(done_spec.skip_bulk_cram_drain)
+                )
 
                 _run_ssh(
                     pub_ip,
