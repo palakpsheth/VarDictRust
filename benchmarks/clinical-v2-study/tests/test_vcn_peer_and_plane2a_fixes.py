@@ -26,13 +26,20 @@ import pytest
 
 from lib._conveyor import DEFAULT_CACHE_DIR
 from lib.oci_colocated_orchestrator import (
+    _resolve_plane1_summary_path,
     build_colocated_pod_execution_plan,
     run_pod_compute_and_harvest_live,
 )
+from lib.oci_control_plane import OciCliRunner, OciInfraManifest, OciSpendLedger, PHOENIX_ADS
 from lib.oci_phase1_runner import (
     WAVE1_WORKER_SPECS,
+    _is_selective_arm_a_satisfied_locally,
+    _is_worker_dependency_satisfied,
     _probe_retained_items_ready_on_drive,
     _render_chain_worker_script,
+    load_phase1_state,
+    save_phase1_state,
+    supervise_phase1_once,
 )
 from lib.resource_governor import CheckpointLedger
 from lib.run_claim_shard import (
@@ -74,6 +81,11 @@ STRONGLOH_T_BAM = (
     / "TumorA.StrongLOH.chr21.bam"
 )
 FA_HG1K = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hg1k.fa"
+HG19_FASTA = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hg19.fa"
+GOLDEN_SIMPLE_VCF = REPO_ROOT / "golden" / "vardict.simple.vcf"
+SAMTOOLS_BIN = str(Path(DEFAULT_CACHE_DIR) / "conda-cli" / "bin" / "samtools")
+BGZIP_BIN = str(Path(DEFAULT_CACHE_DIR) / "conda-cli" / "bin" / "bgzip")
+TABIX_BIN = str(Path(DEFAULT_CACHE_DIR) / "conda-cli" / "bin" / "tabix")
 
 
 @pytest.fixture
@@ -530,3 +542,364 @@ def test_run_claim_shard_subarm_uc_regex_and_static_ref_pileup(media_tmp: Path) 
     assert len(receipt["rendered_pileups"]) == 1
     assert Path(receipt["rendered_pileups"][0]["png_path"]).stat().st_size > 0
     assert Path(receipt["rendered_pileups"][0]["svg_path"]).stat().st_size > 0
+
+
+def _write_real_bgzf_vcf(dst_vcf_gz: Path, *, with_tbi: bool = True) -> Path:
+    """Slice real golden/vardict.simple.vcf into a valid BGZF .vcf.gz (with optional .tbi)."""
+    dst_vcf_gz.parent.mkdir(parents=True, exist_ok=True)
+    plain = dst_vcf_gz.with_suffix(".tmp.vcf")
+    lines: list[str] = []
+    recs = 0
+    for ln in GOLDEN_SIMPLE_VCF.read_text(encoding="utf-8").splitlines(keepends=True):
+        if ln.startswith("#"):
+            lines.append(ln)
+            continue
+        if recs >= 3:
+            break
+        cols = ln.split("\t")
+        cols[0] = "chr1"
+        lines.append("\t".join(cols))
+        recs += 1
+    plain.write_text("".join(lines), encoding="utf-8")
+    with open(dst_vcf_gz, "wb") as out_fh:
+        subprocess.check_call([BGZIP_BIN, "-c", str(plain)], stdout=out_fh)
+    plain.unlink(missing_ok=True)
+    if with_tbi:
+        subprocess.check_call([TABIX_BIN, "-p", "vcf", "-f", str(dst_vcf_gz)])
+    return dst_vcf_gz
+
+
+def test_scoped_arms_summary_isolation_and_unseen_soc_preemption_resume(
+    media_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = media_tmp / "cache"
+    prestage = cache_dir / "prestage"
+    (cache_dir / "cargo-target" / "release").mkdir(parents=True, exist_ok=True)
+    fake_bin = cache_dir / "cargo-target" / "release" / "vardictrust"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    (cache_dir / "logs").mkdir(parents=True, exist_ok=True)
+
+    # Real HG19 reference + SDF + real reheadered COLO829 CRAM pair matching P6a
+    ref_dir = prestage / "static" / "ref"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    ref_fa = ref_dir / "GRCh38.d1.vd1.fa"
+    shutil.copy2(HG19_FASTA, ref_fa)
+    shutil.copy2(Path(f"{HG19_FASTA}.fai"), Path(f"{ref_fa}.fai"))
+    (prestage / "static" / "ref" / "GRCh38.d1.vd1.fa.sdf").mkdir(parents=True, exist_ok=True)
+
+    mf_full = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    colo_pair_ids = {"P6_C03D3_COLO829T_ERR2752450", "P6_C03D3_COLO829R_ERR2752449"}
+    colo_items = [dict(it) for it in mf_full["items"] if str(it.get("id")) in colo_pair_ids]
+    assert len(colo_items) == 2
+    for it in colo_items:
+        cram_p = prestage / str(it["dest"])
+        cram_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(COLO829_S3_BAM, cram_p)
+        Path(f"{cram_p}.crai").write_bytes(b"placeholder_crai")
+    scoped_mf_p = media_tmp / "manifest_p6a_colo.json"
+    scoped_mf_p.write_text(
+        json.dumps({"schema_version": 2, "references": mf_full["references"], "items": colo_items}, indent=2),
+        encoding="utf-8",
+    )
+
+    plan_soc = build_colocated_pod_execution_plan(
+        "P6a",
+        manifest_path=scoped_mf_p,
+        cache_dir=cache_dir,
+        engine_tag="v1.3.x-baseline",
+        vardictrust_bin=fake_bin,
+        include_unseen_soc=True,
+        arms_filter=("Arm_SoC",),
+        unseen_soc_mode="auto-canary",
+    )
+    plan_arm_a = build_colocated_pod_execution_plan(
+        "P6a",
+        manifest_path=scoped_mf_p,
+        cache_dir=cache_dir,
+        engine_tag="v1.3.x-baseline",
+        vardictrust_bin=fake_bin,
+        include_unseen_soc=True,
+        arms_filter=("Arm_A",),
+    )
+    assert plan_soc.arms_filter == ("Arm_SoC",)
+    assert plan_arm_a.arms_filter == ("Arm_A",)
+
+    full_pod_summary = plan_soc.results_dir / "pod_P6a_plane1_summary.json"
+    full_pod_summary.parent.mkdir(parents=True, exist_ok=True)
+    sentinel_payload = {"sentinel": "core_w04_p6_summary_must_stay_intact"}
+    full_pod_summary.write_text(json.dumps(sentinel_payload), encoding="utf-8")
+
+    scoped_soc_summary = _resolve_plane1_summary_path(plan_soc)
+    scoped_arma_summary = _resolve_plane1_summary_path(plan_arm_a)
+    assert scoped_soc_summary != full_pod_summary
+    assert scoped_arma_summary != full_pod_summary
+    assert scoped_soc_summary != scoped_arma_summary
+
+    import lib.oci_colocated_orchestrator as orch
+
+    orig_run = subprocess.run
+    ran_soc_invocations: list[tuple[str, bool]] = []
+    clairs_fail_once = {"armed": True}
+    saw_clean_clairs_workdir: list[bool] = []
+
+    def _fake_subproc_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        c_list = [str(x) for x in cmd]
+        if c_list and c_list[0] == "docker":
+            is_canary = "_canary_chr22" in " ".join(c_list)
+            if "run_deepsomatic" in c_list:
+                ran_soc_invocations.append(("DeepSomatic", is_canary))
+                out_tok = next(tok for tok in c_list if tok.startswith("--output_vcf="))
+                out_vcf = Path(out_tok.split("=", 1)[1])
+                # Intentionally omit .tbi and .stats.json so _ensure_unseen_soc_index_and_stats must supply both!
+                _write_real_bgzf_vcf(out_vcf, with_tbi=False)
+                return subprocess.CompletedProcess(c_list, 0, "", "")
+            if "/opt/bin/run_clairs" in c_list:
+                ran_soc_invocations.append(("ClairS", is_canary))
+                od = Path(c_list[c_list.index("--output_dir") + 1])
+                saw_clean_clairs_workdir.append(not (od / "stale_preempted.part").exists())
+                od.mkdir(parents=True, exist_ok=True)
+                if not is_canary and clairs_fail_once["armed"]:
+                    clairs_fail_once["armed"] = False
+                    (od / "stale_preempted.part").write_text("partial", encoding="utf-8")
+                    return subprocess.CompletedProcess(c_list, 143, "", "simulated preemption mid-ClairS")
+                _write_real_bgzf_vcf(od / "output.vcf.gz", with_tbi=True)
+                return subprocess.CompletedProcess(c_list, 0, "", "")
+        return orig_run(c_list, **kw)
+
+    monkeypatch.setattr(orch.subprocess, "run", _fake_subproc_run)
+    monkeypatch.setattr(orch, "introspect_engine", lambda *a, **kw: type("Caps", (), {"to_json": lambda s: "{}"})())
+    monkeypatch.setattr(
+        orch,
+        "_evaluate_and_extract_unit",
+        lambda ev, **_kw: {"dataset_id": ev.dataset_id, "item_id": ev.item_id, "evaluated_arms": 2},
+    )
+
+    soc_ledger = CheckpointLedger(cache_dir / "runs" / "v1.3.x-baseline" / "soc_w12_ledger.jsonl")
+    # Attempt 1: canary passes, phase2 DeepSomatic passes, phase2 ClairS is preempted (rc=143) leaving stale file
+    with pytest.raises(RuntimeError, match="Arm_SoC_clairs.*exit code 143"):
+        run_pod_compute_and_harvest_live(
+            plan_soc,
+            ledger=soc_ledger,
+            compute_only=True,
+            lock_held=True,
+            spend_ledger=OciSpendLedger(cache_dir / "logs" / "soc_spend.jsonl"),
+        )
+
+    assert len(ran_soc_invocations) == 4  # canary DS + canary CS + phase2 DS + failed phase2 CS
+    ds_out = plan_soc.soc_dir / "C03-D3" / "P6_C03D3_COLO829T_ERR2752450_vs_P6_C03D3_COLO829R_ERR2752449.Arm_SoC_deepsomatic.vcf.gz"
+    ds_stats = plan_soc.stats_dir / "C03-D3" / "P6_C03D3_COLO829T_ERR2752450_vs_P6_C03D3_COLO829R_ERR2752449.Arm_SoC_deepsomatic.stats.json"
+    assert ds_out.is_file() and Path(f"{ds_out}.tbi").is_file()
+    assert ds_stats.is_file() and json.loads(ds_stats.read_text())["arm_id"] == "Arm_SoC_deepsomatic"
+    assert not soc_ledger.is_done("pod:P6a:completed")
+
+    # Attempt 2 (post-preemption resume): skips chr22 canary AND phase2 DeepSomatic; wipes stale clairs_work; runs ONLY ClairS!
+    ran_soc_invocations.clear()
+    saw_clean_clairs_workdir.clear()
+    res = run_pod_compute_and_harvest_live(
+        plan_soc,
+        ledger=soc_ledger,
+        compute_only=True,
+        lock_held=True,
+        spend_ledger=OciSpendLedger(cache_dir / "logs" / "soc_spend.jsonl"),
+    )
+    assert ran_soc_invocations == [("ClairS", False)], f"Expected ONLY phase2 ClairS retry, got {ran_soc_invocations}"
+    assert saw_clean_clairs_workdir == [True], "Stale clairs_work must be wiped before retrying ClairS"
+    cs_out = plan_soc.soc_dir / "C03-D3" / "P6_C03D3_COLO829T_ERR2752450_vs_P6_C03D3_COLO829R_ERR2752449.Arm_SoC_clairs.vcf.gz"
+    cs_stats = plan_soc.stats_dir / "C03-D3" / "P6_C03D3_COLO829T_ERR2752450_vs_P6_C03D3_COLO829R_ERR2752449.Arm_SoC_clairs.stats.json"
+    cs_work = plan_soc.soc_dir / "C03-D3" / "P6_C03D3_COLO829T_ERR2752450_vs_P6_C03D3_COLO829R_ERR2752449.clairs_work"
+    assert cs_out.is_file() and Path(f"{cs_out}.tbi").is_file()
+    assert cs_stats.is_file() and json.loads(cs_stats.read_text())["arm_id"] == "Arm_SoC_clairs"
+    assert not cs_work.exists(), "clairs_work must be removed after ClairS finalization"
+    assert scoped_soc_summary.is_file()
+    assert json.loads(full_pod_summary.read_text(encoding="utf-8")) == sentinel_payload
+    assert res["completed_recorded"] is True
+    assert soc_ledger.is_done("pod:P6a:completed")
+
+
+def test_selective_arm_a_auto_completed_from_core_w07_vcn_unblock_and_ledger_guard(
+    media_tmp: Path,
+) -> None:
+    # 1. Early VCN unblock on w07..w11 once w06_p8a enters plane1_P8a (having finished staging C03-D1)
+    w07_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w07_p8b")
+    assert _is_worker_dependency_satisfied(w07_spec, {"w06_p8a": {"state": "RUNNING"}}) is False
+    assert (
+        _is_worker_dependency_satisfied(
+            w07_spec,
+            {
+                "w06_p8a": {
+                    "state": "RUNNING",
+                    "private_ip": "10.42.1.79",
+                    "remote_status": {"state": "RUNNING", "detail": "plane0_P8a"},
+                }
+            },
+        )
+        is False
+    )
+    assert (
+        _is_worker_dependency_satisfied(
+            w07_spec,
+            {
+                "w06_p8a": {
+                    "state": "RUNNING",
+                    "private_ip": "10.42.1.79",
+                    "remote_status": {"state": "RUNNING", "detail": "plane1_P8a"},
+                }
+            },
+        )
+        is True
+    )
+
+    # 2. _is_selective_arm_a_satisfied_locally + supervise_phase1_once auto-completes satisfied w18/w20 at $0.00
+    cache_root = media_tmp / "sup_cache"
+    (cache_root / "logs").mkdir(parents=True, exist_ok=True)
+    rclone_conf = cache_root / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text('[vardictrust_gdrive]\ntype = drive\ntoken = {"expiry":"2099-01-01T00:00:00Z"}\n', encoding="utf-8")
+
+    engine_tag = "v1.3.x-baseline"
+    run_root = cache_root / "runs" / engine_tag
+
+    def _seed_arm_a(ds_id: str, stem: str, shards: int) -> None:
+        _write_real_bgzf_vcf(run_root / "calls" / ds_id / f"{stem}.Arm_A.vcf.gz", with_tbi=True)
+        st_p = run_root / "stats" / ds_id / f"{stem}.Arm_A.stats.json"
+        st_p.parent.mkdir(parents=True, exist_ok=True)
+        st_p.write_text(json.dumps({"shard_count": shards, "cpu_seconds": 100.0}), encoding="utf-8")
+        res_p = run_root / "results" / ds_id.split("-")[0] / f"{ds_id}.{stem}.Arm_A.summary.tsv"
+        res_p.parent.mkdir(parents=True, exist_ok=True)
+        res_p.write_text("comparison\tmetric_f1\nGT\t0.95\n", encoding="utf-8")
+
+    _seed_arm_a("C08-D4", "P3_C08D4_HG002_2x250_bam", 22)
+    _seed_arm_a("C03-D2", "P5_C03D2_HCC1395_WGS_IL_T_1_vs_P5_C03D2_HCC1395_WGS_IL_N_1", 22)
+    _seed_arm_a("C03-D1", "P8_C03D1_HG008_BCM_ILMN_T_195x_vs_P8_C03D1_HG008_BCM_ILMN_N_D_169x", 3)
+
+    w18_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w18_arma_c08d4")
+    w19_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w19_arma_c03d1")
+    w20_spec = next(s for s in WAVE1_WORKER_SPECS if s.worker_id == "w20_arma_c03d2")
+    assert _is_selective_arm_a_satisfied_locally(w18_spec, cache_root, engine_tag) is True
+    assert _is_selective_arm_a_satisfied_locally(w20_spec, cache_root, engine_tag) is True
+    assert _is_selective_arm_a_satisfied_locally(w19_spec, cache_root, engine_tag) is False
+
+    # 3. Also verify partial scoped worker (w12_soc_colo829_ilmn) does NOT merge P6a COMPLETED into master ledger
+    ssh_priv = media_tmp / "oci_vm_ed25519"
+    ssh_priv.write_text("dummy\n", encoding="utf-8")
+    ssh_priv.chmod(0o600)
+    ssh_pub = media_tmp / "oci_vm_ed25519.pub"
+    ssh_pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host\n", encoding="utf-8")
+    infra = OciInfraManifest(
+        tenancy_name="paul62285",
+        tenancy_ocid="ocid1.tenancy.oc1..t",
+        user_ocid="ocid1.user.oc1..u",
+        region="us-phoenix-1",
+        availability_domains=PHOENIX_ADS,
+        compartment_ocid="ocid1.compartment.oc1..c",
+        vcn_ocid="ocid1.vcn.oc1..v",
+        public_subnet_ocid="ocid1.subnet.oc1..s",
+        budget_ocid="ocid1.budget.oc1..b",
+        ssh_public_key_path=ssh_pub,
+        ssh_private_key_path=ssh_priv,
+        vcn_cidr="10.42.0.0/16",
+        x86_64_image_ocid="ocid1.image.oc1.phx.x86",
+        aarch64_image_ocid="ocid1.image.oc1.phx.arm",
+    )
+
+    workers_init: dict[str, Any] = {"p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED", "pods": ["P0"]}}
+    for sp in WAVE1_WORKER_SPECS:
+        if not sp.restore_only:
+            workers_init[sp.worker_id] = {"worker_id": sp.worker_id, "state": "HANDED_OFF", "pods": list(sp.pods)}
+    workers_init["w12_soc_colo829_ilmn"] = {
+        "worker_id": "w12_soc_colo829_ilmn",
+        "state": "RUNNING",
+        "pods": ["P6a"],
+        "instance_ocid": "ocid1.instance.oc1.phx.w12",
+        "volume_ocid": "ocid1.volume.oc1.phx.v12",
+        "attachment_ocid": "ocid1.att.oc1.phx.a12",
+        "availability_domain": "JkfB:PHX-AD-2",
+        "public_ip": "144.24.9.12",
+        "private_ip": "10.42.1.12",
+        "hourly_usd": 0.5,
+        "launched_epoch": 100.0,
+        "volume_gbs": 350,
+    }
+    workers_init["w13_soc_colo829_hifi"] = {
+        "worker_id": "w13_soc_colo829_hifi",
+        "state": "RUNNING",
+        "pods": ["P6a"],
+        "instance_ocid": "ocid1.instance.oc1.phx.w13",
+        "volume_ocid": "ocid1.volume.oc1.phx.v13",
+        "public_ip": "144.24.9.13",
+        "private_ip": "10.42.1.13",
+        "hourly_usd": 0.5,
+        "launched_epoch": 100.0,
+        "volume_gbs": 350,
+    }
+    save_phase1_state(
+        cache_root / "logs" / "oci_phase1_state.json",
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "head": {"instance_ocid": "ocid1.instance.oc1.phx.head", "availability_domain": "JkfB:PHX-AD-1", "shape": "VM.Standard.A1.Flex"},
+            "workers": workers_init,
+        },
+    )
+
+    w12_terminated = {"done": False}
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        j = " ".join(cmd)
+        if "compute instance launch" in j:
+            raise AssertionError(f"Must not launch any new VM at max_parallel_spot_workers=1: {j}")
+        if "compute instance list" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": []}), "")
+        if "compute instance terminate" in j and "w12" in j:
+            w12_terminated["done"] = True
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if "compute instance get" in j and "w12" in j:
+            st_lc = "TERMINATED" if w12_terminated["done"] else "RUNNING"
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": st_lc}}), "")
+        if "compute instance get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "RUNNING"}}), "")
+        if "volume-attachment get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "DETACHED"}}), "")
+        if "bv volume get" in j:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        j = " ".join(str(c) for c in cmd)
+        if "phase1_worker_status.json" in j:
+            if "144.24.9.12" in j:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"state": "COMPLETED", "drive_archived": True}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"state": "RUNNING"}), "")
+        if "checkpoint_ledger.jsonl" in j and "144.24.9.12" in j:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"pod_id": "P6a", "phase": "COMPLETED", "status": "DONE"}) + "\n", ""
+            )
+        if "lsjson" in j:
+            return subprocess.CompletedProcess(cmd, 1, "", "object not found")
+        return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=_fake_oci, dry_run=False),
+        spend_ledger=OciSpendLedger(cache_root / "logs" / "spend.jsonl"),
+        cache_dir=cache_root,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=1,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep["ok"] is True
+    assert "completed_selective_arm_a_from_core:w18_arma_c08d4" in rep["actions"]
+    assert "completed_selective_arm_a_from_core:w20_arma_c03d2" in rep["actions"]
+    st_after = load_phase1_state(cache_root / "logs" / "oci_phase1_state.json")
+    assert st_after["workers"]["w18_arma_c08d4"]["state"] == "COMPLETED"
+    assert st_after["workers"]["w18_arma_c08d4"]["hourly_usd"] == 0.0
+    assert st_after["workers"]["w20_arma_c03d2"]["state"] == "COMPLETED"
+    assert "w19_arma_c03d1" not in st_after["workers"]
+    assert (cache_root / "logs" / "worker_ledgers" / "w12_soc_colo829_ilmn.checkpoint_ledger.jsonl").is_file()
+    master_ledger_p = run_root / "checkpoint_ledger.jsonl"
+    assert not master_ledger_p.exists() or "P6a" not in master_ledger_p.read_text(encoding="utf-8")

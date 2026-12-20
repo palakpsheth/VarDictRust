@@ -3460,8 +3460,30 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertEqual(local_plan.mem_gib, 12)
             self.assertEqual(local_plan.align_threads, 4)
 
-        # 2. Cloud burst auto-scales to os.cpu_count() & MemTotal
+        # 2. Cloud burst auto-scales to os.cpu_count() & MemTotal and unthrottles QoS even without minimal_mode_active
+        oci_fail_open_snap = self.mod.probe_media_qos_snapshot(
+            state_paths=(),
+            minimal_mode_paths=(),
+            lock_names=(),
+            now_dt=datetime.datetime(2026, 12, 19, 12, 0, 0),
+            loadavg_fn=lambda: 0.0,
+        )
+        self.assertFalse(oci_fail_open_snap.minimal_mode_active)
+        self.assertFalse(oci_fail_open_snap.state_fresh)
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            idle_budget = self.mod.solve_study_network_qos(oci_fail_open_snap)
+            self.assertEqual(idle_budget.tier, "normal_idle")
+            self.assertEqual(idle_budget.download_mb_s, 25)
+            self.assertEqual(idle_budget.max_connections, 4)
+
         with mock.patch.dict(os.environ, {"VARDICTRUST_CLOUD_BURST": "1"}, clear=False):
+            cloud_budget = self.mod.solve_study_network_qos(oci_fail_open_snap)
+            self.assertEqual(cloud_budget.tier, "minimal_sprint")
+            self.assertEqual(cloud_budget.download_mb_s, 500)
+            self.assertEqual(cloud_budget.max_connections, 8)
+            self.assertEqual(cloud_budget.samtools_threads, 8)
+            self.assertEqual(cloud_budget.rclone_bwlimit, "off")
+            self.assertEqual(cloud_budget.reason, "cloud_burst_unthrottled")
             with mock.patch.object(self.mod.os, "cpu_count", return_value=16), mock.patch.object(
                 self.mod, "read_mem_total_gib", return_value=64
             ):

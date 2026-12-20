@@ -2777,6 +2777,7 @@ def _pull_and_merge_worker_checkpoint_ledger(
     cache_root: Path,
     engine_tag: str,
     *,
+    merge_to_master: bool = True,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int:
     res = subprocess_runner(
@@ -2797,6 +2798,8 @@ def _pull_and_merge_worker_checkpoint_ledger(
     w_dir.mkdir(parents=True, exist_ok=True)
     w_ledger = w_dir / f"{worker_id}.checkpoint_ledger.jsonl"
     w_ledger.write_text(txt + "\n", encoding="utf-8")
+    if not merge_to_master:
+        return len([ln for ln in txt.splitlines() if ln.strip()])
     master_ledger = cache_root / "runs" / engine_tag / "checkpoint_ledger.jsonl"
     return union_merge_checkpoint_ledgers(master_ledger, [w_ledger])
 
@@ -2911,6 +2914,55 @@ def _probe_retained_items_ready_on_drive(
     return True
 
 
+def _is_selective_arm_a_satisfied_locally(
+    spec: Phase1WorkerSpec,
+    cache_root: Path,
+    engine_tag: str,
+) -> bool:
+    """
+    Return True iff a selective full-autosome `Arm_A` dataset (`w18..w22`) already has
+    a verified 22-autosome `.Arm_A.vcf.gz`, `.tbi`, `shard_count >= 22` `.stats.json`,
+    and `.summary.tsv` synced onto `cache_root` by its prerequisite Core worker.
+    """
+    ds_id = str(spec.selective_arm_a_dataset or "").strip()
+    ret_ids = tuple(spec.restore_retained_item_ids or ())
+    if not ds_id or not ret_ids:
+        return False
+    if ds_id == "C08-D4":
+        unit_stem = ret_ids[0]
+    elif len(ret_ids) >= 2:
+        unit_stem = f"{ret_ids[0]}_vs_{ret_ids[1]}"
+    else:
+        return False
+
+    run_root = cache_root / "runs" / engine_tag
+    vcf_p = run_root / "calls" / ds_id / f"{unit_stem}.Arm_A.vcf.gz"
+    tbi_p = Path(f"{vcf_p}.tbi")
+    stats_p = run_root / "stats" / ds_id / f"{unit_stem}.Arm_A.stats.json"
+    results_dir = run_root / "results"
+    try:
+        if not (vcf_p.is_file() and vcf_p.stat().st_size >= 28):
+            return False
+        with open(vcf_p, "rb") as fh:
+            if fh.read(2) != b"\x1f\x8b":
+                return False
+        if not (tbi_p.is_file() and tbi_p.stat().st_size > 0):
+            return False
+        if not (stats_p.is_file() and stats_p.stat().st_size > 2):
+            return False
+        stats_obj = json.loads(stats_p.read_text(encoding="utf-8"))
+        if not isinstance(stats_obj, Mapping) or int(stats_obj.get("shard_count") or 0) < 22:
+            return False
+        if not results_dir.is_dir():
+            return False
+        summary_matches = list(results_dir.glob(f"*/{ds_id}.{unit_stem}.Arm_A.summary.tsv"))
+        if not any(p.is_file() and p.stat().st_size > 0 for p in summary_matches):
+            return False
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
 def _is_worker_dependency_satisfied(
     spec: Phase1WorkerSpec,
     workers: Mapping[str, Mapping[str, Any]],
@@ -2928,8 +2980,12 @@ def _is_worker_dependency_satisfied(
             if dep_st == "FAILED":
                 continue
             rem = dep_rec.get("remote_status")
-            if isinstance(rem, Mapping) and rem.get("c03d1_anchor_uploaded"):
-                continue
+            if isinstance(rem, Mapping):
+                if rem.get("c03d1_anchor_uploaded"):
+                    continue
+                rem_detail = str(rem.get("detail") or "").strip()
+                if dep_rec.get("private_ip") and rem_detail.startswith(("plane1_", "archiving_")):
+                    continue
         return False
     if spec.restore_only and spec.restore_retained_item_ids and drive_item_probe_fn is not None:
         return bool(drive_item_probe_fn(spec.restore_retained_item_ids))
@@ -3263,12 +3319,17 @@ def supervise_phase1_once(
                     excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
                     subprocess_runner=subprocess_runner,
                 )
+                done_spec = spec_by_id.get(wid)
+                is_scoped_partial = bool(
+                    done_spec is not None and done_spec.restore_only and done_spec.arms_filter
+                )
                 _pull_and_merge_worker_checkpoint_ledger(
                     pub_ip,
                     infra.ssh_private_key_path,
                     wid,
                     cache_root,
                     engine_tag,
+                    merge_to_master=(not is_scoped_partial),
                     subprocess_runner=subprocess_runner,
                 )
                 _sync_remote_dir_to_local(
@@ -3394,9 +3455,30 @@ def supervise_phase1_once(
                     actions.append(f"handed_off_parked_0vpu:{wid}")
                 save_phase1_state(state_path, state)
 
-    # 2. If Wave-0 p0_bootstrap is COMPLETED, fan out up to `max_workers` parallel Preemptible Wave-1 workers
-    #    respecting `depends_on`, Drive readiness for `restore_only` CRAMs, dynamic `head_ad` co-location, and halt guards.
+    # 2. If Wave-0 p0_bootstrap is COMPLETED, first record zero-VM selective Arm_A completions
+    #    satisfied locally by Core workers (even at max_workers), then fan out up to `max_workers`
+    #    parallel Preemptible Wave-1 workers respecting `depends_on`, Drive readiness, `head_ad` co-location, and halt guards.
     p0_rec = workers.get("p0_bootstrap")
+    if isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
+        for wspec in WAVE1_WORKER_SPECS:
+            if wspec.worker_id in workers:
+                continue
+            if not _is_worker_dependency_satisfied(wspec, workers):
+                continue
+            if wspec.selective_arm_a_dataset and _is_selective_arm_a_satisfied_locally(
+                wspec, cache_root, engine_tag
+            ):
+                workers[wspec.worker_id] = {
+                    "worker_id": wspec.worker_id,
+                    "state": "COMPLETED",
+                    "pods": list(wspec.pods),
+                    "hourly_usd": 0.0,
+                    "preemptible": True,
+                    "detail": f"satisfied_by_core_worker:{wspec.selective_arm_a_dataset}",
+                    "updated_epoch": round(now_wall, 2),
+                }
+                actions.append(f"completed_selective_arm_a_from_core:{wspec.worker_id}")
+                save_phase1_state(state_path, state)
     if spawns_allowed and not _is_emergency_halt_active(cache_root) and isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
         eff_drive_probe_fn = drive_item_probe_fn
         if eff_drive_probe_fn is None:

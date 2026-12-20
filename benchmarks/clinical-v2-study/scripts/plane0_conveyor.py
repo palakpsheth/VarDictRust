@@ -1008,21 +1008,22 @@ def solve_study_network_qos(snap: MediaQoSSnapshot) -> StudyNetworkQoSBudget:
             reason="+".join(tv_lan_reasons),
         )
 
+    if _is_truthy_env(os.environ.get("VARDICTRUST_CLOUD_BURST")):
+        return StudyNetworkQoSBudget(
+            tier="minimal_sprint",
+            download_mb_s=500,
+            upload_kib_s=524288,
+            rclone_bwlimit="off",
+            max_connections=8,
+            rclone_transfers=4,
+            rclone_checkers=8,
+            rclone_tpslimit=4.0,
+            samtools_threads=8,
+            defer_heavy_io=False,
+            reason="cloud_burst_unthrottled",
+        )
+
     if snap.minimal_mode_active:
-        if os.environ.get("VARDICTRUST_CLOUD_BURST") == "1":
-            return StudyNetworkQoSBudget(
-                tier="minimal_sprint",
-                download_mb_s=500,
-                upload_kib_s=524288,
-                rclone_bwlimit="off",
-                max_connections=8,
-                rclone_transfers=4,
-                rclone_checkers=8,
-                rclone_tpslimit=4.0,
-                samtools_threads=8,
-                defer_heavy_io=False,
-                reason="cloud_burst_unthrottled",
-            )
         return StudyNetworkQoSBudget(
             tier="minimal_sprint",
             download_mb_s=50,

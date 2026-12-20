@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 from dataclasses import dataclass, field
+import hashlib
 import ipaddress
 import json
 import math
@@ -447,6 +448,7 @@ class ColocatedPodExecutionPlan:
     baseline_results_dir: Path | None = None
     evaluation_units: tuple[EvaluationUnitSpec, ...] = ()
     required_retained_item_ids: tuple[str, ...] = ()
+    arms_filter: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1664,13 +1666,16 @@ def build_colocated_pod_execution_plan(
                 )
 
     soc_requested_by_filter = True
+    arms_filter_tuple: tuple[str, ...] | None = None
     if arms_filter is not None:
         raw_tokens = (
             [t.strip() for t in arms_filter.split(",")]
             if isinstance(arms_filter, str)
             else [str(t).strip() for t in arms_filter]
         )
-        soc_requested_by_filter = any(t == "Arm_SoC" or t.startswith("Arm_SoC_") for t in raw_tokens)
+        clean_tokens = tuple(t for t in raw_tokens if t)
+        arms_filter_tuple = clean_tokens or None
+        soc_requested_by_filter = any(t == "Arm_SoC" or t.startswith("Arm_SoC_") for t in clean_tokens)
 
     unseen_soc_enabled = bool(include_unseen_soc and pod_id in UNSEEN_SOC_PODS and soc_requested_by_filter)
     unseen_soc_invocations = (
@@ -1801,6 +1806,7 @@ def build_colocated_pod_execution_plan(
         baseline_results_dir=base_res_p,
         evaluation_units=evaluation_units,
         required_retained_item_ids=tuple(required_retained_ids),
+        arms_filter=arms_filter_tuple,
     )
 
 
@@ -1961,13 +1967,28 @@ def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
                 csi_p = Path(f"{out_p}.csi")
                 if not (csi_p.is_file() and csi_p.stat().st_size > 0):
                     return False
-            elif "--tbi" in inv.argv or "--index" in inv.argv or bool(inv.contig_shards):
+            elif (
+                "--tbi" in inv.argv
+                or "--index" in inv.argv
+                or bool(inv.contig_shards)
+                or inv.mode == "soc_unseen_oci"
+            ):
                 tbi_p = Path(f"{out_p}.tbi")
                 if not (tbi_p.is_file() and tbi_p.stat().st_size > 0):
                     return False
     except (OSError, ValueError):
         return False
     return True
+
+
+def _resolve_plane1_summary_path(plan: ColocatedPodExecutionPlan) -> Path:
+    """Isolate scoped `--arms` receipts so partial workers never overwrite full-pod summaries."""
+    if plan.arms_filter is None:
+        return plan.results_dir / f"pod_{plan.pod_id}_plane1_summary.json"
+    arms_slug = "_".join(re.sub(r"[^A-Za-z0-9]+", "", a) for a in plan.arms_filter) or "scoped"
+    items_joined = ",".join(sorted(str(it.get("id") or "") for it in plan.pod_items))
+    items_sha8 = hashlib.sha256(items_joined.encode("utf-8")).hexdigest()[:8]
+    return plan.results_dir / f"pod_{plan.pod_id}_scoped_{arms_slug}_{items_sha8}_plane1_summary.json"
 
 
 def _intersect_bed_files(a_bed: Path, b_bed: Path, dst_bed: Path) -> Path:
@@ -2178,6 +2199,16 @@ def _merge_wgs_shard_stats_json(
     return merged
 
 
+def _cleanup_clairs_work_dir(work_dir: Path, parent_dir: Path) -> None:
+    try:
+        resolved_wd = work_dir.resolve()
+        resolved_parent = parent_dir.resolve()
+        if resolved_wd != resolved_parent and resolved_wd.is_relative_to(resolved_parent) and work_dir.exists():
+            shutil.rmtree(work_dir, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _finalize_clairs_output(
     soc_inv: ArmInvocation,
     *,
@@ -2189,15 +2220,21 @@ def _finalize_clairs_output(
     cs_out.parent.mkdir(parents=True, exist_ok=True)
     tabix_bin = shutil.which("tabix", path=env.get("PATH")) or "tabix"
     bcftools_bin = shutil.which("bcftools", path=env.get("PATH")) or "bcftools"
+    work_dir = (
+        Path(soc_inv.argv[soc_inv.argv.index("--output_dir") + 1])
+        if "--output_dir" in soc_inv.argv
+        else None
+    )
 
     if cs_out.is_file():
         if not Path(f"{cs_out}.tbi").is_file():
             runner([tabix_bin, "-p", "vcf", "-f", str(cs_out)], env=dict(env), capture_output=True, text=True, check=False)
+        if work_dir is not None and Path(f"{cs_out}.tbi").is_file():
+            _cleanup_clairs_work_dir(work_dir, cs_out.parent)
         return cs_out
 
-    if "--output_dir" not in soc_inv.argv:
+    if work_dir is None:
         return cs_out
-    work_dir = Path(soc_inv.argv[soc_inv.argv.index("--output_dir") + 1])
     merged_cand = work_dir / "output.vcf.gz"
     if not merged_cand.is_file():
         split_vcfs = [p for p in (work_dir / "snv.vcf.gz", work_dir / "indel.vcf.gz") if p.is_file()]
@@ -2220,7 +2257,54 @@ def _finalize_clairs_output(
         os.replace(merged_cand, cs_out)
         if cand_tbi.is_file():
             os.replace(cand_tbi, Path(f"{cs_out}.tbi"))
+        if cs_out.is_file() and Path(f"{cs_out}.tbi").is_file():
+            _cleanup_clairs_work_dir(work_dir, cs_out.parent)
     return cs_out
+
+
+def _ensure_unseen_soc_index_and_stats(
+    soc_inv: ArmInvocation,
+    wall_sec: float,
+    *,
+    env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    """Ensure unseen SoC VCF output has a `.tbi` index and atomic `.stats.json` completion receipt."""
+    if not soc_inv.out_path.is_file():
+        return
+    if soc_inv.out_path.name.endswith((".vcf.gz", ".bgz")):
+        tbi_p = Path(f"{soc_inv.out_path}.tbi")
+        if not (tbi_p.is_file() and tbi_p.stat().st_size > 0):
+            tabix_bin = shutil.which("tabix", path=env.get("PATH")) or "tabix"
+            proc = runner(
+                [tabix_bin, "-p", "vcf", "-f", str(soc_inv.out_path)],
+                env=dict(env),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if int(proc.returncode) != 0 or not (tbi_p.is_file() and tbi_p.stat().st_size > 0):
+                raise RuntimeError(
+                    f"tabix failed on unseen SoC VCF {soc_inv.out_path} (rc={proc.returncode}): "
+                    f"{(proc.stderr or '')[-300:]}"
+                )
+    stats_p = soc_inv.stats_json_path
+    if not (stats_p.is_file() and stats_p.stat().st_size > 2):
+        stats_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "arm_id": soc_inv.arm_id,
+            "dataset_id": soc_inv.dataset_id,
+            "item_id": soc_inv.item_id,
+            "mode": soc_inv.mode,
+            "wall_seconds": round(float(wall_sec), 3),
+            "exceptions_caught": 0,
+        }
+        tmp = stats_p.with_name(f".{stats_p.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        try:
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, stats_p)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _ensure_autosome_eval_bed(
@@ -2677,6 +2761,7 @@ def run_pod_compute_and_harvest_live(
     eval_runner = eval_subprocess_runner or subprocess.run
 
     last_arm_stderr: dict[tuple[str, str, str | None], str] = {}
+    arm_wall_sec: dict[tuple[str, str, str | None], float] = {}
 
     def _default_arm_runner(inv: ArmInvocation) -> int:
         if _is_arm_invocation_complete(inv):
@@ -2687,7 +2772,12 @@ def run_pod_compute_and_harvest_live(
             return 0
         inv.out_path.parent.mkdir(parents=True, exist_ok=True)
         inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        if inv.arm_id == "Arm_SoC_clairs" and "--output_dir" in inv.argv:
+            cs_wd = Path(inv.argv[inv.argv.index("--output_dir") + 1])
+            _cleanup_clairs_work_dir(cs_wd, plan.soc_dir)
+        t_arm0 = time.monotonic()
         proc = subprocess.run(inv.argv, env=tool_env, capture_output=True, text=True, check=False)
+        arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = round(max(0.0, time.monotonic() - t_arm0), 3)
         rc = int(proc.returncode)
         if rc != 0 and not inv.expected_unsupported:
             tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
@@ -2705,7 +2795,7 @@ def run_pod_compute_and_harvest_live(
     executed_unseen_soc = 0
     unseen_soc_canary_receipt: dict[str, Any] | None = None
     eval_receipts: list[dict[str, Any]] = []
-    summary_path = plan.results_dir / f"pod_{plan.pod_id}_plane1_summary.json"
+    summary_path = _resolve_plane1_summary_path(plan)
 
     if (
         not harvest_only
@@ -2856,33 +2946,96 @@ def run_pod_compute_and_harvest_live(
                     references=plan.remapped_references,
                     unseen_soc_mode="canary_chr22",
                 )[:2]
-                t_c0 = time.monotonic()
-                for c_inv in canary_invs:
-                    rc = int(exec_fn(c_inv))
-                    executed_unseen_soc += 1
-                    if rc != 0:
-                        raise RuntimeError(
-                            f"Pod {plan.pod_id} chr22 canary {c_inv.arm_id!r} ({c_inv.item_id}) failed (rc={rc})"
+                pair_slug = (
+                    re.sub(r"[^A-Za-z0-9._-]+", "_", canary_invs[0].item_id)
+                    if canary_invs
+                    else plan.pod_id
+                )
+                scoped_canary_path = plan.results_dir / f"pod_{plan.pod_id}_{pair_slug}_unseen_soc_canary.json"
+                legacy_canary_path = plan.results_dir / f"pod_{plan.pod_id}_unseen_soc_canary.json"
+
+                cached_decision: dict[str, Any] | None = None
+                if arm_runner is None and scoped_canary_path.is_file():
+                    try:
+                        loaded_c = json.loads(scoped_canary_path.read_text(encoding="utf-8"))
+                        if (
+                            isinstance(loaded_c, Mapping)
+                            and loaded_c.get("selected_mode") in ("full_autosome_oci", "stratum_320mb_oci")
+                        ):
+                            cached_decision = dict(loaded_c)
+                    except (OSError, ValueError):
+                        cached_decision = None
+
+                if cached_decision is not None:
+                    print(
+                        f"[unseen_soc] RESUME-SKIP chr22 canary pod={plan.pod_id} pair={pair_slug} "
+                        f"selected_mode={cached_decision['selected_mode']}",
+                        flush=True,
+                    )
+                    unseen_soc_canary_receipt = cached_decision
+                    selected_canary_mode = str(cached_decision["selected_mode"])
+                else:
+                    t_c0 = time.monotonic()
+                    for c_inv in canary_invs:
+                        t_c_inv0 = time.monotonic()
+                        rc = int(exec_fn(c_inv))
+                        executed_unseen_soc += 1
+                        if rc != 0:
+                            raise RuntimeError(
+                                f"Pod {plan.pod_id} chr22 canary {c_inv.arm_id!r} ({c_inv.item_id}) failed (rc={rc})"
+                            )
+                        if c_inv.arm_id == "Arm_SoC_clairs":
+                            _finalize_clairs_output(c_inv, env=tool_env, runner=eval_runner)
+                        measured_c_wall = arm_wall_sec.get(
+                            (c_inv.arm_id, c_inv.item_id, c_inv.contig),
+                            round(max(0.0, time.monotonic() - t_c_inv0), 3),
                         )
-                    if c_inv.arm_id == "Arm_SoC_clairs":
-                        _finalize_clairs_output(c_inv, env=tool_env, runner=eval_runner)
-                chr22_elapsed = max(0.001, time.monotonic() - t_c0)
-                eff_spend_ledger = (
-                    spend_ledger
-                    if spend_ledger is not None
-                    else OciSpendLedger(study_root / "logs" / "oci_spend_ledger.jsonl")
-                )
-                decision = evaluate_unseen_soc_chr22_canary(
-                    chr22_elapsed_sec=chr22_elapsed,
-                    vm_hourly_usd=vm_hourly_usd,
-                    pair_count=6,
-                    spend_ledger=eff_spend_ledger,
-                )
-                unseen_soc_canary_receipt = decision.to_dict()
-                (plan.results_dir / f"pod_{plan.pod_id}_unseen_soc_canary.json").write_text(
-                    json.dumps(unseen_soc_canary_receipt, indent=2, sort_keys=True) + "\n",
-                    encoding="utf-8",
-                )
+                        _ensure_unseen_soc_index_and_stats(
+                            c_inv,
+                            measured_c_wall,
+                            env=tool_env,
+                            runner=eval_runner,
+                        )
+                    wall_sum = 0.0
+                    for c_inv in canary_invs:
+                        try:
+                            st_obj = json.loads(c_inv.stats_json_path.read_text(encoding="utf-8"))
+                            wall_sum += float(st_obj.get("wall_seconds") or 0.0)
+                        except (OSError, ValueError, TypeError):
+                            pass
+                    chr22_elapsed = max(0.001, wall_sum, time.monotonic() - t_c0)
+                    eff_spend_ledger = (
+                        spend_ledger
+                        if spend_ledger is not None
+                        else OciSpendLedger(study_root / "logs" / "oci_spend_ledger.jsonl")
+                    )
+                    decision = evaluate_unseen_soc_chr22_canary(
+                        chr22_elapsed_sec=chr22_elapsed,
+                        vm_hourly_usd=vm_hourly_usd,
+                        pair_count=6,
+                        spend_ledger=eff_spend_ledger,
+                    )
+                    unseen_soc_canary_receipt = decision.to_dict()
+                    selected_canary_mode = decision.selected_mode
+                    canary_json_txt = json.dumps(unseen_soc_canary_receipt, indent=2, sort_keys=True) + "\n"
+                    scoped_tmp = scoped_canary_path.with_name(
+                        f".{scoped_canary_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+                    )
+                    try:
+                        scoped_tmp.write_text(canary_json_txt, encoding="utf-8")
+                        os.replace(scoped_tmp, scoped_canary_path)
+                    finally:
+                        scoped_tmp.unlink(missing_ok=True)
+                    if plan.arms_filter is None or not legacy_canary_path.is_file():
+                        leg_tmp = legacy_canary_path.with_name(
+                            f".{legacy_canary_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+                        )
+                        try:
+                            leg_tmp.write_text(canary_json_txt, encoding="utf-8")
+                            os.replace(leg_tmp, legacy_canary_path)
+                        finally:
+                            leg_tmp.unlink(missing_ok=True)
+
                 phase2_invs = _build_unseen_soc_invocations_for_pod(
                     plan.pod_id,
                     manifest_items=all_mf_items,
@@ -2890,7 +3043,7 @@ def run_pod_compute_and_harvest_live(
                     soc_dir=plan.soc_dir,
                     stats_dir=plan.stats_dir,
                     references=plan.remapped_references,
-                    unseen_soc_mode=decision.selected_mode,
+                    unseen_soc_mode=selected_canary_mode,  # type: ignore[arg-type]
                 )
             elif unseen_soc_mode is not None and unseen_soc_mode != plan.unseen_soc_mode:
                 phase2_invs = _build_unseen_soc_invocations_for_pod(
@@ -2908,6 +3061,7 @@ def run_pod_compute_and_harvest_live(
             for soc_inv in phase2_invs:
                 if not soc_inv.argv:
                     continue
+                t_s0 = time.monotonic()
                 rc = int(exec_fn(soc_inv))
                 executed_unseen_soc += 1
                 if rc != 0:
@@ -2916,6 +3070,16 @@ def run_pod_compute_and_harvest_live(
                     )
                 if soc_inv.arm_id == "Arm_SoC_clairs":
                     _finalize_clairs_output(soc_inv, env=tool_env, runner=eval_runner)
+                measured_s_wall = arm_wall_sec.get(
+                    (soc_inv.arm_id, soc_inv.item_id, soc_inv.contig),
+                    round(max(0.0, time.monotonic() - t_s0), 3),
+                )
+                _ensure_unseen_soc_index_and_stats(
+                    soc_inv,
+                    measured_s_wall,
+                    env=tool_env,
+                    runner=eval_runner,
+                )
 
         # 3. Serialized rtg vcfeval + aardvark + evaluate_unit_arms + forensics BEFORE record_pod_completed
         for ev_unit in plan.evaluation_units:
