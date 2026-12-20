@@ -1005,6 +1005,28 @@ def run_msisensor_pro_pipeline(
     return receipt
 
 
+def _materialize_modkit_bed3(src_bed: Path, dst_bed: Path) -> Path:
+    """Project >=3-column BED (e.g. 4-col DMR BED) to strict 3-col BED3 required by `modkit 0.6.4 --include-bed`."""
+    rows: list[str] = []
+    for raw in src_bed.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "track ", "browser ")):
+            continue
+        cols = line.split("\t")
+        if len(cols) < 3:
+            continue
+        chrom = cols[0].strip()
+        start0 = int(cols[1].strip())
+        end0 = int(cols[2].strip())
+        if chrom and end0 > start0 >= 0:
+            rows.append(f"{chrom}\t{start0}\t{end0}")
+    if not rows:
+        raise ValueError(f"No valid 3-column BED intervals found in {src_bed}")
+    dst_bed.parent.mkdir(parents=True, exist_ok=True)
+    dst_bed.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return dst_bed
+
+
 def run_modkit_pileup_pipeline(
     bam_spec: str,
     ref_fa: Path | str,
@@ -1071,7 +1093,8 @@ def run_modkit_pileup_pipeline(
             str(max(1, int(threads))),
         ]
         if bed_p is not None and bed_p.is_file():
-            cmd.extend(["--cpg", "--modified-bases", "5mC", "5hmC", "--include-bed", str(bed_p)])
+            modkit_bed3 = _materialize_modkit_bed3(bed_p, td / "modkit_include.bed3.bed")
+            cmd.extend(["--cpg", "--modified-bases", "5mC", "5hmC", "--include-bed", str(modkit_bed3)])
         elif region:
             cmd.extend(["--region", str(region)])
         if has_hp:

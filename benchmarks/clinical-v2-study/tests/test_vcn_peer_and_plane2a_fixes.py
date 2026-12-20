@@ -67,7 +67,7 @@ from lib.run_claim_shard import (
     _resolve_locus_bam_and_ref,
     precompute_claim_shard,
 )
-from lib.soc_local_wrappers import run_modkit_pileup_pipeline
+from lib.soc_local_wrappers import _materialize_modkit_bed3, run_modkit_pileup_pipeline
 from lib.vcn_prestage_peer import (
     build_vcn_ro_authorized_keys_entry,
     restore_retained_items_multi_tier,
@@ -1449,8 +1449,9 @@ def test_w00_bulk_drain_override_upload_ledger_sync_and_master_checkpoint_push(m
 
 
 def test_modkit_include_bed_adds_cpg_and_unseen_soc_worker_syncs_spend_ledger(media_tmp: Path) -> None:
-    # 1. `modkit pileup` emits `--cpg` immediately before `--include-bed` when BED is provided, and omits it otherwise
+    # 1. `modkit pileup` normalizes 4-col BED -> strict BED3 and emits `--cpg --modified-bases 5mC 5hmC --include-bed`
     recorded_modkit_argvs: list[list[str]] = []
+    observed_include_bed_contents: list[str] = []
 
     def _fake_modkit_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         c_list = [str(c) for c in cmd]
@@ -1460,12 +1461,18 @@ def test_modkit_include_bed_adds_cpg_and_unseen_soc_worker_syncs_spend_ledger(me
         elif "modkit" in Path(c_list[0]).name and "pileup" in c_list and "--help" in c_list:
             return subprocess.CompletedProcess(c_list, 0, "--cpg\n--include-bed\n", "")
         elif "modkit" in Path(c_list[0]).name and "pileup" in c_list:
+            if "--include-bed" in c_list:
+                inc_txt = Path(c_list[c_list.index("--include-bed") + 1]).read_text(encoding="utf-8")
+                for ln in inc_txt.splitlines():
+                    if ln.strip():
+                        assert len(ln.split("\t")) == 3, f"modkit requires BED3, got {ln!r}"
+                observed_include_bed_contents.append(inc_txt)
             Path(c_list[-1]).parent.mkdir(parents=True, exist_ok=True)
             Path(c_list[-1]).write_text("chr1\t756000\t756001\tm\t1\t+\n", encoding="utf-8")
         return subprocess.CompletedProcess(c_list, 0, "", "")
 
     dmr_bed = media_tmp / "dmr.bed"
-    dmr_bed.write_text("chr1\t755917\t756517\n", encoding="utf-8")
+    dmr_bed.write_text("# comment\nchr1\t755917\t756517\tTEST_DMR_4COL\n", encoding="utf-8")
     run_modkit_pileup_pipeline(
         str(COLO829_S3_BAM),
         HG19_FASTA,
@@ -1478,14 +1485,21 @@ def test_modkit_include_bed_adds_cpg_and_unseen_soc_worker_syncs_spend_ledger(me
     assert len(bed_cmds) == 1
     assert "--cpg" in bed_cmds[0] and "--include-bed" in bed_cmds[0]
     cpg_idx = bed_cmds[0].index("--cpg")
-    assert bed_cmds[0][cpg_idx : cpg_idx + 6] == [
+    assert bed_cmds[0][cpg_idx : cpg_idx + 5] == [
         "--cpg",
         "--modified-bases",
         "5mC",
         "5hmC",
         "--include-bed",
-        str(dmr_bed),
     ]
+    assert Path(bed_cmds[0][cpg_idx + 5]).name == "modkit_include.bed3.bed"
+    assert observed_include_bed_contents == ["chr1\t755917\t756517\n"]
+
+    repo_dmr_bed = STUDY_DIR / "config" / "truth" / "c15_c16_methylation_dmr_grch38.bed"
+    out_repo_bed3 = _materialize_modkit_bed3(repo_dmr_bed, media_tmp / "repo_dmr.bed3.bed")
+    repo_bed3_lines = out_repo_bed3.read_text(encoding="utf-8").splitlines()
+    assert len(repo_bed3_lines) == 15
+    assert all(len(ln.split("\t")) == 3 for ln in repo_bed3_lines)
 
     recorded_modkit_argvs.clear()
     run_modkit_pileup_pipeline(
