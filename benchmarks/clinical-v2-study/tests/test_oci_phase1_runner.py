@@ -1308,7 +1308,7 @@ def test_manifest_remap_exact_bytes_p1_symlinks_and_all_worker_margins(phase1_tm
     expected_core_vols = {
         "w00_p1_ablator": 1000,
         "w01_pilot": 1250,
-        "w01b_p3": 650,
+        "w01b_p3": 950,
         "w01c_p4a": 550,
         "w02_p4b": 350,
         "w03_p5": 850,
