@@ -1312,7 +1312,7 @@ def test_manifest_remap_exact_bytes_p1_symlinks_and_all_worker_margins(phase1_tm
         "w01c_p4a": 550,
         "w02_p4b": 350,
         "w03_p5": 850,
-        "w04_p6": 1200,
+        "w04_p6": 1600,
         "w05_p7": 700,
         "w06_p8a": 650,
         "w07_p8b": 600,
