@@ -1188,3 +1188,29 @@ def test_confusion_eval_media_backups_trailing_slash_rejects_sibling_prefix(
     # Valid path strictly under `/mnt/media_backups/` gets TMPDIR set cleanly
     good_env = _build_tool_env(env={"STUDY_CACHE_DIR": str(media_tmp_dir), "PATH": "/usr/bin"})
     assert good_env.get("TMPDIR") == str((media_tmp_dir / "tmp").resolve())
+
+
+def test_confusion_eval_bed_index_exact_boundaries_and_log_scaling() -> None:
+    import time
+
+    from lib.confusion_eval import _build_bed_index, _pos_in_bed_entry
+
+    raw_ivs = {"chr1": [(100, 200), (150, 250), (10, 20), (20, 30)], "chrEmpty": []}
+    bed_idx = _build_bed_index(raw_ivs)
+
+    for pos1 in (0, 10, 11, 20, 21, 30, 31, 100, 101, 200, 250, 251):
+        expected = any(st < pos1 <= en for st, en in raw_ivs["chr1"])
+        assert _pos_in_bed_entry(pos1, bed_idx["chr1"]) is expected
+        assert _pos_in_bed_entry(pos1, bed_idx["chrEmpty"]) is False
+
+    wgs_ivs = {"chr1": [(i * 200, i * 200 + 100) for i in range(50_000)]}
+    wgs_idx = _build_bed_index(wgs_ivs)
+    entry = wgs_idx["chr1"]
+    t0 = time.monotonic()
+    hits = sum(1 for i in range(50_000) if _pos_in_bed_entry(i * 200 + 50, entry))
+    misses = sum(1 for i in range(50_000) if _pos_in_bed_entry(i * 200 + 150, entry))
+    elapsed = time.monotonic() - t0
+    assert hits == 50_000
+    assert misses == 0
+    assert elapsed < 1.0, f"confusion_eval BED lookup regressed to linear scan ({elapsed:.2f}s)"
+

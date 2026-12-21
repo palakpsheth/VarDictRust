@@ -13,6 +13,7 @@ Indexed read-level forensics & locus mini-BAM extractor for VarDictRust clinical
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 import gzip
 from pathlib import Path
@@ -114,6 +115,36 @@ def _open_vcf_text(path: Path):
     return open(path, "r", encoding="utf-8")
 
 
+def _build_bed_index(
+    bed_ivs: Mapping[str, list[tuple[int, int]]] | None,
+) -> dict[str, tuple[list[int], list[int]]] | None:
+    if bed_ivs is None:
+        return None
+    index: dict[str, tuple[list[int], list[int]]] = {}
+    for chrom, ivs in bed_ivs.items():
+        merged = _CONFUSION_RATCHET.merge_intervals(list(ivs)) if ivs else []
+        index[chrom] = ([st for st, _ in merged], [en for _, en in merged])
+    return index
+
+
+def _in_bed_index(
+    chrom: str,
+    pos1: int,
+    bed_index: Mapping[str, tuple[list[int], list[int]]] | None,
+) -> bool:
+    if bed_index is None:
+        return True
+    entry = bed_index.get(chrom)
+    if entry is None:
+        alt_c = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
+        entry = bed_index.get(alt_c)
+    if not entry:
+        return False
+    starts, ends = entry
+    idx = bisect_left(starts, pos1) - 1
+    return idx >= 0 and pos1 <= ends[idx]
+
+
 def _in_bed_intervals(
     chrom: str,
     pos1: int,
@@ -121,13 +152,7 @@ def _in_bed_intervals(
 ) -> bool:
     if bed_ivs is None:
         return True
-    ivs = bed_ivs.get(chrom)
-    if ivs is None:
-        alt_c = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
-        ivs = bed_ivs.get(alt_c)
-    if not ivs:
-        return False
-    return any(st < pos1 <= en for st, en in ivs)
+    return _in_bed_index(chrom, pos1, _build_bed_index(bed_ivs))
 
 
 def _load_vcf_record_map(
@@ -135,10 +160,12 @@ def _load_vcf_record_map(
     bed_ivs: Mapping[str, list[tuple[int, int]]] | None,
     *,
     paired_somatic: bool = False,
+    bed_index: Mapping[str, tuple[list[int], list[int]]] | None = None,
 ) -> dict[tuple[str, int, str, str], dict[str, Any]]:
     out: dict[tuple[str, int, str, str], dict[str, Any]] = {}
     if vcf_path is None or not Path(vcf_path).is_file():
         return out
+    eff_bed_index = bed_index if bed_index is not None else _build_bed_index(bed_ivs)
     with _open_vcf_text(Path(vcf_path)) as fh:
         for raw in fh:
             if not raw or raw.startswith("#"):
@@ -150,7 +177,7 @@ def _load_vcf_record_map(
             pos1 = int(cols[1])
             ref = cols[3]
             alt_field = cols[4]
-            if not _in_bed_intervals(chrom, pos1, bed_ivs):
+            if not _in_bed_index(chrom, pos1, eff_bed_index):
                 continue
             info_map = _parse_info_map(cols[7])
             fkeys = cols[8].split(":") if len(cols) >= 9 else []
@@ -388,16 +415,26 @@ def extract_unit_forensics_and_minibam(
         bed_ivs = _CONFUSION_RATCHET.parse_bed_intervals(bed_p)
         eval_bed_bases = int(_CONFUSION_RATCHET.interval_union_bases(bed_ivs))
 
+    bed_index = _build_bed_index(bed_ivs)
     wgs_cap_applied = bool(force_wgs) or (eval_bed_bases > WGS_TERRITORY_THRESHOLD_BP)
 
     truth_map = _load_vcf_record_map(
-        Path(truth_vcf) if truth_vcf is not None else None, bed_ivs, paired_somatic=False
+        Path(truth_vcf) if truth_vcf is not None else None,
+        bed_ivs,
+        paired_somatic=False,
+        bed_index=bed_index,
     )
     arm_a_map = _load_vcf_record_map(
-        Path(arm_a_vcf) if arm_a_vcf is not None else None, bed_ivs, paired_somatic=paired_somatic
+        Path(arm_a_vcf) if arm_a_vcf is not None else None,
+        bed_ivs,
+        paired_somatic=paired_somatic,
+        bed_index=bed_index,
     )
     arm_b_map = _load_vcf_record_map(
-        Path(arm_b_vcf) if arm_b_vcf is not None else None, bed_ivs, paired_somatic=paired_somatic
+        Path(arm_b_vcf) if arm_b_vcf is not None else None,
+        bed_ivs,
+        paired_somatic=paired_somatic,
+        bed_index=bed_index,
     )
 
     truth_keys = set(truth_map.keys())

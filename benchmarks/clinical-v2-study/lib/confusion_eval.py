@@ -16,6 +16,7 @@ RUO Analytical Evaluator for VarDictRust clinical-v2-study:
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import csv
 from dataclasses import asdict, dataclass, field
 import gzip
@@ -602,12 +603,29 @@ def parse_aardvark_summary_tsv(tsv_path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _build_bed_index(
+    bed_by_chrom: Mapping[str, list[tuple[int, int]]],
+) -> dict[str, tuple[list[int], list[int]]]:
+    index: dict[str, tuple[list[int], list[int]]] = {}
+    for chrom, ivs in bed_by_chrom.items():
+        merged = _CONFUSION_RATCHET.merge_intervals(list(ivs)) if ivs else []
+        index[chrom] = ([st for st, _ in merged], [en for _, en in merged])
+    return index
+
+
+def _pos_in_bed_entry(pos1: int, entry: tuple[list[int], list[int]]) -> bool:
+    starts, ends = entry
+    idx = bisect_left(starts, pos1) - 1
+    return idx >= 0 and pos1 <= ends[idx]
+
+
 def _extract_phased_hets_in_bed(
     vcf_path: Path,
     bed_by_chrom: Mapping[str, list[tuple[int, int]]],
 ) -> dict[str, list[dict[str, Any]]]:
     """Extract phased heterozygous variants (0|1 or 1|0 with FORMAT/PS) inside BED intervals."""
     by_chrom: dict[str, list[dict[str, Any]]] = {}
+    bed_index = _build_bed_index(bed_by_chrom)
     with _open_text_maybe_gz(vcf_path) as fh:
         for raw in fh:
             if not raw or raw.startswith("#"):
@@ -617,8 +635,8 @@ def _extract_phased_hets_in_bed(
                 continue
             chrom = cols[0]
             pos = int(cols[1])
-            ivs = bed_by_chrom.get(chrom)
-            if ivs is not None and not any(st < pos <= en for st, en in ivs):
+            entry = bed_index.get(chrom)
+            if entry is not None and not _pos_in_bed_entry(pos, entry):
                 continue
             fkeys = cols[8].split(":")
             svals = cols[9].split(":")
@@ -2241,6 +2259,7 @@ def _extract_vcf_keys_in_bed(
     keys: set[tuple[str, int, str, str]] = set()
     if not vcf_path.is_file():
         return keys
+    bed_index = _build_bed_index(bed_ivs)
     with _open_text_maybe_gz(vcf_path) as fh:
         for raw in fh:
             if not raw or raw.startswith("#"):
@@ -2256,8 +2275,8 @@ def _extract_vcf_keys_in_bed(
                     continue
             chrom = cols[0]
             pos1 = int(cols[1])
-            ivs = bed_ivs.get(chrom)
-            if ivs is not None and not any(st < pos1 <= en for st, en in ivs):
+            entry = bed_index.get(chrom)
+            if entry is not None and not _pos_in_bed_entry(pos1, entry):
                 continue
             keys.add((chrom, pos1, cols[3], cols[4]))
     return keys
@@ -2345,6 +2364,7 @@ def evaluate_unit_arms(
         q_res = _CONFUSION_RATCHET.compute_wt_blank_quadrants(bed_p, fp_records, fp_hs, ctrl_n)
     else:
         eval_bed_bases = int(_CONFUSION_RATCHET.interval_union_bases(bed_ivs))
+        bed_index = _build_bed_index(bed_ivs)
         called_pass_map = {
             (r["chrom"], r["pos"], r["ref"], r["alt"]): [
                 r["chrom"],
@@ -2356,7 +2376,8 @@ def evaluate_unit_arms(
                 r["filter"],
             ]
             for r in passing_recs
-            if any(st < r["pos"] <= en for st, en in bed_ivs.get(r["chrom"], ()))
+            if (entry := bed_index.get(r["chrom"])) is not None
+            and _pos_in_bed_entry(r["pos"], entry)
         }
         truth_keys = (
             _extract_vcf_keys_in_bed(Path(truth_vcf), bed_ivs, require_pass=False, require_somatic=False)

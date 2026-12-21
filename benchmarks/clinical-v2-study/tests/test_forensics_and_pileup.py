@@ -513,3 +513,38 @@ def test_forensics_extractor_wgs_scopes_arm_a_contigs_and_priority_caps_loci_and
     assert by_key[("21", 11033264)]["is_fp"] is True
     assert by_key[("21", 11005010)]["is_fn"] is True
 
+
+def test_forensics_bed_index_exact_boundaries_and_log_scaling() -> None:
+    import time
+
+    from lib.forensics_extractor import _build_bed_index, _in_bed_index, _in_bed_intervals
+
+    # Unsorted overlapping & adjacent 0-based half-open BED intervals
+    raw_ivs = {
+        "chr21": [(100, 200), (150, 250), (10, 20), (20, 30)],
+        "22": [(500, 600)],
+        "chrM": [],
+    }
+    bed_idx = _build_bed_index(raw_ivs)
+
+    # Exact 1-based VCF pos1 boundary match against naive linear scan (st < pos1 <= en)
+    for chrom in ("chr21", "21", "22", "chr22", "chrM", "chrX"):
+        for pos1 in (0, 9, 10, 11, 19, 20, 21, 30, 31, 100, 101, 200, 250, 251, 500, 501, 600, 601):
+            alt_c = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
+            ivs = raw_ivs.get(chrom) if chrom in raw_ivs else raw_ivs.get(alt_c)
+            expected = bool(ivs) and any(st < pos1 <= en for st, en in ivs)
+            assert _in_bed_index(chrom, pos1, bed_idx) is expected
+            assert _in_bed_intervals(chrom, pos1, raw_ivs) is expected
+
+    # WGS GIAB-scale speed gate: 50,000 intervals x 50,000 queries must stay O(N log M) (< 1.0s)
+    wgs_ivs = {"chr1": [(i * 200, i * 200 + 100) for i in range(50_000)]}
+    wgs_idx = _build_bed_index(wgs_ivs)
+    t0 = time.monotonic()
+    hits = sum(1 for i in range(50_000) if _in_bed_index("chr1", i * 200 + 50, wgs_idx))
+    misses = sum(1 for i in range(50_000) if _in_bed_index("chr1", i * 200 + 150, wgs_idx))
+    elapsed = time.monotonic() - t0
+    assert hits == 50_000
+    assert misses == 0
+    assert elapsed < 1.0, f"BED index lookup regressed to linear scan ({elapsed:.2f}s for 100k queries)"
+
+
