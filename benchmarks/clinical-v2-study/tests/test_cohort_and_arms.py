@@ -1336,3 +1336,85 @@ def test_long_read_methylation_decoupled_into_scoped_dmr_subarm_and_modkit(
     assert "--region" not in mk.argv
 
 
+def test_discover_nonempty_idxstats_contigs_fast_crai_filters_nonprimary_and_caps_subarms(
+    media_tmp_cache: pathlib.Path,
+    live_manifest: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify `discover_nonempty_idxstats_contigs` reads `.crai` without decoding the CRAM stream,
+    filters out non-primary `*_random`/`chrUn_*`/`*_decoy` contigs on `GRCh38.d1.vd1`, falls back
+    when zero canonical contigs are mapped, and caps non-WGS BED-less `Arm_A`/`SubArm_*`/`UC-*`
+    to the 3-contig stratum while keeping full canonical primary contigs on modern arms.
+    """
+    import gzip
+    import pysam
+
+    import lib.caller_arms as ca
+
+    cram_p = media_tmp_cache / "tmp" / "synthetic_with_decoys.cram"
+    crai_p = pathlib.Path(f"{cram_p}.crai")
+    cram_p.parent.mkdir(parents=True, exist_ok=True)
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [
+            {"SN": "chr1", "LN": 248956422},
+            {"SN": "chr2", "LN": 242193529},
+            {"SN": "chr3", "LN": 198295559},
+            {"SN": "chr21", "LN": 46709983},
+            {"SN": "chr22", "LN": 50818468},
+            {"SN": "chr1_KI270706v1_random", "LN": 175055},
+            {"SN": "chrUn_JTFH01000424v1_decoy", "LN": 50000},
+            {"SN": "HCV-1", "LN": 9500},
+        ],
+    }
+    with pysam.AlignmentFile(str(cram_p), "wc", header=header):
+        pass
+    # Write gzipped .crai listing all 8 contigs + unmapped (-1)
+    crai_rows = "".join(f"{rid}\t1\t100\t0\t0\t50\n" for rid in (*range(8), -1))
+    with gzip.open(crai_p, "wt", encoding="utf-8") as gz:
+        gz.write(crai_rows)
+
+    def _forbid_idxstats(*_a, **_kw):
+        raise AssertionError("CRAM fast path must read .crai rather than decoding CRAM via pysam.idxstats")
+
+    monkeypatch.setattr(pysam, "idxstats", _forbid_idxstats)
+
+    primary_only = ca.discover_nonempty_idxstats_contigs(cram_p)
+    assert [c for c, _ in primary_only] == ["chr1", "chr2", "chr3", "chr21", "chr22"]
+    all_contigs = ca.discover_nonempty_idxstats_contigs(cram_p, primary_only=False)
+    assert len(all_contigs) == 8
+
+    # Fallback when zero canonical contigs have reads (e.g. viral/plasmid contig only)
+    viral_crai_rows = "7\t1\t100\t0\t0\t50\n"
+    with gzip.open(crai_p, "wt", encoding="utf-8") as gz:
+        gz.write(viral_crai_rows)
+    assert [c for c, _ in ca.discover_nonempty_idxstats_contigs(cram_p)] == ["HCV-1"]
+
+    # Restore 5 primary + 3 decoy contigs and verify build_arm_invocations sharding split
+    with gzip.open(crai_p, "wt", encoding="utf-8") as gz:
+        gz.write(crai_rows)
+    rows = {r.dataset_id: r for r in load_claims_matrix(MATRIX_PATH)}
+    refs = live_manifest["references"]
+    item = {
+        "id": "C08D3_DECOY_TEST",
+        "dataset_id": "C08-D3",
+        "ref_fasta_id": "GRCh38.d1.vd1",
+        "dest": str(cram_p),
+        "bam_path": str(cram_p),
+    }
+    invs = build_arm_invocations(
+        rows["C08-D3"], [item], READONLY_BIN, media_tmp_cache, refs, include_subarms=True
+    )
+    by_arm = {inv.arm_id: inv for inv in invs}
+    # Modern primary arms cover all 5 canonical primary contigs (never the 3 decoys)
+    for modern_id in ("Arm_B1", "Arm_B2", "Arm_B2_cal"):
+        assert [s.contig for s in by_arm[modern_id].contig_shards] == ["chr1", "chr2", "chr3", "chr21", "chr22"]
+    # Arm_A, SubArm_*, and UC-* stay capped to the 3-contig stratum (chr1, chr21, chr22)
+    assert [s.contig for s in by_arm["Arm_A"].contig_shards] == ["chr1", "chr21", "chr22"]
+    assert [s.contig for s in by_arm["SubArm_fisher"].contig_shards] == ["chr1", "chr21", "chr22"]
+    uc_arms = [inv for inv in invs if inv.arm_id.startswith("UC-")]
+    assert uc_arms and all([s.contig for s in inv.contig_shards] == ["chr1", "chr21", "chr22"] for inv in uc_arms)
+
+
+

@@ -2135,6 +2135,15 @@ def _is_emergency_halt_active(cache_root: Path) -> bool:
     return (cache_root / OCI_EMERGENCY_HALT_FLAG_REL).is_file()
 
 
+def _target_recovery_volume_vpus(rec: Mapping[str, Any]) -> int:
+    """Keep already-staged calling-only volumes at 0 VPU on preemption recovery."""
+    rem = rec.get("remote_status")
+    detail = str(rem.get("detail") or "").strip() if isinstance(rem, Mapping) else ""
+    if detail.startswith(("plane1_", "restore_only_plane1_", "archiving_", "running_57_switch_")):
+        return 0
+    return 20
+
+
 def _reconcile_worker_spend(
     spend_ledger: OciSpendLedger,
     rec: Mapping[str, Any],
@@ -2158,7 +2167,8 @@ def _reconcile_worker_spend(
     except (TypeError, ValueError):
         hourly = 0.0
     vol_gb = float(rec.get("volume_gbs") or 0.0)
-    vol_cost = compute_block_volume_cost_usd(vol_gb, 20, elapsed_hrs) if vol_gb > 0.0 else 0.0
+    vol_vpus = int(rec.get("volume_vpus_per_gb", 20))
+    vol_cost = compute_block_volume_cost_usd(vol_gb, vol_vpus, elapsed_hrs) if vol_gb > 0.0 else 0.0
     actual_usd = round((hourly * elapsed_hrs) + vol_cost, 6)
     try:
         spend_ledger.reconcile_terminated_resource(
@@ -2185,6 +2195,7 @@ def launch_preemptible_phase1_worker(
     engine_tag: str = PHASE1_ENGINE_TAG_DEFAULT,
     existing_volume_ocid: str | None = None,
     existing_volume_ad: str | None = None,
+    existing_volume_vpus: int = 20,
     existing_instance_ocid: str | None = None,
     preferred_ad_override: str | None = None,
     prefer_same_ad: bool | None = None,
@@ -2459,8 +2470,9 @@ def launch_preemptible_phase1_worker(
             )
             created_new_vol = True
         else:
-            scale_block_volume_vpu(oci_runner, vol_ocid, 20)
-            upgraded_existing_vol = True
+            if int(existing_volume_vpus) > 0:
+                scale_block_volume_vpu(oci_runner, vol_ocid, int(existing_volume_vpus))
+                upgraded_existing_vol = True
             _wait_for_volume_available(oci_runner, vol_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
 
         att_ocid, dev_hint = _attach_paravirtualized_volume(
@@ -2607,7 +2619,8 @@ def launch_preemptible_phase1_worker(
             preemptible=True,
             boot_volume_gb=PHASE1_WORKER_BOOT_GB,
         )
-        vol_hourly_usd = compute_block_volume_cost_usd(spec.volume_gbs, 20, 1.0) if spec.volume_gbs > 0 else 0.0
+        eff_vol_vpus = 20 if created_new_vol else max(0, int(existing_volume_vpus))
+        vol_hourly_usd = compute_block_volume_cost_usd(spec.volume_gbs, eff_vol_vpus, 1.0) if spec.volume_gbs > 0 else 0.0
 
         # Render & start detached worker service
         script_txt = (
@@ -2653,6 +2666,7 @@ def launch_preemptible_phase1_worker(
             "preemptible": True,
             "hourly_usd": round(hourly_usd, 6),
             "volume_gbs": spec.volume_gbs,
+            "volume_vpus_per_gb": eff_vol_vpus,
             "public_ip": pub_ip,
             "private_ip": priv_ip,
             "state": "RUNNING",
@@ -3630,6 +3644,7 @@ def supervise_phase1_once(
                         engine_tag=engine_tag,
                         existing_volume_ocid=vol_ocid,
                         existing_volume_ad=str(rec.get("availability_domain") or spec.preferred_ad),
+                        existing_volume_vpus=_target_recovery_volume_vpus(rec),
                         max_ocpu_cap=disc_cap.get("max_ocpus"),
                         max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                         preemptible_only=preemptible_only,
@@ -3734,6 +3749,7 @@ def supervise_phase1_once(
                         engine_tag=engine_tag,
                         existing_volume_ocid=vol_ocid,
                         existing_volume_ad=str(rec.get("availability_domain") or spec.preferred_ad),
+                        existing_volume_vpus=_target_recovery_volume_vpus(rec),
                         max_ocpu_cap=disc_cap.get("max_ocpus"),
                         max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                         preemptible_only=preemptible_only,

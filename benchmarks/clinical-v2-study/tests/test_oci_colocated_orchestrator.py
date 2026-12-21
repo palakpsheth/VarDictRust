@@ -1336,5 +1336,111 @@ def test_stratum3_eval_bed_filter_longread_harvest_presets_and_preemption_cap(
     assert len(capped_cases) == 2
 
 
+def test_plane1_arm_ordering_defers_22autosome_arm_a_and_handles_bounded_shard_timeout(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify:
+    1. `_order_plane1_arm_invocations` schedules modern candidate arms ahead of selective
+       22-autosome legacy `Arm_A` so pathological parity hangs cannot starve `Arm_B1`/`Arm_B2`.
+    2. Single-contig shard `TimeoutExpired` records an explicit `timed_out: true` receipt,
+       skips re-running the timed-out shard on resume, merges surviving shards with honest
+       `timed_out_shards` metadata, and fails closed if ALL shards time out.
+    """
+    import lib.oci_colocated_orchestrator as orch
+    from lib.oci_colocated_orchestrator import _is_arm_invocation_complete, _is_arm_invocation_timed_out, _order_plane1_arm_invocations
+
+    # 1. Verify C03-D1 GIABv3 22-autosome Arm_A is deferred behind Arm_B1/Arm_B2
+    p8a_slice = oci_tmp_dir / "p8a_order.json"
+    _write_verbatim_manifest_slice(
+        p8a_slice,
+        {"P8_C03D1_HG008_BCM_ILMN_T_195x", "P8_C03D1_HG008_BCM_ILMN_N_D_169x"},
+    )
+    plan_order = build_colocated_pod_execution_plan(
+        "P8a",
+        manifest_path=p8a_slice,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_A", "Arm_B1", "Arm_B2"),
+    )
+    ordered_ids = [inv.arm_id for inv in _order_plane1_arm_invocations(plan_order.arm_invocations)]
+    assert ordered_ids.index("Arm_B1") < ordered_ids.index("Arm_A")
+    assert ordered_ids.index("Arm_B2") < ordered_ids.index("Arm_A")
+
+    # 2. Verify bounded shard timeout on 3-shard Arm_A: shard 1 times out, shards 0 & 2 succeed & merge
+    p4b_slice = oci_tmp_dir / "p4b_timeout.json"
+    _write_verbatim_manifest_slice(p4b_slice, {"P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001"})
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    cram_dst = oci_tmp_dir / "prestage" / "pods" / "P4b" / "C16-D3_HG005_ONT_R1041_SUP_PAW88001.cram"
+    _write_real_colo829_cram31_slice(cram_dst, ref_fa=ref_dst)
+
+    plan_to = build_colocated_pod_execution_plan(
+        "P4b",
+        manifest_path=p4b_slice,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_A",),
+    )
+    arm_a = [inv for inv in plan_to.arm_invocations if inv.arm_id == "Arm_A"][0]
+    sh0, sh1, sh2 = arm_a.contig_shards
+
+    seen_calls: list[str] = []
+    orig_run = subprocess.run
+
+    def fake_timeout_run(cmd, **kw):
+        c_list = [str(x) for x in cmd]
+        if "--stats-json" in c_list:
+            out_s = c_list[c_list.index("--output") + 1]
+            seen_calls.append(out_s)
+            assert kw.get("timeout") is not None and float(kw["timeout"]) > 0
+            if out_s == str(sh1.out_path):
+                raise subprocess.TimeoutExpired(c_list, timeout=float(kw["timeout"]))
+            out_p = Path(out_s)
+            st_p = Path(c_list[c_list.index("--stats-json") + 1])
+            _write_real_golden_vcf_gz(out_p, max_records=2, chrom_override="chr1")
+            st_p.write_text('{"cpu_seconds": 1.0, "exceptions_caught": 0}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        return orig_run(c_list, **kw)
+
+    monkeypatch.setattr(orch.subprocess, "run", fake_timeout_run)
+    ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "timeout_ledger.jsonl")
+    run_pod_compute_and_harvest_live(
+        plan_to,
+        ledger=ledger,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_run,
+        compute_only=True,
+    )
+
+    assert _is_arm_invocation_complete(sh0) is True
+    assert _is_arm_invocation_complete(sh1) is False
+    assert _is_arm_invocation_timed_out(sh1) is True
+    assert _is_arm_invocation_complete(sh2) is True
+    merged_stats = json.loads(arm_a.stats_json_path.read_text(encoding="utf-8"))
+    assert merged_stats["timed_out_shards"] == [sh1.contig]
+    assert arm_a.out_path.is_file() and Path(f"{arm_a.out_path}.tbi").is_file()
+
+    # Re-running must skip sh1 (already recorded timed_out) without re-invoking subprocess!
+    seen_calls.clear()
+    ledger2 = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "timeout_ledger2.jsonl")
+    run_pod_compute_and_harvest_live(
+        plan_to,
+        ledger=ledger2,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_run,
+        compute_only=True,
+    )
+    assert seen_calls == []
+
+
+
 
 

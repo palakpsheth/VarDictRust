@@ -2052,5 +2052,97 @@ def test_restore_only_scoped_manifest_and_drive_readiness_gate(phase1_tmp_dir: P
     assert "P6_C03D3_COLO829R_ERR2752449" in st3.get("drive_verified_item_ids", [])
 
 
+def test_supervise_phase1_once_keeps_calling_only_volume_at_0vpu_on_preemption_recovery(
+    phase1_tmp_dir: Path,
+) -> None:
+    """Already-staged calling workers (`plane1_*`) recover at 0 VPU without a 0->20 VPU surcharge."""
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_0vpu.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "workers": {
+                "w06_p8a": {
+                    "worker_id": "w06_p8a",
+                    "wave": 1,
+                    "pods": ["P8a"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.evictedp8a",
+                    "volume_ocid": "ocid1.volume.oc1.phx.volp8a",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.attp8a",
+                    "availability_domain": "JkfB:PHX-AD-1",
+                    "shape": "VM.Standard.E3.Flex",
+                    "public_ip": "129.146.139.194",
+                    "private_ip": "10.42.1.44",
+                    "state": "RUNNING",
+                    "preemptible": True,
+                    "preemption_recoveries": 0,
+                    "remote_status": {"state": "RUNNING", "detail": "plane1_P8a"},
+                }
+            },
+        },
+    )
+
+    vpu_updates: list[int] = []
+
+    def fake_oci(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "TERMINATED"}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume update" in joined:
+            vpu_updates.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.volp8a"}}))
+        if "bv volume get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "129.146.139.200", "private-ip": "10.42.1.45"}]}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.recp8a"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.newatt", "device": "/dev/oracleoci/oraclevdb"}})
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "ssh":
+            remote_cmd = cmd[-1]
+            if "BIND_MOUNT_OK" in remote_cmd:
+                return _ok_proc("BIND_MOUNT_OK\n")
+            if "vardictrust_bootstrap_ok" in remote_cmd:
+                return _ok_proc("done\n")
+            if "WORKER_SERVICE_ACTIVE" in remote_cmd:
+                return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        preemptible_only=True,
+        subprocess_runner=fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True, "remote_mode": "0400"},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep["ok"] is True
+    assert vpu_updates == [0], f"Calling-only worker must stay at 0 VPU on recovery, got {vpu_updates}"
+    reloaded = json.loads(state_p.read_text(encoding="utf-8"))
+    assert reloaded["workers"]["w06_p8a"]["volume_vpus_per_gb"] == 0
+
+
+
 
 

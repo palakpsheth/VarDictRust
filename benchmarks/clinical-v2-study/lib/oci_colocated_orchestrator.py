@@ -1948,6 +1948,59 @@ def _derive_default_harvest_cases(
     return cases
 
 
+_ARM_A_SHARD_TIMEOUT_SEC: float = 14400.0
+_MODERN_SHARD_TIMEOUT_SEC: float = 36000.0
+_SHARD_TIMEOUT_EXIT_CODE: int = 124
+
+
+def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
+    """Return bounded per-contig shard timeout for WGS VarDictRust shards (None for non-sharded/SoC)."""
+    if inv.contig is None or inv.mode in ("soc_unseen_oci", "soc_local", "soc_published"):
+        return None
+    env_key = (
+        "VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC"
+        if inv.arm_id == "Arm_A"
+        else "VARDICTRUST_SHARD_TIMEOUT_SEC"
+    )
+    default_sec = _ARM_A_SHARD_TIMEOUT_SEC if inv.arm_id == "Arm_A" else _MODERN_SHARD_TIMEOUT_SEC
+    raw = str(os.environ.get(env_key) or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            return val if val > 0.0 else None
+        except ValueError:
+            pass
+    return default_sec
+
+
+def _is_arm_invocation_timed_out(inv: ArmInvocation) -> bool:
+    """Return True iff `inv.stats_json_path` explicitly records a prior bounded shard timeout."""
+    try:
+        stats_p = inv.stats_json_path
+        if not (stats_p.is_file() and stats_p.stat().st_size > 2):
+            return False
+        stats_obj = json.loads(stats_p.read_text(encoding="utf-8"))
+        return isinstance(stats_obj, Mapping) and bool(stats_obj.get("timed_out") is True)
+    except (OSError, ValueError):
+        return False
+
+
+def _order_plane1_arm_invocations(invs: Sequence[ArmInvocation]) -> list[ArmInvocation]:
+    """
+    Execute modern candidate arms ahead of selective 22-autosome legacy `Arm_A`
+    parity runs so pathological `--compat=vardictjava` stalls never starve
+    `Arm_B1`/`Arm_B1_gateG`/`Arm_B2`/`Arm_B2_cal` on the same pod.
+    """
+    primary: list[ArmInvocation] = []
+    deferred_arm_a: list[ArmInvocation] = []
+    for inv in invs:
+        if inv.arm_id == "Arm_A" and len(inv.contig_shards) >= 22:
+            deferred_arm_a.append(inv)
+        else:
+            primary.append(inv)
+    return [*primary, *deferred_arm_a]
+
+
 def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
     """Return True iff `inv` has non-empty, valid outputs, expected index, and stats JSON on disk."""
     if inv.expected_unsupported:
@@ -1957,7 +2010,7 @@ def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
         if not (stats_p.is_file() and stats_p.stat().st_size > 2):
             return False
         stats_obj = json.loads(stats_p.read_text(encoding="utf-8"))
-        if not isinstance(stats_obj, Mapping):
+        if not isinstance(stats_obj, Mapping) or stats_obj.get("timed_out") is True:
             return False
 
         out_p = inv.out_path
@@ -2157,6 +2210,8 @@ def _merge_wgs_shard_vcfs(
 def _merge_wgs_shard_stats_json(
     shard_invs: Sequence[ArmInvocation],
     merged_stats_path: Path,
+    *,
+    timed_out_shards: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Sum additive numeric fields and take max peak-RSS across per-contig shard `stats.json` files."""
     sum_keys = (
@@ -2174,6 +2229,8 @@ def _merge_wgs_shard_stats_json(
         "shard_count": len(shard_invs),
         "contigs": [sh.contig for sh in shard_invs if sh.contig],
     }
+    if timed_out_shards:
+        merged["timed_out_shards"] = list(timed_out_shards)
     loaded_any = False
     for sh in shard_invs:
         if not sh.stats_json_path.is_file():
@@ -2780,13 +2837,64 @@ def run_pod_compute_and_harvest_live(
                 flush=True,
             )
             return 0
+        if _is_arm_invocation_timed_out(inv):
+            print(
+                f"[arm_runner] RESUME-SKIP previously TIMED_OUT arm={inv.arm_id} item={inv.item_id} shard={inv.contig}",
+                flush=True,
+            )
+            return _SHARD_TIMEOUT_EXIT_CODE
         inv.out_path.parent.mkdir(parents=True, exist_ok=True)
         inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
         if inv.arm_id == "Arm_SoC_clairs" and "--output_dir" in inv.argv:
             cs_wd = Path(inv.argv[inv.argv.index("--output_dir") + 1])
             _cleanup_clairs_work_dir(cs_wd, plan.soc_dir)
         t_arm0 = time.monotonic()
-        proc = subprocess.run(inv.argv, env=tool_env, capture_output=True, text=True, check=False)
+        shard_timeout = _resolve_shard_timeout_sec(inv)
+        try:
+            run_kwargs: dict[str, Any] = {
+                "env": tool_env,
+                "capture_output": True,
+                "text": True,
+                "check": False,
+            }
+            if shard_timeout is not None:
+                run_kwargs["timeout"] = shard_timeout
+            proc = subprocess.run(inv.argv, **run_kwargs)
+        except subprocess.TimeoutExpired:
+            elapsed = round(max(0.0, time.monotonic() - t_arm0), 3)
+            arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed
+            for cand_partial in (inv.out_path, Path(f"{inv.out_path}.tmp"), Path(f"{inv.out_path}.tbi")):
+                try:
+                    cand_partial.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            to_rec = {
+                "arm_id": inv.arm_id,
+                "dataset_id": inv.dataset_id,
+                "item_id": inv.item_id,
+                "contig": inv.contig,
+                "timed_out": True,
+                "timeout_sec": shard_timeout,
+                "wall_seconds": elapsed,
+                "exceptions_caught": 1,
+            }
+            tmp_st = inv.stats_json_path.with_name(
+                f".{inv.stats_json_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+            )
+            try:
+                tmp_st.write_text(json.dumps(to_rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(tmp_st, inv.stats_json_path)
+            finally:
+                tmp_st.unlink(missing_ok=True)
+            msg = f"exceeded per-shard timeout ({shard_timeout}s)"
+            last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = msg
+            print(
+                f"[arm_runner] TIMEOUT arm={inv.arm_id} item={inv.item_id} shard={inv.contig} "
+                f"timeout_sec={shard_timeout} wall_sec={elapsed}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return _SHARD_TIMEOUT_EXIT_CODE
         arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = round(max(0.0, time.monotonic() - t_arm0), 3)
         rc = int(proc.returncode)
         if rc != 0 and not inv.expected_unsupported:
@@ -2805,6 +2913,7 @@ def run_pod_compute_and_harvest_live(
     executed_unseen_soc = 0
     unseen_soc_canary_receipt: dict[str, Any] | None = None
     eval_receipts: list[dict[str, Any]] = []
+    timed_out_shards_all: list[dict[str, Any]] = []
     summary_path = _resolve_plane1_summary_path(plan)
 
     if (
@@ -2887,18 +2996,33 @@ def run_pod_compute_and_harvest_live(
             caps = introspect_engine(REPO_ROOT, bin_path=plan.vardictrust_bin, allow_detached_bin=True)
             caps_path.write_text(caps.to_json() + "\n", encoding="utf-8")
 
-        # 1. Execute Plane 1 arms (running per-contig shards + merging via bcftools concat -a -D + summed stats.json)
-        for inv in plan.arm_invocations:
+        # 1. Execute Plane 1 arms (modern candidate arms before 22-autosome legacy Arm_A;
+        #    per-contig shards bounded by timeout + merged via bcftools concat -a -D + summed stats.json)
+        for inv in _order_plane1_arm_invocations(plan.arm_invocations):
             if not inv.argv or inv.mode == "soc_published":
                 continue
             if inv.contig_shards:
                 all_shards_preexisting = (arm_runner is None) and all(
-                    _is_arm_invocation_complete(sh) for sh in inv.contig_shards
+                    (_is_arm_invocation_complete(sh) or _is_arm_invocation_timed_out(sh))
+                    for sh in inv.contig_shards
                 )
+                inv_timed_out_contigs: list[str] = []
                 for sh in inv.contig_shards:
                     rc = int(exec_fn(sh))
                     executed_arms += 1
                     if sh.expected_unsupported:
+                        continue
+                    if rc == _SHARD_TIMEOUT_EXIT_CODE:
+                        ctg_lbl = str(sh.contig or sh.item_id)
+                        inv_timed_out_contigs.append(ctg_lbl)
+                        timed_out_shards_all.append(
+                            {
+                                "arm_id": sh.arm_id,
+                                "dataset_id": sh.dataset_id,
+                                "item_id": sh.item_id,
+                                "contig": ctg_lbl,
+                            }
+                        )
                         continue
                     if rc != 0:
                         err_tail = last_arm_stderr.get((sh.arm_id, sh.item_id, sh.contig), "")
@@ -2908,6 +3032,11 @@ def run_pod_compute_and_harvest_live(
                             f"failed with exit code {rc}{err_suffix}"
                         )
                 if not inv.expected_unsupported:
+                    if inv_timed_out_contigs and len(inv_timed_out_contigs) >= len(inv.contig_shards):
+                        raise RuntimeError(
+                            f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) timed out on ALL "
+                            f"{len(inv.contig_shards)} shards ({inv_timed_out_contigs})"
+                        )
                     newest_shard_mtime = max(
                         (sh.out_path.stat().st_mtime for sh in inv.contig_shards if sh.out_path.is_file()),
                         default=0.0,
@@ -2925,7 +3054,11 @@ def run_pod_compute_and_harvest_live(
                     else:
                         if inv.out_path.name.endswith((".vcf.gz", ".bgz")):
                             _merge_wgs_shard_vcfs(inv.contig_shards, inv.out_path, env=tool_env, runner=eval_runner)
-                        _merge_wgs_shard_stats_json(inv.contig_shards, inv.stats_json_path)
+                        _merge_wgs_shard_stats_json(
+                            inv.contig_shards,
+                            inv.stats_json_path,
+                            timed_out_shards=inv_timed_out_contigs,
+                        )
             else:
                 rc = int(exec_fn(inv))
                 executed_arms += 1
@@ -3111,6 +3244,7 @@ def run_pod_compute_and_harvest_live(
             "unseen_soc_canary": unseen_soc_canary_receipt,
             "evaluation_units_completed": len(eval_receipts),
             "evaluation_receipts": eval_receipts,
+            "timed_out_shards": timed_out_shards_all,
             "plane2a_executed": False,
         }
         summary_path.write_text(json.dumps(summary_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")

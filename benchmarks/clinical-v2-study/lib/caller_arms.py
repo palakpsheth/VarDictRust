@@ -19,6 +19,7 @@ VarDictRust clinical-v2-study caller-arm builder enforcing exact CLI contracts:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gzip
 import os
 from pathlib import Path
 import re
@@ -106,6 +107,9 @@ HS37D5_CONTIG_LENGTHS: dict[str, int] = {
 }
 GRCH38_PRIMARY_CONTIGS: tuple[str, ...] = tuple(GRCH38_CONTIG_LENGTHS.keys())
 HS37D5_PRIMARY_CONTIGS: tuple[str, ...] = tuple(HS37D5_CONTIG_LENGTHS.keys())
+PRIMARY_CANONICAL_CONTIGS: frozenset[str] = frozenset(
+    (*GRCH38_PRIMARY_CONTIGS, *HS37D5_PRIMARY_CONTIGS)
+)
 GRCH38_AUTOSOME_CONTIGS: tuple[str, ...] = tuple(f"chr{i}" for i in range(1, 23))
 HS37D5_AUTOSOME_CONTIGS: tuple[str, ...] = tuple(str(i) for i in range(1, 23))
 GRCH38_STRATUM_3_CONTIGS: tuple[str, ...] = ("chr1", "chr21", "chr22")
@@ -299,14 +303,22 @@ def get_contig_spans_for_ref(
 def discover_nonempty_idxstats_contigs(
     alignment_path: Path | str,
     fasta_path: Path | str | None = None,
+    *,
+    primary_only: bool = True,
 ) -> list[tuple[str, int]]:
     """
-    Return `[(contig, length), ...]` for contigs with >= 1 mapped read via indexed `idxstats`.
+    Return `[(contig, length), ...]` for contigs with >= 1 mapped read via indexed metadata.
+    For `.cram` with `.crai`, reads `@SQ` header + gzipped `.crai` slice ref_ids in <5 ms
+    (avoiding full-file CRAM stream decompression under `htslib` `idxstats`). When
+    `primary_only=True` (default), filters to canonical primary contigs (`chr1..22,chrX,chrY`
+    / `1..22,X,Y`) whenever at least one canonical contig has mapped reads, preventing
+    unplaced/alt/random/decoy contig shard explosions on `GRCh38.d1.vd1`.
     Returns `[]` safely when the alignment or its index is not yet staged on disk.
     """
     aln_p = Path(alignment_path)
     if not aln_p.is_file():
         return []
+    crai_p = Path(f"{aln_p}.crai")
     has_index = any(
         Path(f"{aln_p}{ext}").is_file()
         for ext in (".bai", ".crai", ".csi")
@@ -315,6 +327,43 @@ def discover_nonempty_idxstats_contigs(
         return []
 
     fai_lens = _read_fai_lengths(fasta_path)
+
+    def _filter_primary(pairs: list[tuple[str, int]]) -> list[tuple[str, int]]:
+        if not primary_only or not pairs:
+            return pairs
+        prim = [(c, clen) for c, clen in pairs if c in PRIMARY_CANONICAL_CONTIGS]
+        return prim if prim else pairs
+
+    if aln_p.suffix == ".cram" and crai_p.is_file():
+        try:
+            import pysam
+
+            with pysam.AlignmentFile(str(aln_p), "rc", check_sq=False) as af:
+                refs = tuple(af.references)
+                lens = tuple(af.lengths)
+            ref_ids: set[int] = set()
+            with gzip.open(crai_p, "rt", encoding="utf-8", errors="ignore") as gz:
+                for line in gz:
+                    parts = line.split("\t", 2)
+                    if not parts or not parts[0] or parts[0] == "-1":
+                        continue
+                    try:
+                        rid = int(parts[0])
+                    except ValueError:
+                        continue
+                    if 0 <= rid < len(refs):
+                        ref_ids.add(rid)
+            covered_cram: list[tuple[str, int]] = []
+            for rid in sorted(ref_ids):
+                ctg = refs[rid]
+                clen = int(lens[rid])
+                if clen > 0:
+                    eff_len = min(clen, fai_lens[ctg]) if ctg in fai_lens and fai_lens[ctg] > 0 else clen
+                    covered_cram.append((ctg, eff_len))
+            return _filter_primary(covered_cram)
+        except Exception:
+            pass
+
     try:
         import pysam
 
@@ -349,7 +398,7 @@ def discover_nonempty_idxstats_contigs(
         if mapped > 0 and clen > 0:
             eff_len = min(clen, fai_lens[ctg]) if ctg in fai_lens and fai_lens[ctg] > 0 else clen
             covered.append((ctg, eff_len))
-    return covered
+    return _filter_primary(covered)
 
 
 def validate_bed8_for_amplicon(bed_path: Path | str) -> bool:
@@ -890,6 +939,7 @@ def build_arm_invocations(
         wgs_arm_a_spans: list[tuple[str, str]] | None = None
         wgs_stratum3_spans: list[tuple[str, str]] | None = None
         non_wgs_idxstats_spans: list[tuple[str, str]] | None = None
+        non_wgs_subarm_spans: list[tuple[str, str]] | None = None
 
         if bed_path is None:
             if explicit_region is not None:
@@ -910,13 +960,21 @@ def build_arm_invocations(
                 )
                 region = wgs_modern_spans[0][1]
             else:
-                # Non-WGS BED-less cohorts NEVER expand to 24 contigs: use non-empty idxstats contigs when staged
+                # Non-WGS BED-less cohorts NEVER expand to non-primary/decoy contigs: use canonical primary contigs when staged
                 covered = discover_nonempty_idxstats_contigs(primary_aln_path, fasta_path=fasta_path)
                 if len(covered) == 1:
                     region = f"{covered[0][0]}:1-{covered[0][1]}"
                 elif len(covered) > 1:
                     non_wgs_idxstats_spans = [(ctg, f"{ctg}:1-{clen}") for ctg, clen in covered]
                     region = non_wgs_idxstats_spans[0][1]
+                    if len(non_wgs_idxstats_spans) > 3:
+                        stratum_set = set(
+                            HS37D5_STRATUM_3_CONTIGS if is_grch37_ref(ref_id) else GRCH38_STRATUM_3_CONTIGS
+                        )
+                        stratum_hits = [sp for sp in non_wgs_idxstats_spans if sp[0] in stratum_set]
+                        non_wgs_subarm_spans = stratum_hits if stratum_hits else non_wgs_idxstats_spans[:3]
+                    else:
+                        non_wgs_subarm_spans = non_wgs_idxstats_spans
                 else:
                     default_span = DEFAULT_CONTIG_SPAN_BY_REF.get(
                         ref_id,
@@ -1107,7 +1165,7 @@ def build_arm_invocations(
                 notes="VarDictJava v1.8.3 parity baseline"
                 + (" (paired amplicon VCF unsupported in parity mode)" if arm_a_unsupported else ""),
                 is_wgs_sv_arm_a=is_wgs,
-                shard_spans=wgs_arm_a_spans if is_wgs else non_wgs_idxstats_spans,
+                shard_spans=wgs_arm_a_spans if is_wgs else non_wgs_subarm_spans,
             )
         )
 
@@ -1291,7 +1349,7 @@ def build_arm_invocations(
                         shard_spans=(
                             None
                             if sa_is_inter
-                            else (wgs_stratum3_spans if is_wgs else non_wgs_idxstats_spans)
+                            else (wgs_stratum3_spans if is_wgs else non_wgs_subarm_spans)
                         ),
                         shard_ext=sa_ext,
                     )
@@ -1320,7 +1378,7 @@ def build_arm_invocations(
                             index_kind="tbi",
                             extra_args=[*uc_base_extra, *grid_flags],
                             notes=f"{uc_id} Hybrid 2A+2C LOSO tuning grid ({grid_label})",
-                            shard_spans=wgs_stratum3_spans if is_wgs else non_wgs_idxstats_spans,
+                            shard_spans=wgs_stratum3_spans if is_wgs else non_wgs_subarm_spans,
                         )
                     )
 
