@@ -482,6 +482,36 @@ def _truncate_utf8_bytes(text: str, max_bytes: int = MAX_DIGEST_BYTES) -> str:
     return out
 
 
+def _discover_extended_evaluator_receipts(
+    claim_id: str,
+    results_dir: Path,
+) -> dict[str, list[dict[str, Any]]]:
+    """Discover optional Plane 2A extended evaluator JSON receipts without running subprocesses."""
+    patterns = (
+        ("truvari_sv", "*.truvari*.json"),
+        ("truvari_sv", "*truvari_receipt.json"),
+        ("ga4gh_strat", "*.ga4gh_strat.json"),
+        ("modality_concordance", "*.modality_concordance.json"),
+        ("paired_significance", "*.paired_sig.json"),
+        ("vaf_indel_bins", "*.vaf_indel_bins.json"),
+        ("java_spot_check", "*.java_spot_check.json"),
+    )
+    out: dict[str, list[dict[str, Any]]] = {}
+    seen_paths: set[Path] = set()
+    for bucket, pat in patterns:
+        for p in _discover_claim_files(claim_id, results_dir, pat):
+            if p in seen_paths:
+                continue
+            seen_paths.add(p)
+            try:
+                payload = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict):
+                out.setdefault(bucket, []).append({"file": p.name, "summary": payload})
+    return out
+
+
 def _build_digest_markdown(
     *,
     claim_id: str,
@@ -492,6 +522,7 @@ def _build_digest_markdown(
     agg_rows: Sequence[dict[str, Any]],
     discordant_loci: Sequence[dict[str, Any]],
     rendered_pileups: Sequence[dict[str, Any]],
+    extended_receipts: dict[str, list[dict[str, Any]]] | None = None,
 ) -> str:
     """Build a dense, structured Markdown shard digest strictly <= 2048 UTF-8 bytes."""
     header_lines = [
@@ -558,6 +589,13 @@ def _build_digest_markdown(
                     parts.append(line)
                 else:
                     break
+
+    if extended_receipts:
+        ext_summary = ", ".join(f"{k}={len(v)}" for k, v in sorted(extended_receipts.items()) if v)
+        if ext_summary:
+            ext_line = f"- Extended Plane 2A receipts: {ext_summary}"
+            if len(("\n".join(parts + [ext_line]) + "\n").encode("utf-8")) <= MAX_DIGEST_BYTES - 32:
+                parts.append(ext_line)
 
     raw_md = "\n".join(parts).rstrip() + "\n"
     return _truncate_utf8_bytes(raw_md, MAX_DIGEST_BYTES)
@@ -677,6 +715,8 @@ def precompute_claim_shard(
                 }
             )
 
+        extended_receipts = _discover_extended_evaluator_receipts(cid, results_p)
+
         digest_md = _build_digest_markdown(
             claim_id=cid,
             tsvs_read=tsvs_read,
@@ -686,6 +726,7 @@ def precompute_claim_shard(
             agg_rows=agg_rows,
             discordant_loci=discordant_loci,
             rendered_pileups=rendered_pileups,
+            extended_receipts=extended_receipts,
         )
         digest_bytes = len(digest_md.encode("utf-8"))
         if digest_bytes > MAX_DIGEST_BYTES:
@@ -710,6 +751,10 @@ def precompute_claim_shard(
             "metric_rows": len(agg_rows),
             "discordant_loci_sampled": len(discordant_loci),
             "rendered_pileups": rendered_pileups,
+            "extended_evaluators": {k: len(v) for k, v in sorted(extended_receipts.items())},
+            "extended_evaluator_files": {
+                k: [item["file"] for item in v] for k, v in sorted(extended_receipts.items())
+            },
             "duckdb_memory_limit": duckdb_mem,
             "duckdb_mem_mb": mem_mb,
             "duckdb_threads": duckdb_thr,

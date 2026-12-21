@@ -1485,11 +1485,37 @@ def _resolve_unit_truth_and_eval_bed(
         )
     elif donor == "SEQC2_SAMN16786361":
         truth_candidates.append(("SEQC2_KnownPositives_hg19ToHg38.vcf.gz", None))
+    elif donor == "HORIZON_HD780":
+        truth_candidates.append(
+            ("c07d1_horizon_hd780_cfdna_grch38.vcf", "c07d1_horizon_hd780_cfdna_grch38.bed")
+        )
+    elif donor == "HORIZON_HD829":
+        truth_candidates.append(
+            ("c06d2_horizon_hd829_myeloid_grch38.vcf", "c06d2_horizon_hd829_myeloid_grch38.bed")
+        )
+    elif donor == "CANARY_PRJNA417811":
+        truth_candidates.append(
+            ("HG001_GRCh38_1_22_v4.2.1_benchmark.vcf.gz", "HG001_GRCh38_1_22_v4.2.1_benchmark.bed")
+        )
+    elif donor == "1000G_NON_EUR_N3":
+        sample_hit = next(
+            (sm for sm in ("NA19240", "HG00733", "HG02723") if sm in item_id or sm in dest_s),
+            None,
+        )
+        if sample_hit:
+            truth_candidates.append(
+                (f"1000g_nygc/{sample_hit}.GRCh38.nygc_phased.vcf.gz", "1000g_nygc/GRCh38_1000g_strict_mask.bed")
+            )
 
+    repo_truth_dir = _STUDY_DIR / "config" / "truth"
     truth_hc_bed: Path | None = None
     for vcf_rel, bed_rel in truth_candidates:
         v_cand = truth_dir / vcf_rel
+        if not v_cand.is_file():
+            v_cand = repo_truth_dir / vcf_rel
         b_cand = (truth_dir / bed_rel) if bed_rel else None
+        if b_cand is not None and not b_cand.is_file():
+            b_cand = repo_truth_dir / bed_rel
         if truth_vcf is None and v_cand.is_file():
             truth_vcf = v_cand
         if truth_hc_bed is None and b_cand is not None and b_cand.is_file():

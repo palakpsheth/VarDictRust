@@ -2459,8 +2459,430 @@ def evaluate_unit_arms(
     return result
 
 
+# ---------------------------------------------------------------------------
+# 9. Span-Matched Paired Significance Tests (McNemar + 1 Mb Block Bootstrap)
+#    & Clinical Error Stratification Bins (VAF + Indel Length)
+# ---------------------------------------------------------------------------
+
+DEFAULT_SPAN_MATCHED_CONTIGS: tuple[str, ...] = ("chr1", "chr21", "chr22")
+CLINICAL_VAF_BINS: tuple[tuple[str, float, float], ...] = (
+    ("lt_1pct", 0.0, 0.01),
+    ("1_to_5pct", 0.01, 0.05),
+    ("5_to_10pct", 0.05, 0.10),
+    ("10_to_25pct", 0.10, 0.25),
+    ("gt_25pct", 0.25, 1.000001),
+)
+CLINICAL_INDEL_LEN_BINS: tuple[tuple[str, int, int | None], ...] = (
+    ("INDEL_1_5bp", 1, 5),
+    ("INDEL_6_15bp", 6, 15),
+    ("INDEL_16_50bp", 16, 50),
+    ("INDEL_gt50bp", 51, None),
+)
+
+
+def _filter_bed_intervals_to_contigs(
+    bed_ivs: Mapping[str, list[tuple[int, int]]],
+    allowed_contigs: Sequence[str] | None,
+) -> dict[str, list[tuple[int, int]]]:
+    if not allowed_contigs:
+        return {c: list(ivs) for c, ivs in bed_ivs.items() if ivs}
+    allow = {str(c).strip() for c in allowed_contigs if str(c).strip()}
+    allow_toggled = allow | {(c[3:] if c.startswith("chr") else f"chr{c}") for c in allow}
+    exact = {c: list(ivs) for c, ivs in bed_ivs.items() if c in allow and ivs}
+    if exact:
+        return exact
+    return {c: list(ivs) for c, ivs in bed_ivs.items() if c in allow_toggled and ivs}
+
+
+def _classify_variant_size_bin(ref: str, alt: str) -> str:
+    r = ref.strip().upper()
+    a = alt.strip().upper()
+    if "," in a:
+        a = a.split(",", 1)[0].strip()
+    if a.startswith("<"):
+        return "INDEL_gt50bp"
+    if len(r) == 1 and len(a) == 1:
+        return "SNV"
+    if len(r) == len(a) and len(r) > 1:
+        return "MNV"
+    indel_len = abs(len(a) - len(r))
+    if indel_len == 0:
+        return "MNV"
+    for label, lo, hi in CLINICAL_INDEL_LEN_BINS:
+        if indel_len >= lo and (hi is None or indel_len <= hi):
+            return label
+    return "INDEL_gt50bp"
+
+
+def _extract_vcf_records_with_vaf(
+    vcf_path: Path,
+    bed_ivs: Mapping[str, list[tuple[int, int]]],
+    *,
+    require_pass: bool = False,
+    require_somatic: bool = False,
+) -> dict[tuple[str, int, str, str], dict[str, Any]]:
+    """Parse VCF records inside `bed_ivs` into a dict keyed by (chrom, pos1, ref, alt)."""
+    out: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+    if not vcf_path.is_file():
+        return out
+    bed_index = _build_bed_index(bed_ivs)
+    with _open_text_maybe_gz(vcf_path) as fh:
+        for raw in fh:
+            if not raw or raw.startswith("#"):
+                continue
+            cols = raw.rstrip("\r\n").split("\t")
+            if len(cols) < 8:
+                continue
+            if require_pass and cols[6] != "PASS":
+                continue
+            info_map = _parse_info_map(cols[7])
+            if require_somatic and info_map.get("STATUS") not in SOMATIC_PASS_STATUSES:
+                continue
+            chrom = cols[0]
+            pos1 = int(cols[1])
+            entry = bed_index.get(chrom)
+            if entry is None or not _pos_in_bed_entry(pos1, entry):
+                continue
+            fkeys = cols[8].split(":") if len(cols) >= 9 else []
+            svals = cols[9].split(":") if len(cols) >= 10 else []
+            # Preserve explicit None when AF/AD is absent (e.g. unweighted truth VCFs)
+            af_val: float | None = None
+            if "AF" in fkeys and fkeys.index("AF") < len(svals):
+                af_val = _safe_float(svals[fkeys.index("AF")])
+            if af_val is None and "AF" in info_map and isinstance(info_map["AF"], str):
+                af_val = _safe_float(info_map["AF"])
+            if af_val is None and "VAF" in info_map and isinstance(info_map["VAF"], str):
+                af_val = _safe_float(info_map["VAF"])
+            if af_val is None and "AD" in fkeys and fkeys.index("AD") < len(svals):
+                parts = svals[fkeys.index("AD")].split(",")
+                if len(parts) >= 2:
+                    rc, ac = _safe_float(parts[0]), _safe_float(parts[1])
+                    if rc is not None and ac is not None and (rc + ac) > 0:
+                        af_val = ac / (rc + ac)
+            ref = cols[3].upper()
+            for alt_tok in cols[4].split(","):
+                alt = alt_tok.strip().upper()
+                if not alt or alt == "*":
+                    continue
+                out[(chrom, pos1, ref, alt)] = {
+                    "chrom": chrom,
+                    "pos": pos1,
+                    "ref": ref,
+                    "alt": alt,
+                    "af": af_val,
+                    "size_bin": _classify_variant_size_bin(ref, alt),
+                    "filter": cols[6],
+                    "status": str(info_map.get("STATUS") or ""),
+                }
+    return out
+
+
+def _exact_mcnemar_two_sided(b_only: int, a_only: int) -> dict[str, Any]:
+    """Exact two-sided McNemar test on discordant counts `(b_only, a_only)`."""
+    n_disc = int(b_only) + int(a_only)
+    if n_disc <= 0:
+        return {
+            "b_only": 0,
+            "a_only": 0,
+            "discordant_total": 0,
+            "pvalue": 1.0,
+            "odds_ratio": 1.0,
+        }
+    p_val = float(scipy_stats.binomtest(min(int(b_only), int(a_only)), n_disc, p=0.5, alternative="two-sided").pvalue)
+    if a_only == 0:
+        or_val = float("inf") if b_only > 0 else 1.0
+    else:
+        or_val = float(b_only) / float(a_only)
+    return {
+        "b_only": int(b_only),
+        "a_only": int(a_only),
+        "discordant_total": n_disc,
+        "pvalue": p_val,
+        "odds_ratio": or_val if math.isfinite(or_val) else None,
+    }
+
+
+def _block_bases_by_id(
+    bed_ivs: Mapping[str, list[tuple[int, int]]],
+    block_size_bp: int,
+) -> dict[tuple[str, int], int]:
+    """Split merged BED intervals into fixed genomic blocks `(chrom, block_idx) -> bases`."""
+    blocks: dict[tuple[str, int], int] = {}
+    bs = max(1, int(block_size_bp))
+    for chrom, ivs in bed_ivs.items():
+        merged = _CONFUSION_RATCHET.merge_intervals(list(ivs)) if ivs else []
+        for st, en in merged:
+            if en <= st:
+                continue
+            b_start = st // bs
+            b_end = (en - 1) // bs
+            for b_idx in range(b_start, b_end + 1):
+                lo = max(st, b_idx * bs)
+                hi = min(en, (b_idx + 1) * bs)
+                if hi > lo:
+                    key = (chrom, b_idx)
+                    blocks[key] = blocks.get(key, 0) + (hi - lo)
+    return blocks
+
+
+def compute_span_matched_paired_significance(
+    arm_a_vcf: Path | str,
+    arm_b_vcf: Path | str,
+    truth_vcf: Path | str,
+    matched_eval_bed: Path | str,
+    *,
+    allowed_contigs: Sequence[str] | None = DEFAULT_SPAN_MATCHED_CONTIGS,
+    block_size_bp: int = 1_000_000,
+    n_boot: int = 2000,
+    seed: int = 42,
+    paired_somatic: bool = False,
+    arm_a_label: str = "Arm_A",
+    arm_b_label: str = "Arm_B2",
+) -> dict[str, Any]:
+    """
+    Span-matched paired significance comparison (`arm_b` vs `arm_a`) strictly confined to
+    `matched_eval_bed` intersected with `allowed_contigs` (default `chr1+chr21+chr22`):
+    - Exact two-sided McNemar binomial test on discordant truth-variant recall (`b_only` vs `a_only`)
+      and discordant FP calls (`b_fp_only` vs `a_fp_only`).
+    - Deterministic 1 Mb genomic-block bootstrap 95% CIs (`n_boot=2000`, `seed=42`) for
+      `delta_precision`, `delta_recall`, `delta_f1`, and `delta_fp_per_mb` (`arm_b - arm_a`).
+    """
+    a_p = Path(arm_a_vcf)
+    b_p = Path(arm_b_vcf)
+    t_p = Path(truth_vcf)
+    bed_p = Path(matched_eval_bed)
+    for lbl, p in (("arm_a_vcf", a_p), ("arm_b_vcf", b_p), ("truth_vcf", t_p), ("matched_eval_bed", bed_p)):
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing {lbl}: {p}")
+
+    raw_bed = _CONFUSION_RATCHET.parse_bed_intervals(bed_p)
+    matched_bed = _filter_bed_intervals_to_contigs(raw_bed, allowed_contigs)
+    eval_bases = int(_CONFUSION_RATCHET.interval_union_bases(matched_bed))
+
+    truth_keys = set(
+        _extract_vcf_records_with_vaf(t_p, matched_bed, require_pass=False, require_somatic=False).keys()
+    )
+    a_calls = set(
+        _extract_vcf_records_with_vaf(a_p, matched_bed, require_pass=True, require_somatic=paired_somatic).keys()
+    )
+    b_calls = set(
+        _extract_vcf_records_with_vaf(b_p, matched_bed, require_pass=True, require_somatic=paired_somatic).keys()
+    )
+
+    a_tp = a_calls & truth_keys
+    b_tp = b_calls & truth_keys
+    a_fp = a_calls - truth_keys
+    b_fp = b_calls - truth_keys
+    a_fn = truth_keys - a_calls
+    b_fn = truth_keys - b_calls
+
+    def _rates(tp_n: int, fp_n: int, fn_n: int, bases: int) -> dict[str, float]:
+        prec = float(tp_n) / float(tp_n + fp_n) if (tp_n + fp_n) > 0 else 0.0
+        rec = float(tp_n) / float(tp_n + fn_n) if (tp_n + fn_n) > 0 else 0.0
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+        fp_mb = (float(fp_n) * 1_000_000.0 / float(bases)) if bases > 0 else 0.0
+        return {"precision": prec, "recall": rec, "f1": f1, "fp_per_mb": fp_mb}
+
+    a_rates = _rates(len(a_tp), len(a_fp), len(a_fn), eval_bases)
+    b_rates = _rates(len(b_tp), len(b_fp), len(b_fn), eval_bases)
+
+    mcnemar_tp = _exact_mcnemar_two_sided(len(b_tp - a_tp), len(a_tp - b_tp))
+    mcnemar_fp = _exact_mcnemar_two_sided(len(b_fp - a_fp), len(a_fp - b_fp))
+
+    # 1 Mb genomic-block bootstrap
+    bs = max(1, int(block_size_bp))
+    block_bases = _block_bases_by_id(matched_bed, bs)
+    for k in truth_keys | a_calls | b_calls:
+        blk = (k[0], (k[1] - 1) // bs)
+        block_bases.setdefault(blk, 0)
+    block_ids = sorted(block_bases.keys())
+    n_blocks = len(block_ids)
+    blk_to_idx = {bid: i for i, bid in enumerate(block_ids)}
+
+    arr_bases = np.array([block_bases[bid] for bid in block_ids], dtype=np.float64)
+    arr_a_tp = np.zeros(n_blocks, dtype=np.float64)
+    arr_a_fp = np.zeros(n_blocks, dtype=np.float64)
+    arr_a_fn = np.zeros(n_blocks, dtype=np.float64)
+    arr_b_tp = np.zeros(n_blocks, dtype=np.float64)
+    arr_b_fp = np.zeros(n_blocks, dtype=np.float64)
+    arr_b_fn = np.zeros(n_blocks, dtype=np.float64)
+
+    for k in a_tp:
+        arr_a_tp[blk_to_idx[(k[0], (k[1] - 1) // bs)]] += 1.0
+    for k in a_fp:
+        arr_a_fp[blk_to_idx[(k[0], (k[1] - 1) // bs)]] += 1.0
+    for k in a_fn:
+        arr_a_fn[blk_to_idx[(k[0], (k[1] - 1) // bs)]] += 1.0
+    for k in b_tp:
+        arr_b_tp[blk_to_idx[(k[0], (k[1] - 1) // bs)]] += 1.0
+    for k in b_fp:
+        arr_b_fp[blk_to_idx[(k[0], (k[1] - 1) // bs)]] += 1.0
+    for k in b_fn:
+        arr_b_fn[blk_to_idx[(k[0], (k[1] - 1) // bs)]] += 1.0
+
+    deltas = {
+        "delta_precision": b_rates["precision"] - a_rates["precision"],
+        "delta_recall": b_rates["recall"] - a_rates["recall"],
+        "delta_f1": b_rates["f1"] - a_rates["f1"],
+        "delta_fp_per_mb": b_rates["fp_per_mb"] - a_rates["fp_per_mb"],
+    }
+
+    if n_blocks >= 2 and int(n_boot) > 0:
+        rng = np.random.default_rng(int(seed))
+        idx = rng.integers(0, n_blocks, size=(int(n_boot), n_blocks))
+        sb = arr_bases[idx].sum(axis=1)
+        atp, afp, afn = arr_a_tp[idx].sum(axis=1), arr_a_fp[idx].sum(axis=1), arr_a_fn[idx].sum(axis=1)
+        btp, bfp, bfn = arr_b_tp[idx].sum(axis=1), arr_b_fp[idx].sum(axis=1), arr_b_fn[idx].sum(axis=1)
+
+        ap = np.where((atp + afp) > 0, atp / np.maximum(atp + afp, 1.0), 0.0)
+        ar = np.where((atp + afn) > 0, atp / np.maximum(atp + afn, 1.0), 0.0)
+        af1 = np.where((ap + ar) > 0, 2.0 * ap * ar / np.maximum(ap + ar, 1e-12), 0.0)
+        afpmb = np.where(sb > 0, afp * 1_000_000.0 / np.maximum(sb, 1.0), 0.0)
+
+        bp = np.where((btp + bfp) > 0, btp / np.maximum(btp + bfp, 1.0), 0.0)
+        br = np.where((btp + bfn) > 0, btp / np.maximum(btp + bfn, 1.0), 0.0)
+        bf1 = np.where((bp + br) > 0, 2.0 * bp * br / np.maximum(bp + br, 1e-12), 0.0)
+        bfpmb = np.where(sb > 0, bfp * 1_000_000.0 / np.maximum(sb, 1.0), 0.0)
+
+        d_prec = bp - ap
+        d_rec = br - ar
+        d_f1 = bf1 - af1
+        d_fpmb = bfpmb - afpmb
+        ci95 = {
+            "delta_precision": [float(np.quantile(d_prec, 0.025)), float(np.quantile(d_prec, 0.975))],
+            "delta_recall": [float(np.quantile(d_rec, 0.025)), float(np.quantile(d_rec, 0.975))],
+            "delta_f1": [float(np.quantile(d_f1, 0.025)), float(np.quantile(d_f1, 0.975))],
+            "delta_fp_per_mb": [float(np.quantile(d_fpmb, 0.025)), float(np.quantile(d_fpmb, 0.975))],
+        }
+    else:
+        ci95 = {k: [v, v] for k, v in deltas.items()}
+
+    return {
+        "arm_a_label": arm_a_label,
+        "arm_b_label": arm_b_label,
+        "matched_contigs": sorted(matched_bed.keys()),
+        "eval_bed_bases": eval_bases,
+        "block_size_bp": bs,
+        "n_blocks": n_blocks,
+        "n_bootstrap": int(n_boot),
+        "seed": int(seed),
+        "truth_total": len(truth_keys),
+        "arm_a": {"tp": len(a_tp), "fp": len(a_fp), "fn": len(a_fn), **a_rates},
+        "arm_b": {"tp": len(b_tp), "fp": len(b_fp), "fn": len(b_fn), **b_rates},
+        "deltas_b_minus_a": deltas,
+        "block_bootstrap_ci95": ci95,
+        "mcnemar_recall_tp": mcnemar_tp,
+        "mcnemar_fp": mcnemar_fp,
+    }
+
+
+def compute_vaf_and_indel_length_bins(
+    query_vcf: Path | str,
+    truth_vcf: Path | str,
+    eval_bed: Path | str,
+    *,
+    paired_somatic: bool = False,
+    allowed_contigs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Stratify clinical recall/precision/F1 across true VAF bins (`<1%`, `1-5%`, `5-10%`,
+    `10-25%`, `>25%`) and variant-type / indel-length bins (`SNV`, `MNV`, `INDEL_1_5bp`,
+    `INDEL_6_15bp`, `INDEL_16_50bp`, `INDEL_gt50bp`).
+    """
+    q_p = Path(query_vcf)
+    t_p = Path(truth_vcf)
+    bed_p = Path(eval_bed)
+    for lbl, p in (("query_vcf", q_p), ("truth_vcf", t_p), ("eval_bed", bed_p)):
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing {lbl}: {p}")
+
+    raw_bed = _CONFUSION_RATCHET.parse_bed_intervals(bed_p)
+    eff_bed = _filter_bed_intervals_to_contigs(raw_bed, allowed_contigs)
+    eval_bases = int(_CONFUSION_RATCHET.interval_union_bases(eff_bed))
+
+    truth_recs = _extract_vcf_records_with_vaf(t_p, eff_bed, require_pass=False, require_somatic=False)
+    query_recs = _extract_vcf_records_with_vaf(q_p, eff_bed, require_pass=True, require_somatic=paired_somatic)
+
+    def _vaf_bin_label(af: float | None) -> str:
+        if af is None or af < 0.0:
+            return "unknown_vaf"
+        for label, lo, hi in CLINICAL_VAF_BINS:
+            if lo <= af < hi:
+                return label
+        return "gt_25pct"
+
+    vaf_order = [lbl for lbl, _, _ in CLINICAL_VAF_BINS] + ["unknown_vaf"]
+    vaf_stats: dict[str, dict[str, Any]] = {
+        lbl: {"truth_total": 0, "tp": 0, "fn": 0, "query_fp": 0, "recall": 0.0}
+        for lbl in vaf_order
+    }
+    for k, trec in truth_recs.items():
+        qrec = query_recs.get(k)
+        # Prefer truth annotated VAF; fall back to observed query VAF when truth lacks AF
+        eff_vaf = trec["af"] if trec["af"] is not None else (qrec["af"] if qrec is not None else None)
+        lbl = _vaf_bin_label(eff_vaf)
+        vaf_stats[lbl]["truth_total"] += 1
+        if qrec is not None:
+            vaf_stats[lbl]["tp"] += 1
+        else:
+            vaf_stats[lbl]["fn"] += 1
+    for k, qrec in query_recs.items():
+        if k not in truth_recs:
+            lbl = _vaf_bin_label(qrec["af"])
+            vaf_stats[lbl]["query_fp"] += 1
+    for lbl, st in vaf_stats.items():
+        tt = st["truth_total"]
+        st["recall"] = float(st["tp"]) / float(tt) if tt > 0 else 0.0
+
+    size_order = ["SNV", "MNV", *[lbl for lbl, _, _ in CLINICAL_INDEL_LEN_BINS]]
+    size_stats: dict[str, dict[str, Any]] = {
+        lbl: {
+            "truth_total": 0,
+            "tp": 0,
+            "fn": 0,
+            "fp": 0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "fp_per_mb": 0.0,
+        }
+        for lbl in size_order
+    }
+    for k, trec in truth_recs.items():
+        sb = trec["size_bin"]
+        size_stats[sb]["truth_total"] += 1
+        if k in query_recs:
+            size_stats[sb]["tp"] += 1
+        else:
+            size_stats[sb]["fn"] += 1
+    for k, qrec in query_recs.items():
+        if k not in truth_recs:
+            sb = qrec["size_bin"]
+            size_stats[sb]["fp"] += 1
+    for sb, st in size_stats.items():
+        tp, fp, fn = st["tp"], st["fp"], st["fn"]
+        prec = float(tp) / float(tp + fp) if (tp + fp) > 0 else 0.0
+        rec = float(tp) / float(tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+        st["precision"] = prec
+        st["recall"] = rec
+        st["f1"] = f1
+        st["fp_per_mb"] = (float(fp) * 1_000_000.0 / float(eval_bases)) if eval_bases > 0 else 0.0
+
+    return {
+        "eval_bed_bases": eval_bases,
+        "truth_total": len(truth_recs),
+        "query_total": len(query_recs),
+        "vaf_bins": vaf_stats,
+        "indel_length_bins": size_stats,
+    }
+
+
 __all__ = [
+    "CLINICAL_INDEL_LEN_BINS",
+    "CLINICAL_VAF_BINS",
     "DEFAULT_ONCOLOGY_ISOFORM_ALIASES",
+    "DEFAULT_SPAN_MATCHED_CONTIGS",
     "NCCN_OFFLINE_UTA_FIXTURE_PATH",
     "SOMATIC_PASS_STATUSES",
     "VALID_BLANK_STRATA",
@@ -2472,6 +2894,8 @@ __all__ = [
     "compute_clsi_ep17_lob_lod95",
     "compute_focr_tmb",
     "compute_shrinkage_ppv",
+    "compute_span_matched_paired_significance",
+    "compute_vaf_and_indel_length_bins",
     "donor_clustered_comparison",
     "ensure_media_backups_only_paths",
     "evaluate_nccn_tier1_biomarker_gate",

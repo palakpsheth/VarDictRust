@@ -50,3 +50,6 @@ rust_ablator/target/
 *.egg-info/
 rclone.conf
 *.rclone.conf
+
+# Track tiny curated reference-standard truth VCFs (<5 KB) under config/truth/
+!config/truth/*.vcf
