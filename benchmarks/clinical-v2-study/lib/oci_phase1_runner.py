@@ -1958,6 +1958,7 @@ PY"""
                 f'"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" '
                 f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods {p}'
             )
+            pilot_lines.append(f'write_status "RUNNING" "plane1_{p}"')
             pilot_lines.append(
                 f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} '
                 f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" '
@@ -2137,6 +2138,8 @@ def _is_emergency_halt_active(cache_root: Path) -> bool:
 
 def _target_recovery_volume_vpus(rec: Mapping[str, Any]) -> int:
     """Keep already-staged calling-only volumes at 0 VPU on preemption recovery."""
+    if rec.get("volume_vpus_per_gb") == 0:
+        return 0
     rem = rec.get("remote_status")
     detail = str(rem.get("detail") or "").strip() if isinstance(rem, Mapping) else ""
     if detail.startswith(("plane1_", "restore_only_plane1_", "archiving_", "running_57_switch_")):

@@ -2143,6 +2143,44 @@ def test_supervise_phase1_once_keeps_calling_only_volume_at_0vpu_on_preemption_r
     assert reloaded["workers"]["w06_p8a"]["volume_vpus_per_gb"] == 0
 
 
+def test_target_recovery_volume_vpus_and_pilot_plane1_transition() -> None:
+    """
+    Regression for w01b_p3 preemption recovery at 20 VPU:
+    1) `_target_recovery_volume_vpus` MUST keep already-0-VPU volumes at 0 VPU
+       even if `remote_status.detail` is `plane0_and_plane1_P3`.
+    2) Pilot worker scripts (P2/P3) MUST emit `write_status "RUNNING" "plane1_{p}"`
+       between `plane0_conveyor.py` and `compute-pod`.
+    """
+    from lib.oci_phase1_runner import (
+        WAVE1_CORE_WORKER_SPECS,
+        _render_chain_worker_script,
+        _target_recovery_volume_vpus,
+    )
+
+    assert _target_recovery_volume_vpus(
+        {"volume_vpus_per_gb": 0, "remote_status": {"detail": "plane0_and_plane1_P3"}}
+    ) == 0
+    assert _target_recovery_volume_vpus(
+        {"remote_status": {"detail": "plane1_P3"}}
+    ) == 0
+    assert _target_recovery_volume_vpus(
+        {"remote_status": {"detail": "plane0_and_plane1_P2"}}
+    ) == 20
+
+    specs = {s.worker_id: s for s in WAVE1_CORE_WORKER_SPECS}
+    script = _render_chain_worker_script(
+        specs["w01b_p3"],
+        remote="vardictrust_gdrive",
+        remote_prefix="clinical-v2-study",
+        engine_tag="v1.3.x-baseline",
+    )
+    p0_idx = script.index('write_status "RUNNING" "plane0_and_plane1_P3"')
+    p1_idx = script.index('write_status "RUNNING" "plane1_P3"')
+    compute_idx = script.index("compute-pod --pod P3")
+    assert p0_idx < p1_idx < compute_idx
+
+
+
 
 
 

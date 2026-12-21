@@ -385,13 +385,17 @@ def extract_closed_locus_bam(
             else:
                 umi_rescued += 1
 
+        # Preserve exact source BAM/CRAM read order among ties at identical
+        # (reference_id, reference_start) so order-sensitive Welford/f64 boundary
+        # statistics (e.g., Switch 44 continuous QSTD at exact 1.25 midpoint)
+        # remain 100% invariant between full source alignment and closed slice.
+        # Python's Timsort is guaranteed stable, and `closed_records` is populated
+        # in source fetch order (Pass 1 seed window first, then Pass 2 hops).
         ordered_reads = sorted(
             closed_records.values(),
             key=lambda r: (
                 r.reference_id if r.reference_id >= 0 else 1_000_000_000,
                 r.reference_start if r.reference_start is not None else -1,
-                r.query_name or "",
-                r.flag,
             ),
         )
         with pysam.AlignmentFile(str(out_p), "wb", header=af.header) as dst:

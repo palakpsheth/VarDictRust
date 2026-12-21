@@ -454,3 +454,43 @@ def test_promote_golden_case_in_scratch_repo_and_never_edits_live_golden(
 
     # Live repo golden/PROVENANCE MUST be 100% untouched
     assert _sha256(live_prov) == live_prov_sha_before
+
+
+def test_g1_preserves_source_tie_order_at_identical_start(
+    media_tmp_dir: pathlib.Path,
+) -> None:
+    """
+    Regression test for C15-D3 (HG008 Revio HiFi chr1:30923 G>T QSTD 1.3 vs 1.2):
+    when multiple reads share identical (reference_id, reference_start),
+    `extract_closed_locus_bam` MUST preserve the source BAM/CRAM's exact tie order
+    instead of lexicographically re-sorting by (query_name, flag), which otherwise
+    perturbs Welford f64 rounding across exact 0.5-midpoint boundaries.
+    """
+    out_bam = media_tmp_dir / "172T_S8_tie_order.bam"
+    extract_closed_locus_bam(
+        source_path=BAM_172T_S8,
+        out_bam=out_bam,
+        chrom="1",
+        start0=11182050,
+        end0=11182200,
+        pad_bp=50,
+    )
+    with pysam.AlignmentFile(BAM_172T_S8, "rb") as src_af:
+        src_order = [
+            (r.reference_id, r.reference_start, r.query_name, r.flag)
+            for r in src_af.fetch("1", 11182000, 11182250)
+        ]
+    with pysam.AlignmentFile(out_bam, "rb") as dst_af:
+        dst_order = [
+            (r.reference_id, r.reference_start, r.query_name, r.flag)
+            for r in dst_af.fetch("1", 11182000, 11182250)
+        ]
+    # Confirm real BAM contains tied-start reads whose source order is NOT sorted by qname
+    by_pos: dict[tuple[int, int], list[str]] = {}
+    for rid, rpos, qn, _fl in src_order:
+        by_pos.setdefault((rid, rpos), []).append(qn or "")
+    assert any(len(qns) > 1 and qns != sorted(qns) for qns in by_pos.values()), (
+        "Expected real tied-start reads with non-lexicographic source order"
+    )
+    assert dst_order == src_order
+
