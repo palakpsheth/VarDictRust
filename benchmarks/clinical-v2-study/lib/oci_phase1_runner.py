@@ -2152,7 +2152,8 @@ def _install_and_start_worker_service(
         f"ExecStart=/usr/bin/env bash {PHASE1_REMOTE_CACHE_DIR}/logs/run_phase1_worker.sh\n"
         f"StandardOutput=append:{PHASE1_REMOTE_CACHE_DIR}/logs/phase1_worker.log\n"
         f"StandardError=append:{PHASE1_REMOTE_CACHE_DIR}/logs/phase1_worker.log\n"
-        "Restart=no\n\n"
+        "Restart=no\n"
+        "OOMPolicy=continue\n\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )

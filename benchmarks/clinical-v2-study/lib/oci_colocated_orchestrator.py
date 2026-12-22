@@ -2578,6 +2578,8 @@ _LONG_READ_WGS_SHARD_TIMEOUT_SEC: float = 72000.0
 _WGS_SHARD_TIMEOUT_SEC: float = _LONG_READ_WGS_SHARD_TIMEOUT_SEC
 _MODERN_SHARD_TIMEOUT_SEC: float = _WGS_SHARD_TIMEOUT_SEC
 _SHARD_TIMEOUT_EXIT_CODE: int = 124
+_SHARD_OOM_EXIT_CODE: int = 137
+_OOM_EXIT_CODES: frozenset[int] = frozenset({-9, 137})
 _WGS_DATASET_CLASSIFICATION_CACHE: tuple[frozenset[str], frozenset[str]] | None = None
 _WGS_CHEMISTRY_CLASSIFICATION_CACHE: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
 _NON_WGS_PRESETS: frozenset[str] = frozenset(
@@ -2904,6 +2906,67 @@ def _is_arm_invocation_timed_out(
     return recorded_timeout >= float(eff_timeout)
 
 
+def _is_arm_invocation_oom_killed(inv: ArmInvocation) -> bool:
+    """Return True iff `inv.stats_json_path` explicitly records a prior OOM kill (`oom_killed: true`)."""
+    try:
+        stats_p = inv.stats_json_path
+        if not (stats_p.is_file() and stats_p.stat().st_size > 2):
+            return False
+        stats_obj = json.loads(stats_p.read_text(encoding="utf-8"))
+        return isinstance(stats_obj, Mapping) and stats_obj.get("oom_killed") is True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _cleanup_oom_partial_outputs(inv: ArmInvocation) -> None:
+    """Remove truncated output, index, and `.tmp.*` artifacts left behind by a SIGKILL'd caller."""
+    candidates: list[Path] = [
+        inv.out_path,
+        Path(f"{inv.out_path}.tmp"),
+        Path(f"{inv.out_path}.tbi"),
+        Path(f"{inv.out_path}.csi"),
+    ]
+    try:
+        if inv.out_path.parent.is_dir():
+            candidates.extend(inv.out_path.parent.glob(f"{inv.out_path.name}.tmp.*"))
+    except OSError:
+        pass
+    for cand in candidates:
+        try:
+            cand.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_oom_killed_stats_json(
+    inv: ArmInvocation,
+    *,
+    exit_code: int,
+    wall_seconds: float,
+) -> dict[str, Any]:
+    """Atomically write an `oom_killed: true` telemetry record into `inv.stats_json_path`."""
+    oom_rec: dict[str, Any] = {
+        "arm_id": inv.arm_id,
+        "dataset_id": inv.dataset_id,
+        "item_id": inv.item_id,
+        "contig": inv.contig,
+        "oom_killed": True,
+        "exit_code": int(exit_code),
+        "wall_seconds": round(max(0.0, float(wall_seconds)), 3),
+        "exceptions_caught": 1,
+    }
+    inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_st = inv.stats_json_path.with_name(
+        f".{inv.stats_json_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    )
+    try:
+        tmp_st.write_text(json.dumps(oom_rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_st, inv.stats_json_path)
+    finally:
+        tmp_st.unlink(missing_ok=True)
+    return oom_rec
+
+
 def _plan_has_retryable_timed_out_shards(plan: ColocatedPodExecutionPlan) -> bool:
     """
     Return True iff any planned arm/shard has a recorded timeout receipt with
@@ -3045,6 +3108,26 @@ def _materialize_deduped_arm_outputs(src_inv: ArmInvocation, dst_inv: ArmInvocat
     if not src_inv.out_path.is_file():
         if dst_inv.expected_unsupported:
             return
+        if _is_arm_invocation_oom_killed(src_inv):
+            dst_inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+            oom_payload = {
+                "arm_id": dst_inv.arm_id,
+                "dataset_id": dst_inv.dataset_id,
+                "item_id": dst_inv.item_id,
+                "contig": dst_inv.contig,
+                "deduped_from_arm": src_inv.arm_id,
+                "oom_killed": True,
+                "exceptions_caught": 1,
+            }
+            tmp_oom = dst_inv.stats_json_path.with_name(
+                f".{dst_inv.stats_json_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+            )
+            try:
+                tmp_oom.write_text(json.dumps(oom_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(tmp_oom, dst_inv.stats_json_path)
+            finally:
+                tmp_oom.unlink(missing_ok=True)
+            return
         raise FileNotFoundError(
             f"Cannot materialize deduped {dst_inv.arm_id!r} ({dst_inv.item_id}): "
             f"missing source {src_inv.arm_id!r} output {src_inv.out_path}"
@@ -3087,7 +3170,11 @@ def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
         if not (stats_p.is_file() and stats_p.stat().st_size > 2):
             return False
         stats_obj = json.loads(stats_p.read_text(encoding="utf-8"))
-        if not isinstance(stats_obj, Mapping) or stats_obj.get("timed_out") is True:
+        if (
+            not isinstance(stats_obj, Mapping)
+            or stats_obj.get("timed_out") is True
+            or stats_obj.get("oom_killed") is True
+        ):
             return False
 
         out_p = inv.out_path
@@ -3290,6 +3377,8 @@ def _merge_wgs_shard_stats_json(
     merged_stats_path: Path,
     *,
     timed_out_shards: Sequence[str] = (),
+    oom_killed_shards: Sequence[str] = (),
+    all_shards_oom: bool = False,
 ) -> dict[str, Any]:
     """Sum additive numeric fields and take max peak-RSS across per-contig shard `stats.json` files."""
     sum_keys = (
@@ -3309,6 +3398,10 @@ def _merge_wgs_shard_stats_json(
     }
     if timed_out_shards:
         merged["timed_out_shards"] = list(timed_out_shards)
+    if oom_killed_shards:
+        merged["oom_killed_shards"] = list(oom_killed_shards)
+    if all_shards_oom:
+        merged["oom_killed"] = True
     loaded_any = False
     for sh in shard_invs:
         if not sh.stats_json_path.is_file():
@@ -4107,6 +4200,13 @@ def run_pod_compute_and_harvest_live(
                 flush=True,
             )
             return 0
+        if _is_arm_invocation_oom_killed(inv):
+            print(
+                f"[arm_runner] RESUME-SKIP previously OOM_KILLED arm={inv.arm_id} item={inv.item_id} "
+                f"shard={inv.contig}",
+                flush=True,
+            )
+            return _SHARD_OOM_EXIT_CODE
         shard_timeout = _resolve_shard_timeout_sec(inv)
         was_timed_out, recorded_timeout = _read_recorded_shard_timeout_sec(inv)
         if was_timed_out:
@@ -4183,8 +4283,21 @@ def run_pod_compute_and_harvest_live(
                 flush=True,
             )
             return _SHARD_TIMEOUT_EXIT_CODE
-        arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = round(max(0.0, time.monotonic() - t_arm0), 3)
+        elapsed = round(max(0.0, time.monotonic() - t_arm0), 3)
+        arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed
         rc = int(proc.returncode)
+        if rc in _OOM_EXIT_CODES and not inv.expected_unsupported:
+            _cleanup_oom_partial_outputs(inv)
+            _write_oom_killed_stats_json(inv, exit_code=rc, wall_seconds=elapsed)
+            msg = f"OOM-killed by OS (exit_code={rc})"
+            last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = msg
+            print(
+                f"[arm_runner] OOM_KILLED arm={inv.arm_id} item={inv.item_id} shard={inv.contig} "
+                f"rc={rc} wall_sec={elapsed}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return _SHARD_OOM_EXIT_CODE
         if rc != 0 and not inv.expected_unsupported:
             tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
             last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = tail
@@ -4202,6 +4315,7 @@ def run_pod_compute_and_harvest_live(
     unseen_soc_canary_receipt: dict[str, Any] | None = None
     eval_receipts: list[dict[str, Any]] = []
     timed_out_shards_all: list[dict[str, Any]] = []
+    oom_killed_shards_all: list[dict[str, Any]] = []
     partial_materialization = False
     missing_item_ids_recorded: list[str] = []
     ready_cohorts_recorded: list[str] = []
@@ -4224,6 +4338,7 @@ def run_pod_compute_and_harvest_live(
             if isinstance(prev_summary, Mapping):
                 eval_receipts = list(prev_summary.get("evaluation_receipts") or [])
                 unseen_soc_canary_receipt = prev_summary.get("unseen_soc_canary")
+                oom_killed_shards_all = list(prev_summary.get("oom_killed_shards") or [])
                 partial_materialization = bool(prev_summary.get("partial_materialization", False))
                 missing_item_ids_recorded = list(prev_summary.get("missing_item_ids") or [])
                 ready_cohorts_recorded = list(prev_summary.get("ready_cohorts") or [])
@@ -4411,10 +4526,15 @@ def run_pod_compute_and_harvest_live(
                 continue
             if inv.contig_shards:
                 all_shards_preexisting = (arm_runner is None) and all(
-                    (_is_arm_invocation_complete(sh) or _is_arm_invocation_timed_out(sh))
+                    (
+                        _is_arm_invocation_complete(sh)
+                        or _is_arm_invocation_timed_out(sh)
+                        or _is_arm_invocation_oom_killed(sh)
+                    )
                     for sh in inv.contig_shards
                 )
                 inv_timed_out_contigs: list[str] = []
+                inv_oom_killed_contigs: list[str] = []
                 for sh in inv.contig_shards:
                     rc = int(exec_fn(sh))
                     executed_arms += 1
@@ -4432,6 +4552,26 @@ def run_pod_compute_and_harvest_live(
                             }
                         )
                         continue
+                    if rc in _OOM_EXIT_CODES:
+                        ctg_lbl = str(sh.contig or sh.item_id)
+                        inv_oom_killed_contigs.append(ctg_lbl)
+                        oom_killed_shards_all.append(
+                            {
+                                "arm_id": sh.arm_id,
+                                "dataset_id": sh.dataset_id,
+                                "item_id": sh.item_id,
+                                "contig": ctg_lbl,
+                                "exit_code": rc,
+                            }
+                        )
+                        if not _is_arm_invocation_oom_killed(sh):
+                            _cleanup_oom_partial_outputs(sh)
+                            _write_oom_killed_stats_json(
+                                sh,
+                                exit_code=rc,
+                                wall_seconds=arm_wall_sec.get((sh.arm_id, sh.item_id, sh.contig), 0.0),
+                            )
+                        continue
                     if rc != 0:
                         err_tail = last_arm_stderr.get((sh.arm_id, sh.item_id, sh.contig), "")
                         err_suffix = f": {err_tail}" if err_tail else ""
@@ -4440,37 +4580,85 @@ def run_pod_compute_and_harvest_live(
                             f"failed with exit code {rc}{err_suffix}"
                         )
                 if not inv.expected_unsupported:
-                    if inv_timed_out_contigs and len(inv_timed_out_contigs) >= len(inv.contig_shards):
+                    if (
+                        inv_timed_out_contigs
+                        and not inv_oom_killed_contigs
+                        and len(inv_timed_out_contigs) >= len(inv.contig_shards)
+                    ):
                         raise RuntimeError(
                             f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) timed out on ALL "
                             f"{len(inv.contig_shards)} shards ({inv_timed_out_contigs})"
                         )
-                    newest_shard_mtime = max(
-                        (sh.out_path.stat().st_mtime for sh in inv.contig_shards if sh.out_path.is_file()),
-                        default=0.0,
-                    )
-                    skip_merge = (
-                        all_shards_preexisting
-                        and _is_arm_invocation_complete(inv)
-                        and inv.out_path.stat().st_mtime >= newest_shard_mtime
-                    )
-                    if skip_merge:
-                        print(
-                            f"[arm_runner] RESUME-SKIP merge arm={inv.arm_id} item={inv.item_id}",
-                            flush=True,
-                        )
+                    surviving_shard_vcfs = [sh.out_path for sh in inv.contig_shards if sh.out_path.is_file()]
+                    if inv_oom_killed_contigs and not surviving_shard_vcfs:
+                        _cleanup_oom_partial_outputs(inv)
+                        if all_shards_preexisting and _is_arm_invocation_oom_killed(inv):
+                            print(
+                                f"[arm_runner] RESUME-SKIP all-OOM arm={inv.arm_id} item={inv.item_id}",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"[arm_runner] ALL_SHARDS_OOM_SKIP_MERGE arm={inv.arm_id} item={inv.item_id} "
+                                f"oom_killed_shards={inv_oom_killed_contigs}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            _merge_wgs_shard_stats_json(
+                                inv.contig_shards,
+                                inv.stats_json_path,
+                                timed_out_shards=inv_timed_out_contigs,
+                                oom_killed_shards=inv_oom_killed_contigs,
+                                all_shards_oom=True,
+                            )
                     else:
-                        if inv.out_path.name.endswith((".vcf.gz", ".bgz")):
-                            _merge_wgs_shard_vcfs(inv.contig_shards, inv.out_path, env=tool_env, runner=eval_runner)
-                        _merge_wgs_shard_stats_json(
-                            inv.contig_shards,
-                            inv.stats_json_path,
-                            timed_out_shards=inv_timed_out_contigs,
+                        newest_shard_mtime = max(
+                            (p.stat().st_mtime for p in surviving_shard_vcfs),
+                            default=0.0,
                         )
+                        skip_merge = (
+                            all_shards_preexisting
+                            and _is_arm_invocation_complete(inv)
+                            and inv.out_path.stat().st_mtime >= newest_shard_mtime
+                        )
+                        if skip_merge:
+                            print(
+                                f"[arm_runner] RESUME-SKIP merge arm={inv.arm_id} item={inv.item_id}",
+                                flush=True,
+                            )
+                        else:
+                            if inv.out_path.name.endswith((".vcf.gz", ".bgz")):
+                                _merge_wgs_shard_vcfs(
+                                    inv.contig_shards, inv.out_path, env=tool_env, runner=eval_runner
+                                )
+                            _merge_wgs_shard_stats_json(
+                                inv.contig_shards,
+                                inv.stats_json_path,
+                                timed_out_shards=inv_timed_out_contigs,
+                                oom_killed_shards=inv_oom_killed_contigs,
+                            )
             else:
                 rc = int(exec_fn(inv))
                 executed_arms += 1
                 if inv.expected_unsupported:
+                    continue
+                if rc in _OOM_EXIT_CODES:
+                    oom_killed_shards_all.append(
+                        {
+                            "arm_id": inv.arm_id,
+                            "dataset_id": inv.dataset_id,
+                            "item_id": inv.item_id,
+                            "contig": inv.contig,
+                            "exit_code": rc,
+                        }
+                    )
+                    if not _is_arm_invocation_oom_killed(inv):
+                        _cleanup_oom_partial_outputs(inv)
+                        _write_oom_killed_stats_json(
+                            inv,
+                            exit_code=rc,
+                            wall_seconds=arm_wall_sec.get((inv.arm_id, inv.item_id, inv.contig), 0.0),
+                        )
                     continue
                 if rc != 0:
                     err_tail = last_arm_stderr.get((inv.arm_id, inv.item_id, inv.contig), "")
@@ -4657,6 +4845,7 @@ def run_pod_compute_and_harvest_live(
             "evaluation_units_completed": len(eval_receipts),
             "evaluation_receipts": eval_receipts,
             "timed_out_shards": timed_out_shards_all,
+            "oom_killed_shards": oom_killed_shards_all,
             "partial_materialization": partial_materialization,
             "ready_cohorts": ready_cohorts_recorded,
             "missing_cohorts": missing_cohorts_recorded,
@@ -4720,6 +4909,7 @@ def run_pod_compute_and_harvest_live(
         "executed_unseen_soc": executed_unseen_soc,
         "unseen_soc_canary": unseen_soc_canary_receipt,
         "evaluation_receipts": eval_receipts,
+        "oom_killed_shards": oom_killed_shards_all,
         "partial_materialization": partial_materialization,
         "ready_cohorts": ready_cohorts_recorded,
         "missing_cohorts": missing_cohorts_recorded,

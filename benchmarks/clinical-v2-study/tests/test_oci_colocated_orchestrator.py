@@ -2600,6 +2600,252 @@ def test_p6a_compute_pod_partial_cohort_resilience_runs_hifi_and_ont_and_recover
     assert orch._plan_has_newly_materialized_items(plan_p6a, summary_p, prestage) is True
 
 
+def test_oom_killed_shard_and_arm_resilience_partial_all_and_resume_skip(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify OOM-kill (`rc in (-9, 137)`) resilience for stress arms like `UC-12_2C_tile_untiled_10m`:
+    1. `_default_arm_runner` catches `rc=-9` and `rc=137`, removes partial `.vcf.gz`/`.tmp.*` files,
+       writes atomic `oom_killed: true` telemetry into `stats.json`, returns `_SHARD_OOM_EXIT_CODE`,
+       and resume-skips on re-entry (`_is_arm_invocation_complete == False`, `_is_arm_invocation_oom_killed == True`).
+    2. In `run_pod_compute_and_harvest_live`:
+       - Partial-shard OOM (`chr1` OOMs `-9`, `chr21`/`chr22` succeed) merges surviving shards,
+         records `oom_killed_shards: ["chr1"]` in merged stats and `summary_payload`, and evaluates cleanly.
+       - All-shard OOM (`chr1`/`chr21`/`chr22` all OOM `137`) skips `bcftools concat` cleanly,
+         records `oom_killed: true` in merged stats, skips missing VCF during evaluation, and still
+         completes & harvests the pod without aborting.
+       - Non-sharded OOM (`rc=-9`) records `oom_killed_shards` and does not crash the pod.
+    """
+    import lib.oci_colocated_orchestrator as orch
+
+    prestage = oci_tmp_dir / "prestage"
+    ref_dst = prestage / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    Path(f"{ref_dst}.sdf").mkdir(parents=True, exist_ok=True)
+
+    cram_p = prestage / "pods" / "P3" / "P3_C12D2_NA12878_1000G_cram.cram"
+    _write_real_colo829_cram31_slice(cram_p, ref_fa=ref_dst)
+    run_root = oci_tmp_dir / "runs" / "v1.3.x-baseline"
+    calls_dir = run_root / "calls" / "C12-D2"
+    stats_dir = run_root / "stats" / "C12-D2"
+    calls_dir.mkdir(parents=True, exist_ok=True)
+    stats_dir.mkdir(parents=True, exist_ok=True)
+
+    def _mk_shard(arm_id: str, ctg: str) -> orch.ArmInvocation:
+        return orch.ArmInvocation(
+            arm_id=arm_id,
+            dataset_id="C12-D2",
+            item_id="P3_C12D2_NA12878_1000G_cram",
+            argv=["vardictrust", "--output", str(calls_dir / f"item.{arm_id}.shard_{ctg}.vcf.gz"), "--tbi"],
+            out_path=calls_dir / f"item.{arm_id}.shard_{ctg}.vcf.gz",
+            stats_json_path=stats_dir / f"item.{arm_id}.shard_{ctg}.stats.json",
+            expected_unsupported=False,
+            mode="simple",
+            ref_fasta_id="GRCh38.d1.vd1",
+            notes=arm_id,
+            contig=ctg,
+        )
+
+    def _mk_sharded_parent(arm_id: str) -> orch.ArmInvocation:
+        shards = tuple(_mk_shard(arm_id, c) for c in ("chr1", "chr21", "chr22"))
+        return orch.ArmInvocation(
+            arm_id=arm_id,
+            dataset_id="C12-D2",
+            item_id="P3_C12D2_NA12878_1000G_cram",
+            argv=["vardictrust", "--output", str(calls_dir / f"item.{arm_id}.vcf.gz"), "--tbi"],
+            out_path=calls_dir / f"item.{arm_id}.vcf.gz",
+            stats_json_path=stats_dir / f"item.{arm_id}.stats.json",
+            expected_unsupported=False,
+            mode="simple",
+            ref_fasta_id="GRCh38.d1.vd1",
+            notes=arm_id,
+            contig_shards=shards,
+        )
+
+    partial_arm = _mk_sharded_parent("UC-12_2C_tile_untiled_10m")
+    all_oom_arm = _mk_sharded_parent("UC-12_2D_all_oom_stress")
+    non_sharded_oom_arm = orch.ArmInvocation(
+        arm_id="UC-12_2E_nonsharded_oom",
+        dataset_id="C12-D2",
+        item_id="P3_C12D2_NA12878_1000G_cram",
+        argv=["vardictrust", "--output", str(calls_dir / "item.UC-12_2E_nonsharded_oom.vcf.gz"), "--tbi"],
+        out_path=calls_dir / "item.UC-12_2E_nonsharded_oom.vcf.gz",
+        stats_json_path=stats_dir / "item.UC-12_2E_nonsharded_oom.stats.json",
+        expected_unsupported=False,
+        mode="simple",
+        ref_fasta_id="GRCh38.d1.vd1",
+        notes="nonsharded",
+    )
+
+    # Pre-create stale truncated .tmp.<pid> artifact on partial_arm chr1 to confirm cleanup
+    stale_tmp = calls_dir / f"{partial_arm.contig_shards[0].out_path.name}.tmp.49713"
+    stale_tmp.write_bytes(b"")
+
+    cohorts = [c for c in orch.load_claims_matrix(orch.DEFAULT_CLAIMS_MATRIX) if c.dataset_id == "C12-D2"]
+    assert cohorts
+    ev_unit = EvaluationUnitSpec(
+        claim_id="C12",
+        dataset_id="C12-D2",
+        item_id="P3_C12D2_NA12878_1000G_cram",
+        cohort=cohorts[0],
+        alignment_path=cram_p,
+        normal_alignment_path=None,
+        ref_fasta_id="GRCh38.d1.vd1",
+        ref_fasta_path=ref_dst,
+        rtg_sdf_dir=Path(f"{ref_dst}.sdf"),
+        truth_vcf=None,
+        eval_bed=None,
+        paired_somatic=False,
+        is_wgs=True,
+        enable_phase_compare=False,
+        is_wt_blank=False,
+        single_primer=False,
+        arm_vcfs={
+            partial_arm.arm_id: partial_arm.out_path,
+            all_oom_arm.arm_id: all_oom_arm.out_path,
+            non_sharded_oom_arm.arm_id: non_sharded_oom_arm.out_path,
+        },
+        arm_stats_jsons={
+            partial_arm.arm_id: partial_arm.stats_json_path,
+            all_oom_arm.arm_id: all_oom_arm.stats_json_path,
+            non_sharded_oom_arm.arm_id: non_sharded_oom_arm.stats_json_path,
+        },
+        arm_modes={
+            partial_arm.arm_id: "simple",
+            all_oom_arm.arm_id: "simple",
+            non_sharded_oom_arm.arm_id: "simple",
+        },
+        arm_notes={
+            partial_arm.arm_id: "partial_oom",
+            all_oom_arm.arm_id: "all_oom",
+            non_sharded_oom_arm.arm_id: "nonsharded_oom",
+        },
+        arm_shard_contigs={
+            partial_arm.arm_id: ("chr1", "chr21", "chr22"),
+            all_oom_arm.arm_id: ("chr1", "chr21", "chr22"),
+        },
+    )
+
+    plan = orch.ColocatedPodExecutionPlan(
+        pod_id="P3",
+        engine_tag="v1.3.x-baseline",
+        cache_dir=oci_tmp_dir,
+        manifest_path=oci_tmp_dir / "missing_manifest.json",
+        run_root=run_root,
+        calls_dir=run_root / "calls",
+        stats_dir=run_root / "stats",
+        results_dir=run_root / "results",
+        soc_dir=run_root / "soc",
+        goldens_out_dir=oci_tmp_dir / "goldens" / "P3",
+        vardictrust_bin=oci_tmp_dir / "bin" / "vardictrust",
+        gate_g_bin=None,
+        gate_g_mask=None,
+        available_presets=("wgs",),
+        arm_a_wgs_stratum="320mb",
+        remapped_references={"GRCh38.d1.vd1": {"fasta_path": str(ref_dst)}},
+        pod_items=({"id": "P3_C12D2_NA12878_1000G_cram", "dest": "pods/P3/P3_C12D2_NA12878_1000G_cram.cram"},),
+        arm_invocations=(partial_arm, all_oom_arm, non_sharded_oom_arm),
+        evaluation_units=(ev_unit,),
+        unseen_soc_enabled=False,
+        unseen_soc_mode="auto-canary",
+        unseen_soc_invocations=(),
+        stages=("plane1_compute", "plane1_eval", "golden_harvest"),
+        baseline_results_dir=None,
+        drive_archive=False,
+        rclone_remote="vardictrust_gdrive",
+        arms_filter=None,
+        required_retained_item_ids=(),
+    )
+
+    subproc_calls: list[list[str]] = []
+    real_subproc_run = subprocess.run
+
+    def fake_subproc_run(cmd, *args, **kwargs):
+        cmd_list = [str(c) for c in cmd]
+        if cmd_list and cmd_list[0] == "vardictrust":
+            subproc_calls.append(cmd_list)
+            out_arg = Path(cmd_list[cmd_list.index("--output") + 1])
+            if "UC-12_2C_tile_untiled_10m.shard_chr1" in out_arg.name:
+                return subprocess.CompletedProcess(cmd_list, -9, stdout="", stderr="Killed\n")
+            if "UC-12_2D_all_oom_stress" in out_arg.name:
+                return subprocess.CompletedProcess(cmd_list, 137, stdout="", stderr="Killed\n")
+            if "UC-12_2E_nonsharded_oom" in out_arg.name:
+                return subprocess.CompletedProcess(cmd_list, -9, stdout="", stderr="Killed\n")
+            _write_real_golden_vcf_gz(out_arg, max_records=2, chrom_override="chr1")
+            st_p = stats_dir / (out_arg.name.replace(".vcf.gz", ".stats.json"))
+            st_p.write_text('{"cpu_seconds": 1.2, "wall_seconds": 0.4, "exceptions_caught": 0}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+        return real_subproc_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(orch.subprocess, "run", fake_subproc_run)
+    monkeypatch.setattr(
+        orch,
+        "harvest_pod_goldens_and_fixtures",
+        lambda pod_id, cache_dir, *, cases, out_dir=None, ledger=None, vardictrust_bin=None, strict=True: (
+            Path(out_dir).mkdir(parents=True, exist_ok=True),
+            (Path(out_dir) / "harvest_manifest.json").write_text("{}\n", encoding="utf-8"),
+            HarvestManifest(
+                pod_id=pod_id,
+                manifest_path=Path(out_dir) / "harvest_manifest.json",
+                harvest_dir=Path(out_dir),
+                artifacts=[],
+                slice_equivalence_results={},
+                switch50_results={},
+                switch49_results={},
+                closure_stats={c.case_id: {"seed_reads": 10, "closed_reads": 10} for c in cases},
+                all_gates_passed=True,
+                marked_harvested=True,
+                created_utc="2026-12-22T00:00:00Z",
+            ),
+        )[-1],
+    )
+
+    ledger = CheckpointLedger(run_root / "oom_resilience_ledger.jsonl")
+    res = run_pod_compute_and_harvest_live(plan, ledger=ledger, dry_run=False)
+
+    assert res["completed_recorded"] is True
+    assert res["harvested_recorded"] is True
+    assert not stale_tmp.exists(), "Stale .vcf.gz.tmp.<pid> must be unlinked after OOM kill"
+
+    # 1. Partial-shard OOM: chr1 recorded as OOM_KILLED; chr21+chr22 merged into parent VCF + stats.json
+    chr1_sh = partial_arm.contig_shards[0]
+    assert orch._is_arm_invocation_oom_killed(chr1_sh) is True
+    assert orch._is_arm_invocation_complete(chr1_sh) is False
+    assert partial_arm.out_path.is_file()
+    partial_merged_stats = json.loads(partial_arm.stats_json_path.read_text(encoding="utf-8"))
+    assert partial_merged_stats["oom_killed_shards"] == ["chr1"]
+    assert partial_merged_stats.get("oom_killed") is not True
+
+    # 2. All-shard OOM: parent VCF absent, merged stats marks oom_killed=True + all 3 contigs
+    assert not all_oom_arm.out_path.exists()
+    assert orch._is_arm_invocation_oom_killed(all_oom_arm) is True
+    all_oom_stats = json.loads(all_oom_arm.stats_json_path.read_text(encoding="utf-8"))
+    assert all_oom_stats["oom_killed"] is True
+    assert all_oom_stats["oom_killed_shards"] == ["chr1", "chr21", "chr22"]
+
+    # 3. Non-sharded OOM: recorded cleanly, no VCF left behind
+    assert not non_sharded_oom_arm.out_path.exists()
+    assert orch._is_arm_invocation_oom_killed(non_sharded_oom_arm) is True
+
+    # 4. Evaluation ran on the 1 surviving merged arm VCF and skipped the 2 absent all-OOM arms
+    assert len(res["evaluation_receipts"]) == 1
+    assert res["evaluation_receipts"][0]["evaluated_arms"] == 1
+    assert len(res["oom_killed_shards"]) == 5
+    summary_data = json.loads(orch._resolve_plane1_summary_path(plan).read_text(encoding="utf-8"))
+    assert len(summary_data["oom_killed_shards"]) == 5
+
+    # 5. Re-running on a fresh ledger resume-skips EVERY complete AND previously OOM-killed shard (0 subprocess calls!)
+    subproc_calls.clear()
+    ledger2 = CheckpointLedger(run_root / "oom_resilience_ledger2.jsonl")
+    res2 = run_pod_compute_and_harvest_live(plan, ledger=ledger2, dry_run=False)
+    assert res2["completed_recorded"] is True
+    assert subproc_calls == [], f"Expected 0 vardictrust re-invocations on resume-skip, got {subproc_calls}"
+
+
+
 
 
 

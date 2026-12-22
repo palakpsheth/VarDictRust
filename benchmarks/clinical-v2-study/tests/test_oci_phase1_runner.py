@@ -3152,6 +3152,39 @@ def test_render_phase1_worker_script_wires_bg_uploader_loop_per_pod_flush_and_ex
         assert p0_conv < loop_start < c_pod < flush_after < final_push
 
 
+def test_install_and_start_worker_service_sets_oom_policy_continue(phase1_tmp_dir: Path) -> None:
+    """
+    Regression for w01b_p3 systemd unit crash (`Result: oom-kill`): `_install_and_start_worker_service`
+    MUST set `OOMPolicy=continue` under `[Service]` so a kernel OOM-kill of a child `vardictrust`
+    stress arm (`UC-12_2C_tile_untiled_10m`) returns `rc=-9` to the Python orchestrator instead of
+    letting Ubuntu 24.04 systemd (`OOMPolicy=stop` default) terminate the whole worker unit.
+    """
+    from lib.oci_phase1_runner import _install_and_start_worker_service
+
+    captured_remote_cmds: list[str] = []
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        captured_remote_cmds.append(str(cmd[-1]))
+        return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+
+    ssh_identity_path = phase1_tmp_dir / "id_ed25519"
+    ssh_identity_path.write_text("dummy", encoding="utf-8")
+    _install_and_start_worker_service(
+        "152.70.141.243",
+        ssh_identity_path,
+        "#!/usr/bin/env bash\necho ok\n",
+        subprocess_runner=_fake_subproc,
+    )
+    assert len(captured_remote_cmds) == 1
+    remote_cmd = captured_remote_cmds[0]
+    svc_idx = remote_cmd.index("[Service]")
+    oom_idx = remote_cmd.index("OOMPolicy=continue", svc_idx)
+    install_idx = remote_cmd.index("[Install]", svc_idx)
+    assert svc_idx < oom_idx < install_idx
+    assert "Restart=no\nOOMPolicy=continue\n" in remote_cmd
+
+
+
 
 
 
