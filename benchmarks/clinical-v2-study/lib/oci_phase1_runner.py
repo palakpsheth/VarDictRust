@@ -3022,14 +3022,16 @@ def _sync_remote_dir_to_local(
     local_dir: Path,
     *,
     excludes: Sequence[str] = (),
+    timeout_sec: float = 7200.0,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
     local_dir.mkdir(parents=True, exist_ok=True)
     ssh_opt = (
         f"ssh -i {shlex.quote(str(ssh_key_path))} -o BatchMode=yes -o StrictHostKeyChecking=accept-new "
-        "-o UserKnownHostsFile=/dev/null -o ConnectTimeout=20"
+        "-o UserKnownHostsFile=/dev/null -o ConnectTimeout=20 "
+        "-o ServerAliveInterval=30 -o ServerAliveCountMax=6 -c aes128-gcm@openssh.com"
     )
-    cmd: list[str] = ["rsync", "-az"]
+    cmd: list[str] = ["rsync", "-a", "--partial", "--timeout=180"]
     for ex in excludes:
         cmd.extend(["--exclude", str(ex)])
     cmd.extend(["-e", ssh_opt, f"ubuntu@{vm_ip}:{remote_dir.rstrip('/')}/", f"{local_dir}/"])
@@ -3038,7 +3040,7 @@ def _sync_remote_dir_to_local(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=1800,
+        timeout=timeout_sec,
         check=False,
     )
     if res.returncode != 0:

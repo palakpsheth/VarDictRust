@@ -1397,9 +1397,11 @@ def test_fail_closed_push_pod_exact_ledger_keys_same_ad_drain_and_payg_caps(
     identity_file = phase1_tmp_dir / "oci_vm_ed25519"
     identity_file.write_text("dummy\n", encoding="utf-8")
     seen_rsync: list[list[str]] = []
+    seen_timeouts: list[float | None] = []
 
-    def fake_rsync_fail(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+    def fake_rsync_fail(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         seen_rsync.append(list(cmd))
+        seen_timeouts.append(kw.get("timeout"))
         return subprocess.CompletedProcess(cmd, 23, stdout="", stderr="rsync partial transfer")
 
     with pytest.raises(RuntimeError, match="rsync"):
@@ -1411,8 +1413,12 @@ def test_fail_closed_push_pod_exact_ledger_keys_same_ad_drain_and_payg_caps(
             excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
             subprocess_runner=fake_rsync_fail,
         )
+    assert seen_rsync[0][:4] == ["rsync", "-a", "--partial", "--timeout=180"]
+    assert "-az" not in seen_rsync[0] and "-z" not in seen_rsync[0]
+    assert seen_timeouts == [7200.0]
     assert "--exclude" in seen_rsync[0] and "checkpoint_ledger.jsonl" in seen_rsync[0]
     assert "StrictHostKeyChecking=accept-new" in " ".join(seen_rsync[0])
+    assert "aes128-gcm@openssh.com" in " ".join(seen_rsync[0])
 
     # 3. Guard :2159 preserves Always-Free VM.Standard.A1.Flex Head even when global_plane2a_done + 0 staging vols
     infra = _make_infra(phase1_tmp_dir)
