@@ -346,7 +346,7 @@ def mount_attached_staging_volume(
         'sudo mount "$DEV" "$MNT"\n'
     )
     res = subprocess_runner(
-        ["bash", "-lc", script],
+        ["bash", "-c", script],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -374,7 +374,7 @@ def unmount_staging_volume(
         'if mountpoint -q "$MNT"; then sudo umount "$MNT"; fi\n'
     )
     res = subprocess_runner(
-        ["bash", "-lc", script],
+        ["bash", "-c", script],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -605,7 +605,7 @@ def transfer_cross_ad_volume_via_receiver(
             'sync\n'
         )
         res = subprocess_runner(
-            [*ssh_base, f"{ssh_user}@{head_public_ip}", f"bash -lc {shlex.quote(sync_script)}"],
+            [*ssh_base, f"{ssh_user}@{head_public_ip}", f"bash -c {shlex.quote(sync_script)}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -631,7 +631,7 @@ def transfer_cross_ad_volume_via_receiver(
                 'sudo umount "$CACHE" 2>/dev/null || true\n'
             )
             subprocess_runner(
-                [*ssh_base, f"{ssh_user}@{worker_public_ip}", f"bash -lc {shlex.quote(unmount_src)}"],
+                [*ssh_base, f"{ssh_user}@{worker_public_ip}", f"bash -c {shlex.quote(unmount_src)}"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -698,7 +698,7 @@ def transfer_cross_ad_volume_via_receiver(
                         [
                             *ssh_base,
                             f"{ssh_user}@{head_public_ip}",
-                            f"bash -lc {shlex.quote(f'sync; sudo umount {shlex.quote(str(recv_mnt))} 2>/dev/null || true')}",
+                            f"bash -c {shlex.quote(f'sync; sudo umount {shlex.quote(str(recv_mnt))} 2>/dev/null || true')}",
                         ],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
@@ -1660,6 +1660,10 @@ def run_priority_drive_drain_cycle(
 
     rclone_flags = tuple(build_drain_rclone_args())
     drain_env = _build_bounded_drain_env()
+    # Always resolve rclone/samtools from the head VM's study_root (e.g., aarch64 drain_a1),
+    # never from a mounted x86_64 worker staging volume's conda-cli/bin/ (Exec format error).
+    head_rclone_env = _build_rclone_env(study_root, conf_path, base_env=drain_env, materialize=False)
+    eff_rclone_bin = rclone_bin or _resolve_rclone_bin(None, head_rclone_env)
     pod_results: dict[str, dict[str, Any]] = {}
 
     def _pre_file_oauth_gate(_local_file: Path, _remote_target: str, sz: int) -> None:
@@ -1691,7 +1695,7 @@ def run_priority_drive_drain_cycle(
                 remote=remote,
                 remote_prefix=remote_prefix,
                 rclone_config=conf_path,
-                rclone_bin=rclone_bin,
+                rclone_bin=eff_rclone_bin,
                 verify_remote=True,
                 max_daily_upload_bytes=rem_bytes,
                 upload_ledger_path=cycle_ledger,
@@ -1726,7 +1730,7 @@ def run_priority_drive_drain_cycle(
             remote=remote,
             remote_prefix=remote_prefix,
             rclone_config=conf_path,
-            rclone_bin=rclone_bin,
+            rclone_bin=eff_rclone_bin,
             max_daily_upload_bytes=coordinated_ledger.oci_remaining_bytes(now_epoch=now),
             upload_ledger_path=refseq_cycle_ledger,
             qos_probe_fn=cloud_unthrottled_qos_probe,
@@ -1806,8 +1810,8 @@ def run_priority_drive_drain_cycle(
                     ref_fasta=ref_fasta,
                     prestage_dir=pod_prestage,
                     expected_sq_md5=exp_sq,
-                    rclone_bin=rclone_bin,
-                    env=drain_env,
+                    rclone_bin=eff_rclone_bin,
+                    env=head_rclone_env,
                     runner=subprocess_runner,
                 )
                 if not vres.get("verified", False):

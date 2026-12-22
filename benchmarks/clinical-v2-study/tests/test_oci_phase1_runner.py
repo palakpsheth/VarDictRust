@@ -2143,11 +2143,13 @@ def test_supervise_phase1_once_keeps_calling_only_volume_at_0vpu_on_preemption_r
     assert reloaded["workers"]["w06_p8a"]["volume_vpus_per_gb"] == 0
 
 
-def test_target_recovery_volume_vpus_and_pilot_plane1_transition() -> None:
+def test_target_recovery_volume_vpus_and_pilot_plane1_transition(phase1_tmp_dir: Path) -> None:
     """
-    Regression for w01b_p3 preemption recovery at 20 VPU:
+    Regression for w01b_p3 & w04_p6 preemption recovery VPU selection:
     1) `_target_recovery_volume_vpus` MUST keep already-0-VPU volumes at 0 VPU
-       even if `remote_status.detail` is `plane0_and_plane1_P3`.
+       when `remote_status.detail` is `plane0_and_plane1_P3` or `plane1_*`,
+       while ALWAYS recovering active Plane-0 staging (`plane0_P*` / `plane0_p*`,
+       e.g. `w04_p6` at `plane0_P6a`) at 20 VPU even if `volume_vpus_per_gb == 0`.
     2) Pilot worker scripts (P2/P3) MUST emit `write_status "RUNNING" "plane1_{p}"`
        between `plane0_conveyor.py` and `compute-pod`.
     """
@@ -2166,6 +2168,15 @@ def test_target_recovery_volume_vpus_and_pilot_plane1_transition() -> None:
     assert _target_recovery_volume_vpus(
         {"remote_status": {"detail": "plane0_and_plane1_P2"}}
     ) == 20
+    assert _target_recovery_volume_vpus(
+        {"volume_vpus_per_gb": 0, "remote_status": {"detail": "plane0_P6a"}}
+    ) == 20
+    assert _target_recovery_volume_vpus(
+        {"volume_vpus_per_gb": 0, "remote_status": {"detail": "plane0_p1_missing_tail"}}
+    ) == 20
+    assert _target_recovery_volume_vpus(
+        {"volume_vpus_per_gb": 0, "remote_status": {"detail": "plane1_P6a"}}
+    ) == 0
 
     specs = {s.worker_id: s for s in WAVE1_CORE_WORKER_SPECS}
     script = _render_chain_worker_script(
@@ -2178,6 +2189,282 @@ def test_target_recovery_volume_vpus_and_pilot_plane1_transition() -> None:
     p1_idx = script.index('write_status "RUNNING" "plane1_P3"')
     compute_idx = script.index("compute-pod --pod P3")
     assert p0_idx < p1_idx < compute_idx
+
+    # End-to-end supervise_phase1_once recovery for w04_p6 with volume_vpus_per_gb=0 during plane0_P6a
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_w04_20vpu.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "workers": {
+                "w04_p6": {
+                    "worker_id": "w04_p6",
+                    "wave": 1,
+                    "pods": ["P6a", "P6b"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.evictedw04",
+                    "volume_ocid": "ocid1.volume.oc1.phx.volw04",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.attw04",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "shape": "VM.Standard.E5.Flex",
+                    "public_ip": "129.146.10.40",
+                    "private_ip": "10.42.1.40",
+                    "volume_gbs": 1600,
+                    "volume_vpus_per_gb": 0,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                    "preemption_recoveries": 1,
+                    "remote_status": {"state": "RUNNING", "detail": "plane0_P6a"},
+                }
+            },
+        },
+    )
+    vpu_updates: list[int] = []
+
+    def fake_oci(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "TERMINATED"}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume update" in joined:
+            vpu_updates.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.volw04"}}))
+        if "bv volume get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "129.146.10.41", "private-ip": "10.42.1.41"}]}))
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.recw04"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.newattw04", "device": "/dev/oracleoci/oraclevdb"}})
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def fake_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "ssh":
+            remote_cmd = cmd[-1]
+            if "BIND_MOUNT_OK" in remote_cmd:
+                return _ok_proc("BIND_MOUNT_OK\n")
+            if "vardictrust_bootstrap_ok" in remote_cmd:
+                return _ok_proc("done\n")
+            if "WORKER_SERVICE_ACTIVE" in remote_cmd:
+                return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    rep = supervise_phase1_once(
+        infra=infra,
+        oci_runner=OciCliRunner(subprocess_runner=fake_oci, dry_run=False),
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        preemptible_only=True,
+        subprocess_runner=fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True, "remote_mode": "0400"},
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep["ok"] is True
+    assert vpu_updates == [0, 20], f"Active Plane-0 staging worker w04_p6 must recover at 20 VPU, got {vpu_updates}"
+    reloaded = json.loads(state_p.read_text(encoding="utf-8"))
+    assert reloaded["workers"]["w04_p6"]["volume_vpus_per_gb"] == 20
+
+
+def test_supervise_phase1_once_pregates_unseen_soc_spawns_at_165_usd_cutoff(
+    phase1_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Pre-gate Wave-1 Unseen-SoC workers (w12..w17) at `UNSEEN_SOC_CANARY_CUTOFF_USD` ($165.00):
+    1) Below $165.00 (e.g. $149.49), `unseen_soc` workers remain eligible and launch normally.
+    2) At or above $165.00, `unseen_soc` workers record zero-VM `COMPLETED` entries without
+       launching any VM or Block Volume, while non-SoC workers still launch and `all_wave1_done`
+       stays compatible with Global Plane 2A / Head teardown.
+    """
+    from lib.oci_phase1_runner import (
+        UNSEEN_SOC_CANARY_CUTOFF_USD,
+        WAVE1_CORE_WORKER_SPECS,
+        WAVE1_SELECTIVE_ARM_A_SPECS,
+        WAVE1_UNSEEN_SOC_SPECS,
+        load_phase1_state,
+    )
+
+    assert UNSEEN_SOC_CANARY_CUTOFF_USD == 165.0
+
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_soc_gate.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+
+    core_done = {
+        "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED", "pods": ["P0"]},
+        **{
+            sp.worker_id: {"worker_id": sp.worker_id, "state": "HANDED_OFF", "pods": list(sp.pods)}
+            for sp in WAVE1_CORE_WORKER_SPECS
+        },
+    }
+
+    launched_names: list[str] = []
+    created_vols: list[str] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "144.24.9.101", "private-ip": "10.42.1.101"}]}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "RUNNING"}}))
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            dn = cmd[cmd.index("--display-name") + 1]
+            launched_names.append(dn)
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.instance.oc1.phx.soc{len(launched_names)}"}}))
+        if "bv volume create" in joined:
+            dn = cmd[cmd.index("--display-name") + 1]
+            created_vols.append(dn)
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.volume.oc1.phx.socvol{len(created_vols)}"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps(
+                    {
+                        "data": {
+                            "id": f"ocid1.volumeattachment.oc1.phx.socatt{len(launched_names)}",
+                            "device": "/dev/oracleoci/oraclevdb",
+                        }
+                    }
+                )
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "vardictrust_bootstrap_ok" in joined or "cloud-init status" in joined:
+            return _ok_proc("done\n")
+        if "BIND_MOUNT_OK" in joined:
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "POST_SYNC_ENV_OK" in joined:
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in joined:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+
+    # 1) Below $165.00 ($149.49): unseen_soc worker w12_soc_colo829_ilmn launches normally
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "last_zero_spend_guard_epoch": 100.0,
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 149.49,
+                "spawn_allowed": True,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": [],
+            },
+            "workers": {
+                **core_done,
+                **{
+                    sp.worker_id: {"worker_id": sp.worker_id, "state": "COMPLETED", "pods": list(sp.pods)}
+                    for sp in WAVE1_SELECTIVE_ARM_A_SPECS
+                },
+            },
+        },
+    )
+    rep_below = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=1,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep_below["ok"] is True
+    assert not any(a.startswith("skipped_unseen_soc_budget_cutoff:") for a in rep_below["actions"])
+    assert launched_names == ["vardictrust-p1-w12_soc_colo829_ilmn"]
+    assert created_vols == ["vardictrust-p1-w12_soc_colo829_ilmn"]
+    assert rep_below["workers"]["w12_soc_colo829_ilmn"] == "RUNNING"
+
+    # 2) At >= $165.00 ($165.00): all 6 unseen_soc workers (w12..w17) skip with 0 VMs / 0 volumes,
+    #    while non-SoC w18_arma_c08d4 still launches normally under the $215 general spawn cutoff.
+    launched_names.clear()
+    created_vols.clear()
+    ledger_high = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_soc_gate_high.jsonl", max_budget_usd=240.0)
+    monkeypatch.setattr(
+        "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
+        lambda *a, **kw: {
+            "ok": True,
+            "guarded_spend_usd": 165.00,
+            "spawn_allowed": True,
+            "emergency_teardown_triggered": False,
+            "trigger_reasons": [],
+        },
+    )
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "workers": dict(core_done),
+        },
+    )
+    rep_cutoff = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger_high,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=1,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 200.0,
+    )
+    assert rep_cutoff["ok"] is True
+    assert launched_names == ["vardictrust-p1-w18_arma_c08d4"], (
+        f"Expected zero unseen_soc VMs and non-SoC w18 launch, got {launched_names}"
+    )
+    assert created_vols == ["vardictrust-p1-w18_arma_c08d4"], (
+        f"Expected zero unseen_soc Block Volumes, got {created_vols}"
+    )
+
+    st_cutoff = load_phase1_state(state_p)
+    for soc_spec in WAVE1_UNSEEN_SOC_SPECS:
+        assert f"skipped_unseen_soc_budget_cutoff:{soc_spec.worker_id}" in rep_cutoff["actions"]
+        w_entry = st_cutoff["workers"][soc_spec.worker_id]
+        assert w_entry["state"] == "COMPLETED"
+        assert w_entry["hourly_usd"] == 0.0
+        assert w_entry["preemptible"] is True
+        assert w_entry["pods"] == list(soc_spec.pods)
+        assert w_entry["detail"] == "skipped_unseen_soc_budget_cutoff:165.00>=165.00"
+        assert isinstance(w_entry["updated_epoch"], float)
+        assert "instance_ocid" not in w_entry
+        assert "volume_ocid" not in w_entry
+
+    assert all(
+        str(st_cutoff["workers"][s.worker_id]["state"]).upper() in ("COMPLETED", "HANDED_OFF")
+        for s in (*WAVE1_CORE_WORKER_SPECS, *WAVE1_UNSEEN_SOC_SPECS)
+    )
 
 
 

@@ -1546,10 +1546,17 @@ def score_msi_vs_msisensor(
     msi_high_pct_threshold: float = 10.0,
     vardict_hp_indel_mb_threshold: float = 20.0,
     expected_msi_status: str | None = None,
+    somatic_only_if_paired: bool = True,
 ) -> dict[str, Any]:
     """
     Score `HPC-5` MSI concordance comparing VarDictRust PASS homopolymer-indel burden
     (indels/Mb) against `msisensor-pro` `%` somatic unstable microsatellite sites.
+
+    When `somatic_only_if_paired=True` (default) and a PASS indel record carries INFO
+    `STATUS=` (paired tumor/normal VarDict VCF), only somatic calls in
+    `SOMATIC_PASS_STATUSES` (`StrongSomatic`, `LikelySomatic`) are counted so germline
+    and LOH PASS indels do not inflate the MSI burden. Unpaired VCFs without `STATUS=`
+    continue counting all PASS indels.
     """
     vcf_p = Path(vardict_vcf)
     msi_p = Path(msisensor_output_path)
@@ -1579,6 +1586,8 @@ def score_msi_vs_msisensor(
 
     pass_indels = 0
     hp_indels = 0
+    somatic_status_filtered = False
+    germline_or_nonsomatic_indels_excluded = 0
     with _open_text_maybe_gz(vcf_p) as fh:
         for raw in fh:
             if not raw or raw.startswith("#"):
@@ -1590,6 +1599,13 @@ def score_msi_vs_msisensor(
             alt = cols[4].split(",", 1)[0].strip().upper()
             if len(ref) == len(alt) or alt.startswith("<"):
                 continue
+            if somatic_only_if_paired:
+                info = _parse_info_map(cols[7])
+                if "STATUS" in info:
+                    somatic_status_filtered = True
+                    if info.get("STATUS") not in SOMATIC_PASS_STATUSES:
+                        germline_or_nonsomatic_indels_excluded += 1
+                        continue
             pass_indels += 1
             if hp_index is None:
                 hp_indels += 1
@@ -1619,6 +1635,8 @@ def score_msi_vs_msisensor(
         "status_concordant_with_msisensor": (vd_status == msisensor_status) if vd_status is not None else None,
         "expected_msi_status": expected_msi_status,
         "matches_expected_status": (vd_status == expected_msi_status) if (vd_status and expected_msi_status) else None,
+        "somatic_status_filtered": somatic_status_filtered,
+        "germline_or_nonsomatic_indels_excluded": germline_or_nonsomatic_indels_excluded,
     }
 
 

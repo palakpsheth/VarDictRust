@@ -982,6 +982,8 @@ def test_same_ad_0vpu_mount_comma_tags_large_file_50m_128m_detach_and_cross_ad_f
     assert ["bv", "volume", "update", "--volume-id", "ocid1.volume.oc1.phx.recvvol01", "--vpus-per-gb", "0", "--force"] in cross_runner.calls
     assert ["bv", "volume", "delete", "--volume-id", "ocid1.volume.oc1.phx.w03vol", "--force"] in cross_runner.calls
     assert any("10.42.1.55" in c and "rsync" in c for c in ssh_calls)
+    assert all("bash -lc" not in c for c in ssh_calls)
+    assert any("bash -c" in c for c in ssh_calls)
 
     # 4. Mount attached 0-VPU volume at /mnt/media_backups/oci_volumes/<wid>, verify 50m large-file gate,
     #    unmount -> explicit detach -> bv volume delete --force ordering!
@@ -1090,5 +1092,141 @@ def test_same_ad_0vpu_mount_comma_tags_large_file_50m_128m_detach_and_cross_ad_f
     detach_idx = next(i for i, c in enumerate(disc_runner.calls) if c[:3] == ["compute", "volume-attachment", "detach"])
     del_idx = next(i for i, c in enumerate(disc_runner.calls) if c[:3] == ["bv", "volume", "delete"])
     assert detach_idx < del_idx, "Explicit detach MUST precede bv volume delete --force"
+
+
+def test_mount_and_unmount_staging_volume_use_non_login_bash(oci_tmp_dir: Path) -> None:
+    """Regression guard: non-login `bash -c` avoids Ubuntu `~/.bash_logout` `clear_console` rc=1 under systemd."""
+    from lib.oci_always_free_drain import mount_attached_staging_volume, unmount_staging_volume
+
+    recorded: list[list[str]] = []
+
+    def _ok_runner(cmd, **kw):
+        recorded.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    mnt_pt = oci_tmp_dir / "oci_volumes" / "w02_p4b"
+    out_mnt = mount_attached_staging_volume(
+        "/dev/oracleoci/oraclevdb",
+        mnt_pt,
+        volume_label="vt_w02_p4b",
+        subprocess_runner=_ok_runner,
+    )
+    assert out_mnt == mnt_pt.resolve()
+
+    unmount_staging_volume(mnt_pt, subprocess_runner=_ok_runner)
+
+    assert len(recorded) == 2
+    mount_cmd, unmount_cmd = recorded
+    assert mount_cmd[:2] == ["bash", "-c"]
+    assert "-lc" not in mount_cmd
+    assert 'if mountpoint -q "$MNT"; then exit 0; fi' in mount_cmd[2]
+    assert 'sudo mount "$DEV" "$MNT"' in mount_cmd[2]
+
+    assert unmount_cmd[:2] == ["bash", "-c"]
+    assert "-lc" not in unmount_cmd
+    assert 'if mountpoint -q "$MNT"; then sudo umount "$MNT"; fi' in unmount_cmd[2]
+
+    # Non-zero return codes still propagate as RuntimeError
+    def _fail_runner(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated mount error")
+
+    with pytest.raises(RuntimeError, match="Failed mounting attached staging volume.*rc=1"):
+        mount_attached_staging_volume("/dev/oracleoci/oraclevdb", mnt_pt, subprocess_runner=_fail_runner)
+    with pytest.raises(RuntimeError, match="Failed unmounting staging volume.*rc=1"):
+        unmount_staging_volume(mnt_pt, subprocess_runner=_fail_runner)
+
+
+def test_drain_cycle_resolves_head_rclone_not_mounted_worker_volume_binary(
+    oci_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression guard: aarch64 head VM must use its own study_root rclone, never a mounted x86_64 worker volume's rclone."""
+    now_ts = time.time()
+    head_rclone = oci_tmp_dir / "conda-cli" / "bin" / "rclone"
+    head_rclone.parent.mkdir(parents=True, exist_ok=True)
+    head_rclone.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(head_rclone, 0o755)
+
+    vol_mount_dir = oci_tmp_dir / "oci_volumes" / "w02_p4b"
+    foreign_rclone = vol_mount_dir / "conda-cli" / "bin" / "rclone"
+    foreign_rclone.parent.mkdir(parents=True, exist_ok=True)
+    foreign_rclone.write_bytes(b"\x7fELF\x02\x01\x01\x00foreign-x86-64")
+    os.chmod(foreign_rclone, 0o755)
+
+    manifest_slice = _load_real_manifest_slice({"P2_HPC5_ILM1_SampleA_SRR13289963"})
+    t1_item = manifest_slice["items"][0]
+    real_cram, real_crai, real_ref_fa, real_m5 = _build_real_colo829_hg19_cram(oci_tmp_dir / "real_colo829_arch")
+    for ref_cfg in manifest_slice["references"].values():
+        ref_cfg["fasta_path"] = str(real_ref_fa)
+        ref_cfg["expected_sq_md5_subset"] = {"chr1": real_m5}
+    mf_path = oci_tmp_dir / "manifest_arch.json"
+    mf_path.write_text(json.dumps(manifest_slice), encoding="utf-8")
+
+    cram_p = vol_mount_dir / "prestage" / t1_item["dest"]
+    crai_p = Path(f"{cram_p}.crai")
+    cram_p.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(real_cram, cram_p)
+    shutil.copy2(real_crai, crai_p)
+
+    conf_p = _write_mock_rclone_conf(oci_tmp_dir, age_sec=30.0, now_epoch=now_ts)
+    coord = CoordinatedUploadLedger(oci_tmp_dir / "logs" / "oci_upload_ledger_arch.jsonl")
+
+    seen_archive_rclone_bins: list[str | None] = []
+    seen_verify_cmds: list[list[str]] = []
+
+    def _fake_archive(**kw):
+        seen_archive_rclone_bins.append(kw.get("rclone_bin"))
+        assert Path(kw["cache_dir"]) == vol_mount_dir.resolve()
+        return {"ok": True, "archived": [{"id": t1_item["id"]}], "failed": [], "deferred_daily_cap": []}
+
+    def _fake_lsjson(cmd, **kw):
+        seen_verify_cmds.append(list(cmd))
+        target = cmd[-1]
+        src = crai_p if target.endswith(".crai") else cram_p
+        raw = src.read_bytes()
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps([{"ID": f"id-{src.name}", "Size": len(raw), "Hashes": {"md5": _md5_bytes(raw)}}]),
+            stderr="",
+        )
+
+    class _NoopOciRunner(OciCliRunner):
+        def __init__(self) -> None:
+            super().__init__(dry_run=True)
+
+        def run_json(self, args, **kw):
+            return {"data": {}}
+
+    monkeypatch.setattr("lib.oci_always_free_drain.archive_pod_items_to_drive", _fake_archive)
+    monkeypatch.setattr("lib.oci_always_free_drain.sync_csra_refseq_cache_with_drive", lambda **kw: {"ok": True})
+
+    rep = run_priority_drive_drain_cycle(
+        pod_volume_map={"P2": "ocid1.volume.oc1.phx.volp4b"},
+        manifest_path=mf_path,
+        cache_dir=oci_tmp_dir,
+        coordinated_ledger=coord,
+        oci_runner=_NoopOciRunner(),
+        rclone_config=conf_p,
+        protected_volume_ocids=("ocid1.volume.oc1.phx.volp4b",),
+        volume_mount_root=oci_tmp_dir / "oci_volumes",
+        volume_attachments={
+            "ocid1.volume.oc1.phx.volp4b": {
+                "attachment_ocid": "ocid1.volumeattachment.oc1.phx.attp4b",
+                "device": "/dev/oracleoci/oraclevdb",
+                "worker_id": "w02_p4b",
+            }
+        },
+        mount_volume_fn=lambda dev, mp, **kw: mp,
+        unmount_volume_fn=lambda mp, **kw: None,
+        now_epoch=now_ts,
+        statvfs_fn=lambda _: _FakeStatVfs(80 * (1024**3)),
+        subprocess_runner=_fake_lsjson,
+    )
+    assert rep.ok is True
+    assert seen_archive_rclone_bins == [str(head_rclone)]
+    assert seen_verify_cmds and all(cmd[0] == str(head_rclone) for cmd in seen_verify_cmds)
+    assert all(str(foreign_rclone) not in (b or "") for b in seen_archive_rclone_bins)
+
+
 
 

@@ -434,6 +434,102 @@ def test_crispr_flt3_and_msi_modality_scorers(media_tmp_dir: pathlib.Path) -> No
     assert msi_res["vardict_msi_status"] == "MSI-H"
     assert msi_res["status_concordant_with_msisensor"] is True
     assert msi_res["matches_expected_status"] is True
+    assert msi_res["somatic_status_filtered"] is False
+    assert msi_res["germline_or_nonsomatic_indels_excluded"] == 0
+
+
+def test_msi_scorer_paired_somatic_status_filtering(media_tmp_dir: pathlib.Path) -> None:
+    eval_bed = media_tmp_dir / "eval_200kb.bed"
+    eval_bed.write_text("chr1\t0\t200000\n", encoding="utf-8")
+    hp_bed = media_tmp_dir / "hp_100kb.bed"
+    hp_bed.write_text("chr1\t0\t100000\n", encoding="utf-8")
+
+    # 1. Paired tumor/normal VCF with Germline/LOH/AFDiff + StrongSomatic/LikelySomatic PASS indels
+    msi_mss_tbl = media_tmp_dir / "mss.msi.tsv"
+    msi_mss_tbl.write_text(
+        "Total_Number_of_Sites\tNumber_of_Unstable_Sites\t%\n791\t25\t3.16\n",
+        encoding="utf-8",
+    )
+    paired_vcf = media_tmp_dir / "paired_mss.vcf"
+    paired_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t1000\t.\tAT\tA\t60\tPASS\tSTATUS=StrongSomatic;AF=0.30\n"
+        "chr1\t2000\t.\tAG\tA\t60\tPASS\tSTATUS=LikelySomatic;AF=0.25\n"
+        "chr1\t150000\t.\tAC\tA\t60\tPASS\tSTATUS=StrongSomatic;AF=0.20\n"
+        "chr1\t3000\t.\tAT\tA\t60\tPASS\tSTATUS=Germline;AF=0.50\n"
+        "chr1\t4000\t.\tAG\tA\t60\tPASS\tSTATUS=Germline;AF=0.50\n"
+        "chr1\t5000\t.\tAC\tA\t60\tPASS\tSTATUS=StrongLOH;AF=0.45\n"
+        "chr1\t6000\t.\tAT\tA\t60\tPASS\tSTATUS=AFDiff;AF=0.35\n"
+        "chr1\t7000\t.\tA\tG\t60\tPASS\tSTATUS=Germline;AF=0.50\n"
+        "chr1\t8000\t.\tAT\tA\t60\tLowQual\tSTATUS=StrongSomatic;AF=0.10\n",
+        encoding="utf-8",
+    )
+
+    paired_res = score_msi_vs_msisensor(
+        paired_vcf,
+        msi_mss_tbl,
+        homopolymer_bed=hp_bed,
+        eval_bed=eval_bed,
+        expected_msi_status="MSS",
+    )
+    assert paired_res["somatic_status_filtered"] is True
+    assert paired_res["germline_or_nonsomatic_indels_excluded"] == 4
+    assert paired_res["vardict_pass_indels"] == 3
+    assert paired_res["vardict_homopolymer_indels"] == 2
+    assert math.isclose(paired_res["vardict_hp_indels_per_mb"], 10.0, abs_tol=1e-9)
+    assert paired_res["vardict_msi_status"] == "MSS"
+    assert paired_res["status_concordant_with_msisensor"] is True
+    assert paired_res["matches_expected_status"] is True
+
+    # Explicit opt-out counts all PASS indels (reproducing germline inflation -> false-positive MSI-H)
+    unfiltered_res = score_msi_vs_msisensor(
+        paired_vcf,
+        msi_mss_tbl,
+        homopolymer_bed=hp_bed,
+        eval_bed=eval_bed,
+        expected_msi_status="MSS",
+        somatic_only_if_paired=False,
+    )
+    assert unfiltered_res["somatic_status_filtered"] is False
+    assert unfiltered_res["germline_or_nonsomatic_indels_excluded"] == 0
+    assert unfiltered_res["vardict_pass_indels"] == 7
+    assert unfiltered_res["vardict_homopolymer_indels"] == 6
+    assert math.isclose(unfiltered_res["vardict_hp_indels_per_mb"], 30.0, abs_tol=1e-9)
+    assert unfiltered_res["vardict_msi_status"] == "MSI-H"
+
+    # 2. Unpaired VCF without STATUS= still counts all PASS indels
+    msi_hi_tbl = media_tmp_dir / "msih.msi.tsv"
+    msi_hi_tbl.write_text(
+        "Total_Number_of_Sites\tNumber_of_Somatic_Sites\t%\n100\t35\t35.00\n",
+        encoding="utf-8",
+    )
+    unpaired_vcf = media_tmp_dir / "unpaired_msih.vcf"
+    unpaired_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t1000\t.\tAT\tA\t60\tPASS\tAF=0.30\n"
+        "chr1\t2000\t.\tAG\tA\t60\tPASS\tAF=0.25\n"
+        "chr1\t3000\t.\tAC\tA\t60\tPASS\tAF=0.28\n"
+        "chr1\t4000\t.\tAT\tA\t60\tPASS\tAF=0.32\n"
+        "chr1\t5000\t.\tAG\tA\t60\tPASS\tAF=0.27\n",
+        encoding="utf-8",
+    )
+    unpaired_res = score_msi_vs_msisensor(
+        unpaired_vcf,
+        msi_hi_tbl,
+        homopolymer_bed=hp_bed,
+        eval_bed=eval_bed,
+        expected_msi_status="MSI-H",
+    )
+    assert unpaired_res["somatic_status_filtered"] is False
+    assert unpaired_res["germline_or_nonsomatic_indels_excluded"] == 0
+    assert unpaired_res["vardict_pass_indels"] == 5
+    assert unpaired_res["vardict_homopolymer_indels"] == 5
+    assert math.isclose(unpaired_res["vardict_hp_indels_per_mb"], 25.0, abs_tol=1e-9)
+    assert unpaired_res["vardict_msi_status"] == "MSI-H"
+    assert unpaired_res["status_concordant_with_msisensor"] is True
+    assert unpaired_res["matches_expected_status"] is True
 
 
 # ---------------------------------------------------------------------------

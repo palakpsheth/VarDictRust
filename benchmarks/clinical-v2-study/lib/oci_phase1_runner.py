@@ -2137,11 +2137,13 @@ def _is_emergency_halt_active(cache_root: Path) -> bool:
 
 
 def _target_recovery_volume_vpus(rec: Mapping[str, Any]) -> int:
-    """Keep already-staged calling-only volumes at 0 VPU on preemption recovery."""
-    if rec.get("volume_vpus_per_gb") == 0:
-        return 0
+    """Keep already-staged calling-only volumes at 0 VPU on preemption recovery, while ensuring active Plane-0 staging recovers at 20 VPU."""
     rem = rec.get("remote_status")
     detail = str(rem.get("detail") or "").strip() if isinstance(rem, Mapping) else ""
+    if detail.startswith(("plane0_P", "plane0_p")):
+        return 20
+    if rec.get("volume_vpus_per_gb") == 0:
+        return 0
     if detail.startswith(("plane1_", "restore_only_plane1_", "archiving_", "running_57_switch_")):
         return 0
     return 20
@@ -3435,6 +3437,34 @@ def _is_worker_dependency_satisfied(
     return True
 
 
+def _current_guarded_spend_usd(
+    state: Mapping[str, Any],
+    spend_ledger: OciSpendLedger | None = None,
+    *,
+    now_epoch: float | None = None,
+) -> float:
+    """Return latest guarded spend USD from `last_zero_spend_guard_summary` and/or live `spend_ledger`."""
+    guard_sum = state.get("last_zero_spend_guard_summary")
+    raw_guarded = guard_sum.get("guarded_spend_usd") if isinstance(guard_sum, Mapping) else None
+    guarded_val = 0.0
+    if raw_guarded is not None and not isinstance(raw_guarded, bool):
+        try:
+            parsed = float(raw_guarded)
+            if not math.isnan(parsed) and not math.isinf(parsed) and parsed >= 0.0:
+                guarded_val = parsed
+        except (TypeError, ValueError):
+            pass
+    ledger_val = 0.0
+    if spend_ledger is not None and hasattr(spend_ledger, "effective_spent_usd"):
+        try:
+            parsed_ledger = float(spend_ledger.effective_spent_usd(now_epoch=now_epoch))
+            if not math.isnan(parsed_ledger) and not math.isinf(parsed_ledger) and parsed_ledger >= 0.0:
+                ledger_val = parsed_ledger
+        except (OSError, TypeError, ValueError):
+            pass
+    return max(guarded_val, ledger_val)
+
+
 def supervise_phase1_once(
     *,
     infra: OciInfraManifest,
@@ -4022,14 +4052,32 @@ def supervise_phase1_once(
                 save_phase1_state(state_path, state)
 
     # 2. If Wave-0 p0_bootstrap is COMPLETED, first record zero-VM selective Arm_A completions
-    #    satisfied locally by Core workers (even at max_workers), then fan out up to `max_workers`
+    #    satisfied locally by Core workers (even at max_workers) and pre-gate Unseen-SoC workers
+    #    when guarded spend >= UNSEEN_SOC_CANARY_CUTOFF_USD ($165.00), then fan out up to `max_workers`
     #    parallel Preemptible Wave-1 workers respecting `depends_on`, Drive readiness, `head_ad` co-location, and halt guards.
+    def _record_unseen_soc_budget_skip(wspec: Phase1WorkerSpec, guarded_spend: float) -> None:
+        workers[wspec.worker_id] = {
+            "worker_id": wspec.worker_id,
+            "state": "COMPLETED",
+            "pods": list(wspec.pods),
+            "hourly_usd": 0.0,
+            "preemptible": True,
+            "detail": f"skipped_unseen_soc_budget_cutoff:{guarded_spend:.2f}>={UNSEEN_SOC_CANARY_CUTOFF_USD:.2f}",
+            "updated_epoch": round(now_wall, 2),
+        }
+        actions.append(f"skipped_unseen_soc_budget_cutoff:{wspec.worker_id}")
+        save_phase1_state(state_path, state)
+
     p0_rec = workers.get("p0_bootstrap")
     if isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
+        guarded_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=now_wall)
         for wspec in WAVE1_WORKER_SPECS:
             if wspec.worker_id in workers:
                 continue
             if not _is_worker_dependency_satisfied(wspec, workers):
+                continue
+            if wspec.unseen_soc and guarded_spend >= UNSEEN_SOC_CANARY_CUTOFF_USD:
+                _record_unseen_soc_budget_skip(wspec, guarded_spend)
                 continue
             if wspec.selective_arm_a_dataset and _is_selective_arm_a_satisfied_locally(
                 wspec, cache_root, engine_tag
@@ -4095,6 +4143,11 @@ def supervise_phase1_once(
                 continue
             if not _is_worker_dependency_satisfied(wspec, workers):
                 continue
+            if wspec.unseen_soc:
+                live_guarded_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=now_wall)
+                if live_guarded_spend >= UNSEEN_SOC_CANARY_CUTOFF_USD:
+                    _record_unseen_soc_budget_skip(wspec, live_guarded_spend)
+                    continue
             if _active_worker_count() >= max_workers:
                 break
             if (
