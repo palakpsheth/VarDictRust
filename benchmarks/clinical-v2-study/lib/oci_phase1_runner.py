@@ -3437,6 +3437,19 @@ def _is_worker_dependency_satisfied(
     return True
 
 
+def _all_core_wave1_workers_done(workers: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Return True iff every Core Wave-1 worker has state in ('COMPLETED', 'HANDED_OFF')."""
+    for spec in WAVE1_WORKER_SPECS:
+        if spec.unseen_soc or spec.selective_arm_a_dataset:
+            continue
+        rec = workers.get(spec.worker_id)
+        if not isinstance(rec, Mapping):
+            return False
+        if str(rec.get("state") or "").upper() not in ("COMPLETED", "HANDED_OFF"):
+            return False
+    return True
+
+
 def _current_guarded_spend_usd(
     state: Mapping[str, Any],
     spend_ledger: OciSpendLedger | None = None,
@@ -4052,9 +4065,11 @@ def supervise_phase1_once(
                 save_phase1_state(state_path, state)
 
     # 2. If Wave-0 p0_bootstrap is COMPLETED, first record zero-VM selective Arm_A completions
-    #    satisfied locally by Core workers (even at max_workers) and pre-gate Unseen-SoC workers
-    #    when guarded spend >= UNSEEN_SOC_CANARY_CUTOFF_USD ($165.00), then fan out up to `max_workers`
-    #    parallel Preemptible Wave-1 workers respecting `depends_on`, Drive readiness, `head_ad` co-location, and halt guards.
+    #    satisfied locally by Core workers (even at max_workers) and pre-gate Unseen-SoC & selective
+    #    Arm_A workers when guarded spend >= UNSEEN_SOC_CANARY_CUTOFF_USD ($165.00), then fan out
+    #    up to `max_workers` parallel Preemptible Wave-1 workers respecting `depends_on`,
+    #    core-completion deferral for selective Arm_A, Drive readiness, `head_ad` co-location,
+    #    and halt guards.
     def _record_unseen_soc_budget_skip(wspec: Phase1WorkerSpec, guarded_spend: float) -> None:
         workers[wspec.worker_id] = {
             "worker_id": wspec.worker_id,
@@ -4068,6 +4083,32 @@ def supervise_phase1_once(
         actions.append(f"skipped_unseen_soc_budget_cutoff:{wspec.worker_id}")
         save_phase1_state(state_path, state)
 
+    def _record_selective_arm_a_budget_skip(wspec: Phase1WorkerSpec, guarded_spend: float) -> None:
+        workers[wspec.worker_id] = {
+            "worker_id": wspec.worker_id,
+            "state": "COMPLETED",
+            "pods": list(wspec.pods),
+            "hourly_usd": 0.0,
+            "preemptible": True,
+            "detail": f"skipped_selective_arm_a_budget_cutoff:{guarded_spend:.2f}>={UNSEEN_SOC_CANARY_CUTOFF_USD:.2f}",
+            "updated_epoch": round(now_wall, 2),
+        }
+        actions.append(f"skipped_selective_arm_a_budget_cutoff:{wspec.worker_id}")
+        save_phase1_state(state_path, state)
+
+    def _record_selective_arm_a_local_completion(wspec: Phase1WorkerSpec) -> None:
+        workers[wspec.worker_id] = {
+            "worker_id": wspec.worker_id,
+            "state": "COMPLETED",
+            "pods": list(wspec.pods),
+            "hourly_usd": 0.0,
+            "preemptible": True,
+            "detail": f"satisfied_by_core_worker:{wspec.selective_arm_a_dataset}",
+            "updated_epoch": round(now_wall, 2),
+        }
+        actions.append(f"completed_selective_arm_a_from_core:{wspec.worker_id}")
+        save_phase1_state(state_path, state)
+
     p0_rec = workers.get("p0_bootstrap")
     if isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
         guarded_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=now_wall)
@@ -4079,20 +4120,13 @@ def supervise_phase1_once(
             if wspec.unseen_soc and guarded_spend >= UNSEEN_SOC_CANARY_CUTOFF_USD:
                 _record_unseen_soc_budget_skip(wspec, guarded_spend)
                 continue
-            if wspec.selective_arm_a_dataset and _is_selective_arm_a_satisfied_locally(
-                wspec, cache_root, engine_tag
-            ):
-                workers[wspec.worker_id] = {
-                    "worker_id": wspec.worker_id,
-                    "state": "COMPLETED",
-                    "pods": list(wspec.pods),
-                    "hourly_usd": 0.0,
-                    "preemptible": True,
-                    "detail": f"satisfied_by_core_worker:{wspec.selective_arm_a_dataset}",
-                    "updated_epoch": round(now_wall, 2),
-                }
-                actions.append(f"completed_selective_arm_a_from_core:{wspec.worker_id}")
-                save_phase1_state(state_path, state)
+            if wspec.selective_arm_a_dataset:
+                if _is_selective_arm_a_satisfied_locally(wspec, cache_root, engine_tag):
+                    _record_selective_arm_a_local_completion(wspec)
+                    continue
+                if guarded_spend >= UNSEEN_SOC_CANARY_CUTOFF_USD:
+                    _record_selective_arm_a_budget_skip(wspec, guarded_spend)
+                    continue
     if spawns_allowed and not _is_emergency_halt_active(cache_root) and isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
         eff_drive_probe_fn = drive_item_probe_fn
         if eff_drive_probe_fn is None:
@@ -4147,6 +4181,17 @@ def supervise_phase1_once(
                 live_guarded_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=now_wall)
                 if live_guarded_spend >= UNSEEN_SOC_CANARY_CUTOFF_USD:
                     _record_unseen_soc_budget_skip(wspec, live_guarded_spend)
+                    continue
+            if wspec.selective_arm_a_dataset:
+                if _is_selective_arm_a_satisfied_locally(wspec, cache_root, engine_tag):
+                    _record_selective_arm_a_local_completion(wspec)
+                    continue
+                live_guarded_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=now_wall)
+                if live_guarded_spend >= UNSEEN_SOC_CANARY_CUTOFF_USD:
+                    _record_selective_arm_a_budget_skip(wspec, live_guarded_spend)
+                    continue
+                if not _all_core_wave1_workers_done(workers):
+                    actions.append(f"deferred_selective_arm_a_until_core_done:{wspec.worker_id}")
                     continue
             if _active_worker_count() >= max_workers:
                 break

@@ -1441,6 +1441,407 @@ def test_plane1_arm_ordering_defers_22autosome_arm_a_and_handles_bounded_shard_t
     assert seen_calls == []
 
 
+def test_fix1_p1_non_wgs_eliminates_24_contig_shard_explosion_and_empty_contig_scans(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    Verify Fix 1:
+    1. Pod P1 non-WGS cohorts (targeted panels, amplicons, UMI capture, CRISPR, RNA, WES)
+       produce ZERO multi-contig shard explosions (`contig_shards == ()` on every arm),
+       routing curated panel BEDs/regions (`C08-D3` chr13 FLT3, `C07-D1` HD780 BED,
+       `C06-D2` HD829 BED, `C06-D4` MOESM10 BED, `C13-D1`/`C18-D1` chr17 TP53) and
+       `.crai`/`.bai` covered-contig targets with zero empty-contig scans.
+    2. WGS pods (`P3`, `P4a`, `P8c`, `P9`) preserve 24-contig WGS sharding on `Arm_B1`/`Arm_B2`.
+    """
+    from lib.caller_arms import GRCH38_PRIMARY_CONTIGS
+
+    # 1. Full P1 plan against DEFAULT_MANIFEST: zero multi-shard invocations across all 36 P1 datasets
+    p1_plan = build_colocated_pod_execution_plan(
+        "P1",
+        manifest_path=DEFAULT_MANIFEST,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        gate_g_info={"locked": True, "gate_g_mask": "all", "provenance": "live_issue185"},
+        include_unseen_soc=False,
+    )
+    exec_p1 = [inv for inv in p1_plan.arm_invocations if inv.argv and inv.mode != "soc_published"]
+    p1_shards = sum(len(inv.contig_shards) if inv.contig_shards else 1 for inv in exec_p1)
+    assert all(len(inv.contig_shards) == 0 for inv in exec_p1)
+    assert p1_shards == len(exec_p1) < 11_500  # Down from 86,458 shard runs (-87%)
+
+    by_ds: dict[str, list] = {}
+    for inv in exec_p1:
+        by_ds.setdefault(inv.dataset_id, []).append(inv)
+
+    # C08-D3 (FLT3-ITD): strictly 1 unsharded chr13 FLT3 region per arm, zero chr1..chr12/chr14..chrY scans
+    for inv in by_ds["C08-D3"]:
+        if inv.mode == "soc_local":
+            continue
+        assert "-R" in inv.argv
+        reg = inv.argv[inv.argv.index("-R") + 1]
+        assert reg.startswith("chr13:28018")
+
+    # C07-D1 (HD780), C06-D2 (HD829), and all 111 C06-D4 items use curated panel BEDs
+    for inv in by_ds["C07-D1"]:
+        if inv.mode != "soc_local":
+            assert inv.argv[-1].endswith("c07d1_horizon_hd780_cfdna_grch38.bed")
+    for inv in by_ds["C06-D2"]:
+        if inv.mode != "soc_local":
+            assert inv.argv[-1].endswith("c06d2_horizon_hd829_myeloid_grch38.bed")
+    for inv in by_ds["C06-D4"]:
+        if inv.mode != "soc_local":
+            assert inv.argv[-1].endswith("c06d4_prjna754686_moesm10_grch38.bed")
+    for ds_tp53 in ("C13-D1", "C18-D1"):
+        for inv in by_ds[ds_tp53]:
+            if inv.mode != "soc_local":
+                assert "-R" in inv.argv and inv.argv[inv.argv.index("-R") + 1] == "chr17:7668400-7687600"
+
+    # 2. Staged non-WGS CRAM (C18-D3 + C05-D1) with reads ONLY on chr1 excludes empty chr2..chrY
+    p1_staged_mf = oci_tmp_dir / "p1_staged_slice.json"
+    _write_verbatim_manifest_slice(
+        p1_staged_mf,
+        {"P1_C18D3_CRC_SRR13974100", "P1_C05D1_Canary_SRR6244735"},
+    )
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    for rel_dest in (
+        "a1_cram/C18-D3_CRC_SRR13974100.cram",
+        "a1_cram/C05-D1_Canary_SRR6244735.cram",
+    ):
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / rel_dest, ref_fa=ref_dst)
+
+    staged_p1_plan = build_colocated_pod_execution_plan(
+        "P1",
+        manifest_path=p1_staged_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+    )
+    for inv in staged_p1_plan.arm_invocations:
+        if not inv.argv or inv.mode in ("soc_published", "soc_local"):
+            continue
+        assert len(inv.contig_shards) == 0
+        if "-R" in inv.argv:
+            assert inv.argv[inv.argv.index("-R") + 1].startswith("chr1:")
+        else:
+            bed_used = Path(inv.argv[-1])
+            assert bed_used.is_file()
+            bed_ctgs = {
+                ln.split("\t")[0]
+                for ln in bed_used.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.startswith("#")
+            }
+            assert bed_ctgs == {"chr1", "chr10"}
+            empty_22 = ({f"chr{i}" for i in range(1, 23)} | {"chrX", "chrY"}) - {"chr1", "chr10"}
+            assert bed_ctgs.isdisjoint(empty_22)
+
+    # 3. WGS pods (e.g. P4a) preserve 24-contig WGS sharding on Arm_B1 & Arm_B2 (100% resume-compatible)
+    p4a_mf = oci_tmp_dir / "p4a_wgs_preserve.json"
+    _write_verbatim_manifest_slice(p4a_mf, {"P4_C01D3_HG004_Illumina_2x250"})
+    p4a_plan = build_colocated_pod_execution_plan(
+        "P4a",
+        manifest_path=p4a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "Arm_B2"),
+    )
+    for inv in p4a_plan.arm_invocations:
+        assert [sh.contig for sh in inv.contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
+
+
+def test_fix2_deduplicates_identical_arm_b2_cal_and_executes_distinct_arm_b2_cal(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    Verify Fix 2:
+    1. When `Arm_B2_cal` has normalized CLI flags identical to `Arm_B2` (e.g. `P8c` `C08-D1` Axelios1),
+       `Arm_B2_cal` runs 0 shards in `run_pod_compute_and_harvest_live` and materializes its merged
+       `.vcf.gz`, `.vcf.gz.tbi`, and `.stats.json` (`arm_id="Arm_B2_cal"`, `deduped_from_arm="Arm_B2"`)
+       directly from `Arm_B2`, evaluating seamlessly in Plane 1.
+    2. When `Arm_B2_cal` carries ANY extra calibration flag (`--noise-model`, `--hotspot`,
+       `--orientation-bias`, etc., e.g. `P9` `C11-D2` Ultima), `Arm_B2_cal` executes all 24 shards normally.
+    """
+    from lib.oci_colocated_orchestrator import _is_arm_invocation_complete
+
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    full_mf = json.loads(Path(DEFAULT_MANIFEST).read_text(encoding="utf-8"))
+    p8c_ids = {
+        str(it["id"])
+        for it in full_mf["items"]
+        if it.get("pod_id") == "P8c"
+        and it.get("dataset_id") == "C08-D1"
+        and str(it.get("dest", "")).endswith((".cram", ".bam"))
+    }
+    assert len(p8c_ids) == 2
+
+    # Case 1: Identical Arm_B2_cal == Arm_B2 on P8c C08-D1 (paired Axelios1 WGS)
+    p8c_mf = oci_tmp_dir / "p8c_c08d1.json"
+    p8c_obj = _write_verbatim_manifest_slice(p8c_mf, p8c_ids)
+    for it in p8c_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+
+    plan_p8c = build_colocated_pod_execution_plan(
+        "P8c",
+        manifest_path=p8c_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2", "Arm_B2_cal"),
+    )
+    b2_inv = next(i for i in plan_p8c.arm_invocations if i.arm_id == "Arm_B2")
+    cal_inv = next(i for i in plan_p8c.arm_invocations if i.arm_id == "Arm_B2_cal")
+    assert len(b2_inv.contig_shards) == 24
+    assert len(cal_inv.contig_shards) == 0
+    assert cal_inv.argv == []
+    assert "[deduped_from_arm=Arm_B2]" in cal_inv.notes
+    assert len(plan_p8c.evaluation_units[0].arm_shard_contigs["Arm_B2_cal"]) == 24
+
+    executed_arm_ids: list[str] = []
+
+    def fake_runner(inv) -> int:
+        executed_arm_ids.append(inv.arm_id)
+        _write_real_golden_vcf_gz(inv.out_path, max_records=3 if inv.contig == "chr1" else 0, chrom_override="chr1")
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.write_text(
+            json.dumps({"cpu_seconds": 1.0, "wall_seconds": 0.5, "peak_rss_kb": 4096, "exceptions_caught": 0}) + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    ledger_p8c = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "p8c_dedup_ledger.jsonl")
+    res_p8c = run_pod_compute_and_harvest_live(
+        plan_p8c,
+        ledger=ledger_p8c,
+        dry_run=False,
+        arm_runner=fake_runner,
+        compute_only=True,
+    )
+    assert res_p8c["executed_arms"] == 24
+    assert set(executed_arm_ids) == {"Arm_B2"}  # ZERO Arm_B2_cal shards executed!
+    assert _is_arm_invocation_complete(cal_inv) is True
+    assert cal_inv.out_path.read_bytes() == b2_inv.out_path.read_bytes()
+    assert Path(f"{cal_inv.out_path}.tbi").is_file()
+    cal_stats = json.loads(cal_inv.stats_json_path.read_text(encoding="utf-8"))
+    assert cal_stats["arm_id"] == "Arm_B2_cal"
+    assert cal_stats["deduped_from_arm"] == "Arm_B2"
+    assert cal_stats["cpu_seconds"] == pytest.approx(24.0)
+    assert any(p.endswith(".Arm_B2_cal.summary.tsv") for p in res_p8c["evaluation_receipts"][0]["summary_tsvs"])
+
+    # Standalone --arms Arm_B2_cal (without Arm_B2 in plan) runs all 24 shards normally
+    plan_cal_only = build_colocated_pod_execution_plan(
+        "P8c",
+        manifest_path=p8c_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2_cal",),
+    )
+    assert len(plan_cal_only.arm_invocations[0].contig_shards) == 24
+
+    # Case 2: Distinct Arm_B2_cal != Arm_B2 on P9 C11-D2 (Ultima --noise-model=0.005)
+    p9_ids = {
+        str(it["id"])
+        for it in full_mf["items"]
+        if it.get("pod_id") == "P9"
+        and it.get("dataset_id") == "C11-D2"
+        and str(it.get("dest", "")).endswith((".cram", ".bam"))
+    }
+    assert len(p9_ids) == 2
+    p9_mf = oci_tmp_dir / "p9_c11d2.json"
+    _write_verbatim_manifest_slice(p9_mf, p9_ids)
+    plan_p9 = build_colocated_pod_execution_plan(
+        "P9",
+        manifest_path=p9_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2", "Arm_B2_cal"),
+    )
+    cal_p9 = next(i for i in plan_p9.arm_invocations if i.arm_id == "Arm_B2_cal")
+    assert len(cal_p9.contig_shards) == 24
+    assert "--noise-model=0.005" in cal_p9.argv
+    assert "[deduped_from_arm=Arm_B2]" not in cal_p9.notes
+
+
+def test_fix3_wgs_arm_b1_gateg_scoped_to_3contig_stratum_with_resume_and_forensics_parity(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    Verify Fix 3:
+    1. On WGS cohorts where `Arm_B1` runs 24 contigs, `Arm_B1_gateG` is scoped to the 3
+       span-matched contigs `('chr1', 'chr21', 'chr22')` unless all 24 `Arm_B1_gateG` shards
+       are already complete on disk.
+    2. Both Plane-1 evaluation (`rtg`/`aardvark`/`evaluate_unit_arms`) AND
+       `extract_unit_forensics_and_minibam` filter `eval_bed` to `('chr1', 'chr21', 'chr22')`
+       for 3-contig `Arm_B1_gateG`, preventing false FNs on `chr2..chr20`.
+    """
+    import pyarrow.parquet as pq
+
+    p4a_mf = oci_tmp_dir / "p4a_gateg.json"
+    _write_verbatim_manifest_slice(p4a_mf, {"P4_C01D3_HG004_Illumina_2x250"})
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    cram_p4a = oci_tmp_dir / "prestage" / "pods" / "P4" / "C01-D3_HG004_Illumina_2x250.cram"
+    _write_real_colo829_cram31_slice(cram_p4a, ref_fa=ref_dst)
+
+    # Seed truth VCF + multi-contig truth HC BED containing BOTH chr1 and chr2 intervals;
+    # include a truth variant on chr2 so an unfiltered 22-autosome forensics BED would emit a false chr2 FN!
+    truth_dir = oci_tmp_dir / "prestage" / "static" / "truth"
+    truth_dir.mkdir(parents=True, exist_ok=True)
+    truth_bed = truth_dir / "HG004_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed"
+    s3_txt = S3_TEST_BED.read_text(encoding="utf-8").rstrip("\n")
+    truth_bed.write_text(f"{s3_txt}\nchr2\t10000\t20000\n", encoding="utf-8")
+
+    # Build truth VCF with 2 records on chr1 + 1 record on chr2:15000
+    plain_truth = truth_dir / "tmp_truth_chr1_chr2.vcf"
+    hdr_lines: list[str] = []
+    chr1_recs: list[str] = []
+    for raw in GOLDEN_SIMPLE_VCF.read_text(encoding="utf-8").splitlines(keepends=True):
+        if raw.startswith("#CHROM"):
+            for raw_f in Path(f"{ref_dst}.fai").read_text(encoding="utf-8").splitlines():
+                cf = raw_f.split("\t")
+                if len(cf) >= 2 and cf[1].isdigit():
+                    hdr_lines.append(f"##contig=<ID={cf[0]},length={cf[1]}>\n")
+            hdr_lines.append(raw)
+        elif raw.startswith("#"):
+            hdr_lines.append(raw)
+        elif len(chr1_recs) < 2:
+            cols = raw.split("\t")
+            cols[0] = "chr1"
+            chr1_recs.append("\t".join(cols))
+    chr2_cols = chr1_recs[0].split("\t")
+    chr2_cols[0] = "chr2"
+    chr2_cols[1] = "15000"
+    plain_truth.write_text("".join([*hdr_lines, *chr1_recs, "\t".join(chr2_cols)]), encoding="utf-8")
+    truth_vcf = truth_dir / "HG004_GRCh38_1_22_v4.2.1_benchmark.vcf.gz"
+    with open(truth_vcf, "wb") as out_fh:
+        subprocess.check_call([str(BGZIP_BIN), "-c", str(plain_truth)], stdout=out_fh)
+    subprocess.check_call([str(TABIX_BIN), "-p", "vcf", "-f", str(truth_vcf)])
+    plain_truth.unlink(missing_ok=True)
+
+    gate_info = {"locked": True, "gate_g_mask": "all", "provenance": "live_issue185"}
+    plan_scoped = build_colocated_pod_execution_plan(
+        "P4a",
+        manifest_path=p4a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        gate_g_info=gate_info,
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "Arm_B1_gateG"),
+    )
+    b1_inv = next(i for i in plan_scoped.arm_invocations if i.arm_id == "Arm_B1")
+    gg_inv = next(i for i in plan_scoped.arm_invocations if i.arm_id == "Arm_B1_gateG")
+    assert len(b1_inv.contig_shards) == 24
+    assert [sh.contig for sh in gg_inv.contig_shards] == ["chr1", "chr21", "chr22"]
+    assert plan_scoped.evaluation_units[0].arm_shard_contigs["Arm_B1_gateG"] == ("chr1", "chr21", "chr22")
+
+    def fake_runner(inv) -> int:
+        if inv.contig == "chr1":
+            _write_real_golden_vcf_gz(inv.out_path, max_records=2, chrom_override="chr1")
+        elif inv.contig == "chr2":
+            _write_real_golden_vcf_gz(inv.out_path, max_records=1, chrom_override="chr2")
+        else:
+            _write_real_golden_vcf_gz(inv.out_path, max_records=0, chrom_override="chr1")
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.write_text(
+            json.dumps({"cpu_seconds": 0.5, "wall_seconds": 0.25, "peak_rss_kb": 4096, "exceptions_caught": 0}) + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    eval_bed_by_arm: dict[str, Path] = {}
+
+    def fake_eval_runner(cmd, **kw):
+        c_list = [str(x) for x in cmd]
+        if "vcfeval" in c_list:
+            od = Path(c_list[c_list.index("-o") + 1])
+            eb = Path(c_list[c_list.index("-e") + 1])
+            eval_bed_by_arm[f"rtg:{od.name}"] = eb
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "summary.txt").write_text(
+                "Threshold  True-pos-baseline  True-pos-call  False-pos  False-neg  Precision  Sensitivity  F-measure\n"
+                "---------------------------------------------------------------------------------------------------\n"
+                "None                       2              2          0          0     1.0000       1.0000     1.0000\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        if "aardvark" in Path(c_list[0]).name and "compare" in c_list:
+            od = Path(c_list[c_list.index("--output-dir") + 1])
+            eb = Path(c_list[c_list.index("--regions") + 1])
+            eval_bed_by_arm[f"aardvark:{od.name}"] = eb
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "summary.tsv").write_text(
+                "##aardvark_version 1.3.0\n"
+                "comparison\tregion_label\tvariant_type\ttruth_total\ttruth_tp\ttruth_fn\t"
+                "query_total\tquery_tp\tquery_fp\tmetric_recall\tmetric_precision\tmetric_f1\n"
+                "GT\tALL\tALL\t2\t2\t0\t2\t2\t0\t1.0000\t1.0000\t1.0000\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        return subprocess.run(c_list, **kw)
+
+    Path(f"{ref_dst}.sdf").mkdir(parents=True, exist_ok=True)
+    ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "gateg_3ctg_ledger.jsonl")
+    res = run_pod_compute_and_harvest_live(
+        plan_scoped,
+        ledger=ledger,
+        dry_run=False,
+        arm_runner=fake_runner,
+        eval_subprocess_runner=fake_eval_runner,
+        compute_only=True,
+    )
+    assert res["executed_arms"] == 24 + 3  # 24 Arm_B1 + 3 Arm_B1_gateG shards
+
+    gg_eval_beds = [p for k, p in eval_bed_by_arm.items() if k.endswith(".Arm_B1_gateG")]
+    assert len(gg_eval_beds) == 2
+    for eb in gg_eval_beds:
+        eb_ctgs = {
+            ln.split("\t")[0]
+            for ln in eb.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.startswith("#")
+        }
+        assert eb_ctgs == {"chr1"} and "chr2" not in eb_ctgs
+
+    gg_pq = next((plan_scoped.results_dir / "C01").glob("*.Arm_B1_gateG.forensics.parquet"))
+    gg_tbl = pq.read_table(gg_pq)
+    gg_chroms = set(gg_tbl.column("chrom").to_pylist())
+    assert "chr2" not in gg_chroms, f"3-contig Arm_B1_gateG forensics leaked chr2 loci: {gg_chroms}"
+
+    # Finally, if all 24 Arm_B1_gateG shards ARE already complete on disk, preserve all 24 shards
+    from lib.caller_arms import GRCH38_PRIMARY_CONTIGS
+
+    calls_c01 = plan_scoped.calls_dir / "C01-D3"
+    stats_c01 = plan_scoped.stats_dir / "C01-D3"
+    for ctg in GRCH38_PRIMARY_CONTIGS:
+        sh_vcf = calls_c01 / f"{gg_inv.item_id}.Arm_B1_gateG.shard_{ctg}.vcf.gz"
+        sh_st = stats_c01 / f"{gg_inv.item_id}.Arm_B1_gateG.shard_{ctg}.stats.json"
+        if not sh_vcf.is_file():
+            _write_real_golden_vcf_gz(sh_vcf, max_records=0, chrom_override="chr1")
+        sh_st.write_text('{"cpu_seconds": 0.25, "exceptions_caught": 0}\n', encoding="utf-8")
+
+    plan_precompleted = build_colocated_pod_execution_plan(
+        "P4a",
+        manifest_path=p4a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        gate_g_info=gate_info,
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "Arm_B1_gateG"),
+    )
+    gg_pre = next(i for i in plan_precompleted.arm_invocations if i.arm_id == "Arm_B1_gateG")
+    assert len(gg_pre.contig_shards) == 24
+
+
+
 
 
 

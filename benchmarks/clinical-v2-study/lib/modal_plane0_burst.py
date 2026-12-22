@@ -1679,14 +1679,15 @@ def _force_expire_rclone_token_if_needed(
     conf_path: Path,
     *,
     remote: str = DEFAULT_RCLONE_REMOTE,
-    min_remaining_ttl_sec: float = 3000.0,
+    min_remaining_ttl_sec: float = 3300.0,
     now_epoch: float | None = None,
 ) -> bytes | None:
     """
-    If `[remote]` token expiry has `< min_remaining_ttl_sec` (default 50m) left, atomically
-    mark `expiry` as `1970-01-01T00:00:00Z` so `rclone about` unconditionally exchanges
-    `refresh_token` on the home IP for a fresh 60m access token. Returns original bytes backup
-    if rewritten, else None.
+    If `[remote]` token expiry has `< min_remaining_ttl_sec` (default 55m, strictly above
+    `LARGE_UPLOAD_MIN_OAUTH_EXPIRY_SEC` 50m so an 8m refresh timer always refreshes before
+    TTL drops below 50m), atomically mark `expiry` as `1970-01-01T00:00:00Z` so `rclone about`
+    unconditionally exchanges `refresh_token` on the home IP for a fresh 60m access token.
+    Returns original bytes backup if rewritten, else None.
     """
     if not conf_path.is_file():
         return None
@@ -1735,7 +1736,7 @@ def _refresh_and_read_rclone_conf_b64(
     rclone_config: Path | str | None = None,
     *,
     remote: str = DEFAULT_RCLONE_REMOTE,
-    min_remaining_ttl_sec: float = 3000.0,
+    min_remaining_ttl_sec: float = 3300.0,
 ) -> str:
     """Proactively refresh Google OAuth access_token via rclone about and base64-encode 0600 rclone.conf in memory."""
     study_root, _ = resolve_cache_paths(cache_dir)

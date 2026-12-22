@@ -1640,6 +1640,8 @@ class RecipeThreadPlan:
     bwa_explicit_batch_bases: int | None
     demux_pigz_threads: int
     fasterq_mem_mb: int = 100
+    minimap2_index_size: str = "500M"
+    minimap2_batch_size: str = "25M"
 
 
 def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThreadPlan:
@@ -1663,9 +1665,18 @@ def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThrea
             bwa_explicit_batch_bases=None,
             demux_pigz_threads=0,
             fasterq_mem_mb=100,
+            minimap2_index_size="500M",
+            minimap2_batch_size="25M",
         )
     align_t = max(4, t - 2)
-    minimap2_t = min(8, align_t)
+    if m_gib >= 32:
+        minimap2_t = min(14, align_t)
+        mm2_index_sz = "4G"
+        mm2_batch_sz = "200M"
+    else:
+        minimap2_t = min(8, align_t)
+        mm2_index_sz = "500M"
+        mm2_batch_sz = "25M"
     sort_t = min(8, max(4, t // 3))
     sort_mem_m = max(128, min(512, int((m_gib * 1024 * 0.25) // sort_t)))
     view_t = min(8, max(4, t // 4))
@@ -1692,6 +1703,8 @@ def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThrea
         bwa_explicit_batch_bases=40_000_000,
         demux_pigz_threads=demux_pz_t,
         fasterq_mem_mb=fasterq_mm,
+        minimap2_index_size=mm2_index_sz,
+        minimap2_batch_size=mm2_batch_sz,
     )
 
 
@@ -2251,7 +2264,7 @@ def build_sra_align_steps(
         align_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(mm2)} -ax sr {frag_flag}--eqx --split-prefix={shlex.quote(str(mm2_split_prefix))} "
-            f"-t {plan.minimap2_threads} -I 500M -K 25M -Y -R {shlex.quote(rg_str)} "
+            f"-t {plan.minimap2_threads} -I {plan.minimap2_index_size} -K {plan.minimap2_batch_size} -Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_fq_gz))} | "
             f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
         )
@@ -2271,7 +2284,7 @@ def build_sra_align_steps(
         align_shell = (
             f"set -euo pipefail; "
             f"{shlex.quote(mm2)} -ax splice:hq -uf --eqx --split-prefix={shlex.quote(str(mm2_split_prefix))} "
-            f"-t {plan.minimap2_threads} -I 500M -K 25M -Y -R {shlex.quote(rg_str)} "
+            f"-t {plan.minimap2_threads} -I {plan.minimap2_index_size} -K {plan.minimap2_batch_size} -Y -R {shlex.quote(rg_str)} "
             f"{shlex.quote(str(ref_fasta))} {shlex.quote(str(mm2_splice_gz))} | "
             f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -T {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(unsorted_bam))} -"
         )

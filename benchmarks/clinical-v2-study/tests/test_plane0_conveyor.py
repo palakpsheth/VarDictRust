@@ -3710,6 +3710,85 @@ class TestPlane0Conveyor(unittest.TestCase):
             finally:
                 httpd.shutdown()
 
+    def test_22_minimap2_splice_host_ram_and_vcpu_scaling(self):
+        """
+        Real-data provenance: loads verbatim manifest entry P1_C10D4_Kinnex_Hs578T_SRR40571718
+        (SRA_MINIMAP2_SPLICE_CRAM) from benchmarks/clinical-v2-study/config/plane0_pods_manifest.json
+        and verifies host-RAM/vCPU-scaled minimap2 index/batch/thread flags without OOMing <32 GiB hosts.
+        """
+        manifest = json.loads((STUDY_DIR / "config" / "plane0_pods_manifest.json").read_text(encoding="utf-8"))
+        by_id = {it["id"]: it for it in manifest["items"]}
+        kin_it = by_id["P1_C10D4_Kinnex_Hs578T_SRR40571718"]
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "mm2_scale_cache")
+        work_dir = sandbox.tmp_dir / "work_mm2_scale"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        def _splice_align_cmd(plan):
+            steps = self.mod.build_sra_align_steps(
+                recipe=kin_it["transform_recipe"],
+                sra_path=work_dir / f"{kin_it['sra_accession']}.sra",
+                work_dir=work_dir / f"w_{plan.threads}_{plan.mem_gib}",
+                ref_fasta=self.hs37d5_fa,
+                align_index=self.hs37d5_fa,
+                out_cram=work_dir / f"out_{plan.threads}_{plan.mem_gib}.cram",
+                sample_name=kin_it["dataset_id"],
+                library_id=kin_it["id"],
+                paired=bool(kin_it.get("paired", False)),
+                env=sandbox.env,
+                thread_plan=plan,
+            )
+            return steps[1].shell_cmd or ""
+
+        # 1. High-RAM 16-vCPU / 64-GiB OCI worker (e.g. w00_p1_ablator) -> -t 14 -I 4G -K 200M
+        with mock.patch.dict(os.environ, {"VARDICTRUST_CLOUD_BURST": "1"}, clear=False):
+            with mock.patch.object(self.mod.os, "cpu_count", return_value=16), mock.patch.object(
+                self.mod, "read_mem_total_gib", return_value=64
+            ):
+                plan_16c_64g = self.mod.resolve_worker_thread_plan()
+        self.assertEqual(plan_16c_64g.minimap2_threads, 14)
+        self.assertEqual(plan_16c_64g.minimap2_index_size, "4G")
+        self.assertEqual(plan_16c_64g.minimap2_batch_size, "200M")
+        cmd_16c_64g = _splice_align_cmd(plan_16c_64g)
+        self.assertIn("-ax splice:hq -uf --eqx --split-prefix=", cmd_16c_64g)
+        self.assertIn("-t 14 -I 4G -K 200M -Y", cmd_16c_64g)
+
+        # SR minimap2 recipe also scales cleanly on >= 32 GiB hosts
+        sr_steps = self.mod.build_sra_align_steps(
+            recipe="SRA_STREAM_MINIMAP2_SR_CRAM",
+            sra_path=work_dir / "SRR1111111.sra",
+            work_dir=work_dir / "w_sr_64g",
+            ref_fasta=self.hs37d5_fa,
+            align_index=self.hs37d5_fa,
+            out_cram=work_dir / "out_sr_64g.cram",
+            sample_name="SR_64G",
+            library_id="SR_64G",
+            paired=True,
+            env=sandbox.env,
+            thread_plan=plan_16c_64g,
+        )
+        self.assertIn("-t 14 -I 4G -K 200M -Y", sr_steps[1].shell_cmd or "")
+
+        # 2. Boundary 12-vCPU / 32-GiB host -> -t 10 -I 4G -K 200M; 24-vCPU / 96-GiB caps at -t 14
+        plan_12c_32g = self.mod.solve_recipe_thread_plan(threads=12, mem_gib=32)
+        self.assertEqual(plan_12c_32g.minimap2_threads, 10)
+        self.assertEqual(plan_12c_32g.minimap2_index_size, "4G")
+        self.assertEqual(plan_12c_32g.minimap2_batch_size, "200M")
+        self.assertIn("-t 10 -I 4G -K 200M -Y", _splice_align_cmd(plan_12c_32g))
+
+        plan_24c_96g = self.mod.solve_recipe_thread_plan(threads=24, mem_gib=96)
+        self.assertEqual(plan_24c_96g.minimap2_threads, 14)
+        self.assertEqual(plan_24c_96g.minimap2_index_size, "4G")
+        self.assertEqual(plan_24c_96g.minimap2_batch_size, "200M")
+        self.assertIn("-t 14 -I 4G -K 200M -Y", _splice_align_cmd(plan_24c_96g))
+
+        # 3. Low-RAM (< 32 GiB) & legacy local hosts preserve conservative -I 500M -K 25M
+        for low_t, low_m, exp_mm2_t in ((16, 16, 8), (16, 31, 8), (4, 12, 3), (4, 64, 3)):
+            low_plan = self.mod.solve_recipe_thread_plan(threads=low_t, mem_gib=low_m)
+            self.assertEqual(low_plan.minimap2_threads, exp_mm2_t)
+            self.assertEqual(low_plan.minimap2_index_size, "500M")
+            self.assertEqual(low_plan.minimap2_batch_size, "25M")
+            self.assertIn(f"-t {exp_mm2_t} -I 500M -K 25M -Y", _splice_align_cmd(low_plan))
+
 
 if __name__ == "__main__":
     unittest.main()

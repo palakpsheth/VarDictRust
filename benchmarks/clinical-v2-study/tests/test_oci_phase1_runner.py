@@ -2282,11 +2282,11 @@ def test_supervise_phase1_once_pregates_unseen_soc_spawns_at_165_usd_cutoff(
     phase1_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    Pre-gate Wave-1 Unseen-SoC workers (w12..w17) at `UNSEEN_SOC_CANARY_CUTOFF_USD` ($165.00):
+    Pre-gate Wave-1 Unseen-SoC (w12..w17) and selective Arm_A (w18..w22) workers at `UNSEEN_SOC_CANARY_CUTOFF_USD` ($165.00):
     1) Below $165.00 (e.g. $149.49), `unseen_soc` workers remain eligible and launch normally.
-    2) At or above $165.00, `unseen_soc` workers record zero-VM `COMPLETED` entries without
-       launching any VM or Block Volume, while non-SoC workers still launch and `all_wave1_done`
-       stays compatible with Global Plane 2A / Head teardown.
+    2) At or above $165.00, `unseen_soc` and `selective_arm_a` workers record zero-VM `COMPLETED`
+       entries without launching any VM or Block Volume, while Core workers still launch and
+       `all_wave1_done` stays compatible with Global Plane 2A / Head teardown.
     """
     from lib.oci_phase1_runner import (
         UNSEEN_SOC_CANARY_CUTOFF_USD,
@@ -2402,8 +2402,9 @@ def test_supervise_phase1_once_pregates_unseen_soc_spawns_at_165_usd_cutoff(
     assert created_vols == ["vardictrust-p1-w12_soc_colo829_ilmn"]
     assert rep_below["workers"]["w12_soc_colo829_ilmn"] == "RUNNING"
 
-    # 2) At >= $165.00 ($165.00): all 6 unseen_soc workers (w12..w17) skip with 0 VMs / 0 volumes,
-    #    while non-SoC w18_arma_c08d4 still launches normally under the $215 general spawn cutoff.
+    # 2) At >= $165.00 ($165.00): all 6 unseen_soc workers (w12..w17) AND all 5 selective Arm_A
+    #    workers (w18..w22) skip with 0 VMs / 0 volumes, while Core worker w02_p4b still launches
+    #    normally under the $215 general spawn cutoff.
     launched_names.clear()
     created_vols.clear()
     ledger_high = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_soc_gate_high.jsonl", max_budget_usd=240.0)
@@ -2417,13 +2418,14 @@ def test_supervise_phase1_once_pregates_unseen_soc_spawns_at_165_usd_cutoff(
             "trigger_reasons": [],
         },
     )
+    core_except_w02 = {k: v for k, v in core_done.items() if k != "w02_p4b"}
     save_phase1_state(
         state_p,
         {
             "schema_version": 1,
             "gate_g_locked": True,
             "preemptible_only": True,
-            "workers": dict(core_done),
+            "workers": core_except_w02,
         },
     )
     rep_cutoff = supervise_phase1_once(
@@ -2441,11 +2443,11 @@ def test_supervise_phase1_once_pregates_unseen_soc_spawns_at_165_usd_cutoff(
         monotonic_fn=lambda: 200.0,
     )
     assert rep_cutoff["ok"] is True
-    assert launched_names == ["vardictrust-p1-w18_arma_c08d4"], (
-        f"Expected zero unseen_soc VMs and non-SoC w18 launch, got {launched_names}"
+    assert launched_names == ["vardictrust-p1-w02_p4b"], (
+        f"Expected zero unseen_soc/selective_arm_a VMs and Core w02_p4b launch, got {launched_names}"
     )
-    assert created_vols == ["vardictrust-p1-w18_arma_c08d4"], (
-        f"Expected zero unseen_soc Block Volumes, got {created_vols}"
+    assert created_vols == ["vardictrust-p1-w02_p4b"], (
+        f"Expected zero unseen_soc/selective_arm_a Block Volumes, got {created_vols}"
     )
 
     st_cutoff = load_phase1_state(state_p)
@@ -2461,10 +2463,290 @@ def test_supervise_phase1_once_pregates_unseen_soc_spawns_at_165_usd_cutoff(
         assert "instance_ocid" not in w_entry
         assert "volume_ocid" not in w_entry
 
+    for arma_spec in WAVE1_SELECTIVE_ARM_A_SPECS:
+        assert f"skipped_selective_arm_a_budget_cutoff:{arma_spec.worker_id}" in rep_cutoff["actions"]
+        w_entry = st_cutoff["workers"][arma_spec.worker_id]
+        assert w_entry["state"] == "COMPLETED"
+        assert w_entry["hourly_usd"] == 0.0
+        assert w_entry["preemptible"] is True
+        assert w_entry["pods"] == list(arma_spec.pods)
+        assert w_entry["detail"] == "skipped_selective_arm_a_budget_cutoff:165.00>=165.00"
+        assert isinstance(w_entry["updated_epoch"], float)
+        assert "instance_ocid" not in w_entry
+        assert "volume_ocid" not in w_entry
+
     assert all(
         str(st_cutoff["workers"][s.worker_id]["state"]).upper() in ("COMPLETED", "HANDED_OFF")
-        for s in (*WAVE1_CORE_WORKER_SPECS, *WAVE1_UNSEEN_SOC_SPECS)
+        for s in (*WAVE1_UNSEEN_SOC_SPECS, *WAVE1_SELECTIVE_ARM_A_SPECS)
     )
+
+
+def test_supervise_phase1_once_gates_selective_arm_a_by_core_completion_and_165_usd_cutoff(
+    phase1_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Protect the $215/$240 Core-pod budget from w18..w22 selective Arm_A VMs:
+    (a) w20_arma_c03d2 is deferred while any Core Wave-1 worker is still running even after
+        w03_p5 finishes and guarded spend ($154.77) < $165.00.
+    (b) w18..w22 record zero-VM COMPLETED entries once guarded spend >= $165.00 (compatible with
+        all_wave1_done / Global Plane 2A).
+    (c) w18_arma_c08d4 spawns normally when ALL 14 Core workers are COMPLETED/HANDED_OFF AND
+        guarded spend < $165.00 (and mid-fanout crossing of $165.00 skips remaining w19..w22).
+    """
+    from lib.oci_phase1_runner import (
+        UNSEEN_SOC_CANARY_CUTOFF_USD,
+        WAVE1_CORE_WORKER_SPECS,
+        WAVE1_SELECTIVE_ARM_A_SPECS,
+        WAVE1_UNSEEN_SOC_SPECS,
+        _all_core_wave1_workers_done,
+        load_phase1_state,
+    )
+
+    assert len(WAVE1_CORE_WORKER_SPECS) == 14
+    assert UNSEEN_SOC_CANARY_CUTOFF_USD == 165.0
+
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_arma_gate.jsonl", max_budget_usd=240.0)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+
+    core_all_done = {
+        "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED", "pods": ["P0"]},
+        **{
+            sp.worker_id: {
+                "worker_id": sp.worker_id,
+                "state": "COMPLETED" if sp.worker_id == "w00_p1_ablator" else "HANDED_OFF",
+                "pods": list(sp.pods),
+            }
+            for sp in WAVE1_CORE_WORKER_SPECS
+        },
+    }
+    assert _all_core_wave1_workers_done(core_all_done) is True
+
+    core_still_running = dict(core_all_done)
+    core_still_running["w04_p6"] = {
+        "worker_id": "w04_p6",
+        "state": "RUNNING",
+        "pods": ["P6a", "P6b"],
+        "instance_ocid": "ocid1.instance.oc1.phx.w04running",
+        "volume_ocid": "ocid1.volume.oc1.phx.w04vol",
+        "public_ip": "144.24.9.104",
+        "private_ip": "10.42.1.104",
+    }
+    core_still_running["w05_p7"] = {
+        "worker_id": "w05_p7",
+        "state": "RUNNING",
+        "pods": ["P7"],
+        "instance_ocid": "ocid1.instance.oc1.phx.w05running",
+        "volume_ocid": "ocid1.volume.oc1.phx.w05vol",
+        "public_ip": "144.24.9.105",
+        "private_ip": "10.42.1.105",
+    }
+    assert _all_core_wave1_workers_done(core_still_running) is False
+
+    launched_names: list[str] = []
+    created_vols: list[str] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "144.24.9.201", "private-ip": "10.42.1.201"}]}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "RUNNING"}}))
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            dn = cmd[cmd.index("--display-name") + 1]
+            launched_names.append(dn)
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.instance.oc1.phx.arma{len(launched_names)}"}}))
+        if "bv volume create" in joined:
+            dn = cmd[cmd.index("--display-name") + 1]
+            created_vols.append(dn)
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.volume.oc1.phx.armavol{len(created_vols)}"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps(
+                    {
+                        "data": {
+                            "id": f"ocid1.volumeattachment.oc1.phx.armaatt{len(launched_names)}",
+                            "device": "/dev/oracleoci/oraclevdb",
+                        }
+                    }
+                )
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "worker_status.json" in joined:
+            return _ok_proc(json.dumps({"state": "RUNNING", "detail": "plane1_running"}))
+        if "vardictrust_bootstrap_ok" in joined or "cloud-init status" in joined:
+            return _ok_proc("done\n")
+        if "BIND_MOUNT_OK" in joined:
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "POST_SYNC_ENV_OK" in joined:
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in joined:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+
+    # (a) w03_p5 is HANDED_OFF and spend=$154.77 < $165.00, but w04_p6/w05_p7 are still RUNNING:
+    #     w20_arma_c03d2 (and w18/w19) MUST defer with 0 VMs/volumes launched.
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "last_zero_spend_guard_epoch": 100.0,
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 154.77,
+                "spawn_allowed": True,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": [],
+            },
+            "workers": core_still_running,
+        },
+    )
+    rep_defer = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep_defer["ok"] is True
+    assert launched_names == []
+    assert created_vols == []
+    assert "deferred_selective_arm_a_until_core_done:w20_arma_c03d2" in rep_defer["actions"]
+    assert "deferred_selective_arm_a_until_core_done:w18_arma_c08d4" in rep_defer["actions"]
+    assert "deferred_selective_arm_a_until_core_done:w19_arma_c03d1" in rep_defer["actions"]
+    assert not any(a.startswith("skipped_selective_arm_a_budget_cutoff:") for a in rep_defer["actions"])
+    st_defer = load_phase1_state(state_p)
+    assert "w20_arma_c03d2" not in st_defer["workers"]
+    assert "w18_arma_c08d4" not in st_defer["workers"]
+    assert "w19_arma_c03d1" not in st_defer["workers"]
+
+    # (b) Guarded spend >= $165.00 ($165.00): all 5 w18..w22 record zero-VM COMPLETED entries
+    #     (no VMs/volumes) and all 25 WAVE1_WORKER_SPECS satisfy all_wave1_done.
+    launched_names.clear()
+    created_vols.clear()
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "last_zero_spend_guard_epoch": 200.0,
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 165.00,
+                "spawn_allowed": True,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": [],
+            },
+            "workers": dict(core_all_done),
+        },
+    )
+    rep_skip = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 200.0,
+    )
+    assert rep_skip["ok"] is True
+    assert launched_names == []
+    assert created_vols == []
+    st_skip = load_phase1_state(state_p)
+    for arma_spec in WAVE1_SELECTIVE_ARM_A_SPECS:
+        assert f"skipped_selective_arm_a_budget_cutoff:{arma_spec.worker_id}" in rep_skip["actions"]
+        w_entry = st_skip["workers"][arma_spec.worker_id]
+        assert w_entry["state"] == "COMPLETED"
+        assert w_entry["hourly_usd"] == 0.0
+        assert w_entry["preemptible"] is True
+        assert w_entry["pods"] == list(arma_spec.pods)
+        assert w_entry["detail"] == "skipped_selective_arm_a_budget_cutoff:165.00>=165.00"
+        assert isinstance(w_entry["updated_epoch"], float)
+        assert "instance_ocid" not in w_entry
+        assert "volume_ocid" not in w_entry
+    assert all(
+        str(st_skip["workers"][s.worker_id]["state"]).upper() in ("COMPLETED", "HANDED_OFF")
+        for s in WAVE1_WORKER_SPECS
+    )
+
+    # (c) All 14 Core workers COMPLETED/HANDED_OFF AND guarded spend ($154.77) < $165.00:
+    #     w18_arma_c08d4 is allowed to spawn normally; if spend crosses $165.00 mid-fanout,
+    #     remaining w19..w22 immediately skip zero-VM instead of spawning.
+    launched_names.clear()
+    created_vols.clear()
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "gate_g_locked": True,
+            "preemptible_only": True,
+            "last_zero_spend_guard_epoch": 300.0,
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 154.77,
+                "spawn_allowed": True,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": [],
+            },
+            "workers": {
+                **core_all_done,
+                **{
+                    sp.worker_id: {"worker_id": sp.worker_id, "state": "COMPLETED", "pods": list(sp.pods)}
+                    for sp in WAVE1_UNSEEN_SOC_SPECS
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(
+        "lib.oci_phase1_runner._current_guarded_spend_usd",
+        lambda *_a, **_kw: 165.25 if launched_names else 154.77,
+    )
+    rep_allow = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=4,
+        subprocess_runner=_fake_subproc,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 300.0,
+    )
+    assert rep_allow["ok"] is True
+    assert launched_names == ["vardictrust-p1-w18_arma_c08d4"]
+    assert created_vols == ["vardictrust-p1-w18_arma_c08d4"]
+    assert rep_allow["workers"]["w18_arma_c08d4"] == "RUNNING"
+    assert not any(a.startswith("deferred_selective_arm_a_until_core_done:") for a in rep_allow["actions"])
+    st_allow = load_phase1_state(state_p)
+    for rem_spec in WAVE1_SELECTIVE_ARM_A_SPECS[1:]:
+        assert f"skipped_selective_arm_a_budget_cutoff:{rem_spec.worker_id}" in rep_allow["actions"]
+        assert st_allow["workers"][rem_spec.worker_id]["state"] == "COMPLETED"
+        assert st_allow["workers"][rem_spec.worker_id]["detail"] == "skipped_selective_arm_a_budget_cutoff:165.25>=165.00"
 
 
 

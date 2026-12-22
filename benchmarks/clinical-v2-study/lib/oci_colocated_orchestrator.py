@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 from dataclasses import dataclass, field
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -67,8 +68,15 @@ from lib.caller_arms import (  # noqa: E402
     ArmInvocation,
     C15_C16_METHYLATION_DMR_BED,
     DEFAULT_CONTIG_SPAN_BY_REF,
+    GRCH38_PRIMARY_CONTIGS,
+    GRCH38_STRATUM_3_CONTIGS,
+    HS37D5_PRIMARY_CONTIGS,
+    HS37D5_STRATUM_3_CONTIGS,
+    PRIMARY_CANONICAL_CONTIGS,
     WGS_LIBRARY_PREPS,
+    _read_fai_lengths,
     _resolve_bed_path,
+    _resolve_item_alignment_path,
     build_arm_invocations,
     discover_nonempty_idxstats_contigs,
     get_contig_spans_for_ref,
@@ -1521,8 +1529,30 @@ def _resolve_unit_truth_and_eval_bed(
         if truth_hc_bed is None and b_cand is not None and b_cand.is_file():
             truth_hc_bed = b_cand
 
-    if item_bed is not None and item_bed.is_file():
-        eval_bed: Path | None = item_bed
+    eval_bed: Path | None
+    if unit_item.get("_auto_calling_bed") and item_bed is not None and item_bed.is_file():
+        if (
+            truth_hc_bed is not None
+            and truth_hc_bed.is_file()
+            and item_bed.resolve() != truth_hc_bed.resolve()
+        ):
+            pair_key = hashlib.sha256(
+                f"{item_bed.resolve()}::{truth_hc_bed.resolve()}".encode("utf-8")
+            ).hexdigest()[:10]
+            intersect_dst = (
+                study_root
+                / "tmp"
+                / "eval_beds"
+                / f"{cohort.dataset_id}.{pair_key}.target_hc.bed"
+            )
+            if intersect_dst.is_file() and intersect_dst.stat().st_size > 0:
+                eval_bed = intersect_dst
+            else:
+                eval_bed = _intersect_bed_files(item_bed, truth_hc_bed, intersect_dst)
+        else:
+            eval_bed = item_bed
+    elif item_bed is not None and item_bed.is_file():
+        eval_bed = item_bed
     elif truth_hc_bed is not None and truth_hc_bed.is_file():
         eval_bed = truth_hc_bed
     elif item_bed is not None:
@@ -1531,6 +1561,487 @@ def _resolve_unit_truth_and_eval_bed(
         eval_bed = study_root / "tmp" / "eval_beds" / f"{ref_fasta_id}.autosomes.bed"
 
     return truth_vcf, eval_bed
+
+
+_C06D2_HD829_BED: Path = _STUDY_DIR / "config" / "truth" / "c06d2_horizon_hd829_myeloid_grch38.bed"
+_C07D1_HD780_BED: Path = _STUDY_DIR / "config" / "truth" / "c07d1_horizon_hd780_cfdna_grch38.bed"
+_C08D3_FLT3_REGION_GRCH38: str = "chr13:28018200-28034600"
+_TP53_DUPLEX_REGION_GRCH38: str = "chr17:7668400-7687600"
+_BRCA2_ADAPTOR_REGION_GRCH38: str = "chr13:32683800-32684100"
+_DEDUP_B2_MARKER: str = "[deduped_from_arm=Arm_B2]"
+_FILTERED_TARGET_BED_CACHE: dict[tuple[str, tuple[str, ...]], Path] = {}
+_PARSED_BED_LINES_CACHE: dict[str, tuple[int, dict[str, list[str]]]] = {}
+
+
+def _discover_non_wgs_covered_spans(
+    aln_path: Path,
+    fasta_path: Path | None = None,
+    *,
+    pad_bp: int = 500,
+    merge_gap_bp: int = 50_000,
+) -> list[tuple[str, int, int]]:
+    """
+    Discover non-empty 0-based `(contig, start0, end0)` intervals for a staged non-WGS
+    CRAM/BAM strictly via O(1) `.crai` / `.bai` index metadata (zero read-stream decode),
+    filtering out non-primary decoy/alt contigs and single-slice stray off-target noise.
+    """
+    if not aln_path.is_file():
+        return []
+    fai_lens = _read_fai_lengths(fasta_path)
+    crai_p = Path(f"{aln_path}.crai")
+
+    if aln_path.suffix.lower() == ".cram" and crai_p.is_file():
+        try:
+            with pysam.AlignmentFile(str(aln_path), "rc", check_sq=False) as af:
+                refs = tuple(af.references)
+                lens = tuple(af.lengths)
+            raw_spans: dict[str, list[tuple[int, int]]] = {}
+            slice_counts: dict[str, int] = {}
+            excl_bytes: dict[str, int] = {}
+            container_refs: dict[tuple[int, int], list[tuple[str, int]]] = {}
+            ordered_ctgs: list[str] = []
+
+            with gzip.open(crai_p, "rt", encoding="utf-8", errors="ignore") as gz:
+                for line in gz:
+                    parts = line.strip().split("\t")
+                    if len(parts) < 3 or not parts[0] or parts[0] == "-1":
+                        continue
+                    try:
+                        rid = int(parts[0])
+                        aln_start = int(parts[1])
+                        aln_span = int(parts[2])
+                        cont_off = int(parts[3]) if len(parts) > 3 else 0
+                        sl_off = int(parts[4]) if len(parts) > 4 else 0
+                        sl_bytes = int(parts[5]) if len(parts) > 5 else 0
+                    except ValueError:
+                        continue
+                    if not (0 <= rid < len(refs)) or aln_span <= 0:
+                        continue
+                    ctg = refs[rid]
+                    clen = int(lens[rid])
+                    if clen <= 0:
+                        continue
+                    eff_len = min(clen, fai_lens[ctg]) if (ctg in fai_lens and fai_lens[ctg] > 0) else clen
+                    s0 = max(0, min(aln_start - 1, eff_len - 1))
+                    e0 = max(s0 + 1, min(eff_len, aln_start - 1 + aln_span))
+                    if ctg not in raw_spans:
+                        ordered_ctgs.append(ctg)
+                        raw_spans[ctg] = []
+                    raw_spans[ctg].append((s0, e0))
+                    slice_counts[ctg] = slice_counts.get(ctg, 0) + 1
+                    container_refs.setdefault((cont_off, sl_off), []).append((ctg, max(0, sl_bytes)))
+
+            for entries in container_refs.values():
+                if len(entries) == 1:
+                    ctg0, b0 = entries[0]
+                    excl_bytes[ctg0] = excl_bytes.get(ctg0, 0) + b0
+
+            prim_ctgs = [c for c in ordered_ctgs if c in PRIMARY_CANONICAL_CONTIGS]
+            cand_ctgs = prim_ctgs if prim_ctgs else ordered_ctgs
+            if len(cand_ctgs) > 1:
+                max_slices = max(slice_counts.get(c, 0) for c in cand_ctgs)
+                tot_excl = sum(excl_bytes.get(c, 0) for c in cand_ctgs)
+                kept: list[str] = []
+                for c in cand_ctgs:
+                    sc = slice_counts.get(c, 0)
+                    eb = excl_bytes.get(c, 0)
+                    # Filter isolated single-slice off-target noise (<8 KiB and <0.5% of exclusive slice bytes)
+                    if (
+                        sc == 1
+                        and max_slices >= 3
+                        and tot_excl >= 32_768
+                        and 0 < eb < 8192
+                        and eb < tot_excl * 0.005
+                    ):
+                        continue
+                    kept.append(c)
+                if kept:
+                    cand_ctgs = kept
+
+            out_spans: list[tuple[str, int, int]] = []
+            ref_len_map = {refs[i]: int(lens[i]) for i in range(len(refs))}
+            for c in cand_ctgs:
+                clen = ref_len_map.get(c, 0)
+                eff_len = min(clen, fai_lens[c]) if (c in fai_lens and fai_lens[c] > 0) else clen
+                padded = sorted(
+                    (max(0, s0 - pad_bp), min(eff_len, e0 + pad_bp))
+                    for s0, e0 in raw_spans[c]
+                )
+                merged: list[tuple[int, int]] = [padded[0]]
+                for s0, e0 in padded[1:]:
+                    if s0 <= merged[-1][1] + merge_gap_bp:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], e0))
+                    else:
+                        merged.append((s0, e0))
+                for s0, e0 in merged:
+                    if e0 > s0:
+                        out_spans.append((c, s0, e0))
+            if out_spans:
+                return out_spans
+        except Exception:
+            pass
+
+    covered_idx = discover_nonempty_idxstats_contigs(aln_path, fasta_path=fasta_path, primary_only=True)
+    return [(ctg, 0, int(clen)) for ctg, clen in covered_idx if int(clen) > 0]
+
+
+def _write_non_wgs_spans_bed(
+    spans: Sequence[tuple[str, int, int]],
+    dst_bed: Path,
+) -> Path:
+    """Materialize an atomic 4-column 0-based target BED for non-WGS covered spans."""
+    lines = [
+        f"{ctg}\t{int(s0)}\t{int(e0)}\t{ctg}_{int(s0)}_{int(e0)}\n"
+        for ctg, s0, e0 in spans
+        if int(e0) > int(s0)
+    ]
+    payload = "".join(lines)
+    if dst_bed.is_file():
+        try:
+            if dst_bed.read_text(encoding="utf-8") == payload:
+                return dst_bed
+        except OSError:
+            pass
+    dst_bed.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_bed.with_name(f".{dst_bed.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, dst_bed)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dst_bed
+
+
+def _load_parsed_bed_lines_by_chrom(base_bed: Path) -> tuple[int, dict[str, list[str]], list[str]]:
+    """Parse `base_bed` rows grouped by chromosome once per `(path, mtime_ns)` in memory."""
+    resolved = str(base_bed.resolve())
+    st_ns = base_bed.stat().st_mtime_ns
+    cache_key = f"{resolved}::{st_ns}"
+    cached = _PARSED_BED_LINES_CACHE.get(cache_key)
+    if cached is not None:
+        tot, by_c = cached
+        return tot, by_c, list(by_c.keys())
+    by_chrom: dict[str, list[str]] = {}
+    total_rows = 0
+    with open(base_bed, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            ln = raw.strip()
+            if not ln or ln.startswith(("#", "track ", "browser ")):
+                continue
+            cols = ln.split("\t", 3)
+            if len(cols) < 3:
+                continue
+            total_rows += 1
+            by_chrom.setdefault(cols[0], []).append(ln + "\n")
+    _PARSED_BED_LINES_CACHE[cache_key] = (total_rows, by_chrom)
+    return total_rows, by_chrom, list(by_chrom.keys())
+
+
+def _cached_filter_target_bed_to_contigs(
+    base_bed: Path,
+    covered_ctgs: Sequence[str],
+    study_root: Path,
+) -> Path:
+    """Filter `base_bed` to `covered_ctgs` once per unique contig subset under `<study_root>/tmp/`."""
+    norm_ctgs = tuple(sorted({str(c).strip() for c in covered_ctgs if str(c).strip()}))
+    if not norm_ctgs or not base_bed.is_file():
+        return base_bed
+    prim_all = set(GRCH38_PRIMARY_CONTIGS) | set(HS37D5_PRIMARY_CONTIGS)
+    if set(GRCH38_PRIMARY_CONTIGS).issubset(norm_ctgs) or set(HS37D5_PRIMARY_CONTIGS).issubset(norm_ctgs):
+        return base_bed
+    if not any(c in prim_all for c in norm_ctgs):
+        return Path("")
+    sha10 = hashlib.sha256(",".join(norm_ctgs).encode("utf-8")).hexdigest()[:10]
+    dst = study_root / "tmp" / "non_wgs_target_beds" / f"{base_bed.stem}.{sha10}.bed"
+    cache_key = (str(dst), norm_ctgs)
+    cached = _FILTERED_TARGET_BED_CACHE.get(cache_key)
+    if cached is not None and cached.is_file():
+        return cached
+    if dst.is_file() and dst.stat().st_size > 0:
+        _FILTERED_TARGET_BED_CACHE[cache_key] = dst
+        return dst
+
+    total_rows, by_chrom, ordered_chroms = _load_parsed_bed_lines_by_chrom(base_bed)
+    exact_set = set(norm_ctgs)
+    toggled_set = exact_set | {(c[3:] if c.startswith("chr") else f"chr{c}") for c in exact_set}
+    exact_chunks = [by_chrom[c] for c in ordered_chroms if c in exact_set]
+    chosen_chunks = exact_chunks if exact_chunks else [by_chrom[c] for c in ordered_chroms if c in toggled_set]
+    chosen_count = sum(len(ch) for ch in chosen_chunks)
+    if chosen_count == 0 or chosen_count >= total_rows:
+        return base_bed
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        tmp.write_text("".join("".join(ch) for ch in chosen_chunks), encoding="utf-8")
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+    _FILTERED_TARGET_BED_CACHE[cache_key] = dst
+    return dst
+
+
+def _resolve_non_wgs_calling_target(
+    cohort: CohortRow,
+    item: Mapping[str, Any],
+    *,
+    prestage_dir: Path,
+    study_root: Path,
+    remapped_refs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Prevent 24-contig WGS shard explosions and empty-contig scans on non-WGS cohorts
+    (targeted panels, amplicons, UMI capture, CRISPR, RNA, WES) by resolving:
+      1. Explicit item `bed_path` or `region` (preserved verbatim).
+      2. Curated cohort/item panel BEDs or exact target regions.
+      3. Indexed `.crai` / `.bai` covered-contig exome/driver BED or covered-span 4-col BED
+         (or single `-R <contig>:<start>-<end>` when <=1 covered interval), so every non-WGS
+         invocation runs unsharded (`contig_shards == ()`) with zero empty-contig scans.
+    """
+    enriched = dict(item)
+    if cohort.library_prep in WGS_LIBRARY_PREPS:
+        return enriched
+    if enriched.get("bed_path") or str(enriched.get("region") or "").strip():
+        return enriched
+
+    ds = cohort.dataset_id
+    iid = str(enriched.get("id") or "")
+    dest_s = str(enriched.get("dest") or "")
+    aln_p = _resolve_item_alignment_path(enriched, prestage_dir)
+    if aln_p is None:
+        return enriched
+
+    # Tier 1: Curated panel BEDs & exact target regions
+    if ds == "C06-D4" and C06D4_MOESM10_BED.is_file():
+        enriched["bed_path"] = str(C06D4_MOESM10_BED)
+        return enriched
+    if ds == "C06-D2" and _C06D2_HD829_BED.is_file():
+        enriched["bed_path"] = str(_C06D2_HD829_BED)
+        return enriched
+    if ds == "C07-D1" and _C07D1_HD780_BED.is_file():
+        enriched["bed_path"] = str(_C07D1_HD780_BED)
+        return enriched
+    if ds == "C08-D3":
+        # Scope C08-D3 AML FLT3-ITD strictly to chr13 FLT3 exons unless non-canonical BAM/CRAM in test
+        ref_id_c08 = str(enriched.get("ref_fasta_id") or (cohort.ref_fasta_ids[0] if cohort.ref_fasta_ids else "GRCh38.d1.vd1"))
+        if not is_grch37_ref(ref_id_c08):
+            enriched["region"] = _C08D3_FLT3_REGION_GRCH38
+            return enriched
+    if ds == "C07-D2" and ("adaptor" in iid.lower() or "adaptor" in dest_s.lower()):
+        adaptor_bed = prestage_dir / "static" / "truth" / "brca2_adaptor.bed"
+        if adaptor_bed.is_file():
+            enriched["bed_path"] = str(adaptor_bed)
+        else:
+            enriched["region"] = _BRCA2_ADAPTOR_REGION_GRCH38
+        return enriched
+    if ds in ("C13-D1", "C18-D1"):
+        enriched["region"] = _TP53_DUPLEX_REGION_GRCH38
+        return enriched
+    if ds == "C13-D2":
+        idt_bed = prestage_dir / "static" / "truth" / "SEQC2_IDT_hg38.bed"
+        if idt_bed.is_file():
+            enriched["bed_path"] = str(idt_bed)
+            return enriched
+    if ds == "C13-D3":
+        qgn_bed = prestage_dir / "static" / "truth" / "qiaseq_spe_grch38.amp8.bed"
+        if qgn_bed.is_file():
+            enriched["bed_path"] = str(qgn_bed)
+            return enriched
+    if ds == "C13-D4" and ("ILM2" in iid or "ILM2" in dest_s):
+        ilm_bed = prestage_dir / "static" / "truth" / "SEQC2_ILM_hg38.bed"
+        if ilm_bed.is_file():
+            enriched["bed_path"] = str(ilm_bed)
+            return enriched
+    if ds == "HPC-5":
+        if "ILM" in iid or "ILM" in dest_s:
+            ilm_bed = prestage_dir / "static" / "truth" / "SEQC2_ILM_hg38.bed"
+            if ilm_bed.is_file():
+                enriched["bed_path"] = str(ilm_bed)
+                return enriched
+        elif "IDT" in iid or "IDT" in dest_s:
+            idt_bed = prestage_dir / "static" / "truth" / "SEQC2_IDT_hg38.bed"
+            if idt_bed.is_file():
+                enriched["bed_path"] = str(idt_bed)
+                return enriched
+
+    # Tier 2: Candidate exome/coding+driver BED (for non-CRISPR GRCh38 coding/panel/WES/RNA cohorts)
+    #         narrowed strictly to `.crai`/`.bai` covered contigs, or covered-span BED / single `-R`
+    ref_id = str(enriched.get("ref_fasta_id") or (cohort.ref_fasta_ids[0] if cohort.ref_fasta_ids else "GRCh38.d1.vd1"))
+    ref_cfg = remapped_refs.get(ref_id) or {}
+    ref_fa = Path(str(ref_cfg["fasta_path"])) if ref_cfg.get("fasta_path") else None
+
+    cand_base_bed: Path | None = None
+    if ds in ("C04-D1", "C04-D2", "C14-D1", "C14-D2"):
+        cand_p = prestage_dir / "static" / "truth" / "seqc2_hg38.exome_regions.bed"
+        if cand_p.is_file():
+            cand_base_bed = cand_p
+    if (
+        cand_base_bed is None
+        and not is_grch37_ref(ref_id)
+        and cohort.claim_id != "C09"
+        and ds != "HPC-7"
+    ):
+        cand_cds = prestage_dir / "static" / "truth" / "GRCh38_refseq_cds_plus_drivers.bed"
+        if cand_cds.is_file():
+            cand_base_bed = cand_cds
+
+    covered_spans = _discover_non_wgs_covered_spans(aln_p, ref_fa)
+    covered_ctgs = list(dict.fromkeys(ctg for ctg, _s0, _e0 in covered_spans))
+
+    if covered_spans:
+        if cand_base_bed is not None:
+            filtered_bed = _cached_filter_target_bed_to_contigs(cand_base_bed, covered_ctgs, study_root)
+            if filtered_bed.name and filtered_bed.is_file():
+                enriched["bed_path"] = str(filtered_bed)
+                enriched["_auto_calling_bed"] = True
+                return enriched
+        if len(covered_spans) == 1:
+            ctg0, s0, e0 = covered_spans[0]
+            enriched["region"] = f"{ctg0}:{max(1, s0 + 1)}-{max(s0 + 1, e0)}"
+            return enriched
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", iid or aln_p.stem)
+        spans_bed = _write_non_wgs_spans_bed(
+            covered_spans,
+            study_root / "tmp" / "non_wgs_target_beds" / f"{ds}.{safe_id}.covered_spans.bed",
+        )
+        enriched["bed_path"] = str(spans_bed)
+        enriched["_auto_calling_bed"] = True
+        return enriched
+
+    if cand_base_bed is not None:
+        enriched["bed_path"] = str(cand_base_bed)
+        enriched["_auto_calling_bed"] = True
+    return enriched
+
+
+def _normalized_arm_cli_signature(inv: ArmInvocation) -> tuple[str, ...]:
+    """
+    Normalize non-output CLI tokens of a VarDictRust invocation (stripping `--output`,
+    `--stats-json`, and `--tbi`/`--index`) so identical `Arm_B2` vs `Arm_B2_cal` calls match.
+    """
+    sig: list[str] = []
+    skip_next = False
+    for tok in inv.argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("--output", "-o", "--stats-json"):
+            skip_next = True
+            continue
+        if tok.startswith(("--output=", "--stats-json=")):
+            continue
+        if tok in ("--tbi", "--index"):
+            continue
+        sig.append(str(tok))
+    return tuple(sig)
+
+
+def _can_dedup_arm_b2_cal_from_b2(b2_inv: ArmInvocation, cal_inv: ArmInvocation) -> bool:
+    """Return True iff `Arm_B2_cal` has 100% identical non-output CLI flags to `Arm_B2`."""
+    if b2_inv.arm_id != "Arm_B2" or cal_inv.arm_id != "Arm_B2_cal":
+        return False
+    if b2_inv.dataset_id != cal_inv.dataset_id or b2_inv.item_id != cal_inv.item_id:
+        return False
+    if b2_inv.mode != cal_inv.mode or b2_inv.expected_unsupported != cal_inv.expected_unsupported:
+        return False
+    if b2_inv.expected_unsupported:
+        return False
+    if _DEDUP_B2_MARKER in cal_inv.notes:
+        return True
+    if not b2_inv.argv or not cal_inv.argv:
+        return False
+    if _normalized_arm_cli_signature(b2_inv) != _normalized_arm_cli_signature(cal_inv):
+        return False
+    if len(b2_inv.contig_shards) != len(cal_inv.contig_shards):
+        return False
+    for sh_b2, sh_cal in zip(b2_inv.contig_shards, cal_inv.contig_shards):
+        if sh_b2.contig != sh_cal.contig:
+            return False
+        if _normalized_arm_cli_signature(sh_b2) != _normalized_arm_cli_signature(sh_cal):
+            return False
+    return True
+
+
+def _are_all_gateg_24_shards_complete_on_disk(gateg_inv: ArmInvocation) -> bool:
+    """Return True iff all 24 `Arm_B1_gateG` contig shards (or their 24-shard merge) are complete on disk."""
+    if len(gateg_inv.contig_shards) < 24:
+        return False
+    if all(_is_arm_invocation_complete(sh) for sh in gateg_inv.contig_shards):
+        return True
+    if _is_arm_invocation_complete(gateg_inv):
+        try:
+            st_obj = json.loads(gateg_inv.stats_json_path.read_text(encoding="utf-8"))
+            if isinstance(st_obj, Mapping) and int(st_obj.get("shard_count") or 0) >= len(gateg_inv.contig_shards):
+                return True
+        except (OSError, ValueError, TypeError):
+            pass
+    return False
+
+
+def _optimize_cohort_arm_invocations(
+    cohort: CohortRow,
+    cohort_invs: Sequence[ArmInvocation],
+) -> tuple[list[ArmInvocation], dict[tuple[str, str], tuple[str, ...]]]:
+    """
+    Apply study-wide Plane-1 runtime optimizations to `cohort_invs`:
+      1. Fix 3: On WGS cohorts with 24-contig calling, scope `Arm_B1_gateG` to the 3 span-matched
+         stratum contigs (`chr1,chr21,chr22` / `1,21,22`) UNLESS all 24 `Arm_B1_gateG` shards are
+         already complete on disk.
+      2. Fix 2: Whenever `Arm_B2_cal` has normalized non-output CLI flags identical to `Arm_B2`
+         (and `Arm_B2` is present in the same plan), collapse `Arm_B2_cal` to zero shard runs
+         marked `[deduped_from_arm=Arm_B2]` so `run_pod_compute_and_harvest_live` materializes its
+         `.vcf.gz`, `.tbi`/`.csi`, and `.stats.json` directly from `Arm_B2`.
+    Returns `(optimized_invocations, inherited_shard_contigs_by_item_and_arm)`.
+    """
+    is_wgs = cohort.library_prep in WGS_LIBRARY_PREPS
+    by_item: dict[str, dict[str, ArmInvocation]] = {}
+    for inv in cohort_invs:
+        by_item.setdefault(inv.item_id, {})[inv.arm_id] = inv
+
+    inherited_contigs: dict[tuple[str, str], tuple[str, ...]] = {}
+    out_invs: list[ArmInvocation] = []
+
+    for inv in cohort_invs:
+        amap = by_item.get(inv.item_id, {})
+
+        # Fix 3: Scope 24-contig WGS Arm_B1_gateG to 3-contig span-matched stratum unless 24 shards already done
+        if (
+            is_wgs
+            and inv.arm_id == "Arm_B1_gateG"
+            and len(inv.contig_shards) >= 24
+            and ("Arm_B1" not in amap or len(amap["Arm_B1"].contig_shards) >= 24)
+            and not _are_all_gateg_24_shards_complete_on_disk(inv)
+        ):
+            stratum3 = set(
+                HS37D5_STRATUM_3_CONTIGS if is_grch37_ref(inv.ref_fasta_id) else GRCH38_STRATUM_3_CONTIGS
+            )
+            scoped_shards = tuple(sh for sh in inv.contig_shards if sh.contig in stratum3)
+            if len(scoped_shards) == 3:
+                ctg_csv = ",".join(sh.contig for sh in scoped_shards if sh.contig)
+                inv = dataclasses.replace(
+                    inv,
+                    contig_shards=scoped_shards,
+                    notes=f"{inv.notes} [stratum3={ctg_csv}]",
+                )
+
+        # Fix 2: Collapse Arm_B2_cal when identical to Arm_B2 in the same plan
+        if inv.arm_id == "Arm_B2_cal" and "Arm_B2" in amap:
+            b2_inv = amap["Arm_B2"]
+            if _can_dedup_arm_b2_cal_from_b2(b2_inv, inv):
+                if b2_inv.contig_shards:
+                    inherited_contigs[(inv.item_id, inv.arm_id)] = tuple(
+                        sh.contig for sh in b2_inv.contig_shards if sh.contig
+                    )
+                inv = dataclasses.replace(
+                    inv,
+                    argv=[],
+                    contig_shards=(),
+                    notes=f"{inv.notes} {_DEDUP_B2_MARKER}".strip(),
+                )
+
+        out_invs.append(inv)
+
+    return out_invs, inherited_contigs
 
 
 def build_colocated_pod_execution_plan(
@@ -1625,10 +2136,24 @@ def build_colocated_pod_execution_plan(
             if it_id and it_pod not in ("", "P0", pod_id) and it_id not in seen_retained_ids:
                 seen_retained_ids.add(it_id)
                 required_retained_ids.append(it_id)
-        item_lookup = {str(it.get("id") or ""): it for it in resolved_items}
-        cohort_invs = build_arm_invocations(
+        calling_items = (
+            [
+                _resolve_non_wgs_calling_target(
+                    cohort,
+                    it,
+                    prestage_dir=prestage_dir,
+                    study_root=study_root,
+                    remapped_refs=remapped_refs,
+                )
+                for it in resolved_items
+            ]
+            if cohort.library_prep not in WGS_LIBRARY_PREPS
+            else resolved_items
+        )
+        item_lookup = {str(it.get("id") or ""): it for it in calling_items}
+        raw_cohort_invs = build_arm_invocations(
             cohort=cohort,
-            item_entries=resolved_items,
+            item_entries=calling_items,
             bin_path=bin_p,
             cache_dir=study_root,
             references=remapped_refs,
@@ -1638,13 +2163,14 @@ def build_colocated_pod_execution_plan(
             arms_filter=arms_filter,
             available_presets=presets_tuple,
         )
+        cohort_invs, inherited_shard_contigs = _optimize_cohort_arm_invocations(cohort, raw_cohort_invs)
         arm_invocations.extend(cohort_invs)
 
         for inv in cohort_invs:
             ukey = (cohort.dataset_id, inv.item_id)
             if ukey not in eval_units_acc:
                 primary_id = inv.item_id.split("_vs_", 1)[0]
-                unit_item = item_lookup.get(primary_id) or (resolved_items[0] if resolved_items else {})
+                unit_item = item_lookup.get(primary_id) or (calling_items[0] if calling_items else {})
                 bam_spec = ""
                 if "-b" in inv.argv and inv.argv.index("-b") + 1 < len(inv.argv):
                     bam_spec = inv.argv[inv.argv.index("-b") + 1]
@@ -1699,6 +2225,10 @@ def build_colocated_pod_execution_plan(
                 acc.setdefault("arm_shard_contigs", {})[inv.arm_id] = tuple(
                     sh.contig for sh in inv.contig_shards if sh.contig
                 )
+            elif (inv.item_id, inv.arm_id) in inherited_shard_contigs:
+                acc.setdefault("arm_shard_contigs", {})[inv.arm_id] = inherited_shard_contigs[
+                    (inv.item_id, inv.arm_id)
+                ]
 
     soc_requested_by_filter = True
     arms_filter_tuple: tuple[str, ...] | None = None
@@ -2015,7 +2545,8 @@ def _order_plane1_arm_invocations(invs: Sequence[ArmInvocation]) -> list[ArmInvo
     """
     Execute modern candidate arms ahead of selective 22-autosome legacy `Arm_A`
     parity runs so pathological `--compat=vardictjava` stalls never starve
-    `Arm_B1`/`Arm_B1_gateG`/`Arm_B2`/`Arm_B2_cal` on the same pod.
+    `Arm_B1`/`Arm_B1_gateG`/`Arm_B2`/`Arm_B2_cal` on the same pod, and guarantee
+    `Arm_B2` always runs before `Arm_B2_cal` for the same calling unit.
     """
     primary: list[ArmInvocation] = []
     deferred_arm_a: list[ArmInvocation] = []
@@ -2024,7 +2555,92 @@ def _order_plane1_arm_invocations(invs: Sequence[ArmInvocation]) -> list[ArmInvo
             deferred_arm_a.append(inv)
         else:
             primary.append(inv)
-    return [*primary, *deferred_arm_a]
+
+    b2_pos: dict[tuple[str, str], int] = {}
+    ordered_primary: list[ArmInvocation] = []
+    deferred_cal: dict[tuple[str, str], list[ArmInvocation]] = {}
+    b2_units = {(i.dataset_id, i.item_id) for i in primary if i.arm_id == "Arm_B2"}
+    for inv in primary:
+        ukey = (inv.dataset_id, inv.item_id)
+        if inv.arm_id == "Arm_B2_cal" and ukey in b2_units and ukey not in b2_pos:
+            deferred_cal.setdefault(ukey, []).append(inv)
+            continue
+        ordered_primary.append(inv)
+        if inv.arm_id == "Arm_B2":
+            b2_pos[ukey] = len(ordered_primary) - 1
+            for waiting_cal in deferred_cal.pop(ukey, ()):
+                ordered_primary.append(waiting_cal)
+    for leftover in deferred_cal.values():
+        ordered_primary.extend(leftover)
+
+    return [*ordered_primary, *deferred_arm_a]
+
+
+def _link_or_copy_file_atomic(src: Path, dst: Path) -> None:
+    """Atomically materialize `dst` from `src` via hardlink (falling back to `shutil.copy2`)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and os.path.samefile(src, dst):
+        return
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _materialize_deduped_arm_outputs(src_inv: ArmInvocation, dst_inv: ArmInvocation) -> None:
+    """
+    Materialize `Arm_B2_cal` outputs (`.vcf.gz`/`.splice.tsv`, `.tbi`/`.csi`, and `.stats.json`
+    with `arm_id="Arm_B2_cal"` and `deduped_from_arm="Arm_B2"`) directly from `Arm_B2`.
+    """
+    if (
+        _is_arm_invocation_complete(dst_inv)
+        and src_inv.out_path.is_file()
+        and dst_inv.out_path.stat().st_mtime >= src_inv.out_path.stat().st_mtime
+    ):
+        print(
+            f"[arm_runner] RESUME-SKIP deduped complete arm={dst_inv.arm_id} item={dst_inv.item_id}",
+            flush=True,
+        )
+        return
+    if not src_inv.out_path.is_file():
+        if dst_inv.expected_unsupported:
+            return
+        raise FileNotFoundError(
+            f"Cannot materialize deduped {dst_inv.arm_id!r} ({dst_inv.item_id}): "
+            f"missing source {src_inv.arm_id!r} output {src_inv.out_path}"
+        )
+
+    _link_or_copy_file_atomic(src_inv.out_path, dst_inv.out_path)
+    for idx_ext in (".tbi", ".csi"):
+        src_idx = Path(f"{src_inv.out_path}{idx_ext}")
+        if src_idx.is_file():
+            _link_or_copy_file_atomic(src_idx, Path(f"{dst_inv.out_path}{idx_ext}"))
+
+    base_stats: dict[str, Any] = {}
+    if src_inv.stats_json_path.is_file():
+        try:
+            loaded = json.loads(src_inv.stats_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                base_stats = dict(loaded)
+        except (OSError, ValueError):
+            base_stats = {}
+    base_stats["arm_id"] = dst_inv.arm_id
+    base_stats["deduped_from_arm"] = src_inv.arm_id
+
+    dst_inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_st = dst_inv.stats_json_path.with_name(
+        f".{dst_inv.stats_json_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    )
+    try:
+        tmp_st.write_text(json.dumps(base_stats, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_st, dst_inv.stats_json_path)
+    finally:
+        tmp_st.unlink(missing_ok=True)
 
 
 def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
@@ -2060,6 +2676,7 @@ def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
                 or "--index" in inv.argv
                 or bool(inv.contig_shards)
                 or inv.mode == "soc_unseen_oci"
+                or _DEDUP_B2_MARKER in inv.notes
             ):
                 tbi_p = Path(f"{out_p}.tbi")
                 if not (tbi_p.is_file() and tbi_p.stat().st_size > 0):
@@ -2747,10 +3364,19 @@ def _evaluate_and_extract_unit(
                 )
                 forensics_files.append(str(pq_p))
                 continue
+            f_eval_bed_path = eval_bed_path
+            if ev_unit.is_wgs:
+                f_sh_ctgs = ev_unit.arm_shard_contigs.get(f_arm_id, ())
+                if 0 < len(f_sh_ctgs) < 22:
+                    f_eval_bed_path = _filter_bed_to_contigs(
+                        eval_bed_path,
+                        f_sh_ctgs,
+                        prep_dir / f"{f_stem}.stratum_eval.bed",
+                    )
             f_res = extract_unit_forensics_and_minibam(
                 ev_unit.alignment_path,
                 ev_unit.ref_fasta_path,
-                eval_bed=eval_bed_path,
+                eval_bed=f_eval_bed_path,
                 out_dir=claim_out_dir,
                 dataset_id=ev_unit.dataset_id,
                 item_id=ev_unit.item_id,
@@ -3023,8 +3649,20 @@ def run_pod_compute_and_harvest_live(
             caps_path.write_text(caps.to_json() + "\n", encoding="utf-8")
 
         # 1. Execute Plane 1 arms (modern candidate arms before 22-autosome legacy Arm_A;
-        #    per-contig shards bounded by timeout + merged via bcftools concat -a -D + summed stats.json)
-        for inv in _order_plane1_arm_invocations(plan.arm_invocations):
+        #    per-contig shards bounded by timeout + merged via bcftools concat -a -D + summed stats.json;
+        #    identical Arm_B2_cal materialized directly from Arm_B2 without redundant shard runs)
+        ordered_plane1_invs = _order_plane1_arm_invocations(plan.arm_invocations)
+        b2_by_unit: dict[tuple[str, str], ArmInvocation] = {
+            (i.dataset_id, i.item_id): i
+            for i in ordered_plane1_invs
+            if i.arm_id == "Arm_B2" and i.argv
+        }
+        for inv in ordered_plane1_invs:
+            if inv.arm_id == "Arm_B2_cal":
+                b2_peer = b2_by_unit.get((inv.dataset_id, inv.item_id))
+                if b2_peer is not None and _can_dedup_arm_b2_cal_from_b2(b2_peer, inv):
+                    _materialize_deduped_arm_outputs(b2_peer, inv)
+                    continue
             if not inv.argv or inv.mode == "soc_published":
                 continue
             if inv.contig_shards:

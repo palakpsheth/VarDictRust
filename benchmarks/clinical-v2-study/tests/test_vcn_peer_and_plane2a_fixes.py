@@ -828,6 +828,7 @@ def test_selective_arm_a_auto_completed_from_core_w07_vcn_unblock_and_ledger_gua
     for sp in WAVE1_WORKER_SPECS:
         if not sp.restore_only:
             workers_init[sp.worker_id] = {"worker_id": sp.worker_id, "state": "HANDED_OFF", "pods": list(sp.pods)}
+    recent_launch_epoch = time.time() - 60.0
     workers_init["w12_soc_colo829_ilmn"] = {
         "worker_id": "w12_soc_colo829_ilmn",
         "state": "RUNNING",
@@ -839,7 +840,7 @@ def test_selective_arm_a_auto_completed_from_core_w07_vcn_unblock_and_ledger_gua
         "public_ip": "144.24.9.12",
         "private_ip": "10.42.1.12",
         "hourly_usd": 0.5,
-        "launched_epoch": 100.0,
+        "launched_epoch": recent_launch_epoch,
         "volume_gbs": 350,
     }
     workers_init["w13_soc_colo829_hifi"] = {
@@ -851,7 +852,7 @@ def test_selective_arm_a_auto_completed_from_core_w07_vcn_unblock_and_ledger_gua
         "public_ip": "144.24.9.13",
         "private_ip": "10.42.1.13",
         "hourly_usd": 0.5,
-        "launched_epoch": 100.0,
+        "launched_epoch": recent_launch_epoch,
         "volume_gbs": 350,
     }
     save_phase1_state(

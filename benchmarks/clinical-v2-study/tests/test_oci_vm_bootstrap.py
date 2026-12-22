@@ -349,10 +349,20 @@ def test_proactive_oauth_expiry_reset_and_drain_x86_cloud_init(oci_tmp_dir, monk
     parsed_short = parse_rclone_token_expiry_epoch(orig_text)
     assert parsed_short is not None and abs(parsed_short - (now_ts + 720.0)) < 2.0
 
-    # Fresh 59m token should NOT be rewritten
+    # Fresh 59m token should NOT be rewritten (even under default 55m proactive refresh threshold)
     fresh_text = f"[vardictrust_gdrive]\ntype = drive\ntoken = {json.dumps({'access_token': 'tok_new_0002', 'expiry': fresh_exp})}\n"
     conf_p.write_text(fresh_text, encoding="utf-8")
     assert _force_expire_rclone_token_if_needed(conf_p, min_remaining_ttl_sec=3000.0, now_epoch=now_ts) is None
+    assert _force_expire_rclone_token_if_needed(conf_p, now_epoch=now_ts) is None
+
+    # 52m token (typical remaining TTL when an 8m refresh timer fires) MUST be proactively
+    # force-expired under the default 55m (3300s) threshold so drain_a1 never drops < 50m (3000s).
+    mid_exp = (datetime.fromtimestamp(now_ts, tz=timezone.utc) + timedelta(minutes=52)).isoformat()
+    mid_text = f"[vardictrust_gdrive]\ntype = drive\ntoken = {json.dumps({'access_token': 'tok_mid_0003', 'expiry': mid_exp})}\n"
+    conf_p.write_text(mid_text, encoding="utf-8")
+    mid_backup = _force_expire_rclone_token_if_needed(conf_p, now_epoch=now_ts)
+    assert mid_backup == mid_text.encode("utf-8")
+    assert "1970-01-01T00:00:00Z" in conf_p.read_text(encoding="utf-8")
 
     # Short 12m token MUST be forced to 1970-01-01T00:00:00Z before rclone about, and rolled back on failure
     conf_p.write_text(orig_text, encoding="utf-8")
