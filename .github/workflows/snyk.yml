@@ -1,0 +1,75 @@
+name: Snyk Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 7 * * 1'  # weekly Monday 7am UTC
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  snyk-cargo-sbom:
+    name: Snyk Open Source (Cargo SBOM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    steps:
+      - name: Harden GitHub Actions Runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Snyk CLI
+        uses: snyk/actions/setup@11b673cfb4b0dc0d860a1323caa199d54950dcce # master
+        with:
+          snyk-version: v1.1310.0
+
+      # Snyk Open Source has no native Cargo support: it tests Rust dependencies
+      # only through an SBOM (CycloneDX/SPDX with pkg:cargo purls).
+      - name: Generate CycloneDX SBOM from Cargo.lock
+        run: |
+          python3 - <<'EOF'
+          import json, tomllib
+          from urllib.parse import quote
+
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          components = [
+              {
+                  "type": "library",
+                  "name": pkg["name"],
+                  "version": pkg["version"],
+                  # purl components are percent-encoded ('+' in Cargo build metadata -> %2B)
+                  "purl": f"pkg:cargo/{quote(pkg['name'], safe='')}@{quote(pkg['version'], safe='')}",
+              }
+              for pkg in lock.get("package", [])
+              if "source" in pkg  # registry/git deps only, skip workspace members
+          ]
+          if not components:
+              raise SystemExit("No Cargo packages parsed from Cargo.lock")
+          with open("sbom.cdx.json", "w") as f:
+              json.dump(
+                  {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1, "components": components},
+                  f,
+                  indent=2,
+              )
+          EOF
+
+      - name: Snyk SBOM Test
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: snyk sbom test --file=sbom.cdx.json --severity-threshold=high

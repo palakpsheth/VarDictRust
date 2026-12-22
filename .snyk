@@ -1,0 +1,8 @@
+# Snyk (https://snyk.io) policy file
+# Exclusions apply to Snyk Code and Snyk Secrets scans (CLI and SCM import).
+# Open Source manifest/folder exclusions are configured in the Snyk UI import settings.
+exclude:
+  global:
+    - "paper/**"
+    - "target/**"
+    - "VarDictJava/**"
