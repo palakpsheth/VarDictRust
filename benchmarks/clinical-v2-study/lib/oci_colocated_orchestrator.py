@@ -3204,6 +3204,189 @@ def _ensure_bgzf_tabix_vcf(
     return dst
 
 
+def _truth_vcf_needs_eval_normalization(src_vcf: Path, *, max_probe_records: int = 200) -> bool:
+    """
+    Return True when a baseline truth VCF cannot be scored directly by `rtg vcfeval` /
+    `aardvark compare` without normalization:
+    - sites-only VCF (`< 10` columns, e.g. SEQC2 v1.2.1 `sSNV`/`sINDEL`/`merged`),
+    - multi-sample truth VCF (`> 10` columns, e.g. COLO829 tumor+normal truth),
+    - single-sample truth VCF lacking a valid `GT` field (`FORMAT` without `GT`, or missing `./.`),
+    - composite `PASS;` FILTER tokens (`PASS;HighConf`, `PASS;MedConf`) that `rtg vcfeval`
+      rejects as non-PASS (`0 total baseline variants`).
+    """
+    try:
+        with open(src_vcf, "rb") as raw_fh:
+            is_gz = raw_fh.read(2) == b"\x1f\x8b"
+        opener = (lambda p: gzip.open(p, "rt", encoding="utf-8", errors="replace")) if is_gz else (
+            lambda p: open(p, "r", encoding="utf-8", errors="replace")
+        )
+        hdr_cols: list[str] = []
+        probed = 0
+        with opener(src_vcf) as fh:
+            for line in fh:
+                if line.startswith("##"):
+                    continue
+                if line.startswith("#CHROM"):
+                    hdr_cols = line.rstrip("\r\n").split("\t")
+                    if len(hdr_cols) != 10:
+                        return True
+                    continue
+                if not line.strip():
+                    continue
+                cols = line.rstrip("\r\n").split("\t")
+                if len(cols) != 10:
+                    return True
+                flt_tokens = [t.strip() for t in cols[6].split(";") if t.strip()]
+                if len(flt_tokens) > 1 and "PASS" in flt_tokens:
+                    return True
+                fmt_keys = cols[8].split(":")
+                if "GT" not in fmt_keys:
+                    return True
+                gt_idx = fmt_keys.index("GT")
+                samp_vals = cols[9].split(":")
+                gt_val = samp_vals[gt_idx] if gt_idx < len(samp_vals) else "."
+                if gt_val in ("", ".", "./.", ".|."):
+                    return True
+                probed += 1
+                if probed >= max_probe_records:
+                    break
+    except OSError:
+        return False
+    return False
+
+
+def _prepare_truth_vcf_for_eval(
+    src_vcf: Path,
+    work_dir: Path,
+    *,
+    env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> Path:
+    """
+    Prepare a baseline truth VCF for `rtg vcfeval` and `aardvark compare`.
+
+    Standard single-sample GIAB/benchmark VCFs with `GT` and plain `PASS`/`.` FILTERs are
+    passed directly through `_ensure_bgzf_tabix_vcf` unchanged. Sites-only (`SEQC2 v1.2.1`
+    with `PASS;HighConf`/`PASS;MedConf`), multi-sample (`COLO829`), or `GT`-less somatic
+    truth VCFs are normalized into a cached single-sample `TRUTH` BGZF+tabix VCF with
+    `FORMAT=GT` (`0/1`) and composite `PASS;*` filters collapsed to `PASS` (while keeping
+    genuinely filtered non-PASS records untouched).
+    """
+    if not _truth_vcf_needs_eval_normalization(src_vcf):
+        return _ensure_bgzf_tabix_vcf(src_vcf, work_dir, env=env, runner=runner)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    stem = src_vcf.name
+    for suf in (".vcf.gz", ".vcf.bgz", ".vcf"):
+        if stem.endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+    dst_gz = work_dir / f"{stem}.eval_norm.vcf.gz"
+    dst_tbi = Path(f"{dst_gz}.tbi")
+    if (
+        dst_gz.is_file()
+        and dst_gz.stat().st_size > 0
+        and dst_tbi.is_file()
+        and dst_tbi.stat().st_size > 0
+        and dst_gz.stat().st_mtime >= src_vcf.stat().st_mtime
+    ):
+        return dst_gz
+
+    plain_tmp = work_dir / f".{stem}.eval_norm.{os.getpid()}.{secrets.token_hex(4)}.vcf"
+    gz_tmp = work_dir / f".{stem}.eval_norm.{os.getpid()}.{secrets.token_hex(4)}.vcf.gz"
+    try:
+        with open(src_vcf, "rb") as raw_fh:
+            is_gz = raw_fh.read(2) == b"\x1f\x8b"
+        opener = (lambda p: gzip.open(p, "rt", encoding="utf-8", errors="replace")) if is_gz else (
+            lambda p: open(p, "r", encoding="utf-8", errors="replace")
+        )
+        saw_gt_header = False
+        with opener(src_vcf) as src_fh, open(plain_tmp, "w", encoding="utf-8") as out_fh:
+            for line in src_fh:
+                if line.startswith("##"):
+                    if line.startswith("##FORMAT=<ID=GT,"):
+                        saw_gt_header = True
+                    out_fh.write(line)
+                    continue
+                if line.startswith("#CHROM"):
+                    if not saw_gt_header:
+                        out_fh.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
+                    out_fh.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTRUTH\n")
+                    continue
+                if not line.strip():
+                    continue
+                cols = line.rstrip("\r\n").split("\t")
+                if len(cols) < 8:
+                    continue
+                flt_tokens = [t.strip() for t in cols[6].split(";") if t.strip()]
+                if "PASS" in flt_tokens:
+                    cols[6] = "PASS"
+                out_fh.write("\t".join(cols[:8]) + "\tGT\t0/1\n")
+
+        bcftools_bin = shutil.which("bcftools", path=env.get("PATH")) or "bcftools"
+        bgzip_bin = shutil.which("bgzip", path=env.get("PATH")) or "bgzip"
+        tabix_bin = shutil.which("tabix", path=env.get("PATH")) or "tabix"
+
+        # Prefer bgzip + tabix (fast, preserves existing contig order); fall back to bcftools sort if needed
+        compressed = False
+        if shutil.which("bgzip", path=env.get("PATH")) is not None:
+            with open(gz_tmp, "wb") as gz_fh:
+                p_bgz = subprocess.run(
+                    [bgzip_bin, "-c", str(plain_tmp)],
+                    env=dict(env),
+                    stdout=gz_fh,
+                    stderr=subprocess.PIPE,
+                    text=False,
+                    check=False,
+                )
+            compressed = int(p_bgz.returncode) == 0 and gz_tmp.is_file() and gz_tmp.stat().st_size > 0
+        if not compressed:
+            p_bcf = runner(
+                [bcftools_bin, "view", "-Oz", "-o", str(gz_tmp), str(plain_tmp)],
+                env=dict(env),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            compressed = int(p_bcf.returncode) == 0 and gz_tmp.is_file() and gz_tmp.stat().st_size > 0
+        if not compressed:
+            with open(plain_tmp, "rb") as src_b, gzip.open(gz_tmp, "wb") as gz_b:
+                shutil.copyfileobj(src_b, gz_b)
+
+        p_tbi = runner(
+            [tabix_bin, "-p", "vcf", "-f", str(gz_tmp)],
+            env=dict(env),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if int(p_tbi.returncode) != 0 and shutil.which("bcftools", path=env.get("PATH")) is not None:
+            sorted_tmp = work_dir / f".{stem}.eval_norm_sorted.{os.getpid()}.{secrets.token_hex(4)}.vcf.gz"
+            try:
+                p_sort = runner(
+                    [bcftools_bin, "sort", "-Oz", "-o", str(sorted_tmp), str(plain_tmp)],
+                    env=dict(env),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if int(p_sort.returncode) == 0 and sorted_tmp.is_file() and sorted_tmp.stat().st_size > 0:
+                    os.replace(sorted_tmp, gz_tmp)
+                    runner([tabix_bin, "-p", "vcf", "-f", str(gz_tmp)], env=dict(env), capture_output=True, text=True, check=False)
+            finally:
+                sorted_tmp.unlink(missing_ok=True)
+
+        os.replace(gz_tmp, dst_gz)
+        tmp_tbi = Path(f"{gz_tmp}.tbi")
+        if tmp_tbi.is_file():
+            os.replace(tmp_tbi, dst_tbi)
+        return dst_gz
+    finally:
+        plain_tmp.unlink(missing_ok=True)
+        gz_tmp.unlink(missing_ok=True)
+        Path(f"{gz_tmp}.tbi").unlink(missing_ok=True)
+
+
 def _write_fallback_summary_tsv(summary_tsv: Path, eval_res: Any) -> None:
     """Write an Aardvark-compatible `*.summary.tsv` from `UnitEvalResult` when Aardvark did not run."""
     q = eval_res.quadrants
@@ -3252,7 +3435,7 @@ def _evaluate_and_extract_unit(
     prep_dir = claim_out_dir / ".eval_prep" / f"{ev_unit.dataset_id}.{ev_unit.item_id}"
     truth_vcf_gz: Path | None = None
     if ev_unit.truth_vcf is not None and ev_unit.truth_vcf.is_file():
-        truth_vcf_gz = _ensure_bgzf_tabix_vcf(ev_unit.truth_vcf, prep_dir, env=env, runner=eval_runner)
+        truth_vcf_gz = _prepare_truth_vcf_for_eval(ev_unit.truth_vcf, prep_dir, env=env, runner=eval_runner)
 
     rtg_bin = shutil.which("rtg", path=env.get("PATH")) or "rtg"
     aardvark_bin = shutil.which("aardvark", path=env.get("PATH")) or "aardvark"

@@ -2071,6 +2071,98 @@ def test_resume_retries_timed_out_shard_when_recorded_timeout_lt_effective_and_s
     assert seen_timeouts == []
 
 
+def test_prepare_truth_vcf_for_eval_normalizes_seqc2_and_colo829_preserves_giab(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    Verify `_prepare_truth_vcf_for_eval`:
+    1. Normalizes 8-column sites-only SEQC2 v1.2.1 truth VCFs (`FILTER=PASS;HighConf`,
+       `PASS;MedConf`, no FORMAT/SAMPLE) into a BGZF+tabix single-sample `TRUTH` VCF
+       with `FORMAT=GT` (`0/1`) and `FILTER=PASS` (keeping non-PASS filters intact) so
+       `rtg vcfeval` / `aardvark compare` do not report `0 total baseline variants`.
+    2. Normalizes 11-column 2-sample GT-less COLO829 truth VCFs (`FORMAT=AD:DP:AF`) into
+       single-sample `TRUTH` `GT=0/1` BGZF+tabix.
+    3. Passes standard single-sample GIAB benchmark VCFs (`FORMAT=GT:...`, `FILTER=PASS`)
+       through untouched without rewriting.
+    """
+    import gzip
+
+    from lib.oci_colocated_orchestrator import (
+        _prepare_truth_vcf_for_eval,
+        _truth_vcf_needs_eval_normalization,
+    )
+
+    prep = oci_tmp_dir / "eval_prep"
+    env = dict(os.environ)
+    env["PATH"] = f"{BGZIP_BIN.parent}:{env.get('PATH', '')}"
+
+    # 1. SEQC2 v1.2.1 sites-only 8-col VCF with composite PASS;HighConf / PASS;MedConf + LowConf
+    seqc2_plain = oci_tmp_dir / "SEQC2_test.vcf"
+    seqc2_plain.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=248956422>\n"
+        '##FILTER=<ID=HighConf,Description="High confidence">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr1\t877772\t.\tG\tC\t.\tPASS;HighConf\tSOMATIC\n"
+        "chr1\t900100\t.\tT\tTA\t.\tPASS;MedConf\tSOMATIC\n"
+        "chr1\t900200\t.\tA\tG\t.\tLowConf\tSOMATIC\n",
+        encoding="utf-8",
+    )
+    seqc2_gz = oci_tmp_dir / "SEQC2_test.vcf.gz"
+    with open(seqc2_gz, "wb") as out_fh:
+        subprocess.check_call([str(BGZIP_BIN), "-c", str(seqc2_plain)], stdout=out_fh)
+    subprocess.check_call([str(TABIX_BIN), "-p", "vcf", "-f", str(seqc2_gz)])
+
+    assert _truth_vcf_needs_eval_normalization(seqc2_gz) is True
+    norm_seqc2 = _prepare_truth_vcf_for_eval(seqc2_gz, prep, env=env, runner=subprocess.run)
+    assert norm_seqc2 != seqc2_gz
+    assert norm_seqc2.is_file() and Path(f"{norm_seqc2}.tbi").is_file()
+    with gzip.open(norm_seqc2, "rt", encoding="utf-8") as fh:
+        lines = [ln.rstrip("\r\n") for ln in fh if ln.strip()]
+    assert any(ln.startswith("##FORMAT=<ID=GT,") for ln in lines)
+    assert "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTRUTH" in lines
+    data_rows = [ln.split("\t") for ln in lines if not ln.startswith("#")]
+    assert len(data_rows) == 3
+    assert [r[6] for r in data_rows] == ["PASS", "PASS", "LowConf"]
+    assert all(len(r) == 10 and r[8] == "GT" and r[9] == "0/1" for r in data_rows)
+
+    # 2. COLO829 11-col 2-sample GT-less plain VCF (FORMAT=AD:DP:AF)
+    colo_plain = oci_tmp_dir / "COLO829_test.vcf"
+    colo_plain.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=248956422>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tCOLO-829BL\tCOLO-829T\n"
+        "chr1\t183198\t.\tC\tT\t.\tPASS\tTYPE=SNV\tAD:DP:AF\t241,0:241:0\t120,40:160:0.25\n",
+        encoding="utf-8",
+    )
+    assert _truth_vcf_needs_eval_normalization(colo_plain) is True
+    norm_colo = _prepare_truth_vcf_for_eval(colo_plain, prep, env=env, runner=subprocess.run)
+    assert norm_colo.is_file() and Path(f"{norm_colo}.tbi").is_file()
+    with gzip.open(norm_colo, "rt", encoding="utf-8") as fh:
+        colo_rows = [ln.rstrip("\r\n").split("\t") for ln in fh if ln.strip() and not ln.startswith("#")]
+    assert len(colo_rows) == 1
+    assert colo_rows[0][6] == "PASS" and colo_rows[0][8] == "GT" and colo_rows[0][9] == "0/1"
+
+    # 3. Standard single-sample GIAB VCF with GT and FILTER=PASS passes through untouched
+    giab_plain = oci_tmp_dir / "GIAB_test.vcf"
+    giab_plain.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=248956422>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
+        "chr1\t602113\t.\tT\tTGCCCA\t50\tPASS\t.\tGT\t1/1\n",
+        encoding="utf-8",
+    )
+    giab_gz = oci_tmp_dir / "GIAB_test.vcf.gz"
+    with open(giab_gz, "wb") as out_fh:
+        subprocess.check_call([str(BGZIP_BIN), "-c", str(giab_plain)], stdout=out_fh)
+    subprocess.check_call([str(TABIX_BIN), "-p", "vcf", "-f", str(giab_gz)])
+    assert _truth_vcf_needs_eval_normalization(giab_gz) is False
+    passthru = _prepare_truth_vcf_for_eval(giab_gz, prep, env=env, runner=subprocess.run)
+    assert passthru == giab_gz
+
+
+
 
 
 
