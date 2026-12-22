@@ -1707,7 +1707,7 @@ write_status "COMPLETED" "p0_refs_and_truths_ready"
 """
 
 
-def _render_chain_worker_script(
+def render_phase1_worker_script(
     spec: Phase1WorkerSpec,
     remote: str,
     remote_prefix: str,
@@ -1781,8 +1781,10 @@ if [ ! -f "$STUDY_CACHE_DIR/logs/.p1_drive_restored.flag" ]; then
 fi
 write_status "RUNNING" "plane0_p1_missing_tail"
 "$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods P1
+start_bg_uploader
 write_status "RUNNING" "plane1_p1"
 "$PY" -m lib.oci_colocated_orchestrator compute-pod --pod P1 --manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" --engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" --drive-archive off --no-unseen-soc
+flush_bg_uploader_once
 write_status "RUNNING" "running_57_switch_rust_ablator_loo"
 ABL_OUT="$STUDY_CACHE_DIR/runs/{engine_tag}/ablation"
 mkdir -p "$ABL_OUT"
@@ -1940,6 +1942,7 @@ PY"""
                 f'--engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" '
                 f'--drive-archive {drive_archive_mode}{compute_extra_str}{extra_compute_only}'
             )
+            lines.append("flush_bg_uploader_once")
             if evict_after_pod:
                 lines.append(
                     f'"$PY" -c \'import sys; from lib.cohort_stager import evict_pod; '
@@ -1958,6 +1961,7 @@ PY"""
                 f'"$PY" "$REPO/scripts/plane0_conveyor.py" run-worker --cache-dir "$STUDY_CACHE_DIR" '
                 f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --min-free-gb 20 --max-rate-mbps 500 --threads "$(nproc)" --pods {p}'
             )
+            pilot_lines.append("start_bg_uploader")
             pilot_lines.append(f'write_status "RUNNING" "plane1_{p}"')
             pilot_lines.append(
                 f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} '
@@ -1965,6 +1969,7 @@ PY"""
                 f'--engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" '
                 f'--drive-archive {drive_archive_mode}{compute_extra_str}'
             )
+            pilot_lines.append("flush_bg_uploader_once")
         pilot_block = "\n".join(pilot_lines)
         if "P3" in pilot_pods:
             pilot_block += '\ntouch "$STUDY_CACHE_DIR/logs/pilot_p2_p3_completed.flag"\nwrite_status "RUNNING" "pilot_p2_p3_completed"\n'
@@ -1983,7 +1988,8 @@ PY"""
                 f'"$PY" -m lib.oci_colocated_orchestrator compute-pod --pod {p} '
                 f'--manifest "$STUDY_CACHE_DIR/config/manifest_oci.json" --cache-dir "$STUDY_CACHE_DIR" '
                 f'--engine-tag {q_tag} --vardictrust-bin "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" '
-                f'--drive-archive {drive_archive_mode}{compute_extra_str}'
+                f'--drive-archive {drive_archive_mode}{compute_extra_str}\n'
+                "flush_bg_uploader_once"
                 for p in non_pilot_pods
             ]
         )
@@ -2039,7 +2045,41 @@ os.replace(tmp, p)
 PY
 }}
 
-trap 'rc=$?; if [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ]; then write_status "FAILED" "exit_code=$rc"; fi' EXIT
+BG_UPLOAD_PID=""
+start_bg_uploader() {{
+  if [ -n "${{BG_UPLOAD_PID:-}}" ] && kill -0 "$BG_UPLOAD_PID" 2>/dev/null; then
+    return 0
+  fi
+  mkdir -p "$STUDY_CACHE_DIR/logs"
+  "$PY" -m lib.oci_bg_uploader \\
+    --cache-dir "$STUDY_CACHE_DIR" \\
+    --engine-tag {q_tag} \\
+    --remote "$REMOTE" \\
+    --prefix "$PREFIX" \\
+    --interval-sec 600 \\
+    --loop </dev/null >> "$STUDY_CACHE_DIR/logs/bg_drive_upload.log" 2>&1 &
+  BG_UPLOAD_PID=$!
+}}
+
+flush_bg_uploader_once() {{
+  mkdir -p "$STUDY_CACHE_DIR/logs"
+  "$PY" -m lib.oci_bg_uploader \\
+    --cache-dir "$STUDY_CACHE_DIR" \\
+    --engine-tag {q_tag} \\
+    --remote "$REMOTE" \\
+    --prefix "$PREFIX" \\
+    --once >> "$STUDY_CACHE_DIR/logs/bg_drive_upload.log" 2>&1 || true
+}}
+
+stop_bg_uploader() {{
+  if [ -n "${{BG_UPLOAD_PID:-}}" ]; then
+    kill -TERM "$BG_UPLOAD_PID" 2>/dev/null || true
+    wait "$BG_UPLOAD_PID" 2>/dev/null || true
+    BG_UPLOAD_PID=""
+  fi
+}}
+
+trap 'rc=$?; stop_bg_uploader; if [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ]; then write_status "FAILED" "exit_code=$rc"; fi' EXIT
 
 write_status "RUNNING" "restoring_bootstrap_and_p0_static"
 if [ ! -x "$STUDY_CACHE_DIR/cargo-target/release/vardictrust" ]; then
@@ -2076,9 +2116,11 @@ if [ -n "{non_pilot_csv}" ]; then
       sleep 30
     done
   fi
+  start_bg_uploader
   {plane1_non_pilot_block}
 fi
 
+stop_bg_uploader
 write_status "RUNNING" "archiving_priority0_runs_and_goldens_to_drive"
 ARCHIVE_OK=1
 "$PY" -m lib.drive_archive push-run --engine-tag {q_tag} --cache-dir "$STUDY_CACHE_DIR" --remote "$REMOTE" || ARCHIVE_OK=0
@@ -2086,6 +2128,9 @@ ARCHIVE_OK=1
 {flag_archived_block}
 write_status "COMPLETED" "pods_completed:{pods_csv}"
 """
+
+
+_render_chain_worker_script = render_phase1_worker_script
 
 
 def _install_and_start_worker_service(

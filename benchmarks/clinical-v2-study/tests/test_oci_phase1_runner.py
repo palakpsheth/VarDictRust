@@ -3069,6 +3069,90 @@ def test_supervise_phase1_once_auto_downgrades_20_to_0_vpu_on_plane1_transition(
     assert vpu_updates == []
 
 
+def test_render_phase1_worker_script_wires_bg_uploader_loop_per_pod_flush_and_exit_trap() -> None:
+    """
+    Verify `render_phase1_worker_script` (and `_render_chain_worker_script` alias) wires:
+    1) Background `lib.oci_bg_uploader --loop --interval-sec 600` logging to
+       `$STUDY_CACHE_DIR/logs/bg_drive_upload.log` strictly BEFORE Plane-1 compute and
+       AFTER Plane-0 `plane0_conveyor.py` staging, with `EXIT` trap cleanup so it never orphans.
+    2) Immediate per-pod `--once` flush right after EVERY `compute-pod --pod <P>` (backing up
+       pod 1 immediately on multi-pod workers like `w03_p5` `P5a`/`P5b`, `w04_p6` `P6a`/`P6b`,
+       and Phase-2 multi-pod reruns), while preserving final `drive_archive push-run` +
+       `sync_goldens_to_drive` before `write_status "COMPLETED"`.
+    """
+    from lib.oci_phase1_runner import (
+        WAVE1_WORKER_SPECS,
+        build_phase2_rerun_worker_specs,
+        render_phase1_worker_script,
+    )
+
+    assert render_phase1_worker_script is _render_chain_worker_script
+
+    specs_by_id = {s.worker_id: s for s in WAVE1_WORKER_SPECS}
+    p2_specs = build_phase2_rerun_worker_specs("v2.0.0-rc1")
+
+    for spec in (*WAVE1_WORKER_SPECS, p2_specs[0]):
+        sh = render_phase1_worker_script(
+            spec,
+            remote="vardictrust_gdrive",
+            remote_prefix="clinical-v2-study",
+            engine_tag="v1.3.x-baseline",
+        )
+        syn = subprocess.run(["bash", "-n"], input=sh, text=True, capture_output=True, check=False)
+        assert syn.returncode == 0, f"bash -n failed for {spec.worker_id}: {syn.stderr}"
+
+        # Background --loop + --interval-sec 600 + bg_drive_upload.log + EXIT trap cleanup
+        assert "-m lib.oci_bg_uploader" in sh
+        assert "--interval-sec 600" in sh
+        assert "--loop </dev/null >> \"$STUDY_CACHE_DIR/logs/bg_drive_upload.log\" 2>&1 &" in sh
+        assert "--once >> \"$STUDY_CACHE_DIR/logs/bg_drive_upload.log\" 2>&1 || true" in sh
+        assert "trap 'rc=$?; stop_bg_uploader;" in sh
+        assert 'kill -TERM "$BG_UPLOAD_PID"' in sh
+        assert 'wait "$BG_UPLOAD_PID"' in sh
+
+        # Preserves final push-run + sync_goldens_to_drive before COMPLETED
+        push_idx = sh.index("-m lib.drive_archive push-run")
+        goldens_idx = sh.index("sync_goldens_to_drive")
+        completed_idx = sh.index('write_status "COMPLETED"')
+        assert push_idx < goldens_idx < completed_idx
+
+    # Multi-pod w03_p5 (P5a, P5b) and w04_p6 (P6a, P6b): loop starts after Plane-0 and before
+    # Plane-1 pod 1, pod 1 flushes --once BEFORE pod 2 compute-pod starts, pod 2 flushes --once
+    # BEFORE final push-run!
+    for wid, pod1, pod2 in (("w03_p5", "P5a", "P5b"), ("w04_p6", "P6a", "P6b")):
+        sh_multi = render_phase1_worker_script(
+            specs_by_id[wid],
+            remote="vardictrust_gdrive",
+            remote_prefix="clinical-v2-study",
+            engine_tag="v1.3.x-baseline",
+        )
+        p0_last = sh_multi.index(f'write_status "RUNNING" "plane0_{pod2}"')
+        loop_start = sh_multi.index("\n  start_bg_uploader\n")
+        c_pod1 = sh_multi.index(f"compute-pod --pod {pod1}")
+        flush1 = sh_multi.index("flush_bg_uploader_once", c_pod1)
+        c_pod2 = sh_multi.index(f"compute-pod --pod {pod2}")
+        flush2 = sh_multi.index("flush_bg_uploader_once", c_pod2)
+        final_stop = sh_multi.index("\nstop_bg_uploader\n")
+        final_push = sh_multi.index("-m lib.drive_archive push-run")
+        assert p0_last < loop_start < c_pod1 < flush1 < c_pod2 < flush2 < final_stop < final_push
+
+    # w00_p1_ablator & w01_pilot also start loop after plane0_conveyor and flush immediately after compute-pod
+    for wid, pod in (("w00_p1_ablator", "P1"), ("w01_pilot", "P2")):
+        sh_single = render_phase1_worker_script(
+            specs_by_id[wid],
+            remote="vardictrust_gdrive",
+            remote_prefix="clinical-v2-study",
+            engine_tag="v1.3.x-baseline",
+        )
+        p0_conv = sh_single.index(f"--pods {pod}")
+        loop_start = sh_single.index("start_bg_uploader", p0_conv)
+        c_pod = sh_single.index(f"compute-pod --pod {pod}", loop_start)
+        flush_after = sh_single.index("flush_bg_uploader_once", c_pod)
+        final_push = sh_single.index("-m lib.drive_archive push-run")
+        assert p0_conv < loop_start < c_pod < flush_after < final_push
+
+
+
 
 
 
