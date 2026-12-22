@@ -2232,22 +2232,24 @@ def build_sra_align_steps(
 
     if recipe == "SRA_STREAM_BWA_CRAM":
         bwa = _resolve_tool("bwa", env)
-        bwa_fq_gz = work_dir / "00_bwa.fq.gz"
         pe_flag = "-p " if paired else ""
-        dump_shell = (
+        cleanup_trap = f"rm -rf -- {shlex.quote(str(sra_tmp))}"
+        stream_align_shell = (
             f"set -euo pipefail; "
+            f"trap {shlex.quote(cleanup_trap)} EXIT; "
             f"{shlex.quote(fasterq)} {shlex.quote(str(sra_path))} --split-spot --stdout -m {plan.fasterq_mem_mb}MB --size-check off "
             f"--seq-defline '@$ac.$si/$ri' --qual-defline '+' -t {shlex.quote(str(sra_tmp))} -e {plan.dump_threads} | "
-            f"{shlex.quote(pigz)} -1 -p {plan.pigz_threads} > {shlex.quote(str(bwa_fq_gz))}"
-        )
-        steps.append(PipelineStep(label="sra_bwa_dump_gz", shell_cmd=dump_shell, unlink_paths=(sra_path,)))
-        align_shell = (
-            f"set -euo pipefail; "
             f"{shlex.quote(bwa)} mem -t {plan.align_threads} {pe_flag}{bwa_k_flag}-Y -R {shlex.quote(rg_str)} "
-            f"{shlex.quote(str(align_index))} {shlex.quote(str(bwa_fq_gz))} | "
+            f"{shlex.quote(str(align_index))} - | "
             f"{shlex.quote(samtools)} view -@ {plan.view_threads} -b -1 -o {shlex.quote(str(unsorted_bam))} -"
         )
-        steps.append(PipelineStep(label="sra_bwa_align", shell_cmd=align_shell, unlink_paths=(bwa_fq_gz,)))
+        steps.append(
+            PipelineStep(
+                label="sra_bwa_stream_align",
+                shell_cmd=stream_align_shell,
+                unlink_paths=(sra_path, sra_tmp),
+            )
+        )
 
     elif recipe == "SRA_STREAM_MINIMAP2_SR_CRAM":
         mm2 = _resolve_tool("minimap2", env)
@@ -2419,6 +2421,7 @@ def execute_serialized_steps(
         if event_log is not None:
             event_log.append((step.label, t_start, t_end))
         if res.returncode != 0:
+            _remove_path_and_aria2(work_dir / "fasterq_tmp")
             return False, f"step {step.label} failed (rc={res.returncode}): {res.stderr.strip()[-400:]}"
         for p in step.unlink_paths:
             _remove_path_and_aria2(p)
@@ -2932,8 +2935,10 @@ def _run_aria2_with_live_qos(
         f"--max-overall-download-limit={int(initial_rate_mbps)}M",
         f"--user-agent={USER_AGENT}",
         "--file-allocation=none",
+        "--connect-timeout=30",
+        "--timeout=60",
         "--retry-wait=5",
-        "--max-tries=5",
+        "--max-tries=10",
         "--console-log-level=warn",
         "--summary-interval=0",
         "-d",
@@ -3087,6 +3092,8 @@ def download_single_url(
     qos_cooldown_sec: float = MEDIA_QOS_HYSTERESIS_SEC,
     ignore_blackout: bool = False,
     allow_loopback_aria2: bool = False,
+    resume_retries: int = 3,
+    retry_delay_sec: float = 2.0,
 ) -> tuple[bool, str]:
     """Download a single Cloud-First URL into collision-isolated <name>.<url_sha8>.part with unified media-stack QoS."""
     part_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3153,26 +3160,61 @@ def download_single_url(
             eff_rate_mbps = max(1, min(int(max_rate_mbps), int(live_budget.download_mb_s)))
 
         curl_bin = _resolve_tool("curl", env)
-        curl_cmd = [
-            curl_bin,
-            "-fsSL",
-            "--retry",
-            "5",
-            "--retry-delay",
-            "5",
-            "--limit-rate",
-            f"{eff_rate_mbps}M",
-            "-A",
-            USER_AGENT,
-        ]
-        if url.startswith("ftp://"):
-            curl_cmd.append("--ftp-pasv")
-        curl_cmd.extend(["-o", str(part_path), url])
-        res = sup.run(curl_cmd, env=env)
-        if res.returncode == 0 and part_path.exists():
-            return True, "curl OK"
+        allow_resume = True
+        last_rc = 1
+        last_err = ""
+        do_sleep = qos_sleep_fn or time.sleep
+        max_attempts = max(1, 1 + int(resume_retries))
+
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                if retry_delay_sec > 0:
+                    do_sleep(float(retry_delay_sec))
+                retry_budget = wait_for_media_qos_clear(
+                    probe_fn=probe_fn,
+                    sleep_fn=qos_sleep_fn,
+                    ignore_blackout=ignore_blackout,
+                )
+                live_retry_budget = qos_ctrl.update(retry_budget)
+                eff_rate_mbps = max(1, min(int(max_rate_mbps), int(live_retry_budget.download_mb_s)))
+
+            curl_cmd = [
+                curl_bin,
+                "-fsSL",
+                "--connect-timeout",
+                "30",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--retry-connrefused",
+                "--limit-rate",
+                f"{eff_rate_mbps}M",
+                "-A",
+                USER_AGENT,
+            ]
+            if allow_resume:
+                curl_cmd.extend(["-C", "-"])
+            if url.startswith("ftp://"):
+                curl_cmd.append("--ftp-pasv")
+            curl_cmd.extend(["-o", str(part_path), url])
+            res = sup.run(curl_cmd, env=env)
+            if res.returncode == 0 and part_path.exists():
+                return True, "curl OK"
+
+            last_rc = res.returncode
+            last_err = res.stderr.strip()[-250:]
+            if res.returncode == 33 or "416" in last_err:
+                allow_resume = False
+                _remove_path_and_aria2(part_path)
+                continue
+            if res.returncode == 22 and any(
+                code in last_err for code in (" 400", " 401", " 403", " 404", " 410")
+            ):
+                break
+
         _remove_path_and_aria2(part_path)
-        return False, f"download failed for {url} (rc={res.returncode}): {res.stderr.strip()[-250:]}"
+        return False, f"download failed for {url} (rc={last_rc}): {last_err}"
     finally:
         sup.unregister_temp_path(part_path)
 
@@ -3383,10 +3425,102 @@ def ensure_csra_refseq_cache(
     return True, f"cSRA refseq ready (total={len(seq_ids)}, cached={cached_count}, downloaded={downloaded_count})"
 
 
+def _dir_regular_bytes(root: pathlib.Path) -> tuple[int, int]:
+    """Return `(regular_file_bytes, regular_file_count)` beneath `root` without following symlinks."""
+    if not root.exists():
+        return 0, 0
+    if not root.is_symlink() and root.is_file():
+        try:
+            return root.stat().st_size, 1
+        except OSError:
+            return 0, 0
+    total_b = 0
+    count_f = 0
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        dp = pathlib.Path(dirpath)
+        for fn in filenames:
+            fp = dp / fn
+            try:
+                if not fp.is_symlink() and fp.is_file():
+                    total_b += fp.stat().st_size
+                    count_f += 1
+            except OSError:
+                pass
+    return total_b, count_f
+
+
+def sweep_dead_pid_item_orphans(
+    tmp_dirs: pathlib.Path | Sequence[pathlib.Path],
+    *,
+    current_pid: int | None = None,
+    proc_root: pathlib.Path = pathlib.Path("/proc"),
+) -> dict[str, Any]:
+    """
+    Safely remove orphan `item_*_<pid>` scratch directories left behind by crashed or
+    preempted conveyor workers across `tmp_dirs` (e.g. `<cache>/tmp` and `<cache>/prestage/tmp`).
+    Unlinks ONLY when:
+      1. basename matches `item_<id>_<numeric_pid>` (`numeric_pid > 0`),
+      2. `numeric_pid != current_pid` (defaults to `os.getpid()`), AND
+      3. `/proc/<numeric_pid>` does not exist (with `proc_root` mounted as a directory).
+    """
+    own_pid = os.getpid() if current_pid is None else int(current_pid)
+    dirs: Sequence[pathlib.Path] = (
+        (tmp_dirs,) if isinstance(tmp_dirs, pathlib.Path) else tuple(tmp_dirs)
+    )
+    removed_dirs: list[str] = []
+    skipped_live_dirs: list[str] = []
+    reclaimed_bytes = 0
+
+    if not proc_root.is_dir():
+        return {
+            "reclaimed_bytes": 0,
+            "reclaimed_gib": 0.0,
+            "removed_dirs": removed_dirs,
+            "skipped_live_dirs": skipped_live_dirs,
+        }
+
+    seen_dirs: set[pathlib.Path] = set()
+    for raw_dir in dirs:
+        validated_dir = validate_media_backups_path(raw_dir, label="orphan_tmp_dir")
+        if validated_dir in seen_dirs or not validated_dir.is_dir():
+            continue
+        seen_dirs.add(validated_dir)
+        try:
+            children = sorted(validated_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in children:
+            name = entry.name
+            if not name.startswith("item_"):
+                continue
+            prefix, sep, pid_str = name.rpartition("_")
+            if not sep or len(prefix) <= len("item_") or not (pid_str.isascii() and pid_str.isdigit()):
+                continue
+            cand_pid = int(pid_str)
+            if cand_pid <= 0:
+                continue
+            if cand_pid == own_pid or (proc_root / str(cand_pid)).exists():
+                skipped_live_dirs.append(str(entry))
+                continue
+            b_entry, _ = _dir_regular_bytes(entry)
+            _remove_path_and_aria2(entry)
+            if not entry.exists() and not entry.is_symlink():
+                reclaimed_bytes += b_entry
+                removed_dirs.append(str(entry))
+
+    return {
+        "reclaimed_bytes": reclaimed_bytes,
+        "reclaimed_gib": round(reclaimed_bytes / (1024**3), 3),
+        "removed_dirs": removed_dirs,
+        "skipped_live_dirs": skipped_live_dirs,
+    }
+
+
 def sweep_prestage_cache(cache_dir: pathlib.Path | str) -> dict[str, Any]:
     """
-    Reclaim prestage/tmp/ and prestage/a1_fastq/, delete ONLY orphan HPC1_*.crai
-    missing their companion .cram, rename C10-D3_HG005_mrna.grch38.cram{,.crai}
+    Reclaim prestage/tmp/, dead-PID study_root/tmp/item_*_<pid> orphans, and
+    prestage/a1_fastq/, delete ONLY orphan HPC1_*.crai missing their companion .cram,
+    rename C10-D3_HG005_mrna.grch38.cram{,.crai}
     -> C17-D2_HG005_gm24631.mrna.grch38.cram{,.crai}, and preserve 100% of
     verified a1_cram/ and static/ artifacts.
     """
@@ -3394,25 +3528,11 @@ def sweep_prestage_cache(cache_dir: pathlib.Path | str) -> dict[str, Any]:
     study_root.mkdir(parents=True, exist_ok=True)
     prestage_dir.mkdir(parents=True, exist_ok=True)
 
-    def _dir_regular_bytes(root: pathlib.Path) -> tuple[int, int]:
-        if not root.exists():
-            return 0, 0
-        total_b = 0
-        count_f = 0
-        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
-            dp = pathlib.Path(dirpath)
-            for fn in filenames:
-                fp = dp / fn
-                try:
-                    if not fp.is_symlink() and fp.is_file():
-                        total_b += fp.stat().st_size
-                        count_f += 1
-                except OSError:
-                    pass
-        return total_b, count_f
-
     with SingleInstanceLock(study_root / "study_compute.lock"):
         reclaimed_bytes = 0
+        if (study_root / "tmp").exists():
+            orphan_rep = sweep_dead_pid_item_orphans(study_root / "tmp")
+            reclaimed_bytes += int(orphan_rep["reclaimed_bytes"])
         tmp_dir = prestage_dir / "tmp"
         if tmp_dir.exists():
             b_tmp, _ = _dir_regular_bytes(tmp_dir)
@@ -4564,6 +4684,326 @@ def _is_item_already_staged(
     return ok
 
 
+_RESERVED_TEST_HOSTS = frozenset({"example.com", "example.org", "example.net", "invalid", "test"})
+
+
+def _probe_remote_content_length(
+    url: str,
+    timeout_sec: float = 10.0,
+) -> int | None:
+    """
+    Best-effort HTTP/HTTPS Content-Length probe (HEAD with 1-byte Range GET fallback)
+    so HTTP_RANGE_EXOME_CRAM_M can check local disk headroom before downloading a full BAM.
+    """
+    http_url = normalize_gcs_to_https_url(url)
+    try:
+        parsed = urllib.parse.urlsplit(http_url)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    if host in _RESERVED_TEST_HOSTS or host.endswith((".invalid", ".test", ".example")):
+        return None
+
+    headers = {"User-Agent": USER_AGENT}
+    req_head = urllib.request.Request(http_url, headers=headers, method="HEAD")
+    try:
+        with urllib.request.urlopen(req_head, timeout=float(timeout_sec)) as resp:
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.strip().isdigit() and int(cl.strip()) > 0:
+                return int(cl.strip())
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
+
+    req_range = urllib.request.Request(
+        http_url,
+        headers={**headers, "Range": "bytes=0-0"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req_range, timeout=float(timeout_sec)) as resp:
+            cr = resp.headers.get("Content-Range") or ""
+            if "/" in cr:
+                total_tok = cr.rsplit("/", 1)[1].strip()
+                if total_tok.isdigit() and int(total_tok) > 0:
+                    return int(total_tok)
+            cl = resp.headers.get("Content-Length")
+            if getattr(resp, "status", None) == 200 and cl and cl.strip().isdigit() and int(cl.strip()) > 0:
+                return int(cl.strip())
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
+    return None
+
+
+def _estimate_exome_bam_bytes(
+    url: str,
+    item: Mapping[str, Any],
+    timeout_sec: float = 10.0,
+) -> int:
+    probed = _probe_remote_content_length(url, timeout_sec=timeout_sec)
+    if probed is not None and probed > 0:
+        return probed
+    if item.get("est_source_bytes"):
+        return max(1, int(item["est_source_bytes"]))
+    est_tmp = max(0, int(item.get("est_tmp_bytes") or 0))
+    est_dest = max(0, int(item.get("est_dest_bytes") or 0))
+    if est_tmp > 0 or est_dest > 0:
+        return max(est_tmp, est_dest * 3)
+    return 8 * (1024**3)
+
+
+def _can_fit_local_exome_bam(
+    work_dir: pathlib.Path,
+    required_bam_bytes: int,
+    est_dest_bytes: int = 0,
+    min_free_gb: float | None = None,
+) -> tuple[bool, int, int]:
+    """
+    Return `(fits_locally, free_disk_bytes, projected_remaining_bytes)` checking whether
+    `work_dir` can hold `required_bam_bytes + est_dest_bytes` above `min_free_gb`
+    (default 2.0 GiB safety floor when unspecified).
+    """
+    probe = validate_media_backups_path(work_dir, label="exome_work_dir")
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    st = os.statvfs(str(probe))
+    free_bytes = int(st.f_bavail) * int(st.f_frsize)
+    eff_floor_gb = 2.0 if min_free_gb is None else max(0.0, float(min_free_gb))
+    floor_bytes = int(eff_floor_gb * (1024**3))
+    needed_bytes = max(0, int(required_bam_bytes)) + max(0, int(est_dest_bytes))
+    projected_free = free_bytes - needed_bytes
+    return (projected_free >= floor_bytes), free_bytes, projected_free
+
+
+def stage_http_range_exome_cram(
+    *,
+    item: Mapping[str, Any],
+    urls: Sequence[str],
+    bed_path: pathlib.Path,
+    ref_fa: pathlib.Path,
+    expected_sq_md5: Mapping[str, str] | None,
+    dest_path: pathlib.Path,
+    work_dir: pathlib.Path,
+    max_rate_mbps: int,
+    env: Mapping[str, str],
+    supervisor: ProcessGroupSupervisor,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    ignore_blackout: bool = False,
+    thread_plan: RecipeThreadPlan | None = None,
+    min_free_gb: float | None = None,
+    cmd_recorder: list[list[str]] | None = None,
+) -> tuple[bool, str, int]:
+    """
+    Stage an exome-sliced CRAM 3.1 from a remote BAM:
+    - Whenever local disk headroom can fit the full BAM, download it to `work_dir` via
+      resilient HTTP (`aria2c` / `curl -C -` with retries), fetch `.bai` (or index locally
+      via `samtools index` if unavailable), run local `samtools view -@ <threads> -M -L <bed>
+      <local_bam> -T <ref> -O cram,version=3.1,use_tok=0 --write-index -o <part_cram>`, and
+      delete the raw BAM (+ `.bai`) in `finally:`.
+    - Fall back to remote multi-interval `samtools view -M -L <bed> -X ...` only when local
+      disk space cannot fit the full BAM.
+    """
+    if not urls:
+        return False, "no URLs", 0
+    if not bed_path.exists():
+        return False, f"missing bed_path for HTTP_RANGE_EXOME_CRAM_M: {bed_path}", 0
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    samtools = _resolve_tool("samtools", env)
+    part_cram = work_dir / f"{dest_path.name}.part.cram"
+    part_crai = pathlib.Path(str(part_cram) + ".crai")
+    est_dest_bytes = max(0, int(item.get("est_dest_bytes") or 0))
+
+    supervisor.register_temp_path(part_cram)
+    last_err = "no URLs"
+    try:
+        for url_idx, u in enumerate(urls):
+            _remove_path_and_aria2(part_cram)
+            explicit_bai = item.get("bai_url")
+            u_clean = str(u).split("?", 1)[0].lower()
+            if explicit_bai and url_idx == 0:
+                bai_url = str(explicit_bai)
+            elif explicit_bai and url_idx > 0:
+                exp_s = str(explicit_bai).split("?", 1)[0].lower()
+                if exp_s.endswith(".bai") and not exp_s.endswith(".bam.bai") and u_clean.endswith(".bam"):
+                    bai_url = str(u)[:-4] + ".bai"
+                else:
+                    bai_url = str(u) + ".bai"
+            else:
+                bai_url = str(u) + ".bai"
+
+            req_bam_bytes = _estimate_exome_bam_bytes(str(u), item)
+            fits_local, _free_b, _proj_b = _can_fit_local_exome_bam(
+                work_dir=work_dir,
+                required_bam_bytes=req_bam_bytes,
+                est_dest_bytes=est_dest_bytes,
+                min_free_gb=min_free_gb,
+            )
+
+            if fits_local:
+                url_sha8 = hashlib.sha256(str(u).encode("utf-8")).hexdigest()[:8]
+                local_bam = work_dir / f"local_exome.{url_sha8}.bam"
+                local_bai = pathlib.Path(f"{local_bam}.bai")
+                try:
+                    ok_bam, msg_bam = download_single_url(
+                        url=str(u),
+                        part_path=local_bam,
+                        max_rate_mbps=max_rate_mbps,
+                        env=env,
+                        supervisor=supervisor,
+                        qos_probe_fn=qos_probe_fn,
+                        qos_sleep_fn=qos_sleep_fn,
+                        ignore_blackout=ignore_blackout,
+                    )
+                    if not ok_bam:
+                        last_err = f"local bam download failed: {msg_bam}"
+                        continue
+                    supervisor.register_temp_path(local_bam)
+
+                    budget = wait_for_media_qos_clear(
+                        probe_fn=qos_probe_fn,
+                        sleep_fn=qos_sleep_fn,
+                        ignore_blackout=ignore_blackout,
+                    )
+                    if budget.tier not in ("minimal_sprint", "normal_idle"):
+                        sam_threads = max(1, min(4, int(budget.samtools_threads)))
+                    elif thread_plan is not None:
+                        sam_threads = max(1, int(budget.samtools_threads), int(thread_plan.view_threads))
+                    else:
+                        sam_threads = max(1, min(8, int(budget.samtools_threads)))
+
+                    ok_bai, _ = download_single_url(
+                        url=bai_url,
+                        part_path=local_bai,
+                        max_rate_mbps=max_rate_mbps,
+                        env=env,
+                        supervisor=supervisor,
+                        qos_probe_fn=qos_probe_fn,
+                        qos_sleep_fn=qos_sleep_fn,
+                        ignore_blackout=ignore_blackout,
+                    )
+                    if ok_bai and local_bai.exists() and local_bai.stat().st_size > 0:
+                        supervisor.register_temp_path(local_bai)
+                        try:
+                            os.utime(local_bai, None)
+                        except OSError:
+                            pass
+                    else:
+                        _remove_path_and_aria2(local_bai)
+                        supervisor.register_temp_path(local_bai)
+                        idx_cmd = _wrap_low_priority_cmd(
+                            [samtools, "index", "-@", str(sam_threads), str(local_bam), str(local_bai)],
+                            env=env,
+                        )
+                        if cmd_recorder is not None:
+                            cmd_recorder.append(list(idx_cmd))
+                        idx_res = supervisor.run(idx_cmd, env=env)
+                        if idx_res.returncode != 0 or not local_bai.exists() or local_bai.stat().st_size <= 0:
+                            last_err = (
+                                f"local samtools index failed (rc={idx_res.returncode}): "
+                                f"{idx_res.stderr.strip()[-250:]}"
+                            )
+                            continue
+
+                    view_cmd = _wrap_low_priority_cmd(
+                        [
+                            samtools,
+                            "view",
+                            "-@",
+                            str(sam_threads),
+                            "-M",
+                            "-L",
+                            str(bed_path),
+                            str(local_bam),
+                            "-T",
+                            str(ref_fa),
+                            "-O",
+                            "cram,version=3.1,use_tok=0",
+                            "--write-index",
+                            "-o",
+                            str(part_cram),
+                        ],
+                        env=env,
+                    )
+                    if cmd_recorder is not None:
+                        cmd_recorder.append(list(view_cmd))
+                    res_view = supervisor.run(view_cmd, env=env)
+                    if res_view.returncode != 0:
+                        _remove_path_and_aria2(part_cram)
+                        last_err = (
+                            f"local samtools view -M -L failed (rc={res_view.returncode}): "
+                            f"{res_view.stderr.strip()[-300:]}"
+                        )
+                        continue
+                    if not part_crai.exists() or part_crai.stat().st_size <= 0:
+                        _remove_path_and_aria2(part_cram)
+                        last_err = "missing .crai index from local samtools view --write-index"
+                        continue
+                finally:
+                    supervisor.unregister_temp_path(local_bam)
+                    supervisor.unregister_temp_path(local_bai)
+                    _remove_path_and_aria2(local_bam)
+                    _remove_path_and_aria2(local_bai)
+            else:
+                local_bai = work_dir / "remote_exome.bam.bai"
+                try:
+                    ok_bai, msg_bai = download_single_url(
+                        bai_url,
+                        local_bai,
+                        max_rate_mbps=max_rate_mbps,
+                        env=env,
+                        supervisor=supervisor,
+                        qos_probe_fn=qos_probe_fn,
+                        qos_sleep_fn=qos_sleep_fn,
+                        ignore_blackout=ignore_blackout,
+                    )
+                    if not ok_bai:
+                        last_err = f"bai download failed: {msg_bai}"
+                        continue
+                    supervisor.register_temp_path(local_bai)
+                    ok_sl, msg_sl = slice_bam_exome_to_cram(
+                        bam_source=str(u),
+                        bai_path=local_bai,
+                        bed_path=bed_path,
+                        ref_fasta=ref_fa,
+                        out_cram=part_cram,
+                        env=env,
+                        supervisor=supervisor,
+                        cmd_recorder=cmd_recorder,
+                        qos_probe_fn=qos_probe_fn,
+                        qos_sleep_fn=qos_sleep_fn,
+                        ignore_blackout=ignore_blackout,
+                    )
+                    if not ok_sl:
+                        last_err = msg_sl
+                        continue
+                finally:
+                    supervisor.unregister_temp_path(local_bai)
+                    _remove_path_and_aria2(local_bai)
+
+            v_ok, v_msg = validate_cram_or_bam(
+                part_cram,
+                expected_sq_md5=expected_sq_md5,
+                min_mapped_reads=1,
+                env=env,
+            )
+            if v_ok:
+                sz = part_cram.stat().st_size + part_crai.stat().st_size
+                os.replace(part_crai, pathlib.Path(str(dest_path) + ".crai"))
+                os.replace(part_cram, dest_path)
+                return True, v_msg, sz
+            last_err = v_msg
+
+        return False, last_err, 0
+    finally:
+        supervisor.unregister_temp_path(part_cram)
+        _remove_path_and_aria2(part_cram)
+
+
 def _execute_item(
     *,
     item: dict[str, Any],
@@ -4577,6 +5017,7 @@ def _execute_item(
     on_qos_pause: Callable[[str, StudyNetworkQoSBudget, MediaQoSSnapshot], None] | None = None,
     ignore_blackout: bool = False,
     thread_plan: RecipeThreadPlan | None = None,
+    min_free_gb: float | None = None,
 ) -> tuple[bool, str, int]:
     """Execute one manifest item's transform_recipe (+ optional post_action) and promote atomically."""
     iid = str(item["id"])
@@ -4816,47 +5257,23 @@ def _execute_item(
             if ref_fa is None or not item.get("bed_path"):
                 return False, f"HTTP_RANGE_EXOME_CRAM_M requires ref_fasta_id and bed_path on {iid}", 0
             bed_path = _resolve_manifest_path(str(item["bed_path"]), sandbox.study_cache_root, sandbox.prestage_dir)
-            part_cram = work_dir / f"{dest_path.name}.part.cram"
-            part_crai = pathlib.Path(str(part_cram) + ".crai")
-            last_err = "no URLs"
-            for u in urls:
-                bai_url = str(item.get("bai_url") or (u + ".bai"))
-                local_bai = work_dir / "remote_exome.bam.bai"
-                ok_bai, msg_bai = download_single_url(
-                    bai_url,
-                    local_bai,
-                    max_rate_mbps=max_rate_mbps,
-                    env=env,
-                    supervisor=supervisor,
-                    qos_probe_fn=qos_probe_fn,
-                    ignore_blackout=ignore_blackout,
-                )
-                if not ok_bai:
-                    last_err = f"bai download failed: {msg_bai}"
-                    continue
-                ok_sl, msg_sl = slice_bam_exome_to_cram(
-                    bam_source=u,
-                    bai_path=local_bai,
-                    bed_path=bed_path,
-                    ref_fasta=ref_fa,
-                    out_cram=part_cram,
-                    env=env,
-                    supervisor=supervisor,
-                    qos_probe_fn=qos_probe_fn,
-                    qos_sleep_fn=qos_sleep_fn,
-                    ignore_blackout=ignore_blackout,
-                )
-                if not ok_sl:
-                    last_err = msg_sl
-                    continue
-                v_ok, v_msg = validate_cram_or_bam(part_cram, expected_sq_md5=expected_sq_md5, min_mapped_reads=1, env=env)
-                if v_ok:
-                    sz = part_cram.stat().st_size + part_crai.stat().st_size
-                    os.replace(part_crai, pathlib.Path(str(dest_path) + ".crai"))
-                    os.replace(part_cram, dest_path)
-                    return True, v_msg, sz
-                last_err = v_msg
-            return False, last_err, 0
+            return stage_http_range_exome_cram(
+                item=item,
+                urls=urls,
+                bed_path=bed_path,
+                ref_fa=ref_fa,
+                expected_sq_md5=expected_sq_md5,
+                dest_path=dest_path,
+                work_dir=work_dir,
+                max_rate_mbps=max_rate_mbps,
+                env=env,
+                supervisor=supervisor,
+                qos_probe_fn=qos_probe_fn,
+                qos_sleep_fn=qos_sleep_fn,
+                ignore_blackout=ignore_blackout,
+                thread_plan=thread_plan,
+                min_free_gb=min_free_gb,
+            )
 
         if recipe == "PER_CONTIG_HTTPS_CRAM":
             if ref_fa is None:
@@ -5177,6 +5594,13 @@ def run_conveyor_worker(
     try:
         lock_ctx = contextlib.nullcontext() if lock_held else SingleInstanceLock(lock_path)
         with lock_ctx:
+            orphan_gc = sweep_dead_pid_item_orphans((sandbox.tmp_dir, sandbox.prestage_tmp_dir))
+            if orphan_gc["removed_dirs"]:
+                log(
+                    f"Reclaimed {orphan_gc['reclaimed_gib']:.3f} GiB across "
+                    f"{len(orphan_gc['removed_dirs'])} dead-PID orphan tmp dir(s): "
+                    f"{orphan_gc['removed_dirs']}"
+                )
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             eff_min_free = float(
                 min_free_gb if min_free_gb is not None else manifest.get("min_free_gb", DEFAULT_MIN_FREE_GB)
@@ -5407,6 +5831,7 @@ def run_conveyor_worker(
                     on_qos_pause=_on_step_qos_pause,
                     ignore_blackout=ignore_blackout,
                     thread_plan=eff_thread_plan,
+                    min_free_gb=eff_min_free,
                 )
                 elapsed = round(time.time() - t0, 2)
                 if ok_item:

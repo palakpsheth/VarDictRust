@@ -432,8 +432,9 @@ class TestPlane0Conveyor(unittest.TestCase):
             ]
             self.assertTrue(post_bwa_fgumi, "Expected fgumi sort/zipper/group/consensus steps AFTER bwa mem exits")
 
-        # Check SRA_STREAM_BWA_CRAM serializes fasterq-dump -> 00_bwa.fq.gz (+ .sra unlink)
-        # BEFORE bwa mem -t 4 reads 00_bwa.fq.gz directly (preventing concurrent VDB + BWA cgroup OOM).
+        # Check SRA_STREAM_BWA_CRAM streams fasterq-dump --split-spot --stdout directly into
+        # bwa mem -p | samtools view -b -1 (zero 140+ GB intermediate 00_bwa.fq.gz) and cleans
+        # both .sra and fasterq_tmp immediately after the pipe finishes.
         bwa_sra_in = self.td_path / "SRR1111111.sra"
         bwa_wdir = self.td_path / "work_SRA_STREAM_BWA_CRAM"
         bwa_steps = self.mod.build_sra_align_steps(
@@ -447,32 +448,31 @@ class TestPlane0Conveyor(unittest.TestCase):
             library_id="SRA_STREAM_BWA_CRAM",
             paired=True,
         )
-        self.assertGreaterEqual(len(bwa_steps), 3)
-        self.assertEqual(bwa_steps[0].label, "sra_bwa_dump_gz")
-        self.assertEqual(bwa_steps[1].label, "sra_bwa_align")
-        bwa_dump_cmd = bwa_steps[0].rendered_command()
-        bwa_align_cmd = bwa_steps[1].rendered_command()
-        self.assertIn("fasterq-dump", bwa_dump_cmd)
-        self.assertIn("--split-spot", bwa_dump_cmd)
-        self.assertIn("--stdout", bwa_dump_cmd)
-        self.assertIn("-m 100MB", bwa_dump_cmd)
-        self.assertIn("--size-check off", bwa_dump_cmd)
-        self.assertIn("pigz -1 -p 2", bwa_dump_cmd)
-        self.assertIn("00_bwa.fq.gz", bwa_dump_cmd)
-        self.assertNotIn("bwa mem", bwa_dump_cmd)
-        self.assertIn(bwa_sra_in, bwa_steps[0].unlink_paths)
-        self.assertIn("bwa mem -t 4", bwa_align_cmd)
-        self.assertIn(" -p ", bwa_align_cmd)
-        self.assertIn("00_bwa.fq.gz", bwa_align_cmd)
-        self.assertNotIn("fasterq-dump", bwa_align_cmd)
-        bwa_segment, samtools_segment = bwa_align_cmd.split("|", 1)
-        self.assertFalse(
-            bwa_segment.strip().endswith(" -"),
-            f"bwa mem must read 00_bwa.fq.gz directly, not stdin: {bwa_segment}",
+        self.assertEqual(len(bwa_steps), 2)
+        self.assertEqual(bwa_steps[0].label, "sra_bwa_stream_align")
+        self.assertEqual(bwa_steps[1].label, "samtools_sort_cram31")
+        bwa_stream_cmd = bwa_steps[0].rendered_command()
+        self.assertIn("fasterq-dump", bwa_stream_cmd)
+        self.assertIn("--split-spot", bwa_stream_cmd)
+        self.assertIn("--stdout", bwa_stream_cmd)
+        self.assertIn("-m 100MB", bwa_stream_cmd)
+        self.assertIn("--size-check off", bwa_stream_cmd)
+        self.assertNotIn("00_bwa.fq.gz", bwa_stream_cmd)
+        self.assertNotIn("pigz", bwa_stream_cmd)
+        pipe_parts = [seg.strip() for seg in bwa_stream_cmd.split("|")]
+        self.assertEqual(len(pipe_parts), 3, bwa_stream_cmd)
+        self.assertIn("fasterq-dump", pipe_parts[0])
+        self.assertIn("bwa mem -t 4", pipe_parts[1])
+        self.assertIn(" -p ", pipe_parts[1])
+        self.assertTrue(
+            pipe_parts[1].endswith(" -"),
+            f"bwa mem must stream directly from stdin '-': {pipe_parts[1]}",
         )
-        self.assertIn("samtools", samtools_segment)
-        self.assertIn(" view ", samtools_segment)
-        self.assertIn(bwa_wdir / "00_bwa.fq.gz", bwa_steps[1].unlink_paths)
+        self.assertIn("samtools", pipe_parts[2])
+        self.assertIn(" view ", pipe_parts[2])
+        self.assertIn(" -b -1 ", pipe_parts[2])
+        self.assertIn(bwa_sra_in, bwa_steps[0].unlink_paths)
+        self.assertIn(bwa_wdir / "fasterq_tmp", bwa_steps[0].unlink_paths)
         for st in bwa_steps:
             for tok in st.tokens():
                 self.assertFalse(tok.endswith((".fastq", ".fq")), f"Uncompressed FASTQ forbidden: {tok}")
@@ -488,7 +488,7 @@ class TestPlane0Conveyor(unittest.TestCase):
             library_id="SAMPLE_SE",
             paired=False,
         )
-        self.assertNotIn(" -p ", bwa_se_steps[1].rendered_command())
+        self.assertNotIn(" -p ", bwa_se_steps[0].rendered_command())
 
         for hs_paired in (True, False):
             hs_steps = self.mod.build_sra_align_steps(
@@ -3020,9 +3020,11 @@ class TestPlane0Conveyor(unittest.TestCase):
             env=sandbox.env,
             thread_plan=plan_24,
         )
-        self.assertIn(f"mem -t {plan_24.align_threads} -p -K 40000000 -Y", bwa_steps[1].shell_cmd or "")
-        self.assertIn(str(plan_24.sort_threads), bwa_steps[2].argv or ())
-        self.assertIn(f"{plan_24.sort_mem_mib}M", bwa_steps[2].argv or ())
+        self.assertEqual(len(bwa_steps), 2)
+        self.assertIn(f"mem -t {plan_24.align_threads} -p -K 40000000 -Y", bwa_steps[0].shell_cmd or "")
+        self.assertNotIn("00_bwa.fq.gz", bwa_steps[0].shell_cmd or "")
+        self.assertIn(str(plan_24.sort_threads), bwa_steps[1].argv or ())
+        self.assertIn(f"{plan_24.sort_mem_mib}M", bwa_steps[1].argv or ())
 
         roc_it = by_id["P1_C04D3_ROC1_SampleB_ST18_SRR13386657"]
         roc_steps = self.mod.build_sra_align_steps(
@@ -3788,6 +3790,535 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertEqual(low_plan.minimap2_index_size, "500M")
             self.assertEqual(low_plan.minimap2_batch_size, "25M")
             self.assertIn(f"-t {exp_mm2_t} -I 500M -K 25M -Y", _splice_align_cmd(low_plan))
+
+    def test_23_http_range_exome_local_download_slice_cleanup_and_low_disk_fallback(self):
+        """
+        Real-data provenance: reheaders real NA12878 reads from git-tracked
+        VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/
+        NA12878.part1.1956957-1957177.bam onto VarDictJava/testdata/fastas/hs37d5.fa
+        and verifies:
+          1. Resilient `curl -C -` download resume across mid-stream TCP drop + HTTP 206 Partial Content.
+          2. Primary local-download HTTP_RANGE_EXOME_CRAM_M path (local `samtools view -M -L` without `-X`,
+             local `samtools index` fallback when remote `.bai` returns 404, and raw BAM deletion in `finally:`
+             on both success and failure).
+          3. Fallback to remote `samtools view -M -L -X` when local disk headroom cannot fit the full BAM.
+        """
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "exome_fix_cache")
+        serve_dir = self.td_path / "exome_http_serve"
+        serve_dir.mkdir(parents=True, exist_ok=True)
+
+        served_bam = serve_dir / "LBP_IL_T_real.bam"
+        served_bai = serve_dir / "LBP_IL_T_real.bai"
+        m5_chr1, total_mapped = _prepare_real_hs37d5_aligned_bam(
+            self.na12878_bam, self.hs37d5_fa, served_bam, served_bai, sandbox.env
+        )
+        self.assertGreater(total_mapped, 100)
+        bam_bytes = served_bam.read_bytes()
+        bai_bytes = served_bai.read_bytes()
+
+        bed_path = sandbox.prestage_dir / "static" / "truth" / "exome_regions.bed"
+        bed_path.parent.mkdir(parents=True, exist_ok=True)
+        bed_path.write_text("1\t1956950\t1957050\n", encoding="utf-8")
+
+        flaky_attempts = {"bam_gets": 0, "range_headers": []}
+
+        class _FlakyRangeHTTPHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def _resolve_blob(self) -> bytes | None:
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/LBP_IL_T_real.bam" or path_only == "/no_bai.bam":
+                    return bam_bytes
+                if path_only == "/LBP_IL_T_real.bai":
+                    return bai_bytes
+                return None
+
+            def do_HEAD(self):
+                blob = self._resolve_blob()
+                if blob is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+
+            def do_GET(self):
+                blob = self._resolve_blob()
+                if blob is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                rng = self.headers.get("Range")
+                if self.path.startswith("/LBP_IL_T_real.bam"):
+                    flaky_attempts["bam_gets"] += 1
+                    if rng:
+                        flaky_attempts["range_headers"].append(rng)
+                    # Simulate NCBI mid-stream TCP drop on first attempt
+                    if flaky_attempts["bam_gets"] == 1 and not rng:
+                        half = len(blob) // 2
+                        self.send_response(200)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Length", str(len(blob)))
+                        self.end_headers()
+                        self.wfile.write(blob[:half])
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
+                start = 0
+                end = len(blob) - 1
+                if rng and rng.startswith("bytes="):
+                    s_tok, e_tok = rng[len("bytes=") :].split("-", 1)
+                    if s_tok.strip():
+                        start = int(s_tok.strip())
+                    if e_tok.strip():
+                        end = min(len(blob) - 1, int(e_tok.strip()))
+                    chunk = blob[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(blob)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+
+        sup = self.mod.ProcessGroupSupervisor()
+        plan_8 = self.mod.solve_recipe_thread_plan(threads=8, mem_gib=32)
+
+        with _ReusableHTTPServer(("127.0.0.1", 0), _FlakyRangeHTTPHandler) as httpd:
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                # (1) Primary local-download path + mid-stream curl -C - resume + raw BAM cleanup in finally:
+                work_local = sandbox.tmp_dir / "w_exome_local"
+                dest_local = sandbox.prestage_dir / "a1_cram" / "local_sliced.exome.cram"
+                recorded_local_cmds: list[list[str]] = []
+                exome_item = {
+                    "id": "P2_C07D4_LBP_IL_T_real",
+                    "transform_recipe": "HTTP_RANGE_EXOME_CRAM_M",
+                    "bed_path": str(bed_path),
+                    "bai_url": f"{base_url}/LBP_IL_T_real.bai",
+                    "est_dest_bytes": 4096,
+                    "est_tmp_bytes": len(bam_bytes),
+                }
+                ok_loc, msg_loc, sz_loc = self.mod.stage_http_range_exome_cram(
+                    item=exome_item,
+                    urls=[f"{base_url}/LBP_IL_T_real.bam"],
+                    bed_path=bed_path,
+                    ref_fa=self.hs37d5_fa,
+                    expected_sq_md5={"1": m5_chr1},
+                    dest_path=dest_local,
+                    work_dir=work_local,
+                    max_rate_mbps=50,
+                    env=sandbox.env,
+                    supervisor=sup,
+                    ignore_blackout=True,
+                    thread_plan=plan_8,
+                    min_free_gb=0.001,
+                    cmd_recorder=recorded_local_cmds,
+                )
+                self.assertTrue(ok_loc, msg_loc)
+                self.assertGreater(sz_loc, 0)
+                self.assertGreaterEqual(flaky_attempts["bam_gets"], 2, "Expected curl -C - resume after mid-stream drop")
+                self.assertTrue(
+                    any(r.startswith(f"bytes={len(bam_bytes) // 2}-") for r in flaky_attempts["range_headers"]),
+                    f"Expected byte-offset Range resume header, got {flaky_attempts['range_headers']}",
+                )
+                self.assertEqual(len(recorded_local_cmds), 1)
+                view_cmd = recorded_local_cmds[0]
+                self.assertNotIn("-X", view_cmd, f"Local slice must NOT use remote -X: {view_cmd}")
+                self.assertIn("-M", view_cmd)
+                self.assertIn("-L", view_cmd)
+                self.assertIn("cram,version=3.1,use_tok=0", view_cmd)
+                # Verify raw local BAM and .bai were deleted in finally:
+                leftover_bams = list(work_local.glob("*.bam")) + list(work_local.glob("*.bai"))
+                self.assertEqual(leftover_bams, [], f"Raw BAM/BAI leaked in work_dir: {leftover_bams}")
+
+                # (2) Missing remote .bai (404) automatically builds local index via `samtools index` + cleans up on failure too
+                work_nobai = sandbox.tmp_dir / "w_exome_nobai"
+                dest_nobai = sandbox.prestage_dir / "a1_cram" / "nobai_sliced.exome.cram"
+                recorded_nobai_cmds: list[list[str]] = []
+                ok_nb, msg_nb, _ = self.mod.stage_http_range_exome_cram(
+                    item={
+                        "id": "P2_exome_local_index",
+                        "transform_recipe": "HTTP_RANGE_EXOME_CRAM_M",
+                        "bed_path": str(bed_path),
+                        "est_dest_bytes": 4096,
+                        "est_tmp_bytes": len(bam_bytes),
+                    },
+                    urls=[f"{base_url}/no_bai.bam"],
+                    bed_path=bed_path,
+                    ref_fa=self.hs37d5_fa,
+                    expected_sq_md5={"1": m5_chr1},
+                    dest_path=dest_nobai,
+                    work_dir=work_nobai,
+                    max_rate_mbps=50,
+                    env=sandbox.env,
+                    supervisor=sup,
+                    ignore_blackout=True,
+                    thread_plan=plan_8,
+                    min_free_gb=0.001,
+                    cmd_recorder=recorded_nobai_cmds,
+                )
+                self.assertTrue(ok_nb, msg_nb)
+                self.assertEqual(len(recorded_nobai_cmds), 2)
+                self.assertIn("index", recorded_nobai_cmds[0])
+                self.assertNotIn("-X", recorded_nobai_cmds[1])
+                self.assertEqual(list(work_nobai.glob("*.bam")) + list(work_nobai.glob("*.bai")), [])
+
+                # Verify raw BAM is STILL deleted in finally: even when validation/slicing fails
+                work_fail = sandbox.tmp_dir / "w_exome_fail_cleanup"
+                dest_fail = sandbox.prestage_dir / "a1_cram" / "fail_sliced.exome.cram"
+                ok_fl, _msg_fl, _ = self.mod.stage_http_range_exome_cram(
+                    item=exome_item,
+                    urls=[f"{base_url}/no_bai.bam"],
+                    bed_path=bed_path,
+                    ref_fa=self.hs37d5_fa,
+                    expected_sq_md5={"1": "0" * 32},  # intentional M5 mismatch after local slice
+                    dest_path=dest_fail,
+                    work_dir=work_fail,
+                    max_rate_mbps=50,
+                    env=sandbox.env,
+                    supervisor=sup,
+                    ignore_blackout=True,
+                    min_free_gb=0.001,
+                )
+                self.assertFalse(ok_fl)
+                self.assertFalse(dest_fail.exists())
+                self.assertEqual(list(work_fail.iterdir()), [], "All temp BAM/BAI/part.cram files must be cleaned in finally:")
+
+                # (3) Low-disk headroom fallback -> must NOT download full BAM; uses remote `samtools view ... -X`
+                work_lowdisk = sandbox.tmp_dir / "w_exome_lowdisk"
+                dest_lowdisk = sandbox.prestage_dir / "a1_cram" / "fallback_remote_x.exome.cram"
+                recorded_fallback_cmds: list[list[str]] = []
+                # Simulate statvfs reporting only 1.0 GiB free while min_free_gb=2.0 GiB
+                tight_vfs = os.statvfs_result((4096, 4096, 1_000_000, 262_144, 262_144, 1000, 900, 900, 0, 255))
+                with mock.patch.object(self.mod.os, "statvfs", return_value=tight_vfs):
+                    ok_fb, msg_fb, sz_fb = self.mod.stage_http_range_exome_cram(
+                        item=exome_item,
+                        urls=[f"{base_url}/LBP_IL_T_real.bam"],
+                        bed_path=bed_path,
+                        ref_fa=self.hs37d5_fa,
+                        expected_sq_md5={"1": m5_chr1},
+                        dest_path=dest_lowdisk,
+                        work_dir=work_lowdisk,
+                        max_rate_mbps=50,
+                        env=sandbox.env,
+                        supervisor=sup,
+                        ignore_blackout=True,
+                        min_free_gb=2.0,
+                        cmd_recorder=recorded_fallback_cmds,
+                    )
+                self.assertTrue(ok_fb, msg_fb)
+                self.assertGreater(sz_fb, 0)
+                self.assertEqual(len(recorded_fallback_cmds), 1)
+                self.assertIn("-X", recorded_fallback_cmds[0], "Expected remote -X fallback when disk headroom is tight")
+
+                # Verify both local-sliced and fallback-sliced CRAMs contain the exact same mapped read count
+                idx_local = subprocess.check_output([SAMTOOLS_BIN, "idxstats", str(dest_local)], text=True, env=sandbox.env)
+                idx_fb = subprocess.check_output([SAMTOOLS_BIN, "idxstats", str(dest_lowdisk)], text=True, env=sandbox.env)
+                mapped_loc = sum(int(ln.split("\t")[2]) for ln in idx_local.splitlines() if ln.strip())
+                mapped_fb = sum(int(ln.split("\t")[2]) for ln in idx_fb.splitlines() if ln.strip())
+                self.assertGreater(mapped_loc, 0)
+                self.assertEqual(mapped_loc, mapped_fb)
+            finally:
+                httpd.shutdown()
+
+    def test_24_sra_stream_bwa_cram_direct_pipe_zero_intermediate_fq_and_fasterq_tmp_cleanup(self):
+        """
+        Real-data provenance: loads verbatim P6_C03D3_COLO829T_ERR2752450 from
+        config/plane0_pods_manifest.json and executes the live SRA_STREAM_BWA_CRAM
+        pipeline end-to-end using real paired NA12878 sequencing reads from git-tracked
+        VarDictJava NA12878.part1.1956957-1957177.bam aligned against hs37d5.fa with
+        real `bwa mem` + `samtools`, verifying zero `00_bwa.fq.gz` bloat and immediate
+        `fasterq_tmp` + `.sra` cleanup right after the pipe finishes.
+        """
+        manifest = json.loads((STUDY_DIR / "config" / "plane0_pods_manifest.json").read_text(encoding="utf-8"))
+        colo_it = next(it for it in manifest["items"] if it["id"] == "P6_C03D3_COLO829T_ERR2752450")
+        self.assertEqual(colo_it["transform_recipe"], "SRA_STREAM_BWA_CRAM")
+
+        sandbox = self.mod.StudySandboxEnv(self.td_path / "colo_bwa_stream_cache")
+        e2e_root = self.td_path / "colo_bwa_e2e"
+        e2e_root.mkdir(parents=True, exist_ok=True)
+
+        local_ref = e2e_root / "hs37d5.fa"
+        shutil.copy2(self.hs37d5_fa, local_ref)
+        subprocess.check_call([SAMTOOLS_BIN, "faidx", str(local_ref)], env=sandbox.env)
+        subprocess.check_call(
+            [BWA_BIN, "index", str(local_ref)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=sandbox.env,
+        )
+
+        reheadered_bam = e2e_root / "na12878_hs37d5.bam"
+        reheadered_bai = e2e_root / "na12878_hs37d5.bam.bai"
+        m5_chr1, _ = _prepare_real_hs37d5_aligned_bam(
+            self.na12878_bam, local_ref, reheadered_bam, reheadered_bai, sandbox.env
+        )
+        interleaved_fq = e2e_root / "real_pairs_source.fq.gz"
+        pair_extract = (
+            f"set -euo pipefail; "
+            f"{shlex.quote(SAMTOOLS_BIN)} view -b -f 0x3 -F 0x900 {shlex.quote(str(reheadered_bam))} | "
+            f"{shlex.quote(SAMTOOLS_BIN)} collate -u -O - {shlex.quote(str(e2e_root / 'col_src'))} | "
+            f"{shlex.quote(SAMTOOLS_BIN)} fastq -N -0 /dev/null -s /dev/null - | "
+            f"gzip -1 > {shlex.quote(str(interleaved_fq))}"
+        )
+        subprocess.check_call(["bash", "-c", pair_extract], env=sandbox.env)
+
+        # Shim fasterq-dump that writes VDB scratch into `-t <fasterq_tmp>` and streams real paired FASTQ to stdout
+        shim_bin = e2e_root / "shim_bin"
+        shim_bin.mkdir(parents=True, exist_ok=True)
+        fasterq_shim = shim_bin / "fasterq-dump"
+        fasterq_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import gzip, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "t_idx = args.index('-t')\n"
+            "t_dir = pathlib.Path(args[t_idx + 1])\n"
+            "t_dir.mkdir(parents=True, exist_ok=True)\n"
+            "(t_dir / 'vdb_join_scratch.tmp').write_bytes(b'X' * 65536)\n"
+            "if 'FAIL_SRA' in args[0]:\n"
+            "    sys.stderr.write('simulated RC(rcFS,rcFile,rcWriting,rcStorage,rcExhausted)\\n')\n"
+            "    sys.exit(3)\n"
+            f"with gzip.open({str(interleaved_fq)!r}, 'rb') as fh:\n"
+            "    sys.stdout.buffer.write(fh.read())\n",
+            encoding="utf-8",
+        )
+        fasterq_shim.chmod(0o755)
+        run_env = dict(sandbox.env)
+        run_env["PATH"] = f"{shim_bin}{os.pathsep}{sandbox.env['PATH']}"
+
+        work_dir = sandbox.tmp_dir / "w_err2752450"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        sra_file = work_dir / f"{colo_it['sra_accession']}.sra"
+        sra_file.write_bytes(b"CSRA_PAYLOAD" * 1024)
+        out_cram = e2e_root / "COLO829T_ERR2752450.cram"
+
+        steps = self.mod.build_sra_align_steps(
+            recipe=colo_it["transform_recipe"],
+            sra_path=sra_file,
+            work_dir=work_dir,
+            ref_fasta=local_ref,
+            align_index=local_ref,
+            out_cram=out_cram,
+            sample_name=colo_it["dataset_id"],
+            library_id=f"{colo_it['id']}_{colo_it['sra_accession']}",
+            paired=True,
+            env=run_env,
+            thread_plan=self.mod.solve_recipe_thread_plan(threads=8, mem_gib=32),
+        )
+        self.assertEqual([s.label for s in steps], ["sra_bwa_stream_align", "samtools_sort_cram31"])
+
+        # Intercept between Step 0 and Step 1 via qos_probe_fn to verify immediate cleanup BEFORE samtools sort runs!
+        probe_tick = [0]
+        inter_step_state: dict[str, bool] = {}
+        idle_snap = self.mod.MediaQoSSnapshot(
+            state_fresh=True,
+            state_age_sec=1.0,
+            minimal_mode_active=False,
+            is_video_streaming=False,
+            audio_only_abs_excluded=False,
+            remote_video_count=0,
+            local_video_count=0,
+            livetv_count=0,
+            high_bitrate_4k_count=0,
+            video_transcode_count=0,
+            teamviewer_active=False,
+            load_1min=0.5,
+            load_shed_applied=False,
+            domain_backup_saturated=False,
+            domain_backup_util_pct=0.0,
+            domain_backup_total_mb_s=0.0,
+            backup_or_maintenance_lock_active=False,
+            in_maintenance_blackout=False,
+        )
+
+        def spy_interstep_probe():
+            probe_tick[0] += 1
+            if probe_tick[0] == 2:  # Right before Step 1 (samtools_sort_cram31)
+                inter_step_state["fasterq_tmp_exists"] = (work_dir / "fasterq_tmp").exists()
+                inter_step_state["sra_exists"] = sra_file.exists()
+                inter_step_state["fq_gz_exists"] = any(work_dir.glob("*.fq.gz"))
+                inter_step_state["unsorted_bam_exists"] = (work_dir / "01_unsorted.bam").is_file()
+            return idle_snap
+
+        ok_exec, msg_exec = self.mod.execute_serialized_steps(
+            steps,
+            work_dir=work_dir,
+            env=run_env,
+            qos_probe_fn=spy_interstep_probe,
+            ignore_blackout=True,
+        )
+        self.assertTrue(ok_exec, msg_exec)
+        self.assertEqual(
+            inter_step_state,
+            {
+                "fasterq_tmp_exists": False,
+                "sra_exists": False,
+                "fq_gz_exists": False,
+                "unsorted_bam_exists": True,
+            },
+            f"Expected immediate cleanup of fasterq_tmp & .sra with zero .fq.gz before sort: {inter_step_state}",
+        )
+        self.assertFalse((work_dir / "01_unsorted.bam").exists())
+        ok_val, msg_val = self.mod.validate_cram_or_bam(
+            out_cram,
+            expected_sq_md5={"1": m5_chr1},
+            min_mapped_reads=50,
+            env=run_env,
+        )
+        self.assertTrue(ok_val, msg_val)
+
+        # Also verify fasterq_tmp is cleaned immediately even when the streaming pipe exits non-zero
+        fail_work = sandbox.tmp_dir / "w_err2752450_fail"
+        fail_sra = fail_work / "FAIL_SRA.sra"
+        fail_work.mkdir(parents=True, exist_ok=True)
+        fail_sra.write_bytes(b"CSRA")
+        fail_steps = self.mod.build_sra_align_steps(
+            recipe="SRA_STREAM_BWA_CRAM",
+            sra_path=fail_sra,
+            work_dir=fail_work,
+            ref_fasta=local_ref,
+            align_index=local_ref,
+            out_cram=e2e_root / "never.cram",
+            sample_name="COLO829",
+            library_id="FAIL_LIB",
+            paired=True,
+            env=run_env,
+        )
+        ok_fail, _msg_fail = self.mod.execute_serialized_steps(
+            fail_steps,
+            work_dir=fail_work,
+            env=run_env,
+            ignore_blackout=True,
+        )
+        self.assertFalse(ok_fail)
+        self.assertFalse((fail_work / "fasterq_tmp").exists(), "fasterq_tmp must be cleaned even on pipe failure")
+
+    def test_25_dead_pid_item_orphan_gc_on_startup(self):
+        """
+        Verify safe dead-PID `tmp/item_*_<pid>` orphan cleanup on conveyor startup:
+        - Unlinks `item_*_<dead_pid>` when `dead_pid != os.getpid()` and `/proc/<dead_pid>` does not exist.
+        - Preserves `item_*_<os.getpid()>`, live processes where `/proc/<pid>` exists, and non-`item_*_<pid>` dirs.
+        - Fails safe (unlinks nothing) if `proc_root` is missing.
+        """
+        cache_root = self.td_path / "orphan_gc_cache"
+        sandbox = self.mod.StudySandboxEnv(cache_root, materialize=True)
+
+        # Spawn a real sleeping child process so `/proc/<live_child_pid>` genuinely exists in /proc
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+        live_pid = sleeper.pid
+        self.assertTrue(pathlib.Path(f"/proc/{live_pid}").exists())
+
+        # Pick a guaranteed non-existent PID
+        dead_pid = 99_999_991
+        while pathlib.Path(f"/proc/{dead_pid}").exists() or dead_pid == os.getpid():
+            dead_pid += 1
+
+        dead_dir_main = sandbox.tmp_dir / f"item_P6_C03D3_COLO829T_ERR2752450_{dead_pid}"
+        (dead_dir_main / "run_0_ERR2752450" / "fasterq_tmp").mkdir(parents=True, exist_ok=True)
+        real_payload = self.l861q_bam.read_bytes()
+        (dead_dir_main / "ERR2752450.sra").write_bytes(real_payload)
+        (dead_dir_main / "run_0_ERR2752450" / "fasterq_tmp" / "join.0").write_bytes(real_payload)
+
+        dead_dir_prestage = sandbox.prestage_tmp_dir / f"item_P2_C07D4_LBP_{dead_pid + 1}"
+        while pathlib.Path(f"/proc/{dead_pid + 1}").exists() or (dead_pid + 1) == os.getpid():
+            dead_pid += 1
+            dead_dir_prestage = sandbox.prestage_tmp_dir / f"item_P2_C07D4_LBP_{dead_pid + 1}"
+        dead_dir_prestage.mkdir(parents=True, exist_ok=True)
+        (dead_dir_prestage / "stale.part").write_bytes(real_payload)
+
+        self_dir = sandbox.tmp_dir / f"item_SELF_ACTIVE_{os.getpid()}"
+        self_dir.mkdir(parents=True, exist_ok=True)
+        (self_dir / "in_flight.bam").write_bytes(real_payload)
+
+        live_other_dir = sandbox.tmp_dir / f"item_P6_C08D2_COLO829_75pct_ERR4093259_{live_pid}"
+        live_other_dir.mkdir(parents=True, exist_ok=True)
+        (live_other_dir / "01_unsorted.bam").write_bytes(real_payload)
+
+        non_item_dir = sandbox.tmp_dir / f"t_plane0_keep_{dead_pid}"
+        non_item_dir.mkdir(parents=True, exist_ok=True)
+        (non_item_dir / "keep.txt").write_text("keep", encoding="utf-8")
+
+        non_numeric_item = sandbox.tmp_dir / "item_foo_notapid"
+        non_numeric_item.mkdir(parents=True, exist_ok=True)
+
+        # Fail-safe check if proc_root does not exist
+        noop_rep = self.mod.sweep_dead_pid_item_orphans(
+            (sandbox.tmp_dir, sandbox.prestage_tmp_dir),
+            proc_root=self.td_path / "nonexistent_proc",
+        )
+        self.assertEqual(noop_rep["reclaimed_bytes"], 0)
+        self.assertTrue(dead_dir_main.exists())
+
+        # Now run run_conveyor_worker startup against real /proc
+        mf_path = cache_root / "manifest_orphan_gc.json"
+        mf_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "min_free_gb": 0.001,
+                    "min_avail_mem_gb": 0.01,
+                    "blackout_window_local": {"start": "03:35", "end": "05:20"},
+                    "prebake_pods": ["P0"],
+                    "references": {},
+                    "items": [
+                        {
+                            "id": "P0_orphan_gc_probe",
+                            "pod_id": "P0",
+                            "dataset_id": "STATIC",
+                            "retain_until_pod": "PERMANENT",
+                            "transform_recipe": "INPLACE_SYMLINK",
+                            "source_path": str(self.l861q_bam),
+                            "dest": "a1_local/L861Q.bam",
+                            "est_dest_bytes": 0,
+                            "est_tmp_bytes": 0,
+                            "est_duration_sec": 1,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = self.mod.run_conveyor_worker(
+            cache_dir=cache_root,
+            manifest_path=mf_path,
+            min_free_gb=0.001,
+            min_avail_mem_gb=0.01,
+            pods=["P0"],
+            ignore_blackout=True,
+        )
+        self.assertEqual(res["state"], "COMPLETED")
+        self.assertEqual(res["completed"], 1)
+
+        # Dead-PID item_*_<dead_pid> dirs unlinked; self, live other PID, and non-matching dirs preserved!
+        self.assertFalse(dead_dir_main.exists())
+        self.assertFalse(dead_dir_prestage.exists())
+        self.assertTrue(self_dir.exists())
+        self.assertTrue((self_dir / "in_flight.bam").is_file())
+        self.assertTrue(live_other_dir.exists())
+        self.assertTrue((live_other_dir / "01_unsorted.bam").is_file())
+        self.assertTrue(non_item_dir.exists())
+        self.assertTrue(non_numeric_item.exists())
+
+        log_txt = (sandbox.prestage_dir / "logs" / "plane0_conveyor.log").read_text(encoding="utf-8")
+        self.assertIn("dead-PID orphan tmp dir(s)", log_txt)
+        self.assertIn(f"item_P6_C03D3_COLO829T_ERR2752450_{dead_pid}", log_txt)
 
 
 if __name__ == "__main__":

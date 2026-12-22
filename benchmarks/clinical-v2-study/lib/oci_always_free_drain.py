@@ -1951,19 +1951,94 @@ class DrainDaemonReport:
     dry_run: bool
     ok: bool
     warnings: tuple[str, ...] = ()
+    events_log_path: str = ""
+    last_error_reason: str | None = None
+    last_error_state: str | None = None
+    last_error_timestamp: float | None = None
+
+
+def _redact_drain_text(text: str) -> str:
+    """Redact OAuth tokens, client secrets, and Bearer credentials before status/event/stderr logging."""
+    out = redact_secret_text(str(text))
+    return re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1<REDACTED>", out)
+
+
+def _redact_json_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return _redact_drain_text(val)
+    if isinstance(val, Mapping):
+        return {str(k): _redact_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_redact_json_value(v) for v in val]
+    return val
 
 
 def _write_drain_status_atomic(status_path: Path, payload: Mapping[str, Any]) -> None:
     status_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = status_path.with_name(f".{status_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    raw = redact_secret_text(json.dumps(dict(payload), indent=2, sort_keys=True, default=str)) + "\n"
+    redacted_payload = _redact_json_value(dict(payload))
+    raw = _redact_drain_text(json.dumps(redacted_payload, indent=2, sort_keys=True, default=str)) + "\n"
     fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
     try:
-        os.write(fd, raw.encode("utf-8"))
-        os.fsync(fd)
-    finally:
+        fh = os.fdopen(fd, "wb")
+    except Exception:
         os.close(fd)
+        raise
+    with fh:
+        fh.write(raw.encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, status_path)
+
+
+def _append_drain_event_jsonl(events_log_path: Path, event_payload: Mapping[str, Any]) -> str:
+    """Append one redacted single-line JSONL event record (0600, fsynced) to `oci_drain_events.jsonl`."""
+    events_log_path.parent.mkdir(parents=True, exist_ok=True)
+    redacted_payload = _redact_json_value(dict(event_payload))
+    line = _redact_drain_text(
+        json.dumps(redacted_payload, sort_keys=True, separators=(",", ":"), default=str)
+    )
+    line = line.replace("\r", " ").replace("\n", " ")
+    fd = os.open(str(events_log_path), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    try:
+        fh = os.fdopen(fd, "ab")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write((line + "\n").encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    return line
+
+
+def _emit_drain_stderr_line(
+    *,
+    state: str,
+    event: str,
+    cycle: int,
+    reason: str,
+    timestamp: float,
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    """Emit one redacted single-line diagnostic to stderr so systemd journald captures every pause/error."""
+    clean_reason = " ".join(_redact_drain_text(reason).splitlines()).strip()
+    parts = [
+        "[oci-drain]",
+        f"state={state}",
+        f"event={event}",
+        f"cycle={cycle}",
+        f"ts={timestamp:.3f}",
+    ]
+    if extra:
+        for k in sorted(extra):
+            v = extra[k]
+            if v is not None:
+                parts.append(f"{k}={_redact_drain_text(str(v))}")
+    parts.append(f"reason={clean_reason}")
+    line = _redact_drain_text(" ".join(parts)).replace("\r", " ").replace("\n", " ")
+    print(line, file=sys.stderr, flush=True)
+    return line
 
 
 def _is_peer_ledger_pause_error(exc: Exception) -> bool:
@@ -1985,6 +2060,27 @@ def _report_hit_daily_quota(report: DrainCycleReport) -> bool:
             if res.get("deferred_daily_cap"):
                 return True
     return False
+
+
+def _summarize_daily_quota_reason(report: DrainCycleReport) -> str:
+    details: list[str] = []
+    for pod_id, tiers in sorted((report.pod_results or {}).items()):
+        if not isinstance(tiers, Mapping):
+            continue
+        for tier_label, res in sorted(tiers.items()):
+            if not isinstance(res, Mapping):
+                continue
+            if res.get("quota_cooldown_triggered"):
+                details.append(f"{pod_id}/{tier_label}:quota_cooldown_triggered")
+            for item_rec in (res.get("deferred_daily_cap") or []):
+                if isinstance(item_rec, Mapping):
+                    iid = str(item_rec.get("id") or "")
+                    rsn = str(item_rec.get("reason") or "deferred_daily_cap")
+                    details.append(f"{pod_id}/{tier_label}:{iid}({rsn})" if iid else f"{pod_id}/{tier_label}:{rsn}")
+                else:
+                    details.append(f"{pod_id}/{tier_label}:{item_rec}")
+    suffix = f"; details={', '.join(details)}" if details else ""
+    return f"remaining_oci_daily_bytes={report.remaining_oci_daily_bytes}{suffix}"
 
 
 def run_resilient_drain_daemon(
@@ -2032,11 +2128,19 @@ def run_resilient_drain_daemon(
     - `PAUSED_DAILY_QUOTA`: sleeps `quota_cooldown_sec` (default 30m) whenever the rolling
       24h ledger hits `0 B` or Google returns `403 userRateLimitExceeded`.
     - `TRANSIENT_BACKOFF`: exponential backoff (`60s -> 300s`) on unexpected transient errors.
+    - Persists `last_error_reason`, `last_error_state`, and `last_error_timestamp` across
+      subsequent `RUNNING` status writes (cleared only on `COMPLETED`), appends redacted
+      JSONL events to `<cache_dir>/logs/oci_drain_events.jsonl`, and emits one redacted
+      stderr line per pause/error for systemd journald capture.
     """
     study_root, prestage_dir = resolve_cache_paths(cache_dir)
     status_path = validate_media_backups_path(
         prestage_dir / "oci_drain_status.json",
         label="oci_drain_status_path",
+    )
+    events_log_path = validate_media_backups_path(
+        study_root / "logs" / "oci_drain_events.jsonl",
+        label="oci_drain_events_log_path",
     )
     get_now = now_fn or time.time
 
@@ -2051,6 +2155,109 @@ def run_resilient_drain_daemon(
     warnings: list[str] = []
     last_report: DrainCycleReport | None = None
     state = "RUNNING"
+
+    last_error_reason: str | None = None
+    last_error_state: str | None = None
+    last_error_timestamp: float | None = None
+    if status_path.is_file() and not status_path.is_symlink():
+        try:
+            prev_status = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(prev_status, Mapping) and str(prev_status.get("state") or "") != "COMPLETED":
+                prev_reason = prev_status.get("last_error_reason")
+                prev_state = prev_status.get("last_error_state")
+                prev_ts = prev_status.get("last_error_timestamp")
+                if (
+                    prev_reason is None
+                    and prev_status.get("reason") is not None
+                    and str(prev_status.get("state") or "") != "RUNNING"
+                ):
+                    prev_reason = prev_status.get("reason")
+                    prev_state = prev_status.get("state")
+                    prev_ts = prev_status.get("timestamp")
+                if prev_reason is not None:
+                    last_error_reason = _redact_drain_text(str(prev_reason))
+                    last_error_state = str(prev_state) if prev_state is not None else None
+                    last_error_timestamp = float(prev_ts) if prev_ts is not None else None
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _write_status(payload: Mapping[str, Any]) -> None:
+        nonlocal last_error_reason, last_error_state, last_error_timestamp
+        out = dict(payload)
+        if out.get("state") == "COMPLETED":
+            last_error_reason = None
+            last_error_state = None
+            last_error_timestamp = None
+            out.pop("last_error_reason", None)
+            out.pop("last_error_state", None)
+            out.pop("last_error_timestamp", None)
+        elif last_error_reason is not None:
+            out["last_error_reason"] = last_error_reason
+            if last_error_state is not None:
+                out["last_error_state"] = last_error_state
+            if last_error_timestamp is not None:
+                out["last_error_timestamp"] = last_error_timestamp
+        _write_drain_status_atomic(status_path, out)
+
+    def _record_pause_or_error(
+        *,
+        event_state: str,
+        event_kind: str,
+        reason: str,
+        pending_pods: Sequence[str],
+        error_type: str | None = None,
+        status_extra: Mapping[str, Any] | None = None,
+        event_extra: Mapping[str, Any] | None = None,
+        stderr_extra: Mapping[str, Any] | None = None,
+    ) -> tuple[str, float]:
+        nonlocal last_error_reason, last_error_state, last_error_timestamp
+        event_ts = float(get_now())
+        clean_msg = _redact_drain_text(reason)
+        last_error_reason = clean_msg
+        last_error_state = event_state
+        last_error_timestamp = event_ts
+
+        event_payload: dict[str, Any] = {
+            "timestamp": event_ts,
+            "cycle": cycles_run,
+            "state": event_state,
+            "event": event_kind,
+            "reason": clean_msg,
+            "pending_pods": list(pending_pods),
+            "oauth_waits": oauth_waits,
+            "quota_cooldowns": quota_cooldowns,
+            "transient_retries": transient_retries,
+        }
+        if error_type:
+            event_payload["error_type"] = error_type
+        if event_extra:
+            event_payload.update(event_extra)
+        _append_drain_event_jsonl(events_log_path, event_payload)
+
+        err_meta: dict[str, Any] = {}
+        if error_type:
+            err_meta["error_type"] = error_type
+        if stderr_extra:
+            err_meta.update(stderr_extra)
+        _emit_drain_stderr_line(
+            state=event_state,
+            event=event_kind,
+            cycle=cycles_run,
+            reason=clean_msg,
+            timestamp=event_ts,
+            extra=err_meta,
+        )
+
+        status_payload: dict[str, Any] = {
+            "state": event_state,
+            "cycle": cycles_run,
+            "timestamp": event_ts,
+            "reason": clean_msg,
+        }
+        if status_extra:
+            status_payload.update(status_extra)
+        _write_status(status_payload)
+        return clean_msg, event_ts
 
     while True:
         if max_cycles > 0 and cycles_run >= max_cycles:
@@ -2068,13 +2275,13 @@ def run_resilient_drain_daemon(
 
         cycles_run += 1
         cur_now = float(get_now())
-        _write_drain_status_atomic(
-            status_path,
+        pending_sorted = sorted(pending_map.keys())
+        _write_status(
             {
                 "state": "RUNNING",
                 "cycle": cycles_run,
                 "timestamp": cur_now,
-                "pending_pods": sorted(pending_map.keys()),
+                "pending_pods": pending_sorted,
                 "verified_pods": sorted(verified_all),
                 "oauth_waits": oauth_waits,
                 "quota_cooldowns": quota_cooldowns,
@@ -2113,89 +2320,90 @@ def run_resilient_drain_daemon(
         except (FileNotFoundError, OAuthTokenStaleError, RcloneOAuthHoldError) as exc:
             oauth_waits += 1
             state = "PAUSED_OAUTH_WAIT"
-            msg = redact_secret_text(str(exc))
-            warnings.append(f"cycle {cycles_run} PAUSED_OAUTH_WAIT: {msg}")
-            _write_drain_status_atomic(
-                status_path,
-                {
-                    "state": state,
-                    "cycle": cycles_run,
-                    "timestamp": float(get_now()),
-                    "reason": msg,
+            msg, _ = _record_pause_or_error(
+                event_state=state,
+                event_kind="oauth_pause",
+                reason=str(exc),
+                pending_pods=pending_sorted,
+                error_type=type(exc).__name__,
+                status_extra={
                     "oauth_waits": oauth_waits,
-                    "pending_pods": sorted(pending_map.keys()),
+                    "pending_pods": pending_sorted,
                 },
+                stderr_extra={"oauth_waits": oauth_waits},
             )
+            warnings.append(f"cycle {cycles_run} PAUSED_OAUTH_WAIT: {msg}")
             if max_cycles > 0 and cycles_run >= max_cycles:
                 break
             sleep_fn(max(0.0, float(oauth_poll_sec)))
             continue
-        except RuntimeError as exc:
-            if _is_peer_ledger_pause_error(exc):
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, RuntimeError) and _is_peer_ledger_pause_error(exc):
                 oauth_waits += 1
                 state = "PAUSED_OAUTH_WAIT"
-                msg = redact_secret_text(str(exc))
-                warnings.append(f"cycle {cycles_run} PAUSED_OAUTH_WAIT (peer ledger): {msg}")
-                _write_drain_status_atomic(
-                    status_path,
-                    {
-                        "state": state,
-                        "cycle": cycles_run,
-                        "timestamp": float(get_now()),
-                        "reason": msg,
+                msg, _ = _record_pause_or_error(
+                    event_state=state,
+                    event_kind="peer_ledger_pause",
+                    reason=str(exc),
+                    pending_pods=pending_sorted,
+                    error_type=type(exc).__name__,
+                    status_extra={
                         "oauth_waits": oauth_waits,
-                        "pending_pods": sorted(pending_map.keys()),
+                        "pending_pods": pending_sorted,
                     },
+                    stderr_extra={"oauth_waits": oauth_waits},
                 )
+                warnings.append(f"cycle {cycles_run} PAUSED_OAUTH_WAIT (peer ledger): {msg}")
                 if max_cycles > 0 and cycles_run >= max_cycles:
                     break
                 sleep_fn(max(0.0, float(oauth_poll_sec)))
                 continue
             transient_streak += 1
             transient_retries += 1
-            state = "TRANSIENT_BACKOFF"
-            msg = redact_secret_text(str(exc))
-            warnings.append(f"cycle {cycles_run} TRANSIENT_BACKOFF ({transient_streak}): {msg}")
-            _write_drain_status_atomic(
-                status_path,
-                {
-                    "state": state,
-                    "cycle": cycles_run,
-                    "timestamp": float(get_now()),
-                    "reason": msg,
+            is_fatal = transient_streak >= max(1, int(max_transient_errors))
+            state = "FAILED" if is_fatal else "TRANSIENT_BACKOFF"
+            msg, _ = _record_pause_or_error(
+                event_state=state,
+                event_kind=("fatal_error" if is_fatal else "transient_error"),
+                reason=str(exc),
+                pending_pods=pending_sorted,
+                error_type=type(exc).__name__,
+                status_extra={
                     "transient_streak": transient_streak,
+                    "pending_pods": pending_sorted,
                 },
+                event_extra={"transient_streak": transient_streak},
+                stderr_extra={"transient_streak": transient_streak},
             )
-            if transient_streak >= max(1, int(max_transient_errors)):
-                state = "FAILED"
+            warnings.append(f"cycle {cycles_run} {state} ({transient_streak}): {msg}")
+            if is_fatal:
                 break
             if max_cycles > 0 and cycles_run >= max_cycles:
                 break
             sleep_fn(min(300.0, max(0.0, float(transient_backoff_sec)) * (2 ** (transient_streak - 1))))
             continue
-        except (OSError, subprocess.SubprocessError) as exc:
-            transient_streak += 1
-            transient_retries += 1
-            state = "TRANSIENT_BACKOFF"
-            msg = redact_secret_text(str(exc))
-            warnings.append(f"cycle {cycles_run} TRANSIENT_BACKOFF ({transient_streak}): {msg}")
-            _write_drain_status_atomic(
-                status_path,
-                {
-                    "state": state,
-                    "cycle": cycles_run,
-                    "timestamp": float(get_now()),
-                    "reason": msg,
-                    "transient_streak": transient_streak,
+        except Exception as exc:  # noqa: BLE001
+            state = "FAILED"
+            msg, _ = _record_pause_or_error(
+                event_state=state,
+                event_kind="fatal_error",
+                reason=str(exc),
+                pending_pods=pending_sorted,
+                error_type=type(exc).__name__,
+                status_extra={
+                    "ok": False,
+                    "cycles_run": cycles_run,
+                    "oauth_waits": oauth_waits,
+                    "quota_cooldowns": quota_cooldowns,
+                    "transient_retries": transient_retries,
+                    "verified_pods": sorted(verified_all),
+                    "remaining_unverified_pods": sorted(remaining_unverified.keys()),
+                    "deleted_volume_ocids": deleted_all,
+                    "pending_pods": pending_sorted,
                 },
             )
-            if transient_streak >= max(1, int(max_transient_errors)):
-                state = "FAILED"
-                break
-            if max_cycles > 0 and cycles_run >= max_cycles:
-                break
-            sleep_fn(min(300.0, max(0.0, float(transient_backoff_sec)) * (2 ** (transient_streak - 1))))
-            continue
+            warnings.append(f"cycle {cycles_run} FAILED (fatal): {msg}")
+            raise
 
         transient_streak = 0
         last_report = rep
@@ -2212,20 +2420,27 @@ def run_resilient_drain_daemon(
         if _report_hit_daily_quota(rep):
             quota_cooldowns += 1
             state = "PAUSED_DAILY_QUOTA"
-            warnings.append(
-                f"cycle {cycles_run} PAUSED_DAILY_QUOTA: remaining_oci_daily_bytes={rep.remaining_oci_daily_bytes}"
-            )
-            _write_drain_status_atomic(
-                status_path,
-                {
-                    "state": state,
-                    "cycle": cycles_run,
-                    "timestamp": float(get_now()),
+            quota_reason = _summarize_daily_quota_reason(rep)
+            msg, _ = _record_pause_or_error(
+                event_state=state,
+                event_kind="daily_quota_pause",
+                reason=quota_reason,
+                pending_pods=pending_sorted,
+                status_extra={
                     "remaining_oci_daily_bytes": rep.remaining_oci_daily_bytes,
                     "quota_cooldowns": quota_cooldowns,
                     "unverified_pods": sorted(remaining_unverified.keys()),
                 },
+                event_extra={
+                    "remaining_oci_daily_bytes": rep.remaining_oci_daily_bytes,
+                    "unverified_pods": sorted(remaining_unverified.keys()),
+                },
+                stderr_extra={
+                    "quota_cooldowns": quota_cooldowns,
+                    "remaining_oci_daily_bytes": rep.remaining_oci_daily_bytes,
+                },
             )
+            warnings.append(f"cycle {cycles_run} PAUSED_DAILY_QUOTA: {msg}")
             if max_cycles > 0 and cycles_run >= max_cycles:
                 break
             sleep_fn(max(0.0, float(quota_cooldown_sec)))
@@ -2234,13 +2449,31 @@ def run_resilient_drain_daemon(
         # Partial unverified pods without quota cliff -> back off before retry cycle
         transient_retries += 1
         state = "TRANSIENT_BACKOFF"
+        unverified_parts: list[str] = []
+        for pid, errs in sorted(remaining_unverified.items()):
+            unverified_parts.append(f"{pid}: {'; '.join(str(e) for e in errs)}")
+        if rep.refseq_result is not None and not bool(rep.refseq_result.get("ok", True)):
+            unverified_parts.append(f"refseq: {rep.refseq_result}")
+        backoff_reason = "; ".join(unverified_parts) or "partial unverified pods without quota cliff"
+        msg, _ = _record_pause_or_error(
+            event_state=state,
+            event_kind="transient_error",
+            reason=backoff_reason,
+            pending_pods=pending_sorted,
+            status_extra={
+                "transient_retries": transient_retries,
+                "unverified_pods": sorted(remaining_unverified.keys()),
+            },
+            event_extra={"unverified_pods": sorted(remaining_unverified.keys())},
+            stderr_extra={"transient_retries": transient_retries},
+        )
+        warnings.append(f"cycle {cycles_run} TRANSIENT_BACKOFF (unverified): {msg}")
         if max_cycles > 0 and cycles_run >= max_cycles:
             break
         sleep_fn(min(300.0, max(0.0, float(transient_backoff_sec))))
 
     overall_ok = state == "COMPLETED" or (dry_run and state == "STOPPED_MAX_CYCLES" and not remaining_unverified)
-    _write_drain_status_atomic(
-        status_path,
+    _write_status(
         {
             "state": state,
             "ok": overall_ok,
@@ -2268,6 +2501,10 @@ def run_resilient_drain_daemon(
         dry_run=dry_run,
         ok=overall_ok,
         warnings=tuple(warnings),
+        events_log_path=str(events_log_path),
+        last_error_reason=last_error_reason,
+        last_error_state=last_error_state,
+        last_error_timestamp=last_error_timestamp,
     )
 
 

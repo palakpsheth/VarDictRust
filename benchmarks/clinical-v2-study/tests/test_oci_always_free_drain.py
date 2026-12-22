@@ -1408,5 +1408,353 @@ def test_drain_gentle_rate_limit_flags_duration_headroom_and_no_128m_or_bwlimit_
     assert not cram_call["inv_conf"].exists(), "Per-invocation 0600 tmpfs copy must be unlinked in finally"
 
 
+def test_drain_daemon_preserves_last_error_across_running_clears_on_completed_and_logs_redacted_events(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    Regression guard for Cycle-1 RcloneOAuthHoldError abort visibility:
+    - `last_error_reason`, `last_error_state`, `last_error_timestamp` persist across subsequent
+      `state="RUNNING"` status writes in `oci_drain_status.json` and clear only on `COMPLETED`.
+    - Every OAuth/RcloneOAuthHoldError, peer-ledger pause, daily-quota pause, and transient error
+      appends one redacted JSONL line to `<cache_dir>/logs/oci_drain_events.jsonl` (0600) AND emits
+      one redacted single-line stderr message for systemd journald capture.
+    """
+    from lib.drive_archive import RcloneOAuthHoldError
+    from lib.oci_always_free_drain import DrainCycleReport, run_resilient_drain_daemon
+
+    conf_p = _write_mock_rclone_conf(oci_tmp_dir, age_sec=10.0)
+    mf_path = oci_tmp_dir / "manifest_events.json"
+    mf_path.write_text(json.dumps({"schema_version": 2, "references": {}, "items": []}), encoding="utf-8")
+    coord = CoordinatedUploadLedger(oci_tmp_dir / "logs" / "oci_upload_ledger_events.jsonl")
+    status_path = oci_tmp_dir / "prestage" / "oci_drain_status.json"
+    events_path = oci_tmp_dir / "logs" / "oci_drain_events.jsonl"
+
+    clock = {"t": 1700000000.0}
+
+    def _tick_now() -> float:
+        clock["t"] += 10.0
+        return clock["t"]
+
+    running_snapshots: dict[int, dict[str, object]] = {}
+    cycle_calls = {"n": 0}
+    dummy_access = "ya29." + "a" * 16
+    dummy_refresh = "1//0" + "b" * 16
+    dummy_client_secret = "cs_" + "c" * 14
+    dummy_bearer = "bt_" + "d" * 16
+    dummy_transient = "tr_" + "e" * 14
+    raw_secrets = (
+        dummy_access,
+        dummy_refresh,
+        dummy_client_secret,
+        dummy_bearer,
+        dummy_transient,
+    )
+
+    def _fake_cycle(**kw) -> DrainCycleReport:
+        cycle_calls["n"] += 1
+        n = cycle_calls["n"]
+        running_snapshots[n] = json.loads(status_path.read_text(encoding="utf-8"))
+        if n == 1:
+            raise RcloneOAuthHoldError(
+                "rclone copyto aborted at 14.5m on C01-D2_HG005_AVITI_78x.cram\n"
+                f'stderr: {{"access_token": "{dummy_access}", "refresh_token": "{dummy_refresh}"}} '
+                f"client_secret={dummy_client_secret} Authorization: Bearer {dummy_bearer}"
+            )
+        if n == 2:
+            raise RuntimeError(
+                "Fail-closed: declared active peer upload ledger is stale (7500.0s > 7200.0s): "
+                "/mnt/media_backups/peer.jsonl"
+            )
+        if n == 3:
+            return DrainCycleReport(
+                purged_partials=(),
+                refseq_result={"ok": True},
+                pod_results={
+                    "P4b": {
+                        "tier1": {
+                            "ok": True,
+                            "quota_cooldown_triggered": True,
+                            "deferred_daily_cap": [
+                                {"id": "C01-D2_HG005_AVITI_78x.cram", "reason": "drive_api_user_rate_limit_exceeded"}
+                            ],
+                        }
+                    }
+                },
+                verified_pods=(),
+                unverified_pods={"P4b": ["P4b/tier1: deferred by 24h upload cap"]},
+                deleted_volume_ocids=(),
+                skipped_protected_volumes=(),
+                remaining_oci_daily_bytes=0,
+                root_free_bytes=80 * (1024**3),
+                token_age_sec=15.0,
+                rclone_transfer_flags=(),
+                dry_run=False,
+                ok=False,
+            )
+        if n == 4:
+            raise OSError(f"temporary socket reset access_token={dummy_transient}")
+        return DrainCycleReport(
+            purged_partials=(),
+            refseq_result={"ok": True},
+            pod_results={"P4b": {"tier1": {"ok": True}}},
+            verified_pods=("P4b",),
+            unverified_pods={},
+            deleted_volume_ocids=("ocid1.vol.p4b",),
+            skipped_protected_volumes=(),
+            remaining_oci_daily_bytes=500 * (1024**3),
+            root_free_bytes=80 * (1024**3),
+            token_age_sec=15.0,
+            rclone_transfer_flags=(),
+            dry_run=False,
+            ok=True,
+        )
+
+    monkeypatch.setattr("lib.oci_always_free_drain.run_priority_drive_drain_cycle", _fake_cycle)
+
+    rep = run_resilient_drain_daemon(
+        pod_volume_map={"P4b": "ocid1.vol.p4b"},
+        manifest_path=mf_path,
+        cache_dir=oci_tmp_dir,
+        coordinated_ledger=coord,
+        oci_runner=OciCliRunner(dry_run=True),
+        rclone_config=conf_p,
+        oauth_poll_sec=60.0,
+        quota_cooldown_sec=1800.0,
+        transient_backoff_sec=60.0,
+        max_cycles=10,
+        sleep_fn=lambda _: None,
+        now_fn=_tick_now,
+    )
+
+    assert rep.ok is True
+    assert rep.state == "COMPLETED"
+    assert rep.cycles_run == 5
+    assert rep.oauth_waits == 2
+    assert rep.quota_cooldowns == 1
+    assert rep.transient_retries == 1
+    assert rep.events_log_path == str(events_path)
+    assert rep.last_error_reason is None
+    assert rep.last_error_state is None
+    assert rep.last_error_timestamp is None
+
+    # Cycle 1 RUNNING had no prior error
+    assert running_snapshots[1]["state"] == "RUNNING"
+    assert "last_error_reason" not in running_snapshots[1]
+
+    # Cycle 2 RUNNING MUST preserve Cycle 1's redacted RcloneOAuthHoldError abort string
+    snap2 = running_snapshots[2]
+    assert snap2["state"] == "RUNNING"
+    assert snap2["cycle"] == 2
+    assert snap2["oauth_waits"] == 1
+    assert snap2["last_error_state"] == "PAUSED_OAUTH_WAIT"
+    assert isinstance(snap2["last_error_timestamp"], float)
+    assert "C01-D2_HG005_AVITI_78x.cram" in str(snap2["last_error_reason"])
+    assert "<REDACTED>" in str(snap2["last_error_reason"])
+    for sec in raw_secrets:
+        assert sec not in str(snap2["last_error_reason"])
+
+    # Cycle 3 RUNNING preserves Cycle 2's peer-ledger pause
+    snap3 = running_snapshots[3]
+    assert snap3["state"] == "RUNNING"
+    assert snap3["last_error_state"] == "PAUSED_OAUTH_WAIT"
+    assert "peer upload ledger is stale" in str(snap3["last_error_reason"])
+    assert snap3["last_error_timestamp"] > snap2["last_error_timestamp"]
+
+    # Cycle 4 RUNNING preserves Cycle 3's daily-quota pause
+    snap4 = running_snapshots[4]
+    assert snap4["state"] == "RUNNING"
+    assert snap4["last_error_state"] == "PAUSED_DAILY_QUOTA"
+    assert "remaining_oci_daily_bytes=0" in str(snap4["last_error_reason"])
+    assert "drive_api_user_rate_limit_exceeded" in str(snap4["last_error_reason"])
+    assert snap4["last_error_timestamp"] > snap3["last_error_timestamp"]
+
+    # Cycle 5 RUNNING preserves Cycle 4's redacted transient error
+    snap5 = running_snapshots[5]
+    assert snap5["state"] == "RUNNING"
+    assert snap5["last_error_state"] == "TRANSIENT_BACKOFF"
+    assert "temporary socket reset" in str(snap5["last_error_reason"])
+    assert "<REDACTED>" in str(snap5["last_error_reason"])
+    assert dummy_transient not in str(snap5["last_error_reason"])
+    assert snap5["last_error_timestamp"] > snap4["last_error_timestamp"]
+
+    # Final COMPLETED status clears last_error_*
+    final_status = json.loads(status_path.read_text(encoding="utf-8"))
+    assert final_status["state"] == "COMPLETED"
+    assert "last_error_reason" not in final_status
+    assert "last_error_state" not in final_status
+    assert "last_error_timestamp" not in final_status
+
+    # Verify <cache_dir>/logs/oci_drain_events.jsonl records all 4 redacted events (mode 0600)
+    assert events_path.is_file()
+    assert (events_path.stat().st_mode & 0o777) == 0o600
+    raw_events_text = events_path.read_text(encoding="utf-8")
+    for sec in raw_secrets:
+        assert sec not in raw_events_text
+    event_rows = [json.loads(ln) for ln in raw_events_text.splitlines() if ln.strip()]
+    assert len(event_rows) == 4
+    assert [r["event"] for r in event_rows] == [
+        "oauth_pause",
+        "peer_ledger_pause",
+        "daily_quota_pause",
+        "transient_error",
+    ]
+    assert [r["state"] for r in event_rows] == [
+        "PAUSED_OAUTH_WAIT",
+        "PAUSED_OAUTH_WAIT",
+        "PAUSED_DAILY_QUOTA",
+        "TRANSIENT_BACKOFF",
+    ]
+    assert event_rows[0]["error_type"] == "RcloneOAuthHoldError"
+    assert "C01-D2_HG005_AVITI_78x.cram" in event_rows[0]["reason"]
+    assert "<REDACTED>" in event_rows[0]["reason"]
+    assert event_rows[0]["timestamp"] == snap2["last_error_timestamp"]
+    assert event_rows[1]["error_type"] == "RuntimeError"
+    assert event_rows[2]["remaining_oci_daily_bytes"] == 0
+    assert event_rows[3]["error_type"] == "OSError"
+    assert "<REDACTED>" in event_rows[3]["reason"]
+
+    # Verify stderr emitted exactly 1 redacted single-line diagnostic per pause/error (for systemd journald)
+    captured_err = capsys.readouterr().err
+    for sec in raw_secrets:
+        assert sec not in captured_err
+    err_lines = [ln for ln in captured_err.splitlines() if ln.strip()]
+    assert len(err_lines) == 4
+    assert all(ln.startswith("[oci-drain] ") for ln in err_lines)
+    assert "event=oauth_pause" in err_lines[0] and "C01-D2_HG005_AVITI_78x.cram" in err_lines[0]
+    assert "event=peer_ledger_pause" in err_lines[1]
+    assert "event=daily_quota_pause" in err_lines[2]
+    assert "event=transient_error" in err_lines[3] and "<REDACTED>" in err_lines[3]
+
+
+def test_drain_daemon_fatal_errors_unverified_backoff_and_restart_preserve_last_error(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify fatal errors (max_transient_errors and unexpected exceptions), unverified backoff, and restart seeding."""
+    from lib.oci_always_free_drain import DrainCycleReport, run_resilient_drain_daemon
+
+    conf_p = _write_mock_rclone_conf(oci_tmp_dir, age_sec=10.0)
+    mf_path = oci_tmp_dir / "manifest_fatal.json"
+    mf_path.write_text(json.dumps({"schema_version": 2, "references": {}, "items": []}), encoding="utf-8")
+    coord = CoordinatedUploadLedger(oci_tmp_dir / "logs" / "oci_upload_ledger_fatal.jsonl")
+    status_path = oci_tmp_dir / "prestage" / "oci_drain_status.json"
+    events_path = oci_tmp_dir / "logs" / "oci_drain_events.jsonl"
+
+    clock = {"t": 1700001000.0}
+
+    def _tick_now() -> float:
+        clock["t"] += 5.0
+        return clock["t"]
+
+    dummy_unverified = "uv_" + "f" * 14
+    dummy_fatal = "ft_" + "g" * 14
+    dummy_valerr = "ve_" + "h" * 14
+
+    # 1. Partial unverified pod without quota cliff -> transient_error, then 2 consecutive RuntimeErrors -> FAILED
+    step = {"n": 0}
+
+    def _cycle_unverified_then_fatal(**kw) -> DrainCycleReport:
+        step["n"] += 1
+        if step["n"] == 1:
+            return DrainCycleReport(
+                purged_partials=(),
+                refseq_result={"ok": True},
+                pod_results={"P2": {"tier1": {"ok": False, "failed": ["md5 mismatch"]}}},
+                verified_pods=(),
+                unverified_pods={"P2": [f"P2_item: remote MD5 mismatch client_secret={dummy_unverified}"]},
+                deleted_volume_ocids=(),
+                skipped_protected_volumes=(),
+                remaining_oci_daily_bytes=500 * (1024**3),
+                root_free_bytes=80 * (1024**3),
+                token_age_sec=10.0,
+                rclone_transfer_flags=(),
+                dry_run=False,
+                ok=False,
+            )
+        raise RuntimeError(f"boom #{step['n']} refresh_token={dummy_fatal}")
+
+    monkeypatch.setattr("lib.oci_always_free_drain.run_priority_drive_drain_cycle", _cycle_unverified_then_fatal)
+
+    rep_fail = run_resilient_drain_daemon(
+        pod_volume_map={"P2": "ocid1.vol.p2"},
+        manifest_path=mf_path,
+        cache_dir=oci_tmp_dir,
+        coordinated_ledger=coord,
+        oci_runner=OciCliRunner(dry_run=True),
+        rclone_config=conf_p,
+        max_transient_errors=2,
+        max_cycles=10,
+        sleep_fn=lambda _: None,
+        now_fn=_tick_now,
+    )
+    assert rep_fail.ok is False
+    assert rep_fail.state == "FAILED"
+    assert rep_fail.last_error_state == "FAILED"
+    assert rep_fail.last_error_reason is not None
+    assert "boom #3" in rep_fail.last_error_reason
+    assert dummy_fatal not in rep_fail.last_error_reason
+
+    fail_status = json.loads(status_path.read_text(encoding="utf-8"))
+    assert fail_status["state"] == "FAILED"
+    assert fail_status["last_error_state"] == "FAILED"
+    assert fail_status["last_error_reason"] == rep_fail.last_error_reason
+    assert fail_status["last_error_timestamp"] == rep_fail.last_error_timestamp
+
+    ev_rows = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["event"] for r in ev_rows] == ["transient_error", "transient_error", "fatal_error"]
+    assert dummy_unverified not in events_path.read_text(encoding="utf-8")
+    assert dummy_fatal not in events_path.read_text(encoding="utf-8")
+    err_out = capsys.readouterr().err
+    assert dummy_unverified not in err_out and dummy_fatal not in err_out
+    assert len([ln for ln in err_out.splitlines() if ln.strip()]) == 3
+
+    # 2. Restart daemon on same cache_dir -> Cycle 1 RUNNING preserves prior FAILED last_error_* until COMPLETED;
+    #    unexpected ValueError logs fatal_error + status and re-raises.
+    restarted_running: list[dict[str, object]] = []
+
+    def _cycle_unexpected_fatal(**kw) -> DrainCycleReport:
+        restarted_running.append(json.loads(status_path.read_text(encoding="utf-8")))
+        raise ValueError(f'corrupt payload {{"client_secret": "{dummy_valerr}"}}')
+
+    monkeypatch.setattr("lib.oci_always_free_drain.run_priority_drive_drain_cycle", _cycle_unexpected_fatal)
+
+    with pytest.raises(ValueError, match="corrupt payload"):
+        run_resilient_drain_daemon(
+            pod_volume_map={"P2": "ocid1.vol.p2"},
+            manifest_path=mf_path,
+            cache_dir=oci_tmp_dir,
+            coordinated_ledger=coord,
+            oci_runner=OciCliRunner(dry_run=True),
+            rclone_config=conf_p,
+            max_cycles=2,
+            sleep_fn=lambda _: None,
+            now_fn=_tick_now,
+        )
+
+    assert len(restarted_running) == 1
+    assert restarted_running[0]["state"] == "RUNNING"
+    assert restarted_running[0]["last_error_state"] == "FAILED"
+    assert restarted_running[0]["last_error_reason"] == rep_fail.last_error_reason
+
+    post_valerr_status = json.loads(status_path.read_text(encoding="utf-8"))
+    assert post_valerr_status["state"] == "FAILED"
+    assert post_valerr_status["last_error_state"] == "FAILED"
+    assert "corrupt payload" in post_valerr_status["last_error_reason"]
+    assert dummy_valerr not in post_valerr_status["last_error_reason"]
+
+    ev_rows_all = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(ev_rows_all) == 4
+    assert ev_rows_all[-1]["event"] == "fatal_error"
+    assert ev_rows_all[-1]["error_type"] == "ValueError"
+    assert dummy_valerr not in ev_rows_all[-1]["reason"]
+    valerr_stderr = capsys.readouterr().err
+    assert "event=fatal_error" in valerr_stderr
+    assert "error_type=ValueError" in valerr_stderr
+    assert dummy_valerr not in valerr_stderr
+
+
 
 

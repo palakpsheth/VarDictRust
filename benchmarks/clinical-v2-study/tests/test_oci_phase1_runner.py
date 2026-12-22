@@ -2749,6 +2749,269 @@ def test_supervise_phase1_once_gates_selective_arm_a_by_core_completion_and_165_
         assert st_allow["workers"][rem_spec.worker_id]["detail"] == "skipped_selective_arm_a_budget_cutoff:165.25>=165.00"
 
 
+def test_supervise_phase1_once_auto_downgrades_20_to_0_vpu_on_plane1_transition(
+    phase1_tmp_dir: Path,
+) -> None:
+    """
+    Verify live RUNNING-worker 20 -> 0 VPU auto-downgrade once Plane-0 staging finishes:
+    (a) Auto-downgrades `w04_p6`, `w00_p1_ablator`, and `w01_pilot` (`20 -> 0 VPU`) once
+        `remote_status.detail` enters `plane1_*` (or `pods_completed:*`), persists
+        `volume_vpus_per_gb = 0`, skips redundant updates on subsequent ticks, and fails soft
+        with a warning (retaining `20 VPU` for retry) on transient OCI errors.
+    (b) Strictly NEVER downgrades while `remote_status.detail` starts with `plane0_`
+        (`plane0_P6a`, `plane0_P6b`, `plane0_p1_missing_tail`, `plane0_and_plane1_P2`,
+        `plane0_and_plane1_P3`).
+    (c) Worker scripts for `w00_p1_ablator` (`P1`), `w01_pilot` (`P2`), `w04_p6` (`P6a`/`P6b`),
+        and all Core Wave-1 workers emit a `plane1_*` heartbeat between `plane0_conveyor.py`
+        and `compute-pod` (with valid `bash -n` syntax).
+    """
+    from lib.oci_phase1_runner import (
+        WAVE1_CORE_WORKER_SPECS,
+        _is_plane1_compute_detail,
+        load_phase1_state,
+    )
+
+    # (b) Predicate boundary checks
+    for plane0_detail in (
+        "",
+        "plane0_P6a",
+        "plane0_P6b",
+        "plane0_p1_missing_tail",
+        "plane0_and_plane1_P2",
+        "plane0_and_plane1_P3",
+        "drive_first_restore_p1_a1_cram_and_local",
+        "restoring_retained_items_multi_tier",
+    ):
+        assert _is_plane1_compute_detail(plane0_detail) is False, f"Must not match {plane0_detail!r}"
+
+    for plane1_detail in (
+        "plane1_p1",
+        "plane1_P2",
+        "plane1_P6a",
+        "plane1_P6b",
+        "restore_only_plane1_P6a",
+        "running_57_switch_rust_ablator_loo",
+        "uploading_p1_retained_items_to_drive",
+        "pilot_p2_p3_completed",
+        "archiving_priority0_runs_and_goldens_to_drive",
+        "pods_completed:P6a P6b",
+    ):
+        assert _is_plane1_compute_detail(plane1_detail) is True, f"Must match {plane1_detail!r}"
+
+    # (c) Worker scripts emit `plane1_*` heartbeat right before `compute-pod`
+    specs_by_id = {s.worker_id: s for s in WAVE1_CORE_WORKER_SPECS}
+    for wid, p0_tok, p1_tok, compute_tok in (
+        ("w00_p1_ablator", 'write_status "RUNNING" "plane0_p1_missing_tail"', 'write_status "RUNNING" "plane1_p1"', "compute-pod --pod P1"),
+        ("w01_pilot", 'write_status "RUNNING" "plane0_and_plane1_P2"', 'write_status "RUNNING" "plane1_P2"', "compute-pod --pod P2"),
+        ("w01b_p3", 'write_status "RUNNING" "plane0_and_plane1_P3"', 'write_status "RUNNING" "plane1_P3"', "compute-pod --pod P3"),
+        ("w04_p6", 'write_status "RUNNING" "plane0_P6b"', 'write_status "RUNNING" "plane1_P6a"', "compute-pod --pod P6a"),
+    ):
+        sh = _render_chain_worker_script(
+            specs_by_id[wid],
+            remote="vardictrust_gdrive",
+            remote_prefix="clinical-v2-study",
+            engine_tag="v1.3.x-baseline",
+        )
+        assert sh.index(p0_tok) < sh.index(p1_tok) < sh.index(compute_tok), f"Bad heartbeat order for {wid}"
+        syn = subprocess.run(["bash", "-n"], input=sh, text=True, capture_output=True, check=False)
+        assert syn.returncode == 0, f"bash -n failed for {wid}: {syn.stderr}"
+
+    # Also verify P6b heartbeat precedes compute-pod --pod P6b on w04_p6
+    w04_sh = _render_chain_worker_script(
+        specs_by_id["w04_p6"],
+        remote="vardictrust_gdrive",
+        remote_prefix="clinical-v2-study",
+        engine_tag="v1.3.x-baseline",
+    )
+    assert (
+        w04_sh.index('write_status "RUNNING" "plane0_P6a"')
+        < w04_sh.index('write_status "RUNNING" "plane0_P6b"')
+        < w04_sh.index('write_status "RUNNING" "plane1_P6a"')
+        < w04_sh.index("compute-pod --pod P6a")
+        < w04_sh.index('write_status "RUNNING" "plane1_P6b"')
+        < w04_sh.index("compute-pod --pod P6b")
+    )
+
+    # (a) & (b) End-to-end supervisor tick verification across w04_p6, w00_p1_ablator, w01_pilot
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_vpu_auto.jsonl", max_budget_usd=240.0)
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "workers": {
+                "w00_p1_ablator": {
+                    "worker_id": "w00_p1_ablator",
+                    "wave": 1,
+                    "pods": ["P1"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w00run",
+                    "volume_ocid": "ocid1.volume.oc1.phx.volw00",
+                    "public_ip": "132.226.158.134",
+                    "private_ip": "10.42.1.193",
+                    "volume_gbs": 1000,
+                    "volume_vpus_per_gb": 20,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+                "w01_pilot": {
+                    "worker_id": "w01_pilot",
+                    "wave": 1,
+                    "pods": ["P2"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w01run",
+                    "volume_ocid": "ocid1.volume.oc1.phx.volw01",
+                    "public_ip": "132.226.76.119",
+                    "private_ip": "10.42.1.72",
+                    "volume_gbs": 1250,
+                    "volume_vpus_per_gb": 20,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+                "w04_p6": {
+                    "worker_id": "w04_p6",
+                    "wave": 1,
+                    "pods": ["P6a", "P6b"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w04run",
+                    "volume_ocid": "ocid1.volume.oc1.phx.volw04",
+                    "public_ip": "129.151.23.238",
+                    "private_ip": "10.42.1.147",
+                    "volume_gbs": 1600,
+                    "volume_vpus_per_gb": 20,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+            },
+        },
+    )
+
+    remote_details_by_ip: dict[str, str] = {
+        "132.226.158.134": "plane0_p1_missing_tail",
+        "132.226.76.119": "plane0_and_plane1_P2",
+        "129.151.23.238": "plane0_P6b",
+    }
+    fail_vol_updates_for: set[str] = set()
+    vpu_updates: list[tuple[str, int]] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "RUNNING"}}))
+        if "bv volume update" in joined:
+            vid = cmd[cmd.index("--volume-id") + 1]
+            vpu = int(cmd[cmd.index("--vpus-per-gb") + 1])
+            vpu_updates.append((vid, vpu))
+            if vid in fail_vol_updates_for:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="",
+                    stderr='ServiceError: {"status": 429, "code": "TooManyRequests", "message": "Rate limit exceeded"}',
+                )
+            return _ok_proc(json.dumps({"data": {"id": vid, "vpus-per-gb": vpu}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_ssh(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        for ip, detail in remote_details_by_ip.items():
+            if f"ubuntu@{ip}" in joined:
+                return _ok_proc(json.dumps({"state": "RUNNING", "detail": detail}))
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+
+    # Tick 1: all three still in `plane0_*` -> ZERO VPU downgrades!
+    rep1 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        subprocess_runner=_fake_ssh,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep1["ok"] is True
+    assert vpu_updates == [], f"Must NOT downgrade during plane0_* staging, got {vpu_updates}"
+    st1 = load_phase1_state(state_p)
+    for wid in ("w00_p1_ablator", "w01_pilot", "w04_p6"):
+        assert st1["workers"][wid]["volume_vpus_per_gb"] == 20
+
+    # Tick 2: w04_p6 enters `plane1_P6a`, w00_p1_ablator enters `plane1_p1` (with transient OCI 429),
+    #         w01_pilot remains at `plane0_and_plane1_P2`.
+    remote_details_by_ip["129.151.23.238"] = "plane1_P6a"
+    remote_details_by_ip["132.226.158.134"] = "plane1_p1"
+    fail_vol_updates_for.add("ocid1.volume.oc1.phx.volw00")
+    rep2 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        subprocess_runner=_fake_ssh,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 200.0,
+    )
+    assert rep2["ok"] is True
+    assert ("ocid1.volume.oc1.phx.volw04", 0) in vpu_updates
+    assert ("ocid1.volume.oc1.phx.volw00", 0) in vpu_updates
+    assert all(vid != "ocid1.volume.oc1.phx.volw01" for vid, _ in vpu_updates)
+    assert "auto_downgraded_plane1_0vpu:w04_p6:plane1_P6a" in rep2["actions"]
+    assert any(a.startswith("warn_plane1_vpu_downgrade_failed:w00_p1_ablator:") for a in rep2["actions"])
+    st2 = load_phase1_state(state_p)
+    assert st2["workers"]["w04_p6"]["volume_vpus_per_gb"] == 0
+    assert st2["workers"]["w00_p1_ablator"]["volume_vpus_per_gb"] == 20
+    assert "TooManyRequests" in st2["workers"]["w00_p1_ablator"]["last_vpu_downgrade_warning"]
+    assert st2["workers"]["w01_pilot"]["volume_vpus_per_gb"] == 20
+
+    # Tick 3: transient error clears, w01_pilot enters `plane1_P2`, w04_p6 already at 0 VPU ->
+    #         retries w00_p1_ablator & downgrades w01_pilot; skips already-0-VPU w04_p6!
+    vpu_updates.clear()
+    fail_vol_updates_for.clear()
+    remote_details_by_ip["132.226.76.119"] = "plane1_P2"
+    rep3 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        subprocess_runner=_fake_ssh,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 300.0,
+    )
+    assert rep3["ok"] is True
+    assert set(vpu_updates) == {
+        ("ocid1.volume.oc1.phx.volw00", 0),
+        ("ocid1.volume.oc1.phx.volw01", 0),
+    }
+    assert "auto_downgraded_plane1_0vpu:w00_p1_ablator:plane1_p1" in rep3["actions"]
+    assert "auto_downgraded_plane1_0vpu:w01_pilot:plane1_P2" in rep3["actions"]
+    st3 = load_phase1_state(state_p)
+    assert st3["workers"]["w00_p1_ablator"]["volume_vpus_per_gb"] == 0
+    assert "last_vpu_downgrade_warning" not in st3["workers"]["w00_p1_ablator"]
+    assert st3["workers"]["w01_pilot"]["volume_vpus_per_gb"] == 0
+    assert st3["workers"]["w04_p6"]["volume_vpus_per_gb"] == 0
+
+    # Tick 4: all three already at 0 VPU -> ZERO further `bv volume update` calls!
+    vpu_updates.clear()
+    rep4 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        subprocess_runner=_fake_ssh,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 400.0,
+    )
+    assert rep4["ok"] is True
+    assert vpu_updates == []
+
+
+
 
 
 

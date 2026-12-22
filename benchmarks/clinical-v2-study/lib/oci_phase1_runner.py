@@ -2136,6 +2136,25 @@ def _is_emergency_halt_active(cache_root: Path) -> bool:
     return (cache_root / OCI_EMERGENCY_HALT_FLAG_REL).is_file()
 
 
+_PLANE1_COMPUTE_DETAIL_PREFIXES: tuple[str, ...] = (
+    "plane1_",
+    "restore_only_plane1_",
+    "running_57_switch_",
+    "uploading_p1_retained_items_to_drive",
+    "pilot_p2_p3_completed",
+    "archiving_",
+    "pods_completed:",
+)
+
+
+def _is_plane1_compute_detail(detail: str) -> bool:
+    """Return True iff `remote_status.detail` indicates post-Plane-0 compute/completion (strictly never `plane0_*`)."""
+    d = str(detail or "").strip()
+    if not d or d.lower().startswith("plane0_"):
+        return False
+    return d.startswith(_PLANE1_COMPUTE_DETAIL_PREFIXES)
+
+
 def _target_recovery_volume_vpus(rec: Mapping[str, Any]) -> int:
     """Keep already-staged calling-only volumes at 0 VPU on preemption recovery, while ensuring active Plane-0 staging recovers at 20 VPU."""
     rem = rec.get("remote_status")
@@ -2144,7 +2163,7 @@ def _target_recovery_volume_vpus(rec: Mapping[str, Any]) -> int:
         return 20
     if rec.get("volume_vpus_per_gb") == 0:
         return 0
-    if detail.startswith(("plane1_", "restore_only_plane1_", "archiving_", "running_57_switch_")):
+    if _is_plane1_compute_detail(detail):
         return 0
     return 20
 
@@ -4060,9 +4079,36 @@ def supervise_phase1_once(
                         )
                     if vol_ocid:
                         scale_block_volume_vpu(oci_runner, vol_ocid, 0)
+                        rec["volume_vpus_per_gb"] = 0
                     rec["state"] = "HANDED_OFF"
                     actions.append(f"handed_off_parked_0vpu:{wid}")
                 save_phase1_state(state_path, state)
+        elif w_state == "RUNNING" and inst_lc == "RUNNING" and vol_ocid:
+            # Auto-downgrade 20 -> 0 VPU once Plane-0 staging completes and the worker enters
+            # Plane-1 compute (strictly never while `remote_status.detail` starts with `plane0_`).
+            raw_vpus = rec.get("volume_vpus_per_gb", 0)
+            if isinstance(raw_vpus, bool) or raw_vpus is None:
+                cur_vpus = 0
+            else:
+                try:
+                    cur_vpus = int(raw_vpus)
+                except (TypeError, ValueError):
+                    cur_vpus = 0
+            eff_rem = remote_st if isinstance(remote_st, Mapping) else rec.get("remote_status")
+            rem_detail = str(eff_rem.get("detail") or "").strip() if isinstance(eff_rem, Mapping) else ""
+            if cur_vpus > 0 and _is_plane1_compute_detail(rem_detail):
+                try:
+                    scale_block_volume_vpu(oci_runner, vol_ocid, 0)
+                except Exception as exc:  # noqa: BLE001
+                    err_msg = _summarize_oci_service_error(exc)[:200]
+                    rec["last_vpu_downgrade_warning"] = err_msg
+                    actions.append(f"warn_plane1_vpu_downgrade_failed:{wid}:{err_msg}")
+                    save_phase1_state(state_path, state)
+                else:
+                    rec["volume_vpus_per_gb"] = 0
+                    rec.pop("last_vpu_downgrade_warning", None)
+                    actions.append(f"auto_downgraded_plane1_0vpu:{wid}:{rem_detail}")
+                    save_phase1_state(state_path, state)
 
     # 2. If Wave-0 p0_bootstrap is COMPLETED, first record zero-VM selective Arm_A completions
     #    satisfied locally by Core workers (even at max_workers) and pre-gate Unseen-SoC & selective

@@ -2505,40 +2505,169 @@ def _derive_default_harvest_cases(
 
 
 _ARM_A_SHARD_TIMEOUT_SEC: float = 14400.0
-_MODERN_SHARD_TIMEOUT_SEC: float = 36000.0
+_NON_WGS_SHARD_TIMEOUT_SEC: float = 36000.0
+_WGS_SHARD_TIMEOUT_SEC: float = 72000.0
+_MODERN_SHARD_TIMEOUT_SEC: float = _WGS_SHARD_TIMEOUT_SEC
 _SHARD_TIMEOUT_EXIT_CODE: int = 124
+_WGS_DATASET_CLASSIFICATION_CACHE: tuple[frozenset[str], frozenset[str]] | None = None
+_NON_WGS_PRESETS: frozenset[str] = frozenset(
+    {"wes", "amplicon", "ctdna", "umi-duplex", "crispr", "rna"}
+)
+_WGS_ONLY_PRESETS: frozenset[str] = frozenset({"wgs", "hifi", "ont"})
+_NON_WGS_KEYWORD_RE = re.compile(
+    r"(?:^|[^a-z0-9])(panel|amplicon|wes|exome|ctdna|crispr|rna|capture)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _get_wgs_dataset_classification() -> tuple[frozenset[str], frozenset[str]]:
+    global _WGS_DATASET_CLASSIFICATION_CACHE
+    if _WGS_DATASET_CLASSIFICATION_CACHE is not None:
+        return _WGS_DATASET_CLASSIFICATION_CACHE
+    wgs_ids: set[str] = set()
+    non_wgs_ids: set[str] = set()
+    try:
+        for cohort in load_claims_matrix(DEFAULT_CLAIMS_MATRIX):
+            target = wgs_ids if cohort.library_prep in WGS_LIBRARY_PREPS else non_wgs_ids
+            target.add(cohort.dataset_id)
+            if cohort.manifest_dataset_id:
+                target.add(cohort.manifest_dataset_id)
+    except Exception:
+        pass
+    non_wgs_ids -= wgs_ids
+    _WGS_DATASET_CLASSIFICATION_CACHE = (frozenset(wgs_ids), frozenset(non_wgs_ids))
+    return _WGS_DATASET_CLASSIFICATION_CACHE
+
+
+def _is_wgs_arm_invocation(inv: ArmInvocation) -> bool:
+    """Return True iff `inv` is a WGS shard invocation rather than a non-WGS / panel shard."""
+    argv = inv.argv or []
+    for idx, tok in enumerate(argv):
+        s = str(tok)
+        if s in ("-a", "-sp", "--amplicon", "--amplicon-single-primer") or s.startswith(
+            ("-a=", "--amplicon=")
+        ):
+            return False
+        if not s.startswith("-") and s.lower().endswith((".bed", ".bed.gz")):
+            prev = str(argv[idx - 1]) if idx > 0 else ""
+            if prev not in ("-G", "-b", "-N", "--output", "-o", "--stats-json", "-R", "--region"):
+                return False
+
+    wgs_ids, non_wgs_ids = _get_wgs_dataset_classification()
+    ds_id = str(inv.dataset_id or "").strip()
+    if ds_id in wgs_ids:
+        return True
+    if ds_id in non_wgs_ids:
+        return False
+
+    for idx, tok in enumerate(argv):
+        s = str(tok)
+        preset_val: str | None = None
+        if s == "--preset" and idx + 1 < len(argv):
+            preset_val = str(argv[idx + 1])
+        elif s.startswith("--preset="):
+            preset_val = s.split("=", 1)[1]
+        if preset_val is not None:
+            norm_p = preset_val.strip().lower().replace("_", "-")
+            if norm_p in _NON_WGS_PRESETS:
+                return False
+            if norm_p in _WGS_ONLY_PRESETS:
+                return True
+
+    haystack = f"{ds_id} {inv.item_id} {inv.notes}"
+    if "wgs" not in haystack.lower() and _NON_WGS_KEYWORD_RE.search(haystack):
+        return False
+    return True
 
 
 def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
-    """Return bounded per-contig shard timeout for WGS VarDictRust shards (None for non-sharded/SoC)."""
+    """
+    Return bounded per-contig shard timeout for VarDictRust shards (None for non-sharded/SoC):
+      - `Arm_A`: 14400s (`VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC`)
+      - WGS modern shards: 72000s (20h; `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
+      - Non-WGS / panel shards: 36000s (10h; `VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
+    """
     if inv.contig is None or inv.mode in ("soc_unseen_oci", "soc_local", "soc_published"):
         return None
-    env_key = (
-        "VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC"
-        if inv.arm_id == "Arm_A"
-        else "VARDICTRUST_SHARD_TIMEOUT_SEC"
-    )
-    default_sec = _ARM_A_SHARD_TIMEOUT_SEC if inv.arm_id == "Arm_A" else _MODERN_SHARD_TIMEOUT_SEC
-    raw = str(os.environ.get(env_key) or "").strip()
-    if raw:
-        try:
-            val = float(raw)
-            return val if val > 0.0 else None
-        except ValueError:
-            pass
+    if inv.arm_id == "Arm_A":
+        env_keys: tuple[str, ...] = ("VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC",)
+        default_sec = _ARM_A_SHARD_TIMEOUT_SEC
+    elif _is_wgs_arm_invocation(inv):
+        env_keys = ("VARDICTRUST_WGS_SHARD_TIMEOUT_SEC", "VARDICTRUST_SHARD_TIMEOUT_SEC")
+        default_sec = _WGS_SHARD_TIMEOUT_SEC
+    else:
+        env_keys = ("VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC", "VARDICTRUST_SHARD_TIMEOUT_SEC")
+        default_sec = _NON_WGS_SHARD_TIMEOUT_SEC
+    for env_key in env_keys:
+        raw = str(os.environ.get(env_key) or "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                return val if val > 0.0 else None
+            except ValueError:
+                pass
     return default_sec
 
 
-def _is_arm_invocation_timed_out(inv: ArmInvocation) -> bool:
-    """Return True iff `inv.stats_json_path` explicitly records a prior bounded shard timeout."""
+def _read_recorded_shard_timeout_sec(inv: ArmInvocation) -> tuple[bool, float | None]:
+    """
+    Inspect `inv.stats_json_path` and return `(timed_out_flag, recorded_timeout_sec)`.
+    Returns `(False, None)` when no timeout receipt is present or readable.
+    """
     try:
         stats_p = inv.stats_json_path
         if not (stats_p.is_file() and stats_p.stat().st_size > 2):
-            return False
+            return False, None
         stats_obj = json.loads(stats_p.read_text(encoding="utf-8"))
-        return isinstance(stats_obj, Mapping) and bool(stats_obj.get("timed_out") is True)
-    except (OSError, ValueError):
+        if not isinstance(stats_obj, Mapping) or stats_obj.get("timed_out") is not True:
+            return False, None
+        raw_to = stats_obj.get("timeout_sec")
+        if raw_to is not None and not isinstance(raw_to, bool):
+            rec_val = float(raw_to)
+            if math.isfinite(rec_val) and rec_val > 0.0:
+                return True, rec_val
+        return True, None
+    except (OSError, ValueError, TypeError):
+        return False, None
+
+
+def _is_arm_invocation_timed_out(
+    inv: ArmInvocation,
+    *,
+    effective_timeout_sec: float | None | Literal["auto"] = "auto",
+) -> bool:
+    """
+    Return True iff `inv.stats_json_path` explicitly records a prior bounded shard timeout
+    whose recorded `timeout_sec >= effective_timeout_sec` (so increasing the effective
+    timeout ceiling automatically retries previously timed-out shards).
+    """
+    was_timed_out, recorded_timeout = _read_recorded_shard_timeout_sec(inv)
+    if not was_timed_out:
         return False
+    eff_timeout = (
+        _resolve_shard_timeout_sec(inv)
+        if effective_timeout_sec == "auto"
+        else effective_timeout_sec
+    )
+    if eff_timeout is None:
+        return recorded_timeout is None
+    if recorded_timeout is None:
+        return False
+    return recorded_timeout >= float(eff_timeout)
+
+
+def _plan_has_retryable_timed_out_shards(plan: ColocatedPodExecutionPlan) -> bool:
+    """
+    Return True iff any planned arm/shard has a recorded timeout receipt with
+    `recorded_timeout_sec < current effective_timeout_sec`.
+    """
+    for inv in plan.arm_invocations:
+        targets = inv.contig_shards if inv.contig_shards else (inv,)
+        for sh in targets:
+            was_timed_out, _ = _read_recorded_shard_timeout_sec(sh)
+            if was_timed_out and not _is_arm_invocation_timed_out(sh):
+                return True
+    return False
 
 
 def _order_plane1_arm_invocations(invs: Sequence[ArmInvocation]) -> list[ArmInvocation]:
@@ -3489,19 +3618,37 @@ def run_pod_compute_and_harvest_live(
                 flush=True,
             )
             return 0
-        if _is_arm_invocation_timed_out(inv):
+        shard_timeout = _resolve_shard_timeout_sec(inv)
+        was_timed_out, recorded_timeout = _read_recorded_shard_timeout_sec(inv)
+        if was_timed_out:
+            if _is_arm_invocation_timed_out(inv, effective_timeout_sec=shard_timeout):
+                print(
+                    f"[arm_runner] RESUME-SKIP previously TIMED_OUT arm={inv.arm_id} item={inv.item_id} "
+                    f"shard={inv.contig} timeout_sec={recorded_timeout} effective_timeout_sec={shard_timeout}",
+                    flush=True,
+                )
+                return _SHARD_TIMEOUT_EXIT_CODE
             print(
-                f"[arm_runner] RESUME-SKIP previously TIMED_OUT arm={inv.arm_id} item={inv.item_id} shard={inv.contig}",
+                f"[arm_runner] RETRY previously TIMED_OUT arm={inv.arm_id} item={inv.item_id} "
+                f"shard={inv.contig} recorded_timeout_sec={recorded_timeout} effective_timeout_sec={shard_timeout}",
                 flush=True,
             )
-            return _SHARD_TIMEOUT_EXIT_CODE
+            for cand_stale in (
+                inv.out_path,
+                Path(f"{inv.out_path}.tmp"),
+                Path(f"{inv.out_path}.tbi"),
+                Path(f"{inv.out_path}.csi"),
+            ):
+                try:
+                    cand_stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
         inv.out_path.parent.mkdir(parents=True, exist_ok=True)
         inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
         if inv.arm_id == "Arm_SoC_clairs" and "--output_dir" in inv.argv:
             cs_wd = Path(inv.argv[inv.argv.index("--output_dir") + 1])
             _cleanup_clairs_work_dir(cs_wd, plan.soc_dir)
         t_arm0 = time.monotonic()
-        shard_timeout = _resolve_shard_timeout_sec(inv)
         try:
             run_kwargs: dict[str, Any] = {
                 "env": tool_env,
@@ -3574,6 +3721,7 @@ def run_pod_compute_and_harvest_live(
         and eval_subprocess_runner is None
         and _is_pod_completed_in_ledger(ledger, plan.pod_id)
         and summary_path.is_file()
+        and not _plan_has_retryable_timed_out_shards(plan)
     ):
         print(f"[compute-pod] RESUME-SKIP already COMPLETED pod={plan.pod_id}", flush=True)
         try:

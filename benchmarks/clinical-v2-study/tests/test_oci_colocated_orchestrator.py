@@ -1841,6 +1841,237 @@ def test_fix3_wgs_arm_b1_gateg_scoped_to_3contig_stratum_with_resume_and_forensi
     assert len(gg_pre.contig_shards) == 24
 
 
+def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify WGS modern per-shard timeout ceiling is 72000s (20h) while legacy Arm_A (14400s),
+    non-WGS / panel shards (36000s), and unsharded non-WGS invocations (None) stay unchanged.
+    """
+    from lib.caller_arms import ArmInvocation
+    from lib.oci_colocated_orchestrator import (
+        _ARM_A_SHARD_TIMEOUT_SEC,
+        _NON_WGS_SHARD_TIMEOUT_SEC,
+        _WGS_SHARD_TIMEOUT_SEC,
+        _resolve_shard_timeout_sec,
+    )
+
+    for env_k in (
+        "VARDICTRUST_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC",
+    ):
+        monkeypatch.delenv(env_k, raising=False)
+
+    assert _WGS_SHARD_TIMEOUT_SEC == 72000.0
+    assert _NON_WGS_SHARD_TIMEOUT_SEC == 36000.0
+    assert _ARM_A_SHARD_TIMEOUT_SEC == 14400.0
+
+    # 1. Real P8a C03-D1 195x/169x Illumina somatic WGS anchor (incl. shared `--preset somatic`)
+    p8a_mf = oci_tmp_dir / "p8a_timeout_ceil.json"
+    _write_verbatim_manifest_slice(
+        p8a_mf,
+        {"P8_C03D1_HG008_BCM_ILMN_T_195x", "P8_C03D1_HG008_BCM_ILMN_N_D_169x"},
+    )
+    plan_p8a = build_colocated_pod_execution_plan(
+        "P8a",
+        manifest_path=p8a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        gate_g_info={"locked": True, "gate_g_mask": "all", "provenance": "live_issue185"},
+        available_presets=("germline", "somatic", "wgs", "wes", "amplicon", "ctdna"),
+        include_unseen_soc=False,
+    )
+    by_arm = {inv.arm_id: inv for inv in plan_p8a.arm_invocations}
+    for modern_arm in ("Arm_B1", "Arm_B1_gateG", "Arm_B2", "Arm_B2_cal", "SubArm_fisher"):
+        shards = by_arm[modern_arm].contig_shards
+        assert len(shards) >= 3
+        for sh in shards:
+            assert _resolve_shard_timeout_sec(sh) == 72000.0
+    for sh_a in by_arm["Arm_A"].contig_shards:
+        assert _resolve_shard_timeout_sec(sh_a) == 14400.0
+
+    # 2. Unsharded P1 non-WGS / panel invocations remain None; sharded non-WGS / panel shards remain 36000s
+    p1_mf = oci_tmp_dir / "p1_non_wgs_timeout.json"
+    _write_verbatim_manifest_slice(p1_mf, {"P1_C05D1_Canary_SRR6244735"})
+    plan_p1 = build_colocated_pod_execution_plan(
+        "P1",
+        manifest_path=p1_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "Arm_B2"),
+    )
+    for inv_p1 in plan_p1.arm_invocations:
+        assert inv_p1.contig is None
+        assert _resolve_shard_timeout_sec(inv_p1) is None
+
+    for non_wgs_ds in ("C02-D1", "C04-D2", "C05-D1", "C07-D1", "C08-D3", "HPC-5"):
+        panel_shard = ArmInvocation(
+            arm_id="Arm_B1",
+            dataset_id=non_wgs_ds,
+            item_id=f"{non_wgs_ds}_item",
+            argv=["vardictrust", "-G", "ref.fa", "-b", "in.cram", "-N", "SM", "--compat=off", "-R", "chr1:1-100000", "--output", "o.vcf.gz", "--stats-json", "s.json", "--tbi"],
+            out_path=oci_tmp_dir / f"{non_wgs_ds}.vcf.gz",
+            stats_json_path=oci_tmp_dir / f"{non_wgs_ds}.stats.json",
+            expected_unsupported=False,
+            mode="simple",
+            ref_fasta_id="GRCh38.d1.vd1",
+            notes="Non-WGS shard",
+            contig="chr1",
+        )
+        assert _resolve_shard_timeout_sec(panel_shard) == 36000.0
+
+
+def test_resume_retries_timed_out_shard_when_recorded_timeout_lt_effective_and_skips_when_ge(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    Verify RESUME-SKIP previously TIMED_OUT skips ONLY when recorded timeout_sec >= current
+    effective timeout_sec, and automatically retries + re-merges when recorded timeout_sec <
+    current effective timeout_sec (even if the pod ledger previously recorded COMPLETED).
+    """
+    import gzip
+    import lib.oci_colocated_orchestrator as orch
+    from lib.oci_colocated_orchestrator import _is_arm_invocation_complete, _is_arm_invocation_timed_out
+
+    for env_k in ("VARDICTRUST_SHARD_TIMEOUT_SEC", "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC"):
+        monkeypatch.delenv(env_k, raising=False)
+
+    p4b_slice = oci_tmp_dir / "p4b_retry_timeout.json"
+    _write_verbatim_manifest_slice(p4b_slice, {"P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001"})
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    cram_dst = oci_tmp_dir / "prestage" / "pods" / "P4b" / "C16-D3_HG005_ONT_R1041_SUP_PAW88001.cram"
+    _write_real_colo829_cram31_slice(cram_dst, ref_fa=ref_dst)
+
+    # Use 3-contig WGS SubArm_fisher (chr1, chr21, chr22) so modern WGS 72000s timeout applies
+    plan = build_colocated_pod_execution_plan(
+        "P4b",
+        manifest_path=p4b_slice,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("SubArm_fisher",),
+    )
+    fisher_inv = plan.arm_invocations[0]
+    sh_chr1, sh_chr21, sh_chr22 = fisher_inv.contig_shards
+
+    seen_timeouts: list[tuple[str, float | None]] = []
+    should_timeout_chr21 = True
+    orig_run = subprocess.run
+
+    def fake_run(cmd, **kw):
+        c_list = [str(x) for x in cmd]
+        if "--stats-json" in c_list:
+            out_s = c_list[c_list.index("--output") + 1]
+            to_val = kw.get("timeout")
+            seen_timeouts.append((out_s, float(to_val) if to_val is not None else None))
+            if out_s == str(sh_chr21.out_path) and should_timeout_chr21:
+                assert to_val is not None
+                raise subprocess.TimeoutExpired(c_list, timeout=float(to_val))
+            out_p = Path(out_s)
+            st_p = Path(c_list[c_list.index("--stats-json") + 1])
+            ctg_for_vcf = "chr21" if out_s == str(sh_chr21.out_path) else "chr1"
+            max_recs = 1 if out_s in (str(sh_chr1.out_path), str(sh_chr21.out_path)) else 0
+            _write_real_golden_vcf_gz(out_p, max_records=max_recs, chrom_override=ctg_for_vcf)
+            st_p.write_text('{"cpu_seconds": 2.0, "wall_seconds": 1.0, "exceptions_caught": 0}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        return orig_run(c_list, **kw)
+
+    monkeypatch.setattr(orch.subprocess, "run", fake_run)
+    shared_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "retry_timeout_ledger.jsonl")
+
+    # Phase 1: Simulate legacy 36000s ceiling where sh_chr21 times out at 36000.0s
+    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "36000")
+    run_pod_compute_and_harvest_live(
+        plan,
+        ledger=shared_ledger,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=None,
+        compute_only=True,
+    )
+    assert [t for _, t in seen_timeouts] == [36000.0, 36000.0, 36000.0]
+    assert _is_arm_invocation_timed_out(sh_chr21) is True  # 36000.0 >= 36000.0
+    rec_36k = json.loads(sh_chr21.stats_json_path.read_text(encoding="utf-8"))
+    assert rec_36k["timed_out"] is True and rec_36k["timeout_sec"] == 36000.0
+    merged_stats_1 = json.loads(fisher_inv.stats_json_path.read_text(encoding="utf-8"))
+    assert merged_stats_1["timed_out_shards"] == ["chr21"]
+
+    # Phase 2: While effective timeout is <= recorded (e.g. 36000s or 30000s), RESUME-SKIP skips sh_chr21
+    seen_timeouts.clear()
+    capsys.readouterr()
+    fresh_ledger_same_cap = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "same_cap_ledger.jsonl")
+    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "30000")
+    assert _is_arm_invocation_timed_out(sh_chr21) is True  # 36000.0 >= 30000.0
+    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "36000")
+    run_pod_compute_and_harvest_live(
+        plan,
+        ledger=fresh_ledger_same_cap,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=None,
+        compute_only=True,
+    )
+    assert seen_timeouts == []
+    out_phase2 = capsys.readouterr().out
+    assert "RESUME-SKIP previously TIMED_OUT" in out_phase2
+
+    # Phase 3: Raise ceiling to default 72000s (recorded 36000.0 < effective 72000.0).
+    # Even against `shared_ledger` (which already recorded COMPLETED!), sh_chr21 MUST automatically retry,
+    # while complete shards sh_chr1 & sh_chr22 remain skipped, and merged VCF + stats are rebuilt cleanly!
+    monkeypatch.delenv("VARDICTRUST_SHARD_TIMEOUT_SEC", raising=False)
+    assert _is_arm_invocation_timed_out(sh_chr21) is False  # 36000.0 < 72000.0
+    should_timeout_chr21 = False
+    seen_timeouts.clear()
+    capsys.readouterr()
+
+    run_pod_compute_and_harvest_live(
+        plan,
+        ledger=shared_ledger,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=None,
+        compute_only=True,
+    )
+    assert seen_timeouts == [(str(sh_chr21.out_path), 72000.0)]
+    out_phase3 = capsys.readouterr().out
+    assert "RETRY previously TIMED_OUT" in out_phase3
+    assert _is_arm_invocation_complete(sh_chr21) is True
+    assert _is_arm_invocation_timed_out(sh_chr21) is False
+
+    merged_stats_3 = json.loads(fisher_inv.stats_json_path.read_text(encoding="utf-8"))
+    assert "timed_out_shards" not in merged_stats_3
+    assert merged_stats_3["cpu_seconds"] == pytest.approx(6.0)
+    with gzip.open(fisher_inv.out_path, "rt", encoding="utf-8") as gz_fh:
+        merged_chroms = {
+            ln.split("\t", 1)[0]
+            for ln in gz_fh
+            if ln and not ln.startswith("#")
+        }
+    assert merged_chroms == {"chr1", "chr21"}
+
+    # Phase 4: Now that all 3 shards are complete (0 retryable timeouts), pod-level COMPLETED skips cleanly
+    seen_timeouts.clear()
+    run_pod_compute_and_harvest_live(
+        plan,
+        ledger=shared_ledger,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=None,
+        compute_only=True,
+    )
+    assert seen_timeouts == []
+
+
+
 
 
 
