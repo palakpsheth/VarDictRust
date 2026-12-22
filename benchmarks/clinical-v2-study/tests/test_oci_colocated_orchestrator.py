@@ -1857,7 +1857,9 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
         _LONG_READ_WGS_SHARD_TIMEOUT_SEC,
         _NON_WGS_SHARD_TIMEOUT_SEC,
         _SHORT_READ_WGS_SHARD_TIMEOUT_SEC,
+        _UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC,
         _WGS_SHARD_TIMEOUT_SEC,
+        _is_long_read_or_non_illumina_wgs_invocation,
         _resolve_shard_timeout_sec,
     )
 
@@ -1866,6 +1868,7 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
         "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
         "VARDICTRUST_SHORT_READ_WGS_SHARD_TIMEOUT_SEC",
         "VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC",
         "VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC",
         "VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC",
     ):
@@ -1873,6 +1876,7 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
 
     assert _LONG_READ_WGS_SHARD_TIMEOUT_SEC == 72000.0
     assert _WGS_SHARD_TIMEOUT_SEC == 72000.0
+    assert _UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC == 10800.0
     assert _SHORT_READ_WGS_SHARD_TIMEOUT_SEC == 14400.0
     assert _NON_WGS_SHARD_TIMEOUT_SEC == 36000.0
     assert _ARM_A_SHARD_TIMEOUT_SEC == 14400.0
@@ -1901,7 +1905,8 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
     for sh_a in by_arm["Arm_A"].contig_shards:
         assert _resolve_shard_timeout_sec(sh_a) == 14400.0
 
-    # 1b. Long-read / non-Illumina WGS (ONT, HiFi, Ultima, Axelios) keep 72000s (20h)
+    # 1b. --preset hifi|ont & long-read sub-arms & non-Illumina WGS (Ultima/Axelios/Onso) keep 72000s (20h),
+    #     EXCEPT un-preseted Arm_B1 on ONT/HiFi (no --preset flag) caps at 10800s (3h)
     p4b_mf = oci_tmp_dir / "p4b_timeout_ceil.json"
     _write_verbatim_manifest_slice(p4b_mf, {"P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001"})
     plan_p4b = build_colocated_pod_execution_plan(
@@ -1914,8 +1919,13 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
         arms_filter=("Arm_A", "Arm_B1", "Arm_B2", "SubArm_fisher"),
     )
     by_arm_ont = {inv.arm_id: inv for inv in plan_p4b.arm_invocations}
-    for modern_arm in ("Arm_B1", "Arm_B2", "SubArm_fisher"):
+    assert [sh.contig for sh in by_arm_ont["Arm_B1"].contig_shards] == ["chr1", "chr21", "chr22"]
+    for sh_b1 in by_arm_ont["Arm_B1"].contig_shards:
+        assert _is_long_read_or_non_illumina_wgs_invocation(sh_b1) is False
+        assert _resolve_shard_timeout_sec(sh_b1) == 10800.0
+    for modern_arm in ("Arm_B2", "SubArm_fisher"):
         for sh in by_arm_ont[modern_arm].contig_shards:
+            assert _is_long_read_or_non_illumina_wgs_invocation(sh) is True
             assert _resolve_shard_timeout_sec(sh) == 72000.0
     for sh_a in by_arm_ont["Arm_A"].contig_shards:
         assert _resolve_shard_timeout_sec(sh_a) == 14400.0
@@ -2207,6 +2217,388 @@ def test_prepare_truth_vcf_for_eval_normalizes_seqc2_and_colo829_preserves_giab(
     assert _truth_vcf_needs_eval_normalization(giab_gz) is False
     passthru = _prepare_truth_vcf_for_eval(giab_gz, prep, env=env, runner=subprocess.run)
     assert passthru == giab_gz
+
+
+def test_p7_ont_unpreseted_arm_b1_stratum3_scoping_24shard_preserve_and_10800s_timeout_cap(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify Task 1 (P7 ONT Arm_B1 unblock):
+    1. Un-preseted `Arm_B1` (where `--preset ont` is NOT in `argv`) on ONT/nanopore WGS cohorts
+       (`P7` `HPC-9b_Hs578_Tumor_ONT` + `HPC-9c_ClinONT`, `P6a` `C16-D4`, `P4b` `C16-D3`) is
+       scoped to the 3-contig stratum (`chr1,chr21,chr22`, or `1,21,22` on GRCh37) UNLESS all
+       24 shards already exist on disk (preserving completed `P4b`/`P5a`/`P10b`).
+    2. `Arm_B2` & `Arm_B2_cal` (`--preset ont`) keep all 24 contigs and 72000s timeout; HiFi
+       `Arm_B1` (`P7` `HPC-8a`) keeps 24 contigs while capping per-shard timeout at 10800s (3h);
+       non-Illumina WGS (`Ultima` `C11-D2`, `Axelios` `C08-D1`, `PacBio Onso` `C11-D1`) keeps
+       72000s even on un-preseted `Arm_B1`.
+    """
+    from lib.caller_arms import GRCH38_PRIMARY_CONTIGS, ArmInvocation
+    from lib.oci_colocated_orchestrator import (
+        _is_long_read_or_non_illumina_wgs_invocation,
+        _resolve_shard_timeout_sec,
+        _scope_invocation_to_stratum3,
+    )
+
+    for env_k in (
+        "VARDICTRUST_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC",
+    ):
+        monkeypatch.delenv(env_k, raising=False)
+
+    p7_mf = oci_tmp_dir / "p7_ont_hifi_ilmn.json"
+    _write_verbatim_manifest_slice(
+        p7_mf,
+        {
+            "P7_HPC9b_Hs578_Tumor_ONT",
+            "P7_HPC9b_Hs578_Normal_ONT",
+            "P7_HPC9c_ClinONT_barcode01_cram",
+            "P7_HPC8a_Hs578_Tumor_HiFi",
+            "P7_HPC8a_Hs578_Normal_HiFi",
+            "P7_C03D4_Hs578_Tumor_Illumina",
+            "P7_C03D4_Hs578_Normal_Illumina",
+        },
+    )
+    plan_p7 = build_colocated_pod_execution_plan(
+        "P7",
+        manifest_path=p7_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "Arm_B2"),
+    )
+    invs_by_ds_arm = {(inv.dataset_id, inv.arm_id): inv for inv in plan_p7.arm_invocations}
+    ev_by_ds = {ev.dataset_id: ev for ev in plan_p7.evaluation_units}
+
+    # (a) HPC-9b & HPC-9c ONT un-preseted Arm_B1 -> 3-contig stratum + 10800s timeout; Arm_B2 (--preset ont) -> 24 contigs + 72000s
+    for ont_ds in ("HPC-9b", "HPC-9c"):
+        ont_b1 = invs_by_ds_arm[(ont_ds, "Arm_B1")]
+        ont_b2 = invs_by_ds_arm[(ont_ds, "Arm_B2")]
+        assert "--preset" not in ont_b1.argv
+        assert [sh.contig for sh in ont_b1.contig_shards] == ["chr1", "chr21", "chr22"]
+        assert "[stratum3=chr1,chr21,chr22]" in ont_b1.notes
+        assert ev_by_ds[ont_ds].arm_shard_contigs["Arm_B1"] == ("chr1", "chr21", "chr22")
+        for sh in ont_b1.contig_shards:
+            assert _is_long_read_or_non_illumina_wgs_invocation(sh) is False
+            assert _resolve_shard_timeout_sec(sh) == 10800.0
+
+        assert "--preset" in ont_b2.argv and ont_b2.argv[ont_b2.argv.index("--preset") + 1] == "ont"
+        assert [sh.contig for sh in ont_b2.contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
+        for sh in ont_b2.contig_shards:
+            assert _is_long_read_or_non_illumina_wgs_invocation(sh) is True
+            assert _resolve_shard_timeout_sec(sh) == 72000.0
+
+    # (b) HPC-8a HiFi un-preseted Arm_B1 keeps 24 contigs, capped at 10800s; Arm_B2 (--preset hifi) keeps 72000s
+    hifi_b1 = invs_by_ds_arm[("HPC-8a", "Arm_B1")]
+    hifi_b2 = invs_by_ds_arm[("HPC-8a", "Arm_B2")]
+    assert len(hifi_b1.contig_shards) == 24
+    for sh in hifi_b1.contig_shards:
+        assert _is_long_read_or_non_illumina_wgs_invocation(sh) is False
+        assert _resolve_shard_timeout_sec(sh) == 10800.0
+    for sh in hifi_b2.contig_shards:
+        assert _is_long_read_or_non_illumina_wgs_invocation(sh) is True
+        assert _resolve_shard_timeout_sec(sh) == 72000.0
+
+    # (c) C03-D4 Illumina WGS Arm_B1 keeps 24 contigs and 14400s short-read timeout
+    ilmn_b1 = invs_by_ds_arm[("C03-D4", "Arm_B1")]
+    assert len(ilmn_b1.contig_shards) == 24
+    assert all(_resolve_shard_timeout_sec(sh) == 14400.0 for sh in ilmn_b1.contig_shards)
+
+    # (d) Non-Illumina short-read WGS (Ultima C11-D2, Axelios C08-D1, PacBio Onso C11-D1) keep 72000s EVEN on un-preseted Arm_B1!
+    for non_ilmn_ds, non_ilmn_item in (
+        ("C11-D2", "P9_C11D2_HG008_Ultima_T_157x"),
+        ("C08-D1", "P8_C08D1_HG008_Axelios1_T_119X"),
+        ("C11-D1", "P8_C11D1_HG008_Onso_T_136x"),
+    ):
+        non_ilmn_b1 = ArmInvocation(
+            arm_id="Arm_B1",
+            dataset_id=non_ilmn_ds,
+            item_id=non_ilmn_item,
+            argv=[
+                "vardictrust",
+                "-G",
+                "ref.fa",
+                "-b",
+                f"{non_ilmn_item}.cram",
+                "-N",
+                "SM",
+                "--compat=off",
+                "-R",
+                "chr1:1-100000",
+                "--output",
+                "o.vcf.gz",
+                "--stats-json",
+                "s.json",
+                "--tbi",
+            ],
+            out_path=oci_tmp_dir / f"{non_ilmn_item}.Arm_B1.vcf.gz",
+            stats_json_path=oci_tmp_dir / f"{non_ilmn_item}.Arm_B1.stats.json",
+            expected_unsupported=False,
+            mode="somatic",
+            ref_fasta_id="GRCh38.d1.vd1",
+            notes="Un-preseted Arm_B1 on non-Illumina WGS",
+            contig="chr1",
+        )
+        assert _is_long_read_or_non_illumina_wgs_invocation(non_ilmn_b1) is True
+        assert _resolve_shard_timeout_sec(non_ilmn_b1) == 72000.0
+
+    # Preseted Arm_B1 (--preset ont / --preset hifi) also keeps 72000s
+    preseted_b1 = ArmInvocation(
+        arm_id="Arm_B1",
+        dataset_id="HPC-9b",
+        item_id="P7_HPC9b_Hs578_Tumor_ONT",
+        argv=[
+            "vardictrust",
+            "-G",
+            "ref.fa",
+            "-b",
+            "ont.cram",
+            "-N",
+            "SM",
+            "--preset",
+            "ont",
+            "-R",
+            "chr4:1-100000",
+            "--output",
+            "o.vcf.gz",
+            "--stats-json",
+            "s.json",
+            "--tbi",
+        ],
+        out_path=oci_tmp_dir / "preseted_b1.vcf.gz",
+        stats_json_path=oci_tmp_dir / "preseted_b1.stats.json",
+        expected_unsupported=False,
+        mode="somatic",
+        ref_fasta_id="GRCh38.d1.vd1",
+        notes="Preseted ONT Arm_B1",
+        contig="chr4",
+    )
+    assert _is_long_read_or_non_illumina_wgs_invocation(preseted_b1) is True
+    assert _resolve_shard_timeout_sec(preseted_b1) == 72000.0
+
+    # GRCh37 / hs37d5 stratum3 scoping uses ('1', '21', '22')
+    b37_shards = tuple(
+        ArmInvocation(
+            arm_id="Arm_B1",
+            dataset_id="CUSTOM_ONT_B37",
+            item_id="ont_b37",
+            argv=["vardictrust", "--compat=off", "--output", f"{c}.vcf.gz", "--stats-json", f"{c}.json"],
+            out_path=oci_tmp_dir / f"{c}.vcf.gz",
+            stats_json_path=oci_tmp_dir / f"{c}.json",
+            expected_unsupported=False,
+            mode="simple",
+            ref_fasta_id="hs37d5",
+            notes="b37",
+            contig=c,
+        )
+        for c in (*(str(i) for i in range(1, 23)), "X", "Y")
+    )
+    b37_parent = ArmInvocation(
+        arm_id="Arm_B1",
+        dataset_id="CUSTOM_ONT_B37",
+        item_id="ont_b37",
+        argv=["vardictrust", "--compat=off", "--output", "all.vcf.gz", "--stats-json", "all.json"],
+        out_path=oci_tmp_dir / "all.vcf.gz",
+        stats_json_path=oci_tmp_dir / "all.json",
+        expected_unsupported=False,
+        mode="simple",
+        ref_fasta_id="hs37d5",
+        notes="b37",
+        contig_shards=b37_shards,
+    )
+    scoped_b37 = _scope_invocation_to_stratum3(b37_parent)
+    assert [sh.contig for sh in scoped_b37.contig_shards] == ["1", "21", "22"]
+
+    # (e) Partial 3-shard progress (chr1..chr3 done, chr4 stuck at 0B like w05_p7) STILL scopes to 3-contig stratum;
+    #     full 24-shard completion on disk (like completed P4b/P5a/P10b) preserves all 24 shards!
+    hpc9b_item_id = invs_by_ds_arm[("HPC-9b", "Arm_B1")].item_id
+    calls_9b = plan_p7.calls_dir / "HPC-9b"
+    stats_9b = plan_p7.stats_dir / "HPC-9b"
+    for done_ctg in ("chr1", "chr2", "chr3"):
+        _write_real_golden_vcf_gz(
+            calls_9b / f"{hpc9b_item_id}.Arm_B1.shard_{done_ctg}.vcf.gz",
+            max_records=0,
+            chrom_override="chr1",
+        )
+        st_p = stats_9b / f"{hpc9b_item_id}.Arm_B1.shard_{done_ctg}.stats.json"
+        st_p.parent.mkdir(parents=True, exist_ok=True)
+        st_p.write_text('{"cpu_seconds": 1.0, "exceptions_caught": 0}\n', encoding="utf-8")
+    # Simulate 0-byte stuck chr4
+    (calls_9b / f"{hpc9b_item_id}.Arm_B1.shard_chr4.vcf.gz").write_bytes(b"")
+
+    plan_partial_w05 = build_colocated_pod_execution_plan(
+        "P7",
+        manifest_path=p7_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1",),
+    )
+    b1_partial = next(i for i in plan_partial_w05.arm_invocations if i.dataset_id == "HPC-9b")
+    assert [sh.contig for sh in b1_partial.contig_shards] == ["chr1", "chr21", "chr22"]
+
+    # Now complete all 24 shards on disk -> must preserve all 24 shards (completed P4b/P5a/P10b compatibility)
+    for ctg in GRCH38_PRIMARY_CONTIGS:
+        sh_v = calls_9b / f"{hpc9b_item_id}.Arm_B1.shard_{ctg}.vcf.gz"
+        sh_s = stats_9b / f"{hpc9b_item_id}.Arm_B1.shard_{ctg}.stats.json"
+        if not sh_v.is_file() or sh_v.stat().st_size == 0:
+            _write_real_golden_vcf_gz(sh_v, max_records=0, chrom_override="chr1")
+        sh_s.write_text('{"cpu_seconds": 1.0, "exceptions_caught": 0}\n', encoding="utf-8")
+
+    plan_done24 = build_colocated_pod_execution_plan(
+        "P7",
+        manifest_path=p7_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1",),
+    )
+    b1_done24 = next(i for i in plan_done24.arm_invocations if i.dataset_id == "HPC-9b")
+    assert [sh.contig for sh in b1_done24.contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
+
+
+def test_p6a_compute_pod_partial_cohort_resilience_runs_hifi_and_ont_and_recovers_later(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify Task 2 (`compute-pod --pod P6a` partial-cohort resilience):
+    1. When `P6_C03D3_COLO829T_ERR2752450` fails `fasterq-dump` in `run_conveyor_worker` (`failed=1`)
+       while 5/6 items (`COLO829R` normal + `C15-D4` HiFi T/N + `C16-D4` ONT T/N) are staged on disk,
+       `run_pod_compute_and_harvest_live` does NOT crash: it skips ONLY unready `C03-D3` across
+       Plane 1 arms, unseen SoC `chr22` canary + phase 2, Plane 1 evaluation, and G1-G4 harvest,
+       executes `C15-D4` & `C16-D4` end-to-end, records `PARTIAL_MATERIALIZATION` + `COMPLETED` +
+       `HARVESTED`, and hits `RESUME-SKIP` while `C03-D3` remains missing.
+    2. If `P6_C03D3_COLO829T_ERR2752450` is later materialized on disk, re-running automatically
+       detects the newly staged item and completes `C03-D3` incrementally.
+    """
+    import lib.oci_colocated_orchestrator as orch
+
+    p6a_mf = oci_tmp_dir / "p6a_partial_compute.json"
+    p6a_obj = _write_verbatim_manifest_slice(
+        p6a_mf,
+        {
+            "P6_C03D3_COLO829T_ERR2752450",
+            "P6_C03D3_COLO829R_ERR2752449",
+            "P6_C15D4_COLO829_Revio_HiFi_T",
+            "P6_C15D4_COLO829_Revio_HiFi_N",
+            "P6_C16D4_COLO829_ONT_SUP_T_PAU59949",
+            "P6_C16D4_COLO829_ONT_SUP_N_PAU59807",
+        },
+    )
+    prestage = oci_tmp_dir / "prestage"
+    ref_dst = prestage / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    Path(f"{ref_dst}.sdf").mkdir(parents=True, exist_ok=True)
+
+    # Pre-stage 5/6 real CRAM slices, leaving P6_C03D3_COLO829T_ERR2752450 missing on disk
+    for it in p6a_obj["items"]:
+        if it["id"] == "P6_C03D3_COLO829T_ERR2752450":
+            continue
+        _write_real_colo829_cram31_slice(prestage / str(it["dest"]), ref_fa=ref_dst)
+
+    monkeypatch.setattr(
+        cohort_stager,
+        "run_conveyor_worker",
+        lambda **_kw: {"state": "COMPLETED_WITH_FAILURES", "completed": 0, "skipped": 5, "failed": 1},
+    )
+
+    harvested_case_ids: list[list[str]] = []
+
+    def fake_harvest(pod_id, cache_dir, *, cases, out_dir=None, ledger=None, vardictrust_bin=None, strict=True):
+        for c in cases:
+            assert c.source_bam.is_file(), f"Harvest received missing alignment {c.source_bam}"
+        harvested_case_ids.append([c.case_id for c in cases])
+        out_p = Path(out_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        mf_p = out_p / "harvest_manifest.json"
+        mf_p.write_text("{}\n", encoding="utf-8")
+        return HarvestManifest(
+            pod_id=pod_id,
+            manifest_path=mf_p,
+            harvest_dir=out_p,
+            artifacts=[],
+            slice_equivalence_results={},
+            switch50_results={},
+            switch49_results={},
+            closure_stats={c.case_id: {"seed_reads": 42, "closed_reads": 42} for c in cases},
+            all_gates_passed=True,
+            marked_harvested=True,
+            created_utc="2026-12-22T00:00:00Z",
+        )
+
+    monkeypatch.setattr(orch, "harvest_pod_goldens_and_fixtures", fake_harvest)
+
+    executed_units: list[tuple[str, str, str]] = []
+
+    def fake_runner(inv) -> int:
+        executed_units.append((inv.dataset_id, inv.arm_id, inv.item_id))
+        if inv.arm_id == "Arm_SoC_clairs":
+            od = Path(inv.argv[inv.argv.index("--output_dir") + 1])
+            od.mkdir(parents=True, exist_ok=True)
+            _write_real_golden_vcf_gz(od / "output.vcf.gz", max_records=2, chrom_override="chr1")
+        else:
+            _write_real_golden_vcf_gz(
+                inv.out_path,
+                max_records=2 if inv.contig in ("chr1", None) else 0,
+                chrom_override="chr1",
+            )
+            inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+            inv.stats_json_path.write_text(
+                '{"cpu_seconds": 0.5, "wall_seconds": 0.25, "exceptions_caught": 0}\n',
+                encoding="utf-8",
+            )
+        return 0
+
+    plan_p6a = build_colocated_pod_execution_plan(
+        "P6a",
+        manifest_path=p6a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=True,
+        arms_filter=("Arm_B1", "Arm_SoC"),
+        unseen_soc_mode="auto-canary",
+    )
+    # C16-D4 ONT Arm_B1 in P6a is ALSO scoped to 3-contig stratum!
+    c16_b1 = next(i for i in plan_p6a.arm_invocations if i.dataset_id == "C16-D4" and i.arm_id == "Arm_B1")
+    assert [sh.contig for sh in c16_b1.contig_shards] == ["chr1", "chr21", "chr22"]
+
+    ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "p6a_partial_ledger.jsonl")
+    res = run_pod_compute_and_harvest_live(
+        plan_p6a,
+        ledger=ledger,
+        dry_run=False,
+        arm_runner=fake_runner,
+        spend_ledger=OciSpendLedger(oci_tmp_dir / "logs" / "p6a_spend.jsonl"),
+    )
+
+    assert res["partial_materialization"] is True
+    assert res["missing_item_ids"] == ["P6_C03D3_COLO829T_ERR2752450"]
+    assert sorted(res["ready_cohorts"]) == ["C15-D4", "C16-D4"]
+    assert res["missing_cohorts"] == ["C03-D3"]
+    assert res["completed_recorded"] is True
+    assert res["harvested_recorded"] is True
+
+    # Zero C03-D3 invocations ran (neither Plane 1 nor unseen SoC canary/phase2), while C15-D4 & C16-D4 ran!
+    ran_datasets = {ds for ds, _arm, _it in executed_units}
+    assert ran_datasets == {"C15-D4", "C16-D4"}
+    assert {r["dataset_id"] for r in res["evaluation_receipts"]} == {"C15-D4", "C16-D4"}
+    assert len(harvested_case_ids) == 1
+    assert "P6_C03D3_COLO829T_ERR2752450" not in harvested_case_ids[0]
+    assert any(e.get("phase") == "PARTIAL_MATERIALIZATION" for e in ledger.load_entries())
+
+    # If P6_C03D3_COLO829T_ERR2752450 is later staged on disk, _plan_has_newly_materialized_items triggers recovery!
+    summary_p = orch._resolve_plane1_summary_path(plan_p6a)
+    assert orch._plan_has_newly_materialized_items(plan_p6a, summary_p, prestage) is False
+    colo_t_item = next(it for it in p6a_obj["items"] if it["id"] == "P6_C03D3_COLO829T_ERR2752450")
+    _write_real_colo829_cram31_slice(prestage / str(colo_t_item["dest"]), ref_fa=ref_dst)
+    assert orch._plan_has_newly_materialized_items(plan_p6a, summary_p, prestage) is True
+
 
 
 

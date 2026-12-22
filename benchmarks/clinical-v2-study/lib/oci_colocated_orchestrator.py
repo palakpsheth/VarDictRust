@@ -35,6 +35,7 @@ import gzip
 import hashlib
 import ipaddress
 import json
+import logging
 import math
 import os
 from pathlib import Path, PurePosixPath
@@ -92,6 +93,7 @@ from lib.cohort_stager import (  # noqa: E402
     CohortRow,
     DriveArchiveMode,
     VALID_DRIVE_ARCHIVE_MODES,
+    assess_pod_cohort_readiness,
     compute_pod_peak_bytes,
     evict_pod,
     is_pod_completed_and_harvested,
@@ -190,6 +192,7 @@ UNSEEN_SOC_CALLERS: tuple[str, ...] = ("DeepSomatic:v1.11.0", "ClairS:v0.4.1")
 ALL_CLAIM_IDS: tuple[str, ...] = tuple(f"C{i:02d}" for i in range(1, 19))
 
 _CONFUSION_RATCHET = load_harness_module("confusion_ratchet")
+_LOGGER = logging.getLogger(__name__)
 
 _OCI_VCN_NETWORK = ipaddress.ip_network("10.42.0.0/16")
 
@@ -1965,20 +1968,42 @@ def _can_dedup_arm_b2_cal_from_b2(b2_inv: ArmInvocation, cal_inv: ArmInvocation)
     return True
 
 
-def _are_all_gateg_24_shards_complete_on_disk(gateg_inv: ArmInvocation) -> bool:
-    """Return True iff all 24 `Arm_B1_gateG` contig shards (or their 24-shard merge) are complete on disk."""
-    if len(gateg_inv.contig_shards) < 24:
+def _are_all_24_shards_complete_on_disk(inv: ArmInvocation) -> bool:
+    """Return True iff all 24 WGS contig shards (or their 24-shard merge) already exist on disk."""
+    if len(inv.contig_shards) < 24:
         return False
-    if all(_is_arm_invocation_complete(sh) for sh in gateg_inv.contig_shards):
+    if all(
+        (_is_arm_invocation_complete(sh) or _is_arm_invocation_timed_out(sh))
+        for sh in inv.contig_shards
+    ) and any(_is_arm_invocation_complete(sh) for sh in inv.contig_shards):
         return True
-    if _is_arm_invocation_complete(gateg_inv):
+    if _is_arm_invocation_complete(inv):
         try:
-            st_obj = json.loads(gateg_inv.stats_json_path.read_text(encoding="utf-8"))
-            if isinstance(st_obj, Mapping) and int(st_obj.get("shard_count") or 0) >= len(gateg_inv.contig_shards):
+            st_obj = json.loads(inv.stats_json_path.read_text(encoding="utf-8"))
+            if isinstance(st_obj, Mapping) and int(st_obj.get("shard_count") or 0) >= len(inv.contig_shards):
                 return True
         except (OSError, ValueError, TypeError):
             pass
     return False
+
+
+_are_all_gateg_24_shards_complete_on_disk = _are_all_24_shards_complete_on_disk
+
+
+def _scope_invocation_to_stratum3(inv: ArmInvocation) -> ArmInvocation:
+    """Scope a 24-contig WGS invocation to the 3 span-matched stratum contigs (`chr1,chr21,chr22` / `1,21,22`)."""
+    stratum3 = set(
+        HS37D5_STRATUM_3_CONTIGS if is_grch37_ref(inv.ref_fasta_id) else GRCH38_STRATUM_3_CONTIGS
+    )
+    scoped_shards = tuple(sh for sh in inv.contig_shards if sh.contig in stratum3)
+    if len(scoped_shards) == 3:
+        ctg_csv = ",".join(sh.contig for sh in scoped_shards if sh.contig)
+        return dataclasses.replace(
+            inv,
+            contig_shards=scoped_shards,
+            notes=f"{inv.notes} [stratum3={ctg_csv}]",
+        )
+    return inv
 
 
 def _optimize_cohort_arm_invocations(
@@ -1987,13 +2012,17 @@ def _optimize_cohort_arm_invocations(
 ) -> tuple[list[ArmInvocation], dict[tuple[str, str], tuple[str, ...]]]:
     """
     Apply study-wide Plane-1 runtime optimizations to `cohort_invs`:
-      1. Fix 3: On WGS cohorts with 24-contig calling, scope `Arm_B1_gateG` to the 3 span-matched
-         stratum contigs (`chr1,chr21,chr22` / `1,21,22`) UNLESS all 24 `Arm_B1_gateG` shards are
-         already complete on disk.
-      2. Fix 2: Whenever `Arm_B2_cal` has normalized non-output CLI flags identical to `Arm_B2`
-         (and `Arm_B2` is present in the same plan), collapse `Arm_B2_cal` to zero shard runs
-         marked `[deduped_from_arm=Arm_B2]` so `run_pod_compute_and_harvest_live` materializes its
-         `.vcf.gz`, `.tbi`/`.csi`, and `.stats.json` directly from `Arm_B2`.
+      1a. Un-preseted ONT `Arm_B1`: On ONT/nanopore WGS cohorts where `--preset ont` is NOT
+          in `inv.argv`, scope `Arm_B1` to the 3 span-matched stratum contigs
+          (`chr1,chr21,chr22` / `1,21,22`) UNLESS all 24 shards already exist on disk
+          (preserving completed `P4b`/`P5a`/`P10b`).
+      1b. Fix 3: On WGS cohorts with 24-contig calling, scope `Arm_B1_gateG` to the 3 span-matched
+          stratum contigs (`chr1,chr21,chr22` / `1,21,22`) UNLESS all 24 `Arm_B1_gateG` shards are
+          already complete on disk.
+      2.  Fix 2: Whenever `Arm_B2_cal` has normalized non-output CLI flags identical to `Arm_B2`
+          (and `Arm_B2` is present in the same plan), collapse `Arm_B2_cal` to zero shard runs
+          marked `[deduped_from_arm=Arm_B2]` so `run_pod_compute_and_harvest_live` materializes its
+          `.vcf.gz`, `.tbi`/`.csi`, and `.stats.json` directly from `Arm_B2`.
     Returns `(optimized_invocations, inherited_shard_contigs_by_item_and_arm)`.
     """
     is_wgs = cohort.library_prep in WGS_LIBRARY_PREPS
@@ -2007,6 +2036,17 @@ def _optimize_cohort_arm_invocations(
     for inv in cohort_invs:
         amap = by_item.get(inv.item_id, {})
 
+        # Un-preseted Arm_B1 on ONT/nanopore WGS: scope to 3-contig stratum unless 24 shards already on disk
+        if (
+            is_wgs
+            and inv.arm_id == "Arm_B1"
+            and len(inv.contig_shards) >= 24
+            and _extract_invocation_preset(inv.argv) != "ont"
+            and _is_ont_wgs_invocation(inv, cohort=cohort)
+            and not _are_all_24_shards_complete_on_disk(inv)
+        ):
+            inv = _scope_invocation_to_stratum3(inv)
+
         # Fix 3: Scope 24-contig WGS Arm_B1_gateG to 3-contig span-matched stratum unless 24 shards already done
         if (
             is_wgs
@@ -2015,17 +2055,7 @@ def _optimize_cohort_arm_invocations(
             and ("Arm_B1" not in amap or len(amap["Arm_B1"].contig_shards) >= 24)
             and not _are_all_gateg_24_shards_complete_on_disk(inv)
         ):
-            stratum3 = set(
-                HS37D5_STRATUM_3_CONTIGS if is_grch37_ref(inv.ref_fasta_id) else GRCH38_STRATUM_3_CONTIGS
-            )
-            scoped_shards = tuple(sh for sh in inv.contig_shards if sh.contig in stratum3)
-            if len(scoped_shards) == 3:
-                ctg_csv = ",".join(sh.contig for sh in scoped_shards if sh.contig)
-                inv = dataclasses.replace(
-                    inv,
-                    contig_shards=scoped_shards,
-                    notes=f"{inv.notes} [stratum3={ctg_csv}]",
-                )
+            inv = _scope_invocation_to_stratum3(inv)
 
         # Fix 2: Collapse Arm_B2_cal when identical to Arm_B2 in the same plan
         if inv.arm_id == "Arm_B2_cal" and "Arm_B2" in amap:
@@ -2280,11 +2310,21 @@ def build_colocated_pod_execution_plan(
                 )
             if cohort is not None:
                 primary_id = soc_inv.item_id.split("_vs_", 1)[0]
+                normal_id = soc_inv.item_id.split("_vs_", 1)[1] if "_vs_" in soc_inv.item_id else ""
                 unit_item = next((it for it in all_items if str(it.get("id") or "") == primary_id), {})
+                norm_item = next(
+                    (it for it in all_items if normal_id and str(it.get("id") or "") == normal_id),
+                    {},
+                )
                 aln_p = (
                     _resolve_dest_under_prestage(str(unit_item["dest"]), prestage_dir)
                     if unit_item.get("dest")
                     else prestage_dir / "missing.cram"
+                )
+                norm_p = (
+                    _resolve_dest_under_prestage(str(norm_item["dest"]), prestage_dir)
+                    if norm_item.get("dest")
+                    else None
                 )
                 ref_cfg = remapped_refs.get(soc_inv.ref_fasta_id) or {}
                 ref_fa = Path(
@@ -2299,7 +2339,7 @@ def build_colocated_pod_execution_plan(
                     "item_id": soc_inv.item_id,
                     "cohort": cohort,
                     "alignment_path": aln_p,
-                    "normal_alignment_path": None,
+                    "normal_alignment_path": norm_p,
                     "ref_fasta_id": soc_inv.ref_fasta_id,
                     "ref_fasta_path": ref_fa,
                     "rtg_sdf_dir": Path(f"{ref_fa}.sdf"),
@@ -2445,20 +2485,44 @@ def _derive_harvest_window_for_item(
     return chrom, 1_000_000, 1_150_000
 
 
+def _is_staged_alignment_ready(path: Path) -> bool:
+    """Return True iff `path` exists on disk as a valid symlink target or non-empty file."""
+    try:
+        if path.is_symlink():
+            return path.exists()
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def _derive_default_harvest_cases(
     plan: ColocatedPodExecutionPlan,
     *,
     max_items_per_dataset: int = 2,
+    require_staged: bool = False,
 ) -> list[HarvestCase]:
     """Derive deterministic G1-G4 HarvestCase entries from item `bed_path` or non-empty `idxstats` contigs."""
     _, prestage_dir = resolve_cache_paths(plan.cache_dir)
+    aln_items = [
+        (it, _resolve_dest_under_prestage(str(it["dest"]), prestage_dir))
+        for it in plan.pod_items
+        if str(it.get("dest") or "").endswith((".cram", ".bam"))
+    ]
+    filter_to_staged = require_staged or any(_is_staged_alignment_ready(p) for _it, p in aln_items)
+
     cases: list[HarvestCase] = []
     seen_per_group: dict[tuple[str, bool], int] = {}
     eff_threads = min(8, max(2, os.cpu_count() or 2))
-    for it in plan.pod_items:
-        dest_s = str(it.get("dest") or "")
-        if not dest_s.endswith((".cram", ".bam")):
+    for it, aln_path in aln_items:
+        if filter_to_staged and not _is_staged_alignment_ready(aln_path):
+            _LOGGER.warning(
+                "Pod %s G1-G4 harvest skipping missing/unstaged alignment item %s (%s)",
+                plan.pod_id,
+                it.get("id"),
+                aln_path,
+            )
             continue
+        dest_s = str(it.get("dest") or "")
         ds_id = str(it.get("dataset_id") or "")
         raw_bed = it.get("bed_path")
         raw_id_orig = str(it.get("id") or "")
@@ -2470,7 +2534,6 @@ def _derive_default_harvest_cases(
         if max_items_per_dataset > 0 and seen_per_group.get(gkey, 0) >= max_items_per_dataset:
             continue
         seen_per_group[gkey] = seen_per_group.get(gkey, 0) + 1
-        aln_path = _resolve_dest_under_prestage(dest_s, prestage_dir)
         ref_id = str(it.get("ref_fasta_id") or "GRCh38.d1.vd1")
         ref_cfg = plan.remapped_references.get(ref_id) or {}
         ref_fa = Path(str(ref_cfg.get("fasta_path") or (prestage_dir / "static" / "ref" / "GRCh38.d1.vd1.fa")))
@@ -2508,6 +2571,7 @@ def _derive_default_harvest_cases(
 
 
 _ARM_A_SHARD_TIMEOUT_SEC: float = 14400.0
+_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC: float = 10800.0
 _NON_WGS_SHARD_TIMEOUT_SEC: float = 36000.0
 _SHORT_READ_WGS_SHARD_TIMEOUT_SEC: float = 14400.0
 _LONG_READ_WGS_SHARD_TIMEOUT_SEC: float = 72000.0
@@ -2515,6 +2579,7 @@ _WGS_SHARD_TIMEOUT_SEC: float = _LONG_READ_WGS_SHARD_TIMEOUT_SEC
 _MODERN_SHARD_TIMEOUT_SEC: float = _WGS_SHARD_TIMEOUT_SEC
 _SHARD_TIMEOUT_EXIT_CODE: int = 124
 _WGS_DATASET_CLASSIFICATION_CACHE: tuple[frozenset[str], frozenset[str]] | None = None
+_WGS_CHEMISTRY_CLASSIFICATION_CACHE: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
 _NON_WGS_PRESETS: frozenset[str] = frozenset(
     {"wes", "amplicon", "ctdna", "umi-duplex", "crispr", "rna"}
 )
@@ -2524,10 +2589,38 @@ _NON_WGS_KEYWORD_RE = re.compile(
     r"(?:^|[^a-z0-9])(panel|amplicon|wes|exome|ctdna|crispr|rna|capture)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
-_LONG_READ_OR_NON_ILLUMINA_WGS_RE = re.compile(
-    r"(?:^|[^a-z0-9])(ont|nanopore|hifi|pacbio|revio|ultima|ug[0-9]*|axelios[0-9]*|onso)(?:$|[^a-z0-9])",
+_ONT_WGS_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(ont|clinont|nanopore)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
+_HIFI_WGS_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(hifi|revio)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_PACBIO_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])pacbio(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_ONSO_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])onso(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_LONG_READ_OR_NON_ILLUMINA_WGS_RE = re.compile(
+    r"(?:^|[^a-z0-9])(ont|clinont|nanopore|hifi|pacbio|revio|ultima|ug[0-9]*|axelios[0-9]*|onso)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _extract_invocation_preset(argv: Sequence[str] | None) -> str | None:
+    """Return normalized `--preset` value from `argv`, or None when `--preset` is absent."""
+    toks = argv or ()
+    for idx, tok in enumerate(toks):
+        s = str(tok)
+        if s == "--preset" and idx + 1 < len(toks):
+            return str(toks[idx + 1]).strip().lower().replace("_", "-")
+        if s.startswith("--preset="):
+            return s.split("=", 1)[1].strip().lower().replace("_", "-")
+    return None
 
 
 def _get_wgs_dataset_classification() -> tuple[frozenset[str], frozenset[str]]:
@@ -2547,6 +2640,44 @@ def _get_wgs_dataset_classification() -> tuple[frozenset[str], frozenset[str]]:
     non_wgs_ids -= wgs_ids
     _WGS_DATASET_CLASSIFICATION_CACHE = (frozenset(wgs_ids), frozenset(non_wgs_ids))
     return _WGS_DATASET_CLASSIFICATION_CACHE
+
+
+def _get_chemistry_wgs_datasets() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return cached `(ont_wgs_ids, hifi_wgs_ids, non_illumina_sr_wgs_ids)` from claims_72_matrix.tsv."""
+    global _WGS_CHEMISTRY_CLASSIFICATION_CACHE
+    if _WGS_CHEMISTRY_CLASSIFICATION_CACHE is not None:
+        return _WGS_CHEMISTRY_CLASSIFICATION_CACHE
+    ont_ids: set[str] = set()
+    hifi_ids: set[str] = set()
+    non_ilmn_sr_ids: set[str] = set()
+    try:
+        rows = load_claims_matrix(DEFAULT_CLAIMS_MATRIX)
+        mds_rows: dict[str, list[CohortRow]] = {}
+        for cohort in rows:
+            if cohort.manifest_dataset_id:
+                mds_rows.setdefault(cohort.manifest_dataset_id, []).append(cohort)
+            if cohort.library_prep not in WGS_LIBRARY_PREPS:
+                continue
+            chem = cohort.sequencer_chemistry.upper()
+            if cohort.library_prep == "ONT_LSK114_UL" or "ONT" in chem:
+                ont_ids.add(cohort.dataset_id)
+            elif cohort.library_prep == "HIFI_SMRTBELL" or "HIFI" in chem:
+                hifi_ids.add(cohort.dataset_id)
+            elif chem in ("ULTIMA_UG100_PPMSEQ", "ROCHE_AXELIOS", "PACBIO_ONSO_SBB"):
+                non_ilmn_sr_ids.add(cohort.dataset_id)
+        for mds, group in mds_rows.items():
+            if group and all(r.dataset_id in ont_ids for r in group):
+                ont_ids.add(mds)
+            elif group and all(r.dataset_id in hifi_ids for r in group):
+                hifi_ids.add(mds)
+    except Exception:
+        pass
+    _WGS_CHEMISTRY_CLASSIFICATION_CACHE = (
+        frozenset(ont_ids),
+        frozenset(hifi_ids),
+        frozenset(non_ilmn_sr_ids),
+    )
+    return _WGS_CHEMISTRY_CLASSIFICATION_CACHE
 
 
 def _is_wgs_arm_invocation(inv: ArmInvocation) -> bool:
@@ -2570,19 +2701,12 @@ def _is_wgs_arm_invocation(inv: ArmInvocation) -> bool:
     if ds_id in non_wgs_ids:
         return False
 
-    for idx, tok in enumerate(argv):
-        s = str(tok)
-        preset_val: str | None = None
-        if s == "--preset" and idx + 1 < len(argv):
-            preset_val = str(argv[idx + 1])
-        elif s.startswith("--preset="):
-            preset_val = s.split("=", 1)[1]
-        if preset_val is not None:
-            norm_p = preset_val.strip().lower().replace("_", "-")
-            if norm_p in _NON_WGS_PRESETS:
-                return False
-            if norm_p in _WGS_ONLY_PRESETS:
-                return True
+    norm_p = _extract_invocation_preset(argv)
+    if norm_p is not None:
+        if norm_p in _NON_WGS_PRESETS:
+            return False
+        if norm_p in _WGS_ONLY_PRESETS:
+            return True
 
     haystack = f"{ds_id} {inv.item_id} {inv.notes}"
     if "wgs" not in haystack.lower() and _NON_WGS_KEYWORD_RE.search(haystack):
@@ -2590,25 +2714,9 @@ def _is_wgs_arm_invocation(inv: ArmInvocation) -> bool:
     return True
 
 
-def _is_long_read_or_non_illumina_wgs_invocation(inv: ArmInvocation) -> bool:
-    """
-    Return True when a WGS shard belongs to a long-read or non-Illumina high-cost
-    chemistry (`ONT`, `HiFi`/`PacBio`/`Revio`, `Ultima`, `Axelios`, `Onso`) that
-    legitimately needs the 72000s (20h) per-shard ceiling, vs short-read Illumina WGS
-    (14400s / 4h, preventing 20h stalls on the known v1.3 `C03-D1 chr2:32,916,253`
-    collapsed-satellite re-scan storm).
-    """
+def _invocation_chemistry_haystack(inv: ArmInvocation) -> str:
     argv = inv.argv or []
-    for idx, tok in enumerate(argv):
-        s = str(tok)
-        preset_val: str | None = None
-        if s == "--preset" and idx + 1 < len(argv):
-            preset_val = str(argv[idx + 1])
-        elif s.startswith("--preset="):
-            preset_val = s.split("=", 1)[1]
-        if preset_val is not None and preset_val.strip().lower().replace("_", "-") in _LONG_READ_PRESETS:
-            return True
-    haystack = " ".join(
+    return " ".join(
         [
             str(inv.dataset_id or ""),
             str(inv.item_id or ""),
@@ -2616,14 +2724,93 @@ def _is_long_read_or_non_illumina_wgs_invocation(inv: ArmInvocation) -> bool:
             " ".join(str(t) for t in argv if not str(t).startswith("-")),
         ]
     )
-    return bool(_LONG_READ_OR_NON_ILLUMINA_WGS_RE.search(haystack))
+
+
+def _is_ont_wgs_invocation(inv: ArmInvocation, *, cohort: CohortRow | None = None) -> bool:
+    """Return True iff `inv` targets an ONT/nanopore WGS dataset."""
+    if cohort is not None:
+        if cohort.library_prep not in WGS_LIBRARY_PREPS:
+            return False
+        if cohort.library_prep == "ONT_LSK114_UL" or "ONT" in cohort.sequencer_chemistry.upper():
+            return True
+    elif not _is_wgs_arm_invocation(inv):
+        return False
+
+    preset_val = _extract_invocation_preset(inv.argv)
+    if preset_val == "ont":
+        return True
+    if preset_val == "hifi":
+        return False
+
+    ont_ids, hifi_ids, non_ilmn_sr_ids = _get_chemistry_wgs_datasets()
+    ds_id = str(inv.dataset_id or "").strip()
+    if ds_id in ont_ids:
+        return True
+    if ds_id in hifi_ids or ds_id in non_ilmn_sr_ids:
+        return False
+
+    return bool(_ONT_WGS_TOKEN_RE.search(_invocation_chemistry_haystack(inv)))
+
+
+def _is_ont_or_hifi_long_read_wgs_invocation(inv: ArmInvocation) -> bool:
+    """Return True iff `inv` targets an ONT or HiFi long-read WGS dataset (excluding Onso/Ultima/Axelios)."""
+    if _is_ont_wgs_invocation(inv):
+        return True
+    if not _is_wgs_arm_invocation(inv):
+        return False
+    preset_val = _extract_invocation_preset(inv.argv)
+    if preset_val in _LONG_READ_PRESETS:
+        return True
+
+    _ont_ids, hifi_ids, non_ilmn_sr_ids = _get_chemistry_wgs_datasets()
+    ds_id = str(inv.dataset_id or "").strip()
+    if ds_id in non_ilmn_sr_ids:
+        return False
+    if ds_id in hifi_ids:
+        return True
+
+    haystack = _invocation_chemistry_haystack(inv)
+    if _ONSO_TOKEN_RE.search(haystack):
+        return False
+    return bool(_HIFI_WGS_TOKEN_RE.search(haystack) or _PACBIO_TOKEN_RE.search(haystack))
+
+
+def _is_unpreseted_long_read_arm_b1_invocation(inv: ArmInvocation) -> bool:
+    """Return True iff `inv` is an un-preseted `Arm_B1` (no `--preset` flag) on ONT or HiFi WGS."""
+    return (
+        inv.arm_id == "Arm_B1"
+        and _extract_invocation_preset(inv.argv) is None
+        and _is_ont_or_hifi_long_read_wgs_invocation(inv)
+    )
+
+
+def _is_long_read_or_non_illumina_wgs_invocation(inv: ArmInvocation) -> bool:
+    """
+    Return True when a WGS shard belongs to a `--preset hifi|ont` long-read invocation
+    (or long-read sub-arm) or non-Illumina high-cost chemistry (`Ultima`, `Axelios`, `Onso`)
+    that legitimately needs the 72000s (20h) per-shard ceiling, EXCEPT un-preseted `Arm_B1`
+    on ONT/HiFi (no `--preset` flag), which returns False and is capped at 10800s (3h) so
+    collapsed-repeat re-scans on un-preseted long reads never burn 20h.
+    """
+    if _is_unpreseted_long_read_arm_b1_invocation(inv):
+        return False
+    preset_val = _extract_invocation_preset(inv.argv)
+    if preset_val in _LONG_READ_PRESETS:
+        return True
+    ont_ids, hifi_ids, non_ilmn_sr_ids = _get_chemistry_wgs_datasets()
+    ds_id = str(inv.dataset_id or "").strip()
+    if ds_id in ont_ids or ds_id in hifi_ids or ds_id in non_ilmn_sr_ids:
+        return True
+    return bool(_LONG_READ_OR_NON_ILLUMINA_WGS_RE.search(_invocation_chemistry_haystack(inv)))
 
 
 def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
     """
     Return bounded per-contig shard timeout for VarDictRust shards (None for non-sharded/SoC):
       - `Arm_A`: 14400s (`VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC`)
-      - Long-read / non-Illumina WGS modern shards (`ONT`/`HiFi`/`Ultima`/`Axelios`/`Onso`):
+      - Un-preseted `Arm_B1` on ONT/HiFi WGS (no `--preset` flag):
+        10800s (3h; `VARDICTRUST_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
+      - `--preset hifi|ont` long-read & non-Illumina WGS modern shards (`Ultima`/`Axelios`/`Onso`):
         72000s (20h; `VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
       - Short-read Illumina WGS modern shards:
         14400s (4h; `VARDICTRUST_SHORT_READ_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
@@ -2635,7 +2822,14 @@ def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
         env_keys: tuple[str, ...] = ("VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC",)
         default_sec = _ARM_A_SHARD_TIMEOUT_SEC
     elif _is_wgs_arm_invocation(inv):
-        if _is_long_read_or_non_illumina_wgs_invocation(inv):
+        if _is_unpreseted_long_read_arm_b1_invocation(inv):
+            env_keys = (
+                "VARDICTRUST_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC",
+                "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
+                "VARDICTRUST_SHARD_TIMEOUT_SEC",
+            )
+            default_sec = _UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC
+        elif _is_long_read_or_non_illumina_wgs_invocation(inv):
             env_keys = (
                 "VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC",
                 "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
@@ -2720,6 +2914,64 @@ def _plan_has_retryable_timed_out_shards(plan: ColocatedPodExecutionPlan) -> boo
         for sh in targets:
             was_timed_out, _ = _read_recorded_shard_timeout_sec(sh)
             if was_timed_out and not _is_arm_invocation_timed_out(sh):
+                return True
+    return False
+
+
+def _extract_invocation_required_alignments(
+    inv: ArmInvocation,
+    unit_paths_by_key: Mapping[tuple[str, str], tuple[Path, ...]],
+) -> tuple[Path, ...]:
+    """Return every input alignment path required by `inv` (tumor, normal, or multi-BAM)."""
+    argv = inv.argv or []
+    paths: list[Path] = []
+    for flag in ("-b", "--input"):
+        if flag in argv and argv.index(flag) + 1 < len(argv):
+            bam_spec = str(argv[argv.index(flag) + 1])
+            for part in bam_spec.split("|"):
+                for sub in part.split(":"):
+                    if sub:
+                        paths.append(Path(sub))
+            break
+    if not paths:
+        for idx, tok in enumerate(argv):
+            s = str(tok)
+            if s.startswith(("--reads_tumor=", "--reads_normal=")):
+                val = s.split("=", 1)[1]
+                if val:
+                    paths.append(Path(val))
+            elif s in ("--tumor_bam_fn", "--normal_bam_fn") and idx + 1 < len(argv):
+                val = str(argv[idx + 1])
+                if val:
+                    paths.append(Path(val))
+    if paths:
+        return tuple(paths)
+    return unit_paths_by_key.get((inv.dataset_id, inv.item_id), ())
+
+
+def _plan_has_newly_materialized_items(
+    plan: ColocatedPodExecutionPlan,
+    summary_path: Path,
+    prestage_dir: Path,
+) -> bool:
+    """
+    Return True when `summary_path` recorded a previous partial pod run with `missing_item_ids`
+    and at least one of those previously missing pod items is now staged on disk.
+    """
+    try:
+        prev = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(prev, Mapping):
+        return False
+    prev_missing = {str(x) for x in (prev.get("missing_item_ids") or []) if str(x).strip()}
+    if not prev_missing:
+        return False
+    for it in plan.pod_items:
+        iid = str(it.get("id") or it.get("dest") or "")
+        dest_s = str(it.get("dest") or "").strip()
+        if iid in prev_missing and dest_s:
+            if _is_staged_alignment_ready(_resolve_dest_under_prestage(dest_s, prestage_dir)):
                 return True
     return False
 
@@ -3950,6 +4202,11 @@ def run_pod_compute_and_harvest_live(
     unseen_soc_canary_receipt: dict[str, Any] | None = None
     eval_receipts: list[dict[str, Any]] = []
     timed_out_shards_all: list[dict[str, Any]] = []
+    partial_materialization = False
+    missing_item_ids_recorded: list[str] = []
+    ready_cohorts_recorded: list[str] = []
+    missing_cohorts_recorded: list[str] = []
+    skipped_unit_ids_recorded: list[str] = []
     summary_path = _resolve_plane1_summary_path(plan)
 
     if (
@@ -3959,6 +4216,7 @@ def run_pod_compute_and_harvest_live(
         and _is_pod_completed_in_ledger(ledger, plan.pod_id)
         and summary_path.is_file()
         and not _plan_has_retryable_timed_out_shards(plan)
+        and not _plan_has_newly_materialized_items(plan, summary_path, prestage_dir)
     ):
         print(f"[compute-pod] RESUME-SKIP already COMPLETED pod={plan.pod_id}", flush=True)
         try:
@@ -3966,6 +4224,11 @@ def run_pod_compute_and_harvest_live(
             if isinstance(prev_summary, Mapping):
                 eval_receipts = list(prev_summary.get("evaluation_receipts") or [])
                 unseen_soc_canary_receipt = prev_summary.get("unseen_soc_canary")
+                partial_materialization = bool(prev_summary.get("partial_materialization", False))
+                missing_item_ids_recorded = list(prev_summary.get("missing_item_ids") or [])
+                ready_cohorts_recorded = list(prev_summary.get("ready_cohorts") or [])
+                missing_cohorts_recorded = list(prev_summary.get("missing_cohorts") or [])
+                skipped_unit_ids_recorded = list(prev_summary.get("skipped_unit_ids") or [])
         except (OSError, ValueError):
             pass
     elif not harvest_only:
@@ -3974,7 +4237,7 @@ def run_pod_compute_and_harvest_live(
             for it in plan.pod_items
             if it.get("dest")
         ]
-        if expected_staged and not all(p.exists() or p.is_symlink() for p in expected_staged):
+        if expected_staged and not all(_is_staged_alignment_ready(p) for p in expected_staged):
             materialize_pod(
                 plan.pod_id,
                 plan.cache_dir,
@@ -4025,6 +4288,92 @@ def run_pod_compute_and_harvest_live(
                     env=tool_env,
                 )
 
+        missing_pod_items = [
+            str(it.get("id") or it.get("dest"))
+            for it in plan.pod_items
+            if it.get("dest")
+            and not _is_staged_alignment_ready(_resolve_dest_under_prestage(str(it["dest"]), prestage_dir))
+        ]
+        unit_paths_by_key: dict[tuple[str, str], tuple[Path, ...]] = {
+            (ev.dataset_id, ev.item_id): (ev.alignment_path,)
+            + ((ev.normal_alignment_path,) if ev.normal_alignment_path is not None else ())
+            for ev in plan.evaluation_units
+        }
+        active_eval_units: list[EvaluationUnitSpec] = list(plan.evaluation_units)
+        skipped_unit_keys: set[tuple[str, str]] = set()
+
+        if missing_pod_items:
+            partial_materialization = True
+            missing_item_ids_recorded = list(missing_pod_items)
+            ready_eval_units: list[EvaluationUnitSpec] = []
+            skipped_eval_units: list[EvaluationUnitSpec] = []
+            for ev in plan.evaluation_units:
+                req_paths = unit_paths_by_key.get((ev.dataset_id, ev.item_id), ())
+                if req_paths and all(_is_staged_alignment_ready(p) for p in req_paths):
+                    ready_eval_units.append(ev)
+                else:
+                    skipped_eval_units.append(ev)
+                    skipped_unit_keys.add((ev.dataset_id, ev.item_id))
+
+            if plan.manifest_path.is_file():
+                try:
+                    mf_for_ready = json.loads(plan.manifest_path.read_text(encoding="utf-8"))
+                    readiness = assess_pod_cohort_readiness(plan.pod_id, prestage_dir, mf_for_ready)
+                    ready_cohorts_recorded = list(readiness["ready_cohorts"])
+                    missing_cohorts_recorded = list(readiness["missing_cohorts"])
+                except (OSError, ValueError):
+                    pass
+            if not ready_cohorts_recorded:
+                ready_cohorts_recorded = list(dict.fromkeys(ev.dataset_id for ev in ready_eval_units))
+            if not missing_cohorts_recorded:
+                missing_cohorts_recorded = list(dict.fromkeys(ev.dataset_id for ev in skipped_eval_units))
+            skipped_unit_ids_recorded = [f"{ev.dataset_id}:{ev.item_id}" for ev in skipped_eval_units]
+
+            has_any_ready_arm = any(
+                (inv.dataset_id, inv.item_id) not in skipped_unit_keys
+                and all(
+                    _is_staged_alignment_ready(p)
+                    for p in _extract_invocation_required_alignments(inv, unit_paths_by_key)
+                )
+                for inv in (*plan.arm_invocations, *plan.unseen_soc_invocations)
+                if inv.argv and inv.mode != "soc_published"
+            )
+            if not ready_eval_units and not has_any_ready_arm:
+                raise RuntimeError(
+                    f"Pod {plan.pod_id} has 0 runnable cohorts ready on disk "
+                    f"(missing_items={missing_item_ids_recorded}, missing_cohorts={missing_cohorts_recorded})"
+                )
+
+            active_eval_units = ready_eval_units
+            warn_entry = {
+                "key": f"pod:{plan.pod_id}:partial_materialization",
+                "pod_id": plan.pod_id,
+                "phase": "PARTIAL_MATERIALIZATION",
+                "status": "PARTIAL",
+                "ready_cohorts": ready_cohorts_recorded,
+                "missing_cohorts": missing_cohorts_recorded,
+                "missing_item_ids": missing_item_ids_recorded,
+                "skipped_unit_ids": skipped_unit_ids_recorded,
+            }
+            _LOGGER.warning(
+                "Pod %s running in partial-cohort mode (%d ready cohort(s): %s; "
+                "skipping missing_cohorts=%s, missing_items=%s, skipped_units=%s)",
+                plan.pod_id,
+                len(ready_cohorts_recorded),
+                ready_cohorts_recorded,
+                missing_cohorts_recorded,
+                missing_item_ids_recorded,
+                skipped_unit_ids_recorded,
+            )
+            print(
+                f"[compute-pod] WARNING PARTIAL_POD_COHORTS pod={plan.pod_id} "
+                f"ready_cohorts={ready_cohorts_recorded} missing_cohorts={missing_cohorts_recorded} "
+                f"missing_items={missing_item_ids_recorded}",
+                file=sys.stderr,
+                flush=True,
+            )
+            ledger.record(warn_entry)
+
         if plan.baseline_results_dir is not None and plan.baseline_results_dir.is_dir():
             seed_baseline_summaries(plan.baseline_results_dir, plan.results_dir)
 
@@ -4033,10 +4382,20 @@ def run_pod_compute_and_harvest_live(
             caps = introspect_engine(REPO_ROOT, bin_path=plan.vardictrust_bin, allow_detached_bin=True)
             caps_path.write_text(caps.to_json() + "\n", encoding="utf-8")
 
+        def _is_inv_ready_to_run(inv: ArmInvocation) -> bool:
+            if not partial_materialization:
+                return True
+            if (inv.dataset_id, inv.item_id) in skipped_unit_keys:
+                return False
+            req_p = _extract_invocation_required_alignments(inv, unit_paths_by_key)
+            return bool(req_p) and all(_is_staged_alignment_ready(p) for p in req_p)
+
         # 1. Execute Plane 1 arms (modern candidate arms before 22-autosome legacy Arm_A;
         #    per-contig shards bounded by timeout + merged via bcftools concat -a -D + summed stats.json;
         #    identical Arm_B2_cal materialized directly from Arm_B2 without redundant shard runs)
-        ordered_plane1_invs = _order_plane1_arm_invocations(plan.arm_invocations)
+        ordered_plane1_invs = [
+            inv for inv in _order_plane1_arm_invocations(plan.arm_invocations) if _is_inv_ready_to_run(inv)
+        ]
         b2_by_unit: dict[tuple[str, str], ArmInvocation] = {
             (i.dataset_id, i.item_id): i
             for i in ordered_plane1_invs
@@ -4125,11 +4484,12 @@ def run_pod_compute_and_harvest_live(
         if plan.unseen_soc_enabled:
             manifest_data = json.loads(plan.manifest_path.read_text(encoding="utf-8"))
             all_mf_items = [dict(it) for it in (manifest_data.get("items") or [])]
+            ready_initial_soc = [inv for inv in plan.unseen_soc_invocations if _is_inv_ready_to_run(inv)]
 
-            if eff_soc_mode == "auto-canary" and plan.unseen_soc_invocations:
+            if eff_soc_mode == "auto-canary" and ready_initial_soc:
                 canary_dir = plan.soc_dir / "_canary_chr22"
                 canary_stats = plan.stats_dir / "_canary_chr22"
-                canary_invs = _build_unseen_soc_invocations_for_pod(
+                raw_canary_invs = _build_unseen_soc_invocations_for_pod(
                     plan.pod_id,
                     manifest_items=all_mf_items,
                     prestage_dir=prestage_dir,
@@ -4137,7 +4497,8 @@ def run_pod_compute_and_harvest_live(
                     stats_dir=canary_stats,
                     references=plan.remapped_references,
                     unseen_soc_mode="canary_chr22",
-                )[:2]
+                )
+                canary_invs = [inv for inv in raw_canary_invs if _is_inv_ready_to_run(inv)][:2]
                 pair_slug = (
                     re.sub(r"[^A-Za-z0-9._-]+", "_", canary_invs[0].item_id)
                     if canary_invs
@@ -4251,6 +4612,8 @@ def run_pod_compute_and_harvest_live(
             else:
                 phase2_invs = list(plan.unseen_soc_invocations)
 
+            phase2_invs = [inv for inv in phase2_invs if _is_inv_ready_to_run(inv)]
+
             for soc_inv in phase2_invs:
                 if not soc_inv.argv:
                     continue
@@ -4275,7 +4638,7 @@ def run_pod_compute_and_harvest_live(
                 )
 
         # 3. Serialized rtg vcfeval + aardvark + evaluate_unit_arms + forensics BEFORE record_pod_completed
-        for ev_unit in plan.evaluation_units:
+        for ev_unit in active_eval_units:
             ev_rec = _evaluate_and_extract_unit(
                 ev_unit,
                 results_dir=plan.results_dir,
@@ -4294,6 +4657,11 @@ def run_pod_compute_and_harvest_live(
             "evaluation_units_completed": len(eval_receipts),
             "evaluation_receipts": eval_receipts,
             "timed_out_shards": timed_out_shards_all,
+            "partial_materialization": partial_materialization,
+            "ready_cohorts": ready_cohorts_recorded,
+            "missing_cohorts": missing_cohorts_recorded,
+            "missing_item_ids": missing_item_ids_recorded,
+            "skipped_unit_ids": skipped_unit_ids_recorded,
             "plane2a_executed": False,
         }
         summary_path.write_text(json.dumps(summary_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -4310,7 +4678,11 @@ def run_pod_compute_and_harvest_live(
             print(f"[compute-pod] RESUME-SKIP already HARVESTED pod={plan.pod_id}", flush=True)
             harvest_manifest_path = str(harvest_mf_file)
         else:
-            cases = list(harvest_cases) if harvest_cases is not None else _derive_default_harvest_cases(plan)
+            cases = (
+                list(harvest_cases)
+                if harvest_cases is not None
+                else _derive_default_harvest_cases(plan, require_staged=True)
+            )
             if not cases:
                 raise RuntimeError(f"Pod {plan.pod_id} resolved 0 alignment cases for G1-G4 golden harvest")
             h_manifest = harvest_pod_goldens_and_fixtures(
@@ -4348,6 +4720,11 @@ def run_pod_compute_and_harvest_live(
         "executed_unseen_soc": executed_unseen_soc,
         "unseen_soc_canary": unseen_soc_canary_receipt,
         "evaluation_receipts": eval_receipts,
+        "partial_materialization": partial_materialization,
+        "ready_cohorts": ready_cohorts_recorded,
+        "missing_cohorts": missing_cohorts_recorded,
+        "missing_item_ids": missing_item_ids_recorded,
+        "skipped_unit_ids": skipped_unit_ids_recorded,
         "plane2a_executed": False,
         "completed_recorded": _is_pod_completed_in_ledger(ledger, plan.pod_id),
         "harvested_recorded": is_pod_completed_and_harvested(ledger, plan.pod_id),

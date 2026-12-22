@@ -1668,7 +1668,7 @@ def solve_recipe_thread_plan(threads: int = 4, mem_gib: int = 12) -> RecipeThrea
             minimap2_index_size="500M",
             minimap2_batch_size="25M",
         )
-    align_t = max(4, t - 2)
+    align_t = max(4, t - 1) if t <= 8 else max(4, t - 2)
     if m_gib >= 32:
         minimap2_t = min(14, align_t)
         mm2_index_sz = "4G"

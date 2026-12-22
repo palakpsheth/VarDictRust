@@ -7,7 +7,7 @@ guard, P0/PERMANENT/INPLACE_SYMLINK protection), and @SQ M5 preflight validator.
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import json
 import logging
@@ -114,6 +114,45 @@ GIAB_AJ_TRIO_DONORS: frozenset[str] = frozenset({"HG002", "HG003", "HG004"})
 REQUIRED_STRATUM_B1_BLANK_REFS: frozenset[str] = frozenset(
     {"C06-D3", "C07-D2", "C13-D3", "C06-D2", "C13-D1", "C05-D1"}
 )
+_PAIRED_SOMATIC_DATASETS: frozenset[str] = frozenset(
+    {
+        "C03-D1",
+        "C03-D2",
+        "C03-D3",
+        "C03-D4",
+        "C04-D1",
+        "C04-D2",
+        "C04-D4",
+        "C05-D3",
+        "C07-D4",
+        "C08-D1",
+        "C11-D1",
+        "C11-D2",
+        "C11-D3",
+        "C12-D4",
+        "C14-D1",
+        "C14-D2",
+        "C15-D3",
+        "C15-D4",
+        "C16-D2",
+        "C16-D4",
+        "C17-D3",
+        "HPC-2",
+        "HPC-8a",
+        "HPC-8b",
+        "HPC-9a",
+        "HPC-9b",
+    }
+)
+_NORMAL_ITEM_TOKENS: tuple[str, ...] = (
+    "_N_",
+    "_N-",
+    "Normal",
+    "BL_",
+    "HCC1395BL",
+    "COLO829R",
+    "_NP_",
+)
 
 
 def _parse_bool_strict(raw: str, field: str, row_id: str) -> bool:
@@ -196,6 +235,10 @@ class PodManifest:
     active_bytes: int
     staged_paths: list[Path]
     dry_run: bool
+    missing_item_ids: list[str] = field(default_factory=list)
+    ready_cohorts: list[str] = field(default_factory=list)
+    missing_cohorts: list[str] = field(default_factory=list)
+    partial_materialization: bool = False
 
 
 def _resolve_dest_lexical(dest_rel: str, prestage_dir: Path) -> Path:
@@ -653,6 +696,209 @@ def _resolve_drive_archive_active(
     return configured
 
 
+def _is_staged_dest_ready(dest_path: Path) -> bool:
+    """Return True iff `dest_path` exists on disk as a valid symlink target or non-empty file."""
+    try:
+        if dest_path.is_symlink():
+            return dest_path.exists()
+        return dest_path.is_file() and dest_path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _is_normal_alignment_item_id(item_id: str) -> bool:
+    return any(tok in item_id for tok in _NORMAL_ITEM_TOKENS) or item_id.endswith(("_N", "Normal"))
+
+
+def assess_pod_cohort_readiness(
+    pod_id: str,
+    prestage_dir: Path,
+    manifest: Mapping[str, Any],
+    *,
+    claims_matrix_path: Path | str = DEFAULT_CLAIMS_MATRIX,
+) -> dict[str, Any]:
+    """
+    Evaluate on-disk readiness of every manifest item and cohort calling unit/pair for `pod_id`:
+    - Paired somatic cohorts (`_PAIRED_SOMATIC_DATASETS`) require BOTH tumor and matched
+      same-`ref_fasta_id` normal alignments to be staged on disk before counting as runnable
+      (a lone staged normal whose tumor failed materialization is NOT runnable).
+    - Single-sample cohorts count as runnable when >= 1 alignment unit is staged on disk.
+    """
+    all_items = [dict(it) for it in (manifest.get("items") or []) if isinstance(it, Mapping)]
+    pod_items = [it for it in all_items if str(it.get("pod_id") or "") == pod_id]
+
+    staged_item_ids: list[str] = []
+    missing_item_ids: list[str] = []
+    for it in pod_items:
+        dest_raw = str(it.get("dest") or "").strip()
+        iid = str(it.get("id") or dest_raw)
+        if not dest_raw:
+            continue
+        dest_p = _resolve_dest_lexical(dest_raw, prestage_dir)
+        if _is_staged_dest_ready(dest_p):
+            staged_item_ids.append(iid)
+        else:
+            missing_item_ids.append(iid)
+
+    if pod_id == "P0" or pod_id not in VALID_PODS:
+        return {
+            "pod_id": pod_id,
+            "staged_item_ids": staged_item_ids,
+            "missing_item_ids": missing_item_ids,
+            "ready_cohorts": [],
+            "missing_cohorts": [],
+            "ready_unit_ids": [],
+            "missing_unit_ids": [],
+        }
+
+    target_key = pod_sort_key(pod_id)
+    active_items = [
+        it
+        for it in all_items
+        if str(it.get("pod_id") or "") in VALID_PODS
+        and str(it.get("retain_until_pod") or it.get("pod_id") or "") in VALID_PODS
+        and pod_sort_key(str(it["pod_id"]))
+        <= target_key
+        <= pod_sort_key(str(it.get("retain_until_pod") or it["pod_id"]))
+    ]
+    active_mf = {"items": active_items}
+
+    cohort_groups: list[tuple[str, tuple[str, ...], list[dict[str, Any]]]] = []
+    covered_pod_item_ids: set[str] = set()
+    matrix_p = Path(claims_matrix_path)
+    if matrix_p.is_file():
+        for cohort in load_claims_matrix(matrix_p):
+            if pod_id not in cohort.pod_ids and pod_id not in cohort.retain_until_pods:
+                continue
+            resolved = resolve_cohort_items(cohort, active_mf)
+            if not any(str(it.get("pod_id") or "") == pod_id for it in resolved):
+                continue
+            for it in resolved:
+                if str(it.get("pod_id") or "") == pod_id and it.get("id"):
+                    covered_pod_item_ids.add(str(it["id"]))
+            cohort_groups.append((cohort.dataset_id, cohort.ref_fasta_ids, resolved))
+
+    # Fallback grouping for synthetic unit-test manifests not mapped to claims_72_matrix.tsv pod_ids
+    unmatched_by_ds: dict[str, list[dict[str, Any]]] = {}
+    for it in pod_items:
+        iid = str(it.get("id") or "")
+        if iid and iid in covered_pod_item_ids:
+            continue
+        ds_id = str(it.get("dataset_id") or pod_id)
+        unmatched_by_ds.setdefault(ds_id, []).append(it)
+    for ds_id, ds_items in unmatched_by_ds.items():
+        refs = tuple(dict.fromkeys(str(x.get("ref_fasta_id") or "GRCh38.d1.vd1") for x in ds_items))
+        cohort_groups.append((ds_id, refs, ds_items))
+
+    ready_cohorts: list[str] = []
+    missing_cohorts: list[str] = []
+    ready_unit_ids: list[str] = []
+    missing_unit_ids: list[str] = []
+
+    for ds_id, ref_ids, group_items in cohort_groups:
+        aln_entries: list[tuple[dict[str, Any], Path]] = []
+        aux_entries: list[tuple[dict[str, Any], Path]] = []
+        for it in group_items:
+            dest_raw = str(it.get("dest") or "").strip()
+            bam_explicit = str(it.get("bam_path") or "").strip()
+            if bam_explicit:
+                aln_entries.append((it, Path(bam_explicit)))
+            elif dest_raw.endswith((".cram", ".bam")):
+                aln_entries.append((it, _resolve_dest_lexical(dest_raw, prestage_dir)))
+            elif dest_raw and str(it.get("pod_id") or "") == pod_id:
+                aux_entries.append((it, _resolve_dest_lexical(dest_raw, prestage_dir)))
+
+        if not aln_entries:
+            if aux_entries and all(_is_staged_dest_ready(p) for _it, p in aux_entries):
+                ready_cohorts.append(ds_id)
+            elif aux_entries:
+                missing_cohorts.append(ds_id)
+            continue
+
+        cohort_ready_units: list[str] = []
+        cohort_missing_units: list[str] = []
+        is_paired = ds_id in _PAIRED_SOMATIC_DATASETS
+
+        if is_paired:
+            tumors = [(it, p) for it, p in aln_entries if not _is_normal_alignment_item_id(str(it.get("id") or ""))]
+            normals = [(it, p) for it, p in aln_entries if _is_normal_alignment_item_id(str(it.get("id") or ""))]
+            if tumors and normals:
+                default_ref = ref_ids[0] if len(ref_ids) == 1 else ""
+                for idx, (t_it, t_p) in enumerate(tumors):
+                    t_ref = str(t_it.get("ref_fasta_id") or default_ref).strip()
+                    matching_n = [
+                        n
+                        for n in normals
+                        if (n_ref := str(n[0].get("ref_fasta_id") or default_ref).strip())
+                        and t_ref
+                        and n_ref == t_ref
+                    ]
+                    if matching_n:
+                        n_it, n_p = matching_n[min(idx, len(matching_n) - 1)]
+                        uid = f"{t_it.get('id', 'T')}_vs_{n_it.get('id', 'N')}"
+                        if _is_staged_dest_ready(t_p) and _is_staged_dest_ready(n_p):
+                            cohort_ready_units.append(uid)
+                        else:
+                            cohort_missing_units.append(uid)
+                    else:
+                        uid = str(t_it.get("id") or t_p.stem)
+                        if _is_staged_dest_ready(t_p):
+                            cohort_ready_units.append(uid)
+                        else:
+                            cohort_missing_units.append(uid)
+            elif tumors and not normals:
+                # Synthetic single-tumor test slice without normal declared in manifest
+                for t_it, t_p in tumors:
+                    uid = str(t_it.get("id") or t_p.stem)
+                    if _is_staged_dest_ready(t_p):
+                        cohort_ready_units.append(uid)
+                    else:
+                        cohort_missing_units.append(uid)
+            else:
+                # Only normal(s) declared without any tumor: never runnable on its own
+                for n_it, n_p in normals:
+                    cohort_missing_units.append(str(n_it.get("id") or n_p.stem))
+        else:
+            for it, p in aln_entries:
+                uid = str(it.get("id") or p.stem)
+                if _is_staged_dest_ready(p):
+                    cohort_ready_units.append(uid)
+                else:
+                    cohort_missing_units.append(uid)
+
+        ready_unit_ids.extend(cohort_ready_units)
+        missing_unit_ids.extend(cohort_missing_units)
+        if cohort_ready_units and ds_id not in ready_cohorts:
+            ready_cohorts.append(ds_id)
+        if cohort_missing_units and ds_id not in missing_cohorts:
+            missing_cohorts.append(ds_id)
+
+    return {
+        "pod_id": pod_id,
+        "staged_item_ids": staged_item_ids,
+        "missing_item_ids": missing_item_ids,
+        "ready_cohorts": ready_cohorts,
+        "missing_cohorts": missing_cohorts,
+        "ready_unit_ids": ready_unit_ids,
+        "missing_unit_ids": missing_unit_ids,
+    }
+
+
+def _record_partial_pod_materialization(
+    study_root: Path,
+    payload: Mapping[str, Any],
+) -> None:
+    """Append a structured JSONL receipt under `<study_root>/logs/partial_pod_materialization.jsonl`."""
+    try:
+        logs_dir = validate_media_backups_path(study_root / "logs", label="partial_pod_logs_dir")
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        receipt_p = logs_dir / "partial_pod_materialization.jsonl"
+        with open(receipt_p, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(dict(payload), sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
 def materialize_pod(
     pod_id: str,
     cache_dir: Path | str,
@@ -668,6 +914,7 @@ def materialize_pod(
     qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
     ignore_blackout: bool = False,
     min_free_gb: int | None = None,
+    claims_matrix_path: Path | str = DEFAULT_CLAIMS_MATRIX,
 ) -> PodManifest:
     """
     Validate pod_id in VALID_PODS and <= 506 GiB active footprint.
@@ -728,7 +975,10 @@ def materialize_pod(
         context=f"materialize_pod({pod_id})",
     )
 
+    partial_readiness: dict[str, Any] | None = None
+
     def _run_conveyor_fallback(*, p0_ok: bool, worker_lock_held: bool) -> None:
+        nonlocal partial_readiness
         prebake_pods = set(manifest.get("prebake_pods") or ["P0", "P1"])
         all_present = bool(staged_paths) and all(p.exists() or p.is_symlink() for p in staged_paths)
         if pod_id in prebake_pods and all_present and p0_ok:
@@ -792,8 +1042,44 @@ def materialize_pod(
                 raise RuntimeError(
                     f"Conveyor exited early with RELOAD_REQUESTED while materializing pod {pod_id}: {res}"
                 )
-            if int(res.get("failed") or 0) > 0:
-                raise RuntimeError(f"Conveyor failed materializing pod {pod_id}: {res}")
+            failed_n = int(res.get("failed") or 0)
+            if failed_n > 0:
+                if pod_id == "P0":
+                    raise RuntimeError(f"Conveyor failed materializing pod {pod_id}: {res}")
+                readiness = assess_pod_cohort_readiness(
+                    pod_id,
+                    prestage_dir,
+                    manifest,
+                    claims_matrix_path=claims_matrix_path,
+                )
+                if not readiness["ready_cohorts"]:
+                    raise RuntimeError(
+                        f"Conveyor failed materializing pod {pod_id} "
+                        f"(0 runnable cohorts ready on disk; missing_cohorts={readiness['missing_cohorts']}, "
+                        f"missing_items={readiness['missing_item_ids']}): {res}"
+                    )
+                warn_payload = {
+                    "event": "PARTIAL_POD_MATERIALIZATION",
+                    "pod_id": pod_id,
+                    "conveyor_failed_count": failed_n,
+                    "ready_cohorts": readiness["ready_cohorts"],
+                    "ready_unit_ids": readiness["ready_unit_ids"],
+                    "missing_cohorts": readiness["missing_cohorts"],
+                    "missing_unit_ids": readiness["missing_unit_ids"],
+                    "missing_item_ids": readiness["missing_item_ids"],
+                }
+                _LOGGER.warning(
+                    "Pod %s partially materialized (%d runnable cohort(s) ready on disk: %s; "
+                    "missing_cohorts=%s; missing_items=%s): %s",
+                    pod_id,
+                    len(readiness["ready_cohorts"]),
+                    readiness["ready_cohorts"],
+                    readiness["missing_cohorts"],
+                    readiness["missing_item_ids"],
+                    json.dumps(warn_payload, sort_keys=True),
+                )
+                _record_partial_pod_materialization(study_root, warn_payload)
+                partial_readiness = readiness
 
     if drive_active:
         restore_extra: dict[str, Any] = {}
@@ -871,6 +1157,10 @@ def materialize_pod(
         active_bytes=active_bytes,
         staged_paths=staged_paths,
         dry_run=False,
+        missing_item_ids=list(partial_readiness["missing_item_ids"]) if partial_readiness else [],
+        ready_cohorts=list(partial_readiness["ready_cohorts"]) if partial_readiness else [],
+        missing_cohorts=list(partial_readiness["missing_cohorts"]) if partial_readiness else [],
+        partial_materialization=bool(partial_readiness and partial_readiness["missing_item_ids"]),
     )
 
 

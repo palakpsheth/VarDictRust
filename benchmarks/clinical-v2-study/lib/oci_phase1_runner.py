@@ -2156,16 +2156,9 @@ def _is_plane1_compute_detail(detail: str) -> bool:
 
 
 def _target_recovery_volume_vpus(rec: Mapping[str, Any]) -> int:
-    """Keep already-staged calling-only volumes at 0 VPU on preemption recovery, while ensuring active Plane-0 staging recovers at 20 VPU."""
-    rem = rec.get("remote_status")
-    detail = str(rem.get("detail") or "").strip() if isinstance(rem, Mapping) else ""
-    if detail.startswith(("plane0_P", "plane0_p")):
-        return 20
-    if rec.get("volume_vpus_per_gb") == 0:
-        return 0
-    if _is_plane1_compute_detail(detail):
-        return 0
-    return 20
+    """Keep surviving Block Volumes at 0 VPU on active preemption recoveries so staging/calling volumes never re-bump to 20 VPU."""
+    _ = rec
+    return 0
 
 
 def _reconcile_worker_spend(

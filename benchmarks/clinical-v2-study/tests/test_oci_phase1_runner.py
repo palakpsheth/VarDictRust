@@ -697,7 +697,7 @@ def test_supervise_phase1_once_recovers_preempted_worker_without_reformatting(ph
     assert rep["ok"] is True
     assert "preempted_recovery:p0_bootstrap" in rep["actions"]
     assert any(a.startswith("recovered_preemptible_worker:p0_bootstrap:ocid1.instance.oc1.phx.recovered2") for a in rep["actions"])
-    assert vpu_updates == [0, 20], f"Expected 20->0 downgrade then 0->20 upgrade, got {vpu_updates}"
+    assert vpu_updates == [0], f"Expected eviction downgrade to 0 VPU without 0->20 re-bump, got {vpu_updates}"
     assert vol_creates == [], "Recovery must reuse surviving volume without creating a new one"
     assert len(bind_scripts) == 1
     assert "mkfs.ext4" not in bind_scripts[0], "Recovery bind-mount MUST NOT reformat surviving Block Volume!"
@@ -706,6 +706,7 @@ def test_supervise_phase1_once_recovers_preempted_worker_without_reformatting(ph
     w = reloaded["workers"]["p0_bootstrap"]
     assert w["instance_ocid"] == "ocid1.instance.oc1.phx.recovered2"
     assert w["volume_ocid"] == "ocid1.volume.oc1.phx.survivingvol1"
+    assert w["volume_vpus_per_gb"] == 0
     assert w["reused_existing_volume"] is True
     assert w["preemption_recoveries"] == 1
 
@@ -2145,11 +2146,11 @@ def test_supervise_phase1_once_keeps_calling_only_volume_at_0vpu_on_preemption_r
 
 def test_target_recovery_volume_vpus_and_pilot_plane1_transition(phase1_tmp_dir: Path) -> None:
     """
-    Regression for w01b_p3 & w04_p6 preemption recovery VPU selection:
-    1) `_target_recovery_volume_vpus` MUST keep already-0-VPU volumes at 0 VPU
-       when `remote_status.detail` is `plane0_and_plane1_P3` or `plane1_*`,
-       while ALWAYS recovering active Plane-0 staging (`plane0_P*` / `plane0_p*`,
-       e.g. `w04_p6` at `plane0_P6a`) at 20 VPU even if `volume_vpus_per_gb == 0`.
+    Regression for w01_pilot, w00_p1_ablator, w01b_p3 & w04_p6 preemption recovery VPU selection:
+    1) `_target_recovery_volume_vpus` MUST keep ALL active recoveries at 0 VPU (including
+       `plane0_P*` / `plane0_p*` staging, `plane0_and_plane1_*`, `plane1_*`, and records whose
+       prior `volume_vpus_per_gb` was 20 or missing) so preemption recovery never re-bumps
+       staging volumes back to 20 VPU.
     2) Pilot worker scripts (P2/P3) MUST emit `write_status "RUNNING" "plane1_{p}"`
        between `plane0_conveyor.py` and `compute-pod`.
     """
@@ -2167,16 +2168,27 @@ def test_target_recovery_volume_vpus_and_pilot_plane1_transition(phase1_tmp_dir:
     ) == 0
     assert _target_recovery_volume_vpus(
         {"remote_status": {"detail": "plane0_and_plane1_P2"}}
-    ) == 20
+    ) == 0
+    assert _target_recovery_volume_vpus(
+        {"volume_vpus_per_gb": 20, "remote_status": {"detail": "plane0_and_plane1_P2"}}
+    ) == 0
     assert _target_recovery_volume_vpus(
         {"volume_vpus_per_gb": 0, "remote_status": {"detail": "plane0_P6a"}}
-    ) == 20
+    ) == 0
+    assert _target_recovery_volume_vpus(
+        {"volume_vpus_per_gb": 20, "remote_status": {"detail": "plane0_P6b"}}
+    ) == 0
     assert _target_recovery_volume_vpus(
         {"volume_vpus_per_gb": 0, "remote_status": {"detail": "plane0_p1_missing_tail"}}
-    ) == 20
+    ) == 0
+    assert _target_recovery_volume_vpus(
+        {"volume_vpus_per_gb": 20, "remote_status": {"detail": "plane0_p1_missing_tail"}}
+    ) == 0
     assert _target_recovery_volume_vpus(
         {"volume_vpus_per_gb": 0, "remote_status": {"detail": "plane1_P6a"}}
     ) == 0
+    assert _target_recovery_volume_vpus({}) == 0
+    assert _target_recovery_volume_vpus({"volume_vpus_per_gb": 20}) == 0
 
     specs = {s.worker_id: s for s in WAVE1_CORE_WORKER_SPECS}
     script = _render_chain_worker_script(
@@ -2190,9 +2202,11 @@ def test_target_recovery_volume_vpus_and_pilot_plane1_transition(phase1_tmp_dir:
     compute_idx = script.index("compute-pod --pod P3")
     assert p0_idx < p1_idx < compute_idx
 
-    # End-to-end supervise_phase1_once recovery for w04_p6 with volume_vpus_per_gb=0 during plane0_P6a
+    # End-to-end supervise_phase1_once recovery for w04_p6 (plane0_P6a), w00_p1_ablator
+    # (plane0_p1_missing_tail, prior 20 VPU), and w01_pilot (PREEMPTED_AWAITING_CAPACITY,
+    # plane0_and_plane1_P2, prior 20 VPU) — all must recover at 0 VPU without any 20-VPU re-bump.
     infra = _make_infra(phase1_tmp_dir)
-    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_w04_20vpu.jsonl", max_budget_usd=240.0)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_w04_0vpu.jsonl", max_budget_usd=240.0)
     rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
     rclone_conf.parent.mkdir(parents=True, exist_ok=True)
     rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
@@ -2220,11 +2234,46 @@ def test_target_recovery_volume_vpus_and_pilot_plane1_transition(phase1_tmp_dir:
                     "preemptible": True,
                     "preemption_recoveries": 1,
                     "remote_status": {"state": "RUNNING", "detail": "plane0_P6a"},
-                }
+                },
+                "w00_p1_ablator": {
+                    "worker_id": "w00_p1_ablator",
+                    "wave": 1,
+                    "pods": ["P1"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.evictedw00",
+                    "volume_ocid": "ocid1.volume.oc1.phx.volw00",
+                    "attachment_ocid": "ocid1.volumeattachment.oc1.phx.attw00",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "shape": "VM.Standard.E3.Flex",
+                    "public_ip": "129.146.10.42",
+                    "private_ip": "10.42.1.42",
+                    "volume_gbs": 1000,
+                    "volume_vpus_per_gb": 20,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                    "preemption_recoveries": 2,
+                    "remote_status": {"state": "RUNNING", "detail": "plane0_p1_missing_tail"},
+                },
+                "w01_pilot": {
+                    "worker_id": "w01_pilot",
+                    "wave": 1,
+                    "pods": ["P2"],
+                    "instance_ocid": "",
+                    "volume_ocid": "ocid1.volume.oc1.phx.volw01",
+                    "attachment_ocid": "",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "shape": "VM.Standard.E3.Flex",
+                    "volume_gbs": 1250,
+                    "volume_vpus_per_gb": 20,
+                    "state": "PREEMPTED_AWAITING_CAPACITY",
+                    "preemptible": True,
+                    "preemption_recoveries": 3,
+                    "remote_status": {"state": "RUNNING", "detail": "plane0_and_plane1_P2"},
+                },
             },
         },
     )
-    vpu_updates: list[int] = []
+    vpu_updates: list[tuple[str, int]] = []
+    launch_counter = {"n": 0}
 
     def fake_oci(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         joined = " ".join(cmd)
@@ -2233,8 +2282,10 @@ def test_target_recovery_volume_vpus_and_pilot_plane1_transition(phase1_tmp_dir:
         if "volume-attachment get" in joined:
             return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
         if "bv volume update" in joined:
-            vpu_updates.append(int(cmd[cmd.index("--vpus-per-gb") + 1]))
-            return _ok_proc(json.dumps({"data": {"id": "ocid1.volume.oc1.phx.volw04"}}))
+            vid = cmd[cmd.index("--volume-id") + 1]
+            vpu = int(cmd[cmd.index("--vpus-per-gb") + 1])
+            vpu_updates.append((vid, vpu))
+            return _ok_proc(json.dumps({"data": {"id": vid, "vpus-per-gb": vpu}}))
         if "bv volume get" in joined:
             return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
         if "list-vnics" in joined:
@@ -2242,10 +2293,11 @@ def test_target_recovery_volume_vpus_and_pilot_plane1_transition(phase1_tmp_dir:
         if "compute instance list" in joined:
             return _ok_proc(json.dumps({"data": []}))
         if "compute instance launch" in joined:
-            return _ok_proc(json.dumps({"data": {"id": "ocid1.instance.oc1.phx.recw04"}}))
+            launch_counter["n"] += 1
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.instance.oc1.phx.rec{launch_counter['n']}"}}))
         if "volume-attachment attach" in joined:
             return _ok_proc(
-                json.dumps({"data": {"id": "ocid1.volumeattachment.oc1.phx.newattw04", "device": "/dev/oracleoci/oraclevdb"}})
+                json.dumps({"data": {"id": f"ocid1.volumeattachment.oc1.phx.newatt{launch_counter['n']}", "device": "/dev/oracleoci/oraclevdb"}})
             )
         return _ok_proc(json.dumps({"data": {}}))
 
@@ -2273,9 +2325,15 @@ def test_target_recovery_volume_vpus_and_pilot_plane1_transition(phase1_tmp_dir:
         monotonic_fn=lambda: 100.0,
     )
     assert rep["ok"] is True
-    assert vpu_updates == [0, 20], f"Active Plane-0 staging worker w04_p6 must recover at 20 VPU, got {vpu_updates}"
+    assert all(vpu == 0 for _vid, vpu in vpu_updates), f"Staging recoveries must never re-bump to 20 VPU, got {vpu_updates}"
+    assert set(vpu_updates) == {
+        ("ocid1.volume.oc1.phx.volw04", 0),
+        ("ocid1.volume.oc1.phx.volw00", 0),
+    }
     reloaded = json.loads(state_p.read_text(encoding="utf-8"))
-    assert reloaded["workers"]["w04_p6"]["volume_vpus_per_gb"] == 20
+    for wid in ("w04_p6", "w00_p1_ablator", "w01_pilot"):
+        assert reloaded["workers"][wid]["state"] == "RUNNING"
+        assert reloaded["workers"][wid]["volume_vpus_per_gb"] == 0
 
 
 def test_supervise_phase1_once_pregates_unseen_soc_spawns_at_165_usd_cutoff(

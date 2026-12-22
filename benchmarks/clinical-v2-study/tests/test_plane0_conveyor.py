@@ -3490,6 +3490,14 @@ class TestPlane0Conveyor(unittest.TestCase):
             self.assertEqual(cloud_budget.samtools_threads, 8)
             self.assertEqual(cloud_budget.rclone_bwlimit, "off")
             self.assertEqual(cloud_budget.reason, "cloud_burst_unthrottled")
+            with mock.patch.object(self.mod.os, "cpu_count", return_value=8), mock.patch.object(
+                self.mod, "read_mem_total_gib", return_value=32
+            ):
+                cloud_8_plan = self.mod.resolve_worker_thread_plan()
+                self.assertEqual(cloud_8_plan.threads, 8)
+                self.assertEqual(cloud_8_plan.mem_gib, 32)
+                self.assertEqual(cloud_8_plan.align_threads, 7)
+
             with mock.patch.object(self.mod.os, "cpu_count", return_value=16), mock.patch.object(
                 self.mod, "read_mem_total_gib", return_value=64
             ):
@@ -3497,6 +3505,29 @@ class TestPlane0Conveyor(unittest.TestCase):
                 self.assertEqual(cloud_plan.threads, 16)
                 self.assertEqual(cloud_plan.mem_gib, 64)
                 self.assertEqual(cloud_plan.align_threads, 14)
+
+            # Verify align_threads scaling across <=8 (ncpu-1, floor 4) vs >8 (ncpu-2) boundaries
+            for ncpu, expected_align in ((4, 4), (5, 4), (6, 5), (7, 6), (8, 7), (9, 7), (12, 10), (16, 14), (24, 22)):
+                self.assertEqual(
+                    self.mod.solve_recipe_thread_plan(threads=ncpu, mem_gib=32).align_threads,
+                    expected_align,
+                    f"Unexpected align_threads for ncpu={ncpu}",
+                )
+
+            # Verify 8-vCPU cloud burst emits `bwa mem -t 7` for SRA_STREAM_BWA_CRAM
+            bwa_8_steps = self.mod.build_sra_align_steps(
+                recipe="SRA_STREAM_BWA_CRAM",
+                sra_path=self.td_path / "SRR_8VCPU.sra",
+                work_dir=self.td_path / "work_8vcpu",
+                ref_fasta=self.hs37d5_fa,
+                align_index=self.hs37d5_fa,
+                out_cram=self.td_path / "out_8vcpu.cram",
+                sample_name="SAMPLE_8VCPU",
+                library_id="LIB_8VCPU",
+                paired=True,
+                thread_plan=self.mod.solve_recipe_thread_plan(threads=8, mem_gib=32),
+            )
+            self.assertIn("mem -t 7 -p -K 40000000 -Y", bwa_8_steps[0].shell_cmd or "")
 
             # Explicit override beats auto-detection
             override_plan = self.mod.resolve_worker_thread_plan(threads=24, mem_gib=96)
