@@ -1485,6 +1485,9 @@ def _resolve_unit_truth_and_eval_bed(
         if is_sv:
             truth_candidates.append(("truthset_somaticSVs_COLO829.grch38.normalized.vcf.gz", None))
         truth_candidates.append(
+            ("COLO-829-NovaSeq--COLO-829BL-NovaSeq.snv.indel.final.v6.annotated.HighConfidence.final.vcf.gz", None)
+        )
+        truth_candidates.append(
             ("COLO-829-NovaSeq--COLO-829BL-NovaSeq.snv.indel.final.v6.annotated.vcf", None)
         )
     elif donor == "HS578T":

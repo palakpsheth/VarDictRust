@@ -2916,14 +2916,14 @@
       "dataset_id": "STATIC",
       "retain_until_pod": "PERMANENT",
       "transform_recipe": "STATIC_DOWNLOAD",
-      "dest": "static/truth/COLO-829-NovaSeq--COLO-829BL-NovaSeq.snv.indel.final.v6.annotated.vcf",
+      "dest": "static/truth/COLO-829-NovaSeq--COLO-829BL-NovaSeq.snv.indel.final.v6.annotated.HighConfidence.final.vcf.gz",
       "urls": [
-        "https://web.archive.org/web/20250913104443id_/https://bioinformatics.nygenome.org/wp-content/uploads/CancerCellLines/COLO-829-NovaSeq--COLO-829BL-NovaSeq.snv.indel.final.v6.annotated.vcf"
+        "https://storage.googleapis.com/lancet2-paper/truths/COLO829/nygc_truth/COLO-829-NovaSeq--COLO-829BL-NovaSeq.snv.indel.final.v6.annotated.HighConfidence.final.vcf.gz"
       ],
-      "est_dest_bytes": 5242880,
-      "est_tmp_bytes": 5242880,
+      "est_dest_bytes": 1838786,
+      "est_tmp_bytes": 1838786,
       "est_duration_sec": 5,
-      "md5": "9ba945389be46182c7e1cb54c1acc95f"
+      "md5": "c23e7f68900ffc2605345704a5f9ddfa"
     },
     {
       "id": "P0_SOC_SEQC2_SPP_SPP_GT_1_1_100X_bwa_somaticSniper_vcf_gz",
