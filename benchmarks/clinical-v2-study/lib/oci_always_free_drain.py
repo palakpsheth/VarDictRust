@@ -9,9 +9,11 @@ Design invariants:
 - Zero top-level `import oci`: invokes OCI CLI via `lib.oci_control_plane.OciCliRunner`.
 - Cross-host Google Drive upload coordination (`620 + 50 <= 670 GiB/24h < 750 GiB` cliff)
   fails closed if any declared active peer upload ledger is missing or stale (`> 2h`).
-- Bounded transfer sessions (`--max-duration 40m --cutoff-mode=soft` + `RCLONE_MAX_DURATION`
-  / `RCLONE_CUTOFF_MODE`) paired with `< 45m` OAuth token freshness and `>= 40 GiB` free
-  root disk space checks on Always-Free `A1.Flex`.
+- Gentle, bounded transfer sessions (`--bwlimit 15M --drive-chunk-size 64M --drive-upload-cutoff 64M
+  --tpslimit 2.0 --tpslimit-burst 2 --transfers 1 --max-duration 180m --cutoff-mode=soft` +
+  matching `RCLONE_*` env vars) preventing cloud-IP automated-traffic triggers while allowing
+  68–105 GB CRAMs (~76–117m at 15 MB/s) to finish uninterrupted alongside `< 45m` OAuth token
+  freshness and `>= 40 GiB` free root disk space checks on Always-Free `A1.Flex`.
 - Always-Free Object Storage Priority-0 mirror enforces live `approximateSize` check
   strictly `<= 9_000_000_000` bytes (`9.0 GB` decimal `< 10.0 GB` free), bundles small
   TSVs/JSONs/shards/G1-G2 into `.tar.zst`, and passes `--force` on `oci os object put`.
@@ -102,14 +104,18 @@ GOOGLE_DRIVE_DAILY_CLIFF_BYTES: int = 750 * (1024**3)
 # Always-Free Object Storage hard cap: 9.0 GB DECIMAL (< 10.0 GB Oracle Always Free tier)
 MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES: int = 9_000_000_000
 
-# Peer ledger staleness, OAuth token age/expiry, rclone bounded duration, and head-node root headroom
+# Peer ledger staleness, OAuth token age/expiry, gentle rclone rate limits & bounded duration, and head-node root headroom
 MAX_PEER_LEDGER_STALENESS_SEC: float = 7200.0  # 2h fail-closed ceiling
-RCLONE_MAX_DURATION_FLAG: str = "40m"
+RCLONE_MAX_DURATION_FLAG: str = "180m"  # 3h soft ceiling so 68-105 GB CRAMs at 15M (~76-117m) finish uninterrupted
 RCLONE_CUTOFF_MODE_FLAG: str = "soft"
 RCLONE_DRIVE_CHUNK_SIZE_FLAG: str = "64M"
+RCLONE_DRAIN_BWLIMIT_FLAG: str = "15M"
+RCLONE_DRAIN_TPSLIMIT_FLAG: str = "2.0"
+RCLONE_DRAIN_TPSLIMIT_BURST_FLAG: int = 2
+RCLONE_DRAIN_TRANSFERS_FLAG: int = 1
 MAX_OAUTH_TOKEN_AGE_SEC: float = 45.0 * 60.0  # 45m (< 60m Google OAuth access token expiry)
 MIN_OAUTH_EXPIRY_REMAINING_SEC: float = 25.0 * 60.0  # 25m min parsed JSON token expiry TTL before starting upload
-LARGE_UPLOAD_MIN_OAUTH_EXPIRY_SEC: float = 50.0 * 60.0  # 50m min TTL for >= 40 GiB uploads (with 128M chunks)
+LARGE_UPLOAD_MIN_OAUTH_EXPIRY_SEC: float = 50.0 * 60.0  # 50m min TTL for >= 40 GiB uploads (kept fresh by 8m home timer)
 MIN_A1_ROOT_FREE_BYTES: int = 40 * (1024**3)  # >= 40 GiB free on /
 DEFAULT_DRAIN_X86_DEADMAN_SEC: int = 7 * 86400  # 7d hard safety cap ($6.38 max on 1 OCPU/4 GB E5.Flex)
 DEFAULT_VOLUME_MOUNT_ROOT: Path = Path("/mnt/media_backups/oci_volumes")
@@ -731,15 +737,51 @@ def build_drain_rclone_args(
     *,
     max_duration: str = RCLONE_MAX_DURATION_FLAG,
     cutoff_mode: str = RCLONE_CUTOFF_MODE_FLAG,
+    bwlimit: str = RCLONE_DRAIN_BWLIMIT_FLAG,
+    drive_chunk_size: str = RCLONE_DRIVE_CHUNK_SIZE_FLAG,
+    tpslimit: str | float = RCLONE_DRAIN_TPSLIMIT_FLAG,
+    tpslimit_burst: int = RCLONE_DRAIN_TPSLIMIT_BURST_FLAG,
+    transfers: int = RCLONE_DRAIN_TRANSFERS_FLAG,
 ) -> list[str]:
-    """Return bounded-duration rclone CLI flags preventing 60m in-memory OAuth token expiry."""
+    """Return gentle, bounded-duration rclone CLI flags for cloud-IP Google Drive drain uploads."""
     dur = str(max_duration or "").strip()
     mode = str(cutoff_mode or "").strip()
+    bw = str(bwlimit or "").strip()
+    chunk = str(drive_chunk_size or "").strip()
+    tps = str(tpslimit or "").strip()
+    burst = int(tpslimit_burst)
+    xfers = int(transfers)
     if not dur:
         raise ValueError("max_duration must be non-empty")
     if mode not in ("soft", "hard", "cautious"):
         raise ValueError(f"Unsupported rclone cutoff_mode: {cutoff_mode!r}")
-    return ["--max-duration", dur, f"--cutoff-mode={mode}"]
+    if not bw or bw.lower() == "off":
+        raise ValueError(f"drain bwlimit must be a finite rate (never 'off'), got {bwlimit!r}")
+    if not chunk:
+        raise ValueError("drive_chunk_size must be non-empty")
+    if float(tps) <= 0.0:
+        raise ValueError(f"tpslimit must be > 0, got {tpslimit!r}")
+    if burst < 1:
+        raise ValueError(f"tpslimit_burst must be >= 1, got {tpslimit_burst!r}")
+    if xfers < 1:
+        raise ValueError(f"transfers must be >= 1, got {transfers!r}")
+    return [
+        "--max-duration",
+        dur,
+        f"--cutoff-mode={mode}",
+        "--bwlimit",
+        bw,
+        "--drive-chunk-size",
+        chunk,
+        "--drive-upload-cutoff",
+        chunk,
+        "--tpslimit",
+        tps,
+        "--tpslimit-burst",
+        str(burst),
+        "--transfers",
+        str(xfers),
+    ]
 
 
 def _build_bounded_drain_env(
@@ -747,13 +789,21 @@ def _build_bounded_drain_env(
     *,
     max_duration: str = RCLONE_MAX_DURATION_FLAG,
     cutoff_mode: str = RCLONE_CUTOFF_MODE_FLAG,
+    bwlimit: str = RCLONE_DRAIN_BWLIMIT_FLAG,
     drive_chunk_size: str = RCLONE_DRIVE_CHUNK_SIZE_FLAG,
+    tpslimit: str | float = RCLONE_DRAIN_TPSLIMIT_FLAG,
+    tpslimit_burst: int = RCLONE_DRAIN_TPSLIMIT_BURST_FLAG,
+    transfers: int = RCLONE_DRAIN_TRANSFERS_FLAG,
 ) -> dict[str, str]:
     env_out = dict(os.environ if base_env is None else base_env)
     env_out["RCLONE_MAX_DURATION"] = str(max_duration)
     env_out["RCLONE_CUTOFF_MODE"] = str(cutoff_mode)
+    env_out["RCLONE_BWLIMIT"] = str(bwlimit)
     env_out["RCLONE_DRIVE_CHUNK_SIZE"] = str(drive_chunk_size)
     env_out["RCLONE_DRIVE_UPLOAD_CUTOFF"] = str(drive_chunk_size)
+    env_out["RCLONE_TPSLIMIT"] = str(tpslimit)
+    env_out["RCLONE_TPSLIMIT_BURST"] = str(int(tpslimit_burst))
+    env_out["RCLONE_TRANSFERS"] = str(int(transfers))
     return env_out
 
 
@@ -1146,6 +1196,7 @@ def run_priority0_fast_handoff(
         if coordinated_ledger is not None
         else OCI_MAX_DAILY_UPLOAD_BYTES
     )
+    rclone_flags = tuple(build_drain_rclone_args())
     drain_env = _build_bounded_drain_env()
     warnings: list[str] = []
 
@@ -1163,6 +1214,7 @@ def run_priority0_fast_handoff(
             ignore_blackout=True,
             dry_run=dry_run,
             env=drain_env,
+            rclone_flags=rclone_flags,
         )
     else:
         warnings.append(f"Run directory absent for {tag}: {run_dir}")
@@ -1190,6 +1242,7 @@ def run_priority0_fast_handoff(
         ignore_blackout=True,
         dry_run=dry_run,
         env=drain_env,
+        rclone_flags=rclone_flags,
     )
 
     # Query live Always-Free Object Storage bucket approximateSize BEFORE bundling/upload
@@ -1545,8 +1598,9 @@ def run_priority_drive_drain_cycle(
     dry_run: bool = False,
 ) -> DrainCycleReport:
     """
-    Execute a bounded-duration (`--max-duration 40m --cutoff-mode=soft`) A1.Flex Drive drain cycle:
-    1. Enforce `>= 40 GiB` free on `/`, `< 45m` OAuth token age (`>= 50m` TTL + `128M` chunks +
+    Execute a gentle, bounded-duration (`--bwlimit 15M --drive-chunk-size 64M --drive-upload-cutoff 64M
+    --tpslimit 2.0 --tpslimit-burst 2 --transfers 1 --max-duration 180m --cutoff-mode=soft`) A1.Flex Drive drain cycle:
+    1. Enforce `>= 40 GiB` free on `/`, `< 45m` OAuth token age (`>= 50m` TTL + `64M` chunks +
        per-invocation `0600` tmpfs copy for `>= 40 GiB` files), and fail-closed peer ledger freshness.
     2. Split comma-joined `vardictrust_pod` tags and mount attached `0-VPU` staging volumes at
        `/mnt/media_backups/oci_volumes/<wid>` when `volume_attachments` are supplied.
@@ -1703,6 +1757,7 @@ def run_priority_drive_drain_cycle(
                 ignore_blackout=True,
                 dry_run=dry_run,
                 env=drain_env,
+                rclone_flags=rclone_flags,
                 pre_file_transfer_hook=_pre_file_oauth_gate,
                 per_file_max_attempts=per_file_max_attempts,
                 per_file_retry_backoff_sec=per_file_retry_backoff_sec,
@@ -1737,6 +1792,7 @@ def run_priority_drive_drain_cycle(
             ignore_blackout=True,
             dry_run=dry_run,
             env=drain_env,
+            rclone_flags=rclone_flags,
         )
         _sync_cycle_ledger_into_coordinated(refseq_cycle_ledger, coordinated_ledger)
     finally:
@@ -2468,6 +2524,10 @@ __all__ = [
     "MIN_OAUTH_EXPIRY_REMAINING_SEC",
     "OCI_MAX_DAILY_UPLOAD_BYTES",
     "RCLONE_CUTOFF_MODE_FLAG",
+    "RCLONE_DRAIN_BWLIMIT_FLAG",
+    "RCLONE_DRAIN_TPSLIMIT_BURST_FLAG",
+    "RCLONE_DRAIN_TPSLIMIT_FLAG",
+    "RCLONE_DRAIN_TRANSFERS_FLAG",
     "RCLONE_DRIVE_CHUNK_SIZE_FLAG",
     "RCLONE_MAX_DURATION_FLAG",
     "CoordinatedUploadLedger",

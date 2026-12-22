@@ -1002,7 +1002,7 @@ def test_drain_loop_instance_principal_imds_live_and_real_cram31_sq_m5(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from lib.cohort_stager import validate_sq_m5_preflight
-    from lib.oci_always_free_drain import DrainCycleReport
+    from lib.oci_always_free_drain import DrainCycleReport, build_drain_rclone_args
 
     # 1. Real CRAM 3.1 @SQ M5 verification (git-tracked Colo829-18_S3-sort.bam -> hg19 chr1 CRAM 3.1)
     cram_p, crai_p, ref_fa, m5_chr1 = _build_real_colo829_cram31_slice(oci_tmp_dir / "real_cram_slice")
@@ -1065,7 +1065,7 @@ def test_drain_loop_instance_principal_imds_live_and_real_cram31_sq_m5(
             remaining_oci_daily_bytes=600 * (1024**3),
             root_free_bytes=100 * (1024**3),
             token_age_sec=120.0,
-            rclone_transfer_flags=("--max-duration", "40m", "--cutoff-mode=soft"),
+            rclone_transfer_flags=tuple(build_drain_rclone_args()),
             dry_run=False,
             ok=True,
             warnings=(),

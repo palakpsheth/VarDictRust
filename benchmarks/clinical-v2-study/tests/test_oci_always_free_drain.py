@@ -534,17 +534,20 @@ def test_drain_cycle_enforces_token_age_disk_free_priority_order_and_safe_delete
     call_order: list[str] = []
     seen_max_daily: list[int] = []
     seen_envs: list[dict] = []
+    seen_rclone_flags: list[tuple[str, ...]] = []
 
     def _fake_archive(**kw):
         call_order.append(f"pod:{kw['pod_id']}")
         seen_max_daily.append(int(kw["max_daily_upload_bytes"]))
         seen_envs.append(dict(kw.get("env") or {}))
+        seen_rclone_flags.append(tuple(kw.get("rclone_flags") or ()))
         return {"pod_id": kw["pod_id"], "archived": [{"id": it["id"]} for it in (kw.get("items") or [])], "failed": [], "deferred_daily_cap": [], "ok": True}
 
     def _fake_refseq(**kw):
         call_order.append("refseq")
         seen_max_daily.append(int(kw["max_daily_upload_bytes"]))
         seen_envs.append(dict(kw.get("env") or {}))
+        seen_rclone_flags.append(tuple(kw.get("rclone_flags") or ()))
         return {"direction": "push", "ok": True, "uploaded_bytes": 0}
 
     monkeypatch.setattr("lib.oci_always_free_drain.archive_pod_items_to_drive", _fake_archive)
@@ -580,7 +583,31 @@ def test_drain_cycle_enforces_token_age_disk_free_priority_order_and_safe_delete
 
     assert call_order == ["pod:P2", "refseq", "pod:P3"]
     assert all(cap == 620 * (1024**3) for cap in seen_max_daily)
-    assert all(e.get("RCLONE_MAX_DURATION") == RCLONE_MAX_DURATION_FLAG and e.get("RCLONE_CUTOFF_MODE") == "soft" for e in seen_envs)
+    assert all(
+        e.get("RCLONE_MAX_DURATION") == RCLONE_MAX_DURATION_FLAG
+        and e.get("RCLONE_CUTOFF_MODE") == "soft"
+        and e.get("RCLONE_BWLIMIT") == "15M"
+        and e.get("RCLONE_DRIVE_CHUNK_SIZE") == "64M"
+        and e.get("RCLONE_DRIVE_UPLOAD_CUTOFF") == "64M"
+        and e.get("RCLONE_TPSLIMIT") == "2.0"
+        and e.get("RCLONE_TPSLIMIT_BURST") == "2"
+        and e.get("RCLONE_TRANSFERS") == "1"
+        for e in seen_envs
+    )
+    assert all(
+        "--bwlimit" in fl
+        and "15M" in fl
+        and "--drive-chunk-size" in fl
+        and "64M" in fl
+        and "--drive-upload-cutoff" in fl
+        and "--tpslimit" in fl
+        and "2.0" in fl
+        and "--tpslimit-burst" in fl
+        and "--transfers" in fl
+        and "off" not in fl
+        and "128M" not in fl
+        for fl in seen_rclone_flags
+    )
     assert rep.verified_pods == ("P2",)
     assert "P3" in rep.unverified_pods
     assert rep.deleted_volume_ocids == ("ocid1.vol.p2",)
@@ -1226,6 +1253,159 @@ def test_drain_cycle_resolves_head_rclone_not_mounted_worker_volume_binary(
     assert seen_archive_rclone_bins == [str(head_rclone)]
     assert seen_verify_cmds and all(cmd[0] == str(head_rclone) for cmd in seen_verify_cmds)
     assert all(str(foreign_rclone) not in (b or "") for b in seen_archive_rclone_bins)
+
+
+def test_drain_gentle_rate_limit_flags_duration_headroom_and_no_128m_or_bwlimit_off(
+    oci_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression guard: drain_a1 must stay at --bwlimit 15M, 64M chunks, tpslimit 2.0, transfers 1, and >=180m duration."""
+    import lib.drive_archive as da
+    from lib.modal_plane0_burst import cloud_unthrottled_qos_probe
+    from lib.oci_always_free_drain import (
+        RCLONE_CUTOFF_MODE_FLAG,
+        RCLONE_DRAIN_BWLIMIT_FLAG,
+        RCLONE_DRAIN_TPSLIMIT_BURST_FLAG,
+        RCLONE_DRAIN_TPSLIMIT_FLAG,
+        RCLONE_DRAIN_TRANSFERS_FLAG,
+        RCLONE_DRIVE_CHUNK_SIZE_FLAG,
+        _build_bounded_drain_env,
+        build_drain_rclone_args,
+    )
+
+    assert RCLONE_DRAIN_BWLIMIT_FLAG == "15M"
+    assert RCLONE_DRIVE_CHUNK_SIZE_FLAG == "64M"
+    assert RCLONE_DRAIN_TPSLIMIT_FLAG == "2.0"
+    assert RCLONE_DRAIN_TPSLIMIT_BURST_FLAG == 2
+    assert RCLONE_DRAIN_TRANSFERS_FLAG == 1
+    assert RCLONE_CUTOFF_MODE_FLAG == "soft"
+    assert RCLONE_MAX_DURATION_FLAG == "180m"
+
+    # Duration headroom: at 15 MB/s, a 68.2 GB CRAM takes ~76m and a 105 GiB CRAM takes ~125m;
+    # RCLONE_MAX_DURATION_FLAG (180m = 10800s) must comfortably exceed both so neither is cut off.
+    assert RCLONE_MAX_DURATION_FLAG.endswith("m")
+    max_dur_sec = int(RCLONE_MAX_DURATION_FLAG[:-1]) * 60
+    est_68gb_sec = 68_200_000_000 / 15_000_000
+    est_105gib_sec = (105 * (1024**3)) / 15_000_000
+    assert max_dur_sec > est_68gb_sec * 1.5
+    assert max_dur_sec > est_105gib_sec * 1.2
+
+    flags = build_drain_rclone_args()
+    assert flags == [
+        "--max-duration",
+        "180m",
+        "--cutoff-mode=soft",
+        "--bwlimit",
+        "15M",
+        "--drive-chunk-size",
+        "64M",
+        "--drive-upload-cutoff",
+        "64M",
+        "--tpslimit",
+        "2.0",
+        "--tpslimit-burst",
+        "2",
+        "--transfers",
+        "1",
+    ]
+    assert "off" not in flags
+    assert "128M" not in flags
+
+    with pytest.raises(ValueError, match="bwlimit"):
+        build_drain_rclone_args(bwlimit="off")
+
+    drain_env = _build_bounded_drain_env({})
+    assert drain_env["RCLONE_BWLIMIT"] == "15M"
+    assert drain_env["RCLONE_DRIVE_CHUNK_SIZE"] == "64M"
+    assert drain_env["RCLONE_DRIVE_UPLOAD_CUTOFF"] == "64M"
+    assert drain_env["RCLONE_TPSLIMIT"] == "2.0"
+    assert drain_env["RCLONE_TPSLIMIT_BURST"] == "2"
+    assert drain_env["RCLONE_TRANSFERS"] == "1"
+    assert drain_env["RCLONE_MAX_DURATION"] == "180m"
+    assert drain_env["RCLONE_CUTOFF_MODE"] == "soft"
+
+    # End-to-end check: under VARDICTRUST_CLOUD_BURST=1 with a large (>= threshold) file,
+    # archive_pod_items_to_drive with drain rclone_flags MUST preserve 64M chunks, 15M bwlimit,
+    # tpslimit 2.0, tpslimit-burst 2, transfers 1, and per-invocation 0600 tmpfs rclone.conf.
+    monkeypatch.setenv("VARDICTRUST_CLOUD_BURST", "1")
+    monkeypatch.setattr(da, "LARGE_UPLOAD_THRESHOLD_BYTES", 1024)
+
+    manifest_slice = _load_real_manifest_slice({"P2_HPC5_ILM1_SampleA_SRR13289963"})
+    t1_item = manifest_slice["items"][0]
+    mf_path = oci_tmp_dir / "manifest_gentle.json"
+    mf_path.write_text(json.dumps(manifest_slice), encoding="utf-8")
+
+    prestage_dir = oci_tmp_dir / "prestage"
+    cram_p = prestage_dir / t1_item["dest"]
+    crai_p = Path(f"{cram_p}.crai")
+    cram_p.parent.mkdir(parents=True, exist_ok=True)
+    cram_p.write_bytes(b"C" * 4096)
+    crai_p.write_bytes(b"I" * 256)
+
+    conf_p = _write_mock_rclone_conf(oci_tmp_dir, age_sec=10.0)
+    captured: list[dict[str, object]] = []
+
+    def _capture_rclone(args, **kw):
+        inv_conf = Path(kw["rclone_config"])
+        captured.append(
+            {
+                "args": list(args),
+                "env": dict(kw.get("env") or {}),
+                "inv_conf": inv_conf,
+                "inv_conf_mode": inv_conf.stat().st_mode & 0o777,
+            }
+        )
+        return da.RcloneRunResult(
+            returncode=0,
+            ok=True,
+            stdout="",
+            stderr="",
+            cmd=tuple(args),
+            rc_socket_path=oci_tmp_dir / "xdg_runtime" / "fake.sock",
+            initial_budget=da.solve_study_network_qos(cloud_unthrottled_qos_probe()),
+            final_budget=da.solve_study_network_qos(cloud_unthrottled_qos_probe()),
+            bwlimit_updates=(),
+            bytes_transferred=4096,
+        )
+
+    monkeypatch.setattr(da, "_list_remote_files_recursive", lambda *_a, **_kw: (True, {}))
+    monkeypatch.setattr(da, "_remote_file_info", lambda *_a, **_kw: None)
+    monkeypatch.setattr(da, "run_rclone_with_live_qos", _capture_rclone)
+
+    arch_rep = da.archive_pod_items_to_drive(
+        pod_id="P2",
+        items=[t1_item],
+        cache_dir=oci_tmp_dir,
+        manifest_path=mf_path,
+        rclone_config=conf_p,
+        verify_remote=False,
+        qos_probe_fn=cloud_unthrottled_qos_probe,
+        ignore_blackout=True,
+        env=drain_env,
+        rclone_flags=flags,
+    )
+    assert arch_rep["ok"] is True
+    assert len(captured) == 2
+
+    cram_call = next(c for c in captured if str(cram_p) in c["args"])
+    cram_args = cram_call["args"]
+    cram_env = cram_call["env"]
+    assert cram_args[0] == "copyto"
+    assert "--bwlimit" in cram_args and cram_args[cram_args.index("--bwlimit") + 1] == "15M"
+    assert "--drive-chunk-size" in cram_args and cram_args[cram_args.index("--drive-chunk-size") + 1] == "64M"
+    assert "--drive-upload-cutoff" in cram_args and cram_args[cram_args.index("--drive-upload-cutoff") + 1] == "64M"
+    assert "--tpslimit" in cram_args and cram_args[cram_args.index("--tpslimit") + 1] == "2.0"
+    assert "--tpslimit-burst" in cram_args and cram_args[cram_args.index("--tpslimit-burst") + 1] == "2"
+    assert "--transfers" in cram_args and cram_args[cram_args.index("--transfers") + 1] == "1"
+    assert "--max-duration" in cram_args and cram_args[cram_args.index("--max-duration") + 1] == "180m"
+    assert "--cutoff-mode=soft" in cram_args
+    assert "128M" not in cram_args
+    assert "off" not in cram_args
+    assert cram_env["RCLONE_DRIVE_CHUNK_SIZE"] == "64M"
+    assert cram_env["RCLONE_DRIVE_UPLOAD_CUTOFF"] == "64M"
+    assert cram_env["RCLONE_BWLIMIT"] == "15M"
+    assert cram_call["inv_conf"] != conf_p
+    assert cram_call["inv_conf_mode"] == 0o600
+    assert not cram_call["inv_conf"].exists(), "Per-invocation 0600 tmpfs copy must be unlinked in finally"
 
 
 

@@ -504,6 +504,18 @@ def _has_flag(args: Sequence[str], flag: str) -> bool:
     return any(tok == flag or tok.startswith(prefix) for tok in args)
 
 
+def _get_flag_value(args: Sequence[str], flag: str) -> str | None:
+    prefix = flag + "="
+    for idx, tok in enumerate(args):
+        if tok == flag and idx + 1 < len(args):
+            val = str(args[idx + 1]).strip()
+            return val or None
+        if tok.startswith(prefix):
+            val = tok[len(prefix) :].strip()
+            return val or None
+    return None
+
+
 def _is_drive_remote_in_conf(conf_path: Path, rclone_args: Sequence[str]) -> bool:
     """Return True iff any remote:path token in rclone_args targets a `type = drive` section in conf_path."""
     if not conf_path.is_file():
@@ -651,6 +663,14 @@ def run_rclone_with_live_qos(
     subcmd = next((a for a in args_list if not a.startswith("-")), "")
     is_transfer = subcmd in _RCLONE_TRANSFER_SUBCMDS
 
+    explicit_bwlimit = _get_flag_value(args_list, "--bwlimit")
+    env_bwlimit = str(run_env.get("RCLONE_BWLIMIT") or "").strip() or None
+    pinned_bwlimit = explicit_bwlimit or env_bwlimit
+
+    env_tpslimit = str(run_env.get("RCLONE_TPSLIMIT") or "").strip() or None
+    env_tpslimit_burst = str(run_env.get("RCLONE_TPSLIMIT_BURST") or "").strip() or None
+    env_transfers = str(run_env.get("RCLONE_TRANSFERS") or "").strip() or None
+
     base_cmd: list[str] = [rc_bin, *args_list]
     if not _has_flag(args_list, "--config"):
         base_cmd.extend(["--config", str(conf_path)])
@@ -661,14 +681,23 @@ def run_rclone_with_live_qos(
     if not _has_flag(args_list, "--rc-addr"):
         base_cmd.extend(["--rc-addr", f"unix://{sock_path}"])
     if not _has_flag(args_list, "--bwlimit"):
-        base_cmd.extend(["--bwlimit", initial_budget.rclone_bwlimit])
+        base_cmd.extend(["--bwlimit", pinned_bwlimit if pinned_bwlimit is not None else initial_budget.rclone_bwlimit])
     if not _has_flag(args_list, "--tpslimit"):
-        base_cmd.extend(["--tpslimit", str(initial_budget.rclone_tpslimit)])
+        base_cmd.extend(["--tpslimit", env_tpslimit if env_tpslimit is not None else str(initial_budget.rclone_tpslimit)])
     if not _has_flag(args_list, "--tpslimit-burst"):
-        base_cmd.extend(["--tpslimit-burst", str(max(1, int(math.ceil(initial_budget.rclone_tpslimit))))])
+        if env_tpslimit_burst is not None:
+            eff_burst = env_tpslimit_burst
+        else:
+            eff_tps_str = _get_flag_value(args_list, "--tpslimit") or env_tpslimit
+            try:
+                eff_tps_val = float(eff_tps_str) if eff_tps_str is not None else float(initial_budget.rclone_tpslimit)
+            except ValueError:
+                eff_tps_val = float(initial_budget.rclone_tpslimit)
+            eff_burst = str(max(1, int(math.ceil(eff_tps_val))))
+        base_cmd.extend(["--tpslimit-burst", eff_burst])
     if is_transfer:
         if not _has_flag(args_list, "--transfers"):
-            base_cmd.extend(["--transfers", str(initial_budget.rclone_transfers)])
+            base_cmd.extend(["--transfers", env_transfers if env_transfers is not None else str(initial_budget.rclone_transfers)])
         if not _has_flag(args_list, "--checkers"):
             base_cmd.extend(["--checkers", str(initial_budget.rclone_checkers)])
         if not _has_flag(args_list, "--low-level-retries"):
@@ -691,7 +720,8 @@ def run_rclone_with_live_qos(
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
     bwlimit_updates: list[dict[str, Any]] = []
-    current_applied_bwlimit = initial_budget.rclone_bwlimit
+    bwlimit_pinned = pinned_bwlimit is not None
+    current_applied_bwlimit = pinned_bwlimit if bwlimit_pinned else initial_budget.rclone_bwlimit
     desired_budget = initial_budget
     observed_bytes_transferred: int | None = None
 
@@ -747,7 +777,8 @@ def run_rclone_with_live_qos(
                             pass
 
             if (
-                desired_budget.rclone_bwlimit != current_applied_bwlimit
+                not bwlimit_pinned
+                and desired_budget.rclone_bwlimit != current_applied_bwlimit
                 and sock_path.exists()
                 and (now_mono - last_rc_attempt) >= min(0.1, poll_interval)
             ):
@@ -1415,6 +1446,7 @@ def archive_pod_items_to_drive(
     per_file_max_attempts: int = 1,
     per_file_retry_backoff_sec: float = 15.0,
     retry_sleep_fn: Callable[[float], None] = time.sleep,
+    rclone_flags: Sequence[str] = (),
 ) -> dict[str, Any]:
     """
     Archive all `requires_any_prep(item)` artifacts (+ all generated sidecars) for `pod_id`
@@ -1689,19 +1721,19 @@ def archive_pod_items_to_drive(
                         raise RcloneOAuthHoldError(_redact_rclone_stderr(str(exc))) from exc
 
                 is_large_upload = int(sz) >= LARGE_UPLOAD_THRESHOLD_BYTES
-                copyto_args = (
-                    [
-                        "copyto",
-                        "--drive-chunk-size",
-                        LARGE_UPLOAD_DRIVE_CHUNK_SIZE,
-                        "--drive-upload-cutoff",
-                        LARGE_UPLOAD_DRIVE_CHUNK_SIZE,
-                        str(local_file),
-                        remote_target,
-                    ]
-                    if is_large_upload
-                    else ["copyto", str(local_file), remote_target]
+                extra_flags = [str(f) for f in rclone_flags]
+                caller_pinned_chunk = _has_flag(extra_flags, "--drive-chunk-size") or bool(
+                    str((env or {}).get("RCLONE_DRIVE_CHUNK_SIZE") or "").strip()
                 )
+                caller_pinned_cutoff = _has_flag(extra_flags, "--drive-upload-cutoff") or bool(
+                    str((env or {}).get("RCLONE_DRIVE_UPLOAD_CUTOFF") or "").strip()
+                )
+                copyto_args: list[str] = ["copyto", *extra_flags]
+                if is_large_upload and not caller_pinned_chunk:
+                    copyto_args.extend(["--drive-chunk-size", LARGE_UPLOAD_DRIVE_CHUNK_SIZE])
+                    if not caller_pinned_cutoff:
+                        copyto_args.extend(["--drive-upload-cutoff", LARGE_UPLOAD_DRIVE_CHUNK_SIZE])
+                copyto_args.extend([str(local_file), remote_target])
                 conf_cm = (
                     _per_invocation_tmpfs_rclone_conf(conf_path)
                     if is_large_upload
@@ -1710,9 +1742,10 @@ def archive_pod_items_to_drive(
                 with conf_cm as eff_conf_path:
                     inv_env = dict(run_env)
                     inv_env["RCLONE_CONFIG"] = str(eff_conf_path)
-                    if is_large_upload:
+                    if is_large_upload and not caller_pinned_chunk:
                         inv_env["RCLONE_DRIVE_CHUNK_SIZE"] = LARGE_UPLOAD_DRIVE_CHUNK_SIZE
-                        inv_env["RCLONE_DRIVE_UPLOAD_CUTOFF"] = LARGE_UPLOAD_DRIVE_CHUNK_SIZE
+                        if not caller_pinned_cutoff:
+                            inv_env["RCLONE_DRIVE_UPLOAD_CUTOFF"] = LARGE_UPLOAD_DRIVE_CHUNK_SIZE
                     res = run_rclone_with_live_qos(
                         copyto_args,
                         cache_dir=study_root,
@@ -2276,6 +2309,7 @@ def sync_csra_refseq_cache_with_drive(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
+    rclone_flags: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Mirror `$STUDY_CACHE_DIR/ncbi/public/refseq/` <-> `<remote>:<prefix>/ncbi/public/refseq/`."""
     if direction not in ("push", "pull"):
@@ -2352,7 +2386,7 @@ def sync_csra_refseq_cache_with_drive(
                 "ok": True,
             }
         res = run_rclone_with_live_qos(
-            ["copy", str(local_refseq), remote_dir, *_exclude_args()],
+            ["copy", *[str(f) for f in rclone_flags], str(local_refseq), remote_dir, *_exclude_args()],
             cache_dir=study_root,
             rclone_config=conf_path,
             rclone_bin=rc_bin,
@@ -2482,6 +2516,7 @@ def sync_run_artifacts_to_drive(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
+    rclone_flags: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Push versioned run outputs under `$STUDY_CACHE_DIR/runs/<engine_tag>/` to Google Drive."""
     tag = _validate_engine_tag(engine_tag)
@@ -2569,7 +2604,7 @@ def sync_run_artifacts_to_drive(
         }
 
     res = run_rclone_with_live_qos(
-        ["copy", str(local_run), remote_dir, *_exclude_args(excludes)],
+        ["copy", *[str(f) for f in rclone_flags], str(local_run), remote_dir, *_exclude_args(excludes)],
         cache_dir=study_root,
         rclone_config=conf_path,
         rclone_bin=rc_bin,
@@ -2626,6 +2661,7 @@ def sync_goldens_to_drive(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     supervisor: ProcessGroupSupervisor | None = None,
+    rclone_flags: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Push harvested G1-G4 goldens under `$STUDY_CACHE_DIR/goldens/` to Google Drive with delta ledgering."""
     study_root, _ = resolve_cache_paths(cache_dir)
@@ -2717,7 +2753,7 @@ def sync_goldens_to_drive(
         }
 
     res = run_rclone_with_live_qos(
-        ["copy", str(local_goldens), remote_dir, *_exclude_args()],
+        ["copy", *[str(f) for f in rclone_flags], str(local_goldens), remote_dir, *_exclude_args()],
         cache_dir=study_root,
         rclone_config=conf_path,
         rclone_bin=rc_bin,

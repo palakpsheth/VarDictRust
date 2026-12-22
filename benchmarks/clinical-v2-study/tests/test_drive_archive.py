@@ -2243,6 +2243,172 @@ def test_push_pod_cli_exits_rc2_on_any_deferral_or_cooldown_and_128m_large_uploa
     assert not inv_copy_path.exists(), "Per-invocation 0600 tmpfs copy must be unlinked in finally"
 
 
+def test_run_rclone_with_live_qos_respects_pinned_drain_bwlimit_and_no_128m_bump(
+    drive_env: dict[str, pathlib.Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Regression guard:
+    1. When --bwlimit 15M (or RCLONE_BWLIMIT=15M) + gentle flags are pinned under
+       VARDICTRUST_CLOUD_BURST=1, run_rclone_with_live_qos MUST pass those exact flags
+       and MUST NOT overwrite bwlimit to 'off' mid-transfer even when QoS transitions.
+    2. archive_pod_items_to_drive MUST preserve caller-pinned 64M chunks on >=40 GiB files
+       (while non-drain callers without pinned chunk flags still bump to 128M).
+    """
+    import lib.drive_archive as da
+    from lib.modal_plane0_burst import cloud_unthrottled_qos_probe
+    from lib.oci_always_free_drain import _build_bounded_drain_env, build_drain_rclone_args
+
+    cache_dir = drive_env["cache_dir"]
+    rclone_conf = drive_env["rclone_conf"]
+    monkeypatch.setenv("VARDICTRUST_CLOUD_BURST", "1")
+
+    src_file = drive_env["prestage_dir"] / "drain_pinned_3m.bin"
+    src_file.write_bytes(os.urandom(3 * 1024 * 1024))
+    remote_dst = f"{DEFAULT_RCLONE_REMOTE}:{DEFAULT_REMOTE_PREFIX}/drain_pinned/drain_pinned_3m.bin"
+
+    # Probe transitions from tier2 (768k:5M) -> cloud_unthrottled (off under VARDICTRUST_CLOUD_BURST=1)
+    probe_n = {"n": 0}
+
+    def transitioning_probe() -> MediaQoSSnapshot:
+        probe_n["n"] += 1
+        if probe_n["n"] == 1:
+            return _make_snapshot(is_video_streaming=True, remote_video_count=2)
+        return cloud_unthrottled_qos_probe()
+
+    bw_changes: list[tuple[object, dict[str, object]]] = []
+    drain_flags = build_drain_rclone_args()
+    drain_env = _build_bounded_drain_env(os.environ)
+
+    res = run_rclone_with_live_qos(
+        ["copyto", *drain_flags, str(src_file), remote_dst],
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=transitioning_probe,
+        qos_poll_sec=0.05,
+        hysteresis_sec=0.05,
+        ignore_blackout=True,
+        on_bwlimit_change=lambda b, r: bw_changes.append((b, r)),
+        env=drain_env,
+    )
+    assert res.ok is True, f"rclone failed: rc={res.returncode} stderr={res.stderr}"
+    assert res.cmd[res.cmd.index("--bwlimit") + 1] == "15M"
+    assert res.cmd[res.cmd.index("--drive-chunk-size") + 1] == "64M"
+    assert res.cmd[res.cmd.index("--drive-upload-cutoff") + 1] == "64M"
+    assert res.cmd[res.cmd.index("--tpslimit") + 1] == "2.0"
+    assert res.cmd[res.cmd.index("--tpslimit-burst") + 1] == "2"
+    assert res.cmd[res.cmd.index("--transfers") + 1] == "1"
+    assert res.cmd[res.cmd.index("--max-duration") + 1] == "180m"
+    assert "--cutoff-mode=soft" in res.cmd
+    assert "off" not in res.cmd
+    assert "128M" not in res.cmd
+    assert res.bwlimit_updates == (), f"Pinned --bwlimit 15M must never be overwritten by QoS watcher: {res.bwlimit_updates}"
+    assert bw_changes == []
+
+    # Env-only pinning (no CLI flags) must also override cloud_burst 'off'/4.0/4 defaults
+    remote_dst_env = f"{DEFAULT_RCLONE_REMOTE}:{DEFAULT_REMOTE_PREFIX}/drain_pinned/drain_pinned_env_3m.bin"
+    probe_n["n"] = 0
+    res_env = run_rclone_with_live_qos(
+        ["copyto", str(src_file), remote_dst_env],
+        cache_dir=cache_dir,
+        rclone_config=rclone_conf,
+        rclone_bin=str(RCLONE_BIN),
+        qos_probe_fn=transitioning_probe,
+        qos_poll_sec=0.05,
+        hysteresis_sec=0.05,
+        ignore_blackout=True,
+        env=drain_env,
+    )
+    assert res_env.ok is True
+    assert res_env.cmd[res_env.cmd.index("--bwlimit") + 1] == "15M"
+    assert res_env.cmd[res_env.cmd.index("--tpslimit") + 1] == "2.0"
+    assert res_env.cmd[res_env.cmd.index("--tpslimit-burst") + 1] == "2"
+    assert res_env.cmd[res_env.cmd.index("--transfers") + 1] == "1"
+    assert "off" not in res_env.cmd
+    assert res_env.bwlimit_updates == ()
+
+    # Non-drain caller without pinned chunk flags STILL bumps >= threshold files to 128M,
+    # whereas drain caller with rclone_flags keeps 64M.
+    monkeypatch.setattr(da, "LARGE_UPLOAD_THRESHOLD_BYTES", 1024)
+    large_cram = drive_env["prestage_dir"] / "a1_cram" / "large_test.cram"
+    large_cram.parent.mkdir(parents=True, exist_ok=True)
+    large_cram.write_bytes(b"X" * 4096)
+    pathlib.Path(f"{large_cram}.crai").write_bytes(b"Y" * 128)
+    mf = {
+        "schema_version": "1",
+        "references": {},
+        "items": [
+            {
+                "id": "LARGE_TEST_ITEM",
+                "pod_id": "P1",
+                "transform_recipe": "SRA_STREAM_BWA_CRAM",
+                "dest": "a1_cram/large_test.cram",
+            }
+        ],
+    }
+    mf_p = cache_dir / "manifest_large_chunk.json"
+    mf_p.write_text(json.dumps(mf), encoding="utf-8")
+
+    seen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _rec_rclone(args, **kw):
+        seen_calls.append((list(args), dict(kw.get("env") or {})))
+        return da.RcloneRunResult(
+            returncode=0,
+            ok=True,
+            stdout="",
+            stderr="",
+            cmd=tuple(args),
+            rc_socket_path=cache_dir / "xdg_runtime" / "fake.sock",
+            initial_budget=da.solve_study_network_qos(cloud_unthrottled_qos_probe()),
+            final_budget=da.solve_study_network_qos(cloud_unthrottled_qos_probe()),
+            bwlimit_updates=(),
+            bytes_transferred=4096,
+        )
+
+    monkeypatch.setattr(da, "_list_remote_files_recursive", lambda *_a, **_kw: (True, {}))
+    monkeypatch.setattr(da, "_remote_file_info", lambda *_a, **_kw: None)
+    monkeypatch.setattr(da, "run_rclone_with_live_qos", _rec_rclone)
+
+    # 1) Non-drain: bumps to 128M
+    rep_non_drain = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=mf_p,
+        rclone_config=rclone_conf,
+        verify_remote=False,
+        qos_probe_fn=cloud_unthrottled_qos_probe,
+        ignore_blackout=True,
+    )
+    assert rep_non_drain["ok"] is True
+    nd_args, nd_env = next(pair for pair in seen_calls if str(large_cram) in pair[0])
+    assert nd_args[nd_args.index("--drive-chunk-size") + 1] == "128M"
+    assert nd_args[nd_args.index("--drive-upload-cutoff") + 1] == "128M"
+    assert nd_env["RCLONE_DRIVE_CHUNK_SIZE"] == "128M"
+
+    # 2) Drain with gentle flags: stays at 64M + 15M bwlimit
+    seen_calls.clear()
+    rep_drain = archive_pod_items_to_drive(
+        pod_id="P1",
+        cache_dir=cache_dir,
+        manifest_path=mf_p,
+        rclone_config=rclone_conf,
+        verify_remote=False,
+        qos_probe_fn=cloud_unthrottled_qos_probe,
+        ignore_blackout=True,
+        env=drain_env,
+        rclone_flags=drain_flags,
+    )
+    assert rep_drain["ok"] is True
+    d_args, d_env = next(pair for pair in seen_calls if str(large_cram) in pair[0])
+    assert d_args[d_args.index("--drive-chunk-size") + 1] == "64M"
+    assert d_args[d_args.index("--drive-upload-cutoff") + 1] == "64M"
+    assert d_args[d_args.index("--bwlimit") + 1] == "15M"
+    assert "128M" not in d_args
+    assert d_env["RCLONE_DRIVE_CHUNK_SIZE"] == "64M"
+    assert d_env["RCLONE_DRIVE_UPLOAD_CUTOFF"] == "64M"
+
+
 
 
 
