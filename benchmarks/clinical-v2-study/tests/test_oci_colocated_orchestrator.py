@@ -1846,13 +1846,17 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Verify WGS modern per-shard timeout ceiling is 72000s (20h) while legacy Arm_A (14400s),
-    non-WGS / panel shards (36000s), and unsharded non-WGS invocations (None) stay unchanged.
+    Verify long-read / non-Illumina WGS modern per-shard timeout ceiling is 72000s (20h),
+    short-read Illumina WGS modern shards cap at 14400s (4h) to avoid 20h stalls on the
+    known v1.3 C03-D1 chr2 satellite storm, legacy Arm_A stays 14400s, non-WGS / panel
+    shards stay 36000s, and unsharded non-WGS invocations stay None.
     """
     from lib.caller_arms import ArmInvocation
     from lib.oci_colocated_orchestrator import (
         _ARM_A_SHARD_TIMEOUT_SEC,
+        _LONG_READ_WGS_SHARD_TIMEOUT_SEC,
         _NON_WGS_SHARD_TIMEOUT_SEC,
+        _SHORT_READ_WGS_SHARD_TIMEOUT_SEC,
         _WGS_SHARD_TIMEOUT_SEC,
         _resolve_shard_timeout_sec,
     )
@@ -1860,16 +1864,20 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
     for env_k in (
         "VARDICTRUST_SHARD_TIMEOUT_SEC",
         "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_SHORT_READ_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC",
         "VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC",
         "VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC",
     ):
         monkeypatch.delenv(env_k, raising=False)
 
+    assert _LONG_READ_WGS_SHARD_TIMEOUT_SEC == 72000.0
     assert _WGS_SHARD_TIMEOUT_SEC == 72000.0
+    assert _SHORT_READ_WGS_SHARD_TIMEOUT_SEC == 14400.0
     assert _NON_WGS_SHARD_TIMEOUT_SEC == 36000.0
     assert _ARM_A_SHARD_TIMEOUT_SEC == 14400.0
 
-    # 1. Real P8a C03-D1 195x/169x Illumina somatic WGS anchor (incl. shared `--preset somatic`)
+    # 1a. Real P8a C03-D1 195x/169x Illumina somatic WGS anchor caps at 14400s (4h)
     p8a_mf = oci_tmp_dir / "p8a_timeout_ceil.json"
     _write_verbatim_manifest_slice(
         p8a_mf,
@@ -1889,9 +1897,48 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
         shards = by_arm[modern_arm].contig_shards
         assert len(shards) >= 3
         for sh in shards:
-            assert _resolve_shard_timeout_sec(sh) == 72000.0
+            assert _resolve_shard_timeout_sec(sh) == 14400.0
     for sh_a in by_arm["Arm_A"].contig_shards:
         assert _resolve_shard_timeout_sec(sh_a) == 14400.0
+
+    # 1b. Long-read / non-Illumina WGS (ONT, HiFi, Ultima, Axelios) keep 72000s (20h)
+    p4b_mf = oci_tmp_dir / "p4b_timeout_ceil.json"
+    _write_verbatim_manifest_slice(p4b_mf, {"P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001"})
+    plan_p4b = build_colocated_pod_execution_plan(
+        "P4b",
+        manifest_path=p4b_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        gate_g_info={"locked": True, "gate_g_mask": "all", "provenance": "live_issue185"},
+        include_unseen_soc=False,
+        arms_filter=("Arm_A", "Arm_B1", "Arm_B2", "SubArm_fisher"),
+    )
+    by_arm_ont = {inv.arm_id: inv for inv in plan_p4b.arm_invocations}
+    for modern_arm in ("Arm_B1", "Arm_B2", "SubArm_fisher"):
+        for sh in by_arm_ont[modern_arm].contig_shards:
+            assert _resolve_shard_timeout_sec(sh) == 72000.0
+    for sh_a in by_arm_ont["Arm_A"].contig_shards:
+        assert _resolve_shard_timeout_sec(sh_a) == 14400.0
+
+    for ds_id, item_id in (
+        ("C15-D3", "P10_C15D3_HG008_Revio_HiFi_T_106x"),
+        ("C11-D2", "P9_C11D2_HG008_Ultima_T_157x"),
+        ("C08-D1", "P8_C08D1_HG008_Axelios1_T_119X"),
+    ):
+        lr_shard = ArmInvocation(
+            arm_id="Arm_B2",
+            dataset_id=ds_id,
+            item_id=item_id,
+            argv=["vardictrust", "-G", "ref.fa", "-b", f"{item_id}.cram", "-N", "SM", "--compat=off", "-R", "chr1:1-100000", "--output", "o.vcf.gz", "--stats-json", "s.json", "--tbi"],
+            out_path=oci_tmp_dir / f"{item_id}.vcf.gz",
+            stats_json_path=oci_tmp_dir / f"{item_id}.stats.json",
+            expected_unsupported=False,
+            mode="somatic",
+            ref_fasta_id="GRCh38_GIABv3",
+            notes="Long-read / non-Illumina WGS shard",
+            contig="chr1",
+        )
+        assert _resolve_shard_timeout_sec(lr_shard) == 72000.0
 
     # 2. Unsharded P1 non-WGS / panel invocations remain None; sharded non-WGS / panel shards remain 36000s
     p1_mf = oci_tmp_dir / "p1_non_wgs_timeout.json"

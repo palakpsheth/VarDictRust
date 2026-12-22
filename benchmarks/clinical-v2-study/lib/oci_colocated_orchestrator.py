@@ -2509,7 +2509,9 @@ def _derive_default_harvest_cases(
 
 _ARM_A_SHARD_TIMEOUT_SEC: float = 14400.0
 _NON_WGS_SHARD_TIMEOUT_SEC: float = 36000.0
-_WGS_SHARD_TIMEOUT_SEC: float = 72000.0
+_SHORT_READ_WGS_SHARD_TIMEOUT_SEC: float = 14400.0
+_LONG_READ_WGS_SHARD_TIMEOUT_SEC: float = 72000.0
+_WGS_SHARD_TIMEOUT_SEC: float = _LONG_READ_WGS_SHARD_TIMEOUT_SEC
 _MODERN_SHARD_TIMEOUT_SEC: float = _WGS_SHARD_TIMEOUT_SEC
 _SHARD_TIMEOUT_EXIT_CODE: int = 124
 _WGS_DATASET_CLASSIFICATION_CACHE: tuple[frozenset[str], frozenset[str]] | None = None
@@ -2517,8 +2519,13 @@ _NON_WGS_PRESETS: frozenset[str] = frozenset(
     {"wes", "amplicon", "ctdna", "umi-duplex", "crispr", "rna"}
 )
 _WGS_ONLY_PRESETS: frozenset[str] = frozenset({"wgs", "hifi", "ont"})
+_LONG_READ_PRESETS: frozenset[str] = frozenset({"hifi", "ont"})
 _NON_WGS_KEYWORD_RE = re.compile(
     r"(?:^|[^a-z0-9])(panel|amplicon|wes|exome|ctdna|crispr|rna|capture)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_LONG_READ_OR_NON_ILLUMINA_WGS_RE = re.compile(
+    r"(?:^|[^a-z0-9])(ont|nanopore|hifi|pacbio|revio|ultima|ug[0-9]*|axelios[0-9]*|onso)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -2583,11 +2590,43 @@ def _is_wgs_arm_invocation(inv: ArmInvocation) -> bool:
     return True
 
 
+def _is_long_read_or_non_illumina_wgs_invocation(inv: ArmInvocation) -> bool:
+    """
+    Return True when a WGS shard belongs to a long-read or non-Illumina high-cost
+    chemistry (`ONT`, `HiFi`/`PacBio`/`Revio`, `Ultima`, `Axelios`, `Onso`) that
+    legitimately needs the 72000s (20h) per-shard ceiling, vs short-read Illumina WGS
+    (14400s / 4h, preventing 20h stalls on the known v1.3 `C03-D1 chr2:32,916,253`
+    collapsed-satellite re-scan storm).
+    """
+    argv = inv.argv or []
+    for idx, tok in enumerate(argv):
+        s = str(tok)
+        preset_val: str | None = None
+        if s == "--preset" and idx + 1 < len(argv):
+            preset_val = str(argv[idx + 1])
+        elif s.startswith("--preset="):
+            preset_val = s.split("=", 1)[1]
+        if preset_val is not None and preset_val.strip().lower().replace("_", "-") in _LONG_READ_PRESETS:
+            return True
+    haystack = " ".join(
+        [
+            str(inv.dataset_id or ""),
+            str(inv.item_id or ""),
+            str(inv.notes or ""),
+            " ".join(str(t) for t in argv if not str(t).startswith("-")),
+        ]
+    )
+    return bool(_LONG_READ_OR_NON_ILLUMINA_WGS_RE.search(haystack))
+
+
 def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
     """
     Return bounded per-contig shard timeout for VarDictRust shards (None for non-sharded/SoC):
       - `Arm_A`: 14400s (`VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC`)
-      - WGS modern shards: 72000s (20h; `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
+      - Long-read / non-Illumina WGS modern shards (`ONT`/`HiFi`/`Ultima`/`Axelios`/`Onso`):
+        72000s (20h; `VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
+      - Short-read Illumina WGS modern shards:
+        14400s (4h; `VARDICTRUST_SHORT_READ_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
       - Non-WGS / panel shards: 36000s (10h; `VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
     """
     if inv.contig is None or inv.mode in ("soc_unseen_oci", "soc_local", "soc_published"):
@@ -2596,8 +2635,20 @@ def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
         env_keys: tuple[str, ...] = ("VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC",)
         default_sec = _ARM_A_SHARD_TIMEOUT_SEC
     elif _is_wgs_arm_invocation(inv):
-        env_keys = ("VARDICTRUST_WGS_SHARD_TIMEOUT_SEC", "VARDICTRUST_SHARD_TIMEOUT_SEC")
-        default_sec = _WGS_SHARD_TIMEOUT_SEC
+        if _is_long_read_or_non_illumina_wgs_invocation(inv):
+            env_keys = (
+                "VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC",
+                "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
+                "VARDICTRUST_SHARD_TIMEOUT_SEC",
+            )
+            default_sec = _LONG_READ_WGS_SHARD_TIMEOUT_SEC
+        else:
+            env_keys = (
+                "VARDICTRUST_SHORT_READ_WGS_SHARD_TIMEOUT_SEC",
+                "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
+                "VARDICTRUST_SHARD_TIMEOUT_SEC",
+            )
+            default_sec = _SHORT_READ_WGS_SHARD_TIMEOUT_SEC
     else:
         env_keys = ("VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC", "VARDICTRUST_SHARD_TIMEOUT_SEC")
         default_sec = _NON_WGS_SHARD_TIMEOUT_SEC
