@@ -1501,7 +1501,7 @@ def _build_bind_mount_volume_script(
 
 
 def _build_unmount_volume_script(worker_id: str) -> str:
-    """Stop worker + Docker cleanly and unmount tmpfs + single-vfsmount `$CACHE` before detach."""
+    """Stop worker, detached bg uploader, and Docker cleanly, then unmount tmpfs + `$CACHE` before detach."""
     q_cache = shlex.quote(PHASE1_REMOTE_CACHE_DIR)
     q_wid = shlex.quote(worker_id)
     return (
@@ -1509,13 +1509,18 @@ def _build_unmount_volume_script(worker_id: str) -> str:
         f"CACHE={q_cache}\n"
         f"WORKER_ID={q_wid}\n"
         "sudo systemctl stop vardictrust-phase1-worker.service 2>/dev/null || true\n"
+        "pkill -TERM -f '[l]ib\\.oci_bg_uploader' 2>/dev/null || true\n"
+        "pkill -TERM -f '[.]rclone_bg_' 2>/dev/null || true\n"
+        "sleep 2\n"
+        "pkill -KILL -f '[l]ib\\.oci_bg_uploader' 2>/dev/null || true\n"
+        "pkill -KILL -f '[.]rclone_bg_' 2>/dev/null || true\n"
         "sudo systemctl stop docker.socket docker.service 2>/dev/null || true\n"
         "sync\n"
         'if mountpoint -q "$CACHE/xdg_config/rclone" && mountpoint -q "$CACHE"; then\n'
-        '  sudo umount "$CACHE/xdg_config/rclone" && sudo umount "$CACHE"\n'
+        '  sudo umount "$CACHE/xdg_config/rclone" && sudo umount "$CACHE" || { sudo fuser -km "$CACHE" 2>/dev/null || true; sleep 1; if mountpoint -q "$CACHE/xdg_config/rclone"; then sudo umount "$CACHE/xdg_config/rclone"; fi; sudo umount "$CACHE"; }\n'
         "else\n"
         '  if mountpoint -q "$CACHE/xdg_config/rclone"; then sudo umount "$CACHE/xdg_config/rclone"; fi\n'
-        '  if mountpoint -q "$CACHE"; then sudo umount "$CACHE"; fi\n'
+        '  if mountpoint -q "$CACHE"; then sudo umount "$CACHE" || { sudo fuser -km "$CACHE" 2>/dev/null || true; sleep 1; sudo umount "$CACHE"; }; fi\n'
         "fi\n"
         'echo "UNMOUNT_OK:${WORKER_ID}"\n'
     )

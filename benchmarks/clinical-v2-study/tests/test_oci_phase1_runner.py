@@ -3190,6 +3190,23 @@ def test_install_and_start_worker_service_sets_oom_policy_continue(phase1_tmp_di
     assert "Restart=no\nOOMPolicy=continue\n" in remote_cmd
 
 
+def test_build_unmount_volume_script_stops_detached_bg_uploader_and_has_fuser_fallback() -> None:
+    """
+    Regression for w01c_p4a handoff `umount: target is busy (rc=32)` caused by detached
+    `lib.oci_bg_uploader` sidecars holding open handles on `$CACHE`.
+    """
+    from lib.oci_phase1_runner import _build_unmount_volume_script
+
+    sh = _build_unmount_volume_script("w01c_p4a")
+    syn = subprocess.run(["bash", "-n"], input=sh, text=True, capture_output=True, check=False)
+    assert syn.returncode == 0, f"bash -n failed: {syn.stderr}"
+    assert "[l]ib\\.oci_bg_uploader" in sh
+    assert "[.]rclone_bg_" in sh
+    assert "fuser -km" in sh
+    assert sh.index("pkill -TERM -f '[l]ib\\.oci_bg_uploader'") < sh.index('sudo umount "$CACHE"')
+
+
+
 
 
 
