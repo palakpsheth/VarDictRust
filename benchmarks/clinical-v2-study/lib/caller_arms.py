@@ -8,6 +8,10 @@ VarDictRust clinical-v2-study caller-arm builder enforcing exact CLI contracts:
 - Index flags guard (lib.rs:6422-6458): suppress --tbi/--csi on --emit-intermediate,
   -i/--splice, -h/--header, or -p; forbid simultaneous --tbi + --csi; require
   .vcf.gz/.bgz --output whenever --tbi or --csi is set.
+- Pileup-sort mode guard (lib.rs:6335-6351): --pileup-sort requires -p,
+  --emit-intermediate, and Simple calling mode (single BAM, no -a/-sp/8-col
+  amplicon BED, no -i/--splice); gate SubArm_pileup_sort strictly to Simple
+  mode (never paired Somatic like C12-D4, Amplicon, or Splicing).
 - Never emit --pass-only; always emit --stats-json; use =-attached --hotspot=,
   --orientation-bias=, --noise-model=.
 - Builds Arm A, Arm B1, Arm B1_gateG, Arm B2 (verbatim Config::from_preset;
@@ -631,6 +635,108 @@ def _select_arm_b2_preset(
     return None
 
 
+def _extract_opt_value(
+    argv: Sequence[str],
+    names: Sequence[str],
+) -> str | None:
+    """Return the first value supplied for any option in `names` (supporting `--opt=val`)."""
+    for idx, tok in enumerate(argv):
+        if tok in names:
+            return argv[idx + 1] if idx + 1 < len(argv) else ""
+        for name in names:
+            prefix = f"{name}="
+            if tok.startswith(prefix):
+                return tok[len(prefix) :]
+    return None
+
+
+def resolve_vardictrust_mode(
+    argv: Sequence[str],
+    *,
+    bed8_valid: bool | None = None,
+) -> Literal["Simple", "Somatic", "Amplicon", "Splicing"]:
+    """
+    Resolve VarDictRust's effective `CallingMode` from CLI `argv`, mirroring
+    `crates/vardictrust-core/src/lib.rs:6204-6334` (`resolve_mode` +
+    `resolve_effective_config`).
+    """
+    bam_spec = _extract_opt_value(argv, ("-b", "--bam")) or ""
+    paired = "|" in bam_spec
+    has_region = (
+        "-R" in argv
+        or "--region" in argv
+        or any(tok.startswith("--region=") for tok in argv)
+    )
+    splice = "-i" in argv or "--splice" in argv or "-splice" in argv
+    preset = _extract_opt_value(argv, ("--preset",))
+    explicit_amplicon = (
+        "-a" in argv
+        or "--amplicon" in argv
+        or "-amplicon" in argv
+        or any(tok.startswith(("-a=", "--amplicon=", "-amplicon=")) for tok in argv)
+        or preset == "amplicon"
+    )
+
+    if bed8_valid is None:
+        eff_bed8 = False
+        if not has_region and len(argv) >= 2 and not argv[-1].startswith("-"):
+            prev = argv[-2]
+            if prev not in {
+                "-G",
+                "--reference",
+                "-b",
+                "--bam",
+                "-N",
+                "--name",
+                "-R",
+                "--region",
+                "--output",
+                "--stats-json",
+                "--preset",
+                "--compat",
+                "-c",
+                "-S",
+                "-E",
+                "-s",
+                "-e",
+                "-g",
+                "-x",
+                "-X",
+                "-k",
+                "-f",
+                "-q",
+                "-V",
+                "-L",
+                "-I",
+                "-J",
+                "-j",
+                "--tile-size",
+                "--vcf-af",
+                "--vcf-min-depth",
+                "--vcf-min-vd",
+                "--vcf-qmean",
+                "--vcf-pval",
+            }:
+                eff_bed8 = validate_bed8_for_amplicon(argv[-1])
+    else:
+        eff_bed8 = bool(bed8_valid)
+
+    if has_region:
+        amplicon_effective = False
+    elif explicit_amplicon:
+        amplicon_effective = True
+    elif preset is None and eff_bed8:
+        amplicon_effective = True
+    else:
+        amplicon_effective = False
+
+    if splice:
+        return "Splicing"
+    if has_region or not amplicon_effective:
+        return "Somatic" if paired else "Simple"
+    return "Amplicon"
+
+
 def _validate_vardictrust_argv(
     argv: Sequence[str],
     *,
@@ -655,16 +761,7 @@ def _validate_vardictrust_argv(
         or any(tok.startswith("--region=") for tok in argv)
     )
     if uses_region:
-        reg_val = ""
-        if "-R" in argv and argv.index("-R") + 1 < len(argv):
-            reg_val = argv[argv.index("-R") + 1]
-        elif "--region" in argv and argv.index("--region") + 1 < len(argv):
-            reg_val = argv[argv.index("--region") + 1]
-        else:
-            for tok in argv:
-                if tok.startswith("--region="):
-                    reg_val = tok.split("=", 1)[1]
-                    break
+        reg_val = _extract_opt_value(argv, ("-R", "--region")) or ""
         if "," in reg_val or ":" not in reg_val:
             raise ValueError(
                 f"{arm_id}: -R/--region must be a single <contig>:<start>-<end> region (regions.rs:1207), got {reg_val!r}"
@@ -677,15 +774,52 @@ def _validate_vardictrust_argv(
     if is_wgs_sv_arm_a and ("-E" in argv or "--no-end" in argv or "--noend" in argv):
         raise ValueError(f"{arm_id}: -E/--no-end is forbidden on Arm A WGS SVs (preserves INFO/END)")
 
-    uses_amplicon_flag = (
+    preset = _extract_opt_value(argv, ("--preset",))
+    compat = _extract_opt_value(argv, ("--compat",))
+    splice_flag = "-i" in argv or "--splice" in argv or "-splice" in argv
+    if preset is not None and (
+        "--parity" in argv
+        or (compat is not None and compat.strip().lower() in ("vardictjava", "vardictjava-1.8.3", "1.8.3"))
+    ):
+        raise ValueError(
+            f"{arm_id}: --preset cannot be combined with --parity or --compat=vardictjava (lib.rs:6273)"
+        )
+    if preset == "amplicon" and uses_region:
+        raise ValueError(
+            f"{arm_id}: --preset amplicon cannot be combined with -R/--region (lib.rs:6280)"
+        )
+    if preset == "amplicon" and splice_flag:
+        raise ValueError(
+            f"{arm_id}: --preset amplicon cannot be combined with -i/--splice (lib.rs:6287)"
+        )
+
+    explicit_amplicon = (
         "-a" in argv
-        or any(tok.startswith("-a=") or tok.startswith("--amplicon") for tok in argv)
-        or "-sp" in argv
-        or "--amplicon-single-primer" in argv
-        or ("--preset" in argv and argv[argv.index("--preset") + 1] == "amplicon")
+        or "--amplicon" in argv
+        or "-amplicon" in argv
+        or any(tok.startswith(("-a=", "--amplicon=", "-amplicon=")) for tok in argv)
+        or preset == "amplicon"
     )
+    uses_sp = "-sp" in argv or "--amplicon-single-primer" in argv
+    uses_amplicon_flag = explicit_amplicon or uses_sp
     if uses_amplicon_flag and not bed8_valid:
         raise ValueError(f"{arm_id}: -a/-sp/--preset amplicon requires a validated 8-col amplicon BED")
+    if uses_sp and (uses_region or (preset is not None and not explicit_amplicon)):
+        raise ValueError(
+            f"{arm_id}: -sp/--amplicon-single-primer requires amplicon mode without -R (lib.rs:6319)"
+        )
+
+    resolved_mode = resolve_vardictrust_mode(argv, bed8_valid=bed8_valid)
+    if "--pileup-sort" in argv:
+        if "-p" not in argv:
+            raise ValueError(f"{arm_id}: --pileup-sort requires -p/--pileup (lib.rs:6336)")
+        if "--emit-intermediate" not in argv:
+            raise ValueError(f"{arm_id}: --pileup-sort requires --emit-intermediate (lib.rs:6341)")
+        if resolved_mode != "Simple":
+            raise ValueError(
+                f"{arm_id}: --pileup-sort is only supported in Simple pileup mode "
+                f"(single BAM, no -a/-sp/8-col BED, no -i/--splice); resolved mode: {resolved_mode} (lib.rs:6346)"
+            )
 
     has_tbi = "--tbi" in argv or "--index" in argv
     has_csi = "--csi" in argv
@@ -1479,8 +1613,11 @@ def build_arm_invocations(
             if cohort.claim_id == "C13":
                 subarm_specs.append({"id": "SubArm_switch51_K", "extra": ["-K"], "note": "Switch 51 consensus-N -K audit"})
             if cohort.claim_id == "C12":
-                subarm_specs.extend(
-                    [
+                # lib.rs:6335-6351: --pileup-sort is supported ONLY in Simple pileup mode
+                # (single BAM, no -a/-sp/8-col amplicon BED, no -i/--splice). Never emit
+                # on paired somatic cohorts (e.g. C12-D4), Amplicon, or Splicing cohorts.
+                if not is_paired and "|" not in bam_spec and not bed8_valid and not is_splice:
+                    subarm_specs.append(
                         {
                             "id": "SubArm_pileup_sort",
                             "extra": [],
@@ -1489,25 +1626,29 @@ def build_arm_invocations(
                             "emit_intermediate": True,
                             "ext": ".pileup.var",
                             "index_kind": None,
-                            "note": "Issue #211 --emit-intermediate -p --pileup-sort (index suppressed)",
-                        },
-                        {
-                            "id": "SubArm_header_h",
-                            "extra": [],
-                            "emit_intermediate": True,
-                            "column_header": True,
-                            "ext": ".header.var",
-                            "index_kind": None,
-                            "note": "Intermediate -h header check (index suppressed)",
-                        },
+                            "note": "Issue #211 --emit-intermediate -p --pileup-sort (Simple mode only; index suppressed)",
+                        }
+                    )
+                subarm_specs.append(
+                    {
+                        "id": "SubArm_header_h",
+                        "extra": [],
+                        "emit_intermediate": True,
+                        "column_header": True,
+                        "ext": ".header.var",
+                        "index_kind": None,
+                        "note": "Intermediate -h header check (index suppressed)",
+                    }
+                )
+                if not is_splice:
+                    subarm_specs.append(
                         {
                             "id": "SubArm_csi",
                             "extra": [],
                             "index_kind": "csi",
                             "note": "CSI index twin (--csi without --tbi)",
-                        },
-                    ]
-                )
+                        }
+                    )
 
             for sa in subarm_specs:
                 sa_id = str(sa["id"])
@@ -1522,7 +1663,7 @@ def build_arm_invocations(
                         compat="off",
                         amplicon_spec="10:0.95" if (cohort.claim_id in ("C05", "C06") and bed8_valid) else None,
                         single_primer=is_spe and bed8_valid,
-                        splice_mode=is_splice and not sa.get("pileup_mode", False),
+                        splice_mode=is_splice,
                         pileup_mode=bool(sa.get("pileup_mode", False)),
                         pileup_sort=bool(sa.get("pileup_sort", False)),
                         emit_intermediate=bool(sa.get("emit_intermediate", False)),

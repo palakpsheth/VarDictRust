@@ -15,6 +15,7 @@ Strict Isolation:
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import json
 import os
@@ -67,8 +68,10 @@ from lib.cohort_stager import (  # noqa: E402
 )
 from lib.caller_arms import (  # noqa: E402
     ArmInvocation,
+    _validate_vardictrust_argv,
     build_arm_invocations,
     build_l0_multibam_invocation,
+    resolve_vardictrust_mode,
     validate_bed8_for_amplicon,
 )
 
@@ -1420,6 +1423,469 @@ def test_discover_nonempty_idxstats_contigs_fast_crai_filters_nonprimary_and_cap
     assert [s.contig for s in by_arm["SubArm_fisher"].contig_shards] == ["chr1", "chr21", "chr22"]
     uc_arms = [inv for inv in invs if inv.arm_id.startswith("UC-")]
     assert uc_arms and all([s.contig for s in inv.contig_shards] == ["chr1", "chr21", "chr22"] for inv in uc_arms)
+
+
+# ---------------------------------------------------------------------------
+# 7. SubArm_* CLI mode guards (--pileup-sort Simple-only, all 86 cohorts audit)
+# ---------------------------------------------------------------------------
+
+
+def test_subarm_pileup_sort_and_mode_gating_across_simple_somatic_amplicon_splice(
+    media_tmp_cache: pathlib.Path,
+    live_manifest: dict,
+) -> None:
+    """
+    Regression proof for w03_p5 C12-D4 failure (`unsupported: --pileup-sort is only
+    supported in Simple pileup mode ... resolved mode: Somatic`) and full mode-gating
+    coverage across Simple, Paired Somatic (C12-D4), Amplicon (8-col BED), and Splice.
+    """
+    rows = {r.dataset_id: r for r in load_claims_matrix(MATRIX_PATH)}
+    refs = live_manifest["references"]
+
+    # 1. Simple WGS C12-D1 / C12-D2 / C12-D3 MUST emit SubArm_pileup_sort, SubArm_header_h, SubArm_csi
+    for simple_c12 in ("C12-D1", "C12-D2", "C12-D3"):
+        items = resolve_cohort_items(rows[simple_c12], live_manifest)
+        invs = build_arm_invocations(
+            rows[simple_c12], items, READONLY_BIN, media_tmp_cache, refs, include_subarms=True
+        )
+        by_arm = {inv.arm_id: inv for inv in invs}
+        assert "SubArm_pileup_sort" in by_arm, f"{simple_c12} must emit SubArm_pileup_sort"
+        assert "SubArm_header_h" in by_arm
+        assert "SubArm_csi" in by_arm
+        ps = by_arm["SubArm_pileup_sort"]
+        assert "--emit-intermediate" in ps.argv and "-p" in ps.argv and "--pileup-sort" in ps.argv
+        assert "--tbi" not in ps.argv and "--csi" not in ps.argv
+        assert resolve_vardictrust_mode(ps.argv, bed8_valid=False) == "Simple"
+
+    # 1b. Simple 4-col BED on non-WGS C12 also resolves Simple -> emits SubArm_pileup_sort
+    c12_capture_cohort = dataclasses.replace(rows["C12-D2"], library_prep="HYBRID_CAPTURE_WES")
+    c12_bed4_item = {
+        "id": "C12_BED4_SINGLE",
+        "dataset_id": "C12-D2",
+        "ref_fasta_id": "GRCh38.d1.vd1",
+        "dest": "pods/P3/c12_bed4.cram",
+        "bed_path": str(MOESM10_BED),
+    }
+    invs_c12_bed4 = build_arm_invocations(
+        c12_capture_cohort, [c12_bed4_item], READONLY_BIN, media_tmp_cache, refs, include_subarms=True
+    )
+    assert any(inv.arm_id == "SubArm_pileup_sort" for inv in invs_c12_bed4)
+
+    # 2. Paired Somatic C12-D4 (P5_C12D4_FFG_IL_T_6h_vs_P5_C12D4_FFG_IL_N_6h) MUST NEVER emit SubArm_pileup_sort
+    c12d4_items = resolve_cohort_items(rows["C12-D4"], live_manifest)
+    invs_c12d4 = build_arm_invocations(
+        rows["C12-D4"], c12d4_items, READONLY_BIN, media_tmp_cache, refs, include_subarms=True
+    )
+    c12d4_ids = {inv.arm_id for inv in invs_c12d4}
+    assert "SubArm_pileup_sort" not in c12d4_ids, "Paired Somatic C12-D4 must NOT emit SubArm_pileup_sort"
+    assert all("--pileup-sort" not in inv.argv for inv in invs_c12d4)
+    # Companion C12/somatic sub-arms MUST still be emitted and resolve Somatic cleanly
+    for expected_arm in (
+        "SubArm_header_h",
+        "SubArm_csi",
+        "SubArm_switch57_loo",
+        "SubArm_chimeric",
+        "SubArm_fisher",
+        "SubArm_unique_u",
+        "SubArm_no_realign_k0",
+        "SubArm_ext_nuc_X",
+        "SubArm_ext_reg_x",
+    ):
+        assert expected_arm in c12d4_ids, f"C12-D4 missing valid somatic sub-arm {expected_arm}"
+    for inv in invs_c12d4:
+        if inv.mode not in ("soc_published", "soc_local"):
+            assert resolve_vardictrust_mode(inv.argv, bed8_valid=False) == "Somatic"
+
+    # Explicit arms_filter=("SubArm_pileup_sort",) on paired C12-D4 returns [] cleanly
+    assert (
+        build_arm_invocations(
+            rows["C12-D4"],
+            c12d4_items,
+            READONLY_BIN,
+            media_tmp_cache,
+            refs,
+            include_subarms=True,
+            arms_filter=("SubArm_pileup_sort",),
+        )
+        == []
+    )
+    # Whereas on single-sample C12-D1 it returns the single SubArm_pileup_sort invocation
+    c12d1_filtered = build_arm_invocations(
+        rows["C12-D1"],
+        resolve_cohort_items(rows["C12-D1"], live_manifest),
+        READONLY_BIN,
+        media_tmp_cache,
+        refs,
+        include_subarms=True,
+        arms_filter=("SubArm_pileup_sort",),
+    )
+    assert [inv.arm_id for inv in c12d1_filtered] == ["SubArm_pileup_sort"]
+
+    # 3. Amplicon (8-col BED) MUST NEVER emit SubArm_pileup_sort or SubArm_ext_reg_x
+    c12_amp_cohort = dataclasses.replace(rows["C12-D2"], library_prep="TWO_PRIMER_AMPLICON")
+    c12_bed8_item = {
+        "id": "C12_BED8_AMP",
+        "dataset_id": "C12-D2",
+        "ref_fasta_id": "GRCh38.d1.vd1",
+        "dest": "pods/P3/c12_amp.cram",
+        "bed_path": str(S7_BED),
+    }
+    invs_c12_amp = build_arm_invocations(
+        c12_amp_cohort, [c12_bed8_item], READONLY_BIN, media_tmp_cache, refs, include_subarms=True
+    )
+    c12_amp_ids = {inv.arm_id for inv in invs_c12_amp}
+    assert "SubArm_pileup_sort" not in c12_amp_ids
+    assert "SubArm_ext_reg_x" not in c12_amp_ids
+    assert "SubArm_header_h" in c12_amp_ids
+    assert "SubArm_csi" in c12_amp_ids
+
+    # 4. Splice mode (C10-D1) MUST NEVER emit SubArm_pileup_sort or --tbi/--csi
+    c10_items = [
+        it
+        for it in resolve_cohort_items(rows["C10-D1"], live_manifest)
+        if str(it.get("dest", "")).endswith((".bam", ".cram"))
+    ][:1]
+    invs_c10 = build_arm_invocations(
+        rows["C10-D1"], c10_items, READONLY_BIN, media_tmp_cache, refs, include_subarms=True
+    )
+    for inv in invs_c10:
+        if inv.mode in ("soc_published", "soc_local"):
+            continue
+        assert "--pileup-sort" not in inv.argv
+        assert "--tbi" not in inv.argv and "--csi" not in inv.argv
+        assert resolve_vardictrust_mode(inv.argv, bed8_valid=False) == "Splicing"
+
+    # 5. Fail-closed _validate_vardictrust_argv unit guards matching lib.rs:6273-6458
+    base_simple = [
+        str(READONLY_BIN),
+        "-G",
+        "ref.fa",
+        "-b",
+        "single.bam",
+        "-N",
+        "S1",
+        "--compat=off",
+        "-R",
+        "chr1:1-1000",
+        "--emit-intermediate",
+        "-p",
+        "--pileup-sort",
+        "--output",
+        "out.var",
+        "--stats-json",
+        "out.stats.json",
+    ]
+    _validate_vardictrust_argv(base_simple, arm_id="SubArm_pileup_sort", bed8_valid=False)
+
+    # 5a. Paired BAM + --pileup-sort -> ValueError (Somatic)
+    paired_ps = [t if t != "single.bam" else "t.bam|n.bam" for t in base_simple]
+    with pytest.raises(ValueError, match="Simple pileup mode.*Somatic"):
+        _validate_vardictrust_argv(paired_ps, arm_id="SubArm_pileup_sort", bed8_valid=False)
+
+    # 5b. 8-col BED (auto-detected Amplicon) + --pileup-sort -> ValueError (Amplicon)
+    amp_ps = [
+        str(READONLY_BIN),
+        "-G",
+        "ref.fa",
+        "-b",
+        "single.bam",
+        "-N",
+        "S1",
+        "--compat=off",
+        "-z",
+        "--emit-intermediate",
+        "-p",
+        "--pileup-sort",
+        "--output",
+        "out.var",
+        "--stats-json",
+        "out.stats.json",
+        str(S7_BED),
+    ]
+    with pytest.raises(ValueError, match="Simple pileup mode.*Amplicon"):
+        _validate_vardictrust_argv(amp_ps, arm_id="SubArm_pileup_sort", bed8_valid=True)
+
+    # 5c. Splice (-i) + --pileup-sort -> ValueError (Splicing)
+    splice_ps = [*base_simple[:-4], "-i", *base_simple[-4:]]
+    with pytest.raises(ValueError, match="Simple pileup mode.*Splicing"):
+        _validate_vardictrust_argv(splice_ps, arm_id="SubArm_pileup_sort", bed8_valid=False)
+
+    # 5d. Missing -p or missing --emit-intermediate -> ValueError
+    with pytest.raises(ValueError, match="-p/--pileup"):
+        _validate_vardictrust_argv(
+            [t for t in base_simple if t != "-p"], arm_id="SubArm_pileup_sort", bed8_valid=False
+        )
+    with pytest.raises(ValueError, match="--emit-intermediate"):
+        _validate_vardictrust_argv(
+            [t for t in base_simple if t != "--emit-intermediate"],
+            arm_id="SubArm_pileup_sort",
+            bed8_valid=False,
+        )
+
+    # 5e. --preset conflicts (--preset + --compat=vardictjava, --preset amplicon + -R/-i, -sp + -R)
+    preset_base = [
+        str(READONLY_BIN),
+        "-G",
+        "ref.fa",
+        "-b",
+        "single.bam",
+        "-N",
+        "S1",
+        "--preset",
+        "wgs",
+        "-R",
+        "chr1:1-1000",
+        "--output",
+        "out.vcf.gz",
+        "--stats-json",
+        "out.stats.json",
+        "--tbi",
+    ]
+    with pytest.raises(ValueError, match="--preset cannot be combined"):
+        _validate_vardictrust_argv(
+            [*preset_base, "--compat=vardictjava"], arm_id="Arm_bad", bed8_valid=False
+        )
+    with pytest.raises(ValueError, match="--preset amplicon cannot be combined with -R"):
+        _validate_vardictrust_argv(
+            [t if t != "wgs" else "amplicon" for t in preset_base],
+            arm_id="Arm_bad",
+            bed8_valid=True,
+        )
+    with pytest.raises(ValueError, match="--preset amplicon cannot be combined with -i"):
+        _validate_vardictrust_argv(
+            [
+                str(READONLY_BIN),
+                "-G",
+                "ref.fa",
+                "-b",
+                "single.bam",
+                "-N",
+                "S1",
+                "--preset",
+                "amplicon",
+                "-i",
+                "--output",
+                "out.splice.tsv",
+                "--stats-json",
+                "out.stats.json",
+                str(S7_BED),
+            ],
+            arm_id="Arm_bad",
+            bed8_valid=True,
+        )
+    with pytest.raises(ValueError, match="-sp/--amplicon-single-primer"):
+        _validate_vardictrust_argv(
+            [*preset_base, "-sp"], arm_id="Arm_bad", bed8_valid=True
+        )
+
+    # 6. Live VarDictRust binary proof on real Colo829 BAM + hg19.fa:
+    #    - Single-sample Simple C12-D1 SubArm_pileup_sort succeeds (rc=0, exceptions_caught=0)
+    #    - Paired Somatic C12-D4 generated sub-arms (incl. SubArm_header_h, SubArm_csi,
+    #      SubArm_switch57_loo, SubArm_chimeric, SubArm_fisher) all succeed (rc=0)
+    #    - Paired Somatic with forced --pileup-sort reproduces exact upstream unsupported error
+    colo_bam = VJ_BAMS_DIR / "Colo829-18_S3-sort.bam"
+    hg19_fa = VJ_FASTAS_DIR / "hg19.fa"
+    live_refs = {"HG19_test": {"fasta_path": str(hg19_fa)}}
+
+    live_c12d1_item = {
+        "id": "LIVE_C12D1_SIMPLE",
+        "dataset_id": "C12-D1",
+        "ref_fasta_id": "HG19_test",
+        "dest": str(colo_bam),
+        "bam_path": str(colo_bam),
+        "region": "chr1:755918-756117",
+        "sample_name": "SAMPLE",
+    }
+    live_c12d1_ps = build_arm_invocations(
+        rows["C12-D1"],
+        [live_c12d1_item],
+        READONLY_BIN,
+        media_tmp_cache,
+        live_refs,
+        include_subarms=True,
+        arms_filter=("SubArm_pileup_sort",),
+    )
+    assert len(live_c12d1_ps) == 1
+    ps_inv = live_c12d1_ps[0]
+    ps_inv.out_path.parent.mkdir(parents=True, exist_ok=True)
+    ps_inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+    ps_res = subprocess.run(ps_inv.argv, capture_output=True, text=True, check=False)
+    assert ps_res.returncode == 0, f"Simple SubArm_pileup_sort failed: {ps_res.stderr}"
+    assert json.loads(ps_inv.stats_json_path.read_text(encoding="utf-8"))["exceptions_caught"] == 0
+
+    live_c12d4_items = [
+        {
+            "id": "P5_C12D4_FFG_IL_T_6h",
+            "dataset_id": "C12-D4",
+            "ref_fasta_id": "HG19_test",
+            "dest": str(colo_bam),
+            "bam_path": str(colo_bam),
+            "region": "chr1:755918-756117",
+            "sample_name": "TUMOR",
+        },
+        {
+            "id": "P5_C12D4_FFG_IL_N_6h",
+            "dataset_id": "C12-D4",
+            "ref_fasta_id": "HG19_test",
+            "dest": str(colo_bam),
+            "bam_path": str(colo_bam),
+            "region": "chr1:755918-756117",
+            "sample_name": "NORMAL",
+        },
+    ]
+    live_c12d4_invs = build_arm_invocations(
+        rows["C12-D4"],
+        live_c12d4_items,
+        READONLY_BIN,
+        media_tmp_cache,
+        live_refs,
+        include_subarms=True,
+        arms_filter=("SubArms",),
+    )
+    assert "SubArm_pileup_sort" not in {inv.arm_id for inv in live_c12d4_invs}
+    for inv in live_c12d4_invs:
+        inv.out_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(inv.argv, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, (
+            f"C12-D4 {inv.arm_id} failed (rc={proc.returncode}): {proc.stderr}\nargv={inv.argv}"
+        )
+        assert json.loads(inv.stats_json_path.read_text(encoding="utf-8"))["exceptions_caught"] == 0
+
+    # Confirm upstream binary indeed rejects forced --pileup-sort on paired somatic
+    forced_bad_out = media_tmp_cache / "tmp" / "forced_bad_ps.var"
+    forced_bad_stats = media_tmp_cache / "tmp" / "forced_bad_ps.stats.json"
+    forced_bad_out.parent.mkdir(parents=True, exist_ok=True)
+    bad_proc = subprocess.run(
+        [
+            str(READONLY_BIN),
+            "-G",
+            str(hg19_fa),
+            "-b",
+            f"{colo_bam}|{colo_bam}",
+            "-N",
+            "TUMOR|NORMAL",
+            "--compat=off",
+            "-R",
+            "chr1:755918-756117",
+            "--emit-intermediate",
+            "-p",
+            "--pileup-sort",
+            "--output",
+            str(forced_bad_out),
+            "--stats-json",
+            str(forced_bad_stats),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
+    assert "unsupported: --pileup-sort is only supported in Simple pileup mode" in bad_proc.stderr
+    assert "resolved mode: Somatic" in bad_proc.stderr
+
+
+def test_all_86_cohorts_every_generated_arm_complies_with_vardictrust_core_mode_rules(
+    media_tmp_cache: pathlib.Path,
+    live_manifest: dict,
+) -> None:
+    """
+    Exhaustive matrix audit across ALL 86 cohorts (72 primaries + 14 HPC splits):
+    every generated VarDictRust invocation (including every contig shard and Gate G arm)
+    must pass all `vardictrust-core` (`lib.rs` + `cli.rs`) mode-compatibility rules with
+    zero `unsupported:` incompatibilities.
+    """
+    rows = load_claims_matrix(MATRIX_PATH)
+    assert len(rows) == 86
+    refs = live_manifest["references"]
+
+    # Audit against isolated cache AND (when staged) real STUDY_CACHE_DIR so staged 8-col
+    # amplicon BEDs (C05-D2, C06-D1, C06-D3, C13-D3) are exercised end-to-end too.
+    audit_caches: list[tuple[str, pathlib.Path]] = [("isolated", media_tmp_cache)]
+    if (STUDY_CACHE_DIR / "prestage" / "static" / "truth").is_dir():
+        audit_caches.append(("staged_prestage", STUDY_CACHE_DIR))
+
+    unsupported_flags = {"-C", "-Z", "-downsample", "--downsample"}
+    checked_runs = 0
+    seen_modes: set[str] = set()
+
+    for label, cache_root in audit_caches:
+        for cohort in rows:
+            items = resolve_cohort_items(cohort, live_manifest)
+            invs = build_arm_invocations(
+                cohort,
+                items,
+                READONLY_BIN,
+                cache_root,
+                refs,
+                gate_g_bin=READONLY_BIN,
+                gate_g_mask="0x3F",
+                include_subarms=True,
+            )
+            for inv in invs:
+                if inv.mode in ("soc_published", "soc_local"):
+                    continue
+                concrete_runs = list(inv.contig_shards) if inv.contig_shards else [inv]
+                for run in concrete_runs:
+                    checked_runs += 1
+                    argv = run.argv
+                    ctx = f"[{label}] {cohort.dataset_id}/{run.item_id}/{run.arm_id}"
+
+                    # No known-unimplemented VarDictJava flags or -VS STRICT
+                    assert not (unsupported_flags & set(argv)), f"{ctx}: unsupported flag in {argv}"
+                    if "-VS" in argv or "--VS" in argv:
+                        vs_idx = argv.index("-VS") if "-VS" in argv else argv.index("--VS")
+                        assert argv[vs_idx + 1].upper() != "STRICT", f"{ctx}: -VS STRICT unsupported"
+
+                    has_region = "-R" in argv or "--region" in argv or any(
+                        t.startswith("--region=") for t in argv
+                    )
+                    bed_tok = argv[-1] if (not has_region and not argv[-1].startswith("-")) else None
+                    bed8 = bool(bed_tok and validate_bed8_for_amplicon(bed_tok))
+
+                    # Fail-closed validator must accept every emitted invocation
+                    _validate_vardictrust_argv(
+                        argv,
+                        arm_id=run.arm_id,
+                        bed8_valid=bed8,
+                        is_wgs_sv_arm_a=(run.arm_id == "Arm_A" and cohort.library_prep in {"PCR_FREE_WGS", "FFPE_WGS", "HIFI_SMRTBELL", "ONT_LSK114_UL"}),
+                    )
+
+                    rmode = resolve_vardictrust_mode(argv, bed8_valid=bed8)
+                    seen_modes.add(rmode)
+
+                    # --pileup-sort strictly Simple + -p + --emit-intermediate (lib.rs:6335-6351)
+                    if "--pileup-sort" in argv:
+                        assert "-p" in argv and "--emit-intermediate" in argv, f"{ctx}: {argv}"
+                        assert rmode == "Simple", f"{ctx}: --pileup-sort resolved to {rmode}"
+
+                    # Paired amplicon VCF under parity (#378, lib.rs:6374) only if expected_unsupported=True
+                    bam_spec = argv[argv.index("-b") + 1]
+                    paired = "|" in bam_spec
+                    preset = argv[argv.index("--preset") + 1] if "--preset" in argv else None
+                    compat = next((t.split("=", 1)[1] for t in argv if t.startswith("--compat=")), None)
+                    is_parity = preset is None and (
+                        compat is None or compat.lower() in ("vardictjava", "vardictjava-1.8.3", "1.8.3")
+                    )
+                    if rmode == "Amplicon" and paired and is_parity and "--emit-intermediate" not in argv:
+                        assert run.expected_unsupported is True, (
+                            f"{ctx}: unexpected paired amplicon VCF under parity mode: {argv}"
+                        )
+
+                    # -x region extension must never be emitted on 8-col amplicon BEDs
+                    if bed8:
+                        assert "-x" not in argv, f"{ctx}: -x emitted on 8-col amplicon BED: {argv}"
+
+                    # --vcf conflicts with --emit-intermediate / -i (cli.rs:795)
+                    if "--vcf" in argv:
+                        assert "--emit-intermediate" not in argv and "-i" not in argv and "--splice" not in argv
+
+    assert checked_runs >= 15_000, f"Expected >=15,000 concrete invocations audited, got {checked_runs}"
+    expected_modes = {"Simple", "Somatic", "Splicing"}
+    if (STUDY_CACHE_DIR / "prestage" / "static" / "truth").is_dir():
+        expected_modes.add("Amplicon")
+    assert expected_modes.issubset(seen_modes), f"Missing modes in audit: {expected_modes - seen_modes}"
+
 
 
 
