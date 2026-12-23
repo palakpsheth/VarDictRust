@@ -177,8 +177,28 @@ def test_a_introspect_main_head_switches_cli_models_help_and_aardvark() -> None:
     for doc_name in ("README.md", "docs/usage.md", "docs/cli-reference.md"):
         assert doc_name in caps.docs_operational_diff["docs_checked"]
 
-    # Git ancestry
-    assert caps.is_ancestor_origin_main is True
+    # Git ancestry on live worktree: v1.3.0 is an immutable ancestor of this study branch,
+    # whereas origin/main is a mutable remote-tracking ref that can advance after branch-off
+    # (deterministic True/False ancestry checks run in test_git_ancestry_isolated_repo).
+    live_head = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    live_origin_main_is_ancestor = (
+        subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", "origin/main", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert caps.git_head == live_head
+    assert caps.is_ancestor_origin_main is live_origin_main_is_ancestor
     assert caps.is_ancestor_v1_3_0 is True
 
     # Aardvark 1.3.x check
@@ -917,6 +937,87 @@ def test_forward_compat_dynamic_compat_v2_0_and_detached_bin_introspection(
     assert det_data["detached_binary"] is True
     assert det_data["binary_version"] == "vardictrust 2.0.0-rc1"
     assert {"rna", "crispr", "umi-duplex"} <= set(det_data["workflow_preset_tokens"])
+
+
+def test_git_ancestry_isolated_repo(media_tmp_cache: pathlib.Path) -> None:
+    """
+    Deterministically verify introspect_main_head() git ancestry detection
+    (git_head, is_ancestor_origin_main, is_ancestor_v1_3_0) against an isolated
+    temp git repo across all True/False topologies without depending on ambient
+    origin/main movement in the live worktree.
+    """
+    repo = media_tmp_cache / "tmp" / "git_ancestry_isolated_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    for rel_name in ("Cargo.toml", "crates", "README.md", "docs"):
+        os.symlink(REPO_ROOT / rel_name, repo / rel_name)
+
+    def _git(*args: str) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    def _commit(label: str) -> str:
+        marker = repo / "marker.txt"
+        marker.write_text(f"{label}\n", encoding="utf-8")
+        _git("add", "marker.txt")
+        _git("commit", "-q", "-m", label)
+        return _git("rev-parse", "HEAD")
+
+    _git("init", "-q")
+    _git("config", "user.name", "Study Test")
+    _git("config", "user.email", "study@test.local")
+    _git("config", "commit.gpgsign", "false")
+    _git("config", "tag.gpgsign", "false")
+
+    # c0 (pre-v1.3.0) -> c1 (annotated tag v1.3.0) -> c2 (branch point / initial origin/main) -> c3 (feature HEAD)
+    c0 = _commit("c0 pre-v1.3.0")
+    c1 = _commit("c1 v1.3.0 release")
+    _git("tag", "-a", "v1.3.0", "-m", "VarDictRust v1.3.0", c1)
+    c2 = _commit("c2 origin/main branch point")
+    _git("update-ref", "refs/remotes/origin/main", c2)
+    c3 = _commit("c3 feature head")
+
+    # 1. Feature HEAD descended from both origin/main and v1.3.0
+    caps_ahead = introspect_main_head(repo, bin_path=READONLY_BIN)
+    assert caps_ahead.git_head == c3
+    assert caps_ahead.is_ancestor_origin_main is True
+    assert caps_ahead.is_ancestor_v1_3_0 is True
+
+    # 2. HEAD exactly at origin/main (and descended from v1.3.0)
+    _git("checkout", "-q", c2)
+    caps_at_main = introspect_main_head(repo, bin_path=READONLY_BIN)
+    assert caps_at_main.git_head == c2
+    assert caps_at_main.is_ancestor_origin_main is True
+    assert caps_at_main.is_ancestor_v1_3_0 is True
+
+    # 3. origin/main advances to c4 after branch-off while feature HEAD stays at c3
+    c4 = _commit("c4 origin/main advanced")
+    _git("update-ref", "refs/remotes/origin/main", c4)
+    _git("checkout", "-q", c3)
+    caps_behind_main = introspect_main_head(repo, bin_path=READONLY_BIN)
+    assert caps_behind_main.git_head == c3
+    assert caps_behind_main.is_ancestor_origin_main is False
+    assert caps_behind_main.is_ancestor_v1_3_0 is True
+
+    # 4. HEAD prior to v1.3.0 tag and origin/main
+    _git("checkout", "-q", c0)
+    caps_pre_tag = introspect_main_head(repo, bin_path=READONLY_BIN)
+    assert caps_pre_tag.git_head == c0
+    assert caps_pre_tag.is_ancestor_origin_main is False
+    assert caps_pre_tag.is_ancestor_v1_3_0 is False
+
+    # 5. Missing origin/main remote-tracking ref returns False without failing
+    _git("update-ref", "-d", "refs/remotes/origin/main")
+    _git("checkout", "-q", c3)
+    caps_no_origin = introspect_main_head(repo, bin_path=READONLY_BIN)
+    assert caps_no_origin.git_head == c3
+    assert caps_no_origin.is_ancestor_origin_main is False
+    assert caps_no_origin.is_ancestor_v1_3_0 is True
 
 
 

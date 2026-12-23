@@ -60,6 +60,35 @@ DEFAULT_MIN_AVAIL_MEM_GB = 4.0
 MAX_TMP_BYTES_PER_ITEM = 45 * (1024**3)
 MAX_SUBPOD_ACTIVE_BYTES = 506 * (1024**3)
 
+LARGE_SRA_CHUNK_THRESHOLD_BYTES = 20 * (1024**3)
+LARGE_SRA_PAIRS_PER_CHUNK = 80_000_000
+
+
+def _resolve_large_sra_chunk_threshold_bytes(env: Mapping[str, str] | None = None) -> int:
+    """Resolve large SRA chunking threshold in bytes (env override VARDICTRUST_LARGE_SRA_CHUNK_BYTES)."""
+    raw = (env or {}).get("VARDICTRUST_LARGE_SRA_CHUNK_BYTES")
+    if raw is None:
+        raw = os.environ.get("VARDICTRUST_LARGE_SRA_CHUNK_BYTES")
+    if raw is not None and str(raw).strip():
+        val = int(str(raw).strip())
+        if val < 0:
+            raise ValueError(f"VARDICTRUST_LARGE_SRA_CHUNK_BYTES must be >= 0, got {raw!r}")
+        return val
+    return int(LARGE_SRA_CHUNK_THRESHOLD_BYTES)
+
+
+def _resolve_large_sra_pairs_per_chunk(env: Mapping[str, str] | None = None) -> int:
+    """Resolve read-pair count per compressed FASTQ chunk (env override VARDICTRUST_LARGE_SRA_PAIRS_PER_CHUNK)."""
+    raw = (env or {}).get("VARDICTRUST_LARGE_SRA_PAIRS_PER_CHUNK")
+    if raw is None:
+        raw = os.environ.get("VARDICTRUST_LARGE_SRA_PAIRS_PER_CHUNK")
+    if raw is not None and str(raw).strip():
+        val = int(str(raw).strip())
+        if val < 1:
+            raise ValueError(f"VARDICTRUST_LARGE_SRA_PAIRS_PER_CHUNK must be >= 1, got {raw!r}")
+        return val
+    return int(LARGE_SRA_PAIRS_PER_CHUNK)
+
 DEFAULT_FGUMI_BIN = "/home/palak/miniconda3/envs/g4-tools/bin/fgumi"
 MEDIA_BACKUPS_PREFIX = "/mnt/media_backups/"
 NCBI_TRACES_REFSEQ_BASE = "https://sra-download.ncbi.nlm.nih.gov/traces/refseq"
@@ -2662,6 +2691,750 @@ def _demux_spots_to_gzip(
         if body_exc is None and pigz_errs:
             raise RuntimeError("; ".join(pigz_errs))
     return 0
+
+
+def _validate_fastq_4lines(
+    h: bytes,
+    seq: bytes,
+    plus: bytes,
+    qual: bytes,
+    pair_idx: int,
+    mate_label: str,
+) -> tuple[bytes, bytes, bytes, bytes]:
+    """Validate one 4-line FASTQ read record and ensure trailing newlines."""
+    if not h or not seq or not plus or not qual:
+        raise RuntimeError(f"Truncated 4-line FASTQ record at pair {pair_idx} ({mate_label})")
+    if not h.startswith(b"@"):
+        raise RuntimeError(
+            f"Invalid FASTQ header (missing '@') at pair {pair_idx} ({mate_label}): {h[:40]!r}"
+        )
+    if not plus.startswith(b"+"):
+        raise RuntimeError(
+            f"Invalid FASTQ separator (missing '+') at pair {pair_idx} ({mate_label}): {plus[:40]!r}"
+        )
+    seq_body = seq.rstrip(b"\r\n")
+    qual_body = qual.rstrip(b"\r\n")
+    if len(seq_body) != len(qual_body):
+        raise RuntimeError(
+            f"Truncated or mismatched FASTQ seq/qual lengths ({len(seq_body)} != {len(qual_body)}) "
+            f"at pair {pair_idx} ({mate_label})"
+        )
+    if len(seq_body) == 0 and not qual.endswith(b"\n"):
+        raise RuntimeError(f"Truncated empty FASTQ quality line at pair {pair_idx} ({mate_label})")
+    h_out = h if h.endswith(b"\n") else (h + b"\n")
+    seq_out = seq if seq.endswith(b"\n") else (seq + b"\n")
+    plus_out = plus if plus.endswith(b"\n") else (plus + b"\n")
+    qual_out = qual if qual.endswith(b"\n") else (qual + b"\n")
+    return h_out, seq_out, plus_out, qual_out
+
+
+def _split_interleaved_fq_to_gzip(
+    *,
+    pairs_per_chunk: int,
+    out_dir: pathlib.Path,
+    done_sentinel: pathlib.Path,
+    in_stream: io.BufferedIOBase | Any | None = None,
+    pigz_threads: int = 0,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """
+    Stream interleaved paired FASTQ from stdin (8 lines = 1 pair = 2 reads of 4 lines each)
+    into compressed `chunk_000.fq.gz`, `chunk_001.fq.gz`, ... via `pigz -1 -p P` (or `gzip`
+    fallback) using `.tmp` + atomic `os.replace` per chunk.
+    Fails closed on truncated records, odd read counts, or 0 pairs, and atomically writes
+    `done_sentinel` JSON ONLY on clean EOF.
+    """
+    ppc = int(pairs_per_chunk)
+    if ppc < 1:
+        raise ValueError(f"--pairs-per-chunk must be >= 1, got {pairs_per_chunk}")
+    pz_t = max(0, int(pigz_threads))
+    src = in_stream if in_stream is not None else sys.stdin.buffer
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done_sentinel.parent.mkdir(parents=True, exist_ok=True)
+    done_sentinel.unlink(missing_ok=True)
+    for stale in list(out_dir.glob("chunk_*.fq.gz*")) + list(out_dir.glob(".chunk_*.fq.gz*")):
+        _remove_path_and_aria2(stale)
+
+    search_path = env.get("PATH", "") if env is not None else os.environ.get("PATH")
+    pigz_bin = shutil.which("pigz", path=search_path) if pz_t > 0 else None
+    proc_env = dict(env) if env is not None else None
+
+    cur_chunk_idx = 0
+    cur_chunk_pairs = 0
+    cur_stem: str | None = None
+    cur_final_path: pathlib.Path | None = None
+    cur_tmp_path: pathlib.Path | None = None
+    cur_raw_fh: Any | None = None
+    cur_pigz_proc: subprocess.Popen[bytes] | None = None
+    cur_gz_fh: Any | None = None
+    cur_writer: Any | None = None
+    write_buf: list[bytes] = []
+    buffered_pairs = 0
+    chunks_meta: list[dict[str, Any]] = []
+    total_pairs = 0
+
+    def _open_chunk(idx: int) -> None:
+        nonlocal cur_stem, cur_final_path, cur_tmp_path, cur_raw_fh, cur_pigz_proc, cur_gz_fh, cur_writer
+        cur_stem = f"chunk_{idx:03d}"
+        cur_final_path = out_dir / f"{cur_stem}.fq.gz"
+        cur_tmp_path = out_dir / f"{cur_stem}.fq.gz.tmp"
+        _remove_path_and_aria2(cur_tmp_path)
+        _remove_path_and_aria2(cur_final_path)
+        cur_raw_fh = open(cur_tmp_path, "wb")
+        if pigz_bin is not None:
+            cur_pigz_proc = subprocess.Popen(
+                [pigz_bin, "-1", "-p", str(pz_t), "-c"],
+                stdin=subprocess.PIPE,
+                stdout=cur_raw_fh,
+                stderr=subprocess.PIPE,
+                env=proc_env,
+            )
+            cur_writer = cur_pigz_proc.stdin
+        else:
+            cur_gz_fh = gzip.GzipFile(filename="", mode="wb", fileobj=cur_raw_fh, compresslevel=1)
+            cur_writer = cur_gz_fh
+
+    def _flush_write_buf() -> None:
+        nonlocal buffered_pairs
+        if write_buf and cur_writer is not None:
+            cur_writer.write(b"".join(write_buf))
+            write_buf.clear()
+            buffered_pairs = 0
+
+    def _commit_chunk() -> None:
+        nonlocal cur_chunk_idx, cur_chunk_pairs, cur_stem, cur_final_path, cur_tmp_path
+        nonlocal cur_raw_fh, cur_pigz_proc, cur_gz_fh, cur_writer
+        if cur_writer is None or cur_tmp_path is None or cur_final_path is None or cur_stem is None:
+            return
+        _flush_write_buf()
+        if cur_pigz_proc is not None:
+            proc = cur_pigz_proc
+            cur_pigz_proc = None
+            cur_writer = None
+            if proc.stdin is not None:
+                proc.stdin.close()
+            err_b = b""
+            if proc.stderr is not None:
+                err_b = proc.stderr.read()
+                proc.stderr.close()
+            rc = proc.wait()
+            if cur_raw_fh is not None:
+                cur_raw_fh.flush()
+                os.fsync(cur_raw_fh.fileno())
+                cur_raw_fh.close()
+                cur_raw_fh = None
+            if rc != 0:
+                raise RuntimeError(
+                    f"pigz failed on {cur_stem} (rc={rc}): "
+                    f"{err_b.decode('utf-8', errors='replace').strip()[:200]}"
+                )
+        else:
+            assert cur_gz_fh is not None
+            cur_gz_fh.close()
+            cur_gz_fh = None
+            cur_writer = None
+            if cur_raw_fh is not None:
+                cur_raw_fh.flush()
+                os.fsync(cur_raw_fh.fileno())
+                cur_raw_fh.close()
+                cur_raw_fh = None
+
+        if not cur_tmp_path.is_file() or cur_tmp_path.stat().st_size <= 0:
+            raise RuntimeError(f"Empty or missing compressed FASTQ temp chunk: {cur_tmp_path}")
+        os.replace(cur_tmp_path, cur_final_path)
+        chunks_meta.append(
+            {
+                "stem": cur_stem,
+                "filename": cur_final_path.name,
+                "pairs": cur_chunk_pairs,
+            }
+        )
+        cur_stem = None
+        cur_final_path = None
+        cur_tmp_path = None
+        cur_chunk_pairs = 0
+        cur_chunk_idx += 1
+
+    try:
+        while True:
+            l1 = src.readline()
+            if not l1:
+                break
+            l2 = src.readline()
+            l3 = src.readline()
+            l4 = src.readline()
+            r1_lines = _validate_fastq_4lines(l1, l2, l3, l4, total_pairs, "R1")
+
+            l5 = src.readline()
+            if not l5:
+                raise RuntimeError(
+                    f"Odd FASTQ read count on stdin: unpaired trailing read after {total_pairs} pair(s)"
+                )
+            l6 = src.readline()
+            l7 = src.readline()
+            l8 = src.readline()
+            r2_lines = _validate_fastq_4lines(l5, l6, l7, l8, total_pairs, "R2")
+
+            if cur_writer is None:
+                _open_chunk(cur_chunk_idx)
+            assert cur_writer is not None
+            write_buf.extend((*r1_lines, *r2_lines))
+            buffered_pairs += 1
+            total_pairs += 1
+            cur_chunk_pairs += 1
+            if cur_chunk_pairs >= ppc:
+                _commit_chunk()
+            elif buffered_pairs >= 2048:
+                _flush_write_buf()
+
+        if total_pairs <= 0:
+            raise RuntimeError("Zero paired FASTQ records read from stdin")
+
+        if cur_writer is not None:
+            _commit_chunk()
+
+        sentinel_payload: dict[str, Any] = {
+            "chunk_count": len(chunks_meta),
+            "pair_count": total_pairs,
+            "total_pairs": total_pairs,
+            "pairs_per_chunk": ppc,
+            "chunks": [c["stem"] for c in chunks_meta],
+            "chunk_files": [c["filename"] for c in chunks_meta],
+            "chunk_pairs": {c["stem"]: c["pairs"] for c in chunks_meta},
+        }
+        _atomic_write_json(done_sentinel, sentinel_payload)
+        return sentinel_payload
+    except BaseException:
+        write_buf.clear()
+        if cur_pigz_proc is not None:
+            try:
+                if cur_pigz_proc.stdin is not None:
+                    cur_pigz_proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                cur_pigz_proc.kill()
+                cur_pigz_proc.wait(timeout=5)
+            except Exception:
+                pass
+            try:
+                if cur_pigz_proc.stderr is not None:
+                    cur_pigz_proc.stderr.close()
+            except Exception:
+                pass
+        if cur_gz_fh is not None:
+            try:
+                cur_gz_fh.close()
+            except Exception:
+                pass
+        if cur_raw_fh is not None:
+            try:
+                cur_raw_fh.close()
+            except Exception:
+                pass
+        if cur_tmp_path is not None:
+            _remove_path_and_aria2(cur_tmp_path)
+        done_sentinel.unlink(missing_ok=True)
+        raise
+
+
+def _item_resume_dir(tmp_dir: pathlib.Path, item_id: str) -> pathlib.Path:
+    """Return deterministic persistent resume work directory `tmp_dir / f'resume_{safe_item_id}'`."""
+    safe_iid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(item_id))
+    return tmp_dir / f"resume_{safe_iid}"
+
+
+def _run_resume_dir(
+    item_resume_dir: pathlib.Path,
+    acc_idx: int,
+    acc: str,
+    total_accs: int,
+) -> pathlib.Path:
+    """Return per-accession resume directory (flat `resume_<item_id>` when single-run; sub-dir when multi-run)."""
+    if total_accs <= 1:
+        return item_resume_dir
+    safe_acc = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(acc))
+    return item_resume_dir / f"run_{acc_idx:03d}_{safe_acc}"
+
+
+def _cram_passes_quickcheck(
+    cram_path: pathlib.Path,
+    samtools: str,
+    env: Mapping[str, str] | None,
+    supervisor: ProcessGroupSupervisor,
+) -> bool:
+    """Return True iff `cram_path` is a non-empty regular file passing `samtools quickcheck`."""
+    if not cram_path.is_file():
+        return False
+    try:
+        if cram_path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    qc = supervisor.run([samtools, "quickcheck", str(cram_path)], env=env)
+    return qc.returncode == 0
+
+
+def _load_valid_split_done(
+    split_done_path: pathlib.Path,
+    chunks_dir: pathlib.Path,
+    samtools: str,
+    env: Mapping[str, str] | None,
+    supervisor: ProcessGroupSupervisor,
+) -> dict[str, Any] | None:
+    """
+    Validate `.split_done` JSON and verify every listed `chunk_NNN` has either a
+    `samtools quickcheck`-verified `chunk_NNN.cram` or a non-empty `chunk_NNN.fq.gz`.
+    """
+    if not split_done_path.is_file() or not chunks_dir.is_dir():
+        return None
+    try:
+        raw = json.loads(split_done_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    try:
+        chunk_count = int(raw.get("chunk_count") or 0)
+        pair_val = raw.get("pair_count") if raw.get("pair_count") is not None else raw.get("total_pairs")
+        pair_count = int(pair_val or 0)
+    except (TypeError, ValueError):
+        return None
+    if chunk_count < 1 or pair_count < 1:
+        return None
+
+    raw_chunks = raw.get("chunks")
+    if isinstance(raw_chunks, list) and raw_chunks:
+        chunks = [str(x).strip() for x in raw_chunks if str(x).strip()]
+    else:
+        chunks = [f"chunk_{idx:03d}" for idx in range(chunk_count)]
+
+    if len(chunks) != chunk_count:
+        return None
+
+    for stem in chunks:
+        if not re.fullmatch(r"chunk_\d+", stem):
+            return None
+        cram_p = chunks_dir / f"{stem}.cram"
+        fq_p = chunks_dir / f"{stem}.fq.gz"
+        if _cram_passes_quickcheck(cram_p, samtools, env, supervisor):
+            continue
+        try:
+            if fq_p.is_file() and fq_p.stat().st_size > 0:
+                continue
+        except OSError:
+            pass
+        return None
+
+    normalized = dict(raw)
+    normalized["chunk_count"] = chunk_count
+    normalized["pair_count"] = pair_count
+    normalized["total_pairs"] = pair_count
+    normalized["chunks"] = chunks
+    return normalized
+
+
+def _has_existing_chunk_crams(
+    chunks_dir: pathlib.Path,
+    samtools: str,
+    env: Mapping[str, str] | None,
+    supervisor: ProcessGroupSupervisor,
+) -> bool:
+    """Return True if `chunks_dir` already holds at least one valid `chunk_*.cram`."""
+    if not chunks_dir.is_dir():
+        return False
+    for cram_p in sorted(chunks_dir.glob("chunk_*.cram")):
+        if _cram_passes_quickcheck(cram_p, samtools, env, supervisor):
+            return True
+    return False
+
+
+def _is_reusable_sra_archive(
+    sra_path: pathlib.Path,
+    *,
+    expected_sra_md5: str | None = None,
+    expected_sra_bytes: int | None = None,
+    vdb_val: str | None = None,
+    env: Mapping[str, str] | None = None,
+    supervisor: ProcessGroupSupervisor | None = None,
+) -> bool:
+    """
+    Verify an existing `resume_<item_id>/<acc>.sra` is a complete, non-partial archive
+    (not a `.part`, no `.aria2` sidecar, > 0 bytes, optional size/MD5 match, and passes
+    `vdb-validate` when present on PATH).
+    """
+    if sra_path.name.endswith((".part", ".aria2")) or sra_path.is_symlink() or not sra_path.is_file():
+        return False
+    if pathlib.Path(f"{sra_path}.aria2").exists():
+        return False
+    try:
+        sz = sra_path.stat().st_size
+    except OSError:
+        return False
+    if sz <= 0:
+        return False
+    if expected_sra_bytes is not None and int(expected_sra_bytes) > 0 and sz != int(expected_sra_bytes):
+        return False
+    if expected_sra_md5:
+        try:
+            if compute_file_md5(sra_path).lower() != str(expected_sra_md5).lower():
+                return False
+        except OSError:
+            return False
+    if vdb_val is not None:
+        sup = supervisor or ProcessGroupSupervisor()
+        vr = sup.run([vdb_val, str(sra_path)], env=env)
+        if vr.returncode != 0:
+            return False
+    return True
+
+
+def run_chunked_sra_bwa_cram(
+    *,
+    sra_path: pathlib.Path | None,
+    resume_dir: pathlib.Path,
+    ref_fasta: pathlib.Path,
+    align_index: pathlib.Path,
+    out_cram: pathlib.Path,
+    sample_name: str,
+    library_id: str,
+    preserve_rx_tags: bool = False,
+    expected_sq_md5: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    supervisor: ProcessGroupSupervisor | None = None,
+    thread_plan: RecipeThreadPlan | None = None,
+    event_log: list[tuple[str, float, float]] | None = None,
+    qos_probe_fn: Callable[[], MediaQoSSnapshot] | None = None,
+    qos_sleep_fn: Callable[[float], None] | None = None,
+    on_qos_pause: Callable[[str, StudyNetworkQoSBudget, MediaQoSSnapshot], None] | None = None,
+    ignore_blackout: bool = False,
+) -> tuple[bool, str, int]:
+    """
+    Execute Spot-preemption-resilient, disk-bounded chunked paired-end `SRA_STREAM_BWA_CRAM`
+    or `SRA_SAMDUMP_RX_CRAM` (`preserve_rx_tags=True`, propagating `RX,QX,MI` tags via `-T`/`-C`):
+      Phase A: `sam-dump -u | samtools view -u -F 0x900 | samtools collate -u -O | samtools fastq [-T RX,QX,MI] -N -0 /dev/null -s /dev/null | _split-interleaved-fq-gz`,
+               committing `chunks/.split_done` only after clean pipeline exit and unlinking `<sra>` + `<col_prefix>*`.
+      Phase B: For each `chunk_NNN` in `.split_done`, skip if `chunk_NNN.cram` passes `samtools quickcheck`;
+               else align (`bwa mem -p [-C]`)+sort to `chunk_NNN.cram.tmp`, `samtools quickcheck`, `os.replace` to `chunk_NNN.cram`,
+               and unlink `chunk_NNN.fq.gz` + `<chunk_sort_tmp>*`.
+      Phase C: Index single chunk or `samtools merge -c -p -O cram,version=3.1,use_tok=0 --reference <ref> --write-index`
+               multi-chunks into `.tmp`, verify via `validate_cram_or_bam`, atomically commit `.crai` + `.cram`,
+               and remove `resume_dir`.
+    """
+    plan = thread_plan if thread_plan is not None else solve_recipe_thread_plan(4, 12)
+    sup = supervisor or ProcessGroupSupervisor()
+    samtools = _resolve_tool("samtools", env)
+    bwa = _resolve_tool("bwa", env)
+    samdump = _resolve_tool("sam-dump", env)
+    search_path = env.get("PATH", "") if env is not None else os.environ.get("PATH")
+    pigz_found = shutil.which("pigz", path=search_path)
+    decomp_cmd = (
+        f"{shlex.quote(pigz_found)} -dc"
+        if pigz_found
+        else f"{shlex.quote(_resolve_tool('gzip', env))} -dc"
+    )
+
+    resume_dir.mkdir(parents=True, exist_ok=True)
+    chunks_dir = resume_dir / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    split_done_path = chunks_dir / ".split_done"
+    split_pending_path = chunks_dir / ".split_done.pending"
+    col_prefix = resume_dir / "collate_sra"
+
+    # Phase A: Split SRA into bounded compressed interleaved FASTQ chunks if .split_done is absent/invalid
+    split_meta = _load_valid_split_done(split_done_path, chunks_dir, samtools, env, sup)
+    if split_meta is None:
+        if sra_path is None or not sra_path.is_file() or sra_path.stat().st_size <= 0:
+            return False, f"missing SRA archive for chunked split: {sra_path}", 0
+
+        shutil.rmtree(chunks_dir, ignore_errors=True)
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        for stale_col in resume_dir.glob("collate_sra*"):
+            _remove_path_and_aria2(stale_col)
+
+        pairs_per_chunk = _resolve_large_sra_pairs_per_chunk(env)
+        pz_t = max(1, int(plan.pigz_threads))
+        v_t = int(plan.view_threads)
+
+        wait_for_media_qos_clear(
+            probe_fn=qos_probe_fn,
+            sleep_fn=qos_sleep_fn,
+            on_pause=(
+                (lambda b, s: on_qos_pause("sra_chunked_split_fq_gz", b, s))
+                if on_qos_pause is not None
+                else None
+            ),
+            ignore_blackout=ignore_blackout,
+        )
+        fastq_tag_flag = "-T RX,QX,MI " if preserve_rx_tags else ""
+        phase_a_shell = (
+            f"set -euo pipefail; "
+            f"{shlex.quote(samdump)} -u {shlex.quote(str(sra_path))} | "
+            f"{shlex.quote(samtools)} view -@ {v_t} -u -F 0x900 - | "
+            f"{shlex.quote(samtools)} collate -@ {v_t} -u -O - {shlex.quote(str(col_prefix))} | "
+            f"{shlex.quote(samtools)} fastq -@ {v_t} {fastq_tag_flag}-N -0 /dev/null -s /dev/null - | "
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(SCRIPT_PATH))} _split-interleaved-fq-gz "
+            f"--pairs-per-chunk {pairs_per_chunk} --pigz-threads {pz_t} "
+            f"--out-dir {shlex.quote(str(chunks_dir))} "
+            f"--done-sentinel {shlex.quote(str(split_pending_path))}"
+        )
+        t_a0 = time.monotonic()
+        sup.register_temp_path(split_pending_path)
+        try:
+            res_a = sup.run(_wrap_low_priority_cmd(["bash", "-c", phase_a_shell], env=env), env=env)
+        finally:
+            sup.unregister_temp_path(split_pending_path)
+        t_a1 = time.monotonic()
+        if event_log is not None:
+            event_log.append(("sra_chunked_split_fq_gz", t_a0, t_a1))
+
+        if res_a.returncode != 0:
+            _remove_path_and_aria2(split_pending_path)
+            _remove_path_and_aria2(split_done_path)
+            shutil.rmtree(chunks_dir, ignore_errors=True)
+            for stale_col in resume_dir.glob("collate_sra*"):
+                _remove_path_and_aria2(stale_col)
+            return (
+                False,
+                f"step sra_chunked_split_fq_gz failed (rc={res_a.returncode}): {res_a.stderr.strip()[-400:]}",
+                0,
+            )
+
+        if not split_pending_path.is_file():
+            for stale_col in resume_dir.glob("collate_sra*"):
+                _remove_path_and_aria2(stale_col)
+            return False, "step sra_chunked_split_fq_gz did not produce pending sentinel", 0
+
+        os.replace(split_pending_path, split_done_path)
+        split_meta = _load_valid_split_done(split_done_path, chunks_dir, samtools, env, sup)
+        if split_meta is None:
+            _remove_path_and_aria2(split_done_path)
+            for stale_col in resume_dir.glob("collate_sra*"):
+                _remove_path_and_aria2(stale_col)
+            return False, "step sra_chunked_split_fq_gz produced invalid .split_done metadata", 0
+
+        _remove_path_and_aria2(sra_path)
+        for stale_col in resume_dir.glob("collate_sra*"):
+            _remove_path_and_aria2(stale_col)
+    else:
+        if sra_path is not None and sra_path.exists():
+            _remove_path_and_aria2(sra_path)
+        for stale_col in resume_dir.glob("collate_sra*"):
+            _remove_path_and_aria2(stale_col)
+
+    # Phase B: Per-chunk BWA-MEM alignment + coordinate CRAM 3.1 sort with resume skip
+    bwa_c_flag = "-C " if preserve_rx_tags else ""
+    bwa_k_flag = f"-K {plan.bwa_explicit_batch_bases} " if plan.bwa_explicit_batch_bases is not None else ""
+    rg_str = f"@RG\\tID:{library_id}\\tSM:{sample_name}\\tLB:{library_id}\\tPL:ILLUMINA"
+    chunk_stems: list[str] = list(split_meta["chunks"])
+    chunk_crams: list[pathlib.Path] = []
+
+    for chunk_stem in chunk_stems:
+        chunk_fq = chunks_dir / f"{chunk_stem}.fq.gz"
+        chunk_cram = chunks_dir / f"{chunk_stem}.cram"
+        chunk_cram_tmp = chunks_dir / f"{chunk_stem}.cram.tmp"
+        chunk_sort_tmp = chunks_dir / f"sort_{chunk_stem}"
+
+        if _cram_passes_quickcheck(chunk_cram, samtools, env, sup):
+            if chunk_fq.exists():
+                _remove_path_and_aria2(chunk_fq)
+            if chunk_cram_tmp.exists():
+                _remove_path_and_aria2(chunk_cram_tmp)
+            for stale_st in chunks_dir.glob(f"sort_{chunk_stem}*"):
+                _remove_path_and_aria2(stale_st)
+            if event_log is not None:
+                now_m = time.monotonic()
+                event_log.append((f"sra_bwa_chunk_resume_skip_{chunk_stem}", now_m, now_m))
+            chunk_crams.append(chunk_cram)
+            continue
+
+        if chunk_cram.exists():
+            _remove_path_and_aria2(chunk_cram)
+        _remove_path_and_aria2(chunk_cram_tmp)
+        for stale_st in chunks_dir.glob(f"sort_{chunk_stem}*"):
+            _remove_path_and_aria2(stale_st)
+
+        if not chunk_fq.is_file() or chunk_fq.stat().st_size <= 0:
+            return False, f"missing FASTQ chunk {chunk_fq} for unaligned {chunk_stem}", 0
+
+        step_lbl = f"sra_bwa_chunk_align_{chunk_stem}"
+        wait_for_media_qos_clear(
+            probe_fn=qos_probe_fn,
+            sleep_fn=qos_sleep_fn,
+            on_pause=(
+                (lambda b, s, lbl=step_lbl: on_qos_pause(lbl, b, s))
+                if on_qos_pause is not None
+                else None
+            ),
+            ignore_blackout=ignore_blackout,
+        )
+
+        chunk_shell = (
+            f"set -euo pipefail; "
+            f"{decomp_cmd} {shlex.quote(str(chunk_fq))} | "
+            f"{shlex.quote(bwa)} mem -t {plan.align_threads} -p {bwa_c_flag}{bwa_k_flag}-Y -R {shlex.quote(rg_str)} "
+            f"{shlex.quote(str(align_index))} - | "
+            f"{shlex.quote(samtools)} sort -@ {plan.sort_threads} -m {plan.sort_mem_mib}M "
+            f"-T {shlex.quote(str(chunk_sort_tmp))} -O cram,version=3.1,use_tok=0 "
+            f"--reference {shlex.quote(str(ref_fasta))} -o {shlex.quote(str(chunk_cram_tmp))} -"
+        )
+        t_b0 = time.monotonic()
+        sup.register_temp_path(chunk_cram_tmp)
+        try:
+            res_b = sup.run(_wrap_low_priority_cmd(["bash", "-c", chunk_shell], env=env), env=env)
+        finally:
+            sup.unregister_temp_path(chunk_cram_tmp)
+        t_b1 = time.monotonic()
+        if event_log is not None:
+            event_log.append((step_lbl, t_b0, t_b1))
+
+        if res_b.returncode != 0:
+            _remove_path_and_aria2(chunk_cram_tmp)
+            for stale_st in chunks_dir.glob(f"sort_{chunk_stem}*"):
+                _remove_path_and_aria2(stale_st)
+            return (
+                False,
+                f"step {step_lbl} failed (rc={res_b.returncode}): {res_b.stderr.strip()[-400:]}",
+                0,
+            )
+
+        if not _cram_passes_quickcheck(chunk_cram_tmp, samtools, env, sup):
+            _remove_path_and_aria2(chunk_cram_tmp)
+            for stale_st in chunks_dir.glob(f"sort_{chunk_stem}*"):
+                _remove_path_and_aria2(stale_st)
+            return False, f"samtools quickcheck failed on {chunk_cram_tmp.name}", 0
+
+        os.replace(chunk_cram_tmp, chunk_cram)
+        _remove_path_and_aria2(chunk_fq)
+        for stale_st in chunks_dir.glob(f"sort_{chunk_stem}*"):
+            _remove_path_and_aria2(stale_st)
+        chunk_crams.append(chunk_cram)
+
+    # Phase C: Finalize single chunk or merge >= 2 chunks into out_cram + .crai, validate, commit, and remove resume_dir
+    out_cram.parent.mkdir(parents=True, exist_ok=True)
+    out_crai = pathlib.Path(f"{out_cram}.crai")
+    wait_for_media_qos_clear(
+        probe_fn=qos_probe_fn,
+        sleep_fn=qos_sleep_fn,
+        on_pause=(
+            (lambda b, s: on_qos_pause("sra_bwa_chunk_finalize", b, s))
+            if on_qos_pause is not None
+            else None
+        ),
+        ignore_blackout=ignore_blackout,
+    )
+
+    if len(chunk_crams) == 1:
+        only_cram = chunk_crams[0]
+        only_crai = pathlib.Path(f"{only_cram}.crai")
+        _remove_path_and_aria2(only_crai)
+        t_c0 = time.monotonic()
+        sup.register_temp_path(only_crai)
+        try:
+            idx_res = sup.run(
+                _wrap_low_priority_cmd(
+                    [samtools, "index", "-@", str(plan.sort_threads), str(only_cram), str(only_crai)],
+                    env=env,
+                ),
+                env=env,
+            )
+        finally:
+            sup.unregister_temp_path(only_crai)
+        t_c1 = time.monotonic()
+        if event_log is not None:
+            event_log.append(("sra_bwa_chunk_index_single", t_c0, t_c1))
+
+        if idx_res.returncode != 0 or not only_crai.is_file() or only_crai.stat().st_size <= 0:
+            _remove_path_and_aria2(only_crai)
+            return (
+                False,
+                f"samtools index failed on single chunk (rc={idx_res.returncode}): {idx_res.stderr.strip()[-300:]}",
+                0,
+            )
+        v_ok, v_msg = validate_cram_or_bam(
+            only_cram,
+            expected_sq_md5=expected_sq_md5,
+            min_mapped_reads=1,
+            env=env,
+        )
+        if not v_ok:
+            _remove_path_and_aria2(only_crai)
+            return False, v_msg, 0
+
+        sz = only_cram.stat().st_size + only_crai.stat().st_size
+        os.replace(only_crai, out_crai)
+        os.replace(only_cram, out_cram)
+        shutil.rmtree(resume_dir, ignore_errors=True)
+        return True, v_msg, sz
+
+    out_cram_tmp = resume_dir / f"{out_cram.name}.tmp"
+    out_crai_tmp = pathlib.Path(f"{out_cram_tmp}.crai")
+    _remove_path_and_aria2(out_cram_tmp)
+    merge_argv = [
+        samtools,
+        "merge",
+        "-c",
+        "-p",
+        "-@",
+        str(plan.sort_threads),
+        "-O",
+        "cram,version=3.1,use_tok=0",
+        "--reference",
+        str(ref_fasta),
+        "--write-index",
+        "-o",
+        str(out_cram_tmp),
+        *(str(c) for c in chunk_crams),
+    ]
+    t_c0 = time.monotonic()
+    sup.register_temp_path(out_cram_tmp)
+    try:
+        merge_res = sup.run(_wrap_low_priority_cmd(merge_argv, env=env), env=env)
+        if merge_res.returncode == 0 and (not out_crai_tmp.is_file() or out_crai_tmp.stat().st_size <= 0):
+            idx_res = sup.run(
+                _wrap_low_priority_cmd(
+                    [samtools, "index", "-@", str(plan.sort_threads), str(out_cram_tmp), str(out_crai_tmp)],
+                    env=env,
+                ),
+                env=env,
+            )
+            if idx_res.returncode != 0:
+                _remove_path_and_aria2(out_cram_tmp)
+                return (
+                    False,
+                    f"samtools index fallback after merge failed: {idx_res.stderr.strip()[-300:]}",
+                    0,
+                )
+    finally:
+        sup.unregister_temp_path(out_cram_tmp)
+    t_c1 = time.monotonic()
+    if event_log is not None:
+        event_log.append(("sra_bwa_chunk_merge_cram31", t_c0, t_c1))
+
+    if merge_res.returncode != 0 or not out_cram_tmp.is_file() or not out_crai_tmp.is_file():
+        _remove_path_and_aria2(out_cram_tmp)
+        return (
+            False,
+            f"samtools merge failed (rc={merge_res.returncode}): {merge_res.stderr.strip()[-300:]}",
+            0,
+        )
+
+    v_ok, v_msg = validate_cram_or_bam(
+        out_cram_tmp,
+        expected_sq_md5=expected_sq_md5,
+        min_mapped_reads=1,
+        env=env,
+    )
+    if not v_ok:
+        _remove_path_and_aria2(out_cram_tmp)
+        return False, v_msg, 0
+
+    sz = out_cram_tmp.stat().st_size + out_crai_tmp.stat().st_size
+    os.replace(out_crai_tmp, out_crai)
+    os.replace(out_cram_tmp, out_cram)
+    shutil.rmtree(resume_dir, ignore_errors=True)
+    return True, v_msg, sz
 
 
 def build_ensembl_to_fai_contig_map(fai_path: pathlib.Path) -> dict[str, int]:
@@ -5393,14 +6166,23 @@ def _execute_item(
         raw_accs = item.get("sra_accessions") or ([item["sra_accession"]] if item.get("sra_accession") else [])
         accessions = [str(a).strip() for a in raw_accs if str(a).strip()]
         if not accessions and urls:
-            # Infer accession from URL tail
-            accessions = [pathlib.Path(urls[0].rstrip("/")).name.split(".")[0]]
+            # Infer accession(s) from URL tail(s), preserving multi-run distinct URL stems
+            inferred_accs: list[str] = []
+            for raw_u in urls:
+                stem = pathlib.Path(str(raw_u).split("?", 1)[0].rstrip("/")).name.split(".")[0]
+                if stem and stem not in inferred_accs:
+                    inferred_accs.append(stem)
+            accessions = inferred_accs
         if not accessions:
             return False, f"{recipe} requires sra_accession(s) or urls on {iid}", 0
 
         sample = str(item.get("sample_name") or item.get("dataset_id") or iid)
+        paired = bool(item.get("paired", True))
         per_acc_crams: list[pathlib.Path] = []
         vdb_val = shutil.which("vdb-validate", path=env.get("PATH"))
+        item_resume_dir = _item_resume_dir(sandbox.tmp_dir, iid)
+        used_item_resume_dir = item_resume_dir.is_dir()
+        chunk_threshold_bytes = _resolve_large_sra_chunk_threshold_bytes(env)
 
         if recipe in (
             "SRA_STREAM_BWA_CRAM",
@@ -5416,49 +6198,207 @@ def _execute_item(
             except RuntimeError as exc:
                 return False, str(exc), 0
 
+        preserve_rx_tags = recipe == "SRA_SAMDUMP_RX_CRAM"
+        can_chunk_bwa = recipe in ("SRA_STREAM_BWA_CRAM", "SRA_SAMDUMP_RX_CRAM") and paired
+
         for acc_idx, acc in enumerate(accessions):
-            acc_urls = [u for u in urls if acc in u] or [
-                f"https://sra-pub-run-odp.s3.amazonaws.com/sra/{acc}/{acc}",
-                f"https://sra-downloadb.be-md.ncbi.nlm.nih.gov/sos5/sra-pub-zq-11/SRR000/{acc}/{acc}.lite.1",
-            ]
-            dl_ok, sra_part, dl_msg = download_with_mirrors(
-                urls=acc_urls,
-                tmp_dir=work_dir,
-                dest_name=f"{acc}.sra",
-                max_rate_mbps=max_rate_mbps,
-                env=env,
-                supervisor=supervisor,
-                qos_probe_fn=qos_probe_fn,
-                ignore_blackout=ignore_blackout,
+            safe_acc = re.sub(r"[^A-Za-z0-9_.-]+", "_", acc)
+            run_resume_dir = _run_resume_dir(item_resume_dir, acc_idx, acc, len(accessions))
+            chunks_dir = run_resume_dir / "chunks"
+            split_done_path = chunks_dir / ".split_done"
+            sra_resume_path = run_resume_dir / f"{acc}.sra"
+            persisted_acc_cram = item_resume_dir / f"acc_{acc_idx:03d}_{safe_acc}.cram"
+            persisted_acc_crai = pathlib.Path(f"{persisted_acc_cram}.crai")
+
+            # Multi-run preemption resume: skip already-completed & validated per-run CRAMs
+            if (
+                len(accessions) > 1
+                and can_chunk_bwa
+                and persisted_acc_cram.is_file()
+                and persisted_acc_crai.is_file()
+                and persisted_acc_crai.stat().st_size > 0
+            ):
+                ok_prev, _ = validate_cram_or_bam(
+                    persisted_acc_cram,
+                    expected_sq_md5=expected_sq_md5,
+                    min_mapped_reads=1,
+                    env=env,
+                )
+                if ok_prev:
+                    used_item_resume_dir = True
+                    shutil.rmtree(run_resume_dir, ignore_errors=True)
+                    per_acc_crams.append(persisted_acc_cram)
+                    continue
+                _remove_path_and_aria2(persisted_acc_cram)
+
+            had_existing_resume_dir = run_resume_dir.is_dir()
+            if had_existing_resume_dir:
+                for aria2_p in list(run_resume_dir.glob("*.aria2")):
+                    companion_p = pathlib.Path(str(aria2_p)[: -len(".aria2")])
+                    _remove_path_and_aria2(companion_p)
+                    _remove_path_and_aria2(aria2_p)
+                for partial_p in list(run_resume_dir.glob("*.part")):
+                    _remove_path_and_aria2(partial_p)
+
+            has_valid_split = (
+                can_chunk_bwa
+                and _load_valid_split_done(split_done_path, chunks_dir, samtools, env, supervisor) is not None
             )
-            if not dl_ok or sra_part is None:
-                return False, f"SRA download failed for {acc}: {dl_msg}", 0
-            sra_local = work_dir / f"{acc}.sra"
-            os.replace(sra_part, sra_local)
 
-            if vdb_val is not None:
-                vr = supervisor.run([vdb_val, str(sra_local)], env=env)
-                if vr.returncode != 0:
-                    _remove_path_and_aria2(sra_local)
-                    return False, f"vdb-validate failed on {acc}: {vr.stderr.strip()[-250:]}", 0
+            sra_local: pathlib.Path | None = None
+            use_chunked_bwa = False
 
-            ok_refseq, msg_refseq = ensure_csra_refseq_cache(
-                sra_path=sra_local,
-                sandbox=sandbox,
-                work_dir=work_dir,
-                max_rate_mbps=max_rate_mbps,
-                env=env,
-                supervisor=supervisor,
-                qos_probe_fn=qos_probe_fn,
-                qos_sleep_fn=qos_sleep_fn,
-                ignore_blackout=ignore_blackout,
-            )
-            if not ok_refseq:
-                _remove_path_and_aria2(sra_local)
-                return False, f"cSRA refseq pre-cache failed for {acc}: {msg_refseq}", 0
+            if has_valid_split:
+                # .split_done already verified -> skip SRA download completely!
+                use_chunked_bwa = True
+                sra_local = sra_resume_path if sra_resume_path.exists() else None
+            else:
+                acc_urls = (
+                    [u for u in urls if acc in u]
+                    or (list(urls) if len(accessions) == 1 and urls else [])
+                ) or [
+                    f"https://sra-pub-run-odp.s3.amazonaws.com/sra/{acc}/{acc}",
+                    f"https://sra-downloadb.be-md.ncbi.nlm.nih.gov/sos5/sra-pub-zq-11/SRR000/{acc}/{acc}.lite.1",
+                ]
 
+                reused_existing_sra = False
+                if can_chunk_bwa and sra_resume_path.exists():
+                    if _is_reusable_sra_archive(
+                        sra_resume_path,
+                        expected_sra_md5=(item.get("sra_md5") if len(accessions) == 1 else None),
+                        expected_sra_bytes=(item.get("sra_bytes") if len(accessions) == 1 else None),
+                        vdb_val=vdb_val,
+                        env=env,
+                        supervisor=supervisor,
+                    ):
+                        reused_existing_sra = True
+                    else:
+                        _remove_path_and_aria2(sra_resume_path)
+
+                if reused_existing_sra:
+                    use_chunked_bwa = True
+                    sra_local = sra_resume_path
+                else:
+                    dl_ok, sra_part, dl_msg = download_with_mirrors(
+                        urls=acc_urls,
+                        tmp_dir=work_dir,
+                        dest_name=f"{acc}.sra",
+                        max_rate_mbps=max_rate_mbps,
+                        env=env,
+                        supervisor=supervisor,
+                        qos_probe_fn=qos_probe_fn,
+                        ignore_blackout=ignore_blackout,
+                    )
+                    if not dl_ok or sra_part is None:
+                        return False, f"SRA download failed for {acc}: {dl_msg}", 0
+
+                    if vdb_val is not None:
+                        vr = supervisor.run([vdb_val, str(sra_part)], env=env)
+                        if vr.returncode != 0:
+                            _remove_path_and_aria2(sra_part)
+                            return False, f"vdb-validate failed on {acc}: {vr.stderr.strip()[-250:]}", 0
+
+                    has_chunk_crams = can_chunk_bwa and _has_existing_chunk_crams(
+                        chunks_dir, samtools, env, supervisor
+                    )
+                    if can_chunk_bwa and (
+                        sra_part.stat().st_size >= chunk_threshold_bytes
+                        or has_chunk_crams
+                        or had_existing_resume_dir
+                    ):
+                        use_chunked_bwa = True
+                        run_resume_dir.mkdir(parents=True, exist_ok=True)
+                        os.replace(sra_part, sra_resume_path)
+                        sra_local = sra_resume_path
+                    else:
+                        sra_local = work_dir / f"{acc}.sra"
+                        os.replace(sra_part, sra_local)
+
+                assert sra_local is not None
+                ok_refseq, msg_refseq = ensure_csra_refseq_cache(
+                    sra_path=sra_local,
+                    sandbox=sandbox,
+                    work_dir=work_dir,
+                    max_rate_mbps=max_rate_mbps,
+                    env=env,
+                    supervisor=supervisor,
+                    qos_probe_fn=qos_probe_fn,
+                    qos_sleep_fn=qos_sleep_fn,
+                    ignore_blackout=ignore_blackout,
+                )
+                if not ok_refseq:
+                    if not use_chunked_bwa:
+                        _remove_path_and_aria2(sra_local)
+                    return False, f"cSRA refseq pre-cache failed for {acc}: {msg_refseq}", 0
+
+            if use_chunked_bwa:
+                assert bwa_prefix is not None
+                if len(accessions) == 1:
+                    return run_chunked_sra_bwa_cram(
+                        sra_path=sra_local,
+                        resume_dir=run_resume_dir,
+                        ref_fasta=ref_fa,
+                        align_index=bwa_prefix,
+                        out_cram=dest_path,
+                        sample_name=sample,
+                        library_id=f"{iid}_{acc}",
+                        preserve_rx_tags=preserve_rx_tags,
+                        expected_sq_md5=expected_sq_md5,
+                        env=env,
+                        supervisor=supervisor,
+                        thread_plan=thread_plan,
+                        qos_probe_fn=qos_probe_fn,
+                        qos_sleep_fn=qos_sleep_fn,
+                        on_qos_pause=on_qos_pause,
+                        ignore_blackout=ignore_blackout,
+                    )
+
+                # Multi-run item: persist any earlier legacy small-run CRAMs into item_resume_dir
+                if not used_item_resume_dir:
+                    item_resume_dir.mkdir(parents=True, exist_ok=True)
+                    used_item_resume_dir = True
+                    migrated_crams: list[pathlib.Path] = []
+                    for prev_idx, prev_cram in enumerate(per_acc_crams):
+                        if prev_cram.parent != item_resume_dir and prev_cram.exists():
+                            prev_safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", accessions[prev_idx])
+                            dst_prev = item_resume_dir / f"acc_{prev_idx:03d}_{prev_safe}.cram"
+                            prev_crai = pathlib.Path(f"{prev_cram}.crai")
+                            if prev_crai.exists():
+                                os.replace(prev_crai, pathlib.Path(f"{dst_prev}.crai"))
+                            os.replace(prev_cram, dst_prev)
+                            migrated_crams.append(dst_prev)
+                        else:
+                            migrated_crams.append(prev_cram)
+                    per_acc_crams = migrated_crams
+
+                ok_ch, msg_ch, _sz_ch = run_chunked_sra_bwa_cram(
+                    sra_path=sra_local,
+                    resume_dir=run_resume_dir,
+                    ref_fasta=ref_fa,
+                    align_index=bwa_prefix,
+                    out_cram=persisted_acc_cram,
+                    sample_name=sample,
+                    library_id=f"{iid}_{acc}",
+                    preserve_rx_tags=preserve_rx_tags,
+                    expected_sq_md5=expected_sq_md5,
+                    env=env,
+                    supervisor=supervisor,
+                    thread_plan=thread_plan,
+                    qos_probe_fn=qos_probe_fn,
+                    qos_sleep_fn=qos_sleep_fn,
+                    on_qos_pause=on_qos_pause,
+                    ignore_blackout=ignore_blackout,
+                )
+                if not ok_ch:
+                    return False, msg_ch, 0
+                per_acc_crams.append(persisted_acc_cram)
+                continue
+
+            assert sra_local is not None
             acc_work = work_dir / f"run_{acc_idx}_{acc}"
-            acc_cram = work_dir / f"acc_{acc_idx}_{acc}.cram"
+            acc_cram = persisted_acc_cram if used_item_resume_dir else (work_dir / f"acc_{acc_idx}_{acc}.cram")
+            if used_item_resume_dir:
+                item_resume_dir.mkdir(parents=True, exist_ok=True)
             if recipe in ("SRA_FGUMI_DUPLEX_CRAM", "SRA_FGUMI_SIMPLEX_CRAM", "SRA_TECH_FGUMI_SIMPLEX_CRAM"):
                 assert bwa_prefix is not None
                 ref_with_dict = _ensure_ref_with_dict(ref_fa, acc_work / "ref_dict", env=env)
@@ -5489,7 +6429,7 @@ def _execute_item(
                     out_cram=acc_cram,
                     sample_name=sample,
                     library_id=f"{iid}_{acc}",
-                    paired=bool(item.get("paired", True)),
+                    paired=paired,
                     env=env,
                     thread_plan=thread_plan,
                 )
@@ -5515,22 +6455,29 @@ def _execute_item(
             os.replace(per_acc_crams[0], part_cram)
             os.replace(pathlib.Path(str(per_acc_crams[0]) + ".crai"), part_crai)
         else:
-            merge_threads = str(max(4, thread_plan.view_threads) if thread_plan is not None else 4)
+            merge_threads = str(
+                thread_plan.sort_threads
+                if (used_item_resume_dir and thread_plan is not None)
+                else (max(4, thread_plan.view_threads) if thread_plan is not None else 4)
+            )
             merge_res = supervisor.run(
-                [
-                    samtools,
-                    "merge",
-                    "-@",
-                    merge_threads,
-                    "--reference",
-                    str(ref_fa),
-                    "-O",
-                    "cram,version=3.1,use_tok=0",
-                    "--write-index",
-                    "-o",
-                    str(part_cram),
-                    *(str(c) for c in per_acc_crams),
-                ],
+                _wrap_low_priority_cmd(
+                    [
+                        samtools,
+                        "merge",
+                        "-@",
+                        merge_threads,
+                        "--reference",
+                        str(ref_fa),
+                        "-O",
+                        "cram,version=3.1,use_tok=0",
+                        "--write-index",
+                        "-o",
+                        str(part_cram),
+                        *(str(c) for c in per_acc_crams),
+                    ],
+                    env=env,
+                ),
                 env=env,
             )
             if merge_res.returncode != 0:
@@ -5542,6 +6489,8 @@ def _execute_item(
         sz = part_cram.stat().st_size + part_crai.stat().st_size
         os.replace(part_crai, pathlib.Path(str(dest_path) + ".crai"))
         os.replace(part_cram, dest_path)
+        if used_item_resume_dir or item_resume_dir.exists():
+            shutil.rmtree(item_resume_dir, ignore_errors=True)
         return True, v_msg, sz
 
     finally:
@@ -5733,6 +6682,9 @@ def run_conveyor_worker(
                     study_cache_root=sandbox.study_cache_root,
                     prestage_dir=sandbox.prestage_dir,
                 ):
+                    leftover_resume = _item_resume_dir(sandbox.tmp_dir, iid)
+                    if leftover_resume.exists():
+                        shutil.rmtree(leftover_resume, ignore_errors=True)
                     skipped += 1
                     if dest_path.exists() and not dest_path.is_symlink():
                         bytes_staged += dest_path.stat().st_size
@@ -6365,6 +7317,12 @@ def build_parser() -> argparse.ArgumentParser:
     dp.add_argument("--pigz-threads", type=int, default=0)
     dp.add_argument("--outputs", nargs="+", required=True)
 
+    sp_split = sub.add_parser("_split-interleaved-fq-gz")
+    sp_split.add_argument("--pairs-per-chunk", type=int, required=True)
+    sp_split.add_argument("--pigz-threads", type=int, default=0)
+    sp_split.add_argument("--out-dir", required=True)
+    sp_split.add_argument("--done-sentinel", required=True)
+
     rp = sub.add_parser("_remap-sam-to-fai")
     rp.add_argument("--fai", required=True)
 
@@ -6404,6 +7362,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             [pathlib.Path(x) for x in args.outputs],
             pigz_threads=int(getattr(args, "pigz_threads", 0) or 0),
         )
+    if args.subcmd == "_split-interleaved-fq-gz":
+        try:
+            _split_interleaved_fq_to_gzip(
+                pairs_per_chunk=int(args.pairs_per_chunk),
+                out_dir=pathlib.Path(args.out_dir),
+                done_sentinel=pathlib.Path(args.done_sentinel),
+                pigz_threads=int(getattr(args, "pigz_threads", 0) or 0),
+            )
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f"ERROR [_split-interleaved-fq-gz]: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.subcmd == "_remap-sam-to-fai":
         return _remap_sam_stream_to_fai(pathlib.Path(args.fai))
     return 1

@@ -1645,7 +1645,7 @@ def test_fix2_deduplicates_identical_arm_b2_cal_and_executes_distinct_arm_b2_cal
     )
     assert len(plan_cal_only.arm_invocations[0].contig_shards) == 24
 
-    # Case 2: Distinct Arm_B2_cal != Arm_B2 on P9 C11-D2 (Ultima --noise-model=0.005)
+    # Case 2a: Distinct nm005-only Arm_B2_cal != Arm_B2 on P9 C11-D2 (Ultima --noise-model=0.005 -> Item 2b 3-contig stratum)
     p9_ids = {
         str(it["id"])
         for it in full_mf["items"]
@@ -1665,9 +1665,28 @@ def test_fix2_deduplicates_identical_arm_b2_cal_and_executes_distinct_arm_b2_cal
         arms_filter=("Arm_B2", "Arm_B2_cal"),
     )
     cal_p9 = next(i for i in plan_p9.arm_invocations if i.arm_id == "Arm_B2_cal")
-    assert len(cal_p9.contig_shards) == 24
+    assert [sh.contig for sh in cal_p9.contig_shards] == ["chr1", "chr21", "chr22"]
     assert "--noise-model=0.005" in cal_p9.argv
     assert "[deduped_from_arm=Arm_B2]" not in cal_p9.notes
+
+    # Case 2b: Distinct hotspot Arm_B2_cal != Arm_B2 on P8a C03-D1 (--hotspot=builtin-solid -> full 24 contigs)
+    p8a_mf = oci_tmp_dir / "p8a_c03d1_hotspot.json"
+    _write_verbatim_manifest_slice(
+        p8a_mf,
+        {"P8_C03D1_HG008_BCM_ILMN_T_195x", "P8_C03D1_HG008_BCM_ILMN_N_D_169x"},
+    )
+    plan_p8a = build_colocated_pod_execution_plan(
+        "P8a",
+        manifest_path=p8a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2", "Arm_B2_cal"),
+    )
+    cal_p8a = next(i for i in plan_p8a.arm_invocations if i.arm_id == "Arm_B2_cal")
+    assert len(cal_p8a.contig_shards) == 24
+    assert "--hotspot=builtin-solid" in cal_p8a.argv
+    assert "[deduped_from_arm=Arm_B2]" not in cal_p8a.notes
 
 
 def test_fix3_wgs_arm_b1_gateg_scoped_to_3contig_stratum_with_resume_and_forensics_parity(
@@ -3192,7 +3211,7 @@ def test_item2_generalized_full_and_shard_dedup_p1_p8c_p9_index_preservation_and
     assert len(csi_inv.contig_shards) == 3
     assert all(sh.argv and "--csi" in sh.argv and _extract_deduped_from_arm(sh.notes) is None for sh in csi_inv.contig_shards)
 
-    # 2. P8c (C11-D3) & P9 (C11-D2) shard-level dedup: UC-11_2A_chem_nm005 chr1/21/22 reuses Arm_B2_cal shards
+    # 2a. Fresh P8c (C11-D3): Item 2b scopes nm005-only Arm_B2_cal to 3 contigs, so UC-11_2A_chem_nm005 full-arm dedups from Arm_B2_cal
     p8c_mf = oci_tmp_dir / "p8c_c11d3_shard_dedup.json"
     _write_verbatim_manifest_slice(
         p8c_mf,
@@ -3206,14 +3225,20 @@ def test_item2_generalized_full_and_shard_dedup_p1_p8c_p9_index_preservation_and
         include_unseen_soc=False,
         arms_filter=("Arm_B2_cal", "UC-11_2A_chem_nm005", "UC-11_2C_chem_nm_annot"),
     )
+    p8c_cal = next(i for i in plan_p8c_c11.arm_invocations if i.arm_id == "Arm_B2_cal")
     p8c_uc11_2a = next(i for i in plan_p8c_c11.arm_invocations if i.arm_id == "UC-11_2A_chem_nm005")
     p8c_uc11_2c = next(i for i in plan_p8c_c11.arm_invocations if i.arm_id == "UC-11_2C_chem_nm_annot")
-    assert [sh.contig for sh in p8c_uc11_2a.contig_shards] == ["chr1", "chr21", "chr22"]
-    assert all(sh.argv == [] and _extract_deduped_from_arm(sh.notes) == "Arm_B2_cal" for sh in p8c_uc11_2a.contig_shards)
+    assert [sh.contig for sh in p8c_cal.contig_shards] == ["chr1", "chr21", "chr22"]
+    assert p8c_uc11_2a.argv == [] and p8c_uc11_2a.contig_shards == ()
+    assert _extract_deduped_from_arm(p8c_uc11_2a.notes) == "Arm_B2_cal"
     assert all(sh.argv and _extract_deduped_from_arm(sh.notes) is None for sh in p8c_uc11_2c.contig_shards)
     assert plan_p8c_c11.evaluation_units[0].arm_shard_contigs["UC-11_2A_chem_nm005"] == ("chr1", "chr21", "chr22")
 
-    # Live execution on P9 (C11-D2 Ultima) with REVERSED plan.arm_invocations order + chr22 timeout propagation check
+    # 2b. 24-shard -> 3-shard shard-level dedup on P9 (C11-D2 Ultima) when parent Arm_B2_cal carries --orientation-bias=learn
+    #     (keeping all 24 contigs) + child 3-contig UC arm shares per-contig CLI flags, with REVERSED plan.arm_invocations order + chr22 timeout propagation check
+    import dataclasses as _dc
+    from lib.oci_colocated_orchestrator import _optimize_cohort_arm_invocations
+
     ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
     ref_dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(HG19_TEST_FA, ref_dst)
@@ -3226,20 +3251,80 @@ def test_item2_generalized_full_and_shard_dedup_p1_p8c_p9_index_preservation_and
     for it in p9_obj["items"]:
         _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
 
-    plan_p9 = build_colocated_pod_execution_plan(
+    base_p9 = build_colocated_pod_execution_plan(
         "P9",
         manifest_path=p9_mf,
         cache_dir=oci_tmp_dir,
         engine_tag="v1.3.x-baseline",
         include_unseen_soc=False,
-        arms_filter=("Arm_B2_cal", "UC-11_2A_chem_nm005"),
+        arms_filter=("Arm_B2", "UC-11_2A_chem_nm005"),
+    )
+    b2_24 = next(i for i in base_p9.arm_invocations if i.arm_id == "Arm_B2")
+    uc3_base = next(i for i in base_p9.arm_invocations if i.arm_id == "UC-11_2A_chem_nm005")
+
+    def _inject_flags(argv_in: list[str], old_arm: str, new_arm: str, extra: tuple[str, ...]) -> list[str]:
+        replaced = [tok.replace(f".{old_arm}.", f".{new_arm}.") for tok in argv_in]
+        out_idx = replaced.index("--output")
+        return [*replaced[:out_idx], *extra, *replaced[out_idx:]]
+
+    cal24_ob = _dc.replace(
+        b2_24,
+        arm_id="Arm_B2_cal",
+        argv=_inject_flags(b2_24.argv, "Arm_B2", "Arm_B2_cal", ("--noise-model=0.005", "--orientation-bias=learn")),
+        out_path=Path(str(b2_24.out_path).replace(".Arm_B2.", ".Arm_B2_cal.")),
+        stats_json_path=Path(str(b2_24.stats_json_path).replace(".Arm_B2.", ".Arm_B2_cal.")),
+        contig_shards=tuple(
+            _dc.replace(
+                sh,
+                arm_id="Arm_B2_cal",
+                argv=_inject_flags(sh.argv, "Arm_B2", "Arm_B2_cal", ("--noise-model=0.005", "--orientation-bias=learn")),
+                out_path=Path(str(sh.out_path).replace(".Arm_B2.", ".Arm_B2_cal.")),
+                stats_json_path=Path(str(sh.stats_json_path).replace(".Arm_B2.", ".Arm_B2_cal.")),
+            )
+            for sh in b2_24.contig_shards
+        ),
+    )
+    uc3_ob = _dc.replace(
+        uc3_base,
+        argv=_inject_flags(uc3_base.argv, "UC-11_2A_chem_nm005", "UC-11_2A_chem_nm005", ("--orientation-bias=learn",)),
+        contig_shards=tuple(
+            _dc.replace(
+                sh,
+                argv=_inject_flags(sh.argv, "UC-11_2A_chem_nm005", "UC-11_2A_chem_nm005", ("--orientation-bias=learn",)),
+            )
+            for sh in uc3_base.contig_shards
+        ),
+    )
+    opt_p9_invs, _ = _optimize_cohort_arm_invocations(
+        base_p9.evaluation_units[0].cohort,
+        (cal24_ob, uc3_ob),
+    )
+    uc3_opt = next(i for i in opt_p9_invs if i.arm_id == "UC-11_2A_chem_nm005")
+    assert [sh.contig for sh in uc3_opt.contig_shards] == ["chr1", "chr21", "chr22"]
+    assert all(sh.argv == [] and _extract_deduped_from_arm(sh.notes) == "Arm_B2_cal" for sh in uc3_opt.contig_shards)
+    ev_p9 = base_p9.evaluation_units[0]
+    plan_p9 = _dc.replace(
+        base_p9,
+        arm_invocations=tuple(opt_p9_invs),
+        evaluation_units=(
+            _dc.replace(
+                ev_p9,
+                arm_vcfs={"Arm_B2_cal": cal24_ob.out_path, "UC-11_2A_chem_nm005": uc3_opt.out_path},
+                arm_stats_jsons={
+                    "Arm_B2_cal": cal24_ob.stats_json_path,
+                    "UC-11_2A_chem_nm005": uc3_opt.stats_json_path,
+                },
+                arm_shard_contigs={
+                    "Arm_B2_cal": tuple(sh.contig for sh in cal24_ob.contig_shards if sh.contig),
+                    "UC-11_2A_chem_nm005": ("chr1", "chr21", "chr22"),
+                },
+            ),
+        ),
     )
     # Reverse input order to verify _order_plane1_arm_invocations ALWAYS schedules parent Arm_B2_cal before UC-11_2A_chem_nm005
     reversed_invs = tuple(reversed(plan_p9.arm_invocations))
     ordered_p9 = _order_plane1_arm_invocations(reversed_invs)
     assert [i.arm_id for i in ordered_p9] == ["Arm_B2_cal", "UC-11_2A_chem_nm005"]
-
-    import dataclasses as _dc
 
     plan_p9_rev = _dc.replace(plan_p9, arm_invocations=reversed_invs)
     ran_shards: list[tuple[str, str | None]] = []

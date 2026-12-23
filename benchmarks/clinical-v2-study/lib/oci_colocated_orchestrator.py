@@ -78,6 +78,7 @@ from lib.caller_arms import (  # noqa: E402
     _read_fai_lengths,
     _resolve_bed_path,
     _resolve_item_alignment_path,
+    _vcf_index_has_non_stratum3_contigs,
     build_arm_invocations,
     discover_nonempty_idxstats_contigs,
     get_contig_spans_for_ref,
@@ -109,6 +110,7 @@ from lib.confusion_eval import (  # noqa: E402
     evaluate_unit_arms,
     prepare_somatic_aardvark,
     run_aardvark_phase_compare,
+    should_skip_aardvark_low_ram,
 )
 from lib.drive_archive import (  # noqa: E402
     DEFAULT_RCLONE_REMOTE,
@@ -2067,25 +2069,36 @@ def _strip_single_flag_token(sig: Sequence[str], flag: str) -> tuple[tuple[str, 
     return tuple(out), removed
 
 
-def _is_long_read_nm005_only_arm_b2_cal(
+def _has_non_nm005_calibration_flags(sig: Sequence[str]) -> bool:
+    for tok in sig:
+        if tok in ("--hotspot", "--orientation-bias", "--noise-model", "--vcf-all-alleles", "--all-alleles"):
+            return True
+        if tok.startswith(("--hotspot=", "--orientation-bias=", "--noise-model=")) and tok != "--noise-model=0.005":
+            return True
+    return False
+
+
+def _is_wgs_nm005_only_arm_b2_cal(
     cal_inv: ArmInvocation,
     b2_inv: ArmInvocation | None,
 ) -> bool:
     """
-    Return True iff `cal_inv` is a `--preset ont` or `--preset hifi` WGS `Arm_B2_cal`
-    that differs from `Arm_B2` strictly by `--noise-model=0.005` (no `--hotspot=`,
-    `--orientation-bias=`, `--vcf-all-alleles`, or other extra flags).
+    Return True iff `cal_inv` is a 24-contig WGS `Arm_B2_cal` that differs from `Arm_B2`
+    strictly by `--noise-model=0.005` (with ZERO `--hotspot*`, `--orientation-bias*`,
+    `--vcf-all-alleles`, or other extra calibration flags).
     """
     if cal_inv.arm_id != "Arm_B2_cal" or len(cal_inv.contig_shards) < 24:
         return False
-    preset_val = _extract_invocation_preset(cal_inv.argv)
-    if preset_val not in _LONG_READ_PRESETS:
+    if not _is_wgs_arm_invocation(cal_inv):
         return False
+    cal_sig = _normalized_arm_cli_signature(cal_inv)
+    if _has_non_nm005_calibration_flags(cal_sig):
+        return False
+
     if b2_inv is not None and b2_inv.argv:
-        if _extract_invocation_preset(b2_inv.argv) != preset_val:
+        if _extract_invocation_preset(b2_inv.argv) != _extract_invocation_preset(cal_inv.argv):
             return False
         b2_sig = _normalized_arm_cli_signature(b2_inv)
-        cal_sig = _normalized_arm_cli_signature(cal_inv)
         if "--noise-model=0.005" in b2_sig:
             return False
         cal_stripped, removed = _strip_single_flag_token(cal_sig, "--noise-model=0.005")
@@ -2098,21 +2111,34 @@ def _is_long_read_nm005_only_arm_b2_cal(
                 return False
             sh_b2_sig = _normalized_arm_cli_signature(sh_b2)
             sh_cal_sig = _normalized_arm_cli_signature(sh_cal)
+            if _has_non_nm005_calibration_flags(sh_cal_sig):
+                return False
             sh_cal_stripped, sh_removed = _strip_single_flag_token(sh_cal_sig, "--noise-model=0.005")
             if sh_removed != 1 or sh_cal_stripped != sh_b2_sig:
                 return False
         return True
 
-    cal_sig = _normalized_arm_cli_signature(cal_inv)
     _, removed = _strip_single_flag_token(cal_sig, "--noise-model=0.005")
     if removed != 1:
         return False
-    for tok in cal_sig:
-        if tok in ("--hotspot", "--orientation-bias", "--noise-model", "--vcf-all-alleles"):
+    for sh_cal in cal_inv.contig_shards:
+        sh_cal_sig = _normalized_arm_cli_signature(sh_cal)
+        if _has_non_nm005_calibration_flags(sh_cal_sig):
             return False
-        if tok.startswith(("--hotspot=", "--orientation-bias=", "--noise-model=")) and tok != "--noise-model=0.005":
+        _, sh_removed = _strip_single_flag_token(sh_cal_sig, "--noise-model=0.005")
+        if sh_removed != 1:
             return False
     return True
+
+
+def _is_long_read_nm005_only_arm_b2_cal(
+    cal_inv: ArmInvocation,
+    b2_inv: ArmInvocation | None,
+) -> bool:
+    """Backwards-compatible predicate restricted to `--preset ont|hifi` subset of `_is_wgs_nm005_only_arm_b2_cal`."""
+    if _extract_invocation_preset(cal_inv.argv) not in _LONG_READ_PRESETS:
+        return False
+    return _is_wgs_nm005_only_arm_b2_cal(cal_inv, b2_inv)
 
 
 def _is_premerged_only_sharded_arm_on_disk(inv: ArmInvocation) -> bool:
@@ -2133,8 +2159,45 @@ def _is_premerged_only_sharded_arm_on_disk(inv: ArmInvocation) -> bool:
     )
 
 
+def _has_complete_premerged_without_full_shards_on_disk(inv: ArmInvocation) -> bool:
+    """
+    Return True iff `inv` has `contig_shards`, its merged `inv.out_path` + `inv.stats_json_path`
+    are already complete and up-to-date on disk, zero shards have retryable timeouts, and at least
+    one individual per-contig shard output is absent on disk (preserving completed pre-merged
+    24-contig VCFs even when 0 or only a partial subset of `.shard_*` files remain on disk).
+    """
+    if not inv.contig_shards or not _is_arm_invocation_complete(inv):
+        return False
+    if _is_premerged_only_sharded_arm_on_disk(inv):
+        return True
+    all_settled = all(
+        (
+            _is_arm_invocation_complete(sh)
+            or _is_arm_invocation_timed_out(sh)
+            or _is_arm_invocation_oom_killed(sh)
+        )
+        for sh in inv.contig_shards
+    )
+    if all_settled:
+        return False
+    if any(
+        _read_recorded_shard_timeout_sec(sh)[0] and not _is_arm_invocation_timed_out(sh)
+        for sh in inv.contig_shards
+    ):
+        return False
+    try:
+        merged_mtime = inv.out_path.stat().st_mtime
+        newest_shard_mtime = max(
+            (sh.out_path.stat().st_mtime for sh in inv.contig_shards if sh.out_path.is_file()),
+            default=0.0,
+        )
+    except OSError:
+        return False
+    return merged_mtime >= newest_shard_mtime
+
+
 def _are_all_24_shards_complete_on_disk(inv: ArmInvocation) -> bool:
-    """Return True iff all 24 WGS contig shards (or their 24-shard merge) already exist on disk."""
+    """Return True iff all 24 WGS contig shards (or their completed >3-contig / 24-contig merge) already exist on disk."""
     if len(inv.contig_shards) < 24:
         return False
     if all(
@@ -2147,13 +2210,25 @@ def _are_all_24_shards_complete_on_disk(inv: ArmInvocation) -> bool:
     ) and any(_is_arm_invocation_complete(sh) for sh in inv.contig_shards):
         return True
     if _is_arm_invocation_complete(inv):
+        stratum3_ctgs = (
+            HS37D5_STRATUM_3_CONTIGS if is_grch37_ref(inv.ref_fasta_id) else GRCH38_STRATUM_3_CONTIGS
+        )
+        stratum3_set = set(stratum3_ctgs) | {
+            (c[3:] if c.startswith("chr") else f"chr{c}") for c in stratum3_ctgs
+        }
+        if _vcf_index_has_non_stratum3_contigs(inv.out_path, stratum3_ctgs):
+            return True
         try:
             st_obj = json.loads(inv.stats_json_path.read_text(encoding="utf-8"))
             if isinstance(st_obj, Mapping):
+                raw_ctgs = st_obj.get("contigs")
+                if isinstance(raw_ctgs, list) and raw_ctgs:
+                    clean_ctgs = [str(c).strip() for c in raw_ctgs if str(c).strip()]
+                    if clean_ctgs:
+                        return len(clean_ctgs) >= 22 or any(c not in stratum3_set for c in clean_ctgs)
                 if "shard_count" in st_obj:
-                    if int(st_obj.get("shard_count") or 0) >= len(inv.contig_shards):
-                        return True
-                elif not any(
+                    return int(st_obj.get("shard_count") or 0) >= 22
+                if not any(
                     sh.out_path.is_file()
                     or _is_arm_invocation_timed_out(sh)
                     or _is_arm_invocation_oom_killed(sh)
@@ -2194,13 +2269,14 @@ def _optimize_cohort_arm_invocations(
           in `inv.argv`, scope `Arm_B1` to the 3 span-matched stratum contigs
           (`chr1,chr21,chr22` / `1,21,22`) UNLESS all 24 shards already exist on disk
           (preserving completed `P4b`/`P5a`/`P10b`).
-      1b. Fix 3: On WGS cohorts with 24-contig calling, scope `Arm_B1_gateG` to the 3 span-matched
-          stratum contigs (`chr1,chr21,chr22` / `1,21,22`) UNLESS all 24 `Arm_B1_gateG` shards are
-          already complete on disk.
-      1c. Item 5: On long-read WGS cohorts (`--preset ont` or `--preset hifi`) where `Arm_B2_cal`
-          differs from `Arm_B2` ONLY by `--noise-model=0.005`, scope `Arm_B2_cal` to the 3-contig
-          stratum (`chr1,chr21,chr22` / `1,21,22`) UNLESS 24-contig `Arm_B2_cal` outputs already
-          exist on disk (leaving short-read `Arm_B2_cal` full-WGS).
+      1b. Item 2a / Fix 3: On WGS cohorts, scope `Arm_B1_gateG` to the 3 span-matched
+          stratum contigs (`chr1,chr21,chr22` / `1,21,22`) UNLESS 24-contig `Arm_B1_gateG`
+          outputs are already complete on disk.
+      1c. Item 2b / Item 5: On ANY WGS cohort where `Arm_B2_cal` differs from `Arm_B2`
+          ONLY by `--noise-model=0.005` (e.g. `C11-D2` Ultima, `C11-D3`, `C15`/`C16`/`HPC-8`/`HPC-9`
+          long-read), scope `Arm_B2_cal` to the 3-contig stratum (`chr1,chr21,chr22` / `1,21,22`)
+          UNLESS 24-contig `Arm_B2_cal` outputs already exist on disk (keeping full 24 contigs
+          whenever `--hotspot=*`, `--orientation-bias=*`, or `--vcf-all-alleles` is present).
       2.  Item 2: Generalized identical-argv dedup across all VarDictRust arms (excluding
           `Arm_SoC_*`, preserving `--tbi` vs `--csi` and all functional flags), supporting both
           full-arm dedup and per-contig shard-level dedup on the same `(item_id, shard_contig)`.
@@ -2226,21 +2302,20 @@ def _optimize_cohort_arm_invocations(
         ):
             inv = _scope_invocation_to_stratum3(inv)
 
-        # 1b. Scope 24-contig WGS Arm_B1_gateG to 3-contig span-matched stratum unless 24 shards already done
+        # 1b. Item 2a / Fix 3: Scope 24-contig WGS Arm_B1_gateG to 3-contig span-matched stratum unless 24 shards already done
         if (
             is_wgs
             and inv.arm_id == "Arm_B1_gateG"
             and len(inv.contig_shards) >= 24
-            and ("Arm_B1" not in amap or len(amap["Arm_B1"].contig_shards) >= 24)
             and not _are_all_gateg_24_shards_complete_on_disk(inv)
         ):
             inv = _scope_invocation_to_stratum3(inv)
 
-        # 1c. Item 5: Scope long-read (--preset ont|hifi) --noise-model=0.005-only Arm_B2_cal to 3-contig stratum
+        # 1c. Item 2b / Item 5: Scope ANY WGS --noise-model=0.005-only Arm_B2_cal to 3-contig stratum unless 24 shards already done
         if (
             is_wgs
             and inv.arm_id == "Arm_B2_cal"
-            and _is_long_read_nm005_only_arm_b2_cal(inv, amap.get("Arm_B2"))
+            and _is_wgs_nm005_only_arm_b2_cal(inv, amap.get("Arm_B2"))
             and not _are_all_24_shards_complete_on_disk(inv)
         ):
             inv = _scope_invocation_to_stratum3(inv)
@@ -2326,7 +2401,7 @@ def _optimize_cohort_arm_invocations(
             continue
 
         if inv.contig_shards:
-            if _is_premerged_only_sharded_arm_on_disk(inv):
+            if _has_complete_premerged_without_full_shards_on_disk(inv):
                 item_full.setdefault(full_key, inv)
                 optimized_by_idx[idx] = inv
                 continue
@@ -4227,6 +4302,50 @@ def _write_fallback_summary_tsv(summary_tsv: Path, eval_res: Any) -> None:
         tmp_tsv.unlink(missing_ok=True)
 
 
+def _resolve_effective_wgs_eval_contigs(
+    ev_unit: EvaluationUnitSpec,
+    arm_id: str,
+    arm_vcf: Path,
+) -> tuple[str, ...]:
+    """
+    Resolve effective WGS evaluation contigs for `(ev_unit, arm_id)`:
+    - Strictly returns the 3-contig stratum (`chr1,chr21,chr22` / `1,21,22`) for 3-contig
+      `Arm_B1_gateG`, `--noise-model=0.005`-only `Arm_B2_cal`, and `SubArm_*`/`UC-*` arms so a
+      3-contig callset is NEVER scored against full-genome truth.
+    - Returns `()` (full-genome `eval_bed_path`) whenever the on-disk merged `arm_vcf` or its
+      `stats.json` proves >3 / full-genome contigs (preserving already-completed 24-contig VCFs).
+    """
+    planned = tuple(ev_unit.arm_shard_contigs.get(arm_id, ()))
+    stratum3_ctgs = (
+        HS37D5_STRATUM_3_CONTIGS if is_grch37_ref(ev_unit.ref_fasta_id) else GRCH38_STRATUM_3_CONTIGS
+    )
+    if _vcf_index_has_non_stratum3_contigs(arm_vcf, stratum3_ctgs):
+        return ()
+
+    stats_p = ev_unit.arm_stats_jsons.get(arm_id)
+    if stats_p is not None and stats_p.is_file() and stats_p.stat().st_size > 2:
+        try:
+            st_obj = json.loads(stats_p.read_text(encoding="utf-8"))
+            if isinstance(st_obj, Mapping):
+                raw_ctgs = st_obj.get("contigs")
+                if isinstance(raw_ctgs, list) and raw_ctgs:
+                    clean_ctgs = tuple(str(c).strip() for c in raw_ctgs if str(c).strip())
+                    if clean_ctgs:
+                        return () if len(clean_ctgs) >= 22 else clean_ctgs
+                if "shard_count" in st_obj:
+                    sc = int(st_obj.get("shard_count") or 0)
+                    if sc >= 22:
+                        return ()
+                    if sc == 3 and not planned:
+                        return stratum3_ctgs
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if len(planned) >= 22:
+        return ()
+    return planned
+
+
 def _evaluate_and_extract_unit(
     ev_unit: EvaluationUnitSpec,
     *,
@@ -4235,6 +4354,7 @@ def _evaluate_and_extract_unit(
     env: Mapping[str, str],
     eval_runner: Callable[..., subprocess.CompletedProcess[str]],
     eval_threads: int | None = None,
+    mem_total_bytes_fn: Callable[[], int | None] | None = None,
 ) -> dict[str, Any]:
     """
     Run serialized `rtg vcfeval` + `aardvark v1.3.0` (`compare` + optional `phase-compare`),
@@ -4282,7 +4402,17 @@ def _evaluate_and_extract_unit(
         av_phase_dir = claim_out_dir / "aardvark_phase" / stem
 
         arm_vcf_mtime = arm_vcf.stat().st_mtime
-        phase_needed = bool(ev_unit.enable_phase_compare and can_run_aardvark and truth_vcf_gz is not None)
+        skip_aardvark_mem, av_skip_reason = should_skip_aardvark_low_ram(
+            arm_vcf,
+            env=env,
+            mem_total_bytes_fn=mem_total_bytes_fn,
+        )
+        phase_needed = bool(
+            ev_unit.enable_phase_compare
+            and can_run_aardvark
+            and truth_vcf_gz is not None
+            and not skip_aardvark_mem
+        )
         if (
             eval_runner is subprocess.run
             and summary_tsv.is_file()
@@ -4301,6 +4431,13 @@ def _evaluate_and_extract_unit(
             evaluated_arms += 1
             continue
 
+        if skip_aardvark_mem:
+            print(
+                f"[eval] SKIP-AARDVARK-MEM-GUARD arm={arm_id} item={ev_unit.item_id} "
+                f"vcf={arm_vcf} {av_skip_reason}",
+                flush=True,
+            )
+
         arm_eval_bed_path = eval_bed_path
         if (
             arm_id == "SubArm_methylation"
@@ -4313,7 +4450,7 @@ def _evaluate_and_extract_unit(
                 prep_dir / f"{stem}.dmr_eval.bed",
             )
         elif ev_unit.is_wgs:
-            sh_ctgs = ev_unit.arm_shard_contigs.get(arm_id, ())
+            sh_ctgs = _resolve_effective_wgs_eval_contigs(ev_unit, arm_id, arm_vcf)
             if 0 < len(sh_ctgs) < 22:
                 arm_eval_bed_path = _filter_bed_to_contigs(
                     eval_bed_path,
@@ -4378,8 +4515,8 @@ def _evaluate_and_extract_unit(
                     if int(rtg_proc.returncode) == 0 and (rtg_dir / "summary.txt").is_file():
                         rtg_used = rtg_dir
 
-            # 2. Serialized aardvark v1.3.0 compare
-            if can_run_aardvark:
+            # 2. Serialized aardvark v1.3.0 compare (guarded on low-RAM <=36 GiB hosts for >4 GiB VCFs)
+            if can_run_aardvark and not skip_aardvark_mem:
                 if av_dir.exists():
                     shutil.rmtree(av_dir, ignore_errors=True)
                 av_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -4406,7 +4543,7 @@ def _evaluate_and_extract_unit(
                     av_tsv_used = av_dir / "summary.tsv"
 
             # 3. Serialized aardvark v1.3.0 phase-compare (when phased long-read / phasing cohort)
-            if ev_unit.enable_phase_compare and can_run_aardvark:
+            if ev_unit.enable_phase_compare and can_run_aardvark and not skip_aardvark_mem:
                 phase_query = query_for_eval
                 try:
                     phase_query = prepare_somatic_aardvark(
@@ -4471,6 +4608,9 @@ def _evaluate_and_extract_unit(
             rtg_out_dir=rtg_used,
             aardvark_summary_tsv=av_tsv_used,
             is_wt_blank=ev_unit.is_wt_blank,
+            aardvark_skipped_reason=av_skip_reason if skip_aardvark_mem else None,
+            mem_total_bytes_fn=mem_total_bytes_fn,
+            env=env,
         )
         if av_tsv_used is not None and av_tsv_used.is_file():
             tmp_sum = summary_tsv.with_name(
@@ -4523,7 +4663,7 @@ def _evaluate_and_extract_unit(
                 continue
             f_eval_bed_path = eval_bed_path
             if ev_unit.is_wgs:
-                f_sh_ctgs = ev_unit.arm_shard_contigs.get(f_arm_id, ())
+                f_sh_ctgs = _resolve_effective_wgs_eval_contigs(ev_unit, f_arm_id, arm_b_p)
                 if 0 < len(f_sh_ctgs) < 22:
                     f_eval_bed_path = _filter_bed_to_contigs(
                         eval_bed_path,
@@ -5007,7 +5147,7 @@ def run_pod_compute_and_harvest_live(
             if not inv.argv or inv.mode == "soc_published":
                 continue
             if inv.contig_shards:
-                if arm_runner is None and _is_premerged_only_sharded_arm_on_disk(inv):
+                if arm_runner is None and _has_complete_premerged_without_full_shards_on_disk(inv):
                     print(
                         f"[arm_runner] RESUME-SKIP pre-merged complete arm={inv.arm_id} item={inv.item_id}",
                         flush=True,

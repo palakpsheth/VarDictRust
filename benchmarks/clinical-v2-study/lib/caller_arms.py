@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import gzip
+import json
 import os
 from pathlib import Path
 import re
@@ -870,6 +871,153 @@ def _pair_or_singleton_units(
     return units_single
 
 
+def _is_valid_bgzf_vcf_with_index(vcf_path: Path) -> bool:
+    """Return True iff `vcf_path` is a non-empty file (with gzip magic + .tbi/.csi when BGZF VCF)."""
+    try:
+        if not (vcf_path.is_file() and vcf_path.stat().st_size > 0):
+            return False
+        if vcf_path.name.endswith(BGZF_VCF_SUFFIXES):
+            if vcf_path.stat().st_size < 28:
+                return False
+            with open(vcf_path, "rb") as fh:
+                if fh.read(2) != b"\x1f\x8b":
+                    return False
+            has_idx = any(
+                Path(f"{vcf_path}{ext}").is_file() and Path(f"{vcf_path}{ext}").stat().st_size > 0
+                for ext in (".tbi", ".csi")
+            )
+            if not has_idx:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _vcf_index_has_non_stratum3_contigs(
+    vcf_path: Path,
+    stratum3_contigs: Sequence[str] = (*GRCH38_STRATUM_3_CONTIGS, *HS37D5_STRATUM_3_CONTIGS),
+) -> bool:
+    """
+    Return True iff an indexed `.vcf.gz`/`.bgz` contains >=1 indexed contig outside the 3-contig
+    stratum (`chr1,chr21,chr22` / `1,21,22`), inspected in O(1) via the `.tbi`/`.csi` header.
+    """
+    if not vcf_path.is_file() or not vcf_path.name.endswith(BGZF_VCF_SUFFIXES):
+        return False
+    if not any(Path(f"{vcf_path}{ext}").is_file() for ext in (".tbi", ".csi")):
+        return False
+    allowed = {str(c).strip() for c in stratum3_contigs if str(c).strip()}
+    allowed |= {(c[3:] if c.startswith("chr") else f"chr{c}") for c in allowed}
+    try:
+        import pysam
+
+        with pysam.TabixFile(str(vcf_path)) as tbx:
+            ctgs = [str(c).strip() for c in tbx.contigs if str(c).strip()]
+        if len(ctgs) > 3 or any(c not in allowed for c in ctgs):
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _is_nm005_only_cal_extra(
+    cal_extra: Sequence[str],
+    b2_extra: Sequence[str],
+) -> bool:
+    """
+    Return True iff `cal_extra` differs from `b2_extra` strictly by `--noise-model=0.005`
+    and carries ZERO `--hotspot*`, `--orientation-bias*`, or `--vcf-all-alleles` flags.
+    """
+    prefix_n = len(b2_extra)
+    if len(cal_extra) != prefix_n + 1 or list(cal_extra[:prefix_n]) != list(b2_extra):
+        return False
+    if cal_extra[prefix_n] != "--noise-model=0.005":
+        return False
+    for tok in cal_extra:
+        if tok in ("--hotspot", "--orientation-bias", "--noise-model", "--vcf-all-alleles", "--all-alleles"):
+            return False
+        if tok.startswith(("--hotspot=", "--orientation-bias=", "--noise-model=")) and tok != "--noise-model=0.005":
+            return False
+    return True
+
+
+def _has_completed_full_wgs_arm_on_disk(
+    *,
+    out_base: Path,
+    stats_base: Path,
+    item_id: str,
+    arm_id: str,
+    out_ext: str,
+    full_wgs_spans: Sequence[tuple[str, str]] | None,
+    stratum3_spans: Sequence[tuple[str, str]] | None,
+) -> bool:
+    """
+    Return True iff all 24 WGS contig shards (or an already-completed >3-contig / 24-contig
+    merged output + stats JSON) already exist on disk for `(item_id, arm_id)`.
+    """
+    if not full_wgs_spans or len(full_wgs_spans) < 24:
+        return False
+    stratum3_ctgs = tuple(c for c, _ in (stratum3_spans or ())) or (
+        *GRCH38_STRATUM_3_CONTIGS,
+        *HS37D5_STRATUM_3_CONTIGS,
+    )
+    stratum3_set = set(stratum3_ctgs) | {
+        (c[3:] if c.startswith("chr") else f"chr{c}") for c in stratum3_ctgs
+    }
+
+    any_shard_complete = False
+    any_shard_artifact = False
+    all_shards_settled = True
+    for ctg, _span in full_wgs_spans:
+        sh_out = out_base / f"{item_id}.{arm_id}.shard_{ctg}{out_ext}"
+        sh_st = stats_base / f"{item_id}.{arm_id}.shard_{ctg}.stats.json"
+        if sh_out.is_file():
+            any_shard_artifact = True
+        st_obj: Mapping[str, Any] | None = None
+        if sh_st.is_file() and sh_st.stat().st_size > 2:
+            try:
+                loaded_sh = json.loads(sh_st.read_text(encoding="utf-8"))
+                if isinstance(loaded_sh, Mapping):
+                    st_obj = loaded_sh
+            except (OSError, ValueError):
+                st_obj = None
+        if st_obj is not None and (st_obj.get("timed_out") is True or st_obj.get("oom_killed") is True):
+            any_shard_artifact = True
+            continue
+        if st_obj is not None and _is_valid_bgzf_vcf_with_index(sh_out):
+            any_shard_complete = True
+            any_shard_artifact = True
+            continue
+        all_shards_settled = False
+
+    if all_shards_settled and any_shard_complete:
+        return True
+
+    merged_out = out_base / f"{item_id}.{arm_id}{out_ext}"
+    merged_st = stats_base / f"{item_id}.{arm_id}.stats.json"
+    if not (_is_valid_bgzf_vcf_with_index(merged_out) and merged_st.is_file() and merged_st.stat().st_size > 2):
+        return False
+    try:
+        m_obj = json.loads(merged_st.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(m_obj, Mapping) or m_obj.get("timed_out") is True or m_obj.get("oom_killed") is True:
+        return False
+
+    if _vcf_index_has_non_stratum3_contigs(merged_out, stratum3_ctgs):
+        return True
+    raw_ctgs = m_obj.get("contigs")
+    if isinstance(raw_ctgs, list) and raw_ctgs:
+        clean_ctgs = [str(c).strip() for c in raw_ctgs if str(c).strip()]
+        if clean_ctgs:
+            return len(clean_ctgs) >= 22 or any(c not in stratum3_set for c in clean_ctgs)
+    if "shard_count" in m_obj:
+        try:
+            return int(m_obj.get("shard_count") or 0) >= 22
+        except (TypeError, ValueError):
+            return False
+    return not any_shard_artifact
+
+
 def build_arm_invocations(
     cohort: CohortRow,
     item_entries: Sequence[Mapping[str, Any]],
@@ -1188,11 +1336,22 @@ def build_arm_invocations(
         )
 
         # 3. Arm B1_gateG (Issue #185 ephemeral study-pre-vcf-audit overlay)
+        #    Item 2a: Scoped on WGS to the 3-contig stratum (chr1,chr21,chr22 / 1,21,22)
+        #    matching SubArm_* ablations & 3-contig Arm_A, unless 24-contig outputs already exist on disk.
         if gate_g_bin is not None or gate_g_mask is not None:
             gg_bin = Path(gate_g_bin) if gate_g_bin is not None else bin_p
             gg_extra = list(base_extra)
             if gate_g_mask:
                 gg_extra.append(f"--pre-vcf-gate-mask={gate_g_mask}")
+            gg_preserve_24 = is_wgs and _has_completed_full_wgs_arm_on_disk(
+                out_base=out_base,
+                stats_base=stats_base,
+                item_id=item_id,
+                arm_id="Arm_B1_gateG",
+                out_ext=out_ext,
+                full_wgs_spans=wgs_modern_spans,
+                stratum3_spans=wgs_stratum3_spans,
+            )
             invocations.append(
                 _make_invocation(
                     arm_id="Arm_B1_gateG",
@@ -1206,7 +1365,11 @@ def build_arm_invocations(
                     index_kind="tbi",
                     extra_args=gg_extra,
                     notes=f"Issue #185 Gate G pre-VCF audit (mask={gate_g_mask or 'all'})",
-                    shard_spans=wgs_modern_spans if is_wgs else non_wgs_idxstats_spans,
+                    shard_spans=(
+                        (wgs_modern_spans if gg_preserve_24 else wgs_stratum3_spans)
+                        if is_wgs
+                        else non_wgs_idxstats_spans
+                    ),
                 )
             )
 
@@ -1236,6 +1399,11 @@ def build_arm_invocations(
         )
 
         # 5. Arm B2_cal: calibrated arm with =-attached --hotspot=, --orientation-bias=, --noise-model=
+        #    Item 2b: Scope ANY WGS cohort where Arm_B2_cal differs from Arm_B2 ONLY by
+        #    --noise-model=0.005 (e.g. C11-D2 Ultima, C11-D3, C15/C16/HPC-8/HPC-9 long-read) to
+        #    the 3-contig stratum (chr1,chr21,chr22 / 1,21,22) unless 24-contig outputs already
+        #    exist on disk, while keeping full 24 contigs whenever --hotspot=*,
+        #    --orientation-bias=*, or --vcf-all-alleles is present (or Arm_B2_cal == Arm_B2).
         cal_extra = list(b2_extra)
         if cohort.dataset_id in HEME_DATASETS:
             cal_extra.append("--hotspot=builtin-heme")
@@ -1248,6 +1416,19 @@ def build_arm_invocations(
         if cohort.dataset_id in ("C06-D4", "C08-D3") or cohort.claim_id in ("C13", "C18"):
             cal_extra.append("--vcf-all-alleles")
 
+        cal_scope_stratum3 = (
+            is_wgs
+            and _is_nm005_only_cal_extra(cal_extra, b2_extra)
+            and not _has_completed_full_wgs_arm_on_disk(
+                out_base=out_base,
+                stats_base=stats_base,
+                item_id=item_id,
+                arm_id="Arm_B2_cal",
+                out_ext=out_ext,
+                full_wgs_spans=wgs_modern_spans,
+                stratum3_spans=wgs_stratum3_spans,
+            )
+        )
         invocations.append(
             _make_invocation(
                 arm_id="Arm_B2_cal",
@@ -1262,7 +1443,11 @@ def build_arm_invocations(
                 index_kind="tbi",
                 extra_args=cal_extra,
                 notes="Calibrated study arm (=-attached hotspot/orientation-bias/noise-model)",
-                shard_spans=wgs_modern_spans if is_wgs else non_wgs_idxstats_spans,
+                shard_spans=(
+                    (wgs_stratum3_spans if cal_scope_stratum3 else wgs_modern_spans)
+                    if is_wgs
+                    else non_wgs_idxstats_spans
+                ),
             )
         )
 

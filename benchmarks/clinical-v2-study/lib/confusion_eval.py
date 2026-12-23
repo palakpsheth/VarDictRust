@@ -69,6 +69,9 @@ VALID_PPV_CHEMISTRIES: frozenset[str] = frozenset(
     {"duplex_umi", "simplex_umi", "non_umi", "ffpe"}
 )
 VALID_PHASE_WINDOWS: frozenset[int] = frozenset({300, 2_500_000})
+AARDVARK_MAX_VCF_BYTES_ENV_VAR: str = "VARDICTRUST_AARDVARK_MAX_VCF_BYTES_LOW_RAM"
+DEFAULT_AARDVARK_MAX_VCF_BYTES_LOW_RAM: int = 4 * 1024**3
+LOW_RAM_HOST_MEM_TOTAL_MAX_BYTES: int = 36 * 1024**3
 SYMBOLIC_SV_RE = re.compile(r"^<(DUP|DEL|INV|INS)(?::[^>]*)?>$", re.IGNORECASE)
 _AARDVARK_INT_COLS: frozenset[str] = frozenset(
     {
@@ -220,6 +223,90 @@ def _find_tool(name: str, env: Mapping[str, str]) -> str:
     if not found:
         raise FileNotFoundError(f"Required CLI tool {name!r} not found in PATH={env.get('PATH', '')}")
     return found
+
+
+def read_host_mem_total_bytes(meminfo_path: Path | str = "/proc/meminfo") -> int | None:
+    """
+    Read total host physical RAM (`MemTotal`) in bytes from `/proc/meminfo`
+    (falling back to `os.sysconf` only when probing default `/proc/meminfo` on non-Linux).
+    """
+    p = Path(meminfo_path)
+    try:
+        with open(p, "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = int(parts[1])
+                        if kb > 0:
+                            return kb * 1024
+                    break
+    except (OSError, ValueError):
+        pass
+    if p == Path("/proc/meminfo"):
+        try:
+            pages = int(os.sysconf("SC_PHYS_PAGES"))
+            page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+            if pages > 0 and page_sz > 0:
+                return pages * page_sz
+        except (AttributeError, OSError, ValueError):
+            pass
+    return None
+
+
+def resolve_aardvark_max_vcf_bytes_low_ram(env: Mapping[str, str] | None = None) -> int:
+    """Resolve `VARDICTRUST_AARDVARK_MAX_VCF_BYTES_LOW_RAM` (default `4 GiB`)."""
+    raw: str | None = None
+    if env is not None and AARDVARK_MAX_VCF_BYTES_ENV_VAR in env:
+        raw = env.get(AARDVARK_MAX_VCF_BYTES_ENV_VAR)
+    else:
+        raw = os.environ.get(AARDVARK_MAX_VCF_BYTES_ENV_VAR)
+    if raw is not None and str(raw).strip():
+        try:
+            parsed = int(str(raw).strip())
+            if parsed >= 0:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_AARDVARK_MAX_VCF_BYTES_LOW_RAM
+
+
+def should_skip_aardvark_low_ram(
+    vcf_path: Path | str,
+    *,
+    env: Mapping[str, str] | None = None,
+    mem_total_bytes_fn: Callable[[], int | None] | None = None,
+    max_low_ram_host_bytes: int = LOW_RAM_HOST_MEM_TOTAL_MAX_BYTES,
+) -> tuple[bool, str | None]:
+    """
+    Return `(True, reason)` iff `vcf_path` exceeds `4 GiB` (or
+    `VARDICTRUST_AARDVARK_MAX_VCF_BYTES_LOW_RAM`) AND host `MemTotal <= 36 GiB`.
+    Never skips `<= 4 GiB` VCFs or `> 36 GiB` (e.g. 64 GB) VMs.
+    """
+    p = Path(vcf_path)
+    try:
+        if not p.is_file():
+            return False, None
+        vcf_bytes = int(p.stat().st_size)
+    except OSError:
+        return False, None
+
+    max_vcf_bytes = resolve_aardvark_max_vcf_bytes_low_ram(env)
+    if vcf_bytes <= max_vcf_bytes:
+        return False, None
+
+    mem_reader = mem_total_bytes_fn if mem_total_bytes_fn is not None else read_host_mem_total_bytes
+    mem_total_bytes = mem_reader()
+    if mem_total_bytes is None or int(mem_total_bytes) <= 0:
+        return False, None
+    if int(mem_total_bytes) > int(max_low_ram_host_bytes):
+        return False, None
+
+    reason = (
+        f"vcf_bytes={vcf_bytes} > max_vcf_bytes={max_vcf_bytes} "
+        f"on low-RAM host mem_total_bytes={int(mem_total_bytes)} <= {int(max_low_ram_host_bytes)}"
+    )
+    return True, reason
 
 
 def _open_text_maybe_gz(path: Path):
@@ -638,7 +725,7 @@ def _extract_phased_hets_in_bed(
             chrom = cols[0]
             pos = int(cols[1])
             entry = bed_index.get(chrom)
-            if entry is not None and not _pos_in_bed_entry(pos, entry):
+            if bed_index and (entry is None or not _pos_in_bed_entry(pos, entry)):
                 continue
             fkeys = cols[8].split(":")
             svals = cols[9].split(":")
@@ -728,9 +815,13 @@ def run_aardvark_phase_compare(
     out_dir: Path,
     window_bp: Literal[300, 2500000],
     env: Mapping[str, str] | None = None,
+    *,
+    raw_vcf: Path | None = None,
+    mem_total_bytes_fn: Callable[[], int | None] | None = None,
 ) -> dict[str, Any]:
     """
-    Validate window_bp in {300, 2500000}, invoke live `aardvark phase-compare` v1.3.0,
+    Validate window_bp in {300, 2500000}, invoke live `aardvark phase-compare` v1.3.0
+    (unless skipped by the low-RAM `should_skip_aardvark_low_ram` guard),
     parse `phase_summary.tsv` and `phase_stats.tsv`, and compute somatic cis/trans phasing
     benchmark output rows.
     """
@@ -752,6 +843,48 @@ def run_aardvark_phase_compare(
     ):
         if not p.is_file():
             raise FileNotFoundError(f"Missing {label}: {p}")
+
+    guard_vcf = Path(raw_vcf) if raw_vcf is not None else query_p
+    skip_av, skip_reason = should_skip_aardvark_low_ram(
+        guard_vcf,
+        env=env,
+        mem_total_bytes_fn=mem_total_bytes_fn,
+    )
+    if skip_av:
+        print(
+            f"[eval] SKIP-AARDVARK-MEM-GUARD phase-compare vcf={guard_vcf} {skip_reason}",
+            flush=True,
+        )
+        return {
+            "window_bp": int(window_bp),
+            "reference": str(ref_p),
+            "command": [],
+            "phasing_f1": 0.0,
+            "metric_recall": 0.0,
+            "metric_precision": 0.0,
+            "switches": 0,
+            "flips": 0,
+            "switchflips": 0,
+            "truth_total": 0,
+            "truth_tp": 0,
+            "truth_fn": 0,
+            "query_total": 0,
+            "query_tp": 0,
+            "query_fp": 0,
+            "ng50": 0,
+            "ngc50": 0,
+            "het_phased": 0,
+            "het_unphased": 0,
+            "hom": 0,
+            "blocks": 0,
+            "singleton_blocks": 0,
+            "summary_rows": [],
+            "stats_rows": [],
+            "aardvark_summary_rows": [],
+            "aardvark_skipped_reason": skip_reason,
+            "somatic_cis_trans_rows": [],
+            "somatic_cis_trans_f1": 0.0,
+        }
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     tool_env = _build_tool_env(env)
@@ -2046,6 +2179,7 @@ class UnitEvalResult:
     parquet_path: Path
     quadrant_table_path: Path
     aardvark_summary_rows: list[dict[str, Any]] = field(default_factory=list)
+    aardvark_skipped_reason: str | None = None
     notes: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -2385,7 +2519,7 @@ def _extract_vcf_keys_in_bed(
             chrom = cols[0]
             pos1 = int(cols[1])
             entry = bed_index.get(chrom)
-            if entry is not None and not _pos_in_bed_entry(pos1, entry):
+            if bed_index and (entry is None or not _pos_in_bed_entry(pos1, entry)):
                 continue
             keys.add((chrom, pos1, cols[3], cols[4]))
     return keys
@@ -2408,6 +2542,9 @@ def evaluate_unit_arms(
     input_parity_class: str | None = None,
     operating_point_class: str | None = None,
     stats_json: Mapping[str, Any] | None = None,
+    aardvark_skipped_reason: str | None = None,
+    mem_total_bytes_fn: Callable[[], int | None] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> UnitEvalResult:
     """
     Evaluate one (cohort, item, arm) calling unit across Track 1 Novice PASS, Track 2
@@ -2449,10 +2586,29 @@ def evaluate_unit_arms(
         collect_passing=not has_rtg_summary,
     )
 
+    eff_aardvark_skipped_reason: str | None = aardvark_skipped_reason
+    if eff_aardvark_skipped_reason is None:
+        skip_av, auto_skip_reason = should_skip_aardvark_low_ram(
+            invocation.out_path,
+            env=env,
+            mem_total_bytes_fn=mem_total_bytes_fn,
+        )
+        if skip_av:
+            eff_aardvark_skipped_reason = auto_skip_reason
+            print(
+                f"[eval] SKIP-AARDVARK-MEM-GUARD arm={invocation.arm_id} item={invocation.item_id} "
+                f"vcf={invocation.out_path} {auto_skip_reason}",
+                flush=True,
+            )
+
     aardvark_rows = (
-        parse_aardvark_summary_tsv(aardvark_summary_tsv)
-        if aardvark_summary_tsv is not None and Path(aardvark_summary_tsv).is_file()
-        else []
+        []
+        if eff_aardvark_skipped_reason is not None
+        else (
+            parse_aardvark_summary_tsv(aardvark_summary_tsv)
+            if aardvark_summary_tsv is not None and Path(aardvark_summary_tsv).is_file()
+            else []
+        )
     )
 
     # Reuse harness/confusion_ratchet.py directly across RTG, WT blank, and truth-VCF scoring
@@ -2559,6 +2715,7 @@ def evaluate_unit_arms(
         parquet_path=parquet_path,
         quadrant_table_path=quadrant_table_path,
         aardvark_summary_rows=aardvark_rows,
+        aardvark_skipped_reason=eff_aardvark_skipped_reason,
         notes=invocation.notes,
     )
 
@@ -2996,10 +3153,13 @@ def compute_vaf_and_indel_length_bins(
 
 
 __all__ = [
+    "AARDVARK_MAX_VCF_BYTES_ENV_VAR",
     "CLINICAL_INDEL_LEN_BINS",
     "CLINICAL_VAF_BINS",
+    "DEFAULT_AARDVARK_MAX_VCF_BYTES_LOW_RAM",
     "DEFAULT_ONCOLOGY_ISOFORM_ALIASES",
     "DEFAULT_SPAN_MATCHED_CONTIGS",
+    "LOW_RAM_HOST_MEM_TOTAL_MAX_BYTES",
     "NCCN_OFFLINE_UTA_FIXTURE_PATH",
     "SOMATIC_PASS_STATUSES",
     "VALID_BLANK_STRATA",
@@ -3022,6 +3182,9 @@ __all__ = [
     "load_claims_matrix",
     "parse_aardvark_summary_tsv",
     "prepare_somatic_aardvark",
+    "read_host_mem_total_bytes",
+    "resolve_aardvark_max_vcf_bytes_low_ram",
     "resolve_isoform_alias",
     "run_aardvark_phase_compare",
+    "should_skip_aardvark_low_ram",
 ]

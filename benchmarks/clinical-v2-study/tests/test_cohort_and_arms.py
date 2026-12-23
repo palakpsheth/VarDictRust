@@ -1293,7 +1293,12 @@ def test_long_read_methylation_decoupled_into_scoped_dmr_subarm_and_modkit(
         b2_list = [i for i in invs if i.arm_id in ("Arm_B2", "Arm_B2_cal")]
         assert len(b2_list) >= 2
         for inv in b2_list:
-            assert [s.contig for s in inv.contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
+            expected_ctgs = (
+                ["chr1", "chr21", "chr22"]
+                if inv.arm_id == "Arm_B2_cal"
+                else list(GRCH38_PRIMARY_CONTIGS)
+            )
+            assert [s.contig for s in inv.contig_shards] == expected_ctgs
             assert "--methylation" not in inv.argv
             for sh in inv.contig_shards:
                 assert "--methylation" not in sh.argv
