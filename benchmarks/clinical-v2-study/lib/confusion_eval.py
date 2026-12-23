@@ -25,8 +25,10 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any, Callable, Literal, Mapping, Sequence
 import warnings
@@ -2145,6 +2147,36 @@ def _load_resource_telemetry(
     return cpu, rss
 
 
+_UNFILTERED_PARQUET_BATCH_ROWS = 100_000
+_UNFILTERED_PARQUET_SCHEMA = pa.schema(
+    [
+        ("chrom", pa.string()),
+        ("pos", pa.int64()),
+        ("ref", pa.string()),
+        ("alt", pa.string()),
+        ("qual", pa.float64()),
+        ("filter", pa.string()),
+        ("status", pa.string()),
+        ("var_type", pa.string()),
+        ("dp", pa.int64()),
+        ("vd", pa.int64()),
+        ("af", pa.float64()),
+        ("is_hotspot", pa.bool_()),
+        ("pass_track1", pa.bool_()),
+        ("dataset_id", pa.string()),
+        ("item_id", pa.string()),
+        ("arm_id", pa.string()),
+        ("track", pa.string()),
+        ("input_parity_class", pa.string()),
+        ("operating_point_class", pa.string()),
+        ("cpu_seconds_str", pa.string()),
+        ("max_rss_kb_str", pa.string()),
+    ]
+)
+
+_PassingVcfRecord = tuple[str, int, str, str, float | None, str, bool]
+
+
 def _write_unfiltered_zstd_parquet(
     vcf_path: Path,
     parquet_path: Path,
@@ -2158,95 +2190,172 @@ def _write_unfiltered_zstd_parquet(
     operating_point_class: str,
     cpu_seconds: float | str | None,
     max_rss_kb: int | str | None,
-) -> list[dict[str, Any]]:
+    collect_passing: bool = True,
+    batch_rows: int = _UNFILTERED_PARQUET_BATCH_ROWS,
+) -> list[_PassingVcfRecord]:
     """
-    Parse every unfiltered VCF record (both PASS and non-PASS) and serialize to
-    ZSTD-compressed Parquet via pyarrow.parquet. Returns parsed record summaries.
+    Stream every unfiltered VCF record (both PASS and non-PASS) in bounded-memory
+    row-group batches into an atomically-replaced ZSTD-compressed Parquet file via
+    `pyarrow.parquet.ParquetWriter`.
+
+    Returns lightweight 7-tuples `(chrom, pos, ref, alt, qual, filter, is_hotspot)`
+    strictly for `pass_track1` records when `collect_passing=True` (or `[]` when
+    `collect_passing=False`), keeping peak Python RSS O(batch_rows) even on 50M+ row
+    deep WGS VCFs (e.g. 157x/160x Ultima `P9`).
     """
-    records: list[dict[str, Any]] = []
-    if vcf_path.is_file():
-        with _open_text_maybe_gz(vcf_path) as fh:
-            for raw in fh:
-                if not raw or raw.startswith("#"):
-                    continue
-                cols = raw.rstrip("\r\n").split("\t")
-                if len(cols) < 8:
-                    continue
-                info_map = _parse_info_map(cols[7])
-                fkeys = cols[8].split(":") if len(cols) >= 9 else []
-                svals = cols[9].split(":") if len(cols) >= 10 else []
-                status = str(info_map.get("STATUS") or "")
-                var_type = str(info_map.get("TYPE") or "")
-                dp = _safe_int(info_map.get("DP"))
-                vd = _safe_int(info_map.get("VD"))
-                af = _extract_sample_af(fkeys, svals, info_map)
-                qual = _safe_float(cols[5])
-                is_pass = cols[6] == "PASS"
-                pass_track1 = (
-                    is_pass and status in SOMATIC_PASS_STATUSES
-                    if paired_somatic
-                    else is_pass
-                )
-                records.append(
-                    {
-                        "chrom": cols[0],
-                        "pos": int(cols[1]),
-                        "ref": cols[3],
-                        "alt": cols[4],
-                        "qual": qual,
-                        "filter": cols[6],
-                        "status": status,
-                        "var_type": var_type,
-                        "dp": dp,
-                        "vd": vd,
-                        "af": float(af),
-                        "is_hotspot": "HOTSPOT" in info_map,
-                        "pass_track1": bool(pass_track1),
-                        "dataset_id": dataset_id,
-                        "item_id": item_id,
-                        "arm_id": arm_id,
-                        "track": track,
-                        "input_parity_class": input_parity_class,
-                        "operating_point_class": operating_point_class,
-                        "cpu_seconds_str": "" if cpu_seconds is None else str(cpu_seconds),
-                        "max_rss_kb_str": "" if max_rss_kb is None else str(max_rss_kb),
-                    }
-                )
+    eff_batch_rows = max(1, int(batch_rows))
+    cpu_s = "" if cpu_seconds is None else str(cpu_seconds)
+    rss_s = "" if max_rss_kb is None else str(max_rss_kb)
 
-    schema = pa.schema(
-        [
-            ("chrom", pa.string()),
-            ("pos", pa.int64()),
-            ("ref", pa.string()),
-            ("alt", pa.string()),
-            ("qual", pa.float64()),
-            ("filter", pa.string()),
-            ("status", pa.string()),
-            ("var_type", pa.string()),
-            ("dp", pa.int64()),
-            ("vd", pa.int64()),
-            ("af", pa.float64()),
-            ("is_hotspot", pa.bool_()),
-            ("pass_track1", pa.bool_()),
-            ("dataset_id", pa.string()),
-            ("item_id", pa.string()),
-            ("arm_id", pa.string()),
-            ("track", pa.string()),
-            ("input_parity_class", pa.string()),
-            ("operating_point_class", pa.string()),
-            ("cpu_seconds_str", pa.string()),
-            ("max_rss_kb_str", pa.string()),
-        ]
-    )
-    cols_dict: dict[str, list[Any]] = {field.name: [] for field in schema}
-    for rec in records:
-        for field in schema:
-            cols_dict[field.name].append(rec[field.name])
+    c_chrom: list[str] = []
+    c_pos: list[int] = []
+    c_ref: list[str] = []
+    c_alt: list[str] = []
+    c_qual: list[float | None] = []
+    c_filter: list[str] = []
+    c_status: list[str] = []
+    c_var_type: list[str] = []
+    c_dp: list[int | None] = []
+    c_vd: list[int | None] = []
+    c_af: list[float] = []
+    c_is_hotspot: list[bool] = []
+    c_pass_track1: list[bool] = []
 
-    table = pa.Table.from_pydict(cols_dict, schema=schema)
+    passing_recs: list[_PassingVcfRecord] = []
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, parquet_path, compression="zstd")
-    return records
+    tmp_pq = parquet_path.with_name(
+        f".{parquet_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    )
+
+    def _build_batch_table(n_rows: int) -> pa.Table:
+        return pa.Table.from_pydict(
+            {
+                "chrom": c_chrom,
+                "pos": c_pos,
+                "ref": c_ref,
+                "alt": c_alt,
+                "qual": c_qual,
+                "filter": c_filter,
+                "status": c_status,
+                "var_type": c_var_type,
+                "dp": c_dp,
+                "vd": c_vd,
+                "af": c_af,
+                "is_hotspot": c_is_hotspot,
+                "pass_track1": c_pass_track1,
+                "dataset_id": [dataset_id] * n_rows,
+                "item_id": [item_id] * n_rows,
+                "arm_id": [arm_id] * n_rows,
+                "track": [track] * n_rows,
+                "input_parity_class": [input_parity_class] * n_rows,
+                "operating_point_class": [operating_point_class] * n_rows,
+                "cpu_seconds_str": [cpu_s] * n_rows,
+                "max_rss_kb_str": [rss_s] * n_rows,
+            },
+            schema=_UNFILTERED_PARQUET_SCHEMA,
+        )
+
+    def _clear_batch_buffers() -> None:
+        c_chrom.clear()
+        c_pos.clear()
+        c_ref.clear()
+        c_alt.clear()
+        c_qual.clear()
+        c_filter.clear()
+        c_status.clear()
+        c_var_type.clear()
+        c_dp.clear()
+        c_vd.clear()
+        c_af.clear()
+        c_is_hotspot.clear()
+        c_pass_track1.clear()
+
+    writer: pq.ParquetWriter | None = None
+    total_written = 0
+    try:
+        if vcf_path.is_file():
+            with _open_text_maybe_gz(vcf_path) as fh:
+                for raw in fh:
+                    if not raw or raw.startswith("#"):
+                        continue
+                    cols = raw.rstrip("\r\n").split("\t")
+                    if len(cols) < 8:
+                        continue
+                    chrom = sys.intern(cols[0])
+                    pos1 = int(cols[1])
+                    ref = cols[3]
+                    alt = cols[4]
+                    qual = _safe_float(cols[5])
+                    flt = cols[6]
+                    info_map = _parse_info_map(cols[7])
+                    fkeys = cols[8].split(":") if len(cols) >= 9 else []
+                    svals = cols[9].split(":") if len(cols) >= 10 else []
+                    status = str(info_map.get("STATUS") or "")
+                    var_type = str(info_map.get("TYPE") or "")
+                    dp = _safe_int(info_map.get("DP"))
+                    vd = _safe_int(info_map.get("VD"))
+                    af = float(_extract_sample_af(fkeys, svals, info_map))
+                    is_hotspot = "HOTSPOT" in info_map
+                    is_pass = flt == "PASS"
+                    pass_track1 = bool(
+                        is_pass and status in SOMATIC_PASS_STATUSES
+                        if paired_somatic
+                        else is_pass
+                    )
+
+                    c_chrom.append(chrom)
+                    c_pos.append(pos1)
+                    c_ref.append(ref)
+                    c_alt.append(alt)
+                    c_qual.append(qual)
+                    c_filter.append(flt)
+                    c_status.append(status)
+                    c_var_type.append(var_type)
+                    c_dp.append(dp)
+                    c_vd.append(vd)
+                    c_af.append(af)
+                    c_is_hotspot.append(is_hotspot)
+                    c_pass_track1.append(pass_track1)
+
+                    if collect_passing and pass_track1:
+                        passing_recs.append((chrom, pos1, ref, alt, qual, flt, is_hotspot))
+
+                    if len(c_pos) >= eff_batch_rows:
+                        if writer is None:
+                            writer = pq.ParquetWriter(
+                                tmp_pq, _UNFILTERED_PARQUET_SCHEMA, compression="zstd"
+                            )
+                        n_batch = len(c_pos)
+                        writer.write_table(_build_batch_table(n_batch))
+                        total_written += n_batch
+                        _clear_batch_buffers()
+
+        if c_pos:
+            if writer is None:
+                writer = pq.ParquetWriter(
+                    tmp_pq, _UNFILTERED_PARQUET_SCHEMA, compression="zstd"
+                )
+            n_batch = len(c_pos)
+            writer.write_table(_build_batch_table(n_batch))
+            total_written += n_batch
+            _clear_batch_buffers()
+
+        if writer is not None:
+            writer.close()
+            writer = None
+        elif total_written == 0:
+            pq.write_table(_build_batch_table(0), tmp_pq, compression="zstd")
+
+        os.replace(tmp_pq, parquet_path)
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        tmp_pq.unlink(missing_ok=True)
+
+    return passing_recs
 
 
 def _extract_vcf_keys_in_bed(
@@ -2323,8 +2432,9 @@ def evaluate_unit_arms(
     stem = f"{cohort.dataset_id}.{invocation.item_id}.{invocation.arm_id}"
     parquet_path = out_p / f"{stem}.unfiltered.parquet"
     quadrant_table_path = out_p / f"{stem}.quadrants.json"
+    has_rtg_summary = rtg_out_dir is not None and (Path(rtg_out_dir) / "summary.txt").is_file()
 
-    raw_records = _write_unfiltered_zstd_parquet(
+    passing_recs = _write_unfiltered_zstd_parquet(
         invocation.out_path,
         parquet_path,
         dataset_id=cohort.dataset_id,
@@ -2336,6 +2446,7 @@ def evaluate_unit_arms(
         operating_point_class=resolved_op,
         cpu_seconds=cpu_sec,
         max_rss_kb=max_rss,
+        collect_passing=not has_rtg_summary,
     )
 
     aardvark_rows = (
@@ -2346,19 +2457,18 @@ def evaluate_unit_arms(
 
     # Reuse harness/confusion_ratchet.py directly across RTG, WT blank, and truth-VCF scoring
     bed_ivs = _CONFUSION_RATCHET.parse_bed_intervals(bed_p)
-    passing_recs = [r for r in raw_records if r["pass_track1"]]
 
-    if rtg_out_dir is not None and (Path(rtg_out_dir) / "summary.txt").is_file():
+    if has_rtg_summary:
         if truth_vcf is None:
             raise ValueError("truth_vcf is required when scoring rtg_out_dir via compute_rtg_quadrants")
         q_res = _CONFUSION_RATCHET.compute_rtg_quadrants(rtg_out_dir, truth_vcf, bed_p)
     elif is_wt_blank:
         hs_set = set(hotspot_loci or ())
-        fp_records = [(r["chrom"], r["pos"], r["ref"], r["alt"]) for r in passing_recs]
+        fp_records = [(r[0], r[1], r[2], r[3]) for r in passing_recs]
         fp_hs = sum(
             1
             for r in passing_recs
-            if r["is_hotspot"] or (r["chrom"], r["pos"], r["ref"], r["alt"]) in hs_set
+            if r[6] or (r[0], r[1], r[2], r[3]) in hs_set
         )
         ctrl_n = int(total_control_loci) if total_control_loci is not None else max(len(hs_set), len(fp_records))
         q_res = _CONFUSION_RATCHET.compute_wt_blank_quadrants(bed_p, fp_records, fp_hs, ctrl_n)
@@ -2366,18 +2476,18 @@ def evaluate_unit_arms(
         eval_bed_bases = int(_CONFUSION_RATCHET.interval_union_bases(bed_ivs))
         bed_index = _build_bed_index(bed_ivs)
         called_pass_map = {
-            (r["chrom"], r["pos"], r["ref"], r["alt"]): [
-                r["chrom"],
-                str(r["pos"]),
+            (r[0], r[1], r[2], r[3]): [
+                r[0],
+                str(r[1]),
                 ".",
-                r["ref"],
-                r["alt"],
-                "." if r["qual"] is None else str(r["qual"]),
-                r["filter"],
+                r[2],
+                r[3],
+                "." if r[4] is None else str(r[4]),
+                r[5],
             ]
             for r in passing_recs
-            if (entry := bed_index.get(r["chrom"])) is not None
-            and _pos_in_bed_entry(r["pos"], entry)
+            if (entry := bed_index.get(r[0])) is not None
+            and _pos_in_bed_entry(r[1], entry)
         }
         truth_keys = (
             _extract_vcf_keys_in_bed(Path(truth_vcf), bed_ivs, require_pass=False, require_somatic=False)
@@ -2452,10 +2562,17 @@ def evaluate_unit_arms(
         notes=invocation.notes,
     )
 
-    quadrant_table_path.write_text(
-        json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    tmp_quads = quadrant_table_path.with_name(
+        f".{quadrant_table_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     )
+    try:
+        tmp_quads.write_text(
+            json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_quads, quadrant_table_path)
+    finally:
+        tmp_quads.unlink(missing_ok=True)
     return result
 
 

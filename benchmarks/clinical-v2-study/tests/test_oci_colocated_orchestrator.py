@@ -3683,3 +3683,87 @@ def test_premerged_only_parent_preserves_shard_child_argv_and_fail_closed_empty_
     assert _is_long_read_nm005_only_arm_b2_cal(cal_space_hs, None) is False
 
 
+def test_evaluate_and_extract_unit_reruns_incomplete_arm_when_only_summary_tsv_exists(
+    oci_tmp_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    Regression test for w09_p9 (P9 Ultima) mid-evaluation OOM recovery:
+    - If a prior interrupted/OOM'd evaluation run left `*.summary.tsv` on disk WITHOUT
+      matching `*.unfiltered.parquet` and `*.quadrants.json`, `_evaluate_and_extract_unit`
+      (under `eval_runner=subprocess.run`) MUST NOT falsely `RESUME-SKIP` that arm; it
+      must re-run `evaluate_unit_arms` so all 3 artifacts exist and are non-empty.
+    - Once all 3 artifacts exist with `mtime >= arm_vcf.stat().st_mtime`, a subsequent run
+      cleanly hits `[eval] RESUME-SKIP complete`.
+    """
+    from lib.oci_colocated_orchestrator import _evaluate_and_extract_unit
+
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    p9_mf = oci_tmp_dir / "p9_eval_resume_safety.json"
+    p9_obj = _write_verbatim_manifest_slice(
+        p9_mf,
+        {"P9_C11D2_HG008_Ultima_T_157x", "P9_C11D2_HG008_Ultima_N_D_160x"},
+    )
+    for it in p9_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+
+    plan = build_colocated_pod_execution_plan(
+        "P9",
+        manifest_path=p9_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1",),
+    )
+    b1_inv = plan.arm_invocations[0]
+    _write_real_golden_vcf_gz(b1_inv.out_path, max_records=3, chrom_override="chr1")
+    b1_inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+    b1_inv.stats_json_path.write_text('{"cpu_seconds": 5.0, "max_rss_kb": 32000}\n', encoding="utf-8")
+
+    ev_unit = plan.evaluation_units[0]
+    claim_dir = plan.results_dir / ev_unit.claim_id
+    claim_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{ev_unit.dataset_id}.{ev_unit.item_id}.Arm_B1"
+    summary_tsv = claim_dir / f"{stem}.summary.tsv"
+    unfiltered_pq = claim_dir / f"{stem}.unfiltered.parquet"
+    quadrants_json = claim_dir / f"{stem}.quadrants.json"
+
+    # Simulate stale pre-OOM `summary.tsv` written before `evaluate_unit_arms` died
+    summary_tsv.write_text("##aardvark_version 1.3.0\nstale_partial\n", encoding="utf-8")
+    assert not unfiltered_pq.exists()
+    assert not quadrants_json.exists()
+
+    capsys.readouterr()
+    # Run with PATH="" so external rtg/aardvark are skipped while eval_runner IS subprocess.run
+    rec1 = _evaluate_and_extract_unit(
+        ev_unit,
+        results_dir=plan.results_dir,
+        study_root=oci_tmp_dir,
+        env={"PATH": "", "STUDY_CACHE_DIR": str(oci_tmp_dir)},
+        eval_runner=subprocess.run,
+    )
+    out1 = capsys.readouterr().out
+    assert "[eval] RESUME-SKIP complete arm=Arm_B1" not in out1
+    assert rec1["evaluated_arms"] == 1
+    assert summary_tsv.is_file() and "stale_partial" not in summary_tsv.read_text(encoding="utf-8")
+    assert unfiltered_pq.is_file() and unfiltered_pq.stat().st_size > 0
+    assert quadrants_json.is_file() and quadrants_json.stat().st_size > 0
+
+    # Now with all 3 complete artifacts on disk, re-running hits RESUME-SKIP complete
+    rec2 = _evaluate_and_extract_unit(
+        ev_unit,
+        results_dir=plan.results_dir,
+        study_root=oci_tmp_dir,
+        env={"PATH": "", "STUDY_CACHE_DIR": str(oci_tmp_dir)},
+        eval_runner=subprocess.run,
+    )
+    out2 = capsys.readouterr().out
+    assert "[eval] RESUME-SKIP complete arm=Arm_B1" in out2
+    assert rec2["evaluated_arms"] == 1
+
+
+

@@ -1214,3 +1214,154 @@ def test_confusion_eval_bed_index_exact_boundaries_and_log_scaling() -> None:
     assert misses == 0
     assert elapsed < 1.0, f"confusion_eval BED lookup regressed to linear scan ({elapsed:.2f}s)"
 
+
+def test_write_unfiltered_zstd_parquet_multi_batch_streaming_bounded_ram_and_empty_vcf(
+    media_tmp_dir: Path,
+) -> None:
+    """
+    Regression test for w09_p9 (P9 Ultima 157x/160x WGS) OOM (exit_code=137):
+    - `_write_unfiltered_zstd_parquet` streams multi-batch row groups via `pq.ParquetWriter`
+      in bounded O(batch_rows) memory without materializing an O(N_vcf) list of 21-key dicts.
+    - When `rtg_out_dir/summary.txt` is present (`collect_passing=False`), zero passing
+      records are accumulated in RAM.
+    - When `rtg_out_dir` is absent (`collect_passing=True`), only compact 7-tuples for
+      Track-1 PASS calls are retained and `evaluate_unit_arms` scores exact quadrants.
+    - Empty (header-only) VCFs still emit a valid 0-row ZSTD Parquet atomically.
+    """
+    import gzip
+    import tracemalloc
+
+    from lib.confusion_eval import _UNFILTERED_PARQUET_SCHEMA, _write_unfiltered_zstd_parquet
+
+    matrix = {r.dataset_id: r for r in load_claims_matrix(MATRIX_PATH)}
+    cohort_p9 = matrix["C11-D2"]
+
+    eval_bed = media_tmp_dir / "p9_ultima_stream.bed"
+    eval_bed.write_text("chr1\t1000\t500000\n", encoding="utf-8")
+
+    truth_vcf = media_tmp_dir / "p9_truth.vcf"
+    truth_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=248956422>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTRUTH\n"
+        "chr1\t10010\t.\tA\tG\t100\tPASS\t.\tGT\t0/1\n"
+        "chr1\t20010\t.\tC\tT\t100\tPASS\t.\tGT\t0/1\n"
+        "chr1\t30010\t.\tG\tA\t100\tPASS\t.\tGT\t0/1\n",
+        encoding="utf-8",
+    )
+
+    massive_vcf_gz = media_tmp_dir / "p9_ultima_raw.vcf.gz"
+    n_raw = 25_000
+    with gzip.open(massive_vcf_gz, "wt", encoding="utf-8") as fh:
+        fh.write(
+            "##fileformat=VCFv4.2\n"
+            "##contig=<ID=chr1,length=248956422>\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTUMOR\tNORMAL\n"
+        )
+        # 2 StrongSomatic/LikelySomatic TPs, 1 StrongSomatic FP (HOTSPOT), 1 Germline PASS (excluded from paired Track 1)
+        fh.write(
+            "chr1\t10010\t.\tA\tG\t88.5\tPASS\tSTATUS=StrongSomatic;TYPE=SNV;DP=160;VD=40;AF=0.2500\tGT:DP:VD:AF\t0/1:160:40:0.2500\t0/0:160:0:0.0000\n"
+        )
+        fh.write(
+            "chr1\t20010\t.\tC\tT\t64.0\tPASS\tSTATUS=LikelySomatic;TYPE=SNV;DP=155;VD=18;AF=0.1161\tGT:DP:VD:AF\t0/1:155:18:0.1161\t0/0:160:0:0.0000\n"
+        )
+        fh.write(
+            "chr1\t40010\t.\tT\tC\t52.0\tPASS\tSTATUS=StrongSomatic;TYPE=SNV;DP=150;VD=15;AF=0.1000;HOTSPOT\tGT:DP:VD:AF\t0/1:150:15:0.1000\t0/0:160:0:0.0000\n"
+        )
+        fh.write(
+            "chr1\t50010\t.\tG\tT\t99.0\tPASS\tSTATUS=Germline;TYPE=SNV;DP=160;VD=80;AF=0.5000\tGT:DP:VD:AF\t0/1:160:80:0.5000\t0/1:160:78:0.4875\n"
+        )
+        for idx in range(n_raw - 4):
+            pos = 60_000 + idx * 5
+            fh.write(
+                f"chr1\t{pos}\t.\tA\tAA\t12.0\tq22.5;f0.01\tSTATUS=LikelySomatic;TYPE=Insertion;DP=157;VD=1;AF=0.0064\tGT:DP:VD:AF\t0/1:157:1:0.0064\t0/0:160:0:0.0000\n"
+            )
+
+    stream_pq = media_tmp_dir / "streamed_multi_batch.unfiltered.parquet"
+    tracemalloc.start()
+    try:
+        passing_none = _write_unfiltered_zstd_parquet(
+            massive_vcf_gz,
+            stream_pq,
+            dataset_id="C11-D2",
+            item_id="P9_Ultima",
+            arm_id="Arm_B1",
+            track="track1_novice_pass",
+            paired_somatic=True,
+            input_parity_class="SAME_ALIGNMENT_RECALL",
+            operating_point_class="NOVICE_PASS",
+            cpu_seconds=120.5,
+            max_rss_kb=512000,
+            collect_passing=False,
+            batch_rows=1024,
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert passing_none == []
+    assert peak_bytes < 16 * 1024 * 1024, f"Streaming Parquet peak heap too high: {peak_bytes} B"
+    assert not list(media_tmp_dir.glob("*.tmp.*"))
+
+    pf = pq.ParquetFile(stream_pq)
+    assert pf.metadata.num_rows == n_raw
+    assert pf.metadata.num_row_groups == 25  # ceil(25000 / 1024)
+    assert pf.metadata.row_group(0).column(0).compression == "ZSTD"
+    tbl = pq.read_table(stream_pq)
+    assert tbl.schema == _UNFILTERED_PARQUET_SCHEMA
+    assert sum(tbl["pass_track1"].to_pylist()) == 3
+    assert sum(tbl["is_hotspot"].to_pylist()) == 1
+
+    # Portable truth scoring (no rtg_out_dir) + RTG summary scoring both produce exact quadrants
+    stats_p = media_tmp_dir / "p9_b1.stats.json"
+    stats_p.write_text('{"cpu_seconds": 12.5, "max_rss_kb": 64000}\n', encoding="utf-8")
+    inv_p9 = ArmInvocation(
+        arm_id="Arm_B1",
+        dataset_id="C11-D2",
+        item_id="P9_Ultima",
+        argv=[],
+        out_path=massive_vcf_gz,
+        stats_json_path=stats_p,
+        expected_unsupported=False,
+        mode="somatic",
+        ref_fasta_id="GRCh38.d1.vd1",
+        notes="P9 Ultima streaming regression test",
+    )
+    res_portable = evaluate_unit_arms(
+        cohort_p9,
+        inv_p9,
+        eval_bed=eval_bed,
+        out_dir=media_tmp_dir / "eval_portable",
+        truth_vcf=truth_vcf,
+    )
+    assert res_portable.quadrants["tp_baseline"] == 2
+    assert res_portable.quadrants["tp_call"] == 2
+    assert res_portable.quadrants["fp"] == 1
+    assert res_portable.quadrants["fn"] == 1
+    assert pq.ParquetFile(res_portable.parquet_path).metadata.num_rows == n_raw
+
+    # Empty header-only VCF writes valid 0-row ZSTD Parquet cleanly
+    empty_vcf = media_tmp_dir / "empty_header_only.vcf"
+    empty_vcf.write_text(
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        encoding="utf-8",
+    )
+    empty_pq = media_tmp_dir / "empty.unfiltered.parquet"
+    empty_passing = _write_unfiltered_zstd_parquet(
+        empty_vcf,
+        empty_pq,
+        dataset_id="C11-D2",
+        item_id="Empty",
+        arm_id="Arm_B1",
+        track="track1_novice_pass",
+        paired_somatic=True,
+        input_parity_class="SAME_ALIGNMENT_RECALL",
+        operating_point_class="NOVICE_PASS",
+        cpu_seconds=0.1,
+        max_rss_kb=1024,
+    )
+    assert empty_passing == []
+    assert pq.read_table(empty_pq).num_rows == 0
+    assert not list(media_tmp_dir.glob("*.tmp.*"))
+
+

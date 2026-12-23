@@ -4201,7 +4201,7 @@ def _prepare_truth_vcf_for_eval(
 
 
 def _write_fallback_summary_tsv(summary_tsv: Path, eval_res: Any) -> None:
-    """Write an Aardvark-compatible `*.summary.tsv` from `UnitEvalResult` when Aardvark did not run."""
+    """Write an Aardvark-compatible `*.summary.tsv` atomically from `UnitEvalResult` when Aardvark did not run."""
     q = eval_res.quadrants
     tp_b = int(q.get("tp_baseline", 0))
     tp_c = int(q.get("tp_call", 0))
@@ -4210,14 +4210,21 @@ def _write_fallback_summary_tsv(summary_tsv: Path, eval_res: Any) -> None:
     t_tot = tp_b + fn
     q_tot = tp_c + fp
     summary_tsv.parent.mkdir(parents=True, exist_ok=True)
-    summary_tsv.write_text(
-        "##aardvark_version 1.3.0\n"
-        "comparison\tregion_label\tvariant_type\ttruth_total\ttruth_tp\ttruth_fn\t"
-        "query_total\tquery_tp\tquery_fp\tmetric_recall\tmetric_precision\tmetric_f1\n"
-        f"GT\tALL\tALL\t{t_tot}\t{tp_b}\t{fn}\t{q_tot}\t{tp_c}\t{fp}\t"
-        f"{eval_res.recall:.6f}\t{eval_res.precision:.6f}\t{eval_res.f1:.6f}\n",
-        encoding="utf-8",
+    tmp_tsv = summary_tsv.with_name(
+        f".{summary_tsv.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     )
+    try:
+        tmp_tsv.write_text(
+            "##aardvark_version 1.3.0\n"
+            "comparison\tregion_label\tvariant_type\ttruth_total\ttruth_tp\ttruth_fn\t"
+            "query_total\tquery_tp\tquery_fp\tmetric_recall\tmetric_precision\tmetric_f1\n"
+            f"GT\tALL\tALL\t{t_tot}\t{tp_b}\t{fn}\t{q_tot}\t{tp_c}\t{fp}\t"
+            f"{eval_res.recall:.6f}\t{eval_res.precision:.6f}\t{eval_res.f1:.6f}\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_tsv, summary_tsv)
+    finally:
+        tmp_tsv.unlink(missing_ok=True)
 
 
 def _evaluate_and_extract_unit(
@@ -4268,16 +4275,25 @@ def _evaluate_and_extract_unit(
         stem = f"{ev_unit.dataset_id}.{ev_unit.item_id}.{arm_id}"
         summary_tsv = claim_out_dir / f"{stem}.summary.tsv"
         phase_tsv = claim_out_dir / f"{stem}.phase_summary.tsv"
+        unfiltered_pq = claim_out_dir / f"{stem}.unfiltered.parquet"
+        quadrants_json = claim_out_dir / f"{stem}.quadrants.json"
         rtg_dir = claim_out_dir / "rtg" / stem
         av_dir = claim_out_dir / "aardvark" / stem
         av_phase_dir = claim_out_dir / "aardvark_phase" / stem
 
+        arm_vcf_mtime = arm_vcf.stat().st_mtime
         phase_needed = bool(ev_unit.enable_phase_compare and can_run_aardvark and truth_vcf_gz is not None)
         if (
             eval_runner is subprocess.run
             and summary_tsv.is_file()
             and summary_tsv.stat().st_size > 0
-            and summary_tsv.stat().st_mtime >= arm_vcf.stat().st_mtime
+            and summary_tsv.stat().st_mtime >= arm_vcf_mtime
+            and unfiltered_pq.is_file()
+            and unfiltered_pq.stat().st_size > 0
+            and unfiltered_pq.stat().st_mtime >= arm_vcf_mtime
+            and quadrants_json.is_file()
+            and quadrants_json.stat().st_size > 0
+            and quadrants_json.stat().st_mtime >= arm_vcf_mtime
             and (not phase_needed or (phase_tsv.is_file() and phase_tsv.stat().st_size > 0))
         ):
             print(f"[eval] RESUME-SKIP complete arm={arm_id} item={ev_unit.item_id}", flush=True)
@@ -4387,8 +4403,7 @@ def _evaluate_and_extract_unit(
                 ]
                 av_proc = eval_runner(av_cmd, env=dict(env), capture_output=True, text=True, check=False)
                 if int(av_proc.returncode) == 0 and (av_dir / "summary.tsv").is_file():
-                    shutil.copy2(av_dir / "summary.tsv", summary_tsv)
-                    av_tsv_used = summary_tsv
+                    av_tsv_used = av_dir / "summary.tsv"
 
             # 3. Serialized aardvark v1.3.0 phase-compare (when phased long-read / phasing cohort)
             if ev_unit.enable_phase_compare and can_run_aardvark:
@@ -4423,9 +4438,17 @@ def _evaluate_and_extract_unit(
                 ]
                 ph_proc = eval_runner(phase_cmd, env=dict(env), capture_output=True, text=True, check=False)
                 if int(ph_proc.returncode) == 0 and (av_phase_dir / "phase_summary.tsv").is_file():
-                    shutil.copy2(av_phase_dir / "phase_summary.tsv", claim_out_dir / f"{stem}.phase_summary.tsv")
+                    tmp_phase = phase_tsv.with_name(
+                        f".{phase_tsv.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+                    )
+                    try:
+                        shutil.copy2(av_phase_dir / "phase_summary.tsv", tmp_phase)
+                        os.replace(tmp_phase, phase_tsv)
+                    finally:
+                        tmp_phase.unlink(missing_ok=True)
 
-        # 4. Invoke evaluate_unit_arms
+        # 4. Invoke evaluate_unit_arms BEFORE finalizing summary_tsv so interrupted runs
+        #    never leave a complete-looking summary_tsv without unfiltered.parquet + quadrants.json.
         arm_inv_stub = ArmInvocation(
             arm_id=arm_id,
             dataset_id=ev_unit.dataset_id,
@@ -4449,7 +4472,16 @@ def _evaluate_and_extract_unit(
             aardvark_summary_tsv=av_tsv_used,
             is_wt_blank=ev_unit.is_wt_blank,
         )
-        if not summary_tsv.is_file():
+        if av_tsv_used is not None and av_tsv_used.is_file():
+            tmp_sum = summary_tsv.with_name(
+                f".{summary_tsv.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+            )
+            try:
+                shutil.copy2(av_tsv_used, tmp_sum)
+                os.replace(tmp_sum, summary_tsv)
+            finally:
+                tmp_sum.unlink(missing_ok=True)
+        else:
             _write_fallback_summary_tsv(summary_tsv, eval_res)
         summary_tsvs.append(str(summary_tsv))
         evaluated_arms += 1

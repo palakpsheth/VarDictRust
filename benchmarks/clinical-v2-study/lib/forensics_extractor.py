@@ -16,8 +16,12 @@ from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import dataclass
 import gzip
+import heapq
+import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+import secrets
+import sys
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -155,77 +159,659 @@ def _in_bed_intervals(
     return _in_bed_index(chrom, pos1, _build_bed_index(bed_ivs))
 
 
+_LocusKey = tuple[str, int, str, str]
+
+
+class _ReverseOrderKey:
+    """Max-heap comparator wrapper so `heapq` retains the K lexicographically smallest locus keys."""
+
+    __slots__ = ("key",)
+
+    def __init__(self, key: _LocusKey) -> None:
+        self.key = key
+
+    def __lt__(self, other: _ReverseOrderKey) -> bool:
+        return self.key > other.key
+
+
+def _parse_vcf_record_dict(
+    chrom: str,
+    pos1: int,
+    ref: str,
+    alt_field: str,
+    cols: Sequence[str],
+    *,
+    paired_somatic: bool,
+) -> dict[str, Any]:
+    info_map = _parse_info_map(cols[7])
+    fkeys = cols[8].split(":") if len(cols) >= 9 else []
+    svals = cols[9].split(":") if len(cols) >= 10 else []
+    status = str(info_map.get("STATUS") or "")
+    var_type = str(info_map.get("TYPE") or "")
+    dp = _safe_int(info_map.get("DP"))
+    vd = _safe_int(info_map.get("VD"))
+    if vd is None and "VD" in fkeys:
+        idx = fkeys.index("VD")
+        if idx < len(svals):
+            vd = _safe_int(svals[idx])
+    if dp is None and "DP" in fkeys:
+        idx = fkeys.index("DP")
+        if idx < len(svals):
+            dp = _safe_int(svals[idx])
+    if (vd is None or dp is None) and "AD" in fkeys:
+        idx = fkeys.index("AD")
+        if idx < len(svals):
+            ad_parts = svals[idx].split(",")
+            if len(ad_parts) >= 2:
+                ref_c = _safe_int(ad_parts[0])
+                alt_c = _safe_int(ad_parts[1])
+                if vd is None and alt_c is not None:
+                    vd = alt_c
+                if dp is None and ref_c is not None and alt_c is not None:
+                    dp = ref_c + alt_c
+    af = _extract_sample_af(fkeys, svals, info_map)
+    qual = _safe_float(cols[5])
+    flt = cols[6]
+    is_pass = flt == "PASS"
+    pass_called = is_pass and status in SOMATIC_PASS_STATUSES if paired_somatic else is_pass
+    return {
+        "chrom": chrom,
+        "pos": pos1,
+        "ref": ref,
+        "alt": alt_field,
+        "filter": flt,
+        "is_pass": bool(pass_called),
+        "dp": int(dp) if dp is not None else 0,
+        "vd": int(vd) if vd is not None else 0,
+        "af": float(af),
+        "qual": qual,
+        "status": status,
+        "var_type": var_type,
+    }
+
+
 def _load_vcf_record_map(
     vcf_path: Path | None,
     bed_ivs: Mapping[str, list[tuple[int, int]]] | None,
     *,
     paired_somatic: bool = False,
     bed_index: Mapping[str, tuple[list[int], list[int]]] | None = None,
-) -> dict[tuple[str, int, str, str], dict[str, Any]]:
-    out: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+    keys_filter: set[_LocusKey] | None = None,
+) -> dict[_LocusKey, dict[str, Any]]:
+    out: dict[_LocusKey, dict[str, Any]] = {}
     if vcf_path is None or not Path(vcf_path).is_file():
         return out
+    if keys_filter is not None and not keys_filter:
+        return out
+    allowed_chroms = {k[0] for k in keys_filter} if keys_filter is not None else None
     eff_bed_index = bed_index if bed_index is not None else _build_bed_index(bed_ivs)
     with _open_vcf_text(Path(vcf_path)) as fh:
         for raw in fh:
             if not raw or raw.startswith("#"):
                 continue
+            if allowed_chroms is not None:
+                c_head, sep, _ = raw.partition("\t")
+                if not sep or c_head not in allowed_chroms:
+                    continue
             cols = raw.rstrip("\r\n").split("\t")
             if len(cols) < 8:
                 continue
-            chrom = cols[0]
+            chrom = sys.intern(cols[0])
             pos1 = int(cols[1])
             ref = cols[3]
             alt_field = cols[4]
+            key = (chrom, pos1, ref, alt_field)
+            if keys_filter is not None and key not in keys_filter:
+                continue
             if not _in_bed_index(chrom, pos1, eff_bed_index):
                 continue
-            info_map = _parse_info_map(cols[7])
-            fkeys = cols[8].split(":") if len(cols) >= 9 else []
-            svals = cols[9].split(":") if len(cols) >= 10 else []
-            status = str(info_map.get("STATUS") or "")
-            var_type = str(info_map.get("TYPE") or "")
-            dp = _safe_int(info_map.get("DP"))
-            vd = _safe_int(info_map.get("VD"))
-            if vd is None and "VD" in fkeys:
-                idx = fkeys.index("VD")
-                if idx < len(svals):
-                    vd = _safe_int(svals[idx])
-            if dp is None and "DP" in fkeys:
-                idx = fkeys.index("DP")
-                if idx < len(svals):
-                    dp = _safe_int(svals[idx])
-            if (vd is None or dp is None) and "AD" in fkeys:
-                idx = fkeys.index("AD")
-                if idx < len(svals):
-                    ad_parts = svals[idx].split(",")
-                    if len(ad_parts) >= 2:
-                        ref_c = _safe_int(ad_parts[0])
-                        alt_c = _safe_int(ad_parts[1])
-                        if vd is None and alt_c is not None:
-                            vd = alt_c
-                        if dp is None and ref_c is not None and alt_c is not None:
-                            dp = ref_c + alt_c
-            af = _extract_sample_af(fkeys, svals, info_map)
-            qual = _safe_float(cols[5])
-            flt = cols[6]
-            is_pass = flt == "PASS"
-            pass_called = is_pass and status in SOMATIC_PASS_STATUSES if paired_somatic else is_pass
-            key = (chrom, pos1, ref, alt_field)
-            out[key] = {
-                "chrom": chrom,
-                "pos": pos1,
-                "ref": ref,
-                "alt": alt_field,
-                "filter": flt,
-                "is_pass": bool(pass_called),
-                "dp": int(dp) if dp is not None else 0,
-                "vd": int(vd) if vd is not None else 0,
-                "af": float(af),
-                "qual": qual,
-                "status": status,
-                "var_type": var_type,
-            }
+            out[key] = _parse_vcf_record_dict(
+                chrom,
+                pos1,
+                ref,
+                alt_field,
+                cols,
+                paired_somatic=paired_somatic,
+            )
     return out
+
+
+def _has_vcf_tabix_or_csi_index(vcf_path: Path | None) -> bool:
+    if vcf_path is None or not vcf_path.is_file():
+        return False
+    if not str(vcf_path).endswith((".gz", ".bgz")):
+        return False
+    return Path(f"{vcf_path}.tbi").is_file() or Path(f"{vcf_path}.csi").is_file()
+
+
+def _contig_overlaps_bed_index(
+    chrom: str,
+    bed_index: Mapping[str, tuple[list[int], list[int]]] | None,
+) -> bool:
+    if bed_index is None:
+        return True
+    entry = bed_index.get(chrom)
+    if entry is None:
+        alt_c = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
+        entry = bed_index.get(alt_c)
+    return bool(entry and entry[0])
+
+
+def _iter_pos_groups_from_lines(
+    lines: Iterable[str],
+    bed_index: Mapping[str, tuple[list[int], list[int]]] | None,
+) -> Iterator[tuple[str, int, dict[_LocusKey, list[str]]]]:
+    """
+    Stream VCF data lines in-BED and group consecutive records sharing `(chrom, pos1)`
+    with last-wins collapsing on `(chrom, pos1, ref, alt)` (O(alleles at 1 pos) RAM).
+    """
+    cur_chrom: str | None = None
+    cur_pos1: int = -1
+    cur_group: dict[_LocusKey, list[str]] = {}
+    for raw in lines:
+        if not raw or raw.startswith("#"):
+            continue
+        cols = raw.rstrip("\r\n").split("\t")
+        if len(cols) < 8:
+            continue
+        chrom = sys.intern(cols[0])
+        pos1 = int(cols[1])
+        if not _in_bed_index(chrom, pos1, bed_index):
+            continue
+        key: _LocusKey = (chrom, pos1, cols[3], cols[4])
+        if chrom == cur_chrom and pos1 == cur_pos1:
+            cur_group[key] = cols
+        else:
+            if cur_group and cur_chrom is not None:
+                yield cur_chrom, cur_pos1, cur_group
+            cur_chrom = chrom
+            cur_pos1 = pos1
+            cur_group = {key: cols}
+    if cur_group and cur_chrom is not None:
+        yield cur_chrom, cur_pos1, cur_group
+
+
+def _scan_vcf_pass_keys_and_contigs(
+    vcf_path: Path | None,
+    bed_index: Mapping[str, tuple[list[int], list[int]]] | None,
+    *,
+    paired_somatic: bool,
+    collect_all_keys: bool = False,
+    collect_contigs: bool = False,
+) -> tuple[set[_LocusKey], set[_LocusKey], set[str]]:
+    """
+    Fast Pass-1 VCF stream collecting PASS locus keys (and optionally all in-BED keys
+    for truth VCFs or present contigs for Arm_A) without allocating dicts on non-PASS rows.
+    Uses C `htslib` (`pysam.TabixFile`) contig-filtered streaming when indexed.
+    """
+    pass_keys: set[_LocusKey] = set()
+    all_keys: set[_LocusKey] = set()
+    contigs: set[str] = set()
+    if vcf_path is None or not vcf_path.is_file():
+        return pass_keys, all_keys, contigs
+
+    def _consume_lines(lines: Iterable[str]) -> None:
+        for raw in lines:
+            if not raw or raw.startswith("#"):
+                continue
+            cols = raw.rstrip("\r\n").split("\t")
+            if len(cols) < 8:
+                continue
+            chrom = sys.intern(cols[0])
+            pos1 = int(cols[1])
+            if not _in_bed_index(chrom, pos1, bed_index):
+                continue
+            if collect_contigs:
+                contigs.add(chrom)
+                contigs.add(sys.intern(chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"))
+            key = (chrom, pos1, cols[3], cols[4])
+            if collect_all_keys:
+                all_keys.add(key)
+            flt = cols[6]
+            if flt == "PASS":
+                if paired_somatic:
+                    info_map = _parse_info_map(cols[7])
+                    is_called = info_map.get("STATUS") in SOMATIC_PASS_STATUSES
+                else:
+                    is_called = True
+                if is_called:
+                    pass_keys.add(key)
+                else:
+                    pass_keys.discard(key)
+            else:
+                pass_keys.discard(key)
+
+    if _has_vcf_tabix_or_csi_index(vcf_path):
+        try:
+            with pysam.TabixFile(str(vcf_path)) as tbx:
+                for ctg in tbx.contigs:
+                    if not _contig_overlaps_bed_index(ctg, bed_index):
+                        continue
+                    _consume_lines(tbx.fetch(ctg))
+            return pass_keys, all_keys, contigs
+        except (OSError, ValueError):
+            pass_keys.clear()
+            all_keys.clear()
+            contigs.clear()
+
+    with _open_vcf_text(vcf_path) as fh:
+        _consume_lines(fh)
+    return pass_keys, all_keys, contigs
+
+
+def _select_wgs_forensics_loci_streaming(
+    *,
+    truth_vcf: Path | str | None,
+    arm_a_vcf: Path | str | None,
+    arm_b_vcf: Path | str | None,
+    bed_ivs: Mapping[str, list[tuple[int, int]]] | None,
+    bed_index: Mapping[str, tuple[list[int], list[int]]] | None,
+    explicit_loci: Sequence[_LocusKey],
+    paired_somatic: bool,
+    is_wt_blank: bool,
+    wgs_max_pileup_loci: int,
+    wgs_max_minibam_windows: int,
+) -> tuple[
+    list[_LocusKey],
+    set[_LocusKey],
+    int,
+    set[_LocusKey],
+    set[_LocusKey],
+    set[_LocusKey],
+    set[_LocusKey],
+    set[_LocusKey],
+    dict[_LocusKey, dict[str, Any]],
+    dict[_LocusKey, dict[str, Any]],
+    dict[_LocusKey, dict[str, Any]],
+]:
+    """
+    Bounded-memory 2-pass WGS candidate selector equivalent to full `_load_vcf_record_map`
+    ranking, keeping at most `wgs_max_pileup_loci` record dicts in RAM even when BOTH
+    `Arm_A` (e.g. 22-autosome 195x/169x `C03-D1` or `C08-D4`) and `Arm_B` (e.g. 157x/160x
+    Ultima `P9`) contain 50M+ unfiltered non-PASS candidates:
+    - When both `Arm_A` and `Arm_B` are tabix/csi-indexed (`.tbi`/`.csi`), executes a
+      contig-by-contig lockstep `(chrom, pos1)` streaming merge in O(alleles at 1 pos) RAM.
+    - Groups consecutive records at each `(chrom, pos1)` with last-wins collapsing so
+      adjacent duplicate keys never over-count `dropped_by_wgs_cap` or `tier3_qualifying_count`.
+    - Short-circuits `_parse_vcf_record_dict` on all non-priority keys whenever
+      `need_tier3 == 0` (`len(ranked_priority) >= max_loci`).
+    """
+    truth_p = Path(truth_vcf) if truth_vcf is not None else None
+    arm_a_p = Path(arm_a_vcf) if arm_a_vcf is not None else None
+    arm_b_p = Path(arm_b_vcf) if arm_b_vcf is not None else None
+
+    _, truth_keys, _ = _scan_vcf_pass_keys_and_contigs(
+        truth_p,
+        bed_index,
+        paired_somatic=False,
+        collect_all_keys=True,
+        collect_contigs=False,
+    )
+    a_pass, _, arm_a_contigs = _scan_vcf_pass_keys_and_contigs(
+        arm_a_p,
+        bed_index,
+        paired_somatic=paired_somatic,
+        collect_all_keys=False,
+        collect_contigs=True,
+    )
+    b_pass, _, _ = _scan_vcf_pass_keys_and_contigs(
+        arm_b_p,
+        bed_index,
+        paired_somatic=paired_somatic,
+        collect_all_keys=False,
+        collect_contigs=False,
+    )
+
+    primary_pass = b_pass if arm_b_vcf is not None else a_pass
+    if truth_vcf is not None:
+        fn_keys = truth_keys - primary_pass
+        fp_keys = primary_pass - truth_keys
+        imp_keys = ((b_pass & truth_keys) - a_pass) | ((a_pass - truth_keys) - b_pass)
+        reg_keys = ((a_pass & truth_keys) - b_pass) | ((b_pass - truth_keys) - a_pass)
+        tp_keys = primary_pass & truth_keys
+    elif is_wt_blank:
+        fn_keys = set()
+        fp_keys = a_pass | b_pass
+        imp_keys = a_pass - b_pass
+        reg_keys = b_pass - a_pass
+        tp_keys = set()
+    else:
+        fn_keys = set()
+        fp_keys = set()
+        imp_keys = b_pass - a_pass
+        reg_keys = a_pass - b_pass
+        tp_keys = a_pass & b_pass
+
+    if arm_a_contigs:
+        imp_keys = {k for k in imp_keys if k[0] in arm_a_contigs}
+        reg_keys = {k for k in reg_keys if k[0] in arm_a_contigs}
+
+    explicit_set: set[_LocusKey] = {
+        (sys.intern(c), int(p), r, a) for c, p, r, a in explicit_loci
+    }
+    priority_keys = fn_keys | imp_keys | reg_keys | fp_keys | explicit_set
+
+    def _wgs_priority_tier(k: _LocusKey) -> int:
+        if k in explicit_set or k in reg_keys:
+            return 0
+        if k in imp_keys or k in fp_keys:
+            return 1
+        if k in fn_keys:
+            return 2
+        return 3
+
+    max_loci = max(0, int(wgs_max_pileup_loci))
+    ranked_priority = sorted(
+        priority_keys,
+        key=lambda k: (_wgs_priority_tier(k), k[0], k[1], k[2], k[3]),
+    )
+    kept_priority_set = set(ranked_priority[:max_loci])
+    need_tier3 = max(0, max_loci - len(ranked_priority))
+
+    has_arm_b_file = arm_b_p is not None and arm_b_p.is_file()
+    has_arm_a_file = arm_a_p is not None and arm_a_p.is_file()
+
+    dropped_by_wgs_cap = 0
+    tier3_qualifying_count = 0
+    tier3_heap: list[_ReverseOrderKey] = []
+    tier3_heap_keys: set[_LocusKey] = set()
+    arm_b_kept: dict[_LocusKey, dict[str, Any]] = {}
+    arm_a_kept: dict[_LocusKey, dict[str, Any]] = {}
+    tier3_b_records: dict[_LocusKey, dict[str, Any]] = {}
+    tier3_a_records: dict[_LocusKey, dict[str, Any]] = {}
+
+    def _consider_tier3(
+        key: _LocusKey,
+        b_rec: dict[str, Any] | None,
+        a_cols: Sequence[str] | None = None,
+        a_rec: dict[str, Any] | None = None,
+    ) -> None:
+        nonlocal tier3_qualifying_count
+        if key in tier3_heap_keys:
+            if b_rec is not None:
+                tier3_b_records[key] = b_rec
+            if a_rec is not None:
+                tier3_a_records[key] = a_rec
+            elif a_cols is not None:
+                tier3_a_records[key] = _parse_vcf_record_dict(
+                    key[0], key[1], key[2], key[3], a_cols, paired_somatic=paired_somatic
+                )
+            return
+        tier3_qualifying_count += 1
+        if need_tier3 <= 0:
+            return
+        if len(tier3_heap) < need_tier3:
+            heapq.heappush(tier3_heap, _ReverseOrderKey(key))
+            tier3_heap_keys.add(key)
+            if b_rec is not None:
+                tier3_b_records[key] = b_rec
+            if a_rec is not None:
+                tier3_a_records[key] = a_rec
+            elif a_cols is not None:
+                tier3_a_records[key] = _parse_vcf_record_dict(
+                    key[0], key[1], key[2], key[3], a_cols, paired_somatic=paired_somatic
+                )
+        elif key < tier3_heap[0].key:
+            evicted = heapq.heapreplace(tier3_heap, _ReverseOrderKey(key))
+            tier3_heap_keys.discard(evicted.key)
+            tier3_b_records.pop(evicted.key, None)
+            tier3_a_records.pop(evicted.key, None)
+            tier3_heap_keys.add(key)
+            if b_rec is not None:
+                tier3_b_records[key] = b_rec
+            if a_rec is not None:
+                tier3_a_records[key] = a_rec
+            elif a_cols is not None:
+                tier3_a_records[key] = _parse_vcf_record_dict(
+                    key[0], key[1], key[2], key[3], a_cols, paired_somatic=paired_somatic
+                )
+
+    used_tabix_lockstep = False
+    if (
+        has_arm_a_file
+        and has_arm_b_file
+        and _has_vcf_tabix_or_csi_index(arm_a_p)
+        and _has_vcf_tabix_or_csi_index(arm_b_p)
+    ):
+        assert arm_a_p is not None and arm_b_p is not None
+        try:
+            with pysam.TabixFile(str(arm_a_p)) as tbx_a, pysam.TabixFile(str(arm_b_p)) as tbx_b:
+                contigs_a = set(tbx_a.contigs)
+                contigs_b = set(tbx_b.contigs)
+                ordered_contigs = list(dict.fromkeys([*tbx_b.contigs, *tbx_a.contigs]))
+                for ctg in ordered_contigs:
+                    if not _contig_overlaps_bed_index(ctg, bed_index):
+                        continue
+                    gen_a = (
+                        _iter_pos_groups_from_lines(tbx_a.fetch(ctg), bed_index)
+                        if ctg in contigs_a
+                        else iter(())
+                    )
+                    gen_b = (
+                        _iter_pos_groups_from_lines(tbx_b.fetch(ctg), bed_index)
+                        if ctg in contigs_b
+                        else iter(())
+                    )
+                    cur_a = next(gen_a, None)
+                    cur_b = next(gen_b, None)
+                    while cur_a is not None or cur_b is not None:
+                        if cur_b is not None and (cur_a is None or cur_b[1] < cur_a[1]):
+                            _, _, b_group = cur_b
+                            for key, b_cols in b_group.items():
+                                if key in priority_keys:
+                                    if key in kept_priority_set:
+                                        arm_b_kept[key] = _parse_vcf_record_dict(
+                                            key[0], key[1], key[2], key[3], b_cols, paired_somatic=paired_somatic
+                                        )
+                                    continue
+                                if need_tier3 == 0:
+                                    dropped_by_wgs_cap += 1
+                                    continue
+                                b_rec = _parse_vcf_record_dict(
+                                    key[0], key[1], key[2], key[3], b_cols, paired_somatic=paired_somatic
+                                )
+                                if b_rec["vd"] < WGS_CAP_MIN_VD and b_rec["af"] < WGS_CAP_MIN_AF:
+                                    dropped_by_wgs_cap += 1
+                                else:
+                                    _consider_tier3(key, b_rec=b_rec)
+                            cur_b = next(gen_b, None)
+                        elif cur_a is not None and (cur_b is None or cur_a[1] < cur_b[1]):
+                            _, _, a_group = cur_a
+                            for key, a_cols in a_group.items():
+                                if key in priority_keys:
+                                    if key in kept_priority_set:
+                                        arm_a_kept[key] = _parse_vcf_record_dict(
+                                            key[0], key[1], key[2], key[3], a_cols, paired_somatic=paired_somatic
+                                        )
+                                    continue
+                                if need_tier3 == 0:
+                                    dropped_by_wgs_cap += 1
+                                    continue
+                                a_rec = _parse_vcf_record_dict(
+                                    key[0], key[1], key[2], key[3], a_cols, paired_somatic=paired_somatic
+                                )
+                                if a_rec["vd"] < WGS_CAP_MIN_VD and a_rec["af"] < WGS_CAP_MIN_AF:
+                                    dropped_by_wgs_cap += 1
+                                else:
+                                    _consider_tier3(key, b_rec=None, a_rec=a_rec)
+                            cur_a = next(gen_a, None)
+                        else:
+                            assert cur_a is not None and cur_b is not None
+                            _, _, a_group = cur_a
+                            _, _, b_group = cur_b
+                            for key in dict.fromkeys([*b_group.keys(), *a_group.keys()]):
+                                b_cols = b_group.get(key)
+                                a_cols = a_group.get(key)
+                                if key in priority_keys:
+                                    if key in kept_priority_set:
+                                        if b_cols is not None:
+                                            arm_b_kept[key] = _parse_vcf_record_dict(
+                                                key[0], key[1], key[2], key[3], b_cols, paired_somatic=paired_somatic
+                                            )
+                                        if a_cols is not None:
+                                            arm_a_kept[key] = _parse_vcf_record_dict(
+                                                key[0], key[1], key[2], key[3], a_cols, paired_somatic=paired_somatic
+                                            )
+                                    continue
+                                if need_tier3 == 0:
+                                    dropped_by_wgs_cap += 1
+                                    continue
+                                if b_cols is not None:
+                                    b_rec = _parse_vcf_record_dict(
+                                        key[0], key[1], key[2], key[3], b_cols, paired_somatic=paired_somatic
+                                    )
+                                    if b_rec["vd"] < WGS_CAP_MIN_VD and b_rec["af"] < WGS_CAP_MIN_AF:
+                                        dropped_by_wgs_cap += 1
+                                    else:
+                                        _consider_tier3(key, b_rec=b_rec, a_cols=a_cols)
+                                elif a_cols is not None:
+                                    a_rec = _parse_vcf_record_dict(
+                                        key[0], key[1], key[2], key[3], a_cols, paired_somatic=paired_somatic
+                                    )
+                                    if a_rec["vd"] < WGS_CAP_MIN_VD and a_rec["af"] < WGS_CAP_MIN_AF:
+                                        dropped_by_wgs_cap += 1
+                                    else:
+                                        _consider_tier3(key, b_rec=None, a_rec=a_rec)
+                            cur_a = next(gen_a, None)
+                            cur_b = next(gen_b, None)
+            used_tabix_lockstep = True
+        except (OSError, ValueError):
+            dropped_by_wgs_cap = 0
+            tier3_qualifying_count = 0
+            tier3_heap.clear()
+            tier3_heap_keys.clear()
+            arm_b_kept.clear()
+            arm_a_kept.clear()
+            tier3_b_records.clear()
+            tier3_a_records.clear()
+            used_tabix_lockstep = False
+
+    if not used_tabix_lockstep:
+        # Unindexed plain-VCF fallback (or single-arm VCF) with consecutive (chrom, pos1) last-wins collapsing
+        arm_a_non_priority_qual: dict[_LocusKey, bool] = {}
+        if has_arm_a_file and has_arm_b_file:
+            assert arm_a_p is not None
+            with _open_vcf_text(arm_a_p) as fh:
+                for _, _, a_group in _iter_pos_groups_from_lines(fh, bed_index):
+                    for key, cols in a_group.items():
+                        if key in priority_keys:
+                            continue
+                        if need_tier3 == 0:
+                            arm_a_non_priority_qual[key] = False
+                        else:
+                            rec = _parse_vcf_record_dict(
+                                key[0], key[1], key[2], key[3], cols, paired_somatic=paired_somatic
+                            )
+                            arm_a_non_priority_qual[key] = (
+                                rec["vd"] >= WGS_CAP_MIN_VD or rec["af"] >= WGS_CAP_MIN_AF
+                            )
+
+        primary_vcf_p = arm_b_p if has_arm_b_file else (arm_a_p if has_arm_a_file else None)
+        primary_kept_target = arm_b_kept if has_arm_b_file else arm_a_kept
+        if primary_vcf_p is not None:
+            def _consume_primary_groups(groups: Iterable[tuple[str, int, dict[_LocusKey, list[str]]]]) -> None:
+                nonlocal dropped_by_wgs_cap
+                for _, _, p_group in groups:
+                    for key, cols in p_group.items():
+                        if key in priority_keys:
+                            if key in kept_priority_set:
+                                primary_kept_target[key] = _parse_vcf_record_dict(
+                                    key[0], key[1], key[2], key[3], cols, paired_somatic=paired_somatic
+                                )
+                            continue
+                        arm_a_non_priority_qual.pop(key, None)
+                        if need_tier3 == 0:
+                            dropped_by_wgs_cap += 1
+                            continue
+                        rec = _parse_vcf_record_dict(
+                            key[0], key[1], key[2], key[3], cols, paired_somatic=paired_somatic
+                        )
+                        if rec["vd"] < WGS_CAP_MIN_VD and rec["af"] < WGS_CAP_MIN_AF:
+                            dropped_by_wgs_cap += 1
+                        else:
+                            if has_arm_b_file:
+                                _consider_tier3(key, b_rec=rec)
+                            else:
+                                _consider_tier3(key, b_rec=None, a_rec=rec)
+
+            if _has_vcf_tabix_or_csi_index(primary_vcf_p):
+                with pysam.TabixFile(str(primary_vcf_p)) as tbx_p:
+                    for ctg in tbx_p.contigs:
+                        if not _contig_overlaps_bed_index(ctg, bed_index):
+                            continue
+                        _consume_primary_groups(_iter_pos_groups_from_lines(tbx_p.fetch(ctg), bed_index))
+            else:
+                with _open_vcf_text(primary_vcf_p) as fh:
+                    _consume_primary_groups(_iter_pos_groups_from_lines(fh, bed_index))
+
+        for rem_key, rem_qual in arm_a_non_priority_qual.items():
+            if not rem_qual:
+                dropped_by_wgs_cap += 1
+            else:
+                _consider_tier3(rem_key, b_rec=None)
+        arm_a_non_priority_qual.clear()
+
+    if len(ranked_priority) > max_loci:
+        dropped_by_wgs_cap += (len(ranked_priority) - max_loci) + tier3_qualifying_count
+        ranked_keys = ranked_priority[:max_loci]
+    else:
+        tier3_kept = sorted(
+            (item.key for item in tier3_heap),
+            key=lambda x: (x[0], x[1], x[2], x[3]),
+        )
+        if tier3_qualifying_count > len(tier3_kept):
+            dropped_by_wgs_cap += tier3_qualifying_count - len(tier3_kept)
+        ranked_keys = ranked_priority + tier3_kept
+
+    max_wins = max(0, int(wgs_max_minibam_windows))
+    minibam_keys = set(ranked_keys[:max_wins])
+    selected_keys = sorted(ranked_keys, key=lambda x: (x[0], x[1], x[2], x[3]))
+    selected_set = set(selected_keys)
+
+    arm_b_kept.update({k: v for k, v in tier3_b_records.items() if k in selected_set})
+    arm_a_kept.update({k: v for k, v in tier3_a_records.items() if k in selected_set})
+    tier3_b_records.clear()
+    tier3_a_records.clear()
+
+    truth_map = _load_vcf_record_map(
+        truth_p,
+        bed_ivs,
+        paired_somatic=False,
+        bed_index=bed_index,
+        keys_filter=selected_set,
+    )
+    if used_tabix_lockstep:
+        arm_b_map = arm_b_kept
+        arm_a_map = arm_a_kept
+    elif has_arm_b_file:
+        arm_b_map = arm_b_kept
+        arm_a_map = _load_vcf_record_map(
+            arm_a_p,
+            bed_ivs,
+            paired_somatic=paired_somatic,
+            bed_index=bed_index,
+            keys_filter=selected_set,
+        )
+    elif has_arm_a_file:
+        arm_a_map = arm_a_kept
+        arm_b_map = {}
+    else:
+        arm_a_map = {}
+        arm_b_map = {}
+
+    return (
+        selected_keys,
+        minibam_keys,
+        dropped_by_wgs_cap,
+        fn_keys,
+        fp_keys,
+        imp_keys,
+        reg_keys,
+        tp_keys,
+        truth_map,
+        arm_a_map,
+        arm_b_map,
+    )
 
 
 def _read_f1r2_orientation(read: pysam.AlignedSegment) -> str | None:
@@ -417,62 +1003,9 @@ def extract_unit_forensics_and_minibam(
 
     bed_index = _build_bed_index(bed_ivs)
     wgs_cap_applied = bool(force_wgs) or (eval_bed_bases > WGS_TERRITORY_THRESHOLD_BP)
-
-    truth_map = _load_vcf_record_map(
-        Path(truth_vcf) if truth_vcf is not None else None,
-        bed_ivs,
-        paired_somatic=False,
-        bed_index=bed_index,
-    )
-    arm_a_map = _load_vcf_record_map(
-        Path(arm_a_vcf) if arm_a_vcf is not None else None,
-        bed_ivs,
-        paired_somatic=paired_somatic,
-        bed_index=bed_index,
-    )
-    arm_b_map = _load_vcf_record_map(
-        Path(arm_b_vcf) if arm_b_vcf is not None else None,
-        bed_ivs,
-        paired_somatic=paired_somatic,
-        bed_index=bed_index,
-    )
-
-    truth_keys = set(truth_map.keys())
-    a_pass = {k for k, v in arm_a_map.items() if v["is_pass"]}
-    b_pass = {k for k, v in arm_b_map.items() if v["is_pass"]}
-    primary_pass = b_pass if arm_b_vcf is not None else a_pass
-
-    if truth_vcf is not None:
-        fn_keys = truth_keys - primary_pass
-        fp_keys = primary_pass - truth_keys
-        imp_keys = ((b_pass & truth_keys) - a_pass) | ((a_pass - truth_keys) - b_pass)
-        reg_keys = ((a_pass & truth_keys) - b_pass) | ((b_pass - truth_keys) - a_pass)
-        tp_keys = primary_pass & truth_keys
-    elif is_wt_blank:
-        fn_keys = set()
-        fp_keys = a_pass | b_pass
-        imp_keys = a_pass - b_pass
-        reg_keys = b_pass - a_pass
-        tp_keys = set()
-    else:
-        fn_keys = set()
-        fp_keys = set()
-        imp_keys = b_pass - a_pass
-        reg_keys = a_pass - b_pass
-        tp_keys = a_pass & b_pass
-
-    if wgs_cap_applied and arm_a_map:
-        arm_a_contigs: set[str] = set()
-        for ctg, _, _, _ in arm_a_map:
-            arm_a_contigs.add(ctg)
-            arm_a_contigs.add(ctg[3:] if ctg.startswith("chr") else f"chr{ctg}")
-        imp_keys = {k for k in imp_keys if k[0] in arm_a_contigs}
-        reg_keys = {k for k in reg_keys if k[0] in arm_a_contigs}
-
-    all_candidate_keys: set[tuple[str, int, str, str]] = (
-        truth_keys | set(arm_a_map.keys()) | set(arm_b_map.keys()) | set(explicit_loci)
-    )
-    explicit_set = set(explicit_loci)
+    explicit_set: set[_LocusKey] = {
+        (sys.intern(c), int(p), r, a) for c, p, r, a in explicit_loci
+    }
 
     is_cram = aln_p.suffix.lower() == ".cram"
     open_mode = "rc" if is_cram else "rb"
@@ -480,49 +1013,83 @@ def extract_unit_forensics_and_minibam(
 
     records: list[dict[str, Any]] = []
     loci_by_class: dict[str, int] = {}
-    dropped_by_wgs_cap = 0
     windows_by_chrom: dict[str, list[tuple[int, int]]] = {}
 
-    surviving_keys: list[tuple[str, int, str, str]] = []
-    for key in sorted(all_candidate_keys, key=lambda x: (x[0], x[1], x[2], x[3])):
-        is_fn = key in fn_keys
-        is_imp = key in imp_keys
-        is_reg = key in reg_keys
-        is_fp = key in fp_keys
-        is_priority = is_fn or is_imp or is_reg or is_fp or (key in explicit_set)
-        if not is_priority and wgs_cap_applied:
-            src_rec = arm_b_map.get(key) or arm_a_map.get(key) or truth_map.get(key) or {}
-            vd = int(src_rec.get("vd") or 0)
-            af_val = float(src_rec.get("af") or 0.0)
-            if vd < WGS_CAP_MIN_VD and af_val < WGS_CAP_MIN_AF:
-                dropped_by_wgs_cap += 1
-                continue
-        surviving_keys.append(key)
-
-    def _wgs_priority_tier(k: tuple[str, int, str, str]) -> int:
-        if k in explicit_set or k in reg_keys:
-            return 0
-        if k in imp_keys or k in fp_keys:
-            return 1
-        if k in fn_keys:
-            return 2
-        return 3
-
-    minibam_keys: set[tuple[str, int, str, str]] | None = None
     if wgs_cap_applied:
-        ranked_keys = sorted(
-            surviving_keys,
-            key=lambda k: (_wgs_priority_tier(k), k[0], k[1], k[2], k[3]),
+        (
+            selected_keys,
+            minibam_keys,
+            dropped_by_wgs_cap,
+            fn_keys,
+            fp_keys,
+            imp_keys,
+            reg_keys,
+            tp_keys,
+            truth_map,
+            arm_a_map,
+            arm_b_map,
+        ) = _select_wgs_forensics_loci_streaming(
+            truth_vcf=truth_vcf,
+            arm_a_vcf=arm_a_vcf,
+            arm_b_vcf=arm_b_vcf,
+            bed_ivs=bed_ivs,
+            bed_index=bed_index,
+            explicit_loci=explicit_loci,
+            paired_somatic=paired_somatic,
+            is_wt_blank=is_wt_blank,
+            wgs_max_pileup_loci=wgs_max_pileup_loci,
+            wgs_max_minibam_windows=wgs_max_minibam_windows,
         )
-        max_loci = max(0, int(wgs_max_pileup_loci))
-        if len(ranked_keys) > max_loci:
-            dropped_by_wgs_cap += len(ranked_keys) - max_loci
-            ranked_keys = ranked_keys[:max_loci]
-        max_wins = max(0, int(wgs_max_minibam_windows))
-        minibam_keys = set(ranked_keys[:max_wins])
-        selected_keys = sorted(ranked_keys, key=lambda x: (x[0], x[1], x[2], x[3]))
     else:
-        selected_keys = surviving_keys
+        dropped_by_wgs_cap = 0
+        minibam_keys = None
+        truth_map = _load_vcf_record_map(
+            Path(truth_vcf) if truth_vcf is not None else None,
+            bed_ivs,
+            paired_somatic=False,
+            bed_index=bed_index,
+        )
+        arm_a_map = _load_vcf_record_map(
+            Path(arm_a_vcf) if arm_a_vcf is not None else None,
+            bed_ivs,
+            paired_somatic=paired_somatic,
+            bed_index=bed_index,
+        )
+        arm_b_map = _load_vcf_record_map(
+            Path(arm_b_vcf) if arm_b_vcf is not None else None,
+            bed_ivs,
+            paired_somatic=paired_somatic,
+            bed_index=bed_index,
+        )
+
+        truth_keys = set(truth_map.keys())
+        a_pass = {k for k, v in arm_a_map.items() if v["is_pass"]}
+        b_pass = {k for k, v in arm_b_map.items() if v["is_pass"]}
+        primary_pass = b_pass if arm_b_vcf is not None else a_pass
+
+        if truth_vcf is not None:
+            fn_keys = truth_keys - primary_pass
+            fp_keys = primary_pass - truth_keys
+            imp_keys = ((b_pass & truth_keys) - a_pass) | ((a_pass - truth_keys) - b_pass)
+            reg_keys = ((a_pass & truth_keys) - b_pass) | ((b_pass - truth_keys) - a_pass)
+            tp_keys = primary_pass & truth_keys
+        elif is_wt_blank:
+            fn_keys = set()
+            fp_keys = a_pass | b_pass
+            imp_keys = a_pass - b_pass
+            reg_keys = b_pass - a_pass
+            tp_keys = set()
+        else:
+            fn_keys = set()
+            fp_keys = set()
+            imp_keys = b_pass - a_pass
+            reg_keys = a_pass - b_pass
+            tp_keys = a_pass & b_pass
+
+        all_candidate_keys: set[_LocusKey] = (
+            truth_keys | set(arm_a_map.keys()) | set(arm_b_map.keys()) | explicit_set
+        )
+        selected_keys = sorted(all_candidate_keys, key=lambda x: (x[0], x[1], x[2], x[3]))
 
     with pysam.AlignmentFile(str(aln_p), open_mode, **open_kwargs) as af:
         for key in selected_keys:
@@ -626,14 +1193,22 @@ def extract_unit_forensics_and_minibam(
             )
         )
 
-        with pysam.AlignmentFile(str(minibam_path), "wb", header=af.header) as out_bam:
-            for read in extracted_records:
-                out_bam.write(read)
+        tmp_minibam = minibam_path.with_name(
+            f".{minibam_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}.bam"
+        )
+        try:
+            with pysam.AlignmentFile(str(tmp_minibam), "wb", header=af.header) as out_bam:
+                for read in extracted_records:
+                    out_bam.write(read)
+            pysam.index(str(tmp_minibam))
+            minibam_bai_path = Path(f"{minibam_path}.bai")
+            os.replace(tmp_minibam, minibam_path)
+            os.replace(Path(f"{tmp_minibam}.bai"), minibam_bai_path)
+        finally:
+            tmp_minibam.unlink(missing_ok=True)
+            Path(f"{tmp_minibam}.bai").unlink(missing_ok=True)
 
-    pysam.index(str(minibam_path))
-    minibam_bai_path = Path(f"{minibam_path}.bai")
-
-    # Write ZSTD-compressed Forensics Parquet
+    # Write ZSTD-compressed Forensics Parquet atomically
     parquet_path = out_p / f"{dataset_id}.{item_id}.{arm_id}.forensics.parquet"
     cols_dict: dict[str, list[Any]] = {field.name: [] for field in FORENSICS_PARQUET_SCHEMA}
     for rec in records:
@@ -641,7 +1216,14 @@ def extract_unit_forensics_and_minibam(
             cols_dict[field.name].append(rec.get(field.name))
 
     table = pa.Table.from_pydict(cols_dict, schema=FORENSICS_PARQUET_SCHEMA)
-    pq.write_table(table, parquet_path, compression="zstd")
+    tmp_pq = parquet_path.with_name(
+        f".{parquet_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    )
+    try:
+        pq.write_table(table, tmp_pq, compression="zstd")
+        os.replace(tmp_pq, parquet_path)
+    finally:
+        tmp_pq.unlink(missing_ok=True)
 
     return ForensicsExtractResult(
         dataset_id=dataset_id,

@@ -548,3 +548,344 @@ def test_forensics_bed_index_exact_boundaries_and_log_scaling() -> None:
     assert elapsed < 1.0, f"BED index lookup regressed to linear scan ({elapsed:.2f}s for 100k queries)"
 
 
+def test_forensics_extractor_wgs_streaming_parity_and_bounded_memory_on_massive_raw_vcf(
+    media_tmp_dir: pathlib.Path,
+) -> None:
+    """
+    Regression test for w09_p9 (P9 Ultima 157x/160x WGS) OOM (exit_code=137):
+    - On > 60 Mb WGS territory with tens of thousands of unfiltered non-PASS homopolymer
+      candidates in `arm_b_vcf`, `extract_unit_forensics_and_minibam` streams candidates in
+      bounded memory (never loading all raw non-PASS records into an O(N_vcf) dict).
+    - Preserves exact Arm_B-over-Arm_A precedence (e.g. shared locus where Arm_B has VD=1,
+      AF=0.002 overrides Arm_A VD=5, AF=0.25 and is dropped), Arm_A-only Tier-3 fallback,
+      `arm_a_filter` propagation onto selected Arm_B loci, exact `dropped_by_wgs_cap`, and
+      atomic Parquet / mini-BAM emission (zero leftover `.tmp.` files).
+    """
+    import gzip
+    import tracemalloc
+
+    assert BAM_STRONGLOH_T.is_file() and FA_HG1K.is_file()
+    wgs_bed = media_tmp_dir / "wgs_ultima_stream.bed"
+    wgs_bed.write_text("21\t10000000\t48000000\twgs_21\n2\t1\t40000000\twgs_2\n", encoding="utf-8")
+
+    truth_vcf = _write_minimal_vcf(
+        media_tmp_dir / "stream_truth.vcf",
+        "21",
+        48129895,
+        [
+            ("21", 11004987, "T", "C", "PASS", "SNV", 20, 10, 0.50),  # REG (Tier 0)
+            ("21", 11023618, "T", "C", "PASS", "SNV", 20, 10, 0.50),  # IMP (Tier 1)
+            ("21", 11027188, "G", "C", "PASS", "SNV", 20, 10, 0.50),  # TP  (Tier 3)
+            ("21", 11005010, "A", "G", "PASS", "SNV", 20, 0, 0.0),    # FN  (Tier 2)
+        ],
+    )
+    arm_a_vcf = _write_minimal_vcf(
+        media_tmp_dir / "stream_arm_a.vcf",
+        "21",
+        48129895,
+        [
+            ("21", 11004987, "T", "C", "PASS", "SNV", 20, 10, 0.50),
+            ("21", 11023618, "T", "C", "v2", "SNV", 20, 10, 0.50),
+            ("21", 11027188, "G", "C", "PASS", "SNV", 20, 10, 0.50),
+            # Shared non-priority locus: Arm_A has VD=5, AF=0.25, but Arm_B has VD=1, AF=0.002 -> MUST DROP
+            ("21", 11006000, "A", "T", "q22.5", "SNV", 20, 5, 0.25),
+            # Arm_A-only qualifying Tier-3 locus (absent from Arm_B; lexicographically early on "21")
+            ("21", 11004100, "C", "G", "q22.5", "SNV", 40, 3, 0.075),
+            # Arm_A-only non-qualifying locus (VD=1, AF=0.002 -> MUST DROP)
+            ("21", 11004200, "G", "T", "f0.01", "SNV", 500, 1, 0.002),
+        ],
+    )
+
+    arm_b_gz = media_tmp_dir / "stream_arm_b.vcf.gz"
+    n_noise_drop = 28_000
+    n_noise_tier3 = 2_000
+    with gzip.open(arm_b_gz, "wt", encoding="utf-8") as fh:
+        fh.write(
+            "##fileformat=VCFv4.2\n"
+            "##contig=<ID=21,length=48129895>\n"
+            "##contig=<ID=2,length=242193529>\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n"
+        )
+        fh.write("21\t11004987\t.\tT\tC\t60\tv2\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        fh.write("21\t11023618\t.\tT\tC\t60\tPASS\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        fh.write("21\t11027188\t.\tG\tC\t60\tPASS\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        fh.write("21\t11033264\t.\tT\tTA\t60\tPASS\tTYPE=Insertion;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        # Shared with Arm_A, overriding Arm_A's VD=5 with VD=1, AF=0.002 -> dropped!
+        fh.write("21\t11006000\t.\tA\tT\t15\tf0.01\tTYPE=SNV;DP=500;VD=1;AF=0.002000\tGT:DP:VD:AF\t0/1:500:1:0.002000\n")
+        for idx in range(n_noise_drop):
+            pos = 12_000_000 + idx * 2
+            fh.write(
+                f"21\t{pos}\t.\tA\tAA\t10\tf0.01\tTYPE=Insertion;DP=500;VD=1;AF=0.002000\tGT:DP:VD:AF\t0/1:500:1:0.002000\n"
+            )
+        # Qualifying Tier-3 raw candidates across "21" (later positions) and "2" ("2" < "21" lexicographically!)
+        for idx in range(n_noise_tier3):
+            chrom = "2" if idx == n_noise_tier3 - 1 else "21"
+            pos = 50_000 if chrom == "2" else (30_000_000 + idx * 5)
+            fh.write(
+                f"{chrom}\t{pos}\t.\tC\tT\t25\tq22.5\tTYPE=SNV;DP=160;VD=3;AF=0.018750\tGT:DP:VD:AF\t0/1:160:3:0.018750\n"
+            )
+
+    out_dir = media_tmp_dir / "forensics_wgs_stream"
+    tracemalloc.start()
+    try:
+        res = extract_unit_forensics_and_minibam(
+            alignment_path=BAM_STRONGLOH_T,
+            ref_fa=FA_HG1K,
+            eval_bed=wgs_bed,
+            out_dir=out_dir,
+            dataset_id="C11-D2",
+            item_id="P9_Ultima_stream",
+            arm_id="Arm_B1",
+            arm_a_vcf=arm_a_vcf,
+            arm_b_vcf=arm_b_gz,
+            truth_vcf=truth_vcf,
+            explicit_loci=[("21", 11004500, "G", "A")],
+            flank_bp=50,
+            wgs_max_pileup_loci=8,
+            wgs_max_minibam_windows=4,
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 20 * 1024 * 1024, f"WGS forensics peak heap too high: {peak_bytes} B"
+    assert not list(out_dir.glob("*.tmp.*"))
+    assert res.wgs_cap_applied is True
+    assert res.loci_total == 8
+
+    # Total unique candidate keys:
+    # 5 priority keys (1 explicit + 1 REG + 1 IMP + 1 FP + 1 FN)
+    # + 28,002 non-qualifying keys (28,000 noise + shared 11006000 + Arm_A-only 11004200)
+    # + 2,002 qualifying Tier-3 keys (TP 11027188 + Arm_A-only 11004100 + 2,000 Tier-3 noise)
+    # = 30,009 total unique candidate keys -> 8 kept => 30,001 dropped_by_wgs_cap!
+    assert res.dropped_by_wgs_cap == 30_001
+
+    by_key = {(r["chrom"], int(r["pos"])): r for r in res.records}
+    # All 5 priority loci retained
+    assert ("21", 11004500) in by_key
+    assert by_key[("21", 11004987)]["is_reg"] is True
+    assert by_key[("21", 11004987)]["arm_a_filter"] == "PASS"
+    assert by_key[("21", 11004987)]["arm_b_filter"] == "v2"
+    assert by_key[("21", 11023618)]["is_imp"] is True
+    assert by_key[("21", 11023618)]["arm_a_filter"] == "v2"
+    assert by_key[("21", 11033264)]["is_fp"] is True
+    assert by_key[("21", 11005010)]["is_fn"] is True
+    # Shared 11006000 MUST NOT survive (Arm_B VD=1 overrode Arm_A VD=5)
+    assert ("21", 11006000) not in by_key
+    # Top 3 lexicographically smallest Tier-3 loci: ("2", 50000) < ("21", 11004100) [from Arm_A!] < ("21", 11027188) [TP]
+    assert ("2", 50000) in by_key
+    assert ("21", 11004100) in by_key and by_key[("21", 11004100)]["arm_a_filter"] == "q22.5"
+    assert ("21", 11027188) in by_key and by_key[("21", 11027188)]["locus_class"] == "TP"
+
+
+def test_forensics_extractor_tabix_lockstep_large_arm_a_and_b_shortcircuit_and_dup_collapse(
+    media_tmp_dir: pathlib.Path,
+) -> None:
+    """
+    Regression test for 22-autosome Arm_A + Arm_B tabix lockstep streaming & duplicate-key parity:
+    - When both `arm_a_vcf` and `arm_b_vcf` are BGZF + tabix-indexed (`.vcf.gz` + `.tbi`),
+      `_select_wgs_forensics_loci_streaming` merges `(chrom, pos1)` in lockstep via
+      `pysam.TabixFile` in O(alleles at 1 pos) memory (`tracemalloc < 20 MiB` across
+      20,000+ Arm_A rows + 25,000+ Arm_B rows).
+    - Collapses adjacent duplicate `(chrom, pos1, ref, alt)` lines with last-wins semantics
+      (both in tabix lockstep and unindexed plain-VCF paths) without double-counting
+      `dropped_by_wgs_cap` or `tier3_qualifying_count`.
+    - Short-circuits `_parse_vcf_record_dict` on all non-priority keys when `need_tier3 == 0`
+      (`len(ranked_priority) >= wgs_max_pileup_loci`), while preserving exact `dropped_by_wgs_cap`.
+    """
+    import tracemalloc
+    from unittest import mock
+
+    import lib.forensics_extractor as fext
+
+    assert BAM_STRONGLOH_T.is_file() and FA_HG1K.is_file()
+    wgs_bed = media_tmp_dir / "wgs_tabix_lockstep.bed"
+    wgs_bed.write_text("21\t10000000\t48000000\twgs_21\n2\t1\t40000000\twgs_2\n", encoding="utf-8")
+
+    truth_plain = _write_minimal_vcf(
+        media_tmp_dir / "tbx_truth.vcf",
+        "21",
+        48129895,
+        [
+            ("21", 11004987, "T", "C", "PASS", "SNV", 20, 10, 0.50),  # REG (Tier 0)
+            ("21", 11005010, "A", "G", "PASS", "SNV", 20, 0, 0.0),    # FN  (Tier 2)
+            ("21", 11023618, "T", "C", "PASS", "SNV", 20, 10, 0.50),  # IMP (Tier 1)
+            ("21", 11027188, "G", "C", "PASS", "SNV", 20, 10, 0.50),  # TP  (Tier 3)
+        ],
+    )
+    truth_gz = pathlib.Path(pysam.tabix_index(str(truth_plain), preset="vcf", force=True))
+
+    hdr = (
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=2,length=242193529>\n"
+        "##contig=<ID=21,length=48129895>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE\n"
+    )
+
+    arm_a_plain = media_tmp_dir / "tbx_arm_a.vcf"
+    n_arm_a_noise = 20_000
+    with open(arm_a_plain, "w", encoding="utf-8") as fh:
+        fh.write(hdr)
+        # Contig "2" sorted ascending
+        for idx in range(n_arm_a_noise):
+            pos = 100_000 + idx * 3
+            fh.write(
+                f"2\t{pos}\t.\tA\tG\t12\tf0.01\tTYPE=SNV;DP=500;VD=1;AF=0.002000\tGT:DP:VD:AF\t0/1:500:1:0.002000\n"
+            )
+        # Contig "21" sorted ascending
+        fh.write("21\t11004100\t.\tC\tG\t28\tq22.5\tTYPE=SNV;DP=40;VD=3;AF=0.075000\tGT:DP:VD:AF\t0/1:40:3:0.075000\n")
+        # Shared Tier-3 locus kept by Arm_B (Arm_A filter "p8" MUST propagate to Arm_B record!)
+        fh.write("21\t11004150\t.\tT\tA\t22\tp8\tTYPE=SNV;DP=50;VD=1;AF=0.020000\tGT:DP:VD:AF\t0/1:50:1:0.020000\n")
+        fh.write("21\t11004987\t.\tT\tC\t60\tPASS\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        # Shared non-priority locus where Arm_A has VD=5, AF=0.25, overridden by Arm_B VD=1, AF=0.002 -> DROP
+        fh.write("21\t11006000\t.\tA\tT\t30\tq22.5\tTYPE=SNV;DP=20;VD=5;AF=0.250000\tGT:DP:VD:AF\t0/1:20:5:0.250000\n")
+        fh.write("21\t11023618\t.\tT\tC\t60\tv2\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        fh.write("21\t11027188\t.\tG\tC\t60\tPASS\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+
+    arm_b_plain = media_tmp_dir / "tbx_arm_b.vcf"
+    n_arm_b_shared_noise = 5_000
+    n_arm_b_only_drop = 18_000
+    n_arm_b_only_tier3 = 2_000
+    with open(arm_b_plain, "w", encoding="utf-8") as fh:
+        fh.write(hdr)
+        # Contig "2" sorted ascending: 1 early Tier-3 hit at 50000 + 5000 shared with Arm_A
+        fh.write("2\t50000\t.\tC\tT\t25\tq22.5\tTYPE=SNV;DP=160;VD=3;AF=0.018750\tGT:DP:VD:AF\t0/1:160:3:0.018750\n")
+        for idx in range(n_arm_b_shared_noise):
+            pos = 100_000 + idx * 3
+            fh.write(
+                f"2\t{pos}\t.\tA\tG\t11\tf0.01\tTYPE=SNV;DP=500;VD=1;AF=0.002000\tGT:DP:VD:AF\t0/1:500:1:0.002000\n"
+            )
+        # Contig "21" sorted ascending (including adjacent duplicate keys testing last-wins collapse!)
+        # Shared 11004150: first duplicate line VD=1/AF=0.002, second duplicate line VD=4/AF=0.08 -> last-wins KEEP!
+        fh.write("21\t11004150\t.\tT\tA\t10\tf0.01\tTYPE=SNV;DP=500;VD=1;AF=0.002000\tGT:DP:VD:AF\t0/1:500:1:0.002000\n")
+        fh.write("21\t11004150\t.\tT\tA\t35\tq22.5\tTYPE=SNV;DP=50;VD=4;AF=0.080000\tGT:DP:VD:AF\t0/1:50:4:0.080000\n")
+        fh.write("21\t11004987\t.\tT\tC\t60\tv2\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        # Shared 11006000: first duplicate line VD=6, second duplicate line VD=1/AF=0.002 -> last-wins DROP!
+        fh.write("21\t11006000\t.\tA\tT\t40\tq22.5\tTYPE=SNV;DP=20;VD=6;AF=0.300000\tGT:DP:VD:AF\t0/1:20:6:0.300000\n")
+        fh.write("21\t11006000\t.\tA\tT\t15\tf0.01\tTYPE=SNV;DP=500;VD=1;AF=0.002000\tGT:DP:VD:AF\t0/1:500:1:0.002000\n")
+        fh.write("21\t11023618\t.\tT\tC\t60\tPASS\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        fh.write("21\t11027188\t.\tG\tC\t60\tPASS\tTYPE=SNV;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        fh.write("21\t11033264\t.\tT\tTA\t60\tPASS\tTYPE=Insertion;DP=20;VD=10;AF=0.500000\tGT:DP:VD:AF\t0/1:20:10:0.500000\n")
+        for idx in range(n_arm_b_only_drop):
+            pos = 12_000_000 + idx * 2
+            fh.write(
+                f"21\t{pos}\t.\tA\tAA\t10\tf0.01\tTYPE=Insertion;DP=500;VD=1;AF=0.002000\tGT:DP:VD:AF\t0/1:500:1:0.002000\n"
+            )
+        for idx in range(n_arm_b_only_tier3):
+            pos = 30_000_000 + idx * 5
+            fh.write(
+                f"21\t{pos}\t.\tC\tT\t25\tq22.5\tTYPE=SNV;DP=160;VD=3;AF=0.018750\tGT:DP:VD:AF\t0/1:160:3:0.018750\n"
+            )
+
+    # Save unindexed plain copies before tabix_index compresses in-place to verify plain-VCF dup parity too
+    plain_b_copy = media_tmp_dir / "plain_dup_b.vcf"
+    shutil.copy2(arm_b_plain, plain_b_copy)
+
+    arm_a_gz = pathlib.Path(pysam.tabix_index(str(arm_a_plain), preset="vcf", force=True))
+    arm_b_gz = pathlib.Path(pysam.tabix_index(str(arm_b_plain), preset="vcf", force=True))
+    assert pathlib.Path(f"{arm_a_gz}.tbi").is_file()
+    assert pathlib.Path(f"{arm_b_gz}.tbi").is_file()
+
+    # Total unique candidate keys across Truth U Arm_A U Arm_B U explicit:
+    # - 5 priority keys: explicit (21:11004500), REG (21:11004987), IMP (21:11023618), FP (21:11033264), FN (21:11005010)
+    # - Contig "2": 1 Tier-3 (2:50000) + 20,000 Arm_A noise (of which 5,000 shared with Arm_B -> counted ONCE!) = 20,001
+    # - Contig "21" non-priority:
+    #   * 11004100 (Arm_A-only Tier-3)
+    #   * 11004150 (shared, Arm_B last-wins VD=4 Tier-3)
+    #   * 11006000 (shared, Arm_B last-wins VD=1 DROP)
+    #   * 11027188 (TP Tier-3)
+    #   * 18,000 Arm_B-only drop + 2,000 Arm_B-only Tier-3 = 20,004
+    # Total unique candidate keys = 5 + 20,001 + 20,004 = 40,010!
+    total_unique_keys = 40_010
+
+    # 1. need_tier3 > 0 (`wgs_max_pileup_loci=8` -> 5 priority + 3 smallest Tier-3 = 8 kept)
+    out_t3 = media_tmp_dir / "tabix_lockstep_tier3"
+    tracemalloc.start()
+    try:
+        res_t3 = extract_unit_forensics_and_minibam(
+            alignment_path=BAM_STRONGLOH_T,
+            ref_fa=FA_HG1K,
+            eval_bed=wgs_bed,
+            out_dir=out_t3,
+            dataset_id="C03-D1",
+            item_id="Tabix_Lockstep_T3",
+            arm_id="Arm_B2",
+            arm_a_vcf=arm_a_gz,
+            arm_b_vcf=arm_b_gz,
+            truth_vcf=truth_gz,
+            explicit_loci=[("21", 11004500, "G", "A")],
+            flank_bp=50,
+            wgs_max_pileup_loci=8,
+            wgs_max_minibam_windows=4,
+        )
+        _, peak_t3 = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_t3 < 20 * 1024 * 1024, f"Tabix lockstep peak heap exceeded 20 MiB: {peak_t3} B"
+    assert res_t3.loci_total == 8
+    assert res_t3.dropped_by_wgs_cap == total_unique_keys - 8
+
+    by_key_t3 = {(r["chrom"], int(r["pos"])): r for r in res_t3.records}
+    assert ("21", 11006000) not in by_key_t3  # last-wins VD=1 dropped despite dup VD=6 & Arm_A VD=5
+    # 3 smallest Tier-3 keys: ("2", 50000), ("21", 11004100), ("21", 11004150) [beats ("21", 11027188)!]
+    assert ("2", 50000) in by_key_t3
+    assert ("21", 11004100) in by_key_t3 and by_key_t3[("21", 11004100)]["arm_a_filter"] == "q22.5"
+    assert ("21", 11004150) in by_key_t3
+    assert by_key_t3[("21", 11004150)]["vd"] == 4
+    assert by_key_t3[("21", 11004150)]["arm_b_filter"] == "q22.5"
+    assert by_key_t3[("21", 11004150)]["arm_a_filter"] == "p8"
+
+    # 2. need_tier3 == 0 (`wgs_max_pileup_loci=3` <= 5 priority keys): short-circuits _parse_vcf_record_dict!
+    with mock.patch.object(
+        fext,
+        "_parse_vcf_record_dict",
+        wraps=fext._parse_vcf_record_dict,
+    ) as spy_parse:
+        res_sc = extract_unit_forensics_and_minibam(
+            alignment_path=BAM_STRONGLOH_T,
+            ref_fa=FA_HG1K,
+            eval_bed=wgs_bed,
+            out_dir=media_tmp_dir / "tabix_lockstep_shortcircuit",
+            dataset_id="C03-D1",
+            item_id="Tabix_Lockstep_SC",
+            arm_id="Arm_B2",
+            arm_a_vcf=arm_a_gz,
+            arm_b_vcf=arm_b_gz,
+            truth_vcf=truth_gz,
+            explicit_loci=[("21", 11004500, "G", "A")],
+            flank_bp=50,
+            wgs_max_pileup_loci=3,
+            wgs_max_minibam_windows=2,
+        )
+    assert res_sc.loci_total == 3
+    assert res_sc.dropped_by_wgs_cap == total_unique_keys - 3
+    # Non-priority 40,005 keys skipped _parse_vcf_record_dict completely!
+    assert spy_parse.call_count <= 12, f"Expected <=12 record parses on need_tier3==0, got {spy_parse.call_count}"
+
+    # 3. Single-VCF plain unindexed path also collapses adjacent duplicates identically to _load_vcf_record_map
+    oracle_b_map = fext._load_vcf_record_map(
+        plain_b_copy,
+        fext._CONFUSION_RATCHET.parse_bed_intervals(wgs_bed),
+    )
+    res_plain = extract_unit_forensics_and_minibam(
+        alignment_path=BAM_STRONGLOH_T,
+        ref_fa=FA_HG1K,
+        eval_bed=wgs_bed,
+        out_dir=media_tmp_dir / "plain_single_dup",
+        dataset_id="C03-D1",
+        item_id="Plain_Single_Dup",
+        arm_id="Arm_B2",
+        arm_a_vcf=None,
+        arm_b_vcf=plain_b_copy,
+        truth_vcf=None,
+        flank_bp=50,
+        wgs_max_pileup_loci=5,
+        wgs_max_minibam_windows=2,
+    )
+    assert res_plain.loci_total == 5
+    assert res_plain.dropped_by_wgs_cap == len(oracle_b_map) - 5
+
+
+
+
