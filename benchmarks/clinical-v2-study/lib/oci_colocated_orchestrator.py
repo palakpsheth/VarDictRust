@@ -75,6 +75,7 @@ from lib.caller_arms import (  # noqa: E402
     HS37D5_STRATUM_3_CONTIGS,
     PRIMARY_CANONICAL_CONTIGS,
     WGS_LIBRARY_PREPS,
+    _extract_bam_spec_paths,
     _read_fai_lengths,
     _resolve_bed_path,
     _resolve_item_alignment_path,
@@ -82,6 +83,7 @@ from lib.caller_arms import (  # noqa: E402
     build_arm_invocations,
     discover_nonempty_idxstats_contigs,
     get_contig_spans_for_ref,
+    harmonize_bed_for_reference,
     is_grch37_ref,
     resolve_run_layout,
     seed_baseline_summaries,
@@ -1415,12 +1417,44 @@ def _resolve_gate_g_bin_path(gate_g_info: Mapping[str, Any] | None, study_root: 
     return None
 
 
+def _harmonize_eval_bed_for_reference(
+    eval_bed: Path,
+    *,
+    ref_fasta_path: Path,
+    ref_fasta_id: str,
+    study_root: Path,
+) -> Path:
+    """
+    Harmonize an evaluation BED against `<ref_fasta_path>.fai` (stripping contigs such as
+    GRCh38 `*_alt` scaffolds absent from no-alt `GRCh38.d1.vd1`). When running against a
+    truncated subset `.fai` in unit tests (e.g. 7-contig `hg19.fa.fai`), preserve canonical
+    primary contigs matching `ref_fasta_id` so synthetic WGS stratum tests keep `chr21`/`chr22`.
+    """
+    fai_lens = _read_fai_lengths(ref_fasta_path)
+    if not fai_lens:
+        return eval_bed
+    prim_for_ref = (
+        frozenset(HS37D5_PRIMARY_CONTIGS)
+        if is_grch37_ref(ref_fasta_id)
+        else frozenset(GRCH38_PRIMARY_CONTIGS)
+    )
+    extra_primary = frozenset() if prim_for_ref.issubset(fai_lens) else prim_for_ref
+    return harmonize_bed_for_reference(
+        eval_bed,
+        fasta_path=ref_fasta_path,
+        study_root=study_root,
+        extra_allowed_contigs=extra_primary,
+    )
+
+
 def _resolve_unit_truth_and_eval_bed(
     cohort: CohortRow,
     unit_item: Mapping[str, Any],
     prestage_dir: Path,
     ref_fasta_id: str,
     study_root: Path,
+    *,
+    ref_fasta_path: Path | None = None,
 ) -> tuple[Path | None, Path | None]:
     """
     Resolve truth VCF and evaluation BED for a unit, defaulting eval_bed to:
@@ -1567,6 +1601,14 @@ def _resolve_unit_truth_and_eval_bed(
         eval_bed = item_bed
     else:
         eval_bed = study_root / "tmp" / "eval_beds" / f"{ref_fasta_id}.autosomes.bed"
+
+    if ref_fasta_path is not None and eval_bed is not None and eval_bed.is_file():
+        eval_bed = _harmonize_eval_bed_for_reference(
+            eval_bed,
+            ref_fasta_path=ref_fasta_path,
+            ref_fasta_id=ref_fasta_id,
+            study_root=study_root,
+        )
 
     return truth_vcf, eval_bed
 
@@ -1757,10 +1799,12 @@ def _cached_filter_target_bed_to_contigs(
     if not norm_ctgs or not base_bed.is_file():
         return base_bed
     prim_all = set(GRCH38_PRIMARY_CONTIGS) | set(HS37D5_PRIMARY_CONTIGS)
-    if set(GRCH38_PRIMARY_CONTIGS).issubset(norm_ctgs) or set(HS37D5_PRIMARY_CONTIGS).issubset(norm_ctgs):
-        return base_bed
     if not any(c in prim_all for c in norm_ctgs):
         return Path("")
+    total_rows, by_chrom, ordered_chroms = _load_parsed_bed_lines_by_chrom(base_bed)
+    exact_set = set(norm_ctgs)
+    if ordered_chroms and all(c in exact_set for c in ordered_chroms):
+        return base_bed
     sha10 = hashlib.sha256(",".join(norm_ctgs).encode("utf-8")).hexdigest()[:10]
     dst = study_root / "tmp" / "non_wgs_target_beds" / f"{base_bed.stem}.{sha10}.bed"
     cache_key = (str(dst), norm_ctgs)
@@ -1771,8 +1815,6 @@ def _cached_filter_target_bed_to_contigs(
         _FILTERED_TARGET_BED_CACHE[cache_key] = dst
         return dst
 
-    total_rows, by_chrom, ordered_chroms = _load_parsed_bed_lines_by_chrom(base_bed)
-    exact_set = set(norm_ctgs)
     toggled_set = exact_set | {(c[3:] if c.startswith("chr") else f"chr{c}") for c in exact_set}
     exact_chunks = [by_chrom[c] for c in ordered_chroms if c in exact_set]
     chosen_chunks = exact_chunks if exact_chunks else [by_chrom[c] for c in ordered_chroms if c in toggled_set]
@@ -1811,36 +1853,55 @@ def _resolve_non_wgs_calling_target(
     enriched = dict(item)
     if cohort.library_prep in WGS_LIBRARY_PREPS:
         return enriched
-    if enriched.get("bed_path") or str(enriched.get("region") or "").strip():
+
+    aln_p = _resolve_item_alignment_path(enriched, prestage_dir)
+    ref_id = str(enriched.get("ref_fasta_id") or (cohort.ref_fasta_ids[0] if cohort.ref_fasta_ids else "GRCh38.d1.vd1"))
+    ref_cfg = remapped_refs.get(ref_id) or {}
+    ref_fa = Path(str(ref_cfg["fasta_path"])) if ref_cfg.get("fasta_path") else None
+
+    def _harmonize_bed_str(raw_bp: str | Path) -> str:
+        resolved_bp = _resolve_bed_path(str(raw_bp), prestage_dir)
+        if resolved_bp is None or not resolved_bp.is_file():
+            return str(raw_bp)
+        harmonized = harmonize_bed_for_reference(
+            resolved_bp,
+            fasta_path=ref_fa,
+            study_root=study_root,
+            alignment_paths=(aln_p,) if aln_p is not None else (),
+        )
+        return str(harmonized) if harmonized != resolved_bp else str(raw_bp)
+
+    if enriched.get("bed_path"):
+        enriched["bed_path"] = _harmonize_bed_str(str(enriched["bed_path"]))
+        return enriched
+    if str(enriched.get("region") or "").strip():
         return enriched
 
     ds = cohort.dataset_id
     iid = str(enriched.get("id") or "")
     dest_s = str(enriched.get("dest") or "")
-    aln_p = _resolve_item_alignment_path(enriched, prestage_dir)
     if aln_p is None:
         return enriched
 
     # Tier 1: Curated panel BEDs & exact target regions
     if ds == "C06-D4" and C06D4_MOESM10_BED.is_file():
-        enriched["bed_path"] = str(C06D4_MOESM10_BED)
+        enriched["bed_path"] = _harmonize_bed_str(C06D4_MOESM10_BED)
         return enriched
     if ds == "C06-D2" and _C06D2_HD829_BED.is_file():
-        enriched["bed_path"] = str(_C06D2_HD829_BED)
+        enriched["bed_path"] = _harmonize_bed_str(_C06D2_HD829_BED)
         return enriched
     if ds == "C07-D1" and _C07D1_HD780_BED.is_file():
-        enriched["bed_path"] = str(_C07D1_HD780_BED)
+        enriched["bed_path"] = _harmonize_bed_str(_C07D1_HD780_BED)
         return enriched
     if ds == "C08-D3":
         # Scope C08-D3 AML FLT3-ITD strictly to chr13 FLT3 exons unless non-canonical BAM/CRAM in test
-        ref_id_c08 = str(enriched.get("ref_fasta_id") or (cohort.ref_fasta_ids[0] if cohort.ref_fasta_ids else "GRCh38.d1.vd1"))
-        if not is_grch37_ref(ref_id_c08):
+        if not is_grch37_ref(ref_id):
             enriched["region"] = _C08D3_FLT3_REGION_GRCH38
             return enriched
     if ds == "C07-D2" and ("adaptor" in iid.lower() or "adaptor" in dest_s.lower()):
         adaptor_bed = prestage_dir / "static" / "truth" / "brca2_adaptor.bed"
         if adaptor_bed.is_file():
-            enriched["bed_path"] = str(adaptor_bed)
+            enriched["bed_path"] = _harmonize_bed_str(adaptor_bed)
         else:
             enriched["region"] = _BRCA2_ADAPTOR_REGION_GRCH38
         return enriched
@@ -1850,36 +1911,32 @@ def _resolve_non_wgs_calling_target(
     if ds == "C13-D2":
         idt_bed = prestage_dir / "static" / "truth" / "SEQC2_IDT_hg38.bed"
         if idt_bed.is_file():
-            enriched["bed_path"] = str(idt_bed)
+            enriched["bed_path"] = _harmonize_bed_str(idt_bed)
             return enriched
     if ds == "C13-D3":
         qgn_bed = prestage_dir / "static" / "truth" / "qiaseq_spe_grch38.amp8.bed"
         if qgn_bed.is_file():
-            enriched["bed_path"] = str(qgn_bed)
+            enriched["bed_path"] = _harmonize_bed_str(qgn_bed)
             return enriched
     if ds == "C13-D4" and ("ILM2" in iid or "ILM2" in dest_s):
         ilm_bed = prestage_dir / "static" / "truth" / "SEQC2_ILM_hg38.bed"
         if ilm_bed.is_file():
-            enriched["bed_path"] = str(ilm_bed)
+            enriched["bed_path"] = _harmonize_bed_str(ilm_bed)
             return enriched
     if ds == "HPC-5":
         if "ILM" in iid or "ILM" in dest_s:
             ilm_bed = prestage_dir / "static" / "truth" / "SEQC2_ILM_hg38.bed"
             if ilm_bed.is_file():
-                enriched["bed_path"] = str(ilm_bed)
+                enriched["bed_path"] = _harmonize_bed_str(ilm_bed)
                 return enriched
         elif "IDT" in iid or "IDT" in dest_s:
             idt_bed = prestage_dir / "static" / "truth" / "SEQC2_IDT_hg38.bed"
             if idt_bed.is_file():
-                enriched["bed_path"] = str(idt_bed)
+                enriched["bed_path"] = _harmonize_bed_str(idt_bed)
                 return enriched
 
     # Tier 2: Candidate exome/coding+driver BED (for non-CRISPR GRCh38 coding/panel/WES/RNA cohorts)
     #         narrowed strictly to `.crai`/`.bai` covered contigs, or covered-span BED / single `-R`
-    ref_id = str(enriched.get("ref_fasta_id") or (cohort.ref_fasta_ids[0] if cohort.ref_fasta_ids else "GRCh38.d1.vd1"))
-    ref_cfg = remapped_refs.get(ref_id) or {}
-    ref_fa = Path(str(ref_cfg["fasta_path"])) if ref_cfg.get("fasta_path") else None
-
     cand_base_bed: Path | None = None
     if ds in ("C04-D1", "C04-D2", "C14-D1", "C14-D2"):
         cand_p = prestage_dir / "static" / "truth" / "seqc2_hg38.exome_regions.bed"
@@ -1902,7 +1959,7 @@ def _resolve_non_wgs_calling_target(
         if cand_base_bed is not None:
             filtered_bed = _cached_filter_target_bed_to_contigs(cand_base_bed, covered_ctgs, study_root)
             if filtered_bed.name and filtered_bed.is_file():
-                enriched["bed_path"] = str(filtered_bed)
+                enriched["bed_path"] = _harmonize_bed_str(filtered_bed)
                 enriched["_auto_calling_bed"] = True
                 return enriched
         if len(covered_spans) == 1:
@@ -1914,12 +1971,12 @@ def _resolve_non_wgs_calling_target(
             covered_spans,
             study_root / "tmp" / "non_wgs_target_beds" / f"{ds}.{safe_id}.covered_spans.bed",
         )
-        enriched["bed_path"] = str(spans_bed)
+        enriched["bed_path"] = _harmonize_bed_str(spans_bed)
         enriched["_auto_calling_bed"] = True
         return enriched
 
     if cand_base_bed is not None:
-        enriched["bed_path"] = str(cand_base_bed)
+        enriched["bed_path"] = _harmonize_bed_str(cand_base_bed)
         enriched["_auto_calling_bed"] = True
     return enriched
 
@@ -2596,7 +2653,12 @@ def build_colocated_pod_execution_plan(
                     str(ref_cfg.get("fasta_path") or (prestage_dir / "static" / "ref" / "GRCh38.d1.vd1.fa"))
                 )
                 truth_vcf, eval_bed = _resolve_unit_truth_and_eval_bed(
-                    cohort, unit_item, prestage_dir, inv.ref_fasta_id, study_root
+                    cohort,
+                    unit_item,
+                    prestage_dir,
+                    inv.ref_fasta_id,
+                    study_root,
+                    ref_fasta_path=ref_fa,
                 )
                 is_wt_blank = (
                     "WT" in inv.item_id.upper()
@@ -2708,7 +2770,12 @@ def build_colocated_pod_execution_plan(
                     str(ref_cfg.get("fasta_path") or (prestage_dir / "static" / "ref" / "GRCh38.d1.vd1.fa"))
                 )
                 truth_vcf, eval_bed = _resolve_unit_truth_and_eval_bed(
-                    cohort, unit_item, prestage_dir, soc_inv.ref_fasta_id, study_root
+                    cohort,
+                    unit_item,
+                    prestage_dir,
+                    soc_inv.ref_fasta_id,
+                    study_root,
+                    ref_fasta_path=ref_fa,
                 )
                 eval_units_acc[ukey] = {
                     "claim_id": cohort.claim_id,
@@ -4039,9 +4106,14 @@ def _ensure_autosome_eval_bed(
     ref_fasta_id: str,
     study_root: Path,
 ) -> Path:
-    """Return existing `eval_bed`, or materialize an autosome BED from `<ref_fasta_path>.fai`."""
+    """Return existing `eval_bed` harmonized to `<ref_fasta_path>.fai`, or materialize an autosome BED."""
     if eval_bed is not None and eval_bed.is_file():
-        return eval_bed
+        return _harmonize_eval_bed_for_reference(
+            eval_bed,
+            ref_fasta_path=ref_fasta_path,
+            ref_fasta_id=ref_fasta_id,
+            study_root=study_root,
+        )
     dst = eval_bed if eval_bed is not None else (study_root / "tmp" / "eval_beds" / f"{ref_fasta_id}.autosomes.bed")
     dst.parent.mkdir(parents=True, exist_ok=True)
     fai_p = Path(f"{ref_fasta_path}.fai")
@@ -4697,6 +4769,52 @@ def _evaluate_and_extract_unit(
     }
 
 
+def _harmonize_invocation_bed_argv(
+    inv: ArmInvocation,
+    *,
+    study_root: Path,
+) -> list[str]:
+    """
+    Post-materialization safety pass right before executing a VarDictRust invocation:
+    when `inv.argv` targets a trailing BED file and `-G <fasta>` / `-b <bam_spec>` are
+    now staged on disk, harmonize the BED against both `<fasta>.fai` and every staged
+    BAM/CRAM `@SQ` header (O(1) cached no-op when already compatible).
+    """
+    argv = list(inv.argv)
+    if (
+        inv.mode in ("soc_local", "soc_published")
+        or len(argv) < 4
+        or argv[-1].startswith("-")
+        or not argv[-1].lower().endswith((".bed", ".bed.gz"))
+    ):
+        return argv
+    if any(t in ("-R", "--region") or t.startswith("--region=") for t in argv):
+        return argv
+    bed_p = Path(argv[-1])
+    if not bed_p.is_file():
+        return argv
+
+    fa_val: str | None = None
+    bam_val: str | None = None
+    for idx, tok in enumerate(argv[:-1]):
+        if tok in ("-G", "--reference") and idx + 1 < len(argv) - 1:
+            fa_val = argv[idx + 1]
+        elif tok in ("-b", "--bam") and idx + 1 < len(argv) - 1:
+            bam_val = argv[idx + 1]
+    if not fa_val and not bam_val:
+        return argv
+
+    harmonized = harmonize_bed_for_reference(
+        bed_p,
+        fasta_path=fa_val,
+        study_root=study_root,
+        alignment_paths=_extract_bam_spec_paths(bam_val or ""),
+    )
+    if harmonized != bed_p:
+        argv[-1] = str(harmonized)
+    return argv
+
+
 def run_pod_compute_and_harvest_live(
     plan: ColocatedPodExecutionPlan,
     *,
@@ -4833,7 +4951,8 @@ def run_pod_compute_and_harvest_live(
             }
             if shard_timeout is not None:
                 run_kwargs["timeout"] = shard_timeout
-            proc = subprocess.run(inv.argv, **run_kwargs)
+            eff_argv = _harmonize_invocation_bed_argv(inv, study_root=study_root)
+            proc = subprocess.run(eff_argv, **run_kwargs)
         except subprocess.TimeoutExpired:
             elapsed = round(max(0.0, time.monotonic() - t_arm0), 3)
             arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed

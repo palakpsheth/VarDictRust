@@ -1887,5 +1887,338 @@ def test_all_86_cohorts_every_generated_arm_complies_with_vardictrust_core_mode_
     assert expected_modes.issubset(seen_modes), f"Missing modes in audit: {expected_modes - seen_modes}"
 
 
+def test_c07d4_and_seqc2_bed_contig_harmonization_with_live_binary(
+    media_tmp_cache: pathlib.Path,
+) -> None:
+    """
+    Regression test for `w01_pilot` (`P2`) `C07-D4` (`Arm_A`) CRAM failure:
+    `Error: I/O: invalid reference sequence name` (`bam.rs:9537` / `bam.rs:3114`).
+    1. Verifies `harmonize_bed_for_reference` fast-path (clean BED untouched), GRCh38 `*_alt`
+       contig filtering, `chr`/no-`chr` and `chrM`/`MT` alias rewriting, `.bed.gz` support,
+       paired alignment `@SQ` intersection, and `require_nonempty=True` fail-closed guard.
+    2. Reproduces the exact `Error: I/O: invalid reference sequence name` failure against the
+       live `vardictrust` binary on a real CRAM 3.1 when passing raw `C07-D4` `*_alt` contigs,
+       then proves `build_arm_invocations` for `C07-D4` (`P2_C07D4_LBP_LL_T_1ng_vs_P2_C07D4_LBP_LL_N_10ng`)
+       auto-harmonizes the BED so `Arm_A`, `Arm_B1`, and `Arm_B2` all exit 0 with 0 exceptions.
+    """
+    import gzip
+    import shutil
+    import pysam
+    from lib.caller_arms import harmonize_bed_for_reference
+
+    assert READONLY_BIN.is_file(), f"Read-only VarDictRust binary missing: {READONLY_BIN}"
+    hg19_fa = REPO_ROOT / "VarDictJava" / "testdata" / "fastas" / "hg19.fa"
+    colo_bam = (
+        REPO_ROOT
+        / "VarDictJava"
+        / "src"
+        / "test"
+        / "resources"
+        / "com"
+        / "astrazeneca"
+        / "vardict"
+        / "integrationtests"
+        / "Colo829-18_S3-sort.bam"
+    )
+    assert hg19_fa.is_file() and colo_bam.is_file()
+
+    # 1. Unit contract checks on harmonize_bed_for_reference
+    fake_fa = media_tmp_cache / "prestage" / "static" / "ref" / "GRCh38.noalt.fa"
+    fake_fa.parent.mkdir(parents=True, exist_ok=True)
+    fake_fa.write_text(">chr1\nACGT\n", encoding="utf-8")
+    pathlib.Path(f"{fake_fa}.fai").write_text(
+        "chr1\t248956422\t6\t60\t61\n"
+        "chr22\t50818468\t250000000\t60\t61\n"
+        "chrM\t16569\t301000000\t60\t61\n",
+        encoding="utf-8",
+    )
+
+    clean_bed = media_tmp_cache / "tmp" / "clean.bed"
+    clean_bed.parent.mkdir(parents=True, exist_ok=True)
+    clean_bed.write_text("chr1\t100\t200\tTP53\nchr22\t300\t400\tCHEK2\n", encoding="utf-8")
+    assert (
+        harmonize_bed_for_reference(clean_bed, fasta_path=fake_fa, study_root=media_tmp_cache)
+        == clean_bed
+    )
+
+    # Alias rewriting (1 -> chr1, MT -> chrM) + dropping all 6 C07-D4 *_alt contigs (.bed.gz)
+    mixed_bed_gz = media_tmp_cache / "tmp" / "mixed_alt.bed.gz"
+    with gzip.open(mixed_bed_gz, "wt", encoding="utf-8") as gz:
+        gz.write("#header\n")
+        gz.write("1\t1000\t1200\tGENE1\n")
+        gz.write("MT\t100\t200\tMT_ND1\n")
+        for alt_ctg in (
+            "chr1_KI270766v1_alt",
+            "chr7_KI270803v1_alt",
+            "chr15_KI270850v1_alt",
+            "chr17_KI270909v1_alt",
+            "chr19_KI270938v1_alt",
+            "chr22_KI270879v1_alt",
+        ):
+            gz.write(f"{alt_ctg}\t100\t200\tALT_EXON\n")
+    harm_mixed = harmonize_bed_for_reference(
+        mixed_bed_gz, fasta_path=fake_fa, study_root=media_tmp_cache
+    )
+    assert harm_mixed != mixed_bed_gz and harm_mixed.is_file()
+    assert harm_mixed.read_text(encoding="utf-8").splitlines() == [
+        "chr1\t1000\t1200\tGENE1",
+        "chrM\t100\t200\tMT_ND1",
+    ]
+
+    # Fail-closed guard when require_nonempty=True and 0 contigs overlap
+    only_alt_bed = media_tmp_cache / "tmp" / "only_alt.bed"
+    only_alt_bed.write_text("chr22_KI270879v1_alt\t270300\t270497\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="0 intervals compatible"):
+        harmonize_bed_for_reference(
+            only_alt_bed,
+            fasta_path=fake_fa,
+            study_root=media_tmp_cache,
+            require_nonempty=True,
+        )
+
+    # 2. Live binary repro & fix on real CRAM 3.1 (built from Colo829-18_S3-sort.bam + hg19.fa)
+    cram_t = media_tmp_cache / "prestage" / "a1_cram" / "C07-D4_LBP_LL_T_1ng.exome.cram"
+    cram_n = media_tmp_cache / "prestage" / "a1_cram" / "C07-D4_LBP_LL_N_10ng.exome.cram"
+    cram_t.parent.mkdir(parents=True, exist_ok=True)
+    with pysam.AlignmentFile(str(colo_bam), "rb") as src_bam:
+        hdr = src_bam.header.to_dict()
+        # Keep only chr1 @SQ so we also exercise strict @SQ subset intersection vs hg19.fa.fai (7 contigs)
+        hdr["SQ"] = [sq for sq in hdr.get("SQ", []) if sq.get("SN") == "chr1"]
+        with pysam.AlignmentFile(
+            str(cram_t), "wc", header=hdr, reference_filename=str(hg19_fa)
+        ) as dst_cram:
+            for read in src_bam.fetch("chr1", 755900, 756200):
+                read.reference_id = 0
+                if read.next_reference_id not in (-1, 0):
+                    read.next_reference_id = -1
+                    read.next_reference_start = -1
+                dst_cram.write(read)
+    pysam.index(str(cram_t))
+    shutil.copy2(cram_t, cram_n)
+    shutil.copy2(pathlib.Path(f"{cram_t}.crai"), pathlib.Path(f"{cram_n}.crai"))
+
+    c07d4_raw_bed = media_tmp_cache / "prestage" / "static" / "truth" / "seqc2_hg38.exome_regions.bed"
+    c07d4_raw_bed.parent.mkdir(parents=True, exist_ok=True)
+    c07d4_raw_bed.write_text(
+        "chr1\t755917\t756117\n"
+        "chr7\t1000\t1200\n"
+        "chr1_KI270766v1_alt\t1658\t1778\n"
+        "chr7_KI270803v1_alt\t364474\t364832\n"
+        "chr15_KI270850v1_alt\t1000\t1200\n"
+        "chr17_KI270909v1_alt\t1000\t1200\n"
+        "chr19_KI270938v1_alt\t1000\t1200\n"
+        "chr22_KI270879v1_alt\t270300\t270497\n",
+        encoding="utf-8",
+    )
+
+    # Raw BED on paired CRAM reproduces exact w01_pilot stderr
+    raw_out = media_tmp_cache / "tmp" / "c07d4_raw.vcf.gz"
+    raw_st = media_tmp_cache / "tmp" / "c07d4_raw.stats.json"
+    bad_proc = subprocess.run(
+        [
+            str(READONLY_BIN),
+            "-G",
+            str(hg19_fa),
+            "-b",
+            f"{cram_t}|{cram_n}",
+            "-N",
+            "TUMOR|NORMAL",
+            "--compat=vardictjava",
+            "-c",
+            "1",
+            "-S",
+            "2",
+            "-E",
+            "3",
+            "-g",
+            "4",
+            "-z",
+            "--output",
+            str(raw_out),
+            "--stats-json",
+            str(raw_st),
+            "--tbi",
+            str(c07d4_raw_bed),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode == 1
+    assert "invalid reference sequence name" in bad_proc.stderr
+
+    # build_arm_invocations for C07-D4 auto-harmonizes against hg19.fa.fai & paired CRAM @SQ (chr1 only!)
+    rows = {r.dataset_id: r for r in load_claims_matrix(MATRIX_PATH)}
+    c07d4_items = [
+        {
+            "id": "P2_C07D4_LBP_LL_T_1ng",
+            "pod_id": "P2",
+            "dataset_id": "C07-D4",
+            "ref_fasta_id": "GRCh38.d1.vd1",
+            "dest": "a1_cram/C07-D4_LBP_LL_T_1ng.exome.cram",
+            "bed_path": "static/truth/seqc2_hg38.exome_regions.bed",
+        },
+        {
+            "id": "P2_C07D4_LBP_LL_N_10ng",
+            "pod_id": "P2",
+            "dataset_id": "C07-D4",
+            "ref_fasta_id": "GRCh38.d1.vd1",
+            "dest": "a1_cram/C07-D4_LBP_LL_N_10ng.exome.cram",
+            "bed_path": "static/truth/seqc2_hg38.exome_regions.bed",
+        },
+    ]
+    invs = build_arm_invocations(
+        rows["C07-D4"],
+        c07d4_items,
+        READONLY_BIN,
+        media_tmp_cache,
+        {"GRCh38.d1.vd1": {"fasta_path": str(hg19_fa)}},
+        include_subarms=False,
+        arms_filter=("Arm_A", "Arm_B1", "Arm_B2"),
+    )
+    assert {i.arm_id for i in invs} == {"Arm_A", "Arm_B1", "Arm_B2"}
+    for inv in invs:
+        bed_used = pathlib.Path(inv.argv[-1])
+        assert bed_used != c07d4_raw_bed and bed_used.is_file()
+        # Both *_alt contigs (missing from .fai) AND chr7 (missing from CRAM @SQ) were stripped!
+        assert bed_used.read_text(encoding="utf-8").splitlines() == ["chr1\t755917\t756117"]
+        inv.out_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        ok_proc = subprocess.run(inv.argv, capture_output=True, text=True, check=False)
+        assert ok_proc.returncode == 0, f"C07-D4 {inv.arm_id} failed: {ok_proc.stderr}"
+        assert json.loads(inv.stats_json_path.read_text(encoding="utf-8"))["exceptions_caught"] == 0
+
+
+def test_all_p1_to_p10b_cohorts_bed_and_region_contig_compatibility_against_ref_fai(
+    media_tmp_cache: pathlib.Path,
+    live_manifest: dict,
+) -> None:
+    """
+    Exhaustive `P1..P10b` contig-compatibility audit across ALL 16 compute pods and 86 cohorts:
+    every calling BED, Arm_SoC BED, `-R` region shard, and `EvaluationUnitSpec.eval_bed` built by
+    `build_colocated_pod_execution_plan` must reference ONLY contigs present in its assigned
+    reference `.fai` (catching all `*_alt` / `GRCh38` vs `hs37d5` mismatches across `C07-D4`,
+    `C07-D3`, `C18-D2`, `C04-D1`, `C04-D2`, `C14-D1`, `C14-D2`, and every remaining cohort).
+    """
+    from lib.oci_colocated_orchestrator import (
+        ALL_COMPUTE_PODS,
+        _remap_and_sanitize_oci_references,
+        build_colocated_pod_execution_plan,
+    )
+
+    staged_prestage = STUDY_CACHE_DIR / "prestage"
+    if not (staged_prestage / "static" / "ref" / "GRCh38.d1.vd1.fa.fai").is_file():
+        pytest.skip("Staged reference .fai files not present under STUDY_CACHE_DIR")
+
+    # Symlink read-only prestage inside media_tmp_cache so zero files are written to STUDY_CACHE_DIR
+    audit_cache = media_tmp_cache / "p1_p10b_contig_audit"
+    audit_cache.mkdir(parents=True, exist_ok=True)
+    (audit_cache / "prestage").symlink_to(staged_prestage)
+
+    refs = _remap_and_sanitize_oci_references(live_manifest["references"], audit_cache / "prestage")
+    fai_by_ref: dict[str, dict[str, int]] = {}
+    for ref_id, cfg in refs.items():
+        fai_p = pathlib.Path(f"{cfg['fasta_path']}.fai")
+        assert fai_p.is_file(), f"Missing .fai for {ref_id}: {fai_p}"
+        fai_by_ref[ref_id] = {
+            parts[0]: int(parts[1])
+            for raw in fai_p.read_text(encoding="utf-8").splitlines()
+            if len(parts := raw.split("\t")) >= 2 and parts[1].isdigit()
+        }
+
+    bed_contigs_cache: dict[pathlib.Path, set[str]] = {}
+
+    def _bed_contigs(bp: pathlib.Path) -> set[str]:
+        cached = bed_contigs_cache.get(bp)
+        if cached is not None:
+            return cached
+        ctgs: set[str] = set()
+        for raw in bp.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s or s.startswith(("#", "track ", "browser ")):
+                continue
+            ctgs.add(s.split("\t", 1)[0])
+        bed_contigs_cache[bp] = ctgs
+        return ctgs
+
+    bed_mismatches: list[str] = []
+    region_mismatches: list[str] = []
+    eval_mismatches: list[str] = []
+    checked_pods: set[str] = set()
+    verified_prev_broken: dict[str, int] = {}
+
+    for pod_id in ALL_COMPUTE_PODS:
+        plan = build_colocated_pod_execution_plan(
+            pod_id,
+            manifest_path=MANIFEST_PATH,
+            cache_dir=audit_cache,
+            vardictrust_bin=READONLY_BIN,
+        )
+        checked_pods.add(pod_id)
+
+        for inv in plan.arm_invocations:
+            fai = fai_by_ref[inv.ref_fasta_id]
+            runs = list(inv.contig_shards) if inv.contig_shards else [inv]
+            for run in runs:
+                argv = run.argv
+                if not argv:
+                    continue
+                if run.mode == "soc_local":
+                    for tok in argv:
+                        if tok.endswith((".bed", ".bed.gz")) and pathlib.Path(tok).is_file():
+                            miss = sorted(_bed_contigs(pathlib.Path(tok)) - set(fai))
+                            if miss:
+                                bed_mismatches.append(
+                                    f"{pod_id}/{run.dataset_id}/{run.arm_id} SoC BED {tok} missing {miss}"
+                                )
+                    continue
+                if "-R" in argv:
+                    reg = argv[argv.index("-R") + 1]
+                    ctg, span = reg.split(":", 1)
+                    st_s, en_s = span.split("-", 1)
+                    if ctg not in fai or int(en_s) > fai[ctg] or int(st_s) < 1:
+                        region_mismatches.append(
+                            f"{pod_id}/{run.dataset_id}/{run.arm_id} -R {reg} invalid for {run.ref_fasta_id}"
+                        )
+                elif argv[-1].endswith((".bed", ".bed.gz")):
+                    bp = pathlib.Path(argv[-1])
+                    assert bp.is_file(), f"Missing calling BED {bp} for {pod_id}/{run.dataset_id}"
+                    ctgs = _bed_contigs(bp)
+                    assert ctgs, f"Empty calling BED {bp} for {pod_id}/{run.dataset_id}"
+                    miss = sorted(ctgs - set(fai))
+                    if miss:
+                        bed_mismatches.append(
+                            f"{pod_id}/{run.dataset_id}/{run.arm_id} BED {bp} missing {miss}"
+                        )
+                    if run.dataset_id in ("C07-D4", "C07-D3", "C18-D2", "C04-D1", "C04-D2", "C14-D1", "C14-D2"):
+                        assert not any("_alt" in c for c in ctgs)
+                        verified_prev_broken[run.dataset_id] = verified_prev_broken.get(run.dataset_id, 0) + 1
+
+        for eu in plan.evaluation_units:
+            fai = fai_by_ref[eu.ref_fasta_id]
+            if eu.eval_bed is not None and eu.eval_bed.is_file():
+                ctgs = _bed_contigs(eu.eval_bed)
+                miss = sorted(ctgs - set(fai))
+                if miss:
+                    eval_mismatches.append(
+                        f"{pod_id}/{eu.dataset_id}/{eu.item_id} eval_bed {eu.eval_bed} missing {miss}"
+                    )
+
+    assert checked_pods == set(ALL_COMPUTE_PODS)
+    assert bed_mismatches == [], f"Calling/SoC BED contig mismatches:\n" + "\n".join(bed_mismatches[:20])
+    assert region_mismatches == [], f"-R region contig mismatches:\n" + "\n".join(region_mismatches[:20])
+    assert eval_mismatches == [], f"eval_bed contig mismatches:\n" + "\n".join(eval_mismatches[:20])
+    assert set(verified_prev_broken) == {
+        "C07-D4",
+        "C07-D3",
+        "C18-D2",
+        "C04-D1",
+        "C04-D2",
+        "C14-D1",
+        "C14-D2",
+    }
+
+
+
 
 

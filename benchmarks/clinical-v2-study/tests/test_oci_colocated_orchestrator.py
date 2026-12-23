@@ -3851,4 +3851,145 @@ def test_evaluate_and_extract_unit_reruns_incomplete_arm_when_only_summary_tsv_e
     assert rec2["evaluated_arms"] == 1
 
 
+def test_p2_c07d4_and_non_wgs_bed_ref_harmonization_plan_and_post_materialize_runtime(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    Regression test for `w01_pilot` (`P2`) `C07-D4` (`Arm_A`) + `C04/C14` `_cached_filter_target_bed_to_contigs`:
+    1. `_cached_filter_target_bed_to_contigs` must NOT short-circuit and return an unfiltered BED
+       containing GRCh38 `*_alt` contigs when `covered_ctgs` contains all 24 `GRCH38_PRIMARY_CONTIGS`.
+    2. `build_colocated_pod_execution_plan("P2", ...)` on `C07-D4` (`P2_C07D4_LBP_LL_T_1ng` /
+       `P2_C07D4_LBP_LL_N_10ng`) harmonizes BOTH the calling BED (passed to `Arm_A`..`UC-*`) AND
+       `EvaluationUnitSpec.eval_bed` (plus `_ensure_autosome_eval_bed`) against `GRCh38.d1.vd1.fa.fai`.
+    3. Post-materialization runtime safety in `_harmonize_invocation_bed_argv` / `_default_arm_runner`:
+       when a plan was constructed BEFORE a CRAM was staged on disk (so only `.fai` was known at plan
+       time) and the newly-staged CRAM has a stricter `@SQ` subset than `.fai`, `run_pod_compute_and_harvest_live`
+       harmonizes the trailing BED against `@SQ` before invoking live `vardictrust` (exiting 0).
+    """
+    import pysam
+    from lib.caller_arms import GRCH38_PRIMARY_CONTIGS
+    from lib.oci_colocated_orchestrator import (
+        _cached_filter_target_bed_to_contigs,
+        _ensure_autosome_eval_bed,
+        _harmonize_invocation_bed_argv,
+    )
+
+    # 1. _cached_filter_target_bed_to_contigs filters *_alt contigs even when all 24 primary contigs covered
+    alt_exome_bed = oci_tmp_dir / "prestage" / "static" / "truth" / "seqc2_hg38.exome_regions.bed"
+    alt_exome_bed.parent.mkdir(parents=True, exist_ok=True)
+    alt_exome_bed.write_text(
+        "chr1\t755917\t756117\n"
+        "chr7\t1000\t1200\n"
+        "chr1_KI270766v1_alt\t1658\t1778\n"
+        "chr7_KI270803v1_alt\t364474\t364832\n"
+        "chr15_KI270850v1_alt\t1000\t1200\n"
+        "chr17_KI270909v1_alt\t1000\t1200\n"
+        "chr19_KI270938v1_alt\t1000\t1200\n"
+        "chr22_KI270879v1_alt\t270300\t270497\n",
+        encoding="utf-8",
+    )
+    filtered_24 = _cached_filter_target_bed_to_contigs(
+        alt_exome_bed, list(GRCH38_PRIMARY_CONTIGS), oci_tmp_dir
+    )
+    assert filtered_24 != alt_exome_bed and filtered_24.is_file()
+    assert filtered_24.read_text(encoding="utf-8").splitlines() == [
+        "chr1\t755917\t756117",
+        "chr7\t1000\t1200",
+    ]
+
+    # 2. Plan-time harmonization on P2 C07-D4 BEFORE CRAMs are staged on disk (only .fai exists)
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    p2_mf = oci_tmp_dir / "p2_c07d4_refname.json"
+    p2_obj = _write_verbatim_manifest_slice(
+        p2_mf,
+        {"P2_C07D4_LBP_LL_T_1ng", "P2_C07D4_LBP_LL_N_10ng"},
+    )
+
+    plan = build_colocated_pod_execution_plan(
+        "P2",
+        manifest_path=p2_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_A",),
+    )
+    assert len(plan.arm_invocations) == 1
+    arm_a = plan.arm_invocations[0]
+    assert arm_a.item_id == "P2_C07D4_LBP_LL_T_1ng_vs_P2_C07D4_LBP_LL_N_10ng"
+    plan_bed = Path(arm_a.argv[-1])
+    assert plan_bed != alt_exome_bed and plan_bed.is_file()
+    # hg19.fa.fai has chr1 & chr7 (and zero *_alt contigs)
+    assert plan_bed.read_text(encoding="utf-8").splitlines() == [
+        "chr1\t755917\t756117",
+        "chr7\t1000\t1200",
+    ]
+    assert len(plan.evaluation_units) == 1
+    ev_bed = plan.evaluation_units[0].eval_bed
+    assert ev_bed is not None and ev_bed.is_file()
+    assert ev_bed.read_text(encoding="utf-8").splitlines() == [
+        "chr1\t755917\t756117",
+        "chr7\t1000\t1200",
+    ]
+    # _ensure_autosome_eval_bed also harmonizes raw BEDs containing *_alt contigs
+    ensured_eval = _ensure_autosome_eval_bed(alt_exome_bed, ref_dst, "GRCh38.d1.vd1", oci_tmp_dir)
+    assert ensured_eval != alt_exome_bed
+    assert ensured_eval.read_text(encoding="utf-8").splitlines() == [
+        "chr1\t755917\t756117",
+        "chr7\t1000\t1200",
+    ]
+
+    # 3. Post-materialization runtime safety: now stage CRAMs whose @SQ header has ONLY chr1 (no chr7!)
+    colo_bam = (
+        REPO_ROOT
+        / "VarDictJava"
+        / "src"
+        / "test"
+        / "resources"
+        / "com"
+        / "astrazeneca"
+        / "vardict"
+        / "integrationtests"
+        / "Colo829-18_S3-sort.bam"
+    )
+    for it in p2_obj["items"]:
+        cram_p = oci_tmp_dir / "prestage" / str(it["dest"])
+        cram_p.parent.mkdir(parents=True, exist_ok=True)
+        with pysam.AlignmentFile(str(colo_bam), "rb") as src_bam:
+            hdr = src_bam.header.to_dict()
+            hdr["SQ"] = [sq for sq in hdr.get("SQ", []) if sq.get("SN") == "chr1"]
+            with pysam.AlignmentFile(
+                str(cram_p), "wc", header=hdr, reference_filename=str(ref_dst)
+            ) as dst_cram:
+                for read in src_bam.fetch("chr1", 755900, 756200):
+                    read.reference_id = 0
+                    if read.next_reference_id not in (-1, 0):
+                        read.next_reference_id = -1
+                        read.next_reference_start = -1
+                    dst_cram.write(read)
+        pysam.index(str(cram_p))
+
+    eff_argv = _harmonize_invocation_bed_argv(arm_a, study_root=oci_tmp_dir)
+    runtime_bed = Path(eff_argv[-1])
+    assert runtime_bed != plan_bed and runtime_bed.is_file()
+    assert runtime_bed.read_text(encoding="utf-8").splitlines() == ["chr1\t755917\t756117"]
+
+    # Execute live through run_pod_compute_and_harvest_live (default _default_arm_runner)
+    ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "c07d4_refname_ledger.jsonl")
+    res = run_pod_compute_and_harvest_live(
+        plan,
+        ledger=ledger,
+        dry_run=False,
+        arm_runner=None,
+        compute_only=True,
+    )
+    assert res["executed_arms"] == 1
+    assert arm_a.out_path.is_file() and Path(f"{arm_a.out_path}.tbi").is_file()
+    assert json.loads(arm_a.stats_json_path.read_text(encoding="utf-8"))["exceptions_caught"] == 0
+
+
+
 

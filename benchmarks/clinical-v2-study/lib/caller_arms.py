@@ -12,6 +12,13 @@ VarDictRust clinical-v2-study caller-arm builder enforcing exact CLI contracts:
   --emit-intermediate, and Simple calling mode (single BAM, no -a/-sp/8-col
   amplicon BED, no -i/--splice); gate SubArm_pileup_sort strictly to Simple
   mode (never paired Somatic like C12-D4, Amplicon, or Splicing).
+- BED / reference `.fai` + alignment `@SQ` contig harmonization (`bam.rs:9537`,
+  `bam.rs:3114`): strip or `chr`-toggle BED intervals on contigs absent from the
+  target reference `.fai` or staged BAM/CRAM `@SQ` header (e.g. GRCh38 `*_alt`
+  scaffolds in SEQC2 `seqc2_hg38.exome_regions.bed`, `SEQC2_AGL_hg38.bed`, and
+  `SEQC2_BRP_hg38.bed` against no-alt `GRCh38.d1.vd1`), preventing CRAM
+  `Error: I/O: invalid reference sequence name` failures while leaving already-
+  compatible BED files untouched.
 - Never emit --pass-only; always emit --stats-json; use =-attached --hotspot=,
   --orientation-bias=, --noise-model=.
 - Builds Arm A, Arm B1, Arm B1_gateG, Arm B2 (verbatim Config::from_preset;
@@ -22,8 +29,10 @@ VarDictRust clinical-v2-study caller-arm builder enforcing exact CLI contracts:
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -261,12 +270,25 @@ def is_grch37_ref(ref_fasta_id: str) -> bool:
     return low in {"hs37d5", "grch37", "b37"} or low.startswith(("hs37", "grch37"))
 
 
+_FAI_LENGTHS_CACHE: dict[tuple[str, int, int], dict[str, int]] = {}
+_ALIGNMENT_SQ_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_HARMONIZED_BED_CACHE: dict[tuple[str, int, int, str, str], Path] = {}
+
+
 def _read_fai_lengths(fasta_path: Path | str | None) -> dict[str, int]:
     if not fasta_path:
         return {}
     fai_p = Path(f"{fasta_path}.fai")
     if not fai_p.is_file():
         return {}
+    try:
+        st = fai_p.stat()
+        cache_key = (str(fai_p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return {}
+    cached = _FAI_LENGTHS_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
     out: dict[str, int] = {}
     try:
         with open(fai_p, "r", encoding="utf-8") as fh:
@@ -276,7 +298,245 @@ def _read_fai_lengths(fasta_path: Path | str | None) -> dict[str, int]:
                     out[cols[0]] = int(cols[1])
     except OSError:
         return {}
-    return out
+    _FAI_LENGTHS_CACHE[cache_key] = out
+    return dict(out)
+
+
+def _extract_bam_spec_paths(bam_spec: str) -> tuple[Path, ...]:
+    """Split a VarDict `-b` spec (`T`, `T1:T2`, `T|N`, `T1:T2|N1:N2`) into unique ordered alignment paths."""
+    seen: set[str] = set()
+    out: list[Path] = []
+    for side in str(bam_spec or "").split("|"):
+        for tok in side.split(":"):
+            cleaned = tok.strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            out.append(Path(cleaned))
+    return tuple(out)
+
+
+def _read_alignment_sq_contigs(alignment_path: Path | str | None) -> frozenset[str] | None:
+    """Read `@SQ` reference sequence names from an existing BAM/CRAM header (cached by path/mtime/size)."""
+    if not alignment_path:
+        return None
+    aln_p = Path(alignment_path)
+    if not aln_p.is_file():
+        return None
+    try:
+        st = aln_p.stat()
+        if st.st_size <= 0:
+            return None
+        cache_key = (str(aln_p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+    cached = _ALIGNMENT_SQ_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    mode = "rc" if aln_p.suffix.lower() == ".cram" else "rb"
+    refs: frozenset[str] | None = None
+    try:
+        import pysam
+
+        with pysam.AlignmentFile(str(aln_p), mode, check_sq=False) as af:
+            names = tuple(str(r).strip() for r in af.references if str(r).strip())
+            if names:
+                refs = frozenset(names)
+    except Exception:
+        samtools_bin = shutil.which("samtools")
+        if samtools_bin:
+            proc = subprocess.run(
+                [samtools_bin, "view", "-H", str(aln_p)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                parsed: list[str] = []
+                for line in proc.stdout.splitlines():
+                    if not line.startswith("@SQ\t"):
+                        continue
+                    for field in line.split("\t")[1:]:
+                        if field.startswith("SN:"):
+                            sn = field[3:].strip()
+                            if sn:
+                                parsed.append(sn)
+                            break
+                if parsed:
+                    refs = frozenset(parsed)
+    if refs is not None:
+        _ALIGNMENT_SQ_CACHE[cache_key] = refs
+    return refs
+
+
+def _resolve_bed_contig_alias(chrom: str, allowed_contigs: AbstractSet[str]) -> str | None:
+    """Resolve `chrom` to an exact contig present in `allowed_contigs` (supporting chr/MT aliases)."""
+    if chrom in allowed_contigs:
+        return chrom
+    toggled = chrom[3:] if chrom.startswith("chr") else f"chr{chrom}"
+    if toggled in allowed_contigs:
+        return toggled
+    if chrom == "chrM" and "MT" in allowed_contigs:
+        return "MT"
+    if chrom == "MT" and "chrM" in allowed_contigs:
+        return "chrM"
+    return None
+
+
+def harmonize_bed_for_reference(
+    bed_path: Path | str,
+    *,
+    fasta_path: Path | str | None,
+    study_root: Path | str,
+    alignment_paths: Sequence[Path | str] = (),
+    extra_allowed_contigs: AbstractSet[str] = frozenset(),
+    require_nonempty: bool = False,
+) -> Path:
+    """
+    Ensure every data row in `bed_path` targets a contig present in the target reference `.fai`
+    and (when staged on disk) every alignment BAM/CRAM `@SQ` header, preventing VarDictRust CRAM
+    `Error: I/O: invalid reference sequence name` (`bam.rs:9537` / `bam.rs:3114`) failures when
+    upstream BEDs include GRCh38 `*_alt` scaffolds absent from no-alt `GRCh38.d1.vd1`.
+
+    - Fast-path: returns `bed_path` verbatim (zero extra files) whenever every data row already
+      matches an allowed contig exactly.
+    - When filtering or `chr`/MT alias rewriting is needed, atomically materializes a cached
+      BED under `<study_root>/tmp/ref_harmonized_beds/` preserving all columns verbatim.
+    - When neither `<fasta_path>.fai` nor any alignment in `alignment_paths` exists on disk,
+      returns `bed_path` unchanged.
+    """
+    bed_p = Path(bed_path)
+    if not bed_p.is_file():
+        return bed_p
+
+    allowed: set[str] | None = None
+    fai_lens = _read_fai_lengths(fasta_path)
+    if fai_lens:
+        allowed = set(fai_lens.keys())
+    for aln in alignment_paths:
+        sq_ctgs = _read_alignment_sq_contigs(aln)
+        if sq_ctgs:
+            allowed = set(sq_ctgs) if allowed is None else (allowed & set(sq_ctgs))
+
+    if allowed is None:
+        return bed_p
+    if extra_allowed_contigs:
+        allowed |= set(extra_allowed_contigs)
+    if not allowed:
+        if require_nonempty:
+            raise ValueError(
+                f"BED {bed_p} cannot be harmonized: empty contig intersection between "
+                f"FASTA {fasta_path!r} and alignments {[str(a) for a in alignment_paths]!r}"
+            )
+        return bed_p
+
+    try:
+        st = bed_p.stat()
+        resolved_bed = str(bed_p.resolve())
+        bed_mtime_ns = int(st.st_mtime_ns)
+        bed_size = int(st.st_size)
+    except OSError:
+        return bed_p
+
+    study_root_p = Path(study_root)
+    allowed_sha10 = hashlib.sha256("\n".join(sorted(allowed)).encode("utf-8")).hexdigest()[:10]
+    cache_key = (resolved_bed, bed_mtime_ns, bed_size, str(study_root_p), allowed_sha10)
+    cached = _HARMONIZED_BED_CACHE.get(cache_key)
+    if cached is not None and cached.is_file():
+        return cached
+
+    bed_stem = bed_p.name
+    if bed_stem.endswith(".bed.gz"):
+        bed_stem = bed_stem[:-7]
+    elif bed_stem.endswith(".bed"):
+        bed_stem = bed_stem[:-4]
+    bed_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", bed_stem) or "target"
+    bed_sha8 = hashlib.sha256(
+        f"{resolved_bed}::{bed_mtime_ns}::{bed_size}".encode("utf-8")
+    ).hexdigest()[:8]
+    dst = study_root_p / "tmp" / "ref_harmonized_beds" / f"{bed_stem}.{bed_sha8}.{allowed_sha10}.bed"
+    if dst.is_file() and dst.stat().st_size > 0:
+        _HARMONIZED_BED_CACHE[cache_key] = dst
+        try:
+            dst_st = dst.stat()
+            _HARMONIZED_BED_CACHE[
+                (str(dst.resolve()), int(dst_st.st_mtime_ns), int(dst_st.st_size), str(study_root_p), allowed_sha10)
+            ] = dst
+        except OSError:
+            pass
+        return dst
+
+    try:
+        with open(bed_p, "rb") as raw_fh:
+            is_gz = raw_fh.read(2) == b"\x1f\x8b"
+    except OSError:
+        return bed_p
+
+    opener = (
+        (lambda p: gzip.open(p, "rt", encoding="utf-8", errors="replace"))
+        if is_gz
+        else (lambda p: open(p, "r", encoding="utf-8", errors="replace"))
+    )
+
+    kept_lines: list[str] = []
+    dropped_rows = 0
+    dropped_contigs: set[str] = set()
+    needs_rewrite = False
+
+    with opener(bed_p) as fh:
+        for raw in fh:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith(("#", "track ", "browser ")):
+                continue
+            cols = stripped.split("\t")
+            if len(cols) < 3:
+                dropped_rows += 1
+                needs_rewrite = True
+                continue
+            chrom = cols[0]
+            alias = _resolve_bed_contig_alias(chrom, allowed)
+            if alias is None:
+                dropped_rows += 1
+                dropped_contigs.add(chrom)
+                needs_rewrite = True
+                continue
+            if alias != chrom:
+                cols[0] = alias
+                needs_rewrite = True
+                kept_lines.append("\t".join(cols) + "\n")
+            else:
+                kept_lines.append(stripped + "\n")
+
+    if not needs_rewrite:
+        _HARMONIZED_BED_CACHE[cache_key] = bed_p
+        return bed_p
+
+    if not kept_lines:
+        if require_nonempty:
+            raise ValueError(
+                f"BED {bed_p} has 0 intervals compatible with target reference/alignment contigs "
+                f"(dropped {dropped_rows} rows across {sorted(dropped_contigs)[:10]})"
+            )
+        return bed_p
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        tmp.write_text("".join(kept_lines), encoding="utf-8")
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    _HARMONIZED_BED_CACHE[cache_key] = dst
+    try:
+        dst_st = dst.stat()
+        _HARMONIZED_BED_CACHE[
+            (str(dst.resolve()), int(dst_st.st_mtime_ns), int(dst_st.st_size), str(study_root_p), allowed_sha10)
+        ] = dst
+    except OSError:
+        pass
+    return dst
 
 
 def get_contig_spans_for_ref(
@@ -1213,6 +1473,14 @@ def build_arm_invocations(
         ):
             raw_bed = str(C06D4_MOESM10_BED)
         bed_path = _resolve_bed_path(str(raw_bed) if raw_bed else None, prestage_dir)
+        unit_aln_paths = _extract_bam_spec_paths(bam_spec)
+        if bed_path is not None and bed_path.is_file():
+            bed_path = harmonize_bed_for_reference(
+                bed_path,
+                fasta_path=fasta_path,
+                study_root=_study_root,
+                alignment_paths=unit_aln_paths,
+            )
         bed8_valid = bed_path is not None and validate_bed8_for_amplicon(bed_path)
 
         explicit_region = str(item.get("region") or "").strip() or None
@@ -1716,7 +1984,12 @@ def build_arm_invocations(
             )
         ):
             dmr_bed_override = (
-                C15_C16_METHYLATION_DMR_BED
+                harmonize_bed_for_reference(
+                    C15_C16_METHYLATION_DMR_BED,
+                    fasta_path=fasta_path,
+                    study_root=_study_root,
+                    alignment_paths=unit_aln_paths,
+                )
                 if (
                     bed_path is None
                     and explicit_region is None
@@ -1748,7 +2021,12 @@ def build_arm_invocations(
             soc_out = local_soc_output_path(soc_base, item_id, tool_name)
             soc_stats = stats_base / f"{item_id}.Arm_SoC_{tool_name}.stats.json"
             soc_bed = (
-                C15_C16_METHYLATION_DMR_BED
+                harmonize_bed_for_reference(
+                    C15_C16_METHYLATION_DMR_BED,
+                    fasta_path=fasta_path,
+                    study_root=_study_root,
+                    alignment_paths=unit_aln_paths,
+                )
                 if (
                     tool_name == "ont-modkit"
                     and bed_path is None
@@ -1972,6 +2250,13 @@ def build_l0_multibam_invocation(
         eff_sample = sample_name
 
     resolved_bed = Path(bed_path) if bed_path is not None else None
+    if resolved_bed is not None and resolved_bed.is_file():
+        resolved_bed = harmonize_bed_for_reference(
+            resolved_bed,
+            fasta_path=fasta_path,
+            study_root=_study_root,
+            alignment_paths=_extract_bam_spec_paths(bam_spec),
+        )
     bed8_valid = resolved_bed is not None and validate_bed8_for_amplicon(resolved_bed)
     eff_region = region if resolved_bed is None else None
     if resolved_bed is None and eff_region is None:
