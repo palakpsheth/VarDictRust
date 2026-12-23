@@ -1575,6 +1575,8 @@ _C08D3_FLT3_REGION_GRCH38: str = "chr13:28018200-28034600"
 _TP53_DUPLEX_REGION_GRCH38: str = "chr17:7668400-7687600"
 _BRCA2_ADAPTOR_REGION_GRCH38: str = "chr13:32683800-32684100"
 _DEDUP_B2_MARKER: str = "[deduped_from_arm=Arm_B2]"
+_DEDUP_FROM_ARM_RE = re.compile(r"\[deduped_from_arm=([A-Za-z0-9_.-]+)\]")
+_SHARD_DEDUP_FROM_ARM_RE = re.compile(r"\[shard_deduped_from_arm=([A-Za-z0-9_.,-]+)\]")
 _FILTERED_TARGET_BED_CACHE: dict[tuple[str, tuple[str, ...]], Path] = {}
 _PARSED_BED_LINES_CACHE: dict[str, tuple[int, dict[str, list[str]]]] = {}
 
@@ -1920,10 +1922,84 @@ def _resolve_non_wgs_calling_target(
     return enriched
 
 
+def _extract_deduped_from_arm(notes: str | None) -> str | None:
+    """Extract `<arm_id>` from `[deduped_from_arm=<arm_id>]` in `notes`, or None."""
+    if not notes:
+        return None
+    m = _DEDUP_FROM_ARM_RE.search(notes)
+    return m.group(1) if m else None
+
+
+def _extract_all_dedup_parent_arms(inv: ArmInvocation) -> tuple[str, ...]:
+    """Return ordered unique parent `arm_id`s referenced by full-arm or shard-level dedup markers."""
+    parents: list[str] = []
+    seen: set[str] = set()
+    direct = _extract_deduped_from_arm(inv.notes)
+    if direct and direct not in seen:
+        seen.add(direct)
+        parents.append(direct)
+    for sh in inv.contig_shards:
+        sh_src = _extract_deduped_from_arm(sh.notes)
+        if sh_src and sh_src not in seen:
+            seen.add(sh_src)
+            parents.append(sh_src)
+    if inv.notes:
+        m = _SHARD_DEDUP_FROM_ARM_RE.search(inv.notes)
+        if m:
+            for tok in m.group(1).split(","):
+                t = tok.strip()
+                if t and t not in seen:
+                    seen.add(t)
+                    parents.append(t)
+    return tuple(parents)
+
+
+def _is_vardictrust_dedup_eligible(inv: ArmInvocation) -> bool:
+    """Return True iff `inv` is a supported VarDictRust invocation (excluding `Arm_SoC_*`)."""
+    if inv.expected_unsupported:
+        return False
+    if inv.arm_id.startswith("Arm_SoC"):
+        return False
+    if inv.mode in ("soc_unseen_oci", "soc_local", "soc_published"):
+        return False
+    return True
+
+
+def _output_format_suffix(path: Path) -> str:
+    name = path.name.lower()
+    for suf in (".splice.tsv", ".pileup.var", ".header.var", ".vcf.gz", ".vcf.bgz", ".bgz", ".vcf"):
+        if name.endswith(suf):
+            return suf
+    return path.suffix.lower()
+
+
+def _dedup_notes_with_source(
+    notes: str,
+    src_arm_id: str,
+    orig_argv: Sequence[str],
+    *,
+    was_sharded: bool = False,
+) -> str:
+    parts = [notes.strip()] if notes and notes.strip() else []
+    marker = f"[deduped_from_arm={src_arm_id}]"
+    if marker not in (notes or ""):
+        parts.append(marker)
+    if "--csi" in orig_argv and "[index=csi]" not in (notes or ""):
+        parts.append("[index=csi]")
+    elif (
+        "--tbi" not in orig_argv
+        and "--index" not in orig_argv
+        and not was_sharded
+        and "[index=none]" not in (notes or "")
+    ):
+        parts.append("[index=none]")
+    return " ".join(parts)
+
+
 def _normalized_arm_cli_signature(inv: ArmInvocation) -> tuple[str, ...]:
     """
-    Normalize non-output CLI tokens of a VarDictRust invocation (stripping `--output`,
-    `--stats-json`, and `--tbi`/`--index`) so identical `Arm_B2` vs `Arm_B2_cal` calls match.
+    Normalize non-output CLI tokens of a VarDictRust invocation (stripping ONLY `--output`/`-o`
+    and `--stats-json` while preserving `--tbi` vs `--csi` and all functional flags).
     """
     sig: list[str] = []
     skip_next = False
@@ -1934,38 +2010,127 @@ def _normalized_arm_cli_signature(inv: ArmInvocation) -> tuple[str, ...]:
         if tok in ("--output", "-o", "--stats-json"):
             skip_next = True
             continue
-        if tok.startswith(("--output=", "--stats-json=")):
+        if tok.startswith(("--output=", "-o=", "--stats-json=")):
             continue
-        if tok in ("--tbi", "--index"):
+        if tok == "--index":
+            sig.append("--tbi")
             continue
         sig.append(str(tok))
     return tuple(sig)
+
+
+def _can_full_dedup_arm_from_source(src_inv: ArmInvocation, dst_inv: ArmInvocation) -> bool:
+    """Return True iff `dst_inv` has 100% identical non-output CLI signature and shard layout to `src_inv`."""
+    if src_inv.arm_id == dst_inv.arm_id:
+        return False
+    if not _is_vardictrust_dedup_eligible(src_inv) or not _is_vardictrust_dedup_eligible(dst_inv):
+        return False
+    if src_inv.dataset_id != dst_inv.dataset_id or src_inv.item_id != dst_inv.item_id:
+        return False
+    if src_inv.mode != dst_inv.mode:
+        return False
+    if _output_format_suffix(src_inv.out_path) != _output_format_suffix(dst_inv.out_path):
+        return False
+    if _extract_deduped_from_arm(dst_inv.notes) == src_inv.arm_id:
+        return True
+    if not src_inv.argv or not dst_inv.argv:
+        return False
+    if src_inv.contig != dst_inv.contig:
+        return False
+    if _normalized_arm_cli_signature(src_inv) != _normalized_arm_cli_signature(dst_inv):
+        return False
+    if len(src_inv.contig_shards) != len(dst_inv.contig_shards):
+        return False
+    for sh_src, sh_dst in zip(src_inv.contig_shards, dst_inv.contig_shards):
+        if sh_src.contig != sh_dst.contig:
+            return False
+        if _normalized_arm_cli_signature(sh_src) != _normalized_arm_cli_signature(sh_dst):
+            return False
+    return True
 
 
 def _can_dedup_arm_b2_cal_from_b2(b2_inv: ArmInvocation, cal_inv: ArmInvocation) -> bool:
     """Return True iff `Arm_B2_cal` has 100% identical non-output CLI flags to `Arm_B2`."""
     if b2_inv.arm_id != "Arm_B2" or cal_inv.arm_id != "Arm_B2_cal":
         return False
-    if b2_inv.dataset_id != cal_inv.dataset_id or b2_inv.item_id != cal_inv.item_id:
+    return _can_full_dedup_arm_from_source(b2_inv, cal_inv)
+
+
+def _strip_single_flag_token(sig: Sequence[str], flag: str) -> tuple[tuple[str, ...], int]:
+    out: list[str] = []
+    removed = 0
+    for tok in sig:
+        if tok == flag:
+            removed += 1
+        else:
+            out.append(tok)
+    return tuple(out), removed
+
+
+def _is_long_read_nm005_only_arm_b2_cal(
+    cal_inv: ArmInvocation,
+    b2_inv: ArmInvocation | None,
+) -> bool:
+    """
+    Return True iff `cal_inv` is a `--preset ont` or `--preset hifi` WGS `Arm_B2_cal`
+    that differs from `Arm_B2` strictly by `--noise-model=0.005` (no `--hotspot=`,
+    `--orientation-bias=`, `--vcf-all-alleles`, or other extra flags).
+    """
+    if cal_inv.arm_id != "Arm_B2_cal" or len(cal_inv.contig_shards) < 24:
         return False
-    if b2_inv.mode != cal_inv.mode or b2_inv.expected_unsupported != cal_inv.expected_unsupported:
+    preset_val = _extract_invocation_preset(cal_inv.argv)
+    if preset_val not in _LONG_READ_PRESETS:
         return False
-    if b2_inv.expected_unsupported:
-        return False
-    if _DEDUP_B2_MARKER in cal_inv.notes:
-        return True
-    if not b2_inv.argv or not cal_inv.argv:
-        return False
-    if _normalized_arm_cli_signature(b2_inv) != _normalized_arm_cli_signature(cal_inv):
-        return False
-    if len(b2_inv.contig_shards) != len(cal_inv.contig_shards):
-        return False
-    for sh_b2, sh_cal in zip(b2_inv.contig_shards, cal_inv.contig_shards):
-        if sh_b2.contig != sh_cal.contig:
+    if b2_inv is not None and b2_inv.argv:
+        if _extract_invocation_preset(b2_inv.argv) != preset_val:
             return False
-        if _normalized_arm_cli_signature(sh_b2) != _normalized_arm_cli_signature(sh_cal):
+        b2_sig = _normalized_arm_cli_signature(b2_inv)
+        cal_sig = _normalized_arm_cli_signature(cal_inv)
+        if "--noise-model=0.005" in b2_sig:
+            return False
+        cal_stripped, removed = _strip_single_flag_token(cal_sig, "--noise-model=0.005")
+        if removed != 1 or cal_stripped != b2_sig:
+            return False
+        if len(b2_inv.contig_shards) != len(cal_inv.contig_shards):
+            return False
+        for sh_b2, sh_cal in zip(b2_inv.contig_shards, cal_inv.contig_shards):
+            if sh_b2.contig != sh_cal.contig:
+                return False
+            sh_b2_sig = _normalized_arm_cli_signature(sh_b2)
+            sh_cal_sig = _normalized_arm_cli_signature(sh_cal)
+            sh_cal_stripped, sh_removed = _strip_single_flag_token(sh_cal_sig, "--noise-model=0.005")
+            if sh_removed != 1 or sh_cal_stripped != sh_b2_sig:
+                return False
+        return True
+
+    cal_sig = _normalized_arm_cli_signature(cal_inv)
+    _, removed = _strip_single_flag_token(cal_sig, "--noise-model=0.005")
+    if removed != 1:
+        return False
+    for tok in cal_sig:
+        if tok in ("--hotspot", "--orientation-bias", "--noise-model", "--vcf-all-alleles"):
+            return False
+        if tok.startswith(("--hotspot=", "--orientation-bias=", "--noise-model=")) and tok != "--noise-model=0.005":
             return False
     return True
+
+
+def _is_premerged_only_sharded_arm_on_disk(inv: ArmInvocation) -> bool:
+    """
+    Return True iff `inv` has `contig_shards`, its merged `inv.out_path` + `inv.stats_json_path`
+    are already complete on disk, and none of its individual per-contig shard outputs or
+    timeout/OOM receipts exist on disk (so full-arm dedup can reuse `inv.out_path`, whereas
+    shard-level dedup cannot reuse absent per-contig shard files).
+    """
+    if not inv.contig_shards or not _is_arm_invocation_complete(inv):
+        return False
+    return not any(
+        sh.out_path.is_file()
+        or _is_arm_invocation_timed_out(sh)
+        or _is_arm_invocation_oom_killed(sh)
+        or _extract_deduped_from_arm(sh.notes) is not None
+        for sh in inv.contig_shards
+    )
 
 
 def _are_all_24_shards_complete_on_disk(inv: ArmInvocation) -> bool:
@@ -1973,15 +2138,28 @@ def _are_all_24_shards_complete_on_disk(inv: ArmInvocation) -> bool:
     if len(inv.contig_shards) < 24:
         return False
     if all(
-        (_is_arm_invocation_complete(sh) or _is_arm_invocation_timed_out(sh))
+        (
+            _is_arm_invocation_complete(sh)
+            or _is_arm_invocation_timed_out(sh)
+            or _is_arm_invocation_oom_killed(sh)
+        )
         for sh in inv.contig_shards
     ) and any(_is_arm_invocation_complete(sh) for sh in inv.contig_shards):
         return True
     if _is_arm_invocation_complete(inv):
         try:
             st_obj = json.loads(inv.stats_json_path.read_text(encoding="utf-8"))
-            if isinstance(st_obj, Mapping) and int(st_obj.get("shard_count") or 0) >= len(inv.contig_shards):
-                return True
+            if isinstance(st_obj, Mapping):
+                if "shard_count" in st_obj:
+                    if int(st_obj.get("shard_count") or 0) >= len(inv.contig_shards):
+                        return True
+                elif not any(
+                    sh.out_path.is_file()
+                    or _is_arm_invocation_timed_out(sh)
+                    or _is_arm_invocation_oom_killed(sh)
+                    for sh in inv.contig_shards
+                ):
+                    return True
         except (OSError, ValueError, TypeError):
             pass
     return False
@@ -2019,24 +2197,25 @@ def _optimize_cohort_arm_invocations(
       1b. Fix 3: On WGS cohorts with 24-contig calling, scope `Arm_B1_gateG` to the 3 span-matched
           stratum contigs (`chr1,chr21,chr22` / `1,21,22`) UNLESS all 24 `Arm_B1_gateG` shards are
           already complete on disk.
-      2.  Fix 2: Whenever `Arm_B2_cal` has normalized non-output CLI flags identical to `Arm_B2`
-          (and `Arm_B2` is present in the same plan), collapse `Arm_B2_cal` to zero shard runs
-          marked `[deduped_from_arm=Arm_B2]` so `run_pod_compute_and_harvest_live` materializes its
-          `.vcf.gz`, `.tbi`/`.csi`, and `.stats.json` directly from `Arm_B2`.
+      1c. Item 5: On long-read WGS cohorts (`--preset ont` or `--preset hifi`) where `Arm_B2_cal`
+          differs from `Arm_B2` ONLY by `--noise-model=0.005`, scope `Arm_B2_cal` to the 3-contig
+          stratum (`chr1,chr21,chr22` / `1,21,22`) UNLESS 24-contig `Arm_B2_cal` outputs already
+          exist on disk (leaving short-read `Arm_B2_cal` full-WGS).
+      2.  Item 2: Generalized identical-argv dedup across all VarDictRust arms (excluding
+          `Arm_SoC_*`, preserving `--tbi` vs `--csi` and all functional flags), supporting both
+          full-arm dedup and per-contig shard-level dedup on the same `(item_id, shard_contig)`.
     Returns `(optimized_invocations, inherited_shard_contigs_by_item_and_arm)`.
     """
     is_wgs = cohort.library_prep in WGS_LIBRARY_PREPS
-    by_item: dict[str, dict[str, ArmInvocation]] = {}
+    raw_by_item: dict[str, dict[str, ArmInvocation]] = {}
     for inv in cohort_invs:
-        by_item.setdefault(inv.item_id, {})[inv.arm_id] = inv
+        raw_by_item.setdefault(inv.item_id, {})[inv.arm_id] = inv
 
-    inherited_contigs: dict[tuple[str, str], tuple[str, ...]] = {}
-    out_invs: list[ArmInvocation] = []
-
+    scoped_invs: list[ArmInvocation] = []
     for inv in cohort_invs:
-        amap = by_item.get(inv.item_id, {})
+        amap = raw_by_item.get(inv.item_id, {})
 
-        # Un-preseted Arm_B1 on ONT/nanopore WGS: scope to 3-contig stratum unless 24 shards already on disk
+        # 1a. Un-preseted Arm_B1 on ONT/nanopore WGS: scope to 3-contig stratum unless 24 shards already on disk
         if (
             is_wgs
             and inv.arm_id == "Arm_B1"
@@ -2047,7 +2226,7 @@ def _optimize_cohort_arm_invocations(
         ):
             inv = _scope_invocation_to_stratum3(inv)
 
-        # Fix 3: Scope 24-contig WGS Arm_B1_gateG to 3-contig span-matched stratum unless 24 shards already done
+        # 1b. Scope 24-contig WGS Arm_B1_gateG to 3-contig span-matched stratum unless 24 shards already done
         if (
             is_wgs
             and inv.arm_id == "Arm_B1_gateG"
@@ -2057,23 +2236,146 @@ def _optimize_cohort_arm_invocations(
         ):
             inv = _scope_invocation_to_stratum3(inv)
 
-        # Fix 2: Collapse Arm_B2_cal when identical to Arm_B2 in the same plan
-        if inv.arm_id == "Arm_B2_cal" and "Arm_B2" in amap:
-            b2_inv = amap["Arm_B2"]
-            if _can_dedup_arm_b2_cal_from_b2(b2_inv, inv):
-                if b2_inv.contig_shards:
-                    inherited_contigs[(inv.item_id, inv.arm_id)] = tuple(
-                        sh.contig for sh in b2_inv.contig_shards if sh.contig
-                    )
-                inv = dataclasses.replace(
+        # 1c. Item 5: Scope long-read (--preset ont|hifi) --noise-model=0.005-only Arm_B2_cal to 3-contig stratum
+        if (
+            is_wgs
+            and inv.arm_id == "Arm_B2_cal"
+            and _is_long_read_nm005_only_arm_b2_cal(inv, amap.get("Arm_B2"))
+            and not _are_all_24_shards_complete_on_disk(inv)
+        ):
+            inv = _scope_invocation_to_stratum3(inv)
+
+        scoped_invs.append(inv)
+
+    # 2. Item 2: Evaluate dedup in Plane-1 execution priority (modern arms ahead of deferred 22-autosome Arm_A)
+    inherited_contigs: dict[tuple[str, str], tuple[str, ...]] = {}
+    exec_indices = [
+        idx
+        for idx, inv in enumerate(scoped_invs)
+        if not (inv.arm_id == "Arm_A" and len(inv.contig_shards) >= 22)
+    ] + [
+        idx
+        for idx, inv in enumerate(scoped_invs)
+        if inv.arm_id == "Arm_A" and len(inv.contig_shards) >= 22
+    ]
+
+    canonical_full_by_item: dict[
+        str,
+        dict[
+            tuple[str, str, str | None, tuple[str, ...], tuple[tuple[str | None, tuple[str, ...]], ...]],
+            ArmInvocation,
+        ],
+    ] = {}
+    canonical_shard_by_item: dict[
+        str,
+        dict[tuple[str, str, str, tuple[str, ...]], ArmInvocation],
+    ] = {}
+    optimized_by_idx: dict[int, ArmInvocation] = {}
+
+    for idx in exec_indices:
+        inv = scoped_invs[idx]
+        if not _is_vardictrust_dedup_eligible(inv) or not inv.argv:
+            optimized_by_idx[idx] = inv
+            continue
+
+        item_full = canonical_full_by_item.setdefault(inv.item_id, {})
+        item_shards = canonical_shard_by_item.setdefault(inv.item_id, {})
+        out_fmt = _output_format_suffix(inv.out_path)
+        parent_sig = _normalized_arm_cli_signature(inv)
+        shards_sig = tuple((sh.contig, _normalized_arm_cli_signature(sh)) for sh in inv.contig_shards)
+        full_key = (inv.mode, out_fmt, inv.contig, parent_sig, shards_sig)
+
+        src_full = item_full.get(full_key)
+        if src_full is not None and src_full.arm_id != inv.arm_id:
+            if src_full.contig_shards:
+                inherited_contigs[(inv.item_id, inv.arm_id)] = tuple(
+                    sh.contig for sh in src_full.contig_shards if sh.contig
+                )
+            optimized_by_idx[idx] = dataclasses.replace(
+                inv,
+                argv=[],
+                contig_shards=(),
+                notes=_dedup_notes_with_source(
+                    inv.notes,
+                    src_full.arm_id,
+                    inv.argv,
+                    was_sharded=bool(inv.contig_shards),
+                ),
+            )
+            continue
+
+        # Single-contig unsharded arm (`inv.contig is not None`) matching an earlier shard on `(item_id, contig)`
+        if not inv.contig_shards and inv.contig is not None:
+            single_skey = (inv.mode, out_fmt, inv.contig, parent_sig)
+            src_single_sh = item_shards.get(single_skey)
+            if src_single_sh is not None and src_single_sh.arm_id != inv.arm_id:
+                optimized_by_idx[idx] = dataclasses.replace(
                     inv,
                     argv=[],
-                    contig_shards=(),
-                    notes=f"{inv.notes} {_DEDUP_B2_MARKER}".strip(),
+                    notes=_dedup_notes_with_source(
+                        inv.notes,
+                        src_single_sh.arm_id,
+                        inv.argv,
+                        was_sharded=False,
+                    ),
                 )
+                continue
+            item_full.setdefault(full_key, inv)
+            item_shards.setdefault(single_skey, inv)
+            optimized_by_idx[idx] = inv
+            continue
 
-        out_invs.append(inv)
+        if inv.contig_shards:
+            if _is_premerged_only_sharded_arm_on_disk(inv):
+                item_full.setdefault(full_key, inv)
+                optimized_by_idx[idx] = inv
+                continue
 
+            new_shards: list[ArmInvocation] = []
+            matched_parents: list[str] = []
+            for sh in inv.contig_shards:
+                if sh.contig is not None and sh.argv and _is_vardictrust_dedup_eligible(sh):
+                    skey = (
+                        sh.mode,
+                        _output_format_suffix(sh.out_path),
+                        sh.contig,
+                        _normalized_arm_cli_signature(sh),
+                    )
+                    src_sh = item_shards.get(skey)
+                    if src_sh is not None and src_sh.arm_id != inv.arm_id:
+                        if src_sh.arm_id not in matched_parents:
+                            matched_parents.append(src_sh.arm_id)
+                        new_shards.append(
+                            dataclasses.replace(
+                                sh,
+                                argv=[],
+                                notes=_dedup_notes_with_source(
+                                    sh.notes,
+                                    src_sh.arm_id,
+                                    sh.argv,
+                                    was_sharded=False,
+                                ),
+                            )
+                        )
+                        continue
+                    item_shards.setdefault(skey, sh)
+                new_shards.append(sh)
+
+            item_full.setdefault(full_key, inv)
+            if matched_parents:
+                parents_csv = ",".join(matched_parents)
+                inv = dataclasses.replace(
+                    inv,
+                    contig_shards=tuple(new_shards),
+                    notes=f"{inv.notes} [shard_deduped_from_arm={parents_csv}]".strip(),
+                )
+            optimized_by_idx[idx] = inv
+            continue
+
+        item_full.setdefault(full_key, inv)
+        optimized_by_idx[idx] = inv
+
+    out_invs = [optimized_by_idx[i] for i in range(len(scoped_invs))]
     return out_invs, inherited_contigs
 
 
@@ -2574,7 +2876,7 @@ _ARM_A_SHARD_TIMEOUT_SEC: float = 14400.0
 _UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC: float = 10800.0
 _NON_WGS_SHARD_TIMEOUT_SEC: float = 36000.0
 _SHORT_READ_WGS_SHARD_TIMEOUT_SEC: float = 14400.0
-_LONG_READ_WGS_SHARD_TIMEOUT_SEC: float = 72000.0
+_LONG_READ_WGS_SHARD_TIMEOUT_SEC: float = 36000.0
 _WGS_SHARD_TIMEOUT_SEC: float = _LONG_READ_WGS_SHARD_TIMEOUT_SEC
 _MODERN_SHARD_TIMEOUT_SEC: float = _WGS_SHARD_TIMEOUT_SEC
 _SHARD_TIMEOUT_EXIT_CODE: int = 124
@@ -2788,22 +3090,16 @@ def _is_unpreseted_long_read_arm_b1_invocation(inv: ArmInvocation) -> bool:
 
 def _is_long_read_or_non_illumina_wgs_invocation(inv: ArmInvocation) -> bool:
     """
-    Return True when a WGS shard belongs to a `--preset hifi|ont` long-read invocation
-    (or long-read sub-arm) or non-Illumina high-cost chemistry (`Ultima`, `Axelios`, `Onso`)
-    that legitimately needs the 72000s (20h) per-shard ceiling, EXCEPT un-preseted `Arm_B1`
-    or `Arm_B1_gateG` on ONT/HiFi (no `--preset` flag), which returns False and is capped at
-    10800s (3h) so collapsed-repeat re-scans on un-preseted long reads never burn 20h.
+    Return True when a WGS shard belongs to a preseted `--preset ont|hifi` (or ONT/HiFi
+    long-read sub-arm) invocation that legitimately needs the 36000s (10h) per-shard ceiling
+    (e.g. `w11_p10b` ONT_UL `chr1` at 9.55h), EXCEPT un-preseted `Arm_B1` / `Arm_B1_gateG`
+    on ONT/HiFi (capped at 10800s / 3h). All short-read single-contig WGS shards
+    (non-ONT/non-HiFi, including Illumina, AVITI, BGI, Ultima, Axelios, and Onso) return
+    False so pathological hotspots like HG008 195x `chr2` fail-fast at 14400s (4h).
     """
     if _is_unpreseted_long_read_arm_b1_invocation(inv):
         return False
-    preset_val = _extract_invocation_preset(inv.argv)
-    if preset_val in _LONG_READ_PRESETS:
-        return True
-    ont_ids, hifi_ids, non_ilmn_sr_ids = _get_chemistry_wgs_datasets()
-    ds_id = str(inv.dataset_id or "").strip()
-    if ds_id in ont_ids or ds_id in hifi_ids or ds_id in non_ilmn_sr_ids:
-        return True
-    return bool(_LONG_READ_OR_NON_ILLUMINA_WGS_RE.search(_invocation_chemistry_haystack(inv)))
+    return _is_ont_or_hifi_long_read_wgs_invocation(inv)
 
 
 def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
@@ -2812,9 +3108,9 @@ def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
       - `Arm_A`: 14400s (`VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC`)
       - Un-preseted `Arm_B1` / `Arm_B1_gateG` on ONT/HiFi WGS (no `--preset` flag):
         10800s (3h; `VARDICTRUST_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
-      - `--preset hifi|ont` long-read & non-Illumina WGS modern shards (`Ultima`/`Axelios`/`Onso`):
-        72000s (20h; `VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
-      - Short-read Illumina WGS modern shards:
+      - Preseted `--preset ont|hifi` & ONT/HiFi long-read WGS modern shards:
+        36000s (10h; `VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
+      - Short-read (non-ONT/non-HiFi) single-contig WGS modern shards:
         14400s (4h; `VARDICTRUST_SHORT_READ_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
       - Non-WGS / panel shards: 36000s (10h; `VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
     """
@@ -2975,6 +3271,8 @@ def _plan_has_retryable_timed_out_shards(plan: ColocatedPodExecutionPlan) -> boo
     for inv in plan.arm_invocations:
         targets = inv.contig_shards if inv.contig_shards else (inv,)
         for sh in targets:
+            if not sh.argv and _extract_deduped_from_arm(sh.notes) is not None:
+                continue
             was_timed_out, _ = _read_recorded_shard_timeout_sec(sh)
             if was_timed_out and not _is_arm_invocation_timed_out(sh):
                 return True
@@ -3039,12 +3337,31 @@ def _plan_has_newly_materialized_items(
     return False
 
 
+def _canonical_arm_dedup_tier(arm_id: str) -> int:
+    if arm_id == "Arm_B1":
+        return 0
+    if arm_id == "Arm_B1_gateG":
+        return 1
+    if arm_id == "Arm_B2":
+        return 2
+    if arm_id == "Arm_B2_cal":
+        return 3
+    if arm_id == "Arm_A":
+        return 4
+    if arm_id.startswith("SubArm_"):
+        return 5
+    if arm_id.startswith("UC-"):
+        return 6
+    return 7
+
+
 def _order_plane1_arm_invocations(invs: Sequence[ArmInvocation]) -> list[ArmInvocation]:
     """
     Execute modern candidate arms ahead of selective 22-autosome legacy `Arm_A`
     parity runs so pathological `--compat=vardictjava` stalls never starve
     `Arm_B1`/`Arm_B1_gateG`/`Arm_B2`/`Arm_B2_cal` on the same pod, and guarantee
-    `Arm_B2` always runs before `Arm_B2_cal` for the same calling unit.
+    every parent arm is ordered strictly before any deduped (full-arm or shard-level)
+    dependent arm (as well as `Arm_B2` before `Arm_B2_cal`) for the same calling unit.
     """
     primary: list[ArmInvocation] = []
     deferred_arm_a: list[ArmInvocation] = []
@@ -3053,25 +3370,81 @@ def _order_plane1_arm_invocations(invs: Sequence[ArmInvocation]) -> list[ArmInvo
             deferred_arm_a.append(inv)
         else:
             primary.append(inv)
+    base_list = [*primary, *deferred_arm_a]
 
-    b2_pos: dict[tuple[str, str], int] = {}
-    ordered_primary: list[ArmInvocation] = []
-    deferred_cal: dict[tuple[str, str], list[ArmInvocation]] = {}
-    b2_units = {(i.dataset_id, i.item_id) for i in primary if i.arm_id == "Arm_B2"}
-    for inv in primary:
-        ukey = (inv.dataset_id, inv.item_id)
-        if inv.arm_id == "Arm_B2_cal" and ukey in b2_units and ukey not in b2_pos:
-            deferred_cal.setdefault(ukey, []).append(inv)
+    by_unit_arm: dict[tuple[str, str, str], int] = {}
+    unit_indices: dict[tuple[str, str], list[int]] = {}
+    for idx, inv in enumerate(base_list):
+        by_unit_arm.setdefault((inv.dataset_id, inv.item_id, inv.arm_id), idx)
+        unit_indices.setdefault((inv.dataset_id, inv.item_id), []).append(idx)
+
+    deps_by_idx: dict[int, list[int]] = {}
+    for idx, inv in enumerate(base_list):
+        parent_arms = list(_extract_all_dedup_parent_arms(inv))
+        if inv.arm_id == "Arm_B2_cal" and "Arm_B2" not in parent_arms:
+            parent_arms.append("Arm_B2")
+        dep_indices: list[int] = []
+        for p_arm in parent_arms:
+            p_idx = by_unit_arm.get((inv.dataset_id, inv.item_id, p_arm))
+            if p_idx is not None and p_idx != idx and p_idx not in dep_indices:
+                dep_indices.append(p_idx)
+        if dep_indices:
+            deps_by_idx[idx] = dep_indices
+
+    # Also enforce canonical parent-before-dedup ordering for raw (un-collapsed) invocations
+    for u_idxs in unit_indices.values():
+        if len(u_idxs) < 2:
             continue
-        ordered_primary.append(inv)
-        if inv.arm_id == "Arm_B2":
-            b2_pos[ukey] = len(ordered_primary) - 1
-            for waiting_cal in deferred_cal.pop(ukey, ()):
-                ordered_primary.append(waiting_cal)
-    for leftover in deferred_cal.values():
-        ordered_primary.extend(leftover)
+        for pos_a, idx_a in enumerate(u_idxs):
+            inv_a = base_list[idx_a]
+            if not _is_vardictrust_dedup_eligible(inv_a) or not inv_a.argv:
+                continue
+            tier_a = _canonical_arm_dedup_tier(inv_a.arm_id)
+            for idx_b in u_idxs[pos_a + 1 :]:
+                inv_b = base_list[idx_b]
+                if not _is_vardictrust_dedup_eligible(inv_b) or not inv_b.argv:
+                    continue
+                if inv_b.arm_id == "Arm_A" and len(inv_b.contig_shards) >= 22:
+                    continue
+                tier_b = _canonical_arm_dedup_tier(inv_b.arm_id)
+                if tier_b >= tier_a:
+                    continue
+                if _can_full_dedup_arm_from_source(inv_b, inv_a):
+                    deps = deps_by_idx.setdefault(idx_a, [])
+                    if idx_b not in deps:
+                        deps.append(idx_b)
+                elif inv_a.contig_shards and inv_b.contig_shards:
+                    b_shards_set = {
+                        (sh.contig, _normalized_arm_cli_signature(sh))
+                        for sh in inv_b.contig_shards
+                        if sh.contig is not None and sh.argv
+                    }
+                    a_matches_b = any(
+                        (sh.contig, _normalized_arm_cli_signature(sh)) in b_shards_set
+                        for sh in inv_a.contig_shards
+                        if sh.contig is not None and sh.argv
+                    )
+                    if a_matches_b and len(inv_b.contig_shards) >= len(inv_a.contig_shards):
+                        deps = deps_by_idx.setdefault(idx_a, [])
+                        if idx_b not in deps:
+                            deps.append(idx_b)
 
-    return [*ordered_primary, *deferred_arm_a]
+    emitted: list[ArmInvocation] = []
+    state: dict[int, int] = {}
+
+    def _emit(i: int) -> None:
+        st = state.get(i, 0)
+        if st in (1, 2):
+            return
+        state[i] = 1
+        for dep_i in deps_by_idx.get(i, ()):
+            _emit(dep_i)
+        state[i] = 2
+        emitted.append(base_list[i])
+
+    for i in range(len(base_list)):
+        _emit(i)
+    return emitted
 
 
 def _link_or_copy_file_atomic(src: Path, dst: Path) -> None:
@@ -3092,8 +3465,8 @@ def _link_or_copy_file_atomic(src: Path, dst: Path) -> None:
 
 def _materialize_deduped_arm_outputs(src_inv: ArmInvocation, dst_inv: ArmInvocation) -> None:
     """
-    Materialize `Arm_B2_cal` outputs (`.vcf.gz`/`.splice.tsv`, `.tbi`/`.csi`, and `.stats.json`
-    with `arm_id="Arm_B2_cal"` and `deduped_from_arm="Arm_B2"`) directly from `Arm_B2`.
+    Materialize `dst_inv` outputs (`.vcf.gz`/`.splice.tsv`/`.var`, `.tbi`/`.csi`, and `.stats.json`
+    with `arm_id=dst_inv.arm_id` and `deduped_from_arm=src_inv.arm_id`) directly from `src_inv`.
     """
     if (
         _is_arm_invocation_complete(dst_inv)
@@ -3101,14 +3474,46 @@ def _materialize_deduped_arm_outputs(src_inv: ArmInvocation, dst_inv: ArmInvocat
         and dst_inv.out_path.stat().st_mtime >= src_inv.out_path.stat().st_mtime
     ):
         print(
-            f"[arm_runner] RESUME-SKIP deduped complete arm={dst_inv.arm_id} item={dst_inv.item_id}",
+            f"[arm_runner] RESUME-SKIP deduped complete arm={dst_inv.arm_id} item={dst_inv.item_id} shard={dst_inv.contig}",
             flush=True,
         )
         return
     if not src_inv.out_path.is_file():
         if dst_inv.expected_unsupported:
             return
+        was_src_to, src_to_sec = _read_recorded_shard_timeout_sec(src_inv)
+        if was_src_to:
+            _cleanup_oom_partial_outputs(dst_inv)
+            src_wall = 0.0
+            try:
+                src_st = json.loads(src_inv.stats_json_path.read_text(encoding="utf-8"))
+                if isinstance(src_st, Mapping):
+                    src_wall = float(src_st.get("wall_seconds") or 0.0)
+            except (OSError, ValueError, TypeError):
+                src_wall = 0.0
+            dst_inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+            to_payload = {
+                "arm_id": dst_inv.arm_id,
+                "dataset_id": dst_inv.dataset_id,
+                "item_id": dst_inv.item_id,
+                "contig": dst_inv.contig,
+                "deduped_from_arm": src_inv.arm_id,
+                "timed_out": True,
+                "timeout_sec": src_to_sec,
+                "wall_seconds": round(max(0.0, src_wall), 3),
+                "exceptions_caught": 1,
+            }
+            tmp_to = dst_inv.stats_json_path.with_name(
+                f".{dst_inv.stats_json_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+            )
+            try:
+                tmp_to.write_text(json.dumps(to_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(tmp_to, dst_inv.stats_json_path)
+            finally:
+                tmp_to.unlink(missing_ok=True)
+            return
         if _is_arm_invocation_oom_killed(src_inv):
+            _cleanup_oom_partial_outputs(dst_inv)
             dst_inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
             oom_payload = {
                 "arm_id": dst_inv.arm_id,
@@ -3189,7 +3594,8 @@ def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
             with open(out_p, "rb") as fh:
                 if fh.read(2) != b"\x1f\x8b":
                     return False
-            if "--csi" in inv.argv:
+            notes_s = inv.notes or ""
+            if "--csi" in inv.argv or "[index=csi]" in notes_s:
                 csi_p = Path(f"{out_p}.csi")
                 if not (csi_p.is_file() and csi_p.stat().st_size > 0):
                     return False
@@ -3198,7 +3604,7 @@ def _is_arm_invocation_complete(inv: ArmInvocation) -> bool:
                 or "--index" in inv.argv
                 or bool(inv.contig_shards)
                 or inv.mode == "soc_unseen_oci"
-                or _DEDUP_B2_MARKER in inv.notes
+                or (_extract_deduped_from_arm(notes_s) is not None and "[index=none]" not in notes_s)
             ):
                 tbi_p = Path(f"{out_p}.tbi")
                 if not (tbi_p.is_file() and tbi_p.stat().st_size > 0):
@@ -3403,6 +3809,7 @@ def _merge_wgs_shard_stats_json(
     if all_shards_oom:
         merged["oom_killed"] = True
     loaded_any = False
+    deduped_shards: dict[str, str] = {}
     for sh in shard_invs:
         if not sh.stats_json_path.is_file():
             continue
@@ -3413,6 +3820,9 @@ def _merge_wgs_shard_stats_json(
         if not isinstance(data, Mapping):
             continue
         loaded_any = True
+        dedup_src = data.get("deduped_from_arm")
+        if isinstance(dedup_src, str) and dedup_src.strip():
+            deduped_shards[str(sh.contig or sh.item_id)] = dedup_src.strip()
         for k in sum_keys:
             if k in data and isinstance(data[k], (int, float)) and not isinstance(data[k], bool):
                 prev = merged.get(k, 0)
@@ -3421,6 +3831,10 @@ def _merge_wgs_shard_stats_json(
             if k in data and isinstance(data[k], (int, float)) and not isinstance(data[k], bool):
                 prev = merged.get(k, 0)
                 merged[k] = max(prev, data[k])
+    if deduped_shards:
+        merged["deduped_shards"] = deduped_shards
+        if shard_invs and len(deduped_shards) == len(shard_invs) and len(set(deduped_shards.values())) == 1:
+            merged["deduped_from_arm"] = next(iter(deduped_shards.values()))
     if not loaded_any:
         merged.setdefault("cpu_seconds", 0.0)
         merged.setdefault("wall_seconds", 0.0)
@@ -4507,39 +4921,138 @@ def run_pod_compute_and_harvest_live(
 
         # 1. Execute Plane 1 arms (modern candidate arms before 22-autosome legacy Arm_A;
         #    per-contig shards bounded by timeout + merged via bcftools concat -a -D + summed stats.json;
-        #    identical Arm_B2_cal materialized directly from Arm_B2 without redundant shard runs)
+        #    identical full-arm and shard-level VarDictRust invocations materialized directly from earlier arms)
         ordered_plane1_invs = [
             inv for inv in _order_plane1_arm_invocations(plan.arm_invocations) if _is_inv_ready_to_run(inv)
         ]
-        b2_by_unit: dict[tuple[str, str], ArmInvocation] = {
-            (i.dataset_id, i.item_id): i
-            for i in ordered_plane1_invs
-            if i.arm_id == "Arm_B2" and i.argv
-        }
+        completed_arms_by_unit: dict[tuple[str, str, str], ArmInvocation] = {}
+        completed_shards_by_unit_contig: dict[tuple[str, str, str, str], ArmInvocation] = {}
+
+        def _is_dedup_shard_settled(sh_dst: ArmInvocation, sh_src: ArmInvocation) -> bool:
+            if (
+                _is_arm_invocation_complete(sh_dst)
+                and sh_src.out_path.is_file()
+                and sh_dst.out_path.stat().st_mtime >= sh_src.out_path.stat().st_mtime
+            ):
+                return True
+            if not sh_src.out_path.is_file():
+                if _read_recorded_shard_timeout_sec(sh_src)[0] and _read_recorded_shard_timeout_sec(sh_dst)[0]:
+                    return True
+                if _is_arm_invocation_oom_killed(sh_src) and _is_arm_invocation_oom_killed(sh_dst):
+                    return True
+            return False
+
         for inv in ordered_plane1_invs:
-            if inv.arm_id == "Arm_B2_cal":
-                b2_peer = b2_by_unit.get((inv.dataset_id, inv.item_id))
-                if b2_peer is not None and _can_dedup_arm_b2_cal_from_b2(b2_peer, inv):
-                    _materialize_deduped_arm_outputs(b2_peer, inv)
+            dedup_parent_id = _extract_deduped_from_arm(inv.notes)
+            if dedup_parent_id is not None:
+                if inv.contig is not None:
+                    src_inv = completed_shards_by_unit_contig.get(
+                        (inv.dataset_id, inv.item_id, dedup_parent_id, inv.contig)
+                    )
+                else:
+                    src_inv = completed_arms_by_unit.get((inv.dataset_id, inv.item_id, dedup_parent_id))
+                if src_inv is not None:
+                    _materialize_deduped_arm_outputs(src_inv, inv)
+                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                    if inv.contig is not None:
+                        completed_shards_by_unit_contig[
+                            (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
+                        ] = inv
                     continue
+                if not inv.argv:
+                    raise RuntimeError(
+                        f"Pod {plan.pod_id} Plane 1 deduped arm {inv.arm_id!r} ({inv.item_id}, shard={inv.contig}) "
+                        f"has empty argv without resolved dedup parent {dedup_parent_id!r}"
+                    )
+
+            if inv.arm_id == "Arm_B2_cal":
+                b2_peer = completed_arms_by_unit.get((inv.dataset_id, inv.item_id, "Arm_B2"))
+                if b2_peer is not None and b2_peer.argv and _can_dedup_arm_b2_cal_from_b2(b2_peer, inv):
+                    _materialize_deduped_arm_outputs(b2_peer, inv)
+                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                    continue
+
             if not inv.argv or inv.mode == "soc_published":
                 continue
             if inv.contig_shards:
+                if arm_runner is None and _is_premerged_only_sharded_arm_on_disk(inv):
+                    print(
+                        f"[arm_runner] RESUME-SKIP pre-merged complete arm={inv.arm_id} item={inv.item_id}",
+                        flush=True,
+                    )
+                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                    continue
+
+                def _resolve_shard_dedup_source(sh_cand: ArmInvocation) -> ArmInvocation | None:
+                    if sh_cand.contig is None or not _is_vardictrust_dedup_eligible(sh_cand):
+                        return None
+                    sh_parent_id = _extract_deduped_from_arm(sh_cand.notes)
+                    if sh_parent_id is not None:
+                        return completed_shards_by_unit_contig.get(
+                            (sh_cand.dataset_id, sh_cand.item_id, sh_parent_id, sh_cand.contig)
+                        )
+                    return None
+
                 all_shards_preexisting = (arm_runner is None) and all(
                     (
-                        _is_arm_invocation_complete(sh)
-                        or _is_arm_invocation_timed_out(sh)
-                        or _is_arm_invocation_oom_killed(sh)
+                        _is_dedup_shard_settled(sh, src_sh)
+                        if (src_sh := _resolve_shard_dedup_source(sh)) is not None
+                        else (
+                            _is_arm_invocation_complete(sh)
+                            or _is_arm_invocation_timed_out(sh)
+                            or _is_arm_invocation_oom_killed(sh)
+                        )
                     )
                     for sh in inv.contig_shards
                 )
                 inv_timed_out_contigs: list[str] = []
                 inv_oom_killed_contigs: list[str] = []
                 for sh in inv.contig_shards:
+                    src_sh = _resolve_shard_dedup_source(sh)
+                    if src_sh is not None and src_sh.arm_id != sh.arm_id:
+                        _materialize_deduped_arm_outputs(src_sh, sh)
+                        if sh.contig is not None:
+                            completed_shards_by_unit_contig[
+                                (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
+                            ] = sh
+                        if not src_sh.out_path.is_file():
+                            ctg_lbl = str(sh.contig or sh.item_id)
+                            if _read_recorded_shard_timeout_sec(src_sh)[0]:
+                                inv_timed_out_contigs.append(ctg_lbl)
+                                timed_out_shards_all.append(
+                                    {
+                                        "arm_id": sh.arm_id,
+                                        "dataset_id": sh.dataset_id,
+                                        "item_id": sh.item_id,
+                                        "contig": ctg_lbl,
+                                    }
+                                )
+                            elif _is_arm_invocation_oom_killed(src_sh):
+                                inv_oom_killed_contigs.append(ctg_lbl)
+                                oom_killed_shards_all.append(
+                                    {
+                                        "arm_id": sh.arm_id,
+                                        "dataset_id": sh.dataset_id,
+                                        "item_id": sh.item_id,
+                                        "contig": ctg_lbl,
+                                        "exit_code": _SHARD_OOM_EXIT_CODE,
+                                    }
+                                )
+                        continue
+                    if not sh.argv:
+                        raise RuntimeError(
+                            f"Pod {plan.pod_id} Plane 1 shard {sh.arm_id!r} ({sh.item_id}, shard={sh.contig}) "
+                            f"has empty argv without resolved dedup source ({sh.notes!r})"
+                        )
+
                     rc = int(exec_fn(sh))
                     executed_arms += 1
                     if sh.expected_unsupported:
                         continue
+                    if sh.contig is not None and _is_vardictrust_dedup_eligible(sh):
+                        completed_shards_by_unit_contig[
+                            (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
+                        ] = sh
                     if rc == _SHARD_TIMEOUT_EXIT_CODE:
                         ctg_lbl = str(sh.contig or sh.item_id)
                         inv_timed_out_contigs.append(ctg_lbl)
@@ -4637,6 +5150,7 @@ def run_pod_compute_and_harvest_live(
                                 timed_out_shards=inv_timed_out_contigs,
                                 oom_killed_shards=inv_oom_killed_contigs,
                             )
+                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
             else:
                 rc = int(exec_fn(inv))
                 executed_arms += 1
@@ -4659,6 +5173,12 @@ def run_pod_compute_and_harvest_live(
                             exit_code=rc,
                             wall_seconds=arm_wall_sec.get((inv.arm_id, inv.item_id, inv.contig), 0.0),
                         )
+                    if _is_vardictrust_dedup_eligible(inv):
+                        completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                        if inv.contig is not None:
+                            completed_shards_by_unit_contig[
+                                (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
+                            ] = inv
                     continue
                 if rc != 0:
                     err_tail = last_arm_stderr.get((inv.arm_id, inv.item_id, inv.contig), "")
@@ -4667,6 +5187,12 @@ def run_pod_compute_and_harvest_live(
                         f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) "
                         f"failed with exit code {rc}{err_suffix}"
                     )
+                if _is_vardictrust_dedup_eligible(inv):
+                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                    if inv.contig is not None:
+                        completed_shards_by_unit_contig[
+                            (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
+                        ] = inv
 
         # 2. Execute Unseen SoC (with 2-phase auto-canary driver + ClairS per-item output finalization)
         if plan.unseen_soc_enabled:

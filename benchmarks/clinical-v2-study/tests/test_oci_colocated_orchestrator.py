@@ -1846,10 +1846,10 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Verify long-read / non-Illumina WGS modern per-shard timeout ceiling is 72000s (20h),
-    short-read Illumina WGS modern shards cap at 14400s (4h) to avoid 20h stalls on the
-    known v1.3 C03-D1 chr2 satellite storm, legacy Arm_A stays 14400s, non-WGS / panel
-    shards stay 36000s, and unsharded non-WGS invocations stay None.
+    Verify preseted ONT/HiFi long-read WGS modern per-shard timeout ceiling is 36000s (10h),
+    un-preseted ONT/HiFi Arm_B1/Arm_B1_gateG caps at 10800s (3h), ALL short-read (non-ONT/non-HiFi)
+    WGS modern shards cap at 14400s (4h) to fail-fast on hotspots like C03-D1 chr2, legacy Arm_A
+    stays 14400s, non-WGS / panel shards stay 36000s, and unsharded non-WGS invocations stay None.
     """
     from lib.caller_arms import ArmInvocation
     from lib.oci_colocated_orchestrator import (
@@ -1874,8 +1874,8 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
     ):
         monkeypatch.delenv(env_k, raising=False)
 
-    assert _LONG_READ_WGS_SHARD_TIMEOUT_SEC == 72000.0
-    assert _WGS_SHARD_TIMEOUT_SEC == 72000.0
+    assert _LONG_READ_WGS_SHARD_TIMEOUT_SEC == 36000.0
+    assert _WGS_SHARD_TIMEOUT_SEC == 36000.0
     assert _UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC == 10800.0
     assert _SHORT_READ_WGS_SHARD_TIMEOUT_SEC == 14400.0
     assert _NON_WGS_SHARD_TIMEOUT_SEC == 36000.0
@@ -1905,8 +1905,8 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
     for sh_a in by_arm["Arm_A"].contig_shards:
         assert _resolve_shard_timeout_sec(sh_a) == 14400.0
 
-    # 1b. --preset hifi|ont & long-read sub-arms & non-Illumina WGS (Ultima/Axelios/Onso) keep 72000s (20h),
-    #     EXCEPT un-preseted Arm_B1 on ONT/HiFi (no --preset flag) caps at 10800s (3h)
+    # 1b. --preset hifi|ont & long-read sub-arms keep 36000s (10h), un-preseted Arm_B1 on ONT/HiFi caps at 10800s (3h),
+    #     and non-ONT/non-HiFi short-read WGS (Ultima/Axelios/Onso) caps at 14400s (4h)
     p4b_mf = oci_tmp_dir / "p4b_timeout_ceil.json"
     _write_verbatim_manifest_slice(p4b_mf, {"P4b_C16D3_HG005_ONT_R1041_SUP_PAW88001"})
     plan_p4b = build_colocated_pod_execution_plan(
@@ -1926,14 +1926,14 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
     for modern_arm in ("Arm_B2", "SubArm_fisher"):
         for sh in by_arm_ont[modern_arm].contig_shards:
             assert _is_long_read_or_non_illumina_wgs_invocation(sh) is True
-            assert _resolve_shard_timeout_sec(sh) == 72000.0
+            assert _resolve_shard_timeout_sec(sh) == 36000.0
     for sh_a in by_arm_ont["Arm_A"].contig_shards:
         assert _resolve_shard_timeout_sec(sh_a) == 14400.0
 
-    for ds_id, item_id in (
-        ("C15-D3", "P10_C15D3_HG008_Revio_HiFi_T_106x"),
-        ("C11-D2", "P9_C11D2_HG008_Ultima_T_157x"),
-        ("C08-D1", "P8_C08D1_HG008_Axelios1_T_119X"),
+    for ds_id, item_id, expected_sec in (
+        ("C15-D3", "P10_C15D3_HG008_Revio_HiFi_T_106x", 36000.0),
+        ("C11-D2", "P9_C11D2_HG008_Ultima_T_157x", 14400.0),
+        ("C08-D1", "P8_C08D1_HG008_Axelios1_T_119X", 14400.0),
     ):
         lr_shard = ArmInvocation(
             arm_id="Arm_B2",
@@ -1945,10 +1945,10 @@ def test_wgs_72000s_shard_timeout_preserves_non_wgs_and_arm_a_timeouts(
             expected_unsupported=False,
             mode="somatic",
             ref_fasta_id="GRCh38_GIABv3",
-            notes="Long-read / non-Illumina WGS shard",
+            notes="WGS shard",
             contig="chr1",
         )
-        assert _resolve_shard_timeout_sec(lr_shard) == 72000.0
+        assert _resolve_shard_timeout_sec(lr_shard) == expected_sec
 
     # 2. Unsharded P1 non-WGS / panel invocations remain None; sharded non-WGS / panel shards remain 36000s
     p1_mf = oci_tmp_dir / "p1_non_wgs_timeout.json"
@@ -2008,7 +2008,7 @@ def test_resume_retries_timed_out_shard_when_recorded_timeout_lt_effective_and_s
     cram_dst = oci_tmp_dir / "prestage" / "pods" / "P4b" / "C16-D3_HG005_ONT_R1041_SUP_PAW88001.cram"
     _write_real_colo829_cram31_slice(cram_dst, ref_fa=ref_dst)
 
-    # Use 3-contig WGS SubArm_fisher (chr1, chr21, chr22) so modern WGS 72000s timeout applies
+    # Use 3-contig ONT WGS SubArm_fisher (chr1, chr21, chr22) so ONT WGS 36000s timeout applies
     plan = build_colocated_pod_execution_plan(
         "P4b",
         manifest_path=p4b_slice,
@@ -2045,8 +2045,8 @@ def test_resume_retries_timed_out_shard_when_recorded_timeout_lt_effective_and_s
     monkeypatch.setattr(orch.subprocess, "run", fake_run)
     shared_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "retry_timeout_ledger.jsonl")
 
-    # Phase 1: Simulate legacy 36000s ceiling where sh_chr21 times out at 36000.0s
-    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "36000")
+    # Phase 1: Simulate lower 18000s ceiling where sh_chr21 times out at 18000.0s
+    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "18000")
     run_pod_compute_and_harvest_live(
         plan,
         ledger=shared_ledger,
@@ -2055,20 +2055,20 @@ def test_resume_retries_timed_out_shard_when_recorded_timeout_lt_effective_and_s
         eval_subprocess_runner=None,
         compute_only=True,
     )
-    assert [t for _, t in seen_timeouts] == [36000.0, 36000.0, 36000.0]
-    assert _is_arm_invocation_timed_out(sh_chr21) is True  # 36000.0 >= 36000.0
-    rec_36k = json.loads(sh_chr21.stats_json_path.read_text(encoding="utf-8"))
-    assert rec_36k["timed_out"] is True and rec_36k["timeout_sec"] == 36000.0
+    assert [t for _, t in seen_timeouts] == [18000.0, 18000.0, 18000.0]
+    assert _is_arm_invocation_timed_out(sh_chr21) is True  # 18000.0 >= 18000.0
+    rec_18k = json.loads(sh_chr21.stats_json_path.read_text(encoding="utf-8"))
+    assert rec_18k["timed_out"] is True and rec_18k["timeout_sec"] == 18000.0
     merged_stats_1 = json.loads(fisher_inv.stats_json_path.read_text(encoding="utf-8"))
     assert merged_stats_1["timed_out_shards"] == ["chr21"]
 
-    # Phase 2: While effective timeout is <= recorded (e.g. 36000s or 30000s), RESUME-SKIP skips sh_chr21
+    # Phase 2: While effective timeout is <= recorded (e.g. 18000s or 15000s), RESUME-SKIP skips sh_chr21
     seen_timeouts.clear()
     capsys.readouterr()
     fresh_ledger_same_cap = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "same_cap_ledger.jsonl")
-    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "30000")
-    assert _is_arm_invocation_timed_out(sh_chr21) is True  # 36000.0 >= 30000.0
-    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "36000")
+    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "15000")
+    assert _is_arm_invocation_timed_out(sh_chr21) is True  # 18000.0 >= 15000.0
+    monkeypatch.setenv("VARDICTRUST_SHARD_TIMEOUT_SEC", "18000")
     run_pod_compute_and_harvest_live(
         plan,
         ledger=fresh_ledger_same_cap,
@@ -2081,11 +2081,11 @@ def test_resume_retries_timed_out_shard_when_recorded_timeout_lt_effective_and_s
     out_phase2 = capsys.readouterr().out
     assert "RESUME-SKIP previously TIMED_OUT" in out_phase2
 
-    # Phase 3: Raise ceiling to default 72000s (recorded 36000.0 < effective 72000.0).
+    # Phase 3: Raise ceiling to default ONT 36000s (recorded 18000.0 < effective 36000.0).
     # Even against `shared_ledger` (which already recorded COMPLETED!), sh_chr21 MUST automatically retry,
     # while complete shards sh_chr1 & sh_chr22 remain skipped, and merged VCF + stats are rebuilt cleanly!
     monkeypatch.delenv("VARDICTRUST_SHARD_TIMEOUT_SEC", raising=False)
-    assert _is_arm_invocation_timed_out(sh_chr21) is False  # 36000.0 < 72000.0
+    assert _is_arm_invocation_timed_out(sh_chr21) is False  # 18000.0 < 36000.0
     should_timeout_chr21 = False
     seen_timeouts.clear()
     capsys.readouterr()
@@ -2098,7 +2098,7 @@ def test_resume_retries_timed_out_shard_when_recorded_timeout_lt_effective_and_s
         eval_subprocess_runner=None,
         compute_only=True,
     )
-    assert seen_timeouts == [(str(sh_chr21.out_path), 72000.0)]
+    assert seen_timeouts == [(str(sh_chr21.out_path), 36000.0)]
     out_phase3 = capsys.readouterr().out
     assert "RETRY previously TIMED_OUT" in out_phase3
     assert _is_arm_invocation_complete(sh_chr21) is True
@@ -2229,10 +2229,10 @@ def test_p7_ont_unpreseted_arm_b1_stratum3_scoping_24shard_preserve_and_10800s_t
        (`P7` `HPC-9b_Hs578_Tumor_ONT` + `HPC-9c_ClinONT`, `P6a` `C16-D4`, `P4b` `C16-D3`) is
        scoped to the 3-contig stratum (`chr1,chr21,chr22`, or `1,21,22` on GRCh37) UNLESS all
        24 shards already exist on disk (preserving completed `P4b`/`P5a`/`P10b`).
-    2. `Arm_B2` & `Arm_B2_cal` (`--preset ont`) keep all 24 contigs and 72000s timeout; HiFi
+    2. `Arm_B2` (`--preset ont`) keeps all 24 contigs and 36000s (10h) timeout; HiFi
        `Arm_B1` (`P7` `HPC-8a`) keeps 24 contigs while capping per-shard timeout at 10800s (3h);
-       non-Illumina WGS (`Ultima` `C11-D2`, `Axelios` `C08-D1`, `PacBio Onso` `C11-D1`) keeps
-       72000s even on un-preseted `Arm_B1`.
+       non-ONT/non-HiFi short-read WGS (`Ultima` `C11-D2`, `Axelios` `C08-D1`, `PacBio Onso` `C11-D1`)
+       caps at 14400s (4h).
     """
     from lib.caller_arms import GRCH38_PRIMARY_CONTIGS, ArmInvocation
     from lib.oci_colocated_orchestrator import (
@@ -2273,7 +2273,7 @@ def test_p7_ont_unpreseted_arm_b1_stratum3_scoping_24shard_preserve_and_10800s_t
     invs_by_ds_arm = {(inv.dataset_id, inv.arm_id): inv for inv in plan_p7.arm_invocations}
     ev_by_ds = {ev.dataset_id: ev for ev in plan_p7.evaluation_units}
 
-    # (a) HPC-9b & HPC-9c ONT un-preseted Arm_B1 -> 3-contig stratum + 10800s timeout; Arm_B2 (--preset ont) -> 24 contigs + 72000s
+    # (a) HPC-9b & HPC-9c ONT un-preseted Arm_B1 -> 3-contig stratum + 10800s timeout; Arm_B2 (--preset ont) -> 24 contigs + 36000s
     for ont_ds in ("HPC-9b", "HPC-9c"):
         ont_b1 = invs_by_ds_arm[(ont_ds, "Arm_B1")]
         ont_b2 = invs_by_ds_arm[(ont_ds, "Arm_B2")]
@@ -2289,9 +2289,9 @@ def test_p7_ont_unpreseted_arm_b1_stratum3_scoping_24shard_preserve_and_10800s_t
         assert [sh.contig for sh in ont_b2.contig_shards] == list(GRCH38_PRIMARY_CONTIGS)
         for sh in ont_b2.contig_shards:
             assert _is_long_read_or_non_illumina_wgs_invocation(sh) is True
-            assert _resolve_shard_timeout_sec(sh) == 72000.0
+            assert _resolve_shard_timeout_sec(sh) == 36000.0
 
-    # (b) HPC-8a HiFi un-preseted Arm_B1 keeps 24 contigs, capped at 10800s; Arm_B2 (--preset hifi) keeps 72000s
+    # (b) HPC-8a HiFi un-preseted Arm_B1 keeps 24 contigs, capped at 10800s; Arm_B2 (--preset hifi) keeps 36000s
     hifi_b1 = invs_by_ds_arm[("HPC-8a", "Arm_B1")]
     hifi_b2 = invs_by_ds_arm[("HPC-8a", "Arm_B2")]
     assert len(hifi_b1.contig_shards) == 24
@@ -2300,14 +2300,14 @@ def test_p7_ont_unpreseted_arm_b1_stratum3_scoping_24shard_preserve_and_10800s_t
         assert _resolve_shard_timeout_sec(sh) == 10800.0
     for sh in hifi_b2.contig_shards:
         assert _is_long_read_or_non_illumina_wgs_invocation(sh) is True
-        assert _resolve_shard_timeout_sec(sh) == 72000.0
+        assert _resolve_shard_timeout_sec(sh) == 36000.0
 
     # (c) C03-D4 Illumina WGS Arm_B1 keeps 24 contigs and 14400s short-read timeout
     ilmn_b1 = invs_by_ds_arm[("C03-D4", "Arm_B1")]
     assert len(ilmn_b1.contig_shards) == 24
     assert all(_resolve_shard_timeout_sec(sh) == 14400.0 for sh in ilmn_b1.contig_shards)
 
-    # (d) Non-Illumina short-read WGS (Ultima C11-D2, Axelios C08-D1, PacBio Onso C11-D1) keep 72000s EVEN on un-preseted Arm_B1!
+    # (d) Non-Illumina short-read WGS (Ultima C11-D2, Axelios C08-D1, PacBio Onso C11-D1) ALSO cap at 14400s (4h)!
     for non_ilmn_ds, non_ilmn_item in (
         ("C11-D2", "P9_C11D2_HG008_Ultima_T_157x"),
         ("C08-D1", "P8_C08D1_HG008_Axelios1_T_119X"),
@@ -2339,13 +2339,13 @@ def test_p7_ont_unpreseted_arm_b1_stratum3_scoping_24shard_preserve_and_10800s_t
             expected_unsupported=False,
             mode="somatic",
             ref_fasta_id="GRCh38.d1.vd1",
-            notes="Un-preseted Arm_B1 on non-Illumina WGS",
+            notes="Un-preseted Arm_B1 on non-Illumina short-read WGS",
             contig="chr1",
         )
-        assert _is_long_read_or_non_illumina_wgs_invocation(non_ilmn_b1) is True
-        assert _resolve_shard_timeout_sec(non_ilmn_b1) == 72000.0
+        assert _is_long_read_or_non_illumina_wgs_invocation(non_ilmn_b1) is False
+        assert _resolve_shard_timeout_sec(non_ilmn_b1) == 14400.0
 
-    # Preseted Arm_B1 (--preset ont / --preset hifi) also keeps 72000s
+    # Preseted Arm_B1 (--preset ont / --preset hifi) keeps 36000s (10h)
     preseted_b1 = ArmInvocation(
         arm_id="Arm_B1",
         dataset_id="HPC-9b",
@@ -2377,7 +2377,7 @@ def test_p7_ont_unpreseted_arm_b1_stratum3_scoping_24shard_preserve_and_10800s_t
         contig="chr4",
     )
     assert _is_long_read_or_non_illumina_wgs_invocation(preseted_b1) is True
-    assert _resolve_shard_timeout_sec(preseted_b1) == 72000.0
+    assert _resolve_shard_timeout_sec(preseted_b1) == 36000.0
 
     # GRCh37 / hs37d5 stratum3 scoping uses ('1', '21', '22')
     b37_shards = tuple(
@@ -2851,9 +2851,9 @@ def test_unpreseted_long_read_arm_b1_gateg_shard_timeout_cap(
 ) -> None:
     """
     Verify un-preseted ONT/HiFi `Arm_B1_gateG` shards receive the 10800.0s (3h) cap,
-    while preseted `--preset ont`/`--preset hifi` `Arm_B1_gateG` (72000.0s),
-    non-Illumina short-read WGS (`Ultima`/`Axelios`/`Onso`) `Arm_B1_gateG` (72000.0s),
-    and Illumina short-read WGS `Arm_B1_gateG` (14400.0s) remain unchanged.
+    while preseted `--preset ont`/`--preset hifi` `Arm_B1_gateG` keeps 36000.0s (10h)
+    and all short-read WGS (`Illumina`, `Ultima`, `Axelios`, `Onso`) `Arm_B1_gateG`
+    caps at 14400.0s (4h).
     """
     from lib.caller_arms import ArmInvocation
     from lib.oci_colocated_orchestrator import (
@@ -2916,7 +2916,7 @@ def test_unpreseted_long_read_arm_b1_gateg_shard_timeout_cap(
         assert _is_long_read_or_non_illumina_wgs_invocation(sh) is False
         assert _resolve_shard_timeout_sec(sh) == 14400.0
 
-    # 2. Preseted --preset ont / --preset hifi Arm_B1_gateG -> 72000.0s (20h)
+    # 2. Preseted --preset ont / --preset hifi Arm_B1_gateG -> 36000.0s (10h)
     for ds_id, item_id, preset_tok in (
         ("HPC-9b", "P7_HPC9b_Hs578_Tumor_ONT", "ont"),
         ("HPC-8a", "P7_HPC8a_Hs578_Tumor_HiFi", "hifi"),
@@ -2955,9 +2955,9 @@ def test_unpreseted_long_read_arm_b1_gateg_shard_timeout_cap(
         )
         assert _is_unpreseted_long_read_arm_b1_invocation(preseted_gg) is False
         assert _is_long_read_or_non_illumina_wgs_invocation(preseted_gg) is True
-        assert _resolve_shard_timeout_sec(preseted_gg) == 72000.0
+        assert _resolve_shard_timeout_sec(preseted_gg) == 36000.0
 
-    # 3. Non-Illumina short-read WGS (Ultima, Axelios, Onso) Arm_B1_gateG -> 72000.0s (20h)
+    # 3. Non-Illumina short-read WGS (Ultima, Axelios, Onso) Arm_B1_gateG -> 14400.0s (4h)
     for non_ilmn_ds, non_ilmn_item in (
         ("C11-D2", "P9_C11D2_HG008_Ultima_T_157x"),
         ("C08-D1", "P8_C08D1_HG008_Axelios1_T_119X"),
@@ -2994,15 +2994,692 @@ def test_unpreseted_long_read_arm_b1_gateg_shard_timeout_cap(
             contig="chr1",
         )
         assert _is_unpreseted_long_read_arm_b1_invocation(non_ilmn_gg) is False
-        assert _is_long_read_or_non_illumina_wgs_invocation(non_ilmn_gg) is True
-        assert _resolve_shard_timeout_sec(non_ilmn_gg) == 72000.0
+        assert _is_long_read_or_non_illumina_wgs_invocation(non_ilmn_gg) is False
+        assert _resolve_shard_timeout_sec(non_ilmn_gg) == 14400.0
 
 
+def test_item1_short_read_4h_cap_vs_preseted_ont_hifi_10h_and_unpreseted_3h_across_p8a_p8c_p9_p10b(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Item 1 regression:
+    - Preseted `--preset ont` (`P10b` `C16-D2` ONT_UL, where `w11_p10b` `chr1` legitimately took 9.55h)
+      and `--preset hifi` (`P10a` `C15-D3` Revio HiFi) single-contig WGS shards keep 10h (`36000.0s`).
+    - Un-preseted ONT/HiFi `Arm_B1` and `Arm_B1_gateG` keep 3h (`10800.0s`).
+    - ALL short-read single-contig WGS shards (`non-ONT`/`non-HiFi` across `P8a` Illumina 195x + NovaSeqX,
+      `P8c` Roche Axelios + Element AVITI, `P9` Ultima UG100) cap at 4h (`14400.0s`).
+    """
+    from lib.oci_colocated_orchestrator import _resolve_shard_timeout_sec
+
+    for env_k in (
+        "VARDICTRUST_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_SHORT_READ_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC",
+    ):
+        monkeypatch.delenv(env_k, raising=False)
+
+    gate_info = {"locked": True, "gate_g_mask": "all", "provenance": "live_issue185"}
+
+    # 1. P10b ONT_UL (C16-D2) and P10a HiFi (C15-D3)
+    for pod_id, item_ids in (
+        ("P10b", {"P10_C16D2_HG008_T_ONT_UL_54x", "P10_C16D2_HG008_NP_ONT_41x"}),
+        ("P10a", {"P10_C15D3_HG008_Revio_HiFi_T_106x", "P10_C15D3_HG008_Revio_HiFi_N_D_68x"}),
+    ):
+        mf_p = oci_tmp_dir / f"{pod_id}_item1.json"
+        _write_verbatim_manifest_slice(mf_p, item_ids)
+        plan_lr = build_colocated_pod_execution_plan(
+            pod_id,
+            manifest_path=mf_p,
+            cache_dir=oci_tmp_dir,
+            engine_tag="v1.3.x-baseline",
+            gate_g_info=gate_info,
+            include_unseen_soc=False,
+        )
+        by_arm_lr = {inv.arm_id: inv for inv in plan_lr.arm_invocations}
+        for unpreseted_arm in ("Arm_B1", "Arm_B1_gateG"):
+            assert by_arm_lr[unpreseted_arm].contig_shards
+            for sh in by_arm_lr[unpreseted_arm].contig_shards:
+                assert _resolve_shard_timeout_sec(sh) == 10800.0
+        for preseted_arm in ("Arm_B2", "Arm_B2_cal", "UC-14_2A_ffpe_lr_nm005"):
+            assert by_arm_lr[preseted_arm].contig_shards
+            for sh in by_arm_lr[preseted_arm].contig_shards:
+                assert _resolve_shard_timeout_sec(sh) == 36000.0
+
+    # 2. Short-read WGS pods: P8a (C03-D1 Illumina 195x + C12-D1 NovaSeqX), P8c (C08-D1 Axelios + C11-D3 AVITI), P9 (C11-D2 Ultima)
+    for pod_id, item_ids in (
+        (
+            "P8a",
+            {
+                "P8_C03D1_HG008_BCM_ILMN_T_195x",
+                "P8_C03D1_HG008_BCM_ILMN_N_D_169x",
+                "P8_C12D1_HG008_ND_3FLOWCELL_NovaSeqX",
+            },
+        ),
+        (
+            "P8c",
+            {
+                "P8_C08D1_HG008_Axelios1_T_119X",
+                "P8_C08D1_HG008_Axelios1_N_D_44X",
+                "P8_C11D3_HG008_AVITI_T_111x",
+                "P8_C11D3_HG008_AVITI_N_D_77x",
+            },
+        ),
+        (
+            "P9",
+            {
+                "P9_C11D2_HG008_Ultima_T_157x",
+                "P9_C11D2_HG008_Ultima_N_D_160x",
+            },
+        ),
+    ):
+        mf_sr = oci_tmp_dir / f"{pod_id}_item1_sr.json"
+        _write_verbatim_manifest_slice(mf_sr, item_ids)
+        plan_sr = build_colocated_pod_execution_plan(
+            pod_id,
+            manifest_path=mf_sr,
+            cache_dir=oci_tmp_dir,
+            engine_tag="v1.3.x-baseline",
+            gate_g_info=gate_info,
+            include_unseen_soc=False,
+        )
+        sharded_checked = 0
+        for inv in plan_sr.arm_invocations:
+            for sh in inv.contig_shards:
+                sharded_checked += 1
+                assert _resolve_shard_timeout_sec(sh) == 14400.0, (pod_id, inv.dataset_id, inv.arm_id, sh.contig)
+        assert sharded_checked >= 24
 
 
+def test_item2_generalized_full_and_shard_dedup_p1_p8c_p9_index_preservation_and_parent_ordering(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    Item 2 regression:
+    1. P1 full-arm dedup:
+       - `Arm_B1 == Arm_B2` & `Arm_B1 == UC-9_2A_crispr_flank50` on `C09-D1` (and `Arm_B2 == UC-9_2A_crispr_flank50`
+         when `crispr` preset is active; distinct `UC-9_2C_crispr_flank100` NOT deduped).
+       - `Arm_B2_cal == UC-7_2C_ctdna_hs_solid` on `C07-D1` (distinct `UC-7_2A_ctdna_vd4_q25` NOT deduped).
+       - `Arm_B2 == UC-10_2A_splice_default` on `C10-D1` when `rna` preset is active (`Arm_B1` when `None`;
+         distinct `UC-10_2C_splice_q20` NOT deduped).
+       - Non-VarDictRust `Arm_SoC_*` arms are NEVER deduped; `--tbi` vs `--csi` (`C12-D2` `SubArm_csi` vs `Arm_B1`)
+         is strictly preserved and NOT falsely deduped.
+    2. P9 / P8c shard-level dedup:
+       - `UC-11_2A_chem_nm005` (`chr1`, `chr21`, `chr22`) reuses `Arm_B2_cal` shards without re-running,
+         merges ONLY the 3 stratum contigs, records `deduped_from_arm == "Arm_B2_cal"` in shard & merged stats,
+         keeps `evaluation_units.arm_shard_contigs["UC-11_2A_chem_nm005"] == ("chr1", "chr21", "chr22")`, and
+         propagates parent shard timeouts cleanly without `FileNotFoundError`.
+    3. Parent arm is always ordered strictly before any deduped arm (even when input order is reversed).
+    """
+    import gzip
+    from lib.oci_colocated_orchestrator import (
+        _extract_deduped_from_arm,
+        _is_arm_invocation_complete,
+        _is_arm_invocation_timed_out,
+        _order_plane1_arm_invocations,
+    )
+
+    # 1a. P1 full-arm dedup with available_presets=None (v1.3.0 6-preset table)
+    p1_mf = oci_tmp_dir / "p1_item2.json"
+    _write_verbatim_manifest_slice(
+        p1_mf,
+        {
+            "P1_C09D1_CRISPECTOR_SRR11670829",
+            "P1_C07D1_HD780_0p5_SRR12656947",
+            "P1_C10D1_HG002_mRNA",
+        },
+    )
+    plan_p1_v130 = build_colocated_pod_execution_plan(
+        "P1",
+        manifest_path=p1_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        available_presets=(),
+        include_unseen_soc=False,
+    )
+    p1_v130_map = {(inv.dataset_id, inv.arm_id): inv for inv in plan_p1_v130.arm_invocations}
+    # C09-D1: Arm_B2, Arm_B2_cal, and UC-9_2A_crispr_flank50 all dedup from Arm_B1; UC-9_2C_crispr_flank100 & Arm_SoC_crispresso2 do NOT
+    assert p1_v130_map[("C09-D1", "Arm_B1")].argv
+    assert p1_v130_map[("C09-D1", "Arm_B2")].argv == []
+    assert _extract_deduped_from_arm(p1_v130_map[("C09-D1", "Arm_B2")].notes) == "Arm_B1"
+    assert p1_v130_map[("C09-D1", "UC-9_2A_crispr_flank50")].argv == []
+    assert _extract_deduped_from_arm(p1_v130_map[("C09-D1", "UC-9_2A_crispr_flank50")].notes) == "Arm_B1"
+    assert p1_v130_map[("C09-D1", "UC-9_2C_crispr_flank100")].argv
+    assert _extract_deduped_from_arm(p1_v130_map[("C09-D1", "Arm_SoC_crispresso2")].notes) is None
+    assert p1_v130_map[("C09-D1", "Arm_SoC_crispresso2")].argv
+
+    # 1b. P1 full-arm dedup with workflow presets (ctdna, crispr, rna)
+    plan_p1_presets = build_colocated_pod_execution_plan(
+        "P1",
+        manifest_path=p1_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        available_presets=("wgs", "wes", "amplicon", "ctdna", "crispr", "rna"),
+        include_unseen_soc=False,
+    )
+    p1_pr_map = {(inv.dataset_id, inv.arm_id): inv for inv in plan_p1_presets.arm_invocations}
+    # C07-D1: UC-7_2C_ctdna_hs_solid dedups from Arm_B2_cal; UC-7_2A_ctdna_vd4_q25 runs
+    assert p1_pr_map[("C07-D1", "Arm_B2_cal")].argv
+    assert p1_pr_map[("C07-D1", "UC-7_2C_ctdna_hs_solid")].argv == []
+    assert _extract_deduped_from_arm(p1_pr_map[("C07-D1", "UC-7_2C_ctdna_hs_solid")].notes) == "Arm_B2_cal"
+    assert p1_pr_map[("C07-D1", "UC-7_2A_ctdna_vd4_q25")].argv
+    # C10-D1: UC-10_2A_splice_default (.splice.tsv) dedups from Arm_B2; UC-10_2C_splice_q20 runs
+    assert p1_pr_map[("C10-D1", "Arm_B2")].argv
+    assert p1_pr_map[("C10-D1", "UC-10_2A_splice_default")].argv == []
+    assert _extract_deduped_from_arm(p1_pr_map[("C10-D1", "UC-10_2A_splice_default")].notes) == "Arm_B2"
+    assert p1_pr_map[("C10-D1", "UC-10_2C_splice_q20")].argv
+    # C09-D1 with crispr preset: Arm_B1 (--compat=off) != Arm_B2 (--preset crispr), and UC-9_2A_crispr_flank50 dedups from Arm_B2
+    assert p1_pr_map[("C09-D1", "Arm_B1")].argv
+    assert p1_pr_map[("C09-D1", "Arm_B2")].argv
+    assert _extract_deduped_from_arm(p1_pr_map[("C09-D1", "UC-9_2A_crispr_flank50")].notes) == "Arm_B2"
+
+    # 1c. --tbi vs --csi preservation on P3 C12-D2: SubArm_csi (--csi) must NOT dedup from Arm_B1 (--tbi)
+    p3_c12_mf = oci_tmp_dir / "p3_c12d2_csi.json"
+    _write_verbatim_manifest_slice(p3_c12_mf, {"P3_C12D2_NA12878_1000G_cram"})
+    plan_p3_c12 = build_colocated_pod_execution_plan(
+        "P3",
+        manifest_path=p3_c12_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "SubArm_csi"),
+    )
+    csi_inv = next(i for i in plan_p3_c12.arm_invocations if i.arm_id == "SubArm_csi")
+    assert len(csi_inv.contig_shards) == 3
+    assert all(sh.argv and "--csi" in sh.argv and _extract_deduped_from_arm(sh.notes) is None for sh in csi_inv.contig_shards)
+
+    # 2. P8c (C11-D3) & P9 (C11-D2) shard-level dedup: UC-11_2A_chem_nm005 chr1/21/22 reuses Arm_B2_cal shards
+    p8c_mf = oci_tmp_dir / "p8c_c11d3_shard_dedup.json"
+    _write_verbatim_manifest_slice(
+        p8c_mf,
+        {"P8_C11D3_HG008_AVITI_T_111x", "P8_C11D3_HG008_AVITI_N_D_77x"},
+    )
+    plan_p8c_c11 = build_colocated_pod_execution_plan(
+        "P8c",
+        manifest_path=p8c_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2_cal", "UC-11_2A_chem_nm005", "UC-11_2C_chem_nm_annot"),
+    )
+    p8c_uc11_2a = next(i for i in plan_p8c_c11.arm_invocations if i.arm_id == "UC-11_2A_chem_nm005")
+    p8c_uc11_2c = next(i for i in plan_p8c_c11.arm_invocations if i.arm_id == "UC-11_2C_chem_nm_annot")
+    assert [sh.contig for sh in p8c_uc11_2a.contig_shards] == ["chr1", "chr21", "chr22"]
+    assert all(sh.argv == [] and _extract_deduped_from_arm(sh.notes) == "Arm_B2_cal" for sh in p8c_uc11_2a.contig_shards)
+    assert all(sh.argv and _extract_deduped_from_arm(sh.notes) is None for sh in p8c_uc11_2c.contig_shards)
+    assert plan_p8c_c11.evaluation_units[0].arm_shard_contigs["UC-11_2A_chem_nm005"] == ("chr1", "chr21", "chr22")
+
+    # Live execution on P9 (C11-D2 Ultima) with REVERSED plan.arm_invocations order + chr22 timeout propagation check
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+    p9_mf = oci_tmp_dir / "p9_c11d2_live_shard_dedup.json"
+    p9_obj = _write_verbatim_manifest_slice(
+        p9_mf,
+        {"P9_C11D2_HG008_Ultima_T_157x", "P9_C11D2_HG008_Ultima_N_D_160x"},
+    )
+    for it in p9_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+
+    plan_p9 = build_colocated_pod_execution_plan(
+        "P9",
+        manifest_path=p9_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2_cal", "UC-11_2A_chem_nm005"),
+    )
+    # Reverse input order to verify _order_plane1_arm_invocations ALWAYS schedules parent Arm_B2_cal before UC-11_2A_chem_nm005
+    reversed_invs = tuple(reversed(plan_p9.arm_invocations))
+    ordered_p9 = _order_plane1_arm_invocations(reversed_invs)
+    assert [i.arm_id for i in ordered_p9] == ["Arm_B2_cal", "UC-11_2A_chem_nm005"]
+
+    import dataclasses as _dc
+
+    plan_p9_rev = _dc.replace(plan_p9, arm_invocations=reversed_invs)
+    ran_shards: list[tuple[str, str | None]] = []
+
+    def fake_p9_runner(inv) -> int:
+        ran_shards.append((inv.arm_id, inv.contig))
+        if inv.contig == "chr22":
+            inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+            inv.stats_json_path.write_text(
+                json.dumps(
+                    {
+                        "arm_id": inv.arm_id,
+                        "dataset_id": inv.dataset_id,
+                        "item_id": inv.item_id,
+                        "contig": "chr22",
+                        "timed_out": True,
+                        "timeout_sec": 14400.0,
+                        "wall_seconds": 14400.0,
+                        "exceptions_caught": 1,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            return 124
+        n_recs = 2 if inv.contig in ("chr1", "chr2") else (1 if inv.contig == "chr21" else 0)
+        ctg_override = inv.contig if inv.contig in ("chr1", "chr2", "chr21") else "chr1"
+        _write_real_golden_vcf_gz(inv.out_path, max_records=n_recs, chrom_override=ctg_override)
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.write_text(
+            json.dumps({"cpu_seconds": 1.5, "wall_seconds": 0.5, "peak_rss_kb": 4096, "exceptions_caught": 0}) + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    p9_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "p9_shard_dedup.jsonl")
+    res_p9 = run_pod_compute_and_harvest_live(
+        plan_p9_rev,
+        ledger=p9_ledger,
+        dry_run=False,
+        arm_runner=fake_p9_runner,
+        compute_only=True,
+    )
+    assert res_p9["executed_arms"] == 24
+    assert {arm for arm, _ctg in ran_shards} == {"Arm_B2_cal"}  # ZERO UC-11_2A_chem_nm005 subprocess executions!
+
+    uc11_inv = next(i for i in plan_p9.arm_invocations if i.arm_id == "UC-11_2A_chem_nm005")
+    assert _is_arm_invocation_complete(uc11_inv) is True
+    assert _is_arm_invocation_timed_out(uc11_inv.contig_shards[2]) is True  # chr22 timeout propagated cleanly!
+    uc11_merged_stats = json.loads(uc11_inv.stats_json_path.read_text(encoding="utf-8"))
+    assert uc11_merged_stats["deduped_from_arm"] == "Arm_B2_cal"
+    assert uc11_merged_stats["timed_out_shards"] == ["chr22"]
+    assert uc11_merged_stats["shard_count"] == 3
+    # Merged UC-11_2A VCF contains ONLY surviving stratum contigs (chr1, chr21) and NEVER chr2 from Arm_B2_cal!
+    with gzip.open(uc11_inv.out_path, "rt", encoding="utf-8") as gz_fh:
+        uc11_chroms = {ln.split("\t", 1)[0] for ln in gz_fh if ln and not ln.startswith("#")}
+    assert uc11_chroms == {"chr1", "chr21"} and "chr2" not in uc11_chroms
 
 
+def test_item5_long_read_nm005_only_arm_b2_cal_stratum3_eval_parity_and_completed_preservation(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    Item 5 regression:
+    1. Long-read WGS (`--preset ont` on `P10b` `C16-D2` and `--preset hifi` on `P10a` `C15-D3`) where
+       `Arm_B2_cal` differs from `Arm_B2` ONLY by `--noise-model=0.005` scopes `Arm_B2_cal` to the
+       3-contig stratum `('chr1', 'chr21', 'chr22')` matching `Arm_A` and `UC-14_2A_ffpe_lr_nm005`,
+       records `evaluation_units.arm_shard_contigs["Arm_B2_cal"] == ('chr1', 'chr21', 'chr22')`, and
+       filters `eval_bed` in Plane-1 eval & forensics so unscored `chr2..chr20` produce 0 false FNs.
+    2. Short-read `Arm_B2_cal` (`P8a` `C03-D1` `--hotspot=builtin-solid`, `P9` `C11-D2` `--preset wgs --noise-model=0.005`)
+       and long-read `Arm_B2_cal` carrying extra hotspot/orientation-bias flags remain full-WGS (24 contigs).
+    3. Already-completed 24-contig `Arm_B2_cal` outputs on disk are preserved untouched.
+    """
+    import pyarrow.parquet as pq
+    from lib.caller_arms import GRCH38_PRIMARY_CONTIGS
+    from lib.oci_colocated_orchestrator import _is_long_read_nm005_only_arm_b2_cal
+
+    # 1. P10b (ONT) and P10a (HiFi) plan assertions
+    p10b_mf = oci_tmp_dir / "p10b_item5.json"
+    p10b_obj = _write_verbatim_manifest_slice(
+        p10b_mf,
+        {"P10_C16D2_HG008_T_ONT_UL_54x", "P10_C16D2_HG008_NP_ONT_41x"},
+    )
+    plan_p10b = build_colocated_pod_execution_plan(
+        "P10b",
+        manifest_path=p10b_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_A", "Arm_B2", "Arm_B2_cal", "UC-14_2A_ffpe_lr_nm005"),
+    )
+    p10b_arms = {i.arm_id: i for i in plan_p10b.arm_invocations}
+    assert len(p10b_arms["Arm_B2"].contig_shards) == 24
+    assert [sh.contig for sh in p10b_arms["Arm_B2_cal"].contig_shards] == ["chr1", "chr21", "chr22"]
+    assert [sh.contig for sh in p10b_arms["Arm_A"].contig_shards] == ["chr1", "chr21", "chr22"]
+    assert [sh.contig for sh in p10b_arms["UC-14_2A_ffpe_lr_nm005"].contig_shards] == ["chr1", "chr21", "chr22"]
+    ev_p10b = plan_p10b.evaluation_units[0]
+    assert ev_p10b.arm_shard_contigs["Arm_B2_cal"] == ("chr1", "chr21", "chr22")
+
+    p10a_mf = oci_tmp_dir / "p10a_item5.json"
+    _write_verbatim_manifest_slice(
+        p10a_mf,
+        {"P10_C15D3_HG008_Revio_HiFi_T_106x", "P10_C15D3_HG008_Revio_HiFi_N_D_68x"},
+    )
+    plan_p10a = build_colocated_pod_execution_plan(
+        "P10a",
+        manifest_path=p10a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2", "Arm_B2_cal"),
+    )
+    p10a_arms = {i.arm_id: i for i in plan_p10a.arm_invocations}
+    assert len(p10a_arms["Arm_B2"].contig_shards) == 24
+    assert [sh.contig for sh in p10a_arms["Arm_B2_cal"].contig_shards] == ["chr1", "chr21", "chr22"]
+    assert plan_p10a.evaluation_units[0].arm_shard_contigs["Arm_B2_cal"] == ("chr1", "chr21", "chr22")
+
+    # Hypothetical long-read Arm_B2_cal with extra --orientation-bias=learn or --hotspot= does NOT match nm005-only
+    import dataclasses as _dc
+
+    cal_with_ob = _dc.replace(
+        p10a_arms["Arm_B2"],
+        arm_id="Arm_B2_cal",
+        argv=[*p10a_arms["Arm_B2"].argv, "--noise-model=0.005", "--orientation-bias=learn"],
+        contig_shards=tuple(
+            _dc.replace(sh, arm_id="Arm_B2_cal", argv=[*sh.argv, "--noise-model=0.005", "--orientation-bias=learn"])
+            for sh in p10a_arms["Arm_B2"].contig_shards
+        ),
+    )
+    assert _is_long_read_nm005_only_arm_b2_cal(cal_with_ob, p10a_arms["Arm_B2"]) is False
+
+    # 2. Short-read P8a (C03-D1 hotspot) and P9 (C11-D2 Ultima nm005) stay full-WGS (24 contigs)
+    p8a_mf = oci_tmp_dir / "p8a_item5_sr.json"
+    _write_verbatim_manifest_slice(
+        p8a_mf,
+        {"P8_C03D1_HG008_BCM_ILMN_T_195x", "P8_C03D1_HG008_BCM_ILMN_N_D_169x"},
+    )
+    plan_p8a = build_colocated_pod_execution_plan(
+        "P8a",
+        manifest_path=p8a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2", "Arm_B2_cal"),
+    )
+    p8a_cal = next(i for i in plan_p8a.arm_invocations if i.arm_id == "Arm_B2_cal")
+    assert len(p8a_cal.contig_shards) == 24
+    assert len(plan_p8a.evaluation_units[0].arm_shard_contigs["Arm_B2_cal"]) == 24
+
+    # 3. Live 3-contig evaluation BED parity on P10b (zero false chr2 FNs in rtg/aardvark/forensics)
+    giab_ref = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38_GIABv3.fasta"
+    giab_ref.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, giab_ref)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{giab_ref}.fai"))
+    Path(f"{giab_ref}.sdf").mkdir(parents=True, exist_ok=True)
+    for it in p10b_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=giab_ref)
+
+    truth_dir = oci_tmp_dir / "prestage" / "static" / "truth"
+    truth_dir.mkdir(parents=True, exist_ok=True)
+    truth_bed = truth_dir / "HG008_v0.4_smvar_all.bed"
+    s3_txt = S3_TEST_BED.read_text(encoding="utf-8").rstrip("\n")
+    truth_bed.write_text(f"{s3_txt}\nchr2\t10000\t20000\n", encoding="utf-8")
+
+    plain_truth = truth_dir / "tmp_hg008_chr1_chr2.vcf"
+    hdr_lines: list[str] = []
+    chr1_recs: list[str] = []
+    for raw in GOLDEN_SIMPLE_VCF.read_text(encoding="utf-8").splitlines(keepends=True):
+        if raw.startswith("#CHROM"):
+            for raw_f in Path(f"{giab_ref}.fai").read_text(encoding="utf-8").splitlines():
+                cf = raw_f.split("\t")
+                if len(cf) >= 2 and cf[1].isdigit():
+                    hdr_lines.append(f"##contig=<ID={cf[0]},length={cf[1]}>\n")
+            hdr_lines.append(raw)
+        elif raw.startswith("#"):
+            hdr_lines.append(raw)
+        elif len(chr1_recs) < 2:
+            cols = raw.split("\t")
+            cols[0] = "chr1"
+            chr1_recs.append("\t".join(cols))
+    chr2_cols = chr1_recs[0].split("\t")
+    chr2_cols[0] = "chr2"
+    chr2_cols[1] = "15000"
+    plain_truth.write_text("".join([*hdr_lines, *chr1_recs, "\t".join(chr2_cols)]), encoding="utf-8")
+    truth_vcf = truth_dir / "HG008_v0.4_smvar.vcf.gz"
+    with open(truth_vcf, "wb") as out_fh:
+        subprocess.check_call([str(BGZIP_BIN), "-c", str(plain_truth)], stdout=out_fh)
+    subprocess.check_call([str(TABIX_BIN), "-p", "vcf", "-f", str(truth_vcf)])
+    plain_truth.unlink(missing_ok=True)
+
+    plan_p10b_eval = build_colocated_pod_execution_plan(
+        "P10b",
+        manifest_path=p10b_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2_cal",),
+    )
+    assert [sh.contig for sh in plan_p10b_eval.arm_invocations[0].contig_shards] == ["chr1", "chr21", "chr22"]
+    assert plan_p10b_eval.evaluation_units[0].arm_shard_contigs["Arm_B2_cal"] == ("chr1", "chr21", "chr22")
+
+    eval_beds_seen: list[Path] = []
+
+    def fake_lr_runner(inv) -> int:
+        _write_real_golden_vcf_gz(inv.out_path, max_records=2 if inv.contig == "chr1" else 0, chrom_override="chr1")
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.write_text(
+            json.dumps({"cpu_seconds": 1.0, "wall_seconds": 0.5, "exceptions_caught": 0}) + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
+    def fake_lr_eval(cmd, **kw):
+        c_list = [str(x) for x in cmd]
+        if "vcfeval" in c_list:
+            od = Path(c_list[c_list.index("-o") + 1])
+            eval_beds_seen.append(Path(c_list[c_list.index("-e") + 1]))
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "summary.txt").write_text(
+                "Threshold  True-pos-baseline  True-pos-call  False-pos  False-neg  Precision  Sensitivity  F-measure\n"
+                "---------------------------------------------------------------------------------------------------\n"
+                "None                       2              2          0          0     1.0000       1.0000     1.0000\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        if "aardvark" in Path(c_list[0]).name and "compare" in c_list:
+            od = Path(c_list[c_list.index("--output-dir") + 1])
+            eval_beds_seen.append(Path(c_list[c_list.index("--regions") + 1]))
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "summary.tsv").write_text(
+                "##aardvark_version 1.3.0\n"
+                "comparison\tregion_label\tvariant_type\ttruth_total\ttruth_tp\ttruth_fn\t"
+                "query_total\tquery_tp\tquery_fp\tmetric_recall\tmetric_precision\tmetric_f1\n"
+                "GT\tALL\tALL\t2\t2\t0\t2\t2\t0\t1.0000\t1.0000\t1.0000\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        return subprocess.run(c_list, **kw)
+
+    p10b_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "p10b_item5_ledger.jsonl")
+    res_p10b = run_pod_compute_and_harvest_live(
+        plan_p10b_eval,
+        ledger=p10b_ledger,
+        dry_run=False,
+        arm_runner=fake_lr_runner,
+        eval_subprocess_runner=fake_lr_eval,
+        compute_only=True,
+    )
+    assert res_p10b["executed_arms"] == 3
+    assert len(eval_beds_seen) == 2
+    for eb in eval_beds_seen:
+        eb_ctgs = {
+            ln.split("\t")[0]
+            for ln in eb.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.startswith("#")
+        }
+        assert eb_ctgs == {"chr1"} and "chr2" not in eb_ctgs
+    cal_pq = next((plan_p10b_eval.results_dir / "C16").glob("*.Arm_B2_cal.forensics.parquet"))
+    cal_chroms = set(pq.read_table(cal_pq).column("chrom").to_pylist())
+    assert "chr2" not in cal_chroms
+
+    # Re-building plan after 3-shard completion STILL keeps 3-contig stratum (shard_count == 3)
+    plan_p10b_resumed3 = build_colocated_pod_execution_plan(
+        "P10b",
+        manifest_path=p10b_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2", "Arm_B2_cal"),
+    )
+    assert plan_p10b_resumed3.evaluation_units[0].arm_shard_contigs["Arm_B2_cal"] == ("chr1", "chr21", "chr22")
+
+    # 4. Already-completed 24-shard Arm_B2_cal outputs on disk are preserved as 24 contigs
+    cal_item_id = plan_p10b_eval.arm_invocations[0].item_id
+    calls_c16 = plan_p10b_eval.calls_dir / "C16-D2"
+    stats_c16 = plan_p10b_eval.stats_dir / "C16-D2"
+    for ctg in GRCH38_PRIMARY_CONTIGS:
+        sh_v = calls_c16 / f"{cal_item_id}.Arm_B2_cal.shard_{ctg}.vcf.gz"
+        sh_s = stats_c16 / f"{cal_item_id}.Arm_B2_cal.shard_{ctg}.stats.json"
+        if not sh_v.is_file():
+            _write_real_golden_vcf_gz(sh_v, max_records=0, chrom_override="chr1")
+        sh_s.write_text('{"cpu_seconds": 0.5, "exceptions_caught": 0}\n', encoding="utf-8")
+
+    plan_p10b_done24 = build_colocated_pod_execution_plan(
+        "P10b",
+        manifest_path=p10b_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2", "Arm_B2_cal"),
+    )
+    cal_done24 = next(i for i in plan_p10b_done24.arm_invocations if i.arm_id == "Arm_B2_cal")
+    assert len(cal_done24.contig_shards) == 24
+    assert len(plan_p10b_done24.evaluation_units[0].arm_shard_contigs["Arm_B2_cal"]) == 24
 
 
+def test_premerged_only_parent_preserves_shard_child_argv_and_fail_closed_empty_shard_guard(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    Regression test for pre-merged-only parent + shard-level dedup child:
+    1. When `Arm_B2_cal` on `P9` (`C11-D2`) is already pre-merged complete on disk (`.vcf.gz` +
+       `.tbi` + `.stats.json`, with zero `.shard_*.vcf.gz` files on disk), `_optimize_cohort_arm_invocations`
+       does NOT strip `UC-11_2A_chem_nm005` shard `argv`s; `Arm_B2_cal` hits `RESUME-SKIP pre-merged complete`
+       under the default subprocess runner while `UC-11_2A_chem_nm005` executes its 3 shards cleanly
+       without `subprocess.run([])` (`IndexError`).
+    2. If a corrupted shard with `argv == []` and an unresolved dedup source reaches the execution loop,
+       `run_pod_compute_and_harvest_live` raises a clear `RuntimeError` instead of `IndexError`.
+    3. `_is_long_read_nm005_only_arm_b2_cal` standalone fallback also rejects space-separated
+       `--hotspot` / `--orientation-bias` / `--noise-model` tokens.
+    """
+    import dataclasses as _dc
+    import lib.oci_colocated_orchestrator as orch
+    from lib.oci_colocated_orchestrator import (
+        _extract_deduped_from_arm,
+        _is_arm_invocation_complete,
+        _is_long_read_nm005_only_arm_b2_cal,
+        _is_premerged_only_sharded_arm_on_disk,
+    )
+
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    p9_mf = oci_tmp_dir / "p9_premerged_only.json"
+    p9_obj = _write_verbatim_manifest_slice(
+        p9_mf,
+        {"P9_C11D2_HG008_Ultima_T_157x", "P9_C11D2_HG008_Ultima_N_D_160x"},
+    )
+    for it in p9_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+
+    # Probe initial plan paths to pre-seed ONLY the merged Arm_B2_cal output (zero shard files!)
+    probe_plan = build_colocated_pod_execution_plan(
+        "P9",
+        manifest_path=p9_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2_cal",),
+    )
+    cal_probe = probe_plan.arm_invocations[0]
+    _write_real_golden_vcf_gz(cal_probe.out_path, max_records=3, chrom_override="chr1")
+    cal_probe.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+    cal_probe.stats_json_path.write_text(
+        json.dumps({"cpu_seconds": 12.0, "wall_seconds": 4.0, "exceptions_caught": 0}) + "\n",
+        encoding="utf-8",
+    )
+    assert not any(sh.out_path.exists() for sh in cal_probe.contig_shards)
+    assert _is_premerged_only_sharded_arm_on_disk(cal_probe) is True
+
+    # Build joint plan (Arm_B2_cal + UC-11_2A_chem_nm005): UC-11_2A shards MUST keep non-empty argv!
+    joint_plan = build_colocated_pod_execution_plan(
+        "P9",
+        manifest_path=p9_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2_cal", "UC-11_2A_chem_nm005"),
+    )
+    uc11_inv = next(i for i in joint_plan.arm_invocations if i.arm_id == "UC-11_2A_chem_nm005")
+    assert [sh.contig for sh in uc11_inv.contig_shards] == ["chr1", "chr21", "chr22"]
+    assert all(bool(sh.argv) and _extract_deduped_from_arm(sh.notes) is None for sh in uc11_inv.contig_shards)
+
+    # Execute via default subprocess runner (`arm_runner=None`) so Arm_B2_cal hits RESUME-SKIP pre-merged complete
+    ran_subprocs: list[list[str]] = []
+    orig_run = subprocess.run
+
+    def fake_subproc_run(cmd, **kw):
+        c_list = [str(x) for x in cmd]
+        assert len(c_list) > 0, "subprocess.run must never be invoked with empty argv=[]"
+        if "--stats-json" in c_list:
+            ran_subprocs.append(c_list)
+            out_p = Path(c_list[c_list.index("--output") + 1])
+            st_p = Path(c_list[c_list.index("--stats-json") + 1])
+            _write_real_golden_vcf_gz(out_p, max_records=2 if "shard_chr1" in out_p.name else 0, chrom_override="chr1")
+            st_p.parent.mkdir(parents=True, exist_ok=True)
+            st_p.write_text('{"cpu_seconds": 1.0, "wall_seconds": 0.5, "exceptions_caught": 0}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(c_list, 0, "", "")
+        return orig_run(c_list, **kw)
+
+    monkeypatch.setattr(orch.subprocess, "run", fake_subproc_run)
+    capsys.readouterr()
+    ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "premerged_only_ledger.jsonl")
+    res = run_pod_compute_and_harvest_live(
+        joint_plan,
+        ledger=ledger,
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_run,
+        compute_only=True,
+    )
+    out_txt = capsys.readouterr().out
+    assert "RESUME-SKIP pre-merged complete arm=Arm_B2_cal" in out_txt
+    assert res["executed_arms"] == 3
+    assert len(ran_subprocs) == 3
+    assert all("UC-11_2A_chem_nm005.shard_" in c[c.index("--output") + 1] for c in ran_subprocs)
+    assert _is_arm_invocation_complete(uc11_inv) is True
+
+    # Fail-closed guard: corrupted shard with argv=[] and unresolved dedup parent raises RuntimeError (never IndexError)
+    bad_shard = _dc.replace(
+        uc11_inv.contig_shards[0],
+        argv=[],
+        notes="corrupt [deduped_from_arm=NonExistentParent]",
+    )
+    bad_parent = _dc.replace(uc11_inv, contig_shards=(bad_shard,))
+    bad_plan = _dc.replace(joint_plan, arm_invocations=(bad_parent,))
+    bad_ledger = CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "bad_empty_shard_ledger.jsonl")
+    with pytest.raises(RuntimeError, match="empty argv"):
+        run_pod_compute_and_harvest_live(
+            bad_plan,
+            ledger=bad_ledger,
+            dry_run=False,
+            arm_runner=None,
+            compute_only=True,
+        )
+
+    # Space-separated --hotspot / --orientation-bias rejected in standalone _is_long_read_nm005_only_arm_b2_cal fallback
+    p10a_mf = oci_tmp_dir / "p10a_space_flag.json"
+    _write_verbatim_manifest_slice(
+        p10a_mf,
+        {"P10_C15D3_HG008_Revio_HiFi_T_106x", "P10_C15D3_HG008_Revio_HiFi_N_D_68x"},
+    )
+    plan_p10a_cal = build_colocated_pod_execution_plan(
+        "P10a",
+        manifest_path=p10a_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B2",),
+    )
+    b2_10a = plan_p10a_cal.arm_invocations[0]
+    cal_space_hs = _dc.replace(
+        b2_10a,
+        arm_id="Arm_B2_cal",
+        argv=[*b2_10a.argv, "--noise-model=0.005", "--hotspot", "builtin-solid"],
+    )
+    assert _is_long_read_nm005_only_arm_b2_cal(cal_space_hs, None) is False
 
 
