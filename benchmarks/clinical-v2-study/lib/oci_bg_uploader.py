@@ -23,8 +23,12 @@ Safety invariants:
   against concurrent 8-minute atomic OAuth token refreshes on RAM `tmpfs`) and runs
   `nice -n 19 ionice -c 3 rclone copyto` at `1 TPS / 10 MiB/s / 1 transfer`.
 - Hard anti-bot / quota circuit breaker: immediately writes
-  `<cache_dir>/logs/bg_drive_gate_halt.flag`, logs `BG_UPLOAD_PAUSED_GATE`, and exits 0
-  (never retrying and never blocking variant calling) if any Google gate/quota token appears.
+  `/tmp/vardictrust_bg_drive_gate_halt.flag` (boot-disk per-VM instance scope,
+  overridable via `halt_flag_path` / `--halt-flag`), logs `BG_UPLOAD_PAUSED_GATE`,
+  and exits 0 (never retrying and never blocking variant calling) if any Google
+  gate/quota token appears. Once tripped on a VM, that VM stays halted cleanly until
+  terminated/preempted, while a fresh recovery VM mounting the same persistent block
+  volume starts with a clean `/tmp`.
 - Clean `SIGTERM` / `SIGINT` handling: terminates any in-flight child `rclone` process
   group cleanly, unlinks private `0600` temp config files, and exits 0.
 """
@@ -67,7 +71,7 @@ DEFAULT_INITIAL_DELAY_SEC: float = 0.0
 MIN_IMMUTABLE_AGE_SEC: float = 30.0
 
 BG_UPLOADED_LEDGER_REL: str = "logs/bg_drive_uploaded.jsonl"
-BG_GATE_HALT_FLAG_REL: str = "logs/bg_drive_gate_halt.flag"
+DEFAULT_HALT_FLAG_PATH: Path = Path("/tmp/vardictrust_bg_drive_gate_halt.flag")
 BG_CYCLE_LOCK_REL: str = "logs/bg_drive_uploader.cycle.lock"
 
 ANTI_BOT_AND_QUOTA_GATE_TOKENS: tuple[str, ...] = (
@@ -141,6 +145,13 @@ def resolve_rclone_binary(cache_dir: Path | str) -> str:
     raise FileNotFoundError(
         f"rclone executable not found at {conda_cand} or in PATH"
     )
+
+
+def resolve_halt_flag_path(halt_flag_path: Path | str | None = None) -> Path:
+    """Resolve the per-VM boot-disk gate-halt flag path (default: `/tmp/vardictrust_bg_drive_gate_halt.flag`)."""
+    if halt_flag_path is not None and str(halt_flag_path).strip():
+        return Path(halt_flag_path)
+    return DEFAULT_HALT_FLAG_PATH
 
 
 def resolve_active_rclone_config(
@@ -290,11 +301,16 @@ def _write_gate_halt_flag(
     tmp_p = halt_flag_path.with_name(
         f".{halt_flag_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     )
+    created_tmp = False
     try:
-        tmp_p.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        fd = os.open(str(tmp_p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        created_tmp = True
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         os.replace(tmp_p, halt_flag_path)
     finally:
-        tmp_p.unlink(missing_ok=True)
+        if created_tmp:
+            tmp_p.unlink(missing_ok=True)
 
 
 def _is_forbidden_rel_parts(rel_parts: Sequence[str]) -> bool:
@@ -580,6 +596,7 @@ class BgDriveUploader:
         remote: str = DEFAULT_RCLONE_REMOTE,
         prefix: str = DEFAULT_REMOTE_PREFIX,
         rclone_config: Path | str | None = None,
+        halt_flag_path: Path | str | None = None,
         min_age_sec: float = MIN_IMMUTABLE_AGE_SEC,
         now_fn: Callable[[], float] = time.time,
         rclone_runner: RcloneRunnerFn | None = None,
@@ -594,7 +611,7 @@ class BgDriveUploader:
         self.rclone_runner = rclone_runner
 
         self.ledger_path = self.cache_dir / BG_UPLOADED_LEDGER_REL
-        self.halt_flag_path = self.cache_dir / BG_GATE_HALT_FLAG_REL
+        self.halt_flag_path = resolve_halt_flag_path(halt_flag_path)
         self.cycle_lock_path = self.cache_dir / BG_CYCLE_LOCK_REL
 
         self.stop_event = _LockFreeStopEvent()
@@ -1019,6 +1036,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional explicit rclone.conf path (defaults to $RCLONE_CONFIG or <cache-dir>/xdg_config/rclone/rclone.conf).",
     )
     parser.add_argument(
+        "--halt-flag",
+        default=None,
+        help=(
+            "Optional explicit gate-halt flag path "
+            f"(defaults to per-VM boot-disk {DEFAULT_HALT_FLAG_PATH})."
+        ),
+    )
+    parser.add_argument(
         "--interval-sec",
         type=float,
         default=DEFAULT_BG_INTERVAL_SEC,
@@ -1045,6 +1070,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
         remote=ns.remote,
         prefix=ns.prefix,
         rclone_config=ns.rclone_config,
+        halt_flag_path=ns.halt_flag,
     )
     return uploader.run(
         loop=bool(ns.loop),

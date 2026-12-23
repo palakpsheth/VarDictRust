@@ -3206,6 +3206,518 @@ def test_build_unmount_volume_script_stops_detached_bg_uploader_and_has_fuser_fa
     assert sh.index("pkill -TERM -f '[l]ib\\.oci_bg_uploader'") < sh.index('sudo umount "$CACHE"')
 
 
+def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_225(
+    phase1_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify Core Wave-1 preemption recovery decoupling in `[$215.00, $225.00)`:
+    1) At `$218.00` guarded spend (spawn-cutoff trigger only, anchored in `OciSpendLedger` AND
+       emitted by `enforce_zero_true_spend_guard`):
+       - Fresh Wave-1 / Unseen-SoC / Selective-Arm_A spawns remain strictly BLOCKED (`spawns_allowed=False`).
+       - Already-started Core Wave-1 preemption recoveries (`PREEMPTED_AWAITING_CAPACITY` and
+         evicted/TERMINATED active workers with surviving `volume_ocid`) are ALLOWED without reformatting.
+       - Already-started Unseen-SoC, Selective-Arm_A, Wave-0, and Phase-2 recoveries are BLOCKED.
+    2) At `$225.00` (`>= CORE_RECOVERY_SPEND_CUTOFF_USD`): BOTH fresh spawns AND Core Wave-1
+       preemption recoveries are strictly BLOCKED.
+    3) At `$218.00` with `rogue_on_demand`, `emergency_halt`, `day27_teardown`, or `$240.00`
+       hard teardown: Core Wave-1 preemption recovery is strictly BLOCKED.
+    """
+    from lib.oci_control_plane import OCI_EMERGENCY_HALT_FLAG_REL, SPAWN_CUTOFF_OCI_USD
+    from lib.oci_phase1_runner import (
+        CORE_RECOVERY_SPEND_CUTOFF_USD,
+        WAVE1_CORE_WORKER_SPECS,
+        WAVE1_SELECTIVE_ARM_A_SPECS,
+        WAVE1_UNSEEN_SOC_SPECS,
+        _are_trigger_reasons_spawn_cutoff_only,
+        _is_core_wave1_recovery_eligible_worker,
+        build_phase2_rerun_worker_specs,
+        load_phase1_state,
+    )
+
+    assert SPAWN_CUTOFF_OCI_USD == 215.0
+    assert CORE_RECOVERY_SPEND_CUTOFF_USD == 225.0
+
+    # Predicate & fail-closed trigger classification invariants
+    for core_sp in WAVE1_CORE_WORKER_SPECS:
+        assert _is_core_wave1_recovery_eligible_worker(core_sp, "ocid1.volume.oc1.phx.corev") is True
+        assert _is_core_wave1_recovery_eligible_worker(core_sp, "") is False
+        assert _is_core_wave1_recovery_eligible_worker(core_sp, None) is False
+    assert _is_core_wave1_recovery_eligible_worker(WAVE0_P0_SPEC, "ocid1.volume.oc1.phx.p0v") is False
+    for soc_sp in WAVE1_UNSEEN_SOC_SPECS:
+        assert _is_core_wave1_recovery_eligible_worker(soc_sp, "ocid1.volume.oc1.phx.socv") is False
+    for arma_sp in WAVE1_SELECTIVE_ARM_A_SPECS:
+        assert _is_core_wave1_recovery_eligible_worker(arma_sp, "ocid1.volume.oc1.phx.armav") is False
+    for p2_sp in build_phase2_rerun_worker_specs("v2.0.0-rc1"):
+        assert _is_core_wave1_recovery_eligible_worker(p2_sp, "ocid1.volume.oc1.phx.p2v") is False
+
+    assert _are_trigger_reasons_spawn_cutoff_only(None) is True
+    assert _are_trigger_reasons_spawn_cutoff_only([]) is True
+    assert _are_trigger_reasons_spawn_cutoff_only(["SPAWN_CUTOFF"]) is True
+    assert _are_trigger_reasons_spawn_cutoff_only(["spawn_cutoff_215_reached"]) is True
+    assert _are_trigger_reasons_spawn_cutoff_only(["spawn_cutoff:$218.00>=$215.00"]) is True
+    assert _are_trigger_reasons_spawn_cutoff_only(["spawn_allowed_false"]) is True
+    for hard_reason in (
+        ["rogue_on_demand"],
+        ["rogue_on_demand_terminated:ocid1.instance.oc1.phx.rogue"],
+        ["day27_teardown"],
+        ["promo_hard_deadline_reached:2027-01-13T00:00:00Z"],
+        ["emergency_halt"],
+        ["emergency_teardown"],
+        ["budget_cap_reached:$240.00>=$240.00"],
+        ["egress_cap_reached:999>=999"],
+        ["spawn_cutoff_and_rogue_on_demand"],
+        ["unrecognized_safety_reason"],
+        "SPAWN_CUTOFF",
+    ):
+        assert _are_trigger_reasons_spawn_cutoff_only(hard_reason) is False, f"Must reject {hard_reason!r}"
+
+    infra = _make_infra(phase1_tmp_dir)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+
+    launched_names: list[str] = []
+    created_vols: list[str] = []
+    bind_scripts: list[str] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "TERMINATED"}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume update" in joined:
+            vid = cmd[cmd.index("--volume-id") + 1]
+            vpu = int(cmd[cmd.index("--vpus-per-gb") + 1])
+            return _ok_proc(json.dumps({"data": {"id": vid, "vpus-per-gb": vpu}}))
+        if "bv volume get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
+        if "list-vnics" in joined:
+            idx = len(launched_names)
+            return _ok_proc(json.dumps({"data": [{"public-ip": f"144.24.8.{10 + idx}", "private-ip": f"10.42.1.{10 + idx}"}]}))
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            assert "--preemptible-instance-config" in cmd
+            dn = cmd[cmd.index("--display-name") + 1]
+            launched_names.append(dn)
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.instance.oc1.phx.rec_{len(launched_names)}"}}))
+        if "bv volume create" in joined:
+            dn = cmd[cmd.index("--display-name") + 1]
+            created_vols.append(dn)
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.volume.oc1.phx.new_{len(created_vols)}"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps(
+                    {
+                        "data": {
+                            "id": f"ocid1.volumeattachment.oc1.phx.att_{len(launched_names)}",
+                            "device": "/dev/oracleoci/oraclevdb",
+                        }
+                    }
+                )
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_ssh(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "ssh":
+            rcmd = str(cmd[-1])
+            if "BIND_MOUNT_OK" in rcmd:
+                bind_scripts.append(rcmd)
+                return _ok_proc("BIND_MOUNT_OK\n")
+            if "vardictrust_bootstrap_ok" in rcmd or "cloud-init status" in rcmd:
+                return _ok_proc("done\n")
+            if "POST_SYNC_ENV_OK" in rcmd:
+                return _ok_proc("POST_SYNC_ENV_OK\n")
+            if "WORKER_SERVICE_ACTIVE" in rcmd:
+                return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+
+    def _base_workers_fixture() -> dict[str, dict[str, Any]]:
+        return {
+            "p0_bootstrap": {
+                "worker_id": "p0_bootstrap",
+                "wave": 0,
+                "pods": ["P0"],
+                "state": "COMPLETED",
+            },
+            # Core Wave-1 awaiting capacity
+            "w01_pilot": {
+                "worker_id": "w01_pilot",
+                "wave": 1,
+                "pods": ["P2"],
+                "instance_ocid": "",
+                "volume_ocid": "ocid1.volume.oc1.phx.vol_w01",
+                "attachment_ocid": "",
+                "availability_domain": "JkfB:PHX-AD-3",
+                "volume_gbs": 1250,
+                "volume_vpus_per_gb": 0,
+                "state": "PREEMPTED_AWAITING_CAPACITY",
+                "preemptible": True,
+                "preemption_recoveries": 1,
+            },
+            # Core Wave-1 active VM evicted mid-run (TERMINATED)
+            "w04_p6": {
+                "worker_id": "w04_p6",
+                "wave": 1,
+                "pods": ["P6a", "P6b"],
+                "instance_ocid": "ocid1.instance.oc1.phx.evicted_w04",
+                "volume_ocid": "ocid1.volume.oc1.phx.vol_w04",
+                "attachment_ocid": "ocid1.volumeattachment.oc1.phx.old_w04",
+                "availability_domain": "JkfB:PHX-AD-3",
+                "public_ip": "144.24.7.40",
+                "private_ip": "10.42.1.40",
+                "volume_gbs": 1600,
+                "volume_vpus_per_gb": 0,
+                "hourly_usd": 0.0,
+                "state": "RUNNING",
+                "preemptible": True,
+                "preemption_recoveries": 0,
+            },
+            # Unseen-SoC workers (awaiting + evicted): MUST STAY BLOCKED at >= $215
+            "w12_soc_colo829_ilmn": {
+                "worker_id": "w12_soc_colo829_ilmn",
+                "wave": 1,
+                "pods": ["P6a"],
+                "instance_ocid": "",
+                "volume_ocid": "ocid1.volume.oc1.phx.vol_w12",
+                "availability_domain": "JkfB:PHX-AD-2",
+                "volume_gbs": 350,
+                "volume_vpus_per_gb": 0,
+                "state": "PREEMPTED_AWAITING_CAPACITY",
+                "preemptible": True,
+                "preemption_recoveries": 0,
+            },
+            "w13_soc_colo829_hifi": {
+                "worker_id": "w13_soc_colo829_hifi",
+                "wave": 1,
+                "pods": ["P6a"],
+                "instance_ocid": "ocid1.instance.oc1.phx.evicted_w13",
+                "volume_ocid": "ocid1.volume.oc1.phx.vol_w13",
+                "attachment_ocid": "ocid1.volumeattachment.oc1.phx.old_w13",
+                "availability_domain": "JkfB:PHX-AD-3",
+                "volume_gbs": 350,
+                "volume_vpus_per_gb": 0,
+                "hourly_usd": 0.0,
+                "state": "RUNNING",
+                "preemptible": True,
+                "preemption_recoveries": 0,
+            },
+            # Selective Arm_A workers (awaiting + evicted): MUST STAY BLOCKED at >= $215
+            "w18_arma_c08d4": {
+                "worker_id": "w18_arma_c08d4",
+                "wave": 1,
+                "pods": ["P3"],
+                "instance_ocid": "",
+                "volume_ocid": "ocid1.volume.oc1.phx.vol_w18",
+                "availability_domain": "JkfB:PHX-AD-2",
+                "volume_gbs": 300,
+                "volume_vpus_per_gb": 0,
+                "state": "PREEMPTED_AWAITING_CAPACITY",
+                "preemptible": True,
+                "preemption_recoveries": 0,
+            },
+            "w19_arma_c03d1": {
+                "worker_id": "w19_arma_c03d1",
+                "wave": 1,
+                "pods": ["P8a"],
+                "instance_ocid": "ocid1.instance.oc1.phx.evicted_w19",
+                "volume_ocid": "ocid1.volume.oc1.phx.vol_w19",
+                "attachment_ocid": "ocid1.volumeattachment.oc1.phx.old_w19",
+                "availability_domain": "JkfB:PHX-AD-3",
+                "volume_gbs": 300,
+                "volume_vpus_per_gb": 0,
+                "hourly_usd": 0.0,
+                "state": "RUNNING",
+                "preemptible": True,
+                "preemption_recoveries": 0,
+            },
+            # Phase-2 worker awaiting capacity: MUST STAY BLOCKED at >= $215
+            "r01_v2.0.0-rc1_p1_p2": {
+                "worker_id": "r01_v2.0.0-rc1_p1_p2",
+                "wave": 2,
+                "pods": ["P1", "P2"],
+                "instance_ocid": "",
+                "volume_ocid": "ocid1.volume.oc1.phx.vol_r01",
+                "availability_domain": "JkfB:PHX-AD-3",
+                "volume_gbs": 450,
+                "volume_vpus_per_gb": 0,
+                "state": "PREEMPTED_AWAITING_CAPACITY",
+                "preemptible": True,
+                "preemption_recoveries": 0,
+            },
+        }
+
+    # -----------------------------------------------------------------------
+    # 1) $218.00 guarded spend (spawn-cutoff trigger only):
+    #    - Fresh Wave-1 workers (e.g. w00_p1_ablator, w02_p4b) BLOCKED
+    #    - Core Wave-1 preemption recoveries (w01_pilot, w04_p6) ALLOWED
+    #    - Unseen-SoC / Selective-Arm_A / Phase-2 recoveries BLOCKED
+    # -----------------------------------------------------------------------
+    ledger_218 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_218.jsonl", max_budget_usd=240.0)
+    ledger_218.anchor_oci_usage_spend(218.0, note="test_anchor_218")
+    assert ledger_218.can_spawn(0.50) is False
+
+    monkeypatch.setattr(
+        "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
+        lambda *a, **kw: {
+            "ok": True,
+            "guarded_spend_usd": 218.0,
+            "spawn_allowed": False,
+            "emergency_teardown_triggered": False,
+            "trigger_reasons": ["SPAWN_CUTOFF"],
+            "terminated_rogue_on_demand_ocids": [],
+        },
+    )
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "workers": _base_workers_fixture(),
+        },
+    )
+    rep_218 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger_218,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep_218["ok"] is True
+    assert any(a.startswith("spawns_halted_by_spend_guard:") for a in rep_218["actions"])
+    # ONLY the 2 already-started Core Wave-1 workers recover; ZERO fresh workers or new volumes!
+    assert launched_names == ["vardictrust-p1-w01_pilot", "vardictrust-p1-w04_p6"]
+    assert created_vols == []
+    assert len(bind_scripts) == 2 and all("mkfs.ext4" not in s for s in bind_scripts)
+
+    st_218 = load_phase1_state(state_p)
+    assert st_218["workers"]["w01_pilot"]["state"] == "RUNNING"
+    assert st_218["workers"]["w01_pilot"]["preemption_recoveries"] == 2
+    assert st_218["workers"]["w01_pilot"]["reused_existing_volume"] is True
+    assert st_218["workers"]["w04_p6"]["state"] == "RUNNING"
+    assert st_218["workers"]["w04_p6"]["preemption_recoveries"] == 1
+    assert st_218["workers"]["w04_p6"]["reused_existing_volume"] is True
+    # Fresh Core Wave-1 workers never spawned
+    for unstarted_wid in ("w00_p1_ablator", "w01b_p3", "w02_p4b", "w03_p5"):
+        assert unstarted_wid not in st_218["workers"]
+    # Non-Core recoveries strictly blocked
+    for blocked_wid in (
+        "w12_soc_colo829_ilmn",
+        "w13_soc_colo829_hifi",
+        "w18_arma_c08d4",
+        "w19_arma_c03d1",
+        "r01_v2.0.0-rc1_p1_p2",
+    ):
+        assert st_218["workers"][blocked_wid]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+        assert st_218["workers"][blocked_wid]["instance_ocid"] == ""
+        assert f"preempted_recovery_blocked:{blocked_wid}" in rep_218["actions"]
+
+    # -----------------------------------------------------------------------
+    # 2) $225.00 guarded spend: BOTH fresh spawn AND Core Wave-1 recovery BLOCKED
+    # -----------------------------------------------------------------------
+    launched_names.clear()
+    created_vols.clear()
+    bind_scripts.clear()
+    ledger_225 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_225.jsonl", max_budget_usd=240.0)
+    ledger_225.anchor_oci_usage_spend(225.0, note="test_anchor_225")
+    monkeypatch.setattr(
+        "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
+        lambda *a, **kw: {
+            "ok": True,
+            "guarded_spend_usd": 225.0,
+            "spawn_allowed": False,
+            "emergency_teardown_triggered": False,
+            "trigger_reasons": [],
+            "terminated_rogue_on_demand_ocids": [],
+        },
+    )
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "workers": _base_workers_fixture(),
+        },
+    )
+    rep_225 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger_225,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 200.0,
+    )
+    assert rep_225["ok"] is True
+    assert launched_names == []
+    assert created_vols == []
+    st_225 = load_phase1_state(state_p)
+    assert st_225["workers"]["w01_pilot"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+    assert st_225["workers"]["w04_p6"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+    assert st_225["workers"]["w04_p6"]["instance_ocid"] == ""
+    assert "preempted_recovery_blocked:w01_pilot" in rep_225["actions"]
+    assert "preempted_recovery_blocked:w04_p6" in rep_225["actions"]
+    assert "w02_p4b" not in st_225["workers"]
+
+    # -----------------------------------------------------------------------
+    # 3) $218.00 + rogue_on_demand / emergency_halt / day27_teardown / $240 kill:
+    #    Core Wave-1 recovery STRICTLY BLOCKED in every case
+    # -----------------------------------------------------------------------
+    for label, guard_payload, write_halt_flag in (
+        (
+            "rogue_od_terminated_list",
+            {
+                "ok": True,
+                "guarded_spend_usd": 218.0,
+                "spawn_allowed": False,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": [],
+                "terminated_rogue_on_demand_ocids": ["ocid1.instance.oc1.phx.rogueod1"],
+            },
+            False,
+        ),
+        (
+            "rogue_od_trigger_reason",
+            {
+                "ok": True,
+                "guarded_spend_usd": 218.0,
+                "spawn_allowed": False,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": ["rogue_on_demand"],
+            },
+            False,
+        ),
+        (
+            "emergency_halt_flag",
+            {
+                "ok": True,
+                "guarded_spend_usd": 218.0,
+                "spawn_allowed": False,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": ["SPAWN_CUTOFF"],
+            },
+            True,
+        ),
+        (
+            "day27_teardown_reason",
+            {
+                "ok": True,
+                "guarded_spend_usd": 218.0,
+                "spawn_allowed": False,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": ["day27_teardown"],
+            },
+            False,
+        ),
+    ):
+        launched_names.clear()
+        created_vols.clear()
+        halt_flag = phase1_tmp_dir / OCI_EMERGENCY_HALT_FLAG_REL
+        halt_flag.unlink(missing_ok=True)
+        if write_halt_flag:
+            halt_flag.parent.mkdir(parents=True, exist_ok=True)
+            halt_flag.write_text('{"halted": true}\n', encoding="utf-8")
+
+        ledger_sub = OciSpendLedger(phase1_tmp_dir / "logs" / f"spend_{label}.jsonl", max_budget_usd=240.0)
+        ledger_sub.anchor_oci_usage_spend(218.0, note=label)
+        monkeypatch.setattr(
+            "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
+            lambda *_a, _gp=guard_payload, **_kw: dict(_gp),
+        )
+        save_phase1_state(
+            state_p,
+            {
+                "schema_version": 1,
+                "preemptible_only": True,
+                "gate_g_locked": True,
+                "workers": _base_workers_fixture(),
+            },
+        )
+        rep_sub = supervise_phase1_once(
+            infra=infra,
+            oci_runner=runner,
+            spend_ledger=ledger_sub,
+            cache_dir=phase1_tmp_dir,
+            manifest_path=MANIFEST_PATH,
+            max_parallel_spot_workers=8,
+            enforce_spend_guard=True,
+            subprocess_runner=_fake_ssh,
+            push_oauth_fn=lambda *a, **kw: {"ok": True},
+            drive_item_probe_fn=lambda _ids: True,
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: 300.0,
+        )
+        halt_flag.unlink(missing_ok=True)
+        assert rep_sub["ok"] is True, f"Unexpected failure for {label}"
+        assert launched_names == [], f"Expected 0 launches on {label}, got {launched_names}"
+        assert created_vols == [], f"Expected 0 volumes on {label}, got {created_vols}"
+        st_sub = load_phase1_state(state_p)
+        assert st_sub["workers"]["w01_pilot"]["state"] == "PREEMPTED_AWAITING_CAPACITY", label
+        assert st_sub["workers"]["w04_p6"]["state"] == "PREEMPTED_AWAITING_CAPACITY", label
+
+    # Preserve $240.00 hard teardown unchanged
+    launched_names.clear()
+    ledger_240 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_240.jsonl", max_budget_usd=240.0)
+    ledger_240.anchor_oci_usage_spend(240.0, note="test_anchor_240")
+    monkeypatch.setattr(
+        "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
+        lambda *a, **kw: {
+            "ok": False,
+            "guarded_spend_usd": 240.0,
+            "spawn_allowed": False,
+            "emergency_teardown_triggered": True,
+            "trigger_reasons": ["budget_cap_reached:$240.00>=$240.00"],
+        },
+    )
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "workers": _base_workers_fixture(),
+        },
+    )
+    rep_240 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger_240,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 400.0,
+    )
+    assert rep_240["ok"] is False
+    assert rep_240["emergency_teardown_triggered"] is True
+    assert launched_names == []
+    assert rep_240["workers"]["w04_p6"] == "STOPPED_BUDGET_GUARD"
+
+
+
 
 
 

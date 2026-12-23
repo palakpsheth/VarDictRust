@@ -2845,6 +2845,159 @@ def test_oom_killed_shard_and_arm_resilience_partial_all_and_resume_skip(
     assert subproc_calls == [], f"Expected 0 vardictrust re-invocations on resume-skip, got {subproc_calls}"
 
 
+def test_unpreseted_long_read_arm_b1_gateg_shard_timeout_cap(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify un-preseted ONT/HiFi `Arm_B1_gateG` shards receive the 10800.0s (3h) cap,
+    while preseted `--preset ont`/`--preset hifi` `Arm_B1_gateG` (72000.0s),
+    non-Illumina short-read WGS (`Ultima`/`Axelios`/`Onso`) `Arm_B1_gateG` (72000.0s),
+    and Illumina short-read WGS `Arm_B1_gateG` (14400.0s) remain unchanged.
+    """
+    from lib.caller_arms import ArmInvocation
+    from lib.oci_colocated_orchestrator import (
+        _is_long_read_or_non_illumina_wgs_invocation,
+        _is_unpreseted_long_read_arm_b1_invocation,
+        _resolve_shard_timeout_sec,
+    )
+
+    for env_k in (
+        "VARDICTRUST_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_SHORT_READ_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_NON_WGS_SHARD_TIMEOUT_SEC",
+        "VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC",
+    ):
+        monkeypatch.delenv(env_k, raising=False)
+
+    # 1. Real P7 manifest slice covering ONT (HPC-9b, HPC-9c), HiFi (HPC-8a), and Illumina (C03-D4)
+    p7_mf = oci_tmp_dir / "p7_gateg_timeout.json"
+    _write_verbatim_manifest_slice(
+        p7_mf,
+        {
+            "P7_HPC9b_Hs578_Tumor_ONT",
+            "P7_HPC9b_Hs578_Normal_ONT",
+            "P7_HPC9c_ClinONT_barcode01_cram",
+            "P7_HPC8a_Hs578_Tumor_HiFi",
+            "P7_HPC8a_Hs578_Normal_HiFi",
+            "P7_C03D4_Hs578_Tumor_Illumina",
+            "P7_C03D4_Hs578_Normal_Illumina",
+        },
+    )
+    plan_p7 = build_colocated_pod_execution_plan(
+        "P7",
+        manifest_path=p7_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        gate_g_info={"locked": True, "gate_g_mask": "all", "provenance": "live_issue185"},
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "Arm_B1_gateG"),
+    )
+    invs_by_ds_arm = {(inv.dataset_id, inv.arm_id): inv for inv in plan_p7.arm_invocations}
+
+    # Un-preseted ONT (HPC-9b, HPC-9c) and HiFi (HPC-8a) Arm_B1_gateG -> 10800.0s (3h)
+    for lr_ds in ("HPC-9b", "HPC-9c", "HPC-8a"):
+        gg_inv = invs_by_ds_arm[(lr_ds, "Arm_B1_gateG")]
+        assert "--preset" not in gg_inv.argv
+        assert len(gg_inv.contig_shards) >= 3
+        for sh in gg_inv.contig_shards:
+            assert _is_unpreseted_long_read_arm_b1_invocation(sh) is True
+            assert _is_long_read_or_non_illumina_wgs_invocation(sh) is False
+            assert _resolve_shard_timeout_sec(sh) == 10800.0
+
+    # Illumina short-read WGS (C03-D4) Arm_B1_gateG -> 14400.0s (4h)
+    ilmn_gg = invs_by_ds_arm[("C03-D4", "Arm_B1_gateG")]
+    assert len(ilmn_gg.contig_shards) >= 3
+    for sh in ilmn_gg.contig_shards:
+        assert _is_unpreseted_long_read_arm_b1_invocation(sh) is False
+        assert _is_long_read_or_non_illumina_wgs_invocation(sh) is False
+        assert _resolve_shard_timeout_sec(sh) == 14400.0
+
+    # 2. Preseted --preset ont / --preset hifi Arm_B1_gateG -> 72000.0s (20h)
+    for ds_id, item_id, preset_tok in (
+        ("HPC-9b", "P7_HPC9b_Hs578_Tumor_ONT", "ont"),
+        ("HPC-8a", "P7_HPC8a_Hs578_Tumor_HiFi", "hifi"),
+    ):
+        preseted_gg = ArmInvocation(
+            arm_id="Arm_B1_gateG",
+            dataset_id=ds_id,
+            item_id=item_id,
+            argv=[
+                "vardictrust-gate-g",
+                "-G",
+                "ref.fa",
+                "-b",
+                f"{item_id}.cram",
+                "-N",
+                "SM",
+                "--compat=off",
+                "--pre-vcf-gate-mask=all",
+                "--preset",
+                preset_tok,
+                "-R",
+                "chr1:1-100000",
+                "--output",
+                "o.vcf.gz",
+                "--stats-json",
+                "s.json",
+                "--tbi",
+            ],
+            out_path=oci_tmp_dir / f"{item_id}.Arm_B1_gateG.{preset_tok}.vcf.gz",
+            stats_json_path=oci_tmp_dir / f"{item_id}.Arm_B1_gateG.{preset_tok}.stats.json",
+            expected_unsupported=False,
+            mode="somatic",
+            ref_fasta_id="GRCh38.d1.vd1",
+            notes=f"Preseted {preset_tok} Arm_B1_gateG",
+            contig="chr1",
+        )
+        assert _is_unpreseted_long_read_arm_b1_invocation(preseted_gg) is False
+        assert _is_long_read_or_non_illumina_wgs_invocation(preseted_gg) is True
+        assert _resolve_shard_timeout_sec(preseted_gg) == 72000.0
+
+    # 3. Non-Illumina short-read WGS (Ultima, Axelios, Onso) Arm_B1_gateG -> 72000.0s (20h)
+    for non_ilmn_ds, non_ilmn_item in (
+        ("C11-D2", "P9_C11D2_HG008_Ultima_T_157x"),
+        ("C08-D1", "P8_C08D1_HG008_Axelios1_T_119X"),
+        ("C11-D1", "P8_C11D1_HG008_Onso_T_136x"),
+    ):
+        non_ilmn_gg = ArmInvocation(
+            arm_id="Arm_B1_gateG",
+            dataset_id=non_ilmn_ds,
+            item_id=non_ilmn_item,
+            argv=[
+                "vardictrust-gate-g",
+                "-G",
+                "ref.fa",
+                "-b",
+                f"{non_ilmn_item}.cram",
+                "-N",
+                "SM",
+                "--compat=off",
+                "--pre-vcf-gate-mask=all",
+                "-R",
+                "chr1:1-100000",
+                "--output",
+                "o.vcf.gz",
+                "--stats-json",
+                "s.json",
+                "--tbi",
+            ],
+            out_path=oci_tmp_dir / f"{non_ilmn_item}.Arm_B1_gateG.vcf.gz",
+            stats_json_path=oci_tmp_dir / f"{non_ilmn_item}.Arm_B1_gateG.stats.json",
+            expected_unsupported=False,
+            mode="somatic",
+            ref_fasta_id="GRCh38.d1.vd1",
+            notes="Un-preseted Arm_B1_gateG on non-Illumina short-read WGS",
+            contig="chr1",
+        )
+        assert _is_unpreseted_long_read_arm_b1_invocation(non_ilmn_gg) is False
+        assert _is_long_read_or_non_illumina_wgs_invocation(non_ilmn_gg) is True
+        assert _resolve_shard_timeout_sec(non_ilmn_gg) == 72000.0
+
+
 
 
 

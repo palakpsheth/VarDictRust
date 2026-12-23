@@ -18,8 +18,10 @@ Covers:
 4. Per-invocation `0600` private temp `$RCLONE_CONFIG` copy (safe against 8m atomic
    OAuth refresh), `<cache_dir>/conda-cli/bin/rclone` resolution preference, and exact
    `nice -n 19 ionice -c 3 rclone copyto` rate-limit flags.
-5. Hard anti-bot & quota circuit breaker across all 6 gate tokens (`bg_drive_gate_halt.flag`,
-   `BG_UPLOAD_PAUSED_GATE` log, zero retries, immediate exit 0).
+5. Hard anti-bot & quota circuit breaker across all 6 gate tokens
+   (per-VM boot-disk `/tmp/vardictrust_bg_drive_gate_halt.flag` default with explicit
+   `halt_flag_path` / `--halt-flag` override, `BG_UPLOAD_PAUSED_GATE` log, zero retries,
+   immediate exit 0, and never clearing an existing halt flag on the same VM).
 6. Clean `SIGTERM` handling terminating child `rclone` process group without orphans
    or leaked temp config files and exiting 0.
 """
@@ -42,12 +44,14 @@ import pytest
 from lib._conveyor import DEFAULT_CACHE_DIR
 from lib.oci_bg_uploader import (
     ANTI_BOT_AND_QUOTA_GATE_TOKENS,
-    BG_GATE_HALT_FLAG_REL,
     BG_UPLOADED_LEDGER_REL,
+    DEFAULT_HALT_FLAG_PATH,
     BgDriveUploader,
     _cli_main,
+    build_arg_parser,
     discover_eligible_priority0_files,
     load_uploaded_ledger,
+    resolve_halt_flag_path,
     resolve_rclone_binary,
 )
 
@@ -301,6 +305,7 @@ def test_filtering_rules_strictly_include_priority0_and_exclude_unsafe_or_fresh(
 
 def test_ledger_dedup_private_0600_rclone_conf_and_conda_rclone_resolution(
     bg_tmp_cache: Path,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now_box = {"t": 1_750_000_500.0}
@@ -355,6 +360,7 @@ def test_ledger_dedup_private_0600_rclone_conf_and_conda_rclone_resolution(
         engine_tag=tag,
         remote="vardictrust_gdrive",
         prefix="clinical-v2-study",
+        halt_flag_path=tmp_path / "bg_drive_gate_halt.flag",
         now_fn=lambda: now_box["t"],
         rclone_runner=_fake_runner,
     )
@@ -424,18 +430,136 @@ def test_ledger_dedup_private_0600_rclone_conf_and_conda_rclone_resolution(
     assert recorded_cmds[0][-2] == str(f_stats)
 
 
+def test_default_halt_flag_scoped_to_boot_disk_tmp_and_override_respected(
+    bg_tmp_cache: Path,
+    tmp_path: Path,
+) -> None:
+    tag = "v1.3.x-baseline"
+    now = 1_750_000_900.0
+
+    # 1. Default halt flag resolves on boot-disk /tmp, NOT under persistent <cache_dir>/logs
+    assert DEFAULT_HALT_FLAG_PATH == Path("/tmp/vardictrust_bg_drive_gate_halt.flag")
+    assert DEFAULT_HALT_FLAG_PATH.parent == Path("/tmp")
+    assert resolve_halt_flag_path() == DEFAULT_HALT_FLAG_PATH
+    assert resolve_halt_flag_path(None) == DEFAULT_HALT_FLAG_PATH
+    assert resolve_halt_flag_path("") == DEFAULT_HALT_FLAG_PATH
+    assert resolve_halt_flag_path("   ") == DEFAULT_HALT_FLAG_PATH
+
+    default_uploader = BgDriveUploader(cache_dir=bg_tmp_cache, engine_tag=tag)
+    assert default_uploader.halt_flag_path == DEFAULT_HALT_FLAG_PATH
+    assert default_uploader.halt_flag_path.parent == Path("/tmp")
+    assert default_uploader.halt_flag_path != bg_tmp_cache / "logs" / "bg_drive_gate_halt.flag"
+    assert not default_uploader.halt_flag_path.is_relative_to(bg_tmp_cache)
+
+    default_ns = build_arg_parser().parse_args(
+        ["--cache-dir", str(bg_tmp_cache), "--engine-tag", tag, "--once"]
+    )
+    assert default_ns.halt_flag is None
+
+    # 2. Explicit halt_flag_path and --halt-flag overrides are respected (both Path and str)
+    custom_flag = tmp_path / "custom_vm" / "gate_halt.flag"
+    assert resolve_halt_flag_path(custom_flag) == custom_flag
+    assert resolve_halt_flag_path(str(custom_flag)) == custom_flag
+
+    override_uploader = BgDriveUploader(
+        cache_dir=bg_tmp_cache,
+        engine_tag=tag,
+        halt_flag_path=str(custom_flag),
+    )
+    assert override_uploader.halt_flag_path == custom_flag
+
+    override_ns = build_arg_parser().parse_args(
+        [
+            "--cache-dir",
+            str(bg_tmp_cache),
+            "--engine-tag",
+            tag,
+            "--halt-flag",
+            str(custom_flag),
+            "--once",
+        ]
+    )
+    assert override_ns.halt_flag == str(custom_flag)
+
+    # 3. Preemption recovery scenario: stale persistent-volume $CACHE/logs/bg_drive_gate_halt.flag
+    #    must NOT halt a fresh VM whose per-VM boot-disk flag does not exist.
+    stale_persistent_flag = bg_tmp_cache / "logs" / "bg_drive_gate_halt.flag"
+    stale_persistent_flag.parent.mkdir(parents=True, exist_ok=True)
+    stale_persistent_flag.write_text('{"status": "BG_UPLOAD_PAUSED_GATE", "stale": true}\n', encoding="utf-8")
+
+    conda_rclone = bg_tmp_cache / "conda-cli" / "bin" / "rclone"
+    conda_rclone.parent.mkdir(parents=True, exist_ok=True)
+    conda_rclone.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    conda_rclone.chmod(0o755)
+
+    conf_path = bg_tmp_cache / "xdg_config" / "rclone" / "rclone.conf"
+    conf_path.parent.mkdir(parents=True, exist_ok=True)
+    conf_path.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+
+    _write_aged(
+        bg_tmp_cache / "runs" / tag / "stats" / "C03-D2" / "recovered.stats.json",
+        '{"recovered": true}\n',
+        mtime=now - 60.0,
+    )
+
+    uploads: list[str] = []
+
+    def _ok_runner(cmd: list[str], _env: dict[str, str], _priv_conf: Path) -> tuple[int, str, str]:
+        uploads.append(cmd[-1])
+        return (0, "", "")
+
+    fresh_vm_flag = tmp_path / "fresh_vm_bg_drive_gate_halt.flag"
+    recovered_uploader = BgDriveUploader(
+        cache_dir=bg_tmp_cache,
+        engine_tag=tag,
+        rclone_config=conf_path,
+        halt_flag_path=fresh_vm_flag,
+        now_fn=lambda: now,
+        rclone_runner=_ok_runner,
+    )
+    rep_recovered = recovered_uploader.run_cycle()
+    assert rep_recovered.halted_by_gate is False
+    assert rep_recovered.uploaded_count == 1
+    assert len(uploads) == 1
+    assert not fresh_vm_flag.exists()
+
+    # 4. Same-VM halt persistence: once the VM's halt flag exists, uploader exits 0
+    #    immediately without uploading and NEVER clears or bypasses the flag.
+    fresh_vm_flag.write_text('{"status": "BG_UPLOAD_PAUSED_GATE"}\n', encoding="utf-8")
+    _write_aged(
+        bg_tmp_cache / "runs" / tag / "stats" / "C03-D2" / "blocked_same_vm.stats.json",
+        '{"blocked": true}\n',
+        mtime=now - 60.0,
+    )
+    uploads.clear()
+    rep_halted = recovered_uploader.run_cycle()
+    assert rep_halted.halted_by_gate is True
+    assert rep_halted.uploaded_count == 0
+    assert uploads == []
+    assert recovered_uploader.run(loop=False) == 0
+    assert uploads == []
+    assert fresh_vm_flag.is_file(), "Existing per-VM halt flag must never be cleared"
+
+
 @pytest.mark.parametrize("gate_token", ANTI_BOT_AND_QUOTA_GATE_TOKENS)
 def test_anti_bot_and_quota_circuit_breaker_halts_immediately_and_exits_zero(
     bg_tmp_cache: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
     gate_token: str,
 ) -> None:
     case_cache = bg_tmp_cache / gate_token.replace("/", "_").replace(" ", "_")
+    halt_flag = tmp_path / f"bg_gate_halt_{gate_token.replace('/', '_').replace(' ', '_')}.flag"
+    rclone_invoked_marker = tmp_path / f"rclone_invoked_{gate_token.replace('/', '_').replace(' ', '_')}.marker"
     now = 1_750_001_000.0
     tag = "v1.3.x-baseline"
 
     conda_rclone = case_cache / "conda-cli" / "bin" / "rclone"
     conda_rclone.parent.mkdir(parents=True, exist_ok=True)
-    conda_rclone.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    conda_rclone.write_text(
+        f"#!/bin/sh\ntouch {str(rclone_invoked_marker)!r}\nexit 99\n",
+        encoding="utf-8",
+    )
     conda_rclone.chmod(0o755)
 
     conf_path = case_cache / "xdg_config" / "rclone" / "rclone.conf"
@@ -464,6 +588,7 @@ def test_anti_bot_and_quota_circuit_breaker_halts_immediately_and_exits_zero(
         cache_dir=case_cache,
         engine_tag=tag,
         rclone_config=conf_path,
+        halt_flag_path=halt_flag,
         now_fn=lambda: now,
         rclone_runner=_gate_runner,
     )
@@ -471,15 +596,21 @@ def test_anti_bot_and_quota_circuit_breaker_halts_immediately_and_exits_zero(
     assert rc == 0
     assert len(attempts) == 1, "Circuit breaker must stop immediately without trying second file or retrying loop"
 
-    halt_flag = case_cache / BG_GATE_HALT_FLAG_REL
     assert halt_flag.is_file()
+    assert not (case_cache / "logs" / "bg_drive_gate_halt.flag").exists()
     flag_obj = json.loads(halt_flag.read_text(encoding="utf-8"))
     assert flag_obj["status"] == "BG_UPLOAD_PAUSED_GATE"
     assert flag_obj["matched_token"] == gate_token
     assert load_uploaded_ledger(case_cache / BG_UPLOADED_LEDGER_REL) == {}
 
-    # Subsequent CLI --once invocation sees existing halt flag and exits 0 with 0 rclone calls
+    # Subsequent in-process cycle and CLI --once invocation see existing halt flag
+    # and exit 0 immediately without invoking rclone or clearing the flag.
     attempts.clear()
+    capsys.readouterr()
+    rep_after = uploader.run_cycle()
+    assert rep_after.halted_by_gate is True
+    assert attempts == []
+
     rc_after = _cli_main(
         [
             "--cache-dir",
@@ -488,15 +619,20 @@ def test_anti_bot_and_quota_circuit_breaker_halts_immediately_and_exits_zero(
             tag,
             "--rclone-config",
             str(conf_path),
+            "--halt-flag",
+            str(halt_flag),
             "--once",
         ]
     )
     assert rc_after == 0
-    assert attempts == []
+    assert "BG_UPLOAD_PAUSED_GATE" in capsys.readouterr().out
+    assert not rclone_invoked_marker.exists()
+    assert halt_flag.is_file()
 
 
 def test_sigterm_terminates_inflight_child_rclone_cleanly_and_exits_zero(
     bg_tmp_cache: Path,
+    tmp_path: Path,
 ) -> None:
     now = time.time()
     tag = "v1.3.x-baseline"
@@ -533,6 +669,8 @@ def test_sigterm_terminates_inflight_child_rclone_cleanly_and_exits_zero(
             str(bg_tmp_cache),
             "--engine-tag",
             tag,
+            "--halt-flag",
+            str(tmp_path / "bg_drive_gate_halt.flag"),
             "--interval-sec",
             "600",
             "--loop",
@@ -570,10 +708,12 @@ def test_sigterm_terminates_inflight_child_rclone_cleanly_and_exits_zero(
 
 def test_lock_free_signal_stop_reentrancy_and_repeated_kill_timer_cancellation(
     bg_tmp_cache: Path,
+    tmp_path: Path,
 ) -> None:
     uploader = BgDriveUploader(
         cache_dir=bg_tmp_cache,
         engine_tag="v1.3.x-baseline",
+        halt_flag_path=tmp_path / "bg_drive_gate_halt.flag",
     )
     assert not hasattr(uploader, "_proc_lock"), "Signal path must not use a non-reentrant threading.Lock"
 

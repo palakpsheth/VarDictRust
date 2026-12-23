@@ -96,6 +96,7 @@ from lib.oci_control_plane import (  # noqa: E402
     OCI_EMERGENCY_HALT_FLAG_REL,
     OCI_SHAPE_PRICING,
     PHOENIX_ADS,
+    SPAWN_CUTOFF_OCI_USD,
     OciCliRunner,
     OciInfraManifest,
     OciSpendLedger,
@@ -146,6 +147,7 @@ PHASE1_BOOTSTRAP_ARCHIVE_REL: str = "_oci_bootstrap/binaries_and_gate_g.tar.zst"
 PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
 MAX_CONCURRENT_PHASE1_WORKERS: int = 16
 MAX_PREEMPTION_RECOVERIES: int = 12
+CORE_RECOVERY_SPEND_CUTOFF_USD: float = 225.0
 RC2_HEADROOM_GATE_USD: float = 185.0
 UNSEEN_SOC_CANARY_CUTOFF_USD: float = 165.0
 DISCOVERED_SPOT_CAP_TTL_SEC: float = 1800.0
@@ -2212,6 +2214,115 @@ def _target_recovery_volume_vpus(rec: Mapping[str, Any]) -> int:
     return 0
 
 
+_HARD_SAFETY_TRIGGER_TOKENS: tuple[str, ...] = (
+    "rogue",
+    "on_demand",
+    "on-demand",
+    "day27",
+    "day_27",
+    "day-27",
+    "deadline",
+    "emergency",
+    "teardown",
+    "kill",
+    "halt",
+    "egress",
+    "budget_cap",
+    "max_budget",
+    "240",
+)
+
+
+def _is_core_wave1_recovery_eligible_worker(
+    spec: Phase1WorkerSpec | None,
+    vol_ocid: str | None,
+) -> bool:
+    """Return True iff `spec` is an already-started Core Wave-1 worker with a surviving Block Volume."""
+    return bool(
+        spec is not None
+        and spec.wave == 1
+        and not spec.unseen_soc
+        and not spec.selective_arm_a_dataset
+        and bool(str(vol_ocid or "").strip())
+    )
+
+
+def _is_spawn_cutoff_only_trigger_reason(reason: Any) -> bool:
+    """Return True iff a spend-guard trigger reason is strictly a $215 spawn-cutoff notice (zero hard safety tokens)."""
+    if not isinstance(reason, str):
+        return False
+    norm = reason.strip().lower()
+    if not norm:
+        return False
+    if any(tok in norm for tok in _HARD_SAFETY_TRIGGER_TOKENS):
+        return False
+    return norm.startswith("spawn_cutoff") or norm == "spawn_allowed_false"
+
+
+def _are_trigger_reasons_spawn_cutoff_only(raw_reasons: Any) -> bool:
+    """Return True iff `raw_reasons` is empty/None or every entry is strictly spawn-cutoff-only."""
+    if raw_reasons is None:
+        return True
+    if isinstance(raw_reasons, (str, bytes)):
+        return False
+    if not isinstance(raw_reasons, Sequence):
+        return False
+    return all(_is_spawn_cutoff_only_trigger_reason(r) for r in raw_reasons)
+
+
+def _extract_rogue_on_demand_ocids(guard_summary: Mapping[str, Any] | None) -> list[str]:
+    """Extract any terminated/detected rogue On-Demand instance OCIDs from a spend-guard report or summary."""
+    if not isinstance(guard_summary, Mapping):
+        return []
+    found: list[str] = []
+    for key in ("terminated_rogue_on_demand_ocids", "rogue_on_demand_ocids"):
+        raw = guard_summary.get(key)
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            for item in raw:
+                s = str(item or "").strip()
+                if s and s not in found:
+                    found.append(s)
+    accrual = guard_summary.get("accrual")
+    if isinstance(accrual, Mapping):
+        raw_acc = accrual.get("rogue_on_demand_ocids")
+        if isinstance(raw_acc, Sequence) and not isinstance(raw_acc, (str, bytes)):
+            for item in raw_acc:
+                s = str(item or "").strip()
+                if s and s not in found:
+                    found.append(s)
+    if guard_summary.get("rogue_on_demand") and "rogue_on_demand" not in found:
+        found.append("rogue_on_demand")
+    return found
+
+
+def _can_worker_launch_under_spend_ledger(
+    spend_ledger: OciSpendLedger,
+    est_usd: float,
+    *,
+    allow_core_recovery_cutoff: bool = False,
+) -> bool:
+    """
+    Enforce `OciSpendLedger` budget gate:
+    - Default (`allow_core_recovery_cutoff=False`): delegates strictly to `spend_ledger.can_spawn(est_usd)` (`< $215`).
+    - Core Wave-1 preemption recovery (`allow_core_recovery_cutoff=True`): permits recovery in `[$215, $225)`
+      while strictly enforcing `spent < min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd)`,
+      `spent + est_usd <= max_budget_usd` (`$240`), and `egress < max_monthly_egress_bytes`.
+    """
+    if not allow_core_recovery_cutoff:
+        return bool(spend_ledger.can_spawn(est_usd))
+    summary = spend_ledger.summary()
+    spent = float(summary.get("effective_spent_usd", 0.0))
+    egress = int(summary.get("cumulative_egress_bytes", 0))
+    max_egress = int(summary.get("max_monthly_egress_bytes", 0))
+    max_budget = float(summary.get("max_budget_usd", MAX_OCI_BUDGET_USD))
+    if egress >= max_egress if max_egress > 0 else egress > 0:
+        return False
+    recovery_cutoff = min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget)
+    if spent >= recovery_cutoff:
+        return False
+    return (spent + max(0.0, float(est_usd))) <= max_budget
+
+
 def _reconcile_worker_spend(
     spend_ledger: OciSpendLedger,
     rec: Mapping[str, Any],
@@ -2265,6 +2376,7 @@ def launch_preemptible_phase1_worker(
     existing_volume_ad: str | None = None,
     existing_volume_vpus: int = 20,
     existing_instance_ocid: str | None = None,
+    allow_core_recovery_cutoff: bool = False,
     preferred_ad_override: str | None = None,
     prefer_same_ad: bool | None = None,
     max_ocpu_cap: int | None = None,
@@ -2294,6 +2406,10 @@ def launch_preemptible_phase1_worker(
             f"Emergency halt flag active ({cache_root / OCI_EMERGENCY_HALT_FLAG_REL}); "
             f"refusing to launch {spec.worker_id}"
         )
+    eff_core_recovery_cutoff = bool(
+        allow_core_recovery_cutoff
+        and _is_core_wave1_recovery_eligible_worker(spec, existing_volume_ocid)
+    )
 
     existing_instance_id = str(existing_instance_ocid or "").strip()
     adopted_existing_vm = False
@@ -2383,7 +2499,11 @@ def launch_preemptible_phase1_worker(
                 boot_volume_gb=PHASE1_WORKER_BOOT_GB,
             )
             est_usd = round(est_hourly * spec.estimated_hours, 4)
-            if not spend_ledger.can_spawn(est_usd):
+            if not _can_worker_launch_under_spend_ledger(
+                spend_ledger,
+                est_usd,
+                allow_core_recovery_cutoff=eff_core_recovery_cutoff,
+            ):
                 raise RuntimeError(
                     f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
                     f"summary={spend_ledger.summary()})"
@@ -2424,7 +2544,11 @@ def launch_preemptible_phase1_worker(
                 boot_volume_gb=PHASE1_WORKER_BOOT_GB,
             )
             est_usd = round(est_hourly * spec.estimated_hours, 4)
-            if not spend_ledger.can_spawn(est_usd):
+            if not _can_worker_launch_under_spend_ledger(
+                spend_ledger,
+                est_usd,
+                allow_core_recovery_cutoff=eff_core_recovery_cutoff,
+            ):
                 raise RuntimeError(
                     f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
                     f"summary={spend_ledger.summary()})"
@@ -3608,6 +3732,11 @@ def supervise_phase1_once(
     if emergency_halt_active:
         actions.append("emergency_halt_flag_active")
 
+    active_guard_summary: Mapping[str, Any] = (
+        state.get("last_zero_spend_guard_summary")
+        if isinstance(state.get("last_zero_spend_guard_summary"), Mapping)
+        else {}
+    )
     if enforce_spend_guard:
         last_guard = float(state.get("last_zero_spend_guard_epoch") or 0.0)
         if (now_wall - last_guard) >= ZERO_SPEND_GUARD_INTERVAL_SEC:
@@ -3618,14 +3747,17 @@ def supervise_phase1_once(
                 now_epoch=now_wall,
                 query_usage_api=True,
             )
+            rogue_od_ocids = _extract_rogue_on_demand_ocids(guard_rep)
             state["last_zero_spend_guard_epoch"] = round(now_wall, 2)
             state["last_zero_spend_guard_summary"] = {
                 "ok": bool(guard_rep.get("ok")),
                 "guarded_spend_usd": guard_rep.get("guarded_spend_usd"),
                 "spawn_allowed": bool(guard_rep.get("spawn_allowed")),
                 "emergency_teardown_triggered": bool(guard_rep.get("emergency_teardown_triggered")),
-                "trigger_reasons": guard_rep.get("trigger_reasons") or [],
+                "trigger_reasons": list(guard_rep.get("trigger_reasons") or []),
+                "terminated_rogue_on_demand_ocids": rogue_od_ocids,
             }
+            active_guard_summary = guard_rep
             if guard_rep.get("emergency_teardown_triggered"):
                 for rec in workers.values():
                     if str(rec.get("state") or "").upper() in ("RUNNING", "WAITING_GATE_G"):
@@ -3641,17 +3773,75 @@ def supervise_phase1_once(
                     "global_plane2a_done": bool(state.get("global_plane2a_done")),
                     "workers": {k: v.get("state") for k, v in workers.items()},
                 }
-            if (not bool(guard_rep.get("spawn_allowed", True))) or bool(guard_rep.get("trigger_reasons")):
+            if (
+                (not bool(guard_rep.get("spawn_allowed", True)))
+                or bool(guard_rep.get("trigger_reasons"))
+                or bool(rogue_od_ocids)
+            ):
                 spawns_allowed = False
-                reasons_str = ",".join(str(r) for r in (guard_rep.get("trigger_reasons") or ["spawn_allowed_false"]))
+                raw_reasons = list(guard_rep.get("trigger_reasons") or [])
+                if rogue_od_ocids and not raw_reasons:
+                    raw_reasons = ["rogue_on_demand"]
+                reasons_str = ",".join(str(r) for r in (raw_reasons or ["spawn_allowed_false"]))
                 actions.append(f"spawns_halted_by_spend_guard:{reasons_str}")
                 save_phase1_state(state_path, state)
         else:
             prev_guard = state.get("last_zero_spend_guard_summary")
             if isinstance(prev_guard, Mapping):
-                if (not bool(prev_guard.get("spawn_allowed", True))) or bool(prev_guard.get("trigger_reasons")):
+                active_guard_summary = prev_guard
+                if (
+                    (not bool(prev_guard.get("spawn_allowed", True)))
+                    or bool(prev_guard.get("trigger_reasons"))
+                    or bool(_extract_rogue_on_demand_ocids(prev_guard))
+                    or bool(prev_guard.get("emergency_teardown_triggered"))
+                ):
                     spawns_allowed = False
                     actions.append("spawns_halted_by_cached_spend_guard")
+    elif active_guard_summary:
+        if (
+            (not bool(active_guard_summary.get("spawn_allowed", True)))
+            or bool(active_guard_summary.get("trigger_reasons"))
+            or bool(_extract_rogue_on_demand_ocids(active_guard_summary))
+            or bool(active_guard_summary.get("emergency_teardown_triggered"))
+        ):
+            spawns_allowed = False
+            actions.append("spawns_halted_by_cached_spend_guard")
+
+    if not emergency_halt_active and _is_emergency_halt_active(cache_root):
+        emergency_halt_active = True
+        spawns_allowed = False
+        actions.append("emergency_halt_flag_active")
+
+    max_budget_usd = float(getattr(spend_ledger, "max_budget_usd", MAX_OCI_BUDGET_USD))
+    spawn_cutoff_usd = float(getattr(spend_ledger, "spawn_cutoff_usd", SPAWN_CUTOFF_OCI_USD))
+    max_egress_bytes = int(getattr(spend_ledger, "max_monthly_egress_bytes", 0))
+    cur_egress_bytes = int(spend_ledger.cumulative_egress_bytes())
+    egress_cap_exceeded = (
+        cur_egress_bytes >= max_egress_bytes if max_egress_bytes > 0 else cur_egress_bytes > 0
+    )
+    guarded_spend_usd = _current_guarded_spend_usd(state, spend_ledger, now_epoch=now_wall)
+    emergency_teardown_triggered = bool(active_guard_summary.get("emergency_teardown_triggered"))
+    rogue_on_demand_ocids = _extract_rogue_on_demand_ocids(active_guard_summary)
+    raw_trigger_reasons = active_guard_summary.get("trigger_reasons")
+    triggers_spawn_cutoff_only = _are_trigger_reasons_spawn_cutoff_only(raw_trigger_reasons)
+
+    if (
+        guarded_spend_usd >= spawn_cutoff_usd
+        or emergency_teardown_triggered
+        or bool(rogue_on_demand_ocids)
+        or egress_cap_exceeded
+        or not triggers_spawn_cutoff_only
+    ):
+        spawns_allowed = False
+
+    core_recovery_allowed = (
+        not emergency_halt_active
+        and not emergency_teardown_triggered
+        and not bool(rogue_on_demand_ocids)
+        and not egress_cap_exceeded
+        and guarded_spend_usd < min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd)
+        and triggers_spawn_cutoff_only
+    )
 
     max_workers = max(
         1,
@@ -3678,6 +3868,30 @@ def supervise_phase1_once(
             if k != exclude_wid
             and str(r.get("state") or "").upper() in ("BOOTSTRAPPING", "RUNNING", "WAITING_GATE_G")
         )
+
+    def _can_recover_worker_now(
+        spec: Phase1WorkerSpec | None,
+        vol_ocid: str | None,
+    ) -> tuple[bool, bool]:
+        if (
+            spec is None
+            or not str(vol_ocid or "").strip()
+            or not core_recovery_allowed
+            or _is_emergency_halt_active(cache_root)
+        ):
+            return (False, False)
+        live_now = max(now_wall, time.time())
+        live_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=live_now)
+        if live_spend >= min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd):
+            return (False, False)
+        live_eg = int(spend_ledger.cumulative_egress_bytes())
+        if live_eg >= max_egress_bytes if max_egress_bytes > 0 else live_eg > 0:
+            return (False, False)
+        if _is_core_wave1_recovery_eligible_worker(spec, vol_ocid):
+            return (True, True)
+        if not spawns_allowed or live_spend >= spawn_cutoff_usd:
+            return (False, False)
+        return (True, False)
 
     # 1. Inspect every active / bootstrapping / preempted-awaiting worker for completion OR Spot eviction
     for wid, rec in list(workers.items()):
@@ -3722,8 +3936,9 @@ def supervise_phase1_once(
                 save_phase1_state(state_path, state)
             continue
 
-        # Retry PREEMPTED_AWAITING_CAPACITY workers only when spawns_allowed, active_now < max_workers,
-        # and preemption_recoveries < MAX_PREEMPTION_RECOVERIES (12).
+        # Retry PREEMPTED_AWAITING_CAPACITY workers when recovery is allowed (Core Wave-1 allowed up to
+        # < CORE_RECOVERY_SPEND_CUTOFF_USD=$225.00 on spawn-cutoff-only triggers; non-Core strictly < $215.00),
+        # active_now < max_workers, and preemption_recoveries < MAX_PREEMPTION_RECOVERIES (12).
         if w_state == "PREEMPTED_AWAITING_CAPACITY":
             recoveries = int(rec.get("preemption_recoveries", 0))
             if recoveries >= MAX_PREEMPTION_RECOVERIES:
@@ -3734,9 +3949,13 @@ def supervise_phase1_once(
                 actions.append(f"preemption_cap_reached_failed_0vpu:{wid}")
                 save_phase1_state(state_path, state)
                 continue
-            if not spawns_allowed or _is_emergency_halt_active(cache_root) or _active_worker_count(wid) >= max_workers:
-                continue
             spec = spec_by_id.get(wid)
+            can_recover, is_core_recovery = _can_recover_worker_now(spec, vol_ocid)
+            if not can_recover:
+                actions.append(f"preempted_recovery_blocked:{wid}")
+                continue
+            if _active_worker_count(wid) >= max_workers:
+                continue
             if spec is not None and vol_ocid:
                 def _persist_awaiting_boot(b_rec: dict[str, Any]) -> None:
                     workers[wid] = {**b_rec, "preemption_recoveries": recoveries}
@@ -3756,6 +3975,7 @@ def supervise_phase1_once(
                         existing_volume_ocid=vol_ocid,
                         existing_volume_ad=str(rec.get("availability_domain") or spec.preferred_ad),
                         existing_volume_vpus=_target_recovery_volume_vpus(rec),
+                        allow_core_recovery_cutoff=is_core_recovery,
                         max_ocpu_cap=disc_cap.get("max_ocpus"),
                         max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                         preemptible_only=preemptible_only,
@@ -3817,7 +4037,6 @@ def supervise_phase1_once(
 
         # Handle Spot/Preemptible reclamation mid-run -> recover on surviving Block Volume!
         if inst_lc in _TERMINATED_STATES and (not remote_st or remote_st.get("state") != "COMPLETED"):
-            actions.append(f"preempted_recovery:{wid}")
             _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"preempted:{wid}")
             if rec.get("attachment_ocid"):
                 _poll_volume_attachment_detached(
@@ -3825,6 +4044,7 @@ def supervise_phase1_once(
                 )
             if vol_ocid:
                 scale_block_volume_vpu(oci_runner, vol_ocid, 0)
+                rec["volume_vpus_per_gb"] = 0
                 _wait_for_volume_available(oci_runner, vol_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
 
             recoveries = int(rec.get("preemption_recoveries", 0))
@@ -3835,13 +4055,23 @@ def supervise_phase1_once(
                 save_phase1_state(state_path, state)
                 continue
 
-            if not spawns_allowed or _is_emergency_halt_active(cache_root) or _active_worker_count(wid) >= max_workers:
+            spec = spec_by_id.get(wid)
+            can_recover, is_core_recovery = _can_recover_worker_now(spec, vol_ocid)
+            if not can_recover or _active_worker_count(wid) >= max_workers:
                 rec["state"] = "PREEMPTED_AWAITING_CAPACITY"
-                rec["last_error"] = "spawns_halted_or_at_concurrency_cap"
+                rec["instance_ocid"] = ""
+                rec["attachment_ocid"] = ""
+                rec["last_error"] = (
+                    "recovery_blocked_by_spend_or_safety_guard"
+                    if not can_recover
+                    else "spawns_halted_or_at_concurrency_cap"
+                )
+                if not can_recover:
+                    actions.append(f"preempted_recovery_blocked:{wid}")
                 save_phase1_state(state_path, state)
                 continue
 
-            spec = spec_by_id.get(wid)
+            actions.append(f"preempted_recovery:{wid}")
             if spec is not None and vol_ocid:
                 def _persist_evicted_boot(b_rec: dict[str, Any]) -> None:
                     workers[wid] = {**b_rec, "preemption_recoveries": recoveries}
@@ -3861,6 +4091,7 @@ def supervise_phase1_once(
                         existing_volume_ocid=vol_ocid,
                         existing_volume_ad=str(rec.get("availability_domain") or spec.preferred_ad),
                         existing_volume_vpus=_target_recovery_volume_vpus(rec),
+                        allow_core_recovery_cutoff=is_core_recovery,
                         max_ocpu_cap=disc_cap.get("max_ocpus"),
                         max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                         preemptible_only=preemptible_only,

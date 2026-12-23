@@ -2778,9 +2778,9 @@ def _is_ont_or_hifi_long_read_wgs_invocation(inv: ArmInvocation) -> bool:
 
 
 def _is_unpreseted_long_read_arm_b1_invocation(inv: ArmInvocation) -> bool:
-    """Return True iff `inv` is an un-preseted `Arm_B1` (no `--preset` flag) on ONT or HiFi WGS."""
+    """Return True iff `inv` is an un-preseted `Arm_B1` or `Arm_B1_gateG` (no `--preset` flag) on ONT or HiFi WGS."""
     return (
-        inv.arm_id == "Arm_B1"
+        inv.arm_id in ("Arm_B1", "Arm_B1_gateG")
         and _extract_invocation_preset(inv.argv) is None
         and _is_ont_or_hifi_long_read_wgs_invocation(inv)
     )
@@ -2791,8 +2791,8 @@ def _is_long_read_or_non_illumina_wgs_invocation(inv: ArmInvocation) -> bool:
     Return True when a WGS shard belongs to a `--preset hifi|ont` long-read invocation
     (or long-read sub-arm) or non-Illumina high-cost chemistry (`Ultima`, `Axelios`, `Onso`)
     that legitimately needs the 72000s (20h) per-shard ceiling, EXCEPT un-preseted `Arm_B1`
-    on ONT/HiFi (no `--preset` flag), which returns False and is capped at 10800s (3h) so
-    collapsed-repeat re-scans on un-preseted long reads never burn 20h.
+    or `Arm_B1_gateG` on ONT/HiFi (no `--preset` flag), which returns False and is capped at
+    10800s (3h) so collapsed-repeat re-scans on un-preseted long reads never burn 20h.
     """
     if _is_unpreseted_long_read_arm_b1_invocation(inv):
         return False
@@ -2810,7 +2810,7 @@ def _resolve_shard_timeout_sec(inv: ArmInvocation) -> float | None:
     """
     Return bounded per-contig shard timeout for VarDictRust shards (None for non-sharded/SoC):
       - `Arm_A`: 14400s (`VARDICTRUST_ARM_A_SHARD_TIMEOUT_SEC`)
-      - Un-preseted `Arm_B1` on ONT/HiFi WGS (no `--preset` flag):
+      - Un-preseted `Arm_B1` / `Arm_B1_gateG` on ONT/HiFi WGS (no `--preset` flag):
         10800s (3h; `VARDICTRUST_UNPRESETED_LONG_READ_ARM_B1_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
       - `--preset hifi|ont` long-read & non-Illumina WGS modern shards (`Ultima`/`Axelios`/`Onso`):
         72000s (20h; `VARDICTRUST_LONG_READ_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_WGS_SHARD_TIMEOUT_SEC` / `VARDICTRUST_SHARD_TIMEOUT_SEC`)
