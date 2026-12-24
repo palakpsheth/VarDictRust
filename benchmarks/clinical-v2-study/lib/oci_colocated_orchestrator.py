@@ -133,6 +133,7 @@ from lib.modal_plane0_burst import (  # noqa: E402
     cloud_unthrottled_qos_probe,
 )
 from lib.oci_control_plane import (  # noqa: E402
+    MAX_OCI_BUDGET_USD,
     OCI_SHAPE_PRICING,
     PHOENIX_ADS,
     SPAWN_CUTOFF_OCI_USD,
@@ -1066,7 +1067,7 @@ def plan_oci_pod_waves(
         current_spent = float(spend_ledger.effective_spent_usd())
 
     cutoff = float(getattr(spend_ledger, "spawn_cutoff_usd", SPAWN_CUTOFF_OCI_USD))
-    max_budget = float(getattr(spend_ledger, "max_budget_usd", 240.0))
+    max_budget = float(getattr(spend_ledger, "max_budget_usd", MAX_OCI_BUDGET_USD))
     proj_preempt_total = round(current_spent + total_preempt_added, 4)
     proj_od_total = round(current_spent + total_od_added, 4)
     within_cutoff = (proj_preempt_total <= cutoff) and (

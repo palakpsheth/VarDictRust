@@ -294,8 +294,8 @@ def test_spend_ledger_post_anchor_delta_egress_and_hard_caps(oci_tmp_dir):
     assert reloaded.effective_spent_usd() == pytest.approx(75.0)
     # Laggy usage API report must not move effective spend backward
     assert reloaded.anchor_oci_usage_spend(62.0) == pytest.approx(75.0)
-    assert reloaded.can_spawn(20.0, active_in_flight_max_usd=140.0) is True
-    assert reloaded.can_spawn(26.0, active_in_flight_max_usd=140.0) is False  # 75 + 140 + 26 = 241 > 240
+    assert reloaded.can_spawn(20.0, active_in_flight_max_usd=170.0) is True
+    assert reloaded.can_spawn(26.0, active_in_flight_max_usd=170.0) is False  # 75 + 170 + 26 = 271 > 270
 
     # Egress tracking persists across reload and enforces 8.5 TiB cap
     tot_egress = reloaded.record_outbound_egress(4 * (1024**4), resource_id="a1-drain-1", note="P1+P2")

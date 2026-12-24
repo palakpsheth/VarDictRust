@@ -147,7 +147,7 @@ PHASE1_BOOTSTRAP_ARCHIVE_REL: str = "_oci_bootstrap/binaries_and_gate_g.tar.zst"
 PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
 MAX_CONCURRENT_PHASE1_WORKERS: int = 16
 MAX_PREEMPTION_RECOVERIES: int = 12
-CORE_RECOVERY_SPEND_CUTOFF_USD: float = 225.0
+CORE_RECOVERY_SPEND_CUTOFF_USD: float = 255.0
 RC2_HEADROOM_GATE_USD: float = 185.0
 UNSEEN_SOC_CANARY_CUTOFF_USD: float = 165.0
 DISCOVERED_SPOT_CAP_TTL_SEC: float = 1800.0
@@ -2304,9 +2304,9 @@ def _can_worker_launch_under_spend_ledger(
     """
     Enforce `OciSpendLedger` budget gate:
     - Default (`allow_core_recovery_cutoff=False`): delegates strictly to `spend_ledger.can_spawn(est_usd)` (`< $215`).
-    - Core Wave-1 preemption recovery (`allow_core_recovery_cutoff=True`): permits recovery in `[$215, $225)`
+    - Core Wave-1 preemption recovery (`allow_core_recovery_cutoff=True`): permits recovery in `[$215, $255)`
       while strictly enforcing `spent < min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd)`,
-      `spent + est_usd <= max_budget_usd` (`$240`), and `egress < max_monthly_egress_bytes`.
+      `spent + est_usd <= max_budget_usd` (`$270`), and `egress < max_monthly_egress_bytes`.
     """
     if not allow_core_recovery_cutoff:
         return bool(spend_ledger.can_spawn(est_usd))
@@ -3978,7 +3978,7 @@ def supervise_phase1_once(
             continue
 
         # Retry PREEMPTED_AWAITING_CAPACITY workers when recovery is allowed (Core Wave-1 allowed up to
-        # < CORE_RECOVERY_SPEND_CUTOFF_USD=$225.00 on spawn-cutoff-only triggers; non-Core strictly < $215.00),
+        # < CORE_RECOVERY_SPEND_CUTOFF_USD=$255.00 on spawn-cutoff-only triggers; non-Core strictly < $215.00),
         # active_now < max_workers, and preemption_recoveries < MAX_PREEMPTION_RECOVERIES (12).
         if w_state == "PREEMPTED_AWAITING_CAPACITY":
             recoveries = int(rec.get("preemption_recoveries", 0))

@@ -3211,16 +3211,16 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Verify Core Wave-1 preemption recovery decoupling in `[$215.00, $225.00)`:
+    Verify Core Wave-1 preemption recovery decoupling in `[$215.00, $255.00)`:
     1) At `$218.00` guarded spend (spawn-cutoff trigger only, anchored in `OciSpendLedger` AND
        emitted by `enforce_zero_true_spend_guard`):
        - Fresh Wave-1 / Unseen-SoC / Selective-Arm_A spawns remain strictly BLOCKED (`spawns_allowed=False`).
        - Already-started Core Wave-1 preemption recoveries (`PREEMPTED_AWAITING_CAPACITY` and
          evicted/TERMINATED active workers with surviving `volume_ocid`) are ALLOWED without reformatting.
        - Already-started Unseen-SoC, Selective-Arm_A, Wave-0, and Phase-2 recoveries are BLOCKED.
-    2) At `$225.00` (`>= CORE_RECOVERY_SPEND_CUTOFF_USD`): BOTH fresh spawns AND Core Wave-1
+    2) At `$255.00` (`>= CORE_RECOVERY_SPEND_CUTOFF_USD`): BOTH fresh spawns AND Core Wave-1
        preemption recoveries are strictly BLOCKED.
-    3) At `$218.00` with `rogue_on_demand`, `emergency_halt`, `day27_teardown`, or `$240.00`
+    3) At `$218.00` with `rogue_on_demand`, `emergency_halt`, `day27_teardown`, or `$270.00`
        hard teardown: Core Wave-1 preemption recovery is strictly BLOCKED.
     """
     from lib.oci_control_plane import OCI_EMERGENCY_HALT_FLAG_REL, SPAWN_CUTOFF_OCI_USD
@@ -3236,7 +3236,7 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
     )
 
     assert SPAWN_CUTOFF_OCI_USD == 215.0
-    assert CORE_RECOVERY_SPEND_CUTOFF_USD == 225.0
+    assert CORE_RECOVERY_SPEND_CUTOFF_USD == 255.0
 
     # Predicate & fail-closed trigger classification invariants
     for core_sp in WAVE1_CORE_WORKER_SPECS:
@@ -3526,18 +3526,18 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
         assert f"preempted_recovery_blocked:{blocked_wid}" in rep_218["actions"]
 
     # -----------------------------------------------------------------------
-    # 2) $225.00 guarded spend: BOTH fresh spawn AND Core Wave-1 recovery BLOCKED
+    # 2) $255.00 guarded spend: BOTH fresh spawn AND Core Wave-1 recovery BLOCKED
     # -----------------------------------------------------------------------
     launched_names.clear()
     created_vols.clear()
     bind_scripts.clear()
-    ledger_225 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_225.jsonl", max_budget_usd=240.0)
-    ledger_225.anchor_oci_usage_spend(225.0, note="test_anchor_225")
+    ledger_255 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_255.jsonl", max_budget_usd=270.0)
+    ledger_255.anchor_oci_usage_spend(255.0, note="test_anchor_255")
     monkeypatch.setattr(
         "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
         lambda *a, **kw: {
             "ok": True,
-            "guarded_spend_usd": 225.0,
+            "guarded_spend_usd": 255.0,
             "spawn_allowed": False,
             "emergency_teardown_triggered": False,
             "trigger_reasons": [],
@@ -3553,10 +3553,10 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
             "workers": _base_workers_fixture(),
         },
     )
-    rep_225 = supervise_phase1_once(
+    rep_255 = supervise_phase1_once(
         infra=infra,
         oci_runner=runner,
-        spend_ledger=ledger_225,
+        spend_ledger=ledger_255,
         cache_dir=phase1_tmp_dir,
         manifest_path=MANIFEST_PATH,
         max_parallel_spot_workers=8,
@@ -3567,16 +3567,16 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
         sleep_fn=lambda _s: None,
         monotonic_fn=lambda: 200.0,
     )
-    assert rep_225["ok"] is True
+    assert rep_255["ok"] is True
     assert launched_names == []
     assert created_vols == []
-    st_225 = load_phase1_state(state_p)
-    assert st_225["workers"]["w01_pilot"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
-    assert st_225["workers"]["w04_p6"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
-    assert st_225["workers"]["w04_p6"]["instance_ocid"] == ""
-    assert "preempted_recovery_blocked:w01_pilot" in rep_225["actions"]
-    assert "preempted_recovery_blocked:w04_p6" in rep_225["actions"]
-    assert "w02_p4b" not in st_225["workers"]
+    st_255 = load_phase1_state(state_p)
+    assert st_255["workers"]["w01_pilot"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+    assert st_255["workers"]["w04_p6"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+    assert st_255["workers"]["w04_p6"]["instance_ocid"] == ""
+    assert "preempted_recovery_blocked:w01_pilot" in rep_255["actions"]
+    assert "preempted_recovery_blocked:w04_p6" in rep_255["actions"]
+    assert "w02_p4b" not in st_255["workers"]
 
     # -----------------------------------------------------------------------
     # 3) $218.00 + rogue_on_demand / emergency_halt / day27_teardown / $240 kill:
@@ -3674,18 +3674,18 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
         assert st_sub["workers"]["w01_pilot"]["state"] == "PREEMPTED_AWAITING_CAPACITY", label
         assert st_sub["workers"]["w04_p6"]["state"] == "PREEMPTED_AWAITING_CAPACITY", label
 
-    # Preserve $240.00 hard teardown unchanged
+    # Preserve $270.00 hard teardown unchanged
     launched_names.clear()
-    ledger_240 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_240.jsonl", max_budget_usd=240.0)
-    ledger_240.anchor_oci_usage_spend(240.0, note="test_anchor_240")
+    ledger_270 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_270.jsonl", max_budget_usd=270.0)
+    ledger_270.anchor_oci_usage_spend(270.0, note="test_anchor_270")
     monkeypatch.setattr(
         "lib.oci_phase1_runner.enforce_zero_true_spend_guard",
         lambda *a, **kw: {
             "ok": False,
-            "guarded_spend_usd": 240.0,
+            "guarded_spend_usd": 270.0,
             "spawn_allowed": False,
             "emergency_teardown_triggered": True,
-            "trigger_reasons": ["budget_cap_reached:$240.00>=$240.00"],
+            "trigger_reasons": ["budget_cap_reached:$270.00>=$270.00"],
         },
     )
     save_phase1_state(
@@ -3697,10 +3697,10 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
             "workers": _base_workers_fixture(),
         },
     )
-    rep_240 = supervise_phase1_once(
+    rep_270 = supervise_phase1_once(
         infra=infra,
         oci_runner=runner,
-        spend_ledger=ledger_240,
+        spend_ledger=ledger_270,
         cache_dir=phase1_tmp_dir,
         manifest_path=MANIFEST_PATH,
         max_parallel_spot_workers=8,
@@ -3711,10 +3711,10 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
         sleep_fn=lambda _s: None,
         monotonic_fn=lambda: 400.0,
     )
-    assert rep_240["ok"] is False
-    assert rep_240["emergency_teardown_triggered"] is True
+    assert rep_270["ok"] is False
+    assert rep_270["emergency_teardown_triggered"] is True
     assert launched_names == []
-    assert rep_240["workers"]["w04_p6"] == "STOPPED_BUDGET_GUARD"
+    assert rep_270["workers"]["w04_p6"] == "STOPPED_BUDGET_GUARD"
 
 
 def test_poll_remote_worker_status_and_ledger_pulls_handle_ssh_timeouts_and_oserror(

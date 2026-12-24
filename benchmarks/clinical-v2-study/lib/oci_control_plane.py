@@ -9,7 +9,7 @@ Design invariants:
 - Live `infra_manifest.json` schema (`public_subnet_ocid`, nested `budget.budget_ocid`,
   `ssh_private_key_path`/`ssh_public_key_path`, Phoenix Ubuntu 24.04 image OCID defaults)
   enforced under `chmod 0600`.
-- Strict `$0.00` card-charge guardrails: `$215.00` spawn cutoff, `$240.00` hard trial budget
+- Strict `$0.00` card-charge guardrails: `$215.00` spawn cutoff, `$270.00` hard trial budget
   cap, `8.5 TiB` monthly outbound egress ceiling (`< 10 TiB` Always Free), and monotonic
   persisted `ANCHOR` rows surviving process restarts.
 - Safe orphan reaping: terminates `STOPPED` and expired paid VMs with
@@ -51,7 +51,7 @@ DEFAULT_OCI_MANIFEST_PATH: Path = Path(DEFAULT_CACHE_DIR) / "xdg_config" / "oci"
 DEFAULT_OCI_SPEND_LEDGER_REL: str = "logs/oci_spend_ledger.jsonl"
 
 # Hard trial budget & Always-Free egress ceilings ($0.00 card-charge guarantee)
-MAX_OCI_BUDGET_USD: float = 240.00
+MAX_OCI_BUDGET_USD: float = 270.00
 SPAWN_CUTOFF_OCI_USD: float = 215.00
 OCI_BUDGET_ALERT_USD: float = 200.00
 OCI_TRIAL_CREDIT_USD: float = 300.00
@@ -401,7 +401,7 @@ class OciSpendLedger:
     """
     Flock+fsync append-only JSONL ledger tracking OCI trial spend, persisted Usage-API
     anchors (`ANCHOR` rows surviving process restarts), and monthly outbound egress
-    strictly beneath `$215` spawn cutoff, `$240` hard cap, and `8.5 TiB` egress guard.
+    strictly beneath `$215` spawn cutoff, `$270` hard cap, and `8.5 TiB` egress guard.
     """
 
     def __init__(
@@ -2234,7 +2234,7 @@ def enforce_zero_true_spend_guard(
     3. Immediately terminates any rogue non-Head paid On-Demand VM (`--force`).
     4. Writes atomic `logs/oci_emergency_halt.flag` whenever `trigger_reasons` is non-empty and
        triggers immediate full paid-resource teardown (`run_day27_paid_teardown`) on ANY paid footprint:
-       - guarded spend >= `spend_ledger.max_budget_usd` ($240.00 = $60 buffer under $300 Promo), OR
+       - guarded spend >= `spend_ledger.max_budget_usd` ($270.00 = $30 buffer under $300 Promo), OR
        - outbound egress >= `spend_ledger.max_monthly_egress_bytes` (8.5 TiB < 10 TiB free), OR
        - `now_epoch` >= `hard_deadline_utc` (Day 27 = `2027-01-13T00:00:00Z`, 72h before Promo expiry).
     5. Otherwise auto-loads active `oci_phase1_state.json` OCIDs as `protected_ocids` into
