@@ -21,6 +21,7 @@ Design invariants:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import dataclasses
 import datetime
@@ -33,7 +34,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence, TypeVar
 
 _STUDY_DIR = Path(__file__).resolve().parent.parent
 if str(_STUDY_DIR) not in sys.path:
@@ -95,8 +96,11 @@ PROTECTED_DATA_VOLUME_ROLES: frozenset[str] = frozenset(
     }
 )
 DEFAULT_PAID_VM_MAX_RUNTIME_SEC: float = 86400.0
+DEFAULT_OCI_LIST_BATCH_MAX_WORKERS: int = 6
+MAX_OCI_LIST_BATCH_WORKERS: int = 6
 
 _DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:$|T)")
+_K = TypeVar("_K")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1088,6 +1092,109 @@ def _as_list(resp: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return [row for row in data if isinstance(row, dict)]
 
 
+def _should_parallelize_runner(runner: Any, parallel: bool | None = None) -> bool:
+    """
+    Return True iff read-only OCI CLI list queries should run concurrently:
+    - Explicit `parallel=True` or `parallel=False` takes precedence.
+    - When `parallel is None`, parallelize ONLY against an unmodified live `OciCliRunner`
+      (`isinstance(runner, OciCliRunner)`, unmodified `run_json`, `not runner.dry_run`,
+      and `runner._subprocess_runner is subprocess.run`). Mock, fake, subclass, and
+      dry-run runners default to sequential execution.
+    """
+    if parallel is not None:
+        return bool(parallel)
+    return (
+        isinstance(runner, OciCliRunner)
+        and type(runner).run_json is OciCliRunner.run_json
+        and "run_json" not in getattr(runner, "__dict__", {})
+        and not runner.dry_run
+        and runner._subprocess_runner is subprocess.run
+    )
+
+
+def _run_json_batch(
+    runner: OciCliRunner,
+    specs: Sequence[tuple[_K, Sequence[str]]],
+    max_workers: int = DEFAULT_OCI_LIST_BATCH_MAX_WORKERS,
+    parallel: bool | None = None,
+    *,
+    tolerate_runtime_error_keys: Collection[_K] = (),
+) -> dict[_K, dict[str, Any]]:
+    """
+    Execute independent read-only `runner.run_json(args)` calls and return results
+    mapped in exact deterministic `specs` order.
+
+    Uses `concurrent.futures.ThreadPoolExecutor` bounded to `1 <= workers <= 6` ONLY when
+    `_should_parallelize_runner(runner, parallel)` is True and `len(specs) > 1`.
+    Propagates any worker exception fail-closed, except `RuntimeError` on keys explicitly
+    listed in `tolerate_runtime_error_keys` (which return `{}` matching legacy secondary probes).
+    """
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError(f"max_workers must be an int >= 1, got {max_workers!r}")
+    spec_list = [(key, [str(a) for a in args]) for key, args in specs]
+    if not spec_list:
+        return {}
+
+    seen_keys: set[_K] = set()
+    for key, _ in spec_list:
+        if key in seen_keys:
+            raise ValueError(f"Duplicate key in _run_json_batch: {key!r}")
+        seen_keys.add(key)
+
+    tolerated_keys: set[_K] = set(tolerate_runtime_error_keys) if tolerate_runtime_error_keys else set()
+
+    def _call_one(key: _K, cmd_args: list[str]) -> dict[str, Any]:
+        if key in tolerated_keys:
+            try:
+                return runner.run_json(cmd_args)
+            except RuntimeError:
+                return {}
+        return runner.run_json(cmd_args)
+
+    eff_workers = min(max_workers, MAX_OCI_LIST_BATCH_WORKERS, len(spec_list))
+    use_parallel = _should_parallelize_runner(runner, parallel) and eff_workers > 1
+    if not use_parallel:
+        out_seq: dict[_K, dict[str, Any]] = {}
+        for key, cmd_args in spec_list:
+            out_seq[key] = _call_one(key, cmd_args)
+        return out_seq
+
+    futures_by_key: list[tuple[_K, concurrent.futures.Future[dict[str, Any]]]] = []
+    aborted = False
+
+    def _invoke(key: _K, cmd_args: list[str]) -> dict[str, Any]:
+        nonlocal aborted
+        if aborted:
+            return {"data": []}
+        try:
+            return _call_one(key, cmd_args)
+        except BaseException:
+            aborted = True
+            raise
+
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers)
+    cancel_pending = True
+    try:
+        for key, cmd_args in spec_list:
+            futures_by_key.append((key, ex.submit(_invoke, key, cmd_args)))
+        done, _not_done = concurrent.futures.wait(
+            [fut for _, fut in futures_by_key],
+            return_when=concurrent.futures.FIRST_EXCEPTION,
+        )
+        if any(not fut.cancelled() and fut.exception() is not None for fut in done):
+            ex.shutdown(wait=True, cancel_futures=True)
+            for _, fut in futures_by_key:
+                if not fut.cancelled():
+                    fut.result()
+        out_par: dict[_K, dict[str, Any]] = {}
+        for key, fut in futures_by_key:
+            out_par[key] = fut.result()
+        cancel_pending = False
+        return out_par
+    finally:
+        ex.shutdown(wait=True, cancel_futures=cancel_pending)
+
+
 def _infer_cache_dir_from_ledger_path(ledger_path: Path) -> Path:
     parent = ledger_path.parent
     if parent.name == "logs":
@@ -1240,6 +1347,8 @@ def reap_orphan_paid_resources(
     max_unattached_age_sec: float = 1800.0,
     max_free_backups: int = 5,
     now_epoch: float | None = None,
+    parallel: bool | None = None,
+    max_workers: int = DEFAULT_OCI_LIST_BATCH_MAX_WORKERS,
 ) -> OciReapReport:
     """
     Enumerate and safely reap orphaned paid OCI resources across `compartment_ocid` (and optional
@@ -1256,6 +1365,7 @@ def reap_orphan_paid_resources(
     """
     compartments = _ordered_compartments(compartment_ocid, tenancy_ocid)
     primary_comp = compartments[0]
+    ad_list = [str(ad) for ad in availability_domains]
     now = time.time() if now_epoch is None else float(now_epoch)
     min_age = max(0.0, float(max_unattached_age_sec))
     protected = {str(x).strip() for x in protected_ocids if str(x).strip()}
@@ -1263,6 +1373,101 @@ def reap_orphan_paid_resources(
         protected.update(load_active_phase1_protected_ocids(cache_dir))
 
     with _reap_lock_context(cache_dir):
+        # Phase A: Batch all independent read-only inventory list calls before any mutations.
+        read_specs: list[tuple[tuple[str, ...], list[str]]] = []
+        for cid in compartments:
+            read_specs.append(
+                (("instance", cid), ["compute", "instance", "list", "--compartment-id", cid, "--all"])
+            )
+        for cid in compartments:
+            read_specs.append(
+                (
+                    ("volume_attachment", cid),
+                    ["compute", "volume-attachment", "list", "--compartment-id", cid, "--all"],
+                )
+            )
+            read_specs.append((("volume", cid), ["bv", "volume", "list", "--compartment-id", cid, "--all"]))
+        for cid in compartments:
+            for idx_ad, ad_str in enumerate(ad_list):
+                read_specs.append(
+                    (
+                        ("boot_volume", cid, str(idx_ad)),
+                        [
+                            "bv",
+                            "boot-volume",
+                            "list",
+                            "--compartment-id",
+                            cid,
+                            "--availability-domain",
+                            ad_str,
+                            "--all",
+                        ],
+                    )
+                )
+        for cid in compartments:
+            read_specs.append((("backup", cid), ["bv", "backup", "list", "--compartment-id", cid, "--all"]))
+            read_specs.append(
+                (
+                    ("boot_backup", cid),
+                    ["bv", "boot-volume-backup", "list", "--compartment-id", cid, "--all"],
+                )
+            )
+        for cid in compartments:
+            read_specs.append(
+                (
+                    ("public_ip", cid),
+                    [
+                        "network",
+                        "public-ip",
+                        "list",
+                        "--compartment-id",
+                        cid,
+                        "--scope",
+                        "REGION",
+                        "--lifetime",
+                        "RESERVED",
+                        "--all",
+                    ],
+                )
+            )
+
+        batch_res = _run_json_batch(
+            runner,
+            read_specs,
+            max_workers=max_workers,
+            parallel=parallel,
+        )
+
+        bv_att_specs: list[tuple[tuple[str, ...], list[str]]] = []
+        for cid in compartments:
+            for idx_ad, ad_str in enumerate(ad_list):
+                if _as_list(batch_res.get(("boot_volume", cid, str(idx_ad)))):
+                    bv_att_specs.append(
+                        (
+                            ("boot_volume_attachment", cid, str(idx_ad)),
+                            [
+                                "compute",
+                                "boot-volume-attachment",
+                                "list",
+                                "--compartment-id",
+                                cid,
+                                "--availability-domain",
+                                ad_str,
+                                "--all",
+                            ],
+                        )
+                    )
+        if bv_att_specs:
+            batch_res.update(
+                _run_json_batch(
+                    runner,
+                    bv_att_specs,
+                    max_workers=max_workers,
+                    parallel=parallel,
+                )
+            )
+
+        # Phase B: Deterministic evaluation + strictly sequential mutations.
         terminated_vms: list[str] = []
         downgraded_vols: list[str] = []
         deleted_vols: list[str] = []
@@ -1276,9 +1481,7 @@ def reap_orphan_paid_resources(
         seen_inst_ids: set[str] = set()
         instances_with_comp: list[tuple[str, dict[str, Any]]] = []
         for cid in compartments:
-            for inst in _as_list(
-                runner.run_json(["compute", "instance", "list", "--compartment-id", cid, "--all"])
-            ):
+            for inst in _as_list(batch_res.get(("instance", cid))):
                 iid = str(inst.get("id") or "").strip()
                 if iid and iid not in seen_inst_ids:
                     seen_inst_ids.add(iid)
@@ -1369,14 +1572,12 @@ def reap_orphan_paid_resources(
         seen_vol_ids: set[str] = set()
         volumes: list[dict[str, Any]] = []
         for cid in compartments:
-            for att in _as_list(
-                runner.run_json(["compute", "volume-attachment", "list", "--compartment-id", cid, "--all"])
-            ):
+            for att in _as_list(batch_res.get(("volume_attachment", cid))):
                 if str(att.get("lifecycle-state") or "").strip().upper() not in ("DETACHED", "DETACHING"):
                     avid = str(att.get("volume-id") or "").strip()
                     if avid:
                         attached_vol_ids.add(avid)
-            for vol in _as_list(runner.run_json(["bv", "volume", "list", "--compartment-id", cid, "--all"])):
+            for vol in _as_list(batch_res.get(("volume", cid))):
                 vid = str(vol.get("id") or "").strip()
                 if vid and vid not in seen_vol_ids:
                     seen_vol_ids.add(vid)
@@ -1419,37 +1620,11 @@ def reap_orphan_paid_resources(
         # 3. Per-AD Boot volumes (skip attached, protected, or Always-Free sentinel boot volumes)
         seen_bv_ids: set[str] = set()
         for cid in compartments:
-            for ad in availability_domains:
-                boot_vols = _as_list(
-                    runner.run_json(
-                        [
-                            "bv",
-                            "boot-volume",
-                            "list",
-                            "--compartment-id",
-                            cid,
-                            "--availability-domain",
-                            str(ad),
-                            "--all",
-                        ]
-                    )
-                )
+            for idx_ad, _ad_str in enumerate(ad_list):
+                boot_vols = _as_list(batch_res.get(("boot_volume", cid, str(idx_ad))))
                 if not boot_vols:
                     continue
-                bv_atts = _as_list(
-                    runner.run_json(
-                        [
-                            "compute",
-                            "boot-volume-attachment",
-                            "list",
-                            "--compartment-id",
-                            cid,
-                            "--availability-domain",
-                            str(ad),
-                            "--all",
-                        ]
-                    )
-                )
+                bv_atts = _as_list(batch_res.get(("boot_volume_attachment", cid, str(idx_ad))))
                 attached_bv_ids = {
                     str(att.get("boot-volume-id") or "").strip()
                     for att in bv_atts
@@ -1483,10 +1658,8 @@ def reap_orphan_paid_resources(
         active_backups: list[tuple[float, str, str]] = []
         protected_backup_count = 0
         for cid in compartments:
-            vol_backups = _as_list(runner.run_json(["bv", "backup", "list", "--compartment-id", cid, "--all"]))
-            boot_backups = _as_list(
-                runner.run_json(["bv", "boot-volume-backup", "list", "--compartment-id", cid, "--all"])
-            )
+            vol_backups = _as_list(batch_res.get(("backup", cid)))
+            boot_backups = _as_list(batch_res.get(("boot_backup", cid)))
             for kind, rows in (("volume", vol_backups), ("boot", boot_backups)):
                 for b in rows:
                     b_id = str(b.get("id") or "").strip()
@@ -1517,22 +1690,7 @@ def reap_orphan_paid_resources(
         # 5. Unattached Reserved Public IPs ($0.01/hr when unattached)
         seen_ip_ids: set[str] = set()
         for cid in compartments:
-            pub_ips = _as_list(
-                runner.run_json(
-                    [
-                        "network",
-                        "public-ip",
-                        "list",
-                        "--compartment-id",
-                        cid,
-                        "--scope",
-                        "REGION",
-                        "--lifetime",
-                        "RESERVED",
-                        "--all",
-                    ]
-                )
-            )
+            pub_ips = _as_list(batch_res.get(("public_ip", cid)))
             for ip in pub_ips:
                 ip_id = str(ip.get("id") or "").strip()
                 state = str(ip.get("lifecycle-state") or "").strip().upper()
@@ -1573,6 +1731,8 @@ def estimate_live_compartment_unbilled_accrual_usd(
     always_free_a1_ocpus: float = 2.0,
     always_free_a1_ram_gbs: float = 12.0,
     object_storage_namespace: str | None = None,
+    parallel: bool | None = None,
+    max_workers: int = DEFAULT_OCI_LIST_BATCH_MAX_WORKERS,
 ) -> dict[str, Any]:
     """
     Compute real-time active hourly burn, accrued USD, and full paid-footprint audit across BOTH
@@ -1586,7 +1746,117 @@ def estimate_live_compartment_unbilled_accrual_usd(
     """
     compartments = _ordered_compartments(compartment_ocid, tenancy_ocid)
     primary_comp = compartments[0]
+    ad_list = [str(ad) for ad in availability_domains]
     now = time.time() if now_epoch is None else float(now_epoch)
+    ns = str(object_storage_namespace or "").strip()
+
+    # Batch all independent read-only inventory list calls across compartments & ADs.
+    read_specs: list[tuple[tuple[str, ...], list[str]]] = []
+    for cid in compartments:
+        read_specs.append(
+            (("instance", cid), ["compute", "instance", "list", "--compartment-id", cid, "--all"])
+        )
+    for cid in compartments:
+        for idx_ad, ad_str in enumerate(ad_list):
+            read_specs.append(
+                (
+                    ("boot_volume", cid, str(idx_ad)),
+                    [
+                        "bv",
+                        "boot-volume",
+                        "list",
+                        "--compartment-id",
+                        cid,
+                        "--availability-domain",
+                        ad_str,
+                        "--all",
+                    ],
+                )
+            )
+        read_specs.append((("volume", cid), ["bv", "volume", "list", "--compartment-id", cid, "--all"]))
+    for cid in compartments:
+        read_specs.append((("backup", cid), ["bv", "backup", "list", "--compartment-id", cid, "--all"]))
+        read_specs.append(
+            (
+                ("boot_backup", cid),
+                ["bv", "boot-volume-backup", "list", "--compartment-id", cid, "--all"],
+            )
+        )
+    for cid in compartments:
+        read_specs.append(
+            (
+                ("public_ip", cid),
+                [
+                    "network",
+                    "public-ip",
+                    "list",
+                    "--compartment-id",
+                    cid,
+                    "--scope",
+                    "REGION",
+                    "--lifetime",
+                    "RESERVED",
+                    "--all",
+                ],
+            )
+        )
+    secondary_keys: set[tuple[str, ...]] = set()
+    for cid in compartments:
+        nat_key = ("nat_gateway", cid)
+        lb_key = ("load_balancer", cid)
+        secondary_keys.add(nat_key)
+        secondary_keys.add(lb_key)
+        read_specs.append(
+            (nat_key, ["network", "nat-gateway", "list", "--compartment-id", cid, "--all"])
+        )
+        read_specs.append(
+            (lb_key, ["lb", "load-balancer", "list", "--compartment-id", cid, "--all"])
+        )
+    if not ns and not runner.dry_run:
+        os_ns_key = ("os_ns",)
+        secondary_keys.add(os_ns_key)
+        read_specs.append((os_ns_key, ["os", "ns", "get"]))
+    elif ns:
+        for cid in compartments:
+            bkt_key = ("os_bucket_list", cid)
+            secondary_keys.add(bkt_key)
+            read_specs.append(
+                (
+                    bkt_key,
+                    ["os", "bucket", "list", "--compartment-id", cid, "--namespace-name", ns, "--all"],
+                )
+            )
+
+    batch_res = _run_json_batch(
+        runner,
+        read_specs,
+        max_workers=max_workers,
+        parallel=parallel,
+        tolerate_runtime_error_keys=secondary_keys,
+    )
+
+    if ("os_ns",) in batch_res:
+        ns_resp = batch_res[("os_ns",)]
+        ns_data = ns_resp.get("data") if isinstance(ns_resp, Mapping) else None
+        if isinstance(ns_data, str):
+            ns = ns_data.strip()
+        if ns:
+            bkt_list_specs: list[tuple[tuple[str, ...], list[str]]] = [
+                (
+                    ("os_bucket_list", cid),
+                    ["os", "bucket", "list", "--compartment-id", cid, "--namespace-name", ns, "--all"],
+                )
+                for cid in compartments
+            ]
+            batch_res.update(
+                _run_json_batch(
+                    runner,
+                    bkt_list_specs,
+                    max_workers=max_workers,
+                    parallel=parallel,
+                    tolerate_runtime_error_keys={k for k, _ in bkt_list_specs},
+                )
+            )
 
     active_paid_vms = 0
     rogue_on_demand_ocids: list[str] = []
@@ -1600,9 +1870,7 @@ def estimate_live_compartment_unbilled_accrual_usd(
     seen_inst_ids: set[str] = set()
     instances_with_comp: list[tuple[str, dict[str, Any]]] = []
     for cid in compartments:
-        for inst in _as_list(
-            runner.run_json(["compute", "instance", "list", "--compartment-id", cid, "--all"])
-        ):
+        for inst in _as_list(batch_res.get(("instance", cid))):
             inst_id = str(inst.get("id") or "").strip()
             state = str(inst.get("lifecycle-state") or "").strip().upper()
             if not inst_id or inst_id in seen_inst_ids or state in ("TERMINATED", "TERMINATING"):
@@ -1690,21 +1958,8 @@ def estimate_live_compartment_unbilled_accrual_usd(
     boot_vols_list: list[dict[str, Any]] = []
     block_vols_list: list[dict[str, Any]] = []
     for cid in compartments:
-        for ad in availability_domains:
-            for bvol in _as_list(
-                runner.run_json(
-                    [
-                        "bv",
-                        "boot-volume",
-                        "list",
-                        "--compartment-id",
-                        cid,
-                        "--availability-domain",
-                        str(ad),
-                        "--all",
-                    ]
-                )
-            ):
+        for idx_ad, _ad_str in enumerate(ad_list):
+            for bvol in _as_list(batch_res.get(("boot_volume", cid, str(idx_ad)))):
                 bvid = str(bvol.get("id") or "").strip()
                 st = str(bvol.get("lifecycle-state") or "").strip().upper()
                 if st in ("TERMINATED", "TERMINATING"):
@@ -1716,7 +1971,7 @@ def estimate_live_compartment_unbilled_accrual_usd(
                     if cid != primary_comp:
                         root_tenancy_stray_ocids.append(bvid)
                 boot_vols_list.append(bvol)
-        for vol in _as_list(runner.run_json(["bv", "volume", "list", "--compartment-id", cid, "--all"])):
+        for vol in _as_list(batch_res.get(("volume", cid))):
             vid = str(vol.get("id") or "").strip()
             st = str(vol.get("lifecycle-state") or "").strip().upper()
             if st in ("TERMINATED", "TERMINATING"):
@@ -1771,8 +2026,8 @@ def estimate_live_compartment_unbilled_accrual_usd(
     all_baks: list[dict[str, Any]] = []
     for cid in compartments:
         for bak in (
-            *_as_list(runner.run_json(["bv", "backup", "list", "--compartment-id", cid, "--all"])),
-            *_as_list(runner.run_json(["bv", "boot-volume-backup", "list", "--compartment-id", cid, "--all"])),
+            *_as_list(batch_res.get(("backup", cid))),
+            *_as_list(batch_res.get(("boot_backup", cid))),
         ):
             bid = str(bak.get("id") or "").strip()
             st = str(bak.get("lifecycle-state") or "").strip().upper()
@@ -1802,22 +2057,7 @@ def estimate_live_compartment_unbilled_accrual_usd(
     seen_ip_ids: set[str] = set()
     unattached_reserved_ips = 0
     for cid in compartments:
-        for ip in _as_list(
-            runner.run_json(
-                [
-                    "network",
-                    "public-ip",
-                    "list",
-                    "--compartment-id",
-                    cid,
-                    "--scope",
-                    "REGION",
-                    "--lifetime",
-                    "RESERVED",
-                    "--all",
-                ]
-            )
-        ):
+        for ip in _as_list(batch_res.get(("public_ip", cid))):
             ip_id = str(ip.get("id") or "").strip()
             st = str(ip.get("lifecycle-state") or "").strip().upper()
             lifetime = str(ip.get("lifetime") or "RESERVED").strip().upper()
@@ -1841,13 +2081,7 @@ def estimate_live_compartment_unbilled_accrual_usd(
     seen_net_ids: set[str] = set()
     nat_gw_or_lb = 0
     for cid in compartments:
-        try:
-            nat_gws = _as_list(
-                runner.run_json(["network", "nat-gateway", "list", "--compartment-id", cid, "--all"])
-            )
-        except RuntimeError:
-            nat_gws = []
-        for ngw in nat_gws:
+        for ngw in _as_list(batch_res.get(("nat_gateway", cid))):
             nid = str(ngw.get("id") or "").strip()
             st = str(ngw.get("lifecycle-state") or "").strip().upper()
             if st in ("TERMINATED", "TERMINATING") or (nid and nid in seen_net_ids):
@@ -1862,13 +2096,7 @@ def estimate_live_compartment_unbilled_accrual_usd(
             active_hourly_burn_usd += 0.045
             live_active_accrued_usd += 0.045 * elapsed_hrs
 
-        try:
-            lbs = _as_list(
-                runner.run_json(["lb", "load-balancer", "list", "--compartment-id", cid, "--all"])
-            )
-        except RuntimeError:
-            lbs = []
-        for lb in lbs:
+        for lb in _as_list(batch_res.get(("load_balancer", cid))):
             lbid = str(lb.get("id") or "").strip()
             st = str(lb.get("lifecycle-state") or "").strip().upper()
             if st in ("TERMINATED", "TERMINATING", "FAILED") or (lbid and lbid in seen_net_ids):
@@ -1885,46 +2113,21 @@ def estimate_live_compartment_unbilled_accrual_usd(
 
     # 6. Object Storage (> 9.0 GB decimal = 9,000,000,000 bytes)
     object_storage_bytes = 0
-    ns = str(object_storage_namespace or "").strip()
-    if not ns and not runner.dry_run:
-        try:
-            ns_resp = runner.run_json(["os", "ns", "get"])
-            ns_data = ns_resp.get("data") if isinstance(ns_resp, Mapping) else None
-            if isinstance(ns_data, str):
-                ns = ns_data.strip()
-        except RuntimeError:
-            ns = ""
     if ns:
         seen_buckets: set[str] = set()
+        ordered_buckets: list[tuple[str, str, dict[str, Any]]] = []
+        bucket_get_specs: list[tuple[str, list[str]]] = []
         for cid in compartments:
-            try:
-                buckets = _as_list(
-                    runner.run_json(
-                        [
-                            "os",
-                            "bucket",
-                            "list",
-                            "--compartment-id",
-                            cid,
-                            "--namespace-name",
-                            ns,
-                            "--all",
-                        ]
-                    )
-                )
-            except RuntimeError:
-                buckets = []
-            for b in buckets:
+            for b in _as_list(batch_res.get(("os_bucket_list", cid))):
                 bname = str(b.get("name") or "").strip()
                 if not bname or bname in seen_buckets:
                     continue
                 seen_buckets.add(bname)
-                raw_sz = b.get("approximate-size")
-                if raw_sz is None:
-                    raw_sz = b.get("approximateSize")
-                if raw_sz is None:
-                    try:
-                        b_get = runner.run_json(
+                ordered_buckets.append((cid, bname, b))
+                if b.get("approximate-size") is None and b.get("approximateSize") is None:
+                    bucket_get_specs.append(
+                        (
+                            bname,
                             [
                                 "os",
                                 "bucket",
@@ -1935,22 +2138,38 @@ def estimate_live_compartment_unbilled_accrual_usd(
                                 bname,
                                 "--fields",
                                 "approximateSize",
-                            ]
+                            ],
                         )
-                        b_data = b_get.get("data") if isinstance(b_get, Mapping) else {}
-                        if isinstance(b_data, Mapping):
-                            raw_sz = b_data.get("approximate-size")
-                            if raw_sz is None:
-                                raw_sz = b_data.get("approximateSize")
-                    except RuntimeError:
-                        raw_sz = 0
-                try:
-                    bsz = max(0, int(raw_sz or 0))
-                except (TypeError, ValueError):
-                    bsz = 0
-                object_storage_bytes += bsz
-                if cid != primary_comp and bsz > 0:
-                    root_tenancy_stray_ocids.append(f"bucket:{bname}")
+                    )
+        bucket_get_res = (
+            _run_json_batch(
+                runner,
+                bucket_get_specs,
+                max_workers=max_workers,
+                parallel=parallel,
+                tolerate_runtime_error_keys={k for k, _ in bucket_get_specs},
+            )
+            if bucket_get_specs
+            else {}
+        )
+        for cid, bname, b in ordered_buckets:
+            raw_sz = b.get("approximate-size")
+            if raw_sz is None:
+                raw_sz = b.get("approximateSize")
+            if raw_sz is None:
+                b_get = bucket_get_res.get(bname)
+                b_data = b_get.get("data") if isinstance(b_get, Mapping) else {}
+                if isinstance(b_data, Mapping):
+                    raw_sz = b_data.get("approximate-size")
+                    if raw_sz is None:
+                        raw_sz = b_data.get("approximateSize")
+            try:
+                bsz = max(0, int(raw_sz or 0))
+            except (TypeError, ValueError):
+                bsz = 0
+            object_storage_bytes += bsz
+            if cid != primary_comp and bsz > 0:
+                root_tenancy_stray_ocids.append(f"bucket:{bname}")
 
     if object_storage_bytes > MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD:
         excess_os_gb = (object_storage_bytes - MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD) / 1_000_000_000.0
@@ -2005,6 +2224,7 @@ def enforce_zero_true_spend_guard(
     query_usage_api: bool = True,
     promo_start_utc: str | None = None,
     hard_deadline_utc: str | None = None,
+    parallel: bool | None = None,
 ) -> dict[str, Any]:
     """
     Active PAYG `$0.00` true out-of-pocket spend circuit breaker:
@@ -2059,6 +2279,7 @@ def enforce_zero_true_spend_guard(
         tenancy_ocid=infra.tenancy_ocid,
         availability_domains=infra.availability_domains,
         now_epoch=now_ts,
+        parallel=parallel,
     )
 
     # Terminate any rogue non-Head paid On-Demand VM immediately
@@ -2149,6 +2370,7 @@ def enforce_zero_true_spend_guard(
         protected_ocids=protected_ocids,
         cache_dir=eff_cache_dir,
         now_epoch=now_ts,
+        parallel=parallel,
     )
     spawn_allowed = (not trigger_reasons) and (guarded_spend_usd < spend_ledger.spawn_cutoff_usd)
     return {
@@ -2216,6 +2438,7 @@ __all__ = [
     "BLOCK_VOL_VPU_USD_PER_GB_MO",
     "DEFAULT_OCI_CLI_BIN",
     "DEFAULT_OCI_CONFIG_FILE",
+    "DEFAULT_OCI_LIST_BATCH_MAX_WORKERS",
     "DEFAULT_OCI_MANIFEST_PATH",
     "DEFAULT_OCI_SPEND_LEDGER_REL",
     "DEFAULT_PAID_VM_MAX_RUNTIME_SEC",
@@ -2223,6 +2446,7 @@ __all__ = [
     "DEFAULT_PHOENIX_X86_64_IMAGE_OCID",
     "MAX_ALWAYS_FREE_OBJECT_STORAGE_BYTES_GUARD",
     "MAX_OCI_BUDGET_USD",
+    "MAX_OCI_LIST_BATCH_WORKERS",
     "MAX_OCI_MONTHLY_EGRESS_BYTES",
     "MAX_OCI_MONTHLY_EGRESS_TIB",
     "OCI_BUDGET_ALERT_USD",

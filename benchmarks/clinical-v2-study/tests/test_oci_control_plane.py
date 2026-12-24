@@ -1048,6 +1048,639 @@ def test_scale_block_volume_vpu_handles_provisioning_conflict_and_600s_default()
     ]
 
 
+def test_oci_control_plane_pure_stdlib_imports_only() -> None:
+    import sys as _sys
+
+    src = (STUDY_DIR / "lib" / "oci_control_plane.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    allowed = set(_sys.stdlib_module_names) | {"lib"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                assert top in allowed, f"Non-stdlib import in oci_control_plane.py: {alias.name}"
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            top = node.module.split(".")[0]
+            assert top in allowed, f"Non-stdlib from-import in oci_control_plane.py: {node.module}"
+
+
+def test_parallel_batch_equivalence_fail_closed_and_mock_runner_sequential_default(
+    oci_tmp_dir: Path,
+) -> None:
+    import copy
+    import threading
+    import time
+
+    from lib.drive_archive import _parse_iso_epoch
+    from lib.oci_control_plane import (
+        MAX_OCI_LIST_BATCH_WORKERS,
+        _run_json_batch,
+        _should_parallelize_runner,
+        estimate_live_compartment_unbilled_accrual_usd,
+    )
+
+    # (c) Only an unmodified live OciCliRunner(dry_run=False, subprocess_runner=subprocess.run) defaults to parallel
+    cfg = oci_tmp_dir / "oci_config"
+    cfg.write_text("[DEFAULT]\nregion=us-phoenix-1\n", encoding="utf-8")
+    live_runner = OciCliRunner(config_file=cfg, dry_run=False)
+    assert _should_parallelize_runner(live_runner, None) is True
+    assert _should_parallelize_runner(live_runner, False) is False
+
+    dry_runner = OciCliRunner(config_file=cfg, dry_run=True)
+    assert _should_parallelize_runner(dry_runner, None) is False
+    assert _should_parallelize_runner(dry_runner, True) is True
+
+    custom_subproc_runner = OciCliRunner(
+        config_file=cfg,
+        dry_run=False,
+        subprocess_runner=lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", ""),
+    )
+    assert _should_parallelize_runner(custom_subproc_runner, None) is False
+
+    monkey_runner = OciCliRunner(config_file=cfg, dry_run=False)
+    monkey_runner.run_json = lambda args, **kw: {"data": []}  # type: ignore[method-assign]
+    assert _should_parallelize_runner(monkey_runner, None) is False
+
+    class _SubclassMockRunner(OciCliRunner):
+        def run_json(self, args, **kw):
+            return {"data": []}
+
+    assert _should_parallelize_runner(_SubclassMockRunner(config_file=cfg, dry_run=False), None) is False
+
+    class _DuckRunner:
+        dry_run = False
+        _subprocess_runner = staticmethod(subprocess.run)
+
+        def run_json(self, args, **kw):
+            return {"data": []}
+
+    assert _should_parallelize_runner(_DuckRunner(), None) is False
+
+    # Build rich multi-compartment, multi-AD inventory exercising 2/12 A1 pool, 0-VPU & 200GB pool,
+    # protected OCIDs, root-tenancy strays, backups > 5, public IPs, NAT/LB, and Object Storage.
+    comp_id = "ocid1.compartment.oc1..studycomp_par"
+    ten_id = "ocid1.tenancy.oc1..roottenancy_par"
+    now_ep = _parse_iso_epoch("2026-12-20T12:00:00Z")
+    assert now_ep is not None
+
+    MUTATING_PREFIXES = (
+        ("compute", "instance", "terminate"),
+        ("bv", "volume", "update"),
+        ("bv", "volume", "delete"),
+        ("bv", "boot-volume", "delete"),
+        ("bv", "backup", "delete"),
+        ("bv", "boot-volume-backup", "delete"),
+        ("network", "public-ip", "delete"),
+    )
+
+    class _InstrumentedInventoryRunner(OciCliRunner):
+        def __init__(self, *, jitter_parallel: bool = False) -> None:
+            super().__init__(config_file=cfg, dry_run=False)
+            self.jitter_parallel = jitter_parallel
+            self._lock = threading.Lock()
+            self.active_count = 0
+            self.peak_active = 0
+            self.read_tids: set[int] = set()
+            self.mutate_tids: set[int] = set()
+            self.read_calls: list[list[str]] = []
+            self.mutate_calls: list[list[str]] = []
+            self.mutate_after_reads_only = True
+            self._saw_mutation = False
+
+        def run_json(self, args, **kw):
+            arg_list = [str(a) for a in args]
+            is_mutation = tuple(arg_list[:3]) in MUTATING_PREFIXES
+            tid = threading.get_ident()
+            with self._lock:
+                self.active_count += 1
+                if self.active_count > self.peak_active:
+                    self.peak_active = self.active_count
+                if is_mutation:
+                    self._saw_mutation = True
+                    self.mutate_tids.add(tid)
+                    self.mutate_calls.append(arg_list)
+                else:
+                    if self._saw_mutation:
+                        self.mutate_after_reads_only = False
+                    self.read_tids.add(tid)
+                    self.read_calls.append(arg_list)
+
+            try:
+                if self.jitter_parallel and not is_mutation:
+                    # Make study compartment slower than root tenancy & AD-1 slower than AD-3
+                    # so worker threads complete out-of-order relative to spec submission.
+                    delay = 0.018 if comp_id in arg_list else 0.004
+                    if "JkfB:PHX-AD-1" in arg_list:
+                        delay += 0.012
+                    elif "JkfB:PHX-AD-2" in arg_list:
+                        delay += 0.006
+                    time.sleep(delay)
+
+                cid = arg_list[arg_list.index("--compartment-id") + 1] if "--compartment-id" in arg_list else ""
+                p3 = arg_list[:3]
+                if p3 == ["compute", "instance", "list"]:
+                    if cid == comp_id:
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.instance.a1_sentinel",
+                                    "shape": "VM.Standard.A1.Flex",
+                                    "lifecycle-state": "RUNNING",
+                                    "time-created": "2026-12-20T06:00:00Z",
+                                    "shape-config": {"ocpus": 2, "memory-in-gbs": 12},
+                                    "freeform-tags": {"vardictrust_role": "always_free_sentinel"},
+                                },
+                                {
+                                    "id": "ocid1.instance.worker_protected",
+                                    "shape": "VM.Standard.E5.Flex",
+                                    "lifecycle-state": "RUNNING",
+                                    "time-created": "2026-12-19T00:00:00Z",
+                                    "shape-config": {"ocpus": 8, "memory-in-gbs": 64},
+                                    "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+                                    "freeform-tags": {"vardictrust_role": "phase1_worker", "vardictrust_max_runtime_sec": "3600"},
+                                },
+                                {
+                                    "id": "ocid1.instance.stopped_orphan",
+                                    "shape": "VM.Standard.E5.Flex",
+                                    "lifecycle-state": "STOPPED",
+                                    "time-created": "2026-12-20T08:00:00Z",
+                                    "shape-config": {"ocpus": 4, "memory-in-gbs": 32},
+                                    "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+                                    "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                                },
+                                {
+                                    "id": "ocid1.instance.rogue_od_expired",
+                                    "shape": "VM.Standard.E3.Flex",
+                                    "lifecycle-state": "RUNNING",
+                                    "time-created": "2026-12-20T09:00:00Z",
+                                    "shape-config": {"ocpus": 6, "memory-in-gbs": 48},
+                                    "preemptible-instance-config": None,
+                                    "freeform-tags": {"vardictrust_role": "phase1_worker", "vardictrust_max_runtime_sec": "3600"},
+                                },
+                            ]
+                        }
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.instance.root_a1_excess",
+                                "shape": "VM.Standard.A1.Flex",
+                                "lifecycle-state": "STOPPED",
+                                "time-created": "2026-12-20T10:00:00Z",
+                                "shape-config": {"ocpus": 2, "memory-in-gbs": 12},
+                                "freeform-tags": {},
+                            }
+                        ]
+                    }
+                if p3 == ["compute", "volume-attachment", "list"]:
+                    if cid == comp_id:
+                        return {"data": [{"volume-id": "ocid1.vol.attached_active", "lifecycle-state": "ATTACHED"}]}
+                    return {"data": []}
+                if p3 == ["bv", "volume", "list"]:
+                    if cid == comp_id:
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.vol.attached_active",
+                                    "size-in-gbs": 500,
+                                    "vpus-per-gb": 20,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T08:00:00Z",
+                                    "freeform-tags": {"vardictrust_role": "scratch"},
+                                },
+                                {
+                                    "id": "ocid1.vol.staging_20vpu",
+                                    "size-in-gbs": 1000,
+                                    "vpus-per-gb": 20,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T08:00:00Z",
+                                    "freeform-tags": {"vardictrust_role": "staging"},
+                                },
+                                {
+                                    "id": "ocid1.vol.staging_0vpu",
+                                    "size-in-gbs": 1200,
+                                    "vpus-per-gb": 0,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T08:00:00Z",
+                                    "freeform-tags": {"vardictrust_role": "staging"},
+                                },
+                                {
+                                    "id": "ocid1.vol.protected_recovering",
+                                    "size-in-gbs": 400,
+                                    "vpus-per-gb": 20,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T07:00:00Z",
+                                    "freeform-tags": {"vardictrust_role": "scratch"},
+                                },
+                                {
+                                    "id": "ocid1.vol.orphan_comp",
+                                    "size-in-gbs": 250,
+                                    "vpus-per-gb": 10,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T07:00:00Z",
+                                    "freeform-tags": {"vardictrust_role": "scratch"},
+                                },
+                            ]
+                        }
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.vol.orphan_root",
+                                "size-in-gbs": 150,
+                                "vpus-per-gb": 0,
+                                "lifecycle-state": "AVAILABLE",
+                                "time-created": "2026-12-20T09:00:00Z",
+                                "freeform-tags": {},
+                            }
+                        ]
+                    }
+                if p3 == ["bv", "boot-volume", "list"]:
+                    ad = arg_list[arg_list.index("--availability-domain") + 1]
+                    if cid == comp_id and ad == "JkfB:PHX-AD-1":
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.boot.attached_ad1",
+                                    "size-in-gbs": 100,
+                                    "vpus-per-gb": 10,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T06:00:00Z",
+                                    "freeform-tags": {},
+                                },
+                                {
+                                    "id": "ocid1.boot.orphan_ad1",
+                                    "size-in-gbs": 50,
+                                    "vpus-per-gb": 10,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T07:00:00Z",
+                                    "freeform-tags": {},
+                                },
+                            ]
+                        }
+                    if cid == comp_id and ad == "JkfB:PHX-AD-3":
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.boot.orphan_ad3",
+                                    "size-in-gbs": 60,
+                                    "vpus-per-gb": 20,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T08:00:00Z",
+                                    "freeform-tags": {},
+                                }
+                            ]
+                        }
+                    if cid == ten_id and ad == "JkfB:PHX-AD-2":
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.boot.orphan_root_ad2",
+                                    "size-in-gbs": 50,
+                                    "vpus-per-gb": 10,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T09:00:00Z",
+                                    "freeform-tags": {},
+                                }
+                            ]
+                        }
+                    return {"data": []}
+                if p3 == ["compute", "boot-volume-attachment", "list"]:
+                    ad = arg_list[arg_list.index("--availability-domain") + 1]
+                    if cid == comp_id and ad == "JkfB:PHX-AD-1":
+                        return {"data": [{"boot-volume-id": "ocid1.boot.attached_ad1", "lifecycle-state": "ATTACHED"}]}
+                    return {"data": []}
+                if p3 == ["bv", "backup", "list"]:
+                    if cid == comp_id:
+                        return {
+                            "data": [
+                                {
+                                    "id": f"ocid1.bak.vol_{i}",
+                                    "size-in-gbs": 50 + (i * 10),
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": f"2026-12-1{i}T00:00:00Z",
+                                }
+                                for i in range(1, 6)
+                            ]
+                        }
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.bak.root_vol_6",
+                                "size-in-gbs": 120,
+                                "lifecycle-state": "AVAILABLE",
+                                "time-created": "2026-12-16T00:00:00Z",
+                            }
+                        ]
+                    }
+                if p3 == ["bv", "boot-volume-backup", "list"]:
+                    if cid == comp_id:
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.bak.boot_prot",
+                                    "size-in-gbs": 50,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-10T00:00:00Z",
+                                },
+                                {
+                                    "id": "ocid1.bak.boot_old",
+                                    "size-in-gbs": 80,
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-12T12:00:00Z",
+                                },
+                            ]
+                        }
+                    return {"data": []}
+                if p3 == ["network", "public-ip", "list"]:
+                    if cid == comp_id:
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.pubip.attached",
+                                    "lifetime": "RESERVED",
+                                    "lifecycle-state": "ASSIGNED",
+                                    "assigned-entity-id": "ocid1.privateip.1",
+                                    "time-created": "2026-12-20T05:00:00Z",
+                                },
+                                {
+                                    "id": "ocid1.pubip.orphan_comp",
+                                    "lifetime": "RESERVED",
+                                    "lifecycle-state": "AVAILABLE",
+                                    "assigned-entity-id": None,
+                                    "time-created": "2026-12-20T07:00:00Z",
+                                },
+                            ]
+                        }
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.pubip.orphan_root",
+                                "lifetime": "RESERVED",
+                                "lifecycle-state": "AVAILABLE",
+                                "assigned-entity-id": None,
+                                "time-created": "2026-12-20T08:00:00Z",
+                            }
+                        ]
+                    }
+                if p3 == ["network", "nat-gateway", "list"]:
+                    if cid == ten_id:
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.natgw.root_stray",
+                                    "lifecycle-state": "AVAILABLE",
+                                    "time-created": "2026-12-20T10:00:00Z",
+                                }
+                            ]
+                        }
+                    return {"data": []}
+                if p3 == ["lb", "load-balancer", "list"]:
+                    if cid == comp_id:
+                        return {
+                            "data": [
+                                {
+                                    "id": "ocid1.lb.comp1",
+                                    "lifecycle-state": "ACTIVE",
+                                    "time-created": "2026-12-20T09:00:00Z",
+                                }
+                            ]
+                        }
+                    return {"data": []}
+                if p3 == ["os", "ns", "get"]:
+                    return {"data": "axwlaaa2nx28"}
+                if p3 == ["os", "bucket", "list"]:
+                    if cid == comp_id:
+                        return {
+                            "data": [
+                                {"name": "vt-bkt-inline", "approximate-size": 4_000_000_000},
+                                {"name": "vt-bkt-fetch-1"},
+                            ]
+                        }
+                    return {"data": [{"name": "vt-bkt-root-fetch"}]}
+                if p3 == ["os", "bucket", "get"]:
+                    bname = arg_list[arg_list.index("--bucket-name") + 1]
+                    sz = 5_200_000_000 if bname == "vt-bkt-fetch-1" else 600_000_000
+                    return {"data": {"name": bname, "approximate-size": sz}}
+                return copy.deepcopy({"data": {}})
+            finally:
+                with self._lock:
+                    self.active_count -= 1
+
+    main_tid = threading.get_ident()
+
+    # Verify subclass mock defaults to sequential (parallel=None -> peak_active == 1, main thread only)
+    seq_default_runner = _InstrumentedInventoryRunner(jitter_parallel=False)
+    accrual_seq = estimate_live_compartment_unbilled_accrual_usd(
+        seq_default_runner,
+        compartment_ocid=comp_id,
+        tenancy_ocid=ten_id,
+        availability_domains=PHOENIX_ADS,
+        now_epoch=now_ep,
+        parallel=None,
+    )
+    assert seq_default_runner.peak_active == 1
+    assert seq_default_runner.read_tids == {main_tid}
+
+    # (a.1) Accrual parallel=True (even with max_workers=16 requested -> clamped to <= 6) matches sequential 100%
+    par_accrual_runner = _InstrumentedInventoryRunner(jitter_parallel=True)
+    accrual_par = estimate_live_compartment_unbilled_accrual_usd(
+        par_accrual_runner,
+        compartment_ocid=comp_id,
+        tenancy_ocid=ten_id,
+        availability_domains=PHOENIX_ADS,
+        now_epoch=now_ep,
+        parallel=True,
+        max_workers=16,
+    )
+    assert accrual_par == accrual_seq
+    assert len(par_accrual_runner.read_tids) > 1
+    assert 1 < par_accrual_runner.peak_active <= MAX_OCI_LIST_BATCH_WORKERS == 6
+    assert par_accrual_runner.mutate_calls == []
+
+    # (a.2) Reap parallel=True matches sequential 100% in OciReapReport AND mutating call sequence,
+    # with zero mutating calls executed on worker threads!
+    protected_ids = (
+        "ocid1.instance.worker_protected",
+        "ocid1.vol.protected_recovering",
+        "ocid1.bak.boot_prot",
+    )
+    seq_reap_runner = _InstrumentedInventoryRunner(jitter_parallel=False)
+    reap_seq = reap_orphan_paid_resources(
+        seq_reap_runner,
+        compartment_ocid=comp_id,
+        tenancy_ocid=ten_id,
+        availability_domains=PHOENIX_ADS,
+        protected_ocids=protected_ids,
+        now_epoch=now_ep,
+        parallel=None,
+    )
+    assert seq_reap_runner.peak_active == 1
+    assert seq_reap_runner.read_tids == {main_tid}
+    assert seq_reap_runner.mutate_tids == {main_tid}
+
+    par_reap_runner = _InstrumentedInventoryRunner(jitter_parallel=True)
+    reap_par = reap_orphan_paid_resources(
+        par_reap_runner,
+        compartment_ocid=comp_id,
+        tenancy_ocid=ten_id,
+        availability_domains=PHOENIX_ADS,
+        protected_ocids=protected_ids,
+        now_epoch=now_ep,
+        parallel=True,
+        max_workers=12,
+    )
+    assert reap_par == reap_seq
+    assert par_reap_runner.mutate_calls == seq_reap_runner.mutate_calls
+    assert len(par_reap_runner.read_tids) > 1
+    assert 1 < par_reap_runner.peak_active <= MAX_OCI_LIST_BATCH_WORKERS == 6
+    assert par_reap_runner.mutate_tids == {main_tid}
+    assert par_reap_runner.mutate_after_reads_only is True
+    assert reap_par.terminated_vm_ocids == (
+        "ocid1.instance.stopped_orphan",
+        "ocid1.instance.rogue_od_expired",
+        "ocid1.instance.root_a1_excess",
+    )
+    assert reap_par.downgraded_volume_ocids == ("ocid1.vol.staging_20vpu",)
+    assert reap_par.deleted_volume_ocids == ("ocid1.vol.orphan_comp", "ocid1.vol.orphan_root")
+    assert reap_par.deleted_boot_volume_ocids == (
+        "ocid1.boot.orphan_ad1",
+        "ocid1.boot.orphan_ad3",
+        "ocid1.boot.orphan_root_ad2",
+    )
+    assert reap_par.deleted_backup_ocids == (
+        "ocid1.bak.vol_1",
+        "ocid1.bak.vol_2",
+        "ocid1.bak.boot_old",
+    )
+    assert reap_par.deleted_public_ip_ocids == (
+        "ocid1.pubip.orphan_comp",
+        "ocid1.pubip.orphan_root",
+    )
+
+    # (b.1) Fail-closed exception propagation from ANY core worker thread (compute / bv / public-ip / attachments)
+    for fail_prefix in (
+        ["compute", "instance", "list"],
+        ["bv", "boot-volume", "list"],
+        ["bv", "volume", "list"],
+        ["bv", "backup", "list"],
+        ["network", "public-ip", "list"],
+    ):
+        class _FailAccrualRunner(_InstrumentedInventoryRunner):
+            def run_json(self, args, **kw):
+                if list(args[:3]) == fail_prefix:
+                    raise RuntimeError(f"simulated_oci_failure:{' '.join(fail_prefix)}")
+                return super().run_json(args, **kw)
+
+        with pytest.raises(RuntimeError, match=f"simulated_oci_failure:{' '.join(fail_prefix)}"):
+            estimate_live_compartment_unbilled_accrual_usd(
+                _FailAccrualRunner(jitter_parallel=True),
+                compartment_ocid=comp_id,
+                tenancy_ocid=ten_id,
+                availability_domains=PHOENIX_ADS,
+                now_epoch=now_ep,
+                parallel=True,
+            )
+
+    # (b.2) Legacy secondary probes (nat-gateway, load-balancer, os ns/bucket list/bucket get) tolerate
+    # transient RuntimeError without aborting VM/volume/backup/public-IP accrual in sequential & parallel!
+    for secondary_fail_prefixes in (
+        (["network", "nat-gateway", "list"], ["lb", "load-balancer", "list"], ["os", "ns", "get"]),
+        (["os", "bucket", "list"],),
+        (["os", "bucket", "get"],),
+    ):
+        class _SecondaryErrRunner(_InstrumentedInventoryRunner):
+            def run_json(self, args, **kw):
+                if list(args[:3]) in secondary_fail_prefixes:
+                    raise RuntimeError(f"transient_secondary_err:{' '.join(args[:3])}")
+                return super().run_json(args, **kw)
+
+        sec_res_seq = estimate_live_compartment_unbilled_accrual_usd(
+            _SecondaryErrRunner(jitter_parallel=False),
+            compartment_ocid=comp_id,
+            tenancy_ocid=ten_id,
+            availability_domains=PHOENIX_ADS,
+            now_epoch=now_ep,
+            parallel=False,
+        )
+        sec_res_par = estimate_live_compartment_unbilled_accrual_usd(
+            _SecondaryErrRunner(jitter_parallel=True),
+            compartment_ocid=comp_id,
+            tenancy_ocid=ten_id,
+            availability_domains=PHOENIX_ADS,
+            now_epoch=now_ep,
+            parallel=True,
+        )
+        assert sec_res_par == sec_res_seq
+        assert sec_res_par["active_paid_vms"] == accrual_seq["active_paid_vms"] > 0
+        assert sec_res_par["total_storage_gb"] == accrual_seq["total_storage_gb"] > 200.0
+        assert sec_res_par["backup_count"] == accrual_seq["backup_count"] == 8
+        assert sec_res_par["unattached_reserved_ips"] == accrual_seq["unattached_reserved_ips"] == 2
+        assert sec_res_par["has_paid_footprint"] is True
+
+    for fail_reap_prefix in (
+        ["bv", "boot-volume", "list"],
+        ["compute", "boot-volume-attachment", "list"],
+        ["network", "public-ip", "list"],
+    ):
+        class _FailReapRunner(_InstrumentedInventoryRunner):
+            def run_json(self, args, **kw):
+                if list(args[:3]) == fail_reap_prefix:
+                    raise RuntimeError(f"simulated_reap_failure:{' '.join(fail_reap_prefix)}")
+                return super().run_json(args, **kw)
+
+        fr_inst = _FailReapRunner(jitter_parallel=True)
+        with pytest.raises(RuntimeError, match=f"simulated_reap_failure:{' '.join(fail_reap_prefix)}"):
+            reap_orphan_paid_resources(
+                fr_inst,
+                compartment_ocid=comp_id,
+                tenancy_ocid=ten_id,
+                availability_domains=PHOENIX_ADS,
+                protected_ocids=protected_ids,
+                now_epoch=now_ep,
+                parallel=True,
+            )
+        assert fr_inst.mutate_calls == []
+
+    # Fast-fail cancellation: when spec_0 is still running slowly and spec_1 fails fast,
+    # queued spec_2..spec_11 MUST be cancelled immediately without starting!
+    started_specs: list[int] = []
+    started_lock = threading.Lock()
+
+    class _FastFailCancelRunner(OciCliRunner):
+        def run_json(self, args, **kw):
+            idx = int(args[-1])
+            with started_lock:
+                started_specs.append(idx)
+            if idx == 0:
+                time.sleep(0.35)
+                return {"data": [{"idx": 0}]}
+            if idx == 1:
+                time.sleep(0.02)
+                raise RuntimeError("boom_fast_spec_1")
+            time.sleep(0.05)
+            return {"data": [{"idx": idx}]}
+
+    cancel_specs = [(i, ["compute", "instance", "list", str(i)]) for i in range(12)]
+    with pytest.raises(RuntimeError, match="boom_fast_spec_1"):
+        _run_json_batch(
+            _FastFailCancelRunner(config_file=cfg, dry_run=False),
+            cancel_specs,
+            max_workers=2,
+            parallel=True,
+        )
+    assert started_specs == [0, 1], f"Expected queued specs 2..11 to be cancelled without starting, got {started_specs}"
+
+    # Invalid _run_json_batch arguments fail closed cleanly
+    with pytest.raises(ValueError, match="max_workers"):
+        _run_json_batch(seq_default_runner, [(("k",), ["os", "ns", "get"])], max_workers=0)
+    with pytest.raises(ValueError, match="Duplicate key"):
+        _run_json_batch(
+            seq_default_runner,
+            [(("dup",), ["os", "ns", "get"]), (("dup",), ["os", "ns", "get"])],
+            parallel=True,
+        )
+
+
+
 
 
 
