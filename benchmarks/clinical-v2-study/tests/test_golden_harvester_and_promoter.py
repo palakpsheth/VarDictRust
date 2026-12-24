@@ -494,3 +494,240 @@ def test_g1_preserves_source_tie_order_at_identical_start(
     )
     assert dst_order == src_order
 
+
+def _build_offref_alt_and_decoy_cram_fixture(
+    work_dir: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """
+    Build a coordinate-sorted indexed CRAM (`src.cram` + `.crai`) encoded against a full
+    reference (`chr12`, `chr2`, `chr12_GL877875v1_alt`, `HLA-A*01:01:01:01`, `chrUn_decoy1`)
+    paired with a subset calling reference (`subset_ref.fa` resembling `GRCh38_GIABv3.fasta`)
+    where:
+      - `chr12` and `chr2` match identically,
+      - `chr12_GL877875v1_alt` and `HLA-A*01:01:01:01` are ABSENT from `subset_ref.fa`, and
+      - `chrUn_decoy1` is present in `subset_ref.fa` with a mismatched sequence/MD5 so
+        htslib `cram_decode_slice` raises `OSError: truncated file` when decoded.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    seq_chr12 = "ACGTACGTAC" * 200
+    seq_chr2 = "TTAACCGGTT" * 200
+    seq_alt = "GCTAGCTAGC" * 200
+    seq_hla = "CGTACGTACG" * 200
+    seq_decoy_cram = "CCGGTTAACC" * 200
+    seq_decoy_mismatch = "AAAAAAAAAA" * 200
+
+    full_fa = work_dir / "full_1000g_ref.fa"
+    subset_fa = work_dir / "subset_giab_ref.fa"
+    full_fa.write_text(
+        f">chr12\n{seq_chr12}\n"
+        f">chr2\n{seq_chr2}\n"
+        f">chr12_GL877875v1_alt\n{seq_alt}\n"
+        f">HLA-A*01:01:01:01\n{seq_hla}\n"
+        f">chrUn_decoy1\n{seq_decoy_cram}\n",
+        encoding="utf-8",
+    )
+    subset_fa.write_text(
+        f">chr12\n{seq_chr12}\n"
+        f">chr2\n{seq_chr2}\n"
+        f">chrUn_decoy1\n{seq_decoy_mismatch}\n",
+        encoding="utf-8",
+    )
+    pysam.faidx(str(full_fa))
+    pysam.faidx(str(subset_fa))
+
+    hdr = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [
+            {"SN": "chr12", "LN": 2000},
+            {"SN": "chr2", "LN": 2000},
+            {"SN": "chr12_GL877875v1_alt", "LN": 2000},
+            {"SN": "HLA-A*01:01:01:01", "LN": 2000},
+            {"SN": "chrUn_decoy1", "LN": 2000},
+        ],
+    }
+
+    # Variant at chr12:551 (0-based 550): A -> G
+    assert seq_chr12[550] == "A"
+    var_seq = seq_chr12[500:550] + "G" + seq_chr12[551:600]
+    wt_seq = seq_chr12[500:600]
+
+    # (rid, pos0, qname, flag, seq, next_rid, next_pos0, sa_tag)
+    raw_rows: list[tuple[int, int, str, int, str, int, int, str | None]] = []
+    # 6 seed reads on chr12 with in-reference paired mates on chr2
+    for idx in range(6):
+        qn = f"pair_inref_{idx}"
+        raw_rows.append((0, 500, qn, 99, var_seq if idx < 4 else wt_seq, 1, 800 + idx, None))
+        raw_rows.append((1, 800 + idx, qn, 147, seq_chr2[800 + idx : 900 + idx], 0, 500, None))
+
+    # 1 seed read on chr12 with an in-reference SA:Z supplementary read on chr2
+    raw_rows.append((0, 502, "split_inref_chr2", 0, var_seq, -1, -1, "chr2,1201,+,100M,60,0;"))
+    raw_rows.append((1, 1200, "split_inref_chr2", 2048, seq_chr2[1200:1300], -1, -1, "chr12,503,+,100M,60,0;"))
+
+    # Seed read on chr12 whose paired mate points to chr12_GL877875v1_alt and SA:Z points
+    # to both chr12_GL877875v1_alt and HLA-A*01:01:01:01 (both absent from subset_fa)
+    raw_rows.append(
+        (
+            0,
+            504,
+            "pair_offref_alt_hla",
+            99,
+            var_seq,
+            2,
+            400,
+            "chr12_GL877875v1_alt,401,+,100M,60,0;HLA-A*01:01:01:01,301,+,100M,60,0;",
+        )
+    )
+    raw_rows.append((2, 400, "pair_offref_alt_hla", 147, seq_alt[400:500], 0, 504, None))
+    raw_rows.append((3, 300, "pair_offref_alt_hla", 2048, seq_hla[300:400], -1, -1, None))
+
+    # Seed read on chr12 whose paired mate sits on chrUn_decoy1 (present in subset_fa with MD5 mismatch)
+    raw_rows.append((0, 506, "pair_unreadable_decoy", 99, wt_seq, 4, 600, None))
+    raw_rows.append((4, 600, "pair_unreadable_decoy", 147, seq_decoy_cram[600:700], 0, 506, None))
+
+    raw_rows.sort(key=lambda item: (item[0], item[1]))
+    tmp_bam = work_dir / "na12878_alt_decoy.src.bam"
+    with pysam.AlignmentFile(str(tmp_bam), "wb", header=hdr) as bam_out:
+        for rid, pos0, qn, flg, seq, nrid, npos0, sa_val in raw_rows:
+            seg = pysam.AlignedSegment(bam_out.header)
+            seg.query_name = qn
+            seg.flag = flg
+            seg.reference_id = rid
+            seg.reference_start = pos0
+            seg.mapping_quality = 60
+            seg.cigar = ((0, len(seq)),)
+            seg.query_sequence = seq
+            seg.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+            seg.next_reference_id = nrid
+            seg.next_reference_start = npos0
+            if sa_val is not None:
+                seg.set_tag("SA", sa_val, value_type="Z")
+            bam_out.write(seg)
+
+    from lib.confusion_eval import _build_tool_env, _find_tool
+
+    tool_env = _build_tool_env()
+    samtools = _find_tool("samtools", tool_env)
+    cram_path = work_dir / "na12878_alt_decoy.cram"
+    subprocess.run(
+        [
+            samtools,
+            "view",
+            "-T",
+            str(full_fa),
+            "-O",
+            "cram,version=3.0,multi_seq_per_slice=0,embed_ref=0,no_ref=0",
+            "--write-index",
+            "-o",
+            str(cram_path),
+            str(tmp_bam),
+        ],
+        env=tool_env,
+        check=True,
+    )
+    return cram_path, full_fa, subset_fa
+
+
+def test_cram_skips_missing_ref_alt_windows_and_unreadable_offseed_decoys(
+    media_tmp_dir: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Regression test for w01b_p3 (`P3_C12D2_NA12878_1000G_cram`):
+    (a) CRAM with paired mate / `SA:Z` targets on contigs missing from `ref_fa`
+        (`chr12_GL877875v1_alt`, `HLA-A*01:01:01:01`) skips those windows cleanly,
+        preserves all seed reads + in-reference `chr2` mates/`SA:Z` reads, reports
+        `skipped_missing_ref_windows > 0` and sorted `skipped_missing_ref_contigs`,
+        handles `OSError` on off-seed MD5-mismatched decoy mate slices via
+        `skipped_unreadable_mate_windows`, and passes G2 `SliceEquivalenceGate`.
+    (b) Missing seed contig (`chrom='chr12_GL877875v1_alt'`) raises a clear `ValueError`,
+        and `OSError` on the seed contig itself (`chrom='chrUn_decoy1'`) is NEVER swallowed.
+    """
+    monkeypatch.setenv("REF_PATH", ":")
+    monkeypatch.setenv("REF_CACHE", "")
+
+    cram_path, _full_fa, subset_fa = _build_offref_alt_and_decoy_cram_fixture(
+        media_tmp_dir / "cram_alt_fixture"
+    )
+
+    # Also test unindexed FASTA fallback (no pre-existing .fai) alongside indexed subset_fa
+    unindexed_fa = media_tmp_dir / "cram_alt_fixture" / "unindexed_subset.fa"
+    shutil.copy2(subset_fa, unindexed_fa)
+    assert not pathlib.Path(f"{unindexed_fa}.fai").exists()
+
+    closed_bam = media_tmp_dir / "cram_alt_fixture" / "chr12_closed.bam"
+    cstats = extract_closed_locus_bam(
+        source_path=cram_path,
+        out_bam=closed_bam,
+        chrom="chr12",
+        start0=490,
+        end0=610,
+        ref_fa=unindexed_fa,
+        pad_bp=50,
+    )
+    assert closed_bam.is_file()
+    assert pathlib.Path(f"{closed_bam}.bai").is_file()
+
+    # 9 seed reads on chr12 + 6 rescued chr2 mates + 1 rescued chr2 SA supplementary = 16 closed reads
+    assert cstats["seed_reads"] == 9
+    assert cstats["mate_rescued_reads"] == 6
+    assert cstats["sa_rescued_reads"] == 1
+    assert cstats["closed_reads"] == 16
+    assert cstats["skipped_missing_ref_windows"] == 3
+    assert cstats["skipped_missing_ref_contigs"] == [
+        "HLA-A*01:01:01:01",
+        "chr12_GL877875v1_alt",
+    ]
+    assert cstats["skipped_unreadable_mate_windows"] == 1
+
+    with pysam.AlignmentFile(str(closed_bam), "rb") as closed_af:
+        harvested = list(closed_af.fetch(until_eof=True))
+    harvested_qnames_by_ctg = {(r.reference_name, r.query_name, r.is_supplementary) for r in harvested}
+    assert ("chr12", "pair_offref_alt_hla", False) in harvested_qnames_by_ctg
+    assert ("chr12", "pair_unreadable_decoy", False) in harvested_qnames_by_ctg
+    assert ("chr2", "split_inref_chr2", True) in harvested_qnames_by_ctg
+    for idx in range(6):
+        assert ("chr12", f"pair_inref_{idx}", False) in harvested_qnames_by_ctg
+        assert ("chr2", f"pair_inref_{idx}", False) in harvested_qnames_by_ctg
+    assert all(r.reference_name in {"chr12", "chr2"} for r in harvested)
+
+    # G2 SliceEquivalenceGate remains 100% intact and passes against full CRAM
+    eq_res = verify_slice_equivalence(
+        source_bam=cram_path,
+        slice_bam=closed_bam,
+        ref_fa=subset_fa,
+        sample_name="NA12878_CRAM",
+        out_dir=media_tmp_dir / "cram_alt_fixture" / "g2_eq",
+        region="chr12:450-650",
+        extra_args=("--compat=off",),
+        vardictrust_bin=READONLY_BIN,
+    )
+    assert isinstance(eq_res, SliceEquivalenceResult)
+    assert eq_res.passed is True
+    assert eq_res.full_variant_count == eq_res.slice_variant_count == 1
+    assert eq_res.diffs == []
+
+    # (b1) Missing seed contig in ref_fa MUST raise a clear ValueError
+    with pytest.raises(ValueError, match="chr12_GL877875v1_alt.*absent from reference FASTA"):
+        extract_closed_locus_bam(
+            source_path=cram_path,
+            out_bam=media_tmp_dir / "cram_alt_fixture" / "should_fail_missing_seed.bam",
+            chrom="chr12_GL877875v1_alt",
+            start0=350,
+            end0=550,
+            ref_fa=subset_fa,
+            pad_bp=50,
+        )
+
+    # (b2) OSError on the seed contig itself (chrUn_decoy1 has MD5 mismatch in subset_fa) MUST NOT be swallowed
+    with pytest.raises(OSError):
+        extract_closed_locus_bam(
+            source_path=cram_path,
+            out_bam=media_tmp_dir / "cram_alt_fixture" / "should_fail_seed_oserror.bam",
+            chrom="chrUn_decoy1",
+            start0=550,
+            end0=750,
+            ref_fa=subset_fa,
+            pad_bp=50,
+        )
+
+

@@ -229,6 +229,22 @@ def parse_sa_tag(sa_val: str) -> list[tuple[str, int, int]]:
     return out
 
 
+def _load_fasta_references(ref_fa: Path) -> frozenset[str]:
+    """Return contig names present in `ref_fa` (via `.fai` index or `pysam.FastaFile`)."""
+    fai_path = Path(f"{ref_fa}.fai")
+    if fai_path.is_file() and fai_path.stat().st_size > 0:
+        contigs: list[str] = []
+        with open(fai_path, "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                stripped = ln.strip()
+                if stripped:
+                    contigs.append(stripped.split("\t", 1)[0])
+        if contigs:
+            return frozenset(contigs)
+    with pysam.FastaFile(str(ref_fa)) as fasta_fh:
+        return frozenset(fasta_fh.references)
+
+
 def extract_closed_locus_bam(
     source_path: Path | str,
     out_bam: Path | str,
@@ -261,15 +277,25 @@ def extract_closed_locus_bam(
     is_cram = src_p.suffix.lower() == ".cram"
     open_mode = "rc" if is_cram else "rb"
     open_kwargs: dict[str, Any] = {}
+    ref_contigs: frozenset[str] | None = None
     if is_cram:
         if ref_fa is None:
             raise ValueError(f"ref_fa is required to slice CRAM file: {src_p}")
-        open_kwargs["reference_filename"] = str(ref_fa)
+        ref_fa_p = Path(ref_fa)
+        if not ref_fa_p.is_file():
+            raise FileNotFoundError(f"Reference FASTA not found for CRAM slicing: {ref_fa_p}")
+        ref_contigs = _load_fasta_references(ref_fa_p)
+        open_kwargs["reference_filename"] = str(ref_fa_p)
 
     with pysam.AlignmentFile(str(src_p), open_mode, **open_kwargs) as af:
         bam_chrom = resolve_bam_contig(af, chrom)
         if bam_chrom is None:
             raise ValueError(f"Contig {chrom!r} not found in alignment header of {src_p}")
+        if is_cram and ref_contigs is not None and bam_chrom not in ref_contigs:
+            raise ValueError(
+                f"Seed contig {bam_chrom!r} (requested {chrom!r}) for CRAM {src_p} "
+                f"is absent from reference FASTA {ref_fa}"
+            )
 
         contig_lens = {
             name: af.get_reference_length(name) for name in af.references
@@ -285,8 +311,12 @@ def extract_closed_locus_bam(
 
         pending_windows: dict[str, list[tuple[int, int]]] = {}
         sa_targets_seen: set[tuple[str, int, int]] = set()
+        skipped_missing_ref_windows = 0
+        skipped_missing_ref_contigs_set: set[str] = set()
+        skipped_unreadable_mate_windows = 0
 
         def _register_read_targets(read: pysam.AlignedSegment) -> None:
+            nonlocal skipped_missing_ref_windows
             if read.query_name:
                 closed_qnames.add(read.query_name)
             mol_id = extract_consensus_mol_id(read)
@@ -304,9 +334,13 @@ def extract_closed_locus_bam(
             ):
                 mate_chrom = af.get_reference_name(read.next_reference_id)
                 if mate_chrom in contig_lens:
-                    m_lo = max(0, int(read.next_reference_start) - int(pad_bp))
-                    m_hi = min(contig_lens[mate_chrom], int(read.next_reference_start) + max(int(pad_bp), 500))
-                    pending_windows.setdefault(mate_chrom, []).append((m_lo, m_hi))
+                    if is_cram and ref_contigs is not None and mate_chrom not in ref_contigs:
+                        skipped_missing_ref_windows += 1
+                        skipped_missing_ref_contigs_set.add(mate_chrom)
+                    else:
+                        m_lo = max(0, int(read.next_reference_start) - int(pad_bp))
+                        m_hi = min(contig_lens[mate_chrom], int(read.next_reference_start) + max(int(pad_bp), 500))
+                        pending_windows.setdefault(mate_chrom, []).append((m_lo, m_hi))
 
             # SA:Z supplementary alignment windows
             if read.has_tag("SA"):
@@ -314,9 +348,13 @@ def extract_closed_locus_bam(
                     sa_targets_seen.add((sa_rname, sa_lo, sa_hi))
                     resolved_sa = resolve_bam_contig(af, sa_rname)
                     if resolved_sa is not None and resolved_sa in contig_lens:
-                        w_lo = max(0, sa_lo - max(int(pad_bp), 250))
-                        w_hi = min(contig_lens[resolved_sa], sa_hi + max(int(pad_bp), 250))
-                        pending_windows.setdefault(resolved_sa, []).append((w_lo, w_hi))
+                        if is_cram and ref_contigs is not None and resolved_sa not in ref_contigs:
+                            skipped_missing_ref_windows += 1
+                            skipped_missing_ref_contigs_set.add(resolved_sa)
+                        else:
+                            w_lo = max(0, sa_lo - max(int(pad_bp), 250))
+                            w_hi = min(contig_lens[resolved_sa], sa_hi + max(int(pad_bp), 250))
+                            pending_windows.setdefault(resolved_sa, []).append((w_lo, w_hi))
 
         # Pass 1: seed window discovery
         min_seed_r = seed_lo
@@ -352,17 +390,33 @@ def extract_closed_locus_bam(
 
             for w_chrom, raw_ivs in sorted(batch.items()):
                 merged = _CONFUSION_RATCHET.merge_intervals(raw_ivs)
+                if is_cram and ref_contigs is not None and w_chrom not in ref_contigs:
+                    valid_spans = sum(1 for w_lo, w_hi in merged if w_hi > w_lo)
+                    if valid_spans > 0:
+                        skipped_missing_ref_windows += valid_spans
+                        skipped_missing_ref_contigs_set.add(w_chrom)
+                    continue
                 for w_lo, w_hi in merged:
                     if w_hi <= w_lo:
                         continue
-                    for read in af.fetch(w_chrom, w_lo, w_hi):
-                        qname = read.query_name or ""
-                        mol_id = extract_consensus_mol_id(read)
-                        if qname not in closed_qnames and (mol_id is None or mol_id not in closed_umis):
+                    matched_reads: list[tuple[tuple[Any, ...], pysam.AlignedSegment]] = []
+                    try:
+                        for read in af.fetch(w_chrom, w_lo, w_hi):
+                            qname = read.query_name or ""
+                            mol_id = extract_consensus_mol_id(read)
+                            if qname not in closed_qnames and (mol_id is None or mol_id not in closed_umis):
+                                continue
+                            rec_id = _record_identity(read)
+                            if rec_id not in closed_records:
+                                matched_reads.append((rec_id, read))
+                    except OSError:
+                        if is_cram and w_chrom != bam_chrom:
+                            skipped_unreadable_mate_windows += 1
                             continue
-                        rk = _record_identity(read)
-                        if rk not in closed_records:
-                            closed_records[rk] = read
+                        raise
+                    for rec_id, read in matched_reads:
+                        if rec_id not in closed_records:
+                            closed_records[rec_id] = read
                             added_any = True
                             _register_read_targets(read)
                     fetched_windows.setdefault(w_chrom, []).append((w_lo, w_hi))
@@ -419,6 +473,9 @@ def extract_closed_locus_bam(
         "qname_count": len(closed_qnames),
         "umi_family_count": len(closed_umis),
         "sa_target_count": len(sa_targets_seen),
+        "skipped_missing_ref_windows": skipped_missing_ref_windows,
+        "skipped_missing_ref_contigs": sorted(skipped_missing_ref_contigs_set),
+        "skipped_unreadable_mate_windows": skipped_unreadable_mate_windows,
     }
 
 
