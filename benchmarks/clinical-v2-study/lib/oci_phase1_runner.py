@@ -3048,17 +3048,22 @@ def _poll_remote_worker_status(
     *,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any] | None:
-    res = subprocess_runner(
-        [
-            *_ssh_base_cmd(vm_ip, ssh_key_path),
-            f"cat {PHASE1_REMOTE_CACHE_DIR}/logs/phase1_worker_status.json 2>/dev/null || true",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=30.0,
-        check=False,
-    )
+    try:
+        res = subprocess_runner(
+            [
+                *_ssh_base_cmd(vm_ip, ssh_key_path),
+                f"cat {PHASE1_REMOTE_CACHE_DIR}/logs/phase1_worker_status.json 2>/dev/null || true",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if int(getattr(res, "returncode", 1)) != 0:
+        return None
     txt = (res.stdout or "").strip()
     if not txt:
         return None
@@ -3164,14 +3169,18 @@ def _sync_remote_dir_to_local(
     for ex in excludes:
         cmd.extend(["--exclude", str(ex)])
     cmd.extend(["-e", ssh_opt, f"ubuntu@{vm_ip}:{remote_dir.rstrip('/')}/", f"{local_dir}/"])
-    res = subprocess_runner(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
-    )
+    try:
+        res = subprocess_runner(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        err = redact_secret_text(str(exc))[-300:]
+        raise RuntimeError(f"rsync failed syncing {remote_dir} from {vm_ip}: {err}") from exc
     if res.returncode != 0:
         err = redact_secret_text((res.stderr or res.stdout or "").strip()[-300:])
         raise RuntimeError(f"rsync failed (rc={res.returncode}) syncing {remote_dir} from {vm_ip}: {err}")
@@ -3185,19 +3194,36 @@ def _pull_and_merge_worker_checkpoint_ledger(
     engine_tag: str,
     *,
     merge_to_master: bool = True,
+    strict_ssh: bool = False,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int:
-    res = subprocess_runner(
-        [
-            *_ssh_base_cmd(vm_ip, ssh_key_path),
-            f"cat {PHASE1_REMOTE_CACHE_DIR}/runs/{shlex.quote(engine_tag)}/checkpoint_ledger.jsonl 2>/dev/null || true",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=60.0,
-        check=False,
-    )
+    try:
+        res = subprocess_runner(
+            [
+                *_ssh_base_cmd(vm_ip, ssh_key_path),
+                f"cat {PHASE1_REMOTE_CACHE_DIR}/runs/{shlex.quote(engine_tag)}/checkpoint_ledger.jsonl 2>/dev/null || true",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60.0,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        if strict_ssh:
+            err = redact_secret_text(str(exc))[-300:]
+            raise RuntimeError(
+                f"SSH pull of checkpoint_ledger.jsonl from {worker_id} ({vm_ip}) failed: {err}"
+            ) from exc
+        return 0
+    rc = int(getattr(res, "returncode", 1))
+    if rc != 0:
+        if strict_ssh:
+            err = redact_secret_text((getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()[-300:])
+            raise RuntimeError(
+                f"SSH pull of checkpoint_ledger.jsonl from {worker_id} ({vm_ip}) exited rc={rc}: {err}"
+            )
+        return 0
     txt = (res.stdout or "").strip()
     if not txt:
         return 0
@@ -3300,21 +3326,36 @@ def _pull_and_merge_worker_upload_ledger(
     *,
     head_public_ip: str = "",
     sync_to_head: bool = True,
+    strict_ssh: bool = False,
     subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int:
     """Pull worker's `drive_upload_ledger.jsonl` before unmount and merge into home + OCI rolling ledgers."""
-    res = subprocess_runner(
-        [
-            *_ssh_base_cmd(vm_ip, ssh_key_path),
-            f"cat {PHASE1_REMOTE_CACHE_DIR}/drive_upload_ledger.jsonl 2>/dev/null || true",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=60.0,
-        check=False,
-    )
-    if int(getattr(res, "returncode", 1)) != 0:
+    try:
+        res = subprocess_runner(
+            [
+                *_ssh_base_cmd(vm_ip, ssh_key_path),
+                f"cat {PHASE1_REMOTE_CACHE_DIR}/drive_upload_ledger.jsonl 2>/dev/null || true",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60.0,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        if strict_ssh:
+            err = redact_secret_text(str(exc))[-300:]
+            raise RuntimeError(
+                f"SSH pull of drive_upload_ledger.jsonl from {worker_id} ({vm_ip}) failed: {err}"
+            ) from exc
+        return 0
+    rc = int(getattr(res, "returncode", 1))
+    if rc != 0:
+        if strict_ssh:
+            err = redact_secret_text((getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()[-300:])
+            raise RuntimeError(
+                f"SSH pull of drive_upload_ledger.jsonl from {worker_id} ({vm_ip}) exited rc={rc}: {err}"
+            )
         return 0
     txt = (res.stdout or "").strip()
     if not txt:
@@ -4001,7 +4042,7 @@ def supervise_phase1_once(
                     }
                     save_phase1_state(state_path, state)
                     raise
-                except RuntimeError as exc:
+                except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
                     workers[wid] = {
                         **rec,
                         "state": "PREEMPTED_AWAITING_CAPACITY",
@@ -4117,7 +4158,7 @@ def supervise_phase1_once(
                     }
                     save_phase1_state(state_path, state)
                     raise
-                except RuntimeError as exc:
+                except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
                     workers[wid] = {
                         **rec,
                         "state": "PREEMPTED_AWAITING_CAPACITY",
@@ -4175,13 +4216,16 @@ def supervise_phase1_once(
         # Handle clean completion
         if remote_st and remote_st.get("state") == "COMPLETED":
             if wid == "p0_bootstrap":
-                _run_ssh(
-                    pub_ip,
-                    infra.ssh_private_key_path,
-                    _build_unmount_volume_script(wid),
-                    allowed_rcs=(0, 1),
-                    subprocess_runner=subprocess_runner,
-                )
+                try:
+                    _run_ssh(
+                        pub_ip,
+                        infra.ssh_private_key_path,
+                        _build_unmount_volume_script(wid),
+                        allowed_rcs=(0, 1),
+                        subprocess_runner=subprocess_runner,
+                    )
+                except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                    actions.append(f"warn_unmount_ssh_failed:{wid}:{redact_secret_text(str(exc))[:200]}")
                 _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
                 _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note="completed:p0_bootstrap")
                 if rec.get("attachment_ocid"):
@@ -4195,43 +4239,11 @@ def supervise_phase1_once(
                 save_phase1_state(state_path, state)
             else:
                 # Pull Priority-0 runs & goldens locally via checked rsync excluding mutable ledgers,
-                # then union-merge per-worker checkpoint_ledger.jsonl safely under fcntl.flock!
-                _sync_remote_dir_to_local(
-                    pub_ip,
-                    infra.ssh_private_key_path,
-                    f"{PHASE1_REMOTE_CACHE_DIR}/runs/{engine_tag}",
-                    cache_root / "runs" / engine_tag,
-                    excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
-                    subprocess_runner=subprocess_runner,
-                )
+                # then union-merge per-worker checkpoint_ledger.jsonl & drive_upload_ledger.jsonl
+                # strictly BEFORE unmounting or deleting/detaching the worker Block Volume!
                 done_spec = spec_by_id.get(wid)
                 is_scoped_partial = bool(
                     done_spec is not None and done_spec.restore_only and done_spec.arms_filter
-                )
-                _pull_and_merge_worker_checkpoint_ledger(
-                    pub_ip,
-                    infra.ssh_private_key_path,
-                    wid,
-                    cache_root,
-                    engine_tag,
-                    merge_to_master=(not is_scoped_partial),
-                    subprocess_runner=subprocess_runner,
-                )
-                if not is_scoped_partial:
-                    _push_master_checkpoint_ledger_to_drive(
-                        cache_root,
-                        engine_tag,
-                        remote=remote,
-                        remote_prefix=remote_prefix,
-                        rclone_config=None,
-                        subprocess_runner=subprocess_runner,
-                    )
-                _sync_remote_dir_to_local(
-                    pub_ip,
-                    infra.ssh_private_key_path,
-                    f"{PHASE1_REMOTE_CACHE_DIR}/goldens",
-                    cache_root / "goldens",
-                    subprocess_runner=subprocess_runner,
                 )
                 head = state.get("head") or {}
                 head_ad = str(head.get("availability_domain") or PHOENIX_ADS[0])
@@ -4240,26 +4252,72 @@ def supervise_phase1_once(
                 head_ocid = str(head.get("instance_ocid") or "")
                 w_ad = str(rec.get("availability_domain") or "")
                 w_priv = str(rec.get("private_ip") or "")
-                _pull_and_merge_worker_upload_ledger(
-                    pub_ip,
-                    infra.ssh_private_key_path,
-                    wid,
-                    cache_root,
-                    head_public_ip=head_pub,
-                    sync_to_head=(subprocess_runner is subprocess.run and not oci_runner.dry_run),
-                    subprocess_runner=subprocess_runner,
-                )
+                try:
+                    _sync_remote_dir_to_local(
+                        pub_ip,
+                        infra.ssh_private_key_path,
+                        f"{PHASE1_REMOTE_CACHE_DIR}/runs/{engine_tag}",
+                        cache_root / "runs" / engine_tag,
+                        excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
+                        subprocess_runner=subprocess_runner,
+                    )
+                    _pull_and_merge_worker_checkpoint_ledger(
+                        pub_ip,
+                        infra.ssh_private_key_path,
+                        wid,
+                        cache_root,
+                        engine_tag,
+                        merge_to_master=(not is_scoped_partial),
+                        strict_ssh=True,
+                        subprocess_runner=subprocess_runner,
+                    )
+                    if not is_scoped_partial:
+                        _push_master_checkpoint_ledger_to_drive(
+                            cache_root,
+                            engine_tag,
+                            remote=remote,
+                            remote_prefix=remote_prefix,
+                            rclone_config=None,
+                            subprocess_runner=subprocess_runner,
+                        )
+                    _sync_remote_dir_to_local(
+                        pub_ip,
+                        infra.ssh_private_key_path,
+                        f"{PHASE1_REMOTE_CACHE_DIR}/goldens",
+                        cache_root / "goldens",
+                        subprocess_runner=subprocess_runner,
+                    )
+                    _pull_and_merge_worker_upload_ledger(
+                        pub_ip,
+                        infra.ssh_private_key_path,
+                        wid,
+                        cache_root,
+                        head_public_ip=head_pub,
+                        sync_to_head=(subprocess_runner is subprocess.run and not oci_runner.dry_run),
+                        strict_ssh=True,
+                        subprocess_runner=subprocess_runner,
+                    )
+                except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                    err_msg = redact_secret_text(str(exc))[:240]
+                    rec["last_handoff_warning"] = err_msg
+                    actions.append(f"deferred_completion_handoff:{wid}:{err_msg}")
+                    save_phase1_state(state_path, state)
+                    continue
+                rec.pop("last_handoff_warning", None)
                 drive_archived = bool(remote_st.get("drive_archived")) and (
                     done_spec is None or bool(done_spec.skip_bulk_cram_drain)
                 )
 
-                _run_ssh(
-                    pub_ip,
-                    infra.ssh_private_key_path,
-                    _build_unmount_volume_script(wid),
-                    allowed_rcs=(0, 1),
-                    subprocess_runner=subprocess_runner,
-                )
+                try:
+                    _run_ssh(
+                        pub_ip,
+                        infra.ssh_private_key_path,
+                        _build_unmount_volume_script(wid),
+                        allowed_rcs=(0, 1),
+                        subprocess_runner=subprocess_runner,
+                    )
+                except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                    actions.append(f"warn_unmount_ssh_failed:{wid}:{redact_secret_text(str(exc))[:200]}")
                 if drive_archived:
                     _terminate_instance_and_wait(oci_runner, inst_ocid, sleep_fn=sleep_fn, monotonic_fn=monotonic_fn)
                     _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"completed_drive:{wid}")
@@ -4301,13 +4359,16 @@ def supervise_phase1_once(
                             '  if [ -n "$DEV" ] && [ -b "$DEV" ]; then sudo mount "$DEV" "$MNT"; fi\n'
                             'fi\n'
                         )
-                        _run_ssh(
-                            head_pub,
-                            infra.ssh_private_key_path,
-                            mount_now_sh,
-                            allowed_rcs=(0, 1),
-                            subprocess_runner=subprocess_runner,
-                        )
+                        try:
+                            _run_ssh(
+                                head_pub,
+                                infra.ssh_private_key_path,
+                                mount_now_sh,
+                                allowed_rcs=(0, 1),
+                                subprocess_runner=subprocess_runner,
+                            )
+                        except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                            actions.append(f"warn_head_mount_ssh_failed:{wid}:{redact_secret_text(str(exc))[:200]}")
                     _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"handed_off_same_ad:{wid}")
                     rec["state"] = "HANDED_OFF"
                     actions.append(f"handed_off_same_ad_0vpu:{wid}")
@@ -4579,7 +4640,7 @@ def supervise_phase1_once(
                 workers.pop(wspec.worker_id, None)
                 save_phase1_state(state_path, state)
                 raise
-            except RuntimeError as exc:
+            except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
                 workers.pop(wspec.worker_id, None)
                 save_phase1_state(state_path, state)
                 actions.append(f"wave1_launch_deferred:{wspec.worker_id}:{_summarize_oci_service_error(exc)[:200]}")
@@ -4604,42 +4665,45 @@ def supervise_phase1_once(
         conf_p = resolve_rclone_config_path(cache_root)
         rc_bin = _resolve_rclone_bin()
         pfx = remote_prefix.strip("/")
-        subprocess_runner(
-            [rc_bin, "copy", "--config", str(conf_p), f"{remote}:{pfx}/prestage/a1_cram", str(cache_root / "prestage" / "a1_cram")],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=3600,
-            check=False,
-        )
-        p1_res = subprocess_runner(
-            [
-                sys.executable,
-                "-m",
-                "lib.oci_colocated_orchestrator",
-                "compute-pod",
-                "--pod",
-                "P1",
-                "--manifest",
-                str(manifest_path),
-                "--cache-dir",
-                str(cache_root),
-                "--engine-tag",
-                engine_tag,
-                "--drive-archive",
-                "off",
-            ],
-            cwd=str(_STUDY_DIR),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=28800,
-            check=False,
-        )
-        if p1_res.returncode == 0:
-            state["local_p1_plane1_done"] = True
-            actions.append("local_pod_p1_completed")
-            save_phase1_state(state_path, state)
+        try:
+            subprocess_runner(
+                [rc_bin, "copy", "--config", str(conf_p), f"{remote}:{pfx}/prestage/a1_cram", str(cache_root / "prestage" / "a1_cram")],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=3600,
+                check=False,
+            )
+            p1_res = subprocess_runner(
+                [
+                    sys.executable,
+                    "-m",
+                    "lib.oci_colocated_orchestrator",
+                    "compute-pod",
+                    "--pod",
+                    "P1",
+                    "--manifest",
+                    str(manifest_path),
+                    "--cache-dir",
+                    str(cache_root),
+                    "--engine-tag",
+                    engine_tag,
+                    "--drive-archive",
+                    "off",
+                ],
+                cwd=str(_STUDY_DIR),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=28800,
+                check=False,
+            )
+            if p1_res.returncode == 0:
+                state["local_p1_plane1_done"] = True
+                actions.append("local_pod_p1_completed")
+                save_phase1_state(state_path, state)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            actions.append(f"warn_local_p1_deferred:{redact_secret_text(str(exc))[:200]}")
 
     if legacy_local_p1_enabled and not state.get("gate_g_locked") and state.get("local_p1_plane1_done"):
         if (
@@ -4648,38 +4712,47 @@ def supervise_phase1_once(
             and w1_rec["remote_status"].get("pilot_p2_p3_completed")
             and w1_rec.get("public_ip")
         ):
-            _sync_remote_dir_to_local(
-                str(w1_rec["public_ip"]),
-                infra.ssh_private_key_path,
-                f"{PHASE1_REMOTE_CACHE_DIR}/runs/{engine_tag}",
-                cache_root / "runs" / engine_tag,
-                excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
-                subprocess_runner=subprocess_runner,
-            )
-            _pull_and_merge_worker_checkpoint_ledger(
-                str(w1_rec["public_ip"]),
-                infra.ssh_private_key_path,
-                str(w1_rec.get("worker_id") or "w01_pilot"),
-                cache_root,
-                engine_tag,
-                subprocess_runner=subprocess_runner,
-            )
-            ledger_p = CheckpointLedger(cache_root / "runs" / engine_tag / "checkpoint_ledger.jsonl")
-            if all(is_pod_completed_and_harvested(ledger_p, p) for p in PILOT_PODS):
-                gate_lock = assert_pilot_gate_g_locked(cache_root, ledger_p)
-                _atomic_write_json(gate_lock_file, gate_lock)
-                for wid, rec in workers.items():
-                    if wid != "p0_bootstrap" and rec.get("public_ip") and rec.get("state") in ("RUNNING", "WAITING_GATE_G"):
-                        _run_ssh(
-                            str(rec["public_ip"]),
-                            infra.ssh_private_key_path,
-                            f"cat > {PHASE1_REMOTE_CACHE_DIR}/logs/gate_g_locked.json",
-                            input_text=gate_lock_file.read_text(encoding="utf-8"),
-                            subprocess_runner=subprocess_runner,
-                        )
-                state["gate_g_locked"] = True
-                actions.append("gate_g_locked_and_broadcast")
-                save_phase1_state(state_path, state)
+            try:
+                _sync_remote_dir_to_local(
+                    str(w1_rec["public_ip"]),
+                    infra.ssh_private_key_path,
+                    f"{PHASE1_REMOTE_CACHE_DIR}/runs/{engine_tag}",
+                    cache_root / "runs" / engine_tag,
+                    excludes=("checkpoint_ledger.jsonl", "engine_capabilities.json"),
+                    subprocess_runner=subprocess_runner,
+                )
+            except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                actions.append(f"warn_gate_g_sync_deferred:{redact_secret_text(str(exc))[:200]}")
+            else:
+                _pull_and_merge_worker_checkpoint_ledger(
+                    str(w1_rec["public_ip"]),
+                    infra.ssh_private_key_path,
+                    str(w1_rec.get("worker_id") or "w01_pilot"),
+                    cache_root,
+                    engine_tag,
+                    subprocess_runner=subprocess_runner,
+                )
+                ledger_p = CheckpointLedger(cache_root / "runs" / engine_tag / "checkpoint_ledger.jsonl")
+                if all(is_pod_completed_and_harvested(ledger_p, p) for p in PILOT_PODS):
+                    gate_lock = assert_pilot_gate_g_locked(cache_root, ledger_p)
+                    _atomic_write_json(gate_lock_file, gate_lock)
+                    for wid, rec in workers.items():
+                        if wid != "p0_bootstrap" and rec.get("public_ip") and rec.get("state") in ("RUNNING", "WAITING_GATE_G"):
+                            try:
+                                _run_ssh(
+                                    str(rec["public_ip"]),
+                                    infra.ssh_private_key_path,
+                                    f"cat > {PHASE1_REMOTE_CACHE_DIR}/logs/gate_g_locked.json",
+                                    input_text=gate_lock_file.read_text(encoding="utf-8"),
+                                    subprocess_runner=subprocess_runner,
+                                )
+                            except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                                actions.append(
+                                    f"warn_gate_g_broadcast_ssh_failed:{wid}:{redact_secret_text(str(exc))[:200]}"
+                                )
+                    state["gate_g_locked"] = True
+                    actions.append("gate_g_locked_and_broadcast")
+                    save_phase1_state(state_path, state)
 
     # 5. Global Plane 2A once all P1..P10b are COMPLETED && HARVESTED AND all Wave-1 workers (including w12..w17 SoC) finished
     all_wave1_done = all(

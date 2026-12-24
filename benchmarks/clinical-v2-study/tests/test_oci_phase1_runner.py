@@ -3717,6 +3717,411 @@ def test_core_wave1_preemption_recovery_decoupled_from_215_spawn_cutoff_until_22
     assert rep_240["workers"]["w04_p6"] == "STOPPED_BUDGET_GUARD"
 
 
+def test_poll_remote_worker_status_and_ledger_pulls_handle_ssh_timeouts_and_oserror(
+    phase1_tmp_dir: Path,
+) -> None:
+    """
+    Regression for 2026-12-24T05:11:44Z supervisor crash (`subprocess.TimeoutExpired` in
+    `_poll_remote_worker_status` after 30s SSH blip to `w01_pilot`):
+    1) `_poll_remote_worker_status` returns `None` on `subprocess.TimeoutExpired`, `OSError`,
+       or non-zero SSH exit code, and parses valid dict JSON on `rc == 0`.
+    2) `_pull_and_merge_worker_checkpoint_ledger` and `_pull_and_merge_worker_upload_ledger`
+       degrade safely to `0` on `TimeoutExpired`/`OSError`/`rc != 0` during running ticks
+       (`strict_ssh=False` default), while raising `RuntimeError` under `strict_ssh=True`
+       (mandatory pre-unmount pull) on SSH transport failures without falsely failing when
+       SSH succeeds (`rc == 0`) with an empty/absent remote file.
+    """
+    from lib.oci_phase1_runner import (
+        _poll_remote_worker_status,
+        _pull_and_merge_worker_checkpoint_ledger,
+        _pull_and_merge_worker_upload_ledger,
+    )
+
+    ssh_identity_path = phase1_tmp_dir / "oci_vm_ed25519"
+    ssh_identity_path.write_text("dummy\n", encoding="utf-8")
+
+    def _raise_timeout(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=float(kw.get("timeout") or 30.0))
+
+    def _raise_oserror(_cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    def _rc255(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 255, stdout='{"state": "COMPLETED"}', stderr="ssh: connect timed out")
+
+    # 1. _poll_remote_worker_status
+    assert _poll_remote_worker_status("129.146.248.102", ssh_identity_path, subprocess_runner=_raise_timeout) is None
+    assert _poll_remote_worker_status("129.146.248.102", ssh_identity_path, subprocess_runner=_raise_oserror) is None
+    assert _poll_remote_worker_status("129.146.248.102", ssh_identity_path, subprocess_runner=_rc255) is None
+    assert _poll_remote_worker_status(
+        "129.146.248.102",
+        ssh_identity_path,
+        subprocess_runner=lambda cmd, **_kw: _ok_proc('{"state": "RUNNING", "detail": "plane1_P2"}'),
+    ) == {"state": "RUNNING", "detail": "plane1_P2"}
+
+    # 2. _pull_and_merge_worker_checkpoint_ledger & _pull_and_merge_worker_upload_ledger
+    engine_tag = "v1.3.x-baseline"
+    for runner_fn in (_raise_timeout, _raise_oserror, _rc255):
+        assert (
+            _pull_and_merge_worker_checkpoint_ledger(
+                "129.146.248.102",
+                ssh_identity_path,
+                "w01_pilot",
+                phase1_tmp_dir,
+                engine_tag,
+                subprocess_runner=runner_fn,
+            )
+            == 0
+        )
+        assert (
+            _pull_and_merge_worker_upload_ledger(
+                "129.146.248.102",
+                ssh_identity_path,
+                "w01_pilot",
+                phase1_tmp_dir,
+                sync_to_head=False,
+                subprocess_runner=runner_fn,
+            )
+            == 0
+        )
+        with pytest.raises(RuntimeError, match="checkpoint_ledger.jsonl"):
+            _pull_and_merge_worker_checkpoint_ledger(
+                "129.146.248.102",
+                ssh_identity_path,
+                "w01_pilot",
+                phase1_tmp_dir,
+                engine_tag,
+                strict_ssh=True,
+                subprocess_runner=runner_fn,
+            )
+        with pytest.raises(RuntimeError, match="drive_upload_ledger.jsonl"):
+            _pull_and_merge_worker_upload_ledger(
+                "129.146.248.102",
+                ssh_identity_path,
+                "w01_pilot",
+                phase1_tmp_dir,
+                sync_to_head=False,
+                strict_ssh=True,
+                subprocess_runner=runner_fn,
+            )
+
+    # Empty remote file over clean SSH (`rc == 0`, `stdout == ""`) succeeds with `0` even under strict_ssh=True
+    assert (
+        _pull_and_merge_worker_checkpoint_ledger(
+            "129.146.248.102",
+            ssh_identity_path,
+            "w01_pilot",
+            phase1_tmp_dir,
+            engine_tag,
+            strict_ssh=True,
+            subprocess_runner=lambda cmd, **_kw: _ok_proc(""),
+        )
+        == 0
+    )
+    assert (
+        _pull_and_merge_worker_upload_ledger(
+            "129.146.248.102",
+            ssh_identity_path,
+            "w01_pilot",
+            phase1_tmp_dir,
+            sync_to_head=False,
+            strict_ssh=True,
+            subprocess_runner=lambda cmd, **_kw: _ok_proc(""),
+        )
+        == 0
+    )
+
+
+def test_supervise_phase1_once_continues_tick_and_protects_pre_unmount_ledgers_on_ssh_timeouts(
+    phase1_tmp_dir: Path,
+) -> None:
+    """
+    End-to-end multi-worker tick resilience & pre-unmount ledger protection:
+    - Tick 1:
+      * `w01_pilot` (first worker) raises `subprocess.TimeoutExpired` in `_poll_remote_worker_status` ->
+        stays `RUNNING` (never treated as COMPLETED/FAILED/TERMINATED/DEADMAN_EXPIRED; cached
+        `remote_status` preserved).
+      * `w01b_p3` (second worker) is STILL evaluated in the same tick and auto-downgrades `20 -> 0 VPU`
+        on `plane1_P3`.
+      * `w12_soc_colo829_ilmn` (third worker, `COMPLETED` + `drive_archived=True`) hits
+        `subprocess.TimeoutExpired` on mandatory pre-unmount `checkpoint_ledger.jsonl` pull ->
+        defers handoff BEFORE unmount/terminate/`bv volume delete` (`deferred_completion_handoff:...`).
+      * `w03_p5` (fourth worker, after `w12`) is STILL evaluated in the same tick and auto-downgrades
+        `20 -> 0 VPU` on `plane1_P5`.
+    - Tick 2:
+      * `w01_pilot` raises `OSError` in `_poll_remote_worker_status` -> stays `RUNNING`.
+      * `w12_soc_colo829_ilmn` succeeds on `checkpoint_ledger.jsonl` but hits `OSError` on mandatory
+        pre-unmount `drive_upload_ledger.jsonl` pull -> again defers BEFORE unmount/terminate/volume-delete.
+    - Tick 3 (SSH blips resolved):
+      * `w01_pilot` polls `plane1_P2` and auto-downgrades `20 -> 0 VPU`.
+      * `w12_soc_colo829_ilmn` pulls both ledgers, clears `last_handoff_warning`, unmounts `$CACHE`,
+        deletes its volume, and transitions to `HANDED_OFF` with zero lost ledger rows.
+    """
+    from lib.drive_archive import RollingUploadLedger
+    from lib.oci_always_free_drain import CoordinatedUploadLedger
+    from lib.oci_phase1_runner import load_phase1_state
+
+    infra = _make_infra(phase1_tmp_dir)
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_ssh_blip.jsonl", max_budget_usd=240.0)
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.heada1",
+                "availability_domain": "JkfB:PHX-AD-1",
+                "shape": "VM.Standard.A1.Flex",
+                "public_ip": "144.24.2.245",
+                "private_ip": "10.42.1.60",
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "state": "COMPLETED", "pods": ["P0"]},
+                "w01_pilot": {
+                    "worker_id": "w01_pilot",
+                    "wave": 1,
+                    "pods": ["P2"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w01vm",
+                    "volume_ocid": "ocid1.volume.oc1.phx.w01vol",
+                    "attachment_ocid": "ocid1.att.oc1.phx.w01att",
+                    "availability_domain": "JkfB:PHX-AD-1",
+                    "public_ip": "129.146.248.102",
+                    "private_ip": "10.42.1.102",
+                    "volume_gbs": 1250,
+                    "volume_vpus_per_gb": 20,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                    "remote_status": {"state": "RUNNING", "detail": "plane0_and_plane1_P2"},
+                },
+                "w01b_p3": {
+                    "worker_id": "w01b_p3",
+                    "wave": 1,
+                    "pods": ["P3"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w01bvm",
+                    "volume_ocid": "ocid1.volume.oc1.phx.w01bvol",
+                    "attachment_ocid": "ocid1.att.oc1.phx.w01batt",
+                    "availability_domain": "JkfB:PHX-AD-1",
+                    "public_ip": "161.153.77.15",
+                    "private_ip": "10.42.1.15",
+                    "volume_gbs": 950,
+                    "volume_vpus_per_gb": 20,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+                "w12_soc_colo829_ilmn": {
+                    "worker_id": "w12_soc_colo829_ilmn",
+                    "wave": 1,
+                    "pods": ["P6a"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w12vm",
+                    "volume_ocid": "ocid1.volume.oc1.phx.w12vol",
+                    "attachment_ocid": "ocid1.att.oc1.phx.w12att",
+                    "availability_domain": "JkfB:PHX-AD-2",
+                    "public_ip": "144.24.9.12",
+                    "private_ip": "10.42.1.12",
+                    "volume_gbs": 350,
+                    "volume_vpus_per_gb": 0,
+                    "hourly_usd": 0.15,
+                    "launched_epoch": 50.0,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+                "w03_p5": {
+                    "worker_id": "w03_p5",
+                    "wave": 1,
+                    "pods": ["P5"],
+                    "instance_ocid": "ocid1.instance.oc1.phx.w03vm",
+                    "volume_ocid": "ocid1.volume.oc1.phx.w03vol",
+                    "attachment_ocid": "ocid1.att.oc1.phx.w03att",
+                    "availability_domain": "JkfB:PHX-AD-1",
+                    "public_ip": "161.153.77.35",
+                    "private_ip": "10.42.1.35",
+                    "volume_gbs": 1600,
+                    "volume_vpus_per_gb": 20,
+                    "state": "RUNNING",
+                    "preemptible": True,
+                },
+            },
+        },
+    )
+
+    terminated_ocids: list[str] = []
+    deleted_vols: list[str] = []
+    vpu_updates: list[tuple[str, int]] = []
+    unmount_calls: list[str] = []
+    tick_phase = {"n": 1}
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance launch" in joined:
+            raise AssertionError(f"Must not launch new VMs at max_parallel_spot_workers=4: {joined}")
+        if "compute instance list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance terminate" in joined:
+            iid = cmd[cmd.index("--instance-id") + 1]
+            terminated_ocids.append(iid)
+            return _ok_proc(json.dumps({"data": {}}))
+        if "compute instance get" in joined:
+            iid = cmd[cmd.index("--instance-id") + 1]
+            lc = "TERMINATED" if iid in terminated_ocids else "RUNNING"
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": lc}}))
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
+        if "bv volume delete" in joined:
+            vid = cmd[cmd.index("--volume-id") + 1]
+            deleted_vols.append(vid)
+            return _ok_proc(json.dumps({"data": {}}))
+        if "bv volume update" in joined:
+            vid = cmd[cmd.index("--volume-id") + 1]
+            vpu = int(cmd[cmd.index("--vpus-per-gb") + 1])
+            vpu_updates.append((vid, vpu))
+            return _ok_proc(json.dumps({"data": {"id": vid, "vpus-per-gb": vpu}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    import time as _time
+
+    upload_ts = round(_time.time() - 30.0, 3)
+    w12_upload_line = (
+        json.dumps(
+            {
+                "timestamp": upload_ts,
+                "item_id": "RUN:v1.3.x-baseline:w12",
+                "remote_path": "vardictrust_gdrive:clinical-v2-study/runs/v1.3.x-baseline",
+                "bytes_uploaded": 1_250_000_000,
+                "tier": 1,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    w12_ckpt_line = (
+        json.dumps({"task_id": "w12_soc_colo829_ilmn:Arm_SoC", "phase": "P6a", "status": "DONE"}, sort_keys=True)
+        + "\n"
+    )
+
+    def _fake_subproc(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        cur_tick = tick_phase["n"]
+        if "UNMOUNT_OK:" in joined:
+            unmount_calls.append(joined)
+            return _ok_proc("UNMOUNT_OK\n")
+        if "phase1_worker_status.json" in joined:
+            if "ubuntu@129.146.248.102" in joined:
+                if cur_tick == 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=float(kw.get("timeout") or 30.0))
+                if cur_tick == 2:
+                    raise OSError(113, "No route to host")
+                return _ok_proc(json.dumps({"state": "RUNNING", "detail": "plane1_P2"}))
+            if "ubuntu@161.153.77.15" in joined:
+                return _ok_proc(json.dumps({"state": "RUNNING", "detail": "plane1_P3"}))
+            if "ubuntu@144.24.9.12" in joined:
+                return _ok_proc(json.dumps({"state": "COMPLETED", "drive_archived": True}))
+            if "ubuntu@161.153.77.35" in joined:
+                return _ok_proc(json.dumps({"state": "RUNNING", "detail": "plane1_P5"}))
+        if cmd and cmd[0] == "ssh" and "checkpoint_ledger.jsonl" in joined and "ubuntu@144.24.9.12" in joined:
+            if cur_tick == 1:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=float(kw.get("timeout") or 60.0))
+            return _ok_proc(w12_ckpt_line)
+        if cmd and cmd[0] == "ssh" and "drive_upload_ledger.jsonl" in joined and "ubuntu@144.24.9.12" in joined:
+            if cur_tick == 2:
+                raise ConnectionResetError(104, "Connection reset by peer")
+            return _ok_proc(w12_upload_line)
+        return _ok_proc("OK\n")
+
+    oci_runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+
+    # Tick 1: w01_pilot poll TimeoutExpired + w12 checkpoint ledger TimeoutExpired;
+    #         w01b_p3 and w03_p5 STILL processed in the same tick!
+    rep1 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=oci_runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=4,
+        subprocess_runner=_fake_subproc,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep1["ok"] is True
+    assert "auto_downgraded_plane1_0vpu:w01b_p3:plane1_P3" in rep1["actions"]
+    assert "auto_downgraded_plane1_0vpu:w03_p5:plane1_P5" in rep1["actions"]
+    assert any(a.startswith("deferred_completion_handoff:w12_soc_colo829_ilmn:") for a in rep1["actions"])
+    assert set(vpu_updates) == {
+        ("ocid1.volume.oc1.phx.w01bvol", 0),
+        ("ocid1.volume.oc1.phx.w03vol", 0),
+    }
+    assert unmount_calls == []
+    assert terminated_ocids == []
+    assert deleted_vols == []
+    st1 = load_phase1_state(state_p)
+    assert st1["workers"]["w01_pilot"]["state"] == "RUNNING"
+    assert st1["workers"]["w01_pilot"]["volume_vpus_per_gb"] == 20
+    assert st1["workers"]["w01_pilot"]["remote_status"] == {"state": "RUNNING", "detail": "plane0_and_plane1_P2"}
+    assert st1["workers"]["w12_soc_colo829_ilmn"]["state"] == "RUNNING"
+    assert "checkpoint_ledger.jsonl" in st1["workers"]["w12_soc_colo829_ilmn"]["last_handoff_warning"]
+
+    # Tick 2: w01_pilot poll OSError + w12 upload ledger OSError -> still zero unmount/termination/volume-delete!
+    vpu_updates.clear()
+    tick_phase["n"] = 2
+    rep2 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=oci_runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=4,
+        subprocess_runner=_fake_subproc,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 200.0,
+    )
+    assert rep2["ok"] is True
+    assert any(a.startswith("deferred_completion_handoff:w12_soc_colo829_ilmn:") for a in rep2["actions"])
+    assert unmount_calls == []
+    assert terminated_ocids == []
+    assert deleted_vols == []
+    st2 = load_phase1_state(state_p)
+    assert st2["workers"]["w01_pilot"]["state"] == "RUNNING"
+    assert st2["workers"]["w12_soc_colo829_ilmn"]["state"] == "RUNNING"
+    assert "drive_upload_ledger.jsonl" in st2["workers"]["w12_soc_colo829_ilmn"]["last_handoff_warning"]
+
+    # Tick 3: SSH blips clear -> w01_pilot auto-downgrades 20->0 VPU & w12 hands off with all ledgers intact!
+    tick_phase["n"] = 3
+    rep3 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=oci_runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=4,
+        subprocess_runner=_fake_subproc,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 300.0,
+    )
+    assert rep3["ok"] is True
+    assert "auto_downgraded_plane1_0vpu:w01_pilot:plane1_P2" in rep3["actions"]
+    assert "handed_off_direct_drive_and_deleted_vol:w12_soc_colo829_ilmn" in rep3["actions"]
+    assert vpu_updates == [("ocid1.volume.oc1.phx.w01vol", 0)]
+    assert len(unmount_calls) == 1
+    assert terminated_ocids == ["ocid1.instance.oc1.phx.w12vm"]
+    assert deleted_vols == ["ocid1.volume.oc1.phx.w12vol"]
+
+    st3 = load_phase1_state(state_p)
+    assert st3["workers"]["w01_pilot"]["state"] == "RUNNING"
+    assert st3["workers"]["w01_pilot"]["volume_vpus_per_gb"] == 0
+    assert st3["workers"]["w12_soc_colo829_ilmn"]["state"] == "HANDED_OFF"
+    assert "last_handoff_warning" not in st3["workers"]["w12_soc_colo829_ilmn"]
+    w12_ckpt_saved = phase1_tmp_dir / "logs" / "worker_ledgers" / "w12_soc_colo829_ilmn.checkpoint_ledger.jsonl"
+    assert w12_ckpt_saved.is_file() and "w12_soc_colo829_ilmn:Arm_SoC" in w12_ckpt_saved.read_text(encoding="utf-8")
+    assert RollingUploadLedger(phase1_tmp_dir / "drive_upload_ledger.jsonl").uploaded_bytes_in_window() == 1_250_000_000
+    assert CoordinatedUploadLedger(phase1_tmp_dir / "logs" / "oci_upload_ledger.jsonl").local_uploaded_bytes() == 1_250_000_000
+
+
+
 
 
 
