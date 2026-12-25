@@ -163,6 +163,7 @@ fn parse_field(stdout: &str, key: &str) -> u64 {
 
 #[test]
 fn cram_tls_peak_bounded_at_16_threads() {
+    assert_validated_child_path_invariants();
     let root = scratch_root();
     if !data_present(&root) {
         eprintln!(
@@ -187,8 +188,7 @@ fn cram_tls_peak_bounded_at_16_threads() {
     );
 }
 
-#[test]
-fn validated_child_path_allows_symlinked_scratch_and_rejects_traversal() {
+fn assert_validated_child_path_invariants() {
     use std::os::unix::fs::symlink;
 
     let worktree = tempfile::tempdir().expect("worktree tempdir");
