@@ -27,9 +27,11 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,12 +46,97 @@ LOCK_STALE_S = 600
 TMP_GC_S = 86400
 ENV_KEYS = {"java": ("AF_THR", "LC_ALL", "LANG"), "cpp": ("AF_THR", "CPP_CHUNK", "LC_ALL", "LANG")}
 EVENTS_LIVE = ("MISS", "CORRUPT", "REGEN", "FAIL", "REFUSED", "UNSTABLE", "PINFAIL")
+_LEAF_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_ABS_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:[\\/])[^\x00-\x1f\x7f]+$")
+_CONTAINER_IMAGE_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,126}[A-Za-z0-9])?(?::[0-9]{1,5})?/)?"
+    r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?"
+    r"(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?"
+    r"(?:@sha256:[0-9a-f]{64})?$"
+)
+_FORBIDDEN_ROOTS = ("/etc", "/proc", "/sys", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin")
+
+
+def _validate_leaf(name, label="name"):
+    if not isinstance(name, str) or not name or name in (".", "..") or "\x00" in name:
+        raise ValueError(f"golden_store: invalid {label}: {name!r}")
+    m = _LEAF_RE.fullmatch(name)
+    if not m:
+        raise ValueError(f"golden_store: invalid {label}: {name!r}")
+    return m.group(0)
+
+
+def _validate_container_image(raw):
+    if not isinstance(raw, str) or not raw or len(raw) > 512 or ".." in raw or "\x00" in raw:
+        raise ValueError(f"golden_store: invalid ORACLE_CONTAINER_IMAGE: {raw!r}")
+    m = _CONTAINER_IMAGE_RE.fullmatch(raw)
+    if not m:
+        raise ValueError(f"golden_store: invalid ORACLE_CONTAINER_IMAGE: {raw!r}")
+    return m.group(0)
+
+
+def _is_forbidden_path(real_path):
+    for forbidden in _FORBIDDEN_ROOTS:
+        for root in (forbidden, os.path.realpath(forbidden)):
+            root_clean = root.rstrip(os.path.sep)
+            if root_clean and (
+                real_path == root_clean
+                or real_path.startswith(root_clean + os.path.sep)
+            ):
+                return True
+    return False
+
+
+def _sanitize_path(raw, label="path", allow_dir=True):
+    raw_str = os.fspath(raw)
+    if (
+        not isinstance(raw_str, str)
+        or not raw_str
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str)
+    ):
+        raise ValueError(f"golden_store: invalid {label}: {raw!r}")
+    real = os.path.realpath(raw_str)
+    parent_real = os.path.realpath(os.path.dirname(real))
+    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
+        raise ValueError(f"golden_store: invalid {label}: {raw!r}")
+    if real == parent_real or ".." in pathlib.PurePath(real).parts:
+        raise ValueError(f"golden_store: root or traversal path rejected for {label}: {real!r}")
+    if _is_forbidden_path(real):
+        raise ValueError(f"golden_store: forbidden system path for {label}: {real!r}")
+    m = _SAFE_ABS_PATH_RE.fullmatch(real)
+    if not m:
+        raise ValueError(f"golden_store: unsafe characters in {label}: {real!r}")
+    clean = m.group(0)
+    if not allow_dir and os.path.isdir(clean):
+        raise ValueError(f"golden_store: {label} must not be a directory: {clean!r}")
+    return pathlib.Path(clean)
+
+
+def _safe_child(base, *parts):
+    base_real = os.path.realpath(os.fspath(base))
+    cleaned = [_validate_leaf(str(p), "path component") for p in parts]
+    lexical = os.path.normpath(os.path.join(base_real, *cleaned))
+    candidate = os.path.realpath(lexical)
+    try:
+        in_base = (
+            os.path.commonpath([base_real, lexical]) == base_real
+            and os.path.commonpath([base_real, candidate]) == base_real
+        )
+    except ValueError:
+        in_base = False
+    if not in_base or lexical == base_real or candidate == base_real:
+        raise ValueError(f"golden_store: path escapes base {base_real}: {parts!r}")
+    m = _SAFE_ABS_PATH_RE.fullmatch(lexical)
+    if not m:
+        raise ValueError(f"golden_store: unsafe child path: {lexical!r}")
+    return pathlib.Path(m.group(0))
 
 
 def store_dir():
     env = os.environ.get("GOLDEN_STORE_DIR")
     if env:
-        return pathlib.Path(env)
+        return _sanitize_path(env, "GOLDEN_STORE_DIR", allow_dir=True)
     local = ROOT / "scratch" / "golden-store"
     if local.is_dir():
         return local
@@ -78,12 +165,21 @@ def now_utc():
 
 
 def atomic_write(path, data):
-    path = pathlib.Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    target = _sanitize_path(path, "write target", allow_dir=False)
+    target_real = os.fspath(target)
+    parent_real = os.path.dirname(target_real)
+    _validate_leaf(os.path.basename(target_real), "filename")
+    if os.path.commonpath([parent_real, target_real]) != parent_real or target_real == parent_real:
+        raise ValueError(f"golden_store: write target escapes parent: {path!r}")
+    os.makedirs(parent_real, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent_real, prefix=".tmp-")
+    tmp_real = os.path.realpath(tmp)
+    if os.path.commonpath([parent_real, tmp_real]) != parent_real:
+        os.close(fd)
+        raise ValueError(f"golden_store: temp file escaped directory: {tmp_real!r}")
     with os.fdopen(fd, "wb") as f:
         f.write(data)
-    os.replace(tmp, path)
+    os.replace(tmp_real, target_real)
 
 
 # --- input identity -------------------------------------------------------------
@@ -100,13 +196,15 @@ def _hash(path):
 def _store_lock():
     d = store_dir()
     d.mkdir(parents=True, exist_ok=True)
-    lock = d / ".shacache.lock"
+    lock = _safe_child(d, ".shacache.lock")
     deadline = time.time() + LOCK_STALE_S
     while True:
         try:
             os.mkdir(lock)
             break
         except FileExistsError:
+            if lock.is_symlink():
+                raise ValueError(f"golden_store: refusing symlink lock: {lock}")
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
                     shutil.rmtree(lock, ignore_errors=True)
@@ -131,7 +229,7 @@ def sha256_file(path):
     if p.name.startswith("tmp.") and str(p).startswith("/tmp/"):
         return _hash(p)
     st = p.stat()
-    cache = store_dir() / ".shacache.json"
+    cache = _safe_child(store_dir(), ".shacache.json")
     k = f"{p}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}"
     if os.environ.get("GOLDEN_REHASH") != "1":
         try:
@@ -206,8 +304,8 @@ def cell_key(kind, inputs, args, wrapper="-", literal=(), host_platform=None):
     if plat != "Linux-x86_64":
         ident["platform"] = plat
         if kind == "java" and os.environ.get("ORACLE_CONTAINER") == "1":
-            ident["container_image"] = os.environ.get(
-                "ORACLE_CONTAINER_IMAGE", "vardict-oracle:linux-amd64"
+            ident["container_image"] = _validate_container_image(
+                os.environ.get("ORACLE_CONTAINER_IMAGE", "vardict-oracle:linux-amd64")
             )
     blob = json.dumps(ident, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(blob).hexdigest()[:16], ident
@@ -227,7 +325,8 @@ def _sigs(inputs):
 # --- manifest + artifacts ---------------------------------------------------------
 
 def cell_dir(key):
-    return store_dir() / "cells" / key
+    safe_key = _validate_leaf(str(key), "cell key")
+    return _safe_child(store_dir(), "cells", safe_key)
 
 
 @contextlib.contextmanager
@@ -235,13 +334,15 @@ def _cell_lock(key):
     """mkdir-based lock (atomic, stdlib, portable); a lock older than LOCK_STALE_S is a dead holder."""
     d = cell_dir(key)
     d.mkdir(parents=True, exist_ok=True)
-    lock = d / ".lock"
+    lock = _safe_child(d, ".lock")
     deadline = time.time() + LOCK_STALE_S
     while True:
         try:
             os.mkdir(lock)
             break
         except FileExistsError:
+            if lock.is_symlink():
+                raise ValueError(f"golden_store: refusing symlink lock: {lock}")
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
                     shutil.rmtree(lock, ignore_errors=True)
@@ -258,7 +359,7 @@ def _cell_lock(key):
 
 
 def load_manifest(key):
-    p = cell_dir(key) / "manifest.json"
+    p = _safe_child(cell_dir(key), "manifest.json")
     if not p.exists():
         return {"key": key, "entries": []}
     try:
@@ -285,7 +386,13 @@ def _r_sizeof_longdouble(sysname, machine):
     conda = shutil.which("conda") if (is_real_host and not has_test_seam) else None
     rscript = shutil.which("Rscript") if is_real_host else None
     container = os.environ.get("ORACLE_CONTAINER") == "1"
-    image = os.environ.get("ORACLE_CONTAINER_IMAGE", "vardict-oracle:linux-amd64") if container else ""
+    image = (
+        _validate_container_image(
+            os.environ.get("ORACLE_CONTAINER_IMAGE", "vardict-oracle:linux-amd64")
+        )
+        if container
+        else ""
+    )
     key = (sysname, machine, conda, rscript, container, image)
     if key in _R_LONGDOUBLE_CACHE:
         return _R_LONGDOUBLE_CACHE[key]
@@ -293,14 +400,21 @@ def _r_sizeof_longdouble(sysname, machine):
     if is_real_host:
         cmds = []
         if container and (sysname, machine) != ("Linux", "x86_64") and shutil.which("docker"):
-            cmds.append(["docker", "run", "--rm", "--platform", "linux/amd64", image, "Rscript", "-e", "cat(.Machine$sizeof.longdouble)"])
+            m_img = _CONTAINER_IMAGE_RE.fullmatch(image)
+            if m_img and ".." not in image:
+                cmds.append([
+                    "docker", "run", "--rm", "--platform", "linux/amd64",
+                    m_img.group(0), "Rscript", "-e", "cat(.Machine$sizeof.longdouble)",
+                ])
         if conda and os.environ.get("CONDA_DEFAULT_ENV") != "vardict-oracle":
             cmds.append([conda, "run", "--no-capture-output", "-n", "vardict-oracle", "Rscript", "-e", "cat(.Machine$sizeof.longdouble)"])
         if rscript:
             cmds.append([rscript, "-e", "cat(.Machine$sizeof.longdouble)"])
         for cmd in cmds:
             try:
-                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
+                out = subprocess.check_output(
+                    cmd, stderr=subprocess.DEVNULL, text=True, timeout=5, shell=False
+                ).strip()
                 val = int(out.splitlines()[-1].strip())
                 break
             except Exception:
@@ -348,8 +462,9 @@ def _store_file(src, dest_dir, name):
     raw = pathlib.Path(src).stat().st_size
     sha = _hash(src)
     gz = raw >= GZ_MIN_BYTES
-    fname = name + (".gz" if gz else "")
-    with open(src, "rb") as fi, open(dest_dir / fname, "wb") as fo:
+    fname = _validate_leaf(name + (".gz" if gz else ""), "artifact filename")
+    dest_path = _safe_child(dest_dir, fname)
+    with open(src, "rb") as fi, open(dest_path, "wb") as fo:
         if gz:
             with gzip.GzipFile(filename="", mode="wb", fileobj=fo, mtime=0) as z:
                 shutil.copyfileobj(fi, z, 1 << 20)
@@ -364,16 +479,17 @@ def _restore_file(entry_dir, rec, dest=None):
     opener = gzip.open if rec["gz"] else open
     fo = None
     try:
+        art_path = _safe_child(entry_dir, _validate_leaf(rec["file"], "artifact filename"))
         if dest is not None:
             dest = pathlib.Path(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             fo = open(dest, "wb")
-        with opener(entry_dir / rec["file"], "rb") as fi:
+        with opener(art_path, "rb") as fi:
             for chunk in iter(lambda: fi.read(1 << 20), b""):
                 h.update(chunk)
                 if fo:
                     fo.write(chunk)
-    except (OSError, EOFError, zlib.error):
+    except (OSError, EOFError, zlib.error, ValueError):
         return False
     finally:
         if fo:
@@ -386,15 +502,18 @@ def put(key, ident, label, kind, files, time_file, rc=0):
         d = cell_dir(key)
         m = load_manifest(key)
         n = len(m["entries"])
-        tmp = d / f".tmp-{os.getpid()}"
+        tmp = _safe_child(d, f".tmp-{os.getpid()}")
+        entry_dst = _safe_child(d, str(n))
+        if tmp.is_symlink() or entry_dst.is_symlink():
+            raise ValueError(f"golden_store: refusing symlink destination in cell {key}")
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
         try:
             arts = {role: _store_file(path, tmp, role) for role, path in files.items()}
             if time_file and pathlib.Path(time_file).is_file() and os.path.getsize(time_file) > 0:
                 arts["time"] = _store_file(time_file, tmp, "time")
-            shutil.rmtree(d / str(n), ignore_errors=True)
-            os.replace(tmp, d / str(n))
+            shutil.rmtree(entry_dst, ignore_errors=True)
+            os.replace(tmp, entry_dst)
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -408,12 +527,32 @@ def put(key, ident, label, kind, files, time_file, rc=0):
             entry["rc"] = rc
         m["entries"].append(entry)
         m["key"] = key
-        atomic_write(d / "manifest.json", json.dumps(m, indent=1, sort_keys=True).encode())
+        atomic_write(_safe_child(d, "manifest.json"), json.dumps(m, indent=1, sort_keys=True).encode())
+        d_real = os.path.realpath(os.fspath(d))
         for t in d.glob(".tmp-*"):  # leftovers of killed runs
             try:
-                if time.time() - t.stat().st_mtime > TMP_GC_S:
-                    shutil.rmtree(t, ignore_errors=True)
-            except OSError:
+                if t.is_symlink():
+                    continue
+                t_leaf = _validate_leaf(t.name, "temp dir")
+                t_lex = os.path.normpath(os.path.join(d_real, t_leaf))
+                t_real = os.path.realpath(t_lex)
+                if (
+                    os.path.commonpath([d_real, t_lex]) != d_real
+                    or os.path.commonpath([d_real, t_real]) != d_real
+                    or t_lex == d_real
+                    or t_real == d_real
+                ):
+                    continue
+                m_t = _SAFE_ABS_PATH_RE.fullmatch(t_lex)
+                if not m_t:
+                    continue
+                t_clean = m_t.group(0)
+                st = os.lstat(t_clean)
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                if time.time() - st.st_mtime > TMP_GC_S:
+                    shutil.rmtree(t_clean, ignore_errors=True)
+            except (OSError, ValueError):
                 pass
 
 
@@ -421,7 +560,8 @@ def log_event(event, kind, key, label):
     sd = store_dir()
     sd.mkdir(parents=True, exist_ok=True)
     fields = [now_utc(), os.environ.get("GOLDEN_RUN_ID", "-"), event, kind, key, label or "-"]
-    with open(sd / "stats.log", "a") as f:
+    log_path = _safe_child(sd, "stats.log")
+    with open(log_path, "a") as f:
         f.write("\t".join(fields) + "\n")
 
 
@@ -474,9 +614,10 @@ def _run_live(cmd, stdout_path, err_path, time_path):
 def _replay(key, got, out, err_out, time_out):
     """'hit' | 'corrupt' | 'host' (a time file from another host is never replayed)."""
     idx, e = got
-    ed = cell_dir(key) / str(idx)
+    ed = _safe_child(cell_dir(key), str(idx))
     arts = e["artifacts"]
-    if time_out and "time" in arts and not _host_matches(e.get("host", {})):
+    safe_time_out = _sanitize_path(time_out, "GOLDEN_TIME_OUT", allow_dir=False) if time_out else None
+    if safe_time_out and "time" in arts and not _host_matches(e.get("host", {})):
         return "host"
     with tempfile.TemporaryDirectory() as td:
         td = pathlib.Path(td)
@@ -491,11 +632,11 @@ def _replay(key, got, out, err_out, time_out):
         else:
             _stream(td / "err", sys.stderr.buffer)
             sys.stderr.flush()
-        if time_out:
+        if safe_time_out:
             if "time" in arts:
-                shutil.copyfile(td / "time", time_out)
+                shutil.copyfile(td / "time", safe_time_out)
             else:
-                pathlib.Path(time_out).unlink(missing_ok=True)
+                safe_time_out.unlink(missing_ok=True)
     return "hit"
 
 
@@ -552,7 +693,8 @@ def _pin(m, kind, label, key, ident, out, ef, tf, rc, corrupt, sigs, inputs, pin
 def run_cached(kind, label, inputs, key_args, cmd, out, err_out=None, capture_stdout=False,
                wrapper="-", literal=(), pin_cpp_exit=False):
     m = mode()
-    time_out = os.environ.get("GOLDEN_TIME_OUT")
+    raw_time_out = os.environ.get("GOLDEN_TIME_OUT")
+    time_out = _sanitize_path(raw_time_out, "GOLDEN_TIME_OUT", allow_dir=False) if raw_time_out else None
     if time_out and not os.path.exists(TIME_BIN):
         sys.exit(f"golden_store: GOLDEN_TIME_OUT needs {TIME_BIN}")
     key = ident = None
@@ -631,7 +773,8 @@ def cmd_raw(args):
 def cmd_verify(args):
     quiet = "--quiet" in args
     bad, n = [], 0
-    for mf in sorted((store_dir() / "cells").glob("*/manifest.json")):
+    cells_dir = _safe_child(store_dir(), "cells")
+    for mf in sorted(cells_dir.glob("*/manifest.json")):
         key = mf.parent.name
         try:
             got = live_entry(key)
@@ -643,7 +786,7 @@ def cmd_verify(args):
         idx, e = got
         n += 1
         for role, rec in e["artifacts"].items():
-            if not _restore_file(mf.parent / str(idx), rec):
+            if not _restore_file(_safe_child(mf.parent, str(idx)), rec):
                 bad.append(f"{key} ({e.get('label')}): artifact '{role}' fails its sha256")
     for line in bad:
         print(f"golden_store: CORRUPT {line}", file=sys.stderr)
@@ -669,7 +812,7 @@ def cmd_stats(args):
             sys.exit("golden_store: stats [--run ID] [--min-hit RATIO] [--json]")
     hit = live = 0
     events = []
-    log = store_dir() / "stats.log"
+    log = _safe_child(store_dir(), "stats.log")
     for line in (log.read_text().splitlines() if log.exists() else []):
         f = line.split("\t")
         if len(f) != 6 or (run and f[1] != run):
@@ -691,7 +834,8 @@ def cmd_stats(args):
 
 
 def cmd_list(args):
-    for mf in sorted((store_dir() / "cells").glob("*/manifest.json")):
+    cells_dir = _safe_child(store_dir(), "cells")
+    for mf in sorted(cells_dir.glob("*/manifest.json")):
         m = load_manifest(mf.parent.name)
         last = m["entries"][-1] if m["entries"] else {}
         label = next((e.get("label") for e in reversed(m["entries"]) if e.get("label")), "-")
@@ -704,14 +848,15 @@ def cmd_list(args):
 def cmd_tombstone(args):
     if len(args) < 2:
         sys.exit("golden_store: tombstone KEY REASON")
-    key, reason = args[0], " ".join(args[1:])
-    if not (cell_dir(key) / "manifest.json").exists():
+    key, reason = _validate_leaf(args[0], "cell key"), " ".join(args[1:])
+    mf = _safe_child(cell_dir(key), "manifest.json")
+    if not mf.exists():
         print(f"golden_store: unknown cell key {key}", file=sys.stderr)
         return 1
     with _cell_lock(key):
         m = load_manifest(key)
         m["entries"].append({"tombstone": True, "reason": reason, "date_utc": now_utc()})
-        atomic_write(cell_dir(key) / "manifest.json", json.dumps(m, indent=1, sort_keys=True).encode())
+        atomic_write(mf, json.dumps(m, indent=1, sort_keys=True).encode())
     return 0
 
 

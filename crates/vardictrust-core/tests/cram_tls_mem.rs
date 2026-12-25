@@ -28,6 +28,33 @@ fn scratch_root() -> PathBuf {
         .unwrap_or_else(workspace_root)
 }
 
+fn validated_child_path(root: &Path, rel: &str) -> PathBuf {
+    let root_canon = std::fs::canonicalize(root).expect("canonicalize scratch root");
+    let rel_path = Path::new(rel);
+    assert!(
+        !rel_path.is_absolute()
+            && rel_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "relative path must not contain traversal components: {rel}"
+    );
+    let rel_parent = rel_path.parent().expect("relative path must have parent");
+    let file_name = rel_path
+        .file_name()
+        .expect("relative path must have file name");
+    let parent_canon =
+        std::fs::canonicalize(root_canon.join(rel_parent)).expect("canonicalize parent dir");
+    let lexical = parent_canon.join(file_name);
+    let candidate = std::fs::canonicalize(&lexical).expect("canonicalize path");
+    assert!(
+        lexical.starts_with(&parent_canon) && candidate.starts_with(&parent_canon),
+        "path escapes parent directory: {} -> {}",
+        lexical.display(),
+        candidate.display()
+    );
+    lexical
+}
+
 fn data_present(root: &Path) -> bool {
     root.join("scratch/g4/hg008/HG008-T.slice.cram").exists()
         && root
@@ -76,12 +103,12 @@ fn cram_tls_engine_child() {
         return;
     }
     let root = scratch_root();
-    let cram = root.join("scratch/g4/hg008/HG008-T.slice.cram");
-    let reference = root.join("scratch/g4/ref/giabv3/GRCh38_GIABv3.fa");
+    let cram = validated_child_path(&root, "scratch/g4/hg008/HG008-T.slice.cram");
+    let reference = validated_child_path(&root, "scratch/g4/ref/giabv3/GRCh38_GIABv3.fa");
     let dir = tempfile::tempdir().expect("tempdir");
     let bed = dir.path().join("tiles.bed");
-    let engine_bed =
-        std::fs::read_to_string(root.join("scratch/g4/hg008/engine.bed")).expect("read engine.bed");
+    let engine_bed_path = validated_child_path(&root, "scratch/g4/hg008/engine.bed");
+    let engine_bed = std::fs::read_to_string(&engine_bed_path).expect("read engine.bed");
     let subset: String = engine_bed
         .lines()
         .take(TILES)
@@ -114,8 +141,7 @@ fn cram_tls_engine_child() {
 }
 
 fn run_child() -> std::process::Output {
-    let exe = std::env::current_exe().expect("current test exe");
-    Command::new(exe)
+    Command::new("/proc/self/exe")
         .arg("cram_tls_engine_child")
         .arg("--exact")
         .arg("--nocapture")
@@ -137,6 +163,7 @@ fn parse_field(stdout: &str, key: &str) -> u64 {
 
 #[test]
 fn cram_tls_peak_bounded_at_16_threads() {
+    assert_validated_child_path_invariants();
     let root = scratch_root();
     if !data_present(&root) {
         eprintln!(
@@ -158,5 +185,60 @@ fn cram_tls_peak_bounded_at_16_threads() {
         peak < PEAK_KB_CAP,
         "engine VmHWM {peak} KiB at -th 16 exceeds the {PEAK_KB_CAP} KiB cap \
          (unbounded CRAM TLS measured 1,186,864 KiB): {stdout}"
+    );
+}
+
+fn assert_validated_child_path_invariants() {
+    use std::os::unix::fs::symlink;
+
+    let worktree = tempfile::tempdir().expect("worktree tempdir");
+    let external = tempfile::tempdir().expect("external scratch tempdir");
+    let ext_hg008 = external.path().join("g4/hg008");
+    std::fs::create_dir_all(&ext_hg008).expect("create external hg008 dir");
+    let ext_bed = ext_hg008.join("engine.bed");
+    std::fs::write(&ext_bed, "chr1\t0\t10\treg1\n").expect("write external engine.bed");
+
+    // Symlink worktree/scratch -> external (typical git worktree layout)
+    symlink(external.path(), worktree.path().join("scratch")).expect("symlink scratch");
+    let resolved = validated_child_path(worktree.path(), "scratch/g4/hg008/engine.bed");
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(&ext_bed).expect("canonicalize ext_bed")
+    );
+
+    // Symlinked leaf alias within the same parent dir must preserve the alias filename so
+    // companion index discovery (.cram.crai / .fa.fai) looks beside the alias.
+    let target_cram = ext_hg008.join("real_target.cram");
+    std::fs::write(&target_cram, b"CRAM").expect("write target cram");
+    let alias_cram = ext_hg008.join("HG008-T.slice.cram");
+    symlink(&target_cram, &alias_cram).expect("symlink alias cram");
+    let resolved_alias =
+        validated_child_path(worktree.path(), "scratch/g4/hg008/HG008-T.slice.cram");
+    assert_eq!(
+        resolved_alias,
+        std::fs::canonicalize(&ext_hg008)
+            .expect("canonicalize ext_hg008")
+            .join("HG008-T.slice.cram")
+    );
+
+    // Leaf symlink escaping parent directory must be rejected
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside_dir.path().join("escaped.cram");
+    std::fs::write(&outside_file, b"OUTSIDE").expect("write outside file");
+    symlink(&outside_file, ext_hg008.join("escape.cram")).expect("symlink escape cram");
+    let escaped = std::panic::catch_unwind(|| {
+        validated_child_path(worktree.path(), "scratch/g4/hg008/escape.cram")
+    });
+    assert!(
+        escaped.is_err(),
+        "validated_child_path must reject leaf symlink escaping parent directory"
+    );
+
+    // Traversal components must still be rejected
+    let traversal =
+        std::panic::catch_unwind(|| validated_child_path(worktree.path(), "scratch/../escape.bed"));
+    assert!(
+        traversal.is_err(),
+        "validated_child_path must reject .. traversal components"
     );
 }

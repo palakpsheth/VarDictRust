@@ -9222,7 +9222,8 @@ mod tests {
             use std::num::NonZeroUsize;
 
             let pid = std::process::id();
-            let bam_path = std::env::temp_dir().join(format!("vr_sv_delta_log_{pid}.bam"));
+            let dir = tempfile::tempdir().unwrap();
+            let bam_path = dir.path().join("vr_sv_delta_log.bam");
             let bai_path = bam_path.with_extension("bam.bai");
             let header = noodles::sam::Header::builder()
                 .add_reference_sequence(
@@ -9412,9 +9413,6 @@ mod tests {
                 .take_new_key_log()
                 .is_empty());
             assert!(err_data.insertion_variants.take_new_key_log().is_empty());
-
-            let _ = std::fs::remove_file(&bam_path);
-            let _ = std::fs::remove_file(&bai_path);
         }
     }
 
@@ -9439,8 +9437,8 @@ mod tests {
         use std::num::NonZeroUsize;
 
         let chr = "chr1";
-        let pid = std::process::id();
-        let bam_path = std::env::temp_dir().join(format!("vr_sv_splice_{pid}.bam"));
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path = dir.path().join("vr_sv_splice.bam");
         let bai_path = bam_path.with_extension("bam.bai");
         let header = noodles::sam::Header::builder()
             .add_reference_sequence(
@@ -9582,9 +9580,6 @@ mod tests {
             Some(&[1]),
             "merged mate-window spliceCount must not double"
         );
-
-        let _ = std::fs::remove_file(&bam_path);
-        let _ = std::fs::remove_file(&bai_path);
     }
 
     #[test]

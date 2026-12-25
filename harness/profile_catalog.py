@@ -294,6 +294,16 @@ def heap_section(d, min_pct):
 _hinted = False
 
 
+def _safe_child(base_dir, leaf):
+    if not leaf or "\x00" in leaf or "/" in leaf or "\\" in leaf or leaf in (".", ".."):
+        raise ValueError("profile_catalog: unsafe filename component: %r" % (leaf,))
+    base_real = os.path.realpath(base_dir)
+    cand_real = os.path.realpath(os.path.join(base_real, leaf))
+    if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+        raise ValueError("profile_catalog: path %r escapes %r" % (cand_real, base_real))
+    return cand_real
+
+
 def render_dhat_svgs(d):
     global _hinted
     exe = shutil.which("inferno-flamegraph")
@@ -303,18 +313,20 @@ def render_dhat_svgs(d):
                              "(cargo install inferno --locked)\n")
             _hinted = True
         return
+    d_real = os.path.realpath(d)
     for kind, count in (("bytes", "bytes"), ("blocks", "blocks")):
-        src = os.path.join(d, "dhat-%s-collapsed.txt" % kind)
-        dst = os.path.join(d, "dhat-%s.svg" % kind)
+        src = _safe_child(d_real, "dhat-%s-collapsed.txt" % kind)
+        dst = _safe_child(d_real, "dhat-%s.svg" % kind)
         if not os.path.exists(src):
             continue
         with open(src) as i, open(dst, "w") as o:
-            r = subprocess.run([exe, "--title", "dhat %s (%s)" % (kind, os.path.basename(os.path.abspath(d))),
+            r = subprocess.run([exe, "--title", "dhat %s (%s)" % (kind, os.path.basename(d_real)),
                                 "--countname", count], stdin=i, stdout=o, stderr=subprocess.PIPE)
         if r.returncode != 0:
             sys.stderr.write("profile_catalog: inferno-flamegraph failed for %s: %s\n" %
                              (src, r.stderr.decode("utf-8", "replace").strip()))
-            os.remove(dst)
+            if os.path.commonpath([d_real, dst]) == d_real:
+                os.remove(dst)
 
 
 def main():
@@ -325,14 +337,24 @@ def main():
     ap.add_argument("--strict", action="store_true",
                     help="exit 1 if any profile file was unreadable (default: warn, keep the partial catalog, exit 0)")
     a = ap.parse_args()
-    out_dir = os.path.dirname(os.path.abspath(a.out))
+    if not a.out or "\x00" in a.out:
+        raise ValueError("profile_catalog: invalid output path")
+    out_path = os.path.realpath(a.out)
+    out_dir = os.path.realpath(os.path.dirname(out_path))
+    if os.path.commonpath([out_dir, out_path]) != out_dir or out_path == out_dir:
+        raise ValueError("profile_catalog: output path escapes parent directory")
     unreadable = 0
     doc = ["# Profile catalog", "",
            "Attribution: innermost `vardictrust_core::` frame (fallback `vardictrust::`); rows under %g%% are "
            "folded into `other`." % a.min_pct, ""]
-    for d in a.dirs:
-        rel = os.path.relpath(os.path.abspath(d), out_dir)
-        label = rel if rel != "." else os.path.basename(os.path.abspath(d))
+    for raw_d in a.dirs:
+        if not raw_d or "\x00" in raw_d:
+            raise ValueError("profile_catalog: invalid cell directory")
+        d = os.path.realpath(raw_d)
+        if not os.path.isdir(d):
+            raise FileNotFoundError("profile_catalog: cell directory not found: %s" % d)
+        rel = os.path.relpath(d, out_dir)
+        label = rel if rel != "." else os.path.basename(d)
         doc += ["## " + label, ""]
         sections = []
         for name, fn, src in (("CPU", cpu_section, "cpu-collapsed.txt"), ("dhat", dhat_section, "dhat-heap.json"),
@@ -356,7 +378,7 @@ def main():
         if svgs:
             doc += ["### Flamegraphs", ""]
             doc += ["- [%s](%s)" % (f, os.path.normpath(os.path.join(rel, f))) for f in svgs] + [""]
-    with open(a.out, "w") as fh:
+    with open(out_path, "w") as fh:
         fh.write("\n".join(doc))
     if unreadable and a.strict:
         sys.exit(1)

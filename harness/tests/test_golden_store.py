@@ -573,6 +573,144 @@ class TestWrappers(StoreCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("LABEL REF BAM BED OUT", r.stderr)
 
+    def test_security_hardening_rejects_traversal_and_bad_container_image(self):
+        for bad_img in (
+            "",
+            "--privileged",
+            "vardict-oracle:tag;id",
+            "vardict-oracle:tag bad",
+            "org/../evil:latest",
+            "vardict-oracle\x00:latest",
+            "ghcr.io//img:tag",
+            "ghcr.io/-evil/img:tag",
+            "ghcr.io/.hidden/img:tag",
+            "a:5000/b:6000/img:tag",
+            "a" * 513,
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject image {bad_img!r}"):
+                gs._validate_container_image(bad_img)
+
+        long_valid_img = (
+            "registry.example.com:5000/"
+            + "org/" * 30
+            + "vardict-oracle:"
+            + "v" * 120
+            + "@sha256:"
+            + "b" * 64
+        )
+        self.assertGreater(len(long_valid_img), 256)
+        self.assertLessEqual(len(long_valid_img), 512)
+        for good_img in (
+            "a:1",
+            "r",
+            "vardict-oracle:linux-amd64",
+            "vardict-oracle:sha256-a",
+            "ghcr.io/org/vardict-oracle:1.8.3",
+            "localhost:5000/org/img:v1@sha256:" + "a" * 64,
+            long_valid_img,
+        ):
+            self.assertEqual(gs._validate_container_image(good_img), good_img)
+
+        for bad_key in ("", ".", "..", "../escape", "a/b", "key\x00x"):
+            with self.assertRaises(ValueError, msg=f"Should reject key {bad_key!r}"):
+                gs.cell_dir(bad_key)
+
+        for bad_child in ("..", "../escape", "sub/file", "a\x00b"):
+            with self.assertRaises(ValueError, msg=f"Should reject child {bad_child!r}"):
+                gs._safe_child(self.tmp, bad_child)
+
+        for bad_path in ("/etc/passwd", "/tmp/a\x00b", "/tmp/a\nb", "/"):
+            with self.assertRaises(ValueError, msg=f"Should reject path {bad_path!r}"):
+                gs._sanitize_path(bad_path, "test")
+
+        # Parent-relative ../ paths and Unicode/punctuation dirs must be accepted
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        sibling = self.tmp / "sibling-store"
+        sibling.mkdir()
+        fancy = self.tmp / "josé_store (1) [v2] #1"
+        fancy.mkdir()
+        orig_cwd = os.getcwd()
+        os.chdir(sub)
+        self.addCleanup(os.chdir, orig_cwd)
+        self.assertEqual(
+            gs._sanitize_path("../sibling-store", "GOLDEN_STORE_DIR"),
+            pathlib.Path(os.path.realpath(sibling)),
+        )
+        self.assertEqual(
+            gs._sanitize_path(str(fancy), "GOLDEN_STORE_DIR"),
+            pathlib.Path(os.path.realpath(fancy)),
+        )
+        self.assertEqual(
+            gs._safe_child(fancy, "manifest.json"),
+            pathlib.Path(os.path.realpath(fancy / "manifest.json")),
+        )
+
+        # Symlinked relative store dir pointing to a valid external tempdir must still work
+        ext_target = pathlib.Path(tempfile.mkdtemp(prefix="gs-ext-"))
+        self.addCleanup(shutil.rmtree, ext_target, ignore_errors=True)
+        link_path = self.tmp / "linked-store"
+        link_path.symlink_to(ext_target)
+        os.chdir(self.tmp)
+        resolved = gs._sanitize_path("linked-store", "GOLDEN_STORE_DIR")
+        self.assertEqual(resolved, pathlib.Path(os.path.realpath(ext_target)))
+
+        # _safe_child must return lexical child path (not symlink target) and _cell_lock / put
+        # must never delete a retained entry through a .lock or .tmp-* symlink.
+        cell_key = "deadbeefcafebabe"
+        cdir = gs.cell_dir(cell_key)
+        entry0 = cdir / "0"
+        entry0.mkdir(parents=True)
+        artifact = entry0 / "out"
+        artifact.write_bytes(b"retained-oracle-artifact")
+        stale_ts = time.time() - (gs.TMP_GC_S + 3600)
+        os.utime(entry0, (stale_ts, stale_ts))
+
+        lock_link = cdir / ".lock"
+        lock_link.symlink_to(entry0)
+        cdir_real = pathlib.Path(os.path.realpath(cdir))
+        self.assertEqual(gs._safe_child(cdir, ".lock"), cdir_real / ".lock")
+        with self.assertRaises(ValueError):
+            with gs._cell_lock(cell_key):
+                pass
+        self.assertTrue(artifact.is_file(), ".lock symlink must not delete retained entry 0")
+        lock_link.unlink()
+
+        tmp_link = cdir / ".tmp-999999"
+        tmp_link.symlink_to(entry0)
+        real_stale_tmp = cdir / ".tmp-888888"
+        real_stale_tmp.mkdir()
+        (real_stale_tmp / "leftover").write_bytes(b"stale")
+        os.utime(real_stale_tmp, (stale_ts, stale_ts))
+
+        src_out = self.write("new_out.txt", b"new-payload")
+        ident = {
+            "pin": "vardict-java=1.8.3",
+            "env_pin": "0" * 64,
+            "wrapper": "-",
+            "inputs": [],
+            "argv": [],
+            "env": {},
+        }
+        gs.put(cell_key, ident, "lbl", "java", {"out": str(src_out)}, None)
+        self.assertTrue(artifact.is_file(), ".tmp-* symlink must not delete retained entry 0")
+        self.assertTrue(tmp_link.is_symlink(), ".tmp-* symlink should be skipped untouched")
+        self.assertFalse(real_stale_tmp.exists(), "real stale .tmp-* directory should still be GC'd")
+
+        # Canonicalized _FORBIDDEN_ROOTS must reject both symlinked root and canonical target (macOS /etc -> /private/etc)
+        private_etc = self.tmp / "private_etc"
+        private_etc.mkdir()
+        (private_etc / "passwd").write_text("root:x:0:0\n", encoding="utf-8")
+        sym_etc = self.tmp / "sym_etc"
+        sym_etc.symlink_to(private_etc)
+        orig_forbidden = gs._FORBIDDEN_ROOTS
+        self.addCleanup(setattr, gs, "_FORBIDDEN_ROOTS", orig_forbidden)
+        gs._FORBIDDEN_ROOTS = (str(sym_etc),)
+        with self.assertRaises(ValueError):
+            gs._sanitize_path(str(sym_etc / "passwd"), "test")
+        with self.assertRaises(ValueError):
+            gs._sanitize_path(str(private_etc / "passwd"), "test")
+
 
 if __name__ == "__main__":
     unittest.main()

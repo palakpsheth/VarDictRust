@@ -20,6 +20,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import pathlib
 import re
 import sys
@@ -173,6 +174,8 @@ def load_tier2_metrics(ev_dir: pathlib.Path, name: str) -> dict[str, object]:
 
 
 def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
+    root_real = os.path.realpath(os.fspath(repo_root))
+    repo_root = pathlib.Path(root_real)
     ev_dir = repo_root / "benchmarks" / "evidence"
     json_files = sorted(ev_dir.glob("*.json"))
     if len(json_files) != 16:
@@ -795,10 +798,33 @@ def sync_docs(repo_root: pathlib.Path, check: bool = False) -> int:
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import toml_lite
 
-    cargo_data = toml_lite.load_path(repo_root / "Cargo.toml")
+    cargo_real = os.path.realpath(os.path.join(root_real, "Cargo.toml"))
+    if os.path.commonpath([root_real, cargo_real]) != root_real:
+        print(
+            f"ERROR: Cargo.toml path escapes repository root: {cargo_real}",
+            file=sys.stderr,
+        )
+        return 1
+    cargo_data = toml_lite.load_path(cargo_real)
     ver = ((cargo_data.get("workspace") or {}).get("package") or {}).get("version")
-    if isinstance(ver, str) and ver:
-        pr_doc = repo_root / "docs" / "release" / f"v{ver}-pr.md"
+    if (
+        isinstance(ver, str)
+        and ver
+        and "\x00" not in ver
+        and "/" not in ver
+        and "\\" not in ver
+        and ".." not in ver
+    ):
+        pr_doc_real = os.path.realpath(
+            os.path.join(root_real, "docs", "release", f"v{ver}-pr.md")
+        )
+        if os.path.commonpath([root_real, pr_doc_real]) != root_real:
+            print(
+                f"ERROR: release PR doc path escapes repository root: {pr_doc_real}",
+                file=sys.stderr,
+            )
+            return 1
+        pr_doc = pathlib.Path(pr_doc_real)
         if pr_doc.is_file():
             pr_label = f"docs/release/v{ver}-pr.md"
             orig_text = pr_doc.read_text(encoding="utf-8")
@@ -1238,10 +1264,15 @@ def main() -> int:
         help="Check whether documentation surfaces are in sync without writing changes (exits 1 if out of sync)",
     )
     args = parser.parse_args()
-    rc = sync_docs(args.repo_root, check=args.check)
+    raw_root = os.fspath(args.repo_root)
+    if not raw_root or "\x00" in raw_root:
+        print(f"ERROR: invalid --repo-root: {raw_root!r}", file=sys.stderr)
+        return 1
+    repo_root = pathlib.Path(os.path.realpath(raw_root))
+    rc = sync_docs(repo_root, check=args.check)
     if rc != 0:
         return rc
-    count_errors = sync_test_counts(args.repo_root, check=args.check)
+    count_errors = sync_test_counts(repo_root, check=args.check)
     if count_errors:
         for err in count_errors:
             print(f"ERROR: {err}", file=sys.stderr)

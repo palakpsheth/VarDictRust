@@ -4968,10 +4968,8 @@ mod tests {
     fn test_contig_lengths_come_from_fai_not_bam_header() {
         // issue #320: when the reference .fai exists, ##contig lengths come from
         // it — never from the BAM header or hardcoded defaults.
-        let dir =
-            std::env::temp_dir().join(format!("vardict-fai-contig-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fa = dir.join("ref.fa");
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("ref.fa");
         std::fs::write(&fa, ">chrFAI\nA\n").unwrap();
         // Distinctive .fai length vs a conflicting BAM-header length.
         // (Trailing cols are not realistic for this single-line fasta; the
@@ -4986,7 +4984,6 @@ mod tests {
         let header = String::from_utf8(buf).unwrap();
         assert!(header.contains("##contig=<ID=chrFAI,length=987654321>"));
         assert!(!header.contains("length=111"));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
