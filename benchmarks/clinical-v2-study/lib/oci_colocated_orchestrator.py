@@ -29,6 +29,7 @@ Responsibilities:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 from dataclasses import dataclass, field
 import gzip
@@ -45,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -4816,6 +4818,63 @@ def _harmonize_invocation_bed_argv(
     return argv
 
 
+_PLANE1_MAX_PARALLEL_SHARDS_ENV_VAR: str = "VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS"
+
+
+def _read_proc_memtotal_gib(meminfo_path: Path = Path("/proc/meminfo")) -> float:
+    """Read host `MemTotal` in GiB from `/proc/meminfo` (fallback `0.0` when unavailable)."""
+    try:
+        with open(meminfo_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        mem_kib = float(parts[1])
+                        if math.isfinite(mem_kib) and mem_kib > 0.0:
+                            return mem_kib / (1024.0 * 1024.0)
+                    break
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def _resolve_plane1_parallel_budget(
+    *,
+    cpu_count: int | None = None,
+    total_ram_gib: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, int]:
+    """
+    Resolve hardware-bounded concurrent Plane-1 shard/arm budget `(max_parallel_shards, per_shard_threads)`:
+    - Env override `VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS` (`int >= 1`, clamped `<= max(1, cpu_count)`).
+    - Default when unset: read `MemTotal` from `/proc/meminfo` when `total_ram_gib is None`
+      (fallback `0.0 -> 1`); `ram_cap = max(1, int((total_ram_gib - 16.0) // 20.0))`;
+      `cpu_cap = max(1, cpu_count // 6)`; `max_parallel = min(5, ram_cap, cpu_cap)`.
+    - `per_shard_threads = max(1, cpu_count // max_parallel)` if `max_parallel > 1` else `0`.
+    """
+    eff_cpu = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
+    eff_env = os.environ if env is None else env
+    raw_override = str(eff_env.get(_PLANE1_MAX_PARALLEL_SHARDS_ENV_VAR) or "").strip()
+
+    max_parallel: int | None = None
+    if raw_override:
+        try:
+            parsed = int(raw_override)
+            max_parallel = max(1, min(eff_cpu, parsed))
+        except ValueError:
+            max_parallel = None
+
+    if max_parallel is None:
+        raw_ram = _read_proc_memtotal_gib() if total_ram_gib is None else float(total_ram_gib)
+        eff_ram = raw_ram if (math.isfinite(raw_ram) and raw_ram > 0.0) else 0.0
+        ram_cap = max(1, int((eff_ram - 16.0) // 20.0))
+        cpu_cap = max(1, eff_cpu // 6)
+        max_parallel = min(5, ram_cap, cpu_cap)
+
+    per_shard_threads = max(1, eff_cpu // max_parallel) if max_parallel > 1 else 0
+    return max_parallel, per_shard_threads
+
+
 def run_pod_compute_and_harvest_live(
     plan: ColocatedPodExecutionPlan,
     *,
@@ -4831,6 +4890,7 @@ def run_pod_compute_and_harvest_live(
     vm_hourly_usd: float = 0.611,
     unseen_soc_mode: Literal["auto-canary", "full_autosome_oci", "stratum_320mb_oci"] | None = None,
     unseen_soc_canary_cutoff_usd: float | None = None,
+    plane1_max_parallel_shards: int | None = None,
 ) -> dict[str, Any]:
     """
     Concrete non-stub single-pod worker shared with `reproduce_study.sh`:
@@ -4851,6 +4911,12 @@ def run_pod_compute_and_harvest_live(
     """
     if compute_only and harvest_only:
         raise ValueError("compute_only and harvest_only cannot both be True")
+    if plane1_max_parallel_shards is not None and (
+        isinstance(plane1_max_parallel_shards, bool) or int(plane1_max_parallel_shards) < 1
+    ):
+        raise ValueError(
+            f"plane1_max_parallel_shards must be an int >= 1, got {plane1_max_parallel_shards!r}"
+        )
 
     eff_soc_mode = unseen_soc_mode if unseen_soc_mode is not None else plan.unseen_soc_mode
     if dry_run:
@@ -4874,6 +4940,15 @@ def run_pod_compute_and_harvest_live(
             "harvested_recorded": False,
         }
 
+    if plane1_max_parallel_shards is not None:
+        eff_cpu = max(1, int(os.cpu_count() or 1))
+        max_parallel = int(plane1_max_parallel_shards)
+        per_shard_threads = max(1, eff_cpu // max_parallel) if max_parallel > 1 else 0
+    elif arm_runner is not None:
+        max_parallel, per_shard_threads = 1, 0
+    else:
+        max_parallel, per_shard_threads = _resolve_plane1_parallel_budget()
+
     study_root, prestage_dir = resolve_cache_paths(plan.cache_dir)
     for d in (plan.run_root, plan.calls_dir, plan.stats_dir, plan.results_dir, plan.soc_dir, plan.goldens_out_dir):
         validate_media_backups_path(d, label="worker_output_dir").mkdir(parents=True, exist_ok=True)
@@ -4895,10 +4970,20 @@ def run_pod_compute_and_harvest_live(
     tool_env["PATH"] = os.pathsep.join(extra_bins + existing_path)
     eval_runner = eval_subprocess_runner or subprocess.run
 
+    arm_telemetry_lock = threading.Lock()
+    bed_harmonize_lock = threading.Lock()
     last_arm_stderr: dict[tuple[str, str, str | None], str] = {}
     arm_wall_sec: dict[tuple[str, str, str | None], float] = {}
 
-    def _default_arm_runner(inv: ArmInvocation) -> int:
+    def _get_arm_stderr(key: tuple[str, str, str | None]) -> str:
+        with arm_telemetry_lock:
+            return last_arm_stderr.get(key, "")
+
+    def _get_arm_wall_sec(key: tuple[str, str, str | None], default: float = 0.0) -> float:
+        with arm_telemetry_lock:
+            return arm_wall_sec.get(key, default)
+
+    def _try_resume_skip_default_arm(inv: ArmInvocation) -> int | None:
         if _is_arm_invocation_complete(inv):
             print(
                 f"[arm_runner] RESUME-SKIP complete arm={inv.arm_id} item={inv.item_id} shard={inv.contig}",
@@ -4914,14 +4999,22 @@ def run_pod_compute_and_harvest_live(
             return _SHARD_OOM_EXIT_CODE
         shard_timeout = _resolve_shard_timeout_sec(inv)
         was_timed_out, recorded_timeout = _read_recorded_shard_timeout_sec(inv)
+        if was_timed_out and _is_arm_invocation_timed_out(inv, effective_timeout_sec=shard_timeout):
+            print(
+                f"[arm_runner] RESUME-SKIP previously TIMED_OUT arm={inv.arm_id} item={inv.item_id} "
+                f"shard={inv.contig} timeout_sec={recorded_timeout} effective_timeout_sec={shard_timeout}",
+                flush=True,
+            )
+            return _SHARD_TIMEOUT_EXIT_CODE
+        return None
+
+    def _default_arm_runner(inv: ArmInvocation) -> int:
+        skip_rc = _try_resume_skip_default_arm(inv)
+        if skip_rc is not None:
+            return skip_rc
+        shard_timeout = _resolve_shard_timeout_sec(inv)
+        was_timed_out, recorded_timeout = _read_recorded_shard_timeout_sec(inv)
         if was_timed_out:
-            if _is_arm_invocation_timed_out(inv, effective_timeout_sec=shard_timeout):
-                print(
-                    f"[arm_runner] RESUME-SKIP previously TIMED_OUT arm={inv.arm_id} item={inv.item_id} "
-                    f"shard={inv.contig} timeout_sec={recorded_timeout} effective_timeout_sec={shard_timeout}",
-                    flush=True,
-                )
-                return _SHARD_TIMEOUT_EXIT_CODE
             print(
                 f"[arm_runner] RETRY previously TIMED_OUT arm={inv.arm_id} item={inv.item_id} "
                 f"shard={inv.contig} recorded_timeout_sec={recorded_timeout} effective_timeout_sec={shard_timeout}",
@@ -4942,21 +5035,36 @@ def run_pod_compute_and_harvest_live(
         if inv.arm_id == "Arm_SoC_clairs" and "--output_dir" in inv.argv:
             cs_wd = Path(inv.argv[inv.argv.index("--output_dir") + 1])
             _cleanup_clairs_work_dir(cs_wd, plan.soc_dir)
+        with bed_harmonize_lock:
+            eff_argv = _harmonize_invocation_bed_argv(inv, study_root=study_root)
+        has_explicit_threads = any(
+            tok in ("-th", "--threads") or str(tok).startswith("--threads=")
+            for tok in eff_argv
+        )
+        if (
+            per_shard_threads > 0
+            and inv.mode not in ("soc_unseen_oci", "soc_local", "soc_published")
+            and not has_explicit_threads
+        ):
+            run_env: Mapping[str, str] = {
+                **tool_env,
+                "RAYON_NUM_THREADS": str(per_shard_threads),
+            }
+        else:
+            run_env = tool_env
         t_arm0 = time.monotonic()
         try:
             run_kwargs: dict[str, Any] = {
-                "env": tool_env,
+                "env": run_env,
                 "capture_output": True,
                 "text": True,
                 "check": False,
             }
             if shard_timeout is not None:
                 run_kwargs["timeout"] = shard_timeout
-            eff_argv = _harmonize_invocation_bed_argv(inv, study_root=study_root)
             proc = subprocess.run(eff_argv, **run_kwargs)
         except subprocess.TimeoutExpired:
             elapsed = round(max(0.0, time.monotonic() - t_arm0), 3)
-            arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed
             for cand_partial in (inv.out_path, Path(f"{inv.out_path}.tmp"), Path(f"{inv.out_path}.tbi")):
                 try:
                     cand_partial.unlink(missing_ok=True)
@@ -4981,7 +5089,9 @@ def run_pod_compute_and_harvest_live(
             finally:
                 tmp_st.unlink(missing_ok=True)
             msg = f"exceeded per-shard timeout ({shard_timeout}s)"
-            last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = msg
+            with arm_telemetry_lock:
+                arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed
+                last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = msg
             print(
                 f"[arm_runner] TIMEOUT arm={inv.arm_id} item={inv.item_id} shard={inv.contig} "
                 f"timeout_sec={shard_timeout} wall_sec={elapsed}",
@@ -4990,13 +5100,14 @@ def run_pod_compute_and_harvest_live(
             )
             return _SHARD_TIMEOUT_EXIT_CODE
         elapsed = round(max(0.0, time.monotonic() - t_arm0), 3)
-        arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed
         rc = int(proc.returncode)
         if rc in _OOM_EXIT_CODES and not inv.expected_unsupported:
             _cleanup_oom_partial_outputs(inv)
             _write_oom_killed_stats_json(inv, exit_code=rc, wall_seconds=elapsed)
             msg = f"OOM-killed by OS (exit_code={rc})"
-            last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = msg
+            with arm_telemetry_lock:
+                arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed
+                last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = msg
             print(
                 f"[arm_runner] OOM_KILLED arm={inv.arm_id} item={inv.item_id} shard={inv.contig} "
                 f"rc={rc} wall_sec={elapsed}",
@@ -5006,13 +5117,18 @@ def run_pod_compute_and_harvest_live(
             return _SHARD_OOM_EXIT_CODE
         if rc != 0 and not inv.expected_unsupported:
             tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
-            last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = tail
+            with arm_telemetry_lock:
+                arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed
+                last_arm_stderr[(inv.arm_id, inv.item_id, inv.contig)] = tail
             print(
                 f"[arm_runner] FAILED arm={inv.arm_id} item={inv.item_id} shard={inv.contig} "
                 f"rc={rc} stderr={tail}",
                 file=sys.stderr,
                 flush=True,
             )
+        else:
+            with arm_telemetry_lock:
+                arm_wall_sec[(inv.arm_id, inv.item_id, inv.contig)] = elapsed
         return rc
 
     exec_fn = arm_runner or _default_arm_runner
@@ -5220,6 +5336,13 @@ def run_pod_compute_and_harvest_live(
         completed_arms_by_unit: dict[tuple[str, str, str], ArmInvocation] = {}
         completed_shards_by_unit_contig: dict[tuple[str, str, str, str], ArmInvocation] = {}
 
+        if max_parallel > 1:
+            print(
+                f"[compute-pod] PLANE1_PARALLEL_SHARDS pod={plan.pod_id} "
+                f"max_parallel={max_parallel} per_shard_threads={per_shard_threads}",
+                flush=True,
+            )
+
         def _is_dedup_shard_settled(sh_dst: ArmInvocation, sh_src: ArmInvocation) -> bool:
             if (
                 _is_arm_invocation_complete(sh_dst)
@@ -5234,236 +5357,274 @@ def run_pod_compute_and_harvest_live(
                     return True
             return False
 
-        for inv in ordered_plane1_invs:
-            dedup_parent_id = _extract_deduped_from_arm(inv.notes)
-            if dedup_parent_id is not None:
-                if inv.contig is not None:
-                    src_inv = completed_shards_by_unit_contig.get(
-                        (inv.dataset_id, inv.item_id, dedup_parent_id, inv.contig)
-                    )
-                else:
-                    src_inv = completed_arms_by_unit.get((inv.dataset_id, inv.item_id, dedup_parent_id))
-                if src_inv is not None:
-                    _materialize_deduped_arm_outputs(src_inv, inv)
-                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
-                    if inv.contig is not None:
-                        completed_shards_by_unit_contig[
-                            (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
-                        ] = inv
-                    continue
-                if not inv.argv:
-                    raise RuntimeError(
-                        f"Pod {plan.pod_id} Plane 1 deduped arm {inv.arm_id!r} ({inv.item_id}, shard={inv.contig}) "
-                        f"has empty argv without resolved dedup parent {dedup_parent_id!r}"
-                    )
+        def _resolve_shard_dedup_source(sh_cand: ArmInvocation) -> ArmInvocation | None:
+            if sh_cand.contig is None or not _is_vardictrust_dedup_eligible(sh_cand):
+                return None
+            sh_parent_id = _extract_deduped_from_arm(sh_cand.notes)
+            if sh_parent_id is not None:
+                return completed_shards_by_unit_contig.get(
+                    (sh_cand.dataset_id, sh_cand.item_id, sh_parent_id, sh_cand.contig)
+                )
+            return None
 
-            if inv.arm_id == "Arm_B2_cal":
-                b2_peer = completed_arms_by_unit.get((inv.dataset_id, inv.item_id, "Arm_B2"))
-                if b2_peer is not None and b2_peer.argv and _can_dedup_arm_b2_cal_from_b2(b2_peer, inv):
-                    _materialize_deduped_arm_outputs(b2_peer, inv)
-                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
-                    continue
-
-            if not inv.argv or inv.mode == "soc_published":
-                continue
-            if inv.contig_shards:
-                if arm_runner is None and _has_complete_premerged_without_full_shards_on_disk(inv):
+        def _finalize_settled_sharded_arm(
+            inv: ArmInvocation,
+            *,
+            inv_timed_out_contigs: Sequence[str],
+            inv_oom_killed_contigs: Sequence[str],
+            all_shards_preexisting: bool,
+        ) -> None:
+            if inv.expected_unsupported:
+                return
+            if (
+                inv_timed_out_contigs
+                and not inv_oom_killed_contigs
+                and len(inv_timed_out_contigs) >= len(inv.contig_shards)
+            ):
+                raise RuntimeError(
+                    f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) timed out on ALL "
+                    f"{len(inv.contig_shards)} shards ({list(inv_timed_out_contigs)})"
+                )
+            surviving_shard_vcfs = [sh.out_path for sh in inv.contig_shards if sh.out_path.is_file()]
+            if inv_oom_killed_contigs and not surviving_shard_vcfs:
+                _cleanup_oom_partial_outputs(inv)
+                if all_shards_preexisting and _is_arm_invocation_oom_killed(inv):
                     print(
-                        f"[arm_runner] RESUME-SKIP pre-merged complete arm={inv.arm_id} item={inv.item_id}",
+                        f"[arm_runner] RESUME-SKIP all-OOM arm={inv.arm_id} item={inv.item_id}",
                         flush=True,
                     )
-                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
-                    continue
-
-                def _resolve_shard_dedup_source(sh_cand: ArmInvocation) -> ArmInvocation | None:
-                    if sh_cand.contig is None or not _is_vardictrust_dedup_eligible(sh_cand):
-                        return None
-                    sh_parent_id = _extract_deduped_from_arm(sh_cand.notes)
-                    if sh_parent_id is not None:
-                        return completed_shards_by_unit_contig.get(
-                            (sh_cand.dataset_id, sh_cand.item_id, sh_parent_id, sh_cand.contig)
-                        )
-                    return None
-
-                all_shards_preexisting = (arm_runner is None) and all(
-                    (
-                        _is_dedup_shard_settled(sh, src_sh)
-                        if (src_sh := _resolve_shard_dedup_source(sh)) is not None
-                        else (
-                            _is_arm_invocation_complete(sh)
-                            or _is_arm_invocation_timed_out(sh)
-                            or _is_arm_invocation_oom_killed(sh)
-                        )
+                else:
+                    print(
+                        f"[arm_runner] ALL_SHARDS_OOM_SKIP_MERGE arm={inv.arm_id} item={inv.item_id} "
+                        f"oom_killed_shards={list(inv_oom_killed_contigs)}",
+                        file=sys.stderr,
+                        flush=True,
                     )
-                    for sh in inv.contig_shards
+                    _merge_wgs_shard_stats_json(
+                        inv.contig_shards,
+                        inv.stats_json_path,
+                        timed_out_shards=inv_timed_out_contigs,
+                        oom_killed_shards=inv_oom_killed_contigs,
+                        all_shards_oom=True,
+                    )
+            else:
+                newest_shard_mtime = max(
+                    (p.stat().st_mtime for p in surviving_shard_vcfs),
+                    default=0.0,
                 )
-                inv_timed_out_contigs: list[str] = []
-                inv_oom_killed_contigs: list[str] = []
-                for sh in inv.contig_shards:
-                    src_sh = _resolve_shard_dedup_source(sh)
-                    if src_sh is not None and src_sh.arm_id != sh.arm_id:
-                        _materialize_deduped_arm_outputs(src_sh, sh)
-                        if sh.contig is not None:
+                skip_merge = (
+                    all_shards_preexisting
+                    and _is_arm_invocation_complete(inv)
+                    and inv.out_path.stat().st_mtime >= newest_shard_mtime
+                )
+                if skip_merge:
+                    print(
+                        f"[arm_runner] RESUME-SKIP merge arm={inv.arm_id} item={inv.item_id}",
+                        flush=True,
+                    )
+                else:
+                    if inv.out_path.name.endswith((".vcf.gz", ".bgz")):
+                        _merge_wgs_shard_vcfs(
+                            inv.contig_shards, inv.out_path, env=tool_env, runner=eval_runner
+                        )
+                    _merge_wgs_shard_stats_json(
+                        inv.contig_shards,
+                        inv.stats_json_path,
+                        timed_out_shards=inv_timed_out_contigs,
+                        oom_killed_shards=inv_oom_killed_contigs,
+                    )
+            completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+
+        if max_parallel <= 1:
+            for inv in ordered_plane1_invs:
+                dedup_parent_id = _extract_deduped_from_arm(inv.notes)
+                if dedup_parent_id is not None:
+                    if inv.contig is not None:
+                        src_inv = completed_shards_by_unit_contig.get(
+                            (inv.dataset_id, inv.item_id, dedup_parent_id, inv.contig)
+                        )
+                    else:
+                        src_inv = completed_arms_by_unit.get((inv.dataset_id, inv.item_id, dedup_parent_id))
+                    if src_inv is not None:
+                        _materialize_deduped_arm_outputs(src_inv, inv)
+                        completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                        if inv.contig is not None:
+                            completed_shards_by_unit_contig[
+                                (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
+                            ] = inv
+                        continue
+                    if not inv.argv:
+                        raise RuntimeError(
+                            f"Pod {plan.pod_id} Plane 1 deduped arm {inv.arm_id!r} ({inv.item_id}, shard={inv.contig}) "
+                            f"has empty argv without resolved dedup parent {dedup_parent_id!r}"
+                        )
+
+                if inv.arm_id == "Arm_B2_cal":
+                    b2_peer = completed_arms_by_unit.get((inv.dataset_id, inv.item_id, "Arm_B2"))
+                    if b2_peer is not None and b2_peer.argv and _can_dedup_arm_b2_cal_from_b2(b2_peer, inv):
+                        _materialize_deduped_arm_outputs(b2_peer, inv)
+                        completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                        continue
+
+                if not inv.argv or inv.mode == "soc_published":
+                    continue
+                if inv.contig_shards:
+                    if arm_runner is None and _has_complete_premerged_without_full_shards_on_disk(inv):
+                        print(
+                            f"[arm_runner] RESUME-SKIP pre-merged complete arm={inv.arm_id} item={inv.item_id}",
+                            flush=True,
+                        )
+                        completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                        continue
+
+                    all_shards_preexisting = (arm_runner is None) and all(
+                        (
+                            _is_dedup_shard_settled(sh, src_sh)
+                            if (src_sh := _resolve_shard_dedup_source(sh)) is not None
+                            else (
+                                _is_arm_invocation_complete(sh)
+                                or _is_arm_invocation_timed_out(sh)
+                                or _is_arm_invocation_oom_killed(sh)
+                            )
+                        )
+                        for sh in inv.contig_shards
+                    )
+                    inv_timed_out_contigs: list[str] = []
+                    inv_oom_killed_contigs: list[str] = []
+                    for sh in inv.contig_shards:
+                        src_sh = _resolve_shard_dedup_source(sh)
+                        if src_sh is not None and src_sh.arm_id != sh.arm_id:
+                            _materialize_deduped_arm_outputs(src_sh, sh)
+                            if sh.contig is not None:
+                                completed_shards_by_unit_contig[
+                                    (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
+                                ] = sh
+                            if not src_sh.out_path.is_file():
+                                ctg_lbl = str(sh.contig or sh.item_id)
+                                if _read_recorded_shard_timeout_sec(src_sh)[0]:
+                                    inv_timed_out_contigs.append(ctg_lbl)
+                                    timed_out_shards_all.append(
+                                        {
+                                            "arm_id": sh.arm_id,
+                                            "dataset_id": sh.dataset_id,
+                                            "item_id": sh.item_id,
+                                            "contig": ctg_lbl,
+                                        }
+                                    )
+                                elif _is_arm_invocation_oom_killed(src_sh):
+                                    inv_oom_killed_contigs.append(ctg_lbl)
+                                    oom_killed_shards_all.append(
+                                        {
+                                            "arm_id": sh.arm_id,
+                                            "dataset_id": sh.dataset_id,
+                                            "item_id": sh.item_id,
+                                            "contig": ctg_lbl,
+                                            "exit_code": _SHARD_OOM_EXIT_CODE,
+                                        }
+                                    )
+                            continue
+                        if not sh.argv:
+                            raise RuntimeError(
+                                f"Pod {plan.pod_id} Plane 1 shard {sh.arm_id!r} ({sh.item_id}, shard={sh.contig}) "
+                                f"has empty argv without resolved dedup source ({sh.notes!r})"
+                            )
+
+                        rc = int(exec_fn(sh))
+                        executed_arms += 1
+                        if sh.expected_unsupported:
+                            continue
+                        if rc == _SHARD_TIMEOUT_EXIT_CODE:
+                            if sh.contig is not None and _is_vardictrust_dedup_eligible(sh):
+                                completed_shards_by_unit_contig[
+                                    (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
+                                ] = sh
+                            ctg_lbl = str(sh.contig or sh.item_id)
+                            inv_timed_out_contigs.append(ctg_lbl)
+                            timed_out_shards_all.append(
+                                {
+                                    "arm_id": sh.arm_id,
+                                    "dataset_id": sh.dataset_id,
+                                    "item_id": sh.item_id,
+                                    "contig": ctg_lbl,
+                                }
+                            )
+                            continue
+                        if rc in _OOM_EXIT_CODES:
+                            ctg_lbl = str(sh.contig or sh.item_id)
+                            inv_oom_killed_contigs.append(ctg_lbl)
+                            oom_killed_shards_all.append(
+                                {
+                                    "arm_id": sh.arm_id,
+                                    "dataset_id": sh.dataset_id,
+                                    "item_id": sh.item_id,
+                                    "contig": ctg_lbl,
+                                    "exit_code": rc,
+                                }
+                            )
+                            if not _is_arm_invocation_oom_killed(sh):
+                                _cleanup_oom_partial_outputs(sh)
+                                _write_oom_killed_stats_json(
+                                    sh,
+                                    exit_code=rc,
+                                    wall_seconds=_get_arm_wall_sec((sh.arm_id, sh.item_id, sh.contig), 0.0),
+                                )
+                            if sh.contig is not None and _is_vardictrust_dedup_eligible(sh):
+                                completed_shards_by_unit_contig[
+                                    (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
+                                ] = sh
+                            continue
+                        if rc != 0:
+                            err_tail = _get_arm_stderr((sh.arm_id, sh.item_id, sh.contig))
+                            err_suffix = f": {err_tail}" if err_tail else ""
+                            raise RuntimeError(
+                                f"Pod {plan.pod_id} Plane 1 arm {sh.arm_id!r} ({sh.item_id}, shard={sh.contig}) "
+                                f"failed with exit code {rc}{err_suffix}"
+                            )
+                        if sh.contig is not None and _is_vardictrust_dedup_eligible(sh):
                             completed_shards_by_unit_contig[
                                 (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
                             ] = sh
-                        if not src_sh.out_path.is_file():
-                            ctg_lbl = str(sh.contig or sh.item_id)
-                            if _read_recorded_shard_timeout_sec(src_sh)[0]:
-                                inv_timed_out_contigs.append(ctg_lbl)
-                                timed_out_shards_all.append(
-                                    {
-                                        "arm_id": sh.arm_id,
-                                        "dataset_id": sh.dataset_id,
-                                        "item_id": sh.item_id,
-                                        "contig": ctg_lbl,
-                                    }
-                                )
-                            elif _is_arm_invocation_oom_killed(src_sh):
-                                inv_oom_killed_contigs.append(ctg_lbl)
-                                oom_killed_shards_all.append(
-                                    {
-                                        "arm_id": sh.arm_id,
-                                        "dataset_id": sh.dataset_id,
-                                        "item_id": sh.item_id,
-                                        "contig": ctg_lbl,
-                                        "exit_code": _SHARD_OOM_EXIT_CODE,
-                                    }
-                                )
-                        continue
-                    if not sh.argv:
-                        raise RuntimeError(
-                            f"Pod {plan.pod_id} Plane 1 shard {sh.arm_id!r} ({sh.item_id}, shard={sh.contig}) "
-                            f"has empty argv without resolved dedup source ({sh.notes!r})"
-                        )
-
-                    rc = int(exec_fn(sh))
+                    _finalize_settled_sharded_arm(
+                        inv,
+                        inv_timed_out_contigs=inv_timed_out_contigs,
+                        inv_oom_killed_contigs=inv_oom_killed_contigs,
+                        all_shards_preexisting=all_shards_preexisting,
+                    )
+                else:
+                    rc = int(exec_fn(inv))
                     executed_arms += 1
-                    if sh.expected_unsupported:
-                        continue
-                    if sh.contig is not None and _is_vardictrust_dedup_eligible(sh):
-                        completed_shards_by_unit_contig[
-                            (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
-                        ] = sh
-                    if rc == _SHARD_TIMEOUT_EXIT_CODE:
-                        ctg_lbl = str(sh.contig or sh.item_id)
-                        inv_timed_out_contigs.append(ctg_lbl)
-                        timed_out_shards_all.append(
-                            {
-                                "arm_id": sh.arm_id,
-                                "dataset_id": sh.dataset_id,
-                                "item_id": sh.item_id,
-                                "contig": ctg_lbl,
-                            }
-                        )
+                    if inv.expected_unsupported:
                         continue
                     if rc in _OOM_EXIT_CODES:
-                        ctg_lbl = str(sh.contig or sh.item_id)
-                        inv_oom_killed_contigs.append(ctg_lbl)
                         oom_killed_shards_all.append(
                             {
-                                "arm_id": sh.arm_id,
-                                "dataset_id": sh.dataset_id,
-                                "item_id": sh.item_id,
-                                "contig": ctg_lbl,
+                                "arm_id": inv.arm_id,
+                                "dataset_id": inv.dataset_id,
+                                "item_id": inv.item_id,
+                                "contig": inv.contig,
                                 "exit_code": rc,
                             }
                         )
-                        if not _is_arm_invocation_oom_killed(sh):
-                            _cleanup_oom_partial_outputs(sh)
+                        if not _is_arm_invocation_oom_killed(inv):
+                            _cleanup_oom_partial_outputs(inv)
                             _write_oom_killed_stats_json(
-                                sh,
+                                inv,
                                 exit_code=rc,
-                                wall_seconds=arm_wall_sec.get((sh.arm_id, sh.item_id, sh.contig), 0.0),
+                                wall_seconds=_get_arm_wall_sec((inv.arm_id, inv.item_id, inv.contig), 0.0),
                             )
+                        if _is_vardictrust_dedup_eligible(inv):
+                            completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                            if inv.contig is not None:
+                                completed_shards_by_unit_contig[
+                                    (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
+                                ] = inv
                         continue
                     if rc != 0:
-                        err_tail = last_arm_stderr.get((sh.arm_id, sh.item_id, sh.contig), "")
+                        err_tail = _get_arm_stderr((inv.arm_id, inv.item_id, inv.contig))
                         err_suffix = f": {err_tail}" if err_tail else ""
                         raise RuntimeError(
-                            f"Pod {plan.pod_id} Plane 1 arm {sh.arm_id!r} ({sh.item_id}, shard={sh.contig}) "
+                            f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) "
                             f"failed with exit code {rc}{err_suffix}"
-                        )
-                if not inv.expected_unsupported:
-                    if (
-                        inv_timed_out_contigs
-                        and not inv_oom_killed_contigs
-                        and len(inv_timed_out_contigs) >= len(inv.contig_shards)
-                    ):
-                        raise RuntimeError(
-                            f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) timed out on ALL "
-                            f"{len(inv.contig_shards)} shards ({inv_timed_out_contigs})"
-                        )
-                    surviving_shard_vcfs = [sh.out_path for sh in inv.contig_shards if sh.out_path.is_file()]
-                    if inv_oom_killed_contigs and not surviving_shard_vcfs:
-                        _cleanup_oom_partial_outputs(inv)
-                        if all_shards_preexisting and _is_arm_invocation_oom_killed(inv):
-                            print(
-                                f"[arm_runner] RESUME-SKIP all-OOM arm={inv.arm_id} item={inv.item_id}",
-                                flush=True,
-                            )
-                        else:
-                            print(
-                                f"[arm_runner] ALL_SHARDS_OOM_SKIP_MERGE arm={inv.arm_id} item={inv.item_id} "
-                                f"oom_killed_shards={inv_oom_killed_contigs}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            _merge_wgs_shard_stats_json(
-                                inv.contig_shards,
-                                inv.stats_json_path,
-                                timed_out_shards=inv_timed_out_contigs,
-                                oom_killed_shards=inv_oom_killed_contigs,
-                                all_shards_oom=True,
-                            )
-                    else:
-                        newest_shard_mtime = max(
-                            (p.stat().st_mtime for p in surviving_shard_vcfs),
-                            default=0.0,
-                        )
-                        skip_merge = (
-                            all_shards_preexisting
-                            and _is_arm_invocation_complete(inv)
-                            and inv.out_path.stat().st_mtime >= newest_shard_mtime
-                        )
-                        if skip_merge:
-                            print(
-                                f"[arm_runner] RESUME-SKIP merge arm={inv.arm_id} item={inv.item_id}",
-                                flush=True,
-                            )
-                        else:
-                            if inv.out_path.name.endswith((".vcf.gz", ".bgz")):
-                                _merge_wgs_shard_vcfs(
-                                    inv.contig_shards, inv.out_path, env=tool_env, runner=eval_runner
-                                )
-                            _merge_wgs_shard_stats_json(
-                                inv.contig_shards,
-                                inv.stats_json_path,
-                                timed_out_shards=inv_timed_out_contigs,
-                                oom_killed_shards=inv_oom_killed_contigs,
-                            )
-                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
-            else:
-                rc = int(exec_fn(inv))
-                executed_arms += 1
-                if inv.expected_unsupported:
-                    continue
-                if rc in _OOM_EXIT_CODES:
-                    oom_killed_shards_all.append(
-                        {
-                            "arm_id": inv.arm_id,
-                            "dataset_id": inv.dataset_id,
-                            "item_id": inv.item_id,
-                            "contig": inv.contig,
-                            "exit_code": rc,
-                        }
-                    )
-                    if not _is_arm_invocation_oom_killed(inv):
-                        _cleanup_oom_partial_outputs(inv)
-                        _write_oom_killed_stats_json(
-                            inv,
-                            exit_code=rc,
-                            wall_seconds=arm_wall_sec.get((inv.arm_id, inv.item_id, inv.contig), 0.0),
                         )
                     if _is_vardictrust_dedup_eligible(inv):
                         completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
@@ -5471,20 +5632,428 @@ def run_pod_compute_and_harvest_live(
                             completed_shards_by_unit_contig[
                                 (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
                             ] = inv
-                    continue
+        elif ordered_plane1_invs:
+            n_invs = len(ordered_plane1_invs)
+            arm_idx_by_unit: dict[tuple[str, str, str], int] = {}
+            shard_loc_by_unit_contig: dict[tuple[str, str, str, str], tuple[int, int | None]] = {}
+            arm_parent_indices: dict[int, tuple[int, ...]] = {}
+            arm_contig_parent_loc: dict[int, tuple[int, int | None]] = {}
+            shard_parent_locs: dict[tuple[int, int], tuple[int, int | None]] = {}
+
+            for idx, inv in enumerate(ordered_plane1_invs):
+                dedup_parent_id = _extract_deduped_from_arm(inv.notes)
+                p_idxs: list[int] = []
+                if dedup_parent_id is not None:
+                    if inv.contig is not None:
+                        ploc = shard_loc_by_unit_contig.get(
+                            (inv.dataset_id, inv.item_id, dedup_parent_id, inv.contig)
+                        )
+                        if ploc is not None and ploc[0] != idx:
+                            arm_contig_parent_loc[idx] = ploc
+                        else:
+                            p_idx = arm_idx_by_unit.get((inv.dataset_id, inv.item_id, dedup_parent_id))
+                            if p_idx is not None and p_idx != idx:
+                                p_idxs.append(p_idx)
+                    else:
+                        p_idx = arm_idx_by_unit.get((inv.dataset_id, inv.item_id, dedup_parent_id))
+                        if p_idx is not None and p_idx != idx:
+                            p_idxs.append(p_idx)
+                if inv.arm_id == "Arm_B2_cal":
+                    b2_idx = arm_idx_by_unit.get((inv.dataset_id, inv.item_id, "Arm_B2"))
+                    if b2_idx is not None and b2_idx != idx and b2_idx not in p_idxs:
+                        p_idxs.append(b2_idx)
+                if p_idxs:
+                    arm_parent_indices[idx] = tuple(p_idxs)
+
+                for s_idx, sh in enumerate(inv.contig_shards):
+                    if sh.contig is not None and _is_vardictrust_dedup_eligible(sh):
+                        sh_parent_id = _extract_deduped_from_arm(sh.notes)
+                        if sh_parent_id is not None:
+                            ploc = shard_loc_by_unit_contig.get(
+                                (sh.dataset_id, sh.item_id, sh_parent_id, sh.contig)
+                            )
+                            if ploc is not None and ploc[0] != idx:
+                                shard_parent_locs[(idx, s_idx)] = ploc
+                            else:
+                                p_arm_idx = arm_idx_by_unit.get(
+                                    (sh.dataset_id, sh.item_id, sh_parent_id)
+                                )
+                                if p_arm_idx is not None and p_arm_idx != idx:
+                                    shard_parent_locs[(idx, s_idx)] = (p_arm_idx, None)
+
+                arm_idx_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = idx
+                if inv.contig_shards:
+                    for s_idx, sh in enumerate(inv.contig_shards):
+                        if sh.contig is not None:
+                            shard_loc_by_unit_contig[
+                                (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
+                            ] = (idx, s_idx)
+                elif inv.contig is not None:
+                    shard_loc_by_unit_contig[
+                        (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
+                    ] = (idx, None)
+
+            arm_state: list[str] = ["PENDING_ARM"] * n_invs
+            shard_state: dict[tuple[int, int], str] = {
+                (idx, s_idx): "PENDING_SHARD"
+                for idx, inv in enumerate(ordered_plane1_invs)
+                for s_idx in range(len(inv.contig_shards))
+            }
+            shard_preexisting: dict[tuple[int, int], bool] = {}
+            shard_timeout_records: dict[tuple[int, int], dict[str, Any]] = {}
+            shard_oom_records: dict[tuple[int, int], dict[str, Any]] = {}
+            unsharded_oom_records: dict[int, dict[str, Any]] = {}
+
+            def _arm_deps_settled(idx: int) -> bool:
+                if any(arm_state[p_idx] != "SETTLED_ARM" for p_idx in arm_parent_indices.get(idx, ())):
+                    return False
+                if idx in arm_contig_parent_loc:
+                    cp_idx, cp_sidx = arm_contig_parent_loc[idx]
+                    if arm_state[cp_idx] != "SETTLED_ARM" and (
+                        cp_sidx is None or shard_state[(cp_idx, cp_sidx)] != "SETTLED_SHARD"
+                    ):
+                        return False
+                return True
+
+            def _shard_deps_settled(idx: int, s_idx: int) -> bool:
+                ploc = shard_parent_locs.get((idx, s_idx))
+                if ploc is None:
+                    return True
+                p_idx, p_sidx = ploc
+                if arm_state[p_idx] == "SETTLED_ARM":
+                    return True
+                return p_sidx is not None and shard_state[(p_idx, p_sidx)] == "SETTLED_SHARD"
+
+            def _settle_unsharded_result(idx: int, rc: int) -> None:
+                inv_u = ordered_plane1_invs[idx]
+                if inv_u.expected_unsupported:
+                    arm_state[idx] = "SETTLED_ARM"
+                    return
+                if rc in _OOM_EXIT_CODES:
+                    unsharded_oom_records[idx] = {
+                        "arm_id": inv_u.arm_id,
+                        "dataset_id": inv_u.dataset_id,
+                        "item_id": inv_u.item_id,
+                        "contig": inv_u.contig,
+                        "exit_code": rc,
+                    }
+                    if not _is_arm_invocation_oom_killed(inv_u):
+                        _cleanup_oom_partial_outputs(inv_u)
+                        _write_oom_killed_stats_json(
+                            inv_u,
+                            exit_code=rc,
+                            wall_seconds=_get_arm_wall_sec((inv_u.arm_id, inv_u.item_id, inv_u.contig), 0.0),
+                        )
+                    if _is_vardictrust_dedup_eligible(inv_u):
+                        completed_arms_by_unit[(inv_u.dataset_id, inv_u.item_id, inv_u.arm_id)] = inv_u
+                        if inv_u.contig is not None:
+                            completed_shards_by_unit_contig[
+                                (inv_u.dataset_id, inv_u.item_id, inv_u.arm_id, inv_u.contig)
+                            ] = inv_u
+                    arm_state[idx] = "SETTLED_ARM"
+                    return
                 if rc != 0:
-                    err_tail = last_arm_stderr.get((inv.arm_id, inv.item_id, inv.contig), "")
+                    err_tail = _get_arm_stderr((inv_u.arm_id, inv_u.item_id, inv_u.contig))
                     err_suffix = f": {err_tail}" if err_tail else ""
                     raise RuntimeError(
-                        f"Pod {plan.pod_id} Plane 1 arm {inv.arm_id!r} ({inv.item_id}) "
+                        f"Pod {plan.pod_id} Plane 1 arm {inv_u.arm_id!r} ({inv_u.item_id}) "
                         f"failed with exit code {rc}{err_suffix}"
                     )
-                if _is_vardictrust_dedup_eligible(inv):
-                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
-                    if inv.contig is not None:
+                if _is_vardictrust_dedup_eligible(inv_u):
+                    completed_arms_by_unit[(inv_u.dataset_id, inv_u.item_id, inv_u.arm_id)] = inv_u
+                    if inv_u.contig is not None:
                         completed_shards_by_unit_contig[
-                            (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
-                        ] = inv
+                            (inv_u.dataset_id, inv_u.item_id, inv_u.arm_id, inv_u.contig)
+                        ] = inv_u
+                arm_state[idx] = "SETTLED_ARM"
+
+            def _settle_shard_result(idx: int, s_idx: int, rc: int) -> None:
+                sh_c = ordered_plane1_invs[idx].contig_shards[s_idx]
+                if sh_c.expected_unsupported:
+                    shard_state[(idx, s_idx)] = "SETTLED_SHARD"
+                    return
+                if rc == _SHARD_TIMEOUT_EXIT_CODE:
+                    if sh_c.contig is not None and _is_vardictrust_dedup_eligible(sh_c):
+                        completed_shards_by_unit_contig[
+                            (sh_c.dataset_id, sh_c.item_id, sh_c.arm_id, sh_c.contig)
+                        ] = sh_c
+                    ctg_lbl = str(sh_c.contig or sh_c.item_id)
+                    shard_timeout_records[(idx, s_idx)] = {
+                        "arm_id": sh_c.arm_id,
+                        "dataset_id": sh_c.dataset_id,
+                        "item_id": sh_c.item_id,
+                        "contig": ctg_lbl,
+                    }
+                    shard_state[(idx, s_idx)] = "SETTLED_SHARD"
+                    return
+                if rc in _OOM_EXIT_CODES:
+                    ctg_lbl = str(sh_c.contig or sh_c.item_id)
+                    shard_oom_records[(idx, s_idx)] = {
+                        "arm_id": sh_c.arm_id,
+                        "dataset_id": sh_c.dataset_id,
+                        "item_id": sh_c.item_id,
+                        "contig": ctg_lbl,
+                        "exit_code": rc,
+                    }
+                    if not _is_arm_invocation_oom_killed(sh_c):
+                        _cleanup_oom_partial_outputs(sh_c)
+                        _write_oom_killed_stats_json(
+                            sh_c,
+                            exit_code=rc,
+                            wall_seconds=_get_arm_wall_sec((sh_c.arm_id, sh_c.item_id, sh_c.contig), 0.0),
+                        )
+                    if sh_c.contig is not None and _is_vardictrust_dedup_eligible(sh_c):
+                        completed_shards_by_unit_contig[
+                            (sh_c.dataset_id, sh_c.item_id, sh_c.arm_id, sh_c.contig)
+                        ] = sh_c
+                    shard_state[(idx, s_idx)] = "SETTLED_SHARD"
+                    return
+                if rc != 0:
+                    err_tail = _get_arm_stderr((sh_c.arm_id, sh_c.item_id, sh_c.contig))
+                    err_suffix = f": {err_tail}" if err_tail else ""
+                    raise RuntimeError(
+                        f"Pod {plan.pod_id} Plane 1 arm {sh_c.arm_id!r} ({sh_c.item_id}, shard={sh_c.contig}) "
+                        f"failed with exit code {rc}{err_suffix}"
+                    )
+                if sh_c.contig is not None and _is_vardictrust_dedup_eligible(sh_c):
+                    completed_shards_by_unit_contig[
+                        (sh_c.dataset_id, sh_c.item_id, sh_c.arm_id, sh_c.contig)
+                    ] = sh_c
+                shard_state[(idx, s_idx)] = "SETTLED_SHARD"
+
+            def _pump_zero_slot_progress() -> None:
+                nonlocal executed_arms
+                while True:
+                    made_progress = False
+                    for idx, inv in enumerate(ordered_plane1_invs):
+                        st = arm_state[idx]
+                        if st == "PENDING_ARM" and _arm_deps_settled(idx):
+                            made_progress = True
+                            dedup_parent_id = _extract_deduped_from_arm(inv.notes)
+                            if dedup_parent_id is not None:
+                                if inv.contig is not None:
+                                    src_inv = completed_shards_by_unit_contig.get(
+                                        (inv.dataset_id, inv.item_id, dedup_parent_id, inv.contig)
+                                    )
+                                else:
+                                    src_inv = completed_arms_by_unit.get(
+                                        (inv.dataset_id, inv.item_id, dedup_parent_id)
+                                    )
+                                if src_inv is not None:
+                                    _materialize_deduped_arm_outputs(src_inv, inv)
+                                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                                    if inv.contig is not None:
+                                        completed_shards_by_unit_contig[
+                                            (inv.dataset_id, inv.item_id, inv.arm_id, inv.contig)
+                                        ] = inv
+                                    arm_state[idx] = "SETTLED_ARM"
+                                    continue
+                                if not inv.argv:
+                                    raise RuntimeError(
+                                        f"Pod {plan.pod_id} Plane 1 deduped arm {inv.arm_id!r} "
+                                        f"({inv.item_id}, shard={inv.contig}) has empty argv without "
+                                        f"resolved dedup parent {dedup_parent_id!r}"
+                                    )
+
+                            if inv.arm_id == "Arm_B2_cal":
+                                b2_peer = completed_arms_by_unit.get((inv.dataset_id, inv.item_id, "Arm_B2"))
+                                if (
+                                    b2_peer is not None
+                                    and b2_peer.argv
+                                    and _can_dedup_arm_b2_cal_from_b2(b2_peer, inv)
+                                ):
+                                    _materialize_deduped_arm_outputs(b2_peer, inv)
+                                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                                    arm_state[idx] = "SETTLED_ARM"
+                                    continue
+
+                            if not inv.argv or inv.mode == "soc_published":
+                                arm_state[idx] = "SETTLED_ARM"
+                                continue
+
+                            if inv.contig_shards:
+                                if arm_runner is None and _has_complete_premerged_without_full_shards_on_disk(inv):
+                                    print(
+                                        f"[arm_runner] RESUME-SKIP pre-merged complete "
+                                        f"arm={inv.arm_id} item={inv.item_id}",
+                                        flush=True,
+                                    )
+                                    completed_arms_by_unit[(inv.dataset_id, inv.item_id, inv.arm_id)] = inv
+                                    arm_state[idx] = "SETTLED_ARM"
+                                    continue
+                                arm_state[idx] = "ACTIVE_SHARDS"
+                                st = "ACTIVE_SHARDS"
+                            else:
+                                if arm_runner is None:
+                                    skip_rc = _try_resume_skip_default_arm(inv)
+                                    if skip_rc is not None:
+                                        executed_arms += 1
+                                        _settle_unsharded_result(idx, skip_rc)
+                                        continue
+                                arm_state[idx] = "READY_UNSHARDED"
+                                continue
+
+                        if st == "ACTIVE_SHARDS":
+                            for s_idx, sh in enumerate(inv.contig_shards):
+                                if shard_state[(idx, s_idx)] != "PENDING_SHARD" or not _shard_deps_settled(idx, s_idx):
+                                    continue
+                                made_progress = True
+                                src_sh = _resolve_shard_dedup_source(sh)
+                                if src_sh is not None and src_sh.arm_id != sh.arm_id:
+                                    shard_preexisting[(idx, s_idx)] = (
+                                        arm_runner is None and _is_dedup_shard_settled(sh, src_sh)
+                                    )
+                                    _materialize_deduped_arm_outputs(src_sh, sh)
+                                    if sh.contig is not None:
+                                        completed_shards_by_unit_contig[
+                                            (sh.dataset_id, sh.item_id, sh.arm_id, sh.contig)
+                                        ] = sh
+                                    if not src_sh.out_path.is_file():
+                                        ctg_lbl = str(sh.contig or sh.item_id)
+                                        if _read_recorded_shard_timeout_sec(src_sh)[0]:
+                                            shard_timeout_records[(idx, s_idx)] = {
+                                                "arm_id": sh.arm_id,
+                                                "dataset_id": sh.dataset_id,
+                                                "item_id": sh.item_id,
+                                                "contig": ctg_lbl,
+                                            }
+                                        elif _is_arm_invocation_oom_killed(src_sh):
+                                            shard_oom_records[(idx, s_idx)] = {
+                                                "arm_id": sh.arm_id,
+                                                "dataset_id": sh.dataset_id,
+                                                "item_id": sh.item_id,
+                                                "contig": ctg_lbl,
+                                                "exit_code": _SHARD_OOM_EXIT_CODE,
+                                            }
+                                    shard_state[(idx, s_idx)] = "SETTLED_SHARD"
+                                    continue
+                                if not sh.argv:
+                                    raise RuntimeError(
+                                        f"Pod {plan.pod_id} Plane 1 shard {sh.arm_id!r} "
+                                        f"({sh.item_id}, shard={sh.contig}) has empty argv without "
+                                        f"resolved dedup source ({sh.notes!r})"
+                                    )
+                                if arm_runner is None:
+                                    skip_rc = _try_resume_skip_default_arm(sh)
+                                    if skip_rc is not None:
+                                        shard_preexisting[(idx, s_idx)] = True
+                                        executed_arms += 1
+                                        _settle_shard_result(idx, s_idx, skip_rc)
+                                        continue
+                                shard_preexisting[(idx, s_idx)] = False
+                                shard_state[(idx, s_idx)] = "READY_SHARD"
+
+                            if all(
+                                shard_state[(idx, s_idx)] == "SETTLED_SHARD"
+                                for s_idx in range(len(inv.contig_shards))
+                            ):
+                                inv_to_ctgs = [
+                                    shard_timeout_records[(idx, s_idx)]["contig"]
+                                    for s_idx in range(len(inv.contig_shards))
+                                    if (idx, s_idx) in shard_timeout_records
+                                ]
+                                inv_oom_ctgs = [
+                                    shard_oom_records[(idx, s_idx)]["contig"]
+                                    for s_idx in range(len(inv.contig_shards))
+                                    if (idx, s_idx) in shard_oom_records
+                                ]
+                                all_pre = (arm_runner is None) and all(
+                                    shard_preexisting.get((idx, s_idx), False)
+                                    for s_idx in range(len(inv.contig_shards))
+                                )
+                                _finalize_settled_sharded_arm(
+                                    inv,
+                                    inv_timed_out_contigs=inv_to_ctgs,
+                                    inv_oom_killed_contigs=inv_oom_ctgs,
+                                    all_shards_preexisting=all_pre,
+                                )
+                                arm_state[idx] = "SETTLED_ARM"
+                                made_progress = True
+                    if not made_progress:
+                        break
+
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_parallel,
+                thread_name_prefix=f"plane1_{plan.pod_id}",
+            )
+            in_flight: dict[concurrent.futures.Future[int], tuple[int, int | None]] = {}
+            try:
+                while True:
+                    _pump_zero_slot_progress()
+
+                    if len(in_flight) < max_parallel:
+                        for idx, inv in enumerate(ordered_plane1_invs):
+                            if len(in_flight) >= max_parallel:
+                                break
+                            st = arm_state[idx]
+                            if st == "READY_UNSHARDED":
+                                arm_state[idx] = "RUNNING_UNSHARDED"
+                                fut = executor.submit(exec_fn, inv)
+                                in_flight[fut] = (idx, None)
+                            elif st == "ACTIVE_SHARDS":
+                                for s_idx, sh in enumerate(inv.contig_shards):
+                                    if len(in_flight) >= max_parallel:
+                                        break
+                                    if shard_state[(idx, s_idx)] == "READY_SHARD":
+                                        shard_state[(idx, s_idx)] = "RUNNING_SHARD"
+                                        fut = executor.submit(exec_fn, sh)
+                                        in_flight[fut] = (idx, s_idx)
+
+                    if all(st == "SETTLED_ARM" for st in arm_state):
+                        break
+                    if not in_flight:
+                        unsettled = [
+                            f"{ordered_plane1_invs[i].arm_id}:{ordered_plane1_invs[i].item_id}:{arm_state[i]}"
+                            for i in range(n_invs)
+                            if arm_state[i] != "SETTLED_ARM"
+                        ]
+                        raise RuntimeError(
+                            f"Pod {plan.pod_id} Plane 1 concurrent scheduler stalled with no in-flight work: "
+                            f"{unsettled}"
+                        )
+
+                    done, _ = concurrent.futures.wait(
+                        tuple(in_flight.keys()),
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    ordered_done = sorted(
+                        done,
+                        key=lambda f: (
+                            in_flight[f][0],
+                            -1 if in_flight[f][1] is None else in_flight[f][1],
+                        ),
+                    )
+                    for fut in ordered_done:
+                        d_idx, d_sidx = in_flight.pop(fut)
+                        rc = int(fut.result())
+                        executed_arms += 1
+                        if d_sidx is None:
+                            _settle_unsharded_result(d_idx, rc)
+                        else:
+                            _settle_shard_result(d_idx, d_sidx, rc)
+            except BaseException:
+                for pending_fut in list(in_flight):
+                    pending_fut.cancel()
+                executor.shutdown(wait=True, cancel_futures=True)
+                for pending_fut in list(in_flight):
+                    if not pending_fut.cancelled():
+                        try:
+                            pending_fut.exception()
+                        except BaseException:
+                            pass
+                raise
+            else:
+                executor.shutdown(wait=True)
+
+            for idx, inv in enumerate(ordered_plane1_invs):
+                if inv.contig_shards:
+                    for s_idx in range(len(inv.contig_shards)):
+                        if (idx, s_idx) in shard_timeout_records:
+                            timed_out_shards_all.append(shard_timeout_records[(idx, s_idx)])
+                        if (idx, s_idx) in shard_oom_records:
+                            oom_killed_shards_all.append(shard_oom_records[(idx, s_idx)])
+                elif idx in unsharded_oom_records:
+                    oom_killed_shards_all.append(unsharded_oom_records[idx])
 
         # 2. Execute Unseen SoC (with 2-phase auto-canary driver + ClairS per-item output finalization)
         if plan.unseen_soc_enabled:
@@ -5545,7 +6114,7 @@ def run_pod_compute_and_harvest_live(
                             )
                         if c_inv.arm_id == "Arm_SoC_clairs":
                             _finalize_clairs_output(c_inv, env=tool_env, runner=eval_runner)
-                        measured_c_wall = arm_wall_sec.get(
+                        measured_c_wall = _get_arm_wall_sec(
                             (c_inv.arm_id, c_inv.item_id, c_inv.contig),
                             round(max(0.0, time.monotonic() - t_c_inv0), 3),
                         )
@@ -5632,7 +6201,7 @@ def run_pod_compute_and_harvest_live(
                     )
                 if soc_inv.arm_id == "Arm_SoC_clairs":
                     _finalize_clairs_output(soc_inv, env=tool_env, runner=eval_runner)
-                measured_s_wall = arm_wall_sec.get(
+                measured_s_wall = _get_arm_wall_sec(
                     (soc_inv.arm_id, soc_inv.item_id, soc_inv.contig),
                     round(max(0.0, time.monotonic() - t_s0), 3),
                 )

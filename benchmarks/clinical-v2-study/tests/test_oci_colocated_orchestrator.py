@@ -3991,5 +3991,835 @@ def test_p2_c07d4_and_non_wgs_bed_ref_harmonization_plan_and_post_materialize_ru
     assert json.loads(arm_a.stats_json_path.read_text(encoding="utf-8"))["exceptions_caught"] == 0
 
 
+def test_resolve_plane1_parallel_budget_shapes_proc_meminfo_and_env_overrides(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify `_resolve_plane1_parallel_budget`:
+    - `16c/128G (32 vCPU)` -> `(5, 6)` (both exact `128.0` GiB and Linux `MemTotal` ~`125.8` GiB)
+    - `8c/64G (16 vCPU)` -> `(2, 8)` (both exact `64.0` GiB and Linux `MemTotal` ~`62.5` GiB)
+    - `4c/32G (8 vCPU)` -> `(1, 0)`
+    - `/proc/meminfo` parsing + `0.0` fallback -> `(1, 0)`
+    - `VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS` env overrides & bounds clamping `[1, max(1, cpu_count)]`.
+    """
+    import lib.oci_colocated_orchestrator as orch
+    from lib.oci_colocated_orchestrator import (
+        _read_proc_memtotal_gib,
+        _resolve_plane1_parallel_budget,
+    )
+
+    # 1. Standard OCI Flex worker shapes
+    assert _resolve_plane1_parallel_budget(cpu_count=32, total_ram_gib=128.0, env={}) == (5, 6)
+    assert _resolve_plane1_parallel_budget(cpu_count=32, total_ram_gib=125.8, env={}) == (5, 6)
+    assert _resolve_plane1_parallel_budget(cpu_count=16, total_ram_gib=64.0, env={}) == (2, 8)
+    assert _resolve_plane1_parallel_budget(cpu_count=16, total_ram_gib=62.5, env={}) == (2, 8)
+    assert _resolve_plane1_parallel_budget(cpu_count=8, total_ram_gib=32.0, env={}) == (1, 0)
+
+    # 2. Cap at 5 shards + independent RAM/CPU caps
+    assert _resolve_plane1_parallel_budget(cpu_count=64, total_ram_gib=256.0, env={}) == (5, 12)
+    assert _resolve_plane1_parallel_budget(cpu_count=32, total_ram_gib=60.0, env={}) == (2, 16)
+    assert _resolve_plane1_parallel_budget(cpu_count=18, total_ram_gib=128.0, env={}) == (3, 6)
+
+    # 3. /proc/meminfo MemTotal parser + unreadable fallback (0.0 -> (1, 0))
+    fake_meminfo = oci_tmp_dir / "proc_meminfo"
+    fake_meminfo.write_text(
+        "MemTotal:       134217728 kB\nMemFree:         67108864 kB\n",
+        encoding="utf-8",
+    )
+    assert _read_proc_memtotal_gib(fake_meminfo) == pytest.approx(128.0)
+    assert _read_proc_memtotal_gib(oci_tmp_dir / "nonexistent_meminfo") == 0.0
+
+    monkeypatch.setattr(orch, "_read_proc_memtotal_gib", lambda: 0.0)
+    assert _resolve_plane1_parallel_budget(cpu_count=32, total_ram_gib=None, env={}) == (1, 0)
+
+    monkeypatch.setattr(orch, "_read_proc_memtotal_gib", lambda: 128.0)
+    assert _resolve_plane1_parallel_budget(cpu_count=32, total_ram_gib=None, env={}) == (5, 6)
+
+    # 4. Env overrides VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS
+    assert _resolve_plane1_parallel_budget(
+        cpu_count=32,
+        total_ram_gib=128.0,
+        env={"VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS": "1"},
+    ) == (1, 0)
+    assert _resolve_plane1_parallel_budget(
+        cpu_count=32,
+        total_ram_gib=128.0,
+        env={"VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS": "4"},
+    ) == (4, 8)
+    assert _resolve_plane1_parallel_budget(
+        cpu_count=16,
+        total_ram_gib=64.0,
+        env={"VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS": "99"},
+    ) == (16, 1)
+    assert _resolve_plane1_parallel_budget(
+        cpu_count=16,
+        total_ram_gib=64.0,
+        env={"VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS": "0"},
+    ) == (1, 0)
+    assert _resolve_plane1_parallel_budget(
+        cpu_count=16,
+        total_ram_gib=64.0,
+        env={"VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS": "-3"},
+    ) == (1, 0)
+
+
+def test_plane1_concurrent_overlap_single_arm_shards_and_multi_arm_chr1_stragglers(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    Real concurrent overlap proof (`threading.Barrier` + active-worker high-water mark):
+    1. When `arm_runner` is supplied and `plane1_max_parallel_shards is None`, execution stays
+       strictly serial (`peak_active == 1`).
+    2. Multi-shard single arm (`P7` `HPC-9c` `Arm_B1` `chr1`, `chr21`, `chr22`) with
+       `plane1_max_parallel_shards=3` overlaps all 3 shards simultaneously at a 3-party
+       `threading.Barrier(3)` (`peak_active == 3 >= 2`), logs `PLANE1_PARALLEL_SHARDS`, and
+       merges all 3 shards cleanly.
+    3. Multi-arm `chr1` stragglers (`P7` `HPC-9b` `Arm_B1`/`Arm_B1_gateG`/`Arm_B2` + `HPC-9c` `Arm_B1`)
+       with pre-completed `chr21`/`chr22` shards on disk under `arm_runner=None` and
+       `plane1_max_parallel_shards=4`: resume-skipped shards consume ZERO pool slots while all 4
+       distinct arms' `chr1` stragglers synchronize simultaneously at `threading.Barrier(4)`!
+    """
+    import threading
+    import lib.oci_colocated_orchestrator as orch
+
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    # 1 & 2. Single-arm 3-shard plan on P7 HPC-9c ONT
+    p7_single_mf = oci_tmp_dir / "p7_single_arm_overlap.json"
+    p7_single_obj = _write_verbatim_manifest_slice(
+        p7_single_mf,
+        {"P7_HPC9c_ClinONT_barcode01_cram"},
+    )
+    for it in p7_single_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+
+    plan_single = build_colocated_pod_execution_plan(
+        "P7",
+        manifest_path=p7_single_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1",),
+    )
+    assert [sh.contig for sh in plan_single.arm_invocations[0].contig_shards] == ["chr1", "chr21", "chr22"]
+
+    # (a) Default with mock arm_runner and plane1_max_parallel_shards=None -> serial (peak_active == 1)
+    lock_s = threading.Lock()
+    active_s = 0
+    peak_s = 0
+
+    def serial_mock_runner(inv) -> int:
+        nonlocal active_s, peak_s
+        with lock_s:
+            active_s += 1
+            peak_s = max(peak_s, active_s)
+        try:
+            _write_real_golden_vcf_gz(
+                inv.out_path,
+                max_records=2 if inv.contig == "chr1" else 0,
+                chrom_override="chr1",
+            )
+            inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+            inv.stats_json_path.write_text(
+                '{"cpu_seconds": 1.0, "wall_seconds": 0.5, "exceptions_caught": 0}\n',
+                encoding="utf-8",
+            )
+            return 0
+        finally:
+            with lock_s:
+                active_s -= 1
+
+    capsys.readouterr()
+    run_pod_compute_and_harvest_live(
+        plan_single,
+        ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "serial_default_ledger.jsonl"),
+        dry_run=False,
+        arm_runner=serial_mock_runner,
+        compute_only=True,
+    )
+    assert peak_s == 1
+    assert "PLANE1_PARALLEL_SHARDS" not in capsys.readouterr().out
+
+    # Clean calls/stats for parallel single-arm barrier proof
+    shutil.rmtree(plan_single.calls_dir, ignore_errors=True)
+    shutil.rmtree(plan_single.stats_dir, ignore_errors=True)
+
+    # (b) Explicit plane1_max_parallel_shards=3 -> all 3 shards synchronize at Barrier(3)
+    monkeypatch.setattr(orch.os, "cpu_count", lambda: 24)
+    barrier_3 = threading.Barrier(3, timeout=10.0)
+    lock_p = threading.Lock()
+    active_p = 0
+    peak_p = 0
+
+    def parallel_single_arm_runner(inv) -> int:
+        nonlocal active_p, peak_p
+        with lock_p:
+            active_p += 1
+            peak_p = max(peak_p, active_p)
+        try:
+            barrier_3.wait()
+            _write_real_golden_vcf_gz(
+                inv.out_path,
+                max_records=2 if inv.contig == "chr1" else 0,
+                chrom_override="chr1",
+            )
+            inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+            inv.stats_json_path.write_text(
+                '{"cpu_seconds": 1.25, "wall_seconds": 0.5, "exceptions_caught": 0}\n',
+                encoding="utf-8",
+            )
+            return 0
+        finally:
+            with lock_p:
+                active_p -= 1
+
+    capsys.readouterr()
+    res_par3 = run_pod_compute_and_harvest_live(
+        plan_single,
+        ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "par3_single_ledger.jsonl"),
+        dry_run=False,
+        arm_runner=parallel_single_arm_runner,
+        compute_only=True,
+        plane1_max_parallel_shards=3,
+    )
+    out_par3 = capsys.readouterr().out
+    assert "[compute-pod] PLANE1_PARALLEL_SHARDS pod=P7 max_parallel=3 per_shard_threads=8" in out_par3
+    assert peak_p == 3
+    assert res_par3["executed_arms"] == 3
+    merged_single_stats = json.loads(plan_single.arm_invocations[0].stats_json_path.read_text(encoding="utf-8"))
+    assert merged_single_stats["cpu_seconds"] == pytest.approx(3.75)
+
+    # 3. Multi-arm chr1 stragglers across HPC-9b + HPC-9c with pre-completed non-chr1 shards (0 pool slots consumed!)
+    shutil.rmtree(plan_single.calls_dir, ignore_errors=True)
+    shutil.rmtree(plan_single.stats_dir, ignore_errors=True)
+
+    p7_multi_mf = oci_tmp_dir / "p7_multi_arm_chr1_overlap.json"
+    p7_multi_obj = _write_verbatim_manifest_slice(
+        p7_multi_mf,
+        {
+            "P7_HPC9b_Hs578_Tumor_ONT",
+            "P7_HPC9b_Hs578_Normal_ONT",
+            "P7_HPC9c_ClinONT_barcode01_cram",
+        },
+    )
+    for it in p7_multi_obj["items"]:
+        cram_dst = oci_tmp_dir / "prestage" / str(it["dest"])
+        if not cram_dst.is_file():
+            _write_real_colo829_cram31_slice(cram_dst, ref_fa=ref_dst)
+
+    plan_multi = build_colocated_pod_execution_plan(
+        "P7",
+        manifest_path=p7_multi_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        gate_g_info={"locked": True, "gate_g_mask": "all", "provenance": "live_issue185"},
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "Arm_B1_gateG"),
+    )
+    # 4 distinct sharded arms: HPC-9b (Arm_B1, Arm_B1_gateG) + HPC-9c (Arm_B1, Arm_B1_gateG)
+    assert len(plan_multi.arm_invocations) == 4
+    # Pre-complete chr21 and chr22 on disk so ONLY the 4 chr1 stragglers across the 4 arms are uncompleted
+    for inv in plan_multi.arm_invocations:
+        for sh in inv.contig_shards:
+            if sh.contig != "chr1":
+                _write_real_golden_vcf_gz(sh.out_path, max_records=0, chrom_override="chr1")
+                sh.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+                sh.stats_json_path.write_text(
+                    '{"cpu_seconds": 0.25, "wall_seconds": 0.1, "exceptions_caught": 0}\n',
+                    encoding="utf-8",
+                )
+
+    chr1_barrier_4 = threading.Barrier(4, timeout=15.0)
+    chr1_lock = threading.Lock()
+    active_chr1 = 0
+    peak_chr1 = 0
+    chr1_arms_overlapped: list[tuple[str, str]] = []
+    orig_subproc_run = subprocess.run
+
+    def fake_multi_chr1_subproc(cmd, *args, **kwargs):
+        nonlocal active_chr1, peak_chr1
+        c_list = [str(x) for x in cmd]
+        if "--stats-json" in c_list:
+            out_p = Path(c_list[c_list.index("--output") + 1])
+            st_p = Path(c_list[c_list.index("--stats-json") + 1])
+            assert ".shard_chr1." in out_p.name, f"Resume-skipped shard leaked into subprocess pool: {out_p}"
+            with chr1_lock:
+                active_chr1 += 1
+                peak_chr1 = max(peak_chr1, active_chr1)
+                chr1_arms_overlapped.append((out_p.parent.name, out_p.name))
+            try:
+                chr1_barrier_4.wait()
+                _write_real_golden_vcf_gz(out_p, max_records=2, chrom_override="chr1")
+                st_p.parent.mkdir(parents=True, exist_ok=True)
+                st_p.write_text(
+                    '{"cpu_seconds": 2.0, "wall_seconds": 1.0, "exceptions_caught": 0}\n',
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(c_list, 0, stdout="", stderr="")
+            finally:
+                with chr1_lock:
+                    active_chr1 -= 1
+        return orig_subproc_run(c_list, *args, **kwargs)
+
+    monkeypatch.setattr(orch.subprocess, "run", fake_multi_chr1_subproc)
+    res_multi = run_pod_compute_and_harvest_live(
+        plan_multi,
+        ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "par4_multi_chr1_ledger.jsonl"),
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_subproc_run,
+        compute_only=True,
+        plane1_max_parallel_shards=4,
+    )
+    assert peak_chr1 == 4
+    assert len(chr1_arms_overlapped) == 4
+    assert res_multi["executed_arms"] == 12  # 8 resume-skipped + 4 concurrent chr1 stragglers
+    assert all(orch._is_arm_invocation_complete(inv) for inv in plan_multi.arm_invocations)
+
+
+def test_plane1_concurrent_dedup_dag_ordering_never_races(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    Verify dedup parent->child ordering (`Arm_B2` -> `Arm_B2_cal` and `_extract_deduped_from_arm`,
+    both full-arm and shard-level) never races under `plane1_max_parallel_shards > 1`:
+    1. Planned `[deduped_from_arm=Arm_B2]` (`P8c` `C08-D1`) AND raw un-collapsed `Arm_B2` -> `Arm_B2_cal`
+       wait for all parent shards + merge to settle before materializing `Arm_B2_cal`, executing
+       ZERO `Arm_B2_cal` shards while other independent arms run concurrently.
+    2. Shard-level `[deduped_from_arm=Arm_B2_cal]` (even when `plan.arm_invocations` is reversed)
+       waits for each parent shard to settle under `plane1_max_parallel_shards=4` without racing.
+    """
+    import dataclasses as _dc
+    import threading
+    import time as _time
+    from lib.oci_colocated_orchestrator import (
+        _extract_deduped_from_arm,
+        _is_arm_invocation_complete,
+        _optimize_cohort_arm_invocations,
+    )
+
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    # 1. Full-arm dedup (Arm_B1 + Arm_B2 + Arm_B2_cal on P8c C08-D1, scoped to 3 contigs for fast concurrency test)
+    p8c_mf = oci_tmp_dir / "p8c_concurrent_dedup.json"
+    p8c_obj = _write_verbatim_manifest_slice(
+        p8c_mf,
+        {"P8_C08D1_HG008_Axelios1_T_119X", "P8_C08D1_HG008_Axelios1_N_D_44X"},
+    )
+    for it in p8c_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+
+    base_p8c = build_colocated_pod_execution_plan(
+        "P8c",
+        manifest_path=p8c_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1", "Arm_B2", "Arm_B2_cal"),
+    )
+    b1_full = next(i for i in base_p8c.arm_invocations if i.arm_id == "Arm_B1")
+    b2_full = next(i for i in base_p8c.arm_invocations if i.arm_id == "Arm_B2")
+    cal_dedup = next(i for i in base_p8c.arm_invocations if i.arm_id == "Arm_B2_cal")
+    assert _extract_deduped_from_arm(cal_dedup.notes) == "Arm_B2"
+
+    b1_3 = _dc.replace(b1_full, contig_shards=b1_full.contig_shards[:3])
+    b2_3 = _dc.replace(b2_full, contig_shards=b2_full.contig_shards[:3])
+    # Also construct a raw un-collapsed Arm_B2_cal (non-empty argv, NO [deduped_from_arm=...] marker!)
+    raw_cal_3 = _dc.replace(
+        b2_3,
+        arm_id="Arm_B2_cal",
+        argv=[tok.replace(".Arm_B2.", ".Arm_B2_cal.") for tok in b2_3.argv],
+        out_path=Path(str(b2_3.out_path).replace(".Arm_B2.", ".Arm_B2_cal.")),
+        stats_json_path=Path(str(b2_3.stats_json_path).replace(".Arm_B2.", ".Arm_B2_cal.")),
+        notes="Raw un-collapsed Arm_B2_cal",
+        contig_shards=tuple(
+            _dc.replace(
+                sh,
+                arm_id="Arm_B2_cal",
+                argv=[tok.replace(".Arm_B2.", ".Arm_B2_cal.") for tok in sh.argv],
+                out_path=Path(str(sh.out_path).replace(".Arm_B2.", ".Arm_B2_cal.")),
+                stats_json_path=Path(str(sh.stats_json_path).replace(".Arm_B2.", ".Arm_B2_cal.")),
+                notes="Raw un-collapsed Arm_B2_cal shard",
+            )
+            for sh in b2_3.contig_shards
+        ),
+    )
+    # Also include a full-arm [deduped_from_arm=Arm_B1] child placed BEFORE its parent in plan.arm_invocations
+    uc_from_b1 = _dc.replace(
+        b1_3,
+        arm_id="UC-8_2A_sv_L1000_I50",
+        argv=[],
+        contig_shards=(),
+        out_path=Path(str(b1_3.out_path).replace(".Arm_B1.", ".UC-8_2A_sv_L1000_I50.")),
+        stats_json_path=Path(str(b1_3.stats_json_path).replace(".Arm_B1.", ".UC-8_2A_sv_L1000_I50.")),
+        notes="dedup child [deduped_from_arm=Arm_B1]",
+    )
+
+    for variant_label, cal_variant in (("marked_dedup", cal_dedup), ("raw_uncollapsed", raw_cal_3)):
+        shutil.rmtree(base_p8c.calls_dir, ignore_errors=True)
+        shutil.rmtree(base_p8c.stats_dir, ignore_errors=True)
+        # Deliberately put children BEFORE parents in plan.arm_invocations!
+        plan_dag = _dc.replace(
+            base_p8c,
+            arm_invocations=(uc_from_b1, cal_variant, b1_3, b2_3),
+            evaluation_units=(),
+        )
+        ran_arms: list[tuple[str, str | None]] = []
+        ran_lock = threading.Lock()
+        overlap_barrier = threading.Barrier(4, timeout=10.0)
+        barrier_broken_ok = False
+
+        def dag_runner(inv) -> int:
+            nonlocal barrier_broken_ok
+            with ran_lock:
+                ran_arms.append((inv.arm_id, inv.contig))
+            # First 4 shards across Arm_B1 and Arm_B2 overlap concurrently while Arm_B2 is still unfinished
+            if not barrier_broken_ok:
+                try:
+                    if overlap_barrier.wait() == 0:
+                        barrier_broken_ok = True
+                except threading.BrokenBarrierError:
+                    pass
+            _time.sleep(0.03)
+            _write_real_golden_vcf_gz(
+                inv.out_path,
+                max_records=2 if inv.contig == "chr1" else 0,
+                chrom_override="chr1",
+            )
+            inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+            inv.stats_json_path.write_text(
+                '{"cpu_seconds": 1.0, "wall_seconds": 0.2, "exceptions_caught": 0}\n',
+                encoding="utf-8",
+            )
+            return 0
+
+        res_dag = run_pod_compute_and_harvest_live(
+            plan_dag,
+            ledger=CheckpointLedger(
+                oci_tmp_dir / "runs" / "v1.3.x-baseline" / f"dag_{variant_label}_ledger.jsonl"
+            ),
+            dry_run=False,
+            arm_runner=dag_runner,
+            compute_only=True,
+            plane1_max_parallel_shards=4,
+        )
+        assert res_dag["executed_arms"] == 6, variant_label
+        assert {a for a, _c in ran_arms} == {"Arm_B1", "Arm_B2"}, (variant_label, ran_arms)
+        assert _is_arm_invocation_complete(cal_variant), variant_label
+        assert _is_arm_invocation_complete(uc_from_b1), variant_label
+        assert json.loads(cal_variant.stats_json_path.read_text(encoding="utf-8"))["deduped_from_arm"] == "Arm_B2"
+        assert json.loads(uc_from_b1.stats_json_path.read_text(encoding="utf-8"))["deduped_from_arm"] == "Arm_B1"
+
+    # 2. Shard-level dedup (4-shard parent Arm_B2_cal -> 3-shard child UC-11_2A_chem_nm005, reversed order)
+    shutil.rmtree(base_p8c.calls_dir, ignore_errors=True)
+    shutil.rmtree(base_p8c.stats_dir, ignore_errors=True)
+
+    def _with_flags(inv_in, arm_name: str, extra: tuple[str, ...]):
+        rep = [tok.replace(".Arm_B2.", f".{arm_name}.") for tok in inv_in.argv]
+        oidx = rep.index("--output")
+        return _dc.replace(
+            inv_in,
+            arm_id=arm_name,
+            argv=[*rep[:oidx], *extra, *rep[oidx:]],
+            out_path=Path(str(inv_in.out_path).replace(".Arm_B2.", f".{arm_name}.")),
+            stats_json_path=Path(str(inv_in.stats_json_path).replace(".Arm_B2.", f".{arm_name}.")),
+        )
+
+    parent_4 = _dc.replace(
+        _with_flags(b2_full, "Arm_B2_cal", ("--noise-model=0.005", "--orientation-bias=learn")),
+        contig_shards=tuple(
+            _with_flags(sh, "Arm_B2_cal", ("--noise-model=0.005", "--orientation-bias=learn"))
+            for sh in (b2_full.contig_shards[0], b2_full.contig_shards[1], b2_full.contig_shards[20], b2_full.contig_shards[21])
+        ),
+    )
+    child_3_raw = _dc.replace(
+        _with_flags(b2_full, "UC-11_2A_chem_nm005", ("--noise-model=0.005", "--orientation-bias=learn")),
+        contig_shards=tuple(
+            _with_flags(sh, "UC-11_2A_chem_nm005", ("--noise-model=0.005", "--orientation-bias=learn"))
+            for sh in (b2_full.contig_shards[0], b2_full.contig_shards[20], b2_full.contig_shards[21])
+        ),
+    )
+    opt_sh_invs, _ = _optimize_cohort_arm_invocations(
+        base_p8c.evaluation_units[0].cohort,
+        (parent_4, child_3_raw),
+    )
+    child_3_opt = next(i for i in opt_sh_invs if i.arm_id == "UC-11_2A_chem_nm005")
+    assert all(sh.argv == [] and _extract_deduped_from_arm(sh.notes) == "Arm_B2_cal" for sh in child_3_opt.contig_shards)
+
+    shard_ran: list[tuple[str, str | None]] = []
+    shard_bar = threading.Barrier(4, timeout=10.0)
+
+    def shard_dedup_runner(inv) -> int:
+        with ran_lock:
+            shard_ran.append((inv.arm_id, inv.contig))
+        shard_bar.wait()
+        _write_real_golden_vcf_gz(
+            inv.out_path,
+            max_records=1 if inv.contig in ("chr1", "chr2") else 0,
+            chrom_override="chr2" if inv.contig == "chr2" else "chr1",
+        )
+        inv.stats_json_path.parent.mkdir(parents=True, exist_ok=True)
+        inv.stats_json_path.write_text(
+            '{"cpu_seconds": 1.5, "wall_seconds": 0.25, "exceptions_caught": 0}\n',
+            encoding="utf-8",
+        )
+        return 0
+
+    plan_sh_dedup = _dc.replace(
+        base_p8c,
+        arm_invocations=tuple(reversed(opt_sh_invs)),
+        evaluation_units=(),
+    )
+    res_sh = run_pod_compute_and_harvest_live(
+        plan_sh_dedup,
+        ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "shard_dedup_par_ledger.jsonl"),
+        dry_run=False,
+        arm_runner=shard_dedup_runner,
+        compute_only=True,
+        plane1_max_parallel_shards=4,
+    )
+    assert res_sh["executed_arms"] == 4
+    assert {a for a, _c in shard_ran} == {"Arm_B2_cal"}
+    assert _is_arm_invocation_complete(child_3_opt)
+    child_stats = json.loads(child_3_opt.stats_json_path.read_text(encoding="utf-8"))
+    assert child_stats["deduped_from_arm"] == "Arm_B2_cal"
+    assert child_stats["shard_count"] == 3
+
+
+def test_plane1_rayon_num_threads_injection_and_preservation(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify `RAYON_NUM_THREADS` handling in `_default_arm_runner`:
+    - Injected as `str(per_shard_threads)` when `max_parallel > 1`, `inv.mode` is not SoC,
+      and `-th` / `--threads` / `--threads=...` are all absent (without mutating `inv.argv`).
+    - Preserved untouched when `-th`, `--threads`, or `--threads=...` is present, when
+      `inv.mode` is `soc_local` / `soc_unseen_oci`, or when `max_parallel == 1`.
+    """
+    import dataclasses as _dc
+    import threading
+    import lib.oci_colocated_orchestrator as orch
+
+    monkeypatch.delenv("VARDICTRUST_PLANE1_MAX_PARALLEL_SHARDS", raising=False)
+    monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+    monkeypatch.setattr(orch.os, "cpu_count", lambda: 32)
+    monkeypatch.setattr(orch, "_read_proc_memtotal_gib", lambda: 128.0)
+
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    p1_mf = oci_tmp_dir / "p1_rayon_threads.json"
+    p1_obj = _write_verbatim_manifest_slice(p1_mf, {"P1_C05D1_Canary_SRR6244735"})
+    for it in p1_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+
+    base_plan = build_colocated_pod_execution_plan(
+        "P1",
+        manifest_path=p1_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1",),
+    )
+    b1_template = base_plan.arm_invocations[0]
+    orig_argv_snapshot = list(b1_template.argv)
+
+    def _clone_inv(arm_id: str, extra_flags: tuple[str, ...], *, mode: str = "simple"):
+        rep = [tok.replace(".Arm_B1.", f".{arm_id}.") for tok in orig_argv_snapshot]
+        oidx = rep.index("--output")
+        return _dc.replace(
+            b1_template,
+            arm_id=arm_id,
+            mode=mode,
+            argv=[*rep[:oidx], *extra_flags, *rep[oidx:]],
+            out_path=Path(str(b1_template.out_path).replace(".Arm_B1.", f".{arm_id}.")),
+            stats_json_path=Path(str(b1_template.stats_json_path).replace(".Arm_B1.", f".{arm_id}.")),
+        )
+
+    inv_default = _clone_inv("UC-1_default_no_th", ())
+    inv_dash_th = _clone_inv("UC-2_explicit_th", ("-th", "4"))
+    inv_long_threads = _clone_inv("UC-3_explicit_threads", ("--threads", "4"))
+    inv_eq_threads = _clone_inv("UC-4_explicit_threads_eq", ("--threads=4",))
+    inv_soc_local = _clone_inv("Arm_SoC_local_mock", (), mode="soc_local")
+
+    plan_threads = _dc.replace(
+        base_plan,
+        arm_invocations=(inv_default, inv_dash_th, inv_long_threads, inv_eq_threads, inv_soc_local),
+        evaluation_units=(),
+    )
+
+    recorded_rayon: dict[str, str | None] = {}
+    rec_lock = threading.Lock()
+    orig_subproc_run = subprocess.run
+
+    def spy_subproc_run(cmd, *args, **kwargs):
+        c_list = [str(x) for x in cmd]
+        if "--stats-json" in c_list:
+            out_p = Path(c_list[c_list.index("--output") + 1])
+            st_p = Path(c_list[c_list.index("--stats-json") + 1])
+            env_passed = kwargs.get("env") or {}
+            for cand_inv in plan_threads.arm_invocations:
+                if out_p == cand_inv.out_path:
+                    with rec_lock:
+                        recorded_rayon[cand_inv.arm_id] = env_passed.get("RAYON_NUM_THREADS")
+                    break
+            _write_real_golden_vcf_gz(out_p, max_records=1, chrom_override="chr1")
+            st_p.parent.mkdir(parents=True, exist_ok=True)
+            st_p.write_text('{"cpu_seconds": 0.5, "exceptions_caught": 0}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(c_list, 0, stdout="", stderr="")
+        return orig_subproc_run(c_list, *args, **kwargs)
+
+    monkeypatch.setattr(orch.subprocess, "run", spy_subproc_run)
+
+    # 1. Hardware-resolved 32 vCPU / 128 GiB -> max_parallel=5, per_shard_threads=6
+    run_pod_compute_and_harvest_live(
+        plan_threads,
+        ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "rayon_par5_ledger.jsonl"),
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_subproc_run,
+        compute_only=True,
+    )
+    assert recorded_rayon["UC-1_default_no_th"] == "6"
+    assert recorded_rayon["UC-2_explicit_th"] is None
+    assert recorded_rayon["UC-3_explicit_threads"] is None
+    assert recorded_rayon["UC-4_explicit_threads_eq"] is None
+    assert recorded_rayon["Arm_SoC_local_mock"] is None
+    # inv.argv must not be mutated
+    assert "-th" not in inv_default.argv and "--threads" not in inv_default.argv
+
+    # 2. Serial mode (plane1_max_parallel_shards=1 -> per_shard_threads=0) preserves pre-existing env untouched
+    shutil.rmtree(plan_threads.calls_dir, ignore_errors=True)
+    shutil.rmtree(plan_threads.stats_dir, ignore_errors=True)
+    recorded_rayon.clear()
+    monkeypatch.setenv("RAYON_NUM_THREADS", "11")
+
+    run_pod_compute_and_harvest_live(
+        _dc.replace(plan_threads, arm_invocations=(inv_default, inv_dash_th)),
+        ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "rayon_serial_ledger.jsonl"),
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_subproc_run,
+        compute_only=True,
+        plane1_max_parallel_shards=1,
+    )
+    assert recorded_rayon["UC-1_default_no_th"] == "11"
+    assert recorded_rayon["UC-2_explicit_th"] == "11"
+
+
+def test_plane1_concurrent_fail_fast_cancellation_drain_and_oom_timeout_receipts(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify concurrent error handling & receipt fidelity:
+    1. Fail-fast under `plane1_max_parallel_shards=3` across 9 shards cancels queued unstarted
+       futures, drains in-flight sibling futures cleanly before raising (`active_in_flight == 0`
+       inside `except RuntimeError:`), and raises the exact `RuntimeError` including stderr tail.
+    2. Concurrent OOM (`-9`, `137`) + `TimeoutExpired` (`124`) + surviving shards preserve exact
+       deterministic `timed_out_shards` and `oom_killed_shards` receipts (and all-shards-timeout
+       still raises `RuntimeError`).
+    """
+    import dataclasses as _dc
+    import threading
+    import time as _time
+    import lib.oci_colocated_orchestrator as orch
+
+    ref_dst = oci_tmp_dir / "prestage" / "static" / "ref" / "GRCh38.d1.vd1.fa"
+    ref_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HG19_TEST_FA, ref_dst)
+    shutil.copy2(Path(f"{HG19_TEST_FA}.fai"), Path(f"{ref_dst}.fai"))
+
+    p3_mf = oci_tmp_dir / "p3_concurrent_fail_oom.json"
+    p3_obj = _write_verbatim_manifest_slice(p3_mf, {"P3_C12D2_NA12878_1000G_cram"})
+    for it in p3_obj["items"]:
+        _write_real_colo829_cram31_slice(oci_tmp_dir / "prestage" / str(it["dest"]), ref_fa=ref_dst)
+    base_p3 = build_colocated_pod_execution_plan(
+        "P3",
+        manifest_path=p3_mf,
+        cache_dir=oci_tmp_dir,
+        engine_tag="v1.3.x-baseline",
+        include_unseen_soc=False,
+        arms_filter=("Arm_B1",),
+    )
+    b1_24 = base_p3.arm_invocations[0]
+    orig_subproc_run = subprocess.run
+
+    # 1. Fail-fast test: 9 shards under max_parallel=3; shard_chr2 fails with rc=2 while chr1 & chr3 are in-flight
+    b1_9 = _dc.replace(b1_24, contig_shards=b1_24.contig_shards[:9])
+    plan_fail = _dc.replace(base_p3, arm_invocations=(b1_9,), evaluation_units=())
+
+    first_wave_bar = threading.Barrier(3, timeout=10.0)
+    ff_lock = threading.Lock()
+    active_in_flight = 0
+    started_contigs: list[str] = []
+
+    def fail_fast_subproc(cmd, *args, **kwargs):
+        nonlocal active_in_flight
+        c_list = [str(x) for x in cmd]
+        if "--stats-json" in c_list:
+            out_p = Path(c_list[c_list.index("--output") + 1])
+            st_p = Path(c_list[c_list.index("--stats-json") + 1])
+            ctg = out_p.name.split(".shard_", 1)[1].split(".vcf.gz", 1)[0]
+            with ff_lock:
+                active_in_flight += 1
+                started_contigs.append(ctg)
+            try:
+                if ctg in ("chr1", "chr2", "chr3"):
+                    first_wave_bar.wait()
+                if ctg == "chr2":
+                    return subprocess.CompletedProcess(
+                        c_list,
+                        2,
+                        stdout="",
+                        stderr="simulated fatal CRAM decode failure on chr2\n",
+                    )
+                _time.sleep(0.12)
+                _write_real_golden_vcf_gz(out_p, max_records=1, chrom_override="chr1")
+                st_p.parent.mkdir(parents=True, exist_ok=True)
+                st_p.write_text('{"cpu_seconds": 0.5, "exceptions_caught": 0}\n', encoding="utf-8")
+                return subprocess.CompletedProcess(c_list, 0, stdout="", stderr="")
+            finally:
+                with ff_lock:
+                    active_in_flight -= 1
+        return orig_subproc_run(c_list, *args, **kwargs)
+
+    monkeypatch.setattr(orch.subprocess, "run", fail_fast_subproc)
+    with pytest.raises(
+        RuntimeError,
+        match=r"Arm_B1.*shard=chr2.*failed with exit code 2.*simulated fatal CRAM decode failure on chr2",
+    ):
+        run_pod_compute_and_harvest_live(
+            plan_fail,
+            ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "fail_fast_ledger.jsonl"),
+            dry_run=False,
+            arm_runner=None,
+            eval_subprocess_runner=orig_subproc_run,
+            compute_only=True,
+            plane1_max_parallel_shards=3,
+        )
+    # In-flight sibling futures MUST already be drained (active_in_flight == 0) and queued tail cancelled!
+    assert active_in_flight == 0
+    assert len(started_contigs) < 9, f"Expected queued futures to be cancelled, but started {started_contigs}"
+
+    # 2. Concurrent OOM + TimeoutExpired receipt preservation + All-shards-timeout fail-closed check
+    shutil.rmtree(base_p3.calls_dir, ignore_errors=True)
+    shutil.rmtree(base_p3.stats_dir, ignore_errors=True)
+
+    def _mk_3shard_arm(arm_name: str):
+        shards_3 = tuple(
+            _dc.replace(
+                sh,
+                arm_id=arm_name,
+                argv=[tok.replace(".Arm_B1.", f".{arm_name}.") for tok in sh.argv],
+                out_path=Path(str(sh.out_path).replace(".Arm_B1.", f".{arm_name}.")),
+                stats_json_path=Path(str(sh.stats_json_path).replace(".Arm_B1.", f".{arm_name}.")),
+            )
+            for sh in (b1_24.contig_shards[0], b1_24.contig_shards[20], b1_24.contig_shards[21])
+        )
+        return _dc.replace(
+            b1_24,
+            arm_id=arm_name,
+            argv=[tok.replace(".Arm_B1.", f".{arm_name}.") for tok in b1_24.argv],
+            out_path=Path(str(b1_24.out_path).replace(".Arm_B1.", f".{arm_name}.")),
+            stats_json_path=Path(str(b1_24.stats_json_path).replace(".Arm_B1.", f".{arm_name}.")),
+            contig_shards=shards_3,
+        )
+
+    arm_mixed = _mk_3shard_arm("UC-12_mixed_to_oom")
+    arm_all_oom = _mk_3shard_arm("UC-12_all_oom_par")
+    plan_receipts = _dc.replace(
+        base_p3,
+        arm_invocations=(arm_mixed, arm_all_oom),
+        evaluation_units=(),
+    )
+
+    def mixed_oom_timeout_subproc(cmd, *args, **kwargs):
+        c_list = [str(x) for x in cmd]
+        if "--stats-json" in c_list:
+            out_p = Path(c_list[c_list.index("--output") + 1])
+            st_p = Path(c_list[c_list.index("--stats-json") + 1])
+            if "UC-12_mixed_to_oom.shard_chr1." in out_p.name:
+                # Delay slightly so chr21/chr22 finish BEFORE chr1 to verify deterministic receipt ordering!
+                _time.sleep(0.05)
+                raise subprocess.TimeoutExpired(c_list, timeout=float(kwargs.get("timeout") or 14400.0))
+            if "UC-12_mixed_to_oom.shard_chr21." in out_p.name:
+                return subprocess.CompletedProcess(c_list, -9, stdout="", stderr="Killed\n")
+            if "UC-12_all_oom_par." in out_p.name:
+                return subprocess.CompletedProcess(c_list, 137, stdout="", stderr="Killed\n")
+            _write_real_golden_vcf_gz(out_p, max_records=2, chrom_override="chr1")
+            st_p.parent.mkdir(parents=True, exist_ok=True)
+            st_p.write_text('{"cpu_seconds": 1.0, "wall_seconds": 0.25, "exceptions_caught": 0}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(c_list, 0, stdout="", stderr="")
+        return orig_subproc_run(c_list, *args, **kwargs)
+
+    monkeypatch.setattr(orch.subprocess, "run", mixed_oom_timeout_subproc)
+    res_rec = run_pod_compute_and_harvest_live(
+        plan_receipts,
+        ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "mixed_rec_ledger.jsonl"),
+        dry_run=False,
+        arm_runner=None,
+        eval_subprocess_runner=orig_subproc_run,
+        compute_only=True,
+        plane1_max_parallel_shards=4,
+    )
+    assert res_rec["completed_recorded"] is True
+    assert arm_mixed.out_path.is_file()
+    mixed_stats = json.loads(arm_mixed.stats_json_path.read_text(encoding="utf-8"))
+    assert mixed_stats["timed_out_shards"] == ["chr1"]
+    assert mixed_stats["oom_killed_shards"] == ["chr21"]
+
+    all_oom_stats = json.loads(arm_all_oom.stats_json_path.read_text(encoding="utf-8"))
+    assert all_oom_stats["oom_killed"] is True
+    assert all_oom_stats["oom_killed_shards"] == ["chr1", "chr21", "chr22"]
+
+    assert json.loads(arm_mixed.contig_shards[1].stats_json_path.read_text(encoding="utf-8"))["exit_code"] == -9
+    summary_rec = json.loads(orch._resolve_plane1_summary_path(plan_receipts).read_text(encoding="utf-8"))
+    assert [(r["arm_id"], r["contig"]) for r in summary_rec["timed_out_shards"]] == [
+        ("UC-12_mixed_to_oom", "chr1"),
+    ]
+    assert [(r["arm_id"], r["contig"], r["exit_code"]) for r in summary_rec["oom_killed_shards"]] == [
+        ("UC-12_mixed_to_oom", "chr21", 137),
+        ("UC-12_all_oom_par", "chr1", 137),
+        ("UC-12_all_oom_par", "chr21", 137),
+        ("UC-12_all_oom_par", "chr22", 137),
+    ]
+
+    # All-shards-timeout under concurrency still fails closed with RuntimeError
+    arm_all_to = _mk_3shard_arm("UC-12_all_timeout_par")
+    plan_all_to = _dc.replace(base_p3, arm_invocations=(arm_all_to,), evaluation_units=())
+
+    def all_timeout_subproc(cmd, *args, **kwargs):
+        c_list = [str(x) for x in cmd]
+        if "--stats-json" in c_list:
+            raise subprocess.TimeoutExpired(c_list, timeout=float(kwargs.get("timeout") or 14400.0))
+        return orig_subproc_run(c_list, *args, **kwargs)
+
+    monkeypatch.setattr(orch.subprocess, "run", all_timeout_subproc)
+    with pytest.raises(RuntimeError, match=r"UC-12_all_timeout_par.*timed out on ALL 3 shards"):
+        run_pod_compute_and_harvest_live(
+            plan_all_to,
+            ledger=CheckpointLedger(oci_tmp_dir / "runs" / "v1.3.x-baseline" / "all_to_ledger.jsonl"),
+            dry_run=False,
+            arm_runner=None,
+            eval_subprocess_runner=orig_subproc_run,
+            compute_only=True,
+            plane1_max_parallel_shards=3,
+        )
+
+
+
 
 
