@@ -656,3 +656,142 @@ def test_teardown_halt_flag_supervisor_lock_detach_409_recovery_dual_comp_and_8x
     assert plan_8x16.projected_usd == pytest.approx(expected_8x16, abs=0.05)
     assert plan_8x16.projected_usd <= 40.00
 
+
+def test_teardown_stage1_downgrades_undrained_volumes_to_0vpu_handles_malformed_vpu_and_dry_run(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("lib.oci_lifecycle_guard.time.sleep", lambda _s: None)
+
+    comp_id = "ocid1.compartment.oc1..stage1_guard"
+    vpu_updates: list[tuple[str, str]] = []
+    detached_atts: list[str] = []
+    deleted_vols: list[str] = []
+    terminated_vms: list[str] = []
+
+    class _Stage1GuardRunner(OciCliRunner):
+        def run_json(self, args, **kw):
+            if args[:3] == ["compute", "instance", "list"]:
+                if terminated_vms:
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.instance.drain_a1",
+                                "shape": "VM.Standard.A1.Flex",
+                                "lifecycle-state": "RUNNING",
+                                "shape-config": {"ocpus": 2, "memory-in-gbs": 12},
+                            }
+                        ]
+                    }
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.instance.drain_a1",
+                            "shape": "VM.Standard.A1.Flex",
+                            "lifecycle-state": "RUNNING",
+                            "shape-config": {"ocpus": 2, "memory-in-gbs": 12},
+                        },
+                        {
+                            "id": "ocid1.instance.paid_e5",
+                            "shape": "VM.Standard.E5.Flex",
+                            "lifecycle-state": "RUNNING",
+                            "shape-config": {"ocpus": 16, "memory-in-gbs": 128},
+                        },
+                    ]
+                }
+            if args[:3] == ["compute", "instance", "terminate"]:
+                terminated_vms.append(args[args.index("--instance-id") + 1])
+                return {"data": {}}
+            if args[:3] == ["compute", "volume-attachment", "list"]:
+                return {
+                    "data": [
+                        {
+                            "id": "ocid1.volatt.on_a1",
+                            "instance-id": "ocid1.instance.drain_a1",
+                            "volume-id": "ocid1.vol.undrained_20vpu",
+                            "lifecycle-state": "ATTACHED",
+                        },
+                        {
+                            "id": "ocid1.volatt.on_paid",
+                            "instance-id": "ocid1.instance.paid_e5",
+                            "volume-id": "ocid1.vol.undrained_fail_vpu",
+                            "lifecycle-state": "ATTACHED",
+                        },
+                    ]
+                }
+            if args[:3] == ["compute", "volume-attachment", "detach"]:
+                detached_atts.append(args[args.index("--volume-attachment-id") + 1])
+                return {"data": {}}
+            if args[:3] == ["bv", "volume", "list"]:
+                return {
+                    "data": [
+                        {"id": "ocid1.vol.undrained_20vpu", "lifecycle-state": "AVAILABLE", "vpus-per-gb": 20},
+                        {"id": "ocid1.vol.undrained_str10", "lifecycle-state": "AVAILABLE", "vpus-per-gb": "10"},
+                        {"id": "ocid1.vol.undrained_fail_vpu", "lifecycle-state": "AVAILABLE", "vpus-per-gb": 20},
+                        {"id": "ocid1.vol.undrained_0vpu", "lifecycle-state": "AVAILABLE", "vpus-per-gb": 0},
+                        {"id": "ocid1.vol.undrained_none", "lifecycle-state": "AVAILABLE", "vpus-per-gb": None},
+                        {"id": "ocid1.vol.undrained_bad", "lifecycle-state": "AVAILABLE", "vpus-per-gb": "malformed"},
+                        {"id": "ocid1.vol.undrained_bool", "lifecycle-state": "AVAILABLE", "vpus-per-gb": True},
+                        {"id": "ocid1.vol.undrained_nan", "lifecycle-state": "AVAILABLE", "vpus-per-gb": float("nan")},
+                        {"id": "ocid1.vol.undrained_inf", "lifecycle-state": "AVAILABLE", "vpus-per-gb": float("inf")},
+                        {"id": "ocid1.vol.drained_ok", "lifecycle-state": "AVAILABLE", "vpus-per-gb": 20},
+                    ]
+                }
+            if args[:3] == ["bv", "volume", "update"]:
+                vid = args[args.index("--volume-id") + 1]
+                vpu = args[args.index("--vpus-per-gb") + 1]
+                vpu_updates.append((vid, vpu))
+                if vid == "ocid1.vol.undrained_fail_vpu":
+                    raise RuntimeError("transient 409 volume update conflict")
+                return {"data": {}}
+            if args[:3] == ["bv", "volume", "delete"]:
+                deleted_vols.append(args[args.index("--volume-id") + 1])
+                return {"data": {}}
+            return {"data": []}
+
+    runner = _Stage1GuardRunner(dry_run=False)
+
+    # 1) dry_run=True emits zero mutating calls
+    dry_rep = run_day27_paid_teardown(
+        runner,
+        compartment_ocid=comp_id,
+        mode="always-free-sentinel",
+        verified_drained_volume_ocids=("ocid1.vol.drained_ok",),
+        force_delete_undrained=False,
+        dry_run=True,
+        cache_dir=oci_tmp_dir,
+        scan_tenancy_root=False,
+    )
+    assert dry_rep.dry_run is True
+    assert vpu_updates == []
+    assert detached_atts == []
+    assert terminated_vms == []
+
+    # 2) Live Stage-1 teardown (force_delete_undrained=False):
+    live_rep = run_day27_paid_teardown(
+        runner,
+        compartment_ocid=comp_id,
+        mode="always-free-sentinel",
+        verified_drained_volume_ocids=("ocid1.vol.drained_ok",),
+        force_delete_undrained=False,
+        dry_run=False,
+        cache_dir=oci_tmp_dir,
+        stop_supervisor_fn=lambda: None,
+        scan_tenancy_root=False,
+        rescan_delay_sec=0.0,
+    )
+    assert live_rep.kept_a1_vm_ocids == ("ocid1.instance.drain_a1",)
+    assert live_rep.terminated_vm_ocids == ("ocid1.instance.paid_e5",)
+    assert "ocid1.volatt.on_a1" not in detached_atts
+    assert "ocid1.volatt.on_paid" in detached_atts
+    assert live_rep.deleted_volume_ocids == ("ocid1.vol.drained_ok",)
+    assert "ocid1.vol.undrained_20vpu" in live_rep.refused_undrained_volume_ocids
+    # Only real >0 VPU undrained volumes are updated to 0 VPU, and only once (not repeated on rescan!)
+    assert vpu_updates == [
+        ("ocid1.vol.undrained_20vpu", "0"),
+        ("ocid1.vol.undrained_str10", "0"),
+        ("ocid1.vol.undrained_fail_vpu", "0"),
+    ]
+    assert any("volume_vpu_update_error(ocid1.vol.undrained_fail_vpu)" in w for w in live_rep.warnings)
+
+

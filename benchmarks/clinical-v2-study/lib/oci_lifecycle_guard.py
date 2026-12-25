@@ -930,6 +930,30 @@ def run_day27_paid_teardown(
                         warnings.append(
                             f"Refused to delete undrained block volume {vol_id} (not in verified_drained_volume_ocids)"
                         )
+                    raw_vpu = vol.get("vpus-per-gb")
+                    has_positive_vpu = False
+                    if raw_vpu is not None and not isinstance(raw_vpu, bool):
+                        try:
+                            vpu_val = float(raw_vpu)
+                            has_positive_vpu = 0.0 < vpu_val < float("inf")
+                        except (TypeError, ValueError, OverflowError):
+                            has_positive_vpu = False
+                    if has_positive_vpu and not dry_run and not is_rescan:
+                        try:
+                            runner.run_json(
+                                [
+                                    "bv",
+                                    "volume",
+                                    "update",
+                                    "--volume-id",
+                                    vol_id,
+                                    "--vpus-per-gb",
+                                    "0",
+                                    "--force",
+                                ]
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            warnings.append(f"volume_vpu_update_error({vol_id}):{exc}")
                     continue
                 if is_rescan and vol_id in deleted_vols and vol_id not in failed_ocids:
                     continue

@@ -1680,6 +1680,304 @@ def test_parallel_batch_equivalence_fail_closed_and_mock_runner_sequential_defau
         )
 
 
+def test_two_stage_budget_guard_preserves_undrained_volumes_at_270_and_purges_at_290_deadline_or_egress(
+    oci_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lib.drive_archive import _parse_iso_epoch
+    from lib.oci_control_plane import (
+        MAX_OCI_BUDGET_USD,
+        MAX_OCI_MONTHLY_EGRESS_BYTES,
+        OCI_EMERGENCY_HALT_FLAG_REL,
+        OCI_ZERO_SPEND_HARD_DEADLINE_UTC,
+        SPAWN_CUTOFF_OCI_USD,
+        STORAGE_EMERGENCY_PURGE_BUDGET_USD,
+        OciInfraManifest,
+        enforce_zero_true_spend_guard,
+    )
+
+    assert MAX_OCI_BUDGET_USD == pytest.approx(270.0)
+    assert SPAWN_CUTOFF_OCI_USD == pytest.approx(215.0)
+    assert STORAGE_EMERGENCY_PURGE_BUDGET_USD == pytest.approx(290.0)
+
+    monkeypatch.setattr("lib.oci_lifecycle_guard.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "lib.oci_lifecycle_guard.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, "", ""),
+    )
+
+    comp_id = "ocid1.compartment.oc1..studycomp_2stage"
+    ten_id = "ocid1.tenancy.oc1..roottenancy_2stage"
+    ssh_priv = oci_tmp_dir / "id_ed25519"
+    ssh_pub = oci_tmp_dir / "id_ed25519.pub"
+    ssh_priv.write_text("dummy", encoding="utf-8")
+    ssh_pub.write_text("dummy", encoding="utf-8")
+    infra = OciInfraManifest(
+        tenancy_name="paul62285",
+        tenancy_ocid=ten_id,
+        user_ocid="ocid1.user.oc1..testuser",
+        region="us-phoenix-1",
+        availability_domains=PHOENIX_ADS,
+        compartment_ocid=comp_id,
+        vcn_ocid="ocid1.vcn.oc1..testvcn",
+        public_subnet_ocid="ocid1.subnet.oc1..testsub",
+        budget_ocid="ocid1.budget.oc1..testbud",
+        ssh_private_key_path=ssh_priv,
+        ssh_public_key_path=ssh_pub,
+        raw={
+            "promo_start_utc": "2026-12-17T00:00:00Z",
+            "promo_hard_deadline_utc": OCI_ZERO_SPEND_HARD_DEADLINE_UTC,
+        },
+    )
+
+    def _run_scenario(
+        case_name: str,
+        *,
+        usage_usd: float,
+        now_iso: str,
+        egress_bytes: int = 0,
+    ) -> tuple[dict, Path, dict[str, list]]:
+        case_dir = oci_tmp_dir / case_name
+        (case_dir / "logs").mkdir(parents=True, exist_ok=True)
+        ledger = OciSpendLedger(case_dir / "logs" / "oci_spend_ledger.jsonl", max_budget_usd=MAX_OCI_BUDGET_USD)
+        if egress_bytes > 0:
+            ledger.record_outbound_egress(egress_bytes, resource_id="drain_a1", note="test_egress")
+
+        obs: dict[str, list] = {
+            "terminated_vms": [],
+            "detached_atts": [],
+            "deleted_vols": [],
+            "vpu_updates": [],
+        }
+
+        now_ep = _parse_iso_epoch(now_iso)
+        assert now_ep is not None
+        import datetime as _dt
+
+        recent_created_iso = (
+            _dt.datetime.fromtimestamp(now_ep - 3600.0, tz=_dt.timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+
+        class _ScenarioRunner(OciCliRunner):
+            def query_live_usage_usd(self, *a, **kw):
+                return usage_usd
+
+            def run_json(self, args, **kw):
+                cid = args[args.index("--compartment-id") + 1] if "--compartment-id" in args else ""
+                if args[:3] == ["compute", "instance", "list"]:
+                    if cid != comp_id:
+                        return {"data": []}
+                    return {
+                        "data": [
+                            {
+                                "id": "ocid1.instance.drain_a1",
+                                "shape": "VM.Standard.A1.Flex",
+                                "availability-domain": "JkfB:PHX-AD-1",
+                                "lifecycle-state": "RUNNING",
+                                "time-created": "2026-12-17T00:00:00Z",
+                                "shape-config": {"ocpus": 2, "memory-in-gbs": 12},
+                                "freeform-tags": {"vardictrust_role": "always_free_sentinel"},
+                            },
+                            {
+                                "id": "ocid1.instance.e5_worker",
+                                "shape": "VM.Standard.E5.Flex",
+                                "availability-domain": "JkfB:PHX-AD-1",
+                                "lifecycle-state": "RUNNING",
+                                "time-created": recent_created_iso,
+                                "shape-config": {"ocpus": 16, "memory-in-gbs": 128},
+                                "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+                                "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                            },
+                            {
+                                "id": "ocid1.instance.s3_worker",
+                                "shape": "VM.Standard3.Flex",
+                                "availability-domain": "JkfB:PHX-AD-2",
+                                "lifecycle-state": "RUNNING",
+                                "time-created": recent_created_iso,
+                                "shape-config": {"ocpus": 8, "memory-in-gbs": 64},
+                                "preemptible-instance-config": {"preemption-action": {"type": "TERMINATE"}},
+                                "freeform-tags": {"vardictrust_role": "phase1_worker"},
+                            },
+                        ]
+                        if not obs["terminated_vms"]
+                        else [
+                            {
+                                "id": "ocid1.instance.drain_a1",
+                                "shape": "VM.Standard.A1.Flex",
+                                "availability-domain": "JkfB:PHX-AD-1",
+                                "lifecycle-state": "RUNNING",
+                                "time-created": "2026-12-17T00:00:00Z",
+                                "shape-config": {"ocpus": 2, "memory-in-gbs": 12},
+                                "freeform-tags": {"vardictrust_role": "always_free_sentinel"},
+                            }
+                        ]
+                    }
+                if args[:3] == ["compute", "instance", "terminate"]:
+                    obs["terminated_vms"].append(args[args.index("--instance-id") + 1])
+                    return {"data": {}}
+                if args[:3] == ["compute", "volume-attachment", "list"]:
+                    if cid != comp_id:
+                        return {"data": []}
+                    rows = []
+                    if "ocid1.volatt.a1_drain" not in obs["detached_atts"]:
+                        rows.append(
+                            {
+                                "id": "ocid1.volatt.a1_drain",
+                                "instance-id": "ocid1.instance.drain_a1",
+                                "volume-id": "ocid1.vol.a1_attached_20vpu",
+                                "lifecycle-state": "ATTACHED",
+                            }
+                        )
+                    if "ocid1.volatt.e5_worker" not in obs["detached_atts"]:
+                        rows.append(
+                            {
+                                "id": "ocid1.volatt.e5_worker",
+                                "instance-id": "ocid1.instance.e5_worker",
+                                "volume-id": "ocid1.vol.w03_p5_20vpu",
+                                "lifecycle-state": "ATTACHED",
+                            }
+                        )
+                    return {"data": rows}
+                if args[:3] == ["compute", "volume-attachment", "detach"]:
+                    obs["detached_atts"].append(args[args.index("--volume-attachment-id") + 1])
+                    return {"data": {}}
+                if args[:3] == ["bv", "volume", "list"]:
+                    if cid != comp_id:
+                        return {"data": []}
+                    vols = [
+                        {
+                            "id": "ocid1.vol.a1_attached_20vpu",
+                            "size-in-gbs": 1200,
+                            "vpus-per-gb": 20,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": recent_created_iso,
+                            "freeform-tags": {"vardictrust_role": "staging"},
+                        },
+                        {
+                            "id": "ocid1.vol.w03_p5_20vpu",
+                            "size-in-gbs": 1500,
+                            "vpus-per-gb": 20,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": recent_created_iso,
+                            "freeform-tags": {"vardictrust_role": "staging"},
+                        },
+                        {
+                            "id": "ocid1.vol.w06_p8a_0vpu",
+                            "size-in-gbs": 2000,
+                            "vpus-per-gb": 0,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": recent_created_iso,
+                            "freeform-tags": {"vardictrust_role": "staging"},
+                        },
+                        {
+                            "id": "ocid1.vol.w00_p1_none_vpu",
+                            "size-in-gbs": 1000,
+                            "vpus-per-gb": None,
+                            "lifecycle-state": "AVAILABLE",
+                            "time-created": recent_created_iso,
+                            "freeform-tags": {"vardictrust_role": "staging"},
+                        },
+                    ]
+                    return {"data": [v for v in vols if v["id"] not in obs["deleted_vols"]]}
+                if args[:3] == ["bv", "volume", "update"]:
+                    vid = args[args.index("--volume-id") + 1]
+                    vpu = args[args.index("--vpus-per-gb") + 1]
+                    assert "--force" in args
+                    obs["vpu_updates"].append((vid, vpu))
+                    return {"data": {}}
+                if args[:3] == ["bv", "volume", "delete"]:
+                    obs["deleted_vols"].append(args[args.index("--volume-id") + 1])
+                    return {"data": {}}
+                return {"data": []}
+
+        rep = enforce_zero_true_spend_guard(
+            _ScenarioRunner(dry_run=False),
+            infra=infra,
+            spend_ledger=ledger,
+            cache_dir=case_dir,
+            now_epoch=_parse_iso_epoch(now_iso),
+        )
+        return rep, case_dir, obs
+
+    all_vol_ids = {
+        "ocid1.vol.a1_attached_20vpu",
+        "ocid1.vol.w03_p5_20vpu",
+        "ocid1.vol.w06_p8a_0vpu",
+        "ocid1.vol.w00_p1_none_vpu",
+    }
+
+    # Stage 1: $270.00 <= guarded_spend_usd < $290.00 on Day 8 (before Day-27)
+    rep_s1, dir_s1, obs_s1 = _run_scenario(
+        "stage1_compute_kill_preserve_vols",
+        usage_usd=265.0,  # + 16h lag burn puts guarded_spend_usd in [$270, $290)
+        now_iso="2026-12-25T17:00:00Z",
+    )
+    assert 270.0 <= rep_s1["guarded_spend_usd"] < 290.0
+    assert rep_s1["emergency_teardown_triggered"] is True
+    assert rep_s1["ok"] is False
+    assert rep_s1["force_delete_undrained"] is False
+    assert rep_s1["storage_emergency_purge_budget_usd"] == pytest.approx(290.0)
+    assert any(r.startswith("budget_cap_reached:") for r in rep_s1["trigger_reasons"])
+    assert (dir_s1 / OCI_EMERGENCY_HALT_FLAG_REL).is_file()
+    # Paid compute VMs terminated; Always-Free drain_a1 preserved with its attached undrained volume untouched!
+    assert set(obs_s1["terminated_vms"]) == {"ocid1.instance.e5_worker", "ocid1.instance.s3_worker"}
+    assert rep_s1["teardown_report"]["kept_a1_vm_ocids"] == ("ocid1.instance.drain_a1",)
+    assert "ocid1.volatt.a1_drain" not in obs_s1["detached_atts"]
+    assert "ocid1.volatt.e5_worker" in obs_s1["detached_atts"]
+    # ZERO undrained block volumes deleted; >0 VPU undrained volumes downgraded to 0 VPU exactly once!
+    assert obs_s1["deleted_vols"] == []
+    assert rep_s1["teardown_report"]["deleted_volume_ocids"] == ()
+    assert set(rep_s1["teardown_report"]["refused_undrained_volume_ocids"]) == all_vol_ids
+    assert obs_s1["vpu_updates"] == [
+        ("ocid1.vol.a1_attached_20vpu", "0"),
+        ("ocid1.vol.w03_p5_20vpu", "0"),
+    ]
+
+    # Stage 2a: guarded_spend_usd >= $290.00 -> force_delete_undrained=True purges all volumes ($0.00 card spend)
+    rep_s2a, dir_s2a, obs_s2a = _run_scenario(
+        "stage2a_290_storage_purge",
+        usage_usd=288.0,  # + 16h lag burn puts guarded_spend_usd >= $290.00
+        now_iso="2026-12-25T17:00:00Z",
+    )
+    assert rep_s2a["guarded_spend_usd"] >= 290.0
+    assert rep_s2a["emergency_teardown_triggered"] is True
+    assert rep_s2a["force_delete_undrained"] is True
+    assert rep_s2a["storage_emergency_purge_budget_usd"] == pytest.approx(290.0)
+    assert (dir_s2a / OCI_EMERGENCY_HALT_FLAG_REL).is_file()
+    assert set(obs_s2a["terminated_vms"]) == {"ocid1.instance.e5_worker", "ocid1.instance.s3_worker"}
+    assert set(obs_s2a["detached_atts"]) == {"ocid1.volatt.a1_drain", "ocid1.volatt.e5_worker"}
+    assert set(obs_s2a["deleted_vols"]) == all_vol_ids
+    assert set(rep_s2a["teardown_report"]["deleted_volume_ocids"]) == all_vol_ids
+    assert rep_s2a["teardown_report"]["refused_undrained_volume_ocids"] == ()
+
+    # Stage 2b: Day-27 promo_hard_deadline_reached -> force_delete_undrained=True even below $270
+    rep_s2b, _dir_s2b, obs_s2b = _run_scenario(
+        "stage2b_day27_deadline_purge",
+        usage_usd=150.0,
+        now_iso="2027-01-13T00:01:00Z",
+    )
+    assert rep_s2b["guarded_spend_usd"] < 270.0
+    assert rep_s2b["emergency_teardown_triggered"] is True
+    assert any(r.startswith("promo_hard_deadline_reached:") for r in rep_s2b["trigger_reasons"])
+    assert rep_s2b["force_delete_undrained"] is True
+    assert set(obs_s2b["deleted_vols"]) == all_vol_ids
+
+    # Stage 2c: egress_cap_reached -> force_delete_undrained=True even below $270 and before Day-27
+    rep_s2c, _dir_s2c, obs_s2c = _run_scenario(
+        "stage2c_egress_cap_purge",
+        usage_usd=150.0,
+        now_iso="2026-12-25T17:00:00Z",
+        egress_bytes=MAX_OCI_MONTHLY_EGRESS_BYTES,
+    )
+    assert rep_s2c["guarded_spend_usd"] < 270.0
+    assert rep_s2c["emergency_teardown_triggered"] is True
+    assert any(r.startswith("egress_cap_reached:") for r in rep_s2c["trigger_reasons"])
+    assert rep_s2c["force_delete_undrained"] is True
+    assert set(obs_s2c["deleted_vols"]) == all_vol_ids
+
+
+
 
 
 
