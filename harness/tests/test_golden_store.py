@@ -655,6 +655,62 @@ class TestWrappers(StoreCase):
         resolved = gs._sanitize_path("linked-store", "GOLDEN_STORE_DIR")
         self.assertEqual(resolved, pathlib.Path(os.path.realpath(ext_target)))
 
+        # _safe_child must return lexical child path (not symlink target) and _cell_lock / put
+        # must never delete a retained entry through a .lock or .tmp-* symlink.
+        cell_key = "deadbeefcafebabe"
+        cdir = gs.cell_dir(cell_key)
+        entry0 = cdir / "0"
+        entry0.mkdir(parents=True)
+        artifact = entry0 / "out"
+        artifact.write_bytes(b"retained-oracle-artifact")
+        stale_ts = time.time() - (gs.TMP_GC_S + 3600)
+        os.utime(entry0, (stale_ts, stale_ts))
+
+        lock_link = cdir / ".lock"
+        lock_link.symlink_to(entry0)
+        cdir_real = pathlib.Path(os.path.realpath(cdir))
+        self.assertEqual(gs._safe_child(cdir, ".lock"), cdir_real / ".lock")
+        with self.assertRaises(ValueError):
+            with gs._cell_lock(cell_key):
+                pass
+        self.assertTrue(artifact.is_file(), ".lock symlink must not delete retained entry 0")
+        lock_link.unlink()
+
+        tmp_link = cdir / ".tmp-999999"
+        tmp_link.symlink_to(entry0)
+        real_stale_tmp = cdir / ".tmp-888888"
+        real_stale_tmp.mkdir()
+        (real_stale_tmp / "leftover").write_bytes(b"stale")
+        os.utime(real_stale_tmp, (stale_ts, stale_ts))
+
+        src_out = self.write("new_out.txt", b"new-payload")
+        ident = {
+            "pin": "vardict-java=1.8.3",
+            "env_pin": "0" * 64,
+            "wrapper": "-",
+            "inputs": [],
+            "argv": [],
+            "env": {},
+        }
+        gs.put(cell_key, ident, "lbl", "java", {"out": str(src_out)}, None)
+        self.assertTrue(artifact.is_file(), ".tmp-* symlink must not delete retained entry 0")
+        self.assertTrue(tmp_link.is_symlink(), ".tmp-* symlink should be skipped untouched")
+        self.assertFalse(real_stale_tmp.exists(), "real stale .tmp-* directory should still be GC'd")
+
+        # Canonicalized _FORBIDDEN_ROOTS must reject both symlinked root and canonical target (macOS /etc -> /private/etc)
+        private_etc = self.tmp / "private_etc"
+        private_etc.mkdir()
+        (private_etc / "passwd").write_text("root:x:0:0\n", encoding="utf-8")
+        sym_etc = self.tmp / "sym_etc"
+        sym_etc.symlink_to(private_etc)
+        orig_forbidden = gs._FORBIDDEN_ROOTS
+        self.addCleanup(setattr, gs, "_FORBIDDEN_ROOTS", orig_forbidden)
+        gs._FORBIDDEN_ROOTS = (str(sym_etc),)
+        with self.assertRaises(ValueError):
+            gs._sanitize_path(str(sym_etc / "passwd"), "test")
+        with self.assertRaises(ValueError):
+            gs._sanitize_path(str(private_etc / "passwd"), "test")
+
 
 if __name__ == "__main__":
     unittest.main()

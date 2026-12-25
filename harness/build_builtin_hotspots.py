@@ -280,15 +280,15 @@ def sha256_file(path: Path) -> str:
 class FaiFasta:
     """Zero-dependency random-access FASTA reader backed by `.fai` index."""
 
-    def __init__(self, fasta_path: Path) -> None:
-        fai_path = Path(str(fasta_path) + ".fai")
-        if not fasta_path.is_file() or not fai_path.is_file():
-            raise FileNotFoundError(f"FASTA or .fai missing: {fasta_path}")
+    def __init__(self, fasta_path: Path, fai_path: Path | None = None) -> None:
+        resolved_fai = fai_path if fai_path is not None else Path(str(fasta_path) + ".fai")
+        if not fasta_path.is_file() or not resolved_fai.is_file():
+            raise FileNotFoundError(f"FASTA or .fai missing: {fasta_path} / {resolved_fai}")
         self.path = fasta_path
         self._fh = fasta_path.open("rb")
         self.index: dict[int, tuple[int, int, int, int]] = {}
         self.lengths: dict[int, int] = {}
-        with fai_path.open("r", encoding="utf-8") as fh:
+        with resolved_fai.open("r", encoding="utf-8") as fh:
             for ln in fh:
                 parts = ln.rstrip("\n").split("\t")
                 cid = CHROM_TO_ID.get(parts[0])
@@ -1076,6 +1076,13 @@ def _validate_path(raw: Path, label: str) -> Path:
     return Path(real)
 
 
+def _resolve_fasta_fai(raw_fasta: Path, canon_fasta: Path, label: str) -> Path:
+    alias_fai = _validate_path(Path(os.fspath(raw_fasta) + ".fai"), f"{label} (.fai)")
+    if alias_fai.is_file():
+        return alias_fai
+    return _validate_path(Path(os.fspath(canon_fasta) + ".fai"), f"{label} (.fai)")
+
+
 def _safe_child(base_dir: Path, leaf: str) -> Path:
     if (
         not leaf
@@ -1793,7 +1800,9 @@ def main() -> int:
 
     cache_dir = _validate_path(args.cache_dir, "--cache-dir")
     grch38_fa = _validate_path(args.grch38_fa, "--grch38-fa")
+    grch38_fai = _resolve_fasta_fai(args.grch38_fa, grch38_fa, "--grch38-fa")
     grch37_fa = _validate_path(args.grch37_fa, "--grch37-fa")
+    grch37_fai = _resolve_fasta_fai(args.grch37_fa, grch37_fa, "--grch37-fa")
     out_path = _validate_path(args.out, "--out")
 
     if args.download:
@@ -1805,8 +1814,8 @@ def main() -> int:
             raise FileNotFoundError(f"Missing cached input {p}; re-run with --download")
 
     print("[1/7] Opening GRCh38 & GRCh37 FASTA indices and UCSC LiftOver chains...")
-    fa38 = FaiFasta(grch38_fa)
-    fa37 = FaiFasta(grch37_fa)
+    fa38 = FaiFasta(grch38_fa, grch38_fai)
+    fa37 = FaiFasta(grch37_fa, grch37_fai)
     lift_37_to_38 = ChainLifter(_safe_child(cache_dir, "hg19ToHg38.over.chain.gz"))
     lift_38_to_37 = ChainLifter(_safe_child(cache_dir, "hg38ToHg19.over.chain.gz"))
 

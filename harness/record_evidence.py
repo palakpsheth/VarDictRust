@@ -32,6 +32,18 @@ def _validate_leaf(val: str, label: str = "name") -> str:
     return m.group(0)
 
 
+def _is_forbidden_path(real_path: str) -> bool:
+    for forbidden in _FORBIDDEN_ROOTS:
+        for root in (forbidden, os.path.realpath(forbidden)):
+            root_clean = root.rstrip(os.path.sep)
+            if root_clean and (
+                real_path == root_clean
+                or real_path.startswith(root_clean + os.path.sep)
+            ):
+                return True
+    return False
+
+
 def _sanitize_path(raw: str, label: str = "path") -> pathlib.Path:
     raw_str = os.fspath(raw)
     if (
@@ -46,9 +58,8 @@ def _sanitize_path(raw: str, label: str = "path") -> pathlib.Path:
         raise ValueError(f"record_evidence: invalid {label}: {raw!r}")
     if real == parent_real or ".." in pathlib.PurePath(real).parts:
         raise ValueError(f"record_evidence: root or traversal path rejected for {label}: {real!r}")
-    for forbidden in _FORBIDDEN_ROOTS:
-        if real == forbidden or real.startswith(forbidden + os.path.sep):
-            raise ValueError(f"record_evidence: forbidden system path for {label}: {real!r}")
+    if _is_forbidden_path(real):
+        raise ValueError(f"record_evidence: forbidden system path for {label}: {real!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(real)
     if not m:
         raise ValueError(f"record_evidence: unsafe characters in {label}: {real!r}")

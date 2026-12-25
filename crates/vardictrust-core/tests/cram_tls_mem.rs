@@ -44,13 +44,15 @@ fn validated_child_path(root: &Path, rel: &str) -> PathBuf {
         .expect("relative path must have file name");
     let parent_canon =
         std::fs::canonicalize(root_canon.join(rel_parent)).expect("canonicalize parent dir");
-    let candidate = std::fs::canonicalize(parent_canon.join(file_name)).expect("canonicalize path");
+    let lexical = parent_canon.join(file_name);
+    let candidate = std::fs::canonicalize(&lexical).expect("canonicalize path");
     assert!(
-        candidate.starts_with(&parent_canon),
-        "path escapes parent directory: {}",
+        lexical.starts_with(&parent_canon) && candidate.starts_with(&parent_canon),
+        "path escapes parent directory: {} -> {}",
+        lexical.display(),
         candidate.display()
     );
-    candidate
+    lexical
 }
 
 fn data_present(root: &Path) -> bool {
@@ -202,6 +204,34 @@ fn validated_child_path_allows_symlinked_scratch_and_rejects_traversal() {
     assert_eq!(
         resolved,
         std::fs::canonicalize(&ext_bed).expect("canonicalize ext_bed")
+    );
+
+    // Symlinked leaf alias within the same parent dir must preserve the alias filename so
+    // companion index discovery (.cram.crai / .fa.fai) looks beside the alias.
+    let target_cram = ext_hg008.join("real_target.cram");
+    std::fs::write(&target_cram, b"CRAM").expect("write target cram");
+    let alias_cram = ext_hg008.join("HG008-T.slice.cram");
+    symlink(&target_cram, &alias_cram).expect("symlink alias cram");
+    let resolved_alias =
+        validated_child_path(worktree.path(), "scratch/g4/hg008/HG008-T.slice.cram");
+    assert_eq!(
+        resolved_alias,
+        std::fs::canonicalize(&ext_hg008)
+            .expect("canonicalize ext_hg008")
+            .join("HG008-T.slice.cram")
+    );
+
+    // Leaf symlink escaping parent directory must be rejected
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside_dir.path().join("escaped.cram");
+    std::fs::write(&outside_file, b"OUTSIDE").expect("write outside file");
+    symlink(&outside_file, ext_hg008.join("escape.cram")).expect("symlink escape cram");
+    let escaped = std::panic::catch_unwind(|| {
+        validated_child_path(worktree.path(), "scratch/g4/hg008/escape.cram")
+    });
+    assert!(
+        escaped.is_err(),
+        "validated_child_path must reject leaf symlink escaping parent directory"
     );
 
     // Traversal components must still be rejected

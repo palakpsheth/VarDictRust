@@ -1032,6 +1032,72 @@ class TestEvidenceInputs(unittest.TestCase):
             )
             self.assertNotEqual(res_bad_env.returncode, 0, "Invalid RECORD_EVIDENCE_INPUTS must fail loudly")
 
+            # Canonicalized _FORBIDDEN_ROOTS (e.g. macOS /etc -> /private/etc) must block canonical target
+            private_etc = tpath / "private_etc"
+            private_etc.mkdir()
+            priv_passwd = private_etc / "passwd"
+            priv_passwd.write_text("root:x:0:0\n", encoding="utf-8")
+            probe_code = (
+                "import os, runpy, sys; "
+                "orig = os.path.realpath; "
+                f"os.path.realpath = lambda p: {str(private_etc)!r} + p[4:] if (p == '/etc' or p.startswith('/etc/')) else orig(p); "
+                f"sys.argv = [{str(ROOT_DIR / 'harness' / 'record_evidence.py')!r}, '--out-dir', {str(out_dir)!r}, "
+                f"'--input', {str(priv_passwd)!r}, 'priv-etc-test', 'MATCH', '-', '--', 'true']; "
+                f"runpy.run_path({str(ROOT_DIR / 'harness' / 'record_evidence.py')!r}, run_name='__main__')"
+            )
+            res_priv_etc = subprocess.run(
+                [sys.executable, "-c", probe_code],
+                cwd=ROOT_DIR,
+                env={**os.environ, "RECORD_EVIDENCE_FP": "1234567890abcdef"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(
+                res_priv_etc.returncode,
+                0,
+                "record_evidence.py must reject targets under canonicalized forbidden roots",
+            )
+
+    def test_build_builtin_hotspots_symlink_fasta_preserves_alias_fai(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "build_builtin_hotspots", ROOT_DIR / "harness" / "build_builtin_hotspots.py"
+        )
+        bbh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bbh)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = pathlib.Path(tmp)
+            # Case 1: alias.fa -> reference.fa where only alias.fa.fai exists
+            ref_fa = tpath / "reference.fa"
+            ref_fa.write_text(">chr1\nACGTACGT\n", encoding="utf-8")
+            alias_fa = tpath / "alias.fa"
+            alias_fa.symlink_to(ref_fa)
+            alias_fai = tpath / "alias.fa.fai"
+            alias_fai.write_text("chr1\t8\t6\t8\t9\n", encoding="utf-8")
+
+            canon_fa = bbh._validate_path(alias_fa, "--grch38-fa")
+            fai_path = bbh._resolve_fasta_fai(alias_fa, canon_fa, "--grch38-fa")
+            self.assertEqual(fai_path, pathlib.Path(os.path.realpath(alias_fai)))
+            fa = bbh.FaiFasta(canon_fa, fai_path)
+            try:
+                self.assertEqual(fa.fetch(1, 1, 8), "ACGTACGT")
+            finally:
+                fa.close()
+
+            # Case 2: fallback to reference.fa.fai when alias.fa.fai is absent
+            alias_fai.unlink()
+            ref_fai = tpath / "reference.fa.fai"
+            ref_fai.write_text("chr1\t8\t6\t8\t9\n", encoding="utf-8")
+            fai_fallback = bbh._resolve_fasta_fai(alias_fa, canon_fa, "--grch38-fa")
+            self.assertEqual(fai_fallback, pathlib.Path(os.path.realpath(ref_fai)))
+            fa2 = bbh.FaiFasta(canon_fa, fai_fallback)
+            try:
+                self.assertEqual(fa2.fetch(1, 2, 4), "CGTA")
+            finally:
+                fa2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

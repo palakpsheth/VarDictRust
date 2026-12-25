@@ -640,6 +640,23 @@ class TestConfusionRatchet(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cr._sanitize_path("/", "test")
 
+            # Canonicalized _FORBIDDEN_ROOTS (e.g. macOS /etc -> /private/etc) must block canonical target
+            private_etc = td / "private_etc"
+            private_etc.mkdir()
+            (private_etc / "passwd").write_text("root:x:0:0\n", encoding="utf-8")
+            sym_etc = td / "sym_etc"
+            sym_etc.symlink_to(private_etc)
+            orig_forbidden = cr._FORBIDDEN_ROOTS
+            try:
+                cr._FORBIDDEN_ROOTS = (str(sym_etc),)
+                with self.assertRaises(ValueError):
+                    cr._sanitize_path(sym_etc / "passwd", "test")
+                with self.assertRaises(ValueError):
+                    cr._sanitize_path(private_etc / "passwd", "test")
+                self.assertTrue(cr._is_forbidden_path(os.path.realpath(private_etc / "bin")))
+            finally:
+                cr._FORBIDDEN_ROOTS = orig_forbidden
+
 
 if __name__ == "__main__":
     unittest.main()

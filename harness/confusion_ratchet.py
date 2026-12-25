@@ -78,6 +78,18 @@ PORTABLE_RATCHET_REL = Path("harness/ratchets/portable_confusion_ratchet.json")
 RWD_RATCHET_REL = Path("harness/ratchets/rwd_clinical_confusion_ratchet.json")
 
 
+def _is_forbidden_path(real_path: str) -> bool:
+    for forbidden in _FORBIDDEN_ROOTS:
+        for root in (forbidden, os.path.realpath(forbidden)):
+            root_clean = root.rstrip(os.path.sep)
+            if root_clean and (
+                real_path == root_clean
+                or real_path.startswith(root_clean + os.path.sep)
+            ):
+                return True
+    return False
+
+
 def _sanitize_path(raw: str | Path, label: str = "path") -> Path:
     raw_str = os.fspath(raw)
     if (
@@ -92,9 +104,8 @@ def _sanitize_path(raw: str | Path, label: str = "path") -> Path:
         raise ValueError(f"confusion_ratchet: invalid {label}: {raw!r}")
     if real == parent_real or ".." in Path(real).parts:
         raise ValueError(f"confusion_ratchet: root or traversal path rejected for {label}: {real!r}")
-    for forbidden in _FORBIDDEN_ROOTS:
-        if real == forbidden or real.startswith(forbidden + os.path.sep):
-            raise ValueError(f"confusion_ratchet: forbidden system path for {label}: {real!r}")
+    if _is_forbidden_path(real):
+        raise ValueError(f"confusion_ratchet: forbidden system path for {label}: {real!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(real)
     if not m:
         raise ValueError(f"confusion_ratchet: unsafe characters in {label}: {real!r}")
@@ -735,10 +746,7 @@ def _resolve_vdr_bin(root_dir: Path) -> Path:
         if (
             conda_bin != conda_parent
             and os.path.isdir(conda_bin)
-            and not any(
-                conda_bin == f or conda_bin.startswith(f + os.path.sep)
-                for f in _FORBIDDEN_ROOTS
-            )
+            and not _is_forbidden_path(conda_bin)
         ):
             allowed_bases.append(conda_bin)
     cargo_target = os.environ.get("CARGO_TARGET_DIR")
@@ -748,10 +756,7 @@ def _resolve_vdr_bin(root_dir: Path) -> Path:
         if (
             ct_real != ct_parent
             and os.path.isdir(ct_real)
-            and not any(
-                ct_real == f or ct_real.startswith(f + os.path.sep)
-                for f in _FORBIDDEN_ROOTS
-            )
+            and not _is_forbidden_path(ct_real)
         ):
             allowed_bases.append(ct_real)
 

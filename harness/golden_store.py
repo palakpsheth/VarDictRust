@@ -31,6 +31,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,18 @@ def _validate_container_image(raw):
     return m.group(0)
 
 
+def _is_forbidden_path(real_path):
+    for forbidden in _FORBIDDEN_ROOTS:
+        for root in (forbidden, os.path.realpath(forbidden)):
+            root_clean = root.rstrip(os.path.sep)
+            if root_clean and (
+                real_path == root_clean
+                or real_path.startswith(root_clean + os.path.sep)
+            ):
+                return True
+    return False
+
+
 def _sanitize_path(raw, label="path", allow_dir=True):
     raw_str = os.fspath(raw)
     if (
@@ -89,9 +102,8 @@ def _sanitize_path(raw, label="path", allow_dir=True):
         raise ValueError(f"golden_store: invalid {label}: {raw!r}")
     if real == parent_real or ".." in pathlib.PurePath(real).parts:
         raise ValueError(f"golden_store: root or traversal path rejected for {label}: {real!r}")
-    for forbidden in _FORBIDDEN_ROOTS:
-        if real == forbidden or real.startswith(forbidden + os.path.sep):
-            raise ValueError(f"golden_store: forbidden system path for {label}: {real!r}")
+    if _is_forbidden_path(real):
+        raise ValueError(f"golden_store: forbidden system path for {label}: {real!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(real)
     if not m:
         raise ValueError(f"golden_store: unsafe characters in {label}: {real!r}")
@@ -104,16 +116,20 @@ def _sanitize_path(raw, label="path", allow_dir=True):
 def _safe_child(base, *parts):
     base_real = os.path.realpath(os.fspath(base))
     cleaned = [_validate_leaf(str(p), "path component") for p in parts]
-    candidate = os.path.realpath(os.path.join(base_real, *cleaned))
+    lexical = os.path.normpath(os.path.join(base_real, *cleaned))
+    candidate = os.path.realpath(lexical)
     try:
-        in_base = os.path.commonpath([base_real, candidate]) == base_real
+        in_base = (
+            os.path.commonpath([base_real, lexical]) == base_real
+            and os.path.commonpath([base_real, candidate]) == base_real
+        )
     except ValueError:
         in_base = False
-    if not in_base or candidate == base_real:
+    if not in_base or lexical == base_real or candidate == base_real:
         raise ValueError(f"golden_store: path escapes base {base_real}: {parts!r}")
-    m = _SAFE_ABS_PATH_RE.fullmatch(candidate)
+    m = _SAFE_ABS_PATH_RE.fullmatch(lexical)
     if not m:
-        raise ValueError(f"golden_store: unsafe child path: {candidate!r}")
+        raise ValueError(f"golden_store: unsafe child path: {lexical!r}")
     return pathlib.Path(m.group(0))
 
 
@@ -187,6 +203,8 @@ def _store_lock():
             os.mkdir(lock)
             break
         except FileExistsError:
+            if lock.is_symlink():
+                raise ValueError(f"golden_store: refusing symlink lock: {lock}")
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
                     shutil.rmtree(lock, ignore_errors=True)
@@ -323,6 +341,8 @@ def _cell_lock(key):
             os.mkdir(lock)
             break
         except FileExistsError:
+            if lock.is_symlink():
+                raise ValueError(f"golden_store: refusing symlink lock: {lock}")
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
                     shutil.rmtree(lock, ignore_errors=True)
@@ -484,6 +504,8 @@ def put(key, ident, label, kind, files, time_file, rc=0):
         n = len(m["entries"])
         tmp = _safe_child(d, f".tmp-{os.getpid()}")
         entry_dst = _safe_child(d, str(n))
+        if tmp.is_symlink() or entry_dst.is_symlink():
+            raise ValueError(f"golden_store: refusing symlink destination in cell {key}")
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
         try:
@@ -509,16 +531,28 @@ def put(key, ident, label, kind, files, time_file, rc=0):
         d_real = os.path.realpath(os.fspath(d))
         for t in d.glob(".tmp-*"):  # leftovers of killed runs
             try:
-                t_real = os.path.realpath(os.fspath(t))
-                if os.path.commonpath([d_real, t_real]) != d_real or t_real == d_real:
+                if t.is_symlink():
                     continue
-                m_t = _SAFE_ABS_PATH_RE.fullmatch(t_real)
+                t_leaf = _validate_leaf(t.name, "temp dir")
+                t_lex = os.path.normpath(os.path.join(d_real, t_leaf))
+                t_real = os.path.realpath(t_lex)
+                if (
+                    os.path.commonpath([d_real, t_lex]) != d_real
+                    or os.path.commonpath([d_real, t_real]) != d_real
+                    or t_lex == d_real
+                    or t_real == d_real
+                ):
+                    continue
+                m_t = _SAFE_ABS_PATH_RE.fullmatch(t_lex)
                 if not m_t:
                     continue
                 t_clean = m_t.group(0)
-                if time.time() - os.stat(t_clean).st_mtime > TMP_GC_S:
+                st = os.lstat(t_clean)
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                if time.time() - st.st_mtime > TMP_GC_S:
                     shutil.rmtree(t_clean, ignore_errors=True)
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
 
