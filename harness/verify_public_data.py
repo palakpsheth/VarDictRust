@@ -13393,6 +13393,27 @@ def ratchet_required(
     return bool(ratchet_cells) or suite == "all"
 
 
+def _validate_output_file_arg(
+    raw_path: str, flag_name: str, forbidden_dirs: tuple[Path, ...]
+) -> Path:
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError(f"invalid {flag_name} path: {raw_path!r}")
+    target_real = os.path.realpath(raw_path)
+    parent_real = os.path.realpath(os.path.dirname(target_real))
+    if (
+        os.path.commonpath([parent_real, target_real]) != parent_real
+        or target_real == parent_real
+    ):
+        raise ValueError(f"{flag_name} path escapes parent directory: {raw_path!r}")
+    for forbidden_dir in forbidden_dirs:
+        forb_real = os.path.realpath(os.fspath(forbidden_dir))
+        if os.path.commonpath([forb_real, target_real]) == forb_real:
+            raise ValueError(
+                f"refusing to write {flag_name} inside protected directory {forbidden_dir}"
+            )
+    return Path(target_real)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Single-pass DAG public-data omnibus verifier for VarDictRust."
@@ -13462,20 +13483,31 @@ def main() -> int:
     root_dir = script_dir.parent
     data_root = resolve_data_root(root_dir)
 
+    forbidden_output_dirs = (
+        root_dir / "benchmarks" / "evidence",
+        root_dir / "golden",
+        data_root / "benchmarks" / "evidence",
+        data_root / "golden",
+    )
+    json_summary_path: Path | None = None
     if args.json_summary:
-        js_abs = Path(args.json_summary).resolve()
-        for forbidden_dir in (
-            root_dir / "benchmarks" / "evidence",
-            root_dir / "golden",
-            data_root / "benchmarks" / "evidence",
-            data_root / "golden",
-        ):
-            if str(js_abs).startswith(str(forbidden_dir.resolve())):
-                print(
-                    f"ERROR: refusing to write --json-summary inside protected directory {forbidden_dir}",
-                    file=sys.stderr,
-                )
-                return 1
+        try:
+            json_summary_path = _validate_output_file_arg(
+                args.json_summary, "--json-summary", forbidden_output_dirs
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    emit_rwd_ratchet_path: Path | None = None
+    if args.emit_rwd_ratchet:
+        try:
+            emit_rwd_ratchet_path = _validate_output_file_arg(
+                args.emit_rwd_ratchet, "--emit-rwd-ratchet", forbidden_output_dirs
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     vdr_bin = (
         os.environ.get("VARDICTRUST_BIN")
@@ -13691,7 +13723,7 @@ def main() -> int:
             run_suite_ablation(paths, cache, metrics, metrics_lock)
 
         # Pillar B: Emit or hard-enforce the RWD clinical 4-quadrant confusion-matrix ratchet
-        if args.emit_rwd_ratchet:
+        if emit_rwd_ratchet_path is not None:
             all_rwd_cells = dict(
                 confusion_ratchet.measure_evidence_truth_cells(root_dir, data_root)
             )
@@ -13702,14 +13734,13 @@ def main() -> int:
                 "description": "Tier-2 RWD clinical 4-quadrant confusion-matrix monotonicity ratchet across GIAB, SEQC2, FFPE, HiFi, ONT/ONT-UL, RNA-Seq, and 5 WT negative-control blanks.",
                 "cells": all_rwd_cells,
             }
-            emit_p = Path(args.emit_rwd_ratchet)
-            emit_p.parent.mkdir(parents=True, exist_ok=True)
-            emit_p.write_text(
+            emit_rwd_ratchet_path.parent.mkdir(parents=True, exist_ok=True)
+            emit_rwd_ratchet_path.write_text(
                 json.dumps(rwd_payload, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
             print(
-                f"  [Ratchet] Emitted {len(all_rwd_cells)} RWD clinical confusion-matrix cells to {emit_p}"
+                f"  [Ratchet] Emitted {len(all_rwd_cells)} RWD clinical confusion-matrix cells to {emit_rwd_ratchet_path}"
             )
         elif ratchet_required(args.skip_ratchet_check, ratchet_cells, suite):
             obs_path = os.path.join(work_tmp, "observed_rwd_ratchet.json")
@@ -13745,8 +13776,23 @@ def main() -> int:
             "index_queries": audit_stats.index_queries,
             "metrics": metrics,
         }
-        if args.json_summary:
-            with open(args.json_summary, "w", encoding="utf-8") as fh:
+        if json_summary_path is not None:
+            js_real = os.path.realpath(os.fspath(json_summary_path))
+            js_parent = os.path.realpath(os.path.dirname(js_real))
+            if (
+                os.path.commonpath([js_parent, js_real]) != js_parent
+                or js_real == js_parent
+            ):
+                raise ValueError(
+                    f"--json-summary path escapes parent directory: {js_real!r}"
+                )
+            for forbidden_dir in forbidden_output_dirs:
+                forb_real = os.path.realpath(os.fspath(forbidden_dir))
+                if os.path.commonpath([forb_real, js_real]) == forb_real:
+                    raise ValueError(
+                        f"refusing to write --json-summary inside protected directory {forbidden_dir}"
+                    )
+            with open(js_real, "w", encoding="utf-8") as fh:
                 json.dump(summary, fh, indent=2, sort_keys=True)
 
         print(

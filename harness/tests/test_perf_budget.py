@@ -375,6 +375,28 @@ class TestPerfBudget(unittest.TestCase):
             res_fail.returncode, 0, "2.80x CRAM/BAM ratio in hg008-cram-twin must fail"
         )
 
+    def test_rejects_traversal_target_names(self):
+        """Target names with path traversal or path separators under --current must be rejected."""
+        curr = self.tmp_path / "curr_safe"
+        curr.mkdir(parents=True, exist_ok=True)
+        escape = self.tmp_path / "outside.json"
+        self._write_json(
+            escape,
+            {
+                "fingerprint": "abc123",
+                "rust_exit": 0,
+                "result": "MATCH",
+                "rust_wall_s": 1.0,
+            },
+        )
+        for bad_name in ("../outside", "../outside.json", "sub/name"):
+            res = self._run_budget("--current", str(curr), bad_name)
+            self.assertNotEqual(
+                res.returncode,
+                0,
+                f"Expected traversal target {bad_name!r} to be rejected",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1063,15 +1063,45 @@ def parse_cancerhotspots_codon_change(
     return results
 
 
+def _validate_path(raw: Path, label: str, *, allow_root: bool = False) -> Path:
+    raw_str = os.fspath(raw)
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError(f"Invalid {label} path: {raw_str!r}")
+    real = os.path.realpath(raw_str)
+    parent_real = os.path.realpath(os.path.dirname(real))
+    if os.path.commonpath([parent_real, real]) != parent_real:
+        raise ValueError(f"{label} path escapes parent directory: {raw_str!r}")
+    if not allow_root and real == parent_real:
+        raise ValueError(f"{label} path must not be filesystem root: {raw_str!r}")
+    return Path(real)
+
+
+def _safe_child(base_dir: Path, leaf: str) -> Path:
+    if (
+        not leaf
+        or "\x00" in leaf
+        or "/" in leaf
+        or "\\" in leaf
+        or leaf in (".", "..")
+    ):
+        raise ValueError(f"Unsafe child filename: {leaf!r}")
+    base_real = os.path.realpath(os.fspath(base_dir))
+    cand_real = os.path.realpath(os.path.join(base_real, leaf))
+    if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+        raise ValueError(f"Path {cand_real!r} escapes base directory {base_real!r}")
+    return Path(cand_real)
+
+
 def download_missing(cache_dir: Path) -> None:
+    cache_dir = _validate_path(cache_dir, "--cache-dir")
     cache_dir.mkdir(parents=True, exist_ok=True)
     for fname, url in UPSTREAM_FILES:
-        dest = cache_dir / fname
+        dest = _safe_child(cache_dir, fname)
         if dest.is_file() and dest.stat().st_size > 0:
             print(f"  [cached] {fname} ({dest.stat().st_size} B)")
             continue
         print(f"  [downloading] {fname} <- {url}")
-        tmp = cache_dir / (fname + ".tmp")
+        tmp = _safe_child(cache_dir, fname + ".tmp")
         req = urllib.request.Request(url, headers={"User-Agent": "VarDictRust/1.2"})
         with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:
             while True:
@@ -1761,25 +1791,30 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=Path("crates/vardictrust-core/src/hotspot_builtin.rs"))
     args = ap.parse_args()
 
+    cache_dir = _validate_path(args.cache_dir, "--cache-dir")
+    grch38_fa = _validate_path(args.grch38_fa, "--grch38-fa")
+    grch37_fa = _validate_path(args.grch37_fa, "--grch37-fa")
+    out_path = _validate_path(args.out, "--out")
+
     if args.download:
-        download_missing(args.cache_dir)
+        download_missing(cache_dir)
 
     for fname, _ in UPSTREAM_FILES:
-        p = args.cache_dir / fname
+        p = _safe_child(cache_dir, fname)
         if not p.is_file() or p.stat().st_size == 0:
             raise FileNotFoundError(f"Missing cached input {p}; re-run with --download")
 
     print("[1/7] Opening GRCh38 & GRCh37 FASTA indices and UCSC LiftOver chains...")
-    fa38 = FaiFasta(args.grch38_fa)
-    fa37 = FaiFasta(args.grch37_fa)
-    lift_37_to_38 = ChainLifter(args.cache_dir / "hg19ToHg38.over.chain.gz")
-    lift_38_to_37 = ChainLifter(args.cache_dir / "hg38ToHg19.over.chain.gz")
+    fa38 = FaiFasta(grch38_fa)
+    fa37 = FaiFasta(grch37_fa)
+    lift_37_to_38 = ChainLifter(_safe_child(cache_dir, "hg19ToHg38.over.chain.gz"))
+    lift_38_to_37 = ChainLifter(_safe_child(cache_dir, "hg38ToHg19.over.chain.gz"))
 
     print("[2/7] Loading GENCODE v19 (GRCh37) & v46 (GRCh38) CDS transcript models...")
-    tx37_by_id, tx37_by_gene = load_genepred_cds(args.cache_dir / "wgEncodeGencodeCompV19.txt.gz")
-    tx38_by_id, tx38_by_gene = load_genepred_cds(args.cache_dir / "wgEncodeGencodeCompV46.txt.gz")
-    lin_spans_37 = load_lineage_gene_spans(args.cache_dir / "wgEncodeGencodeCompV19.txt.gz")
-    lin_spans_38 = load_lineage_gene_spans(args.cache_dir / "wgEncodeGencodeCompV46.txt.gz")
+    tx37_by_id, tx37_by_gene = load_genepred_cds(_safe_child(cache_dir, "wgEncodeGencodeCompV19.txt.gz"))
+    tx38_by_id, tx38_by_gene = load_genepred_cds(_safe_child(cache_dir, "wgEncodeGencodeCompV46.txt.gz"))
+    lin_spans_37 = load_lineage_gene_spans(_safe_child(cache_dir, "wgEncodeGencodeCompV19.txt.gz"))
+    lin_spans_38 = load_lineage_gene_spans(_safe_child(cache_dir, "wgEncodeGencodeCompV46.txt.gz"))
     print(f"      GENCODE v19: {len(tx37_by_id)} coding tx ({len(tx37_by_gene)} genes); "
           f"v46: {len(tx38_by_id)} coding tx ({len(tx38_by_gene)} genes)")
 
@@ -1810,7 +1845,7 @@ def main() -> int:
     # Source 1: MSK CancerHotspots v2 (SNV-hotspots + INDEL-hotspots)
     # ------------------------------------------------------------------
     print("[3/7] Parsing Source 1 — MSK CancerHotspots v2 & Source 2 — 3D-Hotspots...")
-    ch_api = json.loads((args.cache_dir / "cancerhotspots_api_single.json").read_text(encoding="utf-8"))
+    ch_api = json.loads(_safe_child(cache_dir, "cancerhotspots_api_single.json").read_text(encoding="utf-8"))
     ch_gene_tx: dict[str, str] = {}
     for item in ch_api:
         g = item.get("hugoSymbol", "")
@@ -1818,7 +1853,7 @@ def main() -> int:
         if g and t:
             ch_gene_tx[g] = t
 
-    wb_ch = parse_biff8_xls(args.cache_dir / "hotspots_v2.xls")
+    wb_ch = parse_biff8_xls(_safe_child(cache_dir, "hotspots_v2.xls"))
     snv_tbl = wb_ch["SNV-hotspots"]
     snv_hdr = {str(h): idx for idx, h in enumerate(snv_tbl[0])}
     ch_snv_count = 0
@@ -1929,14 +1964,14 @@ def main() -> int:
     # ------------------------------------------------------------------
     # Source 2: 3D-Hotspots (`3d_hotspots.xls` Table S5 + API transcriptId)
     # ------------------------------------------------------------------
-    d3_api = json.loads((args.cache_dir / "3d_hotspots_api_single.json").read_text(encoding="utf-8"))
+    d3_api = json.loads(_safe_child(cache_dir, "3d_hotspots_api_single.json").read_text(encoding="utf-8"))
     d3_gene_tx: dict[str, str] = {}
     for item in d3_api:
         g = item.get("hugoSymbol", "")
         t = (item.get("transcriptId") or "").split(".", 1)[0]
         if g and t:
             d3_gene_tx[g] = t
-    wb_3d = parse_biff8_xls(args.cache_dir / "3d_hotspots.xls")
+    wb_3d = parse_biff8_xls(_safe_child(cache_dir, "3d_hotspots.xls"))
     s5 = wb_3d["Table S5"]
     # Also resolve per-gene best transcript if `d3_gene_tx` misses a gene
     d3_rows: list[tuple[str, str, str, int]] = []
@@ -2006,7 +2041,7 @@ def main() -> int:
     # ------------------------------------------------------------------
     print("[4/7] Parsing Source 3 — CIViC (CC0) & Source 5 — DoCM (CC BY 4.0)...")
     civic_added = 0
-    with (args.cache_dir / "civic_accepted.vcf").open("r", encoding="utf-8", errors="replace") as fh:
+    with _safe_child(cache_dir, "civic_accepted.vcf").open("r", encoding="utf-8", errors="replace") as fh:
         for ln in fh:
             if ln.startswith("#"):
                 continue
@@ -2038,7 +2073,7 @@ def main() -> int:
     # Source 5: DoCM curated variants (CC BY 4.0, GRCh37 native)
     # ------------------------------------------------------------------
     docm_silent: set[tuple[int, int, str, str]] = set()
-    with gzip.open(args.cache_dir / "docm_variants.tsv.gz", "rt", encoding="utf-8", errors="replace") as fh:
+    with gzip.open(_safe_child(cache_dir, "docm_variants.tsv.gz"), "rt", encoding="utf-8", errors="replace") as fh:
         hdr = fh.readline().rstrip("\n").split("\t")
         hmap = {k: i for i, k in enumerate(hdr)}
         for ln in fh:
@@ -2051,7 +2086,7 @@ def main() -> int:
                 if cid is not None and p[hmap["start"]].isdigit():
                     docm_silent.add((cid, int(p[hmap["start"]]), p[hmap["read"]].upper(), p[hmap["variant"]].upper()))
     docm_added = 0
-    with gzip.open(args.cache_dir / "docm_variants.vcf.gz", "rt", encoding="utf-8", errors="replace") as fh:
+    with gzip.open(_safe_child(cache_dir, "docm_variants.vcf.gz"), "rt", encoding="utf-8", errors="replace") as fh:
         for ln in fh:
             if ln.startswith("#"):
                 continue
@@ -2079,7 +2114,7 @@ def main() -> int:
     aa_re = re.compile(r"^([ACDEFGHIKLMNPQRSTVWY])(\d+)([ACDEFGHIKLMNPQRSTVWY*])$")
     chip_rows: list[tuple[str, str, int, str]] = []
     chip_checks: dict[str, list[tuple[int, str]]] = defaultdict(list)
-    with zipfile.ZipFile(args.cache_dir / "briansha_whitelist.zip") as zf:
+    with zipfile.ZipFile(_safe_child(cache_dir, "briansha_whitelist.zip")) as zf:
         txt = zf.read("whitelist_filter_20230531/CHIP_missense_vars_cv_08262022.txt").decode("utf-8", errors="replace")
         for ln in txt.splitlines()[1:]:
             parts = ln.strip().split("\t")
@@ -2152,10 +2187,10 @@ def main() -> int:
 
     print("[6/7] Streaming Source 4 — NCBI ClinVar GRCh38 & GRCh37 (ONC/SCI + Benign/AF scrub)...")
     cv38_onc, cv38_ben, cv38_af, cv38_st = parse_clinvar(
-        args.cache_dir / "clinvar_GRCh38.vcf.gz", fa38, cand_bins=bins_38
+        _safe_child(cache_dir, "clinvar_GRCh38.vcf.gz"), fa38, cand_bins=bins_38
     )
     cv37_onc, cv37_ben, cv37_af, cv37_st = parse_clinvar(
-        args.cache_dir / "clinvar_GRCh37.vcf.gz", fa37, cand_bins=bins_37
+        _safe_child(cache_dir, "clinvar_GRCh37.vcf.gz"), fa37, cand_bins=bins_37
     )
     scrub["silent_scrubbed"] += cv38_st["clinvar_silent_scrubbed"] + cv37_st["clinvar_silent_scrubbed"]
     for al in cv38_onc:
@@ -2280,7 +2315,7 @@ def main() -> int:
     )
     src_counts_38 = {b: sum(1 for *_, m in entries_38 if m & b) for b in all_bits}
     src_counts_37 = {b: sum(1 for *_, m in entries_37 if m & b) for b in all_bits}
-    input_digests = [(fn, sha256_file(args.cache_dir / fn)) for fn, _ in UPSTREAM_FILES]
+    input_digests = [(fn, sha256_file(_safe_child(cache_dir, fn))) for fn, _ in UPSTREAM_FILES]
 
     rust_src = format_rust_catalog(
         entries_38, entries_37, src_counts_38, src_counts_37, scrub, input_digests
@@ -2293,18 +2328,20 @@ def main() -> int:
     print(f"  Generated Rust size: {len(rust_src):,} bytes ({rust_src.count(chr(10)):,} lines)")
 
     if args.check:
-        existing = args.out.read_text(encoding="utf-8") if args.out.is_file() else ""
+        existing = out_path.read_text(encoding="utf-8") if out_path.is_file() else ""
         if existing != rust_src:
-            print(f"ERROR: {args.out} is out of sync with build_builtin_hotspots.py output", file=sys.stderr)
+            print(f"ERROR: {out_path} is out of sync with build_builtin_hotspots.py output", file=sys.stderr)
             return 1
-        print(f"OK: {args.out} matches regenerated catalog byte-for-byte.")
+        print(f"OK: {out_path} matches regenerated catalog byte-for-byte.")
         return 0
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = args.out.with_suffix(".rs.tmp")
+    out_dir = out_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_out = _safe_child(out_dir, out_path.name)
+    tmp = _safe_child(out_dir, out_path.with_suffix(".rs.tmp").name)
     tmp.write_text(rust_src, encoding="utf-8")
-    os.replace(tmp, args.out)
-    print(f"Wrote {args.out}")
+    os.replace(tmp, final_out)
+    print(f"Wrote {final_out}")
     return 0
 
 
