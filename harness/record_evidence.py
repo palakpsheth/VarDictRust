@@ -18,9 +18,61 @@ sep_idx = args.index("--")
 pre_args = args[:sep_idx]
 cmd = args[sep_idx + 1 :]
 
+_LEAF_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@:+~ ,=-]+$")
+_FORBIDDEN_ROOTS = ("/etc", "/proc", "/sys", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin")
+
+
+def _validate_leaf(val: str, label: str = "name") -> str:
+    if not isinstance(val, str) or not val or val in (".", "..") or "\x00" in val:
+        raise ValueError(f"record_evidence: invalid {label}: {val!r}")
+    m = _LEAF_RE.fullmatch(val)
+    if not m:
+        raise ValueError(f"record_evidence: invalid {label}: {val!r}")
+    return m.group(0)
+
+
+def _sanitize_path(raw: str, label: str = "path") -> pathlib.Path:
+    raw_str = os.fspath(raw)
+    if not isinstance(raw_str, str) or not raw_str or "\x00" in raw_str or "\n" in raw_str or "\r" in raw_str:
+        raise ValueError(f"record_evidence: invalid {label}: {raw!r}")
+    if ".." in pathlib.PurePath(raw_str).parts:
+        raise ValueError(f"record_evidence: path traversal rejected in {label}: {raw!r}")
+    real = os.path.realpath(raw_str)
+    if real == os.path.sep or ".." in pathlib.PurePath(real).parts:
+        raise ValueError(f"record_evidence: root or traversal path rejected for {label}: {real!r}")
+    for forbidden in _FORBIDDEN_ROOTS:
+        if real == forbidden or real.startswith(forbidden + os.path.sep):
+            raise ValueError(f"record_evidence: forbidden system path for {label}: {real!r}")
+    if not os.path.isabs(raw_str):
+        cwd_real = os.path.realpath(os.getcwd())
+        abs_lex = os.path.normpath(os.path.join(cwd_real, raw_str))
+        if os.path.commonpath([cwd_real, abs_lex]) != cwd_real:
+            raise ValueError(f"record_evidence: relative {label} escapes working directory: {raw!r}")
+    parent_real = os.path.dirname(real)
+    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
+        raise ValueError(f"record_evidence: invalid {label}: {raw!r}")
+    m = _SAFE_ABS_PATH_RE.fullmatch(real)
+    if not m:
+        raise ValueError(f"record_evidence: unsafe characters in {label}: {real!r}")
+    return pathlib.Path(m.group(0))
+
+
+def _safe_child(base: pathlib.Path, leaf: str) -> pathlib.Path:
+    base_real = os.path.realpath(os.fspath(base))
+    safe_leaf = _validate_leaf(leaf, "child filename")
+    cand_real = os.path.realpath(os.path.join(base_real, safe_leaf))
+    if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+        raise ValueError(f"record_evidence: child {leaf!r} escapes {base_real!r}")
+    m = _SAFE_ABS_PATH_RE.fullmatch(cand_real)
+    if not m:
+        raise ValueError(f"record_evidence: unsafe child path: {cand_real!r}")
+    return pathlib.Path(m.group(0))
+
+
 explicit_inputs = []
-out_dir = pathlib.Path("benchmarks/evidence")
-cram_time_arg = None
+raw_out_dir = "benchmarks/evidence"
+raw_cram_time = None
 pos_args = []
 i = 0
 while i < len(pre_args):
@@ -29,17 +81,20 @@ while i < len(pre_args):
         explicit_inputs.append(pre_args[i + 1])
         i += 2
     elif a == "--out-dir":
-        out_dir = pathlib.Path(pre_args[i + 1])
+        raw_out_dir = pre_args[i + 1]
         i += 2
     elif a == "--cram-time":
-        cram_time_arg = pathlib.Path(pre_args[i + 1])
+        raw_cram_time = pre_args[i + 1]
         i += 2
     else:
         pos_args.append(a)
         i += 1
 
-name, result, d = pos_args[0], pos_args[1], pos_args[2]
-keep = None if d == "-" else pathlib.Path(d)
+name = _validate_leaf(pos_args[0], "evidence name")
+result, d = pos_args[1], pos_args[2]
+out_dir = _sanitize_path(raw_out_dir, "--out-dir")
+cram_time_arg = _sanitize_path(raw_cram_time, "--cram-time") if raw_cram_time is not None else None
+keep = None if d == "-" else _sanitize_path(d, "keep dir")
 
 INPUT_EXTS = (
     ".fa",
@@ -102,10 +157,10 @@ def collect_inputs(cmd_tokens, extra_paths):
     recorded = []
 
     def add_path(p_str: str):
-        p = pathlib.Path(p_str)
+        p = _sanitize_path(p_str, "input path")
         if not p.is_file():
             return
-        norm = str(p)
+        norm = str(pathlib.PurePath(p_str))
         if norm in seen:
             return
         seen.add(norm)
@@ -119,7 +174,10 @@ def collect_inputs(cmd_tokens, extra_paths):
         )
 
     for c in candidates:
-        p = pathlib.Path(c)
+        try:
+            p = _sanitize_path(c, "input path")
+        except ValueError:
+            continue
         if not p.is_file():
             continue
         add_path(c)
@@ -147,14 +205,16 @@ def tv_file(path: pathlib.Path):
 def tv(p):
     if keep is None:
         return None
-    return tv_file(keep / p)
+    return tv_file(_safe_child(keep, p))
 
 
-cmp_txt = (keep / "compare.txt").read_text() if keep and (keep / "compare.txt").exists() else ""
+cmp_path = _safe_child(keep, "compare.txt") if keep is not None else None
+cmp_txt = cmp_path.read_text() if cmp_path is not None and cmp_path.exists() else ""
 m = re.search(r"^MATCH \((\d+) variants\)", cmp_txt, re.M)
+extra_path = _safe_child(keep, "extra.json") if keep is not None else None
 extra_in = (
-    json.loads((keep / "extra.json").read_text())
-    if keep and (keep / "extra.json").exists()
+    json.loads(extra_path.read_text())
+    if extra_path is not None and extra_path.exists()
     else None
 )
 cpp_tv = tv("cpp.time")
@@ -214,13 +274,15 @@ if skip_r.startswith(PRE_EXEC_SKIP):
     if not isinstance(extra, dict):
         extra = rec["extra"] = {}
     extra["cpp_head"] = [f"CPP: SKIP: {skip_r}"]
-elif keep is not None and (keep / "compare_cpp.txt").exists():
-    cpp_head = (keep / "compare_cpp.txt").read_text().splitlines()[:5]
-    extra = rec.get("extra")
-    if not isinstance(extra, dict):
-        extra = rec["extra"] = {}
-    extra["cpp_head"] = cpp_head
-out = out_dir / f"{name}.json"
+elif keep is not None:
+    cmp_cpp_path = _safe_child(keep, "compare_cpp.txt")
+    if cmp_cpp_path.exists():
+        cpp_head = cmp_cpp_path.read_text().splitlines()[:5]
+        extra = rec.get("extra")
+        if not isinstance(extra, dict):
+            extra = rec["extra"] = {}
+        extra["cpp_head"] = cpp_head
+out = _safe_child(out_dir, f"{name}.json")
 out.parent.mkdir(parents=True, exist_ok=True)
 out.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n")
 print(out)

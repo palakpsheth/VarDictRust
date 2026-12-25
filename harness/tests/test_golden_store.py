@@ -573,6 +573,45 @@ class TestWrappers(StoreCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("LABEL REF BAM BED OUT", r.stderr)
 
+    def test_security_hardening_rejects_traversal_and_bad_container_image(self):
+        for bad_img in (
+            "",
+            "--privileged",
+            "vardict-oracle:tag;id",
+            "vardict-oracle:tag bad",
+            "org/../evil:latest",
+            "vardict-oracle\x00:latest",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject image {bad_img!r}"):
+                gs._validate_container_image(bad_img)
+
+        for good_img in (
+            "vardict-oracle:linux-amd64",
+            "vardict-oracle:sha256-a",
+            "ghcr.io/org/vardict-oracle:1.8.3",
+            "localhost:5000/org/img:v1@sha256:" + "a" * 64,
+        ):
+            self.assertEqual(gs._validate_container_image(good_img), good_img)
+
+        for bad_key in ("", ".", "..", "../escape", "a/b", "key\x00x"):
+            with self.assertRaises(ValueError, msg=f"Should reject key {bad_key!r}"):
+                gs.cell_dir(bad_key)
+
+        for bad_path in ("../escape", "/etc/passwd", "/tmp/a\x00b", "/"):
+            with self.assertRaises(ValueError, msg=f"Should reject path {bad_path!r}"):
+                gs._sanitize_path(bad_path, "test")
+
+        # Symlinked relative store dir pointing to a valid external tempdir must still work
+        ext_target = pathlib.Path(tempfile.mkdtemp(prefix="gs-ext-"))
+        self.addCleanup(shutil.rmtree, ext_target, ignore_errors=True)
+        link_path = self.tmp / "linked-store"
+        link_path.symlink_to(ext_target)
+        orig_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, orig_cwd)
+        resolved = gs._sanitize_path("linked-store", "GOLDEN_STORE_DIR")
+        self.assertEqual(resolved, pathlib.Path(os.path.realpath(ext_target)))
+
 
 if __name__ == "__main__":
     unittest.main()

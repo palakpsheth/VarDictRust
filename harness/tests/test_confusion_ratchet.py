@@ -491,6 +491,51 @@ class TestConfusionRatchet(unittest.TestCase):
         for wc in wt_cells:
             self.assertEqual(wc["quadrants"]["fp_hotspot_wt"], 0)
 
+    def test_security_hardening_vdr_bin_and_path_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = pathlib.Path(tmpdir)
+            good_bin = td / "vardictrust"
+            good_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            good_bin.chmod(0o755)
+
+            bad_name_bin = td / "evil_sh"
+            bad_name_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            bad_name_bin.chmod(0o755)
+
+            saved_vdr = os.environ.get("VARDICTRUST_BIN")
+            saved_vb = os.environ.get("VARDICT_BIN")
+            try:
+                os.environ.pop("VARDICT_BIN", None)
+                os.environ["VARDICTRUST_BIN"] = str(good_bin)
+                resolved = cr._resolve_vdr_bin(ROOT_DIR)
+                self.assertEqual(resolved, pathlib.Path(os.path.realpath(good_bin)))
+
+                os.environ["VARDICTRUST_BIN"] = str(bad_name_bin)
+                with self.assertRaises(ValueError):
+                    cr._resolve_vdr_bin(ROOT_DIR)
+
+                os.environ["VARDICTRUST_BIN"] = "/bin/sh"
+                with self.assertRaises(ValueError):
+                    cr._resolve_vdr_bin(ROOT_DIR)
+
+                os.environ["VARDICTRUST_BIN"] = f"{td}/../vardictrust"
+                with self.assertRaises(ValueError):
+                    cr._resolve_vdr_bin(ROOT_DIR)
+            finally:
+                if saved_vdr is None:
+                    os.environ.pop("VARDICTRUST_BIN", None)
+                else:
+                    os.environ["VARDICTRUST_BIN"] = saved_vdr
+                if saved_vb is None:
+                    os.environ.pop("VARDICT_BIN", None)
+                else:
+                    os.environ["VARDICT_BIN"] = saved_vb
+
+            with self.assertRaises(ValueError):
+                cr._safe_subpath(td, "..", "escape.json")
+            with self.assertRaises(ValueError):
+                cr._sanitize_path("/etc/passwd", "test")
+
 
 if __name__ == "__main__":
     unittest.main()

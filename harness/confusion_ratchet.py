@@ -66,9 +66,63 @@ ALL_QUADRANT_KEYS = frozenset(HIGHER_IS_BETTER) | frozenset(LOWER_IS_BETTER)
 REQUIRED_TRUTH_QUADRANTS = ("tp_baseline", "tp_call", "fp", "fn", "tn_bases", "tn_sites")
 REQUIRED_WT_QUADRANTS = ("tp_baseline", "tp_call", "fp", "fn", "fp_hotspot_wt", "tn_bases", "tn_sites")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ALLOWED_VDR_BIN_NAMES = frozenset({"vardictrust", "vardictrust.exe"})
+_LEAF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@:+~ ,=-]+$")
+_VDR_BIN_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9._+@:=~ ,-]+/)*vardictrust(?:\.exe)?$")
+_FORBIDDEN_ROOTS = ("/etc", "/proc", "/sys", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin")
 
 PORTABLE_RATCHET_REL = Path("harness/ratchets/portable_confusion_ratchet.json")
 RWD_RATCHET_REL = Path("harness/ratchets/rwd_clinical_confusion_ratchet.json")
+
+
+def _sanitize_path(raw: str | Path, label: str = "path") -> Path:
+    raw_str = os.fspath(raw)
+    if not isinstance(raw_str, str) or not raw_str or "\x00" in raw_str or "\n" in raw_str or "\r" in raw_str:
+        raise ValueError(f"confusion_ratchet: invalid {label}: {raw!r}")
+    if ".." in Path(raw_str).parts:
+        raise ValueError(f"confusion_ratchet: path traversal rejected in {label}: {raw!r}")
+    real = os.path.realpath(raw_str)
+    if real == os.path.sep or ".." in Path(real).parts:
+        raise ValueError(f"confusion_ratchet: root or traversal path rejected for {label}: {real!r}")
+    for forbidden in _FORBIDDEN_ROOTS:
+        if real == forbidden or real.startswith(forbidden + os.path.sep):
+            raise ValueError(f"confusion_ratchet: forbidden system path for {label}: {real!r}")
+    if not os.path.isabs(raw_str):
+        cwd_real = os.path.realpath(os.getcwd())
+        abs_lex = os.path.normpath(os.path.join(cwd_real, raw_str))
+        if os.path.commonpath([cwd_real, abs_lex]) != cwd_real:
+            raise ValueError(f"confusion_ratchet: relative {label} escapes working directory: {raw!r}")
+    parent_real = os.path.dirname(real)
+    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
+        raise ValueError(f"confusion_ratchet: invalid {label}: {raw!r}")
+    m = _SAFE_ABS_PATH_RE.fullmatch(real)
+    if not m:
+        raise ValueError(f"confusion_ratchet: unsafe characters in {label}: {real!r}")
+    return Path(m.group(0))
+
+
+def _safe_subpath(base: Path, *parts: str | Path) -> Path:
+    base_real = os.path.realpath(base)
+    rel_parts: list[str] = []
+    for part in parts:
+        ps = os.fspath(part)
+        if "\x00" in ps or "\n" in ps or "\r" in ps:
+            raise ValueError(f"confusion_ratchet: unsafe path component: {part!r}")
+        p_obj = Path(ps)
+        if p_obj.is_absolute() or ".." in p_obj.parts:
+            raise ValueError(f"confusion_ratchet: traversal rejected in relative path: {part!r}")
+        for seg in p_obj.parts:
+            if seg in (".", "..") or not _LEAF_NAME_RE.fullmatch(seg):
+                raise ValueError(f"confusion_ratchet: invalid path segment {seg!r} in {part!r}")
+        rel_parts.append(ps)
+    cand_real = os.path.realpath(os.path.join(base_real, *rel_parts))
+    if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+        raise ValueError(f"confusion_ratchet: path escapes base {base_real}: {parts!r}")
+    m = _SAFE_ABS_PATH_RE.fullmatch(cand_real)
+    if not m:
+        raise ValueError(f"confusion_ratchet: unsafe child path: {cand_real!r}")
+    return Path(m.group(0))
 
 EVIDENCE_TRUTH_CELLS: dict[str, tuple[str, str]] = {
     "rwd_evidence_hg002_truth_vardictjava": ("hg002-truth.json", "optimal"),
@@ -85,8 +139,9 @@ _SHACACHE_DISK: dict[Path, dict[str, str]] = {}
 
 
 def sha256_file(path: str | Path) -> str:
+    safe_p = _sanitize_path(path, "hash input")
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with open(safe_p, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
@@ -602,19 +657,87 @@ def tighten_ratchet_data(
 # Portable Tier-1 Live Measurement Runner (zero JVM, zero scratch/g4, <5s)
 # =============================================================================
 
+def _resolve_vdr_bin(root_dir: Path) -> Path:
+    """Resolve and validate the vardictrust executable with basename and containment checks."""
+    vdr_env = os.environ.get("VARDICTRUST_BIN") or os.environ.get("VARDICT_BIN")
+    if not vdr_env:
+        cand = _safe_subpath(root_dir, "target", "release", "vardictrust")
+        cand_real = os.fspath(cand)
+        if not (os.path.isfile(cand_real) and os.access(cand_real, os.X_OK)):
+            raise FileNotFoundError(f"Executable vardictrust binary not found at {cand}")
+        m = _VDR_BIN_PATH_RE.fullmatch(cand_real)
+        if not m or ".." in Path(cand_real).parts:
+            raise ValueError(f"confusion_ratchet: invalid vardictrust binary path: {cand_real!r}")
+        return Path(m.group(0))
+
+    safe_cand = _sanitize_path(vdr_env, "VARDICTRUST_BIN")
+    cand_real = os.fspath(safe_cand)
+    bin_name = os.path.basename(cand_real)
+    if bin_name not in ALLOWED_VDR_BIN_NAMES:
+        raise ValueError(
+            f"confusion_ratchet: VARDICTRUST_BIN basename {bin_name!r} not in allowlist {sorted(ALLOWED_VDR_BIN_NAMES)}"
+        )
+    if not (os.path.isfile(cand_real) and os.access(cand_real, os.X_OK)):
+        raise FileNotFoundError(f"Executable vardictrust binary not found at {cand_real}")
+
+    allowed_bases: list[str] = [
+        os.path.realpath(root_dir),
+        os.path.realpath(os.getcwd()),
+        os.path.realpath(tempfile.gettempdir()),
+    ]
+    for tmp_root in ("/tmp", "/var/tmp"):
+        if os.path.isdir(tmp_root):
+            allowed_bases.append(os.path.realpath(tmp_root))
+    try:
+        common = subprocess.check_output(
+            ["git", "-C", os.fspath(root_dir), "rev-parse", "--git-common-dir"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            shell=False,
+        ).strip()
+        if common:
+            allowed_bases.append(
+                os.path.realpath(os.path.dirname(os.path.realpath(os.path.join(os.fspath(root_dir), common))))
+            )
+    except Exception:
+        pass
+    cargo_target = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target:
+        ct_path = _sanitize_path(cargo_target, "CARGO_TARGET_DIR")
+        if ct_path.is_dir():
+            allowed_bases.append(os.fspath(ct_path))
+
+    if not any(os.path.commonpath([base, cand_real]) == base for base in allowed_bases):
+        raise ValueError(
+            f"confusion_ratchet: VARDICTRUST_BIN {cand_real!r} is outside allowed roots (repo, CARGO_TARGET_DIR, tempdir)"
+        )
+    m = _VDR_BIN_PATH_RE.fullmatch(cand_real)
+    if not m or ".." in Path(cand_real).parts:
+        raise ValueError(f"confusion_ratchet: invalid VARDICTRUST_BIN path: {cand_real!r}")
+    return Path(m.group(0))
+
+
 def _resolve_portable_assets(root_dir: Path) -> tuple[Path, Path, Path, Path]:
     """Return (vdr_bin, vj_bams_dir, fa_dir, v120_tsv_gz) from git-tracked repo assets."""
-    vdr_env = os.environ.get("VARDICTRUST_BIN") or os.environ.get("VARDICT_BIN")
-    vdr_bin = Path(vdr_env) if vdr_env else (root_dir / "target" / "release" / "vardictrust")
-    if not (vdr_bin.is_file() and os.access(vdr_bin, os.X_OK)):
-        raise FileNotFoundError(f"Executable vardictrust binary not found at {vdr_bin}")
-
-    vj_bams = root_dir / "VarDictJava" / "src" / "test" / "resources" / "com" / "astrazeneca" / "vardict" / "integrationtests"
-    fa_dir = root_dir / "VarDictJava" / "testdata" / "fastas"
-    v120_tsv = root_dir / "fixtures" / "v120" / "v120_real_loci.tsv.gz"
-    if not (fa_dir / "hg1k.fa").is_file() or not (fa_dir / "hg19.fa").is_file():
-        subprocess.run([sys.executable, str(root_dir / "harness" / "convert_fastas.py")], check=True)
-    for req in (vj_bams, fa_dir / "hg1k.fa", fa_dir / "hg19.fa", fa_dir / "GRCh37.fa", v120_tsv):
+    vdr_bin = _resolve_vdr_bin(root_dir)
+    vj_bams = _safe_subpath(
+        root_dir, "VarDictJava", "src", "test", "resources", "com", "astrazeneca", "vardict", "integrationtests"
+    )
+    fa_dir = _safe_subpath(root_dir, "VarDictJava", "testdata", "fastas")
+    v120_tsv = _safe_subpath(root_dir, "fixtures", "v120", "v120_real_loci.tsv.gz")
+    if not (_safe_subpath(fa_dir, "hg1k.fa").is_file() and _safe_subpath(fa_dir, "hg19.fa").is_file()):
+        subprocess.run(
+            [sys.executable, str(_safe_subpath(root_dir, "harness", "convert_fastas.py"))],
+            check=True,
+            shell=False,
+        )
+    for req in (
+        vj_bams,
+        _safe_subpath(fa_dir, "hg1k.fa"),
+        _safe_subpath(fa_dir, "hg19.fa"),
+        _safe_subpath(fa_dir, "GRCh37.fa"),
+        v120_tsv,
+    ):
         if not req.exists():
             raise FileNotFoundError(f"Missing portable fixture asset: {req}")
     return vdr_bin, vj_bams, fa_dir, v120_tsv
@@ -738,7 +861,11 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
 
         def run_vdr(args: list[str]) -> str:
             return subprocess.check_output(
-                [str(vdr_bin), *args], text=True, stderr=subprocess.DEVNULL, timeout=60
+                [str(vdr_bin), *args],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                shell=False,
             )
 
         observed: dict[str, dict[str, Any]] = {}
@@ -960,10 +1087,10 @@ def measure_portable_cells(root_dir: Path) -> dict[str, dict[str, Any]]:
 
 def measure_evidence_truth_cells(root_dir: Path, data_root: Path) -> dict[str, dict[str, Any]]:
     """Extract frozen `--compat=vardictjava` confusion-matrix cells from `benchmarks/evidence/*-truth.json`."""
-    ev_dir = root_dir / "benchmarks" / "evidence"
+    ev_dir = _safe_subpath(root_dir, "benchmarks", "evidence")
     observed: dict[str, dict[str, Any]] = {}
     for cid, (fname, slot) in EVIDENCE_TRUTH_CELLS.items():
-        fpath = ev_dir / fname
+        fpath = _safe_subpath(ev_dir, fname)
         if not fpath.is_file():
             continue
         data = json.loads(fpath.read_text(encoding="utf-8"))
@@ -1080,12 +1207,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-git-monotonic", metavar="BASE_REF", default=None, help="Anti-tamper git guard comparing HEAD ratchets against BASE_REF.")
     args = parser.parse_args(argv)
 
-    root_dir = args.repo_root.resolve()
+    root_dir = _sanitize_path(args.repo_root, "--repo-root")
     data_root = _resolve_data_root(root_dir)
     did_action = False
 
     if args.emit_portable is not None:
         did_action = True
+        emit_path = _sanitize_path(args.emit_portable, "--emit-portable")
         obs = measure_portable_cells(root_dir)
         payload = {
             "schema_version": SCHEMA_VERSION,
@@ -1093,13 +1221,13 @@ def main(argv: list[str] | None = None) -> int:
             "description": "Portable Tier-1 4-quadrant clinical confusion-matrix ratchet (zero JVM, zero scratch/g4).",
             "cells": obs,
         }
-        args.emit_portable.parent.mkdir(parents=True, exist_ok=True)
-        args.emit_portable.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print(f"Wrote {len(obs)} portable confusion-matrix cells to {args.emit_portable}")
+        emit_path.parent.mkdir(parents=True, exist_ok=True)
+        emit_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Wrote {len(obs)} portable confusion-matrix cells to {emit_path}")
 
     if args.check_portable:
         did_action = True
-        ratchet_path = root_dir / PORTABLE_RATCHET_REL
+        ratchet_path = _safe_subpath(root_dir, PORTABLE_RATCHET_REL)
         if not ratchet_path.is_file():
             print(f"FAIL confusion_ratchet: missing {ratchet_path}", file=sys.stderr)
             return 1
@@ -1125,7 +1253,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check_rwd:
         did_action = True
-        ratchet_path = root_dir / RWD_RATCHET_REL
+        ratchet_path = _safe_subpath(root_dir, RWD_RATCHET_REL)
         if not ratchet_path.is_file():
             print(f"FAIL confusion_ratchet: missing {ratchet_path}", file=sys.stderr)
             return 1
@@ -1140,7 +1268,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.from_evidence:
             obs_cells.update(measure_evidence_truth_cells(root_dir, data_root))
         if args.observed is not None:
-            raw_obs = json.loads(args.observed.read_text(encoding="utf-8"))
+            obs_path = _sanitize_path(args.observed, "--observed")
+            raw_obs = json.loads(obs_path.read_text(encoding="utf-8"))
             if isinstance(raw_obs, dict) and "cells" in raw_obs and isinstance(raw_obs["cells"], dict):
                 obs_cells.update(raw_obs["cells"])
             elif isinstance(raw_obs, dict):
@@ -1186,9 +1315,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.observed is None:
             print("FAIL confusion_ratchet --tighten requires --observed <json>", file=sys.stderr)
             return 2
-        rpath = args.tighten.resolve()
+        rpath = _sanitize_path(args.tighten, "--tighten")
         ratchet = json.loads(rpath.read_text(encoding="utf-8"))
-        raw_obs = json.loads(args.observed.read_text(encoding="utf-8"))
+        raw_obs = json.loads(_sanitize_path(args.observed, "--observed").read_text(encoding="utf-8"))
         obs_cells = raw_obs["cells"] if isinstance(raw_obs, dict) and isinstance(raw_obs.get("cells"), dict) else raw_obs
         updated, changes, errs = tighten_ratchet_data(ratchet, obs_cells)
         if errs:
@@ -1204,7 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify_git_monotonic is not None:
         did_action = True
         base_ref = args.verify_git_monotonic
-        prov_path = root_dir / "golden" / "PROVENANCE"
+        prov_path = _safe_subpath(root_dir, "golden", "PROVENANCE")
         prov_text = prov_path.read_text(encoding="utf-8") if prov_path.is_file() else ""
         ref_ok = subprocess.run(
             ["git", "-C", str(root_dir), "rev-parse", "--verify", base_ref],
@@ -1219,7 +1348,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"base ref {base_ref!r} could not be resolved via `git rev-parse --verify` (fail-closed anti-tamper guard)"
             )
         for rel in (PORTABLE_RATCHET_REL, RWD_RATCHET_REL):
-            fpath = root_dir / rel
+            fpath = _safe_subpath(root_dir, rel)
             if not fpath.is_file():
                 all_errs.append(f"MISSING required ratchet file: {rel.as_posix()}")
                 continue

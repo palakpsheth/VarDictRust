@@ -856,6 +856,60 @@ class TestEvidenceInputs(unittest.TestCase):
         self.assertIn("resolve_data_root", accept)
         self.assertIn('"$DATA_ROOT/scratch/g4/multimodal"', accept)
 
+    def test_record_evidence_rejects_traversal_and_handles_env_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = pathlib.Path(tmp)
+            env_file = tpath / "env_ref.fa"
+            env_file.write_bytes(b">chr1\nACGT\n")
+            out_dir = tpath / "evidence"
+
+            # Traversal in evidence name must fail closed
+            res_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "harness" / "record_evidence.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    "../escape",
+                    "MATCH",
+                    "-",
+                    "--",
+                    "true",
+                ],
+                cwd=ROOT_DIR,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_bad.returncode, 0, "Traversal in evidence name must be rejected")
+
+            # RECORD_EVIDENCE_INPUTS legitimate path must still be recorded accurately
+            env = {**os.environ, "RECORD_EVIDENCE_INPUTS": str(env_file)}
+            res_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "harness" / "record_evidence.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    "env-input-test",
+                    "MATCH",
+                    "-",
+                    "--",
+                    "true",
+                ],
+                cwd=ROOT_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, f"record_evidence.py failed: {res_ok.stderr}")
+            data = json.loads((out_dir / "env-input-test.json").read_text(encoding="utf-8"))
+            by_path = {entry["path"]: entry for entry in data["inputs"]}
+            self.assertIn(str(env_file), by_path)
+            self.assertEqual(
+                by_path[str(env_file)]["sha256"],
+                hashlib.sha256(env_file.read_bytes()).hexdigest(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
