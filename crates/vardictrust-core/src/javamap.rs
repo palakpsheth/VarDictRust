@@ -2657,10 +2657,16 @@ public class BatchJavaMapOracle {
     }
 }
 "#;
+        let child_path = std::env::join_paths([
+            bin_dir.as_path(),
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .expect("join PATH");
         let src_path = dir.path().join("BatchJavaMapOracle.java");
         std::fs::write(&src_path, java_src).expect("write BatchJavaMapOracle.java");
         let compile = Command::new("javac")
-            .env("PATH", &bin_dir)
+            .env("PATH", &child_path)
             .arg(&src_path)
             .output()
             .expect("spawn javac");
@@ -2671,7 +2677,7 @@ public class BatchJavaMapOracle {
         );
 
         let ver_out = Command::new("java")
-            .env("PATH", &bin_dir)
+            .env("PATH", &child_path)
             .arg("-version")
             .output()
             .expect("java -version");
@@ -2681,7 +2687,7 @@ public class BatchJavaMapOracle {
             String::from_utf8_lossy(&ver_out.stderr)
         );
         let mut cmd = Command::new("java");
-        cmd.env("PATH", &bin_dir);
+        cmd.env("PATH", &child_path);
         if !ver_str.contains("version \"1.8.") {
             cmd.args(["--add-opens", "java.base/java.util=ALL-UNNAMED"]);
         }

@@ -133,11 +133,17 @@ fn create_fuzz_tempdir() -> Option<tempfile::TempDir> {
                 return None;
             }
             let canon = fs::canonicalize(&p).ok()?;
-            let allowed_roots = ["/dev/shm", "/tmp", "/var/tmp"];
+            let allowed_roots: [PathBuf; 6] = [
+                PathBuf::from("/dev/shm"),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+                PathBuf::from("/var/folders"),
+                PathBuf::from("/private/var/folders"),
+                std::env::temp_dir(),
+            ];
             let under_allowed = allowed_roots.iter().any(|root| {
-                fs::canonicalize(root)
-                    .map(|r| canon.starts_with(&r))
-                    .unwrap_or_else(|_| canon.starts_with(root))
+                let resolved = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                resolved.parent().is_some() && canon.starts_with(&resolved)
             });
             under_allowed.then_some(canon)
         });

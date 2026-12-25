@@ -19,7 +19,7 @@ pre_args = args[:sep_idx]
 cmd = args[sep_idx + 1 :]
 
 _LEAF_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@:+~ ,=-]+$")
+_SAFE_ABS_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:[\\/])[^\x00-\x1f\x7f]+$")
 _FORBIDDEN_ROOTS = ("/etc", "/proc", "/sys", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin")
 
 
@@ -34,24 +34,21 @@ def _validate_leaf(val: str, label: str = "name") -> str:
 
 def _sanitize_path(raw: str, label: str = "path") -> pathlib.Path:
     raw_str = os.fspath(raw)
-    if not isinstance(raw_str, str) or not raw_str or "\x00" in raw_str or "\n" in raw_str or "\r" in raw_str:
+    if (
+        not isinstance(raw_str, str)
+        or not raw_str
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str)
+    ):
         raise ValueError(f"record_evidence: invalid {label}: {raw!r}")
-    if ".." in pathlib.PurePath(raw_str).parts:
-        raise ValueError(f"record_evidence: path traversal rejected in {label}: {raw!r}")
     real = os.path.realpath(raw_str)
-    if real == os.path.sep or ".." in pathlib.PurePath(real).parts:
+    parent_real = os.path.realpath(os.path.dirname(real))
+    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
+        raise ValueError(f"record_evidence: invalid {label}: {raw!r}")
+    if real == parent_real or ".." in pathlib.PurePath(real).parts:
         raise ValueError(f"record_evidence: root or traversal path rejected for {label}: {real!r}")
     for forbidden in _FORBIDDEN_ROOTS:
         if real == forbidden or real.startswith(forbidden + os.path.sep):
             raise ValueError(f"record_evidence: forbidden system path for {label}: {real!r}")
-    if not os.path.isabs(raw_str):
-        cwd_real = os.path.realpath(os.getcwd())
-        abs_lex = os.path.normpath(os.path.join(cwd_real, raw_str))
-        if os.path.commonpath([cwd_real, abs_lex]) != cwd_real:
-            raise ValueError(f"record_evidence: relative {label} escapes working directory: {raw!r}")
-    parent_real = os.path.dirname(real)
-    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
-        raise ValueError(f"record_evidence: invalid {label}: {raw!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(real)
     if not m:
         raise ValueError(f"record_evidence: unsafe characters in {label}: {real!r}")
@@ -62,7 +59,11 @@ def _safe_child(base: pathlib.Path, leaf: str) -> pathlib.Path:
     base_real = os.path.realpath(os.fspath(base))
     safe_leaf = _validate_leaf(leaf, "child filename")
     cand_real = os.path.realpath(os.path.join(base_real, safe_leaf))
-    if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+    try:
+        in_base = os.path.commonpath([base_real, cand_real]) == base_real
+    except ValueError:
+        in_base = False
+    if not in_base or cand_real == base_real:
         raise ValueError(f"record_evidence: child {leaf!r} escapes {base_real!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(cand_real)
     if not m:
@@ -124,12 +125,13 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def collect_inputs(cmd_tokens, extra_paths):
-    candidates = list(extra_paths)
+    explicit_candidates = list(extra_paths)
     env_inputs = os.environ.get("RECORD_EVIDENCE_INPUTS", "")
     if env_inputs:
         for item in env_inputs.split(":"):
             if item.strip():
-                candidates.append(item.strip())
+                explicit_candidates.append(item.strip())
+    cmd_candidates = []
     keep_resolved = keep.resolve() if keep is not None and keep.exists() else None
     for tok in cmd_tokens:
         if "=" in tok and not tok.startswith("-"):
@@ -151,7 +153,7 @@ def collect_inputs(cmd_tokens, extra_paths):
                         continue
                 except Exception:
                     pass
-                candidates.append(part)
+                cmd_candidates.append(part)
 
     seen = set()
     recorded = []
@@ -173,11 +175,17 @@ def collect_inputs(cmd_tokens, extra_paths):
             }
         )
 
-    for c in candidates:
-        try:
-            p = _sanitize_path(c, "input path")
-        except ValueError:
-            continue
+    for c, is_explicit in (
+        [(x, True) for x in explicit_candidates]
+        + [(x, False) for x in cmd_candidates]
+    ):
+        if is_explicit:
+            p = _sanitize_path(c, "explicit input")
+        else:
+            try:
+                p = _sanitize_path(c, "input path")
+            except ValueError:
+                continue
         if not p.is_file():
             continue
         add_path(c)

@@ -910,6 +910,128 @@ class TestEvidenceInputs(unittest.TestCase):
                 hashlib.sha256(env_file.read_bytes()).hexdigest(),
             )
 
+            # Parent-relative ../ paths for --out-dir, --input, and RECORD_EVIDENCE_INPUTS must work
+            subprocess.run(["git", "init", "-q"], cwd=tpath, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tpath, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tpath, check=True)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"], cwd=tpath, check=True)
+            sub_cwd = tpath / "subdir"
+            sub_cwd.mkdir()
+            rel_ref = tpath / "rel_ref.fa"
+            rel_ref.write_bytes(b">chr1\nTTTT\n")
+            rel_env = tpath / "rel_env.fa"
+            rel_env.write_bytes(b">chr1\nGGGG\n")
+            res_rel = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "harness" / "record_evidence.py"),
+                    "--out-dir",
+                    "../rel_out",
+                    "--input",
+                    "../rel_ref.fa",
+                    "rel-input-test",
+                    "MATCH",
+                    "-",
+                    "--",
+                    "true",
+                ],
+                cwd=sub_cwd,
+                env={
+                    **os.environ,
+                    "RECORD_EVIDENCE_INPUTS": "../rel_env.fa",
+                    "RECORD_EVIDENCE_FP": "1234567890abcdef",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_rel.returncode, 0, f"Relative ../ paths failed: {res_rel.stderr}")
+            rel_data = json.loads((tpath / "rel_out" / "rel-input-test.json").read_text(encoding="utf-8"))
+            rel_by_path = {entry["path"]: entry for entry in rel_data["inputs"]}
+            self.assertIn("../rel_ref.fa", rel_by_path)
+            self.assertIn("../rel_env.fa", rel_by_path)
+            self.assertEqual(
+                rel_by_path["../rel_ref.fa"]["sha256"],
+                hashlib.sha256(rel_ref.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                rel_by_path["../rel_env.fa"]["sha256"],
+                hashlib.sha256(rel_env.read_bytes()).hexdigest(),
+            )
+
+            # Unicode and punctuation directory names ((), [], #, ') must work
+            fancy_dir = tpath / "josé_run (1) [v2] #1"
+            fancy_dir.mkdir()
+            fancy_ref = fancy_dir / "fancy.fa"
+            fancy_ref.write_bytes(b">chr1\nCCCC\n")
+            fancy_out = fancy_dir / "ev_out"
+            res_fancy = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "harness" / "record_evidence.py"),
+                    "--out-dir",
+                    str(fancy_out),
+                    "--input",
+                    str(fancy_ref),
+                    "fancy-path-test",
+                    "MATCH",
+                    "-",
+                    "--",
+                    "true",
+                ],
+                cwd=ROOT_DIR,
+                env={**os.environ, "RECORD_EVIDENCE_FP": "1234567890abcdef"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_fancy.returncode, 0, f"Unicode/punctuation path failed: {res_fancy.stderr}")
+            fancy_data = json.loads((fancy_out / "fancy-path-test.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(fancy_data["inputs"]), 1)
+
+            # Invalid explicit --input and RECORD_EVIDENCE_INPUTS must fail loudly (not silently skip)
+            res_bad_input = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "harness" / "record_evidence.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    "--input",
+                    "/etc/passwd",
+                    "bad-explicit-input",
+                    "MATCH",
+                    "-",
+                    "--",
+                    "true",
+                ],
+                cwd=ROOT_DIR,
+                env={**os.environ, "RECORD_EVIDENCE_FP": "1234567890abcdef"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_bad_input.returncode, 0, "Invalid explicit --input must fail loudly")
+
+            res_bad_env = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT_DIR / "harness" / "record_evidence.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    "bad-env-input",
+                    "MATCH",
+                    "-",
+                    "--",
+                    "true",
+                ],
+                cwd=ROOT_DIR,
+                env={
+                    **os.environ,
+                    "RECORD_EVIDENCE_INPUTS": "/etc/passwd",
+                    "RECORD_EVIDENCE_FP": "1234567890abcdef",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_bad_env.returncode, 0, "Invalid RECORD_EVIDENCE_INPUTS must fail loudly")
+
 
 if __name__ == "__main__":
     unittest.main()

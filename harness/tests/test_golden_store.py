@@ -581,15 +581,33 @@ class TestWrappers(StoreCase):
             "vardict-oracle:tag bad",
             "org/../evil:latest",
             "vardict-oracle\x00:latest",
+            "ghcr.io//img:tag",
+            "ghcr.io/-evil/img:tag",
+            "ghcr.io/.hidden/img:tag",
+            "a:5000/b:6000/img:tag",
+            "a" * 513,
         ):
             with self.assertRaises(ValueError, msg=f"Should reject image {bad_img!r}"):
                 gs._validate_container_image(bad_img)
 
+        long_valid_img = (
+            "registry.example.com:5000/"
+            + "org/" * 30
+            + "vardict-oracle:"
+            + "v" * 120
+            + "@sha256:"
+            + "b" * 64
+        )
+        self.assertGreater(len(long_valid_img), 256)
+        self.assertLessEqual(len(long_valid_img), 512)
         for good_img in (
+            "a:1",
+            "r",
             "vardict-oracle:linux-amd64",
             "vardict-oracle:sha256-a",
             "ghcr.io/org/vardict-oracle:1.8.3",
             "localhost:5000/org/img:v1@sha256:" + "a" * 64,
+            long_valid_img,
         ):
             self.assertEqual(gs._validate_container_image(good_img), good_img)
 
@@ -597,18 +615,43 @@ class TestWrappers(StoreCase):
             with self.assertRaises(ValueError, msg=f"Should reject key {bad_key!r}"):
                 gs.cell_dir(bad_key)
 
-        for bad_path in ("../escape", "/etc/passwd", "/tmp/a\x00b", "/"):
+        for bad_child in ("..", "../escape", "sub/file", "a\x00b"):
+            with self.assertRaises(ValueError, msg=f"Should reject child {bad_child!r}"):
+                gs._safe_child(self.tmp, bad_child)
+
+        for bad_path in ("/etc/passwd", "/tmp/a\x00b", "/tmp/a\nb", "/"):
             with self.assertRaises(ValueError, msg=f"Should reject path {bad_path!r}"):
                 gs._sanitize_path(bad_path, "test")
+
+        # Parent-relative ../ paths and Unicode/punctuation dirs must be accepted
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        sibling = self.tmp / "sibling-store"
+        sibling.mkdir()
+        fancy = self.tmp / "josé_store (1) [v2] #1"
+        fancy.mkdir()
+        orig_cwd = os.getcwd()
+        os.chdir(sub)
+        self.addCleanup(os.chdir, orig_cwd)
+        self.assertEqual(
+            gs._sanitize_path("../sibling-store", "GOLDEN_STORE_DIR"),
+            pathlib.Path(os.path.realpath(sibling)),
+        )
+        self.assertEqual(
+            gs._sanitize_path(str(fancy), "GOLDEN_STORE_DIR"),
+            pathlib.Path(os.path.realpath(fancy)),
+        )
+        self.assertEqual(
+            gs._safe_child(fancy, "manifest.json"),
+            pathlib.Path(os.path.realpath(fancy / "manifest.json")),
+        )
 
         # Symlinked relative store dir pointing to a valid external tempdir must still work
         ext_target = pathlib.Path(tempfile.mkdtemp(prefix="gs-ext-"))
         self.addCleanup(shutil.rmtree, ext_target, ignore_errors=True)
         link_path = self.tmp / "linked-store"
         link_path.symlink_to(ext_target)
-        orig_cwd = os.getcwd()
         os.chdir(self.tmp)
-        self.addCleanup(os.chdir, orig_cwd)
         resolved = gs._sanitize_path("linked-store", "GOLDEN_STORE_DIR")
         self.assertEqual(resolved, pathlib.Path(os.path.realpath(ext_target)))
 

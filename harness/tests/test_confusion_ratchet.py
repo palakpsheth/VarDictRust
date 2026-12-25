@@ -498,17 +498,80 @@ class TestConfusionRatchet(unittest.TestCase):
             good_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             good_bin.chmod(0o755)
 
+            versioned_bin = td / "vardictrust-1.3.0"
+            versioned_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            versioned_bin.chmod(0o755)
+            versioned_link = td / "bin_link"
+            versioned_link.mkdir()
+            (versioned_link / "vardictrust").symlink_to(versioned_bin)
+
             bad_name_bin = td / "evil_sh"
             bad_name_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             bad_name_bin.chmod(0o755)
+            bad_link = versioned_link / "vardictrust-bad"
+            bad_link.symlink_to(bad_name_bin)
 
-            saved_vdr = os.environ.get("VARDICTRUST_BIN")
-            saved_vb = os.environ.get("VARDICT_BIN")
+            conda_dir = td / "conda_env"
+            conda_bin_dir = conda_dir / "bin"
+            conda_bin_dir.mkdir(parents=True)
+            conda_bin = conda_bin_dir / "vardictrust"
+            conda_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            conda_bin.chmod(0o755)
+
+            fancy_dir = td / "josé_dir (1) [v2] #1"
+            fancy_dir.mkdir()
+            fancy_bin = fancy_dir / "vardictrust"
+            fancy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fancy_bin.chmod(0o755)
+
+            saved_env = {
+                k: os.environ.get(k)
+                for k in ("VARDICTRUST_BIN", "VARDICT_BIN", "CARGO_TARGET_DIR", "CONDA_PREFIX")
+            }
+            orig_cwd = os.getcwd()
             try:
                 os.environ.pop("VARDICT_BIN", None)
                 os.environ["VARDICTRUST_BIN"] = str(good_bin)
                 resolved = cr._resolve_vdr_bin(ROOT_DIR)
                 self.assertEqual(resolved, pathlib.Path(os.path.realpath(good_bin)))
+
+                # Versioned symlink vardictrust -> vardictrust-1.3.0 must succeed
+                os.environ["VARDICTRUST_BIN"] = str(versioned_link / "vardictrust")
+                self.assertEqual(
+                    cr._resolve_vdr_bin(ROOT_DIR),
+                    pathlib.Path(os.path.realpath(versioned_bin)),
+                )
+
+                # Symlink targeting non-vardictrust binary must still be rejected
+                os.environ["VARDICTRUST_BIN"] = str(bad_link)
+                with self.assertRaises(ValueError):
+                    cr._resolve_vdr_bin(ROOT_DIR)
+
+                # Unicode/punctuation parent directory must succeed
+                os.environ["VARDICTRUST_BIN"] = str(fancy_bin)
+                self.assertEqual(
+                    cr._resolve_vdr_bin(ROOT_DIR),
+                    pathlib.Path(os.path.realpath(fancy_bin)),
+                )
+
+                # Relative CARGO_TARGET_DIR=../shared-target must not crash _resolve_vdr_bin
+                sub_cwd = td / "sub"
+                sub_cwd.mkdir()
+                os.chdir(sub_cwd)
+                os.environ["CARGO_TARGET_DIR"] = "../shared-target"
+                os.environ["VARDICTRUST_BIN"] = str(good_bin)
+                self.assertEqual(
+                    cr._resolve_vdr_bin(ROOT_DIR),
+                    pathlib.Path(os.path.realpath(good_bin)),
+                )
+
+                # Installed binary under $CONDA_PREFIX/bin must succeed
+                os.environ["CONDA_PREFIX"] = str(conda_dir)
+                os.environ["VARDICTRUST_BIN"] = str(conda_bin)
+                self.assertEqual(
+                    cr._resolve_vdr_bin(ROOT_DIR),
+                    pathlib.Path(os.path.realpath(conda_bin)),
+                )
 
                 os.environ["VARDICTRUST_BIN"] = str(bad_name_bin)
                 with self.assertRaises(ValueError):
@@ -518,23 +581,64 @@ class TestConfusionRatchet(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cr._resolve_vdr_bin(ROOT_DIR)
 
-                os.environ["VARDICTRUST_BIN"] = f"{td}/../vardictrust"
-                with self.assertRaises(ValueError):
-                    cr._resolve_vdr_bin(ROOT_DIR)
+                # Parent-relative _sanitize_path and Unicode/punctuation paths must succeed
+                self.assertEqual(
+                    cr._sanitize_path("../josé_dir (1) [v2] #1", "test"),
+                    pathlib.Path(os.path.realpath(fancy_dir)),
+                )
+
+                # Git worktree with symlinked VarDictJava and target to main checkout must work
+                main_repo = td / "main_repo"
+                main_repo.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=main_repo, check=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=main_repo, check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=main_repo, check=True)
+                (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+                v120_file = main_repo / "fixtures" / "v120" / "v120_real_loci.tsv.gz"
+                v120_file.parent.mkdir(parents=True)
+                v120_file.write_bytes(b"gz")
+                subprocess.run(["git", "add", "."], cwd=main_repo, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=main_repo, check=True)
+
+                wt_repo = td / "wt_repo"
+                subprocess.run(["git", "worktree", "add", "-q", "-b", "wt", str(wt_repo)], cwd=main_repo, check=True)
+
+                # Populate VarDictJava & target in main_repo and symlink into wt_repo
+                main_target_bin = main_repo / "target" / "release" / "vardictrust"
+                main_target_bin.parent.mkdir(parents=True)
+                main_target_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                main_target_bin.chmod(0o755)
+                main_vj_bams = main_repo / "VarDictJava" / "src" / "test" / "resources" / "com" / "astrazeneca" / "vardict" / "integrationtests"
+                main_vj_bams.mkdir(parents=True)
+                main_fa_dir = main_repo / "VarDictJava" / "testdata" / "fastas"
+                main_fa_dir.mkdir(parents=True)
+                for fa in ("hg1k.fa", "hg19.fa", "GRCh37.fa"):
+                    (main_fa_dir / fa).write_text(">chr1\nACGT\n", encoding="utf-8")
+
+                (wt_repo / "target").symlink_to(main_repo / "target")
+                (wt_repo / "VarDictJava").symlink_to(main_repo / "VarDictJava")
+
+                os.environ.pop("VARDICTRUST_BIN", None)
+                os.environ.pop("CARGO_TARGET_DIR", None)
+                vdr_b, vj_b, fa_d, v120_p = cr._resolve_portable_assets(wt_repo)
+                self.assertEqual(vdr_b, pathlib.Path(os.path.realpath(main_target_bin)))
+                self.assertEqual(vj_b, pathlib.Path(os.path.realpath(main_vj_bams)))
+                self.assertEqual(fa_d, pathlib.Path(os.path.realpath(main_fa_dir)))
+                self.assertEqual(v120_p, pathlib.Path(os.path.realpath(wt_repo / "fixtures" / "v120" / "v120_real_loci.tsv.gz")))
             finally:
-                if saved_vdr is None:
-                    os.environ.pop("VARDICTRUST_BIN", None)
-                else:
-                    os.environ["VARDICTRUST_BIN"] = saved_vdr
-                if saved_vb is None:
-                    os.environ.pop("VARDICT_BIN", None)
-                else:
-                    os.environ["VARDICT_BIN"] = saved_vb
+                os.chdir(orig_cwd)
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
             with self.assertRaises(ValueError):
                 cr._safe_subpath(td, "..", "escape.json")
             with self.assertRaises(ValueError):
                 cr._sanitize_path("/etc/passwd", "test")
+            with self.assertRaises(ValueError):
+                cr._sanitize_path("/", "test")
 
 
 if __name__ == "__main__":

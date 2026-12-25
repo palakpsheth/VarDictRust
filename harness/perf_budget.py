@@ -145,9 +145,11 @@ def resolve_target_path(name, curr_dir, explicit_dir=False):
         if os.path.commonpath([parent_real, real_p]) != parent_real or real_p == parent_real:
             raise ValueError(f"perf_budget: unsafe target path: {name!r}")
         resolved = pathlib.Path(real_p)
-        return resolved.stem if resolved.suffix == ".json" else resolved.name, resolved
+        return (p.stem if p.suffix == ".json" else p.name), resolved
     if ".." in p.parts:
         raise ValueError(f"perf_budget: path traversal not allowed in target: {name!r}")
+    if explicit_dir and ("/" in name or "\\" in name):
+        raise ValueError(f"perf_budget: invalid target name: {name!r}")
     leaf = (
         p.name
         if p.suffix == ".json"

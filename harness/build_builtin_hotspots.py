@@ -1063,7 +1063,7 @@ def parse_cancerhotspots_codon_change(
     return results
 
 
-def _validate_path(raw: Path, label: str, *, allow_root: bool = False) -> Path:
+def _validate_path(raw: Path, label: str) -> Path:
     raw_str = os.fspath(raw)
     if not raw_str or "\x00" in raw_str:
         raise ValueError(f"Invalid {label} path: {raw_str!r}")
@@ -1071,7 +1071,7 @@ def _validate_path(raw: Path, label: str, *, allow_root: bool = False) -> Path:
     parent_real = os.path.realpath(os.path.dirname(real))
     if os.path.commonpath([parent_real, real]) != parent_real:
         raise ValueError(f"{label} path escapes parent directory: {raw_str!r}")
-    if not allow_root and real == parent_real:
+    if real == parent_real:
         raise ValueError(f"{label} path must not be filesystem root: {raw_str!r}")
     return Path(real)
 

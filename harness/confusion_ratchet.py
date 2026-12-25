@@ -66,10 +66,12 @@ ALL_QUADRANT_KEYS = frozenset(HIGHER_IS_BETTER) | frozenset(LOWER_IS_BETTER)
 REQUIRED_TRUTH_QUADRANTS = ("tp_baseline", "tp_call", "fp", "fn", "tn_bases", "tn_sites")
 REQUIRED_WT_QUADRANTS = ("tp_baseline", "tp_call", "fp", "fn", "fp_hotspot_wt", "tn_bases", "tn_sites")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-ALLOWED_VDR_BIN_NAMES = frozenset({"vardictrust", "vardictrust.exe"})
+_VDR_BIN_NAME_RE = re.compile(r"^vardictrust(?:-[A-Za-z0-9._-]+)?(?:\.exe)?$")
 _LEAF_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@:+~ ,=-]+$")
-_VDR_BIN_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9._+@:=~ ,-]+/)*vardictrust(?:\.exe)?$")
+_SAFE_ABS_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:[\\/])[^\x00-\x1f\x7f]+$")
+_VDR_BIN_PATH_RE = re.compile(
+    r"^(?:/|[A-Za-z]:[\\/])(?:[^\x00-\x1f\x7f]+[\\/])*vardictrust(?:-[A-Za-z0-9._-]+)?(?:\.exe)?$"
+)
 _FORBIDDEN_ROOTS = ("/etc", "/proc", "/sys", "/boot", "/bin", "/sbin", "/usr/bin", "/usr/sbin")
 
 PORTABLE_RATCHET_REL = Path("harness/ratchets/portable_confusion_ratchet.json")
@@ -78,36 +80,35 @@ RWD_RATCHET_REL = Path("harness/ratchets/rwd_clinical_confusion_ratchet.json")
 
 def _sanitize_path(raw: str | Path, label: str = "path") -> Path:
     raw_str = os.fspath(raw)
-    if not isinstance(raw_str, str) or not raw_str or "\x00" in raw_str or "\n" in raw_str or "\r" in raw_str:
+    if (
+        not isinstance(raw_str, str)
+        or not raw_str
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str)
+    ):
         raise ValueError(f"confusion_ratchet: invalid {label}: {raw!r}")
-    if ".." in Path(raw_str).parts:
-        raise ValueError(f"confusion_ratchet: path traversal rejected in {label}: {raw!r}")
     real = os.path.realpath(raw_str)
-    if real == os.path.sep or ".." in Path(real).parts:
+    parent_real = os.path.realpath(os.path.dirname(real))
+    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
+        raise ValueError(f"confusion_ratchet: invalid {label}: {raw!r}")
+    if real == parent_real or ".." in Path(real).parts:
         raise ValueError(f"confusion_ratchet: root or traversal path rejected for {label}: {real!r}")
     for forbidden in _FORBIDDEN_ROOTS:
         if real == forbidden or real.startswith(forbidden + os.path.sep):
             raise ValueError(f"confusion_ratchet: forbidden system path for {label}: {real!r}")
-    if not os.path.isabs(raw_str):
-        cwd_real = os.path.realpath(os.getcwd())
-        abs_lex = os.path.normpath(os.path.join(cwd_real, raw_str))
-        if os.path.commonpath([cwd_real, abs_lex]) != cwd_real:
-            raise ValueError(f"confusion_ratchet: relative {label} escapes working directory: {raw!r}")
-    parent_real = os.path.dirname(real)
-    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
-        raise ValueError(f"confusion_ratchet: invalid {label}: {raw!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(real)
     if not m:
         raise ValueError(f"confusion_ratchet: unsafe characters in {label}: {real!r}")
     return Path(m.group(0))
 
 
-def _safe_subpath(base: Path, *parts: str | Path) -> Path:
+def _safe_subpath(
+    base: Path, *parts: str | Path, extra_bases: tuple[Path, ...] = ()
+) -> Path:
     base_real = os.path.realpath(base)
     rel_parts: list[str] = []
     for part in parts:
         ps = os.fspath(part)
-        if "\x00" in ps or "\n" in ps or "\r" in ps:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in ps):
             raise ValueError(f"confusion_ratchet: unsafe path component: {part!r}")
         p_obj = Path(ps)
         if p_obj.is_absolute() or ".." in p_obj.parts:
@@ -117,7 +118,16 @@ def _safe_subpath(base: Path, *parts: str | Path) -> Path:
                 raise ValueError(f"confusion_ratchet: invalid path segment {seg!r} in {part!r}")
         rel_parts.append(ps)
     cand_real = os.path.realpath(os.path.join(base_real, *rel_parts))
-    if os.path.commonpath([base_real, cand_real]) != base_real or cand_real == base_real:
+    valid_bases = [base_real] + [os.path.realpath(b) for b in extra_bases]
+    contained = False
+    for b_real in valid_bases:
+        try:
+            if os.path.commonpath([b_real, cand_real]) == b_real and cand_real != b_real:
+                contained = True
+                break
+        except ValueError:
+            continue
+    if not contained:
         raise ValueError(f"confusion_ratchet: path escapes base {base_real}: {parts!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(cand_real)
     if not m:
@@ -657,11 +667,31 @@ def tighten_ratchet_data(
 # Portable Tier-1 Live Measurement Runner (zero JVM, zero scratch/g4, <5s)
 # =============================================================================
 
+def _git_common_parent(root_dir: Path) -> Path | None:
+    try:
+        common = subprocess.check_output(
+            ["git", "-C", os.fspath(root_dir), "rev-parse", "--git-common-dir"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            shell=False,
+        ).strip()
+        if common:
+            common_dir = os.path.realpath(os.path.join(os.fspath(root_dir), common))
+            return Path(os.path.realpath(os.path.dirname(common_dir)))
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_vdr_bin(root_dir: Path) -> Path:
     """Resolve and validate the vardictrust executable with basename and containment checks."""
+    common_parent = _git_common_parent(root_dir)
+    extra_bases = (common_parent,) if common_parent is not None else ()
     vdr_env = os.environ.get("VARDICTRUST_BIN") or os.environ.get("VARDICT_BIN")
     if not vdr_env:
-        cand = _safe_subpath(root_dir, "target", "release", "vardictrust")
+        cand = _safe_subpath(
+            root_dir, "target", "release", "vardictrust", extra_bases=extra_bases
+        )
         cand_real = os.fspath(cand)
         if not (os.path.isfile(cand_real) and os.access(cand_real, os.X_OK)):
             raise FileNotFoundError(f"Executable vardictrust binary not found at {cand}")
@@ -673,9 +703,9 @@ def _resolve_vdr_bin(root_dir: Path) -> Path:
     safe_cand = _sanitize_path(vdr_env, "VARDICTRUST_BIN")
     cand_real = os.fspath(safe_cand)
     bin_name = os.path.basename(cand_real)
-    if bin_name not in ALLOWED_VDR_BIN_NAMES:
+    if not _VDR_BIN_NAME_RE.fullmatch(bin_name):
         raise ValueError(
-            f"confusion_ratchet: VARDICTRUST_BIN basename {bin_name!r} not in allowlist {sorted(ALLOWED_VDR_BIN_NAMES)}"
+            f"confusion_ratchet: VARDICTRUST_BIN basename {bin_name!r} does not match allowed vardictrust pattern"
         )
     if not (os.path.isfile(cand_real) and os.access(cand_real, os.X_OK)):
         raise FileNotFoundError(f"Executable vardictrust binary not found at {cand_real}")
@@ -685,31 +715,57 @@ def _resolve_vdr_bin(root_dir: Path) -> Path:
         os.path.realpath(os.getcwd()),
         os.path.realpath(tempfile.gettempdir()),
     ]
-    for tmp_root in ("/tmp", "/var/tmp"):
-        if os.path.isdir(tmp_root):
-            allowed_bases.append(os.path.realpath(tmp_root))
-    try:
-        common = subprocess.check_output(
-            ["git", "-C", os.fspath(root_dir), "rev-parse", "--git-common-dir"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            shell=False,
-        ).strip()
-        if common:
-            allowed_bases.append(
-                os.path.realpath(os.path.dirname(os.path.realpath(os.path.join(os.fspath(root_dir), common))))
+    for std_root in (
+        "/tmp",
+        "/var/tmp",
+        "/usr/local/bin",
+        "/usr/local/Cellar",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/Cellar",
+        os.path.expanduser("~/.cargo/bin"),
+    ):
+        if os.path.isdir(std_root):
+            allowed_bases.append(os.path.realpath(std_root))
+    if common_parent is not None:
+        allowed_bases.append(os.path.realpath(common_parent))
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix and not any(ord(ch) < 32 or ord(ch) == 127 for ch in conda_prefix):
+        conda_bin = os.path.realpath(os.path.join(conda_prefix, "bin"))
+        conda_parent = os.path.realpath(os.path.dirname(conda_bin))
+        if (
+            conda_bin != conda_parent
+            and os.path.isdir(conda_bin)
+            and not any(
+                conda_bin == f or conda_bin.startswith(f + os.path.sep)
+                for f in _FORBIDDEN_ROOTS
             )
-    except Exception:
-        pass
+        ):
+            allowed_bases.append(conda_bin)
     cargo_target = os.environ.get("CARGO_TARGET_DIR")
-    if cargo_target:
-        ct_path = _sanitize_path(cargo_target, "CARGO_TARGET_DIR")
-        if ct_path.is_dir():
-            allowed_bases.append(os.fspath(ct_path))
+    if cargo_target and not any(ord(ch) < 32 or ord(ch) == 127 for ch in cargo_target):
+        ct_real = os.path.realpath(cargo_target)
+        ct_parent = os.path.realpath(os.path.dirname(ct_real))
+        if (
+            ct_real != ct_parent
+            and os.path.isdir(ct_real)
+            and not any(
+                ct_real == f or ct_real.startswith(f + os.path.sep)
+                for f in _FORBIDDEN_ROOTS
+            )
+        ):
+            allowed_bases.append(ct_real)
 
-    if not any(os.path.commonpath([base, cand_real]) == base for base in allowed_bases):
+    in_allowed = False
+    for base in allowed_bases:
+        try:
+            if os.path.commonpath([base, cand_real]) == base:
+                in_allowed = True
+                break
+        except ValueError:
+            continue
+    if not in_allowed:
         raise ValueError(
-            f"confusion_ratchet: VARDICTRUST_BIN {cand_real!r} is outside allowed roots (repo, CARGO_TARGET_DIR, tempdir)"
+            f"confusion_ratchet: VARDICTRUST_BIN {cand_real!r} is outside allowed roots (repo, CARGO_TARGET_DIR, installed bin, tempdir)"
         )
     m = _VDR_BIN_PATH_RE.fullmatch(cand_real)
     if not m or ".." in Path(cand_real).parts:
@@ -720,11 +776,26 @@ def _resolve_vdr_bin(root_dir: Path) -> Path:
 def _resolve_portable_assets(root_dir: Path) -> tuple[Path, Path, Path, Path]:
     """Return (vdr_bin, vj_bams_dir, fa_dir, v120_tsv_gz) from git-tracked repo assets."""
     vdr_bin = _resolve_vdr_bin(root_dir)
+    common_parent = _git_common_parent(root_dir)
+    extra_bases = (common_parent,) if common_parent is not None else ()
     vj_bams = _safe_subpath(
-        root_dir, "VarDictJava", "src", "test", "resources", "com", "astrazeneca", "vardict", "integrationtests"
+        root_dir,
+        "VarDictJava",
+        "src",
+        "test",
+        "resources",
+        "com",
+        "astrazeneca",
+        "vardict",
+        "integrationtests",
+        extra_bases=extra_bases,
     )
-    fa_dir = _safe_subpath(root_dir, "VarDictJava", "testdata", "fastas")
-    v120_tsv = _safe_subpath(root_dir, "fixtures", "v120", "v120_real_loci.tsv.gz")
+    fa_dir = _safe_subpath(
+        root_dir, "VarDictJava", "testdata", "fastas", extra_bases=extra_bases
+    )
+    v120_tsv = _safe_subpath(
+        root_dir, "fixtures", "v120", "v120_real_loci.tsv.gz", extra_bases=extra_bases
+    )
     if not (_safe_subpath(fa_dir, "hg1k.fa").is_file() and _safe_subpath(fa_dir, "hg19.fa").is_file()):
         subprocess.run(
             [sys.executable, str(_safe_subpath(root_dir, "harness", "convert_fastas.py"))],

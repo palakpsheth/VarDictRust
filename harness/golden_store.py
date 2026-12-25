@@ -46,10 +46,11 @@ TMP_GC_S = 86400
 ENV_KEYS = {"java": ("AF_THR", "LC_ALL", "LANG"), "cpp": ("AF_THR", "CPP_CHUNK", "LC_ALL", "LANG")}
 EVENTS_LIVE = ("MISS", "CORRUPT", "REGEN", "FAIL", "REFUSED", "UNSTABLE", "PINFAIL")
 _LEAF_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@:+~ ,=-]+$")
+_SAFE_ABS_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:[\\/])[^\x00-\x1f\x7f]+$")
 _CONTAINER_IMAGE_RE = re.compile(
-    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127}(?::[0-9]{1,5})?/)*"
-    r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,126}[A-Za-z0-9])?(?::[0-9]{1,5})?/)?"
+    r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?"
+    r"(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})?)*"
     r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?"
     r"(?:@sha256:[0-9a-f]{64})?$"
 )
@@ -66,7 +67,7 @@ def _validate_leaf(name, label="name"):
 
 
 def _validate_container_image(raw):
-    if not isinstance(raw, str) or not raw or len(raw) > 256 or ".." in raw or "\x00" in raw:
+    if not isinstance(raw, str) or not raw or len(raw) > 512 or ".." in raw or "\x00" in raw:
         raise ValueError(f"golden_store: invalid ORACLE_CONTAINER_IMAGE: {raw!r}")
     m = _CONTAINER_IMAGE_RE.fullmatch(raw)
     if not m:
@@ -76,24 +77,21 @@ def _validate_container_image(raw):
 
 def _sanitize_path(raw, label="path", allow_dir=True):
     raw_str = os.fspath(raw)
-    if not isinstance(raw_str, str) or not raw_str or "\x00" in raw_str or "\n" in raw_str or "\r" in raw_str:
+    if (
+        not isinstance(raw_str, str)
+        or not raw_str
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str)
+    ):
         raise ValueError(f"golden_store: invalid {label}: {raw!r}")
-    if ".." in pathlib.PurePath(raw_str).parts:
-        raise ValueError(f"golden_store: path traversal rejected in {label}: {raw!r}")
     real = os.path.realpath(raw_str)
-    if real == os.path.sep or ".." in pathlib.PurePath(real).parts:
+    parent_real = os.path.realpath(os.path.dirname(real))
+    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
+        raise ValueError(f"golden_store: invalid {label}: {raw!r}")
+    if real == parent_real or ".." in pathlib.PurePath(real).parts:
         raise ValueError(f"golden_store: root or traversal path rejected for {label}: {real!r}")
     for forbidden in _FORBIDDEN_ROOTS:
         if real == forbidden or real.startswith(forbidden + os.path.sep):
             raise ValueError(f"golden_store: forbidden system path for {label}: {real!r}")
-    if not os.path.isabs(raw_str):
-        cwd_real = os.path.realpath(os.getcwd())
-        abs_lex = os.path.normpath(os.path.join(cwd_real, raw_str))
-        if os.path.commonpath([cwd_real, abs_lex]) != cwd_real:
-            raise ValueError(f"golden_store: relative {label} escapes working directory: {raw!r}")
-    parent_real = os.path.dirname(real)
-    if not parent_real or os.path.commonpath([parent_real, real]) != parent_real:
-        raise ValueError(f"golden_store: invalid {label}: {raw!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(real)
     if not m:
         raise ValueError(f"golden_store: unsafe characters in {label}: {real!r}")
@@ -107,7 +105,11 @@ def _safe_child(base, *parts):
     base_real = os.path.realpath(os.fspath(base))
     cleaned = [_validate_leaf(str(p), "path component") for p in parts]
     candidate = os.path.realpath(os.path.join(base_real, *cleaned))
-    if os.path.commonpath([base_real, candidate]) != base_real or candidate == base_real:
+    try:
+        in_base = os.path.commonpath([base_real, candidate]) == base_real
+    except ValueError:
+        in_base = False
+    if not in_base or candidate == base_real:
         raise ValueError(f"golden_store: path escapes base {base_real}: {parts!r}")
     m = _SAFE_ABS_PATH_RE.fullmatch(candidate)
     if not m:

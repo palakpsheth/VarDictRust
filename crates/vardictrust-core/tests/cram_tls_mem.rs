@@ -38,10 +38,16 @@ fn validated_child_path(root: &Path, rel: &str) -> PathBuf {
                 .all(|c| matches!(c, std::path::Component::Normal(_))),
         "relative path must not contain traversal components: {rel}"
     );
-    let candidate = std::fs::canonicalize(root_canon.join(rel_path)).expect("canonicalize path");
+    let rel_parent = rel_path.parent().expect("relative path must have parent");
+    let file_name = rel_path
+        .file_name()
+        .expect("relative path must have file name");
+    let parent_canon =
+        std::fs::canonicalize(root_canon.join(rel_parent)).expect("canonicalize parent dir");
+    let candidate = std::fs::canonicalize(parent_canon.join(file_name)).expect("canonicalize path");
     assert!(
-        candidate.starts_with(&root_canon),
-        "path escapes scratch root: {}",
+        candidate.starts_with(&parent_canon),
+        "path escapes parent directory: {}",
         candidate.display()
     );
     candidate
@@ -176,5 +182,33 @@ fn cram_tls_peak_bounded_at_16_threads() {
         peak < PEAK_KB_CAP,
         "engine VmHWM {peak} KiB at -th 16 exceeds the {PEAK_KB_CAP} KiB cap \
          (unbounded CRAM TLS measured 1,186,864 KiB): {stdout}"
+    );
+}
+
+#[test]
+fn validated_child_path_allows_symlinked_scratch_and_rejects_traversal() {
+    use std::os::unix::fs::symlink;
+
+    let worktree = tempfile::tempdir().expect("worktree tempdir");
+    let external = tempfile::tempdir().expect("external scratch tempdir");
+    let ext_hg008 = external.path().join("g4/hg008");
+    std::fs::create_dir_all(&ext_hg008).expect("create external hg008 dir");
+    let ext_bed = ext_hg008.join("engine.bed");
+    std::fs::write(&ext_bed, "chr1\t0\t10\treg1\n").expect("write external engine.bed");
+
+    // Symlink worktree/scratch -> external (typical git worktree layout)
+    symlink(external.path(), worktree.path().join("scratch")).expect("symlink scratch");
+    let resolved = validated_child_path(worktree.path(), "scratch/g4/hg008/engine.bed");
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(&ext_bed).expect("canonicalize ext_bed")
+    );
+
+    // Traversal components must still be rejected
+    let traversal =
+        std::panic::catch_unwind(|| validated_child_path(worktree.path(), "scratch/../escape.bed"));
+    assert!(
+        traversal.is_err(),
+        "validated_child_path must reject .. traversal components"
     );
 }
