@@ -96,6 +96,7 @@ from lib.oci_control_plane import (  # noqa: E402
     OCI_EMERGENCY_HALT_FLAG_REL,
     OCI_SHAPE_PRICING,
     PHOENIX_ADS,
+    POST_TERMINATION_USAGE_LAG_SEC,
     SPAWN_CUTOFF_OCI_USD,
     OciCliRunner,
     OciInfraManifest,
@@ -3028,6 +3029,7 @@ def start_or_resume_live_phase1(
         elif int(p0_rec.get("ocpus") or 0) >= 8:
             state.pop("discovered_spot_cap", None)
         state["workers"]["p0_bootstrap"] = p0_rec
+        _record_post_guard_worker_launch(state, "p0_bootstrap", p0_rec)
     save_phase1_state(state_path, state)
     return {
         "ok": True,
@@ -3680,31 +3682,144 @@ def _all_core_wave1_workers_done(workers: Mapping[str, Mapping[str, Any]]) -> bo
     return True
 
 
+def _parse_nonneg_finite_float(raw: Any) -> float | None:
+    """Parse a non-negative finite float, rejecting None, bool, NaN, Inf, and negatives."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(parsed) or math.isinf(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _record_post_guard_worker_launch(
+    state: Mapping[str, Any],
+    worker_id: str,
+    rec: Mapping[str, Any] | float | int | None,
+) -> None:
+    """
+    Record `worker_id -> hourly_usd` in `state["last_zero_spend_guard_summary"]["post_guard_launched_workers"]`
+    when a guard summary dict is present, so intra-30m-window recoveries/spawns immediately reflect
+    their 16h Usage-API lag burn before the next `enforce_zero_true_spend_guard` refresh.
+    """
+    if not isinstance(state, dict):
+        return
+    wid = str(worker_id or "").strip()
+    if not wid:
+        return
+    guard_sum = state.get("last_zero_spend_guard_summary")
+    if not isinstance(guard_sum, dict):
+        return
+    raw_hr = rec.get("hourly_usd") if isinstance(rec, Mapping) else rec
+    hr = _parse_nonneg_finite_float(raw_hr)
+    if hr is None:
+        hr = 0.0
+    launched = guard_sum.get("post_guard_launched_workers")
+    if not isinstance(launched, dict):
+        launched = {}
+        guard_sum["post_guard_launched_workers"] = launched
+    launched[wid] = round(hr, 6)
+
+
+def _pop_post_guard_worker_launch(
+    state: Mapping[str, Any],
+    worker_id: str,
+) -> None:
+    """Remove `worker_id` from `post_guard_launched_workers` once terminated/preempted/completed/failed."""
+    if not isinstance(state, dict):
+        return
+    wid = str(worker_id or "").strip()
+    if not wid:
+        return
+    guard_sum = state.get("last_zero_spend_guard_summary")
+    if not isinstance(guard_sum, dict):
+        return
+    launched = guard_sum.get("post_guard_launched_workers")
+    if isinstance(launched, dict):
+        launched.pop(wid, None)
+
+
+def _min_worker_candidate_hourly_usd(spec: Phase1WorkerSpec | None) -> float:
+    """Return the minimum Preemptible VM hourly burn USD across candidate rungs for `spec`."""
+    if spec is None:
+        return 0.0
+    try:
+        candidates = build_preemptible_worker_candidates(
+            str(getattr(spec, "preferred_ad", PHOENIX_ADS[0]) or PHOENIX_ADS[0]),
+            target_ocpus=int(getattr(spec, "target_ocpus", 16) or 16),
+            min_ram_gbs=int(getattr(spec, "preferred_ram_gbs", 128) or 128),
+            hard_min_ram_gbs=int(getattr(spec, "min_ram_gbs", 16) or 16),
+            preemptible_only=True,
+        )
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+    if not candidates:
+        return 0.0
+    return min(
+        compute_vm_hourly_usd(
+            shape,
+            ocpus,
+            mem_gbs,
+            preemptible=True,
+            boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+        )
+        for shape, _ad, ocpus, mem_gbs, _preempt in candidates
+    )
+
+
 def _current_guarded_spend_usd(
     state: Mapping[str, Any],
     spend_ledger: OciSpendLedger | None = None,
     *,
     now_epoch: float | None = None,
+    extra_hourly_usd: float = 0.0,
 ) -> float:
-    """Return latest guarded spend USD from `last_zero_spend_guard_summary` and/or live `spend_ledger`."""
-    guard_sum = state.get("last_zero_spend_guard_summary")
-    raw_guarded = guard_sum.get("guarded_spend_usd") if isinstance(guard_sum, Mapping) else None
-    guarded_val = 0.0
-    if raw_guarded is not None and not isinstance(raw_guarded, bool):
-        try:
-            parsed = float(raw_guarded)
-            if not math.isnan(parsed) and not math.isinf(parsed) and parsed >= 0.0:
-                guarded_val = parsed
-        except (TypeError, ValueError):
-            pass
+    """
+    Return latest guarded spend USD from `last_zero_spend_guard_summary` and/or live `spend_ledger`,
+    projecting any post-guard launched workers and optional prospective `extra_hourly_usd` over
+    `POST_TERMINATION_USAGE_LAG_SEC` (16.0h).
+    """
+    guard_sum = state.get("last_zero_spend_guard_summary") if isinstance(state, Mapping) else None
+    guard_map = guard_sum if isinstance(guard_sum, Mapping) else None
+    parsed_guarded = _parse_nonneg_finite_float(guard_map.get("guarded_spend_usd")) if guard_map is not None else None
+    guarded_val = parsed_guarded if parsed_guarded is not None else 0.0
+
     ledger_val = 0.0
     if spend_ledger is not None and hasattr(spend_ledger, "effective_spent_usd"):
         try:
-            parsed_ledger = float(spend_ledger.effective_spent_usd(now_epoch=now_epoch))
-            if not math.isnan(parsed_ledger) and not math.isinf(parsed_ledger) and parsed_ledger >= 0.0:
+            parsed_ledger = _parse_nonneg_finite_float(spend_ledger.effective_spent_usd(now_epoch=now_epoch))
+            if parsed_ledger is not None:
                 ledger_val = parsed_ledger
         except (OSError, TypeError, ValueError):
             pass
+
+    launched_hourly = 0.0
+    if guard_map is not None:
+        raw_launched = guard_map.get("post_guard_launched_workers")
+        if isinstance(raw_launched, Mapping):
+            for _wid, raw_hr in raw_launched.items():
+                hr = _parse_nonneg_finite_float(raw_hr)
+                if hr is not None and hr > 0.0:
+                    launched_hourly += hr
+
+    extra_hr = _parse_nonneg_finite_float(extra_hourly_usd) or 0.0
+    added_hourly = launched_hourly + extra_hr
+    if added_hourly > 0.0:
+        lag_hours = float(POST_TERMINATION_USAGE_LAG_SEC) / 3600.0
+        live_usage = _parse_nonneg_finite_float(guard_map.get("live_usage_usd")) if guard_map is not None else None
+        active_burn = (
+            _parse_nonneg_finite_float(guard_map.get("active_hourly_burn_usd"))
+            if guard_map is not None
+            else None
+        )
+        if live_usage is not None and active_burn is not None:
+            projected_lag = round(live_usage + (active_burn + added_hourly) * lag_hours, 6)
+            return max(guarded_val, ledger_val, projected_lag)
+        if parsed_guarded is not None and guarded_val > 0.0:
+            return max(round(guarded_val + added_hourly * lag_hours, 6), ledger_val)
     return max(guarded_val, ledger_val)
 
 
@@ -3789,10 +3904,18 @@ def supervise_phase1_once(
                 query_usage_api=True,
             )
             rogue_od_ocids = _extract_rogue_on_demand_ocids(guard_rep)
+            accrual_rep = guard_rep.get("accrual")
             state["last_zero_spend_guard_epoch"] = round(now_wall, 2)
             state["last_zero_spend_guard_summary"] = {
                 "ok": bool(guard_rep.get("ok")),
                 "guarded_spend_usd": guard_rep.get("guarded_spend_usd"),
+                "live_usage_usd": guard_rep.get("live_usage_usd"),
+                "active_hourly_burn_usd": (
+                    accrual_rep.get("active_hourly_burn_usd")
+                    if isinstance(accrual_rep, Mapping)
+                    else None
+                ),
+                "post_guard_launched_workers": {},
                 "spawn_allowed": bool(guard_rep.get("spawn_allowed")),
                 "emergency_teardown_triggered": bool(guard_rep.get("emergency_teardown_triggered")),
                 "trigger_reasons": list(guard_rep.get("trigger_reasons") or []),
@@ -3853,6 +3976,18 @@ def supervise_phase1_once(
         spawns_allowed = False
         actions.append("emergency_halt_flag_active")
 
+    for _wid_chk, _rec_chk in workers.items():
+        if isinstance(_rec_chk, Mapping) and str(_rec_chk.get("state") or "").upper() in (
+            "COMPLETED",
+            "HANDED_OFF",
+            "FAILED",
+            "STOPPED_BUDGET_GUARD",
+            "DEADMAN_EXPIRED",
+            "TERMINATED",
+            "PREEMPTED_AWAITING_CAPACITY",
+        ):
+            _pop_post_guard_worker_launch(state, _wid_chk)
+
     max_budget_usd = float(getattr(spend_ledger, "max_budget_usd", MAX_OCI_BUDGET_USD))
     spawn_cutoff_usd = float(getattr(spend_ledger, "spawn_cutoff_usd", SPAWN_CUTOFF_OCI_USD))
     max_egress_bytes = int(getattr(spend_ledger, "max_monthly_egress_bytes", 0))
@@ -3860,27 +3995,29 @@ def supervise_phase1_once(
     egress_cap_exceeded = (
         cur_egress_bytes >= max_egress_bytes if max_egress_bytes > 0 else cur_egress_bytes > 0
     )
+    lag_hours = float(POST_TERMINATION_USAGE_LAG_SEC) / 3600.0
     guarded_spend_usd = _current_guarded_spend_usd(state, spend_ledger, now_epoch=now_wall)
     emergency_teardown_triggered = bool(active_guard_summary.get("emergency_teardown_triggered"))
     rogue_on_demand_ocids = _extract_rogue_on_demand_ocids(active_guard_summary)
     raw_trigger_reasons = active_guard_summary.get("trigger_reasons")
     triggers_spawn_cutoff_only = _are_trigger_reasons_spawn_cutoff_only(raw_trigger_reasons)
 
-    if (
-        guarded_spend_usd >= spawn_cutoff_usd
+    guard_blocks_spawns = (
+        not spawns_allowed
+        or emergency_halt_active
         or emergency_teardown_triggered
         or bool(rogue_on_demand_ocids)
         or egress_cap_exceeded
         or not triggers_spawn_cutoff_only
-    ):
+    )
+    if guarded_spend_usd >= spawn_cutoff_usd or guard_blocks_spawns:
         spawns_allowed = False
 
-    core_recovery_allowed = (
+    core_recovery_safety_ok = (
         not emergency_halt_active
         and not emergency_teardown_triggered
         and not bool(rogue_on_demand_ocids)
         and not egress_cap_exceeded
-        and guarded_spend_usd < min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd)
         and triggers_spawn_cutoff_only
     )
 
@@ -3917,7 +4054,7 @@ def supervise_phase1_once(
         if (
             spec is None
             or not str(vol_ocid or "").strip()
-            or not core_recovery_allowed
+            or not core_recovery_safety_ok
             or _is_emergency_halt_active(cache_root)
         ):
             return (False, False)
@@ -3925,12 +4062,25 @@ def supervise_phase1_once(
         live_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=live_now)
         if live_spend >= min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd):
             return (False, False)
+        min_cand_hourly = _min_worker_candidate_hourly_usd(spec)
+        if min_cand_hourly > 0.0:
+            prospective_spend = _current_guarded_spend_usd(
+                state,
+                spend_ledger,
+                now_epoch=live_now,
+                extra_hourly_usd=min_cand_hourly,
+            )
+            if (
+                prospective_spend >= max_budget_usd
+                or round(live_spend + (min_cand_hourly * lag_hours), 6) >= max_budget_usd
+            ):
+                return (False, False)
         live_eg = int(spend_ledger.cumulative_egress_bytes())
         if live_eg >= max_egress_bytes if max_egress_bytes > 0 else live_eg > 0:
             return (False, False)
         if _is_core_wave1_recovery_eligible_worker(spec, vol_ocid):
             return (True, True)
-        if not spawns_allowed or live_spend >= spawn_cutoff_usd:
+        if guard_blocks_spawns or live_spend >= spawn_cutoff_usd:
             return (False, False)
         return (True, False)
 
@@ -3938,6 +4088,7 @@ def supervise_phase1_once(
     for wid, rec in list(workers.items()):
         w_state = str(rec.get("state") or "").upper()
         if w_state in ("COMPLETED", "HANDED_OFF", "FAILED", "STOPPED_BUDGET_GUARD", "DEADMAN_EXPIRED"):
+            _pop_post_guard_worker_launch(state, wid)
             continue
 
         inst_ocid = str(rec.get("instance_ocid") or "")
@@ -3959,6 +4110,7 @@ def supervise_phase1_once(
                 _poll_volume_attachment_detached(
                     oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
                 )
+            _pop_post_guard_worker_launch(state, wid)
             if vol_ocid and bool(rec.get("reused_existing_volume")):
                 scale_block_volume_vpu(oci_runner, vol_ocid, 0)
                 rec["state"] = "PREEMPTED_AWAITING_CAPACITY"
@@ -3981,6 +4133,7 @@ def supervise_phase1_once(
         # < CORE_RECOVERY_SPEND_CUTOFF_USD=$255.00 on spawn-cutoff-only triggers; non-Core strictly < $215.00),
         # active_now < max_workers, and preemption_recoveries < MAX_PREEMPTION_RECOVERIES (12).
         if w_state == "PREEMPTED_AWAITING_CAPACITY":
+            _pop_post_guard_worker_launch(state, wid)
             recoveries = int(rec.get("preemption_recoveries", 0))
             if recoveries >= MAX_PREEMPTION_RECOVERIES:
                 if vol_ocid:
@@ -4029,9 +4182,11 @@ def supervise_phase1_once(
                     )
                     recovered["preemption_recoveries"] = recoveries + 1
                     workers[wid] = recovered
+                    _record_post_guard_worker_launch(state, wid, recovered)
                     actions.append(f"recovered_preemptible_worker:{wid}:{recovered['instance_ocid']}")
                     save_phase1_state(state_path, state)
                 except KeyboardInterrupt:
+                    _pop_post_guard_worker_launch(state, wid)
                     workers[wid] = {
                         **rec,
                         "state": "PREEMPTED_AWAITING_CAPACITY",
@@ -4043,6 +4198,7 @@ def supervise_phase1_once(
                     save_phase1_state(state_path, state)
                     raise
                 except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                    _pop_post_guard_worker_launch(state, wid)
                     workers[wid] = {
                         **rec,
                         "state": "PREEMPTED_AWAITING_CAPACITY",
@@ -4079,6 +4235,7 @@ def supervise_phase1_once(
         # Handle Spot/Preemptible reclamation mid-run -> recover on surviving Block Volume!
         if inst_lc in _TERMINATED_STATES and (not remote_st or remote_st.get("state") != "COMPLETED"):
             _reconcile_worker_spend(spend_ledger, rec, now_epoch=now_wall, note=f"preempted:{wid}")
+            _pop_post_guard_worker_launch(state, wid)
             if rec.get("attachment_ocid"):
                 _poll_volume_attachment_detached(
                     oci_runner, str(rec["attachment_ocid"]), sleep_fn=sleep_fn, monotonic_fn=monotonic_fn
@@ -4145,9 +4302,11 @@ def supervise_phase1_once(
                     )
                     recovered["preemption_recoveries"] = recoveries + 1
                     workers[wid] = recovered
+                    _record_post_guard_worker_launch(state, wid, recovered)
                     actions.append(f"recovered_preemptible_worker:{wid}:{recovered['instance_ocid']}")
                     save_phase1_state(state_path, state)
                 except KeyboardInterrupt:
+                    _pop_post_guard_worker_launch(state, wid)
                     workers[wid] = {
                         **rec,
                         "state": "PREEMPTED_AWAITING_CAPACITY",
@@ -4159,6 +4318,7 @@ def supervise_phase1_once(
                     save_phase1_state(state_path, state)
                     raise
                 except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                    _pop_post_guard_worker_launch(state, wid)
                     workers[wid] = {
                         **rec,
                         "state": "PREEMPTED_AWAITING_CAPACITY",
@@ -4209,6 +4369,7 @@ def supervise_phase1_once(
                 scale_block_volume_vpu(oci_runner, vol_ocid, 0)
             rec["state"] = "FAILED"
             rec["last_error"] = detail
+            _pop_post_guard_worker_launch(state, wid)
             actions.append(f"failed_and_terminated_0vpu:{wid}:{detail}")
             save_phase1_state(state_path, state)
             continue
@@ -4235,6 +4396,7 @@ def supervise_phase1_once(
                 if vol_ocid:
                     scale_block_volume_vpu(oci_runner, vol_ocid, 0)
                 rec["state"] = "COMPLETED"
+                _pop_post_guard_worker_launch(state, wid)
                 actions.append("completed_and_downgraded:p0_bootstrap")
                 save_phase1_state(state_path, state)
             else:
@@ -4420,6 +4582,7 @@ def supervise_phase1_once(
                         rec["volume_vpus_per_gb"] = 0
                     rec["state"] = "HANDED_OFF"
                     actions.append(f"handed_off_parked_0vpu:{wid}")
+                _pop_post_guard_worker_launch(state, wid)
                 save_phase1_state(state_path, state)
         elif w_state == "RUNNING" and inst_lc == "RUNNING" and vol_ocid:
             # Auto-downgrade 20 -> 0 VPU once Plane-0 staging completes and the worker enters
@@ -4511,6 +4674,12 @@ def supervise_phase1_once(
                 if guarded_spend >= UNSEEN_SOC_CANARY_CUTOFF_USD:
                     _record_selective_arm_a_budget_skip(wspec, guarded_spend)
                     continue
+    live_pre_fanout_spend = _current_guarded_spend_usd(
+        state,
+        spend_ledger,
+        now_epoch=max(now_wall, time.time()),
+    )
+    spawns_allowed = (not guard_blocks_spawns) and (live_pre_fanout_spend < spawn_cutoff_usd)
     if spawns_allowed and not _is_emergency_halt_active(cache_root) and isinstance(p0_rec, Mapping) and p0_rec.get("state") == "COMPLETED":
         eff_drive_probe_fn = drive_item_probe_fn
         if eff_drive_probe_fn is None:
@@ -4577,6 +4746,26 @@ def supervise_phase1_once(
                 if not _all_core_wave1_workers_done(workers):
                     actions.append(f"deferred_selective_arm_a_until_core_done:{wspec.worker_id}")
                     continue
+            live_now_spawn = max(now_wall, time.time())
+            live_spawn_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=live_now_spawn)
+            if live_spawn_spend >= spawn_cutoff_usd:
+                spawns_allowed = False
+                actions.append(f"wave1_spawn_blocked_by_projected_spend:{wspec.worker_id}")
+                continue
+            min_spawn_hourly = _min_worker_candidate_hourly_usd(wspec)
+            if min_spawn_hourly > 0.0:
+                prospective_spawn_spend = _current_guarded_spend_usd(
+                    state,
+                    spend_ledger,
+                    now_epoch=live_now_spawn,
+                    extra_hourly_usd=min_spawn_hourly,
+                )
+                if (
+                    prospective_spawn_spend >= max_budget_usd
+                    or round(live_spawn_spend + (min_spawn_hourly * lag_hours), 6) >= max_budget_usd
+                ):
+                    actions.append(f"wave1_spawn_blocked_by_prospective_budget_cap:{wspec.worker_id}")
+                    continue
             if _active_worker_count() >= max_workers:
                 break
             if (
@@ -4631,6 +4820,7 @@ def supervise_phase1_once(
                     state.pop("discovered_spot_cap", None)
                     disc_cap = {}
                 workers[wspec.worker_id] = w_rec
+                _record_post_guard_worker_launch(state, wspec.worker_id, w_rec)
                 launched_this_tick += 1
                 actions.append(
                     f"launched_wave1_preemptible:{wspec.worker_id}:{w_rec['shape']}@{w_rec['availability_domain']}({w_rec['ocpus']}ocpu)"
@@ -4638,10 +4828,12 @@ def supervise_phase1_once(
                 save_phase1_state(state_path, state)
             except KeyboardInterrupt:
                 workers.pop(wspec.worker_id, None)
+                _pop_post_guard_worker_launch(state, wspec.worker_id)
                 save_phase1_state(state_path, state)
                 raise
             except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
                 workers.pop(wspec.worker_id, None)
+                _pop_post_guard_worker_launch(state, wspec.worker_id)
                 save_phase1_state(state_path, state)
                 actions.append(f"wave1_launch_deferred:{wspec.worker_id}:{_summarize_oci_service_error(exc)[:200]}")
 

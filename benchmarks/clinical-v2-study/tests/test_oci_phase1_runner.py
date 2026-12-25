@@ -4121,6 +4121,655 @@ def test_supervise_phase1_once_continues_tick_and_protects_pre_unmount_ledgers_o
     assert CoordinatedUploadLedger(phase1_tmp_dir / "logs" / "oci_upload_ledger.jsonl").local_uploaded_bytes() == 1_250_000_000
 
 
+def test_current_guarded_spend_usd_projects_post_guard_launches_legacy_fallback_and_sanitizes_inputs(
+    phase1_tmp_dir: Path,
+) -> None:
+    """
+    Verify `_current_guarded_spend_usd` formula parity with `oci_control_plane.py` (`16.0h` lag),
+    legacy guard summary fallback, read-only immutability, and malformed value sanitization.
+    """
+    from types import MappingProxyType
+
+    from lib.oci_control_plane import POST_TERMINATION_USAGE_LAG_SEC
+    from lib.oci_phase1_runner import (
+        _current_guarded_spend_usd,
+        _pop_post_guard_worker_launch,
+        _record_post_guard_worker_launch,
+    )
+
+    assert float(POST_TERMINATION_USAGE_LAG_SEC) / 3600.0 == 16.0
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_unit_proj.jsonl", max_budget_usd=270.0)
+    ledger.anchor_oci_usage_spend(241.06, note="usage_anchor")
+
+    # 1. Exact formula parity with live_usage_usd + (active_hourly_burn_usd + added_hourly) * 16.0
+    ro_state = MappingProxyType(
+        {
+            "last_zero_spend_guard_summary": MappingProxyType(
+                {
+                    "ok": True,
+                    "guarded_spend_usd": 250.55,
+                    "live_usage_usd": 241.06,
+                    "active_hourly_burn_usd": 0.593,
+                    "post_guard_launched_workers": MappingProxyType(
+                        {
+                            "w00_p1_ablator": 0.499,
+                            "bad_bool_true": True,
+                            "bad_bool_false": False,
+                            "bad_none": None,
+                            "bad_neg": -1.25,
+                            "bad_nan": float("nan"),
+                            "bad_inf": float("inf"),
+                            "bad_str": "not-a-float",
+                        }
+                    ),
+                }
+            )
+        }
+    )
+    # 241.06 + (0.593 + 0.499) * 16.0 = 258.532
+    assert _current_guarded_spend_usd(ro_state, ledger) == pytest.approx(258.532, abs=1e-6)
+    # With prospective extra_hourly_usd=0.299: 241.06 + (0.593 + 0.499 + 0.299) * 16.0 = 263.316
+    assert _current_guarded_spend_usd(ro_state, ledger, extra_hourly_usd=0.299) == pytest.approx(
+        263.316, abs=1e-6
+    )
+    # Invalid extra_hourly_usd (bool / negative / NaN) is ignored safely
+    assert _current_guarded_spend_usd(ro_state, ledger, extra_hourly_usd=True) == pytest.approx(  # type: ignore[arg-type]
+        258.532, abs=1e-6
+    )
+    assert _current_guarded_spend_usd(ro_state, ledger, extra_hourly_usd=-5.0) == pytest.approx(
+        258.532, abs=1e-6
+    )
+    assert _current_guarded_spend_usd(ro_state, ledger, extra_hourly_usd=float("nan")) == pytest.approx(
+        258.532, abs=1e-6
+    )
+
+    # 2. Legacy guard summary (missing live_usage_usd / active_hourly_burn_usd, or live_usage_usd=None)
+    #    falls back cleanly to guarded_val + added_hourly * 16.0
+    legacy_state = {
+        "last_zero_spend_guard_summary": {
+            "ok": True,
+            "guarded_spend_usd": 250.55,
+            "post_guard_launched_workers": {"w00_p1_ablator": 0.499},
+        }
+    }
+    assert _current_guarded_spend_usd(legacy_state, ledger) == pytest.approx(
+        250.55 + (0.499 * 16.0), abs=1e-6
+    )
+    usage_none_state = {
+        "last_zero_spend_guard_summary": {
+            "ok": True,
+            "guarded_spend_usd": 250.55,
+            "live_usage_usd": None,
+            "active_hourly_burn_usd": 0.593,
+            "post_guard_launched_workers": {"w00_p1_ablator": 0.499},
+        }
+    }
+    assert _current_guarded_spend_usd(usage_none_state, ledger) == pytest.approx(
+        250.55 + (0.499 * 16.0), abs=1e-6
+    )
+
+    # 3. Missing summary dict does not crash or create partial summary dicts
+    empty_state: dict[str, Any] = {"workers": {}}
+    _record_post_guard_worker_launch(empty_state, "w00_p1_ablator", {"hourly_usd": 0.499})
+    _pop_post_guard_worker_launch(empty_state, "w00_p1_ablator")
+    assert "last_zero_spend_guard_summary" not in empty_state
+    assert _current_guarded_spend_usd(empty_state, ledger) == pytest.approx(241.06, abs=1e-6)
+
+
+def test_supervise_phase1_once_blocks_intra_cache_window_burst_recovery_at_1053z_incident(
+    phase1_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Regression for 2026-12-25 10:53-11:02Z live intra-30m-cache-window burst-recovery overshoot:
+    - Cached `guarded_spend_usd=$250.55` (`live_usage_usd=$241.06`, `active_hourly_burn_usd=$0.593/hr`)
+      with 3 `PREEMPTED_AWAITING_CAPACITY` Core workers (`w00_p1_ablator`, `w01_pilot`, `w04_p6`).
+    - Tick 1 (guard refresh): ONLY `w00_p1_ablator` recovers (`E3.Flex` 32c/128GB = `$0.498951/hr` ->
+      projected `$258.53 >= $255.00`); `w01_pilot` and `w04_p6` are IMMEDIATELY blocked in the same
+      tick with `preempted_recovery_blocked:*`.
+    - Tick 2 (inside 30-min cache window, zero fresh guard call): `w01_pilot` and `w04_p6` stay blocked.
+    - Tick 3 (preemption of `w00_p1_ablator`): pops `w00_p1_ablator` from `post_guard_launched_workers`
+      (no phantom burn), allowing `w01_pilot` (`E3.Flex` 16c/128GB = `$0.298951/hr` -> projected
+      `$255.33 >= $255.00`) to recover while still blocking `w04_p6`.
+    - Tick 4 (completion of `w01_pilot` + fresh 30-min guard refresh): completion pops `w01_pilot`,
+      and fresh guard refresh resets `post_guard_launched_workers` cleanly to `{}`.
+    """
+    from lib.oci_phase1_runner import (
+        CORE_RECOVERY_SPEND_CUTOFF_USD,
+        _current_guarded_spend_usd,
+        load_phase1_state,
+    )
+
+    assert CORE_RECOVERY_SPEND_CUTOFF_USD == 255.0
+    infra = _make_infra(phase1_tmp_dir)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+    ledger = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_1053z.jsonl", max_budget_usd=270.0)
+    ledger.anchor_oci_usage_spend(241.06, note="anchor_1053z")
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+
+    guard_calls = {"count": 0}
+    guard_payload: dict[str, Any] = {
+        "ok": True,
+        "guarded_spend_usd": 250.55,
+        "live_usage_usd": 241.06,
+        "accrual": {"active_hourly_burn_usd": 0.593, "rogue_on_demand_ocids": []},
+        "spawn_allowed": False,
+        "emergency_teardown_triggered": False,
+        "trigger_reasons": ["SPAWN_CUTOFF"],
+        "terminated_rogue_on_demand_ocids": [],
+    }
+
+    def _fake_guard(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        guard_calls["count"] += 1
+        return dict(guard_payload)
+
+    monkeypatch.setattr("lib.oci_phase1_runner.enforce_zero_true_spend_guard", _fake_guard)
+
+    launched_workers: list[tuple[str, str, int, int]] = []
+    evicted_ocids: set[str] = set()
+    completed_ips: set[str] = set()
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            idx = max(1, len(launched_workers))
+            return _ok_proc(
+                json.dumps({"data": [{"public-ip": f"144.24.8.{10 + idx}", "private-ip": f"10.42.1.{10 + idx}"}]})
+            )
+        if "compute instance get" in joined:
+            iid = cmd[cmd.index("--instance-id") + 1]
+            lc = "TERMINATED" if iid in evicted_ocids else "RUNNING"
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": lc}}))
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            shape = cmd[cmd.index("--shape") + 1]
+            if shape != "VM.Standard.E3.Flex":
+                raise RuntimeError('ServiceError: {"status": 500, "code": "InternalError", "message": "Out of host capacity."}')
+            dn = cmd[cmd.index("--display-name") + 1]
+            sc = json.loads(cmd[cmd.index("--shape-config") + 1])
+            oc = int(sc["ocpus"])
+            mem = int(sc["memoryInGBs"])
+            launched_workers.append((dn, shape, oc, mem))
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.instance.oc1.phx.rec1053_{len(launched_workers)}"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps(
+                    {
+                        "data": {
+                            "id": f"ocid1.volumeattachment.oc1.phx.att1053_{len(launched_workers)}",
+                            "device": "/dev/oracleoci/oraclevdb",
+                        }
+                    }
+                )
+            )
+        if "volume-attachment get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "DETACHED"}}))
+        if "bv volume get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "AVAILABLE"}}))
+        if "compute instance terminate" in joined:
+            iid = cmd[cmd.index("--instance-id") + 1]
+            evicted_ocids.add(iid)
+            return _ok_proc(json.dumps({"data": {}}))
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_ssh(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "phase1_worker_status.json" in joined:
+            if any(f"ubuntu@{ip}" in joined for ip in completed_ips):
+                return _ok_proc(json.dumps({"state": "COMPLETED", "drive_archived": True}))
+            return _ok_proc(json.dumps({"state": "RUNNING", "detail": "plane1_running"}))
+        if cmd and cmd[0] == "ssh" and ("checkpoint_ledger.jsonl" in joined or "drive_upload_ledger.jsonl" in joined):
+            return _ok_proc("")
+        if "BIND_MOUNT_OK" in joined:
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "UNMOUNT_OK" in joined:
+            return _ok_proc("UNMOUNT_OK\n")
+        if "vardictrust_bootstrap_ok" in joined or "cloud-init status" in joined:
+            return _ok_proc("done\n")
+        if "POST_SYNC_ENV_OK" in joined:
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in joined:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "head": {
+                "instance_ocid": "ocid1.instance.oc1.phx.heada1",
+                "availability_domain": "JkfB:PHX-AD-3",
+                "shape": "VM.Standard.A1.Flex",
+                "public_ip": "144.24.2.245",
+                "private_ip": "10.42.1.60",
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "wave": 0, "pods": ["P0"], "state": "COMPLETED"},
+                "w00_p1_ablator": {
+                    "worker_id": "w00_p1_ablator",
+                    "wave": 1,
+                    "pods": ["P1"],
+                    "instance_ocid": "",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w00",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "volume_gbs": 1000,
+                    "volume_vpus_per_gb": 0,
+                    "state": "PREEMPTED_AWAITING_CAPACITY",
+                    "preemptible": True,
+                    "preemption_recoveries": 1,
+                },
+                "w01_pilot": {
+                    "worker_id": "w01_pilot",
+                    "wave": 1,
+                    "pods": ["P2"],
+                    "instance_ocid": "",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w01",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "volume_gbs": 1250,
+                    "volume_vpus_per_gb": 0,
+                    "state": "PREEMPTED_AWAITING_CAPACITY",
+                    "preemptible": True,
+                    "preemption_recoveries": 2,
+                },
+                "w04_p6": {
+                    "worker_id": "w04_p6",
+                    "wave": 1,
+                    "pods": ["P6a", "P6b"],
+                    "instance_ocid": "",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w04",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "volume_gbs": 1600,
+                    "volume_vpus_per_gb": 0,
+                    "state": "PREEMPTED_AWAITING_CAPACITY",
+                    "preemptible": True,
+                    "preemption_recoveries": 1,
+                },
+            },
+        },
+    )
+
+    # Tick 1: guard refreshes at $250.55 -> ONLY w00_p1_ablator ($0.498951/hr -> $258.53 >= $255) recovers!
+    rep1 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep1["ok"] is True
+    assert guard_calls["count"] == 1
+    assert launched_workers == [("vardictrust-p1-w00_p1_ablator", "VM.Standard.E3.Flex", 32, 128)]
+    assert "preempted_recovery_blocked:w01_pilot" in rep1["actions"]
+    assert "preempted_recovery_blocked:w04_p6" in rep1["actions"]
+
+    st1 = load_phase1_state(state_p)
+    gs1 = st1["last_zero_spend_guard_summary"]
+    assert gs1["live_usage_usd"] == 241.06
+    assert gs1["active_hourly_burn_usd"] == 0.593
+    assert set(gs1["post_guard_launched_workers"]) == {"w00_p1_ablator"}
+    assert gs1["post_guard_launched_workers"]["w00_p1_ablator"] == pytest.approx(0.498951, abs=1e-6)
+    assert _current_guarded_spend_usd(st1, ledger) == pytest.approx(258.531216, abs=1e-5)
+    assert st1["workers"]["w00_p1_ablator"]["state"] == "RUNNING"
+    assert st1["workers"]["w01_pilot"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+    assert st1["workers"]["w04_p6"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+
+    # Tick 2 (still inside 30m cache window): zero new guard call, w01_pilot & w04_p6 stay blocked!
+    rep2 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 160.0,
+    )
+    assert rep2["ok"] is True
+    assert guard_calls["count"] == 1
+    assert len(launched_workers) == 1
+    assert "preempted_recovery_blocked:w01_pilot" in rep2["actions"]
+    assert "preempted_recovery_blocked:w04_p6" in rep2["actions"]
+
+    # Tick 3: w00_p1_ablator is evicted AND capacity fails for w00 re-recovery, popping w00's burn;
+    #         w01_pilot ($0.298951/hr -> $255.33 >= $255) recovers, and w04_p6 is STILL blocked!
+    w00_ocid = st1["workers"]["w00_p1_ablator"]["instance_ocid"]
+    evicted_ocids.add(w00_ocid)
+    orig_fake_oci = _fake_oci
+
+    def _fake_oci_block_32c(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "compute instance launch" in joined and "vardictrust-p1-w00_p1_ablator" in joined:
+            raise RuntimeError('ServiceError: {"status": 500, "code": "InternalError", "message": "Out of host capacity."}')
+        return orig_fake_oci(cmd, **kw)
+
+    runner_t3 = OciCliRunner(subprocess_runner=_fake_oci_block_32c, dry_run=False)
+    rep3 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner_t3,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 220.0,
+    )
+    assert rep3["ok"] is True
+    assert guard_calls["count"] == 1
+    assert launched_workers == [
+        ("vardictrust-p1-w00_p1_ablator", "VM.Standard.E3.Flex", 32, 128),
+        ("vardictrust-p1-w01_pilot", "VM.Standard.E3.Flex", 16, 128),
+    ]
+    assert "preempted_recovery_blocked:w04_p6" in rep3["actions"]
+    st3 = load_phase1_state(state_p)
+    assert st3["workers"]["w00_p1_ablator"]["state"] == "PREEMPTED_AWAITING_CAPACITY"
+    assert set(st3["last_zero_spend_guard_summary"]["post_guard_launched_workers"]) == {"w01_pilot"}
+    assert _current_guarded_spend_usd(st3, ledger) == pytest.approx(255.331216, abs=1e-5)
+
+    # Tick 4: w01_pilot completes -> popped from post_guard_launched_workers; then fresh guard tick resets to {}
+    completed_ips.add(st3["workers"]["w01_pilot"]["public_ip"])
+    st3["workers"]["w04_p6"]["state"] = "HANDED_OFF"
+    st3["workers"]["w00_p1_ablator"]["state"] = "HANDED_OFF"
+    save_phase1_state(state_p, st3)
+    rep4 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 280.0,
+    )
+    assert rep4["ok"] is True
+    st4 = load_phase1_state(state_p)
+    assert st4["workers"]["w01_pilot"]["state"] == "HANDED_OFF"
+    assert st4["last_zero_spend_guard_summary"]["post_guard_launched_workers"] == {}
+
+    # Force 30-min guard interval expiry with pre-populated post_guard_launched_workers -> clean reset to {}
+    st4["last_zero_spend_guard_epoch"] = 0.0
+    st4["last_zero_spend_guard_summary"]["post_guard_launched_workers"] = {"stale_worker": 0.499}
+    save_phase1_state(state_p, st4)
+    guard_payload["guarded_spend_usd"] = 248.00
+    guard_payload["live_usage_usd"] = 243.00
+    guard_payload["accrual"] = {"active_hourly_burn_usd": 0.3125, "rogue_on_demand_ocids": []}
+    rep5 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=8,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 2200.0,
+    )
+    assert rep5["ok"] is True
+    assert guard_calls["count"] == 2
+    st5 = load_phase1_state(state_p)
+    assert st5["last_zero_spend_guard_summary"]["post_guard_launched_workers"] == {}
+    assert st5["last_zero_spend_guard_summary"]["live_usage_usd"] == 243.00
+    assert st5["last_zero_spend_guard_summary"]["active_hourly_burn_usd"] == 0.3125
+
+
+def test_supervise_phase1_once_blocks_fresh_spawn_burst_and_prospective_hard_kill_overshoot(
+    phase1_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify:
+    (a) Fresh Wave-1 spawn loop records `post_guard_launched_workers` after 1st spawn and blocks
+        2nd+ spawns in the SAME tick once projected guarded spend crosses `$215.00` (`SPAWN_CUTOFF_OCI_USD`).
+    (b) Prospective hard-kill check blocks a recovery that would immediately push projected
+        `guarded_spend_usd >= max_budget_usd` (tested both with `max_budget_usd=252.0` under unmodified
+        constants AND against `max_budget_usd=270.0`).
+    """
+    from lib.oci_phase1_runner import load_phase1_state
+
+    infra = _make_infra(phase1_tmp_dir)
+    rclone_conf = phase1_tmp_dir / "xdg_config" / "rclone" / "rclone.conf"
+    rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+    rclone_conf.write_text("[vardictrust_gdrive]\ntype = drive\n", encoding="utf-8")
+    state_p = phase1_tmp_dir / "logs" / "oci_phase1_state.json"
+
+    launched_names: list[str] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "list-vnics" in joined:
+            return _ok_proc(json.dumps({"data": [{"public-ip": "144.24.9.88", "private-ip": "10.42.1.88"}]}))
+        if "compute instance get" in joined:
+            return _ok_proc(json.dumps({"data": {"lifecycle-state": "RUNNING"}}))
+        if "compute instance list" in joined or "bv volume list" in joined:
+            return _ok_proc(json.dumps({"data": []}))
+        if "compute instance launch" in joined:
+            dn = cmd[cmd.index("--display-name") + 1]
+            launched_names.append(dn)
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.instance.oc1.phx.spawn_{len(launched_names)}"}}))
+        if "bv volume create" in joined:
+            return _ok_proc(json.dumps({"data": {"id": f"ocid1.volume.oc1.phx.spawnvol_{len(launched_names)}"}}))
+        if "volume-attachment attach" in joined:
+            return _ok_proc(
+                json.dumps(
+                    {
+                        "data": {
+                            "id": f"ocid1.volumeattachment.oc1.phx.spawnatt_{len(launched_names)}",
+                            "device": "/dev/oracleoci/oraclevdb",
+                        }
+                    }
+                )
+            )
+        return _ok_proc(json.dumps({"data": {}}))
+
+    def _fake_ssh(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(str(c) for c in cmd)
+        if "phase1_worker_status.json" in joined:
+            return _ok_proc(json.dumps({"state": "RUNNING", "detail": "plane0_staging"}))
+        if "BIND_MOUNT_OK" in joined:
+            return _ok_proc("BIND_MOUNT_OK\n")
+        if "vardictrust_bootstrap_ok" in joined or "cloud-init status" in joined:
+            return _ok_proc("done\n")
+        if "POST_SYNC_ENV_OK" in joined:
+            return _ok_proc("POST_SYNC_ENV_OK\n")
+        if "WORKER_SERVICE_ACTIVE" in joined:
+            return _ok_proc("WORKER_SERVICE_ACTIVE\n")
+        return _ok_proc("OK\n")
+
+    runner = OciCliRunner(subprocess_runner=_fake_oci, dry_run=False)
+
+    # (a) Fresh Wave-1 spawn starting at $210.00 (< $215.00): 1st spawn (w00_p1_ablator E5 32c/128GB = $0.610951/hr
+    #     -> +$9.78 -> $219.78 >= $215.00) launches; all remaining Wave-1 spawns in the SAME tick block!
+    ledger_spawn = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_fresh_burst.jsonl", max_budget_usd=270.0)
+    ledger_spawn.anchor_oci_usage_spend(200.512, note="anchor_200_512")
+    import time as _time
+
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "last_zero_spend_guard_epoch": round(_time.time(), 2),
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 210.00,
+                "live_usage_usd": 200.512,
+                "active_hourly_burn_usd": 0.593,
+                "post_guard_launched_workers": {},
+                "spawn_allowed": True,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": [],
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "wave": 0, "pods": ["P0"], "state": "COMPLETED"},
+            },
+        },
+    )
+    rep_spawn = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger_spawn,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=4,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 100.0,
+    )
+    assert rep_spawn["ok"] is True
+    assert launched_names == ["vardictrust-p1-w00_p1_ablator"]
+    assert any(a.startswith("wave1_spawn_blocked_by_projected_spend:w01_pilot") for a in rep_spawn["actions"])
+    st_spawn = load_phase1_state(state_p)
+    assert set(st_spawn["last_zero_spend_guard_summary"]["post_guard_launched_workers"]) == {"w00_p1_ablator"}
+
+    # (b1) Prospective hard-kill check without monkeypatching constants: max_budget_usd=252.0,
+    #      cached guarded_spend_usd=$251.00 (< min(255.0, 252.0)=252.0), w00 min_hourly=$0.100951/hr * 16h = +$1.62
+    #      -> prospective $252.62 >= $252.00 -> blocked with 0 launches!
+    launched_names.clear()
+    ledger_prosp_252 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_prosp_252.jsonl", max_budget_usd=252.0)
+    ledger_prosp_252.anchor_oci_usage_spend(241.512, note="anchor_prosp_252")
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "last_zero_spend_guard_epoch": round(_time.time(), 2),
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 251.00,
+                "live_usage_usd": 241.512,
+                "active_hourly_burn_usd": 0.593,
+                "post_guard_launched_workers": {},
+                "spawn_allowed": False,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": ["SPAWN_CUTOFF"],
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "wave": 0, "pods": ["P0"], "state": "COMPLETED"},
+                "w00_p1_ablator": {
+                    "worker_id": "w00_p1_ablator",
+                    "wave": 1,
+                    "pods": ["P1"],
+                    "instance_ocid": "",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w00_p",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "volume_gbs": 1000,
+                    "volume_vpus_per_gb": 0,
+                    "state": "PREEMPTED_AWAITING_CAPACITY",
+                    "preemptible": True,
+                    "preemption_recoveries": 1,
+                },
+            },
+        },
+    )
+    rep_prosp_252 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger_prosp_252,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=4,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 200.0,
+    )
+    assert rep_prosp_252["ok"] is True
+    assert launched_names == []
+    assert "preempted_recovery_blocked:w00_p1_ablator" in rep_prosp_252["actions"]
+
+    # (b2) Prospective hard-kill check at $270.00 (MAX_OCI_BUDGET_USD): isolate prospective $270 gate
+    #      by raising CORE_RECOVERY_SPEND_CUTOFF_USD to 270.0 in monkeypatch with spend at $269.00
+    #      (w01_pilot min_hourly=$0.076951/hr * 16h = +$1.23 -> $270.23 >= $270.00 -> blocked!)
+    monkeypatch.setattr("lib.oci_phase1_runner.CORE_RECOVERY_SPEND_CUTOFF_USD", 270.0)
+    ledger_prosp_270 = OciSpendLedger(phase1_tmp_dir / "logs" / "spend_prosp_270.jsonl", max_budget_usd=270.0)
+    ledger_prosp_270.anchor_oci_usage_spend(259.512, note="anchor_prosp_270")
+    save_phase1_state(
+        state_p,
+        {
+            "schema_version": 1,
+            "preemptible_only": True,
+            "gate_g_locked": True,
+            "last_zero_spend_guard_epoch": round(_time.time(), 2),
+            "last_zero_spend_guard_summary": {
+                "ok": True,
+                "guarded_spend_usd": 269.00,
+                "live_usage_usd": 259.512,
+                "active_hourly_burn_usd": 0.593,
+                "post_guard_launched_workers": {},
+                "spawn_allowed": False,
+                "emergency_teardown_triggered": False,
+                "trigger_reasons": ["SPAWN_CUTOFF"],
+            },
+            "workers": {
+                "p0_bootstrap": {"worker_id": "p0_bootstrap", "wave": 0, "pods": ["P0"], "state": "COMPLETED"},
+                "w01_pilot": {
+                    "worker_id": "w01_pilot",
+                    "wave": 1,
+                    "pods": ["P2"],
+                    "instance_ocid": "",
+                    "volume_ocid": "ocid1.volume.oc1.phx.vol_w01_p270",
+                    "availability_domain": "JkfB:PHX-AD-3",
+                    "volume_gbs": 1250,
+                    "volume_vpus_per_gb": 0,
+                    "state": "PREEMPTED_AWAITING_CAPACITY",
+                    "preemptible": True,
+                    "preemption_recoveries": 1,
+                },
+            },
+        },
+    )
+    rep_prosp_270 = supervise_phase1_once(
+        infra=infra,
+        oci_runner=runner,
+        spend_ledger=ledger_prosp_270,
+        cache_dir=phase1_tmp_dir,
+        manifest_path=MANIFEST_PATH,
+        max_parallel_spot_workers=4,
+        enforce_spend_guard=True,
+        subprocess_runner=_fake_ssh,
+        push_oauth_fn=lambda *a, **kw: {"ok": True},
+        drive_item_probe_fn=lambda _ids: True,
+        sleep_fn=lambda _s: None,
+        monotonic_fn=lambda: 300.0,
+    )
+    assert rep_prosp_270["ok"] is True
+    assert launched_names == []
+    assert "preempted_recovery_blocked:w01_pilot" in rep_prosp_270["actions"]
+
+
+
 
 
 
