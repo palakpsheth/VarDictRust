@@ -1977,6 +1977,103 @@ def test_two_stage_budget_guard_preserves_undrained_volumes_at_270_and_purges_at
     assert set(obs_s2c["deleted_vols"]) == all_vol_ids
 
 
+def test_parked_local_is_inactive_for_protected_ocids_and_orphan_reaper_preserves_staging_volumes(
+    oci_tmp_dir: Path,
+) -> None:
+    """
+    `PARKED_LOCAL` workers are treated as inactive in `_INACTIVE_PHASE1_WORKER_STATES` (so stale
+    instance/attachment OCIDs are not marked active in `load_active_phase1_protected_ocids`), while
+    their unattached `vardictrust_role=staging` block volumes are strictly preserved by orphan reaper
+    (downgraded to 0 VPU if >0 VPU, NEVER deleted).
+    """
+    from lib.oci_control_plane import (
+        OCI_PHASE1_STATE_REL,
+        _INACTIVE_PHASE1_WORKER_STATES,
+        load_active_phase1_protected_ocids,
+        reap_orphan_paid_resources,
+    )
+
+    assert "PARKED_LOCAL" in _INACTIVE_PHASE1_WORKER_STATES
+    state_file = oci_tmp_dir / OCI_PHASE1_STATE_REL
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "head": {
+                    "instance_ocid": "ocid1.instance.oc1.phx.head_active",
+                    "state": "RUNNING",
+                },
+                "workers": {
+                    "w00_p1_ablator": {
+                        "worker_id": "w00_p1_ablator",
+                        "state": "PARKED_LOCAL",
+                        "instance_ocid": "ocid1.instance.oc1.phx.parked_w00_vm",
+                        "volume_ocid": "ocid1.volume.oc1.phx.parked_w00_vol",
+                        "attachment_ocid": "ocid1.volumeattachment.oc1.phx.parked_w00_att",
+                    },
+                    "w04_p6": {
+                        "worker_id": "w04_p6",
+                        "state": "RUNNING",
+                        "instance_ocid": "ocid1.instance.oc1.phx.active_w04_vm",
+                        "volume_ocid": "ocid1.volume.oc1.phx.active_w04_vol",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    protected = load_active_phase1_protected_ocids(oci_tmp_dir)
+    assert "ocid1.instance.oc1.phx.head_active" in protected
+    assert "ocid1.instance.oc1.phx.active_w04_vm" in protected
+    assert "ocid1.volume.oc1.phx.active_w04_vol" in protected
+    assert "ocid1.instance.oc1.phx.parked_w00_vm" not in protected
+    assert "ocid1.volume.oc1.phx.parked_w00_vol" not in protected
+    assert "ocid1.volumeattachment.oc1.phx.parked_w00_att" not in protected
+
+    deleted_vols: list[str] = []
+    downgraded_vols: list[tuple[str, int]] = []
+
+    def _fake_oci(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        def _ok(payload: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        joined = " ".join(cmd)
+        if "bv volume list" in joined:
+            return _ok(
+                {
+                    "data": [
+                        {
+                            "id": "ocid1.volume.oc1.phx.parked_w00_vol",
+                            "lifecycle-state": "AVAILABLE",
+                            "vpus-per-gb": 20,
+                            "time-created": "2026-12-20T00:00:00Z",
+                            "freeform-tags": {"vardictrust_role": "staging", "vardictrust_worker": "w00_p1_ablator"},
+                        }
+                    ]
+                }
+            )
+        if "bv volume update" in joined:
+            vid = cmd[cmd.index("--volume-id") + 1]
+            vpu = int(cmd[cmd.index("--vpus-per-gb") + 1])
+            downgraded_vols.append((vid, vpu))
+            return _ok({"data": {"id": vid, "vpus-per-gb": vpu}})
+        if "bv volume delete" in joined:
+            deleted_vols.append(cmd[cmd.index("--volume-id") + 1])
+            return _ok({"data": {}})
+        return _ok({"data": []})
+
+    rep = reap_orphan_paid_resources(
+        OciCliRunner(subprocess_runner=_fake_oci, dry_run=False),
+        compartment_ocid="ocid1.compartment.oc1..comp1",
+        cache_dir=oci_tmp_dir,
+    )
+    assert deleted_vols == []
+    assert rep.deleted_volume_ocids == ()
+    assert downgraded_vols == [("ocid1.volume.oc1.phx.parked_w00_vol", 0)]
+
+
+
 
 
 

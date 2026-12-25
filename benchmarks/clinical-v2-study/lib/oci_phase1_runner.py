@@ -149,6 +149,10 @@ PHASE1_ENGINE_TAG_DEFAULT: str = "v1.3.x-baseline"
 MAX_CONCURRENT_PHASE1_WORKERS: int = 16
 MAX_PREEMPTION_RECOVERIES: int = 12
 CORE_RECOVERY_SPEND_CUTOFF_USD: float = 255.0
+WGS_ONLY_RECOVERY_SPEND_CUTOFF_USD: float = 265.0
+WGS_ONLY_RECOVERY_MAX_ACTIVE_WORKERS: int = 2
+WGS_ONLY_RECOVERY_PRIORITY: tuple[str, ...] = ("w05_p7", "w08_p8c", "w11_p10b", "w04_p6")
+WGS_ONLY_RECOVERY_WORKERS: frozenset[str] = frozenset(WGS_ONLY_RECOVERY_PRIORITY)
 RC2_HEADROOM_GATE_USD: float = 185.0
 UNSEEN_SOC_CANARY_CUTOFF_USD: float = 165.0
 DISCOVERED_SPOT_CAP_TTL_SEC: float = 1800.0
@@ -2301,13 +2305,15 @@ def _can_worker_launch_under_spend_ledger(
     est_usd: float,
     *,
     allow_core_recovery_cutoff: bool = False,
+    allow_wgs_only_recovery_cutoff: bool = False,
 ) -> bool:
     """
     Enforce `OciSpendLedger` budget gate:
     - Default (`allow_core_recovery_cutoff=False`): delegates strictly to `spend_ledger.can_spawn(est_usd)` (`< $215`).
     - Core Wave-1 preemption recovery (`allow_core_recovery_cutoff=True`): permits recovery in `[$215, $255)`
-      while strictly enforcing `spent < min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd)`,
-      `spent + est_usd <= max_budget_usd` (`$270`), and `egress < max_monthly_egress_bytes`.
+      (or `[$215, $265)` when `allow_wgs_only_recovery_cutoff=True` for `WGS_ONLY_RECOVERY_WORKERS`)
+      while strictly enforcing `spent < recovery_cutoff`, `spent + est_usd <= max_budget_usd` (`$270`),
+      and `egress < max_monthly_egress_bytes`.
     """
     if not allow_core_recovery_cutoff:
         return bool(spend_ledger.can_spawn(est_usd))
@@ -2318,7 +2324,12 @@ def _can_worker_launch_under_spend_ledger(
     max_budget = float(summary.get("max_budget_usd", MAX_OCI_BUDGET_USD))
     if egress >= max_egress if max_egress > 0 else egress > 0:
         return False
-    recovery_cutoff = min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget)
+    raw_cutoff = (
+        max(CORE_RECOVERY_SPEND_CUTOFF_USD, WGS_ONLY_RECOVERY_SPEND_CUTOFF_USD)
+        if allow_wgs_only_recovery_cutoff
+        else CORE_RECOVERY_SPEND_CUTOFF_USD
+    )
+    recovery_cutoff = min(raw_cutoff, max_budget)
     if spent >= recovery_cutoff:
         return False
     return (spent + max(0.0, float(est_usd))) <= max_budget
@@ -2378,6 +2389,7 @@ def launch_preemptible_phase1_worker(
     existing_volume_vpus: int = 20,
     existing_instance_ocid: str | None = None,
     allow_core_recovery_cutoff: bool = False,
+    phase1_state: Mapping[str, Any] | None = None,
     preferred_ad_override: str | None = None,
     prefer_same_ad: bool | None = None,
     max_ocpu_cap: int | None = None,
@@ -2411,6 +2423,53 @@ def launch_preemptible_phase1_worker(
         allow_core_recovery_cutoff
         and _is_core_wave1_recovery_eligible_worker(spec, existing_volume_ocid)
     )
+    eff_wgs_only_recovery_cutoff = bool(
+        eff_core_recovery_cutoff and spec.worker_id in WGS_ONLY_RECOVERY_WORKERS
+    )
+    budget_state: Mapping[str, Any] = (
+        phase1_state
+        if isinstance(phase1_state, Mapping)
+        else load_phase1_state(cache_root / "logs" / "oci_phase1_state.json")
+    )
+    ledger_summary_init = spend_ledger.summary()
+    max_budget_usd_gate = float(
+        ledger_summary_init.get("max_budget_usd", getattr(spend_ledger, "max_budget_usd", MAX_OCI_BUDGET_USD))
+    )
+    spawn_cutoff_usd_gate = float(
+        ledger_summary_init.get("spawn_cutoff_usd", getattr(spend_ledger, "spawn_cutoff_usd", SPAWN_CUTOFF_OCI_USD))
+    )
+    budget_now = time.time()
+    base_guarded_spend = _current_guarded_spend_usd(budget_state, spend_ledger, now_epoch=budget_now)
+
+    def _is_candidate_hourly_within_budget(cand_hourly: float) -> bool:
+        est_cand_usd = round(cand_hourly * spec.estimated_hours, 4)
+        if not _can_worker_launch_under_spend_ledger(
+            spend_ledger,
+            est_cand_usd,
+            allow_core_recovery_cutoff=eff_core_recovery_cutoff,
+            allow_wgs_only_recovery_cutoff=eff_wgs_only_recovery_cutoff,
+        ):
+            return False
+        if eff_core_recovery_cutoff:
+            raw_cutoff_usd = (
+                max(CORE_RECOVERY_SPEND_CUTOFF_USD, WGS_ONLY_RECOVERY_SPEND_CUTOFF_USD)
+                if eff_wgs_only_recovery_cutoff
+                else CORE_RECOVERY_SPEND_CUTOFF_USD
+            )
+            if base_guarded_spend >= min(raw_cutoff_usd, max_budget_usd_gate):
+                return False
+        elif base_guarded_spend >= min(spawn_cutoff_usd_gate, max_budget_usd_gate):
+            return False
+        if cand_hourly > 0.0:
+            prospective_guarded = _prospective_guarded_spend_usd(
+                budget_state,
+                spend_ledger,
+                now_epoch=budget_now,
+                extra_hourly_usd=cand_hourly,
+            )
+            if prospective_guarded >= max_budget_usd_gate:
+                return False
+        return True
 
     existing_instance_id = str(existing_instance_ocid or "").strip()
     adopted_existing_vm = False
@@ -2500,14 +2559,10 @@ def launch_preemptible_phase1_worker(
                 boot_volume_gb=PHASE1_WORKER_BOOT_GB,
             )
             est_usd = round(est_hourly * spec.estimated_hours, 4)
-            if not _can_worker_launch_under_spend_ledger(
-                spend_ledger,
-                est_usd,
-                allow_core_recovery_cutoff=eff_core_recovery_cutoff,
-            ):
+            if not _is_candidate_hourly_within_budget(est_hourly):
                 raise RuntimeError(
                     f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
-                    f"summary={spend_ledger.summary()})"
+                    f"guarded=${base_guarded_spend:.2f}, summary={spend_ledger.summary()})"
                 )
             worker_ocid = existing_instance_id
             adopted_existing_vm = True
@@ -2536,7 +2591,34 @@ def launch_preemptible_phase1_worker(
                     f"(active_usage={active_usage}, max_ocpu_cap={max_ocpu_cap})"
                 )
 
-            # Budget gate before provisioning anything
+            # Budget gate before provisioning anything (steps down candidate rungs whose 16h lag
+            # projection would breach max_budget_usd, and rejects cleanly if no rung fits).
+            first_cand_hourly = compute_vm_hourly_usd(
+                candidates[0][0],
+                candidates[0][2],
+                candidates[0][3],
+                preemptible=True,
+                boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+            )
+            candidates = [
+                cand
+                for cand in candidates
+                if _is_candidate_hourly_within_budget(
+                    compute_vm_hourly_usd(
+                        cand[0],
+                        cand[2],
+                        cand[3],
+                        preemptible=True,
+                        boot_volume_gb=PHASE1_WORKER_BOOT_GB,
+                    )
+                )
+            ]
+            if not candidates:
+                est_usd = round(first_cand_hourly * spec.estimated_hours, 4)
+                raise RuntimeError(
+                    f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
+                    f"guarded=${base_guarded_spend:.2f}, summary={spend_ledger.summary()})"
+                )
             est_hourly = compute_vm_hourly_usd(
                 candidates[0][0],
                 candidates[0][2],
@@ -2544,16 +2626,6 @@ def launch_preemptible_phase1_worker(
                 preemptible=True,
                 boot_volume_gb=PHASE1_WORKER_BOOT_GB,
             )
-            est_usd = round(est_hourly * spec.estimated_hours, 4)
-            if not _can_worker_launch_under_spend_ledger(
-                spend_ledger,
-                est_usd,
-                allow_core_recovery_cutoff=eff_core_recovery_cutoff,
-            ):
-                raise RuntimeError(
-                    f"OCI spend watchdog blocked Phase-1 worker {spec.worker_id} (est=${est_usd:.2f}, "
-                    f"summary={spend_ledger.summary()})"
-                )
 
             worker_ci = render_worker_cloud_init(
                 "compute_x86",
@@ -3823,6 +3895,32 @@ def _current_guarded_spend_usd(
     return max(guarded_val, ledger_val)
 
 
+def _prospective_guarded_spend_usd(
+    state: Mapping[str, Any],
+    spend_ledger: OciSpendLedger | None = None,
+    *,
+    now_epoch: float | None = None,
+    extra_hourly_usd: float = 0.0,
+) -> float:
+    """
+    Project guarded spend USD when adding a prospective VM with `extra_hourly_usd` over
+    `POST_TERMINATION_USAGE_LAG_SEC` (16.0h), enforcing `max(projected, base + extra_hourly_usd * 16.0h)`
+    whether Usage-API lag or `OciSpendLedger`'s 16h post-termination floor dominates `base`.
+    """
+    base = _current_guarded_spend_usd(state, spend_ledger, now_epoch=now_epoch)
+    extra_hr = _parse_nonneg_finite_float(extra_hourly_usd) or 0.0
+    if extra_hr <= 0.0:
+        return base
+    projected = _current_guarded_spend_usd(
+        state,
+        spend_ledger,
+        now_epoch=now_epoch,
+        extra_hourly_usd=extra_hr,
+    )
+    lag_hours = float(POST_TERMINATION_USAGE_LAG_SEC) / 3600.0
+    return max(projected, round(base + (extra_hr * lag_hours), 6))
+
+
 def supervise_phase1_once(
     *,
     infra: OciInfraManifest,
@@ -3983,6 +4081,7 @@ def supervise_phase1_once(
             "FAILED",
             "STOPPED_BUDGET_GUARD",
             "DEADMAN_EXPIRED",
+            "PARKED_LOCAL",
             "TERMINATED",
             "PREEMPTED_AWAITING_CAPACITY",
         ):
@@ -4020,6 +4119,17 @@ def supervise_phase1_once(
         and not egress_cap_exceeded
         and triggers_spawn_cutoff_only
     )
+    core_recovery_cutoff_usd = min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd)
+    wgs_only_recovery_cutoff_usd = min(WGS_ONLY_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd)
+    has_wgs_only_recovery_workers = any(wid in workers for wid in WGS_ONLY_RECOVERY_WORKERS)
+    effective_max_core_recovery_cutoff_usd = (
+        max(core_recovery_cutoff_usd, wgs_only_recovery_cutoff_usd)
+        if has_wgs_only_recovery_workers
+        else core_recovery_cutoff_usd
+    )
+    core_recovery_allowed = core_recovery_safety_ok and (
+        guarded_spend_usd < effective_max_core_recovery_cutoff_usd
+    )
 
     max_workers = max(
         1,
@@ -4039,13 +4149,42 @@ def supervise_phase1_once(
         **{s.worker_id: s for s in WAVE1_WORKER_SPECS},
     }
 
+    prepolled_inst_lc_by_ocid: dict[str, str] = {}
+    for _p_wid, _p_rec in workers.items():
+        if not isinstance(_p_rec, Mapping):
+            continue
+        _p_state = str(_p_rec.get("state") or "").upper()
+        if _p_state not in ("BOOTSTRAPPING", "RUNNING", "WAITING_GATE_G"):
+            continue
+        _p_ocid = str(_p_rec.get("instance_ocid") or "").strip()
+        if not _p_ocid:
+            continue
+        try:
+            _p_lc = str(
+                _extract_data_dict(
+                    oci_runner.run_json(["compute", "instance", "get", "--instance-id", _p_ocid])
+                ).get("lifecycle-state")
+                or ""
+            ).upper()
+        except RuntimeError:
+            _p_lc = "TERMINATED"
+        prepolled_inst_lc_by_ocid[_p_ocid] = _p_lc
+        if _p_lc in _TERMINATED_STATES:
+            _pop_post_guard_worker_launch(state, _p_wid)
+
     def _active_worker_count(exclude_wid: str | None = None) -> int:
-        return sum(
-            1
-            for k, r in workers.items()
-            if k != exclude_wid
-            and str(r.get("state") or "").upper() in ("BOOTSTRAPPING", "RUNNING", "WAITING_GATE_G")
-        )
+        active = 0
+        for k, r in workers.items():
+            if k == exclude_wid or not isinstance(r, Mapping):
+                continue
+            r_st = str(r.get("state") or "").upper()
+            if r_st not in ("BOOTSTRAPPING", "RUNNING", "WAITING_GATE_G"):
+                continue
+            r_ocid = str(r.get("instance_ocid") or "").strip()
+            if r_ocid and prepolled_inst_lc_by_ocid.get(r_ocid) in _TERMINATED_STATES:
+                continue
+            active += 1
+        return active
 
     def _can_recover_worker_now(
         spec: Phase1WorkerSpec | None,
@@ -4060,34 +4199,52 @@ def supervise_phase1_once(
             return (False, False)
         live_now = max(now_wall, time.time())
         live_spend = _current_guarded_spend_usd(state, spend_ledger, now_epoch=live_now)
-        if live_spend >= min(CORE_RECOVERY_SPEND_CUTOFF_USD, max_budget_usd):
+        if live_spend >= effective_max_core_recovery_cutoff_usd:
             return (False, False)
         min_cand_hourly = _min_worker_candidate_hourly_usd(spec)
         if min_cand_hourly > 0.0:
-            prospective_spend = _current_guarded_spend_usd(
+            prospective_spend = _prospective_guarded_spend_usd(
                 state,
                 spend_ledger,
                 now_epoch=live_now,
                 extra_hourly_usd=min_cand_hourly,
             )
-            if (
-                prospective_spend >= max_budget_usd
-                or round(live_spend + (min_cand_hourly * lag_hours), 6) >= max_budget_usd
-            ):
+            if prospective_spend >= max_budget_usd:
                 return (False, False)
         live_eg = int(spend_ledger.cumulative_egress_bytes())
         if live_eg >= max_egress_bytes if max_egress_bytes > 0 else live_eg > 0:
             return (False, False)
         if _is_core_wave1_recovery_eligible_worker(spec, vol_ocid):
-            return (True, True)
+            if live_spend < core_recovery_cutoff_usd:
+                return (True, True)
+            if (
+                spec.worker_id in WGS_ONLY_RECOVERY_WORKERS
+                and live_spend < wgs_only_recovery_cutoff_usd
+                and _active_worker_count(spec.worker_id) < WGS_ONLY_RECOVERY_MAX_ACTIVE_WORKERS
+            ):
+                return (True, True)
+            return (False, False)
         if guard_blocks_spawns or live_spend >= spawn_cutoff_usd:
             return (False, False)
         return (True, False)
 
-    # 1. Inspect every active / bootstrapping / preempted-awaiting worker for completion OR Spot eviction
-    for wid, rec in list(workers.items()):
+    # 1. Inspect every active / bootstrapping / preempted-awaiting worker for completion OR Spot eviction.
+    #    Iterate WGS_ONLY_RECOVERY_PRIORITY workers first (w05_p7 -> w08_p8c -> w11_p10b -> w04_p6),
+    #    then remaining workers in existing order.
+    ordered_worker_items: list[tuple[str, dict[str, Any]]] = [
+        *[(wid, workers[wid]) for wid in WGS_ONLY_RECOVERY_PRIORITY if wid in workers],
+        *[(wid, rec) for wid, rec in workers.items() if wid not in WGS_ONLY_RECOVERY_WORKERS],
+    ]
+    for wid, rec in ordered_worker_items:
         w_state = str(rec.get("state") or "").upper()
-        if w_state in ("COMPLETED", "HANDED_OFF", "FAILED", "STOPPED_BUDGET_GUARD", "DEADMAN_EXPIRED"):
+        if w_state in (
+            "COMPLETED",
+            "HANDED_OFF",
+            "FAILED",
+            "STOPPED_BUDGET_GUARD",
+            "DEADMAN_EXPIRED",
+            "PARKED_LOCAL",
+        ):
             _pop_post_guard_worker_launch(state, wid)
             continue
 
@@ -4170,6 +4327,7 @@ def supervise_phase1_once(
                         existing_volume_ad=str(rec.get("availability_domain") or spec.preferred_ad),
                         existing_volume_vpus=_target_recovery_volume_vpus(rec),
                         allow_core_recovery_cutoff=is_core_recovery,
+                        phase1_state=state,
                         max_ocpu_cap=disc_cap.get("max_ocpus"),
                         max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                         preemptible_only=preemptible_only,
@@ -4214,15 +4372,18 @@ def supervise_phase1_once(
         # Check OCI lifecycle state first (detects Preemptible eviction immediately)
         inst_lc = ""
         if inst_ocid:
-            try:
-                inst_lc = str(
-                    _extract_data_dict(
-                        oci_runner.run_json(["compute", "instance", "get", "--instance-id", inst_ocid])
-                    ).get("lifecycle-state")
-                    or ""
-                ).upper()
-            except RuntimeError:
-                inst_lc = "TERMINATED"
+            if inst_ocid in prepolled_inst_lc_by_ocid:
+                inst_lc = prepolled_inst_lc_by_ocid[inst_ocid]
+            else:
+                try:
+                    inst_lc = str(
+                        _extract_data_dict(
+                            oci_runner.run_json(["compute", "instance", "get", "--instance-id", inst_ocid])
+                        ).get("lifecycle-state")
+                        or ""
+                    ).upper()
+                except RuntimeError:
+                    inst_lc = "TERMINATED"
 
         remote_st = (
             _poll_remote_worker_status(pub_ip, infra.ssh_private_key_path, subprocess_runner=subprocess_runner)
@@ -4290,6 +4451,7 @@ def supervise_phase1_once(
                         existing_volume_ad=str(rec.get("availability_domain") or spec.preferred_ad),
                         existing_volume_vpus=_target_recovery_volume_vpus(rec),
                         allow_core_recovery_cutoff=is_core_recovery,
+                        phase1_state=state,
                         max_ocpu_cap=disc_cap.get("max_ocpus"),
                         max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                         preemptible_only=preemptible_only,
@@ -4799,6 +4961,7 @@ def supervise_phase1_once(
                     engine_tag=engine_tag,
                     preferred_ad_override=coloc_ad,
                     prefer_same_ad=(not wspec.restore_only),
+                    phase1_state=state,
                     max_ocpu_cap=disc_cap.get("max_ocpus"),
                     max_mem_cap_gbs=disc_cap.get("max_mem_gbs"),
                     preemptible_only=preemptible_only,

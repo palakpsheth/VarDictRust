@@ -1250,6 +1250,7 @@ _INACTIVE_PHASE1_WORKER_STATES: frozenset[str] = frozenset(
         "STOPPED_BUDGET_GUARD",
         "DEADMAN_EXPIRED",
         "TERMINATED",
+        "PARKED_LOCAL",
     }
 )
 
