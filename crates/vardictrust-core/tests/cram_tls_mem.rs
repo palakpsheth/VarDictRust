@@ -28,6 +28,25 @@ fn scratch_root() -> PathBuf {
         .unwrap_or_else(workspace_root)
 }
 
+fn validated_child_path(root: &Path, rel: &str) -> PathBuf {
+    let root_canon = std::fs::canonicalize(root).expect("canonicalize scratch root");
+    let rel_path = Path::new(rel);
+    assert!(
+        !rel_path.is_absolute()
+            && rel_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "relative path must not contain traversal components: {rel}"
+    );
+    let candidate = std::fs::canonicalize(root_canon.join(rel_path)).expect("canonicalize path");
+    assert!(
+        candidate.starts_with(&root_canon),
+        "path escapes scratch root: {}",
+        candidate.display()
+    );
+    candidate
+}
+
 fn data_present(root: &Path) -> bool {
     root.join("scratch/g4/hg008/HG008-T.slice.cram").exists()
         && root
@@ -76,12 +95,12 @@ fn cram_tls_engine_child() {
         return;
     }
     let root = scratch_root();
-    let cram = root.join("scratch/g4/hg008/HG008-T.slice.cram");
-    let reference = root.join("scratch/g4/ref/giabv3/GRCh38_GIABv3.fa");
+    let cram = validated_child_path(&root, "scratch/g4/hg008/HG008-T.slice.cram");
+    let reference = validated_child_path(&root, "scratch/g4/ref/giabv3/GRCh38_GIABv3.fa");
     let dir = tempfile::tempdir().expect("tempdir");
     let bed = dir.path().join("tiles.bed");
-    let engine_bed =
-        std::fs::read_to_string(root.join("scratch/g4/hg008/engine.bed")).expect("read engine.bed");
+    let engine_bed_path = validated_child_path(&root, "scratch/g4/hg008/engine.bed");
+    let engine_bed = std::fs::read_to_string(&engine_bed_path).expect("read engine.bed");
     let subset: String = engine_bed
         .lines()
         .take(TILES)
@@ -114,8 +133,7 @@ fn cram_tls_engine_child() {
 }
 
 fn run_child() -> std::process::Output {
-    let exe = std::env::current_exe().expect("current test exe");
-    Command::new(exe)
+    Command::new("/proc/self/exe")
         .arg("cram_tls_engine_child")
         .arg("--exact")
         .arg("--nocapture")

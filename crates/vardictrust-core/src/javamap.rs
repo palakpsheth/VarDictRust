@@ -2531,34 +2531,34 @@ mod tests {
         entries: Vec<(i32, i32)>,
     }
 
-    fn find_java_toolchain() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-        let check_dir =
-            |dir: std::path::PathBuf| -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-                let javac = dir.join("javac");
-                let java = dir.join("java");
-                if javac.is_file() && java.is_file() {
-                    Some((javac, java))
-                } else {
-                    None
-                }
-            };
+    fn find_java_bin_dir() -> Option<std::path::PathBuf> {
+        let check_dir = |dir: std::path::PathBuf| -> Option<std::path::PathBuf> {
+            let canon = std::fs::canonicalize(dir).ok()?;
+            let javac = canon.join("javac");
+            let java = canon.join("java");
+            if javac.is_file() && java.is_file() {
+                Some(canon)
+            } else {
+                None
+            }
+        };
 
         if let Ok(java_home) = std::env::var("JAVA_HOME") {
-            if let Some(pair) = check_dir(std::path::PathBuf::from(java_home).join("bin")) {
-                return Some(pair);
+            if let Some(dir) = check_dir(std::path::PathBuf::from(java_home).join("bin")) {
+                return Some(dir);
             }
         }
         if let Ok(home) = std::env::var("HOME") {
-            if let Some(pair) =
+            if let Some(dir) =
                 check_dir(std::path::PathBuf::from(home).join("miniconda3/envs/vardict-oracle/bin"))
             {
-                return Some(pair);
+                return Some(dir);
             }
         }
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
-                if let Some(pair) = check_dir(dir) {
-                    return Some(pair);
+                if let Some(bin_dir) = check_dir(dir) {
+                    return Some(bin_dir);
                 }
             }
         }
@@ -2569,24 +2569,8 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        let (javac, java) = find_java_toolchain()?;
-
-        struct TempDirGuard(std::path::PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "vardictrust_javamap_oracle_{}_{}",
-            std::process::id(),
-            id
-        ));
-        std::fs::create_dir_all(&dir).ok()?;
-        let _guard = TempDirGuard(dir.clone());
+        let bin_dir = find_java_bin_dir()?;
+        let dir = tempfile::tempdir().ok()?;
 
         let java_src = r#"import java.io.*;
 import java.lang.reflect.Field;
@@ -2673,9 +2657,10 @@ public class BatchJavaMapOracle {
     }
 }
 "#;
-        let src_path = dir.join("BatchJavaMapOracle.java");
+        let src_path = dir.path().join("BatchJavaMapOracle.java");
         std::fs::write(&src_path, java_src).expect("write BatchJavaMapOracle.java");
-        let compile = Command::new(&javac)
+        let compile = Command::new("javac")
+            .env("PATH", &bin_dir)
             .arg(&src_path)
             .output()
             .expect("spawn javac");
@@ -2685,7 +2670,8 @@ public class BatchJavaMapOracle {
             String::from_utf8_lossy(&compile.stderr)
         );
 
-        let ver_out = Command::new(&java)
+        let ver_out = Command::new("java")
+            .env("PATH", &bin_dir)
             .arg("-version")
             .output()
             .expect("java -version");
@@ -2694,12 +2680,15 @@ public class BatchJavaMapOracle {
             String::from_utf8_lossy(&ver_out.stdout),
             String::from_utf8_lossy(&ver_out.stderr)
         );
-        let mut cmd = Command::new(&java);
+        let mut cmd = Command::new("java");
+        cmd.env("PATH", &bin_dir);
         if !ver_str.contains("version \"1.8.") {
             cmd.args(["--add-opens", "java.base/java.util=ALL-UNNAMED"]);
         }
         let mut child = cmd
-            .args(["-cp", &dir.to_string_lossy(), "BatchJavaMapOracle"])
+            .arg("-cp")
+            .arg(dir.path())
+            .arg("BatchJavaMapOracle")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

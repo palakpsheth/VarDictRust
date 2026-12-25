@@ -9759,9 +9759,9 @@ mod tests {
         // Java calls `ReferenceResource.getReference(modifiedRegion, maxReadLength, ...)`
         // which appends a second `LoadedRegion` (preserving the primary region's bounds)
         // and populates `reference.seed` for the newly loaded interval.
-        let pid = std::process::id();
-        let fasta_path = std::env::temp_dir().join(format!("vr_ensure_ref_{pid}.fa"));
-        let fai_path = std::env::temp_dir().join(format!("vr_ensure_ref_{pid}.fa.fai"));
+        let dir = tempfile::tempdir().unwrap();
+        let fasta_path = dir.path().join("vr_ensure_ref.fa");
+        let fai_path = dir.path().join("vr_ensure_ref.fa.fai");
         let seq_line = format!("{}{}\n", "A".repeat(350), "CGTACGTACGTACGTAC".repeat(15));
         let chr_len = seq_line.trim().len();
         std::fs::write(&fasta_path, format!(">chr1\n{}", seq_line)).unwrap();
@@ -9802,9 +9802,6 @@ mod tests {
             &config,
         )
         .unwrap();
-
-        let _ = std::fs::remove_file(&fasta_path);
-        let _ = std::fs::remove_file(&fai_path);
 
         assert_eq!(
             reference.loaded_regions.len(),
@@ -9974,8 +9971,8 @@ mod tests {
         };
         use std::num::NonZeroUsize;
 
-        let pid = std::process::id();
-        let bam_path = std::env::temp_dir().join(format!("vr_partial_splice_{pid}.bam"));
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path = dir.path().join("vr_partial_splice.bam");
         let header = noodles::sam::Header::builder()
             .add_reference_sequence(
                 "chr1",
@@ -10078,9 +10075,6 @@ mod tests {
             100,
         )
         .unwrap();
-
-        let _ = std::fs::remove_file(&bam_path);
-        let _ = std::fs::remove_file(bam_path.with_extension("bam.bai"));
 
         assert!(
             splice.contains("19-39"),

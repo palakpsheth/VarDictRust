@@ -14909,10 +14909,10 @@ mod tests {
         }
 
         // Verify zero bytes were truncated or mutated on any input/companion file
-        for (p, expected) in protected.iter().zip(snapshots.iter()) {
+        for (i, p) in protected.iter().enumerate() {
             assert_eq!(
                 &std::fs::read(p).unwrap(),
-                expected,
+                &snapshots[i],
                 "protected file {} was truncated or modified!",
                 p.display()
             );

@@ -96,8 +96,12 @@ fn cached_long_read_fasta() -> Option<(&'static Path, &'static [u8])> {
                 b.make_ascii_uppercase();
             }
             let dir = create_fuzz_tempdir()?;
-            let fa_path = dir.path().join("v120_long_ref.fa");
-            let fai_path = dir.path().join("v120_long_ref.fa.fai");
+            let dir_canon = fs::canonicalize(dir.path()).ok()?;
+            let fa_path = dir_canon.join("v120_long_ref.fa");
+            let fai_path = dir_canon.join("v120_long_ref.fa.fai");
+            if !fa_path.starts_with(&dir_canon) || !fai_path.starts_with(&dir_canon) {
+                return None;
+            }
             let mut fa_bytes = Vec::with_capacity(LONG_READ_FUZZ_REF_BP + 8);
             fa_bytes.extend_from_slice(b">chr1\n");
             fa_bytes.extend_from_slice(&concat);
@@ -119,10 +123,25 @@ fn cached_long_read_fasta() -> Option<(&'static Path, &'static [u8])> {
 }
 
 fn create_fuzz_tempdir() -> Option<tempfile::TempDir> {
-    let shm_root = std::env::var_os("VDR_FUZZ_SHM_DIR")
+    let validated_shm_root = std::env::var_os("VDR_FUZZ_SHM_DIR")
         .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/dev/shm"));
+        .and_then(|v| {
+            let p = PathBuf::from(v);
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            let canon = fs::canonicalize(&p).ok()?;
+            let allowed_roots = ["/dev/shm", "/tmp", "/var/tmp"];
+            let under_allowed = allowed_roots.iter().any(|root| {
+                fs::canonicalize(root)
+                    .map(|r| canon.starts_with(&r))
+                    .unwrap_or_else(|_| canon.starts_with(root))
+            });
+            under_allowed.then_some(canon)
+        });
+    let shm_root = validated_shm_root.unwrap_or_else(|| PathBuf::from("/dev/shm"));
     tempfile::Builder::new()
         .prefix("vdr-pr-fuzz-")
         .tempdir_in(&shm_root)

@@ -95,8 +95,7 @@ fn pileup_stream_child() {
 }
 
 fn run_child() -> std::process::Output {
-    let exe = std::env::current_exe().expect("current test exe");
-    Command::new(exe)
+    Command::new("/proc/self/exe")
         .arg("pileup_stream_child")
         .arg("--exact")
         .arg("--nocapture")
