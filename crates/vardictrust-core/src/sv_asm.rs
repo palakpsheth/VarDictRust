@@ -3037,9 +3037,9 @@ mod tests {
     /// and `m0_sink_dup.json`:
     /// - `FLT3_REF_SEQ` (`chr13:28033853-28034320`, `468 bp`)
     /// - `CALR_REF_SEQ` (`chr19:12943650-12943938`, `289 bp`)
-    /// - `HG002` `DUP_SR1_REF_BP1` (`chr21:13014514-13014913`, `400 bp`) & `DUP_SR1_BP2_LEFT`
+    /// - `HG002` `DUP_SR1_REF_BP1` (`chr21:13014414-13014814`, `401 bp`) & `DUP_SR1_BP2_LEFT`
     ///   (`chr21:13015872-13016071`, `200 bp`)
-    /// - `HG002` `DUP_SR0_REF_BP1` (`chr21:13034958-13035357`, `400 bp`) & `DUP_SR0_BP2_LEFT`
+    /// - `HG002` `DUP_SR0_REF_BP1` (`chr21:13034858-13035258`, `401 bp`) & `DUP_SR0_BP2_LEFT`
     ///   (`chr21:13037790-13037989`, `200 bp`)
     ///
     /// Combined with their reverse complements (`3,914 bp <= MAX_CONTIG_LEN = 4,096 bp`) and

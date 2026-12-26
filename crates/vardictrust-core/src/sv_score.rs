@@ -67,6 +67,10 @@ pub struct ScoreRead<'a> {
     /// `true` for primary/tumor sample reads (and single-sample runs); `false` for matched normal.
     pub is_tumor: bool,
     /// `true` when aligned to the reverse strand (`FLAG & 0x10 != 0`).
+    ///
+    /// For placed unmapped OEA reads (`is_placed_oea = true`), `bwa mem` copies the anchor
+    /// mate's `0x10` flag while leaving `seq` raw un-complemented; strand attribution
+    /// therefore uses whether reverse-complement rescue matched rather than `is_rev`.
     pub is_rev: bool,
     /// Read mapping quality (`0..=255`; `0` for unmapped placed OEA reads).
     pub mapq: u8,
@@ -119,6 +123,10 @@ impl<'a> ScoreRead<'a> {
     }
 
     /// Marks this read as a placed one-end-anchored (`0x4`) read with optional mate `MAPQ`.
+    ///
+    /// Under `bwa mem`, placed unmapped OEA reads inherit the anchor mate's `0x10` (`is_rev`)
+    /// flag while keeping raw un-complemented `seq`, so `alt_fwd` / `alt_rev` follows
+    /// alignment orientation (forward match vs. reverse-complement rescue) rather than `is_rev`.
     #[inline]
     #[must_use]
     pub const fn with_placed_oea(mut self, is_placed_oea: bool, mate_mapq: Option<u8>) -> Self {
@@ -170,9 +178,11 @@ pub struct HaplotypeSupport {
     pub alt_vd: u32,
     /// Tumor/primary reads assigned to [`ReadSupportClass::Ref`].
     pub ref_rd: u32,
-    /// Forward-strand (`!is_rev`) tumor/primary reads assigned to [`ReadSupportClass::Alt`].
+    /// Forward-strand (`!is_rev` for mapped reads; forward-aligned for placed OEA reads)
+    /// tumor/primary reads assigned to [`ReadSupportClass::Alt`].
     pub alt_fwd: u32,
-    /// Reverse-strand (`is_rev`) tumor/primary reads assigned to [`ReadSupportClass::Alt`].
+    /// Reverse-strand (`is_rev` for mapped reads; RC-rescued for placed OEA reads)
+    /// tumor/primary reads assigned to [`ReadSupportClass::Alt`].
     pub alt_rev: u32,
     /// Matched-normal (`!is_tumor`) reads assigned to [`ReadSupportClass::Alt`].
     pub normal_alt_vd: u32,
@@ -864,7 +874,12 @@ fn score_reads_with_optional_window(
         match (read.is_tumor, scored.class) {
             (true, ReadSupportClass::Alt) => {
                 alt_vd = alt_vd.saturating_add(1);
-                if read.is_rev ^ used_rc {
+                let is_alt_rev = if read.is_placed_oea {
+                    used_rc
+                } else {
+                    read.is_rev
+                };
+                if is_alt_rev {
                     alt_rev = alt_rev.saturating_add(1);
                 } else {
                     alt_fwd = alt_fwd.saturating_add(1);
@@ -2012,5 +2027,95 @@ mod tests {
         assert_eq!(win_sup.alt_rev, 1);
         assert_eq!(win_sup.normal_ref_rd, 1);
         assert!(win_sup.passes_margin_gate);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD read (`MUT_57`/`QUAL_57`) and
+    /// `GRCh38.d1.vd1.fa` `chr13:28033853-28034320` (`FLT3_REF_SEQ`) from `m0_itd_calr.json`.
+    ///
+    /// Regression for `bwa mem` placed-OEA `0x10` inheritance (`CollectedSvRead::from_borrowed`
+    /// retains the reverse-mapped anchor mate's `0x10` flag on `0x4` unmapped OEA reads whose
+    /// `SEQ` remains raw un-complemented): `alt_fwd` / `alt_rev` must follow alignment orientation
+    /// (`used_rc`) rather than `read.is_rev ^ used_rc`.
+    #[test]
+    fn placed_oea_with_mate_rev_flag_counts_fwd_and_rc_under_true_strand() {
+        const MUT_57: &[u8] = b"ACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGG";
+        const QUAL_57: &[u8] = b"EEEEEAEEEEEEEEEEEEEAAEAEEAEEEAAAEEEEEAAE<EEEEEEE<EEEEEEEEEEEEEEEAEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA";
+
+        let alt_hap = build_flt3_itd_alt_hap(28_034_126, 28_034_182, b"");
+        let mut rc_mut_57 = MUT_57.to_vec();
+        reverse_complement(&mut rc_mut_57);
+        let mut rc_qual_57 = QUAL_57.to_vec();
+        rc_qual_57.reverse();
+
+        // 1. Forward-strand placed OEA read inheriting anchor mate's `0x10` (`is_rev = true`):
+        //    raw `SEQ` aligns directly (`used_rc = false`) -> MUST count under `alt_fwd`, not `alt_rev`.
+        let fwd_oea_mate_rev = [
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), true, 0)
+                .with_placed_oea(true, Some(60)),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), true, 0)
+                .with_placed_oea(true, Some(60)),
+        ];
+        let sup_fwd = score_reads_against_haplotypes(
+            FLT3_REF_SEQ,
+            &alt_hap,
+            &fwd_oea_mate_rev,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("fwd OEA with mate 0x10");
+        assert_eq!(sup_fwd.alt_vd, 2);
+        assert_eq!(sup_fwd.alt_fwd, 2);
+        assert_eq!(sup_fwd.alt_rev, 0);
+        assert!(sup_fwd.passes_margin_gate);
+
+        // 2. Reverse-strand RC-rescued placed OEA read inheriting anchor mate's `0x10` (`is_rev = true`):
+        //    raw `SEQ` aligns after RC rescue (`used_rc = true`) -> MUST count under `alt_rev`, not `alt_fwd`.
+        let rc_oea_mate_rev = [
+            ScoreRead::tumor(&rc_mut_57, QualSlice::Phred33(&rc_qual_57), true, 0)
+                .with_placed_oea(true, Some(60)),
+            ScoreRead::tumor(&rc_mut_57, QualSlice::Phred33(&rc_qual_57), true, 0)
+                .with_placed_oea(true, Some(60)),
+        ];
+        let sup_rc = score_reads_against_haplotypes(
+            FLT3_REF_SEQ,
+            &alt_hap,
+            &rc_oea_mate_rev,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("RC-rescued OEA with mate 0x10");
+        assert_eq!(sup_rc.alt_vd, 2);
+        assert_eq!(sup_rc.alt_fwd, 0);
+        assert_eq!(sup_rc.alt_rev, 2);
+        assert!(sup_rc.passes_margin_gate);
+
+        // 3. Asymmetric mixed batch verifying both placed OEA (`is_rev` = true/false) and mapped
+        //    reads (`is_placed_oea = false`, honoring `is_rev` directly).
+        let mixed = [
+            // 2 fwd-aligned OEA (`is_rev = true`) + 1 fwd-aligned OEA (`is_rev = false`) -> +3 alt_fwd
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), true, 0)
+                .with_placed_oea(true, Some(60)),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), true, 0)
+                .with_placed_oea(true, Some(60)),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 0)
+                .with_placed_oea(true, Some(60)),
+            // 1 RC-rescued OEA (`is_rev = true`) -> +1 alt_rev
+            ScoreRead::tumor(&rc_mut_57, QualSlice::Phred33(&rc_qual_57), true, 0)
+                .with_placed_oea(true, Some(60)),
+            // 1 mapped fwd (`is_rev = false`) + 2 mapped rev (`is_rev = true`) -> +1 alt_fwd, +2 alt_rev
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), false, 60),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), true, 60),
+            ScoreRead::tumor(MUT_57, QualSlice::Phred33(QUAL_57), true, 60),
+        ];
+        let sup_mixed = score_reads_against_haplotypes(
+            FLT3_REF_SEQ,
+            &alt_hap,
+            &mixed,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("mixed OEA + mapped batch");
+        assert_eq!(sup_mixed.alt_vd, 7);
+        assert_eq!(sup_mixed.alt_fwd, 4);
+        assert_eq!(sup_mixed.alt_rev, 3);
+        assert!(sup_mixed.passes_margin_gate);
     }
 }
