@@ -25,8 +25,8 @@ use crate::sv_collect::{
 };
 use crate::sv_kmer::QualSlice;
 use crate::sv_score::{
-    build_haplotype_pair, score_event_reads, score_single_read, HaplotypeSupport, ReadSupportClass,
-    ScoreRead, SvScoreConfig, DEFAULT_MIN_MEAN_MAPQ, DEFAULT_MIN_SCORE_MARGIN,
+    aggregate_haplotype_support, score_event_reads_detailed, HaplotypeSupport, ReadHaplotypeScore,
+    ReadSupportClass, ScoreRead, SvScoreConfig, DEFAULT_MIN_MEAN_MAPQ, DEFAULT_MIN_SCORE_MARGIN,
     DEFAULT_SV_SCORE_CONFIG,
 };
 use crate::sv_sink::{BinDensityTracker, DEFAULT_SINK_GUARD_CONFIG};
@@ -951,10 +951,9 @@ fn estimate_read_var_offset(read: &CollectedSvRead, event_pos: Pos1) -> i32 {
 }
 
 fn build_sample_alt_accums(
-    score_ref_seq: &[u8],
-    score_ref_start: Pos1,
     event: &AlignedSvEvent,
     ordered_reads: &[&CollectedSvRead],
+    read_scores: &[Option<(ReadHaplotypeScore, bool)>],
     support: &HaplotypeSupport,
     score_cfg: &SvScoreConfig,
     is_somatic: bool,
@@ -966,56 +965,24 @@ fn build_sample_alt_accums(
     tumor.variation.reset_counts_compat(reconcile);
     normal.variation.reset_counts_compat(reconcile);
 
-    let Some((ref_hap, alt_hap)) = build_haplotype_pair(
-        score_ref_seq,
-        score_ref_start,
-        event.pos,
-        &event.ref_allele,
-        &event.alt_allele,
-        score_cfg.flank_bp,
-    ) else {
-        return (tumor, normal);
-    };
-
-    // Match `score_event_reads` window overlap gating (`build_haplotype_pair_with_cap`).
-    let max_allele_len = event.ref_allele.len().max(event.alt_allele.len());
-    let max_side_flank = score_cfg.max_haplotype_len.saturating_sub(max_allele_len) / 2;
-    let eff_flank = score_cfg.flank_bp.max(max_allele_len).min(max_side_flank);
-    let off = usize::try_from(event.pos.0.saturating_sub(score_ref_start.0)).unwrap_or(0);
-    let end_off = off.saturating_add(event.ref_allele.len());
-    let left_start = off.saturating_sub(eff_flank);
-    let right_end = end_off
-        .saturating_add(eff_flank)
-        .min(score_ref_seq.len())
-        .max(1);
-    let win_start = Pos1(
-        score_ref_start
-            .0
-            .saturating_add(u32::try_from(left_start).unwrap_or(0)),
-    );
-    let win_end = Pos1(
-        score_ref_start
-            .0
-            .saturating_add(u32::try_from(right_end - 1).unwrap_or(0)),
-    );
-
     let normal_as_primary = if is_somatic && support.normal_alt_vd > 0 {
-        let normal_only_reads: Vec<ScoreRead<'_>> = ordered_reads
-            .iter()
-            .filter(|r| r.color().is_normal())
-            .map(|r| {
-                ScoreRead::new(r.seq(), r.qual_slice(), true, r.is_rev(), r.mapq())
-                    .with_placed_oea(r.is_placed_oea(), r.mate_mapq())
-                    .with_span(r.pos(), r.end_pos())
-            })
-            .collect();
-        score_event_reads(
-            score_ref_seq,
-            score_ref_start,
-            event,
+        let mut normal_only_reads: Vec<ScoreRead<'_>> = Vec::new();
+        let mut normal_only_scores: Vec<Option<(ReadHaplotypeScore, bool)>> = Vec::new();
+        for (&r, &sc) in ordered_reads.iter().zip(read_scores.iter()) {
+            if r.color().is_normal() {
+                normal_only_reads.push(
+                    ScoreRead::new(r.seq(), r.qual_slice(), true, r.is_rev(), r.mapq())
+                        .with_placed_oea(r.is_placed_oea(), r.mate_mapq())
+                        .with_span(r.pos(), r.end_pos()),
+                );
+                normal_only_scores.push(sc);
+            }
+        }
+        Some(aggregate_haplotype_support(
             &normal_only_reads,
+            &normal_only_scores,
             score_cfg,
-        )
+        ))
     } else {
         None
     };
@@ -1035,29 +1002,11 @@ fn build_sample_alt_accums(
     let mut n_first_rp: Option<i32> = None;
     let mut n_first_q: Option<u64> = None;
 
-    for &r in ordered_reads {
-        if !r.is_placed_oea()
-            && (r.pos().0 == 0
-                || r.end_pos().0 < r.pos().0
-                || r.pos().0 > win_end.0
-                || r.end_pos().0 < win_start.0)
-        {
-            continue;
-        }
+    for (&r, score_opt) in ordered_reads.iter().zip(read_scores.iter()) {
         if !is_somatic && !r.color().is_tumor() {
             continue;
         }
-        let sr = ScoreRead::new(
-            r.seq(),
-            r.qual_slice(),
-            r.color().is_tumor(),
-            r.is_rev(),
-            r.mapq(),
-        )
-        .with_placed_oea(r.is_placed_oea(), r.mate_mapq())
-        .with_span(r.pos(), r.end_pos());
-
-        let Some(scored) = score_single_read(&ref_hap, &alt_hap, &sr, score_cfg) else {
+        let Some((scored, _)) = score_opt else {
             continue;
         };
         if scored.class != ReadSupportClass::Alt {
@@ -1338,9 +1287,13 @@ fn discover_candidates(
             continue;
         }
 
-        let score_reads: Vec<ScoreRead<'_>> = ordered_reads
-            .iter()
+        let active_ordered: Vec<&CollectedSvRead> = ordered_reads
+            .into_iter()
             .filter(|r| is_somatic || r.color().is_tumor())
+            .collect();
+
+        let score_reads: Vec<ScoreRead<'_>> = active_ordered
+            .iter()
             .map(|r| {
                 ScoreRead::new(
                     r.seq(),
@@ -1354,18 +1307,13 @@ fn discover_candidates(
             })
             .collect();
 
-        let active_ordered: Vec<&CollectedSvRead> = ordered_reads
-            .into_iter()
-            .filter(|r| is_somatic || r.color().is_tumor())
-            .collect();
-
-        let mut window_scored: Vec<(
+        type ScoredWindowCandidate = (
             CanonicalEventKey,
             AlignedSvEvent,
-            Vec<u8>,
-            Pos1,
             HaplotypeSupport,
-        )> = Vec::new();
+            Vec<Option<(ReadHaplotypeScore, bool)>>,
+        );
+        let mut window_scored: Vec<ScoredWindowCandidate> = Vec::new();
         for (key, event) in window_events {
             let max_allele = event.ref_allele.len().max(event.alt_allele.len());
             let flank =
@@ -1394,7 +1342,7 @@ fn discover_candidates(
                 continue;
             };
 
-            let Some(support) = score_event_reads(
+            let Some((support, read_scores)) = score_event_reads_detailed(
                 &score_ref_seq,
                 score_ref_start,
                 &event,
@@ -1408,17 +1356,16 @@ fn discover_candidates(
             let has_candidate_reads = support.passes_margin_gate
                 || (is_somatic && support.normal_alt_vd >= min_reads_u32);
             if has_candidate_reads {
-                window_scored.push((key, event, score_ref_seq, score_ref_start, support));
+                window_scored.push((key, event, support, read_scores));
             }
         }
 
         if window_scored.len() <= 1 {
-            for (key, event, score_ref_seq, score_ref_start, support) in window_scored {
+            for (key, event, support, read_scores) in window_scored {
                 let (tumor_accum, normal_accum) = build_sample_alt_accums(
-                    &score_ref_seq,
-                    score_ref_start,
                     &event,
                     &active_ordered,
+                    &read_scores,
                     &support,
                     &score_cfg,
                     is_somatic,
@@ -1443,32 +1390,11 @@ fn discover_candidates(
             // Competitive best-margin read assignment across co-occurring candidate haplotypes
             // in the same window so overlapping tandem duplications (e.g. 57 bp vs 69 bp FLT3-ITD)
             // never cross-bleed partial Smith-Waterman margins into a competing allele.
-            let mut per_event_margins: Vec<Vec<i32>> =
-                vec![vec![i32::MIN; active_ordered.len()]; window_scored.len()];
             let mut best_read_margin: Vec<i32> = vec![i32::MIN; active_ordered.len()];
-
-            for (ev_idx, (_, event, score_ref_seq, score_ref_start, _)) in
-                window_scored.iter().enumerate()
-            {
-                let Some((ref_hap, alt_hap)) = build_haplotype_pair(
-                    score_ref_seq,
-                    *score_ref_start,
-                    event.pos,
-                    &event.ref_allele,
-                    &event.alt_allele,
-                    score_cfg.flank_bp,
-                ) else {
-                    continue;
-                };
-                for (r_idx, sr) in score_reads.iter().enumerate() {
-                    if let Some(sc) = score_single_read(&ref_hap, &alt_hap, sr, &score_cfg) {
+            for (_, _, _, read_scores) in &window_scored {
+                for (r_idx, score_opt) in read_scores.iter().enumerate() {
+                    if let Some((sc, _)) = score_opt {
                         if sc.class == ReadSupportClass::Alt {
-                            if let Some(slot) = per_event_margins
-                                .get_mut(ev_idx)
-                                .and_then(|row| row.get_mut(r_idx))
-                            {
-                                *slot = sc.alt_margin;
-                            }
                             if let Some(best_slot) = best_read_margin.get_mut(r_idx) {
                                 if sc.alt_margin > *best_slot {
                                     *best_slot = sc.alt_margin;
@@ -1479,46 +1405,28 @@ fn discover_candidates(
                 }
             }
 
-            for (ev_idx, (key, event, score_ref_seq, score_ref_start, _)) in
-                window_scored.into_iter().enumerate()
-            {
-                let mut filtered_ordered: Vec<&CollectedSvRead> =
-                    Vec::with_capacity(active_ordered.len());
-                let mut filtered_score_reads: Vec<ScoreRead<'_>> =
-                    Vec::with_capacity(score_reads.len());
-                for (r_idx, (&r, &sr)) in active_ordered.iter().zip(score_reads.iter()).enumerate()
-                {
+            for (key, event, _, mut read_scores) in window_scored {
+                for (r_idx, score_opt) in read_scores.iter_mut().enumerate() {
                     let best_m = best_read_margin.get(r_idx).copied().unwrap_or(i32::MIN);
-                    let ev_m = per_event_margins
-                        .get(ev_idx)
-                        .and_then(|row| row.get(r_idx))
-                        .copied()
-                        .unwrap_or(i32::MIN);
-                    if best_m < score_cfg.min_score_margin || ev_m >= best_m {
-                        filtered_ordered.push(r);
-                        filtered_score_reads.push(sr);
+                    let ev_m = match score_opt {
+                        Some((sc, _)) if sc.class == ReadSupportClass::Alt => sc.alt_margin,
+                        _ => i32::MIN,
+                    };
+                    if best_m >= score_cfg.min_score_margin && ev_m < best_m {
+                        *score_opt = None;
                     }
                 }
 
-                let Some(support) = score_event_reads(
-                    &score_ref_seq,
-                    score_ref_start,
-                    &event,
-                    &filtered_score_reads,
-                    &score_cfg,
-                ) else {
-                    continue;
-                };
+                let support = aggregate_haplotype_support(&score_reads, &read_scores, &score_cfg);
                 if !(support.passes_margin_gate
                     || (is_somatic && support.normal_alt_vd >= min_reads_u32))
                 {
                     continue;
                 }
                 let (tumor_accum, normal_accum) = build_sample_alt_accums(
-                    &score_ref_seq,
-                    score_ref_start,
                     &event,
-                    &filtered_ordered,
+                    &active_ordered,
+                    &read_scores,
                     &support,
                     &score_cfg,
                     is_somatic,
