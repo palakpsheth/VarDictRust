@@ -25670,6 +25670,102 @@ fn sv_mode_real_bam_header_off_equivalence_and_guards() {
     }
 }
 
+/// Verbatim `GRCh38.d1.vd1.fa` `chr19:12943650-12943938` (`289 bp`, *CALR* exon 9) reference
+/// slice and `C06-D4_MPN_CALRpos_SRR30868984.cram` (`m0_itd_calr.json`) read tuples.
+const CALR_EX9_REF_SEQ: &[u8] = b"TGATGTCGGGGGCGGGCAGGGCTGGCAGGGGGCAAGGCCCTGAGGTGTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGCCAAGGACGAGCTGTAGAGAGGCCTGCCTCCAGGGCTGGACT";
+const CALR_EX9_MUT_READS: [(&[u8], &[u8]); 6] = [
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"AFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=FF=FFFF",
+    ),
+    (
+        b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGG",
+        b"AFFFFFFFFFFFFFFFFFFFFFFFFFF=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+];
+const CALR_EX9_WT_READS: [(&[u8], &[u8]); 4] = [
+    (
+        b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
+        b"FAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
+        b"AAFFFFFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFF6FFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFAFFFFFFFFFFFFFA",
+    ),
+    (
+        b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
+        b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    ),
+    (
+        b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
+        b"=FF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=",
+    ),
+];
+
+fn write_indexed_calr_ex9_bam(
+    path: &std::path::Path,
+    mut recs: Vec<noodles::sam::alignment::record_buf::RecordBuf>,
+) {
+    use noodles::bam::bai;
+    use noodles::core::Position;
+    use noodles::csi::binning_index::index::reference_sequence::{bin::Chunk, index::LinearIndex};
+    use noodles::csi::binning_index::Indexer;
+    use noodles::sam::{
+        alignment::io::Write as _,
+        header::record::value::{map::ReferenceSequence as RefSeqMap, Map as HeaderMap},
+        Header,
+    };
+
+    recs.sort_by_key(|r| r.alignment_start().expect("pos").get());
+    let rs = HeaderMap::<RefSeqMap>::builder()
+        .set_length(CALR_EX9_REF_SEQ.len().try_into().expect("len"))
+        .build()
+        .expect("rs");
+    let hd = Header::builder()
+        .add_reference_sequence("chr19", rs)
+        .build();
+    let bgzf = noodles::bgzf::io::Writer::new(fs::File::create(path).expect("create bam"));
+    let mut w = noodles::bam::io::Writer::from(bgzf);
+    w.write_alignment_header(&hd).expect("write hdr");
+    let mut indexer = Indexer::<LinearIndex>::new(14, 5).expect("indexer");
+    for rec in &recs {
+        let vs = w.get_ref().virtual_position();
+        w.write_alignment_record(&hd, rec).expect("write rec");
+        let ve = w.get_ref().virtual_position();
+        let s = rec.alignment_start().expect("start");
+        let span = rec.cigar().alignment_span().saturating_sub(1);
+        let e = Position::new(s.get() + span).unwrap_or(s);
+        indexer
+            .add_record(
+                Some((0, s, e, !rec.flags().is_unmapped())),
+                Chunk::new(vs, ve),
+            )
+            .expect("index rec");
+    }
+    w.try_finish().expect("finish bam");
+    let mut bai_path = std::path::PathBuf::from(path);
+    bai_path.set_extension("bam.bai");
+    bai::io::Writer::new(fs::File::create(bai_path).expect("create bai"))
+        .write_index(&indexer.build(1))
+        .expect("write bai");
+}
+
 /// Builds a temporary indexed *CALR* exon 9 FASTA (`GRCh38.d1.vd1.fa` `chr19:12943650-12943938`,
 /// `289 bp`) + Tumor (`52D` split/soft-clipped + placed-OEA + wild-type) and Normal (wild-type)
 /// BAMs from verbatim `C06-D4_MPN_CALRpos_SRR30868984.cram` reads (`m0_itd_calr.json`).
@@ -25681,86 +25777,31 @@ fn build_real_calr_52d_sv_local_fixture(
     std::path::PathBuf,
     std::path::PathBuf,
 ) {
-    use noodles::bam::bai;
     use noodles::core::Position;
-    use noodles::csi::binning_index::index::reference_sequence::{bin::Chunk, index::LinearIndex};
-    use noodles::csi::binning_index::Indexer;
-    use noodles::sam::{
-        alignment::{
-            io::Write as _,
-            record::{
-                cigar::{op::Kind, Op},
-                data::field::Tag,
-                Flags, MappingQuality,
-            },
-            record_buf::{
-                data::field::Value as DataValue, Cigar, Data, QualityScores, RecordBuf, Sequence,
-            },
+    use noodles::sam::alignment::{
+        record::{
+            cigar::{op::Kind, Op},
+            data::field::Tag,
+            Flags, MappingQuality,
         },
-        header::record::value::{map::ReferenceSequence as RefSeqMap, Map as HeaderMap},
-        Header,
+        record_buf::{
+            data::field::Value as DataValue, Cigar, Data, QualityScores, RecordBuf, Sequence,
+        },
     };
-    use std::path::{Path, PathBuf};
-
-    const CALR_REF_SEQ: &[u8] = b"TGATGTCGGGGGCGGGCAGGGCTGGCAGGGGGCAAGGCCCTGAGGTGTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGCCAAGGACGAGCTGTAGAGAGGCCTGCCTCCAGGGCTGGACT";
-    const MUT_READS: [(&[u8], &[u8]); 6] = [
-        (
-            b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        ),
-        (
-            b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        ),
-        (
-            b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
-            b"AFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        ),
-        (
-            b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        ),
-        (
-            b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGC",
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=FF=FFFF",
-        ),
-        (
-            b"GTGTGCTCTGCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGAGGACAAGGAGGAAGATGAGGAGGAAGATGTCCCCGGCCAGGG",
-            b"AFFFFFFFFFFFFFFFFFFFFFFFFFF=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        ),
-    ];
-    const WT_READS: [(&[u8], &[u8]); 4] = [
-        (
-            b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
-            b"FAFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        ),
-        (
-            b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
-            b"AAFFFFFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFF6FFFFFFFFFFFFFFAFFFFFFFFFFFFFFFFFFFFFFFF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFAFAFFFFFFFFFFFFFA",
-        ),
-        (
-            b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
-            b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-        ),
-        (
-            b"GCCTGCAGGCAGCAGAGAAACAAATGAAGGACAAACAGGACGAGGAGCAGAGGCTTAAGGAGGAGGAAGAAGACAAGAAACGCAAAGAGGAGGAGGAGGCAGAGGACAAGGAGGATGATGAGGACAAAGATGAGGATGAGGAGGATGAGGA",
-            b"=FF6FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=",
-        ),
-    ];
 
     let fa_path = dir.join("calr_ex9.fa");
     let fai_path = dir.join("calr_ex9.fa.fai");
     let mut fa_bytes = b">chr19\n".to_vec();
-    fa_bytes.extend_from_slice(CALR_REF_SEQ);
+    fa_bytes.extend_from_slice(CALR_EX9_REF_SEQ);
     fa_bytes.push(b'\n');
     fs::write(&fa_path, &fa_bytes).expect("write calr fasta");
     fs::write(
         &fai_path,
         format!(
             "chr19\t{}\t7\t{}\t{}\n",
-            CALR_REF_SEQ.len(),
-            CALR_REF_SEQ.len(),
-            CALR_REF_SEQ.len() + 1
+            CALR_EX9_REF_SEQ.len(),
+            CALR_EX9_REF_SEQ.len(),
+            CALR_EX9_REF_SEQ.len() + 1
         ),
     )
     .expect("write calr fai");
@@ -25792,43 +25833,8 @@ fn build_real_calr_52d_sv_local_fixture(
         fields.into_iter().collect()
     };
 
-    let write_bam = |path: &Path, mut recs: Vec<RecordBuf>| {
-        recs.sort_by_key(|r| r.alignment_start().expect("pos").get());
-        let rs = HeaderMap::<RefSeqMap>::builder()
-            .set_length(CALR_REF_SEQ.len().try_into().expect("len"))
-            .build()
-            .expect("rs");
-        let hd = Header::builder()
-            .add_reference_sequence("chr19", rs)
-            .build();
-        let bgzf = noodles::bgzf::io::Writer::new(fs::File::create(path).expect("create bam"));
-        let mut w = noodles::bam::io::Writer::from(bgzf);
-        w.write_alignment_header(&hd).expect("write hdr");
-        let mut indexer = Indexer::<LinearIndex>::new(14, 5).expect("indexer");
-        for rec in &recs {
-            let vs = w.get_ref().virtual_position();
-            w.write_alignment_record(&hd, rec).expect("write rec");
-            let ve = w.get_ref().virtual_position();
-            let s = rec.alignment_start().expect("start");
-            let span = rec.cigar().alignment_span().saturating_sub(1);
-            let e = Position::new(s.get() + span).unwrap_or(s);
-            indexer
-                .add_record(
-                    Some((0, s, e, !rec.flags().is_unmapped())),
-                    Chunk::new(vs, ve),
-                )
-                .expect("index rec");
-        }
-        w.try_finish().expect("finish bam");
-        let mut bai_path = PathBuf::from(path);
-        bai_path.set_extension("bam.bai");
-        bai::io::Writer::new(fs::File::create(bai_path).expect("create bai"))
-            .write_index(&indexer.build(1))
-            .expect("write bai");
-    };
-
     let mut wt_only_recs = Vec::new();
-    for (idx, &(seq, qual)) in WT_READS.iter().enumerate() {
+    for (idx, &(seq, qual)) in CALR_EX9_WT_READS.iter().enumerate() {
         let flags = if idx % 2 == 0 {
             Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
         } else {
@@ -25855,7 +25861,7 @@ fn build_real_calr_52d_sv_local_fixture(
     // - 2 reads on 5' flank (`pos = 47`, `62M88S`, fwd & rev),
     // - 2 reads on 3' flank (`pos = 161`, `62S88M`, fwd & rev).
     let mut mapped_tumor_recs = wt_only_recs.clone();
-    for (idx, &(seq, qual)) in MUT_READS[..2].iter().enumerate() {
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[..2].iter().enumerate() {
         let flags = if idx == 0 {
             Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
         } else {
@@ -25880,8 +25886,8 @@ fn build_real_calr_52d_sv_local_fixture(
                 .build(),
         );
     }
-    for (idx, &(seq, qual)) in MUT_READS[2..4].iter().enumerate() {
-        let mm = usize::from(seq[149] != CALR_REF_SEQ[247]);
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[2..4].iter().enumerate() {
+        let mm = usize::from(seq[149] != CALR_EX9_REF_SEQ[247]);
         let flags = if idx == 0 {
             Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
         } else {
@@ -25918,12 +25924,12 @@ fn build_real_calr_52d_sv_local_fixture(
             .set_mate_reference_sequence_id(0)
             .set_mate_alignment_start(Position::new(47).unwrap())
             .set_cigar(Cigar::default())
-            .set_sequence(Sequence::from(MUT_READS[4].0.to_vec()))
-            .set_quality_scores(to_q(MUT_READS[4].1))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[4].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[4].1))
             .set_data(mq_nm_data(60, None))
             .build(),
     );
-    let rc_oea_qual: Vec<u8> = MUT_READS[5].1.iter().rev().copied().collect();
+    let rc_oea_qual: Vec<u8> = CALR_EX9_MUT_READS[5].1.iter().rev().copied().collect();
     tumor_with_oea_recs.push(
         RecordBuf::builder()
             .set_name("SRR30868984.oea.rev")
@@ -25933,7 +25939,7 @@ fn build_real_calr_52d_sv_local_fixture(
             .set_mate_reference_sequence_id(0)
             .set_mate_alignment_start(Position::new(161).unwrap())
             .set_cigar(Cigar::default())
-            .set_sequence(Sequence::from(rc_dna(MUT_READS[5].0)))
+            .set_sequence(Sequence::from(rc_dna(CALR_EX9_MUT_READS[5].0)))
             .set_quality_scores(to_q(&rc_oea_qual))
             .set_data(mq_nm_data(60, None))
             .build(),
@@ -25942,9 +25948,9 @@ fn build_real_calr_52d_sv_local_fixture(
     let tumor_oea_bam = dir.join("calr_tumor_oea.bam");
     let tumor_mapped_bam = dir.join("calr_tumor_mapped.bam");
     let normal_wt_bam = dir.join("calr_normal_wt.bam");
-    write_bam(&tumor_oea_bam, tumor_with_oea_recs);
-    write_bam(&tumor_mapped_bam, mapped_tumor_recs);
-    write_bam(&normal_wt_bam, wt_only_recs);
+    write_indexed_calr_ex9_bam(&tumor_oea_bam, tumor_with_oea_recs);
+    write_indexed_calr_ex9_bam(&tumor_mapped_bam, mapped_tumor_recs);
+    write_indexed_calr_ex9_bam(&normal_wt_bam, wt_only_recs);
 
     (fa_path, tumor_oea_bam, tumor_mapped_bam, normal_wt_bam)
 }
@@ -26129,6 +26135,20 @@ fn sv_local_e2e_single_somatic_amplicon_intermediate_and_placed_oea() {
         "placed OEA reads must leave --sv=off output byte-identical"
     );
 
+    let calr_local_single_mapped = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_mapped.to_string_lossy().into_owned(),
+        sample: "CALR_TUMOR".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("CALR --sv=local mapped-only single");
     let calr_local_single = run_core_vcf(&Config {
         reference: calr_fa.to_string_lossy().into_owned(),
         bam: calr_tumor_oea.to_string_lossy().into_owned(),
@@ -26144,12 +26164,27 @@ fn sv_local_e2e_single_somatic_amplicon_intermediate_and_placed_oea() {
     })
     .expect("CALR --sv=local single");
     assert!(calr_local_single.contains("##VarDictRustSv=mode=local\n"));
+    let parse_calr_52d_vd = |vcf: &str| -> u32 {
+        let row = extract_variants(vcf)
+            .into_iter()
+            .find(|r| {
+                let cols: Vec<&str> = r.split('\t').collect();
+                cols.len() >= 8 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
+            })
+            .unwrap_or_else(|| panic!("expected CALR 52D VCF row, got:\n{vcf}"));
+        let info = row.split('\t').nth(7).expect("INFO column");
+        info.split(';')
+            .find_map(|kv| kv.strip_prefix("VD="))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("missing INFO/VD in row: {row}"))
+    };
+    let vd_mapped = parse_calr_52d_vd(&calr_local_single_mapped);
+    let vd_oea = parse_calr_52d_vd(&calr_local_single);
+    assert_eq!(vd_mapped, 4, "mapped-only CALR 52D must have VD=4");
+    assert_eq!(vd_oea, 6, "OEA-rescued CALR 52D must have VD=6");
     assert!(
-        extract_variants(&calr_local_single).iter().any(|r| {
-            let cols: Vec<&str> = r.split('\t').collect();
-            cols.len() >= 5 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
-        }),
-        "single-sample --sv=local must assemble and call CALR 52D (53-bp REF -> 1-bp ALT):\n{calr_local_single}"
+        vd_oea > vd_mapped,
+        "placed OEA reads must increase alt VD ({vd_oea} > {vd_mapped})"
     );
 
     let calr_local_somatic = run_core_vcf(&Config {
@@ -26346,5 +26381,762 @@ fn sv_local_tiled_equals_untiled_seam_straddling_conservation() {
     assert_eq!(
         hg002_tiled, hg002_untiled,
         "HG002 chr20 insertion BAM under --sv=local must satisfy Tiled == Untiled"
+    );
+}
+
+/// Real-data provenance:
+/// - `C06-D4_MPN_CALRpos_SRR30868984.cram` verbatim *CALR* Type-1 `52 bp` deletion and wild-type
+///   reads on `GRCh38.d1.vd1.fa` `chr19:12943650-12943938` (`289 bp`, `m0_itd_calr.json`);
+/// - NIST GIAB `HG002` `NA24385_Insertion_chr20_60465664_60468868.bam` on `GRCh37.fa`.
+#[test]
+fn sv_local_wiring_combine_bypass_sink_q10_somatic_amplicon_dedup_tiling_and_tile_limit() {
+    use noodles::core::Position;
+    use noodles::sam::alignment::{
+        record::{
+            cigar::{op::Kind, Op},
+            data::field::Tag,
+            Flags, MappingQuality,
+        },
+        record_buf::{
+            data::field::Value as DataValue, Cigar, Data, QualityScores, RecordBuf, Sequence,
+        },
+    };
+    use vardictrust_core::config::{SvMode, WorkflowPreset, COMPAT_OFF};
+    use vardictrust_core::sv_collect::{DEFAULT_WINDOW_SIZE_BP, MAX_LOGICAL_WINDOWS};
+    use vardictrust_core::types::VardictError;
+
+    ensure_fastas_converted();
+    let dir = TempDir::new().expect("tempdir");
+    let (calr_fa, calr_tumor_oea, _, _) = build_real_calr_52d_sv_local_fixture(dir.path());
+
+    let to_q = |ascii: &[u8]| -> QualityScores {
+        ascii
+            .iter()
+            .map(|b| b.saturating_sub(33))
+            .collect::<Vec<u8>>()
+            .into()
+    };
+    let mq_nm_tlen_recs = |count: usize, mapq_u8: u8, same_dup_key: bool| -> Vec<RecordBuf> {
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let (seq, qual) = CALR_EX9_WT_READS[k % CALR_EX9_WT_READS.len()];
+            let is_fwd = k % 2 == 0;
+            let flags = if same_dup_key || is_fwd {
+                Flags::SEGMENTED
+                    | Flags::PROPERLY_SEGMENTED
+                    | Flags::MATE_REVERSE_COMPLEMENTED
+                    | Flags::FIRST_SEGMENT
+            } else {
+                Flags::SEGMENTED
+                    | Flags::PROPERLY_SEGMENTED
+                    | Flags::REVERSE_COMPLEMENTED
+                    | Flags::LAST_SEGMENT
+            };
+            let mate_pos = if same_dup_key { 56usize } else { 56 + (k % 90) };
+            let data: Data = [
+                (
+                    Tag::MATE_MAPPING_QUALITY,
+                    DataValue::from(i32::from(mapq_u8)),
+                ),
+                (Tag::EDIT_DISTANCE, DataValue::from(0)),
+            ]
+            .into_iter()
+            .collect();
+            let mut b = RecordBuf::builder()
+                .set_name(format!("SRR30868984.wtpool.{k}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(56).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(mate_pos).unwrap())
+                .set_template_length(if same_dup_key || is_fwd { 193 } else { -193 })
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(data);
+            if let Some(mq) = MappingQuality::new(mapq_u8) {
+                b = b.set_mapping_quality(mq);
+            }
+            out.push(b.build());
+        }
+        out
+    };
+    let mq_nm_data = |mq_val: i32, nm_val: Option<i32>| -> Data {
+        let mut fields = vec![(Tag::MATE_MAPPING_QUALITY, DataValue::from(mq_val))];
+        if let Some(nm) = nm_val {
+            fields.push((Tag::EDIT_DISTANCE, DataValue::from(nm)));
+        }
+        fields.into_iter().collect()
+    };
+
+    // (a) Low-VD (`VD = 3 < min_reads + 3 = 5`) somatic SV (`AF_tumor = 3/253 = 1.19% >= 1%`,
+    //     `AF_combined = 3/503 = 0.60% < 1%`) MUST bypass `combine_analysis` and emit StrongSomatic.
+    let mut low_vd_tumor_recs = mq_nm_tlen_recs(250, 60, false);
+    low_vd_tumor_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.lowvd.mut5")
+            .set_flags(Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 62),
+                Op::new(Kind::SoftClip, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[0].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+    let mm_mut3 = usize::from(CALR_EX9_MUT_READS[2].0[149] != CALR_EX9_REF_SEQ[247]);
+    low_vd_tumor_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.lowvd.mut3")
+            .set_flags(Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(161).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::SoftClip, 62),
+                Op::new(Kind::Match, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[2].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[2].1))
+            .set_data(mq_nm_data(60, Some(mm_mut3 as i32)))
+            .build(),
+    );
+    low_vd_tumor_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.lowvd.oea")
+            .set_flags(Flags::from(0x0045u16))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[4].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[4].1))
+            .set_data(mq_nm_data(60, None))
+            .build(),
+    );
+    let low_vd_tumor_bam = dir.path().join("calr_low_vd3_tumor.bam");
+    let deep_wt_normal_bam = dir.path().join("calr_deep_wt_normal.bam");
+    write_indexed_calr_ex9_bam(&low_vd_tumor_bam, low_vd_tumor_recs);
+    write_indexed_calr_ex9_bam(&deep_wt_normal_bam, mq_nm_tlen_recs(250, 60, false));
+
+    let low_vd_somatic_vcf = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}|{}",
+            low_vd_tumor_bam.display(),
+            deep_wt_normal_bam.display()
+        ),
+        sample: "TUMOR|NORMAL".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("low-VD=3 somatic --sv=local VCF");
+    assert!(
+        extract_variants(&low_vd_somatic_vcf).iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 10
+                && cols[0] == "chr19"
+                && cols[3].len() == 53
+                && cols[4].len() == 1
+                && cols[6] == "PASS"
+                && cols[7].contains("STATUS=StrongSomatic;")
+                && cols[9].split(':').nth(2) == Some("3")
+        }),
+        "VD=3 somatic CALR 52D must bypass combine_analysis and emit PASS StrongSomatic:\n{low_vd_somatic_vcf}"
+    );
+
+    // (b) `-Q 10` (`map_qual: Some(10)`) and `-t` (`dedup: true`) collapsed-repeat sink
+    //     (`25,000` `MAPQ = 0` duplicate WT reads + `6` `MAPQ = 60` mutant reads) MUST still feed
+    //     raw mapped reads into `sink_tracker`, tripping Tier 2 and skipping SV assembly.
+    let clean_q10_vcf = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_oea.to_string_lossy().into_owned(),
+        sample: "CALR_CLEAN".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        map_qual: Some(10),
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("clean -Q 10 --sv=local VCF");
+    assert!(
+        extract_variants(&clean_q10_vcf).iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 5 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
+        }),
+        "baseline without MQ=0 sink must call CALR 52D under -Q 10:\n{clean_q10_vcf}"
+    );
+
+    let mut sink_recs = mq_nm_tlen_recs(25_000, 0, true);
+    // Append the 6 MAPQ=60 CALR 52D mutant reads (`4` mapped clipped + `2` placed OEA).
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[..2].iter().enumerate() {
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        sink_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.sink.mut5.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(161).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 62),
+                    Op::new(Kind::SoftClip, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[2..4].iter().enumerate() {
+        let mm = usize::from(seq[149] != CALR_EX9_REF_SEQ[247]);
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        sink_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.sink.mut3.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(161).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(47).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::SoftClip, 62),
+                    Op::new(Kind::Match, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(mm as i32)))
+                .build(),
+        );
+    }
+    let sink_bam = dir.path().join("calr_q10_collapsed_sink.bam");
+    write_indexed_calr_ex9_bam(&sink_bam, sink_recs);
+
+    for (label, map_qual, dedup) in [
+        ("-Q 10", Some(10), false),
+        ("-t dedup", None, true),
+        ("-Q 10 -t", Some(10), true),
+    ] {
+        let sunk_vcf = run_core_vcf(&Config {
+            reference: calr_fa.to_string_lossy().into_owned(),
+            bam: sink_bam.to_string_lossy().into_owned(),
+            sample: "CALR_SINK".to_string(),
+            sample_explicit: true,
+            region: Some("chr19:1-289".to_string()),
+            freq: 0.01,
+            af_threshold: 0.01,
+            map_qual,
+            dedup,
+            compat: COMPAT_OFF,
+            sv_mode: SvMode::Local,
+            threads: 1,
+            ..Config::default()
+        })
+        .expect("collapsed-repeat sink --sv=local VCF");
+        assert!(
+            !extract_variants(&sunk_vcf).iter().any(|r| {
+                let cols: Vec<&str> = r.split('\t').collect();
+                cols.len() >= 5 && cols[0] == "chr19" && cols[3].len() == 53 && cols[4].len() == 1
+            }),
+            "collapsed-repeat sink MUST trip Tier 2 under {label} and skip CALR 52D assembly:\n{sunk_vcf}"
+        );
+    }
+
+    // (c) Paired somatic 8-column amplicon `--sv=local`:
+    //     - Normal carries `VD = 1` (`< min_reads = 2`) CALR 52D read -> MUST emit `LikelySomatic`
+    //       (NOT `StrongSomatic`) via shared per-amplicon `LocalSvContext` + `run_local_sv_somatic`.
+    //     - Downstream non-matching amplicon (`185..=289`) overlaps `mut3` (`161..248`, `72.4% <= 95%`)
+    //       and MUST filter off-target reads out of `observe_record_for_local_sv`.
+    let amp8_bed = dir.path().join("calr_somatic_amp8.bed");
+    fs::write(
+        &amp8_bed,
+        "chr19\t46\t248\tCALR_EX9_A1\t0\t+\t55\t240\nchr19\t184\t289\tCALR_EX9_OFF\t0\t+\t190\t280\n",
+    )
+    .expect("write amp8 bed");
+
+    let mk_amp_wt = |count: usize, prefix: &str| -> Vec<RecordBuf> {
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let (seq, qual) = CALR_EX9_WT_READS[k % CALR_EX9_WT_READS.len()];
+            let is_fwd = k % 2 == 0;
+            let (flags, mate_pos, tlen) = if is_fwd {
+                (
+                    Flags::SEGMENTED
+                        | Flags::PROPERLY_SEGMENTED
+                        | Flags::MATE_REVERSE_COMPLEMENTED
+                        | Flags::FIRST_SEGMENT,
+                    98usize,
+                    193i32,
+                )
+            } else {
+                (
+                    Flags::SEGMENTED
+                        | Flags::PROPERLY_SEGMENTED
+                        | Flags::REVERSE_COMPLEMENTED
+                        | Flags::LAST_SEGMENT,
+                    56usize,
+                    -193i32,
+                )
+            };
+            out.push(
+                RecordBuf::builder()
+                    .set_name(format!("{prefix}.{k}"))
+                    .set_flags(flags)
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::new(56).unwrap())
+                    .set_mapping_quality(MappingQuality::new(60).unwrap())
+                    .set_mate_reference_sequence_id(0)
+                    .set_mate_alignment_start(Position::new(mate_pos).unwrap())
+                    .set_template_length(tlen)
+                    .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+                    .set_sequence(Sequence::from(seq.to_vec()))
+                    .set_quality_scores(to_q(qual))
+                    .set_data(mq_nm_data(60, Some(0)))
+                    .build(),
+            );
+        }
+        out
+    };
+
+    let mut amp_tumor_recs = mk_amp_wt(14, "SRR30868984.amp.t.wt");
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[..2].iter().enumerate() {
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        amp_tumor_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.amp.t.mut5.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(47).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(161).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 62),
+                    Op::new(Kind::SoftClip, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(0)))
+                .build(),
+        );
+    }
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[2..4].iter().enumerate() {
+        let mm = usize::from(seq[149] != CALR_EX9_REF_SEQ[247]);
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        amp_tumor_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.amp.t.mut3.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(161).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(47).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::SoftClip, 62),
+                    Op::new(Kind::Match, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(mm as i32)))
+                .build(),
+        );
+    }
+
+    let mut amp_normal_vd1_recs = mk_amp_wt(19, "SRR30868984.amp.n.wt");
+    amp_normal_vd1_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.amp.n.mut5.0")
+            .set_flags(Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 62),
+                Op::new(Kind::SoftClip, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[0].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+
+    let amp_tumor_bam = dir.path().join("calr_amp_tumor.bam");
+    let amp_normal_bam = dir.path().join("calr_amp_normal_vd1.bam");
+    write_indexed_calr_ex9_bam(&amp_tumor_bam, amp_tumor_recs.clone());
+    write_indexed_calr_ex9_bam(&amp_normal_bam, amp_normal_vd1_recs);
+
+    let som_amp_vcf = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: format!("{}|{}", amp_tumor_bam.display(), amp_normal_bam.display()),
+        sample: "AMP_TUMOR|AMP_NORMAL".to_string(),
+        sample_explicit: true,
+        bed: Some(amp8_bed.to_string_lossy().into_owned()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        min_reads: 2,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("paired somatic amplicon --sv=local VCF");
+    assert!(som_amp_vcf.contains("##VarDictRustSv=mode=local\n"));
+    assert!(
+        extract_variants(&som_amp_vcf).iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 11
+                && cols[0] == "chr19"
+                && cols[3].len() == 53
+                && cols[4].len() == 1
+                && cols[7].contains("STATUS=LikelySomatic;")
+                && cols[10].split(':').nth(2) == Some("1")
+        }),
+        "paired somatic amplicon --sv=local with Normal VD=1 must emit STATUS=LikelySomatic (not StrongSomatic):\n{som_amp_vcf}"
+    );
+
+    // Off-target amplicon BED (`185..=289`) overlaps `mut3` (`161..248`, `72.4% <= 95%`):
+    // `record_passes_amplicon_sv_gate` MUST reject off-target `mut3` reads from `sv_local`.
+    let offtarget_only_bed = dir.path().join("calr_offtarget_only_amp8.bed");
+    fs::write(
+        &offtarget_only_bed,
+        "chr19\t184\t289\tCALR_EX9_OFF\t0\t+\t190\t280\n",
+    )
+    .expect("write offtarget amp8 bed");
+    let offtarget_vcf = run_core_vcf(&Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: amp_tumor_bam.to_string_lossy().into_owned(),
+        sample: "AMP_TUMOR".to_string(),
+        sample_explicit: true,
+        bed: Some(offtarget_only_bed.to_string_lossy().into_owned()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    })
+    .expect("off-target amplicon --sv=local VCF");
+    assert!(
+        extract_variants(&offtarget_vcf).is_empty(),
+        "off-target amplicon BED must filter non-matching soft-clipped reads out of sv_local:\n{offtarget_vcf}"
+    );
+
+    // (d) `Tiled == Untiled` under `-t` (`dedup: true`):
+    //     Include a seam-crossing WT read (`pos = 47, 151M -> end = 197 >= 116`) BEFORE a
+    //     non-crossing soft-clipped mutant duplicate sharing the exact same paired-end `DupKey`
+    //     (`fwd, pos = 47, mate_pos = 161`) so `left_feed` on Tile 1 (`main_q_start_1 = 116`)
+    //     must deduplicate identically to Untiled.
+    let mut dedup_seam_recs = Vec::new();
+    // Crossing WT read at pos=47 (end=197 >= 116) sharing DupKey (fwd R1, pos=47, mate=161) with mut5.0!
+    dedup_seam_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.seam.00_crossing_wt_first")
+            .set_flags(Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::from(vec![Op::new(Kind::Match, 151)]))
+            .set_sequence(Sequence::from(CALR_EX9_REF_SEQ[46..197].to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_WT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+    // Second read at pos=47 (`62M88S`, end=108 < 116) with SAME DupKey (fwd R1, pos=47, mate=161):
+    // must be dropped as `-t` duplicate in BOTH Untiled and Tiled (`left_feed`)!
+    dedup_seam_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.seam.01_noncrossing_mut_dup")
+            .set_flags(Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(161).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 62),
+                Op::new(Kind::SoftClip, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[0].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[0].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+    // Distinct non-duplicate mutant & WT reads so CALR 52D still assembles cleanly with exact VD=4:
+    dedup_seam_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.seam.mut5.rev")
+            .set_flags(Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(162).unwrap())
+            .set_cigar(Cigar::from(vec![
+                Op::new(Kind::Match, 62),
+                Op::new(Kind::SoftClip, 88),
+            ]))
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[1].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[1].1))
+            .set_data(mq_nm_data(60, Some(0)))
+            .build(),
+    );
+    for (idx, &(seq, qual)) in CALR_EX9_MUT_READS[2..4].iter().enumerate() {
+        let mm = usize::from(seq[149] != CALR_EX9_REF_SEQ[247]);
+        let flags = if idx == 0 {
+            Flags::SEGMENTED | Flags::MATE_REVERSE_COMPLEMENTED | Flags::FIRST_SEGMENT
+        } else {
+            Flags::SEGMENTED | Flags::REVERSE_COMPLEMENTED | Flags::LAST_SEGMENT
+        };
+        dedup_seam_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("SRR30868984.seam.mut3.{idx}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::new(161).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(Position::new(48 + idx).unwrap())
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::SoftClip, 62),
+                    Op::new(Kind::Match, 88),
+                ]))
+                .set_sequence(Sequence::from(seq.to_vec()))
+                .set_quality_scores(to_q(qual))
+                .set_data(mq_nm_data(60, Some(mm as i32)))
+                .build(),
+        );
+    }
+    dedup_seam_recs.push(
+        RecordBuf::builder()
+            .set_name("SRR30868984.seam.oea")
+            .set_flags(Flags::from(0x0045u16))
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::new(47).unwrap())
+            .set_mate_reference_sequence_id(0)
+            .set_mate_alignment_start(Position::new(47).unwrap())
+            .set_cigar(Cigar::default())
+            .set_sequence(Sequence::from(CALR_EX9_MUT_READS[4].0.to_vec()))
+            .set_quality_scores(to_q(CALR_EX9_MUT_READS[4].1))
+            .set_data(mq_nm_data(60, None))
+            .build(),
+    );
+    dedup_seam_recs.extend(mq_nm_tlen_recs(8, 60, false));
+    let dedup_seam_bam = dir.path().join("calr_dedup_seam.bam");
+    write_indexed_calr_ex9_bam(&dedup_seam_bam, dedup_seam_recs);
+
+    let dedup_single_base = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: dedup_seam_bam.to_string_lossy().into_owned(),
+        sample: "CALR_DEDUP".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        dedup: true,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    let dedup_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..dedup_single_base.clone()
+        },
+        "calr_dedup_tiled",
+        false,
+    );
+    let dedup_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..dedup_single_base
+        },
+        "calr_dedup_untiled",
+        false,
+    );
+    assert_eq!(
+        dedup_tiled, dedup_untiled,
+        "single-sample --sv=local with -t dedup must satisfy Tiled == Untiled across seam duplicates"
+    );
+
+    let dedup_som_base = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: format!(
+            "{}|{}",
+            dedup_seam_bam.display(),
+            deep_wt_normal_bam.display()
+        ),
+        sample: "CALR_DEDUP_T|CALR_DEDUP_N".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        freq: 0.01,
+        af_threshold: 0.01,
+        dedup: true,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    let dedup_som_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(115),
+            ..dedup_som_base.clone()
+        },
+        "calr_dedup_som_tiled",
+        false,
+    );
+    let dedup_som_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..dedup_som_base
+        },
+        "calr_dedup_som_untiled",
+        false,
+    );
+    assert_eq!(
+        dedup_som_tiled, dedup_som_untiled,
+        "paired somatic --sv=local with -t dedup must satisfy Tiled == Untiled across seam duplicates"
+    );
+
+    let droot = data_root();
+    let hg002_dedup_base = Config {
+        reference: droot
+            .join("VarDictJava/testdata/fastas/GRCh37.fa")
+            .to_string_lossy()
+            .into_owned(),
+        bam: droot
+            .join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests/NA24385_Insertion_chr20_60465664_60468868.bam")
+            .to_string_lossy()
+            .into_owned(),
+        sample: "HG002".to_string(),
+        sample_explicit: true,
+        region: Some("chr20:60465664-60468868".to_string()),
+        freq: 0.001,
+        af_threshold: 0.001,
+        dedup: true,
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 2,
+        ..Config::default()
+    };
+    let hg002_dedup_tiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(2_600),
+            ..hg002_dedup_base.clone()
+        },
+        "hg002_dedup_tiled",
+        false,
+    );
+    let hg002_dedup_untiled = run_via_core_run(
+        dir.path(),
+        &Config {
+            tile_size: Some(10_000_000),
+            ..hg002_dedup_base
+        },
+        "hg002_dedup_untiled",
+        false,
+    );
+    assert_eq!(
+        hg002_dedup_tiled, hg002_dedup_untiled,
+        "HG002 chr20 insertion BAM with -t dedup under --sv=local must satisfy Tiled == Untiled"
+    );
+
+    // (e) `--tile-size` exceeding `MAX_LOGICAL_WINDOWS * DEFAULT_WINDOW_SIZE_BP - 2 * tile_halo_bp - DEFAULT_WINDOW_SIZE_BP`
+    //     is rejected upfront in `resolve_effective_config` when `sv_mode.is_new_engine()`.
+    let sr_cfg = Config {
+        reference: calr_fa.to_string_lossy().into_owned(),
+        bam: calr_tumor_oea.to_string_lossy().into_owned(),
+        sample: "CALR_TS".to_string(),
+        sample_explicit: true,
+        region: Some("chr19:1-289".to_string()),
+        compat: COMPAT_OFF,
+        sv_mode: SvMode::Local,
+        threads: 1,
+        ..Config::default()
+    };
+    let sr_max_ts = MAX_LOGICAL_WINDOWS * DEFAULT_WINDOW_SIZE_BP
+        - 2 * sr_cfg.tile_halo_bp()
+        - DEFAULT_WINDOW_SIZE_BP;
+    assert!(
+        run_core_vcf(&Config {
+            tile_size: Some(sr_max_ts),
+            ..sr_cfg.clone()
+        })
+        .is_ok(),
+        "exact max --tile-size ({sr_max_ts}) must succeed under --sv=local"
+    );
+    let err_sr = run_core_vcf(&Config {
+        tile_size: Some(sr_max_ts + 1),
+        ..sr_cfg.clone()
+    })
+    .expect_err("oversized --tile-size must fail upfront under --sv=local");
+    assert!(
+        matches!(err_sr, VardictError::Parse(ref m) if m.contains("--tile-size")),
+        "expected VardictError::Parse on oversized --tile-size, got {err_sr:?}"
+    );
+
+    let mut hifi_cfg = sr_cfg;
+    hifi_cfg.preset = Some(WorkflowPreset::Hifi);
+    let hifi_max_ts = MAX_LOGICAL_WINDOWS * DEFAULT_WINDOW_SIZE_BP
+        - 2 * hifi_cfg.tile_halo_bp()
+        - DEFAULT_WINDOW_SIZE_BP;
+    assert!(hifi_max_ts < sr_max_ts);
+    let err_hifi = run_core_vcf(&Config {
+        tile_size: Some(hifi_max_ts + 1),
+        ..hifi_cfg
+    })
+    .expect_err("oversized --preset hifi --tile-size must fail upfront under --sv=local");
+    assert!(
+        matches!(err_hifi, VardictError::Parse(ref m) if m.contains("--tile-size")),
+        "expected VardictError::Parse on oversized --preset hifi --tile-size, got {err_hifi:?}"
     );
 }

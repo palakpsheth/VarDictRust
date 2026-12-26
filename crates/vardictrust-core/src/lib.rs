@@ -1449,8 +1449,9 @@ enum LocalSvPipelineMode<'a> {
 }
 
 /// Snaps split-tile SV collector bounds outward to the parent region's `1,024 bp`
-/// ([`crate::sv_collect::DEFAULT_WINDOW_SIZE_BP`]) window grid so every active window has
-/// identical genomic coordinates under tiled and untiled runs (`Tiled == Untiled`).
+/// ([`crate::sv_collect::DEFAULT_WINDOW_SIZE_BP`]) window grid padded by
+/// [`crate::sv_collect::DEFAULT_WINDOW_HALO_BP`] (`128 bp`) so every active window has
+/// identical genomic core and capture coordinates under tiled and untiled runs (`Tiled == Untiled`).
 #[inline]
 fn align_local_sv_tile_bounds(
     raw_start: crate::types::Pos1,
@@ -1459,7 +1460,10 @@ fn align_local_sv_tile_bounds(
     parent_original_end: Option<crate::types::Pos1>,
 ) -> (crate::types::Pos1, crate::types::Pos1) {
     let ws = crate::sv_collect::DEFAULT_WINDOW_SIZE_BP;
-    let sv_start = match parent_original_start {
+    let halo = crate::sv_collect::DEFAULT_WINDOW_HALO_BP;
+    let max_wins = crate::sv_collect::MAX_LOGICAL_WINDOWS;
+
+    let unpadded_start = match parent_original_start {
         Some(orig_s) if raw_start.0 > orig_s.0 => {
             let k = (raw_start.0 - orig_s.0) / ws;
             crate::types::Pos1(orig_s.0.saturating_add(k.saturating_mul(ws)))
@@ -1467,7 +1471,7 @@ fn align_local_sv_tile_bounds(
         Some(orig_s) => orig_s,
         None => raw_start,
     };
-    let sv_end = match (parent_original_start, parent_original_end) {
+    let unpadded_end = match (parent_original_start, parent_original_end) {
         (Some(orig_s), Some(orig_e)) if raw_end.0 >= orig_s.0 && raw_end.0 < orig_e.0 => {
             let k = (raw_end.0 - orig_s.0) / ws;
             let win_hi = orig_s
@@ -1479,7 +1483,100 @@ fn align_local_sv_tile_bounds(
         (_, Some(orig_e)) => crate::types::Pos1(raw_end.0.min(orig_e.0)),
         _ => raw_end,
     };
+
+    let mut sv_start = unpadded_start;
+    let mut sv_end = crate::types::Pos1(unpadded_end.0.max(sv_start.0));
+
+    // Pad `sv_start` outward by `DEFAULT_WINDOW_HALO_BP` (`128 bp`) snapped onto the parent
+    // `1,024 bp` grid (preserving exact `core_start = tile_start + w * 1,024` grid alignment).
+    if let Some(orig_s) = parent_original_start {
+        if sv_start.0 > orig_s.0 {
+            let padded_lo = sv_start.0.saturating_sub(halo);
+            let cand_start = if padded_lo > orig_s.0 {
+                let k_pad = (padded_lo - orig_s.0) / ws;
+                crate::types::Pos1(orig_s.0.saturating_add(k_pad.saturating_mul(ws)))
+            } else {
+                orig_s
+            };
+            let cand_wins = ((sv_end.0 - cand_start.0) / ws).saturating_add(1);
+            if cand_wins <= max_wins {
+                sv_start = cand_start;
+            }
+        }
+    }
+
+    // Pad `sv_end` outward by `DEFAULT_WINDOW_HALO_BP` (`128 bp`) clamped to `orig_e`.
+    if let (Some(_), Some(orig_e)) = (parent_original_start, parent_original_end) {
+        if sv_end.0 < orig_e.0 {
+            let cand_end = crate::types::Pos1(sv_end.0.saturating_add(halo).min(orig_e.0));
+            let cand_wins = ((cand_end.0 - sv_start.0) / ws).saturating_add(1);
+            if cand_wins <= max_wins {
+                sv_end = cand_end;
+            }
+        }
+    }
+
     (sv_start, crate::types::Pos1(sv_end.0.max(sv_start.0)))
+}
+
+/// Feeds a non-secondary, non-QC-fail mapped read (`(flags & 0x0304) == 0`) that was skipped
+/// before [`crate::sv_local::observe_record_for_local_sv`] directly into `ctx.sink_tracker`
+/// so `-Q` and `-t` filters never blind the collapsed-repeat sink guard (`Issue #229`).
+#[inline]
+fn observe_rejected_mapped_for_local_sv_sink(
+    ctx: &mut crate::sv_local::LocalSvContext,
+    record: &crate::bam::SamRecord,
+) {
+    if (record.flags & 0x0304) != 0 {
+        return;
+    }
+    if record.reference_name.as_deref() != Some(ctx.collector.chr()) {
+        return;
+    }
+    let Some(pos) = record.alignment_start else {
+        return;
+    };
+    if pos.0 == 0 || u64::from(pos.0) > i32::MAX as u64 {
+        return;
+    }
+    if record.sequence.is_empty() || record.sequence.as_slice() == b"*" {
+        return;
+    }
+    let raw_mapq = record.mapping_quality.unwrap_or(255);
+    let _ = ctx.sink_tracker.observe_read(pos, raw_mapq);
+}
+
+/// Evaluates amplicon segment ownership (`parse_cigar_with_amp_case_ext` / segment bounds)
+/// before admitting `record` into `LocalSvCollector` when `config.amplicon.is_some()`.
+#[inline]
+fn record_passes_amplicon_sv_gate(
+    record: &crate::bam::SamRecord,
+    region: &crate::regions::Region,
+    amp_params: Option<(i32, f64)>,
+    config: &config::Config,
+) -> bool {
+    let Some((distance_to_amplicon, overlap_fraction)) = amp_params else {
+        return true;
+    };
+    if (record.flags & 0x0004) != 0 {
+        return record
+            .alignment_start
+            .is_some_and(|p| p.0 >= region.start.0 && p.0 <= region.end.0);
+    }
+    if record.cigar.is_empty() {
+        return false;
+    }
+    let is_mate_ref_equal = crate::bam::mate_reference_is_equal(record);
+    !crate::cigar::parse::parse_cigar_with_amp_case_ext(
+        &record.cigar,
+        record,
+        is_mate_ref_equal,
+        region,
+        distance_to_amplicon,
+        overlap_fraction,
+        config.compat.eqx_cigar_read_length,
+        config.amplicon_single_primer,
+    )
 }
 
 #[inline]
@@ -1581,11 +1678,16 @@ fn run_pipeline_on_records_ext_with_sa(
     // nothing is skipped or unwrapped.
     let local_sv_active = config.sv_mode.is_new_engine() && !config.no_sv;
     let mapped_prefilter = crate::bam::BamPreFilter::from_config(config);
-    let prefilter = if local_sv_active {
-        mapped_prefilter.with_allow_placed_oea(true)
+    let (prefilter, hydrator_prefilter) = if local_sv_active {
+        let raw_mapped = mapped_prefilter.without_min_mapq();
+        (raw_mapped.with_allow_placed_oea(true), raw_mapped)
     } else {
-        mapped_prefilter
+        (mapped_prefilter, mapped_prefilter)
     };
+    let amp_sv_params = config
+        .amplicon
+        .as_deref()
+        .map(crate::cigar::parse::parse_amp_param);
     let mut owned_local_sv_ctx: Option<crate::sv_local::LocalSvContext> = None;
     let mut ext_local_sv_ctx: Option<&mut crate::sv_local::LocalSvContext> = None;
     let mut sv_color = crate::sv_collect::SampleColor::Tumor;
@@ -1691,6 +1793,7 @@ fn run_pipeline_on_records_ext_with_sa(
                 let left_q_end = crate::types::Pos0(main_q_start_1.saturating_sub(1));
                 if left_q_start.0 < left_q_end.0 {
                     let mut left_preproc = crate::bam::RecordPreprocessor::new();
+                    let mut left_dedup_hydrator = crate::complex_ref::PreWindowDedupHydrator::new();
                     let mut r_left = crate::bam::SamRecord::new();
                     let mut left_feed = crate::bam::query_region_iter_with_prefilter(
                         Path::new(bam_path),
@@ -1700,19 +1803,88 @@ fn run_pipeline_on_records_ext_with_sa(
                         config,
                         prefilter,
                     )?;
+                    let handle_left_record =
+                        |rec: &crate::bam::SamRecord,
+                         left_preproc: &mut crate::bam::RecordPreprocessor,
+                         owned_sv: &mut Option<crate::sv_local::LocalSvContext>,
+                         ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
+                         -> Result<(), VardictError> {
+                            if (rec.flags & 0x0004) != 0 {
+                                if rec
+                                    .alignment_start
+                                    .is_some_and(|p| p.0 >= sv_start.0 && p.0 < main_q_start_1)
+                                    && record_passes_amplicon_sv_gate(
+                                        rec,
+                                        pileup_region,
+                                        amp_sv_params,
+                                        config,
+                                    )
+                                {
+                                    if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                                        crate::sv_local::observe_record_for_local_sv(
+                                            sv_ctx, rec, sv_color, config,
+                                        );
+                                    }
+                                }
+                                return Ok(());
+                            }
+                            let passed = left_preproc.preprocess_record(rec, config);
+                            let in_left_only = rec
+                                .alignment_end
+                                .is_some_and(|e| e.0 >= sv_start.0 && e.0 < main_q_start_1);
+                            if in_left_only {
+                                if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                                    if passed
+                                        && record_passes_amplicon_sv_gate(
+                                            rec,
+                                            pileup_region,
+                                            amp_sv_params,
+                                            config,
+                                        )
+                                    {
+                                        crate::sv_local::observe_record_for_local_sv(
+                                            sv_ctx, rec, sv_color, config,
+                                        );
+                                    } else {
+                                        observe_rejected_mapped_for_local_sv_sink(sv_ctx, rec);
+                                    }
+                                }
+                            }
+                            Ok(())
+                        };
                     while left_feed.next_into(&mut r_left)? {
-                        if r_left.alignment_end.is_some_and(|e| e.0 >= main_q_start_1) {
-                            continue;
-                        }
-                        if (r_left.flags & 0x0004) != 0
-                            || left_preproc.preprocess_record(&r_left, config)
-                        {
-                            if let Some(sv_ctx) =
-                                active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
-                            {
-                                crate::sv_local::observe_record_for_local_sv(
-                                    sv_ctx, &r_left, sv_color, config,
-                                );
+                        if (r_left.flags & 0x0004) != 0 {
+                            handle_left_record(
+                                &r_left,
+                                &mut left_preproc,
+                                &mut owned_local_sv_ctx,
+                                &mut ext_local_sv_ctx,
+                            )?;
+                        } else {
+                            let handled_ext = left_dedup_hydrator.maybe_hydrate_record(
+                                &r_left,
+                                parent_original_start.map(|p| p.0),
+                                sv_start.0,
+                                Some(bam_path.as_str()),
+                                chr,
+                                config,
+                                hydrator_prefilter,
+                                |ext_rec| {
+                                    handle_left_record(
+                                        ext_rec,
+                                        &mut left_preproc,
+                                        &mut owned_local_sv_ctx,
+                                        &mut ext_local_sv_ctx,
+                                    )
+                                },
+                            )?;
+                            if !handled_ext {
+                                handle_left_record(
+                                    &r_left,
+                                    &mut left_preproc,
+                                    &mut owned_local_sv_ctx,
+                                    &mut ext_local_sv_ctx,
+                                )?;
                             }
                         }
                     }
@@ -1728,12 +1900,18 @@ fn run_pipeline_on_records_ext_with_sa(
                                  ext_sv: &mut Option<&mut crate::sv_local::LocalSvContext>|
          -> Result<(), VardictError> {
             if (r.flags & 0x0004) != 0 {
-                if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
-                    crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
+                if record_passes_amplicon_sv_gate(r, pileup_region, amp_sv_params, config) {
+                    if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                        crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
+                    }
                 }
                 return Ok(());
             }
-            if !max_rl_steps.is_empty()
+            let passes_min_mapq = config
+                .map_qual
+                .is_none_or(|min_mq| u32::from(r.mapping_quality.unwrap_or(255)) >= min_mq);
+            if passes_min_mapq
+                && !max_rl_steps.is_empty()
                 && record_overlaps_region(r, pileup_region.start.0, pileup_region.end.0)
             {
                 let r_start = r.alignment_start.map(|p| p.0).unwrap_or(0);
@@ -1756,14 +1934,25 @@ fn run_pipeline_on_records_ext_with_sa(
                 }
                 same_start_ov_idx += 1;
             }
+            let in_main_sv_domain = r.alignment_end.is_none_or(|e| e.0 >= main_q_start_1);
             if preprocessor.preprocess_record(r, config) {
                 *any_passed = true;
-                if r.alignment_end.is_none_or(|e| e.0 >= main_q_start_1) {
+                if local_sv_active && in_main_sv_domain {
                     if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
-                        crate::sv_local::observe_record_for_local_sv(sv_ctx, r, sv_color, config);
+                        if record_passes_amplicon_sv_gate(r, pileup_region, amp_sv_params, config) {
+                            crate::sv_local::observe_record_for_local_sv(
+                                sv_ctx, r, sv_color, config,
+                            );
+                        } else {
+                            observe_rejected_mapped_for_local_sv_sink(sv_ctx, r);
+                        }
                     }
                 }
                 parser.parse_cigar(r)?;
+            } else if local_sv_active && in_main_sv_domain {
+                if let Some(sv_ctx) = active_local_sv_ctx(owned_sv, ext_sv) {
+                    observe_rejected_mapped_for_local_sv_sink(sv_ctx, r);
+                }
             }
             Ok(())
         };
@@ -1812,20 +2001,27 @@ fn run_pipeline_on_records_ext_with_sa(
                 // `PreWindowDedupHydrator`, `max_rl_steps`, `preprocess_record`, and `parse_cigar`,
                 // leaving mapped pileup, depth, and duplicate statistics untouched.
                 if (r.flags & 0x0004) != 0 {
-                    if let Some(sv_ctx) =
-                        active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
-                    {
-                        crate::sv_local::observe_record_for_local_sv(sv_ctx, &r, sv_color, config);
+                    if record_passes_amplicon_sv_gate(&r, pileup_region, amp_sv_params, config) {
+                        if let Some(sv_ctx) =
+                            active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
+                        {
+                            crate::sv_local::observe_record_for_local_sv(
+                                sv_ctx, &r, sv_color, config,
+                            );
+                        }
                     }
                 } else {
+                    let main_dedup_orig_start = parent_original_start.map(|p| p.0).or_else(|| {
+                        (local_sv_active && sv_start.0 < main_q_start_1).then_some(sv_start.0)
+                    });
                     let handled_via_ext = dedup_hydrator.maybe_hydrate_record(
                         &r,
-                        parent_original_start.map(|p| p.0),
+                        main_dedup_orig_start,
                         pileup_region.start.0,
                         bam_paths.get(idx).map(String::as_str),
                         chr,
                         config,
-                        mapped_prefilter,
+                        hydrator_prefilter,
                         |ext_rec| {
                             handle_record(
                                 ext_rec,
@@ -1861,6 +2057,13 @@ fn run_pipeline_on_records_ext_with_sa(
                 let right_q_end = crate::types::Pos0(sv_end.0);
                 if right_q_start.0 < right_q_end.0 {
                     let mut right_preproc = crate::bam::RecordPreprocessor::new();
+                    if config.dedup {
+                        right_preproc.first_matching_position =
+                            preprocessor.first_matching_position;
+                        right_preproc
+                            .duplicates
+                            .clone_from(&preprocessor.duplicates);
+                    }
                     let mut r_right = crate::bam::SamRecord::new();
                     let mut right_feed = crate::bam::query_region_iter_with_prefilter(
                         Path::new(bam_path),
@@ -1874,15 +2077,41 @@ fn run_pipeline_on_records_ext_with_sa(
                         if r_right.alignment_start.is_some_and(|s| s.0 <= main_q_end_1) {
                             continue;
                         }
-                        if (r_right.flags & 0x0004) != 0
-                            || right_preproc.preprocess_record(&r_right, config)
-                        {
+                        if (r_right.flags & 0x0004) != 0 {
+                            if record_passes_amplicon_sv_gate(
+                                &r_right,
+                                pileup_region,
+                                amp_sv_params,
+                                config,
+                            ) {
+                                if let Some(sv_ctx) = active_local_sv_ctx(
+                                    &mut owned_local_sv_ctx,
+                                    &mut ext_local_sv_ctx,
+                                ) {
+                                    crate::sv_local::observe_record_for_local_sv(
+                                        sv_ctx, &r_right, sv_color, config,
+                                    );
+                                }
+                            }
+                        } else {
+                            let passed = right_preproc.preprocess_record(&r_right, config);
                             if let Some(sv_ctx) =
                                 active_local_sv_ctx(&mut owned_local_sv_ctx, &mut ext_local_sv_ctx)
                             {
-                                crate::sv_local::observe_record_for_local_sv(
-                                    sv_ctx, &r_right, sv_color, config,
-                                );
+                                if passed
+                                    && record_passes_amplicon_sv_gate(
+                                        &r_right,
+                                        pileup_region,
+                                        amp_sv_params,
+                                        config,
+                                    )
+                                {
+                                    crate::sv_local::observe_record_for_local_sv(
+                                        sv_ctx, &r_right, sv_color, config,
+                                    );
+                                } else {
+                                    observe_rejected_mapped_for_local_sv_sink(sv_ctx, &r_right);
+                                }
                             }
                         }
                     }
@@ -6489,6 +6718,22 @@ fn resolve_effective_config(
             return Err(VardictError::Parse(format!(
                 "--tile-size must be between 1 and {MAX_TILE_SIZE} (got {ts})"
             )));
+        }
+        if effective.sv_mode.is_new_engine() && !effective.no_sv {
+            let tile_halo_bp = effective.tile_halo_bp();
+            let max_sv_tile_size = crate::sv_collect::MAX_LOGICAL_WINDOWS
+                .saturating_mul(crate::sv_collect::DEFAULT_WINDOW_SIZE_BP)
+                .saturating_sub(tile_halo_bp.saturating_mul(2))
+                .saturating_sub(crate::sv_collect::DEFAULT_WINDOW_SIZE_BP);
+            if ts > max_sv_tile_size {
+                return Err(VardictError::Parse(format!(
+                    "--tile-size must be between 1 and {max_sv_tile_size} when --sv={} is active (got {ts}; limited by {} logical windows of {} bp with {} bp tile halo)",
+                    effective.sv_mode,
+                    crate::sv_collect::MAX_LOGICAL_WINDOWS,
+                    crate::sv_collect::DEFAULT_WINDOW_SIZE_BP,
+                    tile_halo_bp,
+                )));
+            }
         }
     }
     if effective
@@ -11108,102 +11353,338 @@ fn compute_somatic_amplicon_segment_variants(
         }
     }
 
-    // 1. Run BAM1 (tumor) per amplicon (seed_max_read_length = 0), aggregate, and
-    //    drop `vars_per_amplicon_bam1` immediately before starting BAM2!
     let mut max_rl_per_amplicon: Vec<i32> = Vec::with_capacity(segment.len());
     let mut combined_max_rl: i32 = 0;
-    let (aligned1, tumor_concordance, splice1, mut seg_post_ref) = {
-        #[cfg(test)]
-        let _bam1_guard = {
-            LIVE_BAM1_VARS_LISTS.with(|c| c.set(c.get().saturating_add(1)));
-            Bam1VarsGuard
-        };
-        let mut vars_per_amplicon_bam1 = Vec::with_capacity(segment.len());
-        let mut splice = rustc_hash::FxHashSet::default();
-        for region in segment {
-            let _region_guard =
-                crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
-            let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
-                bam1_bams,
-                region,
-                config,
-                chromosomes_lengths,
-                0,
-                std::mem::take(&mut splice),
-            )?;
-            max_rl_per_amplicon.push(max_rl);
-            combined_max_rl = combined_max_rl.max(max_rl);
-            vars_per_amplicon_bam1.push(aligned);
-            splice = next_splice;
-        }
-        let seg_post_ref = load_amplicon_segment_postprocess_ref(
-            segment,
-            &vars_per_amplicon_bam1,
-            config,
-            chromosomes_lengths,
-        )?;
-        let (agg1, conc1) = crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
-            config,
-            segment,
-            vars_per_amplicon_bam1,
-            &splice,
-            seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
-        );
-        (agg1, conc1, splice, seg_post_ref)
-    };
+    let local_sv_somatic_amp = config.sv_mode.is_new_engine() && !config.no_sv;
 
-    #[cfg(test)]
-    if config.threads <= 1 {
-        TEST_BAM1_LIVE_AT_BAM2_START.with(|c| c.set(Some(LIVE_BAM1_VARS_LISTS.with(|l| l.get()))));
-    }
+    let (aligned1, tumor_concordance, aligned2, normal_concordance, splice, mut seg_post_ref) =
+        if local_sv_somatic_amp {
+            let mut per_amp_bam1 = Vec::with_capacity(segment.len());
+            let mut splice = rustc_hash::FxHashSet::default();
+            for region in segment {
+                let _region_guard =
+                    crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
+                let mut sv_ctx = crate::sv_local::new_local_sv_context(
+                    &region.chr,
+                    region.start,
+                    region.end,
+                    config,
+                )?;
+                let mut reference = crate::reference::Reference::new();
+                let mut var_data1 = run_pipeline_on_records_ext_with_sa(
+                    bam1_bams,
+                    &region.chr,
+                    region.start.to_zero_based(),
+                    crate::types::Pos0(region.end.0),
+                    Some(region),
+                    &mut reference,
+                    region,
+                    PipelineTail::Full,
+                    config,
+                    chromosomes_lengths,
+                    0,
+                    Some(std::mem::take(&mut splice)),
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    LocalSvPipelineMode::SomaticDeferred {
+                        ctx: &mut sv_ctx,
+                        color: crate::sv_collect::SampleColor::Tumor,
+                    },
+                )?;
+                let builder_region = if let Some(ref amp) = region.amplicon {
+                    crate::regions::Region {
+                        chr: region.chr.clone(),
+                        start: amp.insert_start,
+                        end: amp.insert_end,
+                        gene: region.gene.clone(),
+                        amplicon: region.amplicon.clone(),
+                    }
+                } else {
+                    region.clone()
+                };
+                let aligned1_amp = crate::tovars::ToVarsBuilder::new(
+                    &reference,
+                    &builder_region,
+                    chromosomes_lengths,
+                    config,
+                )
+                .build_aligned_variants(&var_data1);
+                let max_rl = var_data1.max_read_length;
+                max_rl_per_amplicon.push(max_rl);
+                combined_max_rl = combined_max_rl.max(max_rl);
+                splice = std::mem::take(&mut var_data1.splice);
+                drop(var_data1);
+                per_amp_bam1.push((aligned1_amp, reference, sv_ctx));
+            }
 
-    // 2. Run BAM2 (normal) per amplicon seeded with BAM1's `max_rl_per_amplicon[i]`
-    //    (`AGENTS.md §8`, `MHH-Bioinformatics-Hematology/vardictcpp#1`), aggregate,
-    //    and drop `vars_per_amplicon_bam2` immediately!
-    let (aligned2, normal_concordance, splice) = {
-        let mut vars_per_amplicon_bam2 = Vec::with_capacity(segment.len());
-        let mut splice = splice1;
-        for (idx, region) in segment.iter().enumerate() {
-            let _region_guard =
-                crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
-            let seed_rl = max_rl_per_amplicon.get(idx).copied().unwrap_or(0);
-            let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
-                bam2_bams,
-                region,
-                config,
-                chromosomes_lengths,
-                seed_rl,
-                std::mem::take(&mut splice),
-            )?;
-            combined_max_rl = combined_max_rl.max(max_rl);
-            vars_per_amplicon_bam2.push(aligned);
-            splice = next_splice;
-        }
-        if let Some((ref mut r, _)) = seg_post_ref {
-            ensure_left_align_ref_chunks(
-                r,
-                &last_region.chr,
-                &vars_per_amplicon_bam2,
-                config,
-                chromosomes_lengths,
-            )?;
-        } else {
-            seg_post_ref = load_amplicon_segment_postprocess_ref(
+            let empty_ref_sites: rustc_hash::FxHashMap<i32, crate::tovars::CompactRefSite> =
+                rustc_hash::FxHashMap::default();
+            let mut vars_per_amplicon_bam1 = Vec::with_capacity(segment.len());
+            let mut vars_per_amplicon_bam2 = Vec::with_capacity(segment.len());
+            for (idx, (region, (mut aligned1_amp, mut reference, mut sv_ctx))) in
+                segment.iter().zip(per_amp_bam1).enumerate()
+            {
+                let _region_guard =
+                    crate::runner::enter_worker_region(&region.chr, region.start.0, region.end.0);
+                let seed_rl = max_rl_per_amplicon.get(idx).copied().unwrap_or(0);
+                let mut var_data2 = run_pipeline_on_records_ext_with_sa(
+                    bam2_bams,
+                    &region.chr,
+                    region.start.to_zero_based(),
+                    crate::types::Pos0(region.end.0),
+                    None,
+                    &mut reference,
+                    region,
+                    PipelineTail::Full,
+                    config,
+                    chromosomes_lengths,
+                    seed_rl,
+                    Some(std::mem::take(&mut splice)),
+                    &[],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    LocalSvPipelineMode::SomaticDeferred {
+                        ctx: &mut sv_ctx,
+                        color: crate::sv_collect::SampleColor::Normal,
+                    },
+                )?;
+                let max_rl2 = var_data2.max_read_length;
+                combined_max_rl = combined_max_rl.max(max_rl2);
+                splice = std::mem::take(&mut var_data2.splice);
+                let builder_region = if let Some(ref amp) = region.amplicon {
+                    crate::regions::Region {
+                        chr: region.chr.clone(),
+                        start: amp.insert_start,
+                        end: amp.insert_end,
+                        gene: region.gene.clone(),
+                        amplicon: region.amplicon.clone(),
+                    }
+                } else {
+                    region.clone()
+                };
+                crate::sv_local::run_local_sv_somatic(
+                    &sv_ctx,
+                    &empty_ref_sites,
+                    &mut aligned1_amp,
+                    &mut var_data2,
+                    &mut reference,
+                    &builder_region,
+                    chromosomes_lengths,
+                    config,
+                )?;
+                drop(sv_ctx);
+
+                let mut aligned2_amp = crate::tovars::ToVarsBuilder::new(
+                    &reference,
+                    &builder_region,
+                    chromosomes_lengths,
+                    config,
+                )
+                .build_aligned_variants(&var_data2);
+                drop(var_data2);
+
+                if config.compat.complex_non_conflicting_ref_depth {
+                    if crate::variations::canonical_left_align_enabled(config) {
+                        ensure_left_align_ref_chunks(
+                            &mut reference,
+                            &builder_region.chr,
+                            [&aligned1_amp, &aligned2_amp],
+                            config,
+                            chromosomes_lengths,
+                        )?;
+                    }
+                    crate::complex_ref::refresh_complex_ref_depths(
+                        bam1_bams,
+                        &builder_region.chr,
+                        &builder_region,
+                        Some(region),
+                        &mut reference,
+                        &mut aligned1_amp,
+                        &[],
+                        seed_rl,
+                        None,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                    crate::complex_ref::refresh_complex_ref_depths(
+                        bam2_bams,
+                        &builder_region.chr,
+                        &builder_region,
+                        Some(region),
+                        &mut reference,
+                        &mut aligned2_amp,
+                        &[],
+                        max_rl2,
+                        None,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                }
+                vars_per_amplicon_bam1.push(aligned1_amp);
+                vars_per_amplicon_bam2.push(aligned2_amp);
+            }
+
+            let mut seg_post_ref = load_amplicon_segment_postprocess_ref(
                 segment,
-                &vars_per_amplicon_bam2,
+                &vars_per_amplicon_bam1,
                 config,
                 chromosomes_lengths,
             )?;
-        }
-        let (agg2, conc2) = crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
-            config,
-            segment,
-            vars_per_amplicon_bam2,
-            &splice,
-            seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
-        );
-        (agg2, conc2, splice)
-    };
+            if let Some((ref mut r, _)) = seg_post_ref {
+                ensure_left_align_ref_chunks(
+                    r,
+                    &last_region.chr,
+                    &vars_per_amplicon_bam2,
+                    config,
+                    chromosomes_lengths,
+                )?;
+            } else {
+                seg_post_ref = load_amplicon_segment_postprocess_ref(
+                    segment,
+                    &vars_per_amplicon_bam2,
+                    config,
+                    chromosomes_lengths,
+                )?;
+            }
+            let (agg1, conc1) =
+                crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
+                    config,
+                    segment,
+                    vars_per_amplicon_bam1,
+                    &splice,
+                    seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                );
+            let (agg2, conc2) =
+                crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
+                    config,
+                    segment,
+                    vars_per_amplicon_bam2,
+                    &splice,
+                    seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                );
+            (agg1, conc1, agg2, conc2, splice, seg_post_ref)
+        } else {
+            // 1. Run BAM1 (tumor) per amplicon (seed_max_read_length = 0), aggregate, and
+            //    drop `vars_per_amplicon_bam1` immediately before starting BAM2!
+            let (aligned1, tumor_concordance, splice1, mut seg_post_ref) = {
+                #[cfg(test)]
+                let _bam1_guard = {
+                    LIVE_BAM1_VARS_LISTS.with(|c| c.set(c.get().saturating_add(1)));
+                    Bam1VarsGuard
+                };
+                let mut vars_per_amplicon_bam1 = Vec::with_capacity(segment.len());
+                let mut splice = rustc_hash::FxHashSet::default();
+                for region in segment {
+                    let _region_guard = crate::runner::enter_worker_region(
+                        &region.chr,
+                        region.start.0,
+                        region.end.0,
+                    );
+                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
+                        bam1_bams,
+                        region,
+                        config,
+                        chromosomes_lengths,
+                        0,
+                        std::mem::take(&mut splice),
+                    )?;
+                    max_rl_per_amplicon.push(max_rl);
+                    combined_max_rl = combined_max_rl.max(max_rl);
+                    vars_per_amplicon_bam1.push(aligned);
+                    splice = next_splice;
+                }
+                let seg_post_ref = load_amplicon_segment_postprocess_ref(
+                    segment,
+                    &vars_per_amplicon_bam1,
+                    config,
+                    chromosomes_lengths,
+                )?;
+                let (agg1, conc1) =
+                    crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
+                        config,
+                        segment,
+                        vars_per_amplicon_bam1,
+                        &splice,
+                        seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                    );
+                (agg1, conc1, splice, seg_post_ref)
+            };
+
+            #[cfg(test)]
+            if config.threads <= 1 {
+                TEST_BAM1_LIVE_AT_BAM2_START
+                    .with(|c| c.set(Some(LIVE_BAM1_VARS_LISTS.with(|l| l.get()))));
+            }
+
+            // 2. Run BAM2 (normal) per amplicon seeded with BAM1's `max_rl_per_amplicon[i]`
+            //    (`AGENTS.md §8`, `MHH-Bioinformatics-Hematology/vardictcpp#1`), aggregate,
+            //    and drop `vars_per_amplicon_bam2` immediately!
+            let (aligned2, normal_concordance, splice) = {
+                let mut vars_per_amplicon_bam2 = Vec::with_capacity(segment.len());
+                let mut splice = splice1;
+                for (idx, region) in segment.iter().enumerate() {
+                    let _region_guard = crate::runner::enter_worker_region(
+                        &region.chr,
+                        region.start.0,
+                        region.end.0,
+                    );
+                    let seed_rl = max_rl_per_amplicon.get(idx).copied().unwrap_or(0);
+                    let (aligned, next_splice, max_rl) = process_amplicon_region_bams(
+                        bam2_bams,
+                        region,
+                        config,
+                        chromosomes_lengths,
+                        seed_rl,
+                        std::mem::take(&mut splice),
+                    )?;
+                    combined_max_rl = combined_max_rl.max(max_rl);
+                    vars_per_amplicon_bam2.push(aligned);
+                    splice = next_splice;
+                }
+                if let Some((ref mut r, _)) = seg_post_ref {
+                    ensure_left_align_ref_chunks(
+                        r,
+                        &last_region.chr,
+                        &vars_per_amplicon_bam2,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                } else {
+                    seg_post_ref = load_amplicon_segment_postprocess_ref(
+                        segment,
+                        &vars_per_amplicon_bam2,
+                        config,
+                        chromosomes_lengths,
+                    )?;
+                }
+                let (agg2, conc2) =
+                    crate::postprocess::amplicon::aggregate_sample_amplicon_vars_with_ref(
+                        config,
+                        segment,
+                        vars_per_amplicon_bam2,
+                        &splice,
+                        seg_post_ref.as_ref().map(|(r, len)| (r, *len)),
+                    );
+                (agg2, conc2, splice)
+            };
+            (
+                aligned1,
+                tumor_concordance,
+                aligned2,
+                normal_concordance,
+                splice,
+                seg_post_ref,
+            )
+        };
 
     // 3. Build segment-bounding `Region` (`min(insert_start)..=max(insert_end)`) and
     //    amplicon-aware `PositionPipelineFn` for `combineAnalysis`.
@@ -14652,14 +15133,15 @@ mod tests {
         // 3. Specific compatibility guard still fires on SvMode::Local when compat != COMPAT_OFF.
         let err_v13 = resolve_effective_config(&crate::config::Config {
             compat: COMPAT_V1_3,
-            ..base_local
+            ..base_local.clone()
         })
         .expect_err("compat=v1.3 + --sv=local must fail");
         assert!(
             matches!(err_v13, VardictError::Unsupported(ref m) if m.contains("requires --compat=off"))
         );
 
-        // 4. align_local_sv_tile_bounds snaps split-tile bounds outward to parent 1024-bp grid.
+        // 4. align_local_sv_tile_bounds snaps split-tile bounds outward to parent 1024-bp grid
+        //    padded by DEFAULT_WINDOW_HALO_BP (128 bp) while preserving parent grid alignment.
         assert_eq!(
             align_local_sv_tile_bounds(
                 crate::types::Pos1(97_001),
@@ -14667,7 +15149,7 @@ mod tests {
                 Some(crate::types::Pos1(1)),
                 Some(crate::types::Pos1(200_000)),
             ),
-            (crate::types::Pos1(96_257), crate::types::Pos1(200_000))
+            (crate::types::Pos1(95_233), crate::types::Pos1(200_000))
         );
         assert_eq!(
             align_local_sv_tile_bounds(
@@ -14676,7 +15158,38 @@ mod tests {
                 Some(crate::types::Pos1(1)),
                 Some(crate::types::Pos1(200_000)),
             ),
-            (crate::types::Pos1(1), crate::types::Pos1(103_424))
+            (crate::types::Pos1(1), crate::types::Pos1(103_552))
+        );
+
+        // 5. resolve_effective_config rejects --tile-size exceeding MAX_LOGICAL_WINDOWS capacity
+        //    upfront when sv_mode.is_new_engine() (while leaving Legacy/Off untouched up to MAX_TILE_SIZE).
+        let max_local_ts = crate::sv_collect::MAX_LOGICAL_WINDOWS
+            * crate::sv_collect::DEFAULT_WINDOW_SIZE_BP
+            - 2 * base_local.tile_halo_bp()
+            - crate::sv_collect::DEFAULT_WINDOW_SIZE_BP;
+        assert!(
+            resolve_effective_config(&crate::config::Config {
+                tile_size: Some(max_local_ts),
+                ..base_local.clone()
+            })
+            .is_ok(),
+            "exact max_local_ts ({max_local_ts}) must resolve"
+        );
+        let err_ts = resolve_effective_config(&crate::config::Config {
+            tile_size: Some(max_local_ts + 1),
+            ..base_local.clone()
+        })
+        .expect_err("max_local_ts + 1 must fail in resolve_effective_config");
+        assert!(matches!(err_ts, VardictError::Parse(ref m) if m.contains("--tile-size")));
+
+        assert!(
+            resolve_effective_config(&crate::config::Config {
+                sv_mode: SvMode::Off,
+                tile_size: Some(50_000_000),
+                ..base_local
+            })
+            .is_ok(),
+            "--sv=off must keep accepting --tile-size up to MAX_TILE_SIZE"
         );
     }
 

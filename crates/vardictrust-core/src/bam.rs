@@ -5087,6 +5087,14 @@ impl BamPreFilter {
         self.allow_placed_oea
     }
 
+    /// Clears `min_mapq` (`None`) on `self` while preserving flag and sequence predicates.
+    #[inline]
+    #[must_use]
+    pub const fn without_min_mapq(mut self) -> Self {
+        self.min_mapq = None;
+        self
+    }
+
     #[inline]
     fn matches_fields(
         &self,
@@ -20011,6 +20019,7 @@ pub(crate) mod tests {
                 .set_cigar(Cigar::from(vec![Op::new(Kind::Match, WT_SEQ.len())]))
                 .set_sequence(Sequence::from(WT_SEQ.to_vec()))
                 .set_quality_scores(to_raw_q(WT_QUAL_ASCII))
+                .set_data(nm0_data())
                 .build(),
             RecordBuf::builder()
                 .set_name("SRR15006484.3789326_split")
@@ -20074,8 +20083,10 @@ pub(crate) mod tests {
         };
         let pf_default = BamPreFilter::from_config(&cfg_q10);
         let pf_oea = pf_default.with_allow_placed_oea(true);
+        let pf_sv_raw = pf_default.without_min_mapq().with_allow_placed_oea(true);
         assert!(!pf_default.allow_placed_oea());
         assert!(pf_oea.allow_placed_oea());
+        assert!(pf_sv_raw.allow_placed_oea());
 
         // Empty-window feeds preserve `allow_placed_oea` flag symmetrically.
         let empty_bam_feed = query_region_iter_with_prefilter(
@@ -20109,6 +20120,43 @@ pub(crate) mod tests {
             b"SRR15006484.4704274_oea_r2_noqual",
             b"SRR15006484.3789326_split",
         ];
+        let expected_sv_raw_names: Vec<&[u8]> = vec![
+            b"SRR15006418.10213772_anchor",
+            b"SRR15006484.3789326_oea_r1",
+            b"SRR15006484.4704274_oea_r2_noqual",
+            b"rej_mapped_mq0",
+            b"SRR15006484.3789326_split",
+        ];
+        let bam_sv_raw: Vec<SamRecord> = query_region_iter_with_prefilter(
+            &bam_path,
+            "chr13",
+            Pos0(200),
+            Pos0(400),
+            &cfg_q10,
+            pf_sv_raw,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        let cram_sv_raw: Vec<SamRecord> = query_region_iter_with_prefilter(
+            &cram_path,
+            "chr13",
+            Pos0(200),
+            Pos0(400),
+            &cfg_q10,
+            pf_sv_raw,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(
+            bam_sv_raw
+                .iter()
+                .map(|r| r.name.as_slice())
+                .collect::<Vec<_>>(),
+            expected_sv_raw_names
+        );
+        assert_eq!(cram_sv_raw, bam_sv_raw);
 
         // BAM default (`allow_placed_oea == false`) vs opt-in (`allow_placed_oea == true`):
         let bam_default: Vec<SamRecord> = query_region_iter_with_prefilter(

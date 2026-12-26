@@ -2207,8 +2207,16 @@ fn print_variations_from_first_sample_inner_with_ref(
 
                 // combineAnalysis gate (:193-197): not SNV, description longer than 10
                 // or matching MINUS_NUM_NUM (-\d\d), low pos coverage, and not an SV
-                // ('<') → re-run the pipeline on both BAMs combined
-                if vref.var_type != SNV
+                // ('<') → re-run the pipeline on both BAMs combined.
+                // Under `--sv=local|graph|full`, SVs already jointly colored-scored by
+                // `run_local_sv_somatic` (`Vars.sv` / `Variant.sv` non-empty) bypass
+                // single-pass `combine_analysis` so low-VD somatic SVs are never dropped
+                // when combined Tumor+Normal AF dips below `config.freq`.
+                let local_sv_scored = config.sv_mode.is_new_engine()
+                    && !config.no_sv
+                    && (!sv1_cow.is_empty() || !vref.sv.is_empty());
+                if !local_sv_scored
+                    && vref.var_type != SNV
                     && (nt.len() > 10 || minus_num_num_find(nt))
                     && i64::from(vref.pos_coverage) < i64::from(config.min_reads) + 3
                     && !nt.contains('<')
@@ -2403,8 +2411,12 @@ fn print_variations_from_second_sample(
 
         // combineAnalysis gate (:301-302): low normal coverage, not an SV, long
         // description or a -\d\d pattern (MINUS_NUM_NUM, Patterns.java:18)
+        let local_sv_scored = config.sv_mode.is_new_engine()
+            && !config.no_sv
+            && (!sv2_cow.is_empty() || !v2var.sv.is_empty());
         let description = &v2var.description;
-        let should_combine = i64::from(v2var.pos_coverage) < i64::from(config.min_reads) + 3
+        let should_combine = !local_sv_scored
+            && i64::from(v2var.pos_coverage) < i64::from(config.min_reads) + 3
             && !description.contains('<')
             && (description.len() > 10 || minus_num_num_find(description));
         let mut type_str: &'static str = STRONG_LOH;

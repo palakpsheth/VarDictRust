@@ -5722,7 +5722,7 @@ pub fn realign_indels(
     config: &crate::config::Config,
     var_data: &mut crate::variations::VariationData,
 ) {
-    let use_new_sv_engine = config.sv_mode.is_new_engine();
+    let use_new_sv_engine = config.sv_mode.is_new_engine() && !config.no_sv;
 
     if !config.no_sv && !use_new_sv_engine {
         crate::sv::filter_all_sv_structures_with_config(var_data, config);
