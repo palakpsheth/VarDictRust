@@ -3132,6 +3132,8 @@ impl IndexedSamReader {
                         hint_contig,
                         pinned_slot,
                         interval,
+                        prefilter: BamPreFilter::none(),
+                        allow_placed_oea: false,
                         container_offsets: container_offsets.into_iter(),
                         current_block: None,
                         decode_methylation: false,
@@ -4971,6 +4973,39 @@ fn bam_alignment_end(
     Some(checked_alignment_end(start, span))
 }
 
+/// Maximum sequence length (`2,048 bp`) permitted for an opt-in placed one-end-anchored (OEA)
+/// read bypassing `flag_mask` and `min_mapq` when `allow_placed_oea` is enabled.
+pub const MAX_PLACED_OEA_SEQ_LEN: usize = 2_048;
+
+/// Returns `true` iff `flags` encodes a primary, non-duplicate, non-QC-fail paired-end
+/// unmapped read whose mate is mapped:
+/// `(flags & 0x1) != 0 && (flags & 0x4) != 0 && (flags & (0x8 | 0x700)) == 0`.
+#[inline]
+#[must_use]
+pub const fn is_placed_oea_flags(flags: u16) -> bool {
+    (flags & 0x1) != 0 && (flags & 0x4) != 0 && (flags & (0x8 | 0x700)) == 0
+}
+
+#[inline]
+const fn is_valid_placed_oea_core(
+    flags: u16,
+    is_placed_on_ref: bool,
+    pos_1based: Option<usize>,
+    seq_len: usize,
+    seq_is_star: bool,
+) -> bool {
+    if !is_placed_oea_flags(flags) || !is_placed_on_ref || seq_is_star {
+        return false;
+    }
+    if seq_len == 0 || seq_len > MAX_PLACED_OEA_SEQ_LEN {
+        return false;
+    }
+    match pos_1based {
+        Some(pos) => pos >= 1 && pos <= (i32::MAX as usize),
+        None => false,
+    }
+}
+
 /// Raw undecoded `noodles::bam::Record` header pre-filter evaluated before
 /// materializing `cigar_scratch` or decoding 4-bit `SEQ`, `QUAL`, `QNAME`, and
 /// auxiliary tag blocks in [`BamFeed`].
@@ -4997,6 +5032,7 @@ pub struct BamPreFilter {
     flag_mask: u16,
     min_mapq: Option<u32>,
     reject_empty_seq: bool,
+    allow_placed_oea: bool,
 }
 
 impl BamPreFilter {
@@ -5009,11 +5045,13 @@ impl BamPreFilter {
             flag_mask: 0,
             min_mapq: None,
             reject_empty_seq: false,
+            allow_placed_oea: false,
         }
     }
 
     /// Constructs a raw BAM header pre-filter matching the stateless pre-`total_reads`
-    /// checks of [`RecordPreprocessor::preprocess_record`] for `config`.
+    /// checks of [`RecordPreprocessor::preprocess_record`] for `config`
+    /// (`allow_placed_oea` defaults strictly to `false`).
     #[inline]
     pub fn from_config(config: &crate::config::Config) -> Self {
         let mut flag_mask = (config.flag_filter & 0xFFFF) as u16;
@@ -5024,26 +5062,130 @@ impl BamPreFilter {
             flag_mask,
             min_mapq: config.map_qual,
             reject_empty_seq: true,
+            allow_placed_oea: false,
         }
+    }
+
+    /// Returns a copy of `self` with opt-in placed-OEA pass-through set to `allow_placed_oea`.
+    #[inline]
+    #[must_use]
+    pub const fn with_allow_placed_oea(mut self, allow_placed_oea: bool) -> Self {
+        self.allow_placed_oea = allow_placed_oea;
+        self
+    }
+
+    /// Returns `true` when opt-in placed-OEA pass-through is enabled on `self`.
+    #[inline]
+    #[must_use]
+    pub const fn allow_placed_oea(&self) -> bool {
+        self.allow_placed_oea
     }
 
     /// Evaluates raw `noodles::bam::Record` `FLAG`, `MAPQ`, and `l_seq` fields
     /// (`SAM/BAM v1.6 §4.2`) before sequence/quality/auxiliary tag decoding.
+    ///
+    /// When `allow_placed_oea == true`, placed OEA reads (`is_placed_oea_flags`,
+    /// non-empty `SEQ`, `seq.len() <= MAX_PLACED_OEA_SEQ_LEN`, `1 <= pos <= i32::MAX`)
+    /// bypass `flag_mask` and `min_mapq`; when `false`, behavior is unchanged.
     #[inline]
     pub fn matches(&self, record: &noodles::bam::Record) -> bool {
         let flags = record.flags().bits();
-        if self.flag_mask != 0 && (flags & self.flag_mask) != 0 {
-            return false;
-        }
-        if let Some(min_mapq) = self.min_mapq {
-            let eff_mapq = record
-                .mapping_quality()
-                .map_or(255u32, |m| u32::from(m.get()));
-            if eff_mapq < min_mapq {
+        let seq_len = record.sequence().len();
+        let oea_bypass = self.allow_placed_oea
+            && is_placed_oea_flags(flags)
+            && is_valid_placed_oea_core(
+                flags,
+                matches!(record.reference_sequence_id(), Some(Ok(_))),
+                match record.alignment_start() {
+                    Some(Ok(pos)) => Some(usize::from(pos)),
+                    _ => None,
+                },
+                seq_len,
+                false,
+            );
+        if !oea_bypass {
+            if self.flag_mask != 0 && (flags & self.flag_mask) != 0 {
                 return false;
             }
+            if let Some(min_mapq) = self.min_mapq {
+                let eff_mapq = record
+                    .mapping_quality()
+                    .map_or(255u32, |m| u32::from(m.get()));
+                if eff_mapq < min_mapq {
+                    return false;
+                }
+            }
         }
-        if self.reject_empty_seq && record.sequence().is_empty() {
+        if self.reject_empty_seq && seq_len == 0 {
+            return false;
+        }
+        true
+    }
+
+    /// Evaluates `self` on a decoded [`SamRecord`], applying the identical placed-OEA
+    /// `flag_mask`/`min_mapq` bypass when `allow_placed_oea == true`.
+    #[inline]
+    #[must_use]
+    pub fn matches_sam(&self, record: &SamRecord) -> bool {
+        let flags = record.flags;
+        let seq_is_star = record.sequence.as_slice() == b"*";
+        let oea_bypass = self.allow_placed_oea
+            && is_placed_oea_flags(flags)
+            && is_valid_placed_oea_core(
+                flags,
+                record
+                    .reference_name
+                    .as_deref()
+                    .is_some_and(|r| !r.is_empty() && r != "*"),
+                record.alignment_start.map(|p| p.0 as usize),
+                record.sequence.len(),
+                seq_is_star,
+            );
+        if !oea_bypass {
+            if self.flag_mask != 0 && (flags & self.flag_mask) != 0 {
+                return false;
+            }
+            if let Some(min_mapq) = self.min_mapq {
+                let eff_mapq = u32::from(record.mapping_quality.unwrap_or(255));
+                if eff_mapq < min_mapq {
+                    return false;
+                }
+            }
+        }
+        if self.reject_empty_seq && (record.sequence.is_empty() || seq_is_star) {
+            return false;
+        }
+        true
+    }
+
+    /// Evaluates `self` on a [`CachedCramRecord`] at [`CramFeed`] yield time so shared
+    /// [`CRAM_CONTAINER_CACHE`] blocks remain format-neutral and never leak placed OEA
+    /// reads across concurrent or subsequent non-OEA callers.
+    #[inline]
+    fn matches_cached_cram(&self, record: &CachedCramRecord, allow_placed_oea: bool) -> bool {
+        let flags = record.sam.flags;
+        let seq_is_star = record.sam.sequence.as_slice() == b"*";
+        let oea_bypass = (self.allow_placed_oea || allow_placed_oea)
+            && is_placed_oea_flags(flags)
+            && is_valid_placed_oea_core(
+                flags,
+                record.reference_sequence_id.is_some(),
+                record.alignment_start.map(usize::from),
+                record.sam.sequence.len(),
+                seq_is_star,
+            );
+        if !oea_bypass {
+            if self.flag_mask != 0 && (flags & self.flag_mask) != 0 {
+                return false;
+            }
+            if let Some(min_mapq) = self.min_mapq {
+                let eff_mapq = u32::from(record.sam.mapping_quality.unwrap_or(255));
+                if eff_mapq < min_mapq {
+                    return false;
+                }
+            }
+        }
+        if self.reject_empty_seq && (record.sam.sequence.is_empty() || seq_is_star) {
             return false;
         }
         true
@@ -5329,6 +5471,13 @@ impl BamFeedInner {
 }
 
 impl BamFeed {
+    /// Returns `true` when opt-in placed-OEA pass-through is enabled on this feed.
+    #[inline]
+    #[must_use]
+    pub const fn allow_placed_oea(&self) -> bool {
+        self.inner.prefilter.allow_placed_oea()
+    }
+
     /// Streaming hot path: refill `out` with the next record (`Ok(false)` at
     /// end). Identical `Err` semantics to collecting the `Iterator`.
     pub fn next_into(&mut self, out: &mut SamRecord) -> Result<bool, crate::types::VardictError> {
@@ -5342,6 +5491,7 @@ impl std::fmt::Debug for BamFeed {
             .field("path", &self.inner.meta.path)
             .field("reference_sequence_id", &self.inner.reference_sequence_id)
             .field("interval", &self.inner.interval)
+            .field("allow_placed_oea", &self.allow_placed_oea())
             .finish_non_exhaustive()
     }
 }
@@ -9315,6 +9465,7 @@ impl std::fmt::Debug for CramFeed {
             .field("path", &self.inner.path)
             .field("reference_sequence_id", &self.inner.reference_sequence_id)
             .field("interval", &self.inner.interval)
+            .field("allow_placed_oea", &self.allow_placed_oea())
             .finish_non_exhaustive()
     }
 }
@@ -9326,6 +9477,8 @@ struct CramFeedInner {
     hint_contig: Vec<u8>,
     pinned_slot: Option<std::sync::Arc<ContigSlot>>,
     interval: noodles::core::region::Interval,
+    prefilter: BamPreFilter,
+    allow_placed_oea: bool,
     container_offsets: std::vec::IntoIter<u64>,
     current_block: Option<(CachedCramBlock, usize, Option<usize>)>,
     decode_methylation: bool,
@@ -9350,7 +9503,11 @@ impl CramFeedInner {
                             break;
                         }
                     }
-                    if cram_record_intersects(rec, self.reference_sequence_id, self.interval) {
+                    if cram_record_intersects(rec, self.reference_sequence_id, self.interval)
+                        && self
+                            .prefilter
+                            .matches_cached_cram(rec, self.allow_placed_oea)
+                    {
                         crate::count!(CramRecordsYielded);
                         let prev_ref_name = out.reference_name.take();
                         let prev_mate_ref_name = out.mate_reference_name.take();
@@ -9390,7 +9547,8 @@ impl CramFeedInner {
 }
 
 impl CramFeed {
-    fn empty(path: PathBuf, meta: std::sync::Arc<SharedCramMeta>) -> Self {
+    fn empty(path: PathBuf, meta: std::sync::Arc<SharedCramMeta>, prefilter: BamPreFilter) -> Self {
+        let allow_placed_oea = prefilter.allow_placed_oea();
         Self {
             inner: CramFeedInner {
                 path,
@@ -9399,12 +9557,21 @@ impl CramFeed {
                 hint_contig: Vec::new(),
                 pinned_slot: None,
                 interval: noodles::core::region::Interval::from(..),
+                prefilter,
+                allow_placed_oea,
                 container_offsets: Vec::new().into_iter(),
                 current_block: None,
                 decode_methylation: false,
             },
             sam: SamRecord::new(),
         }
+    }
+
+    /// Returns `true` when opt-in placed-OEA pass-through is enabled on this feed.
+    #[inline]
+    #[must_use]
+    pub const fn allow_placed_oea(&self) -> bool {
+        self.inner.allow_placed_oea
     }
 
     pub fn next_into(&mut self, out: &mut SamRecord) -> Result<bool, crate::types::VardictError> {
@@ -9443,6 +9610,16 @@ impl Iterator for RecordFeed {
 }
 
 impl RecordFeed {
+    /// Returns `true` when opt-in placed-OEA pass-through is enabled on this feed.
+    #[inline]
+    #[must_use]
+    pub const fn allow_placed_oea(&self) -> bool {
+        match self {
+            RecordFeed::Bam(feed) => feed.allow_placed_oea(),
+            RecordFeed::Cram(feed) => feed.allow_placed_oea(),
+        }
+    }
+
     /// Streaming hot path: refill `out` with the next record (`Ok(false)` at
     /// end). Identical `Err` semantics to collecting the `Iterator`: per-item
     /// I/O errors propagate via `Err`, never skipped.
@@ -9500,8 +9677,9 @@ pub fn query_region_iter(
 /// Streaming region query with an explicit [`BamPreFilter`] applied on raw
 /// undecoded `noodles::bam::Record` headers (`SAM/BAM v1.6 §4.2`;
 /// Zare Jousheghani, Singh & Patro 2025 `doi:10.1093/bioinformatics/btaf240`)
-/// before materializing `cigar_scratch` or decoding `SEQ`/`QUAL`/`QNAME`/aux
-/// (on CRAM paths, columnar container slices decode directly into `CramFeed`).
+/// before materializing `cigar_scratch` or decoding `SEQ`/`QUAL`/`QNAME`/aux,
+/// and symmetrically at [`CramFeed`] yield time without altering shared
+/// [`CRAM_CONTAINER_CACHE`] blocks.
 ///
 /// Callers that subsequently filter every yielded record through
 /// [`RecordPreprocessor::preprocess_record`] with the same `config` pass
@@ -9512,7 +9690,7 @@ pub fn query_region_iter(
 /// # Errors
 /// Returns [`crate::types::VardictError`] if the alignment file, index, or
 /// region specification is missing or invalid.
-pub(crate) fn query_region_iter_with_prefilter(
+pub fn query_region_iter_with_prefilter(
     bam_path: &Path,
     chr: &str,
     start: Pos0,
@@ -9529,6 +9707,7 @@ pub(crate) fn query_region_iter_with_prefilter(
             return Ok(RecordFeed::Cram(Box::new(CramFeed::empty(
                 bam_path.to_path_buf(),
                 meta,
+                prefilter,
             ))));
         }
         let region = build_noodles_region(chr, start_pos, end_pos)?;
@@ -9552,6 +9731,7 @@ pub(crate) fn query_region_iter_with_prefilter(
         } else {
             Some(meta.fasta_repo.warm_contig_slot(&hint_contig))
         };
+        let allow_placed_oea = prefilter.allow_placed_oea();
         Ok(RecordFeed::Cram(Box::new(CramFeed {
             inner: CramFeedInner {
                 path: bam_path.to_path_buf(),
@@ -9560,6 +9740,8 @@ pub(crate) fn query_region_iter_with_prefilter(
                 hint_contig,
                 pinned_slot,
                 interval,
+                prefilter,
+                allow_placed_oea,
                 container_offsets: container_offsets.into_iter(),
                 current_block: None,
                 decode_methylation: config.methylation,
@@ -19659,6 +19841,512 @@ mod tests {
                     panic!("{case_name}: expected VardictError::Io(InvalidData), got {other:?}")
                 }
             }
+        }
+    }
+
+    /// Real-data provenance:
+    /// - Reference slice `chr13:28033853-28034320` (`468 bp`, `GRCh38.d1.vd1.fa`, *FLT3* exons 14–15)
+    /// - Verbatim `C08-D3 SRR15006484` `57 bp` *FLT3*-ITD mutant reads (`SRR15006484.3789326`,
+    ///   `SRR15006484.4704274`) and `C08-D3 SRR15006418` wildtype read (`SRR15006418.10213772`)
+    ///   from `m0_itd_calr.json`.
+    ///
+    /// Verifies:
+    /// 1. `is_placed_oea_flags` truth table and `MAX_PLACED_OEA_SEQ_LEN == 2_048`;
+    /// 2. Default `allow_placed_oea == false` drops placed OEA reads symmetrically in BAM & CRAM;
+    /// 3. Opt-in `allow_placed_oea == true` passes valid placed OEA reads symmetrically in BAM & CRAM
+    ///    (bypassing `flag_mask = 0x504` and `min_mapq = 10`) while still rejecting `0x8` both-unmapped,
+    ///    unpaired `0x4`, `0x100`/`0x200`/`0x400` flagged OEA, empty/`*` `SEQ`, `seq.len() > 2_048`,
+    ///    `pos > i32::MAX`, and mapped `MAPQ < 10` reads;
+    /// 4. Shared `CRAM_CONTAINER_CACHE` blocks NEVER leak placed OEA reads to non-OEA callers
+    ///    in either query order (`decodes` unchanged on cache hit).
+    #[test]
+    fn placed_oea_opt_in_bam_and_cram_symmetry_and_zero_cache_leakage() {
+        use noodles::core::Position;
+        use noodles::sam::alignment::record::cigar::{op::Kind, Op};
+        use noodles::sam::alignment::record::{Flags, MappingQuality};
+        use noodles::sam::alignment::record_buf::{Cigar, QualityScores, RecordBuf, Sequence};
+        use noodles::sam::header::record::value::{
+            map::ReferenceSequence as RefSeqMap, Map as HeaderMap,
+        };
+
+        const FLT3_REF: &[u8] = b"GCATCTTTGTTGCTGTCCTTCCACTATACTGTACCTTTCAGCATTTTGACGGCAACCTGGATTGAGACTCCTGTTTTGCTAATTCCATAAGCTGTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAATTGCTTCAGAGATGAAATGATGAGTCAGTTAGGAATAGGCAGTTCTGCAGATAGAGGAAAGAATAATGAATTTTTACCTTTGCTTTTACCTTTTTGTACTTGTGACAAA";
+        const WT_SEQ: &[u8] = b"CCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTG";
+        const WT_QUAL_ASCII: &[u8] = b"AEEEEEEEEEEEEEEEEEEEE<EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA";
+        const ITD_SEQ_1: &[u8] = b"ACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGG";
+        const ITD_QUAL_1_ASCII: &[u8] = b"EEEEEAEEEEEEEEEEEEEAAEAEEAEEEAAAEEEEEAAE<EEEEEEE<EEEEEEEEEEEEEEEAEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA";
+        const ITD_SEQ_2: &[u8] = b"CCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAG";
+
+        assert_eq!(MAX_PLACED_OEA_SEQ_LEN, 2_048);
+        assert!(is_placed_oea_flags(0x0001 | 0x0004));
+        assert!(is_placed_oea_flags(0x0001 | 0x0004 | 0x0040 | 0x0020));
+        assert!(is_placed_oea_flags(0x0001 | 0x0004 | 0x0080 | 0x0010));
+        assert!(!is_placed_oea_flags(0x0004)); // unpaired
+        assert!(!is_placed_oea_flags(0x0001)); // mapped
+        assert!(!is_placed_oea_flags(0x0001 | 0x0004 | 0x0008)); // both unmapped
+        assert!(!is_placed_oea_flags(0x0001 | 0x0004 | 0x0100)); // secondary
+        assert!(!is_placed_oea_flags(0x0001 | 0x0004 | 0x0200)); // qcfail
+        assert!(!is_placed_oea_flags(0x0001 | 0x0004 | 0x0400)); // duplicate
+
+        assert!(!BamPreFilter::default().allow_placed_oea());
+        assert!(!BamPreFilter::none().allow_placed_oea());
+
+        let to_raw_q = |ascii: &[u8]| -> QualityScores {
+            ascii
+                .iter()
+                .map(|&b| b.saturating_sub(33))
+                .collect::<Vec<u8>>()
+                .into()
+        };
+
+        let flt3_contig_seq: Vec<u8> = FLT3_REF.repeat(6); // 2,808 bp (>= 229 + 2,049 for CRAM writer MD5 slice)
+        let rs = HeaderMap::<RefSeqMap>::builder()
+            .set_length(std::num::NonZeroUsize::new(flt3_contig_seq.len()).unwrap())
+            .build()
+            .unwrap();
+        let header = noodles::sam::Header::builder()
+            .add_reference_sequence("chr13", rs)
+            .build();
+
+        // Coordinate-sorted real reads rebased onto `FLT3_REF` (`1..=468`, offset 28_033_852):
+        // - pos 229: WT mapped anchor read (`101M`, MAPQ 60, `0x1 | 0x8 | 0x80` mate unmapped)
+        // - pos 229: Valid placed OEA R1 (`0x1 | 0x4 | 0x40` = 69, MAPQ 0, CIGAR *)
+        // - pos 229: Valid placed OEA R2 missing QUAL (`0x1 | 0x4 | 0x80` = 133, MAPQ 0, QUAL *)
+        // - pos 229: Rejected placed `0x8` both-unmapped (`0x1 | 0x4 | 0x8 | 0x40` = 77)
+        // - pos 229: Rejected unpaired `0x4` (`4`)
+        // - pos 229: Rejected duplicate OEA (`0x1 | 0x4 | 0x40 | 0x400` = 1093)
+        // - pos 229: Rejected secondary OEA (`0x1 | 0x4 | 0x40 | 0x100` = 325)
+        // - pos 229: Rejected QC-fail OEA (`0x1 | 0x4 | 0x40 | 0x200` = 581)
+        // - pos 229: Rejected empty-SEQ OEA (`l_seq == 0`)
+        // - pos 229: Rejected oversized `2,049 bp` OEA (`> MAX_PLACED_OEA_SEQ_LEN`)
+        // - pos 229: Rejected mapped `MAPQ = 0` WT read (`101M`, MAPQ 0 < 10)
+        // - pos 254: Mapped split-clipped ITD read (`77M43S`, MAPQ 60)
+        let pos_229 = Position::new(229).unwrap();
+        let pos_254 = Position::new(254).unwrap();
+        let oversized_real_seq: Vec<u8> = FLT3_REF
+            .iter()
+            .copied()
+            .cycle()
+            .take(MAX_PLACED_OEA_SEQ_LEN + 1)
+            .collect();
+        let oversized_real_qual: Vec<u8> = ITD_QUAL_1_ASCII
+            .iter()
+            .map(|&b| b.saturating_sub(33))
+            .cycle()
+            .take(MAX_PLACED_OEA_SEQ_LEN + 1)
+            .collect();
+
+        let mk_oea = |name: &str, flags_u16: u16, seq: &[u8], q: QualityScores| -> RecordBuf {
+            let mut b = RecordBuf::builder()
+                .set_name(name)
+                .set_flags(Flags::from(flags_u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_229)
+                .set_mapping_quality(MappingQuality::new(0).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::default());
+            if !seq.is_empty() {
+                b = b.set_sequence(Sequence::from(seq.to_vec()));
+            }
+            if !q.as_ref().is_empty() {
+                b = b.set_quality_scores(q);
+            }
+            b.build()
+        };
+
+        use noodles::sam::alignment::record::data::field::Tag;
+        use noodles::sam::alignment::record_buf::data::field::Value as DataValue;
+        use noodles::sam::alignment::record_buf::Data;
+
+        let nm0_data = || -> Data {
+            [(Tag::EDIT_DISTANCE, DataValue::from(0i32))]
+                .into_iter()
+                .collect()
+        };
+
+        let recs = vec![
+            RecordBuf::builder()
+                .set_name("SRR15006418.10213772_anchor")
+                .set_flags(Flags::from(0x0001 | 0x0008 | 0x0080 | 0x0010))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_229)
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, WT_SEQ.len())]))
+                .set_sequence(Sequence::from(WT_SEQ.to_vec()))
+                .set_quality_scores(to_raw_q(WT_QUAL_ASCII))
+                .set_data(nm0_data())
+                .build(),
+            mk_oea(
+                "SRR15006484.3789326_oea_r1",
+                0x0001 | 0x0004 | 0x0040,
+                ITD_SEQ_1,
+                to_raw_q(ITD_QUAL_1_ASCII),
+            ),
+            mk_oea(
+                "SRR15006484.4704274_oea_r2_noqual",
+                0x0001 | 0x0004 | 0x0080,
+                ITD_SEQ_2,
+                QualityScores::default(),
+            ),
+            mk_oea(
+                "rej_both_unmapped_0x8",
+                0x0001 | 0x0004 | 0x0008 | 0x0040,
+                ITD_SEQ_1,
+                to_raw_q(ITD_QUAL_1_ASCII),
+            ),
+            mk_oea(
+                "rej_unpaired_0x4",
+                0x0004,
+                ITD_SEQ_1,
+                to_raw_q(ITD_QUAL_1_ASCII),
+            ),
+            mk_oea(
+                "rej_dup_0x400",
+                0x0001 | 0x0004 | 0x0040 | 0x0400,
+                ITD_SEQ_1,
+                to_raw_q(ITD_QUAL_1_ASCII),
+            ),
+            mk_oea(
+                "rej_sec_0x100",
+                0x0001 | 0x0004 | 0x0040 | 0x0100,
+                ITD_SEQ_1,
+                to_raw_q(ITD_QUAL_1_ASCII),
+            ),
+            mk_oea(
+                "rej_qcfail_0x200",
+                0x0001 | 0x0004 | 0x0040 | 0x0200,
+                ITD_SEQ_1,
+                to_raw_q(ITD_QUAL_1_ASCII),
+            ),
+            mk_oea(
+                "rej_empty_seq",
+                0x0001 | 0x0004 | 0x0040,
+                b"",
+                QualityScores::default(),
+            ),
+            mk_oea(
+                "rej_oversized_2049",
+                0x0001 | 0x0004 | 0x0040,
+                &oversized_real_seq,
+                oversized_real_qual.into(),
+            ),
+            RecordBuf::builder()
+                .set_name("rej_mapped_mq0")
+                .set_flags(Flags::from(0x0001 | 0x0002 | 0x0040))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_229)
+                .set_mapping_quality(MappingQuality::new(0).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::from(vec![Op::new(Kind::Match, WT_SEQ.len())]))
+                .set_sequence(Sequence::from(WT_SEQ.to_vec()))
+                .set_quality_scores(to_raw_q(WT_QUAL_ASCII))
+                .build(),
+            RecordBuf::builder()
+                .set_name("SRR15006484.3789326_split")
+                .set_flags(Flags::from(83u16))
+                .set_reference_sequence_id(0)
+                .set_alignment_start(pos_254)
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_mate_reference_sequence_id(0)
+                .set_mate_alignment_start(pos_229)
+                .set_cigar(Cigar::from(vec![
+                    Op::new(Kind::Match, 77),
+                    Op::new(Kind::SoftClip, 43),
+                ]))
+                .set_sequence(Sequence::from(ITD_SEQ_1.to_vec()))
+                .set_quality_scores(to_raw_q(ITD_QUAL_1_ASCII))
+                .set_data(nm0_data())
+                .build(),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ref_fa, bam_path, cram_path) = write_indexed_bam_and_cram_from_bufs(
+            dir.path(),
+            "flt3_oea",
+            "chr13",
+            &flt3_contig_seq,
+            &header,
+            &recs,
+        );
+        // `noodles-cram 0.103` writer requires explicit CRAM v3.0 §10.6 `0xFF` bytes in `QS`
+        // when `read_length > 0` and `QUAL = *` (`QUALITY_SCORES_ARE_STORED_AS_ARRAY`), which
+        // the CRAM reader decodes back to empty `quality_scores` matching BAM `0xFF`.
+        {
+            use noodles::sam::alignment::io::Write as _;
+            let mut cram_recs = recs.clone();
+            *cram_recs[2].quality_scores_mut() = vec![0xff; ITD_SEQ_2.len()].into();
+            let ref_fai = ref_fa.with_extension("fa.fai");
+            let fasta_reader = noodles::fasta::io::IndexedReader::new(
+                std::io::BufReader::new(std::fs::File::open(&ref_fa).unwrap()),
+                noodles::fasta::fai::fs::read(&ref_fai).unwrap(),
+            );
+            let repo = noodles::fasta::Repository::new(
+                noodles::fasta::repository::adapters::IndexedReader::new(fasta_reader),
+            );
+            let mut cw = noodles::cram::io::writer::Builder::default()
+                .set_reference_sequence_repository(repo)
+                .build_from_path(&cram_path)
+                .unwrap();
+            cw.write_alignment_header(&header).unwrap();
+            for rec in &cram_recs {
+                cw.write_alignment_record(&header, rec).unwrap();
+            }
+            cw.try_finish(&header).unwrap();
+            let crai = noodles::cram::fs::index(&cram_path).unwrap();
+            noodles::cram::crai::fs::write(cram_path.with_extension("cram.crai"), &crai).unwrap();
+        }
+
+        let cfg_q10 = Config {
+            reference: ref_fa.to_string_lossy().into_owned(),
+            map_qual: Some(10),
+            ..Config::default()
+        };
+        let pf_default = BamPreFilter::from_config(&cfg_q10);
+        let pf_oea = pf_default.with_allow_placed_oea(true);
+        assert!(!pf_default.allow_placed_oea());
+        assert!(pf_oea.allow_placed_oea());
+
+        // Empty-window feeds preserve `allow_placed_oea` flag symmetrically.
+        let empty_bam_feed = query_region_iter_with_prefilter(
+            &bam_path,
+            "chr13",
+            Pos0(300),
+            Pos0(100),
+            &cfg_q10,
+            pf_oea,
+        )
+        .unwrap();
+        let empty_cram_feed = query_region_iter_with_prefilter(
+            &cram_path,
+            "chr13",
+            Pos0(300),
+            Pos0(100),
+            &cfg_q10,
+            pf_oea,
+        )
+        .unwrap();
+        assert!(empty_bam_feed.allow_placed_oea());
+        assert!(empty_cram_feed.allow_placed_oea());
+        assert!(format!("{empty_bam_feed:?}").contains("allow_placed_oea: true"));
+        assert!(format!("{empty_cram_feed:?}").contains("allow_placed_oea: true"));
+
+        let expected_default_names: Vec<&[u8]> =
+            vec![b"SRR15006418.10213772_anchor", b"SRR15006484.3789326_split"];
+        let expected_oea_names: Vec<&[u8]> = vec![
+            b"SRR15006418.10213772_anchor",
+            b"SRR15006484.3789326_oea_r1",
+            b"SRR15006484.4704274_oea_r2_noqual",
+            b"SRR15006484.3789326_split",
+        ];
+
+        // BAM default (`allow_placed_oea == false`) vs opt-in (`allow_placed_oea == true`):
+        let bam_default: Vec<SamRecord> = query_region_iter_with_prefilter(
+            &bam_path,
+            "chr13",
+            Pos0(200),
+            Pos0(400),
+            &cfg_q10,
+            pf_default,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(
+            bam_default
+                .iter()
+                .map(|r| r.name.as_slice())
+                .collect::<Vec<_>>(),
+            expected_default_names
+        );
+
+        let bam_oea: Vec<SamRecord> = query_region_iter_with_prefilter(
+            &bam_path,
+            "chr13",
+            Pos0(200),
+            Pos0(400),
+            &cfg_q10,
+            pf_oea,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(
+            bam_oea
+                .iter()
+                .map(|r| r.name.as_slice())
+                .collect::<Vec<_>>(),
+            expected_oea_names
+        );
+
+        // Verify `matches_sam` parity + `pos > i32::MAX` and `SEQ = "*"` rejection:
+        for r in &bam_oea {
+            assert!(pf_oea.matches_sam(r));
+        }
+        let mut oea_past_i32 = bam_oea[1].clone();
+        oea_past_i32.alignment_start = Some(Pos1((i32::MAX as u32) + 1));
+        assert!(!pf_oea.matches_sam(&oea_past_i32));
+        let mut oea_star_seq = bam_oea[1].clone();
+        oea_star_seq.sequence = b"*".to_vec();
+        assert!(!pf_oea.matches_sam(&oea_star_seq));
+        let mut oea_unplaced = bam_oea[1].clone();
+        oea_unplaced.reference_name = None;
+        assert!(!pf_oea.matches_sam(&oea_unplaced));
+
+        // Raw BAM record with 0-based `pos == i32::MAX` (1-based `2_147_483_648 > i32::MAX`)
+        // MUST be rejected by `BamPreFilter::matches` even when `allow_placed_oea == true`:
+        {
+            let qname = b"oea_pos_overflow\0";
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&0i32.to_le_bytes()); // ref_id = 0
+            raw.extend_from_slice(&i32::MAX.to_le_bytes()); // 0-based i32::MAX -> 1-based i32::MAX + 1
+            let bin_mq_nl: u32 = (qname.len() as u32) | (4680u32 << 16); // MAPQ = 0
+            raw.extend_from_slice(&bin_mq_nl.to_le_bytes());
+            let flag_nc: u32 = (0x0045u32) << 16; // n_cigar_op = 0, FLAG = 0x45 placed OEA
+            raw.extend_from_slice(&flag_nc.to_le_bytes());
+            raw.extend_from_slice(&4i32.to_le_bytes()); // l_seq = 4
+            raw.extend_from_slice(&0i32.to_le_bytes());
+            raw.extend_from_slice(&228i32.to_le_bytes());
+            raw.extend_from_slice(&0i32.to_le_bytes());
+            raw.extend_from_slice(qname);
+            raw.extend_from_slice(&[0x12, 0x48]); // "ACGT"
+            raw.extend_from_slice(&[36, 36, 36, 36]);
+
+            let mut cur = std::io::Cursor::new({
+                let mut framed = (raw.len() as u32).to_le_bytes().to_vec();
+                framed.extend_from_slice(&raw);
+                framed
+            });
+            let mut rdr = noodles::bam::io::Reader::from(&mut cur);
+            let mut bam_rec = noodles::bam::Record::default();
+            assert!(rdr.read_record(&mut bam_rec).unwrap() > 0);
+            assert!(!pf_oea.matches(&bam_rec));
+        }
+
+        // CRAM symmetry + `CRAM_CONTAINER_CACHE` zero-leakage proof across BOTH query orders:
+        NEXT_BAM_META_ID.fetch_max(TEST_META_ID_BASE, std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let _ = CRAM_META_TLS.try_with(|tls| {
+                if let Ok(mut slots) = tls.try_borrow_mut() {
+                    *slots = [None, None];
+                }
+            });
+            let _ = CRAM_LAST_CONTAINER_TLS.try_with(|tls| {
+                if let Ok(mut slots) = tls.try_borrow_mut() {
+                    *slots = [None, None];
+                }
+            });
+            let ep0 = BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            let meta = acquire_cram_meta(&cram_path, &cfg_q10).unwrap();
+            if BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != ep0 {
+                continue;
+            }
+            let evict_meta_entries = || {
+                let _ = CRAM_LAST_CONTAINER_TLS.try_with(|tls| {
+                    if let Ok(mut slots) = tls.try_borrow_mut() {
+                        *slots = [None, None];
+                    }
+                });
+                for shard_mutex in cram_container_cache_shards() {
+                    let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    let keys: Vec<(u64, u64)> = shard
+                        .lru
+                        .entries
+                        .iter()
+                        .filter_map(|((mid, off), _)| (*mid == meta.id).then_some((*mid, *off)))
+                        .collect();
+                    for k in keys {
+                        shard.remove_key(k);
+                    }
+                }
+            };
+
+            // Order A: OEA caller populates CRAM_CONTAINER_CACHE first -> non-OEA caller hits cache
+            // and MUST receive ZERO OEA reads!
+            evict_meta_entries();
+            let d0 = meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
+            let cram_oea_first: Vec<SamRecord> = query_region_iter_with_prefilter(
+                &cram_path,
+                "chr13",
+                Pos0(200),
+                Pos0(400),
+                &cfg_q10,
+                pf_oea,
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            let d1 = meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
+            let cram_default_after_oea: Vec<SamRecord> = query_region_iter_with_prefilter(
+                &cram_path,
+                "chr13",
+                Pos0(200),
+                Pos0(400),
+                &cfg_q10,
+                pf_default,
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            let d2 = meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
+            if BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != ep0 {
+                continue;
+            }
+            assert!(d1 > d0, "cold OEA CRAM query must decode container");
+            assert_eq!(
+                d2, d1,
+                "subsequent non-OEA CRAM query must hit CRAM_CONTAINER_CACHE"
+            );
+            assert_eq!(
+                cram_oea_first, bam_oea,
+                "BAM and CRAM opt-in OEA outputs must match"
+            );
+            assert_eq!(
+                cram_default_after_oea, bam_default,
+                "CRAM_CONTAINER_CACHE must never leak placed OEA reads to non-OEA callers"
+            );
+
+            // Order B: Non-OEA caller populates CRAM_CONTAINER_CACHE first -> OEA caller hits cache
+            // and MUST still receive all valid placed OEA reads!
+            evict_meta_entries();
+            let d3 = meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
+            let cram_default_first: Vec<SamRecord> = query_region_iter_with_prefilter(
+                &cram_path,
+                "chr13",
+                Pos0(200),
+                Pos0(400),
+                &cfg_q10,
+                pf_default,
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            let d4 = meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
+            let cram_oea_after_default: Vec<SamRecord> = query_region_iter_with_prefilter(
+                &cram_path,
+                "chr13",
+                Pos0(200),
+                Pos0(400),
+                &cfg_q10,
+                pf_oea,
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+            let d5 = meta.decodes.load(std::sync::atomic::Ordering::Relaxed);
+            if BAM_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) != ep0 {
+                continue;
+            }
+            assert!(d4 > d3, "cold non-OEA CRAM query must decode container");
+            assert_eq!(
+                d5, d4,
+                "subsequent OEA CRAM query must hit CRAM_CONTAINER_CACHE"
+            );
+            assert_eq!(cram_default_first, bam_default);
+            assert_eq!(cram_oea_after_default, bam_oea);
+            break;
         }
     }
 }
