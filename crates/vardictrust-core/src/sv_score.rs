@@ -1248,16 +1248,17 @@ fn read_fits_score_caps(read_len: usize, max_hap_len: usize, config: &SvScoreCon
 }
 
 #[inline]
-fn mapped_read_overlaps_window(read: &ScoreRead<'_>, hap_window: Option<(Pos1, Pos1)>) -> bool {
+fn mapped_read_contained_in_window(read: &ScoreRead<'_>, hap_window: Option<(Pos1, Pos1)>) -> bool {
     if read.is_placed_oea {
         return true;
     }
     if let (Some((win_start, win_end)), Some(r_start), Some(r_end)) =
         (hap_window, read.pos, read.end_pos)
     {
-        if r_start.0 == 0 || r_end.0 < r_start.0 || r_start.0 > win_end.0 || r_end.0 < win_start.0 {
-            return false;
-        }
+        return r_start.0 > 0
+            && r_end.0 >= r_start.0
+            && r_start.0 >= win_start.0
+            && r_end.0 <= win_end.0;
     }
     true
 }
@@ -1404,14 +1405,14 @@ fn build_haplotype_pair_with_cap(
         return None;
     }
 
-    // Expand effective flank to at least `alt_allele.len().saturating_sub(ref_allele.len())`
+    // Expand effective flank to `flank_bp.saturating_add(alt_allele.len().saturating_sub(ref_allele.len()))`
     // (clamped to `max_haplotype_len`) so duplicated template spans inside large tandem
-    // duplications and net insertions are never truncated out of `ref_hap`, without bloating
-    // flanks around large deletions or net-deletion VNTR replacements whose `ref_allele` is
-    // already included in `ref_hap`.
+    // duplications and net insertions retain `flank_bp` of post-template context in `ref_hap`,
+    // without bloating flanks around large deletions or net-deletion VNTR replacements whose
+    // `ref_allele` is already included in `ref_hap`.
     let max_side_flank = max_haplotype_len.saturating_sub(max_allele_len) / 2;
     let net_ins_len = alt_allele.len().saturating_sub(ref_allele.len());
-    let effective_flank = flank_bp.max(net_ins_len).min(max_side_flank);
+    let effective_flank = flank_bp.saturating_add(net_ins_len).min(max_side_flank);
 
     let left_start = off.saturating_sub(effective_flank);
     let right_end = end.saturating_add(effective_flank).min(ref_seq.len());
@@ -1449,10 +1450,10 @@ fn build_haplotype_pair_with_cap(
 /// Builds bounded `(ref_hap, alt_hap)` windows around `(event_pos, ref_allele, alt_allele)`.
 ///
 /// Expands the flanking window per side to
-/// `max_flank_bp.max(alt_allele.len().saturating_sub(ref_allele.len()))` (clamped to
-/// [`HARD_MAX_HAPLOTYPE_LEN`]) so duplicated template bases in tandem duplications and net
-/// insertions are always represented in `ref_hap`. Returns `None` on out-of-bounds coordinates,
-/// `REF` mismatch, or identical alleles.
+/// `max_flank_bp.saturating_add(alt_allele.len().saturating_sub(ref_allele.len()))` (clamped to
+/// [`HARD_MAX_HAPLOTYPE_LEN`]) so duplicated template bases plus `max_flank_bp` of flanking
+/// context in tandem duplications and net insertions are always represented in `ref_hap`.
+/// Returns `None` on out-of-bounds coordinates, `REF` mismatch, or identical alleles.
 #[must_use]
 pub fn build_haplotype_pair(
     ref_seq: &[u8],
@@ -1649,7 +1650,7 @@ fn score_reads_with_optional_window(
     let max_seen_read_len = reads
         .iter()
         .filter(|r| {
-            mapped_read_overlaps_window(r, hap_window)
+            mapped_read_contained_in_window(r, hap_window)
                 && read_fits_score_caps(r.seq.len(), max_hap, config)
         })
         .map(|r| r.seq.len())
@@ -1672,7 +1673,7 @@ fn score_reads_with_optional_window(
     let mut scores: DetailedReadScores = Vec::with_capacity(reads.len());
 
     for read in reads {
-        if !mapped_read_overlaps_window(read, hap_window)
+        if !mapped_read_contained_in_window(read, hap_window)
             || !read_fits_score_caps(read.seq.len(), max_hap, config)
         {
             scores.push(None);
@@ -1789,12 +1790,12 @@ pub(crate) fn score_event_reads_detailed(
     score_event_reads_detailed_cached(ref_seq, ref_start, event, reads, config, None)
 }
 
-/// Builds bounded `(ref_hap, alt_hap)` windows for `event` and scores overlapping `reads`.
+/// Builds bounded `(ref_hap, alt_hap)` windows for `event` and scores contained `reads`.
 ///
 /// Expands the flank window per side to
-/// `config.flank_bp.max(alt_len.saturating_sub(ref_len))` (clamped to
-/// `config.max_haplotype_len`) and skips mapped reads whose `[pos, end_pos]` span does not
-/// intersect the haplotype window.
+/// `config.flank_bp.saturating_add(alt_len.saturating_sub(ref_len))` (clamped to
+/// `config.max_haplotype_len`) and skips mapped reads whose `[pos, end_pos]` span is not
+/// contained within `[win_start, win_end]` (placed-OEA reads remain eligible).
 #[must_use]
 pub fn score_event_reads(
     ref_seq: &[u8],
@@ -2948,7 +2949,7 @@ mod tests {
             let mut scratch = SwScratch::with_capacity(config.max_read_len.min(1_024));
             let mut out = Vec::with_capacity(reads.len());
             for rd in reads {
-                if !mapped_read_overlaps_window(rd, hap_window)
+                if !mapped_read_contained_in_window(rd, hap_window)
                     || !read_fits_score_caps(rd.seq.len(), max_hap, config)
                 {
                     out.push(None);
@@ -3606,5 +3607,166 @@ mod tests {
         .expect("uncached under match_score=3");
         assert_eq!(cached_m3, uncached_m3);
         assert_ne!(cached_m3.1, cached_57.1);
+    }
+
+    /// Real-data provenance:
+    /// - Verbatim `GRCh38.d1.vd1.fa` `chr21:13096590-13097550` (`961 bp`);
+    /// - Candidate `+420 bp` insertion at `chr21:13097010` (`A -> A + 420 bp` pericentromeric
+    ///   higher-order repeat unit);
+    /// - Verbatim `HG002.GRCh38.2x250.bam` `250M NM:i:0` pure-reference reads overhanging the
+    ///   duplicated template end (`13097430`) and/or the `961 bp` reference window boundary
+    ///   (`pos=13097212`, `13097244`, `13097277`, `13097311`, `13097350`), plus a left-boundary
+    ///   overhanging read (`pos=13096400`, `250M NM:i:1`).
+    ///
+    /// Regression for Wave D3b:
+    /// 1. `effective_flank = flank_bp.saturating_add(net_ins_len).min(max_side_flank)` expands
+    ///    `ref_hap` past `pos + net_ins_len` (`13097430`) by `+flank_bp` so pure-reference reads
+    ///    starting inside the duplicated unit (`pos=13097212`, `13097244`, `13097277`) are not
+    ///    artificially truncated on `ref_hap`;
+    /// 2. `mapped_read_contained_in_window` skips mapped reads overhanging `[win_start, win_end]`
+    ///    (`pos=13096400..13096649`, `pos=13097311..13097560`, `pos=13097350..13097599`), while
+    ///    still scoring placed-OEA reads and contained breakpoint-crossing reads (`Alt`).
+    #[test]
+    fn hg002_chr21_13097010_overhanging_pure_ref_reads_score_zero_alt_while_contained_junction_passes(
+    ) {
+        const CHR21_START1: Pos1 = Pos1(13_096_590);
+        const CHR21_REF_961: &[u8] = b"TTTGCCACATTCTTCACATTTGTAGGATTCCTCTCCACTATGAGTTATCTAATGTTCATTCAGTTTTGAGGATAGTTTAAAGACTTTGCCACATTCTTCATATCTGTAGGGTTTCTCTCCACTATGAATTATCTTATGTACATTAAGGTCTAAAGACTTCTTAAAAGCTTTGCCACATTCTTGACATTTGTAGTGTTTCTCTTCAGCATGAACTATGTTATTTTGAATAAGGTTTGAGGAACAGTAAAACGCTTTGCCACATTTTTCACAATTGTATGGTTTCTCTCCAGCATGAATTTTCTTATATATAGTAAGATTTGAAGACCCTTAAAAGCTTTGATGCATTCTTGACAACTGTAGTGCTTCTCTCCAGTATGAACTATCATGTTTAGTAAAGCTTAAGGACCAGTAAAAGGCTTTACCACATTCTTCACATTTGTAGGGTTTCTCTTCAGTATGAATTCTCTTTTGAATAGTAAGCCCCAAAGACTGCTTACAAGCTTTGCCACATTCTTCACATTTGCAGGGTTTCTCTCCCGTATGAATTCTCTTGTGTATAGTAAGGTTTGAAGACCACTTAAAAGCTTTGCCACATTCTTGATATTTGTAGGGTTTCTCTCCCCTATGAATTATCATATGTTTAGTAAAGCTTAAAACCCAATAAAAGGCTTTATCACATTCTTCGAATTTGTAAGGGTTCTCTCCAGTATGAATTCTCTTATGTAGAGTAAGGCCTGAAGGGTGCTTAAAAGCTTTGCCACATTCTTCACATTTGTAGAATTTCTCTCCAGTATGAGCTCTCATATGTTCATTCAGTTTTGAAGATTGCTTAAAGGCTTTGCCACATTCTTCACATTTGTAGGGTTTCTCTCCACTATGAATTCTCTGATGTATAGTAAGGTTCGAAGACCACTTAAAAATTTTGCCACAATCTTTACATTTGTAGGGTTTGTCTCCAGTA";
+        const INS420_ALT: &[u8] = b"ACCACATTCTTCACATTTGTAGGGTTTCTCTTCAGTATGAATTCTCTTTTGAATAGTAAGCCCCAAAGACTGCTTACAAGCTTTGCCACATTCTTCACATTTGCAGGGTTTCTCTCCCGTATGAATTCTCTTGTGTATAGTAAGGTTTGAAGACCACTTAAAAGCTTTGCCACATTCTTGATATTTGTAGGGTTTCTCTCCCCTATGAATTATCATATGTTTAGTAAAGCTTAAAACCCAATAAAAGGCTTTATCACATTCTTCGAATTTGTAAGGGTTCTCTCCAGTATGAATTCTCTTATGTAGAGTAAGGCCTGAAGGGTGCTTAAAAGCTTTGCCACATTCTTCACATTTGTAGAATTTCTCTCCAGTATGAGCTCTCATATGTTCATTCAGTTTTGAAGATTGCTTAAAGGCTTTG";
+
+        // Verbatim `HG002.GRCh38.2x250.bam` `250M` overhanging pure-reference reads:
+        // - `pos=13097212`, `13097244`, `13097277` (`NM:i:0`): overhang old `13097430` cap, contained in `[13096590, 13097550]`;
+        // - `pos=13097311`, `13097350` (`NM:i:0`): overhang `win_end = 13097550`;
+        // - `pos=13096400` (`NM:i:1`): overhangs `win_start = 13096590`.
+        const READ_13096400_SEQ: &[u8] = b"GTTTTGAGGAGTGTTTAAAGACTCTGACACATTCTTCACATTTATAGGGTTTCTCTTCAGTACGAATTCTCTGATGTATAGTAAGCTCAGAGGACCACTTAGAAGCTTTGCCACATTCTTCACATTTGTACAGTTTCTCTTCAGTATGAACTATCATATGCTTAGTAAGGCTTGAGGAACAGTAAAAGCCTTTGCCACATTCTTCACATTTGTAGGATTCCTCTCCACTATGAGTTATCTAATGTTCATT";
+        const READ_13096400_QUAL: &[u8] = b"BIIHHHCGHHHGHHC@HDCHHHEGHE@HHF?EEFEHIHHH@FFEHEHHFHHHHHEHGHHHIIIHHIHIIIIIIIHIHHEGIGIIGIIIIGHEGHHHHHHHHIGHIHHIIIIIIIIIIIIIIIIIIIIIHIIIHEIHIIHIIIIIHIHHHHIIIIHIIHHFHEIIHHIGIHIIIIIHIIIIHIIIIIIIIIIIIHIIIHIIGHHIIIIIIIHHHIIIIIIIIIIIHIIIIIIIHIIIIIHIIIIHHDDDDD";
+        const READ_13097212_SEQ: &[u8] = b"CTATGAATTATCATATGTTTAGTAAAGCTTAAAACCCAATAAAAGGCTTTATCACATTCTTCGAATTTGTAAGGGTTCTCTCCAGTATGAATTCTCTTATGTAGAGTAAGGCCTGAAGGGTGCTTAAAAGCTTTGCCACATTCTTCACATTTGTAGAATTTCTCTCCAGTATGAGCTCTCATATGTTCATTCAGTTTTGAAGATTGCTTAAAGGCTTTGCCACATTCTTCACATTTGTAGGGTTTCTCTC";
+        const READ_13097212_QUAL: &[u8] = b"DDDDCIIIIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIIIGIIIIIIIIIIIIIIIIIIIIIIIIIIIIHHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDFHGHHIIHIHIIIIIIHIIIIIGIIIIHHHIIIIIIHHIIIIIHHIHHHHIIIIIIIHIIIHIIHHIIEHHHI?HEFEGH0FHHHICFHIHI9GHIIGEG9/99CHHIG?9F/:FHGEHFE@EHHEH77//8@7-D?-7-D-=GEFE-";
+        const READ_13097244_SEQ: &[u8] = b"AACCCAATAAAAGGCTTTATCACATTCTTCGAATTTGTAAGGGTTCTCTCCAGTATGAATTCTCTTATGTAGAGTAAGGCCTGAAGGGTGCTTAAAAGCTTTGCCACATTCTTCACATTTGTAGAATTTCTCTCCAGTATGAGCTCTCATATGTTCATTCAGTTTTGAAGATTGCTTAAAGGCTTTGCCACATTCTTCACATTTGTAGGGTTTCTCTCCACTATGAATTCTCTGATGTATAGTAAGGTTC";
+        const READ_13097244_QUAL: &[u8] = b"DDDDDHIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIHHIIIIIIIIIIIIIIIIHHIIIIIIIIIIIIIIIIIIIIIIHIIIIIIIIIIIIIIIGIIIIIIIIIIIIIIIIHHIIIIHIIIFHIIIIIIIIIICHHIHIIIHIIIIIIIIIHIEHIIIIFHEHHIHIHIIHICHFHHHEEHIIIIIFEHHHIHHHHHHHCHH-";
+        const READ_13097277_SEQ: &[u8] = b"TTTGTAAGGGTTCTCTCCAGTATGAATTCTCTTATGTAGAGTAAGGCCTGAAGGGTGCTTAAAAGCTTTGCCACATTCTTCACATTTGTAGAATTTCTCTCCAGTATGAGCTCTCATATGTTCATTCAGTTTTGAAGATTGCTTAAAGGCTTTGCCACATTCTTCACATTTGTAGGGTTTCTCTCCACTATGAATTCTCTGATGTATAGTAAGGTTCGAAGACCACTTAAAAATTTTGCCACAATCTTTA";
+        const READ_13097277_QUAL: &[u8] = b"HEHHGGF-EFHHGHHHIIHIIIIIHHIIIIIHIGIHHHCFCEHFCFC/IHHFE@EGHCIHG?CC?F?HHG?FCFHHEHIHHGHHHHHHG@HECHHFHHECIHIHHHHHHIHIHHEEIHIHIIIIIIIIHHGIHFGHGHHEHHIHFHFGCEHHHG?CHHIHHCECIHHHGHHHIHHIIIHHHEHHHGF@C1IIFIHGHHGHEFCIIIHIIHCIHHCEHHHHECCHIIIHFHFIHE@HHHIIHHHHCDDDBA";
+        const READ_13097311_SEQ: &[u8] = b"TGTAGAGTAAGGCCTGAAGGGTGCTTAAAAGCTTTGCCACATTCTTCACATTTGTAGAATTTCTCTCCAGTATGAGCTCTCATATGTTCATTCAGTTTTGAAGATTGCTTAAAGGCTTTGCCACATTCTTCACATTTGTAGGGTTTCTCTCCACTATGAATTCTCTGATGTATAGTAAGGTTCGAAGACCACTTAAAAATTTTGCCACAATCTTTACATTTGTAGGGTTTGTCTCCAGTATGAACTATGT";
+        const READ_13097311_QUAL: &[u8] = b"DDDDDIIIIIHIIIIIHIIIIIIIIIIIIIIIIIIGIIIIIIIIIIIIIIIIIIIIIIHIIIHIIIIIIIIIIIIHIIIIHHHIIIIIIFHIIIIIIIIHIGHIIIGIIIIIIGIIIIIIHIIIHIIIIIHIIIIIHIIICH?GHHIHHIHIHIIGIHIHIEHIHH1<GHHCHEHIIIE@GG1CHHDCH@@@HIIGHF0<GHHI??G<<<@/DG@GHIIGHIH//DHHHH@GFH@FH.C@G.DD-DGI@-";
+        const READ_13097350_SEQ: &[u8] = b"CATTCTTCACATTTGTAGAATTTCTCTCCAGTATGAGCTCTCATATGTTCATTCAGTTTTGAAGATTGCTTAAAGGCTTTGCCACATTCTTCACATTTGTAGGGTTTCTCTCCACTATGAATTCTCTGATGTATAGTAAGGTTCGAAGACCACTTAAAAATTTTGCCACAATCTTTACATTTGTAGGGTTTGTCTCCAGTATGAACTATGTTATGTTGAGTAAGGCCTGAGGAATAGTAAAAAGCTTTGC";
+        const READ_13097350_QUAL: &[u8] = b"-EHGA?F-HGHGHHGHHIIIIIIIIHIHHHIHHHHG@IHHHEHHIIIIIIHHEHIIIIIIIHIIIIIIIHHHHIHHIIIIIIIHIIIIIIIIIIIIIIIIIHIIIIIIGIHHHIIIIIIHIIHIGIIIIIIIIIIIIIIIIIIIIIIHHHHIIIIIIIIIHIIIIHHHHHIHIIIIIIIGIIIIIIHIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIDDDDD";
+
+        let ev_420 = AlignedSvEvent {
+            pos: Pos1(13_097_010),
+            ref_allele: b"A".to_vec(),
+            alt_allele: INS420_ALT.to_vec(),
+            kind: crate::sv_align::SvEventKind::Insertion,
+            sv_len: 420,
+            edit_distance: 420,
+            score: 1_080,
+        };
+
+        let overhanging_pure_ref_reads = [
+            ScoreRead::tumor(
+                READ_13096400_SEQ,
+                QualSlice::Phred33(READ_13096400_QUAL),
+                true,
+                70,
+            )
+            .with_span(Pos1(13_096_400), Pos1(13_096_649)),
+            ScoreRead::tumor(
+                READ_13097212_SEQ,
+                QualSlice::Phred33(READ_13097212_QUAL),
+                false,
+                70,
+            )
+            .with_span(Pos1(13_097_212), Pos1(13_097_461)),
+            ScoreRead::tumor(
+                READ_13097244_SEQ,
+                QualSlice::Phred33(READ_13097244_QUAL),
+                false,
+                70,
+            )
+            .with_span(Pos1(13_097_244), Pos1(13_097_493)),
+            ScoreRead::tumor(
+                READ_13097277_SEQ,
+                QualSlice::Phred33(READ_13097277_QUAL),
+                true,
+                70,
+            )
+            .with_span(Pos1(13_097_277), Pos1(13_097_526)),
+            ScoreRead::tumor(
+                READ_13097311_SEQ,
+                QualSlice::Phred33(READ_13097311_QUAL),
+                false,
+                70,
+            )
+            .with_span(Pos1(13_097_311), Pos1(13_097_560)),
+            ScoreRead::tumor(
+                READ_13097350_SEQ,
+                QualSlice::Phred33(READ_13097350_QUAL),
+                true,
+                70,
+            )
+            .with_span(Pos1(13_097_350), Pos1(13_097_599)),
+        ];
+
+        let (wt_sup, wt_detailed) = score_event_reads_detailed(
+            CHR21_REF_961,
+            CHR21_START1,
+            &ev_420,
+            &overhanging_pure_ref_reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("chr21:13097010 +420bp pure-ref reads");
+        assert_eq!(
+            wt_sup.alt_vd, 0,
+            "pure-ref HG002 reads must have alt_vd == 0"
+        );
+        assert!(
+            !wt_sup.passes_margin_gate,
+            "pure-ref HG002 reads must fail margin gate"
+        );
+        // Boundary-overhanging mapped reads (`13096400..13096649`, `13097311..13097560`,
+        // `13097350..13097599`) must be skipped (`None`), while contained pure-ref reads
+        // (`13097212..13097461`, `13097244..13097493`, `13097277..13097526`) score `Ambiguous` (`alt_margin == 0`).
+        assert_eq!(wt_detailed[0], None);
+        assert_eq!(wt_detailed[4], None);
+        assert_eq!(wt_detailed[5], None);
+        for (idx, slot) in wt_detailed[1..=3].iter().enumerate() {
+            let (sc, _) = slot.expect("contained 250M NM:i:0 read must be scored");
+            assert_eq!(
+                sc.alt_margin, 0,
+                "contained 250M NM:i:0 read #{idx} must have alt_margin == 0"
+            );
+            assert_eq!(sc.class, ReadSupportClass::Ambiguous);
+        }
+
+        // Contained breakpoint-crossing reads on the exact `+420 bp` `chr21:13097010` haplotype
+        // (and placed-OEA mate) PLUS a verbatim clinical contained breakpoint-crossing read
+        // (`C08-D3 SRR15006484` `57 bp` FLT3-ITD) still score `ReadSupportClass::Alt`!
+        let (_, alt_hap_420) = build_haplotype_pair(
+            CHR21_REF_961,
+            CHR21_START1,
+            ev_420.pos,
+            &ev_420.ref_allele,
+            &ev_420.alt_allele,
+            DEFAULT_HAPLOTYPE_FLANK_BP,
+        )
+        .expect("chr21 +420bp haplotype pair");
+        let junc_250 = &alt_hap_420[841 - 125..841 + 125];
+        let contained_junc_reads = [
+            ScoreRead::tumor(junc_250, QualSlice::Phred33(READ_13097244_QUAL), false, 70)
+                .with_span(Pos1(13_097_306), Pos1(13_097_430)),
+            ScoreRead::tumor(junc_250, QualSlice::Phred33(READ_13097244_QUAL), true, 0)
+                .with_placed_oea(true, Some(70))
+                .with_span(Pos1(13_096_500), Pos1(13_096_500)),
+        ];
+        let (junc_sup, junc_detailed) = score_event_reads_detailed(
+            CHR21_REF_961,
+            CHR21_START1,
+            &ev_420,
+            &contained_junc_reads,
+            &DEFAULT_SV_SCORE_CONFIG,
+        )
+        .expect("contained junction reads");
+        assert_eq!(junc_sup.alt_vd, 2);
+        assert!(junc_sup.passes_margin_gate);
+        assert_eq!(junc_detailed[0].unwrap().0.class, ReadSupportClass::Alt);
+        assert_eq!(junc_detailed[1].unwrap().0.class, ReadSupportClass::Alt);
     }
 }
