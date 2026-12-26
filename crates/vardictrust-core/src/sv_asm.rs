@@ -534,6 +534,7 @@ struct SearchState {
     unitig_visits: Vec<(u32, u8)>,
     visited_nonref_nodes: Vec<usize>,
     ref_departure_first_pos: Option<usize>,
+    nonref_since_ref_dep: bool,
     last_unitig: Option<u32>,
     active_nonref_unitig: Option<u32>,
     backjump_driver: Option<u32>,
@@ -560,6 +561,7 @@ impl SearchState {
             unitig_visits: Vec::new(),
             visited_nonref_nodes: Vec::new(),
             ref_departure_first_pos: source_first_ref_pos,
+            nonref_since_ref_dep: false,
             last_unitig: None,
             active_nonref_unitig: None,
             backjump_driver: None,
@@ -1502,6 +1504,7 @@ struct ChildPushCtx<'a> {
     graph: &'a PrunedGraph,
     compacted: &'a CompactedUnitigs,
     links: &'a ReadThreadLinks,
+    node_k: usize,
     max_visits_u8: u8,
     max_contig_len: usize,
     ref_span_isize: isize,
@@ -1557,12 +1560,20 @@ fn validate_backjump_step(
     state: &SearchState,
     target: usize,
     departure_first: Option<usize>,
+    entered_nonref_since_dep: bool,
+    node_k: usize,
     target_ref_bounds: Option<(usize, usize)>,
     next_active_nr: Option<u32>,
     co_threaded_nonref: &BTreeSet<(u32, u32)>,
 ) -> Option<(u8, Option<u32>)> {
     let is_backjump = match (departure_first, target_ref_bounds) {
-        (Some(dep_first), Some((_, tgt_last))) => tgt_last <= dep_first,
+        (Some(dep_first), Some((_, tgt_last))) => {
+            if entered_nonref_since_dep {
+                tgt_last < dep_first.saturating_add(node_k)
+            } else {
+                tgt_last <= dep_first
+            }
+        }
         (_, None) => sorted_vec_contains(&state.visited_nonref_nodes, target),
         (None, Some(_)) => false,
     };
@@ -1587,6 +1598,7 @@ fn try_expand_unitig(
     state: &SearchState,
     uid_idx: usize,
     departure_first: Option<usize>,
+    base_nonref_since_dep: bool,
     is_multi_out_branch: bool,
     node_total_expansions: &[u32],
     node_len_expansions: &BTreeMap<(usize, usize), u32>,
@@ -1643,6 +1655,7 @@ fn try_expand_unitig(
     } else {
         state.active_nonref_unitig
     };
+    let entered_nonref_since_dep = base_nonref_since_dep || unitig.has_nonref;
     let target_ref_bounds = ctx
         .graph
         .node_ref_bounds
@@ -1653,6 +1666,8 @@ fn try_expand_unitig(
         state,
         unitig.target,
         departure_first,
+        entered_nonref_since_dep,
+        ctx.node_k,
         target_ref_bounds,
         next_active_nr,
         &ctx.links.co_threaded_nonref,
@@ -1660,7 +1675,10 @@ fn try_expand_unitig(
         return;
     };
 
-    let next_ref_dep = target_ref_bounds.map_or(departure_first, |(tgt_first, _)| Some(tgt_first));
+    let (next_ref_dep, next_nonref_since_dep) = match target_ref_bounds {
+        Some((tgt_first, _)) => (Some(tgt_first), false),
+        None => (departure_first, entered_nonref_since_dep),
+    };
     let next_visited_nonref = if target_ref_bounds.is_none() {
         sorted_vec_insert(&state.visited_nonref_nodes, unitig.target)
     } else {
@@ -1697,6 +1715,7 @@ fn try_expand_unitig(
         unitig_visits: increment_unitig_visit(&state.unitig_visits, unitig.id),
         visited_nonref_nodes: next_visited_nonref,
         ref_departure_first_pos: next_ref_dep,
+        nonref_since_ref_dep: next_nonref_since_dep,
         last_unitig: Some(unitig.id),
         active_nonref_unitig: next_active_nr,
         backjump_driver: next_backjump_driver,
@@ -1801,6 +1820,7 @@ fn search_candidate_paths(
         graph,
         compacted,
         links,
+        node_k: k.saturating_sub(1),
         max_visits_u8,
         max_contig_len: config.max_contig_len,
         ref_span_isize,
@@ -1888,6 +1908,7 @@ fn search_candidate_paths(
             .flatten()
             .map(|(first, _)| first);
         let departure_first = cur_node_ref_first.or(state.ref_departure_first_pos);
+        let base_nonref_since_dep = cur_node_ref_first.is_none() && state.nonref_since_ref_dep;
 
         for &uid_idx in outgoing {
             try_expand_unitig(
@@ -1895,6 +1916,7 @@ fn search_candidate_paths(
                 &state,
                 uid_idx,
                 departure_first,
+                base_nonref_since_dep,
                 is_multi_out_branch,
                 &node_total_expansions,
                 &node_len_expansions,
@@ -3329,5 +3351,120 @@ mod tests {
         assert!(nr_branch_contigs.iter().any(|c| c.seq == inv_hap_b));
         assert_eq!(sorted_vec_insert(&[1, 5], 3), vec![1, 3, 5]);
         assert_eq!(sorted_vec_insert(&[1, 3, 5], 3), vec![1, 3, 5]);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim primary reads from `C08-D3_AML_ITDpos_bwa_SRR15006376.cram` on `FLT3_REF_SEQ`
+    /// (`chr13:28033853-28034320`, `468 bp`, `GRCh38.d1.vd1.fa`) providing `>= 2x` `Q >= 10`
+    /// junction coverage across BOTH `k = 75` (`node_k = 74 > L_dup = 72`) and `k = 95`
+    /// (`node_k = 94 > L_dup = 72`) for the `+75 bp` (`chr13:28034082..28034153` `72 bp` dup +
+    /// `"CAT"`) and `+213 bp` (`chr13:28033947..28034152` `206 bp` dup + `"CGGGGGT"`) subclones.
+    ///
+    /// Regression test for `#106 B3`: when `L_dup = 72 < k - 1`, `dep_first = s + L_dup - (k - 1)`
+    /// sits upstream of `tgt_last = s` (`227 < 229` at `k = 75`; `207 < 229` at `k = 95`), which
+    /// must still be classified as a tandem backjump requiring `co_threaded_nonref` so unthreaded
+    /// `+213 bp` + `+75 bp` junctions never synthesize a false `+288 bp` (`756 bp`) chimera while
+    /// `+75 bp`, `+126 bp`, and `+213 bp` all reconstruct.
+    #[test]
+    fn srr15006376_k75_and_k95_block_unthreaded_288bp_chimera_while_reconstructing_all_three_clones(
+    ) {
+        // Verbatim `SRR15006376.cram` `+75 bp` junction reads tiling all 75-mers and 95-mers:
+        const K75_K95_ITD75_READS: &[VerbatimRead] = &[
+            // SRR15006376.321002 flag=99 pos=28034082 mapq=60 cigar=47S102M
+            VerbatimRead { seq: b"CCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTA", qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA/EEEA//EEE/E6/AEAEE/E//EE///AEE<A/EEAEE/E///AEEEEEE///66A///EE/AE//AAAEE/EA///<AAA<///E<EEA/E////6A6//EA", is_rev: false, mapq: 60 },
+            // SRR15006376.920834 flag=147 pos=28034044 mapq=60 cigar=110M40S
+            VerbatimRead { seq: b"TAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAG", qual: b"//EEA//A//E/<E//E//E//AE///A/</<EAA<E/6//E/E/<E//AEEEAEE<EE/A/AAAE/<AEE//E/AEEEE//EAE//AEEE/E<E/AEAEE6/AE/EEEEEE6EEEEEEEEEEEEEEEEEEEE<EEEEEEEEEEEAAAAA", is_rev: true, mapq: 60 },
+            // SRR15006376.728 flag=83 pos=28034045 mapq=60 cigar=109M40S
+            VerbatimRead { seq: b"AAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAG", qual: b"/AE//A//<AAEE/AE//E</E/E<///E<///A/EEEE/E/EE/AE//EEE/E6//E<EAAE/E/E/EA<6E//EAEEA/E/EA///E/EE/////EEE///E/A//E/E/EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAAAAA", is_rev: true, mapq: 60 },
+            // SRR15006376.1441559 flag=163 pos=28034082 mapq=60 cigar=47S102M
+            VerbatimRead { seq: b"CCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTAATTATCTGAGGAGACGGTCACATGTA", qual: b"AAAAAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEE<EEEA/EEEEAEAEEEEEAEE/AEAA//EEEE//EAEEEAE//<<EEAEEE///EAEA/<EE/EE//<EEAE/AA/<//EAE////E/EE//</EEEE//E/E/", is_rev: false, mapq: 60 },
+            // SRR15006376.2501692 flag=163 pos=28034082 mapq=60 cigar=20S130M
+            VerbatimRead { seq: b"GAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTACTCATTATCTGAGGAGCCGGTCACCTGTACCATCTGTAGCTGGCTTTCATACCTAAA", qual: b"AAAAAEEEEE/EEEEEEAEEAEEEEEEEEEEEEEEEEEAEEEEAEEEEAEAE/EEEEEEEAEEEEEEEEEE6EEEEEEEEEE/EEEEEEEEEEEEEEEE<AAEEEE<EEEAAEEEEEEEE<A/AEEEEAEEA/EEEAEEEEEEEEAEAEE", is_rev: false, mapq: 60 },
+            // SRR15006376.525140 flag=147 pos=28034058 mapq=60 cigar=96M54S
+            VerbatimRead { seq: b"ACATTTTGCACATTCAAATCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGTCATCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATT", qual: b"/<//////<E/////6///E</AAAE/EAEAE//<AAA/EEA</E/A//E/A/A//A//E//AEE/EEE//EEEE/6EEAE</EE<EEE/A////E/E/EEE/EEEEE/EEEEEEEEEE/EEEEEAE/EEEAEEEAEEEEEAEEEAAAAA", is_rev: true, mapq: 60 },
+        ];
+
+        // Verbatim `SRR15006376.cram` `+213 bp` junction reads tiling all 75-mers and 95-mers:
+        const K75_K95_ITD213_READS: &[VerbatimRead] = &[
+            // SRR15006376.1400412 flag=163 pos=28033947 mapq=60 cigar=61S89M
+            VerbatimRead { seq: b"CTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGCGGGGGTTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCA", qual: b"AAAAAEEEEEEEEEAEEEEEE/AEEEEEE/<EEEEEEEEEEEEE/EEEEEEEEEEAEEEAEEEEEEA/EE</E6EEEEAEEEAEEE//EEE/EA<EEAE/E6/<E/A<EEAAEEAE/EEEEE/E/AE<<E<AA/EEE<EE/EEEEEEA/A", is_rev: false, mapq: 60 },
+            // SRR15006376.2968648 flag=83 pos=28034063 mapq=60 cigar=90M60S
+            VerbatimRead { seq: b"TGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGCGGGGGTTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAG", qual: b"<AAE<A<EEEEEEEEEEEEEAEEE/EE/EAEEEEEEEEEAEEEEAE<EEEEEEEEAAEEAAEEAEEAEEEEEEEEEEEEEEEEEEEEEEE<AE/EE//EEEEEEEEAEEEEEEAEEEEEEAEEEAEAEEEE6AAEEAEEEEEEEEAAAAA", is_rev: true, mapq: 60 },
+            // SRR15006376.657611 flag=99 pos=28033947 mapq=60 cigar=50S100M
+            VerbatimRead { seq: b"CCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGCGGGGGTTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAA", qual: b"AAAAAEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEAEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE<EEAEEEEEEEEEEEEEEEEEE66EEAEEEEEEEEEEEEEEEEEEEEEEEEEEE//EEEEEEEEE<EEEEEEEAE<EEEEEE", is_rev: false, mapq: 60 },
+            // SRR15006376.66617 flag=147 pos=28034047 mapq=60 cigar=106M44S
+            VerbatimRead { seq: b"ATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGCGGGGGTTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAG", qual: b"EEEEEEEAEEEEEEE</A<EE/EAEEEE/EAAA<EEEEEEAEEAAEEEEEAEEEEEEE6EEEEEEEEEAEEEEEEE/EEEEEEEAEAEEEEEEEEEEEEEEEEEEEAEEEEEE/E6EEAEEE6EEEEEEEEEEEEEEEEEEEEE6AAAAA", is_rev: true, mapq: 60 },
+            // SRR15006376.187618 flag=99 pos=28033947 mapq=60 cigar=15S134M
+            VerbatimRead { seq: b"CGTAGAAGCGGGGGTTTGCGTTCATCACTTTTCCAAAAGCACCTGATCCTAGTACCTTCCCTGCAAAGACAAATGGTGAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTA", qual: b"AAAAA6EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEAEEEEA/EEEEEEEEEEEEEEE/EEEEEEEEEEEEEEEEEEEEEEEEAE/EAEAEE6EEEEEAEEAEEEEAEEEEEE<EEEEEEEEEA/A/EEEEAEEEEEEAE//E<EA", is_rev: false, mapq: 60 },
+            // SRR15006376.32257 flag=163 pos=28034009 mapq=60 cigar=144M6S
+            VerbatimRead { seq: b"GAGTACGTGCATTTTAAAGATTTTCCAATGGAAAAGAAATGCTGCAGAAACATTTGGCACATTCCATTCTTACCAAACTCTAAATTTTCTCTTGGAAACTCCCATTTGAGATCATATTCATATTCTCTGAAATCAACGTAGAAGCGGGGG", qual: b"AAAA6EEEEEEEEE6EEEE6EEEEEEEEEEEEEEEAEEEEEEEEEEEEEE/EEEEEEEEEEEEEEEEEEEEEEEEEAEEAEEEEEEEEEE6EEEAEEEEEEEEEAE<AE/EEEEEEEEAE/AEA/A<EA/EEAAAAEAE/A<EAAAEEE/", is_rev: false, mapq: 60 },
+        ];
+
+        let cfg = SvAssemblerConfig::default();
+        let exp_75 = expected_flt3_itd_haplotype(28_034_082, 28_034_153, b"CAT");
+        let exp_126 = expected_flt3_itd_haplotype(28_034_055, 28_034_179, b"G");
+        let exp_213 = expected_flt3_itd_haplotype(28_033_947, 28_034_152, b"CGGGGGT");
+        let chimera_288_len = FLT3_REF_SEQ.len() + 288;
+
+        // 1. At `k = 75` even with 1x unique verbatim reads (`min_edge_support = 2`), both `+75 bp`
+        //    and `+213 bp` assemble while `+288 bp` (`213 + 75`) chimera is blocked.
+        let mut unique_k75_pool: Vec<AsmRead<'static>> = Vec::new();
+        unique_k75_pool.extend(to_tumor_reads(K75_K95_ITD75_READS));
+        unique_k75_pool.extend(to_tumor_reads(K75_K95_ITD213_READS));
+        unique_k75_pool.extend(to_tumor_reads(SRR15006376_WT_READS));
+
+        let at_k75_unique =
+            assemble_local_contigs_at_k(FLT3_REF_SEQ, FLT3_START1, &unique_k75_pool, 75, &cfg)
+                .unwrap();
+        assert!(
+            at_k75_unique.iter().any(|c| c.seq == exp_75),
+            "k=75 must reconstruct +75bp ITD"
+        );
+        assert!(
+            at_k75_unique.iter().any(|c| c.seq == exp_213),
+            "k=75 must reconstruct +213bp ITD"
+        );
+        assert!(
+            !at_k75_unique.iter().any(|c| c.seq.len() == chimera_288_len),
+            "k=75 must emit zero +288bp trans-chimera"
+        );
+
+        // 2. With 2x depth across all three subclones (`+75`, `+126`, `+213 bp`), verify both
+        //    `k = 75` and `k = 95` individually AND full multi-k `assemble_local_contigs`
+        //    (`&[31, 55, 75, 95]`): zero `+288 bp` chimera while `+75/+126/+213 bp` all reconstruct.
+        let mut pooled: Vec<AsmRead<'static>> = Vec::new();
+        for _ in 0..2 {
+            pooled.extend(to_tumor_reads(K75_K95_ITD75_READS));
+            pooled.extend(to_tumor_reads(K75_K95_ITD213_READS));
+        }
+        pooled.extend(to_tumor_reads(SRR15006376_126BP_MUT_READS));
+        pooled.extend(to_tumor_reads(SRR15006376_WT_READS));
+
+        for k_high in [75usize, 95usize] {
+            let cands =
+                assemble_local_contigs_at_k(FLT3_REF_SEQ, FLT3_START1, &pooled, k_high, &cfg)
+                    .unwrap();
+            assert!(
+                cands.iter().any(|c| c.seq == exp_75),
+                "k={k_high} must reconstruct +75bp ITD"
+            );
+            assert!(
+                cands.iter().any(|c| c.seq == exp_213),
+                "k={k_high} must reconstruct +213bp ITD"
+            );
+            assert!(
+                !cands.iter().any(|c| c.seq.len() == chimera_288_len),
+                "k={k_high} must emit zero +288bp trans-chimera"
+            );
+        }
+
+        let multi_k = assemble_local_contigs(FLT3_REF_SEQ, FLT3_START1, &pooled, &cfg).unwrap();
+        assert!(multi_k.iter().any(|c| c.seq == exp_75));
+        assert!(multi_k.iter().any(|c| c.seq == exp_126));
+        assert!(multi_k.iter().any(|c| c.seq == exp_213));
+        assert!(
+            !multi_k.iter().any(|c| c.seq.len() == chimera_288_len),
+            "multi-k ladder must emit zero +288bp trans-chimera"
+        );
     }
 }
