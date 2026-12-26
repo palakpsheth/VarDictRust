@@ -11429,3 +11429,277 @@ fn v120_pr3_cli_hotspot_compat_pins_and_learned_ob_subprocess_e2e() {
         );
     }
 }
+
+/// Real-data provenance:
+/// - `L861Q.bam` on `hg19.fa` (`chr7:55259400-55259600`);
+/// - `NA21144.chrom11.INV5Disc.bam` on `hs38DH.fa` (`11:57970876-57971275`).
+#[test]
+fn sv_graph_full_and_bare_sv_fail_fast_with_pr3_and_default_off_byte_identical() {
+    ensure_fastas_converted();
+    let droot = data_root();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let ref_hg19 = droot.join("VarDictJava/testdata/fastas/hg19.fa");
+    let l861q_bam = bam_dir.join("L861Q.bam");
+    let ref_hs38dh = droot.join("VarDictJava/testdata/fastas/hs38DH.fa");
+    let inv5_bam = bam_dir.join("NA21144.chrom11.INV5Disc.bam");
+
+    // 1. Default omitted --sv == explicit --compat=vardictjava byte-for-byte with zero ##VarDictRustSv.
+    let out_omitted = base_cmd()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&l861q_bam)
+        .args(["-R", "chr7:55259400-55259600", "-f", "0.005", "--threads=1"])
+        .output()
+        .expect("run omitted --sv");
+    let out_vj = base_cmd()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&l861q_bam)
+        .args([
+            "-R",
+            "chr7:55259400-55259600",
+            "-f",
+            "0.005",
+            "--compat=vardictjava",
+            "--threads=1",
+        ])
+        .output()
+        .expect("run --compat=vardictjava");
+    assert!(out_omitted.status.success() && out_vj.status.success());
+    assert_eq!(out_omitted.stdout, out_vj.stdout);
+    assert!(!String::from_utf8_lossy(&out_omitted.stdout).contains("##VarDictRustSv"));
+
+    // 2. --sv=off matches --nosv byte-for-byte under both default parity and --compat=off.
+    for compat_arg in ["--compat=vardictjava", "--compat=off"] {
+        let out_sv_off = base_cmd()
+            .arg("-G")
+            .arg(&ref_hs38dh)
+            .arg("-b")
+            .arg(&inv5_bam)
+            .args([
+                "-R",
+                "11:57970876-57971275",
+                "-f",
+                "0.001",
+                compat_arg,
+                "--sv=off",
+                "--threads=1",
+            ])
+            .output()
+            .expect("run --sv=off");
+        let out_nosv = base_cmd()
+            .arg("-G")
+            .arg(&ref_hs38dh)
+            .arg("-b")
+            .arg(&inv5_bam)
+            .args([
+                "-R",
+                "11:57970876-57971275",
+                "-f",
+                "0.001",
+                compat_arg,
+                "--nosv",
+                "--threads=1",
+            ])
+            .output()
+            .expect("run --nosv");
+        assert!(out_sv_off.status.success() && out_nosv.status.success());
+        assert_eq!(out_sv_off.stdout, out_nosv.stdout);
+        assert!(!String::from_utf8_lossy(&out_sv_off.stdout).contains("##VarDictRustSv"));
+    }
+
+    // 3. --sv=graph, --sv=full, and bare --sv still fail fast cleanly (!= 101) with PR 3 guidance.
+    for compat_args in [&["--compat=off"][..], &["--preset", "wes"][..]] {
+        for (sv_flag, expected_label) in [
+            ("--sv=graph", "graph"),
+            ("--sv=full", "full"),
+            ("--sv", "full"),
+        ] {
+            let out = base_cmd()
+                .arg("-G")
+                .arg(&ref_hg19)
+                .arg("-b")
+                .arg(&l861q_bam)
+                .args(["-R", "chr7:55259400-55259600", "-f", "0.005"])
+                .args(compat_args)
+                .args([sv_flag, "--threads=1"])
+                .output()
+                .expect("run un-wired graph/full --sv");
+            assert!(
+                !out.status.success() && out.status.code() != Some(101),
+                "{compat_args:?} {sv_flag} must exit non-zero without panic"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("--sv={expected_label}"))
+                    && stderr.contains("not yet wired")
+                    && stderr.contains("PR 3"),
+                "expected PR 3 message for {compat_args:?} {sv_flag}, got: {stderr}"
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "failed {sv_flag} must emit zero stdout, got: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+}
+
+/// Real-data provenance:
+/// - `L861Q.bam` + `beds/correct_8columns_amplicon.bed` on `hg19.fa` (`chr7:55259400-55259600`);
+/// - `HCC2218_BL_realigins.bam|HCC2218_C_realigins.bam` on `hg19.fa` (`chrX:7811670-7811868`).
+#[test]
+fn sv_local_cli_single_somatic_amplicon_and_intermediate_e2e() {
+    ensure_fastas_converted();
+    let droot = data_root();
+    let bam_dir =
+        droot.join("VarDictJava/src/test/resources/com/astrazeneca/vardict/integrationtests");
+    let ref_hg19 = droot.join("VarDictJava/testdata/fastas/hg19.fa");
+    let l861q_bam = bam_dir.join("L861Q.bam");
+    let amp_bed = bam_dir.join("beds/correct_8columns_amplicon.bed");
+    let hcc_paired = format!(
+        "{}|{}",
+        bam_dir.join("HCC2218_BL_realigins.bam").display(),
+        bam_dir.join("HCC2218_C_realigins.bam").display()
+    );
+
+    // 1. Single-sample CLI VCF
+    let out_single = base_cmd()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&l861q_bam)
+        .args([
+            "-R",
+            "chr7:55259400-55259600",
+            "-f",
+            "0.005",
+            "--compat=off",
+            "--sv=local",
+            "--threads=1",
+        ])
+        .output()
+        .expect("run CLI single --sv=local");
+    assert!(
+        out_single.status.success(),
+        "CLI single --sv=local failed: {}",
+        String::from_utf8_lossy(&out_single.stderr)
+    );
+    let single_vcf = String::from_utf8(out_single.stdout).expect("utf8 single vcf");
+    assert!(single_vcf.contains("##VarDictRustCompat=off\n##VarDictRustSv=mode=local\n"));
+
+    // 2. Single-sample CLI --emit-intermediate (.var)
+    let out_inter = base_cmd()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&l861q_bam)
+        .args([
+            "-R",
+            "chr7:55259400-55259600",
+            "-f",
+            "0.005",
+            "--compat=off",
+            "--sv=local",
+            "--emit-intermediate",
+            "--threads=1",
+        ])
+        .output()
+        .expect("run CLI --sv=local --emit-intermediate");
+    assert!(
+        out_inter.status.success(),
+        "CLI --sv=local --emit-intermediate failed: {}",
+        String::from_utf8_lossy(&out_inter.stderr)
+    );
+    let inter_var = String::from_utf8(out_inter.stdout).expect("utf8 .var");
+    assert!(!inter_var.contains("##VarDictRustSv"));
+    assert!(inter_var.lines().any(|ln| ln.split('\t').count() == 36));
+
+    // 3. Auto-detected 8-column amplicon BED CLI VCF
+    let out_amp = base_cmd()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&l861q_bam)
+        .args(["-f", "0.005", "--compat=off", "--sv=local", "--threads=1"])
+        .arg(&amp_bed)
+        .output()
+        .expect("run CLI amplicon --sv=local");
+    assert!(
+        out_amp.status.success(),
+        "CLI 8-col amplicon --sv=local failed: {}",
+        String::from_utf8_lossy(&out_amp.stderr)
+    );
+    let amp_vcf = String::from_utf8(out_amp.stdout).expect("utf8 amp vcf");
+    assert!(amp_vcf.contains("##VarDictRustSv=mode=local\n"));
+    assert!(
+        amp_vcf
+            .lines()
+            .any(|ln| ln.starts_with("chr7\t55259524\t.\tT\tA\t") && ln.contains("\tPASS\t")),
+        "CLI 8-col amplicon --sv=local must call EGFR L861Q:\n{amp_vcf}"
+    );
+
+    // 4. Paired somatic CLI VCF
+    let out_som = base_cmd()
+        .arg("-G")
+        .arg(&ref_hg19)
+        .arg("-b")
+        .arg(&hcc_paired)
+        .args([
+            "-N",
+            "HCC2218_BL|HCC2218_C",
+            "-R",
+            "chrX:7811670-7811868",
+            "-f",
+            "0.001",
+            "--compat=off",
+            "--sv=local",
+            "--threads=1",
+        ])
+        .output()
+        .expect("run CLI somatic --sv=local");
+    assert!(
+        out_som.status.success(),
+        "CLI somatic --sv=local failed: {}",
+        String::from_utf8_lossy(&out_som.stderr)
+    );
+    let som_vcf = String::from_utf8(out_som.stdout).expect("utf8 somatic vcf");
+    assert!(som_vcf.contains("##VarDictRustSv=mode=local\n"));
+    let som_rows: Vec<&str> = som_vcf.lines().filter(|ln| !ln.starts_with('#')).collect();
+    assert!(
+        som_rows
+            .iter()
+            .any(|r| r.starts_with("chrX\t7811747\t.\tT\tC\t")
+                && r.contains("\tPASS\tSTATUS=Germline;")),
+        "CLI somatic --sv=local must call chrX:7811747 Germline SNV:\n{som_vcf}"
+    );
+    assert!(
+        som_rows
+            .iter()
+            .any(|r| r.starts_with("chrX\t7811810\t.\tGTCA\tCTGTGT\t")
+                && r.contains("\tPASS\tSTATUS=Germline;")),
+        "CLI somatic --sv=local must call chrX:7811810 Germline Complex:\n{som_vcf}"
+    );
+    assert!(
+        som_rows.iter().any(|r| {
+            let cols: Vec<&str> = r.split('\t').collect();
+            cols.len() >= 8
+                && cols[0] == "chrX"
+                && cols[1] == "7811837"
+                && cols[3].len() == 181
+                && cols[4] == "T"
+                && cols[6] == "PASS"
+                && cols[7].contains("TYPE=Deletion;")
+        }),
+        "CLI somatic --sv=local must call chrX:7811837 180bp Deletion:\n{som_vcf}"
+    );
+    assert!(
+        !som_rows.iter().any(|r| {
+            r.starts_with("chrX\t7811764\t.\tC\tCTGGAGGAACCAGAGGTGGAAGAACCACTGAGTCAGGAGAGCCAGG\t")
+        }),
+        "CLI somatic --sv=local must suppress legacy MQ=0 VNTR +45bp artifact:\n{som_vcf}"
+    );
+}

@@ -159,11 +159,34 @@ fn cli_sv_mode_real_bam_headers_off_parity_and_error_guards() {
         "--sv=off must suppress <INV> on INV5Disc"
     );
 
-    // 3. --sv=local, --sv=graph, --sv=full, and bare --sv under --compat=off or --preset wes
-    //    fail fast with "not yet wired" and emit zero VCF / ##VarDictRustSv lines on stdout.
+    // 3a. --sv=local is wired under --compat=off or --preset wes and stamps ##VarDictRustSv=mode=local.
+    for compat_args in [&["--compat=off"][..], &["--preset", "wes"][..]] {
+        let out_local = vardictrust_bin()
+            .arg("-G")
+            .arg(&ref_hg19)
+            .arg("-b")
+            .arg(&l861q_bam)
+            .args(["-R", "chr7:55259400-55259600", "-f", "0.005"])
+            .args(compat_args)
+            .args(["--sv=local", "--threads=1"])
+            .output()
+            .unwrap_or_else(|e| panic!("spawn {compat_args:?} --sv=local: {e}"));
+        assert!(
+            out_local.status.success(),
+            "{compat_args:?} --sv=local must succeed; stderr={}",
+            String::from_utf8_lossy(&out_local.stderr)
+        );
+        let stdout = String::from_utf8(out_local.stdout).expect("utf8 --sv=local vcf");
+        assert!(
+            stdout.contains("##VarDictRustSv=mode=local"),
+            "{compat_args:?} --sv=local must stamp ##VarDictRustSv=mode=local; stdout={stdout}"
+        );
+    }
+
+    // 3b. --sv=graph, --sv=full, and bare --sv under --compat=off or --preset wes
+    //     fail fast with "not yet wired" and emit zero VCF / ##VarDictRustSv lines on stdout.
     for compat_args in [&["--compat=off"][..], &["--preset", "wes"][..]] {
         for (sv_flag, expected_label) in [
-            ("--sv=local", "local"),
             ("--sv=graph", "graph"),
             ("--sv=full", "full"),
             ("--sv", "full"),
@@ -290,8 +313,8 @@ fn cli_sv_mode_auto_detected_8col_amplicon_bed_guard() {
         );
     }
 
-    // --sv=local passes the amplicon-mode guard on an 8-column amplicon BED and then fails fast
-    // with "not yet wired" without emitting any VCF header.
+    // --sv=local passes the amplicon-mode guard on an 8-column amplicon BED and emits
+    // ##VarDictRustSv=mode=local.
     let out_local = vardictrust_bin()
         .arg("-G")
         .arg(&ref_hg19)
@@ -302,22 +325,18 @@ fn cli_sv_mode_auto_detected_8col_amplicon_bed_guard() {
         .output()
         .expect("run --sv=local on 8-col amplicon BED");
     assert!(
-        !out_local.status.success(),
-        "--sv=local on 8-column amplicon BED must fail fast until wired; stdout={}",
-        String::from_utf8_lossy(&out_local.stdout)
+        out_local.status.success(),
+        "--sv=local on 8-column amplicon BED must succeed; stderr={}",
+        String::from_utf8_lossy(&out_local.stderr)
     );
     let stderr = String::from_utf8_lossy(&out_local.stderr);
-    assert!(
-        stderr.contains("--sv=local") && stderr.contains("not yet wired"),
-        "expected --sv=local 'not yet wired' on 8-column amplicon BED, got: {stderr}"
-    );
     assert!(
         !stderr.contains("not supported in amplicon mode"),
         "--sv=local must not trigger the amplicon-mode guard, got: {stderr}"
     );
-    let stdout = String::from_utf8_lossy(&out_local.stdout);
+    let stdout = String::from_utf8(out_local.stdout).expect("utf8 --sv=local amplicon vcf");
     assert!(
-        stdout.is_empty() && !stdout.contains("##VarDictRustSv"),
-        "--sv=local failure must emit zero stdout / ##VarDictRustSv, got: {stdout}"
+        stdout.contains("##VarDictRustSv=mode=local"),
+        "--sv=local on 8-column amplicon BED must stamp ##VarDictRustSv=mode=local, got: {stdout}"
     );
 }

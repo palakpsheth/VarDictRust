@@ -28,6 +28,7 @@
 use crate::reference::base_2bit;
 use crate::types::{Pos1, VardictError};
 use crate::util::reverse_complement;
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 
 /// Minimum permitted DP band half-width (`256 bp`, `PR 2a` specification).
@@ -66,6 +67,14 @@ pub const NEG_INF: i32 = i32::MIN / 2;
 /// so genuine compound `delins` remain one cluster while distant `>= 15 bp` sequencing-error
 /// SNVs separate cleanly from an SV/indel cluster.
 const CLUSTER_SEPARATOR_MATCH_BP: usize = 15;
+
+/// Maximum intervening match span (`100 bp`) across which adjacent non-1bp edit clusters are merged.
+///
+/// Chosen within one short-read span above genuine cis-linked compound indels (e.g., `57 bp`
+/// *FLT3*-ITD + `15 bp` cis-deletion `25 bp` downstream, whose 5'-placed DP gap leaves an
+/// `82 bp` match run across the duplicated unit + spacer) and well below unrelated indels on
+/// one assembled window contig (such as `HG002` `45108716 -64D` + `45109198 -2D` across `354 bp`).
+const MAX_CLUSTER_MERGE_MATCH_BP: usize = 100;
 
 /// Minimum residual core length (`8 bp`) required to evaluate a local sequence inversion.
 ///
@@ -740,8 +749,10 @@ impl EditCluster {
 }
 
 /// Splits non-equal edit clusters across `>= CLUSTER_SEPARATOR_MATCH_BP` exact-match runs,
-/// stripping ONLY isolated `1 bp` flanking mismatch noise when an indel/SV cluster
-/// (`abs_len_delta > 0`) dominates while preserving cis-linked indels and cis-phased multi-SNVs.
+/// merging adjacent non-1bp clusters only across `<= MAX_CLUSTER_MERGE_MATCH_BP` (`100 bp`) and
+/// selecting the dominant indel/SV cluster deterministically by
+/// `(abs_len_delta, total_edit_bases, Reverse(ref_start))` while keeping cis-phased multi-SNVs
+/// intact when no indel is present.
 fn extract_dominant_edit_cluster(ops: &[EditOp]) -> Option<(EditCluster, u32)> {
     let mut clusters: Vec<EditCluster> = Vec::new();
     let mut r_idx = 0usize;
@@ -795,17 +806,50 @@ fn extract_dominant_edit_cluster(ops: &[EditOp]) -> Option<(EditCluster, u32)> {
     }
 
     let has_indel_or_sv = clusters.iter().any(|c| c.abs_len_delta() > 0);
-    let (first, last) = if has_indel_or_sv {
-        let first = clusters.iter().find(|c| !c.is_isolated_1bp_mismatch())?;
-        let last = clusters
-            .iter()
-            .rev()
-            .find(|c| !c.is_isolated_1bp_mismatch())?;
-        (*first, *last)
-    } else {
-        (*clusters.first()?, *clusters.last()?)
-    };
+    if has_indel_or_sv {
+        let mut merged_clusters: Vec<EditCluster> = Vec::new();
+        for c in clusters
+            .into_iter()
+            .filter(|c| !c.is_isolated_1bp_mismatch())
+        {
+            if let Some(prev) = merged_clusters.last_mut() {
+                let ref_gap = c.ref_start.saturating_sub(prev.ref_end);
+                let alt_gap = c.alt_start.saturating_sub(prev.alt_end);
+                if ref_gap.max(alt_gap) <= MAX_CLUSTER_MERGE_MATCH_BP {
+                    prev.ref_end = c.ref_end;
+                    prev.alt_end = c.alt_end;
+                    prev.op_end = c.op_end;
+                    continue;
+                }
+            }
+            merged_clusters.push(c);
+        }
 
+        let mut best: Option<(EditCluster, usize, u32)> = None;
+        for c in merged_clusters {
+            let edit_bases = ops
+                .get(c.op_start..c.op_end)?
+                .iter()
+                .filter(|&&op| op != EditOp::Equal)
+                .count();
+            let edit_dist = u32::try_from(edit_bases).ok()?;
+            let cand_key = (c.abs_len_delta(), edit_bases, Reverse(c.ref_start));
+            let is_better = match best {
+                None => true,
+                Some((b_c, b_bases, _)) => {
+                    cand_key > (b_c.abs_len_delta(), b_bases, Reverse(b_c.ref_start))
+                }
+            };
+            if is_better {
+                best = Some((c, edit_bases, edit_dist));
+            }
+        }
+        let (dominant, _, edit_distance) = best?;
+        return Some((dominant, edit_distance));
+    }
+
+    let first = *clusters.first()?;
+    let last = *clusters.last()?;
     let merged = EditCluster {
         ref_start: first.ref_start,
         ref_end: last.ref_end,
@@ -1897,5 +1941,87 @@ mod tests {
         .expect("15bp valid inversion");
         assert_eq!(ev_15.kind, SvEventKind::Inversion);
         assert!(ev_15.score > fwd_15.score);
+    }
+
+    /// Real-data provenance:
+    /// Verbatim `GRCh38.d1.vd1.fa` `chr21:45108616-45109250` (`635 bp`) reference slice and
+    /// co-occurring homozygous (`1|1`) GIAB `HG002_GRCh38_v5.0q_stvar.vcf.gz` truth deletions:
+    /// - `chr21:45108716` `-64D` (`TTTCTTAGGATGGCTCTGTATTCATTATGGATTTCATAAGTCACATGGCTGGAAGGTACCTGATA -> T`)
+    /// - `chr21:45109198` `-2D` (`CGT -> C`, separated by `354 bp` of unchanged reference after
+    ///   3' TRF repeat alignment of `-64D` across `45108716..=45108843`).
+    ///
+    /// Regression test for `#106 B1`: `extract_dominant_edit_cluster` must NOT glue `-64D` and
+    /// `-2D` across `354 bp` of identical reference into a `420 -> 354` (`-66`) `Complex` call at
+    /// `45108781`; it must emit the dominant `-64D` `Deletion` at canonical `Pos1(45_108_716)`,
+    /// and break equal-`abs_len_delta` ties deterministically by `(abs_len_delta, total_edit_bases, Reverse(ref_start))`.
+    #[test]
+    fn hg002_chr21_45108716_64d_and_45109198_2d_across_354bp_ref_emits_64d_not_complex() {
+        const HG002_EXT_START1: Pos1 = Pos1(45_108_616);
+        const HG002_EXT_REF_SEQ: &[u8] = b"CTTCCAACCACCACACCCACATCCCTAAACCTAGGGGTTTAAATTTAGGTAACACACCTAGGGCTTGTTAAATTTAGGTAGTTTCCACACTTCGACCTTTTTTCTTAGGATGGCTCTGTATTCATTATGGATTTCATAAGTCACATGGCTGGAAGGTACCTGATATTCTTAGGATGGCTCTGTATTCATTATGGATTTCATAAGTCACATGGCTGGAAGGTACCTGATACAGATTAAACACAGAATTTAGTTAGGATAGCATTCTGTCTTTGAAGGCTGTGTGATTGCAGCCCAGGCCAAGCCAGGCAGAAGTTGGGTCACTTGAGCAGGGCCCTGCAAACACACCTGAAGGAGGTGGCATTGCTAGGACTCTACTTTTGGGGCTGAATCAGCAGAGGCAAAAGGACTGAGTAAGTCCTTGCTGAGGATGGCACAGCTCTCAGCTACAGAGCTAGGACCAGACCAGGCTCTGGGGTTCATGCGGGAATCACCAGTCTGCGCTGCTGCCTCCTCCTGTATGCGTGTGTGTGTGCGCGCGTGTGCGTATATGTGTGTGCGCGCGTGTGCGTATATGTGTGTGCACGTGTGTTTGCGCGCGTGTGTGCGCGCTTGTGTGTATATGTGTGTGCGCGCGT";
+        assert_eq!(HG002_EXT_REF_SEQ.len(), 635);
+        assert_eq!(&HG002_EXT_REF_SEQ[..301], HG002_TRF_REF_SEQ);
+
+        let off_64d = (HG002_TRF_TRUTH_POS1.0 - HG002_EXT_START1.0) as usize;
+        let off_2d = (45_109_198 - HG002_EXT_START1.0) as usize;
+        assert_eq!(
+            &HG002_EXT_REF_SEQ[off_64d..off_64d + HG002_TRF_TRUTH_REF.len()],
+            HG002_TRF_TRUTH_REF
+        );
+        assert_eq!(&HG002_EXT_REF_SEQ[off_2d..off_2d + 3], b"CGT");
+
+        let mut compound_contig = Vec::with_capacity(HG002_EXT_REF_SEQ.len() - 66);
+        compound_contig.extend_from_slice(&HG002_EXT_REF_SEQ[..off_64d]);
+        compound_contig.extend_from_slice(HG002_TRF_TRUTH_ALT);
+        compound_contig
+            .extend_from_slice(&HG002_EXT_REF_SEQ[off_64d + HG002_TRF_TRUTH_REF.len()..off_2d]);
+        compound_contig.extend_from_slice(b"C");
+        compound_contig.extend_from_slice(&HG002_EXT_REF_SEQ[off_2d + 3..]);
+
+        let ev = align_contig_to_ref(
+            HG002_EXT_REF_SEQ,
+            HG002_EXT_START1,
+            &compound_contig,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("HG002 64D + distant 2D");
+        assert_eq!(ev.pos, HG002_TRF_TRUTH_POS1);
+        assert_eq!(ev.ref_allele, HG002_TRF_TRUTH_REF);
+        assert_eq!(ev.alt_allele, HG002_TRF_TRUTH_ALT);
+        assert_eq!(ev.kind, SvEventKind::Deletion);
+        assert_eq!(ev.sv_len, -64);
+        assert_eq!(ev.edit_distance, 64);
+
+        // Equal `abs_len_delta` tie-breakers on separated (`354 bp > MAX_CLUSTER_MERGE_MATCH_BP`)
+        // clusters: higher `total_edit_bases` wins (`2D + 2X` > pure `2D`); equal
+        // `(abs_len_delta, total_edit_bases)` picks earlier 5' `Reverse(ref_start)`.
+        let mut equal_delta_higher_ed = HG002_EXT_REF_SEQ.to_vec();
+        // Downstream at `off_2d`: 4 bp deleted -> 2 bp mismatching (`abs_len_delta = 2`, `edit_bases = 4`)
+        equal_delta_higher_ed.splice(off_2d + 1..off_2d + 5, [b'A', b'A']);
+        // Upstream at `100`: pure 2 bp deletion (`abs_len_delta = 2`, `edit_bases = 2`)
+        equal_delta_higher_ed.drain(100..102);
+        let ev_ed = align_contig_to_ref(
+            HG002_EXT_REF_SEQ,
+            HG002_EXT_START1,
+            &equal_delta_higher_ed,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("higher total_edit_bases wins equal abs_len_delta");
+        assert_eq!(ev_ed.pos, Pos1(45_109_199));
+        assert_eq!(ev_ed.ref_allele, b"GTGT");
+        assert_eq!(ev_ed.alt_allele, b"AA");
+        assert_eq!(ev_ed.edit_distance, 4);
+
+        let mut equal_both = HG002_EXT_REF_SEQ.to_vec();
+        equal_both.drain(off_2d + 1..off_2d + 3); // downstream -2D
+        equal_both.drain(80..82); // upstream -2D (`350+ bp` earlier -> wins via `Reverse(ref_start)`)
+        let ev_5p = align_contig_to_ref(
+            HG002_EXT_REF_SEQ,
+            HG002_EXT_START1,
+            &equal_both,
+            &DEFAULT_SV_ALIGN_CONFIG,
+        )
+        .expect("5'-most cluster wins equal (abs_len_delta, total_edit_bases)");
+        assert!(ev_5p.pos.0 <= HG002_EXT_START1.0 + 80);
+        assert_eq!(ev_5p.sv_len, -2);
     }
 }

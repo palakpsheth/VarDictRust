@@ -362,16 +362,54 @@ class TestVcfHeaderParity(unittest.TestCase):
                 f"Expected no ##VarDictRustSv header for {extra!r}, got {hdrs[:8]}",
             )
 
-        # 2. Unwired --sv modes under --compat=off or --preset wes (single-sample and paired
-        #    somatic) MUST fail fast with "not yet wired" on stderr and emit zero ##VarDictRustSv
-        #    lines on stdout.
+        # 2a. Wired --sv=local under --compat=off or --preset wes (single-sample and paired
+        #     somatic) MUST exit 0 and stamp ##VarDictRustSv=mode=local immediately after
+        #     ##VarDictRustCompat / ##VarDictRustPreset (and ##VarDictRustOrientationPrior when
+        #     present) and immediately before ##reference=.
+        for bam_spec, extra_base, expect_preset in (
+            (tumor_bam, ["--compat=off"], False),
+            (tumor_bam, ["--preset", "wes"], True),
+            (f"{tumor_bam}|{normal_bam}", ["--preset", "wes", "--fisher"], True),
+        ):
+            proc = run_cmd([*extra_base, "--sv=local"], bam_arg=bam_spec)
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Expected exit 0 for {extra_base + ['--sv=local']!r}, stderr={proc.stderr}",
+            )
+            hdrs = [ln for ln in proc.stdout.splitlines() if ln.startswith("#")]
+            sv_indices = [
+                i for i, h in enumerate(hdrs) if h.startswith("##VarDictRustSv=")
+            ]
+            self.assertEqual(
+                len(sv_indices),
+                1,
+                f"Expected exactly one ##VarDictRustSv line for {extra_base + ['--sv=local']!r}, got {hdrs[:10]}",
+            )
+            sv_idx = sv_indices[0]
+            self.assertEqual(hdrs[sv_idx], "##VarDictRustSv=mode=local")
+            compat_idx = hdrs.index("##VarDictRustCompat=off")
+            ref_idx = next(i for i, h in enumerate(hdrs) if h.startswith("##reference="))
+            self.assertLess(compat_idx, sv_idx)
+            if expect_preset:
+                preset_idx = hdrs.index("##VarDictRustPreset=wes")
+                self.assertEqual(preset_idx, compat_idx + 1)
+                self.assertLess(preset_idx, sv_idx)
+            self.assertEqual(
+                sv_idx + 1,
+                ref_idx,
+                f"Expected ##VarDictRustSv=mode=local immediately before ##reference=, got {hdrs[:10]}",
+            )
+
+        # 2b. Unwired --sv modes (--sv=graph, --sv=full, bare --sv) under --compat=off or
+        #     --preset wes (single-sample and paired somatic) MUST fail fast with "not yet wired"
+        #     on stderr and emit zero ##VarDictRustSv lines on stdout.
         for bam_spec, extra_base in (
             (tumor_bam, ["--compat=off"]),
             (tumor_bam, ["--preset", "wes"]),
             (f"{tumor_bam}|{normal_bam}", ["--preset", "wes", "--fisher"]),
         ):
             for flag_arg, expected_mode in (
-                ("--sv=local", "local"),
                 ("--sv=graph", "graph"),
                 ("--sv=full", "full"),
                 ("--sv", "full"),
